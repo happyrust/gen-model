@@ -1,6 +1,4 @@
-#![allow(unused_imports)]
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
@@ -47,12 +45,9 @@ use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::data_interface::update_scope::UpdateScope;
 use crate::data_interface::watch_scope;
 
-
 use super::{DeliveryUnitSummary, SiteSummary, ZoneSummary, fill_batch_session_times};
 
-// ---------------------------------------------------------------------------
 // Manual execution + per-unit pending retry (spec §失败与重试, plan 阶段 4)
-// ---------------------------------------------------------------------------
 
 /// Final status of one manual update run (spec §失败与重试 最终任务状态).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -91,30 +86,22 @@ pub struct DataBatchResult {
     pub start_sesno: i32,
     pub end_sesno: i32,
     /// 窗口两端那两条保存在 E3D 里的写入时刻（RFC3339，ADR-020 第 2 项那把尺子）。
-    ///
     /// 终态行内明细显示的是这一对时刻而不是 sesno（plant-ui ADR-0019 Q3）；序号仍是
     /// 执行边界，时刻只是显示代理。读不到 → `None` → 那一格**留空**，不许回落成
-    /// sesno，也不许拿挂钟时刻顶替。阻断 / 首次初始化 / 没解析出窗口的批次两端都是
     /// `None`——那些批次本来就没有保存窗口。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_sesno_time: Option<String>,
     /// 窗口右端那条保存的写入时刻。水位推进落点报的也是它（T4 从这里取，
-    /// 不再为同一条保存多读一次文件）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_sesno_time: Option<String>,
     pub status: BatchStatus,
     /// Error (Failed) or skip reason (Skipped).
     pub message: Option<String>,
     /// Sessions merged into this run AFTER the last preview scan observation
-    /// (spec §确认与合并: 结果摘要必须列出相对预览新增合并的会话).
     pub merged_sesnos: Vec<u32>,
     /// 与 `merged_sesnos` **一一对应**的写入时刻（plant-ui ADR-0019 Q5：并入的那几条
     /// 逐条列出，列的是时刻不是会话号）。
-    ///
     /// 平行数组，长度恒等于 `merged_sesnos`，读不到的那条填 `None` 而不是缩短数组——
-    /// 错位比缺席更糟，界面会把 A 的时刻挂在 B 上。两者只能经
-    /// [`fill_batch_session_times`] 一起写，不变量由 [`DataBatchResult::merged_times_aligned`]
-    /// 守着。
     #[serde(default)]
     pub merged_sesno_times: Vec<Option<String>>,
     /// Raw changed-element operation count in the window.
@@ -129,7 +116,6 @@ pub struct DataBatchResult {
     #[serde(default)]
     pub deleted_elements: usize,
     /// 尾事务之后那次凭证前移的账（ADR-056 P2-2；plant-ui 计划 G3）。
-    ///
     /// 只有窗口规划器（direct DESI）给了前移名单或退化原因时才有；老规划器与
     /// CATA / SYST 窗口是 `None`，回执上**整格不出现**——客户端收成「服务端没说」，
     /// 而不是「前移了 0 根」。
@@ -137,7 +123,6 @@ pub struct DataBatchResult {
     pub credential_advance:
         Option<crate::data_interface::window_root_plan::CredentialAdvanceReceipt>,
     /// 本窗模型规划的左端（`model_plan_base_sesno` 的返回值，ADR-092 D1）：收尾的
-    /// 连续性闸拿它与库上 `model_sesno` 比，越线拒盖。只在窗口路径上有；ModelOnly
     /// 等无窗批次是 `None`，任务侧回退到入队声明的 `model_start_sesno`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_base_sesno: Option<i32>,
@@ -145,9 +130,7 @@ pub struct DataBatchResult {
 
 impl DataBatchResult {
     /// 从已经冻结并完成净窗口合并的操作集填充增删改统计。
-    ///
     /// `range_eles` 是执行路径的权威输入；控制台、任务回执和 `changed_elements`
-    /// 都从这里取得同一组数字，避免再解析人类可读 warning。
     pub(crate) fn set_change_counts(
         &mut self,
         range_eles: &std::collections::BTreeMap<u32, Vec<EleOperationData>>,
@@ -168,12 +151,7 @@ impl DataBatchResult {
     }
 
     /// 并入名单与它的平行时刻数组是否自洽（plant-ui ADR-0019 Q5 的两条硬约束）。
-    ///
     /// ① 两者等长；② 末条并入正好落在窗口右端时，两处说的是同一页会话，时刻必须
-    /// 是同一个值。
-    ///
-    /// ②**只在末条等于右端时才要求**：窗口右端那次保存未必改了元素，没改就不进
-    /// `merged_sesnos`，此时末条比右端早是正常的，不是错位。
     pub fn merged_times_aligned(&self) -> bool {
         if self.merged_sesno_times.len() != self.merged_sesnos.len() {
             return false;
@@ -197,8 +175,6 @@ pub enum UnitGenStatus {
 }
 
 /// 一个交付单元这一轮的发布方式：整根重算（默认）、刚体前移便宜路（ADR-066）或单元级发布
-/// （ADR-080：只重建 `plan_update` 点名的那几件，`Partial` 提交叠在根回执之下，与回执的
-/// `published_via = "unit"` 同名）。旧回执没有这一列，反序列化成 `Regen`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnitKind {
@@ -228,7 +204,6 @@ pub struct ModelUnitResult {
     #[serde(default)]
     pub new_owner: Option<String>,
     /// 本单元这一轮的发布方式（ADR-066）：整根重算还是刚体前移便宜路。
-    /// 旧回执没有该字段 → `Regen`。
     #[serde(default)]
     pub kind: UnitKind,
     /// 规划期判 `transform`、执行期回退整根重算时的原因（`Some` 仅此时）。旧回执没有该字段。
@@ -236,7 +211,6 @@ pub struct ModelUnitResult {
     pub transform_fallback_reason: Option<String>,
     /// 本窗带着单元级发布提示（ADR-080 D9）、执行期却回退整根重算时的原因（闸 / 完整性门 /
     /// 生产方哪一条不成，`Some` 仅此时）。走成 `Unit` 的与从没试过单元级的都是 `None`。
-    /// 旧回执没有该字段。
     #[serde(default)]
     pub unit_fallback_reason: Option<String>,
     /// 本单元开工前挂在哪些房间（根 + `anc` 下全部构件，按房间 × 面板数构件；`unit_room_snapshot`，
@@ -245,7 +219,6 @@ pub struct ModelUnitResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rooms_before: Option<Vec<crate::data_interface::unit_room_snapshot::RoomRef>>,
     /// 收尾后挂在哪些房间（同上）：在任务等到本批根的 durable ACK、房间重算跑完之后拍（GitHub #71），
-    /// 不是单元收尾那一刻——那时库上还是旧边。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rooms_after: Option<Vec<crate::data_interface::unit_room_snapshot::RoomRef>>,
     /// 开工前这根的几何概要（行数 + 并集包围盒；`unit_geometry_snapshot`，计划 2026-10-24 W4）。`None` = 没拍
@@ -317,7 +290,6 @@ pub struct UnitTask {
     pub noun: String,
     pub source_end_sesno: i32,
     /// Attempts BEFORE this run. 恒 0：没有 pending 行了（ADR-072 D5），一个任务里每根只跑一次；
-    /// 回执上的 `attempts` 仍按「失败 +1」算，给面板看。
     pub attempts: u32,
     /// Pre/post-update OWNER (parent) of the unit root (`a/b`); carried to the
     /// result for client tree refresh. `None` for planner-only (recovery / cascade) tasks.
@@ -325,23 +297,15 @@ pub struct UnitTask {
     pub new_owner: Option<String>,
     /// 刚体前移（ADR-066）的提示：规划器判这个根只动了摆放、可按 `Δ` 便宜前移时带上**整条**
     /// `TransformUnit`——锚点之外还有算 `Δ` 用的窗口基线 S（`source_start_sesno`），执行体（B6）
-    /// 的重放闸（`republish_gate`）要拿它对投影回执，防「记录已在 T 再乘一次 Δ」的双重搬移。
     /// `None` = 照旧整根重算。开关关时规划器不产它，恒 `None`。执行体认它才分流，B6 之前的
-    /// 执行体忽略它、行为不变。`UnitTask` 只在内存里，不入库，故无需 `serde`。
     pub transform: Option<TransformUnit>,
     /// 单元级发布（ADR-080 D9）的提示：这个根是本窗规划出来的 regen 根，`source_start_sesno` 是本窗
     /// `plan_update(S→T)` 的基线 S——执行体的幂等闸拿它对回执，生产方拿它切子计划，两处必须是同一个 S。
     /// `None` = 照旧整根重算：开关关着、规划退化、这根不是本窗产物（目录级联 / 恢复 / 目录名单来的根，
-    /// 它们的回执不在本窗的 S 上，局部清单对不上），或这根是本窗某条级联（C2 / C8 / P4）的目标
-    /// （`ModelUpdatePlan::unit_publish_cascade_target_roots`，GitHub #144：级联要它重算的那一件不在
-    /// `plan_update` 切给它的子计划里）。与 `transform` 同时在时 **transform 优先、unit 兜底**（实施约束 7）。
     pub unit_publish: Option<UnitPublishHint>,
 }
 
 /// 单元级发布提示（ADR-080 D9）随 [`UnitTask`] 走的那一格：本窗的基线 S，外加 D10 的
-/// `no_model_only`——规划器判这根这一窗只被账本去向 `no_model` 的候选碰到（`ModelUpdatePlan::
-/// unit_publish_no_model_only_roots` 点了名），单元路对它切出的空子计划许只推回执；假时空子计划照旧
-/// 回退整根 regen。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnitPublishHint {
     pub source_start_sesno: u32,
@@ -351,15 +315,8 @@ pub struct UnitPublishHint {
 /// Derive the generation worklist of one applied DESI batch from its delivery-
 /// unit rollup: every live unit with `will_generate`, deduped by root. A delivery root that is
 /// absent in the post-state (`deleted > 0 && new_owner == None`) is cleanup-only: attempting to
-/// regenerate it reintroduces a deleted BRAN into the staged generation worklist.
-///
-/// `unit_publish_base_sesno` 是计划上的 `ModelUpdatePlan::unit_publish_base_sesno`：`Some(S)` 时本窗的
 /// 每个新单元都带单元级发布提示（ADR-080 D9），`None` 时一个都不带、与今天逐位相同。
-/// `no_model_only_roots` 是计划上的 `unit_publish_no_model_only_roots`（`a/b`）：名单上的根提示里
 /// `no_model_only = true`（D10）；基线为 `None` 时名单不看。
-/// `cascade_target_roots` 是计划上的 `unit_publish_cascade_target_roots`（`a/b`，GitHub #144）：名单上的根
-/// **不带**单元级提示、整根重算——级联（C2 / C8 / P4）把它拉进来的理由在它自己的子计划里看不见，带着提示
-/// 执行体只会重建子计划点名的那几件。
 pub fn collect_unit_tasks(
     units: &[DeliveryUnitSummary],
     transform_units: &[TransformUnit],
@@ -397,8 +354,6 @@ pub fn collect_unit_tasks(
                 .find(|hint| hint.root_refno == unit.root_refno)
                 .cloned(),
             // 单元级发布提示（ADR-080 D9）：开关开着、本窗规划没退化时规划器给出基线 S，本窗的
-            // 每个新单元都带；它与 transform 提示可以同时在，执行期 transform 优先（实施约束 7）。
-            // D10：规划器点名的「只被 no_model 候选碰到」的根在提示里标 `no_model_only`。
             unit_publish: unit_publish_base_sesno.map(|source_start_sesno| UnitPublishHint {
                 source_start_sesno,
                 no_model_only: no_model_only_roots
@@ -411,10 +366,7 @@ pub fn collect_unit_tasks(
 }
 
 /// 把一个任务手里几路来的交付单元并成一张工作单：本窗的新单元、明确要重算的根
-/// （目录级联名单）、级联展开出来的根、规划器排出来的根。
-///
 /// Dedup key is `(dbnum, root)`：同根只留一条，`source_end_sesno` 取最新；先到的那条若没有
-/// 属主 / 刚体前移提示，后到的补上（本窗新单元解出来的属主与 transform 判据优先于规划器的
 /// 空白）。Output order is deterministic: `(dbnum, root)` ascending.
 pub fn merge_unit_worklist(units: Vec<UnitTask>) -> Vec<UnitTask> {
     let mut merged: BTreeMap<(u32, String), UnitTask> = BTreeMap::new();
@@ -489,12 +441,9 @@ pub(crate) fn include_model_side_effect_failure(
 }
 
 // `ProjectExecGuard`（同项目手动执行互斥）随 ADR-011 §12 退役：合流之后执行
-// 一律入队、由单 worker 串行消费，互斥是调度器的性质，守卫再无可拦之物。
 
 /// Generate ONE delivery unit through the existing generation path (same call
 /// shape as `ModelRefreshPolicy::run_owner_regen`, but per unit root so每个
-/// 单元独立成败). Deliberately does NOT call any combined entry that would
-/// re-trigger the legacy classified refresh (plan 阶段 4 实现约束).
 pub(crate) async fn generate_unit_model(
     mgr: &AiosDBManager,
     root_refno: &str,
@@ -557,8 +506,6 @@ pub struct SessionPreview {
 }
 
 /// 一个纯位姿（`POS`/`ORI`）变更目标：执行阶段走 `transform` 便宜工作项
-/// （`update_world_transforms`：世界变换 + 包围盒 + 空间树 + 房间归属，
-/// 不重建网格、不整单重生成），因此**不出现**在交付单元 rollup 里。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransformTargetSummary {
     /// PDMS `a/b` 引用串。
@@ -584,16 +531,13 @@ pub struct DbnumPreview {
     /// `applied_sesno` 那个会话在 **E3D 里被写入的时刻**（RFC3339，会话页自带的
     /// 年/月/时/秒），不是我们应用它的挂钟时刻（ADR-020 第 2 项）。从未应用
     /// （`applied_sesno == 0`）或会话页读不到（文件被截断等）→ `None`，界面文案
-    /// 「从未应用」。
     #[serde(default)]
     pub applied_sesno_time: Option<String>,
     /// `file_latest_sesno` 那个会话在 E3D 里被写入的时刻（RFC3339）。与
     /// `applied_sesno_time` 同一把尺子，相减直接回答「文件里还有多大时间跨度的
-    /// 设计改动没被吸收」。
     #[serde(default)]
     pub file_latest_sesno_time: Option<String>,
     /// **第一条待应用保存**（窗口左端，`applied_sesno + 1`）的写入时刻（RFC3339）。
-    ///
     /// 与 `applied_sesno_time` 不是同一个时刻，别混：那个是「上次应用的是哪一条」，
     /// 这个是「这批要应用的第一条」，两者之间的空档正是上次应用之后隔了多久才又存盘。
     /// 界面的保存窗口时间对取的是**窗口自身两端**（plant-ui ADR-0019 Q3），左端就是它。
@@ -609,27 +553,20 @@ pub struct DbnumPreview {
     /// Net changes that will trigger model (re)generation.
     pub model_affecting: u32,
     /// Deduped delivery-unit rollup across the whole pending window
-    /// (spec §预览结构: 「交付单元汇总按 refno 去重，按整个待更新范围的最终结果归类」).
     pub units: Vec<DeliveryUnitSummary>,
     /// Net changes grouped by nearest ZONE. This is reporting-only and never
     /// changes the `dbnum + sesno` execution boundary.
     #[serde(default)]
     pub zones: Vec<ZoneSummary>,
     /// Net changes grouped by nearest SITE（ADR-020 第 1 项，S2-G 预览树的顶层
-    /// 语言）。与 `zones` 并存：前者是界面在用的报告口径，后者是契约兼容负担。
     /// 同样只是报告口径，永不改变 `dbnum + sesno` 执行边界。
     #[serde(default)]
     pub sites: Vec<SiteSummary>,
     /// 纯位姿变更目标（执行口径，见 [`TransformTargetSummary`]）。与
-    /// `units`/`no_generation` 同源于执行计划的分区
-    /// （`model_update_plan::partition_operation_impacts`），保证预览说的就是
-    /// 执行要做的：位姿目标走 `Transform` 便宜路径，容器目标刷新整棵子树。
     #[serde(default)]
     pub transform_targets: Vec<TransformTargetSummary>,
     /// **Regen-class** model-affecting changes that could not resolve to any
     /// minimal delivery unit (no BRAN/HANG/… ancestor) and have no reverse
-    /// referrer: counted, warned, and NOT generated. Pure-pose changes are
-    /// never counted here — they ride the `Transform` path
     /// (`transform_targets`) even on ZONE/SITE containers.
     pub no_generation: u32,
     /// 这一窗会落几条**交付删除记录**（`datacenter_delete`，plan 2026-09-22 T4）：交付单元自身
@@ -644,19 +581,13 @@ pub struct DbnumPreview {
     pub blocked: bool,
     /// Confirmed execution rebuilds this file from scratch (first-import
     /// baseline). Three shapes land here (ADR-021): a file never imported, a
-    /// rolled-back file (`anomaly` carries the rollback evidence; the worker
     /// wipes the dbnum before re-parsing), and a lying watermark
     /// (`applied_sesno > 0` with zero persisted rows).
     #[serde(default)]
     pub initialization_required: bool,
     /// 当前 MDB 声明了这个库，但当前项目目录里没有它的文件。
-    ///
-    /// 与「文件缺失」不是一回事，两者都不许合成一行：文件缺失是**登记过、
-    /// 文件后来找不到了**（阻断，水位停在那儿等人处理）；这一条是**从没登记过**，
     /// 文件多半在别的项目目录里——AvevaMarineSample 的 MDB `/ALL` 声明的 29 个
     /// DESI 里有 9 个是 AvevaCatalogue 的模板与标准库（`acp7009_0001` 那一批），
-    /// 而扫描按契约只走当前项目目录。它不阻断、不执行，只是让人看见范围里
-    /// 有几个成员这次够不着。
     #[serde(default)]
     pub not_in_project: bool,
     /// 预览时刻的统一双水位判决；它描述现状，不预言确认执行后的结果。
@@ -673,7 +604,6 @@ pub struct ManualUpdatePreview {
     pub project: String,
     /// 本期执行范围是照哪个 MDB 解的（带前导 `/`）。范围既然由 MDB 定，界面就得
     /// 说得出自己看的是哪个 MDB 的范围——服务端与客户端各有一份 `mdb_name` 配置，
-    /// 不回显的话两边对不上是静默的。
     #[serde(default)]
     pub mdb: String,
     pub dbnums: Vec<DbnumPreview>,
@@ -684,7 +614,6 @@ pub struct ManualUpdatePreview {
     pub warnings: Vec<String>,
     /// `true` when there is nothing pending to show (no sessions, no anomalies).
     /// 「待重试的模型单元」那一格随 pending 表退了（ADR-072 D5）：模型欠账由 `/dbnums`
-    /// 的双水位判决回答。
     pub up_to_date: bool,
 }
 
@@ -706,7 +635,6 @@ pub struct DbnumStatus {
     pub blocked: bool,
     /// 排除在本期执行范围之外：类型不对，或者不在当前 MDB 声明的 DESI 名单里
     /// （ADR-0013 之后范围由 MDB 定）。与阻断不是一回事，界面上不许合成一行
-    /// （QUEUE-FIELD-MAP §3）。
     pub excluded: bool,
     /// 为什么被排除（[`Exclusion::reason`] 的代号）；没被排除时是 `null`。`/dbnums` 两种形态
     /// 同一个谓词、同一套代号（2026-11-11）。
@@ -714,9 +642,6 @@ pub struct DbnumStatus {
     /// 同一件事说给人听的那一句（与跳过日志、回执 `warnings` 里的是同一句）。
     pub excluded_detail: Option<String>,
     /// 当前 MDB **声明了**这个库，但当前项目目录里没有它的文件。
-    ///
-    /// 它与 `excluded` 恰好是相反的意思，而队列面板此前只有那两档——于是同一个库
-    /// 在向导里叫「MDB 声明了它，项目目录里没有这个文件」，到队列面板会被讲成
     /// 「不在当前 MDB 声明的名单里」。判定与 `DbnumPreview.not_in_project` 同源：
     /// 在 MDB 声明的 DESI 名单里、既没登记过也没扫到。不阻断也不执行。
     #[serde(default)]
@@ -725,13 +650,10 @@ pub struct DbnumStatus {
     #[serde(flatten)]
     pub model: Option<crate::data_interface::dbnum_consistency::VerdictColumns>,
     /// 写入标记（ADR-072 D1，spec §4.7）：这个库有没有一次没写完的任务。它不回答「欠什么」
-    /// ——欠什么仍由两枚水位回答。整格缺失 = 这个库从没被任务写过，或上一次回退刚把标记行
-    /// 删掉、下一次任务还没开工；客户端按「没有这一格」处理，不许退回 `finished` 画绿灯。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_state: Option<WriteStateColumns>,
     /// durable 侧的房间就绪承诺（ADR-073 D14，spec §4.7）：这个库的房间边整库对齐到哪一代。
     /// 它是「`e3d.room.lookup` 为什么对这个库回 `not_computed`」的唯一出处——库上没盖过那一格、
-    /// 或盖的是上一代，冷重启后（进程内没有根 ACK）就只能回 `not_computed`。
     /// 整格缺失 = 非 DESI 行，或读不到水位行。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_alignment: Option<RoomAlignmentColumns>,
@@ -794,7 +716,6 @@ pub struct DbnumStatusReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exclusion {
     /// 代号，五选一：
-    ///
     /// - `watch_dbnums`：监听名单（`DbOption.toml` 的 `watch_dbnums` / `serve --watch-dbnum`）没点它；
     /// - `debug_dbnum`：`--debug-dbnum` 调试限定没点它；
     /// - `not_declared_by_mdb`：当前 MDB 没声明这个设计库，`extra_element_dbnums` 补充名单里也没有；
@@ -802,15 +723,10 @@ pub struct Exclusion {
     /// - `foreign_project`：别的项目的库（库号只在项目内唯一，本库按库号做键）。
     pub reason: &'static str,
     /// 说给人听的那一句：与跳过日志同一个出处（[`skip_reason`]），名单与它的来源都在里面。
-    ///
-    /// [`skip_reason`]: crate::data_interface::increment_manager::skip_reason
     pub detail: String,
 }
 
 /// 已知 [`in_scope_with`] 判了「不进」，说出是哪一道门。
-///
-/// 次序与跳过日志的唯一分发点 `increment_manager::skip_reason` 相同——监听限定 → 调试限定 → MDB 范围——
-/// 所以面板上的原因与日志里的那一句不会各说各的。三道都放行还被挡，只剩 `in_scope_with` 开头那两道跨项目过滤。
 pub(crate) fn exclusion_of(scope: &UpdateScope, db_type: &str, dbnum: u32) -> Exclusion {
     use crate::data_interface::increment_manager::{
         debug_scope_admits, skip_reason, watch_scope_admits,

@@ -1,26 +1,11 @@
 //! 增量更新自动化测试案例登记表的钉（`docs/plans/2026-10-25-incremental-update-automated-test-suite-plan.md` §5.1，P0）。
-//!
 //! `tests/fixtures/increment_cases.json` 是「案例在哪一层、认哪条裁判、由哪些测试承载」的单一事实。
 //! 这里钉三件事，都不跑任何库、不起任何进程：
-//!
 //! 1. 表本身形状对：编号唯一且与组一致、层 / 裁判 / 状态取值在定义域里、`todo` / `corpus` / `partial` 都有落地段，
-//!    `wontfix`（撤回关单，如 INC-B07 被 ADR-089 的 NameChanged 语义取代）不要求落地段与承载测试，只留证据；
-//! 2. **登记了的测试真的存在**：`lib:` / `matrix:`（core3d 一致性矩阵落点）在 `src/**` 里有同名 `fn`，
-//!    `test:` 在 `tests/` 下有同名文件，
 //!    `l3:` 在 `l3_suite` 的场景表里，`vendor:` 在 `vendor/shared` 下有文件且含同名 `fn`，`script:` / `fixture:` 文件在，
 //!    `replay:` 在 `tests/increment_replay/cases/` 下有同名用例。被删 / 改名的测试在这里先红，不让登记表慢慢说谎。
-//! 3. **变更类型与执行资产对得上**：`change_types` 只用变更类型总表
-//!    （`docs/specs/incr-gen-audit-aux/increment-change-types.md`）里有的编号；`assets` 的 `suite:` 用例在
 //!    `scripts/e3d/increment_suite/suite-manifest.json` 里，每个清单用例恰好挂在一条案例下、且就是它
-//!    `registration` 指的那条。`inplace:`（原地宏对）的清单未入库，只查形状。
 //! 4. **清单片段站得住**：`scripts/e3d/increment_suite/manifest.d/*.json` 是套件用例的第二个来源（新用例先落在
-//!    片段里，还没有挂到登记表的案例下，所以第 3 条看不见它们）。片段里的用例号全套唯一、宏文件都在、
-//!    变更类型是总表里有的、状态与净效果取值在定义域里；写了 `registration` 的，指的案例在登记表里。
-//!    与 `scripts/e3d/increment_suite/SuiteManifest.ps1` 的核对是同一套规矩。
-//! 5. **回放互查**（TH-4）：`replay:` 引用与回放用例 `registry` 字段双向互指，单边登记即红；
-//!    `GH-<数字>` 仅验形状、合法放行；另有纯函数正反例自测钉住双方向缺失拦截。
-//!
-//! 跑法：`cargo test --test increment_cases_registry`。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -53,9 +38,7 @@ struct Case {
     assets: Vec<String>,
 }
 
-fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
+fn repo() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")) }
 
 fn registry() -> Registry {
     let path = repo().join("tests/fixtures/increment_cases.json");
@@ -63,7 +46,6 @@ fn registry() -> Registry {
     serde_json::from_str(&text).expect("increment_cases.json parses")
 }
 
-/// 把一棵目录下所有 `.rs` 读成一串（CRLF 归一，文件间用 `\x0c` 分隔），给 `has_fn` 查找用。
 /// 只读源码，不跳进联接点外的其他目录（`vendor/shared` 单独按文件读）。
 fn rust_sources_under(root: &Path) -> String {
     fn walk(dir: &Path, out: &mut String) {
@@ -92,9 +74,7 @@ struct TestFnInfo {
     ignored: bool,
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
+fn is_ident_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
 
 fn is_test_attr(attr: &str) -> bool {
     let trimmed = attr.trim();
@@ -117,7 +97,6 @@ fn is_ignore_attr(attr: &str) -> bool {
     false
 }
 
-/// 跳过从 `i` 开始的原始字符串（`r"..."` / `r#"..."#` / `br#"..."#` / `cr#"..."#`）。
 /// 不是原始字符串回 `None`；是但未闭合回 `Some(Err(()))`；闭合回 `Some(Ok(end_index))`。
 fn skip_raw_string(bytes: &[u8], i: usize) -> Option<Result<usize, ()>> {
     if bytes.get(i) != Some(&b'r') {
@@ -165,7 +144,6 @@ fn skip_quoted_string(bytes: &[u8], start_quote: usize) -> Result<usize, ()> {
     Err(())
 }
 
-/// 识别字符字面量（`'a'` / `'\''` / `'"'` / `'\x7f'` / `'\u{1234}'`），避免与生命周期 `'a` 混淆。
 fn skip_char_literal(text: &str, i: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.get(i) != Some(&b'\'') {
@@ -214,7 +192,6 @@ fn skip_block_comment(bytes: &[u8], start: usize) -> Result<usize, ()> {
     Err(())
 }
 
-/// 扫描 `[...]` 内部直至配对 `]`，正确跳过其中的字符串、原始字符串、字符字面量与注释。
 fn scan_balanced_brackets(text: &str, open_bracket: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut depth = 1usize;
@@ -274,7 +251,6 @@ fn fn_decl_start(sources: &str, name_pos: usize, name: &str) -> Option<usize> {
     if bytes.get(after) != Some(&b'(') {
         return None;
     }
-    // `name` 之前至少有一个水平空白，再往前紧接 `fn`
     let mut p = name_pos;
     while p > 0 && matches!(bytes[p - 1], b' ' | b'\t') {
         p -= 1;
@@ -287,8 +263,6 @@ fn fn_decl_start(sources: &str, name_pos: usize, name: &str) -> Option<usize> {
         return None;
     }
     let mut decl_start = fn_pos;
-
-    // 可选 `async`
     let mut q = decl_start;
     while q > 0 && matches!(bytes[q - 1], b' ' | b'\t') {
         q -= 1;
@@ -301,7 +275,6 @@ fn fn_decl_start(sources: &str, name_pos: usize, name: &str) -> Option<usize> {
         decl_start = q - 5;
     }
 
-    // 可选 `pub` 或 `pub(...)`
     let mut q = decl_start;
     while q > 0 && matches!(bytes[q - 1], b' ' | b'\t') {
         q -= 1;
@@ -331,7 +304,6 @@ fn fn_decl_start(sources: &str, name_pos: usize, name: &str) -> Option<usize> {
     Some(decl_start)
 }
 
-/// 词法扫描单个文件从开头到 `decl_start` 的前缀：
 /// - 若 `decl_start` 落在注释、块注释或字符串字面量内部，回 `None`；
 /// - 否则返回紧邻 `decl_start` 之前的全部外层属性 `#[...]` 文本（遇到任何非空白/非注释代码即清空）。
 fn preceding_outer_attrs(file_prefix: &str) -> Option<Vec<String>> {
@@ -347,7 +319,6 @@ fn preceding_outer_attrs(file_prefix: &str) -> Option<Vec<String>> {
                     i += 1;
                 }
                 if i >= bytes.len() {
-                    // `decl_start` 就在同一行的 `//` 注释里
                     return None;
                 }
                 i += 1;
@@ -415,11 +386,8 @@ fn inspect_test_fn(sources: &str, name: &str) -> Option<TestFnInfo> {
     None
 }
 
-fn has_fn(sources: &str, name: &str) -> bool {
-    inspect_test_fn(sources, name).is_some()
-}
+fn has_fn(sources: &str, name: &str) -> bool { inspect_test_fn(sources, name).is_some() }
 
-/// 变更类型总表（`docs/specs/incr-gen-audit-aux/increment-change-types.md`）各族的最大编号。
 /// 2026-11-12：D 族加了 CT-D11（被支撑的管件换规格 → 支撑件重算，gen-model #143），总表共 45 类。
 const CHANGE_TYPE_FAMILIES: [(char, u32); 5] =
     [('S', 7), ('A', 13), ('C', 4), ('D', 11), ('W', 10)];
@@ -445,14 +413,11 @@ fn is_known_change_type(code: &str) -> bool {
             .any(|&(name, max)| name == family && (1..=max).contains(&number))
 }
 
-/// 一条 `tests[]` 引用解不解得开。解不开返回原因。
 fn resolve(reference: &str, lib_sources: &str, l3_suite: &str) -> Result<(), String> {
     let (kind, target) = reference
         .split_once(':')
         .ok_or_else(|| format!("{reference:?} 没有 `kind:` 前缀"))?;
     match kind {
-        // `matrix:` = core3d 一致性矩阵声明的落点（`docs/specs/core3d-partial-update-test-cases.md`），
-        // 解析面与 `lib:` 相同；单列前缀让「这条 lib 测试是矩阵落点」成为可查的登记事实。
         "lib" | "matrix" => has_fn(lib_sources, target)
             .then_some(())
             .ok_or_else(|| format!("src/** 里没有带 #[test] / #[tokio::test] 的 `fn {target}(`")),
@@ -485,9 +450,7 @@ fn resolve(reference: &str, lib_sources: &str, l3_suite: &str) -> Result<(), Str
                 .ok_or_else(|| format!("没有文件 {target}"))
         }
         "replay" => {
-            let path = repo()
-                .join("tests/increment_replay/cases")
-                .join(format!("{target}.json"));
+            let path = repo().join("tests/increment_replay/cases").join(format!("{target}.json"));
             path.is_file()
                 .then_some(())
                 .ok_or_else(|| format!("没有 tests/increment_replay/cases/{target}.json"))
@@ -500,18 +463,12 @@ fn resolve(reference: &str, lib_sources: &str, l3_suite: &str) -> Result<(), Str
 fn the_registry_is_well_formed() {
     let registry = registry();
     assert_eq!(registry.format, "increment-cases-v1");
-    assert!(
-        repo().join(&registry.plan).is_file(),
-        "计划文档不在：{}",
-        registry.plan
-    );
+    assert!(repo().join(&registry.plan).is_file(), "计划文档不在：{}", registry.plan);
     assert!(!registry.cases.is_empty());
-
     let layers: BTreeSet<&str> = ["L0", "L1", "L1'", "L2", "L3", "L4"].into();
     let oracles: BTreeSet<&str> = ["O1", "O2", "O3", "O4", "O5"].into();
     let statuses: BTreeSet<&str> = ["has", "partial", "todo", "corpus", "wontfix"].into();
     let stages: BTreeSet<&str> = ["P0", "P1", "P2", "P3", "P4", "P5"].into();
-
     let mut seen = BTreeSet::new();
     let mut problems = Vec::new();
     for case in &registry.cases {
@@ -587,7 +544,6 @@ fn every_registered_test_exists() {
     );
 }
 
-/// 计划 §4 的各组（A–J 与原地宏对 U）都要在表里，每组至少一条——某一组被整组删掉不该是没声音的事。
 #[test]
 fn every_plan_group_is_registered() {
     let registry = registry();
@@ -598,15 +554,10 @@ fn every_plan_group_is_registered() {
     for group in [
         "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "M", "T", "U",
     ] {
-        assert!(
-            per_group.get(group).copied().unwrap_or(0) > 0,
-            "组 {group} 一条案例都没有：{per_group:?}"
-        );
+        assert!(per_group.get(group).copied().unwrap_or(0) > 0, "组 {group} 一条案例都没有：{per_group:?}");
     }
 }
 
-/// `change_types` 只用总表里有的编号；`suite:` 资产对得上套件清单：清单里每个用例恰好挂在一条案例下，
-/// 而且就是它 `registration` 指的那条——清单和登记表只改了一边时这里先红。
 #[test]
 fn change_types_and_assets_are_consistent() {
     #[derive(Deserialize)]
@@ -628,7 +579,6 @@ fn change_types_and_assets_are_consistent() {
         .iter()
         .map(|case| (case.id.as_str(), case.registration.as_str()))
         .collect();
-
     let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut problems = Vec::new();
     for case in &registry.cases {
@@ -649,9 +599,7 @@ fn change_types_and_assets_are_consistent() {
                     match registration.get(name) {
                         None => problems.push(format!("{id}: 套件清单里没有用例 {name:?}")),
                         Some(reg) if id.strip_prefix("INC-") != Some(*reg) => {
-                            problems.push(format!(
-                                "{id}: 套件用例 {name} 登记在 {reg}，与挂靠的案例不一致"
-                            ));
+                            problems.push(format!("{id}: 套件用例 {name} 登记在 {reg}，与挂靠的案例不一致"));
                         }
                         Some(_) => {}
                     }
@@ -679,12 +627,8 @@ fn change_types_and_assets_are_consistent() {
     );
 }
 
-/// 片段里一条腿：宏的相对路径，可以带 `@库号` 或 `@库号+库号`。
-fn fragment_macro_path(leg: &str) -> &str {
-    leg.split_once('@').map_or(leg, |(path, _)| path)
-}
+fn fragment_macro_path(leg: &str) -> &str { leg.split_once('@').map_or(leg, |(path, _)| path) }
 
-/// `"x"` → `["x"]`，`["a", "b"]` → 两条，其余（`null`、缺席）→ 空。
 fn fragment_strings(value: &serde_json::Value) -> Vec<String> {
     match value {
         serde_json::Value::String(text) => vec![text.clone()],
@@ -696,7 +640,6 @@ fn fragment_strings(value: &serde_json::Value) -> Vec<String> {
     }
 }
 
-/// 片段的用例号：变更类型的格号（不带 `CT-`、不补零）加短名，小写字母、数字、短横。
 fn is_fragment_case_id(id: &str) -> bool {
     let Some((cell, short)) = id.split_once('-') else {
         return false;
@@ -710,12 +653,9 @@ fn is_fragment_case_id(id: &str) -> bool {
 }
 
 /// 清单片段（`manifest.d/*.json`）自身站得住：用例号全套唯一（连主清单一起）、宏文件都在、变更类型与取值在定义域里。
-/// 新用例先落在片段里、还没挂到登记表的案例下，所以这里不要求它们出现在 `assets` 里；写了 `registration` 的要指得到。
-/// 规矩与 `scripts/e3d/increment_suite/SuiteManifest.ps1` 的核对一致，两边要一起改。
 #[test]
 fn manifest_fragments_are_well_formed() {
     use serde_json::Value;
-
     let suite_dir = repo().join("scripts/e3d/increment_suite");
     let main_text = fs::read_to_string(suite_dir.join("suite-manifest.json"))
         .expect("read scripts/e3d/increment_suite/suite-manifest.json");
@@ -731,7 +671,6 @@ fn manifest_fragments_are_well_formed() {
     let nets = ["modified", "cancelled", "deleted", "unchanged", "added"];
     let statuses = ["draft", "macro_ok", "verified", "known_gap"];
     let macro_exists = |leg: &str| suite_dir.join(fragment_macro_path(leg)).is_file();
-
     let mut files: Vec<PathBuf> = fs::read_dir(suite_dir.join("manifest.d"))
         .map(|entries| {
             entries
@@ -742,14 +681,12 @@ fn manifest_fragments_are_well_formed() {
         })
         .unwrap_or_default();
     files.sort();
-
     let mut problems = Vec::new();
     for path in &files {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_string();
+            .unwrap_or_default().to_string();
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) => {
@@ -772,10 +709,7 @@ fn manifest_fragments_are_well_formed() {
             problems.push(format!("{name}: 文件名要是 <T1|T2|…>-<主题>.json"));
         }
         if fragment["owner"].as_str() != Some(prefix) {
-            problems.push(format!(
-                "{name}: owner {:?} 与文件名前缀 {prefix:?} 不一致",
-                fragment["owner"]
-            ));
+            problems.push(format!("{name}: owner {:?} 与文件名前缀 {prefix:?} 不一致", fragment["owner"]));
         }
         if fragment["version"].as_u64() != Some(1) {
             problems.push(format!("{name}: version 要是 1"));
@@ -812,9 +746,7 @@ fn manifest_fragments_are_well_formed() {
             let id = case["id"].as_str().unwrap_or_default();
             let place = format!("{name} 的 {id}");
             if !is_fragment_case_id(id) {
-                problems.push(format!(
-                    "{place}: 用例号要是 <格号>-<短名>（如 D5-pjoi-only）"
-                ));
+                problems.push(format!("{place}: 用例号要是 <格号>-<短名>（如 D5-pjoi-only）"));
             }
             if let Some(other) = seen.insert(id.to_string(), name.clone()) {
                 problems.push(format!("{place}: 用例号和 {other} 里的撞了"));
@@ -855,9 +787,7 @@ fn manifest_fragments_are_well_formed() {
             }
             for code in &change_types {
                 if !is_known_change_type(code) {
-                    problems.push(format!(
-                        "{place}: 变更类型 {code:?} 不是总表里的 CT-<族><n>"
-                    ));
+                    problems.push(format!("{place}: 变更类型 {code:?} 不是总表里的 CT-<族><n>"));
                 }
             }
             let net = case["expected_net"].as_str().unwrap_or_default();
@@ -879,9 +809,7 @@ fn manifest_fragments_are_well_formed() {
                     format!("INC-{registration}")
                 };
                 if !registered.contains(inc.as_str()) {
-                    problems.push(format!(
-                        "{place}: registration {registration:?} 不是登记表里的案例"
-                    ));
+                    problems.push(format!("{place}: registration {registration:?} 不是登记表里的案例"));
                 }
             }
         }
@@ -893,18 +821,6 @@ fn manifest_fragments_are_well_formed() {
     );
 }
 
-/// TH-4（`docs/plans/2026-11-03-increment-test-suite-hardening-plan.md` /
-/// `docs/plans/2026-11-16-increment-test-completion-spec.md` §WP-T2）：
-/// 纯函数核查登记表 `replay:<name>` 引用与回放用例 `registry` 字段的双向映射。
-///
-/// - `registered_ids`：登记表里全部已知的 `INC-*` 案例编号；
-/// - `registry_replay_refs`：登记表各案例引用的 `replay:<name>`（`INC-*` → `<name>` 集合）；
-/// - `replay_case_registries`：回放用例 JSON 中声明的 `registry` 字段（`<name>` → 条目列表）。
-///
-/// 规则：
-/// 1. 用例 `registry` 条目只允许 `INC-*` 或 `GH-<纯数字>`（GitHub issue，如 `GH-170`，只查形状、不参与互查）；
-/// 2. 反向（`<-`）：用例 `registry` 声明了 `INC-X`，则 `INC-X` 必须在登记表里且其 `tests` 引用了 `replay:<name>`；
-/// 3. 正向（`->`）：登记表 `INC-X` 引用了 `replay:<name>`，则 `<name>` 必须存在且其 `registry` 声明了 `INC-X`。
 fn check_replay_registry_bijection(
     registered_ids: &BTreeSet<String>,
     registry_replay_refs: &BTreeMap<String, BTreeSet<String>>,
@@ -931,9 +847,7 @@ fn check_replay_registry_bijection(
                     ));
                 }
             } else {
-                problems.push(format!(
-                    "{name}: registry {entry:?} 不是 INC-* 或 GH-<数字>"
-                ));
+                problems.push(format!("{name}: registry {entry:?} 不是 INC-* 或 GH-<数字>"));
             }
         }
     }
@@ -961,10 +875,7 @@ fn replay_cases_and_registry_references_match_bidirectionally() {
     for case in &registry.cases {
         for test in &case.tests {
             if let Some(name) = test.strip_prefix("replay:") {
-                registry_replay_refs
-                    .entry(case.id.clone())
-                    .or_default()
-                    .insert(name.to_string());
+                registry_replay_refs.entry(case.id.clone()).or_default().insert(name.to_string());
             }
         }
     }
@@ -980,16 +891,12 @@ fn replay_cases_and_registry_references_match_bidirectionally() {
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string();
+                .unwrap_or_default().to_string();
             let doc: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(&path).expect("read replay case"))
-                    .expect("replay case parses");
+                serde_json::from_str(&fs::read_to_string(&path).expect("read replay case")).expect("replay case parses");
             let name = doc["name"].as_str().unwrap_or_default().to_string();
             if name != stem {
-                file_problems.push(format!(
-                    "{stem}.json: name 字段 {name:?} 与文件名不一致"
-                ));
+                file_problems.push(format!("{stem}.json: name 字段 {name:?} 与文件名不一致"));
             }
             let declared: Vec<String> = doc["registry"]
                 .as_array()
@@ -1004,11 +911,7 @@ fn replay_cases_and_registry_references_match_bidirectionally() {
     }
 
     let mut problems = file_problems;
-    problems.extend(check_replay_registry_bijection(
-        &registered_ids,
-        &registry_replay_refs,
-        &replay_case_registries,
-    ));
+    problems.extend(check_replay_registry_bijection(&registered_ids, &registry_replay_refs, &replay_case_registries));
     assert!(
         problems.is_empty(),
         "登记表与回放用例 registry 双向互查失败：\n{}",
@@ -1016,8 +919,6 @@ fn replay_cases_and_registry_references_match_bidirectionally() {
     );
 }
 
-/// TH-4 正例自测：双向对称的 `INC-*` 与 `replay:<name>` 放行；
-/// 非 `INC-*` 的 GitHub issue 标识（如 `GH-170`）合法放行且不要求登记表反指。
 #[test]
 fn replay_registry_bijection_accepts_symmetric_pairs_and_github_issue_ids() {
     let registered_ids: BTreeSet<String> = ["INC-A06".into(), "INC-B06".into()].into();
@@ -1031,16 +932,8 @@ fn replay_registry_bijection_accepts_symmetric_pairs_and_github_issue_ids() {
         ("t4-retry".into(), vec!["GH-170".into()]),
     ]
     .into();
-
-    let problems = check_replay_registry_bijection(
-        &registered_ids,
-        &registry_replay_refs,
-        &replay_case_registries,
-    );
-    assert!(
-        problems.is_empty(),
-        "对称映射与 GH-<数字> 应放行，实际报错：{problems:?}"
-    );
+    let problems = check_replay_registry_bijection(&registered_ids, &registry_replay_refs, &replay_case_registries);
+    assert!(problems.is_empty(), "对称映射与 GH-<数字> 应放行，实际报错：{problems:?}");
 }
 
 /// TH-4 负向自测：正向缺失（登记表引了 `replay:X` 但 `X.json` 没列该 `INC-*`）、
@@ -1049,11 +942,9 @@ fn replay_registry_bijection_accepts_symmetric_pairs_and_github_issue_ids() {
 fn replay_registry_bijection_rejects_one_way_drift_in_both_directions() {
     // 1. 正向缺失：INC-A06 引用 replay:chain-x，但 chain-x.json 的 registry 没列 INC-A06。
     let registered_ids: BTreeSet<String> = ["INC-A06".into(), "INC-B06".into()].into();
-    let forward_refs: BTreeMap<String, BTreeSet<String>> =
-        [("INC-A06".into(), ["chain-x".into()].into())].into();
+    let forward_refs: BTreeMap<String, BTreeSet<String>> = [("INC-A06".into(), ["chain-x".into()].into())].into();
     let forward_cases: BTreeMap<String, Vec<String>> = [("chain-x".into(), vec![])].into();
-    let forward_errors =
-        check_replay_registry_bijection(&registered_ids, &forward_refs, &forward_cases);
+    let forward_errors = check_replay_registry_bijection(&registered_ids, &forward_refs, &forward_cases);
     assert!(
         forward_errors
             .iter()
@@ -1063,18 +954,14 @@ fn replay_registry_bijection_rejects_one_way_drift_in_both_directions() {
 
     // 2. 反向缺失：chain-y.json 列了 INC-B06，但登记表 INC-B06 没引用 replay:chain-y。
     let backward_refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let backward_cases: BTreeMap<String, Vec<String>> =
-        [("chain-y".into(), vec!["INC-B06".into()])].into();
-    let backward_errors =
-        check_replay_registry_bijection(&registered_ids, &backward_refs, &backward_cases);
+    let backward_cases: BTreeMap<String, Vec<String>> = [("chain-y".into(), vec!["INC-B06".into()])].into();
+    let backward_errors = check_replay_registry_bijection(&registered_ids, &backward_refs, &backward_cases);
     assert!(
         backward_errors
             .iter()
             .any(|e| e.contains("反向缺失") && e.contains("INC-B06 <- chain-y")),
         "反向缺失必须报错，实际：{backward_errors:?}"
     );
-
-    // 3. 形状错误与未知引用：非数字 GH-*、未知前缀、未登记 INC-*、缺失的回放用例均应报错。
     let invalid_refs: BTreeMap<String, BTreeSet<String>> =
         [("INC-A06".into(), ["missing-chain".into()].into())].into();
     let invalid_cases: BTreeMap<String, Vec<String>> = [(
@@ -1082,13 +969,8 @@ fn replay_registry_bijection_rejects_one_way_drift_in_both_directions() {
         vec!["GH-abc".into(), "ISSUE-1".into(), "INC-Z99".into()],
     )]
     .into();
-    let invalid_errors =
-        check_replay_registry_bijection(&registered_ids, &invalid_refs, &invalid_cases);
-    assert_eq!(
-        invalid_errors.len(),
-        4,
-        "4 类非法输入都应逐条报错，实际：{invalid_errors:?}"
-    );
+    let invalid_errors = check_replay_registry_bijection(&registered_ids, &invalid_refs, &invalid_cases);
+    assert_eq!(invalid_errors.len(), 4, "4 类非法输入都应逐条报错，实际：{invalid_errors:?}");
 }
 
 /// R3 正例：`has_fn` / `inspect_test_fn` 正确识别 `#[test]`、`#[tokio::test]`（含参数）、
@@ -1122,7 +1004,6 @@ fn has_fn_recognizes_test_tokio_test_and_ignore_attributes() {
 
         #[test] fn inline_test() {}
     "#;
-
     assert!(has_fn(source, "plain_unit_test"));
     assert_eq!(
         inspect_test_fn(source, "plain_unit_test"),
@@ -1196,7 +1077,6 @@ fn has_fn_rejects_comments_plain_functions_and_non_test_attributes() {
         #[test]
         fn prefix_match_longer_name() {}
     "##;
-
     for rejected in [
         "ordinary_helper",
         "helper_right_after_real_test",
@@ -1209,13 +1089,9 @@ fn has_fn_rejects_comments_plain_functions_and_non_test_attributes() {
         "inside_raw_string",
         "prefix_match",
     ] {
-        assert!(
-            !has_fn(source, rejected),
-            "反例 {rejected:?} 不该被 has_fn 当成真测试"
-        );
+        assert!(!has_fn(source, rejected), "反例 {rejected:?} 不该被 has_fn 当成真测试");
     }
 
-    // 同文件前面出现注释/普通函数，后面另有同名真测试时仍应能找到后面的真测试。
     let shadowed = r#"
         // fn shadowed_name() {}
         fn shadowed_name_helper() {}

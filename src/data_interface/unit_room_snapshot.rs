@@ -1,16 +1,12 @@
 //! 交付单元的房间归属快照：一批开工前、任务等到刷盘 ACK 之后各读一次，进单元回执的 `rooms_before` / `rooms_after`
 //! （增量记录页「房间 前 → 后」，计划 2026-10-24 W1）。「后」为什么要等刷盘：本进程的房间边是 write-behind 刷盘时
 //! 重算 / 随模型行落库的，单元收尾那一刻库上还是旧边（GitHub #71，`batch_worker::snapshot_rooms_after`）。
-//!
 //! 房间归属是库上的 `panel -> room_relate -> element` 边（ADR-073 D1 / D4），生成根落库那一事务里先删后插。
 //! 「之前在哪」在删边那一刻就没了，事后问 `e3d.room.lookup` 只拿得到「之后」——所以必须在开工之前读一遍。
 //! 读的是本库权威面 `SUL_DB`，按根聚合（根自己 + `anc` 下的全部构件）。不读投影：投影里的边是这进程刚算的
 //! 「后」，而「前」就是库上那份。
-//!
 //! 不读的场合（回执里两格都缺席，前端不画）：本进程算不了房间；读透形态（边在进程 store，不在 `SUL_DB`）；
 //! 一批超过 [`MAX_ROOTS`] 根（初始化 / 整库重建：那不是「一轮增量改了什么」的账，每根多两次往返也不值）。
-//! 读失败只记日志，不拦批次。
-//!
 //! 边怎么读（GitHub #66）：按构件走**边目标** `type::thing('pe', …)<-room_relate`（计划 `Iterate Edges`），不按 `out`
 //! 过滤 `room_relate` 表——`out` 够不着 `unique_room_relate (in, out)` 的前缀，那一句是整表扫（`Iterate Table`），
 //! 夹具 15.7 万条边上实测 694 ms / 句 vs 边目标 0.4 ms；第一版每构件一句扫表，7997 一窗 60 根 1117 构件前后两次快照吃掉
@@ -56,8 +52,6 @@ struct Edge {
 }
 
 /// 按根拍一次快照：`a/b` → 这根此刻挂在哪些房间。**不带门**——调用方先用 [`gate_skips`]
-/// 判一次（同一批任务的前后两次快照必须用同一份形态，所以形态由调用方给），再决定要不要拍。
-/// 调用方把「没有这根」当「没拍」，回执里那一格缺席；拍了但没有房间的根是 `Some(vec![])`。
 pub(crate) async fn snapshot_on(
     db: &Surreal<Any>,
     roots: &[String],
@@ -145,8 +139,6 @@ mod tests {
         db
     }
 
-    /// 根名下的构件按 `anc` 与 `in` 两路收齐，根自己也算；边按 (房间, 面板) 归并数构件；
-    /// 没有边的根是 `Some(vec![])`（拍了、不属于任何房间），解不出的根不进表。
     #[tokio::test]
     async fn a_root_snapshot_counts_members_per_room_and_panel() {
         let db = mem_db().await;
@@ -188,13 +180,11 @@ mod tests {
         );
         let production = include_str!("unit_room_snapshot.rs")
             .split_once("#[cfg(test)]")
-            .unwrap()
-            .0;
+            .unwrap().0;
         assert!(
             !production.contains("FROM room_relate WHERE"),
             "按 out 过滤是整表扫，不许回来"
         );
-
         let snap = snapshot_on(
             &db,
             &[
@@ -228,7 +218,6 @@ mod tests {
         assert!(!snap.contains_key("garbage"));
     }
 
-    /// 门：空表、超过根数上限都不读库（回空表，回执里缺席）。
     #[test]
     fn the_gate_skips_empty_and_oversized_batches() {
         let face = crate::options::DataFace::Ingest;
@@ -248,9 +237,6 @@ mod tests {
             gate_skips(&one, false, crate::options::DataFace::Ingest),
             "房间归属关掉不读库"
         );
-        assert!(
-            gate_skips(&one, true, crate::options::DataFace::ReadThrough),
-            "读透形态不读库"
-        );
+        assert!(gate_skips(&one, true, crate::options::DataFace::ReadThrough), "读透形态不读库");
     }
 }

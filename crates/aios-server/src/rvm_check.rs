@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use aios_database::data_interface::task_registry::TaskRegistry;
 use aios_database::rvm_check::{
-    self, RunInput, artifact_path, failed_report, prepare_preflight, prepare_run, project_defaults,
+    RunInput, artifact_path, failed_report, prepare_preflight, prepare_run, project_defaults,
     resolve_tools, rvm_check_busy, task_state_for,
 };
 use crate::handlers::{ProjectReq, resolve_identity};
@@ -213,13 +213,11 @@ async fn store_failed_run(
     started_at: String,
 ) {
     let report = failed_report("resolve", &spec.refno, message, Default::default());
-    let outcome =
-        aios_database::rvm_check::ExecuteOutcome::failed(report, spec.tools.work_dir.join(task_id));
+    let outcome = aios_database::rvm_check::ExecuteOutcome::failed(report, spec.tools.work_dir.join(task_id));
     store_run(outcome.run_facts(task_id, project, spec, Some(started_at))).await;
 }
 
 /// 四个查询接口共用：应答体由 [`aios_database::rvm_check::store::answer_on`] 定，命令行 `rvm-check-query`
-/// 给的是同一份形状。
 async fn answer(query: aios_database::rvm_check::store::Query) -> Result<Json<Value>, ApiError> {
     aios_database::rvm_check::store::answer(&query)
         .await
@@ -229,8 +227,6 @@ async fn answer(query: aios_database::rvm_check::store::Query) -> Result<Json<Va
 
 /// `GET /api/v1/rvm-check/history?refno=&root_refno=&unit=&dbnum=&verdict=&status=&source=&batch_id=&scoped=&before=&limit=`：
 /// 库里的历次比对（一个根 / 单元一行），最新在前。`root_refno` 给上级 SITE / APPLDW，
-/// 取它自己那一行加它下面的全部单元。`scoped=true` 只看只核对了一块的运行，`false` 只看整单元
-/// （GitHub #130）；应答里局部运行带 `scope_kind` / `scope_refno`。
 pub async fn history(
     State(state): State<AppState>,
     axum::extract::Query(filter): axum::extract::Query<aios_database::rvm_check::store::RunFilter>,
@@ -241,7 +237,6 @@ pub async fn history(
 
 /// `GET /api/v1/rvm-check/rollup?batch_id=&dbnum=&root_refno=&scoped=&…`（条件同 `history`）：
 /// 批量结果按上级根汇总，每批每个根每种跑法一行：单元数、各终态个数、计数合计、没过的单元。
-/// 只核对了一块的运行另成 `mode = "scope"`，不进整单元那一行（GitHub #130）。
 pub async fn rollup(
     State(state): State<AppState>,
     axum::extract::Query(filter): axum::extract::Query<aios_database::rvm_check::store::RunFilter>,
@@ -271,7 +266,6 @@ pub async fn reasons(
 
 /// `GET /api/v1/rvm-check/elements?refno=&unit_refno=&root_refno=&dbnum=&batch_id=&run_id=&source=&noun=&grade=&severity=&passed=&kind_match=&derived=&refno_resolved=&limit=&offset=`：
 /// 构件级结果（`rvm_check_element`）：一个带几何的构件一行，通过的也有。`refno` 给构件自己的 refno，
-/// 取它那一行加记在它名下的派生件（隐式管身）。应答 `{count, more, rows}`，按记录 id 的顺序翻页。
 pub async fn elements(
     State(state): State<AppState>,
     axum::extract::Query(filter): axum::extract::Query<aios_database::rvm_check::store::ElementFilter>,
@@ -290,10 +284,7 @@ pub async fn element_grades(
     answer(aios_database::rvm_check::store::Query::ElementGrades(filter)).await
 }
 
-pub async fn get_run(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+pub async fn get_run(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let entry = state
         .tasks
         .get(&id)

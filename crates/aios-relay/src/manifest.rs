@@ -1,22 +1,7 @@
 //! 对账清单（relay-hardening P1-1，2026-11-06）。
-//!
 //! 此前补课只靠 broker 的 retained 消息（单 topic 只留全网最后一条）和「下一次变更再广播」：
-//! 站点离线期间多个库的变更只能收到最后一条，新站点首次全量靠人工拷工程，漏收没有任何自愈路径。
-//! 现在每站把「我有哪些自有库、各到哪个 sesno、CBA 在哪、我手里各库的水位」以 retained 消息发到
-//! `Sync/E3d/<group_id>/manifest/<location>`（QoS 2）：
-//!
-//! - **发布**（[`maybe_publish`]，由中继轮询每轮末尾调）：激活后首轮、每次广播成功后、收包推进了本站水位后的
-//!   下一轮（[`note_held_changed`]），以及每 `relay_manifest_interval`（缺省 300 s）一次；
-//!   `POST /api/remote-sync/relay/push` 用 [`request_push`] 提前唤醒。`owned` 只含自有库（`location_dbs`），发之前保证每个自有库都有当前 sesno 的版本化 CBA
-//!   （没有就现压一份），源文件 hash 按 `mtime:size` 指纹缓存在 `relay_source_cache`；`held` 是本站全部水位。
-//! - **接收**（[`handle_incoming`]）：验签 → 存 `relay_peers` → [`reconcile`]：对方自有库、本站水位落后
-//!   （或根本没有这个文件）→ 入收件箱（去重 / 刷新由收件箱负责；`dead` 行会因新的 msg_id 重新排队）。
 //!   本站没有这个文件时按清单里的 `project` + `rel_path` 推出落盘路径——**新站点首次全量**就是这么来的。
-//! - **对端视图**（[`peers_view`]）：`GET /api/remote-sync/peers` 把每个对端的身份、最近清单时刻、对我每个
 //!   自有库的滞后（我最近广播的 sesno − 对方水位）与冲突（`duplicate_location` / `dbnums_overlap`）算出来，
-//!   不需要站点间 HTTP 互访。
-//!
-//! 线格式独立于 `SyncE3dFileMsg`；`sig` 规则同 [`super::signing`]。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -32,7 +17,7 @@ use tokio::sync::Notify;
 
 use super::config::{self, RelayConfig};
 use super::context::RelayContext;
-use super::db_index::{self, DbIndexStore};
+use super::db_index::{self};
 use super::file_sync::MqttFilePublisher;
 use super::inbox::{self, InboxItem};
 use super::ledger;
@@ -87,14 +72,10 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn topic(&self) -> String {
-        topics::manifest_topic(&self.group_id, &self.location)
-    }
+    pub fn topic(&self) -> String { topics::manifest_topic(&self.group_id, &self.location) }
 }
 
-fn host_key(value: &str) -> &str {
-    value.trim().trim_end_matches('/')
-}
+fn host_key(value: &str) -> &str { value.trim().trim_end_matches('/') }
 
 fn hosts_differ(left: &str, right: &str) -> bool {
     let left = host_key(left);
@@ -118,15 +99,11 @@ fn manifest_topic_parts(topic: &str) -> Option<(&str, &str)> {
     Some((group, location))
 }
 
-// ---------------------------------------------------------------------------
 // 发布
-// ---------------------------------------------------------------------------
 
 static PUSH_REQUEST: OnceLock<Notify> = OnceLock::new();
 
-fn push_notify() -> &'static Notify {
-    PUSH_REQUEST.get_or_init(Notify::new)
-}
+fn push_notify() -> &'static Notify { PUSH_REQUEST.get_or_init(Notify::new) }
 
 /// `POST relay/push`：让中继轮询立刻醒来并重发清单。
 pub fn request_push() {
@@ -141,14 +118,11 @@ pub async fn wait_push_request() {
 static HELD_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// 收包推进了本站水位（清单的 `held` 变了）：下一轮就重发清单。对端的「对端」面板按 `held` 算本站滞后，
-/// 只等周期发布的话，本站追上之后对端还要看着 `behind` / `never_received` 最多一个 `relay_manifest_interval`。
 pub fn note_held_changed() {
     HELD_CHANGED.store(true, Ordering::Relaxed);
 }
 
-fn take_held_changed() -> bool {
-    HELD_CHANGED.swap(false, Ordering::Relaxed)
-}
+fn take_held_changed() -> bool { HELD_CHANGED.swap(false, Ordering::Relaxed) }
 
 /// 轮询侧的发布节拍。
 #[derive(Debug, Default)]
@@ -200,7 +174,6 @@ impl PublishState {
 }
 
 /// 轮询每轮末尾调：到点 / 刚广播过 / 被 `request_push` 唤醒 / 收包推进了水位才真发。
-/// 自有库、工程根、档案地址都用这一次激活的配置，不再重读别的 toml。
 pub async fn maybe_publish(
     publisher: &MqttFilePublisher,
     config: &RelayConfig,
@@ -246,14 +219,6 @@ pub async fn maybe_publish(
 }
 
 /// 组装本站清单：自有库逐个登记**已确认的版本**（= 本站水位，即轮询已判定并广播过 / 基线记下的 sesno），
-/// 保证那一版有版本化 CBA、算（或取缓存）源文件 hash；水位整表带上。
-///
-/// 为什么登记水位而不是索引里的 latest sesno（relay-sim 2026-11-07 改）：索引在每轮开头刷新、清单在同一轮末尾
-/// 发，而轮询对「sesno 前进了但指纹刚变」的文件要再等一轮去抖才广播——拿索引值发清单，就会在去抖期间把
-/// 一个可能还在被 E3D 写的文件压成 CBA 推给对端，还绕开了台账（对端落了 sesno N，本站 outbound 却没有 N 的
-/// 行）。清单只描述本站已经正式广播过的东西，增量走 `Sync/E3d` 消息、清单只做补课与对账，两条路径口径一致。
-/// 文件已前进但还没广播（水位 < latest）时：缓存里有水位那一版的 hash / CBA 就照登记，没有（CBA 被清掉）就本轮
-/// 跳过这一项——下一轮广播成功后清单会跟上。
 pub async fn build(
     config: &RelayConfig,
     paths: &RelayPaths,
@@ -286,12 +251,10 @@ pub async fn build(
         let cached = load_cache_at(paths.sqlite.clone(), record.dbnum).await;
         let (hash, cba_name) = match cached {
             // 缓存里就是已确认那一版（广播 / 上次基线时记的）且 CBA 还在：直接用，不管文件此后有没有前进——
-            // 版本 N 的内容在它被广播那一刻就定了，清单描述的就是那份 CBA
             Some(c) if c.sesno == confirmed && archives_dir.join(&c.cba_name).exists() => (c.hash, c.cba_name),
             _ => {
                 // 没有已确认版本的 CBA（基线之后还没广播过、或 CBA 被清掉）：只有文件**现在**确实就是已确认的版本才现压一份。
                 // 判断用 e3d-io 读文件本身，不用 db_index 轮次开头扫到的 latest_sesno——同一轮里 E3D 可能已经提交了新会话
-                //（relay-sim-regions R1 复现：把 N+1 的内容压成 N 的 CBA，对端落下来 sesno_mismatch: declared=N seen=N+1 hash=ok）
                 let probe = path.clone();
                 let actual = tokio::task::spawn_blocking(move || ledger::latest_sesno_of(&probe)).await.ok().flatten();
                 if actual != Some(confirmed) {
@@ -314,10 +277,7 @@ pub async fn build(
                 // 压缩期间文件变了（E3D 正好 SAVEWORK）→ 这份 CBA 不可信，不登记也不缓存，下一轮再来
                 let after = db_index::file_fingerprint(&path).unwrap_or_default();
                 if after != fingerprint {
-                    log::warn!(
-                        "relay-manifest {}: 压缩期间文件被改写（指纹 {fingerprint} → {after}），本轮不登记这个库",
-                        record.file_name
-                    );
+                    log::warn!("relay-manifest {}: 压缩期间文件被改写（指纹 {fingerprint} → {after}），本轮不登记这个库", record.file_name);
                     continue;
                 }
                 store_cache_at(
@@ -341,12 +301,7 @@ pub async fn build(
             rel_path,
             sesno: confirmed,
             hash,
-            url: signing::tokenized_url(
-                &config.archives_url(),
-                &cba_name,
-                config.shared_secret_opt(),
-                now_secs,
-            ),
+            url: signing::tokenized_url(&config.archives_url(), &cba_name, config.shared_secret_opt(), now_secs),
         });
     }
     owned.sort_by_key(|e| e.dbnum);
@@ -404,11 +359,7 @@ async fn load_cache_at(sqlite_path: PathBuf, dbnum: u32) -> Option<SourceCache> 
             "SELECT sesno, hash, cba_name FROM relay_source_cache WHERE dbnum = ?1",
             params![dbnum],
             |row| {
-                Ok(SourceCache {
-                    sesno: row.get::<_, i64>(0)? as u32,
-                    hash: row.get(1)?,
-                    cba_name: row.get(2)?,
-                })
+                Ok(SourceCache { sesno: row.get::<_, i64>(0)? as u32, hash: row.get(1)?, cba_name: row.get(2)?, })
             },
         )
         .optional()
@@ -450,15 +401,9 @@ pub(crate) async fn store_cache_at(
     }
 }
 
-// ---------------------------------------------------------------------------
 // 接收 + 对账
-// ---------------------------------------------------------------------------
 
 /// 收到一条清单：验签 → 组 / 回声 → 存 `relay_peers` → 对账入收件箱。
-/// 组不对：`outcome = rejected`，`detail` 含 `group_mismatch`，不对账。
-/// 本站 location 的回声丢掉；`file_server_host` 不是本站的则记 `duplicate_location`。
-/// 本站自己的回声（地址对得上）则清掉重名警告。换走 location 之后，旧主题上留下的
-/// retained 清单地址仍是本站，不当成对端，避免 `peer_host_flip` 把警告再粘回去。
 pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]) {
     let manifest: Manifest = match serde_json::from_slice(payload) {
         Ok(parsed) => parsed,
@@ -469,10 +414,7 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
     };
     let (topic_group, topic_location) = manifest_topic_parts(topic).unwrap_or(("", ""));
     if !topic_location.is_empty() && !config::same_ident(topic_location, &manifest.location) {
-        log::warn!(
-            "relay-manifest 主题 {topic} 与清单 location={} 不一致，按清单内容记录",
-            manifest.location
-        );
+        log::warn!("relay-manifest 主题 {topic} 与清单 location={} 不一致，按清单内容记录", manifest.location);
     }
     let group_bad = (!topic_group.is_empty() && !config::same_ident(topic_group, &context.config.group_id))
         || !config::same_ident(&manifest.group_id, &context.config.group_id);
@@ -486,7 +428,6 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
         SignatureVerdict::Mismatch => Some("rejected: 清单签名校验不通过".to_string()),
     };
     // broker 按主题留最后一条 retained。本站改回不重名的 location 后，旧主题上仍是我们自己
-    // 发出的清单；若再当成对端，会改写 relay_peers，并因地址翻转重新记 duplicate_location。
     if self_host && !own_echo && sig_rejected.is_none() {
         if forget_stored_self_at(context.paths.sqlite.clone(), &manifest.location, &our_host).await {
             super::conflicts::clear_dbnums_overlap(&manifest.location);
@@ -653,13 +594,7 @@ pub struct LocalCopy {
 }
 
 /// 对账判定（纯函数，便于单测）：对方自有库中，本站该补哪些。
-///
-/// - 本站自有库（`own_dbs`）不收；
-/// - 本站有水位且 `>=` 对方 sesno 的，再看 `local`（按 file_name）：文件**不在盘上** → 仍补（水位在、文件丢了：
-///   被人删 / 盘换了）；水位**恰等于**对方 sesno 且本地 hash 与清单 hash 不同 → 仍补（同 sesno 内容被改坏 / 被旧
-///   备份盖掉 / 源站同 sesno 改写）；其余（本地更新、或同版同 hash）不收。`local` 里没有该文件的记录时按旧规则只比水位；
 /// - 文件在本站索引里 → 按索引路径落；不在 → 用 `project` / `rel_path` 在本站同名工程根下推出路径；
-///   本站没这个工程 → 跳过。
 pub fn plan_reconcile(
     manifest: &Manifest,
     own_dbs: &BTreeSet<u32>,
@@ -775,9 +710,6 @@ pub async fn reconcile(context: &RelayContext, manifest: &Manifest) -> usize {
 }
 
 /// 对方自有库里、本站副本已经对齐（水位够、文件在、无需修复）的，补上只读属性。
-///
-/// 收包落盘时会设只读，但各站从同一份工程起步时（部署包自带工程副本），第一次对账走的是「已经是这一份」的捷径、
-/// 不落盘，副本就一直可写，直到源站下一次改这个库；旧版本建起来的站点也是这样。`local` 只含水位够的条目。
 fn protect_current_copies(
     manifest: &Manifest,
     indexed: &BTreeMap<String, PathBuf>,
@@ -794,11 +726,7 @@ fn protect_current_copies(
             && !super::file_sync::is_readonly(path)
         {
             super::file_sync::set_readonly(path, true);
-            log::info!(
-                "relay-manifest 对账：{} 是 {} 的库、本站副本已对齐，设为只读",
-                entry.file_name,
-                manifest.location
-            );
+            log::info!("relay-manifest 对账：{} 是 {} 的库、本站副本已对齐，设为只读", entry.file_name, manifest.location);
         }
     }
 }
@@ -877,12 +805,7 @@ pub async fn load_peers_at(sqlite_path: PathBuf) -> Vec<StoredPeer> {
 }
 
 /// `GET /api/remote-sync/peers` 的响应体（纯函数部分 [`peers_view_from`]）。
-pub async fn peers_view_at(
-    sqlite_path: PathBuf,
-    own_group: &str,
-    own_location: &str,
-    own_dbs: &[u32],
-) -> Value {
+pub async fn peers_view_at(sqlite_path: PathBuf, own_group: &str, own_location: &str, own_dbs: &[u32]) -> Value {
     let peers = load_peers_at(sqlite_path.clone()).await;
     let last_broadcast: BTreeMap<u32, u32> = match tokio::task::spawn_blocking(move || {
         ledger::load_watermarks_ro_at(&sqlite_path)
@@ -898,7 +821,6 @@ pub async fn peers_view_at(
 }
 
 /// 把冲突簿里的（同 location 两实例、MQTT 互踢）并进 `warnings[]`，按 kind + location 去重。
-/// 单独成函数、不进 [`peers_view_from`]：后者是纯函数，单测不该受进程级登记簿影响。
 pub fn merge_conflict_warnings(view: &mut Value, conflicts: Vec<Value>) {
     let Some(warnings) = view.get_mut("warnings").and_then(Value::as_array_mut) else { return };
     for conflict in conflicts {
@@ -1064,14 +986,11 @@ mod tests {
         assert_eq!(items.iter().find(|i| i.file_name == "scb6000_0001").unwrap().target_path, None);
         let own_6000: BTreeSet<u32> = [6000].into_iter().collect();
         assert!(plan_reconcile(&m, &own_6000, &watermarks, &indexed, &roots, &local).iter().all(|i| i.file_name != "scb6000_0001"));
-
-        // rel_path 带 .. 的不落
         let mut evil = m.clone();
         evil.owned[1].rel_path = "../../etc/passwd".into();
         assert!(plan_reconcile(&evil, &own, &watermarks, &indexed, &roots, &local).iter().all(|i| i.file_name != "scb6001_0001"));
     }
 
-    /// relay-sim S5：水位够了但副本不对（同 sesno 内容改坏 / 文件被删）也要补；同版同 hash、或本地更新的不碰。
     #[test]
     fn plan_reconcile_repairs_damaged_or_missing_copies_at_or_above_watermark() {
         let m = manifest();
@@ -1087,8 +1006,6 @@ mod tests {
                 .filter(|i| i.file_name == "scb6000_0001")
                 .collect::<Vec<_>>()
         };
-
-        // 同 sesno、同 hash（大小写不敏感）→ 不补
         let mut local = BTreeMap::new();
         local.insert("scb6000_0001".to_string(), LocalCopy { present: true, hash: Some("H33".into()) });
         assert!(pick(&local).is_empty());
@@ -1099,13 +1016,11 @@ mod tests {
         assert_eq!(items[0].declared_sesno, Some(33));
         assert_eq!(items[0].declared_hash.as_deref(), Some("h33"));
         assert_eq!(items[0].target_path, None);
-        // 文件不在盘上 → 补，哪怕本地水位更高
         local.insert("scb6000_0001".to_string(), LocalCopy { present: false, hash: None });
         assert_eq!(pick(&local).len(), 1);
         let mut ahead = watermarks.clone();
         ahead.insert(6000, 40);
         assert_eq!(plan_reconcile(&m, &own, &ahead, &indexed, &roots, &local).iter().filter(|i| i.file_name == "scb6000_0001").count(), 1);
-        // 本地更新（水位 40 > 33）且文件在 → 不回退，哪怕 hash 不同
         local.insert("scb6000_0001".to_string(), LocalCopy { present: true, hash: Some("other".into()) });
         assert!(plan_reconcile(&m, &own, &ahead, &indexed, &roots, &local).iter().all(|i| i.file_name != "scb6000_0001"));
         // 算不出 hash（None）但文件在 → 按旧规则只比水位，不补
@@ -1120,7 +1035,6 @@ mod tests {
         assert_eq!((project.as_str(), rel.as_str()), ("SCB", "scb000/scb6000_0001"));
         let (project, rel) = relative_to_roots(Path::new("elsewhere/x_0001"), &roots);
         assert_eq!((project.as_str(), rel.as_str()), ("", "x_0001"));
-
         let m = manifest();
         assert_eq!(m.topic(), "Sync/E3d/scb-main/manifest/site-a");
         let value = serde_json::to_value(&m).unwrap();
@@ -1165,13 +1079,11 @@ mod tests {
         // 6001 同时在对方 location_dbs 里 → dbnums_overlap
         assert_eq!(view["warnings"][0]["kind"], "dbnums_overlap");
         assert_eq!(view["warnings"][0]["dbnums"], json!([6001]));
-
         let dup = peers_view_from("scb-main", "SITE-A", &[], &mine, &peers, now);
         assert_eq!(dup["warnings"][0]["kind"], "duplicate_location");
         assert_eq!(view["items"][0]["group_id"], "scb-main");
         assert_eq!(view["items"][0]["relay_version"], "0.1");
         assert_eq!(view["items"][0]["outcome"], "ok");
-
         let mut foreign = m.clone();
         foreign.group_id = "other-group".into();
         foreign.location = "site-c".into();
@@ -1223,7 +1135,6 @@ mod tests {
         serde_json::to_vec(&manifest).unwrap()
     }
 
-    /// location / 自有库改回去之后，旧冲突必须消退；本站留在旧主题上的清单不能再记一次。
     #[tokio::test]
     async fn changed_location_does_not_keep_a_stale_duplicate_warning() {
         let _guard = crate::conflicts::test_lock();
@@ -1231,7 +1142,6 @@ mod tests {
         let relay_paths = crate::paths::RelayPaths::under(dir.path().join("relay"));
         relay_paths.ensure_dirs().unwrap();
         crate::ledger::ensure_schema_blocking_at(&relay_paths.sqlite).unwrap();
-
         let mut config = RelayConfig::for_test("stkgrp", "stkb");
         config.shared_secret.clear();
         config.require_signature = false;
@@ -1246,17 +1156,14 @@ mod tests {
         };
         let peer_host = "http://10.9.9.9:9/api/v1/collab/archives";
         let topic = |location: &str| format!("Sync/E3d/stkgrp/manifest/{location}");
-
         handle_incoming(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002, 6003])).await;
         assert!(warns("dbnums_overlap", "stkp"), "库号重叠应当记上");
         handle_incoming(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002])).await;
         assert!(!warns("dbnums_overlap", "stkp"), "对端改回不重叠的库号后警告应消退");
-
         handle_incoming(&context, &topic("stkb"), &wire("stkb", peer_host, &[6002])).await;
         assert!(warns("duplicate_location", "stkb"), "本站主题上来了别人的地址");
         handle_incoming(&context, &topic("stkb"), &wire("stkb", &our_host, &[6003])).await;
         assert!(!warns("duplicate_location", "stkb"), "本站回声应当把重名警告清掉");
-
         handle_incoming(&context, &topic("stkp"), &wire("stkp", peer_host, &[6003, 6002])).await;
         assert!(warns("dbnums_overlap", "stkp"));
         handle_incoming(&context, &topic("stkp"), &wire("stkp", &our_host, &[6003, 6002])).await;
@@ -1265,7 +1172,6 @@ mod tests {
         let stored = peers.iter().find(|peer| peer.location == "stkp").expect("对端清单还在");
         assert!(stored.manifest.contains(peer_host), "不能用本站旧清单覆盖真实对端");
         assert!(!warns("duplicate_location", "stkp"), "本站旧清单不能记成地址翻转");
-
         let stale = wire("stkold", &our_host, &[6003]);
         {
             let conn = rusqlite::Connection::open(&relay_paths.sqlite).unwrap();
@@ -1295,7 +1201,6 @@ mod tests {
         let indexed = BTreeMap::new();
         let roots = vec![("SCB".to_string(), PathBuf::from(r"D:\project\SCB"))];
         let local = BTreeMap::new();
-
         for bad in [
             r"C:\Windows\evil.db",
             "C:/Windows/evil.db",
@@ -1315,7 +1220,6 @@ mod tests {
                 "rel_path={bad:?} 不应当生成落盘条目，实际得到: {items:?}"
             );
         }
-
         m.owned[1].rel_path = "sub/scb6001_0001".into();
         let items = plan_reconcile(&m, &own, &watermarks, &indexed, &roots, &local);
         let ok_item = items.iter().find(|i| i.file_name == "scb6001_0001").unwrap();

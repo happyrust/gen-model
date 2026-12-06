@@ -1,13 +1,5 @@
 //! `pipe_model::render::RenderedBatch` → `EleOperationData` 适配层。
-//!
 //! 语义与测试在 `pipe-model` crate（docs/specs/pipe-modeling.md）；这里只做
-//! 逐字段映射——DTO 本就按 `EleOperationDetail`/`EleData`/`ModifiedElement`
-//! 字段级同构设计（NAME 只进显式命名空间、noun 存 db1 哈希、children_changed
-//! 带旧新成员表），本文件不含任何编辑语义。
-//!
-//! 产出行投进既有 `terminal_persist_changes` 收口——终态合并、墓碑 tombstone、
-//! refno 复用退役行全部走收集器同一条道，不另立旁路。`sesno` 由调用方填
-//! （编辑事务的会话号归属规则与收集器窗口一致）。
 
 use crate::data_interface::ele_data::EleData;
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
@@ -31,7 +23,6 @@ pub fn edit_element_to_ele_data(el: &EditElement) -> EleData {
 }
 
 /// `EditModify` → `ModifiedElement`：diff 四面直搬，children delta 装箱；
-/// 本服务不发属性删除与 UDA 写，`deleted_*`/`uda_*` 面恒空。
 fn edit_modify_to_modified_element(m: &EditModify) -> ModifiedElement {
     ModifiedElement {
         current_data: edit_element_to_ele_data(&m.current),
@@ -72,14 +63,7 @@ pub fn edit_op_to_ele_operation(op: &EditOp, sesno: u32) -> EleOperationData {
 }
 
 /// 整批渲染结果 → 有序 `EleOperationData` 序列。
-///
-/// 返回值可直接按 `BTreeMap<sesno, Vec<EleOperationData>>` 进
-/// [`crate::data_interface::ele_ops::terminal_persist_changes`]；
-/// 确认项与警告不参与行渲染（`requires_confirm` 非空时调用方不应走到这里）。
-pub fn rendered_batch_to_ele_operations(
-    rendered: &RenderedBatch,
-    sesno: u32,
-) -> Vec<EleOperationData> {
+pub fn rendered_batch_to_ele_operations(rendered: &RenderedBatch, sesno: u32) -> Vec<EleOperationData> {
     rendered
         .ops
         .iter()
@@ -99,30 +83,14 @@ mod tests {
     /// 最小 PipeCatalog：只为适配测试喂基值（noun/owner/name/members/attrs 全空表）。
     struct FlatCatalog;
     impl PipeCatalog for FlatCatalog {
-        fn noun_of(&self, _: RefU64) -> Option<String> {
-            None
-        }
-        fn name_of(&self, _: RefU64) -> Option<String> {
-            None
-        }
-        fn owner_of(&self, _: RefU64) -> Option<RefU64> {
-            None
-        }
-        fn members_of(&self, _: RefU64) -> Vec<RefU64> {
-            Vec::new()
-        }
-        fn attr(&self, _: RefU64, _: &str) -> Option<NamedAttrValue> {
-            None
-        }
-        fn name_exists(&self, _: &str) -> bool {
-            false
-        }
-        fn writable(&self, _: RefU64) -> bool {
-            true
-        }
-        fn alloc_refno(&self, _: RefU64) -> RefU64 {
-            RefU64(1)
-        }
+        fn noun_of(&self, _: RefU64) -> Option<String> { None }
+        fn name_of(&self, _: RefU64) -> Option<String> { None }
+        fn owner_of(&self, _: RefU64) -> Option<RefU64> { None }
+        fn members_of(&self, _: RefU64) -> Vec<RefU64> { Vec::new() }
+        fn attr(&self, _: RefU64, _: &str) -> Option<NamedAttrValue> { None }
+        fn name_exists(&self, _: &str) -> bool { false }
+        fn writable(&self, _: RefU64) -> bool { true }
+        fn alloc_refno(&self, _: RefU64) -> RefU64 { RefU64(1) }
     }
 
     #[test]
@@ -134,9 +102,7 @@ mod tests {
             under: RefU64(50),
             name: Some("/P-1".into()),
             attrs: NamedAttrMap {
-                map: HashMap::from([("BORE".to_string(), NamedAttrValue::F32Type(100.0))])
-                    .into_iter()
-                    .collect(),
+                map: HashMap::from([("BORE".to_string(), NamedAttrValue::F32Type(100.0))]).into_iter().collect(),
             },
         });
         let rendered = render_batch(&batch, &FlatCatalog);
@@ -149,21 +115,15 @@ mod tests {
         };
         assert_eq!(data.owner, RefU64(50));
         assert_eq!(data.name, "/P-1");
-        // NAME 只在显式命名空间；隐式面只有 BORE。
         assert!(data.att_map().map.get("NAME").is_none());
-        assert_eq!(
-            data.explicit_attmap().map.get("NAME"),
-            Some(&NamedAttrValue::StringType("/P-1".into()))
-        );
+        assert_eq!(data.explicit_attmap().map.get("NAME"), Some(&NamedAttrValue::StringType("/P-1".into())));
         assert!(data.att_map().map.contains_key("BORE"));
     }
 
     #[test]
     fn delete_op_maps_to_deleted_detail() {
         let mut batch = MutationBatch::named("t");
-        batch.ops.push(MutationOp::Delete {
-            element: RefU64(77),
-        });
+        batch.ops.push(MutationOp::Delete { element: RefU64(77), });
         let rendered = render_batch(&batch, &FlatCatalog);
         let ops = rendered_batch_to_ele_operations(&rendered, 1);
         assert!(matches!(ops[0].detail, EleOperationDetail::Deleted));
@@ -172,11 +132,7 @@ mod tests {
     #[test]
     fn modify_carries_noun_name_and_children_delta() {
         let mut batch = MutationBatch::named("t");
-        batch.ops.push(MutationOp::Include {
-            element: RefU64(9),
-            into: RefU64(20),
-            order: Some(0),
-        });
+        batch.ops.push(MutationOp::Include { element: RefU64(9), into: RefU64(20), order: Some(0), });
         let rendered = render_batch(&batch, &FlatCatalog);
         let ops = rendered_batch_to_ele_operations(&rendered, 7);
         let EleOperationDetail::Modified(m) = &ops[0].detail else {

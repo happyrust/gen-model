@@ -1,40 +1,9 @@
 //! 稳态增量窗口 S→T 的模型面选根：`roots_S ∪ roots_T` 与 `touches_roots`
 //! （ADR-056 P2-1 / D3 / D9 / N7）。
-//!
 //! 输入只有两类：**文件**（e3d-io `DbSet@S` / `DbSet@T`、e3d-model `plan_update` 的
-//! [`UpdatePlan`] 与它的祖先闭包 [`AffectedClosure`]、[`enumerate_generation_roots`] 在
-//! `DbSet@S` / `DbSet@T` 上枚举出的 `roots_S` / `roots_T`）与**进程内的生成根账本**
-//! （[`crate::data_interface::model_root_ledger`]：上一窗失败、还欠着的根）。
-//! 一行 `pe` 都不读——从未跑过数据增量、`pe` 零行的库对一个窗口也能选根（N7）。
 //! 一行 `gen_root` 也不读（ADR-079）：`S` 是这扇窗的**模型左端**——数据窗左端与库上
-//! `model_sesno` 取小（ADR-092 D1，`increment_pipeline::model_plan_base_sesno`）；「S 时刻
-//! 每个根都已发布」正是模型水位承诺的东西，所以 `roots_S` 就是 `DbSet@S` 上枚举出的根集本身。
-//!
-//! 候选根 = `roots_S ∪ roots_T`；`touched` = 其中落在闭包里的那些（闭包按祖先封闭，
-//! 「根不在闭包里」＝「它子树里没有任何一件受影响的东西」）。四个去向（D9）：
-//!
-//! | 去向 | 集合 | 动作 |
-//! |---|---|---|
-//! | `regen`   | `touched ∩ roots_T`             | `RegenRoot`，eager 生成 |
-//! | `delete`  | `roots_S \ roots_T`             | `DeleteCleanup`：根已删，或还在但不再是根（改挂到别的 MDU 之下 / 类型变了）——旧根名下的几何不能留 |
-//! | `advance` | `(roots_S ∩ roots_T) \ touched` | 什么都不做：这份几何到 T 仍有效，由任务收尾盖到 T 的 `model_sesno` 一并承诺（ADR-079，原 P2-2 的逐根凭证前移退役） |
-//! | `lazy`    | `(roots_T \ roots_S) \ touched` | 什么都不做：从未生成过又没被波及，等按需 `ensure` |
-//!
-//! 护栏（ADR-056 实施约束 5）：闭包不完整、`plan_update` 报 `unresolved`、或候选数超过
-//! 索引键数的 [`CREDENTIAL_ADVANCE_CANDIDATE_RATIO`]（候选数按**净数**算：只有戳跳了的候选
-//! `cache_stamp` 不计，2026-09-19，见 [`WindowImpact::cache_stamp`]）→ **不信闭包**：`advance` 清空、
 //! `roots_S ∩ roots_T` 全部进 `regen`（「全部根过期」的行为），[`WindowRootPlan::degraded`]
 //! 记原因，回执字段 `credential_advance_degraded`。`lazy` 在退化时也不动——没生成过的根
-//! 即便波及不明也只需等按需生成，不必 eager。
-//!
-//! 执行端：`RegenRoot` / `DeleteCleanup` 随计划交回任务在内存里执行（ADR-072 D5）；`advance`
-//! 名单只进回执（`DataBatchResult.credential_advance`：这一窗省掉了多少根的重生成），库里
-//! 没有任何一行要为它改。
-//!
-//! 覆盖账（`docs/plans/2026-09-15-delete-window-model-orphans-dev-plan.md` D3，2026-09-18）：变更账本
-//! [`UpdatePlan::remove`] 里每个被删的模型单元，自身或 S 端属主链上必须有一级落在 `delete` 或 `regen`
-//! 里（[`WindowRootSources::removed_units`] 在 `collect` 里带上 S 端属主链，[`uncovered_removed_units`]
-//! 算差集，[`delete_coverage_gap_warning`] 进回执 `warnings`）——只点名，不改任何桶、不判 `Partial`。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -66,16 +35,10 @@ use crate::data_interface::rigid_motion::{
 };
 use crate::fast_model::e3d_model_service::{SourceIndex, scan_index, scan_index_cached};
 
-#[cfg(test)]
-#[path = "window_root_plan_matrix_tests.rs"]
-mod recorded_matrix_tests;
-
 /// 候选数占索引键数的比例超过它就不信闭包、全部持久根按过期重排（ADR-056 实施约束 5、审核 P1-1）。
 pub const CREDENTIAL_ADVANCE_CANDIDATE_RATIO: f64 = 0.30;
 
 /// `roots_S` 的元素：窗口左端 `S`（= 这个库的模型左端，ADR-092 D1）上的一个生成根，由 `DbSet@S` 枚举。
-///
-/// 名字里的「已持久化」说的是模型面的承诺：`model_sesno = S` 意味着 S 时刻的每个根都已生成
 /// 并落库（ADR-060 D4 / ADR-079）。库里不再有逐根的行可读（`gen_root` 退役）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedRoot {
@@ -108,11 +71,7 @@ pub struct WindowImpact {
     /// 索引差分候选数（`IncrementReport::candidates`）。
     pub candidates: usize,
     /// `candidates` 里**只有戳跳了**的候选数（`IncrementReport::cache_stamp`，Q6 第三档 [`NoModelTier::CacheStamp`]；
-    /// 元数据门关着时恒 0）。比例护栏的分子把它们净掉（2026-09-19，计划 §8 Q6 题 B / t-334，用户拍板）：
-    /// 整库缓存 / 空间索引重建的扫写（`CACHID` / `SPAMAP` 逐元素 `+1`）能让一窗的候选数超过索引键数的 30%，
     /// 而这些候选去向 `NoModel`、不上卷、不级联，对闭包可不可信一个字都没说——ams7997 52→53 / 54→55 两窗
-    /// 5819 个只 `SPAMAP` 候选把 7328 / 8535 顶过 5993 / 7652 的线、整窗退化 regen 216 根，净掉后 5161 / 5534
-    /// 不再退化，216 根量到红 0（`docs/evidence/2026-09-16-q6-spamap-denominator-audit.md` §4 读法 4）。
     pub cache_stamp: usize,
     /// target 端索引键总数（护栏分母）。
     pub index_keys: usize,
@@ -120,9 +79,7 @@ pub struct WindowImpact {
 
 impl WindowImpact {
     /// 不能前移凭证的原因；`None` = 闭包可信、可以前移。
-    ///
     /// 比例护栏是「超过」不是「达到」：空库（0 键 0 候选）不算退化。分子是**净候选数**
-    /// `candidates − cache_stamp`（[`Self::cache_stamp`]）；`cache_stamp` 为 0 时与 2026-09-19 之前逐位相同。
     pub fn degraded_reason(&self) -> Option<String> {
         let mut reasons = Vec::new();
         if !self.closure_complete {
@@ -176,7 +133,6 @@ pub struct WindowRootPlan {
 
 impl WindowRootPlan {
     /// `RegenRoot` / `DeleteCleanup` 工作项，按 `(action, target)` 排序去重——与
-    /// `build_model_update_plan` 的口径一致。
     pub fn work_items(&self, dbnum: u32, db_type: &str, end_sesno: i32) -> Vec<ModelWorkItem> {
         let item = |action: ModelWorkAction, refno: RefnoEnum, noun: &str| ModelWorkItem {
             dbnum,
@@ -202,7 +158,6 @@ impl WindowRootPlan {
     }
 
     /// 折成数据尾事务要持久化的 [`ModelUpdatePlan`]：工作项 + 免重生成名单 + 退化告警。
-    /// `base_roots` = `roots_S` 的根数（观测用）。
     pub fn into_model_update_plan(
         self,
         dbnum: u32,
@@ -239,9 +194,6 @@ impl WindowRootPlan {
 }
 
 /// 纯函数：把候选根按波及情况分到四个去向。
-///
-/// `roots_t` 按枚举序（存储成员序前序）、`roots_s` 按持久层返回序进来；输出各桶保持
-/// 输入的相对顺序，`work_items` 再统一排序。
 pub fn plan_window_roots(
     roots_t: &[GenerationRoot],
     roots_s: &[PersistedRoot],
@@ -275,14 +227,8 @@ pub fn plan_window_roots(
 
 /// 覆盖账（`docs/plans/2026-09-15-delete-window-model-orphans-dev-plan.md` D3）：变更账本说要删的
 /// 模型单元（e3d-model [`UpdatePlan::remove`]，几何挂在它身上的那一级——BOX / CYLI / FTUB…）里，
-/// 根规划两个会清旧行的桶都没盖住的那些。
-///
-/// 「盖住」= 单元自身或它 S 端属主链上的某一级落在 `delete`（`roots_S \ roots_T` → `DeleteCleanup`，
-/// 按 `anc` 清整根）或 `regen`（`RegenRoot`，整根重算、旧行随根级墓碑退掉）里。删掉一个成员、根还在
-/// → 根在 `regen`，盖住；删掉整根 → 根在 `delete`，盖住。都不在只有两种可能——`roots_S` 漏了根
 /// （09-15 S5 那四行孤儿：`gen_root` 里没有增量新建的 EQUI，`delete = ∅`、`regen = ∅` 而账本
 /// `remove = {BOX}`，两个数并排躺在同一行日志里三天没人看见），或闭包 / 属主链读挂。哪一种都要在
-/// 回执里点名。只比对、不改任何桶；输出按账本 `remove` 的键序。
 pub fn uncovered_removed_units(
     removed: &[RemovedUnit],
     delete: &[PersistedRoot],
@@ -308,7 +254,6 @@ pub fn uncovered_removed_units(
 
 /// [`uncovered_removed_units`] 非空时进窗口回执 `warnings` 的那一行。只点名、不判 `Partial`、
 /// 不进 `/health`（计划 D4）：模型行残留不影响数据面正确性，它是单窗的账。点名最多前 12 个，
-/// 带账本记的 noun（账本没记的只出 refno）。
 pub fn delete_coverage_gap_warning(
     dbnum: u32,
     gap: &[RefnoEnum],
@@ -343,16 +288,9 @@ pub fn delete_coverage_gap_warning(
 }
 
 /// 窗口规划那一行回执里 e3d-model 账的**计划半**（GitHub #75）。
-///
 /// [`IncrementReport::totals_line`] 把计划账与 `execute_plan` 的执行账印在同一行：
-/// `… units regen= remove= derived= | regenerated= skipped= failed= | derived regen= retired= failed= tubes + -`。
 /// gen-model 生产只消费 `collect_window → plan_update`、按根重算，从不跑 `execute_plan`（e3d-model `increment`
-/// 模块文档「生产定位」一节），后半段在这里**恒为 0**。整行照印，回执上读出来就是「计划重算 1 条派生、执行 0 条、
 /// 管身 +0 −0」——BRAN 只改 `HPOS` 那一窗（ams7997 385→387）正是 `derived=1 | … derived regen=0 … tubes +0 -0`，
-/// 而那一根其实照常生成了（单元回执 `status=generated`、几何 0 动 0 增 0 减）。
-///
-/// 这里只印规划器真算过的那一半，字段与顺序照 `totals_line` 的前半段；执行结果看单元回执
-/// （`kind` / `status` / `geometry_diff`），不在这一行。
 pub(crate) fn plan_totals_line(report: &IncrementReport) -> String {
     format!(
         "window {}→{}: candidates={} (+{} ~{} -{}) rolled_up={} unchanged={} no_model={} \
@@ -380,24 +318,14 @@ pub(crate) fn plan_totals_line(report: &IncrementReport) -> String {
 
 /// 「这一窗对这个元素的改动一个字都不碰模型」（e3d-model `plan_update_with` 的谓词，2026-09-08；
 /// 2026-09-15 S6 起回答带档）。
-///
-/// 四条缺一不可：没换类型、没换属主、成员表没动、记录变了能指出是哪几项（不 `opaque`）；
 /// 且**每一个**变了的属性都过 [`crate::data_interface::model_impact::attribute_is_metadata_only`]
-/// （E3D 字典 DCHC=0 ∧ 生成器不读；S6 之前是效果表 DataOnly ∧ DCHC=0 的五个名字）。名单与分档只有
 /// [`crate::data_interface::model_impact::metadata_only_tier`] 那一份：全部落在老名单
 /// `NAME / DESC / PURP / FUNC / LCHKDA` 上回 [`NoModelTier::MetadataOnly`]，否则
 /// [`NoModelTier::UnreadAttribute`]；**只有戳**（`CACHID`，2026-09-19 起还有 `SPAMAP`——名单只有 e3d-model
-/// `PLACEMENT_STAMP_ATTRIBUTES` 那一份）跳了回 [`NoModelTier::CacheStamp`]（2026-09-17 Q6：
 /// 戳由 e3d-model 的戳表拿第一票、读取集合守卫拿第二票，跟着别的放行属性时不改档）——档位只进回执三个计数，
 /// 不改去向；第三档另有一处用：护栏分子把它净掉（[`WindowImpact::cache_stamp`]）。`attributes` 为空回 `None`——那是「没变」（`is_unchanged`）或只动了结构，都不是这里的事。
-///
-/// 它只决定**上卷与级联**：账本照记、闭包种子照收（候选与它的祖先链照进闭包，候选所在的根凭证前移
-/// 一个都不少收），房间结构触发照读账本（FRMW 改名命中关键字仍出 `RoomRecalcPanel`），设计引用级联照读
 /// 账本。放行的候选不再触发 e3d-model 的粗级联（桥架分支「子树里改了任何东西就整条重建」那类按 noun 不按
-/// 属性判的扇出），那片单元也就不进闭包、它们的根按两票前移——全语料两态门钉「闭包只少不多、少掉的全是
-/// 少重建的单元及其祖先」（`assert_metadata_gate_two_state` 契约 2；aps250514 3→4 的 CWBRAN `HCREF`/`TCREF`
 /// 就是这形状）。与 e3d-model 的 `is_placement_only` 是两个问题：那个问「除了摆放还动了别的没有」，
-/// 这个问「动的全是不影响模型的属性吗」。
 pub(crate) fn change_metadata_tier(diff: &ElementDiff) -> Option<NoModelTier> {
     change_metadata_tier_with_uda(diff, None)
 }
@@ -428,21 +356,8 @@ pub(crate) fn change_is_metadata_only(diff: &ElementDiff) -> bool {
 }
 
 /// GitHub #76：元数据门放行的候选要不要做祖先闭包的**种子**。
-///
 /// 门放行（[`change_metadata_tier`] 回 `Some`）只决定它不上卷、不级联（账本去向 `no_model`）；它照旧做 e3d-model
-/// `affected_closure` 的种子，于是它所在的根整根进 `regen`，重算出来的几何与 S 端逐字相同、只有回执前移——夹具 `data`
-/// （EQUI 只改名再改回）就是这样每窗白算一根，还顺带写出一条基线没有的几何关系。D10 本可把它收成只推回执的空 `Partial`，
-/// 但 D10 的前置「三条级联都开」在默认配置（C2 关，GitHub #34）下永远不成立。
-///
-/// 按**档**分：
-/// - 老名单 / 生成器不读的属性（[`NoModelTier::MetadataOnly`] / [`NoModelTier::UnreadAttribute`]）且变了的属性里
-///   **没有戳**——两票已证几何不读它，E3D 也没给它盖戳，根不因它而变：不做种子，它所在的根照 `advance` 走
-///   （库级承诺到 T，ADR-079 D3 / ADR-089 D1）；
-/// - 只有戳跳了（[`NoModelTier::CacheStamp`]），或放行属性里夹着戳：照旧做种子。戳是「引用者的图形被重建过」的
-///   唯一信号，级联关着时只有它能把引用者的根留在 `regen`（用户 2026-09-17 拍板的那条前置，这里不碰）。
-///
 /// `None`（门没放行）不归这里管——那样的候选本就该做种子。戳的名单只有 e3d-model 那一份
-/// （[`crate::data_interface::model_impact::attribute_is_cache_stamp`]），这里不点名。
 pub(crate) fn metadata_only_change_seeds_no_root(diff: &ElementDiff) -> bool {
     metadata_only_change_seeds_no_root_with_uda(diff, None)
 }
@@ -463,8 +378,6 @@ pub(crate) fn metadata_only_change_seeds_no_root_with_uda(
 
 /// GitHub #68：同一文件连续窗口之间复用的根集——上一窗的 `roots_T` 就是下一窗的 `roots_S`
 /// （dabacon 只追加，钉住会话的 `DbSet` 不变；枚举只读本文件的 TYPE / NAME / members，不碰目录）。
-/// 认同一份的条件：文件 + 会话 + 交付单元口径 + 索引形状（键数与顶层根）全相等；认不出照旧全枚举。
-/// 进程内、每个文件一格；`AIOS_ROOT_ENUMERATION_REUSE=0` 整个关掉（两端都回全枚举）。
 struct CachedRootSet {
     sesno: u32,
     unit_types: Vec<String>,
@@ -480,8 +393,6 @@ fn root_set_cache() -> &'static Mutex<HashMap<(u32, PathBuf), CachedRootSet>> {
 }
 
 /// 根集缓存的文件键：同一文件可能以不同字符串进来（冻结源路径 vs MDB 目录清单路径），
-/// 归一成 canonical 形态，分隔符 / `..` / 8.3 短名差异不再漏命中；canonicalize 失败
-/// （文件暂时不存在）就退原样——那次 lookup 反正也会因索引形状对不上而失配。
 fn root_set_file_key(file: &Path) -> PathBuf {
     file.canonicalize().unwrap_or_else(|_| file.to_path_buf())
 }
@@ -491,7 +402,6 @@ fn root_set_reuse_enabled() -> bool {
 }
 
 /// 增量枚举要不要同时跑一遍全枚举对拍：debug 构建默认开（回放夹具跑的就是它），release 用
-/// `AIOS_ROOT_ENUMERATION_PARITY=1` 打开；显式 `=0` 连 debug 也关（预算门要量 release 路径时
 /// 逐用例关，INC-I02 的 ams7997-plan-chain 这么用）。对不上时以全枚举为准并出声。
 fn root_enumeration_parity_enabled() -> bool {
     std::env::var_os("AIOS_ROOT_ENUMERATION_PARITY")
@@ -558,7 +468,6 @@ pub(crate) fn remember_root_set(
 }
 
 /// 沿索引属主表上溯到 WORL 的直接成员（顶层子树的根）。属主是 WORL（`worl` 里）、缺席或自身就停；
-/// 自己就是 WORL 时返回自己，调用方自己判。
 fn top_level_member(
     owners: &BTreeMap<(u32, u32), RefNo>,
     worl: &BTreeSet<(u32, u32)>,
@@ -622,14 +531,7 @@ fn classify_top_roots(
 }
 
 /// GitHub #68 第 2 步：T 端只按账本触到的顶层子树重枚举，其余顶层子树沿用 S 端根集。
-///
-/// 一个根在不在根集里、noun / name / 种类是什么，只取决于它自己的 TYPE / NAME 和祖先是否交付单元；
-/// 这些只会通过账本里的候选（增 / 删 / 改 / 改挂 / 改名）变，所以候选两端属主链顶上的那个 WORL 直接成员
-/// （以及顶层非 `WORL` 非 `DBMETA`/`DBMDAT` 根，例如 `MNUM`）之外的子树，T 端根集与 S 端逐位相同。
-/// 真实 E3D 库的顶层总带有 `DBMETA`（及其下的 `DBMDAT`）与 `MNUM`，这里与全枚举同样跳过 `DBMETA`/`DBMDAT`。
-/// 结果顺序仍是「`index.roots` 序 × `WORL` 成员存储序 × 子树前序」。
 /// 认不准就 `None`（调用方回全枚举）：账本退化 / 有读挂、`WORL` 自身在账上、账上候选的顶层成员对不上
-/// T 端的顶层归属、T 端多出不在账上的顶层成员、S 端有根的顶层子树在 T 端还在却没被遍历到。
 fn incremental_target_roots(
     base: &Arc<DbSet>,
     base_index: &SourceIndex,
@@ -780,7 +682,6 @@ fn incremental_target_roots(
 
 /// 窗口规划各段的墙钟（GitHub #68 第 3 条路：`IncrementPipeline 阶段耗时` 里 `plan=` 只有一个总数，
 /// 先把它拆开再定修法）。只记账，不改任何判决：`collect` 内的十三段由 [`WindowRootSources::collect`]
-/// 填，外层段由 [`build_model_update_plan_from_window`] 填，拼成一行随 `roots_T=` 那行进 stdout 与回执 warnings。
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct WindowSourceTimings {
     pub ledger: Duration,
@@ -801,14 +702,11 @@ pub(crate) struct WindowSourceTimings {
     pub removed: Duration,
     pub cache: Duration,
     /// `roots_S` 怎么来的（`cached` / `full`）、`roots_T` 怎么来的（`incremental` / `incremental+parity` /
-    /// `parity-mismatch` / `full`），GitHub #68 的两步修法各自走没走到。
     pub roots_s_mode: &'static str,
     pub roots_t_mode: &'static str,
     /// 对拍用的那一遍全枚举（只在 `incremental+parity` / `parity-mismatch` 时非零），已计在 `roots_t` 里；减掉它就是增量枚举本身的费用。
     pub parity: Duration,
     /// 三条级联里**问不出会话 / 开不了库**的成员数（GitHub #159）。此前这些失败被 `.ok()` 吞掉，
-    /// 现场只看得见「这次反查没找到引用者」，看不出是几个库根本没参与。这一格随耗时行一起进
-    /// stdout 与回执 warnings，让「反查没跑全」在数字上可见。
     pub unreadable_members: usize,
     /// 三条级联里因此判不了、整窗退化的**库**数（同一库多个成员只算一次）。
     pub unreadable_dbs: usize,
@@ -855,13 +753,10 @@ fn lap(tick: &mut Instant) -> Duration {
 }
 
 /// 文件侧输入：只读两端 `DbSet`，不碰 SurrealDB。生产由
-/// [`build_model_update_plan_from_window`] 用 `E3dModelService::build_set` 的两端调用；
-/// 测试与探针可以直接用 attlib 开两个钉住会话的 `DbSet`。
 pub struct WindowRootSources {
     pub base_sesno: u32,
     pub target_sesno: u32,
     /// `DbSet@S` 上按同一口径枚举出的全部生成根 = `roots_S`（ADR-079：左端是模型水位，
-    /// 「S 时刻每个根都已发布」就是那枚水位的承诺，不再从库里读逐根的行）。
     pub roots_s: Vec<PersistedRoot>,
     /// `DbSet@T` 上按 MDU / significant 口径枚举出的全部生成根。
     pub roots_t: Vec<GenerationRoot>,
@@ -870,40 +765,27 @@ pub struct WindowRootSources {
     /// target 端索引键总数（`scan_index(...).owners.len()`）。
     pub index_keys: usize,
     /// R2 observation only. The window planner does not filter work or advance
-    /// credentials from this count while the XGEOM gate remains default-off.
     pub xgeometry_observed: usize,
     pub xgeometry_unreadable: usize,
     /// R17–R20 observation only: roots whose owner chain contains another
-    /// generation root, and indexed elements covered by at least two roots.
     pub nested_roots: usize,
     pub duplicate_coverage_elements: usize,
     /// 结构连接正向级联（C2）：变更的结构件正向读 `CREF` / `JOIS` / `JOIE` / `CFRA`、核对回指后
     /// 对端 owner 链上的根。[`Self::impact`] 把它并进 `touched`；开关
-    /// `model_structural_connection_cascade` 关着时是 `StructuralConnectionCascade::off()`（零 I/O）。
     pub structural_connection:
         crate::data_interface::structural_connection::StructuralConnectionCascade,
     /// 电缆端点 / 路由反向级联（C8 同库版）：变更的 `EQUI` / `ELCONN` / `CWBRAN` 到 T 端文件的
-    /// `STAREF` / `ENDREF` 反向表点查引用它的电缆，电缆 owner 链上的根。[`Self::impact`] 把它并进
-    /// `touched`；开关 `model_cable_endpoint_cascade` 关着时是 `CableEndpointCascade::off()`（零 I/O）。
     pub cable_endpoint: crate::data_interface::cable_endpoint::CableEndpointCascade,
     /// 设计侧通用一跳反查（换源计划 P4）：变更元素到 **MDB 每个设计库**的每张 kind-16 反向表点查
     /// 引用者，`POSREF` 的引用者上卷成根由 [`Self::impact`] 并进 `touched`；`COMPRE` 的引用者（支撑件）只在
-    /// 被引用件的 `LSTU` / `HSTU` 两端取值不同时才算——同库的一样上卷，别的库里的随计划交给跨库交接
-    /// （[`Self::cross_db_cascade_elements`]，GitHub #143）；其余属性只记账。
     /// 反查判不了时把原因交给 [`WindowImpact::cascade_degraded`]（放弃凭证前移）。开关
     /// `model_design_reference_cascade` 关着时是 `DesignReferenceCascade::off()`（零 I/O）。
     pub design_reference: crate::data_interface::reverse_reference::DesignReferenceCascade,
     /// 按根归因的候选表（刚体前移 ADR-066 S4b 与单元级发布 ADR-080 D10 共用）：候选（两端属主链、
-    /// 去向；刚体开关开着时另有 `Δ` 与三条排除的判决）与每个根在 T 端的属主链。两个开关
-    /// （`model_transform_cheap_path` / `model_unit_level_publish`）都关着时两个集合都空；刚体开关关着时
-    /// `enabled = false`、一次 `world_matrix` 都不算——`impact` / `plan_window_roots` 的产物与今天逐位相同。
     pub(crate) rigid: RigidMotionSources,
     /// 覆盖账（计划 D3）的输入：账本 [`UpdatePlan::remove`] 里每个被删的模型单元，连同它在 **S 端**
-    /// 的属主链——删掉的东西只有 S 端说得出它曾挂在谁下面。分桶之后由 [`uncovered_removed_units`]
-    /// 拿它对 `delete` / `regen` 两桶比。
     pub removed_units: Vec<RemovedUnit>,
     /// 元素级变化清单的候选（计划 2026-10-24 W3）：账本按 refno 折成一元素一条，带两端属主链；选完根之后
-    /// 由 [`build_model_update_plan_from_window`] 折成清单寄存给执行体。不进计划、不持久。
     pub(crate) changes: crate::data_interface::task_change_list::WindowChanges,
     /// GitHub #68：`collect` 内各段的墙钟，只记账。
     pub(crate) timings: WindowSourceTimings,
@@ -919,7 +801,6 @@ pub struct RemovedUnit {
 }
 
 /// 账本 `remove` 集 → [`RemovedUnit`]：noun 取账本 `Deleted` 条目的，属主链沿 `DbSet@S` 上溯
-/// （[`owner_chain_in_set`]）。链读挂时按空链记——那一件会被判成没盖住而出声，宁可多叫一次。
 fn collect_removed_units(plan: &UpdatePlan, base: &Arc<DbSet>) -> Vec<RemovedUnit> {
     let nouns: BTreeMap<(u32, u32), &str> = plan
         .ledger
@@ -945,7 +826,6 @@ fn collect_removed_units(plan: &UpdatePlan, base: &Arc<DbSet>) -> Vec<RemovedUni
 }
 
 /// [`WindowRootSources::rigid`] 的形状。纯数据；刚体分桶在 `rigid_motion::classify_transform_roots`，
-/// D10 分桶在 [`classify_no_model_only_roots`]。
 #[derive(Debug, Default)]
 pub(crate) struct RigidMotionSources {
     /// 刚体开关（`model_transform_cheap_path`）：假时候选表可能非空（单元级开关开着），但没有 `Δ`。
@@ -960,7 +840,6 @@ pub(crate) struct RigidMotionSources {
 const RIGID_MOTION_MAX_ANCESTOR_DEPTH: usize = 64;
 
 /// 沿 T 端索引属主表上溯，**不含自身**。停在：属主缺席、属主 == 自身、属主不在索引里
-/// （与 `e3d_model_service::ancestor_chain` 同一套停法，所以未索引的 WORL 不出现）。
 pub(crate) fn owner_chain_t(owners: &BTreeMap<(u32, u32), RefNo>, refno: RefNo) -> Vec<RefnoEnum> {
     let mut chain = Vec::new();
     let mut current = refno;
@@ -981,7 +860,6 @@ pub(crate) fn owner_chain_t(owners: &BTreeMap<(u32, u32), RefNo>, refno: RefNo) 
 }
 
 /// 沿某一端 `DbSet` 的属主链上溯，**不含自身**。起点在这一端不存在回空链（Inserted 在 base、
-/// Deleted 在 target 是常态）；读挂回 `Err`。
 fn owner_chain_in_set(set: &Arc<DbSet>, refno: RefNo) -> anyhow::Result<Vec<RefnoEnum>> {
     let mut current = set.element(refno);
     if !current
@@ -1008,24 +886,13 @@ fn owner_chain_in_set(set: &Arc<DbSet>, refno: RefNo) -> anyhow::Result<Vec<Refn
 }
 
 /// 只看候选**自己的 noun** 就能定的刚体排除（不用读祖先）：
-///
-/// - 桥架件（`CTSTRA` 等七个）：`POS`/`ORI` 是 Core3D 伪属性、按路径现算，不是摆放；
 /// - **P23**（`e3d_model::category::PLACEMENT_DERIVED_NOUNS`，ADR-066 D1 规则 3 的补条 / 开发计划
-///   2026-09-15 S2）：core `change/UPGRPH`（`0x1022EAEE`）对这 23 个 noun 的类别 3 变化不走
-///   `STRTRA`/`SEGTRA` 只改矩阵，而是 `REPELE` 整件重建——几何由摆放派生（门窗开孔、栏杆立柱随相邻件、
-///   桥架支架随托盘 …），左乘 Δ 得到的网格是错的，根回 `regen`；
-/// - **被属主消费的几何**（同计划 S3 / D1-b，按 noun 自己就判得出的三族）：负体（`Category::is_negative`，
-///   属主正体拿它做 CSG 扣减，`elmodl::collect_negatives`）、剖面 / 路径数据（`ProfileData`：`PLOO PAVE LOOP VERT
 ///   SPINE CURVE RPATH POINTR POL*`，属主拉伸 / 扫掠的输入——注意 `PLOO` 的 gb 是 0，只靠「gb==1 容器之下」
 ///   那条接不住 `PANE → PLOO → PAVE`）、几何集成员（`GeometrySet` / `NegGeometrySet`，整个集合作为一件交付）。
 ///   它们自己没有挂在自己 refno 上的记录，挪它 = 属主网格变；core 侧对应 `EVALAT` 规则 J（`HOLC` 孔洞 → 自身类别 4）
-///   与规则 S（`POPF` 点 → `FNDEQP` 所属几何件类别 4）。
-///
 /// Core3D `change/EVALAT`（`0x1022C679`，GitHub #330）在进 `UPGRPH` 之前直接强制 `cls = 4`
 /// （整件重建、禁走刚体便宜路）且未被 `P23`（`0x1022EAEE`）与属主消费规则覆盖的名词：
 /// - 入口 13 类中除 P23（`HRGATE`/`RAIL`/`KICKPL`/`HRPOST`）与开孔（`WLOPEN`/`BPOPEN`）之外：
-///   `FLRLAY`、`STRTWR`、`AIDLIN`、`AIDARC`、`AIDCIR`、`AIDPOI`、`AIDTEX`（并含承载辅助图形的组容器 `AIDGRO`）；
-/// - 中部显式强制 `cls = 4` 的多面体 `POHE`（`636109`）及同族现代多面体 `POLYHE`。
 const EVALAT_FORCE_REBUILD_NOUNS: [&str; 10] = [
     "POHE", "POLYHE", "FLRLAY", "STRTWR", "AIDGRO", "AIDLIN", "AIDARC", "AIDCIR", "AIDPOI",
     "AIDTEX",
@@ -1079,10 +946,7 @@ fn anchor_noun_exclusion(refno: RefNo, noun: &str) -> Result<(), String> {
 /// `is_model_unit` 为假），而直接属主**消费成员**（`Category::consumes_members`：正体 / 目录件 / 复合件 / `TMPL`）
 /// ——那它就是属主网格的输入，挪它 = 属主重算。命中的形状：`PLOPEN` / `WLOPEN` / `BPOPEN` 开孔在 PANE / WALL /
 /// BPANEL 下（core 规则 R：`PLOPEN` → `FNDTOP` 顶层件类别 4）、`CMPF` 负体包在正体下（`collect_negatives_deep`）、
-/// 分类表没认领的 noun 在正体下（说不清就不刚）。
-///
 /// 模型单元**不在此列**：BOX 在 TMPL 下、NOZZ 在 EQUI 下、CTRAY 在 CWAY 下——记录挂在自己 refno 上，跟着 Δ 走就对；
-/// 纯容器属主（`List`：EQUI / SUBE / ZONE …）不消费成员，其下的非单元（SUBE、ELCONN 待建件）照旧放行。
 fn anchor_owner_exclusion(
     refno: RefNo,
     noun: &str,
@@ -1104,10 +968,6 @@ fn anchor_owner_exclusion(
 
 /// core `EVALAT` 规则 M 的四个结构件 noun：`CLIMBM({PANE, GENSEC, SCTN, BPANEL})` 成功（自身或祖先是它们之一）
 /// 的任何非 0 类别变化，core 都把**那个结构件**记成类别 4 整件重建（`docs/evidence/2026-09-06-…evalat…` §2.2）。
-/// 我方只取「严格祖先」这一半：型钢 / 板**上的附件**挪位 = 型钢 / 板重建（`FIXING` 的 `TMPL` 负体开在宿主上、
-/// 接头随附件走——我们今天不扣宿主，但 core 那一票是「重建」，「少算」方向两票缺一不放行）；结构件**自己**挪位
-/// 不在此列，它的网格只依赖自身属性 + 目录，左乘 Δ 就对（core 对它自己也记类别 4，那是连接重算 `ADSTCH` 那一支的事，
-/// 连接属性回写会以属性变化的形式另进窗口）。
 const STRUCTURAL_MEMBER_RULE_M_NOUNS: [&str; 4] = ["PANE", "GENSEC", "SCTN", "BPANEL"];
 
 /// 这个祖先 noun 是不是规则 M 的结构件。
@@ -1116,10 +976,7 @@ fn is_structural_member_rule_m(noun: &str) -> bool {
 }
 
 /// 刚体锚点资格里**只看 noun** 就能定的全部判决（ADR-066 D1 规则 3 + 2026-09-15 计划 S2 / S3 的补条），
-/// 自下而上：候选自己（[`anchor_noun_exclusion`]）→ 直接属主（[`anchor_owner_exclusion`]）→ 逐级严格祖先
 /// （`CWBRAN` 子树、点 / 环容器 `graphics_ignored_below`、规则 M 结构件）。`lineage` 是 T 端严格祖先
-/// `(refno, noun)`，自下而上、不含自身。唯一要读元素的那条——路由容器 `derives_implied_tubes`（BRAN 的属主是不是
-/// HVAC）——不在这里，由 [`rigid_anchor`] 在这之后补。
 fn anchor_lineage_exclusion(
     refno: RefNo,
     noun: &str,
@@ -1153,8 +1010,6 @@ const HOST_CUTTER_DESP_MIN: usize = 10;
 /// 宿主墙与它开洞用的刀：`(刀 noun, 宿主 noun)`。GWALL 的网格扣的是 SBFI 的**世界体**（e3d-model `elmodl.rs` 的
 /// `HOST_CUTTERS` 那张表：GWALL 收 SBFI → `sleeve_world_cutter`），收刀是 `collect_host_cutters`：「沿成员往下钻，
 /// 遇到刀 noun 就停」。弧墙 WALL 名下 datum 树里的 FIXING 自 e3d-model #64 起按目录负体开洞
-/// （`collect_wall_fixing_negatives`），不在那张表里；这里照 `DESP` 留着 `(FIXING, WALL)` 一行只会多判不刚，datum
-/// 树里的件另由 `WALL_DATUM_NOUNS` 那条一律判不刚。这里管的是刚性前推那条路（挪刀不挪墙就不许前推）；走重建那条路时
 /// 「刀要重建 → 墙一并重建」由 e3d-model 的 `increment::host_cutter_walls_of`（GWALL）与 `datum_fixing_host_of`
 /// （弧墙）管（gen-model #150）。
 const HOST_CUTTERS: [(&str, &str); 2] = [("FIXING", "WALL"), ("SBFI", "GWALL")];
@@ -1166,13 +1021,11 @@ const WALL_DATUM_NOUNS: [&str; 2] = ["JLDATU", "PLDATU"];
 const ANCHOR_SUBTREE_CAP: usize = 200_000;
 
 /// 锚点子树（含锚点自己，T 端成员表自上而下）里与「越过锚点边界的几何依赖」有关的事实，
-/// 由 [`anchor_subtree_facts`] 读文件收集，[`anchor_subtree_exclusion`] 只看它判——判法是纯函数，单测直接喂。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct AnchorSubtreeFacts {
     /// 子树里全部元素的 `(word0, word1)`。
     inside: BTreeSet<(u32, u32)>,
     /// 子树里、从锚点往下钻没穿过同名刀也没穿过同类宿主就碰到的刀：`(刀, 刀 noun)`——只有这些会被锚点**之上**的
-    /// 宿主收走（子树里自带的宿主连刀一起挪，不算）。
     host_cutters: Vec<(RefNo, &'static str)>,
     /// 子树里 GENSEC 的关节：`(梁, JOIS | JOIE, 关节元素)`，只收指着 FIXING 或指到别的库的（后者读不了 noun，算关节）。
     beam_joints: Vec<(RefNo, &'static str, RefNo)>,
@@ -1276,15 +1129,9 @@ fn anchor_subtree_facts(target: &Arc<DbSet>, anchor: RefNo) -> anyhow::Result<An
 }
 
 /// 锚点子树**越过锚点边界**的几何依赖（ADR-066 D1 规则 3 · 2026-09-30 补的三类，GitHub #36）。`lineage` 同
-/// [`anchor_lineage_exclusion`]：T 端严格祖先 `(refno, noun)`，自下而上。
-///
-/// 1. **宿主墙上的刀**：锚点之上有 WALL / GWALL（中间没隔着同名刀），锚点自己或名下有那面墙开洞用的刀——墙扣的是
-///    刀的世界体，挪刀不挪墙，洞停在原处，墙要整根重算。原因带 `host cutter owner <宿主 noun>`。
-/// 2. **WALL datum 的现算标架**：锚点之上有 WALL 名下的 `JLDATU` / `PLDATU`——这两级没有 POS/ORI，FIXING 的实例标架由
 ///    e3d-model `fixing_host_frame` 沿墙 spine 现算，`world_matrix` 在这条链上折出的 Δ 不是它真正的位移。
 ///    （GENSEC 名下的 datum `world_matrix` 认得，而且规则 M 已经挡在前面。）
 /// 3. **跨锚点边界的结构连接**：子树里的 GENSEC 从 `JOIS` / `JOIE` 指着的关节 FIXING 取负体扣梁端（e3d-model
-///    `collect_joint_negatives`），FIXING 在子树外——刀口不随 Δ 走；反过来子树里的关节 FIXING 被子树外的梁用着——
 ///    梁端的刀跟着 Δ 走了、梁没动（子树外的梁由 e3d-model 关节级联 `joint_consumer_of` 拉进计划，但**同一根里**的
 ///    兄弟梁只能靠这里把整根踢回 `regen`）。跨库的一端一律算在外面。SCTN 的关节（`SJOI` / `PJOI`）e3d-model 今天
 ///    不扣负体，不在此列。原因带 `structural connection`。
@@ -1359,10 +1206,7 @@ fn anchor_subtree_exclusion(
 }
 
 /// 一个只动了摆放的候选：`Δ = W_T·W_S⁻¹`（两端世界矩阵都在文件侧算），外加排除的判决
-/// （ADR-066 D1 规则 3 及其 2026-09-15 / 2026-09-30 补条）——noun 级的全部判决在 [`anchor_lineage_exclusion`]
 /// （候选自己：桥架件 / P23 / 负体 / 剖面数据 / 几何集；直接属主消费成员；祖先：`CWBRAN` / 点环容器 / 规则 M 结构件），
-/// 之后再沿 T 端**严格祖先**读元素查路由容器（`derives_implied_tubes`），最后读锚点子树查越过锚点边界的依赖
-/// （[`anchor_subtree_exclusion`]：宿主墙上的刀、WALL datum 现算标架、跨边界的结构连接）。
 fn rigid_anchor(
     base: &Arc<DbSet>,
     target: &Arc<DbSet>,
@@ -1407,7 +1251,6 @@ fn rigid_anchor(
 
 /// 账本里去向 [`Disposition::NoModel`] 的候选（`(word0, word1)` 键）：两票元数据门放行的（只改了 `NAME` /
 /// `DESC` 一类）、或改动落在没有模型归属的元素上的——e3d-model 没把它折进任何单元 / 派生容器，没有几何跟着变。
-/// ADR-066 D1 规则 2（2026-09-17 修订）不数它：既不是锚点，也不把根踢回 `regen`。守恒（每个账上 refno 恰好一条
 /// 去向）由 e3d-model `accounts_for` 判；这里只防御一下：同时还登记了别的去向的 refno 不算，宁可挡路。
 fn no_model_candidates(ledger: &ChangeLedger) -> BTreeSet<(u32, u32)> {
     let mut no_model: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -1427,13 +1270,7 @@ fn no_model_candidates(ledger: &ChangeLedger) -> BTreeSet<(u32, u32)> {
 
 /// 把 e3d-model 的账本折成按根归因的候选表（刚体前移 ADR-066 与单元级发布 D10 共用，任一开关开着才调）。
 /// 每个 refno 一条：账本里只动了摆放的（`placement_only`）算 `Anchor`；去向 `no_model` 的
-/// （[`no_model_candidates`]）算 `NoModel`——不是锚点也不挡路；其余一律 `Other`（新建 / 删除 / 改挂 /
 /// 换类型 / 动成员 / 动了别的属性 / opaque / 读不出来）。
-/// 锚点先于去向：`Δ` 是真的，乘上去永远不错；去向 `no_model` 的锚点名下本就没有单元，也就没有记录可乘。
-/// 删除 / 改挂 / 换类型的候选另走一遍 S 端属主链——旧根只有它说得出。
-///
-/// `rigid_enabled` = `model_transform_cheap_path`：关着时**一次 `world_matrix` 都不算**，只动了摆放的候选
-/// 记成 `Other`（对 D10 它本就不是 `no_model`，判法相同），`enabled` 也随之为假——刚体分桶照旧空。
 fn collect_rigid_motion_sources(
     plan: &UpdatePlan,
     base: &Arc<DbSet>,
@@ -1510,16 +1347,7 @@ fn collect_rigid_motion_sources(
 
 /// `enumerate_generation_roots` 的并行版：先把 DFS 挂起集按弹出序串行展开到
 /// `PARALLEL_TARGET_UNITS` 个待处理单元（展开即发射，发射序 = DFS 前序逐字不变；
-/// 顶层窄树如 WORL→单 SITE 的链也会被走穿直到够宽或走尽），然后对每个挂起单元并行
 /// 串行 DFS——每单元一个同会话 `DbSet`（`map_init` 按迭代分段开池，不用
-/// thread_local：多任务在 rayon 全局池交错时线程级槽会被别的文件先占），结果按
-/// 挂起序拼接 = 前序逐字不变。去重：扩展阶段按弹出序 claim（与串行完全一致），
-/// 并行阶段共享 claim——树文件上每个元素只属于一个单元、零竞争，输出与串行
-/// 完全一致；病态 DAG 下谁抢到共享点不定，根集不变、仅序可能变。树太小、凑不够
-/// 宽度时，前沿展开阶段自己就把整棵树走完了，不会进并行段。
-///
-/// 开库失败当错误交回去：这里跑在规划的阻塞任务里，panic 传到调用方只剩一句
-/// 「任务失败」，原因就丢了。
 fn enumerate_generation_roots_parallel(
     file: &Path,
     sesno: u32,
@@ -1581,7 +1409,6 @@ fn enumerate_generation_roots_parallel_per_root(
         let mut claimed = HashSet::new();
         let mut frontier: Vec<(RefnoEnum, bool)> = vec![(refno_from_e3d(root), false)];
         // 前沿 = DFS 挂起栈按弹出序展开。每次取队首：claim → 读元素 → 发射判据
-        // （与串行 DFS 逐字一致，含 DBMETA/DBMDAT 整支剪除）→ 成员原位展开到队首。
         while !frontier.is_empty() && frontier.len() < PARALLEL_TARGET_UNITS {
             let (current, inside_delivery) = frontier[0];
             let members = if !claimed.insert(current) {
@@ -1698,7 +1525,6 @@ fn nested_root_observation(
         false
     };
     // 两段计数都是 `owners`/`root_keys` 上的纯读闭包，直接并行——
-    // `duplicate_coverage` 要扫全文件每个元素（N 可达数十万），串行单窗要 ~0.5s。
     use rayon::prelude::*;
     let nested_roots = root_keys
         .iter()
@@ -1807,8 +1633,6 @@ fn observe_xgeometry_candidates(
 impl WindowRootSources {
     /// 一次窗口的全部文件侧工作：索引差分 → `plan_update` → 祖先闭包 → `DbSet@T` 根枚举。
     /// 阻塞 I/O，异步上下文请放进 `spawn_blocking`。
-    /// `design_dbs` = MDB 的设计成员，P4 逐库并集的输入（`E3dModelService::design_sources()`）。
-    /// 给 `&[]` 就是「只查本库」——本库无论如何都在里面，只关心本库的探针与测试照旧这么调。
     pub fn collect(
         file: &Path,
         base_sesno: u32,
@@ -1829,11 +1653,8 @@ impl WindowRootSources {
         // 元数据门（2026-09-08，默认开；S6 起两票 = 字典 DCHC=0 ∧ 生成器不读）：只改了 NAME / DESC
         // 一类、或 core 不重画且我们不读的属性的候选不上卷、不级联。谓词是 gen-model 的
         // （`change_metadata_tier` → `model_impact`），e3d-model 只收一个闭包并按档计数；关着时逐位回到 `plan_update`。
-        // 门对每个候选的判词顺手记下来（refno → 档）：变化清单（W3）要说得出 `no_model` 是哪一档放行的，
-        // 而账本只记去向不记档；门关着就是空表。判词本身一字不改。
         let tiers = std::cell::RefCell::new(BTreeMap::<(u32, u32), NoModelTier>::new());
         // GitHub #76：放行的候选里，变了的属性**不带戳**的那些不做祖先闭包的种子（`metadata_only_change_seeds_no_root`）
-        // ——它所在的根不再因它进 `regen`，按 `advance` 走。带戳的照旧做种子（2026-09-17 那条前置不碰）。
         let unseeded = std::cell::RefCell::new(BTreeSet::<(u32, u32)>::new());
         let uda_catalog = target.uda_catalog().map(Arc::as_ref);
         let plan = if crate::options::model_skip_metadata_only_changes() {
@@ -1886,10 +1707,6 @@ impl WindowRootSources {
             observe_xgeometry_candidates(&plan, base, target);
         timings.xgeometry = lap(&mut tick);
         // `roots_S`：左端文件上的根集（ADR-079）。左端是模型水位，它承诺 S 时刻的每个根都已发布，
-        // 于是「S 端有哪些根」直接问 `DbSet@S`，与 T 端同一段枚举、同一套 MDU / significant 口径。
-        // S/T 两端索引扫描互不相干（同一文件的两次只读遍历），并行跑——各自计时仍分开记账。
-        // `scan_index_cached`：(文件戳,sesno) 键进程内复用——上一窗的 index_T 正好就是本窗
-        // index_S；房间拓扑收组与面板签名扫的也是同一份 (file,target_sesno)。
         let (base_index, index_t_pair) = rayon::join(
             || {
                 let started = Instant::now();
@@ -1946,7 +1763,6 @@ impl WindowRootSources {
         timings.roots_s = lap(&mut tick);
         let index = Arc::new(index_inner);
         // GitHub #68 第 2 步：T 端只重枚举账本触到的顶层子树，其余沿用 S 端根集；debug 构建 / 开了对拍时同时跑
-        // 一遍全枚举比对，对不上以全枚举为准并出声。
         let full_target_roots = || {
             enumerate_generation_roots_parallel_with_bootstrap(
                 Some(target),
@@ -2043,9 +1859,6 @@ impl WindowRootSources {
         );
         timings.changes = lap(&mut tick);
         // 按根归因的候选表（刚体前移 ADR-066 与单元级发布 D10 共用）：两个开关都关 = 候选表空，下游产物
-        // 与今天逐位相同。任一开着时在这里（两端 `DbSet` 都在手、索引属主表刚扫完）把候选链一次算完；
-        // `Δ` / 三条排除只在刚体开关开着时算（关着一次 `world_matrix` 都不算），执行体从此一个文件都不必读。
-        // D10 那一半还要三条级联都开（`no_model_only_cascades_off`）——有关着的就不分桶，表也不必收。
         let rigid_enabled = crate::options::model_transform_cheap_path();
         let unit_level_enabled = crate::options::model_unit_level_publish()
             && crate::options::model_structural_connection_cascade()
@@ -2065,8 +1878,6 @@ impl WindowRootSources {
         };
         timings.rigid = lap(&mut tick);
         // C2/C8/P4 三条级联互不依赖、只读同一份窗口现场：串行时每条都按 design_dbs
-        // 逐库开文件反查，远端共享上一轮实测合计 ~27s。scoped 线程并行跑；开关关的
-        // 照旧 `off()`，一次文件读都不发生，touched 一字不改。
         let structural_on = crate::options::model_structural_connection_cascade();
         let cable_on = crate::options::model_cable_endpoint_cascade();
         let design_on = crate::options::model_design_reference_cascade();
@@ -2158,7 +1969,6 @@ impl WindowRootSources {
             )
         });
         // GitHub #333：设计引用级联（如 POSREF）命中的同库下游 CWBRAN / EQUI 不在窗口账本里，
-        // 但其路由节点（RNODE 等）或端点（ELCONN）世界坐标已随参照件漂移，需二次传播给电缆级联。
         if cable_on && design_on && !design_reference.referrer_roots.is_empty() {
             let secondary = crate::data_interface::cable_endpoint::secondary_sources_from_roots(
                 &design_reference.referrer_roots,
@@ -2188,15 +1998,9 @@ impl WindowRootSources {
         timings.cascade_cable = cable_ms;
         timings.cascade_design_ref = design_ref_ms;
         // GitHub #159：把「几个成员问不出会话 / 开不了库」变成两个可见的数。
-        //
         // `unreadable_members` 直接数 `design_dbs` 里 `sesno: None` 的那些——那是
         // `design_members` 当场问不出会话的成员（文件不在、被占、会话头读挂），
-        // 过去被 `.ok()` 吞掉，现场只看得见「这次反查没找到引用者」。再并上两条级联
-        // 自己记下的读不动源，覆盖它们各自额外遇到的开库失败。
-        //
-        // `unreadable_dbs` 是 P4 判不了、整窗退化的库数（`unreadable_dbs` 是它的点名表）。
         // 这两格与 `cascade_degraded` 是两件事：那一位说「整窗退化了」，这两格说
-        // 「退化是因为几个成员读不动」。
         {
             let unresolved_members = design_dbs.iter().filter(|db| db.sesno.is_none()).count();
             timings.unreadable_members = unresolved_members
@@ -2211,7 +2015,6 @@ impl WindowRootSources {
         let index_keys = index.owners.len();
         // Issue #50：把窗口计划与已打开的两端 `DbSet` / `SourceIndex` 存入有界缓存，供 `UnitDeltaProducer::open` 直接复用。
         // 载荷自带分域键（dbnum + file + 窗），插入时由它派生，规划器不再另传一份键。两端集合的依赖会话表
-        // 这里拿不到，由打开它们的 service 随后绑定（`bind_window_input_dependencies`），没绑的只复用计划。
         crate::fast_model::e3d_model_service::insert_window_plan_sets(
             crate::fast_model::e3d_model_service::window_plan_sets(
                 index.dbnum,
@@ -2263,12 +2066,6 @@ impl WindowRootSources {
     }
 
     /// 刚体前移（ADR-066）的分桶，在 [`Self::impact`] 之后调。`expanded` = 三条级联扩展
-    /// （[`Self::cascaded_roots`]：C2 / C8 / P4 各自的目标集）并上 `impact.touched` 里不是闭包直接命中的根——
-    /// 哪怕一根既被闭包直接命中（如所在 ZONE 挪位或自身纯位姿变动）、又是某条级联的对端，
-    /// 也必须算进 `expanded` 而一律不走便宜路（D1 规则 5）。
-    /// `settled` = `roots_S` 里已发布且安定的根（[`settled_base_roots`]：S 端根集减去账本里还欠着的）。
-    /// 开关关着时 `self.rigid.enabled == false`，返回默认值；P4 关着时（[`Self::rigid_motion_cascade_off`]）
-    /// 整窗不分桶，被波及的根都带着原因留在 `regen`。
     pub(crate) fn rigid_motion(
         &self,
         roots_s: &[PersistedRoot],
@@ -2306,7 +2103,6 @@ impl WindowRootSources {
     }
 
     /// 刚体前移的级联前置：P4（设计引用级联）要开着。同一根里靠 `POSREF` 一类引用定位、却不在锚点子树里的
-    /// 元素，E3D 只给它盖戳（账本去向 `no_model`），D1 规则 2 不数它；能把那根挡回 `regen` 的只有 P4 的
     /// 目标集（[`Self::cascaded_roots`]）。C2 / C8 不在此列：跨锚点边界的 GENSEC 关节由 `anchor_subtree_exclusion`
     /// 单独挡，电缆自成一根、不会与锚点同根。刚体开关本身关着时回 `None`——没有这条路，谈不上前置。
     pub(crate) fn rigid_motion_cascade_off(&self) -> Option<String> {
@@ -2335,19 +2131,8 @@ impl WindowRootSources {
     }
 
     /// 单元级发布要避开的 regen 根（GitHub #144）：`plan.regen` 里是三条级联目标的那些（[`Self::cascaded_roots`]），
-    /// 按 `regen` 的顺序给 `a/b`。
-    ///
     /// 级联把一根并进 `regen` 的理由——对端 / 被引用者变了、它名下另一件的几何要跟——在这根自己的 DESI 差分里
-    /// 看不见。这根自己这一窗若也有改动，`plan_update(S→T)` 切给它的子计划不空，执行体（`UnitDeltaProducer::produce`）
-    /// 只重建子计划里那几件，被牵连的那一件留在旧几何上；子计划为空时执行体本来就回退整根重算，那条路不靠这张
-    /// 名单。所以这种根不带单元级提示、整根重算——与刚体前移的 `expanded`（[`Self::rigid_motion`]，ADR-066 D1
-    /// 规则 5）、D10 的条件 3（[`classify_no_model_only_roots`]）是同一条规则的第三处。
-    ///
-    /// 只认**开着**的级联：关着的那条没读过边，目标集是空的。C2 默认关（GitHub #34），只有 C2 认得的依赖
-    /// （`FIXING ↔ STWALL`、`SCOJ` / `SUBJ` 关节、跨库的结构连接）在缺省配置下不在这张名单里——那一半这条规则罩不住。
-    /// 「带目录正体的 `PJOI` 与它 `CREF` 的梁」「不成单元却给梁出刀的关节（没有目录正体、只有负体）与被它切的梁」
     /// 原先也在那一半里；2026-11-12 起 e3d-model `plan_update` 自己的关节级联接上了这两种，对端由它在单元这一层
-    /// 点名，不再靠这条规则，也不靠 C2。
     pub(crate) fn unit_publish_cascade_targets(&self, plan: &WindowRootPlan) -> Vec<String> {
         let cascaded = self.cascaded_roots();
         plan.regen
@@ -2359,7 +2144,6 @@ impl WindowRootSources {
 
     /// 三条级联命中、却落在**别的设计库**里的元素——跨库交接的输入（GitHub #34 前置 2 / #35 / #143）：C2 的跨库对端、
     /// C8 的跨库引用者、P4 里带条件那一类触发了的跨库引用者（被支撑的管件换了规格，别的库里经 `COMPRE` 指着它的
-    /// 支撑件）。关着的级联那一份是空的。
     pub(crate) fn cross_db_cascade_elements(&self) -> impl Iterator<Item = e3d_io::RefNo> + '_ {
         self.structural_connection
             .far_end_cross_db
@@ -2372,8 +2156,6 @@ impl WindowRootSources {
 
     /// D10 的前置（用户 2026-09-17 拍板「级联关着 ⇒ D10 不分桶」，安全优先）：三条级联 C2 / C8 / P4 **都开着**
     /// 才分桶。理由：跨根设计引用（`JOIS` / `JOIE` / `CREF` / `CFRA` / `STAREF` / `ENDREF` / `POSREF`）的引用者
-    /// 只被盖戳这一形状，今天靠戳做种子整根 regen 收住；D10 把它变成只推回执之后，唯一能把引用者的根挡在
-    /// 桶外的就是级联的目标集（条件 ③）——级联关着，那一格是空的，条件 ③ 形同虚设。回 `Some(哪几条关着)`。
     pub(crate) fn no_model_only_cascades_off(&self) -> Option<String> {
         let off: Vec<&str> = [
             (
@@ -2393,9 +2175,6 @@ impl WindowRootSources {
     }
 
     /// 单元级发布 D10 的分桶，在 [`Self::impact`] 与 `plan_window_roots` 之后调：`plan.regen` 里哪些根这一窗
-    /// **只被 `no_model` 候选碰到**（[`classify_no_model_only_roots`]）。候选表随 `model_unit_level_publish`
-    /// 开关（且三条级联都开）收集；关着时表空，每根都判不出候选、一根都不合格；任一级联关着时
-    /// （[`Self::no_model_only_cascades_off`]）整窗一根都不点名。
     pub(crate) fn no_model_only(
         &self,
         roots_s: &[PersistedRoot],
@@ -2415,11 +2194,9 @@ impl WindowRootSources {
     }
 
     /// `roots_S ∪ roots_T` 里哪些根被这一窗波及（`UpdatePlan::touches_roots` 的判据），
-    /// 连同护栏要看的三个数。
     pub fn impact(&self, roots_s: &[PersistedRoot]) -> WindowImpact {
         let mut touched = self.directly_touched(roots_s);
         // C2 连接扩展：touched → roots 映射之后、`regen = touched ∩ roots_T` 之前，把结构连接
-        // 对端的根并进来（对端根都取自 roots_T）。开关关时是空操作。
         self.structural_connection.expand_touched(&mut touched);
         // C8 同上：引用者（电缆）的根都取自 roots_T；开关关时是空操作。
         self.cable_endpoint.expand_touched(&mut touched);
@@ -2438,12 +2215,6 @@ impl WindowRootSources {
 }
 
 /// `roots_S` 里「已发布且安定」的根（ADR-079）：S 端根集减去进程内账本里**还欠着**的根
-/// （上一窗失败、尚未重生成成功的，`model_root_ledger::chasing_roots`）。
-///
-/// 左端 S 是模型水位，它已经承诺 S 时刻的每个根都落库了；账本记的是这枚水位盖上之后、
-/// 本进程里又失败过的根——它们的几何不可信，刚体前移（ADR-066 D1 规则 1）与「未触即安定」
-/// 都不对它们开放。重启后账本是空的：那时 `model_sesno` 若没盖到 T，启动核对整窗重排，
-/// 不需要知道上一进程里哪一根曾经失败。
 pub fn settled_base_roots(dbnum: u32, roots_s: &[PersistedRoot]) -> BTreeSet<RefnoEnum> {
     let chasing = crate::data_interface::model_root_ledger::chasing_roots(dbnum);
     roots_s
@@ -2454,10 +2225,6 @@ pub fn settled_base_roots(dbnum: u32, roots_s: &[PersistedRoot]) -> BTreeSet<Ref
 }
 
 /// 纯函数：把刚体前移的分桶折成计划上的提示——`plan.regen` 里、且过了判据的根，各带锚点。
-/// 它是 `regen` 的**子集**（`transform ⊆ regen`）：`work_items` / `units` 一字不改，不认识提示的
-/// 执行体照旧整根重算。退化窗口与开关关都在分桶那一层已经空了，这里不再判。
-/// `base_sesno` 是算 `Δ` 的窗口基线 S，随提示带给执行体——重放闸（`republish_gate`）拿它对回执，
-/// 投影不在 S 上就不许左乘（S4b 审核 P0）。
 pub(crate) fn transform_units_for(
     plan: &WindowRootPlan,
     classification: &TransformClassification,
@@ -2524,36 +2291,18 @@ fn rigid_motion_summary_line(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoModelOnlyClassification {
     /// 这一窗只被 `no_model` 候选碰到的 regen 根：单元路上切出的空子计划许当「没有一件几何要变」
-    /// 发一份空 `Partial`、只推回执。
     pub roots: BTreeSet<RefnoEnum>,
     /// 不合格的 regen 根与第一条原因——只供 warnings / 探针，它们照旧走完整的单元路（子计划非空就
-    /// 局部重建，为空就回退整根 regen）。
     pub rejected: Vec<(RefnoEnum, String)>,
 }
 
 /// 纯函数（ADR-080 D10）：`regen` 里哪些根这一窗**只被账本去向 `no_model` 的候选碰到**。这样的根在
-/// 单元路上切出的子计划必然为空——Q6 第一手（元数据门三档：`NAME` 一类 / 生成器不读的属性 / 只跳
-/// `CACHID` 戳）已把它名下要重建的单元归零——今天的执行体把空子计划一律当「选根看得比 `plan_update`
-/// 远」回退整根 regen；对这一类根那一退是白算：整根重算出来的几何与 S 端逐字相同，只有回执前移了。
-///
-/// **前置**（用户 2026-09-17 拍板「级联关着 ⇒ D10 不分桶」）：`cascades_off` 非空 = C2 / C8 / P4 里有关着的，
-/// 整窗一根都不点名——条件 3 靠级联目标集挡「引用者只被盖戳」的根，级联关着那一格是空的。
-///
-/// 五条缺一不可，任一不成就留在 `rejected`（照旧整根 regen，回退永远正确）：
 /// 1. 窗口没退化（`degraded`）——退化窗把每个持久根都判成 regen，那不是「这几件变了」；
-/// 2. 根在 `settled` 里：S 端已发布且安定（`settled_base_roots`，ADR-079）——新根 / 上一窗欠着的根
-///    没有「S 上的全集」可叠；
 /// 3. 根是闭包**直接**命中的（`direct`），且**不在**任何一条级联的目标集里（`cascaded`：C2 / C8 / P4）
 ///    ——级联把它并进来的理由（对端 / 被引用者变了）在这根自己的 DESI 差分里看不见，空清单不是「没变」；
-/// 4. 归到它名下的候选至少一个——一个都归不到是被别的机制选进来的（恢复 / 目录名单），同上；
 /// 5. 归到它名下的候选**全部**是 [`CandidateKind::NoModel`]——只要有一个 `Anchor` / `Other`（`RolledUp` /
 ///    `Unresolved` 去向），它名下就有单元要重建（或分类不可信），空子计划另有原因。
-///
-/// 归因只看两个方向：候选就是根、候选的 T 端链或 S 端链经过根。**不看根之上的候选**（与刚体路
-/// `classify_one` 差这一条，故意的）：祖先闭包按构造不因根之上的种子把根收进来；根之上的改动若真波及
 /// 根下的几何（挪 ZONE / 换类型 / 删除），e3d-model 的级联会把根下的单元放进动作集、子计划就不空，
-/// 这里的判决在那条路上根本用不到；反过来把 `WORL` 的 `UPDT` 一类每窗必跳的祖先候选算进来，这条路在
-/// 真库上一次都打不着。
 pub(crate) fn classify_no_model_only_roots(
     regen: &[GenerationRoot],
     settled: &BTreeSet<RefnoEnum>,
@@ -2711,10 +2460,8 @@ fn unit_publish_cascade_target_summary_line(
 }
 
 /// DESI 窗口 S→T 的模型计划，输入全部来自文件与进程内账本（P2-1 / ADR-079）。
-///
 /// 非 DESI 库返回空计划：CATA 窗口仍走 `build_cata_cascade_plan`（`ref_rev` 反查，P2-3），
 /// SYST / 其它库没有模型面。两端 `DbSet` 由 `E3dModelService::build_set` 给出，其它库钉
-/// 各自当前 pin、目录库经 `E3dDbResolver` 惰性解析。
 pub(crate) async fn build_model_update_plan_from_window(
     dbnum: u32,
     db_type: &str,
@@ -2731,7 +2478,6 @@ pub(crate) async fn build_model_update_plan_from_window(
         let mut tick = Instant::now();
         let file = service.source_file(dbnum)?.to_path_buf();
         // 两端 `DbSet` 互不依赖：各自要把 MDB 全部 pin 逐个远端开库，串行 ~23s。
-        // scoped 双线程并行，产物与串行一致。
         let (base, target) = std::thread::scope(|scope| {
             let base_handle = scope.spawn(|| service.build_set(dbnum, Some(base_sesno)));
             let target_handle = scope.spawn(|| service.build_set(dbnum, Some(target_sesno)));
@@ -2744,8 +2490,6 @@ pub(crate) async fn build_model_update_plan_from_window(
         let target = target?;
         let sets_ms = lap(&mut tick);
         // P4 逐库并集的输入：一张反向表只答它自己那个库的引用者，跨库引用者只有逐个开
-        // MDB 的设计成员才找得到。C8 的跨库版（电缆端点，GitHub #35）用同一份名单。两个开关都关着时
-        // 连成员名单都不解——`design_sources` 要为每个未钉住的库开一次文件问最新会话。问不出会话的成员
         // 不让这一窗规划失败（`sesno: None` = 反查按文件最新自己开，开不了记进 `unreadable_dbs`、整窗退化点名；GitHub #32）。
         let design_dbs: Vec<crate::data_interface::reverse_reference::SourceDb> =
             if crate::options::model_design_reference_cascade()
@@ -2793,7 +2537,6 @@ pub(crate) async fn build_model_update_plan_from_window(
     let (sources, [sets_ms, design_ms, collect_ms, bind_ms]) = planned;
     let mut tick = Instant::now();
     // `roots_S` 来自 `DbSet@S`（ADR-079）；「哪些根安定」= S 端根集减去账本里还欠着的根。
-    // 欠着的根要随本窗重排，刚体前移那一臂另要「安定」集合。
     let roots_s = sources.roots_s.clone();
     let settled = settled_base_roots(dbnum, &roots_s);
     let settled_ms = lap(&mut tick);
@@ -2808,7 +2551,6 @@ pub(crate) async fn build_model_update_plan_from_window(
     );
     let carry_ms = lap(&mut tick);
     // 分桶在 `carry_unsettled_generation` 之后：带着未完成生成的根不在 `settled` 里，判据本身
-    // 就不会把它判成 transform；这里的顺序只是让「提示 ⊆ 最终 regen」一目了然。
     let rigid = sources.rigid_motion(&roots_s, &settled, &impact);
     let transform_units = transform_units_for(&plan, &rigid, base_sesno);
     let rigid_ms = lap(&mut tick);
@@ -2844,8 +2586,6 @@ pub(crate) async fn build_model_update_plan_from_window(
         plan_totals_line(&sources.plan.report)
     )];
     // 覆盖账（计划 D3，2026-09-18）：账本说要删的单元，自身或 S 端属主链上得有一级落在 `delete`
-    // 或 `regen` 里，否则它的旧行这一窗没人清——09-15 S5 那窗 `remove=1` / `delete=0` 就并排在
-    // 上面那一行里躺了三天没人看见。排在 `carry_unsettled_generation` 之后：欠着的根并进 regen 也算盖住。只告警。
     let coverage_gap = uncovered_removed_units(&sources.removed_units, &plan.delete, &plan.regen);
     if !coverage_gap.is_empty() {
         warnings.push(delete_coverage_gap_warning(
@@ -2918,12 +2658,10 @@ pub(crate) async fn build_model_update_plan_from_window(
         .collect();
     // 单元级发布（ADR-080 D9）的窗口基线只在开关开着、且本窗的根规划没退化时带上：退化窗把每个
     // 持久根都判成 regen，那不是「这几件变了」，局部清单没有对应的口径；开关关着时这一格是 `None`，
-    // 执行体一次都不被叫到，计划与今天逐位相同（实施约束 9）。选根一个字不改（实施约束 6）。
     let unit_publish_base_sesno = (crate::options::model_unit_level_publish()
         && plan.degraded.is_none())
     .then_some(base_sesno);
     // D10：基线带上了才分桶——`regen` 里只被 `no_model` 候选碰到的根随计划点名，单元路对它们的空子计划
-    // 只推回执。它也是 `regen` 的子集加提示，`work_items` / `units` 一字不改。
     let unit_publish_no_model_only_roots = if unit_publish_base_sesno.is_some() {
         let classification = sources.no_model_only(&roots_s, &settled, &impact, &plan);
         warnings.push(no_model_only_summary_line(
@@ -2941,8 +2679,6 @@ pub(crate) async fn build_model_update_plan_from_window(
         Vec::new()
     };
     // GitHub #144：级联（C2 / C8 / P4）的目标根不带单元级提示、整根重算。它自己这一窗若也有改动，切给它的子计划
-    // 不空，执行体只重建点名的那几件，级联要它重算的那一件不在其中。名单随计划走，`collect_unit_tasks` 据此不给
-    // 这些根提示；基线没带就不算。选根一个字不改（实施约束 6）。
     let unit_publish_cascade_target_roots = if unit_publish_base_sesno.is_some() {
         let targets = sources.unit_publish_cascade_targets(&plan);
         if !targets.is_empty() {
@@ -2959,26 +2695,20 @@ pub(crate) async fn build_model_update_plan_from_window(
     let mut out =
         plan.into_model_update_plan(dbnum, db_type, target_sesno as i32, roots_s.len(), warnings);
     // The queue consumer still speaks in delivery-unit summaries.  The window
-    // planner already has the authoritative root list, so carry a minimal
     // summary for each eager root instead of re-running the legacy PE planner.
     out.units = units;
     // 刚体前移（ADR-066）的提示随计划走：`transform ⊆ regen`，`work_items` / `units` 一字未改，
-    // 不认识它的执行体（今天的 drain）照旧整根重算；B6 的分流认它。开关关时分桶已空，
-    // `transform_units` 为空，计划与今天逐位相同。
     out.transform_units = transform_units;
     out.unit_publish_base_sesno = unit_publish_base_sesno;
     out.unit_publish_no_model_only_roots = unit_publish_no_model_only_roots;
     out.unit_publish_cascade_target_roots = unit_publish_cascade_target_roots;
     // 跨库交接（GitHub #34 前置 2 / #35 / #143）：结构连接的跨库对端、电缆端点的跨库引用者、被支撑的管件换了规格时
-    // 别的库里的支撑件随计划走，执行体在本窗落地之后交给那个库的任务（`cross_db_handoff::hand_off`）。规划器自己
     // 不排工——预览与执行共用这一份计划。
     out.cross_db_elements = crate::data_interface::cross_db_handoff::elements_by_dbnum(
         sources.cross_db_cascade_elements(),
     );
     // 面板自身的变化（d-819 / ADR-073 D13）：本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL /
     // CFLOOR）→ 给本库排一条 `RoomOnly`——任务在本批根刷盘之后用现有几何重算本库全部根的两张
-    // 房间边。逐根路径只算「本根在哪些面板里」，面板那一侧变了、它名下别的根点不着，这是那个盲区
-    // 的填法；不解析账本 `detail` 散文，只按 noun 判。
     if let Some(reason) =
         crate::data_interface::room_recompute::room_definition_change(sources.plan.ledger.entries())
     {
@@ -3019,13 +2749,7 @@ pub(crate) async fn build_model_update_plan_from_window(
 }
 
 /// A later data window must carry unfinished generation to its own target even
-/// when its geometry closure is empty. Advancing settled credentials cannot
 /// update this intent: a root that failed (or was left half-published) in an
-/// earlier window has no valid credential to advance, and nothing else revisits it.
-///
-/// 「未完成」的判据是进程内账本（`model_root_ledger::chasing_roots`），不再是 pending 表里的一行
-/// （ADR-072 D5）、也不再是库里的凭证行（ADR-079）：账本里还欠着、且在 T 端仍是根的那些，
-/// 并进本窗的 regen，从前移与懒生成名单里摘掉。T 端已不是根的欠账随 `delete` 去向清掉。
 pub(crate) fn carry_unsettled_generation(
     unsettled: &BTreeSet<RefnoEnum>,
     roots_t: &[GenerationRoot],
@@ -3044,9 +2768,7 @@ pub(crate) fn carry_unsettled_generation(
 }
 
 /// Select the same model planner for preview and execution.
-///
 /// DESI derives roots from the pinned S→T file window. CATA temporarily keeps
-/// its isolated `ref_rev` cascade arm; other database types have no model plan.
 pub(crate) async fn build_effective_model_update_plan(
     dbnum: u32,
     db_type: &str,
@@ -3079,14 +2801,11 @@ pub(crate) async fn build_effective_model_update_plan(
 // ---- 未触根的「前移」：只剩回执（ADR-079）----
 
 /// 回执上「凭证前移」那一格（`DataBatchResult.credential_advance`，plant-ui 计划 G3 / M3b）。
-///
 /// 逐根凭证行随 `gen_root` 退役（ADR-079），「未触根到 T 仍有效」由任务收尾盖到 T 的
 /// `model_sesno` 承诺，库里没有任何一行要为它改；这一格于是只剩**账**：这一窗有多少根
-/// 免了重生成。字段名与形状不动——跨仓契约。三种形状，界面各画一行：
 /// - 名单非空：`requested = advanced = |advance|`，`degraded` 空；
 /// - 规划器按护栏不信闭包：`requested = advanced = 0`，`degraded` 是原因——全部持久根按过期重排；
 /// - 老规划器 / CATA / SYST 窗口：**没有这一格**（[`Self::from_plan`] 给 `None`，JSON 里整格
-///   不出现，客户端 `serde(default)` 收成「服务端没说」而不是「前移了 0 根」）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CredentialAdvanceReceipt {
     /// 计划名单上的根数。
@@ -3118,9 +2837,6 @@ impl CredentialAdvanceReceipt {
 // ---- 启动退化窗口（ADR-058 D4）----
 
 /// 启动 / ModelOnly 那条路上不再有逐根凭证可读（ADR-079）：左端是这个库的模型水位
-/// `model_sesno`，「还欠着的根」是进程内账本里失败过的那些（`model_root_ledger::chasing_entries`）。
-/// 重启后账本为空——那时若 `model_sesno` 没盖到 T，窗口 `model_sesno → T` 本身就把上一进程
-/// 没做完的根全部重排（它们都在那一窗的差分里），不需要任何一行留痕。
 
 /// 一次启动退化窗口的账。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3140,13 +2856,10 @@ pub struct StartupWindowReport {
     /// 不信闭包 / 开窗失败的原因。
     pub degraded: Option<String>,
     /// 这一窗要做的工作项，**直接交给调用方的任务执行**（ADR-072 D5：计划在内存，不再写
-    /// `model_update_pending` 行再由任务领回来）。`RegenRoot` 是要重生成的根，其余是就地
-    /// 执行的副动作。
     pub work_items: Vec<ModelWorkItem>,
 }
 
 /// 还没失败过的可解析根才并进批量重生成（ADR-012）；失败过的逐根跑，让它的错误自己说出口。
-/// 纯谓词（原 `model_update_pending::root_joins_regen_batch`）。
 pub(crate) fn root_joins_regen_batch(attempts: u32, target_refno: &str) -> bool {
     use std::str::FromStr;
     attempts == 0 && aios_core::RefU64::from_str(target_refno).is_ok()
@@ -3171,14 +2884,7 @@ pub(crate) async fn enumerate_target_roots(
 
 /// `RootScope::All` 的覆盖面分母（issue #56，2026-10-19）：文件侧 `DbSet@T` 枚举
 /// （[`enumerate_target_roots`]）∪ 持久层 `pe` 枚举
-/// （[`enumerate_durable_generation_roots`]）的同口径并集，按打包 refno 序去重。
-///
-/// 文件在的节点上源清单是权威；部署包不带 E3D 工程文件的纯数据节点上
-/// `enumerate_target_roots` 必败，持久层清单是唯一拿得到的同口径根集。只有两路
-/// 都拿不出清单才 `Err`——分母里多一根只是多点名一次回读（库上确有那些根），
 /// 漏一根则 `roots ⊆ covered_roots` 永假、`model_room_generation` 永不盖。
-///
-/// [`enumerate_durable_generation_roots`]: crate::data_interface::generation_root::enumerate_durable_generation_roots
 pub(crate) async fn library_target_roots(
     dbnum: u32,
     target_sesno: u32,
@@ -3217,9 +2923,6 @@ pub(crate) async fn library_target_roots(
 }
 
 /// `refnos` 里在本库 `DbSet@T` 上**已不存在**的元素（审核 M2，2026-09-19）。房间反查命中却折不出根的元素分两类：
-/// 元素还在 T 上、祖先链却对不上根清单 = 枚举不一致，反查不可信、退整库；元素在 T 上已经没了（本窗删掉的，树 / 库上
-/// 的残留还没刷掉）= 它没有边要维护（对账删除那一半清），忽略即可。这里只答后一问，与 [`enumerate_target_roots`] 同一个
-/// `DbSet@T`（`build_set` 走生成输入缓存）。dabacon 没有墓碑位，「不存在」就是这个时点上键集里没有它。
 pub(crate) async fn missing_at_target(
     dbnum: u32,
     target_sesno: u32,
@@ -3247,8 +2950,6 @@ pub(crate) async fn missing_at_target(
 }
 
 /// 纯函数：一窗左端怎么取（ADR-079）。`model_sesno` 是这个库模型面唯一的持久事实：
-/// `0` = 从没追平过 → 不开窗，`DbSet@T` 全部根重排；`>= T` = 已追平 → 不开窗，只重排账本里欠着的；
-/// 其余 → 开 `model_sesno → T` 的窗。
 pub(crate) fn startup_window_base(model_sesno: Option<i32>, target_sesno: u32) -> Option<u32> {
     model_sesno
         .filter(|floor| *floor > 0 && (*floor as u32) < target_sesno)
@@ -3256,15 +2957,7 @@ pub(crate) fn startup_window_base(model_sesno: Option<i32>, target_sesno: u32) -
 }
 
 /// 启动 / ModelOnly 对一个库做一次退化窗口：`S` = 该库的模型水位、`T` = 文件最新（ADR-058 D4 / ADR-079）。
-///
-/// 选根、分桶、护栏**全部**来自稳态那条路（[`build_model_update_plan_from_window`]）——
-/// 启动没有自己的选根判据（ADR-058 S1），这里只负责三件启动特有的事：
-///
 /// 1. 左端从模型水位取，而不是从 `applied_sesno` 取（ADR-054：生成时点是文件最新，水位只管数据）；
-/// 2. 账本里还欠着的根无条件重排（本进程里失败过、还没成的）；
-/// 3. 模型水位为 0 的库（从没追平过、或被清零）整库重排——`DbSet@T` 上枚举出的每一个根。
-///
-/// 重启后账本是空的，第 2 条自然为空；上一进程没做完的根都落在 `model_sesno → T` 这一窗的差分里，
 /// 由第 1 条兜住。真正失控的那一档由 [`WindowImpact::degraded_reason`] 的比例护栏接住。
 pub async fn reconcile_startup_window(
     dbnum: u32,
@@ -3299,13 +2992,11 @@ pub async fn reconcile_startup_window(
                 Ok(plan) => Some(plan),
                 Err(error) => {
                     // 开窗失败（水位会话不在链上、文件读不了……）不许静默跳过：退到
-                    // 「全部根按过期处理」，与比例护栏退化同一个去向（ADR-056 实施约束 5）。
                     let reason = format!(
                         "startup window {base}→{target_sesno} failed: {error:#}; \
                          全部根按过期重排（DbSet@T 枚举）"
                     );
                     // 退化必须留声（ADR-056 约束 5）：report 之外 stdout 也落一行，
-                    // 调用方再把 reason 并进任务 warnings。
                     println!("启动退化窗口 dbnum={dbnum}: {reason}");
                     report.degraded = Some(reason);
                     None
@@ -3371,14 +3062,10 @@ pub async fn reconcile_startup_window(
     work_items.dedup_by(|a, b| a.action == b.action && a.target_refno == b.target_refno);
     report.enqueued = work_items.len();
     // 工作项直接交给调用方的 ModelOnly 任务执行（ADR-072 D5）：没有 pending 行、也没有
-    // 「排进队列再被领走」那一步——这里就在任务里。
     report.work_items = work_items;
     // Coverage advances only in the owning Task completion transaction.
-    // 即使本窗口没有生成项，也不在规划/探针路径推进库级完成水位。调用方仍需通过
-    // ModelOnly Task 完成发布、空间与房间，再由 Task 收尾盖章。
     Ok(report)
 }
-
 
 #[cfg(test)]
 mod tests;

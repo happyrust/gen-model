@@ -1,35 +1,18 @@
 //! ADR-053 探针：direct（e3d-io 文件直读）vs DB（SurrealDB）attmap 逐字段对拍。
-//!
 //! P0 时它跑的是 pdms-io；**已拍板改用 e3d-io**，而且不再自己拼 attmap——它现在打的是
 //! `DirectStore` + `direct_attmap` 这条真实取数路径，所以这个探针同时是那两个模块的
 //! 回归测试（`docs/plans/direct-mode-model-generation.md` P1：「P0 探针转正为其回归测试」）。
-//!
 //! 两侧：
 //! - direct：`DirectStore::attrs_in`（按 `applied_sesno` pin，Q3）→ `NamedAttrMap`；
 //! - DB：`aios_core::get_named_attmap`（生成期真实读路径）。
-//!
 //! 逐键 canonical 比对，差异分类为「值不匹配 / 仅 DB 有 / 仅 direct 有」。**分类不是
-//! 为了把差异抹平**：每一类都要能回答「为什么它不是错」，回答不了的就是真值冲突，
-//! 退出码 1。
-//!
-//! 「值不匹配」「仅 DB 有」两类都再按 `model_impact::attribute_affects_model` 切一刀：
-//! 生成链不消费的键两侧不一致不影响产物，不计冲突——但**照样逐键打印**，因为这条豁免
-//! 兜住的可能是库的缺陷（如 `CRFA`，见 `issues/ISSUE-027`），不是「没事」。
-//!
 //! 定位器是 `MdbRouteDirectory`（SYS/CURD 成员清单 + 文件头，零元素 I/O；切片 W7）：refno 归哪个库由
 //! `RefNo::dbno()` 位解码定，与生产路径同一套。**不再**用 `InMemoryCataLocator::build_for_project`
 //! 全库扫描建 ref0 表——那条路已退役，探针若还走它，验的就是一条生产里不存在的路。
-//!
-//! 顺带一份**活体对账**（`--owner-climb` 时对每个样本、owner 链上每一跳、每条跨库引用的目标都记）：
 //! `decoded_dbnum`（从 refno 位里解出来的）必须等于 `descriptor_dbnum`（真正打开那个库后
-//! 文件头 `db_mark` 自报的）。这是母计划不变量 1 / 3 在真库真路径上的那一句；一条不等就退出码 1。
-//!
-//! 用法：
-//! ```text
 //! cargo run --release --bin direct_attmap_probe -- --dbnum 8000 --sample 200
 //! cargo run --release --bin direct_attmap_probe -- --dbnum 0            # 列水位行
 //! cargo run --release --bin direct_attmap_probe -- --dbnum 8000 --owner-climb --nouns EQUI,BRAN,GENSEC
-//! ```
 
 use aios_core::options::DbOption;
 use aios_core::types::NamedAttrValue;
@@ -171,7 +154,6 @@ fn diff_maps(direct: &NamedAttrMap, db: &NamedAttrMap) -> RefnoDiff {
     let mut d = RefnoDiff::default();
     for (k, dv) in &direct.map {
         // SESNO 是写库簿记字段：DB 行存最后写入时的会话号，与文件里元素的会话号语义
-        // 不同，属元数据。转换器本就不产出它，这里的跳过是双保险。
         if k == "SESNO" {
             continue;
         }
@@ -184,24 +166,13 @@ fn diff_maps(direct: &NamedAttrMap, db: &NamedAttrMap) -> RefnoDiff {
                 } else if db_lossy_view(dv, bv) {
                     d.lossy_keys.push(k.clone());
                 } else if aios_database::data_interface::model_impact::attribute_affects_model(k) {
-                    d.mismatches
-                        .push((k.clone(), format!("{dv:?}"), format!("{bv:?}")));
+                    d.mismatches.push((k.clone(), format!("{dv:?}"), format!("{bv:?}")));
                 } else {
                     // 模型中立键两侧值不同：生成链不消费它，产物不受影响，所以不构成
-                    // 生成期等价性冲突——与下面「仅 DB 有」用的是同一条判据。
-                    //
-                    // 注意这条判据里「中立」含 `Unknown`（`attribute_affects_model` 把
-                    // 未登记的名字也判 false）。所以落进这个桶的键分两种：真的 data-only，
-                    // 和**还没人定性过**。后者的豁免是假设，不是结论——这正是必须打印的原因。
-                    //
-                    // **这条豁免必须限死在 `attribute_affects_model` 上，并且逐键打印。**
-                    // 已知的第一例是 `CRFA`：DB 写侧被 schema 的标量 ELEMENT 声明逼住，
                     // 把引用数组的槽位数当成 refno 的 word0 写了进去（3 槽 → `pe:3_0`，
                     // 4 槽 → `pe:4_0`，两个 id 在 pe 表里都不存在）。direct 读的是文件里
                     // 的真引用，两边对不上是**库里错了**，不是 direct 读错了。
-                    // 详见 `issues/ISSUE-027`。悄悄吞掉它等于把库的缺陷洗成绿灯。
-                    d.neutral_mismatches
-                        .push((k.clone(), format!("{dv:?}"), format!("{bv:?}")));
+                    d.neutral_mismatches.push((k.clone(), format!("{dv:?}"), format!("{bv:?}")));
                 }
             }
             None => d.only_direct.push(k.clone()),
@@ -254,22 +225,13 @@ fn record_side_channels(tally: &mut Tally, attrs: &DirectAttrs) {
         *tally.unset_hist.entry(k.clone()).or_default() += 1;
     }
     for c in &attrs.shape_conflicts {
-        *tally
-            .shape_conflict_hist
-            .entry(format!("{}({} vs {})", c.name, c.found, c.declared))
-            .or_default() += 1;
+        *tally.shape_conflict_hist.entry(format!("{}({} vs {})", c.name, c.found, c.declared)).or_default() += 1;
     }
     for c in &attrs.view_divergence {
-        *tally
-            .view_divergence_hist
-            .entry(format!("{}({} vs {})", c.name, c.found, c.declared))
-            .or_default() += 1;
+        *tally.view_divergence_hist.entry(format!("{}({} vs {})", c.name, c.found, c.declared)).or_default() += 1;
     }
     for u in &attrs.undecoded {
-        *tally
-            .undecoded_hist
-            .entry(format!("{}({})", u.name, u.reason))
-            .or_default() += 1;
+        *tally.undecoded_hist.entry(format!("{}({})", u.name, u.reason)).or_default() += 1;
     }
 }
 
@@ -277,9 +239,7 @@ fn record_side_channels(tally: &mut Tally, attrs: &DirectAttrs) {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    let cfg = Config::builder()
-        .add_source(File::with_name("DbOption"))
-        .build()?;
+    let cfg = Config::builder().add_source(File::with_name("DbOption")).build()?;
     let db_option: DbOption = cfg.try_deserialize()?;
     aios_core::connect_surdb(
         &db_option.get_version_db_conn_str(),
@@ -293,13 +253,7 @@ async fn main() -> anyhow::Result<()> {
     let pins = pins_from_watermark().await?;
     if args.dbnum == 0 {
         for pin in &pins {
-            println!(
-                "{} type={} sesno={:?} file={}",
-                pin.dbnum,
-                pin.db_type,
-                pin.sesno,
-                pin.file.display()
-            );
+            println!("{} type={} sesno={:?} file={}", pin.dbnum, pin.db_type, pin.sesno, pin.file.display());
         }
         println!("[probe] {} 个库带文件路径", pins.len());
         return Ok(());
@@ -384,8 +338,7 @@ async fn main() -> anyhow::Result<()> {
                     .map(|s| s.trim().to_uppercase())
                     .filter(|s| !s.is_empty())
                     .map(|s| format!("'{s}'"))
-                    .collect::<Vec<_>>()
-                    .join(",");
+                    .collect::<Vec<_>>().join(",");
                 format!(" AND noun IN [{quoted}]")
             })
             .unwrap_or_default();
@@ -427,11 +380,9 @@ async fn main() -> anyhow::Result<()> {
         let t = Instant::now();
         let db_map = aios_core::get_named_attmap(*refno).await;
         db_us += t.elapsed().as_micros();
-
         let t = Instant::now();
         let direct = store.attrs_in(args.dbnum, refno.refno());
         direct_us += t.elapsed().as_micros();
-
         let (direct, db_map) = match (direct, db_map) {
             (Err(error), Err(_)) => {
                 // 两侧皆无。direct 侧仍要留下是哪一类错，否则「都没有」会把
@@ -453,7 +404,6 @@ async fn main() -> anyhow::Result<()> {
             }
             (Ok(direct), Ok(db_map)) => (direct, db_map),
         };
-
         let type_name = db_map
             .map
             .get("TYPE")
@@ -465,7 +415,6 @@ async fn main() -> anyhow::Result<()> {
         *tally.noun_hist.entry(type_name.clone()).or_default() += 1;
         record_side_channels(&mut tally, &direct);
         ledger.check(&store, refno.refno(), args.dbnum);
-
         if !dump_keys.is_empty()
             && let Ok(extraction) = store.extraction(args.dbnum, refno.refno())
         {
@@ -487,7 +436,6 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-
         if args.owner_climb {
             match climb_owners(&store, &mut ledger, args.dbnum, &direct) {
                 Ok(Some(hop)) => {
@@ -516,7 +464,6 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-
         let d = diff_maps(&direct.map, &db_map);
         for k in &d.only_db {
             *tally.only_db_hist.entry(k.clone()).or_default() += 1;
@@ -537,7 +484,6 @@ async fn main() -> anyhow::Result<()> {
         for k in &d.lossy_keys {
             *tally.lossy_hist.entry(k.clone()).or_default() += 1;
         }
-
         if d.mismatches.is_empty() && d.only_db.is_empty() {
             if !d.only_direct.is_empty() {
                 tally.superset_only += 1;
@@ -552,10 +498,7 @@ async fn main() -> anyhow::Result<()> {
             }
         } else {
             tally.diverged += 1;
-            *tally
-                .diverged_noun_hist
-                .entry(type_name.clone())
-                .or_default() += 1;
+            *tally.diverged_noun_hist.entry(type_name.clone()).or_default() += 1;
             for (k, dv, bv) in &d.mismatches {
                 *tally.mismatch_hist.entry(k.clone()).or_default() += 1;
                 if detail_budget > 0 {
@@ -595,10 +538,7 @@ async fn main() -> anyhow::Result<()> {
         println!("有真值冲突的 noun：{:?}", tally.diverged_noun_hist);
     }
     if !tally.lossy_hist.is_empty() {
-        println!(
-            "DB 读损耗键（DB 视图为空、direct 更全；生成侧今日读到的即空）：{:?}",
-            tally.lossy_hist
-        );
+        println!("DB 读损耗键（DB 视图为空、direct 更全；生成侧今日读到的即空）：{:?}", tally.lossy_hist);
     }
     if !tally.only_db_hist.is_empty() {
         println!("仅 DB 有的模型相关键（次数）：{:?}", tally.only_db_hist);
@@ -607,44 +547,26 @@ async fn main() -> anyhow::Result<()> {
         println!("仅 DB 有的模型中立键：{:?}", tally.only_db_neutral_hist);
     }
     if !tally.only_direct_hist.is_empty() {
-        println!(
-            "仅 direct 有的键（DB 行历史未写入；生成读侧得 None）：{:?}",
-            tally.only_direct_hist
-        );
+        println!("仅 direct 有的键（DB 行历史未写入；生成读侧得 None）：{:?}", tally.only_direct_hist);
     }
     if !tally.mismatch_hist.is_empty() {
         println!("值不匹配键（次数）：{:?}", tally.mismatch_hist);
     }
     if !tally.neutral_mismatch_hist.is_empty() {
-        println!(
-            "值不匹配但模型中立的键（不计冲突，但**每个都得有账**——CRFA 见 ISSUE-027）：{:?}",
-            tally.neutral_mismatch_hist
-        );
+        println!("值不匹配但模型中立的键（不计冲突，但**每个都得有账**——CRFA 见 ISSUE-027）：{:?}", tally.neutral_mismatch_hist);
     }
     println!("\n--- 转换器回执 ---");
     if !tally.outside_schema_hist.is_empty() {
-        println!(
-            "schema 外键（DB 读侧同样跳过）：{:?}",
-            tally.outside_schema_hist
-        );
+        println!("schema 外键（DB 读侧同样跳过）：{:?}", tally.outside_schema_hist);
     }
     if !tally.unset_hist.is_empty() {
-        println!(
-            "文件说 unset（E3D 逻辑未设，未编默认值塞入）：{:?}",
-            tally.unset_hist
-        );
+        println!("文件说 unset（E3D 逻辑未设，未编默认值塞入）：{:?}", tally.unset_hist);
     }
     if !tally.view_divergence_hist.is_empty() {
-        println!(
-            "视图分歧（schema 声明文本、文件是字/整数；DB 读侧同样读不出来，交原样）：{:?}",
-            tally.view_divergence_hist
-        );
+        println!("视图分歧（schema 声明文本、文件是字/整数；DB 读侧同样读不出来，交原样）：{:?}", tally.view_divergence_hist);
     }
     if !tally.shape_conflict_hist.is_empty() {
-        println!(
-            "**形状冲突（声明成数值/引用却对不上形状，未猜——这一类算错）：{:?}",
-            tally.shape_conflict_hist
-        );
+        println!("**形状冲突（声明成数值/引用却对不上形状，未猜——这一类算错）：{:?}", tally.shape_conflict_hist);
     }
     if !tally.undecoded_hist.is_empty() {
         println!("描述符在场但没解出值：{:?}", tally.undecoded_hist);
@@ -713,12 +635,9 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// 「解码 = 文件自报」的活体账本（切片 W7）。
-///
 /// 每处触达一个元素就记一笔：`decoded_dbnum` 是 `refno_route::refno_dbnum` 从 refno 位里解出来的，
 /// `descriptor_dbnum` 是真正打开那个库的文件后第 0 页 `db_mark` 自报的（按 dbnum 缓存，一库只读一次头）。
 /// 两者还要都等于 `DirectStore` 实际打开的那个 dbnum——`open_session` 自己也核这一条
-/// （不变量 3，不符会报 `DbNumberMismatch`），这里再独立记一遍，是让探针的输出里**看得见**这个数，
-/// 而不是只在「没报错」里隐含着。
 #[derive(Default)]
 struct DbnumLedger {
     /// dbnum → 文件头自报的库号；读不到头就记 `Err` 文案，每库只读一次。
@@ -758,12 +677,7 @@ impl DbnumLedger {
 
 /// 顺 OWNER 链一路上溯，直到走进**另一个 dbnum**（ADR-053 R2：DESI 元素的 owner 在
 /// SITE 库）。
-///
-/// 单看一个元素的 OWNER 是验不出跨库的：随机抽到的都是叶子，它们的 owner 就在本库。
-/// 跨库那一跳发生在树的顶上（ZONE → SITE），所以必须一路爬。每一跳都走
 /// `DirectStore::dbnum_of`（RefNo 位解码 + 路由目录）换库，换完还要真把属性读出来——只换不读
-/// 证明不了那个库能开；读出来之后再在账本上记一笔「解码 = 文件自报」。
-///
 /// `Ok(Some(路径))` = 走到了别的库并读出属性；`Ok(None)` = 到根都在本库。
 fn climb_owners(
     store: &DirectStore,
@@ -786,7 +700,6 @@ fn climb_owners(
         let attrs = store.attrs_in(owner_db, owner)?;
         ledger.check(store, owner, owner_db);
         path.push(format!("{owner}@{owner_db}"));
-
         if owner_db != current_db {
             // 换库后确实读出了属性，才算这一跳成立。
             let noun = match attrs.map.map.get("TYPE") {
@@ -796,7 +709,6 @@ fn climb_owners(
             return Ok(Some(format!("{} → {noun}", path.join(" → "))));
         }
         current_db = owner_db;
-
         owner = match owner_of(&attrs) {
             Some(next) => next,
             None => return Ok(None),
@@ -806,9 +718,7 @@ fn climb_owners(
 }
 
 /// 元素身上指向**别的库**的引用属性，逐个换库读一遍。
-///
 /// 这才是这套工程里真正的跨库路径。owner 链是不跨库的（opus-5-20 在 ams8000 上量到
-/// 6605/6605 全在本库），跨库的是 `SPRE` / `LSTU` / `PSPE` / `CATR` 这些命名引用——
 /// 同一份实测里，8000 库的命名引用属性 82% 指向别的库，主要是目录库 5052。目录库不入
 /// 水位表，所以这条同时验的是 `DirectStore::pin_from_locator`（现在是路由目录按文件头给 pin）。
 fn cross_db_references(
@@ -843,10 +753,7 @@ fn cross_db_references(
                     Some(NamedAttrValue::StringType(s) | NamedAttrValue::WordType(s)) => s.clone(),
                     _ => String::new(),
                 };
-                format!(
-                    "{key} → {target}@{target_db} ({noun}, pinned_sesno={:?})",
-                    store.pinned_sesno(target_db)
-                )
+                format!("{key} → {target}@{target_db} ({noun}, pinned_sesno={:?})", store.pinned_sesno(target_db))
             })
             .map_err(|error| anyhow::anyhow!("{key} → {target}@{target_db}: {error}"));
         out.push((key.clone(), read));

@@ -2,8 +2,6 @@
 // 标准库导入
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
-use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,7 +18,6 @@ use anyhow::Context;
 
 // 异步和工具库导入
 use indexmap::{IndexMap, IndexSet};
-use itertools::Itertools;
 use notify::{Config, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::data_interface::db_file_header;
@@ -29,7 +26,6 @@ use crate::data_interface::db_file_registry::DbFileRegistry;
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 
 // 其他依赖导入
-use petgraph::visit::Walker;
 use tokio::fs::create_dir_all;
 use walkdir::WalkDir;
 
@@ -49,8 +45,6 @@ use tracing_subscriber::fmt::format;
 use crate::consts::PDMS_ELEMENTS_TABLE;
 
 /// 增量更新信息结构体
-///
-/// 用于存储和跟踪数据库中元素的增量变化信息
 #[derive(Debug, Default, Clone)]
 pub struct IncrementInfo {
     /// 元素的引用编号
@@ -66,26 +60,17 @@ pub struct IncrementInfo {
 }
 
 /// 这个文件名是不是一个 AVEVA 库文件。三位项目前缀打头，后面只认两种形态：
-///
 /// - `<前缀><库号>` 带或不带 `_<四位序号>`——`ams1112_0001`、`acp250705_0001`、
 ///   `TES1000_0001`，以及没有序号的老形态 `ams3001`、`zdj7209`、`TES001`；
 /// - `<前缀>sys` / `com` / `mis` / `glb`——项目的系统、通信、杂项与 Global 库。
 ///   **`amssys` 就是 SYST 库 8191**，MDB 与 CURD 都存在它里面，认不出它等于
 ///   让本期执行范围再也刷新不了；Global Project 的 MDB 可从 `jeusys` 跨库引用
-///   `jeuglb` 中的 DB 声明，漏掉 `glb` 同样会让范围为空。
-///
-/// 大小写不敏感：TEST 项目整套用的是大写 `TES…`，按小写认会把它 85 个库全吞掉。
-///
-/// 这是**白名单**，与 [`should_exclude_file`] 那份扩展名黑名单
 /// 相反。黑名单只挡得住它列举过的东西，挡不住 `ams1112_0001 copy`、
 /// `ams1112_0001 copy 3`、`ams1112_0001_old` 这类人手复制的副本——它们没有扩展名、
 /// 头部与正本一字不差，于是 dbnum 1112 一口气拿到五个候选文件，整个库被判成
-/// 「同号重复」而阻断。原先那条「名字含 `-` 就跳过」接不住带空格的副本，也接不住
 /// `ams7997_0001.codex-before-d03-delete-20260727` 这种带日期后缀的备份。
-///
 /// 规则拿真实项目校过：`D:/AVEVA/Projects/E3D3.1` 下 8 个项目的库目录，999 个
 /// 编号库 + 每项目的 sys/com/mis（Global Project 另有 glb）+ 一批无序号老库全部命中，
-/// 杂项一个不漏地弃掉。
 pub fn is_project_runtime_db_file_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() > 3
@@ -117,10 +102,7 @@ pub fn is_pdms_db_file_name(name: &str) -> bool {
 }
 
 /// 这个文件该不该被排除在监控之外（扩展名 / 系统文件 / 隐藏文件黑名单）。
-///
 /// 只挡它列举过的东西——挡不住 `ams1112_0001 copy` 这类没有扩展名的人手副本，
-/// 那是 [`is_pdms_db_file_name`] 白名单的职责。两道门合起来才是
-/// [`is_candidate_db_file`]，调用方一律用后者，不要单独用这一道。
 pub(crate) fn should_exclude_file(file_path: &std::path::Path) -> bool {
     // 获取文件扩展名
     if let Some(extension) = file_path.extension() {
@@ -179,7 +161,6 @@ pub(crate) fn should_exclude_file(file_path: &std::path::Path) -> bool {
             }
 
             // 中继落盘的临时文件：`.incoming` 与 `.bak.*`（`name.bak.s12` 的扩展名不是 bak，
-            // 上面的扩展名黑名单挡不住）。正式库文件没有这些后缀。
             if name_lower.ends_with(".incoming")
                 || name_lower.ends_with(".bak")
                 || name_lower.contains(".bak.")
@@ -200,22 +181,11 @@ pub(crate) fn should_exclude_file(file_path: &std::path::Path) -> bool {
 }
 
 /// 这个路径是不是一个**候选库文件**：两道门都过才算。
-///
-/// 1. [`should_exclude_file`]——扩展名 / 系统文件黑名单；
-/// 2. [`is_pdms_db_file_name`]——AVEVA 库命名白名单。
-///
 /// 三条自动路径（启动重扫 `sweep_watch_dirs`、文件事件 `async_watch`、重复 dbnum
 /// 复查 `duplicate_dbnums_across_watch_dirs`）与手动候选扫描
 /// (`manual_update::scan_project_candidates`) 必须共用这一个谓词。
-///
-/// 自动侧曾经只过黑名单。少的那道白名单不是「多解析几个杂项文件」的效率问题，
 /// 而是**整个库停更**：`ams1112_0001 copy` 这类人手复制的副本没有扩展名、
 /// 头部与正本一字不差，黑名单挡不住，于是 dbnum 1112 拿到两个候选、被 F6 判成
-/// 「同号重复」而阻断，此后一条批次都不入队。现场只有一行 println，而手动预览
-/// （它过了白名单）看到的是唯一候选、报告「无异常」——面板上永远查不出
-/// 水位为什么不动。
-///
-/// 不在这里做 `is_file()`：那要多一次 stat，而三个调用点各自都已排除目录。
 pub fn is_candidate_db_file(path: &std::path::Path) -> bool {
     if should_exclude_file(path) {
         return false;
@@ -232,9 +202,7 @@ pub fn is_candidate_db_file(path: &std::path::Path) -> bool {
 }
 
 /// 「项目运行态」系统库：MDB / DB / CURD 这些**项目自身**的结构数据。
-///
 /// 与 DICT 目录库的区别是数据域，不是类型高低：DICT 是被主项目依赖的数据，
-/// 跨项目引用是正常业务；SYST/COMM/MISC/GLB/GLOB 描述的是「那个项目自己怎么组织」，
 /// 对本库毫无意义。而且 dbnum 在 AVEVA 里只在**项目内**唯一 —— 三个项目的
 /// sys 库都是 8191，本库的状态层（`dbnum_watermark` 记录 id、`pe.dbnum` 聚合）却全部按裸
 /// dbnum 做键，放进来就是三份数据抢同一行。
@@ -256,10 +224,8 @@ pub(crate) fn is_foreign_design_data(db_option: &DbOption, project: &str, db_typ
 }
 
 /// 启动诊断日志里的有效 `e3d_version`。
-///
 /// DbOption 未配置时与 schema 加载保持同一口径：有模板目录覆盖就标出覆盖，
 /// 否则明确标出产品默认值。这样
-/// 「证据说的是什么」与「实际选的是什么」会并排出现在同一行。
 pub(crate) fn configured_e3d_version_label() -> String {
     match crate::options::configured_e3d_version() {
         Ok(Some(version)) => version,
@@ -281,7 +247,6 @@ pub(crate) fn configured_e3d_version_label() -> String {
 }
 
 /// e3d-io 探针读到的版本证据，压成一段 `key=value`。
-///
 /// 探针只会给到「哪个字段、什么原始值、会话页在哪」，从不给出版本结论——目前没有任何
 /// 库字段被证明能分开 2.1 与 3.1。字段名照 e3d-io 的 [`e3d_io::VersionEvidenceSource`]。
 pub(crate) fn version_evidence_summary(evidence: &e3d_io::DatabaseVersionEvidence) -> String {
@@ -295,8 +260,6 @@ pub(crate) fn version_evidence_summary(evidence: &e3d_io::DatabaseVersionEvidenc
 }
 
 /// 页 0 与所选 session 上的版本邻近事实。
-///
-/// 三项都只作排障：CRINFO 是创建工具，TMPLVN 是模板兼容版本，DAB tag 是该
 /// session 的最后写入引擎。任何一项都不得在这里映射成 `e3d210/e3d31`。
 pub(crate) fn header_diagnostics_summary(evidence: &e3d_io::DatabaseHeaderDiagnostics) -> String {
     format!(
@@ -320,22 +283,15 @@ pub(crate) fn read_header_diagnostics_summary(path: &std::path::Path) -> String 
 }
 
 /// 增量摄入的唯一判定：**本期 MDB 声明的 DESI**。
-///
 /// 只剩两条判据：
-///
-/// 1. 别的项目的运行态系统库（SYST/COMM/MISC/GLB/GLOB）永远不进——这不是可配的口味，
 ///    dbnum 在 AVEVA 里只在项目内唯一，三个项目的 sys 库都是 8191，而本库的状态层
 ///    全部按裸 dbnum 做键，放进来就是三份数据抢同一行；
 /// 2. [`UpdateScope::admits`]——SYS meta（SYST/DICT/COMM/MISC/GLB/GLOB）放行，因为 MDB 的成员
 ///    名单本身就存在这些库里；其余只认本 MDB 声明过的 DESI。
-///
 /// 从前这里还串着一道 `should_process_database`：类型白名单 + `only_sync_sys` +
 /// `exclude_db_nums` + `manual_db_nums`。它们制造的是同一句「不在本期执行范围」下的
-/// 两种成因——「MDB 里没有这个库」与「有人在配置里把它划掉了」在现场长得一模一样。
 /// issue #10 卡的正是这个：7999 被 `manual_db_nums` 挡着，watcher 每 30 秒发现一次
-/// 增量、每次都跳过，而模型树看起来只是「不更新」。范围现在只由 MDB 定，手写名单
 /// 不再参与增量判定（`manual_db_nums` / `exclude_db_nums` 仍供全量模型生成与按需
-/// 基线解析使用，见 legacy 基线解析模块与 `manual_update::baseline_sync_options`）。
 pub(crate) fn in_scope_with(
     db_option: &DbOption,
     scope: &UpdateScope,
@@ -344,7 +300,6 @@ pub(crate) fn in_scope_with(
     db_num: u32,
 ) -> bool {
     // 一个 Surreal 库只服务一个主项目。别的项目的运行态系统库不属于本库的数据域
-    // ——这不是「异常阻断」，是压根不在摄入范围内，两者不能混为一谈。
     if is_foreign_runtime_sys(db_option, project, db_type) {
         log::debug!(
             "忽略非主项目的运行态系统库: project={project} db_type={db_type} dbnum={db_num}"
@@ -376,36 +331,20 @@ pub(crate) fn in_scope_with(
 
 /// 监听限定（`DbOption.toml` 的 `watch_dbnums` / `serve --watch-dbnum`）对这个库
 /// 放不放行。
-///
-/// SYS meta 永不受限，理由与 [`debug_scope_admits`] 逐字相同：MDB 的成员名单就存在
-/// SYST/DICT/COMM/MISC/GLB/GLOB 里，圈掉它们只会得到一个「什么都没发现」的假现场。
-///
-/// 排在调试限定**之前**：两道门都关着时，人该先听见能跨重启活下去的那一道
-/// ——命令行参数进程一停就没了，配置里的名单能躺一个月（issue #10 就是这么来的）。
-///
-/// 没配置、没给开关时恒为 `true`，判定与本特性引入前逐位相同。
 pub fn watch_scope_admits(db_type: &str, db_num: u32) -> bool {
     COLD_START_DB_TYPES.contains(&db_type) || watch_scope::admits(db_num)
 }
 
 /// 命令行调试限定（`--debug-dbnum`）对这个库放不放行。
-///
 /// SYS meta 永不受限：MDB 的成员名单就存在 SYST/DICT/COMM/MISC/GLB/GLOB 里，圈掉它们就解不出
-/// 「目标库在不在范围内」，只会得到一个「什么都没发现」的假现场（计划
 /// `2026-08-17-dbnum-increment-trace-plan.md` D3）。
-///
-/// 没给开关时恒为 `true`，判定与本特性引入前逐位相同——这条由
 /// [`debug_scope::admits`] 的单测与本模块的
-/// `an_unset_debug_scope_leaves_the_scope_verdict_untouched` 一起钉着。
 pub(crate) fn debug_scope_admits(db_type: &str, db_num: u32) -> bool {
     COLD_START_DB_TYPES.contains(&db_type) || debug_scope::admits(db_num)
 }
 
 /// 「这个库为什么被跳过」的唯一分发点。
-///
-/// 监听限定、调试限定与 MDB 范围判定是三种成因，**必须给三种说法**。它们说同一
 /// 句话正是 issue #10 的病灶：7999 被 `manual_db_nums` 划掉，日志与「MDB 里没这个
-///库」一字不差，于是没人看得出是自己在配置里划的。
 pub(crate) fn skip_reason(scope: &UpdateScope, db_type: &str, db_num: u32) -> String {
     if !watch_scope_admits(db_type, db_num) {
         return watch_scope::excluded_reason(db_num);
@@ -417,9 +356,7 @@ pub(crate) fn skip_reason(scope: &UpdateScope, db_type: &str, db_num: u32) -> St
 }
 
 /// 「这个库为什么被跳过」——说给盯着控制台的人听。
-///
 /// 光说「不在本期执行范围」是句同义反复：人接着要问的一定是「哪个 MDB、它到底
-/// 声明了什么」。范围只由 MDB 定之后这个答案是确定的，那就把它直接写进日志。
 pub(crate) fn out_of_scope_reason(scope: &UpdateScope, db_type: &str, db_num: u32) -> String {
     let declared = scope.declared_desi().count();
     let extra = scope.extra_dbnums().count();
@@ -437,62 +374,25 @@ pub(crate) fn out_of_scope_reason(scope: &UpdateScope, db_type: &str, db_num: u3
     )
 }
 
-/// 同一句范围告警只说一次。
-///
-/// 文件事件是定时轮询（默认 [`DEFAULT_WATCH_POLL_SECS`] 一轮，间隔越短这条越
-/// 要紧），范围没解出来的话每一轮都会重算出同一句话；
-/// 每轮都打等于把它埋进自己的噪声里。换了一句（比如 MDB 从「一条都没有」变成
-/// 「有但 CURD 是空的」）就该重新说。
-pub(crate) fn warn_scope_once(warning: &str) {
-    use std::sync::Mutex;
-    static LAST: Mutex<String> = Mutex::new(String::new());
-
-    let mut last = match LAST.lock() {
-        Ok(last) => last,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if *last == warning {
-        return;
-    }
-    last.clear();
-    last.push_str(warning);
-    println!("{warning}");
-}
-
 impl IncrementInfo {
     /// 检查元素是否被修改
-    ///
-    /// # 返回值
-    ///
-    /// * `bool` - 如果元素被修改返回true，否则返回false
     #[inline]
     pub fn is_modified(&self) -> bool {
         matches!(self.operation, EleOperation::Modified)
     }
 
     /// 检查元素是否被删除
-    ///
-    /// # 返回值
-    ///
-    /// * `bool` - 如果元素被删除返回true，否则返回false
     #[inline]
     pub fn is_deleted(&self) -> bool {
         matches!(self.operation, EleOperation::Deleted)
     }
 
     /// 检查元素是否为新增
-    ///
-    /// # 返回值
-    ///
-    /// * `bool` - 如果元素是新增的返回true，否则返回false
     #[inline]
     pub fn is_added(&self) -> bool {
         matches!(self.operation, EleOperation::Add)
     }
 }
-
-/// MySQL批量处理的大小常量
-pub(crate) const BATCH_SIZE: usize = 100;
 
 /// 更新world transform的批量大小（较小，因为涉及复杂计算）
 pub(crate) const TRANSFORM_BATCH_SIZE: usize = 50;
@@ -501,59 +401,22 @@ pub(crate) const TRANSFORM_BATCH_SIZE: usize = 50;
 pub(crate) const QUERY_BATCH_SIZE: usize = 20;
 
 /// 只认监控目录的**直属**文件。
-///
-/// 「能被摄入的文件集」必须等于「能被监听到的文件集」：`async_watch` 注册的是
-/// `RecursiveMode::NonRecursive`，子目录里的库文件收不到任何变更事件。摄入它们
-/// 只会在库里留下一份此后永不更新、看起来却很新鲜的数据（B4）。需要覆盖某个
-/// 子目录时，把它配成监控目录，而不是把遍历放深。
 pub(crate) const INGEST_MAX_DEPTH: usize = 1;
 
 /// PollWatcher 子集观察轮的默认间隔（秒），`AIOS_WATCH_POLL_SECS` 覆盖。
-///
-/// 这一层单独决定**发现延迟**，但它不是一个「每 N 秒一轮」的时钟：notify 8.0.0 的
 /// poll 线程是**整轮 rescan 跑完之后**才 `recv_timeout(interval)`（`poll.rs` 里那句
 /// TODO 说的正是 v7 曾想从 delay 里减掉扫描耗时、至今没减）。所以真实周期是
-/// 「rescan 自身耗时 + rescan 被回调卡住的时间 + 本间隔」。
-///
-/// 想调小它之前先看清代价：rescan 对**每一个**变化 path 单独发一条事件、不合并，
 /// 而每条候选事件今天都会换来一轮完整清单重扫。一次 SAVEWORK 碰 K 个库文件就是
-/// K 轮。间隔调小不会改变 K，只会让同一次保存跨到更多轮 rescan 里去。
-/// 决定负载的是「每次保存产生多少轮重扫」，不是「单轮重扫多快」——后者本地实测
-/// 0.35~0.83s（442~524 个库），共享盘上没有实测。
-///
-/// 共享盘另有一道地板：Windows SMB 客户端默认缓存目录元数据约 10s。
 pub(crate) const DEFAULT_WATCH_POLL_SECS: u64 = 30;
 
 /// 周期对账整面重扫的默认间隔（秒），`AIOS_WATCH_RECONCILE_SECS` 覆盖，0 = 关闭。
-///
-/// 它是兜底而不是响应路径。数据批次第一次失败就停自动重跑
-/// （`batch_worker::DATA_BATCH_PARK_AFTER`），调短这个间隔不会多给几次自动重试，
-/// 只会让下一次重扫更早打出「本轮不自动重跑」。空闲轮 panic 仍按
-/// `batch_worker::MAX_ATTEMPTS` 计轮次。
 pub(crate) const DEFAULT_WATCH_RECONCILE_SECS: u64 = 300;
 
 /// 两轮 watch 触发的完整重扫之间的最小间隔（秒），`AIOS_WATCH_MIN_SWEEP_GAP_SECS`
-/// 覆盖，0 = 不限频。
-///
-/// 它治的是「一次保存 = K 轮重扫」：事件只把 [`WatchSweepGate`] 置脏，闸在最小
-/// 间隔内不再开第二轮，间隔一到补**恰好一轮**。注意这是限频不是丢弃——闸内到达的
-/// 变化留在 dirty 位上，一定会被后面那一轮接住（`take_due` 的语义就是这条）。
-///
-/// 与「事件只标脏、判定必须走完整清单」不冲突：闸只改什么时候调那条权威路径，
-/// 不新增任何按事件的局部判定。
 pub(crate) const DEFAULT_WATCH_MIN_SWEEP_GAP_SECS: u64 = 5;
 
 /// watch 事件触发完整重扫的限频闸：首事件立刻开一轮，闸内的后续变化攒成一位脏，
-/// 间隔一到补**恰好一轮**。
-///
-/// 为什么需要它：notify 8.0.0 的 `rescan` 对每个变化 path 单独发一条事件，
 /// 事件之间没有任何合并，而每条候选事件今天都换来一轮完整清单重扫。一次 SAVEWORK
-/// 碰 K 个库文件就是 K 轮背靠背的重扫，K 轮扫出来的还是同一份结论。
-///
-/// 为什么不能简单地「刚扫完 N 秒内直接丢掉事件」：闸内到达的那次变化完全可能是
-/// **上一轮重扫之后**才发生的新保存，丢掉它就只能等下一次周期对账（默认 300s）。
-/// 所以脏位只能被真正跑出去的那一轮清掉，不能被限频清掉——`take_due` 与
-/// [`Self::wait_until_due`] 成对，后者负责让调用方一定会在闸开时再回来一次。
 #[derive(Debug, Default)]
 pub(crate) struct WatchSweepGate {
     pub(crate) dirty: bool,
@@ -561,14 +424,9 @@ pub(crate) struct WatchSweepGate {
 }
 
 /// 回调攒给事件循环的东西：变化过的候选路径与监控器自身报的错，**只用于日志**。
-///
 /// 为什么不在回调里直接 `println!`：回调是在 notify 的两把锁内同步执行的，而
 /// `println!` 要拿 stdout 锁——输出被重定向到一个没人读的管道时它会阻塞，于是又凑
 /// 出与旧 `block_on(send)` 同一类的死锁。这里换成一段没有任何 I/O 的短临界区。
-///
-/// 路径只喂日志这一条纪律是硬的：判定必须回到完整清单重扫（守卫测试
-/// `every_scanner_gates_on_the_shared_candidate_predicate` 钉的就是这个）。两个上限
-/// 是为了让一个疯狂 churn 的目录撑不大它。
 #[derive(Debug, Default)]
 pub(crate) struct WatchPendingNotes {
     pub(crate) paths: BTreeSet<PathBuf>,
@@ -601,7 +459,6 @@ impl WatchSweepGate {
     }
 
     /// 欠着一轮且已过最小间隔时取走这次重扫资格（清脏、记时间）；否则返回 false
-    /// 并**保留脏位**。
     pub(crate) fn take_due(&mut self, now: Instant, min_gap: std::time::Duration) -> bool {
         if !self.dirty {
             return false;
@@ -617,9 +474,7 @@ impl WatchSweepGate {
     }
 
     /// 还欠着一轮时，距离闸打开还要等多久（可以立刻开则是零）；不欠时为 `None`。
-    ///
     /// 事件循环靠它排一个定时唤醒。少了这一步，最后一次变化会一直挂在脏位上，
-    /// 直到下一条事件或下一拍对账才被顺带扫出去——那正是限频不该付的代价。
     pub(crate) fn wait_until_due(
         &self,
         now: Instant,
@@ -636,7 +491,6 @@ impl WatchSweepGate {
 }
 
 /// 一次保存/burst 的默认落定窗口（毫秒），`AIOS_WATCH_SETTLE_MS` 覆盖（限幅 `0..=2000`）。
-///
 /// E3D `SAVEWORK` 会在 ~200-500ms 内连续触碰二十多个库文件，落定后再从 `notes`
 /// 排空合并，避免后续几份文件被 `min_sweep_gap`（5s）挡到下一轮。
 pub(crate) const DEFAULT_WATCH_SETTLE_MS: u64 = 350;
@@ -649,7 +503,6 @@ pub(crate) const DEFAULT_WATCH_HEADER_PROBE_FALLBACK_SECS: u64 = 5;
 pub(crate) const MAX_HEADER_PROBE_PATHS: usize = 32;
 
 /// 缺省关闭。只有显式真值才挂 OS 原生监控；口径与 `options::parse_bool_flag` 相同
-/// （`1`/`true`/`yes`/`on` 为开，`0`/`false`/`no`/`off` 为关，空串和认不出的值都当关）。
 pub(crate) fn parse_native_events_flag(raw: Option<&str>) -> bool {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -805,11 +658,9 @@ pub(crate) fn build_native_watcher_with_watched_dirs(
 }
 
 /// 先排空 `signal_rx`，再锁 `notes` 取走已到达的路径与报错。
-///
 /// 生产者永远按「先写 `notes`、再 `try_send(())`」的顺序发布事件：
 /// - 在 `notes.lock()` 之前完成的发布一定被本次 `mem::take` 拿走；
 /// - 在 `notes.lock()` 之后完成的发布一定会在 `try_recv()` 清空之后再打进 `signal_tx`，
-///   从而保证下一次循环必定被唤醒，零事件丢失。
 pub(crate) fn drain_watch_signals_and_notes(
     signal_rx: &mut tokio::sync::mpsc::Receiver<()>,
     notes: &std::sync::Mutex<WatchPendingNotes>,
@@ -1011,7 +862,6 @@ impl HeaderProbeState {
 }
 
 /// 同一个**项目**里出现两次的 dbnum。
-///
 /// 键必须带归属项目：不同项目各自的 sys 库（amssys / acpsys / zdjsys）天然共用
 /// dbnum=8191，只按 dbnum 判重会把三个正常的库一起阻断。防人手副本
 /// （`ams1112_0001 copy`）靠的是「同项目内同号」，不受影响。
@@ -1022,10 +872,7 @@ pub(crate) fn duplicate_dbnums(
 }
 
 /// 监控目录里落在 `project_dir` 下的那些。
-///
 /// 比较走 [`path_starts_with`] 而不是 `Path::starts_with`：后者逐段区分大小写，
-/// 而 Windows 上 `D:/AVEVA/...ZDJ` 与 `d:\aveva\...zdj` 是同一个目录。判错的后果
-/// 是手动侧「一个候选都没有」，自动侧却在监听同一个目录——两条路径就此分家。
 pub(crate) fn dirs_under(watch_dirs: &[PathBuf], project_dir: &std::path::Path) -> Vec<PathBuf> {
     watch_dirs
         .iter()
@@ -1035,10 +882,6 @@ pub(crate) fn dirs_under(watch_dirs: &[PathBuf], project_dir: &std::path::Path) 
 }
 
 /// 闭包里已经解析出来、监控清单里却还没有的库目录。
-///
-/// 比较走 `path_identity`，与 `record_discovered_watch_dirs` 判「没见过」同一口径：
-/// 这里说缺、那边却登记不进去的话，重挂轮的健康闸就会每拍都放行、每拍都重扫搜索根。
-/// `path_identity` 会 `canonicalize`，调用方要放在阻塞线程里。
 pub(crate) fn dirs_not_in_watch_list(plan_dirs: &[PathBuf], watch_dirs: &[PathBuf]) -> Vec<PathBuf> {
     use crate::data_interface::project_paths::path_identity;
 
@@ -1051,8 +894,6 @@ pub(crate) fn dirs_not_in_watch_list(plan_dirs: &[PathBuf], watch_dirs: &[PathBu
 }
 
 /// `poll_watch_dirs` 的纯函数版：`dirs` 里落在任一 `prefixes` 前缀下的那些。
-/// 前缀为空表 = 不收窄，原样返回。口径与 [`path_starts_with`] 一致（字面归一、
-/// Windows 大小写不敏感），不碰文件系统。
 pub(crate) fn hot_dirs_among(watch_dirs: &[PathBuf], prefixes: &[PathBuf]) -> Vec<PathBuf> {
     if prefixes.is_empty() {
         return watch_dirs.to_vec();
@@ -1069,11 +910,7 @@ pub(crate) fn hot_dirs_among(watch_dirs: &[PathBuf], prefixes: &[PathBuf]) -> Ve
 }
 
 /// `prefixes` 里一个监控目录都没命中的那些（口径同 [`hot_dirs_among`]）。
-///
-/// 收窄配置最典型的失效形态是**部分失效**：写对了三条、第四条拼错（盘符大小写、
 /// 尾部分隔符、`*000` 写成了 `000`）。那时 `hot` 非空，一切照常工作，只是漏掉的那个
-/// 目录一直在全量轮询里陪跑——不报错，只变慢，而慢很难归因到一个前缀的拼写。
-/// 这个函数把「哪几条没生效」挑出来，告警才有内容可说。
 pub(crate) fn unmatched_prefixes(watch_dirs: &[PathBuf], prefixes: &[PathBuf]) -> Vec<PathBuf> {
     prefixes
         .iter()
@@ -1087,15 +924,10 @@ pub(crate) fn unmatched_prefixes(watch_dirs: &[PathBuf], prefixes: &[PathBuf]) -
 }
 
 /// 热目录告警的按前缀去重（GitHub #160）。
-///
-/// `poll_watch_dirs` 每 `AIOS_WATCH_POLL_SECS`（默认 30s）跑一次，不去重的话一条
-/// 写错的前缀一天刷 2880 行，日志里真正的新信息被淹掉。键用
 /// [`crate::data_interface::project_paths::path_key`]（字面归一 + Windows 大小写
 /// 不敏感），同一个前缀只报一次；进程内不重置——配置是环境变量，改它必然重启。
-///
 /// 走 `log::warn!` + `eprintln!` 双打：只有 log 的话现场控制台看不见退化已经发生
 /// （与 [`crate::data_interface::project_paths::warn_unattributed_once`] 同一条纪律）。
-/// 返回这一轮真正新报出来的条数，0 = 全都被去重挡掉（用例据此钉「同一条只报一次」）。
 pub(crate) fn warn_hot_dirs_once(headline: &str, subjects: &[PathBuf], prefixes: &[PathBuf]) -> usize {
     static WARNED_HOT_MISS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
         std::sync::OnceLock::new();
@@ -1291,7 +1123,6 @@ pub(crate) fn sys_meta_escalation_detail(
 /// 快道单文件预取：单次 `fs::metadata` 判定类型并取文件戳，目录条目（例如监控目录
 /// `*000` 本体触发的 OS 事件）直接忽略返回 `None`，避免误当成「读不到库文件头」而
 /// 升格整面重扫；已删除/不可达文件仍返回 `Some(info: None)` 交给快道升格裁决。
-/// 普通文件命中 `(file_size, modified)` 缓存时跳过 `File::open` 60 字节头读。
 pub(crate) fn prefetch_changed_file_with<F>(path: PathBuf, parse_header: F) -> Option<FetchedChangedFile>
 where
     F: FnOnce(&Path) -> Option<DbBasicInfo>,
@@ -1333,7 +1164,6 @@ where
 
 /// `IncrementManager::owning_project` 的纯函数版：不挂 `self`，blocking 线程池里
 /// 的目录扫描也能用它（远程共享盘上枚举与读头都是 SMB 往返，不能睡在 async
-/// worker 上做）。
 pub(crate) fn owning_project_of(db_option: &DbOption, path: &std::path::Path) -> String {
     crate::data_interface::project_paths::project_of_path(path).unwrap_or_else(|| {
         let fallback = db_option.project_name.clone();
@@ -1520,7 +1350,6 @@ pub(crate) enum DirtySweepVerdict {
     /// 变了的文件都过了一遍管线（含跳过/阻断），本轮事件消化完。
     Done,
     /// 快道答不了的形状（SYS meta / 同批同号 / 身份冲突 / 读不到头 / 无家族判决）：
-    /// 原因随行，调用方升格为整面重扫——它才是那个看全集的裁决者。
     Escalate(String),
 }
 
@@ -1544,7 +1373,6 @@ pub(crate) struct DirSweepFacts {
 /// 会话或客户端重定向器打满，表现为读全体挂起、blocking 线程与 async worker
 /// 一起停摆（/health 整体无应答）。permit 在 async 侧排队——等待不占 worker
 /// 也不占 blocking 线程，只有真正跑文件 I/O 的那 N 个任务在 SMB 上。
-/// 许可数可用 `AIOS_REMOTE_IO_PERMITS` 调（默认 16）。
 pub(crate) fn remote_io_permits() -> Arc<tokio::sync::Semaphore> {
     static PERMITS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
@@ -1581,7 +1409,6 @@ where
 
 /// 与 [`remote_io`] 共用同一把远端 I/O 并发闸，但 blocking 线程异常退出时
 /// 返回 `Err` 而不是在 async 侧 `resume_unwind`——给「枚举/扫盘失败时整轮返回错误、
-/// 不装空清单也不刷新判决缓存」的调用方使用（GitHub #167）。
 pub(crate) async fn try_remote_io<T, F>(work: F) -> anyhow::Result<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -1639,11 +1466,6 @@ pub(crate) fn take_test_header_read_panic(path: &Path) -> bool {
 /// 枚举监控目录、收集候选文件并**并发**读基础头与文件大小——整个收集是同步文件 I/O，
 /// 在 blocking 池里做；逐文件读头与一次 `metadata()` 用 join_all 并发（排序在内存中
 /// 按文件大小降序，大文件优先，不在 `WalkDir::sort_by` 期间重复调 `metadata()`）。
-/// 远程共享盘上这一步是整轮 sweep 最贵的部分，并发度由 `remote_io_permits` 封顶。
-///
-/// 线程异常退出时**上浮错误**，不再降级成空候选：空候选与「这些目录里确实一个库都
-/// 没有」长得一模一样，重扫会据此装一份空清单、宣告 `data_ready`，把整片库的阻断
-/// 一起抹掉（GitHub #167 同一族）。调用方各自决定降级方式。
 pub(crate) async fn collect_dir_sweep_facts(
     watch_dirs: &[PathBuf],
     origin: &str,
@@ -1721,7 +1543,6 @@ pub(crate) async fn collect_dir_sweep_facts(
                     panic!("injected blocking header read panic for test");
                 }
                 // 权威整扫永远真读磁盘 60 字节基础头，不因 SMB 10s 元数据缓存跳过；
-                // 顺便刷新快道缓存，使随后的文件事件快道热启动。
                 let info = try_parse_db_basic_info(&path);
                 let (file_size, modified, modified_ms) = if info.is_some() {
                     fs::metadata(&path)
@@ -1761,7 +1582,6 @@ pub(crate) async fn collect_dir_sweep_facts(
 
 /// 预取的最新会话号表：键是文件路径，值是 `latest_sesno` 结果（错误串化，
 /// `anyhow::Error` 不可 Clone）。主循环三个读头点（遮蔽 CATA、选中 CATA、入围
-/// 设计库）在循环外一次并发读完，不再逐个串行等 SMB 往返。
 pub(crate) type PrefetchedSesnos = HashMap<PathBuf, Result<u32, String>>;
 
 pub(crate) async fn prefetch_latest_sesnos(paths: Vec<PathBuf>) -> PrefetchedSesnos {
@@ -1796,7 +1616,6 @@ pub(crate) async fn prefetched_or_live_sesno(path: &Path, prefetched: &Prefetche
 }
 
 /// 事件快道复用的最近一轮抽取家族判决（整面重扫时刷新）。没有它，单文件事件
-/// 分不清「这是被叶子代表的抽取父文件」与「同号多文件」。
 #[derive(Debug, Default, Clone)]
 pub(crate) struct CachedExtractVerdicts {
     /// 被叶子代表的父文件与被精确副本遮蔽的别名：它们自己的事件不单独登记。
@@ -1839,39 +1658,28 @@ pub(crate) fn cached_extract_verdicts() -> Option<CachedExtractVerdicts> {
 }
 
 /// 一次 F6 扫描裁决在自动路径上的处置（ADR-021）。
-///
-/// 过去 `scan_and_check_file` 返回 `bool`（放行 / 阻断），回退默认整库重建后
-/// 处置变成三种：回退既不放行（增量窗口不许接手）也不阻断（不等人），而是
 /// 由调用方按首次导入形状入队一条重建批次，清库归 worker 执行体的冻结点复核。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanGate {
     /// 无异常（或良性路径迁移）：照常走水位比对与增量发现。
     Proceed,
     /// 阻断类异常（类型变更 / 同号多文件 / 缺失 / 归属不符）或读状态失败：
-    /// 本轮跳过，水位不动，等人处理。
     Blocked,
     /// 回退：按整库重建入队（applied=0 形状，窗口 1..file_latest），
-    /// 扫描路径不删任何数据。
     Reinit,
 }
 
 /// [`AiosDBManager::scan_and_check_file`] 的完整回执：处置 + 本次观察登记之前的
-/// 上一次扫描观察值。
-///
-/// 基线必须在这里随裁决一起带出来：`scan_and_check_file` 内部已经
 /// `record_observation`，调用方事后再读 `dbnum_watermark` 拿到的只会是刚被
-/// 推上去的新观察值——那正是 `merged_sesnos` 恒空的成因（先裁决，后落库）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScanCheck {
     pub gate: ScanGate,
     /// `merged_sesnos` 的基线（`ScanVerdict::previous_file_latest_sesno`）。
     /// 读状态失败的 `Blocked` 分支拿不到真值，按未登记口径填 0——阻断的库
-    /// 不入队，这个值不会被消费。
     pub previous_observed_sesno: i32,
 }
 
 /// 裁决 → 处置的唯一映射（纯函数，好测）。逐类点名、不留 `_ =>` 兜底：新增
-/// 一种异常时这里编译不过，作者必须显式决定它放行、阻断还是重建。
 pub(crate) fn scan_gate_for(verdict: &crate::data_interface::dbnum_state::ScanVerdict) -> ScanGate {
     use crate::data_interface::dbnum_state::FileAnomaly;
 
@@ -1889,9 +1697,6 @@ pub(crate) fn scan_gate_for(verdict: &crate::data_interface::dbnum_state::ScanVe
 }
 
 /// 一轮 `sweep_dirs` 扫的是整个候选面，还是补挂后刚恢复的那几个目录。
-///
-/// 「MDB 声明了却没解析到文件」这一句只在整面重扫里成立：子集补扫压根没看其余
-/// 目录，说那些库「没文件」是事实性错误，与 issue #10 那种嗓音混同同一性质。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SweepSurface {
     /// 全部监控目录（`sweep_watch_dirs`：init / reconcile / scope-refresh）。
@@ -1967,7 +1772,6 @@ pub(crate) fn is_unchanged_sys_meta_state(
 /// 其 `file_latest_sesno` 始终停在已追平的 `applied_sesno`（如 1），且 `COMM`/`MISC`/
 /// `GLB`/`GLOB` 既不承载 MDB 声明（`SYST`），也不参与 `DICT/CATA` 选主清单。
 /// 路径/归属/类型不变、会话号未前进且文件只增不缩时，只在 Phase 2 刷入 `file_size`
-/// 观察值，不触发 5 目录整面重扫。
 pub(crate) fn is_runtime_sys_append_without_sesno_change(
     state: &crate::data_interface::dbnum_state::DbnumState,
     project: &str,
@@ -2111,12 +1915,7 @@ pub(crate) async fn probe_existing_dirs(dirs: Vec<PathBuf>) -> HashSet<PathBuf> 
 }
 
 /// 释放进程内各读/生成缓存长期持有的源文件句柄（`DirectTreeProvider` /
-/// `ElementAttributeProvider` / `MdbReadProvider` / `GENERATION_INPUT_CACHE` /
-/// `HISTORICAL_INPUT_CACHE` / `WINDOW_PLAN_CACHE`）。
-///
 /// 共享盘断线期间若仍挂着已失效的 `std::fs::File` 句柄，Windows SMB2 + 内核缓存管理器
-/// 会继续把断线前缓存的页或 EOF 喂给后续新开的 `File::open`，导致重挂补扫读到旧 sesno
-/// 或短读失败。失联时立即释放、补扫前再清一次，才能保证 `share-remount` 看到最新文件头。
 pub(crate) async fn release_cached_source_handles() {
     clear_candidate_basic_info_cache();
     let tree_cleared = crate::data_interface::direct_tree::invalidate_all().await;

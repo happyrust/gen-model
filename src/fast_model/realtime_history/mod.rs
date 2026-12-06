@@ -1,5 +1,4 @@
 //! 实时历史几何查询（design §1.2）：`GET /api/v1/model/history/geometry`。
-//!
 //! 只读、同步：请求内由 e3d-model 按会话链算出单元在该会话下的几何，同一个响应返回
 //! `instances` 与 `tubes`；不建任务、不写投影存储。各步纯逻辑分在子模块里，编排在 [`query`]。
 
@@ -16,9 +15,7 @@ pub mod digest;
 
 pub use digest::{geometry_digest, source_set_fingerprint};
 
-pub use validate::{
-    RealtimeQueryParams, RealtimeSelector, RequestError, ValidatedRequest, validate_request,
-};
+pub use validate::{RealtimeQueryParams, RealtimeSelector, RequestError, ValidatedRequest, validate_request};
 
 /// 第 5 步：实时计算并发闸（Requirement 6.17、7.1、7.5）。
 pub mod gate;

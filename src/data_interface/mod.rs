@@ -91,7 +91,6 @@ pub use aios_e3d_record::frozen_source;
 pub mod task_end;
 
 /// 层级索引表 `tree_idx`：主键是从顶到自己的整型路径，查一个节点的整棵子树走主键区间
-/// （`docs/plans/2026-12-01-tree-idx-subtree-index-plan.md`）。索引行由后台按 `pe` 行对账写，不随元素事务写。
 pub mod tree_idx;
 
 /// 一个 dbnum 任务这一版攒下的副作用集合（空间刷新 / 删除、房间清边）——内存里的那本，
@@ -113,7 +112,6 @@ pub mod element_attributes;
 pub mod db_file_registry;
 
 // `file_sync`（`.cba` 压缩与远端 clone）2026-11-23 随 feature `mqtt` 退役。
-// 现存的归档与 clone 在 `crate::relay::cba`。
 
 pub mod dbnum_state;
 
@@ -152,10 +150,8 @@ pub mod model_coverage;
 /// `dbnum_watermark.model_sesno`；进程终止账本消失，重启由两枚水位与写入标记决定欠什么。
 pub mod model_root_ledger;
 /// 强制范围重生成（先删后生成）的未完成留痕（issue #59）：水位不跟着那一删退，进程死在中途时
-/// 只有它记得哪片范围还没补回来；启动就绪后以 `force = false` 续跑。
 pub mod model_scope_regen;
 /// 数据窗口的内存产物 + 同步落库口（原 `model_publish_queue/{structured_data_sink,
-/// increment_window_artifact}.rs`，ADR-071 S7 搬出）。
 pub mod window_landing;
 
 pub mod update_scope;
@@ -204,7 +200,6 @@ pub mod model_source;
 pub use aios_e3d_record::direct_attmap;
 
 /// ADR-053 D3：type / name / backref 三个派生索引，一次全树扫描预建，
-/// 磁盘缓存 + 指纹失效。
 pub use aios_e3d_record::direct_index;
 
 pub mod parse_error;
@@ -231,7 +226,6 @@ pub mod room_reverse;
 pub use aios_scosel::{scosel, scosel_eval};
 
 /// Core3D 粒度/去重规则的可执行参考模型。**不在生产路径上**——它是给
-/// `generation_root` / `model_update_plan` 当契约的，见模块头。
 pub mod core3d_reference;
 
 pub mod model_update_plan;
@@ -240,7 +234,6 @@ pub mod model_update_plan;
 pub mod window_root_plan;
 
 /// 刚体前移（ADR-066）的纯函数层：只动 `POS / ORI` 的锚点名下、已安定的根不整根重算，投影记录
-/// 左乘 `Δ = W_T·W_S⁻¹` 再按 regen 同款发布。开关 `model_transform_cheap_path` 默认关。
 pub mod rigid_motion;
 
 /// 结构连接正向级联（core `ADSTCH` 同形，联动对齐计划 C2）：窗口里的 `SJOI` / `FIXING` / `SCTN` …
@@ -248,12 +241,9 @@ pub mod rigid_motion;
 pub mod structural_connection;
 
 /// 电缆端点 / 路由反向级联（core 规则 F `ELCXRF` / E `CLIST` 同形，联动对齐计划 C8）：窗口里的
-/// `EQUI` / `ELCONN` / `CWBRAN` 到 T 端文件自带的 `STAREF` / `ENDREF` 反向表点查引用它的电缆，
-/// 把电缆的生成根并进 `touched`；MDB 其余设计成员的同名表也查，跨库引用者交给 [`cross_db_handoff`]。开关默认关。
 pub mod cable_endpoint;
 
 /// 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素，窗口落地之后在那个库的文件最新会话上
-/// 折成根，排一条只带名单的 `ModelOnly`（与目录级联同一条路）。
 pub mod cross_db_handoff;
 
 /// CATA 窗口 S→T 的变动目录件集合 + T 端反向引用表清单——目录反向级联的触发源
@@ -261,8 +251,6 @@ pub mod cross_db_handoff;
 pub mod cata_cascade_window;
 
 /// 反向引用查询（「联动查询」）：目录件变了 → 谁引用它 → 上卷到生成根。照 core
-/// `DB_MDB::findElements` 逐库点查文件自带的反向引用表，不读 `ref_rev`
-/// （2026-09-06 计划 P3；共识 d-635 / d-665）。文件侧纯函数，不碰库。
 pub mod reverse_reference;
 
 /// 数据窗口的收口尾事务（ADR-071 D4：数据行 + `applied_sesno` 那一笔原子提交）。崩溃恢复
@@ -271,7 +259,6 @@ pub mod increment_tail;
 
 /// 写入标记 `dbnum_write_state:{dbnum}` 与「回退到水位」（ADR-072 D1 / D2 / D3）：任务第一笔
 /// 写库前置 `writing{S,T}`，收尾那一笔置 `finished`；见到 `writing` 就删掉 `sesno > S` 的痕迹、
-/// 三水位退回 S、排 S→T 重跑。
 pub mod write_state;
 
 // `model_watermark`（ADR-060 D6 / D7 的启动对账：探针读 `gen_root` 凭证算「有证据支撑的模型水位」、
@@ -279,7 +266,6 @@ pub mod write_state;
 // `model_sesno` 就是承诺本身，上调只由任务收尾一笔做，回退由写入标记 / 回退到水位做。
 
 /// 启动期模型覆盖复核：模型水位 ↔ 数据水位对齐，落后的库排 `model_sesno → 文件最新` 的
-/// ModelOnly（ADR-058 D4 / ADR-079）。「这个库欠到哪」只有两枚水位一个说法。
 pub mod startup_reconcile;
 
 pub mod model_concurrency;
@@ -330,7 +316,6 @@ pub mod unit_geometry_snapshot;
 pub mod table_parity;
 
 /// 直写版崩溃重放对拍（ADR-056 实施约束 3 / spec 035 T171）：窗口语句批中途中止 →
-/// 同一固定区间重放 → 与一次成功逐表一致。
 #[cfg(test)]
 mod direct_window_replay_parity;
 
@@ -344,15 +329,9 @@ pub mod staging;
 pub mod statement_check;
 
 /// old-pdms-io 退出护栏（`docs/plans/2026-09-03-old-pdms-io-retirement-inventory.md` §0；
-/// 2026-09-04 从「只许在 legacy 门后」收紧为「一处都不许有」）：
-///
 /// 1. 根 `Cargo.toml` 与 `python/Cargo.toml` 不得声明 `pdms_io` 依赖、`[patch]` 或任何
-///    `legacy_pdms_io` / `legacy_session_replay` / `debug_parse` feature；
 /// 2. `src/`、`tests/`、`python/src/` 的**代码行**不得出现 `pdms_io::` / `use pdms_io`，
-///    也不得再挂 `feature = "legacy_pdms_io"` / `"legacy_session_replay"` 门。
-///
 /// 依赖图那一条（`cargo tree --workspace -i pdms_io` 必须匹配不到任何包）由
-/// `scripts/Check-LegacyPdmsIo.ps1` 判。对拍的判据是 E3D TTY 录下的会话链 / 宏，不是第二套解析器。
 #[cfg(test)]
 mod legacy_pdms_io_guard {
     use std::path::{Path, PathBuf};
@@ -393,18 +372,9 @@ mod legacy_pdms_io_guard {
             let text = std::fs::read_to_string(root.join(manifest)).expect(manifest);
             let hits = manifest_lines_mentioning(
                 &text,
-                &[
-                    "pdms_io",
-                    "old-pdms-io",
-                    "legacy_pdms_io",
-                    "legacy_session_replay",
-                    "debug_parse",
-                ],
+                &["pdms_io", "old-pdms-io", "legacy_pdms_io", "legacy_session_replay", "debug_parse",],
             );
-            assert!(
-                hits.is_empty(),
-                "{manifest} 仍声明 old-pdms-io 或它的 feature 门（2026-09-04 起一处都不许有）：{hits:#?}"
-            );
+            assert!(hits.is_empty(), "{manifest} 仍声明 old-pdms-io 或它的 feature 门（2026-09-04 起一处都不许有）：{hits:#?}");
         }
     }
 
@@ -415,12 +385,7 @@ mod legacy_pdms_io_guard {
         for dir in ["src", "tests", "python/src"] {
             rust_files(&root.join(dir), &mut files);
         }
-        assert!(
-            files.len() > 50,
-            "源码枚举失败，只找到 {} 个 .rs",
-            files.len()
-        );
-
+        assert!(files.len() > 50, "源码枚举失败，只找到 {} 个 .rs", files.len());
         let needles = [
             "pdms_io::",
             "use pdms_io",
@@ -444,27 +409,15 @@ mod legacy_pdms_io_guard {
                 leaks.push(format!("{relative}:{}: {}", index + 1, line.trim()));
             }
         }
-        assert!(
-            leaks.is_empty(),
-            "这些文件仍引用 old-pdms-io 或它的 feature 门（数据面只许走 e3d-io / ele_ops；对拍以 E3D TTY 为准）：{leaks:#?}"
-        );
+        assert!(leaks.is_empty(), "这些文件仍引用 old-pdms-io 或它的 feature 门（数据面只许走 e3d-io / ele_ops；对拍以 E3D TTY 为准）：{leaks:#?}");
     }
 }
 
 /// old-parse-pdms-db 退出护栏（`docs/plans/2026-09-04-parse-pdms-db-retirement-inventory.md` B9；
-/// 2026-09-04 从「只许在 legacy 门后」收紧为「一处都不许有」）：
-///
 /// 1. 根 `Cargo.toml` 与 `python/Cargo.toml` 不得声明 `parse_pdms_db` 依赖、`[patch]` 或
-///    `legacy_parse_pdms_db` feature；
 /// 2. `src/`、`tests/`、`python/src/` 的**代码行**不得出现 `parse_pdms_db::` / `use parse_pdms_db`，
-///    也不得再挂 `feature = "legacy_parse_pdms_db"` 门；
-/// 3. 基线编排全文不含 legacy 解析器的中间态。
-///
-/// 依赖图那一条（`cargo tree -e normal -i parse_pdms_db` 必须匹配不到任何包）由
 /// `scripts/Check-LegacyParsePdmsDb.ps1` 判。基线全量解析已收敛成 e3d-io 退化窗口
 /// （`e3d_collector::stream_baseline` + `versioned_db::baseline`），`member_prune` 整个文件删除；
-/// 夹具的验证闸走 `db_file_header::snapshot_presence`，差分 oracle 走 `e3d_collector::read_ele_data`。
-/// 对拍以 E3D TTY 为准（共识 d-6），所以 legacy 解析器连「参照臂」这个身份也不再有。
 #[cfg(test)]
 mod legacy_parse_pdms_db_guard {
     use std::path::{Path, PathBuf};
@@ -511,14 +464,8 @@ mod legacy_parse_pdms_db_guard {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         for manifest in ["Cargo.toml", "python/Cargo.toml"] {
             let text = std::fs::read_to_string(root.join(manifest)).expect(manifest);
-            let hits = manifest_lines_mentioning(
-                &text,
-                &["parse_pdms_db", "old-parse-pdms-db", "legacy_parse_pdms_db"],
-            );
-            assert!(
-                hits.is_empty(),
-                "{manifest} 仍声明 old-parse-pdms-db 或它的 feature 门（2026-09-04 起一处都不许有）：{hits:#?}"
-            );
+            let hits = manifest_lines_mentioning(&text, &["parse_pdms_db", "old-parse-pdms-db", "legacy_parse_pdms_db"]);
+            assert!(hits.is_empty(), "{manifest} 仍声明 old-parse-pdms-db 或它的 feature 门（2026-09-04 起一处都不许有）：{hits:#?}");
         }
     }
 
@@ -529,12 +476,7 @@ mod legacy_parse_pdms_db_guard {
         for dir in ["src", "tests", "python/src"] {
             rust_files(&root.join(dir), &mut files);
         }
-        assert!(
-            files.len() > 50,
-            "源码枚举失败，只找到 {} 个 .rs",
-            files.len()
-        );
-
+        assert!(files.len() > 50, "源码枚举失败，只找到 {} 个 .rs", files.len());
         const NEEDLES: [&str; 3] = [
             "parse_pdms_db::",
             "use parse_pdms_db",
@@ -548,12 +490,7 @@ mod legacy_parse_pdms_db_guard {
                 .enumerate()
                 .find(|(_, line)| code_mentions_any(line, &NEEDLES));
             if let Some((index, line)) = hit {
-                leaks.push(format!(
-                    "{}:{}: {}",
-                    relative(root, &file),
-                    index + 1,
-                    line.trim()
-                ));
+                leaks.push(format!("{}:{}: {}", relative(root, &file), index + 1, line.trim()));
             }
         }
         assert!(
@@ -564,21 +501,13 @@ mod legacy_parse_pdms_db_guard {
         );
     }
 
-    /// 基线编排不许再出现 legacy 解析器的中间态（退役收口方案 B8.3 第 7 条）。
-    ///
     /// `DbBasicData` 是 `parse_db_basic_data` 的产物，`member_prune` 是补链轮的事后裁决——
     /// 两样都只有旧基线有。e3d-io 退化窗口一个都不经过（收集走 `e3d_collector::stream_baseline`，
-    /// 行形状走 `versioned_db::baseline::render_baseline_batches`），任何一个写回来都意味着
-    /// 又开了第二条收集路，而那正是宪法 II 不许的。2026-09-07 起基线编排在
     /// `versioned_db/baseline_ingest.rs`（`sync_total_async_threaded` 壳退役），`database.rs`
-    /// 只剩建表与统计修复——两处都扫。
     #[test]
     fn the_baseline_orchestration_has_no_legacy_parser_intermediates() {
         const INTERMEDIATES: [&str; 2] = ["DbBasicData", "member_prune"];
-        const FILES: [&str; 2] = [
-            "src/versioned_db/baseline_ingest.rs",
-            "src/versioned_db/database.rs",
-        ];
+        const FILES: [&str; 2] = ["src/versioned_db/baseline_ingest.rs", "src/versioned_db/database.rs",];
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut leaks = Vec::new();
         for file in FILES {
@@ -591,31 +520,15 @@ mod legacy_parse_pdms_db_guard {
                     .map(|(index, line)| format!("{file}:{}: {}", index + 1, line.trim())),
             );
         }
-        assert!(
-            leaks.is_empty(),
-            "基线编排退回了 legacy 解析器的中间态：{leaks:#?}"
-        );
+        assert!(leaks.is_empty(), "基线编排退回了 legacy 解析器的中间态：{leaks:#?}");
     }
 
     /// SYS 元数据不许再长出第二条专用引导（2026-09-07 `bin/sync_sys_only` 退役）。
-    ///
-    /// SYST/COMM/MISC/GLB/GLOB 与 DICT 是初始化的一部分，不是它前面的一道准备工序：服务侧由
     /// 首轮重扫当普通库入队首载（`needs_initial_load` 对 SYS meta 同样成立）、watcher 按会话增量追；
     /// 不起服务的规格工具走 `AiosDBManager::initialize_project_sys_metadata`——与首载**同一个**
     /// `initialize_dbnum_baseline`。再开一条只灌 SYS 的路，就会有两套「什么时候算已初始化」的判据，
     /// 而那正是 `bootstrap_sys_metadata` 当年的形状：它谁的水位都不看、调用即整库重灌。
-    ///
-    /// 持久层只有 SurrealDB 一个（宪法 I）：`sqlx` 不许再进 manifest。
-    ///
-    /// 2026-09-07 退役的 MySQL 那条路（`feature = "sql"`）之所以能烂很久没人发现，正是因为
-    /// 它是个**从来没人开的 feature**：默认集里没有、CI 的 `--features` 里没有、脚本里也没有，
-    /// 于是门后的代码跟着 `aios_core` 的接口一起腐烂（`AiosDBMgr::get_global_pool` 早就没了），
-    /// 一开就是七个编译错。
-    ///
-    /// 钉在 manifest 上而不是源码上是有意的：仓里还躺着一批**没进模块树的孤儿文件**
     /// （`ssc.rs` / `mdb.rs` / `metadata.rs` / `pcf/*` / `plug_in/*` / `api/*` …，`lib.rs` 里
-    /// 那几行 `// pub mod` 就是它们的现状），它们满篇 `sqlx` 却一行都不参与编译。
-    /// 只要 manifest 里没有这个依赖，任何一个想复活的文件都会当场编不过——这才是那道真闸。
     #[test]
     fn no_manifest_declares_sqlx_or_the_sql_feature() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -626,15 +539,11 @@ mod legacy_parse_pdms_db_guard {
             }
             let text = std::fs::read_to_string(&path).expect(manifest);
             let hits = manifest_lines_mentioning(&text, &["sqlx", "sql = ["]);
-            assert!(
-                hits.is_empty(),
-                "{manifest} 仍声明 sqlx / `sql` feature（2026-09-07 退役，持久层只有 SurrealDB）：{hits:#?}"
-            );
+            assert!(hits.is_empty(), "{manifest} 仍声明 sqlx / `sql` feature（2026-09-07 退役，持久层只有 SurrealDB）：{hits:#?}");
         }
     }
 
     /// 钉两件事：那个 bin 的文件不许回来，`initialize_project_sys_metadata` 的库前提（只补没有水位的）
-    /// 不许被摘掉。
     #[test]
     fn sys_metadata_has_no_bootstrap_of_its_own() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -643,17 +552,14 @@ mod legacy_parse_pdms_db_guard {
             "bin/sync_sys_only 已退役（ADR-058 D8 实施注记四）：SYS 元数据由初始化与增量两条常规路负责，\
              不许再开一条只灌 SYS 的引导"
         );
-
         let manual_update =
-            std::fs::read_to_string(root.join("src/data_interface/manual_update.rs"))
-                .expect("read manual_update");
+            std::fs::read_to_string(root.join("src/data_interface/manual_update.rs")).expect("read manual_update");
         let body = manual_update
             .split_once("pub async fn initialize_project_sys_metadata(")
             .expect("SYS 元数据入口不在了：它是规格工具唯一的那条路")
             .1
             .split_once("\n    pub(crate) async fn initialize_dbnum_baseline(")
-            .expect("baseline entry follows")
-            .0;
+            .expect("baseline entry follows").0;
         assert!(
             body.contains("DbnumState::applied_sesno") && body.contains("applied > 0"),
             "SYS 元数据入口必须只补**还没有水位**的库——已有水位的后续会话归 watcher 增量，\

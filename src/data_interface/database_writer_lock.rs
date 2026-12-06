@@ -1,17 +1,11 @@
 //! 机器级写者锁（`docs/plans/2026-09-10-watermark-mirror-and-async-data-window-plan.md` §2「写者约束」）。
-//!
 //! 运行目录锁（lib.rs `ProcessInstanceLock`）挡的是「一个运行目录一个进程」；两个运行目录各自配着
 //! 同一台 SurrealDB 的同一个 namespace / database 时它拦不住——那正是两个写者互踩水位镜像、互相
 //! 覆盖 CAS 的形状。这把锁按 **端点 + namespace + database** 落在机器级目录下：同机第二个写者拿
 //! 不到就得停止写入（服务、初始化工具、维护与清理入口共用同一把，由各入口在**任何库写之前**拿）。
 //! 跨机器不在本轮支持范围：外部维护写入前必须先停服务（计划 §2）。
-//!
 //! 锁的持有 = 一个打开着的文件句柄：Windows 用 deny-share 打开（`share_mode(0)`），Unix 用 `flock`
 //! （`File::try_lock`）；两者都随进程退出（含 kill）由内核收回，不留需要人清的陈锁——与 lib.rs 的
-//! 单实例锁同一形状（ISSUE-023 的教训：「锁文件存不存在」那种形状会留陈锁、也曾被写成 `Ok(())`）。
-//! 锁文件里写着持有者（项目 / 运行目录 / pid / 时刻），拿不到时报出锁路径与身份三元组。
-//!
-//! `data_face_signature` 继续做数据面兼容校验，不再作为唯一写者证明（计划 §2）。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -71,8 +65,7 @@ fn sanitize(text: &str) -> String {
                 '_'
             }
         })
-        .take(40)
-        .collect();
+        .take(40).collect();
     if cleaned.is_empty() {
         "db".to_owned()
     } else {
@@ -81,7 +74,6 @@ fn sanitize(text: &str) -> String {
 }
 
 /// 持有中的写者锁。**句柄活多久锁就活多久**：放在进程级 `OnceLock` / 长寿命结构里，别让它在
-/// 函数末尾被 drop——drop 即放锁。
 pub struct DatabaseWriterLock {
     _file: File,
     path: PathBuf,
@@ -89,13 +81,9 @@ pub struct DatabaseWriterLock {
 }
 
 impl DatabaseWriterLock {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
+    pub fn path(&self) -> &Path { &self.path }
 
-    pub fn identity(&self) -> &WriterIdentity {
-        &self.identity
-    }
+    pub fn identity(&self) -> &WriterIdentity { &self.identity }
 }
 
 impl std::fmt::Debug for DatabaseWriterLock {
@@ -111,18 +99,9 @@ impl std::fmt::Debug for DatabaseWriterLock {
 #[derive(Debug)]
 pub enum WriterLockError {
     /// 同机已有别的写者持着这把锁（多半是另一个运行目录的服务或维护工具）。
-    HeldByOther {
-        endpoint: String,
-        namespace: String,
-        database: String,
-        path: PathBuf,
-        source: std::io::Error,
-    },
+    HeldByOther { endpoint: String, namespace: String, database: String, path: PathBuf, source: std::io::Error, },
     /// 锁目录建不出、写不进：环境问题，同样不许写库（不能因为拿不到锁就当没有锁）。
-    DirUnavailable {
-        dir: PathBuf,
-        source: std::io::Error,
-    },
+    DirUnavailable { dir: PathBuf, source: std::io::Error, },
 }
 
 impl std::fmt::Display for WriterLockError {
@@ -157,12 +136,8 @@ impl std::error::Error for WriterLockError {
 }
 
 /// 给这台库拿机器级写者锁；`holder` 是写进锁文件的持有者描述（项目 / 运行目录 / pid 由这里补）。
-///
 /// 目录取 [`LOCK_DIR_ENV`]，没设走 [`default_lock_dir`]。
-pub fn acquire(
-    identity: WriterIdentity,
-    holder: &str,
-) -> Result<DatabaseWriterLock, WriterLockError> {
+pub fn acquire(identity: WriterIdentity, holder: &str) -> Result<DatabaseWriterLock, WriterLockError> {
     acquire_in(&lock_dir(), identity, holder)
 }
 
@@ -178,11 +153,7 @@ pub fn acquire_for(
 }
 
 /// 在指定目录下拿锁（测试与 [`acquire`] 共用）。
-pub fn acquire_in(
-    dir: &Path,
-    identity: WriterIdentity,
-    holder: &str,
-) -> Result<DatabaseWriterLock, WriterLockError> {
+pub fn acquire_in(dir: &Path, identity: WriterIdentity, holder: &str) -> Result<DatabaseWriterLock, WriterLockError> {
     fs::create_dir_all(dir).map_err(|source| WriterLockError::DirUnavailable {
         dir: dir.to_path_buf(),
         source,
@@ -199,10 +170,7 @@ pub fn acquire_in(
             }
         } else {
             // 目录只读、路径太长……环境问题，不是有人持着。
-            WriterLockError::DirUnavailable {
-                dir: dir.to_path_buf(),
-                source,
-            }
+            WriterLockError::DirUnavailable { dir: dir.to_path_buf(), source, }
         }
     })?;
     // 持有者写进文件供人排查；写不进不算拿锁失败（锁已经在手上了），只记日志。
@@ -221,16 +189,9 @@ pub fn acquire_in(
         .set_len(0)
         .and_then(|()| file.write_all(owner.as_bytes()))
     {
-        log::warn!(
-            "写者锁 {} 已拿到，但写持有者信息失败：{error}",
-            path.display()
-        );
+        log::warn!("写者锁 {} 已拿到，但写持有者信息失败：{error}", path.display());
     }
-    Ok(DatabaseWriterLock {
-        _file: file,
-        path,
-        identity,
-    })
+    Ok(DatabaseWriterLock { _file: file, path, identity, })
 }
 
 /// 「被别的句柄占着」长什么样：Windows 的 deny-share 打开撞上已有句柄回 ERROR_SHARING_VIOLATION
@@ -249,7 +210,6 @@ fn is_held_by_other(error: &std::io::Error) -> bool {
 
 /// 缺省锁目录：机器级、按用户可写。Windows 走 `%LOCALAPPDATA%\gen-model\writer-locks`，其余走
 /// `$XDG_RUNTIME_DIR/gen-model/writer-locks`，都没有就退到系统临时目录下的同名子目录。
-///
 /// 故意不放运行目录：那正是运行目录锁挡不住的形状。也故意不放项目目录：项目树是甲方的数据。
 pub fn default_lock_dir() -> PathBuf {
     let base = if cfg!(windows) {
@@ -287,12 +247,7 @@ fn open_exclusive(path: &Path) -> std::io::Result<File> {
 /// 进程一退内核就收。NFS 上 flock 可能只是尽力而为——那是部署指南的问题，这里不许把它变成静默放行。
 #[cfg(not(windows))]
 fn open_exclusive(path: &Path) -> std::io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
@@ -308,43 +263,23 @@ mod tests {
     use super::*;
 
     fn identity(endpoint: &str, namespace: &str, database: &str) -> WriterIdentity {
-        WriterIdentity {
-            endpoint: endpoint.to_owned(),
-            namespace: namespace.to_owned(),
-            database: database.to_owned(),
-        }
+        WriterIdentity { endpoint: endpoint.to_owned(), namespace: namespace.to_owned(), database: database.to_owned(), }
     }
 
     /// 同一身份 → 同一个锁文件；端点 / namespace / database 任一不同 → 不同文件。文件名里
-    /// 的可读前缀只是给人看的，身份靠摘要，所以 database 里的怪字符不影响。
     #[test]
     fn the_lock_file_is_keyed_by_endpoint_namespace_and_database() {
         let a = identity("127.0.0.1:8000", "plant", "AvevaMarineSample");
         assert_eq!(a.lock_file_name(), a.clone().lock_file_name());
-        assert_ne!(
-            a.lock_file_name(),
-            identity("127.0.0.1:8001", "plant", "AvevaMarineSample").lock_file_name()
-        );
-        assert_ne!(
-            a.lock_file_name(),
-            identity("127.0.0.1:8000", "plant2", "AvevaMarineSample").lock_file_name()
-        );
-        assert_ne!(
-            a.lock_file_name(),
-            identity("127.0.0.1:8000", "plant", "Other").lock_file_name()
-        );
-        // 长度前缀进摘要：("ab","c") 与 ("a","bc") 不许撞。
-        assert_ne!(
-            identity("x", "ab", "c").lock_file_name(),
-            identity("x", "a", "bc").lock_file_name()
-        );
+        assert_ne!(a.lock_file_name(), identity("127.0.0.1:8001", "plant", "AvevaMarineSample").lock_file_name());
+        assert_ne!(a.lock_file_name(), identity("127.0.0.1:8000", "plant2", "AvevaMarineSample").lock_file_name());
+        assert_ne!(a.lock_file_name(), identity("127.0.0.1:8000", "plant", "Other").lock_file_name());
+        assert_ne!(identity("x", "ab", "c").lock_file_name(), identity("x", "a", "bc").lock_file_name());
         let weird = identity("h:1", "ns", "a b/c:d");
         assert!(weird.lock_file_name().starts_with("a_b_c_d-"));
         assert!(weird.lock_file_name().ends_with(".writer.lock"));
     }
 
-    /// 第二个写者拿同一把锁必须失败并报「有人持着」；放掉（drop）之后立刻能再拿；
-    /// 另一台库（不同身份）互不相干。
     #[test]
     fn a_second_writer_of_the_same_database_is_refused_until_the_first_lets_go() {
         let dir = tempfile::tempdir().expect("临时锁目录");
@@ -352,10 +287,7 @@ mod tests {
         let first = acquire_in(dir.path(), db.clone(), "test-first").expect("第一个写者拿到锁");
         assert!(first.path().starts_with(dir.path()));
         assert_eq!(first.identity(), &db);
-
-        let refused = acquire_in(dir.path(), db.clone(), "test-second")
-            .err()
-            .expect("同一台库的第二个写者必须被拒");
+        let refused = acquire_in(dir.path(), db.clone(), "test-second").err().expect("同一台库的第二个写者必须被拒");
         match &refused {
             WriterLockError::HeldByOther {
                 endpoint,
@@ -372,30 +304,20 @@ mod tests {
             other => panic!("该是 HeldByOther：{other:?}"),
         }
         let message = refused.to_string();
-        assert!(
-            message.contains("plant/AMS") && message.contains("已有别的写者"),
-            "{message}"
-        );
-
-        // 另一台库不受影响。
+        assert!(message.contains("plant/AMS") && message.contains("已有别的写者"), "{message}");
         let other = identity("127.0.0.1:8000", "plant", "OTHER");
         let _other_lock = acquire_in(dir.path(), other, "test-other").expect("别的库照常拿到");
-
         drop(first);
         let again = acquire_in(dir.path(), db, "test-third").expect("放掉之后能再拿");
         drop(again);
     }
 
-    /// 锁目录建不出来是环境问题，报 DirUnavailable——不许把「拿不到锁」当成「不需要锁」。
     #[test]
     fn an_unusable_lock_directory_is_an_error_not_a_pass() {
         let dir = tempfile::tempdir().expect("临时目录");
-        // 用一个普通文件占住「目录」的位置，create_dir_all 必然失败。
         let blocker = dir.path().join("not-a-dir");
         fs::write(&blocker, b"x").expect("写占位文件");
-        let error = acquire_in(&blocker, identity("h:1", "ns", "db"), "test")
-            .err()
-            .expect("必须失败");
+        let error = acquire_in(&blocker, identity("h:1", "ns", "db"), "test").err().expect("必须失败");
         assert!(
             matches!(error, WriterLockError::DirUnavailable { .. }),
             "{error:?}"
@@ -418,20 +340,11 @@ mod tests {
         assert_eq!(identity.database, "AMS");
     }
 
-    /// 缺省目录不在运行目录也不在项目目录：那两处正是这把锁要绕开的地方。
     #[test]
     fn the_default_lock_directory_is_machine_level() {
         let dir = default_lock_dir();
-        assert!(
-            dir.ends_with(Path::new("gen-model").join("writer-locks")),
-            "{}",
-            dir.display()
-        );
+        assert!(dir.ends_with(Path::new("gen-model").join("writer-locks")), "{}", dir.display());
         let cwd = std::env::current_dir().expect("cwd");
-        assert!(
-            !dir.starts_with(&cwd),
-            "缺省锁目录不该落在运行目录下：{}",
-            dir.display()
-        );
+        assert!(!dir.starts_with(&cwd), "缺省锁目录不该落在运行目录下：{}", dir.display());
     }
 }

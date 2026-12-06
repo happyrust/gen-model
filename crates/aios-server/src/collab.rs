@@ -1,5 +1,4 @@
 //! 异地协同控制面（规范 8.1）。除 archives 下载外只收回环。
-//!
 //! 秘密字段只写进 `relay.toml`，任何应答都不带回。
 
 use std::io::SeekFrom;
@@ -13,8 +12,8 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, head, post, put};
+use axum::response::Response;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -66,9 +65,7 @@ impl CollabCtx {
     /// 正常启动时用。工程根在每次激活 / 预检时现算。
     pub fn from_process() -> Self {
         let option = aios_core::get_db_option();
-        let paths = RelayPaths::under(paths::relay_dir_beside(
-            &aios_database::options::active_config_path(),
-        ));
+        let paths = RelayPaths::under(paths::relay_dir_beside(&aios_database::options::active_config_path()));
         Self {
             paths,
             backend_project_code: option.project_code.clone(),
@@ -91,10 +88,7 @@ fn live_project_roots() -> Vec<(String, PathBuf)> {
 
 pub fn router(ctx: CollabCtx) -> Router {
     let control = Router::new()
-        .route(
-            "/api/v1/collab/config",
-            get(get_config).put(put_config).delete(delete_config),
-        )
+        .route("/api/v1/collab/config", get(get_config).put(put_config).delete(delete_config))
         .route("/api/v1/collab/activate", post(activate))
         .route("/api/v1/collab/stop", post(stop))
         .route("/api/v1/collab/status", get(status))
@@ -106,15 +100,11 @@ pub fn router(ctx: CollabCtx) -> Router {
         .route("/api/v1/collab/inbox/{id}/retry", post(inbox_retry))
         .route("/api/v1/collab/push", post(push))
         .route("/api/v1/collab/pull", post(pull))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(middleware::from_fn(require_loopback));
+        .layer(DefaultBodyLimit::max(BODY_LIMIT)).layer(middleware::from_fn(require_loopback));
     let archives = Router::new()
         .route("/api/v1/collab/archives", get(archives_root))
         .route("/api/v1/collab/archives/", get(archives_root))
-        .route(
-            "/api/v1/collab/archives/{name}",
-            get(archives_file).head(archives_file),
-        );
+        .route("/api/v1/collab/archives/{name}", get(archives_file).head(archives_file));
     control.merge(archives).with_state(ctx)
 }
 
@@ -139,39 +129,21 @@ async fn require_loopback(
     }
 }
 
-fn loopback_only() -> ApiError {
-    ApiError::coded(
-        StatusCode::FORBIDDEN,
-        "collab.loopback_only",
-        "协同控制接口只接受本机回环调用",
-    )
-}
+fn loopback_only() -> ApiError { ApiError::coded(StatusCode::FORBIDDEN, "collab.loopback_only", "协同控制接口只接受本机回环调用") }
 
 fn invalid_config(error: &FieldError) -> ApiError {
-    ApiError::coded(
-        StatusCode::BAD_REQUEST,
-        "collab.invalid_config",
-        error.reason.clone(),
-    )
+    ApiError::coded(StatusCode::BAD_REQUEST, "collab.invalid_config", error.reason.clone())
     .with_detail(json!({ "field": error.field, "reason": error.reason }))
 }
 
 fn invalid_body(message: impl Into<String>) -> ApiError {
     let message = message.into();
-    ApiError::coded(
-        StatusCode::BAD_REQUEST,
-        "collab.invalid_config",
-        message.clone(),
-    )
+    ApiError::coded(StatusCode::BAD_REQUEST, "collab.invalid_config", message.clone())
     .with_detail(json!({ "field": "body", "reason": message }))
 }
 
 fn secret_required() -> ApiError {
-    ApiError::coded(
-        StatusCode::BAD_REQUEST,
-        "collab.secret_required",
-        "秘密字段不能为空；第一次写配置时必须给出",
-    )
+    ApiError::coded(StatusCode::BAD_REQUEST, "collab.secret_required", "秘密字段不能为空；第一次写配置时必须给出")
 }
 
 fn invalid_param(param: &str, message: impl Into<String>) -> ApiError {
@@ -179,13 +151,7 @@ fn invalid_param(param: &str, message: impl Into<String>) -> ApiError {
         .with_detail(json!({ "param": param }))
 }
 
-fn not_configured() -> ApiError {
-    ApiError::coded(
-        StatusCode::NOT_FOUND,
-        "collab.not_configured",
-        "还没有 relay.toml",
-    )
-}
+fn not_configured() -> ApiError { ApiError::coded(StatusCode::NOT_FOUND, "collab.not_configured", "还没有 relay.toml") }
 
 fn project_mismatch(backend: &str) -> ApiError {
     ApiError::coded(
@@ -200,11 +166,7 @@ fn not_active() -> ApiError {
 }
 
 fn start_failed(message: impl Into<String>) -> ApiError {
-    ApiError::coded(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "collab.start_failed",
-        message,
-    )
+    ApiError::coded(StatusCode::UNPROCESSABLE_ENTITY, "collab.start_failed", message)
 }
 
 enum Loaded {
@@ -225,8 +187,7 @@ fn load_config(paths: &RelayPaths) -> Loaded {
             errors
                 .iter()
                 .map(|error| format!("{}: {}", error.field, error.reason))
-                .collect::<Vec<_>>()
-                .join("; "),
+                .collect::<Vec<_>>().join("; "),
         ),
     }
 }
@@ -329,7 +290,6 @@ async fn put_config(
     let Json(input) = body.map_err(|error| invalid_body(error.to_string()))?;
     let _guard = relay::lock_lifecycle().await;
     // 文件在但还不是一份完整配置（例如只有未知键）时按「还没有秘密」处理，写盘仍走 toml_edit，未知键留着。
-    // 语法都坏了的文件留给 write_relay_toml 拒绝，避免悄悄覆盖。
     let previous = match load_config(&ctx.paths) {
         Loaded::Ready(config) => Some(config),
         Loaded::Missing | Loaded::Invalid(_) => None,
@@ -374,11 +334,7 @@ async fn put_config(
     if saved {
         candidate.updated_at = Some(now_rfc3339());
         write_relay_toml(&ctx.paths, &candidate)?;
-        log::info!(
-            "collab: 已写入成员配置 group={} location={}",
-            candidate.group_id,
-            candidate.location
-        );
+        log::info!("collab: 已写入成员配置 group={} location={}", candidate.group_id, candidate.location);
     }
     let active = relay::is_active().await;
     let compared = if saved {
@@ -418,11 +374,7 @@ fn take_secret(incoming: Option<String>, previous: Option<&str>) -> Result<Strin
 
 fn write_relay_toml(paths: &RelayPaths, config: &RelayConfig) -> Result<(), ApiError> {
     paths.ensure_dirs().map_err(|error| {
-        ApiError::coded(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("创建中继目录失败：{error}"),
-        )
+        ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("创建中继目录失败：{error}"))
     })?;
     let text = match std::fs::read_to_string(&paths.config) {
         Ok(text) => text,
@@ -436,10 +388,7 @@ fn write_relay_toml(paths: &RelayPaths, config: &RelayConfig) -> Result<(), ApiE
         }
     };
     let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| {
-        invalid_config(&FieldError {
-            field: "relay.toml".into(),
-            reason: format!("现有文件不是合法 TOML：{error}"),
-        })
+        invalid_config(&FieldError { field: "relay.toml".into(), reason: format!("现有文件不是合法 TOML：{error}"), })
     })?;
     let mut dbs = toml_edit::Array::new();
     for db in &config.location_dbs {
@@ -450,58 +399,32 @@ fn write_relay_toml(paths: &RelayPaths, config: &RelayConfig) -> Result<(), ApiE
         ("group_id", toml_edit::value(&config.group_id)),
         ("project_code", toml_edit::value(&config.project_code)),
         ("location", toml_edit::value(&config.location)),
-        (
-            "location_dbs",
-            toml_edit::Item::Value(toml_edit::Value::Array(dbs)),
-        ),
+        ("location_dbs", toml_edit::Item::Value(toml_edit::Value::Array(dbs))),
         ("broker_host", toml_edit::value(&config.broker_host)),
         ("broker_port", toml_edit::value(config.broker_port as i64)),
         ("broker_username", toml_edit::value(&config.broker_username)),
         ("broker_password", toml_edit::value(&config.broker_password)),
         ("shared_secret", toml_edit::value(&config.shared_secret)),
         ("advertise_base", toml_edit::value(&config.advertise_base)),
-        (
-            "manifest_interval_secs",
-            toml_edit::value(config.manifest_interval_secs as i64),
-        ),
-        (
-            "detect_interval_secs",
-            toml_edit::value(config.detect_interval_secs as i64),
-        ),
-        (
-            "require_signature",
-            toml_edit::value(config.require_signature),
-        ),
+        ("manifest_interval_secs", toml_edit::value(config.manifest_interval_secs as i64)),
+        ("detect_interval_secs", toml_edit::value(config.detect_interval_secs as i64)),
+        ("require_signature", toml_edit::value(config.require_signature)),
         ("readonly_copies", toml_edit::value(config.readonly_copies)),
         ("backup_keep", toml_edit::value(config.backup_keep as i64)),
-        (
-            "inbox_max_attempts",
-            toml_edit::value(config.inbox_max_attempts as i64),
-        ),
-        (
-            "updated_at",
-            toml_edit::value(config.updated_at.as_deref().unwrap_or("")),
-        ),
+        ("inbox_max_attempts", toml_edit::value(config.inbox_max_attempts as i64)),
+        ("updated_at", toml_edit::value(config.updated_at.as_deref().unwrap_or(""))),
     ] {
         document[key] = item;
     }
     if paths.config.is_file() {
         let backup = paths.config.with_extension("toml.bak");
         std::fs::copy(&paths.config, &backup).map_err(|error| {
-            ApiError::coded(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                format!("写备份失败：{error}"),
-            )
+            ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("写备份失败：{error}"))
         })?;
     }
     aios_database::relay::persist::atomic_write(paths.config.as_path(), document.to_string().as_bytes())
         .map_err(|error| {
-            ApiError::coded(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                format!("写 relay.toml 失败：{error}"),
-            )
+            ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("写 relay.toml 失败：{error}"))
         })
 }
 
@@ -569,18 +492,12 @@ async fn stop(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
     relay::stop().await;
     let stopped_at = now_rfc3339();
     state::store(&ctx.paths.state, Intent::Stopped).map_err(|error| {
-        ApiError::coded(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("写 stopped 意图失败：{error}"),
-        )
+        ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("写 stopped 意图失败：{error}"))
     })?;
     Ok(Json(json!({ "active": false, "stopped_at": stopped_at })))
 }
 
-async fn status(State(ctx): State<CollabCtx>) -> Json<Value> {
-    Json(status_body(&ctx).await)
-}
+async fn status(State(ctx): State<CollabCtx>) -> Json<Value> { Json(status_body(&ctx).await) }
 
 async fn status_body(ctx: &CollabCtx) -> Value {
     let loaded = load_config(&ctx.paths);
@@ -703,20 +620,11 @@ async fn doctor(State(ctx): State<CollabCtx>) -> Json<Value> {
         }
     }
     let summary = json!({ "ok": ok, "warn": warn, "fail": fail, "skip": skip });
-    Json(json!({
-        "checks": checks,
-        "summary": summary,
-        "latency_ms": started.elapsed().as_millis() as u64,
-    }))
+    Json(json!({ "checks": checks, "summary": summary, "latency_ms": started.elapsed().as_millis() as u64, }))
 }
 
 fn check(id: &str, status: &str, message: impl Into<String>, fix: Option<&str>) -> Value {
-    json!({
-        "id": id,
-        "status": status,
-        "message": message.into(),
-        "fix": fix,
-    })
+    json!({ "id": id, "status": status, "message": message.into(), "fix": fix, })
 }
 
 async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
@@ -772,19 +680,9 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     });
     let roots = (ctx.project_roots)();
     checks.push(if roots.is_empty() {
-        check(
-            "project.roots",
-            "fail",
-            "工程根不可用",
-            Some("确认本后端已经能定位工程目录"),
-        )
+        check("project.roots", "fail", "工程根不可用", Some("确认本后端已经能定位工程目录"))
     } else {
-        check(
-            "project.roots",
-            "ok",
-            format!("{} 个工程根", roots.len()),
-            None,
-        )
+        check("project.roots", "ok", format!("{} 个工程根", roots.len()), None)
     });
     checks.push(index_check(ctx, ready).await);
     checks.push(writable_check(ctx, ready).await);
@@ -875,24 +773,11 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
         ),
     });
     let view = relay::runtime_view(&aios_database::relay::clock::SystemClock).await;
-    checks.push(mqtt_check(
-        "mqtt.publisher",
-        view.active,
-        view.publisher.as_ref(),
-    ));
-    checks.push(mqtt_check(
-        "mqtt.subscriber",
-        view.active,
-        view.subscriber.as_ref(),
-    ));
+    checks.push(mqtt_check("mqtt.publisher", view.active, view.publisher.as_ref()));
+    checks.push(mqtt_check("mqtt.subscriber", view.active, view.subscriber.as_ref()));
     let counts = inbox::counts_at(ctx.paths.sqlite.clone()).await;
     checks.push(if counts.dead > 0 {
-        check(
-            "inbox.dead",
-            "warn",
-            format!("{} 条死信", counts.dead),
-            Some("在收件箱里重试或核对对端下载地址"),
-        )
+        check("inbox.dead", "warn", format!("{} 条死信", counts.dead), Some("在收件箱里重试或核对对端下载地址"))
     } else {
         check("inbox.dead", "ok", "没有死信", None)
     });
@@ -930,19 +815,9 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     checks.push(if items.is_empty() && hard.is_empty() {
         check("peers.conflicts", "skip", "还没收到任何对端清单", None)
     } else if hard.is_empty() {
-        check(
-            "peers.conflicts",
-            "ok",
-            "没有库号重叠、location 重名或连接互踢",
-            None,
-        )
+        check("peers.conflicts", "ok", "没有库号重叠、location 重名或连接互踢", None)
     } else {
-        check(
-            "peers.conflicts",
-            "fail",
-            format!("{} 条冲突", hard.len()),
-            Some("调整成员的 location 和自有库号"),
-        )
+        check("peers.conflicts", "fail", format!("{} 条冲突", hard.len()), Some("调整成员的 location 和自有库号"))
     });
     let rejected: Vec<String> = items
         .iter()
@@ -956,12 +831,7 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     checks.push(if rejected.is_empty() {
         check("peers.signature", "ok", "没有被拒的对端清单", None)
     } else {
-        check(
-            "peers.signature",
-            "fail",
-            format!("对端清单被拒：{}", rejected.join(", ")),
-            Some("多半是共享密钥不一致，轮换全组密钥"),
-        )
+        check("peers.signature", "fail", format!("对端清单被拒：{}", rejected.join(", ")), Some("多半是共享密钥不一致，轮换全组密钥"))
     });
     let interval = ready
         .map(|config| config.manifest_interval_secs)
@@ -982,12 +852,7 @@ async fn run_doctor(ctx: &CollabCtx) -> Vec<Value> {
     checks.push(if stale.is_empty() {
         check("peers.stale", "ok", "没有过期的对端清单", None)
     } else {
-        check(
-            "peers.stale",
-            "warn",
-            format!("清单过期：{}", stale.join(", ")),
-            None,
-        )
+        check("peers.stale", "warn", format!("清单过期：{}", stale.join(", ")), None)
     });
     debug_assert_eq!(checks.len(), DOCTOR_IDS.len());
     checks
@@ -1010,12 +875,7 @@ async fn index_check(ctx: &CollabCtx, ready: Option<&RelayConfig>) -> Value {
     if missing.is_empty() {
         check("project.index", "ok", "自有库都在文件索引里", None)
     } else {
-        check(
-            "project.index",
-            "warn",
-            format!("文件索引里找不到自有库 {missing:?}"),
-            None,
-        )
+        check("project.index", "warn", format!("文件索引里找不到自有库 {missing:?}"), None)
     }
 }
 
@@ -1052,11 +912,7 @@ async fn writable_check(ctx: &CollabCtx, ready: Option<&RelayConfig>) -> Value {
     }
 }
 
-fn mqtt_check(
-    id: &str,
-    active: bool,
-    snapshot: Option<&aios_database::relay::health::ConnSnapshot>,
-) -> Value {
+fn mqtt_check(id: &str, active: bool, snapshot: Option<&aios_database::relay::health::ConnSnapshot>) -> Value {
     if !active {
         return check(id, "skip", "中继没在跑", None);
     }
@@ -1067,10 +923,7 @@ fn mqtt_check(
         Some(snapshot) => check(
             id,
             "fail",
-            format!(
-                "没连上（{}）",
-                serde_json::to_value(snapshot.state).unwrap_or(json!("unknown"))
-            ),
+            format!("没连上（{}）", serde_json::to_value(snapshot.state).unwrap_or(json!("unknown"))),
             None,
         ),
         None => check(id, "skip", "中继没在跑", None),
@@ -1088,12 +941,7 @@ async fn advertise_self(ready: Option<&RelayConfig>) -> Value {
     {
         Ok(client) => client,
         Err(error) => {
-            return check(
-                "advertise.self",
-                "fail",
-                format!("探测器初始化失败：{error}"),
-                None,
-            );
+            return check("advertise.self", "fail", format!("探测器初始化失败：{error}"), None);
         }
     };
     match client.get(&url).send().await {
@@ -1208,7 +1056,6 @@ struct Probe {
 }
 
 /// `probe-<pid>-<unix_ms>-<seq>`。刚创建的 `Instant` 立刻取 elapsed 几乎恒为 0，
-/// doctor 与 test-broker 会抢同一个 `probe-<pid>-0`。序号加毫秒戳，且只含 ASCII。
 fn probe_client_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1230,13 +1077,7 @@ fn probe_json(probe: &Probe) -> Value {
     })
 }
 
-async fn probe_broker(
-    host: &str,
-    port: u16,
-    username: &str,
-    password: &str,
-    group_id: Option<&str>,
-) -> Probe {
+async fn probe_broker(host: &str, port: u16, username: &str, password: &str, group_id: Option<&str>) -> Probe {
     use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
     let started = Instant::now();
     let auth = if username.is_empty() {
@@ -1392,10 +1233,7 @@ struct InboxQuery {
     limit: Option<u32>,
 }
 
-async fn inbox_list(
-    State(ctx): State<CollabCtx>,
-    Query(query): Query<InboxQuery>,
-) -> Result<Json<Value>, ApiError> {
+async fn inbox_list(State(ctx): State<CollabCtx>, Query(query): Query<InboxQuery>) -> Result<Json<Value>, ApiError> {
     let state = match query.state.as_deref() {
         None => None,
         Some("pending") => Some(inbox::InboxState::Pending),
@@ -1404,10 +1242,7 @@ async fn inbox_list(
         Some("dead") => Some(inbox::InboxState::Dead),
         Some("superseded") => Some(inbox::InboxState::Superseded),
         Some(_) => {
-            return Err(invalid_param(
-                "state",
-                "state 只能是 pending、running、done、dead、superseded",
-            ));
+            return Err(invalid_param("state", "state 只能是 pending、running、done、dead、superseded"));
         }
     };
     let limit = query.limit.unwrap_or(100);
@@ -1417,11 +1252,7 @@ async fn inbox_list(
     let items = inbox::list_at(ctx.paths.sqlite.clone(), state, limit as usize)
         .await
         .map_err(|error| {
-            ApiError::coded(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                error.to_string(),
-            )
+            ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
         })?;
     let counts = inbox::counts_at(ctx.paths.sqlite.clone()).await;
     let items: Vec<Value> = items
@@ -1448,36 +1279,19 @@ async fn inbox_list(
             })
         })
         .collect();
-    Ok(Json(json!({
-        "items": items,
-        "counts": counts,
-        "limit": limit,
-    })))
+    Ok(Json(json!({ "items": items, "counts": counts, "limit": limit, })))
 }
 
-fn strip_query(url: &str) -> String {
-    aios_database::relay::text::strip_url_query(url)
-}
+fn strip_query(url: &str) -> String { aios_database::relay::text::strip_url_query(url) }
 
-async fn inbox_retry(
-    State(ctx): State<CollabCtx>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, ApiError> {
+async fn inbox_retry(State(ctx): State<CollabCtx>, AxumPath(id): AxumPath<String>) -> Result<Json<Value>, ApiError> {
     let ok = inbox::retry_at(ctx.paths.sqlite.clone(), id.clone())
         .await
         .map_err(|error| {
-        ApiError::coded(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            error.to_string(),
-        )
+        ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
     })?;
     if !ok {
-        return Err(ApiError::coded(
-            StatusCode::NOT_FOUND,
-            "collab.inbox_not_found",
-            "收件箱没有这行，或这行不是 dead / pending",
-        ));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "collab.inbox_not_found", "收件箱没有这行，或这行不是 dead / pending"));
     }
     Ok(Json(json!({ "id": id, "state": "pending" })))
 }
@@ -1488,10 +1302,7 @@ struct ActivityQuery {
 }
 
 /// `GET /api/v1/collab/activity`：发布记录、落盘记录，以及正在处理的那一行。库不在时列表为空。
-async fn activity(
-    State(ctx): State<CollabCtx>,
-    Query(query): Query<ActivityQuery>,
-) -> Result<Json<Value>, ApiError> {
+async fn activity(State(ctx): State<CollabCtx>, Query(query): Query<ActivityQuery>) -> Result<Json<Value>, ApiError> {
     let recent = query.recent.unwrap_or(20);
     if !(1..=50).contains(&recent) {
         return Err(invalid_param("recent", "recent 必须在 1–50"));
@@ -1501,8 +1312,7 @@ async fn activity(
         Loaded::Ready(config) => Some(config.location),
         Loaded::Missing | Loaded::Invalid(_) => None,
     })
-    .await
-    .unwrap_or(None);
+    .await.unwrap_or(None);
     let read = relay::activity::read_recent(ctx.paths.sqlite.clone(), ctx.paths.archives.clone(), recent).await;
     Ok(Json(json!({
         "generated_at": now_rfc3339(),
@@ -1519,11 +1329,7 @@ fn published_values(items: Vec<relay::activity::PublishedEntry>) -> Vec<Value> {
         .into_iter()
         .map(|item| {
             let diff = item.diff.map_or(Value::Null, |d| {
-                json!({
-                    "inserted": d.inserted,
-                    "deleted": d.deleted,
-                    "modified": d.modified,
-                })
+                json!({ "inserted": d.inserted, "deleted": d.deleted, "modified": d.modified, })
             });
             json!({
                 "at": item.at,
@@ -1652,10 +1458,7 @@ fn parse_ts(text: &str) -> Option<DateTime<Utc>> {
 }
 
 fn increment_found(task: &TaskEntry) -> Value {
-    json!({
-        "state": increment_label(task.state),
-        "task_id": task.task_id,
-    })
+    json!({ "state": increment_label(task.state), "task_id": task.task_id, })
 }
 
 fn increment_label(state: TaskState) -> &'static str {
@@ -1700,10 +1503,7 @@ fn archive_name_ok(name: &str) -> bool {
 enum ByteRange {
     Entire,
     /// 闭区间，且已经落在 `0..total` 内。
-    Partial {
-        start: u64,
-        end_inclusive: u64,
-    },
+    Partial { start: u64, end_inclusive: u64, },
     Unsatisfiable,
 }
 
@@ -1749,10 +1549,7 @@ fn byte_range(header: Option<&str>, total: u64) -> ByteRange {
         }
         end.min(total - 1)
     };
-    ByteRange::Partial {
-        start,
-        end_inclusive,
-    }
+    ByteRange::Partial { start, end_inclusive, }
 }
 
 fn suffix_range(suffix: &str, total: u64) -> ByteRange {
@@ -1763,10 +1560,7 @@ fn suffix_range(suffix: &str, total: u64) -> ByteRange {
         return ByteRange::Unsatisfiable;
     }
     let len = len.min(total);
-    ByteRange::Partial {
-        start: total - len,
-        end_inclusive: total - 1,
-    }
+    ByteRange::Partial { start: total - len, end_inclusive: total - 1, }
 }
 
 fn apply_archive_headers(response: &mut Response, len: u64, content_range: Option<&str>) {
@@ -1828,11 +1622,7 @@ async fn archive_bytes(
 ) -> Result<Response, ApiError> {
     if !head && start > 0 {
         file.seek(SeekFrom::Start(start)).await.map_err(|error| {
-            ApiError::coded(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                format!("读取 CBA 失败：{error}"),
-            )
+            ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("读取 CBA 失败：{error}"))
         })?;
     }
     let body = if head {
@@ -1854,11 +1644,7 @@ async fn archives_file(
     uri: axum::http::Uri,
 ) -> Result<Response, ApiError> {
     if !archive_name_ok(&name) {
-        return Err(ApiError::coded(
-            StatusCode::NOT_FOUND,
-            "collab.archive_not_found",
-            "没有这个 CBA",
-        ));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, "collab.archive_not_found", "没有这个 CBA"));
     }
     let secret = if let Some(current) = relay::current_context().await
         && current.paths == ctx.paths
@@ -1882,21 +1668,13 @@ async fn archives_file(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     if !signing::verify_download(&name, uri.query(), Some(&secret), now) {
-        return Err(ApiError::coded(
-            StatusCode::FORBIDDEN,
-            "collab.token_invalid",
-            "下载令牌缺失、过期或对不上",
-        ));
+        return Err(ApiError::coded(StatusCode::FORBIDDEN, "collab.token_invalid", "下载令牌缺失、过期或对不上"));
     }
     let path = ctx.paths.archives.join(&name);
     let file = match tokio::fs::File::open(&path).await {
         Ok(file) => file,
         Err(_) => {
-            return Err(ApiError::coded(
-                StatusCode::NOT_FOUND,
-                "collab.archive_not_found",
-                "没有这个 CBA",
-            ));
+            return Err(ApiError::coded(StatusCode::NOT_FOUND, "collab.archive_not_found", "没有这个 CBA"));
         }
     };
     let total = file
@@ -1904,11 +1682,7 @@ async fn archives_file(
         .await
         .map(|meta| meta.len())
         .map_err(|error| {
-            ApiError::coded(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                format!("读取 CBA 失败：{error}"),
-            )
+            ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("读取 CBA 失败：{error}"))
         })?;
     let head = method == Method::HEAD;
     let requested = headers
@@ -1922,15 +1696,7 @@ async fn archives_file(
         } => {
             let len = end_inclusive - start + 1;
             let content_range = format!("bytes {start}-{end_inclusive}/{total}");
-            archive_bytes(
-                StatusCode::PARTIAL_CONTENT,
-                len,
-                Some(content_range),
-                head,
-                file,
-                start,
-                len,
-            )
+            archive_bytes(StatusCode::PARTIAL_CONTENT, len, Some(content_range), head, file, start, len)
             .await
         }
         ByteRange::Unsatisfiable => Ok(range_not_satisfiable(total)),
@@ -1945,9 +1711,7 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
-    fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-        aios_database::relay::conflicts::test_lock()
-    }
+    fn lock_tests() -> std::sync::MutexGuard<'static, ()> { aios_database::relay::conflicts::test_lock() }
 
     fn ctx_in(dir: &Path) -> CollabCtx {
         let root = dir.join("project");
@@ -1969,13 +1733,9 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(method)
-                    .uri(uri)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
+                    .uri(uri).header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap(),
             )
-            .await
-            .unwrap();
+            .await.unwrap();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let value = if bytes.is_empty() {
@@ -2050,8 +1810,7 @@ mod tests {
         ];
         assert_eq!(routes.len(), 14);
         for (method, uri) in routes {
-            let (status, body) =
-                call(app(ctx_in(dir.path()), "10.30.230.42:9"), method, uri, "{}").await;
+            let (status, body) = call(app(ctx_in(dir.path()), "10.30.230.42:9"), method, uri, "{}").await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} -> {body}");
             assert_eq!(body["code"], "collab.loopback_only");
         }
@@ -2065,25 +1824,14 @@ mod tests {
         ctx.paths.ensure_dirs().unwrap();
         std::fs::write(ctx.paths.config.as_path(), "note = \"keep-me\"\n").unwrap();
         let secret = "SENTINEL-SECRET-0123456789abcdefEXTRA";
-        let (status, body) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &sample_body(secret),
-        )
+        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret))
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["saved"], true);
         let text = std::fs::read_to_string(&ctx.paths.config).unwrap();
         assert!(text.contains("keep-me"), "{text}");
         assert!(ctx.paths.config.with_extension("toml.bak").is_file());
-        let (status, got) = call(
-            app(ctx.clone(), "[::1]:9"),
-            "GET",
-            "/api/v1/collab/config",
-            "",
-        )
-        .await;
+        let (status, got) = call(app(ctx.clone(), "[::1]:9"), "GET", "/api/v1/collab/config", "").await;
         assert_eq!(status, StatusCode::OK, "{got}");
         let rendered = got.to_string();
         assert!(!rendered.contains(secret), "{rendered}");
@@ -2091,7 +1839,6 @@ mod tests {
         assert_eq!(got["config"]["shared_secret_set"], true);
         assert_eq!(got["config"]["broker"]["password_set"], true);
         assert_eq!(got["backend_project_code"], "SCB");
-
         let (status, denied) = call(
             app(ctx.clone(), "127.0.0.1:9"),
             "PUT",
@@ -2109,7 +1856,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{denied}");
         assert_eq!(denied["code"], "collab.project_mismatch");
-
         let (status, empty) = call(
             app(ctx, "127.0.0.1:9"),
             "PUT",
@@ -2176,36 +1922,17 @@ mod tests {
         let _guard = lock_tests();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (status, body) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "POST",
-            "/api/v1/collab/activate",
-            "{}",
-        )
-        .await;
+        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/activate", "{}").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body["code"], "collab.not_configured");
-
         let secret = "0123456789abcdef0123456789abcdef";
-        let (status, _) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &sample_body(secret),
-        )
-        .await;
+        let (status, _) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
         assert_eq!(status, StatusCode::OK);
         let empty = CollabCtx {
             project_roots: Arc::new(|| Vec::new()),
             ..ctx.clone()
         };
-        let (status, body) = call(
-            app(empty, "127.0.0.1:9"),
-            "POST",
-            "/api/v1/collab/activate",
-            "{}",
-        )
-        .await;
+        let (status, body) = call(app(empty, "127.0.0.1:9"), "POST", "/api/v1/collab/activate", "{}").await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(body["code"], "collab.start_failed");
         assert!(!ctx.paths.state.exists(), "失败不能改 state.json");
@@ -2218,53 +1945,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
         let secret = "0123456789abcdef0123456789abcdef";
-        let (status, _) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &sample_body(secret),
-        )
-        .await;
+        let (status, _) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
         assert_eq!(status, StatusCode::OK);
-        let (status, body) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "POST",
-            "/api/v1/collab/activate",
-            "{}",
-        )
-        .await;
+        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/activate", "{}").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["active"], true);
         assert_eq!(body["status"]["active"], true);
         assert!(ctx.paths.state.is_file());
-        let (status, stopped) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "POST",
-            "/api/v1/collab/stop",
-            "{}",
-        )
-        .await;
+        let (status, stopped) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/stop", "{}").await;
         assert_eq!(status, StatusCode::OK, "{stopped}");
         assert_eq!(stopped["active"], false);
-        let (status, again) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "POST",
-            "/api/v1/collab/stop",
-            "{}",
-        )
-        .await;
+        let (status, again) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/stop", "{}").await;
         assert_eq!(status, StatusCode::OK, "{again}");
-        let (status, pushed) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "POST",
-            "/api/v1/collab/push",
-            "{}",
-        )
-        .await;
+        let (status, pushed) = call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/push", "{}").await;
         assert_eq!(status, StatusCode::CONFLICT, "{pushed}");
         assert_eq!(pushed["code"], "collab.not_active");
-        let (status, pulled) =
-            call(app(ctx, "127.0.0.1:9"), "POST", "/api/v1/collab/pull", "{}").await;
+        let (status, pulled) = call(app(ctx, "127.0.0.1:9"), "POST", "/api/v1/collab/pull", "{}").await;
         assert_eq!(pulled["code"], "collab.not_active");
         assert_eq!(status, StatusCode::CONFLICT);
     }
@@ -2275,54 +1971,22 @@ mod tests {
         relay::stop().await;
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (status, missing) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "GET",
-            "/api/v1/collab/status",
-            "",
-        )
-        .await;
+        let (status, missing) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/status", "").await;
         assert_eq!(status, StatusCode::OK, "{missing}");
         assert_eq!(missing["configured"], false);
         assert_eq!(missing["active"], false);
         assert_eq!(missing["intent"], "never");
         assert!(missing["publisher"].is_null());
         assert_eq!(missing["inbox"]["dead"], 0);
-
         let secret = "0123456789abcdef0123456789abcdef";
-        call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &sample_body(secret),
-        )
-        .await;
-        let (_, configured) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "GET",
-            "/api/v1/collab/status",
-            "",
-        )
-        .await;
+        call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
+        let (_, configured) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/status", "").await;
         assert_eq!(configured["configured"], true);
         assert_eq!(configured["active"], false);
         assert_eq!(configured["group_id"], "scb-main");
         assert!(configured["publisher"].is_null());
-
-        call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "POST",
-            "/api/v1/collab/activate",
-            "{}",
-        )
-        .await;
-        let (_, running) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "GET",
-            "/api/v1/collab/status",
-            "",
-        )
-        .await;
+        call(app(ctx.clone(), "127.0.0.1:9"), "POST", "/api/v1/collab/activate", "{}").await;
+        let (_, running) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/status", "").await;
         assert_eq!(running["active"], true);
         assert_eq!(running["intent"], "active");
         assert!(running["publisher"].is_object());
@@ -2334,72 +1998,33 @@ mod tests {
         let _guard = lock_tests();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (status, body) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "GET",
-            "/api/v1/collab/inbox?state=nope",
-            "",
-        )
-        .await;
+        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/inbox?state=nope", "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["code"], "collab.invalid_param");
-        let (status, missing) = call(
-            app(ctx.clone(), "10.1.2.3:9"),
-            "GET",
-            "/api/v1/collab/archives/",
-            "",
-        )
-        .await;
+        let (status, missing) = call(app(ctx.clone(), "10.1.2.3:9"), "GET", "/api/v1/collab/archives/", "").await;
         assert_eq!(status, StatusCode::OK, "{missing}");
         assert_eq!(missing["ok"], true);
-
-        let (status, gone) = call(
-            app(ctx.clone(), "10.1.2.3:9"),
-            "GET",
-            "/api/v1/collab/archives/a.cba",
-            "",
-        )
-        .await;
+        let (status, gone) = call(app(ctx.clone(), "10.1.2.3:9"), "GET", "/api/v1/collab/archives/a.cba", "").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
         assert_eq!(gone["code"], "collab.not_configured");
-
         let secret = "0123456789abcdef0123456789abcdef";
-        call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &sample_body(secret),
-        )
-        .await;
+        call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
         ctx.paths.ensure_dirs().unwrap();
         std::fs::write(ctx.paths.archives.join("lib.cba"), b"cba-bytes").unwrap();
-        let (status, denied) = call(
-            app(ctx.clone(), "10.9.9.9:9"),
-            "GET",
-            "/api/v1/collab/archives/lib.cba",
-            "",
-        )
-        .await;
+        let (status, denied) = call(app(ctx.clone(), "10.9.9.9:9"), "GET", "/api/v1/collab/archives/lib.cba", "").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
         assert_eq!(denied["code"], "collab.token_invalid");
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let expired = signing::download_token(secret, "lib.cba", now.saturating_sub(5));
         let (status, old) = call(
             app(ctx.clone(), "10.9.9.9:9"),
             "GET",
-            &format!(
-                "/api/v1/collab/archives/lib.cba?e={}&t={expired}",
-                now.saturating_sub(5)
-            ),
+            &format!("/api/v1/collab/archives/lib.cba?e={}&t={expired}", now.saturating_sub(5)),
             "",
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{old}");
-        let other =
-            signing::download_token("0123456789abcdef0123456789abcdefXXXX", "lib.cba", now + 100);
+        let other = signing::download_token("0123456789abcdef0123456789abcdefXXXX", "lib.cba", now + 100);
         let (status, _) = call(
             app(ctx.clone(), "10.9.9.9:9"),
             "GET",
@@ -2412,36 +2037,21 @@ mod tests {
         let (status, _) = call(
             app(ctx.clone(), "10.9.9.9:9"),
             "GET",
-            &format!(
-                "/api/v1/collab/archives/lib.cba?e={}&t={swapped}",
-                now + 100
-            ),
+            &format!("/api/v1/collab/archives/lib.cba?e={}&t={swapped}", now + 100),
             "",
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, dot) = call(
-            app(ctx.clone(), "10.9.9.9:9"),
-            "GET",
-            "/api/v1/collab/archives/..cba",
-            "",
-        )
-        .await;
+        let (status, dot) = call(app(ctx.clone(), "10.9.9.9:9"), "GET", "/api/v1/collab/archives/..cba", "").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{dot}");
         assert_eq!(dot["code"], "collab.archive_not_found");
         let token = signing::download_token(secret, "lib.cba", now + 100);
         let response = app(ctx, "10.9.9.9:9")
             .oneshot(
                 Request::builder()
-                    .uri(format!(
-                        "/api/v1/collab/archives/lib.cba?e={}&t={token}",
-                        now + 100
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
+                    .uri(format!("/api/v1/collab/archives/lib.cba?e={}&t={token}", now + 100)).body(Body::empty()).unwrap(),
             )
-            .await
-            .unwrap();
+            .await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response
@@ -2460,31 +2070,13 @@ mod tests {
         relay::stop().await;
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (status, missing) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "DELETE",
-            "/api/v1/collab/config",
-            "",
-        )
-        .await;
+        let (status, missing) = call(app(ctx.clone(), "127.0.0.1:9"), "DELETE", "/api/v1/collab/config", "").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
         let secret = "0123456789abcdef0123456789abcdef";
-        call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &sample_body(secret),
-        )
-        .await;
+        call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
         state::store(&ctx.paths.state, Intent::Stopped).unwrap();
         std::fs::write(ctx.paths.sqlite.as_path(), b"keep").unwrap();
-        let (status, body) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "DELETE",
-            "/api/v1/collab/config",
-            "",
-        )
-        .await;
+        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "DELETE", "/api/v1/collab/config", "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["removed"], true);
         assert!(!ctx.paths.config.exists());
@@ -2497,13 +2089,7 @@ mod tests {
         let _guard = lock_tests();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
-        let (_, bare) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "GET",
-            "/api/v1/collab/doctor",
-            "",
-        )
-        .await;
+        let (_, bare) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/doctor", "").await;
         let ids: Vec<&str> = bare["checks"]
             .as_array()
             .unwrap()
@@ -2512,7 +2098,6 @@ mod tests {
             .collect();
         assert_eq!(ids, DOCTOR_IDS);
         assert_eq!(bare["checks"][0]["status"], "fail");
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -2520,8 +2105,7 @@ mod tests {
                 return;
             };
             let _ = read_mqtt_packet(&mut socket).await;
-            let _ =
-                tokio::io::AsyncWriteExt::write_all(&mut socket, &[0x20, 0x02, 0x00, 0x00]).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &[0x20, 0x02, 0x00, 0x00]).await;
             let subscribe = read_mqtt_packet(&mut socket).await.unwrap_or_default();
             let pkid = if subscribe.len() >= 2 {
                 [subscribe[0], subscribe[1]]
@@ -2542,13 +2126,7 @@ mod tests {
             "advertise_base": "http://127.0.0.1:9",
         })
         .to_string();
-        call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &body,
-        )
-        .await;
+        call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &body).await;
         let (status, probed) = call(
             app(ctx.clone(), "127.0.0.1:9"),
             "POST",
@@ -2560,7 +2138,6 @@ mod tests {
         assert_eq!(probed["reachable"], true, "{probed}");
         assert_eq!(probed["connack"], 0);
         assert_eq!(probed["subscribe_ok"], true, "{probed}");
-
         let bad = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bad_port = bad.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -2568,8 +2145,7 @@ mod tests {
                 return;
             };
             let _ = read_mqtt_packet(&mut socket).await;
-            let _ =
-                tokio::io::AsyncWriteExt::write_all(&mut socket, &[0x20, 0x02, 0x00, 0x04]).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &[0x20, 0x02, 0x00, 0x04]).await;
         });
         let (status, refused) = call(
             app(ctx, "127.0.0.1:9"),
@@ -2615,7 +2191,6 @@ mod tests {
             let target = metadata.target();
             target.contains("relay") || target.contains("dpcsync")
         }
-
         fn log(&self, record: &log::Record) {
             if self.enabled(record.metadata())
                 && let Ok(mut lines) = RELAY_LOG_LINES.lock()
@@ -2623,7 +2198,6 @@ mod tests {
                 lines.push(format!("{}", record.args()));
             }
         }
-
         fn flush(&self) {}
     }
 
@@ -2658,15 +2232,12 @@ mod tests {
         use aios_database::relay::db_index::LocalFileIndex;
         use aios_database::relay::file_sync::LandOutcome;
         use aios_database::relay::inbox::InboxItem;
-
         install_relay_log();
         RELAY_LOG_LINES.lock().unwrap().clear();
-
         fn assert_no_token(label: &str, text: &str) {
             assert!(!text.contains("SENTINEL_TOKEN"), "{label} 泄漏令牌: {text}");
             assert!(!text.contains("t="), "{label} 残留查询串: {text}");
         }
-
         let _guard = lock_tests();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
@@ -2707,7 +2278,6 @@ mod tests {
         };
         assert_no_token("错误文本", error);
         inbox::settle_at(ctx.paths.sqlite.clone(), row, outcome, 12).await;
-
         let logged = RELAY_LOG_LINES.lock().unwrap().clone();
         let relevant: Vec<&String> = logged
             .iter()
@@ -2730,29 +2300,19 @@ mod tests {
             logged.iter().all(|line| !line.contains("SENTINEL_TOKEN")),
             "日志缓冲区含令牌: {logged:?}"
         );
-
         let last_error = aios_database::relay::inbox::test_get_last_error(&ctx.paths.sqlite, &id);
         let detail = aios_database::relay::ledger::test_get_verify_detail(&ctx.paths.sqlite, "scb7001_0001");
         assert_no_token("last_error", &last_error);
         assert_no_token("verify_detail", &detail);
-
-        let (status, body) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "GET",
-            "/api/v1/collab/inbox",
-            "",
-        )
-        .await;
+        let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_no_token("inbox 应答", &body.to_string());
-
         aios_database::relay::inbox::test_set_last_error(
             &ctx.paths.sqlite,
             &id,
             "历史: error sending request for url (http://127.0.0.1:1/scb7001_0001.cba?e=9999999999&t=SENTINEL_TOKEN)",
         );
-        let (status, poisoned) =
-            call(app(ctx, "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
+        let (status, poisoned) = call(app(ctx, "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
         assert_eq!(status, StatusCode::OK, "{poisoned}");
         assert_no_token("历史 last_error", &poisoned.to_string());
     }
@@ -2766,12 +2326,7 @@ mod tests {
             .to_string()
     }
 
-    async fn archive_request(
-        app: Router,
-        method: &str,
-        uri: &str,
-        range: Option<&str>,
-    ) -> Response {
+    async fn archive_request(app: Router, method: &str, uri: &str, range: Option<&str>) -> Response {
         let mut builder = Request::builder().method(method).uri(uri);
         if let Some(range) = range {
             builder = builder.header(header::RANGE, range);
@@ -2787,130 +2342,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
         let secret = "0123456789abcdef0123456789abcdef";
-        let (status, saved) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &sample_body(secret),
-        )
+        let (status, saved) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret))
         .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         ctx.paths.ensure_dirs().unwrap();
         let data: Vec<u8> = (0u8..100).collect();
         std::fs::write(ctx.paths.archives.join("lib.cba"), &data).unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let token = signing::download_token(secret, "lib.cba", now + 100);
         let uri = format!("/api/v1/collab/archives/lib.cba?e={}&t={token}", now + 100);
-
         let head = archive_request(app(ctx.clone(), "10.1.2.3:9"), "HEAD", &uri, None).await;
         assert_eq!(head.status(), StatusCode::OK);
         assert_eq!(header_text(&head, &header::ACCEPT_RANGES), "bytes");
-        assert_eq!(
-            header_text(&head, &header::CONTENT_TYPE),
-            "application/octet-stream"
-        );
+        assert_eq!(header_text(&head, &header::CONTENT_TYPE), "application/octet-stream");
         assert_eq!(header_text(&head, &header::CONTENT_LENGTH), "100");
         assert!(to_bytes(head.into_body(), 1024).await.unwrap().is_empty());
-
-        let partial = archive_request(
-            app(ctx.clone(), "10.1.2.3:9"),
-            "GET",
-            &uri,
-            Some("bytes=14-40"),
-        )
-        .await;
+        let partial = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=14-40")).await;
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(header_text(&partial, &header::ACCEPT_RANGES), "bytes");
-        assert_eq!(
-            header_text(&partial, &header::CONTENT_TYPE),
-            "application/octet-stream"
-        );
-        assert_eq!(
-            header_text(&partial, &header::CONTENT_RANGE),
-            "bytes 14-40/100"
-        );
+        assert_eq!(header_text(&partial, &header::CONTENT_TYPE), "application/octet-stream");
+        assert_eq!(header_text(&partial, &header::CONTENT_RANGE), "bytes 14-40/100");
         assert_eq!(header_text(&partial, &header::CONTENT_LENGTH), "27");
         let slice = to_bytes(partial.into_body(), 1024).await.unwrap();
         assert_eq!(slice.as_ref(), &data[14..=40]);
         assert_eq!(slice[0], 14, "偏移 14 不能被文件头的字节冒充");
-
-        let tail = archive_request(
-            app(ctx.clone(), "10.1.2.3:9"),
-            "GET",
-            &uri,
-            Some("bytes=10-"),
-        )
-        .await;
+        let tail = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=10-")).await;
         assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            header_text(&tail, &header::CONTENT_RANGE),
-            "bytes 10-99/100"
-        );
+        assert_eq!(header_text(&tail, &header::CONTENT_RANGE), "bytes 10-99/100");
         assert_eq!(header_text(&tail, &header::CONTENT_LENGTH), "90");
-        assert_eq!(
-            to_bytes(tail.into_body(), 1024).await.unwrap().as_ref(),
-            &data[10..]
-        );
-
-        let suffix = archive_request(
-            app(ctx.clone(), "10.1.2.3:9"),
-            "GET",
-            &uri,
-            Some("bytes=-8"),
-        )
-        .await;
+        assert_eq!(to_bytes(tail.into_body(), 1024).await.unwrap().as_ref(), &data[10..]);
+        let suffix = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=-8")).await;
         assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            header_text(&suffix, &header::CONTENT_RANGE),
-            "bytes 92-99/100"
-        );
+        assert_eq!(header_text(&suffix, &header::CONTENT_RANGE), "bytes 92-99/100");
         assert_eq!(header_text(&suffix, &header::CONTENT_LENGTH), "8");
-        assert_eq!(
-            to_bytes(suffix.into_body(), 1024).await.unwrap().as_ref(),
-            &data[92..]
-        );
-
-        let head_range = archive_request(
-            app(ctx.clone(), "10.1.2.3:9"),
-            "HEAD",
-            &uri,
-            Some("bytes=14-40"),
-        )
-        .await;
+        assert_eq!(to_bytes(suffix.into_body(), 1024).await.unwrap().as_ref(), &data[92..]);
+        let head_range = archive_request(app(ctx.clone(), "10.1.2.3:9"), "HEAD", &uri, Some("bytes=14-40")).await;
         assert_eq!(head_range.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            header_text(&head_range, &header::CONTENT_RANGE),
-            "bytes 14-40/100"
-        );
+        assert_eq!(header_text(&head_range, &header::CONTENT_RANGE), "bytes 14-40/100");
         assert_eq!(header_text(&head_range, &header::CONTENT_LENGTH), "27");
         assert_eq!(header_text(&head_range, &header::ACCEPT_RANGES), "bytes");
-        assert!(
-            to_bytes(head_range.into_body(), 1024)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        let missing = archive_request(
-            app(ctx.clone(), "10.1.2.3:9"),
-            "GET",
-            &uri,
-            Some("bytes=1000-1001"),
-        )
-        .await;
+        assert!(to_bytes(head_range.into_body(), 1024).await.unwrap().is_empty());
+        let missing = archive_request(app(ctx.clone(), "10.1.2.3:9"), "GET", &uri, Some("bytes=1000-1001")).await;
         assert_eq!(missing.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(header_text(&missing, &header::CONTENT_RANGE), "bytes */100");
-
-        let denied = archive_request(
-            app(ctx, "10.1.2.3:9"),
-            "HEAD",
-            "/api/v1/collab/archives/lib.cba",
-            None,
-        )
-        .await;
+        let denied = archive_request(app(ctx, "10.1.2.3:9"), "HEAD", "/api/v1/collab/archives/lib.cba", None).await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     }
 
@@ -2920,16 +2395,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
         let secret = "0123456789abcdef0123456789abcdef";
-        let (status, saved) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &sample_body(secret),
-        )
+        let (status, saved) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret))
         .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         ctx.paths.ensure_dirs().unwrap();
-
         let old = {
             let mut x = 0x5eed_u64;
             let mut out = Vec::with_capacity(16 * 1024);
@@ -2956,20 +2425,14 @@ mod tests {
             &archive,
             &ctx.paths.temp,
         ))
-        .await
-        .unwrap();
-
+        .await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let served = router(ctx.clone()).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move {
             let _ = axum::serve(listener, served).await;
         });
-        let probe = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
+        let probe = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
         let root = format!("http://127.0.0.1:{port}/api/v1/collab/archives/");
         let mut up = false;
         for _ in 0..50 {
@@ -2986,17 +2449,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(up, "archives 端口没有起来");
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let token = signing::download_token(secret, archive_name, now + 3600);
         let url = format!(
             "http://127.0.0.1:{port}/api/v1/collab/archives/{archive_name}?e={}&t={token}",
             now + 3600
         );
-
         let plain = dir.path().join("plain");
         let mut bare = aios_database::relay::cba::CloneOptions::new_remote(&url, &plain).unwrap();
         bare.seed_output = false;
@@ -3005,16 +2463,8 @@ mod tests {
             input.retries = 1;
             input.retry_delay = Duration::from_millis(50);
         }
-        assert!(
-            aios_database::relay::cba::execute_clone(bare).await.unwrap(),
-            "空种子 HTTP 克隆失败"
-        );
-        assert_eq!(
-            std::fs::read(&plain).unwrap(),
-            current,
-            "空种子还原与原文件不一致"
-        );
-
+        assert!(aios_database::relay::cba::execute_clone(bare).await.unwrap(), "空种子 HTTP 克隆失败");
+        assert_eq!(std::fs::read(&plain).unwrap(), current, "空种子还原与原文件不一致");
         let seeded_path = dir.path().join("seeded");
         let mut seeded = aios_database::relay::cba::CloneOptions::new_remote(&url, &seeded_path).unwrap();
         seeded.seed_output = false;
@@ -3023,28 +2473,15 @@ mod tests {
             input.retries = 1;
             input.retry_delay = Duration::from_millis(50);
         }
-        assert!(
-            aios_database::relay::cba::execute_clone(seeded).await.unwrap(),
-            "旧版本种子 HTTP 克隆失败"
-        );
-        assert_eq!(
-            std::fs::read(&seeded_path).unwrap(),
-            current,
-            "旧版本种子还原与原文件不一致"
-        );
+        assert!(aios_database::relay::cba::execute_clone(seeded).await.unwrap(), "旧版本种子 HTTP 克隆失败");
+        assert_eq!(std::fs::read(&seeded_path).unwrap(), current, "旧版本种子还原与原文件不一致");
     }
 
     #[tokio::test]
     async fn activity_rejects_non_loopback() {
         let _guard = lock_tests();
         let dir = tempfile::tempdir().unwrap();
-        let (status, body) = call(
-            app(ctx_in(dir.path()), "10.30.230.42:9"),
-            "GET",
-            "/api/v1/collab/activity",
-            "",
-        )
-        .await;
+        let (status, body) = call(app(ctx_in(dir.path()), "10.30.230.42:9"), "GET", "/api/v1/collab/activity", "").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["code"], "collab.loopback_only");
     }
@@ -3108,12 +2545,7 @@ mod tests {
                 "project_code": "SCB",
                 "location": "ding-scb",
                 "location_dbs": [6047047],
-                "broker": {
-                    "host": "127.0.0.1",
-                    "port": 1,
-                    "username": "collab-scb-main",
-                    "password": "SENTINEL_TOKEN"
-                },
+                "broker": { "host": "127.0.0.1", "port": 1, "username": "collab-scb-main", "password": "SENTINEL_TOKEN" },
                 "shared_secret": secret,
                 "advertise_base": "http://127.0.0.1:9"
             })
@@ -3121,7 +2553,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
-
         let now = chrono::Utc::now();
         let stamp = |mins: i64| (now - chrono::Duration::minutes(mins)).to_rfc3339();
         let token_url = "http://10.1.2.3/scb.cba?e=9999999999&t=SENTINEL_TOKEN";
@@ -3290,7 +2721,6 @@ mod tests {
         }
         let cba_name = aios_database::relay::file_sync::cba_file_name("scb6047047_0001", Some(113));
         std::fs::write(ctx.paths.archives.join(&cba_name), vec![7u8; 42]).unwrap();
-
         aios_database::data_interface::task_registry::TaskRegistry::global().insert_queued_batch(
             "t-activity-6047047",
             "SCB",
@@ -3325,14 +2755,7 @@ mod tests {
         aios_database::relay::activity::set_bytes(&flying.id, 100, Some(400));
         aios_database::relay::activity::set_bytes(&flying.id, 40, None);
         aios_database::relay::activity::set_bytes(&flying.id, 260, None);
-
-        let (status, body) = call(
-            app(ctx.clone(), "[::1]:9"),
-            "GET",
-            "/api/v1/collab/activity",
-            "",
-        )
-        .await;
+        let (status, body) = call(app(ctx.clone(), "[::1]:9"), "GET", "/api/v1/collab/activity", "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let rendered = body.to_string();
         assert!(!rendered.contains("SENTINEL_TOKEN"), "{rendered}");
@@ -3343,7 +2766,6 @@ mod tests {
         assert_eq!(body["location"], "ding-scb");
         assert_eq!(body["queued"], 2);
         chrono::DateTime::parse_from_rfc3339(body["generated_at"].as_str().unwrap()).unwrap();
-
         let flight = &body["in_flight"];
         assert_eq!(flight["inbox_id"], "inflight-1");
         assert_eq!(flight["from"], "yi-scb");
@@ -3355,7 +2777,6 @@ mod tests {
         assert_eq!(flight["bytes_done"], 260);
         assert_eq!(flight["bytes_total"], 400);
         chrono::DateTime::parse_from_rfc3339(flight["started_at"].as_str().unwrap()).unwrap();
-
         let published = body["published"].as_array().unwrap();
         assert_eq!(published.len(), 2, "{body}");
         assert_eq!(published[0]["file_name"], "scb6047047_0001");
@@ -3371,7 +2792,6 @@ mod tests {
         assert_eq!(published[1]["dbnum"], 7_998_047);
         assert!(published[1]["cba_bytes"].is_null(), "{body}");
         assert!(published[1]["diff"].is_null(), "{body}");
-
         assert_eq!(body["landed"].as_array().unwrap().len(), 6, "{body}");
         let landed = |id: &str| {
             body["landed"]
@@ -3390,41 +2810,29 @@ mod tests {
         assert!(ranged["next_retry_at"].is_null(), "{ranged}");
         assert_eq!(ranged["increment"]["state"], "queued");
         assert_eq!(ranged["increment"]["task_id"], "t-activity-6047047");
-
         let retrying = landed("in-retry");
         assert_eq!(retrying["outcome"], "retrying");
         assert_eq!(retrying["next_retry_at"], "2026-11-24T09:05:00+00:00");
         assert_eq!(retrying["error"], "clone_failed: http://10.1.2.3/scb.cba");
         assert!(retrying["increment"].is_null(), "{retrying}");
-
         let skipped = landed("in-skip");
         assert_eq!(skipped["outcome"], "skipped");
         assert!(skipped["next_retry_at"].is_null());
         assert!(skipped["increment"].is_null(), "{skipped}");
-
         let dead = landed("in-dead");
         assert_eq!(dead["outcome"], "dead");
         assert_eq!(dead["error"], "disk full");
         assert!(dead["increment"].is_null());
-
         let waiting = landed("in-wait");
         assert_eq!(waiting["outcome"], "landed");
         assert_eq!(waiting["dbnum"], 7_998_047);
         assert_eq!(waiting["increment"]["state"], "waiting");
         assert!(waiting["increment"]["task_id"].is_null());
-
         let unknown = landed("in-unknown");
         assert_eq!(unknown["outcome"], "landed");
         assert_eq!(unknown["dbnum"], 1_111_047);
         assert_eq!(unknown["increment"]["state"], "unknown");
-
-        let (status, one) = call(
-            app(ctx, "127.0.0.1:9"),
-            "GET",
-            "/api/v1/collab/activity?recent=1",
-            "",
-        )
-        .await;
+        let (status, one) = call(app(ctx, "127.0.0.1:9"), "GET", "/api/v1/collab/activity?recent=1", "").await;
         assert_eq!(status, StatusCode::OK, "{one}");
         assert_eq!(one["published"].as_array().unwrap().len(), 1);
         assert_eq!(one["published"][0]["file_name"], "scb6047047_0001");
@@ -3436,7 +2844,6 @@ mod tests {
     #[test]
     fn dbnum_reads_the_first_number_and_increment_matching_follows_the_spec() {
         use aios_database::data_interface::task_registry::{TaskEntry, TaskState};
-
         assert_eq!(aios_database::relay::activity::dbnum_from_file_name("scb6000_0001"), Some(6000));
         assert_eq!(aios_database::relay::activity::dbnum_from_file_name("ams7998_0001"), Some(7998));
         assert_eq!(aios_database::relay::activity::dbnum_from_file_name("plain"), None);
@@ -3446,7 +2853,6 @@ mod tests {
         assert_eq!(super::increment_label(TaskState::Succeeded), "done");
         assert_eq!(super::increment_label(TaskState::Failed), "failed");
         assert_eq!(super::increment_label(TaskState::Partial), "failed");
-
         let mut early = TaskEntry::blank("t-early", "data_batch", "P");
         early.state = TaskState::Failed;
         early.dbnum = Some(6000);
@@ -3460,35 +2866,24 @@ mod tests {
         late.end_sesno = Some(120);
         late.created_at = "2026-11-24T00:05:00+00:00".into();
         let tasks = vec![late, early];
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-24T01:00:00+00:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-
-        let ranged =
-            super::match_increment(6000, Some(113), "2026-11-24T00:00:00+00:00", &tasks, now);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-24T01:00:00+00:00").unwrap().with_timezone(&chrono::Utc);
+        let ranged = super::match_increment(6000, Some(113), "2026-11-24T00:00:00+00:00", &tasks, now);
         assert_eq!(ranged["state"], "done");
         assert_eq!(ranged["task_id"], "t-late");
-        let fallback =
-            super::match_increment(6000, Some(50), "2026-11-23T00:00:00+00:00", &tasks, now);
+        let fallback = super::match_increment(6000, Some(50), "2026-11-23T00:00:00+00:00", &tasks, now);
         assert_eq!(fallback["state"], "failed");
         assert_eq!(fallback["task_id"], "t-early");
-        let only_late =
-            super::match_increment(6000, Some(50), "2026-11-24T00:04:00+00:00", &tasks, now);
+        let only_late = super::match_increment(6000, Some(50), "2026-11-24T00:04:00+00:00", &tasks, now);
         assert_eq!(only_late["task_id"], "t-late");
-
         let at_one_minute = chrono::DateTime::parse_from_rfc3339("2026-11-24T00:01:00+00:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let waiting =
-            super::match_increment(1, Some(1), "2026-11-24T00:00:01+00:00", &[], at_one_minute);
+            .unwrap().with_timezone(&chrono::Utc);
+        let waiting = super::match_increment(1, Some(1), "2026-11-24T00:00:01+00:00", &[], at_one_minute);
         assert_eq!(waiting["state"], "waiting");
         assert!(waiting["task_id"].is_null());
-        let unknown =
-            super::match_increment(1, Some(1), "2026-11-24T00:00:00+00:00", &[], at_one_minute);
+        let unknown = super::match_increment(1, Some(1), "2026-11-24T00:00:00+00:00", &[], at_one_minute);
         assert_eq!(unknown["state"], "unknown");
     }
 
-    // SC-3 真实 HTTP 多块大文件全量克隆：验证下载期间 activity 百分比单调上升且至少出现 3 个不同值
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn activity_http_large_archive_clone_records_at_least_three_monotonic_percentages() {
         let _guard = lock_tests();
@@ -3496,17 +2891,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
         let secret = "0123456789abcdef0123456789abcdef";
-        let (status, saved) = call(
-            app(ctx.clone(), "127.0.0.1:9"),
-            "PUT",
-            "/api/v1/collab/config",
-            &sample_body(secret),
-        )
+        let (status, saved) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret))
         .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         ctx.paths.ensure_dirs().unwrap();
-
-        // 构造 512 KiB 伪随机数据（约 8 个 CDC 分块）并压缩成真实 .cba 归档
         let data = {
             let mut x = 0x047_5c3_u64;
             let mut out = Vec::with_capacity(512 * 1024);
@@ -3528,27 +2916,19 @@ mod tests {
             &archive_path,
             &ctx.paths.temp,
         ))
-        .await
-        .unwrap();
-
-        // 在回环空闲端口启动真实 HTTP 归档下载服务
+        .await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let served = router(ctx.clone()).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move {
             let _ = axum::serve(listener, served).await;
         });
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let token = signing::download_token(secret, archive_name, now + 3600);
         let url = format!(
             "http://127.0.0.1:{port}/api/v1/collab/archives/{archive_name}?e={}&t={token}",
             now + 3600
         );
-
         let flying = aios_database::relay::inbox::InboxRow {
             id: "sc3-large-http".into(),
             msg_id: "m-sc3".into(),
@@ -3570,7 +2950,6 @@ mod tests {
         };
         let guard = aios_database::relay::activity::begin(&flying);
         aios_database::relay::activity::set_stage(&flying.id, aios_database::relay::activity::Stage::Download);
-
         let observed_pcts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
         let observed_clone = std::sync::Arc::clone(&observed_pcts);
         let inbox_id = flying.id.clone();
@@ -3590,13 +2969,8 @@ mod tests {
                 }
             },
         ));
-
-        assert!(
-            aios_database::relay::cba::execute_clone(opts).await.unwrap(),
-            "512 KiB 真实 HTTP 全量克隆应成功"
-        );
+        assert!(aios_database::relay::cba::execute_clone(opts).await.unwrap(), "512 KiB 真实 HTTP 全量克隆应成功");
         assert_eq!(std::fs::read(&out_path).unwrap(), data);
-
         let pcts = observed_pcts.lock().unwrap().clone();
         let mut prev_pct = 0u64;
         let mut distinct = std::collections::BTreeSet::new();
@@ -3606,10 +2980,7 @@ mod tests {
             prev_pct = *p;
             distinct.insert(*p);
         }
-        assert!(
-            distinct.len() >= 3,
-            "SC-3 要求大文件下载期间百分比至少出现 3 个不同值，实际为: {distinct:?} ({pcts:?})"
-        );
+        assert!(distinct.len() >= 3, "SC-3 要求大文件下载期间百分比至少出现 3 个不同值，实际为: {distinct:?} ({pcts:?})");
         assert_eq!(*pcts.last().unwrap(), 100);
         drop(guard);
     }
@@ -3628,10 +2999,7 @@ mod tests {
         ] {
             let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", uri, "").await;
             assert_eq!(status, StatusCode::OK, "{uri} -> {body}");
-            assert!(
-                !ctx.paths.sqlite.exists(),
-                "只读接口 {uri} 不应当把 relay.sqlite 建出来"
-            );
+            assert!(!ctx.paths.sqlite.exists(), "只读接口 {uri} 不应当把 relay.sqlite 建出来");
         }
     }
 

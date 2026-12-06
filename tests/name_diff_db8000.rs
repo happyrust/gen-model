@@ -1,13 +1,6 @@
 //! 名称口径（ADR-098，#133 / #134）在真实 8000 库会话链上的回归：issue-019 夹具（会话 24 → 25 删子件 BOX
 //! `24384/24779` → 26 删设备 EQUI `24384/24778`）。
-//!
 //! 断言是数据驱动的，不写死名称：
-//! 1. 「只比索引差分候选」与「每个名称都比内容」两种算法逐行、逐单元相同（候选上卷、反向引用找引用方的完备性）；
-//! 2. 同一会话对自己比，全部未修改；同样的入参调两次结果相同；
-//! 3. 被删的元素：有真实名字的出删除行；没有的，由最近的有名祖先判修改（上卷）；
-//! 4. 基准会话上能点查反向引用表（#134 V4）；
-//! 5. 只读：库文件前后字节相同。
-//!
 //! 跑法：`cargo test --test name_diff_db8000 -- --nocapture`
 
 #[path = "../tools/aios-probes/src/bin/db8000_two_delete_fixture/archive.rs"]
@@ -49,9 +42,7 @@ fn pin(schema: &DirectSchema, file: &Path, sesno: u32) -> Pinned {
     assert_eq!(bad, 0, "会话 {sesno} 的名称表里不该有读坏的元素");
     let set: Arc<_> = open_pinned_set(schema, file, "DESI", sesno).expect("pin the session");
     let mut content = SetContent::new(set);
-    content
-        .attach_references(file, sesno)
-        .expect("反向引用表在这个会话上打得开");
+    content.attach_references(file, sesno).expect("反向引用表在这个会话上打得开");
     Pinned { index, content }
 }
 
@@ -61,14 +52,8 @@ fn diff(a: &Pinned, b: &Pinned, candidates: Option<&[Key]>) -> DiffOutcome {
     let metadata = PureMetadata::manifest();
     diff_by_name(&DiffInput {
         dbnum: 8000,
-        a: Side {
-            index: &a.index,
-            source: &a.content,
-        },
-        b: Side {
-            index: &b.index,
-            source: &b.content,
-        },
+        a: Side { index: &a.index, source: &a.content, },
+        b: Side { index: &b.index, source: &b.content, },
         scope: &[],
         candidates,
         unit_types: &types,
@@ -78,8 +63,6 @@ fn diff(a: &Pinned, b: &Pinned, candidates: Option<&[Key]>) -> DiffOutcome {
     })
 }
 
-/// V4：在基准会话（24）上，按目标参考号点查库文件自带的反向引用表。取会话 24 里同库的引用边当样本，
-/// 看被引用的目标能不能点回引用方。反向表只覆盖一部分引用属性，所以只要求点查本身不出错、并打印命中数。
 fn probe_reverse_lookup_at_base(pinned: &Pinned) {
     let mut checked = 0usize;
     let mut hits = 0usize;
@@ -101,10 +84,7 @@ fn probe_reverse_lookup_at_base(pinned: &Pinned) {
                     continue;
                 }
                 checked += 1;
-                let referrers = pinned
-                    .content
-                    .referrers(target)
-                    .expect("基准会话上点查反向引用表不出错");
+                let referrers = pinned.content.referrers(target).expect("基准会话上点查反向引用表不出错");
                 if referrers.contains(key) {
                     hits += 1;
                 }
@@ -137,7 +117,6 @@ fn changed(outcome: &DiffOutcome) -> Vec<(String, String, Category)> {
         .collect()
 }
 
-/// 被删元素该落在哪一行：有真实名字就是它自己（删除）；否则是 A 侧最近的有名祖先（修改）。
 fn expected_row(a: &Pinned, key: Key) -> (String, Category) {
     let rules = NameRules::default();
     let header = a.index.header(key).expect("present at base");
@@ -163,18 +142,10 @@ fn name_diff_on_the_issue019_session_chain() {
     let s25 = pin(&schema, &file, 25);
     let s26 = pin(&schema, &file, 26);
     probe_reverse_lookup_at_base(&s24);
-
     let same = diff(&s24, &s24, None);
     assert!(changed(&same).is_empty(), "同一会话对自己比：{:#?}", changed(&same));
     assert!(same.units.iter().all(|unit| unit.category == Category::Unchanged));
-    println!(
-        "会话 24：{} 个元素，{} 个有名构件行，{} 个有真实名字的单元，跳过 {:?}",
-        s24.index.len(),
-        same.rows.len(),
-        same.units.len(),
-        same.skipped
-    );
-
+    println!("会话 24：{} 个元素，{} 个有名构件行，{} 个有真实名字的单元，跳过 {:?}", s24.index.len(), same.rows.len(), same.units.len(), same.skipped);
     for (a, b, sa, sb) in [(&s24, &s25, 24, 25), (&s25, &s26, 25, 26), (&s24, &s26, 24, 26)] {
         let candidates = window_candidates(&file, sa, sb);
         let full = diff(a, b, None);
@@ -199,7 +170,6 @@ fn name_diff_on_the_issue019_session_chain() {
         "24→25 删了 BOX：{name} 应当是 {category:?}，实际 {:#?}",
         changed(&child)
     );
-
     let parent = diff(&s25, &s26, None);
     let (name, category) = expected_row(&s25, EQUI);
     assert!(
@@ -216,9 +186,5 @@ fn name_diff_on_the_issue019_session_chain() {
         assert_eq!(unit.category, Category::Deleted);
     }
 
-    assert_eq!(
-        std::fs::read(&file).expect("re-read the file"),
-        before_bytes,
-        "只读：库文件一个字节都没变"
-    );
+    assert_eq!(std::fs::read(&file).expect("re-read the file"), before_bytes, "只读：库文件一个字节都没变");
 }

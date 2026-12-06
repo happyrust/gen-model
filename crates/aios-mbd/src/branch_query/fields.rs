@@ -1,57 +1,28 @@
 //! plant-mbd M2a / M2b 要的宿主字段（plant3d-web#103）：成员的 `para` / `desp`、`spref_name` / `cate_name` /
 //! `gmref_name`、`aconn` / `lconn` / `p3_conn`、ATTA 的 `prop_bang` / `rpro_dod` / `rpro_dthi` / `atta_adlongth`、
-//! `dmf_targets`、`catalogue_primitives`（含 `pdia_bare`）、`vol`、`ipara`，成员之间的 `navigation`，BRAN 的
 //! `flow_direction` / `heat_tracing` / `dmf_walls`。字段语义与 PML 出处见 plant-mbd `docs/field-dictionary.md`「M2b 宿主
-//! 字段」「M2a 极坐标摆位的宿主字段」，这里只讲从 E3D 库怎么读。
-//!
 //! - **目录件**：`catalogue_point_set(member).component`，即 PML 的 `catref of`（`SPRE → [SPCO → CATR]* → SCOM`）。
 //!   `para` 先读构件自己的 `PARA`、没有再读目录件的（Core `DESPRE` 同序）；`cate_name` 是目录件属主链上的 CATE，
-//!   `gmref_name` 是目录件的 `GMRE`；名字一律按 PML `name of`（没有存名给 `=w0/w1`）。
-//! - **连接类型**：P 点（目录件 `PTRE` 下 `NUMB = n` 的 PTAX / PTCA）的 `PCON`。它存成目录表达式：拼出来的词（`BWD`）
 //!   直接取；`PARAM n` 一类求值后是存成实数的词哈希（AMS 的 `/HN/…` 目录把 `SWF` 放在 `PARA` 里），按系统名表、再按
-//!   `db1_dehash` 还原；`[0, 1, 0, 0]` 求值为 0，按没有。到达 / 离开口的编号取 `walk_route` 的槽位端，穿过件读自己的
-//!   `ARRI` / `LEAV`。
-//! - **目录原语**：几何集（ATTA 先 `GSTR` 再 `GMRE`，PML `getattageo` L741-748；其余先 `GMRE` 再 `GSTR`，
-//!   `getPipeMaxdia` L19-25）下的 `LSNO / SRTO / LCYL / SCYL / SSCY / SCTO`，连同各自名下的负体
-//!   `NLCY / NSCY / NSSL / NSSC`。尺寸与轴在「设计构件 + 目录件」的环境里求值，**带保温**：PML 的 `!!evalCata` 走
 //!   `dbref.evaluate`，`IPARAM` 答实例的保温参数。具名轴按构件的世界旋转转到世界系；`Pn` 轴取那个 P 点的世界方向与
-//!   位置（`evalCata` 回 `[dir, pos]`）。
-//! - **`pdia_bare`**：构件带保温（`ipara` 非空）时，`LCYL / SCYL / SSCY` 的 `PDIA` 另在不带保温的环境里求一次
 //!   （`DbElementParamEnv::without_insulation`，`IPARAM` 一律答 0）。`getPipeMaxdia` 认定这几种圆柱的 `PDIA` 含保温、
 //!   一律扣 `ipara[1]`，AMS 的套接 OLET 却写成不含（24381/145487：`PDIA` = `PARAM 10` = 33，`IPARAM 1` = 340），扣成
 //!   负数就退到直段外径；裸径对两种写法都对（含 `IPARAM` 时去掉保温，不含时原值不变），求解器有它就不扣（plant-mbd
-//!   `D-PIPE-021`）。不带保温时不给，求解器照 PML 公式（`ipara` 为空即不扣）。
 //! - **`ipara`**：保温选件（`ISPE → SELE … → SPCO → CATR`）的 `PARA`，经 `DbElementParamEnv::iparam` 逐格取。公开接口
 //!   越界答 0、分不出「没有这一格」，所以取前 [`IPARA_SLOTS`] 格再截掉末尾的 0；没有保温就是空表（求解器按不扣）。
-//! - **`vol`**：E3D 自己的 SPAMAP（`WITHIN VOLUME` 用的那张表，0.1 mm，存盘快照）里成员的世界包围盒
 //!   （[`host::spamap_index`]）。AMS 三座设计库的管道成员每一类都有条目。管件的盒子连着它离开侧的隐式管身（E3D 把
-//!   隐式管身记在起头的构件名下，24381/145021 的弯头盒子一直伸到下一只弯头），ATTA 是 P3 一带的小盒——照 E3D 原样给，
-//!   不拿目录几何另算。
-//! - **墙体定位**：PML 的 `dmfarr` 在模板里叫 `DMFA`（引用数组）；目标经找墙候选的同一套组装
-//!   （[`civil_candidate_of`]）进 BRAN 级 `dmf_walls`。
-//!
-//! 标签、安装角度与调整焊要的事实（plant-mbd 字段字典「管道标签 / 安装角度 / 调整焊的宿主字段」）：
-//!
 //! - **`ori`**：成员世界矩阵的三根轴（PML `ori of $!mem wrt /*`），归一。
 //! - **TEE / OLET / VALV**：UDA `:YKSX` 原文（VALV 的由求解器接在 Tail 连接标签末行，PML `isobran.gettags`
 //!   L2207-2217）。TEE / OLET 另给 `CREF` 的目标（refno、类型、目标自己所在 ZONE 的 ITUB / INST 标志，标志与
-//!   `connection` 的过滤同一口径）。`connection` 的过滤本身不动。
 //! - **PCOM**：`CRFA`（元素引用数组）逐项的存名与 `HPOS`（世界系），跳过 Nulref 与不在所钉会话的目标。
 //! - **SITE 名含 INST 的 ATTA**：UDA `:NPHSASR` 第一项（AMS 字典里它是单个 REF，PML 按数组取 `[1]`，两样都收）的
 //!   属主就是支架，给它的 refno、存名与 `:ZD_BZBM`。
-//! - **BRAN**：SITE 的 NAME（PML `name of`，没有存名给 `=w0/w1`）、自己的 `:ZD_NBBM` / `:ZD_WJBM`（PML `setattvalue`
-//!   只读 BRAN 本身）、`HREF` / `TREF` 的目标，
-//!   以及目标是 BRAN 时它的末 / 首根隐式管身（[`super::adjacent_tube`]）。
 //! - **WELD 的 `dtxr`**（PML `dtxr of $!mem`：含 `SHOP` 是车间焊、含 `ADJUST` 是调整焊、含 `FIELD` 切管段，
-//!   `isobran.getwelds` L4211-4216 / `getadjustwelds` L2547-2548 / `getcutparts` L5127）：`DTXR` 是 E3D 查询时现算的
 //!   伪属性，WELD 的模板里没有它，按属性读是 `UnknownAttribute`——读成「没有」不报错，2026-11-11 之前 AMS 全库 1234 条
 //!   WELD 的 `dtxr` 就这样全空（车间焊都成了现场焊，调整焊认不出来）。它的值在目录里：`SPRE` 指的 SPCO 的 `DETA`
 //!   （SDTE）的 `RTEX`，与支架视图同一个读法（[`detail_text`]）。SPCO 没有 `DETA`（AMS 有 17 条这样的 WELD）、目录库
-//!   没注册、目标不在所钉会话都按没有。
-//!
 //! 读不出就留空：UDA 没定义（AMS 没有 `:ZD_GDBR` / `:ATTA-ADLONGTH` / `:YKSX` / `:ZD_*`）、目录链断、表达式求不出都算
 //! 没有。读库出错也不让整条 BRAN 失败：一个成员（或 BRAN 自己）读坏的字段汇成一条 Info `adapter.member_field_unreadable`；
-//! 墙板转不成候选是 `adapter.dmf_wall_unresolved`，转成了但有说明（截面退回 DESP 之类）是 `adapter.dmf_wall_note`。
 
 use std::collections::HashMap;
 
@@ -188,9 +159,7 @@ pub(super) fn member_fields(
         ..MemberFields::default()
     };
 
-    let catalogue = bad
-        .keep("catref", soft(catalogue_point_set(member)))
-        .flatten();
+    let catalogue = bad.keep("catref", soft(catalogue_point_set(member))).flatten();
     let set = member.db_set();
     let component = catalogue
         .as_ref()
@@ -225,22 +194,14 @@ pub(super) fn member_fields(
                     .and_then(|cate| cate.map_or(Ok(None), |cate| pml_name(&cate))),
             )
             .flatten();
-        fields.gmref_name = bad
-            .keep("gmref of catref", referenced_name(component, "GMRE"))
-            .flatten();
+        fields.gmref_name = bad.keep("gmref of catref", referenced_name(component, "GMRE")).flatten();
     }
 
     let arrive = site.arrive_ppoint.or_else(|| whole_number(member, "ARRI"));
     let leave = site.leave_ppoint.or_else(|| whole_number(member, "LEAV"));
-    fields.aconn = bad
-        .keep("ACONN", connection(point_set.as_ref(), arrive, &env))
-        .flatten();
-    fields.lconn = bad
-        .keep("LCONN", connection(point_set.as_ref(), leave, &env))
-        .flatten();
-    fields.p3_conn = bad
-        .keep("p3 conn", connection(point_set.as_ref(), Some(3), &env))
-        .flatten();
+    fields.aconn = bad.keep("ACONN", connection(point_set.as_ref(), arrive, &env)).flatten();
+    fields.lconn = bad.keep("LCONN", connection(point_set.as_ref(), leave, &env)).flatten();
+    fields.p3_conn = bad.keep("p3 conn", connection(point_set.as_ref(), Some(3), &env)).flatten();
 
     if site.noun == "ATTA" {
         if component.is_some() {
@@ -248,12 +209,7 @@ pub(super) fn member_fields(
             fields.rpro_dod = env.rpro("DOD");
             fields.rpro_dthi = env.rpro("DTHI");
         }
-        fields.atta_adlongth = bad
-            .keep(
-                ":ATTA-ADLONGTH",
-                host::optional_double(member, ":ATTA-ADLONGTH"),
-            )
-            .flatten();
+        fields.atta_adlongth = bad.keep(":ATTA-ADLONGTH", host::optional_double(member, ":ATTA-ADLONGTH")).flatten();
     }
 
     fields.dmf_targets = bad.keep("DMFARR", dmf_targets(member)).unwrap_or_default();
@@ -272,23 +228,16 @@ pub(super) fn member_fields(
             bare_env: bare_env.as_ref(),
         };
         fields.catalogue_primitives = bad
-            .keep(
-                "catalogue primitives",
-                catalogue_primitives(site.noun, component, &frame),
-            )
+            .keep("catalogue primitives", catalogue_primitives(site.noun, component, &frame))
             .unwrap_or_default();
     }
 
     fields.ori = site.world.and_then(world_axes);
     if matches!(site.noun, "TEE" | "OLET" | "VALV") {
-        fields.instrument_name = bad
-            .keep(":YKSX", host::optional_text(member, ":YKSX"))
-            .flatten();
+        fields.instrument_name = bad.keep(":YKSX", host::optional_text(member, ":YKSX")).flatten();
     }
     if matches!(site.noun, "TEE" | "OLET") {
-        fields.connection_target = bad
-            .keep("CREF target", referenced_target(member, "CREF"))
-            .flatten();
+        fields.connection_target = bad.keep("CREF target", referenced_target(member, "CREF")).flatten();
     }
     if site.noun == "PCOM" {
         fields.crfa_targets = bad.keep("CRFA", crfa_targets(member)).unwrap_or_default();
@@ -317,12 +266,7 @@ pub(super) fn member_fields(
 }
 
 /// 宿主的非致命说明（字段读坏、墙板转不成候选、SPAMAP 读不动）：Info / Data，不抑制任何图元。
-pub(super) fn info_issue(
-    branch_refno: &str,
-    object_refno: &str,
-    rule_id: &str,
-    message: String,
-) -> MbdV2Issue {
+pub(super) fn info_issue(branch_refno: &str, object_refno: &str, rule_id: &str, message: String) -> MbdV2Issue {
     MbdV2Issue {
         id: format!("{branch_refno}:{rule_id}:{object_refno}"),
         severity: IssueSeverity::Info,
@@ -416,10 +360,7 @@ fn connection(
     Ok(None)
 }
 
-fn connection_word(
-    point: &DbElement,
-    env: &DbElementParamEnv,
-) -> Result<Option<String>, DbElementError> {
+fn connection_word(point: &DbElement, env: &DbElementParamEnv) -> Result<Option<String>, DbElementError> {
     match point.attribute("PCON") {
         Ok(None) | Err(DbElementError::UnknownAttribute { .. }) => return Ok(None),
         Ok(Some(DescriptorValue::Word { raw, text })) => return Ok(text.or_else(|| word_name(raw))),
@@ -470,18 +411,11 @@ fn site_name(element: &DbElement) -> Result<Option<String>, DbElementError> {
 fn world_axes(world: DMat4) -> Option<[[f64; 3]; 3]> {
     let rotation = DMat3::from_mat4(world);
     let axis = |column: DVec3| column.try_normalize().map(|unit| unit.to_array());
-    Some([
-        axis(rotation.x_axis)?,
-        axis(rotation.y_axis)?,
-        axis(rotation.z_axis)?,
-    ])
+    Some([axis(rotation.x_axis)?, axis(rotation.y_axis)?, axis(rotation.z_axis)?,])
 }
 
 /// 引用属性指到的连接对象本身（plant-mbd `ConnectionTarget`）；引用不在模板里、为空都按没有。
-fn referenced_target(
-    element: &DbElement,
-    reference: &str,
-) -> Result<Option<ConnectionTarget>, BranchQueryError> {
+fn referenced_target(element: &DbElement, reference: &str) -> Result<Option<ConnectionTarget>, BranchQueryError> {
     match host::optional_element(element, reference)? {
         Some(target) => connection_target(&target),
         None => Ok(None),
@@ -493,11 +427,7 @@ fn connection_target(target: &DbElement) -> Result<Option<ConnectionTarget>, Bra
     let Some(noun) = soft(host::noun_of(target))? else {
         return Ok(None);
     };
-    Ok(Some(ConnectionTarget {
-        refno: wire_refno(target.refno()),
-        noun,
-        zone: zone_flags(target)?,
-    }))
+    Ok(Some(ConnectionTarget { refno: wire_refno(target.refno()), noun, zone: zone_flags(target)?, }))
 }
 
 /// PCOM 的 `crfa`（模板里叫 `CRFA`，元素引用数组）：库内序，跳过 Nulref（PML `unset()`）与不在所钉会话的目标。
@@ -569,10 +499,7 @@ fn atta_support(member: &DbElement) -> Result<Option<AttaSupport>, DbElementErro
 }
 
 /// `ipara of $!mem`，见模块文档。
-fn insulation_parameters(
-    member: &DbElement,
-    env: &DbElementParamEnv,
-) -> Result<Vec<f64>, DbElementError> {
+fn insulation_parameters(member: &DbElement, env: &DbElementParamEnv) -> Result<Vec<f64>, DbElementError> {
     if host::optional_element(member, "ISPE")?.is_none() {
         return Ok(Vec::new());
     }
@@ -590,7 +517,6 @@ fn insulation_parameters(
 }
 
 /// 原语的轴求值要的：成员（`Pn` 轴问它的 P 点）、它的世界旋转（具名轴）、求值环境；构件带保温时另有不带保温的
-/// 环境（`pdia_bare`，见模块文档）。
 struct AxisFrame<'a> {
     member: &'a DbElement,
     rotation: Option<DMat3>,
@@ -630,20 +556,14 @@ fn catalogue_primitives(
         collect_negatives(&primitive, 0, &mut negatives)?;
         for negative in negatives {
             let kind = host::noun_of(&negative)?;
-            evaluated
-                .negatives
-                .push(evaluate_primitive(&negative, kind, frame));
+            evaluated.negatives.push(evaluate_primitive(&negative, kind, frame));
         }
         out.push(evaluated);
     }
     Ok(out)
 }
 
-fn collect_negatives(
-    owner: &DbElement,
-    depth: usize,
-    out: &mut Vec<DbElement>,
-) -> Result<(), DbElementError> {
+fn collect_negatives(owner: &DbElement, depth: usize, out: &mut Vec<DbElement>) -> Result<(), DbElementError> {
     if depth >= MAX_NEGATIVE_DEPTH {
         return Ok(());
     }
@@ -658,11 +578,7 @@ fn collect_negatives(
 
 /// 一个原语按实例求值：过滤三件套原样给，尺寸与轴只填这一类型用得到的（字段字典 `CataloguePrimitive`）。读不出的
 /// 那一项留空（PML 在这里 `handle any → return`，求解器按缺项跳过这个原语）。
-fn evaluate_primitive(
-    primitive: &DbElement,
-    kind: String,
-    frame: &AxisFrame<'_>,
-) -> CataloguePrimitive {
+fn evaluate_primitive(primitive: &DbElement, kind: String, frame: &AxisFrame<'_>) -> CataloguePrimitive {
     let number = |name: &str| evaluated_number(primitive, name, frame.env);
     let axis = |name: &str| catalogue_axis(primitive, name, frame);
     let mut out = CataloguePrimitive {
@@ -767,45 +683,24 @@ fn point_axis(words: &[u32]) -> Option<(u32, bool)> {
         [count, 3, number] if *count == 2 => *number,
         _ => return None,
     };
-    Some(if encoded >= NEGATED_POINT_BASE {
-        (encoded - NEGATED_POINT_BASE, true)
-    } else {
-        (encoded, false)
-    })
+    Some(if encoded >= NEGATED_POINT_BASE { (encoded - NEGATED_POINT_BASE, true) } else { (encoded, false) })
 }
 
 /// PML `!!evalCata(!mem, <axis> of $!prim)`：具名轴回世界方向；`Pn` 轴回那个 P 点的世界方向与位置。
-fn catalogue_axis(
-    primitive: &DbElement,
-    name: &str,
-    frame: &AxisFrame<'_>,
-) -> Option<CatalogueAxis> {
+fn catalogue_axis(primitive: &DbElement, name: &str, frame: &AxisFrame<'_>) -> Option<CatalogueAxis> {
     let words = axis_words(primitive, name)?;
     if let Some(local) = axis_spec::direction(&words, frame.env) {
         let dir = (frame.rotation? * DVec3::from_array(local)).try_normalize()?;
-        return Some(CatalogueAxis {
-            dir: dir.to_array(),
-            pos: None,
-        });
+        return Some(CatalogueAxis { dir: dir.to_array(), pos: None, });
     }
     let (number, negated) = point_axis(&words)?;
     let point = CataloguePoints.leave(frame.member, Some(number)).ok()??;
     let dir = if negated { -point.dir } else { point.dir };
-    Some(CatalogueAxis {
-        dir: dir.to_array(),
-        pos: Some(point.pos.to_array()),
-    })
+    Some(CatalogueAxis { dir: dir.to_array(), pos: Some(point.pos.to_array()), })
 }
 
 /// 成员之间的导航（PML `pre / next of`、`pre / next tubi of`、`pre / next elbo of`），值是同一 BRAN 成员的 refno：
-///
 /// - `pre_mem` / `next_mem`：文件序里前 / 后一个 E3D 成员（隐式管身不是成员）；BRAN 两端 E3D 答的是 HREF / TREF 那边
-///   的对象，不是本 BRAN 的成员，不给。
-/// - `pre_elbo` / `next_elbo`：文件序里最近的 ELBO。
-/// - `pre_tubi` / `next_tubi`：站点取最近的管（隐式管身或 FTUB，到达 / 离开槽位合成了管就是它）；穿过件（不断管身的
-///   ATTA、WELD）取它所在槽位的那根隐式管身——成员表把隐式管身排在下一站之前，按序往前找会越过它、落到上一段去。
-///
-/// `slot_from` 是穿过件 refno → 它所在槽位的起点站 refno（Head 起的那段是 `"Head"`）。
 pub(super) fn assign_navigation(members: &mut [BranchMember], slot_from: &HashMap<String, String>) {
     let implied = |member: &BranchMember| member.refno.contains('~');
     let tube = |member: &BranchMember| matches!(member.noun.as_deref(), Some("TUBI" | "FTUB"));
@@ -821,8 +716,7 @@ pub(super) fn assign_navigation(members: &mut [BranchMember], slot_from: &HashMa
         let nearest_before = |accept: &dyn Fn(&BranchMember) -> bool| {
             before.iter().rev().find(|m| accept(m)).map(refno)
         };
-        let nearest_after =
-            |accept: &dyn Fn(&BranchMember) -> bool| after.iter().find(|m| accept(m)).map(refno);
+        let nearest_after = |accept: &dyn Fn(&BranchMember) -> bool| after.iter().find(|m| accept(m)).map(refno);
         let slot_tube = slot_from.get(&member.refno).and_then(|from| {
             let prefix = format!("{from}~");
             members
@@ -861,7 +755,6 @@ pub(super) struct BranchFields {
 }
 
 /// `FLOWDIRECTION`（模板里叫 `FLOW`）、伴热 UDA `:ZD_GDBR`、成员 `DMFARR` 指到的墙板；SITE 的 NAME、`:ZD_NBBM` /
-/// `:ZD_WJBM`、`HREF` / `TREF` 的目标与相邻 BRAN 的末 / 首根管，见模块文档。
 pub(super) fn branch_fields(
     container: &DbElement,
     dmf_targets: &[RefNo],
@@ -870,19 +763,11 @@ pub(super) fn branch_fields(
 ) -> BranchFields {
     let mut bad = Unreadable::default();
     let mut fields = BranchFields {
-        flow_direction: bad
-            .keep("FLOWDIRECTION", host::optional_text(container, "FLOW"))
-            .flatten(),
-        heat_tracing: bad
-            .keep(":ZD_GDBR", host::optional_text(container, ":ZD_GDBR"))
-            .flatten(),
+        flow_direction: bad.keep("FLOWDIRECTION", host::optional_text(container, "FLOW")).flatten(),
+        heat_tracing: bad.keep(":ZD_GDBR", host::optional_text(container, ":ZD_GDBR")).flatten(),
         site_name: bad.keep("site of", site_name(container)).flatten(),
-        drawing_number: bad
-            .keep(":ZD_NBBM", host::optional_text(container, ":ZD_NBBM"))
-            .flatten(),
-        document_code: bad
-            .keep(":ZD_WJBM", host::optional_text(container, ":ZD_WJBM"))
-            .flatten(),
+        drawing_number: bad.keep(":ZD_NBBM", host::optional_text(container, ":ZD_NBBM")).flatten(),
+        document_code: bad.keep(":ZD_WJBM", host::optional_text(container, ":ZD_WJBM")).flatten(),
         ..BranchFields::default()
     };
     if let Some(head) = bad
@@ -890,9 +775,7 @@ pub(super) fn branch_fields(
         .flatten()
     {
         fields.head_connection_target = bad.keep("HREF target", connection_target(&head)).flatten();
-        fields.head_adjacent_tube = bad
-            .keep("last tubi of HREF", adjacent_tube(&head, AdjacentEnd::Last))
-            .flatten();
+        fields.head_adjacent_tube = bad.keep("last tubi of HREF", adjacent_tube(&head, AdjacentEnd::Last)).flatten();
     }
     if let Some(tail) = bad
         .keep("TREF", host::optional_element(container, "TREF"))
@@ -900,11 +783,7 @@ pub(super) fn branch_fields(
     {
         fields.tail_connection_target = bad.keep("TREF target", connection_target(&tail)).flatten();
         fields.tail_adjacent_tube = bad
-            .keep(
-                "first tubi of TREF",
-                adjacent_tube(&tail, AdjacentEnd::First),
-            )
-            .flatten();
+            .keep("first tubi of TREF", adjacent_tube(&tail, AdjacentEnd::First)).flatten();
     }
     if !bad.0.is_empty() {
         issues.push(info_issue(
@@ -932,18 +811,11 @@ pub(super) fn branch_fields(
                 branch_refno,
                 &target_refno,
                 "adapter.dmf_wall_unresolved",
-                format!(
-                    "DMFARR target {target_refno} could not be turned into a wall candidate: {error}"
-                ),
+                format!("DMFARR target {target_refno} could not be turned into a wall candidate: {error}"),
             )),
         }
         if !notes.is_empty() {
-            issues.push(info_issue(
-                branch_refno,
-                &target_refno,
-                "adapter.dmf_wall_note",
-                notes.join("；"),
-            ));
+            issues.push(info_issue(branch_refno, &target_refno, "adapter.dmf_wall_note", notes.join("；")));
         }
     }
     fields

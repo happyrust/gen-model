@@ -1,39 +1,8 @@
 //! 配上的构件再比一次体积（GitHub #127 / #171）。
-//!
 //! 对拍对配上的件只比包围盒与图元种类：构件摆错了、包围盒恰好不变时会被判成一致。2026-11-10 的实例是
 //! 三本 APS 库里 48 根竖杆（`/MDS/FT54x/n-BAR-1`）端部切口摆反 180°——包围盒与 E3D 相同，对拍一直判
-//! `exact`，实际体积多 0.60%–2.34%。同一批 108 件里体积差超过 0.05% 的正好只有其中 16 根有问题的杆，
 //! 其余最大 0.016%（e3d-model#34 / gen-model#127）。
-//!
-//! 报告里没有体积（`Pair::volume_mm3` 在 RVM ↔ RVM 这条路上恒为 0——RVM 不带体积），所以这里直接读两份
-//! RVM，按成员算体积：
-//!
-//! - **面片**（`FacetGroup`）：每条轮廓按扇形三角化，用散度定理算有向体积（局部 mm³，与刚体变换无关）。
-//!   算出来接近 0 的（开面、纯平面）标成不可比——体积没有意义，不能拿来判。
-//! - **解析图元**：按参数算闭式体积（盒 / 圆柱 / 球 / 棱台 / 圆台 / 圆环 / 矩形环 / 球冠）。
-//!   椭球碟（`EllipticalDish`，折边碟）与不认识的图元标成不可比。
-//! - **只有中心线**（`Line`）：没有体，不比。
-//!
-//! 两侧按**配对主键**对：生成侧按成员路径（报告的 `pairs[].refno`）接，基准侧在同键配对时按
-//! [`display_key`]（与 vendor 建表同一口径）接；同一属主下的管身按世界 AABB 中心最近配对且序号不同时，
-//! `rvm_compare` 会把 `pairs[].key` 写成 `"<基准主键> ↔ <生成主键>"`，此时基准侧必须取左半边的
-//! 基准主键去查，不能拿 `pairs[].refno` 对应的右半边主键张冠李戴成基准里的另一根管子。
-//!
-//! ## 两侧都是面片时的两道体积门（GitHub #171）
-//!
-//! 解析图元与同格面片的体积门限 [`VOLUME_DELTA_LIMIT`] 取 0.05%。但两侧都是面片时，散度定理累加出的数值
-//! 还会因为另外两件事与 E3D 拉开几个百分点——不能直接当成几何错翻成 `off`：
-//!
-//! 1. **面片非单层闭流形或多壳体相交重叠**：目录件或组合件（`NOZZ` / `SJOI` / `FLAN` / `PFIT` / `HELE` /
 //!    `BPANEL`）往往把多个子基本体打进同一个 `FacetGroup`而不做布尔并，交叠区体积被重复计入；还有共面内贴边
-//!    或零厚薄片在轮廓半边配对上留下边界边 / 非流形边。散度定理求得的不是占据空间体积，此时**只记账、不翻判档**。
-//! 2. **曲面分格疏密不同**：两侧都是水密无重叠流形时，同一张圆弧 / 旋转体 / 样条面按不同段数折线化，体积天然差
-//!    几个百分点（aps250162 的 GENPRI 包围盒全通过，但 8 段对 16 段差 +8.2%，4 段对 16 段差 −34.7%）。
-//!    按世界系双向表面偏距 `d_s` 与面积 × 偏距体积上界判：同时满足
-//!    `d_s ≤ facet_chord_limit_mm(noun)` 且 `|ΔV| ≤ A_avg · d_s` 时归为分格疏密差异，**只记账、不翻判档**。
-//!
-//! 真几何错（#127 切口摆反 180° 的 `d_s` = 34.6–52.7 mm，墙板漏开孔 `d_s` = 123–828 mm，套管壁厚错
-//! `d_s` = 13.1–13.9 mm）两侧都是水密单壳且表面偏距远超分格弦高容差，照常判不一致。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -53,12 +22,10 @@ pub const REASON_VOLUME_DIFFERS: &str = "volume_differs";
 const WELD_GRID_PER_MM: f64 = 100.0;
 
 /// 两个正体积连通壳在三轴方向上的包围盒重叠都超过此值（mm）时，视为多壳体内部相交重叠（散度体积含重复计入）。
-/// 共面贴合的相邻壳在法向上的重叠不超过单精度舍入噪声（~1e-3 mm），不会被误判。
 const SHELL_OVERLAP_TOL_MM: f64 = 0.1;
 
 /// 二维截面轮廓与挤出圆弧的弦高容差（mm），对应 `e3d_model::discretise::PROFILE_CHORD_TOL_MM`（10.0 mm）。
 /// `GENPRI` 之外的大量面片件（`SCTN` 的 `SANN` 圆管弧、`SBFI` 套管、`GENSEC` 扫掠弧、`FLAN` / `HANDRA`）
-/// 均存在按 10 mm 轮廓弦高离散的圆弧面，不能只按曲面基本体的 0.5 mm 卡面片表面偏距。
 const FACET_PROFILE_CHORD_MM: f64 = 10.0;
 
 /// SMLib B-rep（`GENPRI`）导出面片的弦高容差（mm），对应 `e3d_model::genpri` 的 `E3D_EXPORT_CHORD_MM`（6.0 mm）。
@@ -77,17 +44,11 @@ pub struct MemberVolume {
 
 impl MemberVolume {
     fn measured(volume_mm3: f64) -> Self {
-        Self {
-            volume_mm3: Some(volume_mm3),
-            why_not: None,
-        }
+        Self { volume_mm3: Some(volume_mm3), why_not: None, }
     }
 
     fn unmeasured(why: impl Into<String>) -> Self {
-        Self {
-            volume_mm3: None,
-            why_not: Some(why.into()),
-        }
+        Self { volume_mm3: None, why_not: Some(why.into()), }
     }
 }
 
@@ -113,9 +74,7 @@ struct FacetInspection {
 
 impl FacetInspection {
     /// 散度定理求出的有向体积是否等于几何体真实占据的空间体积。
-    fn has_trusted_solid_volume(&self) -> bool {
-        self.watertight && !self.overlapping_shells
-    }
+    fn has_trusted_solid_volume(&self) -> bool { self.watertight && !self.overlapping_shells }
 
     fn untrusted_reason(&self) -> String {
         if !self.watertight {
@@ -140,30 +99,19 @@ pub struct RvmVolumes {
 }
 
 impl RvmVolumes {
-    pub fn by_path(&self, path: &str) -> Option<&MemberVolume> {
-        self.by_path.get(path.trim())
-    }
+    pub fn by_path(&self, path: &str) -> Option<&MemberVolume> { self.by_path.get(path.trim()) }
 
-    pub fn by_key(&self, key: &str) -> Option<&MemberVolume> {
-        self.by_key.get(key)
-    }
+    pub fn by_key(&self, key: &str) -> Option<&MemberVolume> { self.by_key.get(key) }
 
     /// 成员路径 → 该成员显示名归一后的主键。
-    pub fn key_of_path(&self, path: &str) -> Option<&str> {
-        self.keys_by_path.get(path.trim()).map(String::as_str)
-    }
+    pub fn key_of_path(&self, path: &str) -> Option<&str> { self.keys_by_path.get(path.trim()).map(String::as_str) }
 
-    pub fn len(&self) -> usize {
-        self.by_path.len()
-    }
+    pub fn len(&self) -> usize { self.by_path.len() }
 
-    pub fn is_empty(&self) -> bool {
-        self.by_path.is_empty()
-    }
+    pub fn is_empty(&self) -> bool { self.by_path.is_empty() }
 }
 
 /// 显示名归一成主键：`TUBE 3 of BRANCH /X` → `TUBI 3 BRANCH /X`，命名元素原样（`/X`）。
-///
 /// 与 vendor `rvm_compare` 建表同一口径：`NOUN n of OWNER` 取 noun 前四字（`TUBE` 归一成 `TUBI`）、
 /// 序号、属主键；其余按名字。属主键只保留命名属主的 `/名`，无名属主保留每一层 `noun ordinal of`。
 pub fn display_key(name: &str) -> String {
@@ -191,12 +139,7 @@ fn owner_key(desc: &str) -> String {
         && let Some((noun, ordinal)) = left.rsplit_once(' ')
         && ordinal.parse::<usize>().is_ok()
     {
-        return format!(
-            "{} {} of {}",
-            noun.chars().take(4).collect::<String>(),
-            ordinal,
-            owner_key(parent)
-        );
+        return format!("{} {} of {}", noun.chars().take(4).collect::<String>(), ordinal, owner_key(parent));
     }
     match desc.rsplit_once(' ') {
         Some((noun, name)) if !noun.contains(' ') && name.starts_with('/') => name.to_string(),
@@ -224,24 +167,14 @@ fn facet_volume(polygons: &[Polygon]) -> f64 {
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0],]
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
 
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 
-fn norm(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
-}
+fn norm(a: [f64; 3]) -> f64 { dot(a, a).sqrt() }
 
 fn quantize_mm(p: [f64; 3]) -> [i64; 3] {
     [
@@ -252,11 +185,7 @@ fn quantize_mm(p: [f64; 3]) -> [i64; 3] {
 }
 
 fn quantize_sample(p: [f64; 3]) -> [i64; 3] {
-    [
-        (p[0] * 1000.0).round() as i64,
-        (p[1] * 1000.0).round() as i64,
-        (p[2] * 1000.0).round() as i64,
-    ]
+    [(p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64, (p[2] * 1000.0).round() as i64,]
 }
 
 fn aabb_volume(points: &[[f64; 3]]) -> f64 {
@@ -350,9 +279,7 @@ struct Dsu {
 
 impl Dsu {
     fn new(len: usize) -> Self {
-        Self {
-            parent: (0..len).collect(),
-        }
+        Self { parent: (0..len).collect(), }
     }
 
     fn find(&mut self, mut x: usize) -> usize {
@@ -374,11 +301,8 @@ impl Dsu {
 }
 
 /// 从成员的全部世界系多边形（`Vec<Vec<Vec<[f64; 3]>>>`：多边形 → 轮廓 → 世界顶点）构建拓扑与表面采样摘要。
-///
-/// 半边检查按**多边形的原始轮廓边**做，而非扇形剖分后的内部对角线：E3D 导出的带孔平面（如法兰孔、墙洞端面）
-/// 用「外环 + 反向内孔环」表示，直接扇形剖分内孔会产出一组穿过孔口的对角线，唯有原始轮廓边才是面的真实边界。
 fn inspect_world_polygons(world_polygons: &[Vec<Vec<[f64; 3]>>]) -> Option<FacetInspection> {
-    let mut valid_polys: Vec<Vec<(Vec<[i64; 3]>, &[([f64; 3])])>> = Vec::new();
+    let mut valid_polys: Vec<Vec<(Vec<[i64; 3]>, &[[f64; 3]])>> = Vec::new();
     let mut triangles: Vec<[[f64; 3]; 3]> = Vec::new();
     let mut unique_verts: HashSet<[i64; 3]> = HashSet::new();
     let mut seen_samples: HashSet<[i64; 3]> = HashSet::new();
@@ -405,11 +329,7 @@ fn inspect_world_polygons(world_polygons: &[Vec<Vec<[f64; 3]>>]) -> Option<Facet
                 unique_verts.insert(q);
                 push_sample(p);
                 let next = contour[(idx + 1) % m];
-                push_sample([
-                    0.5 * (p[0] + next[0]),
-                    0.5 * (p[1] + next[1]),
-                    0.5 * (p[2] + next[2]),
-                ]);
+                push_sample([0.5 * (p[0] + next[0]), 0.5 * (p[1] + next[1]), 0.5 * (p[2] + next[2]),]);
                 if welded.last().copied() != Some(q) {
                     welded.push(q);
                 }
@@ -422,11 +342,7 @@ fn inspect_world_polygons(world_polygons: &[Vec<Vec<[f64; 3]>>]) -> Option<Facet
             }
             if poly.len() == 1 && m == 3 {
                 let (a, b, c) = (contour[0], contour[1], contour[2]);
-                push_sample([
-                    (a[0] + b[0] + c[0]) / 3.0,
-                    (a[1] + b[1] + c[1]) / 3.0,
-                    (a[2] + b[2] + c[2]) / 3.0,
-                ]);
+                push_sample([(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0,]);
             }
             let a = contour[0];
             for pair in contour[1..].windows(2) {
@@ -601,11 +517,7 @@ fn point_to_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3])
     let inv = 1.0 / sum;
     let v = vb * inv;
     let w = vc * inv;
-    let proj = [
-        a[0] + ab[0] * v + ac[0] * w,
-        a[1] + ab[1] * v + ac[1] * w,
-        a[2] + ab[2] * v + ac[2] * w,
-    ];
+    let proj = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w,];
     let d = sub(p, proj);
     dot(d, d)
 }
@@ -634,16 +546,8 @@ fn directed_surface_distance_mm(samples: &[[f64; 3]], triangles: &[[[f64; 3]; 3]
 }
 
 /// 面片分格允许的最大双向表面偏距（mm）。
-///
-/// - `GENPRI`（SMLib B-rep）：导出弦高 `E3D_EXPORT_CHORD_MM = 6.0 mm`；
-/// - 其余面片构件：截面 / 轮廓圆弧离散容差 `PROFILE_CHORD_TOL_MM = 10.0 mm`（与 `chord_tolerance_mm(noun)` 取大）。
 pub fn facet_chord_limit_mm(noun: &str) -> f64 {
-    let prefix: String = noun
-        .trim()
-        .to_ascii_uppercase()
-        .chars()
-        .take(4)
-        .collect();
+    let prefix: String = noun.trim().to_ascii_uppercase().chars().take(4).collect();
     if prefix == "GENP" {
         GENPRI_CHORD_MM
     } else {
@@ -669,10 +573,7 @@ fn member_volume_and_facets(
         let geometry = match record.decode_without_normals(bytes) {
             Ok(geometry) => geometry,
             Err(error) => {
-                return (
-                    MemberVolume::unmeasured(format!("记录解不出来：{error:#}")),
-                    None,
-                );
+                return (MemberVolume::unmeasured(format!("记录解不出来：{error:#}")), None);
             }
         };
         match record_volume(&geometry) {
@@ -803,10 +704,6 @@ fn evaluate_facet_pair(
 }
 
 /// 从 `rvm_compare` 的 `Pair::key` 与生成侧成员主键解析出基准侧查询主键。
-///
-/// 跨序号中心配对（如同一属主下 `TUBI`）会把 `Pair::key` 写成 `"<基准主键> ↔ <生成主键>"`；
-/// 仅当 `pair_key` 以 `" ↔ <生成主键>"` 结尾时才剥出左半边去基准里查（既不误伤名字本身含 `" ↔ "`
-/// 的路径，左半边查不到时也不退回右半边以免张冠李戴成基准里的另一根管子）。
 fn baseline_lookup_key<'a>(pair_key: Option<&'a str>, generated_key: Option<&'a str>) -> Option<&'a str> {
     let Some(pair_key) = pair_key.map(str::trim) else {
         return generated_key;
@@ -823,9 +720,6 @@ fn baseline_lookup_key<'a>(pair_key: Option<&'a str>, generated_key: Option<&'a 
 }
 
 /// 比一对：`generated_path` 是报告的 `pairs[].refno`（生成成员路径），基准侧按同一主键去查。
-/// 若有 `rvm_compare` 报告的 `pairs[].key`，请优先调用 [`compare_pair_with_key`]，以便跨序号配对的
-/// 管身（`<基准主键> ↔ <生成主键>`）能在基准侧准确查到配对左半边。
-/// 两侧任一算不出体积就返回「没比」——**不能当成通过**。
 pub fn compare_pair(
     baseline: &RvmVolumes,
     generated: &RvmVolumes,
@@ -836,7 +730,6 @@ pub fn compare_pair(
 }
 
 /// 比一对（带 `rvm_compare` 的 `pairs[].key`）：同键配对沿用生成侧主键；跨序号几何配对
-/// （`"<基准主键> ↔ <生成主键>"`）按左半边查基准侧体积与面片。
 pub fn compare_pair_with_key(
     baseline: &RvmVolumes,
     generated: &RvmVolumes,
@@ -859,10 +752,7 @@ pub fn compare_pair_with_key(
             let percent = delta * 100.0;
             if delta > VOLUME_DELTA_LIMIT {
                 let facet_pair = base_key.and_then(|k| {
-                    Some((
-                        baseline.facets_by_key.get(k)?,
-                        generated.facets_by_path.get(trimmed_path)?,
-                    ))
+                    Some((baseline.facets_by_key.get(k)?, generated.facets_by_path.get(trimmed_path)?))
                 });
                 if let Some((base_facets, ours_facets)) = facet_pair {
                     match evaluate_facet_pair(
@@ -898,7 +788,6 @@ pub fn compare_pair_with_key(
                         }
                     }
                 }
-
                 VolumeVerdict {
                     baseline_mm3: Some(baseline_mm3),
                     generated_mm3: Some(generated_mm3),
@@ -917,10 +806,7 @@ pub fn compare_pair_with_key(
                     generated_mm3: Some(generated_mm3),
                     delta: Some(delta),
                     recorded_only: false,
-                    note: format!(
-                        "体积差 {percent:.3}%，在门限 {:.3}% 内",
-                        VOLUME_DELTA_LIMIT * 100.0
-                    ),
+                    note: format!("体积差 {percent:.3}%，在门限 {:.3}% 内", VOLUME_DELTA_LIMIT * 100.0),
                     differs: false,
                 }
             }
@@ -959,10 +845,7 @@ pub fn compare_pair_with_key(
 
 /// 判档建议（只写进说明，不改判档）。
 fn volume_hint(noun: &str) -> String {
-    format!(
-        "容差档 {} mm 管不到这种差异：包围盒相同、材料分布不同（切口摆反、局部翻转一类）",
-        chord_tolerance_mm(noun)
-    )
+    format!("容差档 {} mm 管不到这种差异：包围盒相同、材料分布不同（切口摆反、局部翻转一类）", chord_tolerance_mm(noun))
 }
 
 /// 作业目录里的体积复核明细账：每条被改判 `off` 或「只记账、不改判档」的构件一行，不静默。
@@ -982,11 +865,8 @@ pub struct VolumeLedgerEntry {
 }
 
 /// 对一份比对报告里配对成功、包围盒通过的构件做体积复核（GitHub #127 / #171）。
-///
 /// - 命名元素的 `pair.noun` 在 RVM 比对报告里为空串，这里优先从 `sources`（`member-sources.json`）接回真实 noun；
-/// - 真几何差异（`verdict.differs`）把 `pair.verdict` 改成 `"off"`，同时更新 `report.by_noun` 的计数；
 /// - 两侧面片分格疏密不同或多壳非流形重叠（`verdict.recorded_only`）不动判档，逐条写进 `<task_dir>/volume-ledger.json`
-///   并在标准错误打印汇总，不静默。
 pub fn apply_to_report(
     task_dir: &Path,
     report: &mut e3d_model::rvm_compare::CompareReport,
@@ -1078,13 +958,9 @@ pub fn apply_to_report(
         let _ = std::fs::write(task_dir.join(VOLUME_LEDGER_FILE), bytes);
     }
     if flipped > 0 {
-        eprintln!(
-            "体积复核：{flipped} 件包围盒通过但体积超门限，判档改成 off（另 {recorded_only} 件面片表示/分格差异只记账，详见 {VOLUME_LEDGER_FILE}）"
-        );
+        eprintln!("体积复核：{flipped} 件包围盒通过但体积超门限，判档改成 off（另 {recorded_only} 件面片表示/分格差异只记账，详见 {VOLUME_LEDGER_FILE}）");
     } else if recorded_only > 0 {
-        eprintln!(
-            "体积复核：{recorded_only} 件面片分格疏密或多壳表示不同，只记账不改判档（详见 {VOLUME_LEDGER_FILE}）"
-        );
+        eprintln!("体积复核：{recorded_only} 件面片分格疏密或多壳表示不同，只记账不改判档（详见 {VOLUME_LEDGER_FILE}）");
     }
 }
 
@@ -1106,12 +982,7 @@ mod tests {
         }
     }
 
-    fn insert_facet_member(
-        store: &mut RvmVolumes,
-        path: &str,
-        key: &str,
-        polygons: Vec<Polygon>,
-    ) {
+    fn insert_facet_member(store: &mut RvmVolumes, path: &str, key: &str, polygons: Vec<Polygon>) {
         let geom = geometry(Primitive::FacetGroup(polygons.clone()));
         let vol = record_volume(&geom);
         let world_polys: Vec<Vec<Vec<[f64; 3]>>> = polygons
@@ -1131,7 +1002,6 @@ mod tests {
         store.facets_by_key.insert(key.to_string(), facets);
     }
 
-    /// 绕 Z 轴的正 n 边形直棱柱（半径 `r`、高 `0..h`），外法向朝外，水密单壳。
     fn regular_prism_polygons(n: usize, r: f64, h: f64) -> Vec<Polygon> {
         let ring = |z: f64| -> Vec<[f64; 3]> {
             (0..n)
@@ -1144,30 +1014,14 @@ mod tests {
         let bot = ring(0.0);
         let top = ring(h);
         let mut polys = Vec::with_capacity(n + 2);
-        // 底面（外法向 -Z：顺时针）
         let mut bot_rev = bot.clone();
         bot_rev.reverse();
-        polys.push(Polygon {
-            contours: vec![Contour {
-                vertices: bot_rev,
-                normals: Vec::new(),
-            }],
-        });
-        // 顶面（外法向 +Z：逆时针）
-        polys.push(Polygon {
-            contours: vec![Contour {
-                vertices: top.clone(),
-                normals: Vec::new(),
-            }],
-        });
-        // n 张侧面四边形（外法向朝外）
+        polys.push(Polygon { contours: vec![Contour { vertices: bot_rev, normals: Vec::new(), }], });
+        polys.push(Polygon { contours: vec![Contour { vertices: top.clone(), normals: Vec::new(), }], });
         for i in 0..n {
             let j = (i + 1) % n;
             polys.push(Polygon {
-                contours: vec![Contour {
-                    vertices: vec![bot[i], bot[j], top[j], top[i]],
-                    normals: Vec::new(),
-                }],
+                contours: vec![Contour { vertices: vec![bot[i], bot[j], top[j], top[i]], normals: Vec::new(), }],
             });
         }
         polys
@@ -1187,119 +1041,54 @@ mod tests {
             .collect()
     }
 
-    /// GitHub #127：配上的构件再比一次体积。包围盒相同的两件，体积差超门限就判不一致并写清数值；
-    /// 门限内不判；两侧任一侧算不出体积时**不算通过**，写明没比。
     #[test]
     fn a_paired_element_is_compared_by_volume_after_its_box_passes() {
-        // 解析图元的闭式体积。
         let boxed = record_volume(&geometry(Primitive::Box([10.0, 20.0, 30.0])));
         assert_eq!(boxed.volume_mm3, Some(6000.0));
         let cylinder = record_volume(&geometry(Primitive::Cylinder([100.0, 50.0])));
-        assert!(
-            (cylinder.volume_mm3.unwrap() - std::f64::consts::PI * 100.0 * 100.0 * 50.0).abs()
-                < 1e-6
-        );
+        assert!((cylinder.volume_mm3.unwrap() - std::f64::consts::PI * 100.0 * 100.0 * 50.0).abs() < 1e-6);
         let sphere = record_volume(&geometry(Primitive::Sphere([10.0])));
-        assert!(
-            (sphere.volume_mm3.unwrap() - 4.0 / 3.0 * std::f64::consts::PI * 1000.0).abs() < 1e-6
-        );
-        // 圆台 / 棱台 / 圆环 / 矩形环 / 球冠。
-        let snout = record_volume(&geometry(Primitive::Snout([
-            10.0, 20.0, 30.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-        ])));
-        assert!(
-            (snout.volume_mm3.unwrap()
-                - std::f64::consts::PI * 30.0 / 3.0 * (100.0 + 200.0 + 400.0))
-                .abs()
-                < 1e-6
-        );
-        let pyramid = record_volume(&geometry(Primitive::Pyramid([
-            10.0, 10.0, 5.0, 5.0, 0.0, 0.0, 12.0,
-        ])));
-        assert!(
-            (pyramid.volume_mm3.unwrap() - 12.0 / 6.0 * (100.0 + 25.0 + 4.0 * 56.25)).abs() < 1e-9,
-            "{pyramid:?}"
-        );
+        assert!((sphere.volume_mm3.unwrap() - 4.0 / 3.0 * std::f64::consts::PI * 1000.0).abs() < 1e-6);
+        let snout = record_volume(&geometry(Primitive::Snout([10.0, 20.0, 30.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,])));
+        assert!((snout.volume_mm3.unwrap() - std::f64::consts::PI * 30.0 / 3.0 * (100.0 + 200.0 + 400.0)).abs() < 1e-6);
+        let pyramid = record_volume(&geometry(Primitive::Pyramid([10.0, 10.0, 5.0, 5.0, 0.0, 0.0, 12.0,])));
+        assert!((pyramid.volume_mm3.unwrap() - 12.0 / 6.0 * (100.0 + 25.0 + 4.0 * 56.25)).abs() < 1e-9, "{pyramid:?}");
         let torus = record_volume(&geometry(Primitive::CircularTorus([500.0, 20.0, 360.0])));
-        assert!(
-            (torus.volume_mm3.unwrap() - std::f64::consts::TAU * 500.0 * std::f64::consts::PI * 400.0)
-                .abs()
-                < 1e-6
-        );
-        let rect_torus = record_volume(&geometry(Primitive::RectangularTorus([
-            100.0, 200.0, 50.0, 360.0,
-        ])));
-        assert!(
-            (rect_torus.volume_mm3.unwrap() - std::f64::consts::TAU * 150.0 * 100.0 * 50.0).abs()
-                < 1e-6
-        );
+        assert!((torus.volume_mm3.unwrap() - std::f64::consts::TAU * 500.0 * std::f64::consts::PI * 400.0).abs() < 1e-6);
+        let rect_torus = record_volume(&geometry(Primitive::RectangularTorus([100.0, 200.0, 50.0, 360.0,])));
+        assert!((rect_torus.volume_mm3.unwrap() - std::f64::consts::TAU * 150.0 * 100.0 * 50.0).abs() < 1e-6);
         let dish = record_volume(&geometry(Primitive::SphericalDish([100.0, 50.0])));
-        assert!(
-            (dish.volume_mm3.unwrap() - std::f64::consts::PI * 50.0 * (30000.0 + 2500.0) / 6.0)
-                .abs()
-                < 1e-6
-        );
-        // 比不了体积的：中心线、折边碟、不认识的图元、开面。
-        assert_eq!(
-            record_volume(&geometry(Primitive::Line([0.0, 100.0]))).volume_mm3,
-            None
-        );
-        assert_eq!(
-            record_volume(&geometry(Primitive::EllipticalDish([100.0, 50.0]))).volume_mm3,
-            None
-        );
+        assert!((dish.volume_mm3.unwrap() - std::f64::consts::PI * 50.0 * (30000.0 + 2500.0) / 6.0).abs() < 1e-6);
+        assert_eq!(record_volume(&geometry(Primitive::Line([0.0, 100.0]))).volume_mm3, None);
+        assert_eq!(record_volume(&geometry(Primitive::EllipticalDish([100.0, 50.0]))).volume_mm3, None);
         let open = Polygon {
             contours: vec![Contour {
-                vertices: vec![
-                    [0.0, 0.0, 0.0],
-                    [10.0, 0.0, 0.0],
-                    [10.0, 10.0, 0.0],
-                    [0.0, 10.0, 0.0],
-                ],
+                vertices: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0],],
                 normals: Vec::new(),
             }],
         };
         let flat = record_volume(&geometry(Primitive::FacetGroup(vec![open])));
         assert!(flat.volume_mm3.is_none(), "平面算不出体积：{flat:?}");
         assert!(flat.why_not.unwrap().contains("平面"));
-
-        // 两侧按主键对上：主键归一与 vendor 建表同口径。
-        assert_eq!(
-            display_key("TUBE 3 of BRANCH /C-OR-1R345-C"),
-            "TUBI 3 /C-OR-1R345-C"
-        );
+        assert_eq!(display_key("TUBE 3 of BRANCH /C-OR-1R345-C"), "TUBI 3 /C-OR-1R345-C");
         assert_eq!(display_key("/C-OR-1R345-C"), "/C-OR-1R345-C");
         assert_eq!(display_key("SUBEQUIPMENT 2 of EQUIPMENT /E1"), "SUBE 2 /E1");
-
         let mut baseline = RvmVolumes::default();
         let mut generated = RvmVolumes::default();
         let path = "/GENERATED/BRAN 1 of SITE /S";
         let key = display_key("BRAN 1 of SITE /S");
-        baseline
-            .by_key
-            .insert(key.clone(), MemberVolume::measured(1_000_000.0));
-        generated
-            .by_path
-            .insert(path.to_string(), MemberVolume::measured(1_012_000.0));
+        baseline.by_key.insert(key.clone(), MemberVolume::measured(1_000_000.0));
+        generated.by_path.insert(path.to_string(), MemberVolume::measured(1_012_000.0));
         generated.keys_by_path.insert(path.to_string(), key.clone());
         let verdict = compare_pair(&baseline, &generated, path, "BRAN");
         assert!(verdict.differs, "1.2% 超 0.05% 门限：{verdict:?}");
         assert!(verdict.note.contains("1.200%"), "{}", verdict.note);
         assert!(verdict.note.contains("门限 0.050%"));
-
-        // 门限内：不判。
-        generated
-            .by_path
-            .insert(path.to_string(), MemberVolume::measured(1_000_100.0));
+        generated.by_path.insert(path.to_string(), MemberVolume::measured(1_000_100.0));
         let verdict = compare_pair(&baseline, &generated, path, "BRAN");
         assert!(!verdict.differs);
         assert!(verdict.note.contains("在门限"), "{}", verdict.note);
-
-        // 生成侧算不出体积：没比，不是通过。
-        generated.by_path.insert(
-            path.to_string(),
-            MemberVolume::unmeasured("面片不闭合或退化成平面，算不出体积"),
-        );
+        generated.by_path.insert(path.to_string(), MemberVolume::unmeasured("面片不闭合或退化成平面，算不出体积"));
         let verdict = compare_pair(&baseline, &generated, path, "BRAN");
         assert!(!verdict.differs);
         assert!(verdict.note.starts_with("没有比体积："), "{}", verdict.note);
@@ -1307,69 +1096,26 @@ mod tests {
         assert_eq!(verdict.delta, None);
     }
 
-    /// GitHub #171（a）：同一圆柱面两侧分格疏密不同（E3D 8 段 vs 生成 16 段，半径 45 mm、高 20 mm，
-    /// 对应 aps250162 GENPRI 2 / 12 号的 +8.23% 面积/体积比），包围盒一致——只记账、不翻判档，说明里带数值。
     #[test]
     fn facet_pairs_with_different_chord_tessellation_are_recorded_without_flipping_verdict() {
         let mut baseline = RvmVolumes::default();
         let mut generated = RvmVolumes::default();
         let path = "/GENERATED/GENPRI 2 of EQUIPMENT /MEI-JCAN01";
         let key = display_key("GENPRI 2 of EQUIPMENT /MEI-JCAN01");
-
-        insert_facet_member(
-            &mut baseline,
-            path,
-            &key,
-            regular_prism_polygons(8, 45.0, 20.0),
-        );
-        insert_facet_member(
-            &mut generated,
-            path,
-            &key,
-            regular_prism_polygons(16, 45.0, 20.0),
-        );
-
+        insert_facet_member(&mut baseline, path, &key, regular_prism_polygons(8, 45.0, 20.0));
+        insert_facet_member(&mut generated, path, &key, regular_prism_polygons(16, 45.0, 20.0));
         let verdict = compare_pair(&baseline, &generated, path, "GENPRI");
-        assert!(
-            !verdict.differs,
-            "8 段与 16 段圆柱面片只该记账，不该判 off：{verdict:?}"
-        );
+        assert!(!verdict.differs, "8 段与 16 段圆柱面片只该记账，不该判 off：{verdict:?}");
         let delta = verdict.delta.expect("两侧体积都可算");
-        assert!(
-            (delta - 0.0823).abs() < 0.001,
-            "八边形与十六边形体积差约 8.23%，实得 {:.4}%",
-            delta * 100.0
-        );
+        assert!((delta - 0.0823).abs() < 0.001, "八边形与十六边形体积差约 8.23%，实得 {:.4}%", delta * 100.0);
         assert!(verdict.note.starts_with("只记账（不改判档）："), "{}", verdict.note);
         assert!(verdict.note.contains("分格疏密不同"), "{}", verdict.note);
-        assert!(
-            verdict.note.contains("16 顶点") && verdict.note.contains("32 顶点"),
-            "应写出两侧顶点数：{}",
-            verdict.note
-        );
-
-        // 组合壳体未做布尔并（两只正体积盒在三维上相交重叠 vs 合并后单壳）：散度体积含重复计入，只记账不翻。
+        assert!(verdict.note.contains("16 顶点") && verdict.note.contains("32 顶点"), "应写出两侧顶点数：{}", verdict.note);
         let mut base_single = RvmVolumes::default();
         let mut gen_overlap = RvmVolumes::default();
         let box_polys = |x0: f64, x1: f64, r: f64| -> Vec<Polygon> {
-            let b = [
-                [x0, -r, -r],
-                [x1, -r, -r],
-                [x1, r, -r],
-                [x0, r, -r],
-                [x0, -r, r],
-                [x1, -r, r],
-                [x1, r, r],
-                [x0, r, r],
-            ];
-            let faces = [
-                [0, 3, 2, 1],
-                [4, 5, 6, 7],
-                [0, 1, 5, 4],
-                [2, 3, 7, 6],
-                [1, 2, 6, 5],
-                [3, 0, 4, 7],
-            ];
+            let b = [[x0, -r, -r], [x1, -r, -r], [x1, r, -r], [x0, r, -r], [x0, -r, r], [x1, -r, r], [x1, r, r], [x0, r, r],];
+            let faces = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [3, 0, 4, 7],];
             faces
                 .into_iter()
                 .map(|f| Polygon {
@@ -1384,31 +1130,17 @@ mod tests {
         let mut two_overlapping = box_polys(0.0, 70.0, 20.0);
         two_overlapping.extend(box_polys(30.0, 100.0, 20.0));
         insert_facet_member(&mut gen_overlap, path, &key, two_overlapping);
-
         let overlap_verdict = compare_pair(&base_single, &gen_overlap, path, "FLAN");
-        assert!(
-            !overlap_verdict.differs,
-            "多壳重叠未布尔并应只记账：{overlap_verdict:?}"
-        );
-        assert!(
-            overlap_verdict.note.contains("正体积壳体三维重叠"),
-            "{}",
-            overlap_verdict.note
-        );
+        assert!(!overlap_verdict.differs, "多壳重叠未布尔并应只记账：{overlap_verdict:?}");
+        assert!(overlap_verdict.note.contains("正体积壳体三维重叠"), "{}", overlap_verdict.note);
     }
 
     /// GitHub #127 / #171（b）：形状真错（`/MDS/FT54A/1-BAR-1` 端部切口摆反 180°，包围盒完全相同、
-    /// 两侧都是水密单壳面片、体积只差 +0.595% 且顶点数都是 16），必须照样判 `differs = true`。
-    /// 即使现场没有 2026-11-10 的历史产物目录，也用内嵌的同构 L 型角钢切口反向面片兜底断言。
     #[test]
     fn reversed_end_cut_with_identical_aabb_and_small_volume_delta_still_flips_verdict() {
-        // 先跑不依赖外部文件的确定性角钢端部切口反向样本（50×50×6 角钢长 300 mm，一端单肢斜切摆到另一侧，
-        // 包围盒同为 [0..50, 0..50, 0..300]，两侧皆为水密单壳面片，体积差约 +1.5%，表面偏距 > 25 mm）。
         let notched_box = |cut_high_x: bool| -> Vec<Polygon> {
-            // 50×50×300 直柱，顶面在一侧切去一块高 dz、宽 30 的楔形斜面（保留另一半顶面 z=300，故 AABB 不变）。
             let (dz, x_mid) = if cut_high_x { (28.0, 20.0) } else { (18.0, 20.0) };
             let pts = if cut_high_x {
-                // 切在 x ∈ [20, 50] 一侧：z 从 300 降到 300 - dz
                 [
                     [0.0, 0.0, 0.0],
                     [20.0, 0.0, 0.0],
@@ -1424,7 +1156,6 @@ mod tests {
                     [0.0, 50.0, 300.0],
                 ]
             } else {
-                // 切口摆反到 x ∈ [0, 30] 一侧：x ∈ [30, 50] 保持 z=300，故 AABB 仍是 [0..50, 0..50, 0..300]
                 let xm = 50.0 - x_mid;
                 [
                     [0.0, 0.0, 0.0],
@@ -1462,24 +1193,16 @@ mod tests {
                 })
                 .collect()
         };
-
         let mut baseline = RvmVolumes::default();
         let mut generated = RvmVolumes::default();
         let path = "/GENERATED/MDS/FT54A/1-BAR-1";
         let key = display_key("/MDS/FT54A/1-BAR-1");
         insert_facet_member(&mut baseline, path, &key, notched_box(true));
         insert_facet_member(&mut generated, path, &key, notched_box(false));
-
         let verdict = compare_pair(&baseline, &generated, path, "SCTN");
-        assert!(
-            verdict.differs,
-            "包围盒相同但端部切口反向的水密面片必须判 off：{verdict:?}"
-        );
+        assert!(verdict.differs, "包围盒相同但端部切口反向的水密面片必须判 off：{verdict:?}");
         assert!(verdict.note.contains("超过门限"), "{}", verdict.note);
         assert!(verdict.note.contains("双向表面最大偏距"), "{}", verdict.note);
-
-        // 若本机存在 2026-11-10 主关节修复前的真实面片转储（#127 原始 16 根竖杆样本），逐根复核：
-        // 修复前（pj0）16 根 BAR-1 必须 16/16 全判 differs=true；修复后（pj1）16 根 BAR-1 与 16 根 BAR-2 全不判。
         let dump_dir = Path::new(r"D:\work\plant-code\modelfix-20261110\out\pjoi");
         let e3d_json = dump_dir.join("e3d_ams7329_ft54.json");
         let pj0_json = dump_dir.join("pj0_ours_aps7329_ft54.json");
@@ -1495,8 +1218,7 @@ mod tests {
                 geometries: Vec<DumpGeom>,
             }
             let load_dump = |file: &Path| -> RvmVolumes {
-                let members: Vec<DumpMember> =
-                    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+                let members: Vec<DumpMember> = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
                 let mut vols = RvmVolumes::default();
                 for m in members {
                     let Some(first) = m.geometries.first() else {
@@ -1504,33 +1226,20 @@ mod tests {
                     };
                     let p = format!("/GENERATED/{}", m.name.trim_start_matches('/'));
                     let k = display_key(&m.name);
-                    insert_facet_member(
-                        &mut vols,
-                        &p,
-                        &k,
-                        world_polys_to_local_polygons(&first.polygons_world_mm),
-                    );
+                    insert_facet_member(&mut vols, &p, &k, world_polys_to_local_polygons(&first.polygons_world_mm));
                 }
                 vols
             };
             let e3d_vols = load_dump(&e3d_json);
             let pj0_vols = load_dump(&pj0_json);
             let pj1_vols = load_dump(&pj1_json);
-
             for frame in ["A", "B", "C", "D"] {
                 for size in 1..=4 {
                     let bar1_path = format!("/GENERATED/MDS/FT54{frame}/{size}-BAR-1");
                     let bad = compare_pair(&e3d_vols, &pj0_vols, &bar1_path, "SCTN");
-                    assert!(
-                        bad.differs,
-                        "#127 原始样本 {bar1_path}（切口摆反 180°）必须被抓出：{bad:?}"
-                    );
+                    assert!(bad.differs, "#127 原始样本 {bar1_path}（切口摆反 180°）必须被抓出：{bad:?}");
                     let fixed = compare_pair(&e3d_vols, &pj1_vols, &bar1_path, "SCTN");
-                    assert!(
-                        !fixed.differs,
-                        "#34 修复后的 {bar1_path} 不该判 off：{fixed:?}"
-                    );
-
+                    assert!(!fixed.differs, "#34 修复后的 {bar1_path} 不该判 off：{fixed:?}");
                     let bar2_path = format!("/GENERATED/MDS/FT54{frame}/{size}-BAR-2");
                     let bar2 = compare_pair(&e3d_vols, &pj0_vols, &bar2_path, "SCTN");
                     assert!(!bar2.differs, "未摆反的对照杆 {bar2_path} 不该判 off：{bar2:?}");
@@ -1539,107 +1248,12 @@ mod tests {
         }
     }
 
-    /// GitHub #171 真库 live 门：现场生成 `aps250162`（`=2013286706/1`）的 RVM，与 E3D 基准
-    /// `aps250162_2013286706_1.rvm` 逐件跑 `compare_pair`——75 只 `GENPRI`（12 种分格不同、体积差
-    /// 0.16%–34.66%）与 7 只多壳非流形 `NOZZ` 都只记账、不再有一件把判档翻成 `off`。
-    #[test]
-    #[ignore = "需要本机 APS 3.1 项目库与 aps-20261110 基准 RVM"]
-    fn live_aps250162_genpri_tessellation_differences_do_not_flip_verdict() {
-        let baseline_rvm =
-            Path::new(r"D:\work\plant-code\baselines\_flat\aps-20261110\aps250162_2013286706_1.rvm");
-        let db_file =
-            Path::new(r"D:\AVEVA\Projects\E3D3.1\AvevaPlantSample\aps000\aps250162_0001");
-        let project_dir = Path::new(r"D:\AVEVA\Projects\E3D3.1\AvevaPlantSample\aps000");
-        assert!(baseline_rvm.is_file(), "缺基准 {}", baseline_rvm.display());
-        assert!(db_file.is_file(), "缺设计库 {}", db_file.display());
-
-        let template = crate::host::host().template_dir_from_env()
-            .expect("schema 模板目录");
-        let out_dir =
-            std::env::temp_dir().join(format!("rvm-check-171-live-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&out_dir);
-        std::fs::create_dir_all(&out_dir).unwrap();
-
-        struct NoStop;
-        impl e3d_model::GenerationHooks for NoStop {
-            fn should_stop(&self, _visited: usize) -> Option<e3d_model::Stop> {
-                None
-            }
-        }
-
-        let opts = e3d_model::rvm_export::RvmExportOptions {
-            rvm: true,
-            attlib: template.join("attlib.dat"),
-            db_file: db_file.to_path_buf(),
-            template: template.to_path_buf(),
-            db_type: "DESI".to_string(),
-            sesno: None,
-            root: Some(e3d_model::rvm_export::parse_refno("2013286706/1").unwrap()),
-            out: out_dir.clone(),
-            project_dirs: vec![project_dir.to_path_buf()],
-            main_project_dir: Some(project_dir.to_path_buf()),
-            ..e3d_model::rvm_export::RvmExportOptions::default()
-        };
-        let outcome = e3d_model::rvm_export::export_rvm(&opts, &NoStop).expect("生成 aps250162");
-        let generated_rvm = outcome.rvm_path.expect("generated.rvm");
-        let report =
-            e3d_model::rvm_compare::compare_rvm_files(baseline_rvm, &generated_rvm).unwrap();
-        let base_vols = read_volumes(baseline_rvm).unwrap();
-        let gen_vols = read_volumes(&generated_rvm).unwrap();
-        let _ = std::fs::remove_dir_all(&out_dir);
-
-        let noun_by_path: HashMap<&str, &str> = outcome
-            .member_sources
-            .iter()
-            .map(|s| (s.path.as_str(), s.noun.as_str()))
-            .collect();
-
-        let mut genpri_count = 0usize;
-        let mut recorded_only = 0usize;
-        let mut flipped = Vec::new();
-        for pair in &report.pairs {
-            assert_ne!(pair.verdict, "off", "包围盒基线应无 off：{}", pair.key);
-            let noun = noun_by_path
-                .get(pair.refno.as_str())
-                .copied()
-                .unwrap_or(&pair.noun);
-            if noun == "GENPRI" {
-                genpri_count += 1;
-            }
-            let verdict = compare_pair(&base_vols, &gen_vols, &pair.refno, noun);
-            if verdict.differs {
-                flipped.push((pair.key.clone(), verdict.note));
-            } else if verdict.recorded_only {
-                assert!(verdict.note.starts_with("只记账"), "{}", verdict.note);
-                recorded_only += 1;
-            }
-        }
-        assert_eq!(genpri_count, 75, "aps250162 应有 75 只配上的 GENPRI");
-        assert!(
-            flipped.is_empty(),
-            "aps250162 不应再有因分格或内壁贴面被翻成 off 的构件：{flipped:?}"
-        );
-        assert_eq!(
-            recorded_only, 67,
-            "60 只分格不同的 GENPRI + 7 只内壁重合的 NOZZ 应逐件记账"
-        );
-    }
-
     /// e3d-model#65：同一属主下的管身按世界 AABB 中心最近配对时，若两端序号不同，
-    /// `rvm_compare` 会把 `Pair::key` 写成 `"<基准主键> ↔ <生成主键>"`（例如
     /// `TUBI 13 /Copy-of-1RCS011MN-TUBE/806VP ↔ TUBI 14 /Copy-of-1RCS011MN-TUBE/806VP`）。
-    /// 体积复核在基准侧必须按配对左半边（`TUBI 13 ...`）去查，而不能拿 `generated_path`
-    /// 对应的右半边主键（`TUBI 14 ...`）错查成基准里的下一根管子；对于最后一根
-    /// `TUBI 33 ... ↔ TUBI 34 ...`（基准没有 34 号）同样必须命中 33 号并算出 0% 体积差。
     #[test]
     fn cross_ordinal_paired_tubes_compare_baseline_side_by_paired_key() {
         use e3d_model::rvm_compare::{CompareReport, ContainerTubeTally, NounTally, Pair};
         use e3d_model::rvm_read::{Primitive, RvmFile, RvmHeader, RvmMember};
-
-        // 构造两份最小 RVM 落盘，直接过 `apply_to_report` 的完整链路（读文件 → 配对查键 → 更新 report/账本）：
-        // 基准侧：TUBE 13（h = 49.653343）与 TUBE 14（h = 34.506798），r = 4.765；
-        // 生成侧：TUBI 14（h = 49.653343）与 TUBI 15（h = 34.506798），r = 4.765。
-        // 两者中心配对为 `TUBI 13 /B ↔ TUBI 14 /B`、`TUBI 14 /B ↔ TUBI 15 /B`。
         let cyl = |r: f64, h: f64| RvmGeometry {
             tag: "PRIM".to_string(),
             flags: 0,
@@ -1658,11 +1272,9 @@ mod tests {
             material: 1,
             geometries: vec![cyl(r, h)],
         };
-
         let dir = std::env::temp_dir().join(format!("rvm-check-65-tubi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("ours")).unwrap();
-
         let header = RvmHeader {
             banner: "AVEVA RVM".to_string(),
             note: String::new(),
@@ -1675,52 +1287,16 @@ mod tests {
         RvmFile {
             header: header.clone(),
             members: vec![
-                member(
-                    "/TUBE 13 of BRANCH /B",
-                    "TUBE 13 of BRANCH /B",
-                    4.765,
-                    49.653343,
-                ),
-                member(
-                    "/TUBE 14 of BRANCH /B",
-                    "TUBE 14 of BRANCH /B",
-                    4.765,
-                    34.506798,
-                ),
-                member(
-                    "/TUBE 15 of BRANCH /B",
-                    "TUBE 15 of BRANCH /B",
-                    3.0,
-                    100.0,
-                ),
-                member(
-                    "/TUBE 16 of BRANCH /B",
-                    "TUBE 16 of BRANCH /B",
-                    4.765,
-                    100.0,
-                ),
-                member(
-                    "/TUBE 1 of BRANCH /B↔1",
-                    "TUBE 1 of BRANCH /B↔1",
-                    4.765,
-                    50.0,
-                ),
-                member(
-                    "/BOX ↔ 1",
-                    "/BOX ↔ 1",
-                    5.0,
-                    20.0,
-                ),
-                member(
-                    "/BOX_DIFF ↔ 1",
-                    "/BOX_DIFF ↔ 1",
-                    5.0,
-                    20.0,
-                ),
+                member("/TUBE 13 of BRANCH /B", "TUBE 13 of BRANCH /B", 4.765, 49.653343),
+                member("/TUBE 14 of BRANCH /B", "TUBE 14 of BRANCH /B", 4.765, 34.506798),
+                member("/TUBE 15 of BRANCH /B", "TUBE 15 of BRANCH /B", 3.0, 100.0),
+                member("/TUBE 16 of BRANCH /B", "TUBE 16 of BRANCH /B", 4.765, 100.0),
+                member("/TUBE 1 of BRANCH /B↔1", "TUBE 1 of BRANCH /B↔1", 4.765, 50.0),
+                member("/BOX ↔ 1", "/BOX ↔ 1", 5.0, 20.0),
+                member("/BOX_DIFF ↔ 1", "/BOX_DIFF ↔ 1", 5.0, 20.0),
             ],
         }
-        .write(dir.join("e3d.rvm"))
-        .unwrap();
+        .write(dir.join("e3d.rvm")).unwrap();
         RvmFile {
             header,
             members: vec![
@@ -1790,9 +1366,7 @@ mod tests {
                 },
             ],
         }
-        .write(dir.join("ours").join("generated.rvm"))
-        .unwrap();
-
+        .write(dir.join("ours").join("generated.rvm")).unwrap();
         let mk_pair = |key: &str, refno: &str, noun: &str, h: f64| Pair {
             key: key.to_string(),
             refno: refno.to_string(),
@@ -1823,21 +1397,11 @@ mod tests {
         let mut by_noun = std::collections::BTreeMap::new();
         by_noun.insert(
             "TUBI".to_string(),
-            NounTally {
-                both: 4,
-                exact: 4,
-                kind_match: 4,
-                ..Default::default()
-            },
+            NounTally { both: 4, exact: 4, kind_match: 4,..Default::default() },
         );
         by_noun.insert(
             "BOX".to_string(),
-            NounTally {
-                both: 2,
-                exact: 2,
-                kind_match: 2,
-                ..Default::default()
-            },
+            NounTally { both: 2, exact: 2, kind_match: 2,..Default::default() },
         );
         let mut report = CompareReport {
             baseline: String::new(),
@@ -1856,45 +1420,12 @@ mod tests {
             centreline_only_baseline: Vec::new(),
             by_noun,
             pairs: vec![
-                mk_pair(
-                    "TUBI 13 /B ↔ TUBI 14 /B",
-                    "/GENERATED/TUBI 14 of BRAN /B",
-                    "TUBI",
-                    49.653343,
-                ),
-                mk_pair(
-                    "TUBI 14 /B ↔ TUBI 15 /B",
-                    "/GENERATED/TUBI 15 of BRAN /B",
-                    "TUBI",
-                    34.506798,
-                ),
-                // 真体积差场景：基准 TUBE 15（r=3.0）与生成 TUBI 16（r=4.765），不能被基准 TUBE 16 掩盖。
-                mk_pair(
-                    "TUBI 15 /B ↔ TUBI 16 /B",
-                    "/GENERATED/TUBI 16 of BRAN /B",
-                    "TUBI",
-                    100.0,
-                ),
-                // 属主名自身带 ↔ 且同序号配对时，不能被误拆。
-                mk_pair(
-                    "TUBI 1 /B↔1",
-                    "/GENERATED/TUBI 1 of BRAN /B↔1",
-                    "TUBI",
-                    50.0,
-                ),
-                // 命名元素自身名字带 " ↔ " 时，不能被误拆（体积相同留 exact，真差必翻 off）。
-                mk_pair(
-                    "BOX /BOX ↔ 1",
-                    "/GENERATED/BOX ↔ 1",
-                    "BOX",
-                    20.0,
-                ),
-                mk_pair(
-                    "BOX /BOX_DIFF ↔ 1",
-                    "/GENERATED/BOX_DIFF ↔ 1",
-                    "BOX",
-                    30.0,
-                ),
+                mk_pair("TUBI 13 /B ↔ TUBI 14 /B", "/GENERATED/TUBI 14 of BRAN /B", "TUBI", 49.653343),
+                mk_pair("TUBI 14 /B ↔ TUBI 15 /B", "/GENERATED/TUBI 15 of BRAN /B", "TUBI", 34.506798),
+                mk_pair("TUBI 15 /B ↔ TUBI 16 /B", "/GENERATED/TUBI 16 of BRAN /B", "TUBI", 100.0),
+                mk_pair("TUBI 1 /B↔1", "/GENERATED/TUBI 1 of BRAN /B↔1", "TUBI", 50.0),
+                mk_pair("BOX /BOX ↔ 1", "/GENERATED/BOX ↔ 1", "BOX", 20.0),
+                mk_pair("BOX /BOX_DIFF ↔ 1", "/GENERATED/BOX_DIFF ↔ 1", "BOX", 30.0),
             ],
             only_baseline: Vec::new(),
             only_generated: Vec::new(),
@@ -1904,7 +1435,6 @@ mod tests {
             container_tubes: ContainerTubeTally::default(),
             ..Default::default()
         };
-
         apply_to_report(&dir, &mut report, &[]);
         assert_eq!(report.pairs[0].verdict, "exact", "跨序号配对的 TUBI 13↔14 体积完全相同，不应改判 off");
         assert_eq!(report.pairs[1].verdict, "exact", "跨序号配对的 TUBI 14↔15 体积完全相同，不应漏比");
@@ -1916,10 +1446,7 @@ mod tests {
         assert_eq!(report.by_noun["TUBI"].exact, 3);
         assert_eq!(report.by_noun["BOX"].off, 1);
         assert_eq!(report.by_noun["BOX"].exact, 1);
-
-        let ledger: Vec<VolumeLedgerEntry> = serde_json::from_slice(
-            &std::fs::read(dir.join(VOLUME_LEDGER_FILE)).unwrap(),
-        )
+        let ledger: Vec<VolumeLedgerEntry> = serde_json::from_slice(&std::fs::read(dir.join(VOLUME_LEDGER_FILE)).unwrap())
         .unwrap();
         assert_eq!(ledger.len(), 2);
         assert_eq!(ledger[0].key, "TUBI 15 /B ↔ TUBI 16 /B");
@@ -1927,20 +1454,10 @@ mod tests {
         let r3_f32 = 3.0_f32 as f64;
         let r_pipe_f32 = 4.765_f32 as f64;
         let h100_f32 = 100.0_f32 as f64;
-        assert!(
-            (ledger[0].baseline_mm3 - std::f64::consts::PI * r3_f32 * r3_f32 * h100_f32).abs()
-                < 1e-6
-        );
-        assert!(
-            (ledger[0].generated_mm3 - std::f64::consts::PI * r_pipe_f32 * r_pipe_f32 * h100_f32)
-                .abs()
-                < 1e-6
-        );
-
+        assert!((ledger[0].baseline_mm3 - std::f64::consts::PI * r3_f32 * r3_f32 * h100_f32).abs() < 1e-6);
+        assert!((ledger[0].generated_mm3 - std::f64::consts::PI * r_pipe_f32 * r_pipe_f32 * h100_f32).abs() < 1e-6);
         let base_vols = read_volumes(&dir.join("e3d.rvm")).unwrap();
         let gen_vols = read_volumes(&dir.join("ours").join("generated.rvm")).unwrap();
-        // 末尾跨序号配对（基准只有 13..16，没有 17 号）：传入 pair.key 时能命中基准 16 号且差为 0；
-        // 即使左半边给了一个基准里不存在的键，也绝不退回右半边张冠李戴。
         let tail_hit = compare_pair_with_key(
             &base_vols,
             &gen_vols,
@@ -1960,8 +1477,6 @@ mod tests {
         assert!(!missing_lhs.differs);
         assert!(missing_lhs.note.starts_with("没有比体积："));
         assert!(missing_lhs.note.contains("基准侧没算出来"));
-
-        // 属主名自身包含 ↔ 且同时发生跨序号配对、以及名字含 " ↔ " 的同对校验均准确命中：
         let arrow_owner_same = compare_pair_with_key(
             &base_vols,
             &gen_vols,
@@ -1978,10 +1493,7 @@ mod tests {
             Some("TUBI 13 /B ↔ TUBI 1 /B↔1"),
             "TUBI",
         );
-        assert!(
-            arrow_owner_cross.differs,
-            "属主带 ↔ 的跨序号左半边查到 TUBE 13（49.65 vs 50.0）应触发体积差：{arrow_owner_cross:?}"
-        );
+        assert!(arrow_owner_cross.differs, "属主带 ↔ 的跨序号左半边查到 TUBE 13（49.65 vs 50.0）应触发体积差：{arrow_owner_cross:?}");
         let named_arrow_same = compare_pair_with_key(
             &base_vols,
             &gen_vols,

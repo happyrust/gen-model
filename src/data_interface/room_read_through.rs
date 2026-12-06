@@ -38,21 +38,12 @@ const LOOKUP_SERIAL_WAIT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionRule {
     /// 回执会话 ≤ 文件最新即可：「落后」不是「过期」，中间的窗口有没有碰到这根由库级承诺回答
-    /// （`model_coverage::root_credential_covers`，ADR-079 D6：水位盖到 T 就是「T 以前被碰到的根都重算过了」，
-    /// 回执还在 S 的根正是没被碰到的那些）。调用方已经按那一半判过才该用它。
     NotBehind,
     /// 回执会话必须等于文件最新：没有库级承诺可听（读穿 / 只写内存形态下水位行不在或没盖到）时的退路，
-    /// 即 2026-10-24 之前的判法。
     Exact,
 }
 
 /// 目标里的一项对此刻的文件（纯判据，[`target_current`] 逐项调）：身份摘要相同（冻结锚，
-/// `frozen_source::model_file_identity`，ADR-089 D2），且记了会话的项按 [`SessionRule`] 对文件最新会话：
-/// `NotBehind` 只拦「超前」（文件被回拨，ADR-054 实施约束 4 口径），`Exact` 连「落后」一起拦。
-/// 会话位 0 的项（字典库，[`ModelFileTarget::session_tracked`]）只比身份——拿 0 去对文件最新会话永远
-/// 不等，7bde2aeea 之后 `/model/ensure` 就是被这一刀判成每根每次都过期、生成完再判一次照样过期、抛 409 的。
-///
-/// 2026-10-24 之前这里对设计项也要等值，而窗口规划器的 `advance` 根什么都不做、回执留在 S（ADR-079 D3）：
 /// 任何窗口落地后每个未触根都被判过期、按需显示整根重算；E3D 每次登录给 DESI 写一个只有 DBMDAT 的会话，
 /// 让这件事天天发生（GitHub #65，夹具 8023 `db-20261024-211524-000008` 700→701 `advance=953`）。
 fn target_file_current(
@@ -70,7 +61,6 @@ fn target_file_current(
 }
 
 /// 没有生成根的元素的答复：字段与算得出的那一份同形，只是全部为空 / 未计算——前端按
-/// `calculation_status` 分型，不必再多认一种形状。
 fn no_generation_root_reply(member: RefnoEnum) -> Value {
     json!({"refno": member.to_string(), "memberships": [],
         "room_membership": true, "calculation_status": "not_computed", "source": "memory",
@@ -147,11 +137,7 @@ pub(crate) async fn lookup(
 }
 
 /// 同 [`lookup`]，但口径是构件自身 ∪ 全部后代，每条归属带 `holder`（边挂在谁身上）。后代分属几个
-/// 生成根时（PIPE 下的几条 BRAN）逐根算、合在一起。
-///
 /// `GET /api/v1/element/rooms` 用它，与落盘形态的边查询（`inst_relate.anc CONTAINS`）同一口径。只问自身时
-/// BRAN 只剩自己的直段：只挂一个阀门、一个管帽的短支管一间房也答不出来，而它的阀门明明在房间里；
-/// 只算直接子层时 PIPE 一件都拿不到（管件是 PIPE 的孙层）。
 pub async fn lookup_with_members(
     member: RefnoEnum,
     tree: Arc<DirectTreeService>,
@@ -160,7 +146,6 @@ pub async fn lookup_with_members(
 }
 
 /// 一条投影记录算不算这个构件的：自身的记录算；`with_descendants` 时祖先链（「自身 → 顶层」）
-/// 里有它的也算。
 fn record_in_scope(
     source: RefNo,
     ancestors: &[i64],
@@ -198,7 +183,6 @@ async fn lookup_scoped(
         // 容器（WORL / SITE / ZONE …）与不在任何交付单元之下的元素没有生成根，也就没有房间归属可算：
         // 与摄入形态（`query_service::room` 对 `generation_root = None`）同一口径回 `not_computed`。
         // 不抛 `RoomNotReady`：`/element/rooms` 把它答成「还没算完」（`settled = false`），
-        // 前端会把一个永远不会变的容器当成「房间归属更新中」。
         return Ok(no_generation_root_reply(member));
     }
     let native_member = super::generation_root::refno_to_e3d(member);
@@ -276,7 +260,6 @@ async fn lookup_scoped(
     .await
     .context("room calculation task failed")??;
     // 下面的核对不必持锁：算的过程中输入变了就判重试；放锁之后才落下的改动，答的仍是改动前
-    // 那一版自洽的结果。
     drop(serial);
     let after = room_resident::current_for_calculation()
         .map_err(|_| RoomNotReady("room definitions became unavailable"))?;
@@ -327,7 +310,6 @@ mod tests {
     use super::*;
     /// `target_current` 逐根跑（`on_demand_model::memory_root_current`），只为取一个
     /// 模板目录就重载整套 schema 会把按需生成拖垮——`DbOption` 与 schema root 在一个
-    /// 进程里不变，取缓存那一份。
     #[test]
     fn identity_checks_do_not_reload_the_schema_for_a_template_path() {
         let body = include_str!("room_read_through.rs")
@@ -335,15 +317,12 @@ mod tests {
             .expect("target_current exists")
             .1
             .split_once("pub(crate) async fn lookup(")
-            .expect("target_current end")
-            .0;
+            .expect("target_current end").0;
         assert!(body.contains("template_dir_from_env()"), "{body}");
         assert!(!body.contains("open_from_env()"), "{body}");
     }
 
     /// `lookup_with_members` 的取件口径：问 BRAN 时它自己的直段（来源就是它）、阀门（子层）与阀门下的
-    /// 零件（孙层）都算，别的分支不算；问 PIPE 时两条分支都算——只看直接子层时 PIPE 一件都拿不到；
-    /// 只问自身时还是只有直段。
     #[test]
     fn descendants_join_only_when_asked() {
         let pipe = RefNo::new(24383, 69999);
@@ -377,7 +356,6 @@ mod tests {
     }
 
     /// 会话位 0 的项（字典库）只比身份；记了会话的项身份要对上、会话按规则对。AMS 的六本字典库文件最新
-    /// 会话 27/7/18/17/13/277，记的是 0——此前第一项就判假，没有一根能算 current。
     #[test]
     fn dictionary_targets_are_judged_by_identity_alone() {
         let file = |db_type: &str, session: u32, digest: &str| ModelFileTarget {
@@ -389,20 +367,11 @@ mod tests {
         };
         let dict = file("DICT", 0, "d@0");
         for rule in [SessionRule::NotBehind, SessionRule::Exact] {
-            assert!(
-                target_file_current(&dict, 27, "d@0", rule),
-                "字典库文件最新会话 27 ≠ 记的 0 不算过期"
-            );
-            assert!(
-                !target_file_current(&dict, 27, "d@1", rule),
-                "字典库换了文件 / 走了新会话才算过期"
-            );
+            assert!(target_file_current(&dict, 27, "d@0", rule), "字典库文件最新会话 27 ≠ 记的 0 不算过期");
+            assert!(!target_file_current(&dict, 27, "d@1", rule), "字典库换了文件 / 走了新会话才算过期");
         }
     }
 
-    /// ADR-089 D1 / D5 的真值表：同锚、落后（回执 11 < 文件 12）在 `NotBehind` 下不是过期——中间的窗口有没有碰到
-    /// 这根由库级承诺回答；`Exact`（没有库级承诺可听）仍按 2026-10-24 之前的等值判。超前（回拨）、锚不同
-    /// 在两条规则下都是过期。E3D 登录写的 DBMDAT 会话就是「同锚、落后」这一格（GitHub #65）。
     #[test]
     fn a_receipt_behind_the_file_is_stale_only_without_a_library_promise() {
         let design = ModelFileTarget {
@@ -424,32 +393,15 @@ mod tests {
             "anchor@11",
             SessionRule::Exact
         ));
-        assert!(
-            target_file_current(&design, 12, "anchor@11", SessionRule::NotBehind),
-            "落后不是过期（登录写的会话）"
-        );
-        assert!(
-            !target_file_current(&design, 12, "anchor@11", SessionRule::Exact),
-            "没有库级承诺时落后就是过期"
-        );
+        assert!(target_file_current(&design, 12, "anchor@11", SessionRule::NotBehind), "落后不是过期（登录写的会话）");
+        assert!(!target_file_current(&design, 12, "anchor@11", SessionRule::Exact), "没有库级承诺时落后就是过期");
         for rule in [SessionRule::NotBehind, SessionRule::Exact] {
-            assert!(
-                !target_file_current(&design, 10, "anchor@11", rule),
-                "回执超前于文件（回拨）是过期"
-            );
-            assert!(
-                !target_file_current(&design, 11, "anchor@11-replaced", rule),
-                "同号会话换了文件是过期"
-            );
-            assert!(
-                !target_file_current(&design, 12, "anchor@11-replaced", rule),
-                "落后且换了文件是过期"
-            );
+            assert!(!target_file_current(&design, 10, "anchor@11", rule), "回执超前于文件（回拨）是过期");
+            assert!(!target_file_current(&design, 11, "anchor@11-replaced", rule), "同号会话换了文件是过期");
+            assert!(!target_file_current(&design, 12, "anchor@11-replaced", rule), "落后且换了文件是过期");
         }
     }
 
-    /// 源码钉（ADR-089 实施约束 4）：库文件的身份不再按 mtime 算——`target_current` 里只有模板项还调
-    /// `model_file_identity_digest`；判据里没有「== latest」的绝对写法，等值只在 `SessionRule::Exact` 那一臂。
     #[test]
     fn library_file_identity_is_the_frozen_anchor_not_mtime() {
         let source = include_str!("room_read_through.rs");
@@ -458,8 +410,7 @@ mod tests {
             .expect("target_current_under exists")
             .1
             .split_once("pub(crate) async fn lookup(")
-            .expect("target_current_under end")
-            .0;
+            .expect("target_current_under end").0;
         assert_eq!(
             current.matches("model_file_identity_digest(").count(),
             1,
@@ -478,8 +429,7 @@ mod tests {
             .expect("target_file_current exists")
             .1
             .split_once("pub(crate) fn target_current(")
-            .expect("target_file_current end")
-            .0;
+            .expect("target_file_current end").0;
         assert!(
             !predicate.contains("latest_sesno == file.session"),
             "{predicate}"
@@ -490,7 +440,6 @@ mod tests {
         );
     }
 
-    /// 容器 / 无生成根的元素回 `not_computed`（与摄入形态同口径），不是 `RoomNotReady`（那会被答成还没算完）。
     #[test]
     fn an_element_without_a_generation_root_is_not_computed_rather_than_updating() {
         let reply = no_generation_root_reply(RefnoEnum::from("24381/147826"));
@@ -504,8 +453,7 @@ mod tests {
             .expect("lookup exists")
             .1
             .split_once("#[cfg(test)]")
-            .expect("lookup end")
-            .0;
+            .expect("lookup end").0;
         assert!(
             !body.contains("element has no owning generation root"),
             "{body}"
@@ -513,8 +461,6 @@ mod tests {
         assert!(body.contains("no_generation_root_reply(member)"), "{body}");
     }
 
-    /// 点查不无限期排空间串行锁，也不按生成根各建一台计算器：锁只等 [`LOOKUP_SERIAL_WAIT`]，等不到答
-    /// `RoomNotReady`；面板索引一次点查只建一次。
     #[test]
     fn a_point_lookup_bounds_its_lock_wait_and_builds_one_calculator() {
         let body = include_str!("room_read_through.rs")
@@ -522,8 +468,7 @@ mod tests {
             .expect("lookup_scoped exists")
             .1
             .split_once("#[cfg(test)]")
-            .expect("lookup_scoped end")
-            .0;
+            .expect("lookup_scoped end").0;
         assert!(
             body.contains("lock_spatial_serial_within(LOOKUP_SERIAL_WAIT)"),
             "{body}"

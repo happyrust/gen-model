@@ -47,9 +47,7 @@ pub fn ensure_host_hooks() {
 }
 
 pub mod db {
-    pub use aios_review::db::{
-        ReviewPersistence, ReviewPersistenceRefusal, fresh_review_db, refusal_router,
-    };
+    pub use aios_review::db::{ReviewPersistence, ReviewPersistenceRefusal, fresh_review_db, refusal_router};
 
     pub fn review_persistence() -> ReviewPersistence {
         super::ensure_host_hooks();

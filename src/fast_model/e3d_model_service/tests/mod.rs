@@ -4,9 +4,7 @@ pub(super) use crate::fast_model::model_memory_store::packed_refno;
 
 pub(super) use std::collections::HashMap;
 
-
 fn signature_index_fixture() -> (SourceIndex, RefNo) {
-    // WORL(1,1) → A(1,10) → B(1,11),C(1,12)；另有根外孤儿 (9,9) 挂在库内。
     let root = RefNo::new(1, 10);
     let worl = RefNo::new(1, 1);
     let owners = BTreeMap::from([
@@ -34,12 +32,9 @@ fn signature_index_fixture() -> (SourceIndex, RefNo) {
     (index, root)
 }
 
-
 fn baked_element(refno: RefNo, mesh_id: &str) -> BakedElement {
     BakedElement {
-        geometry_id: GeometryId::Element {
-            refno: refno.to_string(),
-        },
+        geometry_id: GeometryId::Element { refno: refno.to_string(), },
         refno,
         noun: "EQUI".into(),
         is_invalid_tubi: false,
@@ -53,7 +48,6 @@ fn baked_element(refno: RefNo, mesh_id: &str) -> BakedElement {
         room_edges: Vec::new(),
     }
 }
-
 
 fn baked_tube(branch: RefNo, route_ordinal: u32, mesh_id: &str) -> BakedElement {
     BakedElement {
@@ -77,17 +71,11 @@ fn baked_tube(branch: RefNo, route_ordinal: u32, mesh_id: &str) -> BakedElement 
     }
 }
 
-
 fn historical_fixture_element(refno: RefNo, translation: glam::DVec3) -> GeneratedElement {
     let world = DMat4::from_translation(translation);
-    let parts = vec![
-        e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true)
-            .transform(&dmat4_to_affine4x3(world)),
-    ];
+    let parts = vec![e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, true).transform(&dmat4_to_affine4x3(world)),];
     GeneratedElement {
-        geometry_id: GeometryId::Element {
-            refno: refno.to_string(),
-        },
+        geometry_id: GeometryId::Element { refno: refno.to_string(), },
         refno,
         noun: "VALV".into(),
         is_invalid_tubi: false,
@@ -109,7 +97,6 @@ fn historical_fixture_element(refno: RefNo, translation: glam::DVec3) -> Generat
     }
 }
 
-
 fn historical_fixture() -> (Vec<GeneratedElement>, BTreeMap<(u32, u32), RefNo>) {
     let root = RefNo::new(24383, 100);
     let first = RefNo::new(24383, 201);
@@ -126,9 +113,6 @@ fn historical_fixture() -> (Vec<GeneratedElement>, BTreeMap<(u32, u32), RefNo>) 
     (elements, owners)
 }
 
-
-/// 本文件的正文，行尾归一。护栏测试按文本形状判定，`core.autocrlf` 决定的检出行尾
-/// 不该让它们时红时绿。
 fn service_source() -> String {
     concat!(
         include_str!("../../e3d_model_service/window_plan.rs"),
@@ -142,11 +126,7 @@ fn service_source() -> String {
     .replace("\r\n", "\n")
 }
 
-
-fn production_half(source: &str) -> &str {
-    source.split_once("mod tests {").map(|(h, _)| h).unwrap_or(source)
-}
-
+fn production_half(source: &str) -> &str { source.split_once("mod tests {").map(|(h, _)| h).unwrap_or(source) }
 
 fn unit_publish_mesh_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -161,9 +141,6 @@ fn unit_publish_mesh_dir() -> PathBuf {
     dir
 }
 
-
-/// 一根**完整**的投影：三件（根号 +5 / +6 / +7，几根并存时记录 id 才不撞）、回执停在 `receipt_sesno`、
-/// 章是真算的、mesh 文件都在盘上。
 fn seed_complete_root(
     store: &ModelMemoryStore,
     mesh_dir: &Path,
@@ -210,20 +187,6 @@ fn seed_complete_root(
     owners
 }
 
-
-/// `x` 这个量级上 f32 相邻两个数的间距（`world_bounds` 存 f32，盒差小于这一格就是舍入、不是几何）。
-fn f32_ulp(x: f32) -> f32 {
-    let x = x.abs();
-    if !x.is_finite() {
-        return f32::INFINITY;
-    }
-    if x == 0.0 {
-        return f32::MIN_POSITIVE;
-    }
-    f32::from_bits(x.to_bits() + 1) - x
-}
-
-
 fn fixture_target(design_session: u32) -> ModelTarget {
     ModelTarget {
         project: "fixture".into(),
@@ -247,7 +210,6 @@ fn fixture_target(design_session: u32) -> ModelTarget {
     }
 }
 
-
 fn receipt_at(source_sesno: u32, model_target: Option<ModelTarget>) -> RootReceipt {
     RootReceipt {
         source_sesno,
@@ -259,7 +221,6 @@ fn receipt_at(source_sesno: u32, model_target: Option<ModelTarget>) -> RootRecei
         room: None,
     }
 }
-
 
 /// 盒 [0,1]×[0,2]×[0,3] 的八个角点，写成 `dir/<mesh_id>.mesh`。
 fn box_mesh_file(dir: &Path, mesh_id: &str) {
@@ -286,7 +247,6 @@ fn box_mesh_file(dir: &Path, mesh_id: &str) {
     ensure_mesh_file(&dir.join(format!("{mesh_id}.mesh")), &mesh).expect("fixture mesh");
 }
 
-
 fn projected(
     record_id: &str,
     mesh_id: &str,
@@ -296,9 +256,7 @@ fn projected(
     let source = RefNo::new(24384, 11);
     ProjectedGeometry {
         record_id: record_id.into(),
-        geometry_id: GeometryId::Element {
-            refno: source.to_string(),
-        },
+        geometry_id: GeometryId::Element { refno: source.to_string(), },
         source_refno: source,
         dbnum: 7997,
         source_sesno: 41,
@@ -312,13 +270,11 @@ fn projected(
     }
 }
 
-
 fn assert_bounds_close(actual: [[f32; 3]; 2], expected: [[f32; 3]; 2]) {
     for (a, e) in actual.iter().flatten().zip(expected.iter().flatten()) {
         assert!((a - e).abs() < 1e-4, "bounds {actual:?} != {expected:?}");
     }
 }
-
 
 fn memory_producer_body(source: &str) -> &str {
     source
@@ -330,7 +286,6 @@ fn memory_producer_body(source: &str) -> &str {
         .0
 }
 
-
 fn memory_consumer_body(source: &str) -> &str {
     source
         .split_once("pub async fn persist_memory_batch(")
@@ -340,7 +295,6 @@ fn memory_consumer_body(source: &str) -> &str {
         .expect("memory consumer end")
         .0
 }
-
 
 fn snapshot_with_elements(count: usize) -> BakedSnapshot {
     BakedSnapshot {
@@ -356,11 +310,9 @@ fn snapshot_with_elements(count: usize) -> BakedSnapshot {
     }
 }
 
-
 fn by_elements(budget: usize, roots: usize) -> RunAhead {
     RunAhead::Elements { budget, roots }
 }
-
 
 fn queue_of(roots: u32, run_ahead: RunAhead) -> RootQueue {
     RootQueue::new(
@@ -368,7 +320,6 @@ fn queue_of(roots: u32, run_ahead: RunAhead) -> RootQueue {
         run_ahead,
     )
 }
-
 
 fn generate_refs_body(source: &str) -> &str {
     source

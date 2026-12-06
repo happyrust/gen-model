@@ -1,14 +1,8 @@
 //! 平台前端配置（旧端 `platform_api/config.rs`：embed URL 的相对路径与前端基址）。
-//!
 //! 与旧端的两处差异，都来自计划 `docs/plans/2026-09-12-review-backend-port-plan.md`：
-//! - **Q5**：旧端 `embed_url.rs:467` 经 `web_server.site_id` 查站点注册表
 //!   `managed_project_sites::get_site(..).viewer_url` 拿校审前端地址，gen-model 没有站点注册表，
 //!   改为配置项 **`[platform_auth].review_web_base_url`**（`DbOptionExt`，T1 在 `options.rs`
-//!   的 [`crate::host::PlatformAuthSection`] 里加的那一格，经 [`crate::host::platform_auth`] 读）。
 //! - 旧端最后一档「由 `web_server.port` / `web_server.bind_host` 推导本机地址」改为按 gen-model 的
-//!   监听地址 `http_api_addr` 推导（同一语义：没配任何前端地址时回退到「后端所在主机」）。
-//!
-//! 取值优先级（[`PlatformConfig::frontend_base_url`]）沿用旧端：`web_server.frontend_url` →
 //! `model_center.frontend_base_url` → `web_server.public_base_url` → 推导；`review_web_base_url`
 //! 单独放在 [`PlatformConfig::review_web_base_url`]，由 `embed_url` 按 Q5 的位置插进它的链里。
 
@@ -25,7 +19,6 @@ pub struct PlatformConfig {
     /// 校审 Web 基址（Q5，替代旧端站点注册表的 `viewer_url`）。未配置为 `None`。
     pub review_web_base_url: Option<String>,
     /// 后端对外基址（旧端 `web_server.public_base_url` / `web_server.backend_url`），
-    /// 用于 workflow/sync 响应里附件的 `public_url`；未配置则不回传该字段。
     pub web_public_base_url: Option<String>,
 }
 
@@ -51,18 +44,12 @@ impl PlatformConfig {
             return Self {
                 frontend_base_url: resolve_frontend_base_url(&config),
                 review_web_base_url,
-                web_public_base_url: get_nonempty_config_string(
-                    &config,
-                    "web_server.public_base_url",
-                )
+                web_public_base_url: get_nonempty_config_string(&config, "web_server.public_base_url")
                 .or_else(|| get_nonempty_config_string(&config, "web_server.backend_url")),
                 ..Self::default()
             };
         }
-        Self {
-            review_web_base_url,
-            ..Self::default()
-        }
+        Self { review_web_base_url,..Self::default() }
     }
 }
 
@@ -117,11 +104,7 @@ fn access_host_from_bind_host(bind_host: &str) -> String {
 }
 
 fn is_loopback_or_unspecified_host(host: &str) -> bool {
-    let normalized = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
+    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
         "" | "0.0.0.0" | "::" | "127.0.0.1" | "localhost" | "::1"

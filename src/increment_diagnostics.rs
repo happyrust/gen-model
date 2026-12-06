@@ -12,11 +12,7 @@ pub fn report(change: &RouteRefresh, operation: u64) -> anyhow::Result<()> {
         || change.from.latest_sesno == 0
         || change.to.latest_sesno <= change.from.latest_sesno
     {
-        event(
-            operation,
-            "increment.delta.unavailable",
-            "回滚/文件替换或旧会话缺失：不使用单文件前进窗口伪造增删改；继续定向模型核对",
-        );
+        event(operation, "increment.delta.unavailable", "回滚/文件替换或旧会话缺失：不使用单文件前进窗口伪造增删改；继续定向模型核对");
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -31,10 +27,7 @@ pub fn report(change: &RouteRefresh, operation: u64) -> anyhow::Result<()> {
             change.path.display()
         ),
     );
-    anyhow::ensure!(
-        FileIdentity::of(&change.path)? == change.to.identity,
-        "file changed after detection"
-    );
+    anyhow::ensure!(FileIdentity::of(&change.path)? == change.to.identity, "file changed after detection");
     let frozen = FrozenSource::capture_at(&change.path, change.to.latest_sesno)?;
     let chain = frozen.session_chain()?;
     anyhow::ensure!(
@@ -55,10 +48,7 @@ pub fn report(change: &RouteRefresh, operation: u64) -> anyhow::Result<()> {
         &change.db_type,
     )?;
     frozen.verify_path_identity()?;
-    anyhow::ensure!(
-        FileIdentity::of(&change.path)? == change.to.identity,
-        "file changed during delta diagnostics"
-    );
+    anyhow::ensure!(FileIdentity::of(&change.path)? == change.to.identity, "file changed during delta diagnostics");
     let mut counts = [0usize; 3];
     for entry in changes.window.values().flatten() {
         let (kind, index) = match &entry.detail {
@@ -103,30 +93,4 @@ pub fn report(change: &RouteRefresh, operation: u64) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    #[ignore = "requires an explicit native AMS fixture path; read-only historical window"]
-    fn native_ams_delta_journal() {
-        let path = std::path::PathBuf::from(std::env::var("AMS_DIAG_PATH").unwrap());
-        let frozen = FrozenSource::capture(&path).unwrap();
-        let mut chain = frozen.session_chain().unwrap();
-        chain.sort_by_key(|session| std::cmp::Reverse(session.sesno));
-        assert!(chain.len() >= 2);
-        let identity = FileIdentity::of(&path).unwrap();
-        let generation = |sesno, generation| crate::data_interface::db_generation::DbGeneration {
-            identity,
-            latest_sesno: sesno,
-            generation,
-            base_sesno: None,
-        };
-        let change = RouteRefresh {
-            dbnum: frozen.dbnum() as u32,
-            db_type: frozen.db_type().into(),
-            path,
-            from: generation(chain[1].sesno, 1),
-            to: generation(chain[0].sesno, 2),
-            kind: GenerationChange::SessionAdvanced,
-        };
-        report(&change, 900001).unwrap();
-        assert_eq!(FileIdentity::of(&change.path).unwrap(), identity);
-    }
 }

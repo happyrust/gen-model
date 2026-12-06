@@ -1,23 +1,15 @@
-#![allow(unused_imports)]
 use std::str::FromStr;
 use std::time::Duration;
 
-use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Context;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::initialization_phase::InitializationNotReady;
-use aios_database::data_interface::on_demand_model::{
-    ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
-};
-use aios_database::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
-use crate::{ApiError, AppState, ServiceIdentity};
+use crate::{ApiError, AppState};
 use super::*;
 
 #[derive(Debug, Deserialize)]
@@ -149,7 +141,6 @@ pub(crate) fn unit_versions_error(
 }
 
 /// GET /api/v1/model/versions — 某最小交付单元的模型版本表（ADR-081）。
-///
 /// 从 dabacon 会话链按需算（e3d-io 索引差分 × 单元子树归属 × 元素级模型影响），只进进程内缓存、不落库；
 /// 五态 `impact_kind` 沿用 legacy 词表。单元根合法性由服务端按项目 `delivery_unit_types` 判，
 /// 前端不再持类型清单。整条链冷算是重 I/O，放 `spawn_blocking`。
@@ -184,9 +175,7 @@ pub async fn model_versions(
 }
 
 /// GET /api/v1/element/versions — 某个**构件**的模型版本表。
-///
 /// 与上面那条的分工：`model/versions` 折整棵单元子树，这条只认 `refno == 目标` 那一条变化，
-/// 并把所属单元那一列并排放在同一行（`element_impact` 为空 = 这一版单元变了、构件自己没变）。
 /// 任意 refno 都受理——非交付单元根在这里不是错误，那正是它存在的理由。同样是重 I/O，放 `spawn_blocking`。
 pub async fn element_versions(
     State(state): State<AppState>,
@@ -219,9 +208,7 @@ pub async fn element_versions(
 }
 
 /// GET /api/v1/element/attribute-history — 某个**节点**的属性变化时间线（plant3d-web ADR 0066）。
-///
 /// 与 `element/versions` 的分工：那张表只说「这一版它变没变」（两列五态）；这条说「谁在哪一版改了什么」——
-/// 每行一个它自身记录被改过的会话，带会话页 user / comment，展开是逐属性 before / after（与属性面板
 /// 同一个渲染器出字）。任意 refno 都受理。重 I/O，放 `spawn_blocking`。
 pub async fn element_attribute_history(
     State(state): State<AppState>,
@@ -279,9 +266,7 @@ pub struct ElementAttributeDiffReq {
 }
 
 /// GET /api/v1/element/attribute-diff — 节点 A 与 B 两版之间的属性净差（plant3d-web ADR 0066 第四条）。
-///
 /// 两个会话各钉一个 `DbSet`，属性面板同一个渲染器两端各出一次字，字不同就是变了；成员增删 / 重排与 owner 改挂另列，
-/// `impact` 走生成路同一把尺子。不折时间线、不要快照——前端此前用 (A, B] 逐会话 before / after 折净差顶着，这条把它换掉。
 /// A 侧不存在 → `created`，B 侧不存在 → `deleted`，两端都不存在 404。两个会话集 + 两次渲染，放 `spawn_blocking`。
 pub async fn element_attribute_diff(
     State(state): State<AppState>,
@@ -333,9 +318,7 @@ pub struct NodeDiffSummaryReq {
 }
 
 /// GET /api/v1/node/diff-summary — 节点在 A→B 之间的差异摘要（plant3d-web ADR 0066）。
-///
 /// 不生成几何：一次索引差分 + 逐候选按生成路同一把尺子判新增 / 删除 / 修改 / noop，按最小交付单元分组，
-/// 附「变了的单元数」与要不要确认（阈值 `MODEL_HISTORY_CONFIRM_UNITS`）。前端拿变了的单元去逐个
 /// `history/generate`，未变的一份都不算。重 I/O，放 `spawn_blocking`。
 pub async fn node_diff_summary(
     State(state): State<AppState>,
@@ -387,9 +370,7 @@ pub struct NodeVersionsReq {
 }
 
 /// GET /api/v1/node/versions — 任意**节点**按对比范围折叠的模型版本表（plant3d-web ADR 0066）。
-///
 /// 与前两张表的分工：`model/versions` 只收单元根、折整棵单元子树；`element/versions` 只认构件自己那一条；这条任意节点都
-/// 受理——`scope=self` 是节点自身那一格，`scope=subtree` 是节点 + 其下整棵子树折成一版，并给「这一会话动了几个最小交付
 /// 单元」。容器（SITE / ZONE）「所有子节点」下的时间线只有它能列。整条链冷算是重 I/O，放 `spawn_blocking`。
 pub async fn node_versions(
     State(state): State<AppState>,
@@ -426,9 +407,7 @@ pub async fn node_versions(
 }
 
 /// `GET /api/v1/model/history/geometry` 的查询串：请求身份 + 原样收下的四个参数。
-///
 /// 全部 `Option<String>`：由 `validate_request` 裁决，避免 axum 反序列化失败时回 axum 自带的 400 体
-/// （Requirement 6.2、6.6、6.16）。
 #[derive(Debug, Default, Deserialize)]
 pub struct RealtimeGeometryReq {
     #[serde(flatten)]
@@ -453,17 +432,9 @@ pub(crate) fn if_none_match_candidates(value: Option<&str>) -> Vec<String> {
 }
 
 /// GET /api/v1/model/history/geometry — 实时历史几何（spec `model-version-timeline-scrub`）。
-///
 /// 只读、同步：请求内由 e3d-model 按会话链算出单元在该会话下的几何，`instances` 与 `tubes`
 /// 同一个响应返回；不建任务、不写投影存储、不碰历史快照表（Requirement 6.12）。
-///
-/// - 200：`ETag: "<geometryKey>"`、`X-Sesno`、`X-Session-Time`、`Cache-Control: no-cache`；
 /// - 304：`If-None-Match` 命中同一 `geometryKey`，头与 200 相同；
-/// - 503 `HISTORY_BUSY`：并发闸满，带 `Retry-After`（Requirement 7.1）；
-/// - 504 `HISTORY_QUERY_TIMEOUT`：超时，取消标志已置位（6.9）。
-///
-/// 请求断开（6.14）：handler future 被 hyper 丢弃时 [`CancelOnDrop`] 置位取消标志，
-/// 阻塞线程在下一个检查点退出。
 pub async fn model_history_geometry(
     State(state): State<AppState>,
     Query(req): Query<RealtimeGeometryReq>,
@@ -583,11 +554,8 @@ pub(crate) fn conditional_outcome(
 }
 
 /// `GET /api/v1/node/versions/resolve` 的查询串（Requirement 8）。
-///
 /// 字段全用 `Option<String>` 原样收下：axum 的 `Query` 反序列化失败会给自带的 400 体
-/// （`Failed to deserialize query string: missing field ...`），不含 `error.code`，
 /// 而 Requirement 8.4 / 8.8 要的是 `INVALID_SELECTOR` + `detail.params`。
-/// 缺字段与非法值都由 handler 自己裁决，与 `model/history/geometry` 的 `RealtimeQueryParams` 同一套做法。
 #[derive(Debug, Default, Deserialize)]
 pub struct ResolveNodeTimeReq {
     #[serde(flatten)]
@@ -603,13 +571,8 @@ pub struct ResolveNodeTimeReq {
 }
 
 /// GET /api/v1/node/versions/resolve — 把时间点解析成节点版本表上的一个会话（Requirement 8）。
-///
 /// 与 `node/versions` 共用同一张表与同一条链序规则（`resolve_at_rows`），所以
-/// 「按时刻取到哪一版」与时间轴上看到的那一行永远一致（Requirement 8.10）。
-///
 /// 错误：`scope` / `at` 不合法 → 400 `INVALID_SELECTOR`；节点不存在 → 404 `NODE_NOT_FOUND`；
-/// 表里一行带时间的都没有 → 422 `NO_RESOLVABLE_SESSION`；时间点早于全部带时间行 →
-/// 422 `TIME_BEFORE_OLDEST_SESSION`。
 pub async fn node_versions_resolve(
     State(state): State<AppState>,
     Query(req): Query<ResolveNodeTimeReq>,
@@ -720,8 +683,6 @@ pub(crate) fn resolve_node_time(
 }
 
 /// 把时间点解析失败搬成 HTTP 错误：状态与错误码取
-/// [`aios_database::fast_model::realtime_history::resolve_error_status`] /
-/// [`resolve_error_code`]，`detail.params` 点名 `at`。
 pub(crate) fn resolve_error(
     error: aios_database::fast_model::time_resolve::ResolveError,
     message: Option<String>,
@@ -788,7 +749,6 @@ pub(crate) fn node_versions_error(error: aios_database::fast_model::unit_version
 
 /// `dbnum` 查询参数的裁决：缺 → 400 `INVALID_FIELD`（`detail.field = "dbnum"`）；
 /// 不是正整数 → 同样 `INVALID_FIELD`。与 `model/history/geometry` 的 `validate_fields` 同一口径，
-/// 供两条新只读路由共用（避免 axum `Query` 反序列化失败给出不带 `error.code` 的裸 400 体）。
 pub(crate) fn parse_dbnum_param(raw: Option<&str>) -> Result<u32, ApiError> {
     let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
         return Err(ApiError::coded(
@@ -830,10 +790,7 @@ pub(crate) fn parse_positive_u32_param(
 }
 
 /// `GET /api/v1/element/attributes-at` 的查询串（Requirement 6.13）。
-///
 /// 字段全用 `Option<String>` 原样收下，缺字段与非法值由 handler 自己裁决：
-/// axum 的 `Query` 反序列化失败会给自带 400 体（`Failed to deserialize query string`），
-/// 不含 `error.code`，前端 `toHistoryError` 只能把它当成裸错误。与 `RealtimeQueryParams` 同一套做法。
 #[derive(Debug, Default, Deserialize)]
 pub struct AttributesAtReq {
     #[serde(flatten)]
@@ -845,14 +802,9 @@ pub struct AttributesAtReq {
 }
 
 /// GET /api/v1/element/attributes-at — 某构件在某会话下的属性，不要快照句柄（Requirement 6.13）。
-///
 /// 与 `POST model/history/query tool=attributes` 同一个渲染器（[`read_attributes_at`]），
 /// 区别是不经过快照回执：调用方只要 `(dbnum, refno, sesno)`。体与 `tool=attributes` 同形，
-/// 去掉 `snapshot_key`；构件在该会话不存在回 `exists: false`（不是错误）。
-///
 /// 错误：refno 格式错 / 不属于 `dbnum` → 400 `INVALID_REFNO`；会话不在链上 → 404
-/// `SESSION_NOT_FOUND`；构件在该会话不存在**且调用方要 404** 时用 `REFNO_NOT_FOUND_AT_SESSION`
-/// ——本路由按 Requirement 6.13 回 `exists: false`，不报这个码。
 pub async fn element_attributes_at(
     State(state): State<AppState>,
     Query(req): Query<AttributesAtReq>,
@@ -973,7 +925,6 @@ pub async fn model_history_get(Path(snapshot_key): Path<String>) -> Result<Json<
 }
 
 /// POST /api/v1/model/history/query
-///
 /// `tool=attributes`（ADR-081 候选条，契约 2026-09-18）另走一条：`arguments.refno`（`a/b`）在快照那个
 /// 会话下的属性，与 `element/attributes` 同一个渲染器；文件 I/O 在 `spawn_blocking` 里。
 pub async fn model_history_query(

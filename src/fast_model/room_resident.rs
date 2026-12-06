@@ -1,23 +1,14 @@
 //! 常驻房间模型（Resident Room Model）——房间→面板拓扑与在册面板几何的进程内缓存。
-//!
 //! 2026-09-07 grill 四轮定下（`docs/plans/2026-09-07-resident-room-model-plan.md` §8，共识 d-3）：
-//!
 //! 1. **一份真值，两份视图。** 它是冻结 E3D 文件（拓扑）与库里那一份几何（`inst_relate`
-//!    实时行，d-21 / ADR-072 D4——发布视图表随 publish 阶段退役）的**缓存**，不是第二份真值：
 //!    换代只以会话摘要为键整份替换（[`ResidentRooms::install`]），不逐条修补。`latest` 与
 //!    `published` 两份并存，**回答归属的入口只许经 [`ResidentRooms::for_membership`]**——
-//!    摄入形态永远拿不到 `latest`。拿错了不报错，只是房间号静默算错，所以这一条是源码钉。
 //! 2. **判不了就不写。** 合成拓扑是跨文件的（`room_topology_source::compose` 一张 lookup），
-//!    任一文件读不到 / 分片不齐 → 整份 `Err`（[`ResidentBuildError`]），不产半份模型。
 //! 3. **触发源只有一个。** 结构触发是账本（`room_structural_trigger`）；这里的 [`TopologyDiff`]
-//!    只在启动对比与护栏两处出手，**不产** `RoomRecalcPanel`。
 //! 4. **房间是参照系，不是增量的一部分**（第 5 轮 Q17–Q20）。[`initialize_at_startup`] 在启动
 //!    最前段建模，范围是 MDB **全部** DESI（`design_sources()`），不看 `watch_dbnums`、不看
 //!    上弦位——本文件与 `room_topology` / `room_topology_source` 一律**不得引用 `watch_scope`**
 //!    （源码钉 `room_files_never_consult_the_watch_scope`）；哪些清单行归文件轮次管由调用方
-//!    作为参数传进来，初始化只替**不归任何轮次管**的文件前进清单行。
-//!
-//! P1（本文件）只有本体：合成、摘要、diff、网格缓存、两代存放，一行生产路径未接。接线
 //! （`drain_rooms_selected` 进串行锁后按清单键懒换代、三条归属入口改读这里）在 P2，
 //! 开关 `room_resident_model` 默认开，仍可显式关闭以走兼容读取路径。
 
@@ -99,7 +90,6 @@ pub(crate) struct ResidentPanel {
 
 impl ResidentPanel {
     /// Preserve the preloaded world-space instances when adapting an older
-    /// calculation entry; no model row or mesh needs to be fetched again.
     pub(crate) fn room_inst(&self) -> GeomInstQuery {
         use bevy_transform::components::Transform;
         GeomInstQuery {
@@ -177,8 +167,6 @@ impl MeshCache {
     /// [`Self::get_or_build`] 的闸内版本（S3.2）：命中只碰一次读锁；未命中把 `.mesh`
     /// 读取与三角网构建放进几何 CPU 闸（[`run_gated_cpu`]）——预热的 fan-out 与生成
     /// 路径共用同一份额度，闸就是唯一的并发与内存限流阀门。
-    ///
-    /// [`run_gated_cpu`]: crate::fast_model::concurrency::run_gated_cpu
     async fn get_or_build_gated(
         &self,
         key: MeshKey,
@@ -234,8 +222,6 @@ fn tri_mesh_bytes(mesh: &TriMesh) -> usize {
 }
 
 /// 拓扑摘要：对房间与面板的顺序不敏感（两条来源的遍历序可能不同），对房间名、房间集合、
-/// 每间的面板集合敏感。**只看拓扑**，面板几何的变化不在这里——那一路走发布事务的
-/// `RoomRecalcPanel`。
 pub(crate) fn topology_digest(groups: &[RoomGroup]) -> String {
     let mut ordered: Vec<(RefnoEnum, &str, Vec<RefnoEnum>)> = groups
         .iter()
@@ -264,8 +250,6 @@ pub(crate) fn topology_digest(groups: &[RoomGroup]) -> String {
 }
 
 /// 几何摘要：有几何的在册面板各自的实例（`geo_hash` + 世界矩阵位模式），按面板序。
-/// 它进 [`ResidentRoomModel::input_version`]——面板从有几何那一侧被搬走（`demote_panel`）后要重算，
-/// 否则计算器自报的版本对不上它实际拿到的候选集。
 fn geometry_digest_of(panels: &BTreeMap<RefnoEnum, ResidentPanel>) -> String {
     let mut geometry = Sha256::new();
     geometry.update(b"resident-room-geometry-v1");
@@ -291,7 +275,6 @@ pub(crate) fn registered_map(
 }
 
 /// [`registered_map`] 连同认定漏斗（Spec 036 FR-042）：候选房间节点（全部分组）→ 名字含关键字 →
-/// 房间号合规（在册房间）。三个数就在认定的那一趟里数出来，不另算一遍——两份实现会各说各的。
 pub(crate) fn registered_map_with_funnel(
     groups: &[RoomGroup],
     room_key_words: &[String],
@@ -334,17 +317,14 @@ pub struct ResidentRoomModel {
     pub panels: BTreeMap<RefnoEnum, ResidentPanel>,
     /// 在册却没有可用几何的面板（与 `PanelIndex::missing_panels` 同口径、同序）：从未生成、
     /// 启动预生成失败、世界包围盒不可用、`.mesh` 读不出——四种来源同一处置（ADR-073 D9）：
-    /// 不进索引、逐根写边时作为保护集让开、在这里留痕，**不阻断任何根**。
     pub missing_panels: Vec<RefnoEnum>,
     /// `missing_panels` 里**有几何行、却有一行世界包围盒不可用**的那一部分。只是指标上的细分
     /// （`/health` 与横幅点名「几何不可信」而不是「还没生成」）；对归属计算与其余缺几何面板
-    /// 一样是保护集。「有行却不可用挡参照」那一档随参照机制作废（ADR-073 2026-09-16 D9）。
     pub unusable_panels: BTreeSet<RefnoEnum>,
     /// MDB 声明了、搜索根里却没有文件的 DESI `(dbnum, 名字)`（ADR-073 D8）：模型按有的文件建，
     /// 缺失库里的房间与面板不在册。
     pub missing_dbnums: Vec<(u32, String)>,
     /// 这份模型带着的缺口，一条一句（缺库 / 不可用几何 / 预生成失败 / 网格预热失败）。非空 =
-    /// 生命周期 `Degraded { problems }`（D10 仍放行计算器）；`/health.features.room.problems` 原样出。
     pub problems: Vec<String>,
     pub digest: String,
     pub geometry_digest: String,
@@ -359,7 +339,6 @@ pub struct ResidentRoomModel {
     pub room_files: BTreeMap<RefnoEnum, u32>,
     /// 这份模型是怎么装出来的（Spec 036）：装载策略、分组与面板各读了多少缓存 / 重做了多少、认定漏斗、
     /// 现行规则。只有从设计文件装载的模型有（`load_file_backed`）；纯测搭的模型是 `None`，`/health`
-    /// 那三格随之为 `null`。对外报数走 [`ResidentRoomModel::load_summary`]。
     pub load: Option<RoomLoadReport>,
     pub built_at: std::time::Instant,
     meshes: Arc<MeshCache>,
@@ -394,7 +373,6 @@ pub(crate) struct ResidentStats {
     pub missing_panels: usize,
     /// 无几何的在册面板按**文件** dbnum 分组（Q20 (a)）：`/health` 拿它点名「来自未监听的
     /// 库」——哪些库未监听由读 `/health` 的那一侧对 `watch_scope` 说，这里只给数。
-    ///
     /// 键是文件库号（7997），不是面板 refno 的头一段（24381）：`watch_dbnums`、发布清单、
     /// 水位说的都是文件库号，照 refno 报既写错库号，又会把被监听库的面板诬成「未监听」。
     pub missing_panels_by_dbnum: BTreeMap<u32, usize>,
@@ -425,7 +403,6 @@ pub(crate) struct MeshWarmStats {
 impl ResidentRoomModel {
     pub(crate) fn input_version(&self) -> String {
         // Registration keywords and room-code parsing can change without an E3D
-        // save. Hash the actual calculation map as well as raw source topology.
         let mut rooms: Vec<_> = self
             .map
             .rooms
@@ -578,7 +555,6 @@ impl ResidentRoomModel {
     }
 
     /// 建模路上别处发现的缺口（启动预生成一块面板失败等）：原样追加，不去重、不排序——
-    /// 调用方按发生顺序给。
     pub(crate) fn with_problems(mut self, problems: impl IntoIterator<Item = String>) -> Self {
         self.problems.extend(problems);
         self
@@ -587,7 +563,6 @@ impl ResidentRoomModel {
     /// 一块在册面板此刻的世界盒：有几何就是它的盒；在保护集里 / 不在册 = `None`。只给 [`PanelDelta::between`]
     /// 填 `PanelMove` 用。此前这里还带着保护集成员的「上一次可用盒」（L1 的 `protected_bounds`）——反查拿它当旧盒去问
     /// 「离开的成员在哪」；2026-09-19 L1-P 之后离开的成员从库上按面板取（`room_reverse::durable_panel_members`），
-    /// 旧盒不再是反查的输入，那一份随之退役。
     pub(crate) fn current_bounds(&self, panel: RefnoEnum) -> Option<PanelBounds> {
         self.panels
             .get(&panel)
@@ -667,7 +642,6 @@ impl ResidentRoomModel {
     }
 
     /// 这块在册面板算在哪个**文件**库号名下：先看它归属的房间来自哪个文件，没有文件归属
-    /// （纯测模型）才退回 refno 的头一段。启动对比的回执按它给「无几何」分组
     /// （`room_startup::split_recalc_by_geometry`），与 [`ResidentStats::missing_panels_by_dbnum`] 同口径。
     pub(crate) fn file_of_panel(&self, panel: RefnoEnum) -> u32 {
         self.map
@@ -683,7 +657,6 @@ impl ResidentRoomModel {
     }
 
     /// 一块面板的世界坐标三角网，经共享缓存。失败逐条留着：调用方要按面板汇总
-    /// 「哪几块判不了」，与 `PanelMeshes::build` 同口径。
     pub(crate) fn panel_tri_meshes(
         &self,
         panel: RefnoEnum,
@@ -715,23 +688,13 @@ impl ResidentRoomModel {
 
     /// Materialize every unique geometry/placement used by this generation before it
     /// becomes visible, so that the per-root path never reads a `.mesh` it has not seen.
-    ///
     /// **面板级失败不阻代**（ADR-073 D9，2026-09-16）：一块面板的 `.mesh` 读不出 / 三角化失败，
-    /// 这块面板从有几何那一侧搬进 `missing_panels`（[`Self::demote_panel`]）、记一条缺口——
     /// 它此后是逐根写边的保护集成员，存量边不删不写；同一 `.mesh` 被别的面板共用时它们一并
     /// 搬走。有几何行却世界包围盒不可用的面板（`unusable_panels`）在 `assemble` 就已留痕，
     /// 这里不再把它们当阻断。此前这两类都整份 `Err` → resident `Blocked` → 之后每个任务的
     /// 全部根「room calculator unavailable」判死，与「一处输入缺失」的分量不成比例。
-    /// 只剩一种 `Err`：预热 worker 本身崩了（`JoinError`）——那是进程级故障，受影响的面板集
-    /// 不可知，按「房间体制没起来」处置。
-    ///
-    /// 并发走几何闸（S3.2）：[`resident_workers`] 个常驻 worker 从共享游标动态领取，
     /// `.mesh` 读取与 `TriMesh` 构建各在一张 [`run_gated_cpu`] 许可之内——预热与生成
     /// 路径共用同一份额度，`geometry_workers = 1` 即退化为旧实现那条串行预热。
-    /// 任务按缓存键排序后派发，失败清单的顺序与重跑一致。
-    ///
-    /// [`resident_workers`]: crate::fast_model::concurrency::resident_workers
-    /// [`run_gated_cpu`]: crate::fast_model::concurrency::run_gated_cpu
     pub(crate) async fn warm_meshes(&mut self, mesh_dir: &Path) -> Result<(), ResidentBuildError> {
         let mut work: HashMap<MeshKey, (RefnoEnum, String, Mat4)> = HashMap::new();
         let mut panels_of_key: HashMap<MeshKey, Vec<RefnoEnum>> = HashMap::new();
@@ -993,7 +956,6 @@ impl TopologyDiff {
 }
 
 /// 一块面板的世界盒（`[mins, maxs]`，f32），**按位**比较——它要随 [`RoomReferenceRefresh`] 一起 `Eq`，
-/// 而 f32 本身不是。盒来自 [`ResidentPanel::world_aabb`]（装模型时已按可用性筛过，没有 NaN）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PanelBounds(pub [[f32; 3]; 2]);
 
@@ -1033,7 +995,6 @@ impl Eq for PanelBounds {}
 /// 一块要反查的面板：`new` 管「进来的」成员（新盒里现在有谁，[`PanelDelta::query_boxes`] 只问它）；「离开的」成员
 /// 不问空间——库上此刻算在它名下的成员边就是精确答案（`room_reverse::durable_panel_members`，L1-P 2026-09-19）。
 /// `old` 是旧代里它此刻的盒（[`ResidentRoomModel::current_bounds`]，旧代在保护集 / 不在册 = `None`），**只给日志 /
-/// 用例看「从哪挪到哪」，反查不用它**——此前它是旧盒查询的输入（含 L1 带过来的上一次可用盒），随 L1-P 退役。
 /// 新那一边没几何（那一代里它在 `missing_panels` / 不在册）就是 `None`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PanelMove {
@@ -1043,14 +1004,8 @@ pub(crate) struct PanelMove {
 }
 
 /// 反向传播的输入（ADR-073 D13 反查，2026-09-17）：这一次换代面板那一侧**到底动了哪几块、盒在哪**。
-///
 /// 只在 [`ResidentRooms::install`] 里对着被换下的那一代算——两代同时在手的唯一时刻；随
-/// [`RoomReferenceRefresh::Rebuilt::panels`] 交给任务执行体。与 [`TopologyDiff`] 的分工：拓扑差只看
 /// 「房间 → 面板」的归属，这里在它之上**补几何**——同一块在册面板 `world_aabb` 或实例集变了（PANE 只动几何、
-/// 不动归属时拓扑差是空的，而它名下别的根的成员边正是这时候陈旧），并给每一块带上反查要用的盒。
-/// 三类各自的处置（D13 反查）：`renumbered` 改列不查空间；`removed` 清边不查空间、它名下的成员从库上取来重算归属；
-/// `recalc` 拿**新盒**去问空间「谁进来了」、拿库上此刻名下的成员边答「谁离开了」（[`Self::leaving_panels`]，L1-P），
-/// 命中的根逐根重算。旧盒不再是反查的输入（2026-09-19）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PanelDelta {
     /// 不在册了（`TopologyDiff::removed_panels`）：清它全部出边与 `room_panel_relate` 入边。
@@ -1085,7 +1040,6 @@ fn same_panel_geometry(before: &ResidentPanel, after: &ResidentPanel) -> bool {
 
 impl PanelDelta {
     /// 对着被换下的那一代算。`diff` 是同两代的 [`TopologyDiff`]（调用方已算好，不再算第二遍）。两边的盒都只认
-    /// 那一代此刻有几何的（[`ResidentRoomModel::current_bounds`]）；旧盒只给日志看，反查只用新盒 + 库上的成员边。
     pub(crate) fn between(
         old: &ResidentRoomModel,
         new: &ResidentRoomModel,
@@ -1110,8 +1064,6 @@ impl PanelDelta {
             });
         }
         // 几何变了的在册面板：两边都在册（新在册的已在 `recalc_panels` 里）、拓扑差没点到，但新代里它的几何
-        // 与旧代不同——包括旧代里没几何（保护集）而新代有了的：它旧位置里的成员（陈旧边）由库上此刻算在它名下的
-        // 成员边答（L1-P），不问旧盒。反过来（旧代有、新代没了）不进：新代里它在保护集，边不动、也算不出。
         for (panel, after) in &new.panels {
             if diff.recalc_panels.contains(panel) || diff.removed_panels.contains(panel) {
                 continue;
@@ -1138,8 +1090,6 @@ impl PanelDelta {
 
     /// 反查要拿去查空间的盒：`recalc` 的**新盒**——空间这一路只答「谁进来了」；「谁离开了」由库上此刻算在
     /// [`Self::leaving_panels`] 名下的成员边答（`room_reverse::durable_panel_members`，L1-P 2026-09-19），旧盒不再问
-    /// （此前是旧盒 ∪ 新盒，旧盒还要靠 L1 的 `protected_bounds` 补保护期——两样都退役了）。`removed` 不进：它的边按面板清、
-    /// 成员走 `leaving_panels`，不用问谁在里面。
     pub(crate) fn query_boxes(&self) -> Vec<Aabb> {
         self.recalc
             .iter()
@@ -1149,8 +1099,6 @@ impl PanelDelta {
     }
 
     /// 「离开的成员」要到库上按哪几块面板取（L1-P，2026-09-19）：`recalc` 里的每一块（动了 / 恢复了 / 换了房——此前算在它
-    /// 名下的成员都要重算归属）与 `removed` 不在册了的每一块（它的边按面板清掉之后，成员该落到别的房间里去——只清边不重算
-    /// 是漏算）。`renumbered` 不进：只改号，成员不动。按面板 refno 序、去重。
     pub(crate) fn leaving_panels(&self) -> Vec<RefnoEnum> {
         let mut panels: Vec<RefnoEnum> = self
             .recalc
@@ -1176,7 +1124,6 @@ impl PanelDelta {
 
 /// 一段换代：常驻从 `from_generation` 换到 `to_generation`，面板动了 `panels`（非空）。反查按 `panels` 的新盒问谁进来、
 /// 按库上此刻算在这些面板名下的成员边问谁离开（L1-P）；别的库的命中停放出去时这一段就是它们的 `from → to`。定向准入（`room_recompute::scope_for_task`）沿这些段
-/// 从库上那一代接到本任务冻的计算器代号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PanelSwap {
     pub from_generation: String,
@@ -1201,15 +1148,6 @@ fn short_generation(generation: &str) -> String {
 
 /// 换代段账本（审核 M1，2026-09-19）：**谁重建谁记**——每一次 [`ResidentRooms::install`] 对着被换下的那一代算出非空
 /// [`PanelDelta`] 就记一段 `from → to → panels`，任何任务的定向准入都能沿它接段、反查，不再只认自己那一次 `Rebuilt`
-/// 带回来的那一段。
-///
-/// 此前 `PanelDelta` 只活在做了重建的那一次 `refresh_before_task` 调用里：`/model/ensure`（UI「显示模型」）先探到
-/// composite 变了、做了重建，随后每个库的任务都是 `Unchanged` + 库上欠着 + 槽空 → 链断 → 全 MDB 每个库各整库一次；
-/// 截断窗口（大窗口的常态）跑不到收尾，自己那一段随任务丢掉，下一窗又是 `Unchanged` → 整库；没被命中的库看不到
-/// 「这一段与你无关」→ 整库。账本把这三种丢法都收了：段在账本里，谁来接都接得上。
-///
-/// 进程内、重启即丢——丢了是多算不漏算（③ 电平型触发兜底整库）；同 `from → to` 的再记一次替换旧的（同两代 = 同输入
-/// = 同一段，新的那份是同一次算法的重算）；空段不记（面板变化为空却换了代 = 换代另有原因，这一段说不了成员边，
 /// 准入照旧整库）；容量封顶，满了丢最早的。锁在 [`ResidentRooms`] 上，与两代模型同一把。
 #[derive(Debug, Clone)]
 pub(crate) struct SwapLedger {
@@ -1362,7 +1300,6 @@ pub(crate) async fn load_published(
 }
 
 /// Current MDB room inputs come exclusively from frozen E3D sources and local
-/// generation artifacts. A missing artifact regenerates only that panel root.
 pub(crate) async fn load_latest(
     hierarchy: RoomHierarchy,
     room_key_words: &[String],
@@ -1382,10 +1319,6 @@ pub(crate) async fn load_latest(
 
 /// Build the calculation view from frozen MDB files and e3d-model output for
 /// either serving face. `form` is only the resident slot selected by callers;
-/// topology and panel geometry never come from the database.
-///
-/// `policy`（Spec 036）：读缓存，还是分组与面板几何全部从设计文件重新生成（写回照旧）。装载顺手记的账
-/// （各读了多少缓存 / 重做了多少、认定漏斗、现行规则）挂在模型上，哪条路装的都是同一套数。
 async fn load_file_backed(
     form: ResidentForm,
     hierarchy: RoomHierarchy,
@@ -1461,7 +1394,6 @@ struct PanelPreload {
     records: Vec<crate::fast_model::model_memory_store::ProjectedGeometry>,
     /// 一块面板一条（或一个文件一条，当整个文件的 E3D 服务都起不来时）：
     /// `dbnum=… panel=… stage=panel-preload reason=…`。没拿到几何的面板在 `assemble` 里
-    /// 自然落进 `missing_panels`（一条几何行都没有），这里只补原因。
     problems: Vec<String>,
     /// 每块在册面板的几何是怎么来的：读缓存 / 重新生成 / 失败（Spec 036）。
     provenance: PanelProvenance,
@@ -1513,7 +1445,6 @@ where
         let mut missing_parsed = Vec::new();
         let mut cached_count = 0usize;
         // 工件查找是纯 IO（读 JSON + 逐记录网格在盘校验），逐面板互不依赖：两轮查找都按
-        // par_iter 收集、按面板序折回，append 序与串行版逐字一致。
         use rayon::prelude::*;
         let panels_parsed: Vec<_> = panels
             .iter()
@@ -1549,8 +1480,6 @@ where
             }
         }
         // 内容签名二查：版本键全失效时（文件代数变了但面板子树可能一个位置没动）再按
-        // 「子树元素位置」找——扫一次冻结会话的索引头部，比 229 块全量重生成便宜得多。
-        // 签名由生成侧在「读面 ⊆ 子树」时写进工件；读面越界的根永远没有签名键，照旧 miss。
         if reads_cache && !missing_parsed.is_empty() {
             let sig_started = Instant::now();
             if let Ok(index) = crate::fast_model::e3d_model_service::scan_index_cached(
@@ -1596,7 +1525,6 @@ where
                     }
                 }
                 // 同代内再查直接走版本键，自愈成一次签名 miss 的代价；写盘互不依赖，
-                // 229 块串行 fsync 太亏，并行写、顺序无关。
                 healed.par_iter().for_each(|(root, commit)| {
                     let _ = model_artifact::store(cache_dir, &target_hash, *root, commit);
                 });
@@ -1622,12 +1550,9 @@ where
 }
 
 /// 在册面板的几何：磁盘工件命中就用，没命中的按文件调 e3d-model 现生成。
-///
 /// **一块面板生成失败不再整份 Err**（ADR-073 D9，2026-09-16）：记一条缺口、这块面板没有几何行
 /// → `missing_panels` → 保护集；一个文件的 E3D 服务起不来（缺 CATA 依赖等）也只让这个文件的
 /// 全部在册面板缺几何、记一条缺口。此前任一失败都让 `try_join` 整份 Err → resident `Blocked`
-/// → 之后每个任务的全部根判死。仍是 Err 的：MDB 来源枚举不出、令牌重开校验失败、生产者本身
-/// 崩掉（不是逐根的失败回执而是 `generate_frozen_roots` 自己 Err）——房间体制没起来。
 async fn preload_panel_projection(
     tokens: &[String],
     map: &RoomPanelMap,
@@ -1827,7 +1752,6 @@ async fn preload_panel_projection(
                     );
                     model_artifact::store(&cache_dir, &input, result.root, &commit)?;
                     // 生成侧证实过读面 ⊆ 子树时，同一份工件再挂内容签名键：
-                    // 下一个窗口文件代数变、子树位置没变，按签名键照样命中。
                     if let Some(subtree_sig) = &commit.panel_signature {
                         let signature_input =
                             crate::fast_model::e3d_model_service::panel_signature_input(
@@ -1887,19 +1811,13 @@ async fn preload_panel_projection(
     })
 }
 
-// ---------------------------------------------------------------------------
 // 启动参照（Q9 (a)）与启动对比（Q3 / Q6 / Q7；臂表按共识 d-42，
-// `docs/plans/2026-09-08-room-startup-compare-and-apply-plan.md` §4.1 / §4.3）。
 // 应用侧（按 diff 删 / 重算 / 改列、接进 `lib.rs` 启动段）在 `room_startup.rs`（S2 / S3）。
-// ---------------------------------------------------------------------------
 
 /// 上次成功结算所依据的那组文件版本与拓扑摘要，落在 `room_build:main.resident_reference`。
-///
 /// **两形态同一条路**（d-42）：`tokens` 是那一份拓扑依据的每个文件版本——两形态都是各 DESI
 /// 的冻结令牌；启动对比按它们从 `room_topology_source` 的磁盘分片合成「旧」那份再 diff。
 /// `key` 是形态自己的身份键（两形态都是文件版本 composite），只用来判「同一组文件版本、
-/// 拓扑却不同 = 库被恢复 / 手改」；`digest` 是内容摘要，先比它。
-/// 三样都不是时间：`settled_at` 只给 `/health` 与日志看，不参与判定。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ResidentReference {
     pub form: String,
@@ -2107,8 +2025,6 @@ impl StartupRoomPlan {
 }
 
 /// 纯函数：参照 + 现状 + 参照合成的旧视图 → 计划。三层版本按序比（d-42）：先比内容摘要
-/// （`digest`），相等就零写入；不等再看身份键（`key`）——同键 = 同一组文件版本拓扑却不同，
-/// 只能是库被动过；键不同才是真的有文件前进，拿 `reference_map`（调用方按参照令牌从分片合成
 /// 的旧视图）diff。`reference_map` 只在走到最后一臂时才被看；读不回来传 `Err(原因)`。
 pub(crate) fn plan_startup(
     reference: Option<&ResidentReference>,
@@ -2201,7 +2117,6 @@ impl ResidentRooms {
     }
 
     /// **归属路径唯一允许的取法。** 摄入 → `published`，读透 → `latest`；摄入形态拿不到
-    /// `latest`，这是原则 1 的落点。
     pub(crate) fn for_membership(&self, face: DataFace) -> Option<Arc<ResidentRoomModel>> {
         self.slot(ResidentForm::for_face(face)).current.clone()
     }
@@ -2215,8 +2130,6 @@ impl ResidentRooms {
     }
 
     /// 整份换代：新的进当前、当前退上一代、再往前的丢掉。返回与上一代的拓扑差与面板变化
-    /// （[`PanelDelta`]，反向传播的输入——这里是两代同时在手的唯一时刻）；面板变化非空就顺手记进换代段账本
-    /// （[`SwapLedger`]，谁重建谁记，M1 2026-09-19）。
     pub(crate) fn install(&mut self, model: ResidentRoomModel) -> InstallOutcome {
         let slot = self.slot_mut(model.manifest.form);
         let model = Arc::new(model);
@@ -2288,12 +2201,8 @@ impl ResidentRooms {
 
     /// 「重新初始化房间模型」的进程内清理（Spec 036 FR-003）：两种形态的两代模型、面板网格缓存、换代段账本
     /// 一起放掉，回到进程刚起来、还没建过模型的样子。返回放掉了什么。
-    ///
-    /// 网格缓存**换一份新的**、不就地清空：已开工的任务手里那台计算器还指着旧的那份，让它按旧模型算完
     /// （之后逐库重算会把那个库整库重写）；新模型从空缓存建起，一块旧网格都拿不到。账本清空与进程重启等价：
     /// 之后接不上段的库一律整库重算（`room_recompute::scope_for_task`），只会多算、不会漏算。
-    ///
-    /// 字段逐个点名解构：以后加了新的常驻状态，这里编不过，逼着人决定它该不该跟着清。
     pub(crate) fn forget_all(&mut self) -> ForgottenRooms {
         let Self {
             published,
@@ -2384,9 +2293,7 @@ async fn warm_for_install(
     }
 }
 
-// ---------------------------------------------------------------------------
 // 换代点（P2）：每轮 drain 进串行锁之后按身份键懒判，键变了才整份重建。
-// ---------------------------------------------------------------------------
 
 /// [`ensure_current`] 的回执。
 pub(crate) struct EnsureOutcome {
@@ -2399,12 +2306,7 @@ pub(crate) struct EnsureOutcome {
 }
 
 /// 身份探针：只算「此刻这一路是哪一组文件版本」，不读拓扑、不读几何。
-///
 /// 两形态同一把键：各 DESI 的冻结令牌摘要（`room_topology::latest_frozen_sources`），与
-/// [`load_latest`] / [`load_published`] 的 composite 同源（发布清单键随 ADR-062 作废）。
-/// 不许在这里另起一套键——键漂了就是每轮都以为文件变了、每轮整份重建。
-///
-/// 回 `Option` 是历史签名：如今两形态都能算出键，不再有「没有发布清单」这一档。
 async fn probe_manifest(
     form: ResidentForm,
     hierarchy: RoomHierarchy,
@@ -2418,16 +2320,9 @@ async fn probe_manifest(
 }
 
 /// 换代点（P2）：把这一路的当前模型对齐到此刻那一组文件版本，交回归属路径要用的那份。
-///
 /// **调用方必须已持 `spatial_state::lock_spatial_serial()`**（源码钉
 /// `the_generation_swap_happens_inside_the_spatial_serial_lock`）。换代、本轮读任务、写归属边
-/// 要落在同一段串行区里：算到一半模型被换掉就是拿旧拓扑写新边，而且两边都不报错。
-///
-/// 身份键没变是常路——除探针那一次查询 / 一遍文件版本，不再有任何 I/O，直接复用当前那份
-/// `Arc`。键变了才整份重建（原则 1：不逐条修补），新的进当前、当前退上一代。
-///
 /// `None` = 摄入侧没有发布清单，**不是失败**：调用方回到今天的读法。建不起来才是 `Err`
-/// （[`ResidentBuildError`]），那时按原则 2 止步、不动存量边。
 pub(crate) async fn ensure_current(
     face: DataFace,
     hierarchy: RoomHierarchy,
@@ -2513,17 +2408,14 @@ async fn ensure_current_inner(
     }))
 }
 
-// ---------------------------------------------------------------------------
 // 房间初始化（第 5 轮 Q17–Q20）：启动最前段建模，MDB 全部 DESI，不看 watch_dbnums。
 // `lib.rs::initialize_resident_rooms_at_startup` 在空间树装载之后、watcher / worker 之前调
 // [`initialize_at_startup`]（P3-b）；门只剩编译期 `project_hd` / `project_hh` 特性。
-// ---------------------------------------------------------------------------
 
 /// 一个 MDB 设计库文件在本次初始化里清单行的去向（摄入形态）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ManifestAction {
     /// 归文件轮次管（被监听）：清单行一个字不动，哪怕陈旧——它的几何随轮次一起发布，
-    /// 替它前进 token 会把陈旧几何贴上新标签（ADR-062）。
     OwnedByRounds,
     /// 不归轮次管、清单行已在文件最新会话：保留。
     Current,
@@ -2566,8 +2458,6 @@ pub struct StartupInitOutcome {
     /// 摄入：这次真的前进 / 新增了的行 `(dbnum, sesno, 冻结耗时 ms)`；读透：每个令牌的冻结耗时。
     pub frozen: Vec<(u32, u32, u128)>,
     /// 摄入：清单前进没按计划走完的话——事务没提交（基线没建成 / 有在途文件轮次 / 冻结失败，
-    /// 此时 `frozen` 为空、清单还是旧的）或事务已提交而快照头没持久化（`frozen` 已填、清单是
-    /// 新的）。两种都不拦建模。
     pub advance_warning: Option<String>,
     pub model: Arc<ResidentRoomModel>,
     /// 与被换下的那一代的在册视图之差——`ResidentRooms::install` 顺手算的那一份，原样带出来
@@ -2667,7 +2557,6 @@ impl StartupInitOutcome {
 
     /// 这次初始化覆盖到的 MDB 设计库号（`/health.mdb_dbnums_expected` 的来源）：摄入 =
     /// 清单去向表里的每个文件；读透 = 冻结令牌的每个文件。启动只探一次（§2.1），进程内
-    /// 之后的换代不再重新枚举 MDB。
     pub fn expected_dbnums(&self) -> Vec<u32> {
         if !self.steps.is_empty() {
             self.steps.iter().map(|step| step.dbnum).collect()
@@ -2680,7 +2569,6 @@ impl StartupInitOutcome {
 }
 
 /// 启动房间初始化（Q17 (a)）。只做建模与写分片 / 清单，**不写归属边、不写 `resident_reference`**。
-///
 /// 调用方（`lib.rs::initialize_resident_rooms_at_startup`）只在具备编译期 `project_hd` / `project_hh` 特性时调，其余门
 /// 一道不看（Q18 (a)）；`ownership` 是它按 `watch_scope` 算好的「哪些库归文件轮次管」——本模块
 /// 不认识 `watch_scope`。建不起来整份 `Err`（[`ResidentBuildError`] 可 `downcast_ref`），调用方
@@ -2771,7 +2659,6 @@ async fn initialize_file_backed_at_startup(
 }
 
 /// 读透形态：`load_latest`（本就全 MDB）→ 每个令牌冻分片 → 装进单例。读透没有清单，
-/// `owned_by_rounds` 用不上。
 async fn initialize_latest_at_startup(
     hierarchy: RoomHierarchy,
     room_key_words: &[String],
@@ -2809,9 +2696,7 @@ async fn initialize_latest_at_startup(
     })
 }
 
-// ---------------------------------------------------------------------------
 // 启动初始化的结局：进程内一份给 /health，`room_build:main.resident_blocked` 一格给事后查库。
-// ---------------------------------------------------------------------------
 
 pub const RESIDENT_MODEL_UPDATING: &str = "RESIDENT_MODEL_UPDATING";
 
@@ -2887,9 +2772,6 @@ pub fn mark_loading(phase: impl Into<String>) {
 }
 
 /// 一份装好的模型对应的生命周期（ADR-073 D8–D10）：没有缺口 = `Ready`；带缺口 = `Degraded`
-/// ——模型在、计算器照常冻，只是 `problems` 点名的面板 / 库不在承诺内。纯函数，`/health` 与
-/// 单测直接喂。`generation` 是**计算输入的摘要**（[`ResidentRoomModel::input_version`]，与
-/// `MemoryRoomCalculator::resident_generation` 同一个字串），不是文件版本 composite（D12）。
 pub(crate) fn lifecycle_for(model: &ResidentRoomModel) -> ResidentLifecycle {
     if model.problems.is_empty() {
         ResidentLifecycle::Ready {
@@ -2933,7 +2815,6 @@ fn mark_ready(model: &ResidentRoomModel) {
 
 /// 建模本体失败 = `Blocked`：没有可信的当前代。`Degraded` 从 2026-09-16 起专指「装好了、带缺口」
 /// （[`lifecycle_for`]），不再兼任「上一代还在、新代没建成」——那一档只有换代点会产生，而换代点
-/// 已无生产调用方；即便有，§4.2 也不许拿旧代为新会话写边，所以这里不看有没有上一代。
 fn mark_failed(error: &anyhow::Error) {
     record_failure(format!("{error:#}"));
     set_lifecycle(ResidentLifecycle::Blocked {
@@ -2971,14 +2852,8 @@ fn record_failure(reason: String) {
 }
 
 /// 业务 ready 门（完成定义 #5）：初始化未完成时，会写房间边的入口不许动手——返回
-/// 结构化 `UPDATING`，调用方按可重试处置，不拿半份模型（或与初始化交错的实时行）写边。
-///
-/// 开关判定不在调用方（源码钉 `the_full_rebuild_entry_never_takes_the_resident_model`：
 /// `room_model.rs` 不许出现 `room_resident_model()`），而在状态机里：`Disabled` /
 /// `Unsupported` 就是「本进程没有 resident 体制」，放行走今天的路；`Loading` / `Blocked`
-/// 是「有体制而这一刻没有可信的当前代」，`UPDATING`。**`Degraded` 放行**（ADR-073 D10，
-/// 2026-09-16）：它是「装好了、带着已点名的缺口」——缺几何的面板在保护集里、缺文件的库不在册，
-/// 计算器照常冻；此前把它也拦住，一处输入缺失就让之后每个任务的全部根判死。
 pub(crate) fn ensure_ready() -> anyhow::Result<()> {
     match lifecycle() {
         ResidentLifecycle::Disabled { source }
@@ -3007,11 +2882,9 @@ pub(crate) fn ensure_ready() -> anyhow::Result<()> {
 /// `/health.room_build.resident.progress`：这一次 / 正在进行的 resident 构建的进度快照。
 /// 只计数——`Loading` 期间实时前进，翻篇后留最后一帧给事后对账与客户端进度条。
 /// 唯一的决策用途是重建准入借 `edge-recompute` 的 done/total 判断上一趟逐库重算
-/// 是否还在飞（#53）：只看那一段的完成计数，其余计数仍只报数、不做决策。
 /// 各段各有一对 done/total：`source-snapshot` 数 MDB 设计库文件，`panel-generate` 数要从设计文件生成的
 /// 在册面板（确有待生成的才有这一段，Spec 036），`mesh-warm` 数唯一网格键，
 /// `edge-recompute` 数整库房间边重算的库数（「重新生成房间」菜单收尾的那一段，生命周期已回
-/// `Ready`、不进 `ensure_ready` 的拦截面）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ResidentProgress {
     /// 进度属于哪个阶段（与 `Loading.phase` 同一串字面，`edge-recompute` 例外：那段在 `Ready` 下跑）。
@@ -3033,14 +2906,8 @@ pub struct ResidentProgress {
     pub dbnums_done: usize,
     pub dbnums_total: usize,
     /// `edge-recompute` 这一趟**在飞**：这一格不是展示，是准入判据。
-    ///
     /// 为什么不能只凭 `phase` 与逐库计数判在飞（2026-10-15）：那一趟跑在 `Ready` 下，而任务
     /// 开工前对齐的换代（`refresh_before_task` → `initialize_file_backed_at_startup` →
-    /// `mark_loading`）会把展示帧**清零重写成别的相位**——换代一过闸就被抹开，第二趟
-    /// 「重新生成房间」踩着第一趟的逐库循环进来，两趟交错清边、互相覆盖盖章（#53 的老面孔）。
-    /// 展示帧可以清零，这一格不许：[`reset_progress_in`] 清零时从被换掉的那帧**接手**这个事实。
-    /// 所有权只有一个：[`RoomRebuildFlight`] 的守卫——开工立起、`Drop` 放下（正常返回、`?`、
-    /// panic 展开都走同一条路）。展示帧停在「死在哪一步」是如实，准入不许拿它当判据。
     pub edge_recompute_in_flight: bool,
 }
 
@@ -3063,11 +2930,8 @@ fn reset_progress(phase: &str) {
 }
 
 /// 把指定的进度槽清零重记（生产用全局槽，测试用本地槽）。
-///
 /// 清零**不抹在飞**（2026-10-15）：换代装载走的就是这条清零（`mark_loading("mesh-warm")`），
 /// 展示帧换走之后 `edge-recompute` 那一趟可能还在跑。接手只读 [`RoomRebuildFlight`] 立的那一格
-/// （第五笔）：相位与计数是展示——停在中途也可能只是那一趟炸在循环里，谁也不会再改它；拿展示
-/// 当「还在飞」等于把重建口焊死到进程重启
 /// （`room_rebuild_regression_a_frame_frozen_by_a_panicked_loop_is_not_a_lifetime_sentence`）。
 fn reset_progress_in(progress: &RwLock<ResidentProgress>, phase: &str) {
     let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
@@ -3081,13 +2945,9 @@ fn reset_progress_in(progress: &RwLock<ResidentProgress>, phase: &str) {
 }
 
 /// 第三段「在飞」的守卫：**开工即立、销毁即放**。
-///
 /// [`ResidentProgress::edge_recompute_in_flight`] 是准入判据，重建闸由它重开。手工成对地
-/// 「立 / 放」在正常返回的那条路上够用，但逐库循环或收尾里 panic 展开时那次「放」根本走不到：
 /// 此后每一枚 `POST /api/v1/rooms/rebuild` 都 409「正在重建中」，直到进程重启（2026-10-15，
-/// 第三处未闭面的收口——上一趟炸在循环里，展示帧如实停在半路，而准入曾拿它当判据）。
 /// 守卫把这一格的所有权绑在作用域上：`run_rooms_rebuild` 让它活到函数末尾（收尾之后）落下去，
-/// 闸必然重开；「那一格立起来之前」也不再有缝——相位 / 库数 / 在飞由开工那一次一起就位。
 #[must_use = "守卫一落就放开重建准入闸：它要活到第三段（含收尾）走完"]
 pub struct RoomRebuildFlight<'a> {
     slot: &'a RwLock<ResidentProgress>,
@@ -3100,8 +2960,6 @@ impl Drop for RoomRebuildFlight<'_> {
 }
 
 /// 第三段开工：换段名（只改相位、不动生命周期——那一段跑在 `Ready` 下，换代已装上、生成照常
-/// 放行，不能用 `mark_loading` 把它拉回 `Loading` 拒生成）、报要重算的库数、立起「在飞」，
-/// 返回守卫（见 [`RoomRebuildFlight`]）。
 pub fn start_edge_recompute(total: usize) -> RoomRebuildFlight<'static> {
     start_edge_recompute_in(progress_slot(), total)
 }
@@ -3147,11 +3005,8 @@ fn note_source_file_done_in(progress: &RwLock<ResidentProgress>) {
 pub const PANEL_GENERATE_PHASE: &str = "panel-generate";
 
 /// 面板预生成报数：这一轮确有 `total` 块在册面板要从设计文件生成（没命中缓存的，或「全部重新生成」）。
-/// `total == 0` 什么都不做——全部命中缓存的那一轮没有这一段，阶段序列与此前一样（Spec 036 FR-040）。
-///
 /// 正在装载（启动首建 / 重新初始化房间模型，生命周期是 `Loading`）时换段：生命周期相位与进度帧一起换成
 /// `panel-generate`。任务开工前对齐的重建跑在 `Ready` / `Degraded` 下，这里不许把它拉成 `Loading` 拒生成
-/// ——那条路只报数、不换段（它的源文件计数也是这么报的）。
 pub(crate) fn note_panel_generate_total(total: usize) {
     note_panel_generate_total_in(lifecycle_slot(), progress_slot(), total);
 }
@@ -3218,7 +3073,6 @@ pub(crate) fn note_mesh_warm_failed(failed: usize) {
 }
 
 /// 第三段开工的账：报要重算的库数、立起「在飞」。只有 [`start_edge_recompute_in`] 会走它；
-/// 放开走 [`RoomRebuildFlight`] 的 [`Drop`]，没有第二个写者（2026-10-15）。
 fn note_recompute_dbnums_total_in(progress: &RwLock<ResidentProgress>, total: usize) {
     let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
     slot.dbnums_total = total;
@@ -3236,7 +3090,6 @@ pub fn note_recompute_dbnum_done() {
 
 /// `edge-recompute` 段收工：放下「在飞」——重建准入闸由它重开。生产里只有
 /// [`RoomRebuildFlight`] 的 [`Drop`] 走这条路（正常返回、`?`、panic 展开同一条）；
-/// 测试可以直接调它（2026-10-15）。
 fn note_edge_recompute_finished_in(progress: &RwLock<ResidentProgress>) {
     progress
         .write()
@@ -3247,13 +3100,8 @@ fn note_edge_recompute_finished_in(progress: &RwLock<ResidentProgress>) {
 /// 「重新生成房间」（`POST /api/v1/rooms/rebuild`）的开闸门：一把锁里「判 + 翻」——
 /// 已是 `Loading`（startup 首建 / 上一趟重建 / 开工前对齐的换代）就不放第二趟进；
 /// 上一趟已翻 `Ready` 但逐库边重算（`edge-recompute`）还没跑完，同样不放——那一段
-/// 在 `Ready` 下跑，只看生命周期会漏守，两趟交错会互相清边、覆盖盖章（#53）。在飞判据是
 /// [`ResidentProgress::edge_recompute_in_flight`]（[`RoomRebuildFlight`] 持有）：同期的换代
-/// （`mark_loading`）会清零展示帧，拿相位当判据会被它抹开；反过来，循环里炸掉之后停在半路的
-/// 展示帧同样不是判据——它会把重建口焊死到重启（2026-10-15）。
 /// 其余各态（含 `Blocked`、`Degraded`）都许进：这一按就是让人把坏掉的那代换掉。
-///
-/// 放进来时交回一张凭据（[`RebuildTicket`]，Spec 036）：里面是被换下的那一帧——清理提交之前中止，要把它原样放回去
 /// （[`RebuildTicket::restore_displaced`]）——和这一趟的独占（[`RebuildExclusive`]）。`None` = 没放进来。
 /// 起步阶段是 `clear`——重新初始化的第一步是清理。
 pub fn try_begin_rebuild() -> Option<RebuildTicket> {
@@ -3270,14 +3118,10 @@ pub fn try_begin_rebuild() -> Option<RebuildTicket> {
 static REBUILD_EXCLUSIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 「重新初始化房间模型」一趟的独占（Spec 036）。取到 = 此刻没有别的一趟在做；放下（`Drop`）= 这一趟走完了。
-///
 /// 为什么闸门只看生命周期与「在飞」不够：占门之后、后台任务拿到 [`refresh_lock`] 之前，一趟在占门之前就开始了的
 /// 开工前对齐收尾时会按它自己的结果改写生命周期——闸门写的 `Loading` 被盖成就绪。那一小段里生命周期不是
 /// `Loading`、逐库重算也还没开始，第二次触发能过闸；两趟随后一前一后拿锁，后一趟的清理落在前一趟的逐库重算
-/// 中间（#53 那种交错）。所以「有一趟在做」单独记一格，不随生命周期被人改写。
-///
 /// 同一格也是生成入口的判据（[`rebuild_in_progress`]）：从触发到逐库重算结束，经接口触发的生成一律不接
-/// （FR-031）——上面那一小段里生命周期是就绪，只看生命周期同样会漏。
 pub(crate) struct RebuildExclusive(());
 
 impl RebuildExclusive {
@@ -3303,8 +3147,6 @@ pub fn rebuild_in_progress() -> bool {
 
 /// 启动补齐（Spec 036 FR-033，`room_reinit::complete_at_startup`）接着做上一次没做完的重新初始化时，取的是同一份
 /// 独占：补齐期间再触发的那一趟过不了闸（[`try_begin_rebuild`] 先取独占），经接口触发的生成同样不接
-/// （[`rebuild_in_progress`]）。不翻生命周期——启动装上的模型就是补齐要用的那一份。
-///
 /// 取不到 = 此刻已经有一趟重新初始化在做：它会从清理重新来过，补齐让位。
 pub(crate) fn try_resume_rebuild() -> Option<RebuildExclusive> {
     RebuildExclusive::try_take()
@@ -3318,19 +3160,13 @@ pub struct RebuildTicket {
 
 impl RebuildTicket {
     /// 拿到 [`refresh_lock`] 之后重申「初始化中 · 清理」，并记下此刻真正被换下的那一帧（Spec 036 S0）。
-    ///
     /// 占门在 HTTP 入口里同步做（好立刻回 202 / 409），之后才等这把锁。占门那一刻已经过了自己那道再查、
-    /// 正在重建的开工前对齐，会在这段等待里把展示帧换成它的相位，收尾时把生命周期写成它自己的结局
-    /// （就绪 / 有缺口 / 未通过）。拿到锁时那一趟已经走完：生命周期若已不是 `Loading`，就是被它改写过——
-    /// 此刻的状态才是真正要换下的那一帧（它可能刚装上新的一代），中止时放回去的是它，不是占门时记下的那份。
-    /// 仍是 `Loading` = 没人改写过，沿用占门时那一份。两种情况都把进度帧清零重记成 `clear`。
     pub fn reassert_loading(&mut self) {
         self.displaced =
             reassert_rebuild_loading_in(lifecycle_slot(), progress_slot(), self.displaced.clone());
     }
 
     /// 清理提交之前中止：把被换下的那一帧放回去（见 [`DisplacedState`]）。独占不在这里放——它跟着凭据，
-    /// 到后台任务走完（回执落定）才放下。
     pub fn restore_displaced(&self) {
         restore_displaced_in(lifecycle_slot(), progress_slot(), self.displaced.clone());
     }
@@ -3346,7 +3182,6 @@ fn try_begin_rebuild_in(
         return None;
     }
     // 只看「在飞」那一格（2026-10-15 第五笔）：相位 + 计数是展示——循环里 panic 展开之后那一帧
-    // 会如实停在半路（此后谁也不会再改它），拿它当判据等于把重建口焊死到进程重启。
     let displaced_progress = progress
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -3367,7 +3202,6 @@ fn try_begin_rebuild_in(
 }
 
 /// 「重新初始化房间模型」占门时被换下的那一帧：生命周期 + 进度帧（Spec 036 FR-005 / D1）。
-///
 /// 库内清理提交之前的任何失败（清单来源读不出来、盘上缓存删不掉、清理事务没提交）都是「什么都没毁」：
 /// 旧房间数据与旧模型原样，状态也要原样——[`RebuildTicket::restore_displaced`] 把这一帧放回去。清理一旦提交就不再用它，
 /// 此后的结局由 [`record_startup_init`] 按新模型写。
@@ -3397,7 +3231,6 @@ fn restore_displaced_in(
 }
 
 /// 重申「初始化中 · 清理」，交回此刻真正被换下的那一帧：生命周期仍是 `Loading` 就沿用传进来的那份，否则换成
-/// 此刻的状态。生产走 [`RebuildTicket::reassert_loading`]（全局槽，缘由写在那里），测试拿本地槽直接调。
 fn reassert_rebuild_loading_in(
     lifecycle: &RwLock<ResidentLifecycle>,
     progress: &RwLock<ResidentProgress>,
@@ -3427,10 +3260,6 @@ fn reassert_rebuild_loading_in(
 /// 「重新生成房间」的重建本体（**不翻生命周期**）：与启动段同一份口径
 /// （`ResidentInputs::configured` 取配置 → 与 [`initialize_at_startup`] 同一个装载器建模并装进单例）。
 /// 生命周期何时翻由调用方定：「重新生成房间」要在 [`record_startup_init`] 翻 `Ready`
-/// 之前把两张房间边表清掉——`Loading` 还拦着生成，不会有人把新边写进来再被清掉。
-///
-/// 与启动段的差别只在 `policy`（Spec 036）：启动恒读缓存；这里由调用方定——「全部重新生成」时分组与
-/// 面板几何的缓存一律不读、只认设计文件，生成之后照旧写回。
 pub async fn rebuild_resident_model(
     policy: RoomLoadPolicy,
 ) -> anyhow::Result<StartupInitOutcome> {
@@ -3547,9 +3376,7 @@ pub async fn record_startup_init(result: Result<&StartupInitOutcome, &anyhow::Er
     }
 }
 
-// ---------------------------------------------------------------------------
 // 任务开工前对齐（ADR-073 D12，2026-09-16）：常驻模型不再是「启动建一次、进程活多久用多久」。
-// ---------------------------------------------------------------------------
 
 /// 常驻模型的配置输入：层级口径、房间关键字、房间名校验、网格目录。启动段与任务开工前对齐
 /// 共用这一份，免得两处各抄一遍再悄悄分家。`None` = 本进程没有 resident 体制
@@ -3589,8 +3416,6 @@ pub(crate) enum RoomReferenceRefresh {
         key: String,
         generation_changed: bool,
         /// 装上的这一代的计算输入摘要（`input_version`）——这一段换代的 `to`。反向传播的准入拿它对本任务
-        /// 冻好的计算器代号（2026-09-19 H1）：不等 = 对齐与冻计算器之间常驻又换了一代（`/model/ensure` 并发对齐），
-        /// 这一段面板变化说不了「库上 → 此刻」的全部欠账，退整库；此前准入默认它就是此刻的常驻代号。
         generation: String,
         /// 被换下的那一代的计算输入摘要（`input_version`）；此前没建成时为 `None`。反向传播的准入拿它对
         /// 库上 `model_room_generation`：相等 = 库上的边对齐到上一代，这一次换代的面板变化就是全部欠账。
@@ -3605,7 +3430,6 @@ pub(crate) enum RoomReferenceRefresh {
     Failed { error: String, kept_previous: bool },
     /// 同一文件版本下上一次重建刚失败、冷却期未到（[`RebuildBackoff`]，审核 P3-6）：这一轮**不重建**，按上一次的
     /// 结论继续——手上有旧的就用旧的（`Degraded` 照旧），没有仍 `Blocked`。`failures` 是同一 composite 下已连续
-    /// 失败几次，`retry_in_ms` 是冷却期还剩多久；`error` 是上一次的失败原因。生命周期与 `last_failure` 都不再动。
     Deferred {
         key: String,
         error: String,
@@ -3680,20 +3504,14 @@ fn refresh_lock() -> &'static tokio::sync::Mutex<()> {
 
 /// 「重新初始化房间模型」借开工前对齐的那把串行锁（Spec 036 S0）：持着它清理、重新生成、装上新模型，
 /// 期间没有任何一趟开工前对齐能装上自己建的模型、把状态改回就绪（[`refresh_before_task`] 拿到锁会再查一遍）。
-///
 /// **持锁期间不许拿库任务锁**：持着库任务锁等对齐的任务会与它互相等死——逐库重算开始之前必须放开。
 pub async fn hold_refresh_lock() -> tokio::sync::MutexGuard<'static, ()> {
     refresh_lock().lock().await
 }
 
 /// 同一文件版本下重建刚失败过的退避账（审核 P3-6，2026-09-17）。
-///
 /// 探针给出的 composite 就是重建的全部输入（MDB 成员清单 + 每个 DESI 的最新会话 + 令牌）：composite 没变、上一次
 /// 重建却没成，多半是同一个原因再失败一次——启动 `Blocked` 且原因持续（MDB 读不了、某个 DESI 文件打不开）时，
-/// 此前每个任务开工都整份重建再失败：O(全部文件) 的空转加一条一模一样的 `last_failure`。现在同一 composite 下连续
-/// 失败按指数退避（[`REBUILD_BACKOFF_BASE`] 起、每次翻倍、[`REBUILD_BACKOFF_CAP`] 封顶），冷却期内的任务开工不再
-/// 重建、按上一次的结论继续（[`RoomReferenceRefresh::Deferred`]）；composite 变了（文件真前进了 = 输入变了）立刻
-/// 再试，成了就清账。**不是永久跳过**：暂时性故障（文件被别的写者锁着、盘暂时读不到）冷却期一到照样自愈，
 /// D12「启动时的暂时性故障不再要重启才能恢复」不变。只在持 [`refresh_lock`] 时读写；进程重启表是空的。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RebuildBackoff {
@@ -3782,23 +3600,13 @@ fn set_rebuild_backoff(state: Option<RebuildBackoff>) {
 }
 
 /// 任务开工前把常驻房间模型对齐到**此刻的文件版本**（ADR-073 D12）。
-///
 /// 探针便宜（[`crate::fast_model::room_topology::latest_frozen_sources`]：成员清单 + 每个 DESI
-/// 的最新会话 + 令牌，不装 schema、不读拓扑、不读几何），composite 与装好的那份相同就是常路，
 /// 零 I/O 之外零成本；变了才整份重建——两层缓存（`room-groups-v2` 磁盘工件 / GroupCache 按文件令牌、
 /// `room-input-cache` 面板几何按文件的 `initialization_target_hash`）让没变的文件只付重开校验的钱，
 /// 真正重算的只有前进了的那几个文件的拓扑与面板几何。装载在 `lock_spatial_serial` 里整份替换
 /// （[`initialize_file_backed_at_startup`]），已开工的任务手里的 `Arc` 不受影响——D1「任务期间不换代」
-/// 说的是每个任务自己那份引用。
-///
 /// 并发的任务开工共用一把 [`refresh_lock`]：第二个到的等第一个重建完，再探一次 composite、多半直接
-/// `Unchanged`。重建失败**不**让任务失败：留着旧的那份继续算、生命周期 `Degraded` 记一条
 /// `stage=refresh`（[`lifecycle_after_refresh_failure`]）；此前就没建成（启动 `Blocked`）而这次成了，
-/// 就是自愈——启动时的暂时性故障不再要重启才能恢复。原因持续时不每个任务都重建一遍：同一 composite 下
-/// 连续失败按指数退避（[`RebuildBackoff`]），冷却期内回 `Deferred`、按上一次的结论继续；composite 变了立刻再试。
-///
-/// 会话口径：文件**最新**（ADR-054 Q1 未钉住 = 最新），不是本任务的 T——任务排队期间文件又前进了的话，
-/// 常驻里的面板比本窗几何新一版；下一窗任务追上来即合一。与 ADR-067 D3 当年接受的口径相同。
 pub(crate) async fn refresh_before_task() -> RoomReferenceRefresh {
     // `Loading` = 启动段正在建：那份归启动段装，这里不抢着再建一份（任务本来也进不来——worker
     // 排在它之后；即时生成由 `require_room_resident_ready` 挡在门外）。
@@ -3818,7 +3626,6 @@ pub(crate) async fn refresh_before_task() -> RoomReferenceRefresh {
     let _serial_refresh = refresh_lock().lock().await;
     // 等锁期间「重新初始化房间模型」可能占了门（Spec 036 S0）：入口那一道查在等锁之前，拿到锁再查一遍。
     // 它正等着这把锁去清理、重新生成、装上新模型——这一趟不抢着按缓存再建一份，也不去改它立的「初始化中」；
-    // 本批任务按「模型没就绪」处理，与启动段正在建时一样。
     if matches!(lifecycle(), ResidentLifecycle::Loading { .. }) {
         return RoomReferenceRefresh::NotApplicable;
     }
@@ -3963,9 +3770,7 @@ fn refresh_failed(
 }
 
 /// 本进程最近一次**换代**的观测（`/health.room_build.resident.last_swap`，主计划 §3 P4）。
-///
 /// 只有真换了代的那一轮才记——身份键没变是常路，一轮一条会把这一格刷成噪音。`guard_fired`
-/// 就是 P4 那条护栏：拓扑变了（diff 非空）而这一轮一块面板目标都没落在 diff 上，说明账本
 /// 触发（F-A，`room_structural_trigger.rs`）漏了这一形状。护栏只出声、不标脏（§3 P4 落地记）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct GenerationSwapReport {
@@ -4038,7 +3843,6 @@ pub fn resident_health(is_watched: impl Fn(u32) -> bool) -> serde_json::Value {
             serde_json::json!(!matches!(lifecycle(), ResidentLifecycle::Disabled { .. })),
         );
         // MDB 覆盖判定（完成定义 #1 的观测面）：期望集来自启动那一次枚举（§2.1 只探
-        // 一次），已装集来自当前代的来源会话；差集就是「哪个库还没进当前代」。
         let expected = active
             .as_ref()
             .map(|stat| stat.expected_dbnums.clone())
@@ -4294,7 +4098,6 @@ impl Drop for TestLifecycleScope {
 #[cfg(test)]
 #[path = "room_rebuild_regression_tests.rs"]
 mod room_rebuild_regression_tests;
-
 
 #[cfg(test)]
 mod tests;

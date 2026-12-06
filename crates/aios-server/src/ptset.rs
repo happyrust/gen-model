@@ -1,46 +1,15 @@
 //! `POST /api/v1/element/ptset` —— 构件的目录 P 点集（E3D 的 `PTSET`），给 plant3d-web 的
 //! 测量捕捉（P-Point 吸附 / 点→线垂距的轴线）用。
-//!
 //! 之前浏览器端的 P-Point 只有两条来源：legacy 模型包里的 `ptsets.parquet`，或旧后端
 //! `:3100` 的 `/api/pdms/ptset/{refno}`（SurrealDB `inst_relate.out.ptset`）。gen-model-v1
-//! 的读透形态两样都没有——投影里只存网格与世界矩阵，`ptset` 从未落库。这条端点不走库：
 //! 与 `/api/v1/element/attributes` 同一口径直读 dabacon 文件，用 e3d-model 的目录链
-//! `SPRE → SCOM → PTRE → PTSE`（[`e3d_model::catalogue_point_set`]）把整个点集解出来，
-//! 数字与隐式管身两端所用的 P 点是同一份求值环境算出来的。
-//!
-//! 响应形状（mm，局部系 + 列主序世界矩阵，前端 `ptsetTransform.ts` 原样吃）：
-//!
-//! ```json
-//! {
 //!   "source": "e3d-model",
 //!   "refno": "24381/145031", "dbnum": 7997, "noun": "ELBO", "name": "/…",
-//!   "catalogue": { "component": "24380/1234", "point_set": "24380/1235" },
-//!   "world_transform": [16 个数], "unit": "mm",
 //!   "points": [{ "number": 1, "noun": "PTAX", "pt": [x,y,z], "dir": [x,y,z], "bore": 100.0 }],
-//!   "unresolved": [{ "number": 3, "reason": "P3（PTCA）方向解不出" }],
 //!   "members": [ …同形，每个直属成员一条… ],   // 仅 include_members=true
 //!   "source_version": { "dbnum": 7997, "sesno": 812, "databases": [ … ] },
-//!   "tubi_endpoints": { … }                  // 仅 include_tubi_endpoints=true
-//! }
-//! ```
-//!
-//! `source_version`（#62）：本次读所钉的会话与读过的全部库，与 MBD v2 `meta.source_version` 同一口径
 //! （[`aios_database::mbd::host::source_version`]）。前端拿 `dbnum:sesno` 当缓存失效键：会话一变，旧坐标不再复用。
-//!
-//! `tubi_endpoints`（#62）：隐式管身 `TUBI` 的到达 / 离开端点，直接取 [`aios_database::mbd::branch_query_with_diameters`]
-//! 合成的成员——与 `/spatial/centerline`、MBD 管道同源。`point_id = TUBI:<管身 refno>:ARRIVE|LEAVE`，管身 refno
-//! 是两端站名 `A~B`，跨会话只要拓扑不变就不变。请求的是 BRAN → 全部管身；是 BRAN 的直属成员 → 与它相接的管身。
-//! 坐标 / 方向缺失或非有限的端点不填零，进 `unresolved` 说明。
-//!
-//! 状态语义：
-//! - `200`：构件存在。没有 `SPRE` 链 / 目录件没有 `PTRE` 时 `catalogue` 为 `null`、`points` 为空
-//!   ——那是「这个构件没有 P 点」（E3D 也不画），不是错。
 //! - `400 bad_request`：refno 写法不对（接受 `a/b`、`a_b`、带 `=` 前缀）。
-//! - `404 not_found`：refno 在所钉会话里不存在。
-//! - `500 internal`：读库出错。
-//!
-//! 数据时点与 `/api/mbd/v2/pipe` 相同：目标库按 ADR-054 取**文件最新会话**（每次请求新开
-//! `DbSet`），`E3dModelService` 进程内只建一次。
 
 use std::sync::Arc;
 
@@ -61,7 +30,6 @@ pub struct ElementPtsetReq {
     pub identity: ProjectReq,
     pub refno: String,
     /// 一并解直属成员的 P 点集。BRAN / EQUI 这类容器自身没有 `SPRE`，测量悬停在容器上时
-    /// 要显示的是成员的 P 点（E3D 元素级捕捉的等价口径），前端用这一发代替逐成员请求。
     #[serde(default)]
     pub include_members: bool,
     /// 一并给隐式管身（`TUBI`）的到达 / 离开端点（BRAN 或 BRAN 直属成员才有）。
@@ -187,9 +155,7 @@ pub async fn element_ptset(
         ApiError::bad_request(format!("refno `{}` 无法解析：{error:#}", req.refno))
     })?;
     let service = super::mbd::service().await?;
-    let set = service
-        .build_set(parsed.dbno(), None)
-        .map_err(ApiError::from_domain)?;
+    let set = service.build_set(parsed.dbno(), None).map_err(ApiError::from_domain)?;
     let options = PtsetOptions {
         include_members: req.include_members,
         include_tubi_endpoints: req.include_tubi_endpoints,
@@ -207,11 +173,7 @@ pub struct PtsetOptions {
 }
 
 /// 与 `AppState` / MDB 视图无关的主体：给定一个 `DbSet` 就能答。
-pub fn respond(
-    set: &Arc<DbSet>,
-    refno: RefNo,
-    options: PtsetOptions,
-) -> Result<ElementPtsetResponse, ApiError> {
+pub fn respond(set: &Arc<DbSet>, refno: RefNo, options: PtsetOptions) -> Result<ElementPtsetResponse, ApiError> {
     let element = set.element(refno);
     // 库没注册进这个 DbSet（refno 的 db 不在项目 / MDB 里）与索引里没有它，对调用方都是「没有这个构件」
     // ——与 `plines::respond` 同一口径；e3d-io 的 `exists()` 对未注册库 fail loud，不能直接 `?` 成 500。
@@ -221,10 +183,7 @@ pub fn respond(
         Err(error) => return Err(db_error(error)),
     };
     if !exists {
-        return Err(ApiError::not_found(format!(
-            "refno {} 在所钉会话里不存在",
-            wire_refno(refno)
-        )));
+        return Err(ApiError::not_found(format!("refno {} 在所钉会话里不存在", wire_refno(refno))));
     }
     let dto = element_dto(&element).map_err(db_error)?;
     let members = if options.include_members {
@@ -242,8 +201,7 @@ pub fn respond(
         None
     };
     // 最后取：读过的全部库（含目录库、BRAN 成员链）都已打开，任一在读取期间变了就整次重读。
-    let source_version =
-        aios_database::mbd::host::source_version(set, refno.dbno()).map_err(source_version_error)?;
+    let source_version = aios_database::mbd::host::source_version(set, refno.dbno()).map_err(source_version_error)?;
     Ok(ElementPtsetResponse {
         source: "e3d-model",
         element: dto,
@@ -278,9 +236,7 @@ fn tubi_endpoints_for(set: &Arc<DbSet>, element: &DbElement) -> Result<TubiEndpo
                     branch_refno: None,
                     endpoints: Vec::new(),
                     unresolved: Vec::new(),
-                    reason: Some(format!(
-                        "{noun} 不是 BRAN，也不是 BRAN 的直属成员，没有管身端点"
-                    )),
+                    reason: Some(format!("{noun} 不是 BRAN，也不是 BRAN 的直属成员，没有管身端点")),
                 });
             }
         }
@@ -299,10 +255,7 @@ fn tubi_endpoints_for(set: &Arc<DbSet>, element: &DbElement) -> Result<TubiEndpo
 }
 
 /// 从 `branch_query` 的成员表取隐式管身（refno 含 `~`）的两端（纯函数）。`focus` = 只要与这个构件相接的管身。
-pub fn tubi_endpoints(
-    result: &plant_mbd::BranchQueryResult,
-    focus: Option<&str>,
-) -> TubiEndpointsDto {
+pub fn tubi_endpoints(result: &plant_mbd::BranchQueryResult, focus: Option<&str>) -> TubiEndpointsDto {
     let mut endpoints = Vec::new();
     let mut unresolved = Vec::new();
     for member in &result.members {
@@ -342,18 +295,10 @@ pub fn tubi_endpoints(
         Some(focus) => format!("没有与 {focus} 相接的隐式管身"),
         None => "这条 BRAN 没有隐式管身".to_string(),
     });
-    TubiEndpointsDto {
-        branch_refno: Some(result.branch_refno.clone()),
-        endpoints,
-        unresolved,
-        reason,
-    }
+    TubiEndpointsDto { branch_refno: Some(result.branch_refno.clone()), endpoints, unresolved, reason, }
 }
 
-fn endpoint_geometry(
-    position: [f64; 3],
-    axis: Option<[f64; 3]>,
-) -> Result<([f64; 3], [f64; 3]), &'static str> {
+fn endpoint_geometry(position: [f64; 3], axis: Option<[f64; 3]>) -> Result<([f64; 3], [f64; 3]), &'static str> {
     if !position.iter().all(|value| value.is_finite()) {
         return Err("端点坐标不是有限数");
     }
@@ -404,19 +349,14 @@ fn element_dto(element: &DbElement) -> Result<ElementPtsetDto, DbElementError> {
 }
 
 /// `a/b`，与 `tree/*`、`model/records` 的 `generation_root` 同一写法。
-fn pdms_refno(refno: RefNo) -> String {
-    format!("{}/{}", refno.word0, refno.word1 as i32)
-}
+fn pdms_refno(refno: RefNo) -> String { format!("{}/{}", refno.word0, refno.word1 as i32) }
 
-fn db_error(error: DbElementError) -> ApiError {
-    ApiError::from_domain(error.into())
-}
+fn db_error(error: DbElementError) -> ApiError { ApiError::from_domain(error.into()) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 空库上的 refno 是 404，不是 500：前端据此负缓存。
     #[test]
     fn a_missing_refno_is_not_found() {
         let set = Arc::new(DbSet::new(Arc::new(e3d_attlib::AttlibData::default())));
@@ -462,11 +402,7 @@ mod tests {
                 unresolved: vec![],
             },
             members: None,
-            source_version: Some(plant_mbd::MbdV2SourceVersion {
-                dbnum: 7997,
-                sesno: 812,
-                databases: Vec::new(),
-            }),
+            source_version: Some(plant_mbd::MbdV2SourceVersion { dbnum: 7997, sesno: 812, databases: Vec::new(), }),
             tubi_endpoints: None,
         };
         let json = serde_json::to_value(&response).unwrap();
@@ -502,18 +438,12 @@ mod tests {
             members: vec![
                 member("Head~24381_145019", 0, [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0]),
                 member("24381_145019", 1, [1000.0, 0.0, 0.0], [1100.0, 100.0, 0.0]),
-                member(
-                    "24381_145019~24381_145020",
-                    2,
-                    [1100.0, 100.0, 0.0],
-                    [1100.0, 900.0, 0.0],
-                ),
+                member("24381_145019~24381_145020", 2, [1100.0, 100.0, 0.0], [1100.0, 900.0, 0.0]),
             ],
             ..Default::default()
         }
     }
 
-    /// 每段管身两头各一个端点：`point_id` 稳定、方向朝外归一化、坐标原样（世界 mm）。
     #[test]
     fn tubi_endpoints_come_from_the_branch_query_members() {
         let dto = tubi_endpoints(&branch(), None);
@@ -543,7 +473,6 @@ mod tests {
         assert!(json.get("reason").is_none());
     }
 
-    /// 请求的是 BRAN 的一个成员：只给与它相接的管身（两侧都算）。
     #[test]
     fn tubi_endpoints_focus_on_tubes_touching_the_member() {
         let dto = tubi_endpoints(&branch(), Some("24381_145019"));
@@ -555,7 +484,6 @@ mod tests {
         assert!(dto.reason.unwrap().contains("24381_999"));
     }
 
-    /// 非有限坐标 / 退化方向不填零，进 `unresolved`。
     #[test]
     fn broken_tube_ends_are_reported_not_zero_filled() {
         let mut result = branch();
@@ -575,11 +503,7 @@ mod tests {
             [
                 ("Head~24381_145019", TubiEnd::Arrive, "端点坐标不是有限数"),
                 ("24381_145019~24381_145020", TubiEnd::Arrive, "端点方向缺失"),
-                (
-                    "24381_145019~24381_145020",
-                    TubiEnd::Leave,
-                    "端点方向退化或不是有限数"
-                ),
+                ("24381_145019~24381_145020", TubiEnd::Leave, "端点方向退化或不是有限数"),
             ]
         );
     }

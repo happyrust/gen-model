@@ -46,9 +46,7 @@ impl MqttIdentity {
     }
 
     /// `role` 取 `pub` 或 `sub`。
-    pub fn client_id(&self, role: &str) -> String {
-        topics::client_id(&self.group_id, &self.location, role)
-    }
+    pub fn client_id(&self, role: &str) -> String { topics::client_id(&self.group_id, &self.location, role) }
 }
 
 impl fmt::Debug for MqttIdentity {
@@ -67,11 +65,7 @@ impl fmt::Debug for MqttIdentity {
 
 impl fmt::Display for MqttIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "collab:{}:{}@{}:{} user={}",
-            self.group_id, self.location, self.host, self.port, self.username
-        )
+        write!(f, "collab:{}:{}@{}:{} user={}", self.group_id, self.location, self.host, self.port, self.username)
     }
 }
 
@@ -84,18 +78,14 @@ pub struct RelayContext {
 }
 
 impl RelayContext {
-    pub fn identity(&self) -> MqttIdentity {
-        MqttIdentity::from_config(&self.config)
-    }
+    pub fn identity(&self) -> MqttIdentity { MqttIdentity::from_config(&self.config) }
 }
 
 #[derive(Clone)]
 pub struct SharedContext(Arc<RwLock<Arc<RelayContext>>>);
 
 impl SharedContext {
-    pub fn new(context: Arc<RelayContext>) -> Self {
-        Self(Arc::new(RwLock::new(context)))
-    }
+    pub fn new(context: Arc<RelayContext>) -> Self { Self(Arc::new(RwLock::new(context))) }
 
     pub fn current(&self) -> Arc<RelayContext> {
         self.0
@@ -124,7 +114,6 @@ mod tests {
         assert!(shown.contains("user=collab-scb-main"), "{shown}");
         assert!(!shown.contains("test-broker-password"), "{shown}");
         assert!(!format!("{identity:?}").contains("test-broker-password"));
-
         let mut moved = identity.clone();
         assert_eq!(moved, identity);
         moved.port = 1884;

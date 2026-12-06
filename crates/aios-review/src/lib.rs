@@ -1,25 +1,13 @@
 //! 三维校审域：`/api/review/*`、`/api/users/*`、`/api/auth/*`、`/files/review_attachments/*`。
-//!
 //! 移植计划 `docs/plans/2026-09-12-review-backend-port-plan.md`（源 = plant-model-gen
 //! `src/web_api/{review_*.rs,jwt_auth.rs,platform_api/*}`，契约方 = plant3d-web `src/api/reviewApi.ts`）。
-//!
 //! 口径（计划 §1.4）：
-//! - 路径、方法、请求/响应形状与旧端**逐字一致**，响应沿用旧端 `{success, …}` 信封，
 //!   **不套** gen-model 的 [`super::ApiError`] `{code,message,detail}`——先例是
-//!   `/api/mbd/v2/pipe/{refno}`（前端写死的契约路径，不在 `/api/v1` 下）。
-//! - 子模块按文件归属划给并行任务，本文件只做骨架：声明子模块、把各自的 `routes()`
-//!   合成一棵 [`router`]、实现健康探针。
-//!
-//! | 子模块 | 旧端来源 | 归属 |
-//! | --- | --- | --- |
 //! | `auth` / `users` / `tasks` / `records` / `comments` / `annotation_state` / `attachments` / `sync` | `jwt_auth.rs`、`review_api.rs`、`review_annotation_state.rs` | T2 |
 //! | `common`（跨子模块共用的契约类型 / 行映射 / 授权判定 / 持久层接缝，`pub(super)` 可见） | `review_api.rs` 跨段共用部分 | T2（持久层接缝那一段待 T1b `db.rs` 落地后改为再导出） |
 //! | `db`（落点、超时与慢查询口径、持久化闸）/ `schema`（首启建表建索引） | `review_db.rs` | T1b |
-//! | `platform` | `platform_api/*` | T3 |
 //! | `integration` | `review_integration.rs`（`aux-data` / `collision-data`，P2） | T4 |
-//!
 //! 新增子模块只在这里登记（`mod xxx;` 一行 + 上表一行），由骨架持有人加；其余人不改本文件。
-//!
 //! 鉴权中间件由各子模块在自己的 `routes()` 里挂（旧端 `create_review_api_routes` 把
 //! `review_auth_middleware` 压在业务路由之上、健康探针注册在 `.layer()` 之后）；
 //! 这里的 `/api/review/health` 因此天然在 JWT 之外，部署探针 / PMS 预检无需 token。
@@ -75,13 +63,9 @@ enum HealthProbeError {
 }
 
 /// `GET /api/review/health` —— 校审数据库健康探针。
-///
 /// 逐字沿用旧端 `review_api.rs::review_health` 的状态码与 JSON 键集：
 /// - 200 `{status:"ok", database:"healthy", elapsedMs}`；
-/// - 504 `{status:"error", database:"unreachable"|"unhealthy", operation, elapsedMs, message}`。
-///
 /// 不经 JWT / 校审中间件；不改变 `/api/v1/health` 的站点存活语义，只回答
-/// 「校审数据当前是否可查询」。
 pub async fn health() -> Response {
     let started = Instant::now();
     match probe_review_store().await {
@@ -124,17 +108,11 @@ pub async fn health() -> Response {
 }
 
 /// 对校审数据落点做一次最小查询。
-///
 /// 落点是进程唯一的持久层连接 `aios_core::SUL_DB`（`ensure_store_connected` 连上的那一个），
 /// 与 [`db::fresh_review_db`] 取的是同一个句柄——ADR-075 D1 定的就是它，校审不另开连接。
 /// 这里直接探 `SUL_DB` 而不绕 `fresh_review_db()`，是为了把「库答不答话」与「建表建索引
-/// 做完没有」分开问：schema 预热失败只该退化成慢查询，不该让健康探针报库挂了。
-///
-/// 介质活不过重启时本函数根本不会被调到：`web_service::serve` 在挂路由前就把整个校审域
 /// 换成了拒绝路由，`/api/review/health` 一并回 503（ADR-075 D2）。
-///
 /// `/api/v1/health` 的断连账本（`surreal_retry::record_sul_db_disconnect`）不在这里记：
-/// 那本账归站点探针，校审探针被外部轮询时不该给它灌水。
 async fn probe_review_store() -> Result<(), HealthProbeError> {
     match tokio::time::timeout(HEALTH_PROBE_TIMEOUT, aios_core::SUL_DB.query("RETURN 1;")).await {
         Ok(Ok(_)) => Ok(()),
@@ -195,7 +173,6 @@ mod tests {
         assert_eq!(ok["status"], "ok");
         assert_eq!(ok["database"], "healthy");
         assert_eq!(ok["elapsedMs"], 3);
-
         for (database, operation) in [
             ("unreachable", "review.health.connect"),
             ("unhealthy", "review.health.probe"),
@@ -212,9 +189,6 @@ mod tests {
         }
     }
 
-    /// 路由清单护栏（宪法 VI）：健康探针在骨架里、每个子模块的 `routes()` 都被合进总路由，
-    /// 且探针注册在所有 `.merge()` 之后——子模块日后在自家 `routes()` 里压鉴权中间件时，
-    /// 探针不会被顺手包进去。
     #[test]
     fn review_router_merges_every_submodule_and_registers_health_last() {
         let source = include_str!("lib.rs");
@@ -222,10 +196,8 @@ mod tests {
             .split_once("pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {")
             .expect("router must exist")
             .1
-            // 只认行首的 `}`（函数体内的都带缩进），不带尾部换行符——CRLF / LF 都能匹配。
             .split_once("\n}")
-            .expect("router body must close")
-            .0;
+            .expect("router body must close").0;
         let health = body
             .find(".route(\"/api/review/health\", get(health))")
             .expect("health route must be registered in the review router");
@@ -263,8 +235,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/review/health")
-                    .body(Body::empty())
-                    .expect("request"),
+                    .body(Body::empty()).expect("request"),
             )
             .await
             .expect("router must answer");
@@ -293,15 +264,7 @@ mod tests {
 
 /// SurrealDB SDK 差异探针 —— `docs/evidence/2026-09-12-surreal-sdk-diff.md` 的「最小样例编译」半边
 /// （计划 §7 风险 1：旧端 github happyrust `dev-3.1`（3.3.0-nightly）与本仓 gitee happydpc fork（2.1.4）
-/// 的取值 API 不同，T2/T3 搬 7k 行 handler 前先把改写规则钉死）。
-///
 /// 这里只用**本仓锁定的 2.1.4 fork** 能编译的写法，逐条对应旧端形态：
-/// - 旧 `IndexedResults::take::<Vec<T>>(0)`（`T: SurrealValue` derive）→ 新 `Response::take::<Vec<T>>(0)`（`T: DeserializeOwned`，纯 serde）；
-/// - 旧 `surrealdb::types::RecordId { table, key: RecordIdKey::String(s) }` → 新 core `surrealdb::sql::Thing { tb, id: Id::String(s) }`；
-/// - 旧 `surrealdb::types::Datetime` → 新 core `surrealdb::sql::Datetime(pub DateTime<Utc>)`；
-/// - 旧 `.bind(("k", v))` 要 `v: SurrealValue` → 新只要 `v: Serialize + 'static`；datetime 必须裹成 `sql::Datetime` 再 bind，
-///   裹 chrono 原值会以字符串落库。
-///
 /// 用嵌入式 `mem://` 引擎实跑（与 `test::fork_surreal_compat` 同款基建），所以这些断言不只是「编译过」，
 /// 是 2.1.4 fork 的实际行为。改 SDK 版本时这里先红。
 #[cfg(test)]
@@ -314,7 +277,6 @@ mod sdk_compat_probe {
     /// 旧端 `review_api.rs::TaskRow` 的缩影。旧端是
     /// `#[derive(Deserialize, SurrealValue)] struct TaskRow { id: surrealdb::types::RecordId, … }`，
     /// 2.1.4 fork 里 `SurrealValue` derive 不存在，行结构体只要 serde `Deserialize`；
-    /// record id / datetime 用 core 类型接，`serde_json::Value` 字段直接接 schemaless 的嵌套对象。
     #[derive(Debug, Deserialize)]
     struct ProbeRow {
         id: Thing,
@@ -325,7 +287,6 @@ mod sdk_compat_probe {
         priority: i64,
     }
 
-    /// 旧端 `record_id_to_string(id: RecordId)`：`match id.key { RecordIdKey::String(v) => v, other => format!("{other:?}") }`。
     fn record_id_to_string(id: &Thing) -> String {
         match &id.id {
             Id::String(value) => value.clone(),
@@ -366,7 +327,6 @@ mod sdk_compat_probe {
         .expect("CREATE 应执行")
     }
 
-    /// `take::<Vec<T>>(0)` 走 serde：record id 落到 `Thing`、datetime 落到 `sql::Datetime`、
     /// 缺省字段落到 `Option::None`、嵌套对象数组落到 `Vec<serde_json::Value>`。
     #[tokio::test]
     async fn take_typed_rows_with_thing_datetime_option_and_json_fields() {
@@ -391,8 +351,6 @@ mod sdk_compat_probe {
         );
     }
 
-    /// bind 的类型口径：`chrono::DateTime<Utc>` 直接 bind 走 serde 会以**字符串**落库，
-    /// 裹成 `sql::Datetime` 才是 datetime —— 旧端 23 处 `surrealdb::types::Datetime` 一律换成 `sql::Datetime`，
     /// 不能图省事直接 bind chrono 原值（`time::*` 函数与 `ORDER BY` 会按字符串走）。
     #[tokio::test]
     async fn binding_raw_chrono_lands_as_string_but_sql_datetime_lands_as_datetime() {
@@ -422,7 +380,6 @@ mod sdk_compat_probe {
     }
 
     /// `take::<Option<T>>(0)`：命中 → Some；`WHERE` 不命中 → None（不是 Err）。
-    /// 旧端 `lookup_task_record_context` 一类「取一行」的读法全走这条。
     #[tokio::test]
     async fn take_option_row_hits_and_misses() {
         let db = probe_db().await;
@@ -438,7 +395,6 @@ mod sdk_compat_probe {
             row.map(|r| record_id_to_string(&r.id)).as_deref(),
             Some("task-456")
         );
-
         let mut miss = db
             .query("SELECT * FROM type::thing('review_tasks', $key);")
             .bind(("key", "nope"))
@@ -449,12 +405,8 @@ mod sdk_compat_probe {
     }
 
     /// 旧端有两处把整行读成 `Vec<serde_json::Value>`（`review_api.rs` 的弹性字段读法），
-    /// 以及 `flexible_value_to_millis(Option<&surrealdb_types::Value>)` 直接 match `Value::Datetime / String / Number`。
     /// 2.1.4 fork 里这条路**走不通**：行里只要带 record id（`id` 字段总在），serde 桥就会以
     /// `Id` 枚举喂给 `serde_json::Value`，报 `Serialization("invalid type: enum, expected any valid JSON value")`。
-    /// 要拿 JSON 形态，必须在 SurrealQL 里把非 JSON 类型投成 JSON 类型：`record::id(id)` 取键、
-    /// `<string>created_at` 取 RFC 3339——这条测试把「直接读会怎么死」和「投影后什么形状」都钉住，
-    /// T2 改写 `flexible_value_to_millis` / 两处 JSON 读行时按它办。
     #[tokio::test]
     async fn rows_with_record_ids_cannot_be_taken_as_json_unless_projected() {
         let db = probe_db().await;
@@ -465,8 +417,6 @@ mod sdk_compat_probe {
             error.to_string().contains("invalid type: enum"),
             "期望 serde 桥的 enum 错误，实际：{error}"
         );
-
-        // 只挑 datetime 列：看它在 JSON 里长什么样（`id` 不在投影里就不撞 enum）。
         let mut only_datetime = db
             .query("SELECT created_at FROM review_tasks WHERE record::id(id) = $key;")
             .bind(("key", "task-789"))
@@ -476,14 +426,9 @@ mod sdk_compat_probe {
             .take(0)
             .expect("只含 datetime 的行可以读成 JSON");
         let created_at = &datetime_rows[0]["created_at"];
-        assert!(
-            created_at.is_string(),
-            "datetime 经 serde 桥落 JSON 是 RFC 3339 字符串，实际：{created_at}"
-        );
-        chrono::DateTime::parse_from_rfc3339(created_at.as_str().unwrap())
-            .expect("created_at 必须能按 RFC 3339 解析");
+        assert!(created_at.is_string(), "datetime 经 serde 桥落 JSON 是 RFC 3339 字符串，实际：{created_at}");
+        chrono::DateTime::parse_from_rfc3339(created_at.as_str().unwrap()).expect("created_at 必须能按 RFC 3339 解析");
 
-        // 正经读法：把 record id 投成键字符串，其余列原样；整行就能读成 JSON。
         let mut projected = db
             .query(
                 "SELECT record::id(id) AS id, title, status, <string>created_at AS created_at, components, priority \

@@ -1,17 +1,8 @@
 //! `aios-session-fixture-v1`：一条会话链（只入库最终文件）承载 N 个录制案例。
-//!
 //! - `recording.json`（录制脚本产出）：dbnum、baseline_sesno、按执行顺序排列的案例。
 //! - `manifest.json`（pack 产出）：在 recording 之上补齐档案与还原台账
 //!   （最终文件 zip 的 SHA256、每个关键 sesno 切割快照的 SHA256）。
-//!
 //! 历史快照不入库：回归测试运行时用 `session_cut` 从最终文件现切，再拿台账对账，
-//! 这就是「任意历史可还原」性质的载体。
-//!
-//! **字节补丁**（2026-10-25）：dabacon 不是纯 append-only：每写一个新会话，E3D 会就地改前一个会话页的 `end` /
-//! `claim` 字（`end` 多往后指一页，所以从终稿切出来的 cut(S) 比真机上 S 刚存完的文件**长一页**）、前一会话的 claim 页，
-//! 和头页的几个计数。于是 cut(S) 里 S 的会话页已经是被 S+1 改过的样子，与真机上的字节不同——而冻结源的 anchor 正是这一页
-//! 的散列（`frozen_source::target_anchor`）。录制时把每个会话时刻的真文件多拷一份（`Recording::snapshots`），pack 就把
-//! 「真文件 − cut(S)」记成台账里的长度（`bytes`，真文件的）+ 几个 [`BytePatch`]；台账散列、verify 的现切与
 //! `replay-init / replay-step` 都是 cut → 截到 `bytes` → 打补丁。没有快照的 sesno 没有补丁、长度就是 cut 的，行为与从前一样。
 
 use aios_core::pdms_types::RefU64;
@@ -93,11 +84,7 @@ pub const MAX_TRAILING_PAGES: usize = 4;
 
 /// 把真文件的长度套到 cut 上：cut 只能比真文件长整页、最多 [`MAX_TRAILING_PAGES`] 页。回截短后的 cut。
 pub fn trim_cut_to(cut: &[u8], real_len: usize, page_size: usize) -> anyhow::Result<&[u8]> {
-    ensure!(
-        real_len <= cut.len(),
-        "快照 {real_len} 字节比 cut {} 字节还长，不是同一会话时刻",
-        cut.len()
-    );
+    ensure!(real_len <= cut.len(), "快照 {real_len} 字节比 cut {} 字节还长，不是同一会话时刻", cut.len());
     let extra = cut.len() - real_len;
     ensure!(
         extra.is_multiple_of(page_size) && extra / page_size <= MAX_TRAILING_PAGES,
@@ -109,12 +96,7 @@ pub fn trim_cut_to(cut: &[u8], real_len: usize, page_size: usize) -> anyhow::Res
 
 /// 把「真文件 − cut」的差异折成补丁。两者必须等长（调用方先用 [`trim_cut_to`] 对齐）；差异超过上限就拒绝。
 pub fn diff_patches(cut: &[u8], real: &[u8], page_size: usize) -> anyhow::Result<Vec<BytePatch>> {
-    ensure!(
-        cut.len() == real.len(),
-        "快照 {} 字节与 cut {} 字节不等长，不是同一会话时刻",
-        real.len(),
-        cut.len()
-    );
+    ensure!(cut.len() == real.len(), "快照 {} 字节与 cut {} 字节不等长，不是同一会话时刻", real.len(), cut.len());
     let mut patches = Vec::new();
     let mut total = 0usize;
     let mut pages = BTreeSet::new();
@@ -148,25 +130,14 @@ pub fn diff_patches(cut: &[u8], real: &[u8], page_size: usize) -> anyhow::Result
 }
 
 /// 把补丁打到 cut 上（cut → 真文件）。打之前核对原字节确实是 `final_hex`：终稿换了、补丁还是老的，在这里就红。
-/// 回打进去的字节数。
-pub fn apply_patches(
-    bytes: &mut [u8],
-    patches: &[BytePatch],
-    page_size: usize,
-) -> anyhow::Result<usize> {
+pub fn apply_patches(bytes: &mut [u8], patches: &[BytePatch], page_size: usize) -> anyhow::Result<usize> {
     let mut applied = 0usize;
     for patch in patches {
         let expected = hex::decode(&patch.final_hex).with_context(|| {
-            format!(
-                "补丁 page {} +{} final_hex 不是 hex",
-                patch.page, patch.offset
-            )
+            format!("补丁 page {} +{} final_hex 不是 hex", patch.page, patch.offset)
         })?;
         let real = hex::decode(&patch.real_hex).with_context(|| {
-            format!(
-                "补丁 page {} +{} real_hex 不是 hex",
-                patch.page, patch.offset
-            )
+            format!("补丁 page {} +{} real_hex 不是 hex", patch.page, patch.offset)
         })?;
         ensure!(
             expected.len() == real.len() && !real.is_empty(),
@@ -244,7 +215,6 @@ pub struct Recording {
     #[serde(default)]
     pub source: Option<String>,
     /// 录制期间每个会话时刻拷下的真文件（路径；属于哪个 sesno 读它自己的头）。台账里有快照的 sesno 才有补丁；
-    /// 不在台账里的快照拒绝（多半是拷错了腿）。
     #[serde(default)]
     pub snapshots: Vec<String>,
     pub cases: Vec<CaseSpec>,
@@ -277,9 +247,6 @@ pub struct PackPlan {
 }
 
 /// 校验案例序列并推导执行计划。
-///
-/// 约束：id 非空且唯一；案例窗口按执行顺序严格递增、互不重叠且都在 baseline 之后；
-/// 每案例至少一条元素探针；refno / 净变化取值合法。
 pub fn plan_cases(baseline_sesno: u32, cases: &[CaseSpec]) -> anyhow::Result<PackPlan> {
     ensure!(!cases.is_empty(), "recording 里没有任何案例");
     let mut ids = HashSet::new();
@@ -310,24 +277,14 @@ pub fn plan_cases(baseline_sesno: u32, cases: &[CaseSpec]) -> anyhow::Result<Pac
             None => case.apply_sesno,
         };
         previous_end = window_end;
-
         for (name, refno) in &case.refs {
             parse_refno(refno).with_context(|| format!("案例 {} refs[{name}]", case.id))?;
         }
-        ensure!(
-            !case.elements.is_empty(),
-            "案例 {} 至少要有一条元素探针",
-            case.id
-        );
+        ensure!(!case.elements.is_empty(), "案例 {} 至少要有一条元素探针", case.id);
         for element in &case.elements {
             let refno = parse_refno(&element.refno)
                 .with_context(|| format!("案例 {} 元素探针", case.id))?;
-            ensure!(
-                !element.noun.trim().is_empty(),
-                "案例 {} 元素 {} 缺少 noun",
-                case.id,
-                element.refno
-            );
+            ensure!(!element.noun.trim().is_empty(), "案例 {} 元素 {} 缺少 noun", case.id, element.refno);
             let mut push = |sesno: u32, present: bool| {
                 probes.entry(sesno).or_default().push(SnapshotProbe {
                     case_id: case.id.clone(),
@@ -349,16 +306,9 @@ pub fn plan_cases(baseline_sesno: u32, cases: &[CaseSpec]) -> anyhow::Result<Pac
             for net in &expected.net_window {
                 parse_refno(&net.refno)
                     .with_context(|| format!("案例 {} expected.net_window", case.id))?;
-                ensure!(
-                    NET_OPS.contains(&net.net.as_str()),
-                    "案例 {} 净变化取值非法：{}（合法：{:?}）",
-                    case.id,
-                    net.net,
-                    NET_OPS
-                );
+                ensure!(NET_OPS.contains(&net.net.as_str()), "案例 {} 净变化取值非法：{}（合法：{:?}）", case.id, net.net, NET_OPS);
             }
         }
-
         ledger.insert(case.apply_sesno - 1);
         ledger.insert(case.apply_sesno);
         if let Some(restore) = case.restore_sesno {
@@ -366,27 +316,15 @@ pub fn plan_cases(baseline_sesno: u32, cases: &[CaseSpec]) -> anyhow::Result<Pac
         }
     }
 
-    Ok(PackPlan {
-        final_sesno: previous_end,
-        ledger,
-        probes,
-    })
+    Ok(PackPlan { final_sesno: previous_end, ledger, probes, })
 }
 
 pub fn validate_relative_path(path: &str) -> anyhow::Result<()> {
     ensure!(!path.is_empty(), "档案路径为空");
     let path = Path::new(path);
-    ensure!(
-        !path.is_absolute(),
-        "档案路径不能是绝对路径：{}",
-        path.display()
-    );
+    ensure!(!path.is_absolute(), "档案路径不能是绝对路径：{}", path.display());
     for component in path.components() {
-        ensure!(
-            matches!(component, Component::Normal(_)),
-            "不安全的档案路径：{}",
-            path.display()
-        );
+        ensure!(matches!(component, Component::Normal(_)), "不安全的档案路径：{}", path.display());
     }
     Ok(())
 }
@@ -418,10 +356,7 @@ mod tests {
 
     #[test]
     fn refno_accepts_both_slash_and_underscore() {
-        assert_eq!(
-            parse_refno("24384/24775").unwrap(),
-            parse_refno("24384_24775").unwrap()
-        );
+        assert_eq!(parse_refno("24384/24775").unwrap(), parse_refno("24384_24775").unwrap());
         assert!(parse_refno("not-a-refno").is_err());
     }
 
@@ -430,10 +365,7 @@ mod tests {
         let cases = vec![case("add", 27, Some(28)), case("move", 29, Some(30))];
         let plan = plan_cases(26, &cases).unwrap();
         assert_eq!(plan.final_sesno, 30);
-        assert_eq!(
-            plan.ledger.iter().copied().collect::<Vec<_>>(),
-            vec![26, 27, 28, 29, 30]
-        );
+        assert_eq!(plan.ledger.iter().copied().collect::<Vec<_>>(), vec![26, 27, 28, 29, 30]);
         // add: before@26 / after@27 / restore@28；move: before@28 / after@29 / restore@30
         assert_eq!(plan.probes[&26].len(), 1);
         assert_eq!(plan.probes[&28].len(), 2);
@@ -455,13 +387,9 @@ mod tests {
         let mut empty = case("empty", 27, Some(28));
         empty.elements.clear();
         assert!(plan_cases(26, &[empty]).is_err());
-
         let mut bad_net = case("net", 27, Some(28));
         bad_net.expected = Some(CaseExpected {
-            net_window: vec![NetExpectation {
-                refno: "24384/24779".to_owned(),
-                net: "vanished".to_owned(),
-            }],
+            net_window: vec![NetExpectation { refno: "24384/24779".to_owned(), net: "vanished".to_owned(), }],
         });
         assert!(plan_cases(26, &[bad_net]).is_err());
     }
@@ -470,17 +398,12 @@ mod tests {
     fn archive_paths_must_stay_relative_and_normal() {
         assert!(validate_relative_path("final/ams8000_0001").is_ok());
         for unsafe_path in ["", "../escape", "safe/../../escape", "/absolute"] {
-            assert!(
-                validate_relative_path(unsafe_path).is_err(),
-                "accepted unsafe path {unsafe_path}"
-            );
+            assert!(validate_relative_path(unsafe_path).is_err(), "accepted unsafe path {unsafe_path}");
         }
         #[cfg(windows)]
         assert!(validate_relative_path(r"C:\escape").is_err());
     }
 
-    /// 真文件 = cut 截短一页 + 几个字节不同：diff 折成按页的连续段，apply 还原逐字节相等；越界的差、对不上的 final_hex、
-    /// 多出不止整页的长度都拒。
     #[test]
     fn byte_patches_round_trip_between_the_cut_and_the_real_snapshot() {
         let page = 64usize;
@@ -489,7 +412,6 @@ mod tests {
         real[0x17] ^= 0x20;
         real[page * 2 + 5] = 0xEE;
         real[page * 2 + 6] = 0xEF;
-
         let trimmed = trim_cut_to(&cut, real.len(), page).unwrap();
         let patches = diff_patches(trimmed, &real, page).unwrap();
         assert_eq!(
@@ -502,11 +424,8 @@ mod tests {
         let mut rebuilt = trimmed.to_vec();
         assert_eq!(apply_patches(&mut rebuilt, &patches, page).unwrap(), 3);
         assert_eq!(rebuilt, real);
-
-        // 长度差不是整页、或超过上限，都不是同一会话时刻。
         assert!(trim_cut_to(&cut, page * 5 + 1, page).is_err());
         assert!(trim_cut_to(&cut, page * (8 - MAX_TRAILING_PAGES - 1), page).is_err());
-        // 打在不是那份终稿上就拒。
         let mut other = trimmed.to_vec();
         other[0x17] = 0x00;
         assert!(apply_patches(&mut other, &patches, page).is_err());

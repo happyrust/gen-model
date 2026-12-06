@@ -1,11 +1,8 @@
 //! GPWL / GPSET 分组的写侧编排（M5 / G4 的 gen-model 一侧）：描述要写什么、写前校验、按库拆成执行
 //! 阶段，不碰库。
-//!
 //! 落点是 e3d-io 的分组写入口（`insert_gpwl` / `insert_gpset` / `insert_gpset_member` /
 //! `set_gpset_rules`，见 `docs/plans/2026-11-08-gpwl-gpset-m5-write-side.md` §2、§8），由后续的执行器
-//! 接上。先全量校验、再写库：[`validate_ops`] 有一条不过就整批不写；放行的批次经 [`plan_stages`]
 //! 按库拆成 [`Stage`]。拒绝原因与读侧 [`UnresolvedReason`](super::group_membership::UnresolvedReason)
-//! 同一套口径：放过的批次写下去，读侧不会多出坏槽。
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -30,7 +27,6 @@ const MNUM_NOUN: &str = "MNUM";
 pub enum ContainerRef {
     Existing(RefU64),
     /// `ops[index]` 必须是排在前面的 `CreateWorld` 或 `CreateSet`；由 [`validate_ops`] 与
-    /// [`plan_stages`] 核对。
     InBatch(usize),
 }
 
@@ -53,19 +49,10 @@ pub enum GroupWriteOp {
     /// GPWL 下建 GPSET；GPSET 落在它的 GPWL 所在的库。
     CreateSet { gpwl: ContainerRef, name: String },
     /// 建 GPITEM + 写 GPREF，按 `at` 放进成员表。`target` 必须是库里已有的设计元素。
-    AddMember {
-        gpset: ContainerRef,
-        target: RefU64,
-        at: MemberPosition,
-    },
+    AddMember { gpset: ContainerRef, target: RefU64, at: MemberPosition, },
     /// 写 SCOSEL。e3d-io 的 `set_gpset_rules` 经 `RecordDraft::set_int_array_hunk` 原样写成 type-20
     /// 二进制 hunk：没有文本中转，也没有 0x3FFF 的计数上限；不要改走收文本的 `Transaction::set_hunk`。
-    /// **空 `Vec` 写的是 len=0 的 hunk，不是删属性**——读侧「SCOSEL 是空数组」与「没有 SCOSEL」
-    /// 是两件事，清规则要走删属性，不在这条路上。
-    SetRules {
-        gpset: ContainerRef,
-        scosel: Vec<i32>,
-    },
+    SetRules { gpset: ContainerRef, scosel: Vec<i32>, },
 }
 
 /// 写前校验拒掉一条变更的原因；`target_missing` / `db_not_in_mdb` 与读侧坏槽同名同义。
@@ -76,11 +63,8 @@ pub enum RejectReason {
     /// target 的库不在本 MDB（或没有文件）：写下去就是读侧的 `db_not_in_mdb` 坏槽。
     DbNotInMdb,
     /// 容器种类不对：`CreateWorld` 的 world 不是 WORL，`CreateSet` 的 gpwl 不是 GPWL，`AddMember` /
-    /// `SetRules` 的 gpset 不是 GPSET。已有容器不存在或库不在 MDB、`InBatch` 指的不是排在前面的
-    /// 对应那种 `Create*`，都算。
     NotAGroup,
     /// 同一 GPSET 下同一 target 在本批里第二次出现。已在现有成员里的不算，见
-    /// [`SkipReason::AlreadyMember`]。
     DuplicateMember,
     /// target 本身是 GPWL / GPSET / GPITEM / WORL / MNUM：分组不收分组容器或系统根节点当显式成员。
     NotAnElement,
@@ -135,24 +119,12 @@ pub struct Skipped {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidatedBatch {
     /// 全部通过：`ops` 原样、原顺序（下标不变，`InBatch` 仍然对得上）；`skipped` 是执行时可以
-    /// 跳过的几条。
-    Ready {
-        ops: Vec<GroupWriteOp>,
-        skipped: Vec<Skipped>,
-    },
+    Ready { ops: Vec<GroupWriteOp>, skipped: Vec<Skipped>, },
     /// 至少一条没过：一条都不写。
     Rejected(Vec<Rejection>),
 }
 
 /// 写前校验：容器种类对得上、目标存在、同组不重复。返回整批放行（带可以跳过的标记），或逐条原因。
-/// 校验不过的不写——悬空 GPREF 会让读侧落到 target_missing 坏槽。
-///
-/// 在写库之前全量做完：`ContainerRef::Existing` 与 target 读库查；`ContainerRef::InBatch` 只核对下标
-/// 指向的那条种类——它的产物由 `insert_gpwl` / `insert_gpset` 建出，noun 必然对，不必等它建完。
-/// 每条只报第一道没过的检查：容器 → target 的库 → target 存在 → target noun → 本批内重复。新组
-/// （`InBatch` 指向的 `CreateSet`）本来是空的，只查本批内重复；已有的组再对一遍现有解析成员，
-/// target 已在其中的放行并标成跳过。读库出错（不是「库不在 / 元素不在」）不是拒绝原因，照读侧
-/// 整体上抛。
 pub fn validate_ops(store: &dyn TreeStore, ops: &[GroupWriteOp]) -> anyhow::Result<ValidatedBatch> {
     let mut stored_members = HashMap::new();
     let mut added = HashSet::new();
@@ -190,10 +162,7 @@ pub fn validate_ops(store: &dyn TreeStore, ops: &[GroupWriteOp]) -> anyhow::Resu
         }
     }
     Ok(if rejected.is_empty() {
-        ValidatedBatch::Ready {
-            ops: ops.to_vec(),
-            skipped,
-        }
+        ValidatedBatch::Ready { ops: ops.to_vec(), skipped, }
     } else {
         ValidatedBatch::Rejected(rejected)
     })
@@ -267,11 +236,7 @@ fn member_verdict(
     let members = match stored_members.entry(gpset) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(
-            resolved_members_on(store, gpset)?
-                .members
-                .iter()
-                .map(ResolvedMember::element)
-                .collect(),
+            resolved_members_on(store, gpset)?.members.iter().map(ResolvedMember::element).collect(),
         ),
     };
     Ok(if members.contains(&target) {
@@ -305,10 +270,7 @@ fn produced_noun(ops: &[GroupWriteOp], index: usize, k: usize) -> Option<&'stati
 }
 
 /// `refno` 的 noun（大写）。库不在 MDB、元素不在（含空引用）按读侧坏槽的口径归成原因，其余读错上抛。
-fn probe_noun(
-    store: &dyn TreeStore,
-    refno: RefU64,
-) -> anyhow::Result<Result<String, RejectReason>> {
+fn probe_noun(store: &dyn TreeStore, refno: RefU64) -> anyhow::Result<Result<String, RejectReason>> {
     if refno.0 == 0 {
         return Ok(Err(RejectReason::TargetMissing));
     }
@@ -329,11 +291,6 @@ fn probe_noun(
 }
 
 /// 一个库的写入计划。执行器一个库开一个 `Transaction`：按序跑 `creates`、记下每条建出来的 refno，
-/// 再跑 `fills`（[`Slot::Created`] 用记下的 refno 回填），最后提交一次。
-///
-/// 跨库没有两阶段提交：各 `Stage` 按顺序逐库提交，某个库失败就停下、不再提交后面的库，回报已提交的
-/// 库号、失败的库号与错误，已提交的不回滚。所以「整批不写」只在 [`validate_ops`] 这一步和同一个库
-/// 里成立，跨库可能停在中间。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage {
     pub dbnum: u32,
@@ -344,32 +301,15 @@ pub struct Stage {
 /// 第一段：建容器。`index` 是它在原批次里的下标，执行器回报结果时用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Create {
-    World {
-        index: usize,
-        world: RefU64,
-        name: String,
-    },
-    Set {
-        index: usize,
-        gpwl: Slot,
-        name: String,
-    },
+    World { index: usize, world: RefU64, name: String, },
+    Set { index: usize, gpwl: Slot, name: String, },
 }
 
 /// 第二段：往 GPSET 里写成员或规则。`index` 同 [`Create`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fill {
-    AddMember {
-        index: usize,
-        gpset: Slot,
-        target: RefU64,
-        at: MemberPosition,
-    },
-    SetRules {
-        index: usize,
-        gpset: Slot,
-        scosel: Vec<i32>,
-    },
+    AddMember { index: usize, gpset: Slot, target: RefU64, at: MemberPosition, },
+    SetRules { index: usize, gpset: Slot, scosel: Vec<i32>, },
 }
 
 /// 执行时的容器：库里已有的，或本 [`Stage`] 前面第几个 `creates` 的产物（执行器回填）。
@@ -381,12 +321,7 @@ pub enum Slot {
 
 /// 把放行的批次按库拆成 [`Stage`]：库按它在批次里第一次出现的顺序排，库内保持批次原序。库号由
 /// refno 位解码（[`refno_dbnum`]）：已有容器取它自己的库，`CreateWorld` 取 world 的库，本批建的容器
-/// 取它父容器的库。子节点总落在父节点的库里，`CreateSet` 没有另指库的字段，跨库建子节点在这个
-/// 形状里表达不出来，所以每个 `Stage` 自给自足。
-///
-/// 纯函数，不碰库。输入应当已经过 [`validate_ops`]：`ValidatedBatch::Ready` 里标成跳过的 `AddMember`
 /// 也照常进 `fills`（e3d-io 对它回 `Existing`），执行器也可以按 `index` 直接跳过。`InBatch` 指错、
-/// 或容器 refno 解不出库号时，回第一条出错的 [`Rejection`]（`not_a_group`）。
 pub fn plan_stages(ops: &[GroupWriteOp]) -> Result<Vec<Stage>, Rejection> {
     let mut stages = Vec::new();
     // 本批建容器的那几条：落在第几个 Stage、是它的第几个 create
@@ -396,40 +331,20 @@ pub fn plan_stages(ops: &[GroupWriteOp]) -> Result<Vec<Stage>, Rejection> {
             GroupWriteOp::CreateWorld { world, name } => {
                 let stage = stage_of(&mut stages, index, *world)?;
                 created.insert(index, (stage, stages[stage].creates.len()));
-                stages[stage].creates.push(Create::World {
-                    index,
-                    world: *world,
-                    name: name.clone(),
-                });
+                stages[stage].creates.push(Create::World { index, world: *world, name: name.clone(), });
             }
             GroupWriteOp::CreateSet { gpwl, name } => {
-                let (stage, gpwl) =
-                    slot_of(&mut stages, &created, ops, index, *gpwl, GROUP_WORLD_NOUN)?;
+                let (stage, gpwl) = slot_of(&mut stages, &created, ops, index, *gpwl, GROUP_WORLD_NOUN)?;
                 created.insert(index, (stage, stages[stage].creates.len()));
-                stages[stage].creates.push(Create::Set {
-                    index,
-                    gpwl,
-                    name: name.clone(),
-                });
+                stages[stage].creates.push(Create::Set { index, gpwl, name: name.clone(), });
             }
             GroupWriteOp::AddMember { gpset, target, at } => {
-                let (stage, gpset) =
-                    slot_of(&mut stages, &created, ops, index, *gpset, GROUP_SET_NOUN)?;
-                stages[stage].fills.push(Fill::AddMember {
-                    index,
-                    gpset,
-                    target: *target,
-                    at: *at,
-                });
+                let (stage, gpset) = slot_of(&mut stages, &created, ops, index, *gpset, GROUP_SET_NOUN)?;
+                stages[stage].fills.push(Fill::AddMember { index, gpset, target: *target, at: *at, });
             }
             GroupWriteOp::SetRules { gpset, scosel } => {
-                let (stage, gpset) =
-                    slot_of(&mut stages, &created, ops, index, *gpset, GROUP_SET_NOUN)?;
-                stages[stage].fills.push(Fill::SetRules {
-                    index,
-                    gpset,
-                    scosel: scosel.clone(),
-                });
+                let (stage, gpset) = slot_of(&mut stages, &created, ops, index, *gpset, GROUP_SET_NOUN)?;
+                stages[stage].fills.push(Fill::SetRules { index, gpset, scosel: scosel.clone(), });
             }
         }
     }
@@ -470,11 +385,7 @@ fn stage_of(stages: &mut Vec<Stage>, index: usize, refno: RefU64) -> Result<usiz
     if let Some(at) = stages.iter().position(|stage| stage.dbnum == dbnum) {
         return Ok(at);
     }
-    stages.push(Stage {
-        dbnum,
-        creates: Vec::new(),
-        fills: Vec::new(),
-    });
+    stages.push(Stage { dbnum, creates: Vec::new(), fills: Vec::new(), });
     Ok(stages.len() - 1)
 }
 
@@ -486,13 +397,8 @@ mod tests {
     use crate::data_interface::group_membership::fake_store::FakeStore;
     use crate::data_interface::scosel::{Scosel, encode};
 
-    fn r(high: u32, low: u32) -> RefU64 {
-        RefU64::from_two_nums(high, low)
-    }
+    fn r(high: u32, low: u32) -> RefU64 { RefU64::from_two_nums(high, low) }
 
-    /// 设计库 1：WORL 1/1 ─ SITE 1/2 ─ ZONE 1/3 ─ BRAN 1/4、EQUI 1/5。
-    /// 分组库 2：WORL 2/1 ─ GPWL 2/10 ─ GPSET 2/11（GPITEM 2/12 → ZONE 1/3）、GPSET 2/14（空）。
-    /// 库 9 不在 MDB。
     fn sample() -> FakeStore {
         let mut store = FakeStore::default();
         store.add(r(1, 1), "WORL", &[r(1, 2)]);
@@ -510,35 +416,21 @@ mod tests {
     }
 
     fn world(world: RefU64, name: &str) -> GroupWriteOp {
-        GroupWriteOp::CreateWorld {
-            world,
-            name: name.into(),
-        }
+        GroupWriteOp::CreateWorld { world, name: name.into(), }
     }
 
     fn set(gpwl: ContainerRef, name: &str) -> GroupWriteOp {
-        GroupWriteOp::CreateSet {
-            gpwl,
-            name: name.into(),
-        }
+        GroupWriteOp::CreateSet { gpwl, name: name.into(), }
     }
 
     fn add(gpset: ContainerRef, target: RefU64) -> GroupWriteOp {
-        GroupWriteOp::AddMember {
-            gpset,
-            target,
-            at: MemberPosition::default(),
-        }
+        GroupWriteOp::AddMember { gpset, target, at: MemberPosition::default(), }
     }
 
     fn rules(gpset: ContainerRef) -> GroupWriteOp {
-        GroupWriteOp::SetRules {
-            gpset,
-            scosel: encode(&Scosel::default()),
-        }
+        GroupWriteOp::SetRules { gpset, scosel: encode(&Scosel::default()), }
     }
 
-    /// 被拒的那几条：（下标，原因码）。整批放过就直接判失败。
     fn rejected(ops: &[GroupWriteOp]) -> Vec<(usize, &'static str)> {
         match validate_ops(&sample(), ops).unwrap() {
             ValidatedBatch::Rejected(rejections) => rejections
@@ -558,38 +450,25 @@ mod tests {
             set(Existing(r(2, 10)), "/GPSET-RULES"),
             rules(InBatch(3)),
             add(Existing(r(2, 11)), r(1, 4)),
-            GroupWriteOp::AddMember {
-                gpset: Existing(r(2, 14)),
-                target: r(1, 5),
-                at: MemberPosition::First,
-            },
+            GroupWriteOp::AddMember { gpset: Existing(r(2, 14)), target: r(1, 5), at: MemberPosition::First, },
         ];
         assert_eq!(
             validate_ops(&sample(), &ops).unwrap(),
-            ValidatedBatch::Ready {
-                ops,
-                skipped: vec![]
-            }
+            ValidatedBatch::Ready { ops, skipped: vec![] }
         );
     }
 
     #[test]
     fn a_target_whose_db_is_in_the_mdb_but_element_is_not_is_target_missing() {
         assert_eq!(
-            rejected(&[
-                add(Existing(r(2, 11)), r(1, 99)),
-                add(Existing(r(2, 11)), r(0, 0))
-            ]),
+            rejected(&[add(Existing(r(2, 11)), r(1, 99)), add(Existing(r(2, 11)), r(0, 0))]),
             [(0, "target_missing"), (1, "target_missing")]
         );
     }
 
     #[test]
     fn a_target_in_a_db_outside_the_mdb_is_db_not_in_mdb() {
-        assert_eq!(
-            rejected(&[add(Existing(r(2, 11)), r(9, 1))]),
-            [(0, "db_not_in_mdb")]
-        );
+        assert_eq!(rejected(&[add(Existing(r(2, 11)), r(9, 1))]), [(0, "db_not_in_mdb")]);
     }
 
     #[test]
@@ -601,7 +480,6 @@ mod tests {
             set(Existing(r(1, 1)), "/UNDER-A-WORL"),
             add(Existing(r(2, 10)), r(1, 4)),
             add(Existing(r(2, 99)), r(1, 4)),
-            // 容器先于 target 判
             add(Existing(r(2, 10)), r(9, 1)),
             rules(Existing(r(1, 3))),
         ];
@@ -631,10 +509,7 @@ mod tests {
         );
         assert_eq!(
             plan_stages(&ops),
-            Err(Rejection {
-                index: 2,
-                reason: RejectReason::NotAGroup
-            })
+            Err(Rejection { index: 2, reason: RejectReason::NotAGroup })
         );
     }
 
@@ -647,23 +522,13 @@ mod tests {
             add(Existing(r(2, 11)), r(1, 3)),
             add(Existing(r(2, 11)), r(1, 3)),
         ];
-        assert_eq!(
-            rejected(&ops),
-            [(1, "duplicate_member"), (4, "duplicate_member")]
-        );
+        assert_eq!(rejected(&ops), [(1, "duplicate_member"), (4, "duplicate_member")]);
     }
 
     #[test]
     fn a_target_already_in_an_existing_set_is_let_through_and_marked_skipped() {
-        // GPITEM 2/12 已经收了 ZONE 1/3
-        let ops = vec![
-            add(Existing(r(2, 11)), r(1, 3)),
-            add(Existing(r(2, 11)), r(1, 4)),
-        ];
-        let skipped = vec![Skipped {
-            index: 0,
-            reason: SkipReason::AlreadyMember,
-        }];
+        let ops = vec![add(Existing(r(2, 11)), r(1, 3)), add(Existing(r(2, 11)), r(1, 4)),];
+        let skipped = vec![Skipped { index: 0, reason: SkipReason::AlreadyMember, }];
         assert_eq!(
             validate_ops(&sample(), &ops).unwrap(),
             ValidatedBatch::Ready { ops, skipped }
@@ -671,14 +536,9 @@ mod tests {
         assert_eq!(SkipReason::AlreadyMember.as_str(), "already_member");
     }
 
-    /// 已在组里的 target 在同一批里写两遍：第一条标跳过、第二条按本批内重复拒掉，整批不写。
-    /// 不改成「两条都跳过」——同批写两遍是调用方的错，静默放过会把问题藏到读侧。
     #[test]
     fn a_repeat_of_an_already_present_target_still_counts_as_a_batch_duplicate() {
-        let ops = [
-            add(Existing(r(2, 11)), r(1, 3)),
-            add(Existing(r(2, 11)), r(1, 3)),
-        ];
+        let ops = [add(Existing(r(2, 11)), r(1, 3)), add(Existing(r(2, 11)), r(1, 3)),];
         assert_eq!(rejected(&ops), [(1, "duplicate_member")]);
     }
 
@@ -690,10 +550,7 @@ mod tests {
             add(InBatch(0), r(1, 3)),
             add(InBatch(0), r(1, 99)),
         ];
-        assert_eq!(
-            rejected(&ops),
-            [(2, "duplicate_member"), (3, "target_missing")]
-        );
+        assert_eq!(rejected(&ops), [(2, "duplicate_member"), (3, "target_missing")]);
     }
 
     #[test]
@@ -714,11 +571,7 @@ mod tests {
     fn world_and_mnum_cannot_be_explicit_members() {
         let mut store = sample();
         store.add(r(1, 6), "MNUM", &[]);
-        let ops = [
-            add(Existing(r(2, 14)), r(1, 1)),
-            add(Existing(r(2, 14)), r(2, 1)),
-            add(Existing(r(2, 14)), r(1, 6)),
-        ];
+        let ops = [add(Existing(r(2, 14)), r(1, 1)), add(Existing(r(2, 14)), r(2, 1)), add(Existing(r(2, 14)), r(1, 6)),];
         let ValidatedBatch::Rejected(rejections) = validate_ops(&store, &ops).unwrap() else {
             panic!("WORL / MNUM 应被拒");
         };
@@ -726,67 +579,29 @@ mod tests {
             .iter()
             .map(|r| (r.index, r.reason.as_str()))
             .collect();
-        assert_eq!(
-            got,
-            [
-                (0, "not_an_element"),
-                (1, "not_an_element"),
-                (2, "not_an_element")
-            ]
-        );
+        assert_eq!(got, [(0, "not_an_element"), (1, "not_an_element"), (2, "not_an_element")]);
     }
 
     #[test]
     fn set_rules_rejects_invalid_truncated_and_unsupported_scosel() {
         let ops = [
-            // 容器不对时先报 not_a_group
-            GroupWriteOp::SetRules {
-                gpset: Existing(r(1, 3)),
-                scosel: vec![],
-            },
-            // 空字节（截断）
-            GroupWriteOp::SetRules {
-                gpset: Existing(r(2, 14)),
-                scosel: vec![],
-            },
-            // 畸形首字长度
-            GroupWriteOp::SetRules {
-                gpset: Existing(r(2, 14)),
-                scosel: vec![9, 9, 9],
-            },
-            // 未支持 opcode
-            GroupWriteOp::SetRules {
-                gpset: Existing(r(2, 14)),
-                scosel: vec![7, 100_016, 1, 100_009, 1, 100_046, 0],
-            },
+            GroupWriteOp::SetRules { gpset: Existing(r(1, 3)), scosel: vec![], },
+            GroupWriteOp::SetRules { gpset: Existing(r(2, 14)), scosel: vec![], },
+            GroupWriteOp::SetRules { gpset: Existing(r(2, 14)), scosel: vec![9, 9, 9], },
+            GroupWriteOp::SetRules { gpset: Existing(r(2, 14)), scosel: vec![7, 100_016, 1, 100_009, 1, 100_046, 0], },
             // 孤立 100007 缺少 100015
-            GroupWriteOp::SetRules {
-                gpset: Existing(r(2, 14)),
-                scosel: vec![7, 100_016, 1, 100_009, 3, 100_007, 640_493],
-            },
+            GroupWriteOp::SetRules { gpset: Existing(r(2, 14)), scosel: vec![7, 100_016, 1, 100_009, 3, 100_007, 640_493], },
         ];
         assert_eq!(
             rejected(&ops),
-            [
-                (0, "not_a_group"),
-                (1, "invalid_scosel"),
-                (2, "invalid_scosel"),
-                (3, "invalid_scosel"),
-                (4, "invalid_scosel"),
-            ]
+            [(0, "not_a_group"), (1, "invalid_scosel"), (2, "invalid_scosel"), (3, "invalid_scosel"), (4, "invalid_scosel"),]
         );
     }
 
     #[test]
     fn the_shared_codes_mean_what_the_read_side_bad_slots_mean() {
-        assert_eq!(
-            RejectReason::TargetMissing.as_str(),
-            UnresolvedReason::TargetMissing.as_str()
-        );
-        assert_eq!(
-            RejectReason::DbNotInMdb.as_str(),
-            UnresolvedReason::DbNotInMdb.as_str()
-        );
+        assert_eq!(RejectReason::TargetMissing.as_str(), UnresolvedReason::TargetMissing.as_str());
+        assert_eq!(RejectReason::DbNotInMdb.as_str(), UnresolvedReason::DbNotInMdb.as_str());
     }
 
     #[test]
@@ -804,40 +619,14 @@ mod tests {
             Ok(vec![Stage {
                 dbnum: 2,
                 creates: vec![
-                    Create::World {
-                        index: 0,
-                        world: r(2, 1),
-                        name: "/GPWL-NEW".into(),
-                    },
-                    Create::Set {
-                        index: 1,
-                        gpwl: Slot::Created(0),
-                        name: "/GPSET-ITEMS".into(),
-                    },
-                    Create::Set {
-                        index: 3,
-                        gpwl: Slot::Created(0),
-                        name: "/GPSET-RULES".into(),
-                    },
+                    Create::World { index: 0, world: r(2, 1), name: "/GPWL-NEW".into(), },
+                    Create::Set { index: 1, gpwl: Slot::Created(0), name: "/GPSET-ITEMS".into(), },
+                    Create::Set { index: 3, gpwl: Slot::Created(0), name: "/GPSET-RULES".into(), },
                 ],
                 fills: vec![
-                    Fill::AddMember {
-                        index: 2,
-                        gpset: Slot::Created(1),
-                        target: r(1, 3),
-                        at: MemberPosition::Last,
-                    },
-                    Fill::SetRules {
-                        index: 4,
-                        gpset: Slot::Created(2),
-                        scosel: encode(&Scosel::default()),
-                    },
-                    Fill::AddMember {
-                        index: 5,
-                        gpset: Slot::Existing(r(2, 11)),
-                        target: r(1, 4),
-                        at: MemberPosition::Last,
-                    },
+                    Fill::AddMember { index: 2, gpset: Slot::Created(1), target: r(1, 3), at: MemberPosition::Last, },
+                    Fill::SetRules { index: 4, gpset: Slot::Created(2), scosel: encode(&Scosel::default()), },
+                    Fill::AddMember { index: 5, gpset: Slot::Existing(r(2, 11)), target: r(1, 4), at: MemberPosition::Last, },
                 ],
             }])
         );
@@ -864,20 +653,12 @@ mod tests {
                             target: r(1, 4),
                             at: MemberPosition::Last,
                         },
-                        Fill::SetRules {
-                            index: 3,
-                            gpset: Slot::Existing(r(3, 11)),
-                            scosel: encode(&Scosel::default()),
-                        },
+                        Fill::SetRules { index: 3, gpset: Slot::Existing(r(3, 11)), scosel: encode(&Scosel::default()), },
                     ],
                 },
                 Stage {
                     dbnum: 2,
-                    creates: vec![Create::Set {
-                        index: 1,
-                        gpwl: Slot::Existing(r(2, 10)),
-                        name: "/S".into(),
-                    }],
+                    creates: vec![Create::Set { index: 1, gpwl: Slot::Existing(r(2, 10)), name: "/S".into(), }],
                     fills: vec![Fill::AddMember {
                         index: 2,
                         gpset: Slot::Created(0),

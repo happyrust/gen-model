@@ -1,56 +1,19 @@
 //! `POST /api/v1/element/plines` —— 型材（SCTN / GENSEC）的 **PLINE 线**，给 plant3d-web 测量
 //! 拾取层的 Pline 过滤器用（E3D `EDGPLINE.line(dbRef, pline)` = `PLSTART pline → PLEND pline`）。
-//!
 //! gen-model-v1 的读透形态只存烘好的网格：PLINE 是目录 `SPRF.PSTR`（PTSS）里的二维 p-line
 //! （`PLIN`：`PKEY` / `PX` / `PY` / `PLAX`），从来没有落库，前端从网格上也认不出「哪条棱是 NA」。
 //! 这条端点不走库：与 `element/ptset` 同一口径直读 dabacon，复用 e3d-model 建型材实体的那条链
-//! （`section_catalogue → evaluate_section_profile → section_placement / spine_path`），把每条
-//! p-line 放进截面标架再乘世界矩阵——与画出来的梁是**同一份**对齐（`JUSL`）、镜像（`LMIRR`）、
-//! `BANG` 与中性轴旋转，所以线一定落在梁的实体上。
-//!
-//! 口径（E3D 3.1 PMLLIB `edgpline.pmlobj`）：`line()` 缺省 `cut = false`，取 `plStart / plEnd`——
-//! p-line 在 `POSS` / `POSE` 两个截面平面上的点，**不**按 `DRNS` / `DRNE` 斜切；斜切后的端点
-//! （`plStCut / plEnCut`）另给在 `start_cut` / `end_cut`（只在端面不垂直于轴时出现）。
 //! GENSEC 只接直 SPINE（一段 `POINSP → POINSP`）；含弧的 SPINE 在 E3D 里是 `arc()` 不是 `line()`，
-//! 这里回空并说明原因。
-//!
 //! **SPINE 语义点**（#77）：GENSEC 另给 `spine`——路径的拐点（`spine_vertex`，各段起点 + 末段终点）与弧段
 //! （`spine_arc`：`center` / `rim`（弧起点）/ `end` / `normal`（右手转轴）/ `radius` / `sweep_deg`），都由
 //! `e3d_model::section::spine_path` 的权威路径乘一次 GENSEC 世界矩阵得到，与 p-line 是否可拾无关（含弧的 SPINE
-//! 照样有拐点与弧）。弧的几何退化（半径 / 转轴为零、非有限）就只出拐点，不编几何。`point_id` 是
-//! `SPINE:<a_b>:V<order>` / `SPINE:<a_b>:A<order>`，order 是路径行进序。
-//!
-//! **Significant Snap Points**（E3D Pick Settings「Sections & Walls」的 Fittings / Joints / Nodes 三档）：
-//! `EDGPLINE.snapLine` 在 `intermediates` 开着时 `COLLECT ALL (FITT | SJOI SUBJ | SNOD) FOR sctn`，把每个成员的
-//! `position` 用 `LINE.near` 投到 p-line 上、按到起点的距离排序，Snap / Distance / Proportion / Fraction 只作用在
-//! 光标所在的那一小段。分不分段、哪几类算，是前端 Pick Settings 的事；这里只把**成员与它的位置**给出来
-//! （`snap_points`）：SNOD 的 `ZDIS` 是沿轴离 `POSS` 的距离，位置取对齐线（`JUSL`）上 z = ZDIS 的点；SJOI / SUBJ
-//! 自己没有 ZDIS，位置随属主链上最近的 SNOD（E3D 的关节挂在节点上）；FITT 的位置走 `section_fitting_placement`
 //! （Core3D GFIORG：POSL 线上 z = ZDIS 再加 `DELP`），与画出来的配件同一处。只 SCTN 给——E3D 的 GENSEC 分支
 //! （`snap()` GENSEC）不调 `snapLine`，GENSEC 一律空表。
-//!
-//! 响应形状（mm，世界系）：
-//!
-//! ```json
-//! {
 //!   "source": "e3d-model",
 //!   "refno": "24381/177301", "dbnum": 7997, "noun": "SCTN", "name": "/…", "unit": "mm",
-//!   "justification_line": "NA",
-//!   "plines": [{ "key": "NA", "offset": [0.0, 0.0], "start": [x,y,z], "end": [x,y,z],
 //!                "dir": [x,y,z], "length": 3000.0, "start_cut": [x,y,z], "end_cut": [x,y,z] }],
-//!   "snap_points": [{ "refno": "24381/177316", "noun": "SNOD", "kind": "node", "zdis": 435.56, "position": [x,y,z] },
-//!                   { "refno": "24381/177317", "noun": "SJOI", "kind": "joint", "zdis": 435.56, "position": [x,y,z] }],
-//!   "reason": null,
-//!   "notes": [],
 //!   "source_version": { "dbnum": 7997, "sesno": 812, "databases": [ … ] }
-//! }
-//! ```
-//!
-//! `source_version`（#62）：与 `element/ptset` 同一口径的缓存版本令牌（[`aios_database::mbd::host::source_version`]）。
-//!
-//! 状态语义：
 //! - `200`：构件存在。不是 SCTN / GENSEC、没有 `SPRE`、目录链断、SPRF 无 `PSTR`、GENSEC 含弧 →
-//!   `plines` 为空、`reason` 说明（E3D 同样没有 p-line 可拾），不是错。
 //! - `400 bad_request`：refno 写法不对；`404 not_found`：refno 在所钉会话里不存在；`500`：读库出错。
 
 use std::sync::Arc;
@@ -104,7 +67,6 @@ pub struct PlineDto {
 }
 
 /// E3D Pick Settings「Significant Snap Points」的一个分段点来源：SCTN 名下的 FITT / SJOI / SUBJ / SNOD
-/// （`EDGPLINE.snapLine` 的 `COLLECT ALL (FITT | SJOI SUBJ | SNOD) FOR sctn`）。
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SectionSnapPointDto {
     /// `a/b`
@@ -116,7 +78,6 @@ pub struct SectionSnapPointDto {
     /// 沿轴离 `POSS` 的距离（mm）：自己的 `ZDIS`，SJOI / SUBJ 取属主链上最近的 SNOD 的。
     pub zdis: f64,
     /// 世界系位置（mm）：SNOD / SJOI / SUBJ 是对齐线上 z = ZDIS 的点，FITT 是它的目录标架原点
-    /// （`section_fitting_placement`）。前端按 E3D `LINE.near` 投到各 p-line 上得到分段点。
     pub position: [f64; 3],
 }
 
@@ -182,9 +143,7 @@ pub struct SpineSemanticsDto {
 /// 弧半径 / 拐点重合的门（mm），与 `section` 的 `SPINE_POINT_TOL` 同量级。
 const SPINE_TOL: f64 = 1e-4;
 
-fn finite3(v: DVec3) -> bool {
-    v.is_finite()
-}
+fn finite3(v: DVec3) -> bool { v.is_finite() }
 
 /// 把局部系的 SPINE 路径乘一次世界矩阵，摊成拐点与弧。
 pub fn spine_semantics(path: &SpinePath, world: DMat4, wire: &str) -> SpineSemanticsDto {
@@ -240,9 +199,7 @@ pub fn spine_semantics(path: &SpinePath, world: DMat4, wire: &str) -> SpineSeman
             && sweep.is_finite()
             && *sweep > 0.0;
         if !valid {
-            out.notes.push(format!(
-                "SPINE 第 {order} 段弧几何退化（半径 / 转轴为零或非有限），只出拐点"
-            ));
+            out.notes.push(format!("SPINE 第 {order} 段弧几何退化（半径 / 转轴为零或非有限），只出拐点"));
             continue;
         }
         out.arcs.push(SpineArcDto {
@@ -269,9 +226,7 @@ pub async fn element_plines(
         ApiError::bad_request(format!("refno `{}` 无法解析：{error:#}", req.refno))
     })?;
     let service = super::mbd::service().await?;
-    let set = service
-        .build_set(parsed.dbno(), None)
-        .map_err(ApiError::from_domain)?;
+    let set = service.build_set(parsed.dbno(), None).map_err(ApiError::from_domain)?;
     tokio::task::spawn_blocking(move || respond(&set, parsed))
         .await
         .map_err(|join| ApiError::from_domain(anyhow::anyhow!("plines task aborted: {join}")))?
@@ -288,18 +243,14 @@ pub fn respond(set: &Arc<DbSet>, refno: RefNo) -> Result<ElementPlinesResponse, 
         Err(error) => return Err(db_error(error)),
     };
     if !exists {
-        return Err(ApiError::not_found(format!(
-            "refno {} 在所钉会话里不存在",
-            wire_refno(refno)
-        )));
+        return Err(ApiError::not_found(format!("refno {} 在所钉会话里不存在", wire_refno(refno))));
     }
     let mut response = element_dto(&element).map_err(|error| match error {
         SectionError::Db(db) => db_error(db),
         other => ApiError::from_domain(other.into()),
     })?;
     response.source_version = Some(
-        aios_database::mbd::host::source_version(set, refno.dbno())
-            .map_err(super::ptset::source_version_error)?,
+        aios_database::mbd::host::source_version(set, refno.dbno()).map_err(super::ptset::source_version_error)?,
     );
     Ok(response)
 }
@@ -364,14 +315,10 @@ fn element_dto(element: &DbElement) -> Result<ElementPlinesResponse, SectionErro
     let world = e3d_model::transform::world_matrix(element)? * frame.placement.local;
 
     let Some(ptss) = catalogue.sprf.get_element("PSTR")? else {
-        response.reason = Some(format!(
-            "SPRF {} 无 PSTR（p-line 集）",
-            catalogue.sprf.refno()
-        ));
+        response.reason = Some(format!("SPRF {} 无 PSTR（p-line 集）", catalogue.sprf.refno()));
         return Ok(response);
     };
-    let env = DbElementParamEnv::new(Some(element.clone()), Some(catalogue.sprf.clone()))
-        .without_insulation();
+    let env = DbElementParamEnv::new(Some(element.clone()), Some(catalogue.sprf.clone())).without_insulation();
     for pline in ptss.members()? {
         if !pline.element_type()?.eq_ignore_ascii_case("PLIN") {
             continue;
@@ -381,12 +328,9 @@ fn element_dto(element: &DbElement) -> Result<ElementPlinesResponse, SectionErro
             .ok()
             .flatten()
             .unwrap_or_default()
-            .trim()
-            .to_ascii_uppercase();
+            .trim().to_ascii_uppercase();
         if key.is_empty() {
-            response
-                .notes
-                .push(format!("PLIN {} 没有 PKEY，跳过", pline.refno()));
+            response.notes.push(format!("PLIN {} 没有 PKEY，跳过", pline.refno()));
             continue;
         }
         let raw = [number(&pline, "PX", &env), number(&pline, "PY", &env)];
@@ -415,7 +359,6 @@ fn element_dto(element: &DbElement) -> Result<ElementPlinesResponse, SectionErro
 }
 
 /// Pick Settings 三档对 noun 的归类（`EDGPLINE.snapLine` 的 `searchList`：
-/// fitting → `FITT`，joint → `SJOI SUBJ`，node → `SNOD`）；其余成员不是分段点。
 fn snap_point_kind(noun: &str) -> Option<&'static str> {
     match noun {
         "FITT" => Some("fitting"),
@@ -445,9 +388,6 @@ fn kind_rank(kind: &str) -> u8 {
 }
 
 /// `COLLECT ALL (FITT SJOI SUBJ SNOD) FOR sctn` 的递归：走遍 SCTN 名下全部后代，
-/// `inherited_zdis` 是属主链上最近的 `ZDIS`（SNOD → SJOI → SUBJ 一路带下去）。
-/// `section_world` 是 SCTN 的世界矩阵（FITT 标架在属主局部系），`jusl_world` 是对齐线标架
-/// （`world_matrix × placement.local`，z 沿轴、原点在 `POSS` 平面）。
 fn collect_snap_points(
     section: &DbElement,
     owner: &DbElement,
@@ -460,7 +400,6 @@ fn collect_snap_points(
     for member in owner.members()? {
         let noun = member.element_type()?;
         // SNOD / FITT 自己带 ZDIS；SJOI / SUBJ / LNKS … 的模板里根本没有这个属性——那不是错，
-        // 沿属主链继承（实机 24381/177317 SJOI、24381/177362 LNKS 曾把整条响应打成 500）。
         let own_zdis = match member.get_double("ZDIS") {
             Ok(value) => value.filter(|value| value.is_finite()),
             Err(DbElementError::UnknownAttribute { .. }) => None,
@@ -476,10 +415,7 @@ fn collect_snap_points(
                                 (section_world * placement).transform_point3(DVec3::ZERO)
                             }
                             Err(error) => {
-                                notes.push(format!(
-                                    "FITT {} 的目录标架算不出（{error}），分段点退到对齐线 z = ZDIS",
-                                    member.refno()
-                                ));
+                                notes.push(format!("FITT {} 的目录标架算不出（{error}），分段点退到对齐线 z = ZDIS", member.refno()));
                                 jusl_world.transform_point3(DVec3::new(0.0, 0.0, zdis))
                             }
                         }
@@ -500,15 +436,7 @@ fn collect_snap_points(
                 )),
             }
         }
-        collect_snap_points(
-            section,
-            &member,
-            zdis,
-            section_world,
-            jusl_world,
-            out,
-            notes,
-        )?;
+        collect_snap_points(section, &member, zdis, section_world, jusl_world, out, notes)?;
     }
     Ok(())
 }
@@ -522,9 +450,7 @@ fn section_frame(
 ) -> Result<Result<Frame, String>, SectionError> {
     if noun == "GENSEC" {
         let Some(path) = spine_path(element)? else {
-            return Ok(Err(
-                "没有 SPINE：E3D 同样不出实体，也没有 p-line 可拾".to_string()
-            ));
+            return Ok(Err("没有 SPINE：E3D 同样不出实体，也没有 p-line 可拾".to_string()));
         };
         notes.extend(path.problems.iter().cloned());
         let Some((start, end)) = path.as_straight() else {
@@ -562,17 +488,12 @@ fn section_frame(
     let placement = match section_placement(element, profile) {
         Ok(placement) => placement,
         Err(SectionError::EmptyLength { .. }) => {
-            return Ok(Err(
-                "POSS / POSE 重合（长度 ≤ 0.001 mm），没有 p-line".to_string()
-            ));
+            return Ok(Err("POSS / POSE 重合（长度 ≤ 0.001 mm），没有 p-line".to_string()));
         }
         Err(error) => return Err(error),
     };
     let cuts = section_cut_planes(element, &placement)?;
-    Ok(Ok(Frame {
-        placement,
-        cuts: Some(cuts),
-    }))
+    Ok(Ok(Frame { placement, cuts: Some(cuts), }))
 }
 
 /// 目录 `PX` / `PY`：表达式经设计件 + SPRF 的参数环境求值，未设 / 解不出按 0（与 `member_frame` 同口径）。
@@ -586,7 +507,6 @@ fn number(element: &DbElement, name: &str, env: &DbElementParamEnv) -> f64 {
 }
 
 /// p-line 的 `(PX, PY)` → 截面平面里的最终位置：先减 `JUSL` 对齐量，再按 `LMIRR` 沿 x 镜像
-/// （与 `section::placed_profile_rings` 对截面顶点做的完全一样，所以线与实体同一张截面）。
 fn place_in_section(raw: [f64; 2], profile: &SectionProfile) -> [f64; 2] {
     let [jx, jy] = profile.justification;
     let x = raw[0] - jx;
@@ -594,13 +514,9 @@ fn place_in_section(raw: [f64; 2], profile: &SectionProfile) -> [f64; 2] {
 }
 
 /// 斜切端点与平头端点差在这个数以内就当同一点（mm）——E3D 的位置本来就记到 0.01 mm，差不到它不是另一个点。
-/// 不能取更严：`DRNS` 是精确的方向（实机 `24381/177301` 恰是 5°，`sin 5° = 0.0871557427…`），而轴向由记到
-/// 0.01 mm 的 `POSS / POSE` 算出，两者夹角带 1e-7 ～ 1e-5 rad 的记录误差；平头梁上离轴 50 mm 的 `LTOS` 因此
-/// 交出一个偏 1.6e-5 mm 的「斜切点」，按 1e-6 mm 的门就被当成真斜切给了出去。
 const CUT_COINCIDENCE_MM: f64 = 0.01;
 
 /// 截面点 `(x, y)` 那条平行于轴的棱与切面的交点 z（`SectionCutPlane::axis_crossing` 的口径）；
-/// 平头端面（法向轴向）不出。
 fn cut_crossing(plane: &SectionCutPlane, x: f64, y: f64) -> Option<f64> {
     if plane.is_axial() || plane.normal.z.abs() <= 1e-9 {
         return None;
@@ -639,32 +555,18 @@ fn pline_dto(key: String, offset: [f64; 2], frame: &Frame, world: DMat4) -> Plin
         ),
         None => (None, None),
     };
-    PlineDto {
-        key,
-        offset,
-        start,
-        end,
-        dir,
-        length,
-        start_cut,
-        end_cut,
-    }
+    PlineDto { key, offset, start, end, dir, length, start_cut, end_cut, }
 }
 
 /// `a/b`，与 `element/ptset` 同一写法。
-fn pdms_refno(refno: RefNo) -> String {
-    format!("{}/{}", refno.word0, refno.word1 as i32)
-}
+fn pdms_refno(refno: RefNo) -> String { format!("{}/{}", refno.word0, refno.word1 as i32) }
 
-fn db_error(error: DbElementError) -> ApiError {
-    ApiError::from_domain(error.into())
-}
+fn db_error(error: DbElementError) -> ApiError { ApiError::from_domain(error.into()) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 空库上的 refno 是 404，不是 500：前端据此负缓存。
     #[test]
     fn a_missing_refno_is_not_found() {
         let set = Arc::new(DbSet::new(Arc::new(e3d_attlib::AttlibData::default())));
@@ -672,7 +574,6 @@ mod tests {
         assert_eq!(error.code, "not_found", "{}", error.message);
     }
 
-    /// 请求体：只要 `refno`，身份三元组可省，两种写法都收。
     #[test]
     fn request_accepts_both_refno_spellings() {
         let req: ElementPlinesReq = serde_json::from_str(r#"{"refno":"24381/177301"}"#).unwrap();
@@ -694,7 +595,6 @@ mod tests {
         }
     }
 
-    /// `JUSL` 那条线自己落在 (0, 0)；其余线先减对齐量，`LMIRR` 再沿 x 镜像——与截面顶点同一套。
     #[test]
     fn plines_are_aligned_and_mirrored_like_the_profile() {
         let plain = profile([10.0, -5.0], false);
@@ -705,30 +605,15 @@ mod tests {
         assert_eq!(place_in_section([10.0, -5.0], &mirrored), [0.0, 0.0]);
     }
 
-    /// 平头梁：`start` / `end` 就是截面点沿轴推到 0 与 L，`dir` 是轴向，没有 cut 字段；
-    /// 斜切端面：`start_cut` / `end_cut` 是同一条棱与切面的交点。
     #[test]
     fn pline_endpoints_follow_the_section_frame() {
         let local = DMat4::from_translation(DVec3::new(100.0, 200.0, 300.0));
-        let placement = SectionPlacement {
-            local,
-            length: 3000.0,
-            bang_deg: 0.0,
-        };
+        let placement = SectionPlacement { local, length: 3000.0, bang_deg: 0.0, };
         let axial = SectionCuts {
-            start: SectionCutPlane {
-                point: DVec3::ZERO,
-                normal: DVec3::Z,
-            },
-            end: SectionCutPlane {
-                point: DVec3::new(0.0, 0.0, 3000.0),
-                normal: -DVec3::Z,
-            },
+            start: SectionCutPlane { point: DVec3::ZERO, normal: DVec3::Z, },
+            end: SectionCutPlane { point: DVec3::new(0.0, 0.0, 3000.0), normal: -DVec3::Z, },
         };
-        let frame = Frame {
-            placement,
-            cuts: Some(axial),
-        };
+        let frame = Frame { placement, cuts: Some(axial), };
         // 世界矩阵再平移 (0, 0, 1000)。
         let world = DMat4::from_translation(DVec3::new(0.0, 0.0, 1000.0)) * local;
         let dto = pline_dto("TOS".into(), [0.0, 50.0], &frame, world);
@@ -737,61 +622,33 @@ mod tests {
         assert_eq!(dto.dir, [0.0, 0.0, 1.0]);
         assert_eq!(dto.length, 3000.0);
         assert!(dto.start_cut.is_none() && dto.end_cut.is_none());
-
-        // 起端切面法向 (1, 0, 1)/√2 过原点：棱 (x = 0, y = 50) 与它交在 z = 0；棱 (x = 40) 交在 z = −40。
         let skew = SectionCuts {
-            start: SectionCutPlane {
-                point: DVec3::ZERO,
-                normal: DVec3::new(1.0, 0.0, 1.0).normalize(),
-            },
+            start: SectionCutPlane { point: DVec3::ZERO, normal: DVec3::new(1.0, 0.0, 1.0).normalize(), },
             end: axial.end,
         };
-        let frame = Frame {
-            placement,
-            cuts: Some(skew),
-        };
+        let frame = Frame { placement, cuts: Some(skew), };
         let dto = pline_dto("NA".into(), [40.0, 0.0], &frame, world);
         assert_eq!(dto.start, [140.0, 200.0, 1300.0]);
         let cut = dto.start_cut.expect("斜切端面给 start_cut");
         assert!((cut[2] - 1260.0).abs() < 1e-9, "{cut:?}");
         assert!(dto.end_cut.is_none());
-
-        // 「轴向」端面的法向与轴只差记录误差（实机 `24381/177301`：DRNS 精确 5°，POSS / POSE 记到 0.01 mm，
-        // 夹角 3e-7 rad；这里取 1e-5 rad 的上界）：离轴 50 mm 的棱交出的点偏不到 0.01 mm，不给 cut 字段。
         let nearly_axial = SectionCuts {
-            start: SectionCutPlane {
-                point: DVec3::ZERO,
-                normal: DVec3::new(1e-5, 0.0, 1.0).normalize(),
-            },
+            start: SectionCutPlane { point: DVec3::ZERO, normal: DVec3::new(1e-5, 0.0, 1.0).normalize(), },
             end: axial.end,
         };
-        let frame = Frame {
-            placement,
-            cuts: Some(nearly_axial),
-        };
+        let frame = Frame { placement, cuts: Some(nearly_axial), };
         let dto = pline_dto("LTOS".into(), [-50.0, 100.0], &frame, world);
         assert!(dto.start_cut.is_none() && dto.end_cut.is_none(), "{dto:?}");
-        // 真斜切（1°）在同一条棱上偏 50·tan 1° ≈ 0.87 mm，照给。
         let one_degree = SectionCuts {
-            start: SectionCutPlane {
-                point: DVec3::ZERO,
-                normal: DVec3::new(1f64.to_radians().tan(), 0.0, 1.0).normalize(),
-            },
+            start: SectionCutPlane { point: DVec3::ZERO, normal: DVec3::new(1f64.to_radians().tan(), 0.0, 1.0).normalize(), },
             end: axial.end,
         };
-        let frame = Frame {
-            placement,
-            cuts: Some(one_degree),
-        };
+        let frame = Frame { placement, cuts: Some(one_degree), };
         let dto = pline_dto("LTOS".into(), [-50.0, 100.0], &frame, world);
         let cut = dto.start_cut.expect("1° 斜切给 start_cut");
-        assert!(
-            (cut[2] - (1300.0 + 50.0 * 1f64.to_radians().tan())).abs() < 1e-9,
-            "{cut:?}"
-        );
+        assert!((cut[2] - (1300.0 + 50.0 * 1f64.to_radians().tan())).abs() < 1e-9, "{cut:?}");
     }
 
-    /// 响应：`plines` 空时带 `reason`，非空时省略；cut 字段缺省不出现。
     #[test]
     fn response_shape() {
         let response = ElementPlinesResponse {
@@ -821,11 +678,7 @@ mod tests {
             }],
             reason: None,
             notes: Vec::new(),
-            source_version: Some(plant_mbd::MbdV2SourceVersion {
-                dbnum: 7997,
-                sesno: 812,
-                databases: Vec::new(),
-            }),
+            source_version: Some(plant_mbd::MbdV2SourceVersion { dbnum: 7997, sesno: 812, databases: Vec::new(), }),
             spine: None,
         };
         let json = serde_json::to_value(&response).unwrap();
@@ -849,8 +702,6 @@ mod tests {
         assert_eq!(json["snap_points"].as_array().unwrap().len(), 0);
     }
 
-    /// `EDGPLINE.snapLine` 的 `searchList`：Fittings → FITT，Joints → SJOI + SUBJ，Nodes → SNOD；
-    /// 其它成员（PJOI / SCOJ / 属性型节点…）不是分段点。
     #[test]
     fn snap_point_kinds_follow_the_e3d_search_list() {
         assert_eq!(snap_point_kind("FITT"), Some("fitting"));
@@ -862,7 +713,6 @@ mod tests {
         assert_eq!(snap_point_kind("PLIN"), None);
     }
 
-    /// 按沿轴距离升序；同一 ZDIS 上节点先于挂在它上面的关节，再按 refno 稳定。
     #[test]
     fn snap_points_sort_along_the_axis() {
         let point = |refno: &str, noun: &str, kind: &'static str, zdis: f64| SectionSnapPointDto {
@@ -886,10 +736,7 @@ mod tests {
     fn arc_path() -> SpinePath {
         SpinePath {
             segments: vec![
-                SpineSegment::Straight {
-                    start: DVec3::new(0.0, 0.0, 0.0),
-                    end: DVec3::new(1000.0, 0.0, 0.0),
-                },
+                SpineSegment::Straight { start: DVec3::new(0.0, 0.0, 0.0), end: DVec3::new(1000.0, 0.0, 0.0), },
                 SpineSegment::Arc {
                     start: DVec3::new(1000.0, 0.0, 0.0),
                     end: DVec3::new(1500.0, 500.0, 0.0),
@@ -897,10 +744,7 @@ mod tests {
                     axis: DVec3::Z,
                     sweep: std::f64::consts::FRAC_PI_2,
                 },
-                SpineSegment::Straight {
-                    start: DVec3::new(1500.0, 500.0, 0.0),
-                    end: DVec3::new(1500.0, 1500.0, 0.0),
-                },
+                SpineSegment::Straight { start: DVec3::new(1500.0, 500.0, 0.0), end: DVec3::new(1500.0, 1500.0, 0.0), },
             ],
             ydir: DVec3::Z,
             drns: DVec3::ZERO,
@@ -910,21 +754,12 @@ mod tests {
         }
     }
 
-    /// 拐点按行进序去重；弧给圆心 / 起点 / 终点 / 转轴，世界矩阵只乘一次。
     #[test]
     fn spine_semantics_publish_vertices_and_arcs_in_world() {
         let world = DMat4::from_translation(DVec3::new(10.0, 20.0, 30.0));
         let dto = spine_semantics(&arc_path(), world, "24381_200001");
         let ids: Vec<_> = dto.vertices.iter().map(|v| v.point_id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "SPINE:24381_200001:V0",
-                "SPINE:24381_200001:V1",
-                "SPINE:24381_200001:V2",
-                "SPINE:24381_200001:V3"
-            ]
-        );
+        assert_eq!(ids, ["SPINE:24381_200001:V0", "SPINE:24381_200001:V1", "SPINE:24381_200001:V2", "SPINE:24381_200001:V3"]);
         assert_eq!(dto.vertices[1].position, [1010.0, 20.0, 30.0]);
         assert_eq!(dto.vertices[3].position, [1510.0, 1520.0, 30.0]);
         assert_eq!(dto.arcs.len(), 1);
@@ -939,7 +774,6 @@ mod tests {
         assert!(dto.notes.is_empty());
     }
 
-    /// 弧几何退化（转轴为零）：只出拐点，不编弧。
     #[test]
     fn degenerate_arcs_downgrade_to_vertices_only() {
         let mut path = arc_path();

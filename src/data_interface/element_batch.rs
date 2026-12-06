@@ -1,17 +1,10 @@
 //! 元素数据行的**批量渲染器**：先删后插，每表一条 `INSERT IGNORE`。
-//!
 //! 出处：`docs/plans/2026-09-06-rocksdb-batch-write-and-cata-dependency-plan.md` §3 D1/D2（共识 d-29）。
-//!
 //! rocksdb 形态下数据面（`pe` / `<NOUN>` / `ATT_UDA` / `pe_owner`）只有这一种写法，基线与增量共用：
-//!
 //! ```text
 //! WriteMode::Fresh    —— 库里还没有这一批（首次基线、父层补缺）：不删，只 INSERT IGNORE（已有行赢）
 //! WriteMode::Replace  —— 增量 / 依赖行版本前移：先删整组表示，再 INSERT IGNORE
 //! ```
-//!
-//! 一块的语句顺序（Replace）：
-//!
-//! ```sql
 //! DELETE pe_owner:[pe:A, NONE]..=[pe:A, ..];      -- 每个元素：它名下的子槽位（id 区间删，O(children)，无表扫）
 //! LET $uda_ids  = [ATT_UDA:A, …];   DELETE $uda_ids;
 //! LET $del_n0   = [type::thing('BRAN','A'), …];  DELETE $del_n0;   -- 每个 noun 一组（含换 noun 的旧表、墓碑的基侧 noun）
@@ -19,32 +12,15 @@
 //! INSERT IGNORE INTO BRAN    [ … ] RETURN NONE;          -- 每个 noun 一条
 //! INSERT IGNORE INTO ATT_UDA [ … ] RETURN NONE;
 //! INSERT RELATION IGNORE INTO pe_owner [ … ] RETURN NONE;
-//! ```
-//!
 //! **`pe` 行为什么不删、改成一条批量的 `INSERT … ON DUPLICATE KEY UPDATE`**（2026-09-06 实测，
 //! `direct_window_replay_parity::production_window_replay_converges_from_every_crash_point`）：`pe` 是图上的
 //! **顶点**——`pe_owner` / `ref_rev` / `tubi_relate` / 房间边都以它为端点。SurrealDB 删一个顶点记录时把
 //! 挂在它身上的边一并删掉；「先删 `pe:X` 再插」在同一事务里没事，可 X 的 owner 边是由 **owner 的块**
 //! 重插的、X 的 `ref_rev` 入边由**别的 referrer** 的窗口维护、`tubi_relate` 由**模型面**写——它们不在
-//! X 的块里，X 的 `pe` 一删，这些边就静默消失，重生成之前 Plant UI 看不到那根管。所以 `pe` 行按
-//! **同一 id 原地整行替换**（列表列出 `SPdmsElement::gen_sur_json` 的全部字段，语义 = 整行覆盖），
 //! 一块一条批量语句，仍然没有逐元素的 UPSERT / UPDATE；墓碑走同一条（`deleted = true`）。
-//! 其余三类行（noun 行、UDA 行、边）没有边挂着，照旧先删后插。
-//!
 //! **跨元素的唯一一笔写**是 `Add` 的「自己的旧出向边」清理（refno 复用：`DELETE pe:A->pe_owner`）
-//! 与墓碑的同款——它动的是**别的元素**（旧 owner）名下的边。新 owner 在同一窗口里是 Modified、会把 A
-//! 插进自己的成员边；要是新 owner 的块先跑、A 的清理后跑，就把刚插的新边删了。所以这一笔单独成
 //! **前置块**，排在所有元素块之前（今天 `render_terminal_persist_statements` 把全部清理排在最前面，
-//! 是同一条纪律）。其余删除只动元素自己的行，块与块之间没有交集。
-//!
 //! **一个元素自己就超过一笔事务的上限**（gen-model #155）：元素的行里只有成员边（`pe_owner`，一名成员一行）会随
-//! 数据无限变长——目录库里一个 `CATE` 名下上万个 `SCOM`、一个 `SECT` 名下两万多个成员都是真数据，而依赖闭包把
-//! 用到的目录件的属主链整条带进来，每个属主带着自己完整的成员表。切块上限（`tx_limits`）是**怎么切**的依据，不是
-//! 拒收数据的理由：块先按元素劈半；劈到只剩一个元素还放不下，就把它的成员边切出去——头块带它自己的全部行
-//! （`Replace` 的删除块在内）和装得下的前一段边，余下的边照槽位顺序一段一笔续在后面（[`append_oversize_element`]）。
-//! **续块排在头块之后**，这是事务之间唯一的先后依赖：`Replace` 的头块先把旧的子槽位整段删掉，续块才往里插。
-//! 执行口都照返回的顺序逐笔执行；重放从头再来一遍，终态相同。
-//!
 //! 逐元素的 UPSERT / UPDATE 从这里退出；读透形态刷新缓存行的 `ElementRows::read_through_statements`
 //! 不是 rocksdb 口径，不在本模块。**本模块生产路径全文不含 `UPSERT ` 与逐记录的 `UPDATE <表>:`**，源码钉守着。
 
@@ -61,7 +37,6 @@ use crate::data_interface::tx_limits::DataTxLimits;
 
 /// `pe` 行原地替换时逐列覆盖的字段——与 `SPdmsElement::gen_sur_json` 写出的字段一一对应
 /// （`name` / `noun` / `dbnum` / `sesno` / `status_code` / `cata_hash` / `lock` / `deleted` / `refno` / `owner`）。
-/// 这里少一列，那一列在增量里就永远停在旧值。
 pub const PE_REPLACE_ASSIGNMENTS: &str = "name = $input.name, noun = $input.noun, dbnum = $input.dbnum, \
      sesno = $input.sesno, status_code = $input.status_code, cata_hash = $input.cata_hash, \
      lock = $input.lock, deleted = $input.deleted, refno = $input.refno, owner = $input.owner, \
@@ -162,7 +137,6 @@ pub fn items_from_changes(
 }
 
 /// 前置块：`Add` / 墓碑「自己的旧出向边」清理（模块头「跨元素的唯一一笔写」）。`Fresh` 没有。
-/// 空串 = 这一窗没有需要前置清理的元素。
 pub fn render_preamble(items: &[BatchItem], mode: WriteMode) -> String {
     if mode == WriteMode::Fresh {
         return String::new();
@@ -180,7 +154,6 @@ pub fn render_items(items: &[BatchItem], dbnum: i32, mode: WriteMode) -> Rendere
 }
 
 /// 同 [`render_items`]，但每个元素只带打头的 `edge_cap` 条成员边——超限元素的头块用，余下的边由续块补上
-/// （[`append_oversize_element`]）。别的行一行不少。
 fn render_items_with_edge_cap(
     items: &[BatchItem],
     dbnum: i32,
@@ -294,7 +267,6 @@ fn render_items_with_edge_cap(
                 pe_rows.join(",")
             )),
             // 同一 id 原地整行替换：字段清单 = `SPdmsElement::gen_sur_json` 写出的全部字段，
-            // 少列一个就是那一列静默保留旧值。
             WriteMode::Replace => sql.push_str(&format!(
                 "INSERT INTO pe [{}] ON DUPLICATE KEY UPDATE {} RETURN NONE;\n",
                 pe_rows.join(","),
@@ -333,18 +305,8 @@ fn owner_edge_insert(edges: &[String]) -> String {
 }
 
 /// 给 noun 行 / `ATT_UDA` 行 JSON 补上 `dbnum` / `sesno` 两列（计划 §9-6）。
-///
 /// `pe` 行本来就有这两列（`SPdmsElement::gen_sur_json`），noun 行与 UDA 行没有——它们的内容
-/// 来自属性映射（`NamedAttrMap::gen_sur_json` / `gen_sur_json_uda`），里面只有大写的 E3D
 /// 属性名。而回退到水位靠的正是按 `(dbnum, sesno)` 的谓词 `DELETE`
-/// （[`fast_delete::render_rollback`](crate::data_interface::fast_delete)）：少这两列的表删不动，
-/// 只能整库 wipe 才退得干净。
-///
-/// 与 [`flag_dependency`] 同一种插法：对象以 `{` 起头、字段逐行，在它后面插两个字段不碰
-/// 别的字段。小写也是刻意的——属性名一律大写（`DBNUM` / `TYPE`），撞不上。
-///
-/// **只覆盖本次改造之后写下的行**：历史行没有这两列，回退时按 `RollbackReport::legacy_rows_note`
-/// 点名，不装作删干净了。
 pub(crate) fn stamp_owner_columns(row: &str, dbnum: i32, sesno: u32) -> String {
     match row.find('{') {
         Some(brace) => format!(
@@ -357,7 +319,6 @@ pub(crate) fn stamp_owner_columns(row: &str, dbnum: i32, sesno: u32) -> String {
 }
 
 /// 给 `pe` 行 JSON 加上 `"dependency": true`（紧跟开头的 `{`）。`SPdmsElement::gen_sur_json` 的对象以
-/// `{` 起头、字段逐行——在它后面插一个字段不碰别的字段。
 fn flag_dependency(pe_row: &str) -> String {
     match pe_row.find('{') {
         Some(brace) => format!(
@@ -434,11 +395,6 @@ impl ElementBatchReport {
 }
 
 /// 整窗口 → 若干笔事务 SQL（含 `BEGIN / COMMIT`）。
-///
-/// 顺序：前置块（Add / 墓碑的旧出向边清理）→ 元素块 × N。每块 ≤ `tx_limits.elements` 个元素，
-/// 再过 `pe_batch::transaction_with_limits` 的字节 / 行上限，不合就劈半——与模型侧 `render_chunk`、
-/// `pe_batch::batches` 同一个形状；劈到只剩一个元素还不合，把它的成员边分几笔写
-/// （[`append_oversize_element`]）。**返回的事务要照顺序逐笔执行**。
 pub fn render_transactions(
     changes: &[PersistElementChange],
     retired: &[RetiredTypeRow],
@@ -484,7 +440,6 @@ pub fn render_item_transactions(
 }
 
 /// 三个上限都照 `limits` 走（此前字节 / 行两项不看这个参数，一律读进程配置；生产传的就是进程配置，
-/// 结果相同，只是显式形态现在名副其实）。
 pub fn render_item_transactions_with_limits(
     items: &[BatchItem],
     dbnum: i32,
@@ -502,8 +457,6 @@ pub fn render_item_transactions_with_limits(
     }
 
     // 事务只包 `BEGIN / COMMIT` 与上限校验（ADR-071 D6：逐笔 pe 统计观测块已退，Ref0 统计随后
-    // 整体退役）；`ids` 只交去校验规范性。此前这里按 `StatisticsMode` 分
-    // 「逐笔观测 / 基线延后」两档，两档合一之后那个枚举随 S7 删了。
     fn append(
         items: &[BatchItem],
         dbnum: i32,
@@ -516,7 +469,6 @@ pub fn render_item_transactions_with_limits(
             return Ok(());
         }
         // 光数成员边就知道放不下的块不渲：渲出来要过上限得把整段正文解析一遍数行，几兆正文在调试版里是几秒，
-        // 而一个上万成员的属主会让它所在的每一层劈半都白解析一遍。
         let failure = if certainly_exceeds(items, limits) {
             None
         } else {
@@ -562,7 +514,6 @@ pub fn render_item_transactions_with_limits(
 }
 
 /// 不渲就知道这一块过不了上限：每个元素至少一行 `pe`、每条成员边一行，边的字节也都在正文里——
-/// 这个下界过了上限，整块一定过。只用来少做无用功，判「放得下」仍以渲出来的正文为准。
 fn certainly_exceeds(items: &[BatchItem], limits: DataTxLimits) -> bool {
     let (mut rows, mut bytes) = (0u64, 0usize);
     for item in items {
@@ -601,27 +552,12 @@ fn edges_that_fit(edges: &[String], room: Room) -> usize {
 }
 
 /// 一个元素自己就超过一笔事务的上限：把它的成员边切出去分几笔写（gen-model #155）。
-///
 /// 一个元素的行里只有成员边（`pe_owner`，一名成员一行）会随数据无限变长——MDS 支吊架目录里一个 `CATE` 名下
 /// 10,920 个 `SCOM`，光边就过了 5000 行；它自己的 `pe` / noun / UDA 行各只有一行。所以：
-///
 /// - **头块**：这个元素自己的全部行（`Replace` 的删除块在内，含子槽位的整段区间删），加上还装得下的前一段成员边；
 /// - **续块**：余下的成员边照槽位顺序一段一笔，每笔只有一条 `INSERT RELATION IGNORE`。
-///
-/// **续块排在头块之后**——本模块里唯一一处事务之间的先后依赖。`Replace` 下头块先把旧的子槽位整段删掉，续块才
-/// 往里插：先插后删会把刚插的边带走；也不能让每笔续块各删各的一段槽位，成员换了位置时新槽位的边会撞上还没删的
 /// 旧槽位那一条（`unique_pe_owner (in, out)`）。执行口（`land_increment_window`、`persist_latest_main_data`、
-/// `cata_dependency` 的落库与前移刷新、`window_repair`、基线那条 lane 的单写者）都照返回的顺序逐笔执行；重放从头
-/// 再来一遍，头块重删、各块重插，终态相同。`Fresh` 只插不删，没有这个依赖。
-///
-/// 头块落定到最后一笔续块落定之间，库里这个元素的成员表是不全的——与「一窗分多笔事务落库」同一种中间态，
-/// 水位推进之前没有人把它当终态读。
-///
 /// 真切不动的只剩两种，照旧上报（文案仍以 `single element … exceeds the data transaction limits` 起头）：
-/// 墓碑、没有成员的元素、或它自己的那几行就超限；上限小到连一条边都装不下。
-///
-/// 行数不靠解析正文来数：它自己的行量一次（很小），边是一条一行——头块 = 自己的行数 + 带的边数，续块 = 边数
-/// （`pe_batch::transaction_with_known_rows`）。一个上万成员的属主光边就一兆正文，逐笔解析在调试版里是好几秒。
 fn append_oversize_element(
     item: &BatchItem,
     dbnum: i32,
@@ -804,31 +740,15 @@ mod tests {
     }
 
     fn change(refno: RefU64, sesno: u32, state: PersistElementState) -> PersistElementChange {
-        PersistElementChange {
-            refno,
-            sesno,
-            state,
-        }
+        PersistElementChange { refno, sesno, state, }
     }
 
     fn fixture() -> Vec<PersistElementChange> {
         let (zone, bran, equi, gone) = (refu(1), refu(2), refu(3), refu(4));
         vec![
-            change(
-                zone,
-                7,
-                PersistElementState::Modified(element(zone, refu(0), "ZONE", "/Z", &[bran, equi])),
-            ),
-            change(
-                bran,
-                7,
-                PersistElementState::Add(element(bran, zone, "BRAN", "/B", &[])),
-            ),
-            change(
-                equi,
-                7,
-                PersistElementState::Modified(element(equi, zone, "EQUI", "/E", &[])),
-            ),
+            change(zone, 7, PersistElementState::Modified(element(zone, refu(0), "ZONE", "/Z", &[bran, equi]))),
+            change(bran, 7, PersistElementState::Add(element(bran, zone, "BRAN", "/B", &[]))),
+            change(equi, 7, PersistElementState::Modified(element(equi, zone, "EQUI", "/E", &[]))),
             change(
                 gone,
                 7,
@@ -849,7 +769,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("缺 {needle}\n{sql}"))
         };
 
-        // 删除块：边 → UDA → noun，全部在插入块之前；`pe` 行不删（图顶点，见模块头）。
         let slots = at("DELETE pe_owner:[pe:24384_1, NONE]..=[pe:24384_1, ..];");
         let uda = at(
             "LET $uda_ids = [ATT_UDA:24384_1, ATT_UDA:24384_2, ATT_UDA:24384_3, ATT_UDA:24384_4];",
@@ -909,13 +828,10 @@ mod tests {
                     "{mode:?}: {noun} 行缺回退谓词要的两列\n{sql}"
                 );
             }
-            // 大写的 E3D 属性名照旧写出，两者撞不上。
             assert!(sql.contains("\"DBNUM\": 8000"), "{mode:?}\n{sql}");
         }
     }
 
-    /// UDA 行走的是另一条渲染（`gen_sur_json_uda`），同样经 [`stamp_owner_columns`]。
-    /// 插入点是开头那个 `{` 的后面——对象结构不许被破坏，没有 `{` 的输入原样返回。
     #[test]
     fn the_stamp_goes_right_after_the_opening_brace_and_keeps_the_object_valid() {
         let stamped = stamp_owner_columns(
@@ -934,8 +850,6 @@ mod tests {
         assert_eq!(stamp_owner_columns("", 8000, 7), "");
     }
 
-    /// `PE_REPLACE_ASSIGNMENTS` 必须覆盖 `SPdmsElement::gen_sur_json` 写出的每一个字段：
-    /// 少一列，增量里那一列就永远停在旧值。
     #[test]
     fn pe_replace_assignments_cover_every_rendered_pe_field() {
         let items = items_from_changes(&fixture(), &[], DBNUM, &UdaKeyMap::empty());
@@ -1034,10 +948,7 @@ mod tests {
             !rendered.sql.contains("del_n"),
             "不知道 noun 就没有 noun 行可删"
         );
-        let report = ElementBatchReport {
-            tombstones_without_base: 1,
-            ..Default::default()
-        };
+        let report = ElementBatchReport { tombstones_without_base: 1,..Default::default() };
         assert!(report.warning(8000).is_some());
     }
 
@@ -1060,14 +971,12 @@ mod tests {
             assert!(tx.starts_with("BEGIN TRANSACTION;"));
             assert!(tx.trim_end().ends_with("COMMIT TRANSACTION;"));
         }
-        // 观测块已退（ADR-071 D6）：元素块只有正文，Ref0 统计已整体退役。
         assert!(
             !txs[1].contains("dbnum_stats_state") && !txs[1].contains("dbnum_info_table"),
             "元素块不得再带 pe 统计观测"
         );
     }
 
-    /// 元素事务只包 `BEGIN / COMMIT`、过字节 / 行上限，没有观测块（不点读 `$before` / `$after`、
     /// 不碰 `dbnum_info_table` / `dbnum_stats_state`）——ADR-071 D6；`StatisticsMode` 那个两档枚举随之删了。
     #[test]
     fn element_transactions_carry_no_statistics_observation_block() {
@@ -1099,7 +1008,6 @@ mod tests {
         }
         assert!(deferred[0].starts_with("BEGIN TRANSACTION;\n"));
         assert!(deferred[0].trim_end().ends_with("COMMIT TRANSACTION;"));
-        // 正文一字不差：事务只是包在外面的 BEGIN / COMMIT。
         let body = render_items(&items, DBNUM, WriteMode::Fresh).sql;
         assert!(deferred[0].contains(&body));
         assert_eq!(deferred_report.max_transaction_bytes, deferred[0].len());
@@ -1132,7 +1040,6 @@ mod tests {
         Some(&tx[start..end])
     }
 
-    /// 各笔事务里 `owner` 的成员边照事务顺序接起来（中间补上分隔的逗号）——该与它的整份成员边逐字相同。
     fn owner_edges_across(txs: &[String], owner: RefU64) -> String {
         txs.iter()
             .filter_map(|tx| owner_edges_in(tx, owner))
@@ -1159,9 +1066,6 @@ mod tests {
     /// 一个元素名下的成员比一笔事务装得下的还多（gen-model #155）。照着真数据的样子：MDS 支吊架目录 7320 的
     /// `CATE /ATTA-FT03` 名下 10,920 个 `SCOM`——APS 支撑库的依赖闭包沿属主链把它带进来，光成员边就过了缺省的
     /// 5000 行，此前渲染在 `single element 15512_5547 exceeds the data transaction limits` 上失败，整库初始化挂起。
-    ///
-    /// 现在：它的成员边分笔写，每一笔都在缺省上限以内；它自己的行只出现一次；一万多条边一条不少、照槽位顺序；
-    /// 排在它前后的元素照常各成一块。
     #[test]
     fn an_element_with_more_members_than_one_transaction_holds_is_cut_along_its_member_edges() {
         const MEMBERS: u64 = 10_920;
@@ -1177,9 +1081,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(whole.owner_edges.len() as u64, MEMBERS);
-
-        let (txs, report) =
-            render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, limits).unwrap();
+        let (txs, report) = render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, limits).unwrap();
         assert_within(&txs, limits);
 
         // 自己的两行（pe + CATE）占头块 2 行，头块带 4,998 条边；余下 5,922 条分 5,000 + 922 两笔。
@@ -1200,9 +1102,7 @@ mod tests {
             .collect();
         assert_eq!(per_tx, vec![0, 4_998, 5_000, 922, 0]);
 
-        // 一万多条边一条不少、顺序不变。
         assert_eq!(owner_edges_across(&txs, cate), whole.owner_edges.join(","));
-        // 它自己的行只在头块里。
         let own_row = format!("\"id\": pe:{cate}");
         assert_eq!(
             txs.iter()
@@ -1215,7 +1115,6 @@ mod tests {
             "{}",
             &txs[1][..400]
         );
-        // 续块只有边。
         for tx in &txs[2..4] {
             assert_eq!(
                 tx.matches(';').count(),
@@ -1224,7 +1123,6 @@ mod tests {
             );
             assert!(tx.contains(OWNER_EDGE_INSERT_HEAD));
         }
-        // 前后的元素照常：SECT 带着它那一条边，SCOM 没有成员。
         assert!(txs[0].contains("INSERT IGNORE INTO SECT ["));
         assert!(owner_edges_in(&txs[0], sect).is_some());
         assert!(txs[4].contains("INSERT IGNORE INTO SCOM [") && !txs[4].contains("pe_owner"));
@@ -1239,16 +1137,11 @@ mod tests {
         assert!(ElementBatchReport::default().split_notice(7320).is_none());
     }
 
-    /// 头块带这个元素自己的全部行和装得下的前一段边；续块只有边、照槽位顺序。`Replace` 的删除块（子槽位的整段
-    /// 区间删在内）只在头块里出现一次——续块里要是也删，后一笔会把前一笔刚插的边带走。前置块不受影响。
     #[test]
     fn the_head_carries_the_elements_own_rows_and_the_rest_are_edge_only_transactions() {
         let owner = refu(1);
         let members: Vec<RefU64> = (0..25).map(|n| refu(100 + n)).collect();
-        let limits = DataTxLimits {
-            max_write_rows: 10,
-            ..Default::default()
-        };
+        let limits = DataTxLimits { max_write_rows: 10,..Default::default() };
         let range_delete = format!("DELETE pe_owner:[pe:{owner}, NONE]..=[pe:{owner}, ..];");
         let mut head_edges = Vec::new();
         for mode in [WriteMode::Fresh, WriteMode::Replace] {
@@ -1257,12 +1150,8 @@ mod tests {
                 unreachable!()
             };
             let own = render_items_with_edge_cap(&items, DBNUM, mode, 0);
-            let own_rows = pe_batch::measure(DBNUM as u32, &own.ids, &own.sql)
-                .unwrap()
-                .rows;
-
-            let (txs, report) =
-                render_item_transactions_with_limits(&items, DBNUM, mode, limits).unwrap();
+            let own_rows = pe_batch::measure(DBNUM as u32, &own.ids, &own.sql).unwrap().rows;
+            let (txs, report) = render_item_transactions_with_limits(&items, DBNUM, mode, limits).unwrap();
             assert_within(&txs, limits);
             assert_eq!(txs.len(), 3, "{mode:?}");
             assert_eq!(report.transactions, 3);
@@ -1270,13 +1159,11 @@ mod tests {
             assert_eq!(report.split_elements.len(), 1);
             assert_eq!(owner_edges_across(&txs, owner), whole.owner_edges.join(","));
 
-            // 头块：自己的行一行不少（就是不带边渲出来的那一段），后面跟着装得下的边。
             assert!(txs[0].contains(own.sql.trim_end()), "{mode:?}\n{}", txs[0]);
             let in_head =
                 owner_edges_in(&txs[0], owner).map_or(0, |edges| edges.matches("{ id: ").count());
             assert_eq!(in_head as u64, limits.max_write_rows - own_rows, "{mode:?}");
             head_edges.push(in_head);
-            // 续块：只有一条成员边语句，没有删除。
             for tx in &txs[1..] {
                 assert_eq!(tx.matches(';').count(), 3, "{mode:?}\n{tx}");
                 assert!(!tx.contains("DELETE"), "{mode:?}：续块不删\n{tx}");
@@ -1298,11 +1185,8 @@ mod tests {
                 );
             }
         }
-        // Fresh 自己只有 pe + ZONE 两行，头块带 8 条边；Replace 多三条删除，头块带得少。
         assert_eq!(head_edges[0], 8);
         assert!(head_edges[1] < head_edges[0], "{head_edges:?}");
-
-        // 窗口形态（前置块 + 元素块）：Add 的旧出向边清理照旧排在最前面，不掺进分笔写的那几笔。
         let changes = vec![
             change(
                 owner,
@@ -1335,14 +1219,9 @@ mod tests {
             .iter()
             .position(|tx| owner_edges_in(tx, owner).is_some())
             .unwrap();
-        assert!(
-            txs[first_edges].contains(&range_delete),
-            "带边的第一笔就是头块"
-        );
+        assert!(txs[first_edges].contains(&range_delete), "带边的第一笔就是头块");
     }
 
-    /// 字节上限同样照切：型材目录里一个 `SECT` 名下两万四千个成员，光边就约 2.0 MB、贴着 2 MiB 的上限。行数宽裕、字节紧时
-    /// 每一笔仍在上限以内，边一条不少。
     #[test]
     fn member_edges_are_cut_by_the_byte_limit_too() {
         let owner = refu(1);
@@ -1352,42 +1231,24 @@ mod tests {
             unreachable!()
         };
         let own = render_items_with_edge_cap(&items, DBNUM, WriteMode::Fresh, 0);
-        let own_bytes = pe_batch::measure(DBNUM as u32, &own.ids, &own.sql)
-            .unwrap()
-            .bytes;
-        // 头块除了自己的行只剩 600 字节给边（一条边 70 来字节）。
-        let limits = DataTxLimits {
-            max_bytes: own_bytes + 600,
-            ..Default::default()
-        };
-        let (txs, report) =
-            render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, limits).unwrap();
+        let own_bytes = pe_batch::measure(DBNUM as u32, &own.ids, &own.sql).unwrap().bytes;
+        let limits = DataTxLimits { max_bytes: own_bytes + 600,..Default::default() };
+        let (txs, report) = render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, limits).unwrap();
         assert_within(&txs, limits);
         assert!(txs.len() >= 3, "{} 笔", txs.len());
         assert_eq!(report.split_elements[0].transactions, txs.len());
         assert_eq!(owner_edges_across(&txs, owner), whole.owner_edges.join(","));
-        // 每笔都装到装不下为止：再添下一条边就过字节上限。
         let edge_bytes = whole.owner_edges[0].len() + 1;
         for tx in &txs[..txs.len() - 1] {
-            assert!(
-                tx.len() + edge_bytes + 2 > limits.max_bytes,
-                "没装满：{} 字节",
-                tx.len()
-            );
+            assert!(tx.len() + edge_bytes + 2 > limits.max_bytes, "没装满：{} 字节", tx.len());
         }
     }
 
-    /// 真切不动的照旧上报、点名元素：成员边之外没有可切的东西。
     #[test]
     fn what_cannot_be_cut_is_still_reported_with_the_element_named() {
-        let one_row = DataTxLimits {
-            max_write_rows: 1,
-            ..Default::default()
-        };
-        // 有成员，但它自己的两行（pe + ZONE）就超过 1 行。
+        let one_row = DataTxLimits { max_write_rows: 1,..Default::default() };
         let items = rows_items(&[element(refu(1), refu(0), "ZONE", "/Z", &[refu(2), refu(3)])]);
-        let error = render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, one_row)
-            .unwrap_err();
+        let error = render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, one_row).unwrap_err();
         let text = format!("{error:#}");
         assert!(
             text.contains("single element 24384_1 exceeds the data transaction limits")
@@ -1395,10 +1256,8 @@ mod tests {
                 && text.contains("2 write rows"),
             "{text}"
         );
-        // 没有成员：没什么可切。
         let items = rows_items(&[element(refu(9), refu(0), "BOX", "/B", &[])]);
-        let error = render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, one_row)
-            .unwrap_err();
+        let error = render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, one_row).unwrap_err();
         let text = format!("{error:#}");
         assert!(
             text.contains("single element 24384_9 exceeds the data transaction limits")
@@ -1406,7 +1265,6 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("statistics"), "{text}");
-        // 墓碑同理。
         let changes = vec![change(
             refu(4),
             7,
@@ -1450,10 +1308,6 @@ mod tests {
     }
 
     /// 落到库里对不对（库里带着 `unique_pe_owner (in, out)`，成员换槽位时先删后插的顺序错了会撞它）：
-    ///
-    /// 1. 基线（`Fresh`）：分笔写的元素，库里它名下的边与成员表一条不差、照槽位顺序；
-    /// 2. 增量（`Replace`）换一份成员表——砍掉一截、剩下的全部换位置、再添几个——照顺序落完，旧边一条不剩；
-    /// 3. 中途断掉（只落了头块和一笔续块）再从头重放，收敛到同一终态；再重放一遍不变。
     #[tokio::test]
     async fn a_split_element_lands_and_replays_to_exactly_its_member_list() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
@@ -1466,10 +1320,7 @@ mod tests {
         .unwrap()
         .check()
         .unwrap();
-        let limits = DataTxLimits {
-            max_write_rows: 40,
-            ..Default::default()
-        };
+        let limits = DataTxLimits { max_write_rows: 40,..Default::default() };
         let owner = refu(1);
         let first: Vec<RefU64> = (0..150).map(|n| refu(1000 + n)).collect();
         let second: Vec<RefU64> = first[30..]
@@ -1486,8 +1337,7 @@ mod tests {
         };
         let render = |members: &[RefU64], mode: WriteMode| {
             let items = rows_items(&[element(owner, refu(0), "ZONE", "/Z", members)]);
-            let (txs, report) =
-                render_item_transactions_with_limits(&items, DBNUM, mode, limits).unwrap();
+            let (txs, report) = render_item_transactions_with_limits(&items, DBNUM, mode, limits).unwrap();
             assert_eq!(report.split_elements.len(), 1, "{mode:?}：这个元素要分笔写");
             assert!(txs.len() >= 4, "{mode:?}：{} 笔", txs.len());
             txs
@@ -1499,7 +1349,6 @@ mod tests {
         assert_eq!(members_in_db(&db, owner).await, keys(&first));
 
         let replace = render(&second, WriteMode::Replace);
-        // 中途断掉：头块 + 一笔续块落了，后面的没落。
         for tx in &replace[..2] {
             pe_batch::execute_on(&db, tx).await.unwrap();
         }
@@ -1510,14 +1359,12 @@ mod tests {
             partial.len(),
             second.len()
         );
-        // 从头重放两遍。
         for _ in 0..2 {
             for tx in &replace {
                 pe_batch::execute_on(&db, tx).await.unwrap();
             }
             assert_eq!(members_in_db(&db, owner).await, keys(&second));
         }
-        // 元素自己的行是新的那一份，只有一行。
         let mut response = db
             .query(format!(
                 "SELECT count() AS n FROM pe GROUP ALL; RETURN pe:{owner}.noun;"
@@ -1532,15 +1379,11 @@ mod tests {
         }
         let rows: Vec<Count> = response.take(0).unwrap();
         assert_eq!(rows[0].n, 1);
-        assert_eq!(
-            response.take::<Option<String>>(1).unwrap().as_deref(),
-            Some("ZONE")
-        );
+        assert_eq!(response.take::<Option<String>>(1).unwrap().as_deref(), Some("ZONE"));
     }
 
     /// 本模块是 rocksdb 数据面**唯一**的写法出口：生产代码里不许有 UPSERT，也不许有逐记录的
     /// `UPDATE <表>:<id>`；唯一放行的 UPDATE 是 `pe` 那条批量 `INSERT … ON DUPLICATE KEY UPDATE`
-    /// （模块头「pe 行为什么不删」）。
     #[test]
     fn production_code_renders_no_upsert_or_per_record_update() {
         let source = include_str!("element_batch.rs");

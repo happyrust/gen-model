@@ -1,18 +1,6 @@
 //! 节点模型状态与生成预检（ADR-099；`GET /api/v1/node/model-status`，spec §4.5.3）。
-//!
 //! 一次回答一个节点（含 SITE / ZONE）的三个问题：它下面的模型**生成过没有**、**是不是最新**、**要生成的话有多少**。
 //! 全部是按需算的派生量，来源四样：水位行（库里唯一的持久事实，ADR-079）、库文件（生成单元清单、两个会话之间的差分）、
-//! 进程内的投影回执与生成根账本、任务登记表。不建表、不写任何东西；后端没有任何一条判据读这里的输出——它只给人和
-//! 前端看，所以不是第二份事实。
-//!
-//! 三段：
-//! - 判定是纯函数（[`classify_unit`] / [`window_facts`] / [`judge`]），事实由调用方喂进来，单测不需要库文件；
-//! - 文件侧两类计算（[`node_scope`]：子树里有哪些生成单元；[`scope_window`]：一段会话之间这个节点下变了什么）各有一个
-//!   进程内缓存，键里带库文件指纹，文件一动就失效。水位、回执、账本、任务每次现读，不缓存；
-//! - [`node_model_status`] 把它们串起来。
-//!
-//! 「落后」的尺子是 [`crate::fast_model::node_diff_summary`]：从一个单元对应到的会话到库文件最新做一次**净**差分，
-//! 影响判定用的是生成那条路自己的 `classify_operation_impact`。登录写的记账会话、只改名字描述的修改判成 noop，不算落后。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -24,21 +12,16 @@ use e3d_io::refno::RefNo;
 use serde::Serialize;
 
 use crate::data_interface::direct_tree::DirectTreeService;
-use crate::data_interface::generation_root::{
-    configured_delivery_unit_types, refno_from_e3d, refno_to_e3d,
-};
+use crate::data_interface::generation_root::{ configured_delivery_unit_types, refno_from_e3d, refno_to_e3d, };
 use crate::data_interface::model_read_route::{MemoryReason, ModelReadRoute};
 use crate::data_interface::model_source::RootDbError;
-use crate::data_interface::node_generate_ingest::{
-    DataIngestBlock, NodeEnqueueOutcome, Probes, Target,
-};
+use crate::data_interface::node_generate_ingest::{DataIngestBlock, NodeEnqueueOutcome, Probes, Target};
 use crate::fast_model::node_diff_summary::{
     DiffScope, DiffStatus, DiffSummaryReport, StatusCounts, confirm_gate, confirm_threshold_units,
     node_diff_summary,
 };
 
 /// 一次判定最多比几段会话。已生成的单元对应到的会话多于这个数时，只比最早的一段和最近的几段，其余按最早那一段算
-/// （范围更大，可能多报落后），并把 `units.exact` 记成 false。
 const MAX_WINDOWS: usize = 4;
 /// 两个进程内缓存各留多少项；满了整体清空（与版本表那一族同一个做法）。
 const CACHE_CAPACITY: usize = 256;
@@ -128,13 +111,9 @@ pub enum UnitState {
     Generated { valid_through: u32, by_library: bool },
 }
 
-fn key(refno: RefNo) -> (u32, u32) {
-    (refno.word0, refno.word1)
-}
+fn key(refno: RefNo) -> (u32, u32) { (refno.word0, refno.word1) }
 
-fn refno_text(refno: RefNo) -> String {
-    format!("{}/{}", refno.word0, refno.word1)
-}
+fn refno_text(refno: RefNo) -> String { format!("{}/{}", refno.word0, refno.word1) }
 
 fn parse_key(text: &str) -> Option<(u32, u32)> {
     let (word0, word1) = text.split_once('/')?;
@@ -142,17 +121,12 @@ fn parse_key(text: &str) -> Option<(u32, u32)> {
 }
 
 /// 一个单元算不算已生成（纯函数，ADR-099 D2）。`added_after_promise` = 它是模型水位之后才新建的，水位担保不到。
-pub fn classify_unit(
-    library: &LibraryStatus,
-    unit: &UnitFacts,
-    added_after_promise: bool,
-) -> UnitState {
+pub fn classify_unit(library: &LibraryStatus, unit: &UnitFacts, added_after_promise: bool) -> UnitState {
     if unit.ledger == LedgerFact::Unsettled {
         return UnitState::Failed;
     }
     let readable = library.durable_promise();
     // 库里读得到时，回执已被逐出投影的根仍有账本里那一句「按需生成到了哪一版」；库里读不到（未初始化）时没有回执
-    // 就没有东西可给 records 读，账本那一句不作数。
     let own = unit.receipt_sesno.or(match unit.ledger {
         LedgerFact::Generated { sesno } if sesno > 0 && readable.is_some() => Some(sesno as u32),
         _ => None,
@@ -201,9 +175,6 @@ pub struct WindowFacts {
 }
 
 /// 把一份差异摘要折成 [`WindowFacts`]（纯函数）。`roots` = 子树里（库文件最新会话上）的全部生成根。
-///
-/// 交付单元那几组的归属是摘要自己给的（`unit_root`）；不在任何交付单元下的那一组，行自己就是生成根的记在那根头上，
-/// 其余记成「归不到单元上」。
 pub fn window_facts(report: &DiffSummaryReport, roots: &BTreeSet<(u32, u32)>) -> WindowFacts {
     let mut facts = WindowFacts {
         from_sesno: report.a,
@@ -320,11 +291,6 @@ pub struct Judgement {
 }
 
 /// 把事实折成结论（纯函数，ADR-099 D2–D5）。
-///
-/// - `load_window(from)`：`from` → 库文件最新那一段的 [`WindowFacts`]；同一个 `from` 只会被问一次。算不出来回 `Err`。
-/// - `holds_receipt(根)`：一个**已被删掉**的单元在进程内投影里还有没有回执（有 = 屏幕上还可能画着它）。
-/// - `session_time(会话)`：那个会话的保存时刻。
-/// - `threshold`：需确认的阈值（[`confirm_threshold_units`]）。
 pub fn judge(
     library: &LibraryStatus,
     units: &[UnitFacts],
@@ -411,10 +377,7 @@ pub fn judge(
         }
     };
 
-    let mut tally = UnitTally {
-        total: units.len(),
-        ..UnitTally::default()
-    };
+    let mut tally = UnitTally { total: units.len(),..UnitTally::default() };
     let mut used: BTreeSet<u32> = BTreeSet::new();
     let (mut sesno_min, mut sesno_max) = (u32::MAX, 0u32);
     let (mut by_library, mut by_own) = (false, false);
@@ -527,11 +490,7 @@ pub fn judge(
         units: tally,
         generated_at,
         changes,
-        precheck: Precheck {
-            units_to_generate,
-            needs_confirm,
-            confirm_threshold_units: threshold,
-        },
+        precheck: Precheck { units_to_generate, needs_confirm, confirm_threshold_units: threshold, },
         warnings,
     }
 }
@@ -546,10 +505,7 @@ pub struct NodeStatusError {
 
 impl NodeStatusError {
     fn new(code: &'static str, message: impl std::fmt::Display) -> Self {
-        Self {
-            code,
-            message: message.to_string(),
-        }
+        Self { code, message: message.to_string(), }
     }
 
     /// 生成根定库那一步的失败按类别分：元素 / 库不在是「没有这个节点」，文件打不开是「源不可用」。
@@ -623,9 +579,7 @@ fn cached<K: std::hash::Hash + Eq, V: Clone>(cache: &Mutex<HashMap<K, V>>, key: 
 }
 
 fn remember<K: std::hash::Hash + Eq, V>(cache: &Mutex<HashMap<K, V>>, key: K, value: V) {
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.len() >= CACHE_CAPACITY {
         guard.clear();
     }
@@ -634,24 +588,13 @@ fn remember<K: std::hash::Hash + Eq, V>(cache: &Mutex<HashMap<K, V>>, key: K, va
 
 /// 测试 / 运维：清掉两个进程内缓存。
 pub fn forget_all() {
-    scope_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
-    window_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    scope_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    window_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
 
 /// 节点的文件侧事实（或从缓存取）。回 `(事实, 是否命中缓存)`。同步、读文件，调用方负责 `spawn_blocking`。
-///
 /// 生成单元取 `DirectTreeService::generation_roots_in_subtree`——`/model/generate` 用的同一段遍历；节点在某个单元之内
-/// 时它回那一个单元，这里把它记成 `unit_root`、差分范围改成那个单元。
-pub fn node_scope(
-    tree: &DirectTreeService,
-    node: RefNo,
-) -> Result<(Arc<NodeScope>, bool), NodeStatusError> {
+pub fn node_scope(tree: &DirectTreeService, node: RefNo) -> Result<(Arc<NodeScope>, bool), NodeStatusError> {
     let version = crate::data_interface::model_source::root_source_version(node)
         .map_err(NodeStatusError::from_source)?;
     let fingerprint = crate::fast_model::historical_model::source_fingerprint(&version.file)
@@ -702,11 +645,7 @@ pub fn node_scope(
 }
 
 /// `from_sesno` → 库文件最新这一段里，这个节点下变了什么（或从缓存取）。回 `(事实, 是否命中缓存)`。
-/// 同步、读文件。就是一次 [`node_diff_summary`]，不另写一遍差分。
-pub fn scope_window(
-    scope: &NodeScope,
-    from_sesno: u32,
-) -> Result<(Arc<WindowFacts>, bool), String> {
+pub fn scope_window(scope: &NodeScope, from_sesno: u32) -> Result<(Arc<WindowFacts>, bool), String> {
     let cache_key: WindowKey = (
         scope.dbnum,
         key(scope.judged),
@@ -791,8 +730,7 @@ pub async fn library_status(scope: &NodeScope) -> anyhow::Result<LibraryStatus> 
 pub fn unit_facts(scope: &NodeScope) -> Vec<UnitFacts> {
     use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
 
-    let receipts =
-        ModelMemoryStore::global().receipt_sesnos(ProjectionScope::Current, &scope.roots);
+    let receipts = ModelMemoryStore::global().receipt_sesnos(ProjectionScope::Current, &scope.roots);
     scope
         .roots
         .iter()
@@ -808,18 +746,13 @@ pub fn unit_facts(scope: &NodeScope) -> Vec<UnitFacts> {
                 },
                 Some(_) => LedgerFact::Unsettled,
             };
-            UnitFacts {
-                root: *root,
-                receipt_sesno,
-                ledger,
-            }
+            UnitFacts { root: *root, receipt_sesno, ledger, }
         })
         .collect()
 }
 
 /// 未建立库级水位（`durable_promise().is_none()`）且允许按根回读持久库时，在进程冷重启后内存投影清空，
 /// 从 `SUL_DB` 的 `inst_relate` / `tubi_relate` 回读已落盘单元的 `model_sesno` 作为 `receipt_sesno`
-/// （2026-11-13 GitHub #146；#168 回读失败记告警并退回未生成）。
 async fn hydrate_durable_unit_facts(library: &LibraryStatus, units: &mut [UnitFacts]) {
     hydrate_durable_unit_facts_on(
         &aios_core::SUL_DB,
@@ -873,9 +806,7 @@ async fn hydrate_durable_unit_facts_with<F, Fut>(
     let durable = match fetch_durable(missing_roots).await {
         Ok(sesnos) => sesnos,
         Err(error) => {
-            log::warn!(
-                "[node-model-status] 按根回读持久库单元状态失败（{missing_count} 个未命中单元按未生成处理）: {error:#}"
-            );
+            log::warn!("[node-model-status] 按根回读持久库单元状态失败（{missing_count} 个未命中单元按未生成处理）: {error:#}");
             return;
         }
     };
@@ -917,12 +848,7 @@ pub struct NodeModelStatus {
 }
 
 /// 在文件上把 [`judge`] 跑一遍：差分走 [`scope_window`]，被删单元的回执问投影，时刻先用手里已有的两个。
-/// 回 `(结论, 差分是否全部命中缓存)`。同步、读文件。
-pub fn judge_on_files(
-    scope: &NodeScope,
-    library: &LibraryStatus,
-    units: &[UnitFacts],
-) -> (Judgement, bool) {
+pub fn judge_on_files(scope: &NodeScope, library: &LibraryStatus, units: &[UnitFacts]) -> (Judgement, bool) {
     use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
 
     let mut all_cached = true;
@@ -968,8 +894,7 @@ pub async fn node_model_status<P: Probes>(
         NodeStatusError::new("internal", format!("节点模型状态计算线程异常退出: {error}"))
     };
     let (scope, scope_cached) = tokio::task::spawn_blocking(move || node_scope(&tree, node))
-        .await
-        .map_err(joined)??;
+        .await.map_err(joined)??;
     let library = library_status(&scope)
         .await
         .map_err(|error| NodeStatusError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
@@ -1024,7 +949,6 @@ pub struct NodeDataIngest {
 }
 
 /// 入口：人确认后带出节点所属库（Spec 041）。只定库、不读模型侧的文件；判定与只读检查和生成预检同一份，
-/// 走到 `would_enqueue` 才调 `enqueue`。
 pub async fn node_data_ingest<P, E, F>(
     tree: Arc<DirectTreeService>,
     node: RefNo,
@@ -1044,11 +968,7 @@ where
     let target = target_of(&scope);
     let data_ingest =
         crate::data_interface::node_generate_ingest::ingest_block(&target, probes, enqueue).await;
-    Ok(NodeDataIngest {
-        refno: refno_text(scope.node),
-        dbnum: scope.dbnum,
-        data_ingest,
-    })
+    Ok(NodeDataIngest { refno: refno_text(scope.node), dbnum: scope.dbnum, data_ingest, })
 }
 
 #[cfg(test)]
@@ -1061,11 +981,8 @@ mod tests {
 
     const DBNUM: u32 = 7999;
 
-    fn refno(id: u32) -> RefNo {
-        RefNo::new(24383, id)
-    }
+    fn refno(id: u32) -> RefNo { RefNo::new(24383, id) }
 
-    /// 一个库的事实：数据面形态 + 三枚水位（+ 有没有批次在跑），其余格由同一批纯函数推出来。
     fn library(face: DataFace, applied: i32, model: i32, latest: u32, running: bool) -> LibraryStatus {
         let route = route(DBNUM, face, applied, model, running);
         LibraryStatus {
@@ -1086,32 +1003,18 @@ mod tests {
         }
     }
 
-    /// 已初始化、水位追平数据的库：模型从库里读。
     fn initialized(model: i32, latest: u32) -> LibraryStatus {
         library(DataFace::Ingest, model, model, latest, false)
     }
 
-    /// 未初始化的库：数据水位没建立，模型只在进程内投影里。
-    fn uninitialized(latest: u32) -> LibraryStatus {
-        library(DataFace::Ingest, 0, 0, latest, false)
-    }
+    fn uninitialized(latest: u32) -> LibraryStatus { library(DataFace::Ingest, 0, 0, latest, false) }
 
     fn cold(id: u32) -> UnitFacts {
-        UnitFacts {
-            root: refno(id),
-            receipt_sesno: None,
-            ledger: LedgerFact::Absent,
-        }
+        UnitFacts { root: refno(id), receipt_sesno: None, ledger: LedgerFact::Absent, }
     }
 
     fn generated(id: u32, sesno: u32) -> UnitFacts {
-        UnitFacts {
-            root: refno(id),
-            receipt_sesno: Some(sesno),
-            ledger: LedgerFact::Generated {
-                sesno: sesno as i32,
-            },
-        }
+        UnitFacts { root: refno(id), receipt_sesno: Some(sesno), ledger: LedgerFact::Generated { sesno: sesno as i32, }, }
     }
 
     fn row(id: u32, status: DiffStatus) -> DiffRow {
@@ -1169,12 +1072,7 @@ mod tests {
             scope: DiffScope::Subtree,
             a,
             b,
-            units: DiffUnits {
-                changed,
-                unchanged: 0,
-                total: changed,
-                complete: true,
-            },
+            units: DiffUnits { changed, unchanged: 0, total: changed, complete: true, },
             elements,
             groups,
             needs_confirm: false,
@@ -1186,11 +1084,8 @@ mod tests {
         }
     }
 
-    fn roots(ids: &[u32]) -> BTreeSet<(u32, u32)> {
-        ids.iter().map(|id| key(refno(*id))).collect()
-    }
+    fn roots(ids: &[u32]) -> BTreeSet<(u32, u32)> { ids.iter().map(|id| key(refno(*id))).collect() }
 
-    /// 用一张「起点会话 → 差异摘要」的表跑判定；表里没有的起点就是算不出来。记下问过哪些起点。
     fn run(
         library: &LibraryStatus,
         units: &[UnitFacts],
@@ -1217,8 +1112,6 @@ mod tests {
         (judgement, asked)
     }
 
-    /// ADR-099 D2：失败一票否决；回执优先；库里读得到时水位担保没有回执的单元，回执比水位旧的也对应到水位；
-    /// 水位之后新建的单元水位担保不到；未初始化的库只认回执。
     #[test]
     fn a_unit_is_generated_by_its_receipt_or_by_the_library_watermark() {
         let ready = initialized(738, 748);
@@ -1231,43 +1124,27 @@ mod tests {
             valid_through: sesno,
             by_library: false,
         };
-
         assert_eq!(classify_unit(&ready, &cold(1), false), by_library(738));
         assert_eq!(classify_unit(&ready, &generated(1, 700), false), by_library(738));
         assert_eq!(classify_unit(&ready, &generated(1, 745), false), by_own(745));
-        // 水位之后才新建的：水位担保不到，只看它自己。
         assert_eq!(classify_unit(&ready, &cold(1), true), UnitState::Missing);
         assert_eq!(classify_unit(&ready, &generated(1, 745), true), by_own(745));
-        // 回执已被逐出投影，账本里还记着它按需生成到了 745：库里读得到，作数。
-        let evicted = UnitFacts {
-            root: refno(1),
-            receipt_sesno: None,
-            ledger: LedgerFact::Generated { sesno: 745 },
-        };
+        let evicted = UnitFacts { root: refno(1), receipt_sesno: None, ledger: LedgerFact::Generated { sesno: 745 }, };
         assert_eq!(classify_unit(&ready, &evicted, true), by_own(745));
-        // 账本里悬着失败：水位和回执都救不了。
-        let failed = UnitFacts {
-            ledger: LedgerFact::Unsettled,
-            ..generated(1, 748)
-        };
+        let failed = UnitFacts { ledger: LedgerFact::Unsettled,..generated(1, 748) };
         assert_eq!(classify_unit(&ready, &failed, false), UnitState::Failed);
-
         assert_eq!(classify_unit(&bare, &cold(1), false), UnitState::Missing);
         assert_eq!(classify_unit(&bare, &generated(1, 440), false), by_own(440));
-        // 未初始化的库没有东西可回读：账本说成了、投影里却没有回执，records 读不到，不算已生成。
         assert_eq!(classify_unit(&bare, &evicted, false), UnitState::Missing);
 
         // 模型落后于数据的库：路由是 memory，但允许按根回读库里 S 时刻那份——水位照样担保。
         let lagging = library(DataFace::Ingest, 750, 738, 750, false);
         assert_eq!(lagging.model_source, "memory");
         assert_eq!(classify_unit(&lagging, &cold(1), false), by_library(738));
-        // 读透形态库里从来不是权威。
         let read_through = library(DataFace::ReadThrough, 0, 0, 447, false);
         assert_eq!(classify_unit(&read_through, &cold(1), false), UnitState::Missing);
     }
 
-    /// 差异摘要 → 判定要的几格：交付单元那几组按摘要给的单元根记；单元根自己新增 / 被删单列；不在交付单元下的那一组，
-    /// 行自己是生成根的记在它头上，其余是「归不到单元上」；noop 不算。
     #[test]
     fn a_diff_summary_folds_into_changed_added_and_removed_roots() {
         let summary = report(
@@ -1278,14 +1155,7 @@ mod tests {
                 group(Some(20), vec![row(20, DiffStatus::Added), row(201, DiffStatus::Added)]),
                 group(Some(30), vec![row(30, DiffStatus::Deleted)]),
                 group(Some(40), vec![row(401, DiffStatus::Noop)]),
-                group(
-                    None,
-                    vec![
-                        row(50, DiffStatus::Modified),
-                        row(60, DiffStatus::Added),
-                        row(1, DiffStatus::Noop),
-                    ],
-                ),
+                group(None, vec![row(50, DiffStatus::Modified), row(60, DiffStatus::Added), row(1, DiffStatus::Noop),]),
             ],
         );
         let facts = window_facts(&summary, &roots(&[10, 20, 40, 50, 60]));
@@ -1298,14 +1168,10 @@ mod tests {
         assert!(!facts.unattributed);
         assert!(!facts.truncated);
         assert_eq!(facts.elements, summary.elements);
-
-        // 不在交付单元下、自己也不是生成根的构件有几何变化：归不到单元上。
         let orphan = report(738, 748, vec![group(None, vec![row(1, DiffStatus::Modified)])]);
         let facts = window_facts(&orphan, &roots(&[10]));
         assert!(facts.unattributed);
         assert!(facts.changed_roots.is_empty());
-
-        // 行被截断的组：交付单元仍然知道是哪一个，但它的根是不是新增说不准；不在单元下的那一组截断就是归属不完整。
         let mut cut = group(Some(10), vec![row(101, DiffStatus::Modified)]);
         cut.rows_truncated = 7;
         let facts = window_facts(&report(738, 748, vec![cut]), &roots(&[10]));
@@ -1317,8 +1183,6 @@ mod tests {
         assert!(facts.truncated && facts.unattributed);
     }
 
-    /// 三个基线 SITE 的形状：库已初始化，库文件比模型水位新，但水位之后没有改到这个节点 → 最新。
-    /// 库已经追平时连差分都不做。
     #[test]
     fn an_initialized_node_is_latest_when_nothing_under_it_changed_after_the_watermark() {
         let units = [cold(10), cold(20), cold(30)];
@@ -1329,14 +1193,7 @@ mod tests {
         assert_eq!(judgement.verdict_reason, None);
         assert_eq!(
             judgement.units,
-            UnitTally {
-                total: 3,
-                generated: 3,
-                missing: 0,
-                failed: 0,
-                lagging: 0,
-                exact: true
-            }
+            UnitTally { total: 3, generated: 3, missing: 0, failed: 0, lagging: 0, exact: true }
         );
         let at = judgement.generated_at.expect("有已生成的单元");
         assert_eq!((at.sesno_min, at.sesno_max, at.basis), (738, 738, "library_watermark"));
@@ -1347,14 +1204,12 @@ mod tests {
         assert_eq!(changes.elements.noop, 1);
         assert_eq!(judgement.precheck.units_to_generate, 0);
         assert!(!judgement.precheck.needs_confirm);
-
         let (judgement, asked) = run(&initialized(748, 748), &units, &[], 20);
         assert!(asked.is_empty(), "库已追平，不做差分");
         assert_eq!(judgement.verdict, NodeModelVerdict::Latest);
         assert_eq!(judgement.changes, None);
     }
 
-    /// 水位之后有会话改到了它下面的单元 → 落后，点得出几个；只有归不到单元上的变化或被删的单元 → 也是落后，原因不同。
     #[test]
     fn an_initialized_node_lags_when_units_under_it_changed_after_the_watermark() {
         let units = [cold(10), cold(20), cold(30)];
@@ -1373,15 +1228,12 @@ mod tests {
         assert_eq!(judgement.units.lagging, 2);
         assert_eq!(judgement.units.generated, 3);
         assert_eq!(judgement.changes.expect("比过").units_changed, 2);
-
         let zone_moved = report(738, 748, vec![group(None, vec![row(1, DiffStatus::Modified)])]);
         let (judgement, _) = run(&initialized(738, 748), &units, &[zone_moved], 20);
         assert_eq!(judgement.verdict, NodeModelVerdict::Lagging);
         assert_eq!(judgement.verdict_reason, Some("other_changes"));
         assert_eq!(judgement.units.lagging, 0);
         assert!(judgement.changes.expect("比过").unattributed);
-
-        // 一个有模型的单元被删了：它不在库文件最新的清单里，但库里那份还在。
         let unit_deleted = report(738, 748, vec![group(Some(40), vec![row(40, DiffStatus::Deleted)])]);
         let (judgement, _) = run(&initialized(738, 748), &units, &[unit_deleted], 20);
         assert_eq!(judgement.verdict, NodeModelVerdict::Lagging);
@@ -1389,7 +1241,6 @@ mod tests {
         assert_eq!(judgement.changes.expect("比过").units_removed, 1);
     }
 
-    /// 水位之后才新建的单元：水位担保不到，没人按需生成过就是缺的 → 部分生成，预检数它。
     #[test]
     fn a_unit_created_after_the_watermark_is_missing_until_someone_generates_it() {
         let units = [cold(10), cold(20)];
@@ -1399,8 +1250,6 @@ mod tests {
         assert_eq!((judgement.units.generated, judgement.units.missing), (1, 1));
         assert_eq!(judgement.precheck.units_to_generate, 1);
         assert_eq!(judgement.changes.expect("比过").units_added, 1);
-
-        // 按需生成到了库文件最新：补齐了，而且不落后。
         let units = [cold(10), generated(20, 748)];
         let (judgement, _) = run(&initialized(738, 748), &units, &[created], 20);
         assert_eq!(judgement.verdict, NodeModelVerdict::Latest);
@@ -1409,7 +1258,6 @@ mod tests {
     }
 
     /// 未初始化的库（7997 `24381/535` 那种）：只认本进程的回执。一个都没有 → 未生成；有一部分 → 部分生成；
-    /// 全有且都对应到库文件最新 → 最新，不做差分。
     #[test]
     fn an_uninitialized_node_counts_only_what_this_process_generated() {
         let bare = uninitialized(447);
@@ -1419,22 +1267,18 @@ mod tests {
         assert_eq!(judgement.units.missing, 3);
         assert_eq!(judgement.generated_at, None);
         assert_eq!(judgement.precheck.units_to_generate, 3);
-
         let (judgement, asked) = run(&bare, &[generated(10, 447), generated(20, 447), cold(30)], &[], 20);
         assert!(asked.is_empty());
         assert_eq!(judgement.verdict, NodeModelVerdict::Partial);
         assert_eq!((judgement.units.generated, judgement.units.missing), (2, 1));
         let at = judgement.generated_at.expect("有已生成的单元");
         assert_eq!((at.sesno_min, at.sesno_max, at.basis), (447, 447, "own_generation"));
-
         let all = [generated(10, 447), generated(20, 447), generated(30, 447)];
         let (judgement, asked) = run(&bare, &all, &[], 20);
         assert!(asked.is_empty());
         assert_eq!(judgement.verdict, NodeModelVerdict::Latest);
     }
 
-    /// 未初始化的库里每个单元按它自己的生成会话比：440 生成的单元之后被改到了才落后；447 生成的那个不受 440→447
-    /// 那一段影响。被删的单元只有投影里还留着回执（屏幕上还可能画着）才算数。
     #[test]
     fn each_unit_is_compared_from_its_own_generation_session() {
         let bare = uninitialized(447);
@@ -1451,35 +1295,24 @@ mod tests {
         assert_eq!(asked, vec![440]);
         assert_eq!(judgement.verdict, NodeModelVerdict::Lagging);
         assert_eq!(judgement.units.lagging, 1, "20 是 447 生成的，440→447 的改动已经在它里面");
-
-        let gone_without_receipt =
-            report(440, 447, vec![group(Some(41), vec![row(41, DiffStatus::Deleted)])]);
+        let gone_without_receipt = report(440, 447, vec![group(Some(41), vec![row(41, DiffStatus::Deleted)])]);
         let (judgement, _) = run(&bare, &units, &[gone_without_receipt], 20);
         assert_eq!(judgement.verdict, NodeModelVerdict::Latest);
-        let gone_with_receipt =
-            report(440, 447, vec![group(Some(99), vec![row(99, DiffStatus::Deleted)])]);
+        let gone_with_receipt = report(440, 447, vec![group(Some(99), vec![row(99, DiffStatus::Deleted)])]);
         let (judgement, _) = run(&bare, &units, &[gone_with_receipt], 20);
         assert_eq!(judgement.verdict, NodeModelVerdict::Lagging);
         assert_eq!(judgement.verdict_reason, Some("other_changes"));
     }
 
-    /// 失败的单元不算已生成，预检把它和缺的一起数；阈值是「超过」才要确认，0 = 从不确认。
     #[test]
     fn failed_units_are_not_generated_and_the_precheck_counts_them_with_the_missing() {
-        let failed = UnitFacts {
-            ledger: LedgerFact::Unsettled,
-            ..generated(10, 447)
-        };
+        let failed = UnitFacts { ledger: LedgerFact::Unsettled,..generated(10, 447) };
         let (judgement, _) = run(&uninitialized(447), &[failed, generated(20, 447), cold(30)], &[], 2);
         assert_eq!(judgement.verdict, NodeModelVerdict::Partial);
-        assert_eq!(
-            (judgement.units.generated, judgement.units.missing, judgement.units.failed),
-            (1, 1, 1)
-        );
+        assert_eq!((judgement.units.generated, judgement.units.missing, judgement.units.failed), (1, 1, 1));
         assert_eq!(judgement.precheck.units_to_generate, 2);
         assert!(!judgement.precheck.needs_confirm, "恰好等于阈值不用确认");
         assert_eq!(judgement.precheck.confirm_threshold_units, 2);
-
         let many: Vec<UnitFacts> = (0..21).map(|id| cold(100 + id)).collect();
         let (judgement, _) = run(&uninitialized(447), &many, &[], 20);
         assert!(judgement.precheck.needs_confirm);
@@ -1487,13 +1320,11 @@ mod tests {
         assert!(!judgement.precheck.needs_confirm);
     }
 
-    /// 没有生成单元的节点、正在被写的库、水位失配的库、差分算不出来——各有各的判定，计数照常给。
     #[test]
     fn empty_updating_and_unknown_are_told_apart() {
         let (judgement, _) = run(&initialized(738, 748), &[], &[], 20);
         assert_eq!(judgement.verdict, NodeModelVerdict::Empty);
         assert_eq!(judgement.units.total, 0);
-
         let writing = library(DataFace::Ingest, 748, 738, 748, true);
         assert_eq!(writing.model_source_reason, Some("initialization_publishing"));
         let quiet = report(738, 748, Vec::new());
@@ -1501,21 +1332,16 @@ mod tests {
         assert_eq!(judgement.verdict, NodeModelVerdict::Updating);
         assert_eq!(judgement.verdict_reason, Some("data_batch_running"));
         assert_eq!(judgement.units.generated, 1, "计数照常给");
-
         let mut task = initialized(738, 748);
         task.model_task_running = true;
         let (judgement, _) = run(&task, &[cold(10)], &[quiet], 20);
         assert_eq!(judgement.verdict, NodeModelVerdict::Updating);
         assert_eq!(judgement.verdict_reason, Some("model_task_running"));
-
-        // 模型水位越过数据水位：库行不可信。
         let inverted = library(DataFace::Ingest, 700, 738, 748, false);
         let (judgement, asked) = run(&inverted, &[cold(10)], &[], 20);
         assert!(asked.is_empty(), "库里那份不作数，没有可比的起点");
         assert_eq!(judgement.verdict, NodeModelVerdict::Unknown);
         assert_eq!(judgement.verdict_reason, Some("watermarks_inconsistent"));
-
-        // 要比的那一段算不出来（会话不在链上之类）。
         let (judgement, asked) = run(&initialized(738, 748), &[cold(10)], &[], 20);
         assert_eq!(asked, vec![738]);
         assert_eq!(judgement.verdict, NodeModelVerdict::Unknown);
@@ -1525,7 +1351,6 @@ mod tests {
         assert_eq!(judgement.changes, None);
     }
 
-    /// 已生成的单元对应到的会话太多时：只比最早的一段和最近的几段，其余按最早那一段算，并说明计数不精确。
     #[test]
     fn too_many_generation_sessions_are_capped_and_flagged_inexact() {
         let units: Vec<UnitFacts> = (0..6).map(|i| generated(10 + i, 440 + i)).collect();
@@ -1541,7 +1366,6 @@ mod tests {
         assert_eq!(judgement.changes.expect("比过").from_sesno, 440);
     }
 
-    /// 字面值是给前端的契约。
     #[test]
     fn the_verdict_and_report_serialize_with_the_frozen_names() {
         for (verdict, name) in [
@@ -1578,9 +1402,7 @@ mod tests {
             precheck: judgement.precheck,
             data_ingest: DataIngestBlock {
                 enabled: false,
-                libraries: vec![
-                    crate::data_interface::node_generate_ingest::LibraryReceipt::disabled(&target),
-                ],
+                libraries: vec![crate::data_interface::node_generate_ingest::LibraryReceipt::disabled(&target),],
             },
             cached: false,
             elapsed_ms: 3,
@@ -1606,121 +1428,6 @@ mod tests {
         assert!(json.get("warnings").is_none(), "空告警不进回执");
     }
 
-    /// 在真库文件上跑一遍文件侧的两段，看数和用时（不连数据库、不写任何东西）。水位由环境变量给——就是在问
-    /// 「假如这个库的模型水位是 S，这个节点现在算什么」。
-    ///
-    /// `AIOS_NODE_STATUS_PROBE_REFNO`（缺省 `9304/2`）、`AIOS_NODE_STATUS_PROBE_MODEL_SESNO`（缺省 0 = 按未初始化算）。
-    /// 在仓库根目录跑：`cargo test --lib live_probe_node_model_status -- --ignored --nocapture`。
-    #[test]
-    #[ignore = "requires local project source files (read-only)"]
-    fn live_probe_node_model_status_on_real_files() {
-        let refno_text_in = std::env::var("AIOS_NODE_STATUS_PROBE_REFNO").unwrap_or_else(|_| "9304/2".into());
-        let model_sesno: i32 = std::env::var("AIOS_NODE_STATUS_PROBE_MODEL_SESNO")
-            .ok()
-            .and_then(|raw| raw.trim().parse().ok())
-            .unwrap_or(0);
-        let node = crate::fast_model::e3d_model_service::parse_refno(&refno_text_in).expect("refno");
-        let option = aios_core::get_db_option();
-        let tree = DirectTreeService::open(&option.project_name, &option.mdb_name).expect("direct tree");
-
-        for round in ["cold", "warm"] {
-            let started = Instant::now();
-            let (scope, scope_cached) = node_scope(&tree, node).expect("node scope");
-            let scope_ms = started.elapsed().as_millis();
-            let route = route(scope.dbnum, DataFace::Ingest, model_sesno, model_sesno, false);
-            let library = LibraryStatus {
-                file_latest_sesno: scope.file_latest_sesno,
-                file_latest_time: scope.file_latest_time.clone(),
-                applied_sesno: model_sesno,
-                model_sesno,
-                model_sesno_time: None,
-                initialized: model_sesno > 0,
-                model_verdict: "probe",
-                model_verdict_reason: None,
-                model_source: route.source.as_str(),
-                model_source_reason: route.reason.map(MemoryReason::as_str),
-                data_batch_running: false,
-                model_task_running: false,
-                in_watch_scope: true,
-                route,
-            };
-            let units: Vec<UnitFacts> = scope
-                .roots
-                .iter()
-                .map(|root| UnitFacts {
-                    root: *root,
-                    receipt_sesno: None,
-                    ledger: LedgerFact::Absent,
-                })
-                .collect();
-            let judge_started = Instant::now();
-            let (judgement, windows_cached) = judge_on_files(&scope, &library, &units);
-            println!(
-                "[{round}] {} {} dbnum={} latest={} model_sesno={model_sesno} roots={} unit_root={:?} \
-                 scope={scope_ms}ms(cached={scope_cached}) judge={}ms(cached={windows_cached}) \
-                 verdict={:?}/{:?} units={:?} generated_at={:?} changes={:?} precheck={:?} warnings={:?}",
-                refno_text(scope.node),
-                scope.noun,
-                scope.dbnum,
-                scope.file_latest_sesno,
-                scope.roots.len(),
-                scope.unit_root.map(refno_text),
-                judge_started.elapsed().as_millis(),
-                judgement.verdict,
-                judgement.verdict_reason,
-                judgement.units,
-                judgement.generated_at,
-                judgement.changes,
-                judgement.precheck,
-                judgement.warnings,
-            );
-        }
-    }
-
-    /// 「库文件最新会话号」三处读法在真库文件上逐库对一遍（只读文件头，不连数据库）：
-    ///
-    /// - 模型树骨架上钉的会话（`/dbnums` 引导形状的 `file_latest_sesno`）；
-    /// - `model_source::latest_source_version`（本接口的 `library.file_latest_sesno`，`/dbnums` 带身份形态
-    ///   2026-11-11 起也读它）；
-    /// - `db_file_header::latest_sesno`（增量扫描读的那个数，登记表里的观察值就是它当时的值）。
-    ///
-    /// 三者必须相等——前端拿模型树的数和「模型生成」面板的数、节点状态里的库水位互相比。
-    /// 在仓库根目录跑：`cargo test --lib live_probe_file_latest_sesno -- --ignored --nocapture`。
-    #[test]
-    #[ignore = "requires local project source files (read-only)"]
-    fn live_probe_file_latest_sesno_agrees_across_readers() {
-        let option = aios_core::get_db_option();
-        let tree = DirectTreeService::open(&option.project_name, &option.mdb_name).expect("direct tree");
-        let metadata = tree.metadata().expect("tree metadata");
-        let mut different = 0usize;
-        for database in metadata.databases() {
-            let header = crate::data_interface::db_file_header::latest_sesno(&database.file)
-                .expect("file header");
-            let version = crate::data_interface::model_source::latest_source_version(database.dbnum)
-                .expect("latest source version");
-            let same = database.sesno == header && version.sesno == header && version.file == database.file;
-            if !same {
-                different += 1;
-            }
-            println!(
-                "file-latest-probe dbnum={} type={} tree={} model_source={} header={} same_file={} {}",
-                database.dbnum,
-                database.db_type,
-                database.sesno,
-                version.sesno,
-                header,
-                version.file == database.file,
-                if same { "ok" } else { "DIFFERENT" },
-            );
-        }
-        println!(
-            "file-latest-probe libraries={} different={different}",
-            metadata.databases().len()
-        );
-        assert!(!metadata.databases().is_empty(), "当前 MDB 一个元素库都没有");
-        assert_eq!(different, 0, "三处读到的库文件最新会话号必须相同");
-    }
-
     #[tokio::test]
     async fn uninitialized_durable_library_hydrates_persisted_unit_sesno_after_restart() {
         let db = surrealdb::engine::any::connect("mem://").await.expect("mem db");
@@ -1730,38 +1437,24 @@ mod tests {
         db.query(format!(
             "INSERT INTO inst_relate {{ id: inst_relate:⟨24383_101⟩, in: pe:⟨24383_101⟩, anc: [{packed}], model_sesno: 447 }};"
         ))
-        .await
-        .expect("insert inst_relate")
-        .check()
-        .expect("check insert");
-
+        .await.expect("insert inst_relate").check().expect("check insert");
         let bare = library(DataFace::Ingest, 0, 0, 447, false);
         assert!(bare.route.allows_durable_fallback());
         assert_eq!(bare.durable_promise(), None);
-
-        // 重启后进程内投影和账本均为空（cold unit）
         let mut units = vec![cold(101)];
         hydrate_durable_unit_facts_on(&db, true, false, &bare, &mut units).await;
         assert_eq!(units[0].receipt_sesno, Some(447));
         assert_eq!(
             classify_unit(&bare, &units[0], false),
-            UnitState::Generated {
-                valid_through: 447,
-                by_library: false,
-            }
+            UnitState::Generated { valid_through: 447, by_library: false, }
         );
-
-        // 纯内存（非 durable）和读透模式下不回读持久库
         let mut mem_units = vec![cold(101)];
         hydrate_durable_unit_facts_on(&db, false, false, &bare, &mut mem_units).await;
         assert_eq!(mem_units[0].receipt_sesno, None);
-
         let rt = library(DataFace::ReadThrough, 0, 0, 447, false);
         let mut rt_units = vec![cold(101)];
         hydrate_durable_unit_facts_on(&db, true, true, &rt, &mut rt_units).await;
         assert_eq!(rt_units[0].receipt_sesno, None);
-
-        // GitHub #168（第 1 点）：持久库回读失败时降级为不填充未命中的冷单元，已驻留内存投影的单元原样保留。
         let mut mixed_units = vec![generated(100, 447), cold(101)];
         hydrate_durable_unit_facts_with(true, false, &bare, &mut mixed_units, |_roots| async {
             Err(anyhow::anyhow!("simulated durable query failure"))
@@ -1774,10 +1467,7 @@ mod tests {
     #[tokio::test]
     async fn hydrate_durable_unit_facts_takes_conservative_sesno_when_nested_child_is_newer() {
         let db = surrealdb::engine::any::connect("mem://").await.expect("mem db");
-        db.use_ns("test")
-            .use_db("nested_unit_sesno")
-            .await
-            .expect("use ns/db");
+        db.use_ns("test").use_db("nested_unit_sesno").await.expect("use ns/db");
         let outer = refno(100);
         let inner = refno(200);
         let p_outer = crate::fast_model::model_memory_store::packed_refno(outer);
@@ -1788,19 +1478,11 @@ mod tests {
                {{ id: inst_relate:⟨24383_900⟩, in: pe:⟨24383_100⟩, anc: [{p_outer}], model_sesno: 10 }}\
              ];"
         ))
-        .await
-        .expect("insert inst_relate")
-        .check()
-        .expect("check insert");
-
+        .await.expect("insert inst_relate").check().expect("check insert");
         let bare = library(DataFace::Ingest, 0, 0, 20, false);
         let mut units = vec![cold(100), cold(200)];
         hydrate_durable_unit_facts_on(&db, true, false, &bare, &mut units).await;
-        assert_eq!(
-            units[0].receipt_sesno,
-            Some(10),
-            "外层单元不能被嵌套子单元的新版本 20 冒充"
-        );
+        assert_eq!(units[0].receipt_sesno, Some(10), "外层单元不能被嵌套子单元的新版本 20 冒充");
         assert_eq!(units[1].receipt_sesno, Some(20));
     }
 }

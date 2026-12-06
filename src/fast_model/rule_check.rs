@@ -3,9 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Once};
 
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
-use aios_rule_check::host::{
-    BoxFuture, DbSetProvider, RuleCheckHost, SpatialTreeState as RuleCheckSpatialTreeState,
-};
+use aios_rule_check::host::{BoxFuture, DbSetProvider, RuleCheckHost, SpatialTreeState as RuleCheckSpatialTreeState};
 use aios_rule_check::types::{DbnumWatermarkSnapshot, RoomPanelMap};
 use e3d_io::db_element::DbSet;
 use parry3d::bounding_volume::Aabb;
@@ -14,9 +12,7 @@ pub use aios_rule_check::*;
 
 struct GenModelRuleCheckHost;
 
-fn map_spatial_tree_state(
-    state: crate::fast_model::spatial_state::SpatialTreeState,
-) -> RuleCheckSpatialTreeState {
+fn map_spatial_tree_state(state: crate::fast_model::spatial_state::SpatialTreeState) -> RuleCheckSpatialTreeState {
     use crate::fast_model::spatial_state::SpatialTreeState as HostState;
     match state {
         HostState::Uninitialized => RuleCheckSpatialTreeState::Uninitialized,
@@ -66,9 +62,7 @@ impl RuleCheckHost for GenModelRuleCheckHost {
         })
     }
 
-    fn meshes_dir(&self) -> PathBuf {
-        crate::options::meshes_dir()
-    }
+    fn meshes_dir(&self) -> PathBuf { crate::options::meshes_dir() }
 
     fn build_db_set(&self, dbnum: u32) -> BoxFuture<'_, anyhow::Result<Arc<DbSet>>> {
         Box::pin(async move {
@@ -78,9 +72,7 @@ impl RuleCheckHost for GenModelRuleCheckHost {
         })
     }
 
-    fn is_durable_store(&self) -> bool {
-        crate::options::store_mode() != crate::options::StoreMode::Mem
-    }
+    fn is_durable_store(&self) -> bool { crate::options::store_mode() != crate::options::StoreMode::Mem }
 
     fn is_read_through(&self) -> bool {
         crate::options::data_face().is_read_through()
@@ -118,9 +110,7 @@ impl RuleCheckHost for GenModelRuleCheckHost {
 struct ServiceDbSetProvider(Arc<crate::fast_model::e3d_model_service::E3dModelService>);
 
 impl DbSetProvider for ServiceDbSetProvider {
-    fn build_set(&self, dbnum: u32) -> anyhow::Result<Arc<DbSet>> {
-        self.0.build_set(dbnum, None)
-    }
+    fn build_set(&self, dbnum: u32) -> anyhow::Result<Arc<DbSet>> { self.0.build_set(dbnum, None) }
 }
 
 pub fn ensure_host_registered() {
@@ -191,11 +181,7 @@ pub mod readiness {
         allow_while_writing: bool,
     ) -> ReadinessAuditReport {
         super::ensure_host_registered();
-        aios_rule_check::readiness::collect_readiness_audit_with_options(
-            attrs,
-            meshes_dir,
-            allow_while_writing,
-        )
+        aios_rule_check::readiness::collect_readiness_audit_with_options(attrs, meshes_dir, allow_while_writing)
         .await
     }
 }

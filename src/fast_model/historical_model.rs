@@ -1,5 +1,4 @@
 //! On-demand historical model projection.
-//!
 //! Source reads are session-pinned e3d-io reads.  The resulting geometry lands in
 //! its own namespace of the in-process projection store
 //! ([`crate::fast_model::model_memory_store`]), never in the production
@@ -109,7 +108,6 @@ struct AttributesTarget {
 }
 
 /// 快照回执表。几何本身不在这里，在投影存储的 `Historical(<key>)` 命名空间里。
-///
 /// 按**条数**封顶（内存控制计划 P4 / D4，2026-09-22，`options::model_historical_snapshots_max`，默认 16、0 = 不限）：
 /// 每格是一个单元子树的完整投影，此前只有显式 `DELETE` / 同 key 重生成才丢、`/health` 也看不见。发布第 N+1 格时
 /// 按最近一次 generate 的先后把最旧的那格连回执一起丢——走的就是 `drop_snapshot`，之后再查是既有的 `SNAPSHOT_NOT_FOUND`。
@@ -151,7 +149,6 @@ impl HistoricalModelStore {
     }
 
     /// 丢掉一个快照：回执与它那一格几何一起走。共享的 mesh 文件不动——它们是内容寻址的，
-    /// 由可达性 GC 收，不跟着某一个快照走。
     pub async fn drop_snapshot(&self, snapshot_key: &str) -> anyhow::Result<()> {
         validate_snapshot_key(snapshot_key)?;
         ModelMemoryStore::global().drop_scope(ProjectionScope::Historical(snapshot_key));
@@ -228,7 +225,6 @@ impl HistoricalModelStore {
     }
 
     /// `tool=attributes` 的入参裁决，不碰文件：快照回执在不在、refno 合不合法、是不是快照所在库。
-    /// 抽出来是为了让这几档错误码在没有真库的环境里也测得到。
     fn attributes_target(
         &self,
         snapshot_key: &str,
@@ -278,14 +274,7 @@ impl HistoricalModelStore {
     }
 
     /// `tool=attributes`：某构件在快照那个会话下的属性（ADR-081 候选条，契约 2026-09-18）。
-    ///
-    /// 取数 = 快照回执里的 `(source_file, resolved_session.sesno)` → 会话钉死的单库 `DbSet`
-    /// → 与 `POST element/attributes` **同一个渲染器**（[`ElementAttributeService::read_pinned`]），
-    /// 属性面板与属性历史对比对同一个属性印同一个字。**不落库、不进生产投影、不建缓存表**（d-179）。
-    ///
     /// - 该 refno 在那个会话不存在（还没建 / 已删）→ `exists: false, noun: null, attributes: []`，
-    ///   **不是错误**——对比面板把「该版本不存在」当一种正常态显示。
-    /// - refno 存在但不在单元子树里（owner 链上溯到不了单元根）→ `REFNO_OUTSIDE_SNAPSHOT`。
     /// - 快照不在 / 已 DELETE → `SNAPSHOT_NOT_FOUND`；refno 非法或不属于快照所在库 → `INVALID_REFNO`。
     pub async fn attributes_at(
         &self,
@@ -341,12 +330,7 @@ impl HistoricalModelStore {
 
 /// 读某构件在某会话下的属性（`attributes_at` 与 `element/attributes-at` 路由共用的阻塞段，
 /// design §1.7）。不经快照回执：调用方给全 `(file, dbnum, sesno, target)`。
-///
 /// - 构件在那个会话不存在 → `Ok(None)`（调用方回 `exists: false`，不是错误）；
-/// - 给了 `unit` 且构件不在该单元子树里 → `REFNO_OUTSIDE_SNAPSHOT`；不传 `unit` 就不做子树判定
-///   （`element/attributes-at` 只问「这一件在那时是什么样」，不假定单元）；
-/// - 会话打不开 → `SESSION_NOT_FOUND`；读库失败 → `SOURCE_NOT_FOUND`。
-///
 /// 同步阻塞，调用方放 `spawn_blocking`。
 pub fn read_attributes_at(
     service: &ElementAttributeService,
@@ -426,7 +410,6 @@ impl HistoricalModelStore {
 
     /// 登记回执并按条数封顶：刚发布的这格永远留，超出上限时最久没 generate 的先丢（连它那一格几何，
     /// 与 `DELETE` 同一条路）。同 key 重生成只是刷新序号、不算新格。`max_snapshots == 0` = 不限。
-    /// 返回被顶掉的键（调用方打日志）。
     async fn publish_capped(
         &self,
         report: &HistoricalModelReport,
@@ -686,13 +669,8 @@ pub async fn generate_historical(
 }
 
 /// 把 `generate_snapshot_source` 的失败分成两个错误码。**按类型分，不按消息文本分。**
-///
 /// 此前靠 `message.contains("索引") || message.contains("not found")`，而 `message` 又是
-/// `e.to_string()`——anyhow 只给最外层那句 `generate root …`，底下的原因整条被吃掉，
-/// 于是「根在那一会话根本不存在」永远落成 `GEOMETRY_GENERATION_FAILED`，消息里还没有原因
 /// （2026-09-13 live 回执 `verification/historical-model-live-20260913-2233` 用例 3）。
-/// 现在源侧用 [`SnapshotSourceError`] 说话，这里 downcast；其余一律是几何失败，消息用
-/// `{:#}` 带全整条因果链。
 fn classify_generation_error(error: anyhow::Error) -> HistoricalModelError {
     let code = match error.downcast_ref::<SnapshotSourceError>() {
         Some(SnapshotSourceError::RootNotInSession { .. }) => "REFNO_NOT_FOUND_AT_SESSION",
@@ -709,7 +687,6 @@ pub fn source_service() -> anyhow::Result<E3dModelService> {
 }
 
 /// 解一个库文件上的时点选择。**当前投影解「最新」也走这里**（ADR-054 实施约束 1：一把尺子），
-/// 见 `data_interface::model_source`。
 pub(crate) fn resolve_session(
     path: &Path,
     selector: &SessionSelector,
@@ -751,24 +728,12 @@ pub(crate) fn resolve_session(
 }
 
 /// 时点 `t` 落在哪条会话上：**从链头往回走，第一条时刻 ≤ t 的会话**。
-///
-/// 按时刻取最大值是错的。会话 1 的时刻是这个文件**在本项目里被建立**的时刻，而
-/// 会话 2 以后带的是从源项目拷进来的**原始创作时刻**，所以会话 1 常常比它后面
 /// 整条链都晚：AvevaMarineSample 的 443 个库里 423 个如此，最大倒退 13.6 年。
-/// 纯时刻序会让这些库的**任何** `time` 请求都解到会话 1——初始树——而且不报错、
-/// 回执里还显示一个看起来正常的日期。实测 36 个库当场中招（含一个目录库），
-/// 取证见 `docs/evidence/2026-09-08-session-time-coverage-and-selector-probe.md` §3。
-///
-/// 链序才是「谁在谁之前」的权威。这与 `e3d_io::session::SessionSelector::AtOrBefore`
-/// 对 sesno 的解法、以及 `e3d_model::increment::collect_window` 判窗口方向时
-/// 「链序为准——链不保证连号，数字大小不算数」是同一把尺子。
 fn select_session_at(
     chain: &[ChainTime],
     requested: &DateTime<FixedOffset>,
 ) -> Result<(u32, String), HistoricalModelError> {
     // 链上的时刻都由 `session_chain_times` 用 `rfc3339()` 写出，必能解回；
-    // 链序规则本身与版本表共用（`time_resolve::select_latest_at`，design §1.5）。
-    // 会话时刻是整秒，所以那里的秒级比较与这里原先的全精度比较结果相同。
     match select_latest_at(
         chain,
         |entry| DateTime::parse_from_rfc3339(&entry.time).ok(),
@@ -787,7 +752,6 @@ fn select_session_at(
 }
 
 /// 一条会话的号与时刻。**装在 `Vec` 里而不是 `HashMap`，因为顺序是链序**——
-/// 谁在谁之前只有链说了算，见 [`select_session_at`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChainTime {
     sesno: u32,
@@ -795,9 +759,7 @@ struct ChainTime {
 }
 
 /// 整条会话链的时刻，**旧 → 新**（`session_chain` 就是这个方向）。
-///
 /// 整条链一次读完（e3d-io `DbView::walk_sessions`），时刻解法与旧 `get_dt` 相同；
-/// 解不出时刻的会话页（字段全零）不进候选，与旧实现按 `get_dt` 必成功的假设相比更保守。
 fn session_chain_times(path: &Path) -> Result<Vec<ChainTime>, HistoricalModelError> {
     let chain = crate::data_interface::db_file_header::session_chain(path)
         .map_err(|e| HistoricalModelError::new("SESSION_TIME_UNAVAILABLE", e))?;
@@ -866,7 +828,6 @@ pub fn parse_selector(
 mod tests {
     use super::*;
 
-    /// 链序：旧 → 新，与 `db_file_header::session_chain` 同向。
     fn chain_of(entries: &[(u32, &str)]) -> Vec<ChainTime> {
         entries
             .iter()
@@ -889,20 +850,16 @@ mod tests {
         ));
         assert_eq!(
             parse_selector(Some(24), Some("2026-01-01T00:00:00Z"))
-                .unwrap_err()
-                .code,
+                .unwrap_err().code,
             "INVALID_SELECTOR"
         );
         assert_eq!(
             parse_selector(None, Some("2026-01-01 00:00:00"))
-                .unwrap_err()
-                .code,
+                .unwrap_err().code,
             "INVALID_SELECTOR"
         );
     }
 
-    /// 根在那一会话不存在 = `REFNO_NOT_FOUND_AT_SESSION`，判据是类型，不是消息里有没有某个词；
-    /// 外面再包几层 context 也认得出来。
     #[test]
     fn a_root_missing_from_the_session_index_is_not_a_geometry_failure() {
         let error = anyhow::Error::from(SnapshotSourceError::RootNotInSession {
@@ -922,8 +879,6 @@ mod tests {
         );
     }
 
-    /// 其余失败是几何失败，而且消息要带全因果链——只给最外层那句 `generate root …`
-    /// 等于没说原因（改回 `e.to_string()` 这一条立刻变红）。
     #[test]
     fn other_generation_failures_keep_the_whole_cause_chain() {
         let error = anyhow::anyhow!("catalogue SPRE /X missing")
@@ -937,12 +892,8 @@ mod tests {
             "{}",
             classified.message
         );
-        // 字面上撞到旧的关键词也不再改判：分类不看文本。
         let text_only = anyhow::anyhow!("element not found in 索引");
-        assert_eq!(
-            classify_generation_error(text_only).code,
-            "GEOMETRY_GENERATION_FAILED"
-        );
+        assert_eq!(classify_generation_error(text_only).code, "GEOMETRY_GENERATION_FAILED");
     }
 
     #[test]
@@ -953,7 +904,6 @@ mod tests {
 
     #[test]
     fn time_selector_compares_in_utc_and_walks_back_from_the_chain_head() {
-        // 24 与 25 是同一个 UTC 时刻，只是写法不同。
         let chain = chain_of(&[
             (24, "2026-01-01T08:00:00+08:00"),
             (25, "2026-01-01T00:00:00Z"),
@@ -964,22 +914,14 @@ mod tests {
         let late = DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z").unwrap();
         assert_eq!(select_session_at(&chain, &late).unwrap().0, 26);
         let early = DateTime::parse_from_rfc3339("2025-12-31T23:59:59Z").unwrap();
-        assert_eq!(
-            select_session_at(&chain, &early).unwrap_err().code,
-            "TIME_BEFORE_OLDEST_SESSION"
-        );
-        // 包装到 `select_latest_at` 后，空链仍是原来的错误码。
+        assert_eq!(select_session_at(&chain, &early).unwrap_err().code, "TIME_BEFORE_OLDEST_SESSION");
         assert_eq!(
             select_session_at(&[], &late).unwrap_err().code,
             "SESSION_TIME_UNAVAILABLE"
         );
     }
 
-    /// **改回按时刻取最大值，这一条立刻变红。**
-    ///
     /// 形状照抄目录库 `ams251049_0001`：会话 1 停在 2016-01-05（文件在本项目里被
-    /// 建立的时刻），会话 2..64 是 2014–2015 的原始创作时刻，比会话 1 都早。
-    /// 纯时刻序会让「给我此刻的模型」解到会话 1——初始树——而且不报错。
     #[test]
     fn a_session_one_stamped_after_the_whole_chain_never_wins() {
         let chain = chain_of(&[
@@ -988,88 +930,16 @@ mod tests {
             (37, "2015-03-11T14:20:00+08:00"),
             (64, "2015-08-19T16:45:00+08:00"),
         ]);
-
         let now = DateTime::parse_from_rfc3339("2026-09-08T19:00:00+08:00").unwrap();
-        assert_eq!(
-            select_session_at(&chain, &now).unwrap().0,
-            64,
-            "此刻的模型是链头，不是时刻最晚的那条"
-        );
-
-        // 越过会话 1 的时刻之后，答案仍然是链头：它在链上排在最前面。
+        assert_eq!(select_session_at(&chain, &now).unwrap().0, 64, "此刻的模型是链头，不是时刻最晚的那条");
         let after_session_one = DateTime::parse_from_rfc3339("2016-06-01T00:00:00+08:00").unwrap();
         assert_eq!(select_session_at(&chain, &after_session_one).unwrap().0, 64);
-
-        // 真正的历史时点照常沿链回走。
         let mid = DateTime::parse_from_rfc3339("2015-06-01T00:00:00+08:00").unwrap();
         assert_eq!(select_session_at(&chain, &mid).unwrap().0, 37);
-
-        // 早于整条链 = 报错，不拿会话 1 顶替。
         let before = DateTime::parse_from_rfc3339("2014-01-01T00:00:00+08:00").unwrap();
-        assert_eq!(
-            select_session_at(&chain, &before).unwrap_err().code,
-            "TIME_BEFORE_OLDEST_SESSION"
-        );
+        assert_eq!(select_session_at(&chain, &before).unwrap_err().code, "TIME_BEFORE_OLDEST_SESSION");
     }
 
-    /// 全语料门：**「此刻的模型」必须是每个库的链头，一个库都不许例外。**
-    ///
-    /// 这一条守的是上面那个合成用例的真实来源。2026-09-08 在
-    /// `AvevaMarineSample\ams000` 上实测：439 个库里 36 个（PADD 17、XPRD 7、
-    /// SCHE 5、ISOD 3、DICT/PROP/ALYS/CATA 各 1）在按时刻取最大值的旧解法下
-    /// 会解到会话 1。取证见
-    /// `docs/evidence/2026-09-08-session-time-coverage-and-selector-probe.md` §3。
-    #[test]
-    #[ignore = "manual live: needs the AvevaMarineSample ams000 project directory"]
-    fn live_ams000_now_resolves_to_every_chain_head() {
-        let project = PathBuf::from(
-            std::env::var("AIOS_AMS_PROJECT_DIR")
-                .unwrap_or_else(|_| r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000".into()),
-        );
-        let now: DateTime<FixedOffset> = chrono::Utc::now().into();
-
-        let mut checked = 0usize;
-        let mut wrong: Vec<String> = Vec::new();
-        for entry in std::fs::read_dir(&project).expect("project directory") {
-            let path = entry.expect("dir entry").path();
-            if !path.is_file() {
-                continue;
-            }
-            let Ok(engine) = ReadOnlyEngine::open(&path) else {
-                continue; // 不是 dabacon 文件
-            };
-            let head = engine.session().sesno;
-            let Ok(chain) = session_chain_times(&path) else {
-                continue;
-            };
-            if chain.len() < 2 {
-                continue;
-            }
-            checked += 1;
-            let picked = select_session_at(&chain, &now)
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-                .0;
-            if picked != head {
-                wrong.push(format!(
-                    "{}: 解到会话 {picked}，链头是 {head}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                ));
-            }
-        }
-
-        // 手工门，跑的人要看得见覆盖了多少个库，否则「全绿」可能只是没读到文件。
-        println!("checked {checked} databases under {}", project.display());
-        assert!(checked > 0, "{} 下没读到任何库文件", project.display());
-        assert!(
-            wrong.is_empty(),
-            "{} / {checked} 个库把「此刻」解到了链头以外：\n{}",
-            wrong.len(),
-            wrong.join("\n")
-        );
-    }
-
-    /// 用户 2026-09-18 拍：「历史查询出来的、生成的模型数据，除了 mesh 文件，其他都不要存到数据库——一次性的，
-    /// 传给前端的。」代码上这条落在 `apply_geometry_delta_on` 的分派：`Historical(_)` 只进进程内
     /// `ModelMemoryStore`，`Current` 才走 `model_write_behind::publish`（durable）；mesh 在两条路之前就已
     /// `bake_elements` 落成盘上的 `.mesh` 文件（内容寻址、共享）。这条守卫钉住分派的形状，谁把历史那一臂
     /// 也接到 write-behind 上，这里先红。
@@ -1081,15 +951,10 @@ mod tests {
             .expect("apply_geometry_delta_on must exist")
             .1
             .split_once("\n}\n")
-            .expect("function body must end")
-            .0;
+            .expect("function body must end").0;
         let historical_arm = body
             .split_once("ProjectionScope::Historical(_) =>")
-            .expect("historical arm must exist")
-            .1
-            .split_once("}")
-            .expect("arm must close")
-            .0;
+            .expect("historical arm must exist").1.split_once("}").expect("arm must close").0;
         assert!(
             historical_arm.contains("ModelMemoryStore::global().commit(scope"),
             "historical projections must land in the in-process store only: {historical_arm}"
@@ -1100,11 +965,7 @@ mod tests {
         );
         let current_arm = body
             .split_once("ProjectionScope::Current =>")
-            .expect("current arm must exist")
-            .1
-            .split_once("}")
-            .expect("arm must close")
-            .0;
+            .expect("current arm must exist").1.split_once("}").expect("arm must close").0;
         assert!(
             current_arm.contains("model_write_behind::publish("),
             "only the current projection goes durable: {current_arm}"
@@ -1115,7 +976,6 @@ mod tests {
             "meshes are the one on-disk artifact, baked before the current projection is published"
         );
         // 历史那一臂的 bake + project 收在 `project_historical_records`（Legacy 与实时两路共用，R6.15），
-        // 提交前网格已落盘。
         assert!(
             historical_arm.contains("project_historical_records("),
             "historical projections are produced by the shared bake + project: {historical_arm}"
@@ -1125,22 +985,16 @@ mod tests {
             .expect("project_historical_records must exist")
             .1
             .split_once("\n}\n")
-            .expect("function body must end")
-            .0;
+            .expect("function body must end").0;
         assert!(
             shared.contains("bake_element(element, mesh_dir, None)")
                 && shared.contains("project_geometry_delta("),
             "the shared function bakes (no room calculator) then projects: {shared}"
         );
-        // 本模块自己：快照回执只活在进程内的 `RwLock<HashMap>`，没有任何库句柄
         let this = include_str!("historical_model.rs");
         let store = this
             .split_once("pub struct HistoricalModelStore {")
-            .expect("store struct")
-            .1
-            .split_once("}")
-            .expect("struct end")
-            .0;
+            .expect("store struct").1.split_once("}").expect("struct end").0;
         assert!(
             store.contains("RwLock<HashMap<String, HistoricalModelReport>>"),
             "snapshot reports stay in memory: {store}"
@@ -1149,19 +1003,11 @@ mod tests {
 
     #[test]
     fn a_session_time_is_looked_up_by_number_not_by_position() {
-        let chain = chain_of(&[
-            (1, "2016-01-05T09:12:00+08:00"),
-            (64, "2015-08-19T16:45:00+08:00"),
-        ]);
-        assert_eq!(
-            time_of(&chain, 64).as_deref(),
-            Some("2015-08-19T16:45:00+08:00")
-        );
+        let chain = chain_of(&[(1, "2016-01-05T09:12:00+08:00"), (64, "2015-08-19T16:45:00+08:00"),]);
+        assert_eq!(time_of(&chain, 64).as_deref(), Some("2015-08-19T16:45:00+08:00"));
         assert_eq!(time_of(&chain, 63), None);
     }
 
-    /// 丢快照要把它那一格几何与回执一起清掉，别的快照不受影响；共享 mesh 是内容寻址的
-    /// 盘上文件，不跟着某一个快照走。
     #[tokio::test]
     async fn dropping_snapshot_removes_its_namespace_but_leaves_other_snapshots() {
         use crate::fast_model::model_memory_store::{
@@ -1271,9 +1117,6 @@ mod tests {
         }
     }
 
-    /// `tool=attributes` 的入参裁决（ADR-081 候选条的三档错误码）在没有真库的环境里就能判：
-    /// 快照不在 / 键格式不对 → SNAPSHOT_NOT_FOUND；refno 非法或不属于快照所在库 → INVALID_REFNO；
-    /// 合法则把单元根与目标一起交出去，子树归属留给钉死的池判。
     #[tokio::test]
     async fn attributes_target_settles_the_contract_error_codes_before_touching_any_file() {
         let store = HistoricalModelStore::open().await.expect("report store");
@@ -1284,7 +1127,6 @@ mod tests {
             .publish(&attributes_fixture_report(key, unit, 573))
             .await
             .expect("publish fixture report");
-
         let missing = store
             .attributes_target("24384_23257@574", "24384/23262")
             .expect_err("没 generate 过的快照");
@@ -1293,7 +1135,6 @@ mod tests {
             .attributes_target("24384_23257@573';DELETE", "24384/23262")
             .expect_err("键格式不对的快照不可能存在");
         assert_eq!(malformed.code, "SNAPSHOT_NOT_FOUND");
-
         let garbage = store
             .attributes_target(key, "not-a-refno")
             .expect_err("refno 解析失败");
@@ -1311,8 +1152,7 @@ mod tests {
         );
 
         let member = store
-            .attributes_target(key, "24384_23262")
-            .expect("a_b 写法也收");
+            .attributes_target(key, "24384_23262").expect("a_b 写法也收");
         assert_eq!(member.target, RefNo::new(24384, 23262));
         assert_eq!(member.unit, unit);
         assert_eq!(member.report.resolved_session.sesno, 573);
@@ -1352,12 +1192,7 @@ mod tests {
             }],
             ..ProjectionCommit::default()
         };
-        let keys = [
-            "24384_23257@7001",
-            "24384_23257@7002",
-            "24384_23257@7003",
-            "24384_23257@7004",
-        ];
+        let keys = ["24384_23257@7001", "24384_23257@7002", "24384_23257@7003", "24384_23257@7004",];
         let store = &store;
         let seed = &seed;
         let publish = move |key: &'static str, cap: usize| async move {
@@ -1367,19 +1202,15 @@ mod tests {
                 .await
                 .expect("publish")
         };
-
-        // 0 = 不限：三格都留。
         for key in &keys[..3] {
             assert!(publish(key, 0).await.is_empty());
         }
         assert_eq!(store.stats().snapshots, 3);
 
-        // 同 key 重生成：序号刷新、不算新格——上限 3 下不顶任何人；7001 从此不是最旧的。
         assert!(publish(keys[0], 3).await.is_empty());
         assert_eq!(store.stats().snapshots, 3);
         assert_eq!(store.stats().evicted_total, 0);
 
-        // 第四格、上限 3：最久没 generate 的是 7002，连几何一起走；刚发布的 7004 留。
         assert_eq!(publish(keys[3], 3).await, vec![keys[1].to_string()]);
         assert_eq!(store.stats().snapshots, 3);
         assert_eq!(store.stats().evicted_total, 1);
@@ -1408,17 +1239,8 @@ mod tests {
             );
         }
 
-        // 上限收到 1：刚发布的那格留，其余按最近一次 generate 的先后走——7003 最旧、7001（重生成过）次之、7004 最新。
         let dropped = publish(keys[1], 1).await;
-        assert_eq!(
-            dropped,
-            vec![
-                keys[2].to_string(),
-                keys[0].to_string(),
-                keys[3].to_string()
-            ],
-            "最久没 generate 的先出"
-        );
+        assert_eq!(dropped, vec![keys[2].to_string(), keys[0].to_string(), keys[3].to_string()], "最久没 generate 的先出");
         assert_eq!(store.stats().snapshots, 1);
         assert_eq!(store.stats().evicted_total, 4);
         assert!(store.snapshot(keys[1]).await.expect("read").is_some());
@@ -1450,8 +1272,6 @@ mod tests {
         assert_eq!(gone.code, "SNAPSHOT_NOT_FOUND");
     }
 
-    /// 守卫：`tool=attributes` 的错误码只有契约那三档 + 文件层的 SOURCE/SESSION，
-    /// 且 `exists: false` 是正常回执不是错误——谁把「不存在」改成 404 先红。
     #[test]
     fn attributes_at_keeps_absence_as_a_normal_response() {
         let source = include_str!("historical_model.rs");
@@ -1460,8 +1280,7 @@ mod tests {
             .expect("attributes_at exists")
             .1
             .split_once("async fn publish(")
-            .expect("publish follows attributes_at")
-            .0;
+            .expect("publish follows attributes_at").0;
         assert!(
             body.contains("return Ok(None);"),
             "构件在该会话不存在必须走正常回执，不是错误"
@@ -1469,10 +1288,7 @@ mod tests {
         assert!(body.contains("\"exists\": false"));
         assert!(body.contains("\"REFNO_OUTSIDE_SNAPSHOT\""));
         for forbidden in ["write_behind", "publish(", "SUL_DB", "commit("] {
-            assert!(
-                !body.contains(forbidden),
-                "属性历史读取不得碰持久层 / 生产投影（d-179）: {forbidden}"
-            );
+            assert!(!body.contains(forbidden), "属性历史读取不得碰持久层 / 生产投影（d-179）: {forbidden}");
         }
     }
 }

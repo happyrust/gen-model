@@ -1,24 +1,18 @@
 //! 校审域 · PMS 平台入站（旧端 `src/web_api/platform_api/*`，计划 §5 T3 / 目标 G2）。
-//!
 //! 六条接口，路径、方法、请求/响应形状与旧端 `platform_api/mod.rs::create_platform_api_routes`
 //! 逐字一致（`{code, message, …}` 信封，不套 gen-model 的 `ApiError`）：
-//!
 //! | 方法 · 路径 | handler | 鉴权 |
-//! | --- | --- | --- |
 //! | `POST /api/review/embed-url` | [`embed_url::get_embed_url`] | `[platform_auth]` S2S（请求体 `token`） |
 //! | `POST /api/review/workflow/sync` | [`workflow_sync::sync_workflow_handler`] | 同上 |
 //! | `POST /api/review/workflow/verify` | [`workflow_sync::verify_workflow_handler`] | 同上 |
 //! | `POST /api/review/annotations/check` | [`annotation_check::check_annotations_handler`] | `[review_auth]` Bearer **或** S2S `token` |
 //! | `POST /api/review/cache/preload` | [`cache_preload::preload_cache`] | S2S |
 //! | `POST /api/review/delete` | [`delete_handler::delete_review_data`] | S2S |
-//!
 //! S2S 鉴权由各 handler 自己校验请求体里的 `token`（旧端亦然），**不**压 `review_auth_middleware`
 //! ——`[platform_auth]` 与 `[review_auth]` 分离的语义就在这里（计划 §5 T3 constraints）。
-//!
 //! 文件拆法沿用旧端：`types` / `auth` / `config` / `embed_url` / `review_form` / `cache_preload` /
 //! `delete_handler` / `annotation_check` / `workflow_sync`，单测在 `tests`（handler 级，`mem://` 实跑）。
 //! 被 `tasks.rs` / `sync.rs`（T2）依赖的 7 个契约符号在本文件末尾按旧端 `platform_api/mod.rs`
-//! 原样再导出，签名不变。
 
 pub mod annotation_check;
 mod auth;
@@ -41,7 +35,6 @@ pub use review_form::{
 pub use types::derive_review_form_status_from_task_status;
 
 /// PMS 入站六条路由（旧端 `create_platform_api_routes`）。
-/// 状态类型留成泛型：主 Router 用 `AppState`，handler 级单测直接 `Router<()>`。
 pub fn routes<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -72,7 +65,6 @@ where
 
 #[cfg(test)]
 mod route_guard {
-    /// 路由清单护栏（宪法 VI / 计划 §1.4 第 5 条）：六条 PMS 入站路径逐字钉在源码文本里，
     /// 少一条前端 / PMS 静默 404，多一条契约外扩面，都红；且一律 `post(...)`。
     #[test]
     fn platform_routes_are_registered_verbatim_and_post_only() {
@@ -82,8 +74,7 @@ mod route_guard {
             .expect("routes must exist")
             .1
             .split_once("\n}")
-            .expect("routes body must close")
-            .0;
+            .expect("routes body must close").0;
         // rustfmt 会把过长的 `.route(...)` 拆成多行，去空白后再比对，护栏才不随格式化变红。
         let body: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
         let body = body.as_str();

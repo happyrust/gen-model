@@ -100,7 +100,6 @@ dependencies = [
  "aios_core 0.2.0 (git+https://github.com/happyrust/old-aios-core.git?rev=272c21b499832c8a35d47c3669041f138d7c7dd6)",
  "anyhow",
  "approx 0.5.1",
- "async-once-cell",
  "async-std",
  "bevy_reflect",
  "bevy_transform",
@@ -108,10 +107,8 @@ dependencies = [
  "bitflags 2.13.2",
  "bitvec",
  "blake2",
- "cached 0.55.1",
  "calamine",
  "cavalier_contours",
- "cc",
  "chrono",
  "clap",
  "config",
@@ -129,7 +126,6 @@ dependencies = [
  "futures-util",
  "glam 0.33.12",
  "hex",
- "id_tree 1.8.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "indexmap 2.14.0",
  "itertools 0.14.0",
  "jsonxf",
@@ -138,7 +134,6 @@ dependencies = [
  "memchr",
  "nalgebra",
  "nom 7.1.3",
- "nom-derive",
  "notify",
  "num_cpus",
  "num_enum",
@@ -148,7 +143,6 @@ dependencies = [
  "petgraph 0.8.3",
  "pipe-model",
  "plant-mbd",
- "pollster 0.4.0",
  "pretty-hex",
  "proptest",
  "rand 0.9.5",
@@ -156,7 +150,6 @@ dependencies = [
  "regex",
  "reqwest",
  "rkyv",
- "rmcp",
  "rumqttc",
  "rvm-rs",
  "serde",
@@ -165,15 +158,12 @@ dependencies = [
  "sha2 0.10.9",
  "simplelog",
  "smol_str 0.3.2",
- "strum 0.27.2",
- "strum_macros 0.27.2",
  "surrealdb",
  "sysinfo",
  "tempfile",
  "tokio",
  "toml 0.8.22",
  "tracing",
- "tracing-chrome",
  "tracing-subscriber",
  "url",
  "urlencoding",
@@ -510,7 +500,7 @@ dependencies = [
  "bevy_transform",
  "bincode",
  "bitflags 2.13.2",
- "cached 0.54.0",
+ "cached",
  "calamine",
  "cavalier_contours",
  "chrono",
@@ -528,7 +518,7 @@ dependencies = [
  "glam 0.33.12",
  "hash32 0.3.1",
  "hexasphere",
- "id_tree 1.8.0 (git+https://gitee.com/happydpc/id_tree)",
+ "id_tree",
  "indexmap 2.14.0",
  "itertools 0.13.0",
  "jsonxf",
@@ -586,7 +576,7 @@ dependencies = [
  "bevy_transform",
  "bincode",
  "bitflags 2.13.2",
- "cached 0.54.0",
+ "cached",
  "calamine",
  "cavalier_contours",
  "chrono",
@@ -604,7 +594,7 @@ dependencies = [
  "glam 0.33.12",
  "hash32 0.3.1",
  "hexasphere",
- "id_tree 1.8.0 (git+https://gitee.com/happydpc/id_tree)",
+ "id_tree",
  "indexmap 2.14.0",
  "itertools 0.13.0",
  "jsonxf",
@@ -1126,12 +1116,6 @@ dependencies = [
  "blocking",
  "futures-lite 2.6.0",
 ]
-
-[[package]]
-name = "async-once-cell"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4288f83726785267c6f2ef073a3d83dc3f9b81464e9f99898240cced85fce35a"
 
 [[package]]
 name = "async-process"
@@ -2027,7 +2011,7 @@ checksum = "9718806c4a2fe9e8a56fd736f97b340dd10ed1be8ed733ed50449f351dc33cae"
 dependencies = [
  "ahash 0.8.12",
  "async-trait",
- "cached_proc_macro 0.23.0",
+ "cached_proc_macro",
  "cached_proc_macro_types",
  "futures",
  "hashbrown 0.14.5",
@@ -2038,37 +2022,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "cached"
-version = "0.55.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0839c297f8783316fcca9d90344424e968395413f0662a5481f79c6648bbc14"
-dependencies = [
- "ahash 0.8.12",
- "cached_proc_macro 0.24.0",
- "cached_proc_macro_types",
- "hashbrown 0.14.5",
- "once_cell",
- "thiserror 2.0.19",
- "web-time",
-]
-
-[[package]]
 name = "cached_proc_macro"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f42a145ed2d10dce2191e1dcf30cfccfea9026660e143662ba5eec4017d5daa"
-dependencies = [
- "darling 0.20.11",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "cached_proc_macro"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673992d934f0711b68ebb3e1b79cdc4be31634b37c98f26867ced0438ca5c603"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -3353,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "e3d-io"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "e3d-attlib",
  "encoding_rs",
@@ -4971,17 +4928,6 @@ dependencies = [
 [[package]]
 name = "id_tree"
 version = "1.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bcd9db8dd5be8bde5a2624ed4b2dfb74368fe7999eb9c4940fd3ca344b61071a"
-dependencies = [
- "serde",
- "serde_derive",
- "snowflake",
-]
-
-[[package]]
-name = "id_tree"
-version = "1.8.0"
 source = "git+https://gitee.com/happydpc/id_tree#483f2ec03fc107b9195a8c2be6dec5532891b507"
 dependencies = [
  "serde",
@@ -6018,28 +5964,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nom-derive"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ff943d68b88d0b87a6e0d58615e8fa07f9fd5a1319fa0a72efc1f62275c79a7"
-dependencies = [
- "nom 7.1.3",
- "nom-derive-impl",
- "rustversion",
-]
-
-[[package]]
-name = "nom-derive-impl"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd0b9a93a84b0d3ec3e70e02d332dc33ac6dfac9cde63e17fcb77172dededa62"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "nonmax"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6890,12 +6814,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5da3b0203fd7ee5720aa0b5e790b591aa5d3f41c3ed2c34a3a393382198af2f7"
 
 [[package]]
-name = "pollster"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
-
-[[package]]
 name = "portable-atomic"
 version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6922,7 +6840,7 @@ dependencies = [
  "log",
  "parking_lot",
  "pin-project",
- "pollster 0.2.5",
+ "pollster",
  "static_assertions",
  "thiserror 1.0.69",
 ]
@@ -10330,17 +10248,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "tracing-chrome"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf0a738ed5d6450a9fb96e86a23ad808de2b727fd1394585da5cdd6788ffe724"
-dependencies = [
- "serde_json",
- "tracing-core",
- "tracing-subscriber",
 ]
 
 [[package]]

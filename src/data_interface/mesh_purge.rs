@@ -1,47 +1,25 @@
 //! 清理模型「一并删除网格文件」那一格（2026-10-22）：范围的产物行删掉之后，这片范围引用过的
 //! 内容寻址几何——库里的 `inst_geo` 行与盘上的 `.mesh`——也一起清掉，靠重新生成写回。
-//!
 //! 两个范围各一个收集口，同一份口径：右键「清理模型」是**子树**（[`scope_mesh_ids`]，
 //! `DELETE /model/subtree`），库行「清理模型（整库）」是**整个库**（[`dbnum_mesh_ids`]，
 //! `DELETE /dbnums/{dbnum}/model`）。两条删除例程（`on_demand_model::AiosDBManager::clear_model_scope`
 //! 与 `fast_delete::wipe_dbnum_model_face`）按 [`ClearGeometry`] 决定要不要连几何一起清；HTTP 层只传
-//! 开关，自己不收键、不删文件。右键「重新生成模型」（`force = true`）的先删一律连几何清——马上
-//! 就要重新生成，写回的就是新的。
-//!
-//! **收集必须在删行之前**：行一删掉，库与投影都再也说不出这片范围引用过哪些网格。收集失败整趟中止
-//! （一行不删）：宁可什么都不做，也不要在盘上留下「产物删了、几何还在」或反过来的一半。
-//! **删几何排在删行之后**：反过来会先把模型还要用的几何删掉、而产物还在。
-//!
-//! 网格是**内容寻址**的：同一个键可能被这片范围之外的其他模型复用。这里**不做跨范围引用计数**
-//! （2026-10-22 用户定）：删的是「本范围引用过的全部」，别处还在用的那份随这次没了，等那片范围
 //! 自己重新生成时写回（`pdms_inst::render_inst_geo_upsert` + `e3d_mesh_store::ensure_mesh_file`）。
 //! 这句话说的是**烘焙键**（一件一份的成品网格，库上没有 `inst_geo` 行、没有边）：丢的只是一个文件，
-//! 重新生成就回来。下面三种按形状共用的几何不在这个口径里，删了丢的是别人的行。
-//!
 //! 头一种是**单位几何**（[`shared_unit_keys`]）：全项目所有隐含直管段共用 `inst_geo:⟨2⟩`
 //! （`TUBI_GEO_HASH`）/ `⟨1⟩`（`BOXI_GEO_HASH`），单位球是 `3`；`1/2/3.mesh` 没有任何生成路径会写回
 //! （`ensure_mesh_file` 只写 baked 键，`fill_basic_shapes` 只写回行），删了就是全库所有管段 404。
-//! 这三枚行与文件一律不删，收到了也跳过。
-//!
 //! 同一个理由，**管身的单位几何不进删除集**：`tubi_relate.out` 指的是按段数共用的单位圆柱
-//! （`unit_cylinder_identity(段数)`，实测一个键被几百到几千根管段引用，跨库），重生成写回的还是同一个键、
-//! 同一份文件，删它只会让别的库的管段白白 404 一阵。
-//!
 //! **标准图元键也不进删除集**（GitHub #76，2026-11-11）。标准图元（`ProjectedShape::Canonical`：BOX、CYLI 一类）
 //! 的网格键只由形状定——全库的 BOX 共用 `BoxV1` 那一行 `inst_geo`，圆柱按段数共用，而且用的就是管身那一套
 //! 圆柱键。它们与上面两种是同一种东西，却经 `inst_relate.insts_flat.geo_hash` 进过删除集，后果比 404 重得多：
 //! `geo_relate` / `tubi_relate` 是 `out` 指着 `inst_geo` 的**边**，SurrealDB 删节点时把它身上的边一起删掉——
 //! 重生成一台带 BOX 的设备，全库别的 BOX 的 `geo_relate` 行就没了；带的是 CYLI，同键的管身 `tubi_relate` 行
-//! 也跟着没（2026-10-27 增量夹具的 `data` / `geometry` 两例「恢复后多一条 `Pos`」就是基线被它删过）。
 //! 所以收集不收标准图元的键：投影里只收 `ProjectedShape::Baked` 的非管身记录；库上 `inst_relate` 照旧收
 //! `booled_id` 与 `insts_flat.geo_hash`，但模型面写的、带 `out`（挂着 `inst_info`）的行——那就是标准图元——
 //! 的 `geo_hash` 不收。删行那一步另有一道闸（[`delete_inst_geo_rows`]）：还有边指着的 `inst_geo` 行不删，
 //! 它的 `.mesh` 也留着——键是怎么进删除集的都一样（老生成链的行、脏行、将来别的收集口）。
-//!
-//! 不碰 `aabb` / `trans` / `vec3` 这几张内容寻址小表（一直按「泄漏有界、不回收」处理，见
-//! `helper::render_cascade_delete` 的注释），也不碰 `meshes/` 下的非网格目录（房间输入缓存、
 //! `model-input-cache` 之类）。唯一跟着键走进子目录的是显示用粗网格 `lod1-v1/{键}.mesh` 及其
-//! `.none` 标记（ADR-096）：它借 L0 的名字，L0 没了它就是孤儿，随 L0 一并摘掉。
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -56,7 +34,6 @@ use crate::fast_model::model_memory_store::{
 };
 
 /// 清理 / 先删时要不要连几何（`inst_geo` 行 + `.mesh`）一起清。
-///
 /// `pub`：它出现在 `clear_model_scope` / `wipe_dbnum_model_face` 这两个 `pub fn` 的签名里；模块也是 `pub`，
 /// 仓外的 Python 绑定（`model.delete_subtree` / `model.delete_dbnum`）直接用它传开关。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +60,6 @@ impl ClearGeometry {
 }
 
 /// 删完之后的账。失败的逐条点名（键 + 原因），不静默。`pub` 的理由同 [`ClearGeometry`]
-/// （`clear_model_scope` 的返回值、`ModelFaceWipeResult::geometry`）；Python 绑定按字段展开成回执。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MeshPurgeReport {
     /// 真从盘上摘掉的 `.mesh`。
@@ -156,8 +132,6 @@ pub(crate) fn is_shared_unit_key(key: &str) -> bool {
 }
 
 /// 一片范围引用过的网格键：库上一份 + 进程内投影一份。
-///
-/// `include_durable` = 这一片走摄入形态（库是权威面）。「只写内存」/读透的库没有权威行可查
 /// ——也不该在 `scope_memory_only` 作用域里回头去查那个库——只收投影那一份。
 pub(crate) async fn scope_mesh_ids(
     refno: RefnoEnum,
@@ -174,7 +148,6 @@ pub(crate) async fn scope_mesh_ids(
 }
 
 /// 一条投影记录交给删除集的键：只有**烘焙实体**（[`ProjectedShape::Baked`]）的非管身记录才给。
-///
 /// 管身的单位圆柱与标准图元（[`ProjectedShape::Canonical`]）的键按形状全库共用，不进删除集（模块文档）。
 fn purgeable_mesh_id(record: ProjectedGeometry) -> Option<String> {
     (record.tube.is_none()
@@ -184,10 +157,6 @@ fn purgeable_mesh_id(record: ProjectedGeometry) -> Option<String> {
 }
 
 /// 进程内投影里这一片子树下的记录引用的键（管身与标准图元的记录不计，见模块文档）。
-///
-/// `by_ancestor` 对记录祖先链上**每一个**祖先都建了索引，所以给 ZONE / SITE 这样的非生成根
-/// 也一样取得到（与 `/model/records` 同一个作用域口径，也是 [`super::on_demand_model`]
-/// 那条投影删法用的同一份记录集）。
 pub(crate) fn projected_scope_mesh_ids(refno: RefnoEnum) -> BTreeSet<String> {
     let root = crate::data_interface::generation_root::refno_to_e3d(refno);
     ModelMemoryStore::global()
@@ -200,10 +169,7 @@ pub(crate) fn projected_scope_mesh_ids(refno: RefnoEnum) -> BTreeSet<String> {
 /// 库上这一片子树引用的键：`inst_relate` 的 `booled_id` 与 `insts_flat.geo_hash`（烘焙实体那一行不挂
 /// `inst_info`，网格键直接写在这两格里）。模型面写的、带 `out` 的行是标准图元——它的 `geo_hash` 是按形状
 /// 全库共用的那一行 `inst_geo`，不收；`tubi_relate` 的管身几何（`out`）同理不收（见模块文档）。
-///
 /// 一句里 `anc CONTAINS` 与 `in =` 是**裸的 OR**：子树行走 `idx_*_anc`、`anc` 缺失的历史行
-/// 按 `idx_*_in` 兜底，两条路各自索引（`durable_scope_reads` 记过：OR 再挂一个 `AND` 谓词
-/// 优化器就整条放弃索引，所以这里不挂谓词，缺值在 Rust 这侧滤）。
 pub(crate) async fn durable_scope_mesh_ids(
     db: &Surreal<Any>,
     refno: RefnoEnum,
@@ -214,10 +180,6 @@ pub(crate) async fn durable_scope_mesh_ids(
 }
 
 /// 整库那一格（库行「清理模型（整库）」）：这个库的模型行引用过的全部网格键。
-///
-/// 与 [`scope_mesh_ids`] 同一份口径，只是范围换成整个库——收集必须在删之前，理由相同。
-/// `include_durable` 的判据也相同：库是权威面（`Database` 路由）才收库上那一份，其余路由
-/// 的库权威面是进程内投影，回头查库只会捞到过期行。
 pub(crate) async fn dbnum_mesh_ids(
     dbnum: u32,
     include_durable: bool,
@@ -234,7 +196,6 @@ pub(crate) async fn dbnum_mesh_ids(
 
 /// [`dbnum_mesh_ids`] 的库那一半：进程内投影照旧按 `dbnum` 收（那是本进程的记忆，与哪个
 /// 库无关），库上那一份走传进来的 `db`。固定两边都收——升级清库删完行之后，谁也再说不
-/// 出这个库引用过哪些网格，少收一个就是留下一个删不掉的文件。
 pub(crate) async fn dbnum_mesh_ids_on(
     db: &Surreal<Any>,
     dbnum: u32,
@@ -330,9 +291,7 @@ fn durable_dbnum_mesh_ids_sql(dbnum: u32) -> String {
 
 /// 清掉这些键对应的几何：`durable` 时先删库里的 `inst_geo:⟨k⟩` 行，再删盘上的 `.mesh`
 /// （目录按全仓唯一解析口 `options::meshes_dir()` 算）。单位几何一律跳过。
-///
 /// 调用方必须在**产物行删完之后**调它（见模块文档）。删文件走 `spawn_blocking`：整库那一档
-/// 可能几万个文件，不占 tokio worker。
 pub(crate) async fn purge_geometry(
     db: &Surreal<Any>,
     ids: BTreeSet<String>,
@@ -342,9 +301,7 @@ pub(crate) async fn purge_geometry(
 }
 
 /// [`purge_geometry`] 的显式目录版（测试对一次性临时目录执行时用，与 [`remove_mesh_files_in`] 同一个理由）。
-///
 /// 行先、文件后；行被 [`delete_inst_geo_rows`] 留下的键（别处还有边指着）文件也留——行在、文件没了，
-/// 就是别处那些实例 404。
 async fn purge_geometry_in(
     db: &Surreal<Any>,
     ids: BTreeSet<String>,
@@ -379,11 +336,9 @@ pub(crate) struct InstGeoRowsPurge {
 }
 
 /// 删 `inst_geo:⟨k⟩` 行：键先过字符集门、再去掉单位几何，分批按记录 id 点删。
-///
 /// **还有边指着的行不删**（GitHub #76）。`geo_relate` / `tubi_relate` 是 `out` 指着 `inst_geo` 的边，SurrealDB 删一个
 /// 节点会把它身上的边一起删掉；调用方是在本范围的产物行删完之后才来的，这时还挂在这一行上的边只能是别的范围
 /// （别的根、别的库）的——删了这一行，就是把人家的 `geo_relate` / `tubi_relate` 行一起删了，而且没有任何报错。
-/// 留下的键在返回值里点名，文件那一步照着跳过。
 pub(crate) async fn delete_inst_geo_rows(
     db: &Surreal<Any>,
     ids: &BTreeSet<String>,
@@ -471,12 +426,8 @@ fn render_inst_geo_delete(keys: &[&String]) -> String {
 
 /// `/health` 的 `capabilities.mesh_purge_keeps_shared`（spec §4.1，GitHub #142）：这个二进制清几何时不带走别的范围
 /// ——别的根、别的库——共用的东西。
-///
-/// 它不是开关，是一句声明，立在本模块的两道闸上：标准图元与管身的键不进删除集（[`purgeable_mesh_id`]，库上那一侧是
 /// `collect_durable_mesh_ids` 里对带 `out` 的模型面行的判别）；还有边指着的 `inst_geo` 行不删、它的 `.mesh` 也留着
 /// （[`render_inst_geo_delete`] 的谓词）。所以放在闸的旁边、恒为 `true`——撤掉哪一道闸，这一格都得跟着撤
-/// （`the_keeps_shared_declaration_stands_on_both_gates`）。
-///
 /// 客户端拿它决定发「强制重新生成」、带 `purge_meshes` 的清理之前要不要先警告：旧后端没有这个键 = 没修，在那上面做这些事
 /// 会把别的范围挂在同一行几何上的 `geo_relate` / `tubi_relate` 行一起删掉。
 pub const KEEPS_SHARED: bool = true;
@@ -486,10 +437,6 @@ const MESH_FILE_REMOVE_WORKERS: usize = 8;
 
 /// 删掉这些键对应的 `.mesh`（显式目录版：测试对一次性临时目录执行时用，与写侧的
 /// `meshes_dir_for(option)` 同一个理由）。
-///
-/// 键先过 [`crate::fast_model::e3d_mesh_store::is_valid_mesh_key`] 那道字符集门再拼路径——
-/// 那是唯一一道目录穿越的门，与 `/api/v1/meshes/{geo_hash}` 同一道。单位几何跳过（进
-/// `shared_unit_skipped`）。文件不在算删过（进 `absent`）：重复清理不该报错。
 pub(crate) fn remove_mesh_files_in(dir: &Path, ids: &BTreeSet<String>) -> MeshPurgeReport {
     let has_lod1_dir = crate::fast_model::mesh_lod1::lod1_dir(dir).is_dir();
     if ids.len() < MESH_FILE_REMOVE_PARALLEL_AT {
@@ -613,7 +560,6 @@ pub(crate) async fn dbnum_line_ids(
 }
 
 /// 按引用计数回收不再被任何根引用的 `.lines` 文件：在产物行与投影清理**之后**调用，
-/// 仍被内存投影或持久表 `model_line` 引用的跨根共享 `.lines` 绝不误删。
 pub(crate) async fn purge_line_files(
     db: &Surreal<Any>,
     candidates: BTreeSet<String>,
@@ -681,7 +627,6 @@ mod tests {
     use super::*;
 
     /// 收集那一句的形状：只查 `inst_relate`（管身单位几何不收）、谓词只有裸 OR（`anc CONTAINS` / `in =`）、
-    /// 不排序。加了 `AND` 谓词就会把索引让掉——这是 `durable_scope_reads` 那条纪律的同一件事。
     #[test]
     fn the_collection_sql_keeps_bare_index_predicates() {
         let sql = durable_scope_mesh_ids_sql(104724187644825, "pe:24383_66457");
@@ -743,10 +688,7 @@ mod tests {
         let ids = durable_scope_mesh_ids(&db, refno).await.unwrap();
         assert_eq!(
             ids,
-            ["11", "22", "33", "e3d_baked_v2_aa"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>(),
+            ["11", "22", "33", "e3d_baked_v2_aa"].into_iter().map(str::to_owned).collect::<BTreeSet<_>>(),
             "{ids:?}"
         );
         assert!(!ids.contains("outside"), "范围外的行不得进键集：{ids:?}");
@@ -757,7 +699,6 @@ mod tests {
         assert!(!ids.contains(""), "空值不得进键集：{ids:?}");
     }
 
-    /// 删盘上那一格：删掉算 `removed`、不在算 `absent`（重复清理不报错）、字符集非法的键
     /// 连路径都不拼（`failed` 点名），并且**只删 `.mesh`**——目录里别的东西不许碰。
     #[test]
     fn the_purge_removes_mesh_files_and_leaves_everything_else_alone() {
@@ -793,7 +734,6 @@ mod tests {
     }
 
     /// 粗网格随 L0 走（ADR-096）：`lod1-v1/{键}.mesh` 与 `.none` 标记一并删、只计 `.mesh`；别的键的
-    /// 粗网格不碰；`note()` 把它说出来。
     #[test]
     fn the_purge_takes_the_lod1_copy_and_its_marker_along_with_the_l0_mesh() {
         use crate::fast_model::mesh_lod1::{lod1_dir, lod1_marker_path, lod1_mesh_path};
@@ -824,7 +764,6 @@ mod tests {
     }
 
     /// 单位几何 `1` / `2` / `3`（`BOXI_GEO_HASH` / `TUBI_GEO_HASH` / 单位球）收到了也不删：全项目所有
-    /// 管段共用那一份，而且没有生成路径会把文件写回来；行和文件都不许动。
     #[test]
     fn the_shared_unit_meshes_are_never_removed_from_disk() {
         let units = shared_unit_keys();
@@ -913,29 +852,22 @@ mod tests {
         let remaining: Vec<String> = response.take(0).unwrap();
         assert_eq!(
             remaining.into_iter().collect::<BTreeSet<_>>(),
-            ["1", "2", "e3d_baked_v2_bb"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>(),
+            ["1", "2", "e3d_baked_v2_bb"].into_iter().map(str::to_owned).collect::<BTreeSet<_>>(),
             "单位行与范围外的行都得在"
         );
     }
 
-    /// 收不动就整趟中止，这一格不许「尽力而为」：半成品比不删更难收拾。两个范围入口
-    /// （子树 / 整库）同一条纪律。
     #[test]
     fn the_purge_is_all_or_nothing_on_the_collection_side() {
         let source = include_str!("mesh_purge.rs")
             .split_once("#[cfg(test)]")
-            .expect("测试在生产代码之后")
-            .0;
+            .expect("测试在生产代码之后").0;
         let collect = source
             .split_once("pub(crate) async fn scope_mesh_ids(")
             .expect("收集入口")
             .1
             .split_once("\n}\n")
-            .expect("函数结束")
-            .0;
+            .expect("函数结束").0;
         assert!(
             collect.contains("durable_scope_mesh_ids(") && collect.contains("?"),
             "库上那份收不动要上抛：{collect}"
@@ -945,20 +877,17 @@ mod tests {
             .expect("整库收集入口")
             .1
             .split_once("\n}\n")
-            .expect("函数结束")
-            .0;
+            .expect("函数结束").0;
         assert!(
             dbnum.contains("durable_dbnum_mesh_ids(") && dbnum.contains("?"),
             "整库那一档同样收不动要上抛：{dbnum}"
         );
-        // 删几何那一步是行先、文件后：行删不动就不碰盘。入口只是把目录解析出来交给显式目录版。
         let entry = source
             .split_once("pub(crate) async fn purge_geometry(")
             .expect("删几何入口")
             .1
             .split_once("\n}\n")
-            .expect("函数结束")
-            .0;
+            .expect("函数结束").0;
         assert!(
             entry.contains("purge_geometry_in(db, ids, durable, crate::options::meshes_dir())"),
             "入口交给显式目录版：{entry}"
@@ -968,8 +897,7 @@ mod tests {
             .expect("删几何（显式目录版）")
             .1
             .split_once("\n}\n")
-            .expect("函数结束")
-            .0;
+            .expect("函数结束").0;
         let rows = purge.find("delete_inst_geo_rows(").expect("先删行");
         let files = purge.find("remove_mesh_files_in(").expect("再删文件");
         assert!(rows < files, "几何行在前、文件在后：{purge}");
@@ -1015,9 +943,7 @@ mod tests {
     ) -> ProjectedGeometry {
         ProjectedGeometry {
             record_id: format!("{}_{}", refno.word0, refno.word1),
-            geometry_id: GeometryId::Element {
-                refno: format!("{}/{}", refno.word0, refno.word1),
-            },
+            geometry_id: GeometryId::Element { refno: format!("{}/{}", refno.word0, refno.word1), },
             source_refno: refno,
             dbnum: 7998,
             source_sesno: 542,
@@ -1031,7 +957,6 @@ mod tests {
         }
     }
 
-    /// 一根隐式管身：挂在分支上，网格是按段数共用的那只单位圆柱。
     fn tube(branch: RefNo, record_id: &str) -> ProjectedGeometry {
         ProjectedGeometry {
             record_id: record_id.into(),
@@ -1063,7 +988,6 @@ mod tests {
     const ROOT_B: RefNo = RefNo::new(24382, 1074);
     const BRANCH: RefNo = RefNo::new(24381, 145764);
 
-    /// 三片范围共用标准图元的库（行由生产渲染器 `render_records` 写）：
     /// 设备 A（`24382/1078`）名下一只 BOX、一只 CYLI、一件烘焙实体；设备 B（`24382/1074`）名下一只 BOX；
     /// 分支 `24381/145764` 名下一根管身。两只 BOX 共用 `BoxV1` 那一行，CYLI 与管身共用同一只单位圆柱。
     async fn shared_primitive_database(label: &str) -> Surreal<Any> {
@@ -1110,7 +1034,6 @@ mod tests {
         db
     }
 
-    /// 范围 A 的产物行删完之后的样子（生产上是 `delete_model_subtree` 做的；清几何排在它后面）。
     async fn delete_scope_a_rows(db: &Surreal<Any>) {
         db.query(
             "DELETE (SELECT VALUE id FROM geo_relate \
@@ -1142,10 +1065,8 @@ mod tests {
         (geo.len(), tubes.len(), meshes.into_iter().collect())
     }
 
-    /// 这两道闸防的是什么（引擎行为，钉在这里当根因的记录）：SurrealDB 删一个节点，会把它身上的边一起删掉。
     /// 2026-10-22 到 2026-11-11 之间清几何发的就是这种裸 `DELETE inst_geo:⟨k⟩;`，键里带着共用的标准图元——
     /// 别的范围的 `geo_relate` / `tubi_relate` 行跟着没了，没有任何报错。哪天引擎不再连带删边，这一条会红，
-    /// 那时再回头看闸还要不要。
     #[tokio::test]
     async fn deleting_an_inst_geo_row_takes_every_edge_that_points_at_it() {
         let db = shared_primitive_database("edge_cascade").await;
@@ -1163,12 +1084,8 @@ mod tests {
         );
     }
 
-    /// GitHub #76：清一片范围的几何，不许把别的范围挂在共用标准图元上的行带走。
-    ///
     /// `geo_relate` / `tubi_relate` 是 `out` 指着 `inst_geo` 的边，SurrealDB 删节点会把它身上的边一起删掉。
-    /// 2026-10-22 起「重新生成模型」的先删把范围内 `insts_flat.geo_hash` 上的键全收进删除集，于是重生成设备 A
     /// 之后，设备 B 那只 BOX 的 `Pos` 行没了（增量夹具「恢复后多一条 `Pos`」的基线就是这么来的），同键的管身行也没了。
-    /// 这里照生产的先后走一遍：收键 → 删范围 A 的产物行 → 清几何行。
     #[tokio::test]
     async fn purging_one_scope_leaves_the_rows_other_scopes_hang_on_shared_primitive_meshes() {
         let db = shared_primitive_database("scope_purge").await;
@@ -1188,11 +1105,7 @@ mod tests {
         let keys = durable_scope_mesh_ids(&db, crate::data_interface::generation_root::refno_from_e3d(ROOT_A))
             .await
             .unwrap();
-        assert_eq!(
-            keys,
-            BTreeSet::from([BAKED_KEY.to_string()]),
-            "删除集只收烘焙键，标准图元的共用键不进：{keys:?}"
-        );
+        assert_eq!(keys, BTreeSet::from([BAKED_KEY.to_string()]), "删除集只收烘焙键，标准图元的共用键不进：{keys:?}");
         delete_scope_a_rows(&db).await;
         let purge = delete_inst_geo_rows(&db, &keys).await.unwrap();
         assert_eq!(purge.removed, 1, "{purge:?}");
@@ -1217,7 +1130,6 @@ mod tests {
     #[tokio::test]
     async fn an_inst_geo_row_with_edges_still_pointing_at_it_is_kept_with_its_mesh_file() {
         let db = shared_primitive_database("in_use_guard").await;
-        // 一行没人指着的几何（比如管身消失后留下的烘焙管身网格）：该删。
         db.query("CREATE inst_geo:⟨e3d_baked_v2_orphan⟩ SET meshed = true;")
             .await
             .unwrap()
@@ -1233,7 +1145,6 @@ mod tests {
         for key in &ids {
             std::fs::write(dir.path().join(format!("{key}.mesh")), b"mesh").unwrap();
         }
-
         let report = purge_geometry_in(&db, ids, true, dir.path().to_path_buf())
             .await
             .unwrap();
@@ -1280,8 +1191,6 @@ mod tests {
         );
     }
 
-    /// 收集认标准图元靠两格：带 `out`（挂着 `inst_info`）**且**带 `model_sesno`（模型面写的）。老生成链的行
-    /// 带 `out` 却没有 `model_sesno`，照旧给键——它的几何行还有没有别人指着，交给删行那道闸。
     #[tokio::test]
     async fn only_model_face_instanced_rows_keep_their_key_out_of_the_delete_set() {
         let db = surrealdb::engine::any::connect("mem://")
@@ -1304,15 +1213,11 @@ mod tests {
         let ids = durable_scope_mesh_ids(&db, refno).await.unwrap();
         assert_eq!(
             ids,
-            ["4711", BAKED_KEY]
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>(),
+            ["4711", BAKED_KEY].into_iter().map(str::to_owned).collect::<BTreeSet<_>>(),
             "老行与烘焙行给键，模型面的标准图元行不给：{ids:?}"
         );
     }
 
-    /// 投影那一半同一份口径：只有烘焙实体的非管身记录给键。
     #[test]
     fn only_baked_non_tube_records_hand_their_mesh_to_the_delete_set() {
         let baked = element(
@@ -1342,14 +1247,10 @@ mod tests {
     }
 
     /// `capabilities.mesh_purge_keeps_shared` 那句声明（[`KEEPS_SHARED`]，GitHub #142）与两道闸同在：
-    /// ① 标准图元、管身的投影记录不交键，库上收集的解码把带 `out` 的模型面行滤掉；② 删行那一句只删没有边指着的行、
     /// 行被留下的键文件也留。两道闸各自的行为由上面几条 `mem://` 用例钉，这里钉的是「声明不许比闸活得久」——
-    /// 撤了哪一道闸，这一条就红，声明得跟着撤。
     #[test]
     fn the_keeps_shared_declaration_stands_on_both_gates() {
         assert!(KEEPS_SHARED, "带着这两道闸的二进制恒声明 true");
-
-        // ① 收集口：共用的键不进删除集。
         let shared_box = element(
             ROOT_B,
             RefNo::new(24382, 1075),
@@ -1361,14 +1262,11 @@ mod tests {
         assert_eq!(purgeable_mesh_id(tube(BRANCH, "a1b2c3d4")), None, "管身单位圆柱");
         let source = include_str!("mesh_purge.rs")
             .split("#[cfg(test)]")
-            .next()
-            .expect("生产代码在测试模块之前");
+            .next().expect("生产代码在测试模块之前");
         assert!(
             source.contains("if row.instanced && row.model_sesno.is_some() {"),
             "库上那一侧：模型面写的、带 `out` 的行（标准图元）不交 `geo_hash`"
         );
-
-        // ② 删行：只删没有边指着的行；留下的键文件也留。
         let key = BAKED_KEY.to_string();
         let sql = render_inst_geo_delete(&[&key]);
         assert!(
@@ -1384,7 +1282,6 @@ mod tests {
     }
 
     /// 整库那一档的收集句：与子树同一形状，谓词是 `dbnum =`（不是 Ref0 区间、不挂别的
-    /// 谓词、不排序）。范围语义换了，收集口径（只收烘焙键，标准图元与管身不收）不许换。
     #[test]
     fn the_dbnum_collection_sql_asks_by_dbnum_only() {
         let sql = durable_dbnum_mesh_ids_sql(7999);
@@ -1433,14 +1330,7 @@ mod tests {
         .expect("种子应成功");
 
         let ids = durable_dbnum_mesh_ids(&db, 7999).await.unwrap();
-        assert_eq!(
-            ids,
-            ["11", "22", "e3d_baked_v2_aa"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>(),
-            "{ids:?}"
-        );
+        assert_eq!(ids, ["11", "22", "e3d_baked_v2_aa"].into_iter().map(str::to_owned).collect::<BTreeSet<_>>(), "{ids:?}");
         assert!(
             !ids.contains("e3d_baked_v2_other") && !ids.contains("999"),
             "别的库的行不得进键集：{ids:?}"
@@ -1482,15 +1372,10 @@ mod tests {
         db.query(creates.join("\n")).await.unwrap().check().unwrap();
 
         let keys: Vec<&String> = ids.iter().collect();
-        // 单写道每片最多 2 批，3 批会跨越两片，顺带覆盖分段切片逻辑。
-        let lanes =
-            crate::fast_model::model_write_lanes::WriteLanes::from_connections(vec![db.clone()]);
+        let lanes = crate::fast_model::model_write_lanes::WriteLanes::from_connections(vec![db.clone()]);
         let purge = delete_inst_geo_rows_on_lanes(&keys, &lanes).await.unwrap();
         assert_eq!(purge.removed, total_free);
-        assert_eq!(
-            purge.in_use,
-            BTreeSet::from(["used_by_geo".to_owned(), "used_by_tubi".to_owned()])
-        );
+        assert_eq!(purge.in_use, BTreeSet::from(["used_by_geo".to_owned(), "used_by_tubi".to_owned()]));
 
         let mut resp = db
             .query("SELECT VALUE record::id(id) FROM inst_geo;")
@@ -1531,7 +1416,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["bad/../key_1", "bad/../key_2"]
         );
-
         let dir_with_lod = tempfile::tempdir().unwrap();
         let lod_sub = crate::fast_model::mesh_lod1::lod1_dir(dir_with_lod.path());
         std::fs::create_dir_all(&lod_sub).unwrap();

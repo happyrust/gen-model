@@ -1,5 +1,4 @@
 //! Durable hand-off between the file/memory data plane and the optional mirror.
-//!
 //! A job contains already-rendered SurrealQL.  Replay never re-opens an E3D
 //! file, so a newer file session cannot silently change an older queued job.
 
@@ -52,15 +51,11 @@ pub struct MirrorSpool {
 impl MirrorSpool {
     pub fn for_process(namespace: &str, project: &str, mdb: &str) -> anyhow::Result<Self> {
         let run_dir = std::env::var_os("GEN_MODEL_RUN_DIR")
-            .map(PathBuf::from)
-            .unwrap_or(std::env::current_dir().context("resolve process run directory")?);
+            .map(PathBuf::from).unwrap_or(std::env::current_dir().context("resolve process run directory")?);
         Self::open(
             run_dir
                 .join(".gen-model")
-                .join("mirror-spool")
-                .join(component(namespace))
-                .join(component(project))
-                .join(component(mdb)),
+                .join("mirror-spool").join(component(namespace)).join(component(project)).join(component(mdb)),
             DEFAULT_CAPACITY_BYTES,
         )
     }
@@ -68,10 +63,7 @@ impl MirrorSpool {
     pub fn open(root: PathBuf, capacity_bytes: u64) -> anyhow::Result<Self> {
         fs::create_dir_all(&root)
             .with_context(|| format!("create mirror spool {}", root.display()))?;
-        Ok(Self {
-            root,
-            capacity_bytes,
-        })
+        Ok(Self { root, capacity_bytes, })
     }
 
     pub fn persist(
@@ -85,8 +77,6 @@ impl MirrorSpool {
         let target = target.into();
         let content_hash = content_hash(source_epoch, &source_sessions, &target, &transactions)?;
         // The hash is the stable job identity. Attribute reads and ensure
-        // retries may enqueue the same frozen rows repeatedly; one durable copy
-        // is sufficient and keeps the capacity gate meaningful.
         let pending = self.pending()?;
         if let Some(existing) = pending
             .iter()
@@ -115,20 +105,12 @@ impl MirrorSpool {
             bytes.len(),
             self.capacity_bytes
         );
-        let stem = format!(
-            "{source_epoch:020}-{created_unix_ms:020}-{}",
-            &content_hash[..16]
-        );
+        let stem = format!("{source_epoch:020}-{created_unix_ms:020}-{}", &content_hash[..16]);
         let final_path = self.root.join(format!("{stem}.{EXTENSION}"));
         if final_path.exists() {
-            return Ok(DurableJob {
-                path: final_path,
-                job,
-            });
+            return Ok(DurableJob { path: final_path, job, });
         }
-        let temp_path = self
-            .root
-            .join(format!(".{stem}.{}.tmp", std::process::id()));
+        let temp_path = self.root.join(format!(".{stem}.{}.tmp", std::process::id()));
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -144,10 +126,7 @@ impl MirrorSpool {
             let _ = fs::remove_file(&temp_path);
             return Err(error).with_context(|| format!("commit mirror spool job {stem}"));
         }
-        Ok(DurableJob {
-            path: final_path,
-            job,
-        })
+        Ok(DurableJob { path: final_path, job, })
     }
 
     pub fn pending(&self) -> anyhow::Result<Vec<DurableJob>> {
@@ -169,23 +148,14 @@ impl MirrorSpool {
             );
             anyhow::ensure!(
                 job.content_hash
-                    == content_hash(
-                        job.source_epoch,
-                        &job.source_sessions,
-                        &job.target,
-                        &job.transactions
-                    )?,
+                    == content_hash(job.source_epoch, &job.source_sessions, &job.target, &job.transactions)?,
                 "mirror spool checksum mismatch in {}",
                 path.display()
             );
             jobs.push(DurableJob { path, job });
         }
         jobs.sort_by_key(|entry| {
-            (
-                entry.job.source_epoch,
-                entry.job.created_unix_ms,
-                entry.path.clone(),
-            )
+            (entry.job.source_epoch, entry.job.created_unix_ms, entry.path.clone())
         });
         Ok(jobs)
     }
@@ -202,11 +172,7 @@ impl MirrorSpool {
                 let result = if pending.job.target == "element" {
                     super::pe_batch::execute_on(db, transaction).await
                 } else {
-                    crate::surreal_retry::execute_surreal_checked_on(
-                        db,
-                        transaction,
-                        "mirror model transaction",
-                    )
+                    crate::surreal_retry::execute_surreal_checked_on(db, transaction, "mirror model transaction")
                     .await
                 };
                 result.with_context(|| format!("commit mirror job {}", pending.path.display()))?;
@@ -233,9 +199,7 @@ impl MirrorSpool {
         })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
+    pub fn root(&self) -> &Path { &self.root }
 }
 
 fn content_hash(
@@ -244,13 +208,7 @@ fn content_hash(
     target: &str,
     transactions: &[String],
 ) -> anyhow::Result<String> {
-    let canonical = bincode::serialize(&(
-        FORMAT_VERSION,
-        source_epoch,
-        source_sessions,
-        target,
-        transactions,
-    ))?;
+    let canonical = bincode::serialize(&(FORMAT_VERSION, source_epoch, source_sessions, target, transactions))?;
     Ok(hex::encode(Sha256::digest(canonical)))
 }
 
@@ -291,11 +249,7 @@ mod tests {
     use super::*;
 
     fn temp_root(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "gen-model-spool-{tag}-{}-{}",
-            std::process::id(),
-            now_ms()
-        ))
+        std::env::temp_dir().join(format!("gen-model-spool-{tag}-{}-{}", std::process::id(), now_ms()))
     }
 
     #[test]
@@ -334,11 +288,7 @@ mod tests {
     fn capacity_failure_does_not_leave_a_visible_job() {
         let root = temp_root("capacity");
         let spool = MirrorSpool::open(root.clone(), 1).unwrap();
-        assert!(
-            spool
-                .persist(1, vec![], "model", vec!["too large".into()])
-                .is_err()
-        );
+        assert!(spool.persist(1, vec![], "model", vec!["too large".into()]).is_err());
         assert_eq!(spool.health().unwrap().depth, 0);
         fs::remove_dir_all(root).unwrap();
     }
@@ -349,25 +299,15 @@ mod tests {
         let spool = MirrorSpool::open(root.clone(), 1024 * 1024).unwrap();
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("stats").use_db("spool").await.unwrap();
-        let sql = crate::data_interface::pe_batch::transaction(
-            7,
-            &["40_1".into()],
-            "UPSERT pe:40_1 SET dbnum=7, sesno=2",
-        )
+        let sql = crate::data_interface::pe_batch::transaction(7, &["40_1".into()], "UPSERT pe:40_1 SET dbnum=7, sesno=2")
         .unwrap();
-        spool
-            .persist(1, vec![(7, 2)], "element", vec![sql.clone()])
-            .unwrap();
-        crate::data_interface::pe_batch::execute_on(&db, &sql)
-            .await
-            .unwrap();
+        spool.persist(1, vec![(7, 2)], "element", vec![sql.clone()]).unwrap();
+        crate::data_interface::pe_batch::execute_on(&db, &sql).await.unwrap();
         assert_eq!(spool.replay(&db).await.unwrap(), 1);
         assert_eq!(spool.replay(&db).await.unwrap(), 0);
         // 重放收敛到同一行；Ref0 统计已退役（ADR-071 D6），统计表无行。
         let mut result = db
-            .query("SELECT count() AS n FROM pe WHERE dbnum = 7 GROUP ALL; RETURN dbnum_info_table:40.count;")
-            .await
-            .unwrap();
+            .query("SELECT count() AS n FROM pe WHERE dbnum = 7 GROUP ALL; RETURN dbnum_info_table:40.count;").await.unwrap();
         #[derive(serde::Deserialize)]
         struct Count {
             n: i64,
@@ -383,9 +323,7 @@ mod tests {
         let root = temp_root("dedupe");
         let spool = MirrorSpool::open(root.clone(), 1024 * 1024).unwrap();
         let tx = vec!["BEGIN TRANSACTION;\nRETURN NONE;\nCOMMIT TRANSACTION;\n".into()];
-        let first = spool
-            .persist(7, vec![(8000, 7)], "element", tx.clone())
-            .unwrap();
+        let first = spool.persist(7, vec![(8000, 7)], "element", tx.clone()).unwrap();
         let second = spool.persist(7, vec![(8000, 7)], "element", tx).unwrap();
         assert_eq!(first.path, second.path);
         assert_eq!(spool.health().unwrap().depth, 1);

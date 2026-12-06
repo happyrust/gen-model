@@ -1,5 +1,4 @@
 //! 异地协同中继数据面（Spec 046 / ADR-105）。
-//!
 //! 配置在 `relay.toml`，台账在同一目录的 `relay.sqlite`。不读后端配置里的 mqtt / location 键，
 //! 路径全部由调用方传入。
 
@@ -44,10 +43,7 @@ static LIFECYCLE_LOCK: Mutex<()> = Mutex::const_new(());
 static RUNTIME: Mutex<Option<RelayRuntime>> = Mutex::const_new(None);
 
 /// 串行化启停与配置/恢复，防止 `relay::resume` 与控制面 `activate` / `stop` / `delete_config` 竞态。
-/// 锁序约定：永远先拿 `LIFECYCLE_LOCK`，再拿 `RUNTIME`。
-pub async fn lock_lifecycle() -> tokio::sync::MutexGuard<'static, ()> {
-    LIFECYCLE_LOCK.lock().await
-}
+pub async fn lock_lifecycle() -> tokio::sync::MutexGuard<'static, ()> { LIFECYCLE_LOCK.lock().await }
 
 struct RelayRuntime {
     identity: MqttIdentity,
@@ -118,17 +114,11 @@ pub async fn runtime_view(clock: &dyn Clock) -> RuntimeView {
         watch_task_running: watch_running,
         subscriber_task_running: sub_running,
         publisher: Some(runtime.publisher_health.snapshot(
-            health::EffectiveStateInputs {
-                active: true,
-                task_running: watch_running,
-            },
+            health::EffectiveStateInputs { active: true, task_running: watch_running, },
             now,
         )),
         subscriber: Some(runtime.subscriber_health.snapshot(
-            health::EffectiveStateInputs {
-                active: true,
-                task_running: sub_running,
-            },
+            health::EffectiveStateInputs { active: true, task_running: sub_running, },
             now,
         )),
         watch: Some(runtime.watch_health.snapshot(watch_running)),
@@ -160,14 +150,9 @@ async fn shutdown_task(mut handle: JoinHandle<()>) {
 }
 
 /// 建索引、起轮询 / 订阅 / 收件箱。连接六个字段没变就沿用订阅。
-///
 /// 失败时调用方不要改 `state.json`。成功后调用方写 `intent = active`。
 pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
-    let StartRequest {
-        config,
-        paths,
-        project_roots,
-    } = request;
+    let StartRequest { config, paths, project_roots, } = request;
     if project_roots.is_empty() {
         anyhow::bail!("工程根不可用");
     }
@@ -211,10 +196,7 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
         match previous {
             Some(previous) => {
                 let _ = previous.worker_stop_tx.send(true);
-                tokio::join!(
-                    shutdown_task(previous.watch_handle),
-                    shutdown_task(previous.inbox_handle),
-                );
+                tokio::join!(shutdown_task(previous.watch_handle), shutdown_task(previous.inbox_handle));
                 let alive = !previous.subscribe_handle.is_finished();
                 if alive && previous.identity == identity {
                     previous.shared.replace(Arc::clone(&context));
@@ -303,10 +285,7 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
         reused_subscriber,
     });
     drop(guard);
-    Ok(StartOutcome {
-        activated_at,
-        reused_subscriber,
-    })
+    Ok(StartOutcome { activated_at, reused_subscriber, })
 }
 
 fn spawn_subscriber(
@@ -320,8 +299,7 @@ fn spawn_subscriber(
     ConnCellHandle,
     SubHandle,
 ) {
-    let subscriber_health =
-        ConnCellHandle::new_not_running_labeled("subscriber", &context.config.location);
+    let subscriber_health = ConnCellHandle::new_not_running_labeled("subscriber", &context.config.location);
     subscriber_health.reset_for_activation(activated_at);
     let conn_reporter = subscriber_health.reporter(Arc::clone(&clock));
     let sub_health = SubHandle::new();
@@ -347,19 +325,13 @@ pub async fn current_context() -> Option<Arc<RelayContext>> {
         .map(|runtime| runtime.shared.current())
 }
 
-pub async fn is_active() -> bool {
-    RUNTIME.lock().await.is_some()
-}
+pub async fn is_active() -> bool { RUNTIME.lock().await.is_some() }
 
 /// 停轮询、订阅、收件箱。没在跑也成功。不写 `state.json`（调用方写 `stopped`）。
 pub async fn stop() {
     let runtime = RUNTIME.lock().await.take();
     if let Some(runtime) = runtime {
-        log::info!(
-            "relay: 停止 group={} location={}",
-            runtime.config.group_id,
-            runtime.config.location
-        );
+        log::info!("relay: 停止 group={} location={}", runtime.config.group_id, runtime.config.location);
         let _ = runtime.worker_stop_tx.send(true);
         let _ = runtime.sub_stop_tx.send(true);
         tokio::join!(

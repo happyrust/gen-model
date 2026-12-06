@@ -1,25 +1,10 @@
 //! 模型生成的进程内投影存储。
-//!
 //! `e3d-model` 生成出来的几何过去直接拼成 SurrealDB 发布事务写进 `SUL_DB`。现在生成
 //! 只写这里：一张按投影域分区的进程内记录表。**落库是另一层适配器
-//! （[`crate::fast_model::model_db_adapter`]）的事**——本模块与 `e3d_model_service` 都不认识
-//! 数据库，也不渲染任何 SQL。
-//!
-//! 记录的形状是「原来那条发布事务写出去的东西」的结构化版本：一条 `ProjectedGeometry`
 //! 携带原来分散在 `inst_relate` / `tubi_relate` / `inst_info` / `aabb` / `trans` 五张表里的
-//! 同一份内容（几何身份、来源 PE、祖先链、世界盒与世界变换、mesh 身份、图元共享信息），
-//! 适配器照它拼库行即可，不必回头再算一遍。
-//!
-//! 三条与旧发布事务逐条对应的语义，这里照搬：
-//!
-//! - **投影域分区**（`ProjectionScope`）。原来靠 `snapshot_key` 字段与 `hist_` 前缀把历史
-//!   快照与当前投影隔在同一批表里；这里换成分区，记录 id 因此不再需要前缀。
-//! - **管身分支重置**。一个 BRAN 的隐式管身是整段重写的，原来发布前先
 //!   `DELETE pe:⟨branch⟩->tubi_relate`；这里是 `ProjectionCommit::tube_branch_resets`。
 //! - **根回执**（`RootReceipt`）。原来是 `gen_root` 行上的 `published_model_target` /
-//!   `published_manifest_hash` / `published_geometry_count`，用来在目标没变时跳过整根重算。
 //!   `gen_root` 的 revision CAS 没有跟过来：那把锁护的是多个进程抢同一个库行，进程内投影
-//!   没有那个竞争。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -36,8 +21,6 @@ use crate::fast_model::e3d_mesh_store::LineKind;
 use crate::fast_model::e3d_model_service::ModelTarget;
 
 /// 一条记录落在哪个投影域里。
-///
-/// 借用形，跟着调用点走；存储内部换成 [`ScopeKey`] 持有。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectionScope<'a> {
     /// 生产投影：Plant UI 当前看到的那一份。
@@ -145,10 +128,7 @@ impl ProjectedGeometry {
 }
 
 /// 一条独立投影的 3D 线框记录（2026-11-27 全链路线框计划 Phase 3 Task 3.1）。
-///
 /// 按构造与 [`ProjectedGeometry`] 完全隔离：绝不进入 `geometries` / `GLOBAL_AABB_TREE` /
-/// 房间归属 / 碰撞净距 / 体积统计。端点坐标落内容寻址 `<meshes_dir>/<line_id>.lines`，
-/// 同 `(root, kind)` 共享同一个 `.lines` 文件以避免万级轴网产生零碎文件。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectedLine {
     /// 投影域内唯一记录 id（`mark_<w0>_<w1>` 或 `cl_<geom_record_id>`）。
@@ -224,16 +204,13 @@ pub struct CarriedRoomEdge {
 }
 
 /// 当前进程里一根“模型行 + 房间边 + 数据库回执”已经完整提交的确认。
-///
 /// 它故意不落 durable 控制面：kv-mem 重启后模型、边和 ACK 一起消失。几何 [`RootReceipt`]
-/// 仍表示候选投影；只有 process-store 事务成功后才补这枚 ACK。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootPublicationAck {
     pub dbnum: u32,
     pub source_sesno: u32,
     pub geometry_count: usize,
     /// Durable content identity. `sesno` alone is insufficient when a
-    /// generator/catalogue change republishes a root at the same source session.
     pub manifest_hash: String,
     pub model_target: Option<ModelTarget>,
     pub room_membership: bool,
@@ -258,30 +235,13 @@ pub fn default_published_via() -> String {
 }
 
 /// 一笔提交**是不是这根的全集**（ADR-080 D2）。
-///
-/// 它**不改存储的删除行为**：`ScopeState::apply_removals` 一向只删 [`ProjectionCommit::removals`]
-/// 与 [`ProjectionCommit::tube_branch_resets`] 点名的那些，从来不拿「缺席」当删除。
-/// 它管的是**上游有没有资格用缺席推出删除**——今天 `generate_refs` 就是这么算 `removals` 的
-/// （`上一版有的 \ 这一版生成的`），那条推导只有在 `upserts` 确实是这根全集时才成立。
-/// 单元级发布只重建变了的那几件，同一条推导会把没重建的全删掉，而且两边都不报错。
-///
-/// 于是这一格的用处有三个：① 让一笔提交自己说得清它是哪一种，不靠调用点上下文去猜；
-/// ② 给「缺席推删除」那条推导一个能被机器钉住的前提（见 `e3d_model_service::whole_root_removals`）；
 /// ③ 告诉存储这笔提交的回执**该由谁盖章**（ADR-080 D5，见 [`CommitScope::Partial`]）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommitScope {
     /// `upserts` 是这根的全集：缺席 = 删除，上游可以做差。今天所有生产提交都是这一档。
-    /// 回执照调用方写的原样入库——`upserts` 就是整根，调用方在锁外算的章就是对的。
     #[default]
     WholeRoot,
     /// 只点名了这几件：**缺席什么也不证明**，要删什么必须显式写进 `removals`。
-    ///
-    /// 带回执时，回执的 `manifest_hash` / `geometry_count` **由存储在写锁里盖**（ADR-080 D5）：
-    /// `upserts` 只是这根的一角，整根的章只能在 delta 落进去之后、按此刻这根名下的全部记录算；
-    /// 锁外先读 `records_of_root` 再算再提交，读与提交之间还有别的写入者（另一批提交、淘汰、
-    /// 整库清空），算出来的章对的是一个已经不存在的版本。所以调用方在这两格填什么都只是占位，
-    /// 会被覆盖；`source_sesno` / `model_target` / `published_via` 照调用方的。要拿盖完的那份，
-    /// 用 [`ModelMemoryStore::commit`] / [`ModelMemoryStore::try_commit_current`] 的返回值。
     Partial,
 }
 
@@ -289,7 +249,6 @@ pub enum CommitScope {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectionCommit {
     /// 这根的路由成员 / NOZZ 的目录 P 点集，每件一条（[`crate::fast_model::ptset_rows`]）。只有整根重生成的
-    /// `WholeRoot` 提交带（`Some`）：存储按根**整批替换**，`Some(空表)` 也替换（成员全没了就是没有行）。
     /// `None` = 这笔没带（只重盖章的 `cached_root_commit`、局部提交、盘上没有这一格的旧产物），存储里已有的不动。
     /// 存储里只有本进程这一世真带过点集的根才有条目，落库对「没条目」的根不动库里的 `pe_ptset` 行。
     #[serde(default)]
@@ -305,8 +264,6 @@ pub struct ProjectionCommit {
     #[serde(with = "receipt_wire")]
     pub receipt: Option<(RefNo, RootReceipt)>,
     /// 这一笔是整根全集还是局部（ADR-080 D2）。默认 `WholeRoot` = 今天的语义；
-    /// 磁盘上那些没有这一格的旧产物（`model_artifact`）反序列化后也落在 `WholeRoot`，
-    /// 与它们被写下时的语义一致。
     #[serde(default)]
     pub scope: CommitScope,
     /// 面板子树内容签名（子树元素位置的定序摘要）：生成侧证实「DFS 读到的元素
@@ -434,14 +391,11 @@ struct ScopeState {
     stamped_room_generations: BTreeMap<u32, String>,
     model_digests: BTreeMap<u32, [u8; 32]>,
     /// 生成根 → 最近一次盖回执的序号（单调计数，不是时刻）。按根数限额逐出时的 LRU 键
-    /// （[`ModelMemoryStore::enforce_root_limit`]，d-149）：读不刷新它——被逐出的根读路直读
-    /// RocksDB，刷新读序只会让「常读的旧根」把「刚生成的新根」挤出去。
     commit_ticks: BTreeMap<i64, u64>,
     next_commit_tick: u64,
     /// 按根数限额累计逐出了多少根（`/health.model_cache.overlay_evicted_total`）。
     overlay_evictions: u64,
     /// 常驻记录的估算堆字节（[`approx_record_bytes`] 之和）：插入加、删除减，
-    /// [`ModelMemoryStore::overlay_footprint`] O(1) 读它——观测用，不落任何地方。
     record_bytes: usize,
 }
 
@@ -626,7 +580,6 @@ impl ScopeState {
     }
 
     /// 只把这条记录从驻留视图里摘掉，不记成模型删除。索引照常变，但
-    /// 房间发布不能把「库里本来就没有了」当成源模型的一次删除。
     fn evict(&mut self, record_id: &str) -> Option<ProjectedGeometry> {
         self.remove_internal(record_id, false)
     }
@@ -765,8 +718,6 @@ impl ScopeState {
     }
 
     /// 落 upserts、盖回执；返回**实际入库**的那份回执。`WholeRoot` 原样入库；`Partial` 的章在
-    /// upserts 落完之后由 [`Self::stamp_partial_receipt`] 就地重算——与落 delta 在同一把写锁里，
-    /// 中间插不进任何别的写入者（ADR-080 D5）。
     fn apply_upserts_and_receipt(
         &mut self,
         commit: ProjectionCommit,
@@ -811,10 +762,6 @@ impl ScopeState {
     }
 
     /// 整根从 overlay 里掉：回执、ACK、失效标记、提交序号，以及名下**不与别的常驻回执共有**的
-    /// 记录（嵌套根共有的记录归另一个回执继续持有）。这是缓存态的收回，不是生成出来的删除 delta
-    /// ——库里那一份不动，读路对这根从此直读 RocksDB。
-    ///
-    /// 共有判定按记录的祖先链查回执表（O(祖先数 × log 回执数)），**不是**按回执表查祖先链：后者对不共有的
     /// 记录（绝大多数）要把全部回执走完，默认 50,000 根时每条记录 5 万次比较、一批 512 根的逐出就是 10⁹ 量级，
     /// 全在写锁里（2026-09-22 审核 B）。两种写法是同一个谓词。
     fn drop_root(&mut self, root: RefNo) {
@@ -840,13 +787,8 @@ impl ScopeState {
     }
 
     /// 用户删掉这一根：记录与回执在同一把写锁里一起摘掉。
-    ///
-    /// 只摘记录、留下回执，`/model/records` 会报
     /// `memory overlay root … is incomplete: receipt expects N, store has 0`。
-    /// 记录已经是 0 的再次删除仍然要把残留回执摘掉，否则第二次删除回执是
     /// `deleted`、读侧却继续报 incomplete。不碰共享 `.mesh`。
-    /// 与 [`Self::drop_root`] 不同：这是生成出来的删除，记录走 `remove`（进房间变化账），
-    /// 并且这根名下的记录全部摘掉，不因嵌套回执而留下。
     fn retire_deleted_root(&mut self, root: RefNo) -> usize {
         let packed = packed_refno(root);
         self.point_sets.remove(&packed);
@@ -918,17 +860,13 @@ impl ScopeState {
 
     /// 房间开关开着、这枚 ACK 却没带房间代号（发布时没算房间，或开关关着时发布的）：
     /// `room_recompute::stale_acked_roots` 会点名它（没算房间的 `None` 也算 stale），下一个定向任务给它补边
-    /// ——逐出了它，`acked_roots` 从此不列它，定向任务再也点不到，边一直缺到下一次整库
     /// （d-149 补丁 D7，2026-09-22）。开关关着时房间边没人问，不算欠。
     fn ack_owes_room_edges(ack: &RootPublicationAck, room_membership_enabled: bool) -> bool {
         room_membership_enabled && !(ack.room_membership && ack.room_generation.is_some())
     }
 
     /// 按根数限额逐出（d-149）：候选 = 有回执、且 durable ACK 与回执逐字相符的根（库里已经有
-    /// 这一版，逐出不丢任何东西）；按最近一次盖回执的先后，最旧的先出，出到根数 ≤ `limit` 或候选
-    /// 用尽为止。没落盘的（ACK 缺 / 不符 / 介质不是 durable）永远不在候选里；ACK 是 F3 证据的
     /// （[`Self::ack_is_stray_room_evidence`]）与开关开着却还欠房间边的（[`Self::ack_owes_room_edges`]）
-    /// 也不在——库里有它的几何，却没有「它的边是另一代算的 / 还没算」这句话。
     fn evict_acked_roots_over(&mut self, limit: usize, room_membership_enabled: bool) -> usize {
         if limit == 0 || self.receipts.len() <= limit {
             return 0;
@@ -962,12 +900,7 @@ impl ScopeState {
     }
 
     /// ADR-080 D5：局部提交的回执按**此刻**这根名下的全部记录盖章。
-    ///
-    /// 只在写锁里、且 `removals` / `tube_branch_resets` / `upserts` 都已落地之后调用——这是
-    /// 「应用 delta + 重算 `manifest_hash` + 盖回执」三步成为一个原子操作的全部依据。记录集合与
     /// [`ModelMemoryStore::root_projection_complete`] 用同一把尺子（`record_ids_under`），所以盖出来的
-    /// `geometry_count` 正好是它随后要核的那个数；配方与重生成 / 刚体前移同一份
-    /// （`e3d_model_service::manifest_hash_of`），三条路对同一批记录算出同一个章。
     fn stamp_partial_receipt(&self, root: RefNo, receipt: &mut RootReceipt) {
         let record_ids = self.record_ids_under(root);
         let records = record_ids.iter().filter_map(|id| self.geometries.get(id));
@@ -994,9 +927,6 @@ impl ScopeState {
 }
 
 /// 一个常驻生成根的整根有效几何并集盒缓存（[`ModelMemoryStore::root_bounds`]，N3）。
-///
-/// 只统计 `mesh_id` 非空、非负几何、非 `invalid` 直管段的记录；若该根名下存在坐标非有限或反向的
-/// 有效记录，置 `has_invalid_bounds = true`，调用方不得凭 `bounds` 粗筛跳过它。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ProjectedRootBounds {
     pub bounds: Option<[[f32; 3]; 2]>,
@@ -1004,7 +934,6 @@ pub struct ProjectedRootBounds {
 }
 
 /// 删几棵子树要结算的投影（[`ModelMemoryStore::subtree_closure`]）。根都是常驻的（有回执或已作废），
-/// 按打包 refno 升序（与 [`ModelMemoryStore::roots`] 同序）。
 #[derive(Debug, Clone, Default)]
 pub struct SubtreeClosure {
     /// 祖先链经过任一子树根的记录，按 record_id 升序、去重（只删一棵时与 [`ModelMemoryStore::records_of_root`] 同一份）。
@@ -1048,7 +977,6 @@ impl OverlayEviction {
 }
 
 /// `Current` 作用域此刻的体量（[`ModelMemoryStore::overlay_footprint`]）：条数是精确的，
-/// 字节是**估算**——查时现算、不落任何地方，给 `/health` 对着 RSS 看的。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct OverlayFootprint {
     /// 几何记录条数（与 `current_counts().0` 同一个数）。
@@ -1076,7 +1004,6 @@ pub struct HistoricalScopeFootprint {
 }
 
 /// 一个作用域此刻的体量：记录那一半是插入 / 删除时随手记的账（`record_bytes`，O(1)），
-/// 回执与 ACK 走一遍（根的量级）。`Current` 与每一格 `Historical` 同一把尺。
 fn footprint_of(state: &ScopeState) -> OverlayFootprint {
     const NODE: usize = 32;
     let records = state.record_bytes;
@@ -1139,8 +1066,6 @@ fn approx_carried_room_bytes(room: Option<&CarriedRoomEdges>) -> usize {
 }
 
 /// 一条投影记录在 overlay 里大约占多少字节（d-149 观测用）：内联结构、它自己的字串与祖先链，
-/// 加上 `geometries` 键、`by_source`、每个祖先一份 `by_ancestor`、管身一份 `by_tube_branch` 里的
-/// `record_id` 副本与 B 树节点。按长度不按容量——是给人对 RSS 的估算，不是分配器审计。
 fn approx_record_bytes(record: &ProjectedGeometry) -> usize {
     // 一个 BTreeMap / BTreeSet 条目摊下来的节点开销（键值之外）。
     const NODE: usize = 32;
@@ -1181,10 +1106,7 @@ fn approx_model_target_bytes(target: Option<&ModelTarget>) -> usize {
 }
 
 /// 进程内的模型投影存储。生成侧只写它，读侧（历史快照查询、按需删除、落库适配器）
-/// 只读它。按数量不按字节收（字节只在 `/health` 上估算，[`Self::overlay_footprint`]）：
 /// `Current` 作用域按根数——`model_overlay_max_roots` **默认 50,000**（ADR-082 D5；写 0 才无界），
-/// 超了只逐出已 durable ACK 的根（[`Self::enforce_root_limit`]），未落盘的一条不丢；
-/// `Historical(*)` 作用域按格数——`model_historical_snapshots_max` 默认 16（`HistoricalModelStore` 守）。
 #[derive(Debug, Default)]
 pub struct ModelMemoryStore {
     scopes: RwLock<HashMap<ScopeKey, ScopeState>>,
@@ -1236,11 +1158,9 @@ impl ModelMemoryStore {
 
     /// 房间重建的清边那一笔把**整表** `dbnum_watermark.model_room_generation` 写成 `NONE`
     /// （`web_service::handlers::clear_room_rebuild_edges_on`）**成功之后**调（2026-10-15）。
-    ///
     /// 库上那一格整表清掉，这一层镜像若还留着旧代号，[`ScopeState::ack_is_stray_room_evidence`] 会把
     /// 那个旧代号的 ACK 当成「库上已经是这一代」放行逐出——而它正是「那几根的边是另一代算的」的唯一证据
     /// （`room_recompute::request_for_task` 的空段定向准入与 `query_service::room_calculation_status` 的
-    /// 一票否决都靠它，逐出了就会把另一代算的边当成这一代的）。整表清 = 镜像整表清；逐库清（`Cleared`）
     /// 走 [`Self::note_room_generation_stamped`] 传 `None`。不改任何 ACK、不动 `stray_generations_written`。
     pub fn clear_stamped_room_generations(&self) {
         let mut scopes = self.write();
@@ -1356,11 +1276,6 @@ impl ModelMemoryStore {
     }
 
     /// 一次提交一批改动。整批在同一把写锁下落地——一个 cohort 是一个原子边界，
-    /// 与旧发布事务的 `BEGIN … COMMIT` 同一条纪律。
-    ///
-    /// 返回这一批**实际入库**的回执，按提交顺序。`WholeRoot` 的就是调用方递进来的那份；
-    /// `Partial` 的 `manifest_hash` / `geometry_count` 是在这把锁里、delta 落完之后重算的
-    /// （ADR-080 D5），调用方手里那份是占位——要登记 durable 身份、要对 ACK，都得拿这里返回的。
     pub fn commit(
         &self,
         scope: ProjectionScope<'_>,
@@ -1372,7 +1287,6 @@ impl ModelMemoryStore {
         let mut scopes = self.write();
         let state = scopes.entry(scope.key()).or_default();
         // All roots describe one target snapshot. During reparenting the old
-        // root removes the same identity that the new root upserts. Retire the
         // prior snapshot first, independent of root completion/order.
         let mut touched = BTreeSet::new();
         for commit in &commits {
@@ -1391,8 +1305,6 @@ impl ModelMemoryStore {
 
     /// 把一批 current overlay 的改动整体装进去。提交时不做准入判断——根数上限由 write-behind
     /// 在发布 / durable ACK 之后**事后**收（[`Self::enforce_root_limit`]），装进来的这一批本来就
-    /// 还没落盘、不在候选里；这里只是 [`Self::commit`] 钉死在 `Current` 作用域上的形态。
-    /// 返回值同 [`Self::commit`]：实际入库的回执。
     pub fn try_commit_current(&self, commits: Vec<ProjectionCommit>) -> Vec<(RefNo, RootReceipt)> {
         if commits.iter().all(ProjectionCommit::is_empty) {
             return Vec::new();
@@ -1423,9 +1335,6 @@ impl ModelMemoryStore {
     }
 
     /// `Current` 作用域此刻的体量与**估算**字节（d-149 观测用，`/health.model_cache.overlay`）。
-    /// 查时现算、不缓存、不落库：记录那一半是插入 / 删除时随手记的账（`record_bytes`，O(1)），
-    /// 回执与 ACK 在读锁里走一遍（根的量级，十万级也只是几毫秒）。估算口径见 [`approx_record_bytes`]；
-    /// 盘上的网格不在里面。
     pub fn overlay_footprint(&self) -> OverlayFootprint {
         let scopes = self.read();
         scopes
@@ -1463,11 +1372,7 @@ impl ModelMemoryStore {
     /// Retire a confirmed-missing current root only if no publication occurred
     /// since the caller began its source point lookup. Never scan other roots
     /// or remove another database's projection. Historical scopes are untouched.
-    ///
-    /// 记录走 `remove` 不走 `evict`：源上真没了，这是删除、要进房间变化账——与按根数限额的 `drop_root`
     /// 不同。但这根的 ACK / 提交序号 / 失效标记要跟回执一起掉（2026-09-22 审核 D3）：此前只删记录与回执，
-    /// `publication_acks` / `commit_ticks` 留下孤儿——逐出候选按 `receipts` 迭代，永远收不到它们，
-    /// 随源上删根数累积（症状 `/health.model_cache.overlay.acks > roots`）。
     #[cfg(test)]
     pub(crate) fn evict_missing_root(&self, root: RefNo, expected_epoch: u64) -> bool {
         let dbnum = root.dbno();
@@ -1501,11 +1406,6 @@ impl ModelMemoryStore {
 
     /// Restore a complete published database image without executing generation.
     /// The replacement is atomic to all readers of the process projection.
-    ///
-    /// `expected_epoch` 是读库之前 [`Self::commit_epoch`] 的取值。读库要翻很多页、页与页
-    /// 之间全是 await，而「只写内存」的按需生成同时还在往同一个库提交（`model_read_route`
-    /// R2）。纪元变了就说明这份镜像已经旧了：**不换**，返回 `false` 让调用方重读——照换
-    /// 的话那些只在内存里的记录会被无声抹掉，库里也没有它们。
     #[must_use = "换不进去要重读镜像，不能当成已恢复"]
     #[cfg(test)]
     pub(crate) fn restore_dbnum(
@@ -1573,7 +1473,6 @@ impl ModelMemoryStore {
 
     /// Install one complete durable root without replacing any other resident root.
     /// The caller must have validated the receipt/count and must pass the dbnum epoch
-    /// observed before its database read. A concurrent generation commit wins and
     /// makes this load retry instead of allowing an older disk image to overwrite it.
     #[must_use = "a stale root load must be retried"]
     pub(crate) fn restore_root(
@@ -1622,8 +1521,6 @@ impl ModelMemoryStore {
     }
 
     /// Drop one resident cache entry because the durable point lookup says it no
-    /// longer exists. Shared nested-root records remain owned by their other
-    /// resident receipts. This is cache state, not a generated removal delta.
     pub(crate) fn drop_cached_root(&self, root: RefNo) {
         let mut scopes = self.write();
         let Some(state) = scopes.get_mut(&ScopeKey::Current) else {
@@ -1633,15 +1530,9 @@ impl ModelMemoryStore {
     }
 
     /// 按根数上限收 overlay（d-149）：`Current` 作用域里有回执的根多于 `limit` 时，按最近一次
-    /// 盖回执的先后逐出**已 durable ACK 且与回执逐字相符**的根（库里已有这一版，读路对它直读
-    /// RocksDB），最旧先出，出到 ≤ `limit` 或候选用尽。`limit == 0` = 不限，什么都不做。
-    /// 没落盘的根（ACK 缺 / 不符 / 介质非 durable）不在候选里——这道闸不丢任何还没写进库的东西，
-    /// 所以「全部待刷」时它收不下去，只把数字报出来。ACK 房间代号是本进程写过的 stray 代号、库上又还没
     /// 盖到这一代的根同样不在候选里（[`ScopeState::ack_is_stray_room_evidence`]，d-149 补丁）：库里有它的
     /// 几何，但「它的边是另一代算的」这句话只有这枚 ACK 说得出。`room_membership_enabled`（房间开关，
-    /// 由调用方从 options 读——store 自己对配置无知）为真时，ACK 没带房间代号的根也不逐
     /// （[`ScopeState::ack_owes_room_edges`]）：定向房间重算靠这枚 ACK 点名它补边。
-    ///
     /// 调用时机归调用方守：每次发布之后、每次 durable ACK 记下之后（`model_write_behind`），且只在
     /// `store_mode().is_durable()` 下——嵌入 kv-mem 时 overlay 就是唯一一份。
     pub fn enforce_root_limit(
@@ -1705,7 +1596,6 @@ impl ModelMemoryStore {
         state.receipts.retain(|_, receipt| {
             // A targetless receipt is legacy/ambiguous: after any whole-dbnum
             // wipe it cannot prove ownership or freshness, so fail closed and
-            // make that root regenerate as well.
             receipt
                 .model_target
                 .as_ref()
@@ -1806,7 +1696,6 @@ impl ModelMemoryStore {
 
     /// 在一把读锁下逐条过一遍这个投影域的记录，**不复制**。全 MDB 的按盒扫（反查 `room_reverse`：管身不进树，
     /// 每一库的管身记录都要对着面板的新旧盒过一遍）用它——`records()` 那种整域克隆在这里只为筛出几条。
-    /// 闭包里不许 await、不许回头拿这把锁。
     pub(crate) fn for_each_record(
         &self,
         scope: ProjectionScope<'_>,
@@ -1838,9 +1727,6 @@ impl ModelMemoryStore {
     }
 
     /// 这个投影域里盖过章的生成根。落库适配器按它逐根对账。
-    ///
-    /// 用回执而不是记录的祖先链：一根投影完（哪怕这一轮一条几何都没变）就有回执，而
-    /// 祖先链只在有记录时才说得出根，空根会整个消失。
     pub fn roots(&self, scope: ProjectionScope<'_>) -> Vec<RefNo> {
         let scopes = self.read();
         scopes
@@ -1887,17 +1773,7 @@ impl ModelMemoryStore {
 
     /// 一个祖先名下**最外层的、盖过章的生成根**（ADR-086 D1）：`/model/records` 拿一个不是生成根的节点（ZONE / SITE）来问时，
     /// 先把它展成投影里有回执的根，再按根取记录——记录的 `owner` 仍是各自的生成根，与库上 `inst_relate.in` 同口径。
-    ///
     /// 判据是记录的祖先链（「自身 → 顶层」；`by_ancestor` 就是旧 `anc CONTAINS` 的索引形态）：根名下任一条记录的链里，
-    /// 这个祖先排在根的**后面**。只看「链里有没有这个祖先」不够（GitHub #407）：问的其实是根**里面**的一个节点时，
-    /// 根名下落在这个节点以下的记录，链里同样有它——那是 [`Self::receipt_root_above`] 的情形，这里不该把整根列出来。
-    ///
-    /// 只列最外层的（GitHub #407）：嵌套的根靠祖先链共享记录，外层根的整根快照已经含着里层根的记录，两根都列出来
-    /// 每条记录就读两遍。链上根与祖先之间还有别的有回执的根，这一根就由那一根带出来，不单列；祖先自己有回执时
-    /// 只有它自己。
-    ///
-    /// 没有记录的空根（`NoRenderableGeometry` 的回执）判不出归属，但它本来也贡献不了记录，略过。
-    /// 结果按打包 refno 升序，与 [`Self::roots`] 同序。
     pub fn receipt_roots_under(&self, scope: ProjectionScope<'_>, ancestor: RefNo) -> Vec<RefNo> {
         let packed_ancestor = packed_refno(ancestor);
         let scopes = self.read();
@@ -1942,11 +1818,7 @@ impl ModelMemoryStore {
     }
 
     /// 一个**生成根以下**的节点（BRAN 里的一个 VALV）所属的、盖过章的生成根（ADR-086 D1 的另一半）：
-    /// `/model/records` 拿叶子来问时，先找到它头上的根，再从根的记录里按祖先链筛出它名下那几条。
-    ///
-    /// 判据仍是祖先链（自己 → owner → … 向上）：名下任一条记录的链里，排在这个节点**之后**的第一个有回执的
     /// 就是它头上的根。节点自己就是根、节点在根之上（ZONE）、或名下一条记录都没有 → `None`
-    /// （分别走精确根 / [`Self::receipt_roots_under`] / 「没生成过」那三条路）。
     pub fn receipt_root_above(&self, scope: ProjectionScope<'_>, node: RefNo) -> Option<RefNo> {
         let packed_node = packed_refno(node);
         let scopes = self.read();
@@ -1968,9 +1840,6 @@ impl ModelMemoryStore {
     }
 
     /// 删 `nodes` 这几棵子树要结算的投影：祖先链经过它们的记录，以及与这些记录有交集的常驻根。嵌套根靠
-    /// 祖先链共享记录，按链上的位置分两类：链由近到远，排在子树根之前（含子树根自己）的根整根落在子树里，
-    /// 之后的是头上的外层根。子树根自己常驻也算落在里面，哪怕名下一条记录都没有。
-    /// 一把读锁里按记录的祖先链反查，不逐根扫记录。
     pub(crate) fn subtree_closure(
         &self,
         scope: ProjectionScope<'_>,
@@ -2042,8 +1911,6 @@ impl ModelMemoryStore {
     }
 
     /// 删掉一根的进程内投影：记录与回执同一把写锁。记录已经没了也要摘回执。
-    ///
-    /// 返回摘掉的记录数。没有这个投影域时是 0。
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn retire_deleted_root(&self, scope: ProjectionScope<'_>, root: RefNo) -> usize {
         let mut scopes = self.write();
@@ -2054,8 +1921,6 @@ impl ModelMemoryStore {
     }
 
     /// 一次删除的结算（[`Self::subtree_closure`] 分好的两类根），同一把写锁：`removed` 整根退役——记录、回执、
-    /// 作废标记、点集、包围盒、提交序号一起摘，记录已经没了也要摘回执；`outer` 只作废回执（同
-    /// [`Self::invalidate_receipt`]），剩下的记录照旧可显示。返回退役时摘掉的记录数。
     pub(crate) fn retire_roots(
         &self,
         _authority: &RemovalAuthority,
@@ -2193,7 +2058,6 @@ impl ModelMemoryStore {
 
     /// 一批根各自的回执生成会话（没有回执为 `None`），与 `roots` 逐项对应。一把读锁、不复制回执：
     /// 节点模型状态（ADR-099）与 `/model/generate` 回执的逐根会话按根数调它，一个 SITE 下可以有几千根，
-    /// 而回执上还挂着模型目标和（落库确认之前的）房间边，逐根 [`Self::receipt`] 复制不起。
     pub fn receipt_sesnos(&self, scope: ProjectionScope<'_>, roots: &[RefNo]) -> Vec<Option<u32>> {
         let scopes = self.read();
         let Some(state) = scopes.get(&scope.key()) else {
@@ -2224,9 +2088,6 @@ impl ModelMemoryStore {
     }
 
     /// 只在对应 process-store 根事务已经成功提交后调用。
-    ///
-    /// 返回 `false` 表示写盘期间内存候选已经前移；这个旧 ACK 不得推进 durable
-    /// 水位，也不得使新候选获得可淘汰资格。
     #[must_use]
     pub fn record_publication_ack(
         &self,
@@ -2248,7 +2109,6 @@ impl ModelMemoryStore {
             // 随根携带的房间边（ADR-073 D1 B/T3）只在 flush 的 `room_stage` 里读一次；ACK 记下 = 那些边已经
             // 在库里，回执上这份从此没有读者——一根几百构件的边是几十 KB 字串，默认 50,000 根常驻时是
             // overlay 里最大的一块隐形常驻（不在 `approx_bytes` 的记录账里）。摘掉（内存控制计划 P7，
-            // 承 codex/adr084-cache-followups 的 D3）：再发布一版会带新的边来，`ack.matches` 不看这一格。
             receipt.room = None;
             state.publication_acks.insert(packed_refno(root), ack);
             true
@@ -2294,7 +2154,6 @@ impl ModelMemoryStore {
 
     /// Invalidate every publication marker in a projection scope without
     /// discarding the records that are still safe to display: the next `ensure`
-    /// must compare against and publish from the new epoch before it can call
     /// the projection current again.
     #[cfg(test)]
     pub(crate) fn invalidate_all_receipts(&self, scope: ProjectionScope<'_>) -> usize {
@@ -2347,10 +2206,7 @@ impl ModelMemoryStore {
     }
 
     /// 一个根的投影是否完整：记录数与回执相符，且每条记录的 mesh 文件都还在盘上。
-    ///
-    /// mesh 文件仍然写盘（内容寻址，不是库），所以这一条与旧
     /// `published_root_projection_complete` 检查的是同一件事：投影里点名的网格必须真的存在，
-    /// 否则这根要退回全量重算。
     pub fn root_projection_complete(
         &self,
         scope: ProjectionScope<'_>,
@@ -2377,7 +2233,6 @@ impl ModelMemoryStore {
     }
 
     /// 丢掉一整个投影域（历史快照过期即丢）。共享的 mesh 文件不动——它们是内容寻址的，
-    /// 由可达性 GC 收，不跟着某一个快照走。
     pub fn drop_scope(&self, scope: ProjectionScope<'_>) {
         self.write().remove(&scope.key());
     }
@@ -2387,7 +2242,6 @@ impl ModelMemoryStore {
         self.write().clear();
     }
 }
-
 
 #[cfg(test)]
 mod tests;

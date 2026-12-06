@@ -1,23 +1,14 @@
-#![allow(unused_imports)]
 use std::str::FromStr;
-use std::time::Duration;
 
 use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Context;
 use axum::Json;
-use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::initialization_phase::InitializationNotReady;
-use aios_database::data_interface::on_demand_model::{
-    ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
-};
-use aios_database::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
-use crate::{ApiError, AppState, ServiceIdentity};
+use aios_database::fast_model::{rule_check, spatial_query};
+use crate::{ApiError, AppState};
 use super::*;
 
 /// `GET /api/v1/rule-check/rules` 与 `run` 共用的 query 串：身份三格 + `rules=` 逗号分隔规则 id。
@@ -55,7 +46,6 @@ pub async fn rule_check_rules(
 
 /// GET /api/v1/rule-check/run — 全量跑规则：默认全部内置规则，`rules=id1,id2` 指定子集；
 /// `precise=1` 时净距类规则再按真实网格做精确外表面距复核（读库 + 读盘，耗时随候选数增长）。
-/// 空间树未就绪时结果为空（`tree_state`/`warnings` 说明），由调用方决定重试。
 pub async fn rule_check_run(
     State(state): State<AppState>,
     Query(request): Query<RuleCheckReq>,
@@ -207,7 +197,6 @@ pub async fn rule_check_bran_run(
 
 /// GET /api/v1/rule-check/bran/run-all[?rules=hyd-007,...] — 对全部有隐式管身的 BRAN 执行 BRAN 拓扑规则并
 /// 按规则汇总。适用范围同单根接口；同库的 BRAN 共用一份 DbSet，逐库顺序跑。单根建链失败计入
-/// `brans_failed`，不中断整批。
 pub async fn rule_check_bran_run_all(
     State(state): State<AppState>,
     Query(request): Query<RuleCheckReq>,
@@ -408,7 +397,6 @@ pub async fn rule_check_bran_run_all(
 
 /// GET /api/v1/rule-check/rooms — 房间语义自检（GitHub #177）：
 /// `refno` 缺省出全量房间块表；`refno=<a_b>` 追加该物项视图（持久化归属 +
-/// `:Firezone` 原文与安全序列 + 世界盒 + 几何候选房）。
 pub async fn rule_check_rooms(
     State(state): State<AppState>,
     Query(request): Query<RuleCheckReq>,

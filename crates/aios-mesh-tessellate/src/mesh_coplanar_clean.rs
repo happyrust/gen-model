@@ -1,17 +1,8 @@
 //! `.mesh` 写出前的共面/重合面对消、同向去重与离群碎楔清理（GitHub #369）。
-//!
 //! 根因：Manifold 布尔残片、相切曲面碎楔，以及多子件拼接（`element.parts` 未并集直接拼三角）
 //! 会在单份 `.mesh` 内留下共面反向贴面、共面同向重复面或离群微米碎屑壳，导致下游 3D 渲染
 //! 出现 z-fighting 频闪。
-//!
-//! 算法口径对齐 libgm `GM_Facets::doFacetCancellation` / `cancelFacets`（`0011-libgm-geometry-algorithms.md`
-//! §6.8.2）与 ISSUE-022：
 //! - 绝对共面/重合容差沿用 [`crate::libgm_discretise::RES_TOL_MM`]（`0.051 mm`）；
-//! - 反向面对消硬编码法线夹角门槛 **≥ 175°**（`dot <= cos(175°)`），低于 175° 不对消；
-//! - 采用精确二维凸多边形差集判断全包围（等效 `enclosureOfLine`），同时要求未外扩的二维交集
-//!   非零（或三顶点逐点落在容差内），避免误删平铺共面邻接的合法窄三角形，也避免对仅部分重叠
-//!   的反向面强行对消而在宿主大面上破洞；
-//! - 离群碎楔按绝对体积/面积及相对占比双重门槛剔除，绝不按包围盒比例焊顶点。
 
 use std::collections::HashMap;
 
@@ -112,10 +103,7 @@ pub fn clean_coplanar_mesh(mesh: &PlantMesh) -> (PlantMesh, CoplanarAuditReport)
 }
 
 /// 使用指定绝对容差（mm）清理 `PlantMesh`。
-pub fn clean_coplanar_mesh_with_tol(
-    mesh: &PlantMesh,
-    tol: f64,
-) -> (PlantMesh, CoplanarAuditReport) {
+pub fn clean_coplanar_mesh_with_tol(mesh: &PlantMesh, tol: f64) -> (PlantMesh, CoplanarAuditReport) {
     let (removed, report) = analyze_mesh(mesh, tol);
     if report.removed_total() == 0 {
         return (mesh.clone(), report);
@@ -125,7 +113,6 @@ pub fn clean_coplanar_mesh_with_tol(
 }
 
 /// 生产写出入口：开关开启时执行清理；若网格本就干净则原样零拷贝返回（逐位不变）；
-/// 若清理意外消空非空网格则记录告警并保守回退原网格，避免下游把可见构件判成空网格。
 pub fn clean_coplanar_mesh_if_enabled(mesh: PlantMesh) -> PlantMesh {
     if !coplanar_clean_enabled() || mesh.indices.len() < 3 || mesh.vertices.is_empty() {
         return mesh;
@@ -175,9 +162,7 @@ struct UnionFind {
 
 impl UnionFind {
     fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-        }
+        Self { parent: (0..n).collect(), }
     }
 
     fn find(&mut self, mut x: usize) -> usize {
@@ -239,16 +224,8 @@ fn analyze_mesh(mesh: &PlantMesh, tol: f64) -> (Vec<bool>, CoplanarAuditReport) 
             continue;
         }
         let normal = cross / len;
-        let min = [
-            p0.x.min(p1.x).min(p2.x),
-            p0.y.min(p1.y).min(p2.y),
-            p0.z.min(p1.z).min(p2.z),
-        ];
-        let max = [
-            p0.x.max(p1.x).max(p2.x),
-            p0.y.max(p1.y).max(p2.y),
-            p0.z.max(p1.z).max(p2.z),
-        ];
+        let min = [p0.x.min(p1.x).min(p2.x), p0.y.min(p1.y).min(p2.y), p0.z.min(p1.z).min(p2.z),];
+        let max = [p0.x.max(p1.x).max(p2.x), p0.y.max(p1.y).max(p2.y), p0.z.max(p1.z).max(p2.z),];
         for axis in 0..3 {
             global_min[axis] = global_min[axis].min(min[axis]);
             global_max[axis] = global_max[axis].max(max[axis]);
@@ -270,7 +247,6 @@ fn analyze_mesh(mesh: &PlantMesh, tol: f64) -> (Vec<bool>, CoplanarAuditReport) 
     }
 
     // 1. 离群微米级碎屑壳（disconnected micro-shells）剔除。
-    //    按精确 f32 坐标位模式连通，避免按包围盒比例焊点误伤真实相邻顶点。
     let mut uf = UnionFind::new(metas.len());
     let mut first_tri_at_pos = HashMap::<[u32; 3], usize>::with_capacity(metas.len() * 2);
     for (m_idx, meta) in metas.iter().enumerate() {
@@ -327,11 +303,7 @@ fn analyze_mesh(mesh: &PlantMesh, tol: f64) -> (Vec<bool>, CoplanarAuditReport) 
     }
 
     // 2. 沿最宽轴排序扫描（sweep-and-prune），找出 AABB 扩展 tol 后相交且共面的同向/反向候选对。
-    let extents = [
-        global_max[0] - global_min[0],
-        global_max[1] - global_min[1],
-        global_max[2] - global_min[2],
-    ];
+    let extents = [global_max[0] - global_min[0], global_max[1] - global_min[1], global_max[2] - global_min[2],];
     let sweep_axis = if extents[0] >= extents[1] && extents[0] >= extents[2] {
         0
     } else if extents[1] >= extents[2] {
@@ -419,7 +391,6 @@ fn analyze_mesh(mesh: &PlantMesh, tol: f64) -> (Vec<bool>, CoplanarAuditReport) 
 
     // 4. 共面反向全包围对消（libgm `doFacetCancellation` / `cancelFacets` 口径）。
     //    先对全部存活三角形同步评估「是否被对向共面集 100% 包围」，再统一标记移除，
-    //    保证双向全包围（含对角线翻转的接触面）两侧同时对消，单向贴面只消被遮挡小面而不破大面。
     let mut opp_covered = vec![false; active.len()];
     let mut opp_active_neighbors: Vec<Vec<usize>> = vec![Vec::new(); active.len()];
     for u in 0..active.len() {
@@ -495,9 +466,7 @@ fn plane_basis(n: DVec3) -> (DVec3, DVec3) {
     (u, v)
 }
 
-fn cross_2d(a: DVec2, b: DVec2) -> f64 {
-    a.x * b.y - a.y * b.x
-}
+fn cross_2d(a: DVec2, b: DVec2) -> f64 { a.x * b.y - a.y * b.x }
 
 fn project_tri_ccw(pts: [DVec3; 3], origin: DVec3, u: DVec3, v: DVec3) -> [DVec2; 3] {
     let mut tri = [
@@ -573,7 +542,6 @@ fn triangle_intersection_area_2d(a: [DVec2; 3], b: [DVec2; 3]) -> f64 {
 }
 
 /// 构造 CCW 三角形按绝对量 `tol` 外扩后的凸区域半平面集合：
-/// 3 条外移 `tol` 的边半平面 + 4 条外扩 `tol` 的 2D 包围盒半平面（防止锐角斜接无限伸长）。
 fn expanded_triangle_halfplanes(tri: [DVec2; 3], tol: f64) -> Vec<(DVec2, f64)> {
     let mut planes = Vec::with_capacity(7);
     for k in 0..3 {
@@ -599,10 +567,7 @@ fn expanded_triangle_halfplanes(tri: [DVec2; 3], tol: f64) -> Vec<(DVec2, f64)> 
 }
 
 /// 从一组互不相交的凸多边形中精确减去一个凸半平面交集 `H = ⋂ { n·q >= c }`。
-fn subtract_convex_region(
-    polys: Vec<Vec<DVec2>>,
-    halfplanes: &[(DVec2, f64)],
-) -> Option<Vec<Vec<DVec2>>> {
+fn subtract_convex_region(polys: Vec<Vec<DVec2>>, halfplanes: &[(DVec2, f64)]) -> Option<Vec<Vec<DVec2>>> {
     let mut out = Vec::with_capacity(polys.len() + 4);
     for poly in polys {
         let mut inside = poly;
@@ -626,14 +591,7 @@ fn subtract_convex_region(
 /// 判断 `a` 的三个顶点是否在 `tol` 内逐一匹配 `b` 的三个顶点（允许任意置换）。
 fn vertices_match_within_tol(a: [DVec2; 3], b: [DVec2; 3], tol: f64) -> bool {
     let tol2 = tol * tol;
-    const PERMS: [[usize; 3]; 6] = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
+    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],];
     PERMS.iter().any(|perm| {
         a[0].distance_squared(b[perm[0]]) <= tol2
             && a[1].distance_squared(b[perm[1]]) <= tol2
@@ -643,13 +601,7 @@ fn vertices_match_within_tol(a: [DVec2; 3], b: [DVec2; 3], tol: f64) -> bool {
 
 /// 判断三角形 `target` 是否被同平面上的覆盖集 `cover_indices` 100% 包围（容差 `tol`）：
 /// 1. 先核验未外扩二维交集总面积（或三顶点逐点在 `tol` 内匹配），防止仅共边邻接的窄三角形被外扩误吞；
-/// 2. 再用外扩 `tol` 的覆盖三角形依次做精确二维凸差集，要求未覆盖残余面积 ≤ `ENCLOSURE_AREA_EPS_RATIO * area(target)`。
-fn is_fully_covered_by_coplanar_set(
-    target: &TriMeta,
-    cover_indices: &[usize],
-    all: &[TriMeta],
-    tol: f64,
-) -> bool {
+fn is_fully_covered_by_coplanar_set(target: &TriMeta, cover_indices: &[usize], all: &[TriMeta], tol: f64) -> bool {
     let (ax_u, ax_v) = plane_basis(target.normal);
     let tri_t = project_tri_ccw(target.p, target.p[0], ax_u, ax_v);
     let target_area = polygon_area_2d(&tri_t);
@@ -742,27 +694,13 @@ fn rebuild_mesh(mesh: &PlantMesh, removed: &[bool]) -> PlantMesh {
         }
     }
 
-    PlantMesh {
-        indices,
-        vertices,
-        normals,
-        wire_vertices: mesh.wire_vertices.clone(),
-        aabb: Some(aabb),
-    }
+    PlantMesh { indices, vertices, normals, wire_vertices: mesh.wire_vertices.clone(), aabb: Some(aabb), }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::Vec3;
-
-    fn read_mesh_file(path: &std::path::Path) -> anyhow::Result<PlantMesh> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            PlantMesh::des_mesh_file(&path)
-        }))
-        .map_err(|_| anyhow::anyhow!("{} mesh 文件损坏", path.display()))?
-        .map_err(|e| anyhow::anyhow!("read mesh {}: {e}", path.display()))
-    }
 
     fn mesh_from_triangles(tris: &[[Vec3; 3]]) -> PlantMesh {
         let mut vertices = Vec::with_capacity(tris.len() * 3);
@@ -780,23 +718,15 @@ mod tests {
             indices.extend([base, base + 1, base + 2]);
         }
         let aabb = (!vertices.is_empty()).then_some(aabb);
-        PlantMesh {
-            indices,
-            vertices,
-            normals,
-            wire_vertices: Vec::new(),
-            aabb,
-        }
+        PlantMesh { indices, vertices, normals, wire_vertices: Vec::new(), aabb, }
     }
 
-    /// 验收 1：两个共面反向三角（同位置、法线相反）→ 对消后三角数为 0。
     #[test]
     fn coplanar_opposite_triangles_cancel_to_zero() {
         let a = Vec3::new(0.0, 0.0, 0.0);
         let b = Vec3::new(100.0, 0.0, 0.0);
         let c = Vec3::new(0.0, 100.0, 0.0);
         let mesh = mesh_from_triangles(&[[a, b, c], [a, c, b]]);
-
         let (cleaned, report) = clean_coplanar_mesh(&mesh);
         assert_eq!(report.input_triangles, 2);
         assert_eq!(report.output_triangles, 0);
@@ -806,14 +736,12 @@ mod tests {
         assert!(cleaned.vertices.is_empty());
     }
 
-    /// 验收 2：两个共面同向重复三角 → 去重后为 1。
     #[test]
     fn coplanar_same_normal_duplicates_deduplicate_to_one() {
         let a = Vec3::new(0.0, 0.0, 0.0);
         let b = Vec3::new(100.0, 0.0, 0.0);
         let c = Vec3::new(0.0, 100.0, 0.0);
         let mesh = mesh_from_triangles(&[[a, b, c], [a, b, c]]);
-
         let (cleaned, report) = clean_coplanar_mesh(&mesh);
         assert_eq!(report.input_triangles, 2);
         assert_eq!(report.output_triangles, 1);
@@ -821,53 +749,35 @@ mod tests {
         assert_eq!(cleaned.indices.len(), 3);
     }
 
-    /// 验收 3：法线夹角 174° 的近共面反向三角 → 不对消（门槛 175°）；176° 且距离在容差内 → 对消。
     #[test]
     fn opposite_angle_threshold_is_strictly_175_degrees() {
         let a = Vec3::new(0.0, 0.0, 0.0);
         let b = Vec3::new(0.4, 0.0, 0.0);
         let c = Vec3::new(0.0, 0.4, 0.0);
-
-        // 绕 X 轴旋转 6° → 两面夹角 174°（小于 175° 门槛），在 0.4 mm 宽上 z 偏移 ≈ 0.0418 mm < 0.051 mm。
         let tilt_174 = 6.0_f32.to_radians();
         let c_174 = Vec3::new(0.0, 0.4 * tilt_174.cos(), 0.4 * tilt_174.sin());
         let mesh_174 = mesh_from_triangles(&[[a, b, c], [a, c_174, b]]);
         let (cleaned_174, report_174) = clean_coplanar_mesh(&mesh_174);
-        assert_eq!(
-            cleaned_174.indices.len() / 3,
-            2,
-            "174° 低于 175° 门槛，不得对消: {report_174:?}"
-        );
-
-        // 绕 X 轴旋转 4° → 两面夹角 176°（满足 ≥ 175°），z 偏移 ≈ 0.0279 mm < 0.051 mm。
+        assert_eq!(cleaned_174.indices.len() / 3, 2, "174° 低于 175° 门槛，不得对消: {report_174:?}");
         let tilt_176 = 4.0_f32.to_radians();
         let c_176 = Vec3::new(0.0, 0.4 * tilt_176.cos(), 0.4 * tilt_176.sin());
         let mesh_176 = mesh_from_triangles(&[[a, b, c], [a, c_176, b]]);
         let (cleaned_176, report_176) = clean_coplanar_mesh(&mesh_176);
-        assert_eq!(
-            cleaned_176.indices.len() / 3,
-            0,
-            "176° 且在 0.051mm 内应双向对消: {report_176:?}"
-        );
+        assert_eq!(cleaned_176.indices.len() / 3, 0, "176° 且在 0.051mm 内应双向对消: {report_176:?}");
     }
 
-    /// 对角线翻转的拼接面：两块贴合正方体在 x=0 面上分别按两条相反对角线剖分，
-    /// 4 个接触面三角必须全部成对对消（24 → 20）。
     #[test]
     fn touching_quads_with_flipped_diagonals_cancel_cleanly() {
         let p0 = Vec3::new(0.0, 0.0, 0.0);
         let p1 = Vec3::new(0.0, 50.0, 0.0);
         let p2 = Vec3::new(0.0, 50.0, 50.0);
         let p3 = Vec3::new(0.0, 0.0, 50.0);
-        // +X 朝向按 p0-p2 剖分；-X 朝向按 p1-p3 剖分。
         let mesh = mesh_from_triangles(&[[p0, p1, p2], [p0, p2, p3], [p1, p0, p3], [p1, p3, p2]]);
         let (cleaned, report) = clean_coplanar_mesh(&mesh);
         assert_eq!(report.opposite_cancelled_triangles, 4);
         assert_eq!(cleaned.indices.len(), 0);
     }
 
-    /// 模拟真实 SJOI 端板与 0.005 mm 外贴面螺栓垫圈背贴面：
-    /// 仅剔除被完全遮挡的小面，大端板保持完整不破洞。
     #[test]
     fn small_occluded_opposite_face_removed_without_punching_host_plate() {
         // 大端板（z = 0，法线 +Z，100×100）
@@ -875,12 +785,10 @@ mod tests {
         let p1 = Vec3::new(100.0, 0.0, 0.0);
         let p2 = Vec3::new(100.0, 100.0, 0.0);
         let p3 = Vec3::new(0.0, 100.0, 0.0);
-        // 贴面小垫圈背面（z = -0.005，法线 -Z，20×20 落在板内）
         let q0 = Vec3::new(40.0, 40.0, -0.005);
         let q1 = Vec3::new(60.0, 40.0, -0.005);
         let q2 = Vec3::new(60.0, 60.0, -0.005);
         let q3 = Vec3::new(40.0, 60.0, -0.005);
-
         let mesh = mesh_from_triangles(&[[p0, p1, p2], [p0, p2, p3], [q0, q2, q1], [q0, q3, q2]]);
         let (cleaned, report) = clean_coplanar_mesh(&mesh);
         assert_eq!(report.opposite_occluded_removed, 2);
@@ -888,20 +796,10 @@ mod tests {
         assert_eq!(cleaned.indices.len() / 3, 2, "大端板两张三角必须完整保留");
     }
 
-    /// 模拟部分重叠的反向共面（如 SCTN 局部台阶 z∈[-5,-2.5] vs z∈[-17,-3]）：
-    /// 未满足全包围时保守保留不破洞，并在只读报告中计入 `partial_opposite_overlaps`。
     #[test]
     fn partially_overlapping_opposite_faces_are_preserved_and_counted() {
-        let a = [
-            Vec3::new(0.0, 0.0, -2.5),
-            Vec3::new(100.0, 0.0, -2.5),
-            Vec3::new(100.0, 0.0, -5.0),
-        ];
-        let b = [
-            Vec3::new(0.0, 0.0, -3.0),
-            Vec3::new(100.0, 0.0, -17.0),
-            Vec3::new(100.0, 0.0, -3.0),
-        ];
+        let a = [Vec3::new(0.0, 0.0, -2.5), Vec3::new(100.0, 0.0, -2.5), Vec3::new(100.0, 0.0, -5.0),];
+        let b = [Vec3::new(0.0, 0.0, -3.0), Vec3::new(100.0, 0.0, -17.0), Vec3::new(100.0, 0.0, -3.0),];
         let mesh = mesh_from_triangles(&[a, b]);
         let (cleaned, report) = clean_coplanar_mesh(&mesh);
         assert_eq!(cleaned.indices.len() / 3, 2);
@@ -909,27 +807,17 @@ mod tests {
         assert_eq!(report.partial_opposite_overlaps, 1);
     }
 
-    /// 防误杀：平面上共享边的合法窄三角形（高 0.02 mm < 0.051 mm）不得被相邻大三角误吞。
     #[test]
     fn adjacent_thin_coplanar_triangle_sharing_edge_is_not_falsely_deduplicated() {
-        let big = [
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(100.0, 0.0, 0.0),
-            Vec3::new(0.0, 100.0, 0.0),
-        ];
+        let big = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 0.0), Vec3::new(0.0, 100.0, 0.0),];
         // 与 big 共享底边 (0,0)-(100,0)，但在 y < 0 一侧（高 0.02 mm），同向 +Z。
-        let adjacent_thin = [
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(50.0, -0.02, 0.0),
-            Vec3::new(100.0, 0.0, 0.0),
-        ];
+        let adjacent_thin = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(50.0, -0.02, 0.0), Vec3::new(100.0, 0.0, 0.0),];
         let mesh = mesh_from_triangles(&[big, adjacent_thin]);
         let (cleaned, report) = clean_coplanar_mesh(&mesh);
         assert_eq!(report.duplicate_same_normal_removed, 0);
         assert_eq!(cleaned.indices.len() / 3, 2);
     }
 
-    /// 防误杀：厚度 0.2 mm（> 0.051 mm）的合法薄板不得被对消。
     #[test]
     fn thin_plate_above_tolerance_is_preserved() {
         let a = Vec3::new(0.0, 0.0, 0.0);
@@ -942,7 +830,6 @@ mod tests {
         assert_eq!(cleaned.indices.len() / 3, 2);
     }
 
-    /// 生产兜底：若整份网格恰好全由互消面对组成，`clean_coplanar_mesh_if_enabled` 保留原网格不产出空网格。
     #[test]
     fn production_hook_refuses_to_empty_a_non_empty_mesh() {
         let a = Vec3::new(0.0, 0.0, 0.0);
@@ -959,22 +846,16 @@ mod tests {
         use crate::manifold_csg::{dmat4_to_affine4x3, manifolds_to_plant_mesh};
         use e3d_model::csg::Manifold;
         use glam::DMat4;
-
-        // 两个 20×20×20 立方体在 x=10 处端面紧贴（反向共面完全重合）。
         let left = Manifold::cube(20.0, 20.0, 20.0, true);
         let right = Manifold::cube(20.0, 20.0, 20.0, true).transform(&dmat4_to_affine4x3(
             DMat4::from_translation(DVec3::new(20.0, 0.0, 0.0)),
         ));
         let raw = manifolds_to_plant_mesh(&[left, right]);
         assert_eq!(raw.indices.len() / 3, 24);
-
         let (cleaned, report) = clean_coplanar_mesh(&raw);
         assert_eq!(report.opposite_cancelled_triangles, 4);
         assert_eq!(cleaned.indices.len() / 3, 20);
-        assert_eq!(
-            crate::mesh_assert::mesh_volume(&cleaned).round(),
-            16_000.0
-        );
+        assert_eq!(crate::mesh_assert::mesh_volume(&cleaned).round(), 16_000.0);
     }
 
     #[cfg(feature = "manifold")]
@@ -983,8 +864,6 @@ mod tests {
         use crate::manifold_csg::{dmat4_to_affine4x3, manifolds_to_plant_mesh};
         use e3d_model::csg::Manifold;
         use glam::DMat4;
-
-        // 与 `independent_parts_are_concatenated_without_boolean_union` 完全同形。
         let left = Manifold::cube(20.0, 20.0, 20.0, true);
         let right = Manifold::cube(20.0, 20.0, 20.0, true).transform(&dmat4_to_affine4x3(
             DMat4::from_translation(DVec3::new(10.0, 0.0, 0.0)),
@@ -998,12 +877,9 @@ mod tests {
     #[cfg(feature = "manifold")]
     #[test]
     fn detached_micro_shells_are_removed_without_affecting_main_body() {
-        use crate::manifold_csg::{
-            dmat4_to_affine4x3, manifolds_to_plant_mesh, plant_mesh_to_manifold,
-        };
+        use crate::manifold_csg::{ dmat4_to_affine4x3, manifolds_to_plant_mesh, plant_mesh_to_manifold, };
         use e3d_model::csg::Manifold;
         use glam::DMat4;
-
         let body = Manifold::cube(100.0, 100.0, 100.0, true);
         let debris_a = Manifold::cube(0.02, 0.02, 0.02, true).transform(&dmat4_to_affine4x3(
             DMat4::from_translation(DVec3::new(60.0, 0.0, 0.0)),
@@ -1013,7 +889,6 @@ mod tests {
         ));
         let raw = manifolds_to_plant_mesh(&[body, debris_a, debris_b]);
         assert_eq!(raw.indices.len() / 3, 36);
-
         let (cleaned, report) = clean_coplanar_mesh(&raw);
         assert_eq!(report.micro_shells_removed, 2);
         assert_eq!(report.micro_shell_triangles_removed, 24);
@@ -1023,8 +898,6 @@ mod tests {
         assert!((roundtrip.volume() - 1_000_000.0).abs() < 1e-3);
     }
 
-    /// 验收 4 & 回归钉：相切球面穹顶（与 `rm13_dome_pane_minus_nrev_is_a_hemisphere` 同源）
-    /// 经共面与碎楔清理后亏格仍为 0、体积偏差不超 0.1%。
     #[cfg(feature = "manifold")]
     #[test]
     fn rm13_dome_tangent_sliver_cleanup_preserves_genus_and_volume() {
@@ -1034,23 +907,19 @@ mod tests {
         };
         use e3d_model::csg::Manifold;
         use glam::DMat4;
-
         let radius = 23400.0_f64;
-        // 与 RM13 穹顶同源：球体减下半盒并贴壁圆柱差集（赤道相切）。
         let sphere = Manifold::sphere(radius, 96);
         let lower_half = Manifold::cube(radius * 3.0, radius * 3.0, radius * 2.0, true).transform(
             &dmat4_to_affine4x3(DMat4::from_translation(DVec3::new(0.0, 0.0, -radius))),
         );
         let hemisphere = subtract_negatives(sphere, &[lower_half]);
-        // 额外拼入模拟共壁相切残片（离群微米碎楔）测试清理。
         let sliver = Manifold::cube(0.02, 0.02, 0.005, true).transform(&dmat4_to_affine4x3(
             DMat4::from_translation(DVec3::new(radius + 1.0, 0.0, 0.0)),
         ));
         let raw = manifolds_to_plant_mesh(&[hemisphere.clone(), sliver]);
         let (cleaned, report) = clean_coplanar_mesh(&raw);
         assert_eq!(report.micro_shells_removed, 1);
-        let roundtrip =
-            plant_mesh_to_manifold(&cleaned, DMat4::IDENTITY).expect("dome stays manifold");
+        let roundtrip = plant_mesh_to_manifold(&cleaned, DMat4::IDENTITY).expect("dome stays manifold");
         assert_eq!(roundtrip.genus(), 0);
         let expected_vol = hemisphere.volume();
         assert!(
@@ -1059,8 +928,6 @@ mod tests {
             roundtrip.volume(),
             expected_vol
         );
-
-        // ISSUE-022 回归钉：出口面差 0.01 mm 的穿透洞经清理后仍保持亏格 1。
         let block = Manifold::cube(200.0, 100.0, 200.0, true);
         let neg = Manifold::cube(80.0, 109.99, 80.0, true).transform(&dmat4_to_affine4x3(
             DMat4::from_translation(DVec3::new(0.0, -5.005, 0.0)),
@@ -1068,170 +935,8 @@ mod tests {
         let cut = subtract_negatives(block, &[neg]);
         let cut_mesh = manifold_to_plant_mesh(&cut);
         let (cleaned_cut, _) = clean_coplanar_mesh(&cut_mesh);
-        let cut_roundtrip =
-            plant_mesh_to_manifold(&cleaned_cut, DMat4::IDENTITY).expect("cut stays manifold");
+        let cut_roundtrip = plant_mesh_to_manifold(&cleaned_cut, DMat4::IDENTITY).expect("cut stays manifold");
         assert_eq!(cut_roundtrip.genus(), 1);
     }
 
-    /// 现场真实 `.mesh` 资产只读抽检与不变量核对（手工运行：
-    /// `AIOS_AUDIT_MESH_DIR=... [AIOS_AUDIT_MESH_PREFIX=e3d_baked_v2_] cargo test --lib live_audit_assets_meshes_coplanar -- --ignored --nocapture`）。
-    #[test]
-    #[ignore]
-    fn live_audit_assets_meshes_coplanar() {
-        let dir_buf = std::env::var_os("AIOS_AUDIT_MESH_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("assets/meshes"));
-        let prefix = std::env::var("AIOS_AUDIT_MESH_PREFIX").unwrap_or_default();
-        let limit: usize = std::env::var("AIOS_AUDIT_MESH_LIMIT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(3000);
-        let dir = dir_buf.as_path();
-        if !dir.is_dir() {
-            return;
-        }
-        if let Ok(fname) = std::env::var("AIOS_AUDIT_INSPECT_FILE") {
-            let path = dir.join(&fname);
-            let mesh =
-                read_mesh_file(&path).expect("read inspect");
-            let (cleaned, report) = clean_coplanar_mesh(&mesh);
-            let v_before = crate::mesh_assert::mesh_volume(&mesh);
-            let v_after = crate::mesh_assert::mesh_volume(&cleaned);
-            println!(
-                "[inspect {fname}] tris={}->{} vol={v_before:.4}->{v_after:.4} aabb_before={:?} aabb_after={:?} report={report:?}",
-                mesh.indices.len() / 3,
-                cleaned.indices.len() / 3,
-                mesh.aabb,
-                cleaned.aabb
-            );
-            for (i, tri) in mesh.indices.chunks_exact(3).take(12).enumerate() {
-                println!(
-                    "  tri[{i}]: {:?} {:?} {:?}",
-                    mesh.vertices[tri[0] as usize],
-                    mesh.vertices[tri[1] as usize],
-                    mesh.vertices[tri[2] as usize],
-                );
-            }
-            return;
-        }
-
-        let mut scanned = 0usize;
-        let mut affected = 0usize;
-        let mut cleaned_files = 0usize;
-        let mut total_in_tris = 0usize;
-        let mut total_out_tris = 0usize;
-        let mut total_opp = 0usize;
-        let mut total_mutual_pairs = 0usize;
-        let mut total_occluded = 0usize;
-        let mut total_dup = 0usize;
-        let mut total_micro_shells = 0usize;
-        let mut total_micro_tris = 0usize;
-        let mut total_partial = 0usize;
-        let mut aabb_drift_over_tol = 0usize;
-        let mut vol_drift_over_1pct = 0usize;
-        let mut emptied = 0usize;
-        let mut samples = Vec::<String>::new();
-        let mut anomalies = Vec::<String>::new();
-        for entry in std::fs::read_dir(dir)
-            .expect("read assets/meshes")
-            .flatten()
-        {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("mesh") {
-                continue;
-            }
-            let fname = path.file_name().unwrap_or_default().to_string_lossy();
-            if !prefix.is_empty() && !fname.starts_with(&prefix) {
-                continue;
-            }
-            if scanned >= limit {
-                break;
-            }
-            let Ok(mesh) = read_mesh_file(&path) else {
-                continue;
-            };
-            scanned += 1;
-            let (cleaned, report) = clean_coplanar_mesh(&mesh);
-            total_in_tris += report.input_triangles;
-            total_out_tris += report.output_triangles;
-            if report.has_findings() {
-                affected += 1;
-                total_opp += report.opposite_cancelled_triangles;
-                total_mutual_pairs += report.opposite_mutual_pairs;
-                total_occluded += report.opposite_occluded_removed;
-                total_dup += report.duplicate_same_normal_removed;
-                total_micro_shells += report.micro_shells_removed;
-                total_micro_tris += report.micro_shell_triangles_removed;
-                total_partial += report.partial_opposite_overlaps;
-                if report.removed_total() > 0 {
-                    cleaned_files += 1;
-                    let v_before = crate::mesh_assert::mesh_volume(&mesh).abs();
-                    let v_after = crate::mesh_assert::mesh_volume(&cleaned).abs();
-                    let aabb_diff = match (mesh.aabb, cleaned.aabb) {
-                        (Some(a), Some(b)) => (a.mins.x - b.mins.x)
-                            .abs()
-                            .max((a.mins.y - b.mins.y).abs())
-                            .max((a.mins.z - b.mins.z).abs())
-                            .max((a.maxs.x - b.maxs.x).abs())
-                            .max((a.maxs.y - b.maxs.y).abs())
-                            .max((a.maxs.z - b.maxs.z).abs()),
-                        (Some(_), None) => f32::INFINITY,
-                        _ => 0.0,
-                    };
-                    let vol_rel = if v_before > 1.0 {
-                        (v_after - v_before).abs() / v_before
-                    } else {
-                        0.0
-                    };
-                    if report.output_triangles == 0 {
-                        emptied += 1;
-                    }
-                    if aabb_diff > 0.1 {
-                        aabb_drift_over_tol += 1;
-                    }
-                    if vol_rel > 0.01 {
-                        vol_drift_over_1pct += 1;
-                    }
-                    if (aabb_diff > 0.1 || vol_rel > 0.01 || report.output_triangles == 0)
-                        && anomalies.len() < 15
-                    {
-                        anomalies.push(format!(
-                            "{fname}: {}->{} tris aabb_diff={aabb_diff:.4} vol={v_before:.2}->{v_after:.2} ({:.2}%) opp={} dup={} micro={}",
-                            report.input_triangles,
-                            report.output_triangles,
-                            vol_rel * 100.0,
-                            report.opposite_cancelled_triangles,
-                            report.duplicate_same_normal_removed,
-                            report.micro_shell_triangles_removed,
-                        ));
-                    }
-                    if samples.len() < 12 {
-                        samples.push(format!(
-                            "{fname}: {}->{} tris aabb_diff={aabb_diff:.4} vol_rel={:.4}% (opp={} mutual_pairs={} occ={} dup={} micro={} partial={})",
-                            report.input_triangles,
-                            report.output_triangles,
-                            vol_rel * 100.0,
-                            report.opposite_cancelled_triangles,
-                            report.opposite_mutual_pairs,
-                            report.opposite_occluded_removed,
-                            report.duplicate_same_normal_removed,
-                            report.micro_shell_triangles_removed,
-                            report.partial_opposite_overlaps,
-                        ));
-                    }
-                }
-            }
-        }
-        println!(
-            "[audit {} prefix='{}'] scanned={scanned} affected={affected} cleaned_files={cleaned_files} tris={total_in_tris}->{total_out_tris} opp_tris={total_opp} (mutual_pairs={total_mutual_pairs} occ={total_occluded}) dup_tris={total_dup} micro_shells={total_micro_shells}({total_micro_tris} tris) partial_pairs={total_partial} | anomalies: emptied={emptied} aabb_gt_0.1mm={aabb_drift_over_tol} vol_gt_1pct={vol_drift_over_1pct}",
-            dir.display(),
-            prefix,
-        );
-        for s in samples {
-            println!("  sample: {s}");
-        }
-        for a in anomalies {
-            println!("  ANOMALY: {a}");
-        }
-    }
 }

@@ -1,48 +1,20 @@
 //! 真库普查：**跨生成根的引用边**有多少——联动对齐计划 C1 的闸，顺带做 C5 的 TOPF 对拍。
-//!
 //! 为什么要它：`docs/plans/2026-09-06-core3d-cascade-parity-dev-plan.md` §3 C1。Core3D 的
 //! `change/EVALAT` 里有两类**引用类**联动（`docs/evidence/2026-09-06-ida-core3d-change-evalat-cascade.md`）：
 //! 结构连接 `ADSTCH`（`CREF` ↔ `JOIS`/`JOIE`、`CFRA` ↔ `PFRE` 双向核对，从变更元素**正向读**）与孔洞
 //! （PANE / 设备子件变了 → 引用它的 `HOLC` 构件，**反向**）。direct 文件窗口路径一条都没有——
-//! 但「代码上没有」是不是缺口，要看真库里这些边**跨不跨生成根**：对端与变更元素同在一个根之下，
-//! 整根重生成本来就覆盖；跨了根才是漏。09-04 清单 #3 / #5 都栽在「先立项、后发现语料里压不出窗口」上，
-//! 这次反过来：先数，为零就不写代码。
-//!
 //! 只读，不连 Surreal，不写任何东西。每个 DESI 库：
-//! 1. `ScanTier::Full` 全扫一遍，拿 noun / owner / **全部**引用属性：显式尾块里的 `RefNo` / `RefNoArray`，
 //!    加上按 `desvir.dat` noun 模板解出的隐式区引用（`HREF` / `TREF` / `JOIS` / `JOIE` / `CREF` 这些
-//!    定长槽位属性都在隐式区，只看显式尾块会把它们全漏掉；见 `extract_parsed_element_with_descriptors`）；
 //! 2. 用**生产同一段遍历** [`enumerate_generation_roots_in_subtree`] 枚举根集（direct 口径），
-//!    再给每个元素算「根链」（owner 链上所有是根的祖先，含自身）与「最近的根」；
-//! 3. 对每条引用边 `(src, attr, dst)` 判同库 / 跨库 / 悬空，再判两个方向各两档。正向 `fwd` 问的是
-//!    **src 变了，dst 的几何会不会跟着重算**：`nearest` 档 = dst 最近的根 ∈ src 的根链（嵌套根各管各的
-//!    几何时的口径）；`any` 档 = 两条根链有交集（外层根整棵子树重生成时的口径）。反向 `rev` 是 dst 变了
-//!    src 会不会重算，同样两档。结构连接边再核对回指（`X.JOIS == el` 等，与 `ADSTCH` 同形）；
-//! 4. 会话链逐步 `diff_steps`，数**跨根边上只改了一端**的窗口——那才是 C2 / C3 的验收窗口；
-//! 5. 顺带（C5）：按 core `nounlib/LISTOP` 口径判 TOPF 顶层件，数「core 单独重画、我们一个根都不归」
 //!    的实例；以及所有 core 判 primitive 却没有任何根祖先的元素（BOX 直挂 ZONE 那一类）。
-//! 6. ★0907 C8：电缆端点边——`STAREF` / `ENDREF` 指向 `EQUI` / `ELCONN`（core 规则 F `ELCXRF`）或指向
-//!    `CWBRAN` 之下的路由节点 `HATTA` / `TATTA` / `RNODE` / `RATTA`（规则 E `CLIST`；那一端算到 `CWBRAN` 头上）。
-//!    core 对这两条走的是反向查（`DB_RefTableIterator`，证据 §8.6），所以窗口统计问的是**「只改了被引用端、电缆的根没被碰」**：
-//!    `cable_dst_only` = 被引用元素（或规则 E 的 `CWBRAN`）自己的记录变了；`cable_dst_root_only` = 只是它最近的根下面有东西变了
 //!    （GETWORK 是先 `FNDTOP` 再 `EVALAT(top)`，所以 `EQUI` 下面一个 BOX 动了 core 也会重画接在 `EQUI` 上的电缆）。
-//!    两档都要求电缆那一端最近的根**没有**任何变更——有的话整根重生成本来就覆盖。边是从链尾会话扫出来的，
-//!    电缆那端在这一步的 `to` 会话里还没 `Inserted` 的（电缆后建）边当时不存在，不算窗口，单独记 `cable_dst_only_unborn`。
 //! 7. ★0930（GitHub #43）Hole Management 两列：`HOLC`（孔洞构件位，未导出，仍按第 3 条的 12 个负实体 noun 代理，即 `holes`）
-//!    与 `PFIT`（Hole Management 的穿孔件 = 面板上的目录件，引用被穿件）。`PFIT` 发出的每条引用都单独记一张账（`pfit`），
 //!    口径与孔洞边相同：被引用端（被穿件，如管道）变了、穿孔件的根没被碰才算缺口（`rev_uncovered_nearest`），跨 DESI 库另记；
-//!    窗口统计同样分「被穿件单独改 / 穿孔件单独改 / 两端都改」。这两列今天为 0 就登记不排期（联动清单 #15b），一旦非零即立项。
-//!
-//! 用法：
-//! ```text
-//! cargo run --release --bin cross_root_reference_census -- \
 //!     --dir "D:/AVEVA/Projects/E3D3.1/AvevaMarineSample/ams000" \
 //!     --dir "D:/AVEVA/Projects/E3D3.1/AvevaPlantSample/aps000" \
 //!     --json docs/evidence/2026-09-07-cross-root-reference-census.json
-//! ```
 //! `--template-dir` 指 `attlib.dat` 与 `desvir.dat` 所在目录（缺省读 `AIOS_E3D_TEMPLATE_DIR`，
 //! 再退到 direct 模式的本机默认值）；`--no-windows` 跳过会话逐步 diff；`--max-steps N` 每库最多看 N 步；
-//! `--max-files N` 调试用。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -93,7 +65,6 @@ type NounOwnerCounts = BTreeMap<String, (u64, BTreeMap<String, u64>)>;
 type WindowHit = (u32, u32, CrossEdge, &'static str);
 
 /// 正向属性 → `ADSTCH` 要求对端回指的属性（证据 §3 三组；`PFRE` → `CFRA` 是第 1 组反着看，
-/// core 不从这一端发起，这里一并核对只为看数据形状）。
 fn back_pointers(attr: &str) -> &'static [&'static str] {
     match attr {
         "CFRA" => &["PFRE"],
@@ -130,8 +101,7 @@ fn parse_args() -> Args {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--dir" => args
-                .dirs
-                .push(PathBuf::from(it.next().expect("--dir 要一个目录"))),
+                .dirs.push(PathBuf::from(it.next().expect("--dir 要一个目录"))),
             "--template-dir" => {
                 args.template_dir = PathBuf::from(it.next().expect("--template-dir 要一个目录"))
             }
@@ -164,9 +134,7 @@ fn parse_args() -> Args {
     args
 }
 
-// ---------------------------------------------------------------------------
 // 账目
-// ---------------------------------------------------------------------------
 
 /// 一类边（`src noun` × 属性 × `dst noun`）的账。
 #[derive(Debug, Default, Clone, serde::Serialize)]
@@ -294,7 +262,6 @@ struct WindowStats {
     pfit_src_only: u64,
     pfit_both: u64,
     /// ★0907 C8 跨根电缆端点边（反向 nearest 不覆盖）：被引用端（`EQUI` / `ELCONN`，或规则 E 的 `CWBRAN` /
-    /// 路由节点）**自己的记录**改了而电缆那端最近的根没被碰 → C8 该拉进来的窗口；
     cable_dst_only: u64,
     /// 被引用端自己没改、但它最近的根下面有东西改了，电缆根没被碰（GETWORK `FNDTOP` 口径下 core 也会重画电缆）。
     cable_dst_root_only: u64,
@@ -303,7 +270,6 @@ struct WindowStats {
     /// 被引用端改了、电缆根也被碰 —— 闭包本来就有。
     cable_both: u64,
     /// 被引用端改了、电缆根没被碰，**但电缆那端（`CABLE` / `EXTGEO`）在这一步的 `to` 会话里还没建**
-    /// （后面某一步才 `Inserted`）—— 边当时不存在，不是窗口；单独记一笔，免得把「电缆还没画」误当缺口。
     cable_dst_only_unborn: u64,
     /// 会话链读不出来 / diff 失败的库。
     failed: u64,
@@ -358,7 +324,6 @@ struct DbReport {
     /// ★0930 Hole Management 穿孔件（`PFIT`）发出的边，按 `SRC.ATTR->DST` 键。
     pfit: BTreeMap<String, Tally>,
     /// ★0907 C8 电缆端点边（`STAREF` / `ENDREF` → `EQUI` / `ELCONN`，或 → `CWBRAN` 之下的路由节点），
-    /// 按 `SRC.ATTR->DST` 键；键尾带 `[F]` / `[E]` 标规则。
     cable_endpoint: BTreeMap<String, Tally>,
     /// 全部 DESI 内引用边（同库或跨 DESI 库），按 `SRC.ATTR->DST` 键。只进合计，不逐库落 JSON
     /// （486 库 × 几百个键太占地方；要逐库看就去掉这行 `skip`）。
@@ -370,9 +335,7 @@ struct DbReport {
     windows: WindowStats,
 }
 
-// ---------------------------------------------------------------------------
 // 库内数据
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 struct Element {
@@ -400,24 +363,16 @@ struct Scanned {
     implicit_edges: usize,
 }
 
-fn is_null(refno: RefNo) -> bool {
-    refno.word0 == 0 && refno.word1 == 0
-}
+fn is_null(refno: RefNo) -> bool { refno.word0 == 0 && refno.word1 == 0 }
 
-fn to_enum(refno: RefNo) -> RefnoEnum {
-    RefnoEnum::from(RefU64::from_two_nums(refno.word0, refno.word1))
-}
+fn to_enum(refno: RefNo) -> RefnoEnum { RefnoEnum::from(RefU64::from_two_nums(refno.word0, refno.word1)) }
 
 fn from_enum(refno: RefnoEnum) -> RefNo {
     let raw = refno.refno().0;
     RefNo::new((raw >> 32) as u32, raw as u32)
 }
 
-fn scan_full(
-    path: &Path,
-    attlib: &AttlibData,
-    provider: &mut TemplateProvider,
-) -> anyhow::Result<Scanned> {
+fn scan_full(path: &Path, attlib: &AttlibData, provider: &mut TemplateProvider) -> anyhow::Result<Scanned> {
     let mut engine = ReadOnlyEngine::open(path)?;
     let dbnum = engine.descriptor().db_mark;
     let sesno = engine.session().sesno;
@@ -434,10 +389,7 @@ fn scan_full(
         };
         elements.insert(
             scanned.refno,
-            Element {
-                noun: scanned.noun_hash,
-                owner: scanned.owner,
-            },
+            Element { noun: scanned.noun_hash, owner: scanned.owner, },
         );
         let Some(parsed) = scanned.parsed else {
             unreadable += 1;
@@ -449,29 +401,18 @@ fn scan_full(
             match &attr.value {
                 ExplicitValue::RefNo(dst) if !is_null(*dst) => {
                     seen_attrs.insert(attr.hash);
-                    edges.push(Edge {
-                        src: scanned.refno,
-                        attr: attr.hash,
-                        is_uda: attr.is_uda,
-                        dst: *dst,
-                    });
+                    edges.push(Edge { src: scanned.refno, attr: attr.hash, is_uda: attr.is_uda, dst: *dst, });
                 }
                 ExplicitValue::RefNoArray(dsts) => {
                     seen_attrs.insert(attr.hash);
                     for dst in dsts.iter().filter(|dst| !is_null(**dst)) {
-                        edges.push(Edge {
-                            src: scanned.refno,
-                            attr: attr.hash,
-                            is_uda: attr.is_uda,
-                            dst: *dst,
-                        });
+                        edges.push(Edge { src: scanned.refno, attr: attr.hash, is_uda: attr.is_uda, dst: *dst, });
                     }
                 }
                 _ => {}
             }
         }
         // 隐式区：按 noun 模板解定长槽位。只收**落盘的**值（`Decoded`），模板 / 字典缺省、
-        // 运行时派生的伪属性都不是引用边。
         let template = match provider.template_for(parsed.noun_hash) {
             Ok(Some(template)) => template,
             _ => {
@@ -494,37 +435,19 @@ fn scan_full(
             match attr.value {
                 Some(DescriptorValue::RefNo(dst)) if !is_null(dst) => {
                     implicit_edges += 1;
-                    edges.push(Edge {
-                        src: scanned.refno,
-                        attr: attr.hash,
-                        is_uda: false,
-                        dst,
-                    });
+                    edges.push(Edge { src: scanned.refno, attr: attr.hash, is_uda: false, dst, });
                 }
                 Some(DescriptorValue::RefNoArray(dsts)) => {
                     for dst in dsts.into_iter().filter(|dst| !is_null(*dst)) {
                         implicit_edges += 1;
-                        edges.push(Edge {
-                            src: scanned.refno,
-                            attr: attr.hash,
-                            is_uda: false,
-                            dst,
-                        });
+                        edges.push(Edge { src: scanned.refno, attr: attr.hash, is_uda: false, dst, });
                     }
                 }
                 _ => {}
             }
         }
     }
-    Ok(Scanned {
-        dbnum,
-        sesno,
-        elements,
-        edges,
-        unreadable,
-        template_missing,
-        implicit_edges,
-    })
+    Ok(Scanned { dbnum, sesno, elements, edges, unreadable, template_missing, implicit_edges, })
 }
 
 /// 一个库的层级视图：owner 链、根集、逐元素的根链缓存。
@@ -556,7 +479,6 @@ impl<'a> Hierarchy<'a> {
         for kids in children.values_mut() {
             kids.sort_by_key(|r| (r.word0, r.word1));
         }
-
         let mut roots = HashMap::new();
         for top in tops {
             let found = enumerate_generation_roots_in_subtree(to_enum(top), unit_types, |refno| {
@@ -720,7 +642,6 @@ fn main() -> anyhow::Result<()> {
         .collect();
     // HOLC 代理：字典 `positive_equivalent != 0` 的 12 个负实体 noun（NBOX NCYL …）。HOLC 位
     // （`0x92663`）本身没导出（核对表 R0：「P0 不必导 negative 表」），这是最近的可用近似；
-    // `INCOMP` 还排除 `DTHOLE`，这里同样排除。
     let hole_nouns: HashSet<u32> = default_noun_capabilities()
         .iter()
         .filter(|caps| caps.positive_equivalent.is_some_and(|hash| hash != 0))
@@ -759,11 +680,7 @@ fn main() -> anyhow::Result<()> {
     let template_path = template_file_for(&args.template_dir, "DESI")?;
     let mut provider = TemplateProvider::open(&template_path, None)
         .map_err(|error| anyhow::anyhow!("open {}: {error}", template_path.display()))?;
-    println!(
-        "schema: {} + {}",
-        attlib_path.display(),
-        template_path.display()
-    );
+    println!("schema: {} + {}", attlib_path.display(), template_path.display());
 
     // 文件清单 + 第一遍只看 descriptor：哪些是 DESI、dbnum 是多少（跨库边要靠它分 DESI / 非 DESI）。
     let mut files = Vec::new();
@@ -788,13 +705,7 @@ fn main() -> anyhow::Result<()> {
             _ => skipped += 1,
         }
     }
-    println!(
-        "{} 个文件里 {} 个 DESI 库（{} 个 dbnum），跳过 {} 个",
-        files.len(),
-        desi_files.len(),
-        desi_dbnums.len(),
-        skipped
-    );
+    println!("{} 个文件里 {} 个 DESI 库（{} 个 dbnum），跳过 {} 个", files.len(), desi_files.len(), desi_dbnums.len(), skipped);
 
     let mut reports: Vec<DbReport> = Vec::new();
     let mut examples: Vec<WindowExample> = Vec::new();
@@ -826,8 +737,7 @@ fn main() -> anyhow::Result<()> {
         let file = path
             .file_name()
             .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+            .to_string_lossy().to_string();
         let mut report = DbReport {
             dbnum: scanned.dbnum,
             file: file.clone(),
@@ -843,7 +753,6 @@ fn main() -> anyhow::Result<()> {
             .keys()
             .filter(|refno| refno.dbno() != scanned.dbnum)
             .count();
-
         let mut hier = Hierarchy::build(&scanned.elements, &noun_names, &unit_types)?;
         report.roots_delivery = hier
             .roots
@@ -869,10 +778,7 @@ fn main() -> anyhow::Result<()> {
             if nearest.is_none() {
                 report.elements_without_root += 1;
                 if noun_is_primitive(&noun) {
-                    let entry = report
-                        .primitive_without_root
-                        .entry(noun.clone())
-                        .or_default();
+                    let entry = report.primitive_without_root.entry(noun.clone()).or_default();
                     entry.0 += 1;
                     *entry.1.entry(owner_noun.clone()).or_default() += 1;
                 }
@@ -898,10 +804,7 @@ fn main() -> anyhow::Result<()> {
         let mut structural_values: HashMap<(RefNo, u32), Vec<RefNo>> = HashMap::new();
         for edge in &scanned.edges {
             if structural_hashes.contains_key(&edge.attr) {
-                structural_values
-                    .entry((edge.src, edge.attr))
-                    .or_default()
-                    .push(edge.dst);
+                structural_values.entry((edge.src, edge.attr)).or_default().push(edge.dst);
             }
         }
         let backref_ok = |edge: &Edge| -> Option<bool> {
@@ -930,7 +833,6 @@ fn main() -> anyhow::Result<()> {
             let hole = hole_nouns.contains(&scanned.elements[&edge.src].noun);
             let pfit = pfit_hashes.contains(&scanned.elements[&edge.src].noun);
             // ★0907 C8：STAREF / ENDREF 指向同库的 EQUI / ELCONN（F），或指向 CWBRAN 之下的路由节点（E；
-            // `RATTA` / `RNODE` 常常不是 CWBRAN 的直接成员，沿 owner 链找最近的 CWBRAN 祖先）。
             let cable_rule: Option<(&'static str, RefNo)> =
                 if cable_attr_hashes.contains(&edge.attr) && edge.dst.dbno() == scanned.dbnum {
                     scanned.elements.get(&edge.dst).and_then(|dst_element| {
@@ -957,12 +859,7 @@ fn main() -> anyhow::Result<()> {
                         .iter()
                         .any(|ancestor| scanned.elements[ancestor].noun == stru_hash)
                 });
-
-            let mut tally = Tally {
-                edges: 1,
-                src_under_stru: u64::from(under_stru),
-                ..Default::default()
-            };
+            let mut tally = Tally { edges: 1, src_under_stru: u64::from(under_stru),..Default::default() };
             let dst_noun;
             if edge.dst.dbno() != scanned.dbnum {
                 if desi_dbnums.contains(&edge.dst.dbno()) {
@@ -1031,7 +928,6 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
                 // 电缆端点边是反向级联：被引用端变了 → 电缆要重画。电缆的根落在被引用端的根链里
-                // （rev_covered）时整根重生成本来就覆盖，只有 rev 不覆盖的才进窗口统计。
                 if let Some((rule, subject)) = cable_rule
                     && !rev_covered
                 {
@@ -1044,26 +940,16 @@ fn main() -> anyhow::Result<()> {
                         fwd_uncovered: !fwd_covered,
                         rev_uncovered: true,
                         pfit: false,
-                        cable: Some(CableEdge {
-                            rule,
-                            subject,
-                            src_root: nearest_src,
-                            dst_root: nearest_dst,
-                        }),
+                        cable: Some(CableEdge { rule, subject, src_root: nearest_src, dst_root: nearest_dst, }),
                     });
                 }
             } else {
                 tally.dangling = 1;
                 dst_noun = "?".to_string();
             }
-
             let key = format!("{src_noun}.{attr}->{dst_noun}");
             if structural {
-                report
-                    .structural
-                    .entry(key.clone())
-                    .or_default()
-                    .add(&tally);
+                report.structural.entry(key.clone()).or_default().add(&tally);
             }
             if hole {
                 report.holes.entry(key.clone()).or_default().add(&tally);
@@ -1072,11 +958,7 @@ fn main() -> anyhow::Result<()> {
                 report.pfit.entry(key.clone()).or_default().add(&tally);
             }
             if let Some((rule, _)) = cable_rule {
-                report
-                    .cable_endpoint
-                    .entry(format!("{key} [{rule}]"))
-                    .or_default()
-                    .add(&tally);
+                report.cable_endpoint.entry(format!("{key} [{rule}]")).or_default().add(&tally);
             }
             if tally.cross_db_other == 0 {
                 report.all_edges.entry(key).or_default().add(&tally);
@@ -1147,7 +1029,6 @@ fn main() -> anyhow::Result<()> {
             }
         }
         total_windows.add(&report.windows);
-
         let structural_edges: u64 = report.structural.values().map(|t| t.edges).sum();
         let structural_gap: u64 = report
             .structural
@@ -1210,14 +1091,8 @@ fn main() -> anyhow::Result<()> {
     );
     print_tallies("结构连接边（ADSTCH 五属性）", &total_structural);
     print_tallies("孔洞边（负实体 noun 发出的引用，HOLC 代理）", &total_holes);
-    print_tallies(
-        "Hole Management 穿孔件边（PFIT 发出的引用 → 被穿件；缺口 = 被穿件变了穿孔件的根不被碰，另看跨DESI库）",
-        &total_pfit,
-    );
-    print_tallies(
-        "电缆端点边（STAREF / ENDREF → EQUI / ELCONN [F]，或 → CWBRAN 之下的路由节点 [E]；只算同库）",
-        &total_cable,
-    );
+    print_tallies("Hole Management 穿孔件边（PFIT 发出的引用 → 被穿件；缺口 = 被穿件变了穿孔件的根不被碰，另看跨DESI库）", &total_pfit);
+    print_tallies("电缆端点边（STAREF / ENDREF → EQUI / ELCONN [F]，或 → CWBRAN 之下的路由节点 [E]；只算同库）", &total_cable);
 
     println!("\n全部 DESI 内引用边里正向 nearest 不覆盖最多的 25 类：");
     let mut ranked: Vec<(&String, &Tally)> = total_all.iter().collect();
@@ -1226,10 +1101,7 @@ fn main() -> anyhow::Result<()> {
             .cmp(&(a.1.fwd_uncovered_nearest + a.1.cross_db_desi))
             .then_with(|| a.0.cmp(b.0))
     });
-    println!(
-        "  {:<40} {:>8} {:>8} {:>9} {:>9} {:>9} {:>9}",
-        "边", "条数", "同库", "正向缺口", "缺口(any)", "反向缺口", "跨DESI库"
-    );
+    println!("  {:<40} {:>8} {:>8} {:>9} {:>9} {:>9} {:>9}", "边", "条数", "同库", "正向缺口", "缺口(any)", "反向缺口", "跨DESI库");
     for (key, tally) in ranked.iter().take(25) {
         println!(
             "  {:<40} {:>8} {:>8} {:>9} {:>9} {:>9} {:>9}",
@@ -1249,16 +1121,10 @@ fn main() -> anyhow::Result<()> {
         .filter(|(_, stat)| stat.no_root > 0)
         .collect();
     topf_ranked.sort_by(|a, b| b.1.no_root.cmp(&a.1.no_root).then_with(|| a.0.cmp(b.0)));
-    println!(
-        "  {:<8} {:>8} {:>8} {:>8}  owner noun（无根那些）",
-        "noun", "实例", "有根", "无根"
-    );
+    println!("  {:<8} {:>8} {:>8} {:>8}  owner noun（无根那些）", "noun", "实例", "有根", "无根");
     for (noun, stat) in &topf_ranked {
         let owners = top_entries(&stat.no_root_owner_nouns, 4);
-        println!(
-            "  {:<8} {:>8} {:>8} {:>8}  {}",
-            noun, stat.instances, stat.with_root, stat.no_root, owners
-        );
+        println!("  {:<8} {:>8} {:>8} {:>8}  {}", noun, stat.instances, stat.with_root, stat.no_root, owners);
     }
     if topf_ranked.is_empty() {
         println!("  （无）");
@@ -1268,12 +1134,7 @@ fn main() -> anyhow::Result<()> {
     let mut prim_ranked: Vec<_> = total_prim_no_root.iter().collect();
     prim_ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
     for (noun, (count, owners)) in &prim_ranked {
-        println!(
-            "  {:<8} {:>8}  owner: {}",
-            noun,
-            count,
-            top_entries(owners, 4)
-        );
+        println!("  {:<8} {:>8}  owner: {}", noun, count, top_entries(owners, 4));
     }
     if prim_ranked.is_empty() {
         println!("  （无）");
@@ -1358,10 +1219,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// 会话链逐步 diff，数跨根边上「只改了一端」的窗口。返回 (账, 样例 (from, to, edge, 改的哪端))。
-///
-/// 电缆端点边（★0907 C8）多看一层「根级被碰」：一步里变更键的根链并集 = 这一步整根重生成会覆盖的根；
-/// 电缆那端的根在里面就不是缺口，被引用端的根在里面（而记录本身没改）就是 GETWORK `FNDTOP` 口径下
-/// core 也会触发的窗口。`hier` 只用来查根链（带缓存，故 `&mut`）。
 fn step_windows(
     path: &Path,
     cross_edges: &[CrossEdge],
@@ -1377,17 +1234,13 @@ fn step_windows(
         .collect();
     sesnos.sort_unstable();
     sesnos.dedup();
-    let mut stats = WindowStats {
-        dbs_stepped: 1,
-        ..Default::default()
-    };
+    let mut stats = WindowStats { dbs_stepped: 1,..Default::default() };
     let mut found = Vec::new();
     if sesnos.len() < 2 {
         return Ok((stats, found));
     }
     let steps = engine.diff_steps(SessionSelector::Exact(sesnos[0]), SessionSelector::Latest)?;
     // 每个键第一次 `Inserted` 在第几步：电缆边的电缆端在那一步之前不存在，被引用端那时的改动不是窗口
-    // （zdj7200 2→3 改的那几台 EQUI，电缆 4→5 才建）。链头会话里就有的键不在表里 = 一直存在。只有电缆边要看。
     let mut born_at: HashMap<RefNo, usize> = HashMap::new();
     if has_cable_edges {
         for (index, step) in steps.iter().take(max_steps).enumerate() {

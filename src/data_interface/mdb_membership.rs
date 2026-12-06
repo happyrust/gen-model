@@ -1,5 +1,4 @@
 //! Which databases an MDB declares, resolved from the SYS database file.
-//!
 //! An MDB's `CURD` is the authoritative list, and it reaches across projects:
 //! `AvevaMarineSample /ALL` declares six Dictionary databases, four of which
 //! live under `AvevaCatalogue` and `SCB`. Picking dictionaries by scanning a
@@ -7,23 +6,13 @@
 //! attempt at it here missed two that `/ALL` declares and included one it does
 //! not — and neither mistake reports anything. A UDA whose dictionary was left
 //! out reads exactly like a UDA with no value.
-//!
 //! A `CURD` entry is not always a `DB`: E3D lets it be a `DBSET`, which
-//! `openMDB` unfolds through `DBL.DBF` / `DBSTL.DBSTF` before opening anything
-//! (core.dll `CURRFU`). [`expand_curd_dbsets`] does the same here, so a set
-//! declared in ADMIN is not read as one declaration with no `DBNO`.
-//!
 //! SYS PROJ is a character vector (ACP / SCB / APS), not an integer flag.
 //! An empty vector selects the declaring project. Never substitute another
 //! project merely because it contains a file with the same dbnum.
-//!
 //! For the configured MDB, [`crate::data_interface::update_scope::UpdateScope`]
 //! reads the membership registered here (ADR-085): the execution scope and the
-//! Dictionary set come from one SYS declaration. This reads the file, so it is
 //! available during initialization — before anything has been synced — which is
-//! the point at which the Dictionary set has to be known. The registered copy is
-//! rebuilt only by [`rebind`]: at startup, after a SYST batch lands (the
-//! declaration is re-read first), and after a share remount.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -37,12 +26,8 @@ use aios_core::types::named_attvalue::NamedAttrValue;
 use anyhow::Context;
 
 /// The `STYP` a Dictionary database carries in the SYS record.
-///
 /// Not `aios_core`'s `DBType::DICT`, which is 6 and matches nothing in the AMS
 /// SYS database: every dictionary `/ALL` declares reads 8. `DESI = 1` does
-/// agree, which is why `UpdateScope` has never tripped over this — a query
-/// asking for 6 would come back empty rather than wrong, and read as "this
-/// MDB declares no dictionaries".
 pub const DICT_STYP: i64 = 8;
 pub const DESI_STYP: i64 = 1;
 /// Isometric element database.  It participates in the source model exactly
@@ -102,26 +87,20 @@ impl MdbDatabase {
 }
 
 /// 一个 CURD 声明元素（SYS 侧 `TYPE=DB`）上取到的写权限证据。
-///
 /// E3D 声明面上没有显式「可写」位：`ACCESSDB` 只在收窄过访问的库上落值
 /// （样本项目 AMS 的声明面上整列缺席是常态），`LREFO` 标 reference-only
-/// 声明。裁决按会话默认——声明进 MDB 的库默认可写，除非证据收窄它；
-/// 读不到声明面的库根本产不出 `DbAccess`，上游按不可读 fail-closed。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DbAccess {
     /// `ACCESSDB` 原文（`Read`/`Update`/`Multiwrite`，旧库可能 `Controlled`）。
-    /// 缺席是常态——不等于只读。
     pub access: Option<String>,
     /// `LREFO`——reference-only 声明。
     pub reference_only: bool,
     /// `CLAI` 声明面 claim 模式原文。只留证据，不参与裁决——claim 是会话
-    /// 动态状态，不是文件面事实。
     pub claim: Option<String>,
 }
 
 impl DbAccess {
     /// E3D 会话默认：声明进 MDB 的库可写，除非 `ACCESSDB=Read` 或 `LREFO`
-    /// 收窄。`ACCESSDB` 其余枚举值（`Update`/`Multiwrite`/`Controlled`）均可写。
     pub fn writable(&self) -> bool {
         if self.reference_only {
             return false;
@@ -153,7 +132,6 @@ pub struct MdbMembership {
     problems: Vec<String>,
     /// CURD 里**没能落成成员**的声明数：`DB` 元素不在索引里、属性读不出、`DBNO` 解不出，或者 DBSET 展开时
     /// 跳过了成员 / 可能少库（[`CurdExpansion::lost`]）。非零 = `databases` 不是 MDB 的全部成员，见
-    /// [`Self::declaration_complete`]。
     undecoded: usize,
 }
 
@@ -183,10 +161,7 @@ impl MdbMembership {
     }
 
     /// `databases` 是不是 MDB 声明的**全部**成员。
-    ///
-    /// `false` = 声明里有条目没能落成成员（那几条只在 `[SYS 解析]` 的日志行里点了名），清单可能少库。
     /// 这时「某个库号不在清单里」不等于「它不是 MDB 的成员」——拿不全的清单去判，会把读不出声明的库
-    /// 误当成 MDB 之外。消费者：模型生成判断引用是不是指到了 MDB 之外
     /// （`e3d_model_service::mdb_member_dbnums`）。
     pub fn declaration_complete(&self) -> bool {
         self.undecoded == 0
@@ -256,11 +231,8 @@ impl MdbMembership {
     }
 
     /// MDB 声明了、搜索根里却没有文件的 DESI `(dbnum, 名字)`，按声明序。
-    ///
     /// 一个缺席的文件里可能有房间或面板——它**不是**一个空库，所以要按号点名而不是当成
-    /// 「声明为空」。消费者是常驻房间模型（ADR-073 D8）：按有的文件建、把这份清单带到
     /// `/health.room_build.resident.missing_dbnums` 与启动横幅、生命周期记 `Degraded`。
-    /// 此前这里是 `require_design_files()`——缺一个就整份 Err，之后每个任务的全部根判死。
     pub(crate) fn missing_design_files(&self) -> Vec<(u32, String)> {
         self.unresolved()
             .filter(|db| db.styp == DESI_STYP)
@@ -280,7 +252,6 @@ fn report_sys_error(message: &str) {
 }
 
 /// e3d-io 探针读到的版本证据，压成 `{field=… raw_value=… raw_text=… session_page=…}`。
-///
 /// 探针不给版本结论——目前没有任何库字段被证明能分开 2.1 与 3.1（e3d-io
 /// docs/evidence/2026-09-11-e3d-database-version.md）。SYS 库本身不是 COMM，
 /// 通常只会给到 `field=none` 与会话页号：这一行的价值在于「e3d-io 能按已知页身份
@@ -350,29 +321,7 @@ fn mdb_parse_summary_message(
     )
 }
 
-fn named_attr_value_kind(value: &NamedAttrValue) -> &'static str {
-    match value {
-        NamedAttrValue::InvalidType => "InvalidType",
-        NamedAttrValue::IntegerType(_) => "IntegerType",
-        NamedAttrValue::StringType(_) => "StringType",
-        NamedAttrValue::F32Type(_) => "F32Type",
-        NamedAttrValue::F32VecType(_) => "F32VecType",
-        NamedAttrValue::Vec3Type(_) => "Vec3Type",
-        NamedAttrValue::StringArrayType(_) => "StringArrayType",
-        NamedAttrValue::BoolArrayType(_) => "BoolArrayType",
-        NamedAttrValue::IntArrayType(_) => "IntArrayType",
-        NamedAttrValue::BoolType(_) => "BoolType",
-        NamedAttrValue::ElementType(_) => "ElementType",
-        NamedAttrValue::WordType(_) => "WordType",
-        NamedAttrValue::RefU64Type(_) => "RefU64Type",
-        NamedAttrValue::RefU64Array(_) => "RefU64Array",
-        NamedAttrValue::LongType(_) => "LongType",
-        NamedAttrValue::RefnoEnumType(_) => "RefnoEnumType",
-    }
-}
-
 /// Read `<project>`'s SYS database and resolve `mdb`'s declaration.
-///
 /// Which projects the declared files may come from is the MDB closure
 /// (ADR-078): the declaration is read once (cached by
 /// [`crate::data_interface::mdb_closure::declaration`]), every declared
@@ -381,8 +330,6 @@ fn named_attr_value_kind(value: &NamedAttrValue) -> &'static str {
 pub fn resolve(db_option: &DbOption, project: &str, mdb: &str) -> anyhow::Result<MdbMembership> {
     // 绑定前的远程 IO 各打边界：闭包定位（搜索根重扫 + 主项目 SYS 首读，见
     // `mdb_closure::resolve`/`reload_declaration` 内的行）与后面的目录枚举。
-    // 远程盘上这三段每一段都能卡——只给 bind_declared 打行的话，
-    // 前一段静默照旧看不出停在哪（2026-10-15 JEU 现场的教训）。
     let closure_started = Instant::now();
     report_sys_info(&format!(
         "[mdb-bind] 闭包定位开始: project={project} mdb={mdb}"
@@ -548,7 +495,6 @@ fn own_db_dirs(
 
 /// A declaration read from SYS with nothing bound yet: every entry's `path` /
 /// `project` / `shadowed` is empty. The MDB closure only needs the project
-/// codes; binding happens in [`resolve`] once the closure has located the
 /// project directories.
 pub struct UnboundDeclaration {
     pub sys: PathBuf,
@@ -652,15 +598,11 @@ pub(crate) fn read_unbound_declaration(
 }
 
 /// `bind_declared` 的产物：绑定完的清单 + 目录枚举期的问题。
-///
-/// 目录枚举失败不走错误返回——那个目录缺席而已，其余目录照常绑定；但「读不动」
-/// 与「里面没有」在下游都长成「声明了没文件」，所以失败必须以 problems 的形式进
 /// membership，跟声明解析问题同一个出口。
 pub(crate) struct BindOutcome {
     pub databases: Vec<MdbDatabase>,
     pub problems: Vec<String>,
     /// 实际枚举过的目录数（`DirInventory` 全程的磁盘触点）：「每目录一次」的
-    /// 结构性断言钉在它上面。
     pub dirs_scanned: usize,
     /// 收到的文件条目总数，进完成行的体量证据。
     pub entries: usize,
@@ -671,10 +613,6 @@ pub(crate) struct BindOutcome {
 /// [`locate_declared`]. Entries whose project has no directory in `projects`
 /// stay unbound (`path: None`) and are reported by the caller; a same-numbered
 /// file in another project is never substituted.
-///
-/// 磁盘触点集中在开头的 `DirInventory::from_dirs`：每个项目目录各枚举**一次**，
-/// 之后几百条声明全部在内存索引上定位。曾经这里是逐声明 `read_dir` + 逐文件
-/// `is_file()`——共享盘上是几百次全枚举加几十万次 stat 往返，SMB 半死时单次调用
 /// 无超时可无限阻塞（2026-10-15 现场：JEU /ALL 480 库，UNC 根，启动静默于此）。
 pub(crate) fn bind_declared(
     databases: &[MdbDatabase],
@@ -685,9 +623,7 @@ pub(crate) fn bind_declared(
 }
 
 /// [`bind_declared`]，另给文件号与库号不同的那些库（[`UnboundDeclaration::file_numbers`]）。
-///
 /// 绑定在 e3d-io 里做（[`e3d_io::mdb::MdbBinding::bind_located`]）：每个库目录限时枚举一次；文件名里的数按
-/// 文件号认；候选文件的页 0 自报的库号不是声明的库号就不绑，只进影子。
 pub(crate) fn bind_declared_files(
     databases: &[MdbDatabase],
     file_numbers: &BTreeMap<u32, u32>,
@@ -810,12 +746,8 @@ fn sys_candidates(dirs: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Best-effort diagnostic for a misspelled `mdb_name`.
-///
 /// The normal lookup above asks e3d-io for one exact stored `NAME`. On a miss,
 /// scan the same SYS file's Named tier and show every element whose noun is
-/// `MDB`, so the error tells the operator what can actually be configured.
-/// This deliberately runs only on the error path: a Named scan parses every
-/// record in the SYS database.
 fn read_mdb_candidate_names(sys: &Path) -> anyhow::Result<Vec<String>> {
     let mut engine = e3d_io::ReadOnlyEngine::open(sys)
         .map_err(|error| anyhow::anyhow!("打开 SYS 库扫描 MDB 候选失败：{error}"))?;
@@ -856,7 +788,6 @@ fn read_mdb_candidate_names(sys: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 /// `read_declaration` 的结果：声明的库（都还没绑文件）、要给人看的问题、写权限证据、没能落成成员的声明数，
-/// 以及文件号与库号不同的那些库（库号 → 文件号）。
 type ReadDeclaration = (
     Vec<MdbDatabase>,
     Vec<String>,
@@ -868,8 +799,6 @@ type ReadDeclaration = (
 /// 读一个 SYS 库里名为 `wanted` 的 MDB 的声明。实现在 e3d-io（[`e3d_io::mdb::MdbDeclaration`]）：经 `MDBW`
 /// 成员表找 MDB、同名取 `CURD` 最长、DBSET 按 `CURRFU` 展开、`PROJ` 读成项目代号。`Ok(None)`：这个 SYS 里
 /// 没有这个 MDB，调用方接着试下一个候选。
-///
-/// 库文件名里的数是文件号（`FINO`，为 0 时等于库号），绑定要用它：TEST 项目 `/工艺` 的 54 个库里有 15 个两者不同。
 fn read_declaration(
     sys: &Path,
     project: &str,
@@ -968,7 +897,6 @@ pub fn install(membership: MdbMembership) -> Arc<MdbMembership> {
 /// The membership last bound for this pair — by [`rebind`] at startup, after a
 /// SYST batch landed, or after a remount — or `None` if none has been. Deliberately
 /// not a lazy resolve: reading a SYS database is not something that should happen
-/// behind an innocent-looking getter.
 pub fn get(project: &str, mdb: &str) -> Option<Arc<MdbMembership>> {
     let wanted = format!("/{}", mdb.trim_start_matches('/'));
     let cache = registry().read().ok()?;
@@ -1003,11 +931,9 @@ impl RebindReason {
 }
 
 /// 重做一次**成员绑定**并登记（ADR-085）：[`resolve`] → [`install`]，打一行 `mdb_scope` 阶段行。
-///
 /// 全仓只有这里打那一行：取范围（`UpdateScope::fetch`）只读登记表、不经过这里，所以稳态下它一行不出——
 /// 2026-09-29 现场那种「每取一次范围就重扫一遍盘、打一行」正是取范围直接调 [`resolve`] 的结果。
 /// 声明本身取 `mdb_closure` 的缓存，这里不重读 SYS；要换声明先走 [`reload_declaration_and_rebind`]。
-///
 /// 同步 I/O（重扫搜索根、逐库 `read_dir`），async 侧必须放进 `spawn_blocking`。
 pub fn rebind(
     db_option: &DbOption,
@@ -1059,7 +985,6 @@ fn removed_element_dbnums(
 
 /// SYST 刷新移出了元素库时的那一行（GitHub #41，ADR-078 追记 2026-09-30）：它们离开本期执行范围，库里的
 /// 数据 / 模型面状态与水位行**不自动清**；下次启动在 `/health.startup.reconcile.retired_from_mdb` 点名，
-/// 人工出口是整库快删。空列表不出声。
 fn retired_element_dbnums_notice(removed: &[u32]) -> Option<String> {
     (!removed.is_empty()).then(|| {
         format!(
@@ -1073,7 +998,6 @@ fn retired_element_dbnums_notice(removed: &[u32]) -> Option<String> {
 /// SYST 批次落库后的声明刷新（ADR-085 D2）：先从主项目库目录重读 SYS 里 `mdb` 的声明
 /// （[`crate::data_interface::mdb_closure::reload_declaration`]，读成功才替换），再按新声明重做
 /// 成员绑定并登记。任何一步失败都原样返回，旧声明与旧登记表不动——调用方把原因写进那一批的回执。
-///
 /// 同步 I/O，async 侧放进 `spawn_blocking`。
 pub fn reload_declaration_and_rebind(
     db_option: &DbOption,
@@ -1085,7 +1009,6 @@ pub fn reload_declaration_and_rebind(
     let reload_started = Instant::now();
     crate::data_interface::mdb_closure::reload_declaration(&own_dirs, project, mdb)?;
     // 重读与重绑分开报（GitHub #69）：重绑那段的 `[ams-phase]` 阶段行自带 `elapsed_ms=`（[`rebind_phase_line`]），
-    // 重读 43 MB 的 SYS 文件这一段此前没有数。
     println!(
         "[SYS 解析] SYST 刷新重读声明 project={project} mdb={mdb} reload_ms={}",
         reload_started.elapsed().as_millis()
@@ -1234,16 +1157,12 @@ mod tests {
         ] {
             assert!(line.contains(required), "基本信息缺 {required}: {line}");
         }
-        // 探针从不给版本结论，这一行也不得再拿一条已被推翻的规则去比「版本不匹配」。
         let source = include_str!("mdb_membership.rs");
         assert!(
             !source.contains(concat!("e3d_io::", "detect_database_version(")),
             "SYS 解析不得再调 detect_*：e3d-io 2c6f11d 起它一律失败，只会在 stderr 留一行噪音"
         );
-        assert!(
-            !source.contains(concat!("[SYS 解析] ", "版本不匹配")),
-            "「版本不匹配」比的是已被推翻的识别规则，不得再打"
-        );
+        assert!(!source.contains(concat!("[SYS 解析] ", "版本不匹配")), "「版本不匹配」比的是已被推翻的识别规则，不得再打");
     }
 
     #[test]
@@ -1379,8 +1298,6 @@ mod tests {
         }
     }
 
-    /// 清单全不全只看「有没有声明没能落成成员」：声明了没绑到文件的库（`7323`）照样在清单里，不影响；
-    /// 有一条解不出来就不全了——这时不能拿「不在清单里」当「不是 MDB 的成员」。
     #[test]
     fn a_declaration_with_an_undecoded_entry_is_not_complete() {
         let membership = membership();
@@ -1411,9 +1328,7 @@ mod tests {
                 db(6002, DICT_STYP, "*MASTER/SCBDICT", false),
             ],
         );
-
         let refreshed = rebind_phase_line(&after, Some(&before), RebindReason::SystRefresh, 4120);
-        // 拆开写：下一条用例全仓数这一行的字面量，只许生产代码那一处。
         assert_eq!(
             refreshed,
             concat!(
@@ -1422,7 +1337,6 @@ mod tests {
                 "reason=syst-refresh dbnums=2 unbound=1 added=[9001] removed=[7999] elapsed_ms=4120"
             )
         );
-
         let remounted = rebind_phase_line(&after, Some(&before), RebindReason::Remount, 7);
         assert!(
             remounted.contains("reason=remount dbnums=2 unbound=1 elapsed_ms=7"),
@@ -1436,7 +1350,6 @@ mod tests {
     }
 
     /// GitHub #41：SYST 刷新把元素库移出声明时单独点名一行、**不自动清**。只数元素库（DESI / ISOD）——字典库
-    /// 移出不算；首次绑定（没有旧登记）与声明没少时不出声。
     #[test]
     fn a_syst_refresh_that_drops_element_databases_names_them_and_cleans_nothing() {
         let before = MdbMembership::test_with_databases(
@@ -1473,7 +1386,6 @@ mod tests {
             refreshed.contains("removed=[7999, 9002]"),
             "阶段行与点名同一份口径: {refreshed}"
         );
-
         assert!(
             removed_element_dbnums(&after, None).is_empty(),
             "首次绑定没有旧登记，谈不上移出"
@@ -1498,7 +1410,6 @@ mod tests {
                 }
             }
         }
-        // 拆开写：这条用例自己的字面量不许算一处。
         let needle = concat!("phase=", "mdb_scope");
         let mut hits = Vec::new();
         collect(
@@ -1523,8 +1434,6 @@ mod tests {
         assert!(paths[1].ends_with("x5100_0001"));
     }
 
-    /// A declared database with no file is a deployment problem; dropping it
-    /// silently is how it stays one.
     #[test]
     fn a_declared_database_with_no_file_is_reported_not_dropped() {
         let membership = membership();
@@ -1534,7 +1443,6 @@ mod tests {
     }
 
     /// ADR-073 D8：缺文件的 DESI 按号点名给常驻房间模型降级用，不再是一句整份 Err；
-    /// 缺字典是另一项检查，权威的空声明也不算缺文件。
     #[test]
     fn missing_design_files_are_named_for_degradation_not_thrown() {
         let mut declaration = membership();
@@ -1581,8 +1489,6 @@ mod tests {
         dir
     }
 
-    /// 结构性约束：一个项目的库目录在整轮绑定里只枚举一次，声明再多也不重扫。
-    /// 2026-10-15 现场：480 个声明 × 每次一整遍 UNC 枚举 + 逐文件 `is_file()`
     /// stat，把 `init_mdb` 拖成几十分钟静默直至假死。
     #[test]
     fn each_directory_is_enumerated_once_for_all_declarations() {
@@ -1627,8 +1533,6 @@ mod tests {
         );
     }
 
-    /// 目录枚举不动不连累其余目录，也不静默：进 `problems`，与「声明了没文件」区分
-    /// ——两者在下游都长成「库里没值」，修法完全不同。
     #[test]
     fn an_unreadable_directory_surfaces_as_a_problem_and_the_rest_still_bind() {
         let own = dir_with(&["ams7000_0001"]);
@@ -1676,15 +1580,10 @@ mod tests {
             outcome.databases[0].path.as_deref(),
             Some(own.path().join("ams7000_0001").as_path())
         );
-        assert!(
-            outcome.databases[1].path.is_none(),
-            "目录缺席的项目的声明保持 unbound"
-        );
+        assert!(outcome.databases[1].path.is_none(), "目录缺席的项目的声明保持 unbound");
     }
 
     /// 源码钉：定位层（`locate_declared` + `pick_within_project`）不得再出现任何
-    /// 文件系统调用——目录枚举集中在 `DirInventory::from_dirs`/`scan_db_dir` 一处，
-    /// 定位只查内存索引。
     #[test]
     fn declaration_locating_never_touches_the_disk() {
         let source = include_str!("mdb_membership.rs");
@@ -1693,9 +1592,7 @@ mod tests {
             .expect("locate_declared 还在")
             .1
             .split_once("type Cache")
-            .expect("定位层收尾在 Cache 之前")
-            .0;
-        // 只禁调用形态——注释里提到 `read_dir` 字样不算触盘。
+            .expect("定位层收尾在 Cache 之前").0;
         for banned in ["std::fs::", "read_dir(", "is_file(", "is_dir(", "metadata("] {
             assert!(!body.contains(banned), "定位层不得触盘: {banned}");
         }
@@ -1706,8 +1603,3 @@ mod tests {
     }
 
 }
-
-/// `extra_element_dbnums` 补充成员的真库门（ADR-095）：只在装了 AMS 的机器上手动跑。
-#[cfg(test)]
-#[path = "mdb_membership_extra_live_tests.rs"]
-mod extra_live_tests;

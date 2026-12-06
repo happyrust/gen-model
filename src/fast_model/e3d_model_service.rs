@@ -1,5 +1,4 @@
 //! 生产环境唯一的 `e3d-model` 生成与增量入口。
-//!
 //! 生成出来的几何只落进程内投影存储（[`crate::fast_model::model_memory_store`]）。
 //! **本模块不认识数据库**：没有 SurrealDB 句柄，不拼 SQL，不开发布事务。把投影搬进库里
 //! 是另一层适配器的事，它从存储里读结构化记录，不必回头再算一遍几何。
@@ -52,7 +51,6 @@ use crate::fast_model::model_memory_store::{
     ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };
 
-
 #[cfg(test)]
 #[path = "orientation_increment_regression_tests.rs"]
 mod orientation_increment_regression_tests;
@@ -64,7 +62,6 @@ mod orientation_source_diff_fixture;
 #[cfg(test)]
 #[path = "unit_publish_cascade_target_tests.rs"]
 mod unit_publish_cascade_target_tests;
-
 
 mod window_plan;
 mod input_cache;
@@ -80,9 +77,6 @@ pub(crate) use input_cache::*;
 pub(crate) use delta_publish::*;
 
 /// One database's element index at a pinned session: its top-level elements
-/// (owner missing, self, or not indexed — normally the WORL) and the owner of
-/// every indexed element.  `roots` is also the entry set for the file-side
-/// generation-root enumeration (`generation_root::enumerate_generation_roots`).
 #[derive(Debug, Clone)]
 pub(crate) struct SourceIndex {
     /// 文件自报的库号（描述符 `db_mark`）——扫的是哪个库由文件说了算，不由调用方转述。
@@ -99,16 +93,12 @@ pub(crate) struct SourceIndex {
     /// 面板工件的内容签名用它——跨会话推进时未变的子树位置全同 → 命中，变了的 → 失效。
     pub(crate) locations: Arc<BTreeMap<(u32, u32), (u32, u32)>>,
     /// refno → 存储名词的 db1 哈希。房间收组用它挑 FRMW/SBFR 候选——全文件逐元素读
-    /// 行只为按 noun 分组的旧路，换成「候选 + 成员图有界 BFS」后只有候选锥内的元素要读。
-    /// `e3d_attlib::db1_hash(noun)` 可从字符串正算（`elements_with_noun` 同一用法）。
-    /// HashMap 只为「按键取哈希 / 按哈希筛键」服务，候选再排序，比 BTreeMap 省一半建表。
     pub(crate) noun_hashes: Arc<HashMap<(u32, u32), u32>>,
 }
 
 /// Typed failures of [`E3dModelService::generate_snapshot_source`] that a caller
 /// must be able to distinguish without parsing message text.  Everything else
 /// that path returns is a plain `anyhow` error meaning "geometry could not be
-/// generated"; downcast to this type to recognise the source-side cases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotSourceError {
     /// The session's element index has no entry for the requested root: at that
@@ -135,7 +125,6 @@ pub enum RealtimeComputeError {
     /// DFS 钩子叫停（取消或超过元素上限）：已访问 `visited` 个元素，部分产出丢弃。
     Stopped { stop: Stop, visited: usize },
     /// 与 [`E3dModelService::generate_snapshot_source`] 同一种失败：根不在会话索引里
-    /// （可 downcast 成 [`SnapshotSourceError`]）、读库失败、`Required` 策略下有失败元素。
     Failed(anyhow::Error),
 }
 
@@ -237,7 +226,6 @@ pub struct GeneratedMemoryBatch {
 }
 
 /// 一片切片按初始化口径折成的投影（ADR-077 D5）：逐根的 [`ProjectionCommit`]（带回执）与死信。
-/// 没有进过 `ModelMemoryStore`，也不会进——它只是渲 SQL 的输入。
 pub(crate) struct InitialSliceProjection {
     pub dbnum: u32,
     pub source_sesno: u32,
@@ -247,7 +235,6 @@ pub(crate) struct InitialSliceProjection {
     pub failures: Vec<(RefNo, String)>,
     /// 有失败元素、却按冷根口径发布了幸存件的根（GitHub #74，`incomplete_root_policy(false, false)` = `Publish`）：
     /// 它们的提交也在 `commits` 里；这里记的是「哪几件没算出来」那句话，供回执点名。初始化前库里没有旧行、
-    /// 也没有回执，丢掉整根只会「保住」一个空快照（与 SLYK `21491/17101` 同一形状），所以不再当死信。
     pub partial: Vec<(RefNo, String)>,
     /// 每个成功根 e3d-model DFS 访问到的子树元素名单（观测用，初始化不写透）。
     pub visited_by_root: HashMap<RefNo, Vec<RefNo>>,
@@ -262,7 +249,6 @@ pub struct FrozenGeneration {
 
 /// The run's catalogue mesh caches, one per resident worker, checked out for
 /// the length of a wave and returned afterwards.  Only the checkout touches the
-/// mutex; evaluation never runs inside it (ADR-052 background 2).
 pub(crate) type CachePool = Arc<std::sync::Mutex<Vec<CatalogueMeshCache>>>;
 
 pub(crate) fn checkout_cache(pool: &CachePool) -> CatalogueMeshCache {
@@ -288,10 +274,8 @@ pub(crate) enum RunAheadFor {
     /// 领先按元素预算——缺省一片的量（`model_memory_slice_elements`），`AIOS_MODEL_RUN_AHEAD_ELEMENTS` 可调。
     Projection,
     /// 下游直接渲染、写库（整库初始化）：收一片要几秒，生成本来就停下来等它。领先照旧按根数。
-    ///
     /// 这一档不跟着元素预算走是量出来的（2026-12-01，AMS 7997 / 1112 / 8000 三个库先后初始化，私有内存每秒采一次）：
     /// 按根数 16 根时峰值 2.4 GB；按元素预算 8,000 时 2.9 GB，32,000 时 3.7 GB——下游收不动的时候，领先得越远，
-    /// 同时在算的根和攒着没取走的根就越多，而初始化并没有因此变快（它卡在写库上）。
     DirectWrite,
 }
 
@@ -300,25 +284,17 @@ pub(crate) enum RunAheadFor {
 pub(crate) enum RunAhead {
     /// The original window: a worker may start a root at most this many roots
     /// past the last one the assembler took.  Kept as the rollback
-    /// (`AIOS_MODEL_RUN_AHEAD_ELEMENTS=0`).
     Roots(usize),
     /// Finished roots the assembler has not taken yet may hold at most
-    /// `budget` generated elements between them — and once that is spent, a
     /// worker may still start a root within `roots` of the last one the
-    /// assembler took.  The second half is the original window kept as a
     /// floor: a database of fat roots (thousands of elements each) spends an
     /// element budget on one or two of them, and must not end up with less
-    /// run-ahead than it had before.
     Elements { budget: usize, roots: usize },
 }
 
 /// 取值规则。[`RunAheadFor::DirectWrite`] 一律按根数（`roots_window` 根），不看环境变量。
 /// [`RunAheadFor::Projection`]：没设、空白、认不出的值 → 一片的元素预算（`slice_elements`）；`0` → 回到按根数的
-/// 老窗口（回退开关）；别的数就是元素预算本身。
-///
-/// 缺省取一片而不是更多：等着被取走的是烘焙之后的根（[`BakedSnapshot`]，网格已经在盘上），一片的量是十几 MB，
 /// 而 7997 最大的 SITE 上 8,000 与 32,000 出片一样快（7.4 到 7.5 秒对 6.9 到 7.5 秒）——队头慢的那几根
-/// 拖不了一片那么久。
 pub(crate) fn run_ahead_from(
     consumer: RunAheadFor,
     raw: Option<&str>,
@@ -352,21 +328,11 @@ pub(crate) fn run_ahead(consumer: RunAheadFor, slice_elements: usize, roots_wind
 
 /// The roots of one production run, and the run-ahead budget that keeps their
 /// generated geometry bounded.
-///
-/// Workers claim by index and write back **into their own slot**; the assembler
-/// takes them off the front in source order.  Order is not decoration: it is
-/// what makes slice boundaries and the `Required` verdict reproducible, and it
 /// is why `geometry_workers = 1` replays the old sequential run exactly.
-///
-/// The budget is what replaces a per-cohort barrier.  Waiting for a whole
-/// cohort to finish before starting the next one costs the slowest root of
 /// every cohort, and geometry load is long-tailed.  A fixed window of roots
 /// has the same disease in a milder form: with 16 roots of run-ahead, one slow
 /// root at the head of the line idles every other worker as soon as the 15
 /// behind it are done (7997's largest SITE held 5.6 of 16 permits on average).
-/// So the bound is on what the run-ahead actually costs — the elements parked
-/// in finished roots the assembler has not taken yet ([`RunAhead::Elements`]) —
-/// and a slow head only stalls the others once that much has piled up behind
 /// it, with the old window of roots kept as the floor.
 pub(crate) struct RootQueue {
     pub(crate) roots: Vec<RefNo>,
@@ -383,7 +349,6 @@ pub(crate) struct RootQueue {
     pub(crate) slots: std::sync::Mutex<Vec<Option<anyhow::Result<BakedSnapshot>>>>,
     /// Wakes the assembler whenever a root lands in its slot, not only when a
     /// worker runs out of roots to claim: the sooner the head is taken, the
-    /// sooner its slice goes downstream and its weight leaves the budget.
     pub(crate) landed: tokio::sync::Notify,
 }
 
@@ -404,7 +369,6 @@ impl RootQueue {
 
     /// What a finished root weighs against the run-ahead budget: its generated
     /// elements, and never less than one — a run of empty or failed roots must
-    /// still fill the budget when nobody is taking them.
     pub(crate) fn weight(outcome: &anyhow::Result<BakedSnapshot>) -> usize {
         outcome
             .as_ref()
@@ -437,7 +401,6 @@ impl RootQueue {
     /// Claim the next root, or `None` when the run is done or the budget is
     /// spent.  Returning `None` is how a worker hands its permit back rather
     /// than waiting on the assembler: a permit holder that waits is exactly the
-    /// capacity inversion ADR-052 opens with.
     pub(crate) fn claim(&self) -> Option<(usize, RefNo)> {
         let mut next = self.next.load(std::sync::atomic::Ordering::Acquire);
         loop {
@@ -505,11 +468,7 @@ impl Drop for AbandonOnDrop {
 }
 
 /// One resident worker: one permit, one catalogue cache, and a loop that keeps
-/// claiming until the run is done or the run-ahead budget is spent.
-///
 /// Dropping the returned future does not cancel the closure — a synchronous CPU
-/// segment cannot be interrupted.  An abandoned worker stops at its next claim:
-/// the assembler's [`AbandonOnDrop`] closes the queue on its way out.
 pub(crate) fn spawn_generation_worker(
     set: Arc<DbSet>,
     index: Arc<SourceIndex>,
@@ -528,9 +487,7 @@ pub(crate) fn spawn_generation_worker(
                 crate::process_diagnostics::CurrentRoot::enter(root.word0, root.word1);
             // Bake here, not on the consumer: triangulation, the SHA-256 and
             // the mesh file write are the rest of this root's CPU cost, and
-            // doing them here is what lets the `Manifold` die on this thread
             // instead of riding into the serial publication step.
-            // 房间归属也在这里算（B/T2）：网格还在手上，判定点不必等 flush 再从盘上回读。
             let started = std::time::Instant::now();
             let evaluated = generate_snapshot_from_set(&set, &index, root, &mut cache);
             let evaluate_micros = started.elapsed().as_micros();
@@ -541,7 +498,6 @@ pub(crate) fn spawn_generation_worker(
                 .as_micros()
                 .saturating_sub(evaluate_micros);
             // 粗网格（`AIOS_MESH_LOD1`）单独记时：它是 L0 之外的显示增强，不许混进 `bake=` 那一栏——
-            // 那一栏是用来定位长尾的。稳态下这里只按盘分拣，几乎不花时间。
             let lod1_started = std::time::Instant::now();
             if let (Some(lod1_cache), Ok(baked)) = (lod1_cache.as_mut(), outcome.as_mut()) {
                 baked.lod1 = crate::fast_model::mesh_lod1::bake_lod1_root(
@@ -574,8 +530,6 @@ pub(crate) fn spawn_generation_worker(
 }
 
 /// One slice under construction on the producer side.  It exists so that the
-/// element budget is counted where the elements are produced, not recovered by
-/// walking a finished batch.
 #[derive(Default)]
 pub(crate) struct MemorySlice {
     pub(crate) snapshots: Vec<(RefNo, BakedSnapshot)>,
@@ -595,8 +549,6 @@ impl MemorySlice {
 
     /// Hand the sealed slice over and start an empty one.  A slice carrying
     /// nothing but dead letters still goes: the consumer is where they are
-    /// counted.  Returns false once the consumer is gone — the producer stops
-    /// quietly then, so that the consumer's error is the one that surfaces.
     pub(crate) async fn deliver(
         &mut self,
         dbnum: u32,
@@ -621,15 +573,12 @@ impl MemorySlice {
     }
 }
 
-
 pub struct E3dModelService {
     pub(crate) schema: Arc<DirectSchema>,
     pub(crate) pins: Vec<DbPin>,
     pub(crate) locator: InMemoryCataLocator,
     pub(crate) project_files: ProjectDbFiles,
     /// 当前 MDB 的成员库号全集，`build_set` 交给 [`E3dDbResolver`] 判断引用是不是指到了 MDB 之外。
-    /// 与 `locator` 分开记：`locator` 只有绑到文件的库，初始化时还会换成冻结的依赖清单，
-    /// 拿它当成员清单会把「是成员但没读到」误判成「不在 MDB 里」。
     pub(crate) mdb_dbnums: MdbMemberDbnums,
     pub(crate) dependency_sessions: DependencySessions,
     pub(crate) peer_sessions: DependencySessions,
@@ -639,17 +588,12 @@ pub struct E3dModelService {
     /// another generation's cached DbSet and index.
     pub(crate) generation_identity: Option<String>,
     /// Initialization reuses the verified, durable source token, not mutable
-    /// file length/mtime that may advance while the pinned session is generated.
     pub(crate) frozen_file_digests: BTreeMap<(u32, u32), String>,
     /// The MDB's Dictionary UDA definitions, so `build_set` can answer project
     /// attributes (`:HXYsize`) by name. `None` = no dictionary was readable;
     /// that is a degraded read, not a reason to refuse to generate geometry.
     pub(crate) uda: Option<Arc<e3d_io::uda_catalog::UdaCatalog>>,
 }
-
-#[cfg(test)]
-#[path = "initialization_target_tests.rs"]
-mod initialization_target_tests;
 
 #[derive(Clone)]
 pub(crate) struct E3dDbResolver {
@@ -697,13 +641,8 @@ impl DbFileResolver for E3dDbResolver {
     /// 判据：**当前 MDB 的成员清单读全了，而这个库号不在里面**（[`mdb_member_dbnums`]）。E3D 用这个 MDB
     /// 打开时同样读不到它，指过去的引用在 E3D 里是 `Unknown Ref`；e3d-model 据此把那一件记成目录链断、
     /// 不记失败（e3d-model #45）。
-    ///
     /// 判断不了的一律答 `false`，引用照旧报「库没注册」：
-    ///
     /// - 成员清单说不全（`mdb_dbnums` 是 `None`：声明里有没解出来的条目，或者这只 service 不是从 MDB 建的）；
-    /// - 库是成员，只是这边没读到——声明了没绑到文件、库类型认不出、文件打不开、初始化冻结的依赖清单里
-    ///   没有它。都是部署 / 配置问题，不能悄悄少画；
-    /// - 定位器认得的库号——给得出文件就谈不上读不到。
     fn outside_mdb(&self, dbno: u32) -> bool {
         self.mdb_dbnums
             .as_ref()
@@ -713,44 +652,10 @@ impl DbFileResolver for E3dDbResolver {
 }
 
 impl E3dModelService {
-    /// Check the same immutable target and mesh completeness as generation.
-    /// Receipt existence alone is not freshness: SAVEWORK, replacement/rollback,
-    /// catalogue dependencies and schema changes can all invalidate it.
-    pub(crate) fn current_cached_roots(
-        &self,
-        roots: &[RefNo],
-    ) -> anyhow::Result<std::collections::HashSet<RefNo>> {
-        let store = ModelMemoryStore::global();
-        let mut current = std::collections::HashSet::new();
-        for &root in roots {
-            let Some(receipt) = store.receipt(ProjectionScope::Current, root) else {
-                continue;
-            };
-            // Keep each root's real dependency set separate; combining unrelated
-            // roots would invalidate otherwise-current targets on every request.
-            let sessions = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-            self.hydrate_published_dependencies(&receipt, &sessions)?;
-            let source_sesno = self.source_session(self.pin(root.dbno())?)?;
-            let publication = RootPublication {
-                root,
-                model_target: Some(self.model_target(root.dbno(), source_sesno, &sessions)?),
-                published: Some(receipt),
-                projection_complete: false,
-            };
-            if cached_root_target_matches(&publication, source_sesno)
-                && store.root_projection_complete(ProjectionScope::Current, root, &self.mesh_dir)
-            {
-                current.insert(root);
-            }
-        }
-        Ok(current)
-    }
-
     /// The current projection (ADR-054): source files come from the MDB
     /// declaration, and every pin is left unpinned so that generation resolves
     /// the target database's **latest file session** at the moment it runs
     /// (`source_session`). `dbnum_watermark.applied_sesno` is the ingestion
-    /// watermark, not a generation timepoint, and an empty watermark table must
     /// not stop a never-parsed project from generating.
     pub async fn from_current() -> anyhow::Result<Self> {
         let option = aios_core::get_db_option();
@@ -768,7 +673,6 @@ impl E3dModelService {
             schema,
             // CATA identity stays with the project-aware locator (see `build_set`
             // and `model_target`); the pins carry the design-side files only, as
-            // the watermark pins did before.
             pins: pins
                 .into_iter()
                 .filter(|pin| !pin.db_type.eq_ignore_ascii_case("CATA"))
@@ -869,7 +773,6 @@ impl E3dModelService {
     }
 
     /// Initialization pins the entire resolver inventory before the manifest
-    /// becomes active. A dependency can never fall back to a later session.
     pub async fn from_initialization_sources(
         source: &crate::data_interface::frozen_source::FrozenSource,
         dependencies: &[String],
@@ -891,7 +794,6 @@ impl E3dModelService {
                 // 追加过也算得出同一个数（`initialization_target_tests::initialization_target_survives_append_…`），
                 // `room_resident` 的 room-input-cache 就靠它让没变的文件只付重开校验的钱。它与
                 // `room_read_through::target_current` 现场重算的公式对不上没关系：初始化的回执不进投影
-                // （ADR-077 D5），`target_current` 只会看到按需 / 批次那条路写的、按现场公式记的回执。
                 let digest = hex::encode(Sha256::digest(frozen.commit_token_json()?.as_bytes()));
                 Ok::<_, anyhow::Error>((token, frozen, digest))
             })
@@ -928,8 +830,6 @@ impl E3dModelService {
 
     /// Build one service whose selected DESI inputs are all pinned to their
     /// durable file generations. Room topology passes `published_only=true`
-    /// so an MDB file without a successful published version cannot leak in at
-    /// its live latest session.
     pub(crate) async fn from_frozen_sources(
         sources: &[crate::data_interface::frozen_source::FrozenSource],
         published_only: bool,
@@ -967,7 +867,6 @@ impl E3dModelService {
     }
 
     /// The DESI database that owns a batch of generation roots.
-    ///
     /// Resolved from the MDB's DESI files by index lookup (ADR-054 constraint 3),
     /// not from `pe`: a never-parsed project has no `pe` rows at all.
     pub async fn dbnum_for_roots(roots: &[String]) -> anyhow::Result<u32> {
@@ -1009,43 +908,20 @@ impl E3dModelService {
 
     /// Producer half of the Core.dll-style split: read the source, evaluate the
     /// geometry, and hand the consumer one **bounded** slice at a time.  It
-    /// performs no model writes.
-    ///
-    /// A slice is sealed as soon as it reaches either budget:
-    /// `model_regen_execution_group` roots (the publication cohort width, which
-    /// is what decided transaction boundaries before) or
     /// `model_memory_slice_elements` generated elements.  Root count alone is
     /// not a memory budget — a BRAN and an EQUI differ by two orders of
-    /// magnitude, and what sits in the slice is `GeneratedElement`, the fattest
-    /// representation on the chain.  A root is never split across slices: it is
-    /// the atomic publication unit.
-    ///
-    /// Generation runs continuously: `min(quota, claimable)` resident workers
     /// keep claiming roots off a shared queue, and may run ahead of the last
-    /// root folded into a slice until the finished roots waiting to be taken
-    /// hold [`run_ahead`] elements between them (one slice's worth unless
-    /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS` says otherwise; a `consumer` that writes
     /// straight to the database keeps the fixed window of roots, see
-    /// [`RunAheadFor`]).  That run-ahead is what
-    /// decouples generation from publication — the workers do not stop at every
-    /// cohort boundary waiting for the slowest root in it, nor behind one slow
     /// root at the head of the line — and it is also the memory bound: the peak
     /// is one run-ahead budget of baked roots, plus the roots being built, plus
-    /// the partial slice.  Under parallel workers neither budget caps the
     /// in-flight set: N workers means N roots being built no matter what the
     /// budgets say, and each of them still lands after the budget is spent.
     /// `AIOS_MODEL_RUN_AHEAD_ELEMENTS=0` restores the fixed window of
-    /// `model_regen_execution_group` roots.
-    ///
-    /// The assembler wakes on every finished root, not only when a worker runs
     /// out of roots to claim: a slice is sealed and handed downstream as soon
-    /// as its last root lands, while the workers keep going.
-    ///
     /// The producer takes no `db_generation_lock`: reading the source file and
     /// evaluating geometry touches neither the projection store nor the root
     /// receipts that lock protects.  What each slice carries out of here is the
     /// pinned `source_sesno`; the consumer re-checks it under the lock before it
-    /// commits anything.
     pub(crate) async fn produce_slices(
         &self,
         dbnum: u32,
@@ -1065,10 +941,6 @@ impl E3dModelService {
         let root_budget = crate::options::model_regen_execution_group().max(1);
         let element_budget = crate::options::model_memory_slice_elements();
         // A production run is one catalogue reuse window: identical evaluated
-        // primitives across different delivery roots must share their local
-        // mesh.  One cache per worker rather than one shared behind a mutex —
-        // evaluating inside that mutex is the convoy ADR-052 opens with — and
-        // the pool outlives the waves so the window is the whole run.
         let caches = CachePool::default();
         let queue = Arc::new(RootQueue::new(
             roots,
@@ -1080,7 +952,6 @@ impl E3dModelService {
         loop {
             // Top the pool back up: a worker that found the budget spent
             // returned its permit rather than sit on it, so it has to be
-            // re-launched once the assembler took roots off the front.
             let wanted = crate::fast_model::concurrency::resident_workers(queue.claimable());
             while workers.len() < wanted {
                 workers.push(spawn_generation_worker(
@@ -1094,7 +965,6 @@ impl E3dModelService {
             }
             // Nothing left to claim and nobody running: every root has landed
             // and the drain below took them all on the previous turn.  (A
-            // worker that has finished but was not reaped yet still counts as
             // running here, so its last root cannot be left behind.)
             if workers.is_empty() {
                 break;
@@ -1113,8 +983,6 @@ impl E3dModelService {
             while let Some((root, outcome)) = queue.take_ready() {
                 // A root that cannot be read or evaluated is one dead letter,
                 // not a reason to drop the whole page: a single permanently
-                // broken component would otherwise wedge every batch that
-                // contains it.  The verdict stays sequential and in root order,
                 // so `geometry_workers = 1` reproduces the old run exactly.
                 match outcome {
                     Ok(snapshot) => {
@@ -1139,7 +1007,6 @@ impl E3dModelService {
                 }
                 if slice.is_full(root_budget, element_budget) {
                     // 下游（投影、渲染、写库）没腾出位置时生产端就停在这一句上；这一格的累计用时
-                    // 就是生成被下游拖住的时间（`bench_probe`）。
                     let _deliver_probe = crate::bench_probe::span("gen.deliver");
                     if !slice.deliver(dbnum, source_sesno, &input, sink).await {
                         return Ok(());
@@ -1170,7 +1037,6 @@ impl E3dModelService {
         let mut total = E3dPersistReport::default();
         // Producer-side dead letters are failures of this publication too: the
         // roots they name keep their previously published geometry, and the
-        // caller must still see a non-zero `failed`.
         for (root, error) in std::mem::take(&mut batch.failures) {
             log::error!("e3d-model root {root} was not generated: {error}");
             total.failed += 1;
@@ -1202,15 +1068,9 @@ impl E3dModelService {
     }
 
     /// Generate `roots` and publish them slice by slice, producer and consumer
-    /// running concurrently across a **depth-1 bounded** channel (ADR-041 §8).
-    ///
-    /// The channel does not make the write side faster — publication is
-    /// serial by construction — it moves the producer's wait from "the whole
     /// page is published" to "there is room for one more slice", which is the
-    /// `(P + C) × N → max(P, C) × N` the ADR costs out.  Its depth is the whole
     /// point: an unbounded channel would not block either, at the price of
     /// unbounded memory, and that is the trade the ADR rejected.  At most three
-    /// slices are alive at once — one being published, one buffered, one under
     /// construction — instead of the entire page.
     pub async fn generate_frozen_roots(
         &self,
@@ -1273,9 +1133,6 @@ impl E3dModelService {
                             &batch.index.owners,
                         )?;
                         // 内容签名：DFS 读到的元素（visited）全落在子树里，才证明「子树位置未变 ⇒
-                        // 输出未变」成立——读面越出子树（跟着参照读了别家）的根不给签名，退回版本键。
-                        // 这里只交子树摘要：依赖身份由 preload 侧按冻结令牌组装进键（`panel_signature_input`），
-                        // 生成侧不重复发明一份依赖哈希。
                         let ctx = signature_index
                             .get_or_insert_with(|| PanelSignatureIndex::from_index(&batch.index));
                         if let Some((subtree, subtree_sig)) = ctx.subtree_with_signature(root) {
@@ -1288,7 +1145,6 @@ impl E3dModelService {
                             }
                         }
                         // Mesh files are content addressed. Flush dependencies before
-                        // the queue may acknowledge this envelope after a crash.
                         for mesh in projection
                             .upserts
                             .iter()
@@ -1355,7 +1211,6 @@ impl E3dModelService {
                     Err(error) => {
                         // Stop the producer at its next hand-off rather than
                         // let it keep filling memory for a consumer that is
-                        // already done; its error is the one worth reporting.
                         receiver.close();
                         return Err(error);
                     }
@@ -1371,13 +1226,7 @@ impl E3dModelService {
 
     /// 初始化直写（ADR-077 D4 / D5）的**投影半边**：把生产端交出的一片切片逐根折成
     /// [`ProjectionCommit`]（带回执、无 removals），**不碰** `ModelMemoryStore`、不登记 write-behind、
-    /// 不读任何回执——初始化前库里没有旧行，也没有上一轮可比。渲成 SQL、交模型 lane 是
     /// `model_initial_persist` 与 `dbnum_initialize` 的事。
-    ///
-    /// 死信口径：生产端硬错 = 该根死信，不拦同片的其他根（`BestEffortFallback`）；`Required` 才整片报错。
-    /// 有失败元素的根**不是死信**（GitHub #74，2026-10-27）：初始化是冷根，按 `incomplete_root_policy` 的 `Publish`
-    /// 判决发布幸存件、把没算出来的那几件记进 [`InitialSliceProjection::partial`]——与 [`Self::persist_roots_with`]
-    /// 对冷根的处置同一口径。
     pub(crate) fn project_slice_for_initialization(
         &self,
         batch: GeneratedMemoryBatch,
@@ -1410,7 +1259,6 @@ impl E3dModelService {
                 }
                 // GitHub #74：初始化是冷根（没有回执、没有旧行），`incomplete_root_policy(false, false)` 的判决是
                 // `Publish`——幸存件照发，没算出来的那几件记在 `partial` 里点名。此前这里把整根当死信丢掉，
-                // 一只零长 SCTN 名下的 SJOI 就让同框好杆件一并消失（ams7330 四根 → 整库 lagging）。
                 let failure =
                     crate::data_interface::mdb_route_directory::explain_unregistered_dbs(&format!(
                         "{root_failed} geometry element(s) failed: {:?}",
@@ -1486,23 +1334,8 @@ impl E3dModelService {
     }
 
     /// 刚体前移执行体（ADR-066 B6）的**存储半边**：把「只动摆放」的根从整根重算改成「投影记录左乘
-    /// Δ + 前移回执到 T」，只左乘并提交进内存投影——**生成服务不碰数据库**（登记 / durable flush 由
-    /// 调用方在 batch_worker 里做，见 `run_rigid_motion_units`）。**保守优先**：任一前置不满足就把这根
-    /// 放进 `fallbacks` 退回整根重算，回退永远正确。盒按 D3：纯平移直接加 `t`（`republish_records` 内部走
-    /// `translate_bounds`）；含旋转读回记录自己的网格、顶点乘到新世界系再取紧 AABB
-    /// （[`rigid_motion_mesh_bounds`]），网格读不到 / 没有顶点就回退。`completed` 的根已把左乘后的
     /// 记录与前移到 T 的回执提交进投影，等调用方登记后由 `publish_completed_file_round` 统一刷 durable。
-    /// 开关 `model_transform_cheap_path` 关着时规划器不产 transform 单元，本函数不会被调到。
-    ///
-    /// 幂等（S4b 审核 P0）：transform 不像 regen 天然幂等——动记录之前先过 [`republish_gate`]：
-    /// 回执已在 T（发布成功但回合没收尾的窗口重放）跳过、按已完成计（`replayed`）；回执不在规划
-    /// 基线 S 上（半截状态 / 旧计划 / 别的路径动过它）`Δ` 对不上，回退整根重算。
-    ///
-    /// 落款按 D4「与重生成同款」：回执的 `model_target` 是按 pin@T 现算的（与 regen / 单元级同一条
-    /// `hydrate_published_dependencies → model_target` 路，目录会话沿旧回执补水），且只在设计窗之外
-    /// 每一格都没变时才落（[`rigid_motion_target_at`]）——目录 / 模板 / 生成器 / 细分档任一变了，左乘
     /// 一个 `Δ` 覆盖不了，回退整根重算。于是下一窗 `generation_root_cache_current` 看到的就是一根
-    /// 在 T 上完成的根，与一次 regen 落地后一模一样。
     pub(crate) async fn republish_roots_by_rigid_motion(
         &self,
         dbnum: u32,
@@ -1529,7 +1362,6 @@ impl E3dModelService {
 
     /// [`Self::republish_roots_by_rigid_motion`] 的无锁本体：投影与发布口由调用方注入——生产给全局投影 +
     /// write-behind，门 3 探针（`probe_rigid_motion_gate3_for_window`）给本地投影 + 直接提交，两边跑的是
-    /// 同一段闸 → 目标核对 → 左乘 → 回执。与单元级的 `republish_roots_by_unit_delta_on` 同形；同步 CPU +
     /// 文件 IO，调用方负责在 [`run_blocking`] 里跑。
     pub(crate) fn republish_roots_by_rigid_motion_on(
         &self,
@@ -1542,7 +1374,6 @@ impl E3dModelService {
         let mesh_dir = self.mesh_dir.as_path();
         let mut report = RigidMotionReport::default();
         // 目录会话表整轮共用（与单元级 `produce` 用窗口的 `dependency_sessions` 同形）：
-        // `hydrate_published_dependencies` 已有的键不重开文件。
         let dependency_sessions: DependencySessions =
             Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         crate::fast_model::durable_root_hydrate::install_armed(
@@ -1575,7 +1406,6 @@ impl E3dModelService {
                 continue;
             }
             // 前置：投影完整（记录数与回执相符、mesh 文件都在）且有旧回执可前移。
-            // 持久库上这根已落盘、内存里没有时，`install_armed` 已经尝试装回来；装不上就退回 regen。
             if !store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
                 report.fallbacks.push((
                     root_refno.clone(),
@@ -1638,7 +1468,6 @@ impl E3dModelService {
             };
             let records = store.records_of_root(ProjectionScope::Current, root);
             // 左乘 Δ：纯平移直接加 t；含旋转读回记录自己的网格重算盒（D3），读不到就回退。已在 T 的记录
-            // （嵌套根共有、同窗别的根落的、窗口重放）按记录的闸放过、不再乘（S4b §9 B8 首跑那条红）。
             let moved = match republish_records(
                 records,
                 anchors,
@@ -1687,22 +1516,9 @@ impl E3dModelService {
     }
 
     /// 单元级发布执行体（ADR-080 D4 / D5 / D8）：每一根**先过闸，再要局部产出，再以 `Partial` 提交发布**。
-    ///
-    /// 顺序钉死为 闸 → 产出 → 提交（实施约束 5，与 [`Self::republish_roots_by_rigid_motion`] 同序）。
-    /// 局部清单不像 regen 天然幂等——它只对「投影还停在规划基线 S」的根成立：回执已在 T 是窗口重放
-    /// （发布成功但回合没收尾就崩），再叠一次就是把 T 的记录当 S 的去删 / 改；回执既不在 S 也不在 T 是
-    /// 半截状态或别的路径动过它，`plan_update(S→T)` 算出的清单对不上记录。两者都在**读任何记录、
-    /// 求任何几何之前**判掉：前者跳过、按已完成计（`replayed`），后者回退整根 regen（`fallbacks`）。
-    ///
-    /// `produce` 给出这根的局部产出——接上 `execute_plan` 之前由调用方提供，接上之后就是它；报错即
-    /// 回退（D8：任何一件失败 → 整根 regen，记原因，不静默）。回执的 `manifest_hash` / `geometry_count`
-    /// 由存储在写锁里盖（D5），这里只填 `source_sesno = T` / `model_target` / `published_via = "unit"`。
     /// 与刚体路同一把 `db_generation_lock`、同一道 `ensure_not_older_than_persisted`（D4：不新增锁）。
-    ///
     /// 执行体与 `produce`（`plan_update` / `execute_plan` / 烘焙）都是同步的 CPU 活，在 [`run_blocking`]
     /// 里跑：多线程运行时让出当前 tokio 工作线程，锁照握着（同一把 `db_generation_lock` 下只有这一个
-    /// 写者，让出线程不放锁）。生产调用点是 `batch_worker::run_unit_publish_units`（开关
-    /// `model_unit_level_publish`，D9，2026-10-14 起默认开；2026-09-16 首版时为关）。
     pub(crate) async fn republish_roots_by_unit_delta(
         &self,
         dbnum: u32,
@@ -1730,13 +1546,7 @@ impl E3dModelService {
     }
 
     /// [`Self::republish_roots_by_unit_delta`] 接上真生产方（[`UnitDeltaProducer`]）：一窗 S→T 的
-    /// `plan_update` 算一次，逐根切子计划执行。每个 unit 的 `source_start_sesno` 必须就是这一窗的 S——
-    /// 闸对回执用的基线与生产方切计划用的基线要是同一个，否则闸放行的记录与 delta 对的不是同一版。
-    ///
-    /// 生产方**惰性**打开：第一根过了闸才 `open`（两端 `DbSet` + `plan_update`，同步 CPU 活，随执行体一起
     /// 在 [`run_blocking`] 里跑）——整窗都是重放 / 回退时一份计划都不算；打开失败的原因记一次、之后每根
-    /// 原样回退（D8），不反复开。生产调用点是 `batch_worker::run_unit_publish_units`（D9）；真库探针
-    /// `probe_unit_publish_one_root_against_regen` 走它的无锁本体。
     pub(crate) async fn republish_roots_by_unit_delta_from_window(
         &self,
         dbnum: u32,
@@ -1764,15 +1574,7 @@ impl E3dModelService {
     }
 
     /// 这个库当前会话下的全部生成根：**每个 ZONE 一根**（文件侧枚举，一行库都不读）。
-    ///
-    /// 整库重生成用它把根取齐，再交给 [`Self::generate_and_persist_roots`]。根只到 ZONE，
-    /// **不上溯 SITE**（2026-09-14 定）：SITE 只拥有 ZONE，几何都在某个 ZONE 之下，上溯只会造出
-    /// 一个罩住别的 ZONE 根的 SITE 根——它那一片的整片删会把邻居刚落一半的行抹掉。文件顶层
     /// （WORL）曾是这里的根：7997 上一个 WORL 装着全部 52,373 件，生成并行度为 0、渲成 66 MB
-    /// 撞事务硬顶；按 ZONE 取 142 根之后生成快 1.5–1.9×（几何闸利用率 6% → 39%），最大一根只占
-    /// 10%，回读逐字相同（`docs/plans/2026-09-14-zone-partitioned-model-persistence-dev-plan.md`）。
-    /// 想量文件顶层那一档，用 [`Self::top_level_roots_of`]。
-    ///
     /// 库里一个 ZONE 都没有（不是 DESI 库、或空设计库）按错误上抛，不静默生成零根。
     /// 此前并排有一个 `generate_dbnum` 自己取根再直落 [`Self::generate_refs`]，那是逐根串行、
     /// 不过几何并发闸的老形态；生产（`model_refresh`）从来不走它，只有烟测在用。已退役。
@@ -1793,12 +1595,8 @@ impl E3dModelService {
     }
 
     /// 给已有库补显示用粗网格（ADR-096，`POST /api/v1/mesh-lod1/backfill`）。
-    ///
     /// 交付单元根按初始化同一条路从文件枚举（[`Self::initialization_roots`]）；每根在几何闸下 L0
     /// **只求值、只算身份**——不写 L0、不算房间、不碰库——再按盘分拣，只对既没有粗网格也没有标记的键
-    /// 粗精度重求（`mesh_lod1::backfill_lod1_root`）。开着 `AIOS_MESH_LOD1` 的生成会顺手产粗网格，
-    /// 这条路是给开关之前就生成好的库补课用的。一根失败只记账、不中断；`progress(done, total)`
-    /// 每根回调一次。
     pub async fn backfill_lod1(
         &self,
         dbnum: u32,
@@ -1857,11 +1655,7 @@ impl E3dModelService {
     }
 
     /// 初始化（ADR-077 D6）的交付单元根：**从文件枚举**，一行库都不读。
-    ///
     /// 与 `model_dbnum_ensure::capture_snapshot` 同一条路（`enumerate_generation_roots` 从文件顶层
-    /// 元素往下走、按配置的交付单元类型收根），只是 `DbSet` / 索引复用本服务的生成输入缓存——随后
-    /// `produce_slices` 读的就是同一份。此前 `manual_update::load_baseline_nodes` 分页读 `pe` 表来
-    /// 枚举，那是初始化里属性面与模型面唯一的串行点。
     pub(crate) fn initialization_roots(
         &self,
         dbnum: u32,
@@ -1893,10 +1687,6 @@ impl E3dModelService {
     }
 
     /// 这个库当前会话的文件顶层元素（owner 缺席 / 指向自身 / 不在索引里——通常就是 WORL，
-    /// 外加 MNUM / DBMETA 这类簿记根）。
-    ///
-    /// 这是 [`Self::generation_roots_of`] 2026-09-14 之前的取根口径，只留给烟测对照
-    /// （`e3d_persist_smoke --roots file`）：一个 WORL 一根意味着整库一笔生成、零并行。
     pub async fn top_level_roots_of(&self, dbnum: u32) -> anyhow::Result<Vec<String>> {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
@@ -1911,10 +1701,6 @@ impl E3dModelService {
     }
 
     /// 当前源会话里 noun 为 `noun` 的全部元素，按文件扫描序。
-    ///
-    /// 只读文件头（`ScanTier::Header`），按 noun hash 比对，不为每个元素反查名字——整库 17 万个
-    /// 元素扫一遍只为挑出一百多个 ZONE。[`Self::generation_roots_of`] 与烟测的 `--roots site`
-    /// 共用这一段。
     pub fn elements_with_noun(&self, dbnum: u32, noun: &str) -> anyhow::Result<Vec<RefNo>> {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
@@ -1931,10 +1717,6 @@ impl E3dModelService {
     }
 
     /// 解析侧的层级快照：这个库当前源会话里每个元素的 `(refno, owner, noun)`。
-    ///
-    /// 只读文件头（`ScanTier::Header`），不生成、不碰库。给 `e3d_persist_smoke --analyze` 做
-    /// 「按哪一层分组落库」的数据分析用——投影记录只带祖先 refno 链，不带祖先的 noun，
-    /// 要知道链上哪一个是 SITE / ZONE 只能回文件问。
     pub fn hierarchy_of(&self, dbnum: u32) -> anyhow::Result<Vec<(RefNo, RefNo, String)>> {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
@@ -1951,10 +1733,7 @@ impl E3dModelService {
 
     /// Generate one root at an exact source session without reading or writing
     /// the persisted model projection.
-    ///
-    /// A root that the session's element index does not contain fails **before**
     /// geometry evaluation with [`SnapshotSourceError::RootNotInSession`], so a
-    /// caller can tell "this refno did not exist at that session" apart from
     /// "its geometry could not be generated" by type instead of by message text.
     pub async fn generate_snapshot_source(
         &self,
@@ -1977,13 +1756,7 @@ impl E3dModelService {
     }
 
     /// 实时历史几何的计算源（设计 §1.3）：与 [`Self::generate_snapshot_source`] 同一段求值
-    /// （[`compute_snapshot_source`]），区别只有三处：
-    ///
     /// - **不拿** `db_generation_lock`：纯读源文件、不写投影，没有要护的发布链；
-    /// - 输入取自只给历史用的 [`HistoricalInputLru`]，不挤掉当前模型那份 `generation_input`；
-    /// - DFS 带钩子（[`crate::fast_model::cancel::HistoryHooks`]）：取消或超过元素上限时中途返回
-    ///   [`RealtimeComputeError::Stopped`]。
-    ///
     /// 同步阻塞（冷输入要扫索引、建 `DbSet`，求值要三角化），调用方放在 `spawn_blocking` 里跑。
     pub fn realtime_compute_source(
         &self,
@@ -2016,7 +1789,6 @@ impl E3dModelService {
             locator,
             project_files: Arc::new(HashMap::new()),
             // 显式文件清单不是 MDB 的成员清单：清单里没有的库是「没给」，说不出它在不在 MDB 里，
-            // 引用到它照旧报错。
             mdb_dbnums: None,
             dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -2039,8 +1811,6 @@ impl E3dModelService {
         let pin = self.pin(dbnum)?;
         // The window's right end is an explicit timepoint (ADR-054 Q2): open the
         // file at exactly that session instead of demanding that the current pin
-        // happens to equal it. A newer session already published for this
-        // database means the window has been superseded, not that it failed.
         if let Some(newer) = persisted_session_newer_than(dbnum, target_sesno).await? {
             log::info!(
                 "e3d-model window {base_sesno}..{target_sesno} for dbnum {dbnum} is already covered by published session {newer}; nothing to apply"
@@ -2058,8 +1828,6 @@ impl E3dModelService {
                 bail!("e3d-model incremental generation failed for {failed} element(s)");
             }
             // An incremental delta is only a candidate until every affected
-            // element was evaluated. Publishing a partial delta could delete
-            // valid geometry from the last complete snapshot.
             return Ok(E3dPersistReport {
                 failed,
                 generation_report,
@@ -2159,7 +1927,6 @@ impl E3dModelService {
             })
             .collect::<Vec<_>>();
         // A production batch is one reuse window: identical evaluated catalogue
-        // primitives across different delivery roots must share their local mesh.
         let mut catalogue_mesh_cache = CatalogueMeshCache::default();
         let mut lod1_cache =
             crate::fast_model::mesh_lod1::lod1_enabled().then(CatalogueMeshCache::default);
@@ -2227,9 +1994,6 @@ impl E3dModelService {
             if let Some(failure) = failure {
                 if incomplete == IncompleteRoot::Discard {
                     // Best-effort generation may report successful siblings next
-                    // to failed elements. Publishing that partial manifest would
-                    // delete the missing GeometryIds, so retain the previous
-                    // complete root.
                     let root_skipped = snapshot.report.skipped.len();
                     generation.merge(snapshot.report);
                     total.failed += root_failed;
@@ -2241,8 +2005,6 @@ impl E3dModelService {
                     continue;
                 }
                 // Published partial: the root lands with the elements that did
-                // evaluate, and says so.  `failed` still counts every element
-                // that did not, so `/health` and the ensure receipt keep the
                 // omission on the books instead of calling this a clean root.
                 log::warn!(
                     "e3d-model root {root} publishing {} element(s) of an incomplete candidate; {root_failed} did not evaluate",
@@ -2257,7 +2019,6 @@ impl E3dModelService {
             let removals = whole_root_removals(&prior[root_index], &snapshot.elements)?;
             generation.merge(snapshot.report);
             // Catalogue resolution during generation may have discovered
-            // cross-database dependencies that were not in watermark pins.
             publication.model_target =
                 Some(self.model_target(dbnum, source_sesno, dependency_sessions)?);
             let carried_room = snapshot.room;
@@ -2272,7 +2033,6 @@ impl E3dModelService {
                 &index.owners,
             )?;
             // bake 时算好的房间边随这一根的回执走（B/T3）：只有整根重生成这一条路带；清单没变、几何一条不重写的
-            // 那种回执也带——边对着同一份构件集，flush 时照样能用。
             let projected_lines =
                 project_baked_lines(root, dbnum, source_sesno, baked_lines, &index.owners)?;
             if let Some((_, receipt)) = commit.receipt.as_mut() {
@@ -2293,9 +2053,6 @@ impl E3dModelService {
         if total.failed == 0 || cohort_was_empty {
             // One generate_roots call is one projection cohort: an OWNER move
             // (old root cleanup + new root takeover) and a PIPE expansion
-            // containing several BRANs land in the store together. A cold
-            // process store has no old ownership to preserve, so complete
-            // siblings may still land when another root cannot be generated.
             super::model_write_behind::publish(commits)?;
             for report in prepared_reports {
                 total.merge_counts(report);
@@ -2303,10 +2060,6 @@ impl E3dModelService {
         } else {
             // On a warm projection, committing only the roots that happened to
             // generate could delete an element from its old root while its new
-            // (failed) root never publishes it. Keep the established cohort
-            // atomic and report every held sibling explicitly instead of
-            // letting an upper layer mistake an uncommitted candidate for
-            // success.
             let failed = total
                 .failed_roots
                 .iter()
@@ -2325,7 +2078,6 @@ impl E3dModelService {
             }
         }
         // 两道门判不画的那几根在这里离开生成层：报告里有点名账，回执与日志靠它才说得出
-        // 「少的是哪一根」。渲染在序列化之前，`generation` 之后就被 JSON 吃掉了。
         total.tubes_not_drawn = generation.implied_tubes.not_drawn_line();
         total.generation_report = serde_json::to_value(generation)?;
         Ok(total)
@@ -2347,18 +2099,13 @@ impl E3dModelService {
 
     /// Every design database of the current MDB as `(dbnum, file, source session)`,
     /// the session being the one generation would read right now (ADR-054 Q1).
-    ///
     /// `None` = 未钉住的成员此刻问不出最新会话（文件不在、被占、会话头读挂）。**不让调用方整个失败**：
     /// 唯一的调用方是 P4 设计引用级联（`window_root_plan` 的窗口规划），`None` 交给反查按「文件最新」
-    /// 自己去开——开得了，读到的就是生成此刻会读的那个会话；开不了，记进 `unreadable_dbs`，整窗按
-    /// 计划 §2 原则 3 退化（已持久化的根全部重算）并在回执点名。2026-09-30 P4 翻默认开（GitHub #32）
-    /// 时补的：此前这里一个成员问不出会话，`?` 就让**每一个**设计库的窗口规划一起报错。
     pub(crate) fn design_sources(&self) -> Vec<(u32, PathBuf, Option<u32>)> {
         design_members(&self.pins, |pin| self.source_session(pin))
     }
 
     /// The session a database is generated from (ADR-054 Q1): an explicit pin
-    /// wins; an unpinned database means the file's latest session right now.
     pub(crate) fn source_session(&self, pin: &DbPin) -> anyhow::Result<u32> {
         match pin.sesno {
             Some(sesno) => Ok(sesno),
@@ -2390,13 +2137,9 @@ impl E3dModelService {
                 dbnum,
                 db_type: db_type.to_string(),
                 // 记普通写法：冻结源服务的 pin 是 canonicalize 过的 `\\?\` 长路径，普通 MDB 服务的不是，
-                // 同一个文件不该在回执里有两种写法（[`plain_file_path`]）。
                 file: plain_file_path(file),
                 session,
                 // 身份是冻结锚（ADR-089 D2）：稳定文件 id + 库号 / 类型 + 会话 + 该会话两页的 sha256。此前记的是
-                // 路径 + 长度 + mtime + 会话（`model_file_identity_digest`），而 E3D 每次会话都改写每个打开库的文件头，
-                // mtime 一漂、摘要就变：按需显示把每个回执判过期，刚体 / 单元级的目录项核对也跟着回退（GitHub #65）。
-                // 字典项会话位 0，取文件最新会话的锚。
                 digest: match self.frozen_file_digests.get(&(dbnum, session)) {
                     Some(digest) => digest.clone(),
                     None => crate::data_interface::frozen_source::model_file_identity(
@@ -2449,8 +2192,6 @@ impl E3dModelService {
         // 字典库（DICT）也是几何的不可变输入：`build_set` 把 MDB 声明的字典库挂进 `DbSet`
         // （`7d8e88c29`），目录表达式里的 UDA 从此按字典的键求值（e3d-io `9508ac4`，
         // `( :HXYsize[2] )` 一类）——字典换一版，同一段目录程序可能求出别的数。身份按文件
-        // （长度 + 修改时间）记，会话位固定 0：字典库由 `add_db` 预开、不经 `E3dDbResolver`
-        // 懒开，没有谁往 `dependency_sessions` 里记它，让它跟会话走只会在两次算目标之间漂。
         for pin in self
             .pins
             .iter()
@@ -2495,7 +2236,6 @@ impl E3dModelService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for dependency in &published.catalogue {
             // 目标里的字典库（DICT）按文件记身份、会话位固定 0（见 `model_target`），
-            // 不进依赖会话表——开它只为读一个不会用到的会话号。
             if !dependency.db_type.eq_ignore_ascii_case("CATA") {
                 continue;
             }
@@ -2531,8 +2271,6 @@ impl E3dModelService {
     /// Open the MDB's DESI files as one `DbSet`, pinning `target_dbnum` at
     /// `target_sesno` (`None` = the file's latest session) and every other
     /// database at its current pin.  Catalogue databases resolve lazily through
-    /// `E3dDbResolver`.  The increment planner uses it for the `DbSet@S` /
-    /// `DbSet@T` pair (`window_root_plan`).
     pub fn build_set(
         &self,
         target_dbnum: u32,
@@ -2569,13 +2307,9 @@ impl E3dModelService {
             }),
         )?;
         // 池级元素缓存（[`crate::options::model_element_cache`]，**默认开**）。
-        // `DbSet::element` 每次造新句柄，于是 owner 链上溯与目录链走查会把同一批祖先、
         // 同一批目录件反复查索引反复解析（AMS 7999 实测：15,968 个元素跑出 537 万次点查、
-        // 264 s，占生成 CPU 的 85%；开着之后生成 71.0 → 3.84 s）。关掉只是慢回去，
         // 落下去的行逐字不变——它换的是内存（7997 峰值 768 MB → 1.55 GB），所以留了关位。
-        // 元素数上限（[`crate::options::model_element_cache_max_entries`]，d-149，
         // 默认 200,000；**写 0 才是不限**）：
-        // 满了整张清、下一次读再从文件装——产物仍逐字不变，只是清空之后那一小段重新变冷。
         let set = if crate::options::model_element_cache() {
             set.with_element_cache_limit(crate::options::model_element_cache_max_entries())
         } else {
@@ -2590,7 +2324,6 @@ impl E3dModelService {
         };
         let set = Arc::new(set);
         // 先把 ~28 个成员 pin 解析成 `DbFilePin`（纯内存），再并发 `add_db`：
-        // `OpenDb::open` 的远端开库是大头且不碰共享态，`dbs` 写锁只罩住登记那一下。
         // MDB 成员 dbnum 唯一，并发登记不存在「同号后写覆盖」的顺序问题。
         // CATA identity belongs to the project-aware locator.  Preloading a
         // watermark path here can shadow the resolver with a same-dbnum file
@@ -2630,8 +2363,6 @@ impl E3dModelService {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         // 开库走专用池（与 [`Self::build_topology_set`] 同一份），不占 rayon 全局池：
-        // 全局池上的 `into_par_iter` 会与生成、模型面其它 rayon 任务抢线程，一次窗口规划
-        // 把 ~28 个远端开库摊在全局池上，等于把整条流水线一起拖住（GitHub #159）。
         use rayon::prelude::*;
         shadowed_header_pool().install(|| {
             pins_to_open
@@ -2700,7 +2431,6 @@ impl E3dModelService {
 /// Lightweight hash planner for `room_resident::preload_panel_projection`:
 /// computes the exact same SHA-256 hash as
 /// [`E3dModelService::initialization_target_hash`] from frozen tokens and
-/// `DICT` identities without constructing `E3dModelService` or opening
 /// unrelated MDB files when `room-input-cache` hits.
 pub(crate) struct InitializationTargetPlanner {
     pub(crate) base_pins: Vec<DbPin>,
@@ -2861,7 +2591,6 @@ impl InitializationTargetPlanner {
 /// Shared round-level verified initialization inventory: verifies shared
 /// dependencies (`CATA`/`DICT`/non-DESI) once concurrently and lets each
 /// missing-cache room file construct an [`E3dModelService`] without reopening
-/// all dependencies per file.
 pub(crate) struct VerifiedInitializationInventory {
     pub(crate) uda: Option<Arc<e3d_io::uda_catalog::UdaCatalog>>,
     pub(crate) base_pins: Vec<DbPin>,
@@ -2957,13 +2686,9 @@ impl VerifiedInitializationInventory {
 /// Resolve the configured MDB once into the source pins and dependency locator
 /// used by both current and historical generation.  Current projection replaces
 /// the returned pins with watermark-pinned DESI pins, while historical generation
-/// keeps these paths and selects a session per request.
 /// 当前 MDB 声明的字典库合成的一份 UDA 定义表，按 `CURD` 序合并。
-///
 /// 名单走 [`mdb_membership::MdbMembership::dictionary_paths`]，不扫项目目录：MDB 是跨项目的，
 /// `AvevaMarineSample /ALL` 声明的六个字典库有四个在 `AvevaCatalogue` 与 `SCB` 底下，
-/// 猜错不报错，而少一个字典库跟「这个 UDA 没值」长得一模一样。
-///
 /// 读不出来**不拦生成**：几何目前一格都不靠 UDA，为一份读不开的字典库把整轮生成判死
 /// 是更坏的交换。但它也不能没声音——问题原样进 `log::warn!`。
 pub(crate) fn current_uda_catalog() -> Option<Arc<e3d_io::uda_catalog::UdaCatalog>> {
@@ -2988,13 +2713,9 @@ pub(crate) fn current_uda_catalog() -> Option<Arc<e3d_io::uda_catalog::UdaCatalo
 }
 
 /// 当前 MDB 的成员库号全集，给 [`E3dDbResolver`] 判断「引用指到的库在不在 MDB 里」。
-///
 /// 成员 = CURD 声明的库——**有没有绑到文件都算**，声明了没文件是部署问题，不是「不在 MDB 里」——加上已收下的
 /// 补充成员（ADR-095），再加上 `extra_element_dbnums` 配置里写的每一个号：写了却没收下（没文件、类型不对）
-/// 同样是配置问题。
-///
 /// `None` = 说不出全集：声明里有条目没能落成成员（[`mdb_membership::MdbMembership::declaration_complete`]），
-/// 清单可能少库，「不在清单里」就不等于「不在 MDB 里」。这时一律按不知道处理，引用到解析不出的库照旧报错。
 pub(crate) fn mdb_member_dbnums(
     membership: &mdb_membership::MdbMembership,
     configured_extras: &[u32],
@@ -3191,8 +2912,6 @@ pub(crate) fn current_mdb_source_inventory() -> anyhow::Result<(
 )> {
     let option = aios_core::get_db_option();
     // 与下面成员清单的 `get()` 同一口径：拿最近一次权威解析（startup / SYST 刷新 /
-    // 重挂 / 兜底都会刷新 `latest` 缓存）的监控目录计划。这里不是重做时刻，
-    // `plan_watch_dirs` 会把搜索根真扫一遍——探针路径上每任务一次的远程 IO。
     let watch_dirs = crate::data_interface::mdb_closure::latest_for(option).watch_dir_plan();
     crate::data_interface::project_paths::record_watch_dir_owners(&watch_dirs);
     let (pins, files, mut project_files, mdb_dbnums, membership) =
@@ -3234,12 +2953,7 @@ pub(crate) fn design_members(
     session: impl Fn(&DbPin) -> anyhow::Result<u32> + Sync,
 ) -> Vec<(u32, PathBuf, Option<u32>)> {
     // 会话解析要逐成员开库文件问最新会话：远端共享上一轮实测 ~2s/成员串行。
-    // `par_iter` 的 collect 保持 pins 顺序，产物与串行版逐字一致。
-    //
     // 问不出的成员交 `None`（调用方按「文件最新」自己开，开不了再记 `unreadable_dbs`），
-    // 但**必须点名**：过去这里 `.ok()` 把原因整个丢掉，现场只看得见「这个库没参与反查」，
-    // 看不出是文件被占、不在盘上还是会话头读挂（GitHub #159）。每个失败成员报一次，
-    // 同一库同一条原因只报一次（逐库循环里会反复进来）。
     use rayon::prelude::*;
     pins.par_iter()
         .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
@@ -3254,7 +2968,6 @@ pub(crate) fn design_members(
 }
 
 /// `design_members` 里某个成员问不出会话时的告警，按 `(dbnum, 文件)` 去重。
-///
 /// `log::warn!` + `eprintln!` 双打：只有 log 的话现场控制台看不见（与
 /// [`crate::data_interface::project_paths::warn_unattributed_once`] 同一条纪律）。
 pub(crate) fn warn_design_member_session_once(dbnum: u32, file: &Path, error: &anyhow::Error) {
@@ -3280,11 +2993,8 @@ pub(crate) fn warn_design_member_session_once(dbnum: u32, file: &Path, error: &a
 }
 
 /// 目录文件的选法（GitHub #47）：生成读哪一份、MDB 声明的是哪一份。与 [`E3dDbResolver`] 同一张 locator、
-/// 同一份项目副本表、同一个函数（[`select_dependency_file`]），只是不开库、不读 schema。
-///
 /// 同一个 CATA 库号在闭包里有几份文件时，设计库所在项目里那份才是它的模型真读的（AMS `/ALL` 实测：ACP 的
 /// 设计库读 `acp7000`、AMS 的读 `ams7355`，MDB 声明的却是 `ams7000` / `aps7355`）。目录版本核对拿它比会话、
-/// 在它上面收窗、给它盖落款——不拿 MDB 声明那份去比别的文件记下的会话号。
 pub(crate) struct CatalogueFileChoice {
     pub(crate) locator: InMemoryCataLocator,
     pub(crate) project_files: ProjectDbFiles,
@@ -3441,7 +3151,6 @@ pub(crate) fn generate_snapshot_from_set_with_hooks(
 
 /// 单根快照的求值本体：Legacy 快照源（空钩子、当前模型输入、外面套 `db_generation_lock`）与
 /// 实时计算源（历史钩子、历史输入缓存、不拿锁）共用这一段，两路求值代码一致（Requirement 6.15）。
-///
 /// 根不在那一会话的元素索引里，在求几何**之前**以 [`SnapshotSourceError::RootNotInSession`] 退出。
 pub(crate) fn compute_snapshot_source(
     input: &GenerationInput,
@@ -3475,12 +3184,8 @@ pub(crate) fn compute_snapshot_source(
 }
 
 /// One evaluated element, reduced to what publication actually needs.
-///
 /// Triangulation, the SHA-256 content id and the mesh file write all happen
-/// while building this, so the `Manifold` — a world-space f64 CSG solid, the
-/// fattest representation on the chain — dies where it was computed instead of
 /// riding into the serial publication step.  What is left is a mesh id, two
-/// boxes and the element's own metadata.
 
 #[cfg(test)]
 mod tests;

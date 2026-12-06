@@ -1,10 +1,7 @@
 //! 显示用粗网格的回填接口（ADR-096）：`POST /api/v1/mesh-lod1/backfill` 起任务、
 //! `GET /api/v1/mesh-lod1/backfill/{id}` 看进度与账。回填本身在
 //! [`aios_database::fast_model::mesh_lod1`] 与 `E3dModelService::backfill_lod1`，这里只做校验、登记和取回。
-//!
 //! 为什么要有它：开着 `AIOS_MESH_LOD1` 的生成会顺手产粗网格，但开关之前就生成好的库一个粗网格
-//! 都没有，而缓存命中的根不会再生成。整库重生成太贵；这条路只求值、只写 `lod1-v1/`，L0 与库
-//! 一个字节都不动。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -47,7 +44,6 @@ pub(crate) fn normalize_dbnums(dbnums: Vec<u32>) -> Result<Vec<u32>, ApiError> {
 }
 
 /// 一次回填的任务终态：有根失败或有件写失败算 `partial`，否则 `succeeded`。库级失败也算 partial——
-/// 别的库照补了。
 pub(crate) fn final_state(report: &Lod1BackfillReport) -> TaskState {
     if report.roots_failed > 0 || report.bake.failed > 0 || !report.dbnums_failed.is_empty() {
         TaskState::Partial
@@ -62,9 +58,7 @@ pub async fn backfill_start(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     resolve_identity(&state, &req.identity)?;
     if !lod1_enabled() {
-        return Err(ApiError::precondition(
-            "本进程没开 AIOS_MESH_LOD1：不产粗网格，也不回填",
-        ));
+        return Err(ApiError::precondition("本进程没开 AIOS_MESH_LOD1：不产粗网格，也不回填"));
     }
     let dbnums = normalize_dbnums(req.dbnums)?;
     if backfill_busy(state.tasks) {
@@ -132,10 +126,7 @@ async fn run_backfill(
     Ok(total)
 }
 
-pub async fn backfill_get(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
+pub async fn backfill_get(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let entry = state
         .tasks
         .get(&id)
@@ -161,10 +152,7 @@ mod tests {
 
     #[test]
     fn dbnums_are_deduplicated_sorted_and_never_empty() {
-        assert_eq!(
-            normalize_dbnums(vec![7999, 7997, 7997]).unwrap(),
-            vec![7997, 7999]
-        );
+        assert_eq!(normalize_dbnums(vec![7999, 7997, 7997]).unwrap(), vec![7997, 7999]);
         let error = normalize_dbnums(Vec::new()).unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
@@ -174,36 +162,20 @@ mod tests {
         let clean = Lod1BackfillReport {
             dbnums: vec![7997],
             roots: 3,
-            bake: Lod1Bake {
-                written: 2,
-                reused: 5,
-                ..Default::default()
-            },
+            bake: Lod1Bake { written: 2, reused: 5,..Default::default() },
             ..Default::default()
         };
         assert_eq!(final_state(&clean), TaskState::Succeeded);
         assert_eq!(
-            final_state(&Lod1BackfillReport {
-                roots_failed: 1,
-                ..clean.clone()
-            }),
+            final_state(&Lod1BackfillReport { roots_failed: 1,..clean.clone() }),
             TaskState::Partial
         );
         assert_eq!(
-            final_state(&Lod1BackfillReport {
-                bake: Lod1Bake {
-                    failed: 1,
-                    ..clean.bake
-                },
-                ..clean.clone()
-            }),
+            final_state(&Lod1BackfillReport { bake: Lod1Bake { failed: 1,..clean.bake },..clean.clone() }),
             TaskState::Partial
         );
         assert_eq!(
-            final_state(&Lod1BackfillReport {
-                dbnums_failed: vec![(8000, "no such dbnum".to_string())],
-                ..clean
-            }),
+            final_state(&Lod1BackfillReport { dbnums_failed: vec![(8000, "no such dbnum".to_string())],..clean }),
             TaskState::Partial
         );
     }

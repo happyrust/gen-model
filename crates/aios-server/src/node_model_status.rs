@@ -1,11 +1,7 @@
 //! `GET /api/v1/node/model-status`（spec §4.5.3，ADR-099）：一个节点的模型状态与生成预检。
-//!
 //! 只读、不落库。判定、文件侧的计算与缓存都在 [`aios_database::fast_model::node_model_status`]，这里只做四件事：
 //! 解 `refno`、拿到直连树、给「数据」一块备好房间初始化门与执行范围的取法（[`LiveProbes`]）、
-//! 把那边的三种失败按码映到 HTTP。
-//!
 //! `POST /api/v1/node/data-ingest`（Spec 041，ADR-103）：人确认后带出节点所属库。同一套解析、取法与错误映射；
-//! 只读检查走到 `would_enqueue` 才扫描入队（人工执行那份扫描的节点来源），其余结论原样回 200。
 
 use std::sync::Arc;
 
@@ -80,9 +76,7 @@ impl Probes for LiveProbes<'_> {
         }
     }
 
-    fn data_incremental(&self) -> bool {
-        aios_database::options::data_incremental()
-    }
+    fn data_incremental(&self) -> bool { aios_database::options::data_incremental() }
 }
 
 /// 进程内复用（供 HTTP 与 Python 绑定同源调用）：按给定 `AiosDBManager` 组装生产取法后执行节点模型状态与预检。
@@ -125,11 +119,7 @@ pub async fn node_data_ingest(
         prerequisites: Vec::new(),
     };
     let tree = direct_tree(&state).await?;
-    let probes = LiveProbes {
-        mgr: &state.mgr,
-        project: &identity.project,
-        mdb: &identity.mdb,
-    };
+    let probes = LiveProbes { mgr: &state.mgr, project: &identity.project, mdb: &identity.mdb, };
     aios_database::fast_model::node_model_status::node_data_ingest(tree, node, &probes, |dbnum| {
         state
             .mgr
@@ -151,11 +141,7 @@ fn parse_node(refno: Option<&str>) -> Result<RefNo, ApiError> {
 
 async fn direct_tree(state: &AppState) -> Result<Arc<DirectTreeService>, ApiError> {
     state.direct_tree.get().await.map_err(|error| {
-        ApiError::coded(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "SOURCE_NOT_FOUND",
-            format!("{error:#}"),
-        )
+        ApiError::coded(StatusCode::SERVICE_UNAVAILABLE, "SOURCE_NOT_FOUND", format!("{error:#}"))
     })
 }
 
@@ -164,13 +150,9 @@ mod tests {
     use super::*;
 
     fn error(code: &'static str) -> NodeStatusError {
-        NodeStatusError {
-            code,
-            message: "why".to_owned(),
-        }
+        NodeStatusError { code, message: "why".to_owned(), }
     }
 
-    /// 三种失败各回各的状态，码原样带出去（spec §4.5.3 的错误表）。
     #[test]
     fn computation_errors_map_to_their_http_statuses() {
         for (code, status) in [
@@ -188,7 +170,6 @@ mod tests {
         assert_eq!(api.code, "INVALID_REFNO");
     }
 
-    /// 查询串里没有 `refno` 也解得出请求体：缺参由 handler 回 `INVALID_REFNO`，不落到框架的纯文本 400。
     #[test]
     fn a_missing_refno_still_deserializes() {
         let req: NodeModelStatusReq = serde_json::from_str("{}").expect("空查询");
@@ -198,7 +179,6 @@ mod tests {
         assert_eq!(req.refno.as_deref(), Some("24381/535"));
     }
 
-    /// 新接口与预检同一套记录号解析：缺、空都回 `INVALID_REFNO`。
     #[test]
     fn both_endpoints_parse_the_refno_the_same_way() {
         for raw in [None, Some(""), Some("  ")] {
@@ -209,7 +189,6 @@ mod tests {
         assert!(parse_node(Some(" 24381/535 ")).is_ok());
     }
 
-    /// 新接口只挂在 POST 上、只挂一次。
     #[test]
     fn the_new_endpoint_is_routed_once_as_a_post() {
         let routes = include_str!("lib.rs");

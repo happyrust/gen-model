@@ -22,44 +22,23 @@ pub trait ElementAttributes: Send + Sync {
     }
     fn dbnum_of(&self, refno: RefU64) -> Option<u32>;
     fn name_of(&self, refno: RefU64) -> Option<String>;
-    fn spec_value_of(&self, _refno: RefU64) -> i64 {
-        SPEC_VALUE_OTHER
-    }
-    fn unit_root_of(&self, _refno: RefU64) -> Option<UnitRoot> {
-        None
-    }
-    fn noun_of(&self, _refno: RefU64) -> Option<String> {
-        None
-    }
-    fn attr_string_of(&self, _refno: RefU64, _key: &str) -> Option<String> {
-        None
-    }
+    fn spec_value_of(&self, _refno: RefU64) -> i64 { SPEC_VALUE_OTHER }
+    fn unit_root_of(&self, _refno: RefU64) -> Option<UnitRoot> { None }
+    fn noun_of(&self, _refno: RefU64) -> Option<String> { None }
+    fn attr_string_of(&self, _refno: RefU64, _key: &str) -> Option<String> { None }
     /// 属主链上首个指定 `noun`（如 `"SITE"` / `"ZONE"` / `"PIPE"`）祖先的 `(refno, name)`。
-    fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> {
-        None
-    }
+    fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> { None }
     /// 直接属主（`OWNER`），用于沿父级链折叠方向矩阵。
-    fn owner_of(&self, _refno: RefU64) -> Option<RefU64> {
-        None
-    }
+    fn owner_of(&self, _refno: RefU64) -> Option<RefU64> { None }
     /// 直接子元素 `(refno, uppercase_noun)` 列表；用于采集墙板名下未入正体空间树的负几何孔洞（#428）与遍历 `ISPE` 选型树（#426）。
-    fn children_of(&self, _parent: RefU64) -> Vec<(RefU64, String)> {
-        Vec::new()
-    }
+    fn children_of(&self, _parent: RefU64) -> Vec<(RefU64, String)> { Vec::new() }
     /// 按 E3D 保温等级规范 `ISPE`（`SPEC -> SELE -> SPCO -> CATR.PARA[1]`，径向厚度 = `0.5 * PARA[1]`）
     /// 解析保温层径向厚度（mm，#426）。缺省直接遍历 `children_of` + `attr_string_of`；生产实现带按会话换代的记忆缓存。
-    fn resolve_ispe_mm(
-        &self,
-        ispe: RefU64,
-        temp_c: Option<f64>,
-        bore_mm: Option<f64>,
-    ) -> Option<f32> {
+    fn resolve_ispe_mm(&self, ispe: RefU64, temp_c: Option<f64>, bore_mm: Option<f64>) -> Option<f32> {
         walk_ispe_spec_tree(self, ispe, temp_c, bore_mm, 0)
     }
     /// 当前数据源会话代次（生产实现返回 >0；单测桩缺省为 0）。
-    fn lineage_epoch(&self) -> u64 {
-        0
-    }
+    fn lineage_epoch(&self) -> u64 { 0 }
 }
 
 /// 遍历 E3D `ISPE` 规范树（`SPEC -> SELE* -> SPCO -> CATR(SCOM).PARA[0]`），返回径向保温层厚度 `0.5 * PARA[0]`（mm）。
@@ -76,8 +55,7 @@ pub fn walk_ispe_spec_tree<A: ElementAttributes + ?Sized>(
     let ques = attrs
         .attr_string_of(node_ref, "QUES")
         .unwrap_or_default()
-        .trim()
-        .to_ascii_uppercase();
+        .trim().to_ascii_uppercase();
     let raw_children: Vec<(RefU64, String)> = attrs
         .children_of(node_ref)
         .into_iter()
@@ -113,12 +91,10 @@ pub fn walk_ispe_spec_tree<A: ElementAttributes + ?Sized>(
                 let tans = attrs
                     .attr_string_of(*r, "TANS")
                     .unwrap_or_default()
-                    .trim()
-                    .to_ascii_uppercase();
+                    .trim().to_ascii_uppercase();
                 tans.is_empty() || tans == "ANY" || tans == "INSU"
             })
-            .cloned()
-            .collect();
+            .cloned().collect();
         if matched.is_empty() {
             raw_children
         } else {
@@ -201,11 +177,7 @@ pub struct PointJson {
 
 impl From<Vec3> for PointJson {
     fn from(point: Vec3) -> Self {
-        Self {
-            x: point.x,
-            y: point.y,
-            z: point.z,
-        }
+        Self { x: point.x, y: point.y, z: point.z, }
     }
 }
 
@@ -218,16 +190,8 @@ pub struct AabbJson {
 impl From<&Aabb> for AabbJson {
     fn from(aabb: &Aabb) -> Self {
         Self {
-            min: PointJson {
-                x: aabb.mins.x,
-                y: aabb.mins.y,
-                z: aabb.mins.z,
-            },
-            max: PointJson {
-                x: aabb.maxs.x,
-                y: aabb.maxs.y,
-                z: aabb.maxs.z,
-            },
+            min: PointJson { x: aabb.mins.x, y: aabb.mins.y, z: aabb.mins.z, },
+            max: PointJson { x: aabb.maxs.x, y: aabb.maxs.y, z: aabb.maxs.z, },
         }
     }
 }
@@ -302,13 +266,9 @@ pub struct DbnumWatermarkSnapshot {
 }
 
 impl DbnumWatermarkSnapshot {
-    pub fn is_design_db(&self) -> bool {
-        self.db_type.is_empty() || self.db_type.eq_ignore_ascii_case("DESI")
-    }
+    pub fn is_design_db(&self) -> bool { self.db_type.is_empty() || self.db_type.eq_ignore_ascii_case("DESI") }
 
-    pub fn is_writing(&self) -> bool {
-        self.write_status.as_deref() == Some("writing")
-    }
+    pub fn is_writing(&self) -> bool { self.write_status.as_deref() == Some("writing") }
 
     pub fn has_invalid_watermark(&self) -> bool {
         self.model_sesno > self.applied_sesno

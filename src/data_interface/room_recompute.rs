@@ -1,58 +1,24 @@
 //! 面板自身的变化 → 本库整库房间归属重算（`RoomOnly`，d-819 / ADR-073 D13）。
-//!
 //! 逐根路径（ADR-073 D1）只算「本根在哪些面板里」。面板那一侧变了——PANE 的几何 / 属主、
 //! FRMW / SBFR 改名（房间号、进出 `room_key_word`）、`project_hd` 下 CWALL / CFLOOR 搬迁——
 //! 它名下**别的根**的成员边与 `room_num` 一个都不会被碰到：这是逐根路径的天然盲区
 //! （ADR-073 §未决 U1），原来填它的结构触发账本（ADR-010 D12 / ADR-040 D4）已随房间流程退役。
-//!
-//! 现行填法（d-819）：三条触发，同一种处置。
-//!
 //! 1. **规划期**：窗口规划器看本窗变更集（e3d-model 的 `ChangeLedger`），碰到房间定义族的
-//!    元素（[`ROOM_DEFINITION_NOUNS`]，增 / 删 / 改属主 / 改成员 / 改属性都算）→ 给本库排一条
 //!    `ModelWorkAction::RoomOnly` 工作项（[`room_only_work_item`]）。**不解析 `detail` 散文**
-//!    ——DESC 之类只改元数据的面板改动会多触发一次整库重算，接受：那是 O(本库构件) 的内存判定
-//!    加一批边的重写，而漏掉一次就是静默陈旧。
 //! 2. **执行期**：任务开工前对齐（ADR-073 D12）换了房间代号——别的库的面板 / 房间变了、进了
-//!    常驻——本库的成员边同样可能陈旧，一并重算（跨库那一半只覆盖「变了之后第一个开工的库」，
-//!    §未决 U3 仍开着）。
 //! 3. **电平型再武装**（2026-09-17）：库上 durable 侧的整库对齐代号（`dbnum_watermark.model_room_generation`，
 //!    ADR-073 D14）与此刻常驻代号不等 = 这个库欠一次整库重算（[`library_alignment_owed`]）。前两条是
-//!    边沿型——原因只活在本任务里，拆窗 / 单元失败 / 刷盘没齐 / 重算写库失败都会把它丢掉，而下一窗的
 //!    账本不再含那条 PANE 变更、再探又是 `Unchanged`，边就永久陈旧到下一次不相关的 PANE 变化。这一条
-//!    按库上的事实判：直到某个任务把 `Aligned` 盖上（整库重算齐了、初始化、整库重排），每个任务开工
-//!    都会再点一次。整库重算对不在投影里的根回读库上几何（下段），落盘形态下也盖得上，所以这一条在每个库上
-//!    只多跑一次就安静；没有别的去重。
-//!
-//! 处置：任务在本批根**刷盘之后、收尾之前**（`batch_worker::execute_frozen_batch`），冻一台计算器，先枚举
-//! 本库 `DbSet@T` 的根清单，对**投影里**有回执的根按投影里的几何、对清单里**不在投影里**的根按库上读回的
-//! 几何（`model_record_reader::durable_records_of_root`，U1 第二半）重算归属、重写两张边
 //! （`model_db_adapter::recompute_dbnum_room_edges`），不重生几何、不动模型行、不动空间树。
-//!
-//! **定向（反向传播，2026-09-17）**：整库是兜底，不是常路。从库上的对齐代号出发，沿**换代段账本**里的段
 //! （`room_resident::SwapLedger`：每一次常驻重建对着被换下的那一代算出的面板变化 `from → to → PanelDelta`，谁重建谁记
-//! ——本任务自己那一次、`/model/ensure` / 初始化 lane 那一次都在；M1 2026-09-19）与别的库停放给本库的段接到本任务冻的
-//! 计算器代号（[`scope_for_task`]）——那么这几段面板动了什么就是欠账的全部：不在册的面板清边、只改号的改列
 //! （不查空间），几何变了 / 换了房的拿新盒反查（`room_reverse`：全局树 + 管身范围查询）谁进来、拿库上名下的成员边查谁离开，命中的根只重算它们
 //! （`RootScope::Targeted`）；成功即盖 `Aligned`（命中根算齐 = 库上每条边都与这一代一致）。树不就绪 / 折不出根 /
-//! 根清单枚举不出来 → 退整库。此前只认本任务自己那一次 `Rebuilt` 带回的段：ensure 先重建了 / 截断窗口丢了那一段 /
-//! 没被命中的库，全 MDB 每个库各整库一次（审核 M1）。
-//! **定向重算用的是本任务开工冻的那台计算器**（2026-09-19 H1，一任务一台）：准入链的终点 `resident` 就取自它
-//! （[`durable_alignment`] 收它的代号），自己那一段的 `Rebuilt.generation` 不等于它 → 整库；收尾那一步再对一次
 //! （`batch_worker::run_targeted_room_recompute`）。此前收尾新冻一台「此刻这一代」——scope 按 g2 定、边按 g3 算、盖 g3，
-//! 中途 g2 → g3 动的面板命中的根从此永久陈旧、③ 哑掉；整库那一路不受影响（每一根都算），照旧新冻。
 //! **ACK 代号不在链上的根（F3，2026-09-19）**：常驻代号是输入摘要、不单调——一块 PANE 的 `.mesh` 暂时读不出（重建 → g2，进保护集
 //! 这一段是空段、不进账本）、期间 `/model/ensure` 按 g2 生成了几根（P 不在索引，进 P 的根拿不到 P 的边）、`.mesh` 恢复（重建 → g1，
-//! 摘要同值）：库上 g1 == 常驻 g1，③ 不欠、账本没段，那几根的边却是 g2 算的。投影里本库每一枚 ACK 的房间代号（[`acked_roots_for_task`]）
-//! 是这一段的证据：库上已与常驻同代时，代号 ≠ 常驻的根就是欠账本身——点名它们走**空段定向**
 //! （`Targeted { swaps: [], parked: [], stale_roots }`，[`scope_for_task`]）；库上欠着、链接得通时，代号不在链上任一代的根一并点名
 //! （它那一代与链的差链说不了）。定向成功盖章那一刻把代号在链上的 ACK 一并对齐到链尾（`model_db_adapter::align_room_acks_along_chain`），
 //! 此后本库「ACK ≠ 库上代号」只剩一种含义——盖章之后另一代写的，读侧 `query_service::room_edges_ready` 拿它一票否决。
-//! 算不出的根按 D2 记失败、`model_sesno` 不盖。**覆盖面要自证**：投影只装本进程生成过的根——
-//! 初始化的模型行不进投影（ADR-077 D5），落盘形态冷重启后投影是空的——回读库补的正是这一半；重算完
-//! 拿回执里覆盖到的根对一遍清单，每一根都在才说「整库」、durable 侧那一格「整库对齐到这一代」才盖；
-//! 清单枚举不出来（覆盖面未知）只算了投影那一半、那一格**不盖**（`batch_worker::RoomRecomputeVerdict::PartialCoverage`），
-//! 下一个任务由第三条触发再来。它是任务内部的一步，不入队、没有 HTTP 口（ADR-073 §不做「不给房间开新的
-//! HTTP 触发口」）。
 
 use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::data_interface::room_reverse::RoomRoots;
@@ -115,13 +81,8 @@ pub(crate) fn room_only_work_item(dbnum: u32, db_type: &str, end_sesno: i32) -> 
 
 /// 第三条触发（电平型，2026-09-17）的纯函数形态：库上 durable 侧的整库对齐代号
 /// （`dbnum_watermark.model_room_generation`，ADR-073 D14）与此刻常驻代号不等 = 这个库欠一次整库重算。
-///
 /// `resident` 为 `None`（开关关着 / 常驻还在装 / `Blocked`）= 没有可对齐的目标，不触发——那种局面下
 /// 计算器也冻不出，重算无从谈起。`library` 为 `None`（旧行、从没整库对齐过、关着开关生成的）当然不等：
-/// 库上没有这句承诺，就欠一次；重算齐了盖上之后这一条就安静了，直到房间 / 面板真变过（代号变）。
-/// 没有进程内的去重：整库重算对不在投影里的根回读库上几何（U1 第二半），落盘形态下也盖得上那一格，
-/// 「同一代下反复点、每次都覆盖不全」这种局面不再有（此前为它设的 `PARTIAL_COVERAGE_SETTLED` 去重表
-/// 2026-09-17 随之退役）。
 pub fn library_alignment_owed(
     library: Option<&str>,
     resident: Option<&str>,
@@ -157,7 +118,6 @@ pub(crate) struct DurableAlignment {
     pub stray: Vec<String>,
     /// `stray` 里哪几代是**本进程这一世**写进去的（`ModelMemoryStore::stray_generations_written`，F3 落库收口 2026-09-19 晚）：
     /// 只有这些代号写过的根，ACK 还在投影里、`scope_for_task` 点名点得到；其余是重启前那一世写的——那几根点不到，
-    /// 除非那一代在准入链上，否则定向说不全欠账，[`request_for_task`] 退整库。
     pub stray_written_here: Vec<String>,
 }
 
@@ -188,7 +148,6 @@ impl DurableAlignment {
 
 /// F3 落库那一格的纯函数形态：库上记着「盖章之后按这几代写过根」（去掉与库上同代的——那几根的边与盖章一致），
 /// 非空 = 欠一次。库上 == 常驻时 ③ 不欠、账本没段、进程内 ACK 可能已随重启丢了，只有这一格还说得出「有根的边是另一代算的」；
-/// 欠的范围由 [`scope_for_task`] 定——进程内还有 ACK 就点名（空段定向），没有就整库（多算不漏算），盖章即清。
 pub(crate) fn stray_generations_owed(library: Option<&str>, stray: &[String]) -> Option<String> {
     let short = |generation: &str| generation.chars().take(12).collect::<String>();
     let strays: Vec<String> = stray
@@ -208,10 +167,7 @@ pub(crate) fn stray_generations_owed(library: Option<&str>, stray: &[String]) ->
 }
 
 /// 第三条触发的取数：库上那一格与两枚水位同一行（`DbnumState::read`），常驻代号是**本任务冻好的那台计算器**的
-/// （`TaskRoomCalculator::generation`，2026-09-19 H1）——不再另读一次生命周期：对齐、冻计算器、读代号是三次独立的读，
-/// `/model/ensure` 并发对齐可以插在任意两次之间换代；准入链的终点与收尾定向重算用的计算器必须是同一代，所以终点
 /// 从那台计算器上取。冻不出 / 开关关（`None`）= 没有可对齐的目标，直接 `None`；水位行读不出**不**触发（读错不是
-/// 「欠着」的证据，只留一句 warn）——那一轮也说不出库上是哪一代，定向准入随之不成立。
 pub(crate) async fn durable_alignment(
     dbnum: u32,
     resident: Option<&str>,
@@ -243,21 +199,13 @@ pub(crate) async fn durable_alignment(
 
 /// `/health` 的欠账点名（issue #57）：逐库看 durable 侧整库对齐那一格（含盖章之后按别代写过根的 stray
 /// 账，与 [`DurableAlignment::owed`] 同一判据、同一句欠账文案），与常驻代号不等（含从没盖过）的库点名。
-///
 /// 欠账按常驻模型的期望集（`/rooms/rebuild` 逐库循环那张清单的同源口径）分两格：
-///
 /// - `owed_dbnums`：期望集内的欠账——下一次整库重建点名会到、还得了的债；`[]` = 收敛。
 /// - `owed_outside_scope`：有水位行却不在期望集里的欠账——重建的逐库循环永远不会碰它，
-///   挂在这格是告诉操作员「它们欠着，但不在本 MDB 的重建射程内」（多半是本 MDB 之外
-///   被读透/别的会话注册的库）；真要有任务轮到它们，增量准入还会按同一判据追账。
 ///   期望集拿不出来（无常驻参照）时不硬分，全部进 `owed_dbnums`、`expected_dbnums` 给 `null`。
-///
 /// `None` = 这一面不作数：开关关着（冻不出计算器）、非落盘形态（水位行活不过重启）、常驻参照没装上、
 /// 或水位列表读不出来——不作数与「零欠账」是两回事，JSON 里它是 `null`，不是空数组。
-///
 /// 欠账清扫器（[`sweep_room_alignment_debt`]）的名单源就是这里的 `owed_dbnums`：它要的是
-/// 「期望集内还欠着的库」那一段，不是给人看的那份 JSON。所以单独给一个函数，避免从 JSON 反解。
-/// 房间欠账评估快照（期望集内 / 期望集外共用同一份判法）：
 /// [`owed_dbnums_in_scope`] 与 [`alignment_debt_health`] 共用这一个评估入口，
 /// 保证清扫器真正会补的名单与 `/health.room_build.alignment_debt` 点名的名单永不分叉。
 #[derive(Debug, Clone)]
@@ -283,7 +231,6 @@ fn evaluate_alignment_debt(
 ) -> AlignmentDebtSnapshot {
     // 评估集 = 注册水位行 ∪ 期望集：触发侧 `durable_alignment(job.dbnum)` 对**水位行还没建**的库
     // 照样判欠（行缺 = 从没对齐过），这面不能因为它没注册就失声——否则「期望集内、库上一行都没有」
-    // 这种第一类欠账从此隐身（2026-10-17 副本库实测：期望集 29 库零水位行，注册行全在集外）。
     let mut registered_dbnums = BTreeSet::new();
     let mut owed_in_scope = Vec::new();
     let mut owed_outside_scope = Vec::new();
@@ -355,7 +302,6 @@ async fn collect_alignment_debt() -> Option<AlignmentDebtSnapshot> {
         .expected_dbnums()
         .map(|dbnums| dbnums.iter().copied().collect());
     // 水位列表走 Surreal；共享盘或库抖动时这一读会挂住，把 /health 和欠账清扫一起拖死。
-    // 两秒封顶，超时和读失败都不当成「零欠账」，并写明是哪一种。
     let states = match tokio::time::timeout(
         std::time::Duration::from_secs(2),
         crate::data_interface::dbnum_state::DbnumState::list_registered(),
@@ -401,7 +347,6 @@ pub async fn alignment_debt_health() -> Option<serde_json::Value> {
             "stray_generations": item.alignment.stray,
             "owed": item.reason,
             // 「为什么欠」的最近一次留底：进程内账本（`LAST_RECOMPUTE`），重启清零——
-            // `null` = 本进程以来这库还没跑过整库重算，不是没有原因的意思。
             "last_attempt": recompute_attempt_for(item.dbnum),
         })
     };
@@ -426,11 +371,7 @@ pub async fn alignment_debt_health() -> Option<serde_json::Value> {
 }
 
 /// 最近一次整库房间重算的逐库留底（进程内账本，`/health` 欠账点名的「为什么欠」格，issue #57）。
-///
 /// `recompute_dbnum_room_edges_now` 的每个出口记一笔：盖上了的 `stamped=true`；没盖上的把
-/// 与 stderr 同一句话的原因（含逐根失败样例 / 覆盖计数）留在 `detail`——两边同文，运维对得上。
-/// 进程内账本重启清零：水位行是持久真相，这一格只是「最近一次跑成什么样」的回声——重启后
-/// 还没跑过的库，health 里这一格是 `null`，不冒充「没跑过」之外的意思。
 static LAST_RECOMPUTE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<u32, RecomputeAttempt>>,
 > = std::sync::LazyLock::new(std::sync::Mutex::default);
@@ -477,16 +418,12 @@ pub(crate) enum RoomRecomputeScope {
     /// 整库：`DbSet@T` 的每一根（今天的 D13）。
     WholeLibrary,
     /// 定向（反向传播）：库上那一代 → 本任务冻的计算器这一代之间面板动了什么就是本库的全部欠账——换代段账本里的段
-    /// （`swaps`，每段反查命中的根）加上别的库停放给本库的根级工作项（`parked`，U3 b 档），只重算它们；
-    /// 面板级的两类（不在册 / 只改号）不查空间直接写。
     Targeted {
         /// 链上要反查的换代段（链序）：本任务自己那一次重建的、`/model/ensure` / 初始化 lane 重建时记的都在账本里
-        /// （M1，2026-09-19）；空 = 欠账全在停放链上。
         swaps: Vec<PanelSwap>,
         /// 别的库停放给本库的（链序）。随 U3-3 接进准入链、U3-4 消费。
         parked: Vec<RoomRoots>,
         /// 投影里 ACK 的房间代号**不在准入链上任一代**的根（F3，2026-09-19；打包 refno 序、去重）：它们的边是链外那一代算的
-        /// （库上盖章之后中间那一代 `/model/ensure` 生成的，那一段是空段没进账本），链上各段的反查说不了它那一代与链的差，
         /// 点名重算。库上已与常驻同代时链长 0，这一格就是欠账的全部（`swaps` / `parked` 都空——空段定向）。
         stale_roots: Vec<RefNo>,
         /// 准入链的终点 = 本任务冻的计算器代号（`DurableAlignment::resident`）：收尾的定向重算拿它对那台计算器，
@@ -545,7 +482,6 @@ pub(crate) struct AckedRoot {
 
 /// 投影里本库每一根的 ACK 房间代号（F3）：只收「回执与 ACK 对得上」的根——候选前移了的（在途重生成）由它自己的刷盘另记
 /// 新 ACK，点名它是白算一次；只剩 ACK 没回执的也不收（`evict_missing_root` 2026-09-22 起连 ACK 一起删，这一档正常不再出现，
-/// 过滤留着当护栏）。打包 refno 序（`roots()` 的序）。
 pub(crate) fn acked_roots(store: &ModelMemoryStore, dbnum: u32) -> Vec<AckedRoot> {
     let scope = ProjectionScope::Current;
     store
@@ -601,23 +537,6 @@ fn stale_acked_roots(acked: &[AckedRoot], on_chain: &BTreeSet<&str>) -> Vec<RefN
 
 /// 定向准入（纯函数，链式）。只有「库上那一代 → 本任务冻的计算器这一代之间，面板动了什么本进程**全知道**」时才定向：
 /// 从库上 `model_room_generation` 出发，每一步接一段——换代段账本里的一段（`PanelSwap::from → to`，谁重建谁记，
-/// 本任务自己那一次重建的也在里面；M1 2026-09-19）或别的库停放给本库的一段（`RoomRoots::from → to`，U3 b 档）
-/// ——接到 `resident`（本任务冻的计算器代号）就是定向：链上各段的欠账（换代段反查、停放的元素折根）加起来就是
-/// 本库欠账的全部，收尾用那一台计算器算每一根、盖它的代号。
-///
-/// 规则：同一个起点上**停放段优先**（元素是别的库反查时已经找出来的、免一次空间查询；同两代的换代段是同一个问题的
-/// 另一种问法，答案等价），再看换代段；深度优先找第一条到得了 `resident` 的路，绕圈（面板挪走又挪回成环）靠已访问集
-/// 挡；一条都接不上 = 整库。终点必须**恰是** `resident`：对齐装上 g2、冻计算器时常驻已是 g3（`/model/ensure` 插在两次
-/// 读之间）时，账本里若有 g2 → g3 那一段就接上、两段都反查、按 g3 算；没有就整库（H1）——不拿 g2 的段冒充到 g3。
-///
-/// 其余都整库：库上从没盖过（欠的不止这几段，diff 说不了）、常驻说不出代号、账本与槽都接不出链（重启后都丢了）、
-/// 换了代而面板变化为空的那一段没进账本（换代另有原因，例如关键字——这一段接不上）、库上已是这一代却被问到
-/// （规划器排了 `RoomOnly`）而投影里没有一枚代号不等的 ACK。
-///
-/// **`acked` 是投影里本库每一根 ACK 的房间代号（F3，2026-09-19）**：库上已与常驻同代时，代号 ≠ 这一代的根就是欠账本身
-/// （盖章之后中间那一代 `/model/ensure` 生成的——那一段是空段没进账本、③ 又不欠），点名它们走空段定向；链接得通时，代号不在
-/// 链上任一代的根一并点名——链上各段说的是「这几代之间面板动了什么」，它那一代与链的差链说不了。代号在链上的根不点名：它那一代
-/// 到链尾之间面板动了什么各段都反查过，没命中就是边没变。
 pub(crate) fn scope_for_task(
     library_generation: Option<&str>,
     resident_generation: Option<&str>,
@@ -630,7 +549,6 @@ pub(crate) fn scope_for_task(
     };
     if library == resident {
         // 库上已是这一代：链上没有欠账。投影里 ACK 代号 ≠ 这一代的根是唯一说得清的欠账（F3）——只算它们；一根都没有
-        // 而被问到（规划器排了 `RoomOnly` / 本任务刚换回这一代）按整库办，与今天同。
         let stale_roots = stale_acked_roots(acked, &BTreeSet::from([resident]));
         if stale_roots.is_empty() {
             return RoomRecomputeScope::WholeLibrary;
@@ -709,7 +627,6 @@ fn walk_chain<'a>(
 }
 
 /// 换代段账本（M1）的取数，两个执行体在读过库上那一格之后调：库上欠着（③）才拿账本里的段去接准入链；不欠 / 说不出
-/// 不取。账本是进程一份、不按库清——段说的是常驻换了什么，与哪个库无关。
 pub(crate) fn swaps_for_task(alignment: Option<&DurableAlignment>) -> Vec<PanelSwap> {
     match alignment.map(DurableAlignment::owed) {
         Some(Some(_)) => crate::fast_model::room_resident::swap_segments(),
@@ -718,7 +635,6 @@ pub(crate) fn swaps_for_task(alignment: Option<&DurableAlignment>) -> Vec<PanelS
 }
 
 /// 停放链（U3 b 档）的取数，两个执行体在开工前对齐、读过库上那一格之后调：库上欠着（③）才拿本库槽里的停放物去接
-/// 准入链；库上已与常驻同代——停放物说的都是它已越过的代——顺手清掉（回执一句）；说不出（开关关 / 常驻没就绪 /
 /// 水位读不出）不动槽、也不接链。
 pub(crate) fn parked_for_task(dbnum: u32, alignment: Option<&DurableAlignment>) -> Vec<RoomRoots> {
     match alignment.map(DurableAlignment::owed) {
@@ -738,10 +654,8 @@ pub(crate) fn parked_for_task(dbnum: u32, alignment: Option<&DurableAlignment>) 
 
 /// 这个任务要不要跑房间重算、为什么、算多大。三条触发合成一句：规划器排的 `RoomOnly` 工作项
 /// （本窗碰了房间定义族）、开工前对齐换了房间代号、库上整库对齐代号欠着（[`DurableAlignment::owed`]）；第四句是
-/// F3——投影里有 ACK 房间代号不在准入链上的根（`acked`，[`acked_roots_for_task`]），库上与常驻同代、前三条都没点亮时
 /// 单独也触发（空段定向）。都没有 = `None`。范围由 [`scope_for_task`] 定（账本里的换代段 `swaps` + 停放链 `parked` +
 /// 点名的 `stale_roots`）；库上已与常驻同代却被 ①/② 问到仍按整库办——它们说不出欠什么，整库覆盖 F3 点名的那几根。
-/// 定向里接了哪几段、点名了几根，原因各多一句。
 pub(crate) fn request_for_task(
     side_actions: &[ModelWorkItem],
     refresh: Option<&RoomReferenceRefresh>,
@@ -774,7 +688,6 @@ pub(crate) fn request_for_task(
         reasons.push(owed);
     }
     // 库上已与常驻同代却被 ①/② 问到：它们说不出欠什么，整库（与今天同；F3 点名的根整库也覆盖）。其余由准入链定，
-    // 投影里 ACK 代号不在链上的根一并点名（F3）——库上与常驻同代、前三条都没点亮时，它单独就是一条触发。
     let library_current = alignment.is_some_and(|alignment| alignment.owed().is_none());
     let mut scope = if library_current && !reasons.is_empty() {
         RoomRecomputeScope::WholeLibrary
@@ -875,8 +788,6 @@ pub(crate) fn request_for_task(
 }
 
 /// 启动房间检查的四步计划结果：
-/// 1. 记录缺失、模型代号不匹配或含房库缺少水位 → `NeedsFullInit`（执行完整房间初始化）；
-/// 2. 同代且各含房库水位完整，时间戳与会话号均未推进 → `UpToDate`；
 /// 3. 存在房间更新时间记录，且部分有房间的 `dbnum` 时间戳超过该记录 → `NeedsIncrementalCheck`，
 ///    列出需要检查窗口 `(from_sesno, to_sesno]` 是否包含房间数据的 `(dbnum, from_sesno, to_sesno)`。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -892,7 +803,6 @@ pub enum StartupRoomCheckPlan {
 }
 
 /// 判断单个有房间的 `dbnum` 的水位时间戳是否超过房间更新时间记录（`RoomUpdateRecord`）。
-///
 /// 优先使用 `applied_sesno_time`，缺省回退 `model_sesno_time`，按 RFC3339 时刻比较：
 /// - 若 `dbnum` 的时刻严格晚于 `record.room_updated_at`，返回 `true`；
 /// - 若时刻不晚于 `record.room_updated_at`，但 `record.room_dbnum_sesnos` 记录的会话号小于当前 `applied_sesno`
@@ -931,8 +841,6 @@ pub(crate) fn is_dbnum_timestamp_newer_than_room(
 }
 
 /// 根据当前参照代号、含房库集合、水位与持久记录制定启动计划。
-/// 先核验凭据再比较时间：跨代时没有持久化旧拓扑可供可靠差分，保守完整初始化；
-/// 同代保留原窗口增量检查。含房库缺少水位不能当作「已检查」，即使已有全局完成记录。
 pub fn plan_startup_room_check(
     room_dbnums: &BTreeSet<u32>,
     states: &[crate::data_interface::dbnum_state::DbnumState],
@@ -1029,10 +937,8 @@ pub(crate) fn build_latest_room_update_record(
 }
 
 /// 启动整库房间初始化的目标库集合：本次初始化覆盖到的设计库号 ∪ 常驻模型现在含房的库。
-///
 /// **不看 `watch_scope`**（2026-10-15 口径）：限定域只是增量监测的范围，不许限定房间的初始化——
 /// `room_resident` 的源码钉 `room_files_never_consult_the_watch_scope` 说的同一条
-/// （「房间是参照系，不是增量的一部分」）。此前这里按 `admits` 过滤（全被滤掉时才退回
 /// `room_dbnums`），未监听库的房间因此从没被初始化过；`run_rooms_rebuild` 的逐库列表同病。
 pub(crate) fn startup_full_init_targets(
     room_dbnums: &BTreeSet<u32>,
@@ -1046,25 +952,16 @@ pub(crate) fn startup_full_init_targets(
 }
 
 /// 「重新初始化房间模型」（`POST /api/v1/rooms/rebuild`）的逐库清单。
-///
 /// 清边是全表删除（`clear_room_rebuild_edges_on` 那一笔把三张房间表整表清空），所以**凡是库上
 /// 可能有房间边的库，都必须进这一趟的重算**。只拿 MDB 声明的 DESI 库号（`expected_dbnums`）
 /// 会漏掉一批：副本库、只经读透注册过的库、别的会话生成过模型的库——它们的边被删掉以后再也
 /// 没人补，`/health.room_build.alignment_debt.owed_outside_scope` 里会一直挂着，而清扫器
-/// 只补 `owed_in_scope`（2026-11-17 实测）。
-///
-/// 五路来源各有不可替代性：
 /// - `expected_dbnums`：MDB 声明的设计库，本次初始化枚举到的全集（哪怕库上一行都没有）；
 /// - `resident_room_dbnums`：常驻参照模型此刻含房的库（面板来源在哪些文件里）；
 /// - `registered`：`dbnum_watermark` 里有行的库 `(dbnum, db_type)`——凡初始化过的库都在这。
-///   **Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）在这一路被剔掉**：它们没有模型半边
 ///   （`batch_worker::room_half_applies` 同一个判据），本来就没有房间边可算，拉进来只会让
-///   根清单为空、整轮判失败（2026-11-17 现场 17 个 Meta 库）；
 /// - `model_row_dbnums`：`inst_relate` / `tubi_relate` 里有行的库——「已经生成过模型」的持久证据，
-///   不依赖声明也不依赖进程内投影；
 /// - `previous_record_dbnums`：上一笔 `room_update_record` 记过的含房库，防止「边刚被清、模型行
-///   也刚好被清」的库从账面上消失。
-///
 /// **不看 `watch_scope`**（与 [`startup_full_init_targets`] 同一条口径：限定域只是增量监测的范围）。
 pub fn room_rebuild_targets(
     expected_dbnums: &[u32],
@@ -1093,20 +990,15 @@ pub fn room_rebuild_targets(
 }
 
 /// 库上有模型行（`inst_relate` / `tubi_relate`）的 dbnum 清单。
-///
 /// 这是「这个库已经生成过模型」的持久证据：不读 MDB 声明、不读进程内投影，冷重启后照样有。
 /// 「重新初始化房间模型」拿它兜住那些不在 MDB 声明里的库——否则全表清边之后它们的房间边
 /// 永远补不回来（[`room_rebuild_targets`] 的注释里那一类）。
-///
 /// 两句 `GROUP BY` 各走 `idx_inst_relate_dbnum` / `idx_tubi_relate_dbnum`。只在重建入口跑一次，
-/// 不进 `/health`。读失败返回 `Err`：调用方降级为「这一路不作数」并打日志，**不**静默当空集——
-/// 空集会让那些库从目标清单里消失，正是这个函数要防的事。
 pub async fn dbnums_with_model_rows() -> anyhow::Result<Vec<u32>> {
     dbnums_with_model_rows_on(&aios_core::SUL_DB).await
 }
 
 /// 同 [`dbnums_with_model_rows`]，读的是 `db`（隔离测试入口）。
-///
 /// 照 `dbnum_state::CURRENT_DATABASE_WATERMARKS` 的同一写法：`GROUP BY dbnum` 取一行一库，
 /// 再按字段解码——`SELECT VALUE ... GROUP BY` 的返回形状随版本变，不赌它。
 pub(crate) async fn dbnums_with_model_rows_on(
@@ -1142,10 +1034,8 @@ pub(crate) async fn dbnums_with_model_rows_on(
 }
 
 /// 增量监测这一轮**没看**的库（不在 `watch_dbnums` 监听范围内被跳过）在水位记录里的留白。
-///
 /// 跳掉检查是限定域的本分，但记录不许替它说「已看过最新」：那一格保留上一笔记录里的会话号
 /// （上一笔没有就写 `0`），下一个启动仍把它算成「欠一次增量检查」。`room_updated_at` 照旧推进，
-/// 别的库照旧写当前水位。「不看，也不替它说已看过」（2026-10-15 口径）。
 pub(crate) fn hold_unchecked_room_sesnos(
     record: &mut crate::fast_model::room_resident::RoomUpdateRecord,
     previous: Option<&crate::fast_model::room_resident::RoomUpdateRecord>,
@@ -1294,7 +1184,6 @@ pub(crate) fn build_panel_delta_from_window_hits(
 }
 
 /// 按给定常驻模型汇总所有含房 `dbnum` 的最新时间戳并写入 `room_build:main`。
-///
 /// `unchecked`：这一轮**没看**的库（增量分支里被 `watch_scope` 跳过）——构造之后经
 /// [`hold_unchecked_room_sesnos`] 把它们的会话号还原成上一笔记录的值，不推进。整库初始化与整库重建
 /// 没有「没看」的库，传空集合与 `None`。
@@ -1415,7 +1304,6 @@ pub fn startup_room_fallback_targets(
 
 /// 外库先补齐，本库的破坏性面板写入后执行。同代也适用，不依赖换代停放链。
 /// 回调是隔离测试入口；生产传真实逐库重算与本库执行体。外库失败时不调用本库，
-/// false 直接传给启动收尾，禁止把跨库未完成项盖成最新记录。
 pub async fn startup_room_update_after_foreign<F, Fut, L, LocalFut>(
     foreign_dbnums: impl IntoIterator<Item = u32>,
     mut recompute_foreign: F,
@@ -1444,7 +1332,6 @@ where
 /// - 若存在 `PanelDelta`（常驻模型换代差分或窗口命中构造的面板增量），优先通过 `room_reverse::affected_roots`
 ///   做面板包围盒 + 存量成员反向定位，仅对受影响根执行 `RootScope::Targeted` 边更新；
 /// - 反查命中的外库先整库补齐，全部成功后才允许本库面板级写入；
-/// - 空间树未就绪、反查失败或无细分增量时，完整 MDB 目标集合兜底，不只补定义所在库。
 async fn apply_targeted_room_update_for_dbnum(
     dbnum: u32,
     outcome: &crate::fast_model::room_resident::StartupInitOutcome,
@@ -1498,7 +1385,6 @@ async fn apply_targeted_room_update_for_dbnum(
                     .await
                 {
                     // Same-generation startup work cannot rely on the swap parking
-                    // chain: finish foreign libraries before panel deletes consume evidence.
                     let foreign_dbnums = affected.foreign.keys().copied().collect::<Vec<_>>();
                     return startup_room_update_after_foreign(
                         foreign_dbnums,
@@ -1575,8 +1461,6 @@ async fn apply_targeted_room_update_for_dbnum(
 }
 
 /// 启动时的房间初始化与基于时间戳的增量检测入口（在常驻房间模型就绪后调用）：
-/// 1. 先核对初始化记录、当前参照代号和含房库水位：
-///    记录缺失、跨代或水位缺失时执行完整初始化；不以时间戳替代模型对齐证明；
 /// 2. 若已存在房间更新时间记录，则找出所有有房间的 `dbnum`（`ResidentRoomModel::room_dbnums` 并上上次记录的含房库），
 ///    用各含房 `dbnum` 的水位时间戳与房间更新时间记录做对比；
 /// 3. 若某个含房 `dbnum` 的时间戳超过房间更新时间记录，则检查该 `dbnum` 更新窗口内的数据是否包含
@@ -1588,7 +1472,6 @@ pub(crate) async fn check_and_init_rooms_at_startup(
     // Spec 036 FR-033——启动唯一的新增分支：上一次房间重新初始化在库内清理提交之后没有成功收尾，库里的房间数据是残的，
     // 这一次启动接着把它做完（逐库清单换成与重新初始化相同的五路并集），做过就不再往下走。没有那样的回执时它只看一眼
     // 进程内的回执就回 `false`——不读库、不打日志——往下与原来逐句相同。放在判定之前而不是整库初始化那一臂里：
-    // 房间更新记录已经写上、只差回执收尾的那种局面，判定会走「已是最新」，那一臂进不去。
     if crate::fast_model::room_reinit::complete_at_startup(outcome).await {
         return;
     }
@@ -1760,14 +1643,10 @@ pub(crate) async fn check_and_init_rooms_at_startup(
 /// 对 `dbnum` 用现有几何整库重算两张房间边（与 `RoomOnly` 同一个执行体
 /// `recompute_dbnum_room_edges`）；算齐整库才盖 `model_room_generation`，
 /// 算不齐 / 失败只记日志——欠账留着，下一个任务按 D14 兜底再算。
-///
 /// 串行化契约：进入前按库拿 [`batch_worker::lock_dbnum_task`]（清扫器在外面已经用
 /// `try_lock_dbnum_task` 试过锁，走 [`recompute_dbnum_room_edges_now_locked`]），
 /// 避免 `startup_alignment` / `startup_full_init` / `POST /rooms/rebuild` 与欠账清扫器
-/// 或数据批次对同一个库并发重写房间边。
-///
 /// 这一轮在任务表里占一行 `room_rebuild`（计划 2026-10-24 W6）：此前它只在 stdout 有一句
-/// 「整库房间重算完成」，增量记录页对启动对齐 / 「重新生成房间」一无所知。`trigger` 是谁叫的
 /// （`startup_alignment` / `startup_full_init` / `rooms_rebuild`）；终态按「盖上对齐代号没有」定，
 /// `result.detail` 是留底账本（[`note_recompute_attempt`]）里与 stderr 同文的那一句。
 pub(crate) async fn recompute_dbnum_room_edges_now(dbnum: u32, trigger: &'static str) -> bool {
@@ -1975,7 +1854,6 @@ async fn recompute_dbnum_room_edges_untracked(dbnum: u32) -> LibraryRoomRecomput
 }
 
 /// 盖章（`Aligned`）并清空「按别代写过」的杂记，同时同步两层进程镜像（`DbnumState` 与逐出镜像）。
-/// 整库重算与欠账清扫定向重算共用这一个落库入口。
 async fn stamp_dbnum_room_generation(dbnum: u32, generation: &str, scope_label: &str) -> bool {
     match aios_core::SUL_DB
         .query(format!(
@@ -2024,7 +1902,6 @@ pub(crate) fn room_recompute_uncovered(
 
 /// 折不出根的元素按「在 `DbSet@T` 上还在不在」分两半（审核 M2，2026-09-19）：`gone` 是 `window_root_plan::missing_at_target`
 /// 答的「已不存在」的那几个。返回 `(stuck, ignored)`——还在 T 上却折不出根的（反查不可信，调用方退整库）、已不存在的
-/// （没有边要维护，忽略）。两半都保持 `candidates` 的顺序、去重。
 pub(crate) fn split_unresolved_by_existence(
     candidates: &[aios_core::RefnoEnum],
     gone: &[RefNo],
@@ -2051,9 +1928,6 @@ pub(crate) fn split_unresolved_by_existence(
 
 /// 还在 `DbSet@T` 上却折不出根的元素再分一层（M2-S，2026-09-19）：`ancestors` 是反查 / 停放时随元素带来的祖先链
 /// （自身之外，近 → 远；`room_reverse::AffectedRoots::unresolved_ancestors` / `fold_parked` 的第二个返回值），`gone_ancestors`
-/// 是这些链上已不在 T 上的那几级。链非空且每一级都还在 = 这条链是现行的，它的根本就不在根清单里（`model_type_scope`
-/// 之外 / 历史遗留几何）——整库也不算它，忽略；链空（没取到）/ 有一级已不在 T 上（改过属主，链陈旧）= 说不了它现在归
-/// 哪个根，仍卡住、调用方退整库。两半都保持 `stuck` 的顺序。返回 `(still_stuck, out_of_scope)`。
 pub(crate) fn split_stuck_by_ancestry(
     stuck: &[aios_core::RefnoEnum],
     ancestors: &std::collections::BTreeMap<aios_core::RefnoEnum, Vec<aios_core::RefnoEnum>>,
@@ -2146,7 +2020,6 @@ pub(crate) async fn recompute_targeted_for_library(
         };
     let store = ModelMemoryStore::global();
     // 换代段：每一段各反查一次（各自的新盒 + 库上名下的成员），根并起来；别的库的命中按段留着，成功后按段停放。没有换代段
-    // （欠账全在停放链上）就没有这一路。
     let mut affected = AffectedRoots::default();
     let mut foreign_by_swap = Vec::with_capacity(swaps.len());
     for swap in swaps {
@@ -2444,7 +2317,6 @@ pub(crate) async fn recompute_targeted_for_library(
 }
 
 /// 欠账清扫器（#153 方案 S）的准入纯函数：复用任务侧 [`scope_for_task`] 准入链与 `unaccounted_stray_generations`
-/// 护栏——链能接通且没有重启前遗留的未记账 stray 代号时走 `Targeted`，否则退 `WholeLibrary`。
 fn plan_debt_sweep_scope(
     alignment: &DurableAlignment,
     swaps: &[PanelSwap],
@@ -2712,7 +2584,6 @@ async fn recompute_dbnum_room_edges_now_inner(
         Vec::new()
     } else {
         // 覆盖面分母 = 文件侧 DbSet@T ∪ 持久层 pe 的同口径并集（issue #56）：部署包不带
-        // E3D 工程文件的纯数据节点上文件侧枚举必败，持久清单是唯一拿得到的根集。
         match crate::data_interface::window_root_plan::library_target_roots(dbnum, target_sesno)
             .await
         {
@@ -2726,7 +2597,6 @@ async fn recompute_dbnum_room_edges_now_inner(
     };
     numbers.roots = roots.len();
     // 库上有模型行（投影或持久层），根清单却一根都折不出来：这不是「算齐了」，是「不知道要算什么」。
-    // 空清单会让下面的覆盖面自证 `roots.iter().all(..)` 恒真、把没算的库盖成「已对齐到这一代」，
     // 而「重新初始化房间模型」刚把它的边整表删过——那批边就永久消失了（2026-11-17）。
     if roots.is_empty() && (has_projected || has_durable) {
         let detail = "库上有模型行，但文件侧与 pe 侧都折不出根清单（覆盖面未知），本轮不盖章";
@@ -2747,7 +2617,6 @@ async fn recompute_dbnum_room_edges_now_inner(
         Ok(report)
             if report.failed.is_empty() && {
                 // 覆盖面自证（与 `batch_worker::n` 同义）：
-                // 并集清单（`library_target_roots`，issue #56）上的每一根都被这轮覆盖到——投影里的 + 回读库的。
                 let covered: std::collections::HashSet<_> =
                     report.covered_roots.iter().copied().collect();
                 roots.iter().all(|root| covered.contains(root))
@@ -2757,10 +2626,7 @@ async fn recompute_dbnum_room_edges_now_inner(
             // 整库算齐：盖章（`Aligned`）并把「按别代写过」的杂记清空，与 task_end 同一笔纪律。
             // UPSERT 不是 UPDATE（issue #57 副案）：期望集里的库在这台节点可能从没入库过
             // （纯数据节点不跑摄入），水位行不存在——UPDATE 对它静默空转，账面上「盖了章」、
-            // 库里什么都没有，欠账永远还不掉（2026-10-17 副本库实测复现）。行缺就建行：
-            // 整库零根算齐同样是「对齐到这一代」的真话，StateRow 全 Option 字段容忍稀疏行；
             // `dbnum` 字段必须一起写——登记表按行内 `dbnum` 列认库，光有 record id 的行会被
-            // `states_from_rows` 滤掉、等于没注册（同一实测暴露的第二环）。
             let stamped =
                 stamp_dbnum_room_generation(dbnum, rooms.resident_generation(), "整库").await;
             if stamped {
@@ -2832,21 +2698,9 @@ async fn recompute_dbnum_room_edges_now_inner(
     }
 }
 
-// ---------------------------------------------------------------------------
 // 房间欠账清扫器（issue #153）
-//
-// 票面症状：房间的墙板在一个库（A）里改了，别的库（B）里成员的房间归属要等 B 下一次有任务才更新；
-// B 没有新会话时，库上的旧房间边一直留着。
-//
-// 根因不是「发现不了」——两层证据今天都有：
 //   * 电平型：A 的常驻重建让 `input_version` 变，**全 MDB** 每个库的 `model_room_generation`
-//     都不再等于此刻常驻代号，每个库同时进入欠账态；
 //   * 边沿型：A 的定向重算把 B 命中的元素连同祖先链停进 B 的停放槽（`room_reverse::park`）。
-// 两层都只在「目标库有任务」时才被读（`parked_for_task` / `durable_alignment`）。B 没新会话 →
-// 没任务 → 没人读 → 旧边留着。
-//
-// 所以缺的是**一个不依赖会话的驱动**：周期性地看「谁还欠着」，逐个补。这就是这个清扫器。
-// ---------------------------------------------------------------------------
 
 /// 清扫器每 tick 之间的间隔（秒）。缺省 60 s；`AIOS_ROOM_DEBT_SWEEP_SECS` 可覆盖。
 fn debt_sweep_interval() -> std::time::Duration {
@@ -2862,9 +2716,7 @@ fn debt_sweep_interval_from(raw: Option<&str>) -> std::time::Duration {
 }
 
 /// 每个 tick 最多补几个库。缺省 2；`AIOS_ROOM_DEBT_SWEEP_DBNUMS_PER_TICK` 可覆盖。
-///
 /// 一次面板变化最坏 N 个库同时欠账（N = 期望集大小）。每 tick 2 个 = 不把整机 CPU 占满，
-/// 同时 29 库约 15 分钟收敛——足够把「陈旧」压到分钟级，又不至于和正常任务抢资源。
 fn debt_sweep_dbnums_per_tick() -> usize {
     debt_sweep_dbnums_per_tick_from(
         std::env::var("AIOS_ROOM_DEBT_SWEEP_DBNUMS_PER_TICK")
@@ -2880,7 +2732,6 @@ fn debt_sweep_dbnums_per_tick_from(raw: Option<&str>) -> usize {
 }
 
 /// 连续补失败的退避上限（跳过的拍数）：连续失败 1 次后只靠轮转游标往后排（跳过 0 拍，
-/// 若没有别的欠账库则下一拍可再试）；第 2 次起跳过 1 → 2 → 4 → 8 → 10 拍。
 const DEBT_SWEEP_MAX_SKIP_TICKS: u32 = 10;
 
 /// 单库在清扫器里的连续失败与退避状态（进程内，补齐或从欠账名单消失即清零）。
@@ -2941,11 +2792,8 @@ impl DebtSweepState {
     }
 
     /// 记下一次重算结果，返回「本次是否需要往任务表写一行 `room_rebuild`」以及当前连续失败次数。
-    ///
     /// 去重口径（仅针对 `debt_sweep` 来源，不改启动对齐与手工 `POST /rooms/rebuild`）：
     /// - 第一次失败写任务行；
-    /// - 同一个库在同一个欠账状态且失败原因不变时，后续重算失败只累加计数与退避、不追新任务行；
-    /// - 欠账状态或失败原因变化时，再写一行反映新状况；
     /// - 恢复成功盖章时清掉失败账，并写一行成功任务行。
     fn record_attempt(
         &mut self,
@@ -3007,10 +2855,7 @@ static DEBT_SWEEP_STATE: std::sync::LazyLock<std::sync::Mutex<DebtSweepState>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(DebtSweepState::default()));
 
 /// 一个 tick 的核心调度逻辑（参数化依赖，单测可直接喂假重算与独立任务表）：
-/// 1. 清理已不再欠账的库的失败退避账；
-/// 2. 按上一拍游标绕一圈排候选顺序；
 /// 3. 退避冷却中或 `try_lock_dbnum_task` 拿不到的库跳过且**不占 `limit` 名额**；
-/// 4. 真正动手重算的库计入 `limit`，游标推进到最后一个重算的库，任务表按连续同因失败去重。
 async fn sweep_candidates_with<F, Fut>(
     state: &std::sync::Mutex<DebtSweepState>,
     registry: &crate::data_interface::task_registry::TaskRegistry,
@@ -3168,12 +3013,9 @@ fn sweep_guard_skip_reason(paused: bool, edge_recompute_in_flight: bool) -> Opti
 }
 
 /// 一个 tick 做的事：取欠账名单 → 逐个库补 → 记下这一 tick 的结果。
-///
-/// 门（与既有各条同源，不新造判据）：
 /// * 队列暂停或整库重建 `edge_recompute_in_flight` 时让位跳过；
 /// * `collect_alignment_debt()` 回 `None` = 这一面不作数（开关关着 / 非落盘 / 常驻参照没装上），直接跳过；
 /// * 单库的 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它且不占每拍名额。
-///
 /// 单库失败不中断整轮：记进 `note_recompute_attempt`，按指数退避 + 轮转推进，连续同因失败不刷任务表。
 /// 有跨库停放命中的库排在本拍最前，有模型行的库优先沿准入链走定向重算（#153 方案 S），链断或定不了时退整库。
 async fn sweep_once() -> SweepOutcome {
@@ -3205,7 +3047,6 @@ async fn sweep_once() -> SweepOutcome {
 }
 
 /// 一次 tick 的结果，给 `/health.room_build.debt_sweep.last_swept` 用。
-///
 /// 这是验收的唯一读数面：不能只看「边变了」，要看「是清扫器变的、走的是哪种范围」。
 struct SweepOutcome {
     skipped_reason: Option<&'static str>,
@@ -3263,7 +3104,6 @@ impl Drop for DebtSweepFlightGuard<'_> {
 }
 
 /// 执行一拍并把结果或 panic 留痕写进 `book`（接住 unwind，单拍炸掉不带走整个清扫循环）。
-/// 返回这一拍是否要求立即续扫（panic 时为 `false`，回到正常节拍）。
 async fn run_sweep_tick_in(
     book: &std::sync::Mutex<serde_json::Value>,
     state: &std::sync::Mutex<DebtSweepState>,
@@ -3365,7 +3205,6 @@ pub fn ensure_debt_sweep_started() {
         });
     });
 }
-
 
 #[cfg(test)]
 mod tests;

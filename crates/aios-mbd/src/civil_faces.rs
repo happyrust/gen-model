@@ -1,59 +1,14 @@
 //! 找墙候选（plant3d-web#103 M3 宿主侧）：STWALL / GWALL / FLOOR / WALL → `plant_mbd::CivilCandidate`，以及沿
 //! 基准点五条射线从 SPAMAP 收候选。字段与 PML 口径见 plant-mbd `docs/field-dictionary.md`「找墙候选」（markCivil
-//! `getDataOfCivil` L431-1043、mbdlocation `getconindir` L682-872）。设备（[`super::equipment_query`]）与土建视图
 //! （[`super::civil_query`]，经 [`civil_shape_of`]）共用，EM9 仪表架支架的找墙随后接上。
-//!
-//! # 面（一律世界 mm，`world_matrix`）
-//!
-//! - **STWALL**：与 SCTN 同一条截面链（`section_catalogue → evaluate_section_profile → section_placement`，两端
-//!   `section_cut_planes`），即画出来的那堵墙的标架。截面外包矩形 `[x0, x1] × [y0, y1]`（已减 `JUSL`、按 `LMIRR`
-//!   镜像）在 `x = x0`、`x = x1` 各出一张大面：起端竖向 `y0..y1`，沿轴从起端切面到终端切面。PML 用 `prop thk / height`
-//!   与 `ppli na`（L440-524），NA 落在墙面上时两者一样。变高墙：目录设计表里有 `HAUT`（PML `prop haut`，L454-458）时
 //!   终端墙顶在 `y0 + HAUT`，两张面的顶边从起端斜到终端（L493-499）。E3D 是同一个意思：AMS 的
 //!   `/NUCLEAR_WALL_SPEC/Sloping_Wall` 截面是一只 `PYLE = HEIG`、`DY = (HAUT − HEIG) / 2` 的 SREC，终端截面长到 HAUT
 //!   （e3d-model 不认 SREC 的 DX / DY，那份网格仍是等截面）。
-//! - **FLOOR / GWALL**：`loop_profile`（第一个 PLOO / LOOP 环的 PAVE / VERT 位置与 FRAD、HEIG、SJUS 下移）放进
-//!   `world_with_sjus`：底面与顶面，逐点 FRAD 进 `radii`；相邻重合（不到 0.1 mm）的点并掉（L743）。FLOOR 上面在前
-//!   （L626-633），厚度是环高。GWALL 另按环的每条边出侧面（不带圆角，L771-810），再按面积挑两张最大的放前面——离
-//!   水平不到 20° 的面面积按 0 计（L816-853）；厚度是两张大面的距离，墙高是那些水平面的高差（与 HEIG 差不到 0.1
-//!   时取 HEIG，L857-862）。边短于 1 mm 的侧面不出（求解器会把它判成退化、连累整个候选）。
-//! - **WALL**：`spine_path` 读 SPINE（POINSP / CURVE / POINSP，THRU / FILL / CENT 都认），按段出几何（[`WallPiece`]）：
-//!   同一个圆上首尾相接的几段弧（单段弧、两段拼成的整圈）并成一段、出 [`CurvedWall`]，直段按截面出两张大面。截面同
-//!   STWALL（`/Single_leaf_wall` 一类：OBOW / NA 在 x = 0、IBOW 在 x = 厚）；截面 x 朝行进方向左手侧（俯视，x = WALL
-//!   的 Z × 行进方向），y 沿 WALL 的 Z。弧上绕 WALL 的 Z 逆时针时内外半径是 `r − x1 / r − x0`，顺时针
 //!   `r + x0 / r + x1`（e3d-model `circular_wall_radii` 同一口径，与 PML 按 `ppli cbow` 在弧内外加减墙厚 L605-609
-//!   等价）；弧轴翻到 WALL 的 Z 那一侧（PML `Z is arczdir`，L598-603），弧心挪到墙底平面（spine 平面沿 Z 挪 `y0`；Z 朝下
-//!   的墙挪 `y1`，求解器的墙身一律从弧平面往上），墙高 `y1 − y0`。直段的两张面从段起点到段终点；整条 SPINE 的首端 /
 //!   末端按 SPINE 的 `DRNS` / `DRNE` 斜切（e3d-model `spine_mitre_plane`，即 Core3D `setMitrePlanes`：端向缺席、与切向
-//!   垂直或平行时平头），段与段之间平头（E3D 的 SPINE 扫掠逐段挤出再并起来，拐角不斜接）；弧段的端向不接
-//!   （[`CurvedWall`] 只有径向端）。多段时顶层的面 / 曲墙 / SPINE 点 / `cbow` 取最长的那段（土建视图只交得出一段），
-//!   找墙每段一个候选（[`civil_candidates_of`]）。PML 只会三点定圆（L535-569）：直线 SPINE 在 L544 取 `!poss[3]` 报错，
-//!   多段 SPINE 拿前三个成员的位置定圆、扫角逐点累加，出来的弧是错的（plant-mbd 裁决 D-CIVIL-022）。
-//!
-//! 截面目录链走不通（无 SPRE、链断、目录库没注册、截面没有顶点）时退回 DESP `[厚, 高]` 矩形、原点对齐（仍认
-//! `LMIRR`），并留一条说明；DESP 不满两项就没有这条退路，候选读不成。
-//!
-//! 厚度：`:JJ_QTHD`（PML `getatts` 读 `frmw of` 墙板的，L346-347；这里先 FRMW、再墙板自己），没有按几何；离整数
-//! 不到 0.1 取整（L919-921），UDA 与几何差 0.1 以上留一条说明（L910-913）。墙高离整数不到 0.01 取整（L923-925）。
-//!
-//! # 收候选（[`locate_candidates`]）
-//!
-//! 计划决策 D7：不建 AABB 树，读 E3D 自己的 SPAMAP（[`host::spamap_index`]，按文件 + 会话缓存）。从基准点起五条
-//! 走廊——E / N / W / S 水平、D 向下，各长 [`LOCATE_RAY_MM`]（求解器最外一环），横截面 ±[`LOCATE_CORRIDOR_HALF_WIDTH_MM`]
-//! （求解器的细盒是 ±1 mm，放宽是为了抵 SPAMAP 0.1 mm 的精度与包围盒口径差：多给的候选求解器按环与细盒再筛，少给就
-//! 漏墙）。包围盒碰到水平走廊的 STWALL / GWALL / WALL、碰到向下走廊的 FLOOR 收进来，逐个转成候选（多段 SPINE 的
-//! WALL 每段一个、同一 refno——求解器对 WALL 只按 refno 记进 `near_walls`、取最近的）；转不成的跳过并
 //! 留一条说明。没有 `SPRE` 的 STWALL 不收、也不留说明（[`stwall_without_solid`]：E3D 里没有实体，PML 读不出它的
-//! `prop thk` 就不拿它定位；上面「面」里的 DESP 退路只给土建视图用）。转成之后再拿候选自己的包围盒
-//! （[`candidate_aabb`]，与求解器 `locate::prepare` 同一算法）重测一遍
-//! 走廊，不碰的丢掉：E3D 给曲墙记的 SPAMAP 盒比墙大得多（24381/44303 的盒宽 3.9 万 mm，墙是半径 28 m 的四分之一圈），
-//! 只靠 SPAMAP 会多给一大批 WALL。求解器只比 ±1 mm 细盒碰到候选包围盒的那些，走廊又罩住全部细盒，所以这一步丢不掉
-//! 它会用到的墙板。
-//!
 //! 搜哪些库：`DbSet` 里**登记了的全部 DESI 库**（库号升序）。服务端 `build_set` 把 MDB 的设计库全部钉进来，墙在
 //! 7997、设备在 7999 照样找得到；离线（测试、`examples/mbd_object_dump`）只有显式钉入的那几座。SPAMAP 表读不动的库
-//! 跳过并留一条说明，会话里没有 SPAMAP 表的库安静跳过。候选按库号、再按 refno 排（PML `coll` 的库内序只在距离相等
-//! 时起作用）。
 
 use std::sync::Arc;
 
@@ -91,7 +46,6 @@ const THICKNESS_SNAP: f64 = 0.1;
 /// 墙高离整数不到它就取整（markCivil L923）。
 const HEIGHT_SNAP: f64 = 0.01;
 /// GWALL 侧面的边短于它就不出：求解器把轮廓里短于 1 mm 的线丢掉（`getLinesAndArcsfortwoarrays` L182），这样的
-/// 侧面只剩两条边、整个候选会被判成 `locate.candidate_invalid`。
 const SIDE_EDGE_MIN_MM: f64 = 1.0;
 /// 一条 SPINE 上的几段弧算同一个圆的容差（弧心、半径、首尾相接）。
 const SAME_CIRCLE_MM: f64 = 0.1;
@@ -100,20 +54,11 @@ const LENGTH_EPS: f64 = 1e-6;
 #[derive(Debug)]
 pub enum CivilFaceError {
     /// refno 在所钉会话里不存在。
-    NotFound {
-        refno: RefNo,
-    },
+    NotFound { refno: RefNo, },
     /// 不是 STWALL / GWALL / WALL / FLOOR。
-    NotCivil {
-        refno: RefNo,
-        noun: String,
-    },
+    NotCivil { refno: RefNo, noun: String, },
     /// 读得到，但推不出面（缺 POSS / POSE、没有环、SPINE 形状不认识、截面退化…）。
-    Geometry {
-        refno: RefNo,
-        noun: String,
-        detail: String,
-    },
+    Geometry { refno: RefNo, noun: String, detail: String, },
     Db(DbElementError),
 }
 
@@ -144,9 +89,7 @@ impl std::error::Error for CivilFaceError {
 }
 
 impl From<DbElementError> for CivilFaceError {
-    fn from(error: DbElementError) -> Self {
-        Self::Db(error)
-    }
+    fn from(error: DbElementError) -> Self { Self::Db(error) }
 }
 
 /// 一块墙板 → 找墙候选，见模块文档。多段 SPINE 的 WALL 取最长的那段（全部段见 [`civil_candidates_of`]）。
@@ -155,7 +98,6 @@ pub fn civil_candidate(set: &Arc<DbSet>, refno: RefNo) -> Result<CivilCandidate,
 }
 
 /// 一块墙板读出来的几何，找墙候选（[`civil_candidate_of`]）与土建视图（[`super::civil_query`]）共用。厚度是
-/// 几何值，`:JJ_QTHD` 由调用方另盖。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CivilShape {
     /// [`noun_of`] 的写法：STWALL / GWALL / WALL / FLOOR。
@@ -177,7 +119,6 @@ pub struct CivilShape {
     /// WALL：截面底边中点在 SPINE 起点处的世界位置（PML `pos ppli cbow prop 0`）；多段时在最长那段的起点。
     pub cbow: Option<DVec3>,
     /// WALL：SPINE 的各段（单段弧、整圈、单段直线也是一段），顶层的 `faces` / `curved` / `spine` / `cbow` 是其中
-    /// 最长的那段。
     pub pieces: Vec<WallPiece>,
     /// FLOOR / GWALL：第一个环的高 `HEIG`。
     pub loop_height: Option<f64>,
@@ -198,10 +139,7 @@ pub struct WallPiece {
 }
 
 /// 一块墙板的几何（不读名字与 UDA），非致命的说明（截面退回 DESP…）追加进 `notes`。
-pub fn civil_shape_of(
-    element: &DbElement,
-    notes: &mut Vec<String>,
-) -> Result<CivilShape, CivilFaceError> {
+pub fn civil_shape_of(element: &DbElement, notes: &mut Vec<String>) -> Result<CivilShape, CivilFaceError> {
     let refno = element.refno();
     match element.exists() {
         Ok(true) => {}
@@ -218,10 +156,7 @@ pub fn civil_shape_of(
         "GWALL" | "FLOOR" => prism_shape(element, &noun),
         "WALL" => wall_shape(element, &label, notes),
         _ => {
-            return Err(CivilFaceError::NotCivil {
-                refno,
-                noun: noun.clone(),
-            });
+            return Err(CivilFaceError::NotCivil { refno, noun: noun.clone(), });
         }
     }
     .map_err(|failure| match failure {
@@ -249,10 +184,7 @@ pub fn civil_shape_of(
 }
 
 /// [`civil_candidate`]，非致命的说明（截面退回 DESP、`:JJ_QTHD` 与几何不符）追加进 `notes`。
-pub fn civil_candidate_of(
-    element: &DbElement,
-    notes: &mut Vec<String>,
-) -> Result<CivilCandidate, CivilFaceError> {
+pub fn civil_candidate_of(element: &DbElement, notes: &mut Vec<String>) -> Result<CivilCandidate, CivilFaceError> {
     let shape = civil_shape_of(element, notes)?;
     candidate_from(element, &shape, notes)
 }
@@ -327,9 +259,7 @@ pub fn snap_to_integer(value: f64, tolerance: f64) -> f64 {
 }
 
 /// 几何量去掉浮点尾数（记到 1e-6 mm；E3D 自己的位置记到 0.01 mm）。
-pub(crate) fn tidy(value: f64) -> f64 {
-    (value * 1e6).round() / 1e6
-}
+pub(crate) fn tidy(value: f64) -> f64 { (value * 1e6).round() / 1e6 }
 
 /// 一块墙板读出来的几何（厚度是几何值，UDA 在外面盖），字段同 [`CivilShape`]。
 #[derive(Default)]
@@ -353,9 +283,7 @@ enum Failure {
 }
 
 impl From<DbElementError> for Failure {
-    fn from(error: DbElementError) -> Self {
-        Self::Db(error)
-    }
+    fn from(error: DbElementError) -> Self { Self::Db(error) }
 }
 
 impl From<SectionError> for Failure {
@@ -410,13 +338,9 @@ pub struct SectionBox {
 }
 
 impl SectionBox {
-    pub fn width(&self) -> f64 {
-        self.x[1] - self.x[0]
-    }
+    pub fn width(&self) -> f64 { self.x[1] - self.x[0] }
 
-    pub fn height(&self) -> f64 {
-        self.y[1] - self.y[0]
-    }
+    pub fn height(&self) -> f64 { self.y[1] - self.y[0] }
 }
 
 /// 截面：目录链求得出就用目录截面（连同求值结果，放置要它的中性轴转角），否则退回 DESP 矩形。
@@ -446,9 +370,7 @@ fn wall_section(
     let desp = host::optional_doubles(element, "DESP")?.unwrap_or_default();
     match desp[..] {
         [thickness, height, ..] if thickness > LENGTH_EPS && height > LENGTH_EPS => {
-            notes.push(format!(
-                "{label} {why}：截面按 DESP [{thickness}, {height}] 矩形、原点对齐"
-            ));
+            notes.push(format!("{label} {why}：截面按 DESP [{thickness}, {height}] 矩形、原点对齐"));
             let mirrored = matches!(element.get_bool("LMIRR"), Ok(Some(true)));
             let x = if mirrored {
                 [-thickness, 0.0]
@@ -456,10 +378,7 @@ fn wall_section(
                 [0.0, thickness]
             };
             Ok((
-                SectionBox {
-                    x,
-                    y: [0.0, height],
-                },
+                SectionBox { x, y: [0.0, height], },
                 None,
             ))
         }
@@ -485,10 +404,7 @@ fn profile_box(profile: &SectionProfile) -> Option<SectionBox> {
     if !(x[1] - x[0] > LENGTH_EPS && y[1] - y[0] > LENGTH_EPS) {
         return None;
     }
-    Some(SectionBox {
-        x: if profile.mirrored { [-x[1], -x[0]] } else { x },
-        y,
-    })
+    Some(SectionBox { x: if profile.mirrored { [-x[1], -x[0]] } else { x }, y, })
 }
 
 /// DESP 退路上放置用的空截面：不平移、不转。
@@ -505,11 +421,7 @@ fn bare_profile() -> SectionProfile {
     }
 }
 
-fn stwall_shape(
-    element: &DbElement,
-    label: &str,
-    notes: &mut Vec<String>,
-) -> Result<Shape, Failure> {
+fn stwall_shape(element: &DbElement, label: &str, notes: &mut Vec<String>) -> Result<Shape, Failure> {
     let (section, profile) = wall_section(element, label, notes)?;
     let profile = profile.unwrap_or_else(bare_profile);
     let placement = section_placement(element, &profile)?;
@@ -538,8 +450,7 @@ fn catalogue_property(element: &DbElement, key: &str) -> Result<Option<f64>, DbE
         Err(SectionError::Db(error)) => return Err(error),
         Err(_) => return Ok(None),
     };
-    let env = DbElementParamEnv::new(Some(element.clone()), Some(catalogue.sprf.clone()))
-        .without_insulation();
+    let env = DbElementParamEnv::new(Some(element.clone()), Some(catalogue.sprf.clone())).without_insulation();
     let value = env.attribute_number(&AttribRef {
         name: "RPRO",
         subscript: None,
@@ -550,8 +461,6 @@ fn catalogue_property(element: &DbElement, key: &str) -> Result<Option<f64>, DbE
 }
 
 /// 直段墙的两张大面：`to_world` 把截面平面 `(x, y)` + 沿轴 `z ∈ [0, length]` 放进世界（`world_matrix ×
-/// SectionPlacement::local`）；在 `x0`、`x1` 两处各一张，竖向 `y0..y1`，两端按切面（`SectionCuts`，局部系）收到
-/// 斜切的位置。顶点序：起端底、终端底、终端顶、起端顶。
 pub fn section_wall_faces(
     to_world: DMat4,
     length: f64,
@@ -581,12 +490,7 @@ pub fn sloped_wall_faces(
             None => 0.0,
         };
         let point = |y: f64, end: bool| to_world.transform_point3(DVec3::new(x, y, z_at(y, end)));
-        let points = [
-            point(y0, false),
-            point(y0, true),
-            point(top_end, true),
-            point(y1, false),
-        ];
+        let points = [point(y0, false), point(y0, true), point(top_end, true), point(y1, false),];
         civil_face(&points, Some(rotation * DVec3::X * outward), Vec::new())
     };
     [side(section.x[0], -1.0), side(section.x[1], 1.0)]
@@ -623,12 +527,7 @@ fn wall_shape(element: &DbElement, label: &str, notes: &mut Vec<String>) -> Resu
 }
 
 /// WALL 的 SPINE（`spine_path`，WALL 局部系）按段出几何，`world` 是 WALL 的世界矩阵，见模块文档「WALL」。至少一段；
-/// 一段也走不出来、或哪一段建不起来（直段与 WALL 的 Z 平行、弧的内外半径不成立…）整块报错。
-pub fn wall_pieces(
-    path: &SpinePath,
-    world: DMat4,
-    section: SectionBox,
-) -> Result<Vec<WallPiece>, String> {
+pub fn wall_pieces(path: &SpinePath, world: DMat4, section: SectionBox) -> Result<Vec<WallPiece>, String> {
     if path.segments.is_empty() {
         return Err(if path.problems.is_empty() {
             "SPINE 一段也走不出来".to_string()
@@ -681,13 +580,7 @@ pub fn wall_pieces(
             }
             (None, _) => unreachable!("spine_runs 只把同一个圆上的弧并成一组，直段各自一组"),
         };
-        pieces.push(WallPiece {
-            faces,
-            curved,
-            spine,
-            cbow,
-            length,
-        });
+        pieces.push(WallPiece { faces, curved, spine, cbow, length, });
     }
     Ok(pieces)
 }
@@ -720,7 +613,6 @@ fn spine_runs(segments: &[SpineSegment]) -> Vec<std::ops::Range<usize>> {
 
 /// SPINE 上的点（WALL 局部系）：起点、每段弧的中点、每段的终点。PML 直取 `members of first spine` 的位置
 /// （L535-540），CURVE 是 THRU 时它就在弧上；CENT / FILL 的 CURVE 位置不在弧上，这里一律取弧中点——求解器只拿
-/// 前三点定圆、逐点累加夹角，弧上的任何一点都一样。
 fn spine_points(segments: &[SpineSegment]) -> Vec<DVec3> {
     let mut points = Vec::with_capacity(segments.len() * 2 + 1);
     for segment in segments {
@@ -744,8 +636,6 @@ fn spine_points(segments: &[SpineSegment]) -> Vec<DVec3> {
 }
 
 /// 截面底边中点（x 取外包矩形中线、y 取底边）在 SPINE 起点处的位置（WALL 局部系），PML `pos ppli cbow prop 0`：
-/// 截面 x 朝行进方向左手侧（俯视，绕 WALL 的 Z），y 沿 WALL 的 Z（与 [`curved_wall`] / [`straight_wall_faces`]
-/// 同一套截面系）。
 fn spine_cbow(segments: &[SpineSegment], section: SectionBox) -> Option<DVec3> {
     let first = segments.first()?;
     let tangent = match first {
@@ -789,13 +679,7 @@ fn one_circle(segments: &[SpineSegment]) -> Option<OneCircle> {
         };
         match merged.as_mut() {
             None => {
-                merged = Some(OneCircle {
-                    start: *start,
-                    end: *end,
-                    centre: *centre,
-                    axis: *axis,
-                    sweep: *sweep,
-                });
+                merged = Some(OneCircle { start: *start, end: *end, centre: *centre, axis: *axis, sweep: *sweep, });
             }
             Some(circle) => {
                 let radius = (circle.start - circle.centre).length();
@@ -815,7 +699,6 @@ fn one_circle(segments: &[SpineSegment]) -> Option<OneCircle> {
 }
 
 /// 弧形 spine 的 WALL → [`CurvedWall`]。入参都在世界系：弧心、行进方向的右手轴、起止点、扫角（弧度，> 0）、WALL
-/// 自己的 Z（截面的 y 向）与截面外包矩形。半径、轴向与弧心的口径见模块文档「WALL」。
 pub fn curved_wall(
     centre: DVec3,
     axis: DVec3,
@@ -847,10 +730,7 @@ pub fn curved_wall(
         (radius + x0, radius + x1)
     };
     if !(inner > 0.0 && outer > inner) {
-        return Err(format!(
-            "内外半径 {inner:.3} / {outer:.3} 不成立（spine 半径 {radius:.3}，截面 x {:?}）",
-            section.x
-        ));
+        return Err(format!("内外半径 {inner:.3} / {outer:.3} 不成立（spine 半径 {radius:.3}，截面 x {:?}）", section.x));
     }
     let (arc_axis, from) = if counter_clockwise {
         (axis, start)
@@ -859,7 +739,6 @@ pub fn curved_wall(
     };
     let x_axis = in_plane(from).try_normalize().ok_or("弧端点与弧心重合")?;
     // 求解器把弧平面当墙底、墙身朝世界上方（`arc_hit` 只认弧平面以上 `height` 内的交点）：WALL 的 Z 朝下时，
-    // 墙底是 spine 平面沿 Z 挪 `y1` 的那一面。
     let bottom = if up.z >= 0.0 {
         section.y[0]
     } else {
@@ -876,8 +755,6 @@ pub fn curved_wall(
 }
 
 /// 直 SPINE 段的两张大面（入参都在世界系）：截面 x = WALL 的 Z（`up`）× 行进方向（与弧墙同一套截面系），面同
-/// [`section_wall_faces`]。`drns` / `drne` 是这一段起点 / 终点的端向（不在整条 SPINE 首端 / 末端的给零向量）：按
-/// [`spine_mitre_plane`] 定斜切面，缺席、与行进方向垂直或平行时平头。
 pub fn straight_wall_faces(
     start: DVec3,
     end: DVec3,
@@ -888,34 +765,17 @@ pub fn straight_wall_faces(
 ) -> Result<[CivilFace; 2], String> {
     let length = (end - start).length();
     let along = (end - start).try_normalize().ok_or("SPINE 两点重合")?;
-    let x_axis = up
-        .cross(along)
-        .try_normalize()
-        .ok_or("SPINE 与 WALL 的 Z 平行，截面朝向定不了")?;
+    let x_axis = up.cross(along).try_normalize().ok_or("SPINE 与 WALL 的 Z 平行，截面朝向定不了")?;
     let y_axis = along.cross(x_axis);
-    let to_world = DMat4::from_cols(
-        x_axis.extend(0.0),
-        y_axis.extend(0.0),
-        along.extend(0.0),
-        start.extend(1.0),
-    );
+    let to_world = DMat4::from_cols(x_axis.extend(0.0), y_axis.extend(0.0), along.extend(0.0), start.extend(1.0));
     let to_local = DMat3::from_cols(x_axis, y_axis, along).transpose();
     let cut = |drn: DVec3, at: DVec3, z: f64, is_start: bool| SectionCutPlane {
         point: DVec3::Z * z,
         normal: spine_mitre_plane(drn, along, at, is_start)
             .map_or(DVec3::Z, |plane| to_local * plane.normal),
     };
-    let cuts = SectionCuts {
-        start: cut(drns, start, 0.0, true),
-        end: cut(drne, end, length, false),
-    };
-    Ok(sloped_wall_faces(
-        to_world,
-        length,
-        Some(&cuts),
-        section,
-        None,
-    ))
+    let cuts = SectionCuts { start: cut(drns, start, 0.0, true), end: cut(drne, end, length, false), };
+    Ok(sloped_wall_faces(to_world, length, Some(&cuts), section, None))
 }
 
 // ---- 环拉伸（FLOOR / GWALL） ---------------------------------------------------------------------
@@ -923,17 +783,11 @@ pub fn straight_wall_faces(
 fn prism_shape(element: &DbElement, noun: &str) -> Result<Shape, Failure> {
     let profile = loop_profile(element)?;
     if !(profile.height > LENGTH_EPS) {
-        return Err(Failure::Geometry(format!(
-            "环高 HEIG = {}（E3D 同样不出几何）",
-            profile.height
-        )));
+        return Err(Failure::Geometry(format!("环高 HEIG = {}（E3D 同样不出几何）", profile.height)));
     }
     let ring = merged_ring(&profile.rings[0]);
     if ring.len() < 3 {
-        return Err(Failure::Geometry(format!(
-            "外环并掉重合点后只剩 {} 个顶点",
-            ring.len()
-        )));
+        return Err(Failure::Geometry(format!("外环并掉重合点后只剩 {} 个顶点", ring.len())));
     }
     let world = world_with_sjus(world_matrix(element)?, profile.sjus_drop);
     let prism = prism_faces(world, &ring, profile.height, noun == "GWALL");
@@ -974,15 +828,8 @@ pub struct PrismFaces {
 }
 
 /// 环沿局部 +Z 拉伸 `height` 的面：`world` 已含 SJUS 下移（`world_with_sjus`），环在局部 XY 平面。底面 / 顶面带逐点
-/// FRAD；`with_sides`（GWALL）时环的每条边再出一张侧面，按面积挑两张最大的放前面。见模块文档「FLOOR / GWALL」。
-pub fn prism_faces(
-    world: DMat4,
-    ring: &[FilletVertex],
-    height: f64,
-    with_sides: bool,
-) -> PrismFaces {
-    let at =
-        |vertex: &FilletVertex, z: f64| world.transform_point3(DVec3::new(vertex.x, vertex.y, z));
+pub fn prism_faces(world: DMat4, ring: &[FilletVertex], height: f64, with_sides: bool) -> PrismFaces {
+    let at = |vertex: &FilletVertex, z: f64| world.transform_point3(DVec3::new(vertex.x, vertex.y, z));
     let bottom: Vec<DVec3> = ring.iter().map(|vertex| at(vertex, 0.0)).collect();
     let top: Vec<DVec3> = ring.iter().map(|vertex| at(vertex, height)).collect();
     let extrusion = world.transform_vector3(DVec3::Z);
@@ -1000,11 +847,7 @@ pub fn prism_faces(
         } else {
             vec![bottom_face, top_face]
         };
-        return PrismFaces {
-            faces,
-            thickness: height,
-            height: None,
-        };
+        return PrismFaces { faces, thickness: height, height: None, };
     }
     let count = ring.len();
     let mut drafts: Vec<(Vec<DVec3>, DVec3, Vec<f64>)> = Vec::with_capacity(count + 2);
@@ -1016,11 +859,7 @@ pub fn prism_faces(
         if edge.length() < SIDE_EDGE_MIN_MM || height < SIDE_EDGE_MIN_MM {
             continue;
         }
-        drafts.push((
-            vec![bottom[index], bottom[next], top[next], top[index]],
-            edge.cross(extrusion),
-            Vec::new(),
-        ));
+        drafts.push((vec![bottom[index], bottom[next], top[next], top[index]], edge.cross(extrusion), Vec::new()));
     }
     // 离水平不到 20° 的面面积按 0（markCivil L816-837）；稳定排序，面积相同保留原序。
     let sort_area = |points: &[DVec3]| {
@@ -1082,9 +921,7 @@ fn is_horizontal(normal: DVec3) -> bool {
         .is_some_and(|normal| normal.z.abs().min(1.0).acos().to_degrees() < HORIZONTAL_FACE_DEG)
 }
 
-fn mean_z(points: &[DVec3]) -> f64 {
-    points.iter().map(|point| point.z).sum::<f64>() / points.len().max(1) as f64
-}
+fn mean_z(points: &[DVec3]) -> f64 { points.iter().map(|point| point.z).sum::<f64>() / points.len().max(1) as f64 }
 
 /// `point` 到 `face` 所在平面的距离（平面法向取顶点的 Newell 向量，退化时用 `fallback`）。
 fn plane_distance(face: &[DVec3], fallback: DVec3, point: DVec3) -> f64 {
@@ -1116,9 +953,7 @@ pub struct CorridorHit {
 }
 
 impl CorridorHit {
-    pub fn any(&self) -> bool {
-        self.horizontal || self.down
-    }
+    pub fn any(&self) -> bool { self.horizontal || self.down }
 
     /// 这类构件在碰到的走廊里收不收（`getdimdata` L598-603：向下只收 FLOOR，水平收三种墙）。
     pub fn collects(&self, noun: &str) -> bool {
@@ -1160,19 +995,11 @@ impl RayCorridors {
 /// 候选的世界包围盒，与求解器 `locate::prepare` 同一算法：有面取全部面顶点；曲墙取两道弧的端点与扫角内朝世界
 /// E / N / W / S 的极点，各沿朝上的轴拉高墙高。几何读不懂时 `None`。
 pub fn candidate_aabb(candidate: &CivilCandidate) -> Option<Aabb> {
-    shape_aabb(
-        &candidate.faces,
-        candidate.curved.as_ref(),
-        candidate.height,
-    )
+    shape_aabb(&candidate.faces, candidate.curved.as_ref(), candidate.height)
 }
 
 /// [`candidate_aabb`] 的核：面、曲墙两道弧（墙高 `height`）。
-pub fn shape_aabb(
-    faces: &[CivilFace],
-    curved: Option<&CurvedWall>,
-    height: Option<f64>,
-) -> Option<Aabb> {
+pub fn shape_aabb(faces: &[CivilFace], curved: Option<&CurvedWall>, height: Option<f64>) -> Option<Aabb> {
     let mut points: Vec<DVec3> = faces
         .iter()
         .flat_map(|face| face.vertices.iter().copied().map(DVec3::from_array))
@@ -1189,10 +1016,7 @@ pub fn shape_aabb(
         let sweep = curved.sweep_deg.to_radians();
         let mut angles = vec![0.0, sweep];
         for world in [DVec3::X, DVec3::Y, -DVec3::X, -DVec3::Y] {
-            let angle = world
-                .dot(y_axis)
-                .atan2(world.dot(x_axis))
-                .rem_euclid(std::f64::consts::TAU);
+            let angle = world.dot(y_axis).atan2(world.dot(x_axis)).rem_euclid(std::f64::consts::TAU);
             if angle <= sweep {
                 angles.push(angle);
             }
@@ -1242,17 +1066,10 @@ pub fn design_dbs(set: &DbSet) -> Vec<u32> {
 }
 
 /// 没有 `SPRE` 的 STWALL：E3D 里没有实体（墙身是 `SPRE` 的目录截面扫出来的，没有就什么都不画）。
-///
 /// PML `markCivil.getDataOfCivil` 在这种墙上读不出 `prop thk`，L443-447 `handle any → return`（原注释「处理墙没有实体
-/// 的情况」），`profiles` 空着；`mbdlocation.getconindir` 只拿有 `profiles`（L726）或 `arcs`（L766）的墙板算距离，
 /// 这面墙于是不参与找墙。[`civil_shape_of`] 在它上面退回 DESP 矩形（模块文档「面」）是给土建视图出面用的，找墙不跟着
-/// 用，也不留说明（PML 在这里是安静跳过）。
-///
 /// AMS 的 MDB 里有三面这样的墙：`TPWL /Concrete_Template_World › TMAR › TMPL /Y-Wall` 下的 15201/379-381（设计模板，
 /// 摆在世界原点，`DESP [300, 2000]`）。2026-11-12 之前它们进了候选，34 台放在原点附近的设备把 15201/379 当成东西向
-/// 定位墙、出了一条写着 `/Y` 的「定位墙体」。判据不看它在不在模板世界里：PML 的 `coll all (stwall gwall wall) within`
-/// 不分 WORL 与 TPWL，把它挡下来的是「没有实体」这一条。
-///
 /// 读不出类型或截面链（库没注册、元素不在所钉会话…）按「不是」，交给后面的 [`civil_candidates_of`] 照旧留话。
 pub fn stwall_without_solid(element: &DbElement) -> bool {
     matches!(soft(noun_of(element)), Ok(Some(noun)) if noun == "STWALL")
@@ -1261,9 +1078,6 @@ pub fn stwall_without_solid(element: &DbElement) -> bool {
 
 /// 没有 `SPRE` 的 STWALL 或 WALL：墙身是 `SPRE` 的目录截面沿轴线 / SPINE 扫出来的，没有就没有实体。这样的墙作为土建
 /// 归属对象时不标（`object::layout_classified`）：PML 土建窗体在 STWALL 上读不出 `prop thk` 就返回（`getDataOfCivil`
-/// L443-447），在 WALL 上 `prop thk` 不带 handle、直接报错（L527），都不出图（读代码推断）。找墙与楼板旁的墙仍只按
-/// [`stwall_without_solid`] 挡 STWALL。
-///
 /// AMS 的 MDB 里只有模板世界的三面 STWALL（15201/379-381）没有 `SPRE`，62 堵 WALL 都有（2026-11-12 全库核对）。
 /// 读不出类型或截面链按「不是」，交给后面的读取器照旧留话。
 pub fn wall_without_solid(element: &DbElement) -> bool {
@@ -1276,16 +1090,12 @@ pub fn wall_without_solid(element: &DbElement) -> bool {
 }
 
 /// [`wall_without_solid`] 的判据：类型（[`noun_of`] 的写法）是 STWALL / WALL，且截面链是「没有 `SPRE`」（只对这两类
-/// 才去读截面链）。
 pub fn lacks_solid(noun: &str, no_spre: impl FnOnce() -> bool) -> bool {
     matches!(noun, "STWALL" | "WALL") && no_spre()
 }
 
 /// 沿基准点 `base`（世界 mm）的五条射线收找墙候选，见模块文档「收候选」。只有读库出错才 `Err`。
-pub fn locate_candidates(
-    set: &Arc<DbSet>,
-    base: DVec3,
-) -> Result<LocateCandidates, DbElementError> {
+pub fn locate_candidates(set: &Arc<DbSet>, base: DVec3) -> Result<LocateCandidates, DbElementError> {
     let corridors = ray_corridors(base, LOCATE_RAY_MM, LOCATE_CORRIDOR_HALF_WIDTH_MM);
     let mut found = LocateCandidates::default();
     let mut hits = Vec::new();
@@ -1295,9 +1105,7 @@ pub fn locate_candidates(
             Ok(None) => continue,
             Err(HostError::Db(error)) => return Err(error),
             Err(error) => {
-                found
-                    .issues
-                    .push(format!("{error}：库 {dbnum} 里的墙板没参与找墙"));
+                found.issues.push(format!("{error}：库 {dbnum} 里的墙板没参与找墙"));
                 continue;
             }
         };
@@ -1332,8 +1140,7 @@ pub fn locate_candidates(
                 }
             }
             Err(error) => found
-                .issues
-                .push(format!("找墙候选 {} 跳过：{error}", wire_refno(refno))),
+                .issues.push(format!("找墙候选 {} 跳过：{error}", wire_refno(refno))),
         }
     }
     Ok(found)

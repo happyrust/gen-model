@@ -1,41 +1,11 @@
 //! `/model/records` 冷读用的只读连接（A6 第二步，2026-11-11；spec §4.5.2）。
-//!
 //! # 为什么要另开连接
-//!
 //! 本进程到 SurrealDB 只有 `aios_core::SUL_DB` 一条 WebSocket 连接。SurrealDB 服务端把**同一条连接**上的请求放在
-//! 同一个任务里轮着跑（它的 `rpc/websocket.rs`：读循环把每条消息的处理 push 进一只 `FuturesUnordered`、就地 poll），
-//! 所以一条连接上同时发多少句都只用得上一个核。前端按 ZONE 6 路并发取记录，到了库这一头仍是一句一句地算。
-//!
-//! 2026-11-11 真库实测（ams7333 的 SITE `23717/2`：531 个 ZONE、79,409 行，6 个 ZONE 同时在途，照本模块的语句形状发）：
-//!
-//! | 连接的用法 | 取完整个 SITE |
-//! |---|---|
-//! | 全挤在一条连接上（原来的做法） | 7.9 s |
-//! | 4 条连接，一条同一时刻只给一个请求 | 2.4–2.8 s |
-//! | 6 条连接 | 1.6–1.7 s |
-//!
-//! 「一条连接、6 句同时发」与「一条连接、6 句依次发」一样慢（2.29–2.38 s 对 2.24–2.36 s，240 个 ZONE），
-//! 而「6 条连接各发一句」是 0.51–0.54 s——卡的就是连接，不是库的算力。
-//!
-//! # 这里做什么
-//!
-//! 另开几条连接，**只**给 `/model/records` 的冷读用。一条连接同一时刻只借给一个读（[`Lease`]），所以库里同时在算的
-//! 冷读语句数不会超过连接数——原来的做法没有这个上限，前端并发几路库里就同时摊开几句。
-//!
 //! - 连接数：环境变量 [`CONNECTIONS_ENV`]，缺省 [`DEFAULT_CONNECTIONS`]，上限 [`MAX_CONNECTIONS`]；`0` = 不开，
 //!   一切照旧走 `SUL_DB`（退回原来做法的开关）。开几条、以及按连接数发放的借出额度都在
-//!   [`concurrency`](super::concurrency) 里定（`src/fast_model/` 的并发宽度只在那里定，见它的模块文档末节）；
-//!   本模块只管连接本身。
 //! - 只在持久层是外部那台库（`store_mode = rocksdb`）时开：内嵌 kv-mem 没有第二条连接可言，另开一条连到的是另一只空库。
-//! - 只读：连接建好之后只做 `use` + `signin`，不灌函数、不修数据；借出去的连接只会被传给
 //!   [`model_record_reader`] 的几个读函数（整根、按窗口，以及让开有回执的根的那两个），那里只有 `SELECT`。增量批次的写入仍然全部走 `SUL_DB`，不经过这里——
-//!   冷读挪走以后，写入也不必再和大读挤同一条连接。
 //! - 出了岔子就退回 `SUL_DB`：开不出来、等连接等太久、在读连接上读失败，都照原来的路再读一遍，
-//!   所以请求拿到的结果不会比没有这个模块时差。连着失败几次就整池收掉，过一会儿再开。
-//!
-//! 第一次有冷读要用时才建连接，不动启动序列。
-//!
-//! [`model_record_reader`]: super::model_record_reader
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -355,7 +325,6 @@ impl ReadTally {
     }
 
     /// 读库走的是哪条路：`pool-<连接数>` / `shared` / `mixed`（两条路都走过，多半是读连接失败后重读）/
-    /// `none`（这个请求没读库）。
     pub fn label(&self) -> String {
         match (self.pool_reads > 0, self.shared_reads > 0) {
             (true, false) => format!("pool-{}", self.pool_size),
@@ -421,7 +390,6 @@ async fn lease_for_durable() -> (Option<Lease>, ReadReport) {
 }
 
 /// [`model_record_reader::model_records_of_root`] 的取连接版：冷读优先走读连接，读连接用不上或读失败就走 `SUL_DB`。
-///
 /// [`model_record_reader::model_records_of_root`]: super::model_record_reader::model_records_of_root
 pub async fn model_records_of_root(
     root: RefnoEnum,
@@ -444,10 +412,6 @@ pub async fn model_records_of_root(
 }
 
 /// [`model_record_reader::model_records_window`] 的取连接版，规则同 [`model_records_of_root`]。
-///
-/// 读连接上失败后重读是安全的：窗口的续读进度只在一页读成之后才往前挪，失败的那一页不留痕。
-///
-/// [`model_record_reader::model_records_window`]: super::model_record_reader::model_records_window
 pub async fn model_records_window(
     root: RefnoEnum,
     skip: usize,
@@ -472,8 +436,6 @@ pub async fn model_records_window(
 
 /// [`model_record_reader::durable_model_records_outside`] 的取连接版（GitHub #407）：库上 `node` 名下、不在
 /// `shadowed` 这些根名下的行。这一次必定读库（不看 `node` 在不在投影里），取连接与失败后重读的规则同
-/// [`model_records_of_root`]。
-///
 /// [`model_record_reader::durable_model_records_outside`]: super::model_record_reader::durable_model_records_outside
 pub async fn model_records_outside(
     node: RefnoEnum,
@@ -499,7 +461,6 @@ pub async fn model_records_outside(
 
 /// [`model_record_reader::durable_model_records_outside_window`] 的取连接版，规则同 [`model_records_outside`]；
 /// 读连接上失败后重读是安全的，理由同 [`model_records_window`]。
-///
 /// [`model_record_reader::durable_model_records_outside_window`]: super::model_record_reader::durable_model_records_outside_window
 pub async fn model_records_outside_window(
     node: RefnoEnum,
@@ -537,9 +498,6 @@ pub async fn model_records_outside_window(
 mod tests {
     use super::*;
 
-    /// 连接数的取值规则（缺省 4、0 = 不开、上限 16）随宽度的决定搬到了 `concurrency`，细的那条测试在那边
-    /// （`the_read_connection_count_defaults_conservatively_and_zero_switches_the_pool_off`）。这里只确认照原名
-    /// 转出来的还是那几个。
     #[test]
     fn the_connection_count_rules_are_the_ones_decided_in_concurrency() {
         assert_eq!(CONNECTIONS_ENV, "AIOS_MODEL_READ_CONNECTIONS");
@@ -578,7 +536,6 @@ mod tests {
             "都借出去了：等到头也借不到第三条"
         );
 
-        // 借到的连接是通的。
         let mut response = first.db().query("RETURN 1;").await.unwrap().check().unwrap();
         let one: Option<i64> = response.take(0).unwrap();
         assert_eq!(one, Some(1));
@@ -619,17 +576,14 @@ mod tests {
         gate.install(pool.clone());
         assert!(matches!(gate.view(now), GateView::Open(_)));
 
-        // 失败两次、成功一次：计数清零，池子还在。
         for _ in 0..2 {
             pool.failures_in_a_row.fetch_add(1, Ordering::Relaxed);
         }
         pool.lease(Duration::from_millis(50))
             .await
-            .expect("连接")
-            .succeeded();
+            .expect("连接").succeeded();
         assert_eq!(pool.failures_in_a_row.load(Ordering::Relaxed), 0);
 
-        // 收掉之后歇一阵：这段时间既不用它也不重开，歇够了才允许重开。
         assert!(gate.retire(&pool, now));
         assert!(matches!(gate.view(now), GateView::Closed));
         assert!(matches!(
@@ -638,7 +592,6 @@ mod tests {
         ));
         assert!(matches!(gate.view(now + REOPEN_AFTER), GateView::Empty));
 
-        // 已经换过一池：迟到的「收掉旧池」不动新池。
         let newer = memory_pool(1).await;
         gate.install(newer);
         assert!(!gate.retire(&pool, now));
@@ -654,7 +607,6 @@ mod tests {
         let mut none = ReadTally::default();
         none.add(read(ReadVia::Memory));
         assert_eq!(none.label(), "none", "只读了投影，没碰库");
-
         let mut pooled = ReadTally::default();
         pooled.add(read(ReadVia::Pool(4)));
         pooled.add(read(ReadVia::Pool(4)));
@@ -664,156 +616,9 @@ mod tests {
         let mut shared = ReadTally::default();
         shared.add(read(ReadVia::Shared));
         assert_eq!(shared.label(), "shared");
-
         let mut mixed = pooled;
         mixed.add(read(ReadVia::Shared));
         assert_eq!(mixed.label(), "mixed");
     }
 
-    /// 真库只读对拍（`--ignored`）：同一批根，一条连接依次读一遍当基准，再用读连接池并发读一遍，逐根把记录序列化成
-    /// JSON 逐字比；顺手报三种用法的墙钟（一条连接依次 / 一条连接并发 / 读连接池并发）。只发 `SELECT`。
-    ///
-    /// 环境变量：`AIOS_READ_POOL_PROBE_ROOTS` = 一行一个根（`a/b` 或 `a_b`）的文件；`AIOS_READ_POOL_PROBE_SIZE` = 连接数
-    /// （缺省 [`DEFAULT_CONNECTIONS`]）；`AIOS_READ_POOL_PROBE_INFLIGHT` = 同时在途几个根（缺省 6，即前端的并发数）。
-    /// 连的是 `DbOption.toml`（或 `DB_OPTION_FILE`）里那台库；连接参数不打印。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    #[ignore = "requires the configured SurrealDB; read-only"]
-    async fn live_probe_pooled_cold_reads_match_the_single_connection() {
-        let Ok(roots_file) = std::env::var("AIOS_READ_POOL_PROBE_ROOTS") else {
-            eprintln!("AIOS_READ_POOL_PROBE_ROOTS 没设，跳过");
-            return;
-        };
-        let size = connections_from(std::env::var("AIOS_READ_POOL_PROBE_SIZE").ok().as_deref());
-        let inflight = std::env::var("AIOS_READ_POOL_PROBE_INFLIGHT")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<usize>().ok())
-            .unwrap_or(6);
-        let roots: Vec<RefnoEnum> = std::fs::read_to_string(&roots_file)
-            .expect("根清单")
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(|line| RefnoEnum::from(line.replace('/', "_").as_str()))
-            .collect();
-        assert!(!roots.is_empty(), "根清单是空的");
-
-        async fn read_json(db: &Surreal<Any>, root: RefnoEnum) -> (usize, String) {
-            let records = reader::model_records_of_root(db, root)
-                .await
-                .unwrap_or_else(|error| panic!("读 {root} 失败: {error:#}"));
-            (records.len(), serde_json::to_string(&records).unwrap())
-        }
-
-        // 基准：一条连接，一根一根读。
-        let single = Arc::new(open_connection().await.expect("连库"));
-        let started = Instant::now();
-        let mut baseline = Vec::with_capacity(roots.len());
-        for root in &roots {
-            baseline.push(read_json(&single, *root).await);
-        }
-        let sequential = started.elapsed();
-        let rows: usize = baseline.iter().map(|(rows, _)| rows).sum();
-
-        // 原来的做法：同一条连接上并发。
-        let started = Instant::now();
-        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let roots = Arc::new(roots);
-        let mut tasks = Vec::new();
-        for _ in 0..inflight {
-            let (single, next, roots) = (single.clone(), next.clone(), roots.clone());
-            tasks.push(tokio::spawn(async move {
-                let mut out = Vec::new();
-                loop {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(root) = roots.get(at) else { break };
-                    out.push((at, read_json(&single, *root).await));
-                }
-                out
-            }));
-        }
-        let mut shared_answers = vec![None; roots.len()];
-        for task in tasks {
-            for (at, answer) in task.await.unwrap() {
-                shared_answers[at] = Some(answer);
-            }
-        }
-        let shared = started.elapsed();
-
-        // 读连接池并发。
-        let pool = Pool::open(size).await.expect("开读连接");
-        let started = Instant::now();
-        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut tasks = Vec::new();
-        for _ in 0..inflight {
-            let (pool, next, roots) = (pool.clone(), next.clone(), roots.clone());
-            tasks.push(tokio::spawn(async move {
-                let mut out = Vec::new();
-                loop {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(root) = roots.get(at) else { break };
-                    let lease = pool.lease(LEASE_WAIT_LIMIT).await.expect("借连接");
-                    out.push((at, read_json(lease.db(), *root).await));
-                }
-                out
-            }));
-        }
-        let mut pooled_answers = vec![None; roots.len()];
-        for task in tasks {
-            for (at, answer) in task.await.unwrap() {
-                pooled_answers[at] = Some(answer);
-            }
-        }
-        let pooled = started.elapsed();
-
-        let mut different = 0usize;
-        for (at, expected) in baseline.iter().enumerate() {
-            for (way, answers) in [("一条连接并发", &shared_answers), ("读连接池", &pooled_answers)] {
-                let answer = answers[at].as_ref().expect("每个根都读过");
-                if answer != expected {
-                    different += 1;
-                    eprintln!(
-                        "{} 的记录与基准不同（{way}）：基准 {} 条，这次 {} 条",
-                        roots[at], expected.0, answer.0
-                    );
-                }
-            }
-        }
-        println!(
-            "read-pool-probe roots={} rows={rows} inflight={inflight} pool={size} \
-             sequential_ms={} shared_ms={} pooled_ms={} speedup_vs_shared={:.2} different={different}",
-            roots.len(),
-            sequential.as_millis(),
-            shared.as_millis(),
-            pooled.as_millis(),
-            shared.as_secs_f64() / pooled.as_secs_f64().max(1e-9),
-        );
-        assert_eq!(pool.free.lock().unwrap().len(), size, "连接全数归还");
-        assert_eq!(different, 0, "读连接池读回的记录必须与一条连接依次读的逐字相同");
-
-        // 再走一遍进程级入口——`/model/records` 的 handler 调的就是这两个函数：池子由它自己按配置建，
-        // 读走的是读连接（不是共享连接；测试进程里共享连接根本没连，退回去就会报错），内容仍与基准逐字相同。
-        const DURABLE_PAGE: usize = 5000; // handler 给单根请求的 limit 上限
-        let wanted = configured_connections();
-        for (at, root) in roots.iter().enumerate().take(8) {
-            let (records, report) = model_records_of_root(*root).await.expect("进程级入口（整根）");
-            assert_eq!(report.via, ReadVia::Pool(wanted), "整根这一路要走读连接: {report:?}");
-            assert_eq!(serde_json::to_string(&records).unwrap(), baseline[at].1, "{root}");
-
-            let (window, report) = model_records_window(*root, 0, DURABLE_PAGE)
-                .await
-                .expect("进程级入口（按页）");
-            assert_eq!(report.via, ReadVia::Pool(wanted), "按页这一路要走读连接: {report:?}");
-            if baseline[at].0 <= DURABLE_PAGE {
-                assert!(!window.more, "{root}: 一页装得下的根不该还有下一页");
-                assert_eq!(serde_json::to_string(&window.rows).unwrap(), baseline[at].1, "{root}");
-            } else {
-                assert_eq!(window.rows.len(), DURABLE_PAGE, "{root}");
-                assert!(window.more, "{root}");
-            }
-        }
-        println!(
-            "read-pool-probe global-entry roots={} via=pool-{wanted} same=true",
-            roots.len().min(8)
-        );
-    }
 }

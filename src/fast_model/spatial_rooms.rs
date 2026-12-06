@@ -1,19 +1,11 @@
 //! 空间查询的「房间」维度（plant3d-web ADR 0067；计划
 //! `plant3d-web/docs/plans/2026-09-20-spatial-query-room-and-discipline-filter-plan.md` §4.1 / §4.2）：
-//!
 //! - `GET /api/v1/spatial/rooms`（[`list_rooms`]）：在册房间清单 + 房间体制此刻的状态，给抽屉画可搜索下拉；
 //! - `nearby` / `nearby/refnos` 的 `rooms=`（[`resolve_room_scope`]）：把一批候选折成「谁属于所选房间」的成员集，
-//!   过滤在服务端分页前做（`spatial_query::filter_candidates`），`total_count` / 分组 / 分页 / 全集因此一致。
-//!
-//! 「属于」按**任一归属**（Q2）：构件挂在所选房间任一面板上的边即命中；材料表取的「主归属」不在这里用。
 //! 归属的取数与 `e3d.room.lookup`（`query_service::room`）同一条判据分两路：
 //! - **读透形态**（`data_face().is_read_through()`）：库上不落 `room_relate` 边，用常驻房间模型 + 候选的内存投影记录现算
-//!   （`MemoryRoomCalculator::calculate_for_root`，只读投影快照、**不取空间串行锁**——这是一次探索性查询，不替单个构件做
-//!   可承诺的答复）；没有投影记录的候选（树从快照恢复而本进程没再 ensure 过的根）判不出归属，计入 `unresolved`、从结果剔除。
 //! - **摄入 / 落盘形态**：直接读 `SUL_DB` 的 `room_relate` 边（`in ∈ 所选面板`）。
-//!
 //! 归属不是当前代 / 没算过的候选**照常答**（Q13）：`room_status` 说清来源与缺口，不 409。
-//! `warnings` 只留给真正会答错的「归属不是当前代」；构件没有房间归属是常态（场地、支架、跨房间管道
 //! 本来就不在任何一间房里），只记进 `room_status.unresolved`，不出警告。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -46,8 +38,6 @@ pub struct RoomsAvailability {
 }
 
 /// 从「本进程算不算得了房间」+ 常驻模型生命周期折出状态（`/health.features.room` 同一套输入；房间归属
-/// 2026-10-23 起不再是开关）。`Ready` / `Degraded` 都给清单——Degraded 的模型照常算房间（ADR-073 D10），
-/// 只是有缺口要说。
 pub fn rooms_availability() -> RoomsAvailability {
     if !crate::options::room_membership() {
         return RoomsAvailability {
@@ -208,7 +198,6 @@ pub fn list_rooms(attrs: &dyn ElementAttributes) -> RoomsResponse {
 }
 
 /// 清单，连同它所依据的那一代常驻模型（没有清单可给时为 `None`）。
-///
 /// `member_counts=1` 要按**这份清单自己的**面板去数构件数：再取一次模型可能已经换代，数出来的就不是清单上这几间房的。
 pub fn list_rooms_with_model(
     attrs: &dyn ElementAttributes,
@@ -268,10 +257,8 @@ impl RoomScope {
     }
 
     /// 要并进响应 `warnings` 的话（没有就空）。
-    ///
     /// `unresolved` 不出警告：构件没有房间归属是常态（房间模型只覆盖有面板的房间，
     /// 场地、支架、穿行管道本来就不在任何一间房里），条数仍如实写在 `room_status.unresolved`
-    /// 里给需要的人看。只有「归属过期」这种确实会答错的情况才值得提示。
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.library_alignment_current == Some(false) {
@@ -389,8 +376,6 @@ fn resolve_members_in_memory(
 }
 
 /// 纯算法部分：`records` 是候选的投影记录（可以不全——没有记录的候选计入 `unresolved`），`panels` 是所选房间的面板
-/// （面板 → 房间下标）。整批算不出来（某条记录盒子不可用之类）就退到逐条算，算不出的那几条计入 `unresolved`——一条坏记录
-/// 不该让整次查询 500。
 pub(crate) fn members_from_records(
     model: Arc<ResidentRoomModel>,
     mesh_dir: std::path::PathBuf,
@@ -465,21 +450,14 @@ pub(crate) fn parse_record_id(id: &str) -> Option<RefU64> {
 /// 「这批面板名下还作数的归属边」的取数语句：每行一条边（`panel` / `member`，`with_noun` 时再带成员的 `noun`）。
 /// 按房间过滤（[`resolve_members_durable`]）与按房间数构件数（`spatial_room_counts`）共用这一份，
 /// 「哪些边作数」只在这里写一遍；`with_noun = false` 时的文本与抽出来之前逐字相同（单测钉住）。
-///
 /// **必须滤掉 `out.deleted = true`**：构件被删后 `pe` 行还在（`deleted` 置位）、`room_relate`
-/// 边也还在，不滤就会把已删构件算成房间成员。真库实测两块跨房面板各多算 98 个成员
 /// （`pe:24381_35186` 2466 → 2368，`pe:24381_855` 1558 → 1460），全库 196 条这样的脏边。
-///
 /// 写成 `out.deleted != true` 而不是 `!out.deleted`：老边的 `deleted` 字段是 NONE，
 /// `!NONE` 在 mem 引擎上不是 true，会误杀正常边。
 pub(crate) fn panel_member_rows_sql(panel_keys: &[String], with_noun: bool) -> String {
     let noun = if with_noun { ", out.noun AS noun" } else { "" };
     // 每个面板走一次图遍历，再 `array::flatten` 拼成一批，**不要**写成
     // `FROM room_relate WHERE in IN [...]`：后者是全表扫，真库两块面板实测
-    // 1102ms，图遍历形态只要 213ms（5.2 倍），行数完全一致（3828）。
-    //
-    // 每个面板的子查询要各自先 `array::flatten` 一层：`RETURN` 的顶层会自动扁平化，
-    // 但数组字面量内部不会，不套这一层拿到的就是「数组的数组」。
     // 数组字面量里也不能用 `UNION ALL`（SurrealDB 报 parse error）。
     let per_panel = panel_keys
         .iter()
@@ -562,7 +540,6 @@ async fn library_alignment_current(dbnums: &BTreeSet<u32>) -> Option<bool> {
 
 /// 只核「房间体制可用 + 请求的房间都在册」，不解成员：树路由在扫树**之前**先过这一道，好让「不在册 → 400」
 /// 排在「中心构件没有盒 → 404」前面（`rooms/{refno}/tree` 的房间既是范围又是过滤，不在册的房间自然也没有盒，
-/// 先扫会答成 404）。`nearby` 不走这里——它的错误顺序不动。
 pub fn ensure_rooms_registered(requested: &BTreeSet<RefU64>) -> Result<(), SpatialQueryError> {
     let availability = rooms_availability();
     let Some(model) = availability.model else {
@@ -802,11 +779,7 @@ mod tests {
         assert_eq!(items[0].dbnum, Some(4_000_000_013));
         assert_eq!(items[0].panel_count, 1);
         assert_eq!(items[0].panel_refnos, vec![refno(10).to_string()]);
-        assert_eq!(
-            items[1].refno,
-            refno(3).to_string(),
-            "同房间号按 refno 兜底"
-        );
+        assert_eq!(items[1].refno, refno(3).to_string(), "同房间号按 refno 兜底");
         assert_eq!(
             (items[1].name.as_deref(), items[1].dbnum),
             (None, None),
@@ -841,16 +814,8 @@ mod tests {
             "按请求里的 refno 序（BTreeSet）"
         );
         assert_eq!(panels.len(), 3);
-        assert_eq!(
-            panels[&RefnoEnum::from(refno(10))],
-            vec![0],
-            "A101 的面板指回第 0 间"
-        );
-        assert_eq!(
-            panels[&RefnoEnum::from(refno(21))],
-            vec![1],
-            "B202 的面板指回第 1 间"
-        );
+        assert_eq!(panels[&RefnoEnum::from(refno(10))], vec![0], "A101 的面板指回第 0 间");
+        assert_eq!(panels[&RefnoEnum::from(refno(21))], vec![1], "B202 的面板指回第 1 间");
         let error =
             select_rooms(&model, &BTreeSet::from([refno(99)])).expect_err("unregistered room");
         assert!(
@@ -878,25 +843,19 @@ mod tests {
         scope.library_alignment_current = Some(false);
         assert_eq!(scope.warnings().len(), 1, "代次过期仍要提示");
         let status = scope.status_json();
-        assert_eq!(
-            (status.matched, status.unresolved),
-            (2, 3),
-            "条数仍如实上报"
-        );
+        assert_eq!((status.matched, status.unresolved), (2, 3), "条数仍如实上报");
         assert_eq!(status.rooms[0].room_num, "A101");
         scope.library_alignment_current = Some(true);
         assert!(scope.warnings().is_empty());
     }
 
     /// 读透路径的合成用例：一块 1000³ 的在册面板（房间 R1），三条候选——一条整个在里面、一条整个在外面、一条没有投影记录。
-    /// 期望：里面那条是成员、外面那条不是、没记录那条计入 `unresolved`；另一间房（面板不含这一块）的面板集一个都不命中。
     #[test]
     fn memory_path_marks_members_inside_the_room_and_counts_candidates_without_records() {
         use crate::fast_model::model_memory_store::{ProjectedGeometry, ProjectedShape};
         use crate::fast_model::room_model::box_mesh_for_test;
         use crate::fast_model::room_resident::{MeshCache, ResidentForm, ResidentManifest};
         use glam::Vec3;
-
         let dir = tempfile::tempdir().unwrap();
         box_mesh_for_test(Vec3::ZERO, Vec3::splat(1000.))
             .ser_to_file(&dir.path().join("panel.mesh"))
@@ -904,7 +863,6 @@ mod tests {
         box_mesh_for_test(Vec3::ZERO, Vec3::splat(1.))
             .ser_to_file(&dir.path().join("unit.mesh"))
             .unwrap();
-
         let record = |id: u32, mesh: &str, min: f32, max: f32, scale: f32| ProjectedGeometry {
             record_id: format!("r{id}"),
             geometry_id: e3d_model::elmodl::GeometryId::Element {
@@ -976,7 +934,6 @@ mod tests {
             "只有 32 没有记录；重复给的 30 有记录、不算（调用方本就先去重）"
         );
 
-        // 另一间房的面板集：同一批记录一个都不命中。
         let other = members_from_records(
             model,
             dir.path().to_path_buf(),
@@ -1021,21 +978,15 @@ mod tests {
         for text in ["4000000013_5", "⟨4000000013_5⟩", "`4000000013_5`"] {
             let parsed = text
                 .trim_matches(|c| c == '⟨' || c == '⟩' || c == '`')
-                .parse::<RefU64>()
-                .expect("refno parses");
+                .parse::<RefU64>().expect("refno parses");
             assert_eq!(parsed, refno(5));
         }
     }
 
-    /// 落盘形态必须滤掉已删构件的边。
-    ///
     /// 构件被删后 `pe` 行还在（`deleted` 置位）、`room_relate` 边也还在。不滤就会把
     /// 已删构件算成房间成员：真库两块跨房面板各多算 98 个（`pe:24381_35186`
     /// 2466 → 2368、`pe:24381_855` 1558 → 1460），全库 196 条这样的脏边。
-    ///
     /// 用源码钉而不是夹具：`resolve_members_durable` 硬编码 `SUL_DB`，没法在 `mem://`
-    /// 上搭一套等价夹具；而这条查询的口径就是它的全部内容，钉住文本足够。
-    ///
     /// 2026-11-19（Spec 038）：取数语句抽成 `panel_member_rows_sql`，给「按房间数构件数」共用。三条断言原样
     /// 跟着语句走（切的是语句所在的函数），另钉 `resolve_members_durable` 只经它取数、不自己再拼一份。
     #[test]
@@ -1066,7 +1017,6 @@ mod tests {
         );
     }
 
-    /// 生产段里一个顶层函数：返回（去掉注释行的代码，原文）。从 `marker` 切到下一个顶层条目
     /// （`\nasync fn ` / `\nfn ` / `\npub` / `\n/// `）之前，避免被函数体内第一个 `}` 截断。
     fn top_level_fn(marker: &str) -> (String, &'static str) {
         let source = include_str!("spatial_rooms.rs");
@@ -1077,10 +1027,8 @@ mod tests {
         let end = ["\nasync fn ", "\nfn ", "\npub", "\n/// "]
             .iter()
             .filter_map(|next| body.find(next))
-            .min()
-            .expect("函数之后必须还有别的内容");
+            .min().expect("函数之后必须还有别的内容");
         let body = &body[..end];
-        // 只看代码，不看注释：注释里会提到被否决的写法。
         let code = body
             .lines()
             .map(|line| line.trim_start())
@@ -1091,7 +1039,6 @@ mod tests {
     }
 
     /// 抽出来之前 `resolve_members_durable` 发给库的语句逐字抄在这里：不带 noun 时必须与它一字不差，
-    /// 带 noun 时只多 `, out.noun AS noun` 一列。
     #[test]
     fn panel_member_rows_sql_without_noun_is_the_statement_the_room_filter_always_sent() {
         let keys = vec!["pe:24381_855".to_string(), "pe:24381_35186".to_string()];
@@ -1140,7 +1087,6 @@ mod tests {
         );
     }
 
-    /// 要了构件数：数得出是数，数不出是 `null`——不是 0，也不是缺键。
     #[test]
     fn member_count_serializes_as_a_number_or_null_once_asked_for() {
         let mut items = room_list_items(&rooms(), &TableAttrs::default());

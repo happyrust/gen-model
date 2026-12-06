@@ -1,15 +1,8 @@
 //! 表驱动 BRAN 拓扑校验规则（S3 族，基于 [`super::bran::BranchChain`]，GitHub #174）。
-//!
 //! 已落地四条纯 BRAN 拓扑规则：
-//!
 //! - `hyd-007`（水工#7，GitHub #320）：相邻弯管（`ELBO` / `BEND`）间直管段最小距离（按外径对照表）；
 //! - `hyd-002-3`（水工#2-3，GitHub #314）：两个管道环焊缝（`WELD`）净空距离 ≥ 100 mm；
 //! - `layout-018`（布置#18，GitHub #189）：两个管道环焊缝净空距离 ≥ 100 mm（无焊缝时按 ATTA 护板公式回退）；
-//! - `hyd-002-4`（水工#2-4，GitHub #315）：环焊缝与焊接在表面的焊缝净距 ＞ min(2×管道壁厚, 40) mm（外置 ATTA 管附件类型表）。
-//!
-//! 所有规则阈值、外径/壁厚对照表与 ATTA 管附件类型表均落在 [`BranRuleConfig`]（可序列化/反序列化，
-//! 支持外置配置覆盖，不写死），新规则只需在 [`BRAN_RULES`] 表增加条目并在分发器补对应判定。
-//!
 //! 入口：`GET /api/v1/rule-check/bran/rules` 与 `GET /api/v1/rule-check/bran/run?refno=<bran>`。
 
 use std::collections::BTreeMap;
@@ -26,7 +19,6 @@ const BEND_NOUNS: &[&str] = &["ELBO", "BEND"];
 const MEASURE_EPS_MM: f64 = 1.0e-6;
 
 /// 水工#7（#320）缺省外径 → 最小直管段对照表（单位 mm）。
-/// 按 2025.06.11 规则校验表水工#7 原文逐项登记（含 `42.2 -> 45` 原表口径）。
 pub const DEFAULT_BEND_STRAIGHT_RUN_TABLE: &[(f64, f64)] = &[
     (10.3, 35.0),
     (13.7, 35.0),
@@ -134,26 +126,10 @@ pub struct TemperatureSupportLimitEntry {
 
 fn default_temp_bend_support_table() -> Vec<TemperatureSupportLimitEntry> {
     vec![
-        TemperatureSupportLimitEntry {
-            max_temp_c: 60.0,
-            min_mm: 150.0,
-            max_mm: 400.0,
-        },
-        TemperatureSupportLimitEntry {
-            max_temp_c: 150.0,
-            min_mm: 200.0,
-            max_mm: 500.0,
-        },
-        TemperatureSupportLimitEntry {
-            max_temp_c: 300.0,
-            min_mm: 300.0,
-            max_mm: 600.0,
-        },
-        TemperatureSupportLimitEntry {
-            max_temp_c: 1000.0,
-            min_mm: 400.0,
-            max_mm: 800.0,
-        },
+        TemperatureSupportLimitEntry { max_temp_c: 60.0, min_mm: 150.0, max_mm: 400.0, },
+        TemperatureSupportLimitEntry { max_temp_c: 150.0, min_mm: 200.0, max_mm: 500.0, },
+        TemperatureSupportLimitEntry { max_temp_c: 300.0, min_mm: 300.0, max_mm: 600.0, },
+        TemperatureSupportLimitEntry { max_temp_c: 1000.0, min_mm: 400.0, max_mm: 800.0, },
     ]
 }
 
@@ -188,41 +164,19 @@ pub struct AttaTypeTable {
     pub default_unknown_as_welded: bool,
 }
 
-fn default_true() -> bool {
-    true
-}
+fn default_true() -> bool { true }
 
-fn default_surface_weld_gap_cap_mm() -> f64 {
-    DEFAULT_SURFACE_WELD_GAP_CAP_MM
-}
+fn default_surface_weld_gap_cap_mm() -> f64 { DEFAULT_SURFACE_WELD_GAP_CAP_MM }
 
-fn default_vertical_angle_deg() -> f64 {
-    DEFAULT_VERTICAL_ANGLE_DEG
-}
-fn default_min_slope_percent() -> f64 {
-    DEFAULT_MIN_SLOPE_PERCENT
-}
-fn default_bend_support_min_mm() -> f64 {
-    DEFAULT_BEND_SUPPORT_MIN_MM
-}
-fn default_bend_support_near_max_mm() -> f64 {
-    DEFAULT_BEND_SUPPORT_NEAR_MAX_MM
-}
-fn default_anchor_first_support_min_mm() -> f64 {
-    DEFAULT_ANCHOR_FIRST_SUPPORT_MIN_MM
-}
-fn default_anchor_first_support_max_mm() -> f64 {
-    DEFAULT_ANCHOR_FIRST_SUPPORT_MAX_MM
-}
-fn default_horiz_support_max_span_mm() -> f64 {
-    DEFAULT_HORIZ_SUPPORT_MAX_SPAN_MM
-}
-fn default_vert_support_max_span_mm() -> f64 {
-    DEFAULT_VERT_SUPPORT_MAX_SPAN_MM
-}
-fn default_double_bend_span_limit_mm() -> f64 {
-    DEFAULT_DOUBLE_BEND_SPAN_LIMIT_MM
-}
+fn default_vertical_angle_deg() -> f64 { DEFAULT_VERTICAL_ANGLE_DEG }
+fn default_min_slope_percent() -> f64 { DEFAULT_MIN_SLOPE_PERCENT }
+fn default_bend_support_min_mm() -> f64 { DEFAULT_BEND_SUPPORT_MIN_MM }
+fn default_bend_support_near_max_mm() -> f64 { DEFAULT_BEND_SUPPORT_NEAR_MAX_MM }
+fn default_anchor_first_support_min_mm() -> f64 { DEFAULT_ANCHOR_FIRST_SUPPORT_MIN_MM }
+fn default_anchor_first_support_max_mm() -> f64 { DEFAULT_ANCHOR_FIRST_SUPPORT_MAX_MM }
+fn default_horiz_support_max_span_mm() -> f64 { DEFAULT_HORIZ_SUPPORT_MAX_SPAN_MM }
+fn default_vert_support_max_span_mm() -> f64 { DEFAULT_VERT_SUPPORT_MAX_SPAN_MM }
+fn default_double_bend_span_limit_mm() -> f64 { DEFAULT_DOUBLE_BEND_SPAN_LIMIT_MM }
 
 fn default_od_wall_thickness_table() -> Vec<OdWallThicknessEntry> {
     DEFAULT_OD_WALL_THICKNESS_TABLE
@@ -263,12 +217,7 @@ impl AttaTypeTable {
             elem.name.as_deref(),
             elem.dtxr.as_deref(),
         ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_uppercase();
-
+        .into_iter().flatten().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
         if self
             .non_welded_keywords
             .iter()
@@ -417,11 +366,7 @@ impl BranRuleConfig {
     }
 
     /// 计算表面焊缝净距阈值：`min(2 × 有效壁厚或护板厚度, surface_weld_gap_cap_mm)`。
-    pub fn surface_weld_threshold_mm(
-        &self,
-        od_mm: Option<f64>,
-        pad_height_mm: Option<f64>,
-    ) -> Option<f64> {
+    pub fn surface_weld_threshold_mm(&self, od_mm: Option<f64>, pad_height_mm: Option<f64>) -> Option<f64> {
         let cap = self.surface_weld_gap_cap_mm.max(0.0);
         let thickness = od_mm
             .and_then(|od| self.wall_thickness_mm(od))
@@ -443,9 +388,7 @@ impl BranRuleConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 表驱动规则目录
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranRuleKind {
@@ -511,160 +454,31 @@ pub struct BranRuleSpec {
     pub kind: BranRuleKind,
 }
 
+impl BranRuleSpec {
+    pub const fn new(id: &'static str, issue: u32, discipline: &'static str, title: &'static str, requirement: &'static str, kind: BranRuleKind) -> Self { Self { id, issue, discipline, title, requirement, kind } }
+}
+
 /// 内置 BRAN 拓扑规则表：新增同类规则在此追加一行。
 pub static BRAN_RULES: &[BranRuleSpec] = &[
-    BranRuleSpec {
-        id: "hyd-007",
-        issue: 320,
-        discipline: "水工",
-        title: "相邻弯管间直管段最小距离（按管道外径）",
-        requirement: "按外径对照表 mm",
-        kind: BranRuleKind::AdjacentBendStraightRun,
-    },
-    BranRuleSpec {
-        id: "hyd-002-3",
-        issue: 314,
-        discipline: "水工",
-        title: "两个管道环焊缝净空距离",
-        requirement: "≥100 mm",
-        kind: BranRuleKind::AdjacentWeldGap,
-    },
-    BranRuleSpec {
-        id: "layout-018",
-        issue: 189,
-        discipline: "布置",
-        title: "两个管道环焊缝净空距离",
-        requirement: "≥100 mm（无焊缝按 ATTA 护板公式与 40 取小）",
-        kind: BranRuleKind::LayoutWeldGapWithAttaFallback,
-    },
-    BranRuleSpec {
-        id: "hyd-002-4",
-        issue: 315,
-        discipline: "水工",
-        title: "环焊缝与焊接在表面的焊缝净距",
-        requirement: "＞两倍管道壁厚或 40，取较小值 mm",
-        kind: BranRuleKind::RingToSurfaceWeldGap,
-    },
-    BranRuleSpec {
-        id: "layout-014",
-        issue: 188,
-        discipline: "布置",
-        title: "在线流量仪表前后直管段最小长度",
-        requirement: "前5D后3D（D=公称外径） mm",
-        kind: BranRuleKind::InlineFlowMeterStraightRun5D3D,
-    },
-    BranRuleSpec {
-        id: "layout-029",
-        issue: 198,
-        discipline: "布置",
-        title: "在线流量仪表（MD/LD/SD）介质流向要求",
-        requirement: "不可装于自上而下流动的垂直管道",
-        kind: BranRuleKind::InlineFlowMeterNoDownwardVertical,
-    },
-    BranRuleSpec {
-        id: "layout-036",
-        issue: 201,
-        discipline: "布置",
-        title: "检测阀门安装在立管上",
-        requirement: "检测到标注为提醒",
-        kind: BranRuleKind::VerticalPipeValveReminder,
-    },
-    BranRuleSpec {
-        id: "inst-024",
-        issue: 222,
-        discipline: "仪控",
-        title: "根阀与传感器间仪表管线最小坡度",
-        requirement: "≥2%（忽略“几”字形最后下行段）",
-        kind: BranRuleKind::InstrumentTubeMinSlope,
-    },
-    BranRuleSpec {
-        id: "inst-025",
-        issue: 223,
-        discipline: "仪控",
-        title: "弯头两侧两个支架距弯头中心的距离",
-        requirement: "均≥150mm，且至少一个≤400mm",
-        kind: BranRuleKind::BendFlankingSupports,
-    },
-    BranRuleSpec {
-        id: "inst-026",
-        issue: 224,
-        discipline: "仪控",
-        title: "首个仪表管支架与工艺管锚固点（CB/PF）的距离范围",
-        requirement: "1000~1600 mm",
-        kind: BranRuleKind::AnchorToFirstSupportRange,
-    },
-    BranRuleSpec {
-        id: "inst-027",
-        issue: 225,
-        discipline: "仪控",
-        title: "水平直管段最大支撑距离（坡度<85° 算水平）",
-        requirement: "≤1200 mm",
-        kind: BranRuleKind::HorizontalSupportMaxSpan,
-    },
-    BranRuleSpec {
-        id: "inst-028",
-        issue: 226,
-        discipline: "仪控",
-        title: "垂直（>85°）直管段最大支撑距离",
-        requirement: "≤1500 mm",
-        kind: BranRuleKind::VerticalSupportMaxSpan,
-    },
-    BranRuleSpec {
-        id: "inst-029",
-        issue: 227,
-        discipline: "仪控",
-        title: "弯头两侧的支撑距离要求（按温度条件）",
-        requirement: "按相连工艺管温度查支撑距离阶梯表 mm",
-        kind: BranRuleKind::BendSupportByTemperature,
-    },
-    BranRuleSpec {
-        id: "inst-030",
-        issue: 228,
-        discipline: "仪控",
-        title: "连续弯曲仪表管支架设置原则",
-        requirement: "A+B+C≤1000 则 C 段不设且 A、B 均>150；>1000 则 C 段设一 GL 支架",
-        kind: BranRuleKind::DoubleBendSupportPrinciple,
-    },
-    BranRuleSpec {
-        id: "inst-033",
-        issue: 231,
-        discipline: "仪控",
-        title: "通风热式质量流量计（编号 MD）前后直管段最小长度",
-        requirement: "前10D后5D（半自动复核标注）",
-        kind: BranRuleKind::ThermalMassFlowMeterStraightRun10D5D,
-    },
-    BranRuleSpec {
-        id: "hvac-017",
-        issue: 301,
-        discipline: "通风",
-        title: "风管连接位置前后尺寸、中心点一致",
-        requirement: "两风管长宽一致、连接端点同位置",
-        kind: BranRuleKind::HvacDuctJointConsistency,
-    },
-    BranRuleSpec {
-        id: "hvac-018",
-        issue: 302,
-        discipline: "通风",
-        title: "风管尾端应有盲板或 MESH 风口",
-        requirement: "尾端无连接关系时末端须为 CAP 或 MESH",
-        kind: BranRuleKind::HvacDuctTailCapOrMesh,
-    },
-    BranRuleSpec {
-        id: "hvac-020",
-        issue: 303,
-        discipline: "通风",
-        title: "风管分支处顺气流方向 100mm 导角",
-        requirement: "BRCO 不得为 RSBRCO，且 DESPARAM[7] ≥ 100 mm",
-        kind: BranRuleKind::HvacBrcoChamfer100,
-    },
-    BranRuleSpec {
-        id: "hvac-021",
-        issue: 304,
-        discipline: "通风",
-        title: "矩形风管弯头内径",
-        requirement: "矩形风管 DESPARAM[9]=100 mm（圆管 DIAM 时 =DESPARAM[3]）",
-        kind: BranRuleKind::HvacBendInnerRadius,
-    },
+    BranRuleSpec::new("hyd-007", 320, "水工", "相邻弯管间直管段最小距离（按管道外径）", "按外径对照表 mm", BranRuleKind::AdjacentBendStraightRun),
+    BranRuleSpec::new("hyd-002-3", 314, "水工", "两个管道环焊缝净空距离", "≥100 mm", BranRuleKind::AdjacentWeldGap),
+    BranRuleSpec::new("layout-018", 189, "布置", "两个管道环焊缝净空距离", "≥100 mm（无焊缝按 ATTA 护板公式与 40 取小）", BranRuleKind::LayoutWeldGapWithAttaFallback),
+    BranRuleSpec::new("hyd-002-4", 315, "水工", "环焊缝与焊接在表面的焊缝净距", "＞两倍管道壁厚或 40，取较小值 mm", BranRuleKind::RingToSurfaceWeldGap),
+    BranRuleSpec::new("layout-014", 188, "布置", "在线流量仪表前后直管段最小长度", "前5D后3D（D=公称外径） mm", BranRuleKind::InlineFlowMeterStraightRun5D3D),
+    BranRuleSpec::new("layout-029", 198, "布置", "在线流量仪表（MD/LD/SD）介质流向要求", "不可装于自上而下流动的垂直管道", BranRuleKind::InlineFlowMeterNoDownwardVertical),
+    BranRuleSpec::new("layout-036", 201, "布置", "检测阀门安装在立管上", "检测到标注为提醒", BranRuleKind::VerticalPipeValveReminder),
+    BranRuleSpec::new("inst-024", 222, "仪控", "根阀与传感器间仪表管线最小坡度", "≥2%（忽略“几”字形最后下行段）", BranRuleKind::InstrumentTubeMinSlope),
+    BranRuleSpec::new("inst-025", 223, "仪控", "弯头两侧两个支架距弯头中心的距离", "均≥150mm，且至少一个≤400mm", BranRuleKind::BendFlankingSupports),
+    BranRuleSpec::new("inst-026", 224, "仪控", "首个仪表管支架与工艺管锚固点（CB/PF）的距离范围", "1000~1600 mm", BranRuleKind::AnchorToFirstSupportRange),
+    BranRuleSpec::new("inst-027", 225, "仪控", "水平直管段最大支撑距离（坡度<85° 算水平）", "≤1200 mm", BranRuleKind::HorizontalSupportMaxSpan),
+    BranRuleSpec::new("inst-028", 226, "仪控", "垂直（>85°）直管段最大支撑距离", "≤1500 mm", BranRuleKind::VerticalSupportMaxSpan),
+    BranRuleSpec::new("inst-029", 227, "仪控", "弯头两侧的支撑距离要求（按温度条件）", "按相连工艺管温度查支撑距离阶梯表 mm", BranRuleKind::BendSupportByTemperature),
+    BranRuleSpec::new("inst-030", 228, "仪控", "连续弯曲仪表管支架设置原则", "A+B+C≤1000 则 C 段不设且 A、B 均>150；>1000 则 C 段设一 GL 支架", BranRuleKind::DoubleBendSupportPrinciple),
+    BranRuleSpec::new("inst-033", 231, "仪控", "通风热式质量流量计（编号 MD）前后直管段最小长度", "前10D后5D（半自动复核标注）", BranRuleKind::ThermalMassFlowMeterStraightRun10D5D),
+    BranRuleSpec::new("hvac-017", 301, "通风", "风管连接位置前后尺寸、中心点一致", "两风管长宽一致、连接端点同位置", BranRuleKind::HvacDuctJointConsistency),
+    BranRuleSpec::new("hvac-018", 302, "通风", "风管尾端应有盲板或 MESH 风口", "尾端无连接关系时末端须为 CAP 或 MESH", BranRuleKind::HvacDuctTailCapOrMesh),
+    BranRuleSpec::new("hvac-020", 303, "通风", "风管分支处顺气流方向 100mm 导角", "BRCO 不得为 RSBRCO，且 DESPARAM[7] ≥ 100 mm", BranRuleKind::HvacBrcoChamfer100),
+    BranRuleSpec::new("hvac-021", 304, "通风", "矩形风管弯头内径", "矩形风管 DESPARAM[9]=100 mm（圆管 DIAM 时 =DESPARAM[3]）", BranRuleKind::HvacBendInnerRadius),
 ];
 
 /// `GET /api/v1/rule-check/bran/rules` 的目录行。
@@ -708,9 +522,7 @@ pub fn select_bran_rules(ids: Option<&[String]>) -> (Vec<&'static BranRuleSpec>,
     (rules, unknown)
 }
 
-// ---------------------------------------------------------------------------
 // 响应 JSON（含模型高亮定位 refno 列表）
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BranElemRefJson {
@@ -779,13 +591,9 @@ pub struct BranRuleCheckResponse {
     pub warnings: Vec<String>,
 }
 
-// ---------------------------------------------------------------------------
 // 规则执行器
-// ---------------------------------------------------------------------------
 
-fn is_bend(elem: &ChainElem) -> bool {
-    !elem.implicit && BEND_NOUNS.contains(&elem.noun.as_str())
-}
+fn is_bend(elem: &ChainElem) -> bool { !elem.implicit && BEND_NOUNS.contains(&elem.noun.as_str()) }
 
 fn push_real_refno(out: &mut Vec<String>, elem: &ChainElem) {
     if !elem.implicit {
@@ -795,7 +603,6 @@ fn push_real_refno(out: &mut Vec<String>, elem: &ChainElem) {
         return;
     }
     // 隐含直管（TUBI）的合成键为 `<上游实件>~<下游实件>`（两端可能含 HEAD/TAIL 占位）：
-    // 拆出真实的构件 refno 供三维视口定位高亮。
     for part in elem.refno.split('~').map(str::trim).filter(|s| !s.is_empty()) {
         if (part.contains('_') || part.contains('/')) && !out.iter().any(|r| r == part) {
             out.push(part.to_string());
@@ -914,14 +721,8 @@ fn evaluate_adjacent_weld_gap(
         push_real_refno(&mut highlight_refnos, elem_a);
         push_real_refno(&mut highlight_refnos, elem_b);
         let margin_mm = gap.gap_mm - threshold_mm;
-        let label_a = weld_a
-            .weld_number
-            .as_deref()
-            .unwrap_or(weld_a.refno.as_str());
-        let label_b = weld_b
-            .weld_number
-            .as_deref()
-            .unwrap_or(weld_b.refno.as_str());
+        let label_a = weld_a.weld_number.as_deref().unwrap_or(weld_a.refno.as_str());
+        let label_b = weld_b.weld_number.as_deref().unwrap_or(weld_b.refno.as_str());
         violations.push(BranViolationJson {
             source: BranElemRefJson::from_elem(elem_a),
             target: BranElemRefJson::from_elem(elem_b),
@@ -974,8 +775,6 @@ fn atta_pad_offset_mm(elem: &ChainElem) -> f64 {
 }
 
 /// 环焊缝与表面焊缝（焊接型 ATTA 护板边缘）净距判定：
-/// - 链上存在显式 `WELD` 时，逐个焊接型 ATTA 核对其最近上游/下游 `WELD`；
-/// - 链上无显式 `WELD` 时，回退核对最近上游/下游管件端口（或分支首/末端），套用 `POS - 护板宽/2 - 护板高`。
 fn evaluate_atta_surface_weld_pairs(
     rule: &'static BranRuleSpec,
     chain: &BranchChain,
@@ -1005,7 +804,6 @@ fn evaluate_atta_surface_weld_pairs(
         };
         let pad_offset = atta_pad_offset_mm(atta);
         let mut anchors: Vec<(usize, f64, &'static str)> = Vec::new();
-
         if !welds.is_empty() {
             if let Some(up_w) = welds.iter().rev().find(|w| w.index < atta_idx) {
                 anchors.push((up_w.index, up_w.along_mm, "上游环焊缝"));
@@ -1020,7 +818,6 @@ fn evaluate_atta_surface_weld_pairs(
             } else if atta.along_start_mm > 1.0e-3 {
                 anchors.push((0, 0.0, "分支首端"));
             }
-
             let (_, dn_boundary) = chain.run_boundary(atta_idx, Dir::Downstream);
             if let Some(dn_idx) = dn_boundary {
                 anchors.push((dn_idx, chain.elems[dn_idx].along_start_mm, "下游管件端口"));
@@ -1029,7 +826,6 @@ fn evaluate_atta_surface_weld_pairs(
                 anchors.push((last_idx, chain.total_length_mm, "分支末端"));
             }
         }
-
         for (anchor_idx, anchor_along, anchor_desc) in anchors {
             let raw_dist = (atta.along_start_mm - anchor_along).abs();
             let measured_mm = (raw_dist - pad_offset).max(0.0);
@@ -1090,12 +886,7 @@ fn evaluate_layout_weld_gap_with_atta_fallback(
 }
 
 fn elem_text_upper(elem: &ChainElem) -> String {
-    [
-        elem.name.as_deref(),
-        elem.spref_name.as_deref(),
-        elem.cate_name.as_deref(),
-        elem.dtxr.as_deref(),
-    ]
+    [elem.name.as_deref(), elem.spref_name.as_deref(), elem.cate_name.as_deref(), elem.dtxr.as_deref(),]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
@@ -1124,9 +915,7 @@ fn has_delimited_code(text_upper: &str, code: &str) -> bool {
     false
 }
 
-fn is_supp_atta(elem: &ChainElem) -> bool {
-    elem.is_atta() && elem_text_upper(elem).contains("SUPP")
-}
+fn is_supp_atta(elem: &ChainElem) -> bool { elem.is_atta() && elem_text_upper(elem).contains("SUPP") }
 
 fn is_gl_supp_atta(elem: &ChainElem) -> bool {
     is_supp_atta(elem) && has_delimited_code(&elem_text_upper(elem), "GL")
@@ -1145,11 +934,7 @@ fn is_inline_flow_meter(elem: &ChainElem, nouns: &[&str], keywords: &[&str]) -> 
         return false;
     }
     let name = elem.name.as_deref().unwrap_or("").to_ascii_uppercase();
-    let spref = elem
-        .spref_name
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_uppercase();
+    let spref = elem.spref_name.as_deref().unwrap_or("").to_ascii_uppercase();
     keywords.iter().any(|kw| {
         let ku = kw.to_ascii_uppercase();
         has_delimited_code(&name, &ku) || has_delimited_code(&spref, &ku)
@@ -1244,7 +1029,6 @@ fn evaluate_flow_meter_straight_run(
         let (dn_len, dn_bound) = chain.run_boundary(idx, dn_dir);
         let up_req = up_mult * od_mm;
         let dn_req = down_mult * od_mm;
-
         checked_pairs += 1;
         if up_len + MEASURE_EPS_MM < up_req {
             let target_elem = up_bound.map(|i| &chain.elems[i]).unwrap_or(elem);
@@ -1266,7 +1050,6 @@ fn evaluate_flow_meter_straight_run(
                 ),
             });
         }
-
         checked_pairs += 1;
         if dn_len + MEASURE_EPS_MM < dn_req {
             let target_elem = dn_bound.map(|i| &chain.elems[i]).unwrap_or(elem);
@@ -1433,20 +1216,10 @@ fn collect_straight_runs(chain: &BranchChain) -> Vec<StraightRunSpan> {
             }
             cur_last_straight = Some(idx);
         } else {
-            flush(
-                &mut cur_first_straight,
-                &mut cur_last_straight,
-                &mut cur_supps,
-                &mut runs,
-            );
+            flush(&mut cur_first_straight, &mut cur_last_straight, &mut cur_supps, &mut runs);
         }
     }
-    flush(
-        &mut cur_first_straight,
-        &mut cur_last_straight,
-        &mut cur_supps,
-        &mut runs,
-    );
+    flush(&mut cur_first_straight, &mut cur_last_straight, &mut cur_supps, &mut runs);
     runs
 }
 
@@ -1555,7 +1328,6 @@ fn evaluate_bend_flanking_supports(
         let up = nearest_supp_along_straight(chain, idx, Dir::Upstream, center_along);
         let dn = nearest_supp_along_straight(chain, idx, Dir::Downstream, center_along);
         checked_pairs += 1;
-
         match (up, dn) {
             (Some((up_idx, d_up)), Some((dn_idx, d_dn))) => {
                 if d_up + MEASURE_EPS_MM < min_mm || d_dn + MEASURE_EPS_MM < min_mm {
@@ -1627,10 +1399,7 @@ fn evaluate_bend_flanking_supports(
                     outside_diameter_mm: resolve_local_od_mm(chain, idx),
                     severity: None,
                     highlight_refnos,
-                    detail: format!(
-                        "弯头 {} {missing} SUPP 支架（规范要求两侧各设支架）",
-                        bend.refno
-                    ),
+                    detail: format!("弯头 {} {missing} SUPP 支架（规范要求两侧各设支架）", bend.refno),
                 });
             }
         }
@@ -1808,12 +1577,10 @@ fn evaluate_double_bend_support_principle(
             .iter()
             .filter(|&&i| is_gl_supp_atta(&chain.elems[i]))
             .count();
-
         checked_pairs += 1;
         let mut highlight_refnos = Vec::new();
         push_real_refno(&mut highlight_refnos, bend_a);
         push_real_refno(&mut highlight_refnos, bend_b);
-
         if total - MEASURE_EPS_MM <= limit {
             if !c_supps.is_empty() {
                 let extra = &chain.elems[c_supps[0]];
@@ -1870,9 +1637,7 @@ fn evaluate_double_bend_support_principle(
     finalize_result(rule, checked_pairs, violations, warnings)
 }
 
-const HVAC_DUCT_MARKER_NOUNS: &[&str] = &[
-    "STRT", "TAPE", "TRNS", "BRCO", "OFST", "THRE", "MESH", "GRIL", "DAMP",
-];
+const HVAC_DUCT_MARKER_NOUNS: &[&str] = &["STRT", "TAPE", "TRNS", "BRCO", "OFST", "THRE", "MESH", "GRIL", "DAMP",];
 const HVAC_TRANSITION_NOUNS: &[&str] = &["TAPE", "TRNS", "REDU"];
 const DUCT_JOINT_POS_TOL_MM: f64 = 5.0;
 const DUCT_DIM_TOL_MM: f64 = 1.0;
@@ -1885,10 +1650,7 @@ fn is_hvac_branch(chain: &BranchChain) -> bool {
 }
 
 /// 通风#17（#301）：风管连接位置前后尺寸、中心点一致。
-fn evaluate_hvac_duct_joint_consistency(
-    rule: &'static BranRuleSpec,
-    chain: &BranchChain,
-) -> BranRuleResultJson {
+fn evaluate_hvac_duct_joint_consistency(rule: &'static BranRuleSpec, chain: &BranchChain) -> BranRuleResultJson {
     if !is_hvac_branch(chain) {
         return finalize_result(rule, 0, Vec::new(), Vec::new());
     }
@@ -1906,7 +1668,6 @@ fn evaluate_hvac_duct_joint_consistency(
         let a = &chain.elems[pair[0]];
         let b = &chain.elems[pair[1]];
         checked_pairs += 1;
-
         let pos_gap = a.end.distance(b.start) as f64;
         if pos_gap > DUCT_JOINT_POS_TOL_MM + MEASURE_EPS_MM {
             let mut highlight_refnos = Vec::new();
@@ -1928,7 +1689,6 @@ fn evaluate_hvac_duct_joint_consistency(
             });
             continue;
         }
-
         if HVAC_TRANSITION_NOUNS.contains(&a.noun.as_str())
             || HVAC_TRANSITION_NOUNS.contains(&b.noun.as_str())
         {
@@ -1945,13 +1705,7 @@ fn evaluate_hvac_duct_joint_consistency(
             let dh = (a.desp[1] - b.desp[1]).abs();
             let max_d = dw.max(dh);
             (max_d > DUCT_DIM_TOL_MM).then(|| {
-                (
-                    max_d,
-                    format!(
-                        "截面尺寸不一致（{:.0}×{:.0} vs {:.0}×{:.0} mm）",
-                        a.desp[0], a.desp[1], b.desp[0], b.desp[1]
-                    ),
-                )
+                (max_d, format!("截面尺寸不一致（{:.0}×{:.0} vs {:.0}×{:.0} mm）", a.desp[0], a.desp[1], b.desp[0], b.desp[1]))
             })
         } else if a.desp.len() == 1
             && b.desp.len() == 1
@@ -1960,10 +1714,7 @@ fn evaluate_hvac_duct_joint_consistency(
         {
             let d = (a.desp[0] - b.desp[0]).abs();
             (d > DUCT_DIM_TOL_MM).then(|| {
-                (
-                    d,
-                    format!("圆形风管截面直径不一致（{:.1} vs {:.1} mm）", a.desp[0], b.desp[0]),
-                )
+                (d, format!("圆形风管截面直径不一致（{:.1} vs {:.1} mm）", a.desp[0], b.desp[0]))
             })
         } else {
             None
@@ -1990,10 +1741,7 @@ fn evaluate_hvac_duct_joint_consistency(
 }
 
 /// 通风#18（#302）：风管尾端无连接关系时应有盲板 `CAP` 或 `MESH` 风口。
-fn evaluate_hvac_duct_tail_cap_or_mesh(
-    rule: &'static BranRuleSpec,
-    chain: &BranchChain,
-) -> BranRuleResultJson {
+fn evaluate_hvac_duct_tail_cap_or_mesh(rule: &'static BranRuleSpec, chain: &BranchChain) -> BranRuleResultJson {
     if !is_hvac_branch(chain) || chain.has_tail_connection {
         return finalize_result(rule, 0, Vec::new(), Vec::new());
     }
@@ -2019,20 +1767,14 @@ fn evaluate_hvac_duct_tail_cap_or_mesh(
             outside_diameter_mm: last.outside_diameter_mm,
             severity: None,
             highlight_refnos,
-            detail: format!(
-                "无尾端连接的风管分支末端件为 {}（{}），缺少盲板 CAP 或 MESH 风口",
-                last.refno, last.noun
-            ),
+            detail: format!("无尾端连接的风管分支末端件为 {}（{}），缺少盲板 CAP 或 MESH 风口", last.refno, last.noun),
         });
     }
     finalize_result(rule, 1, violations, Vec::new())
 }
 
 /// 通风#20（#303）：风管分支 `BRCO` 不得为 `RSBRCO`，且 `DESPARAM[7] ≥ 100 mm`。
-fn evaluate_hvac_brco_chamfer_100(
-    rule: &'static BranRuleSpec,
-    chain: &BranchChain,
-) -> BranRuleResultJson {
+fn evaluate_hvac_brco_chamfer_100(rule: &'static BranRuleSpec, chain: &BranchChain) -> BranRuleResultJson {
     let mut checked_pairs = 0usize;
     let mut violations = Vec::new();
 
@@ -2069,10 +1811,7 @@ fn evaluate_hvac_brco_chamfer_100(
                 outside_diameter_mm: elem.outside_diameter_mm,
                 severity: None,
                 highlight_refnos,
-                detail: format!(
-                    "风管分支件 {} 顺气流导角 DESPARAM[7]={:.1} mm < 规范最小 100 mm",
-                    elem.refno, chamfer
-                ),
+                detail: format!("风管分支件 {} 顺气流导角 DESPARAM[7]={:.1} mm < 规范最小 100 mm", elem.refno, chamfer),
             });
         }
     }
@@ -2081,10 +1820,7 @@ fn evaluate_hvac_brco_chamfer_100(
 }
 
 /// 通风#21（#304）：矩形风管弯头 `DESPARAM[9] = 100 mm`；圆风管（含 `DIAM`）`DESPARAM[9] = DESPARAM[3]`。
-fn evaluate_hvac_bend_inner_radius(
-    rule: &'static BranRuleSpec,
-    chain: &BranchChain,
-) -> BranRuleResultJson {
+fn evaluate_hvac_bend_inner_radius(rule: &'static BranRuleSpec, chain: &BranchChain) -> BranRuleResultJson {
     let mut checked_pairs = 0usize;
     let mut violations = Vec::new();
 
@@ -2166,19 +1902,13 @@ fn evaluate_temp_bend_supports(
         let mut warnings = Vec::new();
         if chain.elems.iter().any(is_bend) {
             warnings.push(
-                "缺少相连工艺 BRAN 温度（process_temp_c / TEMP=），跳过按温度弯头支撑距离判定"
-                    .into(),
+                "缺少相连工艺 BRAN 温度（process_temp_c / TEMP=），跳过按温度弯头支撑距离判定".into(),
             );
         }
         return finalize_result(rule, 0, Vec::new(), warnings);
     };
     let Some((min_mm, max_mm)) = config.bend_support_bounds_for_temp(temp_c) else {
-        return finalize_result(
-            rule,
-            0,
-            Vec::new(),
-            vec!["温度支撑距离阶梯表为空，跳过判定".into()],
-        );
+        return finalize_result(rule, 0, Vec::new(), vec!["温度支撑距离阶梯表为空，跳过判定".into()]);
     };
     let mut checked_pairs = 0usize;
     let mut violations = Vec::new();
@@ -2274,9 +2004,7 @@ pub struct BranRunAllRuleJson {
     pub truncated: bool,
 }
 
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
+fn is_zero_usize(v: &usize) -> bool { *v == 0 }
 
 /// `GET /api/v1/rule-check/bran/run-all` 的应答。
 #[derive(Debug, Serialize)]
@@ -2302,7 +2030,6 @@ pub struct BranRunAllResponse {
 }
 
 /// 按规则汇总逐根 BRAN 的结果：全量统计 `violation_total`，每条规则先按严重度与实测裕量升序排序再截断前
-/// [`MAX_VIOLATIONS_PER_RULE`] 条；逐根的 warnings 按原文去重计数，`failures` 只列前 20 条。
 pub fn aggregate_run_all(
     per_branch: Vec<BranRuleCheckResponse>,
     ids: Option<&[String]>,
@@ -2426,7 +2153,6 @@ pub struct BranScope {
 }
 
 /// 同 [`evaluate_chain`]；不点名规则或开启 `scope.respect_scope` 时按 `scope` 跳过不适用的规则
-/// （仪表管专用规则只在仪表管线上跑），并在 `warnings` 里点名。默认显式点名的规则照常跑。
 pub fn evaluate_chain_in_scope(
     chain: &BranchChain,
     ids: Option<&[String]>,
@@ -2454,8 +2180,7 @@ pub fn evaluate_chain_in_scope(
             warnings,
         }
     } else {
-        let applicable_ids: Vec<String> =
-            applicable.iter().map(|rule| rule.id.to_string()).collect();
+        let applicable_ids: Vec<String> = applicable.iter().map(|rule| rule.id.to_string()).collect();
         let mut res = evaluate_chain(chain, Some(&applicable_ids), config);
         for id in unknown {
             res.warnings.push(format!("未知 BRAN 规则 id: {id}"));
@@ -2473,11 +2198,7 @@ pub fn evaluate_chain_in_scope(
 }
 
 /// 在一条已建好的 [`BranchChain`] 上运行指定（或全部内置）BRAN 拓扑规则。
-pub fn evaluate_chain(
-    chain: &BranchChain,
-    ids: Option<&[String]>,
-    config: &BranRuleConfig,
-) -> BranRuleCheckResponse {
+pub fn evaluate_chain(chain: &BranchChain, ids: Option<&[String]>, config: &BranRuleConfig) -> BranRuleCheckResponse {
     let (rules, unknown) = select_bran_rules(ids);
     let mut warnings = chain.warnings.clone();
     for id in unknown {
@@ -2561,9 +2282,7 @@ pub fn evaluate_chain(
     }
 }
 
-// ---------------------------------------------------------------------------
 // 测试
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -2571,14 +2290,7 @@ mod tests {
     use aios_core::RefU64;
     use plant_mbd::{BranchMember, BranchQueryResult};
 
-    fn member(
-        refno: &str,
-        order: u32,
-        noun: &str,
-        start: [f64; 3],
-        end: [f64; 3],
-        od: Option<f64>,
-    ) -> BranchMember {
+    fn member(refno: &str, order: u32, noun: &str, start: [f64; 3], end: [f64; 3], od: Option<f64>) -> BranchMember {
         serde_json::from_value(serde_json::json!({
             "refno": refno,
             "owner_refno": "1_100",
@@ -2591,13 +2303,7 @@ mod tests {
         .expect("BranchMember 夹具字段名须与 vendor 契约一致")
     }
 
-    fn weld(
-        refno: &str,
-        order: u32,
-        pos: [f64; 3],
-        dtxr: Option<&str>,
-        weld_number: Option<&str>,
-    ) -> BranchMember {
+    fn weld(refno: &str, order: u32, pos: [f64; 3], dtxr: Option<&str>, weld_number: Option<&str>) -> BranchMember {
         serde_json::from_value(serde_json::json!({
             "refno": refno,
             "owner_refno": "1_100",
@@ -2624,38 +2330,12 @@ mod tests {
 
     #[test]
     fn hyd_007_bend_straight_run_passes_when_above_od_table_min() {
-        // OD 114.3 mm 规范要求 ≥ 220 mm；实测直管段 250 mm → 通过
         let chain = build_chain(vec![
-            member(
-                "1_1",
-                0,
-                "ELBO",
-                [0.0, 0.0, 0.0],
-                [100.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_1~1_2",
-                1,
-                "TUBI",
-                [100.0, 0.0, 0.0],
-                [350.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_2",
-                2,
-                "ELBO",
-                [350.0, 0.0, 0.0],
-                [350.0, 100.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
+            member("1_1~1_2", 1, "TUBI", [100.0, 0.0, 0.0], [350.0, 0.0, 0.0], Some(114.3)),
+            member("1_2", 2, "ELBO", [350.0, 0.0, 0.0], [350.0, 100.0, 0.0], Some(114.3)),
         ]);
-        let res = evaluate_chain(
-            &chain,
-            Some(&["hyd-007".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let res = evaluate_chain(&chain, Some(&["hyd-007".to_string()]), &BranRuleConfig::default());
         assert_eq!(res.results.len(), 1);
         assert_eq!(res.results[0].checked_pairs, 1);
         assert_eq!(res.results[0].violation_total, 0);
@@ -2663,38 +2343,12 @@ mod tests {
 
     #[test]
     fn hyd_007_bend_straight_run_flags_violation_with_highlight_refnos() {
-        // OD 114.3 mm 规范要求 ≥ 220 mm；实测直管段 180 mm → 违规（差 40 mm）
         let chain = build_chain(vec![
-            member(
-                "1_1",
-                0,
-                "ELBO",
-                [0.0, 0.0, 0.0],
-                [100.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_1~1_2",
-                1,
-                "TUBI",
-                [100.0, 0.0, 0.0],
-                [280.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_2",
-                2,
-                "BEND",
-                [280.0, 0.0, 0.0],
-                [280.0, 100.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
+            member("1_1~1_2", 1, "TUBI", [100.0, 0.0, 0.0], [280.0, 0.0, 0.0], Some(114.3)),
+            member("1_2", 2, "BEND", [280.0, 0.0, 0.0], [280.0, 100.0, 0.0], Some(114.3)),
         ]);
-        let res = evaluate_chain(
-            &chain,
-            Some(&["hyd-007".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let res = evaluate_chain(&chain, Some(&["hyd-007".to_string()]), &BranRuleConfig::default());
         let r = &res.results[0];
         assert_eq!(r.checked_pairs, 1);
         assert_eq!(r.violation_total, 1);
@@ -2712,99 +2366,27 @@ mod tests {
     fn hyd_007_weld_pass_through_does_not_split_straight_run_between_bends() {
         // 两弯管间夹着零长 WELD，两侧直管段 100 + 130 = 230 mm ≥ 220 mm → 通过
         let chain = build_chain(vec![
-            member(
-                "1_1",
-                0,
-                "ELBO",
-                [0.0, 0.0, 0.0],
-                [100.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_1~1_w",
-                1,
-                "TUBI",
-                [100.0, 0.0, 0.0],
-                [200.0, 0.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
+            member("1_1~1_w", 1, "TUBI", [100.0, 0.0, 0.0], [200.0, 0.0, 0.0], Some(114.3)),
             weld("1_w", 2, [200.0, 0.0, 0.0], None, Some("W-01")),
-            member(
-                "1_w~1_2",
-                3,
-                "TUBI",
-                [200.0, 0.0, 0.0],
-                [330.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_2",
-                4,
-                "ELBO",
-                [330.0, 0.0, 0.0],
-                [330.0, 100.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_w~1_2", 3, "TUBI", [200.0, 0.0, 0.0], [330.0, 0.0, 0.0], Some(114.3)),
+            member("1_2", 4, "ELBO", [330.0, 0.0, 0.0], [330.0, 100.0, 0.0], Some(114.3)),
         ]);
-        let res = evaluate_chain(
-            &chain,
-            Some(&["hyd-007".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let res = evaluate_chain(&chain, Some(&["hyd-007".to_string()]), &BranRuleConfig::default());
         assert_eq!(res.results[0].checked_pairs, 1);
         assert_eq!(res.results[0].violation_total, 0);
     }
 
     #[test]
     fn hyd_007_non_bend_fitting_breaks_bend_adjacency() {
-        // 两弯管间夹着 VALV：不再是相邻弯管，checked_pairs = 0
         let chain = build_chain(vec![
-            member(
-                "1_1",
-                0,
-                "ELBO",
-                [0.0, 0.0, 0.0],
-                [100.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_1~1_v",
-                1,
-                "TUBI",
-                [100.0, 0.0, 0.0],
-                [150.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_v",
-                2,
-                "VALV",
-                [150.0, 0.0, 0.0],
-                [210.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_v~1_2",
-                3,
-                "TUBI",
-                [210.0, 0.0, 0.0],
-                [250.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_2",
-                4,
-                "ELBO",
-                [250.0, 0.0, 0.0],
-                [250.0, 100.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
+            member("1_1~1_v", 1, "TUBI", [100.0, 0.0, 0.0], [150.0, 0.0, 0.0], Some(114.3)),
+            member("1_v", 2, "VALV", [150.0, 0.0, 0.0], [210.0, 0.0, 0.0], Some(114.3)),
+            member("1_v~1_2", 3, "TUBI", [210.0, 0.0, 0.0], [250.0, 0.0, 0.0], Some(114.3)),
+            member("1_2", 4, "ELBO", [250.0, 0.0, 0.0], [250.0, 100.0, 0.0], Some(114.3)),
         ]);
-        let res = evaluate_chain(
-            &chain,
-            Some(&["hyd-007".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let res = evaluate_chain(&chain, Some(&["hyd-007".to_string()]), &BranRuleConfig::default());
         assert_eq!(res.results[0].checked_pairs, 0);
         assert_eq!(res.results[0].violation_total, 0);
     }
@@ -2820,13 +2402,8 @@ mod tests {
         assert_eq!(cfg.min_bend_straight_run(219.08), Some(400.0));
         assert_eq!(cfg.min_bend_straight_run(323.8), Some(1050.0));
         assert_eq!(cfg.min_bend_straight_run(999.0), None);
-
-        // 外置配置覆盖：不改执行器代码即可换表
         let custom = BranRuleConfig {
-            bend_straight_run_table: vec![BendStraightRunEntry {
-                od_mm: 500.0,
-                min_straight_mm: 1200.0,
-            }],
+            bend_straight_run_table: vec![BendStraightRunEntry { od_mm: 500.0, min_straight_mm: 1200.0, }],
             od_match_tol_mm: 1.0,
             weld_gap_min_mm: 150.0,
             ..BranRuleConfig::default()
@@ -2838,44 +2415,12 @@ mod tests {
     fn hyd_007_warns_without_false_positive_when_od_missing_or_out_of_table() {
         let chain = build_chain(vec![
             member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], None),
-            member(
-                "1_1~1_2",
-                1,
-                "TUBI",
-                [100.0, 0.0, 0.0],
-                [120.0, 0.0, 0.0],
-                None,
-            ),
-            member(
-                "1_2",
-                2,
-                "ELBO",
-                [120.0, 0.0, 0.0],
-                [120.0, 100.0, 0.0],
-                None,
-            ),
-            member(
-                "1_2~1_3",
-                3,
-                "TUBI",
-                [120.0, 100.0, 0.0],
-                [140.0, 100.0, 0.0],
-                Some(999.0),
-            ),
-            member(
-                "1_3",
-                4,
-                "ELBO",
-                [140.0, 100.0, 0.0],
-                [200.0, 100.0, 0.0],
-                Some(999.0),
-            ),
+            member("1_1~1_2", 1, "TUBI", [100.0, 0.0, 0.0], [120.0, 0.0, 0.0], None),
+            member("1_2", 2, "ELBO", [120.0, 0.0, 0.0], [120.0, 100.0, 0.0], None),
+            member("1_2~1_3", 3, "TUBI", [120.0, 100.0, 0.0], [140.0, 100.0, 0.0], Some(999.0)),
+            member("1_3", 4, "ELBO", [140.0, 100.0, 0.0], [200.0, 100.0, 0.0], Some(999.0)),
         ]);
-        let res = evaluate_chain(
-            &chain,
-            Some(&["hyd-007".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let res = evaluate_chain(&chain, Some(&["hyd-007".to_string()]), &BranRuleConfig::default());
         let r = &res.results[0];
         assert_eq!(r.checked_pairs, 0);
         assert_eq!(r.violation_total, 0);
@@ -2887,39 +2432,14 @@ mod tests {
         // 第一对焊缝净空 120 mm（通过），第二对净空 65 mm（违规），第三对恰好 100 mm（通过）
         let chain = build_chain(vec![
             weld("1_w1", 0, [0.0, 0.0, 0.0], None, Some("W-01")),
-            member(
-                "1_w1~1_w2",
-                1,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [120.0, 0.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_w1~1_w2", 1, "TUBI", [0.0, 0.0, 0.0], [120.0, 0.0, 0.0], Some(114.3)),
             weld("1_w2", 2, [120.0, 0.0, 0.0], Some("SHOP"), Some("W-02")),
-            member(
-                "1_w2~1_w3",
-                3,
-                "TUBI",
-                [120.0, 0.0, 0.0],
-                [185.0, 0.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_w2~1_w3", 3, "TUBI", [120.0, 0.0, 0.0], [185.0, 0.0, 0.0], Some(114.3)),
             weld("1_w3", 4, [185.0, 0.0, 0.0], Some("ADJUST"), Some("W-03")),
-            member(
-                "1_w3~1_w4",
-                5,
-                "TUBI",
-                [185.0, 0.0, 0.0],
-                [285.0, 0.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_w3~1_w4", 5, "TUBI", [185.0, 0.0, 0.0], [285.0, 0.0, 0.0], Some(114.3)),
             weld("1_w4", 6, [285.0, 0.0, 0.0], None, Some("W-04")),
         ]);
-        let res = evaluate_chain(
-            &chain,
-            Some(&["hyd-002-3".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let res = evaluate_chain(&chain, Some(&["hyd-002-3".to_string()]), &BranRuleConfig::default());
         let r = &res.results[0];
         assert_eq!(r.checked_pairs, 3);
         assert_eq!(r.violation_total, 1);
@@ -2938,35 +2458,13 @@ mod tests {
     #[test]
     fn bran_rule_selection_runs_all_by_default_and_reports_unknown_ids() {
         let chain = build_chain(vec![
-            member(
-                "1_1",
-                0,
-                "ELBO",
-                [0.0, 0.0, 0.0],
-                [100.0, 0.0, 0.0],
-                Some(60.3),
-            ),
-            member(
-                "1_1~1_2",
-                1,
-                "TUBI",
-                [100.0, 0.0, 0.0],
-                [250.0, 0.0, 0.0],
-                Some(60.3),
-            ),
-            member(
-                "1_2",
-                2,
-                "ELBO",
-                [250.0, 0.0, 0.0],
-                [250.0, 100.0, 0.0],
-                Some(60.3),
-            ),
+            member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(60.3)),
+            member("1_1~1_2", 1, "TUBI", [100.0, 0.0, 0.0], [250.0, 0.0, 0.0], Some(60.3)),
+            member("1_2", 2, "ELBO", [250.0, 0.0, 0.0], [250.0, 100.0, 0.0], Some(60.3)),
         ]);
         let all = evaluate_chain(&chain, None, &BranRuleConfig::default());
         assert_eq!(all.rules_run, BRAN_RULES.len());
         assert!(all.warnings.is_empty());
-
         let unknown = evaluate_chain(
             &chain,
             Some(&["hyd-007".to_string(), "no-such-rule".to_string()]),
@@ -2987,11 +2485,7 @@ mod tests {
     ) -> BranchMember {
         let mut prims = Vec::new();
         if with_srto {
-            prims.push(serde_json::json!({
-                "kind": "SRTO",
-                "phei": pad_width,
-                "pdia": pad_height,
-            }));
+            prims.push(serde_json::json!({ "kind": "SRTO", "phei": pad_width, "pdia": pad_height, }));
         }
         let desp = match (with_srto, pad_width, pad_height) {
             (false, Some(w), Some(h)) => vec![w, h],
@@ -3016,241 +2510,76 @@ mod tests {
 
     #[test]
     fn hyd_002_4_ring_to_surface_weld_uses_min_of_2x_wall_and_40_strict_gt() {
-        // 1) 薄壁管 OD 114.3 mm → 缺省壁厚 6.02 mm → 阈值 = min(2×6.02, 40) = 12.04 mm
         //    WELD 在 0，焊接护板 ATTA（宽 100，高 8，扣减 58）：
-        //    - 位于 65 mm → 净距 65 - 58 = 7 mm ≤ 12.04 → 违规
-        //    - 位于 80 mm → 净距 80 - 58 = 22 mm > 12.04 → 通过
         let bad_thin = build_chain(vec![
             weld("1_w1", 0, [0.0, 0.0, 0.0], None, Some("W-01")),
-            member(
-                "1_w1~1_a1",
-                1,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [65.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            atta(
-                "1_a1",
-                2,
-                [65.0, 0.0, 0.0],
-                Some("/NPHS/ATTA/PAD-01"),
-                Some(100.0),
-                Some(8.0),
-                false,
-            ),
+            member("1_w1~1_a1", 1, "TUBI", [0.0, 0.0, 0.0], [65.0, 0.0, 0.0], Some(114.3)),
+            atta("1_a1", 2, [65.0, 0.0, 0.0], Some("/NPHS/ATTA/PAD-01"), Some(100.0), Some(8.0), false),
         ]);
-        let r_bad = &evaluate_chain(
-            &bad_thin,
-            Some(&["hyd-002-4".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r_bad = &evaluate_chain(&bad_thin, Some(&["hyd-002-4".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r_bad.checked_pairs, 1);
         assert_eq!(r_bad.violation_total, 1);
         assert!((r_bad.violations[0].measured_mm - 7.0).abs() < 1e-6);
         assert!((r_bad.violations[0].threshold_mm - 12.04).abs() < 1e-6);
         assert_eq!(r_bad.violations[0].highlight_refnos, vec!["1_w1", "1_a1"]);
-
         let ok_thin = build_chain(vec![
             weld("1_w1", 0, [0.0, 0.0, 0.0], None, Some("W-01")),
-            member(
-                "1_w1~1_a1",
-                1,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [80.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            atta(
-                "1_a1",
-                2,
-                [80.0, 0.0, 0.0],
-                Some("/NPHS/ATTA/PAD-01"),
-                Some(100.0),
-                Some(8.0),
-                false,
-            ),
+            member("1_w1~1_a1", 1, "TUBI", [0.0, 0.0, 0.0], [80.0, 0.0, 0.0], Some(114.3)),
+            atta("1_a1", 2, [80.0, 0.0, 0.0], Some("/NPHS/ATTA/PAD-01"), Some(100.0), Some(8.0), false),
         ]);
-        let r_ok = &evaluate_chain(
-            &ok_thin,
-            Some(&["hyd-002-4".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r_ok = &evaluate_chain(&ok_thin, Some(&["hyd-002-4".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r_ok.checked_pairs, 1);
         assert_eq!(r_ok.violation_total, 0);
-
-        // 2) 厚壁管：外置壁厚 25 mm → 2×25 = 50 > 40 → 阈值封顶 40 mm，且严格 ＞40 mm
         let mut thick_cfg = BranRuleConfig::default();
-        thick_cfg.od_wall_thickness_table = vec![OdWallThicknessEntry {
-            od_mm: 323.8,
-            wall_thickness_mm: 25.0,
-        }];
+        thick_cfg.od_wall_thickness_table = vec![OdWallThicknessEntry { od_mm: 323.8, wall_thickness_mm: 25.0, }];
         // ATTA 位于 100，宽 100 高 10 → 净距恰好 40.0 mm → 严格 ＞40 判违规
         let eq_40 = build_chain(vec![
             weld("1_w1", 0, [0.0, 0.0, 0.0], None, Some("W-01")),
-            member(
-                "1_w1~1_a1",
-                1,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [100.0, 0.0, 0.0],
-                Some(323.8),
-            ),
-            atta(
-                "1_a1",
-                2,
-                [100.0, 0.0, 0.0],
-                Some("/NPHS/ATTA/PAD-01"),
-                Some(100.0),
-                Some(10.0),
-                false,
-            ),
+            member("1_w1~1_a1", 1, "TUBI", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(323.8)),
+            atta("1_a1", 2, [100.0, 0.0, 0.0], Some("/NPHS/ATTA/PAD-01"), Some(100.0), Some(10.0), false),
         ]);
         let r_eq = &evaluate_chain(&eq_40, Some(&["hyd-002-4".to_string()]), &thick_cfg).results[0];
         assert_eq!(r_eq.violation_total, 1);
         assert!((r_eq.violations[0].measured_mm - 40.0).abs() < 1e-6);
         assert!((r_eq.violations[0].threshold_mm - 40.0).abs() < 1e-6);
-
-        // ATTA 位于 101 → 净距 41.0 mm > 40 → 通过
         let gt_40 = build_chain(vec![
             weld("1_w1", 0, [0.0, 0.0, 0.0], None, Some("W-01")),
-            member(
-                "1_w1~1_a1",
-                1,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [101.0, 0.0, 0.0],
-                Some(323.8),
-            ),
-            atta(
-                "1_a1",
-                2,
-                [101.0, 0.0, 0.0],
-                Some("/NPHS/ATTA/PAD-01"),
-                Some(100.0),
-                Some(10.0),
-                false,
-            ),
+            member("1_w1~1_a1", 1, "TUBI", [0.0, 0.0, 0.0], [101.0, 0.0, 0.0], Some(323.8)),
+            atta("1_a1", 2, [101.0, 0.0, 0.0], Some("/NPHS/ATTA/PAD-01"), Some(100.0), Some(10.0), false),
         ]);
-        assert_eq!(
-            evaluate_chain(&gt_40, Some(&["hyd-002-4".to_string()]), &thick_cfg).results[0]
-                .violation_total,
-            0
-        );
+        assert_eq!(evaluate_chain(&gt_40, Some(&["hyd-002-4".to_string()]), &thick_cfg).results[0].violation_total, 0);
     }
 
     #[test]
     fn hyd_002_4_atta_type_table_filters_clamps_recognizes_srto_and_supports_custom_override() {
-        // 管夹（CLAMP）紧贴环焊缝仅 15 mm，应按非焊接型排除，不误报；
-        // 无关键字但带 SRTO 圆环原语（宽 80、高 6）的 ATTA 应按焊接护板识别并检出违规。
         let chain = build_chain(vec![
             weld("1_w1", 0, [0.0, 0.0, 0.0], None, Some("W-01")),
-            member(
-                "1_w1~1_c1",
-                1,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [15.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            atta(
-                "1_c1",
-                2,
-                [15.0, 0.0, 0.0],
-                Some("/NPHS/ATTA/CLAMP-01"),
-                None,
-                None,
-                false,
-            ),
-            member(
-                "1_c1~1_s1",
-                3,
-                "TUBI",
-                [15.0, 0.0, 0.0],
-                [50.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            atta(
-                "1_s1",
-                4,
-                [50.0, 0.0, 0.0],
-                Some("/NPHS/ATTA/GENERIC"),
-                Some(80.0),
-                Some(6.0),
-                true,
-            ),
+            member("1_w1~1_c1", 1, "TUBI", [0.0, 0.0, 0.0], [15.0, 0.0, 0.0], Some(114.3)),
+            atta("1_c1", 2, [15.0, 0.0, 0.0], Some("/NPHS/ATTA/CLAMP-01"), None, None, false),
+            member("1_c1~1_s1", 3, "TUBI", [15.0, 0.0, 0.0], [50.0, 0.0, 0.0], Some(114.3)),
+            atta("1_s1", 4, [50.0, 0.0, 0.0], Some("/NPHS/ATTA/GENERIC"), Some(80.0), Some(6.0), true),
         ]);
-        let r = &evaluate_chain(
-            &chain,
-            Some(&["hyd-002-4".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r = &evaluate_chain(&chain, Some(&["hyd-002-4".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r.checked_pairs, 1);
         assert_eq!(r.violation_total, 1);
         assert_eq!(r.violations[0].target.refno, "1_s1");
-        // 50 - 80/2 - 6 = 4.0 mm ≤ 12.04 mm
         assert!((r.violations[0].measured_mm - 4.0).abs() < 1e-6);
-
-        // 外置管附件类型表覆盖：普通注释/钢件名与未登记自定义型号默认 0 误报，加入表项后立即接管识别
         let custom_chain = build_chain(vec![
             weld("1_w1", 0, [0.0, 0.0, 0.0], None, Some("W-01")),
-            member(
-                "1_w1~1_n1",
-                1,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [8.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            atta(
-                "1_n1",
-                2,
-                [8.0, 0.0, 0.0],
-                Some("/NPHS/STEEL-NOTE-01"),
-                None,
-                None,
-                false,
-            ),
-            member(
-                "1_n1~1_x1",
-                3,
-                "TUBI",
-                [8.0, 0.0, 0.0],
-                [10.0, 0.0, 0.0],
-                Some(114.3),
-            ),
-            atta(
-                "1_x1",
-                4,
-                [10.0, 0.0, 0.0],
-                Some("/PROJ/CUSTOM_SADDLE_01"),
-                None,
-                None,
-                false,
-            ),
+            member("1_w1~1_n1", 1, "TUBI", [0.0, 0.0, 0.0], [8.0, 0.0, 0.0], Some(114.3)),
+            atta("1_n1", 2, [8.0, 0.0, 0.0], Some("/NPHS/STEEL-NOTE-01"), None, None, false),
+            member("1_n1~1_x1", 3, "TUBI", [8.0, 0.0, 0.0], [10.0, 0.0, 0.0], Some(114.3)),
+            atta("1_x1", 4, [10.0, 0.0, 0.0], Some("/PROJ/CUSTOM_SADDLE_01"), None, None, false),
         ]);
-        // 默认表不含该自定义关键字且不误命中 STEEL/NOTE → 0 误报
         assert_eq!(
-            evaluate_chain(
-                &custom_chain,
-                Some(&["hyd-002-4".to_string()]),
-                &BranRuleConfig::default(),
-            )
-            .results[0]
-                .checked_pairs,
+            evaluate_chain(&custom_chain, Some(&["hyd-002-4".to_string()]), &BranRuleConfig::default())
+            .results[0].checked_pairs,
             0
         );
         let mut custom_cfg = BranRuleConfig::default();
-        custom_cfg
-            .atta_type_table
-            .welded_keywords
-            .push("CUSTOM_SADDLE".to_string());
+        custom_cfg.atta_type_table.welded_keywords.push("CUSTOM_SADDLE".to_string());
         assert_eq!(
-            evaluate_chain(&custom_chain, Some(&["hyd-002-4".to_string()]), &custom_cfg).results[0]
-                .violation_total,
+            evaluate_chain(&custom_chain, Some(&["hyd-002-4".to_string()]), &custom_cfg).results[0].violation_total,
             1
         );
     }
@@ -3258,42 +2587,14 @@ mod tests {
     #[test]
     fn hyd_002_4_no_weld_branch_falls_back_to_pad_formula_and_pad_thickness() {
         // 无显式 WELD 的分支：ELBO(0..100) → TUBI(100..165) → 焊接护板 ATTA(165，宽 100 高 10) → TUBI(165..500)
-        // 无 OD 时回退用护板厚 10 → 阈值 min(2×10, 40) = 20 mm；
         // 上游 ELBO 端口距离 = (165 - 100) - 50 - 10 = 5 mm ≤ 20 → 违规；下游末端 = (500 - 165) - 60 = 275 > 20 → 通过
         let chain = build_chain(vec![
             member("1_e1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], None),
-            member(
-                "1_e1~1_a1",
-                1,
-                "TUBI",
-                [100.0, 0.0, 0.0],
-                [165.0, 0.0, 0.0],
-                None,
-            ),
-            atta(
-                "1_a1",
-                2,
-                [165.0, 0.0, 0.0],
-                Some("/NPHS/ATTA/PAD-02"),
-                Some(100.0),
-                Some(10.0),
-                false,
-            ),
-            member(
-                "1_a1~tail",
-                3,
-                "TUBI",
-                [165.0, 0.0, 0.0],
-                [500.0, 0.0, 0.0],
-                None,
-            ),
+            member("1_e1~1_a1", 1, "TUBI", [100.0, 0.0, 0.0], [165.0, 0.0, 0.0], None),
+            atta("1_a1", 2, [165.0, 0.0, 0.0], Some("/NPHS/ATTA/PAD-02"), Some(100.0), Some(10.0), false),
+            member("1_a1~tail", 3, "TUBI", [165.0, 0.0, 0.0], [500.0, 0.0, 0.0], None),
         ]);
-        let r = &evaluate_chain(
-            &chain,
-            Some(&["hyd-002-4".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r = &evaluate_chain(&chain, Some(&["hyd-002-4".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r.checked_pairs, 2);
         assert_eq!(r.violation_total, 1);
         assert_eq!(r.violations[0].source.refno, "1_e1");
@@ -3307,111 +2608,35 @@ mod tests {
         // 1) 有 ≥2 处环焊缝：75 mm < 100 违规，100 mm ≥ 100 通过
         let with_welds = build_chain(vec![
             weld("1_w1", 0, [0.0, 0.0, 0.0], None, Some("W-01")),
-            member(
-                "1_w1~1_w2",
-                1,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [75.0, 0.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_w1~1_w2", 1, "TUBI", [0.0, 0.0, 0.0], [75.0, 0.0, 0.0], Some(114.3)),
             weld("1_w2", 2, [75.0, 0.0, 0.0], None, Some("W-02")),
-            member(
-                "1_w2~1_w3",
-                3,
-                "TUBI",
-                [75.0, 0.0, 0.0],
-                [175.0, 0.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_w2~1_w3", 3, "TUBI", [75.0, 0.0, 0.0], [175.0, 0.0, 0.0], Some(114.3)),
             weld("1_w3", 4, [175.0, 0.0, 0.0], None, Some("W-03")),
         ]);
-        let r1 = &evaluate_chain(
-            &with_welds,
-            Some(&["layout-018".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r1 = &evaluate_chain(&with_welds, Some(&["layout-018".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r1.checked_pairs, 2);
         assert_eq!(r1.violation_total, 1);
         assert!((r1.violations[0].measured_mm - 75.0).abs() < 1e-6);
         assert!((r1.violations[0].threshold_mm - 100.0).abs() < 1e-6);
 
-        // 2) 无焊缝分支：按 ATTA POS - 护板宽/2 - 护板高 与 min(2×厚, 40) 比较
         //    POS = 75, 宽 = 100, 高 = 10 → 75 - 50 - 10 = 15 < 20 → 违规
         let no_weld_bad = build_chain(vec![
-            member(
-                "head~1_a1",
-                0,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [75.0, 0.0, 0.0],
-                None,
-            ),
-            atta(
-                "1_a1",
-                1,
-                [75.0, 0.0, 0.0],
-                Some("/NPHS/ATTA/PAD-03"),
-                Some(100.0),
-                Some(10.0),
-                false,
-            ),
-            member(
-                "1_a1~tail",
-                2,
-                "TUBI",
-                [75.0, 0.0, 0.0],
-                [400.0, 0.0, 0.0],
-                None,
-            ),
+            member("head~1_a1", 0, "TUBI", [0.0, 0.0, 0.0], [75.0, 0.0, 0.0], None),
+            atta("1_a1", 1, [75.0, 0.0, 0.0], Some("/NPHS/ATTA/PAD-03"), Some(100.0), Some(10.0), false),
+            member("1_a1~tail", 2, "TUBI", [75.0, 0.0, 0.0], [400.0, 0.0, 0.0], None),
         ]);
-        let r2 = &evaluate_chain(
-            &no_weld_bad,
-            Some(&["layout-018".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r2 = &evaluate_chain(&no_weld_bad, Some(&["layout-018".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r2.violation_total, 1);
         assert!((r2.violations[0].measured_mm - 15.0).abs() < 1e-6);
         assert!((r2.violations[0].threshold_mm - 20.0).abs() < 1e-6);
-
-        //    POS = 80 → 80 - 50 - 10 = 20 ≥ 20 → 通过
         let no_weld_ok = build_chain(vec![
-            member(
-                "head~1_a1",
-                0,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [80.0, 0.0, 0.0],
-                None,
-            ),
-            atta(
-                "1_a1",
-                1,
-                [80.0, 0.0, 0.0],
-                Some("/NPHS/ATTA/PAD-03"),
-                Some(100.0),
-                Some(10.0),
-                false,
-            ),
-            member(
-                "1_a1~tail",
-                2,
-                "TUBI",
-                [80.0, 0.0, 0.0],
-                [400.0, 0.0, 0.0],
-                None,
-            ),
+            member("head~1_a1", 0, "TUBI", [0.0, 0.0, 0.0], [80.0, 0.0, 0.0], None),
+            atta("1_a1", 1, [80.0, 0.0, 0.0], Some("/NPHS/ATTA/PAD-03"), Some(100.0), Some(10.0), false),
+            member("1_a1~tail", 2, "TUBI", [80.0, 0.0, 0.0], [400.0, 0.0, 0.0], None),
         ]);
         assert_eq!(
-            evaluate_chain(
-                &no_weld_ok,
-                Some(&["layout-018".to_string()]),
-                &BranRuleConfig::default(),
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&no_weld_ok, Some(&["layout-018".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             0
         );
     }
@@ -3455,39 +2680,10 @@ mod tests {
         let mk = |up_len: f64, dn_len: f64, flow: &str| {
             build_chain_with_flow(
                 vec![
-                    member(
-                        "1_e1",
-                        0,
-                        "ELBO",
-                        [-100.0, 0.0, 0.0],
-                        [0.0, 0.0, 0.0],
-                        Some(100.0),
-                    ),
-                    member(
-                        "1_e1~1_m",
-                        1,
-                        "TUBI",
-                        [0.0, 0.0, 0.0],
-                        [up_len, 0.0, 0.0],
-                        Some(100.0),
-                    ),
-                    named_member(
-                        "1_m",
-                        2,
-                        "INST",
-                        "/1RCP-MD01",
-                        [up_len, 0.0, 0.0],
-                        [up_len + 50.0, 0.0, 0.0],
-                        Some(100.0),
-                    ),
-                    member(
-                        "1_m~1_e2",
-                        3,
-                        "TUBI",
-                        [up_len + 50.0, 0.0, 0.0],
-                        [up_len + 50.0 + dn_len, 0.0, 0.0],
-                        Some(100.0),
-                    ),
+                    member("1_e1", 0, "ELBO", [-100.0, 0.0, 0.0], [0.0, 0.0, 0.0], Some(100.0)),
+                    member("1_e1~1_m", 1, "TUBI", [0.0, 0.0, 0.0], [up_len, 0.0, 0.0], Some(100.0)),
+                    named_member("1_m", 2, "INST", "/1RCP-MD01", [up_len, 0.0, 0.0], [up_len + 50.0, 0.0, 0.0], Some(100.0)),
+                    member("1_m~1_e2", 3, "TUBI", [up_len + 50.0, 0.0, 0.0], [up_len + 50.0 + dn_len, 0.0, 0.0], Some(100.0)),
                     member(
                         "1_e2",
                         4,
@@ -3500,51 +2696,24 @@ mod tests {
                 Some(flow),
             )
         };
-
-        // 正向：前 400 (<500 违规)、后 350 (≥300 通过)
         let fwd_bad = mk(400.0, 350.0, "FORWARD");
-        let r14 = &evaluate_chain(
-            &fwd_bad,
-            Some(&["layout-014".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r14 = &evaluate_chain(&fwd_bad, Some(&["layout-014".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r14.violation_total, 1);
         assert!((r14.violations[0].measured_mm - 400.0).abs() < 1e-6);
         assert!((r14.violations[0].threshold_mm - 500.0).abs() < 1e-6);
-
-        // 反向（BACKWARD）：此时 350 为前直段 (<500 违规)、400 为后直段 (≥300 通过)
         let bwd_bad = mk(400.0, 350.0, "BACKWARD");
-        let r14_b = &evaluate_chain(
-            &bwd_bad,
-            Some(&["layout-014".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r14_b = &evaluate_chain(&bwd_bad, Some(&["layout-014".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r14_b.violation_total, 1);
         assert!((r14_b.violations[0].measured_mm - 350.0).abs() < 1e-6);
-
-        // 正向达标：前 550 / 后 350 → layout-014 通过
         let fwd_ok = mk(550.0, 350.0, "FORWARD");
         assert_eq!(
-            evaluate_chain(
-                &fwd_ok,
-                Some(&["layout-014".to_string()]),
-                &BranRuleConfig::default(),
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&fwd_ok, Some(&["layout-014".to_string()]), &BranRuleConfig::default()).results[0].violation_total,
             0
         );
 
         // inst-033 (前 10D=1000 / 后 5D=500)：前 800 后 600 → 1 条 semi_auto 违规
         let md_chain = mk(800.0, 600.0, "FORWARD");
-        let r33 = &evaluate_chain(
-            &md_chain,
-            Some(&["inst-033".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r33 = &evaluate_chain(&md_chain, Some(&["inst-033".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r33.violation_total, 1);
         assert_eq!(r33.violations[0].severity, Some("semi_auto"));
         assert!((r33.violations[0].threshold_mm - 1000.0).abs() < 1e-6);
@@ -3556,101 +2725,39 @@ mod tests {
         let down = build_chain_with_flow(
             vec![
                 member("t1", 0, "TUBI", [0.0, 0.0, 1000.0], [0.0, 0.0, 500.0], None),
-                named_member(
-                    "1_md",
-                    1,
-                    "INST",
-                    "/1RCP-MD01",
-                    [0.0, 0.0, 500.0],
-                    [0.0, 0.0, 450.0],
-                    None,
-                ),
+                named_member("1_md", 1, "INST", "/1RCP-MD01", [0.0, 0.0, 500.0], [0.0, 0.0, 450.0], None),
                 member("t2", 2, "TUBI", [0.0, 0.0, 450.0], [0.0, 0.0, 0.0], None),
             ],
             Some("FORWARD"),
         );
         assert_eq!(
-            evaluate_chain(
-                &down,
-                Some(&["layout-029".to_string()]),
-                &BranRuleConfig::default(),
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&down, Some(&["layout-029".to_string()]), &BranRuleConfig::default()).results[0].violation_total,
             1
         );
 
         // 2) 自下而上垂直管（z: 0 → 1000）：FORWARD 通过；BACKWARD 变为自上而下 → 违规
         let up_members = vec![
             member("t1", 0, "TUBI", [0.0, 0.0, 0.0], [0.0, 0.0, 500.0], None),
-            named_member(
-                "1_ld",
-                1,
-                "INST",
-                "/1RCP-LD01",
-                [0.0, 0.0, 500.0],
-                [0.0, 0.0, 550.0],
-                None,
-            ),
+            named_member("1_ld", 1, "INST", "/1RCP-LD01", [0.0, 0.0, 500.0], [0.0, 0.0, 550.0], None),
             member("t2", 2, "TUBI", [0.0, 0.0, 550.0], [0.0, 0.0, 1000.0], None),
         ];
         let up_fwd = build_chain_with_flow(up_members.clone(), Some("FORWARD"));
         assert_eq!(
-            evaluate_chain(
-                &up_fwd,
-                Some(&["layout-029".to_string()]),
-                &BranRuleConfig::default(),
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&up_fwd, Some(&["layout-029".to_string()]), &BranRuleConfig::default()).results[0].violation_total,
             0
         );
         let up_bwd = build_chain_with_flow(up_members, Some("BACKWARD"));
         assert_eq!(
-            evaluate_chain(
-                &up_bwd,
-                Some(&["layout-029".to_string()]),
-                &BranRuleConfig::default(),
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&up_bwd, Some(&["layout-029".to_string()]), &BranRuleConfig::default()).results[0].violation_total,
             1
         );
-
-        // 3) layout-036：立管上阀门报 reminder；水平管上阀门 0 条
         let vert_valv = build_chain(vec![
             member("t1", 0, "TUBI", [0.0, 0.0, 0.0], [0.0, 0.0, 500.0], None),
-            member(
-                "1_v1",
-                1,
-                "VALV",
-                [0.0, 0.0, 500.0],
-                [0.0, 0.0, 600.0],
-                None,
-            ),
-            member(
-                "t2",
-                2,
-                "TUBI",
-                [0.0, 0.0, 600.0],
-                [1000.0, 0.0, 600.0],
-                None,
-            ),
-            member(
-                "1_v2",
-                3,
-                "VALV",
-                [1000.0, 0.0, 600.0],
-                [1100.0, 0.0, 600.0],
-                None,
-            ),
+            member("1_v1", 1, "VALV", [0.0, 0.0, 500.0], [0.0, 0.0, 600.0], None),
+            member("t2", 2, "TUBI", [0.0, 0.0, 600.0], [1000.0, 0.0, 600.0], None),
+            member("1_v2", 3, "VALV", [1000.0, 0.0, 600.0], [1100.0, 0.0, 600.0], None),
         ]);
-        let r36 = &evaluate_chain(
-            &vert_valv,
-            Some(&["layout-036".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r36 = &evaluate_chain(&vert_valv, Some(&["layout-036".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r36.violation_total, 1);
         assert_eq!(r36.violations[0].source.refno, "1_v1");
         assert_eq!(r36.violations[0].severity, Some("reminder"));
@@ -3659,28 +2766,11 @@ mod tests {
     #[test]
     fn inst_024_min_slope_2_percent_and_ji_shape_final_downleg_exempt() {
         // 1) 单段坡度 1%（ΔZ=10 / 水平 1000）< 2% → 违规
-        let bad = build_chain(vec![member(
-            "t1",
-            0,
-            "TUBI",
-            [0.0, 0.0, 0.0],
-            [1000.0, 0.0, 10.0],
-            None,
-        )]);
-        let r_bad = &evaluate_chain(
-            &bad,
-            Some(&["inst-024".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let bad = build_chain(vec![member("t1", 0, "TUBI", [0.0, 0.0, 0.0], [1000.0, 0.0, 10.0], None)]);
+        let r_bad = &evaluate_chain(&bad, Some(&["inst-024".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r_bad.violation_total, 1);
         assert!((r_bad.violations[0].measured_mm - 1.0).abs() < 1e-3);
-        assert!(
-            !r_bad.violations[0].highlight_refnos.is_empty(),
-            "无实件端点时应回退到 BRAN 自身 refno 以便三维定位"
-        );
-
-        // 1b) 实测形如 `24381_145033~24381_145035` 的隐含 TUBI 段应拆出两端实件 refno 供高亮
+        assert!(!r_bad.violations[0].highlight_refnos.is_empty(), "无实件端点时应回退到 BRAN 自身 refno 以便三维定位");
         let tubi_span = build_chain(vec![member(
             "24381_145033~24381_145035",
             0,
@@ -3689,378 +2779,122 @@ mod tests {
             [1000.0, 0.0, 0.0],
             None,
         )]);
-        let r_span = &evaluate_chain(
-            &tubi_span,
-            Some(&["inst-024".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r_span = &evaluate_chain(&tubi_span, Some(&["inst-024".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r_span.violation_total, 1);
         assert_eq!(r_span.unit, "%");
-        assert_eq!(
-            r_span.violations[0].highlight_refnos,
-            vec!["24381_145033", "24381_145035"]
-        );
+        assert_eq!(r_span.violations[0].highlight_refnos, vec!["24381_145033", "24381_145035"]);
 
         // 2) “几”字形管线：竖直上升(ΔZ=+500) → 顶部 3% 达标段(ΔZ=+30/1000) → 末段下行(ΔZ=-10/1000，1% 豁免) → 0 违规
         let ji = build_chain(vec![
             member("t_up", 0, "TUBI", [0.0, 0.0, 0.0], [0.0, 0.0, 500.0], None),
             member("e1", 1, "ELBO", [0.0, 0.0, 500.0], [50.0, 0.0, 550.0], None),
-            member(
-                "t_top",
-                2,
-                "TUBI",
-                [50.0, 0.0, 550.0],
-                [1050.0, 0.0, 580.0],
-                None,
-            ),
-            member(
-                "e2",
-                3,
-                "ELBO",
-                [1050.0, 0.0, 580.0],
-                [1100.0, 0.0, 550.0],
-                None,
-            ),
-            member(
-                "t_down",
-                4,
-                "TUBI",
-                [1100.0, 0.0, 550.0],
-                [2100.0, 0.0, 540.0],
-                None,
-            ),
+            member("t_top", 2, "TUBI", [50.0, 0.0, 550.0], [1050.0, 0.0, 580.0], None),
+            member("e2", 3, "ELBO", [1050.0, 0.0, 580.0], [1100.0, 0.0, 550.0], None),
+            member("t_down", 4, "TUBI", [1100.0, 0.0, 550.0], [2100.0, 0.0, 540.0], None),
         ]);
         assert_eq!(
-            evaluate_chain(
-                &ji,
-                Some(&["inst-024".to_string()]),
-                &BranRuleConfig::default(),
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&ji, Some(&["inst-024".to_string()]), &BranRuleConfig::default()).results[0].violation_total,
             0
         );
     }
 
     #[test]
     fn inst_025_bend_flanking_supports_min_150_and_near_400_and_both_sides() {
-        // 弯头 e1：[500,0,0]→[500,20,0]（along 500..520，弯心 510）；上游支架在 510-u，下游支架在 510+d
         let mk = |up: Option<f64>, dn: Option<f64>| {
             let mut m = Vec::new();
             let mut ord = 0u32;
             if let Some(u) = up {
                 let pos = 510.0 - u;
-                m.push(member(
-                    "t0",
-                    ord,
-                    "TUBI",
-                    [0.0, 0.0, 0.0],
-                    [pos, 0.0, 0.0],
-                    None,
-                ));
+                m.push(member("t0", ord, "TUBI", [0.0, 0.0, 0.0], [pos, 0.0, 0.0], None));
                 ord += 1;
-                m.push(named_member(
-                    "s_up",
-                    ord,
-                    "ATTA",
-                    "/1SUPP-01",
-                    [pos, 0.0, 0.0],
-                    [pos, 0.0, 0.0],
-                    None,
-                ));
+                m.push(named_member("s_up", ord, "ATTA", "/1SUPP-01", [pos, 0.0, 0.0], [pos, 0.0, 0.0], None));
                 ord += 1;
-                m.push(member(
-                    "t1",
-                    ord,
-                    "TUBI",
-                    [pos, 0.0, 0.0],
-                    [500.0, 0.0, 0.0],
-                    None,
-                ));
+                m.push(member("t1", ord, "TUBI", [pos, 0.0, 0.0], [500.0, 0.0, 0.0], None));
                 ord += 1;
             } else {
-                m.push(member(
-                    "t0",
-                    ord,
-                    "TUBI",
-                    [0.0, 0.0, 0.0],
-                    [500.0, 0.0, 0.0],
-                    None,
-                ));
+                m.push(member("t0", ord, "TUBI", [0.0, 0.0, 0.0], [500.0, 0.0, 0.0], None));
                 ord += 1;
             }
-            m.push(member(
-                "e1",
-                ord,
-                "ELBO",
-                [500.0, 0.0, 0.0],
-                [500.0, 20.0, 0.0],
-                None,
-            ));
+            m.push(member("e1", ord, "ELBO", [500.0, 0.0, 0.0], [500.0, 20.0, 0.0], None));
             ord += 1;
             if let Some(d) = dn {
                 let y_end = 20.0 + (d - 10.0);
-                m.push(member(
-                    "t2",
-                    ord,
-                    "TUBI",
-                    [500.0, 20.0, 0.0],
-                    [500.0, y_end, 0.0],
-                    None,
-                ));
+                m.push(member("t2", ord, "TUBI", [500.0, 20.0, 0.0], [500.0, y_end, 0.0], None));
                 ord += 1;
-                m.push(named_member(
-                    "s_dn",
-                    ord,
-                    "ATTA",
-                    "/1SUPP-02",
-                    [500.0, y_end, 0.0],
-                    [500.0, y_end, 0.0],
-                    None,
-                ));
+                m.push(named_member("s_dn", ord, "ATTA", "/1SUPP-02", [500.0, y_end, 0.0], [500.0, y_end, 0.0], None));
                 ord += 1;
-                m.push(member(
-                    "t3",
-                    ord,
-                    "TUBI",
-                    [500.0, y_end, 0.0],
-                    [500.0, y_end + 200.0, 0.0],
-                    None,
-                ));
+                m.push(member("t3", ord, "TUBI", [500.0, y_end, 0.0], [500.0, y_end + 200.0, 0.0], None));
             } else {
-                m.push(member(
-                    "t2",
-                    ord,
-                    "TUBI",
-                    [500.0, 20.0, 0.0],
-                    [500.0, 520.0, 0.0],
-                    None,
-                ));
+                m.push(member("t2", ord, "TUBI", [500.0, 20.0, 0.0], [500.0, 520.0, 0.0], None));
             }
             build_chain(m)
         };
-
-        // 200 & 350 → 通过
         assert_eq!(
-            evaluate_chain(
-                &mk(Some(200.0), Some(350.0)),
-                Some(&["inst-025".to_string()]),
-                &BranRuleConfig::default()
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&mk(Some(200.0), Some(350.0)), Some(&["inst-025".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             0
         );
         // 100 (<150) & 300 → 违规
         assert_eq!(
-            evaluate_chain(
-                &mk(Some(100.0), Some(300.0)),
-                Some(&["inst-025".to_string()]),
-                &BranRuleConfig::default()
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&mk(Some(100.0), Some(300.0)), Some(&["inst-025".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             1
         );
-        // 450 & 500（均 >400）→ 违规
         assert_eq!(
-            evaluate_chain(
-                &mk(Some(450.0), Some(500.0)),
-                Some(&["inst-025".to_string()]),
-                &BranRuleConfig::default()
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&mk(Some(450.0), Some(500.0)), Some(&["inst-025".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             1
         );
-        // 缺下游支架 → 违规
         assert_eq!(
-            evaluate_chain(
-                &mk(Some(200.0), None),
-                Some(&["inst-025".to_string()]),
-                &BranRuleConfig::default()
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&mk(Some(200.0), None), Some(&["inst-025".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             1
         );
     }
 
     #[test]
     fn inst_026_027_028_anchor_first_support_and_horiz_vert_max_spans() {
-        // inst-026: 锚固点 CB 距首个 SUPP 1200 mm 通过；800 mm 违规；PF 距 1800 mm 违规
         let anchor_ok = build_chain(vec![
-            named_member(
-                "a_cb",
-                0,
-                "ATTA",
-                "/1ATTA-CB-01",
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 0.0],
-                None,
-            ),
+            named_member("a_cb", 0, "ATTA", "/1ATTA-CB-01", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], None),
             member("t1", 1, "TUBI", [0.0, 0.0, 0.0], [1200.0, 0.0, 0.0], None),
-            named_member(
-                "s1",
-                2,
-                "ATTA",
-                "/1SUPP-01",
-                [1200.0, 0.0, 0.0],
-                [1200.0, 0.0, 0.0],
-                None,
-            ),
+            named_member("s1", 2, "ATTA", "/1SUPP-01", [1200.0, 0.0, 0.0], [1200.0, 0.0, 0.0], None),
         ]);
         assert_eq!(
-            evaluate_chain(
-                &anchor_ok,
-                Some(&["inst-026".to_string()]),
-                &BranRuleConfig::default()
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&anchor_ok, Some(&["inst-026".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             0
         );
         let anchor_bad = build_chain(vec![
-            named_member(
-                "a_pf",
-                0,
-                "ATTA",
-                "/1ATTA-PF-01",
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 0.0],
-                None,
-            ),
+            named_member("a_pf", 0, "ATTA", "/1ATTA-PF-01", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], None),
             member("t1", 1, "TUBI", [0.0, 0.0, 0.0], [1800.0, 0.0, 0.0], None),
-            named_member(
-                "s1",
-                2,
-                "ATTA",
-                "/1SUPP-01",
-                [1800.0, 0.0, 0.0],
-                [1800.0, 0.0, 0.0],
-                None,
-            ),
+            named_member("s1", 2, "ATTA", "/1SUPP-01", [1800.0, 0.0, 0.0], [1800.0, 0.0, 0.0], None),
         ]);
         assert_eq!(
-            evaluate_chain(
-                &anchor_bad,
-                Some(&["inst-026".to_string()]),
-                &BranRuleConfig::default()
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&anchor_bad, Some(&["inst-026".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             1
         );
 
-        // inst-027（水平 ≤1200）与 inst-028（垂直 ≤1500）：
         // 水平段两跨：1100（过）+ 1350（27 违规，28 忽略）；
         // 垂直段两跨：1400（过）+ 1650（28 违规，27 忽略）
         let spans = build_chain(vec![
-            named_member(
-                "sh1",
-                0,
-                "ATTA",
-                "/1SUPP-H1",
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 0.0],
-                None,
-            ),
+            named_member("sh1", 0, "ATTA", "/1SUPP-H1", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], None),
             member("th1", 1, "TUBI", [0.0, 0.0, 0.0], [1100.0, 0.0, 0.0], None),
-            named_member(
-                "sh2",
-                2,
-                "ATTA",
-                "/1SUPP-H2",
-                [1100.0, 0.0, 0.0],
-                [1100.0, 0.0, 0.0],
-                None,
-            ),
-            member(
-                "th2",
-                3,
-                "TUBI",
-                [1100.0, 0.0, 0.0],
-                [2450.0, 0.0, 0.0],
-                None,
-            ),
-            named_member(
-                "sh3",
-                4,
-                "ATTA",
-                "/1SUPP-H3",
-                [2450.0, 0.0, 0.0],
-                [2450.0, 0.0, 0.0],
-                None,
-            ),
-            member(
-                "e1",
-                5,
-                "ELBO",
-                [2450.0, 0.0, 0.0],
-                [2500.0, 0.0, 50.0],
-                None,
-            ),
-            named_member(
-                "sv1",
-                6,
-                "ATTA",
-                "/1SUPP-V1",
-                [2500.0, 0.0, 50.0],
-                [2500.0, 0.0, 50.0],
-                None,
-            ),
-            member(
-                "tv1",
-                7,
-                "TUBI",
-                [2500.0, 0.0, 50.0],
-                [2500.0, 0.0, 1450.0],
-                None,
-            ),
-            named_member(
-                "sv2",
-                8,
-                "ATTA",
-                "/1SUPP-V2",
-                [2500.0, 0.0, 1450.0],
-                [2500.0, 0.0, 1450.0],
-                None,
-            ),
-            member(
-                "tv2",
-                9,
-                "TUBI",
-                [2500.0, 0.0, 1450.0],
-                [2500.0, 0.0, 3100.0],
-                None,
-            ),
-            named_member(
-                "sv3",
-                10,
-                "ATTA",
-                "/1SUPP-V3",
-                [2500.0, 0.0, 3100.0],
-                [2500.0, 0.0, 3100.0],
-                None,
-            ),
+            named_member("sh2", 2, "ATTA", "/1SUPP-H2", [1100.0, 0.0, 0.0], [1100.0, 0.0, 0.0], None),
+            member("th2", 3, "TUBI", [1100.0, 0.0, 0.0], [2450.0, 0.0, 0.0], None),
+            named_member("sh3", 4, "ATTA", "/1SUPP-H3", [2450.0, 0.0, 0.0], [2450.0, 0.0, 0.0], None),
+            member("e1", 5, "ELBO", [2450.0, 0.0, 0.0], [2500.0, 0.0, 50.0], None),
+            named_member("sv1", 6, "ATTA", "/1SUPP-V1", [2500.0, 0.0, 50.0], [2500.0, 0.0, 50.0], None),
+            member("tv1", 7, "TUBI", [2500.0, 0.0, 50.0], [2500.0, 0.0, 1450.0], None),
+            named_member("sv2", 8, "ATTA", "/1SUPP-V2", [2500.0, 0.0, 1450.0], [2500.0, 0.0, 1450.0], None),
+            member("tv2", 9, "TUBI", [2500.0, 0.0, 1450.0], [2500.0, 0.0, 3100.0], None),
+            named_member("sv3", 10, "ATTA", "/1SUPP-V3", [2500.0, 0.0, 3100.0], [2500.0, 0.0, 3100.0], None),
         ]);
-        let r27 = &evaluate_chain(
-            &spans,
-            Some(&["inst-027".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r27 = &evaluate_chain(&spans, Some(&["inst-027".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r27.checked_pairs, 2);
         assert_eq!(r27.violation_total, 1);
         assert!((r27.violations[0].measured_mm - 1350.0).abs() < 1e-6);
-
-        let r28 = &evaluate_chain(
-            &spans,
-            Some(&["inst-028".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r28 = &evaluate_chain(&spans, Some(&["inst-028".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r28.checked_pairs, 2);
         assert_eq!(r28.violation_total, 1);
         assert!((r28.violations[0].measured_mm - 1650.0).abs() < 1e-6);
@@ -4070,76 +2904,25 @@ mod tests {
     fn inst_030_double_bend_support_principle_under_and_over_1000mm() {
         let mk = |a: f64, c: f64, b: f64, c_supp_name: Option<&str>| {
             let mut m = vec![
-                named_member(
-                    "sa",
-                    0,
-                    "ATTA",
-                    "/1SUPP-A",
-                    [0.0, 0.0, 0.0],
-                    [0.0, 0.0, 0.0],
-                    None,
-                ),
+                named_member("sa", 0, "ATTA", "/1SUPP-A", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], None),
                 member("ta", 1, "TUBI", [0.0, 0.0, 0.0], [a, 0.0, 0.0], None),
                 member("e1", 2, "ELBO", [a, 0.0, 0.0], [a, 20.0, 0.0], None),
             ];
             let mut ord = 3u32;
             if let Some(cname) = c_supp_name {
-                m.push(member(
-                    "tc1",
-                    ord,
-                    "TUBI",
-                    [a, 20.0, 0.0],
-                    [a, 20.0 + c / 2.0, 0.0],
-                    None,
-                ));
+                m.push(member("tc1", ord, "TUBI", [a, 20.0, 0.0], [a, 20.0 + c / 2.0, 0.0], None));
                 ord += 1;
-                m.push(named_member(
-                    "sc",
-                    ord,
-                    "ATTA",
-                    cname,
-                    [a, 20.0 + c / 2.0, 0.0],
-                    [a, 20.0 + c / 2.0, 0.0],
-                    None,
-                ));
+                m.push(named_member("sc", ord, "ATTA", cname, [a, 20.0 + c / 2.0, 0.0], [a, 20.0 + c / 2.0, 0.0], None));
                 ord += 1;
-                m.push(member(
-                    "tc2",
-                    ord,
-                    "TUBI",
-                    [a, 20.0 + c / 2.0, 0.0],
-                    [a, 20.0 + c, 0.0],
-                    None,
-                ));
+                m.push(member("tc2", ord, "TUBI", [a, 20.0 + c / 2.0, 0.0], [a, 20.0 + c, 0.0], None));
                 ord += 1;
             } else {
-                m.push(member(
-                    "tc",
-                    ord,
-                    "TUBI",
-                    [a, 20.0, 0.0],
-                    [a, 20.0 + c, 0.0],
-                    None,
-                ));
+                m.push(member("tc", ord, "TUBI", [a, 20.0, 0.0], [a, 20.0 + c, 0.0], None));
                 ord += 1;
             }
-            m.push(member(
-                "e2",
-                ord,
-                "ELBO",
-                [a, 20.0 + c, 0.0],
-                [a + 20.0, 20.0 + c, 0.0],
-                None,
-            ));
+            m.push(member("e2", ord, "ELBO", [a, 20.0 + c, 0.0], [a + 20.0, 20.0 + c, 0.0], None));
             ord += 1;
-            m.push(member(
-                "tb",
-                ord,
-                "TUBI",
-                [a + 20.0, 20.0 + c, 0.0],
-                [a + 20.0 + b, 20.0 + c, 0.0],
-                None,
-            ));
+            m.push(member("tb", ord, "TUBI", [a + 20.0, 20.0 + c, 0.0], [a + 20.0 + b, 20.0 + c, 0.0], None));
             ord += 1;
             m.push(named_member(
                 "sb",
@@ -4155,13 +2938,8 @@ mod tests {
 
         // A+B+C = 700 ≤ 1000, C 无支架, A=200>150, B=200>150 → 通过
         assert_eq!(
-            evaluate_chain(
-                &mk(200.0, 300.0, 200.0, None),
-                Some(&["inst-030".to_string()]),
-                &BranRuleConfig::default()
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&mk(200.0, 300.0, 200.0, None), Some(&["inst-030".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             0
         );
         // A+B+C = 700 ≤ 1000 但 C 段设了支架 → 违规
@@ -4171,30 +2949,19 @@ mod tests {
                 Some(&["inst-030".to_string()]),
                 &BranRuleConfig::default()
             )
-            .results[0]
-                .violation_total,
+            .results[0].violation_total,
             1
         );
         // A+B+C = 620 ≤ 1000 但 A=120 ≤ 150 → 违规
         assert_eq!(
-            evaluate_chain(
-                &mk(120.0, 300.0, 200.0, None),
-                Some(&["inst-030".to_string()]),
-                &BranRuleConfig::default()
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&mk(120.0, 300.0, 200.0, None), Some(&["inst-030".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             1
         );
         // A+B+C = 1300 > 1000 且 C 段无 GL 支架 → 违规
         assert_eq!(
-            evaluate_chain(
-                &mk(400.0, 500.0, 400.0, None),
-                Some(&["inst-030".to_string()]),
-                &BranRuleConfig::default()
-            )
-            .results[0]
-                .violation_total,
+            evaluate_chain(&mk(400.0, 500.0, 400.0, None), Some(&["inst-030".to_string()]), &BranRuleConfig::default())
+            .results[0].violation_total,
             1
         );
         // A+B+C = 1300 > 1000 且 C 段设 1 个 GL 支架 → 通过
@@ -4204,8 +2971,7 @@ mod tests {
                 Some(&["inst-030".to_string()]),
                 &BranRuleConfig::default()
             )
-            .results[0]
-                .violation_total,
+            .results[0].violation_total,
             0
         );
     }
@@ -4235,70 +3001,19 @@ mod tests {
 
     #[test]
     fn hvac_017_and_hvac_018_duct_joint_consistency_and_tail_cap_or_mesh() {
-        // 1) hvac-017: 尺寸不一致（400x300 vs 500x300）+ 端点错位 20 mm → 2 条违规；末端是 STRT 且无尾连接 → hvac-018 违规
         let bad = build_chain(vec![
-            hvac_member(
-                "d1",
-                0,
-                "STRT",
-                [0.0, 0.0, 0.0],
-                [1000.0, 0.0, 0.0],
-                None,
-                vec![400.0, 300.0],
-            ),
-            hvac_member(
-                "d2",
-                1,
-                "STRT",
-                [1000.0, 0.0, 0.0],
-                [2000.0, 0.0, 0.0],
-                None,
-                vec![500.0, 300.0],
-            ),
-            hvac_member(
-                "d3",
-                2,
-                "STRT",
-                [2020.0, 0.0, 0.0],
-                [3000.0, 0.0, 0.0],
-                None,
-                vec![500.0, 300.0],
-            ),
+            hvac_member("d1", 0, "STRT", [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], None, vec![400.0, 300.0]),
+            hvac_member("d2", 1, "STRT", [1000.0, 0.0, 0.0], [2000.0, 0.0, 0.0], None, vec![500.0, 300.0]),
+            hvac_member("d3", 2, "STRT", [2020.0, 0.0, 0.0], [3000.0, 0.0, 0.0], None, vec![500.0, 300.0]),
         ]);
-        let r = evaluate_chain(
-            &bad,
-            Some(&["hvac-017".to_string(), "hvac-018".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let r = evaluate_chain(&bad, Some(&["hvac-017".to_string(), "hvac-018".to_string()]), &BranRuleConfig::default());
         assert_eq!(r.results[0].violation_total, 2);
         assert_eq!(r.results[1].violation_total, 1);
-
-        // 2) 对齐且同尺寸 + 末端 MESH → 0 违规
         let ok = build_chain(vec![
-            hvac_member(
-                "d1",
-                0,
-                "STRT",
-                [0.0, 0.0, 0.0],
-                [1000.0, 0.0, 0.0],
-                None,
-                vec![400.0, 300.0],
-            ),
-            hvac_member(
-                "d2",
-                1,
-                "MESH",
-                [1000.0, 0.0, 0.0],
-                [1050.0, 0.0, 0.0],
-                None,
-                vec![400.0, 300.0],
-            ),
+            hvac_member("d1", 0, "STRT", [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], None, vec![400.0, 300.0]),
+            hvac_member("d2", 1, "MESH", [1000.0, 0.0, 0.0], [1050.0, 0.0, 0.0], None, vec![400.0, 300.0]),
         ]);
-        let r_ok = evaluate_chain(
-            &ok,
-            Some(&["hvac-017".to_string(), "hvac-018".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let r_ok = evaluate_chain(&ok, Some(&["hvac-017".to_string(), "hvac-018".to_string()]), &BranRuleConfig::default());
         assert_eq!(r_ok.results[0].violation_total, 0);
         assert_eq!(r_ok.results[1].violation_total, 0);
     }
@@ -4324,77 +3039,16 @@ mod tests {
         let mut round_ok = vec![0.0; 9];
         round_ok[2] = 250.0;
         round_ok[8] = 250.0;
-
         let chain = build_chain(vec![
-            hvac_member(
-                "brco1",
-                0,
-                "BRCO",
-                [0.0, 0.0, 0.0],
-                [100.0, 0.0, 0.0],
-                Some("/HVAC/RSBRCO-01"),
-                d_brco_ok.clone(),
-            ),
-            hvac_member(
-                "brco2",
-                1,
-                "BRCO",
-                [100.0, 0.0, 0.0],
-                [200.0, 0.0, 0.0],
-                Some("/HVAC/BRCO-02"),
-                d_brco_bad,
-            ),
-            hvac_member(
-                "brco3",
-                2,
-                "BRCO",
-                [200.0, 0.0, 0.0],
-                [300.0, 0.0, 0.0],
-                Some("/HVAC/BRCO-03"),
-                d_brco_ok,
-            ),
-            hvac_member(
-                "b1",
-                3,
-                "BEND",
-                [300.0, 0.0, 0.0],
-                [400.0, 100.0, 0.0],
-                Some("/HVAC/RECT-BEND"),
-                rect_bad,
-            ),
-            hvac_member(
-                "b2",
-                4,
-                "BEND",
-                [400.0, 100.0, 0.0],
-                [500.0, 200.0, 0.0],
-                Some("/HVAC/RECT-BEND"),
-                rect_ok,
-            ),
-            hvac_member(
-                "b3",
-                5,
-                "BEND",
-                [500.0, 200.0, 0.0],
-                [600.0, 300.0, 0.0],
-                Some("/HVAC/DIAM-BEND"),
-                round_bad,
-            ),
-            hvac_member(
-                "b4",
-                6,
-                "BEND",
-                [600.0, 300.0, 0.0],
-                [700.0, 400.0, 0.0],
-                Some("/HVAC/DIAM-BEND"),
-                round_ok,
-            ),
+            hvac_member("brco1", 0, "BRCO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some("/HVAC/RSBRCO-01"), d_brco_ok.clone()),
+            hvac_member("brco2", 1, "BRCO", [100.0, 0.0, 0.0], [200.0, 0.0, 0.0], Some("/HVAC/BRCO-02"), d_brco_bad),
+            hvac_member("brco3", 2, "BRCO", [200.0, 0.0, 0.0], [300.0, 0.0, 0.0], Some("/HVAC/BRCO-03"), d_brco_ok),
+            hvac_member("b1", 3, "BEND", [300.0, 0.0, 0.0], [400.0, 100.0, 0.0], Some("/HVAC/RECT-BEND"), rect_bad),
+            hvac_member("b2", 4, "BEND", [400.0, 100.0, 0.0], [500.0, 200.0, 0.0], Some("/HVAC/RECT-BEND"), rect_ok),
+            hvac_member("b3", 5, "BEND", [500.0, 200.0, 0.0], [600.0, 300.0, 0.0], Some("/HVAC/DIAM-BEND"), round_bad),
+            hvac_member("b4", 6, "BEND", [600.0, 300.0, 0.0], [700.0, 400.0, 0.0], Some("/HVAC/DIAM-BEND"), round_ok),
         ]);
-        let r = evaluate_chain(
-            &chain,
-            Some(&["hvac-020".to_string(), "hvac-021".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let r = evaluate_chain(&chain, Some(&["hvac-020".to_string(), "hvac-021".to_string()]), &BranRuleConfig::default());
         assert_eq!(r.results[0].checked_pairs, 3);
         assert_eq!(r.results[0].violation_total, 2); // brco1(RSBRCO) + brco2(80<100)
         assert_eq!(r.results[1].checked_pairs, 4);
@@ -4403,59 +3057,23 @@ mod tests {
 
     #[test]
     fn inst_029_bend_supports_vary_by_process_temperature_table() {
-        // 弯头 e1 (along 500..520, 中心 510)，上游支架距 250 mm，下游支架距 450 mm：
-        // - 50℃（≤60℃ 区间 [150, 400]）：下游 450 > 400 → 1 条违规
-        // - 200℃（≤300℃ 区间 [300, 600]）：上游 250 < 300 → 1 条违规
-        // - 120℃（≤150℃ 区间 [200, 500]）：250 与 450 均落入区间 → 0 违规
         let chain = build_chain(vec![
             member("t0", 0, "TUBI", [0.0, 0.0, 0.0], [260.0, 0.0, 0.0], None),
-            named_member(
-                "su",
-                1,
-                "ATTA",
-                "/1SUPP-U",
-                [260.0, 0.0, 0.0],
-                [260.0, 0.0, 0.0],
-                None,
-            ),
+            named_member("su", 1, "ATTA", "/1SUPP-U", [260.0, 0.0, 0.0], [260.0, 0.0, 0.0], None),
             member("t1", 2, "TUBI", [260.0, 0.0, 0.0], [500.0, 0.0, 0.0], None),
             member("e1", 3, "ELBO", [500.0, 0.0, 0.0], [500.0, 20.0, 0.0], None),
-            member(
-                "t2",
-                4,
-                "TUBI",
-                [500.0, 20.0, 0.0],
-                [500.0, 460.0, 0.0],
-                None,
-            ),
-            named_member(
-                "sd",
-                5,
-                "ATTA",
-                "/1SUPP-D",
-                [500.0, 460.0, 0.0],
-                [500.0, 460.0, 0.0],
-                None,
-            ),
+            member("t2", 4, "TUBI", [500.0, 20.0, 0.0], [500.0, 460.0, 0.0], None),
+            named_member("sd", 5, "ATTA", "/1SUPP-D", [500.0, 460.0, 0.0], [500.0, 460.0, 0.0], None),
         ]);
         let mut cfg50 = BranRuleConfig::default();
         cfg50.process_temp_c = Some(50.0);
-        assert_eq!(
-            evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg50).results[0].violation_total,
-            1
-        );
+        assert_eq!(evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg50).results[0].violation_total, 1);
         let mut cfg120 = BranRuleConfig::default();
         cfg120.process_temp_c = Some(120.0);
-        assert_eq!(
-            evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg120).results[0].violation_total,
-            0
-        );
+        assert_eq!(evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg120).results[0].violation_total, 0);
         let mut cfg200 = BranRuleConfig::default();
         cfg200.process_temp_c = Some(200.0);
-        assert_eq!(
-            evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg200).results[0].violation_total,
-            1
-        );
+        assert_eq!(evaluate_chain(&chain, Some(&["inst-029".into()]), &cfg200).results[0].violation_total, 1);
     }
 
     #[test]
@@ -4467,57 +3085,29 @@ mod tests {
         ]);
         let cfg = BranRuleConfig::default();
         let ids = |res: &BranRuleCheckResponse| res.results.iter().map(|r| r.id).collect::<Vec<_>>();
-        let tubing_only = [
-            "inst-024", "inst-025", "inst-026", "inst-027", "inst-028", "inst-029", "inst-030",
-        ];
-
+        let tubing_only = ["inst-024", "inst-025", "inst-026", "inst-027", "inst-028", "inst-029", "inst-030",];
         let process = evaluate_chain_in_scope(&chain, None, &cfg, BranScope::default());
         assert!(ids(&process).iter().all(|id| !tubing_only.contains(id)));
         assert!(ids(&process).contains(&"inst-033"), "通风流量计规则不属于仪表管专用");
         assert_eq!(process.rules_run, BRAN_RULES.len() - tubing_only.len());
         assert!(process.warnings.iter().any(|w| w.contains("inst-025")));
-
-        let tubing = BranScope {
-            instrument_tubing: true,
-            respect_scope: false,
-        };
-        assert_eq!(
-            evaluate_chain_in_scope(&chain, None, &cfg, tubing).rules_run,
-            BRAN_RULES.len()
-        );
-
-        let explicit = evaluate_chain_in_scope(
-            &chain,
-            Some(&["inst-025".to_string()]),
-            &cfg,
-            BranScope::default(),
-        );
+        let tubing = BranScope { instrument_tubing: true, respect_scope: false, };
+        assert_eq!(evaluate_chain_in_scope(&chain, None, &cfg, tubing).rules_run, BRAN_RULES.len());
+        let explicit = evaluate_chain_in_scope(&chain, Some(&["inst-025".to_string()]), &cfg, BranScope::default());
         assert_eq!(ids(&explicit), vec!["inst-025"], "显式点名的规则照常跑");
-
         let filtered = evaluate_chain_in_scope(
             &chain,
             Some(&["inst-025".to_string(), "inst-033".to_string()]),
             &cfg,
-            BranScope {
-                instrument_tubing: false,
-                respect_scope: true,
-            },
+            BranScope { instrument_tubing: false, respect_scope: true, },
         );
-        assert_eq!(
-            ids(&filtered),
-            vec!["inst-033"],
-            "开启 respect_scope 时，按专业筛选传入的仪表管规则仍按范围跳过"
-        );
+        assert_eq!(ids(&filtered), vec!["inst-033"], "开启 respect_scope 时，按专业筛选传入的仪表管规则仍按范围跳过");
         assert!(filtered.warnings.iter().any(|w| w.contains("inst-025")));
-
         let all_skipped = evaluate_chain_in_scope(
             &chain,
             Some(&["inst-025".to_string()]),
             &cfg,
-            BranScope {
-                instrument_tubing: false,
-                respect_scope: true,
-            },
+            BranScope { instrument_tubing: false, respect_scope: true, },
         );
         assert_eq!(all_skipped.rules_run, 0, "全部点名规则被跳过时不得退回跑全量规则");
         assert!(all_skipped.warnings.iter().any(|w| w.contains("inst-025")));
@@ -4528,22 +3118,8 @@ mod tests {
         let chain_at = |branch_id: u64, run_mm: f64| {
             let mut c = build_chain(vec![
                 member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
-                member(
-                    "1_1~1_2",
-                    1,
-                    "TUBI",
-                    [100.0, 0.0, 0.0],
-                    [100.0 + run_mm, 0.0, 0.0],
-                    Some(114.3),
-                ),
-                member(
-                    "1_2",
-                    2,
-                    "ELBO",
-                    [100.0 + run_mm, 0.0, 0.0],
-                    [100.0 + run_mm, 100.0, 0.0],
-                    Some(114.3),
-                ),
+                member("1_1~1_2", 1, "TUBI", [100.0, 0.0, 0.0], [100.0 + run_mm, 0.0, 0.0], Some(114.3)),
+                member("1_2", 2, "ELBO", [100.0 + run_mm, 0.0, 0.0], [100.0 + run_mm, 100.0, 0.0], Some(114.3)),
             ]);
             c.branch_refno = RefU64(branch_id);
             c
@@ -4552,7 +3128,6 @@ mod tests {
         let ids = vec!["hyd-007".to_string()];
         let mut per_branch = Vec::new();
         for i in 1..=505u64 {
-            // 前 504 根轻微违规（直段 160 mm），最后一根最严重（直段 10 mm）
             let run_mm = if i == 505 { 10.0 } else { 160.0 };
             per_branch.push(evaluate_chain(&chain_at(i, run_mm), Some(&ids), &cfg));
         }
@@ -4562,10 +3137,7 @@ mod tests {
         assert_eq!(hyd.violation_total, 505);
         assert!(hyd.truncated);
         assert_eq!(hyd.violations.len(), MAX_VIOLATIONS_PER_RULE);
-        assert_eq!(
-            hyd.violations[0].branch_refno, worst_branch,
-            "靠后 BRAN 上的最严重违规必须排在截断列表首位，不能被前面的轻微违规挤掉"
-        );
+        assert_eq!(hyd.violations[0].branch_refno, worst_branch, "靠后 BRAN 上的最严重违规必须排在截断列表首位，不能被前面的轻微违规挤掉");
     }
 
     #[test]
@@ -4573,22 +3145,8 @@ mod tests {
         let chain_with_run = |run_mm: f64| {
             build_chain(vec![
                 member("1_1", 0, "ELBO", [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
-                member(
-                    "1_1~1_2",
-                    1,
-                    "TUBI",
-                    [100.0, 0.0, 0.0],
-                    [100.0 + run_mm, 0.0, 0.0],
-                    Some(114.3),
-                ),
-                member(
-                    "1_2",
-                    2,
-                    "ELBO",
-                    [100.0 + run_mm, 0.0, 0.0],
-                    [100.0 + run_mm, 100.0, 0.0],
-                    Some(114.3),
-                ),
+                member("1_1~1_2", 1, "TUBI", [100.0, 0.0, 0.0], [100.0 + run_mm, 0.0, 0.0], Some(114.3)),
+                member("1_2", 2, "ELBO", [100.0 + run_mm, 0.0, 0.0], [100.0 + run_mm, 100.0, 0.0], Some(114.3)),
             ])
         };
         let cfg = BranRuleConfig::default();
@@ -4598,65 +3156,22 @@ mod tests {
         assert_eq!(short.results[0].violation_total, 1);
         assert_eq!(long.results[0].violation_total, 0);
         let short_refno = short.branch_refno.clone();
-
-        let all = aggregate_run_all(
-            vec![short, long],
-            Some(&ids),
-            3,
-            vec!["1/999: 成员表为空".to_string()],
-            7,
-        );
-        assert_eq!(
-            (all.brans_total, all.brans_checked, all.brans_failed, all.rules_run),
-            (3, 2, 1, 1)
-        );
+        let all = aggregate_run_all(vec![short, long], Some(&ids), 3, vec!["1/999: 成员表为空".to_string()], 7);
+        assert_eq!((all.brans_total, all.brans_checked, all.brans_failed, all.rules_run), (3, 2, 1, 1));
         let hyd = &all.results[0];
-        assert_eq!(
-            (hyd.id, hyd.brans_checked, hyd.checked_pairs, hyd.violation_total),
-            ("hyd-007", 2, 2, 1)
-        );
+        assert_eq!((hyd.id, hyd.brans_checked, hyd.checked_pairs, hyd.violation_total), ("hyd-007", 2, 2, 1));
         assert_eq!(hyd.violations[0].branch_refno, short_refno);
         assert!(all.warnings.iter().any(|w| w.contains("1/999")));
     }
 
     #[test]
     fn layout_014_and_029_ignore_field_and_weld_substring_false_positives() {
-        // Non-flow transmitter named FIELD-PT01 on a downward vertical pipe with < 5D run:
         // "LD" is a substring of "FIELD" and must NOT match flow-meter codes MD/LD/SD.
         let field_chain = build_chain(vec![
-            member(
-                "1_e1",
-                0,
-                "ELBO",
-                [0.0, 0.0, 1200.0],
-                [0.0, 0.0, 1000.0],
-                Some(100.0),
-            ),
-            member(
-                "1_e1~1_f",
-                1,
-                "TUBI",
-                [0.0, 0.0, 1000.0],
-                [0.0, 0.0, 800.0],
-                Some(100.0),
-            ),
-            named_member(
-                "1_f",
-                2,
-                "INST",
-                "/RC-C-INST-FIELD-PT01",
-                [0.0, 0.0, 800.0],
-                [0.0, 0.0, 790.0],
-                Some(100.0),
-            ),
-            member(
-                "1_f~1_e2",
-                3,
-                "TUBI",
-                [0.0, 0.0, 790.0],
-                [0.0, 0.0, 690.0],
-                Some(100.0),
-            ),
+            member("1_e1", 0, "ELBO", [0.0, 0.0, 1200.0], [0.0, 0.0, 1000.0], Some(100.0)),
+            member("1_e1~1_f", 1, "TUBI", [0.0, 0.0, 1000.0], [0.0, 0.0, 800.0], Some(100.0)),
+            named_member("1_f", 2, "INST", "/RC-C-INST-FIELD-PT01", [0.0, 0.0, 800.0], [0.0, 0.0, 790.0], Some(100.0)),
+            member("1_f~1_e2", 3, "TUBI", [0.0, 0.0, 790.0], [0.0, 0.0, 690.0], Some(100.0)),
         ]);
         let field_res = evaluate_chain(
             &field_chain,
@@ -4664,49 +3179,14 @@ mod tests {
             &BranRuleConfig::default(),
         );
         for r in &field_res.results {
-            assert_eq!(
-                r.checked_pairs, 0,
-                "FIELD-PT01 must not trigger flow-meter rule {}: {:?}",
-                r.id, r.violations
-            );
+            assert_eq!(r.checked_pairs, 0, "FIELD-PT01 must not trigger flow-meter rule {}: {:?}", r.id, r.violations);
         }
-
-        // Valid delimited flow-meter codes MD / LD / SD MUST still match
         for code in ["/RC-C-INST-MD-UP-FAIL", "1RCP001MD", "/RC-C-INST-LD-DN-FAIL", "/RC-C-INST-SD-BWD-FAIL"] {
             let meter_chain = build_chain(vec![
-                member(
-                    "1_e1",
-                    0,
-                    "ELBO",
-                    [0.0, 0.0, 1200.0],
-                    [0.0, 0.0, 1000.0],
-                    Some(100.0),
-                ),
-                member(
-                    "1_e1~1_m",
-                    1,
-                    "TUBI",
-                    [0.0, 0.0, 1000.0],
-                    [0.0, 0.0, 800.0],
-                    Some(100.0),
-                ),
-                named_member(
-                    "1_m",
-                    2,
-                    "INST",
-                    code,
-                    [0.0, 0.0, 800.0],
-                    [0.0, 0.0, 790.0],
-                    Some(100.0),
-                ),
-                member(
-                    "1_m~1_e2",
-                    3,
-                    "TUBI",
-                    [0.0, 0.0, 790.0],
-                    [0.0, 0.0, 690.0],
-                    Some(100.0),
-                ),
+                member("1_e1", 0, "ELBO", [0.0, 0.0, 1200.0], [0.0, 0.0, 1000.0], Some(100.0)),
+                member("1_e1~1_m", 1, "TUBI", [0.0, 0.0, 1000.0], [0.0, 0.0, 800.0], Some(100.0)),
+                named_member("1_m", 2, "INST", code, [0.0, 0.0, 800.0], [0.0, 0.0, 790.0], Some(100.0)),
+                member("1_m~1_e2", 3, "TUBI", [0.0, 0.0, 790.0], [0.0, 0.0, 690.0], Some(100.0)),
             ]);
             let res = evaluate_chain(
                 &meter_chain,
@@ -4721,92 +3201,25 @@ mod tests {
     #[test]
     fn flow_back_dabacon_token_reverses_layout_014_and_029() {
         let mut chain_014 = build_chain(vec![
-            member(
-                "1_e1",
-                0,
-                "ELBO",
-                [0.0, 0.0, 0.0],
-                [150.0, 0.0, 0.0],
-                Some(100.0),
-            ),
-            member(
-                "1_e1~1_m",
-                1,
-                "TUBI",
-                [150.0, 0.0, 0.0],
-                [856.0, 0.0, 0.0],
-                Some(100.0),
-            ),
-            named_member(
-                "1_m",
-                2,
-                "INST",
-                "/RC-C-INST-SD-BWD-FAIL",
-                [856.0, 0.0, 0.0],
-                [860.0, 0.0, 0.0],
-                Some(100.0),
-            ),
-            member(
-                "1_m~1_e2",
-                3,
-                "TUBI",
-                [860.0, 0.0, 0.0],
-                [1266.0, 0.0, 0.0],
-                Some(100.0),
-            ),
-            member(
-                "1_e2",
-                4,
-                "ELBO",
-                [1266.0, 0.0, 0.0],
-                [1266.0, 150.0, 0.0],
-                Some(100.0),
-            ),
+            member("1_e1", 0, "ELBO", [0.0, 0.0, 0.0], [150.0, 0.0, 0.0], Some(100.0)),
+            member("1_e1~1_m", 1, "TUBI", [150.0, 0.0, 0.0], [856.0, 0.0, 0.0], Some(100.0)),
+            named_member("1_m", 2, "INST", "/RC-C-INST-SD-BWD-FAIL", [856.0, 0.0, 0.0], [860.0, 0.0, 0.0], Some(100.0)),
+            member("1_m~1_e2", 3, "TUBI", [860.0, 0.0, 0.0], [1266.0, 0.0, 0.0], Some(100.0)),
+            member("1_e2", 4, "ELBO", [1266.0, 0.0, 0.0], [1266.0, 150.0, 0.0], Some(100.0)),
         ]);
         chain_014.flow_direction = Some("BACK".to_string());
-        let res_014 = evaluate_chain(
-            &chain_014,
-            Some(&["layout-014".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let res_014 = evaluate_chain(&chain_014, Some(&["layout-014".to_string()]), &BranRuleConfig::default());
         assert_eq!(
             res_014.results[0].violation_total, 1,
             "FLOW BACK makes tail-side 406 mm straight run the 5D upstream run and must fail"
         );
-
         let mut chain_029 = build_chain(vec![
-            member(
-                "2_h~2_m",
-                0,
-                "TUBI",
-                [0.0, 0.0, 800.0],
-                [0.0, 0.0, 1795.0],
-                Some(100.0),
-            ),
-            named_member(
-                "2_m",
-                1,
-                "INST",
-                "/RC-C-INST-029-SD-BWD-TRAP",
-                [0.0, 0.0, 1795.0],
-                [0.0, 0.0, 1805.0],
-                Some(100.0),
-            ),
-            member(
-                "2_m~2_t",
-                2,
-                "TUBI",
-                [0.0, 0.0, 1805.0],
-                [0.0, 0.0, 2800.0],
-                Some(100.0),
-            ),
+            member("2_h~2_m", 0, "TUBI", [0.0, 0.0, 800.0], [0.0, 0.0, 1795.0], Some(100.0)),
+            named_member("2_m", 1, "INST", "/RC-C-INST-029-SD-BWD-TRAP", [0.0, 0.0, 1795.0], [0.0, 0.0, 1805.0], Some(100.0)),
+            member("2_m~2_t", 2, "TUBI", [0.0, 0.0, 1805.0], [0.0, 0.0, 2800.0], Some(100.0)),
         ]);
         chain_029.flow_direction = Some("BACK".to_string());
-        let res_029 = evaluate_chain(
-            &chain_029,
-            Some(&["layout-029".to_string()]),
-            &BranRuleConfig::default(),
-        );
+        let res_029 = evaluate_chain(&chain_029, Some(&["layout-029".to_string()]), &BranRuleConfig::default());
         assert_eq!(
             res_029.results[0].violation_total, 1,
             "upward +Z pipe with FLOW BACK has downward net flow and must fail layout-029"
@@ -4816,125 +3229,33 @@ mod tests {
     #[test]
     fn passthrough_atta_preceding_unsplit_host_tubi_projects_true_along_mm() {
         // Matches mbd::branch_query member order for !SPKBRK ATTA inside an unsplit TUBI:
-        // [Head~ELBO, ELBO, ATTA, ELBO~Tail].
         let pass_chain = build_chain(vec![
-            member(
-                "1_b~1_e1",
-                0,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [0.0, 347.6, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "1_e1",
-                1,
-                "ELBO",
-                [0.0, 347.6, 0.0],
-                [152.4, 500.0, 0.0],
-                Some(114.3),
-            ),
-            atta(
-                "1_a1",
-                2,
-                [500.0, 500.0, 0.0],
-                Some("/RC-LAYOUT-SPEC/NPHS-ATTA-PAD-03"),
-                Some(100.0),
-                Some(10.0),
-                true,
-            ),
-            member(
-                "1_e1~Tail",
-                3,
-                "TUBI",
-                [152.4, 500.0, 0.0],
-                [1500.0, 500.0, 0.0],
-                Some(114.3),
-            ),
+            member("1_b~1_e1", 0, "TUBI", [0.0, 0.0, 0.0], [0.0, 347.6, 0.0], Some(114.3)),
+            member("1_e1", 1, "ELBO", [0.0, 347.6, 0.0], [152.4, 500.0, 0.0], Some(114.3)),
+            atta("1_a1", 2, [500.0, 500.0, 0.0], Some("/RC-LAYOUT-SPEC/NPHS-ATTA-PAD-03"), Some(100.0), Some(10.0), true),
+            member("1_e1~Tail", 3, "TUBI", [152.4, 500.0, 0.0], [1500.0, 500.0, 0.0], Some(114.3)),
         ]);
-        let r_pass = &evaluate_chain(
-            &pass_chain,
-            Some(&["layout-018".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r_pass = &evaluate_chain(&pass_chain, Some(&["layout-018".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(
             r_pass.violation_total, 0,
             "347.6 mm downstream - 60 mm pad = 287.6 mm must pass layout-018: {:?}",
             r_pass.violations
         );
-
         let fail_chain = build_chain(vec![
-            member(
-                "2_b~2_e1",
-                0,
-                "TUBI",
-                [0.0, 0.0, 0.0],
-                [0.0, 347.6, 0.0],
-                Some(114.3),
-            ),
-            member(
-                "2_e1",
-                1,
-                "ELBO",
-                [0.0, 347.6, 0.0],
-                [152.4, 500.0, 0.0],
-                Some(114.3),
-            ),
-            atta(
-                "2_a1",
-                2,
-                [217.0, 500.0, 0.0],
-                Some("/RC-LAYOUT-SPEC/NPHS-ATTA-PAD-03"),
-                Some(100.0),
-                Some(10.0),
-                true,
-            ),
-            member(
-                "2_e1~Tail",
-                3,
-                "TUBI",
-                [152.4, 500.0, 0.0],
-                [1500.0, 500.0, 0.0],
-                Some(114.3),
-            ),
+            member("2_b~2_e1", 0, "TUBI", [0.0, 0.0, 0.0], [0.0, 347.6, 0.0], Some(114.3)),
+            member("2_e1", 1, "ELBO", [0.0, 347.6, 0.0], [152.4, 500.0, 0.0], Some(114.3)),
+            atta("2_a1", 2, [217.0, 500.0, 0.0], Some("/RC-LAYOUT-SPEC/NPHS-ATTA-PAD-03"), Some(100.0), Some(10.0), true),
+            member("2_e1~Tail", 3, "TUBI", [152.4, 500.0, 0.0], [1500.0, 500.0, 0.0], Some(114.3)),
         ]);
-        let r_fail = &evaluate_chain(
-            &fail_chain,
-            Some(&["layout-018".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r_fail = &evaluate_chain(&fail_chain, Some(&["layout-018".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r_fail.violation_total, 1, "64.6 mm - 60 mm = 4.6 mm must fail");
         assert!((r_fail.violations[0].measured_mm - 4.6).abs() < 0.2);
-
-        // 1 WELD + ATTA in [WELD, ATTA, WELD~Tail] order
         let one_weld = build_chain(vec![
             weld("3_w1", 0, [500.0, 0.0, 0.0], None, Some("W-1")),
-            atta(
-                "3_a1",
-                1,
-                [565.0, 0.0, 0.0],
-                Some("/RC-LAYOUT-SPEC/NPHS-ATTA-PAD-03"),
-                Some(100.0),
-                Some(10.0),
-                true,
-            ),
-            member(
-                "3_w1~Tail",
-                2,
-                "TUBI",
-                [500.0, 0.0, 0.0],
-                [2000.0, 0.0, 0.0],
-                Some(114.3),
-            ),
+            atta("3_a1", 1, [565.0, 0.0, 0.0], Some("/RC-LAYOUT-SPEC/NPHS-ATTA-PAD-03"), Some(100.0), Some(10.0), true),
+            member("3_w1~Tail", 2, "TUBI", [500.0, 0.0, 0.0], [2000.0, 0.0, 0.0], Some(114.3)),
         ]);
-        let r_1w = &evaluate_chain(
-            &one_weld,
-            Some(&["layout-018".to_string()]),
-            &BranRuleConfig::default(),
-        )
-        .results[0];
+        let r_1w = &evaluate_chain(&one_weld, Some(&["layout-018".to_string()]), &BranRuleConfig::default()).results[0];
         assert_eq!(r_1w.violation_total, 1, "65 mm - 60 mm = 5 mm from 1st WELD must fail");
         assert!((r_1w.violations[0].measured_mm - 5.0).abs() < 0.2);
     }

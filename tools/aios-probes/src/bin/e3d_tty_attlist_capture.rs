@@ -61,11 +61,7 @@ fn capture_batch(
     out_dir: &Path,
 ) -> anyhow::Result<()> {
     let refnos = read_refnos(refno_file)?;
-    anyhow::ensure!(
-        !refnos.is_empty(),
-        "{} contains no refnos",
-        refno_file.display()
-    );
+    anyhow::ensure!(!refnos.is_empty(), "{} contains no refnos", refno_file.display());
     let raw = driver.run_source(repo, "tty-attlist-batch-capture", &batch_source(&refnos))?;
     anyhow::ensure!(
         !raw.contains("NOUN-NOT-FOUND"),
@@ -154,7 +150,6 @@ mod tests {
         assert!(source.contains("=23735/3\n"));
         assert!(source.contains("BATCH-SAMPLE-1-BEGIN\n"));
         assert!(source.contains("=24383/73930\n"));
-
         let raw = "MCP-BEGIN\nBATCH-SAMPLE-0-BEGIN\nfirst\nBATCH-SAMPLE-0-END\n\
                    BATCH-SAMPLE-1-BEGIN\nsecond\nBATCH-SAMPLE-1-END\nMCP-END\n";
         assert_eq!(

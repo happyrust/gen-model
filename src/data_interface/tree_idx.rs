@@ -1,14 +1,9 @@
 //! 层级索引表 `tree_idx`：主键是「从顶到自己」的整型路径，查一个节点的整棵子树走主键区间。
-//!
 //! 方案在 `docs/plans/2026-12-01-tree-idx-subtree-index-plan.md`。`pe` 与 `pe_owner` 不动，这张表只多存一份
 //! 「每个元素在层级里的位置」：
-//!
-//! ```text
 //! tree_idx:[dbnum, 顶层成员, …, 父, 自己]   → { target: pe:⟨ref0_ref1⟩, noun }
 //! tree_idx:[7997, SITE, ZONE, EQUI]       一个设备
 //! tree_idx:[7997]                         这个库的 WORL
-//! ```
-//!
 //! - 路径是 `[dbnum]` 加上从顶到自己的属主链，每一级是 refno 的打包值 `ref0 * 2^32 + ref1`（`fn::refno_u64` 算的那个数，
 //!   模型行 `anc` 里也是它）。「顶」是属主链上最后一个库里有行的元素。顶是 WORL 时它不占一段：dbnum 已经代表它，
 //!   它自己的键就是 `[dbnum]`（方案 Q1）。
@@ -20,52 +15,16 @@
 //!   槽位随兄弟的增删整体移位，refno 不变。代价是区间扫出来的顺序不是成员序，要成员序照旧查 `pe_owner`。
 //! - 库里的键序是「子孙在前，自己在后」：`[P, NONE]..=[P]` 是子孙加自己，`[P, NONE]..=[P, ..]` 只有子孙。
 //!   下界写成 `[P]` 的区间只命中 `[P]` 自己（2026-12-01 在 rocksdb 上实测）。区间只许由 [`subtree_range`] /
-//!   [`library_range`] 拼。
-//!
-//! # 读都分页
-//!
 //! 一句话读回来的结果不能太大：连接上一帧的上限是 16 MiB，超了连接直接断开。2026-12-02 实测：一句读回 7997 的
 //! 17 万行索引行，报 `receiving from an empty and closed channel`；13.8 万行的 1112 过得去。所以这里读 `pe` 行、
-//! 读索引行都一页一页读，下一页从上一页最后一个主键接着读，不用 `LIMIT … START …`：这个库上 START 跳过的行照样
-//! 要取一遍，17 万行分 9 页要 8.6 秒，按主键接着读是 1.6 秒，和一句读完一样快（实测）。
-//!
-//! # 索引什么时候能用
-//!
-//! 第一步不让索引行跟着元素事务写。一个库的水位行每被写一次（[`note_watermark_written`]），后台对账任务就看它一眼：
 //! 索引没对到当前的数据水位 `applied_sesno`，就按这个库的 `pe` 行重算一遍、只落差异（[`reconcile_dbnum_on`]），
 //! 再把「对到哪个水位」记进 `tree_idx_state:{dbnum}`。一个库对齐了（`aligned_on`）=
 //! 状态行在、它的 `sesno` 等于库上的 `applied_sesno`、这个库此刻没有任务在写。读的人先问 [`ready_on`]：
-//!
-//! - **全部设计库**都对齐了，才用索引（下一节说为什么不能只看要读的那一个库）；
 //! - 否则照旧沿 `pe_owner` 走。结果不会错，只是慢。
-//!
-//! 状态行在四处作废：写数据面的任务开工时（`write_state::render_mark_writing`，第一笔写库之前）、整库清除时
 //! （`fast_delete::wipe_dbnum_rows_on`，连索引行一起删）、对账要动索引行时（算出差异之后、第一笔写之前；没有差异就不作废）、
-//! 服务停着时用维护工具重放一个已提交的窗口时（`window_repair::repair_committed_window`：它改 `pe` 行而不动水位）。
-//! 对账做完要再读一遍水位与写入标记，与开工时一样才写状态行：期间有任务写过这个库，这一遍就不算数，等那个任务收尾时再对。
-//!
-//! 状态行还记着键是按哪一版规则算的（[`LAYOUT`]）。版本不是现在这一版的状态行当它不在：索引行是旧规则写的，
-//! 后台对账会按现在的规则重对一遍。
-//!
-//! 读的人守同一条纪律（[`subtree_on`]）：读之前、读之后各拍一张全部设计库的状态（`Footing`），两张一样才算数。
-//! 大子树是分几句读回来的，中间有任务开工清了索引行、或者对账重写过，读到的就是半截，这样的一遍交回老路。
-//!
 //! 只给设计库（`DESI`）建：目录库的元素会被别的库的依赖闭包带进来、版本前移，不经过它自己的水位，口径要另定。
-//!
-//! # 为什么要全部设计库一起看
-//!
 //! 属主可以跨库：库 B 的元素挂在库 A 的节点底下（`mdb_memory_store` 的骨架就按这个形态设计：`/ALL` 的 SITE 在设计库、
-//! WORL 在另一个库）。
-//! 键的第一段是元素自己的库号，B 的这些元素落不到 A 那个节点的前缀底下，所以 B 整库不建索引（`IndexRows::foreign_owners`）。
 //! 可只停 B 不够：A 自己的索引是好的，按前缀取 A 那个节点的子树却会漏掉 B 的元素，沿 `pe_owner` 走不会漏。
-//! 用索引取出来的子树是拿去删模型的，少一个节点就留下一批旧行。
-//!
-//! 所以读的人不只看要读的那个库：只要有一个设计库没对齐（在写、还没对到水位、或者像 B 这样建不了），
-//! 全部设计库的索引都不用。全部对齐说明没有一个设计库的元素挂在别的库底下，每棵子树都在自己库的前缀里。
-//! 代价：一个设计库的数据窗口到它对完账之间，别的设计库也走老路；有跨库属主的工程索引一直用不上，
-//! 要用上得让键跟着属主链跨库，那是以后的事。
-//!
-//! 这条只管设计库之间。不是设计库的库不扫，它的元素要是挂在设计库的节点底下，这里发现不了。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -85,7 +44,6 @@ pub(crate) const TABLE: &str = "tree_idx";
 /// 每库一行：索引对到了哪个数据水位。
 pub(crate) const STATE_TABLE: &str = "tree_idx_state";
 /// 键的规则是第几版，记在状态行里。规则一变（哪些元素占一段、段里放什么）就加一：旧版本的状态行不算数，
-/// 后台对账把索引行按新规则重对一遍。1 = WORL 占一段（没有发布过，状态行里没有这一格）；2 = 顶上的 WORL 不占一段。
 /// `common.surql` 的 `fn::tree_idx_ready` 里写着同一个数，单测 `the_database_functions_agree_with_the_backend` 钉着两边一致。
 pub(crate) const LAYOUT: u32 = 2;
 /// 顶上的元素是这个类型时不占一段。
@@ -105,9 +63,7 @@ const DELETE_KEYS: usize = 500;
 const SETTLE: Duration = Duration::from_millis(500);
 
 /// refno 的打包值，路径里的一级。
-fn packed(refno: RefU64) -> i64 {
-    refno.0 as i64
-}
+fn packed(refno: RefU64) -> i64 { refno.0 as i64 }
 
 fn key_literal(path: &[i64]) -> String {
     path.iter()
@@ -117,9 +73,7 @@ fn key_literal(path: &[i64]) -> String {
 }
 
 /// 一行索引的记录号。
-pub(crate) fn record(path: &[i64]) -> String {
-    format!("{TABLE}:[{}]", key_literal(path))
-}
+pub(crate) fn record(path: &[i64]) -> String { format!("{TABLE}:[{}]", key_literal(path)) }
 
 /// `path` 这个节点连同它的全部子孙（库里的键序是子孙在前、自己在后，见模块文档）。
 pub(crate) fn subtree_range(path: &[i64]) -> String {
@@ -128,67 +82,41 @@ pub(crate) fn subtree_range(path: &[i64]) -> String {
 }
 
 /// 一个库的全部索引行。`[dbnum]` 这个键上没有行，它只当区间的上界。
-pub(crate) fn library_range(dbnum: u32) -> String {
-    subtree_range(&[i64::from(dbnum)])
-}
+pub(crate) fn library_range(dbnum: u32) -> String { subtree_range(&[i64::from(dbnum)]) }
 
 /// `path` 这棵子树里排在 `after` 这个键后面的那一截（不含 `after` 自己）。分页读时接着上一页用。
 fn rest_of_subtree(path: &[i64], after: &[i64]) -> String {
-    format!(
-        "{TABLE}:[{}]>..=[{}]",
-        key_literal(after),
-        key_literal(path)
-    )
+    format!("{TABLE}:[{}]>..=[{}]", key_literal(after), key_literal(path))
 }
 
 /// 一页读满了就还有下一页。
-fn is_full(rows: usize, page: usize) -> bool {
-    rows >= page.max(1)
-}
+fn is_full(rows: usize, page: usize) -> bool { rows >= page.max(1) }
 
 /// 库里一个元素与层级有关的几格。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Element {
-    pub refno: RefU64,
-    pub owner: Option<RefU64>,
-    pub noun: String,
-    pub deleted: bool,
-}
+pub(crate) struct Element { pub refno: RefU64, pub owner: Option<RefU64>, pub noun: String, pub deleted: bool, }
 
 /// 一个库应有的索引行：键（路径）→ noun。目标元素就是键的最后一段。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct IndexRows {
     pub rows: HashMap<Vec<i64>, IndexRow>,
     /// 属主在别的库里的元素，记它们的属主。有它们的库不建索引：别的库的节点底下挂着这个库的元素，
-    /// 按键的前缀取那个节点的子树会漏掉它们。这个库没有状态行，读的人就连别的设计库的索引也不用
-    /// （模块文档「为什么要全部设计库一起看」）。
     pub foreign_owners: Vec<RefU64>,
     /// 没删的顶层 WORL 不止一个时，除 refno 最小的那个以外的几个。它们的键都是 `[dbnum]`，只有最小的那个有行。
     /// 有它们的库不建索引。
     pub extra_worlds: Vec<RefU64>,
     /// 属主指着这个库里一行并不存在的元素（空哨兵 `pe:0_0` 不算），这样的元素有几个，墓碑行也算。它们照样有索引行
     /// （从自己起算），但有它们的库不随数据窗口维护索引（[`begin_window_on`]）：那个属主哪天入了库，它们的键要跟着变，
-    /// 而它们自己不在窗口的变更名单里。
     pub dangling: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct IndexRow {
-    pub target: RefU64,
-    pub noun: String,
-}
+pub(crate) struct IndexRow { pub target: RefU64, pub noun: String, }
 
 /// 从一个库的全部元素算出它应有的索引行。
-///
 /// - 路径 = `[dbnum]` + 从顶到自己的打包值。往上走属主链，走到库里没有的属主、走到没有属主的元素就到顶；
 ///   库里没有的属主不占一段。顶是 WORL 时它也不占一段，它自己的键是 `[dbnum]`，它的成员是 `[dbnum, 成员]`。
-///   库里没有 WORL 行时成员的键不变。不在 WORL 底下的顶（库的元数据元素、属主那一行不在库里的）自己占一段，
 ///   键是 `[dbnum, 自己]`。
-/// - 已删的元素（墓碑行）不建行；它还在别人的属主链上时照样占一段（顶上的 WORL 删没删都不占）。
-/// - 属主在别的库里（库号由属主的 refno 解出）的元素照旧从顶起算，属主记进 `foreign_owners`。
-/// - 没删的顶层 WORL 不止一个时只有 refno 最小的那个有行，其余记进 `extra_worlds`。
-/// - 属主那一行不在库里的（同一个库的 refno，或者解不出库号）数进 `dangling`。
-/// - 属主成环时在环上断开。元素按 refno 排过序再算，结果与传入的顺序无关。
 pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
     let mut ordered = elements.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|element| element.refno.0);
@@ -221,7 +149,6 @@ pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
             continue;
         }
         // 往上走到一个已经算过路径的祖先，或者走到顶；路上还没算过的节点记在 `pending` 里，回头一起落。
-        // 走到了顶时，`pending` 里最后一个就是顶上的元素。
         let mut pending = Vec::new();
         let mut current = element.refno;
         let mut reached_top = true;
@@ -265,18 +192,10 @@ pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
         }
         rows.insert(
             path,
-            IndexRow {
-                target: element.refno,
-                noun: element.noun.clone(),
-            },
+            IndexRow { target: element.refno, noun: element.noun.clone(), },
         );
     }
-    IndexRows {
-        rows,
-        foreign_owners,
-        extra_worlds,
-        dangling,
-    }
+    IndexRows { rows, foreign_owners, extra_worlds, dangling, }
 }
 
 #[derive(Deserialize)]
@@ -304,23 +223,15 @@ fn latest_refno(thing: Thing) -> Option<RefU64> {
 }
 
 /// 一个 `word0` 的全部 `pe` 行：字符串主键 `{word0}_{ref1}` 的一段。和整库清除圈行用的是同一个写法。
-fn pe_segment(word0: u32) -> String {
-    super::fast_delete::range_of("pe", &word0.to_string())
-}
+fn pe_segment(word0: u32) -> String { super::fast_delete::range_of("pe", &word0.to_string()) }
 
 /// 这个库的 `pe` 行在主键上占的几段，回各段的 `word0`（按 extent 序号升序）。每个 extent 一个 `word0`，一段就是
-/// [`pe_segment`]。
-///
-/// 库里没有「一个库有哪些 `word0`」的登记（Ref0 统计随 ADR-071 D6 退役了），按 `GROUP BY` 现算要把整库的行过一遍
 /// （7997 实测 2.9 秒）。这里反过来问：按 extent 序号从小到大一批一批数各段的行数（只数键，17 万行的一段 57 毫秒），
 /// 数到的行数加起来等于按 `dbnum` 列数出来的行数就停。见过的库 extent 序号都从 1 起连着排，第一批就够。
-///
 /// 全部 extent 数完还对不上，回 `None`：有行的 `dbnum` 列和它的 id 对不上，按段读会漏行或者读到别人的行，这个库不建索引。
 async fn pe_segments_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<Vec<u32>>> {
     let total = db
-        .query(format!(
-            "SELECT count() AS count FROM pe WHERE dbnum = {dbnum} GROUP ALL;"
-        ))
+        .query(format!("SELECT count() AS count FROM pe WHERE dbnum = {dbnum} GROUP ALL;"))
         .await
         .with_context(|| format!("数 dbnum={dbnum} 的 pe 行没送达"))?
         .check()
@@ -341,10 +252,7 @@ async fn pe_segments_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<
         let sql = word0s
             .iter()
             .map(|word0| {
-                format!(
-                    "SELECT count() AS count FROM {} GROUP ALL;",
-                    pe_segment(*word0)
-                )
+                format!("SELECT count() AS count FROM {} GROUP ALL;", pe_segment(*word0))
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -377,11 +285,7 @@ async fn elements_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<Vec
     elements_paged_on(db, dbnum, READ_ROWS).await
 }
 
-async fn elements_paged_on(
-    db: &Surreal<Any>,
-    dbnum: u32,
-    page: usize,
-) -> anyhow::Result<Option<Vec<Element>>> {
+async fn elements_paged_on(db: &Surreal<Any>, dbnum: u32, page: usize) -> anyhow::Result<Option<Vec<Element>>> {
     let Some(segments) = pe_segments_on(db, dbnum).await? else {
         return Ok(None);
     };
@@ -394,9 +298,7 @@ async fn elements_paged_on(
                 Some(last) => format!("pe:{last}>..{word0}_{}", super::fast_delete::RANGE_END),
             };
             let rows: Vec<PeRow> = db
-                .query(format!(
-                    "SELECT id, owner, noun, deleted, dbnum FROM {from} LIMIT {page};"
-                ))
+                .query(format!("SELECT id, owner, noun, deleted, dbnum FROM {from} LIMIT {page};"))
                 .await
                 .with_context(|| format!("读 dbnum={dbnum} 的 pe 行没送达"))?
                 .check()
@@ -432,11 +334,7 @@ async fn existing_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<HashMap<Ve
     existing_paged_on(db, dbnum, READ_ROWS).await
 }
 
-async fn existing_paged_on(
-    db: &Surreal<Any>,
-    dbnum: u32,
-    page: usize,
-) -> anyhow::Result<HashMap<Vec<i64>, String>> {
+async fn existing_paged_on(db: &Surreal<Any>, dbnum: u32, page: usize) -> anyhow::Result<HashMap<Vec<i64>, String>> {
     let top = [i64::from(dbnum)];
     let mut existing = HashMap::new();
     let mut after: Option<Vec<i64>> = None;
@@ -446,9 +344,7 @@ async fn existing_paged_on(
             Some(last) => rest_of_subtree(&top, last),
         };
         let rows: Vec<(Vec<i64>, String)> = db
-            .query(format!(
-                "SELECT VALUE [record::id(id), noun ?? ''] FROM {from} LIMIT {page};"
-            ))
+            .query(format!("SELECT VALUE [record::id(id), noun ?? ''] FROM {from} LIMIT {page};"))
             .await
             .with_context(|| format!("读 dbnum={dbnum} 的索引行没送达"))?
             .check()
@@ -485,16 +381,11 @@ async fn run(db: &Surreal<Any>, sql: String, what: &str) -> anyhow::Result<()> {
 
 /// 整库清除时发的两句：状态行先作废，再删这个库的全部索引行。
 pub(crate) fn render_wipe(dbnum: u32) -> Vec<String> {
-    vec![
-        render_retire_state(dbnum),
-        format!("DELETE {} RETURN NONE;", library_range(dbnum)),
-    ]
+    vec![render_retire_state(dbnum), format!("DELETE {} RETURN NONE;", library_range(dbnum)),]
 }
 
 /// 作废状态行：从这一句提交起，读的人不再用这个库的索引，直到下一次对账写回来。
-pub(crate) fn render_retire_state(dbnum: u32) -> String {
-    format!("DELETE {STATE_TABLE}:{dbnum};")
-}
+pub(crate) fn render_retire_state(dbnum: u32) -> String { format!("DELETE {STATE_TABLE}:{dbnum};") }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IndexState {
@@ -506,9 +397,7 @@ pub struct IndexState {
 /// 状态行；没有就是这个库的索引现在不能用。键的规则不是现在这一版的状态行当它不在（[`LAYOUT`]）。
 pub(crate) async fn state_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<IndexState>> {
     let rows: Vec<IndexState> = db
-        .query(format!(
-            "SELECT sesno, rows FROM {STATE_TABLE}:{dbnum} WHERE layout = {LAYOUT};"
-        ))
+        .query(format!("SELECT sesno, rows FROM {STATE_TABLE}:{dbnum} WHERE layout = {LAYOUT};"))
         .await
         .with_context(|| format!("读 dbnum={dbnum} 的索引状态没送达"))?
         .check()
@@ -562,7 +451,6 @@ impl Standing {
 }
 
 /// 这个库自己的索引对齐了没有：状态行在、对到的水位等于库上的数据水位、此刻没有任务在写这个库。
-/// 后台对账拿它决定要不要重对。读的人不能只凭它用索引，要问 [`ready_on`]。
 async fn aligned_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<bool> {
     let Some(state) = state_on(db, dbnum).await? else {
         return Ok(false);
@@ -574,9 +462,6 @@ async fn aligned_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<bool> {
 }
 
 /// 全部设计库的索引此刻的样子，读索引的人前后各拍一张（模块文档「索引什么时候能用」）。
-///
-/// 拍得出来 = 每个数据已入库的设计库都对齐了。两张相等 = 中间没有任务在任何一个设计库上开过工，
-/// 也没有哪个库的索引被重新对过：任务开工会改写入标记的开工时刻，对账写回状态行会改 `built_at`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Footing {
     /// 每个设计库一格，按 dbnum 升序：库号、写入情况、状态行写回的时刻。
@@ -626,14 +511,8 @@ impl Footing {
             watermark = super::dbnum_state::WATERMARK_TABLE,
             write_state = super::write_state::WRITE_STATE_TABLE,
         );
-        let mut resp = db
-            .query(sql)
-            .await
-            .context("读全部索引基准态没送达")?
-            .check()
-            .context("读全部索引基准态失败")?;
-        let watermarks: Vec<FootingWatermarkRow> =
-            resp.take(0).context("解索引基准水位失败")?;
+        let mut resp = db.query(sql).await.context("读全部索引基准态没送达")?.check().context("读全部索引基准态失败")?;
+        let watermarks: Vec<FootingWatermarkRow> = resp.take(0).context("解索引基准水位失败")?;
         let markers: HashMap<u32, FootingWriteRow> = resp
             .take::<Vec<FootingWriteRow>>(1)
             .context("解索引基准写入标记失败")?
@@ -683,13 +562,10 @@ impl Footing {
         Ok(Some(Self { libraries }))
     }
 
-    fn covers(&self, dbnum: u32) -> bool {
-        self.libraries.iter().any(|(known, ..)| *known == dbnum)
-    }
+    fn covers(&self, dbnum: u32) -> bool { self.libraries.iter().any(|(known, ..)| *known == dbnum) }
 }
 
 /// 这个库的索引现在能不能用（模块文档「索引什么时候能用」「为什么要全部设计库一起看」）：
-/// 全部设计库都对齐了，而且这个库是其中之一。
 pub(crate) async fn ready_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<bool> {
     Ok(Footing::read_on(db)
         .await?
@@ -741,14 +617,7 @@ fn reconcile_lock(dbnum: u32) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 /// 按这个库现在的 `pe` 行把索引对齐，只落差异；对完写状态行。幂等，可以随时重来。
-///
-/// 次序：读写入情况 → 读 `pe` 行、读现有索引行，算出差异 → 有差异才作废状态行，然后删过期的、写缺的和 noun 变了的 →
-/// 再读一遍写入情况，与开工时一样才写状态行。没有差异时状态行一直在，读的人不受影响。中途出错或者期间这个库被写过，
-/// 状态行就不写，读的人照旧沿边走。
-pub async fn reconcile_dbnum_on(
-    db: &Surreal<Any>,
-    dbnum: u32,
-) -> anyhow::Result<Reconciled> {
+pub async fn reconcile_dbnum_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Reconciled> {
     let lock = reconcile_lock(dbnum);
     let _serial = lock.lock_owned().await;
     let started = Instant::now();
@@ -818,8 +687,7 @@ pub async fn reconcile_dbnum_on(
         let keys = chunk
             .iter()
             .map(|path| record(path))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>().join(", ");
         run(db, format!("DELETE {keys} RETURN NONE;"), "删过期的索引行").await?;
     }
     // 按键排序再写：同一棵子树的行挨着落，库的写入更顺。
@@ -828,8 +696,7 @@ pub async fn reconcile_dbnum_on(
         let rows = chunk
             .iter()
             .map(|(path, row)| render_row(path, row))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>().join(", ");
         run(
             db,
             format!(
@@ -878,9 +745,6 @@ const SEAT_QUERY_NODES: usize = 256;
 /// 属主链最多往上走几层。真实的层级十层上下；走到这里还没到顶当链坏了。
 const CHAIN_MAX_DEPTH: usize = 64;
 /// 数据窗口开工时正好有对账在跑，最多等它这么久。等不到，这一窗就不随手维护。
-///
-/// 单测里每条测试各有一个库，却共用进程里这一把锁（[`RECONCILE_SERIAL`]）。整套单测一起跑时排队等锁会超过两秒，
-/// 等不到就成了「这一窗没有随手维护」，测试时过时不过。所以单测里放长。
 const SERIAL_WAIT: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 2 });
 
 /// 数据窗口要不要随手维护索引（[`begin_window_on`]）。缺省开；环境变量 `AIOS_TREE_IDX_UPKEEP=0` 关掉，每个数据窗口之后
@@ -891,7 +755,6 @@ fn window_upkeep() -> bool {
 }
 
 /// 开关的取值规则：只有明写 `0` / `false` / `off` / `no` 才关，没设、空白、认不出的值都按开
-/// （与取子树那一个开关 `AIOS_TREE_IDX_READ` 相同）。
 fn switch_is_on(raw: Option<&str>) -> bool {
     !matches!(
         raw.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
@@ -900,13 +763,10 @@ fn switch_is_on(raw: Option<&str>) -> bool {
 }
 
 /// 写入标记行上的一格：这个任务开工时，这个库的索引对到的数据水位与行数。索引那时没对齐、不是按现在这一版规则建的、
-/// 或者库里有属主行缺失的元素，这两格是 NONE。由 `write_state::render_mark_writing` 在作废状态行之前抄下来，
-/// 数据窗口维护索引时读它、读完就清（[`begin_window_on`]）。
 const MARKER_BASE: &str = "tree_idx_sesno";
 const MARKER_BASE_ROWS: &str = "tree_idx_rows";
 
 /// 开工那一句里给写入标记行抄的那两格的右边：状态行此刻对到的水位与索引行数。状态行的键规则版本不对、
-/// 或者库里有属主行缺失的元素（`dangling` 不是 0）时是 NONE。要排在作废状态行的那一句之前。
 pub(crate) fn render_base_for_marker(dbnum: u32) -> String {
     format!(
         "{MARKER_BASE} = (SELECT VALUE sesno FROM ONLY {STATE_TABLE}:{dbnum} \
@@ -917,12 +777,9 @@ pub(crate) fn render_base_for_marker(dbnum: u32) -> String {
 }
 
 /// 不随数据窗口维护的任务（只写模型、只写房间、整库初始化）开工时把这两格清掉，不让上一次任务的值留着。
-pub(crate) fn render_no_base_for_marker() -> String {
-    format!("{MARKER_BASE} = NONE, {MARKER_BASE_ROWS} = NONE")
-}
+pub(crate) fn render_no_base_for_marker() -> String { format!("{MARKER_BASE} = NONE, {MARKER_BASE_ROWS} = NONE") }
 
 /// 推进数据水位的那一笔事务里写回状态行（排在推进水位的那一句之后）：索引已经随窗口改到了新水位。
-/// 对到的水位直接取水位行上刚写的值，两者同一笔提交。
 pub(crate) fn render_restore_state(dbnum: u32, rows: u64) -> String {
     format!(
         "UPSERT {STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, \
@@ -940,22 +797,12 @@ pub(crate) fn ingest_enabled() -> bool {
 
 /// 初始化入库时写下的索引：几行、按几个元素算的、其中几个元素的属主行不在库里。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct IngestIndex {
-    pub rows: u64,
-    pub elements: usize,
-    pub dangling: usize,
-}
+pub(crate) struct IngestIndex { pub rows: u64, pub elements: usize, pub dangling: usize, }
 
 /// 初始化把整库元素流完之后，算出这个库全部的索引行，渲成写入 lane 的消息（每条一笔完整事务）：
-/// 先删这个库已有的全部索引行，再按键序每 [`WRITE_ROWS`] 行写一笔。`elements` 必须是这个库入库的全部元素，
-/// 与库里的 `pe` 行同一口径（[`elements_on`] 读回来的样子），否则路径会算错。
-///
 /// 能不能建与后台对账同一套判据：有元素的 refno 不属于这个库、属主在别的库里、不止一个 WORL，都回 `Err(理由)`，
 /// 一行都不写，索引留给收尾之后的后台对账。状态行不在这里，由收尾那一笔写（[`render_ingest_state`]）。
-pub(crate) fn render_ingest(
-    dbnum: u32,
-    elements: &[Element],
-) -> Result<(Vec<String>, IngestIndex), &'static str> {
+pub(crate) fn render_ingest(dbnum: u32, elements: &[Element]) -> Result<(Vec<String>, IngestIndex), &'static str> {
     if elements
         .iter()
         .any(|element| super::refno_route::refno_dbnum(element.refno) != Some(dbnum))
@@ -980,8 +827,7 @@ pub(crate) fn render_ingest(
         let values = chunk
             .iter()
             .map(|(path, row)| render_row(path, row))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>().join(", ");
         statements.push(format!(
             "BEGIN TRANSACTION; INSERT INTO {TABLE} [{values}] ON DUPLICATE KEY UPDATE \
              target = $input.target, noun = $input.noun RETURN NONE; COMMIT TRANSACTION;"
@@ -989,11 +835,7 @@ pub(crate) fn render_ingest(
     }
     Ok((
         statements,
-        IngestIndex {
-            rows: desired.rows.len() as u64,
-            elements: elements.len(),
-            dangling: desired.dangling,
-        },
+        IngestIndex { rows: desired.rows.len() as u64, elements: elements.len(), dangling: desired.dangling, },
     ))
 }
 
@@ -1009,7 +851,6 @@ pub(crate) fn render_ingest_state(dbnum: u32, index: &IngestIndex) -> String {
 }
 
 /// 等这个库正在跑的那一遍对账收手。初始化开工时已落写入标记，之后起的对账读到它就跳过；开工之前已经在跑的那一遍
-/// 要等它跑完，免得它的删写与入库写的索引行交错。
 pub(crate) async fn wait_for_reconcile(dbnum: u32) {
     let lock = reconcile_lock(dbnum);
     drop(lock.lock().await);
@@ -1026,22 +867,15 @@ struct Seat {
 }
 
 /// 读一批元素的行。库里没有的元素不在结果里。
-async fn seats_on(
-    db: &Surreal<Any>,
-    dbnum: u32,
-    refnos: &[RefU64],
-) -> anyhow::Result<HashMap<RefU64, Seat>> {
+async fn seats_on(db: &Surreal<Any>, dbnum: u32, refnos: &[RefU64]) -> anyhow::Result<HashMap<RefU64, Seat>> {
     let mut seats = HashMap::with_capacity(refnos.len());
     for chunk in refnos.chunks(SEAT_QUERY_NODES) {
         let nodes = chunk
             .iter()
             .map(|refno| refno.to_pe_key())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>().join(", ");
         let rows: Vec<PeRow> = db
-            .query(format!(
-                "SELECT id, owner, noun, deleted, dbnum FROM [{nodes}];"
-            ))
+            .query(format!("SELECT id, owner, noun, deleted, dbnum FROM [{nodes}];"))
             .await
             .with_context(|| format!("读 dbnum={dbnum} 的一批 pe 行没送达"))?
             .check()
@@ -1092,7 +926,6 @@ struct Side<'a> {
 
 impl Side<'_> {
     /// `refno` 在这一侧的键，规则与 [`index_rows`] 相同；[`index_rows`] 能含糊过去的几种（属主那一行不在库里、
-    /// 属主成环、属主在别的库里）在这里一律算坏链，交回整库对账。
     fn path(&self, refno: RefU64) -> Climb {
         let mut chain = Vec::new();
         let mut current = refno;
@@ -1159,7 +992,6 @@ pub struct UpkeepReport {
 }
 
 /// 一个数据窗口对索引的维护：开工时记下变更元素窗口前的行，`pe` 行落完之后按前后的差别只改受影响的索引行。
-///
 /// 持有它期间该 `dbnum` 的后台对账进不来（同一把 `reconcile_lock(dbnum)`）：对账和窗口同时动索引行会互相踩。
 pub(crate) struct WindowUpkeep {
     dbnum: u32,
@@ -1175,12 +1007,7 @@ pub(crate) struct WindowUpkeep {
 
 /// 数据窗口动 `pe` 行之前调，`changed` 是这一窗要写的元素。这一窗能随手把索引改对，就回一个 [`WindowUpkeep`]；
 /// 不能就回 `None`，索引留给任务收尾后的后台对账（状态行开工时已经作废，读的人不会用到半截的索引）。
-///
-/// 能随手改对的条件：任务开工时这个库的索引是对齐的（写入标记行上抄着那时对到的水位，等于现在的数据水位），
-/// 库里没有属主行缺失的元素，没有对账正在跑（最多等 [`SERIAL_WAIT`]），变更元素的 refno 都属于这个库。
-/// 抄下来的那一格读完就清：同一个任务里只用一次，窗口中途失败之后重来的那一次读不到它，走整库对账。
 /// 环境变量 `AIOS_TREE_IDX_UPKEEP=0` 时一律回 `None`。
-///
 /// 出错也回 `None`：索引只是加速用的，不让它拦住数据窗口。
 pub(crate) async fn begin_window_on(
     db: &Surreal<Any>,
@@ -1207,9 +1034,7 @@ async fn begin_window_within_on(
             None
         }
         Err(error) => {
-            log::warn!(
-                "[tree_idx] dbnum={dbnum} 数据窗口开工时读索引的底出错，这一窗不随手维护: {error:#}"
-            );
+            log::warn!("[tree_idx] dbnum={dbnum} 数据窗口开工时读索引的底出错，这一窗不随手维护: {error:#}");
             None
         }
     }
@@ -1252,11 +1077,7 @@ async fn try_begin_window_on(
     if watermark.applied_sesno != base {
         return Ok(Err("任务开工时索引对到的不是现在的数据水位"));
     }
-    let changed = changed
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let changed = changed.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
     if changed
         .iter()
         .any(|refno| super::refno_route::refno_dbnum(*refno) != Some(dbnum))
@@ -1283,7 +1104,6 @@ async fn try_begin_window_on(
 impl WindowUpkeep {
     /// 这一窗的 `pe` 行都落了之后调。回 `Some` = 索引已经和窗口之后的 `pe` 行对上，调用方在推进数据水位的那一笔里
     /// 用 [`render_restore_state`] 写回状态行。回 `None` = 这一窗没法随手改对（为什么记在日志里），状态行不写回，
-    /// 任务收尾后由后台整库对账；索引行可能改了一半，没有状态行读的人不会用。
     pub(crate) async fn finish_on(self, db: &Surreal<Any>) -> Option<UpkeepReport> {
         let dbnum = self.dbnum;
         match self.try_finish_on(db).await {
@@ -1315,24 +1135,17 @@ impl WindowUpkeep {
                 Some(report)
             }
             Ok(Err(reason)) => {
-                log::warn!(
-                    "[tree_idx] dbnum={dbnum} 这一窗的索引没法随手维护（{reason}），任务收尾后整库对账"
-                );
+                log::warn!("[tree_idx] dbnum={dbnum} 这一窗的索引没法随手维护（{reason}），任务收尾后整库对账");
                 None
             }
             Err(error) => {
-                log::warn!(
-                    "[tree_idx] dbnum={dbnum} 随数据窗口维护索引出错，任务收尾后整库对账: {error:#}"
-                );
+                log::warn!("[tree_idx] dbnum={dbnum} 随数据窗口维护索引出错，任务收尾后整库对账: {error:#}");
                 None
             }
         }
     }
 
-    async fn try_finish_on(
-        self,
-        db: &Surreal<Any>,
-    ) -> anyhow::Result<Result<UpkeepReport, &'static str>> {
+    async fn try_finish_on(self, db: &Surreal<Any>) -> anyhow::Result<Result<UpkeepReport, &'static str>> {
         let dbnum = self.dbnum;
         let started = Instant::now();
         let after = seats_on(db, dbnum, &self.changed).await?;
@@ -1353,13 +1166,7 @@ impl WindowUpkeep {
             let mut old_paths = HashMap::with_capacity(self.before.len());
             let mut new_paths = HashMap::with_capacity(self.changed.len());
             for (seats, paths) in [(&self.before, &mut old_paths), (&after, &mut new_paths)] {
-                let side = Side {
-                    dbnum,
-                    changed: &changed,
-                    seats,
-                    others: &others,
-                    absent: &absent,
-                };
+                let side = Side { dbnum, changed: &changed, seats, others: &others, absent: &absent, };
                 for refno in &self.changed {
                     match side.path(*refno) {
                         Climb::Path(path) => {
@@ -1400,10 +1207,7 @@ impl WindowUpkeep {
             let Some(new_path) = new_paths.get(refno) else {
                 return Ok(Err("有变更元素落库之后没有行"));
             };
-            let row = IndexRow {
-                target: *refno,
-                noun: now.noun.clone(),
-            };
+            let row = IndexRow { target: *refno, noun: now.noun.clone(), };
             let old_key = old_path.filter(|_| before.is_some_and(|seat| !seat.deleted));
             let new_key = (!now.deleted).then_some(new_path);
             if old_key.is_none() && new_key.is_some() {
@@ -1441,8 +1245,6 @@ impl WindowUpkeep {
         }
 
         // 换了位置的元素：它窗口前的那一段区间里，没变的子孙连键带行换到新位置。一个没变的子孙的新键 =
-        // 它头上最近的那个变更元素的新键 + 从那个元素往下到它自己的这一截（中间都没变，这一截不动）。
-        // 套在另一个换了位置的元素里面的不用单独读：外面那一段区间已经把它名下的行都读到了。
         let moved_from = moves
             .iter()
             .map(|(old_path, _)| old_path.as_slice())
@@ -1481,10 +1283,7 @@ impl WindowUpkeep {
                 }
                 writes.insert(
                     moved,
-                    IndexRow {
-                        target: refno,
-                        noun,
-                    },
+                    IndexRow { target: refno, noun, },
                 );
                 removals.insert(key);
             }
@@ -1499,8 +1298,7 @@ impl WindowUpkeep {
             let keys = chunk
                 .iter()
                 .map(|path| record(path))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect::<Vec<_>>().join(", ");
             run(db, format!("DELETE {keys} RETURN NONE;"), "随窗口删索引行").await?;
         }
         let mut writes = writes.into_iter().collect::<Vec<_>>();
@@ -1509,8 +1307,7 @@ impl WindowUpkeep {
             let rows = chunk
                 .iter()
                 .map(|(path, row)| render_row(path, row))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect::<Vec<_>>().join(", ");
             run(
                 db,
                 format!(
@@ -1530,10 +1327,7 @@ impl WindowUpkeep {
             };
             next_rows
         } else {
-            db.query(format!(
-                "SELECT count() AS count FROM {} GROUP ALL;",
-                library_range(dbnum)
-            ))
+            db.query(format!("SELECT count() AS count FROM {} GROUP ALL;", library_range(dbnum)))
             .await
             .with_context(|| format!("数 dbnum={dbnum} 的索引行没送达"))?
             .check()
@@ -1569,15 +1363,8 @@ async fn keyed_rows_paged_on(
             Some(last) => rest_of_subtree(path, last),
         };
         let rows: Vec<(Vec<i64>, Thing, String)> = db
-            .query(format!(
-                "SELECT VALUE [record::id(id), target, noun ?? ''] FROM {from} LIMIT {page};"
-            ))
-            .await
-            .context("读一段索引行没送达")?
-            .check()
-            .context("读一段索引行失败")?
-            .take(0)
-            .context("解一段索引行失败")?;
+            .query(format!("SELECT VALUE [record::id(id), target, noun ?? ''] FROM {from} LIMIT {page};"))
+            .await.context("读一段索引行没送达")?.check().context("读一段索引行失败")?.take(0).context("解一段索引行失败")?;
         let more = is_full(rows.len(), page);
         after = rows.last().map(|(key, ..)| key.clone());
         keyed.extend(rows);
@@ -1617,11 +1404,7 @@ fn path_hops_sql(hops: usize) -> String {
 }
 
 /// 批量求一批节点在索引里的键：每轮一句最多向上跳 16 层 `pe.owner`，绝大多数层次一步出图；
-/// 超过 16 层按最多 [`CHAIN_MAX_DEPTH`]（64）层续爬。不存在、首跳已删、或超过 64 层未到顶的节点不进返回集。
-pub(crate) async fn paths_on(
-    db: &Surreal<Any>,
-    refnos: &[RefU64],
-) -> anyhow::Result<HashMap<RefU64, Vec<i64>>> {
+pub(crate) async fn paths_on(db: &Surreal<Any>, refnos: &[RefU64]) -> anyhow::Result<HashMap<RefU64, Vec<i64>>> {
     const HOPS_PER_ROUND: usize = 16;
 
     #[derive(Clone)]
@@ -1661,28 +1444,16 @@ pub(crate) async fn paths_on(
         }
         let mut cursors: Vec<RefU64> = by_cursor.keys().copied().collect();
         cursors.sort_unstable();
-
         let mut returned_cursors: HashSet<RefU64> = HashSet::with_capacity(cursors.len());
         let mut next_active: HashMap<RefU64, PathClimbState> = HashMap::new();
-
         for chunk in cursors.chunks(OWNER_QUERY_NODES) {
             let pe_keys = chunk
                 .iter()
                 .map(|refno| refno.to_pe_key())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT VALUE {{ id: id, deleted: deleted, hops: [{hops_expr}] }} FROM [{pe_keys}];"
-            );
+                .collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT VALUE {{ id: id, deleted: deleted, hops: [{hops_expr}] }} FROM [{pe_keys}];");
             let rows: Vec<PathChainRow> = db
-                .query(sql)
-                .await
-                .context("批量读节点属主链没送达")?
-                .check()
-                .context("批量读节点属主链失败")?
-                .take(0)
-                .context("解节点属主链失败")?;
-
+                .query(sql).await.context("批量读节点属主链没送达")?.check().context("批量读节点属主链失败")?.take(0).context("解节点属主链失败")?;
             for row in rows {
                 let Some(cursor) = latest_refno(row.id) else {
                     continue;
@@ -1766,10 +1537,7 @@ pub(crate) async fn path_on(db: &Surreal<Any>, refno: RefU64) -> anyhow::Result<
 }
 
 /// `refno` 自己连同它在库里的祖先，各带 noun，自己在前、顶在后，走索引：按 `target` 点查拿到它的键
-/// （`tree_idx_target` 索引），再按键的各级前缀点读那几行。口径与键相同：顶上的 WORL、库里没有的属主不在里面，
 /// 也没有 `fn::ancestor` 那样的跳数上限。
-///
-/// 索引不能用（[`ready_on`]）、读的中途索引动过、索引里没有它（墓碑行、不是设计库、它就是 WORL）、链上有墓碑行，
 /// 回 `None`，调用方照旧沿 `pe.owner` 走。
 pub(crate) async fn indexed_ancestors_on(
     db: &Surreal<Any>,
@@ -1788,10 +1556,7 @@ pub(crate) async fn indexed_ancestors_on(
         return Ok(None);
     };
     let keys: Vec<Vec<i64>> = db
-        .query(format!(
-            "SELECT VALUE record::id(id) FROM {TABLE} WHERE target = {} LIMIT 2;",
-            refno.to_pe_key()
-        ))
+        .query(format!("SELECT VALUE record::id(id) FROM {TABLE} WHERE target = {} LIMIT 2;", refno.to_pe_key()))
         .await
         .with_context(|| format!("按索引查 {refno} 的键没送达"))?
         .check()
@@ -1806,12 +1571,9 @@ pub(crate) async fn indexed_ancestors_on(
     }
     let records = (2..=path.len())
         .map(|len| record(&path[..len]))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>().join(", ");
     let rows: Vec<(Thing, String)> = db
-        .query(format!(
-            "SELECT VALUE [target, noun ?? ''] FROM [{records}];"
-        ))
+        .query(format!("SELECT VALUE [target, noun ?? ''] FROM [{records}];"))
         .await
         .with_context(|| format!("按索引读 {refno} 的祖先没送达"))?
         .check()
@@ -1833,7 +1595,6 @@ pub(crate) async fn indexed_ancestors_on(
 }
 
 /// 轻量版 [`indexed_ancestors_on`]：仅从 `tree_idx` 主键本身解出祖先链（自身在前，不含 WORL），
-/// 省去回读各祖先 `noun` 的第二次查询，供只需要 `RefU64` 链的调用方（`db_tree`、`cata_model`）使用。
 pub(crate) async fn indexed_ancestor_refnos_on(
     db: &Surreal<Any>,
     refno: RefU64,
@@ -1851,10 +1612,7 @@ pub(crate) async fn indexed_ancestor_refnos_on(
         return Ok(None);
     };
     let keys: Vec<Vec<i64>> = db
-        .query(format!(
-            "SELECT VALUE record::id(id) FROM {TABLE} WHERE target = {} LIMIT 2;",
-            refno.to_pe_key()
-        ))
+        .query(format!("SELECT VALUE record::id(id) FROM {TABLE} WHERE target = {} LIMIT 2;", refno.to_pe_key()))
         .await
         .with_context(|| format!("按索引查 {refno} 的键没送达"))?
         .check()
@@ -1893,21 +1651,10 @@ pub(crate) async fn batch_ancestors_on(
     let mut path_counts: HashMap<RefU64, usize> = HashMap::with_capacity(covered.len());
     let mut path_by_target: HashMap<RefU64, Vec<i64>> = HashMap::with_capacity(covered.len());
     for chunk in covered.chunks(OWNER_QUERY_NODES) {
-        let targets = chunk
-            .iter()
-            .map(RefnoEnum::to_pe_key)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let targets = chunk.iter().map(RefnoEnum::to_pe_key).collect::<Vec<_>>().join(", ");
         let rows: Vec<(Thing, Vec<i64>)> = db
-            .query(format!(
-                "SELECT VALUE [target, record::id(id)] FROM {TABLE} WHERE target IN [{targets}];"
-            ))
-            .await
-            .context("批量按索引查祖先键没送达")?
-            .check()
-            .context("批量按索引查祖先键失败")?
-            .take(0)
-            .context("解批量祖先索引键失败")?;
+            .query(format!("SELECT VALUE [target, record::id(id)] FROM {TABLE} WHERE target IN [{targets}];"))
+            .await.context("批量按索引查祖先键没送达")?.check().context("批量按索引查祖先键失败")?.take(0).context("解批量祖先索引键失败")?;
         for (target, path) in rows {
             let Some(refno) = latest_refno(target) else {
                 continue;
@@ -1946,45 +1693,25 @@ pub(crate) async fn batch_ancestors_on(
     if !top_nodes.is_empty() {
         let tops: Vec<RefU64> = top_nodes.into_iter().collect();
         for chunk in tops.chunks(OWNER_QUERY_NODES) {
-            let pe_keys = chunk
-                .iter()
-                .map(RefU64::to_pe_key)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let pe_keys = chunk.iter().map(RefU64::to_pe_key).collect::<Vec<_>>().join(", ");
             let mut resp = db
-                .query(format!(
-                    "array::distinct(array::flatten(SELECT VALUE ->pe_owner.out FROM [{pe_keys}]));"
-                ))
-                .await
-                .context("补顶层祖先 1 跳 pe_owner 没送达")?
-                .check()
-                .context("补顶层祖先 1 跳 pe_owner 失败")?;
+                .query(format!("array::distinct(array::flatten(SELECT VALUE ->pe_owner.out FROM [{pe_keys}]));"))
+                .await.context("补顶层祖先 1 跳 pe_owner 没送达")?.check().context("补顶层祖先 1 跳 pe_owner 失败")?;
             for thing in resp.take::<Vec<Thing>>(0)? {
                 ancestors.insert(super::helper::pe_thing_to_refno(thing)?);
             }
         }
     }
 
-    finish_footing_batch_on(
-        db,
-        &before,
-        used_index,
-        ancestors.into_iter().collect(),
-        fallback,
-        roots,
-    )
+    finish_footing_batch_on(db, &before, used_index, ancestors.into_iter().collect(), fallback, roots)
     .await
 }
 
 /// `root` 连同它的全部子孙，走索引。索引现在不能用（[`ready_on`]）、读的中途索引动过、或者索引里没有 `root`
 /// 这一行，回 `None`，调用方照旧沿 `pe_owner` 走。顺序是库的键序，不是成员序。
-///
 /// `root` 是这个库的 WORL 时它的键是 `[dbnum]`，那一段区间是整个库，要把不在它底下的元素剔掉
 /// （[`world_targets_paged_on`]）。
-pub async fn subtree_on(
-    db: &Surreal<Any>,
-    root: RefU64,
-) -> anyhow::Result<Option<Vec<RefU64>>> {
+pub async fn subtree_on(db: &Surreal<Any>, root: RefU64) -> anyhow::Result<Option<Vec<RefU64>>> {
     let Some(dbnum) = super::refno_route::refno_dbnum(root) else {
         return Ok(None);
     };
@@ -2004,9 +1731,7 @@ pub async fn subtree_on(
     };
     let subtree = targets
         .with_context(|| format!("按索引读 {root} 的子树"))?
-        .into_iter()
-        .filter_map(latest_refno)
-        .collect::<Vec<_>>();
+        .into_iter().filter_map(latest_refno).collect::<Vec<_>>();
     // 读完再拍一张：和读之前不一样，就是中途有任务开过工或者对过账，读到的可能是半截。
     if Footing::read_on(db).await?.as_ref() != Some(&before) {
         return Ok(None);
@@ -2017,23 +1742,10 @@ pub async fn subtree_on(
 
 /// `path` 这棵子树的全部目标。先只取目标：`first` 行以内的子树一句读完，绝大多数子树如此。读满了说明子树更大，
 /// 改成连键一起一页一页读（一页 `page` 行），下一页从上一页最后一个键接着读。
-async fn targets_paged_on(
-    db: &Surreal<Any>,
-    path: &[i64],
-    first: usize,
-    page: usize,
-) -> anyhow::Result<Vec<Thing>> {
+async fn targets_paged_on(db: &Surreal<Any>, path: &[i64], first: usize, page: usize) -> anyhow::Result<Vec<Thing>> {
     let targets: Vec<Thing> = db
-        .query(format!(
-            "SELECT VALUE target FROM {} LIMIT {first};",
-            subtree_range(path)
-        ))
-        .await
-        .context("没送达")?
-        .check()
-        .context("失败")?
-        .take(0)
-        .context("解不出来")?;
+        .query(format!("SELECT VALUE target FROM {} LIMIT {first};", subtree_range(path)))
+        .await.context("没送达")?.check().context("失败")?.take(0).context("解不出来")?;
     if !is_full(targets.len(), first) {
         return Ok(targets);
     }
@@ -2058,15 +1770,8 @@ async fn keyed_targets_paged_on(
             Some(last) => rest_of_subtree(path, last),
         };
         let rows: Vec<(Vec<i64>, Thing)> = db
-            .query(format!(
-                "SELECT VALUE [record::id(id), target] FROM {from} LIMIT {page};"
-            ))
-            .await
-            .context("没送达")?
-            .check()
-            .context("失败")?
-            .take(0)
-            .context("解不出来")?;
+            .query(format!("SELECT VALUE [record::id(id), target] FROM {from} LIMIT {page};"))
+            .await.context("没送达")?.check().context("失败")?.take(0).context("解不出来")?;
         let more = is_full(rows.len(), page);
         after = rows.last().map(|(key, _)| key.clone());
         keyed.extend(rows);
@@ -2090,24 +1795,16 @@ async fn filter_world_rows<T>(
     let tops = rows
         .iter()
         .filter_map(|row| key_of(row).get(1).copied())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
     let mut members = BTreeSet::new();
     for chunk in tops.chunks(OWNER_QUERY_NODES) {
         let nodes = chunk
             .iter()
             .map(|top| RefU64(*top as u64).to_pe_key())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>().join(", ");
         let pe_rows: Vec<PeRow> = db
             .query(format!("SELECT id, owner FROM [{nodes}];"))
-            .await
-            .context("读顶层元素的属主没送达")?
-            .check()
-            .context("读顶层元素的属主失败")?
-            .take(0)
-            .context("解顶层元素的属主失败")?;
+            .await.context("读顶层元素的属主没送达")?.check().context("读顶层元素的属主失败")?.take(0).context("解顶层元素的属主失败")?;
         for row in pe_rows {
             if row.owner.and_then(latest_refno) == Some(world) {
                 members.extend(latest_refno(row.id).map(packed));
@@ -2121,7 +1818,6 @@ async fn filter_world_rows<T>(
 }
 
 /// 这个库的 WORL（`world`，键是 `library` = `[dbnum]`）连同它的全部子孙。
-///
 /// `[dbnum, NONE]..=[dbnum]` 是整个库。里面除了 WORL 和它底下的，还有和它并排的：库的元数据元素（MNUM、DBMETA 及其下的
 /// DBMDAT，属主是 `pe:0_0`）、属主那一行不在库里的元素。它们的键和 WORL 的成员一样是 `[dbnum, 自己, …]`，
 /// 从键上分不开，要看键的第二段（顶层元素）的属主：属主不是 `world` 的，连同它名下的整棵子树剔掉。
@@ -2157,21 +1853,11 @@ pub(crate) fn index_reads_enabled_from(raw: Option<&str>) -> bool {
     )
 }
 
-async fn root_entry_on(
-    db: &Surreal<Any>,
-    path: &[i64],
-) -> anyhow::Result<Option<(Vec<i64>, RefU64, String)>> {
+async fn root_entry_on(db: &Surreal<Any>, path: &[i64]) -> anyhow::Result<Option<(Vec<i64>, RefU64, String)>> {
     let rows: Vec<(Vec<i64>, Thing, String)> = db
-        .query(format!(
-            "SELECT VALUE [record::id(id), target, noun ?? ''] FROM {};",
-            record(path)
-        ))
+        .query(format!("SELECT VALUE [record::id(id), target, noun ?? ''] FROM {};", record(path)))
         .await
-        .context("点查 tree_idx 根节点没送达")?
-        .check()
-        .context("点查 tree_idx 根节点失败")?
-        .take(0)
-        .context("解 tree_idx 根节点失败")?;
+        .context("点查 tree_idx 根节点没送达")?.check().context("点查 tree_idx 根节点失败")?.take(0).context("解 tree_idx 根节点失败")?;
     Ok(rows
         .into_iter()
         .next()
@@ -2204,15 +1890,10 @@ async fn subtree_rows_where_paged_on(
             Some(last) => rest_of_subtree(path, last),
         };
         let rows: Vec<(Vec<i64>, Thing, String)> = db
-            .query(format!(
-                "SELECT VALUE [record::id(id), target, noun ?? ''] FROM {from}{filter_sql} LIMIT {page};"
-            ))
+            .query(format!("SELECT VALUE [record::id(id), target, noun ?? ''] FROM {from}{filter_sql} LIMIT {page};"))
             .await
             .context("按区间分页读 tree_idx 没送达")?
-            .check()
-            .context("按区间分页读 tree_idx 失败")?
-            .take(0)
-            .context("解 tree_idx 区间行失败")?;
+            .check().context("按区间分页读 tree_idx 失败")?.take(0).context("解 tree_idx 区间行失败")?;
         let more = is_full(rows.len(), page);
         after = rows.last().map(|(key, ..)| key.clone());
         for (key, target, noun) in rows {
@@ -2248,18 +1929,14 @@ async fn resolve_ready_roots_on(
         let record_ids = chunk
             .iter()
             .map(|key| record(key))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>().join(", ");
         let rows: Vec<(Vec<i64>, Thing, String)> = db
             .query(format!(
                 "SELECT VALUE [record::id(id), target, noun ?? ''] FROM [{record_ids}] WHERE target != NONE;"
             ))
             .await
             .context("批量点查 tree_idx 根节点没送达")?
-            .check()
-            .context("批量点查 tree_idx 根节点失败")?
-            .take(0)
-            .context("解批量 tree_idx 根节点失败")?;
+            .check().context("批量点查 tree_idx 根节点失败")?.take(0).context("解批量 tree_idx 根节点失败")?;
         for (key, target, noun) in rows {
             let Some(target_refno) = latest_refno(target) else {
                 continue;
@@ -2275,10 +1952,7 @@ async fn resolve_ready_roots_on(
     Ok(resolved)
 }
 
-async fn resolve_ready_root_on(
-    db: &Surreal<Any>,
-    root: RefU64,
-) -> anyhow::Result<Option<(Vec<i64>, String)>> {
+async fn resolve_ready_root_on(db: &Surreal<Any>, root: RefU64) -> anyhow::Result<Option<(Vec<i64>, String)>> {
     Ok(resolve_ready_roots_on(db, &[root]).await?.remove(&root))
 }
 
@@ -2295,14 +1969,7 @@ async fn subtree_rows_for_path_on(
     }
     let where_clause = nouns.map(|list| format!("noun IN [{}]", nouns_in_clause(list)));
     let world_root = (path.len() == 1).then_some(root);
-    let rows = subtree_rows_where_paged_on(
-        db,
-        path,
-        world_root,
-        where_clause.as_deref(),
-        page,
-    )
-    .await?;
+    let rows = subtree_rows_where_paged_on(db, path, world_root, where_clause.as_deref(), page).await?;
     Ok((root_depth, rows))
 }
 
@@ -2315,9 +1982,7 @@ async fn subtree_rows_unchecked_on(
     let Some((path, _)) = resolve_ready_root_on(db, root).await? else {
         return Ok(None);
     };
-    Ok(Some(
-        subtree_rows_for_path_on(db, root, &path, nouns, page).await?,
-    ))
+    Ok(Some(subtree_rows_for_path_on(db, root, &path, nouns, page).await?))
 }
 
 /// 按 `tree_idx` 主键区间读取 `root` 的全部或指定 `noun` 子孙（含自身，不含墓碑）。
@@ -2379,12 +2044,7 @@ async fn resolve_top_owner_and_ancestors_on(
         let top_pe = RefU64(path[1] as u64).to_pe_key();
         let pe_rows: Vec<PeRow> = db
             .query(format!("SELECT id, owner FROM {top_pe};"))
-            .await
-            .context("读顶层节点属主没送达")?
-            .check()
-            .context("读顶层节点属主失败")?
-            .take(0)
-            .context("解顶层节点属主失败")?;
+            .await.context("读顶层节点属主没送达")?.check().context("读顶层节点属主失败")?.take(0).context("解顶层节点属主失败")?;
         let owner = pe_rows
             .into_iter()
             .next()
@@ -2435,10 +2095,7 @@ async fn subtree_owner_noun_fast_on(
         ))
         .await
         .context("按区间一次性读 tree_idx 没送达")?
-        .check()
-        .context("按区间一次性读 tree_idx 失败")?
-        .take(0)
-        .context("解 tree_idx 一次性区间行失败")?;
+        .check().context("按区间一次性读 tree_idx 失败")?.take(0).context("解 tree_idx 一次性区间行失败")?;
     if !is_full(rows.len(), fast_limit) {
         return Ok(rows
             .into_iter()
@@ -2524,8 +2181,7 @@ pub(crate) async fn subtree_with_generation_context_on(
         else {
             return Ok(None);
         };
-        let rows =
-            subtree_owner_noun_fast_on(db, &path, top_owner, FAST_NODES_ROWS, READ_ROWS).await?;
+        let rows = subtree_owner_noun_fast_on(db, &path, top_owner, FAST_NODES_ROWS, READ_ROWS).await?;
         subtree.reserve(rows.len());
         nodes.reserve(rows.len());
         for (target, owner, noun) in rows {
@@ -2581,7 +2237,6 @@ pub(crate) async fn subtree_with_generation_context_on(
 }
 
 /// 利用 `tree_idx` 的 `(target, noun)` 与祖先路径批量构图，供 `generation_root` 解根使用。
-/// 以最浅公共前缀扫最少几段 `tree_idx` 区间，避免为成千上万子节点逐个回读 `pe`。
 pub(crate) async fn resolve_nodes_for_generation_roots_on(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
@@ -2624,7 +2279,6 @@ pub(crate) async fn resolve_nodes_for_generation_roots_on(
         let world_entry = root_entry_on(db, &path[..1])
             .await?
             .map(|(_, refno, noun)| (refno, noun));
-
         let (scan_len, world_root) = match &world_entry {
             Some((w, _)) if remaining.contains(w) => (1usize, Some(*w)),
             _ => {
@@ -2636,7 +2290,6 @@ pub(crate) async fn resolve_nodes_for_generation_roots_on(
                 (idx + 1, None)
             }
         };
-
         let before_remaining = remaining.len();
         let Some(top_owner) = resolve_top_owner_and_ancestors_on(
             db,
@@ -2652,16 +2305,8 @@ pub(crate) async fn resolve_nodes_for_generation_roots_on(
         else {
             return Ok(None);
         };
-
         if let Some(world) = world_root {
-            let scan_rows = subtree_rows_where_paged_on(
-                db,
-                &path[..scan_len],
-                Some(world),
-                None,
-                READ_ROWS,
-            )
-            .await?;
+            let scan_rows = subtree_rows_where_paged_on(db, &path[..scan_len], Some(world), None, READ_ROWS).await?;
             for (key, target, noun) in scan_rows {
                 let owner = if key.len() >= 3 {
                     Some(RefU64(key[key.len() - 2] as u64))
@@ -2674,13 +2319,7 @@ pub(crate) async fn resolve_nodes_for_generation_roots_on(
                 remaining.remove(&target);
             }
         } else {
-            let scan_rows = subtree_owner_noun_fast_on(
-                db,
-                &path[..scan_len],
-                top_owner,
-                FAST_NODES_ROWS,
-                READ_ROWS,
-            )
+            let scan_rows = subtree_owner_noun_fast_on(db, &path[..scan_len], top_owner, FAST_NODES_ROWS, READ_ROWS)
             .await?;
             for (target, owner, noun) in scan_rows {
                 nodes.insert(target, (owner, noun));
@@ -2731,20 +2370,12 @@ async fn direct_children_of_keys_on(
             .collect::<Vec<_>>()
             .join("\n");
         let mut resp = db
-            .query(sql)
-            .await
-            .context("按 tree_idx 批量读直接子节点没送达")?
-            .check()
-            .context("按 tree_idx 批量读直接子节点失败")?;
+            .query(sql).await.context("按 tree_idx 批量读直接子节点没送达")?.check().context("按 tree_idx 批量读直接子节点失败")?;
         for (idx, key) in chunk.iter().enumerate() {
-            let rows: Vec<(Vec<i64>, Thing, String)> = resp
-                .take(idx)
-                .context("解 tree_idx 直接子节点失败")?;
+            let rows: Vec<(Vec<i64>, Thing, String)> = resp.take(idx).context("解 tree_idx 直接子节点失败")?;
             if is_full(rows.len(), page) {
                 let clause = format!("array::len(record::id(id)) = {}", key.len() + 1);
-                out.extend(
-                    subtree_rows_where_paged_on(db, key, None, Some(&clause), page).await?,
-                );
+                out.extend(subtree_rows_where_paged_on(db, key, None, Some(&clause), page).await?);
             } else {
                 for (row_key, target, noun) in rows {
                     if let Some(refno) = latest_refno(target) {
@@ -2798,12 +2429,8 @@ pub(crate) async fn visible_inst_refnos_on(
         target_refnos.push(root);
     } else {
         let world_root = (path.len() == 1).then_some(root_u64);
-        let mut combined_nouns: Vec<&str> = Vec::with_capacity(
-            aios_core::pdms_types::VISBILE_GEO_NOUNS.len() + 2,
-        );
-        let mut visible_set: HashSet<&str> = HashSet::with_capacity(
-            aios_core::pdms_types::VISBILE_GEO_NOUNS.len(),
-        );
+        let mut combined_nouns: Vec<&str> = Vec::with_capacity(aios_core::pdms_types::VISBILE_GEO_NOUNS.len() + 2);
+        let mut visible_set: HashSet<&str> = HashSet::with_capacity(aios_core::pdms_types::VISBILE_GEO_NOUNS.len());
         for &noun in aios_core::pdms_types::VISBILE_GEO_NOUNS.as_slice() {
             if visible_set.insert(noun) {
                 combined_nouns.push(noun);
@@ -2815,14 +2442,7 @@ pub(crate) async fn visible_inst_refnos_on(
             }
         }
         let combined_clause = format!("noun IN [{}]", nouns_in_clause(&combined_nouns));
-        let rows = subtree_rows_where_paged_on(
-            db,
-            &path,
-            world_root,
-            Some(&combined_clause),
-            READ_ROWS,
-        )
-        .await?;
+        let rows = subtree_rows_where_paged_on(db, &path, world_root, Some(&combined_clause), READ_ROWS).await?;
         let mut bran_keys = Vec::new();
         for (key, refno, noun) in rows {
             if noun == "BRAN" || noun == "HANG" {
@@ -2847,18 +2467,11 @@ pub(crate) async fn visible_inst_refnos_on(
 }
 
 /// 等价替代 `aios_core::query_deep_neg_inst_refnos`，基于 `tree_idx` 主键区间。
-pub(crate) async fn neg_inst_refnos_on(
-    db: &Surreal<Any>,
-    root: RefnoEnum,
-) -> anyhow::Result<Option<Vec<RefnoEnum>>> {
+pub(crate) async fn neg_inst_refnos_on(db: &Surreal<Any>, root: RefnoEnum) -> anyhow::Result<Option<Vec<RefnoEnum>>> {
     if !(root.is_valid() && root.is_latest()) {
         return Ok(None);
     }
-    let Some(rows) = subtree_rows_on(
-        db,
-        root.refno(),
-        Some(aios_core::pdms_types::TOTAL_NEG_NOUN_NAMES.as_slice()),
-    )
+    let Some(rows) = subtree_rows_on(db, root.refno(), Some(aios_core::pdms_types::TOTAL_NEG_NOUN_NAMES.as_slice()))
     .await?
     else {
         return Ok(None);
@@ -2893,18 +2506,10 @@ async fn filter_live_intermediate_containers_on(
         let record_ids = chunk
             .iter()
             .map(|key| record(key))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>().join(", ");
         let present: Vec<Vec<i64>> = db
-            .query(format!(
-                "SELECT VALUE record::id(id) FROM [{record_ids}] WHERE target != NONE;"
-            ))
-            .await
-            .context("校核设备中间容器存活状态没送达")?
-            .check()
-            .context("校核设备中间容器存活状态失败")?
-            .take(0)
-            .context("解设备中间容器存活状态失败")?;
+            .query(format!("SELECT VALUE record::id(id) FROM [{record_ids}] WHERE target != NONE;"))
+            .await.context("校核设备中间容器存活状态没送达")?.check().context("校核设备中间容器存活状态失败")?.take(0).context("解设备中间容器存活状态失败")?;
         live_ancestors.extend(present);
     }
     Ok(rows
@@ -2916,9 +2521,7 @@ async fn filter_live_intermediate_containers_on(
         .collect())
 }
 
-fn is_equip_terminal_noun(noun: &str) -> bool {
-    matches!(noun, "EQUI" | "VALV" | "FLOOR")
-}
+fn is_equip_terminal_noun(noun: &str) -> bool { matches!(noun, "EQUI" | "VALV" | "FLOOR") }
 
 async fn equip_targets_for_path_on(
     db: &Surreal<Any>,
@@ -2931,8 +2534,7 @@ async fn equip_targets_for_path_on(
         return Ok(vec![(root, self_noun.to_owned())]);
     }
     let (root_depth, rows) =
-        subtree_rows_for_path_on(db, root, path, Some(&["EQUI", "VALV", "FLOOR"]), READ_ROWS)
-            .await?;
+        subtree_rows_for_path_on(db, root, path, Some(&["EQUI", "VALV", "FLOOR"]), READ_ROWS).await?;
     let in_depth: Vec<(Vec<i64>, RefU64, String)> = rows
         .into_iter()
         .filter(|(key, ..)| key.len() >= root_depth && key.len() - root_depth <= max_depth)
@@ -2984,21 +2586,12 @@ async fn filter_ungenerated_on(
     let all: Vec<RefnoEnum> = candidates.into_iter().collect();
     let mut kept = BTreeSet::new();
     for chunk in all.chunks(200) {
-        let pe_keys = chunk
-            .iter()
-            .map(RefnoEnum::to_pe_key)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let pe_keys = chunk.iter().map(RefnoEnum::to_pe_key).collect::<Vec<_>>().join(", ");
         let sql = format!(
             "SELECT VALUE id FROM [{pe_keys}] \
              WHERE array::len(->inst_relate) = 0 AND array::len(->tubi_relate) = 0;"
         );
-        let mut resp = db
-            .query(sql)
-            .await
-            .context("过滤已生成实例没送达")?
-            .check()
-            .context("过滤已生成实例失败")?;
+        let mut resp = db.query(sql).await.context("过滤已生成实例没送达")?.check().context("过滤已生成实例失败")?;
         for ungen in resp.take::<Vec<RefnoEnum>>(0)? {
             kept.insert(ungen);
         }
@@ -3074,8 +2667,7 @@ async fn collect_multi_root_targets_on(
     for root in covered {
         if let Some((path, _)) = resolved.get(&root.refno()) {
             used_index = true;
-            let (_, rows) =
-                subtree_rows_for_path_on(db, root.refno(), path, nouns, READ_ROWS).await?;
+            let (_, rows) = subtree_rows_for_path_on(db, root.refno(), path, nouns, READ_ROWS).await?;
             for (_, target, _) in rows {
                 targets.push(target);
             }
@@ -3087,10 +2679,6 @@ async fn collect_multi_root_targets_on(
 }
 
 /// 批量按相对深度区间 `[min_depth, max_depth]` 读取多根子孙（共享前后各一次 `Footing::read_on`）。
-///
-/// 返回 `(已走索引的 root -> 子孙列表, 需回退的根列表)`。
-/// 当 `require_live_depth1_parent` 为 true 且 `min_depth == 1 && max_depth == 2 && nouns.is_none()` 时，
-/// 额外校验 2 层孙件的父键也在 1 层存活集合内，排除已删中间容器下的孤儿孙件。
 pub(crate) async fn subtree_depth_nouns_batch_on(
     db: &Surreal<Any>,
     roots: &[RefnoEnum],
@@ -3119,10 +2707,8 @@ pub(crate) async fn subtree_depth_nouns_batch_on(
             continue;
         };
         used_index = true;
-        let (root_depth, rows) =
-            subtree_rows_for_path_on(db, root.refno(), path, nouns, READ_ROWS).await?;
-        let check_parent =
-            require_live_depth1_parent && nouns.is_none() && min_depth == 1 && max_depth == 2;
+        let (root_depth, rows) = subtree_rows_for_path_on(db, root.refno(), path, nouns, READ_ROWS).await?;
+        let check_parent = require_live_depth1_parent && nouns.is_none() && min_depth == 1 && max_depth == 2;
         let depth1_keys: HashSet<Vec<i64>> = if check_parent {
             rows.iter()
                 .filter(|(key, ..)| key.len() == root_depth + 1)
@@ -3181,8 +2767,7 @@ pub(crate) async fn equip_targets_batch_on(
     for root in covered {
         if let Some((path, self_noun)) = resolved.get(&root.refno()) {
             used_index = true;
-            let hits =
-                equip_targets_for_path_on(db, root.refno(), path, self_noun, max_depth).await?;
+            let hits = equip_targets_for_path_on(db, root.refno(), path, self_noun, max_depth).await?;
             out.extend(hits);
         } else {
             fallback.push(root);
@@ -3216,26 +2801,16 @@ pub(crate) async fn deep_children_by_noun_filter_inst_on(
         return Ok(BTreeSet::new());
     }
     if !can_read_live_index() {
-        return aios_core::query_multi_deep_versioned_children_filter_inst(
-            refnos, nouns, skip_exist,
-        )
-        .await;
+        return aios_core::query_multi_deep_versioned_children_filter_inst(refnos, nouns, skip_exist).await;
     }
 
     let noun_filter = (!nouns.is_empty()).then_some(nouns);
-    let (raw_targets, fallback_roots) =
-        collect_multi_root_targets_or_fallback_on(db, refnos, noun_filter).await;
-    let indexed_targets: BTreeSet<RefnoEnum> =
-        raw_targets.into_iter().map(RefnoEnum::from).collect();
+    let (raw_targets, fallback_roots) = collect_multi_root_targets_or_fallback_on(db, refnos, noun_filter).await;
+    let indexed_targets: BTreeSet<RefnoEnum> = raw_targets.into_iter().map(RefnoEnum::from).collect();
     let mut out = filter_ungenerated_on(db, indexed_targets, skip_exist).await?;
     if !fallback_roots.is_empty() {
         out.extend(
-            aios_core::query_multi_deep_versioned_children_filter_inst(
-                &fallback_roots,
-                nouns,
-                skip_exist,
-            )
-            .await?,
+            aios_core::query_multi_deep_versioned_children_filter_inst(&fallback_roots, nouns, skip_exist).await?,
         );
     }
     Ok(out)
@@ -3254,8 +2829,7 @@ pub(crate) async fn deep_children_filter_spre_on(
         return aios_core::query_multi_deep_children_filter_spre(refnos.to_vec(), skip_exist).await;
     }
 
-    let (raw_targets, fallback_roots) =
-        collect_multi_root_targets_or_fallback_on(db, refnos, None).await;
+    let (raw_targets, fallback_roots) = collect_multi_root_targets_or_fallback_on(db, refnos, None).await;
     let candidates: BTreeSet<RefnoEnum> = raw_targets.into_iter().map(RefnoEnum::from).collect();
     let mut out = HashSet::new();
     if !candidates.is_empty() {
@@ -3266,29 +2840,18 @@ pub(crate) async fn deep_children_filter_spre_on(
         };
         let all: Vec<RefnoEnum> = candidates.into_iter().collect();
         for chunk in all.chunks(200) {
-            let pe_keys = chunk
-                .iter()
-                .map(RefnoEnum::to_pe_key)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let pe_keys = chunk.iter().map(RefnoEnum::to_pe_key).collect::<Vec<_>>().join(", ");
             let sql = format!(
                 "SELECT VALUE id FROM [{pe_keys}] WHERE (refno.SPRE.id != NONE || refno.CATR.id != NONE){tail};"
             );
-            let mut resp = db
-                .query(sql)
-                .await
-                .context("过滤 SPRE/CATR 没送达")?
-                .check()
-                .context("过滤 SPRE/CATR 失败")?;
+            let mut resp = db.query(sql).await.context("过滤 SPRE/CATR 没送达")?.check().context("过滤 SPRE/CATR 失败")?;
             for hit in resp.take::<Vec<RefnoEnum>>(0)? {
                 out.insert(hit);
             }
         }
     }
     if !fallback_roots.is_empty() {
-        out.extend(
-            aios_core::query_multi_deep_children_filter_spre(fallback_roots, skip_exist).await?,
-        );
+        out.extend(aios_core::query_multi_deep_children_filter_spre(fallback_roots, skip_exist).await?);
     }
     Ok(out)
 }
@@ -3307,8 +2870,7 @@ pub(crate) async fn multi_filter_deep_children_on(
     }
 
     let noun_filter = (!nouns.is_empty()).then_some(nouns);
-    let (raw_targets, fallback_roots) =
-        collect_multi_root_targets_or_fallback_on(db, refnos, noun_filter).await;
+    let (raw_targets, fallback_roots) = collect_multi_root_targets_or_fallback_on(db, refnos, noun_filter).await;
     let mut out: HashSet<RefnoEnum> = raw_targets.into_iter().map(RefnoEnum::from).collect();
     if !fallback_roots.is_empty() {
         out.extend(aios_core::query_multi_filter_deep_children(&fallback_roots, nouns).await?);
@@ -3381,9 +2943,7 @@ static NUDGES: OnceLock<tokio::sync::mpsc::UnboundedSender<u32>> = OnceLock::new
 static LAST: Mutex<Vec<LastReconcile>> = Mutex::new(Vec::new());
 
 fn remember(entry: LastReconcile) {
-    let mut last = LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     last.retain(|known| known.dbnum != entry.dbnum);
     last.push(entry);
     last.sort_by_key(|known| known.dbnum);
@@ -3397,7 +2957,6 @@ pub fn last_reconciles() -> Vec<LastReconcile> {
 }
 
 /// 这个库的水位行刚被写过（数据水位前进、任务收尾、回退、清库）：让后台对账看它一眼。写者落库成功之后调。
-/// 后台任务没起（命令行工具、单测）时什么都不做。
 pub(crate) fn note_watermark_written(dbnum: u32) {
     if let Some(nudges) = NUDGES.get() {
         let _ = nudges.send(dbnum);
@@ -3442,7 +3001,6 @@ async fn reconcile_if_stale(dbnum: u32) {
             return Ok(None);
         }
         // 状态行对着现在的数据水位、只是此刻有任务在写：数据窗口刚随手维护好而任务还没收尾，或者在跑的是只写模型的任务。
-        // 索引是对的，不用重对，也不拿一条「有任务正在写这个库」去盖掉健康接口里上一次的结果。
         if state_on(&SUL_DB, dbnum)
             .await?
             .is_some_and(|state| state.sesno == watermark.applied_sesno)
@@ -3466,35 +3024,19 @@ async fn reconcile_if_stale(dbnum: u32) {
                 report.read_index_ms,
                 report.write_ms
             );
-            remember(LastReconcile {
-                dbnum,
-                outcome: "done",
-                report: Some(report),
-                note: None,
-            });
+            remember(LastReconcile { dbnum, outcome: "done", report: Some(report), note: None, });
         }
         Ok(Some(Reconciled::Skipped(reason))) => {
             log::info!("[tree_idx] dbnum={dbnum} 这次不对账：{reason}");
-            remember(LastReconcile {
-                dbnum,
-                outcome: "skipped",
-                report: None,
-                note: Some(reason.to_owned()),
-            });
+            remember(LastReconcile { dbnum, outcome: "skipped", report: None, note: Some(reason.to_owned()), });
         }
         Err(error) => {
             // 状态行此刻不在或者没对上，读的人照旧沿边走；下一次水位行被写或重启时再对。
             log::warn!("[tree_idx] dbnum={dbnum} 对账失败，索引暂不可用: {error:#}");
-            remember(LastReconcile {
-                dbnum,
-                outcome: "failed",
-                report: None,
-                note: Some(format!("{error:#}")),
-            });
+            remember(LastReconcile { dbnum, outcome: "failed", report: None, note: Some(format!("{error:#}")), });
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests;

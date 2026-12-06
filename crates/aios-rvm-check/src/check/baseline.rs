@@ -1,13 +1,8 @@
 //! 基准的版本标记与比对前的版本校验（GitHub #126）。
-//!
 //! 基准 RVM 必须与项目数据是同一个 E3D 版本：拿 2.1 的基准去比 3.1 的项目数据（或反过来）会出少量构件级
-//! 的假差异——`only_baseline` / `only_generated` / `off` / `kind_differ` 各来一点，形态与真的模型差异分不开。
-//! 2026-11-08 那两批（`output/rvm-check-fused/all`、`oldpath-79`）就是这么踩的：`_deploy` 里的基准是
 //! E3D 2.1 导出（见其 `PROVENANCE.txt`），拿去比本地的 3.1 库。
-//!
 //! 这里只做两件事：**读**基准目录的版本标记（本模块写的 `baseline-provenance.json`，或人写的
 //! `PROVENANCE.txt`），以及把它与当前项目数据的 E3D 版本对一下。不拒绝运行——同一份数据有两种合法写法，
-//! 版本标记也可能缺失；结论随运行记录走，查询与界面按它区分。
 
 use std::path::{Path, PathBuf};
 
@@ -157,13 +152,9 @@ impl BaselineVersionCheck {
 }
 
 /// 版本写法归一：`e3d210` / `E3D 2.1` / `2.10` → `e3d210`；`e3d31` / `3.1` → `e3d31`。
-///
 /// 认不出给 `None`（不拿它去比，免得把 `unknown` 当成一个版本）。
-///
 /// 白名单只留真实存在的两代（`210|21|31|310|3`）。GitHub #169：此前 `other` 分支会
-/// 把任何数字串包成 `e3d<数字>`，于是 `E3D 版本: 2`（少写一位）、`e3d2024`（写成了
 /// 年份）、`e3d999` 全都变成一个「版本」，与项目数据一比必然不一致——而这条警告
-/// 说「差异里混进了版本错配」，会把人引到错误的方向。认不出就是认不出，交给
 /// `PROVENANCE.txt` 的下一行或「无法校验」那句话。
 pub fn normalize_e3d_version(raw: &str) -> Option<String> {
     let text = raw.trim().to_ascii_lowercase();
@@ -192,10 +183,8 @@ pub fn normalize_e3d_version(raw: &str) -> Option<String> {
 }
 
 /// 当前项目数据用的 E3D 版本（归一后）。配置了 `e3d_version` 就用它，否则与 schema 加载的默认同一口径。
-///
 /// GitHub #169：配置读失败**不再**静默退回默认版本。`DbOption.toml` 读不出来时，
 /// 「项目数据是 3.1」这句话只是猜的——而这条猜出来的版本会拿去和基准比，猜错就
-/// 会把一份本来同版本的基准判成版本错配。读失败时退回默认，但把失败原因说清楚
 /// （走 `log::warn!` + `eprintln!` 双打，与文件里其它「退化要说出来」的地方同口径）。
 pub fn project_e3d_version() -> String {
     let fallback = || {
@@ -252,7 +241,6 @@ fn version_from_provenance_text(text: &str) -> Option<String> {
 }
 
 /// 在 `dir` 里找版本标记：先看本模块写的 JSON，再看人写的 `PROVENANCE.txt`。
-///
 /// GitHub #169：JSON 在、但里面的版本写法认不出来时**继续看 `PROVENANCE.txt`**，不再
 /// 直接返回 `None`。以前 `?` 在那一句上，一份手写坏的 `baseline-provenance.json`
 /// （比如 `"e3d_version": "2"`）会把同目录里明明写对了的 `PROVENANCE.txt` 一起挡掉，
@@ -300,7 +288,6 @@ pub fn write_marker(dir: &Path, provenance: &BaselineProvenance) -> std::io::Res
 }
 
 /// 校验基准版本：`baseline_dir` 给了就看它，否则看产物目录根（`--stage compare` 复用旧产物时，
-/// 上一轮导出留下的标记就在那里）。
 pub fn check(
     out_root: &Path,
     baseline_dir: Option<&Path>,
@@ -341,7 +328,6 @@ mod tests {
     }
 
     /// GitHub #126：基准目录里的 `PROVENANCE.txt`（`_deploy` 里那一份就是它）与项目数据版本不一致时，
-    /// 校验给得出结论与那一句告警；一致时没有那一笔；没有标记的旧基准照跑、给一句「无法校验」。
     #[test]
     fn the_baseline_version_marker_is_read_and_compared_with_the_project_version() {
         assert_eq!(normalize_e3d_version("e3d210").as_deref(), Some("e3d210"));
@@ -370,7 +356,6 @@ mod tests {
         );
         assert!(read.project.unwrap().starts_with("AMS 项目 E3D 2.1 数据"));
 
-        // 3.1 的项目数据配 2.1 的基准：结论是不一致，那一笔带两边的版本与标记来源。
         let mismatched = check(&dir, Some(&dir), "e3d31");
         assert_eq!(
             mismatched.verdict(),
@@ -394,13 +379,11 @@ mod tests {
         );
         assert_eq!(mismatched.unmarked_note(), None);
 
-        // 同一个版本：没有那一笔，也没有「无法校验」的提示。
         let matched = check(&dir, Some(&dir), "e3d210");
         assert_eq!(matched.verdict(), VersionVerdict::Match);
         assert_eq!(matched.mismatch(), None);
         assert_eq!(matched.unmarked_note(), None);
 
-        // 没有标记的旧基准：照跑，提示无法校验（点名找过的位置）。
         let empty = temp_dir("unmarked");
         let unmarked = check(&empty, Some(&empty), "e3d210");
         assert_eq!(unmarked.verdict(), VersionVerdict::Unmarked);
@@ -431,15 +414,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&empty);
     }
 
-    /// GitHub #169：认不出的写法不许被包成 `e3d<数字>`。`2`（少写一位）、`2024`（写成
     /// 年份）、`999` 都不是版本，包成版本之后与项目数据一比必然不一致——那条警告会说
-    /// 「差异里混进了版本错配」，把人引到错误的方向。
     #[test]
     fn only_the_two_real_generations_normalize_to_a_version() {
         for raw in ["2", "e3d2", "2024", "e3d2024", "999", "e3d999", "0", "1", ""] {
             assert_eq!(normalize_e3d_version(raw), None, "{raw:?} 不该被认成版本");
         }
-        // 白名单原样保留：两代的几种写法都认。
         for (raw, want) in [
             ("210", "e3d210"),
             ("21", "e3d210"),
@@ -483,7 +463,6 @@ mod tests {
             "读到的是 PROVENANCE.txt 那一份，不许把坏 JSON 的字段混进来"
         );
 
-        // 结论是「不一致」，不是「没有标记」——这两句话对使用者的含义完全不同。
         let verdict = check(&dir, Some(&dir), "e3d31");
         assert_eq!(
             verdict.verdict(),
@@ -506,8 +485,6 @@ mod tests {
     }
 
     /// GitHub #169：`project_e3d_version` 读的是配置。配置项写了个认不出的值时不许
-    /// 静默退回默认（那会让一份本来同版本的基准被判成版本错配），要说出来。
-    /// 这条钉源码——真正触发要改 `DB_OPTION_FILE` 指向的配置，那是进程级副作用。
     #[test]
     fn an_unrecognized_configured_version_is_announced_not_silently_defaulted() {
         let source = include_str!("baseline.rs");
@@ -516,8 +493,7 @@ mod tests {
             .expect("project_e3d_version 未找到")
             .1
             .split_once("\n}\n")
-            .expect("函数以 } 收口")
-            .0;
+            .expect("函数以 } 收口").0;
         assert!(
             !body.contains(".ok()\n        .flatten()"),
             "配置读取错误不许被 .ok().flatten() 吞掉: {body}"

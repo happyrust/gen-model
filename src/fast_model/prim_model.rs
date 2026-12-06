@@ -11,9 +11,6 @@ use aios_core::prim_geo::polyhedron::Polygon;
 use aios_core::prim_geo::*;
 use aios_core::shape::pdms_shape::{BrepShapeTrait, PlantMesh, VerifiedShape};
 use bevy_transform::components::Transform;
-use glam::Vec3;
-use parry3d::bounding_volume::Aabb;
-use parry3d::math::Isometry;
 use std::collections::HashMap;
 use std::mem::take;
 use std::sync::Arc;
@@ -32,12 +29,6 @@ fn invalid_brep_message(
 }
 
 /// 坏基本体与坏布尔是同一件事：记进 [`geom_error`](crate::data_interface::geom_error)
-/// 这本账，然后跳过这一件，剩下的照常生成。
-///
-/// 这里曾经按 `targeted` 分叉——定向生成撞上一个坏基本体就 bail 掉整个生成根。
-/// `targeted` 是请求模式（`debug_root_refnos.is_some()`）而不是正确性边界：源库里
-/// 一个零尺寸的空 NCYL 因此让整棵 FRMW 常驻 500，同一份数据换个入口跑却只是少一
-/// 件。数据坏了重试多少次都一样坏，记下来比把整根拖垮有用。
 /// 控制台那行走 `println!` 而不是 `log::warn!`：`serve` 路径没有装 log 后端，
 /// `log` 宏的输出一个字也落不到日志文件里，布尔那条链同样是 `println!`。
 async fn skip_bad_primitive(target: &str, noun: &str, message: &str) {
@@ -81,10 +72,7 @@ pub async fn gen_prim_geos(
                 let refno = all_refnos[j];
                 // println!(
                 //     "正在处理基本体的模型，索引：{}, 当前参考号：{}, 剩余: {}",
-                //     j,
-                //     refno.to_string(),
                 //     processed_cnt.lock().await.to_owned()
-                // );
                 *processed_cnt.lock().await -= 1;
                 let mut trans_origin = match aios_core::get_world_transform(refno).await {
                     Ok(Some(transform)) => transform,
@@ -122,10 +110,8 @@ pub async fn gen_prim_geos(
                 let neg_limit_size: Option<f32> = if shared::is_negative_noun(cur_type) {
                     // if let Some(parent_inst) = shape_insts_data.inst_info_map.get(&attr.get_owner()) {
                     //     parent_inst
-                    //         .aabb
                     //         .map(|x| x.bounding_sphere().radius * 4.0)
                     // } else {
-                    //负实体默认的最大大小，不能超过
                     Some(1000_000.0)
                     // }
                 } else {
@@ -167,9 +153,7 @@ pub async fn gen_prim_geos(
                                 .unwrap_or_default();
                         // dbg!(index_loops.len());
                         // let tmp_refnos = index_loops.iter().map(|x| x.get_owner()).collect::<Vec<_>>();
-                        // dbg!(&tmp_refnos);
                         // dbg!(tmp_refnos.len());
-                        //按照 owner 进行分组，生成hashmap
                         let index_map = index_loops.iter().fold(HashMap::new(), |mut map, x| {
                             let owner = x.get_owner();
                             let vx_refnos = x.get_refno_vec("VXREF").unwrap_or_default();
@@ -364,10 +348,8 @@ mod tests {
         );
     }
 
-    /// 2026-08-21 现场：源库里 `24381/38635` 是一个没名字也没尺寸的空 NCYL
     /// （`DIAM`/`HEIG` 都缺省成 0），OCC 建不出合法 BREP。定向生成为此 bail 掉整个
     /// 生成根，7997 sweep 里 FRMW `24381/38614` 就常驻 500、`regen_root` 连撞 5 次成
-    /// 死信；同一份数据走全量入口却只是少画一件。请求模式不是正确性边界，坏数据
     /// 一律记账后跳过——与布尔那条链（`manifold_bool.rs` 的 `note_skip`）同一纪律。
     #[test]
     fn bad_primitive_data_is_ledgered_and_skipped_instead_of_failing_the_root() {
@@ -400,14 +382,11 @@ mod tests {
         // 账本之外还得在控制台留一行：`serve` 没装 log 后端，`log::warn!` 落不下来。
         let helper = body
             .split_once("async fn skip_bad_primitive")
-            .expect("skip helper")
-            .1;
+            .expect("skip helper").1;
         assert!(
             helper.contains("println!(\"基本体跳过"),
             "跳过必须同时进控制台与账本: {helper}"
         );
-
-        // 读不到就是读不到，与"读到了但数据是坏的"不是一回事：查询失败仍然硬失败。
         assert_eq!(
             body.matches("anyhow::bail!").count(),
             3,

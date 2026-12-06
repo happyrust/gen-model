@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -8,7 +7,6 @@ use std::time::{Duration, Instant};
 use aios_core::options::DbOption;
 use chrono::Local;
 use futures::FutureExt;
-use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
 use crate::data_interface::batch_scheduler::{BatchScheduler, DispatchOutcome, FrozenBatch};
@@ -21,23 +19,11 @@ use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::data_interface::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::data_interface::tidb_manager::AiosDBManager;
 
-
 use super::{DATA_BATCH_PARK_AFTER, MAX_ATTEMPTS, data_batch_failure_blocker, data_batch_park_after, ledger_failure_sentence, mark_generation_failed};
 
 /// 空闲轮 panic 账本：同一句话连撞了几轮、一共几次、最近一次长什么样。
-///
 /// 为什么需要它：现场 2026-08-08 那份日志里，`range end index 172 out of range for
 /// slice of length 168` 逐字相同地刷了 46 次，间隔正好一个 [`IDLE_WAKE`]——一个确定
-/// 性 panic 每 30 秒重演一次，把真正该被看见的东西全顶出了屏幕。而这条路上**一个
-/// 计数都没有**：panic 被 [`isolate_panic`] 接住就回主循环，没有任何账管它。
-/// 重试第 2 轮和第 46 轮是同一件事，只是没人喊停。
-///
-/// 上限：同一句话连撞 [`MAX_ATTEMPTS`] 轮就不再跑空闲轮。复活条件
-/// 也对齐「来了新东西就归零」——真跑过一个批次就重新开始；换了一句 panic 是另一个
-/// 故障，计数从头算。
-///
-/// 停跑是有代价的（房间收敛与范围重扫都在空闲轮里），所以它必须在外面看得见，
-/// 而不是只留一行滚走的日志：账本随 `/health` 的 `idle_round_panic` 一起摆出去。
 pub(crate) struct IdlePanicLedger {
     pub(crate) total: u64,
     pub(crate) streak: u32,
@@ -105,18 +91,14 @@ pub fn idle_round_panic_snapshot() -> Option<serde_json::Value> {
 }
 
 /// 一个库为什么停了自动重跑。**停法只有一套**——记进 [`BatchFailureLedger`]、挂本库的阶段阻断、重扫与稳态补偿
-/// 都不再排它——这里只记是哪一种原因把它送进来的，好让人知道该修什么、用哪条路解除。三种原因谁先到谁算。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParkCause {
     /// 数据窗口没收口（或带数据窗口的任务没跑到数据步）。
     DataBatch,
     /// `ModelOnly` 失败，而且没有一根还会按退避重试：失败的根都已判死（同错连败
-    /// `model_root_ledger::DEAD_ROOT_STREAK` 次），或败在没有逐根的账可托付的地方（冻结重扫、规划、收尾那一笔）。
-    /// 见 [`data_failure_booking`]。
     ModelOnly,
     /// 整库重排（起点 0 的 `ModelOnly`）连着失败到了 `options::model_whole_library_retry_limit`（缺省 3）。
     /// 败在还会重试的根上本来不停跑，但这种库每次重试都把全库重算一遍，所以另设这道次数上限
-    /// （[`note_whole_library_failure`] / [`capped_booking`]）。
     WholeLibraryRetryLimit,
 }
 
@@ -132,10 +114,6 @@ impl ParkCause {
 
     /// 怎么解除。三种原因清的都是同一本账，「人工」那一条现在也是同一条：`POST /api/v1/update/execute` 是通用的
     /// 「再试一次」（2026-11-12）。数据窗口失败的库还有窗口可跑，它清账并重跑窗口；模型侧停下来的库数据多半已经
-    /// 追平——它在「已是最新」早退之前同样清账、清失败根的退避（`manual_update::release_model_retry`），模型补算随
-    /// 这次执行重新排队（`startup_reconcile::reconcile_model_catch_up`）。此前那条早退在清账之前，模型侧停下来的库
-    /// 人工执行解不开，只能整库重排；整库重排（`model_full_rebuild_enabled` 缺省开着）仍然可用——它从头重算全库，
-    /// 排的任务不过 park 那道闸，成了就清账。
     pub fn unblock(self) -> [&'static str; 3] {
         match self {
             Self::DataBatch => [
@@ -177,16 +155,11 @@ pub(crate) struct BatchFailureEntry {
     /// 连败期间观察到的窗口右端。右端前进 = 有人保存了新会话，旧账作废。
     pub(crate) end_sesno: i32,
     /// 记这一次时生效的停跑上限：连着失败到这个数就停（[`data_batch_park_after`]：Meta 相 3，其余 1）。
-    /// 存下来，判停与 `/health` 就不必再去问这个库是哪一相的。
     pub(crate) park_after: u32,
     pub(crate) last_reason: String,
     pub(crate) first_at: String,
     pub(crate) last_at: String,
     /// 本次 park 生效以来，「不再自动重跑」这件事有没有被落盘报过。
-    ///
-    /// 重扫每个对账周期（默认 300s）都会再问一次 park，而答案在解除之前恒为是：
-    /// 不记这一位，一个坏库一天能往 `logs/` 里灌近 300 行同样的话，真正要看的
-    /// 那条失败原因会被冲得找不着。
     pub(crate) park_announced: bool,
     /// 还没到停跑次数时，下一次自动重试最早什么时候（ADR-110：必备数据库第 1 次失败后 10 秒、第 2 次后 30 秒，
     /// [`note_batch_failure`] 填）。到期之前发现轮不重排这个库（[`batch_failure_backoff`]）：不记这一格，失败之后紧跟着的
@@ -237,7 +210,6 @@ pub(crate) struct ParkedVerdict {
     /// 为什么停的（[`ParkCause`]）。
     pub cause: ParkCause,
     /// 本轮是不是这次 park 的**第一次**报出。只有它为真时才该落盘，见
-    /// [`BatchFailureEntry::park_announced`]。
     pub first_notice: bool,
     pub end_sesno: i32,
     pub last_reason: String,
@@ -246,21 +218,11 @@ pub(crate) struct ParkedVerdict {
 }
 
 /// 数据批次失败账本（进程内，dbnum → 失败详情）。
-///
 /// 批次失败后 `mark_failed` 只给当前 epoch 挂一条阻断（只挡肇事库，ADR-094 D1），而周期对账重扫
-/// （`AIOS_WATCH_RECONCILE_SECS`，默认 300s）会装新 epoch，把水位没动的库重新入队。
 /// 数据批次不自动重试：同一 dbnum 在窗口右端没有前进时，第一次失败
 /// （[`DATA_BATCH_PARK_AFTER`]）就停，失败原因写入 `logs/batch-failures-*.jsonl`。
 /// 重扫侧不再自动入队（park），改记 manifest blocker，让阶段可见地不就绪。
-/// 复活：文件长出新会话（右端前进，[`Self::parked_streak`] 顺带清账）或人工执行
 /// （POST /update/execute：有窗口可跑的库 → [`reset_batch_failure`]；数据已是最新的库 →
-/// [`release_batch_failure`]，2026-11-12 起）。成功一次即清零。重启即清零。
-///
-/// 账里另有一栏 [`Self::whole_library`]：整库重排（起点 0 的 `ModelOnly`）败在还会重试的根上时**不** park，
-/// 只在这一栏记次数；连着记到上限才转成上面那种 park（原因记 [`ParkCause::WholeLibraryRetryLimit`]）。两栏同生共死：
-/// 清账（成功、人工执行）与右端前进都一起清——停法、解除都只有一套。
-///
-/// [`DATA_BATCH_PARK_AFTER`]: DATA_BATCH_PARK_AFTER
 #[derive(Default)]
 pub(crate) struct BatchFailureLedger {
     pub(crate) entries: std::collections::HashMap<u32, BatchFailureEntry>,
@@ -298,7 +260,6 @@ impl BatchFailureLedger {
             .and_modify(|entry| {
                 if end_sesno > entry.end_sesno {
                     // 右端前进 = 有人保存了新会话，这是新一轮：连败从 1 数起，
-                    // 「不再自动重跑」那句也要允许被重新报一次。
                     entry.streak = 0;
                     entry.first_at = now.to_string();
                     entry.park_announced = false;
@@ -334,7 +295,6 @@ impl BatchFailureLedger {
     }
 
     /// 该 dbnum 在这个观察右端下是不是还在等退避到期：失败过、没到停跑次数、还会自动重试，但不是现在。只读。
-    ///
     /// 右端前进的旧账不算（有人存了新会话，该当场跑；账由 [`Self::parked_streak`] 清），已经停跑的不算（那是 park）。
     pub(crate) fn backoff(&self, dbnum: u32, file_latest_sesno: i32, now: Instant) -> Option<BackoffVerdict> {
         let entry = self.entries.get(&dbnum)?;
@@ -354,7 +314,6 @@ impl BatchFailureLedger {
     }
 
     /// 记一次整库重排失败（败在还会重试的根上、没 park 的那种），返回同右端连续第几次。
-    /// 右端比上次前进的按新一轮从 1 数起——与 [`Self::record_caused`] 同一条规矩。
     pub(crate) fn record_whole_library_failure(
         &mut self,
         dbnum: u32,
@@ -397,10 +356,7 @@ impl BatchFailureLedger {
     }
 
     /// 该 dbnum 在这个观察右端下是否已停跑自动重试。
-    ///
     /// 右端前进说明有人在动这个库——旧账当场作废并放行，这正是「新触发到来时
-    /// 清零重试」的兑现：watch 事件与对账重扫都汇入同一次整面扫描，能把 park
-    /// 解开的不是事件本身，而是文件里真的多了会话。
     pub(crate) fn parked_streak(&mut self, dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict> {
         let entry = self.entries.get_mut(&dbnum)?;
         if file_latest_sesno > entry.end_sesno {
@@ -424,7 +380,6 @@ impl BatchFailureLedger {
     }
 
     /// [`Self::parked_streak`] 的只读形态：同一条规矩（文件右端前进了的旧账不算停），但不清账、
-    /// 不动「首次告知」。账上有这个库就回这一页。
     pub(crate) fn peek(&self, dbnum: u32, file_latest_sesno: i32) -> Option<BatchFailurePeek> {
         let entry = self.entries.get(&dbnum)?;
         Some(BatchFailurePeek {
@@ -450,10 +405,7 @@ pub(crate) fn batch_failure_ledger() -> std::sync::MutexGuard<'static, BatchFail
 
 /// 重扫侧的 park 查询（见 [`BatchFailureLedger`]）：返回 `Some(..)` 表示该 dbnum
 /// 已经失败过且文件右端没有前进，本轮不要再自动入队。
-///
-/// **这个查询有副作用**：它顺手把「已经报过 park 了」记下来，所以调用方拿到的
 /// `first_notice` 每次 park 只会为真一次。查询与记账合一是有意的——分成两步就会
-/// 出现「问了但没记」的路径，那时落盘要么每 300s 一条、要么一条都没有。
 pub(crate) fn batch_failure_parked(dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict> {
     batch_failure_ledger().parked_streak(dbnum, file_latest_sesno)
 }
@@ -485,8 +437,6 @@ pub(crate) fn completed_apply_windows()
 }
 
 /// 记录刚收口的一笔 `ApplyWindow` 水位跃迁（`applied_before -> applied_after`），供
-/// `enqueue_discovered` 过滤掉在本次执行期间按旧水位扫出来的过期 `ApplyWindow`，避免
-/// 紧接着再排一笔 0 变更空任务覆盖真实 `partial` 回执。
 pub(crate) fn note_completed_apply_window(dbnum: u32, applied_before: i32, applied_after: i32) {
     if applied_after <= applied_before {
         return;
@@ -538,7 +488,6 @@ pub struct BatchFailurePeek {
 }
 
 /// [`batch_failure_parked`] 的只读窥视（Spec 041 的生成预检与节点入库接口用）：判法相同，账与「首次告知」
-/// 都不动——预检每点一次节点就问一次，不能替巡检把账清了、把那句「不再自动重跑」先报掉。
 pub(crate) fn peek_batch_failure(dbnum: u32, file_latest_sesno: i32) -> Option<BatchFailurePeek> {
     batch_failure_ledger().peek(dbnum, file_latest_sesno)
 }
@@ -563,10 +512,6 @@ pub(crate) struct ReleasedBatchFailure {
 
 /// [`reset_batch_failure`] 的带回执形态：清掉该库的连败账与整库重排的次数，并说清之前账上有什么；
 /// 两栏都没有它时什么都不做、回 `None`。
-///
-/// 给「数据已是最新」的库用（`manual_update::release_model_retry`，2026-11-12）：模型侧停下来的库数据多半已经
-/// 追平，人工执行此前在「已是最新」那里早退、清不到账——现在人工执行是通用的「再试一次」，早退之前先过这里。
-/// 有数据窗口可跑的库照旧走 [`reset_batch_failure`]（不需要回执：它的批次自己会出现在入队回执里）。
 pub(crate) fn release_batch_failure(dbnum: u32) -> Option<ReleasedBatchFailure> {
     let mut ledger = batch_failure_ledger();
     let entry = ledger
@@ -595,9 +540,7 @@ pub fn batch_failure_snapshot() -> Option<serde_json::Value> {
 }
 
 /// `/health.whole_library_retries` 用：整库重排连败的次数，逐 dbnum 一项；没有就是 `null`。
-///
 /// 与 [`batch_failure_snapshot`] 分两格：那一格里的每一项都是「已经停了」的库（面板按它列失败），
-/// 这一格是「还在自动重试、第几次了」——`capped` 为真的那些同时也在那一格里。
 pub fn whole_library_retry_snapshot() -> Option<serde_json::Value> {
     batch_failure_ledger().whole_library_snapshot()
 }
@@ -669,17 +612,6 @@ impl BatchFailureLedger {
 
 /// 这次批次终态要不要给当前 epoch 的数据阶段挂失败阻断（`mark_failed`，阻断只挡本库：
 /// [`data_batch_failure_blocker`]）并记一次数据批次连败。
-///
-/// 判据是**数据窗口本身**，不是任务终态标签：`Partial` 的定义是「有成功也有失败」，
-/// 数据批次 Failed + 某个交付单元成功同样折成 Partial——那种 Partial 数据没收口，
-/// 必须照旧阻断。反过来，数据 Applied 而模型/副作用失败的 Partial，失败都已落在
-/// 进程内的生成根账本里（按根退避重试、同错连败判死，`model_sesno` 不盖），
-/// 再给它挂数据阶段阻断只会让这个库按数据失败停跑、`data_ready` 一直为假，数据侧却
-/// 没有任何要重放的东西。
-///
-/// - `Some(Failed)`：水位没推进，阻断。
-/// - `Some(Applied | Skipped)`：数据侧已收口 / 有意跳过（异常由入队与冻结点
-///   自己记账，下轮重扫会重新裁决），不阻断。
 /// - `None`：没跑到数据步（冻结重扫失败、收口预检失败），Failed/Partial 都阻断。
 pub(crate) fn batch_failure_blocks_data_phase(state: TaskState, batch_status: Option<BatchStatus>) -> bool {
     match batch_status {
@@ -695,29 +627,13 @@ pub(crate) enum DataFailureBooking {
     /// 数据窗口没收口：挂数据阶段阻断、记一次连败（[`DATA_BATCH_PARK_AFTER`] 次即 park）。
     Record,
     /// `ModelOnly` 败在还会重试的根上：不挂阻断、不记连败，也不清账——它没碰数据窗口，这个库若还挂着
-    /// 更早的数据批次失败，那笔账并没有因此解决。
     Untouched,
     /// 数据窗口收口了（或任务整个成了）：连败账清零。
     Clear,
 }
 
 /// [`DataFailureBooking`] 的判据（GitHub #72 / ADR-090 D1：模型根失败按根退避重试，**不** park）。
-///
 /// `ModelOnly` 没有数据窗口，回执恒 `batch: None`。只按 [`batch_failure_blocks_data_phase`] 判的话，
-/// 它那格「没跑到数据步，保守阻断」会把「模型半边跑了、有根没生成成」也接走：一根失败，整库记进数据批次
-/// 连败账、第一次就 park，稳态补偿（`startup_reconcile::reconcile_model_catch_up`）从此被 park 那道闸挡住
-/// ——失败根的退避到了期也没人重排，同错连败判死（ISSUE-029）永远数不到，模型水位停在原地直到有新会话
-/// 或人工执行。2026-11-07 的 `model/rebuild` 注入一根失败就是这样停住的。
-///
-/// 所以 `ModelOnly` 另看 `retriable_root_failures`（[`retriable_root_failures`]）：本任务没生成成、
-/// 且生成根账本上**还在赶**的根数。只要有一根，重试节奏就有人管——它的退避没到期，稳态补偿不排；到期了
-/// 排一条，再败退避翻倍，同错连败到线判死——数据账原样不动。
-///
-/// 一根都没有时照旧走保守那一格，两种情形：
-/// - 没有逐根的账可托付的失败：冻结重扫、规划、前置动作、收尾那一笔（单元清单为空或全成）；
-/// - 失败的根都已判死。判死的根不在「还在赶」里、也不退避，而它只要还落在这一窗里，下一条 `ModelOnly`
-///   照样重算它、照样失败——不停跑的话稳态补偿每个对账周期空转一遍。判死就是「重试多少次都一样」的
-///   终态：停下来，等新会话或人工执行。
 pub(crate) fn data_failure_booking(
     intent: crate::data_interface::batch_queue::BatchIntent,
     state: TaskState,
@@ -741,10 +657,6 @@ pub(crate) fn data_failure_booking(
 }
 
 /// 单元清单里没生成成、且生成根账本上还在赶的根数（[`data_failure_booking`] 的输入）。
-///
-/// 「还在赶」= 账本上是 `Failed`：生成报错、刷盘放弃都在任务里记过一次，退避中没重算的原样留着，
-/// 它们都带着 `retry_at`，到期由稳态补偿重排。判死的（`Refused`）、账本上没有的（根号解析不出来，
-/// `mark_generation_failed` 只记日志）不算——没有人会按退避再试它们。
 pub(crate) fn retriable_root_failures(units: &[ModelUnitResult]) -> usize {
     use crate::data_interface::model_root_ledger as ledger;
     units
@@ -759,17 +671,7 @@ pub(crate) fn retriable_root_failures(units: &[ModelUnitResult]) -> usize {
 }
 
 /// 整库重排的次数上限，接在 [`data_failure_booking`] 后面（2026-11-11，用户定「连续几次失败后停下等人」）。
-///
-/// 模型水位从没盖过的库，稳态补偿每次重排都是整库（起点 0）。这种任务败在还会重试的根上时判 `Untouched`
 /// ——不停跑、按根退避重试——于是每等完一段退避就把整个库再算一遍（7997 一遍约 8 分钟）。`run` 是这次失败记账
-/// 之后的结果（[`note_whole_library_failure`]，只在「整库重排 + `Untouched`」时才有）：到了上限就改判 `Record`，
-/// 原因记 [`ParkCause::WholeLibraryRetryLimit`]，走的还是数据批次失败那一套停法；没到上限、不是整库重排的，原样不动。
-///
-/// 与「失败的根全部判死后停」（[`ParkCause::ModelOnly`]）是同一套停法的两种原因，谁先到谁算：缺省上限 3 比判死线
-/// （同错连败 5 次）小，所以从没盖过水位的库上先到的是这一条；盖过水位的库重试只重算欠账的根，不是整库重排，
-/// 不数这一条，仍由判死线管。
-///
-/// 第二格是 `Record` 时该记的原因；别的去向用不到它。
 pub(crate) fn capped_booking(
     booking: DataFailureBooking,
     intent: crate::data_interface::batch_queue::BatchIntent,
@@ -831,14 +733,9 @@ pub(crate) fn note_whole_library_failure_with_limit(
 
 /// 记一次数据侧失败，并写到控制台。设计库第一次就停自动重跑；必备数据库（`phase` 是 Meta）前两次不停
 /// （[`data_batch_park_after`]，ADR-110）：第 1 次失败后 10 秒、第 2 次后 30 秒各自动重试一次——账本上记下退避
-/// 到期的时刻（到期之前发现轮不重排它，[`batch_failure_backoff`]），并约一轮到期后的整面重扫把它重新排上
-/// （`essential_data::note_failed`，由 worker 主循环按时去扫）。
-///
-/// 停跑是有代价的（该库的水位差在下一个新会话或人工执行之前不再有人追），
 /// 所以必须在控制台与 `/health` 都看得见。持久那份是 `logs/batch-failures-*.jsonl`
 /// （`batch_failure_log`），它带着这里返回的次数；`parked` 与 `auto_retry_left` 按同一条上限的规矩填
 /// （`batch_failure_log::park_after_of`）。永久的 `window_block` 终态行随 `staging/attempts.rs` 一起退了
-/// （ADR-072 D5）。`cause` 是这次为什么停（[`ParkCause`]），决定控制台上那句「怎么解除」。
 pub(crate) async fn note_batch_failure(
     dbnum: u32,
     end_sesno: i32,
@@ -852,7 +749,6 @@ pub(crate) async fn note_batch_failure(
         ParkCause::ModelOnly | ParkCause::WholeLibraryRetryLimit => DATA_BATCH_PARK_AFTER,
     };
     // 记账与退避在同一把锁里做完：必备数据库没到停跑次数的失败要退避（ADR-110，第 1 次 10 秒、第 2 次 30 秒）。
-    // 分两次拿锁的话，中间那一瞬间别的发现轮来问，看到的是「没停、也没退避」，会当场把它重排上。
     let (streak, wait) = {
         let mut ledger = batch_failure_ledger();
         let streak = ledger.record_caused(
@@ -874,7 +770,6 @@ pub(crate) async fn note_batch_failure(
     let message = match cause {
         ParkCause::DataBatch if streak < park_after => {
             // 账本上的退避已经记下（到期之前发现轮不重排它）；这里约一轮到期后的整面重扫把它重新排上。先记账本、
-            // 后约重扫：约的那一轮扫到它时，账本上的退避一定已经到期。
             crate::data_interface::essential_data::note_failed(dbnum, streak);
             format!(
                 "dbnum={dbnum} 数据批次失败已记入失败日志（同右端第 {streak} 次，右端 {end_sesno} 未前进，上限 {park_after}）：\
@@ -900,7 +795,6 @@ pub(crate) async fn note_batch_failure(
 }
 
 /// 必备数据（Meta 相）达到停跑上限后只跳过并记录日志，不挂阶段阻断（不卡住后续 Design、库版本记录与部署）；
-/// 仍在自动重试期内的 Meta 库或非 Meta 库照常挂 `mark_failed`。
 pub(crate) fn record_failure_barrier(
     epoch_id: u64,
     park_cause: ParkCause,

@@ -1,9 +1,5 @@
 //! Shares one producer and its terminal result; cancelling a waiter leaves it running.
-use std::{
-    collections::HashMap,
-    future::Future,
-    sync::{Arc, Mutex, Weak},
-};
+use std::{ collections::HashMap, future::Future, sync::{Arc, Mutex, Weak}, };
 use tokio::sync::watch;
 
 type Outcome<T> = Arc<anyhow::Result<T>>;
@@ -15,9 +11,7 @@ pub struct Flights<T> {
 }
 impl<T> Default for Flights<T> {
     fn default() -> Self {
-        Self {
-            entries: Mutex::new(HashMap::new()),
-        }
+        Self { entries: Mutex::new(HashMap::new()), }
     }
 }
 
@@ -27,17 +21,12 @@ impl<T: Clone + Send + Sync + 'static> Flights<T> {
         F: Future<Output = anyhow::Result<T>> + Send + 'static,
     {
         let (flight, create) = {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             entries.retain(|_, value| value.strong_count() > 0);
             if let Some(flight) = entries.get(&key).and_then(Weak::upgrade) {
                 (flight, false)
             } else {
-                let flight = Arc::new(Flight {
-                    result: watch::channel(None).0,
-                });
+                let flight = Arc::new(Flight { result: watch::channel(None).0, });
                 entries.insert(key, Arc::downgrade(&flight));
                 (flight, true)
             }
@@ -72,9 +61,7 @@ impl<T: Clone + Send + Sync + 'static> Flights<T> {
 
 struct OutcomeError<T>(Outcome<T>);
 impl<T> std::fmt::Debug for OutcomeError<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("shared generation error")
-    }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("shared generation error") }
 }
 impl<T> std::fmt::Display for OutcomeError<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -144,9 +131,7 @@ mod tests {
         gate.notify_one();
         assert_eq!(
             flights
-                .run("same".into(), async { panic!("duplicate producer") })
-                .await
-                .unwrap(),
+                .run("same".into(), async { panic!("duplicate producer") }).await.unwrap(),
             7
         );
     }
@@ -163,9 +148,7 @@ mod tests {
     async fn panic_is_a_terminal_error_not_an_abandoned_waiter() {
         let flights = Flights::<usize>::default();
         let error = flights
-            .run("panic".into(), async { panic!("fixture panic") })
-            .await
-            .unwrap_err();
+            .run("panic".into(), async { panic!("fixture panic") }).await.unwrap_err();
         assert!(error.to_string().contains("generation producer failed"));
     }
     #[tokio::test]
@@ -175,8 +158,7 @@ mod tests {
             .run("error".into(), async {
                 Err(std::io::Error::new(std::io::ErrorKind::NotFound, "fixture missing").into())
             })
-            .await
-            .unwrap_err();
+            .await.unwrap_err();
         assert!(error.chain().any(|cause| {
             cause
                 .downcast_ref::<std::io::Error>()

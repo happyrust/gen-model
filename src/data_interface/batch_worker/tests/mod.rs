@@ -1,6 +1,5 @@
 use super::*;
 
-
 fn unit(root: &str, status: UnitGenStatus) -> ModelUnitResult {
     ModelUnitResult {
         dbnum: 8000,
@@ -22,13 +21,8 @@ fn unit(root: &str, status: UnitGenStatus) -> ModelUnitResult {
     }
 }
 
-
 /// 一次整库重排败在还会重试的根上之后，`run_one_batch` 收口时做的那几步（记一次、过上限、到上限就记进失败账）。
-async fn settle_whole_library_failure(
-    dbnum: u32,
-    end_sesno: i32,
-    limit: usize,
-) -> DataFailureBooking {
+async fn settle_whole_library_failure(dbnum: u32, end_sesno: i32, limit: usize) -> DataFailureBooking {
     let run = note_whole_library_failure_with_limit(dbnum, end_sesno, "3 根生成失败", limit);
     let (booking, cause) = capped_booking(
         DataFailureBooking::Untouched,
@@ -37,18 +31,11 @@ async fn settle_whole_library_failure(
     );
     if booking == DataFailureBooking::Record {
         let message = whole_library_cap_message(dbnum, run, "3 根生成失败");
-        note_batch_failure(
-            dbnum,
-            end_sesno,
-            &message,
-            cause,
-            crate::data_interface::initialization_phase::DataPhase::Design,
-        )
+        note_batch_failure(dbnum, end_sesno, &message, cause, crate::data_interface::initialization_phase::DataPhase::Design)
         .await;
     }
     booking
 }
-
 
 fn unit_task(attempts: u32, root_refno: &str) -> UnitTask {
     UnitTask {

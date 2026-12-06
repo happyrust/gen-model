@@ -46,18 +46,10 @@ use surrealdb::opt::auth::Root;
 
 /// 增量批次把 `execute_frozen_batch_body` 连同两层 `task_local` scope 一起内联
 /// await（`batch_worker.rs` 的 `window.scope(...)`）。debug 版不做 async 状态机
-/// 布局优化，这条复合 future 加上各层 poll 帧超过 std 默认的 2MB 线程栈，表现为
-/// `thread 'tokio-rt-worker' has overflowed its stack`——服务能起、/health 全绿，
 /// 直到真有增量要应用才当场死。release 压得下，所以 `#[tokio::main]` 一直没出事。
-///
-/// 取值对齐 `fast_model/mesh_generate.rs` 给 `gensec-spro-regression` 线程的 64MB：
-/// 栈是保留地址空间、按页提交，多留不花实际内存。
 const RUNTIME_STACK_SIZE: usize = 64 * 1024 * 1024;
 
 /// 增量服务的命令行面。
-///
-/// **无子命令 = 起服务**。仓内所有脚本、`l3_suite` 夹具与部署包都是裸调这个
-/// 二进制的，这条默认行为是硬约束，不是便利。
 #[derive(clap::Parser)]
 #[command(
     name = "aios-database",
@@ -76,14 +68,10 @@ enum Command {
     /// 打印可用于发布与二进制补丁追踪的完整构建身份。
     Version(VersionArgs),
     /// 取本机服务的增量链路追踪。纯客户端，走 HTTP，不拿实例锁。
-    ///
     /// 不拿锁是关键：`run_app` 一上来就 `acquire_process_instance_lock`，若这个
-    /// 子命令也走那条路，服务跑着时它根本执行不了——而那正是唯一想用它的时候。
     Trace(TraceArgs),
     /// 批量 RVM 对拍：给库号与 E3D 连接信息，自动枚举 SITE / APPLDW 根（`--unit zone` 时再按 ZONE
     /// 划成比对单元），E3D TTY 导基准、生成、比对、汇总。与服务一样按工作目录读 `DbOption.toml`；
-    /// 不拿实例锁，服务跑着也能用。
-    ///
     /// 全部根都是 pass / empty 时退出码 0，否则 1；明细在 `<out>/summary.json`。
     RvmCheck(RvmCheckArgs),
     /// 查库里的 RVM 对拍结果（`rvm_check_run` / `rvm_check_mismatch` / `rvm_check_element`）。直接连
@@ -102,7 +90,6 @@ enum RvmCheckQueryKind {
     /// 差异按原因种类计数，多的在前。
     Reasons,
     /// 构件级结果（`rvm_check_element`）：一个带几何的构件一行，通过的也有。`--refno` 给构件自己的
-    /// refno，取它那一行加记在它名下的派生件（隐式管身）。
     Elements,
     /// 构件级结果按判档计数，按运行与单元分组；每组的 counts 与运行记录里的 counts 同一个形状。
     ElementGrades,
@@ -126,7 +113,6 @@ struct RvmCheckQueryArgs {
     #[arg(long, value_name = "REF")]
     unit_refno: Option<String>,
     /// 判档：exact / chord / reference_artifact / film / off / only_baseline / only_generated /
-    /// unkeyable_baseline / unkeyable_generated / centreline_only / container_*（elements、element-grades）。
     #[arg(long)]
     grade: Option<String>,
     /// 只看通过的 / 没通过的（elements、element-grades）。
@@ -214,18 +200,13 @@ struct RvmCheckArgs {
     #[arg(long, value_delimiter = ',', value_name = "REF")]
     only: Vec<String>,
     /// 比对范围：`node:<refno>` 只比这个节点自己（不下探）；`subtree:<refno>` 比它整棵子树；
-    /// 不给 = 整个根（现状）。选中的 refno 必须落在 `--only` 选出的根里，否则报错退出。
-    ///
-    /// 与 `--only` 分工不同：`--only` 选「哪些根进这批」，`--scope` 选「这些根里比哪一块」。
     #[arg(long, value_name = "node:REF|subtree:REF")]
     scope: Option<String>,
     /// 只取 SITE 类型的根（缺省 SITE + APPLDW，两类合起来才是整库）。
     #[arg(long)]
     site_only: bool,
     /// 比对单元。`zone`：SITE / APPLDW 下的每个 ZONE 各成一个单元（APPLDW 下经 APPLDA、APPDAR
-    /// 两层才到 ZONE；不在任何 ZONE 里的子节点各成一个兜底单元），每个单元单独用 E3D 导基准、
     /// 单独生成即比对、不写 generated.rvm。只支持 --stage full / export。
-    /// `--only` 可以点名单元，也可以点名上级 SITE / APPLDW（选中它下面的全部单元）。
     #[arg(long, value_enum, default_value_t = RvmCheckUnit::Root)]
     unit: RvmCheckUnit,
     /// 只列出比对单元（写 `<out>/units.json`，打印每个上级根划出多少单元），不碰 E3D、不生成。
@@ -265,14 +246,11 @@ struct RvmCheckArgs {
     #[arg(long, value_name = "DIR")]
     install_dir: Option<PathBuf>,
     /// 项目父目录（缺省 DbOption.toml 的 project_path）。
-    ///
     /// **它只管一部分**：预检的路径检查、项目的 evars 文件、E3D 导出基准的会话，以及生成时按库号找被引用的库
     /// （`<项目>/<码>000`）。枚举根（WORLD 下的 SITE / APPLDW）、模型树、根所在的设计库文件由配置的
     /// `project_path`（加 `project_search_paths`）决定，**不看这个参数**。
-    ///
     /// 给的目录与配置的 `project_path` 不是同一个目录时（只比字面：斜杠方向、大小写、末尾分隔符不算差别），
     /// 启动时在 stderr 告警，`summary.json` / `summary.txt` / 每根的 `run.json` 与入库的运行行里记下两个目录。
-    /// 两处若是内容不同的两份项目数据，根的设计库来自一份、基准和被引用的库来自另一份，比出来的差异不可信。
     #[arg(long, value_name = "DIR")]
     projects_dir: Option<String>,
     /// 项目目录名（缺省 DbOption.toml 的 project_name）。
@@ -296,7 +274,6 @@ struct RvmCheckArgs {
     no_store: bool,
     /// 生成即比对：成员流直喂流式对拍，`generated.rvm` 不必为对拍而写。
     /// 每个根先等它的基准就位（--baseline-dir 放好，或 E3D 导出完）再生成，缺基准就不生成。
-    /// 只在 --stage full 成立；--unit zone 固定打开。
     #[arg(long)]
     fused_compare: bool,
     /// 子进程是否写 `generated.rvm`。不给：生成即比对时不写，其余照写。
@@ -304,11 +281,6 @@ struct RvmCheckArgs {
     #[arg(long, action = clap::ArgAction::Set, value_name = "BOOL")]
     emit_rvm: Option<bool>,
     /// 比对内存预算（MB），按根算：只管比对，不含生成占的内存。0 = 不设预算。
-    ///
-    /// 现状：这个值目前**只映射到 vendor 的核对窗口**（`RvmExportOptions.compare_window_bytes`），
-    /// 也就是待判成员攒满即并发判一批的那个窗口；预算切分（按预算切批）与超预算拒收都还没实现，
-    /// 要等 vendor 暴露摘要大小与记账。所以 0 的当前行为是：核对窗口取 256MB，负载全在内存。
-    /// 旧名 `--compare-window-mb` 保留作 alias，脚本不必立刻改。
     #[arg(
         long = "compare-memory-mb",
         alias = "compare-window-mb",
@@ -325,7 +297,6 @@ struct RvmCheckArgs {
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     emit_compare: bool,
     /// 生成子进程的 rayon 线程数：0 = 逻辑核数（不设上限）。
-    /// 批量层原样传给每个子进程，由子进程建全局池时使用。
     #[arg(long, default_value_t = 0, value_name = "N")]
     threads: usize,
     /// 内部用：子进程模式，只生成 --only 指定的根。
@@ -343,7 +314,6 @@ struct ServeArgs {
     auto_initialize_new_dbnums: bool,
 
     /// **调试用**：把本轮数据批次的检查圈到这些 dbnum，并全程追踪它们。
-    ///
     /// 逗号分隔（`7998,8000`）。SYS meta 不受限——MDB 的成员名单存在那些库里。
     /// 这不是运行策略，所以它只能从命令行来，进不了配置文件。开启后 `/health`、
     /// 每一份 preview / execute 回执都会明说本进程是跛的。
@@ -351,11 +321,9 @@ struct ServeArgs {
     debug_dbnum: Option<String>,
 
     /// **调试用**：把增量摄入的数据批次圈到这些 dbnum，不带追踪。
-    ///
     /// 逗号分隔（`7998,8000`）。SYS meta 不受限——MDB 的成员名单存在那些库里。
     /// 压过 `DbOption.toml` 的 `watch_dbnums`；与 `--debug-dbnum` 各管各的，两个
     /// 都给就两道门都要过。开启后启动横幅、`/health`、每一份 preview / execute
-    /// 回执都会明说本进程的监听范围被收窄了。
     #[arg(long, value_name = "N[,N...]")]
     watch_dbnum: Option<String>,
 }
@@ -389,10 +357,6 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // 全局 rayon 池（`room_model` / `db_model` 的 `par_iter`）与几何私有池同样给 64MB 栈（GitHub #78）：
     // 默认 2MB，而发布包不像仓内脚本那样设 `RUST_MIN_STACK`。必须在第一次 `par_iter` 之前建。
-    //
-    // 建池挪到 `Cli::parse()` 之后：`--threads` 要能决定池大小，而全局池只能建一次
-    // （`build_global` 重复调用返回 Err，下面照旧用 `let _ =` 吞掉）。只有 `rvm-check`
-    // 有这个旋钮，其它子命令按 0 走默认线程数。
     let threads = match &cli.command {
         Some(Command::RvmCheck(args)) => args.threads,
         _ => 0,
@@ -415,7 +379,6 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(raw) = serve.debug_dbnum.as_deref() {
         // 拼错的取值直接失败，不回落。悄悄吞成「全范围」看起来像参数没生效，吞成
-        // 「空集」看起来像什么都没跑，两种都要人再花一轮才发现是自己手误。
         let dbnums = aios_database::data_interface::debug_scope::parse_dbnums(raw)
             .map_err(|message| anyhow::anyhow!(message))?;
         println!(
@@ -480,11 +443,7 @@ fn run_rvm_check(args: RvmCheckArgs) -> anyhow::Result<()> {
             .join(chrono::Local::now().format("%Y%m%d-%H%M%S").to_string())
     });
 
-    let scope = args
-        .scope
-        .as_deref()
-        .map(batch::ScopeArg::parse)
-        .transpose()?;
+    let scope = args.scope.as_deref().map(batch::ScopeArg::parse).transpose()?;
 
     if args.child {
         anyhow::ensure!(args.dbnum.len() == 1, "--child 只接受一个 --dbnum");
@@ -540,9 +499,7 @@ fn run_rvm_check(args: RvmCheckArgs) -> anyhow::Result<()> {
 
 /// 查库里的对拍结果。同步跑完：自己连一次库、只读，不进 tokio、不拿实例锁。
 fn run_rvm_check_query(args: RvmCheckQueryArgs) -> anyhow::Result<()> {
-    use aios_database::rvm_check::store::{
-        ElementFilter, MismatchFilter, Query, RunFilter, query_blocking,
-    };
+    use aios_database::rvm_check::store::{ElementFilter, MismatchFilter, Query, RunFilter, query_blocking};
 
     let runs = || RunFilter {
         refno: args.refno.clone(),
@@ -630,11 +587,7 @@ fn print_version(args: &VersionArgs) -> anyhow::Result<()> {
 
 /// 走 curl 而不是引一个 HTTP 客户端依赖：仓内已有先例
 /// （`l3_suite` 的健康等待、`fixture.rs` 的服务探活都用它），为一个诊断子命令
-/// 往服务二进制里塞一整套 TLS 栈不划算。
-///
 /// Windows 上必须点名 `curl.exe`（PowerShell 的 `curl` 是 Invoke-WebRequest
-/// 别名，虽然 CreateProcess 不走别名，点名后缀是仓内既有惯例）；部署目标
-/// CentOS 7 上没有 `.exe`，写死会让这个子命令在服务器上必挂（2026-08-18 审核 P3）。
 #[cfg(windows)]
 const CURL: &str = "curl.exe";
 #[cfg(not(windows))]
@@ -649,11 +602,7 @@ fn fetch_trace(args: &TraceArgs) -> anyhow::Result<()> {
             format!("http://{endpoint}")
         }
     });
-    let mut url = format!(
-        "{}/api/v1/trace?limit={}",
-        base.trim_end_matches('/'),
-        args.limit
-    );
+    let mut url = format!("{}/api/v1/trace?limit={}", base.trim_end_matches('/'), args.limit);
     if let Some(dbnum) = args.dbnum {
         url.push_str(&format!("&dbnum={dbnum}"));
     }
@@ -702,100 +651,3 @@ fn test_time() {
     );
 }
 
-/// 将 all_attr_info.bin 文件转成 json
-#[test]
-#[ignore = "manual converter: requires all_attr_info.bin in the working directory"]
-fn test_turn_bin_into_json() {
-    let mut file = File::open("all_attr_info.bin").unwrap();
-    let mut data = vec![];
-    file.read_to_end(&mut data).unwrap();
-    let map = bincode::deserialize::<PdmsDatabaseInfo>(&data).unwrap();
-    let json = serde_json::to_string(&map).unwrap();
-    let mut new_file = File::create("all_attr_info_1.json").unwrap();
-    new_file.write_all(&json.into_bytes()).unwrap();
-}
-
-#[cfg(test)]
-mod tests {
-    use aios_core::geometry::ShapeInstancesData;
-    use aios_core::options::DbOption;
-    use aios_core::pdms_types::{CataHashRefnoKV, RefnoEnum};
-    use aios_core::pe::SPdmsElement;
-    use aios_database::fast_model::cata_model::gen_cata_geos_with_tracing;
-    use dashmap::DashMap;
-    use flume::unbounded;
-    use glam::Vec3;
-    use std::sync::Arc;
-
-    #[tokio::test]
-    #[cfg(feature = "profile")]
-    async fn test_gen_cata_geos_with_tracing() {
-        println!("Starting gen_cata_geos tracing test with profile feature enabled");
-
-        // Initialize sample data for testing
-        let db_option = Arc::new(DbOption::default());
-        let target_cata_map = Arc::new(DashMap::new());
-
-        // Add some sample data to test with
-        // This is just an example - you'll need to replace with real data for your test
-        target_cata_map.insert(
-            "sample_hash".to_string(),
-            CataHashRefnoKV {
-                cata_hash: "sample_hash".to_string(),
-                group_refnos: vec![RefnoEnum::default()],
-                exist_inst: false,
-                ptset: None,
-            },
-        );
-
-        let branch_map = Arc::new(DashMap::new());
-        let sjus_map_arc = Arc::new(DashMap::new());
-
-        // Create a channel to receive shape instances data
-        let (sender, receiver) = unbounded();
-
-        // Run gen_cata_geos with tracing enabled
-        let result = gen_cata_geos_with_tracing(
-            db_option,
-            target_cata_map,
-            branch_map,
-            sjus_map_arc,
-            sender,
-        )
-        .await;
-
-        println!("gen_cata_geos result: {:?}", result);
-
-        // For testing purposes, drain the receiver
-        while let Ok(_) = receiver.try_recv() {}
-
-        println!("Trace file generated at chrome_trace_cata_model.json");
-        println!("You can open this file in Chrome at chrome://tracing");
-    }
-
-    #[tokio::test]
-    #[cfg(not(feature = "profile"))]
-    async fn test_gen_cata_geos_with_tracing() {
-        println!("Starting gen_cata_geos tracing test without profile feature");
-        println!("Note: For full tracing functionality, enable the 'profile' feature");
-
-        // Initialize minimal test data
-        let db_option = Arc::new(DbOption::default());
-        let target_cata_map = Arc::new(DashMap::new());
-        let branch_map = Arc::new(DashMap::new());
-        let sjus_map_arc = Arc::new(DashMap::new());
-        let (sender, _) = unbounded();
-
-        // Run gen_cata_geos with tracing disabled
-        let result = gen_cata_geos_with_tracing(
-            db_option,
-            target_cata_map,
-            branch_map,
-            sjus_map_arc,
-            sender,
-        )
-        .await;
-
-        println!("gen_cata_geos result: {:?}", result);
-    }
-}

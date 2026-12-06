@@ -1,15 +1,6 @@
 //! 一个节点两版之间的**属性净差**（plant3d-web ADR 0066 第四条 `element/attribute-diff` / 词条「属性净差」）。
-//!
 //! 与 [`crate::fast_model::attribute_history`] 的分工：时间线说的是 **谁在哪一版改了什么**（逐会话一行）；
-//! 这条只回答 **A 与 B 两版之间它到底差在哪**——两个会话各钉一个 `DbSet`，属性面板同一个渲染器各出一次字
-//! （[`ElementAttributeService::read_pinned`]），字不同就是变了。不走历史投影、不要快照、不折时间线：
-//! 前端此前用 (A, B] 逐会话 before / after 折净差顶着，改过又改回去的要靠「两头一样就不算」补，
-//! 这里两端直接读终态，天然就是净差；成员增删 / 重排与 owner 改挂也给的是两端的真差，不再是「动过」一句提示。
-//!
-//! `impact` 仍走 [`modified_impact`] 同一把尺子（mesh / placement / noop），A 侧不存在 → `created` / `delivery`，
-//! B 侧不存在 → `deleted` / `tombstone`，两端都在且一字没差、影响也判不出 → `unchanged`。两端都不存在 404
 //! `REFNO_NOT_FOUND`；A 不早于 B 400 `INVALID_VERSION_PAIR`（与差异摘要同口径）。
-//! 两个会话集 + 两次渲染是毫秒级的活，不进缓存（ADR-081：按需算、不落库）。
 
 use std::path::Path;
 use std::time::Instant;
@@ -25,9 +16,7 @@ use crate::fast_model::attribute_history::{
     AttributeChange, MemberChanges, changed_count, diff_attribute_tables, diff_members, read_side,
 };
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::element_versions::{
-    SessionSets, impact_of, modified_impact, resolve_unit_root,
-};
+use crate::fast_model::element_versions::{ SessionSets, impact_of, modified_impact, resolve_unit_root, };
 use crate::fast_model::historical_model::source_service;
 use crate::fast_model::unit_versions::{UnitVersionImpact, UnitVersionsError};
 
@@ -88,9 +77,7 @@ pub struct AttributeDiffReport {
     pub warnings: Vec<String>,
 }
 
-fn refno_text(refno: RefNo) -> String {
-    format!("{}/{}", refno.word0, refno.word1)
-}
+fn refno_text(refno: RefNo) -> String { format!("{}/{}", refno.word0, refno.word1) }
 
 /// 入口。同步、重 I/O（两个会话集 + 两端各渲染一次属性表），调用方负责 `spawn_blocking`。
 pub fn attribute_diff(
@@ -103,11 +90,7 @@ pub fn attribute_diff(
     if refno.dbno() != dbnum {
         return Err(UnitVersionsError::new(
             "INVALID_REFNO",
-            format!(
-                "refno {} 属于 dbnum {}，不是请求的 dbnum {dbnum}",
-                refno_text(refno),
-                refno.dbno()
-            ),
+            format!("refno {} 属于 dbnum {}，不是请求的 dbnum {dbnum}", refno_text(refno), refno.dbno()),
         ));
     }
     let service = source_service()
@@ -120,33 +103,19 @@ pub fn attribute_diff(
 }
 
 /// A / B 都得在链上，且 A 链序在 B 之前（纯函数；与差异摘要同一口径、同一组错误码）。
-pub fn pair_positions(
-    chain: &[u32],
-    dbnum: u32,
-    a: u32,
-    b: u32,
-) -> Result<(usize, usize), UnitVersionsError> {
+pub fn pair_positions(chain: &[u32], dbnum: u32, a: u32, b: u32) -> Result<(usize, usize), UnitVersionsError> {
     let position = |sesno: u32| chain.iter().position(|candidate| *candidate == sesno);
     let (Some(pos_a), Some(pos_b)) = (position(a), position(b)) else {
         let missing = if position(a).is_none() { a } else { b };
-        return Err(UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("会话 {missing} 不在 dbnum {dbnum} 的会话链上"),
-        ));
+        return Err(UnitVersionsError::new("SESSION_NOT_FOUND", format!("会话 {missing} 不在 dbnum {dbnum} 的会话链上")));
     };
     if pos_a >= pos_b {
-        return Err(UnitVersionsError::new(
-            "INVALID_VERSION_PAIR",
-            format!("A 必须早于 B（链序）：A={a} B={b}"),
-        ));
+        return Err(UnitVersionsError::new("INVALID_VERSION_PAIR", format!("A 必须早于 B（链序）：A={a} B={b}")));
     }
     Ok((pos_a, pos_b))
 }
 
 /// 两端在不在 + 模型影响 + 可见差别数 → 去向与影响档（纯函数）。
-///
-/// 两端都在时：影响判不出且一字没差 = `unchanged`；影响判出来是 `Skip` 但字没差 = `modified` / `noop`
-/// （记录确实重写了，只是渲染出来的字一样——前端照实说「记录重写但字没变」）。
 pub fn classify(
     exists_a: bool,
     exists_b: bool,
@@ -184,10 +153,7 @@ fn compute(
     let chain = session_chain(source_file)
         .map_err(|e| UnitVersionsError::new("SESSION_TIME_UNAVAILABLE", format!("{e:#}")))?;
     let latest = chain.last().map(|stamp| stamp.sesno).ok_or_else(|| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("{} 的会话链是空的", source_file.display()),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("{} 的会话链是空的", source_file.display()))
     })?;
     let sesnos: Vec<u32> = chain.iter().map(|stamp| stamp.sesno).collect();
     pair_positions(&sesnos, dbnum, a, b)?;
@@ -201,30 +167,18 @@ fn compute(
     let node_at_a = set_a.element(refno);
     let node_at_b = set_b.element(refno);
     let exists_a = node_at_a.exists().map_err(|e| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("查 {} 在会话 {a} 是否存在失败: {e}", refno_text(refno)),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("查 {} 在会话 {a} 是否存在失败: {e}", refno_text(refno)))
     })?;
     let exists_b = node_at_b.exists().map_err(|e| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("查 {} 在会话 {b} 是否存在失败: {e}", refno_text(refno)),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("查 {} 在会话 {b} 是否存在失败: {e}", refno_text(refno)))
     })?;
     if !exists_a && !exists_b {
-        return Err(UnitVersionsError::new(
-            "REFNO_NOT_FOUND",
-            format!("{} 在会话 {a} 与 {b} 都不存在", refno_text(refno)),
-        ));
+        return Err(UnitVersionsError::new("REFNO_NOT_FOUND", format!("{} 在会话 {a} 与 {b} 都不存在", refno_text(refno))));
     }
     // noun 与所属单元从还在的那一侧读（B 优先：那是「现在」）
     let alive = if exists_b { &node_at_b } else { &node_at_a };
     let noun = alive.element_type().map_err(|e| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("读 {} 的类型失败: {e}", refno_text(refno)),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("读 {} 的类型失败: {e}", refno_text(refno)))
     })?;
 
     let render_started = Instant::now();
@@ -346,25 +300,9 @@ mod tests {
 
     #[test]
     fn classify_maps_presence_and_impact_onto_the_version_vocabulary() {
-        assert_eq!(
-            classify(false, true, None, 12),
-            (
-                AttributeDiffKind::Created,
-                Some(UnitVersionImpact::Delivery)
-            )
-        );
-        assert_eq!(
-            classify(true, false, None, 12),
-            (
-                AttributeDiffKind::Deleted,
-                Some(UnitVersionImpact::Tombstone)
-            )
-        );
-        assert_eq!(
-            classify(true, true, None, 0),
-            (AttributeDiffKind::Unchanged, None),
-            "差分为空、一字没差 = 原样换页"
-        );
+        assert_eq!(classify(false, true, None, 12), (AttributeDiffKind::Created, Some(UnitVersionImpact::Delivery)));
+        assert_eq!(classify(true, false, None, 12), (AttributeDiffKind::Deleted, Some(UnitVersionImpact::Tombstone)));
+        assert_eq!(classify(true, true, None, 0), (AttributeDiffKind::Unchanged, None), "差分为空、一字没差 = 原样换页");
         assert_eq!(
             classify(true, true, None, 1),
             (AttributeDiffKind::Modified, Some(UnitVersionImpact::Noop)),
@@ -377,10 +315,7 @@ mod tests {
         );
         assert_eq!(
             classify(true, true, Some(OperationImpact::TransformOnly), 2),
-            (
-                AttributeDiffKind::Modified,
-                Some(UnitVersionImpact::Placement)
-            )
+            (AttributeDiffKind::Modified, Some(UnitVersionImpact::Placement))
         );
         assert_eq!(
             classify(true, true, Some(OperationImpact::Regen), 3),

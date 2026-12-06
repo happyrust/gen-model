@@ -1,10 +1,6 @@
 //! 指定 dbnum 全量模型重建：排一条起点为 0 的 `ModelOnly` 任务进共享队列（「从没追平过」那一档，
 //! 任务按 `DbSet@T` 枚举出该库**全部**权威生成根重算，ADR-079），由数据批次 worker 按普通任务执行——
 //! 生成、合块落库、空间树就地收敛、房间段、收尾盖章（含库级目录落款）全在那条任务里（ADR-071 / ADR-072）。
-//!
-//! 它原先「先作废 `model_update_pending` 旧队列、再把根 seed 进去、另起一个监视器数
-//! pending 行」；第二条异步账退了（ADR-072 D5），重建就是一条任务，进度看 `/tasks` 里
-//! 那一行，没有第二本账要盯。
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -45,11 +41,7 @@ pub fn active_for_dbnum(dbnum: u32) -> Option<ModelRebuildReceipt> {
 }
 
 /// 整库重排这个能力被配置关掉了（`model_full_rebuild_enabled = false`）。
-///
-/// 这是**配置性拒绝**，不是服务端故障：请求本身没错，是这台进程按配置不提供这个能力。
 /// 以前它是一句 `anyhow::bail!("model_full_rebuild_enabled=false")` 的裸字符串，
-/// 落进 `ApiError::from_domain` 的兜底分支变成 500 `internal`，客户端看见的只有
-/// 「服务端故障」，于是会去重试、去查日志，而真正该做的是打开开关。
 #[derive(Debug, Clone, Copy)]
 pub struct ModelFullRebuildDisabled;
 
@@ -98,7 +90,6 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
     }
 
     // 权威根清单来自文件最新会话的 `DbSet@T`（与增量窗口、启动恢复同一枚举）。名单仍随身带：并进一条
-    // 排队中的 ApplyWindow 时靶子不丢（那条任务按名单重算）；单独成 ModelOnly 时起点 0 让规划器按
     // 「从没追平过」那一档自己枚举，两份名单按 `(dbnum, root)` 去重合一。
     let version = tokio::task::spawn_blocking(move || {
         crate::data_interface::model_source::latest_source_version(dbnum)
@@ -119,7 +110,6 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
         epoch_id: 0,
         intent: crate::data_interface::batch_queue::BatchIntent::ModelOnly,
         // 起点 0 = 整库重排（ADR-079）：任务按「从没追平过」那一档把 `DbSet@T` 上的每个根都重算，
-        // 收尾时把这一版照的目录版本盖成库级目录落款（`batch_worker::task_catalogue_stamps`）。
         model_start_sesno: Some(0),
         file_name: version
             .file
@@ -162,7 +152,6 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
 
 #[cfg(test)]
 mod tests {
-    /// 重建只排任务，不自己动库：不改水位、不清库、不删模型，也没有第二本 pending 账。
     #[test]
     fn rebuild_enqueues_one_model_only_task_and_never_mutates_the_database() {
         let source = include_str!("model_rebuild.rs");
@@ -171,8 +160,7 @@ mod tests {
             .expect("start exists")
             .1
             .split_once("#[cfg(test)]")
-            .expect("tests follow")
-            .0;
+            .expect("tests follow").0;
         assert!(start.contains("BatchIntent::ModelOnly"));
         assert!(start.contains("enumerate_target_roots("));
         assert!(start.contains("BatchScheduler::global().enqueue("));

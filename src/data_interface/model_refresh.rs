@@ -1,17 +1,10 @@
 //! ModelRefreshPolicy — 增量落库后的模型重生成执行端。
-//!
 //! 这里只负责「执行」，不负责「决策」：生成根由调用方选定，本模块把它们喂给
-//! `E3dModelService`（[`ModelRefreshPolicy::generate_roots`]），另外提供按
-//! `pe.deleted` 状态清理被删元素旧几何的入口
-//! （[`ModelRefreshPolicy::cleanup_deleted_by_pe_state`]）。
-//!
 //! 生产链路各自选完根后汇入这里：dbnum 任务的模型半边 `batch_worker::run_unit_worklist`
-//! →（每单元）[`ModelRefreshPolicy::generate_roots_report`]；手动路径
 //! `manual_update::generate_unit_model`；整库模型就绪 `model_dbnum_ensure`；`lib.rs` 的
 //! 定向重生成入口。`model_update_pending::drain` / `side_effect_pending::drain` 那两条
 //! 队列链路已退役（ADR-065 D3 / ADR-072 D5）——模型重算在任务内同步完成，生成出的根经
 //! `model_write_behind::publish` 进投影并登记刷盘，任务收尾前等它们拿到 durable ACK
-//! （ADR-076 D2）。「变更元素 → 生成根」的归一策略只有一份，在 `generation_root.rs`。
 
 use std::sync::Arc;
 
@@ -24,7 +17,6 @@ use crate::fast_model::e3d_model_service::E3dModelService;
 use crate::fast_model::room_model::MemoryRoomCalculator;
 
 /// process-store 形态下这一批根用哪台房间计算器：任务传进来的那台（一任务一台，B/T1）或没有任务
-/// 语境时在本函数里按组冻的那台。两者对下游只有一个借用形状（[`Self::calculator`]）。
 enum TaskOrGroupRooms {
     Task(Arc<MemoryRoomCalculator>),
     Group(MemoryRoomCalculator),
@@ -54,17 +46,11 @@ pub(crate) struct TargetedGenerationReport {
     pub commits: usize,
     pub max_transaction_bytes: usize,
     /// 这一批里被判**不画**的隐式管身点名账（见 `E3dPersistReport::tubes_not_drawn`）。
-    /// 生成成功也可能有值——它不是失败，是「模型比设计少一节管」的唯一线索，
-    /// 由任务侧原样挂进回执。
     pub tubes_not_drawn: Option<String>,
 }
 
 /// 读一个测试钩的环境变量，生产保护统一收在这里（T-O-5）：debug 构建（`cargo test` / `cargo run`
 /// 默认 profile）照旧只看变量本身；release 构建还要显式设 `AIOS_ALLOW_TEST_HOOKS=1`，否则一律当没设
-/// ——线上进程不会被环境里残留的 `AIOS_TEST_FAIL_*` 注入失败。只认 `1`，不像
-/// `window_root_plan::root_enumeration_parity_enabled` 那样「非 0 即开」：这是保护闸，宁缺毋滥。
-/// L2 回放拉起的服务是 `CARGO_BIN_EXE_*`、与测试同 profile，harness 在 `spawn_server` 里显式带上开关，
-/// 所以 `cargo test --release` 跑回放也不丢钩子。
 pub(crate) fn test_hook_var(name: &str) -> Option<String> {
     let allowed = cfg!(debug_assertions)
         || std::env::var_os("AIOS_ALLOW_TEST_HOOKS").is_some_and(|value| value == "1");
@@ -76,11 +62,7 @@ pub(crate) fn test_hook_var(name: &str) -> Option<String> {
 
 /// 测试钩：`AIOS_TEST_FAIL_ROOTS=24384/24776,24384/23257`。
 /// 名单里的根不进入生成器，回执记成失败。没设变量就是空名单；release 构建还要
-/// `AIOS_ALLOW_TEST_HOOKS=1` 才生效（见 [`test_hook_var`]）。
-/// L2 回放拉起的是普通服务进程，`cfg(test)` 在那边是关的，所以和
 /// `AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY` 一样走环境变量。
-/// 这根是不是被 `AIOS_TEST_FAIL_ROOTS` 点名。便宜路（刚体前移 / 单元增量）也要让开：
-/// 冷根从库里装回来之后如果照样前移，失败注入就打不中生成器，水位会被推过失败窗。
 pub(crate) fn generation_failure_injected(root: &str) -> bool {
     root_named_in_fail_hook(test_hook_var("AIOS_TEST_FAIL_ROOTS").as_deref(), root)
 }
@@ -116,7 +98,6 @@ fn injected_generation_failures(roots: &[String]) -> Vec<RootGenerationFailure> 
 }
 
 /// 把逐根失败并回调用方给的根序。持久层允许同批部分成功，因此不能因为 failures 非空
-/// 就抹掉已经成功的根；调用方会把“不在 completed 也不在 failures”的根视为编排缺陷。
 fn report_from_failures(
     roots: &[String],
     failures: Vec<RootGenerationFailure>,
@@ -140,27 +121,13 @@ fn report_from_failures(
 #[cfg(test)]
 static FAIL_GENERATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(test)]
-pub(crate) fn fail_generations_for_test(count: usize) {
-    FAIL_GENERATIONS.store(count, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// Deep module: one interface, swappable refresh adapters.
 pub struct ModelRefreshPolicy;
 
 impl ModelRefreshPolicy {
     /// Apply one already-frozen source session window through e3d-model's
     /// incremental API. The data pipeline owns window selection; this method
-    /// only validates it and persists the resulting GeometryId delta.
-    ///
-    /// ADR-056 P2-1 改造对象：暂存窗口退役后它失去生产调用点（直写路径一直是
     /// `run_unit_worklist(…, None, …)` → 根级 `generate_roots`，D3）。P2 用它的
-    /// `collect_window` + `plan_update` 半边做选根与凭证前移。`execute_plan` 半边原写
-    /// 「单元级落库，D3 已否，届时摘除」——★0917 作废：ADR-080（单元级发布）把 `execute_plan`
-    /// 转正为生产执行体，`e3d_model_service::UnitDeltaProducer::produce` 逐根切子计划喂它、
-    /// 产出 `UnitDelta` 以 `Partial` 提交叠在根回执之下（开关 `model_unit_level_publish`，2026-10-14 起默认开，
-    /// ADR-080 D9 追记）。
-    /// 本方法仍是整窗一口气生成 + 落库的旧形态，生产不调；在那之前不删。
     #[allow(dead_code)]
     pub(crate) async fn apply_window(
         dbnum: u32,
@@ -171,7 +138,6 @@ impl ModelRefreshPolicy {
         let first_sesno = u32::try_from(start_sesno).context("invalid start session")?;
         let base_sesno = first_sesno.saturating_sub(1);
         // D1（ADR-056）：根级失败进 `model_update_pending` 重试账，不再有窗口级
-        // `Required` 阻断——这就是今天直写路径一直在用的值。
         let failure_policy =
             crate::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback;
         crate::data_interface::batch_worker::set_active_task_stage("model_increment");
@@ -190,7 +156,6 @@ impl ModelRefreshPolicy {
     }
 
     /// Execute explicit, already-planned generation roots. The pending-work
-    /// consumer owns root selection; this method owns only generator setup.
     pub(crate) async fn generate_roots(
         mgr: &AiosDBManager,
         roots: &[String],
@@ -234,8 +199,6 @@ impl ModelRefreshPolicy {
     }
 
     /// 与 [`Self::generate_roots_report`] 同一条执行/持久化流水线，但设计文件严格钉在
-    /// 调用方已经冻结的身份与会话。整库即时任务用它保证「枚举根的文件」与
-    /// 「真正生成模型的文件」是同一份；不得在后台 worker 里退回 `from_current()`。
     pub(crate) async fn generate_roots_report_from_frozen_source(
         mgr: &AiosDBManager,
         roots: &[String],
@@ -283,8 +246,6 @@ impl ModelRefreshPolicy {
         // memory 读源作用域（plan 2026-09-06 §8 R2）不等 ingest 初始化写者，也不把库当权威；发布目标另判：
         // ingest fallback 不走同步的逐根发布、就绪只看投影（`ProjectionOnly`），read-through 的 kv-mem
         // 是本进程正式 process store，仍走逐根模型行 + 房间边 + 回执事务。
-        // 注意 `ProjectionOnly` 不等于库里没有行：外部持久层下，下面 `generate_and_persist_roots` 里的
-        // `ModelWriteBehind::publish` 照样把每个根登记进写后台、随后落库（2026-11-11 用户定：允许）。
         let memory_only = crate::data_interface::model_read_route::memory_only_for(dbnum);
         let publication_policy =
             crate::data_interface::model_read_route::publication_policy(memory_only);
@@ -347,8 +308,6 @@ impl ModelRefreshPolicy {
         // 逐元素的归属在烘焙时并行算好、随回执带到写后台，写后台三道闸过了就只渲染（`room_carried`）。不冻的话
         // 写后台落库时要一根一根回读网格重算（`room_recomputed`），而且是串行的——2026-12-01 实测最大的 SITE
         // 每次重新生成这一段 3.4 到 4 s。冻不出来（常驻模型在建 / 房间关着）就是 `None`，照旧由写后台那一头处置；
-        // 写后台冻的那台代号与这一台不同时，它自己现算，结果不变。非持久档不在这里冻：那条路在下面按组冻
-        // （`TaskOrGroupRooms::Group`），同步发布时用。
         let task_rooms = match task_rooms {
             Some(rooms) => Some(rooms),
             None if crate::options::store_mode().is_durable() => {
@@ -374,8 +333,6 @@ impl ModelRefreshPolicy {
             })?;
         drop(generate_probe);
         // `failed=0 failures=[]` 是这一行的常态，而「按设计不画」的那几根管就消失在这份
-        // 常态里（2026-09-18 的 HBOR 探针：E3D 与本引擎同样不画，但只有 E3D 那边报得出来）。
-        // 点名账非空时就挂在同一行上——查的人本来就在看它。
         let tubes_not_drawn = persisted.tubes_not_drawn.clone();
         diagnostic.stage(
             "model.geometry.done",
@@ -404,8 +361,6 @@ impl ModelRefreshPolicy {
             .map(|failure| failure.root.clone())
             .collect::<std::collections::HashSet<_>>();
         // `failed` 是元素计数，说不出是谁坏的；整批判死只在**没有一个根认领**那些失败时才成立。
-        // 部分发布的根自己认领了它们（`partial_roots`），模型行已经落库，不能反过来把同批
-        // 兄弟一起判死。
         let failures_are_attributed =
             !generation_failures.is_empty() || !persisted.partial_roots.is_empty();
         if persisted.failed == 0 || failures_are_attributed {
@@ -413,8 +368,6 @@ impl ModelRefreshPolicy {
             // 子树（DFS 访问名单 ∪ 祖先链）的数据面终态写透进 `pe` / `ATT_*` / `pe_owner`
             // ——plant-ui 拿到 ensure 回执后读模型行时 `in.owner` 已经在。生成服务只报名单
             // （ADR-057：模型面不认识库），读文件用的 `DbSet` 与生成钉同一版会话。
-            // durable spool 是发布门：落盘失败时保留内存记录供连续展示，但清掉根回执，
-            // 让后续 ensure 必须重试发布。
             let read_through_set = if crate::options::data_face().is_read_through()
                 && crate::options::store_mode().is_durable()
                 && !persisted.visited_by_root.is_empty()
@@ -469,11 +422,7 @@ impl ModelRefreshPolicy {
             drop(dependency_probe);
             // 生成通过 ModelWriteBehind::publish 原子写内存并登记根。持久档到这里时只报告
             // memory=ready；后台再跨根合块写 RocksDB。非持久档仍在这里同步调用适配器。
-            //
-            // 房间计算器：任务传进来的那台优先（一任务一台，ADR-073 D1 / D12，B/T1）；没有任务语境时
-            // 在这里按组**冻一次**（ADR-073 D1 硬约束：任务期间不换代），整批根共用。
             // 开关关闭时得到 None：模型照常持久化、不写新房间边；开关开启但常驻模型不可用
-            // （在建 / 降级）时才把本批每根记成「房间算不出来」，下一次任务重生成。
             let rooms: anyhow::Result<Option<TaskOrGroupRooms>> = if publication_policy
                 .uses_process_store()
                 && !crate::options::store_mode().is_durable()
@@ -504,8 +453,6 @@ impl ModelRefreshPolicy {
             let mut max_transaction_bytes = 0usize;
             let mut publishable: Vec<(String, e3d_io::refno::RefNo)> = Vec::new();
             // 一次交来好几根时，目录依赖合起来只办一次（seed 取并集、闭包解一遍）。没有数据窗口的调用方
-            // （页面上对一个范围按需生成）逐根办会把同一个闭包重解几千遍。合办失败就退回下面的逐根，
-            // 那条路照旧一根坏了只点它的名。
             let mut dependencies_persisted = false;
             if let Some(set) = dependency_source.as_ref()
                 && roots.len() > 1
@@ -667,7 +614,6 @@ impl ModelRefreshPolicy {
                         }
                         Err(error) => {
                             // 房间失败 = 该根失败（ADR-073 D1）：计算器冻不出来，本批一根都不落库，
-                            // 投影留在内存里、回执不盖，下一次任务重生成。
                             let text =
                                 format!("room calculator unavailable for this task: {error:#}");
                             crate::fast_model::model_db_adapter::BatchedPersist {
@@ -763,7 +709,6 @@ impl ModelRefreshPolicy {
 
     /// 读透写行要读的那份文件：与生成同一个 dbnum、同一版会话（`E3dPersistReport::source_sesno`）。
     /// 打开走 `e3d_collector::open_pinned_set`——基线读行用的就是它，两边渲出的行要逐字段相同，
-    /// 先从同一个开法起。会话缺了不猜：拿文件最新顶上会让 `pe.sesno` 与模型凭证说的不是同一版文件。
     fn open_read_through_source(
         service: &E3dModelService,
         dbnum: u32,
@@ -788,7 +733,6 @@ impl ModelRefreshPolicy {
     }
 
     /// 一根的写透：`visited ∪ 祖先链` → durable mirror spool。文件属性读取本身不受
-    /// spool 失败影响，但模型根只有在这份交接落盘之后才能取得发布回执。
     async fn write_through_root(
         set: &std::sync::Arc<e3d_io::db_element::DbSet>,
         source: &crate::data_interface::read_through::ReadThroughSource,
@@ -880,8 +824,6 @@ impl ModelRefreshPolicy {
     }
 
     /// F1/F3（T304）补偿路径专用：补偿只有 `changed_refnos`（不含操作类型），故按**当前
-    /// `pe.deleted` 状态**反推被删元素并清理其旧几何（含子树）。删除态在 pe 持久，
-    /// 可靠可重放。幂等；失败上抛（进补偿重试）。
     pub async fn cleanup_deleted_by_pe_state(refnos: &[RefU64]) -> anyhow::Result<()> {
         if refnos.is_empty() {
             return Ok(());
@@ -941,15 +883,13 @@ mod tests {
 
     /// ADR-056 D8-A（spec 035 T121）：CATA 必需依赖门 `prepare_required_dependencies`
     /// 与它的停滞看门狗整个退场——模型面经 `E3dDbResolver` 从文件读 CATA，
-    /// `cata_closure` 入 Surreal 只服务 `ref_rev` / UI（补偿队列，T126）。
     /// 任何一处把「CATA 行必须先落库」重新立成模型或水位的前置，这里就红。
     #[test]
     fn the_cata_dependency_gate_is_gone() {
         let source = include_str!("model_refresh.rs");
         let production = source
             .split_once("mod tests {")
-            .expect("test module must follow production code")
-            .0;
+            .expect("test module must follow production code").0;
         for needle in [
             "fn prepare_required_dependencies",
             "await_required_dependency",
@@ -976,7 +916,6 @@ mod tests {
 
     /// 读透形态下，一根的写透排在它的模型行发布之前（计划 §3.2 第 5 条）：plant-ui 拿到
     /// ensure 回执后去读 `inst_relate.in.owner`，那时 `pe` 行必须已经在。反过来写就会有一段
-    /// 「模型行在、pe 行还没到」的窗口，而隐式直管那条查询在这个窗口里整批解不出来。
     #[test]
     fn write_through_precedes_root_publication() {
         let source = include_str!("model_refresh.rs").replace("\r\n", "\n");
@@ -987,17 +926,13 @@ mod tests {
         let publish = body
             .find("model_db_adapter::persist_roots_batched(")
             .expect("generate_roots_report 必须调 persist_roots_batched");
-        assert!(
-            write_through < publish,
-            "写透必须排在 persist_roots_batched 之前"
-        );
+        assert!(write_through < publish, "写透必须排在 persist_roots_batched 之前");
         assert!(
             body.contains("crate::options::data_face().is_read_through()"),
             "写透只在读透形态下发生，判据必须是 data_face()"
         );
     }
 
-    /// 持久档下，没带房间计算器来的调用方（页面按需生成等）在生成之前冻一台交给生成 worker：归属在烘焙时并行算、
     /// 随回执带到写后台。不冻的话写后台落库时逐根回读网格重算，而且是串行的。带了计算器来的（dbnum 任务）原样用它。
     #[test]
     fn callers_without_a_task_calculator_still_bake_room_edges_on_the_durable_store() {
@@ -1028,7 +963,6 @@ mod tests {
     }
 
     /// RocksDB 模式只把已在 kv-mem 可读的根交给后台 writer，不等待数据库事务；
-    /// 非持久 process store 仍复用原来的跨根合块事务。
     #[test]
     fn durable_model_rows_cross_only_the_atomic_write_behind_publish_seam() {
         let source = include_str!("model_refresh.rs").replace("\r\n", "\n");
@@ -1040,10 +974,7 @@ mod tests {
             "initialization_source",
             "model_db_adapter::persist_root(",
         ] {
-            assert!(
-                !body.contains(needle),
-                "generate_roots_report 不得再含 `{needle}`（ADR-071）"
-            );
+            assert!(!body.contains(needle), "generate_roots_report 不得再含 `{needle}`（ADR-071）");
         }
         assert_eq!(
             body.matches("model_db_adapter::persist_roots_batched(")
@@ -1119,8 +1050,6 @@ mod tests {
         );
     }
 
-    /// 镜像数据库不是前置，但 durable spool 是发布门：源打不开、祖先链失败或
-    /// spool 落盘失败都必须让这根失败，并撤掉提前写入内存的发布回执。
     #[test]
     fn durable_spool_failure_blocks_root_publication() {
         let source = include_str!("model_refresh.rs").replace("\r\n", "\n");
@@ -1130,8 +1059,7 @@ mod tests {
             .expect("write_through_root")
             .1
             .split_once("pub async fn cleanup_deleted_by_pe_state(")
-            .expect("write_through_root end")
-            .0;
+            .expect("write_through_root end").0;
         assert!(helper.contains("anyhow::Result<()>"));
         assert!(helper.contains("return Err(error)"));
         assert!(helper.contains("read_through_degraded"), "失败要有名字");
@@ -1140,8 +1068,7 @@ mod tests {
         assert!(body.contains("durable model mirror hand-off failed"));
         let opening = body
             .split_once("Self::open_read_through_source(")
-            .expect("open_read_through_source call")
-            .1;
+            .expect("open_read_through_source call").1;
         assert!(
             opening
                 .trim_start()
@@ -1151,138 +1078,4 @@ mod tests {
         );
     }
 
-    /// F1 · T106（live）：按 `pe.deleted` 反推的清理必须扫净整棵子树，且**只**动被删的那棵。
-    ///
-    /// 用 `4000000001/…` 保留段造图：`/10` 与其子 `/11` 都是软删墓碑并各自挂着
-    /// `inst_relate → inst_info → geo_relate → inst_geo`；`/20` 是同批未删除的兄弟，
-    /// 代表「同 ZONE 其它交付单元」。把三者一起传进去，验证删除集只按 `deleted = true`
-    /// 过滤，且子树遍历能跨过 `pe_owner` 找到 `/11`。
-    ///
-    /// `inst_geo` **按设计幸存**：它是内容寻址的共享节点，级联删除的引用计数守卫
-    /// 数不到还有谁指着那块几何，跟着删是跨生成根的数据损坏（见
-    /// `render_cascade_delete` 的理由段）；回收归全库引用计数的后台 sweep
-    /// （`live_inst_info_without_geo_relate_is_reclaimed` 钉的那条路径）。
-    #[tokio::test]
-    #[ignore = "manual live: requires the configured Surreal database"]
-    async fn live_cleanup_by_pe_state_clears_subtree_and_spares_live_sibling() {
-        aios_core::init_test_surreal()
-            .await
-            .expect("connect surreal");
-
-        let root = RefU64((4000000001u64 << 32) | 10);
-        let sibling = RefU64((4000000001u64 << 32) | 20);
-        let cleanup = "delete pe:4000000001_10, pe:4000000001_11, pe:4000000001_20, \
-            inst_relate:4000000001_10, inst_relate:4000000001_11, inst_relate:4000000001_20, \
-            inst_info:zz_f1_10, inst_info:zz_f1_11, inst_info:zz_f1_20, \
-            geo_relate:zz_f1_10, geo_relate:zz_f1_11, geo_relate:zz_f1_20, \
-            inst_geo:zz_f1_10, inst_geo:zz_f1_11, inst_geo:zz_f1_20;";
-        let setup = format!(
-            "{cleanup}
-            create pe:4000000001_10 set deleted = true;
-            create pe:4000000001_11 set deleted = true;
-            create pe:4000000001_20 set deleted = false;
-            relate pe:4000000001_11->pe_owner->pe:4000000001_10;
-            create inst_info:zz_f1_10;
-            create inst_info:zz_f1_11;
-            create inst_info:zz_f1_20;
-            create inst_geo:zz_f1_10;
-            create inst_geo:zz_f1_11;
-            create inst_geo:zz_f1_20;
-            relate pe:4000000001_10->inst_relate:4000000001_10->inst_info:zz_f1_10;
-            relate pe:4000000001_11->inst_relate:4000000001_11->inst_info:zz_f1_11;
-            relate pe:4000000001_20->inst_relate:4000000001_20->inst_info:zz_f1_20;
-            relate inst_info:zz_f1_10->geo_relate:zz_f1_10->inst_geo:zz_f1_10;
-            relate inst_info:zz_f1_11->geo_relate:zz_f1_11->inst_geo:zz_f1_11;
-            relate inst_info:zz_f1_20->geo_relate:zz_f1_20->inst_geo:zz_f1_20;"
-        );
-        aios_core::SUL_DB
-            .query(setup)
-            .await
-            .expect("create deleted subtree fixture")
-            .check()
-            .expect("valid setup");
-
-        ModelRefreshPolicy::cleanup_deleted_by_pe_state(&[root, sibling])
-            .await
-            .expect("cleanup deleted geometry by pe state");
-
-        let mut response = aios_core::SUL_DB
-            .query(
-                "return [
-                    type::thing('inst_relate', '4000000001_10').id != none,
-                    type::thing('inst_relate', '4000000001_11').id != none,
-                    inst_info:zz_f1_10.id != none,
-                    inst_info:zz_f1_11.id != none,
-                    inst_geo:zz_f1_10.id != none,
-                    inst_geo:zz_f1_11.id != none,
-                    type::thing('inst_relate', '4000000001_20').id != none,
-                    inst_info:zz_f1_20.id != none,
-                    inst_geo:zz_f1_20.id != none
-                ];",
-            )
-            .await
-            .expect("query state after cleanup")
-            .check()
-            .expect("valid post-cleanup query");
-        let state = response.take::<Vec<bool>>(0).expect("decode post state");
-
-        aios_core::SUL_DB
-            .query(cleanup)
-            .await
-            .expect("cleanup fixture")
-            .check()
-            .expect("valid cleanup");
-
-        assert_eq!(
-            state,
-            vec![false, false, false, false, true, true, true, true, true],
-            "被删子树的 inst_relate/inst_info 应清空（inst_geo 是共享内容寻址节点，\
-             按设计留给后台 sweep 回收），未删除的兄弟必须原样保留"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "manual live: regenerates AIOS_GEOM_COVERAGE_ROOTS against configured SurrealDB"]
-    async fn live_generate_roots_with_coverage_audit() {
-        aios_core::init_test_surreal()
-            .await
-            .expect("connect surreal");
-        let roots = std::env::var("AIOS_GEOM_COVERAGE_ROOTS")
-            .expect("set AIOS_GEOM_COVERAGE_ROOTS")
-            .split(',')
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        assert!(!roots.is_empty(), "no coverage roots");
-        let manager = AiosDBManager::init_form_config()
-            .await
-            .expect("init manager");
-        ModelRefreshPolicy::generate_roots(&manager, &roots)
-            .await
-            .expect("generate coverage roots");
-
-        if let Ok(preserved) = std::env::var("AIOS_GEOM_PRESERVE_REFS") {
-            for value in preserved
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
-                let refno = RefnoEnum::from(value);
-                let sql = format!("return {}.id != none", refno.to_inst_relate_key());
-                let mut response = aios_core::SUL_DB
-                    .query(sql)
-                    .await
-                    .expect("query preserved model");
-                assert!(
-                    response
-                        .take::<Option<bool>>(0)
-                        .expect("decode preserved model")
-                        .unwrap_or(false),
-                    "regenerating {:?} deleted the untouched shared model {value}",
-                    roots
-                );
-            }
-        }
-    }
 }

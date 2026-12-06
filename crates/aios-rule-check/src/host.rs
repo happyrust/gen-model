@@ -43,9 +43,7 @@ impl SpatialTreeState {
         }
     }
 
-    pub fn is_ready(self) -> bool {
-        matches!(self, Self::Ready | Self::ReadyEmpty)
-    }
+    pub fn is_ready(self) -> bool { matches!(self, Self::Ready | Self::ReadyEmpty) }
 }
 
 /// 按库号按需构造只读 [`DbSet`] 的轻量抽象（由宿主注入，避免依赖 `E3dModelService`）。

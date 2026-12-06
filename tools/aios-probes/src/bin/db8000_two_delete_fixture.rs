@@ -51,38 +51,23 @@ struct SessionCut {
     latest_page: u32,
 }
 
-fn be_u32(bytes: &[u8]) -> u32 {
-    u32::from_be_bytes(bytes.try_into().expect("four bytes"))
-}
+fn be_u32(bytes: &[u8]) -> u32 { u32::from_be_bytes(bytes.try_into().expect("four bytes")) }
 
 fn session_chain(bytes: &[u8]) -> anyhow::Result<HashMap<u32, SessionCut>> {
-    ensure!(
-        bytes.len() >= PAGE_SIZE,
-        "PDMS file is smaller than one page"
-    );
-    ensure!(
-        bytes.len().is_multiple_of(PAGE_SIZE),
-        "PDMS file size is not page aligned: {}",
-        bytes.len()
-    );
+    ensure!(bytes.len() >= PAGE_SIZE, "PDMS file is smaller than one page");
+    ensure!(bytes.len().is_multiple_of(PAGE_SIZE), "PDMS file size is not page aligned: {}", bytes.len());
     let mut page = be_u32(&bytes[HEADER_SESSION_PAGE_OFFSET..HEADER_SESSION_PAGE_OFFSET + 4]);
     let mut cuts = HashMap::new();
     let mut seen = HashSet::new();
     while page != 0 && page != u32::MAX && seen.insert(page) {
         let start = page as usize * PAGE_SIZE;
-        ensure!(
-            start + PAGE_SIZE <= bytes.len(),
-            "session page {page} is outside the file"
-        );
+        ensure!(start + PAGE_SIZE <= bytes.len(), "session page {page} is outside the file");
         let data = &bytes[start..start + PAGE_SIZE];
         let previous = be_u32(&data[4..8]);
         let sesno = be_u32(&data[12..16]);
         cuts.insert(
             sesno,
-            SessionCut {
-                session_page: page,
-                latest_page: be_u32(&data[20..24]),
-            },
+            SessionCut { session_page: page, latest_page: be_u32(&data[20..24]), },
         );
         page = previous;
     }
@@ -91,11 +76,7 @@ fn session_chain(bytes: &[u8]) -> anyhow::Result<HashMap<u32, SessionCut>> {
 
 fn write_snapshot(source: &[u8], cut: SessionCut, path: &Path) -> anyhow::Result<()> {
     let end = (cut.latest_page as usize + 1) * PAGE_SIZE;
-    ensure!(
-        end <= source.len(),
-        "snapshot end {end} exceeds source size {}",
-        source.len()
-    );
+    ensure!(end <= source.len(), "snapshot end {end} exceeds source size {}", source.len());
     let mut snapshot = source[..end].to_vec();
     snapshot[HEADER_SESSION_PAGE_OFFSET..HEADER_SESSION_PAGE_OFFSET + 4]
         .copy_from_slice(&cut.session_page.to_be_bytes());
@@ -113,18 +94,10 @@ fn require_presence(path: &Path, present: &[RefU64], absent: &[RefU64]) -> anyho
     let found = snapshot_presence(path, &all)
         .with_context(|| format!("open snapshot {}", path.display()))?;
     for refno in present {
-        ensure!(
-            found.contains(refno),
-            "{refno} must exist in {}",
-            path.display()
-        );
+        ensure!(found.contains(refno), "{refno} must exist in {}", path.display());
     }
     for refno in absent {
-        ensure!(
-            !found.contains(refno),
-            "{refno} must be absent in {}",
-            path.display()
-        );
+        ensure!(!found.contains(refno), "{refno} must be absent in {}", path.display());
     }
     Ok(found.sesno)
 }
@@ -147,11 +120,7 @@ fn snapshot_spec(
 }
 
 fn element(refno: RefU64, noun: &str, present: bool) -> ElementState {
-    ElementState {
-        refno: refno.to_string(),
-        noun: noun.to_owned(),
-        present,
-    }
+    ElementState { refno: refno.to_string(), noun: noun.to_owned(), present, }
 }
 
 /// 最新会话里这个 refno 的 noun（e3d-io 点查 + 记录头第 3 字反哈希）。
@@ -246,10 +215,7 @@ cargo test --test db8000_two_delete_fixture -- --nocapture
         fs::write(comparisons.join(name), serde_json::to_vec_pretty(&value)?)?;
     }
 
-    fs::write(
-        root.join("manifest.json"),
-        serde_json::to_vec_pretty(manifest)?,
-    )?;
+    fs::write(root.join("manifest.json"), serde_json::to_vec_pretty(manifest)?)?;
     let mut sums = format!("{}  {}\n", manifest.archive.sha256, manifest.archive.path);
     for snapshot in &manifest.snapshots {
         sums.push_str(&format!("{}  {}\n", snapshot.sha256, snapshot.path));
@@ -261,18 +227,13 @@ cargo test --test db8000_two_delete_fixture -- --nocapture
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.out.exists() {
-        ensure!(
-            args.force,
-            "{} already exists; pass --force to replace it",
-            args.out.display()
-        );
+        ensure!(args.force, "{} already exists; pass --force to replace it", args.out.display());
     }
 
     let zone = RefU64::from_str(ZONE_REFNO).expect("valid Issue #19 ZONE refno");
     let parent = RefU64::from_str(PARENT_REFNO).expect("valid Issue #19 EQUI refno");
     let child = RefU64::from_str(CHILD_REFNO).expect("valid Issue #19 BOX refno");
-    let source =
-        fs::read(&args.source).with_context(|| format!("read source {}", args.source.display()))?;
+    let source = fs::read(&args.source).with_context(|| format!("read source {}", args.source.display()))?;
     let cuts = session_chain(&source)?;
     let cut = |sesno| {
         cuts.get(&sesno)
@@ -280,9 +241,7 @@ fn main() -> anyhow::Result<()> {
             .with_context(|| format!("session {sesno} is missing"))
     };
 
-    let raw = tempfile::Builder::new()
-        .prefix("aios-issue019-raw-")
-        .tempdir()?;
+    let raw = tempfile::Builder::new().prefix("aios-issue019-raw-").tempdir()?;
     let baseline_rel = "sesno-024-baseline/ams8000_0001";
     let child_rel = "sesno-025-child-deleted/ams8000_0001";
     let final_rel = "sesno-026-parent-deleted/ams8000_0001";
@@ -304,9 +263,7 @@ fn main() -> anyhow::Result<()> {
 
     let parent_dir = args.out.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent_dir)?;
-    let stage = tempfile::Builder::new()
-        .prefix(".issue019-stage-")
-        .tempdir_in(parent_dir)?;
+    let stage = tempfile::Builder::new().prefix(".issue019-stage-").tempdir_in(parent_dir)?;
     let archive_path = stage.path().join(ARCHIVE_NAME);
     write_archive(
         &archive_path,
@@ -321,22 +278,14 @@ fn main() -> anyhow::Result<()> {
 
     let manifest = FixtureManifest {
         format: "aios-issue-fixture-v1".to_owned(),
-        issue: IssueSpec {
-            id: 19,
-            title: ISSUE_TITLE.to_owned(),
-            slug: ISSUE_SLUG.to_owned(),
-        },
+        issue: IssueSpec { id: 19, title: ISSUE_TITLE.to_owned(), slug: ISSUE_SLUG.to_owned(), },
         dbnum: 8000,
         window: WindowSpec {
             baseline_sesno: BASELINE_SESNO,
             start_sesno: CHILD_DELETE_SESNO,
             end_sesno: PARENT_DELETE_SESNO,
         },
-        refs: RefSpec {
-            zone: zone.to_string(),
-            parent_equi: parent.to_string(),
-            child: child.to_string(),
-        },
+        refs: RefSpec { zone: zone.to_string(), parent_equi: parent.to_string(), child: child.to_string(), },
         archive: ArchiveSpec {
             path: ARCHIVE_NAME.to_owned(),
             bytes: archive_bytes,
@@ -408,10 +357,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     println!("fixture={}", args.out.display());
-    println!(
-        "archive={} bytes={archive_bytes}",
-        args.out.join(ARCHIVE_NAME).display()
-    );
+    println!("archive={} bytes={archive_bytes}", args.out.join(ARCHIVE_NAME).display());
     println!("window={CHILD_DELETE_SESNO}..={PARENT_DELETE_SESNO}");
     println!("operations: {} Deleted -> {} Deleted", child, parent);
     Ok(())

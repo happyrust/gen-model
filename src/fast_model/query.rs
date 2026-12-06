@@ -22,14 +22,12 @@ pub async fn query_gm_params(refno: RefnoEnum) -> anyhow::Result<Vec<GmParam>> {
     for geo_am in children {
         //todo visible 不应该在这里执行过滤
         //后续如果需要使用这些不同等级的模型，需要切换
-        // dbg!(&geo_am);
         if !geo_am.is_visible_by_level(None).unwrap_or(true) {
             continue;
         }
         let is_spro = geo_am.get_type_str() == "SPRO"; //todo add other types
         let geom = query_gm_param(&geo_am, is_spro).await.unwrap_or_default();
         // dbg!(&geom);
-
         gms.push(geom);
     }
     Ok(gms)
@@ -85,17 +83,9 @@ mod tests {
     #[tokio::test]
     async fn indexed_ancestor_types_matches_fallback_and_handles_deep_chains() {
         let db = surrealdb::engine::any::connect("mem://")
-            .await
-            .expect("mem db");
-        db.use_ns("query_test")
-            .use_db("ancestors")
-            .await
-            .expect("use ns/db");
-
-        crate::data_interface::embedded_surql::define_embedded_functions_on(&db)
-            .await
-            .expect("define embedded functions");
-
+            .await.expect("mem db");
+        db.use_ns("query_test").use_db("ancestors").await.expect("use ns/db");
+        crate::data_interface::embedded_surql::define_embedded_functions_on(&db).await.expect("define embedded functions");
         let dbnum = 7997u32;
         let at = |extent: u32, ref1: u32| RefU64::from_two_nums(dbnum | (extent << 13), ref1);
         let world = at(1, 0);
@@ -104,7 +94,6 @@ mod tests {
         let pipe = at(2, 30);
         let bran = at(2, 40);
         let elbo = at(2, 50);
-
         let mut stmts = vec![
             format!("UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, db_type = 'DESI', applied_sesno = 5, sesno = 5;"),
             format!("CREATE {} SET dbnum = {dbnum}, noun = 'WORL', owner = NONE, deleted = false;", world.to_pe_key()),
@@ -136,45 +125,21 @@ mod tests {
             prev = node;
         }
         let deep_leaf = *deep_nodes.last().unwrap();
-
         db.query(stmts.join("\n"))
-            .await
-            .expect("seed")
-            .check()
-            .expect("seed check");
-
-        assert_eq!(
-            indexed_ancestor_types_on(&db, RefnoEnum::from(elbo)).await,
-            None,
-            "未建索引前返回 None"
-        );
-
+            .await.expect("seed").check().expect("seed check");
+        assert_eq!(indexed_ancestor_types_on(&db, RefnoEnum::from(elbo)).await, None, "未建索引前返回 None");
         let mut resp = db
             .query(format!("RETURN fn::ancestor({}).noun;", elbo.to_pe_key()))
-            .await
-            .expect("fallback")
-            .check()
-            .expect("fallback check");
+            .await.expect("fallback").check().expect("fallback check");
         let mut fallback_types: Vec<String> = resp.take(0).expect("take fallback");
         if fallback_types.last().map(String::as_str) == Some("WORL") {
             fallback_types.pop();
         }
-
-        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
-            .await
-            .expect("reconcile");
-        let indexed_types = indexed_ancestor_types_on(&db, RefnoEnum::from(elbo))
-            .await
-            .expect("indexed");
+        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum).await.expect("reconcile");
+        let indexed_types = indexed_ancestor_types_on(&db, RefnoEnum::from(elbo)).await.expect("indexed");
         assert_eq!(indexed_types, fallback_types);
-        assert_eq!(
-            resolve_generic_type(indexed_types),
-            resolve_generic_type(fallback_types)
-        );
-
-        let deep_types = indexed_ancestor_types_on(&db, RefnoEnum::from(deep_leaf))
-            .await
-            .expect("deep indexed");
+        assert_eq!(resolve_generic_type(indexed_types), resolve_generic_type(fallback_types));
+        let deep_types = indexed_ancestor_types_on(&db, RefnoEnum::from(deep_leaf)).await.expect("deep indexed");
         assert_eq!(deep_types.len(), 11, "11 层祖先链不被 9 跳截断");
         assert_eq!(deep_types.first().map(String::as_str), Some("ELBO"));
         assert_eq!(deep_types.last().map(String::as_str), Some("SITE"));

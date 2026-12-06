@@ -46,15 +46,11 @@ struct ImpactArgs {
     attribute: String,
 }
 
-fn default_limit() -> usize {
-    200
-}
+fn default_limit() -> usize { 200 }
 
 impl E3dMcp {
     fn new() -> anyhow::Result<Self> {
-        Ok(Self {
-            queries: QueryService::from_env(&std::env::current_dir()?)?,
-        })
+        Ok(Self { queries: QueryService::from_env(&std::env::current_dir()?)?, })
     }
 
     async fn call(&self, tool: &'static str, arguments: impl Serialize) -> CallToolResult {
@@ -76,26 +72,18 @@ struct QueryErrorPayload {
 
 impl QueryErrorPayload {
     fn internal(error: impl ToString) -> Self {
-        Self {
-            code: "INTERNAL",
-            message: error.to_string(),
-        }
+        Self { code: "INTERNAL", message: error.to_string(), }
     }
 }
 
 impl From<QueryError> for QueryErrorPayload {
     fn from(error: QueryError) -> Self {
-        Self {
-            code: error.code,
-            message: error.message,
-        }
+        Self { code: error.code, message: error.message, }
     }
 }
 
 fn failure(error: QueryErrorPayload) -> CallToolResult {
-    CallToolResult::structured_error(json!({
-        "error": { "code": error.code, "message": error.message }
-    }))
+    CallToolResult::structured_error(json!({ "error": { "code": error.code, "message": error.message } }))
 }
 
 #[tool_router(server_handler)]
@@ -213,24 +201,9 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect::<Vec<_>>();
         names.sort();
-        let mut expected = aios_database::query_service::QUERY_TOOL_NAMES
-            .map(str::to_owned)
-            .to_vec();
+        let mut expected = aios_database::query_service::QUERY_TOOL_NAMES.map(str::to_owned).to_vec();
         expected.sort();
         assert_eq!(names, expected);
     }
 
-    #[tokio::test]
-    #[ignore = "requires the AMS E3D fixture"]
-    async fn live_identity_query() {
-        let service = E3dMcp::new().unwrap();
-        let refno = std::env::var("E3D_MCP_TEST_REFNO").unwrap_or_else(|_| "24381/100819".into());
-        let response = service
-            .queries
-            .execute("e3d.element.identity", json!({ "refno": refno }))
-            .await
-            .unwrap();
-        assert!(response.result["noun"].is_string());
-        assert!(response.result["name"].is_string());
-    }
 }

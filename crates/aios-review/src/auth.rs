@@ -1,10 +1,8 @@
 //! 校审域 · 鉴权（`POST /api/auth/token`、`POST /api/auth/verify`，JWT 中间件与 `[review_auth]` /
 //! `[platform_auth]` 配置）。
-//!
 //! 旧端 `src/web_api/jwt_auth.rs` 逐字搬入：JWT 签发 / 校验 / 不验签解码、角色 `admin/sj/jd/sh/pz`、
 //! `review_auth_middleware`（启用时校验 Bearer，关闭时注入调试身份）、`require_roles` 角色闸门，
 //! 以及 401 / 403 的错误文本（计划 §6 A5 逐字对照 `jwt_auth.rs:513,647`）。
-//!
 //! 与旧端的差异：
 //! - 旧端的 `#[cfg(feature = "web_server")]` 门在这里由 `http_api` 特性统一把守（`lib.rs` 上的
 //!   `pub mod web_service`），故不再逐项标注；
@@ -14,9 +12,6 @@
 //!   这一个解析口，缺省值与旧端 `jwt_auth.rs` 的 `Default` 逐字相同；JWT 密钥不在其中，
 //!   仍是 `JWT_SECRET` 环境变量与 `model_center.token_secret` 那一路，因此本文件的
 //!   `load_config()`（`DB_OPTION_FILE` → `db_options/DbOption` → `DbOption`）保留——
-//!   `JwtConfig` 与 T3 的 `platform::config` 都还从它取值。
-//!
-//! 文件归 T2（`docs/plans/2026-09-12-review-backend-port-plan.md` §5）。
 
 use axum::{
     Router,
@@ -32,9 +27,7 @@ use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation, decode, encode,
 };
 
-// ============================================================================
 // Configuration
-// ============================================================================
 
 /// JWT 配置
 #[derive(Clone, Debug)]
@@ -170,7 +163,6 @@ impl JwtConfig {
 
 impl PlatformAuthConfig {
     /// 从 `[platform_auth]` 加载（T1b 的 `options::platform_auth()` 是唯一解析口，
-    /// 缺省值与本文件的 `Default` 逐字相同）。
     pub fn from_config_file() -> Self {
         let section = crate::host::platform_auth();
         Self {
@@ -193,16 +185,9 @@ impl ReviewAuthConfig {
     }
 }
 
-// ============================================================================
 // Role Definition
-// ============================================================================
 
 /// 角色枚举
-/// - admin: 管理员
-/// - sj: 设计（编）
-/// - jd: 校对（校）
-/// - sh: 审核（审）
-/// - pz: 批准
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -266,9 +251,7 @@ pub(crate) fn normalize_workflow_mode(value: Option<&str>) -> Option<String> {
     }
 }
 
-// ============================================================================
 // JWT Claims
-// ============================================================================
 
 /// JWT Payload (Claims)
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -295,12 +278,9 @@ pub struct TokenClaims {
     pub iat: u64,
 }
 
-// ============================================================================
 // Request/Response Structs
-// ============================================================================
 
 /// Token 获取请求
-/// 支持两种格式:
 /// 1. 新格式: {"username": "xxx", "project": "xxx", "role": "xxx"}
 /// 2. 旧格式: {"project_id": "xxx", "user_id": "xxx", "form_id": "xxx"}
 #[derive(Debug, Deserialize)]
@@ -367,9 +347,7 @@ pub struct VerifyData {
     pub error: Option<String>,
 }
 
-// ============================================================================
 // JWT Functions
-// ============================================================================
 
 lazy_static::lazy_static! {
     static ref JWT_CONFIG: JwtConfig = JwtConfig::from_config_file();
@@ -462,14 +440,10 @@ pub fn decode_token_unsafe(token: &str) -> Result<TokenClaims, String> {
     Ok(token_data.claims)
 }
 
-// ============================================================================
 // Axum Handlers
-// ============================================================================
 
 /// JWT 认证路由（旧端 `create_jwt_auth_routes`）。
-///
 /// 取 token / 验 token 本身不经 `review_auth_middleware`（旧端同样注册在校审路由之外）。
-/// 状态类型留成泛型：主 Router 用 `AppState`，handler 级单测直接 `Router<()>`。
 pub fn routes<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -479,9 +453,7 @@ where
         .route("/api/auth/verify", post(verify_token_handler))
 }
 
-// ============================================================================
 // Axum Middleware
-// ============================================================================
 
 use axum::{extract::Request, middleware::Next, response::Response};
 
@@ -540,7 +512,6 @@ fn build_debug_claims(config: &ReviewAuthConfig) -> TokenClaims {
 }
 
 /// JWT 认证中间件
-/// 从 Authorization header 提取 Bearer token 并验证
 pub async fn jwt_auth_middleware(
     mut request: Request,
     next: Next,
@@ -551,7 +522,6 @@ pub async fn jwt_auth_middleware(
 }
 
 /// 校审 API 认证中间件
-/// 启用认证时校验 JWT；关闭认证时注入调试身份
 pub async fn review_auth_middleware(
     State(config): State<ReviewAuthConfig>,
     mut request: Request,
@@ -598,7 +568,6 @@ pub async fn jwt_auth_optional_middleware(mut request: Request, next: Next) -> R
 }
 
 /// 角色验证中间件工厂
-/// 检查用户是否具有指定角色之一
 pub fn require_roles(
     allowed_roles: &'static [&'static str],
 ) -> impl Fn(
@@ -829,19 +798,12 @@ async fn verify_token_handler(Json(request): Json<VerifyRequest>) -> impl IntoRe
     }
 }
 
-// ============================================================================
 // Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        Extension, Json, Router,
-        http::{Request, StatusCode},
-        middleware,
-        routing::get,
-    };
+    use axum::{ Extension, Json, Router, http::{Request, StatusCode}, middleware, routing::get, };
     use tower::ServiceExt;
 
     #[derive(Debug, Deserialize)]
@@ -894,14 +856,11 @@ mod tests {
         assert_eq!(claims.role, Some("pz".to_string()));
     }
 
-    /// 签发后的 JWT **原始 payload** 不得出现 `form_id`（单据维度只走 URL/query，与 PMS 对齐）。
     #[test]
     fn test_jwt_payload_json_has_no_form_id_key() {
         use base64::Engine;
         use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
-
-        let (token, _) =
-            create_token("proj-a", "user-b", Some("N"), Some("sj"), Some("manual")).unwrap();
+        let (token, _) = create_token("proj-a", "user-b", Some("N"), Some("sj"), Some("manual")).unwrap();
         let b64 = token.split('.').nth(1).expect("jwt payload segment");
         let json_bytes = URL_SAFE_NO_PAD.decode(b64).unwrap_or_else(|_| {
             let mut padded = b64.to_string();
@@ -970,15 +929,9 @@ mod tests {
             ));
 
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/claims")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/claims").body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
@@ -997,17 +950,10 @@ mod tests {
             ));
 
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/claims")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/claims").body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
-
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1062,12 +1008,10 @@ mod tests {
                                 .0
                         ),
                     )
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
+                    .body(axum::body::Body::empty()).unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1092,23 +1036,17 @@ mod tests {
                     .uri("/api/auth/verify")
                     .header("content-type", "application/json")
                     .body(axum::body::Body::from(
-                        serde_json::json!({
-                            "token": token,
-                            "form_id": "FORM-OTHER"
-                        })
-                        .to_string(),
+                        serde_json::json!({ "token": token, "form_id": "FORM-OTHER" }).to_string(),
                     ))
                     .unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let payload: VerifyResponseBody = serde_json::from_slice(&body).unwrap();
-
         assert_eq!(payload.code, 0);
         assert_eq!(payload.data.as_ref().map(|data| data.valid), Some(true));
         assert_eq!(
@@ -1129,23 +1067,17 @@ mod tests {
                     .uri("/api/auth/verify")
                     .header("content-type", "application/json")
                     .body(axum::body::Body::from(
-                        serde_json::json!({
-                            "token": token,
-                            "form_id": "FORM-EXPECTED"
-                        })
-                        .to_string(),
+                        serde_json::json!({ "token": token, "form_id": "FORM-EXPECTED" }).to_string(),
                     ))
                     .unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let payload: VerifyResponseBody = serde_json::from_slice(&body).unwrap();
-
         assert_eq!(payload.code, 0);
         assert_eq!(payload.data.as_ref().map(|data| data.valid), Some(true));
         assert_eq!(
@@ -1157,13 +1089,6 @@ mod tests {
             Some("project-1")
         );
     }
-
-    // ========================================================================
-    // 401 / 403 错误文本逐字护栏（计划 §6 A5）
-    // ========================================================================
-    //
-    // 前端按 `error_message` 的内容分支（`reviewApi.ts` 把它原样弹给用户），所以这三句
-    // 是契约的一部分，不是日志。改动任意一句都要同步改旧端，否则两端行为分叉。
 
     /// 旧端 `plant-model-gen/src/web_api/jwt_auth.rs:513`
     const LEGACY_MISSING_BEARER_MESSAGE: &str = "Missing or invalid Authorization header";
@@ -1198,27 +1123,17 @@ mod tests {
     #[tokio::test]
     async fn review_auth_401_body_is_verbatim_legacy_text() {
         let missing = enabled_auth_app()
-            .oneshot(
-                Request::builder()
-                    .uri("/claims")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/claims").body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
         let payload = error_body(missing).await;
         assert_eq!(payload["success"], false);
         assert_eq!(payload["error_message"], LEGACY_MISSING_BEARER_MESSAGE);
-
-        // 带了 Bearer 但不是有效 JWT：旧端走 `verify_token` 失败分支，文本带 jsonwebtoken 的原因。
         let invalid = enabled_auth_app()
             .oneshot(
                 Request::builder()
-                    .uri("/claims")
-                    .header(AUTHORIZATION, "Bearer not-a-jwt")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
+                    .uri("/claims").header(AUTHORIZATION, "Bearer not-a-jwt").body(axum::body::Body::empty()).unwrap(),
             )
             .await
             .unwrap();
@@ -1226,19 +1141,11 @@ mod tests {
         let payload = error_body(invalid).await;
         assert_eq!(payload["success"], false);
         let message = payload["error_message"].as_str().expect("error_message");
-        assert!(
-            message.starts_with(LEGACY_INVALID_TOKEN_PREFIX),
-            "401 文本要沿用旧端 `Invalid token: {{e}}`，实得 {message:?}"
-        );
-
-        // `Authorization` 存在但不是 Bearer 形态时，旧端归到「缺 header」那一句而不是「token 无效」。
+        assert!(message.starts_with(LEGACY_INVALID_TOKEN_PREFIX), "401 文本要沿用旧端 `Invalid token: {{e}}`，实得 {message:?}");
         let not_bearer = enabled_auth_app()
             .oneshot(
                 Request::builder()
-                    .uri("/claims")
-                    .header(AUTHORIZATION, "Basic dXNlcjpwYXNz")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
+                    .uri("/claims").header(AUTHORIZATION, "Basic dXNlcjpwYXNz").body(axum::body::Body::empty()).unwrap(),
             )
             .await
             .unwrap();
@@ -1263,21 +1170,13 @@ mod tests {
             exp: 0,
             iat: 0,
         };
-
         let denied = Router::new()
             .route("/claims", get(claims_echo_handler))
             .layer(middleware::from_fn(require_roles(ALLOWED)))
-            // 后加的 layer 在外层先跑，claims 因此在 require_roles 之前就进了 extensions。
             .layer(Extension(claims))
-            .oneshot(
-                Request::builder()
-                    .uri("/claims")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/claims").body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap();
-
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         let payload = error_body(denied).await;
         assert_eq!(payload["success"], false);
@@ -1286,17 +1185,10 @@ mod tests {
             format!("Access denied. Required roles: {ALLOWED:?}, your role: sj"),
             "403 文本要逐字沿用旧端模板 {LEGACY_ROLE_DENIED_TEMPLATE:?}"
         );
-
-        // 没有 claims（中间件没跑或 token 缺失）时旧端回 401 而不是 403。
         let anonymous = Router::new()
             .route("/claims", get(claims_echo_handler))
             .layer(middleware::from_fn(require_roles(ALLOWED)))
-            .oneshot(
-                Request::builder()
-                    .uri("/claims")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/claims").body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);

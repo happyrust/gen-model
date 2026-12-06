@@ -1,23 +1,13 @@
 //! 阶段三：`aios-session-fixture-v1` 夹具的离线回归
 //! （docs/plans/2026-08-12-db8000-session-snapshot-fixture-test-plan.md §3）。
-//!
 //! 七类性质断言，**数据驱动**——对 manifest 里的每个案例跑，不硬编码任何 sesno
 //! 或 refno。夹具来源两条：
-//!
 //! 1. 环境变量 `AIOS_SESSION_FIXTURE` 指向现成夹具目录（阶段二录出真实
 //!    db8000 会话链后走这条）；
-//! 2. 缺省在临时目录里从 issue-019 的 final 现场 `pack` 一份合规夹具。
-//!
-//! 第 2 条不是权宜：阶段一自检已证明 pack 从 issue-019 的 final 切出的台账散列
 //! 与当年独立录制的逐字节相等，所以它是**真实 db8000 会话链**上的真数据，只是
 //! 案例集小。真实录制到货后，把环境变量一指，同一批断言原样复用——不改测试代码
-//! 就是这套设计成立与否的判据。
-//!
 //! **覆盖面的诚实说明**：issue-019 的两个案例都是无 restore 腿的删除，所以净变化
 //! 只覆盖到 `deleted`。`cancelled`（add+restore）与 `modified`（data/transform）
-//! 要等阶段二录制到货。本文件交付的是机器与删除档覆盖，不是全形态回归。
-//!
-//! 跑法（与 CI 逐字一致）：
 //! `cargo test --locked --test db8000_session_pairs --no-default-features --features ws,gen_model,manifold,project_hd -- --nocapture`
 
 #[path = "../tools/aios-probes/src/bin/db8000_two_delete_fixture/archive.rs"]
@@ -36,8 +26,6 @@ mod archive_util;
 #[allow(dead_code)]
 mod session_cut;
 
-// 与 bin 根同名声明：`pipeline` 内部的 `crate::format` 等路径在两个 crate 里都
-// 解析得到，测试跑的是 bin 那一份实现本体。
 #[path = "../tools/aios-probes/src/bin/db_session_fixture/pipeline.rs"]
 #[allow(dead_code)]
 mod pipeline;
@@ -57,36 +45,20 @@ use aios_database::data_interface::increment_pipeline::IncrementPipeline;
 use aios_database::data_interface::manual_update::{NetOp, merge_net_changes};
 use format::{CaseSpec, SessionFixtureManifest};
 // 性质 h / i（old-pdms-io 的会话索引差分 / 净窗口收集器当参照臂）2026-09-04 随 old-pdms-io 一起删了。
-// 判据从此只有一个：E3D TTY 录下的会话链本身（manifest 里每个案例声明的期望，性质 e）与
-// 时点快照的字段差分（性质 c / f）——两条都不是第二套解析器。
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use tempfile::TempDir;
 
-/// 差分 oracle 的噪声属性白名单。
-///
-/// **目前是空的**，这是实测结论不是偷懒：在 issue-019 的真实会话链上，
-/// 24→25→26 两个边界上受影响元素的 `att_map()` 差异为 **0 条**——删除的信号
-/// 全在「存在性」与「children 列表」上（父件 children 1→0、祖父 26→25）。
-/// 方案 §6 预判的 CACHID 类派生属性漂移没有出现。
-///
-/// 留着这个常量是因为它是**机制**：真实录制的 data/transform 案例若引入噪声，
-/// 加在这里即可，不必改 oracle 结构。加条目时请连同「在哪个夹具上观察到」一起注释。
 const NOISY_ATTRS: &[&str] = &[];
 
 /// 环境变量：指向现成的 `aios-session-fixture-v1` 夹具目录。
 const FIXTURE_ENV: &str = "AIOS_SESSION_FIXTURE";
 
 /// 环境变量：把合成夹具落在指定目录而不是临时目录。
-///
 /// CI 用它把 `manifest.json` / `SHA256SUMS` 留在工作区，失败时当 artifact 传出来
-/// ——远程红了以后光看断言文本还原不出「当时那份台账长什么样」，而台账正是
-/// 历史还原对账的对照物。本地不设则一切都在临时目录，跑完不留痕。
 const KEEP_ENV: &str = "AIOS_SESSION_FIXTURE_KEEP";
-
-// ── 夹具装载 ────────────────────────────────────────────────────────────────
 
 struct SessionPairsFixture {
     root: PathBuf,
@@ -94,13 +66,10 @@ struct SessionPairsFixture {
     final_path: PathBuf,
     final_bytes: Vec<u8>,
     chain: session_cut::SessionChain,
-    /// 现切快照的落脚处，也持有解出的最终文件。
     scratch: TempDir,
-    /// `cargo test` 会并行请求同一个会话切片；序列化首次落盘，避免读到半文件。
     cut_lock: Mutex<()>,
     /// 合成夹具时持有它的临时目录（外部夹具时为 None）。
     _packed: Option<TempDir>,
-    /// issue-019 解压产物；合成路径下 pack 读它当源。
     _issue019: Option<issue019::ExtractedFixture>,
 }
 
@@ -112,39 +81,24 @@ impl SessionPairsFixture {
                 let extracted =
                     issue019::verify_and_extract(&issue019_recording::issue019_fixture_root())
                         .expect("verify issue-019 fixture");
-                let source = extracted
-                    .path_for_role("parent_deleted")
-                    .expect("issue-019 final snapshot");
-                let work = tempfile::Builder::new()
-                    .prefix("aios-session-pairs-fixture-")
-                    .tempdir()
-                    .expect("tempdir");
+                let source = extracted.path_for_role("parent_deleted").expect("issue-019 final snapshot");
+                let work = tempfile::Builder::new().prefix("aios-session-pairs-fixture-").tempdir().expect("tempdir");
                 let recording = work.path().join("recording.json");
-                fs::write(&recording, issue019_recording::issue019_recording())
-                    .expect("write synthesized recording");
-                // 落盘目录由 KEEP_ENV 决定：给了就留在工作区（CI 传 artifact 用），
-                // 没给就留在临时目录里，跑完自动清。
+                fs::write(&recording, issue019_recording::issue019_recording()).expect("write synthesized recording");
                 let (out, keeper) = match std::env::var_os(KEEP_ENV) {
                     Some(dir) => (PathBuf::from(dir), None),
                     None => (work.path().join("issue-019-as-session-fixture"), Some(work)),
                 };
-                // force=true 只对夹具目录/空目录生效（pipeline 自己把着这道闸），
-                // 所以重复跑 CI 不会误删别的东西。
                 pipeline::pack(Some(&source), &recording, &out, Some(8000), true)
                     .expect("pack a verifiable fixture from the issue-019 final");
                 (out, keeper, Some(extracted))
             }
         };
-
         let manifest: SessionFixtureManifest = serde_json::from_slice(
             &fs::read(root.join("manifest.json")).expect("read manifest.json"),
         )
         .expect("parse manifest.json");
-
-        let scratch = tempfile::Builder::new()
-            .prefix("aios-session-pairs-cuts-")
-            .tempdir()
-            .expect("tempdir");
+        let scratch = tempfile::Builder::new().prefix("aios-session-pairs-cuts-").tempdir().expect("tempdir");
         let final_path = scratch.path().join("final_db");
         archive_util::extract_single_declared_file(
             &root.join(&manifest.archive.path),
@@ -156,7 +110,6 @@ impl SessionPairsFixture {
         .expect("extract the declared final snapshot");
         let final_bytes = fs::read(&final_path).expect("read final snapshot");
         let chain = session_cut::session_chain(&final_bytes).expect("walk session chain");
-
         Self {
             root,
             manifest,
@@ -170,7 +123,6 @@ impl SessionPairsFixture {
         }
     }
 
-    /// 从最终文件现切某个 sesno（已切过就复用），返回快照路径。
     fn cut(&self, sesno: u32) -> PathBuf {
         let _guard = self.cut_lock.lock().expect("session cut lock poisoned");
         let path = self.scratch.path().join(format!("sesno-{sesno:03}"));
@@ -193,25 +145,18 @@ impl SessionPairsFixture {
             .range_eles
     }
 
-    /// 从最终文件采集一个窗口（回归的主视角）。
-    fn collect(&self, start: u32, end: u32) -> Window {
-        self.collect_from(&self.final_path, start, end)
-    }
+    fn collect(&self, start: u32, end: u32) -> Window { self.collect_from(&self.final_path, start, end) }
 
-    fn cases(&self) -> &[CaseSpec] {
-        &self.manifest.cases
-    }
+    fn cases(&self) -> &[CaseSpec] { &self.manifest.cases }
 }
 
 type Window = BTreeMap<u32, Vec<EleOperationData>>;
 
-/// 整个测试二进制共用一份夹具：pack 与解压都不便宜，而所有断言都只读。
 fn fixture() -> &'static SessionPairsFixture {
     static FIXTURE: OnceLock<SessionPairsFixture> = OnceLock::new();
     FIXTURE.get_or_init(SessionPairsFixture::load)
 }
 
-/// 案例窗口：`[apply-1]` 是变更前时点，`apply..=end` 是窗口本身。
 struct CaseWindow {
     id: String,
     before: u32,
@@ -228,9 +173,6 @@ fn case_window(case: &CaseSpec) -> CaseWindow {
     }
 }
 
-// ── 共用的比较口径 ──────────────────────────────────────────────────────────
-
-/// 操作签名：跨「从哪份文件采集」比较窗口内容时的规范形态。
 fn operation_signatures(window: &Window) -> Vec<String> {
     let mut signatures: Vec<String> = window
         .iter()
@@ -254,20 +196,14 @@ fn operation_signatures(window: &Window) -> Vec<String> {
     signatures
 }
 
-fn pdms_str(refno: RefU64) -> String {
-    RefnoEnum::from(refno).to_pdms_str()
-}
+fn pdms_str(refno: RefU64) -> String { RefnoEnum::from(refno).to_pdms_str() }
 
-/// 台账里的 refno 文本（`a/b` 或 `a_b`）归一到 `merge_net_changes` 的输出形态。
 fn normalize(text: &str) -> String {
     pdms_str(
         format::parse_refno(text).unwrap_or_else(|error| panic!("非法 refno {text}: {error:#}")),
     )
 }
 
-// ── 快照差分 oracle（性质 f）──────────────────────────────────────────────
-
-/// 一个元素在某个快照上的可比较视图。
 #[derive(Debug, PartialEq, Eq)]
 struct ElementView {
     noun: u32,
@@ -278,7 +214,6 @@ struct ElementView {
 }
 
 /// 输入是数据面自己的 `EleData`（e3d-io 底座 `e3d_collector::read_ele_data` 读出来的那份，
-/// 与生产持久化写 `Add / Modified` 时拿到的同一形状）——差分 oracle 比的就是持久层会看见的东西。
 fn element_view(ele: &EleData) -> ElementView {
     let attrs = match serde_json::to_value(ele.att_map()).expect("att_map to json") {
         serde_json::Value::Object(map) => map
@@ -297,22 +232,15 @@ fn element_view(ele: &EleData) -> ElementView {
     }
 }
 
-/// 文件层面观察到的变化类别。
 #[derive(Debug, PartialEq, Eq)]
 enum FileChange {
-    /// 两个时点都不存在。
     Absent,
     Added,
     Deleted,
     Modified,
-    /// 两个时点都存在且内容逐字段相同。
     Unchanged,
 }
 
-/// 在时点快照上按显式 refno 清单读元素视图；快照里没有的 refno 不出现在结果里（存在性信号）。
-///
-/// 读法与生产窗口同一底座：`DbSet` 钉在快照头指针会话上（模板与 attlib 来自
-/// `AIOS_E3D_TEMPLATE_DIR`，`collect_window` 本来就要它），逐元素走 `read_ele_data`。
 fn read_views(snapshot: &Path, refnos: &[RefU64]) -> BTreeMap<String, ElementView> {
     if refnos.is_empty() {
         return BTreeMap::new();
@@ -327,11 +255,7 @@ fn read_views(snapshot: &Path, refnos: &[RefU64]) -> BTreeMap<String, ElementVie
         .filter_map(|refno| {
             read_ele_data(&set, *refno)
                 .unwrap_or_else(|error| {
-                    panic!(
-                        "读 {} 于 {}: {error:#}",
-                        pdms_str(*refno),
-                        snapshot.display()
-                    )
+                    panic!("读 {} 于 {}: {error:#}", pdms_str(*refno), snapshot.display())
                 })
                 .map(|ele| (pdms_str(*refno), element_view(&ele)))
         })
@@ -357,8 +281,6 @@ fn classify(
     }
 }
 
-/// 净变化在文件上应当长什么样。`Cancelled` 是「窗口内加了又删」，两端都该看不到
-/// 它——但为了不把「删了又加回原样」误判成失败，也接受两端内容相同。
 fn acceptable_for(net: NetOp) -> Vec<FileChange> {
     match net {
         NetOp::Added => vec![FileChange::Added],
@@ -368,52 +290,29 @@ fn acceptable_for(net: NetOp) -> Vec<FileChange> {
     }
 }
 
-// ── 性质 a) + g)：档案完整性与历史还原 ──────────────────────────────────────
-
-/// `pipeline::verify_fixture` 已经在做「zip 尺寸/SHA256 对账 → 受控解出最终文件
-/// → 逐台账 sesno 现切 → 大小/散列与台账相等 → sesno + 存在性验证闸」，
-/// 也就是性质 a) 与 g) 的全部内容。回归这里直接调它，不重写一遍裁决——
-/// 重写就会有两套口径，而它们必须永远一致。
 #[test]
 fn archive_and_history_ledger_verify() {
     let fixture = fixture();
     let report = pipeline::verify_fixture(&fixture.root)
         .unwrap_or_else(|error| panic!("夹具复验失败: {error:#}"));
-
     assert_eq!(report.dbnum, fixture.manifest.dbnum);
     assert_eq!(report.final_sesno, fixture.manifest.final_snapshot.sesno);
     assert_eq!(report.cases, fixture.manifest.cases.len());
-    assert_eq!(
-        report.ledger_len,
-        fixture.manifest.session_snapshots.len(),
-        "台账条数应与 manifest 一致"
-    );
+    assert_eq!(report.ledger_len, fixture.manifest.session_snapshots.len(), "台账条数应与 manifest 一致");
     assert!(report.probes_checked > 0, "复验必须真的跑过存在性探针");
 }
 
-/// 反空转：夹具至少要有一个案例，且案例窗口都落在最终文件的会话链上。
-/// 否则下面六条断言会「无案例可跑」地全绿。
 #[test]
 fn fixture_declares_usable_cases() {
     let fixture = fixture();
-    assert!(
-        !fixture.cases().is_empty(),
-        "夹具 {} 没有任何案例",
-        fixture.root.display()
-    );
+    assert!(!fixture.cases().is_empty(), "夹具 {} 没有任何案例", fixture.root.display());
     for case in fixture.cases() {
         let window = case_window(case);
         for sesno in [window.before, window.apply, window.end] {
-            assert!(
-                fixture.chain.contains(sesno),
-                "案例 {} 需要的 sesno={sesno} 不在最终文件的会话链里",
-                window.id
-            );
+            assert!(fixture.chain.contains(sesno), "案例 {} 需要的 sesno={sesno} 不在最终文件的会话链里", window.id);
         }
     }
 }
-
-// ── 性质 b)：窗口切片 ───────────────────────────────────────────────────────
 
 #[test]
 fn window_slices_stay_inside_their_declared_sessions() {
@@ -421,19 +320,9 @@ fn window_slices_stay_inside_their_declared_sessions() {
     for case in fixture.cases() {
         let window = case_window(case);
         let collected = fixture.collect(window.apply, window.end);
-        assert!(
-            !collected.is_empty(),
-            "案例 {} 的窗口 {}..={} 一条变更都没采到——窗口声明与录制对不上",
-            window.id,
-            window.apply,
-            window.end
-        );
+        assert!(!collected.is_empty(), "案例 {} 的窗口 {}..={} 一条变更都没采到——窗口声明与录制对不上", window.id, window.apply, window.end);
         for (sesno, operations) in &collected {
-            assert!(
-                (window.apply..=window.end).contains(sesno),
-                "案例 {} 采到了窗口外的会话 {sesno}",
-                window.id
-            );
+            assert!((window.apply..=window.end).contains(sesno), "案例 {} 采到了窗口外的会话 {sesno}", window.id);
             assert!(
                 operations.iter().all(|operation| operation.sesno == *sesno),
                 "案例 {} 的 sesno={sesno} 分区里混进了别的会话: {operations:?}",
@@ -443,10 +332,6 @@ fn window_slices_stay_inside_their_declared_sessions() {
     }
 }
 
-// ── 性质 c)：时点一致性 ─────────────────────────────────────────────────────
-
-/// 从最终文件采集某个历史会话，与在该会话的切割快照上直接采集，必须逐条相同。
-/// 这是「后续会话不得改写历史」的直接检验——append-only 假设一旦被破坏
 /// （有人跑了 MERGE/PURGE），这条最先红。
 #[test]
 fn history_from_final_matches_point_in_time_snapshots() {
@@ -470,8 +355,6 @@ fn history_from_final_matches_point_in_time_snapshots() {
     assert!(compared > 0, "没有比较过任何时点");
 }
 
-// ── 性质 d)：单一终态 ───────────────────────────────────────────────────────
-
 #[test]
 fn every_net_window_has_one_terminal_operation_per_refno() {
     let fixture = fixture();
@@ -488,30 +371,14 @@ fn every_net_window_has_one_terminal_operation_per_refno() {
         let collected = fixture.collect(window.apply, window.end);
         let mut refnos = BTreeSet::new();
         for (sesno, operations) in &collected {
-            assert_eq!(
-                *sesno, window.end,
-                "案例 {}：终态操作必须统一挂到窗口右端",
-                window.id
-            );
+            assert_eq!(*sesno, window.end, "案例 {}：终态操作必须统一挂到窗口右端", window.id);
             for operation in operations {
-                assert!(
-                    refnos.insert(operation.refno),
-                    "案例 {}：{} 在净窗口里出现多个终态操作",
-                    window.id,
-                    operation.refno
-                );
+                assert!(refnos.insert(operation.refno), "案例 {}：{} 在净窗口里出现多个终态操作", window.id, operation.refno);
             }
         }
-        assert_eq!(
-            operation_signatures(&collected).len(),
-            refnos.len(),
-            "案例 {}：每个 refno 必须恰好一个终态",
-            window.id,
-        );
+        assert_eq!(operation_signatures(&collected).len(), refnos.len(), "案例 {}：每个 refno 必须恰好一个终态", window.id);
     }
 }
-
-// ── 性质 e)：净变化折叠 ─────────────────────────────────────────────────────
 
 #[test]
 fn net_folding_matches_the_declared_expectations() {
@@ -527,62 +394,30 @@ fn net_folding_matches_the_declared_expectations() {
                 .into_iter()
                 .map(|change| (change.refno, change.net))
                 .collect();
-
         for expectation in &expected.net_window {
             let refno = normalize(&expectation.refno);
             let actual = folded.get(&refno).unwrap_or_else(|| {
-                panic!(
-                    "案例 {} 声明 {refno} 的净变化为 {}，但折叠结果里根本没有它：{folded:?}",
-                    window.id, expectation.net
-                )
+                panic!("案例 {} 声明 {refno} 的净变化为 {}，但折叠结果里根本没有它：{folded:?}", window.id, expectation.net)
             });
-            // `NetOp` 的 serde 是 snake_case，与台账取值同一套词表（format::NET_OPS）。
             let actual_text = serde_json::to_value(actual)
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_owned))
                 .unwrap_or_else(|| format!("{actual:?}"));
-            assert_eq!(
-                actual_text, expectation.net,
-                "案例 {} 的 {refno} 净变化与台账不符",
-                window.id
-            );
+            assert_eq!(actual_text, expectation.net, "案例 {} 的 {refno} 净变化与台账不符", window.id);
             asserted += 1;
         }
     }
-    assert!(
-        asserted > 0,
-        "夹具里没有任何 expected.net_window——净折叠这条断言空转了"
-    );
+    assert!(asserted > 0, "夹具里没有任何 expected.net_window——净折叠这条断言空转了");
 }
 
-// ── 性质 f)：快照差分对账 ───────────────────────────────────────────────────
-
-/// 增量流与文件真实状态互证：把窗口净结果里的每个 refno 拿到 before/after 两份
-/// 现切快照上逐字段比对，类别必须对得上。
-///
-/// 这条是**通用 oracle**——新案例不必手写完整期望，也能获得「增量说变了、文件
-/// 就得真的变了」这层基础保障。比对口径：存在性 + noun/name/owner + children
-/// 列表 + 属性表（减去 [`NOISY_ATTRS`]）。
-///
-/// children 必须进比对：实测 issue-019 的删除序列里，父件与祖父的属性表**一个
-/// 字节都没动**，Modified 的信号全在 children 列表上（父件 1→0、祖父 26→25）。
-/// 只比属性的话，这两个元素会被误判成「增量说变了但文件没变」。
-///
-/// 范围说明：`read_raw_records` 按显式 refno 清单读，所以只能核对「已知的
-/// refno」（净结果 + 案例声明的元素），做不到全库枚举。反方向（文件变了但增量
-/// 没报）不在本 oracle 覆盖内。
 #[test]
 fn snapshot_diff_corroborates_the_net_result() {
     let fixture = fixture();
     let mut checked = 0usize;
-
     for case in fixture.cases() {
         let window = case_window(case);
         let folded = merge_net_changes(&fixture.collect(window.apply, window.end));
-
-        // 净结果里的 refno + 案例自己声明的元素，一起作为探针清单。
-        let mut wanted: BTreeSet<String> =
-            folded.iter().map(|change| change.refno.clone()).collect();
+        let mut wanted: BTreeSet<String> = folded.iter().map(|change| change.refno.clone()).collect();
         for element in &case.elements {
             wanted.insert(normalize(&element.refno));
         }
@@ -590,10 +425,8 @@ fn snapshot_diff_corroborates_the_net_result() {
             .iter()
             .map(|text| format::parse_refno(text).expect("normalized refno"))
             .collect();
-
         let before = read_views(&fixture.cut(window.before), &refnos);
         let after = read_views(&fixture.cut(window.end), &refnos);
-
         for change in &folded {
             let observed = classify(&before, &after, &change.refno);
             let acceptable = acceptable_for(change.net);
@@ -617,37 +450,17 @@ fn snapshot_diff_corroborates_the_net_result() {
 #[test]
 fn frozen_snapshot_accepts_same_file_growth_and_rejects_same_sesno_replacement() {
     let fixture = fixture();
-    let work = tempfile::Builder::new()
-        .prefix("snapshot-generation-")
-        .tempdir()
-        .expect("snapshot tempdir");
-
+    let work = tempfile::Builder::new().prefix("snapshot-generation-").tempdir().expect("snapshot tempdir");
     use aios_database::data_interface::e3d_collector::collect_net_window;
     use aios_database::data_interface::frozen_source::FrozenSource;
-
     let append_path = work.path().join("append-db");
     fs::copy(fixture.cut(25), &append_path).expect("seed sesno 25");
     let append_token = FrozenSource::capture(&append_path).expect("freeze sesno 25");
     assert_eq!(append_token.target_sesno(), 25);
-    // E3D append updates the header in place and extends the same file object.
-    // Rewriting the final fixture into the existing path preserves the stable
-    // file identity while advancing the authoritative session to 26.
-    fs::write(
-        &append_path,
-        fs::read(fixture.cut(26)).expect("read sesno 26"),
-    )
-    .expect("advance same file to sesno 26");
-    let reopened = append_token
-        .reopen_verified()
-        .expect("same file generation may grow");
-    assert_eq!(
-        reopened.target_sesno(),
-        25,
-        "verified reopen must preserve the frozen target instead of adopting latest"
-    );
-    collect_net_window(&reopened, 25..=25, reopened.db_type())
-        .expect("collect the frozen target after same-file growth");
-
+    fs::write(&append_path, fs::read(fixture.cut(26)).expect("read sesno 26")).expect("advance same file to sesno 26");
+    let reopened = append_token.reopen_verified().expect("same file generation may grow");
+    assert_eq!(reopened.target_sesno(), 25, "verified reopen must preserve the frozen target instead of adopting latest");
+    collect_net_window(&reopened, 25..=25, reopened.db_type()).expect("collect the frozen target after same-file growth");
     let replace_path = work.path().join("replace-db");
     let replacement = work.path().join("replacement-db");
     fs::copy(fixture.cut(25), &replace_path).expect("seed original sesno 25");
@@ -655,9 +468,6 @@ fn frozen_snapshot_accepts_same_file_growth_and_rejects_same_sesno_replacement()
     let replace_token = FrozenSource::capture(&replace_path).expect("freeze original");
     fs::remove_file(&replace_path).expect("unlink original path");
     fs::rename(&replacement, &replace_path).expect("install same-sesno replacement");
-    let error = replace_token
-        .reopen_verified()
-        .err()
-        .expect("same sesno replacement must fail stable identity verification");
+    let error = replace_token.reopen_verified().err().expect("same sesno replacement must fail stable identity verification");
     assert!(error.to_string().contains("文件身份"), "{error:#}");
 }

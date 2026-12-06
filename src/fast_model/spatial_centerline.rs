@@ -1,13 +1,7 @@
 //! BRAN 真实中心线走廊（`/api/v1/spatial/*` 的 `source_mode=bran_centerline`；计划
 //! `docs/plans/2026-09-16-bran-centerline-nearest-clearance-v1-dev-plan.md` §3.1）。
-//!
 //! 中心线不从 SurrealDB / `tubi_relate` 来——本仓没有那张表。它来自 [`crate::mbd::branch_query`]：
 //! MBD 管道尺寸用的同一份成员序（到达 / 离开点，世界 mm），含按 E3D 规则合成的隐式管身 `TUBI`
-//! （refno `A~B`）。每个成员一段 `start → end`；穿过件（`start == end`，只有 `pos`）不成段。
-//!
-//! 几何是纯函数：线段到 AABB 的精确最近点对——分段二次函数按线段穿越盒面的参数切成区间，
-//! 每个区间取局部极小——从 legacy `sqlite_spatial_api` 原样移植。`nearest-clearance`（计划 §3.2）
-//! 复用同一组函数出 `annotation` 的两个端点，这里先只给距离与最近点。
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -18,7 +12,6 @@ use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use plant_mbd::BranchQueryResult;
 
 /// 两点距离小于它的成员不成段（穿过件 `start == end`；隐式管身在 `branch_query` 里已按
-/// `ZERO_LENGTH_TOL_MM` 过滤过，这里只是兜底）。
 const ZERO_LENGTH_MM: f32 = 1.0e-3;
 
 /// 中心线上的一段：一个成员从到达点到离开点。
@@ -47,9 +40,7 @@ pub struct BranCenterline {
     pub warnings: Vec<String>,
 }
 
-fn vec3(source: [f64; 3]) -> Vec3 {
-    Vec3::new(source[0] as f32, source[1] as f32, source[2] as f32)
-}
+fn vec3(source: [f64; 3]) -> Vec3 { Vec3::new(source[0] as f32, source[1] as f32, source[2] as f32) }
 
 impl BranCenterline {
     /// 从 `branch_query` 的结果拼走廊。一段都拼不出 → `Err`（整条 BRAN 没有可量距的几何）。
@@ -104,31 +95,18 @@ impl BranCenterline {
             warnings.push(format!("{skipped} 个成员没有长度（穿过件），不参与走廊"));
         }
         segments.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.refno.cmp(&b.refno)));
-        Ok(Self {
-            branch_refno,
-            segments,
-            member_refnos,
-            outside_diameter_mm,
-            warnings,
-        })
+        Ok(Self { branch_refno, segments, member_refnos, outside_diameter_mm, warnings, })
     }
 
     /// 全部线段的并集盒。
-    pub fn bbox(&self) -> Option<Aabb> {
-        centerline_bbox(&self.segments)
-    }
+    pub fn bbox(&self) -> Option<Aabb> { centerline_bbox(&self.segments) }
 }
 
-fn point(v: Vec3) -> parry3d::math::Point<f32> {
-    [v.x, v.y, v.z].into()
-}
+fn point(v: Vec3) -> parry3d::math::Point<f32> { [v.x, v.y, v.z].into() }
 
 /// 一段的包围盒（两端点张成）。
 pub fn segment_bbox(segment: &CenterlineSegment) -> Aabb {
-    Aabb::new(
-        point(segment.start.min(segment.end)),
-        point(segment.start.max(segment.end)),
-    )
+    Aabb::new(point(segment.start.min(segment.end)), point(segment.start.max(segment.end)))
 }
 
 /// 线段表的并集盒；空表为 `None`。
@@ -195,24 +173,10 @@ pub struct SegmentNearest {
 }
 
 /// 线段到 AABB 的精确最近点对。
-///
-/// 距离沿线段是凸的分段二次函数：被夹住的轴集合只在线段穿过盒面时变化，所以把 `[0, 1]` 按
-/// 穿面参数切开，每个区间内解一次驻点，再与区间端点一起取最小。同距时取参数更小的那一端，
-/// 结果稳定可复现。
-pub fn segment_aabb_nearest(
-    segment_index: usize,
-    segment: &CenterlineSegment,
-    aabb: &Aabb,
-) -> SegmentNearest {
+pub fn segment_aabb_nearest(segment_index: usize, segment: &CenterlineSegment, aabb: &Aabb) -> SegmentNearest {
     if let Some(t) = segment_aabb_intersection_t(segment.start, segment.end, aabb) {
         let p = segment.start + (segment.end - segment.start) * t;
-        return SegmentNearest {
-            segment_index,
-            source_point: p,
-            target_point: p,
-            distance: 0.0,
-            intersects: true,
-        };
+        return SegmentNearest { segment_index, source_point: p, target_point: p, distance: 0.0, intersects: true, };
     }
 
     let axis = segment.end - segment.start;
@@ -276,27 +240,9 @@ pub fn segment_aabb_nearest(
         let mut numerator = 0.0_f32;
         let mut denominator = 0.0_f32;
         for (start_axis, delta_axis, point_axis, min_axis, max_axis) in [
-            (
-                segment.start.x,
-                axis.x,
-                mid_point.x,
-                aabb.mins.x,
-                aabb.maxs.x,
-            ),
-            (
-                segment.start.y,
-                axis.y,
-                mid_point.y,
-                aabb.mins.y,
-                aabb.maxs.y,
-            ),
-            (
-                segment.start.z,
-                axis.z,
-                mid_point.z,
-                aabb.mins.z,
-                aabb.maxs.z,
-            ),
+            (segment.start.x, axis.x, mid_point.x, aabb.mins.x, aabb.maxs.x),
+            (segment.start.y, axis.y, mid_point.y, aabb.mins.y, aabb.maxs.y),
+            (segment.start.z, axis.z, mid_point.z, aabb.mins.z, aabb.maxs.z),
         ] {
             let bound = if point_axis < min_axis {
                 Some(min_axis)
@@ -325,10 +271,7 @@ pub fn segment_aabb_nearest(
 }
 
 /// 整条走廊到一个盒的最近点对：各段取最小，同距按段序、再按线段上点的坐标位，稳定。
-pub fn centerline_aabb_nearest(
-    segments: &[CenterlineSegment],
-    aabb: &Aabb,
-) -> Option<SegmentNearest> {
+pub fn centerline_aabb_nearest(segments: &[CenterlineSegment], aabb: &Aabb) -> Option<SegmentNearest> {
     segments
         .iter()
         .enumerate()
@@ -359,10 +302,7 @@ pub fn centerline_aabb_distance(segments: &[CenterlineSegment], aabb: &Aabb) -> 
 }
 
 /// `GET /api/v1/spatial/centerline` 里的一段：成员的到达点 → 离开点，E3D 世界 mm。
-///
 /// `implicit` = 隐式管身（refno `a_b~c_d`，不是构件；`noun` 给 `TUBI`）；其余段的 `noun` 是成员自身类型
-/// （ELBO / VALV / FLAN …）——前端拿「两条 BRAN 的直段间距」时按它挑直段：隐式管身一定是直的，
-/// ELBO / BEND 的到达→离开是弦不是轴。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct CenterlineSegmentJson {
     pub refno: String,
@@ -378,9 +318,7 @@ pub struct CenterlineSegmentJson {
 }
 
 /// `GET /api/v1/spatial/centerline` 的响应：一条 BRAN 的中心线线段表原样给前端。
-///
 /// 前端侧要用真实直段做几何（管-管平行间距、沿轴取点）时从这里取，不再从网格猜轴线；
-/// 坐标与 `/nearest-clearance` 的 `annotation` 端点同一坐标系（E3D 世界 mm）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct CenterlineResponse {
     pub source_version: Option<crate::mbd::branch_query::BranchReadVersion>,
@@ -400,7 +338,6 @@ pub struct CenterlineResponse {
 }
 
 /// 把走廊 + `branch_query` 原结果拼成响应：段的 `noun` / 成员外径从原结果按 refno 对回去
-/// （走廊自己只留几何）。
 pub fn centerline_response(
     centerline: &BranCenterline,
     result: &BranchQueryResult,
@@ -492,24 +429,10 @@ mod tests {
         }
     }
 
-    fn cube(min: [f32; 3], max: [f32; 3]) -> Aabb {
-        Aabb::new(min.into(), max.into())
-    }
+    fn cube(min: [f32; 3], max: [f32; 3]) -> Aabb { Aabb::new(min.into(), max.into()) }
 
-    /// 造一个 `BranchMember` 夹具。
-    ///
-    /// 按 JSON 构造而不是逐字段字面量：`BranchMember` 是跨仓契约（`vendor/plant-mbd`
-    /// 的 `data_source.rs`），字段会随那边的分支增减。字面量写法让本文件在那边加字段
-    /// 时立刻编不过（`E0063: missing field`），而这里只关心 refno / 两端点 / 序号 /
-    /// 外径——调整焊的 `adjust_len`、P 点 `ppoints`、焊缝 `weld_number` 这些都不参与
     /// 中心线计算。省略的字段一律走契约里的 `#[serde(default)]`。
-    fn member(
-        refno: &str,
-        order: u32,
-        start: [f64; 3],
-        end: [f64; 3],
-        od: Option<f64>,
-    ) -> BranchMember {
+    fn member(refno: &str, order: u32, start: [f64; 3], end: [f64; 3], od: Option<f64>) -> BranchMember {
         let mut value = serde_json::json!({
             "refno": refno,
             "owner_refno": "1_100",
@@ -526,41 +449,29 @@ mod tests {
     #[test]
     fn segment_to_box_distance_handles_intersecting_near_and_far() {
         let segment = seg(0, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0]);
-        // 穿过盒：0，且两点重合
         let hit = segment_aabb_nearest(0, &segment, &cube([40.0, -1.0, -1.0], [60.0, 1.0, 1.0]));
         assert!(hit.intersects);
         assert_eq!(hit.distance, 0.0);
         assert_eq!(hit.source_point, hit.target_point);
-        // 盒在线段侧面 y=[5,7]：最近点是盒底面 y=5，距离 5，x 取盒的投影区间里参数最小的一端
         let side = segment_aabb_nearest(0, &segment, &cube([40.0, 5.0, -1.0], [60.0, 7.0, 1.0]));
         assert!(!side.intersects);
         assert!((side.distance - 5.0).abs() < 1.0e-4, "{}", side.distance);
         assert!((side.target_point.y - 5.0).abs() < 1.0e-4);
         assert!((40.0..=60.0).contains(&side.source_point.x));
-        // 盒在线段延长线外：最近点是线段端点到盒角
-        let beyond =
-            segment_aabb_nearest(0, &segment, &cube([130.0, 40.0, 0.0], [140.0, 50.0, 0.0]));
+        let beyond = segment_aabb_nearest(0, &segment, &cube([130.0, 40.0, 0.0], [140.0, 50.0, 0.0]));
         assert_eq!(beyond.source_point, Vec3::new(100.0, 0.0, 0.0));
-        assert!(
-            (beyond.distance - 50.0).abs() < 1.0e-3,
-            "{}",
-            beyond.distance
-        );
+        assert!((beyond.distance - 50.0).abs() < 1.0e-3, "{}", beyond.distance);
     }
 
     #[test]
     fn corridor_takes_the_nearest_segment_and_is_stable_on_ties() {
-        let segments = vec![
-            seg(0, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0]),
-            seg(1, [100.0, 0.0, 0.0], [100.0, 100.0, 0.0]),
-        ];
+        let segments = vec![seg(0, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0]), seg(1, [100.0, 0.0, 0.0], [100.0, 100.0, 0.0]),];
         // 只有第二段挨着：x=[94,96] 到 x=100 距 4
         let column = cube([94.0, 80.0, -1.0], [96.0, 82.0, 1.0]);
         let nearest = centerline_aabb_nearest(&segments, &column).unwrap();
         assert_eq!(nearest.segment_index, 1);
         assert!((nearest.distance - 4.0).abs() < 1.0e-4);
         assert!((centerline_aabb_distance(&segments, &column) - 4.0).abs() < 1.0e-4);
-        // 两段同距（拐角外侧对角）：取段序小的
         let corner = cube([104.0, -6.0, -1.0], [106.0, -4.0, 1.0]);
         let tie = centerline_aabb_nearest(&segments, &corner).unwrap();
         assert_eq!(tie.segment_index, 0);
@@ -569,10 +480,7 @@ mod tests {
 
     #[test]
     fn bbox_spans_all_segments() {
-        let segments = vec![
-            seg(0, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0]),
-            seg(1, [100.0, 0.0, 0.0], [100.0, 100.0, -5.0]),
-        ];
+        let segments = vec![seg(0, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0]), seg(1, [100.0, 0.0, 0.0], [100.0, 100.0, -5.0]),];
         let bbox = centerline_bbox(&segments).unwrap();
         assert_eq!(bbox.mins, [0.0, 0.0, -5.0].into());
         assert_eq!(bbox.maxs, [100.0, 100.0, 0.0].into());
@@ -585,15 +493,7 @@ mod tests {
             branch_refno: "1_100".to_string(),
             members: vec![
                 member("1_401", 0, [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], None),
-                // 隐式管身：有几何、没有 refno
-                member(
-                    "1_401~1_402",
-                    1,
-                    [10.0, 0.0, 0.0],
-                    [90.0, 0.0, 0.0],
-                    Some(219.1),
-                ),
-                // 穿过件：只有位置，不成段，但仍是成员
+                member("1_401~1_402", 1, [10.0, 0.0, 0.0], [90.0, 0.0, 0.0], Some(219.1)),
                 member("1_777", 2, [50.0, 0.0, 0.0], [50.0, 0.0, 0.0], None),
                 member("1_402", 3, [90.0, 0.0, 0.0], [100.0, 0.0, 0.0], Some(114.3)),
             ],
@@ -618,12 +518,8 @@ mod tests {
         members.sort();
         assert_eq!(members, vec!["1_401", "1_402", "1_777"]);
         assert_eq!(centerline.outside_diameter_mm, Some(219.1));
-        assert_eq!(
-            centerline.warnings,
-            vec!["1 个成员没有长度（穿过件），不参与走廊".to_string()]
-        );
+        assert_eq!(centerline.warnings, vec!["1 个成员没有长度（穿过件），不参与走廊".to_string()]);
         assert_eq!(centerline.bbox().unwrap().maxs, [100.0, 0.0, 0.0].into());
-
         let hollow = BranchQueryResult {
             branch_refno: "1_100".to_string(),
             members: vec![member("1_777", 0, [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], None)],
@@ -632,8 +528,6 @@ mod tests {
         assert!(BranCenterline::from_branch(branch, &hollow).is_err());
     }
 
-    /// `/spatial/centerline` 的响应：段按成员序、隐式管身标 `implicit` + `TUBI`、成员段带自己的 noun 与外径，
-    /// 穿过件不出现；顶层外径 / 盒 / warnings 与走廊一致；refno 是 `a_b`。
     #[test]
     fn centerline_response_carries_nouns_and_diameters_per_segment() {
         let mut elbow = member("1_401", 0, [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], Some(114.3));
@@ -644,13 +538,7 @@ mod tests {
             branch_refno: "1_100".to_string(),
             members: vec![
                 elbow,
-                member(
-                    "1_401~1_402",
-                    1,
-                    [10.0, 0.0, 0.0],
-                    [90.0, 0.0, 0.0],
-                    Some(219.1),
-                ),
+                member("1_401~1_402", 1, [10.0, 0.0, 0.0], [90.0, 0.0, 0.0], Some(219.1)),
                 member("1_777", 2, [50.0, 0.0, 0.0], [50.0, 0.0, 0.0], None),
                 valve,
             ],
@@ -659,7 +547,6 @@ mod tests {
         let branch = RefU64::from_two_nums(1, 100);
         let centerline = BranCenterline::from_branch(branch, &result).unwrap();
         let response = centerline_response(&centerline, &result, Some(7997));
-
         assert_eq!(response.refno, "1_100");
         assert_eq!(response.dbnum, Some(7997));
         assert_eq!(response.segment_count, 3);
@@ -670,14 +557,7 @@ mod tests {
             .segments
             .iter()
             .map(|s| {
-                (
-                    s.refno.as_str(),
-                    s.order,
-                    s.noun.as_str(),
-                    s.implicit,
-                    s.length_mm,
-                    s.outside_diameter_mm,
-                )
+                (s.refno.as_str(), s.order, s.noun.as_str(), s.implicit, s.length_mm, s.outside_diameter_mm)
             })
             .collect();
         assert_eq!(
@@ -690,7 +570,6 @@ mod tests {
         );
         assert_eq!(response.segments[1].start.x, 10.0);
         assert_eq!(response.segments[1].end.x, 90.0);
-        // Keep catalogue and bore-estimate evidence distinct, including implicit tubes.
         let evidence = std::collections::HashMap::from([
             (
                 "1_401".to_string(),
@@ -709,39 +588,17 @@ mod tests {
                 },
             ),
         ]);
-        let enriched =
-            centerline_response_with_diameters(&centerline, &result, Some(7997), &evidence);
+        let enriched = centerline_response_with_diameters(&centerline, &result, Some(7997), &evidence);
         assert_eq!(enriched.outside_diameter_refno.as_deref(), Some("1_401"));
-        assert_eq!(
-            enriched.diameter_evidence.as_ref().unwrap().source,
-            "bore-estimate"
-        );
-        assert_eq!(
-            enriched.segments[1]
-                .diameter_evidence
-                .as_ref()
-                .unwrap()
-                .source,
-            "catalogue"
-        );
+        assert_eq!(enriched.diameter_evidence.as_ref().unwrap().source, "bore-estimate");
+        assert_eq!(enriched.segments[1].diameter_evidence.as_ref().unwrap().source, "catalogue");
         assert!(enriched.segments[2].diameter_evidence.is_none());
         let json = serde_json::to_value(&enriched).unwrap();
-        assert_eq!(
-            json["segments"][1]["diameter_evidence"]["catalogue_od_mm"],
-            219.1
-        );
-        // 成员没给 noun → UNKNOWN，不猜
+        assert_eq!(json["segments"][1]["diameter_evidence"]["catalogue_od_mm"], 219.1);
         let mut bare = member("1_401", 0, [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], None);
         bare.noun = None;
-        let bare_result = BranchQueryResult {
-            branch_refno: "1_100".to_string(),
-            members: vec![bare],
-            ..Default::default()
-        };
+        let bare_result = BranchQueryResult { branch_refno: "1_100".to_string(), members: vec![bare],..Default::default() };
         let bare_centerline = BranCenterline::from_branch(branch, &bare_result).unwrap();
-        assert_eq!(
-            centerline_response(&bare_centerline, &bare_result, None).segments[0].noun,
-            "UNKNOWN"
-        );
+        assert_eq!(centerline_response(&bare_centerline, &bare_result, None).segments[0].noun, "UNKNOWN");
     }
 }

@@ -1,11 +1,5 @@
 //! 落盘窗口登记。`swap_in_place` 用 [`WindowGuard`] 包住最终库文件路径，Drop 时撤掉登记。
-//!
 //! 文件监视在这窗口里跳过该文件：`increment_manager` 的原生事件和 PollWatcher
-//! 回调在把路径标脏之前查询 [`is_active`]。
-//!
-//! [`begin`] 与 [`is_active`] 用同一把键：去掉 `\\?\` / `\\?\UNC\` 前缀，转成绝对路径
-//! （不要求目标存在，也不访问网络），再统一成反斜杠并按 ASCII 小写比较。
-//! 因此大小写、`/` 与 `\`、verbatim 前缀、相对路径和它的绝对形式是同一个文件。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -114,7 +108,6 @@ mod tests {
         drop(guard);
         assert!(!is_active(&abs));
         assert!(!is_active(Path::new(r"d:/proj/ams000/ams6543_0001")));
-
         let rel = PathBuf::from(r"ams000\AMS6543_0002");
         let abs_rel = std::path::absolute(&rel).expect("relative path becomes absolute");
         let guard = WindowGuard::open(Path::new(r"ams000/ams6543_0002"));

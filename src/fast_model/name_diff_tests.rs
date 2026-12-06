@@ -3,11 +3,8 @@ use std::collections::HashMap;
 
 const DB: u32 = 8000;
 
-pub(crate) fn k(n: u32) -> Key {
-    (DB, n)
-}
+pub(crate) fn k(n: u32) -> Key { (DB, n) }
 
-/// 构造的一侧：元素头、成员表（原序）、属性、可选缺失的反向引用属性名（模拟无索引的 UDA 引用）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct World {
     pub(crate) headers: BTreeMap<Key, Header>,
@@ -20,11 +17,7 @@ impl World {
     pub(crate) fn add(&mut self, n: u32, noun: &str, owner: Option<u32>, name: Option<&str>, attrs: &[(&str, &str)]) -> &mut Self {
         self.headers.insert(
             k(n),
-            Header {
-                noun: noun.to_string(),
-                owner: owner.map(k),
-                name: name.map(str::to_string),
-            },
+            Header { noun: noun.to_string(), owner: owner.map(k), name: name.map(str::to_string), },
         );
         if let Some(owner) = owner {
             self.members.entry(k(owner)).or_default().push(k(n));
@@ -134,13 +127,10 @@ impl ContentSource for World {
     }
 }
 
-/// 别的库现在的名称表。
 struct Foreign(BTreeMap<Key, String>);
 
 impl ForeignNames for Foreign {
-    fn current_name(&self, key: Key) -> Option<String> {
-        self.0.get(&key).cloned()
-    }
+    fn current_name(&self, key: Key) -> Option<String> { self.0.get(&key).cloned() }
 }
 
 pub(crate) fn unit_types() -> Vec<String> {
@@ -192,11 +182,8 @@ fn run_full(
     })
 }
 
-fn run(a: &World, b: &World) -> DiffOutcome {
-    run_with(a, b, None, &[])
-}
+fn run(a: &World, b: &World) -> DiffOutcome { run_with(a, b, None, &[]) }
 
-/// 两侧逐元素比出来的「动过的元素」：只在一侧、头不同、成员表不同、属性不同。
 fn naive_candidates(a: &World, b: &World) -> Vec<Key> {
     let keys: BTreeSet<Key> = a.headers.keys().chain(b.headers.keys()).copied().collect();
     keys.into_iter()
@@ -231,7 +218,6 @@ fn changed(outcome: &DiffOutcome) -> Vec<(String, Category)> {
         .collect()
 }
 
-/// 两种算法（全比 / 只比候选）结论相同。
 fn assert_modes_agree(a: &World, b: &World) {
     let full = run(a, b);
     let candidates = naive_candidates(a, b);
@@ -253,7 +239,6 @@ fn auto_name_prefixes_match_copy_of_and_numbered_copy() {
     assert_eq!(rules.kind(Some("   ")), NameKind::Unnamed);
     assert_eq!(rules.kind(None), NameKind::Unnamed);
     assert_eq!(rules.real_name(Some("  /A  ")).as_deref(), Some("/A"), "只去首尾空白");
-
     let custom = NameRules::from_config(Some(&["/-Copy-of-".to_string(), " ".to_string()]));
     assert_eq!(custom.auto_name_prefixes, vec!["/-Copy-of-".to_string()]);
     assert!(custom.is_auto("/-Copy-of--RX-CSV-S2018-BAR-3"));
@@ -291,14 +276,10 @@ fn rename_is_one_deleted_and_one_added_row_pointing_at_each_other() {
     assert_eq!(old.old_refno.as_deref(), Some("8000/20"));
     assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-B").category, Category::Deleted);
     assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-B-RENAMED").category, Category::Added);
-    assert_eq!(
-        unit(&outcome, "/AIOS-SUITE-EQ-B-RENAMED").renamed_from.as_deref(),
-        Some("/AIOS-SUITE-EQ-B")
-    );
+    assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-B-RENAMED").renamed_from.as_deref(), Some("/AIOS-SUITE-EQ-B"));
     assert_modes_agree(&a, &b);
 }
 
-/// 改名之后旧名称被别的新构件占用：旧名称两侧都有（换号），新名称只是新增，不互相指明。
 #[test]
 fn renamed_away_and_reused_name_is_paired_by_name() {
     let a = suite();
@@ -323,8 +304,7 @@ fn renamed_away_and_reused_name_is_paired_by_name() {
 fn member_recreated_with_same_name_and_content_is_unchanged_but_renumbered() {
     let a = suite();
     let mut b = suite();
-    b.remove(11)
-        .add(12, "BOX", Some(10), Some("/AIOS-SUITE-BOX-A1"), &[("XLEN", "100"), ("YLEN", "200")]);
+    b.remove(11).add(12, "BOX", Some(10), Some("/AIOS-SUITE-BOX-A1"), &[("XLEN", "100"), ("YLEN", "200")]);
     let outcome = run(&a, &b);
     let boxed = row(&outcome, "/AIOS-SUITE-BOX-A1");
     assert_eq!(boxed.category, Category::Unchanged);
@@ -338,13 +318,11 @@ fn member_recreated_with_same_name_and_content_is_unchanged_but_renumbered() {
     assert_modes_agree(&a, &b);
 }
 
-/// 用例 4：重建时改了尺寸——「修改，换号」，摘要指出尺寸；单元判修改。
 #[test]
 fn recreated_with_changed_dimension_is_modified_and_renumbered() {
     let a = suite();
     let mut b = suite();
-    b.remove(11)
-        .add(12, "BOX", Some(10), Some("/AIOS-SUITE-BOX-A1"), &[("XLEN", "150"), ("YLEN", "200")]);
+    b.remove(11).add(12, "BOX", Some(10), Some("/AIOS-SUITE-BOX-A1"), &[("XLEN", "150"), ("YLEN", "200")]);
     let outcome = run(&a, &b);
     let boxed = row(&outcome, "/AIOS-SUITE-BOX-A1");
     assert_eq!(boxed.category, Category::Modified);
@@ -365,16 +343,12 @@ fn copied_equipment_with_unnamed_members_is_one_added_row() {
     let a = suite();
     let mut b = suite();
     b.add(50, "EQUI", Some(2), Some("/AIOS-SUITE-EQ-COPY"), &[("POS", "3000 0 0")])
-        .add(51, "BOX", Some(50), None, &[("XLEN", "100")])
-        .add(52, "CYLI", Some(50), None, &[("DIAM", "10")]);
+        .add(51, "BOX", Some(50), None, &[("XLEN", "100")]).add(52, "CYLI", Some(50), None, &[("DIAM", "10")]);
     let before = run(&a, &a);
     let outcome = run(&a, &b);
     assert_eq!(
         changed(&outcome),
-        vec![
-            ("/AIOS-SUITE-EQ-COPY".to_string(), Category::Added),
-            ("/AIOS-SUITE-ZONE".to_string(), Category::Modified),
-        ],
+        vec![("/AIOS-SUITE-EQ-COPY".to_string(), Category::Added), ("/AIOS-SUITE-ZONE".to_string(), Category::Modified),],
         "新增的只有设备这一行；ZONE 下多了一个有名成员，ZONE 自己那一行判修改（D18、P2）"
     );
     assert_eq!(outcome.skipped.unnamed, before.skipped.unnamed + 2);
@@ -382,11 +356,9 @@ fn copied_equipment_with_unnamed_members_is_one_added_row() {
     assert_modes_agree(&a, &b);
 }
 
-/// 无名成员的增、删、改、换顺序让所属的有名构件判修改；只换参考号不算。
 #[test]
 fn unnamed_members_roll_up_to_the_named_owner() {
     let a = suite();
-
     let mut modified = suite();
     modified.set(32, "ANGL", "45");
     let outcome = run(&a, &modified);
@@ -396,20 +368,17 @@ fn unnamed_members_roll_up_to_the_named_owner() {
     assert_eq!(bran.changes[0].text, "第 1 个成员（ELBO）的 ANGL 从 90 改成 45");
     assert_eq!(row(&outcome, "/AIOS-SUITE-V1").category, Category::Unchanged);
     assert_modes_agree(&a, &modified);
-
     let mut added = suite();
     added.add(35, "ELBO", Some(31), None, &[("ANGL", "30")]);
     let outcome = run(&a, &added);
     assert_eq!(row(&outcome, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_eq!(row(&outcome, "/AIOS-SUITE-BRAN-S").changes[0].text, "新增第 4 个成员 无名 ELBO");
     assert_modes_agree(&a, &added);
-
     let mut deleted = suite();
     deleted.remove(34);
     let outcome = run(&a, &deleted);
     assert_eq!(row(&outcome, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_modes_agree(&a, &deleted);
-
     let mut reordered = suite();
     reordered.reorder(31, &[34, 33, 32]);
     let outcome = run(&a, &reordered);
@@ -417,7 +386,6 @@ fn unnamed_members_roll_up_to_the_named_owner() {
     assert_eq!(bran.category, Category::Modified);
     assert_eq!(bran.changes[0].kind, ChangeKind::Order);
     assert_modes_agree(&a, &reordered);
-
     let mut renumbered = suite();
     renumbered
         .remove(32)
@@ -431,7 +399,6 @@ fn unnamed_members_roll_up_to_the_named_owner() {
     assert_modes_agree(&a, &renumbered);
 }
 
-/// 自动命名的成员与无名成员一样上卷，它的名称不参与比较；它自己不出行。
 #[test]
 fn auto_named_members_roll_up_and_their_names_do_not_count() {
     let mut a = suite();
@@ -441,13 +408,11 @@ fn auto_named_members_roll_up_and_their_names_do_not_count() {
     let outcome = run(&a, &renamed);
     assert!(changed(&outcome).is_empty(), "自动命名成员的名称不参与");
     assert!(outcome.rows.iter().all(|row| !row.name.starts_with("/Copy")));
-
     let mut resized = a.clone();
     resized.set(13, "XLEN", "120");
     let outcome = run(&a, &resized);
     assert_eq!(changed(&outcome), vec![("/AIOS-SUITE-EQ-A".to_string(), Category::Modified)]);
     assert_modes_agree(&a, &resized);
-
     let base = suite();
     let outcome = run(&base, &a);
     assert_eq!(
@@ -458,7 +423,6 @@ fn auto_named_members_roll_up_and_their_names_do_not_count() {
     assert_eq!(outcome.skipped.auto_named, 1);
 }
 
-/// 只有 `CACHID` 或 `SPAMAP` 不同：未修改；`DESC` 不同：修改（两票都过，但本片只认两个戳）。
 #[test]
 fn stamps_alone_do_not_count_but_desc_does() {
     let a = suite();
@@ -467,14 +431,12 @@ fn stamps_alone_do_not_count_but_desc_does() {
     let outcome = run(&a, &stamped);
     assert!(changed(&outcome).is_empty());
     assert_modes_agree(&a, &stamped);
-
     let mut described = suite();
     described.set(10, "DESC", "pump");
     let outcome = run(&a, &described);
     assert_eq!(changed(&outcome), vec![("/AIOS-SUITE-EQ-A".to_string(), Category::Modified)]);
 }
 
-/// 重名不配对、报出来，所在单元判修改；同名不同类型不配对。
 #[test]
 fn duplicates_and_noun_changes_are_not_paired() {
     let a = suite();
@@ -486,7 +448,6 @@ fn duplicates_and_noun_changes_are_not_paired() {
     assert_eq!(outcome.duplicates[0].side, "target");
     assert_eq!(outcome.duplicates[0].refnos, vec!["8000/11", "8000/14"]);
     assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-A").category, Category::Modified);
-
     let mut retyped = suite();
     retyped.remove(11).add(12, "CYLI", Some(10), Some("/AIOS-SUITE-BOX-A1"), &[("DIAM", "100")]);
     let outcome = run(&a, &retyped);
@@ -501,14 +462,11 @@ fn duplicates_and_noun_changes_are_not_paired() {
     assert_modes_agree(&a, &retyped);
 }
 
-/// 没有真实名字的单元：没有汇总；它下面没有真实名字的成员怎么变都不影响任何一行；挂在它下面的有名构件
-/// 照样出行，所属单元为空并标明原因（P1）。增删这样一个单元不算上级的修改（P2）。
 #[test]
 fn units_without_real_names_are_invisible() {
     let mut a = suite();
     a.add(70, "BRAN", Some(30), None, &[("HBOR", "50")])
-        .add(71, "ELBO", Some(70), None, &[("ANGL", "90")])
-        .add(72, "VALV", Some(70), Some("/AIOS-SUITE-V9"), &[]);
+        .add(71, "ELBO", Some(70), None, &[("ANGL", "90")]).add(72, "VALV", Some(70), Some("/AIOS-SUITE-V9"), &[]);
     let mut b = a.clone();
     b.set(71, "ANGL", "10").set(70, "HBOR", "65");
     let outcome = run(&a, &b);
@@ -518,20 +476,14 @@ fn units_without_real_names_are_invisible() {
     assert_eq!(valve.unit, None);
     assert_eq!(valve.unit_scope, Some(UnitScope::UnitUnnamed));
     assert_modes_agree(&a, &b);
-
     let base = suite();
     let mut without = a.clone();
     without.remove(70);
     let outcome = run(&a, &without);
-    assert_eq!(
-        changed(&outcome),
-        vec![("/AIOS-SUITE-V9".to_string(), Category::Deleted)],
-        "PIPE 不因无名单元被删而判修改"
-    );
+    assert_eq!(changed(&outcome), vec![("/AIOS-SUITE-V9".to_string(), Category::Deleted)], "PIPE 不因无名单元被删而判修改");
     assert_eq!(run(&base, &a).skipped.unnamed_units, 1);
 }
 
-/// 有名构件挪到另一个单元：一行修改，新旧两个单元都判修改。
 #[test]
 fn moving_a_named_member_to_another_unit_marks_both_units() {
     let a = suite();
@@ -550,8 +502,6 @@ fn moving_a_named_member_to_another_unit_marks_both_units() {
     assert_modes_agree(&a, &b);
 }
 
-/// #133 补充验收：上级只是改名（所属 PIPE 改名，下面的支管没有动），下面的有名构件不判修改、不出现
-/// 旧属主新属主；改名的 PIPE 自己旧名一行删除、新名一行新增。
 #[test]
 fn renaming_an_ancestor_is_not_a_move_for_anything_below() {
     let a = suite();
@@ -567,8 +517,6 @@ fn renaming_an_ancestor_is_not_a_move_for_anything_below() {
     assert_modes_agree(&a, &b);
 }
 
-/// 单元删后同名重建、内容不变（引用按参考号比之前的情形：成员都没有对外引用）：单元与有名成员都是
-/// 「未修改，换号」。
 #[test]
 fn whole_unit_recreated_identically_is_unchanged_and_renumbered() {
     let a = suite();
@@ -588,22 +536,19 @@ fn whole_unit_recreated_identically_is_unchanged_and_renumbered() {
     assert_modes_agree(&a, &b);
 }
 
-/// #134：被引用的对象删后同名重建（参考号变、名称不变），引用方未修改。
 #[test]
 fn reference_to_a_recreated_same_name_target_is_unchanged() {
     let mut a = suite();
     a.set_ref(33, "CREF", 11);
     let mut b = a.clone();
     b.remove(11)
-        .add(12, "BOX", Some(10), Some("/AIOS-SUITE-BOX-A1"), &[("XLEN", "100"), ("YLEN", "200")])
-        .set_ref(33, "CREF", 12);
+        .add(12, "BOX", Some(10), Some("/AIOS-SUITE-BOX-A1"), &[("XLEN", "100"), ("YLEN", "200")]).set_ref(33, "CREF", 12);
     let outcome = run(&a, &b);
     assert!(changed(&outcome).is_empty(), "{:#?}", changed(&outcome));
     assert!(row(&outcome, "/AIOS-SUITE-BOX-A1").renumbered);
     assert_modes_agree(&a, &b);
 }
 
-/// #134：引用换到另一个名称的对象——引用方修改，摘要给出属性名和新旧目标的名称。
 #[test]
 fn reference_switched_to_another_name_is_modified_with_both_names() {
     let mut a = suite();
@@ -622,7 +567,6 @@ fn reference_switched_to_another_name_is_modified_with_both_names() {
     assert_modes_agree(&a, &b);
 }
 
-/// #134：目标没有真实名字、随所在单元一起重建而且位置没变——引用方未修改。描述是「最近的有名祖先 + 逐级类型[同类序号]」。
 #[test]
 fn reference_to_an_unnamed_member_rebuilt_with_its_unit_is_unchanged() {
     let mut a = suite();
@@ -632,12 +576,10 @@ fn reference_to_an_unnamed_member_rebuilt_with_its_unit_is_unchanged() {
         .add(81, "BRAN", Some(30), Some("/AIOS-SUITE-BRAN-S"), &[("HBOR", "100")])
         .add(82, "ELBO", Some(81), None, &[("ANGL", "90")])
         .add(83, "VALV", Some(81), Some("/AIOS-SUITE-V1"), &[("SPRE", "/YBS2")])
-        .add(84, "TEE", Some(81), None, &[("ANGL", "0")])
-        .set_ref(10, "LINK", 84);
+        .add(84, "TEE", Some(81), None, &[("ANGL", "0")]).set_ref(10, "LINK", 84);
     let outcome = run(&a, &b);
     assert!(changed(&outcome).is_empty(), "{:#?}", changed(&outcome));
     assert_modes_agree(&a, &b);
-
     let mut moved = a.clone();
     moved.reorder(31, &[34, 32, 33]).add(35, "TEE", Some(31), None, &[("ANGL", "0")]);
     moved.reorder(31, &[35, 32, 33, 34]);
@@ -649,7 +591,6 @@ fn reference_to_an_unnamed_member_rebuilt_with_its_unit_is_unchanged() {
     assert_modes_agree(&a, &moved);
 }
 
-/// #134：同一个库里被引用的对象改名（参考号没变）——引用方修改；引用方自己的记录没动，靠反向引用找到它。
 #[test]
 fn renaming_a_referenced_element_in_the_same_db_modifies_the_referrer() {
     let mut a = suite();
@@ -665,7 +606,6 @@ fn renaming_a_referenced_element_in_the_same_db_modifies_the_referrer() {
     assert_modes_agree(&a, &b);
 }
 
-/// #134：上级 ZONE 移动——它下面有真实名字的单元都判修改，摘要指出是哪一级上级动了；单元里其它有名构件不因此变成修改。
 #[test]
 fn moving_the_zone_modifies_every_named_unit_below_it() {
     let a = suite();
@@ -674,10 +614,7 @@ fn moving_the_zone_modifies_every_named_unit_below_it() {
     let outcome = run(&a, &b);
     let mut names: Vec<String> = changed(&outcome).into_iter().map(|(name, _)| name).collect();
     names.sort();
-    assert_eq!(
-        names,
-        vec!["/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-B", "/AIOS-SUITE-ZONE"]
-    );
+    assert_eq!(names, vec!["/AIOS-SUITE-BRAN-S", "/AIOS-SUITE-EQ-A", "/AIOS-SUITE-EQ-B", "/AIOS-SUITE-ZONE"]);
     let equi = row(&outcome, "/AIOS-SUITE-EQ-A");
     assert_eq!(equi.changes.len(), 1);
     assert_eq!(equi.changes[0].kind, ChangeKind::ParentMoved);
@@ -691,7 +628,6 @@ fn moving_the_zone_modifies_every_named_unit_below_it() {
     assert_modes_agree(&a, &b);
 }
 
-/// #134：别的库里的目标两侧都用它现在的名称；空引用、目标不存在各用固定记号；一直到库顶都没有有名祖先的退回参考号（P8）。
 #[test]
 fn foreign_null_missing_and_orphan_targets() {
     let foreign = Foreign(BTreeMap::from([
@@ -708,14 +644,12 @@ fn foreign_null_missing_and_orphan_targets() {
     assert!(changed(&outcome).is_empty(), "外库目标换了参考号、名称没变：两侧相同");
     let unknown = run_full(&a, &rebuilt, None, &[], &NoForeignNames);
     assert_eq!(row(&unknown, "/AIOS-SUITE-V1").category, Category::Modified, "查不到外库名称时退回参考号，偏保守");
-
     let mut switched = a.clone();
     switched.attrs.get_mut(&k(33)).unwrap().retain(|(name, _)| name != "SPRE");
     switched.attrs.get_mut(&k(33)).unwrap().push(("SPRE".into(), AttrValue::Refs(vec![(7351, 7)])));
     let outcome = run_full(&a, &switched, None, &[], &foreign);
     let valve = row(&outcome, "/AIOS-SUITE-V1");
     assert_eq!(valve.changes[0].text, "SPRE 的引用从 /YBS2-SPCO 换成 /YBS3-SPCO", "规格换了名称：实质变化");
-
     let mut nulled = a.clone();
     nulled.set_ref(33, "CREF", 0);
     nulled.attrs.get_mut(&k(33)).unwrap().retain(|(name, _)| name != "CREF");
@@ -724,22 +658,14 @@ fn foreign_null_missing_and_orphan_targets() {
     dangling.set_ref(33, "CREF", 999);
     let outcome = run(&nulled, &dangling);
     let change = &row(&outcome, "/AIOS-SUITE-V1").changes[0];
-    assert_eq!(
-        (change.from.as_deref(), change.to.as_deref()),
-        (Some("<空引用>"), Some("<目标不存在>"))
-    );
-
+    assert_eq!((change.from.as_deref(), change.to.as_deref()), (Some("<空引用>"), Some("<目标不存在>")));
     let mut orphan_a = suite();
     orphan_a.add(90, "STRU", None, None, &[]).add(91, "FRMW", Some(90), None, &[]).set_ref(10, "LINK", 91);
     let mut orphan_b = orphan_a.clone();
     orphan_b.add(92, "FRMW", Some(90), None, &[]).set_ref(10, "LINK", 92);
     let outcome = run(&orphan_a, &orphan_b);
     let change = &row(&outcome, "/AIOS-SUITE-EQ-A").changes[0];
-    assert_eq!(
-        (change.from.as_deref(), change.to.as_deref()),
-        (Some("8000/91"), Some("8000/92")),
-        "没有有名祖先：退回参考号"
-    );
+    assert_eq!((change.from.as_deref(), change.to.as_deref()), (Some("8000/91"), Some("8000/92")), "没有有名祖先：退回参考号");
 }
 
 /// 读不出来的一律判修改。
@@ -752,7 +678,6 @@ fn unreadable_content_is_modified() {
     assert_eq!(row(&outcome, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
 }
 
-/// 范围：只看给定节点子树里的名称；同样的入参调两次结果相同。
 #[test]
 fn scope_limits_names_and_results_are_deterministic() {
     let a = suite();
@@ -767,7 +692,6 @@ fn scope_limits_names_and_results_are_deterministic() {
     assert_eq!(scoped.units, again.units);
 }
 
-/// 变化摘要有条数上限，超出标截断。
 #[test]
 fn change_summaries_are_capped() {
     let mut a = suite();
@@ -783,20 +707,15 @@ fn change_summaries_are_capped() {
     assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-A").changes.len(), MAX_UNIT_CHANGES);
 }
 
-/// 找引用方这一步做不了的一侧：成员、属性照读；`available = false` 是反向引用表没挂上，否则是点查报错。
 struct NoReferrers<'w> {
     world: &'w World,
     available: bool,
 }
 
 impl ContentSource for NoReferrers<'_> {
-    fn members(&self, key: Key) -> Result<Vec<Key>, String> {
-        self.world.members(key)
-    }
+    fn members(&self, key: Key) -> Result<Vec<Key>, String> { self.world.members(key) }
 
-    fn attributes(&self, key: Key) -> Result<Vec<(String, AttrValue)>, String> {
-        self.world.attributes(key)
-    }
+    fn attributes(&self, key: Key) -> Result<Vec<(String, AttrValue)>, String> { self.world.attributes(key) }
 
     fn referrers(&self, _key: Key) -> Result<Vec<Key>, String> {
         if self.available {
@@ -806,13 +725,9 @@ impl ContentSource for NoReferrers<'_> {
         }
     }
 
-    fn referrers_available(&self) -> bool {
-        self.available
-    }
+    fn referrers_available(&self) -> bool { self.available }
 }
 
-/// 找引用方做不完（表没挂上、点查失败、要查的元素超过上限）时，不留下没比过就记未修改的引用方：范围里每个名称都
-/// 比内容，被改名对象的引用方照样判修改，并记一条告警。
 #[test]
 fn incomplete_referrer_lookup_falls_back_to_comparing_every_name() {
     let mut a = suite();
@@ -852,18 +767,13 @@ fn incomplete_referrer_lookup_falls_back_to_comparing_every_name() {
         assert_eq!(outcome.rows, full.rows, "{label}：与每个名称都比的结论相同");
         assert_eq!(outcome.warnings.len(), 1, "{label}：{:?}", outcome.warnings);
     }
-    assert!(
-        judge(&a, &b, MAX_REFERRER_LOOKUPS).warnings.is_empty(),
-        "做得完时不告警"
-    );
+    assert!(judge(&a, &b, MAX_REFERRER_LOOKUPS).warnings.is_empty(), "做得完时不告警");
 }
 
-/// 被跳过的数量按目标一侧、范围内数：没有名字的元素、自动命名的元素、没有真实名字的单元。两个入口用同一个数法。
 #[test]
 fn skipped_counts_cover_unnamed_auto_named_and_nameless_units() {
     let mut w = suite();
-    w.add(70, "BRAN", Some(30), None, &[])
-        .add(71, "EQUI", Some(2), Some("/Copy-of-AIOS-SUITE-EQ-B"), &[]);
+    w.add(70, "BRAN", Some(30), None, &[]).add(71, "EQUI", Some(2), Some("/Copy-of-AIOS-SUITE-EQ-B"), &[]);
     let index = w.index(101);
     let rules = NameRules::default();
     let all = skipped_in_scope(&index, &[], &rules, &unit_types());
@@ -873,8 +783,6 @@ fn skipped_counts_cover_unnamed_auto_named_and_nameless_units() {
     assert_eq!(run(&w, &w).skipped, all, "对比结果里带的就是这个数");
 }
 
-/// 库自带的元数据元素（类型 `DBMETA`，实际的名字是 `/*METABLOB HASH`）：E3D 每次存盘都改它名下 `DBMDAT` 的 `DBMVAL`。
-/// 它有名字，但不出行；上级（WORL）的成员表里它照常占一个位置，上级那一行不受它的内容影响。全比和只比候选结论相同。
 #[test]
 fn db_metadata_elements_make_no_rows() {
     let mut a = suite();
@@ -883,7 +791,6 @@ fn db_metadata_elements_make_no_rows() {
         .add(902, "DBMDAT", Some(901), None, &[("DBMVAL", "57 49 99 50")]);
     let mut b = a.clone();
     b.set(902, "DBMVAL", "57 49 99 51");
-
     let outcome = run(&a, &b);
     assert!(
         outcome.rows.iter().all(|row| row.noun != "DBMETA"),
@@ -893,18 +800,14 @@ fn db_metadata_elements_make_no_rows() {
     assert!(changed(&outcome).is_empty(), "只有库元数据变了，不该有任何一行不是未修改：{:?}", changed(&outcome));
     assert_eq!(row(&outcome, "/*").category, Category::Unchanged, "上级的成员表里它只占位置");
     assert_modes_agree(&a, &b);
-
-    // 它被删掉（或新建）时，上级的成员表少了（多了）一个位置，上级判修改；它自己仍不出行。
     let mut gone = a.clone();
     gone.remove(901);
     let outcome = run(&a, &gone);
     assert_eq!(changed(&outcome), vec![("/*".to_string(), Category::Modified)]);
-
     assert!(is_db_metadata_noun("DBMETA") && is_db_metadata_noun(" dbmeta "));
     assert!(!is_db_metadata_noun("DBMDAT") && !is_db_metadata_noun("EQUI"));
 }
 
-/// 摘要里的长值截断并注明总长；两个长值开头相同的，从第一处不同附近截，看得出差在哪。短值原样。
 #[test]
 fn long_values_in_change_summaries_are_clipped() {
     let mut a = suite();
@@ -913,7 +816,6 @@ fn long_values_in_change_summaries_are_clipped() {
     let filler = "x".repeat(MAX_CHANGE_VALUE_CHARS + 40);
     a.set(10, "BLOB", &long("-OLD")).set(10, "NOTE", "short");
     b.set(10, "BLOB", &long("-NEW")).set(10, "NOTE", &filler);
-
     let outcome = run(&a, &b);
     let equi = row(&outcome, "/AIOS-SUITE-EQ-A");
     let change = |attr: &str| {
@@ -922,21 +824,17 @@ fn long_values_in_change_summaries_are_clipped() {
             .find(|change| change.attr.as_deref() == Some(attr))
             .unwrap_or_else(|| panic!("没有 {attr} 的摘要：{:#?}", equi.changes))
     };
-
     let blob = change("BLOB");
     let (from, to) = (blob.from.as_deref().expect("from"), blob.to.as_deref().expect("to"));
     assert_eq!(from, "…78901234567890123456789-OLD（共 1004 个字符）");
     assert_eq!(to, "…78901234567890123456789-NEW（共 1004 个字符）");
     assert_eq!(blob.text, format!("BLOB 从 {from} 改成 {to}"));
-
     let note = change("NOTE");
     assert_eq!(note.from.as_deref(), Some("short"), "短的那一个原样");
     assert_eq!(
         note.to.as_deref(),
         Some(format!("{}…（共 {} 个字符）", "x".repeat(MAX_CHANGE_VALUE_CHARS), MAX_CHANGE_VALUE_CHARS + 40).as_str())
     );
-
-    // 两个值都不超过上限：一个字也不动。
     let edge = "y".repeat(MAX_CHANGE_VALUE_CHARS);
     let mut c = suite();
     c.set(10, "EDGE", &edge);
@@ -946,12 +844,7 @@ fn long_values_in_change_summaries_are_clipped() {
     assert_eq!(equi.changes[0].from, None);
 }
 
-fn run_with_metadata(
-    a: &World,
-    b: &World,
-    candidates: Option<&[Key]>,
-    metadata: &PureMetadata,
-) -> DiffOutcome {
+fn run_with_metadata(a: &World, b: &World, candidates: Option<&[Key]>, metadata: &PureMetadata) -> DiffOutcome {
     let (ia, ib) = (a.index(100), b.index(101));
     let types = unit_types();
     let rules = NameRules::default();
@@ -977,12 +870,10 @@ fn assert_manifest_modes_agree(a: &World, b: &World, metadata: &PureMetadata) {
 }
 
 /// #136 用例 6（接清单后）：只改 FUNC / PURP / 戳在 name_diff 下判为 unchanged；
-/// 改 DESC、TSPE、UDA 或字典无票属性判为 modified。
 #[test]
 fn case6_func_only_is_unchanged_and_desc_tspe_uda_are_modified_under_manifest() {
     let metadata = PureMetadata::manifest();
     let a = suite();
-
     for (attr, val) in [
         ("FUNC", "AIOS name-keyed func changed"),
         ("PURP", "PROCESS"),
@@ -1007,22 +898,16 @@ fn case6_func_only_is_unchanged_and_desc_tspe_uda_are_modified_under_manifest() 
         let mut b = a.clone();
         b.set(target_key, attr, val);
         let outcome = run_with_metadata(&a, &b, None, &metadata);
-        assert_eq!(
-            row(&outcome, unit_name).category,
-            Category::Modified,
-            "{attr} change must mark {unit_name} modified"
-        );
+        assert_eq!(row(&outcome, unit_name).category, Category::Modified, "{attr} change must mark {unit_name} modified");
         assert_eq!(unit(&outcome, unit_name).category, Category::Modified);
         assert_manifest_modes_agree(&a, &b, &metadata);
     }
 }
 
-/// #136 清单声明「从上级读」的属性变了（例如所属 PIPE 改名、SITE 改 DESC），读它的单元判修改并记在单元行上。
 #[test]
 fn manifest_ancestor_reads_mark_unit_modified_on_pipe_rename_and_site_desc() {
     let metadata = PureMetadata::manifest();
     let a = suite();
-
     let mut pipe_renamed = a.clone();
     pipe_renamed.rename(30, Some("/AIOS-SUITE-PIPE-RENAMED"));
     let outcome = run_with_metadata(&a, &pipe_renamed, None, &metadata);
@@ -1037,7 +922,6 @@ fn manifest_ancestor_reads_mark_unit_modified_on_pipe_rename_and_site_desc() {
     assert_eq!(unit(&outcome, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_eq!(unit(&outcome, "/AIOS-SUITE-EQ-A").category, Category::Unchanged);
     assert_manifest_modes_agree(&a, &pipe_renamed, &metadata);
-
     let mut site_desc = a.clone();
     site_desc.set(1, "DESC", "site-desc-v2");
     let outcome = run_with_metadata(&a, &site_desc, None, &metadata);
@@ -1048,17 +932,14 @@ fn manifest_ancestor_reads_mark_unit_modified_on_pipe_rename_and_site_desc() {
     assert_manifest_modes_agree(&a, &site_desc, &metadata);
 }
 
-/// #136 清单声明「经引用读」的同库目标属性变了（例如经 HREF 引用的另一条 BRAN 改了 HSTU），引用方判修改。
 #[test]
 fn manifest_via_ref_same_db_attr_change_marks_referrer_modified() {
     let metadata = PureMetadata::manifest();
     let mut a = suite();
     a.add(40, "PIPE", Some(2), Some("/AIOS-SUITE-PIPE-2"), &[])
-        .add(41, "BRAN", Some(40), Some("/AIOS-SUITE-BRAN-2"), &[("HSTU", "/SPEC-A")])
-        .set_ref(31, "HREF", 41);
+        .add(41, "BRAN", Some(40), Some("/AIOS-SUITE-BRAN-2"), &[("HSTU", "/SPEC-A")]).set_ref(31, "HREF", 41);
     let mut b = a.clone();
     b.set(41, "HSTU", "/SPEC-B");
-
     let outcome = run_with_metadata(&a, &b, None, &metadata);
     let bran = row(&outcome, "/AIOS-SUITE-BRAN-S");
     assert_eq!(bran.category, Category::Modified);
@@ -1074,24 +955,19 @@ fn manifest_via_ref_same_db_attr_change_marks_referrer_modified() {
 }
 
 /// #135 / #136：经 ATTA.CREF 找到支架 STRU 再上溯 ZONE，ZONE 改 :ZD_BZBM 或 NAME 时，
-/// 所属仪表 BRAN 在全比与只比候选下都判修改。
 #[test]
 fn manifest_via_ref_ancestor_cref_zone_change_marks_unit_modified() {
     let metadata = PureMetadata::manifest();
     let mut a = suite();
     a.add(50, "ZONE", None, Some("/SUPP-ZONE-1"), &[(":ZD_BZBM", "BZ-01")])
         .add(51, "SUPPO", Some(50), Some("/SUPP-1"), &[])
-        .add(52, "STRU", Some(51), None, &[])
-        .add(35, "ATTA", Some(31), None, &[])
-        .set_ref(35, "CREF", 52);
-
+        .add(52, "STRU", Some(51), None, &[]).add(35, "ATTA", Some(31), None, &[]).set_ref(35, "CREF", 52);
     let mut bzbm_changed = a.clone();
     bzbm_changed.set(50, ":ZD_BZBM", "BZ-02");
     let out1 = run_with_metadata(&a, &bzbm_changed, None, &metadata);
     assert_eq!(row(&out1, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_eq!(unit(&out1, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_manifest_modes_agree(&a, &bzbm_changed, &metadata);
-
     let mut zone_renamed = a.clone();
     zone_renamed.rename(50, Some("/SUPP-ZONE-2"));
     let out2 = run_with_metadata(&a, &zone_renamed, None, &metadata);
@@ -1108,18 +984,14 @@ fn manifest_uda_via_ref_nphsasr_zone_bzbm_falls_back_safely() {
     let mut a = suite();
     a.add(50, "ZONE", None, Some("/SUPP-ZONE-N"), &[(":ZD_BZBM", "N-01")])
         .add(51, "STRU", Some(50), Some("/NPHS-STRU-1"), &[])
-        .add(52, "STRU", Some(50), None, &[])
-        .add(35, "ATTA", Some(31), None, &[])
-        .set_ref(35, ":NphsAsr", 51);
+        .add(52, "STRU", Some(50), None, &[]).add(35, "ATTA", Some(31), None, &[]).set_ref(35, ":NphsAsr", 51);
     a.missing_reverse_attrs.insert(":NphsAsr".to_string());
-
     let mut bzbm = a.clone();
     bzbm.set(50, ":ZD_BZBM", "N-02");
     let out = run_with_metadata(&a, &bzbm, None, &metadata);
     assert_eq!(row(&out, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_eq!(unit(&out, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_manifest_modes_agree(&a, &bzbm, &metadata);
-
     let mut target_renamed = a.clone();
     target_renamed.rename(51, Some("/NPHS-STRU-2"));
     assert_eq!(
@@ -1127,7 +999,6 @@ fn manifest_uda_via_ref_nphsasr_zone_bzbm_falls_back_safely() {
         Category::Modified
     );
     assert_manifest_modes_agree(&a, &target_renamed, &metadata);
-
     let mut target_deleted = a.clone();
     target_deleted.remove(51);
     assert_eq!(
@@ -1135,7 +1006,6 @@ fn manifest_uda_via_ref_nphsasr_zone_bzbm_falls_back_safely() {
         Category::Modified
     );
     assert_manifest_modes_agree(&a, &target_deleted, &metadata);
-
     let mut unnamed_base = a.clone();
     unnamed_base.set_ref(35, ":NphsAsr", 52);
     let mut zone_renamed = unnamed_base.clone();
@@ -1147,7 +1017,6 @@ fn manifest_uda_via_ref_nphsasr_zone_bzbm_falls_back_safely() {
     assert_manifest_modes_agree(&unnamed_base, &zone_renamed, &metadata);
 }
 
-/// #135 / #136：TREF -> NOZZ -> EQUI.NAME 与 HREF -> 子件 -> BRAN.NAME 在全比与只比候选下都判修改。
 #[test]
 fn manifest_via_ref_ancestor_tref_equi_and_href_bran_modes_agree() {
     let metadata = PureMetadata::manifest();
@@ -1158,10 +1027,7 @@ fn manifest_via_ref_ancestor_tref_equi_and_href_bran_modes_agree() {
         .add(63, "NOZZ", Some(62), Some("/TARGET-NOZZ-1"), &[])
         .add(64, "PIPE", Some(61), Some("/M-PIPE"), &[])
         .add(65, "BRAN", Some(64), Some("/TARGET-BRAN-1"), &[])
-        .add(66, "TEE", Some(65), Some("/TARGET-TEE-1"), &[])
-        .set_ref(31, "TREF", 63)
-        .set_ref(31, "HREF", 66);
-
+        .add(66, "TEE", Some(65), Some("/TARGET-TEE-1"), &[]).set_ref(31, "TREF", 63).set_ref(31, "HREF", 66);
     let mut equi_renamed = a.clone();
     equi_renamed.rename(62, Some("/TARGET-EQ-2"));
     assert_eq!(
@@ -1169,7 +1035,6 @@ fn manifest_via_ref_ancestor_tref_equi_and_href_bran_modes_agree() {
         Category::Modified
     );
     assert_manifest_modes_agree(&a, &equi_renamed, &metadata);
-
     let mut bran_renamed = a.clone();
     bran_renamed.rename(65, Some("/TARGET-BRAN-2"));
     assert_eq!(
@@ -1179,8 +1044,6 @@ fn manifest_via_ref_ancestor_tref_equi_and_href_bran_modes_agree() {
     assert_manifest_modes_agree(&a, &bran_renamed, &metadata);
 }
 
-/// #135 / #136：两跳 via_ref（BRAN-1 -> HREF -> BRAN-2 -> HSTU -> SPCO）与多跳 HREF（含 SITE.:CNPEspco、child VALV）
-/// 在全比与只比候选下都判修改。
 #[test]
 fn manifest_multi_hop_via_ref_and_href_valv_modes_agree() {
     let metadata = PureMetadata::manifest();
@@ -1192,46 +1055,33 @@ fn manifest_multi_hop_via_ref_and_href_valv_modes_agree() {
         .add(64, "BRAN", Some(62), Some("/PROC-BRAN-3"), &[])
         .add(65, "VALV", Some(64), Some("/PROC-VALV-1"), &[])
         .add(70, "SPCO", Some(61), Some("/SPCO-A"), &[])
-        .set_ref(31, "HREF", 63)
-        .set_ref(63, "HREF", 64)
-        .set_ref(63, "HSTU", 70);
-
-    // 2-hop HSTU target SPCO 改名
+        .set_ref(31, "HREF", 63).set_ref(63, "HREF", 64).set_ref(63, "HSTU", 70);
     let mut spco_renamed = a.clone();
     spco_renamed.rename(70, Some("/SPCO-B"));
     assert_eq!(row(&run_with_metadata(&a, &spco_renamed, None, &metadata), "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_manifest_modes_agree(&a, &spco_renamed, &metadata);
-
-    // 第 2 跳 BRAN-3 所属 SITE 改 :CNPEspco
     let mut site_uda = a.clone();
     site_uda.set(60, ":CNPEspco", "P");
     assert_eq!(row(&run_with_metadata(&a, &site_uda, None, &metadata), "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_manifest_modes_agree(&a, &site_uda, &metadata);
-
-    // 第 2 跳 BRAN-3 名下子 VALV 改名
     let mut valv_renamed = a.clone();
     valv_renamed.rename(65, Some("/PROC-VALV-2"));
     assert_eq!(row(&run_with_metadata(&a, &valv_renamed, None, &metadata), "/AIOS-SUITE-BRAN-S").category, Category::Modified);
     assert_manifest_modes_agree(&a, &valv_renamed, &metadata);
 }
 
-/// #136 嵌套交付单元（SUPPO -> STRU -> HANG）：改内嵌 STRU.DESC 或外层 SUPPO.POS 时，
-/// 内层 HANG 在全比与只比候选下都判修改。
 #[test]
 fn nested_delivery_unit_ancestor_reads_and_placement_modes_agree() {
     let metadata = PureMetadata::manifest();
     let mut a = suite();
     a.add(80, "SUPPO", Some(2), Some("/SUPPO-OUTER"), &[("POS", "0 0 0")])
-        .add(81, "STRU", Some(80), None, &[("DESC", "stru-v1")])
-        .add(82, "HANG", Some(81), Some("/HANG-INNER"), &[]);
-
+        .add(81, "STRU", Some(80), None, &[("DESC", "stru-v1")]).add(82, "HANG", Some(81), Some("/HANG-INNER"), &[]);
     let mut stru_desc = a.clone();
     stru_desc.set(81, "DESC", "stru-v2");
     let out1 = run_with_metadata(&a, &stru_desc, None, &metadata);
     assert_eq!(row(&out1, "/HANG-INNER").category, Category::Modified);
     assert_eq!(unit(&out1, "/HANG-INNER").category, Category::Modified);
     assert_manifest_modes_agree(&a, &stru_desc, &metadata);
-
     let mut suppo_pos = a.clone();
     suppo_pos.set(80, "POS", "10 0 0");
     let out2 = run_with_metadata(&a, &suppo_pos, None, &metadata);

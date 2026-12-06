@@ -1,5 +1,4 @@
 //! Request-scoped E3D database access for on-demand model generation.
-//!
 //! This module intentionally has one reader: `e3d_io::ReadOnlyEngine`, via
 //! [`DirectStore`]. It selects the live session/index root once, descends the
 //! B+ tree for each requested RefNo, and never falls back to a whole-file scan.
@@ -49,10 +48,8 @@ impl OnDemandDbSession {
         let dbnum = engine.descriptor().db_mark;
         let sesno = engine.session().sesno;
         // 库类型取 `+0x20` 的类型字（`DbDescriptor::db_type_hash` → `db_type_name()`），与
-        // `scan_db_header` / `db_file_header` / `reverse_reference` 同一口径。此前这里反哈希的是
         // `descriptor().noun`——e3d-io 现版里那是 `+0x04` 第 0 页自身的 noun 字，不是库类型：
         // 真库上每个目录文件都在这里被拒（`noun 0x00000002 is not a database type`），CATA 依赖
-        // 闭包一行也解不出、全部计入 missing 而只出 warning。2026-09-07 由对拍 oracle
         // `live_ams8000_catalogue_reads_are_covered_by_the_dependency_closure` 抓到。
         let db_type = engine
             .descriptor()
@@ -105,14 +102,6 @@ impl OnDemandDbSession {
 
     pub(crate) fn is_compare(&self) -> bool {
         false
-    }
-
-    pub(crate) fn selected_session(&self) -> Option<u32> {
-        Some(self.sesno)
-    }
-
-    pub(crate) fn legacy_world_refno(&self) -> Option<RefU64> {
-        None
     }
 
     pub(crate) async fn parse_element(

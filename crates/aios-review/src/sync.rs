@@ -1,19 +1,17 @@
 //! 校审域 · 同步（`POST /api/review/sync/export`、`POST /api/review/sync/import`）。
-//!
 //! 旧端 `src/web_api/review_api.rs`「同步接口」段逐字搬入：按任务导出任务 + 确认记录 + 评论的
 //! 整包快照，以及反向导入（含 review_forms / review_form_model 同步，供 PMS workflow/sync 汇总）。
 //! 鉴权：`review_auth_middleware` 压在本模块全部路由之上。
 //! 文件归 T2（`docs/plans/2026-09-12-review-backend-port-plan.md` §5）。
 
 use axum::{
-    Json, Router, extract::Extension, http::StatusCode, middleware, response::IntoResponse,
+    Json, Router, http::StatusCode, middleware, response::IntoResponse,
     routing::post,
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use super::auth::{REVIEW_AUTH_CONFIG, TokenClaims, review_auth_middleware};
+use super::auth::{REVIEW_AUTH_CONFIG, review_auth_middleware};
 use super::comments::AnnotationComment;
 use super::common::*;
 use super::platform::sync_review_form_with_task_status;
@@ -21,9 +19,7 @@ use super::records::{
     ConfirmedRecordWithMeta, ReviewRecordRow, confirmed_record_with_meta_from_row,
 };
 
-// ============================================================================
 // Routes
-// ============================================================================
 
 /// 同步路由（旧端 `create_review_api_routes` 的「同步 API」段）。
 pub fn routes<S>() -> Router<S>
@@ -39,9 +35,7 @@ where
         ))
 }
 
-// ============================================================================
 // Handlers - 同步接口
-// ============================================================================
 
 /// 导出请求
 #[derive(Debug, Deserialize)]
@@ -441,9 +435,7 @@ async fn import_review_data(Json(request): Json<ImportRequest>) -> impl IntoResp
     )
 }
 
-// ============================================================================
 // Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -467,7 +459,6 @@ mod tests {
             .expect("seed 应执行")
             .check()
             .expect("seed 应成功");
-
         let mut hit = db
             .query(IMPORT_TASK_EXISTS_SQL)
             .bind(("id", "task-import-1"))
@@ -478,7 +469,6 @@ mod tests {
             .expect("已有任务的探针行必须能读成 JSON，否则 import 永远以为任务不存在");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["id"], "task-import-1");
-
         let mut miss = db
             .query(IMPORT_TASK_EXISTS_SQL)
             .bind(("id", "task-import-nope"))

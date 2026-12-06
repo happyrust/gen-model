@@ -1,10 +1,5 @@
 //! 进程级任务注册表：队列与任务的 UI 视图（ADR-011 §3 / §11）。
-//!
 //! 从 `web_service::tasks` 搬到 feature 无关层：`web_service` 整个在
-//! `http_api` 门后，而合流后的队列消费者（单 worker）不分编译形态都要写
-//! 任务状态——队列真身只能有一份，不能随 feature 分叉（rollout 第九节第 4 条）。
-//!
-//! durable 语义由应用/模型水位与写入状态承担；本表仅内存、重启即清空，
 //! 数据批次由 `init_watcher` 重扫水位重建，整库即时模型任务则由调用方重新发起。
 
 use std::collections::HashSet;
@@ -46,16 +41,10 @@ pub const TASK_KIND_GROUP_WRITE: &str = "group_write";
 const MAX_TASKS: usize = 1000;
 
 /// 分步账的环形上限（ISSUE-025 §一）。正常批次十来个阶段远用不满；能用满的是
-/// 阶段来回横跳的病态现场，而那正是最需要「最近脚印」的时候——所以挤掉最老的、
-/// 保留最新的，并把挤掉的条数记在 [`TaskEntry::steps_dropped`] 里（「悄悄丢比
-/// 丢本身更糟」，沿用 `debug_scope` 环形缓存那条口径）。
 const MAX_TASK_STEPS: usize = 32;
 
 /// 分步账的一行：一个阶段从进入到被替换（或任务收尾）的结算。
-///
 /// 阶段行原本全是 `println!`，一个字都不进 JSONL——于是「死在收集」与「收集正常、
-/// 跑了 40 分钟之后写回才死」在失败记录里长得一模一样（ISSUE-025 §一）。这一行
-/// 就是那条阶段行的落盘形态：`at` 是进入时刻，`ms` 是这一步占用的时长。
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskStep {
     /// 阶段的稳定英文值（与 `current_stage` 同一本字典，面板同一份 `STAGE` 翻译）。
@@ -63,21 +52,16 @@ pub struct TaskStep {
     /// 进入该阶段的时刻（RFC3339）。
     pub at: String,
     /// 该阶段占用的毫秒数。进入时刻解析不动（不该发生）时记 0 而不是丢整步——
-    /// 「耗时未知」至少还答得出「走到了哪一步」，步骤缺席连这个都答不了。
     pub ms: u64,
     /// 这一步是不是正常走完了。换阶段结算的恒为 `true`（任务走过去了）；
-    /// 终态结算的按终态定，见 [`TaskRegistry::finish`]。
     pub ok: bool,
 }
 
 /// `steps_dropped` 为 0 时不序列化：账是全的，这一格没话要说。
-fn step_count_is_zero(count: &u64) -> bool {
-    *count == 0
-}
+fn step_count_is_zero(count: &u64) -> bool { *count == 0 }
 
 /// 任务状态机：`queued -> running -> succeeded | partial | failed`；冻结重扫完全覆盖
 /// 后继行时，该后继按 ADR-011 §5 直接 `queued -> succeeded`（`absorbed_by_running`）。
-///
 /// `queued` 随 ADR-011 §3 引入——数据批次在队列里排队时就要有一行可看。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,7 +97,6 @@ impl TaskState {
 }
 
 /// 数据段的入库进度（spec 041 FR-060）：已确认写进库的条数 / 冻结点那一刻要写的条数。
-///
 /// `total = None` = 分母还没有（索引没读完），界面只写已存多少、不画百分比。`unit` 写明数的是什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct DataProgress {
@@ -129,7 +112,6 @@ pub struct TaskEntry {
     pub state: TaskState,
     pub project: String,
     /// 入队时刻。合流后它的语义不再是开跑时刻——「已排」与「已用」是两个起点
-    /// （rollout 第二节第 2 项），开跑时刻见 [`Self::started_at`]。
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
@@ -147,17 +129,11 @@ pub struct TaskEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_sesno: Option<i32>,
     /// 区间左端那条保存在 E3D 里的写入时刻（RFC3339，ADR-020 第 2 项那把尺子）。
-    ///
     /// 界面的「保存窗口」列显示的是这一对时刻而不是 sesno（plant-ui ADR-0019）；
     /// 序号仍是执行边界，时刻只是显示代理。读不到 → `None` → 那一格**留空**，
-    /// 不许回落成 sesno，也不许拿挂钟时刻顶替。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_sesno_time: Option<String>,
     /// 区间右端那条保存的写入时刻。
-    ///
-    /// **它必须与 `end_sesno` 同生共死**：排队中被并入推高右端时一起刷新，冻结点重扫
-    /// 定下真实上界时一起改写。只推序号不刷时刻的话，窗口会停在入队观察到的那一刻——
-    /// 并入得越多，界面上这个时刻越骗人。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_sesno_time: Option<String>,
     /// 阶段二进度：本批次已生成的交付单元数（口径按数据批次，ADR-0007 迁移）。
@@ -173,7 +149,6 @@ pub struct TaskEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_progress: Option<DataProgress>,
     /// 目录依赖一段的写入进度（spec 043 FR-041）：已写成的事务笔数 / 渲完时定下的总笔数，单位 `transactions`。
-    /// 总数定下之前不写；不算进 [`Self::data_progress`]。闭包解析到哪了是另一组格子（`dependency_refnos_*`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependency_write_progress: Option<DataProgress>,
     /// 该任务累计广播过的进度事件数（重连后前端用于对齐，见 spec §5.4）。
@@ -205,15 +180,12 @@ pub struct TaskEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
     /// 有界分步账（ISSUE-025 §一）：每次阶段切换结算上一步，`finish` 结算最后
-    /// 一步。`current_stage` 只说得出「现在在哪」，这本账说得出「一路怎么走的、
-    /// 哪一步慢」——失败记录落盘时原样带走（`batch_failure_log`）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<TaskStep>,
     /// 被 [`MAX_TASK_STEPS`] 挤掉的更早步数；0 = 账是全的。
     #[serde(skip_serializing_if = "step_count_is_zero")]
     pub steps_dropped: u64,
     /// 补排链（增量记录页，计划 2026-10-24 W2）：本行是没收口的失败批次时，重新覆盖了它的窗口的
-    /// 那条后继数据批次。只在服务端自己把后继排进来 / 扩窗时写（[`TaskRegistry::link_supersession`]），
     /// 不按时间猜；`None` = 还没有后继，或本行根本不是没收口的失败批次。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
@@ -228,7 +200,6 @@ pub struct TaskEntry {
 
 impl TaskEntry {
     /// 一行空白任务：只有身份与入队时刻，其余全缺席。新增 kind 的建行从它起改几个字段，
-    /// 不再把三十行全字段字面量再抄一遍。
     pub fn blank(task_id: &str, kind: &'static str, project: &str) -> TaskEntry {
         TaskEntry {
             task_id: task_id.to_string(),
@@ -271,7 +242,6 @@ impl TaskEntry {
 
     /// 数据窗口有没有应用进库（`result.batch.status == "applied"`）。失败批次里只有**没应用**的
     /// 才会被下一窗重新覆盖——水位没推进，下一窗必然从同一个起点重来（`batch_worker::batch_failure_blocks_data_phase`
-    /// 同一条判据）。
     fn data_applied(&self) -> bool {
         self.result
             .as_ref()
@@ -283,9 +253,7 @@ impl TaskEntry {
 }
 
 /// `(kind, dbnum)` 原子 single-flight 的准入结果。
-///
 /// 调用方只有拿到 `Created` 才能启动 worker；`Existing` 必须复用同一任务的固定
-/// `total_units` 与进度，不能在注册表锁外再做一次「先查后插」。
 #[derive(Debug, Clone)]
 pub enum DbnumModelEnsureAdmission {
     Created(TaskEntry),
@@ -293,9 +261,6 @@ pub enum DbnumModelEnsureAdmission {
 }
 
 /// 把当前阶段结算成一步账。任务还没报过阶段时什么都不记。
-///
-/// 独立函数而不是 `TaskRegistry` 的方法：调用点都已持有 `entries()` 锁内的
-/// `&mut TaskEntry`，方法形态会撞二次取锁。
 fn settle_step(entry: &mut TaskEntry, now: DateTime<Local>, ok: bool) {
     let Some(name) = entry.current_stage.clone() else {
         return;
@@ -320,12 +285,7 @@ fn settle_step(entry: &mut TaskEntry, now: DateTime<Local>, ok: bool) {
 }
 
 /// 模型消费页认领时发到 WS `tasks` 主题的 `task_started` 载荷。
-///
 /// 比数据批次那条（`{task_id, kind, project}`）多带 `total_units`（本页认领的根数）与
-/// `detail`（认领时的 `epoch_id / queue_total / roots[] / root_samples_truncated`，
-/// `roots[].target_refno` 为 `a/b`）：浏览器端据 `roots` 就能在收口前把「正在重算的根」
-/// 标出来，而不必再回 `GET /tasks/{id}`。`roots` 只是样本（`model_update_pending` 建行
-/// 时最多放 10 条，其余计入 `root_samples_truncated`），与 REST 任务详情里的同一份。
 fn model_drain_started_payload(
     task_id: &str,
     project: &str,
@@ -342,11 +302,7 @@ fn model_drain_started_payload(
 }
 
 /// 模型消费页收口时的 `task_finished` 载荷。
-///
 /// 数据批次的 `task_finished` 只有 `{task_id, state, result}`；这里另带 `kind`、`project`
-/// 与收口时刻的 `detail`——客户端要拿 `detail.roots[].target_refno` 与自己已加载的
-/// 生成根求交，决定重载哪几根，缺了 `kind` 它连「这是不是一页模型消化」都分不出来，
-/// 只能对任何 `task_finished` 都去 REST 对齐一遍。`result` 即 `finish_model_drain_task`
 /// 交上来的 `{completed, failed, unstarted, claimed_epoch, current_epoch, yield_reason, failures}`。
 fn model_drain_finished_payload(entry: &TaskEntry) -> serde_json::Value {
     serde_json::json!({
@@ -360,10 +316,6 @@ fn model_drain_finished_payload(entry: &TaskEntry) -> serde_json::Value {
 }
 
 /// 进程启动时刻（RFC3339）。`ensure_batch_worker` 启动时触发初始化，因此它
-/// 锚定的是服务真正起来的时间，而不是第一次被问到的时间——「队列已重建，
-/// 排队时长从重启起算」那句话靠它才说得出来（ADR-011 §4）。
-/// 收口行进落盘账本（[`super::task_history_log`]）。单测里不写：`cargo test` 不该往仓库的 `logs/`
-/// 里塞假任务，那份文件是真服务重启后要预热回来的。
 fn record_history(entry: &TaskEntry) {
     if cfg!(test) {
         return;
@@ -373,16 +325,11 @@ fn record_history(entry: &TaskEntry) {
 
 static PROCESS_STARTED_AT: OnceLock<String> = OnceLock::new();
 
-pub fn process_started_at() -> &'static str {
-    PROCESS_STARTED_AT.get_or_init(|| Local::now().to_rfc3339())
-}
+pub fn process_started_at() -> &'static str { PROCESS_STARTED_AT.get_or_init(|| Local::now().to_rfc3339()) }
 
 /// 插入序即时间序的注册表。
-///
-/// 容量剔除按三条规则（ADR-011 §11），顺序即优先级：
 /// 1. queued 与 running 永不剔除；
 /// 2. 每个 dbnum 保留最近一条终态（先剔「同 dbnum 有更新终态」的旧终态）；
-/// 3. 剩余容量给全局最近若干条（最老的终态先走）。
 #[derive(Default)]
 pub struct TaskRegistry {
     inner: Mutex<IndexMap<String, TaskEntry>>,
@@ -391,27 +338,15 @@ pub struct TaskRegistry {
 static REGISTRY: OnceLock<TaskRegistry> = OnceLock::new();
 
 /// 任务序号，进程内单调递增。
-///
 /// 曾经的后缀是 `rand::random::<u16>()`，而时间戳只到秒——`init_watcher` 的重扫
 /// 在一个紧循环里逐个 dbnum 建行，整批都落在同一秒。放宽 `manual_db_nums` 后有
-/// 287 个库要排队（rollout 六之二实测），16 位随机在 287 条下的生日碰撞概率约
-/// 47%；而 `insert_entry` 是按 task_id 覆盖的，撞上就是一整行任务凭空消失、
-/// 两个库的进度打在同一行上。序号把这个概率问题变成不可能。
 static NEXT_TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl TaskRegistry {
     /// 进程级单例：worker（feature 无关）与 web_service（`http_api` 门内）
-    /// 共用同一份，队列真身不随编译形态分叉。
-    pub fn global() -> &'static TaskRegistry {
-        REGISTRY.get_or_init(TaskRegistry::default)
-    }
+    pub fn global() -> &'static TaskRegistry { REGISTRY.get_or_init(TaskRegistry::default) }
 
     /// 取表锁，并从中毒中恢复。
-    ///
-    /// 注册表只是一份 UI 视图，durable 语义在水位与 `model_update_pending` 表上。
-    /// 持锁者 panic 之后让每一次后续访问都跟着 panic，会把「一个批次挂了」放大成
-    /// 「队列面板、看门狗入队、HTTP 全线瘫痪」，而 `/health` 还在报 ok。中毒的
-    /// 数据最坏是某一行状态没更新完，远好过连坐。
     fn entries(&self) -> MutexGuard<'_, IndexMap<String, TaskEntry>> {
         self.inner.lock().unwrap_or_else(|poisoned| {
             log::error!("任务注册表锁曾因 panic 中毒，已恢复继续使用");
@@ -429,7 +364,6 @@ impl TaskRegistry {
     }
 
     /// 新排一条数据批次（state = queued）。返回该行 task_id。
-    ///
     /// 两个时刻参数各自紧跟自己的 sesno：类型不同，写反了编译期就挡住。
     pub fn insert_queued_batch(
         &self,
@@ -482,21 +416,7 @@ impl TaskRegistry {
     }
 
     /// 建一条模型消费页。它不是第二份队列：重启恢复只看 durable pending，
-    /// TaskRegistry 仅把本次认领的 epoch、来源与根暴露给 REST/Python/Plant UI。
-    ///
-    /// 同时把这一行镜像成 WS `tasks` 主题的 `task_started`（见 [`model_drain_started_payload`]）。
-    /// 数据批次的两条事件发在 `batch_worker` 的调用点上；模型消费页的认领与收口却全部
-    /// 只经过本方法与 [`Self::finish`] 这两个口（`model_update_pending::DrainPageProgress`
-    /// 的 claim 与 `finish_model_drain_task`），所以镜像就钉在行的旁边——浏览器端
-    /// （plant3d-web 的模型变更同步）此前只能 15 s 轮询 `GET /tasks?kind=model_drain`
-    /// 对齐，因为 drain 一页收口在 WS 上一声不响。
-    pub fn insert_running_model_drain(
-        &self,
-        task_id: &str,
-        project: &str,
-        total: u32,
-        detail: serde_json::Value,
-    ) {
+    pub fn insert_running_model_drain(&self, task_id: &str, project: &str, total: u32, detail: serde_json::Value) {
         let started_payload = model_drain_started_payload(task_id, project, total, &detail);
         let now = Local::now().to_rfc3339();
         self.insert_entry(TaskEntry {
@@ -593,13 +513,7 @@ impl TaskRegistry {
     }
 
     /// 建一条整库房间重算行（state = running）。`detail` 带 `scope` / `trigger`，收口走 [`Self::finish`]。
-    pub fn insert_running_room_rebuild(
-        &self,
-        task_id: &str,
-        project: &str,
-        dbnum: u32,
-        detail: serde_json::Value,
-    ) {
+    pub fn insert_running_room_rebuild(&self, task_id: &str, project: &str, dbnum: u32, detail: serde_json::Value) {
         let now = Local::now().to_rfc3339();
         let mut entry = TaskEntry::blank(task_id, TASK_KIND_ROOM_REBUILD, project);
         entry.state = TaskState::Running;
@@ -613,11 +527,6 @@ impl TaskRegistry {
     }
 
     /// 把刚排进来 / 刚扩窗的数据批次行与它重新覆盖的失败批次连起来（计划 2026-10-24 W2）。
-    ///
-    /// 判据全是服务端自己写下的事实，不按时间猜：同库、更早入队、终态 `failed` 且数据没应用
-    /// （水位没推进，下一窗必然从同一起点重来）、它的右端落在后继的 `[start_sesno, end_sesno]` 里、
-    /// 还没被别的后继认领。`partial`（数据已应用、单元失败）不算：那些根走 durable pending 的重试账，
-    /// 下一窗不重覆盖它。返回这次认领的失败批次 id。
     pub fn link_supersession(&self, successor_task_id: &str) -> Vec<String> {
         let mut inner = self.entries();
         let Some(successor) = inner.get(successor_task_id).cloned() else {
@@ -704,7 +613,6 @@ impl TaskRegistry {
     }
 
     /// 当前同库整库即时生成。只返回非终态；终态快照由模型任务模块短期保留，
-    /// 下一次显式 ensure 可以创建新任务。
     pub fn active_dbnum_model_ensure(&self, dbnum: u32) -> Option<TaskEntry> {
         self.entries()
             .values()
@@ -718,9 +626,7 @@ impl TaskRegistry {
     }
 
     /// 在**同一把注册表锁**内按 `(dbnum_model_ensure, dbnum)` get-or-create。
-    ///
     /// `proposed_task_id` 只在确实创建时使用。并发请求如果已经有活动行，返回那一行，
-    /// 因而只有 `Created` 一方有权 spawn。
     pub fn get_or_create_dbnum_model_ensure(
         &self,
         proposed_task_id: &str,
@@ -738,18 +644,10 @@ impl TaskRegistry {
         }) {
             return DbnumModelEnsureAdmission::Existing(existing.clone());
         }
-
         if inner.len() >= MAX_TASKS {
             Self::evict_one(&mut inner);
         }
-        let entry = Self::dbnum_model_ensure_entry(
-            proposed_task_id,
-            project,
-            dbnum,
-            db_type,
-            total,
-            detail,
-        );
+        let entry = Self::dbnum_model_ensure_entry(proposed_task_id, project, dbnum, db_type, total, detail);
         if let Some(existing) = inner.get(&entry.task_id) {
             log::error!(
                 "task_id 撞键 {}：既有行(kind={} state={} dbnum={:?})将被整库即时生成行(dbnum={dbnum})覆盖",
@@ -765,12 +663,7 @@ impl TaskRegistry {
 
     /// 一次 RVM 比对。建行时还不知道库号，解析节点之后用 [`Self::set_dbnum`] 补上。
     /// `detail` 里不许出现密码。
-    pub fn insert_running_rvm_check(
-        &self,
-        task_id: &str,
-        project: &str,
-        detail: serde_json::Value,
-    ) {
+    pub fn insert_running_rvm_check(&self, task_id: &str, project: &str, detail: serde_json::Value) {
         let now = Local::now().to_rfc3339();
         let mut entry = TaskEntry::blank(task_id, TASK_KIND_RVM_CHECK, project);
         entry.state = TaskState::Running;
@@ -785,12 +678,7 @@ impl TaskRegistry {
 
     /// 一次粗网格回填（ADR-096）。`total_units` 等枚举完根再由 [`Self::set_unit_totals`] 补；
     /// 一次可以跨几个库，`detail` 里记库号清单，`dbnum` 留空。
-    pub fn insert_running_mesh_lod1_backfill(
-        &self,
-        task_id: &str,
-        project: &str,
-        detail: serde_json::Value,
-    ) {
+    pub fn insert_running_mesh_lod1_backfill(&self, task_id: &str, project: &str, detail: serde_json::Value) {
         let now = Local::now().to_rfc3339();
         let mut entry = TaskEntry::blank(task_id, TASK_KIND_MESH_LOD1_BACKFILL, project);
         entry.state = TaskState::Running;
@@ -804,13 +692,7 @@ impl TaskRegistry {
 
     /// 一次分组写侧（GPWL / GPSET / GPITEM）。一批可以跨库，所以 `dbnum` 留空，op 条数等请求形状
     /// 记在 `detail` 里；进度只按阶段推进（`validating` → `writing` → `done`），不细到逐条 op——
-    /// 写侧是一个库一个事务，中途的条数没有对外意义。
-    pub fn insert_running_group_write(
-        &self,
-        task_id: &str,
-        project: &str,
-        request: serde_json::Value,
-    ) {
+    pub fn insert_running_group_write(&self, task_id: &str, project: &str, request: serde_json::Value) {
         let now = Local::now().to_rfc3339();
         let mut entry = TaskEntry::blank(task_id, TASK_KIND_GROUP_WRITE, project);
         entry.state = TaskState::Running;
@@ -823,7 +705,6 @@ impl TaskRegistry {
 
     /// 在**同一把注册表锁**内原子检查并登记运行中的 `group_write` 任务：
     /// 若当前已有处于 `Running` 状态的 `group_write`，返回 `Err(running_task_id)`；
-    /// 否则登记新行并返回 `Ok(())`，消除「先查忙放锁、再插表」的 TOCTOU 竞态。
     pub fn try_insert_running_group_write(
         &self,
         task_id: &str,
@@ -869,13 +750,7 @@ impl TaskRegistry {
         }
     }
 
-    pub fn insert_running_model_history(
-        &self,
-        task_id: &str,
-        project: &str,
-        dbnum: u32,
-        detail: serde_json::Value,
-    ) {
+    pub fn insert_running_model_history(&self, task_id: &str, project: &str, dbnum: u32, detail: serde_json::Value) {
         let now = Local::now().to_rfc3339();
         self.insert_entry(TaskEntry {
             task_id: task_id.to_string(),
@@ -940,11 +815,7 @@ impl TaskRegistry {
 
     /// 数据段入库进度（`unit` 固定为 `elements`）。只增不减是写入方（`ingest_progress`）的纪律，这里照写。
     pub fn set_data_progress(&self, task_id: &str, done: u64, total: Option<u64>) {
-        let progress = DataProgress {
-            done,
-            total,
-            unit: "elements",
-        };
+        let progress = DataProgress { done, total, unit: "elements", };
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
             if entry.data_progress != Some(progress) {
@@ -957,11 +828,7 @@ impl TaskRegistry {
 
     /// 目录依赖一段的进度（`unit` 固定为 `transactions`，spec 043 FR-041）。只在总数定下后写，所以分母总在。
     pub fn set_dependency_write_progress(&self, task_id: &str, done: u64, total: u64) {
-        let progress = DataProgress {
-            done,
-            total: Some(total),
-            unit: "transactions",
-        };
+        let progress = DataProgress { done, total: Some(total), unit: "transactions", };
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
             if entry.dependency_write_progress != Some(progress) {
@@ -978,8 +845,6 @@ impl TaskRegistry {
             Self::evict_one(&mut inner);
         }
         // `new_task_id` 之后撞键已不可能，真撞上就是编程错误。而 `IndexMap::insert`
-        // 会把旧行连同它的进度与终态一并吞掉，界面上表现为一条任务凭空消失——
-        // 这种事必须吵出来，不能靠人事后从「怎么少了一行」倒推。
         if let Some(existing) = inner.get(&entry.task_id) {
             log::error!(
                 "task_id 撞键 {}：既有行(kind={} state={} dbnum={:?})将被新行(kind={} dbnum={:?})覆盖",
@@ -1025,15 +890,7 @@ impl TaskRegistry {
     }
 
     /// 排队中的行被后来的触发并入会话：只推高右端（ADR-011 §5）。
-    ///
-    /// 时刻跟着序号一起动，且**只在序号真的抬高时才动**：否则一次没抬高的并入会把
-    /// 右端时刻换成一个更早的值，序号与时刻当场对不上。
-    pub fn update_queued_range(
-        &self,
-        task_id: &str,
-        end_sesno: i32,
-        end_sesno_time: Option<String>,
-    ) {
+    pub fn update_queued_range(&self, task_id: &str, end_sesno: i32, end_sesno_time: Option<String>) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
             if entry.state == TaskState::Queued && end_sesno > entry.end_sesno.unwrap_or(0) {
@@ -1044,7 +901,6 @@ impl TaskRegistry {
     }
 
     /// 控制意图提升排队行时同时替换两端；与普通只抬高右端的合并不同，重建可能
-    /// 把 `43..=50` 改成 `1..=7`，甚至改成 `0..=0`。
     pub fn replace_queued_range(
         &self,
         task_id: &str,
@@ -1064,12 +920,7 @@ impl TaskRegistry {
         }
     }
 
-    pub fn set_queued_start(
-        &self,
-        task_id: &str,
-        start_sesno: i32,
-        start_sesno_time: Option<String>,
-    ) {
+    pub fn set_queued_start(&self, task_id: &str, start_sesno: i32, start_sesno_time: Option<String>) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
             if entry.state == TaskState::Queued {
@@ -1080,13 +931,8 @@ impl TaskRegistry {
     }
 
     /// 冻结点重扫定下真实上界后回写（ADR-011 §5）。
-    ///
     /// 与 `update_queued_range` 相反：那个只推高排队行、开跑后一概不动；这个只作用
-    /// 于已经开跑的行，且直接赋值不取 max——冻结点看到什么就是什么，界面显示的
-    /// 区间必须是真正要应用的那个。
-    ///
     /// 时刻同样直接赋值，**包括赋成 `None`**：冻结把序号改了，旧时刻立刻就是错的，
-    /// 读不到新时刻时宁可让那一格空着，也不能留一个对不上的时刻在上面。
     pub fn set_frozen_range(&self, task_id: &str, end_sesno: i32, end_sesno_time: Option<String>) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
@@ -1108,7 +954,6 @@ impl TaskRegistry {
 
     /// 本批次的交付单元总数（阶段二进度分母），不低于已完成数。传 0（本窗工作单 0 根）时已有的分母不动：
     /// 初始化的模型半边已经把总数与完成数抄进来（`ingest_progress`）之后，收尾段那句不能改写分母（总数出现后不变，
-    /// FR-062）——模型半边半路停下（库连接断了）时完成数比总数少，按完成数改写就成了满格。
     pub fn set_unit_totals(&self, task_id: &str, total: u32) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
@@ -1145,7 +990,6 @@ impl TaskRegistry {
     }
 
     /// 记录数据批次的可观测子阶段。重复报告同一阶段只刷新进展时刻，不重置起点；
-    /// 真换了阶段时先把上一步结算进分步账（走过去了即 `ok`）。
     pub fn set_stage(&self, task_id: &str, stage: &str) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
@@ -1187,9 +1031,6 @@ impl TaskRegistry {
     }
 
     /// 更新当前依赖定位但不把它算作实质进展；用于进入一个可能卡住的文件/块之前。
-    ///
-    /// 它是 `set_stage` 之外唯一会翻 `current_stage` 的口，所以分步账的结算也得
-    /// 在这儿挂一份——漏掉它，依赖阶段之间的切换就从账本上消失了。
     pub fn set_dependency_location(
         &self,
         task_id: &str,
@@ -1228,8 +1069,6 @@ impl TaskRegistry {
 
     /// 覆盖 kind 专属详情。房间轮收尾时必须用收敛后的计数覆盖建行时那份
     /// （`{panels, elements, dead_letters}`）：`finish` 从不动 `detail`，而收敛到 0
-    /// 的下一空闲轮不再建新行——不覆盖的话，客户端泳道读到的 live 永远停在本轮
-    /// 开跑前的数字，30 分钟后被判成「饥饿」刷红且永不自愈（2026-07-30 审计 B2）。
     pub fn set_detail(&self, task_id: &str, detail: serde_json::Value) {
         let mut inner = self.entries();
         if let Some(entry) = inner.get_mut(task_id) {
@@ -1239,9 +1078,6 @@ impl TaskRegistry {
 
     pub fn finish(&self, task_id: &str, state: TaskState, result: serde_json::Value) {
         // 只有模型消费页在这儿镜像 `task_finished`：数据批次 / 房间轮的那条由
-        // `batch_worker` 在自己的调用点发（带它们各自的 result 形状），这里再发一次
-        // 就是同一收口两条事件。载荷在锁内拼好、锁外发——broadcast 不阻塞，但没必要
-        // 让别的读者等一次 JSON 拼装。
         let mut finished_payload: Option<serde_json::Value> = None;
         let mut finished_entry: Option<TaskEntry> = None;
         {
@@ -1249,9 +1085,6 @@ impl TaskRegistry {
             if let Some(entry) = inner.get_mut(task_id) {
                 let now = Local::now();
                 // 最后一步在这儿结算。`current_stage` 照旧不清（它是「死在哪一步」那
-                // 一格），但它占用的时长到此为止。`ok` 按终态定：Succeeded / Partial
-                // 算走完了——Partial 的失败在交付单元层，不在阶段层；Failed / Yielded
-                // 算没走完——前者死在这一步，后者是门在这一步中途关了。
                 settle_step(
                     entry,
                     now,
@@ -1272,27 +1105,14 @@ impl TaskRegistry {
             record_history(entry);
         }
         if let Some(payload) = finished_payload {
-            crate::events::publish(
-                crate::events::Topic::Tasks,
-                "task_finished",
-                Some(task_id.to_string()),
-                payload,
-            );
+            crate::events::publish(crate::events::Topic::Tasks, "task_finished", Some(task_id.to_string()), payload);
         }
     }
 
-    pub fn get(&self, task_id: &str) -> Option<TaskEntry> {
-        self.entries().get(task_id).cloned()
-    }
+    pub fn get(&self, task_id: &str) -> Option<TaskEntry> { self.entries().get(task_id).cloned() }
 
     /// 有没有数据批次任务正在跑（任一库）。
-    ///
-    /// 「在飞」的**唯一来源**（ADR-071 / 计划 v3 S7）。读路原先问的是
     /// `SideEffectCompensator::has_collecting_file_rounds()`——那问的是「文件轮次那一行
-    /// 还开着吗」，而那一行随账本一起退役；同一件事今天在注册表里就有答案，不必查库。
-    ///
-    /// 只看 `Running`：`Queued` 还没开始动这个库的数据，把它算进「在飞」会让读路在
-    /// 一整条积压队列的存续期间都说「更新中」。
     pub fn has_running_data_batch(&self) -> bool {
         self.entries()
             .values()
@@ -1300,9 +1120,7 @@ impl TaskRegistry {
     }
 
     /// 这个库有没有数据批次任务正在跑（初始化 / 增量 / ModelOnly 同一种任务）。
-    ///
     /// 替掉的是初始化发布 run 的 `model_publish_queue::blocks_dbnum(dbnum)`（ADR-071 S5，
-    /// d-300）：「某库在飞」的唯一来源是注册表，不再是 journal 里有没有一条 run。
     pub fn has_running_data_batch_for(&self, dbnum: u32) -> bool {
         self.entries().values().any(|task| {
             task.kind == TASK_KIND_DATA_BATCH
@@ -1326,7 +1144,6 @@ impl TaskRegistry {
     }
 
     /// 与 [`Self::list`] 同一口径，再加一个入队时刻上界（不含）：`/tasks?before=` 往回翻。
-    /// 显式按 `created_at` 倒序——注册表的插入序与入队时刻基本一致，但归档合并时两边要同一把尺子。
     pub fn list_before(
         &self,
         state: Option<&str>,
@@ -1340,17 +1157,14 @@ impl TaskRegistry {
             .filter(|t| state.is_none_or(|s| t.state.as_str() == s))
             .filter(|t| kind.is_none_or(|k| t.kind == k))
             .filter(|t| before.is_none_or(|b| t.created_at.as_str() < b))
-            .cloned()
-            .collect();
+            .cloned().collect();
         rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         rows.truncate(limit);
         rows
     }
 
     /// 注册表里现有的全部 task_id（与落盘归档合并时去重：注册表里那份更新）。
-    pub fn task_ids(&self) -> HashSet<String> {
-        self.entries().keys().cloned().collect()
-    }
+    pub fn task_ids(&self) -> HashSet<String> { self.entries().keys().cloned().collect() }
 
     /// 按创建时间倒序（最近优先）过滤列出。
     pub fn list(&self, state: Option<&str>, kind: Option<&str>, limit: usize) -> Vec<TaskEntry> {
@@ -1415,7 +1229,6 @@ mod tests {
         registry.insert_queued_batch(task_id, "P", dbnum, "DESI", start, None, end, None);
     }
 
-    /// 一条已收口的失败数据批次（入队时刻显式给，免得同一纳秒建两行分不出先后）。
     fn failed_row(
         registry: &TaskRegistry,
         task_id: &str,
@@ -1440,8 +1253,6 @@ mod tests {
         registry.insert_entry(entry);
     }
 
-    /// 进度两格（spec 041）：没写过就不出现在 JSON 里（非初始化的行一字不变）；写过之后
-    /// `data_progress` 带着单位，分母还没有时是 `null`——界面靠它决定画不画百分比。
     #[test]
     fn progress_cells_stay_absent_until_written() {
         let registry = TaskRegistry::default();
@@ -1449,7 +1260,6 @@ mod tests {
         let blank = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
         assert!(blank.get("data_progress").is_none(), "{blank}");
         assert!(blank.get("units_failed").is_none(), "{blank}");
-
         registry.set_data_progress("db-1", 120, None);
         let row = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
         assert_eq!(
@@ -1467,14 +1277,12 @@ mod tests {
         assert!(row.get("stage_last_progress_at").is_some(), "{row}");
     }
 
-    /// 目录依赖一格（spec 043 FR-041）：没写过就不出现；写过之后单位是事务笔数、分母总在，数据那一格不动。
     #[test]
     fn the_dependency_cell_stays_apart_from_the_data_cell() {
         let registry = TaskRegistry::default();
         queue_row(&registry, "db-1", 7, 1, 2);
         let blank = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
         assert!(blank.get("dependency_write_progress").is_none(), "{blank}");
-
         registry.set_data_progress("db-1", 1000, Some(1000));
         registry.set_dependency_write_progress("db-1", 3, 68);
         let row = serde_json::to_value(registry.get("db-1").unwrap()).unwrap();
@@ -1488,99 +1296,40 @@ mod tests {
         );
     }
 
-    /// 补排链（计划 2026-10-24 W2），复现 2026-10-23 实测：E3D 还在写时 654→654 被提交前身份复核拦下，
-    /// 5 s 后重扫排出 654→655。后继一入队两行就要互指；认领不重复，也不给第二个后继。
     #[test]
     fn a_follow_up_window_links_the_refused_batch_it_covers() {
         let registry = TaskRegistry::default();
-        failed_row(
-            &registry,
-            "db-2",
-            8000,
-            654,
-            654,
-            "2026-10-23T12:53:24+08:00",
-            "failed",
-        );
-        // 别的库的失败批次不关本库的事。
-        failed_row(
-            &registry,
-            "db-x",
-            7998,
-            654,
-            654,
-            "2026-10-23T12:53:24+08:00",
-            "failed",
-        );
+        failed_row(&registry, "db-2", 8000, 654, 654, "2026-10-23T12:53:24+08:00", "failed");
+        failed_row(&registry, "db-x", 7998, 654, 654, "2026-10-23T12:53:24+08:00", "failed");
         queue_row(&registry, "db-4", 8000, 654, 655);
-
         assert_eq!(registry.link_supersession("db-4"), vec!["db-2".to_string()]);
-        assert_eq!(
-            registry.get("db-2").unwrap().superseded_by.as_deref(),
-            Some("db-4")
-        );
-        assert_eq!(
-            registry.get("db-4").unwrap().supersedes,
-            vec!["db-2".to_string()]
-        );
+        assert_eq!(registry.get("db-2").unwrap().superseded_by.as_deref(), Some("db-4"));
+        assert_eq!(registry.get("db-4").unwrap().supersedes, vec!["db-2".to_string()]);
         assert!(registry.get("db-x").unwrap().superseded_by.is_none());
-
-        assert!(
-            registry.link_supersession("db-4").is_empty(),
-            "再核一遍不重复认领"
-        );
+        assert!(registry.link_supersession("db-4").is_empty(), "再核一遍不重复认领");
         assert_eq!(registry.get("db-4").unwrap().supersedes.len(), 1);
         queue_row(&registry, "db-6", 8000, 654, 657);
-        assert!(
-            registry.link_supersession("db-6").is_empty(),
-            "已被认领的失败批次不再给第二个后继"
-        );
-        // 序列化上只有有话说的行才带这两格：老客户端不认字段也不会被空值绊到。
+        assert!(registry.link_supersession("db-6").is_empty(), "已被认领的失败批次不再给第二个后继");
         let plain = serde_json::to_value(registry.get("db-6").unwrap()).unwrap();
         assert!(plain.get("superseded_by").is_none() && plain.get("supersedes").is_none());
         let linked = serde_json::to_value(registry.get("db-2").unwrap()).unwrap();
         assert_eq!(linked["superseded_by"], "db-4");
     }
 
-    /// 数据已应用的批次不进链（水位推进了，下一窗不重覆盖它）；窗口没盖住右端的后继也不算；
-    /// 非数据批次的行不参与。
     #[test]
     fn applied_or_uncovered_batches_are_not_superseded() {
         let registry = TaskRegistry::default();
-        failed_row(
-            &registry,
-            "db-applied",
-            8000,
-            650,
-            652,
-            "2026-10-23T12:00:00+08:00",
-            "applied",
-        );
-        failed_row(
-            &registry,
-            "db-failed",
-            8000,
-            653,
-            653,
-            "2026-10-23T12:10:00+08:00",
-            "failed",
-        );
+        failed_row(&registry, "db-applied", 8000, 650, 652, "2026-10-23T12:00:00+08:00", "applied");
+        failed_row(&registry, "db-failed", 8000, 653, 653, "2026-10-23T12:10:00+08:00", "failed");
         queue_row(&registry, "db-miss", 8000, 654, 655);
-        assert!(
-            registry.link_supersession("db-miss").is_empty(),
-            "没盖住 653"
-        );
+        assert!(registry.link_supersession("db-miss").is_empty(), "没盖住 653");
         queue_row(&registry, "db-cover", 8000, 653, 655);
-        assert_eq!(
-            registry.link_supersession("db-cover"),
-            vec!["db-failed".to_string()]
-        );
+        assert_eq!(registry.link_supersession("db-cover"), vec!["db-failed".to_string()]);
         assert!(registry.get("db-applied").unwrap().superseded_by.is_none());
         registry.insert_running_model_rebuild("mr-1", "P", 8000, 1, serde_json::json!({}));
         assert!(registry.link_supersession("mr-1").is_empty());
     }
 
-    /// `list_before` 按入队时刻倒序、上界不含（`/tasks?before=` 的账）；`task_ids` 是全集。
     #[test]
     fn list_before_pages_by_created_at_exclusive() {
         let registry = TaskRegistry::default();
@@ -1596,7 +1345,6 @@ mod tests {
         assert_eq!(registry.task_ids().len(), 3);
     }
 
-    /// 整库房间重算行（计划 2026-10-24 W6）：建行即 running、带库号与触发，收口按终态结算最后一步。
     #[test]
     fn a_room_rebuild_row_is_running_until_finished() {
         let registry = TaskRegistry::default();
@@ -1622,25 +1370,17 @@ mod tests {
         assert!(row.steps[0].ok);
     }
 
-    /// 「在飞」的唯一来源（ADR-071 / 计划 v3 S7）：读路拿它替掉
     /// `has_collecting_file_rounds()`，所以三种状态各自该答什么必须钉住。
     #[test]
     fn only_a_running_data_batch_counts_as_a_publication_in_flight() {
         let registry = TaskRegistry::default();
         assert!(!registry.has_running_data_batch(), "空注册表不在飞");
-
         queue_row(&registry, "t-1", 7997, 1, 9);
-        assert!(
-            !registry.has_running_data_batch(),
-            "排着队还没动这个库，读路不该说更新中"
-        );
-
+        assert!(!registry.has_running_data_batch(), "排着队还没动这个库，读路不该说更新中");
         registry.mark_started("t-1");
         assert!(registry.has_running_data_batch());
-
         registry.finish("t-1", TaskState::Succeeded, serde_json::Value::Null);
         assert!(!registry.has_running_data_batch(), "终态不在飞");
-
         terminal(&registry, "t-2", 1112, "2026-09-10T09:00:00+08:00");
         assert!(!registry.has_running_data_batch());
     }
@@ -1666,13 +1406,10 @@ mod tests {
             1,
             300,
         );
-        let active = registry
-            .active_dependency_snapshot()
-            .expect("active dependency");
+        let active = registry.active_dependency_snapshot().expect("active dependency");
         assert_eq!(active.current_stage.as_deref(), Some("dependency_closure"));
         assert_eq!(active.dependency_refnos_parsed, Some(12));
         assert!(active.stall_deadline.is_some());
-
         registry.finish(
             "dep",
             TaskState::Failed,
@@ -1682,11 +1419,6 @@ mod tests {
         assert!(registry.get("dep").unwrap().stall_deadline.is_none());
     }
 
-    /// 终态必须留着 `current_stage`：那是 `/tasks` 上唯一说得出「死在哪一步」的
-    /// 字段，面板照着它画。`stall_deadline` 相反——它是活着的任务才有的死线，留到
-    /// 终态就变成一个永远过期的时刻。两者同在 `finish` 里，很容易被一起清掉。
-    ///
-    /// 收集口有十几个各自具名的硬失败出口，回执那句原话分不出它发生在收集还是
     /// 写回；2026-08-27 的 SYST 8191 现场就缺这一格。
     #[test]
     fn a_failed_task_keeps_the_stage_it_died_at() {
@@ -1700,20 +1432,11 @@ mod tests {
             TaskState::Failed,
             serde_json::json!({"batch":{"message":"读取增量数据失败: 终稿合成: …"}}),
         );
-
         let entry = registry.get("batch").expect("failed batch stays listed");
-        assert_eq!(
-            entry.current_stage.as_deref(),
-            Some("collect_window"),
-            "终态丢了阶段，面板就只剩「失败了」三个字"
-        );
-        assert!(
-            entry.stage_started_at.is_some(),
-            "阶段起点要一起留下：它决定这一步走了多久"
-        );
+        assert_eq!(entry.current_stage.as_deref(), Some("collect_window"), "终态丢了阶段，面板就只剩「失败了」三个字");
+        assert!(entry.stage_started_at.is_some(), "阶段起点要一起留下：它决定这一步走了多久");
     }
 
-    /// 043e：初始化的模型半边在 2,112 / 6,772 时断库停下，收尾段「本窗工作单 0 根」把分母改成了 2,112，
     /// 面板显示模型 100%。
     #[test]
     fn an_empty_worklist_keeps_the_denominator_of_a_half_done_model_half() {
@@ -1723,11 +1446,7 @@ mod tests {
         registry.set_units_done("batch", 2_112);
         registry.set_unit_totals("batch", 0);
         let entry = registry.get("batch").expect("task row");
-        assert_eq!(
-            (entry.total_units, entry.units_done),
-            (Some(6_772), Some(2_112))
-        );
-
+        assert_eq!((entry.total_units, entry.units_done), (Some(6_772), Some(2_112)));
         let fresh = TaskRegistry::default();
         queue_row(&fresh, "quiet", 7997, 1, 2);
         fresh.set_unit_totals("quiet", 0);
@@ -1735,12 +1454,6 @@ mod tests {
         assert_eq!((entry.total_units, entry.units_done), (Some(0), Some(0)));
     }
 
-    /// 分步账（ISSUE-025 §一）：换阶段结算上一步，`finish` 按终态结算最后一步。
-    ///
-    /// `died_at` 只有一格，回答不了「死在收集」与「收集正常、写回才死」的区别；
-    /// 这本账要能回答的正是「一路怎么走的、每步多久、最后一步走完没有」。
-    /// 依赖定位（`set_dependency_location`）是 `set_stage` 之外唯一翻阶段的口，
-    /// 走它切的阶段也必须入账。
     #[test]
     fn stage_switches_settle_a_bounded_step_ledger() {
         let registry = TaskRegistry::default();
@@ -1751,36 +1464,21 @@ mod tests {
         registry.set_stage("batch", "collect_window");
         registry.set_dependency_location("batch", "dependency_index", Some(7355), None, 3);
         registry.finish("batch", TaskState::Failed, serde_json::json!({}));
-
         let entry = registry.get("batch").expect("entry");
         let names = entry
             .steps
             .iter()
             .map(|step| step.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(
-            names,
-            ["identity_check", "collect_window", "dependency_index"],
-            "每个阶段一步，重复报告不加步: {names:?}"
-        );
+        assert_eq!(names, ["identity_check", "collect_window", "dependency_index"], "每个阶段一步，重复报告不加步: {names:?}");
         let oks = entry.steps.iter().map(|step| step.ok).collect::<Vec<_>>();
-        assert_eq!(
-            oks,
-            [true, true, false],
-            "走过去的步是 ok，死在手里的那步不是"
-        );
+        assert_eq!(oks, [true, true, false], "走过去的步是 ok，死在手里的那步不是");
         assert!(
             entry.steps.iter().all(|step| !step.at.is_empty()),
             "每步都要带进入时刻"
         );
         assert_eq!(entry.steps_dropped, 0, "没挤掉就不许谎报");
-        assert_eq!(
-            entry.current_stage.as_deref(),
-            Some("dependency_index"),
-            "账本不替代 died_at 那一格，两者要说同一句话"
-        );
-
-        // 成功收尾的最后一步是走完了的。
+        assert_eq!(entry.current_stage.as_deref(), Some("dependency_index"), "账本不替代 died_at 那一格，两者要说同一句话");
         queue_row(&registry, "good", 30999, 1, 2);
         registry.mark_started("good");
         registry.set_stage("good", "collect_window");
@@ -1790,8 +1488,6 @@ mod tests {
         assert!(good.steps[0].ok, "成功任务的最后一步不该画成没走完");
     }
 
-    /// 环上限挤掉最老的、留最新的，并把挤掉的条数说出来——最需要看「最近脚印」的
-    /// 恰恰是阶段来回横跳把账挤爆的病态现场（「悄悄丢比丢本身更糟」）。
     #[test]
     fn the_step_ring_keeps_the_newest_and_counts_the_dropped() {
         let registry = TaskRegistry::default();
@@ -1802,14 +1498,9 @@ mod tests {
             registry.set_stage("ring", &format!("stage_{index}"));
         }
         registry.finish("ring", TaskState::Failed, serde_json::json!({}));
-
         let entry = registry.get("ring").expect("entry");
         assert_eq!(entry.steps.len(), MAX_TASK_STEPS);
-        assert_eq!(
-            entry.steps_dropped,
-            (total - MAX_TASK_STEPS) as u64,
-            "挤掉几条要照实说"
-        );
+        assert_eq!(entry.steps_dropped, (total - MAX_TASK_STEPS) as u64, "挤掉几条要照实说");
         assert_eq!(
             entry.steps.last().map(|step| step.name.as_str()),
             Some(format!("stage_{}", total - 1).as_str()),
@@ -1837,23 +1528,11 @@ mod tests {
         terminal(&registry, "old-7997", 7997, "2026-07-27T10:00:00+08:00");
         terminal(&registry, "new-7997", 7997, "2026-07-27T11:00:00+08:00");
         for i in 0..(MAX_TASKS - 2) {
-            terminal(
-                &registry,
-                &format!("t-{i}"),
-                10_000 + i as u32,
-                "2026-07-27T12:00:00+08:00",
-            );
+            terminal(&registry, &format!("t-{i}"), 10_000 + i as u32, "2026-07-27T12:00:00+08:00");
         }
-
         queue_row(&registry, "trigger", 7997, 3, 4);
-        assert!(
-            registry.get("old-7997").is_none(),
-            "同 dbnum 的旧终态应最先让位"
-        );
-        assert!(
-            registry.get("new-7997").is_some(),
-            "每个 dbnum 保留最近一条终态"
-        );
+        assert!(registry.get("old-7997").is_none(), "同 dbnum 的旧终态应最先让位");
+        assert!(registry.get("new-7997").is_some(), "每个 dbnum 保留最近一条终态");
     }
 
     #[test]
@@ -1861,12 +1540,7 @@ mod tests {
         let registry = TaskRegistry::default();
         terminal(&registry, "oldest", 1, "2026-07-27T09:00:00+08:00");
         for i in 0..(MAX_TASKS - 1) {
-            terminal(
-                &registry,
-                &format!("t-{i}"),
-                100 + i as u32,
-                "2026-07-27T10:00:00+08:00",
-            );
+            terminal(&registry, &format!("t-{i}"), 100 + i as u32, "2026-07-27T10:00:00+08:00");
         }
         queue_row(&registry, "trigger", 7997, 1, 2);
         assert!(registry.get("oldest").is_none(), "全局最老的终态先走");
@@ -1880,25 +1554,12 @@ mod tests {
         registry.update_queued_range("row", 1041, None);
         assert_eq!(registry.get("row").unwrap().end_sesno, Some(1041));
         registry.update_queued_range("row", 1030, None);
-        assert_eq!(
-            registry.get("row").unwrap().end_sesno,
-            Some(1041),
-            "并入会话只推高不降低"
-        );
-
+        assert_eq!(registry.get("row").unwrap().end_sesno, Some(1041), "并入会话只推高不降低");
         registry.mark_started("row");
         registry.update_queued_range("row", 2000, None);
-        assert_eq!(
-            registry.get("row").unwrap().end_sesno,
-            Some(1041),
-            "冻结之后区间不再变"
-        );
+        assert_eq!(registry.get("row").unwrap().end_sesno, Some(1041), "冻结之后区间不再变");
     }
 
-    /// 保存窗口那一列显示的是时刻，所以时刻必须与右端序号同生共死：并入推高了就
-    /// 跟着换，没推高就一个字都不许动。只推序号不刷时刻的话，窗口会停在入队观察到
-    /// 的那一刻，并入得越多界面上越骗人；反过来在没推高时也跟着换，就会出现
-    /// 「序号是新的、时刻是旧的」这种自相矛盾的一行。
     #[test]
     fn the_window_time_moves_with_the_end_sesno_and_only_with_it() {
         let registry = TaskRegistry::default();
@@ -1912,49 +1573,27 @@ mod tests {
             1034,
             Some("2026-08-07T14:33:00+08:00".into()),
         );
-
         registry.update_queued_range("row", 1041, Some("2026-08-07T15:42:00+08:00".into()));
         let entry = registry.get("row").unwrap();
         assert_eq!(entry.end_sesno, Some(1041));
-        assert_eq!(
-            entry.end_sesno_time.as_deref(),
-            Some("2026-08-07T15:42:00+08:00"),
-            "并入推高了右端，时刻必须跟着走"
-        );
-
-        // 一次没推高的并入：序号不动，时刻也不许被换成更早的那个。
+        assert_eq!(entry.end_sesno_time.as_deref(), Some("2026-08-07T15:42:00+08:00"), "并入推高了右端，时刻必须跟着走");
         registry.update_queued_range("row", 1030, Some("2026-08-02T08:00:00+08:00".into()));
         let entry = registry.get("row").unwrap();
         assert_eq!(entry.end_sesno, Some(1041));
-        assert_eq!(
-            entry.end_sesno_time.as_deref(),
-            Some("2026-08-07T15:42:00+08:00"),
-            "右端没抬高，时刻不能退回去"
-        );
-        assert_eq!(
-            entry.start_sesno_time.as_deref(),
-            Some("2026-08-01T09:12:00+08:00"),
-            "左端与并入无关，全程不动"
-        );
-
-        // 冻结点直接赋值：读不到新时刻时宁可空着，也不能留一个对不上的旧时刻。
+        assert_eq!(entry.end_sesno_time.as_deref(), Some("2026-08-07T15:42:00+08:00"), "右端没抬高，时刻不能退回去");
+        assert_eq!(entry.start_sesno_time.as_deref(), Some("2026-08-01T09:12:00+08:00"), "左端与并入无关，全程不动");
         registry.mark_started("row");
         registry.set_frozen_range("row", 1038, None);
         let entry = registry.get("row").unwrap();
         assert_eq!(entry.end_sesno, Some(1038));
-        assert!(
-            entry.end_sesno_time.is_none(),
-            "冻结改了序号，旧时刻立刻就是错的，必须清掉"
-        );
+        assert!(entry.end_sesno_time.is_none(), "冻结改了序号，旧时刻立刻就是错的，必须清掉");
     }
 
     #[test]
     fn task_ids_minted_within_one_second_are_all_distinct() {
         // `init_watcher` 的重扫在一个紧循环里逐个 dbnum 建行，整批落在同一秒。
         // 放宽 `manual_db_nums` 后那一批是 287 条（rollout 六之二实测），这里取
-        // 300 覆盖它。旧的 u16 随机后缀在这个量级下约 47% 会撞。
-        let ids: std::collections::HashSet<String> =
-            (0..300).map(|_| TaskRegistry::new_task_id("db")).collect();
+        let ids: std::collections::HashSet<String> = (0..300).map(|_| TaskRegistry::new_task_id("db")).collect();
         assert_eq!(ids.len(), 300, "同一秒内生成的 task_id 必须互不相同");
     }
 
@@ -1963,10 +1602,7 @@ mod tests {
         let first = TaskRegistry::new_task_id("db");
         let second = TaskRegistry::new_task_id("db");
         assert!(first.starts_with("db-"), "客户端按前缀区分 kind：{first}");
-        assert!(
-            first < second,
-            "序号单调，字典序即入队序：{first} 应排在 {second} 之前"
-        );
+        assert!(first < second, "序号单调，字典序即入队序：{first} 应排在 {second} 之前");
     }
 
     #[test]
@@ -1977,10 +1613,7 @@ mod tests {
         registry.mark_started("row");
         let entry = registry.get("row").unwrap();
         assert_eq!(entry.state, TaskState::Running);
-        assert!(
-            entry.started_at.is_some(),
-            "「已排」与「已用」是两个起点，开跑时刻不能缺"
-        );
+        assert!(entry.started_at.is_some(), "「已排」与「已用」是两个起点，开跑时刻不能缺");
     }
 
     #[test]
@@ -2002,7 +1635,6 @@ mod tests {
             99,
             serde_json::json!({"source_sesno": 43}),
         );
-
         let DbnumModelEnsureAdmission::Created(created) = first else {
             panic!("first request must create");
         };
@@ -2013,7 +1645,6 @@ mod tests {
         assert_eq!(existing.task_id, created.task_id);
         assert_eq!(existing.total_units, Some(12), "fixed denominator must win");
         assert!(registry.get("whole-2").is_none(), "only one row may exist");
-
         registry.finish("whole-1", TaskState::Succeeded, serde_json::json!({}));
         let third = registry.get_or_create_dbnum_model_ensure(
             "whole-3",
@@ -2110,8 +1741,6 @@ mod tests {
                 assert_eq!(running_id, winner, "被拒方看到的应是唯一获胜者");
             }
         }
-
-        // 收口后允许下一批进入。
         registry.finish(winner, TaskState::Succeeded, serde_json::json!({}));
         assert_eq!(
             registry.try_insert_running_group_write(
@@ -2146,18 +1775,13 @@ mod tests {
             TaskState::Yielded,
             serde_json::json!({ "completed": 0, "unstarted": 1 }),
         );
-
-        let entry = registry
-            .get("model-1")
-            .expect("model task must remain visible");
+        let entry = registry.get("model-1").expect("model task must remain visible");
         assert_eq!(entry.kind, TASK_KIND_MODEL_DRAIN);
         assert_eq!(entry.state.as_str(), "yielded");
         assert!(entry.state.is_terminal());
         assert_eq!(entry.detail.unwrap()["roots"][0]["target_refno"], "1/2");
     }
 
-    /// 把 broadcast 里此刻攒着的、属于 `task_id` 的事件全部取出（其它测试并行发的
-    /// 事件不算；`Lagged` 说明别的测试灌得太快，跳过继续取——我们的两条就在后面）。
     fn drain_events_for(
         rx: &mut tokio::sync::broadcast::Receiver<crate::events::WsEvent>,
         task_id: &str,
@@ -2181,7 +1805,6 @@ mod tests {
     #[test]
     fn model_drain_claim_and_settle_are_mirrored_to_ws_tasks_topic() {
         use crate::events::{Topic, event_sender};
-
         let mut rx = event_sender().subscribe();
         let registry = TaskRegistry::default();
         let task_id = "model-ws-mirror-1";
@@ -2204,7 +1827,6 @@ mod tests {
             TaskState::Succeeded,
             serde_json::json!({ "completed": 2, "failed": 0, "unstarted": 0 }),
         );
-
         let events = drain_events_for(&mut rx, task_id);
         assert_eq!(
             events.iter().map(|e| e.ty).collect::<Vec<_>>(),
@@ -2212,40 +1834,27 @@ mod tests {
             "认领一条、收口一条，不多不少"
         );
         assert!(events.iter().all(|e| e.topic == Topic::Tasks));
-
         let started = &events[0].payload;
         assert_eq!(started["kind"], TASK_KIND_MODEL_DRAIN);
         assert_eq!(started["project"], "P");
         assert_eq!(started["total_units"], 2);
-        assert_eq!(
-            started["detail"]["roots"][1]["target_refno"], "1/3",
-            "认领时的根样本要随 task_started 一起到客户端"
-        );
-
+        assert_eq!(started["detail"]["roots"][1]["target_refno"], "1/3", "认领时的根样本要随 task_started 一起到客户端");
         let finished = &events[1].payload;
-        assert_eq!(
-            finished["kind"], TASK_KIND_MODEL_DRAIN,
-            "客户端靠 kind 才分得出这是一页模型消化，数据批次的 task_finished 没有这一格"
-        );
+        assert_eq!(finished["kind"], TASK_KIND_MODEL_DRAIN, "客户端靠 kind 才分得出这是一页模型消化，数据批次的 task_finished 没有这一格");
         assert_eq!(finished["state"], "succeeded");
         assert_eq!(finished["result"]["completed"], 2);
-        assert_eq!(
-            finished["detail"]["roots"][0]["target_refno"], "1/2",
-            "重载哪几根靠 detail.roots[].target_refno，收口时必须还在"
-        );
+        assert_eq!(finished["detail"]["roots"][0]["target_refno"], "1/2", "重载哪几根靠 detail.roots[].target_refno，收口时必须还在");
     }
 
     #[test]
     fn non_drain_rows_do_not_publish_from_the_registry() {
         use crate::events::event_sender;
-
         let mut rx = event_sender().subscribe();
         let registry = TaskRegistry::default();
         let task_id = "db-ws-mirror-none";
         queue_row(&registry, task_id, 7997, 1, 2);
         registry.mark_started(task_id);
         registry.finish(task_id, TaskState::Succeeded, serde_json::json!({}));
-
         assert!(
             drain_events_for(&mut rx, task_id).is_empty(),
             "数据批次的 task_started / task_finished 由 batch_worker 在调用点发；注册表再发就是同一收口两条事件"

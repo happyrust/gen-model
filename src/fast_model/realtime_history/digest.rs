@@ -1,13 +1,8 @@
 //! 几何摘要与源文件集指纹（design §1.4；Requirement 6.10、6.11、7.4）。
-//!
 //! * [`geometry_digest`]：响应里 `geometryKey` / `ETag` 的值。只看三维显示用得到的内容：
 //!   每行去掉随会话号变、但不影响显示的 `snapshot_key` 与 `direct_model.sesno`，键按字典序
 //!   规范化输出，按 `(kind, source_refno, id)` 排序后逐行 `kind \0 json \n` 喂 SHA-256，
-//!   取前 16 字节 hex，前缀 `g:`。所以「仅属性」会话与前一版摘要相同，可以 304。
-//!   空单元（实例与管段都空）走同一算法，得到一个固定值。
-//! * [`source_set_fingerprint`]：结果缓存键里的「源文件指纹」。设计库文件的
 //!   [`source_fingerprint`] ‖ 当前 MDB 全部 pin（含 CATA）按 `(dbnum, path)` 排序后的
-//!   (路径, 长度, mtime)。只读文件元数据；同一设计库文件在 [`FINGERPRINT_TTL`] 内复用上次结果。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -121,8 +116,6 @@ fn write_canonical(value: &Value, out: &mut String) {
 }
 
 /// 设计库文件 `design_file` 与当前 MDB 全部 pin 的源文件集指纹（64 位小写 hex）。
-///
-/// 同一 `design_file` 在 [`FINGERPRINT_TTL`] 内返回上次的结果，不再读 MDB 成员、不再 stat。
 pub fn source_set_fingerprint(design_file: &Path) -> anyhow::Result<String> {
     static MEMO: Lazy<TtlMemo> = Lazy::new(|| TtlMemo::new(FINGERPRINT_TTL));
     MEMO.get_or_compute(design_file, Instant::now(), || {
@@ -170,10 +163,7 @@ struct TtlMemo {
 
 impl TtlMemo {
     fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            entries: Mutex::new(HashMap::new()),
-        }
+        Self { ttl, entries: Mutex::new(HashMap::new()), }
     }
 
     fn get_or_compute(
@@ -241,14 +231,8 @@ mod tests {
 
     #[test]
     fn ignores_snapshot_key_and_direct_model_sesno() {
-        let before = geometry_digest(
-            &[instance("a", "7997_1", 3, "7997_1@3")],
-            &[tube("t", "7997_1", 3)],
-        );
-        let after = geometry_digest(
-            &[instance("a", "7997_1", 9, "7997_1@9")],
-            &[tube("t", "7997_1", 9)],
-        );
+        let before = geometry_digest(&[instance("a", "7997_1", 3, "7997_1@3")], &[tube("t", "7997_1", 3)]);
+        let after = geometry_digest(&[instance("a", "7997_1", 9, "7997_1@9")], &[tube("t", "7997_1", 9)]);
         let no_fields = geometry_digest(
             &[{
                 let mut row = instance("a", "7997_1", 0, "");
@@ -272,12 +256,8 @@ mod tests {
         let mut moved = instance("a", "7997_1", 3, "");
         moved["world_bounds"]["maxs"] = json!([2.0, 1.0, 1.0]);
         assert_ne!(base, geometry_digest(&[moved], &[]));
-        // 同一行放到另一个 kind 下也是不同内容。
         let row = instance("a", "7997_1", 3, "");
-        assert_ne!(
-            geometry_digest(std::slice::from_ref(&row), &[]),
-            geometry_digest(&[], std::slice::from_ref(&row))
-        );
+        assert_ne!(geometry_digest(std::slice::from_ref(&row), &[]), geometry_digest(&[], std::slice::from_ref(&row)));
     }
 
     #[test]
@@ -288,10 +268,7 @@ mod tests {
         let t1 = tube("t1", "7997_1", 3);
         let t2 = tube("t2", "7997_3", 3);
         assert_eq!(
-            geometry_digest(
-                &[a.clone(), b.clone(), c.clone()],
-                &[t1.clone(), t2.clone()]
-            ),
+            geometry_digest(&[a.clone(), b.clone(), c.clone()], &[t1.clone(), t2.clone()]),
             geometry_digest(&[c, a, b], &[t2, t1]),
         );
     }
@@ -304,10 +281,7 @@ mod tests {
         reversed.insert("mesh_id".into(), json!("m"));
         reversed.insert("source_refno".into(), json!("7997_1"));
         reversed.insert("id".into(), json!("a"));
-        assert_eq!(
-            geometry_digest(&[forward], &[]),
-            geometry_digest(&[Value::Object(reversed)], &[])
-        );
+        assert_eq!(geometry_digest(&[forward], &[]), geometry_digest(&[Value::Object(reversed)], &[]));
     }
 
     #[test]
@@ -315,21 +289,12 @@ mod tests {
         let empty = geometry_digest(&[], &[]);
         assert!(is_key(&empty), "{empty}");
         assert_eq!(empty, geometry_digest(&[], &[]));
-        // 空单元 = 不喂任何字节的 SHA-256 前 16 字节。
         assert_eq!(empty, "g:e3b0c44298fc1c149afbf4c8996fb924");
-        assert_ne!(
-            empty,
-            geometry_digest(&[instance("a", "7997_1", 3, "")], &[])
-        );
+        assert_ne!(empty, geometry_digest(&[instance("a", "7997_1", 3, "")], &[]));
     }
 
     fn pin(dbnum: i32, db_type: &str, file: PathBuf) -> DbPin {
-        DbPin {
-            dbnum,
-            db_type: db_type.to_string(),
-            file,
-            sesno: None,
-        }
+        DbPin { dbnum, db_type: db_type.to_string(), file, sesno: None, }
     }
 
     #[test]
@@ -339,12 +304,8 @@ mod tests {
         let cata = dir.path().join("cat7000");
         std::fs::write(&design, b"design").unwrap();
         std::fs::write(&cata, b"cata").unwrap();
-        let pins = vec![
-            pin(7997, "DESI", design.clone()),
-            pin(7000, "CATA", cata.clone()),
-        ];
+        let pins = vec![pin(7997, "DESI", design.clone()), pin(7000, "CATA", cata.clone()),];
         let reversed: Vec<DbPin> = pins.iter().rev().cloned().collect();
-
         let first = fingerprint_of(&design, &pins).unwrap();
         assert_eq!(first.len(), 64);
         assert_eq!(first, fingerprint_of(&design, &reversed).unwrap());
@@ -352,8 +313,6 @@ mod tests {
         // CATA 文件长度变了 → 指纹变。
         std::fs::write(&cata, b"cata-longer").unwrap();
         assert_ne!(first, fingerprint_of(&design, &pins).unwrap());
-
-        // 设计库文件读不到 → 报错；pin 文件读不到只改变指纹。
         assert!(fingerprint_of(&dir.path().join("missing"), &pins).is_err());
         let with_missing = vec![pin(7001, "CATA", dir.path().join("gone"))];
         assert!(fingerprint_of(&design, &with_missing).is_ok());
@@ -368,41 +327,23 @@ mod tests {
             let value = value.to_string();
             move || Ok(value)
         };
-        assert_eq!(
-            memo.get_or_compute(key, start, compute("v1")).unwrap(),
-            "v1"
-        );
-        assert_eq!(
-            memo.get_or_compute(key, start + Duration::from_millis(999), compute("v2"))
-                .unwrap(),
-            "v1"
-        );
-        assert_eq!(
-            memo.get_or_compute(key, start + Duration::from_secs(1), compute("v3"))
-                .unwrap(),
-            "v3"
-        );
-        // 失败不进缓存。
+        assert_eq!(memo.get_or_compute(key, start, compute("v1")).unwrap(), "v1");
+        assert_eq!(memo.get_or_compute(key, start + Duration::from_millis(999), compute("v2")).unwrap(), "v1");
+        assert_eq!(memo.get_or_compute(key, start + Duration::from_secs(1), compute("v3")).unwrap(), "v3");
         let other = Path::new("des8000");
         assert!(
             memo.get_or_compute(other, start, || anyhow::bail!("boom"))
                 .is_err()
         );
-        assert_eq!(
-            memo.get_or_compute(other, start, compute("ok")).unwrap(),
-            "ok"
-        );
+        assert_eq!(memo.get_or_compute(other, start, compute("ok")).unwrap(), "ok");
     }
 
-    // Feature: model-version-timeline-scrub, Property 35: geometryKey 是几何内容摘要（后端）。
     mod prop_geometry_key {
         use proptest::prelude::*;
         use serde_json::{Map, json};
-
         use super::super::*;
 
         /// 一行的全部内容。`id` 由序号补齐保证唯一，避免同 `(kind, source_refno, id)`
-        /// 的排序歧义把参考实现写歪。
         #[derive(Debug, Clone)]
         struct Row {
             kind: &'static str,
@@ -412,7 +353,6 @@ mod tests {
             snapshot_key: String,
             payload: String,
         }
-
         fn rows_spec() -> impl Strategy<Value = Vec<Row>> {
             prop::collection::vec(
                 (
@@ -442,7 +382,6 @@ mod tests {
                     .collect()
             })
         }
-
         fn row_json(row: &Row, keep_volatile: bool) -> Value {
             let mut map = Map::new();
             map.insert("id".into(), json!(row.id));
@@ -457,7 +396,6 @@ mod tests {
             map.insert("direct_model".into(), Value::Object(direct));
             Value::Object(map)
         }
-
         fn split(rows: &[Row], keep_volatile: bool) -> (Vec<Value>, Vec<Value>) {
             let mut instances = Vec::new();
             let mut tubes = Vec::new();
@@ -478,22 +416,15 @@ mod tests {
             let mut out: Vec<_> = rows
                 .iter()
                 .map(|row| {
-                    (
-                        row.kind.to_string(),
-                        row.source_refno.clone(),
-                        row.id.clone(),
-                        canonical_json(&row_json(row, false)),
-                    )
+                    (row.kind.to_string(), row.source_refno.clone(), row.id.clone(), canonical_json(&row_json(row, false)))
                 })
                 .collect();
             out.sort();
             out
         }
-
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(200))]
 
-            /// 重排 + 换掉全部易变字段后摘要不变；与另一组行比较时，
             /// 「摘要相等」当且仅当「去掉易变字段并按 (kind, source_refno, id) 排序后逐项相等」。
             #[test]
             fn digest_equality_mirrors_content_equality(
@@ -511,17 +442,13 @@ mod tests {
                     perturbed[index].snapshot_key =
                         format!("{}-{index}", perturbed[index].snapshot_key);
                 }
-
                 let base = split(&rows, true);
                 let shuffled = split(&perturbed, true);
                 let base_digest = geometry_digest(&base.0, &base.1);
                 prop_assert_eq!(base_digest.clone(), geometry_digest(&shuffled.0, &shuffled.1));
                 prop_assert_eq!(reference(&rows), reference(&perturbed));
-
-                // 没有易变字段的行与有易变字段的行摘要相同（去掉的正是这两处）。
                 let stripped = split(&rows, false);
                 prop_assert_eq!(base_digest.clone(), geometry_digest(&stripped.0, &stripped.1));
-
                 let rival = split(&other, true);
                 let rival_digest = geometry_digest(&rival.0, &rival.1);
                 prop_assert_eq!(
@@ -533,22 +460,15 @@ mod tests {
                 );
             }
 
-            /// 改任意一个非易变字段（`payload`）或挪到另一个 `kind` 下，摘要必变。
             #[test]
-            fn any_content_change_changes_the_digest(
-                rows in rows_spec(),
-                pick in any::<prop::sample::Index>(),
-            ) {
+            fn any_content_change_changes_the_digest(rows in rows_spec(), pick in any::<prop::sample::Index>()) {
                 let mut changed = rows.clone();
                 let index = pick.index(changed.len());
                 changed[index].payload.push('!');
                 prop_assert_ne!(reference(&rows), reference(&changed));
                 let base = split(&rows, true);
                 let after = split(&changed, true);
-                prop_assert_ne!(
-                    geometry_digest(&base.0, &base.1),
-                    geometry_digest(&after.0, &after.1)
-                );
+                prop_assert_ne!(geometry_digest(&base.0, &base.1), geometry_digest(&after.0, &after.1));
             }
         }
     }

@@ -1,9 +1,7 @@
 //! PE 写事务的包装：`BEGIN / COMMIT`、字节 / 写行上限、按上限切块、带重试的执行。
-//!
 //! 原住 `dbnum_stats.rs`——那时每笔事务还带 `dbnum_info_table` 的逐笔 ±1 观测块，包装与统计是一体的。
 //! 2026-09-10（ADR-071 D6 / S7）观测块退役之后，包装这一半与统计无关，搬到这里；
 //! 2026-11-07 Ref0 统计整体退役，`dbnum_stats.rs` 随之删除。
-//! `render` / `transaction` / `batches` 的签名照旧收 `ids`——只做规范性校验（`ref0_ref1`），不再进任何语句。
 
 use surrealdb::{Surreal, engine::any::Any};
 
@@ -105,7 +103,6 @@ pub fn render(_dbnum: u32, ids: &[String], writes: &str) -> anyhow::Result<Strin
         anyhow::ensure!(*id == format!("{ref0}_{ref1}"), "noncanonical PE id {id}");
     }
     // 观测块在时正文后面总跟着一个 `;`——调用方（`read_through` 等）拼语句时省掉最后那个分号
-    // 一直是被它兜着的，这里照旧兜住，别让 `COMMIT` 紧贴上一条语句。
     if writes.trim_end().ends_with(';') {
         Ok(writes.to_string())
     } else {
@@ -125,13 +122,9 @@ pub struct TxSize {
 }
 
 /// 一笔事务超过了切块上限。
-///
-/// 上限是**怎么切**的依据，不是拒收数据的理由：拿到它的调用方把这一块再切小——`element_batch` 把元素劈半，
 /// 劈到只剩一个元素就把它的成员边分几笔写（gen-model #155）；[`insert_ignore_batches`] 劈半。真切不动才把它上报，
 /// 文案带实际大小与上限。字节先超时不再数行（数行要把整段正文解析一遍），`rows` 为 `None`。
-///
 /// 此前的文案是 `PE statistics batch exceeds … limit`——「statistics」是逐笔观测块还在时留下的叫法
-/// （ADR-071 D6 已退），这里数的一直是正文自己的行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExceedsTxLimits {
     pub bytes: usize,
@@ -188,8 +181,6 @@ pub fn transaction_with_limits(
 }
 
 /// 同 [`transaction_with_limits`]，写行数由调用方给：正文是调用方自己渲的、行数按构造就知道时用
-/// （`element_batch` 分笔写的成员边——一条边一行），省掉为了数行把整段正文解析一遍（调试版里解析一兆正文要一秒
-/// 上下，一个上万成员的属主光边就一兆）。字节照样量，id 照样校验。
 pub fn transaction_with_known_rows(
     dbnum: u32,
     ids: &[String],
@@ -323,7 +314,6 @@ mod tests {
         db
     }
 
-    /// 观测块已退（ADR-071 D6）：`render` 只校验 id、正文原样返回——没有 `$before_` / `$after_`、
     /// 没有版本检查、`dbnum_info_table` 一个字都不出现；`ids` 不规范照旧拒绝。
     #[test]
     fn render_validates_ids_and_returns_the_writes_verbatim() {
@@ -331,7 +321,6 @@ mod tests {
         let writes = "UPSERT pe:24384_1 SET dbnum=8000; UPSERT pe:24384_2 SET dbnum=8000;";
         assert_eq!(render(8000, &ids, writes).unwrap(), writes);
         assert_eq!(render(8000, &[], writes).unwrap(), writes);
-        // 末尾没分号的正文补一个（老观测块一直替调用方兜着这一下）。
         assert_eq!(
             render(8000, &ids, "UPSERT pe:24384_1 SET dbnum=8000").unwrap(),
             "UPSERT pe:24384_1 SET dbnum=8000;"
@@ -350,8 +339,7 @@ mod tests {
             .expect("render")
             .1
             .split_once("pub fn transaction(")
-            .expect("transaction follows render")
-            .0;
+            .expect("transaction follows render").0;
         for retired in [
             "LET $before_",
             "LET $after_",
@@ -359,15 +347,10 @@ mod tests {
             "PE statistics missing or inconsistent",
             "dbnum_info_table",
         ] {
-            assert!(
-                !render_body.contains(retired),
-                "逐笔观测块已退，不得回来: {retired}"
-            );
+            assert!(!render_body.contains(retired), "逐笔观测块已退，不得回来: {retired}");
         }
     }
 
-    /// 旧事件被装回来时，清库 / 暂存收尾那条显式核对要拒绝；删掉（幂等）之后放行。
-    /// `execute_on` 自己不再每笔查一遍 `INFO FOR TABLE pe`。
     #[tokio::test]
     async fn the_legacy_event_check_is_explicit_and_idempotent_to_retire() {
         let db = database("guards").await;
@@ -392,15 +375,13 @@ mod tests {
             .expect("execute_on")
             .1
             .split_once("pub fn insert_ignore_batches(")
-            .expect("insert_ignore_batches follows execute_on")
-            .0;
+            .expect("insert_ignore_batches follows execute_on").0;
         assert!(
             !execute.contains("require_no_event_on"),
             "每笔一次 INFO FOR TABLE pe 已退: {execute}"
         );
     }
 
-    /// 切块与重放：块大小随 `tx_limits` 走；同一批事务并发 / 重放都收敛到同一份 pe 行。
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_batches_and_interrupted_replay_converge() {
         let db = database("concurrent").await;
@@ -435,7 +416,6 @@ mod tests {
     }
 
     /// 超限的错误带类型（调用方靠它决定「再切」），文案带实际大小与上限、不再叫「statistics」；字节先超时不数行。
-    /// [`measure`] 不看上限。不是大小的错（id 不规范）不带这个类型。
     #[test]
     fn exceeding_a_limit_is_a_typed_error_that_states_the_size_and_the_limit() {
         use super::super::tx_limits::DataTxLimits;
@@ -446,54 +426,28 @@ mod tests {
         assert_eq!(sql, transaction(7, &ids, writes).unwrap());
         assert_eq!(
             measure(7, &ids, writes).unwrap(),
-            TxSize {
-                bytes: sql.len(),
-                rows: 3
-            }
+            TxSize { bytes: sql.len(), rows: 3 }
         );
-
-        let two_rows = DataTxLimits {
-            max_write_rows: 2,
-            ..roomy
-        };
+        let two_rows = DataTxLimits { max_write_rows: 2,..roomy };
         let by_rows = transaction_with_limits(7, &ids, writes, two_rows).unwrap_err();
-        let exceeded = by_rows
-            .downcast_ref::<ExceedsTxLimits>()
-            .expect("超限是带类型的错");
+        let exceeded = by_rows.downcast_ref::<ExceedsTxLimits>().expect("超限是带类型的错");
         assert_eq!((exceeded.bytes, exceeded.rows), (sql.len(), Some(3)));
         let text = by_rows.to_string();
         assert!(text.contains("3 write rows > 2"), "{text}");
         assert!(!text.contains("statistics"), "{text}");
 
-        let tight = DataTxLimits {
-            max_bytes: sql.len() - 1,
-            ..two_rows
-        };
+        let tight = DataTxLimits { max_bytes: sql.len() - 1,..two_rows };
         let by_bytes = transaction_with_limits(7, &ids, writes, tight).unwrap_err();
-        let exceeded = by_bytes
-            .downcast_ref::<ExceedsTxLimits>()
-            .expect("超限是带类型的错");
+        let exceeded = by_bytes.downcast_ref::<ExceedsTxLimits>().expect("超限是带类型的错");
         assert_eq!(exceeded.rows, None, "字节先超就不数行");
         let text = by_bytes.to_string();
-        assert!(
-            text.contains(&format!("{} bytes > {}", sql.len(), sql.len() - 1)),
-            "{text}"
-        );
-
+        assert!(text.contains(&format!("{} bytes > {}", sql.len(), sql.len() - 1)), "{text}");
         let invalid =
             transaction_with_limits(7, &["1_2; DELETE pe".into()], writes, roomy).unwrap_err();
         assert!(!invalid.is::<ExceedsTxLimits>(), "{invalid:#}");
-
-        // 行数由调用方给的形态：同一段正文、同一个结果，只是不解析正文数行；id 照样校验、字节照样量。
-        assert_eq!(
-            transaction_with_known_rows(7, &ids, writes, 3, roomy).unwrap(),
-            sql
-        );
+        assert_eq!(transaction_with_known_rows(7, &ids, writes, 3, roomy).unwrap(), sql);
         let by_known_rows = transaction_with_known_rows(7, &ids, writes, 3, two_rows).unwrap_err();
-        assert_eq!(
-            by_known_rows.downcast_ref::<ExceedsTxLimits>(),
-            by_rows.downcast_ref::<ExceedsTxLimits>()
-        );
+        assert_eq!(by_known_rows.downcast_ref::<ExceedsTxLimits>(), by_rows.downcast_ref::<ExceedsTxLimits>());
         assert!(
             transaction_with_known_rows(7, &ids, writes, 3, tight)
                 .unwrap_err()

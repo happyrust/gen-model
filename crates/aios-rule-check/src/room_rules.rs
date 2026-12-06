@@ -1,22 +1,6 @@
 //! 表驱动房间语义校验规则（S6 族，基于 [`super::room::RoomSemantics`]，GitHub #174）。
-//!
 //! 首批覆盖配电室/蓄电池室通道矩阵与出口数全族共 **18 条** 电气专业规则：
-//!
 //! - **面对面布置（3 条）**：`elec-b22`（#250 柜前 ≥2.3/有柱 2.1 m）、`elec-b23`（#251 柜后需检修 ≥1.2 m）、
-//!   `elec-b24`（#252 柜后不需检修 ≥1.0/有柱 0.8 m）；
-//! - **单排布置（3 条）**：`elec-b25`（#253 柜前 ≥1.8/有柱 1.6 m）、`elec-b26`（#254 柜后需检修 ≥1.2 m）、
-//!   `elec-b27`（#255 柜后不需检修 ≥1.0/有柱 0.8 m）；
-//! - **双排背对背布置（3 条）**：`elec-b28`（#256 柜前 ≥1.8/有柱 1.6 m）、`elec-b29`（#257 柜后需检修 ≥2.0 m）、
-//!   `elec-b30`（#258 柜后不需检修 ≥1.0/有柱 0.8 m）；
-//! - **多排同向布置（3 条）**：`elec-b31`（#259 屏间 ≥2.3/有柱 2.1 m）、`elec-b32`（#260 前排屏前 ≥1.8/有柱 1.6 m）、
-//!   `elec-b33`（#261 后排屏后 ≥1.0/有柱 0.8 m）；
-//! - **通用机柜通道（2 条）**：`elec-b34`（#262 侧方操作通道 ≥1.0/有柱 0.8 m）、
-//!   `elec-028`（#271 中（低）压配电柜屏后检修维护空间 ≥1.0 m）；
-//! - **蓄电池通道（2 条）**：`elec-022`（#265 单侧布置长边通道 ≥0.8 m、其余边距墙 ≥0.1 m）、
-//!   `elec-023`（#266 双侧布置两排长边净空 ≥1.0 m）；
-//! - **配电室出口数与门距（2 条）**：`elec-031`（#272 房长 >7 m 出口 ≥2 且门距 >6 m）、
-//!   `elec-032`（#273 房长 >60 m 出口 ≥3 且门距 >6 m）。
-//!
 //! 入口：`GET /api/v1/rule-check/rooms/rules` 与 `GET /api/v1/rule-check/rooms/run`。
 
 use std::collections::HashSet;
@@ -40,7 +24,6 @@ const WORLD_EXTENT: f32 = 1.0e9;
 const MEASURE_EPS_MM: f64 = 1.0e-3;
 
 const CABINET_NOUNS: &[&str] = &["EQUI", "EQUIP"];
-const CABINET_SUFFIXES: &[&str] = &["RD", "DL", "TB"];
 const CABINET_DIR_ATTR_KEYS: &[&str] = &["FRONT_DIR", "DIR", "ORI"];
 const REAR_MAINT_ATTR_KEYS: &[&str] = &[
     "MAINT_REAR",
@@ -62,9 +45,7 @@ pub const DEFAULT_TRANSFORMER_NAME_SUFFIXES: &[&str] = &["TR"];
 /// 可选外部规则配置文件环境变量（缺省查 `DbOption.toml` 同目录的 `rule_check.toml`）。
 pub const RULE_CHECK_CONFIG_ENV: &str = "RULE_CHECK_CONFIG";
 
-// ---------------------------------------------------------------------------
 // 外置配置
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomRuleConfig {
@@ -103,12 +84,8 @@ pub struct RoomRuleConfig {
     pub door_search_margin_mm: f32,
 }
 
-fn default_cabinet_row_gap_max_mm() -> f64 {
-    200.0
-}
-fn default_cabinet_row_depth_tol_mm() -> f64 {
-    400.0
-}
+fn default_cabinet_row_gap_max_mm() -> f64 { 200.0 }
+fn default_cabinet_row_depth_tol_mm() -> f64 { 400.0 }
 fn default_electrical_room_keywords() -> Vec<String> {
     DEFAULT_ELECTRICAL_ROOM_KEYWORDS
         .iter()
@@ -133,18 +110,10 @@ fn default_transformer_name_suffixes() -> Vec<String> {
         .map(|s| (*s).to_string())
         .collect()
 }
-fn default_exit_min_spacing_mm() -> f64 {
-    6000.0
-}
-fn default_exit_2_room_len_mm() -> f64 {
-    7000.0
-}
-fn default_exit_3_room_len_mm() -> f64 {
-    60000.0
-}
-fn default_door_search_margin_mm() -> f32 {
-    500.0
-}
+fn default_exit_min_spacing_mm() -> f64 { 6000.0 }
+fn default_exit_2_room_len_mm() -> f64 { 7000.0 }
+fn default_exit_3_room_len_mm() -> f64 { 60000.0 }
+fn default_door_search_margin_mm() -> f32 { 500.0 }
 
 impl Default for RoomRuleConfig {
     fn default() -> Self {
@@ -171,21 +140,13 @@ struct RuleCheckConfigFile {
 }
 
 /// 从给定 TOML 路径读取 `RoomRuleConfig`：
-/// - `require_exists = false` 且文件不存在 → 静默返回缺省值；
-/// - 文件存在但解析失败（或显式指定路径却不存在）→ 返回缺省值与一条告警，不中断请求。
 pub fn load_room_rule_config_from_path(
     path: &std::path::Path,
     require_exists: bool,
 ) -> (RoomRuleConfig, Option<String>) {
     if !path.is_file() {
         if require_exists {
-            return (
-                RoomRuleConfig::default(),
-                Some(format!(
-                    "规则配置文件 {} 不存在，已退回缺省房间识别配置",
-                    path.display()
-                )),
-            );
+            return (RoomRuleConfig::default(), Some(format!("规则配置文件 {} 不存在，已退回缺省房间识别配置", path.display())));
         }
         return (RoomRuleConfig::default(), None);
     }
@@ -197,10 +158,7 @@ pub fn load_room_rule_config_from_path(
         Ok(file) => (file.rooms.unwrap_or_default(), None),
         Err(err) => (
             RoomRuleConfig::default(),
-            Some(format!(
-                "规则配置文件 {} 解析失败，已退回缺省房间识别配置: {err}",
-                path.display()
-            )),
+            Some(format!("规则配置文件 {} 解析失败，已退回缺省房间识别配置: {err}", path.display())),
         ),
     }
 }
@@ -210,9 +168,7 @@ fn load_effective_room_rule_config() -> (RoomRuleConfig, Option<String>) {
     load_room_rule_config_from_path(&path, explicit)
 }
 
-// ---------------------------------------------------------------------------
 // 表驱动规则目录（18 条）
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomRuleKind {
@@ -249,175 +205,32 @@ pub struct RoomRuleSpec {
     pub kind: RoomRuleKind,
 }
 
+impl RoomRuleSpec {
+    pub const fn new(id: &'static str, issue: u32, discipline: &'static str, title: &'static str, requirement: &'static str, kind: RoomRuleKind) -> Self { Self { id, issue, discipline, title, requirement, kind } }
+}
+
 pub static ROOM_RULES: &[RoomRuleSpec] = &[
-    RoomRuleSpec {
-        id: "elec-b22",
-        issue: 250,
-        discipline: "电气",
-        title: "同房间机柜面对面布置：柜前操作通道",
-        requirement: "≥2300 mm（有柱 ≥2100 mm）",
-        kind: RoomRuleKind::FaceToFaceFrontAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b23",
-        issue: 251,
-        discipline: "电气",
-        title: "面对面布置：柜后需检修时柜后操作通道",
-        requirement: "≥1200 mm",
-        kind: RoomRuleKind::FaceToFaceRearMaintAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b24",
-        issue: 252,
-        discipline: "电气",
-        title: "面对面布置：柜后不需检修时柜后通道",
-        requirement: "≥1000 mm（有柱 ≥800 mm）",
-        kind: RoomRuleKind::FaceToFaceRearNoMaintAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b25",
-        issue: 253,
-        discipline: "电气",
-        title: "单排布置：柜前操作通道",
-        requirement: "≥1800 mm（有柱 ≥1600 mm）",
-        kind: RoomRuleKind::SingleRowFrontAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b26",
-        issue: 254,
-        discipline: "电气",
-        title: "单排布置：柜后需检修通道",
-        requirement: "≥1200 mm",
-        kind: RoomRuleKind::SingleRowRearMaintAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b27",
-        issue: 255,
-        discipline: "电气",
-        title: "单排布置：柜后不需检修通道",
-        requirement: "≥1000 mm（有柱 ≥800 mm）",
-        kind: RoomRuleKind::SingleRowRearNoMaintAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b28",
-        issue: 256,
-        discipline: "电气",
-        title: "双排背对背布置：柜前操作通道",
-        requirement: "≥1800 mm（有柱 ≥1600 mm）",
-        kind: RoomRuleKind::BackToBackFrontAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b29",
-        issue: 257,
-        discipline: "电气",
-        title: "双排背对背布置：柜后需检修通道",
-        requirement: "≥2000 mm",
-        kind: RoomRuleKind::BackToBackRearMaintAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b30",
-        issue: 258,
-        discipline: "电气",
-        title: "双排背对背布置：柜后不需检修通道",
-        requirement: "≥1000 mm（有柱 ≥800 mm）",
-        kind: RoomRuleKind::BackToBackRearNoMaintAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b31",
-        issue: 259,
-        discipline: "电气",
-        title: "多排同向布置：屏间操作通道",
-        requirement: "≥2300 mm（有柱 ≥2100 mm）",
-        kind: RoomRuleKind::MultiRowBetweenAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b32",
-        issue: 260,
-        discipline: "电气",
-        title: "多排同向布置：前排屏前操作通道",
-        requirement: "≥1800 mm（有柱 ≥1600 mm）",
-        kind: RoomRuleKind::MultiRowFrontAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b33",
-        issue: 261,
-        discipline: "电气",
-        title: "多排同向布置：后排屏后通道",
-        requirement: "≥1000 mm（有柱 ≥800 mm）",
-        kind: RoomRuleKind::MultiRowRearAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-b34",
-        issue: 262,
-        discipline: "电气",
-        title: "机柜侧方操作通道（距墙）",
-        requirement: "≥1000 mm（有柱 ≥800 mm）",
-        kind: RoomRuleKind::CabinetSideAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-028",
-        issue: 271,
-        discipline: "电气",
-        title: "中（低）压配电柜屏后检修、维护空间",
-        requirement: "≥1000 mm（全部屏后校验）",
-        kind: RoomRuleKind::SwitchgearRearMaintSpace,
-    },
-    RoomRuleSpec {
-        id: "elec-022",
-        issue: 265,
-        discipline: "电气",
-        title: "防酸式铅酸蓄电池单侧布置时通道宽度",
-        requirement: "长边侧通道 ≥800 mm，其余边距墙 ≥100 mm",
-        kind: RoomRuleKind::BatterySingleSideAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-023",
-        issue: 266,
-        discipline: "电气",
-        title: "两侧均装设蓄电池时通道宽度",
-        requirement: "两排蓄电池长边净空间 ≥1000 mm",
-        kind: RoomRuleKind::BatteryDoubleSideAisle,
-    },
-    RoomRuleSpec {
-        id: "elec-031",
-        issue: 272,
-        discipline: "电气",
-        title: "配电室长度 >7 m 时出口数量与门距",
-        requirement: "≥2 个出口且门洞间距 >6000 mm",
-        kind: RoomRuleKind::ElectricalRoomExitsOver7m,
-    },
-    RoomRuleSpec {
-        id: "elec-032",
-        issue: 273,
-        discipline: "电气",
-        title: "配电室长度 >60 m 时出口数量与门距",
-        requirement: "≥3 个出口且门洞各自间距 >6000 mm",
-        kind: RoomRuleKind::ElectricalRoomExitsOver60m,
-    },
-    RoomRuleSpec {
-        id: "elec-027",
-        issue: 270,
-        discipline: "电气",
-        title: "不同序列的中/低压电气设备不应布置在同一房间",
-        requirement: "同房间内电气设备不得存在互斥安全序列",
-        kind: RoomRuleKind::RoomEquipmentSequenceSeparation,
-    },
-    RoomRuleSpec {
-        id: "elec-033",
-        issue: 274,
-        discipline: "电气",
-        title: "配电室内不应有与其无关的管道和线路通过",
-        requirement: "零通过（非电非通风全报；HAVC 无 TR*/VES-HAVC 无 VAF 判无关）",
-        kind: RoomRuleKind::SwitchgearRoomNoIrrelevantPipes,
-    },
-    RoomRuleSpec {
-        id: "elec-034",
-        issue: 275,
-        discipline: "电气",
-        title: "蓄电池室内不应有与蓄电池无关的设备和管道",
-        requirement: "零通过（蓄电池室内无关设备与管道判定同 #33）",
-        kind: RoomRuleKind::BatteryRoomNoIrrelevantItems,
-    },
+    RoomRuleSpec::new("elec-b22", 250, "电气", "同房间机柜面对面布置：柜前操作通道", "≥2300 mm（有柱 ≥2100 mm）", RoomRuleKind::FaceToFaceFrontAisle),
+    RoomRuleSpec::new("elec-b23", 251, "电气", "面对面布置：柜后需检修时柜后操作通道", "≥1200 mm", RoomRuleKind::FaceToFaceRearMaintAisle),
+    RoomRuleSpec::new("elec-b24", 252, "电气", "面对面布置：柜后不需检修时柜后通道", "≥1000 mm（有柱 ≥800 mm）", RoomRuleKind::FaceToFaceRearNoMaintAisle),
+    RoomRuleSpec::new("elec-b25", 253, "电气", "单排布置：柜前操作通道", "≥1800 mm（有柱 ≥1600 mm）", RoomRuleKind::SingleRowFrontAisle),
+    RoomRuleSpec::new("elec-b26", 254, "电气", "单排布置：柜后需检修通道", "≥1200 mm", RoomRuleKind::SingleRowRearMaintAisle),
+    RoomRuleSpec::new("elec-b27", 255, "电气", "单排布置：柜后不需检修通道", "≥1000 mm（有柱 ≥800 mm）", RoomRuleKind::SingleRowRearNoMaintAisle),
+    RoomRuleSpec::new("elec-b28", 256, "电气", "双排背对背布置：柜前操作通道", "≥1800 mm（有柱 ≥1600 mm）", RoomRuleKind::BackToBackFrontAisle),
+    RoomRuleSpec::new("elec-b29", 257, "电气", "双排背对背布置：柜后需检修通道", "≥2000 mm", RoomRuleKind::BackToBackRearMaintAisle),
+    RoomRuleSpec::new("elec-b30", 258, "电气", "双排背对背布置：柜后不需检修通道", "≥1000 mm（有柱 ≥800 mm）", RoomRuleKind::BackToBackRearNoMaintAisle),
+    RoomRuleSpec::new("elec-b31", 259, "电气", "多排同向布置：屏间操作通道", "≥2300 mm（有柱 ≥2100 mm）", RoomRuleKind::MultiRowBetweenAisle),
+    RoomRuleSpec::new("elec-b32", 260, "电气", "多排同向布置：前排屏前操作通道", "≥1800 mm（有柱 ≥1600 mm）", RoomRuleKind::MultiRowFrontAisle),
+    RoomRuleSpec::new("elec-b33", 261, "电气", "多排同向布置：后排屏后通道", "≥1000 mm（有柱 ≥800 mm）", RoomRuleKind::MultiRowRearAisle),
+    RoomRuleSpec::new("elec-b34", 262, "电气", "机柜侧方操作通道（距墙）", "≥1000 mm（有柱 ≥800 mm）", RoomRuleKind::CabinetSideAisle),
+    RoomRuleSpec::new("elec-028", 271, "电气", "中（低）压配电柜屏后检修、维护空间", "≥1000 mm（全部屏后校验）", RoomRuleKind::SwitchgearRearMaintSpace),
+    RoomRuleSpec::new("elec-022", 265, "电气", "防酸式铅酸蓄电池单侧布置时通道宽度", "长边侧通道 ≥800 mm，其余边距墙 ≥100 mm", RoomRuleKind::BatterySingleSideAisle),
+    RoomRuleSpec::new("elec-023", 266, "电气", "两侧均装设蓄电池时通道宽度", "两排蓄电池长边净空间 ≥1000 mm", RoomRuleKind::BatteryDoubleSideAisle),
+    RoomRuleSpec::new("elec-031", 272, "电气", "配电室长度 >7 m 时出口数量与门距", "≥2 个出口且门洞间距 >6000 mm", RoomRuleKind::ElectricalRoomExitsOver7m),
+    RoomRuleSpec::new("elec-032", 273, "电气", "配电室长度 >60 m 时出口数量与门距", "≥3 个出口且门洞各自间距 >6000 mm", RoomRuleKind::ElectricalRoomExitsOver60m),
+    RoomRuleSpec::new("elec-027", 270, "电气", "不同序列的中/低压电气设备不应布置在同一房间", "同房间内电气设备不得存在互斥安全序列", RoomRuleKind::RoomEquipmentSequenceSeparation),
+    RoomRuleSpec::new("elec-033", 274, "电气", "配电室内不应有与其无关的管道和线路通过", "零通过（非电非通风全报；HAVC 无 TR*/VES-HAVC 无 VAF 判无关）", RoomRuleKind::SwitchgearRoomNoIrrelevantPipes),
+    RoomRuleSpec::new("elec-034", 275, "电气", "蓄电池室内不应有与蓄电池无关的设备和管道", "零通过（蓄电池室内无关设备与管道判定同 #33）", RoomRuleKind::BatteryRoomNoIrrelevantItems),
 ];
 
 #[derive(Debug, Serialize)]
@@ -459,9 +272,7 @@ pub fn select_room_rules(ids: Option<&[String]>) -> (Vec<&'static RoomRuleSpec>,
     (rules, unknown)
 }
 
-// ---------------------------------------------------------------------------
 // 响应 JSON
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomViolationJson {
@@ -522,9 +333,7 @@ pub struct RoomRuleCheckResponse {
     pub warnings: Vec<String>,
 }
 
-// ---------------------------------------------------------------------------
 // 机柜/蓄电池排布聚类与通道度量
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct CabinetInfo {
@@ -557,11 +366,7 @@ struct CorridorClearance {
     target_refno: Option<RefU64>,
 }
 
-fn is_cabinet_item(
-    item: &RoomItem,
-    attrs: &dyn ElementAttributes,
-    config: &RoomRuleConfig,
-) -> bool {
+fn is_cabinet_item(item: &RoomItem, attrs: &dyn ElementAttributes, config: &RoomRuleConfig) -> bool {
     if !CABINET_NOUNS.contains(&item.noun.as_str()) {
         return false;
     }
@@ -577,7 +382,6 @@ fn is_cabinet_item(
 }
 
 /// 柜子、蓄电池等设备在空间树上没有自己的条目，几何挂在名下基本体上：按最近的 EQUI 祖先合并成设备
-/// 条目补进来，[`is_cabinet_item`] / [`is_battery_item`] 才认得出（与表驱动规则的设备盒同口径）。
 pub(super) fn append_equipment_items(entries: &mut Vec<RoomItem>, attrs: &dyn ElementAttributes) {
     let unions = equipment_unions_from(
         entries.iter().map(|e| (e.refno, e.noun.as_str(), e.aabb)),
@@ -601,11 +405,7 @@ pub(super) fn append_equipment_items(entries: &mut Vec<RoomItem>, attrs: &dyn El
     entries.extend(merged);
 }
 
-fn is_battery_item(
-    item: &RoomItem,
-    attrs: &dyn ElementAttributes,
-    config: &RoomRuleConfig,
-) -> bool {
+fn is_battery_item(item: &RoomItem, attrs: &dyn ElementAttributes, config: &RoomRuleConfig) -> bool {
     if !CABINET_NOUNS.contains(&item.noun.as_str()) {
         return false;
     }
@@ -620,11 +420,7 @@ fn is_battery_item(
     })
 }
 
-fn is_transformer_item(
-    item: &RoomItem,
-    attrs: &dyn ElementAttributes,
-    config: &RoomRuleConfig,
-) -> bool {
+fn is_transformer_item(item: &RoomItem, attrs: &dyn ElementAttributes, config: &RoomRuleConfig) -> bool {
     if !CABINET_NOUNS.contains(&item.noun.as_str()) {
         return false;
     }
@@ -653,10 +449,7 @@ fn extract_equipment_suffix(name: &str) -> Option<String> {
         .chars()
         .rev()
         .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+        .collect::<Vec<_>>().into_iter().rev().collect();
     (!alpha.is_empty()).then(|| alpha.to_ascii_uppercase())
 }
 
@@ -737,9 +530,7 @@ fn xy_gap(a: &Aabb, b: &Aabb) -> f64 {
     dx.hypot(dy)
 }
 
-fn dot2(a: [f32; 2], b: [f32; 2]) -> f32 {
-    a[0] * b[0] + a[1] * b[1]
-}
+fn dot2(a: [f32; 2], b: [f32; 2]) -> f32 { a[0] * b[0] + a[1] * b[1] }
 
 fn center_xy(aabb: &Aabb) -> [f32; 2] {
     let c = aabb.center();
@@ -747,10 +538,7 @@ fn center_xy(aabb: &Aabb) -> [f32; 2] {
 }
 
 fn expand_aabb(aabb: &Aabb, margin: f32) -> Aabb {
-    Aabb::new(
-        aabb.mins - Vector::repeat(margin),
-        aabb.maxs + Vector::repeat(margin),
-    )
+    Aabb::new(aabb.mins - Vector::repeat(margin), aabb.maxs + Vector::repeat(margin))
 }
 
 /// 将房间内机柜/蓄电池按朝向一致 + 进深对齐 + 间距 `≤ cabinet_row_gap_max_mm` 聚合成排。
@@ -853,9 +641,6 @@ fn classify_row_group(group: &[CabinetRow]) -> Option<RoomCabinetLayout> {
                 Some(RoomCabinetLayout::MultiRowSameDir)
             } else {
                 // group 已按沿 axis 升序排列：group[0] 的 front 即 +axis，故 group[0] 面向 group[1] → 面对面；
-                // 若 group[0] 朝 -axis、group[1] 朝 +axis → 背对背。
-                // 注意 axis = group[0].front_xy，所以按 +axis 排序后：
-                // center(group[1]) - center(group[0]) 与 group[0].front_xy 同向 → group[0] 面向 group[1]！
                 let c0 = center_xy(&group[0].aabb);
                 let c1 = center_xy(&group[1].aabb);
                 let toward_1 = (c1[0] - c0[0]) * axis[0] + (c1[1] - c0[1]) * axis[1];
@@ -982,9 +767,7 @@ fn corridor_clearance_between_rows(
     }
 }
 
-fn refnos_to_strings(refnos: &[RefU64]) -> Vec<String> {
-    refnos.iter().map(|r| r.to_pdms_str()).collect()
-}
+fn refnos_to_strings(refnos: &[RefU64]) -> Vec<String> { refnos.iter().map(|r| r.to_pdms_str()).collect() }
 
 fn push_violation_if_below(
     out: &mut Vec<RoomViolationJson>,
@@ -1044,11 +827,7 @@ fn push_violation_if_below(
     });
 }
 
-fn is_electrical_room(
-    block: &RoomBlock,
-    attrs: &dyn ElementAttributes,
-    config: &RoomRuleConfig,
-) -> bool {
+fn is_electrical_room(block: &RoomBlock, attrs: &dyn ElementAttributes, config: &RoomRuleConfig) -> bool {
     let room_name = attrs.name_of(block.room.refno()).unwrap_or_default();
     let num_trimmed = block.room_num.trim().trim_start_matches('/');
     let name_trimmed = room_name.trim().trim_start_matches('/');
@@ -1106,10 +885,7 @@ fn has_well_spaced_exits(doors: &[&RoomItem], required: usize, min_spacing_mm: f
                     }
                 }
             }
-            (
-                best_min_edge > min_spacing_mm + MEASURE_EPS_MM,
-                best_min_edge,
-            )
+            (best_min_edge > min_spacing_mm + MEASURE_EPS_MM, best_min_edge)
         }
         _ => (true, min_spacing_mm),
     }
@@ -1144,10 +920,8 @@ pub fn evaluate_rooms(
     }
 
     let mut scenes: Vec<RoomScene<'_>> = Vec::new();
-    let mut equi_room_counts: std::collections::HashMap<RefU64, usize> =
-        std::collections::HashMap::new();
-    let mut equi_items: std::collections::HashMap<RefU64, &RoomItem> =
-        std::collections::HashMap::new();
+    let mut equi_room_counts: std::collections::HashMap<RefU64, usize> = std::collections::HashMap::new();
+    let mut equi_items: std::collections::HashMap<RefU64, &RoomItem> = std::collections::HashMap::new();
     for block in &semantics.blocks {
         let Some(room_aabb) = block.aabb else {
             continue;
@@ -1160,7 +934,6 @@ pub fn evaluate_rooms(
         let mut seen_doors: HashSet<RefU64> = HashSet::new();
         let mut cabinets = Vec::new();
         let mut batteries = Vec::new();
-
         for item in entries {
             if item.aabb.intersects(&door_probe)
                 && is_door_item(item, attrs)
@@ -1196,22 +969,15 @@ pub fn evaluate_rooms(
                 } else {
                     [1.0, 0.0]
                 };
-                batteries.push(CabinetInfo {
-                    refno: item.refno,
-                    aabb: item.aabb,
-                    front_xy,
-                    needs_rear_maint: None,
-                });
+                batteries.push(CabinetInfo { refno: item.refno, aabb: item.aabb, front_xy, needs_rear_maint: None, });
             }
         }
-
         let all_cabinet_rows = cluster_into_rows(&cabinets, config);
         let cabinet_groups = group_parallel_rows(&all_cabinet_rows)
             .into_iter()
             .filter_map(|g| classify_row_group(&g).map(|layout| (layout, g)))
             .collect();
         let battery_rows = cluster_into_rows(&batteries, config);
-
         scenes.push(RoomScene {
             block,
             room_aabb,
@@ -1225,8 +991,7 @@ pub fn evaluate_rooms(
         });
     }
 
-    let mut suffix_counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
+    let mut suffix_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut cabinets_matched = 0usize;
     let mut batteries_matched = 0usize;
     let mut transformers_matched = 0usize;
@@ -1307,7 +1072,6 @@ pub fn evaluate_rooms(
     for rule in rules {
         let mut rooms_checked = 0usize;
         let mut violations = Vec::new();
-
         for scene in &scenes {
             let room_num = scene.block.room_num.as_str();
             match rule.kind {
@@ -1695,7 +1459,6 @@ pub fn evaluate_rooms(
                     let neg_long = [-row.front_xy[0], -row.front_xy[1]];
                     let end_a = [-row.front_xy[1], row.front_xy[0]];
                     let end_b = [row.front_xy[1], -row.front_xy[0]];
-
                     let c_pos = corridor_clearance_to_boundary(
                         &row.aabb,
                         pos_long,
@@ -1815,8 +1578,7 @@ pub fn evaluate_rooms(
                         continue;
                     }
                     let room_ref = scene.block.room.refno().to_pdms_str();
-                    let door_refs: Vec<String> =
-                        scene.doors.iter().map(|d| d.refno.to_pdms_str()).collect();
+                    let door_refs: Vec<String> = scene.doors.iter().map(|d| d.refno.to_pdms_str()).collect();
                     let mut highlight = vec![room_ref.clone()];
                     highlight.extend(door_refs.iter().cloned());
                     if scene.doors.len() < req_exits {
@@ -1905,10 +1667,7 @@ pub fn evaluate_rooms(
                                 threshold_mm: 0.0,
                                 margin_mm: -1.0,
                                 has_column: false,
-                                highlight_refnos: vec![
-                                    a.refno.to_pdms_str(),
-                                    b.refno.to_pdms_str(),
-                                ],
+                                highlight_refnos: vec![a.refno.to_pdms_str(), b.refno.to_pdms_str(),],
                                 detail: format!(
                                     "房间 {} 混放互斥安全序列电气设备：{}（{}）与 {}（{}）",
                                     room_num,
@@ -1943,8 +1702,7 @@ pub fn evaluate_rooms(
                         "STRT", "TAPE", "TRNS", "BRCO", "OFST", "THRE", "DAMP", "GRIL", "MESH",
                     ];
                     // 汇总房内各 BRAN 的组合文本（判断 HAVC 管下是否含 TR/TRS/TRSAG/TRAG、VES-HAVC 管下是否含 VAF）
-                    let mut bran_text: std::collections::HashMap<RefU64, String> =
-                        std::collections::HashMap::new();
+                    let mut bran_text: std::collections::HashMap<RefU64, String> = std::collections::HashMap::new();
                     for item in &scene.room_items {
                         if let Some(bran) = attrs.branch_root_of(item.refno) {
                             let entry = bran_text.entry(bran).or_default();
@@ -1964,7 +1722,6 @@ pub fn evaluate_rooms(
                             txt.push_str(&bn.to_ascii_uppercase());
                         }
                     }
-
                     for item in &scene.room_items {
                         let is_pipe_or_duct = PIPE_OR_DUCT_NOUNS.contains(&item.noun.as_str());
                         let is_foreign_equi = is_battery_room
@@ -2004,10 +1761,8 @@ pub fn evaluate_rooms(
                         if is_elec {
                             continue;
                         }
-                        let is_ves_hvac =
-                            site_upper.contains("VES-HAVC") || site_upper.contains("VES-HVAC");
-                        let is_hvac =
-                            spec == 4 || site_upper.contains("HVAC") || site_upper.contains("HAVC");
+                        let is_ves_hvac = site_upper.contains("VES-HAVC") || site_upper.contains("VES-HVAC");
+                        let is_hvac = spec == 4 || site_upper.contains("HVAC") || site_upper.contains("HAVC");
                         let combined = bran
                             .and_then(|b| bran_text.get(&b))
                             .cloned()
@@ -2024,9 +1779,7 @@ pub fn evaluate_rooms(
                             let has_tr = ["TRSAG", "TRAG", "TRS", "TR"]
                                 .iter()
                                 .any(|kw| combined.contains(kw));
-                            (!has_tr).then_some(
-                                "通风管道（HAVC）所属 BRAN 缺少 TR/TRS/TRSAG/TRAG，判为无关",
-                            )
+                            (!has_tr).then_some("通风管道（HAVC）所属 BRAN 缺少 TR/TRS/TRSAG/TRAG，判为无关")
                         } else {
                             Some("非电气非通风工艺管道通过")
                         };
@@ -2052,7 +1805,6 @@ pub fn evaluate_rooms(
                 }
             }
         }
-
         violations.sort_by(|a, b| a.margin_mm.total_cmp(&b.margin_mm));
         let violation_total = violations.len();
         let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
@@ -2109,19 +1861,12 @@ pub async fn run(
         };
         (entries, state_label, ready)
     };
-    let attrs: Arc<dyn ElementAttributes> =
-        Arc::new(super::MemoizedElementAttributes::new(attrs));
+    let attrs: Arc<dyn ElementAttributes> = Arc::new(super::MemoizedElementAttributes::new(attrs));
     let (config, config_warning) = load_effective_room_rule_config();
     let mut response = tokio::task::spawn_blocking(move || {
         let mut entries = entries;
         append_equipment_items(&mut entries, attrs.as_ref());
-        evaluate_rooms(
-            &semantics,
-            &entries,
-            ids.as_deref(),
-            attrs.as_ref(),
-            &config,
-        )
+        evaluate_rooms(&semantics, &entries, ids.as_deref(), attrs.as_ref(), &config)
     })
     .await
     .map_err(|join| anyhow::anyhow!("房间规则评测任务异常结束: {join}"))?;
@@ -2130,89 +1875,20 @@ pub async fn run(
     }
     response.tree_state = tree_state.clone();
     if !ready {
-        response
-            .warnings
-            .push(format!("空间树未就绪（{tree_state}），房间规则结果为空"));
+        response.warnings.push(format!("空间树未就绪（{tree_state}），房间规则结果为空"));
     }
     response.elapsed_ms = t0.elapsed().as_millis();
     Ok(response)
 }
 
-// ---------------------------------------------------------------------------
 // 单元测试
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{RoomPanelMap, RoomPanels};
-    use aios_core::RefnoEnum;
-    use std::collections::HashMap;
+    use crate::test_support::{StubAttrs, item, single_room};
 
-    struct StubAttrs {
-        names: HashMap<RefU64, String>,
-        attrs: HashMap<(RefU64, &'static str), String>,
-        specs: HashMap<RefU64, i64>,
-        brans: HashMap<RefU64, RefU64>,
-        ancestors: HashMap<(RefU64, &'static str), (RefU64, String)>,
-    }
-
-    impl ElementAttributes for StubAttrs {
-        fn dbnum_of(&self, _refno: RefU64) -> Option<u32> {
-            Some(1)
-        }
-        fn name_of(&self, refno: RefU64) -> Option<String> {
-            self.names.get(&refno).cloned()
-        }
-        fn spec_value_of(&self, refno: RefU64) -> i64 {
-            self.specs.get(&refno).copied().unwrap_or(0)
-        }
-        fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
-            self.brans.get(&refno).copied()
-        }
-        fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
-            self.attrs
-                .iter()
-                .find_map(|((r, k), v)| (*r == refno && *k == key).then(|| v.clone()))
-        }
-        fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
-            self.ancestors.iter().find_map(|((r, n), v)| {
-                (*r == refno && n.eq_ignore_ascii_case(noun)).then(|| v.clone())
-            })
-        }
-    }
-
-    fn stub() -> StubAttrs {
-        StubAttrs {
-            names: HashMap::new(),
-            attrs: HashMap::new(),
-            specs: HashMap::new(),
-            brans: HashMap::new(),
-            ancestors: HashMap::new(),
-        }
-    }
-
-    fn item(refno: u64, noun: &str, min: [f32; 3], max: [f32; 3]) -> RoomItem {
-        RoomItem {
-            refno: RefU64(refno),
-            noun: noun.to_string(),
-            aabb: Aabb::new(min.into(), max.into()),
-        }
-    }
-
-    fn single_room(room_num: &str, room_id: u64, min: [f32; 3], max: [f32; 3]) -> RoomSemantics {
-        let mut map = RoomPanelMap::default();
-        let panel_ref = RefnoEnum::from(RefU64(room_id * 100 + 1));
-        map.rooms.push(RoomPanels {
-            room: RefnoEnum::from(RefU64(room_id)),
-            room_num: room_num.to_string(),
-            panels: vec![panel_ref],
-        });
-        map.all_panels.insert(panel_ref);
-        let mut boxes = HashMap::new();
-        boxes.insert(panel_ref.refno(), Aabb::new(min.into(), max.into()));
-        RoomSemantics::build(&map, &boxes)
-    }
+    fn stub() -> StubAttrs { StubAttrs::default() }
 
     #[test]
     fn elec_b25_b26_b27_b34_028_single_row_front_rear_side_with_and_without_column() {
@@ -2228,7 +1904,6 @@ mod tests {
         st.attrs.insert((RefU64(10), "FRONT_DIR"), "+Y".into());
         st.attrs.insert((RefU64(11), "FRONT_DIR"), "+Y".into());
         st.attrs.insert((RefU64(10), "MAINT_REAR"), "Y".into());
-
         let entries = vec![
             item(10, "EQUI", [850.0, 1100.0, 10.0], [1850.0, 1700.0, 2210.0]),
             item(11, "EQUI", [1900.0, 1100.0, 10.0], [3500.0, 1700.0, 2210.0]),
@@ -2237,41 +1912,25 @@ mod tests {
         let res = evaluate_rooms(
             &sem,
             &entries,
-            Some(&[
-                "elec-b25".into(),
-                "elec-b26".into(),
-                "elec-b27".into(),
-                "elec-b34".into(),
-                "elec-028".into(),
-            ]),
+            Some(&["elec-b25".into(), "elec-b26".into(), "elec-b27".into(), "elec-b34".into(), "elec-028".into(),]),
             &st,
             &RoomRuleConfig::default(),
         );
-        // b25: 有柱 1650 ≥ 1600 → 通过
         assert_eq!(res.results[0].violation_total, 0);
         // b26: 需检修 1100 < 1200 → 违规
         assert_eq!(res.results[1].violation_total, 1);
         assert!((res.results[1].violations[0].measured_mm - 1100.0).abs() < 1e-3);
-        // b27: 本排标为需检修，b27 跳过
         assert_eq!(res.results[2].violation_total, 0);
         // b34: 侧方 2500 ≥ 1000 → 通过
         assert_eq!(res.results[3].violation_total, 0);
         // 028: 屏后 1100 ≥ 1000 → 通过
         assert_eq!(res.results[4].violation_total, 0);
-
-        // 柱子移近至 y=3200（距柜前 1500 mm < 有柱限 1600）→ b25 违规且 has_column = true
         let entries_col_bad = vec![
             item(10, "EQUI", [850.0, 1100.0, 10.0], [1850.0, 1700.0, 2210.0]),
             item(11, "EQUI", [1900.0, 1100.0, 10.0], [3500.0, 1700.0, 2210.0]),
             item(20, "COLU", [1500.0, 3200.0, 0.0], [1800.0, 3500.0, 3500.0]),
         ];
-        let r25_bad = evaluate_rooms(
-            &sem,
-            &entries_col_bad,
-            Some(&["elec-b25".into()]),
-            &st,
-            &RoomRuleConfig::default(),
-        );
+        let r25_bad = evaluate_rooms(&sem, &entries_col_bad, Some(&["elec-b25".into()]), &st, &RoomRuleConfig::default());
         assert_eq!(r25_bad.results[0].violation_total, 1);
         assert!(r25_bad.results[0].violations[0].has_column);
         assert!((r25_bad.results[0].violations[0].threshold_mm - 1600.0).abs() < 1e-3);
@@ -2280,8 +1939,6 @@ mod tests {
     #[test]
     fn elec_b22_b23_b24_face_to_face_and_b28_b29_b30_back_to_back() {
         // 1) 面对面布置：排 1 (y=900..1500, front=+Y, 不需检修 → 柜后 900 < 1000 违规 b24)
-        //              排 2 (y=3700..4300, front=-Y, 需检修 → 柜后 5500-4300=1200 通过 b23)
-        //              两排柜前净距 = 3700 - 1500 = 2200 mm < 2300 → b22 违规
         let sem_f2f = single_room("R-F2F", 2, [0.0, 0.0, 0.0], [6000.0, 5500.0, 3500.0]);
         let mut st = stub();
         st.names.insert(RefU64(1), "/1A-RD".into());
@@ -2305,7 +1962,6 @@ mod tests {
         assert_eq!(res_f2f.results[1].violation_total, 0); // b23: 1200 ≥ 1200
         assert_eq!(res_f2f.results[2].violation_total, 1); // b24: 900 < 1000
 
-        // 2) 双排背对背布置：排 3 (y=1700..2300, front=-Y → 柜前 1700 < 1800 违规 b28)
         //                  排 4 (y=4100..4700, front=+Y → 柜前 7000-4700=2300 通过)
         //                  两排背对背间距 = 4100 - 2300 = 1800 mm，需检修要求 ≥2000 → b29 违规
         let sem_b2b = single_room("R-B2B", 3, [0.0, 0.0, 0.0], [6000.0, 7000.0, 3500.0]);
@@ -2367,13 +2023,7 @@ mod tests {
         // 单侧蓄电池：长边通道 700 (<800 违规)、背边距墙 50 (<100 违规)、两端 ≥200 通过
         let sem1 = single_room("R-BT1", 5, [0.0, 0.0, 0.0], [3000.0, 1150.0, 3000.0]);
         let e1 = vec![item(1, "EQUI", [200.0, 50.0, 0.0], [2800.0, 450.0, 1200.0])];
-        let r22 = evaluate_rooms(
-            &sem1,
-            &e1,
-            Some(&["elec-022".into(), "elec-023".into()]),
-            &st,
-            &RoomRuleConfig::default(),
-        );
+        let r22 = evaluate_rooms(&sem1, &e1, Some(&["elec-022".into(), "elec-023".into()]), &st, &RoomRuleConfig::default());
         assert_eq!(r22.results[0].violation_total, 2); // 长边 700 < 800 与背边 50 < 100
         assert_eq!(r22.results[1].violation_total, 0); // 单排不触发 elec-023
 
@@ -2383,13 +2033,7 @@ mod tests {
             item(1, "EQUI", [200.0, 150.0, 0.0], [2800.0, 550.0, 1200.0]),
             item(2, "EQUI", [200.0, 1400.0, 0.0], [2800.0, 1800.0, 1200.0]),
         ];
-        let r23 = evaluate_rooms(
-            &sem2,
-            &e2,
-            Some(&["elec-022".into(), "elec-023".into()]),
-            &st,
-            &RoomRuleConfig::default(),
-        );
+        let r23 = evaluate_rooms(&sem2, &e2, Some(&["elec-022".into(), "elec-023".into()]), &st, &RoomRuleConfig::default());
         assert_eq!(r23.results[0].violation_total, 0); // 双排不触发 elec-022
         assert_eq!(r23.results[1].violation_total, 1); // 850 < 1000
         assert!((r23.results[1].violations[0].measured_mm - 850.0).abs() < 1e-3);
@@ -2399,12 +2043,7 @@ mod tests {
     fn elec_031_and_elec_032_electrical_room_exits_and_6m_spacing() {
         let mut st = stub();
         // 1) 12 m 电气设备间（>7 m 须 ≥2 门且门距 >6 m）：两门相距 4000 mm ≤ 6000 → elec-031 违规
-        let sem12 = single_room(
-            "电气设备间-101",
-            7,
-            [0.0, 0.0, 0.0],
-            [12000.0, 5000.0, 3500.0],
-        );
+        let sem12 = single_room("电气设备间-101", 7, [0.0, 0.0, 0.0], [12000.0, 5000.0, 3500.0]);
         let close_doors = vec![
             item(100, "DOOR", [1000.0, -50.0, 0.0], [2000.0, 50.0, 2200.0]),
             item(101, "DOOR", [5000.0, -50.0, 0.0], [6000.0, 50.0, 2200.0]), // 中心距 4000 mm
@@ -2425,19 +2064,10 @@ mod tests {
             item(101, "DOOR", [9000.0, -50.0, 0.0], [10000.0, 50.0, 2200.0]),
         ];
         assert_eq!(
-            evaluate_rooms(
-                &sem12,
-                &far_doors,
-                Some(&["elec-031".into()]),
-                &st,
-                &RoomRuleConfig::default(),
-            )
-            .results[0]
-                .violation_total,
+            evaluate_rooms(&sem12, &far_doors, Some(&["elec-031".into()]), &st, &RoomRuleConfig::default())
+            .results[0].violation_total,
             0
         );
-
-        // 2) 65 m 配电室（>60 m 须 ≥3 门且各自间距 >6 m）：仅 2 门 → elec-032 违规；加第 3 门且三门两两 >6 m → 通过
         let sem65 = single_room("配电室-201", 8, [0.0, 0.0, 0.0], [65000.0, 8000.0, 4000.0]);
         st.names.insert(RefU64(102), "/FITT-DOOR-03".into());
         let two_doors = vec![
@@ -2445,15 +2075,8 @@ mod tests {
             item(101, "DOOR", [30000.0, -50.0, 0.0], [31000.0, 50.0, 2200.0]),
         ];
         assert_eq!(
-            evaluate_rooms(
-                &sem65,
-                &two_doors,
-                Some(&["elec-032".into()]),
-                &st,
-                &RoomRuleConfig::default(),
-            )
-            .results[0]
-                .violation_total,
+            evaluate_rooms(&sem65, &two_doors, Some(&["elec-032".into()]), &st, &RoomRuleConfig::default())
+            .results[0].violation_total,
             1
         );
         let three_doors = vec![
@@ -2462,15 +2085,8 @@ mod tests {
             item(102, "FITT", [60000.0, -50.0, 0.0], [61000.0, 50.0, 2200.0]),
         ];
         assert_eq!(
-            evaluate_rooms(
-                &sem65,
-                &three_doors,
-                Some(&["elec-032".into()]),
-                &st,
-                &RoomRuleConfig::default(),
-            )
-            .results[0]
-                .violation_total,
+            evaluate_rooms(&sem65, &three_doors, Some(&["elec-032".into()]), &st, &RoomRuleConfig::default())
+            .results[0].violation_total,
             0
         );
     }
@@ -2493,59 +2109,30 @@ mod tests {
     #[test]
     fn elec_027_033_034_room_sequence_separation_and_irrelevant_pipes_and_equipment() {
         let mut st = stub();
-        // 配电室 R-SWG：A 列机柜 1(/1CO-RD) + B 列机柜 2(/1GR-DL) → elec-027 违规；
-        //   工艺管 10(spec=1) → 033 违规；
-        //   HAVC 管 11(BRAN 含 TRS) → 放行；HAVC 管 12(BRAN 无 TR*) → 033 违规；
-        //   VES-HAVC 管 13(BRAN 无 VAF) → 033 违规；VES-HAVC 管 14(BRAN 含 VAF) → 放行
         let sem_swg = single_room("R-SWG", 10, [0.0, 0.0, 0.0], [6000.0, 5000.0, 3500.0]);
         st.names.insert(RefU64(1), "/1LHA-CO-RD".into());
         st.names.insert(RefU64(2), "/1LHA-GR-DL".into());
         st.specs.insert(RefU64(10), 1);
         st.brans.insert(RefU64(11), RefU64(911));
-        st.ancestors
-            .insert((RefU64(911), "SITE"), (RefU64(711), "/1HVAC-SITE".into()));
+        st.ancestors.insert((RefU64(911), "SITE"), (RefU64(711), "/1HVAC-SITE".into()));
         st.names.insert(RefU64(911), "/1HVAC-TRS-01".into());
         st.brans.insert(RefU64(12), RefU64(912));
-        st.ancestors
-            .insert((RefU64(912), "SITE"), (RefU64(712), "/1HAVC-SITE".into()));
+        st.ancestors.insert((RefU64(912), "SITE"), (RefU64(712), "/1HAVC-SITE".into()));
         st.names.insert(RefU64(912), "/1HAVC-DUCT-02".into());
         st.brans.insert(RefU64(13), RefU64(913));
-        st.ancestors
-            .insert((RefU64(913), "SITE"), (RefU64(713), "/1VES-HAVC".into()));
+        st.ancestors.insert((RefU64(913), "SITE"), (RefU64(713), "/1VES-HAVC".into()));
         st.names.insert(RefU64(913), "/1VES-DUCT-03".into());
         st.brans.insert(RefU64(14), RefU64(914));
-        st.ancestors
-            .insert((RefU64(914), "SITE"), (RefU64(714), "/1VES-HAVC".into()));
+        st.ancestors.insert((RefU64(914), "SITE"), (RefU64(714), "/1VES-HAVC".into()));
         st.names.insert(RefU64(914), "/1VES-VAF-04".into());
-
         let e_swg = vec![
             item(1, "EQUI", [1000.0, 1000.0, 10.0], [1800.0, 1600.0, 2210.0]),
             item(2, "EQUI", [3000.0, 1000.0, 10.0], [3800.0, 1600.0, 2210.0]),
             item(10, "TUBE", [500.0, 500.0, 2500.0], [5500.0, 550.0, 2550.0]),
-            item(
-                11,
-                "STRT",
-                [500.0, 1000.0, 2600.0],
-                [2000.0, 1200.0, 2800.0],
-            ),
-            item(
-                12,
-                "STRT",
-                [500.0, 2000.0, 2600.0],
-                [2000.0, 2200.0, 2800.0],
-            ),
-            item(
-                13,
-                "STRT",
-                [500.0, 3000.0, 2600.0],
-                [2000.0, 3200.0, 2800.0],
-            ),
-            item(
-                14,
-                "STRT",
-                [500.0, 4000.0, 2600.0],
-                [2000.0, 4200.0, 2800.0],
-            ),
+            item(11, "STRT", [500.0, 1000.0, 2600.0], [2000.0, 1200.0, 2800.0]),
+            item(12, "STRT", [500.0, 2000.0, 2600.0], [2000.0, 2200.0, 2800.0]),
+            item(13, "STRT", [500.0, 3000.0, 2600.0], [2000.0, 3200.0, 2800.0]),
+            item(14, "STRT", [500.0, 4000.0, 2600.0], [2000.0, 4200.0, 2800.0]),
         ];
         let res_swg = evaluate_rooms(
             &sem_swg,
@@ -2556,8 +2143,6 @@ mod tests {
         );
         assert_eq!(res_swg.results[0].violation_total, 1); // 027: A vs B
         assert_eq!(res_swg.results[1].violation_total, 3); // 033: 10(工艺) + 12(HAVC无TR) + 13(VES无VAF)
-
-        // 蓄电池室 R-BAT：蓄电池 20 + 无关工艺设备 21(spec=1) + 无关工艺管 10(spec=1) → elec-034 报 2 条
         let sem_bat = single_room("R-BAT", 11, [0.0, 0.0, 0.0], [4000.0, 3000.0, 3000.0]);
         st.names.insert(RefU64(20), "/1LBA-BT01".into());
         st.specs.insert(RefU64(20), 2);
@@ -2566,20 +2151,9 @@ mod tests {
         let e_bat = vec![
             item(20, "EQUI", [500.0, 200.0, 0.0], [2500.0, 600.0, 1200.0]),
             item(21, "EQUI", [2800.0, 200.0, 0.0], [3400.0, 800.0, 1200.0]),
-            item(
-                10,
-                "TUBE",
-                [500.0, 1500.0, 2000.0],
-                [3500.0, 1550.0, 2050.0],
-            ),
+            item(10, "TUBE", [500.0, 1500.0, 2000.0], [3500.0, 1550.0, 2050.0]),
         ];
-        let res_bat = evaluate_rooms(
-            &sem_bat,
-            &e_bat,
-            Some(&["elec-034".into()]),
-            &st,
-            &RoomRuleConfig::default(),
-        );
+        let res_bat = evaluate_rooms(&sem_bat, &e_bat, Some(&["elec-034".into()]), &st, &RoomRuleConfig::default());
         assert_eq!(res_bat.results[0].violation_total, 2);
     }
 
@@ -2589,9 +2163,7 @@ mod tests {
         let mut attrs = stub();
         attrs.names.insert(RefU64(1000), "/SW1-RD".to_string());
         for member in [1001, 1002] {
-            attrs
-                .ancestors
-                .insert((RefU64(member), "EQUI"), (RefU64(1000), "/SW1-RD".to_string()));
+            attrs.ancestors.insert((RefU64(member), "EQUI"), (RefU64(1000), "/SW1-RD".to_string()));
         }
         let mut entries = vec![
             item(1001, "BOX", [0.0, 0.0, 0.0], [600.0, 800.0, 2200.0]),
@@ -2612,7 +2184,6 @@ mod tests {
     #[test]
     fn room_diagnostics_and_toml_config_support_custom_room_numbers_and_suffixes() {
         let mut st = stub();
-        // 房间 R512（不含默认关键字）内有一台后缀为 -SWG 的机柜（不在默认 RD/DL/TB 中）和两扇近距门洞
         let sem = single_room("R512", 10, [0.0, 0.0, 0.0], [12_000.0, 6_000.0, 3_500.0]);
         st.names.insert(RefU64(1), "/1LHA-01-SWG".into());
         st.attrs.insert((RefU64(1), "FRONT_DIR"), "0 1 0".into());
@@ -2622,8 +2193,6 @@ mod tests {
             item(3, "DOOR", [1000.0, 0.0, 0.0], [1900.0, 200.0, 2100.0]),
             item(4, "DOOR", [3000.0, 0.0, 0.0], [3900.0, 200.0, 2100.0]), // 门距 2000 < 6000
         ];
-
-        // 1) 缺省配置：柜子 0、电气房间 0，诊断给出常见后缀 SWG(1) 并点名原因
         let def_res = evaluate_rooms(
             &sem,
             &entries,
@@ -2652,23 +2221,14 @@ cabinet_name_suffixes = ["SWG"]
         .unwrap();
         let (cfg, warn) = load_room_rule_config_from_path(&cfg_path, false);
         assert!(warn.is_none());
-        let custom_res = evaluate_rooms(
-            &sem,
-            &entries,
-            Some(&["elec-b25".into(), "elec-031".into()]),
-            &st,
-            &cfg,
-        );
+        let custom_res = evaluate_rooms(&sem, &entries, Some(&["elec-b25".into(), "elec-031".into()]), &st, &cfg);
         assert_eq!(custom_res.diagnostics.cabinets_matched, 1);
         assert_eq!(custom_res.diagnostics.electrical_rooms_matched, 1);
         assert_eq!(custom_res.results[0].rooms_checked, 1);
         assert_eq!(custom_res.results[0].violation_total, 1);
         assert_eq!(custom_res.results[1].rooms_checked, 1);
         assert_eq!(custom_res.results[1].violation_total, 1);
-
-        // 3) 文件缺失 = 静默缺省；文件损坏 = 退回缺省并产生告警
-        let (_, missing_warn) =
-            load_room_rule_config_from_path(&tmp.path().join("nope.toml"), false);
+        let (_, missing_warn) = load_room_rule_config_from_path(&tmp.path().join("nope.toml"), false);
         assert!(missing_warn.is_none());
         let bad_path = tmp.path().join("broken.toml");
         std::fs::write(&bad_path, "[rooms\ncabinet_name_suffixes = 123").unwrap();

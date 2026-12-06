@@ -22,10 +22,7 @@ pub struct MdbReadStore {
 }
 
 /// 树行一次取齐的字段：noun、存的名字、属主、成员原序——**不走描述符抽取**。
-///
 /// 展开一层只对每个成员要这四样，而它们都在已解析记录里（noun_hash / 显式 NAME /
-/// 记录头 owner / 成员表）；`named_attmap` 那张全属性表是给属性面板的，为树行付
-/// 一次描述符抽取换不来任何一格数据。与 `named_attmap` 的 TYPE / NAME / OWNER /
 /// members 等价：`generation_root` 的 P2-1 对拍在真库上逐条比过 `element_type` /
 /// `stored_name` / `member_refnos` 与 attmap 输出。
 pub struct TreeNodeParts {
@@ -116,9 +113,7 @@ impl MdbReadStore {
     }
 
     /// 读一个元素的显式 int 数组属性（按属性名），没写就 `None`。
-    ///
     /// `element.parsed()` 已经调过 `engine.resolve_hunks`（`e3d_io::db_element` 的
-    /// `parsed_uncounted`），所以 type-20 hunk 在这里是 `IntArray` 值。形状口径与
     /// [`super::direct_store::DirectStore::explicit_int_array`] 逐字相同，两处必须一起改。
     pub fn explicit_int_array(
         &self,
@@ -161,9 +156,6 @@ impl MdbReadStore {
     }
 
     /// 一个元素的树行字段，一份记录解析全出——零描述符抽取。
-    ///
-    /// 树接口（`DirectTreeService::node`）专用：`element_type` / `stored_name` /
-    /// 记录头 owner / 成员表都挂在 `parsed` 上，池级元素缓存命中时整行是几次查表。
     pub fn tree_node_parts(&self, refno: RefU64) -> Result<TreeNodeParts, DirectStoreError> {
         let element = self.element(refno)?;
         let parsed = element
@@ -478,13 +470,6 @@ pub fn invalidate_cached(project: &str, mdb: &str, dbnum: u32) -> anyhow::Result
 }
 
 /// 释放进程内所有共享读视图已打开的库文件句柄（在共享盘失联 / 重挂时调用，
-/// 避免 Windows 内核文件缓存因旧句柄未关闭而继续返回断线前的内容）。
-///
-/// `view` 在同一把 `current` 锁里检查已打开的库并调用 `replace_changed` 换槽，
-/// 没有「锁外打开、锁内写回」的窗口，所以这里不加代际。本函数也是持着这把锁，
-/// 把当前槽换成一份去掉已打开库的新视图。调用方已经拿走的 `Arc` 仍由调用方持有，
-/// 要等它自己放下才关掉那些句柄。这之后的第一次 `view` 会按需重新打开库文件：
-/// 清掉的是共享槽，挡不住后续读取重开。
 pub fn invalidate_all() -> anyhow::Result<usize> {
     let snapshot: Vec<Arc<MdbReadProvider>> = providers()
         .lock()
@@ -532,7 +517,6 @@ pub fn cache_stats(project: &str, mdb: &str) -> (Vec<i32>, usize) {
 }
 
 /// 串行化会调用进程级 `invalidate_all` 的测试。
-///
 /// 守卫本身不包着 `MutexGuard`：`#[tokio::test]` 的 future 必须是 `Send`，
 /// 标准库的锁守卫不是。临界区只在改标志时拿锁，测试体里可以跨 `.await` 拿着这个守卫。
 #[cfg(test)]
@@ -641,12 +625,7 @@ mod tests {
             "e3d31",
         )
         .expect("bundled schema pack");
-        let templates = pack
-            .attlib()
-            .expect("attlib")
-            .parent()
-            .expect("template dir")
-            .to_path_buf();
+        let templates = pack.attlib().expect("attlib").parent().expect("template dir").to_path_buf();
         let schema = Arc::new(DirectSchema::open(&templates).expect("schema opens"));
         let directory = MdbRouteDirectory::from_databases(
             "cache-stats-test",
@@ -735,10 +714,7 @@ mod tests {
 
     #[test]
     fn parallel_view_invalidation_updates_only_changed_dbnum_across_concurrent_callers() {
-        // `invalidate_all()` 遍历**全部** provider 并把视图丢掉（见同模块
-        // `invalidate_all_drops_opened_db_slots_across_providers`）：那条测试与本条并行跑时会把
         // 本条的 `v1` 在断言之前清掉，`Arc::ptr_eq` 与 `opened_dbnums` 一起失真
-        // （2026-11-17 实测，单独跑通过、整个 tests 模块一起跑失败）。两边共用同一把测试锁。
         let _invalidate_all_tests = invalidate_all_test_guard();
         let tmp = tempfile::tempdir().expect("tempdir");
         let dbnums = [9101_u32, 9102, 9103, 9104];
@@ -758,18 +734,12 @@ mod tests {
             });
             paths.insert(dbnum, path);
         }
-
         let pack = e3d_io::schema::SchemaPack::open_version(
             e3d_io::bundled_schema_root(),
             "e3d31",
         )
         .expect("bundled schema pack");
-        let templates = pack
-            .attlib()
-            .expect("attlib")
-            .parent()
-            .expect("template dir")
-            .to_path_buf();
+        let templates = pack.attlib().expect("attlib").parent().expect("template dir").to_path_buf();
         let schema = Arc::new(DirectSchema::open(&templates).expect("schema opens"));
         let directory = MdbRouteDirectory::from_databases(
             "parallel-view-test",
@@ -802,11 +772,7 @@ mod tests {
         let p9102 = write_synthetic_session_db(tmp.path(), "tst9102_0001", 9102, 11, 2);
         let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         std::fs::OpenOptions::new()
-            .write(true)
-            .open(&p9102)
-            .expect("open")
-            .set_modified(future)
-            .expect("set mtime");
+            .write(true).open(&p9102).expect("open").set_modified(future).expect("set mtime");
 
         let views: Vec<Arc<MdbReadStore>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..4)
@@ -847,12 +813,7 @@ mod tests {
             "e3d31",
         )
         .expect("bundled schema pack");
-        let templates = pack
-            .attlib()
-            .expect("attlib")
-            .parent()
-            .expect("template dir")
-            .to_path_buf();
+        let templates = pack.attlib().expect("attlib").parent().expect("template dir").to_path_buf();
         let schema = Arc::new(DirectSchema::open(&templates).expect("schema opens"));
         let directory = MdbRouteDirectory::from_databases(
             "invalidate-all-test",

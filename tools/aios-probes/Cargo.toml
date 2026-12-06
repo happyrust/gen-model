@@ -7,8 +7,6 @@ description = "Developer diagnostic probes, L3 suites, and fixture generators ex
 [features]
 default = ["aios-database/default"]
 rvm_verify = ["aios-database/rvm_verify", "dep:rvm-rs"]
-legacy_model = ["aios-database/legacy_model"]
-legacy_diagnostics = ["aios-database/legacy_diagnostics"]
 
 [[bin]]
 name = "rvm_verify"
@@ -19,16 +17,6 @@ required-features = ["rvm_verify"]
 name = "rvm_generated_obj_compare"
 path = "src/bin/rvm_generated_obj_compare.rs"
 required-features = ["rvm_verify"]
-
-[[bin]]
-name = "performance_test"
-path = "src/bin/performance_test.rs"
-required-features = ["legacy_model", "legacy_diagnostics"]
-
-[[bin]]
-name = "test_gen_geos_data"
-path = "src/bin/test_gen_geos_data.rs"
-required-features = ["legacy_model", "legacy_diagnostics"]
 
 [dependencies]
 aios-database = { path = "../.." }

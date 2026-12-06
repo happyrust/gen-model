@@ -1,22 +1,8 @@
 //! MQTT 源文件同步台账（SQLite）。
-//!
 //! 取代原先发布端 / 订阅端两处 `INSERT INTO e3d_sync`（SurrealDB）的写入。台账表与
 //! `db_index` 的表落在同一个 `relay.sqlite`（`RelayPaths::sqlite`），表名不同，
-//! 不另建库文件。中继站点没有 SurrealDB 时也能记账、可查。
-//!
-//! 约定：
-//! - 本模块所有写入 **只 `warn!` 不上抛**——台账丢一行不该让文件同步失败。
-//! - DDL 幂等（`CREATE TABLE IF NOT EXISTS`）。每个 sqlite 路径首次写入前自动建表；换路径再跑一遍。
-//!   `relay::start`（激活）成功后也会经 [`ensure_schema_now_at`] 预建一次，保证激活过、还没收发过消息的站点也能直接查表。
-//! - 本模块只写；读侧（`/api/remote-sync/ledger/*`）在 [`super::ledger_query`]，只读连接、不建表。
-//!
-//! 表：
-//! - `e3d_sync_ledger`      每条 MQTT 消息里的每个文件一行（outbound / inbound），带校验结果与 diff 计数
 //! - `e3d_sync_changes`     变更清单（RefNo 级），中继轮询（P3）用 e3d-io diff 填
 //! - `relay_sync_watermark` 中继水位（每 dbnum 一行）：收包端校验通过后写入以防回声，P3 轮询读写
-//!
-//! 设计见 `plant-collab-monitor/docs/plans/2026-09-15-sqlite-only-remote-collab-plan.md` P1 / P3，
-//! 读侧见同目录 `2026-09-17-relay-ledger-read-api-plan.md`。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -148,9 +134,7 @@ fn schema_lock() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
     SCHEMA_READY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn schema_ready(path: &str) -> bool {
-    !path.is_empty() && schema_lock().contains(path)
-}
+fn schema_ready(path: &str) -> bool { !path.is_empty() && schema_lock().contains(path) }
 
 fn mark_schema_ready(path: &str) {
     if !path.is_empty() {
@@ -224,9 +208,7 @@ pub(crate) fn table_exists(conn: &Connection, table: &str) -> bool {
 }
 
 /// 同库的读写连接（首次自动建表），给 [`super::inbox`] 等同库写侧模块用。
-pub(crate) fn open_shared_at(sqlite_path: &Path) -> rusqlite::Result<Connection> {
-    open_rw_at(sqlite_path)
-}
+pub(crate) fn open_shared_at(sqlite_path: &Path) -> rusqlite::Result<Connection> { open_rw_at(sqlite_path) }
 
 /// 打开（必要时创建）台账库并跑一遍幂等 DDL；返回库路径。
 pub fn ensure_schema_blocking_at(sqlite_path: &Path) -> rusqlite::Result<String> {
@@ -246,9 +228,7 @@ pub async fn ensure_schema_now_at(sqlite_path: PathBuf) {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 行模型
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -283,7 +263,6 @@ pub enum VerifyStatus {
     /// 校验没有做全：消息缺 `file_sesnos`（旧发送端）、本构建没有 e3d-io、文件被跳过等，详情见 `verify_detail`。
     Skipped,
     /// 判定有变更（diff 非空 / 判不了仍广播）但 `publish_source_files` 本身失败（R19 一类，中继监控用）。
-    /// 水位不动、下轮重试；跟 `OpenFailed` 区分开，便于监控台按口径分类告警。
     PublishFailed,
     /// 收包端验签不过 / 要求签名而消息没带（relay-hardening P1-4）：消息整条丢弃，不入收件箱。
     Rejected,
@@ -388,9 +367,7 @@ impl LedgerRow {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 写入
-// ---------------------------------------------------------------------------
 
 /// 写一批台账行（通常是同一条消息里的全部文件）。失败只 warn，永不上抛。
 pub async fn record_at(sqlite_path: PathBuf, rows: Vec<LedgerRow>) {
@@ -413,10 +390,7 @@ pub fn record_blocking_at(sqlite_path: &Path, rows: &[LedgerRow]) -> rusqlite::R
     tx.commit()
 }
 
-pub(crate) fn insert_rows_in_tx(
-    tx: &Transaction<'_>,
-    rows: &[LedgerRow],
-) -> rusqlite::Result<()> {
+pub(crate) fn insert_rows_in_tx(tx: &Transaction<'_>, rows: &[LedgerRow]) -> rusqlite::Result<()> {
     for row in rows {
         insert_row(tx, row)?;
     }
@@ -506,9 +480,7 @@ pub fn upsert_watermark_blocking_at(
     set_watermark_in(&conn, dbnum, file_name, sesno, None)
 }
 
-// ---------------------------------------------------------------------------
 // 中继水位（relay_sync 轮询读写；P3）
-// ---------------------------------------------------------------------------
 
 /// `relay_sync_watermark` 的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -530,9 +502,7 @@ pub fn load_watermarks_blocking_at(
 }
 
 /// 只读加载全部中继水位；库或表不存在时不建库，返回空映射。
-pub fn load_watermarks_ro_at(
-    sqlite_path: &Path,
-) -> rusqlite::Result<std::collections::BTreeMap<u32, Watermark>> {
+pub fn load_watermarks_ro_at(sqlite_path: &Path) -> rusqlite::Result<std::collections::BTreeMap<u32, Watermark>> {
     let Some(conn) = open_ro_if_exists(sqlite_path) else {
         return Ok(std::collections::BTreeMap::new());
     };
@@ -542,12 +512,8 @@ pub fn load_watermarks_ro_at(
     load_watermarks_in(&conn)
 }
 
-pub fn load_watermarks_in(
-    conn: &Connection,
-) -> rusqlite::Result<std::collections::BTreeMap<u32, Watermark>> {
-    let mut stmt = conn.prepare(
-        "SELECT dbnum, file_name, sesno, last_seen_fingerprint FROM relay_sync_watermark",
-    )?;
+pub fn load_watermarks_in(conn: &Connection) -> rusqlite::Result<std::collections::BTreeMap<u32, Watermark>> {
+    let mut stmt = conn.prepare("SELECT dbnum, file_name, sesno, last_seen_fingerprint FROM relay_sync_watermark")?;
     let rows = stmt.query_map([], |row| {
         Ok(Watermark {
             dbnum: row.get(0)?,
@@ -606,11 +572,7 @@ pub fn touch_watermark_fingerprint_blocking_at(
     touch_watermark_fingerprint_in(&conn, dbnum, fingerprint)
 }
 
-pub fn touch_watermark_fingerprint_in(
-    conn: &Connection,
-    dbnum: u32,
-    fingerprint: &str,
-) -> rusqlite::Result<()> {
+pub fn touch_watermark_fingerprint_in(conn: &Connection, dbnum: u32, fingerprint: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE relay_sync_watermark SET last_seen_fingerprint = ?2, updated_at = ?3 WHERE dbnum = ?1",
         params![dbnum, fingerprint, chrono::Utc::now().to_rfc3339()],
@@ -618,9 +580,7 @@ pub fn touch_watermark_fingerprint_in(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // hash / msg_id
-// ---------------------------------------------------------------------------
 
 /// 一段字节的 Blake2b512，小写 hex——与 [`super::cba::execute_compress`] 返回、消息 `file_hashes` 里的同算法同编码。
 pub fn blake2b512_hex(bytes: &[u8]) -> String {
@@ -647,11 +607,7 @@ pub fn blake2b512_file_hex(path: &Path) -> std::io::Result<String> {
 
 /// 接收端本地副本的 Blake2b512，按 `mtime:size` 指纹缓存在 `relay_copy_hash_cache`（对账清单每收一份都要比
 /// 一次，不能每次重算几百 MB）。文件不存在 → `Err(NotFound)`。
-pub fn cached_copy_hash_blocking_at(
-    sqlite_path: &Path,
-    path: &Path,
-    file_name: &str,
-) -> std::io::Result<String> {
+pub fn cached_copy_hash_blocking_at(sqlite_path: &Path, path: &Path, file_name: &str) -> std::io::Result<String> {
     // 指纹只是 metadata(mtime, size)；文件不存在就在这里 NotFound
     let metadata = std::fs::metadata(path)?;
     let mtime = metadata
@@ -716,9 +672,7 @@ pub fn msg_id_for(msg: &SyncE3dFileMsg) -> String {
     msg_id_from_bytes(&serde_json::to_vec(msg).unwrap_or_default())
 }
 
-// ---------------------------------------------------------------------------
 // 收包端校验
-// ---------------------------------------------------------------------------
 
 /// 对单个 clone 后文件的校验结论。
 #[derive(Debug, Clone)]
@@ -761,9 +715,7 @@ fn probe_e3d(path: &Path) -> E3dProbe {
     }
 }
 
-fn short_hash(hash: &str) -> &str {
-    &hash[..hash.len().min(16)]
-}
+fn short_hash(hash: &str) -> &str { &hash[..hash.len().min(16)] }
 
 /// 盘上这份库的 latest sesno：只读页 0 指向的最新会话页，不走会话链（e3d-io 打不开 → None）。
 /// 发布前后的版本核对、对账清单、落盘前的本地版本与备份命名都用它，大库上也只是几页读。
@@ -785,8 +737,6 @@ fn truncate_detail(text: String) -> String {
 }
 
 /// 收包端：clone 之后对单个文件做校验（阻塞版）。
-///
-/// 顺序：消息带了 hash 就先比 Blake2b512（不等 → `hash_mismatch`，但仍尽力读一次 sesno 供排障）；
 /// 再用 e3d-io 打开并读会话链（失败 → `open_failed`）；消息声明了 sesno 就比对（不等 → `sesno_mismatch`）。
 /// 消息没声明 sesno（旧发送端）或本构建没有 e3d-io 时给 `skipped`，`verify_detail` 记下哪些项过了。
 pub fn verify_cloned_file_blocking(
@@ -801,10 +751,7 @@ pub fn verify_cloned_file_blocking(
             Err(error) => {
                 return InboundVerdict {
                     verify_status: VerifyStatus::OpenFailed,
-                    verify_detail: Some(truncate_detail(format!(
-                        "read_failed: {error} ({})",
-                        path.display()
-                    ))),
+                    verify_detail: Some(truncate_detail(format!("read_failed: {error} ({})", path.display()))),
                     sesno_seen: None,
                     actual_hash: None,
                 };
@@ -859,9 +806,7 @@ pub fn verify_cloned_file_blocking(
         } => match declared_sesno {
             Some(declared) if declared != seen => InboundVerdict {
                 verify_status: VerifyStatus::SesnoMismatch,
-                verify_detail: Some(format!(
-                    "sesno_mismatch: declared={declared} seen={seen}; {hash_note}"
-                )),
+                verify_detail: Some(format!("sesno_mismatch: declared={declared} seen={seen}; {hash_note}")),
                 sesno_seen: Some(seen),
                 actual_hash,
             },
@@ -873,9 +818,7 @@ pub fn verify_cloned_file_blocking(
             },
             None => InboundVerdict {
                 verify_status: VerifyStatus::Skipped,
-                verify_detail: Some(format!(
-                    "file_sesnos 缺失（旧发送端）; {hash_note}; open=ok sesno_seen={seen}"
-                )),
+                verify_detail: Some(format!("file_sesnos 缺失（旧发送端）; {hash_note}; open=ok sesno_seen={seen}")),
                 sesno_seen: Some(seen),
                 actual_hash,
             },
@@ -969,7 +912,6 @@ mod tests {
 
     #[test]
     fn blake2b512_matches_known_vectors() {
-        // RFC 7693 / 官方测试向量
         assert_eq!(
             blake2b512_hex(b""),
             "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
@@ -997,9 +939,7 @@ mod tests {
     fn schema_and_rows_round_trip_in_memory() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA_SQL).unwrap();
-        // 幂等
         conn.execute_batch(SCHEMA_SQL).unwrap();
-
         let mut row = LedgerRow::new("m1", Direction::Outbound, "local-a", "ams8000_0001", VerifyStatus::Ok);
         row.file_hash = Some("ab".repeat(64));
         row.sesno_from = Some(10);
@@ -1011,15 +951,12 @@ mod tests {
         row.changes = (0..(MAX_CHANGES_PER_ROW + 5))
             .map(|i| ChangeEntry { refno: format!("8000/{i}"), kind: "modified" })
             .collect();
-
         let mut skipped = LedgerRow::new("m1", Direction::Inbound, "local-b", "ams8000_0001", VerifyStatus::Skipped);
         skipped.verify_detail = Some("file_sesnos 缺失（旧发送端）".to_string());
-
         let tx = conn.transaction().unwrap();
         insert_row(&tx, &row).unwrap();
         insert_row(&tx, &skipped).unwrap();
         tx.commit().unwrap();
-
         let (count, truncated): (i64, String) = conn
             .query_row(
                 "SELECT (SELECT COUNT(*) FROM e3d_sync_changes), verify_detail FROM e3d_sync_ledger WHERE direction='outbound'",
@@ -1029,20 +966,14 @@ mod tests {
             .unwrap();
         assert_eq!(count as usize, MAX_CHANGES_PER_ROW);
         assert_eq!(truncated, format!("changes_truncated:{}", MAX_CHANGES_PER_ROW + 5));
-
         let statuses: Vec<(String, String, Option<i64>)> = conn
             .prepare("SELECT direction, verify_status, sesno_to FROM e3d_sync_ledger ORDER BY direction")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+            .unwrap().collect::<Result<_, _>>().unwrap();
         assert_eq!(
             statuses,
-            vec![
-                ("inbound".to_string(), "skipped".to_string(), None),
-                ("outbound".to_string(), "ok".to_string(), Some(12)),
-            ]
+            vec![("inbound".to_string(), "skipped".to_string(), None), ("outbound".to_string(), "ok".to_string(), Some(12)),]
         );
 
         // 水位 upsert：同 dbnum 第二次写覆盖 sesno 并清空指纹
@@ -1070,10 +1001,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA_SQL).unwrap();
         assert!(load_watermarks_in(&conn).unwrap().is_empty());
-
-        // 基线：带指纹
         set_watermark_in(&conn, 7001, "acp7001_0001", 260, Some("1:100")).unwrap();
-        // 收包端写法：指纹清空
         set_watermark_in(&conn, 8000, "ams8000_0001", 12, None).unwrap();
         let all = load_watermarks_in(&conn).unwrap();
         assert_eq!(all.len(), 2);
@@ -1087,16 +1015,12 @@ mod tests {
             }
         );
         assert_eq!(all[&8000].last_seen_fingerprint, None);
-
-        // 去抖：只动指纹
         touch_watermark_fingerprint_in(&conn, 7001, "2:200").unwrap();
         let wm = &load_watermarks_in(&conn).unwrap()[&7001];
         assert_eq!((wm.sesno, wm.last_seen_fingerprint.as_deref()), (260, Some("2:200")));
         // 不存在的 dbnum：no-op
         touch_watermark_fingerprint_in(&conn, 9999, "x").unwrap();
         assert_eq!(load_watermarks_in(&conn).unwrap().len(), 2);
-
-        // 推进：覆盖 sesno 与指纹
         set_watermark_in(&conn, 7001, "acp7001_0001", 270, Some("3:300")).unwrap();
         let wm = &load_watermarks_in(&conn).unwrap()[&7001];
         assert_eq!((wm.sesno, wm.last_seen_fingerprint.as_deref()), (270, Some("3:300")));
@@ -1109,23 +1033,17 @@ mod tests {
         let file = dir.join("not_a_db_0001");
         std::fs::write(&file, b"definitely not an e3d database").unwrap();
         let good_hash = blake2b512_hex(b"definitely not an e3d database");
-
-        // hash 不对 → hash_mismatch，优先于打不开
         let v = verify_cloned_file_blocking(&file, Some("00ff"), Some(3));
         assert_eq!(v.verify_status, VerifyStatus::HashMismatch);
         assert_eq!(v.actual_hash.as_deref(), Some(good_hash.as_str()));
 
         // hash 对、不是 E3D 库 → open_failed（plant-web-server 里 e3d-io 不是可选 feature，总是编入；
-        // plant-model-gen 那份用 cfg!(feature = "relay-sync") 分支，这里没有这个 feature）
         let v = verify_cloned_file_blocking(&file, Some(&good_hash.to_uppercase()), Some(3));
         assert_eq!(v.verify_status, VerifyStatus::OpenFailed);
         assert!(v.verify_detail.as_deref().unwrap().contains("hash=ok"));
-
-        // 文件不存在 → open_failed(read_failed)
         let v = verify_cloned_file_blocking(&dir.join("missing"), Some(&good_hash), None);
         assert_eq!(v.verify_status, VerifyStatus::OpenFailed);
         assert!(v.verify_detail.as_deref().unwrap().starts_with("read_failed"));
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1135,10 +1053,8 @@ mod tests {
         let dir_b = tempfile::tempdir().unwrap();
         let paths_a = crate::paths::RelayPaths::under(dir_a.path());
         let paths_b = crate::paths::RelayPaths::under(dir_b.path());
-
         let path_a = ensure_schema_blocking_at(&paths_a.sqlite).unwrap();
         assert_eq!(path_a, paths_a.sqlite.to_string_lossy());
-
         let conn = open_rw_at(&paths_b.sqlite).unwrap();
         let inbox: i64 = conn
             .query_row(
@@ -1153,7 +1069,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM relay_inbox", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
-
         let conn = Connection::open(&paths_a.sqlite).unwrap();
         let ledger: i64 = conn
             .query_row(
@@ -1179,7 +1094,6 @@ mod tests {
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         assert_eq!(sync_mode, 1);
         drop(conn);
-
         std::fs::remove_file(&paths.sqlite).unwrap();
         let reopened = open_rw_at(&paths.sqlite).unwrap();
         let cnt: i64 = reopened
@@ -1187,14 +1101,10 @@ mod tests {
             .unwrap();
         assert_eq!(cnt, 0);
         drop(reopened);
-
-        // 若删库后被 db_index 等同库写侧抢先重建文件，open_rw_at 仍须补齐台账表。
         std::fs::remove_file(&paths.sqlite).unwrap();
         {
             let partial = Connection::open(&paths.sqlite).unwrap();
-            partial
-                .execute_batch("CREATE TABLE db_file_index (id INTEGER);")
-                .unwrap();
+            partial.execute_batch("CREATE TABLE db_file_index (id INTEGER);").unwrap();
         }
         let repaired = open_rw_at(&paths.sqlite).unwrap();
         let wm_cnt: i64 = repaired

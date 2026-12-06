@@ -1,11 +1,6 @@
 //! 数据批次调度器——队列真身（ADR-011 §2/§5/§6/§9）。
-//!
 //! 合并 / 冻结 / FIFO 的**判定**只有一份，在 [`batch_queue`]；本模块负责把那份
 //! 纯逻辑接到进程状态上：队列行与 [`TaskRegistry`] 任务行一一对应、入队唤醒
-//! 消费者、暂停只挡出队、库连接没落定时一条不出（派发门，Spec 043）。手动触发与
-//! `async_watch` 自动发现两条路径都只调 [`BatchScheduler::enqueue`]，除此再无第二个入口。
-//!
-//! 队列不持久（ADR-011 §4）：durable 语义在水位与 `model_update_pending` 表上，
 //! 重启后由 `init_watcher` 重扫水位把队列重建出来。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -44,14 +39,11 @@ pub struct DiscoveredBatch {
     pub model_start_sesno: Option<i32>,
     pub path: PathBuf,
     /// 完整文件名（含扩展名，由 `discover_batch` 从 path 现取；仅作展示与
-    /// 冻结重扫失败时的 fallback，执行一律以 `path` 为准）。
     pub file_name: String,
     /// 当前水位（入队时定左端用；执行时 worker 会重新读）。
     pub applied_sesno: i32,
     pub file_latest_sesno: i32,
     /// `merged_sesnos` 的基线：本次触发**登记观察之前**的上一次扫描观察值，
-    /// 由发现方从裁决（`ScanVerdict::previous_file_latest_sesno`）里取、在
-    /// `record_observation` 覆盖它之前冻结。执行侧不得再现读（见
     /// [`batch_queue::DataBatch::previous_observed_sesno`]）。
     pub previous_observed_sesno: i32,
     /// 第一条待应用保存（`applied_sesno + 1`）的 E3D 写入时刻（RFC3339）。
@@ -63,15 +55,11 @@ pub struct DiscoveredBatch {
     /// 见 [`batch_queue::DataBatch::reinit_requested`]。自动发现与回退检测恒 `false`。
     pub reinit_requested: bool,
     /// **明确要重算的根**（ADR-071 S4，2026-09-10）：目录级联反查命中、落款仍在旧目录上的根。
-    /// 空 = 由规划器按凭证定（绝大多数入队）。它随队列行走（并入已排队行时取并集）、随冻结进
     /// [`FrozenBatch::regen_roots`]，任务体把它并进本任务的工作单——此前这份名单是写成
-    /// `model_update_pending` 行等 drain 领的，那张队列表随 ADR-071 退役。
     pub regen_roots: Vec<RegenRoot>,
     /// **这条任务成了就盖的库级目录落款**（ADR-079）：`CATA dbnum → 会话`。目录级联排的任务带着它
     /// ——反查命中的根全部重算成了，「这个库的整份模型与该目录到这一版一致」就成立，收尾那一笔
     /// 随 `model_sesno` 合并写进 `dbnum_watermark.model_catalogue_sessions`；下一次目录版本核对
-    /// 才不会把同一批根再排一遍。空 = 本任务没资格说这句话（绝大多数入队）。并入已排队行时取并集，
-    /// 同一目录库取**较新**的会话。
     pub catalogue_stamps: BTreeMap<u32, u32>,
 }
 
@@ -83,7 +71,6 @@ pub struct RegenRoot {
 }
 
 /// 库级目录落款并入：同一目录库取较新的会话（两次核对先后排的都要盖到，盖到更新的那一版
-/// 自然覆盖旧的那句话）。
 pub(crate) fn merge_catalogue_stamps(into: &mut BTreeMap<u32, u32>, from: &BTreeMap<u32, u32>) {
     for (&dbnum, &session) in from {
         into.entry(dbnum)
@@ -93,11 +80,6 @@ pub(crate) fn merge_catalogue_stamps(into: &mut BTreeMap<u32, u32>, from: &BTree
 }
 
 /// 端点对得上才把时刻贴上去。
-///
-/// 队列行的端点未必等于这次发现的端点：排在运行批次之后的那条左端是
-/// `running_end + 1`，右端也可能已经被别的触发推得更高。时刻只有在端点对得上时
-/// 才是**那条保存**的时刻，对不上就空着——ADR-0019 的降级规则是缺席不摆假数据，
-/// 一个贴错行的时刻比没有时刻更糟。
 fn time_for(row_sesno: i32, observed_sesno: i32, observed_time: &Option<String>) -> Option<String> {
     if row_sesno == observed_sesno {
         observed_time.clone()
@@ -124,14 +106,10 @@ struct RowMeta {
     /// 见 [`NodeOrigin`]。并入时保留，截断窗口的余量行从运行行继承。
     node_origin: Option<NodeOrigin>,
     /// 重扫发现的行（入队时 `hold`），还没有真实触发并进来过。只给面板的来源一格用（[`RowNotes`]）：
-    /// `held` 在空闲消化时会被放掉，放掉之后它仍然是巡检排出来的。
     rescan: bool,
 }
 
 /// 人确认后从节点带出的入库批次（Spec 041）：哪个节点、什么时候要的，以及这次一并带出的前置库批次。
-///
-/// 带着它的排队行在队列暂停时照样出队，阶段早于它的行一起放行（[`PauseExemptions`]）；任务详情里写成
-/// `origin`（FR-032）。队列行结构不动，标记只活在调度器的行元数据里：队列不持久，重启后重扫排出的行没有它。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NodeOrigin {
     pub refno: String,
@@ -165,7 +143,6 @@ fn batch_detail(
         "stages": ["data", "generation", "publication", "spatial", "rooms"],
     });
     // 重建行多一格「谁排的」（契约 C4）：面板据它把「人点的重新解析」与
-    // 「回退检出的重建」分开写，两件事措辞不同。
     if let Some(trigger) = reinit_trigger {
         detail["reinit_trigger"] = serde_json::Value::String(trigger.to_owned());
     }
@@ -176,7 +153,6 @@ fn batch_detail(
 }
 
 /// 队列暂停时可以出队的行（Spec 041）：带节点来源标记的排队行，以及阶段早于某条带标记排队行的行
-/// （它的前置库要先跑完，设计库行才过得了阶段闸）；另有 Meta 库的首载（ADR-107，
 /// [`batch_queue::is_essential_first_load`]）、人工点名的 Meta 重新解析（ADR-108，
 /// [`batch_queue::is_manual_meta_reinit`]）与带「启动必做」标记的 Meta 行（ADR-110，
 /// [`batch_queue::DataBatch::startup_essential`]），暂停与否都照跑。
@@ -325,9 +301,6 @@ pub struct AdoptedRow {
 }
 
 /// 收养过期排队行的公共尾巴：改章 + 协调器记账 + 一行日志。两条发现路（启动 / 周期重扫、
-/// 人工执行）装完清单、排完自己的行之后各调一次；worker 每次 drain 开头再调一次兜底
-/// （不等 300 s 周期重扫）。调用方须已持有 [`epoch_activation_guard`]，或处在没有并发
-/// 发现轮的上下文里。返回收养的行数。
 pub(crate) fn adopt_stale_rows_into(origin: &str, epoch_id: u64) -> usize {
     let adopted = BatchScheduler::global().adopt_stale_rows(epoch_id);
     if adopted.is_empty() {
@@ -387,9 +360,6 @@ pub struct ManualEnqueueOptions {
 pub struct ManualEnqueueReceipt {
     pub project: String,
     /// 本次执行范围照哪个 MDB 解的（带前导 `/`）。
-    ///
-    /// 预览与执行是两次独立解析，中间 MDB 可能被改过；不报出来的话，人只能假定
-    /// 这次跑的范围跟预览时看到的那份一样。
     #[serde(default)]
     pub mdb: String,
     /// SurrealDB namespace actually used by the service.
@@ -481,12 +451,8 @@ pub struct BatchScheduler {
     /// 暂停只挡出队，不碰正在跑的那条（ADR-011 §9）。
     paused: AtomicBool,
     /// 本进程是否已经被「真实触发」上过弦。
-    ///
     /// 起手取值见 [`initial_auto_work_armed`]；两个来源都不成立时启动为 false，
-    /// 第一次非重扫入队（watch 事件 / 人工执行）把它扳成 true 且不再落回。它管的是
     /// worker 空闲轮那侧的持久积压（房间重算目标、模型单元）——那些行不按 dbnum 分，
-    /// 没法像队列行那样逐条挂起，只能整体等一个「有人在干活了」的信号。批次侧的挂起
-    /// 是逐行的，两者互不替代。
     auto_work_armed: AtomicBool,
     /// 入队 / 恢复时唤醒 worker。
     notify: Notify,
@@ -522,22 +488,13 @@ impl Drop for DataWriteGuard<'_> {
 static SCHEDULER: OnceLock<BatchScheduler> = OnceLock::new();
 
 /// 本进程起手就上弦吗（ADR-048）。
-///
-/// 两个来源，任一成立即上弦：
-///
 /// * `startup_autorun=true` —— 历史行为，「整库照常自动干活」。
 /// * 声明了监听限定域（`watch_dbnums` / `--watch-dbnum`）—— 这句话本身就是
 ///   「本次跑就要这几个库」，比 `startup_autorun` 更窄也更明确。
-///
 /// 为什么必须把第二个来源接进来：`startup_autorun=false` 的本意是「别自作主张把
 /// 整库都跑了」，它的解封条件是「某个 dbnum 真的来一次增量」。可一旦同一份配置里
-/// `sync_live=false`（不起 watcher），那个条件永远不会发生——`model_update_pending`
-/// 里的持久积压于是既不可消费、也不可收口、也不会复活，三条出路一条都没有。
-/// 明明白白写了限定域却什么都不跑，是本仓最忌讳的静默失效。
-///
 /// **不覆盖启动全量房间重建**：那道门（`lib.rs` 的 `skip_startup_room_build`）
 /// 直读 `startup_autorun()`，与本函数无关。收窄到几个库的人要的正是「别为 2 万
-/// 面板的全量重建付十几秒」，让限定域把它一起拖回来是反的。
 pub(crate) fn initial_auto_work_armed(startup_autorun: bool, watch_scope_active: bool) -> bool {
     startup_autorun || watch_scope_active
 }
@@ -558,11 +515,6 @@ impl BatchScheduler {
     }
 
     /// 取队列锁，并从中毒中恢复。
-    ///
-    /// 队列不持久（ADR-011 §4），durable 语义在水位与 `model_update_pending` 表上，
-    /// 所以中毒状态最坏是某一行元数据没更新完。而让每一次后续加锁都跟着 panic，
-    /// 会把「一个批次挂了」放大成看门狗入队、队列面板、worker 全线连坐——偏偏
-    /// `/health` 读的是 `AtomicBool`、不碰这把锁，外面还一直报 ok。
     fn queue(&self) -> MutexGuard<'_, QueueState> {
         self.inner.lock().unwrap_or_else(|poisoned| {
             log::error!("数据批次队列锁曾因 panic 中毒，已恢复继续使用");
@@ -571,13 +523,8 @@ impl BatchScheduler {
     }
 
     /// 把一次发现放进队列，并让注册表跟上（新行 / 并入 / 无动作）。
-    ///
-    /// 三种落点都会唤醒 worker：即便 `AlreadyCovered`，manual 触发的语义也是
-    /// 「别等下一个 30s 轮询」——worker 醒来发现队列没变化也只亏一次空转。
-    ///
     /// `hold` 见 [`batch_queue::DataBatch::held`]：重扫发现的行挂起，真实触发的
     /// 不挂起并顺带放行同 dbnum 的积压。真实触发同时给整个进程上弦
-    /// （[`Self::arm_auto_work`]），空闲轮的持久积压也从那一刻起开始消化。
     pub fn enqueue(
         &self,
         registry: &TaskRegistry,
@@ -605,9 +552,6 @@ impl BatchScheduler {
                 found.epoch_id,
             );
             // 带明确根名单 / 库级目录落款的 ModelOnly（目录级联）不能被「区间已覆盖」吞掉：运行中的
-            // 批次不会重算这几根（它的工作单在冻结时就定了）、也不会盖那份落款，排队行又不存在时，
-            // 给它排一条退化区间 `[end, end]` 的 ModelOnly 行接在运行行之后——区间语义上什么都不用做，
-            // 名单与落款才是活。
             if (!found.regen_roots.is_empty() || !found.catalogue_stamps.is_empty())
                 && found.intent == BatchIntent::ModelOnly
                 && outcome == Enqueued::AlreadyCovered
@@ -655,11 +599,6 @@ impl BatchScheduler {
                 .unwrap_or(0);
 
             // 排队行缺席只有一条合法出口：`AlreadyCovered`——纯规则的 `covers` 守卫
-            // 拦下了运行中批次冻结区间（或水位）已覆盖的触发。批次运行期间的重复执行、
-            // 迟到的 watch 事件、只动 mtime 的重扫都落在这里，不是失步；回执带上
-            // 运行行的 task_id 供对账。其余判定此刻必有排队行，真没有才是队列失步。
-            // 这里持着锁，panic 会把锁毒掉、连累看门狗与面板，所以失步也只退回
-            // 空回执并告警。
             let rewrites_detail = queued_row.is_some();
             let info = match queued_row {
                 None => {
@@ -792,7 +731,6 @@ impl BatchScheduler {
                                 },
                             );
                             // 新行的窗口从水位 + 1 起：同库上一条没收口的失败批次（水位没推进）必然被它重新覆盖，
-                            // 这一刻把两行连起来（计划 2026-10-24 W2）——面板上失败行立刻说得出「已被补排」。
                             registry.link_supersession(&task_id);
                             task_id
                         }
@@ -836,9 +774,6 @@ impl BatchScheduler {
         }
         // 阶段闸的当下裁定跟着入队一起记。入队成功不等于会被执行：屏障是按
         // **阶段**关的，别的项目的一处身份歧义就能让本行永远停在 queued，而回执里
-        // 只写着「已覆盖」。2026-08-17 的 7998 就是这么消失的，追踪必须把这两件事
-        // 摆在同一条记录里，否则读的人还得自己去 /health 拼。
-        // 协调器的 allows/snapshot 取证在闭包里：未启用追踪时一把锁都不多拿。
         crate::data_interface::debug_scope::trace(
             crate::data_interface::debug_scope::TracePoint::Enqueue,
             found.dbnum,
@@ -874,8 +809,6 @@ impl BatchScheduler {
 
     /// 把这个库排队中的那一行标成「启动必做」（ADR-110）：挂起的放行，队列暂停时照样出队。只认 Meta 相的排队行，
     /// 规则在 [`batch_queue::mark_startup_essential`]；返回有没有标上。
-    ///
-    /// **不给进程上弦**（对比 [`Self::enqueue`] 的 `hold = false`）：上弦说的是「有人动了数据，积压可以开始收了」，
     /// 启动必做只管必备数据这几行——`startup_autorun = false` 的站点启动时入 Meta 库，设计库的积压照旧等自己的触发。
     pub(crate) fn mark_startup_essential(&self, dbnum: u32) -> bool {
         let marked = batch_queue::mark_startup_essential(&mut self.queue().queue, dbnum);
@@ -922,11 +855,7 @@ impl BatchScheduler {
     }
 
     /// 并发口径的出队并冻结（ADR-011 2026-08-09 修订）。
-    ///
     /// 规则在 [`batch_queue::freeze_next_concurrent`]：同 dbnum 恒串行、独占批次
-    /// 保住 FIFO 位置。`is_exclusive` 由调用方（batch_worker）按 db_type / 基线 /
-    /// 应急直写判定，队列层不掺业务口径。暂停时只放 [`PauseExemptions`] 认的行。
-    /// 暂停之后再过派发门（[`dispatch_gate`]，Spec 043）：库连接不是「连着并已落定」就一条不出。
     pub fn next_dispatch(
         &self,
         registry: &TaskRegistry,
@@ -974,7 +903,6 @@ impl BatchScheduler {
         let row = state.queue[index].clone();
         let exclusive = is_exclusive(&row);
         // 元数据缺失说明队列失步。此处持着锁，panic 会毒掉锁把整条链连坐，
-        // 而这一行既然没有文件路径也就无从执行——把它摘掉、报错、让下一条上。
         let Some(meta) = state.meta.remove(&(row.dbnum, false)) else {
             log::error!("dbnum={} 被冻结却没有排队元数据，丢弃该行", row.dbnum);
             state.queue.remove(index);
@@ -1017,14 +945,6 @@ impl BatchScheduler {
     }
 
     /// 把仍在排队、却盖着过期 epoch 的行改盖成 `epoch_id`，返回它们的身份供协调器记账与日志。
-    ///
-    /// 后一轮发现装清单只认自己扫到的行；前一轮排的、后一轮没再扫到的行就带着旧 epoch 留在
-    /// 队里，`allows()` 一律不放行——它们不是「已完成」（那一档由 [`Self::retire_covered_window`]
-    /// 按持久水位判），只是没人再给它们盖章。这里只改**排队**行：运行中的行带着自己的 epoch
-    /// 跑完，`finish` 按当前 epoch 对账；`epoch_id == 0` 的行是旁路 / 测试行，不动。
-    ///
-    /// 调用方拿回执去 `InitializationCoordinator::adopt_rows`：改章与记账分两步是因为两把锁
-    /// 各归各的模块，队列锁不能在协调器锁里面拿。
     pub fn adopt_stale_rows(&self, epoch_id: u64) -> Vec<AdoptedRow> {
         if epoch_id == 0 {
             return Vec::new();
@@ -1052,8 +972,6 @@ impl BatchScheduler {
     }
 
     /// A delayed discovery may arrive after its window committed and survive a
-    /// manifest change. Retire it only with a matching durable applied watermark;
-    /// epoch mismatch alone is never evidence that its work is complete.
     pub(crate) fn retire_covered_window(
         &self,
         registry: &TaskRegistry,
@@ -1117,13 +1035,7 @@ impl BatchScheduler {
     }
 
     /// 冻结点重扫定下真实上界之后，把它回写到运行中的队列行与任务行。
-    ///
-    /// ADR-011 §5 把冻结点定义为「执行真正开始之前」的那次重扫，而排队期间显示的
-    /// 右端只是**入队时观察到的预期上界**——两次触发之间文件还在长。不回写会有两个
-    /// 后果：面板上显示的区间比实际应用的窄；以及紧接着排在后面那条的左端
-    /// （`running_end + 1`）建在一个过时的数上。
     /// `end_sesno_time` 是这个真实上界那条保存的 E3D 写入时刻；读不到就传 `None`，
-    /// 那一格会空着——冻结把序号改了，入队时那个旧时刻立刻就是错的，不能留着。
     pub fn record_frozen_end(
         &self,
         registry: &TaskRegistry,
@@ -1174,7 +1086,6 @@ impl BatchScheduler {
         }
         if let Some(task_id) = shifted_task_id {
             // 后继行的左端变成 `end_sesno + 1`，那条保存的时刻这里读不到（要开文件），
-            // 而它下一轮被并入时会连同时刻一起刷新。空着比留一个上一任左端的时刻好。
             registry.set_queued_start(&task_id, end_sesno + 1, None);
         }
         if let Some(task_id) = absorbed_task_id {
@@ -1202,9 +1113,7 @@ impl BatchScheduler {
     }
 
     /// 给这个库排着的行打上节点来源标记（Spec 041），返回那条任务号；这个库没有排着的行时返回 `None`。
-    ///
     /// 不新增行；已有标记的不覆盖（留第一次要的节点与时刻）。详情跟着重写出 `origin`，再唤醒 worker：
-    /// 它空闲时 30 秒才自己醒一次（`IDLE_WAKE`），暂停中的放行等不起。
     pub fn tag_node_origin(
         &self,
         registry: &TaskRegistry,
@@ -1251,7 +1160,6 @@ impl BatchScheduler {
     }
 
     /// 队列暂停中、有带节点来源标记的行排着：worker 据此在暂停时也做阶段重扫，否则系统库那一步跑完后
-    /// 初始化停在「等重扫」，设计库行过不了阶段闸。
     pub fn node_rows_wait_under_pause(&self) -> bool {
         if !self.is_paused() {
             return false;
@@ -1267,9 +1175,6 @@ impl BatchScheduler {
     }
 
     /// 唤醒 worker 消化一轮（不入队任何东西）。
-    ///
-    /// 给绕过队列、直接改 `model_update_pending` 表的入口用（如死信人工复活）：
-    /// 不叫醒的话，复活的行要等 `IDLE_WAKE` 兜底轮询才被捡走，最多晚 30 秒。
     pub fn wake(&self) {
         self.notify.notify_one();
     }
@@ -1290,10 +1195,6 @@ impl BatchScheduler {
     }
 
     /// 设置暂停并**持久化**（ADR-011 §9：暂停是操作意图不是派生态，必须活过重启，
-    /// 否则重启后队列立刻开吃，把暂停的用意整个抹掉且毫无提示）。
-    ///
-    /// 与水位同库（`queue_control:main`），不进队列表。先落库再改内存旗标：
-    /// 持久化失败时宁可保持现状并报错，也不要「界面显示已暂停、重启后又开吃」。
     pub async fn set_paused_persistent(&self, paused: bool) -> anyhow::Result<()> {
         aios_core::SUL_DB
             .query(format!(
@@ -1312,8 +1213,6 @@ impl BatchScheduler {
     }
 
     /// 启动时恢复持久化的暂停状态（worker 起跑前调用）。
-    ///
-    /// 返回恢复后的暂停值；读不到记录视为未暂停。
     pub async fn restore_persisted_pause(&self) -> anyhow::Result<bool> {
         let mut response = aios_core::SUL_DB
             .query("SELECT VALUE paused FROM queue_control:main;")
@@ -1335,10 +1234,6 @@ impl BatchScheduler {
     }
 
     /// 哪些库正在执行属性/结构数据写入阶段。
-    ///
-    /// 初始化期间模型生成会继续把冻结结果交给本地日志；模型发布消费者只用这个
-    /// 瞬时信号给**同一个库**的数据批次让出数据库写带宽。队列仍由原有状态机负责，
-    /// 调用方不得据此认领、完成或修改批次。
     pub(crate) fn begin_data_write(&self, dbnum: u32) -> DataWriteGuard<'_> {
         self.queue().data_writing_dbnums.insert(dbnum);
         DataWriteGuard {
@@ -1352,10 +1247,7 @@ impl BatchScheduler {
     }
 
     /// 上弦并唤醒 worker：有人真的动了数据，空闲轮那侧的积压可以开始收了。
-    ///
-    /// 只进不退，且不落库。它描述的是「本进程这一趟里发生过真实增量」，重启后
     /// 本来就该回到「等下一次触发」——这正是 `startup_autorun=false` 的用意，
-    /// 不是需要跨重启保留的操作意图（那是 `queue_control:main` 管的暂停）。
     pub fn arm_auto_work(&self) {
         if !self.auto_work_armed.swap(true, Ordering::SeqCst) {
             println!("检测到真实增量触发：本进程开始消化持久积压（房间重算 / 模型单元）");
@@ -1364,8 +1256,6 @@ impl BatchScheduler {
     }
 
     /// 等新工作（入队 / 恢复）或超时。超时兜底轮询：唤醒丢失也只是晚一拍。
-    ///
-    /// 库连接没落定时派发门关着（Spec 043 FR-020），这里同时等它落定：一落定就醒，不等兜底那一拍。
     pub async fn wait_for_work(&self, timeout: Duration) {
         let _ = tokio::time::timeout(timeout, async {
             if self.link.is_settled() {
@@ -1523,7 +1413,6 @@ impl BatchScheduler {
                         "node_generate"
                     } else if b.startup_essential {
                         // 启动那一轮排出来的 Meta 行一律写「启动必做」，首载也不例外：它们出队靠的是同一条规矩。
-                        // 没带标记的（启动那一步出了结论以后才排的）照原来的说法。
                         "startup"
                     } else if batch_queue::is_startup_room(b) {
                         "startup_room"
@@ -1578,8 +1467,6 @@ struct RowNotes {
     /// 队列暂停时这一行照样出队的缘由：`node_generate`（自己带着节点来源）/ `essential`（Meta 库首载，
     /// ADR-107）/ `manual_reinit`（人工点名的 Meta 重新解析，ADR-108）/ `startup`（带「启动必做」标记的 Meta 行，
     /// 首载、增量窗口、回退重建都算，ADR-110）/ `startup_room`（含房设计库启动落库）/ `prerequisite`（阶段早于某条
-    /// 带标记的排队行）。没暂停时都没有。暂停时在跑的行按同一判据标：出队时队列是否处于暂停没有
-    /// 记下来，所以暂停前就在跑的行分不出来，也会被标上。
     pause_release: Option<&'static str>,
     /// 被阶段闸挡着时在等的库号（[`waiting_on`]）；没被挡是空。
     waiting_on: Vec<u32>,
@@ -1588,7 +1475,6 @@ struct RowNotes {
 }
 
 /// 这一行是怎么来的。节点带出优先（带出到重建行上也写节点），其次是重建行的「谁排的」，再是重扫发现、
-/// 还没有真实触发并进来的（面板写「巡检」），其余都是真实触发（保存事件 / 人工执行 / 余量续跑）。
 fn row_source(meta: &RowMeta, batch: &DataBatch) -> &'static str {
     if meta.node_origin.is_some() {
         "node_generate"
@@ -1676,14 +1562,7 @@ fn panel_row(
 }
 
 /// 一个 dbnum 此刻在数据面上的处境。
-///
 /// 它回答的是一句很窄的话：**这个库现在拿不到，等一等会不会有？** 依赖库还在入库
-/// 与依赖库根本不在这个项目里，对调用方是两件事——前者重试，后者去修项目——而两者
-/// 在错误里长得一模一样。
-///
-/// 判据只用进程内已有的两本账：批次队列与初始化阶段。**不读库、不碰磁盘**，所以
-/// 同步可调，错误映射那一层用得起；代价是它只知道「有没有在途工作」，不知道那份
-/// 工作会不会成功，这一点由调用方在措辞上负责。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DbnumIngestState {
@@ -1726,7 +1605,6 @@ mod tests {
     use super::*;
 
     fn found(dbnum: u32, applied: i32, latest: i32) -> DiscoveredBatch {
-        // 时刻用「sesno 的分钟数」编出来，好在断言里一眼认出它贴到了哪条保存上。
         let at = |sesno: i32| Some(format!("2026-08-07T10:{:02}:00+08:00", sesno % 60));
         DiscoveredBatch {
             project: "P".into(),
@@ -1764,9 +1642,7 @@ mod tests {
         }
     }
 
-    /// ADR-071 S4：目录级联的明确根名单随 ModelOnly 任务走。下限 = 目标（区间语义上什么都不用做）
     /// 时 `batch_queue` 判「已覆盖」、不排行——名单不能被吞掉：给它一条退化区间 `[T, T]` 的
-    /// ModelOnly 行；并进已排队行时名单取并集；冻结时整份名单进 `FrozenBatch`。
     #[test]
     fn explicit_regen_roots_survive_coverage_merge_and_freeze() {
         let (scheduler, registry) = fresh();
@@ -1780,8 +1656,6 @@ mod tests {
         assert_eq!(outcome.outcome, Enqueued::New, "已覆盖也要为名单排一条行");
         assert_eq!((outcome.info.start_sesno, outcome.info.end_sesno), (50, 50));
         assert_eq!(outcome.info.intent, "model_only");
-
-        // 第二次级联并进同一条排队行：名单取并集、去重。
         let more = DiscoveredBatch {
             regen_roots: vec![regen("24384/5", "EQUI"), regen("24384/77", "PIPE")],
             ..cascade.clone()
@@ -1801,8 +1675,6 @@ mod tests {
                 regen("24384/77", "PIPE"),
             ]
         );
-
-        // 没有名单的普通发现照旧：区间已覆盖就不排行。
         let plain = DiscoveredBatch {
             intent: BatchIntent::ModelOnly,
             model_start_sesno: Some(50),
@@ -1814,9 +1686,6 @@ mod tests {
         );
     }
 
-    /// ADR-079：目录级联排的 ModelOnly 带着「成了就盖」的库级目录落款。名单为空、落款非空
-    /// （反查精确、这个库一根都没被波及）也要排一条行——不排，落款永远盖不上，下次核对又点名；
-    /// 并进已排队行时同库取较新会话；冻结时整份落款进 `FrozenBatch`。
     #[test]
     fn catalogue_stamps_survive_coverage_merge_and_freeze() {
         let (scheduler, registry) = fresh();
@@ -1848,7 +1717,6 @@ mod tests {
         assert_eq!(into, BTreeMap::from([(1, 5), (2, 1)]));
     }
 
-    /// 契约 C2 / C4：人工重新解析的标记从发现行进队列、再进冻结批与快照 / 回执 / 任务详情。
     #[test]
     fn a_manual_reinitialize_carries_its_trigger_from_discovery_to_the_frozen_batch() {
         let (scheduler, registry) = fresh();
@@ -1869,16 +1737,13 @@ mod tests {
         assert_eq!(detail["reinit_trigger"], "manual");
         assert_eq!(detail["intent"], "reinitialize");
 
-        // 回退检出的重建并进来：标记不丢，回执照旧说 manual。
         let merged = scheduler.enqueue_live(&registry, &reinit_found(7997, 42, 50));
         assert_eq!(merged.info.reinit_trigger, Some("manual"));
 
-        // 冻结：标记随冻结批到 worker。
         let frozen = scheduler.freeze_next(&registry).expect("running row");
         assert!(frozen.reinit_requested);
         assert_eq!(frozen.intent, BatchIntent::Reinitialize);
 
-        // 对照：回退检出的重建行是 rollback，普通窗口没有这一格。
         let auto = scheduler.enqueue_live(&registry, &reinit_found(8000, 20, 26));
         assert_eq!(auto.info.reinit_trigger, Some("rollback"));
         let plain = scheduler.enqueue_live(&registry, &found(8010, 3, 5));
@@ -1900,7 +1765,6 @@ mod tests {
         assert_eq!((rows[1].start_sesno, rows[1].end_sesno), (0, 0));
     }
 
-    /// 在跑的那条已经盖住、又没有排队行的触发：回执指向在跑的任务，但不改写它的详情——重建行的 `intent`
     /// 与 `reinit_trigger` 不被一次迟到的普通保存冲成 `apply_window`。
     #[test]
     fn a_trigger_covered_by_the_running_row_leaves_its_detail_alone() {
@@ -1953,7 +1817,6 @@ mod tests {
             BatchScheduler {
                 inner: Mutex::new(QueueState::default()),
                 paused: AtomicBool::new(false),
-                // 下面的性质与冷启动挂起无关，起手就当作已上弦；挂起那条路径由
                 // `batch_queue` 的纯规则测试与本模块末尾几条单独覆盖。
                 auto_work_armed: AtomicBool::new(true),
                 notify: Notify::new(),
@@ -1964,7 +1827,6 @@ mod tests {
         )
     }
 
-    /// 库连接由测试手动翻（Spec 043 派发门）。
     fn fresh_on(link: LinkHandle) -> (BatchScheduler, TaskRegistry) {
         let (mut scheduler, registry) = fresh();
         scheduler.link = link;
@@ -2000,7 +1862,6 @@ mod tests {
     #[test]
     fn epoch_activation_gate_blocks_task_freeze_until_install_finishes() {
         use std::sync::{Arc, Barrier, mpsc};
-
         let (scheduler, registry) = fresh();
         scheduler.enqueue_live(&registry, &found(7997, 0, 1));
         let scheduler = Arc::new(scheduler);
@@ -2018,7 +1879,6 @@ mod tests {
             })
         };
         gate_held.wait();
-
         let (tx, rx) = mpsc::channel();
         let freezer = {
             let scheduler = scheduler.clone();
@@ -2038,9 +1898,7 @@ mod tests {
     }
 
     /// 2026-09-14 ams7997 那 5 分钟的队列侧：收养只改**排队**行的章。运行中的行带着自己的
-    /// epoch 跑完（`finish` 按当前 epoch 对账）；epoch 0 是旁路 / 测试行，不动；已经盖着
     /// 目标 epoch 的不重复收；目标 epoch 为 0 什么都不收。回执带上 dbnum / 相 / 挂起位 /
-    /// 任务号 / 原 epoch，协调器记账与日志都只靠它。
     #[test]
     fn adopting_stale_rows_restamps_only_queued_rows_from_other_epochs() {
         let (scheduler, registry) = fresh();
@@ -2049,17 +1907,13 @@ mod tests {
             phase,
             ..found(dbnum, 0, 5)
         };
-        // epoch 1：人按的执行排了三条（一条 meta、两条 design），其中一条 design 已在跑。
         scheduler.enqueue_live(&registry, &stamped(7997, 1, DataPhase::Design));
         scheduler.enqueue_live(&registry, &stamped(1112, 1, DataPhase::Meta));
-        // 重扫排的挂起行：收养要把「挂起」原样带回给协调器。
         scheduler.enqueue(&registry, &stamped(8000, 1, DataPhase::Design), true);
-        // 旁路行与已经盖着目标 epoch 的行都不该出现在回执里。
         scheduler.enqueue_live(&registry, &stamped(8010, 0, DataPhase::Design));
         scheduler.enqueue_live(&registry, &stamped(8020, 2, DataPhase::Design));
         {
             // 7997 那条正在跑。出队要过协调器的 `allows`，这里不为一条单测去拨全局协调器的
-            // epoch，直接把行置成运行态——收养判的只是 `state`，不是它怎么进的运行态。
             let mut state = scheduler.queue();
             let running = state
                 .queue
@@ -2068,7 +1922,6 @@ mod tests {
                 .expect("7997 已入队");
             running.state = BatchState::Running;
         }
-
         assert!(
             scheduler.adopt_stale_rows(0).is_empty(),
             "epoch 0 不是可收养的目标"
@@ -2130,15 +1983,12 @@ mod tests {
         assert_eq!(entry.end_sesno, Some(1034));
     }
 
-    /// 入队时冻结的基线要原样走完「发现 → 队列行 → 冻结快照」全程，合并只认最早
-    /// 那一次——worker 拿到的 `FrozenBatch` 就是它计算 `merged_sesnos` 的唯一依据。
     #[test]
     fn the_frozen_job_carries_the_earliest_enqueue_baseline() {
         let (scheduler, registry) = fresh();
         let mut first = found(7997, 1023, 1034);
         first.previous_observed_sesno = 1030;
         scheduler.enqueue_live(&registry, &first);
-        // 排队期间的第二次触发：它的「上一次观察」已被首次入队扫描推到 1034。
         let mut second = found(7997, 1023, 1041);
         second.previous_observed_sesno = 1034;
         scheduler.enqueue_live(&registry, &second);
@@ -2157,14 +2007,8 @@ mod tests {
         let first = scheduler.enqueue_live(&registry, &found(7997, 1023, 1034));
         let second = scheduler.enqueue_live(&registry, &found(7997, 1023, 1041));
         assert_eq!(second.outcome, Enqueued::Merged);
-        assert_eq!(
-            second.info.task_id, first.info.task_id,
-            "合并不该另开任务行"
-        );
-        assert_eq!(
-            registry.get(&first.info.task_id).unwrap().end_sesno,
-            Some(1041)
-        );
+        assert_eq!(second.info.task_id, first.info.task_id, "合并不该另开任务行");
+        assert_eq!(registry.get(&first.info.task_id).unwrap().end_sesno, Some(1041));
         assert_eq!(scheduler.snapshot().len(), 1);
     }
 
@@ -2175,10 +2019,7 @@ mod tests {
         let job = scheduler.freeze_next(&registry).expect("有排队项");
         assert_eq!(job.task_id, queued.info.task_id);
         assert_eq!(job.end_sesno, 1038, "冻结时区间已定死");
-        assert_eq!(
-            registry.get(&job.task_id).unwrap().state.as_str(),
-            "running"
-        );
+        assert_eq!(registry.get(&job.task_id).unwrap().state.as_str(), "running");
 
         // 运行期间新保存：另起一行接在右端之后（同 dbnum 两行）。
         let behind = scheduler.enqueue_live(&registry, &found(7997, 1023, 1041));
@@ -2192,9 +2033,6 @@ mod tests {
         assert_eq!(rows[0].state, "queued");
     }
 
-    /// 批次运行中、无新保存时的重复触发（再点一次执行 / 迟到的 watch 事件 /
-    /// 只动 mtime 的重扫）：`covers` 守卫判 AlreadyCovered 且不产生排队行——
-    /// 这是纯规则的合法出口，不是失步；回执要对到运行中的任务行，且不多排行。
     #[test]
     fn a_trigger_covered_by_the_running_batch_maps_to_its_task_row() {
         let (scheduler, registry) = fresh();
@@ -2208,9 +2046,7 @@ mod tests {
     }
 
     /// 挂起行在 `/queue` 上必须是 `held` 而不是 `queued`，被放行后才转回 `queued`。
-    ///
     /// 界面读的就是这个字段。显示成 `queued` 的话，一条永远不动的行与「消费者卡住了」
-    /// 长得一模一样——而后者是要立刻叫人的故障，前者是本来就该这样。
     #[test]
     fn a_held_row_says_so_in_the_queue_snapshot() {
         let (scheduler, registry) = fresh();
@@ -2223,14 +2059,9 @@ mod tests {
         scheduler.enqueue_live(&registry, &found(7997, 102, 133));
         assert_eq!(scheduler.snapshot()[0].state, "queued", "真实触发放行了它");
         let job = scheduler.freeze_next(&registry).expect("放行后可出队");
-        assert_eq!(
-            (job.start_sesno, job.end_sesno),
-            (103, 133),
-            "积压与新会话合成一条一起跑"
-        );
+        assert_eq!((job.start_sesno, job.end_sesno), (103, 133), "积压与新会话合成一条一起跑");
     }
 
-    /// 上弦只由真实触发扳动，重扫入队多少行都不算。
     #[test]
     fn only_a_real_trigger_arms_the_process() {
         let (scheduler, registry) = fresh();
@@ -2241,10 +2072,7 @@ mod tests {
         assert!(scheduler.is_auto_work_armed(), "真实触发上弦");
     }
 
-    /// ADR-048：起手上弦有两个来源，任一成立即上弦。
-    ///
     /// 第三行是本次要修的那格。回退成 `startup_autorun` 单来源就会红——而那正是
-    /// 现场那 7655 行 `model_update_pending` 无人认领的形状：配置里白纸黑字写了
     /// `watch_dbnums`，进程却当作「没人要求我干活」。
     #[test]
     fn a_declared_watch_scope_arms_the_process_just_like_autorun_does() {
@@ -2263,10 +2091,6 @@ mod tests {
         );
     }
 
-    /// 起手取值必须**同时**取两个来源，不能只接一个就算改完。
-    ///
-    /// 纯函数那条只钉真值表；没有这条的话，把 `global()` 里的实参写死成
-    /// `false` 也能全绿。
     #[test]
     fn the_global_scheduler_feeds_both_arming_sources_in() {
         let source = include_str!("batch_scheduler.rs");
@@ -2275,8 +2099,7 @@ mod tests {
             .expect("global 必须存在")
             .1
             .split_once("\n    /// 取队列锁")
-            .expect("global 之后是队列锁")
-            .0;
+            .expect("global 之后是队列锁").0;
         assert!(
             body.contains("initial_auto_work_armed("),
             "起手上弦必须走那个纯函数，不许就地拼条件: {body}"
@@ -2303,17 +2126,13 @@ mod tests {
         assert!(scheduler.freeze_next(&registry).is_some());
     }
 
-    /// Spec 043 T404：派发门先判暂停，再判库连接；暂停中放行的行（041）一样等库连接。
     #[test]
     fn the_dispatch_gate_checks_pause_before_the_link() {
         let now = chrono::Local::now();
         let waits = [
             LinkWait::Unknown,
             LinkWait::Down { since: Some(now) },
-            LinkWait::Settling {
-                since: now,
-                until: now,
-            },
+            LinkWait::Settling { since: now, until: now, },
         ];
         for wait in waits {
             assert_eq!(
@@ -2321,11 +2140,7 @@ mod tests {
                 DispatchGate::Paused,
                 "暂停先判"
             );
-            assert_eq!(
-                dispatch_gate(true, true, Some(wait)),
-                DispatchGate::Link(wait),
-                "暂停中放行的行一样等库连接"
-            );
+            assert_eq!(dispatch_gate(true, true, Some(wait)), DispatchGate::Link(wait), "暂停中放行的行一样等库连接");
             assert_eq!(dispatch_gate(false, false, Some(wait)), DispatchGate::Link(wait));
         }
         assert_eq!(dispatch_gate(true, false, None), DispatchGate::Paused);
@@ -2342,8 +2157,7 @@ mod tests {
             .expect("next_dispatch 必须存在")
             .1
             .split_once("\n    }\n")
-            .expect("next_dispatch 的结尾")
-            .0;
+            .expect("next_dispatch 的结尾").0;
         let pause = body.find("self.paused.load(").expect("读暂停");
         let gate = body.find("dispatch_gate(paused,").expect("派发门");
         let pick = body
@@ -2355,14 +2169,12 @@ mod tests {
             .expect("派发门判定")
             .1
             .split_once("\n}\n")
-            .expect("判定的结尾")
-            .0;
+            .expect("判定的结尾").0;
         let paused_first = gate_fn.find("if paused").expect("先判暂停");
         let link_next = gate_fn.find("match link").expect("再判库连接");
         assert!(paused_first < link_next, "{gate_fn}");
     }
 
-    /// Spec 043 US2：库连接没落定时排着的行不出队、留在队里、不进失败，快照写明在等什么；落定了照常出队。
     #[tokio::test(start_paused = true)]
     async fn queued_rows_wait_for_the_link_to_settle() {
         let settle = crate::sul_db_link::SETTLE;
@@ -2372,7 +2184,6 @@ mod tests {
         let waiting = |scheduler: &BatchScheduler| {
             panel_row_of(&scheduler.panel_rows(&registry), 7997)["waiting_on_link"].clone()
         };
-
         assert!(scheduler.freeze_next(&registry).is_none(), "还没探到：不出队");
         assert_eq!(waiting(&scheduler), serde_json::json!({ "reason": "unknown" }));
 
@@ -2386,12 +2197,8 @@ mod tests {
             TaskState::Queued,
             "不进失败"
         );
-
         manual.recovered();
-        assert!(
-            scheduler.freeze_next(&registry).is_none(),
-            "刚恢复、没落定：不出队"
-        );
+        assert!(scheduler.freeze_next(&registry).is_none(), "刚恢复、没落定：不出队");
         assert_eq!(waiting(&scheduler)["reason"], "settling");
         assert!(waiting(&scheduler)["until"].is_string());
 
@@ -2401,7 +2208,6 @@ mod tests {
         assert_eq!(job.task_id, queued.info.task_id);
     }
 
-    /// Spec 043 US2 场景 4：暂停照旧优先——暂停挡着的行只算暂停、不写等库连接；041 放行的节点批次一样等库连接。
     #[test]
     fn under_pause_released_rows_still_wait_for_the_link() {
         let (link, manual) = LinkHandle::manual(crate::sul_db_link::SETTLE);
@@ -2411,7 +2217,6 @@ mod tests {
         scheduler.tag_node_origin(&registry, 7997, node_origin("24381/535"));
         scheduler.pause();
         manual.down();
-
         assert!(scheduler.freeze_next(&registry).is_none(), "放行的行也等库连接");
         let rows = scheduler.panel_rows(&registry);
         assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
@@ -2420,7 +2225,6 @@ mod tests {
             panel_row_of(&rows, 8000).get("waiting_on_link").is_none(),
             "暂停挡着的行只算暂停"
         );
-
         manual.up();
         assert_eq!(scheduler.freeze_next(&registry).map(|job| job.dbnum), Some(7997));
         assert!(scheduler.freeze_next(&registry).is_none(), "8000 等恢复");
@@ -2432,7 +2236,6 @@ mod tests {
         }
     }
 
-    /// Spec 043 FR-020：库连接没落定时 worker 等活也等它落定，一落定就醒，不等兜底超时。
     #[tokio::test(start_paused = true)]
     async fn the_worker_wakes_when_the_link_settles() {
         let settle = crate::sul_db_link::SETTLE;
@@ -2446,7 +2249,6 @@ mod tests {
         });
         let_tasks_run().await;
         assert!(!waiter.is_finished(), "断着：等");
-
         manual.recovered();
         tokio::time::advance(settle - Duration::from_secs(1)).await;
         let_tasks_run().await;
@@ -2479,7 +2281,6 @@ mod tests {
         let entry = registry.get(&absorbed.info.task_id).unwrap();
         assert_eq!(entry.state, TaskState::Succeeded);
         assert_eq!(entry.result.unwrap()["status"], "absorbed_by_running");
-
         let (scheduler, registry) = fresh();
         scheduler.enqueue_live(&registry, &found(7997, 0, 10));
         scheduler.freeze_next(&registry).unwrap();
@@ -2489,42 +2290,23 @@ mod tests {
         assert_eq!((rows[1].start_sesno, rows[1].end_sesno), (13, 15));
         let shifted_entry = registry.get(&shifted.info.task_id).unwrap();
         assert_eq!(shifted_entry.start_sesno, Some(13));
-        assert!(
-            shifted_entry.start_sesno_time.is_none(),
-            "后继行的左端被推到 13，原来那个属于 sesno 1 的时刻必须一起清掉"
-        );
+        assert!(shifted_entry.start_sesno_time.is_none(), "后继行的左端被推到 13，原来那个属于 sesno 1 的时刻必须一起清掉");
     }
 
-    /// 入队时贴上去的时刻必须真的属于队列行的那两个端点。
-    ///
-    /// 排在运行批次之后的那条，左端是 `running_end + 1` 而不是这次发现的水位 + 1——
-    /// 照着 `found` 里的时刻直接贴，就会把一条别的保存的时刻写在这一行上。
     #[test]
     fn a_window_time_is_only_attached_when_the_endpoint_matches() {
         let (scheduler, registry) = fresh();
         let first = scheduler.enqueue_live(&registry, &found(7997, 0, 10));
         let entry = registry.get(&first.info.task_id).unwrap();
-        assert_eq!(
-            (entry.start_sesno, entry.end_sesno),
-            (Some(1), Some(10)),
-            "第一条的两端就是这次发现的两端"
-        );
+        assert_eq!((entry.start_sesno, entry.end_sesno), (Some(1), Some(10)), "第一条的两端就是这次发现的两端");
         assert!(entry.start_sesno_time.is_some() && entry.end_sesno_time.is_some());
 
-        // 冻结之后再触发：新行排在运行批次后面，左端是 11，而 `found` 手里的左端
-        // 时刻描述的是 sesno 1 那条保存——端点对不上，这一格只能空着。
         scheduler.freeze_next(&registry).unwrap();
         let behind = scheduler.enqueue_live(&registry, &found(7997, 0, 15));
         let entry = registry.get(&behind.info.task_id).unwrap();
         assert_eq!((entry.start_sesno, entry.end_sesno), (Some(11), Some(15)));
-        assert!(
-            entry.start_sesno_time.is_none(),
-            "左端是 11 而手里的时刻属于 sesno 1，不许贴上去"
-        );
-        assert!(
-            entry.end_sesno_time.is_some(),
-            "右端 15 与发现的右端一致，时刻照贴"
-        );
+        assert!(entry.start_sesno_time.is_none(), "左端是 11 而手里的时刻属于 sesno 1，不许贴上去");
+        assert!(entry.end_sesno_time.is_some(), "右端 15 与发现的右端一致，时刻照贴");
     }
 
     fn node_origin(refno: &str) -> NodeOrigin {
@@ -2543,7 +2325,6 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Spec 041：标记打在这个库排着的行上，详情写出来源；第二次打不覆盖第一次；并入保留标记，详情重写时照带。
     #[test]
     fn a_node_tag_lands_on_the_queued_row_and_survives_a_merge() {
         let (scheduler, registry) = fresh();
@@ -2586,13 +2367,9 @@ mod tests {
             "24381/535",
             "并入重写详情时来源一起写出"
         );
-        assert_eq!(
-            registry.get(&first.info.task_id).unwrap().detail.unwrap()["frozen_target_sesno"],
-            95
-        );
+        assert_eq!(registry.get(&first.info.task_id).unwrap().detail.unwrap()["frozen_target_sesno"], 95);
     }
 
-    /// Spec 041：暂停时只放带标记的行与阶段早于它的行；同阶段没标记的等恢复。
     #[test]
     fn under_pause_only_tagged_rows_and_their_earlier_phases_dispatch() {
         let (scheduler, registry) = fresh();
@@ -2631,12 +2408,10 @@ mod tests {
             Some("24381/535".to_owned()),
             "标记随冻结带到运行行"
         );
-
         scheduler.resume();
         assert_eq!(scheduler.freeze_next(&registry).map(|job| job.dbnum), Some(8000));
     }
 
-    /// Spec 041：截断窗口补排的余量行从运行行继承标记，详情一并写出来源。
     #[test]
     fn the_window_remainder_inherits_the_running_rows_tag() {
         let (scheduler, registry) = fresh();
@@ -2650,7 +2425,6 @@ mod tests {
             "没有余量行就不打"
         );
 
-        // 这一段只提交到 50，余量 51..=92 排在运行行后面。
         scheduler.record_frozen_end(&registry, 7997, 50, None);
         let remainder = scheduler.enqueue_live(&registry, &found(7997, 50, 92));
         assert_eq!(remainder.outcome, Enqueued::BehindRunning);
@@ -2660,10 +2434,7 @@ mod tests {
             scheduler.node_origin_of(7997, false).map(|origin| origin.refno),
             Some("24381/535".to_owned())
         );
-        assert_eq!(
-            origin_in_detail(&registry, &remainder.info.task_id)["kind"],
-            "node_generate"
-        );
+        assert_eq!(origin_in_detail(&registry, &remainder.info.task_id)["kind"], "node_generate");
     }
 
     fn panel_row_of(rows: &[serde_json::Value], dbnum: u32) -> serde_json::Value {
@@ -2673,8 +2444,6 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Spec 041 §6：队列表的「来源」一格。重扫发现的写巡检，真实触发并进来之后改写触发；重建行写谁排的；
-    /// 节点带出优先，并写出节点号。
     #[test]
     fn queue_rows_say_where_they_came_from() {
         let (scheduler, registry) = fresh();
@@ -2708,8 +2477,6 @@ mod tests {
         assert!(panel_row_of(&rows, 8003).get("origin").is_none());
     }
 
-    /// Spec 041 S13：暂停时放行的排队行写明缘由——带标记的是节点带出，阶段早于它的是前置库；其余什么都不写
-    /// （面板写「暂停中」）。没暂停就没有放行一说。
     #[test]
     fn under_pause_released_rows_say_why() {
         let (scheduler, registry) = fresh();
@@ -2731,7 +2498,6 @@ mod tests {
         assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "node_generate");
         assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
 
-        // 暂停中放行出队并正在跑的行也照样标出缘由，面板「正在跑」卡片才能显示「暂停中放行」。
         let cat_job = scheduler.freeze_next(&registry).expect("prerequisite pops under pause");
         assert_eq!(cat_job.dbnum, 1112);
         let rows = scheduler.panel_rows(&registry);
@@ -2747,8 +2513,6 @@ mod tests {
         assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
     }
 
-    /// ADR-107：暂停中 Meta 库的首载照样出队并写明 `essential`；同为 Meta 的增量窗口与设计库行照旧听暂停，
-    /// 暂停标志不动。
     #[test]
     fn under_pause_meta_first_loads_still_go() {
         let (scheduler, registry) = fresh();
@@ -2761,25 +2525,18 @@ mod tests {
         scheduler.enqueue_live(&registry, &meta(8190, "COMM", 30, 31));
         scheduler.enqueue_live(&registry, &meta(8191, "SYST", 0, 1512));
         scheduler.pause();
-
         let rows = scheduler.panel_rows(&registry);
         assert_eq!(panel_row_of(&rows, 8191)["pause_release"], "essential");
         assert!(panel_row_of(&rows, 8190).get("pause_release").is_none());
         assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
 
-        let job = scheduler
-            .freeze_next(&registry)
-            .expect("暂停中 Meta 首载照样出队");
+        let job = scheduler.freeze_next(&registry).expect("暂停中 Meta 首载照样出队");
         assert_eq!(job.dbnum, 8191);
-        assert!(
-            scheduler.freeze_next(&registry).is_none(),
-            "Meta 的增量窗口与设计库行照旧听暂停"
-        );
+        assert!(scheduler.freeze_next(&registry).is_none(), "Meta 的增量窗口与设计库行照旧听暂停");
         assert!(scheduler.is_paused(), "暂停标志不动");
     }
 
     /// ADR-108：暂停中人工点名的 Meta 重新解析照样出队并写明 `manual_reinit`；回退检测排出来的 Meta 重建、
-    /// 设计库的人工重新解析与 Meta 增量窗口照旧听暂停，暂停标志不动。
     #[test]
     fn under_pause_a_manual_meta_reinitialize_still_goes() {
         let (scheduler, registry) = fresh();
@@ -2797,7 +2554,6 @@ mod tests {
         scheduler.enqueue_live(&registry, &meta("DICT", reinit_found(8001, 0, 30)));
         scheduler.enqueue_live(&registry, &meta("SYST", manual(reinit_found(8191, 0, 1512))));
         scheduler.pause();
-
         let rows = scheduler.panel_rows(&registry);
         assert_eq!(panel_row_of(&rows, 8191)["pause_release"], "manual_reinit");
         for dbnum in [7997, 8190, 8001] {
@@ -2807,9 +2563,7 @@ mod tests {
             );
         }
 
-        let job = scheduler
-            .freeze_next(&registry)
-            .expect("暂停中人工 Meta 重新解析照样出队");
+        let job = scheduler.freeze_next(&registry).expect("暂停中人工 Meta 重新解析照样出队");
         assert_eq!(job.dbnum, 8191);
         assert!(
             scheduler.freeze_next(&registry).is_none(),
@@ -2818,9 +2572,6 @@ mod tests {
         assert!(scheduler.is_paused(), "暂停标志不动");
     }
 
-    /// ADR-110：启动那一轮重扫排出来的 Meta 行标成「启动必做」——挂起的放行，队列暂停时增量窗口也照样出队，都写明
-    /// `startup`（带标记的首载也写它）。设计库的行不认这个标记，挂起与暂停照旧；进程不因此上弦；后来的重扫
-    /// 并进来，标记与放行都还在。
     #[test]
     fn startup_essential_meta_rows_are_released_without_arming_the_process() {
         let (scheduler, registry) = fresh();
@@ -2830,7 +2581,6 @@ mod tests {
             phase: DataPhase::Meta,
             ..found(dbnum, applied, latest)
         };
-        // 重扫排出来的（hold = true）：一条 Meta 增量窗口、一条 Meta 首载、一条设计库。
         scheduler.enqueue(&registry, &meta(8191, "SYST", 1456, 1512), true);
         scheduler.enqueue(&registry, &meta(8190, "COMM", 0, 1), true);
         scheduler.enqueue(&registry, &found(8000, 0, 40), true);
@@ -2841,7 +2591,6 @@ mod tests {
         assert!(!scheduler.mark_startup_essential(8000), "设计库的行不认");
         assert!(!scheduler.mark_startup_essential(9999), "队里没有的库");
         assert!(!scheduler.is_auto_work_armed(), "启动必做不给进程上弦");
-
         let rows = scheduler.panel_rows(&registry);
         assert_eq!(panel_row_of(&rows, 8191)["state"], "queued");
         assert_eq!(panel_row_of(&rows, 8191)["startup_essential"], true);
@@ -2853,40 +2602,28 @@ mod tests {
             "没暂停就没有放行一说"
         );
 
-        // 后来的重扫又看到 SYST 长了一个会话：并进同一行，标记与放行都还在。
         scheduler.enqueue(&registry, &meta(8191, "SYST", 1456, 1513), true);
         let rows = scheduler.panel_rows(&registry);
         assert_eq!(panel_row_of(&rows, 8191)["state"], "queued");
         assert_eq!(panel_row_of(&rows, 8191)["end_sesno"], 1513);
         assert_eq!(panel_row_of(&rows, 8191)["startup_essential"], true);
-
         scheduler.pause();
         let rows = scheduler.panel_rows(&registry);
         assert_eq!(panel_row_of(&rows, 8191)["pause_release"], "startup");
-        assert_eq!(
-            panel_row_of(&rows, 8190)["pause_release"],
-            "startup",
-            "带标记的首载也写 startup：出队靠的是同一条规矩"
-        );
+        assert_eq!(panel_row_of(&rows, 8190)["pause_release"], "startup", "带标记的首载也写 startup：出队靠的是同一条规矩");
         assert!(panel_row_of(&rows, 8000).get("pause_release").is_none());
 
-        let first = scheduler
-            .freeze_next(&registry)
-            .expect("暂停中带「启动必做」的增量窗口照样出队");
+        let first = scheduler.freeze_next(&registry).expect("暂停中带「启动必做」的增量窗口照样出队");
         assert_eq!((first.dbnum, first.start_sesno, first.end_sesno), (8191, 1457, 1513));
         scheduler.finish(8191);
         let second = scheduler.freeze_next(&registry).expect("Meta 首载照样出队");
         assert_eq!(second.dbnum, 8190);
         scheduler.finish(8190);
-        assert!(
-            scheduler.freeze_next(&registry).is_none(),
-            "设计库的行挂着，暂停也挡着"
-        );
+        assert!(scheduler.freeze_next(&registry).is_none(), "设计库的行挂着，暂停也挡着");
         assert!(scheduler.is_paused(), "暂停标志不动");
         assert!(!scheduler.is_auto_work_armed(), "跑完也没有上弦");
     }
 
-    /// ADR-110：没带标记的 Meta 增量窗口（启动那一步出了结论以后才排的）照旧听暂停、听挂起，与这一轮之前一样。
     #[test]
     fn unmarked_meta_increments_still_obey_pause_and_hold() {
         let (scheduler, registry) = fresh();
@@ -2898,7 +2635,6 @@ mod tests {
         scheduler.enqueue(&registry, &comm, true);
         assert_eq!(scheduler.snapshot()[0].state, "held");
         assert!(scheduler.freeze_next(&registry).is_none(), "挂起的增量窗口不出队");
-
         scheduler.enqueue_live(&registry, &comm);
         scheduler.pause();
         let rows = scheduler.panel_rows(&registry);
@@ -2933,17 +2669,13 @@ mod tests {
         assert_eq!(panel_row_of(&rows, 7997)["pause_release"], "startup_room");
         assert!(panel_row_of(&rows, 8000).get("startup_room").is_none());
 
-        let first = scheduler
-            .freeze_next(&registry)
-            .expect("暂停与 hold 下标记为 startup_room 的含房设计库照常出队");
+        let first = scheduler.freeze_next(&registry).expect("暂停与 hold 下标记为 startup_room 的含房设计库照常出队");
         assert_eq!(first.dbnum, 7997);
         scheduler.finish(7997);
         assert!(!scheduler.has_queued_startup_room());
         assert!(scheduler.freeze_next(&registry).is_none(), "非含房设计库 8000 仍挂着");
     }
 
-    /// Spec 041 §6：被阶段闸挡着的行在等谁——队里阶段更早、会自己往前走的行，加上协调器记着的更早阶段的
-    /// 失败库；同阶段的、挂起的、没有库号的扫描期阻断都不算。
     #[test]
     fn a_blocked_row_names_what_it_waits_for() {
         use crate::data_interface::initialization_phase::PhaseBlocker;
@@ -2975,16 +2707,11 @@ mod tests {
             ..PhaseBlocker::new(DataPhase::Catalogue, "dbnum=1114 失败")
         };
         let scan = PhaseBlocker::new(DataPhase::Catalogue, "目录不可读");
-        assert_eq!(
-            waiting_on(&queue, &queue[4], &[failed.clone(), scan]),
-            vec![1112, 1114, 8191]
-        );
+        assert_eq!(waiting_on(&queue, &queue[4], &[failed.clone(), scan]), vec![1112, 1114, 8191]);
         assert_eq!(waiting_on(&queue, &queue[1], &[failed]), vec![8191]);
         assert!(waiting_on(&queue, &queue[0], &[]).is_empty());
     }
 
-    /// Spec 041 T406：在跑的行并上任务行的进度格子；排着的行没有这些格子（不写 `null`），来源照写。
-    /// Spec 043 起多一格目录依赖。
     #[test]
     fn panel_rows_carry_the_task_progress_cells() {
         let (scheduler, registry) = fresh();
@@ -2997,7 +2724,6 @@ mod tests {
         registry.set_unit_totals(&job.task_id, 40);
         registry.set_units_done(&job.task_id, 12);
         registry.set_units_failed(&job.task_id, 1);
-
         let rows = scheduler.panel_rows(&registry);
         assert_eq!(rows.len(), 2);
         let running = panel_row_of(&rows, job.dbnum);

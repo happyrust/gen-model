@@ -13,7 +13,6 @@ use bevy_transform::components::Transform;
 use dashmap::DashMap;
 use glam::Vec3;
 use parry3d::bounding_volume::*;
-use parry3d::math::Isometry;
 use std::mem::take;
 use std::sync::Arc;
 use std::time::Instant;
@@ -69,7 +68,6 @@ pub async fn gen_loop_geos(
                     let offset = trans_origin.rotation.mul_vec3(sjus_adjust.value().0);
                     trans_origin.translation += offset;
                 }
-
                 if !shared::is_negative_noun(target_type) {
                     let neg_refnos =
                         aios_core::query_filter_children(target_refno, &negative_nouns)
@@ -121,11 +119,7 @@ pub async fn gen_loop_geos(
                     "NREV" | "REVO" => {
                         let angle = target_att.get_f32("ANGL").unwrap_or_default();
                         if angle.abs() >= f32::EPSILON {
-                            let revo = Box::new(Revolution {
-                                verts,
-                                angle,
-                                ..Default::default()
-                            });
+                            let revo = Box::new(Revolution { verts, angle,..Default::default() });
                             if revo.check_valid() {
                                 // dbg!(&revo);
                                 item_trans = revo.get_trans();
@@ -148,22 +142,9 @@ pub async fn gen_loop_geos(
                         //     {
                         //         if let Some(h) =
                         //             parent_inst.aabb.map(|x| x.bounding_sphere().radius * 2.0)
-                        //         {
-                        //             height = height.min(h);
-                        //             // dbg!(height);
                         //             println!("Height 太长，裁剪为: {}", height);
-                        //         }
-                        //     }
-                        // };
-                        //如果有多个loop，都放到 verts 里好了
-                        let extrusion = Box::new(Extrusion {
-                            verts,
-                            height,
-                            ..Default::default()
-                        });
-                        geo_param = extrusion
-                            .convert_to_geo_param()
-                            .unwrap_or(PdmsGeoParam::Unknown);
+                        let extrusion = Box::new(Extrusion { verts, height,..Default::default() });
+                        geo_param = extrusion.convert_to_geo_param().unwrap_or(PdmsGeoParam::Unknown);
                         item_trans = extrusion.get_trans();
                         geo_hash = extrusion.hash_unit_mesh_params();
                     }
@@ -204,12 +185,8 @@ pub async fn gen_loop_geos(
                     },
                 );
                 shape_insts_data.insert_info(target_refno, geos_info);
-
                 if shape_insts_data.inst_cnt() >= SEND_INST_SIZE {
-                    crate::fast_model::shape_save::send_shape_batch(
-                        &sender,
-                        std::mem::take(&mut shape_insts_data),
-                    )
+                    crate::fast_model::shape_save::send_shape_batch(&sender, std::mem::take(&mut shape_insts_data))
                     .await
                     .map_err(|error| {
                         anyhow::anyhow!("send loop shape instances failed: {error}")
@@ -217,7 +194,6 @@ pub async fn gen_loop_geos(
                     // dbg!("Send loop insts data");
                 }
             }
-
             if shape_insts_data.inst_cnt() > 0 {
                 crate::fast_model::shape_save::send_shape_batch(&sender, shape_insts_data)
                     .await
@@ -228,17 +204,12 @@ pub async fn gen_loop_geos(
             }
             Ok::<_, anyhow::Error>(())
         });
-
         handles.push(handle);
     }
     for result in futures::future::join_all(take(&mut handles)).await {
         result??;
     }
-    println!(
-        "处理loops几何体: {} 花费时间: {} ms",
-        loop_owner_cnt,
-        t.elapsed().as_millis()
-    );
+    println!("处理loops几何体: {} 花费时间: {} ms", loop_owner_cnt, t.elapsed().as_millis());
     Ok(true)
 }
 
@@ -255,9 +226,7 @@ mod tests {
             Vec3::new(24450.0, 24450.0, 24450.0),
             Vec3::new(24450.0, 0.0, 0.0),
         ];
-
         let polyline = gen_polyline(&vertices).expect("extreme fillet must remain renderable");
-
         assert!(polyline.vertex_data.len() >= 3);
         assert!(
             polyline
@@ -268,22 +237,14 @@ mod tests {
                     && vertex.bulge.is_finite())
         );
 
-        // 整体断言走生产同款判定路径（T044）：这段原先挂在 `occ` 的 BRep 后端上，
         // 而 CI 口径（ws,gen_model,manifold,project_hd）根本不编它——一条从来不跑的
-        // 断言。现在量的就是 `gen_inst_meshes` 真正用的 manifold 网格。
         #[cfg(feature = "manifold")]
         {
             use aios_core::parsed_data::geo_params_data::PdmsGeoParam;
             use aios_core::prim_geo::Extrusion;
-
-            let param = PdmsGeoParam::PrimExtrusion(Extrusion {
-                verts: vec![vertices],
-                height: 100.0,
-                ..Default::default()
-            });
+            let param = PdmsGeoParam::PrimExtrusion(Extrusion { verts: vec![vertices], height: 100.0,..Default::default() });
             let mesh = crate::fast_model::manifold_tessellate::tessellate_libgm_param(&param)
-                .expect("extrusion must tessellate")
-                .expect("an extrusion is a shape, not the not-a-shape verdict");
+                .expect("extrusion must tessellate").expect("an extrusion is a shape, not the not-a-shape verdict");
             assert!(
                 mesh.vertices
                     .iter()

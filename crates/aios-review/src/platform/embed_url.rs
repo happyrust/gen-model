@@ -1,33 +1,20 @@
 //! `POST /api/review/embed-url`（旧端 `platform_api/embed_url.rs` 逐字搬入）：
 //! PMS 换取带 `user_token` 的三维校审嵌入地址。
-//!
 //! 与旧端的差异：
 //! - **Q5**：前端基址链里「站点注册表 `managed_project_sites::get_site(site_id).viewer_url`」那一级
 //!   换成配置项 `[platform_auth].review_web_base_url`（[`PLATFORM_CONFIG`]），位置不变：
 //!   `extra_parameters.frontend_base_url` → **review_web_base_url** → `Origin` / `Referer` →
-//!   `PLATFORM_CONFIG.frontend_base_url`。
-//! - `review-internal-workflow` 特性按计划 Q7 不移植：`workflow_mode` 只告警忽略、不进 claims。
-//! - `reqwest::Url` → `url::Url`（同一 crate 的再导出）。
 
-use axum::{
-    extract::Json,
-    http::{HeaderMap, StatusCode, header},
-    response::IntoResponse,
-};
+use axum::{ extract::Json, http::{HeaderMap, StatusCode, header}, response::IntoResponse, };
 use log::{info, warn};
 
 use super::super::auth::{Role, create_token, decode_token_unsafe, generate_form_id};
 use super::auth::verify_s2s_token;
 use super::config::PLATFORM_CONFIG;
 use super::review_form::{ensure_review_form_stub, find_task_by_form_id};
-use super::types::{
-    EmbedLineage, EmbedUrlData, EmbedUrlQuery, EmbedUrlRequest, EmbedUrlResponse, ReviewFormSummary,
-};
+use super::types::{EmbedLineage, EmbedUrlData, EmbedUrlQuery, EmbedUrlRequest, EmbedUrlResponse, ReviewFormSummary};
 
-pub async fn get_embed_url(
-    headers: HeaderMap,
-    Json(request): Json<EmbedUrlRequest>,
-) -> impl IntoResponse {
+pub async fn get_embed_url(headers: HeaderMap, Json(request): Json<EmbedUrlRequest>) -> impl IntoResponse {
     let request_form_id = request
         .form_id
         .as_ref()
@@ -62,18 +49,10 @@ pub async fn get_embed_url(
         );
         return (
             StatusCode::UNAUTHORIZED,
-            Json(EmbedUrlResponse {
-                code: 401,
-                message: "unauthorized".to_string(),
-                data: None,
-                url: None,
-            }),
+            Json(EmbedUrlResponse { code: 401, message: "unauthorized".to_string(), data: None, url: None, }),
         );
     }
-    info!(
-        "Embed URL S2S token accepted: project_id={}, user_id={}",
-        request.project_id, request.user_id
-    );
+    info!("Embed URL S2S token accepted: project_id={}, user_id={}", request.project_id, request.user_id);
 
     info!(
         "Embed URL lineage resolution: request_form_id={:?}, token_claim_form_id={:?}, resolved_form_id={:?}",
@@ -85,12 +64,7 @@ pub async fn get_embed_url(
         Err(message) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(EmbedUrlResponse {
-                    code: 400,
-                    message,
-                    data: None,
-                    url: None,
-                }),
+                Json(EmbedUrlResponse { code: 400, message, data: None, url: None, }),
             );
         }
     };
@@ -128,12 +102,7 @@ pub async fn get_embed_url(
             );
             return (
                 status,
-                Json(EmbedUrlResponse {
-                    code: status.as_u16() as i32,
-                    message,
-                    data: None,
-                    url: None,
-                }),
+                Json(EmbedUrlResponse { code: status.as_u16() as i32, message, data: None, url: None, }),
             );
         }
     };
@@ -174,7 +143,6 @@ pub async fn get_embed_url(
                 .and_then(|p| p.get("is_reviewer"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-
             match decode_token_unsafe(&token) {
                 Ok(generated_claims) => {
                     info!(
@@ -196,7 +164,6 @@ pub async fn get_embed_url(
                     );
                 }
             }
-
             let frontend_base_url = resolve_embed_frontend_base_url(&request, &headers);
             let full_url = build_embed_url(
                 frontend_base_url.as_deref().unwrap_or_default(),
@@ -213,7 +180,6 @@ pub async fn get_embed_url(
                 frontend_base_url.as_deref().unwrap_or("<empty>"),
                 summarize_url_for_log(full_url.as_deref()).unwrap_or_else(|| "<none>".to_string())
             );
-
             (
                 StatusCode::OK,
                 Json(EmbedUrlResponse {
@@ -222,10 +188,7 @@ pub async fn get_embed_url(
                     data: Some(EmbedUrlData {
                         relative_path: PLATFORM_CONFIG.frontend_relative_path.clone(),
                         token,
-                        query: EmbedUrlQuery {
-                            form_id: form_id.clone(),
-                            is_reviewer,
-                        },
+                        query: EmbedUrlQuery { form_id: form_id.clone(), is_reviewer, },
                         lineage: EmbedLineage {
                             form_id: form_id.clone(),
                             task_id: existing_task.as_ref().map(|t| t.id.clone()),
@@ -310,10 +273,7 @@ fn extract_extra_parameter<'a>(request: &'a EmbedUrlRequest, key: &str) -> Optio
         .and_then(|value| value.as_str())
 }
 
-fn extract_role_from_extra_parameters<'a>(
-    request: &'a EmbedUrlRequest,
-    key: &str,
-) -> Option<&'a str> {
+fn extract_role_from_extra_parameters<'a>(request: &'a EmbedUrlRequest, key: &str) -> Option<&'a str> {
     extract_extra_parameter(request, key)
 }
 
@@ -374,11 +334,7 @@ fn summarize_url_for_log(url: Option<&str>) -> Option<String> {
         let token_end = tail.find('&').unwrap_or(tail.len());
         let token = &tail[..token_end];
         if !token.is_empty() {
-            let redacted = format!(
-                "{}...({})",
-                token.chars().take(12).collect::<String>(),
-                token.len()
-            );
+            let redacted = format!("{}...({})", token.chars().take(12).collect::<String>(), token.len());
             summarized.replace_range(
                 token_idx + "user_token=".len()..token_idx + "user_token=".len() + token_end,
                 &redacted,
@@ -390,10 +346,7 @@ fn summarize_url_for_log(url: Option<&str>) -> Option<String> {
 }
 
 /// 前端基址取值链（旧端同名函数）；第二级由站点注册表换成配置项（Q5）。
-fn resolve_embed_frontend_base_url(
-    request: &EmbedUrlRequest,
-    headers: &HeaderMap,
-) -> Option<String> {
+fn resolve_embed_frontend_base_url(request: &EmbedUrlRequest, headers: &HeaderMap) -> Option<String> {
     frontend_base_url_from_extra_parameters(request)
         .or_else(configured_review_web_base_url)
         .or_else(|| frontend_origin_from_headers(headers))
@@ -451,11 +404,7 @@ fn normalize_frontend_base_url(value: &str) -> Option<String> {
     }
 
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed).trim();
-    let without_query = without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment)
-        .trim();
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment).trim();
 
     if without_query.is_empty() {
         return None;
@@ -494,12 +443,7 @@ fn normalize_frontend_origin(value: &str) -> Option<String> {
     Some(url.as_str().trim_end_matches('/').to_string())
 }
 
-fn build_embed_url(
-    base_url: &str,
-    relative_path: &str,
-    token: &str,
-    project_id: &str,
-) -> Option<String> {
+fn build_embed_url(base_url: &str, relative_path: &str, token: &str, project_id: &str) -> Option<String> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return None;
@@ -525,11 +469,7 @@ fn validate_embed_role(raw_role: &str) -> Result<Option<String>, String> {
         return Ok(normalized);
     }
 
-    Err(format!(
-        "Invalid role: '{}'. Valid values are: {:?}",
-        raw_role,
-        Role::valid_values()
-    ))
+    Err(format!("Invalid role: '{}'. Valid values are: {:?}", raw_role, Role::valid_values()))
 }
 
 fn normalize_embed_role(role: Option<&str>) -> Option<String> {
@@ -550,15 +490,12 @@ mod tests {
             "Aveva Marine/Sample",
         )
         .expect("url");
-
         assert_eq!(
             url,
             "https://example.com/review/3d-view?user_token=token-123&project_id=Aveva%20Marine%2FSample&output_project=Aveva%20Marine%2FSample"
         );
     }
 
-    /// Q5 配置项走 `normalize_frontend_base_url`：保留路径前缀、去掉 query / fragment / 尾斜杠；
-    /// `Origin` 头走 `normalize_frontend_origin`：只留 origin。两条归一规则与旧端同一份。
     #[test]
     fn review_web_base_url_keeps_path_prefix_while_origin_drops_it() {
         assert_eq!(

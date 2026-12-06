@@ -1,8 +1,6 @@
 //! PBS 树全量重建（计划 `.planning/2026-11-25-pbs-tree`）：一道门、一份回执、清理那一笔事务，以及六段编排。
-//!
 //! 重建是「先清后建」：一笔事务清掉 `pbs` / `pbs_owner` / `pdms_major`，再逐段调 vendor 现成的生成函数从头建。
 //! 接口触发（`POST /api/v1/pbs/rebuild`）与启动开关（`rebuild_ssc_tree`）走同一道门、同一份回执。
-//!
 //! 回执两处：进程内一份给 `/api/v1/health → pbs`；库里一份在 `pbs_build:main.receipt`，存整段 JSON 文本
 //! （与 `room_build:main.reinit_receipt` 同一种存法），重启后读回。「没数」与「0」分开：数不出来的那一格是 `null`。
 
@@ -36,9 +34,7 @@ pub(crate) const TRIGGER_STARTUP: &str = "startup";
 const INTERRUPTED_AT_READ_BACK: &str = "进程在这一次做完之前没了（重启后从库里读回）";
 const DROPPED_UNSETTLED: &str = "没走到收尾就中断了";
 
-// ---------------------------------------------------------------------------
 // 门
-// ---------------------------------------------------------------------------
 
 static REBUILDING: AtomicBool = AtomicBool::new(false);
 
@@ -54,9 +50,7 @@ impl Drop for PbsTicket {
 }
 
 /// 占门。`None` = 已经有一趟在做：接口回 409 `updating`，启动那一趟跳过。
-pub fn try_begin() -> Option<PbsTicket> {
-    try_begin_in(&REBUILDING)
-}
+pub fn try_begin() -> Option<PbsTicket> { try_begin_in(&REBUILDING) }
 
 fn try_begin_in(gate: &'static AtomicBool) -> Option<PbsTicket> {
     gate.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -65,13 +59,9 @@ fn try_begin_in(gate: &'static AtomicBool) -> Option<PbsTicket> {
 }
 
 /// 此刻有没有一趟在做。读接口据此回「重建中」的空树，免得读到半棵。
-pub fn is_running() -> bool {
-    REBUILDING.load(Ordering::Acquire)
-}
+pub fn is_running() -> bool { REBUILDING.load(Ordering::Acquire) }
 
-// ---------------------------------------------------------------------------
 // 配置
-// ---------------------------------------------------------------------------
 
 static DB_OPTION: OnceLock<DbOption> = OnceLock::new();
 
@@ -82,13 +72,9 @@ pub(crate) fn install_db_option(option: &DbOption) {
 }
 
 /// 没存过（进程不是经 `run_app` 起来的）是 `None`，接口回 503 `not_ready`。
-pub fn installed_db_option() -> Option<&'static DbOption> {
-    DB_OPTION.get()
-}
+pub fn installed_db_option() -> Option<&'static DbOption> { DB_OPTION.get() }
 
-// ---------------------------------------------------------------------------
 // 回执
-// ---------------------------------------------------------------------------
 
 /// 做到哪一段；失败时停在失败的那一段。写出来的名字就是 `/health.pbs.reinit.stage` 的值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,11 +120,7 @@ pub struct TableCounts {
 }
 
 impl TableCounts {
-    const ZERO: Self = Self {
-        pbs: Some(0),
-        edges: Some(0),
-        major: Some(0),
-    };
+    const ZERO: Self = Self { pbs: Some(0), edges: Some(0), major: Some(0), };
 
     /// `after` 比 `self` 多出来的行数；两边有一边没数到，那一格就是没数到。
     fn added_by(self, after: Self) -> Self {
@@ -182,9 +164,7 @@ pub struct PbsReceipt {
     pub error: Option<String>,
 }
 
-fn now() -> String {
-    chrono::Local::now().to_rfc3339()
-}
+fn now() -> String { chrono::Local::now().to_rfc3339() }
 
 fn receipt_slot() -> &'static RwLock<Option<PbsReceipt>> {
     static RECEIPT: OnceLock<RwLock<Option<PbsReceipt>>> = OnceLock::new();
@@ -200,9 +180,7 @@ pub fn latest() -> Option<PbsReceipt> {
 }
 
 /// `/api/v1/health → pbs`。只读进程内那份，不查库：`/health` 有时间预算。
-pub fn health() -> serde_json::Value {
-    health_of(latest().as_ref(), is_running())
-}
+pub fn health() -> serde_json::Value { health_of(latest().as_ref(), is_running()) }
 
 fn health_of(receipt: Option<&PbsReceipt>, running: bool) -> serde_json::Value {
     let status = match receipt.map(|receipt| receipt.status) {
@@ -221,7 +199,6 @@ fn health_of(receipt: Option<&PbsReceipt>, running: bool) -> serde_json::Value {
 }
 
 /// 正在做的这一趟。每记一笔，进程内那份就跟着换，`/health` 随时看得到做到哪了；
-/// [`PbsRun::finish_on`] 定结局并落库。
 pub struct PbsRun<'a> {
     slot: &'a RwLock<Option<PbsReceipt>>,
     receipt: PbsReceipt,
@@ -248,9 +225,7 @@ impl Drop for PbsRun<'_> {
 
 impl PbsRun<'static> {
     /// 开张：状态「进行中」、停在 `clear`，进程内那份立刻换成这一份。
-    pub fn open(trigger: &str) -> Self {
-        Self::open_in(receipt_slot(), trigger)
-    }
+    pub fn open(trigger: &str) -> Self { Self::open_in(receipt_slot(), trigger) }
 }
 
 impl<'a> PbsRun<'a> {
@@ -276,9 +251,7 @@ impl<'a> PbsRun<'a> {
         run
     }
 
-    pub(crate) fn receipt(&self) -> &PbsReceipt {
-        &self.receipt
-    }
+    pub(crate) fn receipt(&self) -> &PbsReceipt { &self.receipt }
 
     pub fn enter(&mut self, stage: PbsStage) {
         self.receipt.stage = stage;
@@ -293,18 +266,9 @@ impl<'a> PbsRun<'a> {
     }
 
     /// 一段做完：按段后数到的行数记这一段新增多少，并把它作为当前行数。返回这一段的新增。
-    pub fn note_stage(
-        &mut self,
-        stage: PbsStage,
-        after: TableCounts,
-        duration_ms: u64,
-    ) -> TableCounts {
+    pub fn note_stage(&mut self, stage: PbsStage, after: TableCounts, duration_ms: u64) -> TableCounts {
         let added = self.receipt.counts.unwrap_or_default().added_by(after);
-        self.receipt.stage_counts.push(StageCount {
-            stage,
-            added,
-            duration_ms,
-        });
+        self.receipt.stage_counts.push(StageCount { stage, added, duration_ms, });
         self.receipt.counts = Some(after);
         self.publish();
         added
@@ -325,10 +289,7 @@ impl<'a> PbsRun<'a> {
     /// 把此刻这份写进库里（进段时调），进程中途没了，重启读回的也说得出停在哪一段。写不进去只打声。
     pub async fn checkpoint_on(&self, db: &Surreal<Any>) {
         if let Err(error) = write_receipt_on(db, &self.receipt).await {
-            eprintln!(
-                "[PBS 重建] 回执写不进库（{} 段；/health 照给）: {error:#}",
-                self.receipt.stage.as_str()
-            );
+            eprintln!("[PBS 重建] 回执写不进库（{} 段；/health 照给）: {error:#}", self.receipt.stage.as_str());
         }
     }
 
@@ -354,21 +315,15 @@ impl<'a> PbsRun<'a> {
 
 pub(crate) async fn write_receipt_on(db: &Surreal<Any>, receipt: &PbsReceipt) -> anyhow::Result<()> {
     let text = serde_json::to_string(receipt)?;
-    db.query("UPSERT pbs_build:main SET receipt = $receipt;")
-        .bind(("receipt", text))
-        .await?
-        .check()?;
+    db.query("UPSERT pbs_build:main SET receipt = $receipt;").bind(("receipt", text)).await?.check()?;
     Ok(())
 }
 
 /// 读回库里那份回执。没有那一行、那一格不是文本、解析不了，都按「没有」算；只有库读失败才是 `Err`。
 pub(crate) async fn read_receipt_on(db: &Surreal<Any>) -> anyhow::Result<Option<PbsReceipt>> {
     let mut response = db
-        .query(
-            "SELECT VALUE (IF type::is::string(receipt) THEN receipt ELSE NONE END) FROM pbs_build:main;",
-        )
-        .await?
-        .check()?;
+        .query("SELECT VALUE (IF type::is::string(receipt) THEN receipt ELSE NONE END) FROM pbs_build:main;")
+        .await?.check()?;
     let rows: Vec<Option<String>> = response.take(0)?;
     let Some(text) = rows.into_iter().flatten().next() else {
         return Ok(None);
@@ -388,14 +343,8 @@ pub(crate) async fn restore_at_startup() {
     match read_receipt_on(&aios_core::SUL_DB).await {
         Ok(Some(receipt)) => {
             let receipt = as_read_back(receipt);
-            println!(
-                "[PBS 重建] 读回上一次的回执：{} 开始，结局 {:?}",
-                receipt.started_at, receipt.status
-            );
-            receipt_slot()
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert(receipt);
+            println!("[PBS 重建] 读回上一次的回执：{} 开始，结局 {:?}", receipt.started_at, receipt.status);
+            receipt_slot().write().unwrap_or_else(PoisonError::into_inner).get_or_insert(receipt);
         }
         Ok(None) => {}
         Err(error) => {
@@ -405,7 +354,6 @@ pub(crate) async fn restore_at_startup() {
 }
 
 /// 库里写着「进行中」的那一次，做它的进程已经不在了：改记失败，停在哪一段照留。别的结局原样。
-/// 这样 `/health` 给出的 `running` 只可能来自本进程里活着的那一趟。
 fn as_read_back(mut receipt: PbsReceipt) -> PbsReceipt {
     if receipt.status == PbsStatus::Running {
         receipt.status = PbsStatus::Failed;
@@ -419,9 +367,7 @@ fn as_read_back(mut receipt: PbsReceipt) -> PbsReceipt {
     receipt
 }
 
-// ---------------------------------------------------------------------------
 // 库
-// ---------------------------------------------------------------------------
 
 /// 三张表此刻各有多少行。表还没建算 0。
 pub(crate) async fn count_tables_on(db: &Surreal<Any>) -> anyhow::Result<TableCounts> {
@@ -433,18 +379,13 @@ pub(crate) async fn count_tables_on(db: &Surreal<Any>) -> anyhow::Result<TableCo
                major: (SELECT count() FROM pdms_major GROUP ALL)[0].count ?? 0 \
              };",
         )
-        .await?
-        .check()?;
+        .await?.check()?;
     let counts: Option<TableCounts> = response.take(0)?;
     Ok(counts.unwrap_or_default())
 }
 
 /// 清理：一笔事务里先数后删三张表，同一笔把这一趟的回执写进 `pbs_build:main`。
-///
-/// 回执与清理同进退：提交了，进程此后没了，重启读回的回执也说得出「清过、没建完」；回滚了，三张表和
-/// 库里的旧回执都原样。事务已提交但计数取不出来不算清理失败：那几格如实留空。
 /// 显式 `db` 参数供隔离测试；生产传 `SUL_DB`。
-///
 /// `pbs` / `pbs_owner` 整表 `REMOVE`，不用 `DELETE`：这个 SurrealDB 分支上 RELATE 撞了已有的边 id 不覆盖那条边，
 /// 却照样给自己写出边指针；`DELETE` 删不掉这条指针，节点重建后又挂回来，看着像同一个父节点下挂了两次。
 /// 两张表都没有表定义，下一次写入自动建回。`pdms_major` 还有别的写者，照旧 `DELETE`。
@@ -478,18 +419,10 @@ pub(crate) async fn clear_pbs_tables_on(
     Ok(counts)
 }
 
-// ---------------------------------------------------------------------------
 // 六段编排
-// ---------------------------------------------------------------------------
 
 /// 重建的后台本体：清理 → 专业码 → 固定骨架 → 房间 → 房间专业 → 构件，每段直接调 vendor 现成的函数；
 /// 房间段的房间清单由这里给（在册房间，[`room_list_on`]）。
-///
-/// - 清理没提交：三张表原样，回执点名，结束。
-/// - 清理提交之后整轮不回滚（与房间重建同构）：哪一段没成，库里就停在那一段的样子，回执点名，修好原因再触发。
-/// - 票据最后放：回执落定之后下一次触发才过得了闸。
-///
-/// `db_option` 用启动存下的那份（[`install_db_option`]）；`AiosDBMgr` 只是选项壳，就地造，不重新连库。
 pub async fn run(ticket: PbsTicket, mut run: PbsRun<'static>, db_option: DbOption) -> PbsReceipt {
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     let _stopped = run_stages(db, &mut run, db_option).await;
@@ -499,7 +432,6 @@ pub async fn run(ticket: PbsTicket, mut run: PbsRun<'static>, db_option: DbOptio
 }
 
 /// 启动开关 `rebuild_ssc_tree` 那一趟：与接口同一道门、同一份回执，同步走完。没成只记回执、打一行声，
-/// 不让启动失败：PBS 只影响 PBS 树，不影响模型生成。
 pub(crate) async fn run_at_startup(db_option: &DbOption) {
     let Some(ticket) = try_begin() else {
         eprintln!("[PBS 重建] 已有一趟在做，启动这一趟跳过");
@@ -542,13 +474,7 @@ async fn run_stages(db: &Surreal<Any>, run: &mut PbsRun<'_>, db_option: DbOption
     for note in room_notes {
         run.note_warning(note);
     }
-    run_stage(
-        db,
-        run,
-        PbsStage::RoomMajorNode,
-        set_pbs_room_major_node(&rooms, &mut handles),
-    )
-    .await?;
+    run_stage(db, run, PbsStage::RoomMajorNode, set_pbs_room_major_node(&rooms, &mut handles)).await?;
     run_stage(db, run, PbsStage::ElementNode, async {
         // 构件段按 `fn::room_code(构件)[0]` 拼「房间码 + 专业」找父节点，得和房间段同一口径（hd 版）；
         // 后起的 rs-server 会按目录序重灌磁盘脚本、把它换成 hh 版，开跑前用后端内置的再盖回来。
@@ -562,9 +488,6 @@ async fn run_stages(db: &Surreal<Any>, run: &mut PbsRun<'_>, db_option: DbOption
 }
 
 /// 一段：进段（回执落库一次）→ 调用 → 数三张表、记这一段新增 → 判。
-///
-/// vendor 里有 `unwrap`：调用包一层 `catch_unwind`，panic 记成这一段失败，回执不会停在「进行中」。
-/// 失败了也数一次：停在半路的库里有多少，回执如实说。
 async fn run_stage<T>(
     db: &Surreal<Any>,
     run: &mut PbsRun<'_>,
@@ -616,8 +539,6 @@ enum Verdict {
 }
 
 /// 段后判零写入：vendor 的生成函数写库出错只打印、照样返回 `Ok`，「这一段成了」只能看行数。
-/// 骨架段节点或边一行没写判失败（整棵树挂在骨架上）；其余段一行没写只记 warning——个别项目里房间、
-/// 构件真可能没有，vendor 的输入查询也可能与现库对不上、查空不报错。数不出来的不判。
 fn verdict_of(stage: PbsStage, added: TableCounts) -> Verdict {
     let watched: Vec<(&str, Option<u64>)> = match stage {
         PbsStage::Clear | PbsStage::Done => Vec::new(),
@@ -652,9 +573,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "（不是文本的 panic）".to_owned())
 }
 
-// ---------------------------------------------------------------------------
 // 房间清单
-// ---------------------------------------------------------------------------
 
 /// 房间段的输入：「厂房 → 房间」，连同要进回执的说明（清单从哪来、少了哪些）。
 struct RoomList {
@@ -664,17 +583,13 @@ struct RoomList {
 
 /// 房间清单取常驻房间模型里的在册房间——与房间页签（`/api/v1/spatial/rooms`）同一份。vendor 自己的口径
 /// （ARCH 站点下第三层、带名字的 FRMW）漏掉不在那一层的房间，那些房间里的构件就挂在不存在的父节点下。
-/// 模型不可用（房间体制没启用、还在初始化、失败）时退回 vendor 口径，回执写明原因。
 async fn room_list_on(db: &Surreal<Any>) -> anyhow::Result<RoomList> {
     let availability = crate::fast_model::spatial_rooms::rooms_availability();
     let Some(model) = availability.model else {
         let reason = availability.reason.map(|reason| format!("：{reason}")).unwrap_or_default();
         return Ok(RoomList {
             rooms: query_all_room_name_on(db).await?,
-            notes: vec![format!(
-                "在册房间不可用（{}{reason}），房间清单退回 vendor 口径（ARCH 站点下第三层的 FRMW）",
-                availability.status
-            )],
+            notes: vec![format!("在册房间不可用（{}{reason}），房间清单退回 vendor 口径（ARCH 站点下第三层的 FRMW）", availability.status)],
         });
     };
     let registered: Vec<(RefnoEnum, String)> = model
@@ -696,29 +611,18 @@ struct RoomFrmwRow {
 
 /// 在册房间（房间 FRMW + 房号）→「厂房 → 房间」。FRMW 的名字与 `/BPENCODEID` 从库里读，房间码用 vendor 的
 /// `room_code_of`——构件段按 `fn::room_code` 找父节点，两边必须是同一个码；厂房是名字去掉首字符后按 `-` 切的首段。
-/// 库里读不到名字的房间不进清单（库里也不会有构件的房间码指向它），回执点名。
-async fn registered_room_list_on(
-    db: &Surreal<Any>,
-    registered: &[(RefnoEnum, String)],
-) -> anyhow::Result<RoomList> {
+async fn registered_room_list_on(db: &Surreal<Any>, registered: &[(RefnoEnum, String)]) -> anyhow::Result<RoomList> {
     let mut rooms: HashMap<String, BTreeSet<RoomInfo>> = HashMap::new();
     if registered.is_empty() {
-        return Ok(RoomList {
-            rooms,
-            notes: Vec::new(),
-        });
+        return Ok(RoomList { rooms, notes: Vec::new(), });
     }
     let keys = registered
         .iter()
         .map(|(refno, _)| refno.to_pe_key())
-        .collect::<Vec<_>>()
-        .join(",");
+        .collect::<Vec<_>>().join(",");
     let mut response = db
-        .query(format!(
-            "SELECT id, name, fn::get_uda_value(id, '/BPENCODEID') AS uda FROM [{keys}];"
-        ))
-        .await?
-        .check()?;
+        .query(format!("SELECT id, name, fn::get_uda_value(id, '/BPENCODEID') AS uda FROM [{keys}];"))
+        .await?.check()?;
     let rows: Vec<RoomFrmwRow> = response.take(0)?;
     let frmws: HashMap<RefU64, RoomFrmwRow> = rows.into_iter().map(|row| (row.id.refno(), row)).collect();
     let mut unnamed = Vec::new();
@@ -757,14 +661,11 @@ async fn registered_room_list_on(
 mod tests {
     use super::*;
 
-    fn leaked_gate() -> &'static AtomicBool {
-        Box::leak(Box::new(AtomicBool::new(false)))
-    }
+    fn leaked_gate() -> &'static AtomicBool { Box::leak(Box::new(AtomicBool::new(false))) }
 
     async fn mem_db(name: &str) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://")
-            .await
-            .expect("new isolated memory database");
+            .await.expect("new isolated memory database");
         db.use_ns("pbs_rebuild").use_db(name).await.expect("fixture namespace and database");
         db
     }
@@ -802,18 +703,15 @@ mod tests {
         let idle = health_of(None, false);
         assert_eq!(idle["status"], "idle");
         assert!(idle["reinit"].is_null(), "从没跑过是 null");
-
         let mut receipt = running_receipt();
         assert_eq!(health_of(Some(&receipt), true)["status"], "running");
         assert_eq!(health_of(None, true)["status"], "running", "门在跑就是 running");
-
         receipt.status = PbsStatus::Done;
         receipt.stage = PbsStage::Done;
         let done = health_of(Some(&receipt), false);
         assert_eq!(done["status"], "done");
         assert_eq!(done["reinit"]["trigger"], "api");
         assert_eq!(done["reinit"]["stage"], "done");
-
         receipt.status = PbsStatus::Failed;
         receipt.stage = PbsStage::RoomMajorNode;
         receipt.failed_stage = Some(PbsStage::RoomMajorNode);
@@ -896,10 +794,7 @@ mod tests {
              RELATE pbs:1->pbs_owner:[pbs:0, 0]->pbs:0; \
              CREATE pdms_major:1 SET noun = 'SITE'; CREATE pdms_major:2 SET noun = 'ZONE';",
         )
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
+        .await.unwrap().check().unwrap();
         assert_eq!(
             count_tables_on(&db).await.unwrap(),
             TableCounts { pbs: Some(2), edges: Some(1), major: Some(2) }
@@ -927,16 +822,10 @@ mod tests {
             "CREATE pbs:0 SET name = '/*'; CREATE pdms_major:1 SET noun = 'SITE'; \
              DEFINE FIELD receipt ON pbs_build ASSERT $value = NONE OR $value CONTAINS 'old';",
         )
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
+        .await.unwrap().check().unwrap();
         let mut fresh = running_receipt();
         fresh.trigger = "fresh".to_owned();
-        assert!(
-            clear_pbs_tables_on(&db, &fresh).await.is_err(),
-            "回执写不进去，整笔不提交"
-        );
+        assert!(clear_pbs_tables_on(&db, &fresh).await.is_err(), "回执写不进去，整笔不提交");
         assert_eq!(
             count_tables_on(&db).await.unwrap(),
             TableCounts { pbs: Some(1), edges: Some(0), major: Some(1) },
@@ -961,11 +850,7 @@ mod tests {
         assert_eq!(verdict_of(PbsStage::MajorCode, some), Verdict::Warn(
             "major-code 段 pdms_major 一行没写：要么这一段的输入查空（项目里没有，或 vendor 的查询与现库对不上），要么写库出错被吞（vendor 只打印、不返回错误），看后端日志".to_owned()
         ));
-        assert_eq!(
-            verdict_of(PbsStage::FixedNode, TableCounts::default()),
-            Verdict::Wrote,
-            "数不出来的不判"
-        );
+        assert_eq!(verdict_of(PbsStage::FixedNode, TableCounts::default()), Verdict::Wrote, "数不出来的不判");
     }
 
     #[tokio::test]
@@ -975,9 +860,7 @@ mod tests {
         let mut run = PbsRun::open_in(&slot, TRIGGER_API);
         run.note_cleared(TableCounts::ZERO);
         let work = async {
-            db.query("CREATE pbs:0; CREATE pbs:1; RELATE pbs:1->pbs_owner:[pbs:0, 0]->pbs:0;")
-                .await?
-                .check()?;
+            db.query("CREATE pbs:0; CREATE pbs:1; RELATE pbs:1->pbs_owner:[pbs:0, 0]->pbs:0;").await?.check()?;
             anyhow::Ok(7)
         };
         let value = run_stage(&db, &mut run, PbsStage::FixedNode, work).await;
@@ -1017,7 +900,6 @@ mod tests {
         assert_eq!(run_stage(&db, &mut run, PbsStage::MajorCode, missing).await, Err(()));
         assert_eq!(run.receipt().failed_stage, Some(PbsStage::MajorCode));
         assert_eq!(run.receipt().error.as_deref(), Some("缺 resource/ssc_level.xlsx"));
-
         let slot = RwLock::new(None);
         let mut run = PbsRun::open_in(&slot, TRIGGER_API);
         let panics = async {
@@ -1038,10 +920,7 @@ mod tests {
         let lib = include_str!("../lib.rs");
         assert!(!lib.contains("set_pbs_"), "lib.rs 不再直接调 PBS 生成函数，只经 pbs_rebuild");
         assert!(!lib.contains("set_pdms_major_code"), "专业码那一段也归 pbs_rebuild");
-        assert!(
-            lib.contains("pbs_rebuild::run_at_startup("),
-            "启动开关那段走 pbs_rebuild 的同一道门、同一份回执"
-        );
+        assert!(lib.contains("pbs_rebuild::run_at_startup("), "启动开关那段走 pbs_rebuild 的同一道门、同一份回执");
         assert!(lib.contains("pbs_rebuild::install_db_option("), "接口触发用启动那份配置");
         assert!(lib.contains("pbs_rebuild::restore_at_startup()"), "重启后读回上一次回执");
     }
@@ -1068,26 +947,15 @@ mod tests {
             RELATE pe:⟨24381_2002⟩->pe_owner->pe:⟨24381_1002⟩;
             "#,
         )
-        .await
-        .expect("seed")
-        .check()
-        .expect("seed statements");
-        let rooms = aios_core::room::algorithm::query_all_room_name_on(&db)
-            .await
-            .expect("room query");
+        .await.expect("seed").check().expect("seed statements");
+        let rooms = aios_core::room::algorithm::query_all_room_name_on(&db).await.expect("room query");
         let found = rooms
             .iter()
             .flat_map(|(factory, set)| set.iter().map(move |room| (factory.clone(), room.name.clone(), room.code.clone())))
             .collect::<Vec<_>>();
-        assert_eq!(
-            found,
-            vec![("1RX".to_owned(), "R512".to_owned(), "1RX-R512".to_owned())],
-            "没名字的 FRMW 不算房间；房间码是「厂房-房间号」"
-        );
+        assert_eq!(found, vec![("1RX".to_owned(), "R512".to_owned(), "1RX-R512".to_owned())], "没名字的 FRMW 不算房间；房间码是「厂房-房间号」");
     }
 
-    /// 房间段的清单取在册房间，不看 ARCH 站点那一层：名字取库里 FRMW 的 `name`，`/BPENCODEID` 有值（不是 `unset`）
-    /// 就是房间码，否则「厂房-房号」；库里没有的在册房间不进清单、回执点名。
     #[tokio::test]
     async fn the_room_list_is_the_registered_rooms_coded_like_single_room_code() {
         let db = mem_db("registered_room_list").await;
@@ -1101,19 +969,14 @@ mod tests {
             CREATE pe:⟨24381_5113⟩ SET noun = 'FRMW', name = '/1LR-RM05-L510', bpencodeid = 'unset';
             "#,
         )
-        .await
-        .expect("seed")
-        .check()
-        .expect("seed statements");
+        .await.expect("seed").check().expect("seed statements");
         let registered = [
             (RefnoEnum::from("24381_1001"), "R162".to_owned()),
             (RefnoEnum::from("24381_5112"), "L509".to_owned()),
             (RefnoEnum::from("24381_5113"), "L510".to_owned()),
             (RefnoEnum::from("24384_26248"), "R972".to_owned()),
         ];
-        let list = registered_room_list_on(&db, &registered)
-            .await
-            .expect("room list");
+        let list = registered_room_list_on(&db, &registered).await.expect("room list");
         let mut found = list
             .rooms
             .iter()
@@ -1137,10 +1000,6 @@ mod tests {
             "在册房间都进清单（不在 ARCH 站点下也进）；UDA 有值用 UDA，unset 与没有都按「厂房-房号」"
         );
         assert_eq!(list.notes.len(), 1, "{:?}", list.notes);
-        assert!(
-            list.notes[0].contains("24384_26248"),
-            "库里没有的在册房间点名：{:?}",
-            list.notes
-        );
+        assert!(list.notes[0].contains("24384_26248"), "库里没有的在册房间点名：{:?}", list.notes);
     }
 }

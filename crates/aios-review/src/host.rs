@@ -25,9 +25,7 @@ fn non_blank(value: Option<&String>) -> Option<&str> {
 }
 
 impl ReviewAuthConfig {
-    pub fn enabled(&self) -> bool {
-        self.enabled.unwrap_or(true)
-    }
+    pub fn enabled(&self) -> bool { self.enabled.unwrap_or(true) }
 
     pub fn debug_project_id(&self) -> &str {
         non_blank(self.debug_project_id.as_ref()).unwrap_or(DEFAULT_REVIEW_DEBUG_PROJECT_ID)
@@ -37,9 +35,7 @@ impl ReviewAuthConfig {
         non_blank(self.debug_user_id.as_ref()).unwrap_or(DEFAULT_REVIEW_DEBUG_USER_ID)
     }
 
-    pub fn debug_role(&self) -> &str {
-        non_blank(self.debug_role.as_ref()).unwrap_or(DEFAULT_REVIEW_DEBUG_ROLE)
-    }
+    pub fn debug_role(&self) -> &str { non_blank(self.debug_role.as_ref()).unwrap_or(DEFAULT_REVIEW_DEBUG_ROLE) }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -50,17 +46,13 @@ pub struct PlatformAuthConfig {
 }
 
 impl PlatformAuthConfig {
-    pub fn enabled(&self) -> bool {
-        self.enabled.unwrap_or(true)
-    }
+    pub fn enabled(&self) -> bool { self.enabled.unwrap_or(true) }
 
     pub fn debug_token(&self) -> &str {
         self.debug_token.as_deref().unwrap_or_default()
     }
 
-    pub fn review_web_base_url(&self) -> Option<&str> {
-        non_blank(self.review_web_base_url.as_ref())
-    }
+    pub fn review_web_base_url(&self) -> Option<&str> { non_blank(self.review_web_base_url.as_ref()) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,9 +70,7 @@ impl StoreMode {
         Self::Mem
     }
 
-    pub fn is_durable(self) -> bool {
-        matches!(self, Self::RocksDb)
-    }
+    pub fn is_durable(self) -> bool { matches!(self, Self::RocksDb) }
 
     pub fn as_str(self) -> &'static str {
         match self {

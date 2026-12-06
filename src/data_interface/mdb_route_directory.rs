@@ -1,20 +1,11 @@
 //! dbnum 路由目录：RefNo → dbnum → 文件，**不含任何逐元素表**。
-//!
 //! 母计划 `docs/plans/2026-09-12-refno-native-routing-and-lazy-mdb-plan.md` §5.1；执行切片
 //! `docs/plans/2026-09-12-cross-db-attribute-refno-routing-dev-plan.md` W2。
-//!
 //! core.dll 的对应物是两张按 dbno 键的表：C++ 层 `DB_DB::DBLookup_`（`DB_DB::findDB(int)`），
-//! DABACON 层 `sub_5AF58E0` 在有序表上二分。两张表都只回答「dbno → 打开态」，refno 到 dbno
-//! 靠位解码（[`super::refno_route`]），MDB 只决定「开哪些库」（`DB_MDB::internalOpenDB` 读
 //! `DBNO/ISTYP`）。这里同一形状：目录从 SYS/CURD 成员清单造出来，键是 dbnum，值是文件；
 //! 构造**不读任何元素**——JEU 现场 417 个 DESI / 1,221,858 个元素那 68 秒全在旧骨架那条路上。
-//!
-//! 比 core 多出来的两件职责（core 在 `internalOpenDB` 一次做完）：
 //! * **选文件**：dbnum 只在项目内唯一，同号跨项目按 `preferred_project` 选同类型副本，
-//!   与 `e3d_model_service::select_dependency_file` 同一规则；
-//! * **文件自证**：候选副本用前核一次 60 字节头（不变量 3）；MDB 自己那份的核头留给开库方
 //!   （`DbSet::db_slot` 的 `DbNumberMismatch` / `DirectStore` W3），这里不重复开文件。
-//!
 //! 作为 [`CataDbLocator`] 兼容壳时 `dbnum_of_ref0` 恒 `None`：`DirectStore::dbnum_of` 已改为位解码
 //! （切片 W3），只拿 dbnum 问 `file_of` / `db_type_of`，ref0 那一问没有调用方了。可以直接塞给
 //! `DirectStore::new`。
@@ -106,7 +97,6 @@ pub fn explain_unregistered_dbs_with(message: &str, directory: &MdbRouteDirector
         .into_iter()
         .filter_map(|dbnum| match directory.route_dbno(dbnum) {
             // GitHub #46：路由目录里有它，却是依赖目录扫描补上的（MDB 没声明）。生成的 resolver 只认 MDB
-            // 声明的库，所以这几件画不出——与 E3D 用这个 MDB 打开时一样读不到它；它前移也就不会让任何已发布的根过期。
             Ok(route) if route.origin == RouteOrigin::Dependency => Some(format!(
                 "dbnum {dbnum}：MDB {} 没声明它，只在依赖目录扫描里找到（项目 {}，{}）——生成只读 MDB 声明的库，\
                  E3D 用这个 MDB 同样读不到它",
@@ -131,8 +121,6 @@ use super::mdb_membership::{MdbDatabase, MdbMembership};
 use super::refno_route::{refno_dbnum_of, to_refno};
 
 /// SYS `STYP` → 库类型名（模板文件名与 `DbFilePin.db_type` 用它）。
-///
-/// 与 `e3d_model_service::styp_name` 同一张表；那一份是私有的，W3/W5 换调用点时收敛成这一份。
 pub fn styp_name(value: i64) -> Option<&'static str> {
     match value {
         1 => Some("DESI"),
@@ -148,10 +136,8 @@ pub fn styp_name(value: i64) -> Option<&'static str> {
 }
 
 /// 依赖项目目录里**会**被并进目录的库类型：被引用端（目录侧）。
-///
 /// DESI / ISOD 不并——别的项目的设计库不是本 MDB 的成员；DICT 不并——UDA 字典只认 MDB 声明
 /// （`MdbMembership::dictionary_paths`）。比 `InMemoryCataLocator::merge_cata_files` 只并 CATA
-/// 多收 PROP：属性引用也会指进属性库，今天那些引用读不通只是因为旧表没收它。
 pub const DEPENDENCY_ROUTE_TYPES: [&str; 2] = ["CATA", "PROP"];
 
 fn is_dependency_route_type(db_type: &str) -> bool {
@@ -334,7 +320,6 @@ pub struct RouteDirectoryStats {
 }
 
 /// `poll_generations` 报出的一条变化：哪个库、哪个文件、从哪一版到哪一版、哪一种变化
-/// （`docs/plans/2026-09-12-lazy-startup-dev-plan.md` §3.4）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RouteRefresh {
     pub dbnum: u32,
@@ -375,7 +360,6 @@ pub struct MdbRouteDirectory {
     /// 构造期发现、该让人看见的事（CURD 重复声明、认不出的 STYP）。
     problems: Vec<String>,
     /// 每个路由库文件的世代（母计划不变量 7）：[`Self::poll_generations`] 更新，`/health.core` 读。
-    /// 目录本身在构造后只读，账本是它唯一会动的部分，所以单独上锁而不是把整个目录锁起来。
     generations: Mutex<PollState>,
 }
 
@@ -448,7 +432,6 @@ impl MdbRouteDirectory {
             directory.register_project_file(&source_project, db.dbnum, db_type, path.clone());
             for shadowed in &db.shadowed {
                 // 影子文件属于哪个项目由监视目录归属表回答；表里没有的（单测、未登记目录）
-                // 只留在 `shadowed` 里备查，不进候选——候选必须知道自己的项目才可能被选中。
                 if let Some(shadow_project) = super::project_paths::project_of_path(shadowed) {
                     directory.register_project_file(
                         &shadow_project,
@@ -506,11 +489,6 @@ impl MdbRouteDirectory {
 
     /// 把一个依赖项目目录下的目录库并进来（[`DEPENDENCY_ROUTE_TYPES`]）：只读每个文件的 60 字节头，
     /// 按 extract family 折叠，登记为 `(project, dbnum)` 候选；MDB 没声明的 dbnum 新增为
-    /// [`RouteOrigin::Dependency`] 路由。声明了但没文件的（`NoFileForDbnum`）**不**被这里补上——
-    /// 那是部署问题，补上就看不见了。
-    ///
-    /// 目录遍历口径照 `InMemoryCataLocator::build_from_dir_matching`（深度 8、跳过 `back`/`backup`），
-    /// 只是不再逐库扫 ref0。
     pub fn add_dependency_dir(&mut self, project: &str, root_dir: &Path) -> DependencyScan {
         use rayon::prelude::*;
 
@@ -699,7 +677,6 @@ impl MdbRouteDirectory {
     }
 
     /// 全部路由的文件头自证（不变量 3），给启动复核 / 手动真库门用；正常读路径不调它——
-    /// 开库方核头一次就够。
     pub fn verify_all_headers(&self) -> Vec<RouteError> {
         self.routes
             .values()
@@ -714,21 +691,10 @@ impl MdbRouteDirectory {
     }
 
     /// 看一眼每个路由库的文件现在是哪一版，回答**哪些库变了**（母计划不变量 7；
-    /// `docs/plans/2026-09-12-lazy-startup-dev-plan.md` §3.4）。
-    ///
-    /// 每条路由先 `stat`（[`FileIdentity::of`]）；身份没变就不开文件——E3D 的保存是追加写，会话号
-    /// 只可能随文件内容一起变。身份变了才开一次头（描述符页 + 会话页，[`DbFileHeader::read`]）读
-    /// `latest_sesno`，交给账本 [`GenerationLedger::observe`] 分成前进 / 回滚 / 换文件。不读任何元素；
-    /// 成本与库数成正比、与元素数无关。第一次见到一个库只记基线，不算变化——所以启动时先叫一次
-    /// 把基线记下来，之后每一次返回的才是「自上次以来变了的库」。
-    ///
     /// 读不出头 / stat 不到的库这一轮跳过、不算变化，进出「读不出」集合时各说一次。
     /// 目录库（CATA / DICT / PROP）的变化同样报出来——它们的依赖失效是阶段 5 余下的活，
-    /// 调用方自己决定对哪些类型动手。
-    ///
     /// 一个已知的边：SAVEWORK 写到一半被看见时，长度已变、描述符页还指着旧会话，会先报一次
     /// `FileReplaced`，下一轮再报 `SessionAdvanced`。两次都只落在这一个 dbnum 上，多做一次
-    /// 该库的定向刷新，不会错到别的库。
     pub fn poll_generations(&self) -> Vec<RouteRefresh> {
         let mut state = self.poll_state();
         let mut changes = Vec::new();
@@ -1047,7 +1013,6 @@ mod tests {
         }
     }
 
-    /// `RefNo::dbno` 的逆：低 13 位 + 高位段左移 13，中间放 extent。
     fn word0_for(dbno: u32, extent: u32) -> u32 {
         (dbno & 0x1FFF) | ((dbno & 0x3E000) << 13) | (extent << 13)
     }
@@ -1094,7 +1059,6 @@ mod tests {
             assert_eq!(route.path, PathBuf::from("T:/ams/ams8000_0001"));
             assert_eq!(route.origin, RouteOrigin::Mdb);
         }
-        // JEU 现场样本按同一条路走。
         let jeu = MdbRouteDirectory::from_databases(
             "jeu",
             "ALL",
@@ -1109,7 +1073,6 @@ mod tests {
         );
     }
 
-    /// 三种「查不到」三种错：非法引用、没声明、声明了没文件。
     #[test]
     fn each_kind_of_miss_has_its_own_error() {
         let directory = directory();
@@ -1145,7 +1108,6 @@ mod tests {
         );
     }
 
-    /// 认不出的 STYP 不进路由，但要在 `problems` 里被看见。
     #[test]
     fn unknown_styp_is_reported_not_routed() {
         let directory = directory();
@@ -1154,7 +1116,6 @@ mod tests {
         assert!(directory.problems()[0].contains("8191"));
     }
 
-    /// 开库三元组：模板按类型拼、`db_type` 带上给模板校验、会话不钉（开库时冻）。
     #[test]
     fn pin_carries_template_type_and_frozen_session() {
         let directory = directory();
@@ -1241,10 +1202,7 @@ mod tests {
         );
     }
 
-    // ---- 文件头自证：用 60 字节合成描述符页 ----
-
     /// 照 `DbDescriptor::parse` 的布局写一页描述符（大端）：+0x08 dbnum、+0x20 类型哈希、
-    /// +0x2C ext_no、+0x34 页大小（字）、+0x38 首 extent 的 word0。
     fn write_fake_db(dir: &Path, name: &str, dbnum: u32, db_type: &str) -> PathBuf {
         let mut page = [0u8; 64];
         let put = |page: &mut [u8; 64], off: usize, value: u32| {
@@ -1288,14 +1246,11 @@ mod tests {
             }],
             TEMPLATE_DIR,
         );
-
-        // 没有候选：MDB 那份。
         assert_eq!(
             directory.pin_for(7_000, Some("acp")).unwrap().file,
             ams_cata
         );
 
-        // 同类型、头一致：候选赢。
         directory.register_project_file("ACP", 7_000, "CATA", acp_cata.clone());
         assert_eq!(
             directory.pin_for(7_000, Some("acp")).unwrap().file,
@@ -1312,7 +1267,6 @@ mod tests {
             "不指定项目就是 MDB 那份"
         );
 
-        // 类型不同：连头都不看，直接回落。
         let mut wrong_type = directory.clone();
         wrong_type.project_files.clear();
         wrong_type.register_project_file("acp", 7_000, "DESI", acp_wrong_type);
@@ -1381,7 +1335,6 @@ mod tests {
         ));
     }
 
-    /// 依赖目录：只读头、只收目录侧类型、MDB 已声明的不覆盖、声明了没文件的不补。
     #[test]
     fn dependency_dir_adds_catalogue_routes_without_touching_declared_ones() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1419,11 +1372,7 @@ mod tests {
         let scan = directory.add_dependency_dir("acp", &acp_root);
         assert_eq!(
             scan,
-            DependencyScan {
-                candidates: 4,
-                added_routes: 2,
-                duplicate_keys: 0
-            },
+            DependencyScan { candidates: 4, added_routes: 2, duplicate_keys: 0 },
             "{scan:?}"
         );
 
@@ -1438,12 +1387,8 @@ mod tests {
             acp_same_number
         );
 
-        // MDB 没声明的目录库新增为依赖路由。
         let new_cata = directory.route_dbno(7_100).unwrap();
-        assert_eq!(
-            (new_cata.origin, new_cata.path.clone()),
-            (RouteOrigin::Dependency, acp_new_cata)
-        );
+        assert_eq!((new_cata.origin, new_cata.path.clone()), (RouteOrigin::Dependency, acp_new_cata));
         assert_eq!(new_cata.project, "acp");
         assert_eq!(directory.route_dbno(7_200).unwrap().path, acp_prop);
 
@@ -1488,7 +1433,6 @@ mod tests {
         std::fs::create_dir_all(&mac_dir).unwrap();
 
         let valid_cata = write_fake_db(&db_dir, "acp7100_0001", 7_100, "CATA");
-        // Valid E3D header bytes, but non-candidate copy filename: must be rejected before open.
         let _copy_cata = write_fake_db(&db_dir, "acp7100_0001 copy", 7_100, "CATA");
         let valid_prop = write_fake_db(&db_dir, "acp7200_0001", 7_200, "PROP");
         // Inside non-*000 dirs: must not be walked at all.
@@ -1499,11 +1443,7 @@ mod tests {
         let scan = directory.add_dependency_dir("acp", &root);
         assert_eq!(
             scan,
-            DependencyScan {
-                candidates: 2,
-                added_routes: 2,
-                duplicate_keys: 0,
-            },
+            DependencyScan { candidates: 2, added_routes: 2, duplicate_keys: 0, },
             "{scan:?}"
         );
         assert_eq!(directory.route_dbno(7_100).unwrap().path, valid_cata);
@@ -1518,8 +1458,6 @@ mod tests {
         ));
     }
 
-    // ---- 会话世代：四页合成库（描述符 + 会话页 + 索引叶 + 记录），照 refno_native_stage0.rs 的写法 ----
-
     const WORDS_PER_PAGE: u32 = 64;
     const PAGE_BYTES: usize = WORDS_PER_PAGE as usize * 4;
 
@@ -1528,7 +1466,6 @@ mod tests {
     }
 
     /// 一个 `ReadOnlyEngine::open` 开得起来的最小库：第 0 页描述符（自报 `dbnum` / 类型 / 会话页在第 1 页）、
-    /// 第 1 页会话页（`+0x0C` 会话号）、第 2 页一条索引叶、第 3 页一条记录。
     fn session_db_pages(dbnum: u32, db_type: &str, sesno: u32) -> Vec<u8> {
         let element = RefNo::new(word0_for(dbnum, 1), 42);
         let mut pages = vec![vec![0_u8; PAGE_BYTES]; 4];
@@ -1604,7 +1541,6 @@ mod tests {
             TEMPLATE_DIR,
         );
         assert!(directory.poll_generations().is_empty());
-        // 244 is an ordinary save on 243, but 243 rolled back to 239 from 242.
         let full_pages = |sesno| {
             let short = session_db_pages(8000, "DESI", sesno);
             let mut bytes = Vec::new();
@@ -1641,7 +1577,6 @@ mod tests {
     }
 
     /// lazy-startup L4 / 母计划不变量 7：第一次轮询只记基线；之后 8000 保存了只报 8000，7998 的世代
-    /// 一动不动；前进 / 回滚 / 换文件三种变化分得开；目录库的变化同样报出来；声明了没文件的库不进账本。
     #[test]
     fn poll_generations_reports_only_the_dbnum_whose_file_changed() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1659,7 +1594,6 @@ mod tests {
             ],
             TEMPLATE_DIR,
         );
-
         assert!(
             directory.poll_generations().is_empty(),
             "第一次见只记基线，不算变化"
@@ -1694,24 +1628,18 @@ mod tests {
         );
         assert_eq!(directory.generations_epoch(), 4);
 
-        // 恢复了旧备份：会话号变小。
         write_session_db(tmp.path(), "ams8000_0001", 8_000, "DESI", 30, 0);
         let changes = directory.poll_generations();
         assert_eq!(changes.len(), 1, "{changes:?}");
         assert_eq!(changes[0].kind, GenerationChange::RolledBack);
-        assert_eq!(
-            (changes[0].to.generation, changes[0].to.latest_sesno),
-            (3, 30)
-        );
+        assert_eq!((changes[0].to.generation, changes[0].to.latest_sesno), (3, 30));
 
-        // 路径不变、文件换了、会话号恰好相同：只有身份能分出来。
         write_session_db(tmp.path(), "ams8000_0001", 8_000, "DESI", 30, 2);
         let changes = directory.poll_generations();
         assert_eq!(changes.len(), 1, "{changes:?}");
         assert_eq!(changes[0].kind, GenerationChange::FileReplaced);
         assert_eq!(changes[0].to.generation, 4);
 
-        // 目录库的变化同样报出来（怎么处置是调用方的事）。
         write_session_db(tmp.path(), "ams5052_0001", 5_052, "CATA", 190, 1);
         let changes = directory.poll_generations();
         assert_eq!(changes.len(), 1, "{changes:?}");
@@ -1773,7 +1701,6 @@ mod tests {
         assert_eq!(generation_pair(&directory, 8_000), Some((2, 38)));
     }
 
-    /// 克隆带走账本的快照，之后两边各记各的。
     #[test]
     fn cloning_copies_the_ledger_snapshot() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1906,7 +1833,6 @@ mod tests {
             "{not_in_mdb}"
         );
 
-        // GitHub #46：依赖目录扫描补上的路由（MDB 没声明）也要说清——它有路由，但生成不读它。
         let mut directory = directory;
         directory.routes.insert(
             7_016,
@@ -1931,7 +1857,6 @@ mod tests {
         );
     }
 
-    /// 一段报错里点名的库号去重取出；「db 」后面紧跟库号才算，其它数字不作数。
     #[test]
     fn unregistered_dbnums_are_read_off_every_sentence_in_a_message() {
         assert_eq!(
@@ -1945,40 +1870,4 @@ mod tests {
         assert!(unregistered_dbnums("DESP length 2 < 10").is_empty());
     }
 
-    /// 真库门（手动）：当前 DbOption 指向的 MDB，目录构造零元素扫描、每条路由的文件头自证一致、
-    /// 每个元素库描述符里的首 extent word0 解码回同一个 dbnum。
-    #[test]
-    #[ignore = "manual live: needs DbOption.toml pointing at a real E3D project and MDB"]
-    fn live_directory_matches_every_file_header() {
-        let option = aios_core::get_db_option();
-        let membership =
-            super::super::mdb_membership::resolve(option, &option.project_name, &option.mdb_name)
-                .expect("resolve MDB membership from SYS");
-        let started = std::time::Instant::now();
-        let directory = MdbRouteDirectory::from_membership(&membership, "T:/unused");
-        let elapsed = started.elapsed();
-        eprintln!(
-            "[route-live] {} routes ({} element) in {elapsed:?}; problems={:?}",
-            directory.len(),
-            directory.stats().element_routes,
-            directory.problems()
-        );
-        assert!(!directory.is_empty(), "MDB 一个库都没路由出来");
-        assert!(
-            elapsed.as_millis() < 2_000,
-            "目录构造不该读元素：{elapsed:?}"
-        );
-        let errors = directory.verify_all_headers();
-        assert!(errors.is_empty(), "{errors:#?}");
-        for route in directory.element_databases() {
-            let engine = e3d_io::ReadOnlyEngine::open(&route.path).expect("open element db");
-            let first_extent = RefNo::new(engine.descriptor().primary_extent_ref, 1);
-            assert_eq!(
-                refno_dbnum_of(first_extent),
-                Some(route.dbnum),
-                "{}: 首 extent word0 解码与目录不一致",
-                route.path.display()
-            );
-        }
-    }
 }

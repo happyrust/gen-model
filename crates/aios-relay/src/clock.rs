@@ -13,13 +13,9 @@ pub trait Clock: Send + Sync + 'static {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now_utc(&self) -> DateTime<Utc> {
-        Utc::now()
-    }
+    fn now_utc(&self) -> DateTime<Utc> { Utc::now() }
 
-    fn now_mono(&self) -> tokio::time::Instant {
-        tokio::time::Instant::now()
-    }
+    fn now_mono(&self) -> tokio::time::Instant { tokio::time::Instant::now() }
 }
 
 #[derive(Debug)]
@@ -29,9 +25,7 @@ pub struct ManualClock {
 
 impl ManualClock {
     pub fn new(start: DateTime<Utc>) -> Self {
-        Self {
-            utc: Mutex::new(start),
-        }
+        Self { utc: Mutex::new(start), }
     }
 
     pub fn set(&self, at: DateTime<Utc>) {
@@ -46,20 +40,12 @@ impl ManualClock {
 }
 
 impl Clock for ManualClock {
-    fn now_utc(&self) -> DateTime<Utc> {
-        *self.utc_guard()
-    }
+    fn now_utc(&self) -> DateTime<Utc> { *self.utc_guard() }
 
-    fn now_mono(&self) -> tokio::time::Instant {
-        tokio::time::Instant::now()
-    }
+    fn now_mono(&self) -> tokio::time::Instant { tokio::time::Instant::now() }
 }
 
 /// 线格式与 `state.json` 用的时刻：RFC 3339，UTC。
-pub fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339()
-}
+pub fn now_rfc3339() -> String { Utc::now().to_rfc3339() }
 
-pub fn fmt_ts(at: DateTime<Utc>) -> String {
-    at.to_rfc3339()
-}
+pub fn fmt_ts(at: DateTime<Utc>) -> String { at.to_rfc3339() }

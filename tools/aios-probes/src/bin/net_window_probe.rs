@@ -1,28 +1,12 @@
 //! 净窗口收集器取证探针：跑一遍生产收集器，再让 **E3D TTY** 判它收得对不对。
-//!
 //! 探针自己不是尺子。它做两件事：
-//!
 //! 1. **记账**：`IncrementPipeline::collect_window`（→ `e3d_collector::collect_net_window`，
 //!    e3d-io 索引双根差分 + 两端 `to_named_attmap` → `diff_ele_data`）在
 //!    `(db 文件, base+1..=target)` 上看见的操作流，每 refno 一条 `Add` / `Deleted` / `Modified`；
-//! 2. **判据**：`--tty` 开**一个只读 E3D 会话**，逐 refno `=<refno>` + `Q TYPE`——
-//!    `Add` / `Modified` 说的元素现在必须还在且 noun 对得上，`Deleted` 说的必须已经不在。
-//!
-//! TTY 读的是**文件当前状态**，所以第 2 条只在 `target == 文件最新会话` 时成立；不成立就直接红，
-//! 不给「看起来过了」的假绿。同理，一窗全是删除时 TTY 只能做「都不在」这种真空判定——所以
-//! 「必须还在」的那一组为空就红，请用 `--tty-anchor` 点一个已知活着的 refno 当活证。
-//!
 //! 2026-09-04 之前这里是 `shadow_collector_parity`：拿 old-pdms-io 的净窗口当参照臂逐 refno 对拍。
 //! old-pdms-io 退役后那条臂先变成「同一根索引差分上的两条 e3d-io 合成路径互查」（自己比自己），
-//! 用户 2026-09-03 拍板「对拍要以 e3d tty 的数据为准，删除和 pdms-io 的对拍」后连同
-//! `data_interface::shadow_collector` 一起删除。
-//!
-//! ```text
 //! cargo run --bin net_window_probe -- --db-file <ams>\ams7999_0001 --base 45  --target 46  --expect-add 22 --expect-delete 0 --must-not-delete 24383/72318,24383/72319 --tty
 //! cargo run --bin net_window_probe -- --db-file <ams>\ams1112_0001 --base 721 --target 722 --expect-delete 24673 --tty --tty-anchor 9304/2
-//! ```
-//!
-//! 期望不满足、或 TTY 判死任何一条 → 退出码 1。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -103,9 +87,7 @@ impl OpKind {
     }
 
     /// TTY 该看见什么：`Add` / `Modified` 的元素现在还在，`Deleted` 的不在。
-    fn expects_alive(self) -> bool {
-        !matches!(self, OpKind::Deleted)
-    }
+    fn expects_alive(self) -> bool { !matches!(self, OpKind::Deleted) }
 }
 
 /// 操作流里的一条。
@@ -138,7 +120,6 @@ struct Tally {
 }
 
 /// 把 `CollectedWindow::range_eles` 折成「每 refno 一条操作」。
-///
 /// 净窗口每 refno 恰一条，这里照样以 refno 为键；`EleOperationDetail::None` 不是操作，只记个数。
 fn fold_ops(range_eles: &BTreeMap<u32, Vec<EleOperationData>>) -> (BTreeMap<u64, Op>, usize) {
     let mut ops: BTreeMap<u64, Op> = BTreeMap::new();
@@ -193,9 +174,7 @@ fn tally_of(ops: &BTreeMap<u64, Op>) -> Tally {
     tally
 }
 
-fn pdms_str(key: u64) -> String {
-    RefU64(key).to_pdms_str()
-}
+fn pdms_str(key: u64) -> String { RefU64(key).to_pdms_str() }
 
 fn parse_key(text: &str) -> Option<u64> {
     let (w0, w1) = text.trim().split_once('/')?;
@@ -281,8 +260,6 @@ fn sample<T>(rows: Vec<T>, cap: usize) -> Vec<T> {
 }
 
 /// 一个 refno 一段：导航过去，能到就打 `ALIVE` 再 `Q TYPE`；到不了就只有空段。
-///
-/// 不用 `else` / `NOT`：段里有没有 `ALIVE` 这一行就是死活本身，少一种 PML 方言风险。
 fn tty_source(checks: &[TtyCheck]) -> String {
     let mut out = String::new();
     for (index, check) in checks.iter().enumerate() {
@@ -321,10 +298,7 @@ fn noun_in(section: &str) -> Option<String> {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    anyhow::ensure!(
-        args.base < args.target,
-        "base 必须小于 target（数字口径；链序由收集器自己校验）"
-    );
+    anyhow::ensure!(args.base < args.target, "base 必须小于 target（数字口径；链序由收集器自己校验）");
     println!("== 文件 == {}", args.db_file.display());
     println!("== 窗口 == {} → {}", args.base, args.target);
 
@@ -336,12 +310,7 @@ fn main() -> anyhow::Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("collect_window 失败：{error:#}"))?;
     let collect_ms = started.elapsed().as_millis();
-    println!(
-        "[收集] {}..={} 用时 {collect_ms}ms，会话 {:?}",
-        args.base + 1,
-        args.target,
-        collected.session_sesnos
-    );
+    println!("[收集] {}..={} 用时 {collect_ms}ms，会话 {:?}", args.base + 1, args.target, collected.session_sesnos);
     for warning in &collected.warnings {
         println!("[收集]   warning: {warning}");
     }
@@ -358,8 +327,7 @@ fn main() -> anyhow::Result<()> {
         let rows = ops
             .iter()
             .filter(|(_, op)| op.kind == kind)
-            .take(args.samples)
-            .collect::<Vec<_>>();
+            .take(args.samples).collect::<Vec<_>>();
         if rows.is_empty() {
             continue;
         }
@@ -404,10 +372,7 @@ fn main() -> anyhow::Result<()> {
     if args.tty {
         let latest = db_file_header::latest_sesno(&args.db_file)?;
         if latest != args.target {
-            gate_failures.push(format!(
-                "TTY 判据只在 target 就是文件当前状态时成立：文件最新会话 {latest}，target {}",
-                args.target
-            ));
+            gate_failures.push(format!("TTY 判据只在 target 就是文件当前状态时成立：文件最新会话 {latest}，target {}", args.target));
         }
         for kind in [OpKind::Add, OpKind::Modified, OpKind::Deleted] {
             let rows = ops
@@ -425,12 +390,7 @@ fn main() -> anyhow::Result<()> {
             let total = rows.len();
             let picked = sample(rows, args.tty_sample);
             if total > picked.len() {
-                println!(
-                    "[tty] {} {total} 条按 --tty-sample {} 抽 {} 条",
-                    kind.label(),
-                    args.tty_sample,
-                    picked.len()
-                );
+                println!("[tty] {} {total} 条按 --tty-sample {} 抽 {} 条", kind.label(), args.tty_sample, picked.len());
             }
             tty_checks.extend(picked);
         }
@@ -466,33 +426,19 @@ fn main() -> anyhow::Result<()> {
             tty_checks.len() - alive_expected
         );
         let repo = std::env::current_dir()?;
-        tty_raw = E3dDriver::from_env(&repo)?.run_source(
-            &repo,
-            "net-window-probe",
-            &tty_source(&tty_checks),
-        )?;
+        tty_raw = E3dDriver::from_env(&repo)?.run_source(&repo, "net-window-probe", &tty_source(&tty_checks))?;
         for (index, check) in tty_checks.iter_mut().enumerate() {
             let section = marker_section(&tty_raw, index)?;
             check.observed_alive = Some(section.contains(&format!("NW-{index}-ALIVE")));
             check.observed_noun = noun_in(section);
         }
-        let verdicts = tty_checks
-            .iter()
-            .filter_map(TtyCheck::verdict)
-            .collect::<Vec<_>>();
-        println!(
-            "[tty] 判完：{} 条一致，{} 条被 TTY 判死",
-            tty_checks.len() - verdicts.len(),
-            verdicts.len()
-        );
+        let verdicts = tty_checks.iter().filter_map(TtyCheck::verdict).collect::<Vec<_>>();
+        println!("[tty] 判完：{} 条一致，{} 条被 TTY 判死", tty_checks.len() - verdicts.len(), verdicts.len());
         for verdict in verdicts.iter().take(args.samples) {
             println!("  {verdict}");
         }
         if verdicts.len() > args.samples {
-            println!(
-                "  … 另 {} 条（见 --json-out）",
-                verdicts.len() - args.samples
-            );
+            println!("  … 另 {} 条（见 --json-out）", verdicts.len() - args.samples);
         }
         gate_failures.extend(verdicts);
     } else {

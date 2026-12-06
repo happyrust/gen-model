@@ -1,32 +1,15 @@
-#![allow(unused_imports)]
-use std::str::FromStr;
 use std::time::Duration;
 
-use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Context;
-use axum::Json;
 use axum::body::Body;
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::State;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::initialization_phase::InitializationNotReady;
-use aios_database::data_interface::on_demand_model::{
-    ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
-};
-use aios_database::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
-use crate::{ApiError, AppState, ServiceIdentity};
+use crate::{ApiError, AppState};
 use super::*;
 
 /// 每个读库分项各自的上限。
-///
-/// 库一断，SDK 会把查询挂在自动重连上永不返回——此前只有 `sul_db` 探活那一句
-/// 有 2 秒上限，后面七个分项一个都没有，于是 2026-08-20 那次 SurrealDB 崩溃把
-/// 整个 /health 一起拖没了声音：`worker_alive`、`worker_idle_secs`、队列姿态、
-/// 断连账本这些**进程内**字段明明都还在，却因为某个读库 await 永远回不来而
-/// 一个都送不出去，外面只剩「端点挂死」这一个无信息量的现象。
 pub(crate) const HEALTH_SECTION_BUDGET: Duration = Duration::from_secs(2);
 
 /// 给一个读库分项套上 [`HEALTH_SECTION_BUDGET`]；超时返回 `None`，由调用点落到
@@ -38,10 +21,7 @@ pub(crate) async fn within_health_budget<T>(section: impl std::future::Future<Ou
 }
 
 /// 超时分项的记名器：`None` 就记一笔并把降级值交回去。
-///
 /// 记名是必需的而不是锦上添花——`parse_errors` / `geom_errors` 的「表空」与
-/// `spatial_tree` 的「读不到」都渲染成 `null`，没有这份名单，超时与真的空表在
-/// 接口上长得一模一样。
 pub(crate) fn or_degraded<T>(
     section: &'static str,
     value: Option<T>,
@@ -55,13 +35,6 @@ pub(crate) fn or_degraded<T>(
             fallback()
         }
     }
-}
-
-pub(crate) fn health_budget_exceeded(section: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{section}读取超过 {} 秒（/health 分项上限）",
-        HEALTH_SECTION_BUDGET.as_secs_f64()
-    )
 }
 
 pub(crate) fn health_status(
@@ -79,14 +52,11 @@ pub(crate) fn model_cache_health(store_reachable: bool) -> Value {
     let store = aios_database::fast_model::model_memory_store::ModelMemoryStore::global();
     let (resident_records, resident_roots) = store.current_counts();
     // d-149 观测（ADR-082 D5）：两块此前无界的常驻各给一份**估算**字节——查时现算、回给前端，
-    // 不落库、不缓存。overlay 的记录那半是插入 / 删除时随手记的账，回执 / ACK 与每库的元素缓存
-    // 在读锁里走一遍（根 / 元素的量级）；上限（0 = 不限）并排给，现场对着 RSS 定数字。
     let overlay = store.overlay_footprint();
     let element_cache = aios_database::fast_model::e3d_model_service::generation_input_cache_footprint();
     // ADR-084：生成输入缓存这一维（库数）——上限 / 现留几库 / 累计逐出；`databases[]` 每条带 `last_used_tick`。
     let generation_inputs = aios_database::fast_model::e3d_model_service::generation_input_cache_limits();
     // 内存控制计划 P4：历史快照那几格——回执表的条数 / 上限 / 累计顶掉，加投影里每格的记录数与估算字节
-    // （与 overlay 同一把尺；此前 `/health` 只数 `Current`，这几格看不见）。
     let historical_scopes = store.historical_footprint();
     let historical_store = aios_database::fast_model::historical_model::HistoricalModelStore::try_global()
         .map(|store| store.stats())
@@ -131,9 +101,6 @@ pub(crate) fn model_cache_health(store_reachable: bool) -> Value {
     // 算完就释放（方案 2026-12-01 的 D2 / D3）：闲多久放、最近一次放掉了多少、这一段的私有内存峰值。
     health["idle_release"] = json!(aios_database::fast_model::model_idle_release::snapshot());
     // 实时历史几何（spec `model-version-timeline-scrub`）：结果缓存、并发闸与历史输入缓存三项。
-    // 只报读数，不参与任何 health gate；`in_flight` 是真正还在占 CPU 的计算数（permit 随闭包
-    // 进阻塞线程，计算停下才归还）。实时路径不碰 `HistoricalModelStore`，上面 `historical`
-    // 那一分项因此不受影响（Requirement 6.12）。
     health["realtime_history"] = realtime_history_health();
     health["store_reachable"] = json!(store_reachable);
     health["degraded_read_only"] =
@@ -142,12 +109,8 @@ pub(crate) fn model_cache_health(store_reachable: bool) -> Value {
 }
 
 /// 数据库架构版本这一格（顶层 `/health.storage_version`）。
-///
 /// `storage_version:current` 那一条记录的三格原样带出来（机器可读，不是散文）。
 /// `null` = 启动核对还没跑过，不冒充「已追平」。这一格**不参与**任何 health gate：
-/// 一份老库不该把整个进程标成不健康，但它必须能被巡检看见——否则「升级」这件事
-/// 永远没人做。
-///
 /// 必须挂在顶层：运维面板按 `m.h.storage_version` 读，巡检也按这个路径取。
 pub(crate) fn storage_version_health() -> Value {
     let upgrade = aios_database::data_interface::storage_upgrade::last_progress();
@@ -179,10 +142,6 @@ pub(crate) fn storage_version_health() -> Value {
 }
 
 /// `/health.model_cache.realtime_history`（design §1.8）。
-///
-/// `cache_entries` 只数当前指纹下的条目（指纹一变整表清空，Requirement 7.4）；`in_flight` =
-/// `limit − available_permits()`；`input_cache` 是只给历史用的生成输入缓存。四项配置都在
-/// 启动时夹到范围内（3.1 的 `bounded_setting`），这里直接报生效值。
 pub(crate) fn realtime_history_health() -> Value {
     let state = aios_database::fast_model::realtime_history::RealtimeHistoryState::global();
     let stats = state.cache().stats();
@@ -204,7 +163,6 @@ pub(crate) fn realtime_history_health() -> Value {
 
 /// `plant-ui/web/public` 的发布包。资源保持在相邻的 plant-ui 工作树中，由
 /// `build-wasm.ps1` 生成；`include_bytes!` 使最终的 aios-database 不再依赖该目录。
-/// 运行时磁盘副本仍可覆盖这里的编译期快照。
 pub(crate) struct EmbeddedWebAsset {
     pub(crate) path: &'static str,
     pub(crate) content_type: &'static str,
@@ -283,7 +241,6 @@ pub(crate) fn web_content_type(path: &str) -> &'static str {
             Some("mesh") => "application/octet-stream",
             // 磁盘副本里的脚本与 wasm 不在内嵌清单里（如 virtual-hole/ 的 Worker 资源），
             // 扩展名兜底必须给对：浏览器拒收 application/octet-stream 的 module Worker 脚本，
-            // 虚拟孔洞布尔预览会整页卡死在「计算中」（2026-10-15 浏览器验收发现）。
             Some("js" | "mjs") => "text/javascript; charset=utf-8",
             Some("wasm") => "application/wasm",
             _ => "application/octet-stream",
@@ -343,7 +300,6 @@ pub(crate) fn is_local_peer(request: &axum::extract::Request) -> bool {
 }
 
 /// Fallback for the browser build. A supplied `PLANT_UI_WEB_ROOT` keeps the old
-/// disk-first workflow; without it every browser asset comes from the executable.
 pub(crate) fn disk_web_asset_path(
     ui_root: &std::path::Path,
     asset_root: &std::path::Path,
@@ -392,25 +348,10 @@ pub async fn plant_ui_web(
 }
 
 /// GET /api/v1/health
-///
 /// `started_at` 是进程启动时刻——队列不持久，重启后由重扫重建（ADR-011 §4），
-/// 界面靠它说出「服务 xx:xx 重启过，这条队列是按水位重建的」。
-///
-/// `worker_alive` / `worker_idle_secs` 回答的是「队列还有没有人在消费」。worker
 /// 由 `OnceLock` 只启动一次，死了就是永久死了、批次全停在 queued——而在此之前
-/// 这个端点会一路报 `status: ok`，外面分不出「大库在慢慢跑」和「消费者没了」。
-/// 两个字段要一起看：旗子立着而空转秒数很大 = 卡在长批次上；旗子倒了 = 真死了。
-///
-/// `sul_db` 回答的是「持久层现在连不连得上、刚才断没断过」。`connected` 来自
-/// 现场探活（`RETURN 1`，2 秒超时——WS 死连接上的查询会挂住，不设限 /health
-/// 自己就先失联）；断连账本（次数 / 最近时刻 / 最近错误）由写路径与探活失败
-/// 共同记账，进程内状态、重启清零。SDK 会自动重连，所以常见形态是
-/// `connected: true` 而 `last_disconnect_at` 是几分钟前——「刚才断过一次，
-/// 现在好了」正是这份字段组合要说的话。`link` 是常驻探活那一份（[`aios_database::sul_db_link`]）：
 /// 它判断开、或这一次现场探活没回，顶层都是 `degraded`。
 // Root census reads large generation receipts. It is an observation, never a
-// completion barrier. One refresh may run at a time; HTTP cancellation must not
-// launch overlapping database scans. All domain decisions retain fresh reads.
 #[derive(Default)]
 pub(crate) struct HealthCensusCache {
     pub(crate) key: String,
@@ -520,7 +461,6 @@ pub(crate) fn model_capabilities() -> Value {
         "mesh_batch_max_keys": crate::mesh_batch::MAX_MESH_BATCH_KEYS,
         "mesh_batch_max_bytes": crate::mesh_batch::MAX_MESH_BATCH_BYTES,
         // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：
-        // 旧后端没有这一格 = 没修，客户端在那上面发强制重新生成 / 带 purge_meshes 的清理之前要先警告。
         "mesh_purge_keeps_shared": aios_database::data_interface::mesh_purge::KEEPS_SHARED,
         // 节点版本表纳入严格祖先位姿与 OWNER 变更传播（GitHub #323）：供前端与 #325 尾段快算联合决定「取最新」是否改查版本表。
         "node_versions_ancestor_placement": aios_database::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
@@ -531,7 +471,6 @@ pub(crate) fn model_capabilities() -> Value {
             "durable"
         },
         // 节点版本表 `since_sesno` 走尾段快算与共享窗口差分/尾段缓存（GitHub #325）：
-        // 供前端与 #323 祖先传播能力联合判定，「取最新」可精准按节点版本表只重载真改动节点。
         "node_versions_since_fastpath": aios_database::fast_model::node_versions::SINCE_FASTPATH_ENABLED,
     })
 }
@@ -548,7 +487,6 @@ pub(crate) fn room_feature_status(store_connected: bool, worker_alive: bool) -> 
     let initialization =
         aios_database::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
     // `Degraded`（ADR-073 D8–D11）：模型在、计算器照常冻，只是 `problems` 点名的面板 / 库不在
-    // 承诺内——它是 available 的一个分档，不是 unavailable；读者判「房间也一致」要并读 `problems`。
     let (generation, problems) = match aios_database::fast_model::room_resident::lifecycle() {
         ResidentLifecycle::Ready { generation, .. } => (generation, Vec::new()),
         ResidentLifecycle::Degraded {

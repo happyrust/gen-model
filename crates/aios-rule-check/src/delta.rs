@@ -1,16 +1,7 @@
 //! 规则校验增量局部重算（GitHub #513 M3-2：`POST /api/v1/rule-check/run-delta`）。
-//!
 //! 设计原则：
 //! - 脏锥（dirty cone）计算与补丁合并均为纯函数，可直接在内存快照上与全量重算逐指纹对拍；
-//! - 空间引擎对固定上限探针的单调下界规则（`Gt` / `Gte`）按脏锥裁剪源集，目标树保持全量；
-//!   对非单调或动态尺寸规则（`Lte` / `Range` / `OneOf` / `Eq` / `OutsideForbiddenRange` / `GteSourceAttrOrSpanPlus`）
-//!   仍跑完整 scope 并按规则 ID 整规则替换；
-//! - 脏锥扩张包含三步闭包与安全回退：
-//!   1. 变更种子 + 所属 `BRAN` / `EQUI` 祖先 + 容器节点递归子孙展开（`SITE`/`ZONE`/`PIPE`/`HVAC`/`SUBE`/`EQUI`/`BRAN`/宿主墙板等，带占比短路）+ 基线违规历史邻居；
-//!   2. 若存在既不在当前空间快照、也不在基线违规、也查不到 `noun_of` 的不可解析删除子件（可能收缩了 `EQUI`/`TUBI` 并集盒或孔洞），安全回退全量；
-//!   3. R-tree 以各向异性半径（分离水平 `xy` 与竖向 `z`，叠加实测最大隔热层双倍余量）外扩一跳邻居 + 基线单调空间违规图不动点闭包；
 //! - 任一前提不满足（基线非 `Completed`、`(project, mdb, namespace)` 不一致、规则包校验和变化、引擎/规则/范围/精确模式不一致、
-//!   脏锥占比超阈值或合并后单规则触顶 500 条上限）均自动回退全量重算并记录 `fallback_reason`。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::str::FromStr;
@@ -101,17 +92,13 @@ pub fn parse_changed_refnos(raw_list: &[String]) -> Result<Vec<RefU64>, String> 
 }
 
 /// 边界校验增量入参：O(N) 解析 `changed_refnos`、校核 `max_dirty_ratio` 与底层 `CreateRunParams`。
-pub fn validate_delta_run_params(
-    params: &CreateDeltaRunParams,
-) -> Result<ValidatedDeltaRunPlan, String> {
+pub fn validate_delta_run_params(params: &CreateDeltaRunParams) -> Result<ValidatedDeltaRunPlan, String> {
     let changed_refnos = parse_changed_refnos(&params.changed_refnos)?;
 
     let max_dirty_ratio = match params.max_dirty_ratio {
         Some(r) => {
             if !r.is_finite() || !(r > 0.0 && r <= 1.0) {
-                return Err(format!(
-                    "max_dirty_ratio={r} 非法，必须为 (0.0, 1.0] 范围内的有限数值"
-                ));
+                return Err(format!("max_dirty_ratio={r} 非法，必须为 (0.0, 1.0] 范围内的有限数值"));
             }
             r
         }
@@ -177,10 +164,7 @@ pub fn check_baseline_compatibility(
         return Err("baseline_namespace_mismatch".to_string());
     }
     if baseline.status != CheckRunStatus::Completed {
-        return Err(format!(
-            "baseline_status_not_completed:{}",
-            baseline.status.as_str()
-        ));
+        return Err(format!("baseline_status_not_completed:{}", baseline.status.as_str()));
     }
     if baseline.rule_pack_checksum.as_deref() != Some(active_pack.checksum.as_str()) {
         return Err("rule_pack_checksum_changed".to_string());
@@ -218,10 +202,7 @@ pub fn max_monotone_spatial_radii_mm(
         .iter()
         .filter(|rule| rule_supports_dirty_cone_filter(rule))
     {
-        let eff = threshold_overrides
-            .get(rule.id)
-            .copied()
-            .unwrap_or(rule.threshold_mm);
+        let eff = threshold_overrides.get(rule.id).copied().unwrap_or(rule.threshold_mm);
         radii = radii.merge_max(rule_cone_radii_mm(rule, eff));
         if rule_uses_insulation_expansion(rule) {
             uses_insulation = true;
@@ -231,7 +212,6 @@ pub fn max_monotone_spatial_radii_mm(
 }
 
 /// 扫描当前快照内所有物项与管身的实测最大单侧隔热层厚度（mm）；未保温模型返回 `0.0`，
-/// 超过 500mm 的特厚保温也能准确覆盖（双侧取 `2.0 * max`）。
 pub(crate) fn max_observed_insulation_mm(
     entries: &[Item],
     tubes: &HashMap<RefU64, Aabb>,
@@ -304,22 +284,12 @@ pub struct DirtyConePlan {
 
 fn union_aabb(a: &Aabb, b: &Aabb) -> Aabb {
     Aabb::new(
-        parry3d::math::Point::new(
-            a.mins.x.min(b.mins.x),
-            a.mins.y.min(b.mins.y),
-            a.mins.z.min(b.mins.z),
-        ),
-        parry3d::math::Point::new(
-            a.maxs.x.max(b.maxs.x),
-            a.maxs.y.max(b.maxs.y),
-            a.maxs.z.max(b.maxs.z),
-        ),
+        parry3d::math::Point::new(a.mins.x.min(b.mins.x), a.mins.y.min(b.mins.y), a.mins.z.min(b.mins.z)),
+        parry3d::math::Point::new(a.maxs.x.max(b.maxs.x), a.maxs.y.max(b.maxs.y), a.maxs.z.max(b.maxs.z)),
     )
 }
 
-fn is_container_noun(noun: &str) -> bool {
-    CONTAINER_NOUNS.contains(&noun)
-}
+fn is_container_noun(noun: &str) -> bool { CONTAINER_NOUNS.contains(&noun) }
 
 /// 展开变更 refno 的 `BRAN`/`EQUI` 祖先与递归容器子孙树（含多级 `SITE/ZONE/PIPE/EQUI/SUBE/BRAN`/墙板孔洞宿主），
 /// 若已触及的空间条目占比超过 `max_dirty_ratio` 立即短路返回 `true`。
@@ -376,9 +346,7 @@ fn expand_seed_hierarchy_bounded(
         let noun_upper = attrs
             .noun_of(node)
             .map(|n| n.trim().to_ascii_uppercase());
-        let should_descend = noun_upper
-            .as_deref()
-            .is_some_and(is_container_noun);
+        let should_descend = noun_upper.as_deref().is_some_and(is_container_noun);
         if !should_descend {
             continue;
         }
@@ -397,7 +365,6 @@ fn expand_seed_hierarchy_bounded(
 }
 
 /// 纯函数：根据变更 refno、当前空间快照（条目/隐式管身/设备合并盒）、属性接口与基线违规，
-/// 构造保证全量指纹等价的脏锥集合并判定是否需要回退全量。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_dirty_cone(
     entries: &[Item],
@@ -414,8 +381,7 @@ pub(crate) fn compute_dirty_cone(
     // 1. 先建当前空间包围盒索引（供容器展开短路与不可解析删除判定共用）
     let mut aabb_by_refno: HashMap<RefU64, Aabb> =
         HashMap::with_capacity(entries.len() + tubes.len() + equipment.len());
-    let mut boxes: Vec<RStarBoundingBox> =
-        Vec::with_capacity(entries.len() + tubes.len() + equipment.len());
+    let mut boxes: Vec<RStarBoundingBox> = Vec::with_capacity(entries.len() + tubes.len() + equipment.len());
 
     let mut add_box = |refno: RefU64, noun: String, aabb: Aabb| {
         aabb_by_refno
@@ -438,8 +404,7 @@ pub(crate) fn compute_dirty_cone(
     let monotone_baseline_refs: Vec<Vec<RefU64>> = baseline_findings
         .iter()
         .filter(|f| f.engine == ENGINE_SPATIAL && monotone_spatial_rule_ids.contains(&f.rule_id))
-        .map(finding_refnos)
-        .collect();
+        .map(finding_refnos).collect();
     let baseline_ref_set: HashSet<RefU64> = monotone_baseline_refs
         .iter()
         .flat_map(|v| v.iter().copied())
@@ -447,7 +412,6 @@ pub(crate) fn compute_dirty_cone(
 
     // 2. 检测不可解析的已删除子件：若某 changed_refno 既不在当前空间快照、也不在基线违规、
     //    也读不出 noun_of（已从属性库消失），它可能是被删的 EQUI 子基本体 / BRAN 子件 / NBOX 孔洞，
-    //    局部脏锥无法反查其原属容器，必须安全回退全量。
     let has_unresolvable_deletion = changed_refnos.iter().any(|r| {
         !aabb_by_refno.contains_key(r)
             && !baseline_ref_set.contains(r)
@@ -578,10 +542,7 @@ pub(crate) fn compute_dirty_cone(
 }
 
 /// 按指纹多重集合比对两次校验结果的增删变统计：`(added, resolved, unchanged)`。
-pub fn diff_finding_fingerprints(
-    baseline: &[CheckRunFinding],
-    current: &[CheckRunFinding],
-) -> (usize, usize, usize) {
+pub fn diff_finding_fingerprints(baseline: &[CheckRunFinding], current: &[CheckRunFinding]) -> (usize, usize, usize) {
     let mut base_counts: HashMap<&str, usize> = HashMap::with_capacity(baseline.len());
     for f in baseline {
         *base_counts.entry(f.fingerprint.as_str()).or_default() += 1;
@@ -641,8 +602,7 @@ pub fn merge_delta_findings(
     full_replaced_spatial_rule_ids: &HashSet<String>,
     full_replaced_engines: &HashSet<String>,
 ) -> DeltaMergeOutcome {
-    let mut merged: Vec<CheckRunFinding> =
-        Vec::with_capacity(baseline_findings.len().max(fresh_findings.len()));
+    let mut merged: Vec<CheckRunFinding> = Vec::with_capacity(baseline_findings.len().max(fresh_findings.len()));
 
     for f in baseline_findings {
         if full_replaced_engines.contains(&f.engine) {
@@ -693,13 +653,7 @@ pub fn merge_delta_findings(
         .any(|&c| c > MAX_VIOLATIONS_PER_RULE);
 
     let (added, resolved, unchanged) = diff_finding_fingerprints(baseline_findings, &merged);
-    DeltaMergeOutcome {
-        findings: merged,
-        added,
-        resolved,
-        unchanged,
-        merged_rule_cap_exceeded,
-    }
+    DeltaMergeOutcome { findings: merged, added, resolved, unchanged, merged_rule_cap_exceeded, }
 }
 
 /// 增量重算与全量重算的指纹等价对拍报告。
@@ -713,10 +667,7 @@ pub struct DeltaParityReport {
 }
 
 /// 纯函数：逐指纹对拍增量重算结果与全量重算结果是否严格一致。
-pub fn compare_delta_vs_full_findings(
-    delta: &[CheckRunFinding],
-    full: &[CheckRunFinding],
-) -> DeltaParityReport {
+pub fn compare_delta_vs_full_findings(delta: &[CheckRunFinding], full: &[CheckRunFinding]) -> DeltaParityReport {
     let mut delta_counts: BTreeMap<String, usize> = BTreeMap::new();
     for f in delta {
         *delta_counts.entry(f.fingerprint.clone()).or_default() += 1;
@@ -777,54 +728,30 @@ mod tests {
             self.nouns.insert(bran, "BRAN".to_string());
             self.nouns.insert(member, noun.to_string());
             self.brans.insert(member, bran);
-            self.children
-                .entry(bran)
-                .or_default()
-                .push((member, noun.to_string()));
+            self.children.entry(bran).or_default().push((member, noun.to_string()));
         }
-
         fn add_container(&mut self, parent: RefU64, parent_noun: &str, child: RefU64, child_noun: &str) {
             self.nouns.insert(parent, parent_noun.to_string());
             self.nouns.insert(child, child_noun.to_string());
-            self.children
-                .entry(parent)
-                .or_default()
-                .push((child, child_noun.to_string()));
+            self.children.entry(parent).or_default().push((child, child_noun.to_string()));
         }
-
         fn add_wall(&mut self, refno: RefU64) {
             self.nouns.insert(refno, "WALL".to_string());
         }
     }
 
     impl ElementAttributes for MockAttrs {
-        fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
-            self.brans.get(&refno).copied()
-        }
-        fn dbnum_of(&self, _refno: RefU64) -> Option<u32> {
-            Some(7997)
-        }
-        fn name_of(&self, _refno: RefU64) -> Option<String> {
-            None
-        }
-        fn spec_value_of(&self, _refno: RefU64) -> i64 {
-            0
-        }
-        fn unit_root_of(&self, _refno: RefU64) -> Option<UnitRoot> {
-            None
-        }
-        fn noun_of(&self, refno: RefU64) -> Option<String> {
-            self.nouns.get(&refno).cloned()
-        }
+        fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> { self.brans.get(&refno).copied() }
+        fn dbnum_of(&self, _refno: RefU64) -> Option<u32> { Some(7997) }
+        fn name_of(&self, _refno: RefU64) -> Option<String> { None }
+        fn spec_value_of(&self, _refno: RefU64) -> i64 { 0 }
+        fn unit_root_of(&self, _refno: RefU64) -> Option<UnitRoot> { None }
+        fn noun_of(&self, refno: RefU64) -> Option<String> { self.nouns.get(&refno).cloned() }
         fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
             self.attrs_str.get(&(refno, key.to_string())).cloned()
         }
-        fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> {
-            None
-        }
-        fn owner_of(&self, refno: RefU64) -> Option<RefU64> {
-            self.brans.get(&refno).copied()
-        }
+        fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> { None }
+        fn owner_of(&self, refno: RefU64) -> Option<RefU64> { self.brans.get(&refno).copied() }
         fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
             self.children.get(&parent).cloned().unwrap_or_default()
         }
@@ -834,10 +761,7 @@ mod tests {
         Item {
             refno,
             noun: noun.to_string(),
-            aabb: Aabb::new(
-                Point::new(mins[0], mins[1], mins[2]),
-                Point::new(maxs[0], maxs[1], maxs[2]),
-            ),
+            aabb: Aabb::new(Point::new(mins[0], mins[1], mins[2]), Point::new(maxs[0], maxs[1], maxs[2])),
             bran_hint: None,
         }
     }
@@ -853,15 +777,7 @@ mod tests {
         assert!(unknown.is_empty());
         let tubes = HashMap::new();
         let overrides = BTreeMap::new();
-        let results = evaluate_spatial_snapshot_for_test(
-            &rules,
-            entries,
-            &tubes,
-            attrs,
-            None,
-            &overrides,
-            source_filter,
-        );
+        let results = evaluate_spatial_snapshot_for_test(&rules, entries, &tubes, attrs, None, &overrides, source_filter);
         let mut seq = 0i64;
         normalize_spatial_results(run_id, &results, &mut seq)
     }
@@ -884,10 +800,8 @@ mod tests {
             .filter(|r| !rule_supports_dirty_cone_filter(r))
             .map(|r| r.id.to_string())
             .collect();
-
         let baseline = run_full_spatial_findings("rc-base", rule_ids, before_entries, attrs, None);
         let full_after = run_full_spatial_findings("rc-full", rule_ids, after_entries, attrs, None);
-
         let tubes = HashMap::new();
         let equip = equipment_unions(after_entries, attrs);
         let (base_radii, uses_insu) = max_monotone_spatial_radii_mm(&rules, &BTreeMap::new());
@@ -904,14 +818,7 @@ mod tests {
             1.0,
         );
         assert!(!cone.has_unresolvable_deletion);
-
-        let fresh = run_full_spatial_findings(
-            "rc-delta",
-            rule_ids,
-            after_entries,
-            attrs,
-            Some(&cone.dirty_cone),
-        );
+        let fresh = run_full_spatial_findings("rc-delta", rule_ids, after_entries, attrs, Some(&cone.dirty_cone));
         let merged = merge_delta_findings(
             "rc-delta",
             &baseline,
@@ -921,7 +828,6 @@ mod tests {
             &non_monotone_ids,
             &HashSet::new(),
         );
-
         let parity = compare_delta_vs_full_findings(&merged.findings, &full_after);
         assert!(
             parity.is_exact_match,
@@ -946,7 +852,6 @@ mod tests {
         attrs.add_pipe(RefU64::from_two_nums(10, 4), p_far, "ELBO");
         attrs.add_wall(w_new);
         attrs.add_wall(w_far);
-
         let before = vec![
             box_item(p_a, "ELBO", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
             box_item(p_b, "ELBO", [120.0, 0.0, 0.0], [220.0, 100.0, 100.0]),
@@ -963,10 +868,8 @@ mod tests {
             box_item(p_far, "ELBO", [50000.0, 0.0, 0.0], [50100.0, 100.0, 100.0]),
             box_item(w_far, "WALL", [50130.0, 0.0, 0.0], [50230.0, 100.0, 100.0]),
         ];
-
         let rule_ids = vec!["layout-001".to_string(), "layout-005".to_string()];
-        let (merged, cone) =
-            run_delta_and_assert_parity(&rule_ids, &before, &after, &attrs, &[p_a]);
+        let (merged, cone) = run_delta_and_assert_parity(&rule_ids, &before, &after, &attrs, &[p_a]);
         assert!(!cone.dirty_cone.contains(&p_far), "远端无关管道不应进入脏锥");
         assert!(merged.unchanged >= 1);
         assert!(merged.added >= 1);
@@ -982,7 +885,6 @@ mod tests {
         attrs.add_pipe(RefU64::from_two_nums(11, 1), p_1, "ELBO");
         attrs.add_pipe(RefU64::from_two_nums(11, 2), p_new, "ELBO");
         attrs.add_wall(w_1);
-
         let before = vec![
             box_item(p_1, "ELBO", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
             box_item(w_1, "WALL", [500.0, 0.0, 0.0], [600.0, 100.0, 100.0]),
@@ -992,7 +894,6 @@ mod tests {
             box_item(p_new, "ELBO", [120.0, 0.0, 0.0], [450.0, 100.0, 100.0]),
             box_item(w_1, "WALL", [500.0, 0.0, 0.0], [600.0, 100.0, 100.0]),
         ];
-
         let rule_ids = vec!["layout-001".to_string(), "layout-005".to_string()];
         let (merged, _) = run_delta_and_assert_parity(&rule_ids, &before, &after, &attrs, &[p_new]);
         assert_eq!(merged.findings.len(), 2);
@@ -1009,7 +910,6 @@ mod tests {
         attrs.add_pipe(RefU64::from_two_nums(12, 1), p_1, "ELBO");
         attrs.add_wall(w_del);
         attrs.add_wall(w_keep);
-
         let before = vec![
             box_item(p_1, "ELBO", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
             box_item(w_del, "WALL", [120.0, 0.0, 0.0], [220.0, 100.0, 100.0]),
@@ -1019,7 +919,6 @@ mod tests {
             box_item(p_1, "ELBO", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
             box_item(w_keep, "WALL", [160.0, 0.0, 0.0], [260.0, 100.0, 100.0]),
         ];
-
         let rule_ids = vec!["layout-001".to_string()];
         let (merged, _) = run_delta_and_assert_parity(&rule_ids, &before, &after, &attrs, &[w_del]);
         assert_eq!(merged.findings.len(), 1);
@@ -1037,7 +936,6 @@ mod tests {
         attrs.add_pipe(RefU64::from_two_nums(13, 1), p_x, "ELBO");
         attrs.add_pipe(RefU64::from_two_nums(13, 2), p_a, "ELBO");
         attrs.add_pipe(RefU64::from_two_nums(13, 3), p_b, "ELBO");
-
         let before = vec![
             box_item(p_x, "ELBO", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
             box_item(p_a, "ELBO", [130.0, 0.0, 0.0], [230.0, 100.0, 100.0]),
@@ -1048,16 +946,13 @@ mod tests {
             box_item(p_a, "ELBO", [130.0, 0.0, 0.0], [230.0, 100.0, 100.0]),
             box_item(p_b, "ELBO", [260.0, 0.0, 0.0], [360.0, 100.0, 100.0]),
         ];
-
         let rule_ids = vec!["layout-005".to_string()];
-        let (_merged, cone) =
-            run_delta_and_assert_parity(&rule_ids, &before, &after, &attrs, &[p_x]);
+        let (_merged, cone) = run_delta_and_assert_parity(&rule_ids, &before, &after, &attrs, &[p_x]);
         assert!(cone.dirty_cone.contains(&p_b));
     }
 
     #[test]
     fn delta_container_pipe_edit_expands_descendants_and_deleted_child_triggers_fallback() {
-        // P0-1 Repro A: 仅传 PIPE 容器 refno（无几何盒），递归展开 PIPE -> BRAN -> ELBO 后必须命中脏锥
         let mut attrs = MockAttrs::default();
         let pipe = RefU64::from_two_nums(50, 1);
         let bran = RefU64::from_two_nums(50, 2);
@@ -1066,7 +961,6 @@ mod tests {
         attrs.add_container(pipe, "PIPE", bran, "BRAN");
         attrs.add_pipe(bran, elbo, "ELBO");
         attrs.add_wall(wall);
-
         let before = vec![
             box_item(elbo, "ELBO", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
             box_item(wall, "WALL", [140.0, 0.0, 0.0], [240.0, 100.0, 100.0]),
@@ -1076,13 +970,10 @@ mod tests {
             box_item(wall, "WALL", [500.0, 0.0, 0.0], [600.0, 100.0, 100.0]),
         ];
         let rule_ids = vec!["layout-001".to_string()];
-        let (merged, cone) =
-            run_delta_and_assert_parity(&rule_ids, &before, &after, &attrs, &[pipe]);
+        let (merged, cone) = run_delta_and_assert_parity(&rule_ids, &before, &after, &attrs, &[pipe]);
         assert!(cone.dirty_cone.contains(&elbo));
         assert_eq!(merged.findings.len(), 0);
         assert_eq!(merged.resolved, 1);
-
-        // P0-1 Repro B: 已从属性库与空间树彻底消失的子基本体（未在基线违规出现），必须判 has_unresolvable_deletion=true
         let ghost_nozz = RefU64::from_two_nums(999, 88);
         let cone_deleted = compute_dirty_cone(
             &after,
@@ -1092,11 +983,7 @@ mod tests {
             &[],
             &HashSet::from(["layout-001".to_string()]),
             &[ghost_nozz],
-            ConeExpansionRadii {
-                xy_mm: 101.0,
-                z_pos_mm: 101.0,
-                z_neg_mm: 101.0,
-            },
+            ConeExpansionRadii { xy_mm: 101.0, z_pos_mm: 101.0, z_neg_mm: 101.0, },
             false,
             0.30,
         );
@@ -1111,7 +998,6 @@ mod tests {
         let (radii, _) = max_monotone_spatial_radii_mm(&rules, &BTreeMap::new());
         assert!(radii.xy_mm <= 2.0, "vertical rule should not bloat xy_mm: {radii:?}");
         assert!(radii.z_pos_mm >= 5000.0);
-
         let attrs = MockAttrs::default();
         let seed = RefU64::from_two_nums(70, 1);
         let xy_far = RefU64::from_two_nums(70, 2);
@@ -1145,7 +1031,6 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-
         let mut baseline = CheckRunRecord {
             run_id: "rc-base-1".to_string(),
             project: "AMS".to_string(),
@@ -1172,66 +1057,36 @@ mod tests {
             finished_at: None,
             elapsed_ms: 10,
         };
-        assert!(
-            check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &plan, None, &pack)
-                .is_ok()
-        );
+        assert!(check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &plan, None, &pack).is_ok());
         assert_eq!(
-            check_baseline_compatibility(&baseline, "AMS", "/PIPING", "1516", &plan, None, &pack)
-                .unwrap_err(),
+            check_baseline_compatibility(&baseline, "AMS", "/PIPING", "1516", &plan, None, &pack).unwrap_err(),
             "baseline_mdb_mismatch"
         );
         assert_eq!(
-            check_baseline_compatibility(&baseline, "AMS", "/ALL", "9999", &plan, None, &pack)
-                .unwrap_err(),
+            check_baseline_compatibility(&baseline, "AMS", "/ALL", "9999", &plan, None, &pack).unwrap_err(),
             "baseline_namespace_mismatch"
         );
         assert_eq!(
-            check_baseline_compatibility(&baseline, "OTHER", "/ALL", "1516", &plan, None, &pack)
-                .unwrap_err(),
+            check_baseline_compatibility(&baseline, "OTHER", "/ALL", "1516", &plan, None, &pack).unwrap_err(),
             "baseline_project_mismatch"
         );
-
         let mut pack_changed = pack.clone();
         pack_changed.checksum = "sha256:different".to_string();
         assert_eq!(
-            check_baseline_compatibility(
-                &baseline,
-                "AMS",
-                "/ALL",
-                "1516",
-                &plan,
-                None,
-                &pack_changed
-            )
-            .unwrap_err(),
+            check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &plan, None, &pack_changed).unwrap_err(),
             "rule_pack_checksum_changed"
         );
-
         baseline.status = CheckRunStatus::Degraded;
         assert!(
             check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &plan, None, &pack)
                 .unwrap_err()
                 .starts_with("baseline_status_not_completed")
         );
-
-        // O(N) changed_refnos 解析错误必须指向 changed_refnos 而非 scope
         let bad_err = parse_changed_refnos(&["not-a-refno".to_string()]).unwrap_err();
         assert!(bad_err.contains("changed_refnos"), "{bad_err}");
         assert!(parse_changed_refnos(&["  ".to_string()]).is_err());
-        let deduped = parse_changed_refnos(&[
-            "100_1".to_string(),
-            "100/1".to_string(),
-            "100_2".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(
-            deduped,
-            vec![
-                RefU64::from_two_nums(100, 1),
-                RefU64::from_two_nums(100, 2)
-            ]
-        );
+        let deduped = parse_changed_refnos(&["100_1".to_string(), "100/1".to_string(), "100_2".to_string(),]).unwrap();
+        assert_eq!(deduped, vec![RefU64::from_two_nums(100, 1), RefU64::from_two_nums(100, 2)]);
         assert!(
             validate_delta_run_params(&CreateDeltaRunParams {
                 changed_refnos: vec!["100_1".to_string()],
@@ -1245,12 +1100,8 @@ mod tests {
     #[tokio::test]
     async fn delta_run_record_update_and_identity_latest_work_on_mem_surreal() {
         let db = connect("mem://").await.expect("mem surreal");
-        db.use_ns("rule_check_delta_test")
-            .use_db("identity_and_update")
-            .await
-            .unwrap();
+        db.use_ns("rule_check_delta_test").use_db("identity_and_update").await.unwrap();
         apply_rule_check_schema_on(&db).await.unwrap();
-
         let make_run = |id: &str, proj: &str, mdb: &str, ns: &str, status: CheckRunStatus, ts: &str| {
             CheckRunRecord {
                 run_id: id.to_string(),
@@ -1285,38 +1136,18 @@ mod tests {
             &db,
             &make_run("rc-other-mdb", "AMS", "/PIPING", "1516", CheckRunStatus::Completed, "2026-12-04T09:10:00Z"),
         )
-        .await
-        .unwrap();
-        create_run_on(
-            &db,
-            &make_run("rc-other-ns", "AMS", "/ALL", "9999", CheckRunStatus::Completed, "2026-12-04T09:11:00Z"),
-        )
-        .await
-        .unwrap();
-        create_run_on(
-            &db,
-            &make_run("rc-degraded", "AMS", "/ALL", "1516", CheckRunStatus::Degraded, "2026-12-04T09:12:00Z"),
-        )
-        .await
-        .unwrap();
+        .await.unwrap();
+        create_run_on(&db, &make_run("rc-other-ns", "AMS", "/ALL", "9999", CheckRunStatus::Completed, "2026-12-04T09:11:00Z"))
+        .await.unwrap();
+        create_run_on(&db, &make_run("rc-degraded", "AMS", "/ALL", "1516", CheckRunStatus::Degraded, "2026-12-04T09:12:00Z"))
+        .await.unwrap();
         // 相同 created_at 时间戳的两个 Completed 任务，检验 SurrealDB 2.1.4 内层子查询 + id 平手键可稳定返回
-        create_run_on(
-            &db,
-            &make_run("rc-tie-1", "AMS", "/ALL", "1516", CheckRunStatus::Completed, "2026-12-04T09:05:00Z"),
-        )
-        .await
-        .unwrap();
-        create_run_on(
-            &db,
-            &make_run("rc-tie-2", "AMS", "/ALL", "1516", CheckRunStatus::Completed, "2026-12-04T09:05:00Z"),
-        )
-        .await
-        .unwrap();
-
+        create_run_on(&db, &make_run("rc-tie-1", "AMS", "/ALL", "1516", CheckRunStatus::Completed, "2026-12-04T09:05:00Z"))
+        .await.unwrap();
+        create_run_on(&db, &make_run("rc-tie-2", "AMS", "/ALL", "1516", CheckRunStatus::Completed, "2026-12-04T09:05:00Z"))
+        .await.unwrap();
         let latest = latest_completed_run_for_identity_on(&db, "AMS", "/ALL", "1516")
-            .await
-            .unwrap()
-            .expect("latest completed for AMS /ALL 1516");
+            .await.unwrap().expect("latest completed for AMS /ALL 1516");
         assert!(
             latest.run_id == "rc-tie-1" || latest.run_id == "rc-tie-2",
             "must stay within (AMS, /ALL, 1516) Completed runs, got {}",
@@ -1324,23 +1155,14 @@ mod tests {
         );
 
         // 验证生产写路径：Queued -> Running (delta_stats=None) -> Completed (delta_stats=Some)
-        let mut delta = make_run(
-            "rc-delta-prod",
-            "AMS",
-            "/ALL",
-            "1516",
-            CheckRunStatus::Queued,
-            "2026-12-04T09:20:00Z",
-        );
+        let mut delta = make_run("rc-delta-prod", "AMS", "/ALL", "1516", CheckRunStatus::Queued, "2026-12-04T09:20:00Z");
         create_run_on(&db, &delta).await.unwrap();
-
         delta.status = CheckRunStatus::Running;
         delta.started_at = Some("2026-12-04T09:20:01Z".to_string());
         assert!(update_run_if_active_on(&db, &delta).await.unwrap());
         let mid = get_run_on(&db, "rc-delta-prod").await.unwrap().unwrap();
         assert_eq!(mid.status, CheckRunStatus::Running);
         assert!(mid.delta_stats.is_none());
-
         delta.status = CheckRunStatus::Completed;
         delta.parent_run_id = Some(latest.run_id.clone());
         delta.delta_stats = Some(DeltaRunStats {
@@ -1360,7 +1182,6 @@ mod tests {
         delta.finished_at = Some("2026-12-04T09:20:02Z".to_string());
         delta.elapsed_ms = 1000;
         assert!(update_run_if_active_on(&db, &delta).await.unwrap());
-
         let done = get_run_on(&db, "rc-delta-prod").await.unwrap().unwrap();
         assert_eq!(done.status, CheckRunStatus::Completed);
         assert_eq!(done.parent_run_id.as_deref(), Some(latest.run_id.as_str()));

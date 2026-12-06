@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -47,7 +46,6 @@ use crate::fast_model::model_memory_store::{
     ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };
 
-
 use super::{E3dModelService, GeneratedSnapshot, RootPublication, SourceIndex, UnitDelta, UnitPublishReport, UnitPublishUnit, republish_specs, tube_segment_completeness};
 
 pub struct BakedElement {
@@ -67,7 +65,6 @@ pub struct BakedElement {
     pub local_bounds: Option<[[f32; 3]; 2]>,
     /// 这件几何对着本任务冻住的候选面板算出的房间归属边（ADR-073 D1，B/T2）：bake 时用手上的网格取判定点，
     /// 与 flush 时从盘上回读算的逐字相同；未与同构件其它实例合并（发布前按根经 `room_model::merge_root_edges`
-    /// 收拢）。没给计算器（房间开关关 / 没有任务语境）时为空，房间那一半照旧由 flush 现算。
     pub room_edges: Vec<crate::fast_model::room_model::ElementRoomEdge>,
 }
 
@@ -86,8 +83,6 @@ pub struct BakedLineEntry {
 }
 
 /// A generated root after baking.  It carries no `owners`: publication reads
-/// the batch's own source index, and the single-root historical path keeps
-/// using [`GeneratedSnapshot`].
 pub struct BakedSnapshot {
     pub elements: Vec<BakedElement>,
     pub report: Report,
@@ -105,16 +100,8 @@ pub struct BakedSnapshot {
 }
 
 /// Triangulate, hash and publish one element's mesh.
-///
-/// Baking here means a root that later fails its `Required` check — or whose
-/// publication transaction rolls back — leaves its mesh on disk.  That is the
-/// content-addressed contract rather than a new risk: the id *is* the content
-/// hash, so an orphan is simply unreferenced and waits for reachability GC.
-///
 /// `rooms` 给了就顺手算这件几何的房间归属（ADR-073 D1，B/T2）：判定点取自手上这份**就要写盘的网格**
-/// （本地 / 标准图元那一份，不是上面为算盒子折出来的 `world_mesh`——那是 manifold 在 f64 里算完再转的，
 /// 与盘上回读差几个 ulp）经 `room_model::world_points_of` 变换，与 flush 时从 `.mesh` 回读的那条路是**同一个
-/// 函数**，边逐字相同；只有盒跨在面板边上的构件才真取点。算不出来 = 这一根 `Err`（D2「房间失败 = 该根失败」，
 /// 文案与 flush 时 `room_stage` 的同形）。
 pub(crate) fn bake_element(
     element: GeneratedElement,
@@ -211,10 +198,7 @@ pub(crate) fn baked_room_input(
 }
 
 /// 失败元素的有界摘要：按 noun 聚合，再带前几条的 refno / noun / detail。
-///
-/// 整份 `{:?}` 在 7022（CABLETMPL）那种一根 4548 个失败元素的库上会把一行日志和
 /// 失败账本条目撑到几百 KB；而只写「N 个失败」又定位不了任何东西——run-ad 的 4,089 个
-/// FailedHold 就是这样查不下去的。
 pub(crate) fn summarize_geometry_incidents(failed: &[e3d_model::pipeline::Incident]) -> String {
     const SAMPLES: usize = 5;
     const NOUNS: usize = 8;
@@ -268,23 +252,13 @@ pub(crate) fn bake_elements(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IncompleteRoot {
     /// Throw the whole candidate away.  Publishing a partial manifest deletes
-    /// the GeometryIds it omits, so a root that already published keeps what it
-    /// has; the baked survivors become orphans for the reachability GC.
     Discard,
     /// Publish whatever evaluated.  Only for a root with nothing published to
-    /// lose: there the discard preserves an empty snapshot, which is how one
-    /// dangling catalogue item hides an entire branch.
     Publish,
 }
 
 /// A partial manifest deletes the GeometryIds it omits, so publishing one is
-/// only safe for a root with nothing to lose: no publication receipt **and** no
-/// geometry rows.  Everywhere else the incomplete candidate is dropped and the
-/// established snapshot stands.
-///
 /// The cold case is not a corner: on a read-through store every first display is
-/// cold, and dropping the candidate there preserves an empty snapshot — which is
-/// how one dangling catalogue item hides a whole branch (SLYK `21491/17101`: one
 /// FLAN whose `Spref` points at a catalogue element the project never had, and
 /// the other 16 members of the branch never reach the viewport).
 pub(crate) fn incomplete_root_policy(published: bool, has_geometry_rows: bool) -> IncompleteRoot {
@@ -296,16 +270,9 @@ pub(crate) fn incomplete_root_policy(published: bool, has_geometry_rows: bool) -
 }
 
 /// Bake a generated root for publication.
-///
-/// An incomplete root is baked like any other: whether its survivors are worth
-/// publishing is [`incomplete_root_policy`]'s call, and that needs publication
 /// state the producer half of the memory pipeline deliberately cannot see
 /// (`memory_generation_reads_only_the_e3d_source_projection`).  Baking here and
-/// deciding there costs a discarded candidate its triangulation — its meshes
-/// are content-addressed, so a root that published before rewrites nothing —
-/// and it is the only order in which both halves can reach the same verdict.
 /// 提取实体上的目录中心线（`DegenerateCatalogueShape::Line`）与独立 `MarkLines`，
-/// 按 `LineKind` 聚合成最多 5 份内容寻址 `<line_id>.lines` 文件（防止万级轴网写入碎文件）。
 pub(crate) fn bake_lines(
     elements: &[GeneratedElement],
     marks: &[e3d_model::pipeline::MarkLines],
@@ -566,10 +533,6 @@ pub async fn apply_geometry_delta(
 
 /// 「上一版有、这一版没有」= 删掉了——**只有当 `generated` 确实是这根的全集时这句才成立**
 /// （ADR-080 D2，[`CommitScope::WholeRoot`]）。
-///
-/// 这是整个发布链路上**唯一**一处拿缺席推删除的地方，所以单独拎出来命名：单元级发布只重建变了
-/// 的那几件，同一条推导会把没重建的全部删掉，而且投影与库两边都不会报错——静默丢件。
-/// 局部提交要删什么必须显式列出，不得改道走这里。
 pub(crate) fn whole_root_removals(
     prior: &[GeometryId],
     generated: &[BakedElement],
@@ -591,15 +554,8 @@ pub(crate) fn whole_root_removals(
 }
 
 /// [`E3dModelService::republish_roots_by_unit_delta`] 的本体；锁与会话闸留在外面。
-///
-/// 拆出来是为了让「闸 → 产出 → 提交」这条顺序能在一个本地存储、一个本地发布口上被测试钉住
 /// （生产的 `publish` 走 write-behind 的全局控制器）。这里**不读任何记录**：删什么、改什么由
-/// `produce` 点名，整根的章由存储在写锁里盖（D5），所以闸后面没有第二个能读到旧状态的窗口。
-///
 /// **整窗一批发布**（D4：一次 `publish(commits)` 是一个原子边界，可以跨多根）：走成的根先攒着，循环
-/// 结束一次发出。一件改挂的单元在旧根的清单里是显式删除、在新根的清单里是同一个 `record_id` 的 upsert
-/// ——存储对一批提交先落全部删除再落全部插入、章按整批落完之后的状态盖，两根谁先谁后都不打架；
-/// 逐根各发一批的话，旧根的删除排在新根的插入之后就把刚插的那件删掉了。
 pub(crate) fn republish_roots_by_unit_delta_on(
     store: &ModelMemoryStore,
     mesh_dir: &Path,
@@ -695,7 +651,6 @@ pub(crate) fn republish_roots_by_unit_delta_on(
             continue;
         }
         // D10：空清单（不插、不删、不重写管段）只许来自带 `no_model_only` 提示的根——生产方对那种根切出
-        // 空子计划、对账本复核过才回空 delta；别的根回出空 delta 是生产方的 bug，不许拿它盖 T 章。
         let receipt_only = delta.is_empty();
         if receipt_only && !unit.no_model_only {
             report.fallbacks.push((
@@ -709,9 +664,6 @@ pub(crate) fn republish_roots_by_unit_delta_on(
             continue;
         }
         // D2：一根被删空（最后一件也删了）不走 `Partial`，退回根级路径。执行体不读记录，判据只用
-        // 回执上的记录数与清单本身：带了 upsert 的清单落完必有记录；一件不带、又删了不少于整根记录数
-        // 的 id，或整段清了某条分支的管身（清多少段这里看不见），都可能把这根删空——按可能算，回退。
-        // 什么都不删的空清单（D10 只推回执）不在此列：它留下的记录就是原来那些，零记录的根也照旧零记录。
         if partial_delta_may_empty_the_root(&delta, old_receipt.geometry_count) {
             report.fallbacks.push((
                 root_refno.clone(),
@@ -727,7 +679,6 @@ pub(crate) fn republish_roots_by_unit_delta_on(
             continue;
         }
         // 局部提交：`scope` 说明缺席不证明任何事（D2）；回执两格是占位，存储在写锁里按 delta 落完之后的
-        // 整根重算（D5）；`published_via = "unit"` 只作观测，不进任何判据。攒进本窗这一批，循环结束一次发。
         commits.push(ProjectionCommit {
             tube_branch_resets: delta.tube_branch_resets,
             removals: delta.removals,
@@ -756,7 +707,6 @@ pub(crate) fn republish_roots_by_unit_delta_on(
     }
     if !commits.is_empty() {
         // 一次发布调用 = 一个原子边界（D4）：改挂两端的根一起落地。发布口不收件整轮上抛，与刚体路一致
-        // ——没有一根算走成。
         publish(commits)?;
         for (root_refno, receipt_only) in landing {
             if receipt_only {
@@ -769,17 +719,6 @@ pub(crate) fn republish_roots_by_unit_delta_on(
 }
 
 /// ADR-080 D2 第二条的判据：一份 `Partial` 清单**可能**把这根删空吗？执行体不读记录，能用的只有回执上
-/// 的记录数（投影完整时就是这根此刻的记录数）与清单本身。
-///
-/// - 带了 upsert → 落完必有记录，不可能删空；
-/// - 一件不带、显式删除的 id 数 ≥ 记录数（且真删了东西）→ 可能删空（多出来的 id 若是无效 id 就删不到，
-///   那是保守多退一次）；
-/// - 一件不带、还整段清了某条分支的管身 → 一条重置清掉几段这里看不见，按可能删空算；
-/// - 什么都不删、什么都不插（D10 的只推回执）→ 记录集合原样不动，**不是**删空——零记录的根照旧零记录，
-///   那是它本来的样子，不是这份清单删出来的。
-///
-/// 只在「可能」这一侧保守：判 `false` 的清单落完记录集合非空或与落之前相同，判 `true` 的回退整根重算，
-/// 回退永远正确。
 pub(crate) fn partial_delta_may_empty_the_root(delta: &UnitDelta, records_on_receipt: usize) -> bool {
     delta.upserts.is_empty()
         && (!delta.tube_branch_resets.is_empty()
@@ -787,9 +726,6 @@ pub(crate) fn partial_delta_may_empty_the_root(delta: &UnitDelta, records_on_rec
 }
 
 /// 目标没变、投影也还完整时这一根的全部改动：只重盖一次章。
-///
-/// 旧版这里要发一条根凭证的 `published_*` 更新，外加一批依赖收据行；现在收据就是回执本身，
-/// 依赖清单在 `model_target.catalogue` 里带着。
 pub(crate) fn cached_root_commit(
     publication: &RootPublication,
     source_sesno: u32,
@@ -869,7 +805,6 @@ pub(crate) async fn apply_geometry_delta_on(
 }
 
 /// [`project_historical_records`] 在 bake 两个元素之间看到取消标志已置位。
-///
 /// 调用方用 `error.downcast_ref::<HistoricalProjectionCancelled>()` 区分「被取消」与「算失败」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HistoricalProjectionCancelled;
@@ -904,10 +839,7 @@ impl HistoricalProjection {
 
 /// 历史快照的「bake + project」：Legacy 快照路（随后 `commit` 进 `ProjectionScope::Historical`）与
 /// 实时历史路（直接序列化记录）共用这一个函数，两路的记录出自同一段代码（Requirement 6.15）。
-///
 /// - bake：逐个元素三角化、算内容寻址 `mesh_id`、把网格写进共享网格目录；历史不算房间归属（`rooms = None`）。
-/// - 取消：每 bake 一个元素**之前**查一次 `cancel`，置位即返回 [`HistoricalProjectionCancelled`]；
-///   已写下的网格文件是内容寻址的，留着无害。投影段是纯结构化，不再查。
 /// - project：`project_geometry_delta(…, removals = [], publication = None, owners)`，不产回执。
 pub(crate) fn project_historical_records(
     dbnum: u32,
@@ -930,9 +862,6 @@ pub(crate) fn project_historical_records(
 }
 
 /// 把一次增量折成投影存储要的一笔改动。
-///
-/// 这里点名的每个 mesh 都已经在盘上了（见 [`bake_element`]），所以这一步只做结构化与记账，
-/// 可以留在串行的消费端而不把几何 CPU 压在它后面。
 pub(crate) fn project_geometry_delta(
     dbnum: u32,
     source_sesno: u32,
@@ -972,7 +901,6 @@ pub(crate) fn project_geometry_delta(
         let record_id = geometry_record_id(&element.geometry_id, source_refno);
         let ancestors = ancestor_chain(source_refno, owners)?;
         // 隐式管身只向 Plant UI 暴露一个变换，所以标准管身要把元素摆放与标准网格的
-        // 缩放 / 居中折进同一个存下来的世界变换里。
         let world_transform = persisted_world_transform(
             &element.geometry_id,
             element.primitive_instance.as_ref(),
@@ -1063,11 +991,7 @@ pub(crate) fn project_geometry_delta(
 }
 
 /// 一条投影记录在根回执清单里的那一格：`geometry_key → entry`。
-///
 /// 这是 `RootReceipt.manifest_hash` 的**配方**：重生成（[`project_geometry_delta`]）与刚体前移
-/// （`rigid_motion::republish_records`，ADR-066）都必须从这里取——两条路对同一批记录才会算出
-/// 同一个章，对拍门比的正是它。条目只放「看得见」的东西（几何身份、mesh、世界变换、noun、
-/// 图元摆放 / 烘焙标记、管段序号与有效位），不放来源会话与祖先链。
 pub(crate) fn manifest_entry(record: &ProjectedGeometry) -> anyhow::Result<(String, Value)> {
     let geometry_key = serde_json::to_string(&record.geometry_id)?;
     let mut entry = json!({
@@ -1105,11 +1029,6 @@ pub(crate) fn manifest_hash(records: &[ProjectedGeometry]) -> anyhow::Result<(St
 }
 
 /// [`manifest_hash`] 的借用形——同一份配方、同一个函数体，只是不要求记录连成一片。
-///
-/// 单元级发布（ADR-080 D5）的回执是存储在**写锁里**、delta 落进去之后按这根此刻的全部记录
-/// 盖的；那时记录散在 `BTreeMap` 里，按 record_id 一条条取出来的是借用，整根克隆一遍再喂
-/// `&[ProjectedGeometry]` 就是白扛一次 O(根内记录数) 的复制。三条路（重生成 / 刚体前移 /
-/// 单元级）从这里取的章对同一批记录逐字相同，对拍门比的正是它。
 pub(crate) fn manifest_hash_of<'a>(
     records: impl IntoIterator<Item = &'a ProjectedGeometry>,
 ) -> anyhow::Result<(String, usize)> {
@@ -1123,7 +1042,6 @@ pub(crate) fn manifest_hash_of<'a>(
 }
 
 /// 一件几何落盘用的网格与内容键——[`bake_element`] 发布的就是这一份；粗网格回填
-/// （`mesh_lod1`）只算身份、不写 L0 时也走这里，两边不许各算各的。
 pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantMesh, String)> {
     match element.primitive_instance.as_ref() {
         Some(instance) => {
@@ -1155,10 +1073,6 @@ pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
         },
     );
     // Catalogue parts are evaluated in world coordinates and localized here.
-    // A pure element translation can leave ~1e-14 cancellation residue where
-    // the catalogue-local coordinate is exactly zero. PlantMesh stores f32, so
-    // canonicalizing only this numerical noise keeps its content id invariant
-    // without changing any CAD-scale feature.
     for vertex in &mut mesh.vertices {
         if vertex.x.abs() < 1e-10 {
             vertex.x = 0.0;
@@ -1175,7 +1089,6 @@ pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
 
 /// 按路径 + 长度 + mtime + 会话记一个文件的身份。**只给模板** `attlib.dat`（静态文件，换版就是换文件）用；
 /// dabacon 库文件的身份改走冻结锚 `frozen_source::model_file_identity`（ADR-089 D2）——E3D 每次会话都改写每个打开
-/// 库的文件头，mtime 不是库文件内容的身份。
 pub(crate) fn model_file_identity_digest(path: &Path, session: u32) -> anyhow::Result<String> {
     let metadata = std::fs::metadata(path)
         .with_context(|| format!("read model target identity {}", path.display()))?;
@@ -1210,7 +1123,6 @@ pub(crate) fn persisted_world_transform(
 
 /// Full generation must never regress the projection. With the source pinned to
 /// the file's latest session this only trips when the file itself was rolled
-/// back or replaced, which is a file anomaly, not a window to skip.
 pub(crate) async fn ensure_not_older_than_persisted(dbnum: u32, source_sesno: u32) -> anyhow::Result<()> {
     let projected = ModelMemoryStore::global().published_sesno(ProjectionScope::Current, dbnum);
     anyhow::ensure!(
@@ -1292,15 +1204,7 @@ pub(crate) fn scan_index(path: &Path, sesno: Option<u32>) -> anyhow::Result<Sour
 }
 
 /// `scan_index` 的进程内缓存：键 = (canonical 路径, 文件戳, sesno)。
-///
-/// E3D 会话不可变（append-log）：给定文件内容与 sesno，索引结果确定。文件有任何写
-/// （追加会话/回写头/原子替换）`(file_id, len, mtime)` 必动其一 → 戳变 → 重扫。同一个
-/// `(file, sesno)` 在一窗里被 plan（index_S/T）、房间拓扑收组、面板签名各扫一遍的旧路，
-/// 命中后只付第一次扫描；跨窗链上上一窗的 index_T 还能当本窗 index_S 复用。
-/// 缓存 6 格（小库不挤兑大库），按份数算、不按字节算。一份索引常驻约 92 字节 / 元素（审核 N7，
 /// 2026-11-25 实测，`live_ams7997_source_index_resident_memory`）：ams7997（17 万元素）15 MiB，
-/// ams7351（335 万元素）292 MiB。样例工程的设计库都在前一个量级；几百万元素的库占满 6 格是 GiB 级，
-/// 到那时要改成按字节封顶。
 pub(crate) fn scan_index_cached(path: &Path, sesno: Option<u32>) -> anyhow::Result<SourceIndex> {
     use std::sync::Mutex;
 
@@ -1449,7 +1353,6 @@ pub(crate) fn scan_index_cached(path: &Path, sesno: Option<u32>) -> anyhow::Resu
 
 /// 面板工件的「子树内容签名」上下文：一库一份，owners 求逆出 children 后 DFS 收子树，
 /// 再对子树每个 refno 的 (page_no, offset_words) 定序摘要。位置=E3D 版本戳，见
-/// [`SourceIndex::locations`]。同一次签名在工件写侧（generate_frozen_roots）与读侧
 /// （room_resident::plan_panel_preload_entries）用同一份实现，键才能对得上。
 pub(crate) struct PanelSignatureIndex {
     pub(crate) locations: Arc<BTreeMap<(u32, u32), (u32, u32)>>,
@@ -1465,8 +1368,6 @@ pub(crate) const PANEL_SIGNATURE_SCHEME: &str = "panelsig-v1";
 impl PanelSignatureIndex {
     pub(crate) fn from_index(index: &SourceIndex) -> Self {
         // children 只喂 DFS 挂起集——产物是 BTreeSet 与定序摘要，与入栈顺序无关，
-        // 用 HashMap 收 20 万级 owner 反转比 BTreeMap 便宜一个量级。父不在索引里的孤儿
-        // 子项留着也无害：子树遍历从根出发按 children 走，永远查不到它们那一格。
         let mut children: HashMap<(u32, u32), Vec<(u32, u32)>> =
             HashMap::with_capacity(index.owners.len());
         for (&key, &owner) in index.owners.iter() {
@@ -1513,7 +1414,6 @@ impl PanelSignatureIndex {
 }
 
 /// 工件键里签名那一段的组装：`{版本}:{依赖摘要}:{子树摘要}`。依赖摘要由 preload 侧按
-/// 「除本文件外全部冻结令牌 + DICT 身份」算——文件自己的代际变化由子树位置负责，
 /// 依赖文件变了（含同会话恢复的极端情况，令牌里带文件身份锚）整条键就换。
 pub(crate) fn panel_signature_input(deps_digest: &str, subtree_signature: &str) -> String {
     format!("{PANEL_SIGNATURE_SCHEME}:{deps_digest}:{subtree_signature}")
@@ -1591,15 +1491,8 @@ pub(crate) fn ancestor_chain(refno: RefNo, owners: &BTreeMap<(u32, u32), RefNo>)
 }
 
 /// 一个 f32 进 JSON 数值，**不放大精度**。
-///
-/// `json!` 走的是 `From<f32> for Value`，而它做的是 `value as f64`：`0.1f32` 于是印成
 /// `0.10000000149011612`——20 个字符里 12 个是 f32 根本没有的位数。这些位不是精度，是
-/// 二进制展开的尾巴，读侧一位都用不上，却要按字节付钱：落库时间几乎全按 SQL 字节走
 /// （2026-09-14 AMS 7997 真写 RocksDB 实测 `commit(ms) ≈ 37.5 + 0.231 × sql_KB`，R²=0.84）。
-///
-/// 这里先把 f32 印成**它自己的最短往返写法**，再解回 f64。代价是存下来的 f64 不再逐位
-/// 等于 `value as f64`，差一个 f32 ULP 以内——几何本来就只有 f32 这一份真值，
-/// 拿它跟现算的 f32 做逐位比对的地方不该存在。非有限值照旧落 `null`，与 `json!` 一致。
 pub(crate) fn f32_value(value: f32) -> Value {
     json!(value.to_string().parse::<f64>().unwrap_or(value as f64))
 }
@@ -1611,7 +1504,6 @@ pub(crate) fn f32_values<const N: usize>(values: [f32; N]) -> Value {
 
 /// 一个 f64 变换落库的那份 f32 `Transform`：f64 里分解、各分量折成 f32。[`transform_value`] 把它写进库，
 /// 整库重算 / 从零初始化读回来的就是它；房间判定的「网格 → 世界」（`room_model::projected_mesh_to_world`）也从
-/// 它合成——烘焙时、投影记录、库行回读三条路的判定点靠这一处定义逐位相同。
 pub(crate) fn persisted_transform(matrix: DMat4) -> bevy_transform::components::Transform {
     let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
     bevy_transform::components::Transform {

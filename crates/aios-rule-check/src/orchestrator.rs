@@ -1,5 +1,4 @@
 //! 统一异步规则校验编排器（GitHub #513：`POST /api/v1/rule-check/runs`）。
-//!
 //! 将空间净距（`spatial`）、BRAN 拓扑（`bran`）、房间语义（`rooms`）、属性/命名/火灾分区（`attrs`）
 //! 四大引擎收敛到一条可持久化、可追踪水位快照、可取消、可分页查询的异步任务流：
 //! - 入参在边界严格校验（引擎白名单、规则 ID 存在性、SITE/ZONE scope refno）；
@@ -30,9 +29,7 @@ use super::delta::{
     validate_delta_run_params,
 };
 use super::governance::{RulePackRecord, get_active_rule_pack};
-use super::readiness::{
-    ReadinessAuditReport, ReadinessStatus, collect_readiness_audit_with_options,
-};
+use super::readiness::{ ReadinessAuditReport, ReadinessStatus, collect_readiness_audit_with_options, };
 use super::store::{
     CheckRunFinding, CheckRunRecord, CheckRunStatus, CheckRunSummary, DeltaRunStats, create_run,
     delete_findings_for_run, get_run, insert_findings_batch, latest_completed_run_for_identity,
@@ -92,9 +89,7 @@ pub struct CreateRunParams {
     pub allow_while_writing: bool,
 }
 
-fn default_allow_degraded() -> bool {
-    true
-}
+fn default_allow_degraded() -> bool { true }
 
 /// 规则校验任务运行上下文（由 web_service 注入项目身份与数据提供方）。
 #[derive(Clone)]
@@ -112,13 +107,8 @@ pub struct RunExecutionContext {
 #[derive(Debug)]
 pub enum StartRunError {
     BadRequest(String),
-    WritingInProgress {
-        writing_dbnums: Vec<u32>,
-    },
-    PreconditionFailed {
-        message: String,
-        readiness: Box<ReadinessAuditReport>,
-    },
+    WritingInProgress { writing_dbnums: Vec<u32>, },
+    PreconditionFailed { message: String, readiness: Box<ReadinessAuditReport>, },
     Internal(anyhow::Error),
 }
 
@@ -153,10 +143,7 @@ pub fn validate_create_run_params(params: &CreateRunParams) -> Result<ValidatedR
             for raw in list {
                 let norm = raw.trim().to_ascii_lowercase();
                 if !ALL_ENGINES.contains(&norm.as_str()) {
-                    return Err(format!(
-                        "未知规则引擎 '{raw}'，允许值: {}",
-                        ALL_ENGINES.join(", ")
-                    ));
+                    return Err(format!("未知规则引擎 '{raw}'，允许值: {}", ALL_ENGINES.join(", ")));
                 }
                 if seen.insert(norm.clone()) {
                     out.push(norm);
@@ -196,7 +183,6 @@ pub fn validate_create_run_params(params: &CreateRunParams) -> Result<ValidatedR
         if cleaned_rules.is_empty() {
             return Err("rules 列表不能全为空白字符串".to_string());
         }
-
         let spatial_ids: HashSet<&str> = super::rules_catalog().into_iter().map(|r| r.id).collect();
         let bran_ids: HashSet<&str> = bran_rules::bran_rules_catalog()
             .into_iter()
@@ -210,7 +196,6 @@ pub fn validate_create_run_params(params: &CreateRunParams) -> Result<ValidatedR
             .into_iter()
             .map(|r| r.id)
             .collect();
-
         let mut bucket: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         let mut unknown = Vec::new();
         for id in &cleaned_rules {
@@ -237,11 +222,7 @@ pub fn validate_create_run_params(params: &CreateRunParams) -> Result<ValidatedR
             }
         }
         if !unknown.is_empty() {
-            return Err(format!(
-                "所选引擎 {:?} 中不存在以下规则 id: {}",
-                active_engines,
-                unknown.join(", ")
-            ));
+            return Err(format!("所选引擎 {:?} 中不存在以下规则 id: {}", active_engines, unknown.join(", ")));
         }
         active_engines.retain(|engine| {
             bucket
@@ -279,18 +260,12 @@ static GLOBAL_MANAGER: OnceLock<CheckRunManager> = OnceLock::new();
 
 impl CheckRunManager {
     pub fn new() -> Self {
-        Self {
-            active: DashMap::new(),
-        }
+        Self { active: DashMap::new(), }
     }
 
-    pub fn global() -> &'static Self {
-        GLOBAL_MANAGER.get_or_init(Self::new)
-    }
+    pub fn global() -> &'static Self { GLOBAL_MANAGER.get_or_init(Self::new) }
 
-    pub fn active_count(&self) -> usize {
-        self.active.len()
-    }
+    pub fn active_count(&self) -> usize { self.active.len() }
 
     /// 校验入参、检查写入状态与数据就绪度、持久化 `queued` 记录并异步启动后台评测。
     pub async fn start_run(
@@ -337,17 +312,13 @@ impl CheckRunManager {
         }
         if !plan.allow_degraded && worst_selected != ReadinessStatus::Passed {
             return Err(StartRunError::PreconditionFailed {
-                message: format!(
-                    "所选引擎就绪状态为 {}，当前请求要求 allow_degraded=false",
-                    worst_selected.as_str()
-                ),
+                message: format!("所选引擎就绪状态为 {}，当前请求要求 allow_degraded=false", worst_selected.as_str()),
                 readiness: Box::new(readiness),
             });
         }
         if all_uncheckable {
             return Err(StartRunError::PreconditionFailed {
-                message: "所选引擎前置条件均未就绪（uncheckable），请先完成空间树装载或库初始化"
-                    .to_string(),
+                message: "所选引擎前置条件均未就绪（uncheckable），请先完成空间树装载或库初始化".to_string(),
                 readiness: Box::new(readiness),
             });
         }
@@ -356,9 +327,7 @@ impl CheckRunManager {
         let (active_pack, pack_load_degraded) = match get_active_rule_pack(&ctx.project).await {
             Ok(pack) => (pack, None),
             Err(err) => {
-                let msg = format!(
-                    "读取项目规则包失败，已回落内置默认规则（revision=0）: {err:#}"
-                );
+                let msg = format!("读取项目规则包失败，已回落内置默认规则（revision=0）: {err:#}");
                 (RulePackRecord::builtin_default(&ctx.project), Some(msg))
             }
         };
@@ -405,25 +374,13 @@ impl CheckRunManager {
         // 5. 注册取消令牌并派生带 panic 兜底的后台任务
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.active.insert(run_id.clone(), cancel_tx);
-
         let initial_record = record.clone();
         let panic_fallback_record = record.clone();
         tokio::spawn(async move {
-            let _guard = ActiveRunGuard {
-                manager: self,
-                run_id: run_id.clone(),
-            };
+            let _guard = ActiveRunGuard { manager: self, run_id: run_id.clone(), };
             let started = Instant::now();
             let handle = tokio::spawn(async move {
-                execute_run_task(
-                    initial_record,
-                    plan,
-                    ctx,
-                    readiness,
-                    active_pack,
-                    pack_load_degraded,
-                    cancel_rx,
-                )
+                execute_run_task(initial_record, plan, ctx, readiness, active_pack, pack_load_degraded, cancel_rx)
                 .await;
             });
             if let Err(join_err) = handle.await {
@@ -440,7 +397,6 @@ impl CheckRunManager {
                 }
             }
         });
-
         Ok(record)
     }
 
@@ -490,17 +446,13 @@ impl CheckRunManager {
         }
         if !plan.allow_degraded && worst_selected != ReadinessStatus::Passed {
             return Err(StartRunError::PreconditionFailed {
-                message: format!(
-                    "所选引擎就绪状态为 {}，当前请求要求 allow_degraded=false",
-                    worst_selected.as_str()
-                ),
+                message: format!("所选引擎就绪状态为 {}，当前请求要求 allow_degraded=false", worst_selected.as_str()),
                 readiness: Box::new(readiness),
             });
         }
         if all_uncheckable {
             return Err(StartRunError::PreconditionFailed {
-                message: "所选引擎前置条件均未就绪（uncheckable），请先完成空间树装载或库初始化"
-                    .to_string(),
+                message: "所选引擎前置条件均未就绪（uncheckable），请先完成空间树装载或库初始化".to_string(),
                 readiness: Box::new(readiness),
             });
         }
@@ -509,9 +461,7 @@ impl CheckRunManager {
         let (active_pack, pack_load_degraded) = match get_active_rule_pack(&ctx.project).await {
             Ok(pack) => (pack, None),
             Err(err) => {
-                let msg = format!(
-                    "读取项目规则包失败，已回落内置默认规则（revision=0）: {err:#}"
-                );
+                let msg = format!("读取项目规则包失败，已回落内置默认规则（revision=0）: {err:#}");
                 (RulePackRecord::builtin_default(&ctx.project), Some(msg))
             }
         };
@@ -559,14 +509,10 @@ impl CheckRunManager {
         // 5. 注册取消令牌并派生带 panic 兜底的后台增量任务
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.active.insert(run_id.clone(), cancel_tx);
-
         let initial_record = record.clone();
         let panic_fallback_record = record.clone();
         tokio::spawn(async move {
-            let _guard = ActiveRunGuard {
-                manager: self,
-                run_id: run_id.clone(),
-            };
+            let _guard = ActiveRunGuard { manager: self, run_id: run_id.clone(), };
             let started = Instant::now();
             let handle = tokio::spawn(async move {
                 execute_delta_run_task(
@@ -594,7 +540,6 @@ impl CheckRunManager {
                 }
             }
         });
-
         Ok(record)
     }
 
@@ -634,9 +579,7 @@ impl CheckRunManager {
 }
 
 impl Default for CheckRunManager {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 struct ActiveRunGuard {
@@ -654,9 +597,7 @@ pub fn store_is_durable() -> bool {
     crate::host::host().is_durable_store()
 }
 
-fn is_cancelled(rx: &watch::Receiver<bool>) -> bool {
-    *rx.borrow()
-}
+fn is_cancelled(rx: &watch::Receiver<bool>) -> bool { *rx.borrow() }
 
 async fn execute_run_task(
     mut record: CheckRunRecord,
@@ -691,10 +632,7 @@ async fn execute_run_task(
         base_degraded_reasons.push(reason);
     }
     if record.readiness_status != ReadinessStatus::Passed {
-        base_degraded_reasons.push(format!(
-            "preflight_readiness={}",
-            record.readiness_status.as_str()
-        ));
+        base_degraded_reasons.push(format!("preflight_readiness={}", record.readiness_status.as_str()));
     }
 
     let pass = run_engines_pass(
@@ -797,7 +735,6 @@ async fn run_engines_pass(
             out.degraded_reasons.push(reason);
             continue;
         }
-
         out.engines_attempted += 1;
         match engine.as_str() {
             ENGINE_SPATIAL => {
@@ -813,13 +750,7 @@ async fn run_engines_pass(
                         .iter()
                         .map(|id| format!("未知规则 id: {id}"))
                         .collect();
-                    run_with_snapshot(
-                        rules,
-                        init_warns,
-                        Arc::clone(snapshot),
-                        Arc::clone(memo_attrs),
-                        options,
-                    )
+                    run_with_snapshot(rules, init_warns, Arc::clone(snapshot), Arc::clone(memo_attrs), options)
                     .await
                 } else {
                     super::run_with(engine_ids, Arc::clone(&ctx.attrs), options).await
@@ -829,26 +760,17 @@ async fn run_engines_pass(
                 if let Some(status) = resp.precise_status
                     && status != "full"
                 {
-                    out.degraded_reasons
-                        .push(format!("spatial precise_status={status}"));
+                    out.degraded_reasons.push(format!("spatial precise_status={status}"));
                 }
                 if resp.results.iter().any(|r| r.truncated) {
                     out.spatial_truncated = true;
-                    out.degraded_reasons
-                        .push("spatial findings truncated at per-rule cap".to_string());
+                    out.degraded_reasons.push("spatial findings truncated at per-rule cap".to_string());
                 }
                 out.warnings.extend(resp.warnings);
-                out.findings.extend(normalize_spatial_results(
-                    run_id,
-                    &resp.results,
-                    &mut next_seq,
-                ));
+                out.findings.extend(normalize_spatial_results(run_id, &resp.results, &mut next_seq));
             }
             ENGINE_BRAN => {
-                let bran_implicitly_all = plan
-                    .rules_by_engine
-                    .get(ENGINE_BRAN)
-                    .is_none_or(Option::is_none);
+                let bran_implicitly_all = plan.rules_by_engine.get(ENGINE_BRAN).is_none_or(Option::is_none);
                 let effective_respect_scope = plan.respect_scope || bran_implicitly_all;
                 match run_bran_engine(
                     engine_ids,
@@ -864,23 +786,16 @@ async fn run_engines_pass(
                         out.engines_succeeded += 1;
                         out.rules_run += resp.rules_run;
                         if resp.brans_failed > 0 {
-                            out.degraded_reasons
-                                .push(format!("bran brans_failed={}", resp.brans_failed));
+                            out.degraded_reasons.push(format!("bran brans_failed={}", resp.brans_failed));
                         }
                         if resp.brans_missing_db > 0 {
-                            out.degraded_reasons
-                                .push(format!("bran brans_missing_db={}", resp.brans_missing_db));
+                            out.degraded_reasons.push(format!("bran brans_missing_db={}", resp.brans_missing_db));
                         }
                         if resp.results.iter().any(|r| r.truncated) {
-                            out.degraded_reasons
-                                .push("bran findings truncated at per-rule cap".to_string());
+                            out.degraded_reasons.push("bran findings truncated at per-rule cap".to_string());
                         }
                         out.warnings.extend(resp.warnings);
-                        out.findings.extend(normalize_bran_results(
-                            run_id,
-                            &resp.results,
-                            &mut next_seq,
-                        ));
+                        out.findings.extend(normalize_bran_results(run_id, &resp.results, &mut next_seq));
                     }
                     Ok(None) => {
                         out.cancelled = true;
@@ -906,15 +821,10 @@ async fn run_engines_pass(
                         out.engines_succeeded += 1;
                         out.rules_run += resp.rules_run;
                         if resp.results.iter().any(|r| r.truncated) {
-                            out.degraded_reasons
-                                .push("rooms findings truncated at per-rule cap".to_string());
+                            out.degraded_reasons.push("rooms findings truncated at per-rule cap".to_string());
                         }
                         out.warnings.extend(resp.warnings);
-                        out.findings.extend(normalize_room_results(
-                            run_id,
-                            &resp.results,
-                            &mut next_seq,
-                        ));
+                        out.findings.extend(normalize_room_results(run_id, &resp.results, &mut next_seq));
                     }
                     Err(err) => {
                         out.engines_failed += 1;
@@ -926,21 +836,14 @@ async fn run_engines_pass(
                 }
             }
             ENGINE_ATTRS => {
-                let resp =
-                    attr_rules::run(engine_ids, plan.scope_refnos.clone(), Arc::clone(&ctx.attrs))
-                        .await;
+                let resp = attr_rules::run(engine_ids, plan.scope_refnos.clone(), Arc::clone(&ctx.attrs)).await;
                 out.engines_succeeded += 1;
                 out.rules_run += resp.rules_run;
                 if resp.results.iter().any(|r| r.truncated) {
-                    out.degraded_reasons
-                        .push("attrs findings truncated at per-rule cap".to_string());
+                    out.degraded_reasons.push("attrs findings truncated at per-rule cap".to_string());
                 }
                 out.warnings.extend(resp.warnings);
-                out.findings.extend(normalize_attr_results(
-                    run_id,
-                    &resp.results,
-                    &mut next_seq,
-                ));
+                out.findings.extend(normalize_attr_results(run_id, &resp.results, &mut next_seq));
             }
             _ => {}
         }
@@ -976,11 +879,7 @@ async fn finalize_and_persist_findings(
 
     if engines_attempted > 0 && engines_succeeded == 0 && engines_failed > 0 {
         record.status = CheckRunStatus::Failed;
-        record.summary = CheckRunSummary {
-            rules_run,
-            degraded_reasons,
-            ..Default::default()
-        };
+        record.summary = CheckRunSummary { rules_run, degraded_reasons,..Default::default() };
         record.error = last_engine_error.or_else(|| Some("所有规则引擎执行失败".to_string()));
         record.finished_at = Some(Utc::now().to_rfc3339());
         record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -992,9 +891,7 @@ async fn finalize_and_persist_findings(
 
     if let Err(err) = insert_findings_batch(&findings).await {
         if let Err(derr) = delete_findings_for_run(&record.run_id).await {
-            log::warn!(
-                "[rule_check.orchestrator] cleanup partial findings after insert error failed: {derr:#}"
-            );
+            log::warn!("[rule_check.orchestrator] cleanup partial findings after insert error failed: {derr:#}");
         }
         record.status = CheckRunStatus::Failed;
         record.error = Some(format!("写入 rule_check_findings 失败: {err:#}"));
@@ -1019,9 +916,7 @@ async fn finalize_and_persist_findings(
         Ok(true) => {}
         Ok(false) => {
             if let Err(derr) = delete_findings_for_run(&record.run_id).await {
-                log::warn!(
-                    "[rule_check.orchestrator] cleanup findings after concurrent cancel failed: {derr:#}"
-                );
+                log::warn!("[rule_check.orchestrator] cleanup findings after concurrent cancel failed: {derr:#}");
             }
         }
         Err(err) => {
@@ -1069,10 +964,7 @@ async fn execute_delta_run_task(
         base_degraded_reasons.push(reason);
     }
     if record.readiness_status != ReadinessStatus::Passed {
-        base_degraded_reasons.push(format!(
-            "preflight_readiness={}",
-            record.readiness_status.as_str()
-        ));
+        base_degraded_reasons.push(format!("preflight_readiness={}", record.readiness_status.as_str()));
     }
 
     // 1. 解析基线 CheckRun（严守 `(project, mdb, namespace)` 三元组身份隔离）
@@ -1169,16 +1061,12 @@ async fn execute_delta_run_task(
     // 2. 当基线兼容且包含就绪的 spatial 引擎时，单次装载空间快照并执行脏锥增量重算；
     //    先仅执行 spatial 增量并核对截断/上限，通过后再执行非空间引擎，避免回退时重跑 BRAN/rooms/attrs。
     let spatial_selected = plan.engines.iter().any(|e| e == ENGINE_SPATIAL)
-        && !matches!(
-            readiness.engine_readiness.get(ENGINE_SPATIAL),
-            Some(ReadinessStatus::Uncheckable)
-        );
+        && !matches!(readiness.engine_readiness.get(ENGINE_SPATIAL), Some(ReadinessStatus::Uncheckable));
     if fallback_reason.is_none() && !spatial_selected {
         fallback_reason = Some("non_spatial_engines_full_eval".to_string());
     }
 
-    let mut reusable_spatial_snapshot: Option<(Arc<SpatialSnapshot>, Arc<dyn ElementAttributes>)> =
-        None;
+    let mut reusable_spatial_snapshot: Option<(Arc<SpatialSnapshot>, Arc<dyn ElementAttributes>)> = None;
 
     if fallback_reason.is_none() {
         let spatial_ids = effective_engine_rule_ids(
@@ -1200,23 +1088,19 @@ async fn execute_delta_run_task(
                 .filter(|r| !rule_supports_dirty_cone_filter(r))
                 .map(|r| r.id.to_string())
                 .collect();
-
             if monotone_ids.is_empty() {
                 fallback_reason = Some("no_monotone_spatial_rules".to_string());
             } else {
                 let (base_radii, uses_insulation) =
                     max_monotone_spatial_radii_mm(&selected_rules, &spatial_threshold_overrides);
                 stats.max_search_radius_mm = base_radii.max_axis_mm();
-
                 let memo_attrs: Arc<dyn ElementAttributes> =
                     Arc::new(MemoizedElementAttributes::new(Arc::clone(&ctx.attrs)));
-                let snapshot =
-                    load_spatial_snapshot(&selected_rules, Arc::clone(&memo_attrs), true).await;
+                let snapshot = load_spatial_snapshot(&selected_rules, Arc::clone(&memo_attrs), true).await;
                 if is_cancelled(&cancel_rx) {
                     finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
                     return;
                 }
-
                 if !snapshot.ready {
                     fallback_reason = Some("spatial_tree_not_ready".to_string());
                 } else if snapshot.tube_read_failed {
@@ -1283,13 +1167,7 @@ async fn execute_delta_run_task(
                                     record.warnings.extend(spatial_pass.warnings);
                                     let mut reasons = base_degraded_reasons;
                                     reasons.extend(spatial_pass.degraded_reasons);
-                                    finalize_cancelled(
-                                        &mut record,
-                                        started,
-                                        spatial_pass.rules_run,
-                                        reasons,
-                                    )
-                                    .await;
+                                    finalize_cancelled(&mut record, started, spatial_pass.rules_run, reasons).await;
                                     return;
                                 }
                                 if spatial_pass.spatial_truncated {
@@ -1300,8 +1178,7 @@ async fn execute_delta_run_task(
                                         .engines
                                         .iter()
                                         .filter(|e| e.as_str() != ENGINE_SPATIAL)
-                                        .cloned()
-                                        .collect();
+                                        .cloned().collect();
                                     let full_replaced_engines: HashSet<String> =
                                         non_spatial_engines.iter().cloned().collect();
                                     let spatial_probe_merge = merge_delta_findings(
@@ -1326,7 +1203,6 @@ async fn execute_delta_run_task(
                                         let mut succeeded = spatial_pass.engines_succeeded;
                                         let mut failed = spatial_pass.engines_failed;
                                         let mut last_err = spatial_pass.last_engine_error;
-
                                         if !non_spatial_engines.is_empty() {
                                             let non_spatial_pass = run_engines_pass(
                                                 &record.run_id,
@@ -1346,12 +1222,7 @@ async fn execute_delta_run_task(
                                             rules_run += non_spatial_pass.rules_run;
                                             if non_spatial_pass.cancelled {
                                                 record.warnings.extend(warnings_all);
-                                                finalize_cancelled(
-                                                    &mut record,
-                                                    started,
-                                                    rules_run,
-                                                    degraded_all,
-                                                )
+                                                finalize_cancelled(&mut record, started, rules_run, degraded_all)
                                                 .await;
                                                 return;
                                             }
@@ -1363,7 +1234,6 @@ async fn execute_delta_run_task(
                                                 last_err = non_spatial_pass.last_engine_error;
                                             }
                                         }
-
                                         let final_merge = merge_delta_findings(
                                             &record.run_id,
                                             &baseline_findings,
@@ -1512,11 +1382,7 @@ async fn finalize_cancelled(
     degraded_reasons: Vec<String>,
 ) {
     // 取消路径不写 rule_check_findings，因此 summary.total_findings 必须归零以与查询口径一致。
-    record.summary = CheckRunSummary {
-        rules_run,
-        degraded_reasons,
-        ..Default::default()
-    };
+    record.summary = CheckRunSummary { rules_run, degraded_reasons,..Default::default() };
     record.status = CheckRunStatus::Cancelled;
     record.error = Some("cancelled while executing".to_string());
     record.finished_at = Some(Utc::now().to_rfc3339());
@@ -1714,13 +1580,7 @@ mod tests {
     #[test]
     fn validate_create_run_params_defaults_to_all_four_engines() {
         let plan = validate_create_run_params(&CreateRunParams::default()).unwrap();
-        assert_eq!(
-            plan.engines,
-            vec!["spatial", "bran", "rooms", "attrs"]
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(plan.engines, vec!["spatial", "bran", "rooms", "attrs"].into_iter().map(String::from).collect::<Vec<_>>());
         assert!(plan.scope_refnos.is_none());
     }
 
@@ -1731,7 +1591,6 @@ mod tests {
             ..Default::default()
         });
         assert!(bad_engine.is_err());
-
         let bad_rule = validate_create_run_params(&CreateRunParams {
             engines: Some(vec!["spatial".to_string()]),
             rules: Some(vec!["does-not-exist".to_string()]),
@@ -1749,14 +1608,8 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(
-            plan.rules_by_engine.get("spatial"),
-            Some(&Some(vec!["layout-001".to_string()]))
-        );
-        assert_eq!(
-            plan.rules_by_engine.get("bran"),
-            Some(&Some(vec!["hyd-007".to_string()]))
-        );
+        assert_eq!(plan.rules_by_engine.get("spatial"), Some(&Some(vec!["layout-001".to_string()])));
+        assert_eq!(plan.rules_by_engine.get("bran"), Some(&Some(vec!["hyd-007".to_string()])));
         assert_eq!(plan.scope_refnos.as_ref().map(Vec::len), Some(1));
     }
 
@@ -1784,10 +1637,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(plan.engines, vec!["bran".to_string()]);
-        assert_eq!(
-            plan.rules_by_engine.get("bran"),
-            Some(&Some(vec!["hyd-007".to_string()]))
-        );
+        assert_eq!(plan.rules_by_engine.get("bran"), Some(&Some(vec!["hyd-007".to_string()])));
     }
 
     #[test]

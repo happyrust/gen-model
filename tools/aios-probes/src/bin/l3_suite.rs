@@ -199,7 +199,6 @@ struct Cli {
     #[arg(long, default_value = "/ALL")]
     e3d_mdb: String,
     /// Seconds to wait for the session's `L3-ALIVE` sentinel before giving up.
-    /// A login that never reaches the command loop must not burn the full
     /// per-macro timeout on every scenario of an unattended run.
     #[arg(long, default_value_t = 300)]
     alive_timeout_secs: u64,
@@ -207,7 +206,6 @@ struct Cli {
     #[arg(long)]
     record_baseline: bool,
     /// Run one macro through the E3D driver and stop, without the suite stack.
-    /// Bring-up check for the unattended channel: does a session log into this
     /// project and execute at all?
     #[arg(long)]
     check_driver: Option<String>,
@@ -245,7 +243,6 @@ struct Cli {
     #[arg(long)]
     fixture_check_only: bool,
     /// **Debugging only**: pass `--debug-dbnum` through to the service this run starts.
-    ///
     /// The service then narrows its data batches to those dbnums and traces them at
     /// every decision point. The run also pulls `GET /api/v1/trace` into the run
     /// directory before the stack comes down — that teardown is exactly why the two
@@ -254,12 +251,10 @@ struct Cli {
     debug_dbnum: Option<String>,
     /// Run the golden suite without plant-ui: every data-plane assertion stays,
     /// UI focus / screenshots / tree verdicts are skipped and the report says so.
-    /// For hosts where the UI stack is unavailable; V-level coverage is absent.
     #[arg(long)]
     no_ui: bool,
     /// Bootstrap an empty per-run Surreal store before scenarios run: SYS meta +
     /// per-dbnum design baselines + file scan, discard the discovered delivery
-    /// backlog, then seed the selected scenarios' roots on demand. Replaces the
     /// golden-pair restore on hosts without the golden assets; requires
     /// `--skip-restore` so the missing golden mirror is an explicit decision.
     #[arg(long)]
@@ -277,10 +272,8 @@ fn validate_store_flags(bootstrap_store: bool, skip_restore: bool) -> Result<()>
 }
 
 /// Add `--debug-dbnum` to a service launch when this run asked for it.
-///
 /// Environment variables would have been inherited for free; a command-line switch
 /// (plan D2) has to be threaded through every launcher by hand, so both of them live
-/// here rather than being spelled out twice.
 fn with_debug_dbnum<'a>(command: &'a mut Command, debug_dbnum: Option<&str>) -> &'a mut Command {
     match debug_dbnum {
         Some(raw) => command.args(["serve", "--debug-dbnum", raw]),
@@ -289,16 +282,8 @@ fn with_debug_dbnum<'a>(command: &'a mut Command, debug_dbnum: Option<&str>) -> 
 }
 
 /// Pulls `GET /api/v1/trace` into the run directory **before the stack comes down**.
-///
 /// The trace ring lives in the service process and is deliberately not persisted
-/// (plan D6), so the window to read it closes when the stack is torn down. Both
-/// 2026-08-17 investigations lost their evidence exactly there — by the time the
-/// question was asked, the process that knew the answer was gone.
-///
 /// It is a drop guard rather than a call at the end of the happy path because the
-/// early `?` exits are the runs that most need the evidence. Declare it *after* the
-/// `Stack` it reads from: locals drop in reverse, so this fires while the service is
-/// still answering.
 struct TraceDump {
     path: Option<PathBuf>,
 }
@@ -318,7 +303,6 @@ impl Drop for TraceDump {
         };
         // Best effort by design: a failed dump must not mask the run's own verdict,
         // and it must not be silent either — a missing trace.json with no explanation
-        // is the same dead end this guard exists to prevent.
         let dumped = Command::new("curl.exe")
             .args([
                 "--silent",
@@ -370,9 +354,6 @@ struct Paths {
 }
 
 /// 工具 exe 目录：跟着当前 l3_suite 自己的构建产物走——debug 版找 debug 邻居、
-/// release 版找 release 邻居（OCC 布尔在 debug 下慢到撞 /model/ensure 的 120s
-/// 同步窗口，生成类场景必须能整套跑 release）。取不到 current_exe 时退回
-/// CARGO_TARGET_DIR/debug 的旧行为。
 fn tool_dir(repo: &Path) -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -414,7 +395,6 @@ impl Paths {
                 repo.join("scripts/e3d/run_ams_c_entrymacro.bat"),
             ),
             // 隔离环境（test-increment）按轮生成配置后经 L3_DB_OPTION 指进来；
-            // 不设时保持原 L3 工作副本的固定配置。
             db_option: env_path(
                 "L3_DB_OPTION",
                 repo.join("db_options/DbOption-l3-suite.toml"),
@@ -471,7 +451,6 @@ impl Paths {
 
 /// The three control files an E3D project copy needs before a TTY session can open it:
 /// the `evars` batch, and the `MISC`/`SYST` files of the project's own database folder.
-///
 /// The names come from what is on disk rather than from a fixed `AMS` layout, so a gate can
 /// run against another sample project (`AvevaPlantSample` → `evarsAvevaPlantSample.bat` and
 /// `aps000/apssys`). The AMS case is unchanged: its folder is `ams000`, and that is what
@@ -486,7 +465,6 @@ fn ensure_e3d_project_control_files(project: &Path) -> Result<()> {
     // The database folder is the one under the project that holds a `*sys` file; its name
     // gives the `MISC` / `SYST` pair (`ams000` → `amscom` / `amssys`). A copy whose folder
     // exists but is still empty is the *incomplete* case this function reports, so fall back
-    // to the only candidate folder rather than claiming there is none.
     let candidates: Vec<PathBuf> = fs::read_dir(project)
         .ok()
         .into_iter()
@@ -877,15 +855,12 @@ fn assert_clean_host(ui: bool) -> Result<()> {
 }
 
 /// 两个会话开同一个项目通常会互相抢 claim。默认拒跑；显式设置
-/// `L3_ALLOW_EXISTING_E3D_SESSION=1` 时，驱动会把启动前已有进程当作基线，只等待并
-/// 清理本次启动的 TTY 会话。这样可以在用户保留另一个项目会话时运行隔离夹具。
 fn assert_no_e3d_session() -> Result<()> {
     if std::env::var("L3_ALLOW_EXISTING_E3D_SESSION").as_deref() == Ok("1") {
         return Ok(());
     }
     let tasks = command_output(Command::new("tasklist").args(["/FO", "CSV", "/NH"]))?;
     // 说清楚是谁占着。无人值守跑的时候，「an E3D session is still running」这句话
-    // 对着一台没人看的机器等于什么都没说。
     let sessions = tasks
         .lines()
         .filter(|line| {
@@ -1001,7 +976,6 @@ fn start_stack(
                     .env("DB_OPTION_FILE", config_no_ext)
                     .env("RUST_MIN_STACK", "67108864")
                     // 套件把启动自动执行显式钉为 true，避免外部配置把批次改成 held；
-                    // 整套断言都建立在「批次真的被执行」之上。
                     .env("AIOS_STARTUP_AUTORUN", "1"),
                 debug_dbnum,
             ),
@@ -1037,7 +1011,6 @@ fn start_stack(
 
 /// 空店引导（`--bootstrap-store`）：与夹具模式同一套三件套 + 积压出清，只是按
 /// 场景涉及的全部 dbnum 走。金基线三件套（E3D31-L3 项目副本、l3-golden-v1
-/// 快照、水位清单）在本机已不存在，隔离环境用「每轮现建」换掉「每轮恢复」。
 fn bootstrap_store(paths: &Paths, out: &Path, dbnums: &[u32]) -> Result<()> {
     ensure!(
         !dbnums.is_empty(),
@@ -1084,9 +1057,6 @@ fn scenario_dbnums(selected: &[&'static Scenario]) -> Vec<u32> {
 }
 
 /// 给选中场景的根按需播种基线模型（`POST /model/ensure`），并等到队列空、本轮任务
-/// 全部到终态。m1/m2 的断言（geo_relate 恒为 5、位移后 inst 变化）
-/// 都以「场景开跑前模型已在」为前提；金基线时代这由全量生成快照保证，
-/// 引导模式下由这里显式建立。
 fn seed_scenario_models(selected: &[&'static Scenario], run_dir: &Path) -> Result<()> {
     let roots = selected
         .iter()
@@ -1121,10 +1091,7 @@ struct PlantUiRuntime {
 }
 
 /// 界面这一轮该连的服务：模型、数据两条 URL 都指 `api_base`；服务配置里的 Surreal 端口
-/// 必须等于 `surreal_port`，即套件实际绑定的那个。
-///
 /// 金套件传 8028 / 8048（[`UiEndpoints::golden`]），夹具传它自己那对（默认 18028 / 18048，
-/// `L3_FIXTURE_*_PORT` 可改）。2026-09-29 之前这两处写死金套件那对，`--fixture-ui` 在默认
 /// 端口下一对照服务配置就停（18048 ≠ 8048）。
 struct UiEndpoints {
     api_base: String,
@@ -1201,10 +1168,8 @@ fn prepare_plant_ui_runtime(
 }
 
 /// 本轮专属的资产根。`config` 是真目录，剩下的全部用目录联接指回原资产。
-///
 /// plant-ui 原生启动会读 `asset_root/config/e3d.project.ron` 里的库地址，仓库那份钉死
 /// `ws://localhost:8009`；把仓库资产目录原样交给它，界面就连到套件之外的库上去了。
-/// 复制整份资产不现实——`meshes` 一支就近 300 MB——所以只把 `config` 换掉。
 fn stage_ui_asset_root(source: &Path, out: &Path) -> Result<PathBuf> {
     let root = out.join("plant-ui-assets");
     ensure!(
@@ -1262,7 +1227,6 @@ fn write_ui_project_config(
 ) -> Result<PathBuf> {
     let endpoint = read_service_endpoint(service_config)?;
     // 服务配置里的 Surreal 端口必须就是套件绑定的那个。配置漂到别处时宁可当场停，也不要让界面
-    // 安静地连上另一个库——那种失败在证据里跟「元素真的不存在」一模一样。
     ensure!(
         endpoint.port == endpoints.surreal_port,
         "service config {} points at Surreal port {} but the suite binds {}",
@@ -1381,7 +1345,6 @@ fn record_baseline(manifest_path: &Path) -> Result<()> {
 fn validate_baseline(manifest_path: &Path, out: &Path, skip_restore: bool) -> Result<String> {
     if skip_restore && !manifest_path.is_file() {
         // 直接开在目标项目上时本来就没有金基线可对。这不是默默放行：报告头会把
-        // 「无基线」写死在那一行，读报告的人一眼看得出这一轮的水位没有judge。
         return Ok(format!(
             "none (--skip-restore, no manifest at {})",
             manifest_path.display()
@@ -1508,11 +1471,6 @@ fn run_scenario(
         apply_report.after_sesno
     );
     // 房间归属随每个生成根算出、与模型行同一事务落库（ADR-073 D1）：数据任务收尾即房间
-    // 收尾，没有单独的房间轮可等；`Expect::Room` 的 I-4 / I-8 直接对下面的 after 快照判。
-    // V 级判据的一半在这里：树上还找不找得到那个节点。删除场景要求找不到，
-    // 新增/改名场景要求按**新**名字找得到——四张图只采不判的话，这两件事没人管。
-    // --no-ui 档跳过树上判定，但动态 refno（f5 新建件）仍要解析：它走的是
-    // Surreal 名字反查而非界面树，后面的快照与恢复断言都指着它。
     let mut dynamic_refno = None;
     match s.focus_after {
         Some(target) => {
@@ -1716,9 +1674,7 @@ fn focus_target(
     // The model tree is lazy: a deep EQUI is absent from AccessKit until its
     // SITE/ZONE ancestors have been loaded and expanded.  Drive plant-ui's own
     // command-line locator instead of guessing which disclosure triangles to
-    // click.  `App::locate` loads the ancestor chain and sets `tree_reveal`;
     // polling the inspection tree then proves that the requested row actually
-    // became visible before we click it.
     if center.is_none() {
         let input = inspect(paths, &["tree"])?;
         fs::write(
@@ -1735,7 +1691,6 @@ fn focus_target(
         let command = locate_command(locate_target);
         inspect(paths, &["type", &command])?;
         // 敲进去了才算敲进去。点错输入框时界面一声不吭，回车之后也只是安静地什么都
-        // 没发生，接下来 30 秒轮询的是一棵根本没人动过的树。
         let typed = inspect(paths, &["tree"])?;
         if !text_input_holds(&typed, &command) {
             let dump = dir.join(format!("inspect-command-input-{phase}-rejected.txt"));
@@ -1761,8 +1716,6 @@ fn focus_target(
 
     let Some((x, y)) = center else {
         // UI 把「树外元素」「已不在这条路径上」「子层还在路上」写在自己的日志面板里，
-        // 而带 refno 过滤的那份 dump 三种情况下都是同一个空文件。失败时留一份全量快照，
-        // 否则三种截然不同的失败在证据里长得一模一样。
         let full = inspect(paths, &["tree"])
             .unwrap_or_else(|error| format!("inspect tree failed while dumping: {error:#}"));
         let dump = dir.join(format!("inspect-tree-{phase}-failed.txt"));
@@ -1835,7 +1788,6 @@ fn resolve_ui_refno_by_name(name: &str) -> Result<String> {
 }
 
 /// 生产路径已换 `command_input_rect`（最宽输入框）；留作测试对照展示
-/// 「第一个 TextInput」这种取法会定位到哪里。
 #[cfg(test)]
 fn role_rect_center(tree: &str, role: &str) -> Option<(i32, i32)> {
     tree.lines().skip(1).find_map(|line| {
@@ -1847,11 +1799,8 @@ fn role_rect_center(tree: &str, role: &str) -> Option<(i32, i32)> {
 }
 
 /// plant-ui 的命令行：整屏最宽的那个文本输入框。
-///
 /// 不能拿「dump 里第一个 TextInput」顶替。右侧属性面板一有选中元素就冒出八个 202
-/// 宽的编辑框，而 AccessKit 的节点顺序并不稳定：data 那一格还没选中过元素、屏幕上
 /// 只有命令行一个输入框，所以蒙对了；room-member 那一格排在前面的是属性框，命令就
-/// 敲进了属性面板——界面一声不吭，30 秒轮询的是一棵没人动过的树。
 fn command_input_rect(tree: &str) -> Result<(i32, i32)> {
     let mut inputs = tree
         .lines()
@@ -1937,8 +1886,6 @@ fn execute_and_wait(
 }
 
 /// `api` 是这一套栈的 `/api/v1` 前缀：金基线套件钉在 [`API`]（8028），可移植夹具用
-/// `fixture::fixture_api()`（缺省 18028）。三个 drain 助手都从这里取地址——夹具的端口
-/// 2026-09-11 与金基线分开之后，这里曾仍写死 `API`，夹具每个场景都去敲一台不存在的 8028。
 fn model_drain_task_ids(api: &str) -> Result<HashSet<String>> {
     Ok(model_drain_tasks(api)?
         .into_iter()
@@ -2275,12 +2222,9 @@ fn database_snapshot(s: &Scenario, dynamic_refno: Option<&str>) -> Result<Value>
     // `inst` / `owner` / `room` 三项按记录 id 与边目标取，不走谓词。`inst_relate` 没有
     // in/out 索引（8009 现场只读实测 968.4ms vs 直址 121µs）；`room` 那项按 `out` 过滤，
     // 够不着 `unique_room_relate` 的 `in` 前缀（1.12s vs 392µs）；`owner` 那项按 `in`
-    // 过滤本来就走索引，改写只为形状一致。快照每个场景要拍三次（before / after /
     // restored）。
-    //
     // `geo` 那项刻意原样保留——它的 `in` 传的是 `pe:`，而全仓每个 `geo_relate` 写口的
     // `in` 都是 `inst_info:`，照此它应当恒空；可 m1 的 I-3 断言又要求它恰好是 5。
-    // 两者不可能同时成立，要连断言一起判，不是这次性能收口该顺手改的。
     let sql = format!(
         "RETURN {{ watermark: (SELECT * FROM dbnum_watermark:{db})[0], pe: {pe}, inst: (SELECT in, out, aabb, world_trans FROM inst_relate:{refno}), geo: (SELECT in, out FROM geo_relate WHERE in IN [{roots}]), owner: (SELECT in, out FROM pe:{refno}->pe_owner), room: (SELECT in, out, room_num, inside_count, center_dist FROM pe:{refno}<-room_relate) }};",
         db = s.dbnum,
@@ -2318,10 +2262,6 @@ fn snapshot_watermark(snapshot: &Value) -> Result<i64> {
 }
 
 /// RVM 几何基准比对（测试计划 §6：只挂几何类场景）。
-///
-/// 基准比对是**挂载项**，不是场景本身的判据：没配 `L3_RVM_COMMAND` 就跳过并在报告里
-/// 说出来。让它硬失败等于把「几何基准没准备好」讲成「M1 挂了」，而且是在整场跑完
-/// 之后才讲。
 fn run_rvm(s: &Scenario, paths: &Paths) -> Result<String> {
     let Some(command) = std::env::var_os("L3_RVM_COMMAND") else {
         return Ok(format!(
@@ -2591,14 +2531,12 @@ mod tests {
     }
 
     /// 回归：UI 曾经拿着仓库那份钉死 8009 的项目配置起来，模型树里一个夹具元素都没有，
-    /// 而失败措辞跟「元素真的不存在」分不开。本轮资产根必须换掉 `config`。
     #[test]
     fn the_staged_asset_root_replaces_the_checked_in_project_config() {
         let scratch = scratch("asset-root");
         let source = source_assets(&scratch);
         let out = scratch.join("run");
         fs::create_dir_all(&out).unwrap();
-
         let staged = stage_ui_asset_root(&source, &out).unwrap();
         assert!(!staged.join("config/e3d.project.ron").exists());
         assert_eq!(
@@ -2629,7 +2567,6 @@ mod tests {
         let _ = fs::remove_dir_all(scratch);
     }
 
-    /// 配置漂到套件没绑的端口上时当场停：安静地连到别的库比报错难查得多。
     #[test]
     fn the_ui_project_config_refuses_an_endpoint_the_suite_does_not_bind() {
         let scratch = scratch("endpoint-drift");
@@ -2643,8 +2580,7 @@ mod tests {
             &service_config(&scratch, 8009),
             &UiEndpoints::golden(),
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err().to_string();
         assert!(error.contains("8009") && error.contains("8048"), "{error}");
         assert!(!staged.join("config/e3d.project.ron").exists());
 
@@ -2652,7 +2588,6 @@ mod tests {
     }
 
     /// `--output D:/x/run` 这种正斜杠写法：cmd 把 `/x` 当开关，mklink 报 Invalid switch、
-    /// 联接没建（2026-09-29 cua 验证撞上）。交给 cmd 之前分隔符统一成 `\`。
     #[cfg(windows)]
     #[test]
     fn staging_accepts_an_output_path_written_with_forward_slashes() {
@@ -2660,13 +2595,11 @@ mod tests {
         let source = source_assets(&scratch);
         let out = PathBuf::from(scratch.join("run").to_string_lossy().replace('\\', "/"));
         fs::create_dir_all(&out).unwrap();
-
         let staged = stage_ui_asset_root(&source, &out).unwrap();
         assert_eq!(
             fs::read_to_string(staged.join("fonts/regular.ttf")).unwrap(),
             "font"
         );
-
         let _ = fs::remove_dir_all(scratch);
     }
 
@@ -2719,12 +2652,9 @@ mod tests {
         fs::create_dir_all(ui.join("assets/meshes")).unwrap();
         fs::create_dir_all(&out).unwrap();
         let config = service_config(&root, SURREAL_PORT);
-
-        let runtime =
-            prepare_plant_ui_runtime(&repo, &ui, &out, &config, &UiEndpoints::golden()).unwrap();
+        let runtime = prepare_plant_ui_runtime(&repo, &ui, &out, &config, &UiEndpoints::golden()).unwrap();
         assert!(runtime.settings_file.is_absolute());
         assert!(runtime.settings_file.starts_with(&out));
-        // 资产根也必须是本轮自己的：共用仓库那份就等于共用它写死的库地址。
         assert!(runtime.asset_root.starts_with(&out));
         assert!(runtime.asset_root.join("meshes").is_dir());
         let project =
@@ -2786,18 +2716,11 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// 场景表是数据，但它得是**自洽**的数据：V 级判据整个押在这两列上，而写错
-    /// 一列的代价是「跑到一半才发现 before 图定位的是个还不存在的节点」。
     #[test]
     fn every_scenario_declares_a_coherent_tree_focus() {
         for s in SCENARIOS {
             let mutates = s.apply_macro.is_some();
-            assert_eq!(
-                mutates,
-                s.id != "f7",
-                "{}: only the built-in repeat row may have no apply macro",
-                s.id
-            );
+            assert_eq!(mutates, s.id != "f7", "{}: only the built-in repeat row may have no apply macro", s.id);
             if matches!(s.expect, Expect::Deleted { .. }) {
                 assert!(
                     s.focus_before.is_some() && s.focus_after.is_none(),
@@ -2866,8 +2789,7 @@ mod tests {
         fs::write(root.join("evarsAvevaMarineSample.bat"), b"@echo off\n").unwrap();
 
         let error = ensure_e3d_project_control_files(&root)
-            .unwrap_err()
-            .to_string();
+            .unwrap_err().to_string();
         assert!(error.contains("amscom"), "{error}");
         assert!(error.contains("amssys"), "{error}");
 
@@ -2882,9 +2804,7 @@ mod tests {
     /// that project needs this to pass, and a hard-coded `ams000` would refuse it.
     #[test]
     fn a_second_project_layout_is_accepted() {
-        let root = std::env::temp_dir()
-            .join(format!("l3-e3d-aps-{}", std::process::id()))
-            .join("AvevaPlantSample");
+        let root = std::env::temp_dir().join(format!("l3-e3d-aps-{}", std::process::id())).join("AvevaPlantSample");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("aps000")).unwrap();
         fs::write(root.join("evarsAvevaPlantSample.bat"), b"@echo off\n").unwrap();
@@ -2892,8 +2812,7 @@ mod tests {
         fs::write(root.join("aps000/apssys"), b"fixture").unwrap();
 
         let error = ensure_e3d_project_control_files(&root)
-            .unwrap_err()
-            .to_string();
+            .unwrap_err().to_string();
         assert!(error.contains("apscom"), "{error}");
 
         fs::write(root.join("aps000/apscom"), b"fixture").unwrap();
@@ -2909,8 +2828,7 @@ mod tests {
             .expect("run_scenario must exist")
             .1
             .split_once("fn standard_target_db_file")
-            .expect("run_scenario must end before standard_target_db_file")
-            .0;
+            .expect("run_scenario must end before standard_target_db_file").0;
         let preflight = run_scenario
             .find("ensure_current_scenario_refnos")
             .expect("current-file preflight must exist");
@@ -2932,8 +2850,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("ams000")).unwrap();
         let error = ensure_scenario_project_databases(&root, &[(5052, "CATA")])
-            .unwrap_err()
-            .to_string();
+            .unwrap_err().to_string();
         assert!(error.contains("ams5052_0001"), "{error}");
         assert!(error.contains("CATA dbnum 5052"), "{error}");
         fs::remove_dir_all(root).unwrap();
@@ -2980,14 +2897,9 @@ mod tests {
 
     #[test]
     fn inspect_tree_rect_uses_logical_center() {
-        assert_eq!(
-            accesskit_rect("123 Button 10,20 30x40 target"),
-            Some((25, 40))
-        );
+        assert_eq!(accesskit_rect("123 Button 10,20 30x40 target"), Some((25, 40)));
     }
 
-    /// 回归：属性面板一有选中元素就冒出一排 202 宽的编辑框，而 AccessKit 的节点顺序
-    /// 不稳定。取「第一个 TextInput」会把定位命令敲进属性面板，界面一声不吭。
     #[test]
     fn the_command_line_is_the_widest_text_input_not_the_first_one() {
         let tree = "step=21500 ppp=1.5 nodes=470\n\
@@ -2999,7 +2911,6 @@ mod tests {
         assert_eq!(command_input_rect(tree).unwrap(), (508, 961));
         assert_eq!(role_rect_center(tree, "TextInput"), Some((1476, 322)));
 
-        // 「敲进去了」只认输入框，树行里出现过同一个名字不算数。
         assert!(text_input_holds(tree, "/AIOS-INC-DATA-EQ"));
         assert!(!text_input_holds(tree, "/AIOS-INC-ROOM-MEMBER-EQ"));
         assert!(!text_input_holds(tree, "refno=24383/101895"));

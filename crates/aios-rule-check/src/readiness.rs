@@ -1,5 +1,4 @@
 //! 规则校验数据就绪度自检（GitHub #513 M3-1，`GET /api/v1/rule-check/readiness-audit`）。
-//!
 //! 将空间树状态、双水位（`applied_sesno` / `model_sesno`）与 `dbnum_write_state`、
 //! 隐式管身缺库分支、网格目录可用性、区域命名后缀命中率、房间语义与关键 UDA 覆盖率
 //! 收敛为四态结论（`passed` / `degraded` / `uncheckable` / `failed`），让前端与运维在
@@ -20,9 +19,7 @@ use serde_json::json;
 use crate::host::SpatialTreeState;
 
 pub use super::{DbnumWatermarkSnapshot, ReadinessStatus};
-use super::{
-    ElementAttributes, ScopeNamingConfig, WORLD_EXTENT, load_scope_naming_config_with_warning, room,
-};
+use super::{ ElementAttributes, ScopeNamingConfig, WORLD_EXTENT, load_scope_naming_config_with_warning, room, };
 
 /// 命名与 UDA 抽样上限：避免超大项目单次预检扫完整棵树导致 HTTP 超时。
 const AUDIT_SAMPLE_LIMIT: usize = 2_000;
@@ -107,10 +104,7 @@ pub fn evaluate_readiness(input: &ReadinessInput) -> ReadinessAuditReport {
 }
 
 /// 纯函数：支持 `allow_while_writing` 时将写入中的水位阻断降级为 `Degraded` 而非 `Uncheckable`。
-pub fn evaluate_readiness_with_options(
-    input: &ReadinessInput,
-    allow_while_writing: bool,
-) -> ReadinessAuditReport {
+pub fn evaluate_readiness_with_options(input: &ReadinessInput, allow_while_writing: bool) -> ReadinessAuditReport {
     let mut checks = Vec::new();
     let mut warnings = Vec::new();
 
@@ -145,11 +139,7 @@ pub fn evaluate_readiness_with_options(
         category: "spatial_tree".to_string(),
         code: "spatial_tree_state".to_string(),
         status: spatial_check_status,
-        summary: format!(
-            "空间树状态 {}，当前条目数 {}",
-            input.spatial_tree_state.as_str(),
-            input.spatial_tree_entry_count
-        ),
+        summary: format!("空间树状态 {}，当前条目数 {}", input.spatial_tree_state.as_str(), input.spatial_tree_entry_count),
         affected_count: if spatial_check_status == ReadinessStatus::Passed {
             0
         } else {
@@ -256,10 +246,7 @@ pub fn evaluate_readiness_with_options(
             "未发现已注册的 dbnum 水位行".to_string()
         }
     } else if !writing_dbnums.is_empty() {
-        format!(
-            "有 {} 个 dbnum 正处于写入中（dbnum_write_state = writing）",
-            writing_dbnums.len()
-        )
+        format!("有 {} 个 dbnum 正处于写入中（dbnum_write_state = writing）", writing_dbnums.len())
     } else if !debt_dbnums.is_empty() || !uninitialized_dbnums.is_empty() {
         format!(
             "共 {} 个 dbnum，其中 {} 个设计库模型水位落后、{} 个设计库未初始化",
@@ -315,10 +302,7 @@ pub fn evaluate_readiness_with_options(
         summary: if input.tube_branch_count == 0 {
             "隐式管身索引为空，BRAN 拓扑规则无待检支管".to_string()
         } else if input.tube_missing_db_count > 0 {
-            format!(
-                "共 {} 根隐式管身 BRAN，其中 {} 根所属 DB 不在当前 MDB/注册表",
-                input.tube_branch_count, input.tube_missing_db_count
-            )
+            format!("共 {} 根隐式管身 BRAN，其中 {} 根所属 DB 不在当前 MDB/注册表", input.tube_branch_count, input.tube_missing_db_count)
         } else {
             format!("{} 根隐式管身 BRAN 均已匹配到已注册 DB", input.tube_branch_count)
         },
@@ -446,11 +430,7 @@ pub fn evaluate_readiness_with_options(
         summary: if input.room_count == 0 {
             "未加载到房间块，房间语义规则结果将为空".to_string()
         } else if !input.room_warnings.is_empty() {
-            format!(
-                "加载到 {} 个房间块，伴随 {} 条房间语义告警",
-                input.room_count,
-                input.room_warnings.len()
-            )
+            format!("加载到 {} 个房间块，伴随 {} 条房间语义告警", input.room_count, input.room_warnings.len())
         } else {
             format!("加载到 {} 个房间块，无告警", input.room_count)
         },
@@ -464,10 +444,7 @@ pub fn evaluate_readiness_with_options(
         } else {
             None
         },
-        details: Some(json!({
-            "room_count": input.room_count,
-            "room_warnings": input.room_warnings,
-        })),
+        details: Some(json!({ "room_count": input.room_count, "room_warnings": input.room_warnings, })),
     });
 
     let mut missing_udas = Vec::new();
@@ -496,11 +473,7 @@ pub fn evaluate_readiness_with_options(
         } else if missing_udas.is_empty() {
             format!("抽样 {} 个元素，核心 UDA 均有数据", input.udas.sampled_elements)
         } else {
-            format!(
-                "抽样 {} 个元素，未发现以下关键属性/UDA：{}",
-                input.udas.sampled_elements,
-                missing_udas.join(", ")
-            )
+            format!("抽样 {} 个元素，未发现以下关键属性/UDA：{}", input.udas.sampled_elements, missing_udas.join(", "))
         },
         affected_count: missing_udas.len(),
         remediation: if !missing_udas.is_empty() {
@@ -526,25 +499,13 @@ pub fn evaluate_readiness_with_options(
         ReadinessStatus::Failed
     };
     let spatial_engine = probe_status
-        .worst(spatial_check_status)
-        .worst(direct_tree_status)
-        .worst(watermark_status)
-        .worst(mesh_status);
-    let bran_engine = probe_status
-        .worst(direct_tree_status)
-        .worst(watermark_status)
-        .worst(bran_status);
+        .worst(spatial_check_status).worst(direct_tree_status).worst(watermark_status).worst(mesh_status);
+    let bran_engine = probe_status.worst(direct_tree_status).worst(watermark_status).worst(bran_status);
     let rooms_engine = probe_status
-        .worst(spatial_check_status)
-        .worst(direct_tree_status)
-        .worst(watermark_status)
-        .worst(room_status);
+        .worst(spatial_check_status).worst(direct_tree_status).worst(watermark_status).worst(room_status);
     let attrs_engine = probe_status
         .worst(spatial_check_status)
-        .worst(direct_tree_status)
-        .worst(watermark_status)
-        .worst(naming_status)
-        .worst(uda_status);
+        .worst(direct_tree_status).worst(watermark_status).worst(naming_status).worst(uda_status);
 
     engine_readiness.insert("spatial".to_string(), spatial_engine);
     engine_readiness.insert("bran".to_string(), bran_engine);
@@ -625,15 +586,8 @@ fn sample_naming_and_udas(
 ) -> (NamingAuditInput, UdaAuditInput) {
     let mut seen_sites: HashSet<RefU64> = HashSet::new();
     let mut seen_zones: HashSet<RefU64> = HashSet::new();
-    let mut naming = NamingAuditInput {
-        sampled_elements: refnos.len(),
-        scope_config_warning,
-        ..Default::default()
-    };
-    let mut udas = UdaAuditInput {
-        sampled_elements: refnos.len(),
-        ..Default::default()
-    };
+    let mut naming = NamingAuditInput { sampled_elements: refnos.len(), scope_config_warning,..Default::default() };
+    let mut udas = UdaAuditInput { sampled_elements: refnos.len(),..Default::default() };
 
     for &refno in refnos {
         if let Some((site_ref, site_name)) = attrs.ancestor_of_noun(refno, "SITE")
@@ -659,7 +613,6 @@ fn sample_naming_and_udas(
                 naming.small_box_zone_matches += 1;
             }
         }
-
         if attrs
             .attr_string_of(refno, ":Firezone")
             .or_else(|| attrs.attr_string_of(refno, "Firezone"))
@@ -777,16 +730,12 @@ pub async fn collect_readiness_audit_with_options(
                             .is_none_or(|db| !registered_dbnums.contains(&db))
                     })
                     .count();
-                let (naming, udas) =
-                    sample_naming_and_udas(&sample_refnos, attrs.as_ref(), &scope_cfg, scope_warn);
+                let (naming, udas) = sample_naming_and_udas(&sample_refnos, attrs.as_ref(), &scope_cfg, scope_warn);
                 (missing, naming, udas)
             } else {
                 (
                     0,
-                    NamingAuditInput {
-                        scope_config_warning: scope_warn,
-                        ..Default::default()
-                    },
+                    NamingAuditInput { scope_config_warning: scope_warn,..Default::default() },
                     UdaAuditInput::default(),
                 )
             };
@@ -795,14 +744,7 @@ pub async fn collect_readiness_audit_with_options(
         .await
         .unwrap_or_else(|join| {
             probe_errors.push(format!("就绪自检阻塞采样异常结束: {join}"));
-            (
-                false,
-                0,
-                false,
-                0,
-                NamingAuditInput::default(),
-                UdaAuditInput::default(),
-            )
+            (false, 0, false, 0, NamingAuditInput::default(), UdaAuditInput::default())
         });
 
     let input = ReadinessInput {
@@ -894,28 +836,14 @@ mod tests {
         input.dbnums[0].write_status = Some(STATUS_WRITING.to_string());
         let report = evaluate_readiness(&input);
         assert_eq!(report.status, ReadinessStatus::Uncheckable);
-        assert_eq!(
-            report.engine_readiness.get("spatial"),
-            Some(&ReadinessStatus::Uncheckable)
-        );
-        assert_eq!(
-            report.engine_readiness.get("bran"),
-            Some(&ReadinessStatus::Uncheckable)
-        );
-
+        assert_eq!(report.engine_readiness.get("spatial"), Some(&ReadinessStatus::Uncheckable));
+        assert_eq!(report.engine_readiness.get("bran"), Some(&ReadinessStatus::Uncheckable));
         let mut tree_input = healthy_input();
         tree_input.spatial_tree_state = SpatialTreeState::Rebuilding;
         let tree_report = evaluate_readiness(&tree_input);
         assert_eq!(tree_report.status, ReadinessStatus::Uncheckable);
-        assert_eq!(
-            tree_report.engine_readiness.get("spatial"),
-            Some(&ReadinessStatus::Uncheckable)
-        );
-        // BRAN 拓扑校验不依赖空间树，仍为 Passed
-        assert_eq!(
-            tree_report.engine_readiness.get("bran"),
-            Some(&ReadinessStatus::Passed)
-        );
+        assert_eq!(tree_report.engine_readiness.get("spatial"), Some(&ReadinessStatus::Uncheckable));
+        assert_eq!(tree_report.engine_readiness.get("bran"), Some(&ReadinessStatus::Passed));
     }
 
     #[test]
@@ -926,21 +854,11 @@ mod tests {
         input.tube_missing_db_count = 3;
         input.udas.firezone_present = 0;
         input.dbnums[0].model_sesno = 40; // lags behind applied_sesno=42
-
         let report = evaluate_readiness(&input);
         assert_eq!(report.status, ReadinessStatus::Degraded);
-        assert_eq!(
-            report.engine_readiness.get("spatial"),
-            Some(&ReadinessStatus::Degraded)
-        );
-        assert_eq!(
-            report.engine_readiness.get("bran"),
-            Some(&ReadinessStatus::Degraded)
-        );
-        assert_eq!(
-            report.engine_readiness.get("attrs"),
-            Some(&ReadinessStatus::Degraded)
-        );
+        assert_eq!(report.engine_readiness.get("spatial"), Some(&ReadinessStatus::Degraded));
+        assert_eq!(report.engine_readiness.get("bran"), Some(&ReadinessStatus::Degraded));
+        assert_eq!(report.engine_readiness.get("attrs"), Some(&ReadinessStatus::Degraded));
         assert!(report.checks.iter().any(|c| c.code == "missing_db_branches" && c.affected_count == 3));
         assert!(report.checks.iter().any(|c| c.code == "missing_udas" && c.status == ReadinessStatus::Degraded));
     }
@@ -992,28 +910,15 @@ mod tests {
         let mut reuse = healthy_input();
         reuse.spatial_tree_state = SpatialTreeState::DegradedReuse;
         let reuse_report = evaluate_readiness(&reuse);
-        assert_eq!(
-            reuse_report.engine_readiness.get("spatial"),
-            Some(&ReadinessStatus::Uncheckable)
-        );
-        assert_eq!(
-            reuse_report.engine_readiness.get("rooms"),
-            Some(&ReadinessStatus::Uncheckable)
-        );
-        assert_eq!(
-            reuse_report.engine_readiness.get("attrs"),
-            Some(&ReadinessStatus::Uncheckable)
-        );
-
+        assert_eq!(reuse_report.engine_readiness.get("spatial"), Some(&ReadinessStatus::Uncheckable));
+        assert_eq!(reuse_report.engine_readiness.get("rooms"), Some(&ReadinessStatus::Uncheckable));
+        assert_eq!(reuse_report.engine_readiness.get("attrs"), Some(&ReadinessStatus::Uncheckable));
         let mut rt = healthy_input();
         rt.dbnums.clear();
         rt.read_through = true;
         let rt_report = evaluate_readiness(&rt);
         assert_eq!(rt_report.status, ReadinessStatus::Degraded);
-        assert_eq!(
-            rt_report.engine_readiness.get("spatial"),
-            Some(&ReadinessStatus::Degraded)
-        );
+        assert_eq!(rt_report.engine_readiness.get("spatial"), Some(&ReadinessStatus::Degraded));
     }
 
     #[test]
@@ -1022,12 +927,8 @@ mod tests {
         input.dbnums[0].write_status = Some(STATUS_WRITING.to_string());
         let strict = evaluate_readiness_with_options(&input, false);
         assert_eq!(strict.status, ReadinessStatus::Uncheckable);
-
         let allowed = evaluate_readiness_with_options(&input, true);
         assert_eq!(allowed.status, ReadinessStatus::Degraded);
-        assert_eq!(
-            allowed.engine_readiness.get("spatial"),
-            Some(&ReadinessStatus::Degraded)
-        );
+        assert_eq!(allowed.engine_readiness.get("spatial"), Some(&ReadinessStatus::Degraded));
     }
 }

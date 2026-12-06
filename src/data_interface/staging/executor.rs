@@ -1,13 +1,6 @@
 //! StagedExecutor：暂存执行 + 语句日志 + 分块写回（ADR-017 §3/§4，开发方案 T0.2）。
-//!
 //! 一个提交单元持有一个执行器：窗口计算期间所有持久层写语句改从这里过——
 //! 按 [`ExecMode`] 决定「在暂存库生效」与「进语句日志」两件事各自做不做；
-//! 写回 = 把日志按原序、按条数/字节数/预计行数分块事务重放到持久层，尾事务收口由
-//! 调用方渲染（水位推进、attempts 清除、pending 收口——T1.3）。
-//!
-//! 恢复语义（ADR-017 §4）：journal 只活在内存。写回失败且进程存活 → 同一份
-//! journal 整体重试（语句 ReplaySafe ⇒ 幂等收敛）；进程崩溃 → journal 消失，
-//! 唯一路径是按水位整窗口重算。两条路径由构造互斥。
 
 use std::sync::Arc;
 
@@ -28,12 +21,6 @@ pub const TX_MAX_WRITE_ROWS: u64 = 250;
 pub const COMMIT_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// 提交查询超时的可识别标记。
-///
-/// 超时是**活性**问题不是裁决：等满 `COMMIT_QUERY_TIMEOUT` 也没等到服务端回话，
-/// 语句既没被接受也没被拒绝。写回端的分类器（`staged_writeback_failure_is_transient`）
-/// 只认得几个固定标记，纯超时此前一个都不沾，于是一次尝试就把窗口当「确定性拒绝」
-/// 永久判死——2026-08-19 现场 `242..=243` 卡死走的正是这条路。两个超时分支共用这
-/// 一个标记，分类器据此把它归进（有限预算的）瞬时桶。
 pub const COMMIT_QUERY_TIMEOUT_MARKER: &str = "commit query timed out";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +35,8 @@ pub enum ExecMode {
     /// 暂存执行 + 进日志：窗口内后续读要看见、写回也要落持久层（常规写）。
     Both,
     /// 只暂存不进日志：暂存世界的工作集操作（预载拷入、兜底解析产物等），
-    /// 持久层由别的机制（或根本不需要）落地。
     StagingOnly,
     /// 不暂存只进日志：commit-time-only 语句（全局扫描 / 修补），写回时按
-    /// 原始位置对持久层执行。若其写集与暂存读集相交，调用方必须另以
-    /// 工作集范围的语句在暂存库执行（T2.5 审计表的职责）。
     CommitOnly,
 }
 
@@ -74,8 +58,6 @@ struct ReplayBatch {
 }
 
 /// 一个提交单元的暂存执行器。
-///
-/// 句柄约定：`staging` 已 `use_ns`/`use_db` 到该单元的 staging database
 /// （`staging_{dbnum}_{window_id}`，T0.3 的生命周期模块负责建库与初始化）。
 pub(super) struct StagedExecutor {
     staging: Surreal<Any>,
@@ -86,12 +68,7 @@ pub(super) struct StagedExecutor {
 
 impl StagedExecutor {
     pub fn new(staging: Surreal<Any>, label: impl Into<String>) -> Self {
-        Self {
-            staging,
-            label: label.into(),
-            journal: Vec::new(),
-            gauge: None,
-        }
+        Self { staging, label: label.into(), journal: Vec::new(), gauge: None, }
     }
 
     /// 接上资源面板（T0.3）：每次成功执行记账，`Abandon` 档位拒绝继续摄入。
@@ -101,23 +78,15 @@ impl StagedExecutor {
     }
 
     /// 该单元的暂存库句柄（读路由上下文、预载等共用）。
-    pub fn staging_db(&self) -> &Surreal<Any> {
-        &self.staging
-    }
+    pub fn staging_db(&self) -> &Surreal<Any> { &self.staging }
 
     /// 暂存库名（`staging_{dbnum}_{window_id}`）。
-    pub fn label(&self) -> &str {
-        &self.label
-    }
+    pub fn label(&self) -> &str { &self.label }
 
     /// 有序语句日志。
-    pub fn journal(&self) -> &[JournalEntry] {
-        &self.journal
-    }
+    pub fn journal(&self) -> &[JournalEntry] { &self.journal }
 
     /// 执行一段 SQL。进日志的模式（`Both` / `CommitOnly`）先过 ReplaySafe
-    /// validator——不合规语句既不进暂存也不进日志，在源头拒绝（T0.5）。
-    /// 暂存执行逐语句 `check()`：暂存世界的静默错误同样是错模型（F2）。
     pub async fn execute(&mut self, sql: impl Into<String>, mode: ExecMode) -> anyhow::Result<()> {
         let sql = sql.into();
         if matches!(mode, ExecMode::Both | ExecMode::CommitOnly) {
@@ -164,11 +133,7 @@ impl StagedExecutor {
                     gauge.record_journal(sql.len());
                     gauge.record_write_rows(estimated_rows);
                 }
-                self.journal.push(JournalEntry {
-                    sql,
-                    mode,
-                    estimated_rows,
-                });
+                self.journal.push(JournalEntry { sql, mode, estimated_rows, });
             }
             ExecMode::StagingOnly => {
                 self.run_on_staging(&sql).await?;
@@ -182,11 +147,7 @@ impl StagedExecutor {
                     gauge.record_journal(sql.len());
                     gauge.record_write_rows(estimated_rows);
                 }
-                self.journal.push(JournalEntry {
-                    sql,
-                    mode,
-                    estimated_rows,
-                });
+                self.journal.push(JournalEntry { sql, mode, estimated_rows, });
             }
         }
         Ok(())
@@ -205,13 +166,6 @@ impl StagedExecutor {
     }
 
     /// 写回：日志按原序分块事务重放到 `target`，随后按序执行调用方渲染的窗口
-    /// 语句批（各自已是独立事务），最后执行尾事务。
-    ///
-    /// 任何一块失败即上抛——日志与暂存原样保留，调用方可整体重试（T4.1 的
-    /// 退避与「写回滞留」告警在上层）。窗口语句批失败同样发生在尾事务之前：
-    /// 水位不动，重试或整窗口重算都会幂等收敛（2026-08-10 审核 P1 的拆块论证
-    /// 见 `increment_tail::FinalizeRender`）。尾事务自身单独一个事务，
-    /// 收口条件（水位、revision 判真）在持久层判定。
     pub async fn commit_to(
         &self,
         target: &Surreal<Any>,
@@ -222,15 +176,7 @@ impl StagedExecutor {
         for (index, transaction) in pre_tail_transactions.iter().enumerate() {
             let context = format!("[{}] 写回窗口语句批 {index}", self.label);
             let rows = validate_commit_query_limits(transaction, &context)?;
-            let outcome = execute_commit_query(
-                target,
-                transaction,
-                &context,
-                transaction.len(),
-                rows,
-                false,
-            )
-            .await?;
+            let outcome = execute_commit_query(target, transaction, &context, transaction.len(), rows, false).await?;
             debug_assert_eq!(outcome, CommitQueryOutcome::Applied);
             crate::data_interface::batch_worker::note_commit_progress(
                 &self.label,
@@ -250,8 +196,7 @@ impl StagedExecutor {
                 );
             }
             let tail_tx = wrap_in_transaction(&[tail.to_string()]).expect("非空尾事务必然可包装");
-            let rows =
-                validate_commit_query_limits(&tail_tx, &format!("[{}] 写回尾事务", self.label))?;
+            let rows = validate_commit_query_limits(&tail_tx, &format!("[{}] 写回尾事务", self.label))?;
             let outcome = execute_commit_query(
                 target,
                 &tail_tx,
@@ -264,14 +209,7 @@ impl StagedExecutor {
             if outcome == CommitQueryOutcome::OutcomeUnknown {
                 bail!("commit outcome unknown; 将按提交回执幂等重放");
             }
-            crate::data_interface::batch_worker::note_commit_progress(
-                &self.label,
-                "尾事务",
-                1,
-                1,
-                tail_tx.len(),
-                rows,
-            );
+            crate::data_interface::batch_worker::note_commit_progress(&self.label, "尾事务", 1, 1, tail_tx.len(), rows);
         }
         Ok(())
     }
@@ -294,14 +232,8 @@ impl StagedExecutor {
         chunk_size: usize,
         max_chunks: Option<usize>,
     ) -> anyhow::Result<usize> {
-        let batches = plan_replay_batches(
-            &self.journal,
-            chunk_size.max(1),
-            TX_MAX_BYTES,
-            TX_MAX_WRITE_ROWS,
-        )?;
+        let batches = plan_replay_batches(&self.journal, chunk_size.max(1), TX_MAX_BYTES, TX_MAX_WRITE_ROWS)?;
         let total_batches = batches.len();
-
         let mut replayed = 0usize;
         for (index, batch) in batches.into_iter().enumerate() {
             if max_chunks.is_some_and(|max| index >= max) {
@@ -416,7 +348,6 @@ fn plan_replay_batches(
             });
             continue;
         }
-
         let projected_entries = plain.len() + 1;
         let projected_sql = {
             let mut candidate = plain.clone();
@@ -433,8 +364,7 @@ fn plan_replay_batches(
             flush_plain(&mut plain, &mut plain_bytes, &mut plain_rows, &mut batches)?;
         }
         if plain.is_empty() {
-            let wrapped = wrap_in_transaction(std::slice::from_ref(&entry.sql))
-                .expect("single entry is non-empty");
+            let wrapped = wrap_in_transaction(std::slice::from_ref(&entry.sql)).expect("single entry is non-empty");
             anyhow::ensure!(
                 wrapped.len() <= max_bytes.max(1) && entry.estimated_rows <= max_rows.max(1),
                 "single replay statement exceeds limit: bytes={} rows={} byte_limit={} row_limit={} fingerprint={:016x}",
@@ -511,22 +441,14 @@ mod tests {
     /// 每个用例独立的 mem 实例 + 命名 staging database（仿 T0.3 的命名约定）。
     async fn staging_handle(db: &str) -> Surreal<Any> {
         let handle = connect("mem://").await.expect("mem boots");
-        handle
-            .use_ns("staging")
-            .use_db(db)
-            .await
-            .expect("use staging db");
+        handle.use_ns("staging").use_db(db).await.expect("use staging db");
         handle
     }
 
     /// 独立 mem 实例扮演持久层（写回目标）。
     async fn persistent_handle() -> Surreal<Any> {
         let handle = connect("mem://").await.expect("mem boots");
-        handle
-            .use_ns("main")
-            .use_db("main")
-            .await
-            .expect("use main db");
+        handle.use_ns("main").use_db("main").await.expect("use main db");
         handle
     }
 
@@ -537,11 +459,7 @@ mod tests {
     }
 
     fn journal_entry(index: usize, estimated_rows: u64) -> JournalEntry {
-        JournalEntry {
-            sql: format!("UPSERT pe:r{index} SET noun = 'STRU';"),
-            mode: ExecMode::Both,
-            estimated_rows,
-        }
+        JournalEntry { sql: format!("UPSERT pe:r{index} SET noun = 'STRU';"), mode: ExecMode::Both, estimated_rows, }
     }
 
     #[test]
@@ -557,7 +475,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![32, 32, 6]
         );
-
         let by_rows = plan_replay_batches(&journal[..5], usize::MAX, usize::MAX, 2).unwrap();
         assert_eq!(
             by_rows
@@ -566,10 +483,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2, 2, 1]
         );
-
         let one_len = journal[0].sql.len();
-        let by_bytes =
-            plan_replay_batches(&journal[..3], usize::MAX, one_len * 2 + 64, u64::MAX).unwrap();
+        let by_bytes = plan_replay_batches(&journal[..3], usize::MAX, one_len * 2 + 64, u64::MAX).unwrap();
         assert_eq!(
             by_bytes
                 .iter()
@@ -583,13 +498,11 @@ mod tests {
     fn replay_batches_preserve_explicit_transaction_as_its_own_batch() {
         let mut journal = vec![journal_entry(1, 1)];
         journal.push(JournalEntry {
-            sql: "BEGIN TRANSACTION; UPSERT pe:explicit SET noun = 'STRU'; COMMIT TRANSACTION;"
-                .into(),
+            sql: "BEGIN TRANSACTION; UPSERT pe:explicit SET noun = 'STRU'; COMMIT TRANSACTION;".into(),
             mode: ExecMode::Both,
             estimated_rows: 1,
         });
         journal.push(journal_entry(2, 1));
-
         let batches = plan_replay_batches(&journal, 32, TX_MAX_BYTES, TX_MAX_WRITE_ROWS).unwrap();
         assert_eq!(batches.len(), 3);
         assert!(!batches[0].explicit_transaction);
@@ -602,10 +515,8 @@ mod tests {
     fn replay_planner_rejects_an_indivisible_oversized_entry() {
         let too_many_rows = vec![journal_entry(1, 251)];
         assert!(plan_replay_batches(&too_many_rows, 32, TX_MAX_BYTES, 250).is_err());
-
         let wrapper = wrap_in_transaction(&[journal_entry(1, 1).sql.clone()]).unwrap();
         assert!(plan_replay_batches(&[journal_entry(1, 1)], 32, wrapper.len() - 1, 250).is_err());
-
         let explicit = JournalEntry {
             sql: "BEGIN TRANSACTION; UPSERT pe:x SET noun = 'PIPE'; COMMIT TRANSACTION;".into(),
             mode: ExecMode::Both,
@@ -620,10 +531,8 @@ mod tests {
     #[test]
     fn direct_commit_queries_obey_the_same_hard_limits() {
         let oversized = format!("UPSERT pe:x SET payload = '{}';", "x".repeat(TX_MAX_BYTES));
-        let error = validate_commit_query_limits(&oversized, "tail")
-            .expect_err("wrapped tail bytes must be bounded");
+        let error = validate_commit_query_limits(&oversized, "tail").expect_err("wrapped tail bytes must be bounded");
         assert!(error.to_string().contains("fingerprint="));
-
         let too_many_rows = (0..=TX_MAX_WRITE_ROWS)
             .map(|index| format!("UPSERT pe:r{index} SET noun = 'PIPE';"))
             .collect::<String>();
@@ -636,50 +545,24 @@ mod tests {
         let executor = StagedExecutor::new(staging, "staging_atomic_tail");
         let target = persistent_handle().await;
         let error = executor
-            .commit_to(
-                &target,
-                &[],
-                Some("BEGIN TRANSACTION; UPSERT pe:x SET noun='PIPE'; COMMIT TRANSACTION;"),
-            )
-            .await
-            .expect_err("nested tail would split the receipt from the protected commit");
+            .commit_to(&target, &[], Some("BEGIN TRANSACTION; UPSERT pe:x SET noun='PIPE'; COMMIT TRANSACTION;"))
+            .await.expect_err("nested tail would split the receipt from the protected commit");
         assert!(error.to_string().contains("bare statements"));
     }
 
-    /// T0.2 验收：三种模式对「暂存生效」「进日志」的路由各自正确，
-    /// 日志保持原始顺序（CommitOnly 语句按原始位置参与写回）。
     #[tokio::test(flavor = "multi_thread")]
     async fn execute_modes_route_between_staging_and_journal() {
         let staging = staging_handle("staging_7997_1").await;
         let mut executor = StagedExecutor::new(staging.clone(), "staging_7997_1");
-
+        executor.execute("UPSERT pe:a SET noun = 'ZONE'", ExecMode::Both).await.expect("Both");
+        executor.execute("UPSERT pe:preloaded SET noun = 'SITE'", ExecMode::StagingOnly).await.expect("StagingOnly");
         executor
-            .execute("UPSERT pe:a SET noun = 'ZONE'", ExecMode::Both)
-            .await
-            .expect("Both");
-        executor
-            .execute(
-                "UPSERT pe:preloaded SET noun = 'SITE'",
-                ExecMode::StagingOnly,
-            )
-            .await
-            .expect("StagingOnly");
-        executor
-            .execute(
-                "UPDATE inst_relate SET anc = [1] WHERE anc = NONE",
-                ExecMode::CommitOnly,
-            )
-            .await
-            .expect("CommitOnly");
-
-        // 暂存世界：Both 与 StagingOnly 可见，CommitOnly 未执行。
+            .execute("UPDATE inst_relate SET anc = [1] WHERE anc = NONE", ExecMode::CommitOnly).await.expect("CommitOnly");
         let staged = select_values(&staging, "SELECT VALUE id FROM pe ORDER BY id").await;
         assert!(
             staged.contains("\"a\"") && staged.contains("preloaded"),
             "{staged}"
         );
-
-        // 日志：Both 与 CommitOnly 在场且保持原始顺序，StagingOnly 缺席。
         let journal = executor.journal();
         assert_eq!(journal.len(), 2);
         assert_eq!(journal[0].mode, ExecMode::Both);
@@ -688,27 +571,17 @@ mod tests {
         assert!(journal[1].sql.contains("anc = [1]"));
     }
 
-    /// T0.5 验收（源头拒绝）：不合规语句既不进暂存也不进日志。
     #[tokio::test(flavor = "multi_thread")]
     async fn validator_rejects_at_the_door_leaving_no_trace() {
         let staging = staging_handle("staging_7997_2").await;
         let mut executor = StagedExecutor::new(staging.clone(), "staging_7997_2");
-
-        let error = executor
-            .execute("CREATE pe SET noun = 'PIPE'", ExecMode::Both)
-            .await
-            .expect_err("裸表 CREATE 必须被拒");
+        let error = executor.execute("CREATE pe SET noun = 'PIPE'", ExecMode::Both).await.expect_err("裸表 CREATE 必须被拒");
         assert!(error.to_string().contains("ReplaySafe"), "{error}");
-
         assert!(executor.journal().is_empty());
         let staged = select_values(&staging, "SELECT * FROM pe").await;
         assert_eq!(staged, "{\"Array\":[]}", "暂存库不得有痕迹: {staged}");
-
-        // 暂存执行失败的语句同样不进日志（先执行后入账）。
         let error = executor
-            .execute("UPSERT pe:x SET n = math::nonexistent(1)", ExecMode::Both)
-            .await
-            .expect_err("暂存执行失败必须上抛");
+            .execute("UPSERT pe:x SET n = math::nonexistent(1)", ExecMode::Both).await.expect_err("暂存执行失败必须上抛");
         assert!(!error.to_string().is_empty());
         assert!(executor.journal().is_empty(), "失败语句不得入账");
     }
@@ -724,14 +597,10 @@ mod tests {
             refuse_absorb_rows: 200,
             abandon_rows: 300,
         });
-        let mut executor =
-            StagedExecutor::new(staging.clone(), "staging_7997_resource").with_gauge(gauge.clone());
-
+        let mut executor = StagedExecutor::new(staging.clone(), "staging_7997_resource").with_gauge(gauge.clone());
         executor
             .execute("UPSERT pe:a SET noun = 'LONG_PIPE_NAME'", ExecMode::Both)
-            .await
-            .expect_err("预计越过 abandon 的当前语句必须在执行前拒绝");
-
+            .await.expect_err("预计越过 abandon 的当前语句必须在执行前拒绝");
         assert!(executor.journal().is_empty());
         assert_eq!(gauge.total_bytes(), 0);
         assert_eq!(
@@ -740,51 +609,24 @@ mod tests {
         );
     }
 
-    /// 写回：按原序分块重放 + 尾事务收口，终态与语句语义一致。
     #[tokio::test(flavor = "multi_thread")]
     async fn commit_replays_in_order_with_chunking_and_tail_transaction() {
         let staging = staging_handle("staging_7997_3").await;
         let mut executor = StagedExecutor::new(staging, "staging_7997_3");
-
-        // 5 条语句、块大小 2 → 3 块；后写覆盖先写依赖顺序正确。
         for (index, value) in [1i64, 2, 3].iter().enumerate() {
             executor
-                .execute(
-                    format!("UPSERT counter:c SET v = {value}, step = {index}"),
-                    ExecMode::Both,
-                )
-                .await
-                .expect("both");
+                .execute(format!("UPSERT counter:c SET v = {value}, step = {index}"), ExecMode::Both).await.expect("both");
         }
+        executor.execute("UPSERT row:r1 SET tag = 'first'", ExecMode::Both).await.expect("both");
         executor
-            .execute("UPSERT row:r1 SET tag = 'first'", ExecMode::Both)
-            .await
-            .expect("both");
-        executor
-            .execute(
-                "UPDATE row:r1 SET tag = 'patched' WHERE tag = 'first'",
-                ExecMode::CommitOnly,
-            )
-            .await
-            .expect("commit-only");
-
+            .execute("UPDATE row:r1 SET tag = 'patched' WHERE tag = 'first'", ExecMode::CommitOnly)
+            .await.expect("commit-only");
         let target = persistent_handle().await;
-        let chunks = executor
-            .replay_journal_to(&target, 2, None)
-            .await
-            .expect("replay");
+        let chunks = executor.replay_journal_to(&target, 2, None).await.expect("replay");
         assert_eq!(chunks, 3, "5 条语句按 2 分块应是 3 块");
-
-        // 尾事务单独收口。
         executor
-            .commit_to(
-                &target,
-                &[],
-                Some("UPSERT dbnum_watermark:7997 SET applied_sesno = 42"),
-            )
-            .await
-            .expect("commit with tail");
-
+            .commit_to(&target, &[], Some("UPSERT dbnum_watermark:7997 SET applied_sesno = 42"))
+            .await.expect("commit with tail");
         let counter = select_values(&target, "SELECT VALUE v FROM counter").await;
         assert_eq!(
             counter, "{\"Array\":[{\"Number\":{\"Int\":3}}]}",
@@ -795,50 +637,27 @@ mod tests {
             tag, "{\"Array\":[{\"Strand\":\"patched\"}]}",
             "CommitOnly 语句按原始位置生效"
         );
-        let watermark =
-            select_values(&target, "SELECT VALUE applied_sesno FROM dbnum_watermark").await;
+        let watermark = select_values(&target, "SELECT VALUE applied_sesno FROM dbnum_watermark").await;
         assert_eq!(
             watermark, "{\"Array\":[{\"Number\":{\"Int\":42}}]}",
             "尾事务已收口"
         );
     }
 
-    /// T0.5 收敛测试：写回中断后拿同一份 journal 整体重放，终态与一次成功
-    /// 写回完全一致（ReplaySafe ⇒ 幂等）。
     #[tokio::test(flavor = "multi_thread")]
     async fn interrupted_replay_then_full_retry_converges() {
         let staging = staging_handle("staging_7997_4").await;
         let mut executor = StagedExecutor::new(staging, "staging_7997_4");
-
         for i in 0..6 {
             executor
-                .execute(
-                    format!("UPSERT item:i{i} SET v = {i}, latest = {}", i * 10),
-                    ExecMode::Both,
-                )
-                .await
-                .expect("both");
+                .execute(format!("UPSERT item:i{i} SET v = {i}, latest = {}", i * 10), ExecMode::Both).await.expect("both");
         }
-
-        // 中断路径：只重放第一块（2 条），随后整体重试。
         let interrupted = persistent_handle().await;
-        let replayed = executor
-            .replay_journal_to(&interrupted, 2, Some(1))
-            .await
-            .expect("partial replay");
+        let replayed = executor.replay_journal_to(&interrupted, 2, Some(1)).await.expect("partial replay");
         assert_eq!(replayed, 1);
-        executor
-            .commit_to(&interrupted, &[], None)
-            .await
-            .expect("full retry after interruption");
-
-        // 对照路径：一次成功写回。
+        executor.commit_to(&interrupted, &[], None).await.expect("full retry after interruption");
         let clean = persistent_handle().await;
-        executor
-            .commit_to(&clean, &[], None)
-            .await
-            .expect("clean commit");
-
+        executor.commit_to(&clean, &[], None).await.expect("clean commit");
         let a = select_values(&interrupted, "SELECT * FROM item ORDER BY id").await;
         let b = select_values(&clean, "SELECT * FROM item ORDER BY id").await;
         assert_eq!(a, b, "中断重试后的终态必须与一次成功写回一致");
@@ -849,33 +668,19 @@ mod tests {
         let staging = staging_handle("staging_7997_tx").await;
         let mut executor = StagedExecutor::new(staging, "staging_7997_tx");
         executor
-            .execute(
-                "BEGIN; UPSERT pe:a SET noun = 'PIPE'; UPSERT pe:b SET noun = 'EQUI'; COMMIT;",
-                ExecMode::Both,
-            )
-            .await
-            .expect("stage transaction");
-
+            .execute("BEGIN; UPSERT pe:a SET noun = 'PIPE'; UPSERT pe:b SET noun = 'EQUI'; COMMIT;", ExecMode::Both)
+            .await.expect("stage transaction");
         let target = persistent_handle().await;
-        executor
-            .commit_to(&target, &[], None)
-            .await
-            .expect("replay transaction");
+        executor.commit_to(&target, &[], None).await.expect("replay transaction");
         let rows = select_values(&target, "SELECT VALUE id FROM pe ORDER BY id").await;
         assert!(rows.contains("a") && rows.contains("b"), "{rows}");
     }
 
-    /// 窗口语句批的执行位置（2026-08-10 审核 P1）：journal 之后、尾事务之前，
-    /// 且按原序生效——后写覆盖先写跨越三段成立。
     #[tokio::test(flavor = "multi_thread")]
     async fn pre_tail_batches_run_after_journal_and_before_tail() {
         let staging = staging_handle("staging_7997_pre_tail").await;
         let mut executor = StagedExecutor::new(staging, "staging_7997_pre_tail");
-        executor
-            .execute("UPSERT marker:m SET phase = 'journal'", ExecMode::Both)
-            .await
-            .expect("journal write");
-
+        executor.execute("UPSERT marker:m SET phase = 'journal'", ExecMode::Both).await.expect("journal write");
         let target = persistent_handle().await;
         executor
             .commit_to(
@@ -886,30 +691,21 @@ mod tests {
                 ],
                 Some("UPSERT marker:m SET phase = 'tail'; UPSERT dbnum_watermark:7997 SET applied_sesno = 42"),
             )
-            .await
-            .expect("commit with pre-tail batches");
-
+            .await.expect("commit with pre-tail batches");
         let phase = select_values(&target, "SELECT VALUE phase FROM marker").await;
         assert_eq!(
             phase, "{\"Array\":[{\"Strand\":\"tail\"}]}",
             "尾事务最后生效"
         );
-        let watermark =
-            select_values(&target, "SELECT VALUE applied_sesno FROM dbnum_watermark").await;
+        let watermark = select_values(&target, "SELECT VALUE applied_sesno FROM dbnum_watermark").await;
         assert_eq!(watermark, "{\"Array\":[{\"Number\":{\"Int\":42}}]}");
     }
 
-    /// 窗口语句批失败必须把整次写回按失败上抛：尾事务（水位）不得执行。
-    /// 这是拆块安全性的另一半——「任何一块失败都发生在水位推进之前」。
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failing_pre_tail_batch_gates_the_tail_transaction() {
         let staging = staging_handle("staging_7997_pre_tail_gate").await;
         let mut executor = StagedExecutor::new(staging, "staging_7997_pre_tail_gate");
-        executor
-            .execute("UPSERT marker:m SET phase = 'journal'", ExecMode::Both)
-            .await
-            .expect("journal write");
-
+        executor.execute("UPSERT marker:m SET phase = 'journal'", ExecMode::Both).await.expect("journal write");
         let target = persistent_handle().await;
         let error = executor
             .commit_to(
@@ -917,15 +713,9 @@ mod tests {
                 &["BEGIN TRANSACTION;\nUPSERT marker:m SET phase = math::nonexistent(1);\nCOMMIT TRANSACTION;".to_string()],
                 Some("UPSERT dbnum_watermark:7997 SET applied_sesno = 42"),
             )
-            .await
-            .expect_err("坏窗口语句批必须让写回失败");
-        assert!(
-            format!("{error:#}").contains("写回窗口语句批 0"),
-            "{error:#}"
-        );
-
-        let watermark =
-            select_values(&target, "SELECT VALUE applied_sesno FROM dbnum_watermark").await;
+            .await.expect_err("坏窗口语句批必须让写回失败");
+        assert!(format!("{error:#}").contains("写回窗口语句批 0"), "{error:#}");
+        let watermark = select_values(&target, "SELECT VALUE applied_sesno FROM dbnum_watermark").await;
         assert_eq!(watermark, "{\"Array\":[]}", "窗口语句批失败后水位不得推进");
     }
 }

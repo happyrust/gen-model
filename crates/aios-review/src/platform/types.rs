@@ -1,5 +1,4 @@
 //! PMS ↔ 平台入站接口的请求 / 响应类型（旧端 `platform_api/types.rs` 逐字搬入）。
-//!
 //! 与旧端的差异只在 SDK：`review_forms` 行结构体去掉 `SurrealValue` derive，record id /
 //! datetime 改用 2.1.4 fork 的 core 类型 `surrealdb::sql::{Thing, Id, Datetime}`
 //! （`docs/evidence/2026-09-12-surreal-sdk-diff.md` §2）。对外 JSON 形状一字不变。
@@ -10,16 +9,13 @@ use surrealdb::sql::{Datetime, Id, Thing};
 use super::super::common::ReviewTask;
 use super::annotation_check::AnnotationCheckResult;
 
-// ============================================================================
 // Embed URL
-// ============================================================================
 
 #[derive(Debug)]
 pub struct EmbedUrlRequest {
     pub project_id: String,
     pub user_id: String,
     /// 外部传入的**本单据工作流角色**（`sj` / `jd` / `sh` / `pz` / `admin`），表示在该 `form_id` 下当前用户被指定的流程身份。
-    /// JSON 推荐键名 `workflow_role`；为兼容旧集成仍接受顶层键 `role`。不再接受 `user_role`。
     pub workflow_role: Option<String>,
     pub workflow_mode: Option<String>,
     pub form_id: Option<String>,
@@ -51,7 +47,6 @@ impl<'de> Deserialize<'de> for EmbedUrlRequest {
         let wire = EmbedUrlRequestWire::deserialize(deserializer)?;
         let workflow_role = merge_embed_request_role_aliases(wire.workflow_role, wire.role)
             .map_err(D::Error::custom)?;
-
         Ok(Self {
             project_id: wire.project_id,
             user_id: wire.user_id,
@@ -76,10 +71,7 @@ fn merge_embed_request_role_aliases(
             if workflow_role.eq_ignore_ascii_case(role.as_str()) {
                 Ok(Some(workflow_role))
             } else {
-                Err(format!(
-                    "workflow_role and role mismatch: workflow_role='{}', role='{}'",
-                    workflow_role, role
-                ))
+                Err(format!("workflow_role and role mismatch: workflow_role='{}', role='{}'", workflow_role, role))
             }
         }
         (Some(workflow_role), None) => Ok(Some(workflow_role)),
@@ -141,9 +133,7 @@ pub struct ReviewFormSummary {
     pub task_created: Option<bool>,
 }
 
-// ============================================================================
 // Cache Preload
-// ============================================================================
 
 #[derive(Debug, Deserialize)]
 pub struct CachePreloadRequest {
@@ -159,46 +149,28 @@ pub struct CachePreloadResponse {
     pub data: Option<serde_json::Value>,
 }
 
-// ============================================================================
 // Workflow Sync
-// ============================================================================
 
 /// PMS ↔ 平台双向工作流同步请求体。
-///
-/// 同时承载 `/workflow/verify`（干跑）与 `/workflow/sync`（落库）两条 endpoint。
-/// 二者对字段的消费方式不同：
-///
-/// | 字段 | verify | sync |
-/// |---|---|---|
-/// | `form_id` / `token` / `action` | **必读** | **必读** |
-/// | `actor` | 仅 debug_token 模式必填；其他场景从 token claims 推 | 同 verify |
 /// | `next_step` | **静默忽略** | active/agree(非pz)/return 必填；stop/agree(pz) 可省 |
 /// | `comments` | 静默忽略 | 落 `review_workflow_history.comment` |
-/// | `metadata.source` | 静默忽略 | 写入 workflow history 的 source 字段（可选） |
-///
-/// 即 verify 在生产链路下的最小契约只需要 `form_id` + `token` + `action`。
 #[derive(Debug, Deserialize)]
 pub struct SyncWorkflowRequest {
     pub form_id: String,
     pub token: String,
     pub action: String,
     /// 调用人。当请求体不带 `actor` 时，handler 会从 JWT token claims 推
-    /// （`user_id` / `role` / `user_name`）。debug_token 模式
     /// （`PLATFORM_AUTH_CONFIG.enabled = false`，claims 为 None）下必须显式传，
-    /// 否则 400。
     #[serde(default)]
     pub actor: Option<WorkflowActor>,
     /// 下一节点信息。**仅 sync 路径消费**；verify 路径会静默忽略。
-    ///
     /// sync 路径：`active` / `agree(非 pz)` / `return` 必填；`stop` 与
-    /// `agree(pz)` 可省。internal/manual 模式下 `assignee_id` 按 PMS HumanCode 校验；
     /// external 模式下它是外部流程身份，平台原样保存。
     pub next_step: Option<WorkflowNextStep>,
     /// 流程动作意见。仅 sync 消费，写入 `review_workflow_history.comment`，
     /// 不在响应回传。
     pub comments: Option<String>,
     /// 扩展数据。sync 当前只读取 `source` 用于写入 workflow history，
-    /// 其他业务字段请明确顶层字段名而不是塞进 metadata。
     pub metadata: Option<serde_json::Value>,
     /// 从 JWT claims 注入，不从请求体读取。external 模式下平台只透传外部流程身份。
     #[serde(skip)]
@@ -210,8 +182,6 @@ pub struct WorkflowActor {
     pub id: String,
     /// 调用人显示名。`#[serde(default)]` 允许 JSON 不传时填空字符串。
     /// handler 兜底规则：
-    /// - 显式传 actor 但 `name` 空 → handler 用 `id` 填充
-    /// - 从 JWT claims 推 → 优先 `user_name`，user_name 空再用 `user_id`
     #[serde(default)]
     pub name: String,
     pub roles: String,
@@ -219,11 +189,6 @@ pub struct WorkflowActor {
 
 impl SyncWorkflowRequest {
     /// 已被 handler 解析后的有效 actor。
-    ///
-    /// handler 必须在 token 校验后立即调用 `fill_actor_from_claims` 把 actor
-    /// 填好（来自请求体 / 来自 JWT claims），后续代码只能通过此 method 读取。
-    /// 直接读取 `self.actor: Option<WorkflowActor>` 字段是为反序列化与 `fill_actor_from_claims`
-    /// 保留的，业务路径上属于编程错误。
     pub(crate) fn actor(&self) -> &WorkflowActor {
         self.actor
             .as_ref()
@@ -371,9 +336,7 @@ pub struct WorkflowAttachment {
     pub file_ext: String,
 }
 
-// ============================================================================
 // Delete
-// ============================================================================
 
 #[derive(Debug, Deserialize)]
 pub struct DeleteReviewRequest {
@@ -396,9 +359,7 @@ pub struct DeleteReviewResult {
     pub message: String,
 }
 
-// ============================================================================
 // Review Form (DB entity)
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewForm {

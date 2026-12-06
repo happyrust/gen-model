@@ -1,10 +1,6 @@
 //! 每根 BRAN 的直管段并集盒：`nearby/branches` 靠它补上没加载过的邻管（plant3d-web 计划
 //! `docs/plans/2026-10-23-pipe-nearby-clearance-plan.md` N1）。
-//!
-//! 直管段不进空间树（ADR-072 D4），内存投影里又只有加载过的根——邻管只靠直管段靠近源管、又没被谁加载过时，
 //! 它进不了候选。这里在服务就绪后从库里读一遍全部 `tubi_relate` 的世界盒（跳过 `invalid`），按容器求并集，
-//! 每根只存一个盒；之后每 [`REFRESH_EVERY`] 重读一遍，盖住启动后重新生成、又被逐出投影的根。
-//! 有投影回执的根仍以投影为准（`spatial_branches::assemble`）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Once, PoisonError, RwLock};
@@ -31,9 +27,7 @@ pub enum TubeIndexState {
 static STATE: RwLock<TubeIndexState> = RwLock::new(TubeIndexState::Building);
 static STARTED: Once = Once::new();
 
-pub fn current() -> TubeIndexState {
-    STATE.read().unwrap_or_else(PoisonError::into_inner).clone()
-}
+pub fn current() -> TubeIndexState { STATE.read().unwrap_or_else(PoisonError::into_inner).clone() }
 
 /// 起后台重读循环，重复调用只起一次；要在 tokio 运行时里调。
 pub fn ensure_started() {
@@ -120,9 +114,7 @@ mod tests {
     use parry3d::math::Point;
 
     /// 本文件的用例独占 `4000000018/*` 这一组 refno。
-    fn id(seq: u32) -> RefU64 {
-        RefU64::from_two_nums(4_000_000_018, seq)
-    }
+    fn id(seq: u32) -> RefU64 { RefU64::from_two_nums(4_000_000_018, seq) }
 
     #[test]
     fn rows_fold_into_one_box_per_branch_and_bad_rows_are_dropped() {
@@ -139,10 +131,7 @@ mod tests {
         ]);
         assert_eq!(index.len(), 1, "反向 / NaN 盒与解析不出的 refno 都不进索引");
         let aabb = index[&id(1)];
-        assert_eq!(
-            (aabb.mins, aabb.maxs),
-            (Point::new(0.0, -5.0, 0.0), Point::new(300.0, 10.0, 10.0))
-        );
+        assert_eq!((aabb.mins, aabb.maxs), (Point::new(0.0, -5.0, 0.0), Point::new(300.0, 10.0, 10.0)));
     }
 
     #[tokio::test]
@@ -164,22 +153,10 @@ mod tests {
             a = id(1),
             b = id(2),
         ))
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
-
+        .await.unwrap().check().unwrap();
         let index = read_from(&db).await.unwrap();
-        assert_eq!(
-            index.keys().copied().collect::<Vec<_>>(),
-            [id(1)],
-            "没有盒的行不进索引"
-        );
+        assert_eq!(index.keys().copied().collect::<Vec<_>>(), [id(1)], "没有盒的行不进索引");
         let aabb = index[&id(1)];
-        assert_eq!(
-            (aabb.mins.x, aabb.maxs.x),
-            (0.0, 300.0),
-            "invalid 段不并进来"
-        );
+        assert_eq!((aabb.mins.x, aabb.maxs.x), (0.0, 300.0), "invalid 段不并进来");
     }
 }

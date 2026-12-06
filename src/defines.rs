@@ -4,7 +4,6 @@ use aios_core::cache::mgr::{BytesTrait, CacheMgr};
 use aios_core::cache::refno::CachedRefBasic;
 use aios_core::pdms_data::*;
 use aios_core::pdms_types::*;
-use dashmap::DashMap;
 use derive_more::{Deref, DerefMut};
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
@@ -29,33 +28,18 @@ lazy_static! {
 pub struct RString(pub String);
 
 impl AsRef<str> for RString {
-    fn as_ref(&self) -> &str {
-        self.0.as_ref()
-    }
+    fn as_ref(&self) -> &str { self.0.as_ref() }
 }
 
 impl BytesTrait for RString {}
 
 impl From<String> for RString {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
+    fn from(value: String) -> Self { Self(value) }
 }
 
 // impl Into<sled::IVec> for RString {
 //     fn into(self) -> sled::IVec {
 //         bincode::serialize(&self).unwrap().into()
-//     }
-// }
-//
-// impl Into<sled::IVec> for &RString {
 //     fn into(self) -> sled::IVec {
 //         bincode::serialize(self).unwrap().into()
-//     }
-// }
-//
-// impl From<sled::IVec> for RString {
 //     fn from(d: sled::IVec) -> Self {
-//         bincode::deserialize(&d).unwrap()
-//     }
-// }

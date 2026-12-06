@@ -1,34 +1,17 @@
 //! 双规划器对拍探针（P0-2，只读、不连库）。
-//!
 //! 同一个 `(db 文件, base → target)` 窗口，两套规划器各算一份**生成根集合**，三桶归因：
-//!
 //! - **gen-model 侧**（生产主路的纯函数部分）：`IncrementPipeline::collect_window`
 //!   （old-pdms-io 净窗口）→ `classify_operation_impact` 分区 → `merge_net_change_details`
-//!   / `propagate_deletes_to_descendants` → `build_unit_rollup`（与 `build_model_update_plan`
 //!   同一份纯函数）。持久层 owner 图用 e3d-io **base 端** `DbSet` 顶替 Surreal `pe`，
 //!   ADR-003 反向索引留空（本探针只看 DESI 窗口自身）。
 //! - **e3d-model 侧**：`collect_window` → `plan_update`（L1 索引候选 → L2 逐元素差分 →
-//!   L3 语义账 → L4 单元上卷），产出 `regenerate ∪ remove ∪ regenerate_derived` **单元**。
-//!
 //! 对拍口径是**覆盖**而不是「根等于根」：gen-model 的一个根重算它的整棵子树，所以
 //! e3d-model 的一个单元只要有某个 gen-model 根是它的祖先或自身，生产就会重算它
 //! （`covered`）；反过来，一个 gen-model 根名下若没有任何 e3d-model 单元，就是 G 多算
 //! （`only_gen_model`）。两侧祖先链都从同一份 e3d-io 图上读，差异只能来自**判据**：
 //! L1 候选集合不同（old-pdms-io 净窗口 vs e3d-io 索引差分）、L2 有无（e3d-model 判
-//! `unchanged` / TUBI 门）、L4 口径不同（`model_impact` 三态 vs `is_model_unit` +
-//! 世界系级联）。每一条 `only_*` 都要有归因，`unexplained` 为 0 才算过门。
-//!
-//! 第四桶 **`over_coverage`**（2026-09-02，specs/035 T207 (a)）量的是「一致」底下的多算：
-//! G 根名下确有 E 单元、算 `covered`，但根不是交付单元（容器自己成了根）或根子树里的
-//! 模型单元数多于被覆盖的 E 单元数——增 / 删一条支管时 G 的 `RegenRoot(PIPE)` 是 E 计划的
-//! 9 倍，三桶看不见。它不计入 `unexplained`；T201 落地后 `over_coverage_units` 应为 0。
-//!
-//! 用法：
-//! ```text
-//! cargo run --bin increment_planner_parity -- \
 //!   --db-file "D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams8000_0001" \
 //!   --base 255 --target 256 --json-out out\parity-8000-255-256.json
-//! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -101,13 +84,9 @@ struct Args {
 // `--probe`（e3d-io 与 old-pdms-io 两读法交叉点查）2026-09-04 随 old-pdms-io 一起删了：
 // L1 分歧的裁决人从此是 E3D TTY（`Q ATT` / `Q MEMBERS` 现场读数），不是另一套解析器。
 
-// ---------------------------------------------------------------------------
 // refno 互转：gen-model 用 aios_core::RefnoEnum，e3d 栈用 e3d_io::RefNo。
-// ---------------------------------------------------------------------------
 
-fn to_enum(refno: RefNo) -> RefnoEnum {
-    RefnoEnum::from(RefU64::from_two_nums(refno.word0, refno.word1))
-}
+fn to_enum(refno: RefNo) -> RefnoEnum { RefnoEnum::from(RefU64::from_two_nums(refno.word0, refno.word1)) }
 
 fn to_refno(refno: RefnoEnum) -> RefNo {
     let raw = refno.refno();
@@ -119,9 +98,7 @@ fn parse_pdms(text: &str) -> Option<RefNo> {
     Some(RefNo::new(w0.parse().ok()?, w1.parse::<i64>().ok()? as u32))
 }
 
-// ---------------------------------------------------------------------------
 // e3d-io 端的 owner 图：两侧折根都从这里取节点，保证「同一份图」。
-// ---------------------------------------------------------------------------
 
 struct IoGraph {
     set: Arc<DbSet>,
@@ -130,10 +107,7 @@ struct IoGraph {
 
 impl IoGraph {
     fn new(set: Arc<DbSet>) -> Self {
-        Self {
-            set,
-            cache: Default::default(),
-        }
+        Self { set, cache: Default::default(), }
     }
 
     fn node(&self, refno: RefnoEnum) -> Option<OwnerNode> {
@@ -156,15 +130,10 @@ impl IoGraph {
         node
     }
 
-    fn exists(&self, refno: RefnoEnum) -> bool {
-        self.node(refno).is_some()
-    }
+    fn exists(&self, refno: RefnoEnum) -> bool { self.node(refno).is_some() }
 
     /// 从种子沿 owner 链一路读到根，形状对齐 `manual_update::collect_base_graph`。
-    fn graph_from(
-        &self,
-        seeds: impl IntoIterator<Item = RefnoEnum>,
-    ) -> HashMap<RefnoEnum, OwnerNode> {
+    fn graph_from(&self, seeds: impl IntoIterator<Item = RefnoEnum>) -> HashMap<RefnoEnum, OwnerNode> {
         let mut out = HashMap::new();
         let mut frontier: Vec<RefnoEnum> = seeds.into_iter().filter(|r| r.is_valid()).collect();
         let mut seen: HashSet<RefnoEnum> = HashSet::new();
@@ -233,9 +202,7 @@ struct RootKey {
     noun: String,
 }
 
-// ---------------------------------------------------------------------------
 // gen-model 侧
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
 struct GenOp {
@@ -309,12 +276,7 @@ fn op_label(detail: &EleOperationDetail) -> &'static str {
     }
 }
 
-fn touch(
-    map: &mut BTreeMap<String, RootAttribution>,
-    key: &RootKey,
-    refno: RefnoEnum,
-    tag: String,
-) {
+fn touch(map: &mut BTreeMap<String, RootAttribution>, key: &RootKey, refno: RefnoEnum, tag: String) {
     let entry = map.entry(key.root.clone()).or_default();
     entry.noun = key.noun.clone();
     entry.tags.push(tag);
@@ -330,21 +292,14 @@ fn gen_model_side(
     unit_types: &[String],
 ) -> anyhow::Result<GenSide> {
     let mut side = GenSide::default();
-    println!(
-        "[gen-model] model_entry_drop_no_geometry={}",
-        aios_database::options::model_entry_drop_no_geometry()
-    );
+    println!("[gen-model] model_entry_drop_no_geometry={}", aios_database::options::model_entry_drop_no_geometry());
     let started = Instant::now();
     let collected =
         match IncrementPipeline::collect_window(db_file, (base as i32 + 1)..=(target as i32)) {
             Ok(collected) => collected,
             Err(error) => {
                 let message = format!("{error:#}");
-                println!(
-                    "[gen-model] collect_window {}..={} 失败：{message}",
-                    base + 1,
-                    target
-                );
+                println!("[gen-model] collect_window {}..={} 失败：{message}", base + 1, target);
                 side.collect_error = Some(message);
                 return Ok(side);
             }
@@ -450,7 +405,6 @@ fn gen_model_side(
     };
 
     // ④ issue #5 改判：位姿目标的生成根若是派生几何单元（BRAN/LUG/TRUNNI）→ 整根重生成；
-    //    位姿目标子树里的派生单元 → 额外排重生成（前态子树）。
     let transform_targets: Vec<RefnoEnum> = transform.iter().copied().collect();
     let mut derived_under: BTreeMap<String, String> = BTreeMap::new();
     for &refno in &transform_targets {
@@ -521,10 +475,7 @@ fn gen_model_side(
                 if let Some(unit) = resolve_change_unit(&snap, detail.refno, unit_types, true) {
                     touch(
                         &mut side.regen_roots,
-                        &RootKey {
-                            root: unit.root.to_pdms_str(),
-                            noun: unit.noun,
-                        },
+                        &RootKey { root: unit.root.to_pdms_str(), noun: unit.noun, },
                         detail.refno,
                         describe("post"),
                     );
@@ -535,10 +486,7 @@ fn gen_model_side(
                 if let Some(unit) = resolve_change_unit(&snap, detail.refno, unit_types, false) {
                     touch(
                         &mut side.regen_roots,
-                        &RootKey {
-                            root: unit.root.to_pdms_str(),
-                            noun: unit.noun,
-                        },
+                        &RootKey { root: unit.root.to_pdms_str(), noun: unit.noun, },
                         detail.refno,
                         describe("pre"),
                     );
@@ -551,10 +499,7 @@ fn gen_model_side(
                 if let Some(unit) = &post {
                     touch(
                         &mut side.regen_roots,
-                        &RootKey {
-                            root: unit.root.to_pdms_str(),
-                            noun: unit.noun.clone(),
-                        },
+                        &RootKey { root: unit.root.to_pdms_str(), noun: unit.noun.clone(), },
                         detail.refno,
                         describe("post"),
                     );
@@ -565,10 +510,7 @@ fn gen_model_side(
                 {
                     touch(
                         &mut side.regen_roots,
-                        &RootKey {
-                            root: unit.root.to_pdms_str(),
-                            noun: unit.noun.clone(),
-                        },
+                        &RootKey { root: unit.root.to_pdms_str(), noun: unit.noun.clone(), },
                         detail.refno,
                         describe("pre(moved_out)"),
                     );
@@ -586,12 +528,10 @@ fn gen_model_side(
         .iter()
         .filter(|u| u.will_generate)
         .map(|u| u.root_refno.clone())
-        .chain(derived_under.keys().cloned())
-        .collect();
+        .chain(derived_under.keys().cloned()).collect();
     side.regen_roots.retain(|root, _| regen_keys.contains(root));
 
     // ⑦ Transform 目标（便宜路径）：生产的工作项就是目标元素自己（刷它的整棵子树世界
-    //    变换），所以这里按**目标元素**记，不折根——覆盖判定时它覆盖自己的子树。
     for &refno in &transform {
         let op = side.ops.get(&refno);
         let noun = op
@@ -601,10 +541,7 @@ fn gen_model_side(
             .unwrap_or_else(|| "?".into());
         touch(
             &mut side.transform_roots,
-            &RootKey {
-                root: refno.to_pdms_str(),
-                noun,
-            },
+            &RootKey { root: refno.to_pdms_str(), noun, },
             refno,
             format!(
                 "Transform:{} attrs={}",
@@ -616,9 +553,7 @@ fn gen_model_side(
     Ok(side)
 }
 
-// ---------------------------------------------------------------------------
 // e3d-model 侧：产出的是**单元**（模型单元 / 待删单元 / 派生容器），不折根。
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -665,7 +600,6 @@ struct E3dSide {
     #[serde(skip)]
     ledger_refnos: HashSet<RefnoEnum>,
     /// L3 记成 `OpaqueRecordChange` 的元素：记录字节变了、L2 逐属性 / 成员表 / 属主 / 类型
-    /// 都比不出差别。它们引发的级联要单列归因（`E_opaque_cascade`），别混进位姿 / 改挂级联。
     #[serde(skip)]
     opaque_refnos: HashSet<RefnoEnum>,
     #[serde(skip)]
@@ -721,10 +655,7 @@ fn e3d_model_side(
     );
     let started = Instant::now();
     let plan = plan_update(base_set, target_set, &window);
-    println!(
-        "[e3d-model] plan_update 用时 {}ms",
-        started.elapsed().as_millis()
-    );
+    println!("[e3d-model] plan_update 用时 {}ms", started.elapsed().as_millis());
     // 只查候选账：`accounts_for` 里的执行账要 `execute_plan` 之后才成立，本探针不执行。
     let classified = plan.report.rolled_up
         + plan.report.unchanged
@@ -861,10 +792,7 @@ fn e3d_model_side(
                 .iter()
                 .any(|a| a.to_pdms_str() == source_key)
             {
-                unit.tags.push(format!(
-                    "cascade:{} ({}) {}",
-                    incident.refno, incident.noun, incident.detail
-                ));
+                unit.tags.push(format!("cascade:{} ({}) {}", incident.refno, incident.noun, incident.detail));
                 unit.refnos.insert(source_key.clone());
             }
         }
@@ -872,10 +800,7 @@ fn e3d_model_side(
     Ok(side)
 }
 
-// ---------------------------------------------------------------------------
 // 覆盖对拍：G 的根（RegenRoot / DerivedUnderTransform / Transform 目标）覆盖它的子树；
-// E 的单元被某个 G 根覆盖 ⇔ 生产会重算它。反向：G 根名下若没有任何 E 单元 ⇒ G 多算。
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 struct BucketRow {
@@ -890,9 +815,7 @@ struct BucketRow {
 }
 
 /// 一个 G 根名下确有 E 单元（算 `covered`），但 G 整根重算的范围比 E 的计划大：
-/// 根不是交付单元（PIPE / ZONE 一类容器自己成了根），或根子树里的模型单元数多于
 /// 被它覆盖的 E 单元数。三桶口径下这是「一致」，实际是 G 多算——db8000 BRAN 链上
-/// 增 / 删一条支管，G 的 `RegenRoot(PIPE)` 是 E 计划的 9 倍（specs/035 T207 (a)）。
 #[derive(Debug, Serialize)]
 struct OverCoverageRow {
     root: String,
@@ -902,7 +825,6 @@ struct OverCoverageRow {
     /// 名下被覆盖的 E 单元数。
     e3d_units_covered: usize,
     /// 根子树里的模型单元数（`is_model_unit` + `is_derived_unit`，与 E 的单元口径一致；
-    /// 根在 target 端不存在时按 base 端数）。
     subtree_units: usize,
     /// `subtree_units − e3d_units_covered`：G 会多重算的单元数。
     excess: usize,
@@ -943,8 +865,6 @@ struct Report {
 }
 
 /// 根子树里按 E 的单元口径数出来的模型单元数：`is_model_unit`（正体 / 路由成员）加
-/// `is_derived_unit`（隐式管身的派生容器）。G 的 `RegenRoot` 整棵子树重算，这就是它
-/// 真正要重建的单元数；与 `covered` 里被它覆盖的 E 单元数相减就是多算量。
 fn subtree_unit_count(set: &Arc<DbSet>, root: RefnoEnum) -> usize {
     let mut count = 0usize;
     let mut frontier = vec![to_refno(root)];
@@ -982,7 +902,6 @@ fn explain_only_e3d(unit: &UnitAttribution, gside: &GenSide, e3d: &E3dSide) -> S
     }
     if unit.tags.iter().any(|t| t.starts_with("cascade:")) {
         // 级联源是 `OpaqueRecordChange`（记录字节变了、L2 逐属性 / 成员表比不出差别）时
-        // 单列：这不是位姿 / 改挂的世界系重建，是 E 的保守级联；同一窗 G 的收集器按
         // 解析后内容判「原样重写跳过」、0 根，是 G 对 E 多算（db8000 净空窗 266→271）。
         let opaque_source = refnos_of(&unit.refnos).into_iter().any(|r| {
             e3d.opaque_refnos.contains(&r) && e3d.cascade_sources.iter().any(|(s, _)| *s == r)
@@ -1080,10 +999,7 @@ fn print_rows(title: &str, rows: &[BucketRow], samples: usize) {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    anyhow::ensure!(
-        args.base < args.target,
-        "base 必须小于 target（数字口径；链序由两侧收集器各自校验）"
-    );
+    anyhow::ensure!(args.base < args.target, "base 必须小于 target（数字口径；链序由两侧收集器各自校验）");
     let unit_types = match &args.unit_types {
         Some(text) => resolve_delivery_unit_types(
             &text
@@ -1095,40 +1011,18 @@ fn main() -> anyhow::Result<()> {
         None => resolve_delivery_unit_types(&[]),
     };
     println!("== 文件 == {}", args.db_file.display());
-    println!(
-        "== 窗口 == {} → {}   交付单元类型 {:?}",
-        args.base, args.target, unit_types
-    );
+    println!("== 窗口 == {} → {}   交付单元类型 {:?}", args.base, args.target, unit_types);
 
     let attlib =
         Arc::new(AttlibData::parse_file(&args.attlib).map_err(|error| {
             anyhow::anyhow!("attlib {} 解析失败：{error}", args.attlib.display())
         })?);
-    let base_set = open_pinned(
-        &attlib,
-        &args.template_dir,
-        &args.db_type,
-        &args.db_file,
-        args.base,
-    )?;
-    let target_set = open_pinned(
-        &attlib,
-        &args.template_dir,
-        &args.db_type,
-        &args.db_file,
-        args.target,
-    )?;
+    let base_set = open_pinned(&attlib, &args.template_dir, &args.db_type, &args.db_file, args.base)?;
+    let target_set = open_pinned(&attlib, &args.template_dir, &args.db_type, &args.db_file, args.target)?;
     let base_graph = IoGraph::new(base_set.clone());
     let target_graph = IoGraph::new(target_set.clone());
 
-    let gside = gen_model_side(
-        &args.db_file,
-        args.base,
-        args.target,
-        &base_graph,
-        &target_graph,
-        &unit_types,
-    )?;
+    let gside = gen_model_side(&args.db_file, args.base, args.target, &base_graph, &target_graph, &unit_types)?;
     let e3d = e3d_model_side(
         &args.db_file,
         args.base,
@@ -1226,13 +1120,11 @@ fn main() -> anyhow::Result<()> {
         let regen_hits: Vec<String> = chain
             .iter()
             .filter(|a| gside.regen_roots.contains_key(*a))
-            .cloned()
-            .collect();
+            .cloned().collect();
         let transform_hits: Vec<String> = chain
             .iter()
             .filter(|a| gside.transform_roots.contains_key(*a))
-            .cloned()
-            .collect();
+            .cloned().collect();
         for hit in regen_hits.iter().chain(transform_hits.iter()) {
             gen_roots_hit.insert(hit.clone());
         }
@@ -1261,10 +1153,7 @@ fn main() -> anyhow::Result<()> {
         } else if !transform_hits.is_empty() {
             summary.e3d_units_covered_only_by_transform += 1;
             let reason = "covered_by_transform_only(G 走 Transform 便宜路径刷子树变换；E 整单元重建——世界系产物两边等价，管身除外)";
-            *summary
-                .reasons
-                .entry(format!("covered/{reason}"))
-                .or_default() += 1;
+            *summary.reasons.entry(format!("covered/{reason}")).or_default() += 1;
             covered.push(BucketRow {
                 key: unit.refno.clone(),
                 noun: unit.noun.clone(),
@@ -1277,10 +1166,7 @@ fn main() -> anyhow::Result<()> {
             });
         } else {
             let reason = explain_only_e3d(unit, &gside, &e3d);
-            *summary
-                .reasons
-                .entry(format!("only_e3d_model/{reason}"))
-                .or_default() += 1;
+            *summary.reasons.entry(format!("only_e3d_model/{reason}")).or_default() += 1;
             if reason == "unexplained" {
                 summary.unexplained += 1;
             }
@@ -1304,9 +1190,7 @@ fn main() -> anyhow::Result<()> {
         g_all.insert(root.clone(), (attribution, "RegenRoot"));
     }
     for (root, attribution) in &gside.transform_roots {
-        g_all
-            .entry(root.clone())
-            .or_insert((attribution, "Transform"));
+        g_all.entry(root.clone()).or_insert((attribution, "Transform"));
     }
     summary.gen_roots = g_all.len();
     for (root, (attribution, kind)) in &g_all {
@@ -1315,10 +1199,7 @@ fn main() -> anyhow::Result<()> {
             continue;
         }
         let reason = explain_only_gen(attribution, &gside, &e3d);
-        *summary
-            .reasons
-            .entry(format!("only_gen_model/{reason}"))
-            .or_default() += 1;
+        *summary.reasons.entry(format!("only_gen_model/{reason}")).or_default() += 1;
         if reason == "unexplained" {
             summary.unexplained += 1;
         }
@@ -1336,7 +1217,6 @@ fn main() -> anyhow::Result<()> {
     summary.only_gen_model = only_g.len();
 
     // G 根正向：名下有 E 单元的 RegenRoot，整根重算的范围比 E 计划大多少。
-    // Transform 目标不算——它只刷子树变换，不重建单元，多覆盖没有代价。
     let mut covered_per_root: BTreeMap<String, usize> = BTreeMap::new();
     for row in &covered {
         if row.reason.starts_with("covered(") {
@@ -1373,17 +1253,11 @@ fn main() -> anyhow::Result<()> {
                 attribution.noun
             )
         } else {
-            format!(
-                "G_root_regenerates_more_than_E(根子树 {subtree_units} 个单元，E 计划 {e3d_units_covered} 个)"
-            )
+            format!("G_root_regenerates_more_than_E(根子树 {subtree_units} 个单元，E 计划 {e3d_units_covered} 个)")
         };
         *summary
             .reasons
-            .entry(format!(
-                "over_coverage/{}",
-                reason.split('(').next().unwrap_or(&reason)
-            ))
-            .or_default() += 1;
+            .entry(format!("over_coverage/{}", reason.split('(').next().unwrap_or(&reason))).or_default() += 1;
         summary.over_covered_roots += 1;
         summary.over_coverage_units += excess;
         over_coverage.push(OverCoverageRow {
@@ -1400,25 +1274,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     println!();
-    print_rows(
-        "covered（E 单元被 G 根覆盖）",
-        &covered,
-        args.samples.min(12),
-    );
-    print_rows(
-        "only_e3d_model（E 要重建、G 不会碰）",
-        &only_e,
-        args.samples,
-    );
-    print_rows(
-        "only_gen_model（G 要重算、E 名下无单元）",
-        &only_g,
-        args.samples,
-    );
-    println!(
-        "== over_coverage（G 根名下有 E 单元，但整根重算比 E 计划多） == {} 条",
-        over_coverage.len()
-    );
+    print_rows("covered（E 单元被 G 根覆盖）", &covered, args.samples.min(12));
+    print_rows("only_e3d_model（E 要重建、G 不会碰）", &only_e, args.samples);
+    print_rows("only_gen_model（G 要重算、E 名下无单元）", &only_g, args.samples);
+    println!("== over_coverage（G 根名下有 E 单元，但整根重算比 E 计划多） == {} 条", over_coverage.len());
     for r in over_coverage.iter().take(args.samples) {
         println!(
             "  {} ({}) [{}] delivery_unit={} covered_E={} subtree_units={} excess={} reason={}",

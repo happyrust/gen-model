@@ -1,5 +1,4 @@
 //! Stage-0 response-contract guards for the RefNo-native routing refactor.
-//!
 //! Later stages replace the data source behind these handlers. They must not
 //! silently rename or remove the fields consumed by plant-ui/plant3d-web.
 
@@ -42,9 +41,7 @@ fn object_keys(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-fn keys(names: &[&str]) -> BTreeSet<String> {
-    names.iter().map(|name| (*name).to_string()).collect()
-}
+fn keys(names: &[&str]) -> BTreeSet<String> { names.iter().map(|name| (*name).to_string()).collect() }
 
 fn source_section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     source
@@ -59,10 +56,7 @@ fn source_section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 fn assert_json_keys_are_rendered(section: &str, expected: &[&str]) {
     for key in expected {
         let literal = format!("\"{key}\"");
-        assert!(
-            section.contains(&literal),
-            "response contract lost JSON key {literal}"
-        );
+        assert!(section.contains(&literal), "response contract lost JSON key {literal}");
     }
 }
 
@@ -90,7 +84,6 @@ fn element_attributes_response_shape_is_frozen() {
         backup: BackupStatus { status: "queued" },
     };
     let value = serde_json::to_value(response).expect("serialize attribute response");
-
     assert_eq!(
         object_keys(&value),
         keys(&[
@@ -108,30 +101,12 @@ fn element_attributes_response_shape_is_frozen() {
     );
     assert_eq!(
         object_keys(&value["attributes"][0]),
-        keys(&[
-            "display",
-            "editable",
-            "is_uda",
-            "is_unset",
-            "name",
-            "origin",
-            "value",
-            "value_type",
-        ])
+        keys(&["display", "editable", "is_uda", "is_unset", "name", "origin", "value", "value_type",])
     );
     // 前三格算「不完整」，后三格只是说明。分格是有意的：`outside_schema` /
-    // `view_divergence` / `catalog_issues` 都不代表这个元素的值读丢了，混进去数
-    // 会让 `complete` 永远为假。
     assert_eq!(
         object_keys(&value["diagnostics"]),
-        keys(&[
-            "catalog_issues",
-            "outside_schema",
-            "shape_conflicts",
-            "uda_issues",
-            "undecoded",
-            "view_divergence",
-        ])
+        keys(&["catalog_issues", "outside_schema", "shape_conflicts", "uda_issues", "undecoded", "view_divergence",])
     );
     assert_eq!(object_keys(&value["backup"]), keys(&["status"]));
 }
@@ -173,13 +148,7 @@ fn model_generate_base_shape_and_route_enrichment_are_frozen() {
             "status",
         ])
     );
-
-    // ADR-086 D4：`/model/ensure` 只是别名，回执字段钉在 `model_generate` 上。
-    let generate = source_section(
-        HANDLERS,
-        "pub async fn model_generate(",
-        "async fn append_publication_state(",
-    );
+    let generate = source_section(HANDLERS, "pub async fn model_generate(", "async fn append_publication_state(");
     assert_json_keys_are_rendered(
         generate,
         &[
@@ -197,15 +166,9 @@ fn model_generate_base_shape_and_route_enrichment_are_frozen() {
 
 #[test]
 fn jeu_pre_refactor_baseline_keeps_observed_and_unknown_values_distinct() {
-    let baseline: Value = serde_json::from_str(include_str!(
-        "../docs/baselines/2026-09-12-jeu-refno-routing-stage0.json"
-    ))
+    let baseline: Value = serde_json::from_str(include_str!("../docs/baselines/2026-09-12-jeu-refno-routing-stage0.json"))
     .expect("parse the checked-in JEU stage-0 baseline");
-
-    assert_eq!(
-        baseline["schema"],
-        "gen-model/refno-native-stage0-baseline/v1"
-    );
+    assert_eq!(baseline["schema"], "gen-model/refno-native-stage0-baseline/v1");
     assert_eq!(baseline["membership"]["raw_curd_rows"], 479);
     assert_eq!(baseline["membership"]["decoded_databases"], 479);
     assert_eq!(baseline["membership"]["skipped_databases"], 0);
@@ -213,17 +176,13 @@ fn jeu_pre_refactor_baseline_keeps_observed_and_unknown_values_distinct() {
     assert_eq!(baseline["legacy_skeleton"]["elements"], 1_221_858);
     assert_eq!(baseline["legacy_skeleton"]["scanned_elements"], 1_221_858);
     assert_eq!(baseline["legacy_skeleton"]["elapsed_ms_approx"], 68_000);
-
     for missing in [
         &baseline["process_rss_bytes"],
         &baseline["first_attribute_ms"],
         &baseline["first_generation_root_ms"],
         &baseline["captured_from"]["raw_log_path"],
     ] {
-        assert!(
-            missing.is_null(),
-            "uncaptured field measurements must stay null instead of becoming estimates"
-        );
+        assert!(missing.is_null(), "uncaptured field measurements must stay null instead of becoming estimates");
     }
 }
 
@@ -297,12 +256,7 @@ fn health_dbnums_and_tree_envelopes_are_frozen() {
             "in_memory_db",
         ],
     );
-
-    let dbnums = source_section(
-        HANDLERS,
-        "pub async fn dbnums(",
-        "pub struct FastDeleteDbnumReq",
-    );
+    let dbnums = source_section(HANDLERS, "pub async fn dbnums(", "pub struct FastDeleteDbnumReq");
     assert_json_keys_are_rendered(
         dbnums,
         &[
@@ -332,14 +286,10 @@ fn health_dbnums_and_tree_envelopes_are_frozen() {
             "ref0s",
         ],
     );
-
     let tree = source_section(
         HANDLERS,
         "pub async fn tree_roots(",
         "/// POST /api/v1/update/preview",
     );
-    assert_json_keys_are_rendered(
-        tree,
-        &["source", "project", "mdb", "nodes", "parent", "refnos"],
-    );
+    assert_json_keys_are_rendered(tree, &["source", "project", "mdb", "nodes", "parent", "refnos"]);
 }

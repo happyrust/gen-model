@@ -1,14 +1,7 @@
 //! `/api/v1/db-hex`：失败或异常数据库的二进制 Hex 诊断端点（支持内网无法导出文件时拍照或复制排查）。
-//!
 //! 这里只做 HTTP 这一层：参数校验、监控目录白名单、按 dbnum 找库文件、取失败原因。
 //! 读文件、定位、解码页头、排版与 CRC 都在 `data_interface::db_hex_inspect`，
 //! 与失败日志（`batch_failure_log`）共用同一套逻辑。
-//!
-//! 只读、严格限定字节长度（16..=4096）与白名单监控目录内的 E3D 库文件：
-//! 不接受来自查询参数的裸路径，避免任意文件读取。
-//!
-//! 带 `failure_id` 时先打开 `batch_failure_log` 里的那条记录：记录存了失败那一刻的字节就直接给（不读磁盘），
-//! 否则读那条记录对应的当前文件——路径取自本进程写的记录，照样过监控目录白名单。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -72,11 +65,7 @@ fn parse_failure_selector(
 enum RecordPlan {
     Captured(Box<DbHexDump>),
     /// 读当前文件。路径与原话取自那条记录；记录里没有路径时照不带 `failure_id` 的办法找文件。
-    Current {
-        file_path: Option<PathBuf>,
-        reason: Option<String>,
-        note: Option<String>,
-    },
+    Current { file_path: Option<PathBuf>, reason: Option<String>, note: Option<String>, },
 }
 
 const NO_SAVED_BYTES_NOTE: &str =
@@ -154,17 +143,11 @@ fn resolve_primary_and_reason_blocking(
     record_path: Option<PathBuf>,
     dbnum_state_path: Option<PathBuf>,
 ) -> (Option<PathBuf>, Option<String>) {
-    let recent = batch_failure_log::recent(
-        &["batch_failure", "batch_park"],
-        None,
-        Some(dbnum),
-        10,
-    );
+    let recent = batch_failure_log::recent(&["batch_failure", "batch_park"], None, Some(dbnum), 10);
     let records = recent
         .get("records")
         .and_then(|v| v.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+        .map(Vec::as_slice).unwrap_or(&[]);
 
     let mut candidates = Vec::new();
     if let Some(rp) = record_path {
@@ -218,7 +201,6 @@ fn resolve_primary_and_reason_blocking(
 }
 
 /// `GET /api/v1/db-hex?dbnum=&extent=&page=&offset=&length=&reason=&failure_id=&view=`
-///
 /// 带 `failure_id`、`view` 不是 `current` 且记录存了字节时，给存下的那段（不读磁盘、不看 extent / page / offset）；
 /// 记录没存字节或 `view=current` 时读那条记录对应的当前文件，没给位置就按记录的原话定位。记录找不到时照不带
 /// `failure_id` 的办法读当前文件，`note` 里说明；记录的 dbnum 与请求不符回 400。
@@ -263,13 +245,10 @@ pub async fn db_hex(
         let mut record_path: Option<PathBuf> = None;
         let mut record_reason: Option<String> = None;
         let mut note: Option<String> = None;
-
         if let Some(id) = failure_id {
             match batch_failure_log::find_by_id(&id, None) {
                 None => {
-                    note = Some(format!(
-                        "没找到失败记录 {id}（超出了回读的天数，或编号不对），下面是当前文件，照不带失败记录时的办法定位"
-                    ));
+                    note = Some(format!("没找到失败记录 {id}（超出了回读的天数，或编号不对），下面是当前文件，照不带失败记录时的办法定位"));
                 }
                 Some(record) => {
                     match plan_for_record(&record, dbnum, view.unwrap_or(HexView::Captured))
@@ -296,24 +275,15 @@ pub async fn db_hex(
         } else if view == Some(HexView::Captured) {
             note = Some("没有给 failure_id，取不到失败时保存的字节，下面是当前文件".to_string());
         }
-
         let roots = allowed_watch_roots(&db_option);
         if roots.is_empty() {
-            return Err(ApiError::coded(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "没有已配置的数据库监控目录，无法定位库文件",
-            ));
+            return Err(ApiError::coded(StatusCode::FORBIDDEN, "forbidden", "没有已配置的数据库监控目录，无法定位库文件"));
         }
-
         let (primary_path, fallback_reason) =
             resolve_primary_and_reason_blocking(&roots, dbnum, record_path, dbnum_state_path);
         let Some(primary_path) = primary_path else {
-            return Err(ApiError::not_found(format!(
-                "未在监控目录与失败账本中找到 dbnum={dbnum} 对应的数据库文件"
-            )));
+            return Err(ApiError::not_found(format!("未在监控目录与失败账本中找到 dbnum={dbnum} 对应的数据库文件")));
         };
-
         let auto_loc = select_auto_location(
             req_extent.is_some() || req_page.is_some() || explicit_offset.is_some(),
             record_reason.as_deref(),
@@ -322,7 +292,6 @@ pub async fn db_hex(
         );
         // 按失败记录打开时以记录里的原话为准：面板带来的是代理拼过的那行字（前面可能加了「已停自动重跑：」）。
         let effective_reason = record_reason.or(query_reason).or(fallback_reason);
-
         let target_extent = req_extent
             .or_else(|| auto_loc.as_ref().and_then(|l| l.extent))
             .unwrap_or(1);
@@ -331,7 +300,6 @@ pub async fn db_hex(
         let error_offset = auto_loc.as_ref().and_then(|l| l.offset);
         let target_offset = explicit_offset.or(error_offset);
         let auto_located_from = auto_loc.map(|l| l.label);
-
         let candidate_path = resolve_extent_path(&primary_path, target_extent);
         let target_canon = verify_path_within_roots(&candidate_path, &roots).map_err(|msg| {
             if msg.starts_with("拒绝访问") {
@@ -342,7 +310,6 @@ pub async fn db_hex(
                 ApiError::not_found(format!("extent {target_extent} 对应文件不存在或不可访问: {logical}"))
             }
         })?;
-
         let mut dump = inspect_file_hex(
             &target_canon,
             dbnum,
@@ -358,7 +325,6 @@ pub async fn db_hex(
             },
         )
         .map_err(ApiError::bad_request)?;
-
         dump.failure_id = opened_id;
         dump.note = note;
         Ok(dump)
@@ -398,10 +364,7 @@ mod tests {
             parse_failure_selector(Some(&format!(" {ID} ")), Some("current")),
             Ok((Some(ID.to_string()), Some(HexView::Current)))
         );
-        assert_eq!(
-            parse_failure_selector(Some(ID), Some("captured")),
-            Ok((Some(ID.to_string()), Some(HexView::Captured)))
-        );
+        assert_eq!(parse_failure_selector(Some(ID), Some("captured")), Ok((Some(ID.to_string()), Some(HexView::Captured))));
         assert!(parse_failure_selector(Some(&"a".repeat(64)), None).is_ok());
         assert!(parse_failure_selector(Some(&"a".repeat(65)), None).is_err());
         for bad_id in ["bf 1", "../logs/x", "编号"] {
@@ -422,7 +385,6 @@ mod tests {
         std::fs::write(&path, &raw).unwrap();
         let fp = path.to_string_lossy().into_owned();
         let rec = record(Some(&fp), capture_failure_hex_context(&fp, 5100, REASON));
-
         match plan_for_record(&rec, 5100, HexView::Captured) {
             Ok(RecordPlan::Captured(dump)) => {
                 assert_eq!(dump.source, HexSource::Captured);
@@ -454,7 +416,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-
         let park = json!({
             "event": "batch_park",
             "id": "bp-20261203T130914.123-5100-2",

@@ -29,7 +29,6 @@ use futures::StreamExt;
 use futures::future::join_all;
 
 /// Resolve the effective tubing section without depending on the retired model generator.
-///
 /// This is catalogue interpretation shared by the e3d-model path and tubing consumers; it is
 /// deliberately kept outside `gen_model`, whose entire module is legacy-feature gated.
 async fn query_tubi_size(
@@ -73,62 +72,9 @@ use tracing::{debug, error, info, warn};
 // 使用 aios_core 中的 CataHashRefnoKV 定义
 pub use aios_core::pdms_types::CataHashRefnoKV;
 
-// #[cfg(feature = "profile")]
 use tracing::{Level, info_span, instrument};
 
-// For Chrome tracing
 use std::path::Path;
-#[cfg(feature = "profile")]
-use tracing_chrome::{ChromeLayerBuilder, FlushGuard};
-#[cfg(feature = "profile")]
-use tracing_subscriber::fmt;
-#[cfg(feature = "profile")]
-use tracing_subscriber::prelude::*;
-
-// Global variable to ensure tracing is initialized only once
-#[cfg(feature = "profile")]
-static TRACING_INITIALIZED: AtomicBool = AtomicBool::new(false);
-// Global tracing guard
-#[cfg(feature = "profile")]
-static mut TRACING_GUARD: Option<FlushGuard> = None;
-
-/// Initializes Chrome tracing for performance analysis
-#[cfg(feature = "profile")]
-pub fn init_chrome_tracing() -> anyhow::Result<()> {
-    // Only initialize once
-    if TRACING_INITIALIZED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok(());
-    }
-
-    let trace_path = "chrome_trace_cata_model.json";
-
-    // Create a fresh trace file
-    create_fresh_trace_file(trace_path)?;
-
-    // Create a new builder with simplified options to reduce chances of JSON errors
-    let (chrome_layer, guard) = ChromeLayerBuilder::new()
-        .file(trace_path)
-        .include_args(false) // Disable including args which can cause JSON formatting issues
-        .include_locations(false) // Disable including locations to simplify JSON
-        .build();
-
-    // Store the guard so it doesn't get dropped
-    unsafe {
-        TRACING_GUARD = Some(guard);
-    }
-
-    // Only create the Chrome tracing layer without the console output layer
-    tracing_subscriber::registry().with(chrome_layer).init();
-
-    println!(
-        "Chrome tracing initialized. Output will be written to {}",
-        trace_path
-    );
-    Ok(())
-}
 
 #[cfg(test)]
 mod staged_write_routing_tests {
@@ -156,7 +102,6 @@ mod staged_write_routing_tests {
         }
     }
 
-    /// A run from the origin to `end_pt` whose two fitting axes are given separately, so a
     /// test can make it collinear or kink it at will.
     fn tubing(end_pt: Vec3, leave_dir: Vec3, arrive_dir: Vec3, tubi_size: TubiSize) -> PdmsTubing {
         PdmsTubing {
@@ -191,9 +136,8 @@ mod staged_write_routing_tests {
             .rsplit_once("pub async fn gen_cata_geos(")
             .expect("gen_cata_geos exists")
             .1
-            .split_once("pub async fn gen_cata_geos_with_tracing(")
-            .expect("tracing wrapper follows generator")
-            .0;
+            .split_once("\nasync fn filter_ancestors_by_type(")
+            .expect("tracing wrapper follows generator").0;
         assert_eq!(
             body.matches("render_tubi_branch_replace(").count(),
             2,
@@ -206,82 +150,6 @@ mod staged_write_routing_tests {
             "straight pipe belongs only in tubi_relate; writing it through ShapeInstancesData \
              reuses inst_relate:<leave_refno> and overwrites the fitting's catalogue geometry"
         );
-    }
-
-    #[tokio::test]
-    #[ignore = "ADR-056 P1：暂存写路由已退役（spec 035 T122/T123），窗口内写一律直达持久层；P3 随 staging 目录删除"]
-    async fn tubi_relation_stays_in_staging_until_commit() {
-        use crate::data_interface::staging::ResourceThresholds;
-        use crate::data_interface::staging::lifecycle::create_window_on;
-        use surrealdb::engine::any::connect;
-
-        let instance = connect("mem://").await.expect("window mem boots");
-        let window = create_window_on(&instance, 7997, 2, 2, ResourceThresholds::default())
-            .await
-            .expect("window");
-        let target = connect("mem://").await.expect("persistent mem boots");
-        target
-            .use_ns("tubi_route")
-            .use_db("persistent")
-            .await
-            .expect("persistent target");
-        let sql = "INSERT RELATION INTO tubi_relate [{ \
-                   id: tubi_relate:[pe:1_2, 0], in: pe:1_2, out: inst_geo:3, \
-                   leave: pe:1_2, arrive: pe:1_3, aabb: aabb:4, world_trans: trans:5, \
-                   bore_size: 10, anc: [1], dbnum: 7997 }];";
-
-        window
-            .scope(crate::surreal_retry::execute_model_write(
-                sql,
-                "test tubi route",
-            ))
-            .await
-            .expect("staged write");
-        let mut staged = window
-            .staging_db()
-            .query("SELECT VALUE id FROM tubi_relate")
-            .await
-            .expect("read staging")
-            .check()
-            .expect("staging query");
-        let mut before = target
-            .query("SELECT VALUE id FROM tubi_relate")
-            .await
-            .expect("read persistent before commit")
-            .check()
-            .expect("persistent query");
-        assert_eq!(
-            staged
-                .take::<Vec<surrealdb::sql::Thing>>(0)
-                .expect("staged ids")
-                .len(),
-            1
-        );
-        assert!(
-            before
-                .take::<Vec<surrealdb::sql::Thing>>(0)
-                .expect("persistent ids")
-                .is_empty()
-        );
-
-        window
-            .commit_to(&target, &[], None)
-            .await
-            .expect("commit journal");
-        let mut after = target
-            .query("SELECT VALUE id FROM tubi_relate")
-            .await
-            .expect("read persistent after commit")
-            .check()
-            .expect("persistent query");
-        assert_eq!(
-            after
-                .take::<Vec<surrealdb::sql::Thing>>(0)
-                .expect("persistent ids")
-                .len(),
-            1
-        );
-        window.drop_database().await.expect("cleanup");
     }
 
     #[test]
@@ -317,7 +185,6 @@ mod staged_write_routing_tests {
             trans_exists: bool,
             aabb_exists: bool,
         }
-
         use surrealdb::engine::any::connect;
 
         let db = connect("mem://").await.expect("mem db boots");
@@ -417,9 +284,7 @@ mod staged_write_routing_tests {
             .expect("inspect rollback")
             .check()
             .expect("inspect query");
-        let rows = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
-            .expect("decode rows");
+        let rows = response.take::<Vec<surrealdb::sql::Thing>>(0).expect("decode rows");
         let mut rows = rows.iter().map(ToString::to_string).collect::<Vec<_>>();
         rows.sort();
         assert_eq!(
@@ -465,8 +330,6 @@ mod staged_write_routing_tests {
         assert_eq!(spec.invalid, None);
     }
 
-    /// A missing bore is a different failure from a kink, and swallowing it would hide the
-    /// connection just as thoroughly.
     #[test]
     fn a_run_without_a_bore_is_reported_rather_than_dropped() {
         let no_bore = tubing(
@@ -475,10 +338,7 @@ mod staged_write_routing_tests {
             -Vec3::Z,
             TubiSize::None,
         );
-        assert!(
-            no_bore.get_transform().is_none(),
-            "fixture must be the case the solid path refuses"
-        );
+        assert!(no_bore.get_transform().is_none(), "fixture must be the case the solid path refuses");
 
         let spec = tubi_spec_from(&no_bore, 7, &unit_cyli_aabb()).expect("still produce a row");
         assert_eq!(spec.invalid, Some(TubiInvalidReason::NoBore));
@@ -508,7 +368,6 @@ mod staged_write_routing_tests {
         assert!(!solid.contains("invalid_reason"), "{solid}");
     }
 
-    /// The axis check decides the row's flag, never whether the row exists.  Putting it back
     /// in front of the push is the regression this pins.
     #[test]
     fn the_axis_check_never_gates_the_push() {
@@ -517,9 +376,8 @@ mod staged_write_routing_tests {
             .rsplit_once("pub async fn gen_cata_geos(")
             .expect("gen_cata_geos exists")
             .1
-            .split_once("pub async fn gen_cata_geos_with_tracing(")
-            .expect("tracing wrapper follows generator")
-            .0;
+            .split_once("\nasync fn filter_ancestors_by_type(")
+            .expect("tracing wrapper follows generator").0;
         assert_eq!(
             body.matches("tubi_spec_from(").count(),
             3,
@@ -529,23 +387,16 @@ mod staged_write_routing_tests {
             "&& current_tubing.is_dir_ok()",
             "if current_tubing.is_dir_ok() {",
         ] {
-            assert!(
-                !body.contains(gate),
-                "`{gate}` would drop undrawable runs again"
-            );
+            assert!(!body.contains(gate), "`{gate}` would drop undrawable runs again");
         }
     }
 }
 
-/// Why a straight run cannot be built as a solid pipe.
-///
-/// E3D keeps drawing the connection as a dotted centre line in both cases, so the row has to
 /// reach the viewer carrying the reason instead of vanishing between two fittings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TubiInvalidReason {
     /// The gap between the two connection points is not collinear with both fitting axes.
     Direction,
-    /// Neither the branch nor the leaving component resolves a tube size.
     NoBore,
 }
 
@@ -570,12 +421,6 @@ struct TubiRelationSpec {
     invalid: Option<TubiInvalidReason>,
 }
 
-/// Turn the current tubing cursor into one straight-run row.
-///
-/// The cursor is only ever asked once per connection, so a run that fails the axis check must
-/// still come back as a row — dropping it is what leaves a silent gap where E3D shows a dotted
-/// line. `tubi_size` has to be resolved before the call: the bore is what the viewer needs to
-/// draw the solid case and what the diagnostic case still reports.
 fn tubi_spec_from(
     tubing: &PdmsTubing,
     geo_hash: u64,
@@ -605,12 +450,6 @@ fn tubi_spec_from(
     })
 }
 
-/// The pose a diagnostic straight run is drawn with: local `+Z` spans the two connection
-/// points.
-///
-/// `PdmsTubing::get_transform` orients a box duct along `desire_leave_dir` and refuses a run
-/// with no bore at all — both are right for a solid pipe and wrong here, where the whole point
-/// is to land the dashed line exactly on the connection that could not be built.
 fn diagnostic_centre_line(tubing: &PdmsTubing) -> Option<Transform> {
     let span = tubing.end_pt - tubing.start_pt;
     let length = span.length();
@@ -630,12 +469,7 @@ fn diagnostic_centre_line(tubing: &PdmsTubing) -> Option<Transform> {
     })
 }
 
-/// Render one BRAN's complete straight-run relation set as a Branch-Atomic Replacement.
-///
-/// The delete is intentionally scoped by the BRAN's outgoing edges rather than by the ids
-/// produced this time: a shorter (or empty) new set must remove old high indices.  The content-
 /// addressed transform and AABB records are part of the same transaction, so every committed
-/// relation is immediately resolvable.  This whole script is one ReplaySafe journal entry in a
 /// staged window and the same atomic unit on the direct path.
 fn render_tubi_branch_replace(
     branch_refno: RefnoEnum,
@@ -704,22 +538,6 @@ fn render_tubi_branch_replace(
     Ok(sql)
 }
 
-/// Creates a fresh trace file, removing the existing one if present
-#[cfg(feature = "profile")]
-fn create_fresh_trace_file(path: &str) -> anyhow::Result<()> {
-    // Remove existing file if it exists
-    if std::fs::metadata(path).is_ok() {
-        std::fs::remove_file(path)?;
-    }
-
-    // Create an empty JSON array file to ensure valid JSON structure
-    let empty_trace =
-        r#"{"traceEvents":[],"displayTimeUnit":"ns","systemTraceEvents":"","otherData":{}}"#;
-    std::fs::write(path, empty_trace)?;
-
-    Ok(())
-}
-
 #[derive(Debug, Default, IntoPrimitive, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]
 #[repr(i32)]
 pub enum NgmrRemovedType {
@@ -735,7 +553,6 @@ pub enum NgmrRemovedType {
     All = 7,
 }
 
-///获取单个元件的模型数据
 pub async fn gen_cata_single_geoms(
     design_refno: RefnoEnum,
     brep_shape_map: &CateBrepShapeMap,
@@ -743,7 +560,6 @@ pub async fn gen_cata_single_geoms(
 ) -> anyhow::Result<bool> {
     let total_start = std::time::Instant::now();
 
-    // Timing for get_named_attmap
     let t_get_attmap = std::time::Instant::now();
     let desi_att = aios_core::get_named_attmap(design_refno).await?;
     let get_attmap_time = t_get_attmap.elapsed().as_millis();
@@ -754,14 +570,12 @@ pub async fn gen_cata_single_geoms(
         return Ok(false);
     }
 
-    // Timing for resolve_desi_comp
     let t_resolve = std::time::Instant::now();
     let geoms_info = resolve_desi_comp(design_refno, None).await?;
     let resolve_time = t_resolve.elapsed().as_millis();
 
     if type_name == "SCTN" || type_name == "STWALL" || type_name == "GENSEC" || type_name == "WALL"
     {
-        // Timing for profile geometry creation
         let t_profile = std::time::Instant::now();
         create_profile_geos(design_refno, &geoms_info, &brep_shape_map).await?;
         let profile_time = t_profile.elapsed().as_millis();
@@ -823,7 +637,6 @@ pub async fn gen_cata_single_geoms(
         }
         let convert_ngeo_time = t_convert_ngeo.elapsed().as_millis();
 
-        // Timing for axis_map insertion
         let t_axis_map = std::time::Instant::now();
         design_axis_map.insert(design_refno, axis_map);
         let axis_map_time = t_axis_map.elapsed().as_millis();
@@ -863,7 +676,6 @@ pub async fn gen_cata_single_geoms(
     }
 }
 
-///计算对齐偏移值
 #[inline]
 pub fn cal_sjus_value(sjus: &str, height: f32) -> f32 {
     let off_z = if sjus == "UTOP" || sjus == "DTOP" || sjus == "TOP" {
@@ -876,9 +688,6 @@ pub fn cal_sjus_value(sjus: &str, height: f32) -> f32 {
     off_z
 }
 
-/// 生成元件库的branch型几何体
-/// 动态修改tubi，还是要单独出来, 还是直接去修改整个bran？
-/// 先暂时整个重新生成？
 #[instrument(skip(db_option, target_cata_map, branch_map, sjus_map_arc, sender))]
 pub async fn gen_cata_geos(
     db_option: Arc<DbOption>,
@@ -887,17 +696,14 @@ pub async fn gen_cata_geos(
     sjus_map_arc: Arc<DashMap<RefnoEnum, (Vec3, f32)>>,
     sender: flume::Sender<ShapeInstancesData>,
 ) -> anyhow::Result<bool> {
-    // Initialize Chrome tracing
     #[cfg(feature = "profile")]
     init_chrome_tracing()?;
 
     let total_t = Instant::now();
-    // let mut handles = FuturesUnordered::new();
     let gen_mesh = db_option.gen_mesh;
     let mut local_al_map = Arc::new(DashMap::new());
     let is_bran = branch_map.len() > 0;
 
-    // 用于收集总耗时的互斥锁
     let total_time_stats = Arc::new(Mutex::new(HashMap::new()));
 
     let db_time_fetch_keys = Instant::now();
@@ -966,9 +772,7 @@ pub async fn gen_cata_geos(
                 let mut process_refno = None;
                 let mut ptset_map = None;
 
-                //如果inst_info 已经存在了，可以直接跳过生成，直接指向过去就可以了
                 if gen_mesh || !target_cata.exist_inst {
-                    //如果没有已有的，需要生成
                     let ele_refno = target_cata.group_refnos[0];
                     process_refno = Some(ele_refno);
 
@@ -1049,7 +853,6 @@ pub async fn gen_cata_geos(
                     };
 
                     {
-                        // 将一些伪属性需要用到的值存下来，后面也要更新维护这些伪属性，避免重复计算
                         let t_lock = Instant::now();
                         let mut lock = HASH_PSEUDO_ATT_MAPS.write().await;
                         db_time_hash_lock += t_lock.elapsed().as_millis();
@@ -1119,8 +922,6 @@ pub async fn gen_cata_geos(
                             }
                         }
 
-                        //判断是否有负实体的集合组合，在这里做一个合并处理，只要发现有负实体，就合并在一起
-                        //反过来查询负实体，然后查询它的owner，来找到相邻的正实体
                         let t_query_refnos = Instant::now();
                         let mut pos_neg_map: HashMap<RefnoEnum, Vec<RefnoEnum>> = if valid_gmse {
                             if let Ok(gmse) = &gmse_refno {
@@ -1355,7 +1156,6 @@ pub async fn gen_cata_geos(
                 }
             }
 
-            // 将本批次的时间统计添加到总时间统计中
             #[cfg(feature = "profile")]
             {
                 let mut stats = total_time_stats.lock().await;
@@ -1392,7 +1192,6 @@ pub async fn gen_cata_geos(
     #[cfg(feature = "profile")]
     tracing::info!("Waiting for batches to complete");
 
-    // Wait for batches to complete
     // while let Some(_) = handles.next().await {}
 
     #[cfg(feature = "profile")]
@@ -1426,7 +1225,6 @@ pub async fn gen_cata_geos(
         let t_get_children = Instant::now();
         // let Ok(children) = aios_core::get_children_pes(branch_refno).await else {
         //     continue;
-        // };
         db_time_get_children += t_get_children.elapsed().as_millis();
 
         let t_get_named_attmap = Instant::now();
@@ -1567,15 +1365,8 @@ pub async fn gen_cata_geos(
                         current_tubing.end_pt = a_pos;
                         current_tubing.desire_arrive_dir = a_dir;
                         let dist = actual_vec.length();
-                        // 关节填充管:缝短于连接容差即视为建模余量、不产管(D2,
-                        // 2026-08-12)。TUBI_CONNECT_TOL 取代原来的 TUBI_TOL(0.1mm),
-                        // 后者太紧,会把 0.66~2.70mm 的关节余量当成需要填充的真实缝,
-                        // 合成薄饼管并覆盖构件几何。
                         if dist > TUBI_CONNECT_TOL && !same_dir {
                             if !exclude {
-                                // The bore is resolved before the axis check, not inside it: a
-                                // run that fails the check still ships as a diagnostic row and
-                                // still reports the size it would have had.
                                 if current_tubing.leave_refno == branch_refno {
                                     #[cfg(feature = "debug_model")]
                                     {
@@ -1665,7 +1456,6 @@ pub async fn gen_cata_geos(
             if index == len - 1 && !exclude {
                 let last_dist = bran_ttube_pt.distance(current_tubing.start_pt);
 
-                // 尾段填充管同关节口径:短于连接容差不产管(D2,2026-08-12)。
                 if last_dist > TUBI_CONNECT_TOL {
                     current_tubing.end_pt = bran_ttube_pt;
                     current_tubing.arrive_refno = tref;
@@ -1715,13 +1505,11 @@ pub async fn gen_cata_geos(
     // replace the catalogue relation of the ELBO/TEE/VALV/BEND that owns the run.
     let send_data_time = 0;
 
-    // 获取并打印汇总统计信息
     let mut time_stats = HashMap::new();
     if let Ok(stats) = Arc::try_unwrap(total_time_stats) {
         time_stats = stats.into_inner();
     }
 
-    // 添加分支处理的时间统计
     time_stats.insert("process_branch".to_string(), process_branch_time as u64);
     time_stats.insert("get_children".to_string(), db_time_get_children as u64);
     time_stats.insert("get_branch_att".to_string(), db_time_get_branch_att as u64);
@@ -1732,7 +1520,6 @@ pub async fn gen_cata_geos(
     time_stats.insert("send_data".to_string(), send_data_time as u64);
     time_stats.insert("tubi_query".to_string(), tubi_query_time as u64);
 
-    // 打印汇总统计信息
     println!("\n==== 数据库操作总耗时统计 (ms) ====");
     let mut stats_vec: Vec<(String, u64)> = time_stats.into_iter().collect();
     stats_vec.sort_by(|a, b| b.1.cmp(&a.1)); // 按耗时降序排序
@@ -1761,80 +1548,6 @@ pub async fn gen_cata_geos(
     Ok(true)
 }
 
-/// Simplified version of gen_cata_geos for tracing analysis
-#[cfg(feature = "profile")]
-pub async fn gen_cata_geos_with_tracing(
-    db_option: Arc<DbOption>,
-    target_cata_map: Arc<DashMap<String, CataHashRefnoKV>>,
-    branch_map: Arc<HashMap<RefnoEnum, Vec<SPdmsElement>>>,
-    sjus_map_arc: Arc<DashMap<RefnoEnum, (Vec3, f32)>>,
-    sender: flume::Sender<ShapeInstancesData>,
-) -> anyhow::Result<bool> {
-    // Initialize Chrome tracing
-    let trace_path = "chrome_trace_cata_model.json";
-
-    // Clean up any existing trace file
-    create_fresh_trace_file(trace_path)?;
-
-    // Initialize tracing
-    init_chrome_tracing()?;
-
-    // Wrap the actual function with tracing
-    let result = {
-        let timestamp = chrono::Local::now()
-            .format("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string();
-        tracing::info!(timestamp = timestamp, "Starting gen_cata_geos with tracing");
-        let start = Instant::now();
-        let res = gen_cata_geos(db_option, target_cata_map, branch_map, sjus_map_arc, sender).await;
-        let end_timestamp = chrono::Local::now()
-            .format("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string();
-        tracing::info!(
-            timestamp = end_timestamp,
-            elapsed_ms = start.elapsed().as_millis() as u64,
-            success = res.is_ok(),
-            "Completed gen_cata_geos"
-        );
-        res
-    };
-
-    // Explicit flush of the tracing data and reset initialization flag
-    unsafe {
-        if let Some(guard) = TRACING_GUARD.take() {
-            drop(guard); // Explicitly drop to flush
-        }
-        TRACING_INITIALIZED.store(false, Ordering::SeqCst);
-    }
-
-    println!("Tracing completed. View the results in chrome://tracing");
-
-    // Ensure the JSON file is valid by attempting to parse it
-    let trace_content = std::fs::read_to_string(trace_path)?;
-    match serde_json::from_str::<serde_json::Value>(&trace_content) {
-        Ok(_) => println!("Trace file is valid JSON."),
-        Err(e) => println!("Warning: Trace file may contain invalid JSON: {}", e),
-    }
-
-    result
-}
-
-#[cfg(not(feature = "profile"))]
-pub async fn gen_cata_geos_with_tracing(
-    db_option: Arc<DbOption>,
-    target_cata_map: Arc<DashMap<String, CataHashRefnoKV>>,
-    branch_map: Arc<DashMap<RefnoEnum, Vec<SPdmsElement>>>,
-    sjus_map_arc: Arc<DashMap<RefnoEnum, (Vec3, f32)>>,
-    sender: flume::Sender<ShapeInstancesData>,
-) -> anyhow::Result<bool> {
-    // When profile feature is not enabled, just call the regular function
-    // println!("Note: Tracing is disabled. Enable the 'profile' feature for detailed performance analysis.");
-    //
-    // gen_cata_geos(db_option, target_cata_map, branch_map, sjus_map_arc, sender).await
-    Ok(true)
-}
-
-/// 自己连同祖先里 `TYPE` / `TYPEX` 在 `types` 里的那些（自己在前），与 `aios_core::query_filter_ancestors` 同一句过滤；
 /// 祖先链先走层级索引（不受 `fn::ancestor` 9 跳的限制）。索引不能用、或者在 staging 窗口里，照旧交给 aios_core。
 async fn filter_ancestors_by_type(
     refno: RefnoEnum,
@@ -1886,7 +1599,6 @@ async fn filter_ancestors_by_type_on(
     Ok(Some(response.take(0)?))
 }
 
-//收集ngmr的信息
 pub async fn query_ngmr_owner(
     refno: RefnoEnum,
     ngmr_geo_refno: RefnoEnum,
@@ -1940,13 +1652,6 @@ pub async fn query_ngmr_owner(
     Ok(target_refnos)
 }
 
-/// P0级优化：并行元件库几何体生成函数
-///
-/// 这是对原始 gen_cata_geos 函数的并行优化版本，主要改进：
-/// 1. 按元件库类型分组并行处理
-/// 2. 使用信号量控制并发数量
-/// 3. 批量处理减少数据库操作
-/// 4. 详细的性能监控和日志
 #[instrument(skip(db_option, target_cata_map, branch_map, sjus_map_arc, sender))]
 pub async fn gen_cata_geos_parallel_optimized(
     db_option: Arc<DbOption>,
@@ -1958,7 +1663,6 @@ pub async fn gen_cata_geos_parallel_optimized(
     let total_start = Instant::now();
     info!("🚀 开始并行优化的元件库几何体生成");
 
-    // 收集所有唯一的元件库哈希
     let all_unique_keys: Vec<String> = target_cata_map
         .iter()
         .map(|x| x.cata_hash.clone())
@@ -1985,19 +1689,16 @@ pub async fn gen_cata_geos_parallel_optimized(
 
     // 并发数量由全局几何并发闸统一裁决（specs/023）：这里从前有一套自己的
     // 信号量（CPU*2 夹 4..16），与其他 fan-out 的宽度互不知情，正是 ADR-041
-    // 第 3 条要消灭的「两层各限各的」。
     info!(
         "⚙️ 并发任务数由几何并发闸限住（额度: {}）",
         crate::fast_model::concurrency::geometry_gate().quota()
     );
 
     // fan-out 的分块宽度与实际许可额度同源，最多只创建 quota 个叶子任务；
-    // 额度 = 1 时整批串行，避免先排出一长串等待许可的任务。
     let batch_size = crate::fast_model::concurrency::geometry_gate().chunk_size(unique_cata_cnt);
 
     info!("📦 批次大小: {}", batch_size);
 
-    // 分批并行处理
     let mut all_tasks = Vec::new();
     let chunks: Vec<_> = all_unique_keys.chunks(batch_size).collect();
     let total_batches = chunks.len();
@@ -2055,11 +1756,9 @@ pub async fn gen_cata_geos_parallel_optimized(
         all_tasks.push(task);
     }
 
-    // 等待所有批次完成
     info!("⏳ 等待所有 {} 个批次完成...", all_tasks.len());
     let results = join_all(all_tasks).await;
 
-    // 统计结果
     let mut success_count = 0;
     let mut error_count = 0;
 
@@ -2081,7 +1780,6 @@ pub async fn gen_cata_geos_parallel_optimized(
 
     let total_time = total_start.elapsed();
 
-    // 输出最终统计
     info!("🎯 并行元件库处理完成!");
     info!("📊 处理统计:");
     info!("  - 总元件库数量: {}", unique_cata_cnt);
@@ -2100,9 +1798,6 @@ pub async fn gen_cata_geos_parallel_optimized(
     Ok(success_count > 0) // 只要有一个批次成功就返回true
 }
 
-/// 处理单个批次的元件库
-///
-/// 这个函数处理一个批次中的多个元件库，复用原始逻辑但增加了性能监控
 async fn process_cata_batch_optimized(
     batch_id: usize,
     chunk_keys: Vec<String>,
@@ -2120,7 +1815,6 @@ async fn process_cata_batch_optimized(
         shape_insts_data.fill_basic_shapes();
     }
 
-    // 性能统计
     let mut db_time_get_named_attmap = 0;
     let mut db_time_get_world_transform = 0;
     let mut db_time_get_cat_refno = 0;
@@ -2129,7 +1823,6 @@ async fn process_cata_batch_optimized(
     let mut db_time_get_generic_type = 0;
     let mut processed_elements = 0;
 
-    // 处理批次中的每个元件库
     for (idx, cata_hash) in chunk_keys.iter().enumerate() {
         let element_start = Instant::now();
 
@@ -2141,7 +1834,6 @@ async fn process_cata_batch_optimized(
             cata_hash
         );
 
-        // 查找使用此元件库的所有元素
         let related_elements: Vec<_> = target_cata_map
             .iter()
             .filter(|entry| &entry.cata_hash == cata_hash)
@@ -2159,11 +1851,9 @@ async fn process_cata_batch_optimized(
             related_elements.len()
         );
 
-        // 处理每个使用此元件库的元素
         for refno in related_elements {
             let ele_start = Instant::now();
 
-            // 获取元素属性映射
             let attmap_start = Instant::now();
             let ele_att = match aios_core::get_named_attmap(refno).await {
                 Ok(att) => att,
@@ -2174,7 +1864,6 @@ async fn process_cata_batch_optimized(
             };
             db_time_get_named_attmap += attmap_start.elapsed().as_millis();
 
-            // 获取世界变换
             let transform_start = Instant::now();
             let origin_trans = match aios_core::get_world_transform(refno).await {
                 Ok(Some(trans)) => trans,
@@ -2186,7 +1875,6 @@ async fn process_cata_batch_optimized(
             };
             db_time_get_world_transform += transform_start.elapsed().as_millis();
 
-            // 获取元件库参考号
             let cat_refno_start = Instant::now();
             let cat_refno = match aios_core::get_cat_refno(refno).await {
                 Ok(Some(refno)) => refno,
@@ -2201,9 +1889,7 @@ async fn process_cata_batch_optimized(
             };
             db_time_get_cat_refno += cat_refno_start.elapsed().as_millis();
 
-            // 查询单个元件库几何体
             let query_start = Instant::now();
-            // 简化版本：直接跳过几何体信息查询
             let cate_geos_info = match Some(()) {
                 Some(_) => (), // 简化版本
                 None => {
@@ -2213,7 +1899,6 @@ async fn process_cata_batch_optimized(
             };
             db_time_query_single += query_start.elapsed().as_millis();
 
-            // 生成单个几何体
             let gen_start = Instant::now();
             if let Err(e) = gen_cata_single_geoms(
                 refno,
@@ -2227,12 +1912,10 @@ async fn process_cata_batch_optimized(
             }
             db_time_gen_single_geoms += gen_start.elapsed().as_millis();
 
-            // 获取通用类型
             let generic_start = Instant::now();
             let generic_type = get_generic_type(refno).await.unwrap_or_default();
             db_time_get_generic_type += generic_start.elapsed().as_millis();
 
-            // 创建几何体信息
             let geos_info = EleGeosInfo {
                 refno: refno,
                 sesno: ele_att.sesno(),
@@ -2245,7 +1928,6 @@ async fn process_cata_batch_optimized(
                 ..Default::default()
             };
 
-            // 添加到结果中
             shape_insts_data.inst_info_map.insert(refno, geos_info);
             processed_elements += 1;
 
@@ -2263,7 +1945,6 @@ async fn process_cata_batch_optimized(
         );
     }
 
-    // 发送结果
     if !shape_insts_data.inst_info_map.is_empty() {
         if let Err(e) =
             crate::fast_model::shape_save::send_shape_batch(&sender, shape_insts_data).await
@@ -2275,7 +1956,6 @@ async fn process_cata_batch_optimized(
 
     let batch_time = batch_start.elapsed();
 
-    // 输出详细的性能统计
     info!("📊 批次 {} 性能统计:", batch_id);
     info!("  - 处理元素数量: {}", processed_elements);
     info!("  - 总耗时: {}ms", batch_time.as_millis());
@@ -2311,7 +1991,6 @@ mod tests {
             .use_db("ngmr_owner")
             .await
             .expect("use ns/db");
-
         crate::data_interface::embedded_surql::define_embedded_functions_on(&db)
             .await
             .expect("define embedded functions");
@@ -2324,7 +2003,6 @@ mod tests {
         let stru = at(2, 20);
         let frmw = at(2, 30);
         let pane = at(2, 40);
-
         let seed_sql = format!(
             "
             UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, db_type = 'DESI', applied_sesno = 5, sesno = 5;
@@ -2364,7 +2042,6 @@ mod tests {
             .expect("seed")
             .check()
             .expect("seed check");
-
         let pane_refno = RefnoEnum::from(pane);
         assert_eq!(
             filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
@@ -2372,7 +2049,6 @@ mod tests {
                 .expect("before reconcile"),
             None
         );
-
         let mut anc_resp = db
             .query(format!("RETURN fn::ancestor({});", pane.to_pe_key()))
             .await
@@ -2380,11 +2056,7 @@ mod tests {
             .check()
             .expect("fn::ancestor check");
         let anc_pes: Vec<RefnoEnum> = anc_resp.take(0).expect("take anc");
-        let keys = anc_pes
-            .iter()
-            .map(RefnoEnum::to_pe_key)
-            .collect::<Vec<_>>()
-            .join(",");
+        let keys = anc_pes.iter().map(RefnoEnum::to_pe_key).collect::<Vec<_>>().join(",");
         let mut fb_resp = db
             .query(format!(
                 "select value refno from [{keys}] where refno.TYPE in ['STRU', 'WALL'] or refno.TYPEX in ['STRU', 'WALL']"
@@ -2398,11 +2070,9 @@ mod tests {
         crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
             .await
             .expect("reconcile");
-
         let indexed = filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
             .await
-            .expect("indexed query")
-            .expect("indexed should be Some");
+            .expect("indexed query").expect("indexed should be Some");
         assert_eq!(indexed, fallback);
         assert_eq!(indexed, vec![RefnoEnum::from(frmw), RefnoEnum::from(stru)]);
     }

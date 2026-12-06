@@ -1,42 +1,15 @@
 //! Q5 度量：把一个 MDB 声明的全部 DESI 用 e3d-io 装进内存，要多久、占多少。
-//!
 //! 起因是「启动 MDB 初始化改成 e3d-io → 内存、库降为备份」这条路上的第一个未知数。
 //! 今天的 `init_mdb`（`db_model.rs:392`）只从 SYS 文件解出成员名单，**一个元素都不载入**；
 //! 元素数据的唯一落点是 SurrealDB 的 `pe` / `ATT_*`。要把它搬进内存，先得知道各档粒度
 //! 的价钱——而这几档正对应「内存里到底装什么」的几种选法：
-//!
-//! | 档 | 装的东西 | 今天谁已经这么干 |
-//! |---|---|---|
 //! | `index` | `indexed_refnos()`：refno 清单 + ref0→dbnum 归属 | `direct_tree.rs` 建 `InMemoryCataLocator`（懒的，第一次树请求才建） |
 //! | `header` | 每元素 noun + owner（`ScanTier::Header`） | `MdbMemoryStore` 今天就是这一档 |
-//! | `named` | 加上存储的 `NAME`（`ScanTier::Named`） | 没人。树面板显示的那一格、生成根回执上的 `name` 都是它 |
-//! | `extract` | 每元素整张属性表（`NamedAttrMap`） | 没人，**也不打算做**——量它是为了把「全属性常驻」这条路钉死在数字上 |
-//!
-//! 外加一档 `owner-parity`，它不量东西、只对账：逐元素比**记录头自报的属主**与**属性表里
 //! 那个 `OWNER`**。`MdbMemoryStore` 的祖先链走的是前者、`DirectStore` 的属性走的是后者，
-//! 两者要是能不一样，选根就会悄悄落在另一个祖先上——而那不报错。
-//!
-//! # 三条量法纪律
-//!
-//! 1. **一次只跑一档，分进程跑**（`--tier`）。叠着跑量不准：第二档的 RSS 增量里混着第一档
-//!    已经不用、但分配器还没还给系统的那部分，而那笔账没有任何办法拆开。
-//! 2. **结果留在内存里直到量完 RSS**。中途释放量到的是峰值退潮之后的水位，不是常驻成本
-//!    ——而「常驻多少」正是 Q1 要的那个数。
-//! 3. **不开 `DbSet::with_element_cache()`**。全库一次读，每个元素恰好读一遍，池级缓存买不到
-//!    任何命中、只多一份拷贝。ADR-059 R1 自己写着「长驻进程按库全量读别开这个开关」。
-//!
-//! 报的是**串行**墙钟。并行下界另报一行「最慢的单库」——库之间互不依赖，真做起来按库并行是
-//! 自然的，但那时的瓶颈就是那一个库，不是总和。
-//!
-//! ```text
 //! cargo run --release --bin mdb_memory_probe -- --tier index
 //! cargo run --release --bin mdb_memory_probe -- --tier header
 //! cargo run --release --bin mdb_memory_probe -- --tier named
 //! cargo run --release --bin mdb_memory_probe -- --tier extract --json out/q5-extract.json
-//! ```
-//!
-//! `extract` 与 `owner-parity` 要 `AIOS_E3D_TEMPLATE_DIR`（模板与 attlib），与服务读的是同一份。
-//! 只读，不连 Surreal，不写库。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -60,7 +33,6 @@ struct Args {
     #[arg(long, default_value = "/ALL")]
     mdb: String,
     /// `index` / `header` / `extract` / `owner-parity`。量的那三档一档一个进程，
-    /// 别在一个进程里叠着跑。
     #[arg(long, default_value = "index")]
     tier: Tier,
     /// 只量这几个 dbnum（逗号分隔）；不给就是 MDB 声明的全部 DESI。
@@ -95,9 +67,7 @@ impl Tier {
     }
 
     /// 要不要开模板与 attlib（解属性才要）。
-    fn needs_schema(self) -> bool {
-        matches!(self, Self::Extract | Self::OwnerParity)
-    }
+    fn needs_schema(self) -> bool { matches!(self, Self::Extract | Self::OwnerParity) }
 }
 
 /// 一个库量出来的一行。
@@ -109,7 +79,6 @@ struct DbRow {
     sesno: u32,
     elements: usize,
     /// 这一档没能装进内存的元素数。`index` / `header` 恒 0；`extract` 上是
-    /// `to_named_attmap` 解不出来的那些——它们在真做起来时就是「这个元素没有属性」。
     failed: usize,
     millis: u128,
     /// 量完这个库之后的进程 RSS。
@@ -125,9 +94,7 @@ fn rss_bytes(system: &mut sysinfo::System) -> u64 {
         .unwrap_or(0)
 }
 
-fn mib(bytes: u64) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
-}
+fn mib(bytes: u64) -> f64 { bytes as f64 / (1024.0 * 1024.0) }
 
 /// 三档各自留在内存里的东西。**留着**才量得出常驻成本，所以它一路带到最后一次 RSS 之后。
 #[derive(Default)]
@@ -164,7 +131,6 @@ fn main() -> anyhow::Result<()> {
         targets.truncate(limit);
     }
     // 声明了却不在盘上的那些不是 0 行，是量不到——混进「全 MDB 要多少内存」里会把
-    // 结论压低，而低多少没人说得出。
     let unresolved: Vec<u32> = membership
         .of_type(DESI_STYP)
         .filter(|db| db.path.is_none())
@@ -226,11 +192,7 @@ fn main() -> anyhow::Result<()> {
         };
         let millis = started.elapsed().as_millis();
         let rss = rss_bytes(&mut system);
-        let row = DbRow {
-            millis,
-            rss_mib: mib(rss),
-            ..row
-        };
+        let row = DbRow { millis, rss_mib: mib(rss),..row };
         println!(
             "{:<10} {:<24} {:>9.1} {:>7} {:>10} {:>8} {:>10} {:>10.1}",
             row.dbnum,
@@ -247,7 +209,6 @@ fn main() -> anyhow::Result<()> {
 
     let wall = total_started.elapsed();
     // RSS 必须在 `retained` 还活着的时候读。下面那句 black_box 就是拦住优化器
-    // 把它提前丢掉的——丢掉之后量的是退潮水位，不是常驻。
     let peak = rss_bytes(&mut system);
     std::hint::black_box(&retained);
 
@@ -293,10 +254,7 @@ fn main() -> anyhow::Result<()> {
                  —— MdbMemoryStore 的祖先链走头、DirectStore 的属性走属性表，两条读法同一个答案"
             );
         } else {
-            println!(
-                "  ！记录头属主与属性表 `OWNER` 有 {} 处不一致：",
-                mismatches.len()
-            );
+            println!("  ！记录头属主与属性表 `OWNER` 有 {} 处不一致：", mismatches.len());
             for line in mismatches.iter().take(20) {
                 println!("    {line}");
             }
@@ -309,10 +267,7 @@ fn main() -> anyhow::Result<()> {
         println!("  ! dbnum={dbnum} 量不了：{error}");
     }
     if !unresolved.is_empty() {
-        println!(
-            "  ! 盘上缺 {} 个声明的 DESI，上面的数**不含**它们",
-            unresolved.len()
-        );
+        println!("  ! 盘上缺 {} 个声明的 DESI，上面的数**不含**它们", unresolved.len());
     }
 
     if let Some(path) = args.json {
@@ -357,8 +312,7 @@ fn load_one(
     let file = path
         .file_name()
         .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+        .to_string_lossy().into_owned();
     let header = DbFileHeader::read(path)?;
     let sesno = header.latest_sesno();
     let mut failed = 0usize;
@@ -398,10 +352,7 @@ fn load_one(
             for scanned in engine.scan_elements(ScanTier::Named)? {
                 match scanned {
                     Ok(scanned) => {
-                        table.insert(
-                            scanned.refno,
-                            (scanned.noun_hash, scanned.owner, scanned.name),
-                        );
+                        table.insert(scanned.refno, (scanned.noun_hash, scanned.owner, scanned.name));
                     }
                     Err(_) => failed += 1,
                 }
@@ -480,14 +431,5 @@ fn load_one(
         }
     };
 
-    Ok(DbRow {
-        dbnum,
-        file,
-        file_mib,
-        sesno,
-        elements,
-        failed,
-        millis: 0,
-        rss_mib: 0.0,
-    })
+    Ok(DbRow { dbnum, file, file_mib, sesno, elements, failed, millis: 0, rss_mib: 0.0, })
 }

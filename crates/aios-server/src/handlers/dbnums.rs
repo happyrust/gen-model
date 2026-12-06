@@ -1,14 +1,11 @@
-#![allow(unused_imports)]
 use std::str::FromStr;
 use std::time::Duration;
 
 use aios_core::pdms_types::{RefU64, RefnoEnum};
 use anyhow::Context;
 use axum::Json;
-use axum::body::Body;
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,20 +13,16 @@ use aios_database::data_interface::initialization_phase::InitializationNotReady;
 use aios_database::data_interface::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
 };
-use aios_database::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
-use crate::{ApiError, AppState, ServiceIdentity};
+use crate::{ApiError, AppState};
 use super::*;
 
-
 /// POST /api/v1/dbnums/{dbnum}/data/reinitialize — 人工「重新解析」（2026-09-10 重新计算契约 C2 / C3）。
-///
 /// 它就是 `enqueue_manual_update(selected=[dbnum], reinitialize=true)` 的单库糖：排一条
 /// `intent=reinitialize` 且 `reinit_requested` 的批次，worker 冻结点复核无身份歧义后
 /// `wipe_dbnum_for_reinit` 整库清空 → 首次导入 → 整库模型 → 房间（回退重建同一条路，
 /// ADR-021 §3）。**不要求调用方暂停队列**——清库在 worker 里做，本来就受暂停 /
 /// `startup_autorun` 约束；不受 `auto_initialize_new_dbnums` 门控（手动路径，d-103）。
 /// 监听限定外 400（SYS meta 不受监听限定，与发现同口径，ADR-108）；身份歧义进回执 `blocked` 桶带原因
-/// 原文（HTTP 仍 202——批量客户端要的是逐库回执）；读透形态下没有数据面可清，409。
 pub async fn dbnum_data_reinitialize(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
@@ -91,11 +84,6 @@ pub(crate) async fn registered_db_type(dbnum: u32) -> Option<String> {
 }
 
 /// 在 `anyhow` 链上找某个领域错误：先看顶层（`Error::new(E)` 与 `.context(..)` 包着的
-/// `downcast_ref` 都认得），再沿 `source()` 逐级往下看。
-///
-/// 后一半是为 `generation_flight::Flights` 留的：并发的 `/model/ensure` 共用一个生产者，
-/// 失败被包成 `OutcomeError`、原错只挂在它的 `source()` 上，顶层 `downcast_ref` 一个字都
-/// 看不见——2026-09-20 夹具实测：启动批次正在生成某根时再来一次 `/model/ensure`，
 /// 「生成根 … 正在后台生成」回的是 500 `internal`，不是约定的 409。
 pub(crate) fn domain_cause<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> Option<&T> {
     error
@@ -108,8 +96,6 @@ pub(crate) fn domain_cause<T: std::error::Error + Send + Sync + 'static>(error: 
 pub(crate) fn ensure_error(error: anyhow::Error) -> ApiError {
     let message = format!("{error:#}");
     // 房间参照模型还在建 / 建死：语义与查询侧的 `UPDATING` 同码——409 可重试冲突，
-    // 不是服务端故障（此前落进 500 internal，客户端只能当失败报）。扫整条 cause 链：
-    // 上游 `.context(...)` 包一层时 `message` 的前缀不再以标记开头。
     if error.chain().any(|cause| {
         cause
             .to_string()
@@ -270,7 +256,6 @@ pub(crate) fn datacenter_deletes_filter(
 }
 
 /// GET /api/v1/datacenter/deletes — 交付删除记录只读分页（spec §4.14；plant-ui #1 的对外口）。
-///
 /// 读 `datacenter_delete`（交付单元自身被删 / 改位号时增量随窗落下的「这个 refno 曾以哪个位号
 /// 发布过、如今该位号要从中台删掉」），每行附 `published`（`datacenter_version:{refno}` 有没有行）。
 /// **只读**：gen-model 对这张表只写不删（plan 2026-09-22 D7），删行归 rs-server 在中台 `remove-apply`
@@ -317,7 +302,6 @@ pub(crate) fn datacenter_delete_tree_filter(
 
 /// GET /api/v1/datacenter/deletes/tree — 交付删除记录按 SITE → ZONE 计数（spec §4.14.1；模型中心
 /// 「待删除节点」页签，gen-model #94）。
-///
 /// 只读。单元一级不在这里：展开 ZONE 走 `datacenter/deletes?zone_refno=`，展开「未归属区域」走
 /// `datacenter/deletes?unassigned=true`，同带本次的 `dbnum` / `reason`，各级计数与展开出来的行同一个口径。
 pub async fn datacenter_delete_tree(
@@ -349,7 +333,6 @@ pub struct NameDiffReq {
     #[serde(default)]
     pub b: Option<u32>,
     /// 批次窗口的起点会话号：与 `b` 同给 = 窗口入口（一批增量入库的会话区间 `from..=b`），基准取会话链上
-    /// `from` 之前最近的那个会话。不与 `a` 同给。
     #[serde(default)]
     pub from: Option<u32>,
     /// 逗号分隔：`added` / `deleted` / `modified` / `unchanged`。
@@ -464,11 +447,6 @@ pub(crate) fn name_diff_request(
 
 /// GET /api/v1/name-diff — 名称口径（ADR-098）：同一个库里按 `NAME` 配对构件、不看参考号，给每个有名构件
 /// 一行（新增 / 删除 / 修改 / 未修改，另标换号）、每个有真实名字的单元一条汇总。
-///
-/// 给了 `a`、`b` 是显式两会话入口；给 `from`、`b` 是批次窗口入口（基准取会话链上 `from` 之前最近的会话，部署面板用）；
-/// 都不给是缺省入口（#137）：目标取这个库的应用水位（还没入库回 409
-/// `DB_NOT_INGESTED`），基准逐个单元读提资版本记录与交付删除记录。
-/// 只读、不落库：两侧各钉一个会话读库文件，名称表进进程内缓存。别的库里的同名元素只提示（读 `pe`），
 /// 查不了记一条告警。重 I/O，放 `spawn_blocking`。
 pub async fn name_diff(
     State(state): State<AppState>,
@@ -557,18 +535,9 @@ pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::fast_
 }
 
 /// GET /api/v1/dbnums — 映射 `dbnum_statuses`（spec §4.7）。
-///
 /// 登记表 ∪ 项目扫描，每行带 `anomaly` / `blocked` / `excluded`：阻断与排除的库
 /// 压根不入队，队列面板没有它们的行，这里是「这个库的水位为什么一直不动」的
-/// 唯一出处（rollout 服务端第 8 项）。原字段是新形状的子集，旧消费者不受影响。
-///
-/// 三种请求形状：**不带身份三件套** = 启动引导那一份（骨架 + 两枚水位与模型判决，
-/// 不扫项目目录、不碰源文件——队列面板按 1–5 秒一拍，拿的就是它）；读透形态另一条；
 /// 其余走 `dbnum_statuses` 全量。引导那一份的字段取舍见 [`annotate_skeleton_status`]。
-///
-/// 两种形态都有的库，`file_latest_sesno` / `file_size` / `excluded` 及原因是同一个答案（2026-11-11）：
-/// 文件那两格都读库文件头上此刻的数（全量那一支不再报登记表里上次扫描的旧观察值），排除与原因
-/// 都出自 `AiosDBManager::exclusion`。
 pub async fn dbnums(
     State(state): State<AppState>,
     Query(query): Query<ProjectReq>,
@@ -597,9 +566,7 @@ pub async fn dbnums(
         .map_err(ApiError::from_domain)?;
         // 这一份不带身份参数：**不扫项目目录、不碰源文件**，所以付不起整项目扫描的代价。
         // 但队列面板拿的正是它（1–5 秒一拍），而库行三枚按钮据 `initialized` 判灰——少了
-        // 那一格，「重算模型（整库）」「清理模型（整库）」永远停在「尚未初始化」。
         // 两枚水位与模型判决本来就不在目录里（`dbnum_watermark` 一张小表 + 进程内根账本，
-        // 一整批读回），所以补在这里，而不是让每一拍去付一次全项目扫描。
         let mut warnings = skeleton.problems().to_vec();
         // 读透形态没有这张水位表可读（带身份的请求在读透下也只回冷骨架，见下一个分支）：不白读
         // `SUL_DB`，也不让每一拍多一条「读不到」的 warning；库行按钮按旧样判灰。
@@ -621,7 +588,6 @@ pub async fn dbnums(
             {
                 Ok(observations) => annotate_skeleton_status(&mut dbnums, &observations),
                 // 取不到不是「未初始化」：水位表读失败与「这个库没水位」在界面上是两句相反的
-                // 话。这一格缺席时按钮仍按旧样判灰，另记一格让面板把这次降级说出来。
                 Err(error) => warnings.push(format!(
                     "读不到两枚水位与模型判决（库一致性读取失败），本次不报库状态\
                      ——这是取数失败，不是「未初始化」: {error:#}"
@@ -629,8 +595,6 @@ pub async fn dbnums(
             }
         }
         // 「是否被排除」及原因（2026-11-11）：与带身份的形态同一个谓词、同一套代号
-        // （`AiosDBManager::exclusion`）。配置的 MDB 的范围读的是进程里登记的成员声明，不扫目录、不读库，
-        // 这一份付得起。读透形态不做增量摄入，没有「排除」可言——与带身份的形态一样恒为 false。
         if aios_database::options::data_face().is_read_through() {
             annotate_exclusion(&mut dbnums, |_, _| None);
         } else {
@@ -689,7 +653,7 @@ pub async fn dbnums(
             "snapshot_epoch": skeleton.epoch(),
         })));
     }
-    let mut report = state
+    let report = state
         .mgr
         .dbnum_statuses(&identity.project, Some(&identity.mdb))
         .await
@@ -767,7 +731,6 @@ pub async fn dbnums(
                 .has_running_data_batch_for(dbnum)
         });
         // 摄入形态下骨架不一定预热过；有就给 `ref0s`，没有就不写这一格（不写空数组
-        // ——空数组读起来是「这个库一个 ref0 都没有」，那是另一句话）。
         if let Some(skeleton) =
             aios_database::data_interface::mdb_memory_store::get(&identity.project, &identity.mdb)
         {
@@ -901,9 +864,6 @@ pub(crate) fn skeleton_dbnums_with_sizes(
 
 /// 给 `/dbnums` 的每一行写 `model_source` / `model_source_reason`（plan 2026-09-06 §8 R1）：
 /// 这个库的模型现在该从哪儿读。判据只有 `model_read_route::route` 一处，这里只是把行上已有的
-/// 两枚水位与「该库的数据批次任务在不在跑」喂给它；取数走闭包，让整形逻辑不依赖真队列也能测。
-///
-/// 模型水位缺席时不能伪造成与数据水位相等；判据 fail closed 到内存并点名 unknown。
 pub(crate) fn annotate_model_source(
     rows: &mut [Value],
     data_face: aios_database::options::DataFace,
@@ -944,11 +904,9 @@ pub(crate) fn annotate_model_source(
 }
 
 /// 给 `/dbnums` 的每一行写 `ref0s`（该库拥有的全部 Ref0，升序）。
-///
 /// 浏览器端只有 refno，而 refno 的前半段是 Ref0 不是库号；它的缓存与可见性却按库号
 /// 分桶，此前靠旧后端一份 `db_meta_info.json` 才拼得出 `ref0 → dbnum`。这张表服务端
 /// 骨架本来就有（`MdbMemoryStore::affiliations`），随 `/dbnums` 一起给，前端就不必再
-/// 找第二个来源。取数走闭包，是为了让这段整形逻辑不依赖一份真骨架也能测。
 pub(crate) fn annotate_ref0s(rows: &mut [Value], ref0s_of: impl Fn(u32) -> Vec<u32>) {
     for row in rows.iter_mut() {
         let Some(object) = row.as_object_mut() else {
@@ -966,20 +924,13 @@ pub(crate) fn annotate_ref0s(rows: &mut [Value], ref0s_of: impl Fn(u32) -> Vec<u
 }
 
 /// 给引导形状补上队列面板判灰用的那几格：`initialized` / `applied_sesno` 与模型判决那一组。
-///
 /// 不带身份参数的 `/dbnums` 是启动序列要的那一份：只把「有哪几个库」说出来
 /// （`skeleton_dbnums_are_sufficient_for_startup_identity`）。队列面板拿的也是这一份
 /// ——它按 1–5 秒一拍，付不起整项目扫描的代价——而库行那两枚破坏性按钮据 `initialized`
 /// 判灰（`task_queue::model_rebuild` / `model_cleanup` 的 `NeedsInit` 档）：缺了这一格，
 /// 「重算模型（整库）」「清理模型（整库）」永远按不下去。水位与判决本来就不在项目目录里
 /// （`dbnum_watermark` 一张小表 + 进程内根账本），所以在这里补齐，代价与骨架同量级。
-///
 /// **不补的**：`blocked` / `anomaly` 要扫源文件、拿登记身份对现场文件才答得出来，留着缺席
-/// （客户端按 `false` 读）——那两档只是「画不画」，不是「按不按得下去」。`excluded` 不在这里补：
-/// 它由 [`annotate_exclusion`] 按真正的范围谓词写（2026-11-11），不是从水位猜出来的。
-///
-/// 取数走参数而不是在这里读库，让整形逻辑不依赖一份真水位表也能测（与 `annotate_model_source`
-/// 同一纪律）。
 pub(crate) fn annotate_skeleton_status(
     rows: &mut [Value],
     observations: &std::collections::BTreeMap<
@@ -1041,13 +992,6 @@ pub(crate) fn awaiting_manual_initialization_of(
 }
 
 /// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
-///
-/// 此前引导形状不带 `excluded`、客户端按 `false` 读，而带身份的形态对同一个库报 `excluded: true`
-/// ——模型树与「模型生成」面板对监听名单之外的库说了两种话。现在两种形态同一个谓词、同一套原因代号
-/// （`AiosDBManager::exclusion`）：没被排除也照写 `false` 与两个 `null`，「没被排除」与「这次没答」分得开。
-///
-/// 判定走闭包（库类型、库号 → 原因），让整形逻辑不依赖一份真的范围与监听名单也能测
-/// （与 `annotate_model_source` 同一纪律）。
 pub(crate) fn annotate_exclusion(
     rows: &mut [Value],
     exclusion_of: impl Fn(&str, u32) -> Option<aios_database::data_interface::manual_update::Exclusion>,
@@ -1107,7 +1051,6 @@ pub struct PruneAboveWatermarkReq {
 }
 
 /// 整库模型清理的闸门（E4）：同库队列行、在飞整库重建、在飞整库即时生成，任一即 409。
-/// 不要求队列暂停——不碰数据面。
 pub(crate) fn ensure_model_face_idle(dbnum: u32) -> Result<(), ApiError> {
     if let Some(row) = aios_database::data_interface::batch_scheduler::BatchScheduler::global()
         .snapshot()
@@ -1157,13 +1100,10 @@ pub(crate) fn ensure_dbnum_mutation_idle(dbnum: u32) -> Result<(), ApiError> {
 }
 
 /// DELETE /api/v1/dbnums/{dbnum}/model — 只清这个库的模型面（清理模型计划 G3）。
-///
 /// `confirm` 必须等于路径 dbnum。不要求暂停队列：不碰数据面。同库有排队 / 运行中的批次、
 /// 在飞整库重建或整库即时生成、或生成锁拿不到，都是 409、一行不删。
-///
 /// `purge_meshes=true` 时另把**这个库引用过的**几何（`inst_geo` 行 + `.mesh`）一起清（库行
 /// 「清理模型（整库）」的深度清理那一档）：收键 / 删行 / 删几何的先后都在 `wipe_dbnum_model_face` 里
-/// （锁内收、行删完再清；收不动整趟中止），handler 只传开关。
 pub async fn dbnum_model_delete(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
@@ -1202,7 +1142,6 @@ pub async fn dbnum_model_delete(
         "scope": "model_face",
         "status": "deleted",
         // 库上那一侧做了什么：`model_face`（权威面，按 pe 圈到的 Ref0 清）/ `residue`（基线没落的库，连 pe 圈不到的
-        // 残留一并清）/ `untouched`（只作废了进程内投影，库上一行没动——`ref0s` 为空不是「清了、没东西」）。
         "database": result.database.as_str(),
         "ref0s": result.ref0s,
         "range_statements": result.range_statements,
@@ -1218,14 +1157,9 @@ pub async fn dbnum_model_delete(
 }
 
 /// DELETE /api/v1/dbnums/{dbnum}/data — Ref0 record-id range fast delete.
-///
 /// Operational contract:
-/// 1. pause the queue;
 /// 2. wait until this DBNUM has no queued/running batch;
 /// 3. call with `?confirm={dbnum}`.
-///
-/// The queue remains paused after success. Reparse/resume is an explicit
-/// follow-up, matching the troubleshooting workflow this endpoint serves.
 pub async fn dbnum_fast_delete(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
@@ -1276,12 +1210,9 @@ pub async fn dbnum_prune_above_preview(
 // `POST /dbnums/{dbnum}/realign`（单库回退对齐，2026-08-12 引入）随 ADR-021
 // 移除：回退由扫描路径自动入队重建批次、worker 冻结点复核后整库清空重建，
 // 端点没有剩余职责。手工兜底保留同家族的 `DELETE /dbnums/{dbnum}/data`（整库
-// 快删）；按水位残留端点仅保留 GET 预览，不再允许局部删除。
 
 /// GET /api/v1/queue — 队列快照：`{ paused, rows }`（rollout 服务端第 6 项）。
-///
 /// 行按队列序（运行中在前），字段与任务行经 task_id 对得上；`paused` 是界面上
-/// 「队列已暂停 · 不再出队」横幅的数据源。
 pub async fn queue_snapshot(State(_state): State<AppState>) -> Json<serde_json::Value> {
     let scheduler = aios_database::data_interface::batch_scheduler::BatchScheduler::global();
     let initialization =
@@ -1294,7 +1225,6 @@ pub async fn queue_snapshot(State(_state): State<AppState>) -> Json<serde_json::
         "blocked_by_phase": initialization.current_phase,
         // 行上的 `blocked_by_phase` 只说得出「在等哪一相」。挡住它的是哪个库、
         // 去哪儿取那个库的失败原因，都在这里——否则读队列的人得自己再取一趟
-        // /health 才拼得出因果（ISSUE-025 §三）。
         "blockers": initialization.blocked_by,
         "shadowed": initialization.shadowed,
         "node_generate_ingest": aios_database::data_interface::node_generate_ingest::queue_block(),
@@ -1302,10 +1232,7 @@ pub async fn queue_snapshot(State(_state): State<AppState>) -> Json<serde_json::
 }
 
 /// POST /api/v1/queue/pause — 暂停出队（ADR-011 §9）。
-///
 /// 只挡出队与空闲轮，**正在跑的那条会跑完为止**——服务端没有中止接口，界面
-/// 文案只能说「不再出队」。标志持久化、活过重启：人按暂停多半正是为了
-/// 「别再动数据了，我要查问题 / 改配置 / 重启」。
 pub async fn queue_pause(
     State(_state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -1399,7 +1326,6 @@ pub async fn search(
     // `noun` 只给这一页解：名称索引里没有它，得回元素记录读一次 TYPE。一页最多 500 条，
     // 全集不解——搜「PIPE」在大库上命中几万条，逐条读记录就把搜索拖成秒级。读不出来
     // 给空串而不是 null：plant-ui 那边 `noun: String` 带 `serde(default)`，缺省可以、
-    // null 会让整页反序列化失败。
     let nodes = all
         .into_iter()
         .skip(cursor)
@@ -1479,7 +1405,6 @@ pub(crate) fn requested_generation_roots(
 }
 
 /// 一页平铺记录：整批 `total`、这一页 `items`、下一页游标、整批逐根条数（每页都带，
-/// 让「这根就是 0 条」显式可见）。
 pub(crate) struct RecordsPage<T> {
     pub items: Vec<T>,
     pub total: usize,
@@ -1488,7 +1413,6 @@ pub(crate) struct RecordsPage<T> {
 }
 
 /// 逐根记录按请求里根的顺序平铺；`cursor` 是平铺列表的下标（跨根连续），`limit` 是总条数。
-/// 单根请求就是 `per_root.len() == 1` 的特例，切页语义与原来逐字相同。
 pub(crate) fn page_records_across_roots<T>(
     per_root: Vec<(String, Vec<T>)>,
     cursor: usize,
@@ -1515,11 +1439,6 @@ pub(crate) fn page_records_across_roots<T>(
 }
 
 /// `/model/records` 响应上的 `Server-Timing` 头（A6，2026-11-10；spec §4.5.2）：`read` = 取记录那一段（读库或读投影，
-/// 含把行解成记录），`total` = 从进 handler 到交出响应体之前。浏览器开发者工具的 Timing 面板直接显示，`curl -i` 也看得到
-/// ——量这条接口时不必再猜一发请求里后端占了多少、其中多少花在取数上。只加头，响应体一个字不变。
-///
-/// `conn`（2026-11-11）= 这次读库走的是哪条连接：`desc` 是 `pool-<连接数>`（只读连接池，`model_read_pool`）/
-/// `shared`（进程那一条共享连接）/ `mixed` / `none`（没读库，记录全在进程内投影里），`dur` 是等空闲读连接的时间
 /// （含在 `read` 里）。分组请求逐库取数、不报这一格（`reads` 传 `None`）。
 pub(crate) type RecordsTiming = [(axum::http::HeaderName, String); 1];
 
@@ -1586,7 +1505,6 @@ pub async fn model_records(
     }
     // 取数源按**根所属的库**选（plan 2026-09-06 §8 R3/R4），不按进程介质：库在 rocksdb 里
     // 准备好了就读库，没准备好就读进程内投影。一批根必须同库，所以一个响应仍只有一个源；
-    // 解不出所属库（不在 MDB）或跨库按 400 报。
     let mut dbnum: Option<u32> = None;
     for root in &roots {
         let root_dbnum = aios_database::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
@@ -1622,7 +1540,6 @@ pub async fn model_records(
         &roots,
         &parsed_roots,
         // 单根显示按页读：每一页只向后多读一页，不再为了切出第 N 页把整根重读一遍。
-        // 批量请求仍取全量再切，逐根 total 才是整批的。
         if batch { None } else { Some((cursor, limit)) },
     )
     .await?;
@@ -1707,11 +1624,6 @@ pub(crate) async fn collect_model_records(
     let scope = aios_database::fast_model::model_memory_store::ProjectionScope::Current;
     // 请求里的根按**祖先**理解（ADR-086 D1），与库路由 `durable_scope_reads` 的 `anc CONTAINS` 同口径。库路由天然如此；
     // 内存投影路由分三种：节点自己有回执 → 精确根；节点在根之上（ZONE / SITE）→ 展成名下盖过章的生成根逐根取；
-    // 节点在根之下（BRAN 里的一个 VALV）→ 取它头上那根的记录、按祖先链只留它名下的。`owner` 三种情形下都是生成根。
-    // 展开为空就是空结果——「没生成过」是 200 空，不再是 409（ADR-086 D2）；客户端要生成走 `/model/generate`。
-    // GitHub #74（2026-10-27）：「模型落后」那档投影里没有任何回执的根——冷重启、初始化直写不留投影——按库路由的
-    // 形状回读 durable（`model_records_of_root` 没有 overlay 就是冷读），而不是回空；判据在 `model_read_route`，这里只消费。
-    // GitHub #407（2026-11-27）：节点名下只有一部分根有回执时，有回执的根读投影、其余的回读库上的行（[`RecordRead`]）。
     let (expanded_roots, durable_fallback_roots) = expand_requested_roots(
         route,
         roots,
@@ -1768,7 +1680,6 @@ pub(crate) async fn collect_model_records(
                 continue;
             }
             // 每条记录 = `GeomInstQuery` 原形 + 隐式管身才有的 `tube{ordinal, from, to}`（spec §4.5，方案 B T2）：
-            // 与树路由 `tubes=1` 的直段同一身份四元组，前端据此把直段行对上场景对象。
             match piece {
                 RecordRead::UnderNode { root, node } => records.extend(
                     aios_database::fast_model::model_record_reader::overlay_records_under_node(
@@ -1865,7 +1776,6 @@ pub(crate) enum RecordRead {
         node: e3d_io::refno::RefNo,
     },
     /// 库上 `node` 名下、不在 `shadowed` 这些根名下的行（GitHub #407）。`shadowed` 是节点名下有回执的根，它们的记录
-    /// 由紧跟在后面的几个 [`RecordRead::Root`] 读投影带出来：两边按同一份清单分，每条记录恰好一遍。
     DurableOutside {
         node: e3d_io::refno::RefNo,
         shadowed: Vec<e3d_io::refno::RefNo>,
@@ -1883,16 +1793,6 @@ impl RecordRead {
 }
 
 /// 每个请求节点展成要做的几次读（[`RecordRead`]），连同回读过 durable 的那些请求节点的名字。
-/// 投影查询以闭包传入（生产传 `ModelMemoryStore`），判据只看 `route`。
-///
-/// 内存路由上按这个顺序看（GitHub #407 调过）：
-///
-/// 1. 节点自己有回执：读这一根。
-/// 2. 节点在一个有回执的根**里面**：读那一根里它名下的记录。这一条排在「名下的根」前面——那一根的快照已经是它
-///    名下的全部，再往下找只会拿到一部分，或者把整根拿回来。
-/// 3. 其余（节点在根之上，或者投影里与它无关）：名下最外层的有回执的根逐根读投影；路由允许回读时，这些根以外的
-///    部分再读库上的行（一根有回执的都没有，就是整个回读），并点名这个节点。此前只要名下有一根有回执就不再看库，
-///    没有回执的根整个不见。
 pub(crate) fn expand_requested_roots(
     route: &aios_database::data_interface::model_read_route::ModelReadRoute,
     roots: &[String],
@@ -2000,11 +1900,7 @@ pub(crate) async fn load_model_record_window(
 }
 
 /// `/model/records` 的单根是分组（GPWL / GPSET）时的取数（服务端展开）：分组不拥有模型，记录取它管到的
-/// 设计元素（`DirectTreeService::group_scope`）。成员可以经 GPREF 跨库，所以按成员所属的库分批、每批照单根
-/// 请求的路由取（[`collect_model_records`]），再按成员先后合并：同一条记录经两个成员各取到一次（BRAN 和
-/// 它名下的 VALV 都是成员）只留第一次，然后分页。响应在单根形状上多 `expanded_from_group` /
 /// `scope_refnos` / `unresolved_count` / `routes`（逐库的路由与来源）；跨库时顶层 `dbnum` /
-/// `model_source` / `model_source_reason` 记 null，各库来源不一致时 `source` 记 `mixed`，空组记 `none`。
 pub(crate) async fn model_records_of_group(
     state: &AppState,
     requested: &str,
@@ -2120,7 +2016,6 @@ pub(crate) fn group_records_route(
 }
 
 /// 分组 records 的回执（契约见分组计划 §2.4）：逐库取到的记录按成员先后合并、去重、分页。取数在
-/// [`model_records_of_group`] 里做完，分组契约的响应快照直接喂它。
 pub(crate) fn group_records_body(
     requested: &str,
     scope: &aios_database::data_interface::group_membership::GroupScope,
@@ -2194,8 +2089,6 @@ pub(crate) fn group_records_body(
         "unresolved_count": scope.unresolved.len(),
     });
     // 坏槽明细，与 `/model/generate` 同源（同一个 [`unresolved_slots_json`]）：
-    // `validation-contract.md` VAL-GEN-005 要求两个端点对同一分组给出同一个
-    // `(via, target, reason)` 三元组集合。空表省略该键，与 generate 一致。
     if !scope.unresolved.is_empty() {
         body["unresolved"] = Value::Array(unresolved_slots_json(&scope.unresolved));
     }

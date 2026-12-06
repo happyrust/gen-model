@@ -1,15 +1,8 @@
 //! staging database 生命周期（ADR-017 §2 / 开发方案 T0.3）。
-//!
 //! 命名 `staging_{dbnum}_{window_id}`：window_id 进程内单调分配；窗口的逻辑
 //! 会话区间只记在元数据里，冻结吸收扩窗**不改名**——名字是暂存身份，区间是
-//! 暂存内容，两者解耦（Oracle 审核 A4 的采纳结论）。
-//!
 //! 生命周期：建库（初始化表定义与 fn::，与生产启动序列同一套）→ 窗口执行
-//! （跨重试保留，重试只重跑失败根）→ 提交 / 废弃后 DROP。进程内登记表记录
 //! 在册窗口。生产窗口各占一个独立 `mem://` 实例：`Surreal<Any>` 的克隆共享会话，
-//! 并发窗口若只按 database 隔离，任一 `use_db` 都会把另一个窗口的现场切走。独立
-//! 实例把 ADR-011 的并发「解析 + 暂存 + 生成」隔离落实到连接层；窗口终态 DROP 后
-//! 句柄随窗口释放，整个内存实例一并回收。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,9 +76,7 @@ async fn ensure_writeback_schema_compatible() -> anyhow::Result<()> {
 }
 
 /// 在独立的生产内存实例上开一个新窗口。
-///
 /// 不能克隆全局 `STAGE_DB`：克隆共享 namespace/database 会话，并发窗口会通过
-/// `use_db` 相互切库。每窗口一实例既保留嵌入式内存介质，也让并发写入物理隔离。
 pub async fn create_window(
     dbnum: u32,
     start_sesno: i32,
@@ -124,7 +115,6 @@ pub async fn create_window_with_commit_token(
 }
 
 /// 在显式实例上开窗口（测试与一致性套件用）。调用方若并发执行多个窗口，必须
-/// 为每个窗口传独立实例；同一实例的克隆共享会话选择。
 pub async fn create_window_on(
     instance: &Surreal<Any>,
     dbnum: u32,
@@ -185,12 +175,8 @@ pub async fn create_window_on(
 
 /// 暂存库建库初始化：与生产启动序列（`run_cli` 的 schema 段）同一套 DEFINE。
 /// 单一事实来源——mem↔fork 一致性套件排练的就是这个函数。
-///
-/// 注意继承的既有行为（见 `docs/2026-08-05_fork-surreal-compat-findings.md`）：
-/// `define_common_functions` 静默吞逐语句错误（全新库上 REMOVE 不存在的函数）。
 /// F1（`idx_inst_relate_zone_refno` 的 `TYPE BTREE` 语法非法 + 吞错）已修，且
 /// 该索引已随 P3 退役——生产与这里共用 `INST_RELATE_INDEX_SQL`（含摘除它的
-/// 迁移语句），错误显式上抛。
 pub async fn init_staging_schema(db: &Surreal<Any>) -> anyhow::Result<()> {
     // 本体已抽到与暂存无关的 `table_parity::init_schema_on`（spec 035 T171），P3 删本
     // 目录时那一份留下；这里只剩委托，调用点随 P3 逐个改指。
@@ -198,33 +184,6 @@ pub async fn init_staging_schema(db: &Surreal<Any>) -> anyhow::Result<()> {
 }
 
 impl ActiveStagedWindow {
-    /// 测试载体：把一批解析产物按**生产同一份渲染**（`render_persist_statements` +
-    /// 反向索引语句）写进本窗口并记 journal。ADR-056 P1 之后生产增量不再开窗口，它只
-    /// 服务 `parity.rs` / `room_fixture.rs` 那几条借 `mem://` 窗口当载体的用例，P3 随
-    /// 本目录一起删（前身 `IncrementPipeline::stage_parsed_window`）。
-    #[cfg(test)]
-    pub(crate) async fn stage_parsed_window(
-        &mut self,
-        range_eles: &std::collections::BTreeMap<
-            u32,
-            Vec<crate::data_interface::ele_ops::EleOperationData>,
-        >,
-        dbnum: u32,
-    ) -> anyhow::Result<usize> {
-        use super::ExecMode;
-        use crate::data_interface::increment_pipeline::IncrementPipeline;
-
-        self.activate().await?;
-        let statements = IncrementPipeline::render_persist_statements(range_eles, dbnum as i32)
-            .into_iter()
-            .chain(crate::data_interface::manual_update::build_reverse_index_statements(range_eles))
-            .collect::<Vec<_>>();
-        for sql in &statements {
-            self.execute(sql, ExecMode::Both).await?;
-        }
-        Ok(statements.len())
-    }
-
     pub fn meta(&self) -> &StagingWindowMeta {
         &self.meta
     }
@@ -290,7 +249,6 @@ impl ActiveStagedWindow {
             )
         });
         // 「commit outcome unknown」不再往 `increment_update_attempt` 行上记（那张表随
-        // ADR-072 D1 退了）：这条暂存路只剩维护纠正与测试在走，结果直接交给调用方。
         self.executor
             .lock()
             .await
@@ -315,28 +273,6 @@ impl ActiveStagedWindow {
 
     pub(crate) async fn staged_finalize(&self) -> Option<StagedFinalize> {
         self.finalize.lock().await.clone()
-    }
-
-    pub(crate) async fn settle_staged_plan_items(
-        &self,
-        succeeded: &std::collections::BTreeSet<(
-            crate::data_interface::model_update_plan::ModelWorkAction,
-            String,
-        )>,
-    ) {
-        if succeeded.is_empty() {
-            return;
-        }
-        if let Some(finalize) = self.finalize.lock().await.as_mut() {
-            finalize
-                .plan
-                .work_items
-                .retain(|item| !succeeded.contains(&(item.action, item.target_refno.clone())));
-        }
-    }
-
-    pub(crate) async fn deferred_regen_settlements(&self) -> Vec<(String, u64)> {
-        self.regen_settlements.lock().await.clone()
     }
 
     pub(crate) async fn take_deferred_mysql_changes(
@@ -364,7 +300,6 @@ impl ActiveStagedWindow {
             );
         }
         // 空间意图 / 房间重算项 / regen 收口不再进尾事务（ADR-072 D5）：这条暂存路只剩维护纠正
-        // 与测试在走，尾事务与直写路径同一份渲染。
         Ok(crate::data_interface::increment_tail::render_finalize_tail(
             finalize.dbnum,
             finalize.end_sesno,
@@ -375,7 +310,6 @@ impl ActiveStagedWindow {
     }
 
     /// Replay the journal, close the authoritative watermark transaction, then invalidate
-    /// persistent caches. Nothing after `commit_to` may make the committed data disappear.
     pub(crate) async fn commit_registered_to(
         &self,
         target: &Surreal<Any>,
@@ -391,14 +325,6 @@ impl ActiveStagedWindow {
             aios_core::clear_all_caches_batch(&finalize.cache_refnos).await;
         }
         Ok(finalize)
-    }
-
-    pub(crate) async fn take_deferred_spatial(&self) -> DeferredSpatialMutations {
-        std::mem::take(&mut *self.spatial.lock().await)
-    }
-
-    pub(crate) async fn deferred_spatial(&self) -> DeferredSpatialMutations {
-        self.spatial.lock().await.clone()
     }
 
     /// 在本窗口的读写上下文中运行一段调用树。`tokio::spawn` 出去的子任务不继承这两种上下文。
@@ -419,9 +345,6 @@ impl ActiveStagedWindow {
     }
 
     /// 把窗口元数据上的逻辑上界对齐到实际 finalize 登记的 `end_sesno`。
-    ///
-    /// 建窗时用的是冻结重扫的 `file_latest_sesno`；解析出的应用窗口可能因会话空隙
-    /// 更窄。写回前必须一致，否则 `commit_registered_to` 的范围校验会拒绝。
     pub fn align_end_sesno(&mut self, end_sesno: i32) {
         self.meta.end_sesno = end_sesno;
         if let Some(entry) = REGISTRY
@@ -579,7 +502,6 @@ mod tests {
         );
         first_write.expect("write first window");
         second_write.expect("write second window");
-
         let mut first_rows = first
             .staging_db()
             .query("SELECT VALUE owner FROM marker ORDER BY owner")
@@ -607,7 +529,6 @@ mod tests {
         second.drop_database().await.expect("drop second");
     }
 
-    /// 命名单调、初始化落地、登记表在册。
     #[tokio::test(flavor = "multi_thread")]
     async fn windows_get_monotonic_labels_and_initialized_schema() {
         let instance = own_instance().await;
@@ -690,7 +611,6 @@ mod tests {
             .commit_registered_to(&target)
             .await
             .expect("commit registered window");
-
         let mut response = target
             .query("RETURN pe:x.noun; RETURN dbnum_watermark:7905.applied_sesno;")
             .await
@@ -731,10 +651,7 @@ mod tests {
             .check()
             .unwrap();
         assert_eq!(response.take::<Option<i64>>(0).unwrap(), Some(1));
-        assert_eq!(
-            response.take::<Option<String>>(1).unwrap().as_deref(),
-            Some(window.meta().commit_token.as_str())
-        );
+        assert_eq!(response.take::<Option<String>>(1).unwrap().as_deref(), Some(window.meta().commit_token.as_str()));
         window.drop_database().await.expect("cleanup");
     }
 
@@ -800,10 +717,6 @@ mod tests {
         window.drop_database().await.expect("cleanup");
     }
 
-    /// 写回兼容门必须排在建实例**之前**（源码钉）。
-    ///
-    /// 放到开窗之后就失去了意义：坏版事件的代价正是「解析 + 生成全跑完，写回
-    /// 那一刻才逐条被拒」。这条钉子只认顺序，不认调用存在与否。
     #[test]
     fn the_writeback_schema_gate_runs_before_the_window_instance() {
         let source = include_str!("lifecycle.rs");
@@ -821,12 +734,7 @@ mod tests {
         assert!(gate < connect, "兼容门必须排在建实例之前，否则白跑一窗口");
     }
 
-    /// 终态 DROP 出册。
-    ///
-    /// 「清扫不在册的孤儿库」那套随 2026-08-19 phase-1 审计一起退役：生产窗口
     /// 各占一个独立 `mem://` 实例，实例随窗口句柄回收，跨窗口孤儿库不存在，
-    /// 那个函数生产侧没有任何调用方（只有它自己的测试）。留着它只会让人以为
-    /// 还有一层兜底回收。
     #[tokio::test(flavor = "multi_thread")]
     async fn drop_unregisters_the_window() {
         let instance = own_instance().await;

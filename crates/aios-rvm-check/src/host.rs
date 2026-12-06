@@ -49,33 +49,15 @@ pub trait RvmTreeView: Send + Sync {
 }
 
 impl<T: RvmTreeView + ?Sized> RvmTreeView for Arc<T> {
-    fn databases(&self) -> anyhow::Result<Vec<RvmTreeDb>> {
-        (**self).databases()
-    }
-    fn world_of(&self, dbnum: u32) -> anyhow::Result<Option<RefU64>> {
-        (**self).world_of(dbnum)
-    }
-    fn children(&self, parent: RefU64) -> anyhow::Result<Vec<EleTreeNode>> {
-        (**self).children(parent)
-    }
-    fn roots(&self) -> anyhow::Result<Vec<EleTreeNode>> {
-        (**self).roots()
-    }
-    fn ancestors(&self, start: RefU64) -> anyhow::Result<Vec<RefnoEnum>> {
-        (**self).ancestors(start)
-    }
-    fn noun_of(&self, refno: RefU64) -> anyhow::Result<String> {
-        (**self).noun_of(refno)
-    }
-    fn name_of(&self, refno: RefU64) -> Option<String> {
-        (**self).name_of(refno)
-    }
-    fn dbnum_of(&self, refno: RefU64) -> Option<u32> {
-        (**self).dbnum_of(refno)
-    }
-    fn source_metadata(&self, dbnum: u32) -> anyhow::Result<DbMetadata> {
-        (**self).source_metadata(dbnum)
-    }
+    fn databases(&self) -> anyhow::Result<Vec<RvmTreeDb>> { (**self).databases() }
+    fn world_of(&self, dbnum: u32) -> anyhow::Result<Option<RefU64>> { (**self).world_of(dbnum) }
+    fn children(&self, parent: RefU64) -> anyhow::Result<Vec<EleTreeNode>> { (**self).children(parent) }
+    fn roots(&self) -> anyhow::Result<Vec<EleTreeNode>> { (**self).roots() }
+    fn ancestors(&self, start: RefU64) -> anyhow::Result<Vec<RefnoEnum>> { (**self).ancestors(start) }
+    fn noun_of(&self, refno: RefU64) -> anyhow::Result<String> { (**self).noun_of(refno) }
+    fn name_of(&self, refno: RefU64) -> Option<String> { (**self).name_of(refno) }
+    fn dbnum_of(&self, refno: RefU64) -> Option<u32> { (**self).dbnum_of(refno) }
+    fn source_metadata(&self, dbnum: u32) -> anyhow::Result<DbMetadata> { (**self).source_metadata(dbnum) }
 }
 
 pub trait RvmTaskSink: Send + Sync {
@@ -117,9 +99,7 @@ pub(crate) fn host() -> &'static Arc<dyn RvmCheckHost> {
 }
 
 #[cfg(test)]
-pub(crate) fn host() -> &'static Arc<dyn RvmCheckHost> {
-    HOST.get_or_init(|| Arc::new(StandaloneTestHost))
-}
+pub(crate) fn host() -> &'static Arc<dyn RvmCheckHost> { HOST.get_or_init(|| Arc::new(StandaloneTestHost)) }
 
 #[cfg(test)]
 struct StandaloneTestHost;
@@ -129,27 +109,15 @@ impl RvmCheckHost for StandaloneTestHost {
     fn tessellate_libgm_param(&self, _param: &PdmsGeoParam) -> anyhow::Result<Option<PlantMesh>> {
         anyhow::bail!("tessellate_libgm_param unavailable in standalone test host")
     }
-    fn default_e3d_version(&self) -> &'static str {
-        "e3d31"
-    }
-    fn configured_e3d_version(&self) -> anyhow::Result<Option<String>> {
-        Ok(None)
-    }
-    fn rvm_check_section(&self) -> RvmCheckSection {
-        RvmCheckSection::default()
-    }
-    fn configured_search_roots(&self) -> Vec<PathBuf> {
-        Vec::new()
-    }
+    fn default_e3d_version(&self) -> &'static str { "e3d31" }
+    fn configured_e3d_version(&self) -> anyhow::Result<Option<String>> { Ok(None) }
+    fn rvm_check_section(&self) -> RvmCheckSection { RvmCheckSection::default() }
+    fn configured_search_roots(&self) -> Vec<PathBuf> { Vec::new() }
     fn template_dir_from_env(&self) -> anyhow::Result<PathBuf> {
         anyhow::bail!("template_dir_from_env unavailable in standalone test host")
     }
-    fn store_is_durable(&self) -> bool {
-        false
-    }
-    fn db_option_inner(&self) -> DbOption {
-        DbOption::default()
-    }
+    fn store_is_durable(&self) -> bool { false }
+    fn db_option_inner(&self) -> DbOption { DbOption::default() }
     #[cfg(feature = "ws")]
     fn attach_store_connected(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async { anyhow::bail!("attach_store_connected unavailable in standalone test host") })
@@ -157,9 +125,7 @@ impl RvmCheckHost for StandaloneTestHost {
     fn open_tree(&self, _project: &str, _mdb: &str) -> anyhow::Result<Arc<dyn RvmTreeView>> {
         anyhow::bail!("open_tree unavailable in standalone test host")
     }
-    fn normalize_path_input(&self, raw: &str) -> PathBuf {
-        PathBuf::from(raw.trim().trim_matches('"'))
-    }
+    fn normalize_path_input(&self, raw: &str) -> PathBuf { PathBuf::from(raw.trim().trim_matches('"')) }
     fn path_key(&self, path: &Path) -> String {
         let raw = path.to_string_lossy().replace('\\', "/");
         if cfg!(windows) {

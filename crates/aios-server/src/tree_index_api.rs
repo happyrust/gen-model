@@ -1,9 +1,7 @@
 //! `/api/v1/dbnums/{dbnum}/tree-index*`：层级索引表 `tree_idx` 的对拍与手动对账（ADR-114）。
-//!
 //! - `GET  /dbnums/{dbnum}/tree-index[?root=<ref0>_<ref1>]`：只读对拍。索引里的行与按 `pe` 行算出来应有的行差在哪；
 //!   带 `root` 时再把这个节点的子树用两种办法各取一遍（走索引、沿 `pe_owner` 走），报各自的个数、用时和差在哪。
 //! - `POST /dbnums/{dbnum}/tree-index/reconcile`：现在就对一遍账，不等水位行下一次被写。幂等。
-//!
 //! 两条都不改 `pe` / `pe_owner`，也不改水位。
 
 use std::collections::HashSet;
@@ -30,17 +28,12 @@ pub struct TreeIndexCheckReq {
 
 fn parse_refno(text: &str) -> Option<RefU64> {
     let (ref0, ref1) = text.trim().split_once(['_', '/'])?;
-    Some(RefU64::from_two_nums(
-        ref0.trim().parse().ok()?,
-        ref1.trim().parse().ok()?,
-    ))
+    Some(RefU64::from_two_nums(ref0.trim().parse().ok()?, ref1.trim().parse().ok()?))
 }
 
 fn ensure_ingest_face() -> Result<(), ApiError> {
     if aios_database::options::data_face().is_read_through() {
-        return Err(ApiError::bad_request(
-            "读透形态不建层级索引：库里的 pe 行只是缓存，不全",
-        ));
+        return Err(ApiError::bad_request("读透形态不建层级索引：库里的 pe 行只是缓存，不全"));
     }
     Ok(())
 }
@@ -103,9 +96,7 @@ pub async fn dbnum_tree_index_check(
 ) -> Result<Json<Value>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     ensure_ingest_face()?;
-    let parity = tree_idx::check_dbnum_on(&SUL_DB, dbnum)
-        .await
-        .map_err(ApiError::from_domain)?;
+    let parity = tree_idx::check_dbnum_on(&SUL_DB, dbnum).await.map_err(ApiError::from_domain)?;
     let subtree = match req.root.as_deref() {
         None => Value::Null,
         Some(text) => {
@@ -132,9 +123,7 @@ pub async fn dbnum_tree_index_reconcile(
 ) -> Result<Json<Value>, ApiError> {
     resolve_identity(&state, &req)?;
     ensure_ingest_face()?;
-    let outcome = tree_idx::reconcile_dbnum_on(&SUL_DB, dbnum)
-        .await
-        .map_err(ApiError::from_domain)?;
+    let outcome = tree_idx::reconcile_dbnum_on(&SUL_DB, dbnum).await.map_err(ApiError::from_domain)?;
     Ok(Json(match outcome {
         Reconciled::Done(report) => json!({ "outcome": "done", "report": report }),
         Reconciled::Skipped(reason) => json!({ "outcome": "skipped", "reason": reason }),

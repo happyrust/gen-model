@@ -1,8 +1,6 @@
 //! Portable Issue #19 regression over the real dbnum=8000 session chain.
 //! Production and this test both use the terminal net-window collector; the
 //! retired per-session replay collector is deliberately absent from the test graph.
-//!
-//! Run:
 //! `cargo test --test db8000_two_delete_fixture -- --nocapture`
 
 #[path = "../tools/aios-probes/src/bin/db8000_two_delete_fixture/archive.rs"]
@@ -33,17 +31,11 @@ struct Db8000Fixture {
 
 impl Db8000Fixture {
     fn load() -> Self {
-        let extracted =
-            verify_and_extract(&fixture_root()).expect("verify and extract Issue #19 fixture");
+        let extracted = verify_and_extract(&fixture_root()).expect("verify and extract Issue #19 fixture");
         let baseline = extracted.path_for_role("baseline").unwrap();
         let child_deleted = extracted.path_for_role("child_deleted").unwrap();
         let parent_deleted = extracted.path_for_role("parent_deleted").unwrap();
-        Self {
-            _extracted: extracted,
-            baseline,
-            child_deleted,
-            parent_deleted,
-        }
+        Self { _extracted: extracted, baseline, child_deleted, parent_deleted, }
     }
 
     fn collect(&self, start: u32, end: u32) -> BTreeMap<u32, Vec<EleOperationData>> {
@@ -130,14 +122,9 @@ fn final_file_window_emits_one_terminal_operation_per_refno() {
     let collected = fixture.collect_full(CHILD_DELETE_SESNO, PARENT_DELETE_SESNO);
     let operations = &collected.range_eles;
     let (zone, parent, child) = refs();
-
     assert_eq!(collected.session_sesnos, vec![25, 26]);
     assert_operation_sessions(operations);
-    assert_eq!(
-        operations.keys().copied().collect::<Vec<_>>(),
-        vec![PARENT_DELETE_SESNO],
-        "净窗口只按右端会话发布终态操作"
-    );
+    assert_eq!(operations.keys().copied().collect::<Vec<_>>(), vec![PARENT_DELETE_SESNO], "净窗口只按右端会话发布终态操作");
     assert_eq!(operations[&PARENT_DELETE_SESNO].len(), 3);
     assert!(
         operations[&PARENT_DELETE_SESNO]
@@ -166,10 +153,8 @@ fn final_history_matches_the_session_25_point_in_time_snapshot() {
         &fixture.child_deleted,
         CHILD_DELETE_SESNO as i32..=CHILD_DELETE_SESNO as i32,
     )
-    .expect("collect session 25 snapshot")
-    .range_eles;
+    .expect("collect session 25 snapshot").range_eles;
     let from_final_history = fixture.collect(CHILD_DELETE_SESNO, CHILD_DELETE_SESNO);
-
     assert_eq!(
         operation_signatures(&from_final_history),
         operation_signatures(&from_session_25_file),
@@ -183,12 +168,7 @@ fn combined_window_is_not_a_union_of_intermediate_session_operations() {
     let combined = fixture.collect(CHILD_DELETE_SESNO, PARENT_DELETE_SESNO);
     let mut slices = fixture.collect(CHILD_DELETE_SESNO, CHILD_DELETE_SESNO);
     slices.extend(fixture.collect(PARENT_DELETE_SESNO, PARENT_DELETE_SESNO));
-
-    assert_ne!(
-        operation_signatures(&combined),
-        operation_signatures(&slices),
-        "净窗口必须消除 EQUI 在中间会话的 Modified，不能退回逐会话操作并集"
-    );
+    assert_ne!(operation_signatures(&combined), operation_signatures(&slices), "净窗口必须消除 EQUI 在中间会话的 Modified，不能退回逐会话操作并集");
 }
 
 #[test]
@@ -196,22 +176,12 @@ fn window_folds_to_box_and_equi_deleted_with_zone_modified() {
     let fixture = Db8000Fixture::load();
     let collected = fixture.collect(CHILD_DELETE_SESNO, PARENT_DELETE_SESNO);
     let (zone, parent, child) = refs();
-
     let by_refno = merge_net_changes(&collected)
         .into_iter()
         .map(|change| (change.refno, change.net))
         .collect::<HashMap<_, _>>();
-    assert_eq!(
-        by_refno[&RefnoEnum::from(child).to_pdms_str()],
-        NetOp::Deleted
-    );
-    assert_eq!(
-        by_refno[&RefnoEnum::from(parent).to_pdms_str()],
-        NetOp::Deleted
-    );
-    assert_eq!(
-        by_refno[&RefnoEnum::from(zone).to_pdms_str()],
-        NetOp::Modified
-    );
+    assert_eq!(by_refno[&RefnoEnum::from(child).to_pdms_str()], NetOp::Deleted);
+    assert_eq!(by_refno[&RefnoEnum::from(parent).to_pdms_str()], NetOp::Deleted);
+    assert_eq!(by_refno[&RefnoEnum::from(zone).to_pdms_str()], NetOp::Modified);
     assert_eq!(by_refno.len(), 3, "unexpected extra model net changes");
 }

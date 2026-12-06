@@ -86,10 +86,7 @@ fn obj_object(path: &Path, wanted: &str) -> anyhow::Result<TriMesh> {
         if let Some(name) = line.strip_prefix("o ") {
             selected = name == wanted;
         } else if let Some(raw) = line.strip_prefix("v ") {
-            let xyz = raw
-                .split_whitespace()
-                .map(str::parse::<f32>)
-                .collect::<Result<Vec<_>, _>>()?;
+            let xyz = raw.split_whitespace().map(str::parse::<f32>).collect::<Result<Vec<_>, _>>()?;
             if xyz.len() != 3 {
                 bail!("OBJ vertex must have three coordinates: {line}");
             }
@@ -114,11 +111,7 @@ fn obj_object(path: &Path, wanted: &str) -> anyhow::Result<TriMesh> {
     if indices.is_empty() {
         bail!("generated object not found or empty: {wanted}");
     }
-    Ok(TriMesh::with_flags(
-        vertices,
-        indices,
-        TriMeshFlags::empty(),
-    ))
+    Ok(TriMesh::with_flags(vertices, indices, TriMeshFlags::empty()))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -127,8 +120,7 @@ fn main() -> anyhow::Result<()> {
         describe_rvm_group(&args.rvm, group)?;
         return Ok(());
     }
-    let mut groups =
-        aios_database::rvm_baseline::mesh_compare::rvm_world_meshes_by_name(&args.rvm)?;
+    let mut groups = aios_database::rvm_baseline::mesh_compare::rvm_world_meshes_by_name(&args.rvm)?;
     if args.list_groups || args.list_groups_with_aabb {
         let mut names = groups.keys().collect::<Vec<_>>();
         names.sort();
@@ -153,20 +145,14 @@ fn main() -> anyhow::Result<()> {
     }
     let rvm_group = args.rvm_group.context("missing --rvm-group")?;
     let generated_obj = args.generated_obj.context("missing --generated-obj")?;
-    let generated_object = args
-        .generated_object
-        .context("missing --generated-object")?;
+    let generated_object = args.generated_object.context("missing --generated-object")?;
     let rvm = groups
         .remove(&rvm_group)
         .with_context(|| format!("RVM group not found: {rvm_group}"))?;
     let generated = obj_object(&generated_obj, &generated_object)?;
     let rvm_metrics = metrics(&rvm);
     let generated_metrics = metrics(&generated);
-    let distance = aios_database::fast_model::shared::two_sided_surface_distance(
-        &rvm,
-        &generated,
-        args.samples,
-    )
+    let distance = aios_database::fast_model::shared::two_sided_surface_distance(&rvm, &generated, args.samples)
     .context("empty comparison mesh")?;
     let rvm_to_generated =
         aios_database::fast_model::shared::one_way_surface_distance(&rvm, &generated, args.samples)
@@ -198,12 +184,7 @@ fn main() -> anyhow::Result<()> {
         generated_to_rvm.p95,
         generated_to_rvm.hausdorff,
     );
-    let rvm_worst = aios_database::fast_model::shared::farthest_surface_pairs(
-        &rvm,
-        &generated,
-        args.samples,
-        10,
-    );
+    let rvm_worst = aios_database::fast_model::shared::farthest_surface_pairs(&rvm, &generated, args.samples, 10);
     let generated_worst = aios_database::fast_model::shared::farthest_surface_pairs(
         &generated,
         &rvm,
@@ -278,10 +259,7 @@ fn main() -> anyhow::Result<()> {
         );
     }
     if let Some(limit) = args.max_aabb_mm {
-        anyhow::ensure!(
-            aabb_delta_mm <= limit,
-            "AABB mismatch: max_delta_mm={aabb_delta_mm} limit={limit}"
-        );
+        anyhow::ensure!(aabb_delta_mm <= limit, "AABB mismatch: max_delta_mm={aabb_delta_mm} limit={limit}");
     }
     if let Some(limit) = args.max_volume_percent {
         anyhow::ensure!(
@@ -331,10 +309,7 @@ fn describe_rvm_group(path: &Path, wanted: &str) -> anyhow::Result<()> {
                 let Some(geometry) = store.get_geometry(id) else {
                     break;
                 };
-                println!(
-                    "RVM_GEOMETRY kind={:?} transform={:?}",
-                    geometry.kind, geometry.transform
-                );
+                println!("RVM_GEOMETRY kind={:?} transform={:?}", geometry.kind, geometry.transform);
                 link = geometry.next;
             }
         }
@@ -355,10 +330,7 @@ fn describe_rvm_group(path: &Path, wanted: &str) -> anyhow::Result<()> {
     for &root in store.roots() {
         walk(&store, root, wanted, &mut found);
     }
-    anyhow::ensure!(
-        found == 1,
-        "RVM group occurrence count for {wanted}: {found}"
-    );
+    anyhow::ensure!(found == 1, "RVM group occurrence count for {wanted}: {found}");
     Ok(())
 }
 
@@ -399,10 +371,6 @@ impl MeshMetrics {
 
 fn metrics(mesh: &TriMesh) -> MeshMetrics {
     // Ten micrometres in the millimetre coordinate space: RVM stores f32 metre
-    // coordinates, so independently tessellated seam vertices can differ by a
-    // few micrometres after conversion back to millimetres. This welds only
-    // those representational duplicates, far below the unchanged 12mm surface
-    // acceptance gate.
     const WELD_MM: f64 = 1.0e-2;
     let mut keys = BTreeMap::<[i64; 3], usize>::new();
     let mut remap = vec![usize::MAX; mesh.vertices().len()];
@@ -428,19 +396,11 @@ fn metrics(mesh: &TriMesh) -> MeshMetrics {
     let mut edges = BTreeMap::<(usize, usize), usize>::new();
     let mut face_edges = BTreeMap::<(usize, usize), Vec<(usize, i8)>>::new();
     let mut adjacency = BTreeMap::<usize, BTreeSet<usize>>::new();
-    let center = [
-        (mins[0] + maxs[0]) * 0.5,
-        (mins[1] + maxs[1]) * 0.5,
-        (mins[2] + maxs[2]) * 0.5,
-    ];
+    let center = [(mins[0] + maxs[0]) * 0.5, (mins[1] + maxs[1]) * 0.5, (mins[2] + maxs[2]) * 0.5,];
     let mut signed_volume6 = Vec::with_capacity(mesh.indices().len());
     let mut nondegenerate_faces = 0usize;
     for (face_index, tri) in mesh.indices().iter().enumerate() {
-        let ids = [
-            remap[tri[0] as usize],
-            remap[tri[1] as usize],
-            remap[tri[2] as usize],
-        ];
+        let ids = [remap[tri[0] as usize], remap[tri[1] as usize], remap[tri[2] as usize],];
         if ids[0] == ids[1] || ids[1] == ids[2] || ids[2] == ids[0] {
             signed_volume6.push(0.0);
             continue;
@@ -458,11 +418,7 @@ fn metrics(mesh: &TriMesh) -> MeshMetrics {
         }
         let p = |index: usize| {
             let point = mesh.vertices()[tri[index] as usize];
-            [
-                point.x as f64 - center[0],
-                point.y as f64 - center[1],
-                point.z as f64 - center[2],
-            ]
+            [point.x as f64 - center[0], point.y as f64 - center[1], point.z as f64 - center[2],]
         };
         let [a, b, c] = [p(0), p(1), p(2)];
         signed_volume6.push(
@@ -472,10 +428,6 @@ fn metrics(mesh: &TriMesh) -> MeshMetrics {
     }
 
     // RVM primitive tessellators can emit a closed, orientable surface with a
-    // few triangle bands wound opposite to their neighbours. Raw signed
-    // tetrahedron summation then cancels real volume. Orient each face
-    // component through its shared edges before measuring volume; topology and
-    // surface positions remain untouched.
     let winding_conflicts = face_edges
         .values()
         .filter(|uses| uses.len() == 2 && uses[0].1 == uses[1].1)
@@ -559,12 +511,7 @@ mod tests {
             Point::new(0.0, 1.0, 0.0),
             Point::new(0.0, 0.0, 1.0),
         ];
-        // The first face is deliberately reversed relative to an outward tetrahedron.
-        let mesh = TriMesh::with_flags(
-            vertices,
-            vec![[0, 1, 2], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
-            TriMeshFlags::empty(),
-        );
+        let mesh = TriMesh::with_flags(vertices, vec![[0, 1, 2], [0, 1, 3], [0, 3, 2], [1, 2, 3]], TriMeshFlags::empty());
         let measured = metrics(&mesh);
         assert_eq!(measured.boundary_edges, 0);
         assert!(measured.winding_conflicts > 0);
@@ -585,10 +532,7 @@ mod tests {
             TriMeshFlags::empty(),
         );
         let measured = metrics(&mesh);
-        assert_eq!(
-            (measured.components, measured.genus, measured.boundary_edges),
-            (1, 0, 0)
-        );
+        assert_eq!((measured.components, measured.genus, measured.boundary_edges), (1, 0, 0));
         assert_eq!(measured.faces, 4);
         assert!((measured.volume_mm3 - 1.0 / 6.0).abs() < 1.0e-12);
     }

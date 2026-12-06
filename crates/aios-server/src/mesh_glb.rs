@@ -1,13 +1,6 @@
 //! `.mesh`（rkyv 归档的 [`PlantMesh`]）→ GLB（glTF 2.0 二进制）的现场转换。
-//!
 //! 浏览器端（plant3d-web）拿不动 rkyv 归档——那套布局与 rkyv 0.7 / glam 的内存形状
 //! 强耦合，任何一边升级前端就静默读歪。所以格式转换放在服务端这一侧，前端复用它
-//! 已有的 GLB 解析（`parseGlbGeometry`：只读 `meshes[0].primitives[0]` 的
-//! `POSITION` / `NORMAL` / `indices`）。`geo_hash` 是内容寻址键，同一个 hash 的 GLB
-//! 永不改变，HTTP 层因此可以给 `immutable` 缓存。
-//!
-//! 只做**一个三角面 primitive**：`wire_vertices`（硬边折线）不进 GLB——前端现有解析
-//! 不读第二个 primitive，塞进去只会白涨体积；要边线时另开 primitive，不改这一个。
 
 use aios_core::shape::pdms_shape::PlantMesh;
 use serde_json::json;
@@ -24,11 +17,6 @@ const MODE_LINES: u32 = 1;
 const MODE_TRIANGLES: u32 = 4;
 
 /// 把一份 [`PlantMesh`] 编成一个自包含的 GLB 字节串。
-///
-/// 拒绝的形状（返回 `Err`，不吐半个文件）：没有顶点、索引数不是 3 的倍数、索引越界。
-/// 这些都是数据本身的终局，重发同一个 hash 还是同一个结果，调用方该按 422 而不是
-/// 500 对外说话。法向量数量与顶点数不等时**省掉** `NORMAL`（前端会自己算或走平面着色），
-/// 不拿错位的法向量凑数。
 pub fn plant_mesh_to_glb(mesh: &PlantMesh) -> anyhow::Result<Vec<u8>> {
     let vertex_count = mesh.vertices.len();
     anyhow::ensure!(vertex_count > 0, "mesh 没有顶点，无法编成 GLB");
@@ -124,11 +112,7 @@ pub fn plant_mesh_to_glb(mesh: &PlantMesh) -> anyhow::Result<Vec<u8>> {
         "bufferViews": buffer_views,
         "accessors": accessors,
         "meshes": [{
-            "primitives": [{
-                "attributes": attributes,
-                "indices": indices_accessor,
-                "mode": MODE_TRIANGLES,
-            }]
+            "primitives": [{ "attributes": attributes, "indices": indices_accessor, "mode": MODE_TRIANGLES, }]
         }],
         "nodes": [{ "mesh": 0 }],
         "scenes": [{ "nodes": [0] }],
@@ -155,11 +139,7 @@ pub fn plant_mesh_to_glb(mesh: &PlantMesh) -> anyhow::Result<Vec<u8>> {
 
 /// 将扁平世界系线段端点（`[x0, y0, z0, x1, y1, z1, ...]` mm）编为 glTF 2.0 `mode: 1 (LINES)` GLB。
 pub fn lines_to_glb(points: &[f32]) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(
-        !points.is_empty() && points.len() % 6 == 0,
-        "线段端点浮点长度 {} 必须非空且为 6 的倍数",
-        points.len()
-    );
+    anyhow::ensure!(!points.is_empty() && points.len() % 6 == 0, "线段端点浮点长度 {} 必须非空且为 6 的倍数", points.len());
     let vertex_count = points.len() / 3;
     let mut bin = Vec::with_capacity(points.len() * 4);
     let mut min = [f32::INFINITY; 3];
@@ -176,12 +156,7 @@ pub fn lines_to_glb(points: &[f32]) -> anyhow::Result<Vec<u8>> {
     let document = json!({
         "asset": { "version": "2.0", "generator": "gen-model lines→glb" },
         "buffers": [{ "byteLength": bin.len() }],
-        "bufferViews": [{
-            "buffer": 0,
-            "byteOffset": 0,
-            "byteLength": bin.len(),
-            "target": TARGET_ARRAY_BUFFER,
-        }],
+        "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len(), "target": TARGET_ARRAY_BUFFER, }],
         "accessors": [{
             "bufferView": 0,
             "componentType": COMPONENT_F32,
@@ -190,12 +165,7 @@ pub fn lines_to_glb(points: &[f32]) -> anyhow::Result<Vec<u8>> {
             "min": [min[0], min[1], min[2]],
             "max": [max[0], max[1], max[2]],
         }],
-        "meshes": [{
-            "primitives": [{
-                "attributes": { "POSITION": 0 },
-                "mode": MODE_LINES,
-            }]
-        }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "mode": MODE_LINES, }] }],
         "nodes": [{ "mesh": 0 }],
         "scenes": [{ "nodes": [0] }],
         "scene": 0,
@@ -220,11 +190,6 @@ pub fn lines_to_glb(points: &[f32]) -> anyhow::Result<Vec<u8>> {
 }
 
 /// `geo_hash` 合法字符集：内容寻址键只由数字、字母与下划线组成。
-///
-/// 这道门同时挡目录穿越——路径拼接前只放行这一个字符集，`..`、`/`、`\` 连门都进不了。
-/// 定义在网格仓库那一侧（[`aios_database::fast_model::e3d_mesh_store::is_valid_mesh_key`]）：
-/// 写（`ensure_mesh_file`）、读（本模块）、删（清理模型「一并删网格文件」那一格）
-/// 三条路共用同一道门，不许各写一份。
 pub use aios_database::fast_model::e3d_mesh_store::is_valid_mesh_key as is_valid_geo_hash;
 
 fn pad_to_4(bytes: &mut Vec<u8>, filler: u8) {
@@ -241,18 +206,13 @@ mod tests {
     fn triangle() -> PlantMesh {
         PlantMesh {
             indices: vec![0, 1, 2],
-            vertices: vec![
-                Vec3::new(0.0, 0.0, 0.0),
-                Vec3::new(10.0, 0.0, 0.0),
-                Vec3::new(0.0, 5.0, 2.5),
-            ],
+            vertices: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 5.0, 2.5),],
             normals: vec![Vec3::Z, Vec3::Z, Vec3::Z],
             wire_vertices: Vec::new(),
             aabb: None,
         }
     }
 
-    /// 解出 GLB 的 JSON 文档与 BIN 段，形状不对就 panic——这是下面每条测试的地基。
     fn split(glb: &[u8]) -> (serde_json::Value, Vec<u8>) {
         let u32_at = |offset: usize| {
             u32::from_le_bytes(glb[offset..offset + 4].try_into().expect("4 bytes"))
@@ -264,18 +224,13 @@ mod tests {
         assert_eq!(u32_at(16), CHUNK_JSON);
         assert_eq!(json_len % 4, 0, "JSON chunk 必须 4 字节对齐");
         let json_bytes = &glb[20..20 + json_len];
-        let document: serde_json::Value =
-            serde_json::from_slice(json_bytes).expect("JSON chunk 必须是合法 JSON（空格填充）");
+        let document: serde_json::Value = serde_json::from_slice(json_bytes).expect("JSON chunk 必须是合法 JSON（空格填充）");
         let bin_offset = 20 + json_len;
         let bin_len = u32_at(bin_offset) as usize;
         assert_eq!(u32_at(bin_offset + 4), CHUNK_BIN);
         assert_eq!(bin_len % 4, 0, "BIN chunk 必须 4 字节对齐");
         let bin = glb[bin_offset + 8..bin_offset + 8 + bin_len].to_vec();
-        assert_eq!(
-            bin_offset + 8 + bin_len,
-            glb.len(),
-            "BIN 之后不能有多余字节"
-        );
+        assert_eq!(bin_offset + 8 + bin_len, glb.len(), "BIN 之后不能有多余字节");
         (document, bin)
     }
 
@@ -283,13 +238,11 @@ mod tests {
     fn a_triangle_becomes_one_indexed_primitive_with_positions_and_normals() {
         let glb = plant_mesh_to_glb(&triangle()).expect("三角形必须能编");
         let (document, bin) = split(&glb);
-
         let primitive = &document["meshes"][0]["primitives"][0];
         assert_eq!(primitive["mode"], MODE_TRIANGLES);
         assert_eq!(primitive["attributes"]["POSITION"], 0);
         assert_eq!(primitive["attributes"]["NORMAL"], 1);
         assert_eq!(primitive["indices"], 2);
-
         let accessors = document["accessors"].as_array().expect("accessors");
         assert_eq!(accessors[0]["count"], 3);
         assert_eq!(accessors[0]["componentType"], COMPONENT_F32);
@@ -298,8 +251,6 @@ mod tests {
         assert_eq!(accessors[2]["count"], 3);
         assert_eq!(accessors[2]["componentType"], COMPONENT_U32);
         assert_eq!(accessors[2]["type"], "SCALAR");
-
-        // BIN 段：3 顶点 ×12 + 3 法向 ×12 + 3 索引 ×4 = 84 字节，已经 4 对齐。
         assert_eq!(document["buffers"][0]["byteLength"], 84);
         assert_eq!(bin.len(), 84);
         let second_vertex_x = f32::from_le_bytes(bin[12..16].try_into().unwrap());
@@ -308,8 +259,6 @@ mod tests {
         assert_eq!(last_index, 2);
     }
 
-    /// 法向量数量对不上就整段省掉：错位的法向量比没有法向量更坏——它会把光照画歪
-    /// 而没有任何东西报错。
     #[test]
     fn mismatched_normals_are_dropped_instead_of_misaligned() {
         let mut mesh = triangle();
@@ -317,17 +266,13 @@ mod tests {
         let glb = plant_mesh_to_glb(&mesh).expect("缺法向量仍可编");
         let (document, bin) = split(&glb);
         let attributes = &document["meshes"][0]["primitives"][0]["attributes"];
-        assert!(
-            attributes.get("NORMAL").is_none(),
-            "法向量数量不等时不得写 NORMAL"
-        );
+        assert!(attributes.get("NORMAL").is_none(), "法向量数量不等时不得写 NORMAL");
         assert_eq!(document["accessors"].as_array().unwrap().len(), 2);
         assert_eq!(bin.len(), 3 * 12 + 3 * 4);
     }
 
     #[test]
     fn json_chunk_padding_keeps_the_document_parseable_and_bin_offset_aligned() {
-        // 顶点数变化会让 JSON 长度在 4 的余数上打转；对几种长度都要求解得开。
         for extra in 0..7 {
             let mut mesh = triangle();
             for i in 0..extra {
@@ -345,11 +290,9 @@ mod tests {
         let mut empty = triangle();
         empty.vertices.clear();
         assert!(plant_mesh_to_glb(&empty).is_err(), "没有顶点");
-
         let mut ragged = triangle();
         ragged.indices.push(0);
         assert!(plant_mesh_to_glb(&ragged).is_err(), "索引数不是 3 的倍数");
-
         let mut out_of_range = triangle();
         out_of_range.indices[2] = 7;
         assert!(plant_mesh_to_glb(&out_of_range).is_err(), "索引越界");
@@ -380,9 +323,6 @@ mod tests {
         }
     }
 
-    /// 仓里三份单位几何（单位盒 / 单位圆柱 / 单位球）必须能整份转出——它们是前端
-    /// 本地造几何的对照物，也是 `/api/v1/meshes/{hash}.glb` 最常被命中的三个键。
-    /// 顺带把包围盒打出来，给前端 `getUnitTubiGeometry()` / `getUnitSphereGeometry()`
     /// 对参数用（`cargo test -- --nocapture`）。
     #[test]
     fn repository_unit_meshes_convert_end_to_end() {

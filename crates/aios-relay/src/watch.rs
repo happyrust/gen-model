@@ -1,31 +1,13 @@
 //! 中继模式（`sync_relay_mode = true`）的广播轮询——`watch_incremental` 的 SQLite-only 替身。
-//!
 //! 完整站点靠 SurrealDB 里的 Committed Watermark 决定「哪些文件要广播」（`watch_incremental.rs:154`），
-//! 中继站点没有模型库，这里改为：
-//! - 水位存 SQLite（`relay_sync_watermark`，P1 建表，收包端校验通过也写它防回声）；
 //! - 变更由 e3d-io 直接读源 db 文件的会话链判定（`diff_sessions(AtOrBefore(水位), Latest)`）；
-//! - 有变更才压缩进 `paths.archives` 并广播到 `Sync/E3d/<group_id>`，tally / RefNo 清单随发布进
-//!   `e3d_sync_ledger` / `e3d_sync_changes`。
-//!
-//! 每轮（周期 = 激活配置的 `detect_interval_secs`）：
 //! 1. `db_index::rebuild_file_index`：e3d-io 读每个 db 文件头（latest_sesno）+ 指纹，写入 `paths.sqlite` 的 `db_file_index`；
-//! 2. 只广播 `location_dbs` 里的自有库（空表 = 只接收，不把别家的库再发一遍）；
-//! 3. 每个文件按 [`decide`]：无水位 → 写基线不广播；`latest_sesno <= 水位` → 跳过；指纹与上一轮不同 →
 //!    记指纹、本轮跳过（一拍去抖，文件还在变就等它停下来）；否则进 e3d-io：打不开 → `open_failed`；
-//!    打开时最新会话已不是扫描时那一版（扫描后 E3D 又提交了）→ 本轮跳过、下一轮再判；diff 为空 → 只推水位；
-//!    diff 判不了 → `unavailable` 仍广播（判不了变更不等于没变更）；有变更 → 广播；
-//! 4. 广播成功才推水位；失败记台账、水位不动、下轮重试（CBA 已写到 `paths.archives`，无害）。
-//!
-//! 任何一步失败都不让循环退出，与 `watch_incremental` 的常驻语义一致。全程不碰 SurrealDB。
-//! 同一个文件连续几轮同一种失败只记一行台账（内存去重），避免 30 s 一行把表撑爆。
-//!
-//! 设计见 `plant-collab-monitor/docs/plans/2026-09-15-sqlite-only-remote-collab-plan.md` P3。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-
 
 use super::config::RelayConfig;
 use super::context::MqttIdentity;
@@ -92,9 +74,7 @@ pub fn decide(latest_sesno: u32, fingerprint: &str, watermark: Option<&Watermark
     if watermark.last_seen_fingerprint.as_deref() != Some(fingerprint) {
         return Step::Debounce;
     }
-    Step::Inspect {
-        watermark: watermark.sesno,
-    }
+    Step::Inspect { watermark: watermark.sesno, }
 }
 
 #[derive(Default)]
@@ -107,7 +87,6 @@ struct RelayState {
 }
 
 /// 常驻中继轮询。`once = true` 时跑一轮返回；否则错误只记日志、循环不退出。
-///
 /// 连接、清单、轮询周期都用 `options.config`（这一次激活的配置），不再读环境变量或别的 toml。
 pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
     let RelaySyncOptions {
@@ -121,11 +100,7 @@ pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
         mut stop_rx,
     } = options;
     let identity = MqttIdentity::from_config(&config);
-    let publisher = MqttFilePublisher::start_with_reporter(
-        Arc::clone(&config),
-        paths.clone(),
-        conn_reporter,
-    );
+    let publisher = MqttFilePublisher::start_with_reporter(Arc::clone(&config), paths.clone(), conn_reporter);
     let mut state = RelayState::default();
     let mut manifest_state = super::manifest::PublishState::default();
     log::info!(
@@ -212,8 +187,6 @@ pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
 }
 
 /// 跑一轮：刷文件索引 → 读水位 → 逐文件判定 / 广播。
-///
-/// `location_dbs` 用这一次激活的配置，不重读 toml。工程根是调用方传入的那份，本轮按它重扫文件。
 async fn run_cycle(
     config: &RelayConfig,
     paths: &RelayPaths,
@@ -225,12 +198,7 @@ async fn run_cycle(
     let force = !state.index_bootstrapped && !paths.sqlite.exists();
     let scan = db_index::rebuild_file_index(paths, project_roots, force).await?;
     state.index_bootstrapped = true;
-    log::debug!(
-        "relay-sync db_index: scanned={} skipped={} db_files={}",
-        scan.scanned,
-        scan.skipped,
-        scan.db_files
-    );
+    log::debug!("relay-sync db_index: scanned={} skipped={} db_files={}", scan.scanned, scan.skipped, scan.db_files);
 
     let sqlite = paths.sqlite.clone();
     let records = tokio::task::spawn_blocking(move || {
@@ -246,9 +214,7 @@ async fn run_cycle(
     if own_dbs.is_empty() {
         if !state.warned_no_own_dbs {
             state.warned_no_own_dbs = true;
-            log::warn!(
-                "relay-sync location_dbs 为空：本站不广播任何库，只接收。要让本站成为某些库的源站请在 relay.toml 里填 location_dbs"
-            );
+            log::warn!("relay-sync location_dbs 为空：本站不广播任何库，只接收。要让本站成为某些库的源站请在 relay.toml 里填 location_dbs");
         }
         return Ok(report);
     }
@@ -258,16 +224,7 @@ async fn run_cycle(
             continue;
         }
         report.candidates += 1;
-        process_record(
-            &record,
-            watermarks.get(&record.dbnum),
-            config,
-            paths,
-            publisher,
-            state,
-            &mut report,
-        )
-        .await;
+        process_record(&record, watermarks.get(&record.dbnum), config, paths, publisher, state, &mut report).await;
     }
     Ok(report)
 }
@@ -290,9 +247,7 @@ async fn process_record(
     let watermark_sesno = match decide(latest, fingerprint, watermark) {
         Step::Baseline => {
             set_watermark(&paths.sqlite, dbnum, file_name, latest, Some(fingerprint)).await;
-            log::info!(
-                "relay-sync 基线 dbnum={dbnum} {file_name}: sesno={latest}（首次见到，只记水位不广播）"
-            );
+            log::info!("relay-sync 基线 dbnum={dbnum} {file_name}: sesno={latest}（首次见到，只记水位不广播）");
             report.baseline += 1;
             return;
         }
@@ -303,9 +258,7 @@ async fn process_record(
         }
         Step::Debounce => {
             let previous = watermark.map(|w| w.sesno).unwrap_or_default();
-            log::info!(
-                "relay-sync 去抖 dbnum={dbnum} {file_name}: sesno {previous} -> {latest}，指纹刚变，等下一轮"
-            );
+            log::info!("relay-sync 去抖 dbnum={dbnum} {file_name}: sesno {previous} -> {latest}，指纹刚变，等下一轮");
             touch_fingerprint(&paths.sqlite, dbnum, fingerprint).await;
             report.debounced += 1;
             return;
@@ -324,13 +277,7 @@ async fn process_record(
         Err(error) => Inspected::OpenFailed(format!("inspect task panicked: {error}")),
     };
     let msg_id = format!("relay:{dbnum}:{watermark_sesno}->{latest}");
-    let mut row = LedgerRow::new(
-        msg_id,
-        Direction::Outbound,
-        location,
-        file_name,
-        VerifyStatus::Skipped,
-    );
+    let mut row = LedgerRow::new(msg_id, Direction::Outbound, location, file_name, VerifyStatus::Skipped);
     row.sesno_from = Some(watermark_sesno);
     row.sesno_to = Some(latest);
 
@@ -342,9 +289,7 @@ async fn process_record(
             record_problem(&paths.sqlite, state, dbnum, format!("open_failed:{latest}"), row).await;
         }
         Inspected::ChangedSinceScan { seen } => {
-            log::info!(
-                "relay-sync dbnum={dbnum} {file_name}: 扫描时 sesno={latest}，打开时已是 {seen}（扫描后 E3D 又提交了），下一轮再判"
-            );
+            log::info!("relay-sync dbnum={dbnum} {file_name}: 扫描时 sesno={latest}，打开时已是 {seen}（扫描后 E3D 又提交了），下一轮再判");
             report.debounced += 1;
         }
         Inspected::Ready(inspection) if inspection.diff_status == DiffStatus::Empty => {
@@ -353,10 +298,7 @@ async fn process_record(
             row.diff = inspection.tally;
             row.diff_status = Some(DiffStatus::Empty);
             row.verify_detail = Some(join_notes(
-                format!(
-                    "empty_diff: 水位 {watermark_sesno} -> {} 只推水位，未广播",
-                    inspection.seen
-                ),
+                format!("empty_diff: 水位 {watermark_sesno} -> {} 只推水位，未广播", inspection.seen),
                 inspection.detail,
             ));
             log::info!(
@@ -405,19 +347,9 @@ async fn process_record(
                     row.diff = file.diff;
                     row.diff_status = Some(inspection.diff_status);
                     row.changes = file.changes;
-                    row.verify_detail = Some(join_notes(
-                        format!("publish_failed: {error:#}"),
-                        file.verify_detail,
-                    ));
+                    row.verify_detail = Some(join_notes(format!("publish_failed: {error:#}"), file.verify_detail));
                     report.problems += 1;
-                    record_problem(
-                        &paths.sqlite,
-                        state,
-                        dbnum,
-                        format!("publish_failed:{latest}"),
-                        row,
-                    )
-                    .await;
+                    record_problem(&paths.sqlite, state, dbnum, format!("publish_failed:{latest}"), row).await;
                 }
             }
         }
@@ -425,38 +357,18 @@ async fn process_record(
 }
 
 /// 同一 dbnum 连续几轮同一个问题只落一行台账；签名变了（如 sesno 又前进）才再记。
-async fn record_problem(
-    sqlite_path: &Path,
-    state: &mut RelayState,
-    dbnum: u32,
-    signature: String,
-    row: LedgerRow,
-) {
+async fn record_problem(sqlite_path: &Path, state: &mut RelayState, dbnum: u32, signature: String, row: LedgerRow) {
     let detail = row.verify_detail.clone().unwrap_or_default();
     if state.last_problem.get(&dbnum) == Some(&signature) {
-        log::debug!(
-            "relay-sync dbnum={dbnum} {}: {} 仍未恢复（{detail}）",
-            row.file_name,
-            row.verify_status.as_str()
-        );
+        log::debug!("relay-sync dbnum={dbnum} {}: {} 仍未恢复（{detail}）", row.file_name, row.verify_status.as_str());
         return;
     }
-    log::warn!(
-        "relay-sync dbnum={dbnum} {}: {} {detail}",
-        row.file_name,
-        row.verify_status.as_str()
-    );
+    log::warn!("relay-sync dbnum={dbnum} {}: {} {detail}", row.file_name, row.verify_status.as_str());
     state.last_problem.insert(dbnum, signature);
     ledger::record_at(sqlite_path.to_path_buf(), vec![row]).await;
 }
 
-async fn set_watermark(
-    sqlite_path: &Path,
-    dbnum: u32,
-    file_name: &str,
-    sesno: u32,
-    fingerprint: Option<&str>,
-) {
+async fn set_watermark(sqlite_path: &Path, dbnum: u32, file_name: &str, sesno: u32, fingerprint: Option<&str>) {
     let sqlite_path = sqlite_path.to_path_buf();
     let file_name = file_name.to_string();
     let fingerprint = fingerprint.map(str::to_string);
@@ -492,9 +404,7 @@ fn join_notes(head: String, tail: Option<String>) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
 // e3d-io 判定（同步 IO，调用方放 spawn_blocking）
-// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub enum Inspected {
@@ -525,10 +435,7 @@ pub fn inspect_blocking(path: &Path, watermark: u32, latest_sesno: u32) -> Inspe
     let mut engine = match e3d_io::ReadOnlyEngine::open(path) {
         Ok(engine) => engine,
         Err(error) => {
-            return Inspected::OpenFailed(truncate_detail(format!(
-                "e3d-io open: {error} ({})",
-                path.display()
-            )));
+            return Inspected::OpenFailed(truncate_detail(format!("e3d-io open: {error} ({})", path.display())));
         }
     };
     let seen = engine.session().sesno;
@@ -551,18 +458,11 @@ pub fn inspect_blocking(path: &Path, watermark: u32, latest_sesno: u32) -> Inspe
     };
 
     let tally = diff.tally();
-    let tally = DiffTally {
-        inserted: tally.inserted,
-        deleted: tally.deleted,
-        modified: tally.modified,
-    };
+    let tally = DiffTally { inserted: tally.inserted, deleted: tally.deleted, modified: tally.modified, };
     let mut notes: Vec<String> = Vec::new();
     if diff.from.sesno != watermark {
         // MERGE CHANGES 把水位那一节会话折掉了：从不晚于水位的最新保留会话起算，中间的变更会被重报而不是漏掉。
-        notes.push(format!(
-            "diff_from_resolved={} (watermark={watermark} 已不在会话链上)",
-            diff.from.sesno
-        ));
+        notes.push(format!("diff_from_resolved={} (watermark={watermark} 已不在会话链上)", diff.from.sesno));
     }
     if diff.is_empty() {
         return Inspected::Ready(Inspection {
@@ -634,9 +534,7 @@ mod tests {
 
     #[test]
     fn decide_follows_plan_order() {
-        // 无水位 → 基线，不管 sesno / 指纹
         assert_eq!(decide(270, "1:1", None), Step::Baseline);
-        // sesno 没前进 → 跳过（指纹变了也不管）
         assert_eq!(decide(270, "2:2", Some(&watermark(270, Some("1:1")))), Step::Unchanged);
         assert_eq!(decide(269, "1:1", Some(&watermark(270, Some("1:1")))), Step::Unchanged);
         // sesno 前进但指纹刚变 → 去抖；收包端写的水位指纹为 None 也算「变了」
@@ -674,7 +572,6 @@ mod tests {
         assert!(report.is_quiet());
         report.debounced = 1;
         assert!(!report.is_quiet());
-
         assert_eq!(join_notes("a".into(), None), "a");
         assert_eq!(join_notes("a".into(), Some(String::new())), "a");
         assert_eq!(join_notes("a".into(), Some("b".into())), "a; b");

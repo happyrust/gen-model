@@ -1,14 +1,5 @@
 //! 单元不存在的判定（design §1.6，Requirement 6.5）。
-//!
 //! 单元根不在请求会话的元素索引里时，取该单元「仅自身」版本表（[`UnitVersion`]，链序 = sesno 升序），
-//! 按请求会话之前（含）的最后一行分辨原因：
-//!
-//! - 表为空：refno 在会话链的任何会话里都没有记录 → 404 `REFNO_NOT_IN_CHAIN`。
-//! - 请求会话之前（含）没有行：单元还没出现 → 404 `UNIT_NOT_PRESENT`，`reason: "not-yet"`。
-//! - 那一行是 `tombstone`：单元已被删 → 404 `UNIT_NOT_PRESENT`，`reason: "deleted"`。
-//! - 那一行不是 `tombstone`：版本表说单元在，索引却没有根，数据不一致 → 500 `GEOMETRY_GENERATION_FAILED`。
-//!
-//! 只按 sesno 比较，不看 Session_Time；不假定输入已排序。
 
 use crate::fast_model::unit_versions::{UnitVersion, UnitVersionImpact};
 
@@ -93,7 +84,6 @@ impl AbsentKind {
 }
 
 /// 根不在请求会话的元素索引时，按单元「仅自身」版本表判定原因。
-///
 /// `rows` 是该单元的版本表行（链序，旧 → 新）；`requested_sesno` 是解析出的请求会话。
 pub fn classify_absent(rows: &[UnitVersion], requested_sesno: u32) -> AbsentKind {
     if rows.is_empty() {
@@ -163,18 +153,9 @@ mod tests {
     #[test]
     fn recreated_after_delete_uses_last_row_at_or_before_request() {
         let table = rows(&[(2, Delivery), (4, Tombstone), (7, Delivery), (9, Tombstone)]);
-        assert_eq!(
-            classify_absent(&table, 5),
-            AbsentKind::UnitNotPresent(AbsentReason::Deleted)
-        );
-        assert_eq!(
-            classify_absent(&table, 1),
-            AbsentKind::UnitNotPresent(AbsentReason::NotYet)
-        );
-        assert_eq!(
-            classify_absent(&table, 10),
-            AbsentKind::UnitNotPresent(AbsentReason::Deleted)
-        );
+        assert_eq!(classify_absent(&table, 5), AbsentKind::UnitNotPresent(AbsentReason::Deleted));
+        assert_eq!(classify_absent(&table, 1), AbsentKind::UnitNotPresent(AbsentReason::NotYet));
+        assert_eq!(classify_absent(&table, 10), AbsentKind::UnitNotPresent(AbsentReason::Deleted));
     }
 
     #[test]
@@ -183,22 +164,15 @@ mod tests {
         let kind = classify_absent(&table, 7);
         assert_eq!(
             kind,
-            AbsentKind::Inconsistent {
-                last_sesno: 7,
-                last_impact: Delivery
-            }
+            AbsentKind::Inconsistent { last_sesno: 7, last_impact: Delivery }
         );
         assert_eq!(kind.code(), "GEOMETRY_GENERATION_FAILED");
         assert_eq!(kind.status(), 500);
         assert_eq!(kind.reason(), None);
         assert!(kind.message(7).contains("数据不一致"));
-
         assert_eq!(
             classify_absent(&table, 20),
-            AbsentKind::Inconsistent {
-                last_sesno: 8,
-                last_impact: Noop
-            }
+            AbsentKind::Inconsistent { last_sesno: 8, last_impact: Noop }
         );
     }
 
@@ -207,24 +181,14 @@ mod tests {
         let table = rows(&[(9, Tombstone), (2, Delivery), (5, Mesh)]);
         assert_eq!(
             classify_absent(&table, 6),
-            AbsentKind::Inconsistent {
-                last_sesno: 5,
-                last_impact: Mesh
-            }
+            AbsentKind::Inconsistent { last_sesno: 5, last_impact: Mesh }
         );
-        assert_eq!(
-            classify_absent(&table, 9),
-            AbsentKind::UnitNotPresent(AbsentReason::Deleted)
-        );
+        assert_eq!(classify_absent(&table, 9), AbsentKind::UnitNotPresent(AbsentReason::Deleted));
     }
 
-    // Feature: model-version-timeline-scrub, Property 34: 单元不存在的原因判定（后端）。
     mod prop_absent_reason {
         use proptest::prelude::*;
-
         use super::super::*;
-
-        /// 一条链序版本行序列：sesno 严格递增，影响随机（含 tombstone 与删除后重建）。
         fn chain() -> impl Strategy<Value = Vec<UnitVersionImpact>> {
             (0usize..14).prop_flat_map(|len| {
                 prop::collection::vec(
@@ -239,8 +203,6 @@ mod tests {
                 )
             })
         }
-
-        /// 参考实现：按 sesno 找请求会话之前（含）的最后一行，再按四种情况分支。
         fn reference(rows: &[UnitVersion], requested: u32) -> AbsentKind {
             if rows.is_empty() {
                 return AbsentKind::RefnoNotInChain;
@@ -262,15 +224,11 @@ mod tests {
                 },
             }
         }
-
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(200))]
 
             #[test]
-            fn classify_matches_the_reference_and_its_http_surface(
-                impacts in chain(),
-                requested in 0u32..20,
-            ) {
+            fn classify_matches_the_reference_and_its_http_surface(impacts in chain(), requested in 0u32..20) {
                 let table: Vec<UnitVersion> = impacts
                     .into_iter()
                     .enumerate()
@@ -282,8 +240,6 @@ mod tests {
                     .collect();
                 let kind = classify_absent(&table, requested);
                 prop_assert_eq!(kind, reference(&table, requested));
-
-                // 状态码与错误码与判定一一对应（Requirement 6.5）。
                 match kind {
                     AbsentKind::RefnoNotInChain => {
                         prop_assert_eq!(kind.code(), "REFNO_NOT_IN_CHAIN");
@@ -308,7 +264,6 @@ mod tests {
                 }
             }
 
-            /// 顺序无关：任意重排输入结论不变（版本表来源不保证有序）。
             #[test]
             fn classify_is_independent_of_input_order(
                 impacts in chain(),

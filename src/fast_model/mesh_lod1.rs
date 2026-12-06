@@ -1,22 +1,8 @@
 //! 显示用粗精度网格（`meshes_dir()/lod1-v1/{L0 mesh_id}.mesh`）：L0 之外再准备一份只给
 //! 浏览器远景用的粗网格（plant3d-web 的 DTX 层按屏幕投影直径选档）。
-//!
 //! 边界（ADR-096）：
-//!
-//! - **文件名借 L0 的内容键**，前端手里只有那一个键。内容不是那个键的摘要：不过
-//!   `verify_content_addressed_mesh`，不进任何身份键，不进投影 / 房间判定 / RVM 对拍。
-//! - **目录名带策略版本**（[`LOD1_DIR`]）：容差、比例、门槛任一变动就升 [`LOD1_POLICY_VERSION`]，
-//!   新目录从空开始；旧目录不自动删，启动时点名。
 //! - **标准图元（单位圆柱）的粗网格是 L0 键的纯函数**（[`lod1_segments_for`]）：同一个 L0 键
-//!   永远对应同一份粗网格，启动 / 回填开始时一次写全（[`prepare_canonical_lod1`]），生成期不再
-//!   按元素真实半径重算——0.5 mm 与 4 mm 两套段数的分带边界不对齐，按真实半径算会让同一个
-//!   L0 键在两种段数之间来回改写。
 //! - **目录件 / CSG 件**：盘上已有 `.mesh` 就复用；有 `.none` 标记（求过、省不够）就跳过；只对
-//!   两者都没有的键把整根在弦高容差下限 [`LOD1_MIN_CHORD_TOL_MM`] 下再求值一遍
-//!   （[`bake_lod1_root`]）。稳态下一根里没有待办就一次粗精度求值都不做。
-//! - **失败只记日志**：L0 已经发布，这一份只是显示增强。
-//!
-//! 默认关（`AIOS_MESH_LOD1`，[`lod1_enabled`]）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,12 +27,10 @@ use crate::fast_model::manifold_csg::manifold_to_plant_mesh;
 /// 粗网格策略版本：容差、比例、门槛任一变动就 +1，目录随之换名（见 [`LOD1_DIR`]）。
 pub const LOD1_POLICY_VERSION: u32 = 1;
 /// 粗网格子目录名（`meshes_dir()/lod1-v1/`）。版本号必须与 [`LOD1_POLICY_VERSION`] 一致，
-/// 单测钉着。
 pub const LOD1_DIR: &str = "lod1-v1";
 /// 显示用粗精度副本的弦高容差下限（mm）。L0 是 libgm 复刻口径 0.5 mm。
 pub const LOD1_MIN_CHORD_TOL_MM: f64 = 4.0;
 /// L0 少于这么多三角形的几何不出 L1：省下的顶点抵不上多一次请求。plant3d-web 的
-/// `DTX_LOD1_MIN_SOURCE_TRIANGLES` 与之同值（它据此决定要不要来问）。
 pub const LOD1_MIN_SOURCE_TRIANGLES: usize = 256;
 /// L1 至少要比 L0 少 30% 的三角形才落盘，否则读 L1 没有意义（接口回 404，前端用 L0）。
 pub const LOD1_MAX_KEEP_RATIO: f64 = 0.7;
@@ -64,9 +48,7 @@ pub fn lod1_enabled() -> bool {
 }
 
 /// 粗网格目录：`{mesh_dir}/lod1-v1`。
-pub fn lod1_dir(mesh_dir: &Path) -> PathBuf {
-    mesh_dir.join(LOD1_DIR)
-}
+pub fn lod1_dir(mesh_dir: &Path) -> PathBuf { mesh_dir.join(LOD1_DIR) }
 
 /// 某个 L0 键的粗网格文件路径。
 pub fn lod1_mesh_path(mesh_dir: &Path, mesh_id: &str) -> PathBuf {
@@ -105,21 +87,14 @@ pub(crate) fn lod1_worth_keeping(l0_triangles: usize, l1_triangles: usize) -> bo
 }
 
 /// 单位圆柱（`Manifold::cylinder`）按段数的三角形数：两端盖各 `n − 2`、侧面 `2n`。
-pub(crate) fn unit_cylinder_triangles(segments: i32) -> usize {
-    (4 * segments.max(3) as usize) - 4
-}
+pub(crate) fn unit_cylinder_triangles(segments: i32) -> usize { (4 * segments.max(3) as usize) - 4 }
 
 /// L0 键为 `n` 段时，按 0.5 mm 口径严格落在这一分带**内部**的半径：取使
-/// `2·acos(1 − tol/r) = 360/(n − 2)` 的那个 `r`（段数公式再向上补到 4 的倍数正好回到 `n`）。
-fn band_radius(segments: i32) -> f64 {
-    CHORD_TOL_MM / (1.0 - (std::f64::consts::PI / f64::from(segments - 2)).cos())
-}
+fn band_radius(segments: i32) -> f64 { CHORD_TOL_MM / (1.0 - (std::f64::consts::PI / f64::from(segments - 2)).cos()) }
 
 /// 标准单位圆柱：L0 键的段数 → 粗网格的段数。**L0 键的纯函数**，与元素真实半径无关。
-///
 /// 太小（L0 不足 [`LOD1_MIN_SOURCE_TRIANGLES`]）或省不够 30% 的给 `None`。段数走 e3d-model
 /// 同一条 `circle_segments_uncapped`（45° 封顶、补到 4 的倍数），再封顶 [`MAX_SEGMENTS`]；
-/// 用 `with_min_chord_tol(0.0)` 把线程局部的下限清掉，结果不随调用现场变。
 pub(crate) fn lod1_segments_for(l0_segments: i32) -> Option<i32> {
     if l0_segments < 8 {
         return None;
@@ -149,7 +124,6 @@ pub(crate) fn canonical_lod1_key(key: PrimitiveMeshKey) -> Option<PrimitiveMeshK
 
 /// 与 e3d-model `primitive_instance::build_canonical` 同一只单位圆柱（半径 1、高 1、z 从 0 起），
 /// 但**不进它的进程级缓存**：这里只为算 L0 键和写 L1，234 个键都缓存起来要几十 MB 常驻。
-/// 单测钉着它与 `canonical_primitive_mesh` 的内容键逐位相同。
 fn unit_cylinder_mesh(segments: i32) -> Option<PlantMesh> {
     let solid = Manifold::cylinder(1.0, 1.0, 1.0, segments, false);
     if solid.is_empty() || solid.num_tri() == 0 {
@@ -178,7 +152,6 @@ pub struct Lod1Bake {
     /// 这次求了、没省够（或 L0 本来就小、粗网格空）——不落盘，留 `.none` 标记。
     pub skipped: usize,
     /// L0 里要粗网格的件在粗精度快照里找不到（粗容差下 CSG 失败 / 被丢 / 变成了标准图元）。
-    /// 不留标记，下次再试。
     pub unmatched: usize,
     /// 求值或写盘失败。
     pub failed: usize,
@@ -195,9 +168,7 @@ impl Lod1Bake {
     }
 
     /// 这一轮有没有值得在 info 级点名的事（稳态下全是 reused / known_skipped，只配 debug）。
-    pub fn is_noteworthy(&self) -> bool {
-        self.written + self.skipped + self.unmatched + self.failed > 0
-    }
+    pub fn is_noteworthy(&self) -> bool { self.written + self.skipped + self.unmatched + self.failed > 0 }
 
     fn note_write(&mut self, write: MeshWrite, mesh_id: &str) {
         match write {
@@ -253,11 +224,7 @@ impl<'a> From<&'a BakedElement> for Lod1Source<'a> {
 
 /// 还没有粗网格、也没有标记的一件：要靠粗精度重求才能定。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Lod1Pending {
-    pub geometry_id: GeometryId,
-    pub mesh_id: String,
-    pub mesh_triangles: usize,
-}
+pub(crate) struct Lod1Pending { pub geometry_id: GeometryId, pub mesh_id: String, pub mesh_triangles: usize, }
 
 /// 一根的粗网格规划：按盘分拣的结果。`pending` 为空就不必粗精度求值。
 #[derive(Debug, Default)]
@@ -268,7 +235,6 @@ pub(crate) struct Lod1Plan {
 }
 
 /// 标准图元 L0 键在本进程内的裁决，避免每根都去 stat 盘。按（网格目录，键）记：
-/// 生产只有一个目录，单测各用各的临时目录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CanonicalVerdict {
     Kept,
@@ -298,7 +264,6 @@ fn recall_canonical(mesh_dir: &Path, mesh_id: &str) -> Option<CanonicalVerdict> 
 }
 
 /// 一个标准图元 L0 键的粗网格：写 / 复用 / 不值得 / 失败，进程内每个键只真正碰一次盘。
-/// 失败不记裁决，下次再试。
 fn ensure_canonical_lod1(
     mesh_dir: &Path,
     key: PrimitiveMeshKey,
@@ -345,7 +310,6 @@ fn ensure_canonical_lod1(
 
 /// 启动 / 回填开始时把全部标准单位圆柱的粗网格一次写全（[`canonical_lod1_source_segments`]，
 /// 234 个键）。幂等：第二次全 `reused`。L0 键按与 `bake_element` 同一条
-/// `canonical_mesh_id(key, mesh)` 算，所以文件名就是浏览器会来问的那个键。
 pub fn prepare_canonical_lod1(mesh_dir: &Path) -> Lod1Bake {
     let started = std::time::Instant::now();
     let mut report = Lod1Bake::default();
@@ -375,10 +339,7 @@ pub fn prepare_canonical_lod1(mesh_dir: &Path) -> Lod1Bake {
 
 /// 按盘分拣一根的 L0 几何：标准图元按键当场补齐；目录件 / CSG 件按 `mesh_id` 去重后看盘——
 /// 有 `.mesh` 计 reused、有 `.none` 计 known_skipped、都没有进 `pending`。
-pub(crate) fn plan_lod1<'a>(
-    sources: impl IntoIterator<Item = Lod1Source<'a>>,
-    mesh_dir: &Path,
-) -> Lod1Plan {
+pub(crate) fn plan_lod1<'a>(sources: impl IntoIterator<Item = Lod1Source<'a>>, mesh_dir: &Path) -> Lod1Plan {
     let mut plan = Lod1Plan::default();
     let mut seen = HashSet::new();
     for source in sources {
@@ -389,13 +350,7 @@ pub(crate) fn plan_lod1<'a>(
             continue;
         }
         if let Some(key) = source.primitive_key {
-            ensure_canonical_lod1(
-                mesh_dir,
-                key,
-                source.mesh_id,
-                source.mesh_triangles,
-                &mut plan.settled,
-            );
+            ensure_canonical_lod1(mesh_dir, key, source.mesh_id, source.mesh_triangles, &mut plan.settled);
             continue;
         }
         if lod1_mesh_path(mesh_dir, source.mesh_id).exists() {
@@ -435,12 +390,7 @@ fn write_none_marker(mesh_dir: &Path, mesh_id: &str) {
 
 /// 把粗精度快照里对应 `pending` 的件写成粗网格：值得的落 `.mesh`，不值得的留 `.none`；
 /// 快照里找不到、或在粗容差下变成了标准图元（单位网格与 L0 的实尺寸网格不在同一个坐标系，
-/// 写出来就是错的）计 `unmatched`，不留标记。
-pub(crate) fn write_lod1(
-    plan: &Lod1Plan,
-    coarse: &[GeneratedElement],
-    mesh_dir: &Path,
-) -> Lod1Bake {
+pub(crate) fn write_lod1(plan: &Lod1Plan, coarse: &[GeneratedElement], mesh_dir: &Path) -> Lod1Bake {
     let mut report = Lod1Bake::default();
     let by_id: HashMap<&GeometryId, &GeneratedElement> = coarse
         .iter()
@@ -448,11 +398,7 @@ pub(crate) fn write_lod1(
         .collect();
     for pending in &plan.pending {
         let Some(element) = by_id.get(&pending.geometry_id) else {
-            log::warn!(
-                "[mesh-lod1] {} ({}) 在粗精度快照里没有对应的件，这次不出粗网格",
-                pending.mesh_id,
-                pending.geometry_id
-            );
+            log::warn!("[mesh-lod1] {} ({}) 在粗精度快照里没有对应的件，这次不出粗网格", pending.mesh_id, pending.geometry_id);
             report.unmatched += 1;
             continue;
         };
@@ -485,10 +431,7 @@ pub(crate) fn write_lod1(
 }
 
 /// 一根的粗网格：先按盘分拣，只有 `pending` 非空才在弦高容差下限下把整根再求值一遍。
-///
-/// `cache` 必须是粗网格专用的那一份：目录网格缓存按求值结果复用，与 L0 共用会把两档精度混在一起。
 /// 线程局部的容差下限只盖住这一次求值（e3d-model 的 DFS 内没有线程池），`Restore` 守卫在 panic
-/// 展开时也恢复。
 pub(crate) fn bake_lod1_root<'a>(
     set: &Arc<DbSet>,
     root: RefNo,
@@ -511,19 +454,13 @@ pub(crate) fn bake_lod1_root<'a>(
     }) {
         Ok(outcome) => outcome.elements,
         Err(error) => {
-            log::warn!(
-                "[mesh-lod1] root {root} 粗精度求值失败，{} 件这次不出粗网格: {error:#}",
-                plan.pending.len()
-            );
+            log::warn!("[mesh-lod1] root {root} 粗精度求值失败，{} 件这次不出粗网格: {error:#}", plan.pending.len());
             report.failed += plan.pending.len();
             return report;
         }
     };
     report.absorb(write_lod1(&plan, &coarse, mesh_dir));
-    log::info!(
-        "[mesh-lod1] root={root} pending={} {report}",
-        plan.pending.len()
-    );
+    log::info!("[mesh-lod1] root={root} pending={} {report}", plan.pending.len());
     report
 }
 
@@ -572,9 +509,6 @@ impl Lod1BackfillReport {
 }
 
 /// 给一根已有库补粗网格：L0 **只求值、只算身份**——不写 L0、不算房间、不碰库——再交给
-/// [`bake_lod1_root`] 按盘分拣。L0 文件不在盘上的件视为未发布、跳过，免得给没人会来问的键造孤儿。
-///
-/// `l0_cache` / `l1_cache` 两份目录网格缓存必须分开（精度不同）。
 pub(crate) fn backfill_lod1_root(
     set: &Arc<DbSet>,
     root: RefNo,
@@ -590,10 +524,7 @@ pub(crate) fn backfill_lod1_root(
         let (mesh, mesh_id) = match element_mesh(element) {
             Ok(identity) => identity,
             Err(error) => {
-                log::warn!(
-                    "[mesh-lod1] {} 算不出网格身份，跳过: {error:#}",
-                    element.geometry_id
-                );
+                log::warn!("[mesh-lod1] {} 算不出网格身份，跳过: {error:#}", element.geometry_id);
                 report.identity_failed += 1;
                 continue;
             }
@@ -644,20 +575,14 @@ mod tests {
         assert!(lod1_worth_keeping(256, 64));
     }
 
-    /// 单位圆柱的三角形数公式与 Manifold 建出来的逐位一致（规划时不建体就能判门槛）。
     #[test]
     fn unit_cylinder_triangle_count_matches_the_manifold() {
         for segments in [8, 68, 100, 1000] {
             let mesh = unit_cylinder_mesh(segments).expect("unit cylinder");
-            assert_eq!(
-                mesh.indices.len() / 3,
-                unit_cylinder_triangles(segments),
-                "n={segments}"
-            );
+            assert_eq!(mesh.indices.len() / 3, unit_cylinder_triangles(segments), "n={segments}");
         }
     }
 
-    /// 分带代表半径按 0.5 mm 口径回到同一个 L0 段数：这是「粗网格是 L0 键的纯函数」的前提。
     #[test]
     fn the_band_radius_lands_back_on_its_own_segment_count() {
         for segments in canonical_lod1_source_segments().filter(|n| *n < MAX_SEGMENTS) {
@@ -668,7 +593,6 @@ mod tests {
         }
     }
 
-    /// 234 个会出粗网格的 L0 键：段数都是 4 的倍数、粗网格段数单调不减、每个都省够 30%、
     /// 小键给 None。
     #[test]
     fn lod1_segments_are_a_pure_function_of_the_l0_key() {
@@ -684,10 +608,7 @@ mod tests {
             let n1 = lod1_segments_for(n0).unwrap_or_else(|| panic!("n0={n0} 必须出粗网格"));
             assert_eq!(n1 % 4, 0, "n0={n0} n1={n1}");
             assert!(n1 >= previous, "n0={n0}: {n1} < {previous}");
-            assert!(
-                lod1_worth_keeping(unit_cylinder_triangles(n0), unit_cylinder_triangles(n1)),
-                "n0={n0} n1={n1}"
-            );
+            assert!(lod1_worth_keeping(unit_cylinder_triangles(n0), unit_cylinder_triangles(n1)), "n0={n0} n1={n1}");
             previous = n1;
         }
         assert_eq!(canonical_lod1_key(PrimitiveMeshKey::BoxV1), None);
@@ -697,7 +618,6 @@ mod tests {
         );
     }
 
-    /// 线程局部的容差下限不改变 L0 键 → 粗网格段数的映射。
     #[test]
     fn the_mapping_ignores_an_ambient_chord_tolerance_floor() {
         let plain = lod1_segments_for(200);
@@ -712,15 +632,10 @@ mod tests {
             let key = PrimitiveMeshKey::CylinderV3 { segments };
             let cached = manifold_to_plant_mesh(&*canonical_primitive_mesh(key).expect("canonical"));
             let ours = unit_cylinder_mesh(segments).expect("unit cylinder");
-            assert_eq!(
-                canonical_mesh_id(key, &ours),
-                canonical_mesh_id(key, &cached),
-                "n={segments}"
-            );
+            assert_eq!(canonical_mesh_id(key, &ours), canonical_mesh_id(key, &cached), "n={segments}");
         }
     }
 
-    /// 预生成：234 个文件、文件名是 L0 的内容键、第二次全 reused、一个都不重写。
     #[test]
     fn prepare_writes_every_canonical_lod1_once_and_reuses_afterwards() {
         let dir = tempfile::tempdir().unwrap();
@@ -736,17 +651,10 @@ mod tests {
         assert_eq!(files, first.written + first.reused, "{first}");
         let key = PrimitiveMeshKey::CylinderV3 { segments: 72 };
         let l0_id = canonical_mesh_id(key, &unit_cylinder_mesh(72).unwrap());
-        assert!(
-            lod1_mesh_path(dir.path(), &l0_id).exists(),
-            "文件名是 L0 的键"
-        );
-        let coarse = PlantMesh::des_from_bytes(
-            &std::fs::read(lod1_mesh_path(dir.path(), &l0_id)).expect("readable"),
-        )
+        assert!(lod1_mesh_path(dir.path(), &l0_id).exists(), "文件名是 L0 的键");
+        let coarse = PlantMesh::des_from_bytes(&std::fs::read(lod1_mesh_path(dir.path(), &l0_id)).expect("readable"))
         .expect("rkyv archive");
         assert_eq!(coarse.indices.len() / 3, unit_cylinder_triangles(28));
-
-        // 本进程对这个目录的裁决已记住：第二轮一个文件都不碰。
         let again = prepare_canonical_lod1(dir.path());
         assert_eq!(again.written, 0, "{again}");
         assert_eq!(again.reused + again.known_skipped, 234, "{again}");
@@ -758,22 +666,14 @@ mod tests {
         triangles: usize,
         key: Option<PrimitiveMeshKey>,
     ) -> Lod1Source<'a> {
-        Lod1Source {
-            geometry_id,
-            mesh_id,
-            mesh_triangles: triangles,
-            primitive_key: key,
-        }
+        Lod1Source { geometry_id, mesh_id, mesh_triangles: triangles, primitive_key: key, }
     }
 
     fn element_id(refno: &str) -> GeometryId {
-        GeometryId::Element {
-            refno: refno.to_string(),
-        }
+        GeometryId::Element { refno: refno.to_string(), }
     }
 
     /// 分拣：小件不进、同键去重、有 `.mesh` 计 reused、有 `.none` 计 known_skipped、都没有进 pending；
-    /// 标准图元按键当场补齐、不进 pending。
     #[test]
     fn plan_sorts_sources_by_what_is_already_on_disk() {
         let dir = tempfile::tempdir().unwrap();
@@ -803,18 +703,10 @@ mod tests {
         );
         assert_eq!(plan.settled.reused, 1, "{:?}", plan.settled);
         assert_eq!(plan.settled.known_skipped, 1, "{:?}", plan.settled);
-        assert_eq!(
-            plan.settled.written, 1,
-            "标准图元按键当场写: {:?}",
-            plan.settled
-        );
+        assert_eq!(plan.settled.written, 1, "标准图元按键当场写: {:?}", plan.settled);
         assert_eq!(
             plan.pending,
-            vec![Lod1Pending {
-                geometry_id: d,
-                mesh_id: "e3d_baked_v2_new".to_string(),
-                mesh_triangles: 300,
-            }]
+            vec![Lod1Pending { geometry_id: d, mesh_id: "e3d_baked_v2_new".to_string(), mesh_triangles: 300, }]
         );
         assert!(lod1_mesh_path(dir.path(), &l0_id).exists());
     }
@@ -852,12 +744,7 @@ mod tests {
     #[test]
     fn write_lod1_keeps_marks_and_reports_unmatched() {
         let dir = tempfile::tempdir().unwrap();
-        let (keep, flat, gone, canon) = (
-            element_id("1_1"),
-            element_id("1_2"),
-            element_id("1_3"),
-            element_id("1_4"),
-        );
+        let (keep, flat, gone, canon) = (element_id("1_1"), element_id("1_2"), element_id("1_3"), element_id("1_4"));
         let l0_triangles = unit_cylinder_triangles(100);
         let pending = |geometry_id: &GeometryId, mesh_id: &str| Lod1Pending {
             geometry_id: geometry_id.clone(),
@@ -885,37 +772,21 @@ mod tests {
                 }),
             ),
         ];
-
         let report = write_lod1(&plan, &coarse, dir.path());
         assert_eq!(
             report,
-            Lod1Bake {
-                written: 1,
-                skipped: 1,
-                unmatched: 2,
-                ..Default::default()
-            },
+            Lod1Bake { written: 1, skipped: 1, unmatched: 2,..Default::default() },
             "{report}"
         );
-        let kept = PlantMesh::des_from_bytes(
-            &std::fs::read(lod1_mesh_path(dir.path(), "e3d_baked_v2_keep")).unwrap(),
-        )
+        let kept = PlantMesh::des_from_bytes(&std::fs::read(lod1_mesh_path(dir.path(), "e3d_baked_v2_keep")).unwrap())
         .unwrap();
         assert_eq!(kept.indices.len() / 3, unit_cylinder_triangles(32));
-        assert!(
-            lod1_marker_path(dir.path(), "e3d_baked_v2_flat").exists(),
-            "省不够留标记"
-        );
+        assert!(lod1_marker_path(dir.path(), "e3d_baked_v2_flat").exists(), "省不够留标记");
         assert!(!lod1_mesh_path(dir.path(), "e3d_baked_v2_flat").exists());
         for id in ["e3d_baked_v2_gone", "e3d_baked_v2_canon"] {
             assert!(!lod1_mesh_path(dir.path(), id).exists(), "{id}");
-            assert!(
-                !lod1_marker_path(dir.path(), id).exists(),
-                "{id} 不留标记，下次再试"
-            );
+            assert!(!lod1_marker_path(dir.path(), id).exists(), "{id} 不留标记，下次再试");
         }
-
-        // 再规划一次：keep 已在盘上、flat 有标记、另外两个还是待办。
         let sources = [
             source(&keep, "e3d_baked_v2_keep", l0_triangles, None),
             source(&flat, "e3d_baked_v2_flat", l0_triangles, None),
@@ -935,16 +806,10 @@ mod tests {
         write_none_marker(dir.path(), "e3d_baked_v2_x");
         write_none_marker(dir.path(), "e3d_baked_v2_x");
         assert!(lod1_marker_path(dir.path(), "e3d_baked_v2_x").exists());
-        assert_eq!(
-            std::fs::metadata(lod1_marker_path(dir.path(), "e3d_baked_v2_x"))
-                .unwrap()
-                .len(),
-            0
-        );
+        assert_eq!(std::fs::metadata(lod1_marker_path(dir.path(), "e3d_baked_v2_x")).unwrap().len(), 0);
         assert!(!lod1_mesh_path(dir.path(), "e3d_baked_v2_x").exists());
     }
 
-    /// 旧策略目录只点名不删。
     #[test]
     fn stale_policy_directories_are_listed_but_left_alone() {
         let dir = tempfile::tempdir().unwrap();

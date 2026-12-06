@@ -1,7 +1,5 @@
 //! 数据批次停在出队门之前时的独立看门狗。
-//!
 //! 它与唯一 worker 分属两个 Tokio 任务：即使 worker 卡在一次数据库 await、空间收敛
-//! 或直接退出，这里仍会把队列姿态同时写到 stderr 与每日 JSONL，供异机离线复核。
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -22,7 +20,6 @@ const REPEAT_AFTER_SECS: i64 = 300;
 const PREFIX: &str = "AIOS-QUEUE-STALL";
 
 /// 每日文件名前缀。`batch_failure_log` 的统一读取口要按它找文件——两处各写一遍
-/// 字面量，改名时只改得动一处，而读那一侧不会报错、只会永远读到空。
 pub const FILE_PREFIX: &str = "queue-stalls-";
 
 #[derive(Default)]
@@ -36,10 +33,7 @@ pub async fn run() {
     let mut state = WatchState::default();
     let mut interval = tokio::time::interval(WATCH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    eprintln!(
-        "队列停滞看门狗已启动：等待超过 {WARN_AFTER_SECS}s 的未出队任务将写入 {}",
-        daily_path(Local::now()).display()
-    );
+    eprintln!("队列停滞看门狗已启动：等待超过 {WARN_AFTER_SECS}s 的未出队任务将写入 {}", daily_path(Local::now()).display());
     loop {
         interval.tick().await;
         inspect_and_record(&mut state, Path::new("logs"));
@@ -78,15 +72,7 @@ fn inspect_and_record(state: &mut WatchState, directory: &Path) {
         if !should_emit(wait_secs, now_secs, last_emitted) {
             continue;
         }
-
-        let reasons = classify(
-            &row,
-            paused,
-            auto_work_armed,
-            data_incremental,
-            worker_alive,
-            has_running_row,
-        );
+        let reasons = classify(&row, paused, auto_work_armed, data_incremental, worker_alive, has_running_row);
         if reasons.is_empty() {
             continue;
         }
@@ -123,10 +109,7 @@ fn inspect_and_record(state: &mut WatchState, directory: &Path) {
 
 fn row_key(row: &QueueRow) -> String {
     if row.task_id.is_empty() {
-        format!(
-            "dbnum:{}:{}:{}:{}",
-            row.dbnum, row.epoch_id, row.start_sesno, row.end_sesno
-        )
+        format!("dbnum:{}:{}:{}:{}", row.dbnum, row.epoch_id, row.start_sesno, row.end_sesno)
     } else {
         row.task_id.clone()
     }
@@ -232,18 +215,12 @@ mod tests {
                 "worker_not_alive",
             ]
         );
-        assert_eq!(
-            classify(&row("queued", None), false, true, true, true, false),
-            ["dispatcher_not_claiming_eligible_row"]
-        );
+        assert_eq!(classify(&row("queued", None), false, true, true, true, false), ["dispatcher_not_claiming_eligible_row"]);
         assert!(
             classify(&row("queued", None), false, true, true, true, true).is_empty(),
             "有其他批次正常执行中时，queued 行只是在排队，不应报未认领停滞"
         );
-        assert_eq!(
-            classify(&row("queued", None), false, true, true, false, true),
-            ["worker_not_alive"]
-        );
+        assert_eq!(classify(&row("queued", None), false, true, true, false, true), ["worker_not_alive"]);
     }
 
     #[test]

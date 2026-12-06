@@ -109,15 +109,13 @@ pub fn write_archive(path: &Path, entries: &[(&str, &Path)]) -> anyhow::Result<(
     let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
     let mut writer = ZipWriter::new(file);
     let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(9));
+        .compression_method(CompressionMethod::Deflated).compression_level(Some(9));
     let mut buffer = [0u8; 128 * 1024];
 
     for (archive_path, source_path) in entries {
         validate_relative_path(archive_path)?;
         writer.start_file(*archive_path, options)?;
-        let mut source =
-            File::open(source_path).with_context(|| format!("open {}", source_path.display()))?;
+        let mut source = File::open(source_path).with_context(|| format!("open {}", source_path.display()))?;
         loop {
             let read = source.read(&mut buffer)?;
             if read == 0 {
@@ -160,9 +158,7 @@ pub fn verify_and_extract(fixture_root: &Path) -> anyhow::Result<ExtractedFixtur
         validate_relative_path(path)?;
     }
 
-    let temp = tempfile::Builder::new()
-        .prefix("aios-issue019-")
-        .tempdir()?;
+    let temp = tempfile::Builder::new().prefix("aios-issue019-").tempdir()?;
     let root = temp.path().to_path_buf();
     let file = File::open(&archive_path)?;
     let mut archive = ZipArchive::new(file)?;
@@ -179,7 +175,6 @@ pub fn verify_and_extract(fixture_root: &Path) -> anyhow::Result<ExtractedFixtur
             .with_context(|| format!("undeclared archive entry {name}"))?;
         ensure!(seen.insert(name.clone()), "duplicate archive entry {name}");
         ensure!(entry.size() == spec.bytes, "size mismatch for {name}");
-
         let output = root.join(&name);
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)?;
@@ -187,34 +182,19 @@ pub fn verify_and_extract(fixture_root: &Path) -> anyhow::Result<ExtractedFixtur
         let mut target = File::create(&output)?;
         std::io::copy(&mut entry, &mut target)?;
         target.sync_all()?;
-        ensure!(
-            sha256_file(&output)? == spec.sha256,
-            "hash mismatch for {name}"
-        );
+        ensure!(sha256_file(&output)? == spec.sha256, "hash mismatch for {name}");
     }
 
     ensure!(seen.len() == expected.len());
-    Ok(ExtractedFixture {
-        _temp: temp,
-        root,
-        manifest,
-    })
+    Ok(ExtractedFixture { _temp: temp, root, manifest, })
 }
 
 fn validate_relative_path(path: &str) -> anyhow::Result<()> {
     ensure!(!path.is_empty(), "empty archive path");
     let path = Path::new(path);
-    ensure!(
-        !path.is_absolute(),
-        "absolute archive path: {}",
-        path.display()
-    );
+    ensure!(!path.is_absolute(), "absolute archive path: {}", path.display());
     for component in path.components() {
-        ensure!(
-            matches!(component, Component::Normal(_)),
-            "unsafe archive path: {}",
-            path.display()
-        );
+        ensure!(matches!(component, Component::Normal(_)), "unsafe archive path: {}", path.display());
     }
     Ok(())
 }
@@ -227,10 +207,7 @@ mod tests {
     fn archive_paths_must_stay_relative_and_normal() {
         assert!(validate_relative_path("sesno-024-baseline/ams8000_0001").is_ok());
         for unsafe_path in ["", "../escape", "safe/../../escape", "/absolute"] {
-            assert!(
-                validate_relative_path(unsafe_path).is_err(),
-                "accepted unsafe path {unsafe_path}"
-            );
+            assert!(validate_relative_path(unsafe_path).is_err(), "accepted unsafe path {unsafe_path}");
         }
         #[cfg(windows)]
         assert!(validate_relative_path(r"C:\escape").is_err());

@@ -33,22 +33,15 @@ pub struct DbOptionExt {
     pub http_port: Option<u16>,
 
     /// 自定义最小交付单元类型数组：非空时**完全取代**默认集合
-    /// [`crate::data_interface::generation_root::DEFAULT_DELIVERY_UNIT_TYPES`]。
-    ///
     /// 层级容器（WORL/WORLD/SITE/ZONE）始终被拒绝，配置里写了也会被忽略——否则
-    /// 一次改动就会退化成整区重算。
     #[serde(default)]
     pub delivery_unit_types: Option<Vec<String>>,
 
     /// 在默认最小交付单元类型之外**追加**的类型。
-    ///
-    /// 只在 `delivery_unit_types` 未配置时生效；两者的归一规则见
-    /// [`crate::data_interface::generation_root::resolve_delivery_unit_types_from_config`]。
     #[serde(default)]
     pub append_delivery_unit_types: Option<Vec<String>>,
 
     /// 名称口径（ADR-098）的自动命名前缀：名称以其中之一开头的不算真实名字。`{n}` 匹配一个或多个数字，
-    /// 其余逐字、区分大小写。未配置或为空时用缺省
     /// [`crate::fast_model::name_diff::DEFAULT_AUTO_NAME_PREFIXES`]（`/Copy-of-`、`/Copy-({n})-of-`）。
     #[serde(default)]
     pub name_keyed_auto_name_prefixes: Option<Vec<String>>,
@@ -65,24 +58,18 @@ pub struct DbOptionExt {
     pub http_public_addr: Option<String>,
 
     /// Web 服务允许的 CORS origin 列表；`["*"]` 表示放开（开发期）。
-    /// 未配置时默认放开。
     #[serde(default)]
     pub http_api_cors: Option<Vec<String>>,
 
     /// 数据批次并发在飞数（ADR-011 2026-08-09 修订）。
-    ///
     /// 默认 1 = 现行串行行为。大于 1 时最多同时执行 N 个**稳态 DESI 暂存窗口**
     /// （同 dbnum 恒串行）；非 DESI、基线/冷启动与应急直写批次始终独占。
-    /// 上限 8：暂存内存与写回压力随在飞数线性放大。
     #[serde(default)]
     pub data_batch_workers: Option<usize>,
 
     /// 启动即自动干活（默认 `true`，见 [`startup_autorun`]）。
-    ///
     /// 显式关掉时：启动重扫照常发现并入队，但排出来的行挂起（`DataBatch::held`）、
     /// 空闲轮那侧的持久积压也不消化，启动全量房间重建同样不跑；某个 dbnum 真的
-    /// 来了增量（watch 事件 / 人工执行）才放行它那一条。它与队列暂停是两道独立
-    /// 的门：暂停是跨重启保留的运维意图，这个开关只描述本次启动。
     #[serde(default)]
     pub startup_autorun: Option<bool>,
 
@@ -105,18 +92,13 @@ pub struct DbOptionExt {
     pub model_incremental: Option<bool>,
 
     /// **调试用**：模型增量只消费这些类型的生成根（默认空 = 不限类型）。
-    ///
-    /// 例如 `["BRAN", "EQUI"]`：数据增量照常摄入、水位照常推进、模型工作照常入队，
     /// 但本进程只领取 `noun` 在名单内的 `regen_root` / `delete_cleanup` 行，其余类型
     /// 的行留在 `model_update_pending` 里不消费。环境变量
-    /// [`MODEL_INCREMENTAL_TYPES_ENV`] 压过它。口径与全部护栏见
-    /// [`crate::data_interface::model_type_scope`]。
     #[serde(default)]
     pub model_incremental_types: Option<Vec<String>>,
 
     // `room_incremental`（房间增量阶段的开关）与 `room_resident_model`（常驻房间模型的开关）
     // 两个键随房间流程退役（ADR-073 D7；ADR-067 D9 作废）：房间归属随每个生成根算出、与模型行
-    // 同事务落库，没有独立的房间阶段可开关；常驻房间模型是那一步的算法输入，只随编译期
     // `project_hd` / `project_hh` 特性一道门走。配置里再写这两个键会进「未知键」告警名单。
     /// **已退役（2026-10-23）**：房间归属计算不再是开关，算得了房间的进程恒开（见 [`room_membership`]）。
     /// 键还留在结构里只为了老配置读得进、不进「未知键」告警；写了不生效，启动横幅点名
@@ -125,9 +107,6 @@ pub struct DbOptionExt {
     pub room_membership: Option<bool>,
 
     /// 空间查询「所属专业」的派生规则（plant3d-web ADR 0067 / 计划 2026-09-20 §4.1）：
-    /// 候选属主链上 SITE 的 `NAME` 含哪组关键字（大小写不敏感）就落哪个专业值，首个命中的规则生效，
-    /// 都不中为 0「其他」。缺省即 legacy 后端 `spec_info.rs::site_name_to_spec_value` 那张表
-    /// （见 [`default_spec_value_rules`]），两种数据源对同一构件报同一个专业。
     #[serde(default)]
     pub spec_value_rules: Option<Vec<SpecValueRuleConfig>>,
 
@@ -136,7 +115,6 @@ pub struct DbOptionExt {
     pub catalogue_project_priority: Option<Vec<String>>,
 
     /// `project_path` 之外的搜索根（本地路径或 UNC，顺序即优先级；ADR-078 D2）。
-    ///
     /// MDB 声明的外部项目按项目码在 `[project_path] ++ project_search_paths` 里找 `<code>000`
     /// 库目录；远程项目（`\\server\share\Projects`）填这里。默认空 = 只看 `project_path`。
     /// 取代退役的 `included_projects` 名单（见 [`project_search_paths`]）。
@@ -144,7 +122,6 @@ pub struct DbOptionExt {
     pub project_search_paths: Option<Vec<String>>,
 
     /// **调试用**：把增量摄入的数据批次圈到这些 dbnum（默认空 = 全范围）。
-    ///
     /// 命令行 `serve --watch-dbnum` 压过它；SYS meta 不受限。它与
     /// `manual_db_nums` / `exclude_db_nums` 无关（那两个已被剥夺增量否决权），
     /// 也不是 `--debug-dbnum`（那个额外带链路追踪且进不了配置文件）。
@@ -212,7 +189,6 @@ pub struct DbOptionExt {
 
     /// **已退出配置文件（ADR-083，2026-09-18）**：介质由环境变量 [`STORE_MODE_ENV`] 与
     /// `store_mode` 分层决定，这一键**不再参与裁决**。字段留着只为了旧配置照常解析、
-    /// 并在启动时由 [`store_mode_notices`] 点名「这一行已不生效」。
     #[serde(default)]
     pub in_memory_db: Option<bool>,
 
@@ -232,25 +208,15 @@ pub struct DbOptionExt {
     pub data_face: Option<String>,
 
     /// XGEOMETRY 子树整体排除的入口门（T2.2 / 核对表 R2，**默认 false = 关**）。
-    ///
-    /// 开着时，计划层把「元素自身或任一祖先是 XGEOM」的变更整个挡在模型工作之外
-    /// （不排 RegenRoot / Transform / DeleteCleanup）——core 对显式几何走另一条路，
-    /// 我们今天把它卷进增量属于错做。数据侧不受影响（ATT 回填照走）。
-    /// 详见 [`model_xgeometry_gate`]。
     #[serde(default)]
     pub model_xgeometry_gate: Option<bool>,
 
     /// significant 位压过 point 容器跳过（T2b / 核对表 R9，**默认 false = 关**）。
-    ///
-    /// 开着时，core 位表判显著的 noun 即使字典 `point = true` 也能当生成根。
-    /// 按 E3D 3.1 快照这只影响一个 noun（`AIDTEX`），关掉的是「AIDTEX 直接挂
     /// SITE/ZONE/WORL 下时一个工作项都不产生」这条已确认的漏。
-    /// 详见 [`model_significant_over_point`]。
     #[serde(default)]
     pub model_significant_over_point: Option<bool>,
 
     /// 丢弃 core 判为既非 significant 也非 primitive、且字典看不出几何能力的 noun
-    /// 所产生的模型工作项（T2c 第一批，默认关闭）。数据明细不受影响。
     #[serde(default)]
     pub model_entry_drop_no_geometry: Option<bool>,
 
@@ -262,49 +228,33 @@ pub struct DbOptionExt {
     /// direct 窗口规划器的元数据门（**默认开**，2026-09-08）：一个元素这一窗只改了元数据属性
     /// （现行判据是两票：字典 DCHC=0 **且** 生成器不读，见 [`model_skip_metadata_only_changes`]；
     /// 2026-09 之前是效果表 DataOnly ∧ DCHC=0 的 `NAME / DESC / PURP / FUNC / LCHKDA` 五个）
-    /// 且成员 / 属主 / 类型都没动，
-    /// 不上卷成单元、不让它的根重算；账本与闭包种子照收。`false` = 回到「任何属性变了就整根算」。
-    /// 详见 [`model_skip_metadata_only_changes`]。
     #[serde(default)]
     pub model_skip_metadata_only_changes: Option<bool>,
 
     /// 刚体前移便宜路径（ADR-066，**默认开**，2026-10-14 翻）：一窗里只动了 `POS / ORI` 的锚点名下、
-    /// 已安定的生成根不整根重算，改为对投影记录左乘刚体增量并按 regen 同款发布一次。
-    /// `false` 才关；关着时窗口规划器的产物与今天逐位相同。详见 [`model_transform_cheap_path`]。
     #[serde(default)]
     pub model_transform_cheap_path: Option<bool>,
 
     /// 单元级发布（ADR-080 D9，**默认开**，2026-10-14 翻）：一窗里被判要重算的生成根不整根重算，改为
-    /// 只重建 `plan_update(S→T)` 点名的那几件，以 `Partial` 提交叠在根回执之下发布。
-    /// `false` 才关；关着时计划与执行体的产物与今天逐位相同。详见 [`model_unit_level_publish`]。
     #[serde(default)]
     pub model_unit_level_publish: Option<bool>,
 
     /// 结构连接正向级联（联动对齐计划 C2，默认关闭）：窗口里改了 `SJOI` / `FIXING` / `SCTN` …
     /// 时，把 `CREF` / `JOIS` / `JOIE` / `CFRA` 回指成立的对端的生成根一起重算。
-    /// 详见 [`model_structural_connection_cascade`]。
     #[serde(default)]
     pub model_structural_connection_cascade: Option<bool>,
 
     /// 电缆端点 / 路由反向级联（联动对齐计划 C8 同库版，**默认开**，2026-10-17 翻）：窗口里改了 `EQUI` / `ELCONN` /
-    /// `CWBRAN` 时，到本库 `STAREF` / `ENDREF` 反向表点查引用它的电缆，把电缆的生成根一起重算。
-    /// 详见 [`model_cable_endpoint_cascade`]。
     #[serde(default)]
     pub model_cable_endpoint_cascade: Option<bool>,
 
     /// 设计侧通用一跳反查（级联查询换源计划 P4，**默认开**，2026-09-30 起，GitHub #32）：窗口里的变更元素到 MDB 每个设计库
-    /// 的每张 kind-16 反向引用表点查引用者，`POSREF` 的引用者上卷成根并进 `touched`。
     /// 详见 [`model_design_reference_cascade`]。
     #[serde(default)]
     pub model_design_reference_cascade: Option<bool>,
 
     /// GPSET 规则组 `SCOSEL` 求值（分组节点 G3，**默认开**）。
-    ///
-    /// E3D 没有这道开关。配置缺省、未写或写 `true` 时，`/tree/children?resolved=1`、
-    /// `/model/generate`、`/model/records` 对非空 `SCOSEL` 求值并追加规则命中的成员
     /// （`ResolvedMember::Rule`，`via` 是 `null`）。显式 `false` 或环境变量
-    /// `AIOS_GROUP_SCOSEL=0` / `false` 才关闭；关闭时不读 `SCOSEL`、不建求值域，响应与旧口径逐字相同。
-    /// 详见 [`group_scosel`]。
     #[serde(default)]
     pub group_scosel: Option<bool>,
 
@@ -324,20 +274,12 @@ pub struct DbOptionExt {
 /// `[review_auth]` —— 三维校审接口的 JWT 鉴权（移植自 plant-model-gen
 /// `src/web_api/jwt_auth.rs::ReviewAuthConfig`，旧配置在它的
 /// `db_options/DbOption.toml:239-245`）。
-///
 /// 四个键都可以不写；缺省值与旧端 `ReviewAuthConfig::default()` **逐字相同**，这样
 /// 「把后端地址从 :3100 换到 :8022」不需要同时搬配置（移植计划 G4）。
-///
 /// ```toml
 /// [review_auth]
-/// enabled = false              # 本地联调可临时关；上线前改回 true
 /// debug_project_id = "debug-project"
-/// debug_user_id = "designer_001"
-/// debug_role = "sj"            # sj / jd / sh / pz
-/// ```
-///
 /// 注意 JWT 密钥**不在这里**：它仍是 `JWT_SECRET` 环境变量与 `[model_center].token_secret`
-/// 那一路（旧端 `JwtConfig::from_config_file`），本次移植不改它的取值口径。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReviewAuthSection {
     #[serde(default)]
@@ -351,21 +293,10 @@ pub struct ReviewAuthSection {
 }
 
 /// `[platform_auth]` —— PMS 平台入站（S2S）鉴权，与 [`ReviewAuthSection`] 分离。
-///
-/// 影响面就是 PMS 入站那六条（`embed-url` / `workflow/sync` / `workflow/verify` /
-/// `annotations/check` / `cache/preload` / `delete`），旧端那段配置的注释写的也是这句话。
-///
-/// ```toml
-/// [platform_auth]
-/// enabled = true
-/// debug_token = ""                                  # enabled = false 时允许的调试 token
 /// review_web_base_url = "http://123.57.182.243"     # 见下
-/// ```
-///
 /// `review_web_base_url` 是本次移植新增的一格（计划 Q5）：旧端 `embed_url.rs:464` 靠
 /// `web_server::managed_project_sites::get_site(site_id)` 去站点注册表里取 viewer 地址，
 /// 而 gen-model 没有那张表。它落在本段而不是另开一节，是因为它正是 `embed-url` 回给 PMS
-/// 的那个地址——与本段其余键同一个影响面。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PlatformAuthSection {
     #[serde(default)]
@@ -377,16 +308,10 @@ pub struct PlatformAuthSection {
 }
 
 /// `[review_attachments]` —— 校审附件落哪儿。
-///
 /// ```toml
 /// [review_attachments]
 /// dir = "review_attachments"   # asset_root 下的子目录名；写绝对路径则原样使用
-/// ```
-///
 /// **URL 前缀 `/files/review_attachments/` 与 50MB 单文件上限不是配置项**，也不打算变成
-/// 配置项：前者是 plant3d-web 写死的契约（`reviewApi.ts`，落库的 `download_url` 里也带着
-/// 它），后者连错误文案「文件超过 50MB 上限」一起被判据 A4/A5 钉住。能配的只有「文件放在
-/// 磁盘哪个目录」这一件与契约无关的事。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReviewAttachmentsSection {
     #[serde(default)]
@@ -394,17 +319,11 @@ pub struct ReviewAttachmentsSection {
 }
 
 /// `[rvm_check]` —— RVM 比对测试页用的本机工具路径。
-///
-/// 不放账号、密码、项目码或 MDB：那些由页面每次提交。路径留空时按
 /// `aios-database.exe` 同目录、`tools\` 和开发期常见的 Cargo 输出目录查找。
-///
-/// ```toml
-/// [rvm_check]
 /// e3d_launcher = "D:/apps/gen-model/scripts/e3d/run_ams_c_entrymacro.bat"
 /// work_dir = "D:/apps/gen-model/output/rvm-check"
 /// alive_timeout_secs = 300
 /// timeout_secs = 1200
-/// ```
 pub use aios_rvm_check::RvmCheckSection;
 
 /// `[review_auth]` 缺省值，逐字取自旧端 `jwt_auth.rs::ReviewAuthConfig::default()`。
@@ -456,7 +375,6 @@ impl PlatformAuthSection {
     }
 
     /// 校审 Web 基址（计划 Q5）。不做尾斜杠归一——归一规则在 `embed_url` 那边，
-    /// 与旧端 `normalize_frontend_base_url` 同一份，这里只负责「配没配」。
     pub fn review_web_base_url(&self) -> Option<&str> {
         non_blank(self.review_web_base_url.as_ref())
     }
@@ -488,14 +406,12 @@ pub fn review_attachments() -> ReviewAttachmentsSection {
 }
 
 /// 环境变量名：明知校审数据活不过重启也要启用校审域。
-///
 /// 逃生门只给演示与联调。它是**环境变量**而不是配置键，正是因为这不该是一个能躺在
 /// `DbOption.toml` 里过一个月的决定——环境变量进程一停就没了。开着时启动横幅每次都会
 /// 点名它（`web_service::review::db::ReviewPersistence::startup_line`）。
 pub const REVIEW_ALLOW_EPHEMERAL_STORE_ENV: &str = "PLANT_REVIEW_ALLOW_EPHEMERAL_STORE";
 
 /// 是否显式放行「校审数据落在活不过重启的介质上」。取值规则同 [`STARTUP_AUTORUN_ENV`]
-/// （认 `1/true/yes/on` 与 `0/false/no/off`，认不出的值当没设）。
 pub fn review_allow_ephemeral_store() -> bool {
     std::env::var(REVIEW_ALLOW_EPHEMERAL_STORE_ENV)
         .ok()
@@ -505,7 +421,6 @@ pub fn review_allow_ephemeral_store() -> bool {
 }
 
 /// 运行期模型资源根：`/assets` 与 `/files/review_attachments` 公开的都是它底下的东西。
-///
 /// 顺序：`PLANT_ASSET_ROOT` → exe 同级 `assets` → exe 上一级 `backend/assets`（发布包形态）
 /// → 相对工作目录的 `assets`。`web_service::serve` 与 [`review_attachments_dir`] 都从这里取，
 /// 两处必须是同一个答案——否则附件传得上去、下不来。
@@ -534,11 +449,8 @@ pub fn asset_root() -> PathBuf {
 }
 
 /// 校审附件的落盘目录 —— **上传落盘与 `/files/review_attachments` 静态服务的唯一出处**。
-///
 /// 上传 handler（`web_service::review::attachments`）与 ServeDir 挂载点必须都走这一个
 /// 函数。此前上传那侧写死的是相对路径 `assets/review_attachments`：`PLANT_ASSET_ROOT`
-/// 一设，两边就指向不同目录，症状是「传得上去、下不来」，而且两条路径各自都「成功」了
-/// ——正是宪法 III 说的那种静默失效。
 pub fn review_attachments_dir() -> PathBuf {
     review_attachments_dir_under(&asset_root(), review_attachments().dir())
 }
@@ -636,11 +548,9 @@ impl From<DbOption> for DbOptionExt {
 }
 
 /// `DbOption.toml` 中不属于 `aios_core::DbOption` 的扩展字段。
-///
 /// `aios_core::get_db_option()` 只反序列化 `DbOption` 本身，扩展字段会被丢弃，
 /// 因此这里对同一个配置文件再读一次，只取扩展部分。
 /// `Serialize` 不是给谁写配置用的，是 [`ext_field_names`] 用来枚举自己有哪些字段的
-/// 唯一途径——加字段时那句告警要自动跟上，靠的就是它。
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct DbOptionExtFields {
     #[serde(default)]
@@ -787,41 +697,21 @@ struct DbOptionExtFields {
 }
 
 /// 读一次 `DbOption` 的扩展字段，把三种结局分开——它们要求的处置完全不同。
-///
 /// * **配置文件不存在** → `Ok(默认值)`。这里沉默**不是**因为「没配置也能好好跑」：
 ///   真跑起来的进程还会调 `aios_core::get_db_option()`，那边 `File::with_name` 是
 ///   `required` 且 `build().unwrap()`，缺文件当场 panic，轮不到这句话说什么。沉默是
 ///   因为单测与探针根本不带 `DbOption.toml`，在这儿嚷一句只会让每次 `cargo test` 都
-///   挂一条假告警，真告警反而没人看。
 /// * **文件在但读不动**（TOML 语法错，或任一字段类型写错）→ `Err(说明)`。
-/// * **文件在且合法** → `Ok(取到的值)`。
-///
-/// 三格里真正「能活下来、又没人吭声」的只有一格：核心配置解析得动，只是某个**扩展**
-/// 字段类型写错。TOML 整个语法坏掉那格 `aios_core` 会先 panic 掉二进制路径，本函数
-/// 的 Err 只在 python 与单测那两条路上还有意义。本轮修的就是能活下来那一格。
-///
-/// 这个 `Result` 就是本函数存在的理由。它此前写成
 /// `.ok().and_then(|s| s.try_deserialize().ok()).unwrap_or_default()`，把上面第二种
-/// 结局折叠进了第一种：配置里任何一个字段类型写错，**整张扩展表一起回落默认值**，
 /// 而且一声不响。`startup_autorun`、`watch_dbnums`、`data_batch_workers`、
-/// `http_api_addr` 会同时失效，服务看上去一切正常，只是没在按配置跑。
-///
 /// **未知字段仍然照收不误**，这是现状也是有意的：`DbOptionExtFields` 没有
-/// `deny_unknown_fields`，配置里多出来的键会被忽略。整张表本来就只取
 /// `aios_core::DbOption` 之外的那一部分，同一个文件里属于 `DbOption` 的键在这里
-/// 全是「未知」的——拒收未知字段会让每一个正常配置都读不动。代价是拼错一个键名
 /// 不会有人告诉你，退役键 `net_window_collection` 正是为此才由
-/// [`probe_retired_net_window_config`] 单独探测。
 fn read_ext_fields(configured: Option<OsString>) -> Result<DbOptionExtFields, String> {
     let config_name = ext_config_name(configured.clone());
     // `required` 不能写死 `false`。`required(false)` 时 `config` 会把**定位文件**那一
     // 阶段的每一种失败都折叠成「没有这个文件」——不只是真的没有，还包括「扩展名不
-    // 是它认得的格式」和读文件本身失败（权限、被独占、这个路径其实是个目录）。于是
-    // `DB_OPTION_FILE` 指到一个没有扩展名、或者叫 `.cfg` 的文件时，文件明明在那儿、
-    // 内容明明写坏了，却会静默回落默认值——正是本函数要消灭的那种沉默。
-    //
     // 所以先自己看一眼那儿有没有东西：有就 `required(true)`，读不动一律变成 Err；
-    // 真没有才允许「缺文件 = Ok(默认值)」。候选路径沿用
     // [`config_path_candidates`]（字面路径，外加补 `.toml`），与退役开关探针同一口径；
     // 换句话说 `DbOption.json` 这类非 TOML 落在口径之外，仍旧走 `required(false)`。
     let present = config_path_candidates(configured)
@@ -836,16 +726,7 @@ fn read_ext_fields(configured: Option<OsString>) -> Result<DbOptionExtFields, St
 }
 
 /// 扩展表里全部字段的名字，从 [`DbOptionExtFields`] 自身导出。
-///
 /// 读坏配置时整张表一起回落，那句告警得说清「一起」是哪些人。手抄一份名单迟早会
-/// 与结构体脱节——加了字段而告警没跟上，那个字段就成了失效了却没人告诉你的设置，
-/// 正是本轮要修的毛病换个地方重演。所以名单从结构体自己身上取。
-///
-/// 走 `serde_json` 是因为 `Option` 字段没有 `skip_serializing_if`，默认值序列化出来
-/// 每个键都在（值为 `null`），键集恰好就是字段全集。取不到就退成空表：一句话少几个
-/// 名字，好过为了凑名字让启动崩掉。
-///
-/// 拿到的是 **serde 名**而不是 Rust 标识符。若哪天某个字段带上
 /// `#[serde(rename = "…")]`，这里给出的就是 rename 后那个——那正是运维在
 /// `DbOption.toml` 里亲手写的键名，也就是他该去改的那一行。
 fn ext_field_names() -> Vec<String> {
@@ -856,12 +737,6 @@ fn ext_field_names() -> Vec<String> {
 }
 
 /// 把一次读取的结局落成最终取值：读坏时回落默认值，并留下那句必须被人看见的话。
-///
-/// 读坏了仍旧回落默认值、而不是让启动失败——配置写错的部署此前是能起来的，只是
-/// 没在按配置跑。本轮要改掉的是「一声不响」，不是「还能起来」。
-///
-/// 单独拆出来是为了能测：[`load_ext_fields`] 的 `OnceLock` 一个进程只跑一次，
-/// 两种结局没法在同一次测试里各走一遍。
 fn loaded_from(read: Result<DbOptionExtFields, String>) -> (DbOptionExtFields, Option<String>) {
     match read {
         Ok(fields) => (fields, None),
@@ -869,13 +744,9 @@ fn loaded_from(read: Result<DbOptionExtFields, String>) -> (DbOptionExtFields, O
             DbOptionExtFields::default(),
             // 出错的那一项之外还有谁一起失效，必须逐个写在话里：运维看见「配置没生效」
             // 只会去看自己刚改的那一行，不会想到 startup_autorun 也一并回默认了。
-            // 名单摆在最后一句，终端里最容易扫。
-            //
             // 措辞只说「配置里写的值没生效」而不说「现在全是默认值」：环境变量与
-            // 命令行覆盖走的是 `env_override.or(configured)`（见
             // [`effective_startup_autorun`]、[`effective_incremental_stage`]）和
             // `watch_scope::resolved`，配置回落压根碰不着它们。说成「全是默认值」
-            // 会把排障的人指向一个错误的现场。
             Some(format!(
                 "⚠ 扩展配置未生效：{error}。修好配置后重启，本进程内取值不会再变。\
                  整张扩展表一起回落——出错的那一项之外，下面这些键在配置里写的值\
@@ -893,13 +764,7 @@ fn load_ext_fields() -> &'static DbOptionExtFields {
         let (fields, notice) = loaded_from(read_ext_fields(std::env::var_os("DB_OPTION_FILE")));
         if let Some(notice) = notice {
             // 直接进 stderr 而不是 `log::error!`：`serve` 路径没有装 log 后端，
-            // `log` 宏一个字也落不下来（同 `fast_model::prim_model` 里那条注释）。
-            //
-            // 打在装载处而不是 `run_cli` 的启动横幅里，而且不留一个「告警文本」入口
-            // 给调用方去取：横幅只在二进制路径上跑，python 模块走 `exec_api` 直接调
             // [`get_db_option_ext`] / [`watch_dbnums`]，压根不经过 `run_cli`。这一句
-            // 是「启动日志里一声不响」的正面修复，它必须挂在取值本身上——谁用到这张
-            // 表，谁就一定听得见，不依赖任何人记得去打印它。
             eprintln!("{notice}");
         }
         if let Some(notice) = extra_element_dbnums_notice(fields.extra_element_dbnums.as_deref()) {
@@ -925,20 +790,14 @@ fn meshes_dir_from_asset_root(asset_root: Option<OsString>) -> Option<PathBuf> {
 }
 
 /// 网格目录的**唯一解析口**（ADR-068 追记 D7，2026-09-19）。
-///
 /// 顺序：`PLANT_ASSET_ROOT`（非空白）→ `<root>\meshes`；否则配置里的 `meshes_path`；否则
 /// [`asset_root`] 兜底出来的那个 `assets` 下的 `meshes`。与 `/assets` ServeDir 认同一枚环境变量、
 /// 同一条优先级——浏览器端取 `.mesh` 走 `/assets/meshes/<hash>.mesh`，挂的是 `asset_root()`；
-/// 生成侧落盘、`/api/v1/meshes/{hash}` 直读、常驻房间模型预热面板网格，都得是同一个目录。
-///
 /// 此前只有 `DbOptionExt.inner`（[`get_db_option_ext`] 经 [`apply_asset_root`]）带这一层覆盖，而
 /// 生成侧与十几处读侧直接拿 `aios_core::get_db_option().get_meshes_path()`（只认配置 `meshes_path`）。
 /// 配了 `meshes_path` 又设了 `PLANT_ASSET_ROOT` 的部署（2026-09-19 f13 实测）：初始化把网格写到
 /// `<ws>\meshes`，房间常驻模型到 `<ws>\assets\meshes` 找面板网格 → 230 块面板 `stage=mesh-warm`
 /// 全缺、房间 degraded，而两库初始化照样 in_sync——两条路径各自都「成功」，正是 ADR-075 D6 记过的
-/// 那种静默失效。所以它是一个函数而不是两处各算各的。
-///
-/// 只解析、不碰磁盘；要顺手建目录用 [`meshes_dir`] / [`meshes_dir_for`]。
 pub fn meshes_dir_of(option: &DbOption) -> PathBuf {
     resolve_meshes_dir(
         std::env::var_os("PLANT_ASSET_ROOT"),
@@ -964,7 +823,6 @@ fn resolve_meshes_dir(
 /// 全局配置下的网格目录，**并保证目录存在**——沿用 `DbOption::get_meshes_path` 的建目录语义，
 /// 生成侧与读侧此前都靠它。全仓只许经这里（或 [`meshes_dir_for`]）拿网格目录，不许再直接调
 /// `get_meshes_path()`：`clippy.toml` 的 `disallowed-methods` 与 `meshes_dir_is_the_only_resolver`
-/// 两道钉守着。
 pub fn meshes_dir() -> PathBuf {
     meshes_dir_for(aios_core::get_db_option())
 }
@@ -1009,7 +867,6 @@ fn meshes_dir_notice_for(
 }
 
 /// 两个目录是不是同一个：都在盘上就按规范化路径比（junction / 大小写 / 斜杠方向都吸掉），
-/// 有一个还不存在就退回字面比较。
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -1029,8 +886,6 @@ pub(crate) fn apply_asset_root(mut option: DbOption) -> DbOption {
 }
 
 /// 严格读取模板版本，配置解析失败时禁止静默回落自动识别。
-///
-/// `Some` 就是手动选择：调用方不得再跑数据库探针或做“冲突阻断”。
 /// `None` 交给共享加载器（`DirectSchema::open_from_env`）决定后续路径。
 pub(crate) fn configured_e3d_version() -> Result<Option<String>, String> {
     Ok(read_ext_fields(std::env::var_os("DB_OPTION_FILE"))?.e3d_version)
@@ -1159,14 +1014,7 @@ pub fn model_regen_execution_group() -> usize {
 }
 
 /// 一片内存批最多携带多少个已生成元素（默认 8000，下限 1）。
-///
 /// 模型生成先把根产进内存、再串行发布。切片预算不能只按根数算：一个 BRAN 和一个
-/// EQUI 的元素数差两个数量级，「只有 16 根」的一页照样可以是进程里最肥的东西，而
-/// 内存里躺的是 `GeneratedElement`（世界系 f64 CSG 实体），不是几十字节的元数据。
-///
-/// 它是**上限**，不是常规切分点：常规切分点仍是 [`model_regen_execution_group`]
-/// 那一档根数（发布 cohort 宽度），本预算只在一页异常肥时提前封片。单根永远不拆
-/// （根是发布的原子单位），所以真实峰值是「一份预算 + 一根」。
 pub fn model_memory_slice_elements() -> usize {
     load_ext_fields()
         .model_memory_slice_elements
@@ -1190,7 +1038,6 @@ pub const MODEL_OVERLAY_MAX_ROOTS_DEFAULT: usize = 50_000;
 /// [`model_element_cache_max_entries`] 没写时的默认值（ADR-082 D5，同一次实测）：
 /// 每份 `DbSet` **3.6–4.7 KB / 元素**（7997 176,982 条 643.8 MB、1112 30,967 条 121.8 MB、8000 11,674 条 54.9 MB），
 /// 200,000 条 ≈ 0.7–0.95 GB / 库；样例里最大的 7997 整库一遍只装到 177k，默认值下一遍生成不会清一次，
-/// 清的只是长驻之后越过一整遍的累积。
 pub const MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT: usize = 200_000;
 /// [`model_generation_input_max_dbnums`] 没写时的默认值：**0 = 不限**（ADR-084 D3，2026-09-22）。
 /// 与 ADR-082 D5 同一条路——先只加能力、行为一个字不变，真机量过「每窗重开一份 `GenerationInput` 的代价」
@@ -1202,21 +1049,12 @@ pub const MODEL_HISTORICAL_SNAPSHOTS_MAX_DEFAULT: usize = 16;
 
 /// 进程内模型投影 overlay（`ModelMemoryStore` 的 `Current` 作用域）最多常驻多少个**根**
 /// （`DbOption.toml` 的 `model_overlay_max_roots`，环境变量 [`MODEL_OVERLAY_MAX_ROOTS_ENV`] 压过；
-/// 没写 = [`MODEL_OVERLAY_MAX_ROOTS_DEFAULT`]，**写 0 = 不限**。2026-09-20 用户拍板 d-149 时先按
 /// 「默认 0、现场先量再配」落地，同日 mem 档实测之后按用户要求定了默认值，见 ADR-082 D5）。
-///
-/// overlay 此前无界——一个根进来就一直在，直到显式失效或整库清空；长驻进程碰过的根越多它越大。
-/// 设了上限之后，每次发布与每次 durable ACK 之后按**最近一次提交**的先后（LRU）逐出**已 durable
 /// ACK 且与回执逐字相符**的根（`ack.medium.is_durable() && ack.matches(receipt)`——「不在 write-behind 待刷」
 /// 就是这句话的另一种说法：待刷的根要么还没 ACK、要么 ACK 已被新一版提交作废；2026-09-22 起 ACK 是房间边
 /// 唯一证据的根也排除，见 `ScopeState::ack_is_stray_room_evidence` / `ack_owes_room_edges`），
 /// 整根记录 + 回执 + ACK 一起掉；没有可逐出的就不逐（未落盘的一条不丢）。只在 durable 介质（`store_mode().is_durable()`）下生效：
 /// 嵌入 kv-mem 时 overlay 就是唯一一份，没有可回退的冷读。逐出之后读路对该根直读 RocksDB
-/// （本来就支持），单元级发布 / 刚体前移拿不到 S 端基线回退 regen，`RoomOnly` 整库房间重算对
-/// 冷根从库里读行再算（ADR-073 D13 2026-09-20 改口）。
-///
-/// 按根数不按字节：一根从 1 条到上千条记录不等，但逐出单位就是整根，按字节记账要逐条估算，
-/// 数量零成本且直观；现场先量（`/health.model_cache.resident_roots`）再配。
 pub fn model_overlay_max_roots() -> usize {
     effective_count_limit(
         std::env::var(MODEL_OVERLAY_MAX_ROOTS_ENV).ok().as_deref(),
@@ -1227,13 +1065,7 @@ pub fn model_overlay_max_roots() -> usize {
 
 /// 生成用 `DbSet` 的池级元素缓存（[`model_element_cache`]）最多装多少个**元素**
 /// （`DbOption.toml` 的 `model_element_cache_max_entries`，环境变量
-/// [`MODEL_ELEMENT_CACHE_MAX_ENTRIES_ENV`] 压过；没写 = [`MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT`]，
-/// **写 0 = 不限**，d-149 / ADR-082 D5）。
-///
 /// 缓存体在 vendor `e3d-io` 的 `DbSet::with_element_cache_limit`：满了**整张清**（与四张版本表
-/// 缓存同一个做法，零簿记），下一次读再从文件装。每份 `DbSet` 各算——生成输入缓存
-/// （`GENERATION_INPUT_CACHE`）每库留一份，所以进程里的上限是「库数 × 这个数」。
-/// 关掉缓存（[`MODEL_ELEMENT_CACHE_ENV`]`=false`）时这个数没有意义。
 pub fn model_element_cache_max_entries() -> usize {
     effective_count_limit(
         std::env::var(MODEL_ELEMENT_CACHE_MAX_ENTRIES_ENV)
@@ -1246,13 +1078,8 @@ pub fn model_element_cache_max_entries() -> usize {
 
 /// 生成输入缓存（`e3d_model_service::GENERATION_INPUT_CACHE`）最多同时留多少个**库**的 `GenerationInput`
 /// （`DbOption.toml` 的 `model_generation_input_max_dbnums`，环境变量 [`MODEL_GENERATION_INPUT_MAX_DBNUMS_ENV`]
-/// 压过；没写 = [`MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT`] = **0 = 不限**，ADR-084）。
-///
 /// 每份 `GenerationInput` = 一份 `DbSet`（MDB 全部 DESI 文件都开着 + 池级元素缓存，≤ `model_element_cache_max_entries`
-/// × 3.6–4.7 KB ≈ 0.7–0.95 GB）+ 一份 `SourceIndex`；此前只在同库换 sesno 时替换、初始化收尾时释放，长驻进程碰过
 /// N 个 DESI 库就留 N 份——ADR-082 D4 管住了单份的元素数，管不住这一维。设了上限之后按**最近一次生成用到**的先后
-/// 逐库整份出（命中也刷新——保护的正是「最近在生成的库」这份热度），上限 ≥ 活跃库数时与不设逐位相同；被逐的库
-/// 下一窗从文件重开（元素缓存重新变冷，产物逐字不变）。按库数不按字节：与 d-149 同一口径，零簿记。
 pub fn model_generation_input_max_dbnums() -> usize {
     effective_count_limit(
         std::env::var(MODEL_GENERATION_INPUT_MAX_DBNUMS_ENV)
@@ -1265,12 +1092,9 @@ pub fn model_generation_input_max_dbnums() -> usize {
 
 /// 历史快照最多同时留几格（`DbOption.toml` 的 `model_historical_snapshots_max`，环境变量
 /// [`MODEL_HISTORICAL_SNAPSHOTS_MAX_ENV`] 压过；没写 = [`MODEL_HISTORICAL_SNAPSHOTS_MAX_DEFAULT`] = 16，**写 0 = 不限**）。
-///
 /// `POST /model/history/generate` 每个不同的 `snapshot_key` 在投影存储里造一格完整的 `Historical(<key>)` 作用域，
 /// 此前只有显式 `DELETE` 或同 key 重生成才丢——没 TTL、没条数上限，`/health` 也看不见。设了上限之后，
 /// 发布第 N+1 格时按**最近一次 generate** 的先后把最旧的那格连回执一起丢（与 `DELETE` 同一条路，
-/// 之后再查它是既有的 `SNAPSHOT_NOT_FOUND`）；同 key 重生成不算新格。按条数不按字节、不做 TTL（d-149 口径）。
-/// 现值 `/health.model_cache.historical`。
 pub fn model_historical_snapshots_max() -> usize {
     effective_count_limit(
         std::env::var(MODEL_HISTORICAL_SNAPSHOTS_MAX_ENV)
@@ -1288,18 +1112,9 @@ pub const MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT: usize = 3;
 
 /// 整库模型重排（起点 0 的 `ModelOnly`）最多**连着**失败几次就停下等人
 /// （`DbOption.toml` 的 `model_whole_library_retry_limit`，环境变量 [`MODEL_WHOLE_LIBRARY_RETRY_LIMIT_ENV`] 压过；
-/// 没写 = [`MODEL_WHOLE_LIBRARY_RETRY_LIMIT_DEFAULT`] = 3，**写 0 = 不限**）。
-///
-/// 模型水位从没盖过的库（`model_sesno <= 0`），稳态补偿每次重排都是**整库**——不是只重算上次没成的根。
-/// 这种任务败在还会重试的根上时不停跑（ADR-090 D1：按根退避重试），于是每等完一段退避就把整个库再算一遍：
 /// 7997 一遍约 8 分钟、6,772 根全部重写。没有这道上限时，同一错误要到那根被判死（连败 5 次）才停，约 40 分钟；
-/// 错误每次不一样的话永远停不下来，退避封顶后每 10 分钟整库重算一遍。
-///
 /// 为什么是 3：第 1 次失败可能只是一时的（库抖动、写冲突）；隔 30 s 再来的第 2 次盖得住「慢一点才恢复」；
 /// 第 3 次还败，就不是再等等能好的了，接着整库重算只是白烧——7997 上封顶约 24 分钟。它故意比「同错连败 5 次判死」
-/// 小：那条线管的是只重算欠账根的便宜重试，这一条管的是每次都重算全库的贵重试。
-///
-/// 到上限怎么停、怎么解除见 `batch_worker::ParkCause::WholeLibraryRetryLimit`；停法与数据批次失败、
 /// 失败根全部判死是同一套（同一本失败账），只是原因另记。
 pub fn model_whole_library_retry_limit() -> usize {
     effective_count_limit(
@@ -1350,8 +1165,6 @@ pub struct BoundedSetting {
 }
 
 /// 有界配置的裁决：没写 = `default`；落在 `[min, max]` 内就用它；越界回落 `default` 并在
-/// `rejected` 里留下原值，由调用方告警。与 [`effective_count_limit`] 不同，这里 0 没有「不限」的意思，
-/// 只是区间里的一个普通值（`min` 为 0 时合法）。
 pub fn bounded_setting(raw: Option<i64>, min: usize, max: usize, default: usize) -> BoundedSetting {
     match raw {
         None => BoundedSetting {
@@ -1461,7 +1274,6 @@ pub fn model_history_realtime_concurrency() -> usize {
 }
 
 /// 实时历史结果缓存条数（`model_history_realtime_cache` / [`MODEL_HISTORY_REALTIME_CACHE_ENV`]；
-/// 0–1024，0 = 停用，缺省 32）。
 pub fn model_history_realtime_cache() -> usize {
     model_history_settings().realtime_cache
 }
@@ -1473,7 +1285,6 @@ pub fn model_history_query_timeout_secs() -> usize {
 }
 
 /// 历史输入缓存最多留几份 `GenerationInput`（`model_history_input_max` / [`MODEL_HISTORY_INPUT_MAX_ENV`]；
-/// 0–64，0 = 每次现建，缺省 4）。
 pub fn model_history_input_max() -> usize {
     model_history_settings().input_max
 }
@@ -1535,26 +1346,17 @@ pub fn model_cache_mode() -> ModelCacheMode {
 }
 
 /// 持久层的介质。**只有两档**（2026-09-13 用户拍板）。
-///
 /// 此前有四档，多出来的那两档（`spawned-mem` / `spawned-rocksdb`）不是第三第四种介质，
 /// 而是同样那两种介质外加「**本进程负责把那台 surreal 拉起来并收尸**」。为此背着
-/// `store_process.rs` 一整套端口探针、署名、心跳与孤儿回收——1800 行全在管一个子进程
-/// 的命，与「数据放哪儿」一个字的关系都没有。两档退役之后那个文件整个删掉。
-///
-/// 现在的分工干净了：**内存就在进程里，落盘就在配置指的那台服务器上。**
 /// 本进程不再拉起任何数据库。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreMode {
     /// 进程内嵌 `mem://`：没有端口、活不过重启，只有本进程读得到。
-    ///
     /// 「读不到」是真的读不到：`/sql` 探针、`rvm_verify`、`Capture-*Evidence.ps1`
     /// 与 plant-ui 的「库供数」读面在这一档全都够不着。plant-ui 的主启动序列不受影响
-    /// ——它早就不直连库了，能力缺失那一路它自己会降级。
     Mem,
     /// 连配置里 `v_ip:v_port` 上那台 SurrealDB（rocksdb 后端）。
-    ///
     /// **本进程只连，不拉起。** 端口上没东西就是连不上，报错退出——而不是自己起一台
-    /// 空库然后在上面作业，那种失败一声不响。
     RocksDb,
 }
 
@@ -1568,10 +1370,7 @@ impl StoreMode {
     }
 
     /// 这一档的行能不能活过进程重启。
-    ///
-    /// 两档退役之后，它与「别的进程连不连得上」合并成了同一个问题：进程内嵌那一档
     /// 既不持久也没有端口，配置指的那台既持久又连得上。原来的 `has_endpoint()`
-    /// 因此删掉——留着两个恒等的谓词，只会让下一个人以为它们还能分开。
     pub fn is_durable(self) -> bool {
         matches!(self, Self::RocksDb)
     }
@@ -1579,22 +1378,15 @@ impl StoreMode {
 
 /// 本进程生效的存储形态。**环境变量 [`STORE_MODE_ENV`] > 配置文件 `store_mode` > 默认 `rocksdb`**
 /// （ADR-083 分层修订，2026-10）。
-///
 /// - `AIOS_STORE_MODE=mem` / `AIOS_STORE_MODE=rocksdb`：启动命令那一层的显式覆盖，
-///   说了就以它为准——开发隔离与运维 pin 都走这层。
 /// - `DbOption.toml` 的 `store_mode`：配置向导第②步落盘的用户选择。环境变量没说时按它跑；
-///   两边都在且不同档，[`store_mode_notices`] 启动时并排念出来——2026-09-18 现场踩过
 ///   「配置 rocksdb、环境残留 mem、服务按 mem 起来、属性行一直不进库」的静默覆盖，不许再无声。
 /// - 都没说 = **`rocksdb`**（ADR-083 D6）：漏设要落在「地址上没库就当场连不上」那一侧，
-///   不能落在「起来了、属性行不进库、日志没人喊」那一侧。
-///
 /// `in_memory_db` 与旧环境变量 `AIOS_IN_MEMORY_DB` 仍然不参与裁决，写了由
 /// [`store_mode_notices`] 逐条点名。这个值同时决定 [`data_face`]（`rocksdb` → `ingest`，
 /// `mem` → `read-through`），所以漏设换掉的不只是介质，还有整个数据面。
-///
 /// 「解压即跑」不靠默认兜：发布包的 `Start-AMS.ps1` 在不给 `-StoreMode`、环境也没有时回填
 /// `AIOS_STORE_MODE`——文件里写了 `store_mode` 就按文件，文件没写才回填 `mem`。
-/// 认不出的值当没设，并出声。
 pub fn store_mode() -> StoreMode {
     effective_store_mode(
         std::env::var(STORE_MODE_ENV).ok().as_deref(),
@@ -1603,10 +1395,8 @@ pub fn store_mode() -> StoreMode {
 }
 
 /// 三层裁决：**环境变量 > 配置文件 `store_mode` > 默认 `rocksdb`**。
-///
 /// 兜底那一档是 `rocksdb`（ADR-083 D6，2026-09-18 当日翻过来的）：漏设的代价要落在
 /// 「起不来、当场报连不上」这一侧，不能落在「起来了、但属性行不进库、日志没人喊」那一侧。
-/// 配置那一层 2026-10 起是向导持久化的介质选择（ADR-083 修订），不再是只读不回的退役键。
 fn effective_store_mode(env_value: Option<&str>, file_value: Option<&str>) -> StoreMode {
     parse_store_mode(env_value)
         .or_else(|| parse_store_mode(file_value))
@@ -1615,11 +1405,8 @@ fn effective_store_mode(env_value: Option<&str>, file_value: Option<&str>) -> St
 
 /// `Some(mode)` = 认出来了；`None` = 没设、设成空白，或设成认不出的值
 /// （后者要出声，见 [`store_mode_notices`]）。
-///
 /// 退役的两档仍然解析得出来，但**落到的介质变了**：`spawned-mem` 从「有端口的内存库」
 /// 变成进程内嵌的 `mem`，`spawned-rocksdb` 从「自己拉一台」变成「连配置指的那台」。
-/// 让它们静默改道是不行的——现场脚本照抄了好几年，[`store_mode_notices`]
-/// 负责在启动时把这件事说出来。
 pub fn parse_store_mode(raw: Option<&str>) -> Option<StoreMode> {
     match normalized_store_mode(raw)?.as_str() {
         "mem" | "embedded-mem" | "kv-mem" | "spawned-mem" | "memory" => Some(StoreMode::Mem),
@@ -1651,13 +1438,10 @@ fn retired_store_mode_meaning(raw: &str) -> Option<&'static str> {
 }
 
 /// 介质这一件事上所有该出声的地方（[`data_read_mode_notice`] 同款纪律：静默吃掉一个设了的
-/// 开关是最高级别缺陷之一）。返回非空时调用方必须**逐条**打出来。
-///
 /// 五种情形：环境变量认不出 / 是退役写法；配置文件 `store_mode` 是退役写法（向导只写规范值，
 /// 这一形态只可能来自手改）；环境变量与配置文件 `store_mode` 不同档（环境变量压了向导持久化
 /// 的选择，ADR-083 修订后这是唯一会被盖的正常来源）；配置文件 `store_mode` 认不出；
 /// `in_memory_db` / 旧环境变量 `AIOS_IN_MEMORY_DB` 还设着（ADR-083 起它们不再生效）。
-/// 「文件里那句」与「实际跑的那档」不一样时要并排念出来——人第一反应是去翻配置。
 pub fn store_mode_notices() -> Vec<String> {
     let ext = load_ext_fields();
     store_mode_notices_for(
@@ -1701,7 +1485,6 @@ fn store_mode_notices_for(
     // 2. 配置文件里的 store_mode：2026-10 起它是向导持久化的那一层（ADR-083 修订）——环境变量
     //    没说时按它跑，不吵；环境变量说了且与文件不同档，就是当年那个静默覆盖的形状，
     //    要把两边并排念出来。文件里那句认不出的、或是退役写法的（向导只写规范值，这两种
-    //    形态只可能来自手改），也当没设 / 按新含义跑，但同样要出声。
     if let Some(raw) = configured_store_mode.filter(|raw| !raw.trim().is_empty()) {
         match parse_store_mode(Some(raw)) {
             Some(file_mode) => {
@@ -1755,10 +1538,8 @@ fn store_mode_notices_for(
 }
 
 /// 生效的 [`store_mode`] 是**谁定的**：环境变量、配置文件 `store_mode`，还是都没说时的默认。
-///
 /// 启动横幅只说「现在是哪一档」，说不清「这一档是谁定的」——环境变量压了向导选的档时，
 /// 人第一反应是去翻配置，翻到的是文件里那句被压的值。横幅带上这一句，一眼就知道下一步
-/// 该动的是启动命令还是向导里的选择。
 pub fn store_mode_source() -> &'static str {
     store_mode_source_for(
         std::env::var(STORE_MODE_ENV).ok().as_deref(),
@@ -1781,9 +1562,7 @@ fn store_mode_source_for(env_value: Option<&str>, file_value: Option<&str>) -> &
 pub const DATA_FACE_ENV: &str = "AIOS_DATA_FACE";
 
 /// 数据面的形态（`docs/plans/2026-09-05-kv-mem-zero-ingest-read-through-plan.md` §3.1）。
-///
 /// 由 [`StoreMode`] 决定：内存库只发布模型，属性从文件读取；RocksDB 通过基线和
-/// 增量窗口备份完整数据面。旧 `data_face` 配置只用于检测不兼容配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataFace {
     /// 整库基线 + 稳态增量窗口，推进 `applied_sesno`——2026-09-05 之前唯一的形态。
@@ -1811,7 +1590,6 @@ impl DataFace {
 /// 本进程生效的数据面形态。**由 [`store_mode`] 派生，不由配置直接说了算**：`DbOption.toml`
 /// 的 `data_face` 与环境变量 [`DATA_FACE_ENV`] 都只是「这份配置想要哪一档」的声明，与介质
 /// 给出的那一档不符时由 [`data_face_notice`] 报一行警，而不是压过这里。
-///
 /// 启动介质决定备份范围，旧配置和环境变量不能让内存库摄入属性或让持久库漏掉备份。
 pub fn data_face() -> DataFace {
     data_face_for_store(store_mode())
@@ -1835,7 +1613,6 @@ fn parse_data_face(raw: Option<&str>) -> Option<DataFace> {
 }
 
 /// `data_face` 设了却认不出时的一句告警（[`store_mode_notices`] 同款纪律）。
-/// 返回 `Some` 时调用方必须把它打出来。
 pub fn data_face_notice() -> Option<String> {
     let ext = load_ext_fields();
     let env = std::env::var(DATA_FACE_ENV).ok();
@@ -1866,13 +1643,9 @@ fn data_face_notice_for(configured: Option<&str>, env_override: Option<&str>) ->
 }
 
 /// 配置里的增量监听限定域（`DbOption.toml` 的 `watch_dbnums`，**默认空 = 全范围**）。
-///
 /// 只读扩展字段、不触发 `aios_core::get_db_option()` 的完整配置装载，因此在没有
-/// 完整配置的单测环境里也能安全调用（缺文件时回空表 = 不限定）。
-///
 /// 命令行 `serve --watch-dbnum` 压过它；生效取值、来源与全部护栏统一由
 /// [`crate::data_interface::watch_scope`] 裁决，别的地方不要直接读这个函数来做
-/// 入范围判定——那样会绕开「跳过了要有声」的三道护栏。
 pub fn watch_dbnums() -> Vec<u32> {
     normalise_watch_dbnums(load_ext_fields().watch_dbnums.as_deref())
 }
@@ -1880,7 +1653,6 @@ pub fn watch_dbnums() -> Vec<u32> {
 /// 补充成员（`DbOption.toml` 的 `extra_element_dbnums`，**默认空**）：MDB 的 CURD 里没有、
 /// 但要和 MDB 声明的库一样追增量、建模型的设计库，以及它们引用、MDB 也没声明的目录库（CATA
 /// 只进模型面的目录定位，见 ADR-095 D7）。
-///
 /// 只增不减（ADR-095）：它只能往 [`crate::data_interface::update_scope::UpdateScope`] 的
 /// 放行集合里加库，不能把 MDB 声明的库挡掉——那是 issue #10 `manual_db_nums` 的老路。
 /// 去重保序口径与 [`watch_dbnums`] 相同。
@@ -1894,7 +1666,6 @@ pub fn rvm_check_section() -> RvmCheckSection {
 }
 
 /// 去重且保序。配置里写重了不是错误（`[7998, 7998]` 的意图毫无歧义），但重复项会
-/// 让回执里的名单看着像两个库。
 fn normalise_watch_dbnums(configured: Option<&[u32]>) -> Vec<u32> {
     let mut normalised: Vec<u32> = Vec::new();
     for dbnum in configured.unwrap_or_default() {
@@ -1941,7 +1712,6 @@ pub fn project_search_paths() -> Vec<String> {
 }
 
 /// 文件名/文件头库号不一致、同项目同 dbnum 多文件等身份冲突是否阻断初始化。
-///
 /// 默认 `false`：冲突文件仍然不摄入、不写观察值，只把问题记入日志/人工回执，
 /// 其余库继续初始化。需要恢复严格 fail-closed 行为的部署可在 `DbOption.toml` 写
 /// `block_file_identity_conflicts = true`。
@@ -1954,10 +1724,7 @@ fn effective_block_file_identity_conflicts(configured: Option<bool>) -> bool {
 }
 
 /// 数据批次并发在飞数（`DbOption.toml` 的 `data_batch_workers`，默认 1 = 串行）。
-///
 /// 只读扩展字段、不触发 `aios_core::get_db_option()` 的完整配置装载，
-/// 因此在没有完整配置的单测环境里也能安全调用（缺文件时回默认值）。
-/// 夹到 `1..=8`：0 无意义，超过 8 时暂存内存与写回压力得不到额外吞吐。
 pub fn data_batch_workers() -> usize {
     effective_data_batch_workers(load_ext_fields().data_batch_workers)
 }
@@ -1967,19 +1734,11 @@ fn effective_data_batch_workers(configured: Option<usize>) -> usize {
 }
 
 /// 几何并发闸额度的配置探测（`DbOption.toml` 的 `geometry_workers`，specs/023）。
-///
 /// 返回三态，调用方（`fast_model::concurrency`）据此裁决：
-///
 /// * `Ok(None)`——没配（缺文件或缺键），回落默认 = 物理核数；
-/// * `Ok(Some(n))`——配了 ≥1 的整数，照用；
 /// * `Err(说明)`——配了但**不是 ≥1 的整数**，必须**启动失败**。
-///
 /// 为什么不走 [`DbOptionExtFields`]：扩展表任一字段类型写错时整表回落默认值、
-/// 只留一句告警（那是刻意保留的「还能起来」语义）。而这个键的默认值随机器变
 /// （物理核数），静默回退会让「我明明配了 1」的回滚操作无声失效——specs/023
-/// 兼容性条款因此要求未知值启动失败。所以它与退役键探针同款，独立读原始 TOML，
-/// 不与扩展字段反序列化共命运。额度权威只有这一处，`fast_model` 不得自己再读
-/// 一遍配置。
 pub fn configured_geometry_workers() -> Result<Option<usize>, String> {
     probe_geometry_workers_config(std::env::var_os("DB_OPTION_FILE"))
 }
@@ -2015,17 +1774,6 @@ pub const STARTUP_AUTORUN_ENV: &str = "AIOS_STARTUP_AUTORUN";
 
 /// 环境变量名：启动时要不要重算设备派生量（`cal_equi` 的 world transform 与
 /// `nearest_relate` 最近楼板）。
-///
-/// 默认**开**：这两张表此前因为调用被误删（`a8c0f9cb7`）一直是空的，先让它在
-/// 每次启动时自愈一轮。取值规则同 [`STARTUP_AUTORUN_ENV`]（认
-/// `1/true/yes/on` 与 `0/false/no/off`，认不出的值当没设）。
-///
-/// 关掉的理由：全量跑一轮实测 56 秒（`nearest_relate` 18 秒 + `cal_equi` 0.3 秒，
-/// 余下是逐台读子件 aabb 的查询开销），而它是可事后重建的派生量，不该挡住启动。
-/// 关掉后仍可用 [`crate::fast_model::cal_model::update_cal_equip`] 手动回补。
-///
-/// 增量更新那一侧见 [`INCREMENTAL_CAL_EQUIP_ENV`]。启动这一轮的 `nearest_relate` 只给还没有边的
-/// 设备补，已有的边靠增量那一侧保持新鲜。
 pub const STARTUP_CAL_EQUIP_ENV: &str = "AIOS_STARTUP_CAL_EQUIP";
 
 /// 启动时是否重算设备派生量。缺省开，见 [`STARTUP_CAL_EQUIP_ENV`]。
@@ -2038,16 +1786,7 @@ pub fn startup_cal_equip_enabled() -> bool {
 }
 
 /// 增量更新后是否重算受影响设备的派生量（`cal_equi` 的 world transform 与
-/// `nearest_relate` 的最近楼板）。
-///
-/// 缺省**开**：不重算就是正确性缺口——模型改了这两张表还是旧值，而启动段只给没有边的设备补边。
-/// 开关只为极端情形留退路（例如目录级联一次重排整库，派生量开销盖过生成本身）。
-///
-/// 时机：durable 刷盘之后、任务收尾之前（`batch_worker::execute_frozen_batch`），只算本任务
-/// `Generated` 的根下的设备 / 阀门，以及根下楼板牵连的设备 / 阀门，不是全量。空间树未就绪时只重写
-/// `cal_equi`，楼板边原样保留。
 /// 代价实测：ZONE 24381_100676 下 4 台设备 1.07 秒（含楼板射线）。根下有楼板时另加空间反查：
-/// 真库 p90 楼板约 200 个牵连、12～25 秒，最大的一块约 1,550 个、1.5～3 分钟（同步跑，不设上限）。
 pub const INCREMENTAL_CAL_EQUIP_ENV: &str = "AIOS_INCREMENTAL_CAL_EQUIP";
 
 /// 增量更新后是否重算设备派生量。缺省开，见 [`INCREMENTAL_CAL_EQUIP_ENV`]。
@@ -2069,8 +1808,6 @@ pub fn enable_auto_initialize_new_dbnums() {
 
 /// 单测里摁住 [`auto_initialize_new_dbnums`] 的进程内覆盖（0 = 按配置来）。
 /// 形状与理由同 [`XgeometryGateOverride`]：live 用例要在同一进程里先钉「缺省
-/// 不初始化新库」、再钉「开关打开走基线」，而 `set_var` 在 2024 edition 是数据
-/// 竞争；CLI 那个 OnceLock 又是一次性的，翻不回来。
 #[cfg(test)]
 static AUTO_INITIALIZE_NEW_DBNUMS_OVERRIDE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
@@ -2126,7 +1863,6 @@ pub fn auto_initialize_new_dbnums() -> bool {
 
 /// 缺省 **true**（2026-09-10 翻面）：范围之内、盘上有文件、从未初始化的库自动入队走基线，
 /// 不再等 plant-ui 手动点一次。翻面之前现场是 18 个库在准入门后面积着，谁也没去点。
-///
 /// 关掉的路只剩配置键与环境变量（`auto_initialize_new_dbnums = false` /
 /// `AIOS_AUTO_INITIALIZE_NEW_DBNUMS=false`）——CLI 那个 `--auto-initialize-new-dbnums`
 /// 是只写 `true` 的 `OnceLock`，翻面后它既开不出新东西，还会在设了的时候把环境变量的
@@ -2203,10 +1939,8 @@ fn effective_node_generate_data_ingest(
 }
 
 /// 环境变量名：数据面读哪儿（ADR-053 direct 生成读 / ADR-058 D8）。
-///
 /// 数据面**只有一条读路由**：`direct`（e3d-io 直接读库文件）。`db` 那一档——读 SurrealDB 的
 /// `pe` / `ATT_*` 行、模型计划走 `pe` 打头的旧规划器——2026-09-04 起只是退路，
-/// **2026-09-08 随 refactor plan S4 退役**（ADR-058 D8 / 09-04 审核 S5-4；退役前最后一版
 /// 打了 git tag `legacy-db-read-route-pe-planner-last`）。这个环境变量从此只剩「认得出 /
 /// 认不出」两种状态：`direct`（与不设同义）不出声，其余值——**包括 `db`**——按认不出的值处理：
 /// 出声、按未设置。没有任何代码再问「是不是 direct」。
@@ -2251,17 +1985,9 @@ fn data_read_mode_notice_for(env_value: Option<&str>) -> Option<String> {
 }
 
 /// 启动是否自动干活（`DbOption.toml` 的 `startup_autorun`，**默认 true**）。
-///
 /// 关着时启动只做「让库能用」的那些幂等自愈，不消费队列、不做全量房间重建：
-/// 发现照常（重扫入队，队列是准的），执行等人点头。开着时是历史行为。
-///
-/// 默认取真，继续维护已初始化库。新库是否自动入队由
 /// [`auto_initialize_new_dbnums`] 单独控制，默认等待前端手动初始化。
-/// 需要连旧库也暂停启动消费的部署可显式配置 `false`。
-///
 /// 环境变量 [`STARTUP_AUTORUN_ENV`] 压过配置，认 `1/true/yes/on` 与
-/// `0/false/no/off`（大小写不敏感）；认不出的值一律当没设，退回配置值——
-/// 拼错一个单词就静默改变启动行为是更坏的结果。
 pub fn startup_autorun() -> bool {
     effective_startup_autorun(
         load_ext_fields().startup_autorun,
@@ -2280,9 +2006,6 @@ fn effective_startup_autorun(configured: Option<bool>, env_override: Option<&str
 pub const DATA_INCREMENTAL_ENV: &str = "AIOS_DATA_INCREMENTAL";
 
 /// 数据增量阶段是否领取共享批次队列（默认 `true`）。
-///
-/// 关闭只冻结消费，不冻结发现：watcher 与手动入口仍走同一权威入队路径，队列行
-/// 原样保留，重新开启后继续执行。
 pub fn data_incremental() -> bool {
     effective_incremental_stage(
         load_ext_fields().data_incremental,
@@ -2294,9 +2017,6 @@ pub fn data_incremental() -> bool {
 pub const MODEL_INCREMENTAL_ENV: &str = "AIOS_MODEL_INCREMENTAL";
 
 /// 模型增量阶段是否消费模型计划（默认 `true`）。
-///
-/// 关闭时数据批次复用初始化的延后模型提交纪律：数据、水位与 durable 模型计划
-/// 一起落定，模型生成和模型副作用留给重新开启后的空闲轮。
 pub fn model_incremental() -> bool {
     effective_incremental_stage(
         load_ext_fields().model_incremental,
@@ -2315,14 +2035,8 @@ fn effective_incremental_stage(configured: Option<bool>, env_override: Option<&s
 pub const MODEL_INCREMENTAL_TYPES_ENV: &str = "AIOS_MODEL_INCREMENTAL_TYPES";
 
 /// 模型增量类型限定（`DbOption.toml` 的 `model_incremental_types`，**默认空 = 不限类型**）。
-///
 /// 只读扩展字段、不触发 `aios_core::get_db_option()` 的完整配置装载，因此在没有完整
-/// 配置的单测环境里也能安全调用（缺文件时回空表 = 不限定）。
-///
 /// 环境变量 [`MODEL_INCREMENTAL_TYPES_ENV`] 非空时压过配置；两者都没给就是全类型，
-/// 判定与引入前逐位相同。生效取值、来源与全部护栏统一由
-/// [`crate::data_interface::model_type_scope`] 裁决，别的地方不要直接读这个函数来做
-/// 放行判定——那样会绕开「暂扣了要有声」的护栏。
 pub fn model_incremental_types() -> Vec<String> {
     model_incremental_types_resolved().0
 }
@@ -2354,7 +2068,6 @@ fn effective_model_incremental_types(
 }
 
 /// trim + 大写 + 去空 + 去重（保序）。E3D noun 全是大写，配置里写 `bran` 的意图毫无歧义；
-/// 写重了不是错误，但回执与 `/health` 里的名单不该看着像两个类型。
 fn normalise_model_incremental_types(configured: Option<&[String]>) -> Vec<String> {
     let mut normalised: Vec<String> = Vec::new();
     for raw in configured.unwrap_or_default() {
@@ -2373,15 +2086,12 @@ fn normalise_model_incremental_types(configured: Option<&[String]>) -> Vec<Strin
 pub const SPATIAL_COMPUTE_ENV: &str = "AIOS_SPATIAL_COMPUTE";
 
 /// 是否执行空间树装载、同步和后置 AABB 阶段（恒开）。
-///
 /// `AIOS_SPATIAL_COMPUTE` 已退役：即便外部启动脚本仍传入 `AIOS_SPATIAL_COMPUTE=0` / `false` / `off`，
-/// 本函数仍恒返回 `true`。
 pub fn spatial_compute() -> bool {
     true
 }
 
 /// 环境变量 [`SPATIAL_COMPUTE_ENV`] 还设着时的一句启动点名；没设回 `None`。
-///
 /// 空间树与常驻房间计算现已恒开，设 `AIOS_SPATIAL_COMPUTE=0` 不再能关停它们；静默吃掉会让部署者
 /// 误以为自己关了空间计算与房间归属，因此必须在启动提示与横幅里点名「已退役、恒开运行」。
 pub fn retired_spatial_compute_notice() -> Option<String> {
@@ -2409,14 +2119,10 @@ fn retired_spatial_compute_notice_for(
 
 // `room_incremental()` 与 `room_resident_model()` 两个开关（各带一个 `AIOS_ROOM_*` 环境变量、
 // 前者还带单测覆盖守卫）曾在这里——ADR-033 三阶段的房间那一档、ADR-067 D9 的常驻模型开关。
-// 随房间流程退役（ADR-073 D7、源码钉 6）：房间归属随每个生成根算出、与模型行同事务落库，
-// 「房间阶段」没了，开关只剩一个永远不被问的布尔；常驻房间模型是逐根计算的算法输入，
 // 只随编译期 `project_hd` / `project_hh` 特性一道门走。
 
 /// `DbOption.toml` 里 `spec_value_rules` 的一条：`{ value = 1, keywords = ["PIPE"] }`。
-///
 /// `value` 是专业值（前端 `SiteSpecValue`：1 管道 / 2 电气 / 3 仪表 / 4 暖通 / 5 土建 / 6 结构，0 = 其他），
-/// `keywords` 是 SITE 名里要含的片段（大小写不敏感；中文原样比较）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecValueRuleConfig {
     pub value: i64,
@@ -2442,7 +2148,6 @@ pub fn default_spec_value_rules() -> Vec<SpecValueRuleConfig> {
 }
 
 /// 生效的专业派生规则：配置里写了（且非空）用配置的，否则缺省表。
-/// 关键字为空的规则不算（永远匹配不上，也不该把后面的规则挡住）。
 pub fn spec_value_rules() -> Vec<SpecValueRuleConfig> {
     effective_spec_value_rules(load_ext_fields().spec_value_rules.as_deref())
 }
@@ -2475,33 +2180,9 @@ fn effective_spec_value_rules(
 
 /// `DbOption.toml` 的 `[mbd_type_rules]`：MBD 统一端点 `GET /api/mbd/v2/object/{refno}` 判标注类型的规则
 /// （plant3d-web#103 M7，判型逻辑在 `crate::mbd::object`）。缺省见 [`default_mbd_type_rules`]。
-///
-/// 判定分两步。先按模型结构认出对象族（`subject`）与归属对象，这一步不看配置以外的名字：BRAN 及其成员 →
-/// `pipe`；SUPPO、UDET 支架 `:SUPP`（判规则的 ZONE 名取它属主的名字）、或「支架区」里 ZONE 一级的 STRU / REST
-/// 及其下属 → `support`；EQUI 及其 NOZZ / ELCONN / 图元 → `equipment`；WALL / GWALL / STWALL / FLOOR 及其下的
-/// FITT / 负体 → `civil`。支架区 = ZONE 的 NAME
 /// 含 `support_zone_keywords` 之一，或 PURP 属于 `support_zone_purposes`；ZONE 一级的 STRU / REST 名字含
-/// `support_exclude_keywords` 之一的不算支架（PML 支架窗体对名字含 `CIV` 的 STRU 报「Select Supp pls」）。
-/// 再按 `rules` 的顺序取第一条 `subject` 相同、`site_keywords` 与 `zone_keywords` 都命中的规则（各自为空 =
-/// 不限；非空 = 属主链上 SITE / ZONE 的 NAME 含其中之一），它的 `annotation_type`（plant-mbd
-/// `AnnotationType` 的 wire 值）就是结果；一条都不中 = 不可标注。关键字比较都不分大小写，中文原样比。
-///
-/// ```toml
-/// [mbd_type_rules]
-/// support_zone_keywords = ["SUPP"]
-/// support_zone_purposes = ["SUPP"]
-/// support_exclude_keywords = ["CIV"]
-///
-/// [[mbd_type_rules.rules]]
-/// subject = "support"
 /// site_keywords = ["INST"]
-/// zone_keywords = ["RACK"]
-/// annotation_type = "em9_inst_supp"
-/// ```
-///
-/// 段里没写的键取缺省。`rules` 写成空表等于没写（回落缺省规则表）；三张关键字表写成空表就是真的空
 /// （例如只认 PURP、不认名字）。`subject` / `annotation_type` 用字符串而不是枚举：认不出的那一条在
-/// 判型模块里跳过并点名，不会让整张扩展表跟着读坏（见 [`read_ext_fields`]）。
 pub use aios_mbd::config::{
     MbdCivilConfig, MbdTypeRuleConfig, MbdTypeRulesConfig, default_mbd_type_rules,
     effective_mbd_type_rules,
@@ -2520,21 +2201,15 @@ pub fn mbd_civil() -> MbdCivilConfig {
 pub const ROOM_MEMBERSHIP_ENV: &str = "AIOS_ROOM_MEMBERSHIP";
 
 /// 本进程算不算房间归属（ADR-073 D1 的逐根房间归属）。
-///
 /// **2026-10-23 起不再是开关**：只要这个进程算得了房间（[`room_membership_capable`]：编译进了
 /// `project_hd` / `project_hh`）就恒开——一个生成根算完几何，紧接着用常驻房间模型里的面板做点包含
-/// 筛选、算出它每个构件属于哪些面板，边与模型行同一笔事务落库；判定点只有一处，任务开工冻房间计算器的
 /// [`crate::fast_model::model_db_adapter::frozen_room_calculator`]。输入不全（缺 DESI 文件、面板缺几何）
-/// 是 `Degraded`，照算（ADR-073 D8–D11）。
-///
 /// 算不了的进程（编译时没有 `project_hd` / `project_hh` 特性，或本站点在 `DbOption.toml` 里写了
 /// `room_enabled = false`，见 [`room_enabled_configured`]）根本不建常驻房间模型（没编特性记 `Unsupported`，
-/// 站点关了记 `Disabled`），
 /// 返回 `false`：`frozen_room_calculator` 给 `Ok(None)`，模型根照常落库、`model_sesno` 照常前移，只是不写
 /// 房间边；那段时间里 `model_sesno` 只承诺模型几何，`/health` 的 `room_membership=false` 是判据，启动横幅点名原因
 /// （[`room_membership_off_reason`]）。开着却算不了只会让每个任务都冻不出计算器、全部根按「房间算不出来」判死，
 /// 正是 0.1.25 那次全库瘫痪的形状，所以编译期特性这道门留着；`AIOS_SPATIAL_COMPUTE` 已退役，不再允许关闭空间计算。
-///
 /// `DbOption.toml` 的 `room_membership` 键与环境变量 [`ROOM_MEMBERSHIP_ENV`]（2026-09-10 ~ 2026-10-22 的总开关）
 /// 已退役：还认得出来（老配置不进「未知键」告警）、写了不生效，只在启动横幅点名（[`room_membership_notices`]）。
 /// 它们不是更早退役的 `room_incremental`（ADR-073 D7）：那个键门的「房间阶段」已经没了。
@@ -2674,8 +2349,6 @@ pub fn effective_room_extract_rule() -> Option<String> {
 
 /// 本站点有没有房间：`DbOption.toml` 的 `room_enabled`，不写 = 有。工程里根本没有房间的现场写 `false`，
 /// 按「算不了房间」处理，与没编房间层级特性同一条路：常驻房间模型不建、不写房间边、启动不等房间初始化，
-/// 空间树照装。只能往关里拨：写 `true` 与不写一样，没编特性的进程照旧算不了。部署面板的设置页与
-/// 「创建站点」写的就是这个键。
 fn room_enabled_configured() -> bool {
     match RUNTIME_ROOM_ENABLED.load(std::sync::atomic::Ordering::SeqCst) {
         1 => return true,
@@ -2755,9 +2428,7 @@ fn room_membership_notices_for(
 }
 
 /// 单测里把 [`room_membership`] 摁成某个取值的进程内覆盖（0 = 按配置来）。
-///
 /// 形状与 [`RoomIncrementalOverride`] 同一套、理由同一条：两条分支都得有用例走到，而
-/// lib 测试是多线程进程，`std::env::set_var` 不能用。整段挂在 `cfg(test)` 下。
 #[cfg(test)]
 static ROOM_MEMBERSHIP_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -2792,12 +2463,7 @@ impl Drop for RoomMembershipOverride {
 pub const MODEL_XGEOMETRY_GATE_ENV: &str = "AIOS_MODEL_XGEOMETRY_GATE";
 
 /// XGEOMETRY 入口门开不开（`DbOption.toml` 的 `model_xgeometry_gate`，**默认 false**）。
-///
 /// 这是核对表 R2（T2.2）的灰度开关：core 对「自身或任一祖先是 XGEOM」的元素一律
-/// 不进局部更新（显式几何走另一条路），我们此前把它卷进增量。开着时计划层在入口
-/// 把这类变更从 regen / transform / delete-cleanup 三个集合里摘掉；关着时行为与
-/// 引入前逐字相同。默认关，按计划灰度打开（每一步单独可回滚）。
-///
 /// 环境变量 [`MODEL_XGEOMETRY_GATE_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_xgeometry_gate() -> bool {
     #[cfg(test)]
@@ -2817,15 +2483,6 @@ pub const MODEL_SIGNIFICANT_OVER_POINT_ENV: &str = "AIOS_MODEL_SIGNIFICANT_OVER_
 
 /// significant 位压过 point 跳过（`DbOption.toml` 的 `model_significant_over_point`，
 /// **默认 false**）。
-///
-/// 这是核对表 R9 第二步（T2b）的灰度开关：core 位表判显著的 noun 即使字典
-/// `point = true` 也能当生成根。按 E3D 3.1 快照的离线对账，44 个 point noun 里 core 判显著的
-/// 只有 `AIDTEX` 一个，所以开关只改变 AIDTEX 的归属；关着时行为与引入前逐字相同。
-/// 两态各一条断言在 `generation_root::tests::significant_over_point_only_promotes_aidtex_when_enabled`；
-/// 「44 个 point noun 逐个跑、两态恰好只差 AIDTEX」由
-/// `generation_root::tests::the_significant_over_point_override_only_moves_aidtex` 钉着。
-/// 判据是 `core_significant_bit(noun) == Some(true)`——快照外的 noun 开关开着也不抬根（C1-3）。
-///
 /// 环境变量 [`MODEL_SIGNIFICANT_OVER_POINT_ENV`] 压过配置，取值规则同
 /// [`startup_autorun`]。
 pub fn model_significant_over_point() -> bool {
@@ -2848,10 +2505,6 @@ pub const MODEL_ENTRY_DROP_NO_GEOMETRY_ENV: &str = "AIOS_MODEL_ENTRY_DROP_NO_GEO
 
 /// T2c 第一批入口丢弃门（`DbOption.toml` 的 `model_entry_drop_no_geometry`，
 /// **默认 false**）。
-///
-/// 开启时，仅从模型工作分区中丢弃 core 判为既非 significant 也非 primitive、且
-/// dabacon 字典没有 `geomset` / `extrusion` / 非零 `graphics_behaviour` 的已知 noun。
-/// 数据明细与未知 noun 不受影响。
 pub fn model_entry_drop_no_geometry() -> bool {
     #[cfg(test)]
     match MODEL_ENTRY_DROP_NO_GEOMETRY_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2872,23 +2525,11 @@ pub const MODEL_SKIP_METADATA_ONLY_CHANGES_ENV: &str = "AIOS_MODEL_SKIP_METADATA
 
 /// direct 窗口规划器的元数据门（`DbOption.toml` 的 `model_skip_metadata_only_changes`，
 /// **默认 true**，2026-09-08；2026-09-15 S6 语义变宽、开关名不变）。
-///
 /// 开着时 `WindowRootSources::collect` 经 e3d-model `plan_update_with` 给规划器一条谓词
-/// （`window_root_plan::change_metadata_tier`）：一个 Modified 候选的改动**全部**落在
 /// `model_impact::attribute_is_metadata_only` 放行的属性上（E3D 字典 DCHC=0 **且** 生成器不读——
 /// 两票；S6 之前是效果表 DataOnly ∧ DCHC=0 的 `NAME / DESC / PURP / FUNC / LCHKDA` 五个；2026-09-17 Q6 起
 /// 戳 `CACHID` 由 e3d-model 的戳表拿第一票——字典按构造收不到它；2026-09-19 起 `SPAMAP` 同档进戳表）、且成员 /
-/// 属主 / 类型 / opaque 都没动
-/// → 记 `no_model`（回执分 `metadata_only` 老名单 / `unread_attribute` 新档 / `cache_stamp` 只戳三个计数）、
-/// 不上卷、不级联；它的根不因它进 `regen`；`cache_stamp` 那一档还从凭证前移比例护栏的分子里净掉
-/// （`window_root_plan::WindowImpact::cache_stamp`，2026-09-19——整库戳扫写不再把窗顶成退化）。账本照记；闭包种子按戳分
-/// （GitHub #76，2026-10-27，`window_root_plan::metadata_only_change_seeds_no_root`）：放行属性里**不带戳**的候选不再做
-/// 祖先闭包的种子，它的根不因它进 `regen`、按 `advance` 走（库级承诺到 T）；只有戳跳了、或放行属性里夹着戳的照旧做种子
-/// （级联关着时只有戳能把引用者的根留在 `regen`，2026-09-17 那条前置不碰）。房间结构触发（改名进 `RoomRecalcPanel`，读的是操作清单
-/// 不是闭包）与设计引用级联都不受影响。此前（2026-09-08 → 2026-10-27）放行候选照做种子，它的根整根重算、几何逐字不变只推回执
 /// （夹具 `data` 只改 EQUI 的 NAME 就是 342 ms 白算一根）；更早 direct 路径对「改了哪个属性」一律不分：改一个 ELBO 的 NAME
-/// 就是它的 BRAN 整根重算。
-///
 /// 这是「少算」方向的开关，所以留着关的位置：关上就逐位回到 2026-09-08 之前。环境变量
 /// [`MODEL_SKIP_METADATA_ONLY_CHANGES_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_skip_metadata_only_changes() -> bool {
@@ -2915,7 +2556,6 @@ pub const MODEL_REBUILD_ON_GENERATOR_CHANGE_ENV: &str = "AIOS_MODEL_REBUILD_ON_G
 
 /// 生成器变了就整库重排（`DbOption.toml` 的 `model_rebuild_on_generator_change`，**默认 true**，GitHub #73，
 /// 2026-10-27）。
-///
 /// 开着时启动复核（`startup_reconcile`）与 `update/execute`（`generator_reconcile::reconcile_generator_now`）把水位行的
 /// 库级生成器落款（`dbnum_watermark.model_generator`，任务收尾随 `model_sesno` 同盖）与本进程的生成器指纹
 /// （`fast_model::generator_identity`：e3d-model vendor 构建身份 + 本仓版本 + 画法规则标签）比：不一致（含旧行没有
@@ -2948,20 +2588,11 @@ pub const MODEL_TRANSFORM_CHEAP_PATH_ENV: &str = "AIOS_MODEL_TRANSFORM_CHEAP_PAT
 
 /// 刚体前移便宜路径开不开（`DbOption.toml` 的 `model_transform_cheap_path`，ADR-066，2026-09-08；
 /// **默认开**，2026-10-14 起，见下）。
-///
 /// 开着时窗口规划器多一个 `transform` 桶：一窗里只动了 `POS / ORI`（e3d-model
-/// `ElementDiff::is_placement_only`）、且不在路由容器 / 点容器 / `CWBRAN` 之内的锚点，其名下
 /// **已安定**的生成根不再整根重算，改为在 dbnum Task 里对投影记录左乘刚体增量
-/// `Δ = W_T(a)·W_S(a)⁻¹`（规划期算好随计划携带），再按 regen 同一条路发布一次（同锁、同守卫、
-/// 同回执、同房间 / 空间收尾）。关着时 `transform` 桶为空、一切进 `regen`，计划与今天逐位相同。
-///
-/// 这是「少算」方向的开关。**2026-10-14 翻默认开**（Issue #36，分支 `feat/issues-36-50-34`）：
-/// live #2 真机链验证清单与验收 3 性能测试方案已备好（`docs/evidence/2026-10-14-adr066-live2-*.md`），
 /// 用户拍板先翻默认、跑验证、不通过再回退。环境变量 [`MODEL_TRANSFORM_CHEAP_PATH_ENV`] 压过配置，
 /// 取值规则同 [`startup_autorun`]。与元数据门 [`model_skip_metadata_only_changes`] 彼此独立。
-///
 /// 开着也要 P4（[`model_design_reference_cascade`]）开着才分桶：同一根里靠引用定位、却不在锚点子树里的元素
-/// 只会被 E3D 盖戳，能把那根挡回 `regen` 的只有 P4 的目标集（`WindowRootSources::rigid_motion_cascade_off`）。
 pub fn model_transform_cheap_path() -> bool {
     effective_model_transform_cheap_path(
         load_ext_fields().model_transform_cheap_path,
@@ -2987,28 +2618,10 @@ pub const MODEL_UNIT_LEVEL_PUBLISH_ENV: &str = "AIOS_MODEL_UNIT_LEVEL_PUBLISH";
 /// 单元级发布开不开（`DbOption.toml` 的 `model_unit_level_publish`，**默认开**，ADR-080 D9，
 /// 2026-10-14 翻成默认开；2026-09-16 首版时为关）。缺键 / 环境变量未设时走
 /// `effective_default_on_switch`，缺省为 `true`；只有显式 `false` 才关。
-///
 /// 开着时 DESI 窗口规划器在计划上带出本窗的基线 S（`ModelUpdatePlan::unit_publish_base_sesno`），
 /// dbnum Task 里的 regen 单元先交给单元级执行体（`E3dModelService::republish_roots_by_unit_delta_from_window`）：
-/// 只重建 `plan_update(S→T)` 点名的那几件，以 `Partial` 提交叠在根回执之下发布（章由存储在写锁里盖）；
 /// 闸 / 完整性门 / 生产方任一条不成就回退整根重算，回退永远正确。关着时计划上那一格是 `None`、
-/// 执行体一次都不被叫到，与今天逐位相同（实施约束 9）。
-///
-/// 两条便宜路的优先序定死为 **transform 优先、unit 兜底**（实施约束 7）：一根同时判成刚体前移与
-/// 单元级时先走 [`model_transform_cheap_path`] 那一路，它回退下来的才试单元级，再不成才整根重算。
-///
-/// 开着时规划器还会把 `regen` 里**只被账本去向 `no_model` 的候选碰到**的根点名
-/// （`ModelUpdatePlan::unit_publish_no_model_only_roots`，ADR-080 D10，2026-09-17）：那种根这一窗名下没有一件
-/// 几何要变（Q6 第一手已把只跳 `CACHID` 戳的候选从上卷里摘掉），单元路对它切出的空子计划发一份空的 `Partial`
-/// 只推回执，不再整根重算。**D10 的前置写死**（用户 2026-09-17 拍板「级联关着 ⇒ D10 不分桶」，安全优先）：
 /// [`model_structural_connection_cascade`] / [`model_cable_endpoint_cascade`] / [`model_design_reference_cascade`]
-/// 三条**都开着**规划器才分桶——跨根设计引用的引用者只被盖戳这一形状，今天靠戳做种子整根 regen 收住，D10 之后
-/// 只有级联的目标集能把引用者的根挡在桶外；有一条关着，整窗一根都不点名、空子计划照旧回退整根 regen，
-/// 计划 warnings 里报一句为什么。
-///
-/// 这是「少算」方向的开关。**2026-10-14 翻默认开**（Issue #50，分支 `feat/issues-36-50-34`）：
-/// 窗口计划缓存（含 `DbSet`/`SourceIndex` 句柄移交）+ 按根大小设门（豁免 D10 零几何根）已落地，
-/// 消除同一窗重复 `plan_update` 与 `generation_input` 单槽位乒乓逐出开销。按工程分开重跑的 A6 对拍
 /// diff 为 0、A7 整窗单元路更快，覆盖范围与已知缺口见 `verification/2026-10-14-a6-test-report.md`。
 /// 环境变量 [`MODEL_UNIT_LEVEL_PUBLISH_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_unit_level_publish() -> bool {
@@ -3023,16 +2636,11 @@ pub const MODEL_STRUCTURAL_CONNECTION_CASCADE_ENV: &str =
     "AIOS_MODEL_STRUCTURAL_CONNECTION_CASCADE";
 
 /// 结构连接正向级联（`DbOption.toml` 的 `model_structural_connection_cascade`，**默认 false**）。
-///
 /// 联动对齐计划（`2026-09-06-core3d-cascade-parity-dev-plan.md` §3 C2）的灰度开关：direct 窗口
 /// 规划器对变更的 `SCTN` / `GENSEC` / `STWALL` / `WALL`（`JOIS` / `JOIE`）、`PJOI` / `SJOI` / `SUBJ` /
 /// `FIXING`（`CREF`）、`CMPF`（`CFRA`）正向读连接属性、到对端核对回指，把对端 owner 链上的生成根
 /// 并进 `touched`——core `change/EVALAT` 规则 K → `ADSTCH` 的同形。对端落在别的设计库时本窗不上卷，计划带着它
-/// 交给跨库交接（`cross_db_handoff`，2026-10-01，GitHub #34 前置 2）。关着时一次文件读都不发生，
-/// `regen` 与引入前逐字相同；三态契约在 `structural_connection::tests`，真库窗口
 /// （`aps7200_0001` 3→4、`aps250110_0001` 29→30）与九个钉死窗口两态逐字相同在
-/// `structural_connection::tests::live`。
-///
 /// 环境变量 [`MODEL_STRUCTURAL_CONNECTION_CASCADE_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_structural_connection_cascade() -> bool {
     #[cfg(test)]
@@ -3055,19 +2663,9 @@ pub const MODEL_CABLE_ENDPOINT_CASCADE_ENV: &str = "AIOS_MODEL_CABLE_ENDPOINT_CA
 /// 电缆端点 / 路由反向级联（`DbOption.toml` 的 `model_cable_endpoint_cascade`，**默认开**——2026-10-17 翻开，
 /// GitHub #35 Phase C：`e3d-model` 电缆 `EXTGEO` 路由几何对拍收敛、桥架附着点与子路径输入上卷补齐、
 /// 30 个真库窗口开关两态逐字相同、APS 跨库 196 条端点边 + 152 条 `EXTGEO` 路由边全部命中折回 `CABLE` 根；
-/// 验收单 `docs/plans/2026-10-17-cable-endpoint-cascade-default-on-checklist.md`，此前默认关）。
-///
 /// 联动对齐计划（`2026-09-06-core3d-cascade-parity-dev-plan.md` §3 C8 同库版）的灰度开关：direct
-/// 窗口规划器对变更的 `EQUI` / `ELCONN`（core 规则 F `ELCXRF`）与 `CWBRAN`（规则 E `CLIST`，含附着点
 /// `HATTA` / `TATTA` / `RATTA` / `RNODE` 与 `CWBRAN` 子树内的 `RPATH` / `POINTR` / 桥架件上卷）到本库
-/// T 端文件自带的 `STAREF` / `ENDREF` 反向引用表点查引用它们的电缆（`CABLE` 或其 `EXTGEO` 段），把
-/// 电缆 owner 链上的生成根并进 `touched`——core 那两个伪属性底下就是 `DB_RefTableIterator`
-/// （证据 `2026-09-06-ida-core3d-change-evalat-cascade.md` §8.6）。跨库版（2026-10-01，GitHub #35）：同一批键
-/// 到 MDB 其余设计成员各自的同名表点查，别的库里的电缆随计划交给跨库交接（`cross_db_handoff`），落地之后给
-/// 那个库排一条只带名单的 `ModelOnly`。关着时不开引擎、不查表，`regen` 与引入前逐字相同；三态契约在
 /// `cable_endpoint::tests`，真库（`zdj7200_0001` 六根电缆的假定源 + 现有窗口两态逐字相同、APS 跨库端点
-/// 查回别的库的电缆）在 `cable_endpoint::tests::live`。
-///
 /// 环境变量 [`MODEL_CABLE_ENDPOINT_CASCADE_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_cable_endpoint_cascade() -> bool {
     #[cfg(test)]
@@ -3090,19 +2688,9 @@ pub const MODEL_DESIGN_REFERENCE_CASCADE_ENV: &str = "AIOS_MODEL_DESIGN_REFERENC
 /// 设计侧通用一跳反查（`DbOption.toml` 的 `model_design_reference_cascade`，**默认开**——2026-09-30 翻开，
 /// GitHub #32：31 个带 `POSREF` 表的设计库各自答得出自己的引用者、93 个真库窗口两态逐字相同、ams8000
 /// 九个钉死窗口开关两态桶位逐字相同；此前默认关）。
-///
 /// 级联查询换源计划（`2026-09-06-cascade-query-via-dab-ref-tables-plan.md` P4）的开关：direct
-/// 窗口规划器对 `plan_update` 报出的每个变更元素，到 **MDB 每个设计库**自带的 kind-16 反向引用表
 /// 逐库点查「谁引用它」（表在就查，判据与 P1 同一条）。783 库差表里设计→设计、跨单元、e3d-model
-/// 几何真读的引用属性只有 `POSREF` 一条（`docs/evidence/2026-09-06-ref-rev-vs-file-table-coverage.md`
-/// §1.3），所以只有它的引用者上卷成根并进 `touched`；其余属性**只记账不改行为**，等几何覆盖扩到
-/// 读它们那天入口已经在原位。
-///
-/// 反查判不了（变更件数超上限、成员库打不开、表读挂）时按计划 §2 原则 3「宁多算不漏算」退化：
 /// 放弃凭证前移，这一窗所有已持久化的根重算，回执点名原因。关掉（`= false` 或环境变量置 0）时不开任何
-/// 成员库、不查表，`regen` 与引入前逐字相同；三态契约在 `reverse_reference::tests`，真库两态对拍在
-/// `reverse_reference::tests::live`。
-///
 /// 环境变量 [`MODEL_DESIGN_REFERENCE_CASCADE_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_design_reference_cascade() -> bool {
     #[cfg(test)]
@@ -3143,16 +2731,9 @@ fn effective_default_off_switch(configured: Option<bool>, env_override: Option<&
 pub const GROUP_SCOSEL_ENV: &str = "AIOS_GROUP_SCOSEL";
 
 /// GPSET 规则组 `SCOSEL` 求值开不开（`DbOption.toml` 的 `group_scosel`，**默认开**）。
-///
 /// E3D 没有这个开关。gen-model 默认有非空 `SCOSEL` 就求值；这道开关只用于回退到旧口径。
 /// 取值顺序是环境变量（严格布尔，双向可压）> 配置 > `true`（[`effective_default_on_switch`]）：
 /// 配置缺省、未写或写 `true` 时开；显式 `false`，或 [`GROUP_SCOSEL_ENV`] 为 `0` / `false` 时关。
-///
-/// APS 真库 28 个 GPSET **全部**是存储成员为 0 的规则组，引入前点开是空白；开着时解析视图按
-/// `SCOSEL` 求值追加命中成员（`ResolvedMember::Rule`，`via` 是 `null`），子树展开与生成根解析
-/// 由现有机制自动继承。
-///
-/// 显式关闭时不读 `SCOSEL`、不建求值域，全部响应与旧口径**逐字相同**
 /// （契约快照 `tests/fixtures/group-contract/tree-children-resolved-gpset-switch-off.json` 钉住）。
 /// 环境变量压过配置，取值规则同 [`startup_autorun`]。
 pub fn group_scosel() -> bool {
@@ -3169,7 +2750,6 @@ pub fn group_scosel() -> bool {
 }
 
 /// 单测里摁住 [`group_scosel`] 的进程内覆盖（0 = 按配置来）。形状与
-/// [`XgeometryGateOverride`] 一致，理由见那里：lib 测试是多线程进程，`std::env::set_var`
 /// 在 2024 edition 起是 unsafe 的。
 #[cfg(any(test, feature = "test-helpers"))]
 static GROUP_SCOSEL_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -3204,18 +2784,9 @@ impl Drop for GroupScoselOverride {
 pub const MODEL_ELEMENT_CACHE_ENV: &str = "AIOS_MODEL_ELEMENT_CACHE";
 
 /// 生成用 `DbSet` 的**池级元素缓存**开不开（**默认开**，2026-09-14）。
-///
-/// `DbSet::element` 每次造新句柄，句柄级 `OnceLock` 只挡得住同一个句柄上的重复；owner 链上溯
-/// 与目录链走查（`SPRE→SPCO→CATR→SCOM→GMRE`）会把同一批祖先、同一批目录件反复查索引反复解析。
 /// AMS 实测（`2026-09-14-zone-partitioned-model-persistence-dev-plan.md`）：7999 的 15,968 个元素
-/// 跑出 **537 万次点查、264 s**，占生成 CPU 的 85%；开着之后点查 4.6 万次、生成 71.0 → 3.84 s。
 /// 7997 是 18.2 → 7.19 s，1112 是 2.4 → 1.45 s。
-///
 /// **代价是内存**：缓存**满则整张清**（上限见 [`model_element_cache_max_entries`]，默认 200,000 条），
-/// 清空后下一次读再从文件装、那一小段重新变冷；产物逐字不变。整库生成一轮是有界的，所以默认开；
-/// 长驻进程按库全量读不是，真撞上内存墙就用
-/// [`MODEL_ELEMENT_CACHE_ENV`]`=false` 关掉它——关掉只是慢回去，产物逐字不变
-/// （三个库的 `READBACK` 六项开关两态逐字相同）。
 pub fn model_element_cache() -> bool {
     effective_model_element_cache(std::env::var(MODEL_ELEMENT_CACHE_ENV).ok().as_deref())
 }
@@ -3226,9 +2797,7 @@ fn effective_model_element_cache(env_override: Option<&str>) -> bool {
 }
 
 /// 单测里摁住 [`model_xgeometry_gate`] 的进程内覆盖（0 = 按配置来）。
-/// 两条分支都得有用例走到，而 lib 测试是一个多线程进程，`std::env::set_var` 在 2024 edition
 /// 起就是 unsafe 的（并发读环境是数据竞争）；覆盖整段挂在 `cfg(test)` 下，发布二进制里
-/// 连这几行都不存在。本文件里其余 `*Override` 守卫都是这一套形状。
 #[cfg(test)]
 static MODEL_XGEOMETRY_GATE_OVERRIDE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
@@ -3427,12 +2996,8 @@ pub const RETIRED_NET_WINDOW_ENV: &str = "AIOS_NET_WINDOW";
 /// 退役开关探测（ADR-031）：`net_window_collection` 与 [`RETIRED_NET_WINDOW_ENV`]
 /// 随「收集口径唯一」一并退役——增量窗口只走净窗口（会话索引双根差分），逐会话
 /// 回放只剩 legacy 诊断入口。
-///
 /// **为什么不是一删了之**：`DbOptionExtFields` 没有 `deny_unknown_fields`，删掉
 /// 字段后配置里残留的 `net_window_collection = false` 会被安静吃掉——那句话的
-/// 字面意思（关掉净收集）与实际行为（跑的正是净收集）恰好相反，是教科书式的静默
-/// 失效。所以它由独立的原始 TOML 探针读取，不与扩展字段反序列化共命运。
-///
 /// 返回 `Some(告警文本)` 时调用方**必须**把它打出来；`None` 表示配置干净。
 pub fn retired_net_window_notice() -> Option<String> {
     retired_net_window_notice_for(
@@ -3482,15 +3047,8 @@ pub const RETIRED_MODEL_SKIP_UNREAD_ATTRIBUTE_CHANGES_ENV: &str =
 
 /// 退役开关探测（S6 定稿）：`model_skip_unread_attribute_changes` 与
 /// [`RETIRED_MODEL_SKIP_UNREAD_ATTRIBUTE_CHANGES_ENV`] 随「两票就是谓词本身」一并退役——
-/// 「字典 DCHC=0 ∧ 生成侧不读」不再是可选的第二档，而是
 /// `model_impact::attribute_is_metadata_only` 的定义，跟着
-/// [`model_skip_metadata_only_changes`] 一起开关。
-///
-/// **为什么不是一删了之**：与 [`retired_net_window_notice`] 同一条理由——配置里残留的
 /// `model_skip_unread_attribute_changes = false` 会被安静吃掉，而它的字面意思（第二档关着、
-/// 只放行老五个名字）与实际行为（两票常开、放行面宽得多）恰好相反。少算方向的静默失效，
-/// 代价是一张停在旧形状上的网格。
-///
 /// 返回 `Some(告警文本)` 时调用方**必须**把它打出来；`None` 表示配置干净。
 pub fn retired_unread_attribute_tier_notice() -> Option<String> {
     retired_unread_attribute_tier_notice_for(
@@ -3546,10 +3104,7 @@ pub const RETIRED_SCOPE_CACHE_SECS_ENV: &str = "AIOS_SCOPE_CACHE_SECS";
 
 /// 退役开关探测（ADR-085 D4）：执行范围不再有独立缓存——取范围读进程内登记的 MDB 声明，声明随
 /// SYST 批次落库刷新——这个 TTL 已无处可用。它只有环境变量一种写法，没有配置键。
-///
 /// 与 [`retired_net_window_notice`] 同一条理由：留着它的部署会以为范围还按这个节奏刷新
-/// （尤其是设成 `0` 的，那本是「每次事件都重查」的排障开关）。
-///
 /// 返回 `Some(告警文本)` 时调用方**必须**把它打出来；`None` 表示环境干净。
 pub fn retired_scope_cache_notice() -> Option<String> {
     retired_scope_cache_notice_for(std::env::var_os(RETIRED_SCOPE_CACHE_SECS_ENV).as_deref())
@@ -3607,13 +3162,9 @@ fn config_path_candidates(configured: Option<OsString>) -> Vec<PathBuf> {
 }
 
 /// 本进程实际在读的那份 `DbOption.toml` 的路径。
-///
 /// setup 面（`/api/v1/setup/*`，计划 2026-09-09-setup-wizard-web-frontend.md）要改的
-/// 就是这一份——候选口径必须与 [`read_ext_fields`] 逐字相同（`DB_OPTION_FILE` 字面
 /// 路径，无扩展名时补 `.toml`），否则「向导写的」和「服务读的」会是两个文件，改完
 /// 重启什么都没变。取第一个**存在**的候选；都不存在给候选头一个（`DbOption` 相对
-/// 运行目录），此时读端本来也会在 `aios_core::get_db_option()` 上失败，setup 写口
-/// 留这个路径是为了能把文件建出来。
 pub fn active_config_path() -> PathBuf {
     let candidates = config_path_candidates(std::env::var_os("DB_OPTION_FILE"));
     candidates
@@ -3629,7 +3180,6 @@ pub fn active_config_path() -> PathBuf {
 }
 
 // `watermark_realign` 档位（off/check/rebaseline，2026-08-12 引入）随 ADR-021
-// 移除：回退的默认且唯一处置是「worker 冻结点复核后整库清空重建」，档位剩下的
 // 「先别动我看看」由 startup_autorun / 队列暂停承担（清库只发生在 worker 出队
 // 之后），同一件事不留两道闸门。环境变量 AIOS_WATERMARK_REALIGN 一并退役。
 
@@ -3642,7 +3192,6 @@ fn parse_bool_flag(raw: &str) -> Option<bool> {
 }
 
 /// 数据面事务切块上限的三个配置值（原样、未填默认）；合成与默认值在
-/// `data_interface::tx_limits::DataTxLimits::from_config`。
 pub fn data_tx_limits_config() -> (Option<u64>, Option<u64>, Option<u64>) {
     let ext = load_ext_fields();
     (

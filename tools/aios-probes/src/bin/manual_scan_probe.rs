@@ -43,10 +43,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    anyhow::ensure!(
-        args.len() == 1,
-        "usage: manual_scan_probe <project> [sessions]"
-    );
+    anyhow::ensure!(args.len() == 1, "usage: manual_scan_probe <project> [sessions]");
     option.manual_db_nums = None;
     option.included_db_files = None;
     let manager = AiosDBManager::init(&option).await?;

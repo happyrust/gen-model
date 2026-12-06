@@ -1,12 +1,6 @@
 //! RVM 基准对拍探针。
-//!
 //! 与本仓其它 `*_probe.rs` 同一路数：主程序没有 CLI 开关，验证走独立 bin + JSON。
-//!
-//! 用法：
-//!   cargo run --features rvm_verify --bin rvm_verify -- import \
 //!       --rvm test_data/rvm/C-IY-1R330-B.rvm --dbnum 8000 [--att x.att] [--out y.json]
-//!
-//! compare 子命令把快照与 SurrealDB 生成结果做三层对拍并输出机器报告。
 
 use std::path::PathBuf;
 
@@ -64,16 +58,12 @@ enum Command {
         root_refno: Option<String>,
         /// 这份 RVM 的导出口径：narrow = `repre insu/obst off`（只有实体几何，
         /// AABB 才可判）；wide = 保温/障碍一并导出。RVM 流里读不出来，只能声明。
-        /// 不给就是 unknown，compare 会拒绝给出空间判定。
         #[arg(long, value_enum, default_value_t = ScopeArg::Unknown)]
         scope: ScopeArg,
         #[arg(long)]
         verbose: bool,
     },
     /// 快照 vs SurrealDB 生成数据的分层对拍
-    ///
-    /// 给了 `--rvm` 才做 L4 表面对拍（世界姿态的判据）；不给就把 `world_rotation`
-    /// 留在未支持名单上并返回失败——没量到不等于通过。
     Compare {
         /// import 产出的快照 JSON
         #[arg(long)]
@@ -98,11 +88,9 @@ enum Command {
         #[arg(long, default_value_t = 1.0)]
         tol_aabb_mm: f64,
         /// 双向表面距离的 p95 容差（mm）。不是 1mm：两侧都是有限三角化，E3D
-        /// FacetGroup 的弦误差就是判定地板。12 取自 `mesh_wall_live` 的实测门限。
         #[arg(long, default_value_t = 12.0)]
         tol_surface_p95_mm: f64,
         /// 双向表面距离的 Hausdorff 容差（mm）。p95 管整体贴不贴，这一格管「有没有
-        /// 一处离谱」——开孔或多出一块板只影响极少数采样点，p95 看不见。
         #[arg(long, default_value_t = 30.0)]
         tol_surface_hausdorff_mm: f64,
         /// 报告输出路径，默认 output/rvm-verify/<root>-<时间戳>.json

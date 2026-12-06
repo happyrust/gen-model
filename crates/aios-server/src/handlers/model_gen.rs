@@ -1,23 +1,15 @@
-#![allow(unused_imports)]
 use std::str::FromStr;
 use std::time::Duration;
 
 use aios_core::pdms_types::{RefU64, RefnoEnum};
 use anyhow::Context;
 use axum::Json;
-use axum::body::Body;
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::initialization_phase::InitializationNotReady;
-use aios_database::data_interface::on_demand_model::{
-    ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
-};
-use aios_database::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
-use crate::{ApiError, AppState, ServiceIdentity};
+use crate::{ApiError, AppState};
 use super::*;
 
 #[derive(Debug, Deserialize)]
@@ -27,7 +19,6 @@ pub struct DeleteModelSubtreeReq {
     pub confirm: Option<String>,
     /// 清理模型确认框上「一并删除网格文件」那一格（2026-10-22）：产物行删完之后，把这片范围
     /// 引用过的内容寻址几何（`inst_geo` 行 + `.mesh`）也清掉，靠重新生成写回（单位几何除外，见
-    /// `mesh_purge`）。默认 `false`——老客户端只说「清理产物」。
     #[serde(default)]
     pub purge_meshes: bool,
     #[serde(flatten)]
@@ -36,12 +27,8 @@ pub struct DeleteModelSubtreeReq {
 
 /// DELETE /api/v1/model/subtree — delete generated data below exactly one refno（spec §4.5.1；
 /// plant-ui 右键「清理模型」）。
-///
 /// 与 `/model/generate` 的 `force = true` 共用**同一份**清理 `AiosDBManager::clear_model_scope`
-/// （2026-10-10 清理模型计划 G1）：此前这里直调摄入形态的 `delete_model_subtree`，既不按
-/// `model_read_route` 路由（Memory 路由的库——初始化未落 / 读透——会撞初始化门或删到 durable 库那边，
 /// 而同一库上 `force = true` 清的是进程内投影），读透分支也不先对范围内生成根 try-lock（spec 写的
-/// 「范围内有根正在生成回 409」在读透不成立）。现在路由段照 `model_generate`：解出所属库 →
 /// 非 Database 进「只写内存」作用域；范围内生成根由 e3d-io 骨架给，只用来拿锁。
 pub async fn model_delete_subtree(
     State(state): State<AppState>,
@@ -95,7 +82,6 @@ pub async fn model_delete_subtree(
     let mgr = state.mgr.clone();
     let direct_tree = state.direct_tree.clone();
     // 「一并删除网格文件」那一格只是一个开关：收键 / 删行 / 删几何的先后都在 `clear_model_scope`
-    // 里（spec §4.5.1；`mesh_purge` 模块文档），handler 自己不收键、不删文件。
     let geometry = aios_database::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
     let clear = async move {
         let tree = direct_tree.get().await?;
@@ -166,7 +152,6 @@ pub struct EnsureModelReq {
     /// 人明确要求重生成时置 true（plant-ui 右键「重新生成模型」就是 `force = true`，ADR-0030 D2）：
     /// **先删后生成**——先把请求子树下已发布的产物全部清掉，再逐根重新发布（2026-10-10 定，
     /// `AiosDBManager::clear_model_scope`，与 `DELETE /model/subtree` 同一份清理）。不传时凭证当前的根直接回 `AlreadyAvailable`，
-    /// 不把生成再跑一遍。显示从 2026-10-09 起不再调这条接口（只按祖先查 `/model/records`，ADR-086 D1）。
     #[serde(default)]
     pub force: bool,
     #[serde(flatten)]
@@ -264,10 +249,6 @@ pub async fn model_generate(
     }
     // 模型取数源路由（plan 2026-09-06 §8 R1/R2）：这个 refno 所属的库在 rocksdb 里准备好了没有。
     // 没准备好（基线未落 / 初始化发布 run 在飞）就整段按需生成进「只写内存」作用域——不等队列、
-    // 不进数据批次队列、不盖水位，投影由 `/model/records` 供数。「只写内存」说的是读源：外部持久层下
-    // 这些根照样经写后台落库（2026-11-11 用户定：基线没落的库，按需生成的结果也会写进库；之后由初始化入口
-    // 清掉重建，`model_read_route` 模块文档）。回执里的 `durable = false` 说的是读者不能指望重启后还读得到，
-    // 不是库里没有行。解不出所属库（不在 MDB）就不路由，交给下面的正常路径报它该报的错。
     let route = match aios_database::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
         std::slice::from_ref(&req.refno),
     )
@@ -284,7 +265,6 @@ pub async fn model_generate(
         .filter(|route| !route.is_database())
         .map(|route| route.dbnum);
     // 房间参照不在这里对齐：缓存命中不生成，付文件版本探针会把
-    // `generate_cached_ms` 抬过回归线。真正生成前由
     // `align_room_reference_before_generate` 对齐，换代时同样立刻扫房间债。
     require_room_resident_ready()?;
     if let Some(dbnum) = memory_only_dbnum
@@ -365,7 +345,6 @@ pub async fn model_generate(
     ));
     let mut payload = serde_json::to_value(&result).map_err(|e| ApiError::from_domain(e.into()))?;
     // 逐根的生成会话（ADR-099 D7，spec §4.5）：与 `generation_roots` 逐项对应。前端拿它记「装的时候是哪一版」，
-    // 与节点模型状态读的是同一个字段（投影回执的 `source_sesno`）。
     if let Some(object) = payload.as_object_mut() {
         object.insert(
             "generation_root_sesnos".into(),
@@ -444,7 +423,6 @@ pub async fn model_generate(
 
 /// `/model/generate` 回执上逐根的生成会话（ADR-099 D7）：与 `roots` 逐项对应、等长；这一根此刻在投影里没有回执
 /// （生成失败、或刚被别的请求清掉）、或写法解不出来的记 `None`。`lookup` 交回这批根各自的回执会话
-/// （生产是 `ModelMemoryStore::receipt_sesnos`），取数走闭包是为了不依赖进程全局的投影也能测。
 pub(crate) fn generation_root_sesnos(
     roots: &[String],
     lookup: impl FnOnce(&[e3d_io::refno::RefNo]) -> Vec<Option<u32>>,
@@ -462,7 +440,6 @@ pub(crate) fn generation_root_sesnos(
 }
 
 /// `/model/generate` 回执上这根的发布状态（ADR-079：`gen_root` 退役，库里没有逐根的行可问）。
-///
 /// 来源两处、都在进程内：投影里有这根的落库 ACK 就是 `ready`，有回执没 ACK 是 `stale`（与退役前
 /// `gen_root.publication_status` 同一口径）；投影里什么都没有时看进程内账本——失败 / 永久放弃的根
 /// 带 `status` 与 `last_error`，账本也没有的按 `model_available` 说 `ready` / `empty`。
@@ -551,7 +528,6 @@ pub(crate) async fn append_publication_state(
 }
 
 /// 请求的 refno 是不是分组（GPWL / GPSET）。判定是软的：目录或 TYPE 读不到就按「不是」走原路径，
-/// 让原路径报它该报的错——分组识别本身不制造新的失败。
 pub(crate) async fn requested_is_group(state: &AppState, refno: RefU64) -> bool {
     let Ok(tree) = state.direct_tree.get().await else {
         return false;
@@ -565,10 +541,6 @@ pub(crate) async fn requested_is_group(state: &AppState, refno: RefU64) -> bool 
 }
 
 /// 分组（GPWL / GPSET）的 `/model/generate`（`force = false`）：分组不拥有模型，生成的是它管到的设计元素的
-/// 生成根（`DirectTreeService::group_generation_scope`）。成员可以经 GPREF 跨库，所以按生成根所属的库分批，
-/// 每批照单根请求的路由走：库没准备好的进「只写内存」作用域，撞上整库任务回 409。一批失败只把它的根记进
-/// `failed_roots`，全部失败才按首错回。空组、成员全解析不出回空范围（`generation_roots: []`），不退回对分组
-/// 本身生成——那条路对分组只会报 `container`。
 pub(crate) async fn generate_group_scope(
     state: &AppState,
     refno: RefnoEnum,
@@ -777,7 +749,6 @@ pub(crate) fn group_route_entry(
 }
 
 /// 分组 generate 的回执（契约见分组计划 §2.3）。路由、生成与计数都在 [`generate_group_scope`] 里做完，
-/// 这里只拼回执，分组契约的响应快照直接喂它。
 pub(crate) fn group_generate_receipt(
     requested: &str,
     noun: String,
@@ -862,9 +833,7 @@ pub(crate) fn group_generate_receipt(
     object.insert("unresolved_count".into(), json!(scope.unresolved.len()));
     // 坏槽明细（`validation-contract.md` VAL-GEN-004）：`unresolved_count` 只是个数字，
     // 「分组真的空」（`group_empty`）与「规则一个也没命中」（`scosel_no_match`）在回执上
-    // 逐字段完全相同，前端只能回一句含糊的「分组为空或成员不可解析」。原因码一路都在
     // `GroupScope.unresolved` 里（`group_membership.rs:410-417`），只在这一行被压成了 `.len()`。
-    // 空表省略该键，与 `/tree/children?resolved=1` 同口径（`resolved_children_body` 的守卫）。
     if !scope.unresolved.is_empty() {
         object.insert(
             "unresolved".into(),
@@ -946,7 +915,6 @@ pub async fn dbnum_model_rebuild(
 /// POST /api/v1/dbnums/{dbnum}/model/ensure — 对 memory-routed 库冻结一次源与根集合，
 /// 创建进程内异步整库任务。与 durable 的 `model/rebuild` 是两条入口。
 /// 「重新初始化房间模型」在做时同样不建任务，回 409 `updating`（Spec 036 FR-031）；「以 database 模型为准」的
-/// 拒绝先于它。
 pub async fn dbnum_model_ensure(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
@@ -1008,8 +976,6 @@ pub(crate) fn query_flag(value: Option<&str>) -> bool {
 /// GET /api/v1/dbnums/{dbnum}/model/roots — 返回任务冻结根集合，或（未给 task_id 时）
 /// 当前文件的诊断快照。`ready` 与任务进度共用 source_sesno 有下限的投影回执判据——它是**本进程**的投影，
 /// 冷重启后一律 false（`ready_source = process_projection`）。诊断快照另给 `durable_ready` / `durable_ready_total`：
-/// 库级凭证 ∨ 进程账本（`model_coverage::generation_roots_cache_current`，ADR-079）——「0 ready」到底是没生成过
-/// 还是只是重启了，看这一格（GitHub #74）。
 pub async fn dbnum_model_roots(
     State(state): State<AppState>,
     Path(dbnum): Path<u32>,
@@ -1080,7 +1046,6 @@ pub struct StorageVersionUpgradeReq {
 }
 
 /// POST /api/v1/storage-version/upgrade — 数据库架构版本一键升级。
-///
 /// 版本不匹配时本进程读不懂旧模型行，出路是清空旧数据、重新解析、重新生成模型。
 /// 这里逐库排既有的 `intent=reinitialize` 批次（不另写清库 / 解析 / 生成路径），
 /// 进度写在 `storage_upgrade:current`；全部请求库 `Succeeded` 且请求集等于全范围时

@@ -1,14 +1,6 @@
 //! 一个节点的**属性变化时间线**（plant3d-web ADR 0066 / 词条「属性变化时间线」）。
-//!
 //! 与 [`crate::fast_model::element_versions`] 的分工：那张表只说「这一版它自己变没变、所属单元变没变」
-//! （两列五态）；这条时间线说的是 **谁在哪一版改了什么**——每一行一个「它自身记录被改过」的会话，
 //! 带会话页上的保存人 / 备注（e3d-io `SessionPage::user / comment`），展开就是这一会话前后逐属性的
-//! before / after。属性行由属性面板 **同一个渲染器** 出字（[`ElementAttributeService::read_pinned`]，
-//! 两端各钉一个会话），字不同就是变了；成员增删 / 重排、owner 改挂另列（E3D 里成员序就是管路走向，
-//! 它不在任何属性行里）。
-//!
-//! 与生成路同一把尺子：每行的 `impact` 仍走 `classify_operation_impact`（mesh / placement / noop），
-//! 所以时间线上的几何芯片与版本表说的是一回事。全表按需算、只进进程内缓存（ADR-081，d-179）。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -24,9 +16,7 @@ use crate::data_interface::db_file_header::session_chain;
 use crate::data_interface::element_attributes::{AttributeValue, ElementAttributeService};
 use crate::data_interface::generation_root::configured_delivery_unit_types;
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::element_versions::{
-    SessionSets, impact_of, modified_impact, resolve_unit_root,
-};
+use crate::fast_model::element_versions::{ SessionSets, impact_of, modified_impact, resolve_unit_root, };
 use crate::fast_model::historical_model::{source_fingerprint, source_service};
 use crate::fast_model::unit_versions::{
     COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, UnitVersionImpact, UnitVersionsError,
@@ -69,9 +59,7 @@ pub struct MemberChanges {
 }
 
 impl MemberChanges {
-    pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && !self.reordered
-    }
+    pub fn is_empty(&self) -> bool { self.added.is_empty() && self.removed.is_empty() && !self.reordered }
 }
 
 /// 时间线的一行。
@@ -161,19 +149,13 @@ fn cache() -> &'static Mutex<HashMap<CacheKey, Arc<AttributeHistoryTable>>> {
 /// 测试 / 运维：清掉进程内的属性时间线缓存。
 pub fn forget_all_tables() {
     if let Some(cache) = TABLE_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 }
 
-fn refno_text(refno: RefNo) -> String {
-    format!("{}/{}", refno.word0, refno.word1)
-}
+fn refno_text(refno: RefNo) -> String { format!("{}/{}", refno.word0, refno.word1) }
 
 /// 入口：算（或从缓存取）某节点的属性变化时间线并按 `since_sesno` / `limit` 切成回执。
-///
 /// 同步、重 I/O（整条链的索引差分 + 每个自身变化会话两端各渲染一次属性表），调用方负责 `spawn_blocking`。
 pub fn attribute_history(
     dbnum: u32,
@@ -185,11 +167,7 @@ pub fn attribute_history(
     if refno.dbno() != dbnum {
         return Err(UnitVersionsError::new(
             "INVALID_REFNO",
-            format!(
-                "refno {} 属于 dbnum {}，不是请求的 dbnum {dbnum}",
-                refno_text(refno),
-                refno.dbno()
-            ),
+            format!("refno {} 属于 dbnum {}，不是请求的 dbnum {dbnum}", refno_text(refno), refno.dbno()),
         ));
     }
     let service = source_service()
@@ -209,17 +187,9 @@ pub fn attribute_history(
     {
         return slice_table(&table, since_sesno, limit, true);
     }
-    let table = Arc::new(compute_table(
-        &service,
-        &source_file,
-        dbnum,
-        refno,
-        attributes,
-    )?);
+    let table = Arc::new(compute_table(&service, &source_file, dbnum, refno, attributes)?);
     {
-        let mut guard = cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= CACHE_CAPACITY {
             guard.clear();
         }
@@ -269,17 +239,10 @@ pub fn slice_table(
 }
 
 /// 两张属性表按名字对齐，字不同就是变了（纯函数）。两端都 unset / 都没有的行不算。
-pub fn diff_attribute_tables(
-    before: &[AttributeValue],
-    after: &[AttributeValue],
-) -> Vec<AttributeChange> {
-    fn shown(value: &AttributeValue) -> Option<String> {
-        (!value.is_unset).then(|| value.display.clone())
-    }
-    let before_by_name: HashMap<&str, &AttributeValue> =
-        before.iter().map(|v| (v.name.as_str(), v)).collect();
-    let after_by_name: HashMap<&str, &AttributeValue> =
-        after.iter().map(|v| (v.name.as_str(), v)).collect();
+pub fn diff_attribute_tables(before: &[AttributeValue], after: &[AttributeValue]) -> Vec<AttributeChange> {
+    fn shown(value: &AttributeValue) -> Option<String> { (!value.is_unset).then(|| value.display.clone()) }
+    let before_by_name: HashMap<&str, &AttributeValue> = before.iter().map(|v| (v.name.as_str(), v)).collect();
+    let after_by_name: HashMap<&str, &AttributeValue> = after.iter().map(|v| (v.name.as_str(), v)).collect();
     let mut changes = Vec::new();
     // 顺序：先按 after 表的行序，再补 before 里独有的
     for value in after {
@@ -332,11 +295,7 @@ pub fn diff_members(before: &[RefNo], after: &[RefNo]) -> MemberChanges {
         .map(|m| refno_text(*m))
         .collect::<Vec<_>>();
     let reordered = added.is_empty() && removed.is_empty() && before != after;
-    MemberChanges {
-        added,
-        removed,
-        reordered,
-    }
+    MemberChanges { added, removed, reordered, }
 }
 
 /// 一行的属性变化数：属性行各算一项，成员表变了算一项，owner 改挂算一项。
@@ -401,17 +360,11 @@ fn compute_table(
     let chain = session_chain(source_file)
         .map_err(|e| UnitVersionsError::new("SESSION_TIME_UNAVAILABLE", format!("{e:#}")))?;
     let latest = chain.last().map(|stamp| stamp.sesno).ok_or_else(|| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("{} 的会话链是空的", source_file.display()),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("{} 的会话链是空的", source_file.display()))
     })?;
     let mut sets = SessionSets::open(service, dbnum)?;
     let mut warnings = Vec::new();
-    let mut stats = AttributeHistoryStats {
-        sessions: chain.len(),
-        ..AttributeHistoryStats::default()
-    };
+    let mut stats = AttributeHistoryStats { sessions: chain.len(),..AttributeHistoryStats::default() };
     let mut entries: Vec<AttributeHistoryEntry> = Vec::new();
     let mut chain_positions: Vec<usize> = Vec::new();
     let mut noun: Option<String> = None;
@@ -438,10 +391,7 @@ fn compute_table(
                 let exists = element.exists().map_err(|e| {
                     UnitVersionsError::new(
                         "SESSION_NOT_FOUND",
-                        format!(
-                            "查 {} 在会话 {current} 是否存在失败: {e}",
-                            refno_text(refno)
-                        ),
+                        format!("查 {} 在会话 {current} 是否存在失败: {e}", refno_text(refno)),
                     )
                 })?;
                 if exists {
@@ -470,10 +420,7 @@ fn compute_table(
                     .map_err(|e| {
                         UnitVersionsError::new(
                             "INDEX_DIFF_FAILED",
-                            format!(
-                                "e3d-io 索引差分 {base}→{current} 失败（{}）：{e}",
-                                source_file.display()
-                            ),
+                            format!("e3d-io 索引差分 {base}→{current} 失败（{}）：{e}", source_file.display()),
                         )
                     })?;
                 stats.index_diff_ms += diff_started.elapsed().as_millis();
@@ -682,7 +629,6 @@ mod tests {
         ];
         let changes = diff_attribute_tables(&before, &after);
         let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
-        // after 的行序在前，before 独有的补在后；两端都 unset 的 DESC 不算
         assert_eq!(names, vec!["POS", "CACHID", "NEWONLY", "OLDONLY"]);
         let pos = &changes[0];
         assert_eq!(pos.before.as_deref(), Some("E 10887 N 12332 U 2900"));
@@ -716,20 +662,12 @@ mod tests {
             after: Some("b".into()),
             stamp: false,
         }];
-        let members = MemberChanges {
-            added: vec!["24384/9".into()],
-            removed: vec![],
-            reordered: false,
-        };
+        let members = MemberChanges { added: vec!["24384/9".into()], removed: vec![], reordered: false, };
         let owner = ["24384/1".to_owned(), "24384/2".to_owned()];
         assert_eq!(changed_count(&changes, None, None), 1);
         assert_eq!(changed_count(&changes, Some(&members), None), 2);
         assert_eq!(changed_count(&changes, Some(&members), Some(&owner)), 3);
-        assert_eq!(
-            changed_count(&[], Some(&MemberChanges::default()), None),
-            0,
-            "空成员变化不算一项"
-        );
+        assert_eq!(changed_count(&[], Some(&MemberChanges::default()), None), 0, "空成员变化不算一项");
     }
 
     #[test]

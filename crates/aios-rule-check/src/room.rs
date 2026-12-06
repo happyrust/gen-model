@@ -1,18 +1,11 @@
 //! 房间/区域语义原语（GitHub #177）：`room_no`、房间块、`:Firezone`、区域 SITE 发现。
-//!
 //! 数据全部接房间子系统现成产物，不新造判定：
-//!
 //! - **房间块**:`RoomPanelMap`（命名校验过的房间→面板）+ `GLOBAL_AABB_TREE` 里 PANE
 //!   条目的世界盒并集。面板不在树里（没几何）的计入 `missing_panels`，与
-//!   `PanelIndex`「缺项如实登记」同一纪律；
 //! - **物项→房间**:`ElementRoomHistory`（`room_relate` 持久化边——归属是房间子系统
 //!   重算出来的事实，这里只读不判）；几何候选另走 [`RoomSemantics::candidate_rooms`]，
-//!   两者区分正是「过境管道与房间相交但不属房」这类电气规则要的；
-//! - **`:Firezone` / UDA**:`ElementAttributes::attr_string_of`（#177 加的通用属性口，
 //!   后续 `YKSX`/`ZD_FLUID`/`INSU`/`TEMP`/`press`/`FUNCTION`/`NPHSasr` 全走它）;
 //! - **区域 SITE 发现**:`DirectTreeService::search_names` + noun 过滤——`PATH` 通道、
-//!   预留空间这类按名找容器的需求的原语。
-//!
 //! 入口 `GET /api/v1/rule-check/rooms`（块表 / `?refno=` 物项视图）。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -83,17 +76,11 @@ impl RoomSemantics {
             });
         }
         blocks.sort_by(|a, b| a.room_num.cmp(&b.room_num));
-        Self {
-            blocks,
-            panel_room,
-            warnings: Vec::new(),
-        }
+        Self { blocks, panel_room, warnings: Vec::new(), }
     }
 
     /// 一块面板所属房间号；不在册为 `None`（命名不合规房间的面板、游离 PANE）。
-    pub fn room_num_of(&self, panel: RefnoEnum) -> Option<&str> {
-        self.panel_room.get(&panel).map(String::as_str)
-    }
+    pub fn room_num_of(&self, panel: RefnoEnum) -> Option<&str> { self.panel_room.get(&panel).map(String::as_str) }
 
     /// 与物项包围盒相交的房间块（**几何候选**，不是归属——过境件同样相交）。
     pub fn candidate_rooms(&self, aabb: &Aabb) -> Vec<&RoomBlock> {
@@ -104,7 +91,6 @@ impl RoomSemantics {
     }
 
     /// 某房块内的树条目（几何相交口径）：`entries` 传规则侧已捞好的树快照，
-    /// 这里只过滤不相交的——「室内有哪些物项」给「室内无关管道」类规则做第一层筛。
     pub fn items_in<'a, I>(&self, room_num: &str, entries: I) -> Vec<Item>
     where
         I: Iterator<Item = &'a Item>,
@@ -162,7 +148,6 @@ pub async fn rooms_of(elements: &[RefU64]) -> anyhow::Result<HashMap<RefU64, BTr
 }
 
 /// 物项的树快照条目：全局树全扫一遍后按 `refno` 过滤（rstar 无 refno 索引，
-/// 单物项自检口径；规则侧应走一次性全量捞取而非逐物项调用）。
 pub async fn element_items(refno: RefU64) -> Vec<Item> {
     let tree = GLOBAL_AABB_TREE.read().await;
     let probe = Aabb::new(
@@ -216,10 +201,7 @@ pub fn parse_firezone(raw: &str) -> Option<FirezoneInfo> {
         .last()
         .filter(|c| c.is_ascii_alphabetic())
         .map(|c| c.to_ascii_uppercase());
-    Some(FirezoneInfo {
-        code: trimmed.to_string(),
-        safety_train,
-    })
+    Some(FirezoneInfo { code: trimmed.to_string(), safety_train, })
 }
 
 /// 物项的 `:Firezone` 原文（通用属性口的一个特例；别的 UDA 直接调 `attr_string_of`）。
@@ -240,9 +222,7 @@ where
         .collect()
 }
 
-// ---------------------------------------------------------------------------
 // 自检视图 JSON（`/api/v1/rule-check/rooms`）
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 pub struct RoomBlockJson {
@@ -309,9 +289,7 @@ impl RoomSemantics {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 测试
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -337,10 +315,7 @@ mod tests {
         pairs
             .iter()
             .map(|&(r, b)| {
-                (
-                    RefU64(r),
-                    Aabb::new(Point::new(b[0], b[1], b[2]), Point::new(b[3], b[4], b[5])),
-                )
+                (RefU64(r), Aabb::new(Point::new(b[0], b[1], b[2]), Point::new(b[3], b[4], b[5])))
             })
             .collect()
     }
@@ -348,11 +323,7 @@ mod tests {
     #[test]
     fn build_merges_panel_boxes_and_counts_missing() {
         let map = panel_map(&[("R-101", RefnoEnum::from(RefU64(9)), &[11, 12, 13])]);
-        let pboxes = boxes(&[
-            (11, [0.0, 0.0, 0.0, 10.0, 10.0, 10.0]),
-            (12, [10.0, 0.0, 0.0, 20.0, 10.0, 10.0]),
-            // 13 无盒 → missing
-        ]);
+        let pboxes = boxes(&[(11, [0.0, 0.0, 0.0, 10.0, 10.0, 10.0]), (12, [10.0, 0.0, 0.0, 20.0, 10.0, 10.0]),]);
         let sem = RoomSemantics::build(&map, &pboxes);
         assert_eq!(sem.blocks.len(), 1);
         let block = &sem.blocks[0];
@@ -360,23 +331,15 @@ mod tests {
         let aabb = block.aabb.unwrap();
         assert_eq!(aabb.mins.x, 0.0);
         assert_eq!(aabb.maxs.x, 20.0);
-        // 面板反查
         assert_eq!(sem.room_num_of(RefnoEnum::from(RefU64(11))), Some("R-101"));
         assert_eq!(sem.room_num_of(RefnoEnum::from(RefU64(99))), None);
     }
 
     #[test]
     fn candidate_rooms_are_geometric_not_membership() {
-        let map = panel_map(&[
-            ("R-1", RefnoEnum::from(RefU64(1)), &[101]),
-            ("R-2", RefnoEnum::from(RefU64(2)), &[102]),
-        ]);
-        let pboxes = boxes(&[
-            (101, [0.0, 0.0, 0.0, 10.0, 10.0, 10.0]),
-            (102, [20.0, 0.0, 0.0, 30.0, 10.0, 10.0]),
-        ]);
+        let map = panel_map(&[("R-1", RefnoEnum::from(RefU64(1)), &[101]), ("R-2", RefnoEnum::from(RefU64(2)), &[102]),]);
+        let pboxes = boxes(&[(101, [0.0, 0.0, 0.0, 10.0, 10.0, 10.0]), (102, [20.0, 0.0, 0.0, 30.0, 10.0, 10.0]),]);
         let sem = RoomSemantics::build(&map, &pboxes);
-        // 过境盒：与两房都相交
         let crossing = Aabb::new(Point::new(5.0, 5.0, 5.0), Point::new(25.0, 6.0, 6.0));
         let hits: Vec<&str> = sem
             .candidate_rooms(&crossing)
@@ -384,7 +347,6 @@ mod tests {
             .map(|b| b.room_num.as_str())
             .collect();
         assert_eq!(hits, ["R-1", "R-2"]);
-        // 房外盒：无候选
         let outside = Aabb::new(Point::new(50.0, 0.0, 0.0), Point::new(60.0, 1.0, 1.0));
         assert!(sem.candidate_rooms(&outside).is_empty());
     }
@@ -435,24 +397,15 @@ mod tests {
     fn parse_firezone_extracts_trailing_safety_train_letter() {
         assert_eq!(
             parse_firezone(" FZ-102a "),
-            Some(FirezoneInfo {
-                code: "FZ-102a".to_string(),
-                safety_train: Some('A'),
-            })
+            Some(FirezoneInfo { code: "FZ-102a".to_string(), safety_train: Some('A'), })
         );
         assert_eq!(
             parse_firezone("FZ-102B"),
-            Some(FirezoneInfo {
-                code: "FZ-102B".to_string(),
-                safety_train: Some('B'),
-            })
+            Some(FirezoneInfo { code: "FZ-102B".to_string(), safety_train: Some('B'), })
         );
         assert_eq!(
             parse_firezone("FZ-102"),
-            Some(FirezoneInfo {
-                code: "FZ-102".to_string(),
-                safety_train: None,
-            })
+            Some(FirezoneInfo { code: "FZ-102".to_string(), safety_train: None, })
         );
         assert_eq!(parse_firezone("   "), None);
     }

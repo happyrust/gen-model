@@ -1,6 +1,5 @@
 //! `GET /api/v1/element/rooms` —— 构件 → 房间归属的**服务端**答案（契约：`web-service-api.md` §4.13.8，
 //! spec 045）。
-//!
 //! 为什么要有这条接口（2026-11-18）：plant-ui 的 `plant-ui-data::room::element_rooms`
 //! 直连 SurrealDB 自己拼图边查询：`pe_owner` 找子层，再 `SELECT VALUE <-room_relate FROM <数组>`。
 //! `FROM <数组>` 只遍历库里**存在的** `pe` 记录，缺记录的构件一行都出不来；平表化库里 `pe` /
@@ -8,34 +7,17 @@
 //! plant-ui 显示「无房间归属」。从记录 id 直接走边（`<单条记录><-room_relate`）不需要 `pe`
 //! 记录，所以单条查得到。这不是 fork（`surreal 2.1.4+20250317`）的毛病：补上 `pe` 记录和
 //! `pe_owner` 边，同一条 SQL 在这个版本上查得出。
-//!
-//! 结论是客户端不该自己拼这类图查询：口径（归属强度排序、子层聚合、面板在册与否）本来就
-//! 由服务端定义，客户端再实现一遍只会两处漂移。这条接口把这套口径收到服务端一处，
 //! plant-ui 只负责把答案画出来。
-//!
-//! 答复除了归属本身还带三样，让客户端不必猜（spec 045 FR-004 – FR-006）：
-//! - `caliber`：口径（自身 ∪ 全部后代）。只在测试站点上跑过的草稿构建没有这一格，客户端据此认出它；
 //! - `status` / `reason`：房间体制此刻的状态，与 `/spatial/rooms` 同一处折出
 //!   （[`spatial_rooms::rooms_availability`]）；没就绪不是错误，照样 200；
-//! - `settled`：这份归属算完没有。只有 `true` 时空列表才是「不在任何房间」；`false` = 还没算完，
-//!   `null` = 判不了。后代分属几个生成根时（PIPE 下的几条 BRAN），每个根都算完才是 `true`。
-//!
 //! 口径为什么是全部后代：房间边挂在有几何的叶子件上，BRAN 自己没有 `inst_relate` 行。只算直接子层时
 //! 选 PIPE 一个成员都找不到：AMS 上 4 个 PIPE（含两个复制出来的）全答空、界面写「无房间归属」，而它们
 //! 的管件在 2–9 间房里（2026-11-20）。WORL / SITE / ZONE 这类层级容器不在这里答（[`ContainerScope`]）。
-//!
-//! 读路分两支，口径相同（自身 ∪ 全部后代，每间房保留最强一条）：
 //! - **读透形态**（`data_face().is_read_through()`，内存库）：走常驻房间模型的投影现算，子树里的生成根逐个算；
 //! - **落盘形态**（RocksDB）：直读 `room_relate` 边 + `room_panel_relate` 登记表。
-//!
 //! 房间名（算 `room_code` 的前缀）两支都从树服务的 `name_of` 取，与 `/spatial/rooms` 的 `name` 同源。
-//!
 //! 注意落盘形态的边遍历写法：**不许**写 `SELECT VALUE <-room_relate FROM <数组>`（见上）。
 //! `(<数组>)<-room_relate` 是每个目标一行、每列是该目标全部边的数组，只取首项会丢掉同一
-//! 构件的其余房间；要先 `array::flatten(...)` 摊成一边一行再投影显式列。
-//!
-//! 读出来的行一格不对就整次失败（FR-010，与 ADR-102「宁可整次不给也不少算」同一口径）：少一行
-//! 就是少一间房。
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -57,10 +39,6 @@ use aios_database::fast_model::spatial_rooms::{self, RoomsAvailability};
 pub const CALIBER_SELF_AND_DESCENDANTS: &str = "self_and_descendants";
 
 /// 层级容器（[`generation_root::is_coarse_hierarchy_noun`]：WORL / SITE / ZONE）不在这条接口里答：
-/// 全部后代动辄几十万件，答出来也不是「这个构件在哪几间房」。处理器把它映成 422 `container`，
-/// 与生成接口拒绝容器同一个码。
-///
-/// [`generation_root::is_coarse_hierarchy_noun`]: aios_database::data_interface::generation_root::is_coarse_hierarchy_noun
 #[derive(Debug)]
 pub struct ContainerScope {
     pub noun: String,
@@ -263,7 +241,6 @@ fn merge_edges(self_refno: RefU64, edges: Vec<Edge>) -> Vec<Edge> {
 }
 
 /// 一条边落在哪间房：面板只登记在一间房里就是它；登记在几间房里（共用墙）时按边上的房号挑，
-/// 房号也挑不出唯一一间就留空——宁可这一格为 `null`，也不拿「最后读到的那一间」顶上。
 fn resolve_room(
     candidates: &[RefU64],
     room_num: &str,
@@ -320,12 +297,9 @@ fn parse_center_dist(value: Option<&Value>) -> Result<Option<f32>> {
 }
 
 /// 边查询：自身边 ∪ 全部后代的边，一边一行。
-///
-/// 目标数组用 `array::append($kids, $self)` 拼出来、`array::distinct` 去重（构件自己有几何时它也在
 /// `anc CONTAINS` 的结果里）。`($targets)<-room_relate` 按目标分组（每个目标一个边数组），
 /// `array::flatten` 摊平后再投影**显式列**（`SELECT in, room_num, ...`，不是 `SELECT VALUE <-room_relate`），
 /// 每行就是一条边、每列是标量。缺 `inside_count` / `center_dist` 的老边这两格是 `NULL`。
-///
 /// 后代用 `inst_relate.anc`（「自身 → 顶层」的祖先链）走 `idx_inst_relate_anc`、取行上的 `in`（来源构件）；
 /// 不用 `pe_owner`——平表化库里那张表是空的。不许再加 `anc[1] = N`：那只留直接子层，而 BRAN 自己
 /// 没有 `inst_relate` 行，选 PIPE 就一件都找不到。
@@ -339,7 +313,6 @@ fn edges_sql(pe_key: &str, refno_u64: u64) -> String {
 }
 
 /// 面板 → 房间的登记表查询（`room_panel_relate`：`in` 房间、`out` 面板）。
-///
 /// 按面板走图（`([..])<-room_panel_relate`），不写 `WHERE out IN [..]`：谓词拿不到边索引、整表扫；边表上
 /// 只有 `(in, out)` 复合索引时，`IN [数组]` 还会静默回 0 行，每条归属的房间都成了空、也不报错。
 fn panel_rooms_sql(panel_keys: &[String]) -> String {
@@ -357,7 +330,6 @@ async fn read_edges_on(
     use serde::Deserialize;
 
     // 标量三格先按 JSON 收、逐格校验：一格不对要能点名是哪条边，按强类型整批反序列化只会得到
-    // 一句不带记录的错。
     #[derive(Deserialize)]
     struct Row {
         r#in: RefnoEnum,
@@ -451,11 +423,6 @@ async fn durable_edges(refno: RefnoEnum, room_nums: &HashMap<u64, String>) -> Re
 }
 
 /// 落盘形态「算完没有」的判定（纯函数，spec 045 FR-006）：生成根凭证没覆盖当前生成源版本、或所在库
-/// 欠整库房间重算 → `false`；任一样判不了 → `null`；都过 → `true`。有一样确定「没算完」就是 `false`，
-/// 不因另一样判不了而退成 `null`。
-///
-/// 房间边与该根的模型行同事务落库（ADR-073），所以「根按最新数据生成过」就是「这根的房间边已在」；
-/// 欠账答的是另一半——房间定义换代后该库的边还没重算。
 fn settled_for_root(
     dbnum: Option<u32>,
     credential: Result<bool, String>,
@@ -480,7 +447,6 @@ fn settled_for_root(
 }
 
 /// 几个生成根的 `settled` 合成一份：有一根确定没算完就是 `false`；否则有一根判不了就是 `null`；
-/// 都算完才是 `true`。不止一根时原因前面点名是哪一根；一根都没有就判不了。
 fn settled_over_roots(
     roots: Vec<(String, Option<u32>, Result<bool, String>)>,
     owed: Option<Vec<u32>>,
@@ -509,9 +475,6 @@ fn settled_over_roots(
 }
 
 /// 落盘形态的 `settled`：解子树里的全部生成根（读树源的 OWNER 链与成员，不读 `pe`；构件在某个生成根
-/// 里面时就是那一根）→ 逐根凭证 + 欠账 → [`settled_over_roots`]。
-///
-/// 构件在本 MDB 里不存在时原样上抛（404，与读透形态一致，FR-007），其余解不出的情况一律 `null`。
 async fn durable_settled(refno: RefnoEnum, tree: Arc<DirectTreeService>) -> Result<Settled> {
     let unit_types = aios_database::data_interface::generation_root::configured_delivery_unit_types();
     let found = tokio::task::spawn_blocking(move || -> Result<Vec<(String, Option<u32>)>> {
@@ -589,7 +552,6 @@ fn edges_from_read_through_reply(self_refno: RefU64, reply: &Value) -> Result<Ve
 }
 
 /// 读透应答 → 归并后的边 + `settled`：`computed` 算完（当场现算且经 `require_stable` 核过）；
-/// `not_computed`（没有生成根）判不了；别的状态认不出就报错。
 fn read_through_reply_answer(self_refno: RefU64, reply: &Value) -> Result<(Vec<Edge>, Settled)> {
     match reply.get("calculation_status").and_then(Value::as_str) {
         Some("computed") => Ok((
@@ -605,7 +567,6 @@ fn read_through_reply_answer(self_refno: RefU64, reply: &Value) -> Result<(Vec<E
 }
 
 /// 读透形态（内存库）：库里不落 `room_relate` 边，归属由常驻房间模型现算。
-///
 /// 走 `room_read_through::lookup_with_members`（`e3d.room.lookup` 的同一条流水线，口径放宽到全部后代，
 /// 子树里的生成根逐个算）。房间模型正在按新数据更新（`RoomNotReady`）不是错误，是 `settled: false`。
 async fn read_through_answer(
@@ -662,10 +623,8 @@ fn membership_of(self_refno: RefU64, edge: Edge, names: &HashMap<u64, String>) -
 }
 
 /// 一个构件的完整答复。
-///
 /// 房间体制不是 `ready` / `degraded` 时不读边：`memberships` 为空、`settled` 为 `null`。错误只有层级容器
 /// （[`ContainerScope`]，处理器映成 422 `container`）、构件不存在（由 [`super::ApiError::from_domain`] 分成 404）
-/// 与读出来的行解析不了 / 读库出错（500）。
 pub async fn element_rooms(
     refno: RefnoEnum,
     tree: Arc<DirectTreeService>,
@@ -702,7 +661,6 @@ pub async fn element_rooms(
         read_through_answer(refno, tree.clone()).await?
     } else {
         // 先判后读（FR-013）：凭证与整库房间对齐都在对应写入提交之后才记，先看到「算完」，之后读到的边就
-        // 不早于那次提交。并发或倒过来读，生成落在两次读之间时会把提交前的边配上 `settled: true`。
         let settled = durable_settled(refno, tree.clone()).await?;
         let edges = durable_edges(refno, &room_nums_of(&model.map.rooms)).await?;
         (edges, settled)
@@ -753,9 +711,7 @@ mod tests {
             room_code_of("/1RX-RM03-RM301", "RM301"),
             Some("1RX-R301".to_string())
         );
-        // 其余长度算不出。
         assert_eq!(room_code_of("/1RX-RM03-R30", "R30"), None);
-        // 前缀解析不出。
         assert_eq!(room_code_of("/", "R301"), None);
         assert_eq!(room_code_of("/-RM03", "R301"), None);
     }
@@ -764,13 +720,9 @@ mod tests {
     fn strength_ordering_matches_adr010() {
         assert!(strength_cmp((Some(8), Some(9.0)), (Some(7), Some(0.1))).is_lt());
         assert!(strength_cmp((Some(6), Some(1.0)), (Some(6), Some(2.0))).is_lt());
-        assert_eq!(
-            strength_cmp((Some(6), Some(1.0)), (Some(6), Some(1.0))),
-            Ordering::Equal
-        );
+        assert_eq!(strength_cmp((Some(6), Some(1.0)), (Some(6), Some(1.0))), Ordering::Equal);
     }
 
-    /// 缺的强度算最弱、照实答 `null`：补 0 / 0.0 的旧写法会让没有 `center_dist` 的老边在平局里排到最前。
     #[test]
     fn missing_strength_stays_null_and_sorts_weakest() {
         assert!(strength_cmp((None, None), (Some(0), Some(99.0))).is_gt());
@@ -812,7 +764,6 @@ mod tests {
     }
 
     /// 边 SQL 的形状钉：**不许**退回 `SELECT VALUE <-room_relate FROM <数组>`（缺 `pe` 记录就一行不出），也不许
-    /// 不摊平就投影（每列是数组，只取首项会丢掉同一构件的其余房间）。
     #[test]
     fn edge_sql_uses_explicit_columns_not_whole_edge_projection() {
         let sql = edges_sql("pe:1_2", 4294967298);
@@ -856,9 +807,7 @@ mod tests {
     fn same_room_keeps_the_strongest_edge() {
         let this = refno(1);
         let rows = vec![
-            // 子层边：inside 8 / dist 2.0
             edge(12, Some(5), "R301", (Some(8), Some(2.0)), 11),
-            // 自身边：inside 8 / dist 1.0，更强。
             edge(13, Some(5), "R301", (Some(8), Some(1.0)), 1),
         ];
         let merged = merge_edges(this, rows);
@@ -882,10 +831,7 @@ mod tests {
     #[test]
     fn only_child_edges_mark_via_member() {
         let this = refno(1);
-        let merged = merge_edges(
-            this,
-            vec![edge(13, Some(5), "R302", (Some(3), Some(4.0)), 2)],
-        );
+        let merged = merge_edges(this, vec![edge(13, Some(5), "R302", (Some(3), Some(4.0)), 2)]);
         assert!(membership_of(this, merged[0].clone(), &HashMap::new()).via_member);
     }
 
@@ -908,7 +854,6 @@ mod tests {
         let rows = vec![
             edge(12, Some(5), "R301", (Some(8), Some(1.0)), 1),
             edge(22, Some(6), "R301", (Some(2), Some(3.0)), 1),
-            // 房间不明的边不并进任何一间在册的房。
             edge(32, None, "R301", (Some(1), Some(5.0)), 1),
         ];
         let merged = merge_edges(this, rows);
@@ -928,7 +873,6 @@ mod tests {
             resolve_room(&[refno(5), refno(6)], "R302", &room_nums),
             Some(refno(6))
         );
-        // 房号挑不出唯一一间、或面板没登记：留空，不顶一间。
         assert_eq!(
             resolve_room(&[refno(5), refno(6)], "R303", &room_nums),
             None
@@ -942,23 +886,12 @@ mod tests {
 
     #[test]
     fn settled_follows_credential_and_room_debt() {
-        assert_eq!(
-            settled_for_root(Some(7), Ok(true), Some(vec![])),
-            Settled::yes()
-        );
-        assert_eq!(
-            settled_for_root(Some(7), Ok(true), Some(vec![8])),
-            Settled::yes()
-        );
-        // 凭证没覆盖 / 所在库欠重算：确定没算完。
-        assert_eq!(
-            settled_for_root(Some(7), Ok(false), Some(vec![])).value,
-            Some(false)
-        );
+        assert_eq!(settled_for_root(Some(7), Ok(true), Some(vec![])), Settled::yes());
+        assert_eq!(settled_for_root(Some(7), Ok(true), Some(vec![8])), Settled::yes());
+        assert_eq!(settled_for_root(Some(7), Ok(false), Some(vec![])).value, Some(false));
         let owed = settled_for_root(Some(7), Ok(true), Some(vec![7]));
         assert_eq!(owed.value, Some(false));
         assert!(owed.reason.unwrap().contains('7'));
-        // 一样确定没算完、另一样判不了：仍是 false。
         assert_eq!(
             settled_for_root(Some(7), Err("io".into()), Some(vec![7])).value,
             Some(false)
@@ -967,7 +900,6 @@ mod tests {
             settled_for_root(Some(7), Ok(false), None).value,
             Some(false)
         );
-        // 判不了：null，并说出原因。
         for unknown in [
             settled_for_root(Some(7), Err("io".into()), Some(vec![])),
             settled_for_root(Some(7), Ok(true), None),
@@ -978,12 +910,9 @@ mod tests {
         }
     }
 
-    /// PIPE 下几条 BRAN 各是一个生成根：每根都算完才是 `true`；有一根没算完就是 `false` 并点名是哪一根；
-    /// 没有确定没算完、但有一根判不了就是 `null`。
     #[test]
     fn settled_over_roots_needs_every_root() {
-        let root =
-            |key: &str, credential: Result<bool, String>| (key.to_string(), Some(7), credential);
+        let root = |key: &str, credential: Result<bool, String>| (key.to_string(), Some(7), credential);
         assert_eq!(
             settled_over_roots(
                 vec![root("24383/70000", Ok(true)), root("24383/70010", Ok(true))],
@@ -1003,7 +932,6 @@ mod tests {
             pending.reason.as_deref().unwrap().contains("24383/70010"),
             "{pending:?}"
         );
-        // 一根判不了、另一根确定没算完：仍是 false。
         assert_eq!(
             settled_over_roots(
                 vec![
@@ -1027,7 +955,6 @@ mod tests {
             unknown.reason.as_deref().unwrap().contains("24383/70010"),
             "{unknown:?}"
         );
-        // 只有一根时与单根判定一字不差。
         assert_eq!(
             settled_over_roots(vec![root("24383/70000", Ok(false))], Some(vec![])),
             settled_for_root(Some(7), Ok(false), Some(vec![]))
@@ -1038,7 +965,6 @@ mod tests {
         );
     }
 
-    /// 层级容器拒答、点名类型；PIPE / BRAN / EQUI / HVAC 照答。处理器把拒答映成 422 `container`，不是 500。
     #[test]
     fn hierarchy_containers_are_refused_with_the_container_code() {
         for noun in ["SITE", "zone", " WORL "] {
@@ -1091,7 +1017,6 @@ mod tests {
         for key in ["room", "room_code", "inside_count", "center_dist"] {
             assert!(row.get(key).is_some_and(Value::is_null), "{key}: {row}");
         }
-
         let settled = ElementRoomsReply {
             settled: Some(true),
             settled_reason: None,
@@ -1124,8 +1049,6 @@ mod tests {
         assert!(production.contains("spatial_rooms::rooms_availability()"));
     }
 
-    /// 落盘形态先判 `settled` 再读边（FR-013）。凭证与整库房间对齐都在对应写入提交之后才记；两者并发或倒过来读，
-    /// 生成恰好落在两次读之间时，答复就是提交前的边配上 `settled: true`——新粘贴的构件答成「无房间归属」。
     #[test]
     fn durable_settled_is_judged_before_edges_are_read() {
         let this = include_str!("room_membership_api.rs");
@@ -1167,9 +1090,7 @@ mod tests {
 
     /// 落盘形态的边查询在 fork 上真跑一遍，行按生成器写库的形状造（`inst_relate` 的 `in` / `anc`、
     /// `room_relate:{panel}_{element}`）。复制粘贴出来的短支管：BRAN 自己没有直段边，只有一个阀门
-    /// （横跨 R1 / R2，它下面的一个零件在 R4）和一个管帽（R1，另有一条缺强度字段的老边到 R3）。
     /// 问 BRAN：四间房都要从后代拿到，隔壁分支的边不混进来。问 PIPE：BRAN 自己没有 `inst_relate` 行，
-    /// 两条分支的五间房也都要拿到——只看直接子层时这里一间都没有。
     #[tokio::test]
     async fn durable_edges_reach_every_room_of_descendants() {
         let db = mem_db().await;
@@ -1235,7 +1156,6 @@ mod tests {
         assert_eq!(rooms, vec!["R9", "R1", "R4", "R2", "R3"]);
     }
 
-    /// 一条边的强度字段类型不对：整次失败并点名那条边，不跳过它照答其余房间（FR-010）。
     #[tokio::test]
     async fn unparsable_edge_row_fails_whole_request() {
         let db = mem_db().await;
@@ -1260,7 +1180,6 @@ mod tests {
         assert!(message.contains("24383_11"), "{message}");
     }
 
-    /// 登记表里一块面板属两间房（共用墙）时两间都留，交给 [`resolve_room`] 按房号挑；不是后读到的覆盖先读到的。
     #[tokio::test]
     async fn panel_registry_keeps_every_room_of_a_shared_panel() {
         let db = mem_db().await;
@@ -1286,7 +1205,6 @@ mod tests {
     }
 
     /// 读透形态的应答带 `holder`：后代的边记 `via_member`，同一间房只留最强一条，房间跟着面板走——
-    /// 与落盘形态同一口径。没带 `holder` 的老应答全算自身边。
     #[test]
     fn read_through_reply_merges_descendants_like_durable() {
         let bran = RefU64::from_str("24383/70000").unwrap();
@@ -1315,7 +1233,6 @@ mod tests {
                 ("R2".to_string(), Some(3.0), false, room("24383_6")),
             ]
         );
-
         let mut legacy = reply.clone();
         for item in legacy["memberships"].as_array_mut().unwrap() {
             item.as_object_mut().unwrap().remove("holder");
@@ -1345,7 +1262,6 @@ mod tests {
             )
             .is_err()
         );
-        // 一条缺房号：整次失败并点名，不丢掉它照答其余。
         let error = read_through_reply_answer(
             bran,
             &serde_json::json!({ "calculation_status": "computed", "memberships": [

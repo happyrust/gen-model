@@ -1,16 +1,10 @@
 //! memory-routed 库的整库即时模型生成。
-//!
 //! 本入口与 durable 的 `model_rebuild` 分工固定：
-//!
 //! - 只在 [`super::model_read_route::ModelReadSource::Memory`] 路由下使用；
 //! - 冻结一次设计文件身份/会话，并从这份冻结源枚举固定生成根集合；
 //! - 只有 single-flight 准入的创建者会启动 worker；
 //! - worker 整段运行在 `scope_memory_only`，不进数据批次队列、不推进水位；read-through
 //!   仍向本进程 kv-mem 发布模型行、房间边与数据库回执；
-//! - 任务进度与 roots API 以候选几何回执、记录数和（需要时）完整发布 ACK 共同判 ready。
-//!
-//! 任务行只保存数量和失败摘要。完整根集合在本模块的有界进程内快照中短期保留，
-//! 供 `GET .../model/roots?task_id=...` 在运行中和终态后对账；服务重启后两者一起消失。
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -403,7 +397,6 @@ fn receipt_from_entry(entry: &TaskEntry) -> DbnumModelEnsureReceipt {
 }
 
 /// 起一个整库即时任务。根枚举先完成，因而 202 回执、任务分母与 roots 查询消费的是
-/// 同一固定集合；并发同库请求只会让 `Created` 一方启动 worker。
 pub async fn start(
     mgr: Arc<AiosDBManager>,
     project: &str,
@@ -448,7 +441,6 @@ async fn start_with_purpose(
     let proposed_id = TaskRegistry::new_task_id(&format!("dbnum-model-ensure-{dbnum}"));
     let publication_policy = crate::data_interface::model_read_route::publication_policy(true);
     // 准入前把常驻房间模型对齐到此刻的文件版本（ADR-073 D12），代号在对齐**之后**冻——启动房间屏障
-    // 那一档（`StartupRoomBootstrap`）显式带着启动时冻的代号，不在这里换代。
     if purpose.explicit_room_generation().is_none() {
         crate::fast_model::model_db_adapter::refresh_room_reference_before_task(dbnum).await;
     }
@@ -829,7 +821,6 @@ fn roots_view(snapshot: &TaskSnapshot) -> DbnumModelRootsView {
 }
 
 /// 读取某个任务冻结的根集合。活动任务永不被容量剔除；终态快照保留 30 分钟或直到
-/// 容量需要给更新的任务让位。
 pub fn task_roots(task_id: &str, dbnum: u32) -> Option<DbnumModelRootsView> {
     let snapshot = {
         let mut store = snapshots();
@@ -840,7 +831,6 @@ pub fn task_roots(task_id: &str, dbnum: u32) -> Option<DbnumModelRootsView> {
 }
 
 /// 不带 `task_id` 的诊断形态：冻结当前文件一次并从同一会话枚举、判 ready。
-/// 这份集合不能用于任何既有任务的进度对账。
 pub async fn current_roots(dbnum: u32) -> anyhow::Result<DbnumModelRootsView> {
     let snapshot = capture_snapshot(
         dbnum,
@@ -868,14 +858,8 @@ mod tests {
             published_via: "regen".into(),
             room: None,
         };
-        let exact = RootReceipt {
-            source_sesno: 42,
-            ..old.clone()
-        };
-        let newer = RootReceipt {
-            source_sesno: 43,
-            ..old.clone()
-        };
+        let exact = RootReceipt { source_sesno: 42,..old.clone() };
+        let newer = RootReceipt { source_sesno: 43,..old.clone() };
         assert!(!receipt_satisfies_source(None, 42));
         assert!(!receipt_satisfies_source(Some(&old), 42));
         assert!(receipt_satisfies_source(Some(&exact), 42));
@@ -890,8 +874,7 @@ mod tests {
             .expect("root_ready")
             .1
             .split_once("fn ready_count(")
-            .expect("ready_count follows root_ready")
-            .0;
+            .expect("ready_count follows root_ready").0;
         assert!(
             ready.contains("publication_ack("),
             "a geometry receipt alone must not complete a room-enabled root"
@@ -920,8 +903,7 @@ mod tests {
             .expect("snapshot capture")
             .1
             .split_once("fn projection_key(")
-            .expect("capture end")
-            .0;
+            .expect("capture end").0;
         assert!(capture.contains("FrozenSource::capture(&file)"));
         assert!(capture.contains("source.target_sesno()"));
         assert!(capture.contains("open_pinned_set("));
@@ -930,14 +912,12 @@ mod tests {
             capture.matches("source.verify_path_identity()?").count() >= 2,
             "the source identity must be checked before and after root enumeration"
         );
-
         let worker = source
             .split_once("fn spawn_worker(")
             .expect("worker")
             .1
             .split_once("fn terminal_state(")
-            .expect("worker end")
-            .0;
+            .expect("worker end").0;
         assert!(worker.contains("worker_source = snapshot.source.clone()"));
 
         let start = source
@@ -945,8 +925,7 @@ mod tests {
             .expect("start")
             .1
             .split_once("async fn progress_loop(")
-            .expect("start end")
-            .0;
+            .expect("start end").0;
         let capture = start.find("capture_snapshot(").expect("capture");
         let route_recheck = start
             .find("model_read_route::route_for(dbnum)")
@@ -1006,8 +985,7 @@ mod tests {
             .expect("worker")
             .1
             .split_once("fn terminal_state(")
-            .expect("terminal helper follows worker")
-            .0;
+            .expect("terminal helper follows worker").0;
         let scope = worker
             .find("scope_memory_only(")
             .expect("memory-only scope");

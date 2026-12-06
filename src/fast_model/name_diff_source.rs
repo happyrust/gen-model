@@ -1,12 +1,5 @@
 //! 名称口径接库文件的那一层：按会话钉住读库文件，喂给 [`crate::fast_model::name_diff`] 的纯逻辑。
-//!
 //! - 名称表：每一侧一次 Named 档全库扫描（`ReadOnlyEngine::scan_elements`），得到每个元素的类型、属主、
-//!   名称原文；进进程内缓存，键是（库号、会话号、文件指纹）。不逐个名称去全库查找。
-//! - 内容：两侧各一个会话钉死的 `DbSet`（[`SessionSets`]），按需读成员表与存着的属性
-//!   （只取文件里真存了的，模板默认值与推导值不算；显式流里名字表之外的条目按 `#%08X` 伪名带上）。
-//! - 动过的元素：`e3d_model::increment::collect_window` 的索引差分候选。
-//!
-//! 只读：不写任何表，结果不落库。
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -25,9 +18,7 @@ use crate::data_interface::db_file_header::session_chain;
 use crate::data_interface::generation_root::configured_delivery_unit_types;
 use crate::data_interface::reverse_reference::reference_tables_of;
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::element_versions::{
-    SessionSets, open_pinned_session_with_retry, shared_session_schema,
-};
+use crate::fast_model::element_versions::{ SessionSets, open_pinned_session_with_retry, shared_session_schema, };
 use crate::fast_model::historical_model::{source_fingerprint, source_service};
 use crate::fast_model::name_diff::{
     AttrValue, Category, ContentSource, DiffInput, DiffOutcome, Duplicate, ForeignNames, Header,
@@ -42,13 +33,9 @@ const SIDE_CACHE_CAPACITY: usize = 16;
 /// 回执里最多带几条告警。
 const MAX_WARNINGS: usize = 20;
 
-fn key_of(refno: RefNo) -> Key {
-    (refno.word0, refno.word1)
-}
+fn key_of(refno: RefNo) -> Key { (refno.word0, refno.word1) }
 
-fn refno_of(key: Key) -> RefNo {
-    RefNo::new(key.0, key.1)
-}
+fn refno_of(key: Key) -> RefNo { RefNo::new(key.0, key.1) }
 
 /// 项目配置的命名规则（`name_keyed_auto_name_prefixes`，缺省两条）。
 pub fn configured_name_rules() -> NameRules {
@@ -108,16 +95,10 @@ pub fn side_index(
 /// 一次 Named 档扫描：每个元素的类型、属主、名称原文。返回（表, 读坏的元素数）。
 pub fn scan_side(file: &Path, sesno: u32) -> Result<(SideIndex, usize), UnitVersionsError> {
     let mut engine = ReadOnlyEngine::open_at(file, sesno).map_err(|e| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("以会话 {sesno} 打开 {} 失败: {e}", file.display()),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("以会话 {sesno} 打开 {} 失败: {e}", file.display()))
     })?;
     let scan = engine.scan_elements(ScanTier::Named).map_err(|e| {
-        UnitVersionsError::new(
-            "SOURCE_NOT_FOUND",
-            format!("扫描 {} 会话 {sesno} 失败: {e}", file.display()),
-        )
+        UnitVersionsError::new("SOURCE_NOT_FOUND", format!("扫描 {} 会话 {sesno} 失败: {e}", file.display()))
     })?;
     let mut headers = Vec::new();
     let mut bad = 0usize;
@@ -156,14 +137,10 @@ struct ReferenceTables {
 
 impl SetContent {
     pub fn new(set: Arc<DbSet>) -> Self {
-        Self {
-            set,
-            references: None,
-        }
+        Self { set, references: None, }
     }
 
     /// 挂上 `file` 在会话 `sesno` 上的反向引用表（V4：`ReadOnlyEngine::open_at` 钉住的是那个会话的表根，
-    /// 基准会话上同样能点查）。
     pub fn attach_references(&mut self, file: &Path, sesno: u32) -> Result<(), String> {
         let mut engine = ReadOnlyEngine::open_at(file, sesno)
             .map_err(|e| format!("以会话 {sesno} 打开 {} 失败: {e}", file.display()))?;
@@ -255,9 +232,7 @@ impl ContentSource for SetContent {
         Ok(out)
     }
 
-    fn referrers_available(&self) -> bool {
-        self.references.is_some()
-    }
+    fn referrers_available(&self) -> bool { self.references.is_some() }
 
     fn has_reverse_table_for(&self, ref_attr: &str) -> bool {
         let Some(references) = &self.references else {
@@ -282,11 +257,7 @@ pub struct CurrentNames<'s> {
 
 impl<'s> CurrentNames<'s> {
     pub fn new(service: &'s E3dModelService) -> Self {
-        Self {
-            service,
-            sets: RefCell::new(HashMap::new()),
-            names: RefCell::new(HashMap::new()),
-        }
+        Self { service, sets: RefCell::new(HashMap::new()), names: RefCell::new(HashMap::new()), }
     }
 }
 
@@ -296,8 +267,7 @@ fn open_latest(service: &E3dModelService, dbnum: u32) -> Result<Arc<DbSet>, Stri
     let template = template_file_for(&template_dir, &db_type).map_err(|e| e.to_string())?;
     let latest = ReadOnlyEngine::open(&file)
         .map_err(|e| e.to_string())?
-        .session()
-        .sesno;
+        .session().sesno;
     open_pinned_session_with_retry(attlib, &file, &template, &db_type, dbnum, latest)
         .map(Arc::new)
         .map_err(|e| e.message)
@@ -501,39 +471,26 @@ pub fn check_session_pair(file: &Path, dbnum: u32, a: u32, b: u32) -> Result<(),
     let position = |sesno: u32| chain.iter().position(|stamp| stamp.sesno == sesno);
     let (Some(pos_a), Some(pos_b)) = (position(a), position(b)) else {
         let missing = if position(a).is_none() { a } else { b };
-        return Err(UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("会话 {missing} 不在 dbnum {dbnum} 的会话链上"),
-        ));
+        return Err(UnitVersionsError::new("SESSION_NOT_FOUND", format!("会话 {missing} 不在 dbnum {dbnum} 的会话链上")));
     };
     if pos_a >= pos_b {
-        return Err(UnitVersionsError::new(
-            "INVALID_VERSION_PAIR",
-            format!("a 必须早于 b（链序）：a={a} b={b}"),
-        ));
+        return Err(UnitVersionsError::new("INVALID_VERSION_PAIR", format!("a 必须早于 b（链序）：a={a} b={b}")));
     }
     Ok(())
 }
 
 /// 批次窗口 `from..=b`（一批增量入库的会话区间）的基准：会话链（旧 → 新）上 `from` 之前最近的那个会话。
-/// `from` 自己不必在链上（区间左端是「水位 + 1」，会话号有空洞时它不是链上的会话）；`b` 要在链上。
 /// 窗口从链首开始（首次导入）时没有基准。
 pub fn window_baseline(chain: &[u32], dbnum: u32, from: u32, b: u32) -> Result<u32, UnitVersionsError> {
     let Some(end) = chain.iter().position(|sesno| *sesno == b) else {
-        return Err(UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("会话 {b} 不在 dbnum {dbnum} 的会话链上"),
-        ));
+        return Err(UnitVersionsError::new("SESSION_NOT_FOUND", format!("会话 {b} 不在 dbnum {dbnum} 的会话链上")));
     };
     let start = chain
         .iter()
         .position(|sesno| *sesno >= from)
         .unwrap_or(chain.len());
     if start > end {
-        return Err(UnitVersionsError::new(
-            "INVALID_VERSION_PAIR",
-            format!("from 必须不晚于 b（链序）：from={from} b={b}"),
-        ));
+        return Err(UnitVersionsError::new("INVALID_VERSION_PAIR", format!("from 必须不晚于 b（链序）：from={from} b={b}")));
     }
     if start == 0 {
         return Err(UnitVersionsError::new(
@@ -587,10 +544,7 @@ pub fn compare_sessions(
         if started.elapsed() > COMPUTE_BUDGET {
             return Err(UnitVersionsError::new(
                 "COMPUTATION_TIMEOUT",
-                format!(
-                    "dbnum {dbnum} 名称口径对比 {a}→{b} 在{stage}时已超过 {} s，放弃",
-                    COMPUTE_BUDGET.as_secs()
-                ),
+                format!("dbnum {dbnum} 名称口径对比 {a}→{b} 在{stage}时已超过 {} s，放弃", COMPUTE_BUDGET.as_secs()),
             ));
         }
         Ok(())
@@ -601,10 +555,7 @@ pub fn compare_sessions(
     } else {
         e3d_model::increment::collect_window(file, a, b)
             .map_err(|e| {
-                UnitVersionsError::new(
-                    "INDEX_DIFF_FAILED",
-                    format!("e3d-io 索引差分 {a}→{b} 失败（{}）：{e}", file.display()),
-                )
+                UnitVersionsError::new("INDEX_DIFF_FAILED", format!("e3d-io 索引差分 {a}→{b} 失败（{}）：{e}", file.display()))
             })?
             .diff
             .changes
@@ -637,14 +588,8 @@ pub fn compare_sessions(
     let unit_types = configured_delivery_unit_types();
     let outcome = diff_by_name(&DiffInput {
         dbnum,
-        a: Side {
-            index: &index_a,
-            source: &content_a,
-        },
-        b: Side {
-            index: &index_b,
-            source: &content_b,
-        },
+        a: Side { index: &index_a, source: &content_a, },
+        b: Side { index: &index_b, source: &content_b, },
         scope,
         candidates: Some(&candidates),
         unit_types: &unit_types,
@@ -670,12 +615,7 @@ pub fn name_diff_sessions(
     if let Some(foreign) = scope.iter().find(|refno| refno.dbno() != dbnum) {
         return Err(UnitVersionsError::new(
             "INVALID_REFNO",
-            format!(
-                "refno {}/{} 属于 dbnum {}，不是请求的 dbnum {dbnum}",
-                foreign.word0,
-                foreign.word1,
-                foreign.dbno()
-            ),
+            format!("refno {}/{} 属于 dbnum {}，不是请求的 dbnum {dbnum}", foreign.word0, foreign.word1, foreign.dbno()),
         ));
     }
     let service = source_service()
@@ -695,10 +635,7 @@ pub fn name_diff_sessions(
                 .is_ok_and(|index| index.header(*node).is_some())
         });
         if !found {
-            return Err(UnitVersionsError::new(
-                "REFNO_NOT_FOUND",
-                format!("{} 在会话 {a} 与 {b} 都不存在", key_text(*node)),
-            ));
+            return Err(UnitVersionsError::new("REFNO_NOT_FOUND", format!("{} 在会话 {a} 与 {b} 都不存在", key_text(*node))));
         }
     }
     let rules = configured_name_rules();
@@ -804,21 +741,11 @@ mod tests {
 
     #[test]
     fn counts_cover_every_row_and_unchanged_rows_default_to_renumbered_only() {
-        let query = NameDiffQuery {
-            rows: true,
-            ..Default::default()
-        };
+        let query = NameDiffQuery { rows: true,..Default::default() };
         let (counts, _, rows, truncated, next) = shape_report(outcome(), &query);
         assert_eq!(
             counts,
-            NameDiffCounts {
-                added: 1,
-                deleted: 1,
-                modified: 1,
-                unchanged: 2,
-                renumbered: 2,
-                never_published: 0
-            }
+            NameDiffCounts { added: 1, deleted: 1, modified: 1, unchanged: 2, renumbered: 2, never_published: 0 }
         );
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, vec!["/A", "/B", "/D", "/E"]);
@@ -840,13 +767,11 @@ mod tests {
         assert_eq!(names(&only(&[Category::Unchanged], UnchangedRows::All)), vec!["/B", "/C"]);
         assert_eq!(names(&only(&[], UnchangedRows::None)), vec!["/A", "/D", "/E"]);
         assert_eq!(names(&only(&[Category::Added, Category::Deleted], UnchangedRows::All)), vec!["/A", "/E"]);
-
         let units_only = NameDiffQuery::default();
         let (counts, _, rows, truncated, _) = shape_report(outcome(), &units_only);
         assert!(rows.is_empty(), "rows=0 只出单元汇总");
         assert!(!truncated);
         assert_eq!(counts.added, 1, "计数照算");
-
         let page = NameDiffQuery {
             unchanged: UnchangedRows::All,
             rows: true,
@@ -860,7 +785,6 @@ mod tests {
         assert_eq!(next.as_deref(), Some("4"));
     }
 
-    /// 批次窗口的基准是窗口起点之前最近的会话；起点不在链上也解得出；从链首开始的窗口没有基准。
     #[test]
     fn window_baseline_is_the_session_just_before_the_window() {
         let chain = [100, 101, 103, 105];
@@ -887,18 +811,12 @@ mod tests {
                 "read_manifest": null
             })
         );
-
         let manifest_meta = configured_pure_metadata();
         let manifest_echo = rules_echo(&NameRules::default(), &manifest_meta);
         let manifest_json = serde_json::to_value(&manifest_echo).unwrap();
         assert_eq!(manifest_json["pure_metadata"], "manifest");
         assert_eq!(manifest_json["read_manifest"]["repo"], "happyrust/rs-server");
         assert_eq!(manifest_json["read_manifest"]["path"], "data/datacenter_read_set.json");
-        assert_eq!(
-            manifest_json["read_manifest"]["commit"]
-                .as_str()
-                .map(str::len),
-            Some(40)
-        );
+        assert_eq!(manifest_json["read_manifest"]["commit"].as_str().map(str::len), Some(40));
     }
 }

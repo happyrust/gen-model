@@ -1,10 +1,6 @@
 //! 页面上的一次 RVM 对拍：本程序生成 RVM（[`e3d_model::rvm_export::export_rvm`]）、E3D
 //! `des.exe -tty` 导出、逐件比对（[`e3d_model::rvm_compare::compare_rvm_files`]）。只有 E3D 导出
 //! 是子进程；生成与比对在本进程里跑，panic 由 [`catch_unwind`] 收成失败的一步，超时靠生成钩子
-//! 协作叫停。内存爆掉没有隔离，会直接打到后端进程。判定只看比对 JSON。
-//!
-//! 密码只活在 [`RunSpec`] 里，拼进 `L3_E3D_LOGIN` 时由 [`crate::e3d_query::E3dDriver`]
-//! 负责。任务详情、报告和落盘日志都先过 [`redact`]。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -40,9 +36,6 @@ pub use report::{
 };
 
 // 一次比对停在哪一步。库里 `rvm_check_run.stage` 只有这四个取值，页面单根、批量命令
-// （[`batch::status::stage`]）与失败归类（[`store::classify_failure`]）共用这一份，前端的阶段标签
-// 认的也是这四个字面量。「这一步有没有跑完」不靠另起阶段名来说：批量看终态（`compare-failed` 一类），
-// 页面看三色。
 const STAGE_RESOLVE: &str = "resolve";
 const STAGE_OURS: &str = "generate_ours";
 const STAGE_E3D: &str = "e3d_export";
@@ -88,7 +81,6 @@ pub struct RunSpec {
     /// [`prepare`] 里算好，批量与页面各自拿它告警、留痕。
     pub project_dir_mismatch: Option<ProjectDirMismatch>,
     /// 基准目录（`--baseline-dir`）：给了就看它有没有 E3D 版本标记，没给就看产物目录根
-    /// （`--stage compare` 复用旧产物时，上一轮导出留下的标记在那里）。GitHub #126。
     pub baseline_dir: Option<PathBuf>,
 }
 
@@ -117,7 +109,6 @@ pub fn prepare_preflight(input: &RunInput) -> Result<RunSpec, String> {
 }
 
 /// 批量对拍（[`batch`]）的连接参数：没有 refno（逐根再填），`need_e3d` 为假时（只生成 /
-/// 只比对、子进程）不要求安装目录与账号密码。
 pub(crate) fn prepare_connection(input: &RunInput, need_e3d: bool) -> Result<RunSpec, String> {
     if need_e3d {
         let spec = prepare(input, false)?;
@@ -186,7 +177,6 @@ fn prepare(input: &RunInput, require_refno: bool) -> Result<RunSpec, String> {
     };
     let project_dir = projects_dir.join(&project_name);
     // 显式给的项目父目录只换掉预检、E3D 会话、找被引用库这一段；枚举根与模型树照旧按配置找（GitHub #145）。
-    // 两边不是同一个目录就记下来——这里不出声：批量的子进程也走这一段，告警由批量入口打一次，页面走报告。
     let project_dir_mismatch =
         config::project_dir_mismatch_of(&input.projects_dir, &config::configured_search_roots());
     Ok(RunSpec {
@@ -290,7 +280,6 @@ fn try_login_now(spec: &RunSpec, notes: &mut Vec<String>) -> bool {
 }
 
 /// [`execute`] 的结果：页面报告（差异清单截到页面上限），加上**不截断**的差异清单与构件级结果给入库用
-/// （[`store`]）。
 pub struct ExecuteOutcome {
     pub report: RvmCheckReport,
     pub mismatches: Vec<RvmMismatch>,
@@ -341,7 +330,6 @@ impl ExecuteOutcome {
             root_noun: None,
             root_name: None,
             // 与构件行同一份范围（GitHub #158）：比的是单元之下的节点时，运行行也标成局部，
-            // 不把一次局部比对写成整单元结论。整单元、以及比对没跑完（没有构件结果）时没有这一格。
             scope: self
                 .elements
                 .as_ref()
@@ -374,11 +362,6 @@ impl ExecuteOutcome {
 }
 
 /// 页面上比的那个节点在「上级根 → 核对单元」里落在哪：构件行按它记，与批量命令按 ZONE / 整根写下的行
-/// 同一套归属，谁重新核对都清得到对方留下的陈旧行。
-///
-/// 从 WORLD 下的根（SITE / APPLDW）沿属主链往下，第一个不是纯容器的节点就是单元（ZONE 或兜底单元，
-/// 与 [`batch`] 划分单元同一条规则）。节点就是单元或就是根：整个单元核对过；节点在单元之下、或夹在根与
-/// 单元之间的容器层上：只核对了一块（`subtree`）。属主链到不了 WORLD 时单元记节点自己（`node`）。
 fn page_element_facts(
     tree: &dyn RvmTreeView,
     refno: &str,
@@ -452,7 +435,6 @@ fn locate_unit(
 }
 
 /// 整段比对。调用方放在 `spawn_blocking` 里。返回的报告已经是终态。
-///
 /// 项目父目录与配置的 `project_path` 不一致时（GitHub #145），不管停在哪一步，报告的 `warnings` 里都带上那一句：
 /// 这种运行比出来的差异可能不是模型造成的，看报告的人要先知道。
 pub fn execute(
@@ -556,7 +538,6 @@ fn execute_steps(
     let mut mismatches_all = Vec::new();
     let mut elements = None;
     // 基准版本那一笔（GitHub #169）：比对时算出来，随 `ExecuteOutcome` 交出去，
-    // 由调用方盖进 `report.warnings` 与运行行。
     let mut version_mismatch_of_report = None;
     match compare_rvms_with_elements(
         &task_dir,
@@ -647,7 +628,6 @@ pub(crate) struct ResolvedNode {
 }
 
 /// 生成时解库号的目录：E3D 会话主项目的 `<代号>000`。
-///
 /// AMS 会话打开 ACP 的设计库（23705/289 在 acp7321）时，引用到的库号 7000 在 E3D 里是主项目的
 /// ams7000，不是 acp000 里同号的 acp7000；拿库文件所在目录去解，目录件就跟 E3D 不是同一份。
 /// 外项目库（SCB 一类）再按主项目 `<代号>sys` 的登记补。主项目目录不在就退回库文件所在目录。
@@ -731,7 +711,6 @@ pub(crate) fn resolve_node(
 }
 
 /// 到点叫停生成。生成在 DFS 每弹一个元素、每个根写 RVM 之前问一次，叫停是协作式的：
-/// 卡在单个元素里不出来的那种挂起管不到。
 struct Deadline(Instant);
 
 impl GenerationHooks for Deadline {
@@ -742,14 +721,12 @@ impl GenerationHooks for Deadline {
 
 /// 生成即比对（[`crate::check::batch`] 的 `--fused-compare`）：生成流直喂
 /// `e3d_model::rvm_compare::StreamingCompare`，`generated.rvm` 不必为对拍而写
-/// （`emit_rvm` 为假时整份不落盘）。报告与判定都按 [`compare_rvms`] 同一套落盘。
 pub(crate) struct FusedCompare {
     /// E3D 基准 `.rvm`（父进程已放进 `job.dir` 的那一份）。
     pub baseline: PathBuf,
     /// 是否还写 `generated.rvm`。false = 纯流式对拍，产物只有 compare/judgement。
     pub emit_rvm: bool,
     /// 并发核对窗口（字节）：待判成员攒满即并发判一批；0 = vendor 默认 256MB。
-    /// 内存/性能旋钮——大窗口并发摊得开、驻留多；小窗口省内存、核对近串行。
     pub window_bytes: usize,
     /// 是否还落 `compare.json` 全量报告（大件上百 MB）。false = 结果只入库
     /// （判定 + 不截断的差异行），盘上只留 judgement.json 做进程间运输。
@@ -758,7 +735,6 @@ pub(crate) struct FusedCompare {
 
 /// 开库那一套参数（库文件、会话、模板、项目目录、DFS 起点、无名 SITE 的序号）。生成与「基准成员的
 /// 显示名逆解回 refno」（[`baseline_member_sources`]）共用一份：两处读的是同一只库的同一个会话。
-/// 其余开关（写不写 RVM、流式对拍、缓存上限）由调用方在此之上填。
 fn open_options(
     spec: &RunSpec,
     node: &ResolvedNode,
@@ -813,7 +789,6 @@ pub(crate) fn baseline_member_sources(
 }
 
 /// 把比对报告摊成构件级结果：生成侧按成员出处接 refno，基准侧按显示名解。解名字那一步失败只告警
-/// （标准错误），那几条照样留着、`refno` 空着。
 fn element_checks_of(
     report: &e3d_model::rvm_compare::CompareReport,
     sources: &[e3d_model::rvm_export::MemberSource],
@@ -845,11 +820,6 @@ pub(crate) fn generate_ours(
 }
 
 /// 带 `--scope` 的 [`generate_ours`]：`scope` 非空时 DFS 起点换成选中节点，
-/// 并把比对范围一起塞进 [`RvmExportOptions::compare_scope`]。
-///
-/// **产物目录与基准文件仍按根算**：`task_dir` 由调用方给（`batch.rs` 的 `job.dir`），
-/// 与这里选的 DFS 起点无关；`RvmExportOptions.out` 是 `task_dir/ours`，也不看 `root`。
-/// 也就是说 `root` 只承担「从哪起 DFS」这一个职责，目录命名归 `RootJob`。
 pub(crate) fn generate_ours_scoped(
     spec: &RunSpec,
     node: &ResolvedNode,
@@ -872,7 +842,6 @@ pub(crate) fn generate_ours_scoped(
     };
     // 命名根写进导出头（e3d-model#54）：对拍拿它跟基准最外一层比。
     // `--scope` 为了比对范围已经算过一次 `scope_anchor`，导出根就是这次的 DFS 起点，
-    // 复用那一次的名字路径，不再为同一只 refno 开第二遍库。没给 `--scope` 时，
     // `opts.root` 有值才现算；算失败只打日志，`root_path` 留 `None`，生成照旧往下走。
     // 不改 `model_name`。
     let anchor_name = if let Some(scope) = scope {
@@ -891,7 +860,6 @@ pub(crate) fn generate_ours_scoped(
         );
         opts.compare_scope = compare_scope;
         // 落盘给父进程：比对在父进程里跑，而它手里只有 `DirectTreeService`，
-        // 没有 `DbSet` / `UdetCatalog`，算不出 E3D 显示名路径。
         write_scope_file(task_dir, scope, &anchor)?;
         Some(anchor.name_path)
     } else if let Some(root) = opts.root {
@@ -914,7 +882,6 @@ pub(crate) fn generate_ours_scoped(
     }
     let deadline = Deadline(Instant::now() + spec.tools.timeout);
     // 库句柄、元素缓存都是 export_rvm 自己的局部量，返回时随之释放；跨 SITE 只留进程级的
-    // 基本体网格缓存（按形状键，不按实例）。
     let result = catch_unwind(AssertUnwindSafe(|| export_rvm(&opts, &deadline)));
     let outcome = match result {
         Ok(Ok(outcome)) => outcome,
@@ -1002,11 +969,6 @@ fn assign_root_path(opts: &mut RvmExportOptions, name_path: &str) {
 }
 
 /// `--scope` → vendor 的 [`e3d_model::rvm_compare::CompareScope`]。
-///
-/// 名字路径由 [`e3d_model::rvm_export::scope_anchor`] 在 vendor 侧算（它握着 `DbSet` 与
-/// `UdetCatalog`，能复现 `owner_display_desc` 那套 E3D 显示名）。算出的路径**如实**交给
-/// 基准侧定位，不做大小写折叠、不做模糊匹配——对不上就让基准装载报「定位不到」，
-/// 由实测暴露口径问题（`owner_display_desc` 上溯无名 SITE 时只数本库成员）。
 fn scope_compare_scope(
     opts: &RvmExportOptions,
     scope: &batch::ScopeArg,
@@ -1023,7 +985,6 @@ fn scope_compare_scope(
         .map_err(|error| format!("算选中节点的名字路径失败：{error:#}"))?;
     let mut target = e3d_model::rvm_compare::ScopeTarget::path(anchor.name_path.clone());
     // 退化三元组与 `rvm_compare` 建表同口径：无名节点在主定位落空时按
-    // (noun, 属主显示名, 序号) 再认一次。
     if let Some(owner) = &anchor.owner {
         target = target.with_fallback(anchor.noun.clone(), owner.clone(), anchor.ordinal);
     }
@@ -1035,9 +996,6 @@ fn scope_compare_scope(
 }
 
 /// 落盘的比对范围：父进程读它重建 [`e3d_model::rvm_compare::CompareScope`]。
-///
-/// 名字路径只能在生成侧算（要 `DbSet` + `UdetCatalog` 复现 E3D 显示名）。父进程里
-/// `--in-process` 与子进程两种模式都能读到这一份，比对口径因此只有一处来源。
 const SCOPE_FILE: &str = "scope.json";
 
 fn write_scope_file(
@@ -1177,7 +1135,6 @@ fn export_failure(prefix: &str, evidence: &E3dProcessEvidence, log: &str) -> Str
 }
 
 /// 一次 E3D 会话怎么结束的（GitHub #87）：成功也记，`forced_after_done` 为真 = 宏走完后会话不退、被宽限收掉；
-/// `tail_markers` 是包装宏 `QUIT` 之后的收尾走到了第几条（0 = `QUIT` 就退了）。
 fn session_note(evidence: &E3dProcessEvidence) -> String {
     format!(
         "[E3D 会话] exit={:?} forced_after_done={} tail_markers={} timeout={}",
@@ -1190,9 +1147,7 @@ pub(crate) fn compare_rvms(task_dir: &Path) -> Result<Judgement, String> {
 }
 
 /// 带比对范围的 [`compare_rvms`]：`All` 时走 `compare_rvm_files` 同一条老路径。
-///
 /// 这条路只判色、不做体积复核，所以 `compare.json` 在这里落盘就是最终结论；
-/// [`compare_rvms_with_elements`] 那条路要在体积复核之后再写，不能共用这里的落盘。
 pub(crate) fn compare_rvms_scoped(
     task_dir: &Path,
     scope: &e3d_model::rvm_compare::CompareScope,
@@ -1204,11 +1159,7 @@ pub(crate) fn compare_rvms_scoped(
 
 /// [`compare_rvms_scoped`] 加构件级结果：同一份报告既判色、也摊成每个构件一条。生成侧的 refno 从
 /// 生成时落下的 `ours/member-sources.json` 按成员路径接；那份文件不在（加它之前生成的产物目录）时
-/// 生成侧的构件都记成没解出 refno。
-///
 /// `out_root` 是产物目录**根**（页面的任务目录、批量的 `--out`），不是单个作业目录：
-/// 导出基准时写下的版本标记落在根上，`--stage compare` 复用旧产物时也在根上找它
-/// （GitHub #169）。`task_dir` 仍是这一个作业自己的产物目录。
 pub(crate) fn compare_rvms_with_elements(
     task_dir: &Path,
     out_root: &Path,
@@ -1232,8 +1183,6 @@ pub(crate) fn compare_rvms_with_elements(
         Vec::new()
     });
     // 配对成功、包围盒也通过的构件再比一次体积（GitHub #127 / #171）：构件摆错但包围盒不变时，
-    // 只比 AABB 会判成一致（48 根竖杆端部切口摆反 180° 就是这样漏掉的）。
-    // 只在这一条路上做：`compare_rvms_scoped` 的调用方要的是纯 AABB 口径。
     volume::apply_to_report(task_dir, &mut report, &sources);
     // 落 `compare.json`：**必须**在体积复核之后。复核会把包围盒通过但体积超门限的件从
     // `exact` 改判成 `off`（GitHub #127 / #171），盘上的报告得与 `element-checks.json` /
@@ -1242,21 +1191,13 @@ pub(crate) fn compare_rvms_with_elements(
         eprintln!("警告：={}：{message}（盘上没有 compare.json）", spec.refno);
     }
     // 基准与项目数据的 E3D 版本不一致时说出来（GitHub #126）：版本错配的差异会冒充模型差异。
-    // 这里只出声、不改判档——版本对不对是人的判断，工具不该替人判模型。
-    // 那一笔同时交给调用方留痕（GitHub #169）：只印在 stderr 上的警告滚过去就没了。
     let version_mismatch = note_baseline_version(out_root, spec);
     let checks = element_checks_of(&report, &sources, spec, node);
     Ok((judge_report_full(&report), checks, version_mismatch))
 }
 
 /// 基准版本校验（GitHub #126）：不一致就打一条警告，没有标记也打一条提示。
-///
-/// 只出声、不动判档：版本错配时该不该采信这一批结论，是人的决定。工具能做的是**不让人在不知情时采信**。
-///
-/// `out_root` 是产物目录**根**：`spec.baseline_dir` 给了就看它，没给就看根上
-/// （`--stage compare` 复用旧产物时，上一轮导出留下的标记在那里）。返回不一致那一笔，
 /// 调用方把它盖进记录（`run.json` / `summary.json` / 运行行）——只印在 stderr 上的
-/// 警告滚过去就没了（GitHub #169）。
 fn note_baseline_version(
     out_root: &Path,
     spec: &RunSpec,
@@ -1283,8 +1224,6 @@ fn apply_volume_check(task_dir: &Path, report: &mut e3d_model::rvm_compare::Comp
 }
 
 /// 按名称补导落出文件之后核对是不是要导的那一只（GitHub #162）。
-///
-/// 名字在 MDB 里不唯一时，E3D 按名字导航会落到别的库的同名元素上，文件照样落下。解到的 refno
 /// 不是要导的那个，或者日志里读不回 refno：删掉刚落下的文件，调用方按导出失败收工。
 pub(crate) fn accept_named_export(
     rvm: &Path,
@@ -1300,11 +1239,7 @@ pub(crate) fn accept_named_export(
 }
 
 /// 基准是不是这个单元的导出（GitHub #163）。E3D 导出一个单元时把它的上级根（SITE / APPLDW）当最外一层组一起写
-/// （ZONE 的基准外面套着 SITE 组），所以基准的顶层组名就是上级根的显示名。名字在 MDB 里不唯一时，按名字补导会认到
 /// 别的库的同名单元（e3d-model#54：aps7343 的 ZONE 导成了 aps7324 `/MDS/TEMPLATES` 下的同名 ZONE），顶层就对不上。
-///
-/// 对不上时回一句以「比对没有跑完」开头的话：调用方按比对失败收工，不往差异表里写成片的假差异。上级根无名
-/// （显示名不以 `/` 开头）不核：无名 SITE 的序号生成侧与 E3D 可能数得不一样。读不了基准的组结构也不核，交给比对去报。
 pub(crate) fn baseline_is_not_this_unit(baseline: &Path, expected_root: &str) -> Option<String> {
     let expected_root = expected_root.trim();
     if !expected_root.starts_with('/') {
@@ -1329,9 +1264,7 @@ pub(crate) fn baseline_is_not_this_unit(baseline: &Path, expected_root: &str) ->
 }
 
 /// 按文件比对两份 RVM，交回整份报告（**不落盘**）。
-///
 /// `compare.json` 由调用方在**全部改判做完之后**写（见 [`write_compare_report`]）：体积复核
-/// （[`volume::apply_to_report`]）会把 `exact` 改判成 `off`，早先在这里就落盘会让盘上的
 /// `compare.json` 与 `element-checks.json` / `judgement.json` / `run.json` 三份结论相反
 /// （GitHub #65：ams7048 那 5 只在 `compare.json` 里是 `exact`，在另外三份里是 `off`）。
 fn compare_rvm_report(
@@ -1350,9 +1283,7 @@ fn compare_rvm_report(
 }
 
 /// 把（已经做完体积复核的）比对报告落成 `compare.json`。
-///
 /// 流式落盘、直接从结构体判色：早先先 `to_value` 再 `to_vec_pretty` 再从 `Value` 判，
-/// 80k 件的报告在后端进程里同时活着三份（结构体、Value 树、字节串），近 1 GB。
 pub(crate) fn write_compare_report(
     task_dir: &Path,
     report: &e3d_model::rvm_compare::CompareReport,
@@ -1375,7 +1306,6 @@ pub(crate) fn driver_for(spec: &RunSpec) -> E3dDriver {
 }
 
 /// 同 [`driver_for`]，但 `L3-DONE` 之后等 E3D 自己退出的宽限由调用方给：批量导出一库一次会话，
-/// 导出文件在 `L3-DONE` 落盘前就已写完，不必每次都等满缺省的 60 秒。
 pub(crate) fn driver_with_grace(spec: &RunSpec, done_grace: std::time::Duration) -> E3dDriver {
     E3dDriver::from_spec(E3dDriverSpec {
         launcher: spec.tools.launcher.clone(),
@@ -1466,7 +1396,6 @@ fn pipeline_lock_busy() -> bool {
 }
 
 /// 树/URL 用 `a_b`，API 用 `a/b`；两种写法都接受，统一成 `a/b` 再交给
-/// [`validate_refno`] 校验。已经带 `/` 的原样返回，让下游给出精确的错误。
 fn normalize_refno(raw: &str) -> String {
     if raw.contains('/') {
         return raw.to_string();
@@ -1572,19 +1501,14 @@ impl RefnoParse for RefU64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-
-    /// GitHub #163：基准的最外一层是上级根；对不上就说「基准不是这个单元」，无名上级根不核。
+    
     /// 夹具是一根支管的 E3D 导出，最外一层是它的 SITE `/1RCV-PIPEBJ`。
     #[test]
     fn a_baseline_under_another_site_is_not_this_unit() {
         let rvm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/rvm/1RCV0101-B1.rvm");
         assert_eq!(baseline_is_not_this_unit(&rvm, "/1RCV-PIPEBJ"), None);
         let problem = baseline_is_not_this_unit(&rvm, "/1RCV-PIPEBJ-OGL").expect("顶层对不上");
-        assert!(
-            problem.starts_with(batch::COMPARE_DID_NOT_FINISH),
-            "{problem}"
-        );
+        assert!(problem.starts_with(batch::COMPARE_DID_NOT_FINISH), "{problem}");
         assert!(
             problem.contains("最外一层是 /1RCV-PIPEBJ，") && problem.contains("/1RCV-PIPEBJ-OGL"),
             "{problem}"
@@ -1614,7 +1538,6 @@ mod tests {
             opts.model_name.is_none(),
             "接线只写 root_path，不改 model_name"
         );
-
         let mut blank = RvmExportOptions::default();
         blank.model_name = Some("APS".to_string());
         assign_root_path(&mut blank, "   ");
@@ -1627,7 +1550,6 @@ mod tests {
         );
     }
 
-    /// GitHub #162：日志里的 refno 对不上、或读不回来，判失败并且不留文件；对上了文件留着。
     #[test]
     fn a_mismatched_named_export_fails_and_drops_the_file() {
         let dir = std::env::temp_dir().join(format!("rvm-check-162-{}", std::process::id()));
@@ -1654,17 +1576,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// GitHub #162：页面按名字补导成功时，入库运行行的 `e3d_export_by` 是 `name`。
     #[test]
     fn a_page_run_records_a_named_export() {
         let spec = prepare_connection(&input(), false).unwrap();
         let mut outcome = ExecuteOutcome {
-            report: report::failed_report(
-                "compare",
-                "23727/2",
-                "ok",
-                report::RvmTimingsMs::default(),
-            ),
+            report: report::failed_report("compare", "23727/2", "ok", report::RvmTimingsMs::default()),
             mismatches: Vec::new(),
             task_dir: PathBuf::from("task"),
             elements: None,
@@ -1677,7 +1593,6 @@ mod tests {
         assert_eq!(row.e3d_export_by.as_deref(), Some("name"));
     }
 
-    /// GitHub #158：页面运行行带上构件行已经算出的那份范围；整单元则两格都没有。
     #[test]
     fn a_page_run_carries_the_same_scope_as_its_element_rows() {
         let spec = prepare_connection(&input(), false).unwrap();
@@ -1713,7 +1628,6 @@ mod tests {
                 .and_then(|elements| elements.scope.clone()),
             facts.scope
         );
-
         let whole = ExecuteOutcome {
             report: report::failed_report("compare", "1/10", "ok", report::RvmTimingsMs::default()),
             mismatches: Vec::new(),
@@ -1729,321 +1643,6 @@ mod tests {
         };
         let facts = whole.run_facts("task-2", "AvevaMarineSample", &spec, None);
         assert_eq!(facts.scope, None, "比的就是整个单元，运行行不标局部");
-    }
-
-    /// `_flat` 普查（GitHub #163）：每个基准文件名是 `<项目码><库号>_<ref0>_<ref1>.rvm`，
-    /// 到本机项目库里找出这个元素的上级根（SITE / APPLDW，与批量 `root_name` 同一口径），
-    /// 再交给 [`baseline_is_not_this_unit`]。一个库下面有很多不同的 SITE，不能拿文件名分组后的众数顶替。
-    ///
-    /// 依赖 `D:\AVEVA\Projects\E3D3.1` 与 `baselines\_flat`，普通 `cargo test --lib` 不跑。
-    #[test]
-    #[ignore = "需要本机 E3D 项目库与 baselines/_flat"]
-    fn flat_baselines_match_the_real_parent_root() {
-        use std::collections::HashMap;
-        use std::str::FromStr;
-        let root = std::env::var("RVM_CHECK_FLAT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(r"D:\work\plant-code\baselines\_flat"));
-        let log_path = std::env::var("RVM_CHECK_CENSUS_LOG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                PathBuf::from(r"D:\work\plant-code\old\agent-logs\wt-p4\flat-census.txt")
-            });
-        let mut files = Vec::new();
-        fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, root, out);
-                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rvm") {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    out.push((rel, path));
-                }
-            }
-        }
-        walk(&root, &root, &mut files);
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-
-        assert!(root.is_dir(), "没有基准目录 {}", root.display());
-
-        fn index_roots(tree: &dyn RvmTreeView) -> HashMap<RefU64, String> {
-            let mut roots = HashMap::new();
-            let Ok(databases) = tree.databases() else {
-                return roots;
-            };
-            for database in databases {
-                let Ok(Some(world)) = tree.world_of(database.dbnum) else {
-                    continue;
-                };
-                let Ok(children) = tree.children(world) else {
-                    continue;
-                };
-                for node in children {
-                    let noun = node.noun.trim().to_ascii_uppercase();
-                    if noun == "SITE" || noun == "APPLDW" {
-                        roots.insert(node.refno.refno(), node.name.trim().to_string());
-                    }
-                }
-            }
-            roots
-        }
-
-        struct ProjectRoots {
-            name: &'static str,
-            tree: Arc<dyn RvmTreeView>,
-            roots: HashMap<RefU64, String>,
-        }
-        let mut projects = Vec::new();
-        for name in ["AvevaMarineSample", "AvevaPlantSample"] {
-            match crate::host::host().open_tree(name, "ALL") {
-                Ok(tree) => {
-                    let roots = index_roots(&*tree);
-                    eprintln!("{name}：{} 个上级根", roots.len());
-                    projects.push(ProjectRoots { name, tree, roots });
-                }
-                Err(error) => eprintln!("{name} /ALL 打不开：{error:#}"),
-            }
-        }
-        assert!(
-            !projects.is_empty(),
-            "AvevaMarineSample 与 AvevaPlantSample 都打不开"
-        );
-
-        let template = crate::host::host().template_dir_from_env()
-            .expect("schema 模板目录");
-        let attlib = e3d_attlib::AttlibData::parse_file(template.join("attlib.dat"))
-            .expect("解析 attlib.dat");
-        let direct =
-            std::sync::Arc::new(e3d_io::db_element::DbSet::new(std::sync::Arc::new(attlib)));
-        let mut opened_files: HashMap<String, Result<u32, String>> = HashMap::new();
-
-        /// MDB 没挂上的库（沙箱额外挂的 `aps7343` 一类）按文件名直接开 `<码>000/<tag>_0001`。
-        fn root_name_in_db_file(
-            set: &std::sync::Arc<e3d_io::db_element::DbSet>,
-            opened: &mut HashMap<String, Result<u32, String>>,
-            template: &Path,
-            tag: &str,
-            ref_text: &str,
-        ) -> Result<Option<String>, String> {
-            if !opened.contains_key(tag) {
-                let outcome = (|| -> Result<u32, String> {
-                    let dir = if tag.starts_with("aps") {
-                        PathBuf::from(r"D:\AVEVA\Projects\E3D3.1\AvevaPlantSample\aps000")
-                    } else if tag.starts_with("ams") {
-                        PathBuf::from(r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000")
-                    } else {
-                        return Err(format!("不认识的项目码 {tag}"));
-                    };
-                    let file = dir.join(format!("{tag}_0001"));
-                    if !file.is_file() {
-                        return Err(format!("没有库文件 {}", file.display()));
-                    }
-                    let template_file = e3d_io::db_element::template_file_for(template, "DESI")
-                        .map_err(|error| error.to_string())?;
-                    set.add_db(e3d_io::db_element::DbFilePin {
-                        file,
-                        template: template_file,
-                        db_type: Some("DESI".into()),
-                        sesno: None,
-                    })
-                    .map_err(|error| error.to_string())
-                })();
-                opened.insert(tag.to_string(), outcome);
-            }
-            let file_dbno = opened.get(tag).expect("刚写入").clone()?;
-            let refno =
-                e3d_model::rvm_export::parse_refno(ref_text).map_err(|error| error.to_string())?;
-            let mut current = refno;
-            let mut previous: Option<e3d_io::RefNo> = None;
-            for _ in 0..64 {
-                let element = set.element(current);
-                if !element.exists().map_err(|error| error.to_string())? {
-                    return Err(format!(
-                        "{ref_text} 不在 {tag}_0001（文件库号 {file_dbno}，refno 库号 {}）",
-                        refno.dbno()
-                    ));
-                }
-                let noun = element
-                    .element_type()
-                    .map_err(|error| error.to_string())?
-                    .trim()
-                    .to_ascii_uppercase();
-                if noun == "WORL" || noun == "WORLD" {
-                    let Some(root) = previous else {
-                        return Ok(None);
-                    };
-                    let name = set
-                        .element(root)
-                        .stored_name()
-                        .map_err(|error| error.to_string())?;
-                    return Ok(name
-                        .map(|name| name.trim().to_string())
-                        .filter(|name| !name.is_empty()));
-                }
-                previous = Some(current);
-                match element.owner().map_err(|error| error.to_string())? {
-                    Some(owner) if owner.refno() != current => current = owner.refno(),
-                    _ => {
-                        if noun == "SITE" || noun == "APPLDW" {
-                            let name = element.stored_name().map_err(|error| error.to_string())?;
-                            return Ok(name
-                                .map(|name| name.trim().to_string())
-                                .filter(|name| !name.is_empty()));
-                        }
-                        return Err(format!("属主链没有 WORL，停在 {noun}"));
-                    }
-                }
-            }
-            Err("属主链超过 64 层".to_string())
-        }
-
-        /// 文件名 `<tag>_<ref0>_<ref1>` → 元素。上级根名字走元素自己的属主链，
-        /// 链上第一个 SITE / APPLDW 就是批量 `root_name`（根作业是它自己，单元作业是它的上级根）。
-        fn expected_root(projects: &[ProjectRoots], tag: &str, refno: RefU64) -> Option<String> {
-            let prefer_plant = tag.starts_with("aps");
-            let mut order: Vec<usize> = (0..projects.len()).collect();
-            order.sort_by_key(|index| {
-                let plant = projects[*index].name.contains("Plant");
-                prefer_plant != plant
-            });
-            for index in order {
-                let project = &projects[index];
-                let Ok(chain) = project.tree.ancestors(refno) else {
-                    continue;
-                };
-                for node in &chain {
-                    if let Some(name) = project.roots.get(&node.refno()) {
-                        return Some(name.clone());
-                    }
-                }
-            }
-            None
-        }
-
-        // e3d-model#54：这四份文件名里的库号和 refno 是 aps7343 的，实际内容是按名字补导
-        // 得到的 aps7324 同名 ZONE（SITE `/MDS/TEMPLATES` 下）：
-        // `aps7343_23727_2.rvm` = `/MDS/FRAMES/FT04-HORI`，
-        // `aps7343_23727_21.rvm` = `/FT09`，
-        // `aps7343_23727_76.rvm` = `/FT14-HORI`，
-        // `aps7343_23727_92.rvm` = `/FT19-HORI`。
-        // 对回 aps7324 是 173 对全 exact。留在登记里是为了保住这 173 对现成真值，
-        // 不从数组或回归里删掉。
-        // 真正的 aps7343 这四个 ZONE 不再补导：E3D 按 refno 导时自己崩在目录链
-        // （SCTN 的 SPRE 指到目录库 7320 里类型不对的元素），项目里现有的那一版目录库对不上，
-        // 价值不大，不提 E3D 真值请求。
-        let known_bad = [
-            "aps-sandbox-mounted-20261112/aps7343_23727_2.rvm",
-            "aps-sandbox-mounted-20261112/aps7343_23727_21.rvm",
-            "aps-sandbox-mounted-20261112/aps7343_23727_76.rvm",
-            "aps-sandbox-mounted-20261112/aps7343_23727_92.rvm",
-        ];
-        let mut lines = Vec::new();
-        let mut missed = Vec::new();
-        let mut unexpected = Vec::new();
-        let mut unresolved = Vec::new();
-        let (mut flagged_n, mut ok_n, mut unnamed_n) = (0usize, 0usize, 0usize);
-        for (rel, path) in &files {
-            let stem = Path::new(rel)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or(rel);
-            let parsed = stem.rsplit_once('_').and_then(|(head, ref1)| {
-                let (tag, ref0) = head.rsplit_once('_')?;
-                let ref_text = format!("{ref0}/{ref1}");
-                let refno = RefU64::from_str(&ref_text).ok()?;
-                Some((tag.to_string(), ref_text, refno))
-            });
-            let Some((tag, ref_text, refno)) = parsed else {
-                unresolved.push(rel.clone());
-                lines.push(format!("{rel}\tunresolved\t文件名对不上 refno"));
-                continue;
-            };
-            let from_tree = expected_root(&projects, &tag, refno);
-            let expected = if let Some(name) = from_tree {
-                Ok(Some(name))
-            } else {
-                root_name_in_db_file(&direct, &mut opened_files, &template, &tag, &ref_text)
-            };
-            let expected = match expected {
-                Ok(Some(name)) => name,
-                Ok(None) => {
-                    unnamed_n += 1;
-                    lines.push(format!("{rel}\tunnamed\t无名上级根，#163 不核"));
-                    continue;
-                }
-                Err(error) => {
-                    unresolved.push(rel.clone());
-                    lines.push(format!("{rel}\tunresolved\t{error}"));
-                    continue;
-                }
-            };
-            if !expected.starts_with('/') {
-                unnamed_n += 1;
-                lines.push(format!(
-                    "{rel}\tunnamed\texpected={expected}\t无名上级根，#163 不核"
-                ));
-                continue;
-            }
-            match baseline_is_not_this_unit(path, &expected) {
-                Some(problem) => {
-                    flagged_n += 1;
-                    let bad = known_bad.contains(&rel.as_str());
-                    if !bad {
-                        unexpected.push(format!("{rel}\texpected={expected}\t{problem}"));
-                    }
-                    lines.push(format!(
-                        "{rel}\tflag\tknown_bad={bad}\texpected={expected}\t{problem}"
-                    ));
-                }
-                None => {
-                    ok_n += 1;
-                    if known_bad.contains(&rel.as_str()) {
-                        missed.push(format!("{rel}\texpected={expected}"));
-                    }
-                    lines.push(format!("{rel}\tok\texpected={expected}"));
-                }
-            }
-        }
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut text = format!(
-            "files={} ok={ok_n} flagged={flagged_n} unnamed={unnamed_n} unresolved={} missed={} unexpected={}\n",
-            files.len(),
-            unresolved.len(),
-            missed.len(),
-            unexpected.len()
-        );
-        text.push_str(&lines.join("\n"));
-        text.push('\n');
-        if !missed.is_empty() {
-            text.push_str(&format!("\n--- missed ---\n{}\n", missed.join("\n")));
-        }
-        if !unexpected.is_empty() {
-            text.push_str(&format!(
-                "\n--- unexpected ---\n{}\n",
-                unexpected.join("\n")
-            ));
-        }
-        if !unresolved.is_empty() {
-            text.push_str(&format!(
-                "\n--- unresolved ---\n{}\n",
-                unresolved.join("\n")
-            ));
-        }
-        std::fs::write(&log_path, &text).unwrap();
-        assert!(
-            missed.is_empty() && unexpected.is_empty() && unresolved.is_empty(),
-            "missed={missed:?}\nunexpected={unexpected:?}\nunresolved={unresolved:?}\nlog={}",
-            log_path.display()
-        );
     }
 
     fn input() -> RunInput {
@@ -2081,8 +1680,6 @@ mod tests {
         assert!(prepare_run(&bad).is_err());
     }
 
-    /// 批量对拍的连接参数：不碰 E3D 的阶段（子进程生成、只比对）不要安装目录与密码；要导基准
-    /// 时密码缺席必须在起任何进程之前就被拦下。
     #[test]
     fn batch_connection_only_demands_credentials_when_e3d_is_needed() {
         let mut local = input();
@@ -2101,20 +1698,16 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("密码"), "{error}");
-
         let spec = prepare_connection(&input(), true).unwrap();
         assert_eq!(spec.password, "secret-value");
         assert_eq!(spec.install_dir, PathBuf::from(r"E:\e3d\install"));
     }
 
     /// GitHub #145：显式给的项目父目录与配置的 `project_path` 不是同一个目录，准备好的参数里带着这一笔——批量的
-    /// 子进程走的那一支也带着（它不告警，只随记录走），入库的事实里也有；没给、或给的就是配置的那个目录，没有。
-    /// 比较本身（同一目录的不同写法、排在后面的搜索根、留痕的形状）钉在 `config` 的单测里；这里钉的是接线。
     #[test]
     fn a_projects_dir_other_than_the_configured_one_rides_the_spec_into_the_stored_run() {
         let roots = config::configured_search_roots();
         let Some(configured) = roots.first() else {
-            // 这台机器的配置里一个搜索根都没有：无从比较。
             assert_eq!(
                 prepare_preflight(&input()).unwrap().project_dir_mismatch,
                 None
@@ -2153,11 +1746,7 @@ mod tests {
                 .project_dir_mismatch,
             Some(mismatch.clone())
         );
-
-        let outcome = ExecuteOutcome::failed(
-            failed_report(STAGE_RESOLVE, "24381/1", "x", Default::default()),
-            other,
-        );
+        let outcome = ExecuteOutcome::failed(failed_report(STAGE_RESOLVE, "24381/1", "x", Default::default()), other);
         assert_eq!(
             outcome
                 .run_facts("rvm-check-t", "P", &spec, None)
@@ -2165,15 +1754,13 @@ mod tests {
             Some(mismatch)
         );
 
-        // 页面的两处出口：预检的说明、报告的告警（不管停在哪一步）。两处都要起进程 / 开模型树，按源码钉。
         let source = include_str!("mod.rs");
         let preflight_body = source
             .split_once("pub fn preflight(")
             .expect("preflight")
             .1
             .split_once("fn try_login_now(")
-            .expect("try_login_now follows")
-            .0;
+            .expect("try_login_now follows").0;
         assert!(
             preflight_body.contains("notes.push(mismatch.warning());"),
             "预检的说明里要有这一句"
@@ -2183,8 +1770,7 @@ mod tests {
             .expect("execute")
             .1
             .split_once("fn execute_steps(")
-            .expect("execute_steps follows")
-            .0;
+            .expect("execute_steps follows").0;
         assert!(
             execute_body.contains("execute_steps(tree, tasks, task_id, spec)")
                 && execute_body.contains("outcome.report.warnings.push(mismatch.warning());"),
@@ -2255,19 +1841,12 @@ mod tests {
         let judgement = compare_rvms(&task_dir).unwrap();
         let wrote_json = task_dir.join("compare.json").is_file();
         let _ = std::fs::remove_dir_all(&task_dir);
-        assert_eq!(
-            judgement.verdict,
-            RvmVerdict::Pass,
-            "{:?}",
-            judgement.mismatches
-        );
+        assert_eq!(judgement.verdict, RvmVerdict::Pass, "{:?}", judgement.mismatches);
         assert!(judgement.counts.both > 0);
         assert_eq!(judgement.counts.off, 0);
         assert!(wrote_json);
     }
 
-    /// 红的那条路：两份不相干的 RVM 全是 only_*，入库的差异清单要**全量**（不受页面 400 条上限），
-    /// 每条带原因种类；页面那份截断。
     #[test]
     fn the_full_mismatch_list_survives_for_storage_while_the_page_copy_is_capped() {
         let rvm_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/rvm");
@@ -2295,8 +1874,6 @@ mod tests {
         assert_eq!(page.len(), expected.min(400));
     }
 
-    /// 进程内从结构体判色与读落盘 JSON 判色必须一个口径：同一份报告两条路得同一结果，
-    /// 绿的（自比对）与红的（两份不相干的 RVM，全是 only_*）都钉住。
     #[test]
     fn judging_the_struct_matches_judging_its_json() {
         let rvm_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/rvm");
@@ -2315,8 +1892,6 @@ mod tests {
         }
     }
 
-    /// 页面上比的节点归到哪个单元名下：与批量划分单元同一条规则（根往下第一个不是纯容器的节点）。
-    /// 节点就是单元或就是根算整个单元核对过；在单元之下、或夹在根与单元之间的容器层上算只核对了一块。
     #[test]
     fn a_page_node_is_filed_under_the_same_unit_the_batch_would_use() {
         let chain = |nodes: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -2338,12 +1913,7 @@ mod tests {
             locate_unit(&lineage[0].0.clone(), &lineage)
         };
         let unit = |unit: &str, kind: &str, root: &str, scoped: bool| {
-            (
-                unit.to_string(),
-                kind.to_string(),
-                Some(root.to_string()),
-                scoped,
-            )
+            (unit.to_string(), kind.to_string(), Some(root.to_string()), scoped)
         };
         assert_eq!(
             located(0),
@@ -2360,37 +1930,17 @@ mod tests {
             unit("1/10", "zone", "1/2", false),
             "就是那个 ZONE"
         );
-        assert_eq!(
-            located(4),
-            unit("1/2", "root", "1/2", false),
-            "就是那个 SITE"
-        );
-
-        // APPLDW 下经 APPLDA、APPDAR 两层才到 ZONE；夹在中间的容器层记在根名下、只算一块。
-        let appl = chain(&[
-            ("2/5", "ZONE"),
-            ("2/4", "APPDAR"),
-            ("2/3", "APPLDA"),
-            ("2/2", "APPLDW"),
-            ("2/1", "WORL"),
-        ]);
+        assert_eq!(located(4), unit("1/2", "root", "1/2", false), "就是那个 SITE");
+        let appl = chain(&[("2/5", "ZONE"), ("2/4", "APPDAR"), ("2/3", "APPLDA"), ("2/2", "APPLDW"), ("2/1", "WORL"),]);
         assert_eq!(locate_unit("2/5", &appl), unit("2/5", "zone", "2/2", false));
-        assert_eq!(
-            locate_unit("2/3", &appl[2..]),
-            unit("2/2", "root", "2/2", true)
-        );
-        // 根下不在任何 ZONE 里的子节点是兜底单元。
+        assert_eq!(locate_unit("2/3", &appl[2..]), unit("2/2", "root", "2/2", true));
         let loose = chain(&[
             ("3/9", "BOX"),
             ("3/3", "STRU"),
             ("3/2", "SITE"),
             ("3/1", "WORL"),
         ]);
-        assert_eq!(
-            locate_unit("3/9", &loose),
-            unit("3/3", "fallback", "3/2", true)
-        );
-        // 属主链到不了 WORLD：单元记节点自己。
+        assert_eq!(locate_unit("3/9", &loose), unit("3/3", "fallback", "3/2", true));
         assert_eq!(
             locate_unit("9/9", &chain(&[("9/9", "EQUI")])),
             ("9/9".to_string(), "node".to_string(), None, false)
@@ -2409,7 +1959,6 @@ mod tests {
         assert!(artifact_path(Path::new("output"), "rvm-check-1", "../e3d.log").is_none());
     }
 
-    /// 导出头的命名根：WORLD 下的导出根写它自己的 CNTB 名，无名 SITE 不带路径的 `/`；更深的根写整条路径。
     #[test]
     fn the_header_names_an_export_root_as_e3d_does() {
         let anchor = |name_path: &str, root_name: &str| e3d_model::rvm_export::ScopeAnchor {
@@ -2429,7 +1978,6 @@ mod tests {
         assert_eq!(header_root_name(&anchor("/OLD", "")), "/OLD");
     }
 
-    /// `--scope` 的落盘与读回：父进程靠这一份重建比对范围（名字路径只能在生成侧算）。
     /// 没有 `scope.json` 的老产物目录必须落回 `All`，与加这个参数之前同一条路。
     #[test]
     fn scope_json_round_trips_and_falls_back_to_all() {
@@ -2437,7 +1985,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 没给 --scope：读回 All。
         assert!(read_scope_file(&dir).unwrap().is_all());
 
         let anchor = e3d_model::rvm_export::ScopeAnchor {
@@ -2447,12 +1994,7 @@ mod tests {
             ordinal: 3,
             root_name: "/SITE-1".to_string(),
         };
-        write_scope_file(
-            &dir,
-            &batch::ScopeArg::Subtree("9304/2".to_string()),
-            &anchor,
-        )
-        .unwrap();
+        write_scope_file(&dir, &batch::ScopeArg::Subtree("9304/2".to_string()), &anchor).unwrap();
         let scope = read_scope_file(&dir).unwrap();
         match scope {
             e3d_model::rvm_compare::CompareScope::Subtree { target } => {
@@ -2464,7 +2006,6 @@ mod tests {
             }
             other => panic!("读回来的档位不对：{other:?}"),
         }
-
         write_scope_file(&dir, &batch::ScopeArg::Node("9304/2".to_string()), &anchor).unwrap();
         assert!(matches!(
             read_scope_file(&dir).unwrap(),

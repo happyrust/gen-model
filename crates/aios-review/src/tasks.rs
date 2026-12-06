@@ -1,5 +1,4 @@
 //! 校审域 · 提资单 / 任务与多级审批流程（`/api/review/tasks*`）。
-//!
 //! 旧端 `src/web_api/review_api.rs` 的任务段逐字搬入：CRUD、审核动作（start-review / approve /
 //! reject / cancel）、历史、多级流转（submit / return / workflow）、驳回单批量重新流转
 //! （returned / batch-reactivate）。路径、方法、请求/响应形状与旧端一致，信封沿用 `{success,…}`。
@@ -19,7 +18,6 @@ use axum::{
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::time::{Duration, timeout};
 
 use super::auth::{REVIEW_AUTH_CONFIG, TokenClaims, generate_form_id, review_auth_middleware};
@@ -36,8 +34,6 @@ use super::platform::{
 
 /// 把 `review_form_model` 里某个 `form_id` 的构件集整体换成 `$model_refnos`（删旧插新）。
 /// 只是一段语句，不带事务边界——嵌进调用方自己的 `BEGIN … COMMIT` 里，
-/// 与任务行的更新同一笔事务落库。绑定变量：`$form_id: string`、`$model_refnos: array<string>`。
-///
 /// `workflow/sync` 回给 PMS 的 `data.models` 读的就是这张表（`platform/workflow_sync.rs`
 /// `query_workflow_models`），所以任何一条改 `review_tasks.components` 的写路径都得跟着刷它
 /// （`docs/plans/2026-09-28-review-workflow-defects-fix-plan.md` D6 / G5）。
@@ -53,7 +49,6 @@ const REPLACE_FORM_MODELS_SQL: &str = r#"
 "#;
 
 /// 构件列表 → 去重、去空白后的 refno 列表（保持首次出现的顺序），供 [`REPLACE_FORM_MODELS_SQL`]
-/// 与 `create_task` 首建回填共用同一口径。
 fn distinct_component_refnos(components: &[ReviewComponent]) -> Vec<String> {
     let mut seen = HashSet::new();
     components
@@ -89,9 +84,7 @@ async fn replace_form_models(
     Ok(count)
 }
 
-// ============================================================================
 // Routes
-// ============================================================================
 
 /// 任务域路由（旧端 `create_review_api_routes` 中的任务 / 审核 / 多级流转 / 驳回重流转部分）。
 pub fn routes<S>() -> Router<S>
@@ -128,9 +121,7 @@ where
         ))
 }
 
-// ============================================================================
 // Request Types
-// ============================================================================
 
 /// 创建提资单请求
 #[derive(Debug, Deserialize)]
@@ -291,7 +282,6 @@ async fn apply_internal_workflow_mutation_transaction(
         )
     })?;
     // 与 workflow_sync 那条同源：乐观事务的写冲突是瞬时的，整段 BEGIN/COMMIT 回滚后
-    // 重跑即可；业务 THROW（任务/主单据不存在）不在重试之列。
     crate::host::retry_surreal_write_operation("review.workflow_mutation", || {
         let write = &write;
         let form_id = form_id.clone();
@@ -489,9 +479,7 @@ fn resolve_create_task_names(
     }
 }
 
-// ============================================================================
 // Handlers - 提资单 CRUD
-// ============================================================================
 
 /// POST /api/review/tasks - 创建提资单
 async fn create_task(
@@ -518,7 +506,7 @@ async fn create_task(
     );
 
     let task_id = format!("task-{}", uuid::Uuid::new_v4());
-    let now = chrono::Utc::now().to_rfc3339();
+    let _now = chrono::Utc::now().to_rfc3339();
 
     let requester_id = claims.user_id.clone();
 
@@ -566,14 +554,7 @@ async fn create_task(
 
     // form_id 唯一性兜底：调用方显式传了 form_id 时（PMS 嵌入态、外部流程驱动），
     // 若已有非 deleted 的 review_task 关联同一 form_id，**不再新建**（避免 SJ 驳回回到 sj 节点后
-    // 重复 createReviewTask 累积重复 task；bug-resubmit-creates-duplicate-task simulator 场景），
-    // 而是把这次提交当作设计端对同一单据的**二次保存**：
     // - 任务仍在编制节点（sj）→ UPDATE 设计端可编辑字段、重刷 review_form_model、写一条
-    //   action='resave' 历史，返回更新后的任务；
-    // - 任务已离开编制节点 → 409，一个字节都不写。
-    // 旧端这里只写一条 resubmit 历史就把**旧任务**原样返回，新请求里的 title / description /
-    // components / attachments 全部静默丢弃（宪法 III）。查找与 `find_task_by_form_id` 同一排序
-    // 口径，两路对同一组重复行选中同一条。
     // 计划：docs/plans/2026-09-28-review-workflow-defects-fix-plan.md T1（D1 / D1b / D5 / D6）。
     if form_id_was_provided {
         match find_active_task_row_by_form_id(form_id.as_str()).await {
@@ -797,13 +778,9 @@ fn resave_rejected_message(current_node: &str) -> String {
 }
 
 /// `create_task` 命中同 `form_id` 活动任务时的分支：设计端对同一单据的二次保存（计划 T1）。
-///
 /// - 任务在 `sj`：一笔事务里 UPDATE 设计端可编辑字段（`title / description / model_name /
-///   priority / components`，`attachments / due_date` 只在请求带了时才覆盖）、按 `components`
 ///   重刷 `review_form_model`、写一条 `action='resave'` 历史；**不碰** `checker_* / approver_* /
-///   reviewer_*`（它们由 PMS `next_step` 指定）、不改 `status / current_node`。
 ///   `WHERE current_node = 'sj'` 与流转事务同款乐观并发保护：并发送审抢先则整笔回滚、409。
-/// - 任务不在 `sj`：409 + 可读原文，不写库。
 async fn resave_existing_task(
     claims: &TokenClaims,
     request: CreateTaskRequest,
@@ -1002,7 +979,6 @@ async fn resave_existing_task(
         let message = e.to_string();
         if message.contains("REVIEW_RESAVE_STATE_CHANGED") {
             // 读到 sj、写时已不在 sj：并发送审抢先。按「已离开编制节点」口径拒绝，
-            // 节点名用刷新后的值（读不到就退回读时的值）。
             let node_now = find_active_task_row_by_form_id(form_id.as_str())
                 .await
                 .ok()
@@ -1424,7 +1400,6 @@ async fn update_task(
                     let task = hydrate_task_attachments(row.to_review_task()).await;
                     // `components` 变了就同步 `review_form_model`（PMS `workflow/sync` 的 `data.models`
                     // 读的是它；计划 D6 / T1-4）。失败不回滚任务行——与 `create_task` 首建回填同口径，
-                    // 但要响亮：进响应 `error_message`，前端会原文展示。
                     let mut form_model_error = None;
                     if request.components.is_some() && !task.form_id.trim().is_empty() {
                         match replace_form_models(&db, task.form_id.trim(), &task.components).await
@@ -1591,9 +1566,7 @@ async fn delete_task(
     }
 }
 
-// ============================================================================
 // Handlers - 审核操作
-// ============================================================================
 
 fn internal_workflow_allowed(claims: &TokenClaims) -> bool {
     if matches!(claims.workflow_mode.as_deref(), Some("manual" | "internal")) {
@@ -1630,7 +1603,6 @@ async fn start_review(
         return response;
     }
     // 堵旁门：start-review 会把任务从 sj 推进到 jd，此前不校验操作者，等于绕过
-    // submit_to_next_node 的节点负责人校验直接推进状态机。这里补上同源授权。
     if let Err((status, message)) = authorize_task_write(&id, &claims).await {
         warn!(
             "[REVIEW_API.start_review] DENY task_id={} actor_id={} reason={}",
@@ -1958,9 +1930,7 @@ async fn get_task_history(Path(id): Path<String>) -> impl IntoResponse {
     }
 }
 
-// ============================================================================
 // Handlers - 驳回任务批量重新流转
-// ============================================================================
 
 /// GET /api/review/tasks/returned — 列出处于 sj/draft 状态的驳回任务
 async fn list_returned_tasks() -> impl IntoResponse {
@@ -2160,9 +2130,7 @@ async fn batch_reactivate_tasks(
     )
 }
 
-// ============================================================================
 // Handlers - 多级审批流程
-// ============================================================================
 
 /// 获取下一个节点
 fn get_next_node(current: &str) -> Option<&'static str> {
@@ -2832,22 +2800,12 @@ async fn get_workflow_history(Path(id): Path<String>) -> impl IntoResponse {
     )
 }
 
-// ============================================================================
 // Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        Router,
-        body::{self, Body},
-        http::{Request, StatusCode},
-        routing::get,
-    };
-    use serde_json::json;
-    use tower::ServiceExt;
-
+    
     use crate::auth::TokenClaims;
     #[test]
     fn test_get_next_node() {
@@ -2903,9 +2861,7 @@ mod tests {
             due_date: None,
             attachments: None,
         };
-
         let names = resolve_create_task_names(&claims, &request, "checker-001", "approver-001");
-
         assert_eq!(names.requester_name, "张设计");
         assert_eq!(names.checker_name, "李校核");
         assert_eq!(names.approver_name, "王审核");
@@ -2939,9 +2895,7 @@ mod tests {
             due_date: None,
             attachments: None,
         };
-
         let names = resolve_create_task_names(&claims, &request, "checker-001", "approver-001");
-
         assert_eq!(names.requester_name, "designer_001");
         assert_eq!(names.checker_name, "checker-001");
         assert_eq!(names.approver_name, "approver-001");
@@ -2976,7 +2930,6 @@ mod tests {
 
         let assignees = resolve_create_task_assignees(&request, AssigneeValidation::InternalStrict)
             .expect("HumanCode assignees pass");
-
         assert_eq!(assignees.checker_id, "JH");
         assert_eq!(assignees.reviewer_id, "JH");
         assert_eq!(assignees.approver_id, "SH");
@@ -2987,16 +2940,14 @@ mod tests {
         let checker_request =
             create_task_request_for_assignee_tests(Some("proofreader_001"), "", Some("SH"));
         let checker_error =
-            resolve_create_task_assignees(&checker_request, AssigneeValidation::InternalStrict)
-                .unwrap_err();
+            resolve_create_task_assignees(&checker_request, AssigneeValidation::InternalStrict).unwrap_err();
         assert!(checker_error.contains("checker_id"));
         assert!(checker_error.contains("PMS HumanCode"));
 
         let approver_request =
             create_task_request_for_assignee_tests(Some("JH"), "", Some("manager_001"));
         let approver_error =
-            resolve_create_task_assignees(&approver_request, AssigneeValidation::InternalStrict)
-                .unwrap_err();
+            resolve_create_task_assignees(&approver_request, AssigneeValidation::InternalStrict).unwrap_err();
         assert!(approver_error.contains("approver_id"));
         assert!(approver_error.contains("PMS HumanCode"));
     }
@@ -3005,14 +2956,12 @@ mod tests {
     fn test_resolve_create_task_assignees_rejects_missing_required_assignees() {
         let checker_request = create_task_request_for_assignee_tests(None, "", Some("SH"));
         let checker_error =
-            resolve_create_task_assignees(&checker_request, AssigneeValidation::InternalStrict)
-                .unwrap_err();
+            resolve_create_task_assignees(&checker_request, AssigneeValidation::InternalStrict).unwrap_err();
         assert!(checker_error.contains("checker_id"));
 
         let approver_request = create_task_request_for_assignee_tests(Some("JH"), "", None);
         let approver_error =
-            resolve_create_task_assignees(&approver_request, AssigneeValidation::InternalStrict)
-                .unwrap_err();
+            resolve_create_task_assignees(&approver_request, AssigneeValidation::InternalStrict).unwrap_err();
         assert!(approver_error.contains("approver_id"));
     }
 
@@ -3023,7 +2972,6 @@ mod tests {
         let assignees =
             resolve_create_task_assignees(&request, AssigneeValidation::InternalDeferred)
                 .expect("form_id draft can defer next-node assignees");
-
         assert_eq!(assignees.checker_id, "");
         assert_eq!(assignees.reviewer_id, "");
         assert_eq!(assignees.approver_id, "");
@@ -3037,7 +2985,6 @@ mod tests {
         let assignees =
             resolve_create_task_assignees(&request, AssigneeValidation::InternalDeferred)
                 .expect("form_id draft can ignore legacy placeholder assignees");
-
         assert_eq!(assignees.checker_id, "");
         assert_eq!(assignees.reviewer_id, "");
         assert_eq!(assignees.approver_id, "SH");
@@ -3045,11 +2992,7 @@ mod tests {
 
     #[test]
     fn test_resolve_create_task_assignees_external_preserves_raw_ids() {
-        let request = create_task_request_for_assignee_tests(
-            Some("proofreader_001"),
-            "",
-            Some("manager_001"),
-        );
+        let request = create_task_request_for_assignee_tests(Some("proofreader_001"), "", Some("manager_001"));
 
         let assignees = resolve_create_task_assignees(&request, AssigneeValidation::External)
             .expect("external workflow treats assignees as pass-through data");

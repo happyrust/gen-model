@@ -1,34 +1,21 @@
-#![allow(unused_imports)]
 use std::str::FromStr;
-use std::time::Duration;
 
 use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Context;
 use axum::Json;
-use axum::body::Body;
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::initialization_phase::InitializationNotReady;
-use aios_database::data_interface::on_demand_model::{
-    ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
-};
-use aios_database::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
 use crate::{ApiError, AppState, ServiceIdentity};
-use super::*;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ProjectReq {
     #[serde(default)]
     pub project: Option<String>,
     /// 本期执行范围照哪个 MDB 解。缺省回落到服务端配置里的 `mdb_name`。
-    ///
     /// 范围既然由 MDB 定，发起方就该说清自己开的是哪个 MDB：服务端与客户端
     /// 各有一份 `DbOption.toml`，都写 `mdb_name = "ALL"` 纯属巧合，改一边不改
-    /// 另一边，界面显示的范围与真跑的范围会静默错开。
     #[serde(default)]
     pub mdb: Option<String>,
     #[serde(default)]
@@ -134,16 +121,10 @@ pub struct ElementRoomsReq {
     pub refno: Option<String>,
 }
 
-
 /// GET /api/v1/element/rooms — 一个构件的全部房间归属（契约见 `web-service-api.md` §4.13.8）。
-///
 /// 客户端（plant-ui）此前自己拼 `room_relate` 图查询，那套写法要求构件在库里有 `pe` 记录、
 /// 子层有 `pe_owner` 边；平表化库里这两张表空或不全时它恒返回空，于是同一个构件后端答得出
 /// R512、界面显示「无房间归属」。归属口径本来就该由服务端一处定义，这条接口把它收回来。
-///
-/// 房间体制没就绪、房间模型正在更新都不是错误：照样 200，由答复里的 `status` / `settled` 说清。只有请求不对
-/// （400）、构件不存在（404）、构件是 WORL / SITE / ZONE 这类层级容器（422 `container`）、读出来的行解析不了
-/// 或读库出错（500）走错误包封。
 pub async fn element_rooms(
     State(state): State<AppState>,
     Query(request): Query<ElementRoomsReq>,

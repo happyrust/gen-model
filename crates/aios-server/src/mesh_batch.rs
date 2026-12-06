@@ -1,20 +1,7 @@
 //! `POST /api/v1/meshes/batch`（spec §4.11.4）：一次请求取一批网格，响应是一个键一帧的二进制流。
-//!
 //! 为什么要有它：一个节点常有上千种网格，逐个 `GET /api/v1/meshes/{键}.mesh` 在浏览器里就是上千次
 //! 请求。单个路由（[`crate::handlers::mesh_glb`]）不变；这条路读的是同一份文件、过的是
 //! 同一道字符集门（[`is_valid_geo_hash`]），只是把一批的字节拼在一个响应里。
-//!
-//! 线上格式是给 plant3d-web 的冻结契约，改动要先改 spec 再改这里：
-//!
-//! ```text
-//! 流头   "PMB1"  u32 帧数
-//! 帧     u8 状态  u8 键长  u16 保留(0)  u32 内容长  键  补零到 8  内容  补零到 8
-//! 流尾   "PMBE"  u32 帧数
-//! ```
-//!
-//! 整数小端。流头 8 字节、每帧都是 8 的倍数，所以每段内容相对响应体起点的偏移都是 8 的倍数——
-//! 前端可以直接在整块缓冲上建 `Float32Array` / `Uint32Array` 视图。
-//!
 //! 只给原网格的 `.mesh` 形态：粗网格（`?lod=1`）不是内容寻址的，`.glb` 要现场转换，两者都留在单个路由上。
 
 use std::collections::HashSet;
@@ -102,23 +89,15 @@ pub(crate) fn checked_keys(request: MeshBatchReq) -> Result<Vec<String>, ApiErro
         return Err(ApiError::bad_request("keys 不能为空"));
     }
     if request.keys.len() > MAX_MESH_BATCH_KEYS {
-        return Err(ApiError::bad_request(format!(
-            "keys 有 {} 条；一次最多 {MAX_MESH_BATCH_KEYS} 条",
-            request.keys.len()
-        )));
+        return Err(ApiError::bad_request(format!("keys 有 {} 条；一次最多 {MAX_MESH_BATCH_KEYS} 条", request.keys.len())));
     }
     let mut seen = HashSet::with_capacity(request.keys.len());
     for key in &request.keys {
         if !is_valid_geo_hash(key) {
-            return Err(ApiError::bad_request(format!(
-                "geo_hash 只允许字母、数字与下划线，长度 1..=128: {}",
-                echo(key)
-            )));
+            return Err(ApiError::bad_request(format!("geo_hash 只允许字母、数字与下划线，长度 1..=128: {}", echo(key))));
         }
         if !seen.insert(key.as_str()) {
-            return Err(ApiError::bad_request(format!(
-                "keys 里重复了 {key}；每个键只列一次"
-            )));
+            return Err(ApiError::bad_request(format!("keys 里重复了 {key}；每个键只列一次")));
         }
     }
     Ok(request.keys)
@@ -168,11 +147,7 @@ async fn read_mesh(dir: &Path, key: &str) -> MeshRead {
     match tokio::fs::read(&path).await {
         Ok(bytes) if u32::try_from(bytes.len()).is_ok() => MeshRead::Found(bytes),
         Ok(bytes) => {
-            log::warn!(
-                "[mesh-batch] 网格 {} 有 {} 字节，超出一帧能表示的长度",
-                path.display(),
-                bytes.len()
-            );
+            log::warn!("[mesh-batch] 网格 {} 有 {} 字节，超出一帧能表示的长度", path.display(), bytes.len());
             MeshRead::Failed
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => MeshRead::Missing,
@@ -184,10 +159,6 @@ async fn read_mesh(dir: &Path, key: &str) -> MeshRead {
 }
 
 /// 响应体：流头、与 `keys` 逐条对应且同序的帧、流尾。
-///
-/// 读盘在 [`READS_PER_REQUEST`] 的窗口里并发，帧按请求顺序流出。总量的裁决只在出帧这一步做
-/// （顺序的、单线的）：某个键的内容加上去会超过 `byte_limit`、而此前已经给出过内容，这一帧和之后
-/// 的所有帧都回 [`FrameStatus::Deferred`]。所以第 0 帧永远不是「没读」，「没读」也不会夹在中间。
 /// `exhausted` 只是给还没开始的读一个提示：到线之后不必再碰盘。
 pub(crate) fn batch_stream(
     dir: PathBuf,
@@ -238,23 +209,14 @@ pub(crate) fn batch_stream(
     );
     stream::once(std::future::ready(Ok(stream_edge(STREAM_MAGIC, frames))))
         .chain(body)
-        .chain(stream::once(std::future::ready(Ok(stream_edge(
-            TRAILER_MAGIC,
-            frames,
-        )))))
+        .chain(stream::once(std::future::ready(Ok(stream_edge(TRAILER_MAGIC, frames)))))
 }
 
 /// 请求体解不出来时的回法：太大照实回 413，其余（不是 JSON、形状不对、类型头不对）都是 400。
-/// 不用框架缺省的纯文本拒绝，是为了让这条路的错误都是 spec §3 的形状。
 fn rejected(rejection: JsonRejection) -> ApiError {
     let message = rejection.body_text();
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        ApiError {
-            status: StatusCode::PAYLOAD_TOO_LARGE,
-            code: "payload_too_large",
-            message,
-            detail: None,
-        }
+        ApiError { status: StatusCode::PAYLOAD_TOO_LARGE, code: "payload_too_large", message, detail: None, }
     } else {
         ApiError::bad_request(message)
     }
@@ -277,11 +239,8 @@ async fn respond(
 }
 
 /// POST /api/v1/meshes/batch — 见模块注释与 spec §4.11.4。
-///
 /// 网格目录与单个路由、生成侧走同一个解析口（`options::meshes_dir`，ADR-068 D7）。
-pub async fn meshes_batch(
-    request: Result<Json<MeshBatchReq>, JsonRejection>,
-) -> Result<Response, ApiError> {
+pub async fn meshes_batch(request: Result<Json<MeshBatchReq>, JsonRejection>) -> Result<Response, ApiError> {
     respond(aios_database::options::meshes_dir, request).await
 }
 
@@ -293,8 +252,6 @@ mod tests {
     use axum::routing::post;
     use tower::ServiceExt;
 
-    /// 照 spec §4.11.4 写的参考解码器：前端要实现的就是这一段。
-    /// 回 `(流头帧数, 帧, 流尾是否完好)`；帧里带内容相对响应体起点的偏移，用来钉对齐。
     struct Frame {
         status: u8,
         key: String,
@@ -355,15 +312,10 @@ mod tests {
         body
     }
 
-    fn keys(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| (*name).to_string()).collect()
-    }
+    fn keys(names: &[&str]) -> Vec<String> { names.iter().map(|name| (*name).to_string()).collect() }
 
-    fn request(body: &str) -> MeshBatchReq {
-        serde_json::from_str(body).expect("请求体")
-    }
+    fn request(body: &str) -> MeshBatchReq { serde_json::from_str(body).expect("请求体") }
 
-    /// 帧的字节布局是给前端的冻结契约：逐字节钉住一帧。
     #[test]
     fn a_frame_is_laid_out_exactly_as_the_spec_says() {
         let frame = encode_frame(FrameStatus::Found, "abc", &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
@@ -376,13 +328,11 @@ mod tests {
                 9, 0, 0, 0, 0, 0, 0, 0, // 内容的尾巴，补到 8
             ][..]
         );
-        // 键长、内容长恰好是 8 的倍数时不多补一格；没有内容的帧只有帧头和键。
         assert_eq!(encode_frame(FrameStatus::Found, "12345678", &[7; 16]).len(), 32);
         let missing = encode_frame(FrameStatus::Missing, "k", &[]);
         assert_eq!(missing.as_ref(), &[1, 1, 0, 0, 0, 0, 0, 0, b'k', 0, 0, 0, 0, 0, 0, 0][..]);
         assert_eq!(FrameStatus::ReadFailed as u8, 2);
         assert_eq!(FrameStatus::Deferred as u8, 3);
-        // 最长的键（128 字节）也装得进一个字节的键长。
         let longest = "k".repeat(128);
         let frame = encode_frame(FrameStatus::Missing, &longest, &[]);
         assert_eq!(frame[1], 128);
@@ -424,13 +374,11 @@ mod tests {
         let error = checked_keys(MeshBatchReq { keys: one_more, lod: None }).unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert!(error.message.contains("1025"), "{}", error.message);
-        // 超长的坏键不原样塞回报错里。
         let error = checked_keys(MeshBatchReq { keys: vec!["x".repeat(5000)], lod: None }).unwrap_err();
         assert!(error.message.chars().count() < 200, "{}", error.message.len());
     }
 
     /// 一批里有的、没有的、读不出来的各回各的状态；帧与请求的键逐条对应、同序；
-    /// 有内容的帧与磁盘上的文件逐字节相同；每段内容都落在 8 的倍数上。
     #[tokio::test]
     async fn every_key_gets_one_frame_in_request_order_with_the_file_bytes() {
         let dir = tempfile::tempdir().expect("临时网格目录");
@@ -445,7 +393,6 @@ mod tests {
         }
         // 读不出来的那一种：同名的是个目录。
         std::fs::create_dir(dir.path().join("a_directory.mesh")).unwrap();
-
         let mut asked = Vec::new();
         for (index, (key, _)) in files.iter().enumerate() {
             asked.push(key.clone());
@@ -456,12 +403,7 @@ mod tests {
                 asked.push("a_directory".into());
             }
         }
-        let body = collect(batch_stream(
-            dir.path().to_path_buf(),
-            asked.clone(),
-            MAX_MESH_BATCH_BYTES,
-        ))
-        .await;
+        let body = collect(batch_stream(dir.path().to_path_buf(), asked.clone(), MAX_MESH_BATCH_BYTES)).await;
         let (declared, frames, complete) = decode(&body);
         assert!(complete, "流尾完好");
         assert_eq!(declared as usize, asked.len());
@@ -490,8 +432,6 @@ mod tests {
         }
     }
 
-    /// 总量到线：按请求顺序累计，超的那一帧和之后的都回「没读」，哪怕后面的文件很小、
-    /// 或者根本不存在；到线之前的照常。
     #[tokio::test]
     async fn frames_past_the_byte_limit_are_deferred_to_the_end() {
         let dir = tempfile::tempdir().unwrap();
@@ -512,39 +452,31 @@ mod tests {
             frames.iter().map(|frame| frame.key.clone()).collect::<Vec<_>>(),
             asked
         );
-
-        // 恰好到线不算超。
         let body = collect(batch_stream(dir.path().to_path_buf(), keys(&["a", "b", "d"]), 201)).await;
         let (_, frames, _) = decode(&body);
         assert_eq!(frames.iter().map(|frame| frame.status).collect::<Vec<_>>(), vec![0, 0, 0]);
     }
 
-    /// 单个网格比上限还大也取得到：还没给出过内容时不裁。否则这个键永远拿不到。
     #[tokio::test]
     async fn the_first_delivered_mesh_is_never_deferred_however_large() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("big.mesh"), vec![1u8; 500]).unwrap();
         std::fs::write(dir.path().join("small.mesh"), vec![2u8; 10]).unwrap();
-
         let body = collect(batch_stream(dir.path().to_path_buf(), keys(&["big", "small"]), 100)).await;
         let (_, frames, complete) = decode(&body);
         assert!(complete);
         assert_eq!(frames.iter().map(|frame| frame.status).collect::<Vec<_>>(), vec![0, 3]);
         assert_eq!(frames[0].payload.len(), 500);
-
-        // 前面的键不存在、没给出过内容，大的那个仍然给。
         let body = collect(batch_stream(dir.path().to_path_buf(), keys(&["gone", "big", "small"]), 100)).await;
         let (_, frames, _) = decode(&body);
         assert_eq!(frames.iter().map(|frame| frame.status).collect::<Vec<_>>(), vec![1, 0, 3]);
     }
 
-    /// 键多于读盘窗口时顺序仍然不乱（窗口里靠后的先读完也要等前面的）。
     #[tokio::test]
     async fn order_survives_more_keys_than_the_read_window() {
         let dir = tempfile::tempdir().unwrap();
         let asked: Vec<String> = (0..(READS_PER_REQUEST * 9 + 5)).map(|i| format!("m{i}")).collect();
         for (index, key) in asked.iter().enumerate() {
-            // 大小交错：让靠后的小文件比靠前的大文件先读完。
             let len = if index % 2 == 0 { 200_000 } else { 3 };
             std::fs::write(dir.path().join(format!("{key}.mesh")), vec![(index % 250) as u8; len]).unwrap();
         }
@@ -559,7 +491,6 @@ mod tests {
         }
     }
 
-    /// 响应体被截断时，参考解码器能认出来：没有流尾就不算完整，已经收全的帧仍然可用。
     #[tokio::test]
     async fn a_truncated_body_is_recognised_by_the_missing_trailer() {
         let dir = tempfile::tempdir().unwrap();
@@ -588,38 +519,27 @@ mod tests {
             Request::builder()
                 .method("POST")
                 .uri("/api/v1/meshes/batch")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .expect("request"),
+                .header(header::CONTENT_TYPE, "application/json").body(Body::from(body)).expect("request"),
         )
         .await
         .expect("service answers")
     }
 
-    /// 走一遍 HTTP：200 的头、流式的体；请求不对时是 spec §3 形状的 400，而不是框架的纯文本。
     #[tokio::test]
     async fn the_route_streams_frames_and_rejects_bad_requests_in_the_api_error_shape() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("1.mesh"), b"unit box").unwrap();
-
         let response = post_json(app(dir.path().to_path_buf()), r#"{"keys":["1","nope"]}"#).await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "application/octet-stream"
-        );
+        assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
         assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
-        assert!(
-            response.headers().get(header::CONTENT_LENGTH).is_none(),
-            "流式响应不预先给长度"
-        );
+        assert!(response.headers().get(header::CONTENT_LENGTH).is_none(), "流式响应不预先给长度");
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let (declared, frames, complete) = decode(&body);
         assert!(complete);
         assert_eq!(declared, 2);
         assert_eq!((frames[0].status, frames[0].payload.as_slice()), (0, &b"unit box"[..]));
         assert_eq!((frames[1].status, frames[1].key.as_str()), (1, "nope"));
-
         for body in [
             r#"{"keys":[]}"#,
             r#"{"keys":["../1"]}"#,
@@ -634,8 +554,6 @@ mod tests {
             assert_eq!(error["code"], "bad_request", "{body}");
             assert!(error["message"].is_string(), "{body}");
         }
-
-        // 请求体的类型头不对也按 400 回（框架缺省是 415 纯文本）。
         let response = app(dir.path().to_path_buf())
             .oneshot(
                 Request::builder()
@@ -644,12 +562,10 @@ mod tests {
                     .body(Body::from(r#"{"keys":["1"]}"#))
                     .unwrap(),
             )
-            .await
-            .unwrap();
+            .await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
-    /// 请求不对的时候不解析网格目录：那一步会读配置、建目录。
     #[tokio::test]
     async fn the_mesh_directory_is_not_resolved_for_a_rejected_request() {
         let app = Router::new().route(
@@ -665,7 +581,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
-    /// 请求体超过框架上限：照实回 413，形状仍是 spec §3 的。
     #[tokio::test]
     async fn an_oversized_request_body_is_a_413_in_the_api_error_shape() {
         let dir = tempfile::tempdir().unwrap();
@@ -675,12 +590,9 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/api/v1/meshes/batch")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(huge))
-                    .unwrap(),
+                    .header(header::CONTENT_TYPE, "application/json").body(Body::from(huge)).unwrap(),
             )
-            .await
-            .unwrap();
+            .await.unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

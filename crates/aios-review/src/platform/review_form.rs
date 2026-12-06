@@ -1,17 +1,14 @@
 //! `review_forms`（PMS 主单据）生命周期（旧端 `platform_api/review_form.rs` 逐字搬入）。
-//!
 //! SurrealQL 风格对齐 `.cursor/skills/plant-surrealdb` 中的通用约定：
 //! - 只取标量列表时优先 `SELECT VALUE`；
 //! - 逻辑删除用显式 `(deleted IS NONE OR deleted = false)`（旧行无 `deleted` 视为未删）；
 //! - 能用单次 `UPDATE … WHERE` 完成的不要先 `SELECT` 再写（减少往返）。
-//!
 //! 与旧端的差异：
 //! - 旧端在这里自带 `review_forms` 的 DDL（SCHEMAFULL + `idx_form_id UNIQUE`）与进程级预热
 //!   `warm_review_forms_schema`；本仓的表定义统一收在 `rs_surreal/review/review_tables.surql`，
 //!   由 [`super::super::schema::ensure_review_schema`] 在 `fresh_review_db()` 里首次调用时建好，
 //!   这里只保留「schema 尚未就位」的告警口径（[`warn_review_forms_schema_not_ready`]）。
 //! - `review_tasks` 行映射复用 [`super::super::common::TaskRow`]（T2 已按 2.1.4 fork 改写），
-//!   不再自带一份 `TaskRow`。
 //! - 附件文件目录改走 [`crate::host::review_attachments_dir`]（旧端写死
 //!   `assets/review_attachments`；上传落盘与静态服务在本仓都从这一个函数取）。
 
@@ -26,22 +23,16 @@ use super::super::common::{
     record_id_to_string,
 };
 use super::super::schema::review_schema_ready;
-use super::types::{
-    ReviewForm, ReviewFormRow, derive_review_form_status_from_task_status, review_form_from_row,
-};
+use super::types::{ReviewForm, ReviewFormRow, derive_review_form_status_from_task_status, review_form_from_row};
 
 /// `review_tasks` 未软删过滤片段（可选 `bool` 字段：勿单独用 `deleted = false` 排除「字段缺失」旧数据）
 pub const REVIEW_TASK_ACTIVE_SQL: &str = "(deleted IS NONE OR deleted = false)";
 
-// ============================================================================
 // Schema
-// ============================================================================
 
 /// 校审表定义是否已在本进程就位（旧端 `review_forms_schema_ready`；本仓整份 DDL 一次过，
 /// 所以答案与 `review_schema_ready()` 相同）。
-pub fn review_forms_schema_ready() -> bool {
-    review_schema_ready()
-}
+pub fn review_forms_schema_ready() -> bool { review_schema_ready() }
 
 fn warn_review_forms_schema_not_ready(operation: &str) {
     if !review_forms_schema_ready() {
@@ -52,9 +43,7 @@ fn warn_review_forms_schema_not_ready(operation: &str) {
     }
 }
 
-// ============================================================================
 // CRUD
-// ============================================================================
 
 pub async fn get_review_form_by_form_id(form_id: &str) -> anyhow::Result<Option<ReviewForm>> {
     warn_review_forms_schema_not_ready("get_review_form_by_form_id");
@@ -74,10 +63,7 @@ pub async fn get_review_form_by_form_id(form_id: &str) -> anyhow::Result<Option<
     )
     .await
     .map_err(|error| {
-        warn!(
-            "get_review_form_by_form_id SELECT failed: form_id={}, error={}",
-            form_id, error
-        );
+        warn!("get_review_form_by_form_id SELECT failed: form_id={}, error={}", form_id, error);
         error
     })?;
 
@@ -102,7 +88,6 @@ pub async fn ensure_review_form_stub(
         if existing.status == "deleted" {
             anyhow::bail!("form_id={} 对应主单据已删除，禁止重新打开", form_id);
         }
-
         let db = fresh_review_db().await?;
         await_review_query(
             "review.forms.stub_update",
@@ -128,13 +113,9 @@ pub async fn ensure_review_form_stub(
         )
         .await
         .map_err(|error| {
-            warn!(
-                "ensure_review_form_stub UPDATE failed: form_id={}, error={}",
-                form_id, error
-            );
+            warn!("ensure_review_form_stub UPDATE failed: form_id={}, error={}", form_id, error);
             error
         })?;
-
         return get_review_form_by_form_id(form_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("form_id={} 主单据更新后读取失败", form_id));
@@ -169,10 +150,7 @@ pub async fn ensure_review_form_stub(
     )
     .await
     .map_err(|error| {
-        warn!(
-            "ensure_review_form_stub CREATE failed: form_id={}, error={}",
-            form_id, error
-        );
+        warn!("ensure_review_form_stub CREATE failed: form_id={}, error={}", form_id, error);
         error
     })?;
 
@@ -221,8 +199,7 @@ pub async fn sync_review_form_with_task_status(
         .bind(("form_id", form_id.to_string()))
         .bind(("project_id", project_id.unwrap_or_default().trim().to_string()))
         .bind(("requester_id", requester_id.unwrap_or_default().trim().to_string()))
-        .bind(("source", source.trim().to_string()))
-        .bind(("status", form_status)),
+        .bind(("source", source.trim().to_string())).bind(("status", form_status)),
     )
     .await?;
 
@@ -289,9 +266,7 @@ async fn query_review_task_ids_by_form_id(form_id: &str) -> anyhow::Result<Vec<S
         .collect())
 }
 
-async fn query_review_attachment_delete_rows(
-    form_id: &str,
-) -> anyhow::Result<Vec<ReviewAttachmentDeleteRow>> {
+async fn query_review_attachment_delete_rows(form_id: &str) -> anyhow::Result<Vec<ReviewAttachmentDeleteRow>> {
     let db = fresh_review_db().await?;
     let mut response = await_review_query(
         "review.forms.attachment_delete_rows",
@@ -336,7 +311,6 @@ fn remove_review_attachment_file(file_id: &str, file_ext: Option<&str>) -> anyho
         if !candidate.exists() {
             continue;
         }
-
         match fs::remove_file(&candidate) {
             Ok(_) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -474,17 +448,11 @@ pub async fn soft_delete_review_bundle(form_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-// ============================================================================
 // Task lookup by form_id (used by embed_url & workflow_sync)
-// ============================================================================
 
 /// 按 `form_id` 取最近更新的一条**活动**任务的原始行（软删过滤 [`REVIEW_TASK_ACTIVE_SQL`]），
-/// **不**水合附件。这是 `form_id → 活动任务` 的唯一排序口径：`workflow_sync` / `embed_url`
-/// 经 [`find_task_by_form_id`] 走它，`tasks::create_task` 的 form_id 去重也走它，两路对同一组
 /// 重复行永远选中同一条（`docs/plans/2026-09-28-review-workflow-defects-fix-plan.md` D5）。
-pub(crate) async fn find_active_task_row_by_form_id(
-    form_id: &str,
-) -> anyhow::Result<Option<TaskRow>> {
+pub(crate) async fn find_active_task_row_by_form_id(form_id: &str) -> anyhow::Result<Option<TaskRow>> {
     let db = fresh_review_db().await?;
     let mut response = await_review_query(
         "review.forms.find_task_by_form_id",
@@ -508,9 +476,7 @@ pub(crate) async fn find_active_task_row_by_form_id(
 
 /// 按 `form_id` 取最近更新的一条**活动**任务（软删过滤 [`REVIEW_TASK_ACTIVE_SQL`]），并水合附件。
 pub async fn find_task_by_form_id(form_id: &str) -> anyhow::Result<Option<ReviewTask>> {
-    let task = find_active_task_row_by_form_id(form_id)
-        .await?
-        .map(TaskRow::to_review_task);
+    let task = find_active_task_row_by_form_id(form_id).await?.map(TaskRow::to_review_task);
 
     if let Some(task) = task {
         return Ok(Some(hydrate_task_attachments(task).await));

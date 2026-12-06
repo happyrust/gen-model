@@ -1,5 +1,4 @@
 //! Data transfer types shared by the optional legacy generator and manifold boolean helpers.
-//!
 //! Keeping them here prevents production boolean code from importing the retired OCC module.
 
 use aios_core::RefnoEnum;

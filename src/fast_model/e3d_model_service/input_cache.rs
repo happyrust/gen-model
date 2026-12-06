@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -23,7 +22,6 @@ use e3d_model::pipeline::{
 };
 use e3d_model::primitive_instance::canonical_primitive_mesh;
 use e3d_model::transform::dmat4_to_affine4x3;
-use glam::DMat4;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -47,7 +45,6 @@ use crate::fast_model::model_memory_store::{
     ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };
 
-
 use super::{DependencySessions, E3dDbResolver, E3dModelService, PeerSessions, SourceIndex, WINDOW_PLAN_CACHE, WindowPlanSets, scan_index};
 
 pub(crate) static DB_GENERATION_LOCKS: OnceLock<dashmap::DashMap<u32, Arc<Mutex<()>>>> = OnceLock::new();
@@ -66,8 +63,6 @@ pub(crate) type GenerationInputKey = (u32, u32, String);
 
 /// 生成输入缓存的表（ADR-084）：键 `(dbnum, source_sesno, identity)`，**每库最多一条**（同库换 sesno / 换 identity
 /// 就替换——换库 = 换时点，旧条不能再喂），再按**库数**设上限：每条记「最近一次被生成用到」的单调序号，
-/// 命中也刷新（保护的正是「最近在生成的库」这份热度；一窗内同库只刷一次，成本可忽略），库数超过上限时
-/// 最久没用的库整份出。值是 `Arc` 的句柄：被逐出的那份由还握着它的切片继续用完，这里只是不再喂新调用方。
 /// `max_dbnums == 0` = 不限（与 2026-09-22 之前逐位相同）。泛型只为了单测不用开真文件。
 pub(crate) struct DbnumLru<V> {
     pub(crate) entries: HashMap<GenerationInputKey, (V, u64)>,
@@ -98,7 +93,6 @@ impl<V: Clone> DbnumLru<V> {
     }
 
     /// 装入：先把同库的旧条替掉（换 sesno / identity），再按库数上限把最久没用的**别的**库整份出。
-    /// 返回被替 / 被逐的值，调用方在锁外 drop（`DbSet` 的析构要关文件、放元素缓存，不该在缓存锁里做）。
     pub(crate) fn insert(&mut self, key: GenerationInputKey, value: V, max_dbnums: usize) -> Vec<V> {
         let dbnum = key.0;
         let mut displaced: Vec<V> = Vec::new();
@@ -223,7 +217,6 @@ pub(crate) fn build_generation_input(
 }
 
 /// 只给历史用的输入缓存（设计 §1.3，[`HistoricalInputLru`]）：与 `GENERATION_INPUT_CACHE` 分开，
-/// 来回拖动历史会话不会把当前模型那份输入挤掉。
 pub(crate) static HISTORICAL_INPUT_CACHE: OnceLock<HistoricalInputLru<GenerationInput>> = OnceLock::new();
 
 pub(crate) fn historical_input_cache() -> &'static HistoricalInputLru<GenerationInput> {
@@ -253,9 +246,6 @@ where
 }
 
 /// 活服务（非冻结初始化快照）命中缓存 `GenerationInput` 时核对依赖库是否前移：
-/// `latest_source_version_of_file` 自带 `FileStamp` 缓存，文件未动时零盘读；一旦目录库
-/// 在 Paragon 等外部工具里保存了新会话，立即判过期并重建 `DbSet`，防止设计库会话不变时
-/// 复用旧 `DbSet` 里的陈旧目录句柄与元素缓存静默产出旧几何。
 pub(crate) fn dependency_sessions_still_current(
     service: &E3dModelService,
     dependency_sessions: &DependencySessions,
@@ -291,7 +281,6 @@ where
 /// 活服务（非整套冻结初始化快照）命中缓存 `GenerationInput` 时核对预开对等库（如跨库 `COMPRE` 指向的
 /// 对等管道 `DESI` 库）是否前移：`latest_source_version_of_file` 自带 `FileStamp` 缓存，文件未动时零盘读；
 /// 一旦对等库前移（例如 `250132` 删除/改规格并跨库交接 `250104` 重算），立即判过期并重建 `DbSet`，
-/// 避免本库会话不变时静默复用旧对等库句柄产出陈旧几何。
 pub(crate) fn peer_sessions_still_current(
     service: &E3dModelService,
     peer_sessions: &BTreeMap<u32, u32>,
@@ -464,7 +453,6 @@ pub fn generation_input_cache_limits() -> GenerationInputCacheLimits {
 }
 
 /// 生成输入缓存里一份 `DbSet` 的池级元素缓存此刻的体量（d-149 观测用，
-/// `/health.model_cache.element_cache.databases[]`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GenerationInputFootprint {
     pub dbnum: u32,
@@ -482,10 +470,7 @@ pub struct GenerationInputFootprint {
 }
 
 /// 生成输入缓存里每库那份 `DbSet` 的元素缓存体量，按 `dbnum` 升序（d-149 观测用）。
-///
 /// 查时现算、不缓存、不落库：先在缓存锁里把各份 `Arc<DbSet>` 抄出来，再在锁外逐份走它的缓存
-/// （`element_cache_stats`，每份 O(条数)，各库缓存各自的读锁）——`GENERATION_INPUT_CACHE` 那把锁
-/// 不被观测拖住。按观测频率调，别放进生成路径。
 pub fn generation_input_cache_footprint() -> Vec<GenerationInputFootprint> {
     let Some(cache) = GENERATION_INPUT_CACHE.get() else {
         return Vec::new();
@@ -516,18 +501,13 @@ pub fn generation_input_cache_footprint() -> Vec<GenerationInputFootprint> {
 }
 
 /// Drop every cached generation input of one database.
-///
 /// The cache is keyed by `(dbnum, sesno, identity)`; a new entry only replaces
 /// the *same* dbnum's older one, and beyond that the only bound is the dbnum
 /// count limit (`model_generation_input_max_dbnums`, ADR-084, default unbounded),
 /// so an entry can outlive the run that built it for as long as the process
 /// lives.  An initialization run keys its entry by the digest of its frozen
-/// tokens — a key no later service (`from_current`, `from_frozen_source`) asks
-/// for again — which makes the entry dead weight once the run has finished:
 /// one parsed `attlib.dat`, one open `DbSet` over every MDB design file, and
 /// one whole-database owner table per initialized dbnum, held until exit.
-///
-/// Callers still holding an `Arc` clone keep their input alive; the next
 /// `generation_input` for the dbnum rebuilds from the file.  The removed values
 /// are dropped outside the cache lock.  Returns how many entries were removed.
 pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
@@ -553,10 +533,6 @@ pub(crate) struct GenerationInputsReleased {
 }
 
 /// 生成输入缓存整份放掉（`model_idle_release`：生成闲下来之后）。
-///
-/// 与 [`forget_generation_input`] 同一口径：还握着 `Arc` 的调用方照旧用完，下一次 `generation_input` 从文件重开；
-/// 放掉的值在缓存锁外 drop。历史输入缓存与窗口计划缓存不在这里——它们各有各的容量，窗口计划重算一遍是分钟级的，
-/// 闲下来不该顺手丢掉；三份一起清的是 [`forget_all_cached_db_handles`]（共享盘失联时用，那是另一回事）。
 pub(crate) fn forget_all_generation_inputs() -> GenerationInputsReleased {
     let Some(cache) = GENERATION_INPUT_CACHE.get() else {
         return GenerationInputsReleased::default();
@@ -574,8 +550,6 @@ pub(crate) fn forget_all_generation_inputs() -> GenerationInputsReleased {
 }
 
 /// 目录库前移后，主动逐出所有在其 `dependency_sessions` 里打开过这些目录库的
-/// `GENERATION_INPUT_CACHE` / `HISTORICAL_INPUT_CACHE` / `WINDOW_PLAN_CACHE` 条目。
-/// 被逐出的 `DbSet` 一律在缓存锁外 drop，释放旧目录句柄与元素缓存。
 pub(crate) fn forget_generation_inputs_for_catalogues(stale_catalogues: &[u32]) -> usize {
     if stale_catalogues.is_empty() {
         return 0;
@@ -617,8 +591,6 @@ pub(crate) fn forget_generation_inputs_for_catalogues(stale_catalogues: &[u32]) 
 }
 
 /// 对等设计库（例如被支撑的管道库 `250132`）前移并触发跨库交接后，主动逐出所有在其 `peer_sessions` 里
-/// 预开过该库的 `GENERATION_INPUT_CACHE` / `HISTORICAL_INPUT_CACHE` / `WINDOW_PLAN_CACHE` 条目。
-/// 被逐出的 `DbSet` 一律在缓存锁外 drop，释放旧对等库句柄与元素缓存。
 pub(crate) fn forget_generation_inputs_for_peer_db(peer_dbnum: u32) -> usize {
     let mut dropped_total = 0usize;
     if let Some(cache) = GENERATION_INPUT_CACHE.get() {
@@ -652,7 +624,6 @@ pub(crate) fn forget_generation_inputs_for_peer_db(peer_dbnum: u32) -> usize {
 }
 
 /// 释放模型生成输入缓存与窗口计划缓存里持有的 `DbSet`（共享盘失联 / 重挂时调用，
-/// 避免 Windows SMB2 客户端把已断开的文件句柄钉在内核缓存里导致重连后读到陈旧会话）。
 pub fn forget_all_cached_db_handles() -> usize {
     let mut dropped_total = 0usize;
     if let Some(cache) = GENERATION_INPUT_CACHE.get() {
@@ -695,7 +666,6 @@ pub(crate) fn db_generation_lock(dbnum: u32) -> Arc<Mutex<()>> {
 
 /// Serializes the final durable-watermark fence with every current-model
 /// generation for this database. The write-behind worker holds it only for the
-/// last pending check and the short control-plane transaction.
 pub(crate) async fn lock_db_generation(dbnum: u32) -> tokio::sync::OwnedMutexGuard<()> {
     db_generation_lock(dbnum).lock_owned().await
 }
@@ -709,7 +679,6 @@ pub(crate) fn try_lock_db_generation(
 
 /// 把一段同步的 CPU 活从 tokio 工作线程上让出去，**借用照常**（不必 `'static`，这是不走
 /// `spawn_blocking` 的原因：单元级发布的生产方借着 `&E3dModelService` 与两端 `DbSet`）。
-///
 /// 多线程运行时走 `block_in_place`：当前工作线程转成阻塞线程、别的任务照跑；`current_thread`
 /// 运行时（`#[tokio::test]`）与运行时之外就地跑——`block_in_place` 在那两处会 panic。
 /// 让出的只是线程，调用方手里的锁（`db_generation_lock`）照握着。

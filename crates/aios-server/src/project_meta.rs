@@ -1,12 +1,10 @@
 //! `/api/v1/project/meta*`：部署面板「项目管理」页的后端（ADR-108）。
-//!
 //! - `GET /project/meta`：Meta 阶段的库（SYST / COMM / MISC / GLB / GLOB / DICT）逐行的文件、水位、写状态、
 //!   队列行与按 noun 计数。不走 `dbnum_statuses` 全量（那要扫整个工程的库文件）：名单取登记表里 Meta 类型的行，
 //!   文件最新会话只读这些库自己的文件头。
 //! - `GET /project/meta/{dbnum}/elements`：一个 Meta 库在库里的元素，一页，带属性；口令一类的属性键不出。
 //! - `POST /project/meta/reinitialize`：一次排好若干 Meta 库的人工重新解析（缺省全部），清库仍在 worker 冻结点做；
 //!   队列暂停时照样出队（[`aios_database::data_interface::batch_queue::is_manual_meta_reinit`]）。
-//!
 //! 读查询都带显式 `db` 参数（生产传 `SUL_DB`），供 `mem://` 隔离测试。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -43,10 +41,7 @@ const MAX_VALUE_ITEMS: usize = 64;
 const MAX_VALUE_CHARS: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct NounCount {
-    pub noun: String,
-    pub rows: u64,
-}
+pub(crate) struct NounCount { pub noun: String, pub rows: u64, }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct MetaWriteState {
@@ -163,15 +158,9 @@ fn owner_or<'a>(owner_project: &'a str, fallback: &'a str) -> &'a str {
     }
 }
 
-async fn budgeted<T>(
-    what: &str,
-    read: impl std::future::Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<T> {
+async fn budgeted<T>(what: &str, read: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
     tokio::time::timeout(READ_BUDGET, read).await.map_err(|_| {
-        anyhow::anyhow!(
-            "{what}超过 {} 秒没有回音（库连接可能断了）",
-            READ_BUDGET.as_secs()
-        )
+        anyhow::anyhow!("{what}超过 {} 秒没有回音（库连接可能断了）", READ_BUDGET.as_secs())
     })?
 }
 
@@ -309,17 +298,13 @@ async fn attributes_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Result<Vec
 }
 
 /// 一批元素的属性行：元素没有属性行时那一格是空表；回来的行数与元素数对不上时按属性里的 REFNO 归位，
-/// 归不上的也是空表。
 async fn attribute_chunk_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Result<Vec<NamedAttrMap>> {
     let ids = refnos
         .iter()
         .map(|refno| format!("pe:⟨{refno}⟩"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>().join(", ");
     let mut response = db
-        .query(format!("SELECT VALUE refno.* FROM [{ids}];"))
-        .await?
-        .check()?;
+        .query(format!("SELECT VALUE refno.* FROM [{ids}];")).await?.check()?;
     let value: surrealdb::Value = response.take(0)?;
     let rows: Vec<surrealdb::sql::Value> = value
         .into_inner()
@@ -409,10 +394,7 @@ pub(crate) async fn elements_on(
 
 /// 这些库文件头上此刻的最新会话（`/dbnums` 全量形态那一格同一个函数，按文件长度 + 修改时刻记忆）。
 /// 读不到的库不在表里，调用方退回登记表里上次扫描的观察值。
-async fn live_file_latest(
-    libraries: &[DbnumState],
-    warnings: &mut Vec<String>,
-) -> HashMap<u32, i32> {
+async fn live_file_latest(libraries: &[DbnumState], warnings: &mut Vec<String>) -> HashMap<u32, i32> {
     let files: Vec<(u32, String, String)> = libraries
         .iter()
         .filter(|state| !state.file_path.trim().is_empty())
@@ -473,9 +455,7 @@ pub async fn project_meta(
             "warnings": ["读透形态（store_mode = mem）不摄入数据：库里没有必备数据可看，也没有可重新初始化的"],
         })));
     }
-    let registered = budgeted("读登记表", DbnumState::list_registered())
-        .await
-        .map_err(ApiError::from_domain)?;
+    let registered = budgeted("读登记表", DbnumState::list_registered()).await.map_err(ApiError::from_domain)?;
     let meta = meta_states(registered);
     let mut warnings = Vec::new();
     let scope = match state.mgr.update_scope(Some(&identity.mdb)).await {
@@ -531,10 +511,7 @@ pub async fn project_meta(
                 .and_then(|counts| counts.remove(&library.dbnum));
             MetaLibrary {
                 dbnum: library.dbnum,
-                file_latest_sesno: live
-                    .get(&library.dbnum)
-                    .copied()
-                    .unwrap_or(library.file_latest_sesno),
+                file_latest_sesno: live.get(&library.dbnum).copied().unwrap_or(library.file_latest_sesno),
                 applied_sesno: library.applied_sesno,
                 applied_sesno_time: library.applied_sesno_time,
                 initialized: library.initialized,
@@ -593,16 +570,10 @@ pub async fn project_meta_elements(
 ) -> Result<Json<Value>, ApiError> {
     resolve_identity(
         &state,
-        &ProjectReq {
-            project: req.project.clone(),
-            mdb: req.mdb.clone(),
-            namespace: req.namespace.clone(),
-        },
+        &ProjectReq { project: req.project.clone(), mdb: req.mdb.clone(), namespace: req.namespace.clone(), },
     )?;
     if aios_database::options::data_face().is_read_through() {
-        return Err(ApiError::conflict(
-            "读透形态（store_mode = mem）不摄入数据，库里没有元素可读",
-        ));
+        return Err(ApiError::conflict("读透形态（store_mode = mem）不摄入数据，库里没有元素可读"));
     }
     let library = budgeted("读登记表", DbnumState::read(dbnum))
         .await
@@ -628,12 +599,8 @@ pub async fn project_meta_elements(
         .map(str::to_lowercase);
     let limit = req.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let start = req.start.unwrap_or(0);
-    let page = budgeted(
-        "读元素",
-        elements_on(&SUL_DB, dbnum, noun.as_deref(), q.as_deref(), start, limit),
-    )
-    .await
-    .map_err(ApiError::from_domain)?;
+    let page = budgeted("读元素", elements_on(&SUL_DB, dbnum, noun.as_deref(), q.as_deref(), start, limit))
+    .await.map_err(ApiError::from_domain)?;
     Ok(Json(json!({
         "dbnum": dbnum,
         "db_type": library.db_type,
@@ -684,15 +651,12 @@ pub(crate) fn pick_reinitialize_targets(
         }
     };
     if targets.is_empty() {
-        return Err(
-            "没有可重新初始化的必备数据库：登记表里还没有 Meta 库（后端启动重扫做完之后再试）".into(),
-        );
+        return Err("没有可重新初始化的必备数据库：登记表里还没有 Meta 库（后端启动重扫做完之后再试）".into());
     }
     Ok(targets)
 }
 
 /// POST /api/v1/project/meta/reinitialize — 批量人工重新解析 Meta 库（ADR-108）。
-///
 /// 一次扫描、一次入队，走 `/dbnums/{dbnum}/data/reinitialize` 同一条路（`reinitialize = true`）；回执与
 /// `/update/execute` 同形。名单里有非 Meta 库或被排除的库 → 400；读透形态 → 409。
 pub async fn project_meta_reinitialize(
@@ -701,18 +665,10 @@ pub async fn project_meta_reinitialize(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let identity = resolve_identity(&state, &req.identity)?;
     if aios_database::options::data_face().is_read_through() {
-        return Err(ApiError::conflict(
-            "read-through data face has no ingested data to reinitialize",
-        ));
+        return Err(ApiError::conflict("read-through data face has no ingested data to reinitialize"));
     }
-    let registered = budgeted("读登记表", DbnumState::list_registered())
-        .await
-        .map_err(ApiError::from_domain)?;
-    let scope = state
-        .mgr
-        .update_scope(Some(&identity.mdb))
-        .await
-        .map_err(ApiError::from_domain)?;
+    let registered = budgeted("读登记表", DbnumState::list_registered()).await.map_err(ApiError::from_domain)?;
+    let scope = state.mgr.update_scope(Some(&identity.mdb)).await.map_err(ApiError::from_domain)?;
     let eligible: BTreeSet<u32> = meta_states(registered)
         .into_iter()
         .filter(|library| {
@@ -728,8 +684,7 @@ pub async fn project_meta_reinitialize(
         })
         .map(|library| library.dbnum)
         .collect();
-    let dbnums = pick_reinitialize_targets(&eligible, req.dbnums.as_deref())
-        .map_err(ApiError::bad_request)?;
+    let dbnums = pick_reinitialize_targets(&eligible, req.dbnums.as_deref()).map_err(ApiError::bad_request)?;
     let mut receipt = state
         .mgr
         .enqueue_manual_update_with(
@@ -775,15 +730,8 @@ mod tests {
     #[test]
     fn reinitialize_targets_default_to_all_and_reject_anything_else() {
         let eligible: BTreeSet<u32> = [8001, 8189, 8190, 8191].into_iter().collect();
-        assert_eq!(
-            pick_reinitialize_targets(&eligible, None).unwrap(),
-            [8001, 8189, 8190, 8191]
-        );
-        assert_eq!(
-            pick_reinitialize_targets(&eligible, Some(&[8191, 8191, 8001])).unwrap(),
-            [8001, 8191],
-            "去重、升序"
-        );
+        assert_eq!(pick_reinitialize_targets(&eligible, None).unwrap(), [8001, 8189, 8190, 8191]);
+        assert_eq!(pick_reinitialize_targets(&eligible, Some(&[8191, 8191, 8001])).unwrap(), [8001, 8191], "去重、升序");
         let error = pick_reinitialize_targets(&eligible, Some(&[8191, 7997])).unwrap_err();
         assert!(error.contains("7997"), "{error}");
         assert!(pick_reinitialize_targets(&BTreeSet::new(), None).is_err());
@@ -791,7 +739,6 @@ mod tests {
 
     #[test]
     fn password_like_attributes_never_leave_the_server() {
-        // 样例工程里真实的键名：USER 的 PASS、PASEXT，USWL 的 LCKPSW
         for key in ["PASS", "PASEXT", "LCKPSW", "PASSWORD", "passw", "USRPWD", "PSWD", "SECRET", "Token"] {
             assert!(is_redacted_key(key), "{key}");
         }
@@ -848,10 +795,7 @@ mod tests {
              RELATE pe:⟨8191_2⟩->pe_owner:[pe:⟨8191_1⟩, 0]->pe:⟨8191_1⟩; \
              RELATE pe:⟨8191_3⟩->pe_owner:[pe:⟨8191_1⟩, 1]->pe:⟨8191_1⟩;",
         )
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
+        .await.unwrap().check().unwrap();
     }
 
     #[tokio::test]
@@ -887,20 +831,16 @@ mod tests {
             assert!(!item.attributes.contains_key("PASS"), "{item:?}");
         }
         assert_eq!(page.redacted, ["PASS"], "USER 元数据里有 PASS，解得开、然后被隐去");
-
         let second = elements_on(&db, 8191, Some("USER"), None, 1, 1).await.unwrap();
         assert_eq!(second.total, 2);
         assert_eq!(second.items.len(), 1);
         assert_eq!(second.items[0].name, "/BOB");
-
         let searched = elements_on(&db, 8191, None, Some("ali"), 0, 50).await.unwrap();
         assert_eq!(searched.total, 1);
         assert_eq!(searched.items[0].refno, "8191_3");
-
         let world = elements_on(&db, 8191, Some("WORL"), None, 0, 50).await.unwrap();
         assert_eq!(world.items[0].owner, None, "库顶没有父");
         assert!(world.items[0].attributes.is_empty(), "没有属性行就是空表");
-
         let none = elements_on(&db, 8191, Some("NOPE"), None, 0, 50).await.unwrap();
         assert_eq!(none.total, 0);
         assert!(none.items.is_empty());
@@ -919,7 +859,6 @@ mod tests {
     }
 
     /// 总数和这一页用同一组条件：库上有 `pe_dbnum_noun` 时，墓碑和名称搜索也得算进去（真机 USER 里搜 ACCO
-    /// 曾是「第 1–1 条，共 38 条」）。
     #[tokio::test]
     async fn totals_follow_every_filter_on_a_db_with_the_production_index() {
         let db = mem_db_with_pe_index().await;
@@ -956,12 +895,10 @@ mod tests {
 
     /// 一页一页往后翻：每个元素正好出现一次，顺序和一次取全一样。2.1.4 在 `pe_dbnum_noun` 上做
     /// `ORDER BY … LIMIT … START` 先按索引顺序截再排序，第一页就不对；没有名字的元素并列，先后也不固定
-    /// （真机 SYST 每页 50 翻完 1207 个重了 195 个）。
     #[tokio::test]
     async fn paging_walks_every_element_once_in_name_order_on_a_db_with_the_production_index() {
         let db = mem_db_with_pe_index().await;
         let mut sql = String::new();
-        // 名称的先后和记录号反着排：按索引顺序截前几行就会拿错
         for i in 1..=24 {
             sql.push_str(&format!(
                 "CREATE pe:⟨8191_{i}⟩ CONTENT {{ name: '/U{:02}', noun: 'USER', dbnum: 8191, sesno: 1, deleted: false }};",
@@ -969,9 +906,7 @@ mod tests {
             ));
         }
         for i in 25..=32 {
-            sql.push_str(&format!(
-                "CREATE pe:⟨8191_{i}⟩ CONTENT {{ noun: 'USER', dbnum: 8191, sesno: 1, deleted: false }};"
-            ));
+            sql.push_str(&format!("CREATE pe:⟨8191_{i}⟩ CONTENT {{ noun: 'USER', dbnum: 8191, sesno: 1, deleted: false }};"));
         }
         db.query(sql).await.unwrap().check().unwrap();
         for noun in [Some("USER"), None] {

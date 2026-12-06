@@ -1,6 +1,5 @@
 use super::*;
 
-
 fn seq(kinds: &[IncomingKind]) -> NetOp {
     let mut net: Option<NetOp> = None;
     for &k in kinds {
@@ -9,24 +8,11 @@ fn seq(kinds: &[IncomingKind]) -> NetOp {
     net.expect("non-empty sequence")
 }
 
-
-// -----------------------------------------------------------------------
-// Phase 3: delivery-unit resolution / rollup (plan 阶段 3 最小检查)
-// -----------------------------------------------------------------------
-
-fn r(n: u64) -> RefnoEnum {
-    RefnoEnum::from(RefU64((1u64 << 32) | n))
-}
-
+fn r(n: u64) -> RefnoEnum { RefnoEnum::from(RefU64((1u64 << 32) | n)) }
 
 fn owner_node(owner: Option<RefnoEnum>, noun: &str) -> OwnerNode {
-    OwnerNode {
-        owner,
-        noun: noun.to_string(),
-        name: String::new(),
-    }
+    OwnerNode { owner, noun: noun.to_string(), name: String::new(), }
 }
-
 
 /// Base-only snapshot from `(refno, owner, noun)` triples (owner `None` = top).
 fn base_snap(edges: &[(u64, Option<u64>, &str)]) -> OwnershipSnapshot {
@@ -34,21 +20,10 @@ fn base_snap(edges: &[(u64, Option<u64>, &str)]) -> OwnershipSnapshot {
     for &(refno, owner, noun) in edges {
         base.insert(r(refno), owner_node(owner.map(r), noun));
     }
-    OwnershipSnapshot {
-        base,
-        overlay: HashMap::new(),
-        deleted_post: HashSet::new(),
-        ref_reversal: HashMap::new(),
-    }
+    OwnershipSnapshot { base, overlay: HashMap::new(), deleted_post: HashSet::new(), ref_reversal: HashMap::new(), }
 }
 
-
-/// `base_snap` plus a reverse-reference index (ADR-003): each
-/// `(referenced_refno, &[referrer_refnos])` pair seeds `ref_reversal`.
-fn snap_with_refs(
-    edges: &[(u64, Option<u64>, &str)],
-    refs: &[(u64, &[u64])],
-) -> OwnershipSnapshot {
+fn snap_with_refs(edges: &[(u64, Option<u64>, &str)], refs: &[(u64, &[u64])]) -> OwnershipSnapshot {
     let mut snap = base_snap(edges);
     for &(referenced, referrers) in refs {
         snap.ref_reversal
@@ -57,20 +32,11 @@ fn snap_with_refs(
     snap
 }
 
-
 fn change(refno: u64, net: NetOp, model_affecting: bool) -> NetChangeDetail {
-    NetChangeDetail {
-        refno: r(refno),
-        net,
-        model_affecting,
-    }
+    NetChangeDetail { refno: r(refno), net, model_affecting, }
 }
 
-
-fn default_unit_types() -> Vec<String> {
-    resolve_delivery_unit_types(&[])
-}
-
+fn default_unit_types() -> Vec<String> { resolve_delivery_unit_types(&[]) }
 
 fn unit_of<'a>(units: &'a [DeliveryUnitSummary], refno: u64) -> &'a DeliveryUnitSummary {
     let key = r(refno).to_pdms_str();
@@ -80,9 +46,6 @@ fn unit_of<'a>(units: &'a [DeliveryUnitSummary], refno: u64) -> &'a DeliveryUnit
         .unwrap_or_else(|| panic!("missing unit {key}"))
 }
 
-
-/// Collect the stored edges visible from `frontier`, recording every queried
-/// element so a test can assert the loader's query pattern.
 fn fake_ref_rev(
     stored: &[(RefnoEnum, RefnoEnum)],
     queried: &mut Vec<RefnoEnum>,
@@ -96,12 +59,8 @@ fn fake_ref_rev(
         .collect()
 }
 
-
-// -----------------------------------------------------------------------
 // ADR-003 B1: reverse-reference extraction (pure core, feeds `ref_reversal`)
-// -----------------------------------------------------------------------
 
-/// Build a NamedAttrMap from `(attr_name, target_refno)` element-ref pairs.
 fn ref_attmap(entries: &[(&str, RefnoEnum)]) -> NamedAttrMap {
     let mut m = NamedAttrMap::default();
     for &(name, target) in entries {
@@ -109,11 +68,6 @@ fn ref_attmap(entries: &[(&str, RefnoEnum)]) -> NamedAttrMap {
     }
     m
 }
-
-
-// -----------------------------------------------------------------------
-// Phase 4: manual execution + per-unit pending retry (plan 阶段 4 最小检查)
-// -----------------------------------------------------------------------
 
 fn batch(dbnum: u32, status: BatchStatus) -> DataBatchResult {
     DataBatchResult {
@@ -137,7 +91,6 @@ fn batch(dbnum: u32, status: BatchStatus) -> DataBatchResult {
     }
 }
 
-
 fn unit_result(root: u64, status: UnitGenStatus) -> ModelUnitResult {
     ModelUnitResult {
         dbnum: 1,
@@ -159,7 +112,6 @@ fn unit_result(root: u64, status: UnitGenStatus) -> ModelUnitResult {
     }
 }
 
-
 fn unit_task(dbnum: u32, root: u64, end_sesno: i32, attempts: u32) -> UnitTask {
     UnitTask {
         dbnum,
@@ -174,24 +126,17 @@ fn unit_task(dbnum: u32, root: u64, end_sesno: i32, attempts: u32) -> UnitTask {
     }
 }
 
-
 async fn mem_db(label: &str) -> surrealdb::Surreal<surrealdb::engine::any::Any> {
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("manual_update").use_db(label).await.unwrap();
     db
 }
 
-
 async fn seed(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, sql: &str) {
     db.query(sql).await.unwrap().check().unwrap();
 }
 
-
-/// 指向 `db` 的任务环境：数据面形态由用例给，配置取默认值。
-fn mem_env(
-    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-    data_face: crate::options::DataFace,
-) -> TaskEnv<'_> {
+fn mem_env(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, data_face: crate::options::DataFace) -> TaskEnv<'_> {
     use crate::fast_model::model_db_adapter::{PersistMedium, PersistTarget};
     static DB_OPTION: std::sync::OnceLock<aios_core::options::DbOption> =
         std::sync::OnceLock::new();

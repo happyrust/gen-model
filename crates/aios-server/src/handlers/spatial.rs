@@ -1,30 +1,19 @@
-#![allow(unused_imports)]
 use std::str::FromStr;
-use std::time::Duration;
 
 use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Context;
 use axum::Json;
-use axum::body::Body;
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use aios_database::data_interface::initialization_phase::InitializationNotReady;
-use aios_database::data_interface::on_demand_model::{
-    ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
-};
-use aios_database::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
-use crate::{ApiError, AppState, ServiceIdentity};
+use aios_database::fast_model::{spatial_clearance, spatial_query, surface_clearance};
+use crate::{ApiError, AppState};
 use super::*;
 
-
 /// `GET /api/v1/spatial/nearby[/refnos]` 的 query 串：身份三格 + 查询参数原文。
-///
 /// 查询参数全部按字串收、由 `spatial_query::SpatialQueryParams::parse` 解析：`serde(flatten)`
-/// 之下 urlencoded 会把每个值先缓冲成字串，数字字段直接标 `f32` / `usize` 会在反序列化时报
 /// 「invalid type: string」；自己解还能给出中文错误信息。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialNearbyReq {
@@ -35,10 +24,6 @@ pub struct SpatialNearbyReq {
 }
 
 /// `spatial/*` 的错误：`ApiError` 之外多一档「空间树未就绪」（spec §4.13）。
-///
-/// 统一信封从此也能带 `detail` 与 `Retry-After`（跨库依赖分型要用），所以当初单独
-/// 成型的两条理由只剩一条：这一档的退避时长是 `spatial_query::RETRY_AFTER_SECS`，
-/// 不是统一信封那个固定的 2 秒。要合回去就得先让 `ApiError` 带得动自己的时长。
 #[derive(Debug)]
 pub enum SpatialApiError {
     Api(ApiError),
@@ -106,7 +91,6 @@ impl IntoResponse for SpatialApiError {
 /// `source_mode=bran_centerline` 的预取：BRAN 的真实中心线来自 E3D 库（`mbd::branch_query`，
 /// 与 `/api/mbd/v2/pipe` 同一份成员序 + 隐式管身），读盘要落在 `spawn_blocking` 里、并且必须在
 /// 拿树的读锁**之前**读完——查询流水线整段都在锁内跑，不能在那里等 I/O。
-///
 /// 其它 `source_mode` 直接给 `None`，一次库都不读。
 pub(crate) async fn prepare_centerline(
     source_mode: spatial_query::SourceMode,
@@ -267,7 +251,6 @@ pub async fn spatial_nearby(
 }
 
 /// 目标是 refno 就给它，点模式没有 refno。中心线模式下的「必须给 refno」由参数解析挡，
-/// 这里不重复判。
 pub(crate) fn branch_of(params: &spatial_query::SpatialQueryParams) -> Option<RefU64> {
     match params.target {
         spatial_query::Target::Refno(refno) => Some(refno),
@@ -313,7 +296,6 @@ pub async fn spatial_nearby_branches(
 /// GET /api/v1/spatial/rooms — 在册房间清单 + 房间体制此刻的状态（spec §4.13.4；plant3d-web ADR 0067 / 计划 2026-09-20）。
 /// 给抽屉「按房间过滤」画可搜索下拉：`status` 不是 `ready` / `degraded` 时清单为空、`reason` 说为什么，客户端整块收起。
 /// 只过身份门、只读常驻房间模型，不看空间树状态、不碰 `GLOBAL_AABB_TREE`；名字经 `DirectTreeService::name_of` 只对在册房间补（百级）。
-///
 /// `member_counts=1`（缺省关，Spec 038）：再按库里的归属关系数出每间房的构件数（`rooms[].member_count`），并给出
 /// `member_counts`（数没数成、用时、没计入的几类、还欠着重算的库）。要读库、慢几秒（样例工程 4 – 6 秒，封顶 15 秒），所以要了才数；关着时响应逐字节不变。
 /// 没有清单可给（`status` 不是 `ready` / `degraded`）时不数，`member_counts` 这个键也不出现。
@@ -519,11 +501,7 @@ pub struct SpatialSurfaceClearanceReq {
 
 /// GET /api/v1/spatial/surface-clearance — 一对构件（典型是选中构件 × 选中的墙）用两侧真实三角
 /// 网格算外表面最近距离与两侧最近点，命中墙主面时附一条沿法向的垂距射线（plant3d-web
-/// `docs/plans/2026-09-17-component-to-wall-surface-clearance-plan.md`，决策 d-428）。
-///
 /// 只读：网格来自磁盘 `.mesh` + `inst_relate` / `tubi_relate` 行，不碰 `GLOBAL_AABB_TREE`。
-/// 404 `not_found`（detail.reason = `no_model_mesh`）：任一侧没有模型面行或网格文件；
-/// 422 `precondition`（detail.reason = `target_not_wall`）：`target_kind=wall` 而目标不在墙族。
 pub async fn spatial_surface_clearance(
     State(state): State<AppState>,
     Query(request): Query<SpatialSurfaceClearanceReq>,

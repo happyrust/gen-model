@@ -26,13 +26,9 @@ pub fn register_hook(hook: Arc<dyn HttpServerHook>) {
     let _ = HOOK.set(hook);
 }
 
-pub fn is_registered() -> bool {
-    HOOK.get().is_some()
-}
+pub fn is_registered() -> bool { HOOK.get().is_some() }
 
-pub fn handoff_deadline() -> Option<std::time::Instant> {
-    HOOK.get().and_then(|hook| hook.handoff_deadline())
-}
+pub fn handoff_deadline() -> Option<std::time::Instant> { HOOK.get().and_then(|hook| hook.handoff_deadline()) }
 
 pub fn effective_http_api_addr(configured: Option<&str>, server_release_ip: &str) -> String {
     if let Some(hook) = HOOK.get() {

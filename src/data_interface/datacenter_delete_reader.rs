@@ -1,26 +1,17 @@
 //! 交付删除记录（`datacenter_delete`）的只读读者——`GET /api/v1/datacenter/deletes` 的数据面
 //! （spec §4.14；plant-ui #1 的对外口，2026-09-23 用户拍板）。
-//!
 //! 拍板的三条：对外口放 gen-model、**只读**、不带 `instance_code`——那是 rs-server
 //! `change_name_into_illegal` 的编码规则，本仓不复制（plan 2026-09-22 D3），调用方拿 `name`
 //! 原文自己编；鉴权同 `/api/v1`。gen-model 对这张表仍**只写不删**（D7）：本模块一条 `DELETE`
 //! 都没有，删者仍是 rs-server（中台 `remove-apply` 成功之后）。
-//!
 //! 每行多带 `published`（`datacenter_version:{refno}` 有没有行）与 `published_status`（那行的
 //! `status`）。最新 issue #1 要求写事件前先确认版本行存在，因此新写入正常恒为 `published=true`；
 //! 这两格继续兼容旧数据和异常诊断。过滤条件全是字面量（refno 先解成 [`RefU64`] 再渲成 `pe:⟨…⟩`、`reason` 只认两个
-//! 枚举、时间先解成 `DateTime<Utc>` 再渲成 `d'…'`、其余是整数），没有拼进去的原文字串。
-//!
 //! 模型中心「待删除节点」页签（gen-model #94）另有一条按 SITE → ZONE 计数的聚合
 //! [`delete_record_tree`]（`GET /api/v1/datacenter/deletes/tree`，spec §4.14.1）：单元一级仍走
-//! [`list_delete_records`]（按 ZONE 或「未归属区域」筛、分页），不另开接口。
-//!
-//! 每行另带名称口径（ADR-098，#138）的「已被接替」：记录所在的库里，现在（`pe`，没有软删的行）有一个叫这个旧位号、
-//! 类型相同、有真实名字的单元，而且它的参考号与记录上的不同。删除、改名两种原因都算；读的时候现算，不落库。
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use aios_core::pdms_types::{RefU64, RefnoEnum};
 use anyhow::Context;
@@ -83,7 +74,6 @@ pub struct DeleteRecordFilter {
     /// `dbnum` 同用才有意义（HTTP 口缺 `dbnum` 回 400）。
     pub since_sesno: Option<u32>,
     /// 只要 `sesno_time >= from` 的行（含）。按真实时刻比，不按文本比：存的文本带什么时区都对。
-    /// 带了 `from` / `to` 任一个，`sesno_time` 为空的行就不出。
     pub from: Option<DateTime<Utc>>,
     /// 只要 `sesno_time < to` 的行（不含）：与 `from` 组成半开区间，按天 / 按周连着查不重不漏。
     pub to: Option<DateTime<Utc>>,
@@ -114,9 +104,7 @@ impl DeleteRecordFilter {
                 .zone_refnos
                 .iter()
                 .filter(|zone| seen.insert(**zone))
-                .map(RefU64::to_pe_key)
-                .collect::<Vec<_>>()
-                .join(", ");
+                .map(RefU64::to_pe_key).collect::<Vec<_>>().join(", ");
             conditions.push(format!("zone_refno IN [{zones}]"));
         }
         if self.zone_unassigned {
@@ -136,10 +124,7 @@ impl DeleteRecordFilter {
             conditions.push("sesno_time != NONE".to_string());
         }
         if let Some(from) = self.from {
-            conditions.push(format!(
-                "<datetime> sesno_time >= {}",
-                datetime_literal(from)
-            ));
+            conditions.push(format!("<datetime> sesno_time >= {}", datetime_literal(from)));
         }
         if let Some(to) = self.to {
             conditions.push(format!("<datetime> sesno_time < {}", datetime_literal(to)));
@@ -287,7 +272,6 @@ struct PeIdRow {
 
 /// 记录 → 接替它的新单元（名称口径，#138）：同库、`pe` 里没有软删、名称就是记录上的旧位号、类型相同、参考号不同。
 /// 旧位号不是真实名字（空、自动命名）的记录不会被接替。按（库号, 类型）分组点查 `pe`（走 `pe_dbnum_noun`），
-/// 名称用绑定参数。同一个旧位号对到多个候选时取参考号最小的那个。
 pub async fn superseded_by_of(
     db: &Surreal<Any>,
     records: impl Iterator<Item = RecordIdentity>,
@@ -301,19 +285,14 @@ pub async fn superseded_by_of(
         {
             continue;
         }
-        groups
-            .entry((record.dbnum, record.noun.clone()))
-            .or_default()
-            .push(record);
+        groups.entry((record.dbnum, record.noun.clone())).or_default().push(record);
     }
     let mut out = HashMap::new();
     for ((dbnum, noun), records) in groups {
         let names: Vec<String> = records
             .iter()
             .map(|record| record.name.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+            .collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let mut by_name: HashMap<String, Vec<RefU64>> = HashMap::new();
         for chunk in names.chunks(NAME_LOOKUP_CHUNK) {
             let rows: Vec<PeIdRow> = db
@@ -324,12 +303,7 @@ pub async fn superseded_by_of(
                 .bind(("dbnum", i64::from(dbnum)))
                 .bind(("noun", noun.clone()))
                 .bind(("names", chunk.to_vec()))
-                .await
-                .context("查接替的新单元传输失败")?
-                .check()
-                .context("查接替的新单元语句失败")?
-                .take(0)
-                .context("解接替的新单元")?;
+                .await.context("查接替的新单元传输失败")?.check().context("查接替的新单元语句失败")?.take(0).context("解接替的新单元")?;
             for row in rows {
                 if let Some(name) = row.name {
                     by_name.entry(name).or_default().push(row.id.refno());
@@ -385,20 +359,14 @@ pub async fn list_delete_records_with(
             .query(filter.all_sql())
             .await
             .context("读 datacenter_delete 传输失败")?
-            .check()
-            .context("读 datacenter_delete 语句失败")?
-            .take(0)
-            .context("解 datacenter_delete 行")?;
+            .check().context("读 datacenter_delete 语句失败")?.take(0).context("解 datacenter_delete 行")?;
         let total = rows.len();
         (rows, total)
     } else {
         let mut response = db
             .query(filter.page_sql())
             .query(filter.count_sql())
-            .await
-            .context("读 datacenter_delete 传输失败")?
-            .check()
-            .context("读 datacenter_delete 语句失败")?;
+            .await.context("读 datacenter_delete 传输失败")?.check().context("读 datacenter_delete 语句失败")?;
         let rows: Vec<RawRow> = response.take(0).context("解 datacenter_delete 行")?;
         let counts: Vec<CountRow> = response.take(1).context("解 datacenter_delete 总数")?;
         (rows, counts.first().map(|row| row.n).unwrap_or(0))
@@ -440,13 +408,7 @@ pub async fn list_delete_records_with(
         })
         .collect::<Vec<_>>();
     let has_more = filter.start + items.len() < total;
-    Ok(DeleteRecordsPage {
-        items,
-        total,
-        start: filter.start,
-        limit,
-        has_more,
-    })
+    Ok(DeleteRecordsPage { items, total, start: filter.start, limit, has_more, })
 }
 
 /// `datacenter_version:{refno}` 的 `status`：有行 → `Some(status)`（`status` 字段缺 → `Some(None)`），
@@ -464,18 +426,14 @@ async fn published_status_of(
         let keys = chunk
             .iter()
             .map(|refno| refno.to_table_key(DATACENTER_VERSION))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>().join(", ");
         let rows: Vec<PublishedRow> = db
             .query(format!(
                 "SELECT id, status FROM [{keys}] WHERE record::exists(id);"
             ))
             .await
             .context("读 datacenter_version 传输失败")?
-            .check()
-            .context("读 datacenter_version 语句失败")?
-            .take(0)
-            .context("解 datacenter_version 行")?;
+            .check().context("读 datacenter_version 语句失败")?.take(0).context("解 datacenter_version 行")?;
         for row in rows {
             out.insert(row.id.refno(), row.status);
         }
@@ -502,7 +460,6 @@ pub struct DeleteRecordTree {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteTreeSite {
     /// ZONE 的 owner（`noun = SITE`）`a/b`；`null` = 这一组 ZONE 认不出所属 SITE（`pe` 里没有 ZONE 那一行，
-    /// 或它的 owner 不是 SITE）。
     pub site_refno: Option<String>,
     /// SITE 的 `NAME`（含首位 `/`）；无名或认不出为 `null`。
     pub site_name: Option<String>,
@@ -555,10 +512,7 @@ struct ZoneRow {
 }
 
 /// 按 SITE → ZONE 聚合的待删计数，「已被接替」按缺省命名规则判（[`delete_record_tree_with`]）。
-pub async fn delete_record_tree(
-    db: &Surreal<Any>,
-    filter: &DeleteRecordFilter,
-) -> anyhow::Result<DeleteRecordTree> {
+pub async fn delete_record_tree(db: &Surreal<Any>, filter: &DeleteRecordFilter) -> anyhow::Result<DeleteRecordTree> {
     delete_record_tree_with(db, filter, &NameRules::default()).await
 }
 
@@ -575,10 +529,7 @@ pub async fn delete_record_tree_with(
         .query(filter.zone_count_sql())
         .await
         .context("按 ZONE 计数 datacenter_delete 传输失败")?
-        .check()
-        .context("按 ZONE 计数 datacenter_delete 语句失败")?
-        .take(0)
-        .context("解 datacenter_delete 按 ZONE 的计数")?;
+        .check().context("按 ZONE 计数 datacenter_delete 语句失败")?.take(0).context("解 datacenter_delete 按 ZONE 的计数")?;
     let mut unassigned = 0;
     let mut zone_counts = Vec::new();
     for row in counts {
@@ -592,17 +543,12 @@ pub async fn delete_record_tree_with(
         .query(filter.all_sql())
         .await
         .context("读 datacenter_delete 传输失败")?
-        .check()
-        .context("读 datacenter_delete 语句失败")?
-        .take(0)
-        .context("解 datacenter_delete 行")?;
+        .check().context("读 datacenter_delete 语句失败")?.take(0).context("解 datacenter_delete 行")?;
     let successors = superseded_by_of(db, rows.iter().map(RawRow::identity), rules).await?;
     let mut superseded: HashMap<Option<RefU64>, usize> = HashMap::new();
     for row in &rows {
         if successors.contains_key(&row.refno.refno()) {
-            *superseded
-                .entry(row.zone_refno.as_ref().map(RefnoEnum::refno))
-                .or_default() += 1;
+            *superseded.entry(row.zone_refno.as_ref().map(RefnoEnum::refno)).or_default() += 1;
         }
     }
     Ok(assemble_tree(zone_counts, unassigned, &zones, &superseded))
@@ -619,22 +565,14 @@ async fn zone_rows_of(
         .collect::<Vec<_>>();
     let mut out = HashMap::new();
     for chunk in zones.chunks(ZONE_LOOKUP_CHUNK) {
-        let keys = chunk
-            .iter()
-            .map(RefU64::to_pe_key)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let keys = chunk.iter().map(RefU64::to_pe_key).collect::<Vec<_>>().join(", ");
         let rows: Vec<ZoneRow> = db
             .query(format!(
                 "SELECT id, name, deleted, owner, owner.noun AS owner_noun, owner.name AS owner_name, \
                  owner.deleted AS owner_deleted FROM [{keys}] WHERE record::exists(id);"
             ))
             .await
-            .context("读 ZONE 的 pe 行传输失败")?
-            .check()
-            .context("读 ZONE 的 pe 行语句失败")?
-            .take(0)
-            .context("解 ZONE 的 pe 行")?;
+            .context("读 ZONE 的 pe 行传输失败")?.check().context("读 ZONE 的 pe 行语句失败")?.take(0).context("解 ZONE 的 pe 行")?;
         for row in rows {
             out.insert(row.id.refno(), row);
         }
@@ -643,7 +581,6 @@ async fn zone_rows_of(
 }
 
 /// 计数 + ZONE 行 → 树。ZONE 的 owner 只有 `noun = SITE` 才认作 SITE，其余（含 `pe` 里没有 ZONE
-/// 那一行）都归 `site_refno = null` 那一组。
 fn assemble_tree(
     zone_counts: Vec<(RefU64, usize)>,
     unassigned: usize,
@@ -742,14 +679,10 @@ fn by_name_then_refno(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::increment_pipeline::{
-        DatacenterDeleteRecord, render_datacenter_delete_insert_ignore,
-    };
+    use crate::data_interface::increment_pipeline::{DatacenterDeleteRecord, render_datacenter_delete_insert_ignore};
     use surrealdb::engine::any::connect;
 
-    fn refu(n: u64) -> RefU64 {
-        RefU64((7997u64 << 32) | n)
-    }
+    fn refu(n: u64) -> RefU64 { RefU64((7997u64 << 32) | n) }
 
     fn utc(raw: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(raw)
@@ -758,7 +691,6 @@ mod tests {
     }
 
     /// 过滤条件全是字面量、顺序固定；空过滤没有 WHERE；有过滤时对子查询计数；`limit` 缺省 / 夹上限；
-    /// `START` 跟着 `start`。
     #[test]
     fn the_sql_shape_is_literal_and_stable() {
         let all = DeleteRecordFilter::default();
@@ -767,11 +699,7 @@ mod tests {
             "SELECT id, refno, name, type, zone_refno, dbnum, sesno, sesno_time, reason \
              FROM datacenter_delete ORDER BY dbnum, sesno, name, id LIMIT 500 START 0;"
         );
-        assert_eq!(
-            all.count_sql(),
-            "SELECT count() AS n FROM datacenter_delete GROUP ALL;"
-        );
-
+        assert_eq!(all.count_sql(), "SELECT count() AS n FROM datacenter_delete GROUP ALL;");
         let narrow = DeleteRecordFilter {
             zone_refnos: vec![refu(5), refu(6), refu(5)],
             dbnum: Some(7997),
@@ -793,7 +721,6 @@ mod tests {
             "SELECT count() AS n FROM (SELECT id FROM datacenter_delete WHERE zone_refno IN [pe:7997_5, pe:7997_6] \
              AND dbnum = 7997 AND reason = 'renamed' AND sesno >= 12) GROUP ALL;"
         );
-
         let timed = DeleteRecordFilter {
             from: Some(utc("2026-09-21T00:00:00+08:00")),
             to: Some(utc("2026-09-22T00:00:00+08:00")),
@@ -806,37 +733,22 @@ mod tests {
              AND <datetime> sesno_time < d'2026-09-21T16:00:00Z') GROUP ALL;",
             "时间界换成 UTC 字面量；空值守卫排在转换之前"
         );
-
-        let capped = DeleteRecordFilter {
-            limit: MAX_LIMIT + 1,
-            ..Default::default()
-        };
+        let capped = DeleteRecordFilter { limit: MAX_LIMIT + 1,..Default::default() };
         assert_eq!(capped.effective_limit(), MAX_LIMIT);
-        assert_eq!(
-            DeleteReason::parse(" Deleted "),
-            Some(DeleteReason::Deleted)
-        );
+        assert_eq!(DeleteReason::parse(" Deleted "), Some(DeleteReason::Deleted));
         assert_eq!(DeleteReason::parse("dropped"), None);
     }
 
     /// 「未归属区域」是 `zone_refno = NONE`；按 ZONE 计数与分页口共用同一个 WHERE。
     #[test]
     fn unassigned_and_zone_count_sql_share_the_where() {
-        let unassigned = DeleteRecordFilter {
-            zone_unassigned: true,
-            dbnum: Some(7997),
-            ..Default::default()
-        };
+        let unassigned = DeleteRecordFilter { zone_unassigned: true, dbnum: Some(7997),..Default::default() };
         assert_eq!(
             unassigned.count_sql(),
             "SELECT count() AS n FROM (SELECT id FROM datacenter_delete WHERE zone_refno = NONE AND dbnum = 7997) \
              GROUP ALL;"
         );
-        let renamed = DeleteRecordFilter {
-            dbnum: Some(7997),
-            reason: Some(DeleteReason::Renamed),
-            ..Default::default()
-        };
+        let renamed = DeleteRecordFilter { dbnum: Some(7997), reason: Some(DeleteReason::Renamed),..Default::default() };
         assert_eq!(
             renamed.zone_count_sql(),
             "SELECT zone_refno, count() AS n FROM datacenter_delete WHERE dbnum = 7997 \
@@ -850,15 +762,9 @@ mod tests {
 
     async fn seeded() -> Surreal<Any> {
         let db = connect("mem://").await.expect("mem boots");
-        db.use_ns("dc_delete")
-            .use_db("reader")
-            .await
-            .expect("use db");
+        db.use_ns("dc_delete").use_db("reader").await.expect("use db");
         db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
-            .await
-            .expect("schema transport")
-            .check()
-            .expect("schema");
+            .await.expect("schema transport").check().expect("schema");
         let rows = [
             (3u64, "/A-OLD", "BRAN", Some(refu(5)), 12u32, "renamed"),
             (3, "/A-MID", "BRAN", Some(refu(5)), 14, "renamed"),
@@ -878,24 +784,17 @@ mod tests {
                     reason,
                 },
             ))
-            .await
-            .expect("insert ignore transport")
-            .check()
-            .expect("insert ignore");
+            .await.expect("insert ignore transport").check().expect("insert ignore");
         }
         db
     }
 
-    /// 整表 / 按 ZONE / 按 reason / 按 sesno 起点 / 分页都按同一份稳定序回；`published` 在
     /// `datacenter_version` 表还不存在时稳定为 `false`，有行之后只对那个 refno 翻真、带 `status`。
     /// 全程一条写语句都没有落在 `datacenter_delete` 上（只读读者）。
     #[tokio::test(flavor = "multi_thread")]
     async fn lists_pages_filters_and_the_published_flag() {
         let db = seeded().await;
-
-        let all = list_delete_records(&db, &DeleteRecordFilter::default())
-            .await
-            .expect("list all");
+        let all = list_delete_records(&db, &DeleteRecordFilter::default()).await.expect("list all");
         assert_eq!(all.total, 3, "同一 refno 的后续事件由 INSERT IGNORE 忽略");
         assert_eq!(all.limit, DEFAULT_LIMIT);
         assert!(!all.has_more);
@@ -912,10 +811,7 @@ mod tests {
         assert_eq!(first.noun, "BRAN");
         assert_eq!(first.zone_refno.as_deref(), Some("7997/5"));
         assert_eq!(first.dbnum, 7997);
-        assert_eq!(
-            first.sesno_time.as_deref(),
-            Some("2026-09-22T10:00:00+08:00")
-        );
+        assert_eq!(first.sesno_time.as_deref(), Some("2026-09-22T10:00:00+08:00"));
         assert_eq!(first.reason, "renamed");
         assert!(
             all.items.iter().all(|row| !row.published),
@@ -924,29 +820,18 @@ mod tests {
         let orphan = &all.items[1];
         assert_eq!(orphan.zone_refno, None, "链断的 zone_refno 是 NONE → null");
         assert_eq!(orphan.name, "/E'Q\\1", "转义过的位号原样回来");
-
         let by_zone = list_delete_records(
             &db,
-            &DeleteRecordFilter {
-                zone_refnos: vec![refu(5)],
-                ..Default::default()
-            },
+            &DeleteRecordFilter { zone_refnos: vec![refu(5)],..Default::default() },
         )
-        .await
-        .expect("by zone");
+        .await.expect("by zone");
         assert_eq!(by_zone.total, 1);
         assert!(by_zone.items.iter().all(|row| row.refno == "7997/3"));
-
         let deleted_since_31 = list_delete_records(
             &db,
-            &DeleteRecordFilter {
-                reason: Some(DeleteReason::Deleted),
-                since_sesno: Some(31),
-                ..Default::default()
-            },
+            &DeleteRecordFilter { reason: Some(DeleteReason::Deleted), since_sesno: Some(31),..Default::default() },
         )
-        .await
-        .expect("deleted since 31");
+        .await.expect("deleted since 31");
         assert_eq!(
             deleted_since_31
                 .items
@@ -956,17 +841,11 @@ mod tests {
             vec!["/S-1"]
         );
         assert_eq!(deleted_since_31.total, 1);
-
         let page = list_delete_records(
             &db,
-            &DeleteRecordFilter {
-                start: 1,
-                limit: 2,
-                ..Default::default()
-            },
+            &DeleteRecordFilter { start: 1, limit: 2,..Default::default() },
         )
-        .await
-        .expect("page");
+        .await.expect("page");
         assert_eq!(
             page.items
                 .iter()
@@ -976,44 +855,20 @@ mod tests {
         );
         assert_eq!((page.total, page.start, page.limit), (3, 1, 2));
         assert!(!page.has_more, "1 + 2 == 3");
-
-        // 只有 EQUI 21 提资过：published 只对它翻真、带 status。
         db.query("UPSERT datacenter_version:7997_21 CONTENT { instance_code: 'E_Q_1', status: 'Insert' };")
-            .await
-            .expect("publish transport")
-            .check()
-            .expect("publish");
-        let after = list_delete_records(&db, &DeleteRecordFilter::default())
-            .await
-            .expect("list after publish");
+            .await.expect("publish transport").check().expect("publish");
+        let after = list_delete_records(&db, &DeleteRecordFilter::default()).await.expect("list after publish");
         let flags = after
             .items
             .iter()
             .map(|row| {
-                (
-                    row.refno.as_str(),
-                    row.published,
-                    row.published_status.as_deref(),
-                )
+                (row.refno.as_str(), row.published, row.published_status.as_deref())
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            flags,
-            vec![
-                ("7997/3", false, None),
-                ("7997/21", true, Some("Insert")),
-                ("7997/40", false, None),
-            ]
-        );
-
+        assert_eq!(flags, vec![("7997/3", false, None), ("7997/21", true, Some("Insert")), ("7997/40", false, None),]);
         let still: Vec<CountRow> = db
             .query("SELECT count() AS n FROM datacenter_delete GROUP ALL;")
-            .await
-            .expect("count transport")
-            .check()
-            .expect("count")
-            .take(0)
-            .expect("count rows");
+            .await.expect("count transport").check().expect("count").take(0).expect("count rows");
         assert_eq!(still[0].n, 3, "读者不删行，同一 refno 只保留首次事件");
     }
 
@@ -1023,7 +878,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn zone_filtered_pages_and_totals_follow_every_condition() {
         let db = seeded().await;
-        // 记录号越大 sesno 越小：按索引（记录号）顺序截前几行就会拿错
         for i in 1..=12u64 {
             db.query(render_datacenter_delete_insert_ignore(&DatacenterDeleteRecord {
                 refno: refu(100 + i),
@@ -1035,10 +889,7 @@ mod tests {
                 sesno_time: None,
                 reason: "deleted",
             }))
-            .await
-            .expect("insert ignore transport")
-            .check()
-            .expect("insert ignore");
+            .await.expect("insert ignore transport").check().expect("insert ignore");
         }
         let zone = |start: usize, limit: usize| DeleteRecordFilter {
             zone_refnos: vec![refu(5)],
@@ -1056,7 +907,6 @@ mod tests {
             walked.extend(page.items.into_iter().map(|row| row.refno));
         }
         assert_eq!(walked, expected, "每页 5 行翻完要和一次取全一样");
-
         let deleted = DeleteRecordFilter {
             zone_refnos: vec![refu(5)],
             reason: Some(DeleteReason::Deleted),
@@ -1067,18 +917,12 @@ mod tests {
     }
 
     /// 时间界按真实时刻比、不按文本比；`[from, to)` 半开；带了时间界时 `sesno_time` 为空的行不出，
-    /// 也不会让整条查询报错。
     #[tokio::test(flavor = "multi_thread")]
     async fn time_bounds_compare_instants_not_text() {
         let db = connect("mem://").await.expect("mem boots");
         db.use_ns("dc_delete").use_db("time").await.expect("use db");
         db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
-            .await
-            .expect("schema transport")
-            .check()
-            .expect("schema");
-        // /T-A 是北京时间 09-22 10:00（= 02:00Z）；/T-B 的文本排在 /T-A 前面，真实时刻（09:00Z）却在它后面；
-        // /T-C 正好是北京时间 09-23 零点；/T-D 没有时刻。
+            .await.expect("schema transport").check().expect("schema");
         let rows = [
             (1u64, "/T-A", 10u32, Some("2026-09-22T10:00:00+08:00")),
             (2, "/T-B", 11, Some("2026-09-22T09:00:00+00:00")),
@@ -1098,10 +942,7 @@ mod tests {
                     reason: "deleted",
                 },
             ))
-            .await
-            .expect("insert ignore transport")
-            .check()
-            .expect("insert ignore");
+            .await.expect("insert ignore transport").check().expect("insert ignore");
         }
         let names = |page: &DeleteRecordsPage| {
             page.items
@@ -1109,22 +950,12 @@ mod tests {
                 .map(|row| row.name.clone())
                 .collect::<Vec<_>>()
         };
-
         let after_five_utc = list_delete_records(
             &db,
-            &DeleteRecordFilter {
-                from: Some(utc("2026-09-22T05:00:00Z")),
-                ..Default::default()
-            },
+            &DeleteRecordFilter { from: Some(utc("2026-09-22T05:00:00Z")),..Default::default() },
         )
-        .await
-        .expect("from only");
-        assert_eq!(
-            names(&after_five_utc),
-            vec!["/T-B", "/T-C"],
-            "/T-A 的文本比 05:00Z 大，真实时刻（02:00Z）却更早，不能出"
-        );
-
+        .await.expect("from only");
+        assert_eq!(names(&after_five_utc), vec!["/T-B", "/T-C"], "/T-A 的文本比 05:00Z 大，真实时刻（02:00Z）却更早，不能出");
         let beijing_22nd = list_delete_records(
             &db,
             &DeleteRecordFilter {
@@ -1133,49 +964,26 @@ mod tests {
                 ..Default::default()
             },
         )
-        .await
-        .expect("from + to");
-        assert_eq!(
-            names(&beijing_22nd),
-            vec!["/T-A", "/T-B"],
-            "to 不含：/T-C 正好落在 to 上"
-        );
+        .await.expect("from + to");
+        assert_eq!(names(&beijing_22nd), vec!["/T-A", "/T-B"], "to 不含：/T-C 正好落在 to 上");
         assert_eq!(beijing_22nd.total, 2, "总数与页用同一个 WHERE");
-
         let from_c = list_delete_records(
             &db,
-            &DeleteRecordFilter {
-                from: Some(utc("2026-09-23T00:00:00+08:00")),
-                ..Default::default()
-            },
+            &DeleteRecordFilter { from: Some(utc("2026-09-23T00:00:00+08:00")),..Default::default() },
         )
-        .await
-        .expect("from inclusive");
-        assert_eq!(
-            names(&from_c),
-            vec!["/T-C"],
-            "from 含：/T-C 正好落在 from 上"
-        );
-
-        let unbounded = list_delete_records(&db, &DeleteRecordFilter::default())
-            .await
-            .expect("no bounds");
+        .await.expect("from inclusive");
+        assert_eq!(names(&from_c), vec!["/T-C"], "from 含：/T-C 正好落在 from 上");
+        let unbounded = list_delete_records(&db, &DeleteRecordFilter::default()).await.expect("no bounds");
         assert_eq!(unbounded.total, 4, "不带时间界时，没有时刻的行照常出");
     }
 
-    /// 按 SITE → ZONE 计数（spec §4.14.1，#94）：SITE 从 ZONE 的 owner 链接带出；整块删掉的 ZONE / SITE
     /// 墓碑行仍给出删前的名字与归属；`zone_refno` 为空的行进「未归属区域」，按 `zone_unassigned` 分页取得回；
-    /// `pe` 里没有那一行的 ZONE 归 `site_refno = null` 那一组垫底。`total` 恒为各 SITE 之和加未归属。
     #[tokio::test(flavor = "multi_thread")]
     async fn tree_counts_by_site_and_zone() {
         let db = connect("mem://").await.expect("mem boots");
         db.use_ns("dc_delete").use_db("tree").await.expect("use db");
         db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
-            .await
-            .expect("schema transport")
-            .check()
-            .expect("schema");
-        // SITE 2 下 ZONE 5（在）与 ZONE 6（墓碑）；SITE 10 与它的 ZONE 11 都是墓碑；ZONE 99 在 pe 里没有行。
+            .await.expect("schema transport").check().expect("schema");
         let pe = format!(
             "CREATE {s2} SET noun = 'SITE', name = '/1PTU-PIPE';\n\
              CREATE {z5} SET noun = 'ZONE', name = '/1PTU-PIPE-Z1', owner = {s2};\n\
@@ -1188,11 +996,7 @@ mod tests {
             s10 = refu(10).to_pe_key(),
             z11 = refu(11).to_pe_key(),
         );
-        db.query(pe)
-            .await
-            .expect("pe transport")
-            .check()
-            .expect("pe");
+        db.query(pe).await.expect("pe transport").check().expect("pe");
         let rows = [
             (31u64, "/A-1", "BRAN", Some(5u64), 7997u32, 10u32, "renamed"),
             (32, "/A-2", "BRAN", Some(5), 7997, 11, "deleted"),
@@ -1217,15 +1021,9 @@ mod tests {
                     reason,
                 },
             ))
-            .await
-            .expect("insert ignore transport")
-            .check()
-            .expect("insert ignore");
+            .await.expect("insert ignore transport").check().expect("insert ignore");
         }
-
-        let tree = delete_record_tree(&db, &DeleteRecordFilter::default())
-            .await
-            .expect("tree");
+        let tree = delete_record_tree(&db, &DeleteRecordFilter::default()).await.expect("tree");
         assert_eq!(
             serde_json::to_value(&tree).expect("tree json"),
             serde_json::json!({
@@ -1252,27 +1050,17 @@ mod tests {
             tree.sites.iter().map(|site| site.count).sum::<usize>() + tree.unassigned,
             "一行都不漏"
         );
-
         let one_db = delete_record_tree(
             &db,
-            &DeleteRecordFilter {
-                dbnum: Some(7997),
-                ..Default::default()
-            },
+            &DeleteRecordFilter { dbnum: Some(7997),..Default::default() },
         )
-        .await
-        .expect("tree by dbnum");
+        .await.expect("tree by dbnum");
         assert_eq!((one_db.total, one_db.unassigned), (8, 1));
-
         let renamed = delete_record_tree(
             &db,
-            &DeleteRecordFilter {
-                reason: Some(DeleteReason::Renamed),
-                ..Default::default()
-            },
+            &DeleteRecordFilter { reason: Some(DeleteReason::Renamed),..Default::default() },
         )
-        .await
-        .expect("tree by reason");
+        .await.expect("tree by reason");
         assert_eq!((renamed.total, renamed.unassigned), (1, 0));
         assert_eq!(renamed.sites.len(), 1);
         assert_eq!(renamed.sites[0].site_name.as_deref(), Some("/1PTU-PIPE"));
@@ -1284,16 +1072,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("7997/5", 1)]
         );
-
         let unassigned = list_delete_records(
             &db,
-            &DeleteRecordFilter {
-                zone_unassigned: true,
-                ..Default::default()
-            },
+            &DeleteRecordFilter { zone_unassigned: true,..Default::default() },
         )
-        .await
-        .expect("unassigned page");
+        .await.expect("unassigned page");
         assert_eq!(
             unassigned
                 .items
@@ -1304,16 +1087,11 @@ mod tests {
             "「未归属区域」展开就是 zone_refno 为空的行"
         );
         assert_eq!(unassigned.total, tree.unassigned);
-
         let tombstone_zone = list_delete_records(
             &db,
-            &DeleteRecordFilter {
-                zone_refnos: vec![refu(6)],
-                ..Default::default()
-            },
+            &DeleteRecordFilter { zone_refnos: vec![refu(6)],..Default::default() },
         )
-        .await
-        .expect("tombstone zone page");
+        .await.expect("tombstone zone page");
         assert_eq!(
             tombstone_zone
                 .items
@@ -1323,44 +1101,23 @@ mod tests {
             vec!["/B-1", "/B-2"],
             "墓碑 ZONE 照样按 zone_refno 展开到单元"
         );
-
         let fresh = connect("mem://").await.expect("mem boots");
-        fresh
-            .use_ns("dc_delete")
-            .use_db("fresh")
-            .await
-            .expect("use db");
-        let empty = delete_record_tree(&fresh, &DeleteRecordFilter::default())
-            .await
-            .expect("tree on a fresh db");
+        fresh.use_ns("dc_delete").use_db("fresh").await.expect("use db");
+        let empty = delete_record_tree(&fresh, &DeleteRecordFilter::default()).await.expect("tree on a fresh db");
         assert_eq!(
             empty,
-            DeleteRecordTree {
-                total: 0,
-                unassigned: 0,
-                superseded: 0,
-                unassigned_superseded: 0,
-                sites: Vec::new(),
-            },
+            DeleteRecordTree { total: 0, unassigned: 0, superseded: 0, unassigned_superseded: 0, sites: Vec::new(), },
             "表还不存在的新库稳定回空树"
         );
     }
 
-    /// 名称口径的「已被接替」（#138）：删后同名重建、先改名再由新单元用了旧名，两种都标接替并给出新参考号；
-    /// 改回原名（同一个参考号）、同名不同类型、自动命名、别的库、软删的同名行都不算。按标记筛选时 `total`
     /// 是筛过之后的数；树的各级数出已被接替的行。全程不写 `datacenter_delete`。
     #[tokio::test(flavor = "multi_thread")]
     async fn superseded_records_are_flagged_filtered_and_counted() {
         let db = connect("mem://").await.expect("mem boots");
-        db.use_ns("dc_delete")
-            .use_db("superseded")
-            .await
-            .expect("use db");
+        db.use_ns("dc_delete").use_db("superseded").await.expect("use db");
         db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
-            .await
-            .expect("schema transport")
-            .check()
-            .expect("schema");
+            .await.expect("schema transport").check().expect("schema");
         let pe = "CREATE pe:7997_5 SET noun = 'ZONE', name = '/Z', dbnum = 7997;\n\
                   CREATE pe:7997_30 SET noun = 'BRAN', name = '/A-1', dbnum = 7997, owner = pe:7997_5;\n\
                   CREATE pe:7997_4 SET noun = 'BRAN', name = '/B-1-OLD', dbnum = 7997;\n\
@@ -1370,11 +1127,7 @@ mod tests {
                   CREATE pe:7997_70 SET noun = 'BRAN', name = '/Copy-of-E', dbnum = 7997;\n\
                   CREATE pe:7998_80 SET noun = 'BRAN', name = '/F-1', dbnum = 7998;\n\
                   CREATE pe:7997_90 SET noun = 'BRAN', name = '/G-1', dbnum = 7997, deleted = true;";
-        db.query(pe)
-            .await
-            .expect("pe transport")
-            .check()
-            .expect("pe");
+        db.query(pe).await.expect("pe transport").check().expect("pe");
         let rows = [
             (3u64, "/A-1", "BRAN", Some(5u64), "deleted"),
             (4, "/B-1", "BRAN", Some(5), "renamed"),
@@ -1397,15 +1150,9 @@ mod tests {
                     reason,
                 },
             ))
-            .await
-            .expect("insert ignore transport")
-            .check()
-            .expect("insert ignore");
+            .await.expect("insert ignore transport").check().expect("insert ignore");
         }
-
-        let all = list_delete_records(&db, &DeleteRecordFilter::default())
-            .await
-            .expect("list all");
+        let all = list_delete_records(&db, &DeleteRecordFilter::default()).await.expect("list all");
         assert_eq!(
             all.items
                 .iter()
@@ -1423,16 +1170,11 @@ mod tests {
             "删后重建 / 改名让出名称算接替；改回原名、类型不同、自动命名、别的库、软删不算"
         );
         assert_eq!(all.total, 7);
-
         let only = list_delete_records(
             &db,
-            &DeleteRecordFilter {
-                superseded: Some(true),
-                ..Default::default()
-            },
+            &DeleteRecordFilter { superseded: Some(true),..Default::default() },
         )
-        .await
-        .expect("superseded only");
+        .await.expect("superseded only");
         assert_eq!(
             only.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
             vec!["/A-1", "/B-1"]
@@ -1440,37 +1182,22 @@ mod tests {
         assert_eq!((only.total, only.has_more), (2, false));
         let rest = list_delete_records(
             &db,
-            &DeleteRecordFilter {
-                superseded: Some(false),
-                start: 1,
-                limit: 2,
-                ..Default::default()
-            },
+            &DeleteRecordFilter { superseded: Some(false), start: 1, limit: 2,..Default::default() },
         )
-        .await
-        .expect("not superseded, paged");
+        .await.expect("not superseded, paged");
         assert_eq!(
             rest.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
             vec!["/D-1", "/Copy-of-E"]
         );
         assert_eq!((rest.total, rest.has_more), (5, true));
-
-        let tree = delete_record_tree(&db, &DeleteRecordFilter::default())
-            .await
-            .expect("tree");
+        let tree = delete_record_tree(&db, &DeleteRecordFilter::default()).await.expect("tree");
         assert_eq!((tree.total, tree.superseded, tree.unassigned_superseded), (7, 2, 0));
         assert_eq!(tree.sites.len(), 1);
         assert_eq!(tree.sites[0].superseded_count, 2);
         assert_eq!(tree.sites[0].zones[0].superseded_count, 2);
-
         let still: Vec<CountRow> = db
             .query("SELECT count() AS n FROM datacenter_delete GROUP ALL;")
-            .await
-            .expect("count transport")
-            .check()
-            .expect("count")
-            .take(0)
-            .expect("count rows");
+            .await.expect("count transport").check().expect("count").take(0).expect("count rows");
         assert_eq!(still[0].n, 7, "标记不落库");
     }
 }

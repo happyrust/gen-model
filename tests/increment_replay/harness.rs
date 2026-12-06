@@ -14,9 +14,6 @@ pub fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// 运行目录里所有服务日志拼在一起（按文件名序）：`stdout.log` 与每次冷重启的 `stdout-restartN.log`。
-/// `log_must_not_contain` 的射程用它，而不是只读最后一次那份——`[模型目标核对]`
-/// 这类不许出现的行未必落在重启之后的那一段里。
 pub fn read_service_logs(current: &Path) -> String {
     let mut text = String::new();
     let dir = current.parent().unwrap_or(current);
@@ -46,7 +43,6 @@ pub fn read_service_logs(current: &Path) -> String {
 }
 
 /// 用例目录。本机新录的用例（终稿是本机上的库文件，不进仓库）放在别处，用 `AIOS_REPLAY_CASES_DIR` 指过去；
-/// 不设就是仓里的那一套。
 pub fn cases_dir() -> PathBuf {
     match std::env::var_os("AIOS_REPLAY_CASES_DIR") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -62,7 +58,6 @@ pub struct Env {
     pub surreal_exe: PathBuf,
 }
 
-/// 前置齐不齐；不齐返回原因。
 pub fn environment() -> Result<Env, String> {
     let project_root = std::env::var_os("AIOS_REPLAY_PROJECT_ROOT")
         .map(PathBuf::from)
@@ -79,8 +74,6 @@ pub fn environment() -> Result<Env, String> {
     if !surreal_exe.is_file() {
         return Err("仓内没有 bin/surreal.exe（一次性 rocksdb 库要它）".into());
     }
-    // 被测的后端：缺省是和测试一起编出来的那一个。`AIOS_REPLAY_SERVER_EXE` 指到别的程序（某一版发布程序的副本）
-    // 时换成它——同一条用例在新旧两版上各跑一遍，用来证明用例分得出新旧。配置、端口、库照旧是本次运行自己的。
     let server_exe = match std::env::var_os("AIOS_REPLAY_SERVER_EXE") {
         Some(path) if !path.is_empty() => PathBuf::from(path),
         _ => {
@@ -134,7 +127,6 @@ pub fn derive_config(
 ) {
     let text = fs::read_to_string(base).expect("read base DbOption.toml");
     let project = project_root.to_string_lossy().replace('\\', "/");
-    // 用例落在别的工程里时多改五个键；不写就一个字不动（现有用例的派生配置与以前逐字相同）。
     // `included_projects` 不动：ADR-078 之后工程集合由 MDB 的声明派生，那个键已经退役。
     // 库的命名空间跟着工程码走（与 `db_options/DbOption-aps.toml` 同一个口径），库名就是工程名。
     let project_keys: BTreeMap<&str, String> = match project_spec {
@@ -222,8 +214,6 @@ pub fn derive_config(
             "仓根 DbOption.toml 里没有键 {key}，派生不了别的工程的用例配置"
         );
     }
-    // 用例点名要改的配置键。只放行数据面事务上限那三个（`tx_limits`）：别的键——尤其是库地址、工程目录、
-    // 监听范围——由上面统一派生，不许用例改，免得一份用例把被测服务指到别处去。值只收数。
     let mut rewritten = rewritten;
     for (key, value) in overrides {
         assert!(
@@ -240,7 +230,6 @@ pub fn derive_config(
         });
         match existing {
             Some(index) => rewritten[index] = line,
-            // 仓根配置没有表头（全是顶层键），追加在末尾仍是顶层。
             None => rewritten.push(line),
         }
     }
@@ -254,10 +243,8 @@ pub const CONFIG_OVERRIDE_KEYS: &[&str] = &[
     "data_tx_elements",
 ];
 
-/// 终稿文件：zip 里的指定条目解到运行目录；或直接用 `--fixture`。返回给 `db_session_fixture` 的参数对。
 pub fn source_args(case: &Case, run_dir: &Path) -> Vec<String> {
     if let Some(file) = &case.source_file {
-        // 绝对路径时 `join` 就是它自己；相对路径从仓根起（新录的链放在 output/ 下，不进仓库）。
         let path = repo().join(file);
         assert!(
             path.is_file(),
@@ -310,8 +297,6 @@ pub fn run_fixture_tool(exe: &Path, args: &[String]) -> Value {
 
 /// 步时刻落盘（INC-I04 落盘→检测段）：`replay-step` 子进程一退出（文件写完+回读校验过），
 /// 就把这一刻记进 `run_dir/steps.jsonl`。`increment_budget.py` 拿它与 task-history 的
-/// `created_at` 相减，得监听器「文件落盘 → 任务入队」检测耗时 `listener_ms`。
-/// 锚点比真实写盘晚一个子进程收尾（~10–30 ms），对秒级的监听器量程可忽略。
 pub fn record_step_applied(
     run_dir: &Path,
     seq: u64,
@@ -345,7 +330,6 @@ pub struct RoomRow {
     pub numbers: Vec<Option<f64>>,
 }
 
-/// 三张房间表的一份快照：表名 → 排好序的行。
 pub type RoomTables = BTreeMap<&'static str, Vec<RoomRow>>;
 
 pub struct Service {
@@ -364,16 +348,11 @@ pub struct Service {
     run_dir: PathBuf,
     extra_env: BTreeMap<String, String>,
     restarts: u32,
-    /// 当前日志文件里「这一步开始」的字节位置（`mark_log` 记，重启换了日志文件就归零）。
     log_mark: u64,
 }
 
 /// 把仓根 `resource/surreal/*`（普通文件）拷进 `<run_dir>/resource/surreal`，在 spawn 服务之前调。
-///
-/// 被测服务以运行目录为 CWD（自己的单实例锁、自己的 dblog / accel_tree），而 `aios_core` 连库时按 CWD 相对路径
 /// `resource/surreal` 装 SurrealQL 函数脚本，目录不在就 `Failed to define common functions … (os error 3)`，用例连场景
-/// 都进不去（与 `l3_suite` 的 `stage_surreal_scripts` 同一个理由）。拷贝而不是 junction：几份小文本，运行目录自给自足、
-/// 删起来放心。幂等：再调一次只是覆盖同名文件。源目录不在、或一个文件都没拷到，当场 panic 说清。
 pub(crate) fn resolve_surreal_scripts_dir(repo: &Path) -> PathBuf {
     let local = repo.join("resource").join("surreal");
     if local.is_dir() {
@@ -501,12 +480,8 @@ pub fn effective_service_env(
     env
 }
 
-/// 起服务进程（不含 surreal）：stdout / stderr 落到运行目录里的 `<tag>.log` / `<tag>.err`。
-///
 /// CWD 是运行目录，不是仓根：服务按进程 CWD 取单实例锁（`.gen-model.instance.lock`，Windows 上 deny-share 打开），
 /// 仓根那把锁常被本机常驻开发服务持有，用仓根当 CWD 的用例会在 `stage=instance-lock` 退出；服务还会把
-/// `<stamp>_dblog.txt` / `accel_tree_*.snapshot` / `accel_tree.bin` 写进 CWD，那些也该落在运行目录里。调用方要先
-/// [`stage_surreal_scripts`]（`Service::start` 做，冷重启复用同一个运行目录）。
 fn spawn_server(
     server_exe: &Path,
     run_dir: &Path,
@@ -526,9 +501,6 @@ fn spawn_server(
         .env("AIOS_STARTUP_AUTORUN", "1")
         .env("PLANT_ASSET_ROOT", &assets)
         .env("AIOS_SKIP_STARTUP_ROOM_BUILD", "1")
-        // 放行 `AIOS_TEST_FAIL_*` 测试钩（T-O-5 生产保护）：被测服务是 `CARGO_BIN_EXE_*`、与测试同 profile，
-        // debug 下本来就开，这里显式带上是让 `cargo test --release` 跑回放时钩子也不丢。只是放行，
-        // 真正注入仍靠用例 `service_env` / `restart_with_fail_roots` 给的那个变量。
         .env("AIOS_ALLOW_TEST_HOOKS", "1")
         .env("RUST_MIN_STACK", "134217728");
     let child = cmd
@@ -587,14 +559,12 @@ impl Service {
         }
     }
 
-    /// 换一次钩子再冷重启（失败注入 / 清钩子）：只改 `extra_env` 里的 `AIOS_TEST_FAIL_ROOTS`，配置、surreal 与库里
     /// 的水位都不动；复用 [`Self::restart`]，所以同样等 `/health` 起来才返回。`roots` 为 `None` 就是清掉变量。
     pub fn restart_with_fail_roots(&mut self, roots: Option<String>, what: &str) {
         self.set_fail_roots(roots);
         self.restart(what);
     }
 
-    /// 只改下一次启动用的 `AIOS_TEST_FAIL_ROOTS`（不立刻重启）。配合 [`Step::push_while_down`] 用，
     /// 让「停机 → 改环境变量 → 推文件 → 拉起」一次完成，避免服务先按旧文件冷启动抢跑。
     pub fn set_fail_roots(&mut self, roots: Option<String>) {
         match roots {
@@ -608,15 +578,12 @@ impl Service {
         }
     }
 
-    /// 冷重启：杀掉服务进程（surreal 不动，库是持久的），同一份配置重新拉起，等 `/health`。进程内投影 / 回执 / 常驻根全没了，
-    /// 水位和行都在库里——INC-F02 要的就是这个形状。
     pub fn restart(&mut self, what: &str) {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.start_again(what);
     }
 
-    /// 记下「这一步从这里开始」：之后 [`Self::wait_for_log_after_mark`] 只看这个位置往后的日志。
     pub fn mark_log(&mut self) {
         self.log_mark = fs::metadata(&self.stdout_path)
             .map(|meta| meta.len())
@@ -646,7 +613,6 @@ impl Service {
         }
     }
 
-    /// 停服务（surreal 不动，库是持久的）。配 [`Self::start_again`] 用：停着的时候推文件，再拉起来。
     pub fn stop(&mut self, what: &str) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -684,7 +650,6 @@ impl Service {
         started.elapsed()
     }
 
-    /// 停掉后端与 SurrealDB，释放 `store/` 全部文件锁以便落盘起点快照。
     pub fn shutdown_for_snapshot(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -692,7 +657,6 @@ impl Service {
         let _ = self.surreal.wait();
     }
 
-    /// 在同一份 `run_dir` 与 `surreal_port` 上重新拉起 SurrealDB 与后端，等 `/health`。
     pub fn resume_after_snapshot(&mut self, what: &str) {
         self.restarts += 1;
         let surreal_tag = format!("surreal-restart{}", self.restarts);
@@ -843,8 +807,6 @@ impl Service {
         })
     }
 
-    /// POST 并要求 2xx。刚（重）启的服务在常驻房间模型装好之前对 `/model/generate` 回 409
-    /// `RESIDENT_MODEL_UPDATING`（设计内：生成要等房间参照），这里最多等 120 s 再试，其他非 2xx 照报。
     pub fn post(&self, route: &str, body: Value) -> Value {
         let url = format!("{}/{route}", self.base);
         let started = Instant::now();
@@ -863,7 +825,6 @@ impl Service {
                 let text = response.text().await.unwrap_or_default();
                 (status, text)
             });
-            // 两种等一等就好的 409：常驻房间模型还没装好；整库重建冻结根集合的那一刻，模型源正从内存切到库
             // （`memory_dbnum_task_error`：「已切换为 database 模型源；本次未创建整库即时任务」，再打一次就走库那条路）。
             if status.as_u16() == 409
                 && (text.contains("RESIDENT_MODEL_UPDATING")
@@ -920,7 +881,6 @@ impl Service {
             .cloned()
     }
 
-    /// 等这个库在这个右端上失败一次并 park（INC-H02）。
     pub fn wait_batch_parked(
         &mut self,
         dbnum: u32,
@@ -954,9 +914,7 @@ impl Service {
         }
     }
 
-    /// 等三水位都等于 `sesno`。
     pub fn wait_in_sync(&mut self, dbnum: u32, sesno: u32, timeout: Duration, what: &str) {
-        // 「停跑了」要在这个库上闲着持续这么久才算数（见循环里那一段）：够一轮对账把它重新排上。
         const PARKED_IDLE_GRACE: Duration = Duration::from_secs(45);
         let started = Instant::now();
         let mut last = None;
@@ -967,7 +925,6 @@ impl Service {
             // 不在里面，它们的水位行只在 `dbnum_watermark` 表里，直查兜底。
             if let Some(row) = self.dbnum_row(dbnum).or_else(|| self.watermark_row(dbnum)) {
                 let get = |key: &str| row.get(key).and_then(Value::as_i64);
-                // Meta 库没有模型半边：`model_sesno` 永远不盖，判同步只等数据两水位。
                 let meta = row
                     .get("db_type")
                     .and_then(Value::as_str)
@@ -987,13 +944,6 @@ impl Service {
                 }
                 last = Some(triple);
             }
-            // 这个右端的数据批次已经失败并停跑（不再自动重试）：水位到不了了，不必等满超时。
-            // 只认「停跑的右端正好是要等的这个」——右端前进之后旧账还在的那一小会儿不算。
-            //
-            // 停跑不等于到不了：这个库上还有别的任务排着或在跑时接着等。模型水位从没盖过的库，头一窗的
-            // 数据批次会先失败一次、停跑，等启动时排的模型恢复跑成、对账把这一窗重新排上才过——
-            // 2026-11-12 `t4-whole-library-retry-limit` 在这里被误判成红过三趟（失败后 5–7 秒就收了，
-            // 那时模型恢复才刚开工）。所以要等到这个库上闲下来、停跑的账还在，并且这样持续了一会儿才判。
             let parked_entry = self.batch_failure(dbnum).filter(|entry| {
                 entry
                     .get("parked")
@@ -1007,7 +957,6 @@ impl Service {
                 let idle_since = *parked_idle_since.get_or_insert_with(Instant::now);
                 if idle_since.elapsed() >= PARKED_IDLE_GRACE {
                     // 一次失败在日志里有好几行「失败原因」（来源、伴随告警、落盘位置）：真正的原因是带
-                    // 「来源=」的那一行，不是最后一行。取最后一个任务号的全部几行，来源排最前。
                     let logs = read_service_logs(&self.stdout_path);
                     let tag = format!("dbnum={dbnum}");
                     let all: Vec<&str> = logs
@@ -1054,7 +1003,6 @@ impl Service {
         }
     }
 
-    /// 等服务 stdout 里出现某一行（如测试钩开始等待的那一句：那一句印出来时冻结源已经抓好、复核还没开始）。
     pub fn wait_for_log_line(&mut self, needle: &str, timeout: Duration, what: &str) -> String {
         let started = Instant::now();
         while started.elapsed() < timeout {
@@ -1113,15 +1061,10 @@ impl Service {
             })
     }
 
-    /// 这个库上有没有还没落终态的任务（排着的、在跑的，哪一类都算）。
-    ///
-    /// 终态照 `TaskState::is_terminal` 列的四个认；别的状态一律当没做完——以后多出新状态时宁可多等，
-    /// 不能把「还在干活」看成「闲着」。任务清单取不到时也当没做完。
     pub fn has_unfinished_task(&self, dbnum: u32) -> bool {
         self.has_unfinished_task_matching(Some(dbnum))
     }
 
-    /// 全进程任务表里有没有还没落终态的任务（用于启动期全量收敛判断）。
     pub fn has_any_unfinished_task(&self) -> bool {
         self.has_unfinished_task_matching(None)
     }
@@ -1149,10 +1092,6 @@ impl Service {
     }
 
     /// 最近一条**已落终态**的、落在 `dbnum` 且右端 == `end` 的数据批次任务。
-    ///
-    /// 给「预期失败的那一窗」用：模型侧生成失败不进数据批次的连败账（`DATA_BATCH_PARK_AFTER` 只管数据批次），
-    /// 对账轮会反复重跑同一个右端——`AIOS_WATCH_RECONCILE_SECS` 调短时 `/tasks` 里几乎总有一条在跑的，
-    /// 只看「最新一条」就永远等不到终态（2026-10-26 实跑踩过，用例整窗超时）。
     pub fn latest_terminal_task(&self, dbnum: u32, end: u32) -> Option<Value> {
         let list = self.get("tasks?limit=50&kind=data_batch")?;
         let tasks = list.get("tasks")?.as_array()?;
@@ -1170,13 +1109,9 @@ impl Service {
     }
 
     /// 等 `(dbnum, end)` 的数据批次收尾落终态并返回该终态任务。
-    ///
-    /// `wait_in_sync` 按 ADR-094 在水位追平时即返回（好让带 `AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH`
-    /// 的用例能在 `running` 期间推新会话）；但真正要读终态回执或预算日志时，水位落盘到
     /// `registry.finish` 之间仍有瞬时收尾窗口（例如 SYST 落完 `applied_sesno` 后还要跑 ~35–80ms
     /// `mdb_reload` 再落 `task_end` 与 `finish`，DESI 也有 ~10–30ms）。这里在同 `(dbnum, end)`
     /// 仍有批次正在收尾、或尚未出现终态批次时短等至多 `timeout`，并确认本进程启动的任务已把
-    /// `[增量] 执行完毕` 落到 stdout 日志，避免预算门 `kill()` 截断尾行。
     pub fn wait_terminal_task(
         &mut self,
         dbnum: u32,
@@ -1208,7 +1143,6 @@ impl Service {
         }
     }
 
-    /// 若当前服务进程的 stdout 日志里已有 `task={task_id}`（说明是本次进程执行而非重启前历史），
     /// 最多短等 `timeout` 让 `[增量] 执行完毕 task={task_id} ` 落盘，防止预算门紧接着 `kill()` 截断尾行。
     fn wait_task_finished_log_if_started(&mut self, task_id: &str, timeout: Duration) {
         let marker = format!("task={task_id}");
@@ -1292,7 +1226,6 @@ impl Service {
                 Some("OK"),
                 "surreal /sql 语句失败：{sql}\n{text}"
             );
-            // GROUP ALL 在零行时回空数组，那就是 0。
             statement
                 .get("result")
                 .and_then(Value::as_array)
@@ -1309,11 +1242,6 @@ impl Service {
         health.get("catalogue_reconcile").cloned()
     }
 
-    /// 等这一次对账把 `expected` 里的库点名成「域外落后」，并核**没有出声**。
-    ///
-    /// 「没出声」= 服务日志里没有那句域外横幅（`…落在旧目录上，但在监听限定…`）。安静那一拍
-    /// 只把名单放进 `/health`，不打印：300 s 一拍的东西，点了名就打印就是刷屏（INC-E01 的纯函数
-    /// 用例钉着文案，这里核的是真进程真没打印）。
     pub fn wait_catalogue_out_of_scope_behind(
         &mut self,
         expected: &[u32],
@@ -1349,7 +1277,6 @@ impl Service {
         }
     }
 
-    /// 等这一次对账把 `expected` 里的库排成 `stamp_only`（只盖落款的空任务）。
     pub fn wait_catalogue_stamp_only(
         &mut self,
         expected: &[u32],
@@ -1420,11 +1347,7 @@ impl Service {
         }
     }
 
-    /// 直查自己起的那台 surreal 的 `/sql`，把**全部**语句结果摊平成一行一条（`LET` 那类非数组结果跳过）。
-    /// 只给库上半边的断言用（O2）；读的是服务正在写的那一库，不是另开连接。
-    /// 拿 E3D 导出的快照（`rvm_verify import` 的产物）对本次运行库里的生成结果：`rvm_verify compare`，连的是
     /// 本次运行自己的 surreal（不给 `--url` 它会去连缺省地址，所以这里总是显式给）。程序路径取环境变量
-    /// `AIOS_RVM_VERIFY_EXE`。输出整份落在运行目录 `rvm-compare-<tag>.log`；不过时回原因（带输出的尾巴）。
     pub fn rvm_compare(
         &self,
         snapshot: &Path,
@@ -1457,7 +1380,6 @@ impl Service {
         }
         // 布尔后的网格是被测服务落在本次运行目录里的（`PLANT_ASSET_ROOT` = 运行目录下的 assets）。
         // `rvm_verify` 不给 `PLANT_MESH_DIR` 时按当前目录找 `assets/meshes`——那是仓根，找不到，
-        // 被关节切过的型钢、开了洞的板就都对不了（requests T2-06，2026-11-12）。
         command.env("PLANT_MESH_DIR", self.run_dir.join("assets").join("meshes"));
         let output = command
             .output()
@@ -1518,11 +1440,6 @@ impl Service {
     }
 
     /// 等房间这一面收敛，三张房间表才读得：整库房间对齐没有欠账（`/health.room_build.alignment_debt.owed_dbnums`
-    /// 是空数组）、欠账清扫器这一拍不在跑、任务表里没有没做完的任务，并且这样持续了一小会儿。
-    ///
-    /// 改了房间定义之后，别的库上的成员归属是任务收尾时叫醒清扫器补的（`trigger_immediate_debt_sweep`），
-    /// 比三水位到位晚一拍：刚到位就读表，读到的是补之前的那一份。「持续一小会儿」躲的是任务刚落终态、
-    /// 清扫器还没被叫醒的那一下。`alignment_debt` 是 `null`（房间这一面不作数）时等不到，超时把最后看到的样子报出来。
     pub fn wait_rooms_settled(&mut self, timeout: Duration, what: &str) {
         const STABLE_FOR: Duration = Duration::from_secs(3);
         let started = Instant::now();
@@ -1569,7 +1486,6 @@ impl Service {
     }
 
     /// 任务表最近 160 条里还没落终态的有几条（哪个库、哪一类都算，房间重建也算）；任务表取不到回 `None`。
-    /// 终态的认法同 [`Self::has_unfinished_task`]。
     fn unfinished_tasks(&self) -> Option<usize> {
         let list = self.get("tasks?limit=160")?;
         let tasks = list.get("tasks")?.as_array()?;
@@ -1587,10 +1503,6 @@ impl Service {
     }
 
     /// 三张房间表读成一份快照，给 `rooms_equal_fresh_init` 对拍用（`assertions::room_tables_differ`）。
-    ///
-    /// 每行拆成两半（[`RoomRow`]）：`identity` 是谁挂在哪间房上——面板、成员、房间号、房间名这些要一字不差的格；
-    /// `numbers` 是算出来的数（成员到面板中心的距离、面板的高度范围），对拍时按容差比：两台服务各算各的，
-    /// 一台是增量前移出来的、一台是从文件整个算的，末位可以差一点。行按 identity 排好，同一 identity 的再按数排。
     pub fn room_tables(&self) -> RoomTables {
         let plain = |row: &Value, key: &str| match row.get(key) {
             None | Some(Value::Null) => "null".to_string(),
@@ -1666,7 +1578,6 @@ impl Service {
         tables
     }
 
-    /// 一个根（按**整棵子树**）在库里挂到的房间号集合。根自己那条边不存在、边写在子件上，所以从
     /// [`Self::store_room_edges_under`] 的边集合里取 `room_num`。
     pub fn store_rooms_of(&self, root: &str) -> BTreeSet<String> {
         self.store_room_edges_under(root)
@@ -1678,7 +1589,6 @@ impl Service {
     /// 一个根名下**整棵子树**的构件（含根自身）。`inst_relate.anc` 只记直接祖先链，所以逐层下探——
     /// 不是一句 `anc CONTAINS` 就完事：2026-10-27 在 room-cross 的库里实测，EQUI `24384/24776` 的
     /// `anc CONTAINS` 只回直接子件 `24384_24777` 一个，而房间边正挂在那个子件上（R124 / R144 / R413），
-    /// 根自己一条边都没有。
     fn store_subtree_members(&self, root: &str) -> Vec<String> {
         const MAX_MEMBERS: usize = 2000;
         const MAX_DEPTH: usize = 8;
@@ -1719,7 +1629,6 @@ impl Service {
     }
 
     /// 整棵子树上的房间边集合，每条边写成 `构件|面板|房间号`（边逐构件按边目标读，走 `unique_room_relate`
-    /// 的边侧，#66）。
     pub fn store_room_edges_under(&self, root: &str) -> BTreeSet<String> {
         let mut edges = BTreeSet::new();
         for member in self.store_subtree_members(root) {
@@ -1741,7 +1650,6 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
-        // 只杀自己起的两个子进程（按句柄），不按名字杀；先服务后库。
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = self.surreal.kill();
@@ -1749,7 +1657,6 @@ impl Drop for Service {
     }
 }
 
-/// 与 `DataPhase::of_db_type` 同一份 meta 库名单：无模型半边，`model_sesno` 永不盖。
 pub(crate) fn is_meta_db_type(db_type: &str) -> bool {
     matches!(
         db_type.trim().to_ascii_uppercase().as_str(),
@@ -1759,7 +1666,6 @@ pub(crate) fn is_meta_db_type(db_type: &str) -> bool {
 
 /// 判断 `(dbnum, sesno)` 上是否有 `data_batch` 正处在「水位已落、任务收尾未完」的瞬时窗口：
 /// - 只要存在处于 `running`（或其它非终态非 `queued`）的 `data_batch`（即使历史里已有更早的
-///   同右端终态任务，如回退后重跑场景），返回 `true`；
 /// - 若存在 `queued` 且尚无任何同 `(dbnum, sesno)` 的终态任务，返回 `true`；
 /// - 若已有终态任务、仅对账轮随后又排了一条 `queued`（2026-10-27 记过的重排场景），返回 `false`。
 pub(crate) fn data_batch_still_closing_from_tasks(

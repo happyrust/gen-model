@@ -1,15 +1,6 @@
 //! `/api/v1/pbs/*`：PBS 树的重建与读取（计划 `.planning/2026-11-25-pbs-tree` Phase 3）。
-//!
 //! - `POST /rebuild`：占门、开回执、后台跑 [`pbs_rebuild::run`]，202 立即返回；进度在 `/health.pbs`。
-//! - `GET /roots`、`/children?parent=pbs:<id>`、`/ancestors?refno=<a_b|a/b>`：逐层读。重建进行中三条都回空、
-//!   带 `rebuilding: true`，免得读到半棵。
-//! - 读出来的每个节点带 `element_cnt`：子树里的构件节点数（口径同回执的「构件」），整棵树一次算好、按最近一次
-//!   重建回执缓存。
-//! - `GET /refnos?node=pbs:<id>`：节点子树里全部构件的 refno（含它自己），前端显隐 / 隔离 / 加载整枝用；走同一份缓存。
-//!
-//! vendor 生成的节点 id 都是字符串：根是 `pbs:⟨0⟩`（不是数字 `pbs:0`），构件是 `pbs:⟨a_b⟩`，骨架是名字的哈希串；
 //! 查询一律 `type::thing('pbs', $id)` 配字符串。父子边的 id 是 `pbs_owner:[父, 序号]`，边上没有 `order_num` 字段，
-//! 排序取 `record::id(id)[1]`；落库的 `children_cnt` 不可信（骨架一律 0），读时现算。
 //! 读查询都带显式 `db` 参数（生产传 `SUL_DB`），供 `mem://` 隔离测试。
 
 use std::collections::{HashMap, HashSet};
@@ -37,14 +28,9 @@ const ROOT_ID: &str = "0";
 const ANCESTOR_DEPTH_LIMIT: usize = 64;
 
 /// 服务端算好的节点类别（前端不猜）：房间 = 房间段建的节点（FRMW、有 refno、id 是房间码的哈希）；
-/// 构件节点的 id 就是 refno，支吊架下的框架 FRMW 也是构件；没有 refno 的是骨架与专业节点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PbsNodeKind {
-    Fixed,
-    Room,
-    Element,
-}
+pub(crate) enum PbsNodeKind { Fixed, Room, Element, }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct PbsNode {
@@ -61,12 +47,8 @@ pub(crate) struct PbsNode {
 }
 
 /// 构件 → 根的祖先链，根在前。虚根 `pbs:⟨0⟩`（`/*`）不在里面：第一个是 `roots` 里的那一个。
-/// `complete = false` = 上溯到半路断了（节点没有父边或父节点不在），给的是能走到的那一截。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct PbsPath {
-    pub path: Vec<PbsNode>,
-    pub complete: bool,
-}
+pub(crate) struct PbsPath { pub path: Vec<PbsNode>, pub complete: bool, }
 
 #[derive(Debug, Deserialize)]
 struct NodeRow {
@@ -142,18 +124,13 @@ pub(crate) async fn children_on(db: &Surreal<Any>, parent_id: &str) -> anyhow::R
              FROM $parent<-pbs_owner \
              ORDER BY order_num ASC;",
         )
-        .bind(("parent_id", parent_id.to_owned()))
-        .await?
-        .check()?;
+        .bind(("parent_id", parent_id.to_owned())).await?.check()?;
     let rows: Vec<NodeRow> = response.take(1)?;
     Ok(rows.into_iter().map(NodeRow::into_node).collect())
 }
 
 /// 一个节点本身，连同它的父（多父时取任一条）。节点不在回 `None`。
-async fn node_with_parent_on(
-    db: &Surreal<Any>,
-    id: &str,
-) -> anyhow::Result<Option<(PbsNode, Option<String>)>> {
+async fn node_with_parent_on(db: &Surreal<Any>, id: &str) -> anyhow::Result<Option<(PbsNode, Option<String>)>> {
     let mut response = db
         .query(
             "LET $node = type::thing('pbs', $node_id); \
@@ -166,9 +143,7 @@ async fn node_with_parent_on(
                (SELECT VALUE <string> record::id(out) FROM $node->pbs_owner LIMIT 1)[0] AS parent \
              FROM $node;",
         )
-        .bind(("node_id", id.to_owned()))
-        .await?
-        .check()?;
+        .bind(("node_id", id.to_owned())).await?.check()?;
     let rows: Vec<NodeWithParentRow> = response.take(1)?;
     Ok(rows
         .into_iter()
@@ -203,10 +178,7 @@ pub(crate) async fn ancestors_on(db: &Surreal<Any>, refno: &str) -> anyhow::Resu
         next = parent;
     }
     chain.reverse();
-    Ok(Some(PbsPath {
-        path: chain,
-        complete,
-    }))
+    Ok(Some(PbsPath { path: chain, complete, }))
 }
 
 /// 读接口只在重建之外回数据，树只在重建时变：按最近一次回执的起止时间缓存，回执变了才重算。
@@ -249,21 +221,14 @@ pub(crate) async fn tree_index_on(db: &Surreal<Any>) -> anyhow::Result<PbsTreeIn
              FROM pbs; \
              SELECT <string> record::id(in) AS child, <string> record::id(out) AS parent FROM pbs_owner;",
         )
-        .await?
-        .check()?;
+        .await?.check()?;
     let rows: Vec<CountRow> = response.take(0)?;
     let edges: Vec<EdgeRow> = response.take(1)?;
     let refnos: HashMap<String, Option<String>> = rows
         .into_iter()
         .map(|row| {
             let id = row.id.clone();
-            let node = NodeRow {
-                id: row.id,
-                name: None,
-                noun: row.noun,
-                refno: row.refno,
-                children_cnt: None,
-            }
+            let node = NodeRow { id: row.id, name: None, noun: row.noun, refno: row.refno, children_cnt: None, }
             .into_node();
             (id, node.refno.filter(|_| node.kind == PbsNodeKind::Element))
         })
@@ -272,14 +237,9 @@ pub(crate) async fn tree_index_on(db: &Surreal<Any>) -> anyhow::Result<PbsTreeIn
     for edge in edges {
         children.entry(edge.parent).or_default().push(edge.child);
     }
-    let is_element: HashMap<String, bool> =
-        refnos.iter().map(|(id, refno)| (id.clone(), refno.is_some())).collect();
+    let is_element: HashMap<String, bool> = refnos.iter().map(|(id, refno)| (id.clone(), refno.is_some())).collect();
     let counts = subtree_element_counts(&is_element, &children);
-    Ok(PbsTreeIndex {
-        refnos,
-        children,
-        counts,
-    })
+    Ok(PbsTreeIndex { refnos, children, counts, })
 }
 
 /// 自底向上累加。成环的几个节点互相不计（祖先接口会单独报成环），不死循环。
@@ -336,7 +296,6 @@ fn subtree_element_refnos(index: &PbsTreeIndex, id: &str) -> Vec<String> {
 }
 
 /// 节点子树里顶层构件根的 refno（供前端按祖先查模型范围，避免父容器与子构件重复查范围）：
-/// 遇到构件节点（含起点自己）就收进清单并不再向它的子构件下潜；骨架与房间节点继续往下找。
 fn subtree_root_element_refnos(index: &PbsTreeIndex, id: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
@@ -372,8 +331,7 @@ async fn checked_children_on(
 }
 
 async fn tree_index_cached(db: &Surreal<Any>) -> anyhow::Result<Arc<PbsTreeIndex>> {
-    let version: TreeVersion =
-        pbs_rebuild::latest().map(|receipt| (receipt.started_at, receipt.finished_at));
+    let version: TreeVersion = pbs_rebuild::latest().map(|receipt| (receipt.started_at, receipt.finished_at));
     let mut cached = TREE_INDEX.lock().await;
     if let Some((cached_version, index)) = cached.as_ref()
         && *cached_version == version
@@ -395,11 +353,7 @@ fn with_element_counts(mut nodes: Vec<PbsNode>, counts: &HashMap<String, u64>) -
 }
 
 fn read_failed(error: anyhow::Error) -> ApiError {
-    ApiError::coded(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal",
-        format!("读 PBS 树失败: {error:#}"),
-    )
+    ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("读 PBS 树失败: {error:#}"))
 }
 
 /// POST /api/v1/pbs/rebuild — 全量重建 PBS 树（先清后建）。只同步做准入与占门，好立刻回 202 / 409 / 503；
@@ -413,21 +367,14 @@ pub async fn pbs_rebuild() -> Result<impl IntoResponse, ApiError> {
         ));
     }
     let Some(db_option) = pbs_rebuild::installed_db_option() else {
-        return Err(ApiError::service_unavailable(
-            "not_ready",
-            "启动还没走到存配置那一步（或进程不是经 run_app 起来的），稍后再试",
-        ));
+        return Err(ApiError::service_unavailable("not_ready", "启动还没走到存配置那一步（或进程不是经 run_app 起来的），稍后再试"));
     };
     let cwd = std::env::current_dir().unwrap_or_default();
     let missing = missing_resources(&cwd);
     if !missing.is_empty() {
         return Err(ApiError::service_unavailable(
             "resource_missing",
-            format!(
-                "缺 PBS 配置表：{}（按进程工作目录 {} 找）",
-                missing.join("、"),
-                cwd.display()
-            ),
+            format!("缺 PBS 配置表：{}（按进程工作目录 {} 找）", missing.join("、"), cwd.display()),
         ));
     }
     let Some(ticket) = pbs_rebuild::try_begin() else {
@@ -441,11 +388,7 @@ pub async fn pbs_rebuild() -> Result<impl IntoResponse, ApiError> {
     tokio::spawn(pbs_rebuild::run(ticket, run, db_option.clone()));
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({
-            "status": "accepted",
-            "phase": "clear",
-            "progress_in": "/api/v1/health -> pbs",
-        })),
+        Json(json!({ "status": "accepted", "phase": "clear", "progress_in": "/api/v1/health -> pbs", })),
     ))
 }
 
@@ -541,15 +484,11 @@ mod tests {
 
     async fn mem_db(name: &str) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://")
-            .await
-            .expect("new isolated memory database");
+            .await.expect("new isolated memory database");
         db.use_ns("pbs_api").use_db(name).await.expect("fixture namespace and database");
         db
     }
 
-    /// 按 vendor 的写法种一棵小树：字符串 id、`pbs_owner:[父, 序号]` 的边、落库的 children_cnt 不可信。
-    /// 虚根 0 → 一号机组(10) → { 厂房(12, 序号 1), 房间 R710(9001，id 是房间码的哈希、refno 24381_7, 序号 0)
-    /// → { 构件 24383_68481, 支吊架 24383_300 → 框架 FRMW 24383_301 } }；另有一个孤儿构件 24383_99（节点在，父边没写进去）。
     async fn seeded(name: &str) -> Surreal<Any> {
         let db = mem_db(name).await;
         db.query(
@@ -568,10 +507,7 @@ mod tests {
              RELATE pbs:⟨24383_300⟩->pbs_owner:[pbs:⟨9001⟩, 1]->pbs:⟨9001⟩; \
              RELATE pbs:⟨24383_301⟩->pbs_owner:[pbs:⟨24383_300⟩, 0]->pbs:⟨24383_300⟩;",
         )
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
+        .await.unwrap().check().unwrap();
         db
     }
 
@@ -583,7 +519,6 @@ mod tests {
         assert_eq!(roots[0].id, "pbs:10");
         assert_eq!(roots[0].children_cnt, 2, "现算，不读落库的 0");
         assert_eq!(roots[0].kind, PbsNodeKind::Fixed);
-
         let level = children_on(&db, "10").await.unwrap();
         let ids: Vec<&str> = level.iter().map(|node| node.id.as_str()).collect();
         assert_eq!(ids, ["pbs:9001", "pbs:12"], "按边 id 里的序号排");
@@ -591,7 +526,6 @@ mod tests {
         assert_eq!(level[0].refno.as_deref(), Some("24381_7"));
         assert_eq!(level[0].children_cnt, 2);
         assert_eq!(level[1].kind, PbsNodeKind::Fixed);
-
         let in_room = children_on(&db, "9001").await.unwrap();
         let kinds: Vec<(Option<&str>, PbsNodeKind)> =
             in_room.iter().map(|node| (node.noun.as_deref(), node.kind)).collect();
@@ -613,7 +547,6 @@ mod tests {
         let ids: Vec<&str> = found.path.iter().map(|node| node.id.as_str()).collect();
         assert_eq!(ids, ["pbs:10", "pbs:9001", "pbs:24383_68481"], "根在前，虚根不在里面");
         assert!(found.complete);
-
         assert_eq!(ancestors_on(&db, "1_1").await.unwrap(), None, "不在树里");
         let orphan = ancestors_on(&db, "24383_99").await.unwrap().expect("节点在");
         assert_eq!(orphan.path.len(), 1);
@@ -624,10 +557,7 @@ mod tests {
     async fn a_cycle_in_the_owner_edges_is_reported_not_looped() {
         let db = seeded("cycle").await;
         db.query("RELATE pbs:⟨10⟩->pbs_owner:[pbs:⟨24383_68481⟩, 0]->pbs:⟨24383_68481⟩; DELETE pbs_owner:[pbs:⟨0⟩, 0];")
-            .await
-            .unwrap()
-            .check()
-            .unwrap();
+            .await.unwrap().check().unwrap();
         let error = ancestors_on(&db, "24383_68481").await.unwrap_err();
         assert!(error.to_string().contains("成环"), "{error:#}");
     }
@@ -644,7 +574,6 @@ mod tests {
         assert_eq!(of("10"), Some(3));
         assert_eq!(of(ROOT_ID), Some(3), "虚根下是整棵树的构件数，父边没写进去的孤儿不在里面");
         assert_eq!(of("24383_68481"), Some(0));
-
         let level = with_element_counts(children_on(&db, "10").await.unwrap(), counts);
         let shown: Vec<(&str, u64)> = level
             .iter()
@@ -656,10 +585,7 @@ mod tests {
     #[test]
     fn a_cycle_in_the_owner_edges_does_not_hang_the_count() {
         let is_element = HashMap::from([("a".to_owned(), true), ("b".to_owned(), true)]);
-        let children = HashMap::from([
-            ("a".to_owned(), vec!["b".to_owned()]),
-            ("b".to_owned(), vec!["a".to_owned()]),
-        ]);
+        let children = HashMap::from([("a".to_owned(), vec!["b".to_owned()]), ("b".to_owned(), vec!["a".to_owned()]),]);
         assert_eq!(subtree_element_counts(&is_element, &children).len(), 2);
     }
 
@@ -672,53 +598,27 @@ mod tests {
             ["24383_300", "24383_301", "24383_68481"],
             "房间下的构件与子构件，房间自己不算，按 refno 排"
         );
-        assert_eq!(
-            subtree_element_refnos(&index, "24383_300"),
-            ["24383_300", "24383_301"],
-            "构件自己也在里面"
-        );
+        assert_eq!(subtree_element_refnos(&index, "24383_300"), ["24383_300", "24383_301"], "构件自己也在里面");
         assert_eq!(subtree_element_refnos(&index, "12"), Vec::<String>::new());
-        assert_eq!(
-            subtree_element_refnos(&index, ROOT_ID).len(),
-            3,
-            "父边没写进去的孤儿不在虚根下"
-        );
+        assert_eq!(subtree_element_refnos(&index, ROOT_ID).len(), 3, "父边没写进去的孤儿不在虚根下");
         assert!(index.refnos.contains_key("24383_99"));
         assert!(!index.refnos.contains_key("没有这个"));
-
         assert_eq!(
             subtree_root_element_refnos(&index, "9001"),
             ["24383_300", "24383_68481"],
             "顶层构件根只收 BRAN 与 STRU，不再重复收 STRU 下面的框架子构件"
         );
-        assert_eq!(
-            subtree_root_element_refnos(&index, "24383_300"),
-            ["24383_300"],
-            "点构件自己时顶层根就是它本身"
-        );
-        assert_eq!(
-            subtree_root_element_refnos(&index, "24383_301"),
-            ["24383_301"]
-        );
-        assert_eq!(
-            checked_children_on(&db, &index, "没有这个").await.unwrap(),
-            None,
-            "不存在的父节点回 None（接口转 404），不回空数组"
-        );
+        assert_eq!(subtree_root_element_refnos(&index, "24383_300"), ["24383_300"], "点构件自己时顶层根就是它本身");
+        assert_eq!(subtree_root_element_refnos(&index, "24383_301"), ["24383_301"]);
+        assert_eq!(checked_children_on(&db, &index, "没有这个").await.unwrap(), None, "不存在的父节点回 None（接口转 404），不回空数组");
         assert!(checked_children_on(&db, &index, "12").await.unwrap().unwrap().is_empty());
     }
 
     #[test]
     fn a_cycle_in_the_owner_edges_does_not_hang_the_refno_walk() {
         let index = PbsTreeIndex {
-            refnos: HashMap::from([
-                ("a".to_owned(), Some("1_1".to_owned())),
-                ("b".to_owned(), Some("1_2".to_owned())),
-            ]),
-            children: HashMap::from([
-                ("a".to_owned(), vec!["b".to_owned()]),
-                ("b".to_owned(), vec!["a".to_owned()]),
-            ]),
+            refnos: HashMap::from([("a".to_owned(), Some("1_1".to_owned())), ("b".to_owned(), Some("1_2".to_owned())),]),
+            children: HashMap::from([("a".to_owned(), vec!["b".to_owned()]), ("b".to_owned(), vec!["a".to_owned()]),]),
             counts: HashMap::new(),
         };
         assert_eq!(subtree_element_refnos(&index, "a"), ["1_1", "1_2"]);
@@ -732,7 +632,6 @@ mod tests {
         assert_eq!(normalize_refno("pe:⟨24383_68481⟩").as_deref(), Some("24383_68481"));
         assert_eq!(normalize_refno("24383"), None);
         assert_eq!(normalize_refno("a_b"), None);
-
         assert_eq!(parse_pbs_id("pbs:12").as_deref(), Some("12"));
         assert_eq!(parse_pbs_id("pbs:⟨24383_68481⟩").as_deref(), Some("24383_68481"));
         assert_eq!(parse_pbs_id("pe:12"), None, "只收 pbs 表");

@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
@@ -47,7 +46,6 @@ use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::data_interface::update_scope::UpdateScope;
 use crate::data_interface::watch_scope;
 
-
 use super::{BaselineNodeRow, DbnumPreview, Exclusion, MAX_ANCESTOR_DEPTH, configured_delivery_unit_types, emit, resolve_delivery_unit_types};
 
 /// One incoming element operation kind within a session (drops `None`).
@@ -70,7 +68,6 @@ impl IncomingKind {
 }
 
 /// Net operation for one `refno` after merging all its ops across the whole
-/// pending window (spec §预览结构).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NetOp {
@@ -78,15 +75,10 @@ pub enum NetOp {
     Modified,
     Deleted,
     /// Add-then-delete within the window: no net model change (session detail
-    /// remains traceable, but the element neither exists nor needs generation).
     Cancelled,
 }
 
 /// Fold one incoming op into the running net op for a `refno` (pure).
-///
-/// Rules (spec §预览结构): 新增后修改→新增; 多次修改→修改; 修改后删除→删除;
-/// 新增后删除→无净变化(Cancelled). Re-creation after delete/cancel restarts from
-/// the incoming op.
 pub fn fold_net_op(prev: Option<NetOp>, incoming: IncomingKind) -> NetOp {
     use IncomingKind::*;
     use NetOp::*;
@@ -119,12 +111,10 @@ pub struct NetChange {
     pub refno: String,
     pub net: NetOp,
     /// `true` when this net change should trigger model (re)generation.
-    /// Always `false` for [`NetOp::Cancelled`].
     pub model_affecting: bool,
 }
 
 /// Net change of one `refno` with its identity kept for graph resolution.
-///
 /// Internal richer form of [`NetChange`]: the delivery-unit rollup needs
 /// the actual [`RefnoEnum`] to walk the ownership graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,8 +125,6 @@ pub struct NetChangeDetail {
 }
 
 /// Merge per-session ops into per-`refno` net change details (ordered by `sesno`).
-///
-/// 读一次进程开关的薄壳；纯形态与判据见 [`merge_net_change_details_with`]。
 pub fn merge_net_change_details(
     range_eles: &std::collections::BTreeMap<u32, Vec<EleOperationData>>,
 ) -> Vec<NetChangeDetail> {
@@ -147,18 +135,9 @@ pub fn merge_net_change_details(
 }
 
 /// Merge per-session ops into per-`refno` net change details (ordered by `sesno`).
-///
-/// `range_eles` is a `BTreeMap<sesno, ops>` so iteration is already in session
-/// order. Model-impact accumulates across contributing ops via
 /// [`classify_operation_impact`]; a cancelled element is never model-affecting.
-///
 /// `model_affecting` 报的是**执行侧会不会为它排模型工作**，所以它得跟着 direct 窗口
-/// 规划器的元数据门走（`metadata_gate` = [`crate::options::model_skip_metadata_only_changes`]）：
-/// 门开着时判据落回 [`classify_operation_impact`]，它与门共用同一份两票
 /// （`model_impact::attribute_is_metadata_only`）；门关上时规划器对任何一次属性变化都整根重算，
-/// 于是这里也不许再有 `Skip`——否则预览会说「不影响模型」，而执行照样重算那个根。
-///
-/// 只有这一个开关：第二档（S6「字典 DCHC=0 ∧ 生成侧不读」）是那份两票的一部分，没有自己的
 /// 旋钮可读（`model_skip_unread_attribute_changes` 已于 2026-09-17 退役）。
 pub fn merge_net_change_details_with(
     range_eles: &std::collections::BTreeMap<u32, Vec<EleOperationData>>,
@@ -197,32 +176,14 @@ pub fn merge_net_change_details_with(
 }
 
 /// owner 链上溯的跳数上限。数据异常造出环时靠它收敛，取值与祖先预载的 9 跳预算
-/// 同量级再留一倍余量——真实模型的 WORL→图元最深也远不到这个数。
 pub(crate) const DELETE_PROPAGATION_HOP_CAP: usize = 32;
 
 /// 把删除沿 owner 链**往下**传：父没了，整支就是删除，历史会话里对子节点的修改
-/// 不再是「更新」。
-///
-/// [`merge_net_change_details`] 是严格逐 refno 折叠的，元素之间没有任何传播：
-/// 「子在 25 被改、父在 26 被删」折出来是一个 `Modified` 的子 + 一个 `Deleted` 的父，
-/// 于是那个子照样进计划、照样被当成活目标去文件里解析祖先链——而它此刻已经随父
-/// 一起从文件里消失了。这一步就是把那半边补上。
-///
-/// 传播用的是**同一张优先级表**（`fold_net_op(prev, Delete)`），不另立语义，两种
-/// 子节点因此自动分开：本来就存在的（`Modified`）落到 `Deleted`，该清的持久行会被
-/// 清；本窗口内新建的（`Added`）落到 `Cancelled`，它压根没落过库，不用清。
-///
-/// `owner_of` 给的是**后态** owner（窗口内改过 OWNER 的以新值为准）。解不出 owner
-/// 就在那里停下，不再上溯——保守地维持现状，宁可多做一次更新，也不能凭一条断掉的
-/// 链把活元素判成删除。
-///
-/// 返回被改判的条数，供调用方决定要不要在告警里说一声。
 pub fn propagate_deletes_to_descendants(
     details: &mut [NetChangeDetail],
     owner_of: impl Fn(RefnoEnum) -> Option<RefnoEnum>,
 ) -> usize {
     // 后态里已经不存在的那些：`Deleted` 是删掉的，`Cancelled` 是窗口内建了又删的，
-    // 两种都不存在，名下的子孙同样不存在。
     let gone: HashSet<RefnoEnum> = details
         .iter()
         .filter(|detail| matches!(detail.net, NetOp::Deleted | NetOp::Cancelled))
@@ -247,7 +208,6 @@ pub fn propagate_deletes_to_descendants(
                 if folded != detail.net {
                     detail.net = folded;
                     // 删除不需要「这次改动影响不影响模型」那套判断：要做的事情是
-                    // 清掉它的持久行，而那件事与它改了什么无关。
                     detail.model_affecting = folded == NetOp::Deleted;
                     changed += 1;
                 }
@@ -273,14 +233,9 @@ pub fn merge_net_changes(
         .collect()
 }
 
-// ---------------------------------------------------------------------------
 // Minimal delivery unit resolution (spec §最小交付单元, plan 阶段 3)
-// ---------------------------------------------------------------------------
 
 /// One affected minimal delivery unit (spec §预览结构).
-///
-/// Counts are deduped by `refno` over the whole pending window; the same element
-/// contributes at most once per unit (a cross-unit move touches both units).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryUnitSummary {
     /// Delivery-unit root as `a/b` pdms string.
@@ -296,7 +251,6 @@ pub struct DeliveryUnitSummary {
     pub moved_out: u32,
     /// Reverse-cascade hits (ADR-003 workflow B): a change ELSEWHERE (a shared
     /// catalogue/spec element or a connected element such as a NOZZ) whose
-    /// forward reference points into this unit, forcing it to regenerate even
     /// though nothing inside it changed directly. Deduped by referrer.
     #[serde(default)]
     pub cascaded: u32,
@@ -305,26 +259,18 @@ pub struct DeliveryUnitSummary {
     /// `true` when the execute phase will (re)generate this unit.
     pub will_generate: bool,
     /// 这个单元自己没变，是**祖先动了**：某个属主的纯位姿变更让它的隐含直管段作废，
-    /// 而管段的世界变换只有生成层推得出来（issue #5 的容器侧，见
-    /// `model_update_plan::DERIVED_GEOMETRY_UNIT_NOUNS`）。这类单元的变更计数全为 0
-    /// 但仍 `will_generate`——计数是 0 正是它的语义，不是漏统计。
     #[serde(default)]
     pub owner_moved: bool,
     /// Delivery-unit root's OWNER (parent) in the PRE-update state (`a/b`), if
-    /// resolvable. Lets the frontend refresh / prune the OLD tree branch when the
-    /// unit itself moved or was deleted (plan 阶段 6.2 「原 OWNER」).
     #[serde(default)]
     pub old_owner: Option<String>,
     /// Delivery-unit root's OWNER (parent) in the POST-update state (`a/b`), if
-    /// resolvable. Lets the frontend refresh the NEW tree branch when the unit
-    /// was added or moved in (plan 阶段 6.2 「新 OWNER」).
     #[serde(default)]
     pub new_owner: Option<String>,
 }
 
 /// Net change statistics grouped by the nearest owning ZONE. ZONE is a
 /// reporting bucket only; it never becomes an incremental data boundary or a
-/// model generation root.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ZoneSummary {
     /// Empty for the explicit "ZONE 归属未知" bucket.
@@ -337,16 +283,12 @@ pub struct ZoneSummary {
     pub moved_out: u32,
     pub model_affecting: u32,
     /// Affected model roots belonging to this ZONE in either the pre- or
-    /// post-update ownership graph. A moved root may appear in both buckets.
     pub units: Vec<DeliveryUnitSummary>,
 }
 
 /// Net change statistics grouped by the nearest owning SITE（ADR-020 第 1 项，
 /// S2-G 预览树的顶层语言）。与 [`ZoneSummary`] 同一套分桶引擎：SITE 是选取入口
 /// 与报告口径，**不是执行范围**——执行边界仍是（dbnum, 会话号区间）。
-///
-/// 级联单元（`cascaded`）挂在**触发批次**的 `DbnumPreview` 下，按它自己的 SITE
-/// 祖先入桶——消费方要知道「SITE 桶是报告口径，选择的是批次」。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SiteSummary {
     /// Empty for the explicit "SITE 归属未知" bucket（解析不出 SITE 祖先的变化）.
@@ -359,7 +301,6 @@ pub struct SiteSummary {
     pub moved_out: u32,
     pub model_affecting: u32,
     /// Affected model roots belonging to this SITE in either the pre- or
-    /// post-update ownership graph. A moved root may appear in both buckets.
     pub units: Vec<DeliveryUnitSummary>,
 }
 
@@ -373,11 +314,7 @@ pub struct OwnerNode {
 }
 
 /// Pre/post ownership snapshot for the pending window.
-///
-/// `base` is the current (pre-update) Surreal PE/OWNER graph. `overlay` is the
 /// OWNER coverage graph from the window ops: the post-update owner/noun of every
-/// added or modified element — including ancestors that move within the same
-/// window. `deleted_post` holds net-deleted refnos (absent in the post state).
 #[derive(Debug, Clone, Default)]
 pub struct OwnershipSnapshot {
     pub base: HashMap<RefnoEnum, OwnerNode>,
@@ -385,10 +322,6 @@ pub struct OwnershipSnapshot {
     pub deleted_post: HashSet<RefnoEnum>,
     /// ADR-003 reverse-reference index: `referenced_refno → [referrer_refnos]`,
     /// the reversal of forward reference attributes (`SPRE`/`CATR`/`HREF`/`TREF`/
-    /// `PRTREF`/`DESP`/…). Empty until the persist path (workflow B1) populates it;
-    /// when present, [`build_unit_rollup`] cascades a changed referenced element to
-    /// every referrer's delivery unit — closing the「改共享目录/规格 or 被连接元件
-    /// → 重生成引用它的设计实例（含其 TUBI）」缺口. Empty ⇒ behaviour unchanged.
     pub ref_reversal: HashMap<RefnoEnum, Vec<RefnoEnum>>,
 }
 
@@ -408,26 +341,11 @@ impl OwnershipSnapshot {
 }
 
 /// 核对表 R2：元素自身或任一祖先是 XGEOMETRY 时，core 一律不让它进局部更新
-/// （`DB_Element::climb(e, NOUN_XGEOM).isNull()` 必须为真才继续，
-/// `docs/specs/core3d-partial-update-conformance.md` R2）。显式几何走另一条路。
-///
-/// **落点是这里而不是采集层**：`partition_operation_impacts` 手里只有窗口操作、没有
-/// owner 链；`build_model_update_plan` 手里只有窗口自己的 overlay，不是完整链。
-/// [`OwnershipSnapshot`] 是唯一一处**不额外打库**就有完整 pre/post 图的地方。
 pub fn under_xgeometry(snap: &OwnershipSnapshot, refno: RefnoEnum, post: bool) -> bool {
     resolve_report_ancestor(snap, refno, post, "XGEOM").is_some()
 }
 
 /// `candidates` 里被 XGEOMETRY 门挡下的那些（[`under_xgeometry`]）。
-///
-/// pre/post 口径照 [`build_unit_rollup`] 现成的走，**不是随便选的**：
-///
-/// | 两态 | 判据 | 为什么 |
-/// |---|---|---|
-/// | 只在 post（新建） | post | 它此前不存在，只有后态可判 |
-/// | 只在 pre（删除） | pre | 它已经没了，只有前态可判 |
-/// | 两态都在（修改） | **两态都在 XGEOM 底下才挡** | 搬进搬出 XGEOM 的那一次**必须照常处理**，否则搬出来的东西永远不画、搬进去的永远不擦 |
-/// | 两态都不在 | 不挡 | 图里没有它，判不了；落在「不挡」这一侧是多做不是漏做 |
 pub fn xgeometry_gates(
     snap: &OwnershipSnapshot,
     candidates: &HashSet<RefnoEnum>,
@@ -477,7 +395,6 @@ pub(crate) fn resolve_report_ancestor(
 }
 
 /// 报告分桶的中间形态：ZONE 与 SITE 共用同一套引擎（ADR-020「`ZoneSummary`
-/// 同款做法」），出口各自映射成 [`ZoneSummary`] / [`SiteSummary`]。
 #[derive(Default)]
 pub(crate) struct ReportBucket {
     pub(crate) refno: String,
@@ -516,9 +433,7 @@ pub(crate) fn bucket_accumulator<'a>(
 }
 
 /// Pure per-noun report rollup. Counts are deduplicated net changes over the
-/// fixed sesno window; moves affect both the source and destination buckets.
 /// Buckets are keyed / sorted by the ancestor's pdms refno string; the empty
-/// key is the explicit `unknown_label` bucket.
 pub(crate) fn build_report_rollup(
     snap: &OwnershipSnapshot,
     details: &[NetChangeDetail],
@@ -591,7 +506,6 @@ pub(crate) fn build_report_rollup(
 }
 
 /// Pure ZONE report rollup. Counts are deduplicated net changes over the fixed
-/// sesno window; moves affect both the source and destination buckets.
 pub fn build_zone_rollup(
     snap: &OwnershipSnapshot,
     details: &[NetChangeDetail],
@@ -614,7 +528,6 @@ pub fn build_zone_rollup(
 }
 
 /// Pure SITE report rollup（ADR-020 第 1 项）——与 ZONE 同引擎，只换名词与
-/// 未知桶文案。所有权链不跨库，本库窗口内变更元素的 SITE 祖先必然在本库。
 pub fn build_site_rollup(
     snap: &OwnershipSnapshot,
     details: &[NetChangeDetail],
@@ -638,7 +551,6 @@ pub fn build_site_rollup(
 
 /// Nearest self-or-ancestor whose noun is one of `unit_types` (upper-cased set
 /// from [`resolve_delivery_unit_types`]). Walking bottom-up guarantees nested
-/// delivery types pick the NEAREST ancestor. Returns `(root, noun, name)`;
 /// `None` when nothing matches before the chain ends.
 pub fn resolve_delivery_unit(
     snap: &OwnershipSnapshot,
@@ -675,11 +587,8 @@ pub struct ResolvedUnit {
 }
 
 /// Resolve the minimal delivery unit of one change in one state.
-///
 /// `None` means no delivery-unit ancestor matched (the change sits above every
 /// delivery unit, or the ownership chain is broken) — the model-generation skip
-/// + warning case. There is NO whole-ZONE fallback: generation happens strictly
-/// per minimal delivery unit.
 pub fn resolve_change_unit(
     snap: &OwnershipSnapshot,
     refno: RefnoEnum,
@@ -715,7 +624,6 @@ pub(crate) fn direct_root_allowed(
     use crate::data_interface::generation_root::GenerationRootKind;
 
     // A changed catalogue/spec normal root is only an intermediate when it has
-    // referrers: regenerate the dependent design roots, not the catalogue node
     // itself. Ordinary normal-granularity design roots still run directly.
     unit.kind == GenerationRootKind::DeliveryUnit
         || snap
@@ -729,8 +637,6 @@ pub(crate) fn valid_refno(refno: RefnoEnum) -> Option<RefnoEnum> {
 }
 
 /// Build the post-state OWNER coverage graph + net-deleted set from the pending
-/// window ops. Ops fold in ascending `sesno` order so the overlay reflects the
-/// FINAL post-update state (re-adds revive, later deletes win).
 pub fn build_owner_overlay(
     range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
 ) -> (HashMap<RefnoEnum, OwnerNode>, HashSet<RefnoEnum>) {
@@ -757,8 +663,6 @@ pub fn build_owner_overlay(
                 EleOperationDetail::Modified(modified) => {
                     deleted.remove(&refno);
                     // Post owner: prefer the element's own current data, then an
-                    // explicit OWNER attribute change. When neither is known the
-                    // base (unchanged) owner keeps applying — no overlay entry.
                     let (_, new_owner) = owner_change(op);
                     let owner = valid_refno(RefnoEnum::from(modified.current_data.owner))
                         .or(new_owner)
@@ -786,16 +690,8 @@ pub fn build_owner_overlay(
     (overlay, deleted)
 }
 
-// ---------------------------------------------------------------------------
 // ADR-003 workflow B1: forward-reference reversal (reverse-cascade index build)
-//
 // Pure core only. The persist path (increment_pipeline) will call
-// [`extract_reverse_ref_edges`] per changed element and store each
-// `referenced → referrer` edge; [`resolve_unit_rollup_on`] then loads that index
-// into `OwnershipSnapshot::ref_reversal` so [`build_unit_rollup`] cascades a
-// shared-catalogue/spec or connection change to every referrer's delivery unit.
-// SurrealQL emit + query are the remaining DB wiring (need a live Surreal/E3D).
-// ---------------------------------------------------------------------------
 
 /// Every element refno one attribute value points at (single ref or ref-list).
 pub(crate) fn value_ref_targets(value: &NamedAttrValue) -> Vec<RefnoEnum> {
@@ -808,14 +704,6 @@ pub(crate) fn value_ref_targets(value: &NamedAttrValue) -> Vec<RefnoEnum> {
 }
 
 /// 建边资格：该属性携带的 element 引用是否写入反向索引。
-///
-/// 「是不是引用」由 schema（`att_type == ELEMENT`）决定，与「改它产生什么效果」
-/// （效果分类）**解耦**——绑在一起时，被归入 DirectGeometry 的引用属性
-/// （`NGMR`/`ORRF`/`VXREF`）会静默丢失级联边：引用目标变化时引用者不重生成，
-/// 布尔/朝向结果陈旧。curated `DependencyCascade` 名单继续兜底，覆盖 schema
-/// 缺失、或值为引用数组而 `att_type` 非 ELEMENT 的属性（如 `PRTREF`）。
-/// `OWNER` 是唯一显式排除项：所有权走 ownership 图，反向索引只保留真正的
-/// 交叉引用。
 pub(crate) fn reference_edge_eligible(name: &str) -> bool {
     if attribute_is_reference(name) {
         return crate::data_interface::model_impact::normalize_attribute_name(name) != "OWNER";
@@ -825,11 +713,6 @@ pub(crate) fn reference_edge_eligible(name: &str) -> bool {
 
 /// Post-state reversible element references of one attr map (deduped,
 /// self-excluded, valid only).
-///
-/// Admission is [`reference_edge_eligible`]: every schema ELEMENT reference
-/// except structural `OWNER`, plus the curated
-/// [`AttributeEffect::DependencyCascade`] names as fallback (`SPRE`/`CATR`/
-/// `HREF`/`TREF`/`PRTREF`/`DESP`/…).
 pub fn reference_cascade_targets(att: &NamedAttrMap, referrer: RefnoEnum) -> Vec<RefnoEnum> {
     let mut out: Vec<RefnoEnum> = Vec::new();
     for (name, value) in att.map.iter() {
@@ -851,20 +734,13 @@ pub struct ReverseRefEdges {
     /// The changed element that carries the forward references (the referrer).
     pub referrer: RefnoEnum,
     /// Post-state referenced targets — the elements this referrer points at
-    /// through DependencyCascade reference attributes (deduped, self excluded).
     pub referenced: Vec<RefnoEnum>,
     /// `true` when the referrer was deleted → drop all its outgoing edges.
     pub purge: bool,
 }
 
 /// Extract the reverse-reference edges from one element operation (ADR-003 B1, pure).
-///
-/// Reverses the changed element's forward DependencyCascade references into
-/// `referenced → referrer` edges. Add / Modified read the post-state full attr
-/// map (`att_map()` / `current_data.att_map()`); Deleted asks to purge the
 /// referrer's outgoing edges; None is a no-op. The DB adapter turns each edge
-/// into a stored row and the rollup consults it via
-/// [`OwnershipSnapshot::ref_reversal`].
 pub fn extract_reverse_ref_edges(op: &EleOperationData) -> ReverseRefEdges {
     let referrer = RefnoEnum::from(op.refno);
     let referenced = match &op.detail {
@@ -890,16 +766,9 @@ pub(crate) fn render_ref_rev_edge(referrer: &str, referenced: RefnoEnum) -> Stri
 }
 
 /// Render the per-window reverse-index maintenance statements (ADR-003 B1-emit, pure).
-///
 /// `ref_rev` is a graph edge table (`in` = referrer, `out` = referenced), so per
 /// changed element (skipping `None`) `DELETE <ele>->ref_rev` clears its stale
-/// outgoing edges through the element's own adjacency — no table scan and no
-/// secondary index needed. 批量口径（plan 2026-09-06 §3 D1 / P3）：**所有 referrer 的清理排在
 /// 前面，整窗口的边攒成一条 `INSERT RELATION IGNORE INTO ref_rev [..]`**——边 id 是
-/// `[referrer, referenced]` 复合键，重放撞上已有边就跳过；删除仍逐 referrer 一条（图邻接删，
-/// 没有数组形态），但都在插入之前。
-///
-/// The persist path runs these BEST-EFFORT / non-fatal: a failure must never
 /// block the data batch or the applied watermark (a missing edge only means a
 /// possibly-missed cascade, self-healed on the next touch or a full rebuild).
 pub fn build_reverse_index_statements(
@@ -955,7 +824,6 @@ pub struct ReverseIndexRebuildReport {
 
 /// Extract all reverse-reference rows represented by complete current-state
 /// attribute maps. This is the pure seam shared by the live full rebuild and
-/// its regression tests.
 pub fn collect_reverse_index_rows<'a>(
     attmaps: impl IntoIterator<Item = &'a NamedAttrMap>,
 ) -> Vec<(RefnoEnum, RefnoEnum)> {
@@ -974,7 +842,6 @@ pub fn collect_reverse_index_rows<'a>(
 }
 
 /// Staging rows are plain `{ in, out }` records: a staging table cannot hold
-/// `ref_rev:[…]` ids, so the composite edge ids are minted during the swap.
 pub(crate) fn render_reverse_index_insert(table: &str, rows: &[(RefnoEnum, RefnoEnum)]) -> String {
     let values = rows
         .iter()
@@ -1020,13 +887,7 @@ pub(crate) async fn insert_reverse_index_stage_rows(
 }
 
 /// 只重建这批引用者的出向 `ref_rev` 边——增量维护失败后的定点修复。
-///
-/// 从**库里的当前状态**算，不重放文件窗口：PE 主数据在反向索引维护之前就已经落库
-/// （失败会直接中断整个窗口），所以库里那份就是那次维护本该看到的 post-state。
-/// 因此这个修复与窗口重放等价，而且天然幂等——重跑一次得到同一批边。
-///
 /// 形状与 [`build_reverse_index_statements`] 一致：先按元素自身的邻接清掉旧的出向边，
-/// 再为**还活着的**元素重新落边。删掉的元素只清不写，否则修复会把它的边又请回来。
 pub async fn repair_reverse_index_for(referrers: &[RefnoEnum]) -> anyhow::Result<()> {
     const CHUNK: usize = 500;
     for chunk in referrers.chunks(CHUNK) {
@@ -1075,22 +936,12 @@ pub async fn repair_reverse_index_for(referrers: &[RefnoEnum]) -> anyhow::Result
 }
 
 /// Rebuild the complete reverse-reference index from all current, non-deleted
-/// `pe` rows.
-///
-/// The build is isolated in `ref_rev_rebuild`; the live `ref_rev` table is
-/// replaced only after every source attribute record has been scanned and all
-/// staging writes have succeeded. The final delete/copy is one Surreal
-/// transaction, so a failed rebuild cannot leave the live index half-empty.
-///
 /// This is intentionally an explicit service operation rather than part of the
-/// increment watermark path: cold imports/backfills call it once, while later
 /// changes remain covered by [`build_reverse_index_statements`].
 pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport> {
     const STAGE_TABLE: &str = "ref_rev_rebuild";
     // 200 而不是 500：每批 `SELECT VALUE refno.*` 的响应在真库上约 120 KB（500 条），
     // WebSocket 客户端累计到第 97 批左右就撞 `receiving from an empty and closed
-    // channel`，而服务端一切正常（HTTP 直连 1324 批全通，1.5 分钟）。降到 200 条
-    // 后读阶段 3309 批全部跑完，同一条重建从「21 秒必红」变成 375 秒通过。
     const READ_CHUNK: usize = 200;
     const WRITE_CHUNK: usize = 500;
 
@@ -1153,7 +1004,6 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
         // Some implicit/structural members exist only in their noun table while
         // their common `pe` row is absent. Scan those dictionary noun tables as
         // a supplement; otherwise genuine consumers such as 11 of the 72 DAMP
-        // rows referencing SPCO 23274/295504 are invisible to a pe-only rebuild.
         let mut nouns = aios_core::get_default_pdms_db_info()
             .named_attr_info_map
             .iter()
@@ -1194,15 +1044,9 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
         }
 
         // The composite `ref_rev:[in, out]` id makes the swap deduplicate by
-        // itself, and graph adjacency replaces the old secondary indexes — which
-        // would otherwise linger on legacy databases indexing fields the edge
-        // rows no longer carry.
         // `RETURN NONE` 不能省：`INSERT RELATION ... (SELECT ...)` 默认把插入的每一行
-        // 都回给客户端。真库有 61 万条边，那个响应约 60 MB——服务端事务提交成功，
         // 客户端却先在 WebSocket 上撞 `receiving from an empty and closed channel`，
-        // 于是调用方看到「重建失败」而库里其实已经换好了（实测：报错后 `ref_rev`
         // 610605 行、SPCO 23274_295504 的 75 个引用者全在）。实测 20000 行 2021 KB
-        // → 加 `RETURN NONE` 后 0.1 KB；全量单事务 50.8s、响应 0.09 KB。
         let swap_sql = format!(
             "BEGIN TRANSACTION;\n\
              DELETE ref_rev;\n\
@@ -1234,14 +1078,12 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
 
     if build_result.is_err() {
         // Best-effort cleanup only; the live table was never touched unless the
-        // final transaction committed successfully.
         let _ = SUL_DB.query(format!("DELETE {STAGE_TABLE};")).await;
     }
     build_result
 }
 
 /// Assemble the `referenced → [referrers]` index consumed by [`build_unit_rollup`]
-/// from flat `(referrer, referenced)` edge rows (ADR-003 B1-query, pure; deduped).
 pub fn assemble_ref_reversal(
     rows: &[(RefnoEnum, RefnoEnum)],
 ) -> HashMap<RefnoEnum, Vec<RefnoEnum>> {
@@ -1257,11 +1099,9 @@ pub fn assemble_ref_reversal(
 
 /// Fetch the raw `(referrer, referenced)` edges whose `referenced` is one of
 /// `seeds`, chunked so a wide window cannot build an oversized statement.
-///
 /// Walks the seeds' own incoming `ref_rev` adjacency (`<-ref_rev`) instead of
 /// filtering the edge table, so the lookup cost follows the number of matching
 /// edges rather than the table size. `array::flatten` is required because a
-/// multi-record traversal otherwise groups `in`/`out` per source record.
 pub(crate) async fn fetch_ref_rev_edges_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     seeds: &HashSet<RefnoEnum>,
@@ -1299,13 +1139,7 @@ pub(crate) async fn fetch_ref_rev_edges_on(
 }
 
 /// 生产侧的反查入口。**读透形态直接报错，不返回空集**（ADR-063 D3）。
-///
 /// 那一档不维护 `ref_rev`（`increment_pipeline` 跳过 `maintain_reverse_index`），查出来的
-/// 空集与「这个元素真的没有引用者」长得一模一样——而后者会让引用它的根静默不重生成。
-/// 报错让调用方走既有的退化路：`resolve_unit_rollup_on` 置 `cascade_deferred`、
-/// `expand_live_reverse_cascade` 让那条工作项失败，两条都是看得见的。
-///
-/// `face` 必须是 `db` 那个库的形态：形态决定它维不维护 `ref_rev`。
 pub(crate) async fn fetch_ref_rev_edges(
     face: crate::options::DataFace,
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
@@ -1318,38 +1152,15 @@ pub(crate) async fn fetch_ref_rev_edges(
     fetch_ref_rev_edges_on(db, seeds).await
 }
 
-pub(crate) async fn load_ref_reversal(
-    seeds: &HashSet<RefnoEnum>,
-) -> anyhow::Result<HashMap<RefnoEnum, Vec<RefnoEnum>>> {
-    load_ref_reversal_on(&SUL_DB, crate::options::data_face(), seeds).await
-}
-
-/// 同 [`load_ref_reversal`]，反查读的是 `db` 那个库，形态取 `data_face`——
-/// 形态决定那个库维不维护 `ref_rev`（ADR-063 D3）。
-pub(crate) async fn load_ref_reversal_on(
-    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-    data_face: crate::options::DataFace,
-    seeds: &HashSet<RefnoEnum>,
-) -> anyhow::Result<HashMap<RefnoEnum, Vec<RefnoEnum>>> {
-    Ok(assemble_ref_reversal(
-        &fetch_ref_rev_edges(data_face, db, seeds).await?,
-    ))
-}
-
 /// Catalogue/spec reference chains (`TABITE→SPCO→SCOM→BRAN`) are only a few hops
-/// deep; this bound exists purely to terminate on malformed data.
 pub(crate) const MAX_REVERSE_CASCADE_HOPS: usize = 8;
 
 /// Stop expanding once this many distinct referrers are known, so one
-/// pathologically shared element cannot pull the whole index into one window.
 pub(crate) const MAX_REVERSE_CASCADE_REFERRERS: usize = 50_000;
 
 /// Drive the transitive reverse-reference load over an injectable edge fetcher.
-///
 /// Each round asks for the edges of the referrers discovered by the previous
-/// round, so [`build_unit_rollup`] can walk through catalogue intermediates
 /// (SPCO/SCOM) that carry no delivery unit of their own. `visited` makes cycles
-/// terminate and keeps every `referenced` key queried at most once.
 pub(crate) async fn collect_ref_reversal_closure<F, Fut>(
     seeds: &HashSet<RefnoEnum>,
     fetch: F,
@@ -1417,11 +1228,6 @@ where
 }
 
 /// Load the TRANSITIVE `referenced → [referrers]` closure for `seeds`.
-///
-/// A single-hop load would silently stop [`build_unit_rollup`]'s cascade walk at
-/// the first catalogue intermediate, because that intermediate is not itself a
-/// changed element and so would have no entry in the map (ADR-003 B3).
-/// 逐跳反查读的是 `db` 那个库，形态取 `data_face`。
 pub(crate) async fn load_ref_reversal_closure_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     data_face: crate::options::DataFace,
@@ -1437,12 +1243,7 @@ pub(crate) async fn load_ref_reversal_closure_on(
 }
 
 /// Load the pre-update ownership chains for `seeds` from the ACTIVE Surreal
-/// PE/OWNER graph (plan 阶段 3: 不启用未导出的 `ssc.rs` / Arango 路径).
-///
 /// Walks `owner` links with memoization; a missing record simply ends its chain
-/// (that element then has no resolvable delivery unit). Note preview runs
-/// BEFORE any data is applied, so this graph IS the pre-update snapshot —
-/// including elements the window will delete.
 pub(crate) async fn collect_base_graph<F, Fut>(
     seeds: HashSet<RefnoEnum>,
     mut fetch: F,
@@ -1618,26 +1419,9 @@ pub(crate) fn skip_samples(refnos: &[String]) -> String {
 }
 
 /// Build the deduped delivery-unit rollup for one `dbnum` window (pure).
-///
 /// Rules (spec §最小交付单元 + plan 阶段 3):
-/// - each net change resolves in the post state (Added/Modified) or the
-///   pre-update snapshot (Deleted);
-/// - a modified element whose delivery-unit root differs pre→post counts as a
-///   move: the old unit records `moved_out`, the new unit `moved_in`, and BOTH
-///   units regenerate;
-/// - reverse cascade (ADR-003 workflow B + B3): a model-affecting change that is a
-///   referenced element in `snap.ref_reversal` also regenerates every referrer's
-///   delivery unit (`cascaded`), so editing a shared catalogue/spec element or a
-///   connected NOZZ/neighbour regenerates the design instances that point at it
-///   (incl. their TUBI). The walk is TRANSITIVE (bounded BFS): referrers with no
-///   delivery unit (catalogue intermediates like SPCO) are followed through to
-///   their own referrers, so spec-table chains (TABITE→SPCO→BRAN) still cascade.
-///   Empty index ⇒ this is a no-op;
 /// - no matching delivery type AND no reverse-cascade referrer → the change is
 ///   counted in `no_generation` + a returned warning, never blocking the data
-///   batch (there is no whole-ZONE fallback).
-///
-/// Returns `(units, no_generation, warnings)`.
 pub fn build_unit_rollup(
     snap: &OwnershipSnapshot,
     changes: &[NetChangeDetail],
@@ -1705,13 +1489,6 @@ pub fn build_unit_rollup(
         }
 
         // ADR-003 反向级联（workflow B + B3 间接引用）：被改动元素若被其它元素正向引用
-        // （reverse index 命中），把引用者并入其交付单元一起重生成。覆盖「改共享目录/规格
-        // 或被连接的接管/邻居 → 重生成所有引用它的设计实例（含其头/尾 TUBI）」。
-        // **传递式（bounded BFS）**：引用者若本身无交付单元（目录中间体，如 SPCO/SCOM），
-        // 继续沿它的引用者上溯，直到命中有交付单元的设计实例——这样 spec 表链
-        // （TABITE→SPCO→设计 BRAN）等间接引用也能级联。引用者在 post 态归一、已删除回退
-        // pre；`visited` 去重防环、天然有界。仅 model_affecting 触发；`ref_reversal` 为空
-        // （B1 未落地）时此段是 no-op，行为与旧实现完全一致。
         let mut cascade_hit = false;
         if change.model_affecting {
             let mut visited: HashSet<RefnoEnum> = HashSet::new();
@@ -1755,14 +1532,12 @@ pub fn build_unit_rollup(
         }
 
         // 直接命中与级联都没有 → 计入「无法生成」（无 MDU 祖先且无引用者）。
-        // `record_generation_skip` 自身对非 model_affecting 变更是 no-op。
         if !direct_hit && !cascade_hit {
             record_generation_skip(change, &mut no_generation, &mut skipped);
         }
     }
 
     // The unit root's OWNER (parent) pre/post update: enables the frontend to
-    // refresh the OLD branch (move-out/delete) and the NEW branch (add/move-in).
     let owner_pdms = |root: RefnoEnum, post: bool| -> Option<String> {
         snap.node(root, post)
             .and_then(|node| node.owner)
@@ -1803,11 +1578,7 @@ pub fn build_unit_rollup(
 }
 
 /// Resolve the full delivery-unit rollup for one `dbnum` window.
-///
 /// Read-only: loads the pre-update PE/OWNER chains from Surreal, overlays the
-/// window's OWNER coverage graph, then runs the pure [`build_unit_rollup`]. The
-/// reverse index is loaded as a TRANSITIVE closure
-/// ([`load_ref_reversal_closure_on`]) because the rollup walks it hop by hop.
 #[derive(Debug, Default)]
 pub(crate) struct ResolvedUnitRollup {
     pub units: Vec<DeliveryUnitSummary>,
@@ -1815,16 +1586,10 @@ pub(crate) struct ResolvedUnitRollup {
     pub warnings: Vec<String>,
     pub cascade_deferred: bool,
     /// `gate_candidates` 里被 XGEOMETRY 门挡下的那些（核对表 R2，[`under_xgeometry`]）。
-    ///
-    /// **只报不筛**：这里算出来，筛不筛由调用方按
-    /// [`crate::options::model_xgeometry_gate`] 决定。开关默认关，所以默认行为一字不变。
     pub xgeometry_gated: HashSet<RefnoEnum>,
 }
 
 /// `gate_candidates` 是要过 XGEOMETRY 门的那批 refno（位姿目标与删除目标）——它们**不在**
-/// `details` 里（`details` 已被 `mask_details_to_regen` 掩成只剩 Regen 类），所以必须单独
-/// 传进来，否则它们的 owner 链根本不会被加载进快照。
-/// 反查闭包与属主图都读 `db` 那个库；`data_face` 是那个库的形态
 /// （形态决定它维不维护 `ref_rev`，ADR-063 D3）。
 pub(crate) async fn resolve_unit_rollup_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
@@ -1909,7 +1674,6 @@ pub(crate) async fn resolve_unit_rollup_with_ref_reversal(
     // Referrers must be resolvable in the owner graph, else their cascade is lost.
     seeds.extend(ref_reversal.values().flatten().copied());
     // 位姿与删除目标不在 `details` 里（已被掩成 Regen 类），不种进来它们的 owner 链
-    // 就没加载，XGEOMETRY 门会对它们一律判假——那是静默漏门，不是保守。
     seeds.extend(gate_candidates.iter().copied());
 
     let snap = OwnershipSnapshot {
@@ -1937,7 +1701,6 @@ pub(crate) async fn resolve_unit_rollup_with_ref_reversal(
 }
 
 /// ZONE 与 SITE 两份报告分桶共享同一张 pre/post 所有权快照（ADR-020：在既有
-/// 快照上加一遍 SITE 解析，成本是每个变更 refno 多走几步 owner 链）。
 pub(crate) async fn resolve_report_rollups(
     range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
     details: &[NetChangeDetail],
@@ -1963,8 +1726,6 @@ pub(crate) async fn resolve_report_rollups(
 
 /// Registered dbnums whose db_type is known and is NOT `DESI` (CATA / SYST /
 /// DICT / …). Exclusion set on purpose: a row with a missing db_type keeps the
-/// conservative design-side treatment, so a legacy watermark record can only
-/// over-regenerate, never drop a cascade root.
 pub(crate) async fn load_non_design_dbnums_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
 ) -> anyhow::Result<HashSet<u32>> {
@@ -1986,24 +1747,17 @@ pub(crate) async fn load_non_design_dbnums_on(
 }
 
 /// 这个引用者算不算「设计侧」的引用者（纯函数）。
-///
 /// `dbnum` 为 `None` 表示反查不可得 —— **保守保留**。多规划一次重生成是可控成本；
-/// 漏掉一个引用者是静默陈旧：共享元件改了、引用它的实例不重生成，而没有任何信号
-/// （ADR-003 存在的全部理由）。
-///
 /// 这个判断过去写成 `non_design_dbnums.contains(&referrer.refno().get_0())`，
 /// 拿 Ref0 直接当 dbnum 比。两者不是一回事（`cata_closure::dbnum_of_ref0`
 /// 这层专门的反查就是为此而设），于是两个方向都会错：Ref0 撞不上任何非设计 dbnum 时目录
 /// 中间体混进来成为永远失败的垃圾根；Ref0 恰好等于某个非 DESI 库的 dbnum 时，
-/// 一个真实的设计引用者被静默丢掉。
 pub(crate) fn referrer_is_design(dbnum: Option<u32>, non_design_dbnums: &HashSet<u32>) -> bool {
     dbnum.is_none_or(|dbnum| !non_design_dbnums.contains(&dbnum))
 }
 
 /// 批量取引用者所属的真实库号（`pe.dbnum`）。
-///
 /// 查不到记录、或记录上没有这个字段的引用者不出现在返回值里，由
-/// [`referrer_is_design`] 按「未知 → 保守保留」处理。
 pub(crate) async fn load_referrer_dbnums_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     referrers: &HashSet<RefnoEnum>,
@@ -2047,15 +1801,7 @@ pub(crate) async fn load_referrer_dbnums_on(
 }
 
 /// Re-expand a deferred reverse-cascade seed against the current graph. The
-/// walk is deterministic, deduplicated, and cycle-safe; each discovered
-/// referrer is resolved through the same generation-root authority as normal
-/// incremental planning.
-///
-/// Only design-database referrers become generation roots. Catalogue/spec
-/// intermediates (e.g. the SPCO between an edited SCOM and its consumers) are
 /// walked through but never rooted: their catalogue owner chain (SELE/SPEC/…)
-/// would otherwise be mistaken for a normal-granularity root and enqueue
-/// junk regen work that fails forever.
 pub(crate) async fn expand_live_reverse_cascade(
     env: TaskEnv<'_>,
     seed: RefnoEnum,
@@ -2100,7 +1846,6 @@ pub(crate) async fn expand_live_reverse_cascade(
     if !unresolved.is_empty() {
         // 保守分支已经生效（这些引用者被保留了），所以这不是失败，是「多算了几次」
         // 的降级通知。但它必须说出来：`pe.dbnum` 大面积缺失意味着有一批库是用旧路径
-        // 落的，那会让目录级联长期多跑。
         let message = format!(
             "反向级联：{} 个引用者查不到所属库号（pe.dbnum 缺失），已按设计侧保守保留；样例: {}",
             unresolved.len(),
@@ -2111,8 +1856,6 @@ pub(crate) async fn expand_live_reverse_cascade(
     }
     // T-P-5（ADR-063 CATA `ref_rev` 收口）：一个引用者都反查不到时，`ref_rev` 里没有这个目录件的
     // 入边——要么它真的没人引用，要么这张引用表是空的 / 没建索引 / 没被解析过。后两种会让级联
-    // **静默漏算**（设计实例该重算却没排），而上面那条告警只在「查得到引用者、查不到库号」时
-    // 才响。所以空集必须单独说出来，不能与「确实没人引用」混成同一个静默返回。
     if referrers.is_empty() {
         let message = format!(
             "反向级联：目录件 {} 在 ref_rev 里没有任何入边，本次不展开任何设计根\

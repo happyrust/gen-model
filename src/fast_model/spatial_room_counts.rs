@@ -1,17 +1,11 @@
 //! 每间在册房间的「归属构件数」（Spec 038 D1 / D2；`GET /api/v1/spatial/rooms?member_counts=1`）。
-//!
 //! **口径**：一间房名下各面板在库里记着的成员（归属边，面板 → 构件）去重后的个数；下面四类不计，
 //! 各自的合计随响应给出（`member_counts.excluded`），便于核对：
 //! ① 管道分支容器——noun 属于 [`TUBE_UNIT_NOUNS`]（在房间树上它是一层分组，不是命中）；
 //! ② 负实体——[`is_negative_noun`]；③ 这间房自己的面板；④ 关系还在、成员记录已经读不出 noun 的。
 //! 这样数出来的数与 `rooms/{refno}/tree` 上那间房的 `count` 同一口径（样例工程 205 间逐间相等）。
-//!
 //! **取数**与「按房间过滤」共用同一条语句（[`panel_member_rows_sql`]：逐面板图遍历、滤掉已删构件），
 //! 只多带一列成员的 noun；一条语句最多带 [`PANELS_PER_STATEMENT`] 块面板，顺序执行。
-//!
-//! **只读**：不拿房间串行权、不拿库任务的独占权、不动任何水位；数的是读取那一刻的关系。
-//!
-//! **数不出时不拿 0 充数**：读透形态（关系不落库）→ `unknown`；读库出错、超过 [`COUNT_BUDGET`]、
 //! 或关系里有解析不了的记录号 → `failed`。两种情况清单照给，每间房的 `member_count` 是 `null`，
 //! 原因写在 `member_counts.reason`——原因是固定的话，不带库的报错原文（里面可能有地址），原文只进日志。
 
@@ -60,10 +54,7 @@ fn is_tube_unit_noun(noun: &str) -> bool {
 }
 
 /// 计数规则（纯函数）。
-///
-/// 一个成员在一间房里只看一次：挂在这间房的两块面板上算一次；挂在两间房上，两间各算一次。
 /// 看的时候按这个先后归类，落进哪类就不再往下看：这间房自己的面板 → 读不出 noun → 管道分支容器 →
-/// 负实体 → 计入。所以「各房构件数之和 + `excluded` 四项之和」正好是「逐房去重后的成员总数」。
 /// 面板不属于任何一间在册房间的行不看（取数时给的面板本来都出自 `rooms`，这是防御）。
 pub(crate) fn count_room_members(rooms: &[RoomPanels], rows: &[MemberRow]) -> RoomMemberCounts {
     let mut rooms_of_panel: HashMap<RefnoEnum, Vec<usize>> = HashMap::new();
@@ -175,9 +166,7 @@ pub(crate) enum CountOutcome {
 }
 
 /// 把结局写进清单：数成了逐房填数；没数成每间都是 `null`（要了但没有，不是 0）。
-///
 /// `rooms` 与数的时候传给 [`count_room_members`] 的是同一份；清单按房间号排过序，所以按房间编号对回去。
-/// 清单上对不回去的房间（不该有）同样是 `null`。
 pub(crate) fn apply_member_counts(
     response: &mut RoomsResponse,
     rooms: &[RoomPanels],
@@ -292,13 +281,8 @@ mod tests {
         }
     }
 
-    /// 1 号房（B202）面板 10、11；2 号房（A101）面板 20；3 号房（C303）没有面板。
     fn rooms() -> Vec<RoomPanels> {
-        vec![
-            room(1, "B202", &[10, 11]),
-            room(2, "A101", &[20]),
-            room(3, "C303", &[]),
-        ]
+        vec![room(1, "B202", &[10, 11]), room(2, "A101", &[20]), room(3, "C303", &[]),]
     }
 
     fn nothing_excluded() -> MemberCountsExcluded {
@@ -345,10 +329,7 @@ mod tests {
         assert_eq!(counted.counts, vec![1, 0, 0], "分支容器不计，分支下的管件照计");
         assert_eq!(
             counted.excluded,
-            MemberCountsExcluded {
-                tube_units: 2,
-                ..nothing_excluded()
-            },
+            MemberCountsExcluded { tube_units: 2,..nothing_excluded() },
             "同一间房两块面板记一次，另一间房再记一次"
         );
         for unit in TUBE_UNIT_NOUNS {
@@ -377,10 +358,7 @@ mod tests {
         assert_eq!(counted.counts, vec![1, 0, 0]);
         assert_eq!(
             counted.excluded,
-            MemberCountsExcluded {
-                negative: 2,
-                ..nothing_excluded()
-            }
+            MemberCountsExcluded { negative: 2,..nothing_excluded() }
         );
     }
 
@@ -394,17 +372,10 @@ mod tests {
                 row(20, 11, Some("PANE")),
             ],
         );
-        assert_eq!(
-            counted.counts,
-            vec![0, 1, 0],
-            "只排除这间房自己的面板；别的房间的面板挂进来按普通成员算"
-        );
+        assert_eq!(counted.counts, vec![0, 1, 0], "只排除这间房自己的面板；别的房间的面板挂进来按普通成员算");
         assert_eq!(
             counted.excluded,
-            MemberCountsExcluded {
-                own_panels: 1,
-                ..nothing_excluded()
-            },
+            MemberCountsExcluded { own_panels: 1,..nothing_excluded() },
             "自己的面板先于「读不出 noun」归类，且一间房里只记一次"
         );
     }
@@ -460,7 +431,6 @@ mod tests {
         assert_eq!(counted.counts, vec![1, 1]);
     }
 
-    /// 每一对（房间，成员）恰好落进一类：构件数之和 + 四项排除之和 = 逐房去重后的成员总数。
     #[test]
     fn every_room_member_pair_lands_in_exactly_one_bucket() {
         let negative = aios_core::pdms_types::TOTAL_NEG_NOUN_NAMES[0];
@@ -564,10 +534,7 @@ mod tests {
         );
         let counted = RoomMemberCounts {
             counts: vec![7, 3, 0],
-            excluded: MemberCountsExcluded {
-                tube_units: 4,
-                ..nothing_excluded()
-            },
+            excluded: MemberCountsExcluded { tube_units: 4,..nothing_excluded() },
         };
         apply_member_counts(
             &mut response,
@@ -582,11 +549,7 @@ mod tests {
                 .iter()
                 .map(|item| (item.room_num.as_str(), item.member_count))
                 .collect::<Vec<_>>(),
-            [
-                ("A101", Some(Some(3))),
-                ("B202", Some(Some(7))),
-                ("C303", Some(Some(0))),
-            ],
+            [("A101", Some(Some(3))), ("B202", Some(Some(7))), ("C303", Some(Some(0))),],
             "没有面板的房间是确定的 0"
         );
         assert_eq!(
@@ -595,10 +558,7 @@ mod tests {
                 status: MEMBER_COUNTS_READY,
                 reason: None,
                 elapsed_ms: 42,
-                excluded: Some(MemberCountsExcluded {
-                    tube_units: 4,
-                    ..nothing_excluded()
-                }),
+                excluded: Some(MemberCountsExcluded { tube_units: 4,..nothing_excluded() }),
                 owed_dbnums: Some(vec![7997, 8000]),
             })
         );
@@ -608,14 +568,8 @@ mod tests {
     fn when_counting_did_not_happen_every_room_is_null_and_the_reason_is_given() {
         let rooms = rooms();
         for (outcome, status) in [
-            (
-                CountOutcome::Unknown(REASON_READ_THROUGH.to_string()),
-                MEMBER_COUNTS_UNKNOWN,
-            ),
-            (
-                CountOutcome::Failed(REASON_QUERY_FAILED.to_string()),
-                MEMBER_COUNTS_FAILED,
-            ),
+            (CountOutcome::Unknown(REASON_READ_THROUGH.to_string()), MEMBER_COUNTS_UNKNOWN),
+            (CountOutcome::Failed(REASON_QUERY_FAILED.to_string()), MEMBER_COUNTS_FAILED),
         ] {
             let mut response = listed(&rooms);
             apply_member_counts(&mut response, &rooms, outcome, None, 5);
@@ -642,10 +596,7 @@ mod tests {
         apply_member_counts(
             &mut response,
             counted_rooms,
-            CountOutcome::Ready(RoomMemberCounts {
-                counts: vec![9],
-                excluded: nothing_excluded(),
-            }),
+            CountOutcome::Ready(RoomMemberCounts { counts: vec![9], excluded: nothing_excluded(), }),
             Some(Vec::new()),
             1,
         );
@@ -663,17 +614,12 @@ mod tests {
         );
     }
 
-    /// 口径与取数各只有一份实现：这份文件只许「引用」已有的规则，不许「另写一遍」。
-    ///
-    /// 用源码钉：取数硬编码全局库句柄，单测里搭不出等价夹具；而「用的是不是那一份」正好能从文本看出来。
     #[test]
     fn production_code_reuses_the_shared_rules_instead_of_restating_them() {
         let source = include_str!("spatial_room_counts.rs");
         let production = source
             .split_once("#[cfg(test)]")
-            .expect("测试段必须存在")
-            .0;
-        // 只看代码，不看注释：注释里会提到被否决的写法。
+            .expect("测试段必须存在").0;
         let code = production
             .lines()
             .map(str::trim_start)

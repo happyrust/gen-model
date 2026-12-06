@@ -1,7 +1,6 @@
 use aios_core::parsed_data::CateAxisParam;
 use aios_core::pdms_types::RefU64;
 use aios_core::prim_geo::category::CateBrepShape;
-use dashmap::DashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::{DisplayFromStr, serde_as};
 use std::collections::BTreeMap;
@@ -31,8 +30,6 @@ pub struct RefnoHasNegInfoTuple(
 // #[derive(Debug, Serialize, Deserialize, Default)]
 // pub struct RefnoHasNegInfo {
 //     #[serde(deserialize_with = "de_refno_from_vec_str")]
-//     pub children: Vec<RefU64>,
-// }
 
 fn de_refno_from_vec_str<'de, D>(deserializer: D) -> Result<Vec<RefU64>, D::Error>
 where

@@ -1,38 +1,17 @@
 //! GPSET 规则成员 `SCOSEL` 的编解码：序列化栈机 ↔ 表达式树（只管编解码，不求值、不接线）。
-//!
 //! `SCOSEL` 是 `DB_Collection` 的序列化栈机，权威格式经 `core.dll` IDA 反编译
-//! （`DBE_Attribute::asIntArray` `0x59D7350` / `constructFromIntArray` `0x59D7B30`）确证：
-//!
 //! - 容器层：`100016,1` 头部、`100009` class 段、`100007,<noun_hash>`（`ALL <NOUN>`，是 NOUN 哈希，
 //!   不是属性哈希）、`100015` filter 段、`100008`=MEMBERS、`100017`=ITEMS、`100036`=JUST、
 //!   `100001`=`<id-expr>`；
 //! - 表达式层是 **100% 纯后缀栈机**：每个 `106`（`DBE_Attribute`）整体作为一个操作数入栈，
-//!   `118`（文本字面量，载荷为 Unicode 标量码点）入栈，二元算子（`402` / `1306` / `1307` / `301` / `302`）
-//!   弹两个、压回一个，段末栈深恰好 1。
-//!
-//! 四道结构自检兜住边界，绝不静默跳过不认识的字：
-//!
-//! 1. 总字数：首字 `word_count` 必须等于数组长度；
 //! 2. 段长度：`100015` 声明的长度必须被表达式恰好读完——操作数读过段尾报 [`ScoselError::Truncated`]，
-//!    段里读到容器层 opcode（长度偏长）报 [`ScoselError::Malformed`]；
-//! 3. 栈深度：算子弹栈不足两个、或段读完时栈里不是恰好一棵树，报 [`ScoselError::Malformed`]；
-//! 4. 规则配对与段后 opcode：每段读完下一个字必须是已认的容器层 opcode，否则报 `Unsupported`；
 //!    `100009` 里的每个 `100007` 都必须配对到对应的 `100015` filter 段，绝不静默丢弃成空规则。
-//!
-//! | 字 | 布局 | 说明 |
-//! |---|---|---|
-//! | `[word_count]` | 数组总字数，**含自身** | 27 条真实样本逐条成立 |
 //! | `100016,1` | 头部，值必须是 `1` | 固定头 |
 //! | `100009,N,<word>×(N-1)` | `N` 是段字数，**含 `N` 自身、不含 `100009`** | 样本 `100009,3,100007,640493` |
 //! | `100007,<noun_hash>` | 规则组（`ALL <NOUN>`），载荷为 NOUN hash | 与紧随其后的 `100015` 配对 |
 //! | `100015,<len>,1,<expr>×(<len>-2)` | `len` **含自身** | 表达式后缀栈 |
 //! | `100011` / `100012` | 段边界，无操作数 | 容器段分隔 |
 //! | `100001` | `100009` 内的 id-expr，可选 MEMBERS / ITEMS：长度口径不完整，段内或段外遇到即报 [`ScoselError::Undecoded`] | 不猜长度、不当成 class id |
-//! | `106,<type>,<hash>,<start>,<end>,<qual>,<of>,<wrt>` | 单个 `DBE_Attribute` 节点，**入栈一个操作数** | `type=4` 是 Text，`end=120` 是 DESC 最大长度 |
-//! | `1601` \| `1602,<len>,<words[len-1]>` | `DBE_Attribute` 的 OF 段：`1601`=无 OF，`1602`=有 OF（`len` 含自身，不含 `1602` 与 `1701`） | 样本 `[4, 2, 640493, 6]` |
-//! | `1701` \| `1702,<len>,<words[len-1]>` \| `1703,<noun>,<idx>` | `DBE_Attribute` 的 WRT / `\NOUN` 段：`1701`=无，`1702`=WRT，`1703`=`\<NOUN>[idx]` | 样本 `1701` |
-//! | `118,N,<codepoint>×N` | 文本字面量，一字一个 Unicode 码点，**入栈一个操作数** | 非法码点报 `Malformed` |
-//! | `402` / `1306` / `1307` / `301` / `302` | 纯栈二元算子，各 1 字，弹 2 压 1：StrEq（区分大小写、不裁剪尾空格、全串相等）/ After / Before / Or / And | `1306` 取 b 之后，`1307` 取 b 之前 |
 
 use std::fmt;
 
@@ -107,10 +86,6 @@ pub struct ScoselRule {
 }
 
 /// `DBE_IdExpression` 载荷：序列化为 `<len> <words[len-1]>`（`len` 含自身，至少为 1；
-/// 不含外层的 `1602` / `1702` 标签，也不含紧随其后的 `1701`）。
-///
-/// 例如 `OF ZONE` 在样本中序列化为 `1602, 4, 2, 640493, 6`，这里只存 `[2, 640493, 6]`
-/// （`2` = OF 导航模式，`640493` = `ZONE` noun hash，`6` = `DBE_IdNoun` 类型码）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdExpr {
     pub words: Vec<i32>,
@@ -170,11 +145,7 @@ pub enum ScoselError {
     /// 已识别、但操作数布局未查清的 opcode（`100001`）：不猜后面几个字。
     Undecoded { opcode: i32, index: usize },
     /// `index` 处的 opcode 要读到下标 `needs`，数组或所在段只到 `end`。
-    Truncated {
-        index: usize,
-        needs: usize,
-        end: usize,
-    },
+    Truncated { index: usize, needs: usize, end: usize, },
     /// 结构自检不过：总字数、头部、计数字、栈深度、孤立 `100007`、非法码点等。
     Malformed { index: usize, reason: &'static str },
 }
@@ -186,16 +157,10 @@ impl fmt::Display for ScoselError {
                 write!(f, "SCOSEL unsupported opcode {opcode}（下标 {index}）")
             }
             Self::Undecoded { opcode, index } => {
-                write!(
-                    f,
-                    "SCOSEL opcode {opcode} 已识别但布局未查清（下标 {index}）"
-                )
+                write!(f, "SCOSEL opcode {opcode} 已识别但布局未查清（下标 {index}）")
             }
             Self::Truncated { index, needs, end } => {
-                write!(
-                    f,
-                    "SCOSEL 下标 {index} 处要读到下标 {needs}，数据只到 {end}"
-                )
+                write!(f, "SCOSEL 下标 {index} 处要读到下标 {needs}，数据只到 {end}")
             }
             Self::Malformed { index, reason } => write!(f, "SCOSEL 下标 {index}：{reason}"),
         }
@@ -220,8 +185,7 @@ pub fn decode(words: &[i32]) -> Result<Scosel, ScoselError> {
     let mut scosel = Scosel::default();
     // `100009` 段里读到的 `(100007 下标, class_noun)`，按原序等待后续 `100015` 配对。
     // 解码结束时必须全部配对完毕，不允许静默丢弃成空规则。
-    let mut pending_nouns: std::collections::VecDeque<(usize, u32)> =
-        std::collections::VecDeque::new();
+    let mut pending_nouns: std::collections::VecDeque<(usize, u32)> = std::collections::VecDeque::new();
     let mut at = 3;
     while at < len {
         let opcode = words[at];
@@ -240,10 +204,7 @@ pub fn decode(words: &[i32]) -> Result<Scosel, ScoselError> {
                         // IDA：`100001` 在 `100009` 内，后面是一段表达式加可选
                         // `100008`/`100017`。长度口径不完整，停在 opcode 上，
                         // 不把它当成 class id，也不猜要吞掉后面几个字。
-                        return Err(ScoselError::Undecoded {
-                            opcode: OP_EXPLICIT_GROUP,
-                            index: at + 2 + cursor,
-                        });
+                        return Err(ScoselError::Undecoded { opcode: OP_EXPLICIT_GROUP, index: at + 2 + cursor, });
                     }
                     if body[cursor] == OP_RULE_GROUP {
                         let noun_word = *body.get(cursor + 1).ok_or_else(|| {
@@ -263,10 +224,7 @@ pub fn decode(words: &[i32]) -> Result<Scosel, ScoselError> {
                 let class_noun = slice(words, at, at + 1, 1, len)?[0] as u32;
                 let filter_at = at + 2;
                 if slice(words, at, filter_at, 1, len)?[0] != OP_FILTER {
-                    return Err(malformed(
-                        filter_at,
-                        "100007 规则组后应紧跟 100015 filter 段",
-                    ));
+                    return Err(malformed(filter_at, "100007 规则组后应紧跟 100015 filter 段"));
                 }
                 let (filter, next) = decode_filter(words, filter_at)?;
                 scosel.rules.push(ScoselRule { class_noun, filter });
@@ -286,25 +244,17 @@ pub fn decode(words: &[i32]) -> Result<Scosel, ScoselError> {
         }
     }
     if let Some((index, _)) = pending_nouns.pop_front() {
-        return Err(malformed(
-            index,
-            "100009 段里的 100007 缺少对应的 100015 filter 段",
-        ));
+        return Err(malformed(index, "100009 段里的 100007 缺少对应的 100015 filter 段"));
     }
     Ok(scosel)
 }
 
 /// `100015,<len>,1,<expr>×…`：返回表达式树与段后的下标。
-///
 /// `len` **含自身**：35 字真实样本 `len=27` 落在下标 8，`8+27=35` 正好是数组末；60 字样本
-/// `len=52` 同理。`len` 在 `at+1`，所以段尾是 `at + 1 + len`，表达式从 `at+3` 读到那里。
 fn decode_filter(words: &[i32], at: usize) -> Result<(ScoselExpr, usize), ScoselError> {
     let segment = count_operand(words, at, words.len())?;
     if segment < 2 {
-        return Err(malformed(
-            at + 1,
-            "100015 的段字数至少为 2（含自身与 1）",
-        ));
+        return Err(malformed(at + 1, "100015 的段字数至少为 2（含自身与 1）"));
     }
     if slice(words, at, at + 2, 1, words.len())?[0] != FILTER_LEAD {
         return Err(malformed(at + 2, "100015 的长度之后应为 1"));
@@ -360,10 +310,7 @@ fn decode_expr(words: &[i32], start: usize, end: usize) -> Result<ScoselExpr, Sc
                 at += 1;
             }
             _ if opcode >= CONTAINER_OPCODE_FLOOR => {
-                return Err(malformed(
-                    at,
-                    "filter 段里读到容器层 opcode（100015 的长度偏长）",
-                ));
+                return Err(malformed(at, "filter 段里读到容器层 opcode（100015 的长度偏长）"));
             }
             _ => return Err(ScoselError::Unsupported { opcode, index: at }),
         }
@@ -375,15 +322,11 @@ fn decode_expr(words: &[i32], start: usize, end: usize) -> Result<ScoselExpr, Sc
 }
 
 /// 解码单个 `106`（`DBE_Attribute`）节点：
-/// `106 <attr_type> <attr_hash> <start> <end> <int_qual> (1601 | 1602 <IdExpr>) (1701 | 1702 <IdExpr> | 1703 <noun> <idx>)`。
 fn decode_attr(words: &[i32], at: usize, end: usize) -> Result<(ScoselExpr, usize), ScoselError> {
     let header = slice(words, at, at + 1, 5, end)?;
     let attr_type = header[0];
     if matches!(attr_type, OP_ATTR_PREFIX_2100 | OP_ATTR_PREFIX_2200) {
-        return Err(ScoselError::Unsupported {
-            opcode: attr_type,
-            index: at + 1,
-        });
+        return Err(ScoselError::Unsupported { opcode: attr_type, index: at + 1, });
     }
     if attr_type < 0 {
         return Err(malformed(at + 1, "106 的 attr_type 不能为负"));
@@ -407,16 +350,10 @@ fn decode_attr(words: &[i32], at: usize, end: usize) -> Result<(ScoselExpr, usiz
             Some(id_expr)
         }
         _ if of_tag >= CONTAINER_OPCODE_FLOOR => {
-            return Err(malformed(
-                cursor,
-                "filter 段里读到容器层 opcode（100015 的长度偏长）",
-            ));
+            return Err(malformed(cursor, "filter 段里读到容器层 opcode（100015 的长度偏长）"));
         }
         _ => {
-            return Err(ScoselError::Unsupported {
-                opcode: of_tag,
-                index: cursor,
-            });
+            return Err(ScoselError::Unsupported { opcode: of_tag, index: cursor, });
         }
     };
 
@@ -435,54 +372,31 @@ fn decode_attr(words: &[i32], at: usize, end: usize) -> Result<(ScoselExpr, usiz
         OP_ATTR_WRT_NOUN => {
             let body = slice(words, cursor, cursor + 1, 2, end)?;
             cursor += 3;
-            AttributeWrt::Noun {
-                noun: body[0] as u32,
-                index: body[1],
-            }
+            AttributeWrt::Noun { noun: body[0] as u32, index: body[1], }
         }
         _ if wrt_tag >= CONTAINER_OPCODE_FLOOR => {
-            return Err(malformed(
-                cursor,
-                "filter 段里读到容器层 opcode（100015 的长度偏长）",
-            ));
+            return Err(malformed(cursor, "filter 段里读到容器层 opcode（100015 的长度偏长）"));
         }
         _ => {
-            return Err(ScoselError::Unsupported {
-                opcode: wrt_tag,
-                index: cursor,
-            });
+            return Err(ScoselError::Unsupported { opcode: wrt_tag, index: cursor, });
         }
     };
 
     Ok((
-        ScoselExpr::Attr {
-            attr_type,
-            hash,
-            start_subscript,
-            end_subscript,
-            int_qualifier,
-            of,
-            wrt,
-        },
+        ScoselExpr::Attr { attr_type, hash, start_subscript, end_subscript, int_qualifier, of, wrt, },
         cursor,
     ))
 }
 
 /// 解码 `1602` / `1702` 后的 `DBE_IdExpression`：`<tag> <len> <words[len-1]>`。
-/// `len` 含自身（至少为 1），不含外层 tag 也不含随后的 `1701`。
 fn decode_id_expr(words: &[i32], at: usize, end: usize) -> Result<(IdExpr, usize), ScoselError> {
     let len = count_operand(words, at, end)?;
     if len == 0 {
-        return Err(malformed(
-            at + 1,
-            "DBE_IdExpression 的长度至少为 1（含自身）",
-        ));
+        return Err(malformed(at + 1, "DBE_IdExpression 的长度至少为 1（含自身）"));
     }
     let body = slice(words, at, at + 2, len - 1, end)?;
     Ok((
-        IdExpr {
-            words: body.to_vec(),
-        },
+        IdExpr { words: body.to_vec(), },
         at + 1 + len,
     ))
 }
@@ -494,20 +408,10 @@ fn count_operand(words: &[i32], at: usize, end: usize) -> Result<usize, ScoselEr
 }
 
 /// `words[from..from + count]`；`end`（数组长度或所在段尾）之前读不完，就报 `at` 处的 opcode 截断。
-fn slice(
-    words: &[i32],
-    at: usize,
-    from: usize,
-    count: usize,
-    end: usize,
-) -> Result<&[i32], ScoselError> {
+fn slice(words: &[i32], at: usize, from: usize, count: usize, end: usize) -> Result<&[i32], ScoselError> {
     let needs = from.saturating_add(count);
     if needs > end {
-        return Err(ScoselError::Truncated {
-            index: at,
-            needs,
-            end,
-        });
+        return Err(ScoselError::Truncated { index: at, needs, end, });
     }
     Ok(&words[from..needs])
 }
@@ -518,9 +422,6 @@ fn malformed(index: usize, reason: &'static str) -> ScoselError {
 
 /// 把 [`Scosel`] 写回 `SCOSEL` int 数组（含首字 `word_count`），是 [`decode`] 的逆：
 /// `decode(&encode(&x)) == Ok(x)`，且对 `scosel-real-samples.json` 全部 27 条真实样本满足
-/// `encode(decode(样本)) == 样本`。
-///
-/// `Text` 按 Unicode 标量码点逐字写出（与 E3D `118` UTF-32 码点载荷一致）。
 pub fn encode(scosel: &Scosel) -> Vec<i32> {
     let mut segment = Vec::new();
     for class in &scosel.classes {
@@ -602,15 +503,12 @@ fn encode_operator(opcode: i32, lhs: &ScoselExpr, rhs: &ScoselExpr, words: &mut 
 }
 
 /// 计数字与首字都是 i32，超过 `i32::MAX` 的长度写不进 `SCOSEL`。
-fn count_word(n: usize) -> i32 {
-    i32::try_from(n).expect("SCOSEL 的计数超出 i32")
-}
+fn count_word(n: usize) -> i32 { i32::try_from(n).expect("SCOSEL 的计数超出 i32") }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 测试用的占位值，不是 E3D 的真实 hash / class id。
     const RULE_NOUN: u32 = 640_001;
     const NAME: u32 = 640_002;
 
@@ -622,42 +520,18 @@ mod tests {
         words
     }
 
-    fn word(n: usize) -> i32 {
-        i32::try_from(n).unwrap()
-    }
+    fn word(n: usize) -> i32 { i32::try_from(n).unwrap() }
 
-    fn class(ids: &[i32]) -> Vec<i32> {
-        // `N` 是段字数，含自身：`1(N 自己) + ids.len()`。
-        [&[OP_CLASS, word(1 + ids.len())][..], ids].concat()
-    }
+    fn class(ids: &[i32]) -> Vec<i32> { [&[OP_CLASS, word(1 + ids.len())][..], ids].concat() }
 
     /// 规则组：`100007,<noun>` + `100015,<len>,1,<expr>`。
-    /// `len` 含自身：`1(len 自己) + 1(前导 1) + expr.len()`。
     fn rule(expr: &[i32]) -> Vec<i32> {
-        [
-            &[
-                OP_RULE_GROUP,
-                RULE_NOUN as i32,
-                OP_FILTER,
-                word(2 + expr.len()),
-                1,
-            ][..],
-            expr,
-        ]
+        [&[OP_RULE_GROUP, RULE_NOUN as i32, OP_FILTER, word(2 + expr.len()), 1,][..], expr,]
         .concat()
     }
 
     fn name() -> Vec<i32> {
-        vec![
-            OP_ATTR_REF,
-            ATTR_TYPE_TEXT,
-            NAME as i32,
-            1,
-            120,
-            0,
-            OP_ATTR_NO_OF,
-            OP_ATTR_NO_WRT,
-        ]
+        vec![OP_ATTR_REF, ATTR_TYPE_TEXT, NAME as i32, 1, 120, 0, OP_ATTR_NO_OF, OP_ATTR_NO_WRT,]
     }
 
     fn text(s: &str) -> Vec<i32> {
@@ -668,10 +542,7 @@ mod tests {
         .concat()
     }
 
-    /// `NAME before '<prefix>'`。
-    fn before_name(prefix: &str) -> Vec<i32> {
-        [name(), text(prefix), vec![OP_BEFORE]].concat()
-    }
+    fn before_name(prefix: &str) -> Vec<i32> { [name(), text(prefix), vec![OP_BEFORE]].concat() }
 
     fn name_node() -> Box<ScoselExpr> {
         Box::new(ScoselExpr::Attr {
@@ -685,17 +556,11 @@ mod tests {
         })
     }
 
-    fn text_node(s: &str) -> Box<ScoselExpr> {
-        Box::new(ScoselExpr::Text(s.to_owned()))
-    }
+    fn text_node(s: &str) -> Box<ScoselExpr> { Box::new(ScoselExpr::Text(s.to_owned())) }
 
-    fn before_node(prefix: &str) -> ScoselExpr {
-        ScoselExpr::Before(name_node(), text_node(prefix))
-    }
+    fn before_node(prefix: &str) -> ScoselExpr { ScoselExpr::Before(name_node(), text_node(prefix)) }
 
-    fn at(words: &[i32], opcode: i32) -> usize {
-        words.iter().position(|&w| w == opcode).unwrap()
-    }
+    fn at(words: &[i32], opcode: i32) -> usize { words.iter().position(|&w| w == opcode).unwrap() }
 
     #[test]
     fn a_name_prefix_group_decodes_to_before() {
@@ -704,29 +569,18 @@ mod tests {
             decode(&words),
             Ok(Scosel {
                 classes: vec![],
-                rules: vec![ScoselRule {
-                    class_noun: RULE_NOUN,
-                    filter: before_node("/AREA01_PIPE")
-                }],
+                rules: vec![ScoselRule { class_noun: RULE_NOUN, filter: before_node("/AREA01_PIPE") }],
             })
         );
     }
 
     #[test]
     fn two_prefix_rules_merge_with_301_as_or() {
-        let expr = [
-            before_name("/AREA01_PIPE"),
-            before_name("/AREA02_PIPE"),
-            vec![OP_OR],
-        ]
-        .concat();
+        let expr = [before_name("/AREA01_PIPE"), before_name("/AREA02_PIPE"), vec![OP_OR],].concat();
         let words = scosel(&[class(&[]), rule(&expr)].concat());
         assert_eq!(
             decode(&words).unwrap().rules[0].filter,
-            ScoselExpr::Or(
-                Box::new(before_node("/AREA01_PIPE")),
-                Box::new(before_node("/AREA02_PIPE"))
-            )
+            ScoselExpr::Or(Box::new(before_node("/AREA01_PIPE")), Box::new(before_node("/AREA02_PIPE")))
         );
     }
 
@@ -739,82 +593,44 @@ mod tests {
             decode(&words).unwrap().rules[0].filter,
             ScoselExpr::And(
                 Box::new(before_node("/AREA01")),
-                Box::new(ScoselExpr::StrEq(
-                    name_node(),
-                    text_node("/AREA01_PIPE-100")
-                )),
+                Box::new(ScoselExpr::StrEq(name_node(), text_node("/AREA01_PIPE-100"))),
             )
         );
     }
 
     #[test]
     fn the_class_segment_lists_its_class_ids_and_boundaries_carry_no_operands() {
-        let words = scosel(
-            &[
-                class(&[11, 12]),
-                vec![100_011],
-                rule(&before_name("/A")),
-                vec![100_012],
-            ]
-            .concat(),
-        );
+        let words = scosel(&[class(&[11, 12]), vec![100_011], rule(&before_name("/A")), vec![100_012],].concat());
         let decoded = decode(&words).unwrap();
         assert_eq!(decoded.classes, vec![11, 12]);
         assert_eq!(
             decoded.rules,
-            vec![ScoselRule {
-                class_noun: RULE_NOUN,
-                filter: before_node("/A")
-            }]
+            vec![ScoselRule { class_noun: RULE_NOUN, filter: before_node("/A") }]
         );
     }
 
     #[test]
     fn unknown_opcodes_are_errors_carrying_value_and_index() {
-        let id_of = [
-            vec![1602, 4, 2, NAME as i32, 6, 1701],
-            text("/A"),
-            vec![OP_STR_EQ],
-        ]
-        .concat();
+        let id_of = [vec![1602, 4, 2, NAME as i32, 6, 1701], text("/A"), vec![OP_STR_EQ],].concat();
         let words = scosel(&[class(&[]), rule(&id_of)].concat());
         assert_eq!(
             decode(&words),
-            Err(ScoselError::Unsupported {
-                opcode: 1602,
-                index: at(&words, 1602)
-            })
+            Err(ScoselError::Unsupported { opcode: 1602, index: at(&words, 1602) })
         );
-
         let words = scosel(&[class(&[]), vec![100_046, 0]].concat());
         let error = decode(&words).unwrap_err();
         assert_eq!(
             error,
-            ScoselError::Unsupported {
-                opcode: 100_046,
-                index: 5
-            }
+            ScoselError::Unsupported { opcode: 100_046, index: 5 }
         );
-        assert_eq!(
-            error.to_string(),
-            "SCOSEL unsupported opcode 100046（下标 5）"
-        );
+        assert_eq!(error.to_string(), "SCOSEL unsupported opcode 100046（下标 5）");
     }
 
     #[test]
     fn attr_prefix_2100_and_2200_are_explicitly_unsupported() {
         for prefix in [OP_ATTR_PREFIX_2100, OP_ATTR_PREFIX_2200] {
             let expr = [
-                vec![
-                    OP_ATTR_REF,
-                    prefix,
-                    NAME as i32,
-                    1,
-                    120,
-                    0,
-                    OP_ATTR_NO_OF,
-                    OP_ATTR_NO_WRT,
-                ],
+                vec![OP_ATTR_REF, prefix, NAME as i32, 1, 120, 0, OP_ATTR_NO_OF, OP_ATTR_NO_WRT,],
                 text("/A"),
                 vec![OP_STR_EQ],
             ]
@@ -822,10 +638,7 @@ mod tests {
             let words = scosel(&[class(&[]), rule(&expr)].concat());
             assert_eq!(
                 decode(&words),
-                Err(ScoselError::Unsupported {
-                    opcode: prefix,
-                    index: at(&words, prefix)
-                })
+                Err(ScoselError::Unsupported { opcode: prefix, index: at(&words, prefix) })
             );
         }
     }
@@ -851,18 +664,14 @@ mod tests {
             decode(&words),
             Err(ScoselError::Malformed { index: 0, .. })
         ));
-
-        // 数组在表达式中间断掉（首字照实际长度改，让总字数自检过去）
         let mut words = good[..good.len() - 2].to_vec();
         words[0] = word(words.len());
         assert!(matches!(decode(&words), Err(ScoselError::Truncated { .. })));
-
         let lonely = [text("/A"), vec![OP_OR]].concat();
         let words = scosel(&[class(&[]), rule(&lonely)].concat());
         assert!(
             matches!(decode(&words), Err(ScoselError::Malformed { index, .. }) if index == at(&words, OP_OR))
         );
-
         let two_trees = [text("/A"), text("/B")].concat();
         let words = scosel(&[class(&[]), rule(&two_trees)].concat());
         assert!(
@@ -875,12 +684,8 @@ mod tests {
         let expr = [text("AREA01-PIPE"), text("-"), vec![OP_AFTER]].concat();
         let words = scosel(&[class(&[]), rule(&expr)].concat());
         let decoded = decode(&words).unwrap();
-        assert_eq!(
-            decoded.rules[0].filter,
-            ScoselExpr::After(text_node("AREA01-PIPE"), text_node("-"))
-        );
+        assert_eq!(decoded.rules[0].filter, ScoselExpr::After(text_node("AREA01-PIPE"), text_node("-")));
         // 输入把 `100007` 放在 `N=1` 的 class 段外面；编码会收进段内，`N` 含自身变成 3。
-        // 往返钉的是编码结果再解再编，不是手写的松散布局。
         let encoded = encode(&decoded);
         assert_eq!(decode(&encoded).unwrap().rules, decoded.rules);
         assert_eq!(encode(&decode(&encoded).unwrap()), encoded);
@@ -891,10 +696,7 @@ mod tests {
         let expr = [text("AREA01-PIPE"), text("-"), vec![OP_BEFORE]].concat();
         let words = scosel(&[class(&[]), rule(&expr)].concat());
         let decoded = decode(&words).unwrap();
-        assert_eq!(
-            decoded.rules[0].filter,
-            ScoselExpr::Before(text_node("AREA01-PIPE"), text_node("-"))
-        );
+        assert_eq!(decoded.rules[0].filter, ScoselExpr::Before(text_node("AREA01-PIPE"), text_node("-")));
         let encoded = encode(&decoded);
         assert_eq!(decode(&encoded).unwrap().rules, decoded.rules);
         assert_eq!(encode(&decode(&encoded).unwrap()), encoded);
@@ -906,24 +708,15 @@ mod tests {
         let error = decode(&words).unwrap_err();
         assert_eq!(
             error,
-            ScoselError::Undecoded {
-                opcode: OP_EXPLICIT_GROUP,
-                index: 5
-            }
+            ScoselError::Undecoded { opcode: OP_EXPLICIT_GROUP, index: 5 }
         );
-        assert_eq!(
-            error.to_string(),
-            "SCOSEL opcode 100001 已识别但布局未查清（下标 5）"
-        );
+        assert_eq!(error.to_string(), "SCOSEL opcode 100001 已识别但布局未查清（下标 5）");
 
         // 落在 `100009` 段内时也不能当成 class id 吞掉，后面的字一个都不猜。
         let words = scosel(&class(&[OP_EXPLICIT_GROUP, 3, 7]));
         assert_eq!(
             decode(&words),
-            Err(ScoselError::Undecoded {
-                opcode: OP_EXPLICIT_GROUP,
-                index: 5
-            })
+            Err(ScoselError::Undecoded { opcode: OP_EXPLICIT_GROUP, index: 5 })
         );
     }
 
@@ -933,23 +726,15 @@ mod tests {
         let decoded = decode(&words).unwrap();
         assert!(decoded.classes.is_empty());
         assert_eq!(decoded.rules.len(), 1);
-
         let mut words = scosel(&class(&[21, 22, 23]));
         assert_eq!(
             decode(&words),
-            Ok(Scosel {
-                classes: vec![21, 22, 23],
-                rules: vec![]
-            })
+            Ok(Scosel { classes: vec![21, 22, 23], rules: vec![] })
         );
         words[4] += 1;
         assert_eq!(
             decode(&words),
-            Err(ScoselError::Truncated {
-                index: 3,
-                needs: 9,
-                end: 8
-            })
+            Err(ScoselError::Truncated { index: 3, needs: 9, end: 8 })
         );
     }
 
@@ -957,34 +742,20 @@ mod tests {
     fn a_filter_length_that_disagrees_with_its_words_never_reads_past_the_segment() {
         let good = scosel(&[class(&[]), rule(&before_name("/A"))].concat());
         let filter_at = at(&good, OP_FILTER);
-
-        // 长度比剩下的字多：段尾越过数组
         let mut words = good.clone();
         words[filter_at + 1] += 1;
         let end = words.len();
         assert_eq!(
             decode(&words),
-            Err(ScoselError::Truncated {
-                index: filter_at,
-                needs: end + 1,
-                end
-            })
+            Err(ScoselError::Truncated { index: filter_at, needs: end + 1, end })
         );
-
-        // 长度比表达式短：字面量读过段尾即停，不往段外接着读
         let mut words = good.clone();
         words[filter_at + 1] -= 2;
         let text_at = at(&words, OP_TEXT);
         assert_eq!(
             decode(&words),
-            Err(ScoselError::Truncated {
-                index: text_at,
-                needs: text_at + 4,
-                end: text_at + 3
-            })
+            Err(ScoselError::Truncated { index: text_at, needs: text_at + 4, end: text_at + 3 })
         );
-
-        // 长度偏长、段后还有容器层的字：读到容器层 opcode 即报错
         let mut words = scosel(&[class(&[]), rule(&before_name("/A")), vec![100_012]].concat());
         let filter_at = at(&words, OP_FILTER);
         words[filter_at + 1] += 1;
@@ -994,30 +765,18 @@ mod tests {
     }
 
     fn rule_of(filter: ScoselExpr) -> ScoselRule {
-        ScoselRule {
-            class_noun: RULE_NOUN,
-            filter,
-        }
+        ScoselRule { class_noun: RULE_NOUN, filter, }
     }
 
-    fn prefix_rule(prefix: &str) -> ScoselRule {
-        rule_of(before_node(prefix))
-    }
+    fn prefix_rule(prefix: &str) -> ScoselRule { rule_of(before_node(prefix)) }
 
     fn rules_only(rules: Vec<ScoselRule>) -> Scosel {
-        Scosel {
-            classes: vec![],
-            rules,
-        }
+        Scosel { classes: vec![], rules, }
     }
 
-    /// decode 单测里出现过的形状，外加右嵌套、多种 OF/WRT 组合、非 4 attr_type、自定义下标与全空。
     fn shapes() -> Vec<(&'static str, Scosel)> {
         vec![
-            (
-                "纯 NAME 前缀",
-                rules_only(vec![prefix_rule("/AREA01_PIPE")]),
-            ),
+            ("纯 NAME 前缀", rules_only(vec![prefix_rule("/AREA01_PIPE")])),
             (
                 "两个前缀用 301 合并",
                 rules_only(vec![rule_of(ScoselExpr::Or(
@@ -1029,10 +788,7 @@ mod tests {
                 "同一属性两个条件用 302",
                 rules_only(vec![rule_of(ScoselExpr::And(
                     Box::new(before_node("/AREA01")),
-                    Box::new(ScoselExpr::StrEq(
-                        name_node(),
-                        text_node("/AREA01_PIPE-100"),
-                    )),
+                    Box::new(ScoselExpr::StrEq(name_node(), text_node("/AREA01_PIPE-100"))),
                 ))]),
             ),
             (
@@ -1054,12 +810,8 @@ mod tests {
                         start_subscript: 1,
                         end_subscript: 50,
                         int_qualifier: 2,
-                        of: Some(IdExpr {
-                            words: vec![2, RULE_NOUN as i32, 6],
-                        }),
-                        wrt: AttributeWrt::Wrt(IdExpr {
-                            words: vec![2, 640_493, 6],
-                        }),
+                        of: Some(IdExpr { words: vec![2, RULE_NOUN as i32, 6], }),
+                        wrt: AttributeWrt::Wrt(IdExpr { words: vec![2, 640_493, 6], }),
                     }),
                     text_node("VAL"),
                 ))]),
@@ -1074,42 +826,27 @@ mod tests {
                         end_subscript: 80,
                         int_qualifier: 0,
                         of: None,
-                        wrt: AttributeWrt::Noun {
-                            noun: 640_493,
-                            index: 3,
-                        },
+                        wrt: AttributeWrt::Noun { noun: 640_493, index: 3, },
                     }),
                     text_node("X"),
                 ))]),
             ),
             (
                 "class 段",
-                Scosel {
-                    classes: vec![11, 12],
-                    rules: vec![prefix_rule("/A")],
-                },
+                Scosel { classes: vec![11, 12], rules: vec![prefix_rule("/A")], },
             ),
             (
                 "空 rules",
-                Scosel {
-                    classes: vec![11],
-                    rules: vec![],
-                },
+                Scosel { classes: vec![11], rules: vec![], },
             ),
-            (
-                "空 classes、两个规则组",
-                rules_only(vec![prefix_rule("/A"), prefix_rule("/B")]),
-            ),
+            ("空 classes、两个规则组", rules_only(vec![prefix_rule("/A"), prefix_rule("/B")])),
             ("全空", Scosel::default()),
         ]
     }
 
     #[test]
     fn encode_writes_the_layout_that_decode_reads() {
-        let x = Scosel {
-            classes: vec![11, 12],
-            rules: vec![prefix_rule("/AREA01_PIPE")],
-        };
+        let x = Scosel { classes: vec![11, 12], rules: vec![prefix_rule("/AREA01_PIPE")], };
         let segment = [11, 12, OP_RULE_GROUP, RULE_NOUN as i32];
         let expr = before_name("/AREA01_PIPE");
         let expected = scosel(
@@ -1150,7 +887,6 @@ mod tests {
         let unicode = rules_only(vec![prefix_rule("/管线-α")]);
         let words = encode(&unicode);
         assert_eq!(decode(&words), Ok(unicode));
-
         for bad_cp in [-1_i32, 0xD800, 0x11_0000] {
             let mut bad_words = encode(&rules_only(vec![prefix_rule("/A")]));
             let at_char = bad_words.iter().position(|&w| w == 'A' as i32).unwrap();
@@ -1162,15 +898,8 @@ mod tests {
         }
     }
 
-    /// 真库取出的 27 条 `SCOSEL` 原字（aps250204 的 27 个 GPSET），最高证据。
-    ///
-    /// 验收线是逐字相等：`encode(decode(样本)) == 样本`。近似相等不算——`SCOSEL` 是栈机，
-    /// 长度口径差一个字，E3D 读到的就是另一段字节。
     fn real_samples() -> Vec<(String, Vec<i32>)> {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/group-contract/scosel-real-samples.json"
-        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/group-contract/scosel-real-samples.json");
         let text = std::fs::read_to_string(path).expect("read scosel-real-samples.json");
         let value: serde_json::Value = serde_json::from_str(&text).expect("parse json");
         let samples = value["samples"].as_array().expect("samples array");
@@ -1215,11 +944,7 @@ mod tests {
                             .zip(words.iter())
                             .position(|(a, b)| a != b)
                             .unwrap_or(re.len().min(words.len()));
-                        failures.push(format!(
-                            "{name}: 往返不等，首个差异在下标 {at}（写出 {} 字，样本 {} 字）",
-                            re.len(),
-                            words.len()
-                        ));
+                        failures.push(format!("{name}: 往返不等，首个差异在下标 {at}（写出 {} 字，样本 {} 字）", re.len(), words.len()));
                     }
                 }
                 Err(error) => failures.push(format!("{name}: 解不开：{error}")),

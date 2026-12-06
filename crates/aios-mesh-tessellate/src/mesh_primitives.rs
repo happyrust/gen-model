@@ -1,5 +1,4 @@
 //! 纯 Rust 三维原语网格生成器。
-//!
 //! 每个函数直接生成 `PlantMesh`（顶点 + 三角索引），不依赖 CSG 内核或 OCC。
 //! CSG 内核（`e3d_model::csg`）只用于布尔运算（见 `manifold_bool.rs`）。
 
@@ -15,17 +14,6 @@ const TRI_AREA_EPS: f32 = 1e-9;
 const DEGENERATE_EDGE: f32 = 0.001;
 
 /// 整圈方位角的 `(sin, cos)` 表；`j == segments` 一格回用 `j == 0`，
-/// 让接缝两侧**逐位相同**（ADR-049）。
-///
-/// 回转体的环向要多铺一圈顶点（`0..=segments`）才能给接缝两侧各留一份法线，
-/// 最后一圈本该与第一圈落在同一个点上。可 `TAU * segments as f32 / segments as f32`
-/// 算出来就是 f32 的 `TAU`，而它比真 2π 大约 1.7e-7 —— `sin(TAU_f32) ≈ 1.75e-7`
-/// 而不是 `0.0`。差这一点点，渲染看不出来，`plant_mesh_to_manifold` 的**精确坐标
-/// 焊接**却把接缝两侧当成两个顶点：侧壁成了一张带缝的开片，而端盖按
-/// `% segments` 闭在另一侧那个孪生兄弟上，两边对不上，布尔入口报 NotManifold。
-///
-/// 这和 [`collapse_onto_axis`] 里「贴轴点的 z 按 eps 聚类」是同一类账：f32 的
-/// 三角函数噪声不会自己消失，要焊得上就得让它**根本不产生**。
 pub fn ring_angle_table(segments: u32) -> Vec<(f32, f32)> {
     (0..segments.max(1))
         .map(|j| (TAU * j as f32 / segments as f32).sin_cos())
@@ -46,8 +34,6 @@ pub fn compute_aabb(vertices: &[Vec3]) -> Option<Aabb> {
 // ─── Sphere ─────────────────────────────────────────────────────────────────
 
 /// UV 球体，中心在原点，沿 Z 轴分布极点。
-///
-/// `stacks` 控制纬线数量（极点不计），`slices` 控制经线数量。
 pub fn gen_sphere(radius: f32, stacks: u32, slices: u32) -> PlantMesh {
     let stacks = stacks.max(2);
     let slices = slices.max(3);
@@ -60,7 +46,6 @@ pub fn gen_sphere(radius: f32, stacks: u32, slices: u32) -> PlantMesh {
     for i in 0..=stacks {
         // 两极精确落在轴上。`sin(PI_f32) ≈ -8.7e-8`，照算的话南极会摊成一圈半径
         // 约 `radius × 8.7e-8` 的针状面：渲染看不出来，精确焊接后却是 `2 × slices`
-        // 条边界边，布尔读回即 NotManifold（与环向接缝同一类账，ADR-049）。
         let (sin_phi, cos_phi) = if i == 0 {
             (0.0, 1.0)
         } else if i == stacks {
@@ -106,19 +91,8 @@ pub fn gen_sphere(radius: f32, stacks: u32, slices: u32) -> PlantMesh {
 // ─── Snout (frustum / cone) ─────────────────────────────────────────────────
 
 /// 圆锥台（Snout），底面在 z = -h/2，顶面在 z = h/2。
-///
-/// `r_bottom` / `r_top` 允许为 0（退化为圆锥）。
-///
-/// `x_offset` / `y_offset` 是**顶面中心相对底面中心**的偏移，但它**上下各摊一半**：
-/// 底圈中心落在 `(-x/2, -y/2, -h/2)`，顶圈中心落在 `(+x/2, +y/2, +h/2)`。
-/// 这不是随便挑的对称写法，是 libgm 的约定——`GM_Snout::calcFacetsWithoutSurfaces`
 /// （libgm 3.1 `0x1009EA30`）逐顶点写的就是 `r·cosθ ∓ xShift/2`，
 /// `calcRange`（`0x1009E900`）的支撑函数 `(xShift·dx + yShift·dy + height·dz)/2`
-/// 独立佐证同一件事，`GM_Pyramid` 那边也完全同构。
-///
-/// 2026-08-23 之前这里把偏移整个加在顶圈、底圈不动，相对 E3D 整体平移了
-/// `(XOFF/2, YOFF/2)`；aios-core 的 OCC 实现是同一个写法，两条后端互相一致，
-/// 所以此前任何双后端对比都发现不了。见 `specs/009-retire-occ/tasks.md` 的 T050。
 pub fn gen_snout(
     r_bottom: f32,
     r_top: f32,
@@ -229,9 +203,6 @@ pub fn gen_snout(
 // ─── Slope-Ended Cylinder ───────────────────────────────────────────────────
 
 /// 斜端柱：标准圆柱被底部/顶部斜切平面截断。
-///
-/// `btm_angles[0]` = 绕 Y 的底面切角, `btm_angles[1]` = 绕 X 的底面切角（弧度）。
-/// `top_angles` 同理。底面在 z=0，顶面在 z=height。
 pub fn gen_slope_ended_cylinder(
     radius: f32,
     height: f32,
@@ -247,7 +218,6 @@ pub fn gen_slope_ended_cylinder(
     let mut indices: Vec<u32> = Vec::new();
 
     // 底面 z = f(x,y) = -tan(a0)*x + tan(a1)*y  (切角平面截断)
-    // 顶面 z = height + tan(a0)*x - tan(a1)*y
     let btm_tan = [btm_angles[0].tan(), btm_angles[1].tan()];
     let top_tan = [top_angles[0].tan(), top_angles[1].tan()];
 
@@ -336,13 +306,7 @@ pub fn gen_slope_ended_cylinder(
 // ─── Spherical Dish ─────────────────────────────────────────────────────────
 
 /// 球碟：用球弧旋转体生成。底面直径 `diameter`，高 `height`。
-///
-/// 球心在 `(0, 0, -(R - height))`，其中 `R = (r² + h²) / (2h)`。
-/// 底面在 z=0 平面。
-///
-/// `slices` 绕轴、`stacks` 经向，两者都由调用方按 libgm 的权威规则给
 /// （`libgm_discretise::spherical_dish_facets`）——**别在这里补默认值**：
-/// 经向沿用绕轴的角步长，不是绕轴的一半，两个方向都不是常数。
 pub fn gen_spherical_dish(diameter: f32, height: f32, slices: u32, stacks: u32) -> PlantMesh {
     let slices = slices.max(3);
     let stacks = stacks.max(1);
@@ -361,7 +325,6 @@ pub fn gen_spherical_dish(diameter: f32, height: f32, slices: u32, stacks: u32) 
     let mut indices: Vec<u32> = Vec::new();
 
     // 生成球冠网格（从顶点 theta=0 到底面边缘 theta=theta_max）
-    // theta 是从 Z 轴正方向（球顶）测量的极角
     let theta_start = if r < height {
         PI - theta_max.abs()
     } else {
@@ -430,10 +393,8 @@ pub fn gen_spherical_dish(diameter: f32, height: f32, slices: u32, stacks: u32) 
 // ─── Elliptical Dish（托里球形封头） ─────────────────────────────────────────
 
 /// 托里球形封头的母线形状，由 `libgm_discretise::elliptical_dish_facets` 算出。
-///
 /// 用具名结构体而不是五个位置参数：这五个量里有四个都是长度，且
 /// `base_radius` / `hub_radius` / `knuckle_radius` 谁都像「半径」——正是
-/// T011 那一轮在 `gm_Create*` 上反复核对的那类顺序陷阱，不给它机会。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TorisphericalArc {
     /// 底面半径 `a`（= DIAM/2）。
@@ -449,24 +410,7 @@ pub struct TorisphericalArc {
 }
 
 /// 「椭圆碟」（PDMS DISH，`RADI > 0`）：**托里球形封头**，不是椭球。
-///
-/// 底面在 z=0，顶点在 z=`height`。母线是两段相切的圆弧，从顶点往下走：
-///
-/// ```text
-/// 球冠段  φ ∈ [0, θ]      (r, z) = (R_c·sinφ,           R_c·cosφ + h − R_c)
-/// 拐角段  ψ ∈ [θ, π/2]    (r, z) = ((a − r_k) + r_k·sinψ, r_k·cosψ)
-/// ```
-///
-/// 两段在 `θ` 处位置与切向都连续（`sinθ = (a − r_k)/(R_c − r_k)`、
-/// `cosθ = (R_c − h)/(R_c − r_k)`），`ψ = π/2` 落在底面外沿 `(a, 0)`。
-///
-/// 2026-08-24 之前这里画的是半个旋转椭球 `(a·sin t, h·cos t)`——两族不同的曲面，
-/// a=2 / h=1 时径向差 1%–1.2%，而且母线的环带划分完全不同，`cancelFacets` 只消
 /// 全等重叠，共面抵消一条都不会生效。依据与完整规则见 `libgm_discretise::EllipticalDishFacets`
-/// 与 `specs/009-retire-occ/tasks.md` 的 T038a。
-///
-/// `slices` 绕轴，`hub_stacks` / `knuckle_stacks` 分别是两段的经向段数——三个都由
-/// 调用方按权威规则给，这里不自造。
 pub fn gen_elliptical_dish(
     arc: TorisphericalArc,
     slices: u32,
@@ -487,8 +431,6 @@ pub fn gen_elliptical_dish(
     let knuckle_center_r = a - knuckle_radius;
 
     // 母线自顶点向下：(半径, z, 法向的径向分量, 法向的 z 分量)。
-    // 两段共用一个列表，接缝只存一次——存两次会在焊接后变成重合顶点，
-    // `assert_closed_manifold` 会直接把它判成退化三角。
     let mut profile: Vec<(f32, f32, f32, f32)> = Vec::new();
     profile.push((0.0, height, 0.0, 1.0));
     for i in 1..=hub_stacks {
@@ -580,20 +522,9 @@ pub fn gen_elliptical_dish(
 // ─── Circular Torus ─────────────────────────────────────────────────────────
 
 /// 「内缘贴轴」判据：`rins` 掉到外半径的这个比例以下，就当作 0 处理。
-///
-/// Core3D 对 CTOR / RTOR 的 RINS 做 `fmax(RINS, 0.0)`（`0x10726BE0` / `0x10727140`），
-/// libgm 的 validate 接受 rIns = 0（判据 `≥ −1e-6`），所以内缘贴轴是活库里合法可达的
-/// 状态（specs/009 T055）。贴轴时内缘整圈缩成轴上的点/线段，环带三角天然退化，
-/// 需要 [`collapse_onto_axis`] 收拢。
 const AXIS_PINCH_REL: f32 = 1e-5;
 
 /// 内缘贴轴时把网格收拢到轴上：贴轴顶点精确压到 r = 0（z 在轴上按 `eps` 聚类取代表值），
-/// 因收拢而有两角重合的三角形整个移除——它们的面积本来就是 0 量级，留着只会把
-/// 「闭合可定向」的判定搅浑。
-///
-/// **只在贴轴档调用。** 这不是通用「网格清洗」：别的退化必须响亮失败，不许拿它掩盖
-/// （宪法·响亮失败）。精确吸附的口径与 libgm 对贴轴轮廓顶点的 `movePointsOntoYAxis`
-/// （T035）同源——libgm 同样是把贴轴点精确压到轴上，而不是留一圈针状面。
 fn collapse_onto_axis(vertices: &mut [Vec3], indices: &mut Vec<u32>, eps: f32) {
     let mut axis_z: Vec<f32> = Vec::new();
     for v in vertices.iter_mut() {
@@ -601,7 +532,6 @@ fn collapse_onto_axis(vertices: &mut [Vec3], indices: &mut Vec<u32>, eps: f32) {
             v.x = 0.0;
             v.y = 0.0;
             // 轴上的 z 按 eps 聚类到首个代表值：圆环面的贴轴点在 sin(π_f32) 的
-            // 浮点噪声里差 1e-7 量级，不聚类就焊不成一个顶点。
             match axis_z.iter().find(|z| (**z - v.z).abs() < eps) {
                 Some(z) => v.z = *z,
                 None => axis_z.push(v.z),
@@ -622,7 +552,6 @@ fn collapse_onto_axis(vertices: &mut [Vec3], indices: &mut Vec<u32>, eps: f32) {
 }
 
 /// 圆管环面：管截面为圆，绕 Z 轴旋转 `sweep_deg` 度。
-///
 /// `r_inside` = 内圆半径，`r_outside` = 外圆半径。
 /// 管半径 = (r_outside - r_inside) / 2，中心半径 = (r_outside + r_inside) / 2。
 pub fn gen_circular_torus(
@@ -655,7 +584,6 @@ pub fn gen_circular_torus(
 
     // 环向角度表：管壁最后一圈（j == tube_segments）与端盖（按 `% tube_segments`
     // 闭环）必须落在**逐位相同**的坐标上，否则精确焊接后管壁是开片、端盖缝在
-    // 孪生顶点上，布尔读回即 NotManifold（ADR-049）。
     let tube_angles = ring_angle_table(tube_segments);
     for i in 0..ring_count {
         let (sin_phi, cos_phi) = ring_phi(i).sin_cos();
@@ -773,7 +701,6 @@ pub fn gen_circular_torus(
 // ─── Rectangular Torus ──────────────────────────────────────────────────────
 
 /// 矩形截面环面：矩形截面绕 Z 轴旋转 `sweep_deg` 度。
-///
 /// 截面宽 `width = r_outside - r_inside`，高 `height`，居中于 Z=0。
 pub fn gen_rectangular_torus(
     r_inside: f32,
@@ -887,7 +814,6 @@ pub fn gen_rectangular_torus(
     }
 
     // 内缘贴轴（rins ≈ 0）：内壁整面缩到轴线段上收没，顶/底面收成对轴心的扇，
-    // 端面矩形保留轴棱——收拢后仍是闭合实体（实心圆柱/扇柱）。
     if r_inside.abs() < r_outside * AXIS_PINCH_REL {
         collapse_onto_axis(&mut vertices, &mut indices, r_outside * AXIS_PINCH_REL);
     }
@@ -905,9 +831,6 @@ pub fn gen_rectangular_torus(
 // ─── Pyramid ────────────────────────────────────────────────────────────────
 
 /// 棱锥/棱台：底面矩形 (xbot×ybot) 在 z=-h/2，顶面矩形 (xtop×ytop) 在 z=h/2。
-///
-/// `xoff`/`yoff` 是顶面中心相对底面中心的偏移。
-/// 退化情况：顶面为 0 → 四棱锥；顶面==底面 → 长方体。
 pub fn gen_pyramid(
     xbot: f32,
     ybot: f32,
@@ -993,10 +916,6 @@ pub fn gen_pyramid(
 // ─── Unit meshes (used by tessellate_libgm_param) ───────────────────────────
 
 /// 半径 0.5 的球，段数由调用方给。
-///
-/// 本模块不再自带默认段数（T039）：段数是 `libgm_discretise` 的权威规则按真实半径
-/// 算出来的，生成器这一层无从知道半径，一个「默认值」在这里只会看着像个合理取值。
-/// 碟与环面的生成器 T038 已经这样改过，球是最后一个。
 pub fn unit_sphere(stacks: u32, slices: u32) -> PlantMesh {
     gen_sphere(0.5, stacks, slices)
 }
@@ -1008,13 +927,7 @@ mod tests {
     use super::*;
     use crate::mesh_assert::*;
 
-    /// 生成器这一层不许再有默认段数（T039）。
-    ///
-    /// 段数是 `libgm_discretise` 按真实半径算出来的，而这里只看得见单位尺寸——一个
     /// 摆在模块顶上的 `DEFAULT_*_SEGMENTS` 会被下一个人当成「合理取值」接着用，
-    /// 而它对除某一个半径以外的所有半径都是错的（活库实测：写死 32 段只有 2.0% 的
-    /// 圆柱实例对得上，见 `docs/evidence/2026-08-23-occ-retire-census.md`）。
-    /// 每个曲面生成器都必须由调用方把段数喂进来。
     #[test]
     fn the_generators_carry_no_default_segment_count() {
         let source = include_str!("mesh_primitives.rs");
@@ -1053,12 +966,7 @@ mod tests {
         let (rb, rt, h) = (2.0f32, 1.0f32, 3.0f32);
         let mesh = gen_snout(rb, rt, h, 0.0, 0.0, 32);
         assert_solid_mesh(&mesh, "snout frustum");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-2.0, -2.0, -1.5),
-            Vec3::new(2.0, 2.0, 1.5),
-            "snout frustum",
-        );
+        assert_bounds(&mesh, Vec3::new(-2.0, -2.0, -1.5), Vec3::new(2.0, 2.0, 1.5), "snout frustum");
         let exact = PI * h * (rb * rb + rb * rt + rt * rt) / 3.0;
         assert_volume(&mesh, exact, 0.02, "snout frustum");
     }
@@ -1067,12 +975,7 @@ mod tests {
     fn snout_cone_matches_analytic_volume() {
         let mesh = gen_snout(2.0, 0.0, 3.0, 0.0, 0.0, 32);
         assert_solid_mesh(&mesh, "snout cone");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-2.0, -2.0, -1.5),
-            Vec3::new(2.0, 2.0, 1.5),
-            "snout cone",
-        );
+        assert_bounds(&mesh, Vec3::new(-2.0, -2.0, -1.5), Vec3::new(2.0, 2.0, 1.5), "snout cone");
         assert_volume(&mesh, PI * 4.0 * 3.0 / 3.0, 0.02, "snout cone");
     }
 
@@ -1082,24 +985,16 @@ mod tests {
         let (ox, oy) = (0.5f32, 0.3f32);
         let mesh = gen_snout(rb, rt, h, ox, oy, 32);
         assert_solid_mesh(&mesh, "snout eccentric");
-        // 偏移上下各摊一半：底圈中心 (-0.25, -0.15)、顶圈中心 (0.25, 0.15)。
-        // 顶圈半径 1 加半偏移仍落在底圈之内，包围盒由底圈决定。
         assert_bounds(
             &mesh,
             Vec3::new(-rb - ox / 2.0, -rb - oy / 2.0, -h / 2.0),
             Vec3::new(rb - ox / 2.0, rb - oy / 2.0, h / 2.0),
             "snout eccentric",
         );
-        // 卡瓦列里原理：偏心只平移每层截面，不改变体积
         let exact = PI * h * (rb * rb + rb * rt + rt * rt) / 3.0;
         assert_volume(&mesh, exact, 0.02, "snout eccentric");
     }
 
-    /// 偏心偏移必须**上下各摊一半**，不能整个加在顶圈（T050）。
-    ///
-    /// 判别性在于对**底圈**的断言：把偏移全放顶面的写法会让底圈正好落在轴上，
-    /// 那正是 2026-08-23 之前的行为，也是 aios-core 的 OCC 实现至今的行为——
-    /// 两条后端一致地错着，任何双后端互比都照不出来，只有对着 libgm 的绝对位置才照得出。
     /// 依据 `GM_Snout::calcFacetsWithoutSurfaces`（libgm 3.1 `0x1009EA30`）。
     #[test]
     fn the_eccentric_offset_is_split_between_the_two_ends() {
@@ -1107,10 +1002,6 @@ mod tests {
         let (ox, oy) = (12.06f32, 4.0f32); // x 取活库里那件真实偏心异径管的 POFF
         let mesh = gen_snout(rb, rt, h, ox, oy, 48);
         assert_solid_mesh(&mesh, "snout offset split");
-
-        // 环心取该端顶点的包围盒中点，不取形心：缝合线上的 θ=0 顶点与 cap 的中心点都是
-        // 刻意复制出来的，形心会被它们带偏（实测偏 0.34 mm，够把这条断言变成噪声）。
-        // 48 段能整除 4，cos/sin 的四个极值都恰好落在采样点上，中点就是精确环心。
         let ring_center = |want_z: f32| -> Vec3 {
             let pts: Vec<Vec3> = mesh
                 .vertices
@@ -1123,7 +1014,6 @@ mod tests {
             let hi = pts.iter().copied().fold(Vec3::splat(f32::MIN), Vec3::max);
             (lo + hi) / 2.0
         };
-
         let bottom = ring_center(-h / 2.0);
         let top = ring_center(h / 2.0);
         let tol = 1e-2;
@@ -1132,21 +1022,12 @@ mod tests {
             bottom.abs_diff_eq(Vec3::new(-ox / 2.0, -oy / 2.0, -h / 2.0), tol),
             "底圈中心 {bottom} 不在 (-XOFF/2, -YOFF/2, -h/2)——偏移八成又整个压在顶面了"
         );
+        assert!(top.abs_diff_eq(Vec3::new(ox / 2.0, oy / 2.0, h / 2.0), tol), "顶圈中心 {top} 不在 (+XOFF/2, +YOFF/2, +h/2)");
         assert!(
-            top.abs_diff_eq(Vec3::new(ox / 2.0, oy / 2.0, h / 2.0), tol),
-            "顶圈中心 {top} 不在 (+XOFF/2, +YOFF/2, +h/2)"
-        );
-        // 上面两条已经蕴含它，但把「两端相对位移仍是整个偏移」单独钉住：
-        // 改成各摊一半不是把偏心量减半，锥面的倾斜没变。
-        assert!(
-            (top - bottom)
-                .truncate()
-                .abs_diff_eq(glam::Vec2::new(ox, oy), tol),
+            (top - bottom).truncate().abs_diff_eq(glam::Vec2::new(ox, oy), tol),
             "两端相对位移 {} 不等于整个 (XOFF, YOFF)",
             (top - bottom).truncate()
         );
-
-        // 摆位改了，体积不能跟着变（卡瓦列里）
         let exact = PI * h * (rb * rb + rb * rt + rt * rt) / 3.0;
         assert_volume(&mesh, exact, 0.01, "snout offset split");
     }
@@ -1155,12 +1036,7 @@ mod tests {
     fn unsheared_slope_cylinder_is_a_plain_cylinder() {
         let mesh = gen_slope_ended_cylinder(1.0, 2.0, [0.0, 0.0], [0.0, 0.0], 32);
         assert_solid_mesh(&mesh, "slope cyl straight");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-1.0, -1.0, 0.0),
-            Vec3::new(1.0, 1.0, 2.0),
-            "slope cyl straight",
-        );
+        assert_bounds(&mesh, Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 2.0), "slope cyl straight");
         assert_volume(&mesh, PI * 2.0, 0.02, "slope cyl straight");
     }
 
@@ -1169,14 +1045,7 @@ mod tests {
         let angle = 15.0f32.to_radians();
         let mesh = gen_slope_ended_cylinder(1.0, 2.0, [angle, 0.0], [0.0, 0.0], 32);
         assert_solid_mesh(&mesh, "slope cyl single shear");
-        // 底面绕 Y 倾斜 15°，最低点在 x=+1 一侧下沉 tan15°；顶面仍是平的
-        assert_bounds(
-            &mesh,
-            Vec3::new(-1.0, -1.0, -angle.tan()),
-            Vec3::new(1.0, 1.0, 2.0),
-            "slope cyl single shear",
-        );
-        // 斜切平面过轴心，切掉的和补上的体积相等
+        assert_bounds(&mesh, Vec3::new(-1.0, -1.0, -angle.tan()), Vec3::new(1.0, 1.0, 2.0), "slope cyl single shear");
         assert_volume(&mesh, PI * 2.0, 0.02, "slope cyl single shear");
     }
 
@@ -1194,13 +1063,7 @@ mod tests {
         let (dia, h) = (4.0f32, 1.0f32);
         let mesh = gen_spherical_dish(dia, h, 24, 12);
         assert_solid_mesh(&mesh, "spherical dish");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-2.0, -2.0, 0.0),
-            Vec3::new(2.0, 2.0, h),
-            "spherical dish",
-        );
-        // 球冠：R = (r² + h²) / 2h，V = π h² (3R - h) / 3
+        assert_bounds(&mesh, Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, h), "spherical dish");
         let r = dia / 2.0;
         let sphere_r = (r * r + h * h) / (2.0 * h);
         let exact = PI * h * h * (3.0 * sphere_r - h) / 3.0;
@@ -1211,25 +1074,17 @@ mod tests {
     fn hemispherical_dish_matches_half_sphere() {
         let mesh = gen_spherical_dish(4.0, 2.0, 24, 12);
         assert_solid_mesh(&mesh, "hemisphere dish");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-2.0, -2.0, 0.0),
-            Vec3::new(2.0, 2.0, 2.0),
-            "hemisphere dish",
-        );
+        assert_bounds(&mesh, Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, 2.0), "hemisphere dish");
         assert_volume(&mesh, 2.0 / 3.0 * PI * 8.0, 0.04, "hemisphere dish");
     }
 
     #[test]
     fn deep_spherical_dish_passes_the_equator() {
-        // h > r：球冠越过赤道，弧段要从 PI - asin(r/R) 起算
         let (dia, h) = (4.0f32, 3.0f32);
         let mesh = gen_spherical_dish(dia, h, 24, 12);
         assert_solid_mesh(&mesh, "deep spherical dish");
         let r = dia / 2.0;
         let sphere_r = (r * r + h * h) / (2.0 * h);
-        // 最宽处是球的赤道而不是底圈：越过赤道的碟一定鼓出底圈之外。
-        // 赤道未必正好落在采样纬线上，容差按弦割留 1%
         assert_bounds_tol(
             &mesh,
             Vec3::new(-sphere_r, -sphere_r, 0.0),
@@ -1241,14 +1096,7 @@ mod tests {
         assert_volume(&mesh, exact, 0.04, "deep spherical dish");
     }
 
-    /// 按 libgm 的公式搭一条母线，供椭圆碟的几条测试共用。
-    ///
     /// 刻意在测试里独立写一遍，而不是调 `libgm_discretise::elliptical_dish_facets`：
-    /// 那样是拿实现验实现，公式抄反了两边一起反。
-    ///
-    /// 内部一律 f64：浅碟的球冠段 `R_c³ · (2/3 − cosθ + cos³θ/3)` 是个
-    /// 「大数乘极小差」——a=10 / h=1 时 `R_c³ ≈ 8.8e5` 而括号 ≈ 3e-5，
-    /// f32 只剩两位有效数字，体积基准会先于被测对象失真。
     fn torispherical_arc(a: f64, h: f64) -> (f64, f64, f64) {
         let s = (a * a + h * h).sqrt();
         let r_k = h / (1.0 + (a - h) / s);
@@ -1267,7 +1115,6 @@ mod tests {
         }
     }
 
-    /// 托里球形封头的解析体积：`π∫r(z)²dz` 沿两段母线分别积出来。
     fn torispherical_volume(a: f64, h: f64) -> f64 {
         let (r_k, r_c, t) = torispherical_arc(a, h);
         let rho = a - r_k;
@@ -1280,31 +1127,20 @@ mod tests {
         std::f64::consts::PI * (hub + knuckle)
     }
 
-    /// 椭圆碟建的是**托里球形封头**，不是旋转椭球（T038a）。
-    ///
-    /// 基准取托里球形封头的解析体积，**不是** `2/3·π·a²h`——后者正是被换掉的那族曲面，
-    /// 拿它当基准等于把旧实现请回来当权威。
-    ///
-    /// 尺寸取 a=10 / h=1 是有意的：**体积这个判据本身很钝**。第一版写的 a=2 / h=1.5
-    /// 两族只差 0.6%，比网格自身的离散误差还小，那组尺寸下这条测试证明不了任何事
-    /// （最后那条自检就是当时红出来的）。浅碟才拉得开——这里差 16%，容差 2%。
     #[test]
     fn elliptical_dish_is_a_torispherical_head_not_an_ellipsoid() {
         let (a, h) = (10.0f64, 1.0f64);
         let arc = torispherical(a, h);
         let mesh = gen_elliptical_dish(arc, 48, 8, 24);
         assert_solid_mesh(&mesh, "torispherical dish");
-        // 底圈落在 z=0、顶点在 z=h —— 反过来就是母线两段接反了
         assert_bounds(
             &mesh,
             Vec3::new(-a as f32, -a as f32, 0.0),
             Vec3::new(a as f32, a as f32, h as f32),
             "torispherical dish",
         );
-
         let exact = torispherical_volume(a, h);
         assert_volume(&mesh, exact as f32, 0.02, "torispherical dish");
-
         let ellipsoid = 2.0 / 3.0 * std::f64::consts::PI * a * a * h;
         assert!(
             (exact - ellipsoid).abs() > exact * 0.05,
@@ -1313,21 +1149,12 @@ mod tests {
         );
     }
 
-    /// 两段母线在交接角处位置与切向都连续。
-    ///
-    /// 交接角抄错（比如把 `acos(1 − q)` 抄成 `acos(q)`）不会让网格不闭合，也不太改
-    /// 体积，只会在碟身留一道折痕——只有直接量这一处才照得出来。
     #[test]
     fn the_two_arcs_meet_smoothly_at_the_transition_angle() {
         let (a, h) = (2.0f32, 1.0f32);
         let arc = torispherical(a as f64, h as f64);
         let t = arc.transition_angle;
-        // 26.6°：libgm 那条被 Hex-Rays 吞掉实参的伪码会给 83.9°
-        assert!(
-            (t.to_degrees() - 26.565).abs() < 0.01,
-            "交接角 {}° 不是 atan2(h, a)",
-            t.to_degrees()
-        );
+        assert!((t.to_degrees() - 26.565).abs() < 0.01, "交接角 {}° 不是 atan2(h, a)", t.to_degrees());
 
         let (sin_t, cos_t) = t.sin_cos();
         let hub_end = (
@@ -1343,13 +1170,10 @@ mod tests {
                 && (hub_end.1 - knuckle_start.1).abs() < 1e-4,
             "球冠段末点 {hub_end:?} 与拐角段首点 {knuckle_start:?} 对不上"
         );
-        // 两段在该点的法向都是 (sinθ, cosθ)，位置重合即切向重合——把这一条写出来，
-        // 免得下次有人只对齐了位置就以为相切了。
         let mesh = gen_elliptical_dish(arc, 32, 6, 6);
         assert_solid_mesh(&mesh, "torispherical smooth");
     }
 
-    /// `a == h` 退化成半球，与球碟生成器给出同一个体积。
     #[test]
     fn a_hemispherical_torispherical_head_matches_the_spherical_dish() {
         let r = 3.0f32;
@@ -1362,12 +1186,7 @@ mod tests {
         };
         let mesh = gen_elliptical_dish(arc, 32, 8, 8);
         assert_solid_mesh(&mesh, "hemispherical torispherical");
-        assert_volume(
-            &mesh,
-            2.0 / 3.0 * PI * r * r * r,
-            0.02,
-            "hemispherical torispherical",
-        );
+        assert_volume(&mesh, 2.0 / 3.0 * PI * r * r * r, 0.02, "hemispherical torispherical");
     }
 
     #[test]
@@ -1375,13 +1194,7 @@ mod tests {
         let (rins, rout) = (2.0f32, 4.0f32);
         let mesh = gen_circular_torus(rins, rout, 360.0, 32, 24);
         assert_solid_mesh(&mesh, "ctorus full");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-4.0, -4.0, -1.0),
-            Vec3::new(4.0, 4.0, 1.0),
-            "ctorus full",
-        );
-        // V = 2π² R r²
+        assert_bounds(&mesh, Vec3::new(-4.0, -4.0, -1.0), Vec3::new(4.0, 4.0, 1.0), "ctorus full");
         let tube_r = (rout - rins) / 2.0;
         let center_r = (rout + rins) / 2.0;
         let exact = 2.0 * PI * PI * center_r * tube_r * tube_r;
@@ -1393,13 +1206,7 @@ mod tests {
         let (rins, rout) = (2.0f32, 4.0f32);
         let mesh = gen_circular_torus(rins, rout, 90.0, 32, 24);
         assert_solid_mesh(&mesh, "ctorus quarter");
-        // 扫掠 0→90°，整段落在第一象限
-        assert_bounds(
-            &mesh,
-            Vec3::new(0.0, 0.0, -1.0),
-            Vec3::new(4.0, 4.0, 1.0),
-            "ctorus quarter",
-        );
+        assert_bounds(&mesh, Vec3::new(0.0, 0.0, -1.0), Vec3::new(4.0, 4.0, 1.0), "ctorus quarter");
         let tube_r = (rout - rins) / 2.0;
         let center_r = (rout + rins) / 2.0;
         let exact = 2.0 * PI * PI * center_r * tube_r * tube_r / 4.0;
@@ -1408,15 +1215,9 @@ mod tests {
 
     #[test]
     fn negative_sweep_torus_stays_outward_oriented() {
-        // CTorus::check_valid 只要求 angle.abs() > 0，负角度必须也能出正体积
         let mesh = gen_circular_torus(2.0, 4.0, -90.0, 32, 24);
         assert_solid_mesh(&mesh, "ctorus negative sweep");
-        assert_bounds(
-            &mesh,
-            Vec3::new(0.0, -4.0, -1.0),
-            Vec3::new(4.0, 0.0, 1.0),
-            "ctorus negative sweep",
-        );
+        assert_bounds(&mesh, Vec3::new(0.0, -4.0, -1.0), Vec3::new(4.0, 0.0, 1.0), "ctorus negative sweep");
         let exact = 2.0 * PI * PI * 3.0 / 4.0;
         assert_volume(&mesh, exact, 0.04, "ctorus negative sweep");
     }
@@ -1426,12 +1227,7 @@ mod tests {
         let (rins, rout, h) = (2.0f32, 4.0f32, 1.5f32);
         let mesh = gen_rectangular_torus(rins, rout, h, 360.0, 32);
         assert_solid_mesh(&mesh, "rtorus full");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-4.0, -4.0, -0.75),
-            Vec3::new(4.0, 4.0, 0.75),
-            "rtorus full",
-        );
+        assert_bounds(&mesh, Vec3::new(-4.0, -4.0, -0.75), Vec3::new(4.0, 4.0, 0.75), "rtorus full");
         let exact = PI * (rout * rout - rins * rins) * h;
         assert_volume(&mesh, exact, 0.02, "rtorus full");
     }
@@ -1441,12 +1237,7 @@ mod tests {
         let (rins, rout, h) = (2.0f32, 4.0f32, 1.5f32);
         let mesh = gen_rectangular_torus(rins, rout, h, 90.0, 32);
         assert_solid_mesh(&mesh, "rtorus quarter");
-        assert_bounds(
-            &mesh,
-            Vec3::new(0.0, 0.0, -0.75),
-            Vec3::new(4.0, 4.0, 0.75),
-            "rtorus quarter",
-        );
+        assert_bounds(&mesh, Vec3::new(0.0, 0.0, -0.75), Vec3::new(4.0, 4.0, 0.75), "rtorus quarter");
         let exact = PI * (rout * rout - rins * rins) * h / 4.0;
         assert_volume(&mesh, exact, 0.02, "rtorus quarter");
     }
@@ -1455,124 +1246,62 @@ mod tests {
     fn negative_sweep_rectangular_torus_stays_outward_oriented() {
         let mesh = gen_rectangular_torus(2.0, 4.0, 1.5, -90.0, 32);
         assert_solid_mesh(&mesh, "rtorus negative sweep");
-        assert_bounds(
-            &mesh,
-            Vec3::new(0.0, -4.0, -0.75),
-            Vec3::new(4.0, 0.0, 0.75),
-            "rtorus negative sweep",
-        );
+        assert_bounds(&mesh, Vec3::new(0.0, -4.0, -0.75), Vec3::new(4.0, 0.0, 0.75), "rtorus negative sweep");
         assert_volume(&mesh, PI * 12.0 * 1.5 / 4.0, 0.02, "rtorus negative sweep");
     }
 
-    /// T055：Core3D 把负 RINS 夹成 0（`fmax(RINS, 0)`），libgm 的 validate 接受
-    /// rIns = 0，所以喇叭环面（管内缘缩到轴上一点）是合法可达的形状。收拢前它在
-    /// θ=π 一列全是重合顶点，`assert_solid_mesh` 的退化/焊接判定都过不去——
-    /// 这条钉的就是收拢后仍是**能拿去做布尔的闭合实体**且体积对帕普斯。
     #[test]
     fn a_zero_inner_radius_circular_torus_is_a_closed_horn_solid() {
         let rout = 8.0f32;
         let mesh = gen_circular_torus(0.0, rout, 360.0, 32, 24);
         assert_solid_mesh(&mesh, "horn torus full");
-        // V = 2π² R r²，R = r = rout/2
         let r = rout / 2.0;
         assert_volume(&mesh, 2.0 * PI * PI * r * r * r, 0.04, "horn torus full");
-
         let quarter = gen_circular_torus(0.0, rout, 90.0, 32, 24);
         assert_solid_mesh(&quarter, "horn torus quarter");
-        assert_volume(
-            &quarter,
-            2.0 * PI * PI * r * r * r / 4.0,
-            0.04,
-            "horn torus quarter",
-        );
+        assert_volume(&quarter, 2.0 * PI * PI * r * r * r / 4.0, 0.04, "horn torus quarter");
     }
 
-    /// T055 的矩形环面档：rins = 0 时内壁整面收没、顶底收成对轴心的扇，
-    /// 剩下的就是实心圆柱（扇柱）。
     #[test]
     fn a_zero_inner_radius_rectangular_torus_is_a_solid_cylinder_sector() {
         let (rout, h) = (8.0f32, 4.0f32);
         let full = gen_rectangular_torus(0.0, rout, h, 360.0, 32);
         assert_solid_mesh(&full, "rtorus pinched full");
         assert_volume(&full, PI * rout * rout * h, 0.02, "rtorus pinched full");
-
         let quarter = gen_rectangular_torus(0.0, rout, h, 90.0, 32);
         assert_solid_mesh(&quarter, "rtorus pinched quarter");
-        assert_volume(
-            &quarter,
-            PI * rout * rout * h / 4.0,
-            0.02,
-            "rtorus pinched quarter",
-        );
+        assert_volume(&quarter, PI * rout * rout * h / 4.0, 0.02, "rtorus pinched quarter");
     }
 
     #[test]
     fn pyramid_frustum_matches_prismatoid_volume() {
         let mesh = gen_pyramid(4.0, 3.0, 2.0, 1.5, 5.0, 0.0, 0.0);
         assert_solid_mesh(&mesh, "pyramid frustum");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-2.0, -1.5, -2.5),
-            Vec3::new(2.0, 1.5, 2.5),
-            "pyramid frustum",
-        );
-        // 棱台是 prismatoid：V = h/6 (A_btm + 4 A_mid + A_top)
-        assert_volume(
-            &mesh,
-            5.0 / 6.0 * (12.0 + 4.0 * 6.75 + 3.0),
-            0.001,
-            "pyramid frustum",
-        );
+        assert_bounds(&mesh, Vec3::new(-2.0, -1.5, -2.5), Vec3::new(2.0, 1.5, 2.5), "pyramid frustum");
+        assert_volume(&mesh, 5.0 / 6.0 * (12.0 + 4.0 * 6.75 + 3.0), 0.001, "pyramid frustum");
     }
 
     #[test]
     fn pyramid_apex_matches_cone_volume() {
         let mesh = gen_pyramid(4.0, 3.0, 0.0, 0.0, 5.0, 0.0, 0.0);
         assert_solid_mesh(&mesh, "pyramid apex");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-2.0, -1.5, -2.5),
-            Vec3::new(2.0, 1.5, 2.5),
-            "pyramid apex",
-        );
+        assert_bounds(&mesh, Vec3::new(-2.0, -1.5, -2.5), Vec3::new(2.0, 1.5, 2.5), "pyramid apex");
         assert_volume(&mesh, 12.0 * 5.0 / 3.0, 0.001, "pyramid apex");
     }
 
     #[test]
     fn pyramid_ridge_top_degenerates_to_a_line() {
-        // xtop=0 而 ytop>0：顶面退化成一条棱（楔形），既不能留零面积三角也不能破洞
         let mesh = gen_pyramid(4.0, 3.0, 0.0, 1.5, 5.0, 0.0, 0.0);
         assert_solid_mesh(&mesh, "pyramid ridge");
-        assert_bounds(
-            &mesh,
-            Vec3::new(-2.0, -1.5, -2.5),
-            Vec3::new(2.0, 1.5, 2.5),
-            "pyramid ridge",
-        );
-        assert_volume(
-            &mesh,
-            5.0 / 6.0 * (12.0 + 4.0 * 4.5 + 0.0),
-            0.001,
-            "pyramid ridge",
-        );
+        assert_bounds(&mesh, Vec3::new(-2.0, -1.5, -2.5), Vec3::new(2.0, 1.5, 2.5), "pyramid ridge");
+        assert_volume(&mesh, 5.0 / 6.0 * (12.0 + 4.0 * 4.5 + 0.0), 0.001, "pyramid ridge");
     }
 
     #[test]
     fn eccentric_pyramid_splits_the_offset_between_faces() {
         let mesh = gen_pyramid(4.0, 3.0, 2.0, 1.5, 5.0, 1.0, 0.5);
         assert_solid_mesh(&mesh, "pyramid offset");
-        // 偏移各摊一半：底面挪 -0.5/-0.25，顶面挪 +0.5/+0.25
-        assert_bounds(
-            &mesh,
-            Vec3::new(-2.5, -1.75, -2.5),
-            Vec3::new(1.5, 1.25, 2.5),
-            "pyramid offset",
-        );
-        assert_volume(
-            &mesh,
-            5.0 / 6.0 * (12.0 + 4.0 * 6.75 + 3.0),
-            0.001,
-            "pyramid offset",
-        );
+        assert_bounds(&mesh, Vec3::new(-2.5, -1.75, -2.5), Vec3::new(1.5, 1.25, 2.5), "pyramid offset");
+        assert_volume(&mesh, 5.0 / 6.0 * (12.0 + 4.0 * 6.75 + 3.0), 0.001, "pyramid offset");
     }
 }

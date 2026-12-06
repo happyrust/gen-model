@@ -10,8 +10,6 @@ pub mod e3d_mesh_store;
 pub mod e3d_model_service;
 /// 单个构件的模型版本表：同一条链、只认它自己，并排给所属单元那一列。
 pub mod element_versions;
-#[cfg(feature = "legacy_model")]
-pub(crate) mod gen_model;
 /// 生成器身份（GitHub #73）：逐根回执的 `generator_fingerprint` 与水位行库级落款 `model_generator` 共用的那一串。
 pub mod generator_identity;
 /// 只给历史用的生成输入缓存：键 `(dbnum, sesno, identity)`，不挤掉当前模型那份输入。
@@ -64,9 +62,6 @@ pub mod prim_model;
 pub mod loop_model;
 
 pub mod shared;
-
-#[cfg(feature = "legacy_model")]
-pub(crate) mod mesh_generate;
 
 pub mod aabb_refresh;
 

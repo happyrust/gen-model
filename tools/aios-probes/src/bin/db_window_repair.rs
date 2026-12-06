@@ -21,15 +21,10 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    anyhow::ensure!(
-        args.file.is_file(),
-        "数据库文件不存在: {}",
-        args.file.display()
-    );
+    anyhow::ensure!(args.file.is_file(), "数据库文件不存在: {}", args.file.display());
 
     let option = aios_core::get_db_option().clone();
-    aios_database::acquire_process_instance_lock(&option)
-        .context("维护纠正要求 aios-database 服务已停止")?;
+    aios_database::acquire_process_instance_lock(&option).context("维护纠正要求 aios-database 服务已停止")?;
     // 按配置连库：纠正只对 store_mode=rocksdb 有意义——mem 档连到的是本进程自己的
     // 一份空库，「纠正」等于什么都没做，且一声不响。
     aios_database::attach_store_connected().await?;

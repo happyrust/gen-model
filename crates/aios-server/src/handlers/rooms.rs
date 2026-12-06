@@ -1,37 +1,23 @@
-#![allow(unused_imports)]
-use std::str::FromStr;
-use std::time::Duration;
 
-use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Context;
 use axum::Json;
-use axum::body::Body;
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::initialization_phase::InitializationNotReady;
-use aios_database::data_interface::on_demand_model::{
-    ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
-};
-use aios_database::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
-use crate::{ApiError, AppState, ServiceIdentity};
-use super::*;
+use crate::{ApiError, AppState};
 
 /// 生成前的常驻房间模型门：本进程算得了房间（`room_membership()`）时，每次生成的落库 flush 都会冻房间计算器
 /// （`persist_roots_batched` → `frozen_room_calculator`），常驻 `Loading`/`Blocked` 时等不到它——
 /// 不加这道门，请求会跑完整趟几何再让 write-behind flush 把全部根记 `Blocked`，响应却已经回 200。
 /// 在开工前快败成 409/updating（可重试冲突），与 `ensure_error` 归的同一码，任何介质、任何路由同判。
-///
 /// 「重新初始化房间模型」从触发到逐库重算结束，这道门同样不放（Spec 036 FR-031）：那一趟的后半段跑在就绪 /
 /// 有缺口之下，只看生命周期拦不住。判定在 [`room_generation_door`]。
 pub(crate) fn require_room_resident_ready() -> Result<(), ApiError> {
     use aios_database::fast_model::room_resident as resident;
     let room_membership = aios_database::options::room_membership();
     // 先问计算器、后看「有一趟在做」：反过来的话，两次读之间开始的那一趟若正好处在生命周期被开工前对齐
-    // 改写成就绪的那一小段里，两样都会放行。
     let calculator = if room_membership {
         resident::current_for_calculation()
             .map(|_| ())
@@ -67,8 +53,6 @@ pub(crate) fn require_no_room_reinit_in_progress() -> Result<(), ApiError> {
 /// 其余按次序：
 /// 1. 有一趟重新初始化在做（`reinit_active`：从占门到那一趟走完）→ 不接；
 /// 2. 逐库重算在飞（`edge_recompute_in_flight`）→ 不接；
-/// 3. 冻不出房间计算器（装载中 / 未通过，`calculator` 带着原因）→ 不接，原因照传。
-///
 /// 前两种的文案带当前阶段与进度（[`room_progress_text`]），并以 `RESIDENT_MODEL_UPDATING` 打头——与装载中
 /// 那一种（`room_resident::ensure_ready`）同一个前缀。调用方一律回 409 `updating`，客户端按「稍后重试」处理。
 pub(crate) fn room_generation_door(
@@ -462,20 +446,13 @@ pub async fn rooms_rule_preview(
 /// 202 立即返回；进度与阶段看 `/health.room_build.resident.progress`
 /// （`clear` → `source-snapshot` → `panel-generate` → `mesh-warm` → `edge-recompute`），生命周期在 `status` 里，
 /// 每一步的结果看 `/health.room_build.reinit`（回执）。
-///
 /// 这里只同步做两件事，好立刻回 202 / 409；其余在后台（[`run_rooms_rebuild`]，顺序写在那里）：
-/// - 占门：`try_begin_rebuild` 原子地「判 + 翻 `Loading`」并取这一趟的独占——startup 首建、开工前对齐的换代、
 ///   上一趟重新初始化（直到它的逐库重算走完）在跑就 409。
 /// - 回执开张：占到门的那一刻起，`/health.room_build.reinit` 说的就是这一趟。
-///
 /// 从占门到这一趟走完，经接口触发的生成一律 409（FR-031）：按需生成过 `require_room_resident_ready`，整库的两条
 /// 异步入口过 `require_no_room_reinit_in_progress`。后台那一半里：
-/// - 清理在装载之前，全程 `Loading`：没有人能把新边写进来再被清掉。
 /// - 逐库重算在就绪 / 有缺口之下跑；单库失败不盖 `model_room_generation`——电平型欠账留着，下个任务自动补。
 /// - 逐库重算开工拿守卫（`room_resident::start_edge_recompute`）：相位 / 库数 / 「在飞」一次
-///   就位，守卫活到函数末尾（收尾之后）才 `Drop`，独占紧跟着放下（正常返回与 panic 展开同一条路，
-///   手工成对在展开的路上到不了）——那一刻准入闸才重开；那一刻库上的账（边 + 水位 + 记录）必须已经一致，
-///   不然第二趟能踩着一个「说已最新」的记录清账。
 pub async fn rooms_rebuild(
     State(_state): State<AppState>,
     _body: axum::body::Bytes,
@@ -524,21 +501,14 @@ pub async fn rooms_rebuild(
 // Explicit connection seam for isolated tests; production still passes SUL_DB.
 // 清边必须在同一笔里作废整库对齐承诺：边已全库归零，水位若还留着旧代号，
 // `library_alignment_owed` 只比代号就会判「不欠」，逐库重算失败 / 被跳过的库
-// 便永不补（#52）。`NONE` + 空 stray 与 `task_end` 的 `Cleared` 同一种写法；
 // 没有水位行时 UPDATE 不建行，算齐的库随后在 `recompute_dbnum_room_edges_now` 盖回。
-//
-// 同一笔里还有两项（Spec 036 FR-001）：`resident_reference = NONE`——上次结算所依据的文件版本与拓扑摘要，
-// 房间数据清掉之后它不再对应任何东西；回执标记 `running_receipt`——「进行中、清理已提交」的那份回执
 // （`room_reinit::ReinitRun::clear_marker`）。标记与清理同进退：提交了，进程此后没了，重启读回的回执也说得出
-// 「库里的房间数据清过、没做完」；回滚了，库里还是上一次的回执。
 pub(crate) async fn clear_room_rebuild_edges_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     running_receipt: &str,
 ) -> Result<aios_database::fast_model::room_reinit::ClearCounts, surrealdb::Error> {
     // One request is not one transaction: failure of either invalidation must
     // roll back both edge deletes, otherwise old credentials can certify empty edges.
-    // 清理之前各有多少，在同一笔事务里先数后删（Spec 036 FR-041）：数与删之间没有别的写者插得进来，
-    // 回执里的「清掉多少」就是这一笔删掉的。
     let mut response = db
         .query(format!(
             "BEGIN TRANSACTION; \
@@ -571,20 +541,8 @@ pub(crate) async fn clear_room_rebuild_edges_on(
 }
 
 /// 「重新初始化房间模型」的后台本体（Spec 036 plan §1）。先清、再生成、后重算：
-///
 /// - S0 拿开工前对齐的串行锁、重申 `Loading`：持锁到新模型装上为止，期间没有哪一趟对齐能装上自己建的模型。
-/// - S1 读库内三路清单来源 → S2 清盘上的房间输入缓存 → S3 库内清理（一笔事务）。这三步任何一步没成：
-///   旧房间数据与旧模型原样，状态放回占门之前那一帧，回执点名，结束。
-/// - S4 作废进程内的房间缓存与镜像 → S5 全部重新生成并装上新模型（缓存一律不读）→ S6 回填面板锚点。
-///   S5 没成 = 「未通过」：库里没有房间数据、没有对齐代号，修好之后再触发一次。
-/// - S7 五路并集定逐库清单 → 立「在飞」→ 翻就绪 / 有缺口 → 放开串行锁。
-/// - S8 逐库整库重算 → S9 全部成功才写房间更新记录 → S10 回执收尾落库。
-///
 /// 清理提交之后整轮不作跨阶段回滚或重试；未完成的逐库欠账靠 `model_room_generation` 与常驻代号的不等兜底。
-/// 每个出口都先把回执收尾落库（FR-044）：哪一步没成、为什么，回执里都有。
-///
-/// 两个参数放下的次序与声明相反：函数体里的东西（「在飞」守卫在内）先放，然后是回执，最后是 `ticket`——
-/// 独占最后归还，下一次触发过得了闸时，这一趟的一切都已落定。
 pub(crate) async fn run_rooms_rebuild(
     mut ticket: aios_database::fast_model::room_resident::RebuildTicket,
     mut receipt: aios_database::fast_model::room_reinit::ReinitRun<'static>,
@@ -595,14 +553,11 @@ pub(crate) async fn run_rooms_rebuild(
     let initialization =
         aios_database::data_interface::initialization_phase::InitializationCoordinator::global();
     // S0：持开工前对齐的那把串行锁，直到新模型装上、状态翻过（S7）。拿到锁时排在前面的那一趟对齐已经走完——
-    // 它可能把占门时写下的 `Loading` 改写成了自己的结局，所以重申一次，并改记此刻真正被换下的那一帧。
-    // 持锁期间不拿任何库任务锁：持着库任务锁等这把锁的任务会与这里互相等死。
     let refresh_guard = resident::hold_refresh_lock().await;
     ticket.reassert_loading();
 
     // S1：逐库清单在库里的三路来源必须在**清理之前**读齐：清理那一笔会把水位行整表改写、把
     // `room_update_record` 清空，之后再想枚举「哪些库有过房间 / 有过模型」就晚了。任何一路读不出来就此中止
-    // （D1）——少读一路，就会有库的边被整表清掉却不在重算清单里，永远补不回来（2026-11-17）。
     let reads = reinit::SourceReads {
         registered: aios_database::data_interface::dbnum_state::DbnumState::list_registered()
             .await
@@ -657,7 +612,6 @@ pub(crate) async fn run_rooms_rebuild(
     }
 
     // S3：库内清理，一笔事务——三张表、各库对齐代号、更新记录、`resident_reference`，连同回执标记
-    // 「进行中、清理已提交」。没提交 = 回滚 = 什么都没删，就此中止。
     let marker = receipt.clear_marker();
     let cleared = match clear_room_rebuild_edges_on(&aios_core::SUL_DB, &marker).await {
         Ok(counts) => counts,
@@ -672,16 +626,11 @@ pub(crate) async fn run_rooms_rebuild(
     receipt.note_cleared(cleared);
 
     // S4：库里的房间数据清掉了，进程里照着它们记的东西一并作废。
-    // 水位已整表改写：进程内镜像整表作废，免得 `DbnumState::read`
-    // 还拿旧代号冒充已对齐（整表清理正是 `invalidate_mirror` 的用途）。
     aios_database::data_interface::dbnum_state::DbnumState::invalidate_mirror();
     // 逐出候选看的另一层镜像也整表清：库上那一格现在是 `NONE`，留着旧代号就等于替库里说
-    // 「已经是那一代了」——那一代的 ACK 会被放行逐出，而它是「那几根的边是另一代算的」的
-    // 唯一凭据（ADR-073 F3，2026-10-15）。
     aios_database::fast_model::model_memory_store::ModelMemoryStore::global()
         .clear_stamped_room_generations();
     // 其余的收在一处（FR-003）：分组缓存、已装上的房间模型与面板网格、停放的反查链（旧代的段对不上新代
-    // 准入链）、面板锚点同步代号、上一笔更新记录的镜像。
     let invalidated = reinit::invalidate_in_process();
     println!(
         "[房间重建] 清理已提交，进程内作废：分组缓存 {} 代、房间模型 {} 代、面板网格 {} 块、换代段 {} 段、停放链 {} 条",
@@ -692,13 +641,11 @@ pub(crate) async fn run_rooms_rebuild(
         invalidated.parked_reverse
     );
     // 启动首建还没结算过（上次启动没建起来）时，这一趟顶替它：协调器回到「初始化中」。放在清理提交之后——
-    // 此前中止的那三种失败什么都没动，协调器也不该动。
     if initialization.startup_rooms_pending() {
         initialization.begin_startup_rooms();
     }
 
     // S5：全部重新生成——分组与面板几何的缓存一律不读，只认设计文件；生成之后照旧写回。
-    // 阶段从 `clear` 换成装载的第一段，后面几段由装载器自己推进。
     resident::mark_loading("source-snapshot");
     receipt.enter(ReinitStage::SourceSnapshot);
     let generate_started = std::time::Instant::now();
@@ -733,8 +680,6 @@ pub(crate) async fn run_rooms_rebuild(
 
     // S7：逐库清单 = 清理之前读齐的库内三路 + 新模型的两路（MDB 声明的设计库、常驻含房的库），五路并集。
     // 只拿 MDB 声明的 DESI 库号会漏掉「已经生成过模型、但不在声明里」的库——它们的边被整表清掉后永远补不回来
-    // （2026-11-17）。不看限定域：整库重建属房间侧，watch 只是增量监测的范围（房间是参照系，不是增量的
-    // 一部分，2026-10-15 口径）。
     let resident_room_dbnums = outcome.model.room_dbnums();
     let dbnums: Vec<u32> = aios_database::data_interface::room_recompute::room_rebuild_targets(
         &outcome.expected_dbnums(),
@@ -816,6 +761,5 @@ pub(crate) async fn run_rooms_rebuild(
     // S10：回执在「在飞」放下之前落定：下一趟过闸时，这一趟的结局已经在库里。
     receipt.finish().await;
     // 「在飞」不在这里手工放下：`_flight` 活到函数末尾，Drop 才是放开的那一刻——第五笔的
-    // 「收尾落定之后才放」与第三处未闭面的「panic 展开也要放下」由它同一条路保证。独占（`ticket`）跟在它后面放下。
 }
 

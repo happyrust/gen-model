@@ -244,7 +244,6 @@ pub(super) fn run(cli: &Cli, repo: &Path) -> Result<()> {
     });
     // SurrealDB's RocksDB backend rejects the Windows verbatim (`\\?\`) prefix
     // returned by `canonicalize`.  An absolute, non-verbatim path is sufficient
-    // for both the detached E3D session and the local datastore.
     let run_dir = absolutize(repo, &requested_run_dir);
     fs::create_dir_all(&run_dir)?;
 
@@ -399,7 +398,6 @@ fn preserve_readable_after_sesno(before_sesno: i32, after_sesno: &Result<i32>) -
 }
 
 /// Stateful macro runner: the file header, not the process exit text, decides whether retrying
-/// would duplicate a committed mutation. Only a known pre-command-loop startup crash gets one retry.
 pub(super) fn run_guarded_mutation(
     driver: &E3dDriver,
     repo: &Path,
@@ -447,7 +445,6 @@ pub(super) fn run_guarded_mutation(
             classify_mutation(&evidence, before_sesno, after_sesno)
         } else {
             // 宏已经进入之后，文件不可读或身份改变都没有足够事实支持重放。
-            // 可读取的会话号仍保留在报告里；只把最终裁决停在 Indeterminate。
             MutationOutcome::Indeterminate
         };
         attempts.push(evidence);
@@ -523,7 +520,6 @@ fn run_fixture_cases(
     // The baseline initializer leaves the model watermark behind the data
     // watermark (`gen_model = false` in the fixture config), so the service's
     // startup reconcile opens a model catch-up task for the whole window the
-    // moment it comes up. Let it settle before seeding: otherwise seeding races
     // it for the same roots and every `/model/ensure` answers `409 正在后台生成`.
     wait_fixture_pending(run_dir, namespace, project, target_dbnum, "startup")?;
     seed_fixture_models(manifest, &map, project, &driver.mdb, namespace, run_dir)?;
@@ -664,9 +660,6 @@ fn start_fixture_stack(
     )?;
     // A full baseline no longer leaves a model backlog behind: models are generated
     // inside the dbnum task (ADR-071 D1) and the queue table of the second async
-    // ledger is retired (ADR-072 D5), so there is nothing to discard here;
-    // seed_fixture_models below regenerates the fixture roots explicitly and
-    // verifies them.
     let (mirror_project_dir, mirror_target_db) = create_service_project_mirror(
         project_dir,
         target_db_file,
@@ -692,8 +685,6 @@ fn start_fixture_stack(
                 Command::new(service)
                     // Instance locks and other run-scoped artifacts belong to
                     // this isolated fixture, not to the source checkout. Using
-                    // the repo as CWD collides with any developer service that
-                    // is legitimately running from the same checkout.
                     .current_dir(run_dir)
                     .env("DB_OPTION_FILE", &config_no_ext)
                     // 套件自己在 18048 上起了一台 rocksdb surreal（上面那一段）：
@@ -703,15 +694,11 @@ fn start_fixture_stack(
                     // 运行期配置里写了 rocksdb，这一行是第二道。
                     .env("AIOS_STORE_MODE", "rocksdb")
                     // 同理，数据面必须是摄入形态：套件的断言建立在「基线真的跑了、pe
-                    // 真的进了」之上，而读透形态不做基线。数据面是从 `store_mode` 派生的，
-                    // 所以真正定它的是上面那一行；这一行只是把意图写出来，与介质给出的
-                    // 那一档不符时会被 `data_face_notice` 当场点名。
                     .env("AIOS_DATA_FACE", "ingest")
                     // Room membership runs on the code default (see `FIXTURE_DROPPED_KEYS`).
                     .env_remove(aios_database::options::ROOM_MEMBERSHIP_ENV)
                     .env("RUST_MIN_STACK", "67108864")
                     // 套件把启动自动执行显式钉为 true，避免外部配置把批次改成 held；
-                    // 整套断言都建立在「批次真的被执行」之上。
                     .env("AIOS_STARTUP_AUTORUN", "1"),
                 cli.debug_dbnum.as_deref(),
             ),
@@ -754,13 +741,9 @@ fn start_fixture_stack(
 }
 
 /// Copy the checkout's `resource/surreal/*.surql` into `<run_dir>/resource/surreal`.
-///
 /// The fixture service runs with `run_dir` as its CWD (own instance lock), but
 /// `aios_core` still loads the SurrealQL function scripts **relative to the CWD**
 /// while it connects and fails the whole connect when the directory is missing
-/// (`Failed to define common functions: … (os error 3)`) — the guard in
-/// `aios_database::run_app` comes later and never gets a say. Staging the scripts
-/// gives the isolated service the same function set a service started from the
 /// checkout would load; the files are a handful of small text scripts, so a copy
 /// (not a junction) keeps the run directory self-contained and safe to delete.
 fn resolve_surreal_scripts_dir(repo: &Path) -> PathBuf {
@@ -845,14 +828,12 @@ fn create_service_project_mirror(
 
 /// Copy the project's meta databases (`<code>sys` / `<code>com` / `<code>mis`)
 /// next to the mirrored target DB.
-///
 /// The service reads the MDB declaration from the **SYS file** of the project
 /// it is pointed at (`mdb_membership::read_unbound_declaration`, ADR-078 MDB
 /// closure); a mirror holding only the target DESI file makes it start with
 /// `在项目 … 的 SYS 库里找不到名为 /ALL 的 MDB … 已尝试 SYS 库：（没有找到任何
 /// SYS 库文件）`, every `/model/ensure` then fails and the room resident model
 /// never builds. The meta files are snapshots taken once at stack start — the
-/// declaration does not change while the fixture runs — and stay copies for the
 /// same reason the target does (E3D rewrites them in place at SAVEWORK).
 fn mirror_project_meta_dbs(
     source_db_dir: &Path,
@@ -914,14 +895,10 @@ fn copy_fixture_db_snapshot(source: &Path, target: &Path) -> Result<()> {
 
 /// Keys removed from the base config instead of being overridden, so the isolated
 /// stack runs on the **code default** for them.
-///
 /// `room_membership`: the `room-member` / `room-structure` scenarios assert on
 /// `room_relate` edges, which only exist when room membership is on. Since
 /// 2026-10-23 it is no longer a switch at all (`options::room_membership` is on for
 /// every room-capable process; the key and `AIOS_ROOM_MEMBERSHIP` are retired and only
-/// get named in the startup banner), so the fixture drops the line from whatever base
-/// config it renders and starts every fixture process without the env var, keeping
-/// the banner quiet — a build that regresses to off fails those two scenarios loudly.
 const FIXTURE_DROPPED_KEYS: [&str; 1] = ["room_membership"];
 
 fn write_runtime_config(
@@ -1045,7 +1022,6 @@ pub(super) fn run_fixture_bin(
 }
 
 /// `(dbnum, db_type, world refno as "dbno/id")` of a target database, read through e3d-io.
-///
 /// Header words come from the page-0 descriptor; the WORL refno from one Header-tier
 /// walk of the latest session's live index (the legacy `parse_file_db_basic_data` walked
 /// every page of the file for the same answer). A database without a WORL (CATA and
@@ -1529,9 +1505,6 @@ fn fixture_restorable_payload(value: &Value) -> Value {
     }
     // A deleted fixture PE remains as an intentional tombstone. The snapshot
     // queries every selected id across every relation table, so Surreal returns
-    // one empty `{id,incoming:[],outgoing:[]}` shell even though no relation or
-    // model survives. Treat only those empty shells as baseline-equivalent; a
-    // non-empty edge or extra model field remains visible and still fails the
     // restore assertion.
     for key in ["owner", "inst", "geo", "room", "room_panel"] {
         if let Some(rows) = payload.get_mut(key).and_then(Value::as_array_mut) {
@@ -1560,7 +1533,6 @@ fn is_empty_fixture_relation_shell(row: &Value) -> bool {
 
 /// One plane of a snapshot, with the empty relation shells and the volatile
 /// stamps taken out — so "did this plane change" answers about content, not
-/// about which session last touched or regenerated a row.
 fn fixture_plane(snapshot: &Value, path: &str) -> Value {
     let mut value = snapshot.pointer(path).cloned().unwrap_or(Value::Null);
     if path != "/payload/pe"
@@ -1581,8 +1553,6 @@ fn strip_fixture_volatile(value: &mut Value) {
             // The model rows (`inst_relate` / `inst_info`) carry the source session they
             // were generated at. A root whose subtree only saw a metadata change is still
             // regenerated (its candidate seeds the affected closure, e3d-model
-            // `affected_closure`), so the stamp moves while the geometry does not — it is a
-            // watermark, not model content.
             object.remove("model_sesno");
             for child in object.values_mut() {
                 strip_fixture_volatile(child);
@@ -1801,12 +1771,9 @@ fn seed_fixture_datacenter_versions(
 const SEED_CONFLICT_BUDGET: Duration = Duration::from_secs(300);
 
 /// `POST /model/ensure` for one root, retrying while the service answers `409`.
-///
 /// `409` is the service's "retry is the answer" code (`ModelGenerationInProgress` /
 /// `ModelStaleAfterGeneration`, ADR-0009): the startup catch-up task, or the
 /// neighbouring root's generation, may still hold this root's lock when seeding
-/// starts, and the fixture must not turn that into a failed run — it only needs
-/// the model to be there before the scenarios begin. Every other failure is
 /// returned as-is.
 fn ensure_root_model(body: Value, deadline: Instant) -> Result<Value> {
     loop {
@@ -1856,8 +1823,6 @@ fn prime_room_structure_baselines(
         fs::create_dir_all(&dir)?;
         // Setup creates the room-shaped PANEs but an untouched baseline has no
         // room graph yet. Exercise invalid→valid once before taking scenario
-        // snapshots so the baseline represents the real valid room state. The
-        // scenario then verifies the same transition and its rollback again.
         for (phase, template) in [
             ("invalidate", &scenario.apply_macro),
             ("restore", restore_template),
@@ -1929,9 +1894,6 @@ fn scenario_symbols(
     symbols.extend(scenario.roots.iter().cloned());
     // A change to one member can legitimately regenerate another member under
     // the same fixture SITE (the boolean case is the canonical example: the
-    // negative primitive changes the positive primitive's resulting model).
-    // Treat the complete, name-isolated SITE as the affected scope instead of
-    // misclassifying its siblings as unrelated fixtures.
     if let Some(site_name) = map.get(&scenario.site).map(|fixture| fixture.name.as_str()) {
         symbols.extend(
             map.iter()
@@ -1973,10 +1935,6 @@ fn fixture_snapshot(
     // plain table (`INSERT IGNORE`, no `RELATION` — the baked-solid row has no `out`), so
     // `pe->inst_relate` is empty by construction, and `geo_relate` hangs off `inst_info`,
     // not `pe` (`model_db_adapter::RowBatch::render`). The rows carry the source element
-    // in `in` / `geom_refno` and, since ADR-056, the world placement (`world_trans_d` /
-    // `aabb_d`) and the mesh ids (`insts_flat`) inline — exactly what the model plane
-    // has to compare. Reading them through `->` made every fixture's model plane an
-    // empty list on both sides, so "model changed" could never come out true.
     let sql = format!(
         "LET $ids = array::union([{records}], (SELECT VALUE id FROM pe WHERE name IN [{names}])); \
          LET $unrelated = [{unrelated}]; \
@@ -2024,7 +1982,6 @@ fn assert_case(
         "one or more data/model tasks failed"
     );
     // Model debt is answered by the watermark pair since the queue table retired
-    // (ADR-072 D5): the task tail stamps `model_sesno` only when every root of
     // this dbnum settled, so a lagging model watermark is the remaining debt.
     let watermark = |key: &str| {
         after
@@ -2191,8 +2148,6 @@ fn assert_case(
 /// row keeps the session of the change itself, not the window end), a `sesno_time`
 /// equal to that same session's page in the E3D file, is published (the fixture
 /// explicitly seeds `datacenter_version` so the production existence gate is
-/// exercised), and comes back from a one-second `from` / `to` window around its
-/// `sesno_time`.
 #[allow(clippy::too_many_arguments)]
 fn assert_datacenter_deletes(
     phase: &str,
@@ -2356,10 +2311,7 @@ fn assert_datacenter_deletes(
 }
 
 /// The generation roots a window's tasks regenerated (or removed).
-///
 /// Since ADR-071 D1 the model is generated **inside** the dbnum task: the roots are the
-/// `data_batch` result's `units[].root_refno` (`kind` regen / remove …). The older
-/// `model_drain` task with `detail.roots` is still honoured for services that emit it.
 fn regenerated_roots(tasks: &[Value]) -> BTreeSet<String> {
     tasks
         .iter()
@@ -2411,20 +2363,11 @@ fn room_numbers(snapshot: &Value, target_refno: Option<&str>) -> BTreeSet<String
 }
 
 /// Execute the pending window and wait for the receipt's tasks to settle.
-///
 /// The readiness gate reads the **mirror file header locally** instead of polling
-/// `POST /update/preview`. Preview's one write (`record_observation`) moves the
 /// `merged_sesnos` baseline to whatever it just saw — polling it between SAVEWORK
-/// and execute pushes the baseline to the very session this call is about to
-/// apply, so the receipt's merged list comes out empty by construction and the
-/// apply assertion goes red on every case (2026-08-17 nine-scenario all-red,
 /// trace evidence in runs/fixture7999-20260817-145932-trace/). The engine is
-/// correct there; the fixture must not consult a baseline-moving endpoint here.
-///
-/// No retry loop: the caller copied the snapshot synchronously
 /// (`copy_fixture_db_snapshot`) after the TTY process returned, so the mirror
 /// content is final. A stale header means the copy did not deliver — fail loud
-/// and immediately.
 #[allow(clippy::too_many_arguments)]
 fn execute_fixture_and_wait(
     dir: &Path,
@@ -2492,11 +2435,6 @@ fn fixture_identity(project: &str, mdb: &str, ns: &str) -> Value {
 /// Wait until the dbnum task of `phase` has finished writing: the write marker
 /// (`dbnum_write_state`, ADR-072 D1) is no longer `writing` and the model
 /// watermark caught up with the data watermark. The queue table this used to
-/// poll (`model_update_pending`) retired with the second async ledger
-/// (ADR-072 D5); model work now runs inside the task and the task tail stamps the
-/// watermarks in one transaction, so the watermark row is the truth. Room edges
-/// are written with each root's model rows (ADR-073 D1), so there is no room
-/// watermark to record or gate on.
 fn wait_fixture_pending(
     dir: &Path,
     ns: &str,
@@ -2537,8 +2475,6 @@ fn wait_fixture_pending(
             settled_observations = 0;
         }
         // Require a short quiet window: two consecutive settled reads, so a
-        // marker row observed between two back-to-back tasks cannot become the
-        // case baseline.
         if settled_observations >= 2 {
             fs::write(
                 dir.join(format!("{phase}-settlement.json")),
@@ -2787,10 +2723,7 @@ mod tests {
                 ui_target_before: None,
                 ui_target_after: None,
                 destructive_last: false,
-                expected: ExpectedChanges {
-                    attributes: true,
-                    ..Default::default()
-                },
+                expected: ExpectedChanges { attributes: true,..Default::default() },
             }],
         }
     }
@@ -2806,7 +2739,6 @@ mod tests {
                 .to_string()
                 .contains("unknown owner")
         );
-        // Destructive cases form the tail: a non-destructive case after one is rejected.
         let mut m = manifest();
         m.scenarios[0].destructive_last = true;
         let mut after = m.scenarios[0].clone();
@@ -2819,9 +2751,6 @@ mod tests {
                 .to_string()
                 .contains("appears after")
         );
-        // Since 2026-09-24 the tail may hold several destructive cases — the real
-        // manifest runs `delete` then `unitdel`. (This test used to clone the
-        // destructive case unchanged and so kept expecting the pre-09-24 rule.)
         m.scenarios[1].destructive_last = true;
         validate_manifest(&m, repo).unwrap();
     }
@@ -2835,9 +2764,6 @@ mod tests {
         assert_ne!(restorable_payload(&a), restorable_payload(&c));
     }
 
-    /// The model plane is compared by content: a regenerated row with the same
-    /// geometry and placement only moves `model_sesno`, and that must read as
-    /// "unchanged"; a moved placement (`world_trans_d`) or a new row must not.
     #[test]
     fn model_plane_comparison_ignores_the_generation_stamp_but_not_the_content() {
         let row = |stamp: i64, east: f64| {
@@ -2864,10 +2790,7 @@ mod tests {
             fixture_plane(&before, "/payload/inst"),
             fixture_plane(&added, "/payload/inst")
         );
-        assert_eq!(
-            fixture_restorable_payload(&before),
-            fixture_restorable_payload(&regenerated)
-        );
+        assert_eq!(fixture_restorable_payload(&before), fixture_restorable_payload(&regenerated));
     }
 
     #[test]
@@ -2924,11 +2847,9 @@ mod tests {
         );
     }
 
-    /// The fixture pins the spatial tree on and never writes the retired
     /// `room_incremental` key (ADR-073 D7): room membership has no stage switch
     /// of its own in the fixture config any more — only the lane switch
     /// `room_membership`, which the fixture leaves on the code default (no config
-    /// line, no environment override for the service).
     #[test]
     fn fixture_service_uses_the_run_directory_for_its_instance_lock() {
         let source = include_str!("fixture.rs");
@@ -2937,15 +2858,13 @@ mod tests {
             .expect("fixture stack")
             .1
             .split_once("fn create_service_project_mirror(")
-            .expect("stack boundary")
-            .0;
+            .expect("stack boundary").0;
         let service = stack
             .split_once("Command::new(service)")
             .expect("service command")
             .1
             .split_once("&run_dir.join(\"stack-service.log\")")
-            .expect("service command boundary")
-            .0;
+            .expect("service command boundary").0;
         assert!(service.contains(".current_dir(run_dir)"));
         assert!(
             !service
@@ -2959,11 +2878,7 @@ mod tests {
         );
     }
 
-    /// The service starts from `run_dir`, where `aios_core` looks for
     /// `resource/surreal` while connecting; the stack must stage the checkout's
-    /// scripts there **before** spawning the service, or the connect fails with
-    /// `Failed to define common functions … (os error 3)` and the suite never
-    /// reaches a scenario.
     #[test]
     fn fixture_stack_stages_surreal_scripts_before_spawning_the_service() {
         let source = include_str!("fixture.rs");
@@ -2972,18 +2887,14 @@ mod tests {
             .expect("fixture stack")
             .1
             .split_once("fn stage_surreal_scripts(")
-            .expect("stack boundary")
-            .0;
+            .expect("stack boundary").0;
         let staged = stack
             .find("stage_surreal_scripts(repo, run_dir)?;")
             .expect("stack stages the scripts");
         let spawned = stack
             .find("Command::new(service)")
             .expect("stack spawns the service");
-        assert!(
-            staged < spawned,
-            "scripts must be staged before the service is spawned"
-        );
+        assert!(staged < spawned, "scripts must be staged before the service is spawned");
 
         let dir = std::env::temp_dir().join(format!("e3d-fixture-surql-{}", std::process::id()));
         let repo = dir.join("repo");
@@ -3015,8 +2926,6 @@ mod tests {
     }
 
     /// The fixture owns its ports (18048 / 18028 by default). Nothing on its
-    /// production path may reach for the golden suite's `API` / `SURREAL_SQL`
-    /// constants — the drain helpers did until 2026-09-20 and every scenario
     /// died on `Could not connect to 127.0.0.1:8028`.
     #[test]
     fn fixture_never_talks_to_the_golden_suite_ports() {
@@ -3035,14 +2944,11 @@ mod tests {
                 index + 1
             );
         }
-        // Both drain helpers are called with the fixture's own API prefix.
         assert!(production.contains("model_drain_task_ids(&api)"));
         assert!(production.contains("wait_model_drain_settlement(&api, &model_before)"));
     }
 
-    /// Every endpoint the fixture talks to is formatted from the port it binds.
     /// A literal URL is how the Surreal SQL endpoint stayed on 18048 after
-    /// `L3_FIXTURE_SURREAL_PORT` moved the stack, and how `--fixture-ui` kept
     /// pointing plant-ui at the golden suite's 8028 / 8048.
     #[test]
     fn fixture_endpoints_follow_the_ports_the_fixture_binds() {
@@ -3073,7 +2979,6 @@ mod tests {
         }
     }
 
-    /// Seeding waits out `409` only; anything else is the run's verdict.
     #[test]
     fn seeding_retries_only_the_conflict_status() {
         let conflict = anyhow!(
@@ -3088,15 +2993,13 @@ mod tests {
             "decode HTTP response: not json"
         )));
 
-        // The settle-before-seed order is what keeps seeding off the startup task.
         let source = include_str!("fixture.rs");
         let cases = source
             .split_once("fn run_fixture_cases(")
             .expect("run_fixture_cases exists")
             .1
             .split_once("fn start_fixture_stack(")
-            .expect("run_fixture_cases end exists")
-            .0;
+            .expect("run_fixture_cases end exists").0;
         let startup = cases.find("\"startup\")?;").expect("startup settlement");
         let seed = cases
             .find("seed_fixture_models(manifest")
@@ -3140,8 +3043,7 @@ mod tests {
         // A project directory without a SYS file cannot feed the service its MDB.
         fs::remove_file(db_dir.join("amssys")).unwrap();
         let error = create_service_project_mirror(&project, &target, &dir.join("project-mirror-2"))
-            .err()
-            .expect("missing SYS is an error");
+            .err().expect("missing SYS is an error");
         assert!(
             format!("{error:#}").contains("no SYS database"),
             "{error:#}"
@@ -3164,7 +3066,6 @@ mod tests {
         )
         .unwrap();
         fs::write(&target, []).unwrap();
-
         write_runtime_config(
             &base,
             &output,
@@ -3176,7 +3077,6 @@ mod tests {
             "/ALL",
         )
         .unwrap();
-
         let rendered = fs::read_to_string(output).unwrap();
         assert!(
             !rendered.contains(concat!("room_", "incremental")),
@@ -3372,10 +3272,7 @@ mod tests {
         assert_eq!(preserve_readable_after_sesno(10, &unreadable), 10);
     }
 
-    /// 执行前的就绪门不得咨询 preview：预览唯一的写操作（`record_observation`）
     /// 会把 `merged_sesnos` 基线推到它刚看到的会话号。在 SAVEWORK 与 execute
-    /// 之间轮询它，基线就被推到本次要应用的窗口右端，回执的并入名单恒空，
-    /// apply 断言逢案必红（2026-08-17 九场景全红，trace 证据见
     /// runs/fixture7999-20260817-145932-trace/）。门只许读镜像文件头。
     #[test]
     fn the_execute_gate_reads_the_file_header_not_preview() {
@@ -3385,8 +3282,7 @@ mod tests {
             .expect("execute_fixture_and_wait 必须存在")
             .1
             .split_once("\nfn ")
-            .expect("函数之后应有下一个条目")
-            .0;
+            .expect("函数之后应有下一个条目").0;
         assert!(
             !body.contains(concat!("update/", "preview")),
             "就绪门不得在 SAVEWORK 与 execute 之间调用 preview: {body}"
