@@ -469,10 +469,53 @@ pub(crate) async fn execute_frozen_batch(
         println!("{line}");
     }
     drop(_task_in_flight);
+    if let Some(consumed_generation) = result.consumed_handoff_generation
+        && write_marker_closed
+        && !marker_left_writing
+        && flush.as_ref().is_none_or(|f| f.all_acked())
+        && handoff_units_settled_for_clear(
+            result.status,
+            result.batch.as_ref(),
+            &result.units,
+        )
+        && let Err(error) = crate::data_interface::cross_db_handoff::clear_pending_up_to_on(
+            env.db,
+            job.dbnum,
+            consumed_generation,
+        )
+        .await
+    {
+        result.warnings.push(format!(
+            "清理已完成的跨库交接记录失败 dbnum={} gen={consumed_generation}（下次对账幂等重试）: {error:#}",
+            job.dbnum
+        ));
+    }
     if job.db_type.eq_ignore_ascii_case("DESI") {
         crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
     }
     result
+}
+
+/// 消费了 `cross_db_handoff` 的任务是否已把可重算的根全部结清：
+/// 全成功直接放行；若唯一未成功的是已判死的 `Refused` 根（旧模型已在收尾撤掉）且数据批未失败，
+/// 也放行清理，避免 `catch_up` 围绕同一批 `Generated + Refused` 根无限重入队。
+fn handoff_units_settled_for_clear(
+    status: ManualUpdateStatus,
+    batch: Option<&DataBatchResult>,
+    units: &[ModelUnitResult],
+) -> bool {
+    if status == ManualUpdateStatus::Success {
+        return true;
+    }
+    status == ManualUpdateStatus::Partial
+        && batch.is_none_or(|b| b.status == BatchStatus::Applied)
+        && !units.is_empty()
+        && units.iter().all(|unit| {
+            unit.status == UnitGenStatus::Generated
+                || crate::data_interface::model_root_ledger::parse_root(&unit.root_refno)
+                    .and_then(|root| crate::data_interface::model_root_ledger::entry(unit.dbnum, root))
+                    .is_some_and(|entry| entry.is_refused())
+        })
 }
 
 /// 一个批次跟在汇总行后面上运行日志的告警原文条数上限；多的只报个数，全文在任务回执里。
@@ -1396,9 +1439,19 @@ pub(crate) async fn execute_model_only_body(
                 room_recompute: None,
                 room_generation_at_start: None,
                 room_calculator: None,
+                consumed_handoff_generation: None,
             };
         }
     };
+    if !planned.cross_db_elements.is_empty() {
+        warnings.extend(
+            crate::data_interface::cross_db_handoff::hand_off(
+                job.dbnum,
+                &planned.cross_db_elements,
+            )
+            .await,
+        );
+    }
 
     // 模型半边开工前把常驻房间模型对齐到此刻的文件版本（ADR-073 D12）——ModelOnly 也是 dbnum 任务的
     // 模型半边：启动追平（`model_sesno → 文件最新`）与 `model/rebuild` 都走这里，停机期间新增 / 搬走的
@@ -1444,26 +1497,75 @@ pub(crate) async fn execute_model_only_body(
     }
 
     registry.set_stage(&job.task_id, "generation");
+    let mut consumed_handoff_generation = None;
     let (units, settlement_failed) = if failed {
         registry.set_unit_totals(&job.task_id, 0);
         (Vec::new(), true)
     } else {
-        // 明确要重算的根（目录级联反查命中的名单，ADR-071 S4）随任务本身进来，与规划器
-        let mut worklist = explicit_regen_units(job, target.sesno as i32);
-        worklist.extend(regen_items.iter().map(unit_task_from_regen_item));
-        worklist.extend(derived_units);
-        let worklist = merge_unit_worklist(worklist);
-        run_unit_worklist(
-            env,
-            mgr,
-            registry,
-            &job.task_id,
-            worklist,
-            progress,
-            warnings,
-            &rooms,
-        )
-        .await
+        let pending_handoff = if job.db_type.eq_ignore_ascii_case("DESI") {
+            match crate::data_interface::cross_db_handoff::load_and_fold_pending_on(
+                env.db,
+                job.dbnum,
+                target.sesno,
+            )
+            .await
+            {
+                Ok(pending) => Ok(pending),
+                Err(error) => {
+                    warnings.push(format!("读取/折叠持久化跨库交接失败: {error:#}"));
+                    Err(())
+                }
+            }
+        } else {
+            Ok(None)
+        };
+        match pending_handoff {
+            Err(()) => {
+                registry.set_unit_totals(&job.task_id, 0);
+                (Vec::new(), true)
+            }
+            Ok(pending) => {
+                // 明确要重算的根（目录级联反查命中的名单，ADR-071 S4）随任务本身进来，与规划器
+                // 排出来的根、级联展开出来的根、持久化跨库交接折出的根并成一张工作单。
+                let mut worklist = explicit_regen_units(job, target.sesno as i32);
+                worklist.extend(regen_items.iter().map(unit_task_from_regen_item));
+                worklist.extend(derived_units);
+                if let Some((generation, folded, _)) = pending {
+                    consumed_handoff_generation = Some(generation);
+                    if !folded.unresolved.is_empty() {
+                        warnings.push(format!(
+                            "持久化跨库交接有 {} 个元素在会话 {} 下找不到生成根: {:?}",
+                            folded.unresolved.len(),
+                            target.sesno,
+                            folded.unresolved
+                        ));
+                    }
+                    worklist.extend(folded.roots.into_iter().map(|root| UnitTask {
+                        dbnum: job.dbnum,
+                        root_refno: root.refno,
+                        noun: root.noun,
+                        source_end_sesno: target.sesno as i32,
+                        attempts: 0,
+                        old_owner: None,
+                        new_owner: None,
+                        transform: None,
+                        unit_publish: None,
+                    }));
+                }
+                let worklist = merge_unit_worklist(worklist);
+                run_unit_worklist(
+                    env,
+                    mgr,
+                    registry,
+                    &job.task_id,
+                    worklist,
+                    progress,
+                    warnings,
+                    &rooms,
+                )
+                .await
+            }
+        }
     };
     failed |= settlement_failed
         || units
@@ -1511,6 +1613,7 @@ pub(crate) async fn execute_model_only_body(
         room_generation_at_start,
         // 收尾的定向房间重算复用这一台（H1）。
         room_calculator: rooms.frozen().cloned(),
+        consumed_handoff_generation,
     }
 }
 
@@ -1885,6 +1988,7 @@ pub(crate) fn failed_window_result(
         room_recompute: None,
         room_generation_at_start: None,
         room_calculator: None,
+        consumed_handoff_generation: None,
     }
 }
 
@@ -2054,6 +2158,7 @@ pub(crate) async fn execute_frozen_batch_body(
 
     // 本批新单元 + 明确要重算的根 + 级联展开出来的根并成一张工作单（同根只留最新一条）。
     registry.set_stage(&job.task_id, "units");
+    let mut consumed_handoff_generation = None;
     let (mut units, mut settlement_failed) = if defer_model_phase {
         registry.set_unit_totals(&job.task_id, 0);
         // 这句过去无条件打，失败批次照样宣告「已收口」——2026-08-18 现场
@@ -2071,27 +2176,74 @@ pub(crate) async fn execute_frozen_batch_body(
         }
         (Vec::new(), false)
     } else if batch_regen_is_allowed(non_regen_failed) {
-        // 明确要重算的根（目录级联并进这条 ApplyWindow 时带来的名单）也进本任务的工作单。
-        new_units.extend(explicit_regen_units(
-            job,
-            batch
-                .as_ref()
-                .map(|batch| batch.end_sesno)
-                .unwrap_or(job.end_sesno),
-        ));
-        new_units.extend(derived_units);
-        let worklist = merge_unit_worklist(new_units);
-        run_unit_worklist(
-            env,
-            mgr,
-            registry,
-            &job.task_id,
-            worklist,
-            progress,
-            warnings,
-            &rooms,
-        )
-        .await
+        let handoff_sesno = batch
+            .as_ref()
+            .map(|batch| batch.end_sesno)
+            .unwrap_or(job.end_sesno);
+        let pending_handoff = if initialization.is_none() && job.db_type.eq_ignore_ascii_case("DESI")
+        {
+            match crate::data_interface::cross_db_handoff::load_and_fold_pending_on(
+                env.db,
+                job.dbnum,
+                handoff_sesno.max(0) as u32,
+            )
+            .await
+            {
+                Ok(pending) => Ok(pending),
+                Err(error) => {
+                    warnings.push(format!("读取/折叠持久化跨库交接失败: {error:#}"));
+                    Err(())
+                }
+            }
+        } else {
+            Ok(None)
+        };
+        match pending_handoff {
+            Err(()) => {
+                side_effect_failed = true;
+                registry.set_unit_totals(&job.task_id, 0);
+                (Vec::new(), true)
+            }
+            Ok(pending) => {
+                // 明确要重算的根（目录级联并进这条 ApplyWindow 时带来的名单）也进本任务的工作单。
+                new_units.extend(explicit_regen_units(job, handoff_sesno));
+                new_units.extend(derived_units);
+                if let Some((generation, folded, _)) = pending {
+                    consumed_handoff_generation = Some(generation);
+                    if !folded.unresolved.is_empty() {
+                        warnings.push(format!(
+                            "持久化跨库交接有 {} 个元素在会话 {} 下找不到生成根: {:?}",
+                            folded.unresolved.len(),
+                            handoff_sesno,
+                            folded.unresolved
+                        ));
+                    }
+                    new_units.extend(folded.roots.into_iter().map(|root| UnitTask {
+                        dbnum: job.dbnum,
+                        root_refno: root.refno,
+                        noun: root.noun,
+                        source_end_sesno: handoff_sesno,
+                        attempts: 0,
+                        old_owner: None,
+                        new_owner: None,
+                        transform: None,
+                        unit_publish: None,
+                    }));
+                }
+                let worklist = merge_unit_worklist(new_units);
+                run_unit_worklist(
+                    env,
+                    mgr,
+                    registry,
+                    &job.task_id,
+                    worklist,
+                    progress,
+                    warnings,
+                    &rooms,
+                )
+                .await
+            }
+        }
     } else {
         registry.set_unit_totals(&job.task_id, 0);
         (Vec::new(), true)
@@ -2154,6 +2306,7 @@ pub(crate) async fn execute_frozen_batch_body(
         room_generation_at_start: None,
         // 收尾的定向房间重算复用这一台（H1）。
         room_calculator: rooms.frozen().cloned(),
+        consumed_handoff_generation,
     }
 }
 

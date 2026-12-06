@@ -132,7 +132,7 @@ fn log_and_record_parked(
         )
     };
     log::error!("{msg}");
-    eprintln!("{msg}");
+    println!("{msg}");
     if parked.first_notice {
         crate::data_interface::batch_failure_log::record_park(
             &crate::data_interface::batch_failure_log::BatchPark {
@@ -171,7 +171,7 @@ fn park_blocker_before_enqueue(
         )
     };
     log::error!("{msg}");
-    eprintln!("{msg}");
+    println!("{msg}");
     if parked.first_notice {
         crate::data_interface::batch_failure_log::record_park(
             &crate::data_interface::batch_failure_log::BatchPark {
@@ -2934,7 +2934,7 @@ impl AiosDBManager {
                 params.len()
             );
             let mut adopted = Vec::new();
-            let mut retried = Vec::new();
+            let mut retried: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
             let mut startup_marked = false;
             for (_path, mut found) in params.drain(..) {
                 found.epoch_id = active_epoch;
@@ -2948,12 +2948,16 @@ impl AiosDBManager {
                     Enqueued::AlreadyCovered => "已覆盖",
                     Enqueued::BehindRunning => "接在运行批次之后",
                 };
-                // 只有真的多出一行（New / BehindRunning）才记账；Merged / AlreadyCovered 的行早已在账上。
-                if matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning) {
+                // 首次进入活动 epoch 的排队行（含从 epoch 0/旧 epoch 迁入的 Merged/AlreadyCovered）都要记账；已在当前 epoch 内的不重复加。
+                if outcome.entered_epoch {
                     adopted.push((found.phase, hold && !(must || room_must)));
-                    if found.phase == crate::data_interface::initialization_phase::DataPhase::Meta {
-                        retried.push(found.dbnum);
-                    }
+                }
+                // 仅当 Queue 中确实存在该库的 Queued 行（position > 0）时才纳入摘阻断候选，避免 Running 覆盖无队列行时误摘。
+                if outcome.info.position > 0 {
+                    retried
+                        .entry(found.dbnum)
+                        .and_modify(|end| *end = (*end).max(found.file_latest_sesno))
+                        .or_insert(found.file_latest_sesno);
                 }
                 let posture = if must {
                     "，启动必做"
@@ -2978,8 +2982,14 @@ impl AiosDBManager {
                     running.task_id
                 ));
             }
-            // 必备数据库的行重新排上了（失败之后的自动重试，ADR-110）：这条路不换清单，它上一次失败挂在活动清单里、
-            for dbnum in retried {
+            // 已通过 park/backoff 闸并确有 Queued 行撑着屏障的库：记账在前、并发双检未停跑/退避后摘除该库此前失败留在活动 epoch 里的
+            // scoped 阻断，否则同相重试会被旧阻断按在队列里直至下一次整面重扫。
+            for (dbnum, end_sesno) in retried {
+                if crate::data_interface::batch_worker::is_batch_failure_blocked_for_end(
+                    dbnum, end_sesno,
+                ) {
+                    continue;
+                }
                 let lifted = coordinator.lift_scoped_blockers(active_epoch, dbnum);
                 if lifted > 0 {
                     sweep_log::note(format!(
@@ -3037,6 +3047,7 @@ impl AiosDBManager {
         };
         // 并入路的阶段计数只能由 `adopt_rows` 记：`install_manifest` 那一套是整份替换，
         let mut adopted = Vec::new();
+        let mut retried: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
         let mut startup_marked = false;
         for (_path, mut found) in params.drain(..) {
             found.epoch_id = epoch_id;
@@ -3050,11 +3061,16 @@ impl AiosDBManager {
                 Enqueued::AlreadyCovered => "已覆盖",
                 Enqueued::BehindRunning => "接在运行批次之后",
             };
-            // 只有真的多出一行才记账：Merged / AlreadyCovered 的行早已在账上。
-            if merge_into_active
-                && matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning)
-            {
+            // 首次进入活动 epoch 的排队行（含从 epoch 0/旧 epoch 迁入的 Merged/AlreadyCovered）都要记账；已在当前 epoch 内的不重复加。
+            if merge_into_active && outcome.entered_epoch {
                 adopted.push((found.phase, hold && !(must || room_must)));
+            }
+            // 仅当 Queue 中确实存在该库的 Queued 行（position > 0）时才纳入摘阻断候选。
+            if merge_into_active && outcome.info.position > 0 {
+                retried
+                    .entry(found.dbnum)
+                    .and_modify(|end| *end = (*end).max(found.file_latest_sesno))
+                    .or_insert(found.file_latest_sesno);
             }
             let posture = if must {
                 "，启动必做"
@@ -3078,6 +3094,19 @@ impl AiosDBManager {
                 sweep_log::note(format!(
                     "[{origin}] 快道并入活动 epoch={epoch_id} 新记账 {counted} 条本轮发现的行"
                 ));
+            }
+            for (dbnum, end_sesno) in retried {
+                if crate::data_interface::batch_worker::is_batch_failure_blocked_for_end(
+                    dbnum, end_sesno,
+                ) {
+                    continue;
+                }
+                let lifted = coordinator.lift_scoped_blockers(epoch_id, dbnum);
+                if lifted > 0 {
+                    sweep_log::note(format!(
+                        "[{origin}] dbnum={dbnum} 重新排上了，摘掉它上一次失败留在活动 epoch={epoch_id} 里的 {lifted} 条阻断"
+                    ));
+                }
             }
         }
         // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。

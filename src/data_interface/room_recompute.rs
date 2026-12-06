@@ -35,6 +35,17 @@ pub(crate) const ROOM_DEFINITION_NOUNS: [&str; 5] = ["PANE", "FRMW", "SBFR", "CW
 /// 变更集里碰到房间定义族的元素了没有。`Some(原因)` 点名前几个 `noun refno（改动种类）`；
 /// `None` = 这一窗一个都没碰。`Unresolved`（连是什么都读不出）的条目不算——它的 noun 是 `"?"`。
 pub(crate) fn room_definition_change(entries: &[e3d_model::ledger::LedgerEntry]) -> Option<String> {
+    room_definition_change_excluding_cache_stamps(entries, &BTreeSet::new())
+}
+
+/// [`room_definition_change`] 的去戳变体：同一元素的改动若已由元数据门全集判为纯缓存戳
+/// (`NoModelTier::CacheStamp`：`CACHID` / `SPAMAP`) 且条目类型为 `AttributesModified`，
+/// 则不触发 `RoomOnly` 整库重算；`MetadataOnly`（如房间 `NAME` 改名）、`UnreadAttribute`
+/// 以及所有结构性变更均照常触发。
+pub(crate) fn room_definition_change_excluding_cache_stamps(
+    entries: &[e3d_model::ledger::LedgerEntry],
+    cache_stamp_refnos: &BTreeSet<(u32, u32)>,
+) -> Option<String> {
     let hits: Vec<&e3d_model::ledger::LedgerEntry> = entries
         .iter()
         .filter(|entry| entry.kind != e3d_model::ledger::ChangeKind::Unresolved)
@@ -42,6 +53,10 @@ pub(crate) fn room_definition_change(entries: &[e3d_model::ledger::LedgerEntry])
             ROOM_DEFINITION_NOUNS
                 .iter()
                 .any(|noun| noun.eq_ignore_ascii_case(&entry.noun))
+        })
+        .filter(|entry| {
+            !(entry.kind == e3d_model::ledger::ChangeKind::AttributesModified
+                && cache_stamp_refnos.contains(&(entry.refno.word0, entry.refno.word1)))
         })
         .collect();
     if hits.is_empty() {
@@ -1328,6 +1343,19 @@ where
     local_update().await
 }
 
+/// 启动针对性增量写库前核对库上对齐凭据：只有库上 `model_room_generation` 与常驻代号一致、
+/// 且没有 `model_room_stray_generations` 杂记时，局部面板增量才足以保持整库边与当前代对齐；
+/// 否则必须回退单库整库重算以补齐并盖章。
+pub(crate) fn startup_targeted_dbnum_is_aligned(
+    state: Option<&crate::data_interface::dbnum_state::DbnumState>,
+    resident_generation: &str,
+) -> bool {
+    state.is_some_and(|s| {
+        s.model_room_generation.as_deref() == Some(resident_generation)
+            && s.model_room_stray_generations.is_empty()
+    })
+}
+
 /// 对检测到房间数据变更的 `dbnum` 执行针对性房间增量更新：
 /// - 若存在 `PanelDelta`（常驻模型换代差分或窗口命中构造的面板增量），优先通过 `room_reverse::affected_roots`
 ///   做面板包围盒 + 存量成员反向定位，仅对受影响根执行 `RootScope::Targeted` 边更新；
@@ -1392,7 +1420,18 @@ async fn apply_targeted_room_update_for_dbnum(
                         || async {
                             let _task =
                                 crate::data_interface::batch_worker::lock_dbnum_task(dbnum).await;
-                            if unresolved_elements_are_ignorable(
+                            let current_state = crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+                                .await
+                                .ok()
+                                .flatten();
+                            if !startup_targeted_dbnum_is_aligned(
+                                current_state.as_ref(),
+                                rooms.resident_generation(),
+                            ) {
+                                eprintln!(
+                                    "[房间启动检查] dbnum={dbnum} 水位对齐代号未对齐或存在 stray 记录，回退单库重算并盖章"
+                                );
+                            } else if unresolved_elements_are_ignorable(
                                 dbnum,
                                 target_sesno,
                                 &affected.unresolved,
@@ -1413,7 +1452,14 @@ async fn apply_targeted_room_update_for_dbnum(
                                 )
                                 .await
                                 {
-                                    Ok(report) if report.failed.is_empty() => {
+                                    Ok(report)
+                                        if report.failed.is_empty()
+                                            && room_recompute_uncovered(
+                                                Some(&affected.roots),
+                                                &report.covered_roots,
+                                            )
+                                            .is_some_and(|uncovered| uncovered.is_empty()) =>
+                                    {
                                         println!(
                                             "[房间启动检查] dbnum={dbnum} 针对性房间增量更新完成（{}）：命中根 {}、重算 {}、成员边 {}，耗时 {}ms",
                                             delta.summary(),
@@ -1425,9 +1471,15 @@ async fn apply_targeted_room_update_for_dbnum(
                                         return true;
                                     }
                                     Ok(report) => {
+                                        let uncovered_count = room_recompute_uncovered(
+                                            Some(&affected.roots),
+                                            &report.covered_roots,
+                                        )
+                                        .map_or(affected.roots.len(), |uncovered| uncovered.len());
                                         eprintln!(
-                                            "[房间启动检查] dbnum={dbnum} 针对性房间增量部分根失败（{} 根），回退单库重算",
-                                            report.failed.len()
+                                            "[房间启动检查] dbnum={dbnum} 针对性房间增量存在失败（{} 根）或未覆盖（{} 根），回退单库重算",
+                                            report.failed.len(),
+                                            uncovered_count
                                         );
                                     }
                                     Err(error) => {

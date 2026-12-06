@@ -683,6 +683,7 @@ fn task_receipt_exposes_the_final_model_verdict_and_caught_up_time() {
         room_recompute: None,
         room_generation_at_start: None,
         room_calculator: None,
+        consumed_handoff_generation: None,
     };
     let json = serde_json::to_value(receipt).expect("task receipt serializes");
     assert_eq!(json["model_verdict"], "in_sync");

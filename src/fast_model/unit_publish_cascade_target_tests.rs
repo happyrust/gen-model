@@ -140,6 +140,7 @@ fn fixture_sources(regenerate: &[u32], closure: &[u32]) -> WindowRootSources {
         rigid: Default::default(),
         removed_units: Vec::new(),
         changes: Default::default(),
+        cache_stamp_refnos: BTreeSet::new(),
         timings: Default::default(),
     }
 }
@@ -649,6 +650,7 @@ impl Site {
             rigid: Default::default(),
             removed_units: Vec::new(),
             changes: Default::default(),
+            cache_stamp_refnos: BTreeSet::new(),
             timings: Default::default(),
         };
         sources.cable_endpoint.enabled = true;

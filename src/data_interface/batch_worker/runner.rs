@@ -70,6 +70,10 @@ pub struct DataBatchTaskResult {
     #[serde(skip)]
     pub room_calculator:
         Option<std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+    /// 本任务消费了持久化跨库交接表（`cross_db_handoff:{dbnum}`）的这一代；任务落盘并收尾成功后按
+    /// `generation <= consumed` 条件清行，避免并发新交接被误删。不进回执。
+    #[serde(skip)]
+    pub consumed_handoff_generation: Option<u64>,
 }
 
 /// 确保本进程有且只有一个队列消费者（幂等；重复调用是无操作）。
@@ -520,6 +524,7 @@ pub(crate) async fn run_one_batch(
             room_recompute: None,
             room_generation_at_start: None,
             room_calculator: None,
+            consumed_handoff_generation: None,
         }
     } else {
         ACTIVE_DATA_TASK
@@ -558,6 +563,7 @@ pub(crate) async fn run_one_batch(
                                     room_recompute: None,
                                     room_generation_at_start: None,
                                     room_calculator: None,
+                                    consumed_handoff_generation: None,
                                 };
                             }
                         }
@@ -673,6 +679,7 @@ pub(crate) async fn run_one_batch(
                         room_recompute: None,
                         room_generation_at_start: None,
                         room_calculator: None,
+                        consumed_handoff_generation: None,
                     }
                 }
             }

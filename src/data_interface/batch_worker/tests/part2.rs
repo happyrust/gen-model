@@ -1279,3 +1279,112 @@ fn completed_apply_window_filters_only_stale_matching_scans() {
     clear_completed_apply_window(dbnum);
     assert_eq!(apply_window_already_completed(dbnum, 725, 726), None);
 }
+
+#[test]
+fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_after_flush() {
+    let source = concat!(
+        include_str!("../../batch_worker/task_context.rs"),
+        "\n",
+        include_str!("../../batch_worker/failure_ledger.rs"),
+        "\n",
+        include_str!("../../batch_worker/runner.rs"),
+        "\n",
+        include_str!("../../batch_worker.rs"),
+    );
+    let model_only = source
+        .split_once("async fn execute_model_only_body(")
+        .expect("execute_model_only_body")
+        .1
+        .split_once("fn explicit_regen_units(")
+        .expect("model_only end")
+        .0;
+    assert!(
+        model_only.contains("cross_db_handoff::hand_off(")
+            && model_only.contains("&planned.cross_db_elements"),
+        "ModelOnly 执行体必须派发启动规划带出的跨库交接"
+    );
+    assert!(
+        model_only.contains("cross_db_handoff::load_and_fold_pending_on("),
+        "ModelOnly 执行体必须消费持久化跨库交接表"
+    );
+
+    let batch_exec = source
+        .split_once("async fn execute_frozen_batch(")
+        .expect("execute_frozen_batch")
+        .1
+        .split_once("async fn execute_model_only_body(")
+        .expect("execute_frozen_batch end")
+        .0;
+    let release = batch_exec
+        .split_once("drop(_task_in_flight);")
+        .expect("release")
+        .1;
+    assert!(
+        release.contains("cross_db_handoff::clear_pending_up_to_on(")
+            && release.contains("write_marker_closed")
+            && release.contains("flush.as_ref().is_none_or(|f| f.all_acked())")
+            && release.contains("handoff_units_settled_for_clear("),
+        "必须在刷盘 ACK 与写入标记收尾之后按代数 CAS 清理跨库交接"
+    );
+}
+
+#[test]
+fn handoff_clear_allows_success_and_mixed_generated_plus_refused_but_blocks_chasing_failures() {
+    use crate::data_interface::model_root_ledger as ledger;
+    let dbnum = 996_842;
+    ledger::forget_dbnum(dbnum);
+    let root_ok = "24384/1";
+    let root_dead = "24384/2";
+    let root_chasing = "24384/3";
+    let r_dead = ledger::parse_root(root_dead).unwrap();
+    let r_chasing = ledger::parse_root(root_chasing).unwrap();
+    ledger::record_refused(dbnum, r_dead, "EQUI", 10, "http_422");
+    ledger::record_failed(dbnum, r_chasing, "EQUI", 10, "transient");
+
+    let unit = |root: &str, status: UnitGenStatus| ModelUnitResult {
+        dbnum,
+        root_refno: root.into(),
+        noun: "EQUI".into(),
+        status,
+        attempts: 1,
+        message: None,
+        old_owner: None,
+        new_owner: None,
+        kind: UnitKind::Regen,
+        transform_fallback_reason: None,
+        unit_fallback_reason: None,
+        rooms_before: None,
+        rooms_after: None,
+        geometry_before: None,
+        geometry_after: None,
+        geometry_diff: None,
+    };
+
+    assert!(handoff_units_settled_for_clear(
+        ManualUpdateStatus::Success,
+        None,
+        &[],
+    ));
+    assert!(handoff_units_settled_for_clear(
+        ManualUpdateStatus::Partial,
+        None,
+        &[
+            unit(root_ok, UnitGenStatus::Generated),
+            unit(root_dead, UnitGenStatus::Failed),
+        ],
+    ));
+    assert!(!handoff_units_settled_for_clear(
+        ManualUpdateStatus::Partial,
+        None,
+        &[
+            unit(root_ok, UnitGenStatus::Generated),
+            unit(root_chasing, UnitGenStatus::Failed),
+        ],
+    ));
+    assert!(!handoff_units_settled_for_clear(
+        ManualUpdateStatus::Partial,
+        None,
+        &[],
+    ));
+    ledger::forget_dbnum(dbnum);
+}

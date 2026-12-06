@@ -3646,6 +3646,7 @@ pub(crate) async fn refresh_before_task() -> RoomReferenceRefresh {
             // 无缺口直接命中复用；带缺口（如启动期缺 CATA / 缺 DESI，后续外部补齐而 DESI 会话未变）
             // 在建模冷却期（>= 30s）与退避门放行后允许重探自愈，避免连发任务逐笔重扫。
             if !has_problems || !degraded_self_heal_due(model.built_at, &probe.composite, now) {
+                crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(model).await;
                 return RoomReferenceRefresh::Unchanged {
                     key: probe.composite,
                 };

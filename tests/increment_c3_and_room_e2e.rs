@@ -2260,3 +2260,167 @@ async fn prod_pipeline_missing_panel_protection_preserves_existing_edges_on_batc
         "移出 R101 后普通面板旧边应清零，而缺几何保护集面板 R103 的存量边必须保留"
     );
 }
+
+/// 生产管线端到端 4：面板位移 + 整间房退册走 `RootScope::Targeted`（带面板级清理/拓扑语句），
+/// 验证 `room_relate` 与 `room_panel_relate` 最终状态与清洁库 `RootScope::All` 全量重建逐边一致。
+#[tokio::test]
+async fn prod_pipeline_anchor_sync_and_targeted_room_recompute_match_full_rebuild_after_panel_move_and_room_removal()
+{
+    let db_incr = isolated_mem_db("prod_room_move_remove", "incr").await;
+    let db_full = isolated_mem_db("prod_room_move_remove", "full").await;
+    seed_three_room_pe_topology(&db_incr, &[8711, 8721, 8731]).await;
+    seed_three_room_pe_topology(&db_full, &[8711, 8721, 8731]).await;
+
+    let root_a = e3d_refno(8710);
+    let root_b = e3d_refno(8720);
+    let root_c = e3d_refno(8730);
+
+    let panels_v1 = three_room_panels();
+    let calc_v1 = build_memory_room_calculator(&panels_v1, &[], HashMap::new());
+    let build_store = || {
+        let store = ModelMemoryStore::default();
+        store.commit(
+            ProjectionScope::Current,
+            vec![
+                ProjectionCommit {
+                    upserts: vec![baked_geom(
+                        8711,
+                        &[e3d_refno(8711), root_a],
+                        120,
+                        [[200.0, 200.0, 200.0], [400.0, 400.0, 400.0]],
+                        DVec3::ZERO,
+                        "mesh_8711",
+                    )],
+                    receipt: Some(receipt(root_a, 120, 1, "rm-a")),
+                    ..ProjectionCommit::default()
+                },
+                ProjectionCommit {
+                    upserts: vec![baked_geom(
+                        8721,
+                        &[e3d_refno(8721), root_b],
+                        120,
+                        [[1200.0, 200.0, 200.0], [1400.0, 400.0, 400.0]],
+                        DVec3::ZERO,
+                        "mesh_8721",
+                    )],
+                    receipt: Some(receipt(root_b, 120, 1, "rm-b")),
+                    ..ProjectionCommit::default()
+                },
+                ProjectionCommit {
+                    upserts: vec![baked_geom(
+                        8731,
+                        &[e3d_refno(8731), root_c],
+                        120,
+                        [[3200.0, 200.0, 200.0], [3400.0, 400.0, 400.0]],
+                        DVec3::ZERO,
+                        "mesh_8731",
+                    )],
+                    receipt: Some(receipt(root_c, 120, 1, "rm-c")),
+                    ..ProjectionCommit::default()
+                },
+            ],
+        );
+        store
+    };
+
+    let store_incr = build_store();
+    let store_full = build_store();
+    let target_incr = PersistTarget::new(&db_incr, PersistMedium::Mem);
+    let target_full = PersistTarget::new(&db_full, PersistMedium::Mem);
+
+    persist_roots_batched(
+        target_incr,
+        &store_incr,
+        TEST_DBNUM,
+        &[root_a, root_b, root_c],
+        Some(&calc_v1),
+    )
+    .await
+    .expect("seed v1");
+    // 预置 v1 面板拓扑边：v2 仅保留 R101/R103，退册 R102。
+    db_incr
+        .query(
+            "RELATE pe:⟨24383_8101⟩->room_panel_relate:⟨24383_8101_24383_8201⟩->pe:⟨24383_8201⟩ SET room_num = 'R101';
+             RELATE pe:⟨24383_8102⟩->room_panel_relate:⟨24383_8102_24383_8202⟩->pe:⟨24383_8202⟩ SET room_num = 'R102';
+             RELATE pe:⟨24383_8103⟩->room_panel_relate:⟨24383_8103_24383_8203⟩->pe:⟨24383_8203⟩ SET room_num = 'R103';",
+        )
+        .await
+        .expect("seed panel relate v1")
+        .check()
+        .expect("seed panel relate v1 sql");
+
+    // v2：R101 从 [0, 1000] 移到 [3000, 4000]（覆盖 root_c、离开 root_a），R102 退册（离开 root_b）。
+    let mut panels_v2 = vec![panels_v1[0].clone(), panels_v1[2].clone()];
+    panels_v2[0].aabb = Aabb::new(
+        Point::new(3000.0, 0.0, 0.0),
+        Point::new(4000.0, 1000.0, 1000.0),
+    );
+    let calc_v2 = build_memory_room_calculator(&panels_v2, &[], HashMap::new());
+
+    let panel_cleanup_sql = "\
+        DELETE pe:⟨24383_8202⟩<-room_relate;\n\
+        DELETE pe:⟨24383_8202⟩->room_relate;\n\
+        DELETE pe:⟨24383_8202⟩<-room_panel_relate;\n\
+        DELETE pe:⟨24383_8202⟩->room_panel_relate;\n";
+    let targeted = recompute_dbnum_room_edges(
+        target_incr,
+        &store_incr,
+        TEST_DBNUM,
+        &calc_v2,
+        None,
+        RootScope::Targeted {
+            roots: &[root_a, root_b, root_c],
+            panel_statements: panel_cleanup_sql,
+        },
+    )
+    .await
+    .expect("targeted recompute v2");
+    assert!(targeted.failed.is_empty(), "{targeted:?}");
+
+    persist_roots_batched(
+        target_full,
+        &store_full,
+        TEST_DBNUM,
+        &[root_a, root_b, root_c],
+        Some(&calc_v2),
+    )
+    .await
+    .expect("seed full v2");
+    db_full
+        .query(
+            "RELATE pe:⟨24383_8101⟩->room_panel_relate:⟨24383_8101_24383_8201⟩->pe:⟨24383_8201⟩ SET room_num = 'R101';
+             RELATE pe:⟨24383_8103⟩->room_panel_relate:⟨24383_8103_24383_8203⟩->pe:⟨24383_8203⟩ SET room_num = 'R103';",
+        )
+        .await
+        .expect("seed full panel relate v2")
+        .check()
+        .expect("seed full panel relate v2 sql");
+    let full = recompute_dbnum_room_edges(
+        target_full,
+        &store_full,
+        TEST_DBNUM,
+        &calc_v2,
+        None,
+        RootScope::All,
+    )
+    .await
+    .expect("full recompute v2");
+    assert!(full.failed.is_empty(), "{full:?}");
+
+    assert_eq!(
+        dump_room_relate_triples(&db_incr).await,
+        dump_room_relate_triples(&db_full).await
+    );
+    assert_eq!(
+        dump_room_panel_triples(&db_incr).await,
+        dump_room_panel_triples(&db_full).await
+    );
+    assert_eq!(
+        dump_room_relate_triples(&db_incr).await,
+        BTreeSet::from([(
+            "pe:24383_8201".to_string(),
+            "pe:24383_8731".to_string(),
+            "R101".to_string(),
+        )])
+    );
+}

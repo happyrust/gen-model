@@ -537,6 +537,12 @@ async fn reconcile_model_coverage_at_startup_inner() -> StartupCoverage {
             model_start_sesno, state.applied_sesno, outcome.info.intent, outcome.info.task_id
         );
     }
+    for line in
+        crate::data_interface::cross_db_handoff::replay_pending_handoffs("startup", false, None)
+            .await
+    {
+        println!("[startup-handoff] {line}");
+    }
     if !not_in_mdb.is_empty() {
         not_in_mdb.sort_unstable();
         let sample = not_in_mdb
@@ -856,6 +862,9 @@ pub(crate) async fn reconcile_model_catch_up_for(
     if enqueued > 0 {
         crate::data_interface::batch_scheduler::BatchScheduler::global().wake();
     }
+    let _ =
+        crate::data_interface::cross_db_handoff::replay_pending_handoffs("catch_up", true, only)
+            .await;
     outcomes
 }
 

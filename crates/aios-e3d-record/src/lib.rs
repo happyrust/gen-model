@@ -1,3 +1,5 @@
+#![cfg_attr(windows, feature(windows_by_handle))]
+
 pub mod db_file_header;
 pub mod direct_attmap;
 pub mod direct_index;

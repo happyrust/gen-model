@@ -313,6 +313,21 @@ impl BatchFailureLedger {
         })
     }
 
+    /// 该 dbnum 在当前右端是否因已停跑或仍在退避期内而不应摘除阶段阻断（只读）。
+    pub(crate) fn is_blocked_for_end(&self, dbnum: u32, file_latest_sesno: i32, now: Instant) -> bool {
+        let Some(entry) = self.entries.get(&dbnum) else {
+            return false;
+        };
+        if file_latest_sesno > entry.end_sesno {
+            return false;
+        }
+        entry.parked()
+            || entry
+                .retry_at
+                .and_then(|at| at.checked_duration_since(now))
+                .is_some_and(|left| !left.is_zero())
+    }
+
     /// 记一次整库重排失败（败在还会重试的根上、没 park 的那种），返回同右端连续第几次。
     pub(crate) fn record_whole_library_failure(
         &mut self,
@@ -424,6 +439,11 @@ pub(crate) struct BackoffVerdict {
 /// 只读，不动账。到期的那一轮重扫由 worker 主循环补（`essential_data::take_due_retry`）。
 pub(crate) fn batch_failure_backoff(dbnum: u32, file_latest_sesno: i32) -> Option<BackoffVerdict> {
     batch_failure_ledger().backoff(dbnum, file_latest_sesno, Instant::now())
+}
+
+/// 摘除阶段 `scoped` 阻断前的并发双检：同步只读确认当前 `file_latest_sesno` 下该库未停跑也未在退避期。
+pub(crate) fn is_batch_failure_blocked_for_end(dbnum: u32, file_latest_sesno: i32) -> bool {
+    batch_failure_ledger().is_blocked_for_end(dbnum, file_latest_sesno, Instant::now())
 }
 
 pub(crate) const STALE_APPLY_WINDOW_GRACE: Duration = Duration::from_secs(30);
@@ -801,6 +821,9 @@ pub(crate) fn record_failure_barrier(
     streak: u32,
     blocker: crate::data_interface::initialization_phase::PhaseBlocker,
 ) {
+    // 与 `enqueue_discovered` / `next_dispatch` 共用活动 epoch 锁序（epoch_activation_guard -> coordinator），
+    // 防止 Running 任务失败写入 `scoped_to(dbnum)` 与同 epoch 重排收尾的摘阻断并发交错。
+    let _activation = crate::data_interface::batch_scheduler::epoch_activation_guard();
     let coordinator = crate::data_interface::initialization_phase::InitializationCoordinator::global();
     if blocker.phase == crate::data_interface::initialization_phase::DataPhase::Meta
         && park_cause == ParkCause::DataBatch

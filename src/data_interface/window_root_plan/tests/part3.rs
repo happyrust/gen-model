@@ -388,3 +388,74 @@ fn incremental_target_roots_skips_dbmeta_and_dbmdat_and_handles_mnum() {
     .expect("worl fallback");
     assert!(fallback.is_none());
 }
+
+#[test]
+fn fallback_stale_delete_targets_collects_orphans_and_preserves_surviving_roots() {
+    let surviving_root = root(10, "BRAN", GenerationRootKind::DeliveryUnit);
+    let surviving_child = r(11);
+    let surviving_legacy_member = r(12);
+    let surviving_non_root_tubi = r(13);
+    let orphan_inst = r(20);
+    let stale_tubi = r(21);
+    let stale_projected = r(22);
+    let stale_chasing = r(23);
+
+    let e3d_ref = |refno| refno_to_e3d(refno);
+    let packed = |refno| crate::fast_model::model_memory_store::packed_refno(e3d_ref(refno));
+    let owners = BTreeMap::from([
+        (
+            (e3d_ref(surviving_legacy_member).word0, e3d_ref(surviving_legacy_member).word1),
+            e3d_ref(r(10)),
+        ),
+        (
+            (e3d_ref(surviving_non_root_tubi).word0, e3d_ref(surviving_non_root_tubi).word1),
+            e3d_ref(r(10)),
+        ),
+        ((e3d_ref(r(10)).word0, e3d_ref(r(10)).word1), e3d_ref(r(1))),
+    ]);
+    let stale = collect_fallback_stale_delete_targets(
+        &[surviving_root],
+        &owners,
+        &[e3d_ref(r(10)), e3d_ref(stale_projected)],
+        &[r(10), stale_chasing],
+        &[
+            (r(10), vec![packed(r(10))]),
+            (surviving_child, vec![packed(r(10))]),
+            (surviving_legacy_member, vec![]),
+            (orphan_inst, vec![packed(r(99))]),
+        ],
+        &[r(10), surviving_non_root_tubi, stale_tubi],
+    );
+    assert_eq!(
+        stale,
+        vec![orphan_inst, stale_tubi, stale_projected, stale_chasing]
+    );
+}
+
+#[tokio::test]
+async fn load_durable_model_entries_reads_inst_relate_and_tubi_relate_for_dbnum() {
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("window_root_plan")
+        .use_db("fallback_durable_entries")
+        .await
+        .unwrap();
+    db.query(
+        "CREATE inst_relate:⟨24384_10⟩ SET in = pe:⟨24384_10⟩, dbnum = 8000, anc = [100];\n\
+         CREATE inst_relate:⟨24384_20⟩ SET in = pe:⟨24384_20⟩, dbnum = 8000, anc = [];\n\
+         CREATE inst_relate:⟨24385_30⟩ SET in = pe:⟨24385_30⟩, dbnum = 8001, anc = [200];\n\
+         CREATE tubi_relate:[pe:⟨24384_10⟩, 0] SET in = pe:⟨24384_10⟩, dbnum = 8000;\n\
+         CREATE tubi_relate:[pe:⟨24384_99⟩, 0] SET in = NONE, dbnum = 8000;\n\
+         CREATE tubi_relate:[pe:⟨24385_30⟩, 0] SET in = pe:⟨24385_30⟩, dbnum = 8001;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+
+    let (inst_rows, tubi_roots) = load_durable_model_entries_on(&db, 8000).await.unwrap();
+    assert_eq!(
+        inst_rows,
+        vec![(r(10), vec![100]), (r(20), Vec::new())]
+    );
+    assert_eq!(tubi_roots, vec![r(10)]);
+}

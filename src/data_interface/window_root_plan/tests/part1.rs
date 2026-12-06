@@ -13,6 +13,64 @@ fn the_timing_line_names_how_many_members_could_not_be_read() {
 }
 
 #[test]
+fn cable_endpoint_degradation_propagates_to_impact_and_unreadable_members_count() {
+    use crate::data_interface::cable_endpoint::CableEndpointCascade;
+    use crate::data_interface::reverse_reference::{DesignReferenceCascade, SourceDb};
+    use crate::data_interface::structural_connection::StructuralConnectionCascade;
+
+    let clean_design = DesignReferenceCascade::default();
+    let mut failed_cable = CableEndpointCascade {
+        enabled: true,
+        engine_unavailable: true,
+        query_failures: 2,
+        ..CableEndpointCascade::default()
+    };
+    failed_cable.foreign.query_failures = 1;
+    failed_cable
+        .foreign
+        .unreadable_members
+        .insert(250164, "locked".into());
+    failed_cable
+        .foreign
+        .unreadable_members
+        .insert(250170, "locked".into());
+
+    let combined_cable_only = combine_cascade_degraded_reasons(&clean_design, &failed_cable)
+        .expect("C8 失败必须触发整窗退化");
+    assert!(
+        combined_cable_only.contains("T 端引擎")
+            && combined_cable_only.contains("250164"),
+        "{combined_cable_only}"
+    );
+
+    let mut degraded_design = DesignReferenceCascade::default();
+    degraded_design.degraded = Some("P4 超预算".into());
+    let combined_both = combine_cascade_degraded_reasons(&degraded_design, &failed_cable)
+        .expect("P4 + C8 双退化应拼接原因");
+    assert!(
+        combined_both.starts_with("P4 超预算；") && combined_both.contains("T 端引擎"),
+        "{combined_both}"
+    );
+
+    // 250164 已在 design_dbs 中以 sesno: None 计入，不重复计数；250170 为额外打开失败计数
+    let dbs = vec![SourceDb {
+        dbnum: 250164,
+        db_type: "DESI".into(),
+        file: std::path::PathBuf::from("250164"),
+        sesno: None,
+    }];
+    let structural = StructuralConnectionCascade {
+        unreadable_sources: 3,
+        ..StructuralConnectionCascade::default()
+    };
+    assert_eq!(
+        count_unreadable_cascade_members(&dbs, &structural, &failed_cable),
+        // 1 (250164 unresolved) + 3 (structural) + 1 (engine_unavailable) + 2 (local query_failures) + 1 (foreign query_failures) + 1 (extra 250170)
+        9
+    );
+}
+
+#[test]
 fn xgeometry_observation_uses_the_correct_window_side() {
     assert_eq!(xgeometry_gate_observed(true, false, None, Some(true)), Some(true), "created elements use the target side");
     assert_eq!(xgeometry_gate_observed(false, true, Some(true), None), Some(true), "deleted elements use the base side");
@@ -413,6 +471,14 @@ fn startup_window_fallback_regenerates_every_target_root_and_says_why() {
     );
     // 左端只从模型水位取；这条路上不许长回任何一句 `gen_root` 读。
     assert!(!body.contains("gen_root") && body.contains("startup_window_base(model_sesno"), "{body}");
+    // 退化兜底必须清理陈旧根、并把跨库元素带出给执行体交接（规划器自己不调用 hand_off）。
+    assert!(
+        body.contains("collect_fallback_stale_delete_targets")
+            && body.contains("ModelWorkAction::DeleteCleanup")
+            && body.contains("report.cross_db_elements = plan.cross_db_elements")
+            && !body.contains("cross_db_handoff::hand_off("),
+        "startup window must surface cross_db_elements and fallback delete cleanup: {body}"
+    );
 }
 
 /// 回执那一格的三种形状（plant-ui 计划 G3）：名单非空 → `requested = advanced = |名单|`；
@@ -777,6 +843,7 @@ fn rigid_motion_excludes_cascaded_roots_even_when_also_directly_touched() {
         cable_endpoint: Default::default(),
         design_reference: Default::default(),
         changes: Default::default(),
+        cache_stamp_refnos: BTreeSet::new(),
         timings: Default::default(),
         rigid: RigidMotionSources {
             enabled: true,
@@ -902,6 +969,7 @@ fn unit_publish_cascade_targets_are_the_regen_roots_some_open_cascade_points_at(
         cable_endpoint: Default::default(),
         design_reference: Default::default(),
         changes: Default::default(),
+        cache_stamp_refnos: BTreeSet::new(),
         timings: Default::default(),
         rigid: Default::default(),
         removed_units: Vec::new(),
@@ -976,6 +1044,7 @@ fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() 
         cable_endpoint: Default::default(),
         design_reference: Default::default(),
         changes: Default::default(),
+        cache_stamp_refnos: BTreeSet::new(),
         timings: Default::default(),
         rigid: Default::default(),
         removed_units: Vec::new(),
