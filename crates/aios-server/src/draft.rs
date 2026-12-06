@@ -100,11 +100,12 @@ impl DraftProjectProvider {
             }
         }
 
+        let e3d_version = aios_database::options::get_db_option_ext().e3d_version;
         ProjectPaths {
             db_dirs,
             ref_db_dirs,
             pic_dirs,
-            schema_dir: detect_e3d31_schema_dir(),
+            schema_dir: detect_e3d_schema_dir(e3d_version.as_deref()),
         }
     }
 
@@ -171,22 +172,51 @@ fn collect_pic_subdirs(root: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<P
     }
 }
 
-fn detect_e3d31_schema_dir() -> PathBuf {
-    let bundled = e3d_io::bundled_schema_root().join("e3d31");
-    if bundled.join("manifest.json").is_file() {
-        return bundled;
+fn resolve_schema_dir_from_roots(roots: &[PathBuf], version_hint: Option<&str>) -> Option<PathBuf> {
+    let mut versions = Vec::new();
+    if let Some(v) = version_hint.map(str::trim).filter(|v| !v.is_empty()) {
+        versions.push(v.to_string());
     }
-    let candidates = [
-        Path::new("vendor/e3d-io/schema/e3d31"),
-        Path::new("../vendor/e3d-io/schema/e3d31"),
-        Path::new("../e3d-io/schema/e3d31"),
-    ];
-    for candidate in candidates {
-        if candidate.join("manifest.json").is_file() {
-            return candidate.to_path_buf();
+    if !versions.iter().any(|v| v.eq_ignore_ascii_case("e3d31")) {
+        versions.push("e3d31".to_string());
+    }
+
+    for root in roots {
+        for ver in &versions {
+            let candidate = root.join(ver);
+            if candidate.join("manifest.json").is_file() {
+                return Some(candidate);
+            }
+        }
+        if root.join("manifest.json").is_file() {
+            return Some(root.clone());
         }
     }
-    PathBuf::new()
+    None
+}
+
+fn detect_e3d_schema_dir(version_hint: Option<&str>) -> PathBuf {
+    let mut roots = Vec::new();
+    if let Some(env_root) = std::env::var_os("AIOS_E3D_SCHEMA_ROOT")
+        && !env_root.is_empty()
+    {
+        roots.push(PathBuf::from(env_root));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+    {
+        roots.push(bin_dir.join("schema"));
+        if let Some(site_dir) = bin_dir.parent() {
+            roots.push(site_dir.join("schema"));
+        }
+    }
+    roots.push(e3d_io::bundled_schema_root());
+    roots.push(PathBuf::from("vendor/e3d-io/schema"));
+    roots.push(PathBuf::from("../vendor/e3d-io/schema"));
+    roots.push(PathBuf::from("../e3d-io/schema"));
+    roots.push(PathBuf::from("schema"));
+
+    resolve_schema_dir_from_roots(&roots, version_hint).unwrap_or_default()
 }
 
 pub(crate) fn parse_draft_refno(raw: &str) -> Result<RefNo, ApiError> {
@@ -681,6 +711,29 @@ mod tests {
         assert!(parse_draft_refno("1/2/3").is_err());
     }
 
+    #[test]
+    fn resolve_schema_dir_prefers_hint_then_e3d31_and_respects_root_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deployed = tmp.path().join("deployed_schema");
+        let bundled = tmp.path().join("bundled_schema");
+        std::fs::create_dir_all(deployed.join("e3d31")).unwrap();
+        std::fs::create_dir_all(deployed.join("e3d210")).unwrap();
+        std::fs::create_dir_all(bundled.join("e3d31")).unwrap();
+        std::fs::write(deployed.join("e3d31/manifest.json"), "{}").unwrap();
+        std::fs::write(deployed.join("e3d210/manifest.json"), "{}").unwrap();
+        std::fs::write(bundled.join("e3d31/manifest.json"), "{}").unwrap();
+
+        let missing = tmp.path().join("missing");
+        let resolved_hint = resolve_schema_dir_from_roots(
+            &[missing, deployed.clone(), bundled.clone()],
+            Some("e3d210"),
+        );
+        assert_eq!(resolved_hint.as_deref(), Some(deployed.join("e3d210").as_path()));
+
+        let resolved_default = resolve_schema_dir_from_roots(&[deployed.clone(), bundled], None);
+        assert_eq!(resolved_default.as_deref(), Some(deployed.join("e3d31").as_path()));
+    }
+
     #[tokio::test]
     async fn draft_router_returns_empty_notice_when_no_padd_db_and_validates_refno() {
         let tmp = tempfile::tempdir().unwrap();
@@ -689,7 +742,7 @@ mod tests {
             "ALL".into(),
             ProjectPaths {
                 db_dirs: vec![tmp.path().to_path_buf()],
-                schema_dir: detect_e3d31_schema_dir(),
+                schema_dir: detect_e3d_schema_dir(Some("e3d31")),
                 ..Default::default()
             },
         ));
@@ -736,7 +789,7 @@ mod tests {
                 pic_dirs: vec![PathBuf::from(
                     r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\amspic",
                 )],
-                schema_dir: detect_e3d31_schema_dir(),
+                schema_dir: detect_e3d_schema_dir(Some("e3d31")),
                 ..Default::default()
             },
         ));
