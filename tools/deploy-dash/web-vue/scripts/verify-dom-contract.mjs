@@ -10,7 +10,10 @@
 // 另外顺带检查模板里的静态 id 有没有重复，接替旧 build.js 的「标记里 id 重复」。
 import fs from 'node:fs';
 import path from 'node:path';
-import { WEB_VUE, readText } from './lib/legacy.mjs';
+import { fileURLToPath } from 'node:url';
+
+const WEB_VUE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const readText = (file) => fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 
 const FILE = path.join(WEB_VUE, 'scripts', 'dom-contract.json');
 const SRC = path.join(WEB_VUE, 'src');

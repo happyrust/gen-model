@@ -9,8 +9,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { WEB_VUE } from './lib/legacy.mjs';
+import { fileURLToPath } from 'node:url';
 import mutations from './mutations.mjs';
+
+const WEB_VUE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const argv = process.argv.slice(2);
 const only = (argv[0] === '--only' ? argv[1] : argv[0]) || '';

@@ -8,8 +8,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
-import { WEB_VUE, DEPLOY_DASH } from './lib/legacy.mjs';
+
+const WEB_VUE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DEPLOY_DASH = path.resolve(WEB_VUE, '..');
 
 const DIST = path.join(WEB_VUE, 'dist');
 const DEST = path.join(DEPLOY_DASH, 'deploy-agent', 'src', 'dashboard.html');

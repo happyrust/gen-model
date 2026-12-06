@@ -3,7 +3,13 @@
 import pluginVue from 'eslint-plugin-vue';
 import tseslint from 'typescript-eslint';
 import globals from 'globals';
-import { RUNTIME_GLOBALS, TIMER_GLOBALS } from './scripts/lib/legacy.mjs';
+
+const TIMER_GLOBALS = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'];
+const RUNTIME_GLOBALS = [
+  'console', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'crypto', 'performance',
+  'AbortController', 'AbortSignal', 'structuredClone', 'atob', 'btoa', 'queueMicrotask',
+  'Blob', 'File', 'Headers',
+];
 
 // 不用原生 title 提示：禁止给 .title 赋值（旧门禁查的是 /\.title\s*=/）
 const NO_TITLE_ASSIGN = {
