@@ -10,6 +10,7 @@ use super::conflicts::ConflictRegistry;
 use super::db_index::LocalFileIndex;
 use super::outbound::ManifestCoordinator;
 use super::store::RelayStore;
+use super::transport::ArchiveTransfer;
 
 #[derive(Clone)]
 pub(crate) struct RelayContext {
@@ -22,6 +23,7 @@ pub(crate) struct RelayContext {
     pub activity: ActivityTracker,
     pub manifest: ManifestCoordinator,
     pub clock: Arc<dyn Clock>,
+    pub transfer: Arc<dyn ArchiveTransfer>,
 }
 
 impl RelayContext {
@@ -43,6 +45,7 @@ impl RelayContext {
             activity: ActivityTracker::new(Arc::clone(&clock)),
             manifest: ManifestCoordinator::default(),
             clock,
+            transfer: Arc::new(super::transport::HttpCbaTransfer),
         }
     }
 }

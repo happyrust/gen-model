@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 
+#[cfg(test)]
 use super::clock::now_rfc3339;
 use super::config::same_ident;
 
@@ -53,6 +54,7 @@ pub struct SyncE3dFileMsg {
 }
 
 impl SyncE3dFileMsg {
+    #[cfg(test)]
     pub fn new(
         file_names: Vec<String>,
         file_hashes: Vec<String>,

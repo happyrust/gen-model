@@ -125,7 +125,7 @@ pub(crate) fn plan(
     Plan::Start(config)
 }
 
-pub(crate) async fn run(tracker: Arc<ResumeTracker>, relay: Relay) {
+pub(crate) async fn run(tracker: Arc<ResumeTracker>, relay: Relay, retry_interval: Duration) {
     let _guard = tracker.run_lock.lock().await;
     let mut attempts = 0u32;
     let paths = relay.paths().clone();
@@ -178,7 +178,7 @@ pub(crate) async fn run(tracker: Arc<ResumeTracker>, relay: Relay) {
             }
             Err(error) => {
                 let summary = super::text::truncate_summary(&error);
-                log::warn!("[relay-resume] 自动拉起中继失败（第 {attempts} 次），{}s 后重试: {summary}", RETRY_INTERVAL.as_secs());
+                log::warn!("[relay-resume] 自动拉起中继失败（第 {attempts} 次），{}s 后重试: {summary}", retry_interval.as_secs());
                 tracker.set(ResumeSnapshot {
                     state: ResumeState::Retrying,
                     attempts,
@@ -186,7 +186,7 @@ pub(crate) async fn run(tracker: Arc<ResumeTracker>, relay: Relay) {
                     last_error: Some(summary),
                     updated_at: Some(tracker.clock.now_utc()),
                 });
-                tokio::time::sleep(RETRY_INTERVAL).await;
+                tokio::time::sleep(retry_interval).await;
             }
         }
     }
@@ -196,7 +196,6 @@ pub(crate) async fn run(tracker: Arc<ResumeTracker>, relay: Relay) {
 mod tests {
     use super::*;
     use crate::RelayInit;
-    use crate::clock::SystemClock;
 
     fn sample_toml() -> &'static str {
         r#"
@@ -301,12 +300,7 @@ advertise_base = "http://127.0.0.1:9099"
         let mismatched = sample_toml().replace("project_code = \"SCB\"", "project_code = \"OTHER\"");
         std::fs::write(&paths.config, mismatched).unwrap();
         config::store_state(&paths.state, Intent::Active).unwrap();
-        let relay = Relay::new(RelayInit {
-            paths,
-            backend_project_code: "SCB".into(),
-            project_roots: Arc::new(Vec::new),
-            clock: Arc::new(SystemClock),
-        });
+        let relay = Relay::new(RelayInit::with_system_clock(paths, "SCB", Arc::new(Vec::new)));
         let finished = tokio::time::timeout(Duration::from_millis(200), relay.run_resume_once_for_test()).await;
         assert!(finished.is_ok(), "project_mismatch 应当直接 Skip 返回，不应进入重试循环");
         let snap = relay.resume_snapshot();

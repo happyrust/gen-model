@@ -129,6 +129,7 @@ impl ConnCellHandle {
     }
 }
 
+#[derive(Clone)]
 pub struct ConnReporter {
     cell: Arc<Mutex<ConnCell>>,
     conflicts: ConflictRegistry,
@@ -266,6 +267,7 @@ impl Default for SubHandle {
     fn default() -> Self { Self::new() }
 }
 
+#[derive(Clone)]
 pub struct SubReporter {
     cell: Arc<Mutex<SubCell>>,
     clock: Arc<dyn Clock>,

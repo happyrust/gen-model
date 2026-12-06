@@ -29,6 +29,12 @@ impl ManualClock {
         *self.utc_guard() = at;
     }
 
+    pub fn advance(&self, delta: std::time::Duration) {
+        let step = chrono::Duration::from_std(delta).expect("合法时间步长");
+        let mut guard = self.utc_guard();
+        *guard += step;
+    }
+
     fn utc_guard(&self) -> MutexGuard<'_, DateTime<Utc>> {
         self.utc
             .lock()
@@ -41,4 +47,5 @@ impl Clock for ManualClock {
 }
 
 /// 线格式与 `state.json` 用的时刻：RFC 3339，UTC。
+#[cfg(test)]
 pub fn now_rfc3339() -> String { Utc::now().to_rfc3339() }

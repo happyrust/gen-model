@@ -51,7 +51,10 @@ use resume::ResumeTracker;
 pub use resume::{ResumeSnapshot, ResumeState};
 use runtime::{RelayContext, SharedContext};
 use store::RelayStore;
-pub use transport::BrokerProbeResult;
+pub use transport::{
+    ArchiveTransfer, BrokerProbeResult, HttpCbaTransfer, InMemoryBroker, LocalDirTransfer, MqttBus,
+    RumqttcBus,
+};
 
 pub const DOCTOR_IDS: &[&str] = &[
     "config.file",
@@ -82,6 +85,11 @@ pub struct RelayInit {
     pub backend_project_code: String,
     pub project_roots: Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>,
     pub clock: Arc<dyn Clock>,
+    pub mqtt_bus: Arc<dyn MqttBus>,
+    pub archive_transfer: Arc<dyn ArchiveTransfer>,
+    pub poll_interval: Duration,
+    pub detect_interval_override: Option<Duration>,
+    pub resume_retry_interval: Duration,
 }
 
 impl RelayInit {
@@ -90,11 +98,34 @@ impl RelayInit {
         backend_project_code: impl Into<String>,
         project_roots: Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>,
     ) -> Self {
+        Self::with_adapters(
+            paths,
+            backend_project_code,
+            project_roots,
+            Arc::new(SystemClock),
+            Arc::new(RumqttcBus),
+            Arc::new(HttpCbaTransfer),
+        )
+    }
+
+    pub fn with_adapters(
+        paths: RelayPaths,
+        backend_project_code: impl Into<String>,
+        project_roots: Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>,
+        clock: Arc<dyn Clock>,
+        mqtt_bus: Arc<dyn MqttBus>,
+        archive_transfer: Arc<dyn ArchiveTransfer>,
+    ) -> Self {
         Self {
             paths,
             backend_project_code: backend_project_code.into(),
             project_roots,
-            clock: Arc::new(SystemClock),
+            clock,
+            mqtt_bus,
+            archive_transfer,
+            poll_interval: inbound::POLL_INTERVAL,
+            detect_interval_override: None,
+            resume_retry_interval: resume::RETRY_INTERVAL,
         }
     }
 }
@@ -110,6 +141,11 @@ struct RelayCore {
     backend_project_code: String,
     project_roots: Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>,
     clock: Arc<dyn Clock>,
+    mqtt_bus: Arc<dyn MqttBus>,
+    archive_transfer: Arc<dyn ArchiveTransfer>,
+    poll_interval: Duration,
+    detect_interval_override: Option<Duration>,
+    resume_retry_interval: Duration,
     store: RelayStore,
     conflicts: ConflictRegistry,
     activity: ActivityTracker,
@@ -445,6 +481,11 @@ impl Relay {
                 backend_project_code: init.backend_project_code,
                 project_roots: init.project_roots,
                 clock: init.clock,
+                mqtt_bus: init.mqtt_bus,
+                archive_transfer: init.archive_transfer,
+                poll_interval: init.poll_interval,
+                detect_interval_override: init.detect_interval_override,
+                resume_retry_interval: init.resume_retry_interval,
                 store,
                 conflicts,
                 activity,
@@ -472,13 +513,14 @@ impl Relay {
 
     #[cfg(test)]
     pub(crate) async fn run_resume_once_for_test(&self) {
-        resume::run(Arc::clone(&self.core.resume), self.clone()).await;
+        resume::run(Arc::clone(&self.core.resume), self.clone(), self.core.resume_retry_interval).await;
     }
 
     pub fn spawn_resume(&self) -> JoinHandle<()> {
         let tracker = Arc::clone(&self.core.resume);
         let relay = self.clone();
-        tokio::spawn(resume::run(tracker, relay))
+        let interval = self.core.resume_retry_interval;
+        tokio::spawn(resume::run(tracker, relay, interval))
     }
 
     pub async fn is_active(&self) -> bool { self.core.runtime.lock().await.is_some() }
@@ -614,7 +656,7 @@ impl Relay {
             .start_with_roots(Arc::new(config), roots)
             .await
             .map_err(|error| RelayError::StartFailed(format!("{error:#}")))?;
-        if let Err(error) = config::store_state(&self.core.paths.state, Intent::Active) {
+        if let Err(error) = config::store_state_at(&self.core.paths.state, Intent::Active, self.core.clock.now_utc()) {
             self.stop_inner().await;
             return Err(RelayError::StartFailed(format!("写 state.json 失败：{error}")));
         }
@@ -664,7 +706,7 @@ impl Relay {
             if config.shared_secret_opt().is_some() { "开" } else { "关" }
         );
         self.core.store.ensure_schema_now().await;
-        inbound::housekeeping_at(self.core.paths.sqlite.clone()).await;
+        inbound::housekeeping_at(self.core.paths.sqlite.clone(), self.core.clock.now_utc()).await;
 
         let context = Arc::new(RelayContext {
             config: Arc::clone(&config),
@@ -676,6 +718,7 @@ impl Relay {
             activity: self.core.activity.clone(),
             manifest: self.core.manifest.clone(),
             clock: Arc::clone(&self.core.clock),
+            transfer: Arc::clone(&self.core.archive_transfer),
         });
         let identity = context.identity();
         let activated_at = self.core.clock.now_utc();
@@ -707,6 +750,7 @@ impl Relay {
                         shutdown_task(previous.subscribe_handle).await;
                         log::info!("relay: 重新激活，重建订阅（{identity}）");
                         spawn_subscriber(
+                            Arc::clone(&self.core.mqtt_bus),
                             Arc::clone(&context),
                             activated_at,
                             &self.core.conflicts,
@@ -715,6 +759,7 @@ impl Relay {
                     }
                 }
                 None => spawn_subscriber(
+                    Arc::clone(&self.core.mqtt_bus),
                     Arc::clone(&context),
                     activated_at,
                     &self.core.conflicts,
@@ -738,6 +783,8 @@ impl Relay {
         let watch_manifest = self.core.manifest.clone();
         let watch_probe_cache = self.core.probe_cache.clone();
         let watch_clock = Arc::clone(&self.core.clock);
+        let watch_bus = Arc::clone(&self.core.mqtt_bus);
+        let detect_override = self.core.detect_interval_override;
         let watch_stop_rx = worker_stop_rx.clone();
         let watch_handle = tokio::spawn(async move {
             if let Err(error) = outbound::run_relay_watch(outbound::RelaySyncOptions {
@@ -748,6 +795,8 @@ impl Relay {
                 manifest: watch_manifest,
                 probe_cache: watch_probe_cache,
                 clock: watch_clock,
+                mqtt_bus: watch_bus,
+                detect_interval_override: detect_override,
                 once: false,
                 publisher: Some(publisher_reporter),
                 watch: Some(watch_reporter),
@@ -761,10 +810,12 @@ impl Relay {
 
         let inbox_max = config.inbox_max_attempts;
         let backup_keep = config.backup_keep;
+        let poll_interval = self.core.poll_interval;
         let inbox_handle = tokio::spawn(inbound::run_worker(
             shared.clone(),
             inbox_max,
             backup_keep,
+            poll_interval,
             worker_stop_rx,
         ));
 
@@ -789,10 +840,10 @@ impl Relay {
     pub async fn stop(&self) -> Result<StopOutcome, RelayError> {
         let _guard = self.lock_lifecycle().await;
         self.stop_inner().await;
-        let stopped_at = self.core.clock.now_utc().to_rfc3339();
-        config::store_state(&self.core.paths.state, Intent::Stopped)
+        let stopped_at = self.core.clock.now_utc();
+        config::store_state_at(&self.core.paths.state, Intent::Stopped, stopped_at)
             .map_err(|error| RelayError::Internal(format!("写 stopped 意图失败：{error}")))?;
-        Ok(StopOutcome { active: false, stopped_at })
+        Ok(StopOutcome { active: false, stopped_at: stopped_at.to_rfc3339() })
     }
 
     async fn stop_inner(&self) {
@@ -972,14 +1023,16 @@ impl Relay {
         checks.push(doctor_writable_check(&self.core.paths, ready).await);
         let probe = match ready {
             Some(c) => Some(
-                transport::probe_broker(
-                    &c.broker_host,
-                    c.broker_port,
-                    &c.broker_username,
-                    &c.broker_password,
-                    Some(c.group_id.as_str()),
-                )
-                .await,
+                self.core
+                    .mqtt_bus
+                    .probe_broker(
+                        &c.broker_host,
+                        c.broker_port,
+                        &c.broker_username,
+                        &c.broker_password,
+                        Some(c.group_id.as_str()),
+                    )
+                    .await,
             ),
             None => None,
         };
@@ -1140,14 +1193,17 @@ impl Relay {
                 message: "组标识不合法".into(),
             });
         }
-        Ok(transport::probe_broker(
-            &host,
-            port,
-            &username,
-            &password,
-            group_id.as_deref().filter(|g| !g.is_empty()),
-        )
-        .await)
+        Ok(self
+            .core
+            .mqtt_bus
+            .probe_broker(
+                &host,
+                port,
+                &username,
+                &password,
+                group_id.as_deref().filter(|g| !g.is_empty()),
+            )
+            .await)
     }
 
     pub async fn list_inbox(
@@ -1188,7 +1244,7 @@ impl Relay {
     }
 
     pub async fn retry_inbox(&self, id: String) -> Result<(), RelayError> {
-        let ok = inbound::retry_at(self.core.paths.sqlite.clone(), id)
+        let ok = inbound::retry_at(self.core.paths.sqlite.clone(), id, self.core.clock.now_utc())
             .await
             .map_err(RelayError::Internal)?;
         if !ok {
@@ -1268,6 +1324,7 @@ impl Relay {
 }
 
 fn spawn_subscriber(
+    mqtt_bus: Arc<dyn MqttBus>,
     context: Arc<RelayContext>,
     activated_at: DateTime<Utc>,
     conflicts: &ConflictRegistry,
@@ -1289,6 +1346,7 @@ fn spawn_subscriber(
     let shared = SharedContext::new(context);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(inbound::poll_sync_e3d_mqtt_events_with_stop(
+        mqtt_bus,
         shared.clone(),
         1_000,
         30_000,

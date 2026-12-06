@@ -15,7 +15,7 @@ use super::health::{ConnReporter, SubReporter};
 use super::protocol::{self, Manifest, SignatureVerdict, SyncE3dFileMsg};
 use super::runtime::{RelayContext, SharedContext};
 use super::store::{Direction, InboxSettlement, LedgerRow, RelayStore, StoredPeer, VerifyStatus};
-use super::transport::new_mqtt_inst_for;
+use super::transport::{ArchiveTransfer, MqttBus};
 use super::verify;
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -111,14 +111,12 @@ pub fn backoff_secs(attempts: u32) -> u64 {
     pow.saturating_mul(BACKOFF_BASE_SECS).min(BACKOFF_MAX_SECS)
 }
 
-pub async fn enqueue_at(sqlite_path: PathBuf, items: Vec<InboxItem>) -> Vec<EnqueueOutcome> {
+pub async fn enqueue_at(sqlite_path: PathBuf, items: Vec<InboxItem>, now: DateTime<Utc>) -> Vec<EnqueueOutcome> {
     if items.is_empty() {
         return Vec::new();
     }
-    let result = tokio::task::spawn_blocking(move || {
-        RelayStore::new(&sqlite_path).enqueue_inbox_blocking(&items, Utc::now())
-    })
-    .await;
+    let result = tokio::task::spawn_blocking(move || RelayStore::new(&sqlite_path).enqueue_inbox_blocking(&items, now))
+        .await;
     match result {
         Ok(Ok(outcomes)) => outcomes,
         Ok(Err(error)) => {
@@ -157,19 +155,15 @@ pub async fn list_at(
     .unwrap_or_else(|error| Err(format!("inbox list task panicked: {error}")))
 }
 
-pub async fn retry_at(sqlite_path: PathBuf, id: String) -> Result<bool, String> {
-    tokio::task::spawn_blocking(move || {
-        RelayStore::new(&sqlite_path)
-            .retry_inbox(&id, Utc::now())
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .unwrap_or_else(|error| Err(format!("inbox retry task panicked: {error}")))
+pub async fn retry_at(sqlite_path: PathBuf, id: String, now: DateTime<Utc>) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || RelayStore::new(&sqlite_path).retry_inbox(&id, now).map_err(|e| e.to_string()))
+        .await
+        .unwrap_or_else(|error| Err(format!("inbox retry task panicked: {error}")))
 }
 
-pub async fn housekeeping_at(sqlite_path: PathBuf) {
+pub async fn housekeeping_at(sqlite_path: PathBuf, now: DateTime<Utc>) {
     let _ = tokio::task::spawn_blocking(move || {
-        let Ok((recovered, pruned)) = RelayStore::new(&sqlite_path).recover_running_and_prune_inbox(7, Utc::now()) else {
+        let Ok((recovered, pruned)) = RelayStore::new(&sqlite_path).recover_running_and_prune_inbox(7, now) else {
             return;
         };
         if recovered > 0 {
@@ -199,10 +193,12 @@ pub(crate) async fn run_worker(
     shared: SharedContext,
     max_attempts: u32,
     backup_keep: usize,
+    poll_interval: Duration,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let max_attempts = max_attempts.max(1);
-    log::info!("[relay-inbox] worker 启动：轮询 {POLL_INTERVAL:?}，最多重试 {max_attempts} 次，保留 {backup_keep} 个备份");
+    let poll_interval = poll_interval.max(Duration::from_millis(10));
+    log::info!("[relay-inbox] worker 启动：轮询 {poll_interval:?}，最多重试 {max_attempts} 次，保留 {backup_keep} 个备份");
     let mut landed_since_idle = false;
     loop {
         if *stop_rx.borrow() {
@@ -219,21 +215,21 @@ pub(crate) async fn run_worker(
                     landed_since_idle = false;
                     context.manifest.request_push();
                 }
-                if sleep_or_stop(&mut stop_rx, POLL_INTERVAL).await {
+                if sleep_or_stop(&mut stop_rx, poll_interval).await {
                     return;
                 }
                 continue;
             }
             Ok(Err(error)) => {
-                log::warn!("[relay-inbox] 取队失败，{POLL_INTERVAL:?} 后再试: {error}");
-                if sleep_or_stop(&mut stop_rx, POLL_INTERVAL).await {
+                log::warn!("[relay-inbox] 取队失败，{poll_interval:?} 后再试: {error}");
+                if sleep_or_stop(&mut stop_rx, poll_interval).await {
                     return;
                 }
                 continue;
             }
             Err(error) => {
                 log::warn!("[relay-inbox] 取队任务异常: {error}");
-                if sleep_or_stop(&mut stop_rx, POLL_INTERVAL).await {
+                if sleep_or_stop(&mut stop_rx, poll_interval).await {
                     return;
                 }
                 continue;
@@ -395,7 +391,7 @@ async fn enqueue_sync_message(context: &RelayContext, msg: &SyncE3dFileMsg, msg_
         });
     }
     RelayStore::new(&context.paths.sqlite).record_ledger(skipped_rows).await;
-    let outcomes = enqueue_at(context.paths.sqlite.clone(), items).await;
+    let outcomes = enqueue_at(context.paths.sqlite.clone(), items, context.clock.now_utc()).await;
     let queued = outcomes
         .iter()
         .filter(|outcome| matches!(outcome, EnqueueOutcome::Queued { .. }))
@@ -552,7 +548,16 @@ pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, back
 
     context.activity.set_stage(&row.id, super::activity::Stage::Download);
     let started = std::time::Instant::now();
-    if let Err(error) = clone_to_incoming(&row.url, &path, &incoming, &row.id, &context.activity).await {
+    if let Err(error) = clone_to_incoming(
+        context.transfer.as_ref(),
+        &row.url,
+        &path,
+        &incoming,
+        &row.id,
+        &context.activity,
+    )
+    .await
+    {
         let _ = tokio::fs::remove_file(&incoming).await;
         let detail = super::text::redact_url_queries(&format!("{error:#}"));
         return LandOutcome::Retry {
@@ -586,7 +591,10 @@ pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, back
     context.activity.set_stage(&row.id, super::activity::Stage::Swap);
     let swap_path = path.clone();
     let swap_incoming = incoming.clone();
-    let swapped = tokio::task::spawn_blocking(move || swap_in_place(&swap_path, &swap_incoming, backup_keep)).await;
+    let swap_now = context.clock.now_utc();
+    let swapped =
+        tokio::task::spawn_blocking(move || swap_in_place(&swap_path, &swap_incoming, backup_keep, swap_now))
+            .await;
     match swapped {
         Ok(Ok(backup)) => {
             if let Some(backup) = backup {
@@ -651,39 +659,32 @@ pub(crate) fn incoming_path(path: &Path) -> PathBuf {
 }
 
 async fn clone_to_incoming(
+    transfer: &dyn ArchiveTransfer,
     url: &str,
     seed: &Path,
     incoming: &Path,
     inbox_id: &str,
     activity: &ActivityTracker,
 ) -> anyhow::Result<()> {
-    use super::cba::{CloneOptions, CloneProgress, InputArchive, execute_clone};
-
-    let mut opts = CloneOptions::new_remote(url, incoming)?;
-    opts.seed_output = false;
-    opts.force_create = true;
-    opts.verify_output = true;
-    if seed.is_file() {
-        opts.seed_files.push(seed.to_path_buf());
-    }
-    if let InputArchive::Remote(input) = &mut opts.input_archive {
-        input.retries = 1;
-        input.retry_delay = Duration::from_secs(2);
-        input.receive_timeout = Some(Duration::from_secs(300));
-    }
     let inbox_id = inbox_id.to_string();
     let tracker = activity.clone();
-    opts.progress = CloneProgress::with_callback(Arc::new(move |done, total| {
+    let progress: Arc<dyn Fn(u64, Option<u64>) + Send + Sync> = Arc::new(move |done, total| {
         tracker.set_bytes(&inbox_id, done, total);
-    }));
-    execute_clone(opts).await.map(|_| ())
+    });
+    let seed_opt = seed.is_file().then_some(seed);
+    transfer.download_to_file(url, seed_opt, incoming, progress).await
 }
 
-pub(crate) fn swap_in_place(path: &Path, incoming: &Path, keep: usize) -> std::io::Result<Option<PathBuf>> {
+pub(crate) fn swap_in_place(
+    path: &Path,
+    incoming: &Path,
+    keep: usize,
+    now: DateTime<Utc>,
+) -> std::io::Result<Option<PathBuf>> {
     let _window = super::landing::WindowGuard::open(path);
     let backup = if path.exists() {
         let old_sesno = verify::latest_sesno_of(path);
-        let backup = backup_path(path, old_sesno);
+        let backup = backup_path(path, old_sesno, now);
         std::fs::rename(path, &backup)?;
         Some(backup)
     } else {
@@ -699,14 +700,14 @@ pub(crate) fn swap_in_place(path: &Path, incoming: &Path, keep: usize) -> std::i
     Ok(backup)
 }
 
-fn backup_path(path: &Path, sesno: Option<u32>) -> PathBuf {
+fn backup_path(path: &Path, sesno: Option<u32>, now: DateTime<Utc>) -> PathBuf {
     let base = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let candidate = match sesno {
         Some(sesno) => path.with_file_name(format!("{base}.bak.s{sesno}")),
-        None => path.with_file_name(format!("{base}.bak.{}", Utc::now().timestamp())),
+        None => path.with_file_name(format!("{base}.bak.{}", now.timestamp())),
     };
     if candidate.exists() {
-        path.with_file_name(format!("{base}.bak.{}", Utc::now().timestamp_millis()))
+        path.with_file_name(format!("{base}.bak.{}", now.timestamp_millis()))
     } else {
         candidate
     }
@@ -777,6 +778,7 @@ pub(crate) fn decide_local_ahead(local: u32, declared: u32, watermark: Option<u3
 // 订阅循环与同步消息处理
 
 pub(crate) async fn poll_sync_e3d_mqtt_events_with_stop(
+    mqtt_bus: Arc<dyn MqttBus>,
     shared: SharedContext,
     initial_backoff_ms: u64,
     max_backoff_ms: u64,
@@ -784,8 +786,6 @@ pub(crate) async fn poll_sync_e3d_mqtt_events_with_stop(
     sub_reporter: Option<SubReporter>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    use rumqttc::{Event::Incoming, Packet, QoS};
-
     let mut backoff = initial_backoff_ms.max(100);
     let max_backoff = max_backoff_ms.max(backoff);
     loop {
@@ -793,38 +793,36 @@ pub(crate) async fn poll_sync_e3d_mqtt_events_with_stop(
             return;
         }
         let identity = shared.current().identity();
-        let mut mqtt = new_mqtt_inst_for(&identity, "sub", true);
         let sync_topic = protocol::sync_topic(&identity.group_id);
         let manifest_filter = protocol::manifest_filter(&identity.group_id);
         let manifest_prefix = protocol::manifest_prefix(&identity.group_id);
-        let topics = [(sync_topic.as_str(), QoS::ExactlyOnce), (manifest_filter.as_str(), QoS::AtLeastOnce)];
-        for (topic, qos) in topics {
-            if mqtt.client.subscribe(topic, qos).await.is_err()
-                && let Some(reporter) = &conn_reporter
-            {
-                reporter.suback_rejected();
+        let topics = vec![(sync_topic, true), (manifest_filter, false)];
+        let stream = mqtt_bus
+            .open_subscriber(&identity, topics, true, conn_reporter.clone(), sub_reporter.clone())
+            .await;
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                if let Some(reporter) = &conn_reporter {
+                    reporter.error(&error);
+                }
+                log::error!("MQTT 文件订阅连接建立失败: {error}");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            return;
+                        }
+                    }
+                }
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+                continue;
             }
-        }
+        };
         loop {
-            let ev = tokio::select! {
-                ev = mqtt.el.poll() => ev,
-                changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
-                        return;
-                    }
-                    continue;
-                }
-            };
-            match ev {
-                Ok(Incoming(Packet::ConnAck(_))) => {
-                    if let Some(reporter) = &conn_reporter {
-                        reporter.connack();
-                    }
-                }
-                Ok(Incoming(Packet::Publish(message))) => {
-                    if let Some(reporter) = &sub_reporter {
-                        reporter.message_received();
-                    }
+            match stream.next_message(&mut stop_rx).await {
+                None => return,
+                Some(Ok(message)) => {
                     let context = shared.current();
                     if message.topic.starts_with(manifest_prefix.as_str()) {
                         handle_incoming_manifest(&context, &message.topic, &message.payload).await;
@@ -833,21 +831,7 @@ pub(crate) async fn poll_sync_e3d_mqtt_events_with_stop(
                     }
                     backoff = initial_backoff_ms.max(100);
                 }
-                Ok(Incoming(Packet::SubAck(ack))) => {
-                    if ack
-                        .return_codes
-                        .iter()
-                        .any(|code| matches!(code, rumqttc::SubscribeReasonCode::Failure))
-                        && let Some(reporter) = &conn_reporter
-                    {
-                        reporter.suback_rejected();
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    if let Some(reporter) = &conn_reporter {
-                        reporter.error(&format!("{error}"));
-                    }
+                Some(Err(error)) => {
                     log::error!("MQTT 文件订阅连接异常: {error}");
                     break;
                 }
@@ -1010,7 +994,15 @@ pub(crate) async fn handle_incoming_manifest(context: &RelayContext, topic: &str
             context.conflicts.record_dbnums_overlap(&manifest.location, &overlap);
         }
     }
-    store_peer_at(context.paths.sqlite.clone(), &context.conflicts, &manifest, payload, rejected.as_deref()).await;
+    store_peer_at(
+        context.paths.sqlite.clone(),
+        &context.conflicts,
+        &manifest,
+        payload,
+        rejected.as_deref(),
+        context.clock.now_utc(),
+    )
+    .await;
     if let Some(reason) = rejected {
         log::warn!("relay-manifest 来自 {} 的清单被拒收: {reason}", manifest.location);
         return;
@@ -1046,6 +1038,7 @@ async fn store_peer_at(
     manifest: &Manifest,
     payload: &[u8],
     rejected: Option<&str>,
+    now: DateTime<Utc>,
 ) {
     let location = manifest.location.clone();
     let text = String::from_utf8_lossy(payload).to_string();
@@ -1056,7 +1049,7 @@ async fn store_peer_at(
     let result = tokio::task::spawn_blocking(move || {
         let store = RelayStore::new(&sqlite_path);
         let prev = store
-            .upsert_peer(&location, &text, outcome, detail.as_deref(), Utc::now())
+            .upsert_peer(&location, &text, outcome, detail.as_deref(), now)
             .map_err(|e| e.to_string())?;
         if let Some(body) = prev
             && let Ok(previous) = serde_json::from_str::<Manifest>(&body)
@@ -1213,7 +1206,7 @@ pub(crate) async fn reconcile(context: &RelayContext, manifest: &Manifest) -> us
             );
         }
     }
-    enqueue_at(context.paths.sqlite.clone(), items)
+    enqueue_at(context.paths.sqlite.clone(), items, context.clock.now_utc())
         .await
         .iter()
         .filter(|o| matches!(o, EnqueueOutcome::Queued { .. } | EnqueueOutcome::Refreshed { .. }))
@@ -1797,16 +1790,16 @@ mod tests {
         std::fs::write(&path, b"old").unwrap();
         let incoming = incoming_path(&path);
         std::fs::write(&incoming, b"new").unwrap();
-        let backup = swap_in_place(&path, &incoming, 2).unwrap().unwrap();
+        let backup = swap_in_place(&path, &incoming, 2, ts(0)).unwrap().unwrap();
         assert!(!super::super::landing::is_active(&path));
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(std::fs::read(&backup).unwrap(), b"old");
         assert!(!incoming.exists());
 
-        for content in [b"v3".as_slice(), b"v4".as_slice()] {
+        for (step, content) in [b"v3".as_slice(), b"v4".as_slice()].into_iter().enumerate() {
             std::thread::sleep(Duration::from_millis(1100));
             std::fs::write(&incoming, content).unwrap();
-            swap_in_place(&path, &incoming, 2).unwrap();
+            swap_in_place(&path, &incoming, 2, ts(10 + step as i64)).unwrap();
         }
         let backups = std::fs::read_dir(dir.path())
             .unwrap()
@@ -1815,7 +1808,7 @@ mod tests {
         assert_eq!(backups, 2);
         assert_eq!(std::fs::read(&path).unwrap(), b"v4");
         let before = std::fs::read(&path).unwrap();
-        assert_eq!(swap_in_place(&path, &incoming, 2).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(swap_in_place(&path, &incoming, 2, ts(20)).unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert!(!super::super::landing::is_active(&path));
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
@@ -1830,12 +1823,12 @@ mod tests {
         assert!(std::fs::write(&path, b"x").is_err());
         let incoming = incoming_path(&path);
         std::fs::write(&incoming, b"v2").unwrap();
-        let backup = swap_in_place(&path, &incoming, 1).unwrap().unwrap();
+        let backup = swap_in_place(&path, &incoming, 1, ts(0)).unwrap().unwrap();
         set_readonly(&path, true);
         assert!(is_readonly(&backup));
         std::thread::sleep(Duration::from_millis(1100));
         std::fs::write(&incoming, b"v3").unwrap();
-        swap_in_place(&path, &incoming, 1).unwrap();
+        swap_in_place(&path, &incoming, 1, ts(5)).unwrap();
         let backups: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".bak."))
@@ -1934,7 +1927,7 @@ mod tests {
             msg_timestamp: None,
             target_path: Some(target.display().to_string()),
         };
-        let outcomes = enqueue_at(paths.sqlite.clone(), vec![item]).await;
+        let outcomes = enqueue_at(paths.sqlite.clone(), vec![item], ts(0)).await;
         let EnqueueOutcome::Queued { id, .. } = &outcomes[0] else { panic!("{outcomes:?}") };
         let row = list_at(paths.sqlite.clone(), None, 10).await.unwrap().into_iter().find(|r| &r.id == id).unwrap();
         let config = Arc::new(RelayConfig::for_test("scb-main", "site-a"));
@@ -1942,7 +1935,7 @@ mod tests {
         let outcome = land_inbox_item(&context, &row, 2).await;
         let LandOutcome::Retry { error, .. } = &outcome else { panic!("{outcome:?}") };
         assert!(!error.contains("SENTINEL_TOKEN") && !error.contains("t="), "{error}");
-        settle_at(paths.sqlite.clone(), row, outcome, 12, Utc::now()).await;
+        settle_at(paths.sqlite.clone(), row, outcome, 12, ts(1)).await;
         let rows = list_at(paths.sqlite.clone(), None, 10).await.unwrap();
         let settled = rows.iter().find(|r| &r.id == id).unwrap();
         let last_err = settled.last_error.as_deref().unwrap_or("");

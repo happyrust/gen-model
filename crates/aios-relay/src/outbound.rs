@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -19,7 +19,7 @@ use super::store::{
     ChangeEntry, DiffStatus, DiffTally, Direction, LedgerRow, MAX_CHANGES_PER_ROW, RelayStore,
     VerifyStatus, Watermark,
 };
-use super::transport::new_mqtt_inst_for;
+use super::transport::{MqttBus, MqttPublishPort};
 use super::verify;
 
 /// 发布端每个库保留的版本化 CBA 个数（`<name>.s<sesno>.cba`）。
@@ -199,8 +199,7 @@ pub(crate) fn prune_cba_versions(dir: &Path, file_name: &str, just_written: &str
 }
 
 pub(crate) struct MqttFilePublisher {
-    client: rumqttc::AsyncClient,
-    event_loop: tokio::task::JoinHandle<()>,
+    port: Box<dyn MqttPublishPort>,
     config: Arc<RelayConfig>,
     paths: RelayPaths,
     clock: Arc<dyn Clock>,
@@ -208,34 +207,15 @@ pub(crate) struct MqttFilePublisher {
 
 impl MqttFilePublisher {
     pub fn start_with_reporter(
+        bus: &dyn MqttBus,
         config: Arc<RelayConfig>,
         paths: RelayPaths,
         reporter: Option<ConnReporter>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         let identity = MqttIdentity::from_config(&config);
-        let mut mqtt = new_mqtt_inst_for(&identity, "pub", false);
-        let client = mqtt.client.clone();
-        let event_loop = tokio::spawn(async move {
-            loop {
-                match mqtt.el.poll().await {
-                    Ok(rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))) => {
-                        if let Some(reporter) = &reporter {
-                            reporter.connack();
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        if let Some(reporter) = &reporter {
-                            reporter.error(&format!("{error}"));
-                        }
-                        log::error!("MQTT 文件发布连接异常: {error}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-            }
-        });
-        Self { client, event_loop, config, paths, clock }
+        let port = bus.open_publisher(&identity, false, reporter);
+        Self { port, config, paths, clock }
     }
 
     pub async fn publish_json<T: serde::Serialize>(
@@ -245,13 +225,12 @@ impl MqttFilePublisher {
         set_sig: impl FnOnce(&mut T, String),
         retain: bool,
     ) -> anyhow::Result<Vec<u8>> {
-        use rumqttc::QoS;
         if let Some(secret) = self.config.shared_secret_opt() {
             let sig = protocol::sign(payload, secret);
             set_sig(payload, sig);
         }
         let bytes = serde_json::to_vec(payload)?;
-        self.client.publish(topic, QoS::ExactlyOnce, retain, bytes.clone()).await?;
+        self.port.publish(topic.to_string(), retain, bytes.clone()).await?;
         Ok(bytes)
     }
 
@@ -260,7 +239,8 @@ impl MqttFilePublisher {
             return Ok(());
         }
         let archives_url = self.config.archives_url();
-        let now_secs = self.clock.now_utc().timestamp().max(0) as u64;
+        let now = self.clock.now_utc();
+        let now_secs = now.timestamp().max(0) as u64;
         let mut file_names = Vec::new();
         let mut file_hashes = Vec::new();
         let mut file_sesnos = Vec::new();
@@ -300,12 +280,13 @@ impl MqttFilePublisher {
         if file_names.is_empty() {
             return Ok(());
         }
-        let mut payload = SyncE3dFileMsg::new(
+        let mut payload = SyncE3dFileMsg::new_at(
             file_names,
             file_hashes,
             archives_url,
             self.config.location.clone(),
             self.config.group_id.clone(),
+            now.to_rfc3339(),
         );
         payload.file_sesnos = file_sesnos;
         payload.file_urls = file_urls;
@@ -342,14 +323,6 @@ impl MqttFilePublisher {
         Ok(())
     }
 }
-
-impl Drop for MqttFilePublisher {
-    fn drop(&mut self) {
-        self.event_loop.abort();
-    }
-}
-
-// 实例级发布调度与状态协调
 
 #[derive(Debug, Default)]
 struct ManifestCoordinatorInner {
@@ -407,7 +380,7 @@ impl ManifestCoordinator {
 
 #[derive(Debug, Default)]
 pub(crate) struct PublishState {
-    pub last_published: Option<Instant>,
+    pub last_published: Option<DateTime<Utc>>,
     pub last_published_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub owned_count: usize,
@@ -422,13 +395,13 @@ pub struct PublishSnapshot {
 }
 
 impl PublishState {
-    pub fn due(&self, interval_secs: u64, force: bool) -> bool {
+    pub fn due(&self, interval_secs: u64, force: bool, now: DateTime<Utc>) -> bool {
         if force {
             return true;
         }
         match self.last_published {
             None => true,
-            Some(at) => at.elapsed() >= Duration::from_secs(interval_secs.max(10)),
+            Some(at) => (now - at) >= chrono::Duration::seconds(interval_secs.max(10) as i64),
         }
     }
 }
@@ -444,7 +417,7 @@ async fn maybe_publish_manifest(
     now: DateTime<Utc>,
 ) {
     let held_changed = coordinator.take_held_changed();
-    if !state.due(config.manifest_interval_secs, force || held_changed) {
+    if !state.due(config.manifest_interval_secs, force || held_changed, now) {
         return;
     }
     match build_manifest(config, paths, roots, now).await {
@@ -455,7 +428,7 @@ async fn maybe_publish_manifest(
                 .await
             {
                 Ok(_) => {
-                    state.last_published = Some(Instant::now());
+                    state.last_published = Some(now);
                     state.last_published_at = Some(now);
                     state.last_error = None;
                     state.owned_count = manifest.owned.len();
@@ -607,6 +580,8 @@ pub(crate) struct RelaySyncOptions {
     pub manifest: ManifestCoordinator,
     pub probe_cache: ProbeCacheHandle,
     pub clock: Arc<dyn Clock>,
+    pub mqtt_bus: Arc<dyn MqttBus>,
+    pub detect_interval_override: Option<Duration>,
     pub once: bool,
     pub publisher: Option<ConnReporter>,
     pub watch: Option<WatchReporter>,
@@ -667,6 +642,8 @@ pub(crate) async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result
         manifest,
         probe_cache,
         clock,
+        mqtt_bus,
+        detect_interval_override,
         once,
         publisher: conn_reporter,
         watch: watch_reporter,
@@ -674,6 +651,7 @@ pub(crate) async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result
     } = options;
     let identity = MqttIdentity::from_config(&config);
     let publisher = MqttFilePublisher::start_with_reporter(
+        mqtt_bus.as_ref(),
         Arc::clone(&config),
         paths.clone(),
         conn_reporter,
@@ -697,6 +675,7 @@ pub(crate) async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result
             return Ok(());
         }
         let interval = config.detect_interval_secs.max(1);
+        let sleep_dur = detect_interval_override.unwrap_or_else(|| Duration::from_secs(interval));
         if let Some(reporter) = &watch_reporter {
             reporter.set_interval(interval);
         }
@@ -754,7 +733,7 @@ pub(crate) async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result
             }
         };
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
             _ = manifest.wait_push_request() => {
                 log::info!("relay-sync 收到 relay/push，提前进入下一轮并重发清单");
                 push_requested = true;
@@ -1154,22 +1133,25 @@ mod tests {
     #[test]
     fn held_change_forces_exactly_one_publish() {
         let coordinator = ManifestCoordinator::default();
+        let now = Utc::now();
         let mut state = PublishState::default();
-        state.last_published = Some(Instant::now());
-        assert!(!state.due(300, coordinator.take_held_changed()));
+        state.last_published = Some(now);
+        assert!(!state.due(300, coordinator.take_held_changed(), now));
         coordinator.note_held_changed();
         coordinator.note_held_changed();
-        assert!(state.due(300, coordinator.take_held_changed()));
+        assert!(state.due(300, coordinator.take_held_changed(), now));
         assert!(!coordinator.take_held_changed());
     }
 
     #[test]
     fn publish_state_due_logic() {
+        let t0 = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let mut state = PublishState::default();
-        assert!(state.due(300, false));
-        state.last_published = Some(Instant::now());
-        assert!(!state.due(300, false));
-        assert!(state.due(300, true));
+        assert!(state.due(300, false, t0));
+        state.last_published = Some(t0);
+        assert!(!state.due(300, false, t0 + chrono::Duration::seconds(299)));
+        assert!(state.due(300, false, t0 + chrono::Duration::seconds(300)));
+        assert!(state.due(300, true, t0));
     }
 
     #[test]

@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use super::clock::now_rfc3339;
 use super::protocol::client_id;
 
 pub fn is_ident(value: &str) -> bool {
@@ -128,8 +127,13 @@ pub fn load_state(path: &Path) -> Option<IntentFile> {
     Some(parsed)
 }
 
+#[cfg(test)]
 pub fn store_state(path: &Path, intent: Intent) -> std::io::Result<()> {
-    let body = IntentFile { version: 1, intent, changed_at: now_rfc3339() };
+    store_state_at(path, intent, chrono::Utc::now())
+}
+
+pub fn store_state_at(path: &Path, intent: Intent, now: chrono::DateTime<chrono::Utc>) -> std::io::Result<()> {
+    let body = IntentFile { version: 1, intent, changed_at: now.to_rfc3339() };
     let bytes = serde_json::to_vec(&body).map_err(std::io::Error::other)?;
     atomic_write(path, &bytes)
 }
