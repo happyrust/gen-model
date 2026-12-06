@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
-use aios_core::SUL_DB;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use dashmap::DashMap;
@@ -15,7 +14,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use tokio::sync::Mutex;
 
-use super::store::{DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, ensure_rule_check_schema};
+use super::store::{DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, RuleCheckStore};
 use super::{RULES, attr_rules, bran_rules, room_rules, rule_supports_threshold_override};
 
 pub const MAX_THRESHOLD_MM: f64 = 1_000_000.0;
@@ -284,34 +283,10 @@ pub fn validate_and_normalize_overrides(
     Ok(clean)
 }
 
-// SurrealDB CRUD（均提供 `*_on` 供 `mem://` 单测实跑）
+// SurrealDB CRUD（经由 `RuleCheckStore` 统一提供，支持 `mem://` 单测实跑）
 
 const PACK_PROJECTION: &str = "project, revision, checksum, active, overrides, actor, comment, \
     rollback_from_revision, created_at";
-
-pub async fn get_active_rule_pack(project: &str) -> Result<RulePackRecord> {
-    ensure_rule_check_schema().await?;
-    get_active_rule_pack_on(&SUL_DB, project).await
-}
-
-pub async fn get_active_rule_pack_on(db: &Surreal<Any>, project: &str) -> Result<RulePackRecord> {
-    let proj = project.trim();
-    let sql = format!(
-        "SELECT * FROM (\
-            SELECT id, {PACK_PROJECTION} FROM rule_check_packs \
-            WHERE project = $project AND active = true\
-         ) ORDER BY revision DESC, id DESC LIMIT 1;"
-    );
-    let mut resp = db
-        .query(sql)
-        .bind(("project", proj.to_string()))
-        .await.context("select active rule_check_packs")?.check().context("check select active rule_check_packs")?;
-    let rows: Vec<RulePackRecord> = resp.take(0).context("decode active RulePackRecord")?;
-    Ok(rows
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| RulePackRecord::builtin_default(proj)))
-}
 
 async fn get_revision_on(db: &Surreal<Any>, project: &str, revision: u64) -> Result<Option<RulePackRecord>> {
     let sql = format!(
@@ -344,46 +319,6 @@ async fn latest_revision_number_on(db: &Surreal<Any>, project: &str) -> Result<u
     }
     let rows: Vec<RevRow> = resp.take(0).context("decode RevRow")?;
     Ok(rows.into_iter().next().map(|r| r.revision).unwrap_or(0))
-}
-
-pub async fn list_rule_pack_revisions(project: &str, limit: usize, offset: usize) -> Result<RulePackRevisionPage> {
-    ensure_rule_check_schema().await?;
-    list_rule_pack_revisions_on(&SUL_DB, project, limit, offset).await
-}
-
-pub async fn list_rule_pack_revisions_on(
-    db: &Surreal<Any>,
-    project: &str,
-    limit: usize,
-    offset: usize,
-) -> Result<RulePackRevisionPage> {
-    let proj = project.trim().to_string();
-    let lim = if limit == 0 {
-        DEFAULT_PAGE_LIMIT
-    } else {
-        limit.min(MAX_PAGE_LIMIT)
-    };
-    let count_sql = "RETURN array::len((SELECT VALUE id FROM rule_check_packs WHERE project = $project));";
-    let Ok(offset_i64) = i64::try_from(offset) else {
-        let mut resp = db
-            .query(count_sql).bind(("project", proj.clone())).await.context("count rule_check_packs")?.check()?;
-        let total: usize = resp.take::<Option<usize>>(0)?.unwrap_or(0);
-        return Ok(RulePackRevisionPage { project: proj, total, limit: lim, offset, items: Vec::new(), });
-    };
-    let page_sql = format!(
-        "SELECT * FROM (\
-            SELECT id, {PACK_PROJECTION} FROM rule_check_packs WHERE project = $project\
-         ) ORDER BY revision DESC, id DESC LIMIT $limit START $offset;"
-    );
-    let mut resp = db
-        .query(format!("{count_sql}\n{page_sql}"))
-        .bind(("project", proj.clone()))
-        .bind(("limit", lim as i64))
-        .bind(("offset", offset_i64))
-        .await.context("list rule_check_packs revisions")?.check().context("check list rule_check_packs revisions")?;
-    let total: usize = resp.take::<Option<usize>>(0).context("decode rule_check_packs total")?.unwrap_or(0);
-    let items: Vec<RulePackRecord> = resp.take(1).context("decode rule_check_packs page")?;
-    Ok(RulePackRevisionPage { project: proj, total, limit: lim, offset, items, })
 }
 
 fn project_write_lock(project: &str) -> Arc<Mutex<()>> {
@@ -460,86 +395,131 @@ async fn append_revision_cas_on(
     Ok(record)
 }
 
-pub async fn save_rule_pack(input: SaveRulePackInput) -> Result<RulePackRecord, GovernanceError> {
-    ensure_rule_check_schema().await?;
-    save_rule_pack_on(&SUL_DB, input).await
-}
-
-pub async fn save_rule_pack_on(
-    db: &Surreal<Any>,
-    input: SaveRulePackInput,
-) -> Result<RulePackRecord, GovernanceError> {
-    let project = input.project.trim().to_string();
-    let actor = input.actor.trim().to_string();
-    if project.is_empty() || actor.is_empty() {
-        return Err(GovernanceError::BadRequest("project 与 actor 不能为空".to_string()));
+impl RuleCheckStore {
+    pub async fn get_active_rule_pack(&self, project: &str) -> Result<RulePackRecord> {
+        let db = self.conn().await?;
+        let proj = project.trim();
+        let sql = format!(
+            "SELECT * FROM (\
+                SELECT id, {PACK_PROJECTION} FROM rule_check_packs \
+                WHERE project = $project AND active = true\
+             ) ORDER BY revision DESC, id DESC LIMIT 1;"
+        );
+        let mut resp = db
+            .query(sql)
+            .bind(("project", proj.to_string()))
+            .await.context("select active rule_check_packs")?.check().context("check select active rule_check_packs")?;
+        let rows: Vec<RulePackRecord> = resp.take(0).context("decode active RulePackRecord")?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| RulePackRecord::builtin_default(proj)))
     }
-    let normalized = validate_and_normalize_overrides(&input.overrides).map_err(GovernanceError::BadRequest)?;
-    append_revision_cas_on(
-        db,
-        &project,
-        input.expected_revision,
-        normalized,
-        actor,
-        input.comment.trim().to_string(),
-        None,
-    )
-    .await
-}
 
-pub async fn rollback_rule_pack(input: RollbackRulePackInput) -> Result<RulePackRecord, GovernanceError> {
-    ensure_rule_check_schema().await?;
-    rollback_rule_pack_on(&SUL_DB, input).await
-}
-
-pub async fn rollback_rule_pack_on(
-    db: &Surreal<Any>,
-    input: RollbackRulePackInput,
-) -> Result<RulePackRecord, GovernanceError> {
-    let project = input.project.trim().to_string();
-    let actor = input.actor.trim().to_string();
-    if project.is_empty() || actor.is_empty() {
-        return Err(GovernanceError::BadRequest("project 与 actor 不能为空".to_string()));
-    }
-    let target_overrides = if input.target_revision == 0 {
-        BTreeMap::new()
-    } else {
-        let Some(target) = get_revision_on(db, &project, input.target_revision).await? else {
-            return Err(GovernanceError::NotFound(format!(
-                "项目 {project} 不存在规则包修订 revision={}",
-                input.target_revision
-            )));
+    pub async fn list_rule_pack_revisions(
+        &self,
+        project: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<RulePackRevisionPage> {
+        let db = self.conn().await?;
+        let proj = project.trim().to_string();
+        let lim = if limit == 0 {
+            DEFAULT_PAGE_LIMIT
+        } else {
+            limit.min(MAX_PAGE_LIMIT)
         };
-        target.overrides
-    };
-    let comment = if input.comment.trim().is_empty() {
-        format!("rollback to revision {}", input.target_revision)
-    } else {
-        input.comment.trim().to_string()
-    };
-    append_revision_cas_on(
-        db,
-        &project,
-        input.expected_revision,
-        target_overrides,
-        actor,
-        comment,
-        Some(input.target_revision),
-    )
-    .await
+        let count_sql = "RETURN array::len((SELECT VALUE id FROM rule_check_packs WHERE project = $project));";
+        let Ok(offset_i64) = i64::try_from(offset) else {
+            let mut resp = db
+                .query(count_sql).bind(("project", proj.clone())).await.context("count rule_check_packs")?.check()?;
+            let total: usize = resp.take::<Option<usize>>(0)?.unwrap_or(0);
+            return Ok(RulePackRevisionPage { project: proj, total, limit: lim, offset, items: Vec::new(), });
+        };
+        let page_sql = format!(
+            "SELECT * FROM (\
+                SELECT id, {PACK_PROJECTION} FROM rule_check_packs WHERE project = $project\
+             ) ORDER BY revision DESC, id DESC LIMIT $limit START $offset;"
+        );
+        let mut resp = db
+            .query(format!("{count_sql}\n{page_sql}"))
+            .bind(("project", proj.clone()))
+            .bind(("limit", lim as i64))
+            .bind(("offset", offset_i64))
+            .await.context("list rule_check_packs revisions")?.check().context("check list rule_check_packs revisions")?;
+        let total: usize = resp.take::<Option<usize>>(0).context("decode rule_check_packs total")?.unwrap_or(0);
+        let items: Vec<RulePackRecord> = resp.take(1).context("decode rule_check_packs page")?;
+        Ok(RulePackRevisionPage { project: proj, total, limit: lim, offset, items, })
+    }
+
+    pub async fn save_rule_pack(&self, input: SaveRulePackInput) -> Result<RulePackRecord, GovernanceError> {
+        let db = self.conn().await?;
+        let project = input.project.trim().to_string();
+        let actor = input.actor.trim().to_string();
+        if project.is_empty() || actor.is_empty() {
+            return Err(GovernanceError::BadRequest("project 与 actor 不能为空".to_string()));
+        }
+        let normalized = validate_and_normalize_overrides(&input.overrides).map_err(GovernanceError::BadRequest)?;
+        append_revision_cas_on(
+            db,
+            &project,
+            input.expected_revision,
+            normalized,
+            actor,
+            input.comment.trim().to_string(),
+            None,
+        )
+        .await
+    }
+
+    pub async fn rollback_rule_pack(&self, input: RollbackRulePackInput) -> Result<RulePackRecord, GovernanceError> {
+        let db = self.conn().await?;
+        let project = input.project.trim().to_string();
+        let actor = input.actor.trim().to_string();
+        if project.is_empty() || actor.is_empty() {
+            return Err(GovernanceError::BadRequest("project 与 actor 不能为空".to_string()));
+        }
+        let target_overrides = if input.target_revision == 0 {
+            BTreeMap::new()
+        } else {
+            let Some(target) = get_revision_on(db, &project, input.target_revision).await? else {
+                return Err(GovernanceError::NotFound(format!(
+                    "项目 {project} 不存在规则包修订 revision={}",
+                    input.target_revision
+                )));
+            };
+            target.overrides
+        };
+        let comment = if input.comment.trim().is_empty() {
+            format!("rollback to revision {}", input.target_revision)
+        } else {
+            input.comment.trim().to_string()
+        };
+        append_revision_cas_on(
+            db,
+            &project,
+            input.expected_revision,
+            target_overrides,
+            actor,
+            comment,
+            Some(input.target_revision),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::apply_rule_check_schema_on;
+    use crate::store::RuleCheckStore;
     use surrealdb::engine::any::connect;
 
-    async fn fresh_mem_db(label: &str) -> Surreal<Any> {
+    async fn fresh_mem_store(label: &str) -> RuleCheckStore {
         let db = connect("mem://").await.expect("mem surreal");
         db.use_ns("rule_check_governance_test").use_db(label).await.unwrap();
-        apply_rule_check_schema_on(&db).await.unwrap();
-        db
+        let store = RuleCheckStore::new(db);
+        store.apply_schema().await.unwrap();
+        store
     }
 
     #[test]
@@ -589,8 +569,8 @@ mod tests {
 
     #[tokio::test]
     async fn rule_pack_cas_save_history_and_rollback_work_on_mem_surreal() {
-        let db = fresh_mem_db("cas_rollback").await;
-        let initial = get_active_rule_pack_on(&db, "AMS").await.unwrap();
+        let store = fresh_mem_store("cas_rollback").await;
+        let initial = store.get_active_rule_pack("AMS").await.unwrap();
         assert_eq!(initial.revision, 0);
         assert!(initial.overrides.is_empty());
 
@@ -609,8 +589,7 @@ mod tests {
             "hyd-007".to_string(),
             RuleOverride { enabled: Some(false),..Default::default() },
         );
-        let rev1 = save_rule_pack_on(
-            &db,
+        let rev1 = store.save_rule_pack(
             SaveRulePackInput {
                 project: "AMS".to_string(),
                 expected_revision: 0,
@@ -622,8 +601,7 @@ mod tests {
         .await.unwrap();
         assert_eq!(rev1.revision, 1);
         assert!(rev1.checksum.starts_with("sha256:"));
-        let stale = save_rule_pack_on(
-            &db,
+        let stale = store.save_rule_pack(
             SaveRulePackInput {
                 project: "AMS".to_string(),
                 expected_revision: 0,
@@ -642,8 +620,7 @@ mod tests {
             "layout-001".to_string(),
             RuleOverride { threshold_mm: Some(200.0),..Default::default() },
         );
-        let rev2 = save_rule_pack_on(
-            &db,
+        let rev2 = store.save_rule_pack(
             SaveRulePackInput {
                 project: "AMS".to_string(),
                 expected_revision: 1,
@@ -655,8 +632,7 @@ mod tests {
         .await.unwrap();
         assert_eq!(rev2.revision, 2);
         assert_ne!(rev2.checksum, rev1.checksum);
-        let rev3 = rollback_rule_pack_on(
-            &db,
+        let rev3 = store.rollback_rule_pack(
             RollbackRulePackInput {
                 project: "AMS".to_string(),
                 expected_revision: 2,
@@ -669,16 +645,15 @@ mod tests {
         assert_eq!(rev3.revision, 3);
         assert_eq!(rev3.rollback_from_revision, Some(1));
         assert_eq!(rev3.checksum, rev1.checksum);
-        assert_eq!(get_active_rule_pack_on(&db, "AMS").await.unwrap().revision, 3);
-        let history = list_rule_pack_revisions_on(&db, "AMS", 10, 0).await.unwrap();
+        assert_eq!(store.get_active_rule_pack("AMS").await.unwrap().revision, 3);
+        let history = store.list_rule_pack_revisions("AMS", 10, 0).await.unwrap();
         assert_eq!(history.total, 3);
         assert_eq!(
             history.items.iter().map(|r| r.revision).collect::<Vec<_>>(),
             vec![3, 2, 1]
         );
         let (r_a, r_b) = tokio::join!(
-            save_rule_pack_on(
-                &db,
+            store.save_rule_pack(
                 SaveRulePackInput {
                     project: "AMS".to_string(),
                     expected_revision: 3,
@@ -687,8 +662,7 @@ mod tests {
                     comment: "race-a".to_string(),
                 }
             ),
-            save_rule_pack_on(
-                &db,
+            store.save_rule_pack(
                 SaveRulePackInput {
                     project: "AMS".to_string(),
                     expected_revision: 3,
@@ -703,17 +677,17 @@ mod tests {
             + usize::from(matches!(r_b, Err(GovernanceError::RevisionConflict { .. })));
         assert_eq!(ok_count, 1);
         assert_eq!(conflict_count, 1);
-        assert_eq!(get_active_rule_pack_on(&db, "AMS").await.unwrap().revision, 4);
-        let mut active_resp = db
+        assert_eq!(store.get_active_rule_pack("AMS").await.unwrap().revision, 4);
+        let mut active_resp = store.conn().await.unwrap()
             .query("SELECT VALUE revision FROM rule_check_packs WHERE project = 'AMS' AND active = true;")
             .await.unwrap().check().unwrap();
         let active_revs: Vec<u64> = active_resp.take(0).unwrap();
         assert_eq!(active_revs, vec![4]);
-        let after_race = list_rule_pack_revisions_on(&db, "AMS", 10, 0).await.unwrap();
+        let after_race = store.list_rule_pack_revisions("AMS", 10, 0).await.unwrap();
         assert_eq!(after_race.total, 4);
 
         // 6. 库侧确定性主键兜底：绕过应用层直接重插同 (project, revision) 必须被 SurrealDB 拒绝
-        let dup_res = db
+        let dup_res = store.conn().await.unwrap()
             .query("CREATE type::thing('rule_check_packs', ['AMS', 4]) CONTENT { project: 'AMS', revision: 4, active: false };")
             .await.unwrap().check();
         assert!(dup_res.is_err(), "duplicate deterministic PK must be rejected by SurrealDB");

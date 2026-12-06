@@ -2,12 +2,11 @@
 //! 设计不变量：
 //! - 豁免记录以 M2-1 确定性指纹 `v1:<24-hex>` 为唯一主键（`idx_rule_check_waivers_fingerprint UNIQUE`）；
 //! - 模型重算后若 `geom_hash` 变化或超过 `expires_at`，已批准（`accepted`）豁免自动失效转为 `stale`
-//! - 所有 SurrealDB 读写均提供 `*_on(db, ...)` 入口并在 `mem://` 上实跑验证。
+//! - 所有 SurrealDB 读写均经由 [`RuleCheckStore`] 执行并在 `mem://` 上实跑验证。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use aios_core::SUL_DB;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,8 +15,8 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use super::store::{
-    CheckRunFinding, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, StoredWitnessJson,
-    ensure_rule_check_schema, normalize_refno_key,
+    CheckRunFinding, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, RuleCheckStore, StoredWitnessJson,
+    normalize_refno_key,
 };
 
 /// 豁免四态生命周期状态机。
@@ -438,12 +437,23 @@ async fn append_audit_on(db: &Surreal<Any>, entry: &WaiverAuditEntry) -> Result<
     Ok(())
 }
 
-pub async fn get_waiver(fingerprint: &str) -> Result<Option<WaiverRecord>> {
-    ensure_rule_check_schema().await?;
-    get_waiver_on(&SUL_DB, fingerprint).await
+fn bind_waiver_filter<'a>(
+    mut q: surrealdb::method::Query<'a, Any>,
+    filter: &WaiverFilter,
+) -> surrealdb::method::Query<'a, Any> {
+    if let Some(status) = filter.status {
+        q = q.bind(("status", status));
+    }
+    if let Some(rule_id) = &filter.rule_id {
+        q = q.bind(("rule_id", rule_id.clone()));
+    }
+    if let Some(engine) = &filter.engine {
+        q = q.bind(("engine", engine.clone()));
+    }
+    q
 }
 
-pub async fn get_waiver_on(db: &Surreal<Any>, fingerprint: &str) -> Result<Option<WaiverRecord>> {
+async fn get_waiver_raw(db: &Surreal<Any>, fingerprint: &str) -> Result<Option<WaiverRecord>> {
     let sql = format!("SELECT {WAIVER_PROJECTION} FROM rule_check_waivers WHERE fingerprint = $fp LIMIT 1;");
     let mut resp = db
         .query(sql)
@@ -451,25 +461,6 @@ pub async fn get_waiver_on(db: &Surreal<Any>, fingerprint: &str) -> Result<Optio
         .await.context("select rule_check_waivers")?.check().context("check select rule_check_waivers")?;
     let rows: Vec<WaiverRecord> = resp.take(0).context("decode WaiverRecord")?;
     Ok(rows.into_iter().next())
-}
-
-pub async fn list_waiver_audit(fingerprint: &str) -> Result<Vec<WaiverAuditEntry>> {
-    ensure_rule_check_schema().await?;
-    list_waiver_audit_on(&SUL_DB, fingerprint).await
-}
-
-pub async fn list_waiver_audit_on(db: &Surreal<Any>, fingerprint: &str) -> Result<Vec<WaiverAuditEntry>> {
-    let sql = format!(
-        "SELECT * FROM (\
-            SELECT id, {AUDIT_PROJECTION} FROM rule_check_waiver_audit WHERE fingerprint = $fp\
-         ) ORDER BY at ASC, id ASC;"
-    );
-    let mut resp = db
-        .query(sql)
-        .bind(("fp", fingerprint.to_string()))
-        .await.context("select rule_check_waiver_audit")?.check().context("check select rule_check_waiver_audit")?;
-    let rows: Vec<WaiverAuditEntry> = resp.take(0).context("decode WaiverAuditEntry")?;
-    Ok(rows)
 }
 
 /// 豁免库显式领域错误（边界映射到 400 / 409 / 500）。
@@ -495,445 +486,436 @@ impl From<anyhow::Error> for WaiverError {
     fn from(err: anyhow::Error) -> Self { Self::Internal(err) }
 }
 
-pub async fn upsert_waiver(input: UpsertWaiverInput) -> Result<WaiverRecord, WaiverError> {
-    ensure_rule_check_schema().await?;
-    upsert_waiver_on(&SUL_DB, input).await
-}
-
-pub async fn upsert_waiver_on(db: &Surreal<Any>, input: UpsertWaiverInput) -> Result<WaiverRecord, WaiverError> {
-    let fp = validate_fingerprint_v1(&input.fingerprint).map_err(WaiverError::BadRequest)?;
-    let rule_id = input.rule_id.trim().to_string();
-    let engine = input.engine.trim().to_ascii_lowercase();
-    let geom_hash = input.geom_hash.trim().to_string();
-    let reason = input.reason.trim().to_string();
-    let actor = input.actor.trim().to_string();
-    if rule_id.is_empty() || engine.is_empty() || geom_hash.is_empty() || reason.is_empty() || actor.is_empty() {
-        return Err(WaiverError::BadRequest("rule_id / engine / geom_hash / reason / actor 均不能为空".to_string()));
+impl RuleCheckStore {
+    pub async fn get_waiver(&self, fingerprint: &str) -> Result<Option<WaiverRecord>> {
+        let db = self.conn().await?;
+        get_waiver_raw(db, fingerprint).await
     }
-    let expires_at = validate_optional_rfc3339(input.expires_at.as_deref()).map_err(WaiverError::BadRequest)?;
-    let incoming_task_id = input
-        .review_task_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let now = Utc::now().to_rfc3339();
 
-    if let Some(existing) = get_waiver_on(db, &fp).await? {
-        let from_status = existing.status;
-        let expected_updated_at = existing.updated_at.clone();
-        let updated = WaiverRecord {
-            fingerprint: fp.clone(),
-            rule_id,
-            engine,
-            status: WaiverStatus::UnderReview,
-            geom_hash: geom_hash.clone(),
-            reason: reason.clone(),
-            actor: actor.clone(),
-            reviewer: None,
-            review_note: None,
-            expires_at,
-            review_task_id: incoming_task_id.or(existing.review_task_id),
-            created_at: existing.created_at,
-            updated_at: now.clone(),
+    pub async fn list_waiver_audit(&self, fingerprint: &str) -> Result<Vec<WaiverAuditEntry>> {
+        let db = self.conn().await?;
+        let sql = format!(
+            "SELECT * FROM (\
+                SELECT id, {AUDIT_PROJECTION} FROM rule_check_waiver_audit WHERE fingerprint = $fp\
+             ) ORDER BY at ASC, id ASC;"
+        );
+        let mut resp = db
+            .query(sql)
+            .bind(("fp", fingerprint.to_string()))
+            .await.context("select rule_check_waiver_audit")?.check().context("check select rule_check_waiver_audit")?;
+        let rows: Vec<WaiverAuditEntry> = resp.take(0).context("decode WaiverAuditEntry")?;
+        Ok(rows)
+    }
+
+    pub async fn upsert_waiver(&self, input: UpsertWaiverInput) -> Result<WaiverRecord, WaiverError> {
+        let db = self.conn().await?;
+        let fp = validate_fingerprint_v1(&input.fingerprint).map_err(WaiverError::BadRequest)?;
+        let rule_id = input.rule_id.trim().to_string();
+        let engine = input.engine.trim().to_ascii_lowercase();
+        let geom_hash = input.geom_hash.trim().to_string();
+        let reason = input.reason.trim().to_string();
+        let actor = input.actor.trim().to_string();
+        if rule_id.is_empty() || engine.is_empty() || geom_hash.is_empty() || reason.is_empty() || actor.is_empty() {
+            return Err(WaiverError::BadRequest("rule_id / engine / geom_hash / reason / actor 均不能为空".to_string()));
+        }
+        let expires_at = validate_optional_rfc3339(input.expires_at.as_deref()).map_err(WaiverError::BadRequest)?;
+        let incoming_task_id = input
+            .review_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now = Utc::now().to_rfc3339();
+
+        if let Some(existing) = get_waiver_raw(db, &fp).await? {
+            let from_status = existing.status;
+            let expected_updated_at = existing.updated_at.clone();
+            let updated = WaiverRecord {
+                fingerprint: fp.clone(),
+                rule_id,
+                engine,
+                status: WaiverStatus::UnderReview,
+                geom_hash: geom_hash.clone(),
+                reason: reason.clone(),
+                actor: actor.clone(),
+                reviewer: None,
+                review_note: None,
+                expires_at,
+                review_task_id: incoming_task_id.or(existing.review_task_id),
+                created_at: existing.created_at,
+                updated_at: now.clone(),
+            };
+            let mut resp = db
+                .query(
+                    "UPDATE rule_check_waivers SET \
+                        rule_id = $rule_id, \
+                        engine = $engine, \
+                        status = $status, \
+                        geom_hash = $geom_hash, \
+                        reason = $reason, \
+                        actor = $actor, \
+                        reviewer = NONE, \
+                        review_note = NONE, \
+                        expires_at = $expires_at, \
+                        review_task_id = $review_task_id, \
+                        updated_at = $updated_at \
+                     WHERE fingerprint = $fp AND status = $expected_status AND updated_at = $expected_updated_at \
+                     RETURN VALUE fingerprint;",
+                )
+                .bind(("fp", fp.clone()))
+                .bind(("expected_status", from_status))
+                .bind(("expected_updated_at", expected_updated_at))
+                .bind(("rule_id", updated.rule_id.clone()))
+                .bind(("engine", updated.engine.clone()))
+                .bind(("status", updated.status))
+                .bind(("geom_hash", updated.geom_hash.clone()))
+                .bind(("reason", updated.reason.clone()))
+                .bind(("actor", updated.actor.clone()))
+                .bind(("expires_at", updated.expires_at.clone()))
+                .bind(("review_task_id", updated.review_task_id.clone()))
+                .bind(("updated_at", updated.updated_at.clone()))
+                .await.context("update rule_check_waivers")?.check().context("check update rule_check_waivers")?;
+            let updated_fps: Vec<String> = resp.take(0).context("decode update waiver result")?;
+            if updated_fps.is_empty() {
+                return Err(WaiverError::Conflict(format!("豁免记录 {fp} 已被并发修改，请刷新后重试")));
+            }
+            append_audit_on(
+                db,
+                &WaiverAuditEntry {
+                    fingerprint: fp,
+                    action: "resubmit".to_string(),
+                    from_status: Some(from_status),
+                    to_status: WaiverStatus::UnderReview,
+                    actor,
+                    note: reason,
+                    geom_hash,
+                    at: now,
+                },
+            )
+            .await?;
+            Ok(updated)
+        } else {
+            let record = WaiverRecord {
+                fingerprint: fp.clone(),
+                rule_id,
+                engine,
+                status: WaiverStatus::UnderReview,
+                geom_hash: geom_hash.clone(),
+                reason: reason.clone(),
+                actor: actor.clone(),
+                reviewer: None,
+                review_note: None,
+                expires_at,
+                review_task_id: incoming_task_id,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            let create_res = db
+                .query("CREATE rule_check_waivers CONTENT $record;")
+                .bind(("record", record.clone()))
+                .await
+                .context("create rule_check_waivers")
+                .and_then(|r| r.check().context("check create rule_check_waivers"));
+            if let Err(err) = create_res {
+                // 并发首次创建撞 UNIQUE 索引时显式返回 409 Conflict 而非 500
+                if get_waiver_raw(db, &fp).await?.is_some() {
+                    return Err(WaiverError::Conflict(format!("豁免记录 {fp} 已被并发创建，请刷新后重试")));
+                }
+                return Err(WaiverError::Internal(err));
+            }
+            append_audit_on(
+                db,
+                &WaiverAuditEntry {
+                    fingerprint: fp,
+                    action: "create".to_string(),
+                    from_status: None,
+                    to_status: WaiverStatus::UnderReview,
+                    actor,
+                    note: reason,
+                    geom_hash,
+                    at: now,
+                },
+            )
+            .await?;
+            Ok(record)
+        }
+    }
+
+    pub async fn transition_waiver(
+        &self,
+        fingerprint: &str,
+        input: TransitionWaiverInput,
+    ) -> Result<Option<WaiverRecord>, WaiverError> {
+        let db = self.conn().await?;
+        let fp = validate_fingerprint_v1(fingerprint).map_err(WaiverError::BadRequest)?;
+        let actor = input.actor.trim().to_string();
+        if actor.is_empty() {
+            return Err(WaiverError::BadRequest("actor 不能为空".to_string()));
+        }
+        let Some(existing) = get_waiver_raw(db, &fp).await? else {
+            return Ok(None);
         };
+        let next_status = next_status_for_action(existing.status, input.action).map_err(WaiverError::Conflict)?;
+        let next_geom_hash = match input.action {
+            WaiverAction::Reopen => input
+                .new_geom_hash
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| existing.geom_hash.clone()),
+            _ => existing.geom_hash.clone(),
+        };
+        let next_expires_at = if input.expires_at.is_some() {
+            validate_optional_rfc3339(input.expires_at.as_deref()).map_err(WaiverError::BadRequest)?
+        } else {
+            existing.expires_at.clone()
+        };
+        let note = input
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now = Utc::now().to_rfc3339();
+        let (reviewer, review_note) = match input.action {
+            WaiverAction::Approve | WaiverAction::Reject => (Some(actor.clone()), note.clone()),
+            WaiverAction::Reopen => (None, note.clone()),
+        };
+
         let mut resp = db
             .query(
                 "UPDATE rule_check_waivers SET \
-                    rule_id = $rule_id, \
-                    engine = $engine, \
                     status = $status, \
                     geom_hash = $geom_hash, \
-                    reason = $reason, \
-                    actor = $actor, \
-                    reviewer = NONE, \
-                    review_note = NONE, \
+                    reviewer = $reviewer, \
+                    review_note = $review_note, \
                     expires_at = $expires_at, \
-                    review_task_id = $review_task_id, \
                     updated_at = $updated_at \
                  WHERE fingerprint = $fp AND status = $expected_status AND updated_at = $expected_updated_at \
                  RETURN VALUE fingerprint;",
             )
             .bind(("fp", fp.clone()))
-            .bind(("expected_status", from_status))
-            .bind(("expected_updated_at", expected_updated_at))
-            .bind(("rule_id", updated.rule_id.clone()))
-            .bind(("engine", updated.engine.clone()))
-            .bind(("status", updated.status))
-            .bind(("geom_hash", updated.geom_hash.clone()))
-            .bind(("reason", updated.reason.clone()))
-            .bind(("actor", updated.actor.clone()))
-            .bind(("expires_at", updated.expires_at.clone()))
-            .bind(("review_task_id", updated.review_task_id.clone()))
-            .bind(("updated_at", updated.updated_at.clone()))
-            .await.context("update rule_check_waivers")?.check().context("check update rule_check_waivers")?;
-        let updated_fps: Vec<String> = resp.take(0).context("decode update waiver result")?;
+            .bind(("expected_status", existing.status))
+            .bind(("expected_updated_at", existing.updated_at.clone()))
+            .bind(("status", next_status))
+            .bind(("geom_hash", next_geom_hash.clone()))
+            .bind(("reviewer", reviewer.clone()))
+            .bind(("review_note", review_note.clone()))
+            .bind(("expires_at", next_expires_at.clone()))
+            .bind(("updated_at", now.clone()))
+            .await.context("transition rule_check_waivers")?.check().context("check transition rule_check_waivers")?;
+        let updated_fps: Vec<String> = resp.take(0).context("decode transition rule_check_waivers result")?;
         if updated_fps.is_empty() {
-            return Err(WaiverError::Conflict(format!("豁免记录 {fp} 已被并发修改，请刷新后重试")));
+            return Err(WaiverError::Conflict(format!("豁免记录 {fp} 状态已被并发变更，请刷新后重试")));
         }
+
+        let action_name = match input.action {
+            WaiverAction::Approve => "approve",
+            WaiverAction::Reject => "reject",
+            WaiverAction::Reopen => "reopen",
+        };
+        append_audit_on(
+            db,
+            &WaiverAuditEntry {
+                fingerprint: fp.clone(),
+                action: action_name.to_string(),
+                from_status: Some(existing.status),
+                to_status: next_status,
+                actor,
+                note: note.unwrap_or_default(),
+                geom_hash: next_geom_hash.clone(),
+                at: now.clone(),
+            },
+        )
+        .await?;
+
+        Ok(Some(WaiverRecord {
+            status: next_status,
+            geom_hash: next_geom_hash,
+            reviewer,
+            review_note,
+            expires_at: next_expires_at,
+            updated_at: now,
+            ..existing
+        }))
+    }
+
+    pub async fn attach_review_task(
+        &self,
+        fingerprint: &str,
+        review_task_id: &str,
+        actor: &str,
+    ) -> Result<Option<WaiverRecord>, WaiverError> {
+        let db = self.conn().await?;
+        let fp = validate_fingerprint_v1(fingerprint).map_err(WaiverError::BadRequest)?;
+        let task_id = review_task_id.trim();
+        if task_id.is_empty() {
+            return Err(WaiverError::BadRequest("review_task_id 不能为空".to_string()));
+        }
+        let Some(existing) = get_waiver_raw(db, &fp).await? else {
+            return Ok(None);
+        };
+        let now = Utc::now().to_rfc3339();
+        let mut resp = db
+            .query(
+                "UPDATE rule_check_waivers SET review_task_id = $task_id, updated_at = $updated_at \
+                 WHERE fingerprint = $fp AND updated_at = $expected_updated_at \
+                 RETURN VALUE fingerprint;",
+            )
+            .bind(("fp", fp.clone()))
+            .bind(("expected_updated_at", existing.updated_at.clone()))
+            .bind(("task_id", task_id.to_string()))
+            .bind(("updated_at", now.clone()))
+            .await.context("attach review_task_id to waiver")?.check().context("check attach review_task_id to waiver")?;
+        let updated_fps: Vec<String> = resp.take(0).context("decode attach review_task_id result")?;
+        if updated_fps.is_empty() {
+            return Err(WaiverError::Conflict(format!("豁免记录 {fp} 已被并发修改，关联审阅单失败")));
+        }
+
         append_audit_on(
             db,
             &WaiverAuditEntry {
                 fingerprint: fp,
-                action: "resubmit".to_string(),
-                from_status: Some(from_status),
-                to_status: WaiverStatus::UnderReview,
-                actor,
-                note: reason,
-                geom_hash,
-                at: now,
+                action: "link_review".to_string(),
+                from_status: Some(existing.status),
+                to_status: existing.status,
+                actor: actor.to_string(),
+                note: format!("linked review_task_id={task_id}"),
+                geom_hash: existing.geom_hash.clone(),
+                at: now.clone(),
             },
         )
         .await?;
-        Ok(updated)
-    } else {
-        let record = WaiverRecord {
-            fingerprint: fp.clone(),
-            rule_id,
-            engine,
-            status: WaiverStatus::UnderReview,
-            geom_hash: geom_hash.clone(),
-            reason: reason.clone(),
-            actor: actor.clone(),
-            reviewer: None,
-            review_note: None,
-            expires_at,
-            review_task_id: incoming_task_id,
-            created_at: now.clone(),
-            updated_at: now.clone(),
+        Ok(Some(WaiverRecord { review_task_id: Some(task_id.to_string()), updated_at: now,..existing }))
+    }
+
+    pub async fn list_waivers(&self, filter: &WaiverFilter) -> Result<WaiverPage> {
+        let db = self.conn().await?;
+        let limit = filter.normalized_limit();
+        let mut clauses: Vec<&str> = Vec::new();
+        if filter.status.is_some() {
+            clauses.push("status = $status");
+        }
+        if filter.rule_id.is_some() {
+            clauses.push("rule_id = $rule_id");
+        }
+        if filter.engine.is_some() {
+            clauses.push("engine = $engine");
+        }
+        let where_part = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
         };
-        let create_res = db
-            .query("CREATE rule_check_waivers CONTENT $record;")
-            .bind(("record", record.clone()))
-            .await
-            .context("create rule_check_waivers")
-            .and_then(|r| r.check().context("check create rule_check_waivers"));
-        if let Err(err) = create_res {
-            // 并发首次创建撞 UNIQUE 索引时显式返回 409 Conflict 而非 500
-            if get_waiver_on(db, &fp).await?.is_some() {
-                return Err(WaiverError::Conflict(format!("豁免记录 {fp} 已被并发创建，请刷新后重试")));
-            }
-            return Err(WaiverError::Internal(err));
-        }
-        append_audit_on(
-            db,
-            &WaiverAuditEntry {
-                fingerprint: fp,
-                action: "create".to_string(),
-                from_status: None,
-                to_status: WaiverStatus::UnderReview,
-                actor,
-                note: reason,
-                geom_hash,
-                at: now,
-            },
-        )
-        .await?;
-        Ok(record)
-    }
-}
-
-pub async fn transition_waiver(
-    fingerprint: &str,
-    input: TransitionWaiverInput,
-) -> Result<Option<WaiverRecord>, WaiverError> {
-    ensure_rule_check_schema().await?;
-    transition_waiver_on(&SUL_DB, fingerprint, input).await
-}
-
-pub async fn transition_waiver_on(
-    db: &Surreal<Any>,
-    fingerprint: &str,
-    input: TransitionWaiverInput,
-) -> Result<Option<WaiverRecord>, WaiverError> {
-    let fp = validate_fingerprint_v1(fingerprint).map_err(WaiverError::BadRequest)?;
-    let actor = input.actor.trim().to_string();
-    if actor.is_empty() {
-        return Err(WaiverError::BadRequest("actor 不能为空".to_string()));
-    }
-    let Some(existing) = get_waiver_on(db, &fp).await? else {
-        return Ok(None);
-    };
-    let next_status = next_status_for_action(existing.status, input.action).map_err(WaiverError::Conflict)?;
-    let next_geom_hash = match input.action {
-        WaiverAction::Reopen => input
-            .new_geom_hash
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| existing.geom_hash.clone()),
-        _ => existing.geom_hash.clone(),
-    };
-    let next_expires_at = if input.expires_at.is_some() {
-        validate_optional_rfc3339(input.expires_at.as_deref()).map_err(WaiverError::BadRequest)?
-    } else {
-        existing.expires_at.clone()
-    };
-    let note = input
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let now = Utc::now().to_rfc3339();
-    let (reviewer, review_note) = match input.action {
-        WaiverAction::Approve | WaiverAction::Reject => (Some(actor.clone()), note.clone()),
-        WaiverAction::Reopen => (None, note.clone()),
-    };
-
-    let mut resp = db
-        .query(
-            "UPDATE rule_check_waivers SET \
-                status = $status, \
-                geom_hash = $geom_hash, \
-                reviewer = $reviewer, \
-                review_note = $review_note, \
-                expires_at = $expires_at, \
-                updated_at = $updated_at \
-             WHERE fingerprint = $fp AND status = $expected_status AND updated_at = $expected_updated_at \
-             RETURN VALUE fingerprint;",
-        )
-        .bind(("fp", fp.clone()))
-        .bind(("expected_status", existing.status))
-        .bind(("expected_updated_at", existing.updated_at.clone()))
-        .bind(("status", next_status))
-        .bind(("geom_hash", next_geom_hash.clone()))
-        .bind(("reviewer", reviewer.clone()))
-        .bind(("review_note", review_note.clone()))
-        .bind(("expires_at", next_expires_at.clone()))
-        .bind(("updated_at", now.clone()))
-        .await.context("transition rule_check_waivers")?.check().context("check transition rule_check_waivers")?;
-    let updated_fps: Vec<String> = resp.take(0).context("decode transition rule_check_waivers result")?;
-    if updated_fps.is_empty() {
-        return Err(WaiverError::Conflict(format!("豁免记录 {fp} 状态已被并发变更，请刷新后重试")));
-    }
-
-    let action_name = match input.action {
-        WaiverAction::Approve => "approve",
-        WaiverAction::Reject => "reject",
-        WaiverAction::Reopen => "reopen",
-    };
-    append_audit_on(
-        db,
-        &WaiverAuditEntry {
-            fingerprint: fp.clone(),
-            action: action_name.to_string(),
-            from_status: Some(existing.status),
-            to_status: next_status,
-            actor,
-            note: note.unwrap_or_default(),
-            geom_hash: next_geom_hash.clone(),
-            at: now.clone(),
-        },
-    )
-    .await?;
-
-    Ok(Some(WaiverRecord {
-        status: next_status,
-        geom_hash: next_geom_hash,
-        reviewer,
-        review_note,
-        expires_at: next_expires_at,
-        updated_at: now,
-        ..existing
-    }))
-}
-
-pub async fn attach_review_task_on(
-    db: &Surreal<Any>,
-    fingerprint: &str,
-    review_task_id: &str,
-    actor: &str,
-) -> Result<Option<WaiverRecord>, WaiverError> {
-    let fp = validate_fingerprint_v1(fingerprint).map_err(WaiverError::BadRequest)?;
-    let task_id = review_task_id.trim();
-    if task_id.is_empty() {
-        return Err(WaiverError::BadRequest("review_task_id 不能为空".to_string()));
-    }
-    let Some(existing) = get_waiver_on(db, &fp).await? else {
-        return Ok(None);
-    };
-    let now = Utc::now().to_rfc3339();
-    let mut resp = db
-        .query(
-            "UPDATE rule_check_waivers SET review_task_id = $task_id, updated_at = $updated_at \
-             WHERE fingerprint = $fp AND updated_at = $expected_updated_at \
-             RETURN VALUE fingerprint;",
-        )
-        .bind(("fp", fp.clone()))
-        .bind(("expected_updated_at", existing.updated_at.clone()))
-        .bind(("task_id", task_id.to_string()))
-        .bind(("updated_at", now.clone()))
-        .await.context("attach review_task_id to waiver")?.check().context("check attach review_task_id to waiver")?;
-    let updated_fps: Vec<String> = resp.take(0).context("decode attach review_task_id result")?;
-    if updated_fps.is_empty() {
-        return Err(WaiverError::Conflict(format!("豁免记录 {fp} 已被并发修改，关联审阅单失败")));
-    }
-
-    append_audit_on(
-        db,
-        &WaiverAuditEntry {
-            fingerprint: fp,
-            action: "link_review".to_string(),
-            from_status: Some(existing.status),
-            to_status: existing.status,
-            actor: actor.to_string(),
-            note: format!("linked review_task_id={task_id}"),
-            geom_hash: existing.geom_hash.clone(),
-            at: now.clone(),
-        },
-    )
-    .await?;
-    Ok(Some(WaiverRecord { review_task_id: Some(task_id.to_string()), updated_at: now,..existing }))
-}
-
-pub async fn list_waivers(filter: &WaiverFilter) -> Result<WaiverPage> {
-    ensure_rule_check_schema().await?;
-    list_waivers_on(&SUL_DB, filter).await
-}
-
-pub async fn list_waivers_on(db: &Surreal<Any>, filter: &WaiverFilter) -> Result<WaiverPage> {
-    let limit = filter.normalized_limit();
-    let mut clauses: Vec<&str> = Vec::new();
-    if filter.status.is_some() {
-        clauses.push("status = $status");
-    }
-    if filter.rule_id.is_some() {
-        clauses.push("rule_id = $rule_id");
-    }
-    if filter.engine.is_some() {
-        clauses.push("engine = $engine");
-    }
-    let where_part = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", clauses.join(" AND "))
-    };
-    let count_sql = format!("RETURN array::len((SELECT VALUE id FROM rule_check_waivers{where_part}));");
-    let Ok(offset_i64) = i64::try_from(filter.offset) else {
-        let mut q = db.query(count_sql);
-        if let Some(status) = filter.status {
-            q = q.bind(("status", status));
-        }
-        if let Some(rule_id) = &filter.rule_id {
-            q = q.bind(("rule_id", rule_id.clone()));
-        }
-        if let Some(engine) = &filter.engine {
-            q = q.bind(("engine", engine.clone()));
-        }
-        let mut resp = q.await.context("count waivers")?.check()?;
-        let total: usize = resp.take::<Option<usize>>(0)?.unwrap_or(0);
-        return Ok(WaiverPage { total, limit, offset: filter.offset, items: Vec::new(), });
-    };
-    let page_sql = format!(
-        "SELECT * FROM (\
-            SELECT id, {WAIVER_PROJECTION} FROM rule_check_waivers{where_part}\
-         ) ORDER BY updated_at DESC, id DESC LIMIT $limit START $offset;"
-    );
-    let mut q = db
-        .query(format!("{count_sql}\n{page_sql}"))
-        .bind(("limit", limit as i64)).bind(("offset", offset_i64));
-    if let Some(status) = filter.status {
-        q = q.bind(("status", status));
-    }
-    if let Some(rule_id) = &filter.rule_id {
-        q = q.bind(("rule_id", rule_id.clone()));
-    }
-    if let Some(engine) = &filter.engine {
-        q = q.bind(("engine", engine.clone()));
-    }
-    let mut resp = q.await.context("list rule_check_waivers")?.check().context("check list rule_check_waivers")?;
-    let total: usize = resp.take::<Option<usize>>(0).context("decode waivers total")?.unwrap_or(0);
-    let items: Vec<WaiverRecord> = resp.take(1).context("decode waivers page")?;
-    Ok(WaiverPage { total, limit, offset: filter.offset, items, })
-}
-
-/// 批量按指纹查表并评估豁免有效态；仅在 `persist_auto_stale == true`（正式 `Completed` 运行）
-/// 且原 `status/geom_hash/updated_at` 未被并发修改时才原子落盘 `accepted -> stale` 与审计行。
-pub async fn reconcile_waivers_for_findings_on(
-    db: &Surreal<Any>,
-    findings: &[CheckRunFinding],
-    now_utc: DateTime<Utc>,
-    persist_auto_stale: bool,
-) -> Result<BTreeMap<String, EffectiveWaiverEval>> {
-    if findings.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let mut fps: Vec<String> = findings.iter().map(|f| f.fingerprint.clone()).collect();
-    fps.sort();
-    fps.dedup();
-    let sql = format!("SELECT {WAIVER_PROJECTION} FROM rule_check_waivers WHERE fingerprint IN $fps;");
-    let mut resp = db
-        .query(sql)
-        .bind(("fps", fps))
-        .await.context("lookup waivers for findings")?.check().context("check lookup waivers for findings")?;
-    let rows: Vec<WaiverRecord> = resp.take(0).context("decode waivers map")?;
-    let by_fp: BTreeMap<String, WaiverRecord> = rows
-        .into_iter()
-        .map(|w| (w.fingerprint.clone(), w))
-        .collect();
-
-    let mut result = BTreeMap::new();
-    let now_str = now_utc.to_rfc3339();
-    for finding in findings {
-        let Some(waiver) = by_fp.get(&finding.fingerprint) else {
-            continue;
+        let count_sql = format!("RETURN array::len((SELECT VALUE id FROM rule_check_waivers{where_part}));");
+        let Ok(offset_i64) = i64::try_from(filter.offset) else {
+            let mut resp = bind_waiver_filter(db.query(count_sql), filter)
+                .await.context("count waivers")?.check()?;
+            let total: usize = resp.take::<Option<usize>>(0)?.unwrap_or(0);
+            return Ok(WaiverPage { total, limit, offset: filter.offset, items: Vec::new(), });
         };
-        let current_gh = compute_finding_geom_hash(finding);
-        let eval = evaluate_waiver_against_finding(waiver, &current_gh, now_utc);
-        if eval.auto_staled && persist_auto_stale {
-            let reason = eval
-                .stale_reason
-                .clone()
-                .unwrap_or_else(|| "auto staled".to_string());
-            let mut upd = db
-                .query(
-                    "UPDATE rule_check_waivers SET status = $status, updated_at = $now \
-                     WHERE fingerprint = $fp AND status = 'accepted' \
-                       AND geom_hash = $expected_geom_hash AND updated_at = $expected_updated_at \
-                     RETURN VALUE fingerprint;",
-                )
-                .bind(("fp", waiver.fingerprint.clone()))
-                .bind(("expected_geom_hash", waiver.geom_hash.clone()))
-                .bind(("expected_updated_at", waiver.updated_at.clone()))
-                .bind(("status", WaiverStatus::Stale))
-                .bind(("now", now_str.clone()))
-                .await.context("auto-stale waiver")?.check().context("check auto-stale waiver")?;
-            let transitioned: Vec<String> = upd.take(0).unwrap_or_default();
-            if !transitioned.is_empty() {
-                append_audit_on(
-                    db,
-                    &WaiverAuditEntry {
-                        fingerprint: waiver.fingerprint.clone(),
-                        action: "auto_stale".to_string(),
-                        from_status: Some(WaiverStatus::Accepted),
-                        to_status: WaiverStatus::Stale,
-                        actor: "system".to_string(),
-                        note: reason,
-                        geom_hash: current_gh,
-                        at: now_str.clone(),
-                    },
-                )
-                .await?;
-            }
-        }
-        result.insert(finding.fingerprint.clone(), eval);
+        let page_sql = format!(
+            "SELECT * FROM (\
+                SELECT id, {WAIVER_PROJECTION} FROM rule_check_waivers{where_part}\
+             ) ORDER BY updated_at DESC, id DESC LIMIT $limit START $offset;"
+        );
+        let q = bind_waiver_filter(db.query(format!("{count_sql}\n{page_sql}")), filter)
+            .bind(("limit", limit as i64))
+            .bind(("offset", offset_i64));
+        let mut resp = q.await.context("list rule_check_waivers")?.check().context("check list rule_check_waivers")?;
+        let total: usize = resp.take::<Option<usize>>(0).context("decode waivers total")?.unwrap_or(0);
+        let items: Vec<WaiverRecord> = resp.take(1).context("decode waivers page")?;
+        Ok(WaiverPage { total, limit, offset: filter.offset, items, })
     }
-    Ok(result)
+
+    /// 批量按指纹查表并评估豁免有效态；仅在 `persist_auto_stale == true`（正式 `Completed` 运行）
+    /// 且原 `status/geom_hash/updated_at` 未被并发修改时才原子落盘 `accepted -> stale` 与审计行。
+    pub async fn reconcile_waivers_for_findings(
+        &self,
+        findings: &[CheckRunFinding],
+        now_utc: DateTime<Utc>,
+        persist_auto_stale: bool,
+    ) -> Result<BTreeMap<String, EffectiveWaiverEval>> {
+        if findings.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let db = self.conn().await?;
+        let mut fps: Vec<String> = findings.iter().map(|f| f.fingerprint.clone()).collect();
+        fps.sort();
+        fps.dedup();
+        let sql = format!("SELECT {WAIVER_PROJECTION} FROM rule_check_waivers WHERE fingerprint IN $fps;");
+        let mut resp = db
+            .query(sql)
+            .bind(("fps", fps))
+            .await.context("lookup waivers for findings")?.check().context("check lookup waivers for findings")?;
+        let rows: Vec<WaiverRecord> = resp.take(0).context("decode waivers map")?;
+        let by_fp: BTreeMap<String, WaiverRecord> = rows
+            .into_iter()
+            .map(|w| (w.fingerprint.clone(), w))
+            .collect();
+
+        let mut result = BTreeMap::new();
+        let now_str = now_utc.to_rfc3339();
+        for finding in findings {
+            let Some(waiver) = by_fp.get(&finding.fingerprint) else {
+                continue;
+            };
+            let current_gh = compute_finding_geom_hash(finding);
+            let eval = evaluate_waiver_against_finding(waiver, &current_gh, now_utc);
+            if eval.auto_staled && persist_auto_stale {
+                let reason = eval
+                    .stale_reason
+                    .clone()
+                    .unwrap_or_else(|| "auto staled".to_string());
+                let mut upd = db
+                    .query(
+                        "UPDATE rule_check_waivers SET status = $status, updated_at = $now \
+                         WHERE fingerprint = $fp AND status = 'accepted' \
+                           AND geom_hash = $expected_geom_hash AND updated_at = $expected_updated_at \
+                         RETURN VALUE fingerprint;",
+                    )
+                    .bind(("fp", waiver.fingerprint.clone()))
+                    .bind(("expected_geom_hash", waiver.geom_hash.clone()))
+                    .bind(("expected_updated_at", waiver.updated_at.clone()))
+                    .bind(("status", WaiverStatus::Stale))
+                    .bind(("now", now_str.clone()))
+                    .await.context("auto-stale waiver")?.check().context("check auto-stale waiver")?;
+                let transitioned: Vec<String> = upd.take(0).unwrap_or_default();
+                if !transitioned.is_empty() {
+                    append_audit_on(
+                        db,
+                        &WaiverAuditEntry {
+                            fingerprint: waiver.fingerprint.clone(),
+                            action: "auto_stale".to_string(),
+                            from_status: Some(WaiverStatus::Accepted),
+                            to_status: WaiverStatus::Stale,
+                            actor: "system".to_string(),
+                            note: reason,
+                            geom_hash: current_gh,
+                            at: now_str.clone(),
+                        },
+                    )
+                    .await?;
+                }
+            }
+            result.insert(finding.fingerprint.clone(), eval);
+        }
+        Ok(result)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::apply_rule_check_schema_on;
     use surrealdb::engine::any::connect;
 
-    async fn fresh_mem_db(label: &str) -> Surreal<Any> {
+    async fn fresh_mem_store(label: &str) -> RuleCheckStore {
         let db = connect("mem://").await.expect("mem surrealdb");
         db.use_ns("rule_check_waiver_test").use_db(label).await.unwrap();
-        apply_rule_check_schema_on(&db).await.unwrap();
-        db
+        let store = RuleCheckStore::new(db);
+        store.apply_schema().await.unwrap();
+        store
     }
 
     fn sample_finding(measured_mm: f64, witness_x: f32) -> CheckRunFinding {
@@ -995,12 +977,11 @@ mod tests {
 
     #[tokio::test]
     async fn waiver_lifecycle_auto_stales_on_geom_drift_and_records_audit() {
-        let db = fresh_mem_db("lifecycle").await;
+        let store = fresh_mem_store("lifecycle").await;
         let f_orig = sample_finding(40.0, 1000.0);
         let gh_orig = compute_finding_geom_hash(&f_orig);
-        let created = upsert_waiver_on(
-            &db,
-            UpsertWaiverInput {
+        let created = store
+            .upsert_waiver(UpsertWaiverInput {
                 fingerprint: f_orig.fingerprint.clone(),
                 rule_id: f_orig.rule_id.clone(),
                 engine: f_orig.engine.clone(),
@@ -1009,64 +990,61 @@ mod tests {
                 actor: "designer-a".to_string(),
                 expires_at: None,
                 review_task_id: None,
-            },
-        )
-        .await.unwrap();
+            })
+            .await.unwrap();
         assert_eq!(created.status, WaiverStatus::UnderReview);
-        let approved = transition_waiver_on(
-            &db,
-            &f_orig.fingerprint,
-            TransitionWaiverInput {
-                action: WaiverAction::Approve,
-                actor: "lead-b".to_string(),
-                note: Some("approved for rev A".to_string()),
-                new_geom_hash: None,
-                expires_at: None,
-            },
-        )
-        .await.unwrap().unwrap();
+        let approved = store
+            .transition_waiver(
+                &f_orig.fingerprint,
+                TransitionWaiverInput {
+                    action: WaiverAction::Approve,
+                    actor: "lead-b".to_string(),
+                    note: Some("approved for rev A".to_string()),
+                    new_geom_hash: None,
+                    expires_at: None,
+                },
+            )
+            .await.unwrap().unwrap();
         assert_eq!(approved.status, WaiverStatus::Accepted);
         let now = Utc::now();
-        let eval_same = reconcile_waivers_for_findings_on(&db, &[f_orig.clone()], now, true).await.unwrap();
+        let eval_same = store.reconcile_waivers_for_findings(&[f_orig.clone()], now, true).await.unwrap();
         assert!(eval_same[&f_orig.fingerprint].suppressed);
         assert!(!eval_same[&f_orig.fingerprint].auto_staled);
 
         // 3b. 降级运行（persist_auto_stale=false）下不持久化自动失效，原豁免仍为 Accepted
         let f_moved = sample_finding(25.0, 1100.0);
-        let eval_degraded = reconcile_waivers_for_findings_on(&db, &[f_moved.clone()], now, false).await.unwrap();
+        let eval_degraded = store.reconcile_waivers_for_findings(&[f_moved.clone()], now, false).await.unwrap();
         assert!(eval_degraded[&f_moved.fingerprint].auto_staled);
-        assert_eq!(get_waiver_on(&db, &f_orig.fingerprint).await.unwrap().unwrap().status, WaiverStatus::Accepted);
-        let eval_moved = reconcile_waivers_for_findings_on(&db, &[f_moved.clone()], now, true).await.unwrap();
+        assert_eq!(store.get_waiver(&f_orig.fingerprint).await.unwrap().unwrap().status, WaiverStatus::Accepted);
+        let eval_moved = store.reconcile_waivers_for_findings(&[f_moved.clone()], now, true).await.unwrap();
         assert!(!eval_moved[&f_moved.fingerprint].suppressed);
         assert!(eval_moved[&f_moved.fingerprint].auto_staled);
         assert_eq!(eval_moved[&f_moved.fingerprint].status, WaiverStatus::Stale);
-        let reloaded = get_waiver_on(&db, &f_orig.fingerprint).await.unwrap().unwrap();
+        let reloaded = store.get_waiver(&f_orig.fingerprint).await.unwrap().unwrap();
         assert_eq!(reloaded.status, WaiverStatus::Stale);
         assert!(
-            transition_waiver_on(
-                &db,
-                &f_orig.fingerprint,
-                TransitionWaiverInput {
-                    action: WaiverAction::Approve,
-                    actor: "lead-b".to_string(),
-                    note: None,
-                    new_geom_hash: None,
-                    expires_at: None,
-                },
-            )
-            .await
-            .is_err()
+            store
+                .transition_waiver(
+                    &f_orig.fingerprint,
+                    TransitionWaiverInput {
+                        action: WaiverAction::Approve,
+                        actor: "lead-b".to_string(),
+                        note: None,
+                        new_geom_hash: None,
+                        expires_at: None,
+                    },
+                )
+                .await
+                .is_err()
         );
-        let audit = list_waiver_audit_on(&db, &f_orig.fingerprint).await.unwrap();
+        let audit = store.list_waiver_audit(&f_orig.fingerprint).await.unwrap();
         assert_eq!(
             audit.iter().map(|a| a.action.as_str()).collect::<Vec<_>>(),
             vec!["create", "approve", "auto_stale"]
         );
-        let page = list_waivers_on(
-            &db,
-            &WaiverFilter { status: Some(WaiverStatus::Stale),..Default::default() },
-        )
-        .await.unwrap();
+        let page = store
+            .list_waivers(&WaiverFilter { status: Some(WaiverStatus::Stale),..Default::default() })
+            .await.unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.items[0].fingerprint, f_orig.fingerprint);
     }

@@ -673,7 +673,7 @@ pub struct RuleRelationJson {
     pub note: &'static str,
 }
 
-pub fn rule_relation_of(id: &str) -> Option<RuleRelationJson> {
+pub(crate) fn rule_relation_of(id: &str) -> Option<RuleRelationJson> {
     match id {
         "layout-022" => Some(RuleRelationJson {
             kind: "exact",
@@ -745,7 +745,7 @@ pub struct RuleCatalogRow {
 }
 
 /// 该空间规则是否支持单阈值 `threshold_mm` 覆盖（排除 `Range` / `OneOf` / `OutsideForbiddenRange`）。
-pub fn rule_supports_threshold_override(rule: &RuleSpec) -> bool {
+pub(crate) fn rule_supports_threshold_override(rule: &RuleSpec) -> bool {
     matches!(
         rule.op,
         CmpOp::Gt | CmpOp::Gte | CmpOp::Lte | CmpOp::Eq { .. } | CmpOp::GteSourceAttrOrSpanPlus { .. }
@@ -779,10 +779,10 @@ impl ConeExpansionRadii {
 
 /// 规则是否支持纯空间脏锥增量收窄：
 /// 在增量重算时仍跑完整 scope 并按规则 ID 整规则替换，确保与全量 100% 指纹等价。
-pub fn rule_supports_dirty_cone_filter(rule: &RuleSpec) -> bool { matches!(rule.op, CmpOp::Gt | CmpOp::Gte) }
+pub(crate) fn rule_supports_dirty_cone_filter(rule: &RuleSpec) -> bool { matches!(rule.op, CmpOp::Gt | CmpOp::Gte) }
 
 /// 规则源集或目标集是否按隔热层厚度外扩包围盒。
-pub fn rule_uses_insulation_expansion(rule: &RuleSpec) -> bool {
+pub(crate) fn rule_uses_insulation_expansion(rule: &RuleSpec) -> bool {
     let target_expands = matches!(
         rule.target,
         TargetSpec::Set(spec) if spec.expand_by_insulation
@@ -792,7 +792,7 @@ pub fn rule_uses_insulation_expansion(rule: &RuleSpec) -> bool {
 }
 
 /// 单条单调空间规则在给定有效阈值下，脏锥外扩所需的各向异性半径（不含动态隔热层外扩）。
-pub fn rule_cone_radii_mm(rule: &RuleSpec, effective_threshold: f64) -> ConeExpansionRadii {
+pub(crate) fn rule_cone_radii_mm(rule: &RuleSpec, effective_threshold: f64) -> ConeExpansionRadii {
     let base = (effective_threshold.max(0.0) as f32) + 1.0;
     match rule.measure {
         MeasureMode::Surface3D
@@ -840,7 +840,7 @@ pub fn rule_cone_radii_mm(rule: &RuleSpec, effective_threshold: f64) -> ConeExpa
     }
 }
 
-pub fn expand_anisotropic(aabb: &Aabb, radii: ConeExpansionRadii) -> Aabb {
+pub(crate) fn expand_anisotropic(aabb: &Aabb, radii: ConeExpansionRadii) -> Aabb {
     Aabb::new(
         Point::new(aabb.mins.x - radii.xy_mm, aabb.mins.y - radii.xy_mm, aabb.mins.z - radii.z_neg_mm),
         Point::new(aabb.maxs.x + radii.xy_mm, aabb.maxs.y + radii.xy_mm, aabb.maxs.z + radii.z_pos_mm),
@@ -866,19 +866,8 @@ pub fn rules_catalog() -> Vec<RuleCatalogRow> {
 }
 
 /// 按 id 选规则；`None`/空列表 = 全部内置规则。未知 id 单独返回交给上层报 400。
-pub fn select_rules(ids: Option<&[String]>) -> (Vec<&'static RuleSpec>, Vec<String>) {
-    let Some(ids) = ids.filter(|ids| !ids.is_empty()) else {
-        return (RULES.iter().collect(), Vec::new());
-    };
-    let mut rules = Vec::new();
-    let mut unknown = Vec::new();
-    for id in ids {
-        match RULES.iter().find(|r| r.id == id) {
-            Some(rule) => rules.push(rule),
-            None => unknown.push(id.clone()),
-        }
-    }
-    (rules, unknown)
+pub(crate) fn select_rules(ids: Option<&[String]>) -> (Vec<&'static RuleSpec>, Vec<String>) {
+    types::select_rules_by_id(RULES, ids, |r| r.id)
 }
 
 // 响应 JSON
@@ -1714,7 +1703,7 @@ fn build_probe(aabb: &Aabb, mode: MeasureMode, probe_r: f32, dir: Option<[f32; 3
 }
 
 /// 解析公称直径（支持 `50`、`50mm`、`DN50`、`dn 25`）。
-pub fn parse_bore_mm(raw: &str) -> Option<f64> {
+pub(crate) fn parse_bore_mm(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1725,7 +1714,7 @@ pub fn parse_bore_mm(raw: &str) -> Option<f64> {
 }
 
 /// 解析压力（统一折算为 MPa，支持 `MPa`、`bar`、`kPa` 或纯数值默认 MPa）。
-pub fn parse_pressure_mpa(raw: &str) -> Option<f64> {
+pub(crate) fn parse_pressure_mpa(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1829,7 +1818,7 @@ struct ScopeNamingFileWrapper {
     scope_naming: Option<ScopeNamingConfig>,
 }
 
-pub fn load_scope_naming_config_from_path(
+pub(crate) fn load_scope_naming_config_from_path(
     path: &std::path::Path,
     require_exists: bool,
 ) -> (ScopeNamingConfig, Option<String>) {
@@ -1906,7 +1895,8 @@ pub fn load_scope_naming_config_with_warning() -> (ScopeNamingConfig, Option<Str
     (cfg, warn)
 }
 
-pub fn current_scope_naming_config() -> ScopeNamingConfig {
+#[cfg(test)]
+pub(crate) fn current_scope_naming_config() -> ScopeNamingConfig {
     static FAST_CACHE: std::sync::OnceLock<
         std::sync::RwLock<Option<(std::time::Instant, ScopeNamingConfig)>>,
     > = std::sync::OnceLock::new();
@@ -2001,7 +1991,8 @@ fn is_instrument_tubing_with_config(item: &Item, attrs: &dyn ElementAttributes, 
 }
 
 /// BRAN 是否在仪表管线区里（口径同 [`is_instrument_tubing_with_config`]）。BRAN 拓扑规则里仪表管专用的几条按它
-pub fn is_instrument_tubing_bran(bran: RefU64, attrs: &dyn ElementAttributes) -> bool {
+#[cfg(test)]
+pub(crate) fn is_instrument_tubing_bran(bran: RefU64, attrs: &dyn ElementAttributes) -> bool {
     let cfg = current_scope_naming_config();
     is_instrument_tubing_refno_with_config(bran, Some(bran), attrs, &cfg)
 }
@@ -2759,7 +2750,7 @@ fn matches_name_predicate(
 }
 
 /// 解析 `INSU` 属性里的隔热层厚度（mm）；空串、0、非数值（如 `NONE`）返回 `None`。
-pub fn parse_insulation_mm(raw: &str) -> Option<f32> {
+pub(crate) fn parse_insulation_mm(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -2773,7 +2764,7 @@ pub fn parse_insulation_mm(raw: &str) -> Option<f32> {
 }
 
 /// 物项或 `BRAN` 的有效隔热层径向厚度（mm，#426）：
-pub fn resolve_effective_insulation_mm(
+pub(crate) fn resolve_effective_insulation_mm(
     refno: RefU64,
     bran_hint: Option<RefU64>,
     attrs: &dyn ElementAttributes,
@@ -2836,7 +2827,7 @@ fn insulation_mm_of(item: &Item, attrs: &dyn ElementAttributes) -> f32 {
 }
 
 /// 解析属性里的数值（支持 `60`、`85.5C`、`85℃`、`120 degC`、`250mm` 等常见后缀）。
-pub fn parse_attr_f64(raw: &str) -> Option<f64> {
+pub(crate) fn parse_attr_f64(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -3000,7 +2991,7 @@ impl<'a> Verdict<'a> {
 }
 
 /// 规则能否用精确外表面距复核：阈值是「实测越大越合规」的下限，且度量恒不小于两物项的外表面
-pub fn precise_refinable(rule: &RuleSpec) -> bool {
+pub(crate) fn precise_refinable(rule: &RuleSpec) -> bool {
     matches!(
         rule.op,
         CmpOp::Gt | CmpOp::Gte | CmpOp::GteSourceAttrOrSpanPlus { .. }

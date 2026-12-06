@@ -202,7 +202,6 @@ pub async fn rule_check_bran_run_all(
     Query(request): Query<RuleCheckReq>,
 ) -> Result<Json<rule_check::bran_rules::BranRunAllResponse>, ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let started = std::time::Instant::now();
     let respect_scope = aios_surface_clearance::parse_flag(
         "respect_scope",
         request.respect_scope.as_deref(),
@@ -222,176 +221,25 @@ pub async fn rule_check_bran_run_all(
         .await
         .map_err(ApiError::from_domain)?;
     let attrs = match (requested_scope.is_some(), state.direct_tree.get().await) {
-        (_, Ok(service)) => Some(service),
+        (_, Ok(service)) => Some(service as std::sync::Arc<dyn spatial_query::ElementAttributes>),
         // 带了范围参数却读不到属性面时显式报错，不静默退回全项目（#415）。
         (true, Err(err)) => return Err(ApiError::from_domain(err)),
         (false, Err(_)) => None,
     };
-    let mut all_branches: Vec<RefU64> = brans.keys().copied().collect();
-    let (filtered_branches, scope_applied, scope_warnings) = match (&requested_scope, &attrs) {
-        (Some(req_scope), Some(service)) => {
-            let req_scope = req_scope.clone();
-            let service = service.clone();
-            tokio::task::spawn_blocking(move || {
-                let resolved = rule_check::resolve_site_zone_scope(&req_scope, service.as_ref());
-                let kept: Vec<RefU64> = all_branches
-                    .into_iter()
-                    .filter(|&b| rule_check::in_site_zone_scope(b, &resolved, service.as_ref()))
-                    .collect();
-                (kept, Some(resolved.applied), resolved.warnings)
-            })
-            .await
-            .map_err(|join| ApiError::from_domain(anyhow::anyhow!("范围过滤任务异常结束: {join}")))?
-        }
-        _ => {
-            all_branches.shrink_to_fit();
-            (all_branches, None, Vec::new())
-        }
-    };
-    let brans_total = filtered_branches.len();
-    let mut failures: Vec<String> = Vec::new();
-    let mut by_db: std::collections::BTreeMap<u32, Vec<(RefU64, _)>> =
-        std::collections::BTreeMap::new();
-    for branch in filtered_branches {
-        let text = RefnoEnum::from(branch).to_pdms_str();
-        match aios_database::fast_model::e3d_model_service::parse_refno(&text) {
-            Ok(refno) => by_db.entry(refno.dbno()).or_default().push((branch, refno)),
-            Err(error) => failures.push(format!("{text}: {error:#}")),
-        }
-    }
     let service = crate::mbd::service().await?;
-    let (scope_cfg, scope_cfg_warning) = rule_check::load_scope_naming_config_with_warning();
-    let mut scope_warnings = scope_warnings;
-    if let Some(warn) = scope_cfg_warning {
-        scope_warnings.push(warn);
-    }
-    let mut per_branch = Vec::new();
-    let mut brans_skipped = 0usize;
-    let mut brans_missing_db = 0usize;
-    let mut group_failed_brans = 0usize;
-    let mut group_failure_msgs = 0usize;
-    for (dbno, group) in by_db {
-        let group_len = group.len();
-        let service = service.clone();
-        let attrs = attrs.clone();
-        let ids = ids.clone();
-        let scope_cfg = scope_cfg.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            let set = service.build_set(dbno, None)?;
-            let config = rule_check::bran_rules::BranRuleConfig::default();
-            let mut done = Vec::with_capacity(group.len());
-            let mut skipped = 0usize;
-            let mut missing_db = 0usize;
-            let mut failed = Vec::new();
-            for (branch, refno) in group {
-                let query = match aios_database::mbd::branch_query_for_rule_check(&set, refno) {
-                    Ok(q) => q,
-                    Err(aios_database::mbd::BranchQueryError::Db(
-                        e3d_io::db_element::DbElementError::DbNotRegistered { .. },
-                    )) => {
-                        missing_db += 1;
-                        continue;
-                    }
-                    Err(
-                        aios_database::mbd::BranchQueryError::NotRouteContainer { .. }
-                        | aios_database::mbd::BranchQueryError::NotPipeRoute { .. },
-                    ) => {
-                        skipped += 1;
-                        continue;
-                    }
-                    Err(error) => {
-                        let msg = error.to_string();
-                        if msg.contains("没注册进这个 DbSet") {
-                            missing_db += 1;
-                        } else if msg.contains("branch has no members") {
-                            skipped += 1;
-                        } else {
-                            failed.push(format!("{}: {msg}", branch.to_pdms_str()));
-                        }
-                        continue;
-                    }
-                };
-                let chain = match rule_check::bran::BranchChain::from_query(branch, &query.result) {
-                    Ok(chain) => chain,
-                    Err(message) => {
-                        failed.push(format!("{}: {message}", branch.to_pdms_str()));
-                        continue;
-                    }
-                };
-                done.push(match attrs.as_deref() {
-                    Some(attrs) => rule_check::bran_rules::evaluate_chain_in_scope(
-                        &chain,
-                        ids.as_deref(),
-                        &config,
-                        rule_check::bran_rules::BranScope {
-                            instrument_tubing: rule_check::is_instrument_tubing_refno_with_config(
-                                branch,
-                                Some(branch),
-                                attrs,
-                                &scope_cfg,
-                            ),
-                            respect_scope,
-                        },
-                    ),
-                    None => rule_check::bran_rules::evaluate_chain(&chain, ids.as_deref(), &config),
-                });
-            }
-            anyhow::Ok((done, skipped, missing_db, failed))
-        })
-        .await;
-        match outcome {
-            Ok(Ok((done, skipped, missing_db, failed))) => {
-                per_branch.extend(done);
-                brans_skipped += skipped;
-                brans_missing_db += missing_db;
-                failures.extend(failed);
-            }
-            Ok(Err(error)) => {
-                let msg = format!("{error:#}");
-                if msg.contains("没注册进这个 DbSet") {
-                    brans_missing_db += group_len;
-                } else {
-                    group_failed_brans += group_len;
-                    group_failure_msgs += 1;
-                    failures.push(format!("库 {dbno} 打不开: {msg}"));
-                }
-            }
-            Err(join) => {
-                group_failed_brans += group_len;
-                group_failure_msgs += 1;
-                failures.push(format!("库 {dbno} 的评测任务异常结束: {join}"));
-            }
-        }
-    }
-    let branch_failed_count = failures.len().saturating_sub(group_failure_msgs);
-    let mut aggregated = rule_check::bran_rules::aggregate_run_all(
-        per_branch,
-        ids.as_deref(),
-        brans_total,
-        failures,
-        started.elapsed().as_millis(),
-    );
-    aggregated.brans_failed = branch_failed_count + group_failed_brans;
-    aggregated.brans_skipped = brans_skipped;
-    aggregated.brans_missing_db = brans_missing_db;
-    if brans_missing_db > 0 {
-        aggregated.warnings.insert(
-            0,
-            format!("有 {brans_missing_db} 根 BRAN 因依赖库不在当前 MDB 而跳过"),
-        );
-    }
-    if brans_skipped > 0 {
-        aggregated.warnings.insert(
-            0,
-            format!("有 {brans_skipped} 根 BRAN 因非路由容器或空支管跳过"),
-        );
-    }
-    aggregated.scope_applied = scope_applied;
-    if !scope_warnings.is_empty() {
-        let mut combined = scope_warnings;
-        combined.extend(aggregated.warnings);
-        aggregated.warnings = combined;
-    }
+    let aggregated = rule_check::bran_rules::run_bran_batch(rule_check::bran_rules::BranBatchRequest {
+        branch_refnos: brans.keys().copied().collect(),
+        ids,
+        requested_scope,
+        respect_scope,
+        attrs,
+        db_set_provider: Some(rule_check::orchestrator::db_set_provider(service)),
+        cancel_rx: None,
+        include_skip_warnings: true,
+    })
+    .await
+    .map_err(ApiError::from_domain)?
+    .ok_or_else(|| ApiError::from_domain(anyhow::anyhow!("BRAN 批处理被意外取消")))?;
     Ok(Json(aggregated))
 }
 
@@ -711,12 +559,13 @@ pub async fn rule_check_list_runs(
     Query(request): Query<RuleCheckListRunsReq>,
 ) -> Result<Json<rule_check::store::RunPage>, ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let page = rule_check::store::list_runs(
-        request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
-        request.offset.unwrap_or(0),
-    )
-    .await
-    .map_err(ApiError::from_domain)?;
+    let page = rule_check::store::RuleCheckStore::global()
+        .list_runs(
+            request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
+            request.offset.unwrap_or(0),
+        )
+        .await
+        .map_err(ApiError::from_domain)?;
     Ok(Json(page))
 }
 
@@ -727,7 +576,8 @@ pub async fn rule_check_get_run(
     Query(request): Query<ProjectReq>,
 ) -> Result<Json<rule_check::store::CheckRunRecord>, ApiError> {
     resolve_identity(&state, &request)?;
-    let record = rule_check::store::get_run(&run_id)
+    let record = rule_check::store::RuleCheckStore::global()
+        .get_run(&run_id)
         .await
         .map_err(ApiError::from_domain)?
         .ok_or_else(|| ApiError::not_found(format!("规则校验任务不存在: {run_id}")))?;
@@ -741,7 +591,9 @@ pub async fn rule_check_get_run_findings(
     Query(request): Query<RuleCheckFindingsReq>,
 ) -> Result<Json<rule_check::store::FindingPage>, ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let exists = rule_check::store::get_run(&run_id)
+    let store = rule_check::store::RuleCheckStore::global();
+    let exists = store
+        .get_run(&run_id)
         .await
         .map_err(ApiError::from_domain)?
         .is_some();
@@ -760,7 +612,8 @@ pub async fn rule_check_get_run_findings(
         limit: request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
         offset: request.offset.unwrap_or(0),
     };
-    let page = rule_check::store::query_findings(&run_id, &filter)
+    let page = store
+        .query_findings(&run_id, &filter)
         .await
         .map_err(ApiError::from_domain)?;
     Ok(Json(page))
@@ -894,15 +747,16 @@ pub async fn rule_check_list_waivers(
         None => None,
     };
     let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let page = rule_check::waiver::list_waivers(&rule_check::waiver::WaiverFilter {
-        status,
-        rule_id: clean(request.rule_id),
-        engine: clean(request.engine).map(|s| s.to_ascii_lowercase()),
-        limit: request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
-        offset: request.offset.unwrap_or(0),
-    })
-    .await
-    .map_err(ApiError::from_domain)?;
+    let page = rule_check::store::RuleCheckStore::global()
+        .list_waivers(&rule_check::waiver::WaiverFilter {
+            status,
+            rule_id: clean(request.rule_id),
+            engine: clean(request.engine).map(|s| s.to_ascii_lowercase()),
+            limit: request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
+            offset: request.offset.unwrap_or(0),
+        })
+        .await
+        .map_err(ApiError::from_domain)?;
     Ok(Json(page))
 }
 
@@ -915,11 +769,14 @@ pub async fn rule_check_get_waiver(
     resolve_identity(&state, &request)?;
     let fp = rule_check::waiver::validate_fingerprint_v1(&fingerprint)
         .map_err(ApiError::bad_request)?;
-    let waiver = rule_check::waiver::get_waiver(&fp)
+    let store = rule_check::store::RuleCheckStore::global();
+    let waiver = store
+        .get_waiver(&fp)
         .await
         .map_err(ApiError::from_domain)?
         .ok_or_else(|| ApiError::not_found(format!("豁免记录不存在: {fp}")))?;
-    let audit = rule_check::waiver::list_waiver_audit(&fp)
+    let audit = store
+        .list_waiver_audit(&fp)
         .await
         .map_err(ApiError::from_domain)?;
     Ok(Json(rule_check::waiver::WaiverDetailResponse {
@@ -947,7 +804,8 @@ pub async fn rule_check_upsert_waiver(
         expires_at: request.expires_at,
         review_task_id: request.review_task_id,
     };
-    let record = rule_check::waiver::upsert_waiver(input)
+    let record = rule_check::store::RuleCheckStore::global()
+        .upsert_waiver(input)
         .await
         .map_err(map_waiver_error)?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -969,7 +827,8 @@ pub async fn rule_check_transition_waiver(
         new_geom_hash: request.new_geom_hash,
         expires_at: request.expires_at,
     };
-    let record = rule_check::waiver::transition_waiver(&fingerprint, input)
+    let record = rule_check::store::RuleCheckStore::global()
+        .transition_waiver(&fingerprint, input)
         .await
         .map_err(map_waiver_error)?
         .ok_or_else(|| ApiError::not_found(format!("豁免记录不存在: {fingerprint}")))?;
@@ -990,7 +849,8 @@ pub async fn rule_check_create_review_issue(
     if requester_id.is_empty() {
         return Err(ApiError::bad_request("TokenClaims.user_id 不能为空"));
     }
-    let finding = rule_check::store::get_finding_by_seq(&run_id, seq)
+    let finding = rule_check::store::RuleCheckStore::global()
+        .get_finding_by_seq(&run_id, seq)
         .await
         .map_err(ApiError::from_domain)?
         .ok_or_else(|| {
@@ -1083,7 +943,8 @@ pub async fn rule_check_get_rule_pack(
     Query(request): Query<ProjectReq>,
 ) -> Result<Json<rule_check::governance::RulePackRecord>, ApiError> {
     resolve_identity(&state, &request)?;
-    let pack = rule_check::governance::get_active_rule_pack(&state.identity.project)
+    let pack = rule_check::store::RuleCheckStore::global()
+        .get_active_rule_pack(&state.identity.project)
         .await
         .map_err(ApiError::from_domain)?;
     Ok(Json(pack))
@@ -1095,13 +956,14 @@ pub async fn rule_check_list_rule_pack_revisions(
     Query(request): Query<RuleCheckListRunsReq>,
 ) -> Result<Json<rule_check::governance::RulePackRevisionPage>, ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let page = rule_check::governance::list_rule_pack_revisions(
-        &state.identity.project,
-        request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
-        request.offset.unwrap_or(0),
-    )
-    .await
-    .map_err(ApiError::from_domain)?;
+    let page = rule_check::store::RuleCheckStore::global()
+        .list_rule_pack_revisions(
+            &state.identity.project,
+            request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
+            request.offset.unwrap_or(0),
+        )
+        .await
+        .map_err(ApiError::from_domain)?;
     Ok(Json(page))
 }
 
@@ -1119,15 +981,16 @@ pub async fn rule_check_save_rule_pack(
         .filter(|s| !s.is_empty())
         .unwrap_or("deploy-dash")
         .to_string();
-    let saved = rule_check::governance::save_rule_pack(rule_check::governance::SaveRulePackInput {
-        project: state.identity.project.clone(),
-        expected_revision: request.expected_revision,
-        overrides: request.overrides,
-        actor,
-        comment: request.comment,
-    })
-    .await
-    .map_err(map_governance_error)?;
+    let saved = rule_check::store::RuleCheckStore::global()
+        .save_rule_pack(rule_check::governance::SaveRulePackInput {
+            project: state.identity.project.clone(),
+            expected_revision: request.expected_revision,
+            overrides: request.overrides,
+            actor,
+            comment: request.comment,
+        })
+        .await
+        .map_err(map_governance_error)?;
     Ok(Json(saved))
 }
 
@@ -1145,8 +1008,8 @@ pub async fn rule_check_rollback_rule_pack(
         .filter(|s| !s.is_empty())
         .unwrap_or("deploy-dash")
         .to_string();
-    let rolled =
-        rule_check::governance::rollback_rule_pack(rule_check::governance::RollbackRulePackInput {
+    let rolled = rule_check::store::RuleCheckStore::global()
+        .rollback_rule_pack(rule_check::governance::RollbackRulePackInput {
             project: state.identity.project.clone(),
             expected_revision: request.expected_revision,
             target_revision: request.target_revision,

@@ -6,9 +6,20 @@
 //! 入口：`GET /api/v1/rule-check/bran/rules` 与 `GET /api/v1/rule-check/bran/run?refno=<bran>`。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
 
+use aios_core::{RefU64, RefnoEnum};
+use e3d_io::refno::RefNo;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
+use crate::host::DbSetProvider;
+use crate::types::ElementAttributes;
+use crate::{
+    in_site_zone_scope, is_instrument_tubing_refno_with_config, load_scope_naming_config_with_warning,
+    resolve_site_zone_scope,
+};
 use super::bran::{BranchChain, ChainElem, Dir, WeldKind};
 use super::{MAX_VIOLATIONS_PER_RULE, UNIT};
 
@@ -482,15 +493,7 @@ pub static BRAN_RULES: &[BranRuleSpec] = &[
 ];
 
 /// `GET /api/v1/rule-check/bran/rules` 的目录行。
-#[derive(Debug, Serialize)]
-pub struct BranRuleCatalogRow {
-    pub id: &'static str,
-    pub issue: u32,
-    pub discipline: &'static str,
-    pub title: &'static str,
-    pub requirement: &'static str,
-    pub unit: &'static str,
-}
+pub type BranRuleCatalogRow = crate::types::SimpleRuleCatalogRow;
 
 pub fn bran_rules_catalog() -> Vec<BranRuleCatalogRow> {
     BRAN_RULES
@@ -508,18 +511,7 @@ pub fn bran_rules_catalog() -> Vec<BranRuleCatalogRow> {
 
 /// 按 id 选规则；`None` 或空切片 = 全部内置 BRAN 规则。未知 id 单独返回进 warnings。
 pub fn select_bran_rules(ids: Option<&[String]>) -> (Vec<&'static BranRuleSpec>, Vec<String>) {
-    let Some(ids) = ids.filter(|ids| !ids.is_empty()) else {
-        return (BRAN_RULES.iter().collect(), Vec::new());
-    };
-    let mut rules = Vec::new();
-    let mut unknown = Vec::new();
-    for id in ids {
-        match BRAN_RULES.iter().find(|r| r.id == id) {
-            Some(rule) => rules.push(rule),
-            None => unknown.push(id.clone()),
-        }
-    }
-    (rules, unknown)
+    crate::types::select_rules_by_id(BRAN_RULES, ids, |r| r.id)
 }
 
 // 响应 JSON（含模型高亮定位 refno 列表）
@@ -2280,6 +2272,222 @@ pub fn evaluate_chain(chain: &BranchChain, ids: Option<&[String]>, config: &Bran
         results,
         warnings,
     }
+}
+
+/// 全项目 / 范围内 BRAN 批处理请求参数，统一 HTTP `bran/run-all` 与异步编排器两条路径。
+pub struct BranBatchRequest<'a> {
+    pub branch_refnos: Vec<RefU64>,
+    pub ids: Option<Vec<String>>,
+    pub requested_scope: Option<Vec<RefU64>>,
+    pub respect_scope: bool,
+    pub attrs: Option<Arc<dyn ElementAttributes>>,
+    pub db_set_provider: Option<Arc<dyn DbSetProvider>>,
+    pub cancel_rx: Option<&'a watch::Receiver<bool>>,
+    pub include_skip_warnings: bool,
+}
+
+fn parse_e3d_refno(value: &str) -> anyhow::Result<RefNo> {
+    let normalized = value.trim().trim_start_matches('=').replace('_', "/");
+    let (word0, word1) = normalized
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("invalid refno {value}"))?;
+    Ok(RefNo::new(word0.parse()?, word1.parse()?))
+}
+
+/// 按库分组并发（blocking pool）建链并执行 BRAN 规则；若传入 `cancel_rx` 且触发取消则返回 `Ok(None)`。
+pub async fn run_bran_batch(req: BranBatchRequest<'_>) -> anyhow::Result<Option<BranRunAllResponse>> {
+    let started = Instant::now();
+    let BranBatchRequest {
+        mut branch_refnos,
+        ids,
+        requested_scope,
+        respect_scope,
+        attrs,
+        db_set_provider,
+        cancel_rx,
+        include_skip_warnings,
+    } = req;
+
+    let (filtered_branches, scope_applied, mut scope_warnings) = match (&requested_scope, &attrs) {
+        (Some(req_scope), Some(attrs_arc)) => {
+            let req_scope = req_scope.clone();
+            let attrs_clone = Arc::clone(attrs_arc);
+            tokio::task::spawn_blocking(move || {
+                let resolved = resolve_site_zone_scope(&req_scope, attrs_clone.as_ref());
+                let kept: Vec<RefU64> = branch_refnos
+                    .into_iter()
+                    .filter(|&b| in_site_zone_scope(b, &resolved, attrs_clone.as_ref()))
+                    .collect();
+                (kept, Some(resolved.applied), resolved.warnings)
+            })
+            .await
+            .map_err(|join| anyhow::anyhow!("BRAN 范围过滤异常结束: {join}"))?
+        }
+        _ => {
+            branch_refnos.shrink_to_fit();
+            (branch_refnos, None, Vec::new())
+        }
+    };
+
+    let brans_total = filtered_branches.len();
+    let mut failures: Vec<String> = Vec::new();
+    let mut by_db: BTreeMap<u32, Vec<(RefU64, RefNo)>> = BTreeMap::new();
+    for branch in filtered_branches {
+        let text = RefnoEnum::from(branch).to_pdms_str();
+        match parse_e3d_refno(&text) {
+            Ok(refno) => by_db.entry(refno.dbno()).or_default().push((branch, refno)),
+            Err(error) => failures.push(format!("{text}: {error:#}")),
+        }
+    }
+
+    let (scope_cfg, scope_cfg_warning) = load_scope_naming_config_with_warning();
+    if let Some(warn) = scope_cfg_warning {
+        scope_warnings.push(warn);
+    }
+
+    let mut per_branch = Vec::new();
+    let mut brans_skipped = 0usize;
+    let mut brans_missing_db = 0usize;
+    let mut group_failed_brans = 0usize;
+    let mut group_failure_msgs = 0usize;
+
+    for (dbno, group) in by_db {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            return Ok(None);
+        }
+        let group_len = group.len();
+        let prebuilt_set = match &db_set_provider {
+            Some(_) => None,
+            None => Some(crate::host::host().build_db_set(dbno).await?),
+        };
+        let provider = db_set_provider.clone();
+        let attrs_clone = attrs.clone();
+        let ids_clone = ids.clone();
+        let scope_cfg = scope_cfg.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let set = match (prebuilt_set, provider) {
+                (Some(set), _) => set,
+                (None, Some(svc)) => svc.build_set(dbno)?,
+                (None, None) => unreachable!("prebuilt_set populated when db_set_provider is None"),
+            };
+            let config = BranRuleConfig::default();
+            let mut done = Vec::with_capacity(group.len());
+            let mut skipped = 0usize;
+            let mut missing_db = 0usize;
+            let mut failed = Vec::new();
+            for (branch, refno) in group {
+                let query = match aios_mbd::branch_query_for_rule_check(&set, refno) {
+                    Ok(q) => q,
+                    Err(aios_mbd::BranchQueryError::Db(
+                        e3d_io::db_element::DbElementError::DbNotRegistered { .. },
+                    )) => {
+                        missing_db += 1;
+                        continue;
+                    }
+                    Err(
+                        aios_mbd::BranchQueryError::NotRouteContainer { .. }
+                        | aios_mbd::BranchQueryError::NotPipeRoute { .. },
+                    ) => {
+                        skipped += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        if msg.contains("没注册进这个 DbSet") {
+                            missing_db += 1;
+                        } else if msg.contains("branch has no members") {
+                            skipped += 1;
+                        } else {
+                            failed.push(format!("{}: {msg}", branch.to_pdms_str()));
+                        }
+                        continue;
+                    }
+                };
+                let chain = match BranchChain::from_query(branch, &query.result) {
+                    Ok(chain) => chain,
+                    Err(message) => {
+                        failed.push(format!("{}: {message}", branch.to_pdms_str()));
+                        continue;
+                    }
+                };
+                done.push(match attrs_clone.as_deref() {
+                    Some(attrs) => evaluate_chain_in_scope(
+                        &chain,
+                        ids_clone.as_deref(),
+                        &config,
+                        BranScope {
+                            instrument_tubing: is_instrument_tubing_refno_with_config(
+                                branch,
+                                Some(branch),
+                                attrs,
+                                &scope_cfg,
+                            ),
+                            respect_scope,
+                        },
+                    ),
+                    None => evaluate_chain(&chain, ids_clone.as_deref(), &config),
+                });
+            }
+            anyhow::Ok((done, skipped, missing_db, failed))
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok((done, skipped, missing_db, failed))) => {
+                per_branch.extend(done);
+                brans_skipped += skipped;
+                brans_missing_db += missing_db;
+                failures.extend(failed);
+            }
+            Ok(Err(error)) => {
+                let msg = format!("{error:#}");
+                if msg.contains("没注册进这个 DbSet") {
+                    brans_missing_db += group_len;
+                } else {
+                    group_failed_brans += group_len;
+                    group_failure_msgs += 1;
+                    failures.push(format!("库 {dbno} 打不开: {msg}"));
+                }
+            }
+            Err(join) => {
+                group_failed_brans += group_len;
+                group_failure_msgs += 1;
+                failures.push(format!("库 {dbno} 评测任务异常结束: {join}"));
+            }
+        }
+    }
+
+    let branch_failed_count = failures.len().saturating_sub(group_failure_msgs);
+    let mut aggregated = aggregate_run_all(
+        per_branch,
+        ids.as_deref(),
+        brans_total,
+        failures,
+        started.elapsed().as_millis(),
+    );
+    aggregated.brans_failed = branch_failed_count + group_failed_brans;
+    aggregated.brans_skipped = brans_skipped;
+    aggregated.brans_missing_db = brans_missing_db;
+    if include_skip_warnings {
+        if brans_missing_db > 0 {
+            aggregated.warnings.insert(
+                0,
+                format!("有 {brans_missing_db} 根 BRAN 因依赖库不在当前 MDB 而跳过"),
+            );
+        }
+        if brans_skipped > 0 {
+            aggregated.warnings.insert(
+                0,
+                format!("有 {brans_skipped} 根 BRAN 因非路由容器或空支管跳过"),
+            );
+        }
+    }
+    aggregated.scope_applied = scope_applied;
+    if !scope_warnings.is_empty() {
+        scope_warnings.extend(aggregated.warnings);
+        aggregated.warnings = scope_warnings;
+    }
+    Ok(Some(aggregated))
 }
 
 // 测试

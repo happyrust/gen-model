@@ -25,13 +25,11 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use aios_rule_check::store::{
-    CheckRunFinding, CheckRunStatus, StoredWitnessJson, latest_finished_run_on,
-    list_all_findings_for_run_on, normalize_refno_key,
+    CheckRunFinding, CheckRunStatus, RuleCheckStore, StoredWitnessJson, normalize_refno_key,
 };
 use aios_rule_check::waiver::{
-    BcfViewpointJson, UpsertWaiverInput, WaiverError, WaiverStatus, attach_review_task_on,
-    build_bcf_viewpoint, compute_finding_geom_hash, reconcile_waivers_for_findings_on,
-    upsert_waiver_on, validate_fingerprint_v1,
+    BcfViewpointJson, UpsertWaiverInput, WaiverError, WaiverStatus, build_bcf_viewpoint,
+    compute_finding_geom_hash, validate_fingerprint_v1,
 };
 use super::records::{
     build_confirmed_record_slot_key, build_confirmed_record_snapshot_hash,
@@ -209,10 +207,11 @@ pub async fn query_rule_items_on(
     limit: i32,
     offset: i32,
 ) -> anyhow::Result<(Vec<RuleItem>, usize)> {
-    let Some(latest_run) = latest_finished_run_on(db).await? else {
+    let store = RuleCheckStore::new(db.clone());
+    let Some(latest_run) = store.latest_finished_run().await? else {
         return Ok((Vec::new(), 0));
     };
-    let all_findings = list_all_findings_for_run_on(db, &latest_run.run_id).await?;
+    let all_findings = store.list_all_findings_for_run(&latest_run.run_id).await?;
     if all_findings.is_empty() {
         return Ok((Vec::new(), 0));
     }
@@ -230,8 +229,9 @@ pub async fn query_rule_items_on(
     }
 
     let persist_auto_stale = latest_run.status == CheckRunStatus::Completed;
-    let waiver_evals =
-        reconcile_waivers_for_findings_on(db, &matched, Utc::now(), persist_auto_stale).await?;
+    let waiver_evals = store
+        .reconcile_waivers_for_findings(&matched, Utc::now(), persist_auto_stale)
+        .await?;
     let mut active = Vec::new();
     for f in matched {
         let eval = waiver_evals.get(&f.fingerprint);
@@ -444,6 +444,7 @@ pub async fn create_review_issue_from_finding_on(
         .map_err(|e| WaiverError::Internal(anyhow::Error::from(e)))?;
 
     // 2. 按需创建或回链 Waiver 记录；失败时补偿清理第 1 步写下的校审记录以防孤儿单据
+    let rc_store = RuleCheckStore::new(db.clone());
     let waiver_res = if params.create_waiver {
         let reason = params
             .waiver_reason
@@ -452,9 +453,8 @@ pub async fn create_review_issue_from_finding_on(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("handed off to review task {task_id}"));
-        upsert_waiver_on(
-            db,
-            UpsertWaiverInput {
+        rc_store
+            .upsert_waiver(UpsertWaiverInput {
                 fingerprint: fp.clone(),
                 rule_id: finding.rule_id.clone(),
                 engine: finding.engine.clone(),
@@ -463,12 +463,12 @@ pub async fn create_review_issue_from_finding_on(
                 actor: params.requester_id.clone(),
                 expires_at: None,
                 review_task_id: Some(task_id.clone()),
-            },
-        )
-        .await
-        .map(|w| Some(w.status))
+            })
+            .await
+            .map(|w| Some(w.status))
     } else {
-        attach_review_task_on(db, &fp, &task_id, &params.requester_id)
+        rc_store
+            .attach_review_task(&fp, &task_id, &params.requester_id)
             .await
             .map(|opt| opt.map(|w| w.status))
     };
@@ -961,11 +961,8 @@ mod tests {
     #[tokio::test]
     async fn query_rule_items_and_create_review_issue_work_end_to_end_on_mem_surreal() {
         use aios_rule_check::ReadinessStatus;
-        use aios_rule_check::store::{
-            CheckRunRecord, CheckRunStatus, CheckRunSummary, apply_rule_check_schema_on,
-            create_run_on, insert_findings_batch_on,
-        };
-        use aios_rule_check::waiver::{ TransitionWaiverInput, WaiverAction, get_waiver_on, transition_waiver_on, };
+        use aios_rule_check::store::{CheckRunRecord, CheckRunStatus, CheckRunSummary, RuleCheckStore};
+        use aios_rule_check::waiver::{TransitionWaiverInput, WaiverAction};
         use surrealdb::engine::any::connect;
 
         let db = connect("mem://").await.expect("mem surreal");
@@ -973,7 +970,8 @@ mod tests {
             .use_db("e2e")
             .await
             .unwrap();
-        apply_rule_check_schema_on(&db).await.unwrap();
+        let rc_store = RuleCheckStore::new(db.clone());
+        rc_store.apply_schema().await.unwrap();
         db.query(super::super::schema::REVIEW_SCHEMA_SURQL)
             .await
             .unwrap()
@@ -1005,7 +1003,7 @@ mod tests {
             finished_at: Some("2026-12-04T09:00:02Z".to_string()),
             elapsed_ms: 1000,
         };
-        create_run_on(&db, &run).await.unwrap();
+        rc_store.create_run(&run).await.unwrap();
 
         let finding = CheckRunFinding {
             run_id: "rc-handoff-1".to_string(),
@@ -1032,7 +1030,8 @@ mod tests {
                 method: "mesh_surface".to_string(),
             }),
         };
-        insert_findings_batch_on(&db, &[finding.clone()])
+        rc_store
+            .insert_findings_batch(&[finding.clone()])
             .await
             .unwrap();
 
@@ -1112,24 +1111,25 @@ mod tests {
         assert_eq!(form_rows.len(), 1);
         assert_eq!(form_rows[0]["status"], "draft");
         assert_eq!(form_rows[0]["task_created"], true);
-        let waiver = get_waiver_on(&db, &finding.fingerprint)
+        let waiver = rc_store
+            .get_waiver(&finding.fingerprint)
             .await
             .unwrap().unwrap();
         assert_eq!(waiver.review_task_id.as_deref(), Some(handoff.task_id.as_str()));
 
-        transition_waiver_on(
-            &db,
-            &finding.fingerprint,
-            TransitionWaiverInput {
-                action: WaiverAction::Approve,
-                actor: "lead-001".to_string(),
-                note: Some("accepted".to_string()),
-                new_geom_hash: None,
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
+        rc_store
+            .transition_waiver(
+                &finding.fingerprint,
+                TransitionWaiverInput {
+                    action: WaiverAction::Approve,
+                    actor: "lead-001".to_string(),
+                    note: Some("accepted".to_string()),
+                    new_geom_hash: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
         let (after_accept, after_total) =
             query_rule_items_on(&db, &["7997_100".to_string()], 20, 0)
                 .await

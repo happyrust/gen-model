@@ -406,15 +406,7 @@ pub static ATTR_RULES: &[AttrRuleSpec] = &[
     AttrRuleSpec::new("hvac-028", 306, "通风", "防火阀 VAF、隔离阀 VAI、止回阀 VAN 设置单独支架", "阀门包围盒外扩 10 mm 内须有支架", AttrRuleKind::HvacValveDedicatedSupport),
 ];
 
-#[derive(Debug, Serialize)]
-pub struct AttrRuleCatalogRow {
-    pub id: &'static str,
-    pub issue: u32,
-    pub discipline: &'static str,
-    pub title: &'static str,
-    pub requirement: &'static str,
-    pub unit: &'static str,
-}
+pub type AttrRuleCatalogRow = crate::types::SimpleRuleCatalogRow;
 
 pub fn attr_rules_catalog() -> Vec<AttrRuleCatalogRow> {
     ATTR_RULES
@@ -431,18 +423,7 @@ pub fn attr_rules_catalog() -> Vec<AttrRuleCatalogRow> {
 }
 
 pub fn select_attr_rules(ids: Option<&[String]>) -> (Vec<&'static AttrRuleSpec>, Vec<String>) {
-    let Some(ids) = ids.filter(|ids| !ids.is_empty()) else {
-        return (ATTR_RULES.iter().collect(), Vec::new());
-    };
-    let mut rules = Vec::new();
-    let mut unknown = Vec::new();
-    for id in ids {
-        match ATTR_RULES.iter().find(|r| r.id == id) {
-            Some(rule) => rules.push(rule),
-            None => unknown.push(id.clone()),
-        }
-    }
-    (rules, unknown)
+    crate::types::select_rules_by_id(ATTR_RULES, ids, |r| r.id)
 }
 
 // 响应 JSON

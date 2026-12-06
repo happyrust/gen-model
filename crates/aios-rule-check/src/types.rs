@@ -278,3 +278,34 @@ impl DbnumWatermarkSnapshot {
         self.is_design_db() && self.initialized && self.applied_sesno > self.model_sesno
     }
 }
+
+/// BRAN / 房间 / 属性三族共用的规则目录行结构。
+#[derive(Debug, serde::Serialize)]
+pub struct SimpleRuleCatalogRow {
+    pub id: &'static str,
+    pub issue: u32,
+    pub discipline: &'static str,
+    pub title: &'static str,
+    pub requirement: &'static str,
+    pub unit: &'static str,
+}
+
+/// 按规则 id 子集筛选内置规则表；`None` 或空切片返回全部规则，未知 id 单独归集进 warnings。
+pub(crate) fn select_rules_by_id<'a, R: 'static>(
+    all: &'a [R],
+    ids: Option<&[String]>,
+    get_id: fn(&R) -> &'static str,
+) -> (Vec<&'a R>, Vec<String>) {
+    let Some(ids) = ids.filter(|ids| !ids.is_empty()) else {
+        return (all.iter().collect(), Vec::new());
+    };
+    let mut rules = Vec::new();
+    let mut unknown = Vec::new();
+    for id in ids {
+        match all.iter().find(|r| get_id(r) == id) {
+            Some(rule) => rules.push(rule),
+            None => unknown.push(id.clone()),
+        }
+    }
+    (rules, unknown)
+}

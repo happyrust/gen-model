@@ -707,8 +707,7 @@ mod tests {
     use crate::governance::RulePackRecord;
     use crate::readiness::ReadinessStatus;
     use crate::store::{
-        CheckRunSummary, DeltaRunStats, apply_rule_check_schema_on, create_run_on, get_run_on,
-        latest_completed_run_for_identity_on, normalize_spatial_results, update_run_if_active_on,
+        CheckRunSummary, DeltaRunStats, RuleCheckStore, normalize_spatial_results,
     };
     use crate::types::UnitRoot;
     use crate::{equipment_unions, evaluate_spatial_snapshot_for_test, select_rules};
@@ -1101,7 +1100,8 @@ mod tests {
     async fn delta_run_record_update_and_identity_latest_work_on_mem_surreal() {
         let db = connect("mem://").await.expect("mem surreal");
         db.use_ns("rule_check_delta_test").use_db("identity_and_update").await.unwrap();
-        apply_rule_check_schema_on(&db).await.unwrap();
+        let store = RuleCheckStore::new(db);
+        store.apply_schema().await.unwrap();
         let make_run = |id: &str, proj: &str, mdb: &str, ns: &str, status: CheckRunStatus, ts: &str| {
             CheckRunRecord {
                 run_id: id.to_string(),
@@ -1132,21 +1132,19 @@ mod tests {
         };
 
         // 同项目不同 MDB、不同 namespace、以及 Degraded 任务都不得串入 /ALL + 1516 基线
-        create_run_on(
-            &db,
-            &make_run("rc-other-mdb", "AMS", "/PIPING", "1516", CheckRunStatus::Completed, "2026-12-04T09:10:00Z"),
-        )
-        .await.unwrap();
-        create_run_on(&db, &make_run("rc-other-ns", "AMS", "/ALL", "9999", CheckRunStatus::Completed, "2026-12-04T09:11:00Z"))
-        .await.unwrap();
-        create_run_on(&db, &make_run("rc-degraded", "AMS", "/ALL", "1516", CheckRunStatus::Degraded, "2026-12-04T09:12:00Z"))
-        .await.unwrap();
+        store
+            .create_run(&make_run("rc-other-mdb", "AMS", "/PIPING", "1516", CheckRunStatus::Completed, "2026-12-04T09:10:00Z"))
+            .await.unwrap();
+        store.create_run(&make_run("rc-other-ns", "AMS", "/ALL", "9999", CheckRunStatus::Completed, "2026-12-04T09:11:00Z"))
+            .await.unwrap();
+        store.create_run(&make_run("rc-degraded", "AMS", "/ALL", "1516", CheckRunStatus::Degraded, "2026-12-04T09:12:00Z"))
+            .await.unwrap();
         // 相同 created_at 时间戳的两个 Completed 任务，检验 SurrealDB 2.1.4 内层子查询 + id 平手键可稳定返回
-        create_run_on(&db, &make_run("rc-tie-1", "AMS", "/ALL", "1516", CheckRunStatus::Completed, "2026-12-04T09:05:00Z"))
-        .await.unwrap();
-        create_run_on(&db, &make_run("rc-tie-2", "AMS", "/ALL", "1516", CheckRunStatus::Completed, "2026-12-04T09:05:00Z"))
-        .await.unwrap();
-        let latest = latest_completed_run_for_identity_on(&db, "AMS", "/ALL", "1516")
+        store.create_run(&make_run("rc-tie-1", "AMS", "/ALL", "1516", CheckRunStatus::Completed, "2026-12-04T09:05:00Z"))
+            .await.unwrap();
+        store.create_run(&make_run("rc-tie-2", "AMS", "/ALL", "1516", CheckRunStatus::Completed, "2026-12-04T09:05:00Z"))
+            .await.unwrap();
+        let latest = store.latest_completed_run_for_identity("AMS", "/ALL", "1516")
             .await.unwrap().expect("latest completed for AMS /ALL 1516");
         assert!(
             latest.run_id == "rc-tie-1" || latest.run_id == "rc-tie-2",
@@ -1156,11 +1154,11 @@ mod tests {
 
         // 验证生产写路径：Queued -> Running (delta_stats=None) -> Completed (delta_stats=Some)
         let mut delta = make_run("rc-delta-prod", "AMS", "/ALL", "1516", CheckRunStatus::Queued, "2026-12-04T09:20:00Z");
-        create_run_on(&db, &delta).await.unwrap();
+        store.create_run(&delta).await.unwrap();
         delta.status = CheckRunStatus::Running;
         delta.started_at = Some("2026-12-04T09:20:01Z".to_string());
-        assert!(update_run_if_active_on(&db, &delta).await.unwrap());
-        let mid = get_run_on(&db, "rc-delta-prod").await.unwrap().unwrap();
+        assert!(store.update_run_if_active(&delta).await.unwrap());
+        let mid = store.get_run("rc-delta-prod").await.unwrap().unwrap();
         assert_eq!(mid.status, CheckRunStatus::Running);
         assert!(mid.delta_stats.is_none());
         delta.status = CheckRunStatus::Completed;
@@ -1181,8 +1179,8 @@ mod tests {
         });
         delta.finished_at = Some("2026-12-04T09:20:02Z".to_string());
         delta.elapsed_ms = 1000;
-        assert!(update_run_if_active_on(&db, &delta).await.unwrap());
-        let done = get_run_on(&db, "rc-delta-prod").await.unwrap().unwrap();
+        assert!(store.update_run_if_active(&delta).await.unwrap());
+        let done = store.get_run("rc-delta-prod").await.unwrap().unwrap();
         assert_eq!(done.status, CheckRunStatus::Completed);
         assert_eq!(done.parent_run_id.as_deref(), Some(latest.run_id.as_str()));
         let stats = done.delta_stats.expect("delta_stats persisted via update_run_if_active_on");

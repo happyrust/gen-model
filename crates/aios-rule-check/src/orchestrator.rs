@@ -14,34 +14,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use aios_core::{RefU64, RefnoEnum, SUL_DB};
+use aios_core::RefU64;
 use chrono::Utc;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::host::DbSetProvider;
-use e3d_io::refno::RefNo;
 
 use super::delta::{
     CreateDeltaRunParams, ValidatedDeltaRunPlan, check_baseline_compatibility, compute_dirty_cone,
     diff_finding_fingerprints, max_monotone_spatial_radii_mm, merge_delta_findings,
     validate_delta_run_params,
 };
-use super::governance::{RulePackRecord, get_active_rule_pack};
+use super::governance::RulePackRecord;
 use super::readiness::{ ReadinessAuditReport, ReadinessStatus, collect_readiness_audit_with_options, };
 use super::store::{
-    CheckRunFinding, CheckRunRecord, CheckRunStatus, CheckRunSummary, DeltaRunStats, create_run,
-    delete_findings_for_run, get_run, insert_findings_batch, latest_completed_run_for_identity,
-    list_all_findings_for_run, mark_cancelled_if_active_on, normalize_attr_results,
-    normalize_bran_results, normalize_room_results, normalize_spatial_results, summarize_findings,
-    update_run_if_active,
+    CheckRunFinding, CheckRunRecord, CheckRunStatus, CheckRunSummary, DeltaRunStats, RuleCheckStore,
+    normalize_attr_results, normalize_bran_results, normalize_room_results,
+    normalize_spatial_results, summarize_findings,
 };
 use super::{
-    ElementAttributes, MemoizedElementAttributes, RunOptions, SpatialSnapshot, attr_rules, bran,
-    bran_rules, is_instrument_tubing_refno_with_config, load_scope_naming_config_with_warning,
-    load_spatial_snapshot, parse_scope_refnos, room_rules, rule_supports_dirty_cone_filter,
-    run_with_snapshot, select_rules,
+    ElementAttributes, MemoizedElementAttributes, RunOptions, SpatialSnapshot, attr_rules,
+    bran_rules, load_spatial_snapshot, parse_scope_refnos, room_rules,
+    rule_supports_dirty_cone_filter, run_with_snapshot, select_rules,
 };
 
 pub const ENGINE_SPATIAL: &str = "spatial";
@@ -254,28 +250,27 @@ pub fn validate_create_run_params(params: &CreateRunParams) -> Result<ValidatedR
 /// 进程级异步规则校验任务管理器（追踪活跃任务的取消信号）。
 pub struct CheckRunManager {
     active: DashMap<String, watch::Sender<bool>>,
+    store: RuleCheckStore,
 }
 
 static GLOBAL_MANAGER: OnceLock<CheckRunManager> = OnceLock::new();
 
 impl CheckRunManager {
     pub fn new() -> Self {
-        Self { active: DashMap::new(), }
+        Self { active: DashMap::new(), store: RuleCheckStore::global() }
     }
 
     pub fn global() -> &'static Self { GLOBAL_MANAGER.get_or_init(Self::new) }
 
     pub fn active_count(&self) -> usize { self.active.len() }
 
-    /// 校验入参、检查写入状态与数据就绪度、持久化 `queued` 记录并异步启动后台评测。
-    pub async fn start_run(
-        &'static self,
-        params: CreateRunParams,
-        ctx: RunExecutionContext,
-    ) -> Result<CheckRunRecord, StartRunError> {
-        let plan = validate_create_run_params(&params).map_err(StartRunError::BadRequest)?;
-
-        // 1. 就绪自检 + 双水位快照（传入 allow_while_writing 使水位降级策略与门禁一致）
+    async fn prepare_queued_run(
+        &self,
+        plan: &ValidatedRunPlan,
+        requested_rules: Option<Vec<String>>,
+        ctx: &RunExecutionContext,
+        mode_label: &str,
+    ) -> Result<(CheckRunRecord, ReadinessAuditReport, RulePackRecord, Option<String>), StartRunError> {
         let readiness = collect_readiness_audit_with_options(
             Some(Arc::clone(&ctx.attrs)),
             &ctx.meshes_dir,
@@ -292,7 +287,6 @@ impl CheckRunManager {
             return Err(StartRunError::WritingInProgress { writing_dbnums });
         }
 
-        // 2. 评估所选引擎的整体就绪门槛
         let worst_selected = plan
             .engines
             .iter()
@@ -306,7 +300,7 @@ impl CheckRunManager {
         });
         if worst_selected == ReadinessStatus::Failed {
             return Err(StartRunError::PreconditionFailed {
-                message: "数据就绪探针失败或存在水位不变量损坏，已拒绝启动规则校验".to_string(),
+                message: format!("数据就绪探针失败或存在水位不变量损坏，已拒绝启动{mode_label}"),
                 readiness: Box::new(readiness),
             });
         }
@@ -323,8 +317,7 @@ impl CheckRunManager {
             });
         }
 
-        // 3. 启动前预读项目规则包（确保初始记录与 panic 兜底记录均带真实 revision/checksum）
-        let (active_pack, pack_load_degraded) = match get_active_rule_pack(&ctx.project).await {
+        let (active_pack, pack_load_degraded) = match self.store.get_active_rule_pack(&ctx.project).await {
             Ok(pack) => (pack, None),
             Err(err) => {
                 let msg = format!("读取项目规则包失败，已回落内置默认规则（revision=0）: {err:#}");
@@ -332,7 +325,6 @@ impl CheckRunManager {
             }
         };
 
-        // 4. 落 `queued` 主记录
         let run_id = generate_run_id();
         let mut warnings = readiness.warnings.clone();
         if let Some(ref msg) = pack_load_degraded {
@@ -344,14 +336,14 @@ impl CheckRunManager {
             );
         }
         let record = CheckRunRecord {
-            run_id: run_id.clone(),
+            run_id,
             project: ctx.project.clone(),
             mdb: ctx.mdb.clone(),
             namespace: ctx.namespace.clone(),
             status: CheckRunStatus::Queued,
             durable: ctx.durable,
             engines: plan.engines.clone(),
-            rules: params.rules.clone(),
+            rules: requested_rules,
             scope: plan.scope_raw.clone(),
             precise: plan.precise,
             respect_scope: plan.respect_scope,
@@ -369,33 +361,67 @@ impl CheckRunManager {
             finished_at: None,
             elapsed_ms: 0,
         };
-        create_run(&record).await.map_err(StartRunError::Internal)?;
+        self.store.create_run(&record).await.map_err(StartRunError::Internal)?;
+        Ok((record, readiness, active_pack, pack_load_degraded))
+    }
 
-        // 5. 注册取消令牌并派生带 panic 兜底的后台任务
+    fn spawn_managed_run<F, Fut>(
+        &'static self,
+        panic_fallback_record: CheckRunRecord,
+        panic_label: &'static str,
+        build_task: F,
+    ) where
+        F: FnOnce(watch::Receiver<bool>) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let run_id = panic_fallback_record.run_id.clone();
         self.active.insert(run_id.clone(), cancel_tx);
-        let initial_record = record.clone();
-        let panic_fallback_record = record.clone();
+        let task = build_task(cancel_rx);
+        let store = self.store.clone();
         tokio::spawn(async move {
-            let _guard = ActiveRunGuard { manager: self, run_id: run_id.clone(), };
+            let _guard = ActiveRunGuard { manager: self, run_id };
             let started = Instant::now();
-            let handle = tokio::spawn(async move {
-                execute_run_task(initial_record, plan, ctx, readiness, active_pack, pack_load_degraded, cancel_rx)
-                .await;
-            });
+            let handle = tokio::spawn(task);
             if let Err(join_err) = handle.await {
                 let mut failed = panic_fallback_record;
                 failed.status = CheckRunStatus::Failed;
-                failed.error = Some(format!("规则校验后台任务异常终止: {join_err}"));
+                failed.error = Some(format!("{panic_label}: {join_err}"));
                 failed.finished_at = Some(Utc::now().to_rfc3339());
                 failed.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                if let Err(derr) = delete_findings_for_run(&failed.run_id).await {
+                if let Err(derr) = store.delete_findings_for_run(&failed.run_id).await {
                     log::warn!("[rule_check.orchestrator] panic cleanup findings failed: {derr:#}");
                 }
-                if let Err(uerr) = update_run_if_active(&failed).await {
+                if let Err(uerr) = store.update_run_if_active(&failed).await {
                     log::warn!("[rule_check.orchestrator] panic mark failed error: {uerr:#}");
                 }
             }
+        });
+    }
+
+    /// 校验入参、检查写入状态与数据就绪度、持久化 `queued` 记录并异步启动后台评测。
+    pub async fn start_run(
+        &'static self,
+        params: CreateRunParams,
+        ctx: RunExecutionContext,
+    ) -> Result<CheckRunRecord, StartRunError> {
+        let plan = validate_create_run_params(&params).map_err(StartRunError::BadRequest)?;
+        let (record, readiness, active_pack, pack_load_degraded) = self
+            .prepare_queued_run(&plan, params.rules, &ctx, "规则校验")
+            .await?;
+        let initial_record = record.clone();
+        let store = self.store.clone();
+        self.spawn_managed_run(record.clone(), "规则校验后台任务异常终止", |cancel_rx| {
+            execute_run_task(
+                store,
+                initial_record,
+                plan,
+                ctx,
+                readiness,
+                active_pack,
+                pack_load_degraded,
+                cancel_rx,
+            )
         });
         Ok(record)
     }
@@ -408,137 +434,22 @@ impl CheckRunManager {
     ) -> Result<CheckRunRecord, StartRunError> {
         let delta_plan = validate_delta_run_params(&params).map_err(StartRunError::BadRequest)?;
         let plan = delta_plan.run_plan.clone();
-
-        // 1. 就绪自检 + 双水位快照
-        let readiness = collect_readiness_audit_with_options(
-            Some(Arc::clone(&ctx.attrs)),
-            &ctx.meshes_dir,
-            plan.allow_while_writing,
-        )
-        .await;
-        let writing_dbnums: Vec<u32> = readiness
-            .watermarks
-            .iter()
-            .filter(|w| w.is_writing())
-            .map(|w| w.dbnum)
-            .collect();
-        if !writing_dbnums.is_empty() && !plan.allow_while_writing {
-            return Err(StartRunError::WritingInProgress { writing_dbnums });
-        }
-
-        // 2. 评估所选引擎的整体就绪门槛
-        let worst_selected = plan
-            .engines
-            .iter()
-            .filter_map(|e| readiness.engine_readiness.get(e).copied())
-            .fold(ReadinessStatus::Passed, ReadinessStatus::worst);
-        let all_uncheckable = plan.engines.iter().all(|e| {
-            matches!(
-                readiness.engine_readiness.get(e),
-                Some(ReadinessStatus::Uncheckable | ReadinessStatus::Failed)
-            )
-        });
-        if worst_selected == ReadinessStatus::Failed {
-            return Err(StartRunError::PreconditionFailed {
-                message: "数据就绪探针失败或存在水位不变量损坏，已拒绝启动增量规则校验".to_string(),
-                readiness: Box::new(readiness),
-            });
-        }
-        if !plan.allow_degraded && worst_selected != ReadinessStatus::Passed {
-            return Err(StartRunError::PreconditionFailed {
-                message: format!("所选引擎就绪状态为 {}，当前请求要求 allow_degraded=false", worst_selected.as_str()),
-                readiness: Box::new(readiness),
-            });
-        }
-        if all_uncheckable {
-            return Err(StartRunError::PreconditionFailed {
-                message: "所选引擎前置条件均未就绪（uncheckable），请先完成空间树装载或库初始化".to_string(),
-                readiness: Box::new(readiness),
-            });
-        }
-
-        // 3. 预读项目规则包
-        let (active_pack, pack_load_degraded) = match get_active_rule_pack(&ctx.project).await {
-            Ok(pack) => (pack, None),
-            Err(err) => {
-                let msg = format!("读取项目规则包失败，已回落内置默认规则（revision=0）: {err:#}");
-                (RulePackRecord::builtin_default(&ctx.project), Some(msg))
-            }
-        };
-
-        // 4. 落 `queued` 主记录
-        let run_id = generate_run_id();
-        let mut warnings = readiness.warnings.clone();
-        if let Some(ref msg) = pack_load_degraded {
-            warnings.push(msg.clone());
-        }
-        if !ctx.durable {
-            warnings.push(
-                "当前存储模式为内存库（mem），CheckRun 与违规结果在进程重启后不会保留".to_string(),
-            );
-        }
-        let record = CheckRunRecord {
-            run_id: run_id.clone(),
-            project: ctx.project.clone(),
-            mdb: ctx.mdb.clone(),
-            namespace: ctx.namespace.clone(),
-            status: CheckRunStatus::Queued,
-            durable: ctx.durable,
-            engines: plan.engines.clone(),
-            rules: delta_plan.requested_rules.clone(),
-            scope: plan.scope_raw.clone(),
-            precise: plan.precise,
-            respect_scope: plan.respect_scope,
-            readiness_status: worst_selected,
-            watermarks: readiness.watermarks.clone(),
-            summary: CheckRunSummary::default(),
-            warnings,
-            error: None,
-            rule_pack_revision: active_pack.revision,
-            rule_pack_checksum: Some(active_pack.checksum.clone()),
-            // 仅在后台完成 `(project, mdb, namespace)` 与兼容性校验后写入 `parent_run_id`，防跨项目引用污染
-            parent_run_id: None,
-            delta_stats: None,
-            created_at: Utc::now().to_rfc3339(),
-            started_at: None,
-            finished_at: None,
-            elapsed_ms: 0,
-        };
-        create_run(&record).await.map_err(StartRunError::Internal)?;
-
-        // 5. 注册取消令牌并派生带 panic 兜底的后台增量任务
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.active.insert(run_id.clone(), cancel_tx);
+        let (record, readiness, active_pack, pack_load_degraded) = self
+            .prepare_queued_run(&plan, delta_plan.requested_rules.clone(), &ctx, "增量规则校验")
+            .await?;
         let initial_record = record.clone();
-        let panic_fallback_record = record.clone();
-        tokio::spawn(async move {
-            let _guard = ActiveRunGuard { manager: self, run_id: run_id.clone(), };
-            let started = Instant::now();
-            let handle = tokio::spawn(async move {
-                execute_delta_run_task(
-                    initial_record,
-                    delta_plan,
-                    ctx,
-                    readiness,
-                    active_pack,
-                    pack_load_degraded,
-                    cancel_rx,
-                )
-                .await;
-            });
-            if let Err(join_err) = handle.await {
-                let mut failed = panic_fallback_record;
-                failed.status = CheckRunStatus::Failed;
-                failed.error = Some(format!("增量规则校验后台任务异常终止: {join_err}"));
-                failed.finished_at = Some(Utc::now().to_rfc3339());
-                failed.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                if let Err(derr) = delete_findings_for_run(&failed.run_id).await {
-                    log::warn!("[rule_check.orchestrator] delta panic cleanup findings failed: {derr:#}");
-                }
-                if let Err(uerr) = update_run_if_active(&failed).await {
-                    log::warn!("[rule_check.orchestrator] delta panic mark failed error: {uerr:#}");
-                }
-            }
+        let store = self.store.clone();
+        self.spawn_managed_run(record.clone(), "增量规则校验后台任务异常终止", |cancel_rx| {
+            execute_delta_run_task(
+                store,
+                initial_record,
+                delta_plan,
+                ctx,
+                readiness,
+                active_pack,
+                pack_load_degraded,
+                cancel_rx,
+            )
         });
         Ok(record)
     }
@@ -548,7 +459,7 @@ impl CheckRunManager {
         if let Some(tx) = self.active.get(run_id) {
             let _ = tx.send(true);
         }
-        let Some(existing) = get_run(run_id).await? else {
+        let Some(existing) = self.store.get_run(run_id).await? else {
             return Ok(CancelRunOutcome::NotFound);
         };
         if existing.status == CheckRunStatus::Cancelled {
@@ -558,13 +469,10 @@ impl CheckRunManager {
             return Ok(CancelRunOutcome::AlreadyTerminal(existing));
         }
         let finished_at = Utc::now().to_rfc3339();
-        let Some((updated, transitioned)) = mark_cancelled_if_active_on(
-            &SUL_DB,
-            run_id,
-            &finished_at,
-            "cancelled by API request",
-        )
-        .await?
+        let Some((updated, transitioned)) = self
+            .store
+            .mark_cancelled_if_active(run_id, &finished_at, "cancelled by API request")
+            .await?
         else {
             return Ok(CancelRunOutcome::NotFound);
         };
@@ -600,6 +508,7 @@ pub fn store_is_durable() -> bool {
 fn is_cancelled(rx: &watch::Receiver<bool>) -> bool { *rx.borrow() }
 
 async fn execute_run_task(
+    store: RuleCheckStore,
     mut record: CheckRunRecord,
     plan: ValidatedRunPlan,
     ctx: RunExecutionContext,
@@ -621,7 +530,7 @@ async fn execute_run_task(
     let started = Instant::now();
     record.status = CheckRunStatus::Running;
     record.started_at = Some(Utc::now().to_rfc3339());
-    match update_run_if_active(&record).await {
+    match store.update_run_if_active(&record).await {
         Ok(true) => {}
         Ok(false) => return, // 已被并发取消
         Err(err) => log::warn!("[rule_check.orchestrator] mark running failed: {err:#}"),
@@ -651,13 +560,14 @@ async fn execute_run_task(
     if pass.cancelled {
         record.warnings.extend(pass.warnings);
         base_degraded_reasons.extend(pass.degraded_reasons);
-        finalize_cancelled(&mut record, started, pass.rules_run, base_degraded_reasons).await;
+        finalize_cancelled(&store, &mut record, started, pass.rules_run, base_degraded_reasons).await;
         return;
     }
 
     record.warnings.extend(pass.warnings);
     base_degraded_reasons.extend(pass.degraded_reasons);
     finalize_and_persist_findings(
+        &store,
         record,
         pass.findings,
         &active_pack,
@@ -856,6 +766,7 @@ async fn run_engines_pass(
 }
 
 async fn finalize_and_persist_findings(
+    store: &RuleCheckStore,
     mut record: CheckRunRecord,
     mut findings: Vec<CheckRunFinding>,
     active_pack: &RulePackRecord,
@@ -883,21 +794,21 @@ async fn finalize_and_persist_findings(
         record.error = last_engine_error.or_else(|| Some("所有规则引擎执行失败".to_string()));
         record.finished_at = Some(Utc::now().to_rfc3339());
         record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        if let Err(uerr) = update_run_if_active(&record).await {
+        if let Err(uerr) = store.update_run_if_active(&record).await {
             log::warn!("[rule_check.orchestrator] mark all-failed update error: {uerr:#}");
         }
         return;
     }
 
-    if let Err(err) = insert_findings_batch(&findings).await {
-        if let Err(derr) = delete_findings_for_run(&record.run_id).await {
+    if let Err(err) = store.insert_findings_batch(&findings).await {
+        if let Err(derr) = store.delete_findings_for_run(&record.run_id).await {
             log::warn!("[rule_check.orchestrator] cleanup partial findings after insert error failed: {derr:#}");
         }
         record.status = CheckRunStatus::Failed;
         record.error = Some(format!("写入 rule_check_findings 失败: {err:#}"));
         record.finished_at = Some(Utc::now().to_rfc3339());
         record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        if let Err(uerr) = update_run_if_active(&record).await {
+        if let Err(uerr) = store.update_run_if_active(&record).await {
             log::warn!("[rule_check.orchestrator] mark failed update error: {uerr:#}");
         }
         return;
@@ -912,25 +823,26 @@ async fn finalize_and_persist_findings(
     record.status = final_status;
     record.finished_at = Some(Utc::now().to_rfc3339());
     record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-    match update_run_if_active(&record).await {
+    match store.update_run_if_active(&record).await {
         Ok(true) => {}
         Ok(false) => {
-            if let Err(derr) = delete_findings_for_run(&record.run_id).await {
+            if let Err(derr) = store.delete_findings_for_run(&record.run_id).await {
                 log::warn!("[rule_check.orchestrator] cleanup findings after concurrent cancel failed: {derr:#}");
             }
         }
         Err(err) => {
             log::warn!("[rule_check.orchestrator] final update failed, retrying cleanup: {err:#}");
-            let _ = delete_findings_for_run(&record.run_id).await;
+            let _ = store.delete_findings_for_run(&record.run_id).await;
             record.status = CheckRunStatus::Failed;
             record.summary = CheckRunSummary::default();
             record.error = Some(format!("终态落库失败: {err:#}"));
-            let _ = update_run_if_active(&record).await;
+            let _ = store.update_run_if_active(&record).await;
         }
     }
 }
 
 async fn execute_delta_run_task(
+    store: RuleCheckStore,
     mut record: CheckRunRecord,
     delta_plan: ValidatedDeltaRunPlan,
     ctx: RunExecutionContext,
@@ -953,7 +865,7 @@ async fn execute_delta_run_task(
     let started = Instant::now();
     record.status = CheckRunStatus::Running;
     record.started_at = Some(Utc::now().to_rfc3339());
-    match update_run_if_active(&record).await {
+    match store.update_run_if_active(&record).await {
         Ok(true) => {}
         Ok(false) => return,
         Err(err) => log::warn!("[rule_check.orchestrator] delta mark running failed: {err:#}"),
@@ -969,12 +881,12 @@ async fn execute_delta_run_task(
 
     // 1. 解析基线 CheckRun（严守 `(project, mdb, namespace)` 三元组身份隔离）
     if is_cancelled(&cancel_rx) {
-        finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+        finalize_cancelled(&store, &mut record, started, 0, base_degraded_reasons).await;
         return;
     }
     let mut fallback_reason: Option<String> = None;
     let resolved_baseline = match &delta_plan.baseline_run_id {
-        Some(id) => match get_run(id).await {
+        Some(id) => match store.get_run(id).await {
             Ok(Some(run)) => Some(run),
             Ok(None) => {
                 fallback_reason = Some(format!("baseline_not_found:{id}"));
@@ -985,7 +897,9 @@ async fn execute_delta_run_task(
                 None
             }
         },
-        None => match latest_completed_run_for_identity(&ctx.project, &ctx.mdb, &ctx.namespace).await
+        None => match store
+            .latest_completed_run_for_identity(&ctx.project, &ctx.mdb, &ctx.namespace)
+            .await
         {
             Ok(Some(run)) => Some(run),
             Ok(None) => {
@@ -1000,7 +914,7 @@ async fn execute_delta_run_task(
     };
 
     if is_cancelled(&cancel_rx) {
-        finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+        finalize_cancelled(&store, &mut record, started, 0, base_degraded_reasons).await;
         return;
     }
 
@@ -1021,7 +935,7 @@ async fn execute_delta_run_task(
         ) {
             Ok(()) => {
                 record.parent_run_id = Some(base.run_id.clone());
-                match list_all_findings_for_run(&base.run_id).await {
+                match store.list_all_findings_for_run(&base.run_id).await {
                     Ok(rows) => {
                         baseline_findings = rows;
                         has_compatible_baseline = true;
@@ -1039,7 +953,7 @@ async fn execute_delta_run_task(
     }
 
     if is_cancelled(&cancel_rx) {
-        finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+        finalize_cancelled(&store, &mut record, started, 0, base_degraded_reasons).await;
         return;
     }
 
@@ -1098,7 +1012,7 @@ async fn execute_delta_run_task(
                     Arc::new(MemoizedElementAttributes::new(Arc::clone(&ctx.attrs)));
                 let snapshot = load_spatial_snapshot(&selected_rules, Arc::clone(&memo_attrs), true).await;
                 if is_cancelled(&cancel_rx) {
-                    finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+                    finalize_cancelled(&store, &mut record, started, 0, base_degraded_reasons).await;
                     return;
                 }
                 if !snapshot.ready {
@@ -1130,7 +1044,7 @@ async fn execute_delta_run_task(
                     })
                     .await;
                     if is_cancelled(&cancel_rx) {
-                        finalize_cancelled(&mut record, started, 0, base_degraded_reasons).await;
+                        finalize_cancelled(&store, &mut record, started, 0, base_degraded_reasons).await;
                         return;
                     }
                     match cone_res {
@@ -1167,7 +1081,7 @@ async fn execute_delta_run_task(
                                     record.warnings.extend(spatial_pass.warnings);
                                     let mut reasons = base_degraded_reasons;
                                     reasons.extend(spatial_pass.degraded_reasons);
-                                    finalize_cancelled(&mut record, started, spatial_pass.rules_run, reasons).await;
+                                    finalize_cancelled(&store, &mut record, started, spatial_pass.rules_run, reasons).await;
                                     return;
                                 }
                                 if spatial_pass.spatial_truncated {
@@ -1222,7 +1136,7 @@ async fn execute_delta_run_task(
                                             rules_run += non_spatial_pass.rules_run;
                                             if non_spatial_pass.cancelled {
                                                 record.warnings.extend(warnings_all);
-                                                finalize_cancelled(&mut record, started, rules_run, degraded_all)
+                                                finalize_cancelled(&store, &mut record, started, rules_run, degraded_all)
                                                 .await;
                                                 return;
                                             }
@@ -1249,6 +1163,7 @@ async fn execute_delta_run_task(
                                         record.delta_stats = Some(stats);
                                         record.warnings.extend(warnings_all);
                                         finalize_and_persist_findings(
+                                            &store,
                                             record,
                                             final_merge.findings,
                                             &active_pack,
@@ -1294,7 +1209,7 @@ async fn execute_delta_run_task(
         record.warnings.extend(pass.warnings);
         let mut reasons = base_degraded_reasons;
         reasons.extend(pass.degraded_reasons);
-        finalize_cancelled(&mut record, started, pass.rules_run, reasons).await;
+        finalize_cancelled(&store, &mut record, started, pass.rules_run, reasons).await;
         return;
     }
 
@@ -1313,6 +1228,7 @@ async fn execute_delta_run_task(
     let mut reasons = base_degraded_reasons;
     reasons.extend(pass.degraded_reasons);
     finalize_and_persist_findings(
+        &store,
         record,
         pass.findings,
         &active_pack,
@@ -1376,6 +1292,7 @@ fn effective_engine_rule_ids(
 }
 
 async fn finalize_cancelled(
+    store: &RuleCheckStore,
     record: &mut CheckRunRecord,
     started: Instant,
     rules_run: usize,
@@ -1387,17 +1304,9 @@ async fn finalize_cancelled(
     record.error = Some("cancelled while executing".to_string());
     record.finished_at = Some(Utc::now().to_rfc3339());
     record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-    if let Err(err) = update_run_if_active(record).await {
+    if let Err(err) = store.update_run_if_active(record).await {
         log::warn!("[rule_check.orchestrator] finalize cancelled failed: {err:#}");
     }
-}
-
-fn parse_refno(value: &str) -> anyhow::Result<RefNo> {
-    let normalized = value.trim().trim_start_matches('=').replace('_', "/");
-    let (word0, word1) = normalized
-        .split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("invalid refno {value}"))?;
-    Ok(RefNo::new(word0.parse()?, word1.parse()?))
 }
 
 async fn run_bran_engine(
@@ -1408,169 +1317,18 @@ async fn run_bran_engine(
     mbd_service: Option<Arc<dyn DbSetProvider>>,
     cancel_rx: &watch::Receiver<bool>,
 ) -> anyhow::Result<Option<bran_rules::BranRunAllResponse>> {
-    let started = Instant::now();
     let brans = crate::host::host().read_tube_index().await?;
-    let all_branches: Vec<RefU64> = brans.keys().copied().collect();
-    let (filtered_branches, scope_applied, mut scope_warnings) = match &requested_scope {
-        Some(req_scope) => {
-            let req_scope = req_scope.clone();
-            let attrs_clone = Arc::clone(&attrs);
-            tokio::task::spawn_blocking(move || {
-                let resolved = super::resolve_site_zone_scope(&req_scope, attrs_clone.as_ref());
-                let kept: Vec<RefU64> = all_branches
-                    .into_iter()
-                    .filter(|&b| super::in_site_zone_scope(b, &resolved, attrs_clone.as_ref()))
-                    .collect();
-                (kept, Some(resolved.applied), resolved.warnings)
-            })
-            .await
-            .map_err(|join| anyhow::anyhow!("BRAN 范围过滤异常结束: {join}"))?
-        }
-        None => (all_branches, None, Vec::new()),
-    };
-
-    let brans_total = filtered_branches.len();
-    let mut failures: Vec<String> = Vec::new();
-    let mut by_db: BTreeMap<u32, Vec<(RefU64, _)>> = BTreeMap::new();
-    for branch in filtered_branches {
-        let text = RefnoEnum::from(branch).to_pdms_str();
-        match parse_refno(&text) {
-            Ok(refno) => by_db.entry(refno.dbno()).or_default().push((branch, refno)),
-            Err(error) => failures.push(format!("{text}: {error:#}")),
-        }
-    }
-
-    let (scope_cfg, scope_cfg_warning) = load_scope_naming_config_with_warning();
-    if let Some(warn) = scope_cfg_warning {
-        scope_warnings.push(warn);
-    }
-
-    let mut per_branch = Vec::new();
-    let mut brans_skipped = 0usize;
-    let mut brans_missing_db = 0usize;
-    let mut group_failed_brans = 0usize;
-    let mut group_failure_msgs = 0usize;
-
-    for (dbno, group) in by_db {
-        if is_cancelled(cancel_rx) {
-            return Ok(None);
-        }
-        let group_len = group.len();
-        let prebuilt_set = match &mbd_service {
-            Some(_) => None,
-            None => Some(crate::host::host().build_db_set(dbno).await?),
-        };
-        let mbd_service = mbd_service.clone();
-        let attrs_clone = Arc::clone(&attrs);
-        let ids_clone = ids.clone();
-        let scope_cfg = scope_cfg.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            let set = match (prebuilt_set, mbd_service) {
-                (Some(set), _) => set,
-                (None, Some(svc)) => svc.build_set(dbno)?,
-                (None, None) => unreachable!("prebuilt_set populated when mbd_service is None"),
-            };
-            let config = bran_rules::BranRuleConfig::default();
-            let mut done = Vec::with_capacity(group.len());
-            let mut skipped = 0usize;
-            let mut missing_db = 0usize;
-            let mut failed = Vec::new();
-            for (branch, refno) in group {
-                let query = match aios_mbd::branch_query_for_rule_check(&set, refno) {
-                    Ok(q) => q,
-                    Err(aios_mbd::BranchQueryError::Db(
-                        e3d_io::db_element::DbElementError::DbNotRegistered { .. },
-                    )) => {
-                        missing_db += 1;
-                        continue;
-                    }
-                    Err(
-                        aios_mbd::BranchQueryError::NotRouteContainer { .. }
-                        | aios_mbd::BranchQueryError::NotPipeRoute { .. },
-                    ) => {
-                        skipped += 1;
-                        continue;
-                    }
-                    Err(error) => {
-                        let msg = error.to_string();
-                        if msg.contains("没注册进这个 DbSet") {
-                            missing_db += 1;
-                        } else if msg.contains("branch has no members") {
-                            skipped += 1;
-                        } else {
-                            failed.push(format!("{}: {msg}", branch.to_pdms_str()));
-                        }
-                        continue;
-                    }
-                };
-                let chain = match bran::BranchChain::from_query(branch, &query.result) {
-                    Ok(chain) => chain,
-                    Err(message) => {
-                        failed.push(format!("{}: {message}", branch.to_pdms_str()));
-                        continue;
-                    }
-                };
-                done.push(bran_rules::evaluate_chain_in_scope(
-                    &chain,
-                    ids_clone.as_deref(),
-                    &config,
-                    bran_rules::BranScope {
-                        instrument_tubing: is_instrument_tubing_refno_with_config(
-                            branch,
-                            Some(branch),
-                            attrs_clone.as_ref(),
-                            &scope_cfg,
-                        ),
-                        respect_scope,
-                    },
-                ));
-            }
-            anyhow::Ok((done, skipped, missing_db, failed))
-        })
-        .await;
-
-        match outcome {
-            Ok(Ok((done, skipped, missing_db, failed))) => {
-                per_branch.extend(done);
-                brans_skipped += skipped;
-                brans_missing_db += missing_db;
-                failures.extend(failed);
-            }
-            Ok(Err(error)) => {
-                let msg = format!("{error:#}");
-                if msg.contains("没注册进这个 DbSet") {
-                    brans_missing_db += group_len;
-                } else {
-                    group_failed_brans += group_len;
-                    group_failure_msgs += 1;
-                    failures.push(format!("库 {dbno} 打不开: {msg}"));
-                }
-            }
-            Err(join) => {
-                group_failed_brans += group_len;
-                group_failure_msgs += 1;
-                failures.push(format!("库 {dbno} 评测任务异常结束: {join}"));
-            }
-        }
-    }
-
-    let branch_failed_count = failures.len().saturating_sub(group_failure_msgs);
-    let mut aggregated = bran_rules::aggregate_run_all(
-        per_branch,
-        ids.as_deref(),
-        brans_total,
-        failures,
-        started.elapsed().as_millis(),
-    );
-    aggregated.brans_failed = branch_failed_count + group_failed_brans;
-    aggregated.brans_skipped = brans_skipped;
-    aggregated.brans_missing_db = brans_missing_db;
-    aggregated.scope_applied = scope_applied;
-    if !scope_warnings.is_empty() {
-        scope_warnings.extend(aggregated.warnings);
-        aggregated.warnings = scope_warnings;
-    }
-    Ok(Some(aggregated))
+    bran_rules::run_bran_batch(bran_rules::BranBatchRequest {
+        branch_refnos: brans.keys().copied().collect(),
+        ids,
+        requested_scope,
+        respect_scope,
+        attrs: Some(attrs),
+        db_set_provider: mbd_service,
+        cancel_rx: Some(cancel_rx),
+        include_skip_warnings: false,
+    })
+    .await
 }
 
 #[cfg(test)]

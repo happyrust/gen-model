@@ -4,7 +4,7 @@
 //! - 分页查询一律外包内层子查询 + `id` 平手键，避免复合索引上的 `ORDER BY ... LIMIT ... START` 缺陷；
 //! - 计数走 `array::len((SELECT VALUE id ...))`，避免未索引 `AND` + `GROUP ALL` 陷阱；
 //! - 所有时间戳以 RFC3339 字符串落库，规避 `type::string(NONE)` 报错；
-//! - 所有读/写均提供 `*_on(db, ...)` 入口以便在 `mem://` 上做真实 SurrealDB 实跑测试。
+//! - 所有读/写均经由 [`RuleCheckStore`] 执行，`new(db)` 供 `mem://` 测试直接注入。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -35,19 +35,43 @@ pub const DEFAULT_PAGE_LIMIT: usize = 100;
 
 static RULE_CHECK_SCHEMA_READY: OnceCell<()> = OnceCell::const_new();
 
-/// 确保规则校验表与索引在 `SUL_DB` 上已就位（进程内只跑一次，失败自动重试）。
-pub async fn ensure_rule_check_schema() -> Result<()> {
-    RULE_CHECK_SCHEMA_READY
-        .get_or_try_init(|| apply_rule_check_schema_on(&SUL_DB))
-        .await?;
-    Ok(())
-}
-
-/// 在指定 Surreal 句柄上执行规则校验 DDL（幂等，供测试与首启复用）。
-pub async fn apply_rule_check_schema_on(db: &Surreal<Any>) -> Result<()> {
+async fn apply_schema_on(db: &Surreal<Any>) -> Result<()> {
     db.query(RULE_CHECK_SCHEMA_SURQL)
         .await.context("apply rule_check_tables.surql")?.check().context("check rule_check_tables.surql")?;
     Ok(())
+}
+
+/// 规则校验 SurrealDB 存储句柄，统一封装全局 `SUL_DB`（首启自动应用 DDL）与测试注入 `mem://` 库。
+#[derive(Clone)]
+pub struct RuleCheckStore {
+    db: Surreal<Any>,
+    ensure_global_schema: bool,
+}
+
+impl RuleCheckStore {
+    /// 基于指定 SurrealDB 句柄构造（调用方在需要时自行调用 `apply_schema`）。
+    pub fn new(db: Surreal<Any>) -> Self {
+        Self { db, ensure_global_schema: false }
+    }
+
+    /// 绑定进程全局 `SUL_DB`，首次访问时幂等初始化规则校验表与索引。
+    pub fn global() -> Self {
+        Self { db: SUL_DB.clone(), ensure_global_schema: true }
+    }
+
+    /// 幂等执行规则校验 DDL（供测试与显式建表调用）。
+    pub async fn apply_schema(&self) -> Result<()> {
+        apply_schema_on(&self.db).await
+    }
+
+    pub(crate) async fn conn(&self) -> Result<&Surreal<Any>> {
+        if self.ensure_global_schema {
+            RULE_CHECK_SCHEMA_READY
+                .get_or_try_init(|| apply_schema_on(&self.db))
+                .await?;
+        }
+        Ok(&self.db)
+    }
 }
 
 /// 一次统一规则校验任务的生命周期状态。
@@ -664,304 +688,12 @@ const FINDING_PROJECTION: &str = "run_id, seq, engine, rule_id, issue, disciplin
     fingerprint, source_refno, target_refno, room_num, branch_refno, highlight_refnos, \
     measured_mm, threshold_mm, accuracy, detail, witness";
 
-pub async fn create_run(record: &CheckRunRecord) -> Result<()> {
-    ensure_rule_check_schema().await?;
-    create_run_on(&SUL_DB, record).await
-}
-
-pub async fn create_run_on(db: &Surreal<Any>, record: &CheckRunRecord) -> Result<()> {
-    db.query("CREATE rule_check_runs CONTENT $record;")
-        .bind(("record", record.clone()))
-        .await.context("create rule_check_runs record")?.check().context("check create rule_check_runs record")?;
-    Ok(())
-}
-
-pub async fn update_run_if_active(record: &CheckRunRecord) -> Result<bool> {
-    ensure_rule_check_schema().await?;
-    update_run_if_active_on(&SUL_DB, record).await
-}
-
-/// 仅当数据库中的记录仍处于 `queued` / `running` 态时才更新（防止异步任务覆盖并发 `cancel` 落下的终态）。
-pub async fn update_run_if_active_on(db: &Surreal<Any>, record: &CheckRunRecord) -> Result<bool> {
-    let mut response = db
-        .query(
-            "UPDATE rule_check_runs SET \
-                status = $status, \
-                summary = $summary, \
-                warnings = $warnings, \
-                error = $error, \
-                rule_pack_revision = $rule_pack_revision, \
-                rule_pack_checksum = $rule_pack_checksum, \
-                parent_run_id = $parent_run_id, \
-                delta_stats = $delta_stats, \
-                started_at = $started_at, \
-                finished_at = $finished_at, \
-                elapsed_ms = $elapsed_ms \
-             WHERE run_id = $run_id AND status IN ['queued', 'running'] \
-             RETURN VALUE run_id;",
-        )
-        .bind(("run_id", record.run_id.clone()))
-        .bind(("status", record.status))
-        .bind(("summary", record.summary.clone()))
-        .bind(("warnings", record.warnings.clone()))
-        .bind(("error", record.error.clone()))
-        .bind(("rule_pack_revision", record.rule_pack_revision))
-        .bind(("rule_pack_checksum", record.rule_pack_checksum.clone()))
-        .bind(("parent_run_id", record.parent_run_id.clone()))
-        .bind(("delta_stats", record.delta_stats.clone()))
-        .bind(("started_at", record.started_at.clone()))
-        .bind(("finished_at", record.finished_at.clone()))
-        .bind(("elapsed_ms", record.elapsed_ms))
-        .await
-        .context("update active rule_check_runs record")?
-        .check().context("check update active rule_check_runs record")?;
-    let updated: Vec<String> = response.take(0).context("decode update active rule_check_runs result")?;
-    Ok(!updated.is_empty())
-}
-
-pub async fn delete_findings_for_run(run_id: &str) -> Result<()> {
-    ensure_rule_check_schema().await?;
-    delete_findings_for_run_on(&SUL_DB, run_id).await
-}
-
-pub async fn delete_findings_for_run_on(db: &Surreal<Any>, run_id: &str) -> Result<()> {
-    db.query("DELETE rule_check_findings WHERE run_id = $run_id;")
-        .bind(("run_id", run_id.to_string()))
-        .await
-        .context("delete rule_check_findings for run")?.check().context("check delete rule_check_findings for run")?;
-    Ok(())
-}
-
-pub async fn get_run(run_id: &str) -> Result<Option<CheckRunRecord>> {
-    ensure_rule_check_schema().await?;
-    get_run_on(&SUL_DB, run_id).await
-}
-
-pub async fn get_run_on(db: &Surreal<Any>, run_id: &str) -> Result<Option<CheckRunRecord>> {
-    let sql = format!("SELECT {RUN_PROJECTION} FROM rule_check_runs WHERE run_id = $run_id LIMIT 1;");
-    let mut response = db
-        .query(sql)
-        .bind(("run_id", run_id.to_string()))
-        .await
-        .context("select rule_check_runs by run_id")?.check().context("check select rule_check_runs by run_id")?;
-    let rows: Vec<CheckRunRecord> = response.take(0).context("decode CheckRunRecord")?;
-    Ok(rows.into_iter().next())
-}
-
-pub async fn list_runs(limit: usize, offset: usize) -> Result<RunPage> {
-    ensure_rule_check_schema().await?;
-    list_runs_on(&SUL_DB, limit, offset).await
-}
-
-pub async fn list_runs_on(db: &Surreal<Any>, limit: usize, offset: usize) -> Result<RunPage> {
-    let lim = if limit == 0 {
-        DEFAULT_PAGE_LIMIT
-    } else {
-        limit.min(MAX_PAGE_LIMIT)
-    };
-    let count_sql = "RETURN array::len((SELECT VALUE id FROM rule_check_runs));";
-    let Ok(offset_i64) = i64::try_from(offset) else {
-        let mut resp = db
-            .query(count_sql).await.context("count rule_check_runs")?.check().context("check count rule_check_runs")?;
-        let total: usize = resp.take::<Option<usize>>(0).context("decode rule_check_runs total")?.unwrap_or(0);
-        return Ok(RunPage { total, limit: lim, offset, items: Vec::new(), });
-    };
-    let page_sql = format!(
-        "SELECT * FROM (\
-            SELECT id, {RUN_PROJECTION} FROM rule_check_runs\
-         ) ORDER BY created_at DESC, id DESC LIMIT $limit START $offset;"
-    );
-    let mut response = db
-        .query(format!("{count_sql}\n{page_sql}"))
-        .bind(("limit", lim as i64))
-        .bind(("offset", offset_i64))
-        .await.context("list rule_check_runs")?.check().context("check list rule_check_runs")?;
-    let total: usize = response.take::<Option<usize>>(0).context("decode rule_check_runs total")?.unwrap_or(0);
-    let items: Vec<CheckRunRecord> = response.take(1).context("decode rule_check_runs page")?;
-    Ok(RunPage { total, limit: lim, offset, items, })
-}
-
-pub async fn insert_findings_batch(findings: &[CheckRunFinding]) -> Result<()> {
-    ensure_rule_check_schema().await?;
-    insert_findings_batch_on(&SUL_DB, findings).await
-}
-
-pub async fn insert_findings_batch_on(db: &Surreal<Any>, findings: &[CheckRunFinding]) -> Result<()> {
-    if findings.is_empty() {
-        return Ok(());
-    }
-    for chunk in findings.chunks(FINDINGS_INSERT_CHUNK_SIZE) {
-        let batch: Vec<CheckRunFinding> = chunk.to_vec();
-        db.query("INSERT INTO rule_check_findings $rows;")
-            .bind(("rows", batch))
-            .await
-            .context("insert rule_check_findings chunk")?.check().context("check insert rule_check_findings chunk")?;
-    }
-    Ok(())
-}
-
-pub async fn query_findings(run_id: &str, filter: &FindingFilter) -> Result<FindingPage> {
-    ensure_rule_check_schema().await?;
-    query_findings_on(&SUL_DB, run_id, filter).await
-}
-
-pub async fn get_finding_by_seq(run_id: &str, seq: i64) -> Result<Option<CheckRunFinding>> {
-    ensure_rule_check_schema().await?;
-    get_finding_by_seq_on(&SUL_DB, run_id, seq).await
-}
-
-pub async fn get_finding_by_seq_on(db: &Surreal<Any>, run_id: &str, seq: i64) -> Result<Option<CheckRunFinding>> {
-    let sql = format!(
-        "SELECT {FINDING_PROJECTION} FROM rule_check_findings \
-         WHERE run_id = $run_id AND seq = $seq LIMIT 1;"
-    );
-    let mut resp = db
-        .query(sql)
-        .bind(("run_id", run_id.to_string()))
-        .bind(("seq", seq))
-        .await
-        .context("select single rule_check_finding")?.check().context("check select single rule_check_finding")?;
-    let rows: Vec<CheckRunFinding> = resp.take(0).context("decode CheckRunFinding")?;
-    Ok(rows.into_iter().next())
-}
-
-/// 读取最近一次已结束（`completed` 或 `degraded`）的 CheckRun（供校审域 `aux-data` 回填规则违规）。
-pub async fn latest_finished_run_on(db: &Surreal<Any>) -> Result<Option<CheckRunRecord>> {
-    let sql = format!(
-        "SELECT * FROM (\
-            SELECT id, {RUN_PROJECTION} FROM rule_check_runs \
-            WHERE status IN ['completed', 'degraded']\
-         ) ORDER BY created_at DESC, id DESC LIMIT 1;"
-    );
-    let mut resp = db
-        .query(sql)
-        .await
-        .context("select latest finished rule_check_runs")?
-        .check().context("check select latest finished rule_check_runs")?;
-    let rows: Vec<CheckRunRecord> = resp.take(0).context("decode latest CheckRunRecord")?;
-    Ok(rows.into_iter().next())
-}
-
-/// 读取指定 `(project, mdb, namespace)` 最近一次 `completed` 的 CheckRun（供增量重算解析默认基线，防跨 MDB/namespace 串库）。
-pub async fn latest_completed_run_for_identity(
-    project: &str,
-    mdb: &str,
-    namespace: &str,
-) -> Result<Option<CheckRunRecord>> {
-    ensure_rule_check_schema().await?;
-    latest_completed_run_for_identity_on(&SUL_DB, project, mdb, namespace).await
-}
-
-pub async fn latest_completed_run_for_identity_on(
-    db: &Surreal<Any>,
-    project: &str,
-    mdb: &str,
-    namespace: &str,
-) -> Result<Option<CheckRunRecord>> {
-    let sql = format!(
-        "SELECT * FROM (\
-            SELECT id, {RUN_PROJECTION} FROM rule_check_runs \
-            WHERE project = $project AND mdb = $mdb AND namespace = $namespace AND status = 'completed'\
-         ) ORDER BY created_at DESC, id DESC LIMIT 1;"
-    );
-    let mut resp = db
-        .query(sql)
-        .bind(("project", project.trim().to_string()))
-        .bind(("mdb", mdb.trim().to_string()))
-        .bind(("namespace", namespace.trim().to_string()))
-        .await
-        .context("select latest completed rule_check_runs for identity")?
-        .check().context("check select latest completed rule_check_runs for identity")?;
-    let rows: Vec<CheckRunRecord> = resp.take(0).context("decode latest CheckRunRecord")?;
-    Ok(rows.into_iter().next())
-}
-
-/// 分页拉取某次 CheckRun 的全部违规项（按 `seq` 升序，不做 5,000 硬截断）。
-pub async fn list_all_findings_for_run(run_id: &str) -> Result<Vec<CheckRunFinding>> {
-    ensure_rule_check_schema().await?;
-    list_all_findings_for_run_on(&SUL_DB, run_id).await
-}
-
-/// 分页拉取某次 CheckRun 的全部违规项（按 `seq` 升序，不做 5,000 硬截断，供 `aux-data` 与增量合并全量读取）。
-pub async fn list_all_findings_for_run_on(db: &Surreal<Any>, run_id: &str) -> Result<Vec<CheckRunFinding>> {
-    const CHUNK: usize = 2_000;
-    let sql = format!(
-        "SELECT * FROM (\
-            SELECT id, {FINDING_PROJECTION} FROM rule_check_findings WHERE run_id = $run_id\
-         ) ORDER BY seq ASC, id ASC LIMIT $limit START $offset;"
-    );
-    let mut all = Vec::new();
-    let mut offset: usize = 0;
-    loop {
-        let mut resp = db
-            .query(&sql)
-            .bind(("run_id", run_id.to_string()))
-            .bind(("limit", CHUNK as i64))
-            .bind(("offset", offset as i64))
-            .await
-            .context("list all findings chunk for run")?.check().context("check list all findings chunk for run")?;
-        let batch: Vec<CheckRunFinding> = resp.take(0).context("decode CheckRunFinding chunk")?;
-        let count = batch.len();
-        all.extend(batch);
-        if count < CHUNK {
-            break;
-        }
-        offset += count;
-    }
-    Ok(all)
-}
-
-pub async fn query_findings_on(db: &Surreal<Any>, run_id: &str, filter: &FindingFilter) -> Result<FindingPage> {
-    let limit = filter.normalized_limit();
-    let mut clauses = vec!["run_id = $run_id"];
-    if filter.engine.is_some() {
-        clauses.push("engine = $engine");
-    }
-    if filter.rule_id.is_some() {
-        clauses.push("rule_id = $rule_id");
-    }
-    if filter.discipline.is_some() {
-        clauses.push("discipline = $discipline");
-    }
-    if filter.severity.is_some() {
-        clauses.push("severity = $severity");
-    }
-    let where_clause = clauses.join(" AND ");
-    let count_sql = format!("RETURN array::len((SELECT VALUE id FROM rule_check_findings WHERE {where_clause}));");
-    let Ok(offset_i64) = i64::try_from(filter.offset) else {
-        let mut q = db.query(count_sql).bind(("run_id", run_id.to_string()));
-        if let Some(engine) = &filter.engine {
-            q = q.bind(("engine", engine.clone()));
-        }
-        if let Some(rule_id) = &filter.rule_id {
-            q = q.bind(("rule_id", rule_id.clone()));
-        }
-        if let Some(discipline) = &filter.discipline {
-            q = q.bind(("discipline", discipline.clone()));
-        }
-        if let Some(severity) = &filter.severity {
-            q = q.bind(("severity", severity.clone()));
-        }
-        let mut resp = q
-            .await.context("count rule_check_findings")?.check().context("check count rule_check_findings")?;
-        let total: usize = resp.take::<Option<usize>>(0).context("decode findings total")?.unwrap_or(0);
-        return Ok(FindingPage {
-            run_id: run_id.to_string(),
-            total,
-            limit,
-            offset: filter.offset,
-            items: Vec::new(),
-        });
-    };
-    let page_sql = format!(
-        "SELECT * FROM (\
-            SELECT id, {FINDING_PROJECTION} FROM rule_check_findings WHERE {where_clause}\
-         ) ORDER BY seq ASC, id ASC LIMIT $limit START $offset;"
-    );
-
-    let mut q = db
-        .query(format!("{count_sql}\n{page_sql}"))
-        .bind(("run_id", run_id.to_string())).bind(("limit", limit as i64)).bind(("offset", offset_i64));
+fn bind_finding_filter<'a>(
+    mut q: surrealdb::method::Query<'a, Any>,
+    run_id: &str,
+    filter: &FindingFilter,
+) -> surrealdb::method::Query<'a, Any> {
+    q = q.bind(("run_id", run_id.to_string()));
     if let Some(engine) = &filter.engine {
         q = q.bind(("engine", engine.clone()));
     }
@@ -974,45 +706,293 @@ pub async fn query_findings_on(db: &Surreal<Any>, run_id: &str, filter: &Finding
     if let Some(severity) = &filter.severity {
         q = q.bind(("severity", severity.clone()));
     }
-
-    let mut response = q
-        .await.context("query rule_check_findings")?.check().context("check query rule_check_findings")?;
-    let total: usize = response.take::<Option<usize>>(0).context("decode findings total")?.unwrap_or(0);
-    let items: Vec<CheckRunFinding> = response.take(1).context("decode findings page")?;
-    Ok(FindingPage { run_id: run_id.to_string(), total, limit, offset: filter.offset, items, })
+    q
 }
 
-/// 尝试将处于 `queued` 或 `running` 态的任务原子地标记为 `cancelled`。
-/// 返回更新后的记录与是否本次调用完成了状态跃迁（基于 `RETURN VALUE run_id` 原子判定）。
-pub async fn mark_cancelled_if_active_on(
-    db: &Surreal<Any>,
-    run_id: &str,
-    finished_at: &str,
-    reason: &str,
-) -> Result<Option<(CheckRunRecord, bool)>> {
-    let Some(existing) = get_run_on(db, run_id).await? else {
-        return Ok(None);
-    };
-    if existing.status.is_terminal() {
-        return Ok(Some((existing, false)));
+impl RuleCheckStore {
+    pub async fn create_run(&self, record: &CheckRunRecord) -> Result<()> {
+        let db = self.conn().await?;
+        db.query("CREATE rule_check_runs CONTENT $record;")
+            .bind(("record", record.clone()))
+            .await.context("create rule_check_runs record")?.check().context("check create rule_check_runs record")?;
+        Ok(())
     }
-    let mut response = db
-        .query(
-            "UPDATE rule_check_runs SET status = $status, finished_at = $finished_at, error = $error \
-             WHERE run_id = $run_id AND status IN ['queued', 'running'] \
-             RETURN VALUE run_id;",
-        )
-        .bind(("run_id", run_id.to_string()))
-        .bind(("status", CheckRunStatus::Cancelled))
-        .bind(("finished_at", finished_at.to_string()))
-        .bind(("error", reason.to_string()))
-        .await.context("cancel active rule_check_runs")?.check().context("check cancel active rule_check_runs")?;
-    let updated_ids: Vec<String> = response.take(0).context("decode cancel active rule_check_runs result")?;
-    let transitioned = !updated_ids.is_empty();
-    let refreshed = get_run_on(db, run_id)
-        .await?
-        .ok_or_else(|| anyhow!("rule_check_runs record vanished for {run_id}"))?;
-    Ok(Some((refreshed, transitioned)))
+
+    /// 仅当数据库中的记录仍处于 `queued` / `running` 态时才更新（防止异步任务覆盖并发 `cancel` 落下的终态）。
+    pub async fn update_run_if_active(&self, record: &CheckRunRecord) -> Result<bool> {
+        let db = self.conn().await?;
+        let mut response = db
+            .query(
+                "UPDATE rule_check_runs SET \
+                    status = $status, \
+                    summary = $summary, \
+                    warnings = $warnings, \
+                    error = $error, \
+                    rule_pack_revision = $rule_pack_revision, \
+                    rule_pack_checksum = $rule_pack_checksum, \
+                    parent_run_id = $parent_run_id, \
+                    delta_stats = $delta_stats, \
+                    started_at = $started_at, \
+                    finished_at = $finished_at, \
+                    elapsed_ms = $elapsed_ms \
+                 WHERE run_id = $run_id AND status IN ['queued', 'running'] \
+                 RETURN VALUE run_id;",
+            )
+            .bind(("run_id", record.run_id.clone()))
+            .bind(("status", record.status))
+            .bind(("summary", record.summary.clone()))
+            .bind(("warnings", record.warnings.clone()))
+            .bind(("error", record.error.clone()))
+            .bind(("rule_pack_revision", record.rule_pack_revision))
+            .bind(("rule_pack_checksum", record.rule_pack_checksum.clone()))
+            .bind(("parent_run_id", record.parent_run_id.clone()))
+            .bind(("delta_stats", record.delta_stats.clone()))
+            .bind(("started_at", record.started_at.clone()))
+            .bind(("finished_at", record.finished_at.clone()))
+            .bind(("elapsed_ms", record.elapsed_ms))
+            .await
+            .context("update active rule_check_runs record")?
+            .check().context("check update active rule_check_runs record")?;
+        let updated: Vec<String> = response.take(0).context("decode update active rule_check_runs result")?;
+        Ok(!updated.is_empty())
+    }
+
+    pub async fn delete_findings_for_run(&self, run_id: &str) -> Result<()> {
+        let db = self.conn().await?;
+        db.query("DELETE rule_check_findings WHERE run_id = $run_id;")
+            .bind(("run_id", run_id.to_string()))
+            .await
+            .context("delete rule_check_findings for run")?.check().context("check delete rule_check_findings for run")?;
+        Ok(())
+    }
+
+    pub async fn get_run(&self, run_id: &str) -> Result<Option<CheckRunRecord>> {
+        let db = self.conn().await?;
+        let sql = format!("SELECT {RUN_PROJECTION} FROM rule_check_runs WHERE run_id = $run_id LIMIT 1;");
+        let mut response = db
+            .query(sql)
+            .bind(("run_id", run_id.to_string()))
+            .await
+            .context("select rule_check_runs by run_id")?.check().context("check select rule_check_runs by run_id")?;
+        let rows: Vec<CheckRunRecord> = response.take(0).context("decode CheckRunRecord")?;
+        Ok(rows.into_iter().next())
+    }
+
+    pub async fn list_runs(&self, limit: usize, offset: usize) -> Result<RunPage> {
+        let db = self.conn().await?;
+        let lim = if limit == 0 {
+            DEFAULT_PAGE_LIMIT
+        } else {
+            limit.min(MAX_PAGE_LIMIT)
+        };
+        let count_sql = "RETURN array::len((SELECT VALUE id FROM rule_check_runs));";
+        let Ok(offset_i64) = i64::try_from(offset) else {
+            let mut resp = db
+                .query(count_sql).await.context("count rule_check_runs")?.check().context("check count rule_check_runs")?;
+            let total: usize = resp.take::<Option<usize>>(0).context("decode rule_check_runs total")?.unwrap_or(0);
+            return Ok(RunPage { total, limit: lim, offset, items: Vec::new(), });
+        };
+        let page_sql = format!(
+            "SELECT * FROM (\
+                SELECT id, {RUN_PROJECTION} FROM rule_check_runs\
+             ) ORDER BY created_at DESC, id DESC LIMIT $limit START $offset;"
+        );
+        let mut response = db
+            .query(format!("{count_sql}\n{page_sql}"))
+            .bind(("limit", lim as i64))
+            .bind(("offset", offset_i64))
+            .await.context("list rule_check_runs")?.check().context("check list rule_check_runs")?;
+        let total: usize = response.take::<Option<usize>>(0).context("decode rule_check_runs total")?.unwrap_or(0);
+        let items: Vec<CheckRunRecord> = response.take(1).context("decode rule_check_runs page")?;
+        Ok(RunPage { total, limit: lim, offset, items, })
+    }
+
+    pub async fn insert_findings_batch(&self, findings: &[CheckRunFinding]) -> Result<()> {
+        if findings.is_empty() {
+            return Ok(());
+        }
+        let db = self.conn().await?;
+        for chunk in findings.chunks(FINDINGS_INSERT_CHUNK_SIZE) {
+            let batch: Vec<CheckRunFinding> = chunk.to_vec();
+            db.query("INSERT INTO rule_check_findings $rows;")
+                .bind(("rows", batch))
+                .await
+                .context("insert rule_check_findings chunk")?.check().context("check insert rule_check_findings chunk")?;
+        }
+        Ok(())
+    }
+
+    pub async fn get_finding_by_seq(&self, run_id: &str, seq: i64) -> Result<Option<CheckRunFinding>> {
+        let db = self.conn().await?;
+        let sql = format!(
+            "SELECT {FINDING_PROJECTION} FROM rule_check_findings \
+             WHERE run_id = $run_id AND seq = $seq LIMIT 1;"
+        );
+        let mut resp = db
+            .query(sql)
+            .bind(("run_id", run_id.to_string()))
+            .bind(("seq", seq))
+            .await
+            .context("select single rule_check_finding")?.check().context("check select single rule_check_finding")?;
+        let rows: Vec<CheckRunFinding> = resp.take(0).context("decode CheckRunFinding")?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// 读取最近一次已结束（`completed` 或 `degraded`）的 CheckRun（供校审域 `aux-data` 回填规则违规）。
+    pub async fn latest_finished_run(&self) -> Result<Option<CheckRunRecord>> {
+        let db = self.conn().await?;
+        let sql = format!(
+            "SELECT * FROM (\
+                SELECT id, {RUN_PROJECTION} FROM rule_check_runs \
+                WHERE status IN ['completed', 'degraded']\
+             ) ORDER BY created_at DESC, id DESC LIMIT 1;"
+        );
+        let mut resp = db
+            .query(sql)
+            .await
+            .context("select latest finished rule_check_runs")?
+            .check().context("check select latest finished rule_check_runs")?;
+        let rows: Vec<CheckRunRecord> = resp.take(0).context("decode latest CheckRunRecord")?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// 读取指定 `(project, mdb, namespace)` 最近一次 `completed` 的 CheckRun（供增量重算解析默认基线，防跨 MDB/namespace 串库）。
+    pub async fn latest_completed_run_for_identity(
+        &self,
+        project: &str,
+        mdb: &str,
+        namespace: &str,
+    ) -> Result<Option<CheckRunRecord>> {
+        let db = self.conn().await?;
+        let sql = format!(
+            "SELECT * FROM (\
+                SELECT id, {RUN_PROJECTION} FROM rule_check_runs \
+                WHERE project = $project AND mdb = $mdb AND namespace = $namespace AND status = 'completed'\
+             ) ORDER BY created_at DESC, id DESC LIMIT 1;"
+        );
+        let mut resp = db
+            .query(sql)
+            .bind(("project", project.trim().to_string()))
+            .bind(("mdb", mdb.trim().to_string()))
+            .bind(("namespace", namespace.trim().to_string()))
+            .await
+            .context("select latest completed rule_check_runs for identity")?
+            .check().context("check select latest completed rule_check_runs for identity")?;
+        let rows: Vec<CheckRunRecord> = resp.take(0).context("decode latest CheckRunRecord")?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// 分页拉取某次 CheckRun 的全部违规项（按 `seq` 升序，不做 5,000 硬截断，供 `aux-data` 与增量合并全量读取）。
+    pub async fn list_all_findings_for_run(&self, run_id: &str) -> Result<Vec<CheckRunFinding>> {
+        const CHUNK: usize = 2_000;
+        let db = self.conn().await?;
+        let sql = format!(
+            "SELECT * FROM (\
+                SELECT id, {FINDING_PROJECTION} FROM rule_check_findings WHERE run_id = $run_id\
+             ) ORDER BY seq ASC, id ASC LIMIT $limit START $offset;"
+        );
+        let mut all = Vec::new();
+        let mut offset: usize = 0;
+        loop {
+            let mut resp = db
+                .query(&sql)
+                .bind(("run_id", run_id.to_string()))
+                .bind(("limit", CHUNK as i64))
+                .bind(("offset", offset as i64))
+                .await
+                .context("list all findings chunk for run")?.check().context("check list all findings chunk for run")?;
+            let batch: Vec<CheckRunFinding> = resp.take(0).context("decode CheckRunFinding chunk")?;
+            let count = batch.len();
+            all.extend(batch);
+            if count < CHUNK {
+                break;
+            }
+            offset += count;
+        }
+        Ok(all)
+    }
+
+    pub async fn query_findings(&self, run_id: &str, filter: &FindingFilter) -> Result<FindingPage> {
+        let db = self.conn().await?;
+        let limit = filter.normalized_limit();
+        let mut clauses = vec!["run_id = $run_id"];
+        if filter.engine.is_some() {
+            clauses.push("engine = $engine");
+        }
+        if filter.rule_id.is_some() {
+            clauses.push("rule_id = $rule_id");
+        }
+        if filter.discipline.is_some() {
+            clauses.push("discipline = $discipline");
+        }
+        if filter.severity.is_some() {
+            clauses.push("severity = $severity");
+        }
+        let where_clause = clauses.join(" AND ");
+        let count_sql = format!("RETURN array::len((SELECT VALUE id FROM rule_check_findings WHERE {where_clause}));");
+        let Ok(offset_i64) = i64::try_from(filter.offset) else {
+            let q = bind_finding_filter(db.query(count_sql), run_id, filter);
+            let mut resp = q
+                .await.context("count rule_check_findings")?.check().context("check count rule_check_findings")?;
+            let total: usize = resp.take::<Option<usize>>(0).context("decode findings total")?.unwrap_or(0);
+            return Ok(FindingPage {
+                run_id: run_id.to_string(),
+                total,
+                limit,
+                offset: filter.offset,
+                items: Vec::new(),
+            });
+        };
+        let page_sql = format!(
+            "SELECT * FROM (\
+                SELECT id, {FINDING_PROJECTION} FROM rule_check_findings WHERE {where_clause}\
+             ) ORDER BY seq ASC, id ASC LIMIT $limit START $offset;"
+        );
+
+        let q = bind_finding_filter(db.query(format!("{count_sql}\n{page_sql}")), run_id, filter)
+            .bind(("limit", limit as i64))
+            .bind(("offset", offset_i64));
+
+        let mut response = q
+            .await.context("query rule_check_findings")?.check().context("check query rule_check_findings")?;
+        let total: usize = response.take::<Option<usize>>(0).context("decode findings total")?.unwrap_or(0);
+        let items: Vec<CheckRunFinding> = response.take(1).context("decode findings page")?;
+        Ok(FindingPage { run_id: run_id.to_string(), total, limit, offset: filter.offset, items, })
+    }
+
+    /// 尝试将处于 `queued` 或 `running` 态的任务原子地标记为 `cancelled`。
+    /// 返回更新后的记录与是否本次调用完成了状态跃迁（基于 `RETURN VALUE run_id` 原子判定）。
+    pub async fn mark_cancelled_if_active(
+        &self,
+        run_id: &str,
+        finished_at: &str,
+        reason: &str,
+    ) -> Result<Option<(CheckRunRecord, bool)>> {
+        let db = self.conn().await?;
+        let Some(existing) = self.get_run(run_id).await? else {
+            return Ok(None);
+        };
+        if existing.status.is_terminal() {
+            return Ok(Some((existing, false)));
+        }
+        let mut response = db
+            .query(
+                "UPDATE rule_check_runs SET status = $status, finished_at = $finished_at, error = $error \
+                 WHERE run_id = $run_id AND status IN ['queued', 'running'] \
+                 RETURN VALUE run_id;",
+            )
+            .bind(("run_id", run_id.to_string()))
+            .bind(("status", CheckRunStatus::Cancelled))
+            .bind(("finished_at", finished_at.to_string()))
+            .bind(("error", reason.to_string()))
+            .await.context("cancel active rule_check_runs")?.check().context("check cancel active rule_check_runs")?;
+        let updated_ids: Vec<String> = response.take(0).context("decode cancel active rule_check_runs result")?;
+        let transitioned = !updated_ids.is_empty();
+        let refreshed = self.get_run(run_id)
+            .await?
+            .ok_or_else(|| anyhow!("rule_check_runs record vanished for {run_id}"))?;
+        Ok(Some((refreshed, transitioned)))
+    }
 }
 
 #[cfg(test)]
@@ -1021,13 +1001,12 @@ mod tests {
     use aios_core::RefU64;
     use surrealdb::engine::any::connect;
 
-    async fn fresh_mem_db(label: &str) -> Surreal<Any> {
+    async fn fresh_mem_store(label: &str) -> RuleCheckStore {
         let db = connect("mem://").await.expect("mem surrealdb");
         db.use_ns("rule_check_test").use_db(label).await.unwrap();
-        apply_rule_check_schema_on(&db)
-            .await
-            .expect("apply schema on mem://");
-        db
+        let store = RuleCheckStore::new(db);
+        store.apply_schema().await.expect("apply schema on mem://");
+        store
     }
 
     fn sample_run(run_id: &str, created_at: &str, status: CheckRunStatus) -> CheckRunRecord {
@@ -1070,19 +1049,19 @@ mod tests {
 
     #[tokio::test]
     async fn schema_applies_idempotently_and_enforces_unique_run_id() {
-        let db = fresh_mem_db("schema_unique").await;
-        apply_rule_check_schema_on(&db).await.expect("idempotent schema re-apply");
+        let store = fresh_mem_store("schema_unique").await;
+        store.apply_schema().await.expect("idempotent schema re-apply");
         let run = sample_run("rc-1", "2026-12-04T08:00:00Z", CheckRunStatus::Queued);
-        create_run_on(&db, &run).await.expect("first insert");
-        let dup = create_run_on(&db, &run).await;
+        store.create_run(&run).await.expect("first insert");
+        let dup = store.create_run(&run).await;
         assert!(dup.is_err(), "UNIQUE index idx_rule_check_runs_run_id must reject duplicate run_id");
     }
 
     #[tokio::test]
     async fn findings_batch_insert_filtered_pagination_and_total_count_work_on_surreal_2_1_4() {
-        let db = fresh_mem_db("findings_page").await;
+        let store = fresh_mem_store("findings_page").await;
         let run = sample_run("rc-page", "2026-12-04T08:01:00Z", CheckRunStatus::Running);
-        create_run_on(&db, &run).await.unwrap();
+        store.create_run(&run).await.unwrap();
         let findings: Vec<CheckRunFinding> = (0..7)
             .map(|i| CheckRunFinding {
                 run_id: "rc-page".to_string(),
@@ -1118,13 +1097,13 @@ mod tests {
                 },
             })
             .collect();
-        insert_findings_batch_on(&db, &findings).await.unwrap();
-        let p1 = query_findings_on(
-            &db,
-            "rc-page",
-            &FindingFilter { limit: 3, offset: 0,..Default::default() },
-        )
-        .await.unwrap();
+        store.insert_findings_batch(&findings).await.unwrap();
+        let p1 = store
+            .query_findings(
+                "rc-page",
+                &FindingFilter { limit: 3, offset: 0,..Default::default() },
+            )
+            .await.unwrap();
         assert_eq!(p1.total, 7);
         assert_eq!(p1.items.len(), 3);
         assert_eq!(
@@ -1132,30 +1111,30 @@ mod tests {
             vec![0, 1, 2]
         );
         assert!(p1.items[0].witness.is_some());
-        let p2 = query_findings_on(
-            &db,
-            "rc-page",
-            &FindingFilter { limit: 3, offset: 3,..Default::default() },
-        )
-        .await.unwrap();
+        let p2 = store
+            .query_findings(
+                "rc-page",
+                &FindingFilter { limit: 3, offset: 3,..Default::default() },
+            )
+            .await.unwrap();
         assert_eq!(p2.total, 7);
         assert_eq!(
             p2.items.iter().map(|f| f.seq).collect::<Vec<_>>(),
             vec![3, 4, 5]
         );
-        let filtered = query_findings_on(
-            &db,
-            "rc-page",
-            &FindingFilter {
-                engine: Some("bran".to_string()),
-                rule_id: Some("hyd-007".to_string()),
-                severity: Some("reminder".to_string()),
-                limit: 10,
-                offset: 0,
-                ..Default::default()
-            },
-        )
-        .await.unwrap();
+        let filtered = store
+            .query_findings(
+                "rc-page",
+                &FindingFilter {
+                    engine: Some("bran".to_string()),
+                    rule_id: Some("hyd-007".to_string()),
+                    severity: Some("reminder".to_string()),
+                    limit: 10,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .await.unwrap();
         assert_eq!(filtered.total, 1);
         assert_eq!(filtered.items.len(), 1);
         assert_eq!(filtered.items[0].seq, 5);
@@ -1163,33 +1142,30 @@ mod tests {
 
     #[tokio::test]
     async fn list_runs_orders_newest_first_and_cancel_respects_terminal_state() {
-        let db = fresh_mem_db("list_cancel").await;
-        create_run_on(&db, &sample_run("rc-old", "2026-12-04T08:00:00Z", CheckRunStatus::Completed)).await.unwrap();
-        create_run_on(&db, &sample_run("rc-new", "2026-12-04T08:05:00Z", CheckRunStatus::Running)).await.unwrap();
-        let page = list_runs_on(&db, 10, 0).await.unwrap();
+        let store = fresh_mem_store("list_cancel").await;
+        store.create_run(&sample_run("rc-old", "2026-12-04T08:00:00Z", CheckRunStatus::Completed)).await.unwrap();
+        store.create_run(&sample_run("rc-new", "2026-12-04T08:05:00Z", CheckRunStatus::Running)).await.unwrap();
+        let page = store.list_runs(10, 0).await.unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.items[0].run_id, "rc-new");
         assert_eq!(page.items[1].run_id, "rc-old");
-        let (done_rec, transitioned) = mark_cancelled_if_active_on(&db, "rc-old", "2026-12-04T08:06:00Z", "cancelled by user")
-        .await.unwrap().unwrap();
+        let (done_rec, transitioned) = store
+            .mark_cancelled_if_active("rc-old", "2026-12-04T08:06:00Z", "cancelled by user")
+            .await.unwrap().unwrap();
         assert!(!transitioned);
         assert_eq!(done_rec.status, CheckRunStatus::Completed);
 
         // 运行中成功转为 cancelled
-        let (cancelled_rec, transitioned) = mark_cancelled_if_active_on(
-            &db,
-            "rc-new",
-            "2026-12-04T08:06:00Z",
-            "cancelled by user",
-        )
-        .await.unwrap().unwrap();
+        let (cancelled_rec, transitioned) = store
+            .mark_cancelled_if_active("rc-new", "2026-12-04T08:06:00Z", "cancelled by user")
+            .await.unwrap().unwrap();
         assert!(transitioned);
         assert_eq!(cancelled_rec.status, CheckRunStatus::Cancelled);
         let mut stale_complete = cancelled_rec.clone();
         stale_complete.status = CheckRunStatus::Completed;
-        let overwritten = update_run_if_active_on(&db, &stale_complete).await.unwrap();
+        let overwritten = store.update_run_if_active(&stale_complete).await.unwrap();
         assert!(!overwritten);
-        let reloaded = get_run_on(&db, "rc-new").await.unwrap().unwrap();
+        let reloaded = store.get_run("rc-new").await.unwrap().unwrap();
         assert_eq!(reloaded.status, CheckRunStatus::Cancelled);
     }
 

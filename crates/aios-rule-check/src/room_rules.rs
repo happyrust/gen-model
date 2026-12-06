@@ -233,15 +233,7 @@ pub static ROOM_RULES: &[RoomRuleSpec] = &[
     RoomRuleSpec::new("elec-034", 275, "电气", "蓄电池室内不应有与蓄电池无关的设备和管道", "零通过（蓄电池室内无关设备与管道判定同 #33）", RoomRuleKind::BatteryRoomNoIrrelevantItems),
 ];
 
-#[derive(Debug, Serialize)]
-pub struct RoomRuleCatalogRow {
-    pub id: &'static str,
-    pub issue: u32,
-    pub discipline: &'static str,
-    pub title: &'static str,
-    pub requirement: &'static str,
-    pub unit: &'static str,
-}
+pub type RoomRuleCatalogRow = crate::types::SimpleRuleCatalogRow;
 
 pub fn room_rules_catalog() -> Vec<RoomRuleCatalogRow> {
     ROOM_RULES
@@ -258,18 +250,7 @@ pub fn room_rules_catalog() -> Vec<RoomRuleCatalogRow> {
 }
 
 pub fn select_room_rules(ids: Option<&[String]>) -> (Vec<&'static RoomRuleSpec>, Vec<String>) {
-    let Some(ids) = ids.filter(|ids| !ids.is_empty()) else {
-        return (ROOM_RULES.iter().collect(), Vec::new());
-    };
-    let mut rules = Vec::new();
-    let mut unknown = Vec::new();
-    for id in ids {
-        match ROOM_RULES.iter().find(|r| r.id == id) {
-            Some(rule) => rules.push(rule),
-            None => unknown.push(id.clone()),
-        }
-    }
-    (rules, unknown)
+    crate::types::select_rules_by_id(ROOM_RULES, ids, |r| r.id)
 }
 
 // 响应 JSON
