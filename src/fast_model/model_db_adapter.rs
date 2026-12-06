@@ -830,15 +830,22 @@ async fn slice_sources_on(
     db: &Surreal<Any>,
     packed_roots: &[i64],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
+    Ok(slice_sources_status_on(db, packed_roots).await?.0)
+}
+
+async fn slice_sources_status_on(
+    db: &Surreal<Any>,
+    packed_roots: &[i64],
+) -> anyhow::Result<(Vec<RefnoEnum>, bool)> {
     if packed_roots.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     }
     // 两路分开读、各走 `idx_inst_relate_anc`，不写成一条 `… OR …`（见 [`durable_records_sql`] 的说明）：模型面写的行，
     // 加上老生成链留下的带几何指针的同根老行——整片删（[`render_slice_delete`]）两种都删，它们的来源都要进清边 /
     // 摘树的名单。
     //
     // [`durable_records_sql`]: crate::fast_model::model_record_reader
-    let mut response = db
+    let response = db
         .query(
             "SELECT VALUE record::id(in) FROM inst_relate \
              WHERE anc CONTAINSANY $roots AND model_sesno != NONE;\n\
@@ -847,9 +854,14 @@ async fn slice_sources_on(
              AND aabb != NONE AND world_trans != NONE;",
         )
         .bind(("roots", packed_roots.to_vec()))
-        .await
-        .context("read model slice sources")?
-        .check()?;
+        .await;
+    let mut response = match response.and_then(|resp| resp.check()) {
+        Ok(resp) => resp,
+        Err(error) if error.to_string().contains("does not exist") => {
+            return Ok((Vec::new(), false));
+        }
+        Err(error) => return Err(error).context("read model slice sources"),
+    };
     let mut keys: Vec<String> = response.take(0)?;
     keys.extend(response.take::<Vec<String>>(1)?);
     let mut sources = BTreeSet::new();
@@ -858,7 +870,7 @@ async fn slice_sources_on(
             .with_context(|| format!("model slice source {key}"))?;
         sources.insert(refno_from_e3d(refno));
     }
-    Ok(sources.into_iter().collect())
+    Ok((sources.into_iter().collect(), true))
 }
 
 /// 一批生成根名下模型面**整片**的删除：不先读、不点名 id，谓词直接圈。
@@ -2278,7 +2290,7 @@ async fn persist_root_impl(
         branches.clear();
     }
     // 有回执才敢把这根名下整片推掉；没回执只 upsert 自己那几行。
-    let sliced_roots = if reconciliation_ready {
+    let mut sliced_roots = if reconciliation_ready {
         vec![packed_refno(root)]
     } else {
         Vec::new()
@@ -2289,7 +2301,10 @@ async fn persist_root_impl(
     // 拿到新几何的来源排一次房间重算，整片删掉之后不再有几何的来源两个方向的房间边一并清掉。
     // `legacy_sources` 空着——那是 pre-e3d 清理路径才有的名单，落库这一侧没有。
     let slice_read_started = std::time::Instant::now();
-    let slice_sources = slice_sources_on(db, &sliced_roots).await?;
+    let (slice_sources, inst_relate_exists) = slice_sources_status_on(db, &sliced_roots).await?;
+    if !inst_relate_exists && records.is_empty() && branches.is_empty() {
+        sliced_roots.clear();
+    }
     let slice_read_elapsed = slice_read_started.elapsed();
     let cleared_room_edges = room_edges_to_clear(
         records.iter().map(|record| {
@@ -2368,11 +2383,20 @@ async fn persist_root_impl(
     // 管身的盒与变换，重置先把关系行删光的话，它读到的就是空集（管身的盒与变换按身份做键、
     // 插入又是 `INSERT IGNORE`，没删掉就等于把第一次发布的几何永久钉在那条槽位上）。
     prelude.push_str(&render_slice_delete(&sliced_roots));
+    let mut predefine = String::new();
     if ptset_live.is_some() {
+        predefine.push_str("DEFINE TABLE IF NOT EXISTS pe_ptset SCHEMALESS;\n");
         prelude.push_str(&crate::fast_model::ptset_rows::render_root_clear(root));
     }
     if lines_live.is_some() {
+        predefine.push_str("DEFINE TABLE IF NOT EXISTS model_line SCHEMALESS;\n");
         prelude.push_str(&crate::fast_model::line_rows::render_root_clear(root));
+    }
+    if !predefine.is_empty() {
+        db.query(predefine)
+            .await
+            .and_then(|resp| resp.check())
+            .context("define auxiliary tables before publication")?;
     }
     for &(word0, word1) in &branches {
         append_tube_branch_reset(&mut prelude, RefNo::new(word0, word1));

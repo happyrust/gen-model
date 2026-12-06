@@ -1515,6 +1515,16 @@ pub(crate) async fn clear_room_rebuild_edges_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     running_receipt: &str,
 ) -> Result<crate::fast_model::room_reinit::ClearCounts, surrealdb::Error> {
+    // SurrealDB 3 在查询/删除未建表时直接报表不存在并中止整笔事务。
+    db.query(
+        "DEFINE TABLE IF NOT EXISTS room_relate SCHEMALESS; \
+         DEFINE TABLE IF NOT EXISTS room_panel_relate SCHEMALESS; \
+         DEFINE TABLE IF NOT EXISTS room_panel_anchor SCHEMALESS; \
+         DEFINE TABLE IF NOT EXISTS dbnum_watermark SCHEMALESS; \
+         DEFINE TABLE IF NOT EXISTS room_build SCHEMALESS;",
+    )
+    .await
+    .and_then(|response| response.check())?;
     // One request is not one transaction: failure of either invalidation must
     // roll back both edge deletes, otherwise old credentials can certify empty edges.
     // 清理之前各有多少，在同一笔事务里先数后删（Spec 036 FR-041）：数与删之间没有别的写者插得进来，

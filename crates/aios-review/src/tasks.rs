@@ -20,7 +20,6 @@ use axum::{
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::time::{Duration, timeout};
 
 use super::auth::{REVIEW_AUTH_CONFIG, TokenClaims, generate_form_id, review_auth_middleware};
 use super::common::*;
@@ -29,7 +28,7 @@ use super::platform::{
         AnnotationCheckOptions, annotation_check_failed_response, build_annotation_check_context,
         evaluate_annotation_check,
     },
-    derive_review_form_status_from_task_status, mark_review_form_deleted,
+    derive_review_form_status_from_task_status,
     review_form::find_active_task_row_by_form_id,
     sync_review_form_with_task_status,
 };
@@ -601,7 +600,11 @@ async fn create_task(
         }
     }
 
+    let component_refnos = distinct_component_refnos(&request.components);
+    let form_status = derive_review_form_status_from_task_status("draft");
     let sql = r#"
+        BEGIN TRANSACTION;
+
         CREATE ONLY review_tasks SET
             id = $id,
             form_id = $form_id,
@@ -624,7 +627,51 @@ async fn create_task(
             current_node = 'sj',
             workflow_history = [],
             created_at = time::now(),
-            updated_at = time::now()
+            updated_at = time::now();
+
+        FOR $refno IN $component_refnos {
+            CREATE ONLY review_form_model SET
+                form_id = $form_id,
+                model_refno = $refno,
+                created_at = time::now();
+        };
+
+        LET $existing_forms = (
+            SELECT id, status, deleted
+            FROM review_forms
+            WHERE form_id = $form_id
+            LIMIT 1
+        );
+        IF array::len($existing_forms) = 0 {
+            CREATE review_forms CONTENT {
+                form_id: $form_id,
+                project_id: $project_id,
+                user_id: $requester_id,
+                requester_id: $requester_id,
+                role: NONE,
+                source: 'create_task_backfill',
+                status: $form_status,
+                task_created: true,
+                deleted: false,
+                created_at: time::now(),
+                updated_at: time::now(),
+                deleted_at: NONE
+            };
+        } ELSE IF $existing_forms[0].status != 'deleted' && $existing_forms[0].deleted != true {
+            UPDATE review_forms SET
+                project_id = IF string::len(string::trim($project_id)) > 0 THEN $project_id ELSE project_id END,
+                user_id = IF string::len(string::trim($requester_id)) > 0 THEN $requester_id ELSE user_id END,
+                requester_id = IF string::len(string::trim($requester_id)) > 0 THEN $requester_id ELSE requester_id END,
+                source = 'create_task_backfill',
+                task_created = true,
+                status = $form_status,
+                deleted = false,
+                deleted_at = NONE,
+                updated_at = time::now()
+            WHERE form_id = $form_id;
+        };
+
+        COMMIT TRANSACTION;
     "#;
 
     let db = match fresh_review_db().await {
@@ -659,6 +706,9 @@ async fn create_task(
             .bind(("reviewer_name", resolved_names.reviewer_name.clone()))
             .bind(("components", request.components.clone()))
             .bind(("attachments", request.attachments.clone()))
+            .bind(("component_refnos", component_refnos))
+            .bind(("project_id", claims.project_id.trim().to_string()))
+            .bind(("form_status", form_status))
             .bind((
                 "due_date",
                 request
@@ -667,11 +717,11 @@ async fn create_task(
                     .flatten(),
             )),
     )
-    .await;
+    .await
+    .and_then(|resp| resp.check().map_err(anyhow::Error::from));
 
     match result {
         Ok(_response) => {
-            // CREATE 成功，无需解析响应（避免 datetime 反序列化问题）
             info!(
                 "[REVIEW_API.create_task] OK task_id={} form_id={} actor_id={} elapsed_ms={}",
                 task_id,
@@ -679,57 +729,6 @@ async fn create_task(
                 claims.user_id,
                 started.elapsed().as_millis()
             );
-
-            for refno in distinct_component_refnos(&request.components) {
-                match await_review_query(
-                    "review.form_model.backfill_create",
-                    db.query(
-                        r#"
-                        CREATE ONLY review_form_model SET
-                            form_id = $form_id,
-                            model_refno = $model_refno,
-                            created_at = time::now()
-                        "#,
-                    )
-                    .bind(("form_id", form_id.clone()))
-                    .bind(("model_refno", refno.clone())),
-                )
-                .await
-                {
-                    Ok(_) => {}
-                    Err(error) => warn!(
-                        "Failed to backfill review_form_model after create_task, form_id={}, refno={}: {}",
-                        form_id, refno, error
-                    ),
-                }
-            }
-
-            // `review_forms.project_id` 只认可信来源（token claims 里的 PMS 项目号）；
-            // 旧端在这里传的是 `request.model_name`——前端填的是「数据包名称」，embed-url 建存根时
-            // 写进去的真 project_id 随即被它覆盖（计划 D2 / T2）。claims 无项目号时传空串 =
-            // `review_form.rs` UPDATE 里 `IF string::len(...) > 0` 的「保留现值」语义。
-            match timeout(
-                Duration::from_secs(2),
-                sync_review_form_with_task_status(
-                    form_id.as_str(),
-                    Some(claims.project_id.as_str()),
-                    Some(requester_id.as_str()),
-                    "create_task_backfill",
-                    "draft",
-                ),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => warn!(
-                    "Failed to sync review_forms after create_task, form_id={}: {}",
-                    form_id, error
-                ),
-                Err(_) => warn!(
-                    "Timed out syncing review_forms after create_task, form_id={}",
-                    form_id
-                ),
-            }
 
             let task = ReviewTask {
                 id: task_id,
@@ -1520,12 +1519,26 @@ async fn delete_task(
     let form_id = lookup_task_form_id(&id).await;
 
     let soft_sql = r#"
+        BEGIN TRANSACTION;
+
         UPDATE review_tasks SET
             deleted = true,
             deleted_at = time::now(),
             updated_at = time::now(),
             status = 'deleted'
-        WHERE record::id(id) = $id
+        WHERE record::id(id) = $id;
+
+        IF string::len(string::trim($form_id)) > 0 {
+            UPDATE review_forms SET
+                status = 'deleted',
+                task_created = false,
+                deleted = true,
+                deleted_at = time::now(),
+                updated_at = time::now()
+            WHERE form_id = $form_id;
+        };
+
+        COMMIT TRANSACTION;
     "#;
 
     let db = match fresh_review_db().await {
@@ -1543,19 +1556,14 @@ async fn delete_task(
     };
     match await_review_query(
         "review.tasks.delete",
-        db.query(soft_sql).bind(("id", id.clone())),
+        db.query(soft_sql)
+            .bind(("id", id.clone()))
+            .bind(("form_id", form_id.as_deref().unwrap_or("").to_string())),
     )
     .await
+    .and_then(|resp| resp.check().map_err(anyhow::Error::from))
     {
         Ok(_) => {
-            if let Some(form_id) = form_id.as_deref() {
-                if let Err(error) = mark_review_form_deleted(form_id).await {
-                    warn!(
-                        "[REVIEW_API.delete_task] WARN form_sync_failed task_id={} form_id={} reason={}",
-                        id, form_id, error
-                    );
-                }
-            }
             info!(
                 "[REVIEW_API.delete_task] OK task_id={} form_id={:?} elapsed_ms={}",
                 id,
