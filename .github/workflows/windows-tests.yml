@@ -68,6 +68,14 @@ env:
   AIOS_E3D_TEMPLATE_DIR: ${{ github.workspace }}\gen-model\tests\fixtures\e3d-templates
 
 jobs:
+  repo-invariants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check repository invariants
+        run: python3 scripts/check_repo_invariants.py
+
   # 离线回归总闸：不需要 E3D 装机、SurrealDB 或任何外部服务的那一档。
   # 现含 增量纯规划与离线端到端契约（pipe/equi/hvac/ctray + model_impact + increment_edge_cases
   # + increment_c3_and_room_e2e）、issue-019 增量夹具、
