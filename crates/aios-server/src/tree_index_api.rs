@@ -54,7 +54,7 @@ async fn compare_subtree(root: RefU64) -> anyhow::Result<Value> {
     let index_ms = started.elapsed().as_millis() as u64;
     let started = Instant::now();
     // 对拍的另一边必须是纯沿边走的那一版：平常取子树的入口自己会先问索引，拿它来比等于索引比索引。
-    let by_edges = aios_database::data_interface::helper::collect_pe_subtree_refnos_by_edges_from(
+    let by_edges = aios_database::data_interface::pe_hierarchy::subtree_refnos_by_edges_from(
         &SUL_DB,
         &[RefnoEnum::from(root)],
     )

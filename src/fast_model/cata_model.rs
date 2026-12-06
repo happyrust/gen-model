@@ -136,7 +136,7 @@ mod staged_write_routing_tests {
             .rsplit_once("pub async fn gen_cata_geos(")
             .expect("gen_cata_geos exists")
             .1
-            .split_once("\nasync fn filter_ancestors_by_type(")
+            .split_once("\npub async fn query_ngmr_owner(")
             .expect("tracing wrapper follows generator").0;
         assert_eq!(
             body.matches("render_tubi_branch_replace(").count(),
@@ -376,7 +376,7 @@ mod staged_write_routing_tests {
             .rsplit_once("pub async fn gen_cata_geos(")
             .expect("gen_cata_geos exists")
             .1
-            .split_once("\nasync fn filter_ancestors_by_type(")
+            .split_once("\npub async fn query_ngmr_owner(")
             .expect("tracing wrapper follows generator").0;
         assert_eq!(
             body.matches("tubi_spec_from(").count(),
@@ -1548,57 +1548,6 @@ pub async fn gen_cata_geos(
     Ok(true)
 }
 
-/// 祖先链先走层级索引（不受 `fn::ancestor` 9 跳的限制）。索引不能用、或者在 staging 窗口里，照旧交给 aios_core。
-async fn filter_ancestors_by_type(
-    refno: RefnoEnum,
-    types: &[&str],
-) -> anyhow::Result<Vec<RefnoEnum>> {
-    if aios_core::rs_surreal::staging::active_staging_reads().is_none() {
-        if let Some(found) =
-            filter_ancestors_by_type_on(&aios_core::SUL_DB, refno, types).await?
-        {
-            return Ok(found);
-        }
-    }
-    aios_core::query_filter_ancestors(refno, types).await
-}
-
-async fn filter_ancestors_by_type_on(
-    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-    refno: RefnoEnum,
-    types: &[&str],
-) -> anyhow::Result<Option<Vec<RefnoEnum>>> {
-    if !(refno.is_valid() && refno.is_latest()) {
-        return Ok(None);
-    }
-    let chain =
-        match crate::data_interface::tree_idx::indexed_ancestor_refnos_on(db, refno.refno()).await {
-            Ok(Some(chain)) => chain,
-            Ok(None) => return Ok(None),
-            Err(error) => {
-                log::warn!("[tree_idx] 按索引取 {refno} 的祖先出错，改问 aios_core: {error:#}");
-                return Ok(None);
-            }
-        };
-    let keys = chain
-        .iter()
-        .map(RefU64::to_pe_key)
-        .collect::<Vec<_>>()
-        .join(",");
-    let types = types
-        .iter()
-        .map(|noun| format!("'{noun}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut response = db
-        .query(format!(
-            "select value refno from [{keys}] where refno.TYPE in [{types}] or refno.TYPEX in [{types}]"
-        ))
-        .await?
-        .check()?;
-    Ok(Some(response.take(0)?))
-}
-
 pub async fn query_ngmr_owner(
     refno: RefnoEnum,
     ngmr_geo_refno: RefnoEnum,
@@ -1606,7 +1555,7 @@ pub async fn query_ngmr_owner(
     let att = aios_core::get_named_attmap(refno).await.unwrap_or_default();
     let owner = att.get_owner();
     let c_ref = att.get_foreign_refno("CREF");
-    let ance_result = filter_ancestors_by_type(refno, &NGMR_OWN_TYPES).await?;
+    let ance_result = crate::data_interface::pe_hierarchy::filter_ancestors_by_type(refno, &NGMR_OWN_TYPES).await?;
     let o_ref = ance_result.into_iter().next();
     let geo_att = aios_core::get_named_attmap(ngmr_geo_refno)
         .await
@@ -2044,7 +1993,7 @@ mod tests {
             .expect("seed check");
         let pane_refno = RefnoEnum::from(pane);
         assert_eq!(
-            filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
+            crate::data_interface::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
                 .await
                 .expect("before reconcile"),
             None
@@ -2070,7 +2019,7 @@ mod tests {
         crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
             .await
             .expect("reconcile");
-        let indexed = filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
+        let indexed = crate::data_interface::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
             .await
             .expect("indexed query").expect("indexed should be Some");
         assert_eq!(indexed, fallback);

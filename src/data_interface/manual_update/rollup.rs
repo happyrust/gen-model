@@ -25,7 +25,7 @@ use crate::data_interface::dbnum_state::{
 };
 use crate::data_interface::debug_scope;
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
-use crate::data_interface::helper::pe_thing_to_refno;
+use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
 use crate::data_interface::increment_manager::{
     INGEST_MAX_DEPTH, ScanGate, duplicate_dbnums, in_scope_with, is_candidate_db_file,
 };

@@ -360,13 +360,7 @@ pub async fn db_tree_children_on(db: &Surreal<Any>, parent: RefU64) -> anyhow::R
 /// Returns `start` first, matching `/api/v1/tree/ancestors`.
 pub async fn db_tree_ancestors_on(db: &Surreal<Any>, start: RefU64) -> anyhow::Result<Vec<RefnoEnum>> {
     let indexed =
-        match crate::data_interface::tree_idx::indexed_ancestor_refnos_on(db, start).await {
-            Ok(indexed) => indexed.filter(|indexed| indexed.len() < MAX_ANCESTOR_DEPTH),
-            Err(error) => {
-                log::warn!("[tree_idx] 按索引取 {start} 的祖先出错，改沿 owner 走: {error:#}");
-                None
-            }
-        };
+        super::pe_hierarchy::indexed_ancestor_refnos_capped_on(db, start, MAX_ANCESTOR_DEPTH).await;
     let mut chain = Vec::new();
     let mut seen = HashSet::new();
     let mut cursor = Some(RefnoEnum::from(start));

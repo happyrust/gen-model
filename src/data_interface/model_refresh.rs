@@ -838,7 +838,7 @@ impl ModelRefreshPolicy {
             let sql = format!("SELECT VALUE id FROM [{keys}] WHERE deleted = true;");
             let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
             for value in response.take::<Vec<surrealdb::sql::Thing>>(0)? {
-                deleted.push(crate::data_interface::helper::pe_thing_to_refno(value)?);
+                deleted.push(crate::data_interface::pe_hierarchy::pe_thing_to_refno(value)?);
             }
         }
         if deleted.is_empty() {

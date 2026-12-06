@@ -177,7 +177,7 @@ mod tests {
     use crate::data_interface::generation_root::{
         GenerationNode, configured_delivery_unit_types, resolve_element_generation_root,
     };
-    use crate::data_interface::helper::pe_thing_to_refno;
+    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
     use std::collections::{BTreeSet, HashMap, HashSet};
     use surrealdb::sql::Thing;
 

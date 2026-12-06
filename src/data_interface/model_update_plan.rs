@@ -383,7 +383,7 @@ async fn derived_geometry_units_under(
     db: &Surreal<Any>,
     targets: &[RefnoEnum],
 ) -> anyhow::Result<BTreeMap<String, String>> {
-    use crate::data_interface::helper::{collect_pe_subtree_refnos_from, pe_thing_to_refno};
+    use crate::data_interface::pe_hierarchy::{pe_thing_to_refno, subtree_refnos_from};
     use surrealdb::sql::Thing;
 
     #[derive(serde::Deserialize)]
@@ -397,7 +397,7 @@ async fn derived_geometry_units_under(
         .map(|noun| format!("'{noun}'"))
         .collect::<Vec<_>>()
         .join(",");
-    let subtree: Vec<RefnoEnum> = collect_pe_subtree_refnos_from(db, targets)
+    let subtree: Vec<RefnoEnum> = subtree_refnos_from(db, targets)
         .await?
         .into_iter()
         .collect();
@@ -534,7 +534,7 @@ async fn baseline_existing_cancelled(
     db: &Surreal<Any>,
     details: &[NetChangeDetail],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
-    use crate::data_interface::helper::pe_thing_to_refno;
+    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
     use surrealdb::sql::Thing;
 
     let cancelled = details
@@ -685,7 +685,7 @@ async fn panels_under_rooms(
     db: &Surreal<Any>,
     rooms: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
-    use crate::data_interface::helper::pe_thing_to_refno;
+    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
     use surrealdb::sql::Thing;
 
     let mut panels = Vec::new();
@@ -757,7 +757,7 @@ async fn panels_under_containers(
     db: &Surreal<Any>,
     containers: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
-    use crate::data_interface::helper::pe_thing_to_refno;
+    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
     use surrealdb::sql::Thing;
 
     let mut panels = Vec::new();

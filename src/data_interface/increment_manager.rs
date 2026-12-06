@@ -3868,7 +3868,7 @@ impl AiosDBManager {
         refnos: &HashSet<RefnoEnum>,
     ) -> anyhow::Result<HashSet<RefnoEnum>> {
         use crate::SUL_DB;
-        use crate::data_interface::helper::{collect_pe_subtree_refnos, pe_thing_to_refno};
+        use crate::data_interface::pe_hierarchy::{pe_thing_to_refno, subtree_refnos};
         use surrealdb::sql::Thing;
 
         if refnos.is_empty() {
@@ -3877,7 +3877,7 @@ impl AiosDBManager {
 
         let mut result = HashSet::new();
         let roots = refnos.iter().copied().collect::<Vec<_>>();
-        let subtree = collect_pe_subtree_refnos(&roots).await?;
+        let subtree = subtree_refnos(&roots).await?;
         let subtree = subtree.into_iter().collect::<Vec<_>>();
 
         for chunk in subtree.chunks(QUERY_BATCH_SIZE) {
