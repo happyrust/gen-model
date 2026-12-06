@@ -285,7 +285,7 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 #[test]
 fn startup_chain_does_not_prewarm_the_element_skeleton() {
     let code = LIB.replace("\r\n", "\n");
-    let run_cli = function_body(&code, "pub async fn run_cli(");
+    let run_cli = function_body(&code, "async fn run_cli_with_http_hook(");
     let core = function_body(&code, "async fn run_read_through_core(");
     let settle = function_body(&code, "async fn prepare_and_settle_startup_rooms(");
     let rooms = function_body(&code, "async fn prepare_room_resident_at_startup(");

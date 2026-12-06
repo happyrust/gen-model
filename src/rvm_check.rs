@@ -16,13 +16,7 @@ use crate::data_interface::direct_store::DirectSchema;
 use crate::data_interface::direct_tree::DirectTreeService;
 use crate::data_interface::task_registry::{TASK_KIND_RVM_CHECK, TaskRegistry, TaskState};
 
-pub use aios_rvm_check::check::{
-    BaselineProvenance, BaselineVersionCheck, BaselineVersionMismatch, ExecuteOutcome, Judgement,
-    PreflightCheck, PreflightReport, ProjectDefaults, ProjectDirMismatch, ResolvedTools, RunInput,
-    RunSpec, RvmCheckReport, RvmCounts, RvmMismatch, RvmTimingsMs, RvmVerdict,
-    artifact_path, element, failed_report, judge_compare, judge_report, judge_report_full, redact,
-    report, task_id_ok, verdict_message, verdict_message_with_root, volume,
-};
+pub use aios_rvm_check::check::*;
 
 struct GenModelRvmCheckHost;
 
@@ -169,89 +163,5 @@ pub fn task_state_for(report: &RvmCheckReport) -> TaskState {
         report::VERDICT_PASS => TaskState::Succeeded,
         report::VERDICT_KIND => TaskState::Partial,
         _ => TaskState::Failed,
-    }
-}
-
-pub fn project_defaults() -> ProjectDefaults {
-    ensure_host_registered();
-    aios_rvm_check::check::project_defaults()
-}
-
-pub fn resolve_tools() -> ResolvedTools {
-    ensure_host_registered();
-    aios_rvm_check::check::resolve_tools()
-}
-
-pub fn prepare_run(input: &RunInput) -> Result<RunSpec, String> {
-    ensure_host_registered();
-    aios_rvm_check::check::prepare_run(input)
-}
-
-pub fn prepare_preflight(input: &RunInput) -> Result<RunSpec, String> {
-    ensure_host_registered();
-    aios_rvm_check::check::prepare_preflight(input)
-}
-
-pub fn preflight(spec: &RunSpec, try_login: bool) -> PreflightReport {
-    ensure_host_registered();
-    aios_rvm_check::check::preflight(spec, try_login)
-}
-
-pub fn execute(
-    tree: &DirectTreeService,
-    tasks: &TaskRegistry,
-    task_id: &str,
-    spec: &RunSpec,
-) -> ExecuteOutcome {
-    ensure_host_registered();
-    aios_rvm_check::check::execute(tree, tasks, task_id, spec)
-}
-
-pub mod baseline {
-    pub use aios_rvm_check::check::baseline::{
-        BaselineProvenance, BaselineVersionCheck, BaselineVersionMismatch, normalize_e3d_version,
-    };
-
-    pub fn project_e3d_version() -> String {
-        super::ensure_host_registered();
-        aios_rvm_check::check::baseline::project_e3d_version()
-    }
-}
-
-pub mod batch {
-    pub use aios_rvm_check::check::batch::{
-        BatchOptions, BatchOutcome, ChildOptions, ScopeArg, Stage, Unit, fused_and_emit,
-    };
-
-    pub fn run(opts: &BatchOptions) -> anyhow::Result<BatchOutcome> {
-        super::ensure_host_registered();
-        aios_rvm_check::check::batch::run(opts)
-    }
-
-    pub fn run_child(opts: &ChildOptions) -> anyhow::Result<()> {
-        super::ensure_host_registered();
-        aios_rvm_check::check::batch::run_child(opts)
-    }
-}
-
-pub mod store {
-    pub use aios_rvm_check::check::store::{ElementFilter, MismatchFilter, Query, RunFacts, RunFilter, Stored};
-
-    #[cfg(feature = "ws")]
-    pub async fn persist_facts(facts: &RunFacts) -> anyhow::Result<Stored> {
-        super::ensure_host_registered();
-        aios_rvm_check::check::store::persist_facts(facts).await
-    }
-
-    #[cfg(feature = "ws")]
-    pub async fn answer(query: &Query) -> anyhow::Result<serde_json::Value> {
-        super::ensure_host_registered();
-        aios_rvm_check::check::store::answer(query).await
-    }
-
-    #[cfg(feature = "ws")]
-    pub fn query_blocking(query: &Query) -> anyhow::Result<serde_json::Value> {
-        super::ensure_host_registered();
-        aios_rvm_check::check::store::query_blocking(query)
     }
 }

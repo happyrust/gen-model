@@ -514,6 +514,7 @@ async fn serve_with_ready(
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     bound_listener: Option<tokio::net::TcpListener>,
 ) -> anyhow::Result<()> {
+    aios_database::init_host_bridges();
     let listener = match bound_listener {
         Some(listener) => listener,
         None => setup::bind_with_handoff(addr).await?,
@@ -599,7 +600,6 @@ async fn serve_with_ready(
     // 放在这里而不是 `main`：它要用常驻参照（`frozen_room_calculator`）与任务锁，
     // 两者都在 `AppState` 就绪之后才有意义。非落盘形态下它自己会跳（`owed_dbnums_in_scope` 回 `None`）。
     aios_database::data_interface::room_recompute::ensure_debt_sweep_started();
-    aios_database::fast_model::rule_check::ensure_host_registered();
 
     let app = Router::new()
         .route("/api/v1/health", get(handlers::health))
@@ -2012,9 +2012,6 @@ impl aios_database::http_hook::HttpServerHook for AiosServerHttpHook {
     }
 }
 
-pub fn register_http_hook() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        aios_database::http_hook::register_hook(Arc::new(AiosServerHttpHook));
-    });
+pub fn http_server_hook() -> Arc<dyn aios_database::http_hook::HttpServerHook> {
+    Arc::new(AiosServerHttpHook)
 }

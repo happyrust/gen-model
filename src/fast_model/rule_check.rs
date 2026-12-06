@@ -120,82 +120,11 @@ pub fn ensure_host_registered() {
     });
 }
 
-pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) -> RuleCheckResponse {
-    ensure_host_registered();
-    aios_rule_check::run(ids, attrs).await
-}
-
-pub async fn run_with(
-    ids: Option<Vec<String>>,
-    attrs: Arc<dyn ElementAttributes>,
-    options: RunOptions,
-) -> RuleCheckResponse {
-    ensure_host_registered();
-    aios_rule_check::run_with(ids, attrs, options).await
-}
-
-pub async fn load_spatial_snapshot(
-    rules: &[&'static RuleSpec],
-    attrs: Arc<dyn ElementAttributes>,
-    load_all_nouns: bool,
-) -> Arc<SpatialSnapshot> {
-    ensure_host_registered();
-    aios_rule_check::load_spatial_snapshot(rules, attrs, load_all_nouns).await
-}
-
-pub async fn run_with_snapshot(
-    rules: Vec<&'static RuleSpec>,
-    warnings: Vec<String>,
-    snapshot: Arc<SpatialSnapshot>,
-    attrs: Arc<dyn ElementAttributes>,
-    options: RunOptions,
-) -> RuleCheckResponse {
-    ensure_host_registered();
-    aios_rule_check::run_with_snapshot(rules, warnings, snapshot, attrs, options).await
-}
-
-pub mod readiness {
-    use std::path::Path;
-    use std::sync::Arc;
-
-    use aios_rule_check::ElementAttributes;
-    pub use aios_rule_check::readiness::*;
-
-    pub async fn snapshot_dbnum_watermarks()
-    -> anyhow::Result<Vec<aios_rule_check::DbnumWatermarkSnapshot>> {
-        super::ensure_host_registered();
-        aios_rule_check::readiness::snapshot_dbnum_watermarks().await
-    }
-
-    pub async fn collect_readiness_audit(
-        attrs: Option<Arc<dyn ElementAttributes>>,
-        meshes_dir: &Path,
-    ) -> ReadinessAuditReport {
-        super::ensure_host_registered();
-        aios_rule_check::readiness::collect_readiness_audit(attrs, meshes_dir).await
-    }
-
-    pub async fn collect_readiness_audit_with_options(
-        attrs: Option<Arc<dyn ElementAttributes>>,
-        meshes_dir: &Path,
-        allow_while_writing: bool,
-    ) -> ReadinessAuditReport {
-        super::ensure_host_registered();
-        aios_rule_check::readiness::collect_readiness_audit_with_options(attrs, meshes_dir, allow_while_writing)
-        .await
-    }
-}
-
 pub mod orchestrator {
     use std::sync::Arc;
 
     use aios_rule_check::host::DbSetProvider;
     pub use aios_rule_check::orchestrator::*;
-
-    pub fn store_is_durable() -> bool {
-        super::ensure_host_registered();
-        aios_rule_check::orchestrator::store_is_durable()
-    }
 
     pub fn db_set_provider(
         service: Arc<crate::fast_model::e3d_model_service::E3dModelService>,
@@ -216,26 +145,11 @@ pub mod delta {
 }
 
 pub mod room {
-    use std::collections::{BTreeSet, HashMap};
-
     use aios_core::RefU64;
 
-    pub use aios_rule_check::room::{
-        ElementRoomJson, Item, RoomBlock, RoomBlockJson, RoomSemantics, RoomsJson, RoomsResponse,
-        element_aabb, element_items, filter_site_hits, firezone_of, parse_firezone,
-    };
+    pub use aios_rule_check::room::*;
 
     use crate::data_interface::direct_tree::DirectTreeService;
-
-    pub async fn load() -> anyhow::Result<RoomSemantics> {
-        super::ensure_host_registered();
-        aios_rule_check::room::load().await
-    }
-
-    pub async fn rooms_of(elements: &[RefU64]) -> anyhow::Result<HashMap<RefU64, BTreeSet<String>>> {
-        super::ensure_host_registered();
-        aios_rule_check::room::rooms_of(elements).await
-    }
 
     pub fn find_sites_by_name(service: &DirectTreeService, needle: &str) -> Vec<(RefU64, String)> {
         let Ok(hits) = service.search_names(needle) else {
@@ -246,45 +160,5 @@ pub mod room {
             .map(|(name, refno, _dbnum)| (name, refno.refno()))
             .collect();
         filter_site_hits(normalized, |refno| service.noun_of(refno).ok())
-    }
-}
-
-pub mod room_rules {
-    use std::sync::Arc;
-
-    use aios_rule_check::ElementAttributes;
-
-    pub use aios_rule_check::room_rules::{
-        RoomRuleCatalogRow, RoomRuleCheckResponse, RoomRuleConfig, evaluate_rooms,
-        room_rules_catalog,
-    };
-
-    pub async fn run(
-        ids: Option<Vec<String>>,
-        attrs: Arc<dyn ElementAttributes>,
-    ) -> anyhow::Result<RoomRuleCheckResponse> {
-        super::ensure_host_registered();
-        aios_rule_check::room_rules::run(ids, attrs).await
-    }
-}
-
-pub mod attr_rules {
-    use std::sync::Arc;
-
-    use aios_core::RefU64;
-    use aios_rule_check::ElementAttributes;
-
-    pub use aios_rule_check::attr_rules::{
-        AttrRuleCatalogRow, AttrRuleCheckResponse, AttrRuleConfig, attr_rules_catalog,
-        evaluate_attrs,
-    };
-
-    pub async fn run(
-        ids: Option<Vec<String>>,
-        scope: Option<Vec<RefU64>>,
-        attrs: Arc<dyn ElementAttributes>,
-    ) -> AttrRuleCheckResponse {
-        super::ensure_host_registered();
-        aios_rule_check::attr_rules::run(ids, scope, attrs).await
     }
 }

@@ -81,9 +81,11 @@ fn open_process_instance_lock(path: &std::path::Path) -> std::io::Result<File> {
 
 /// 重启交接窗口内重试拿锁（`/api/v1/setup/restart`，计划 2026-09-09 向导 §5）：
 /// 父进程 spawn 完子进程还有零点几秒才退出，deny-share 句柄随退出才释放；子进程
-fn open_lock_within_handoff_window(path: &std::path::Path) -> std::io::Result<File> {
+fn open_lock_within_handoff_window(
+    path: &std::path::Path,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<File> {
     // 截止时刻只算一次：窗口是「从现在起最多 10 秒」，每轮重算就成了永不到期。
-    let deadline = crate::http_hook::handoff_deadline();
     loop {
         match open_process_instance_lock(path) {
             Ok(file) => return Ok(file),
@@ -196,6 +198,16 @@ fn instance_lock_skip_reason(store_mode: crate::options::StoreMode) -> Option<&'
 /// 共用同一把单实例锁——mutating 管线不允许有第二个进程并发驱动。
 /// 两处例外写在 [`instance_lock_skip_reason`] 与 [`process_instance_lock_path`]：
 pub fn acquire_process_instance_lock(db_option: &DbOption) -> anyhow::Result<()> {
+    acquire_process_file_lock(db_option, None)?;
+    // 运行目录锁挡不住「两个运行目录写同一台库」，那一层由机器级写者锁挡（2026-09-10
+    // Python 绑定的 full_init）一并被门住，不必各自记得再拿一把。
+    acquire_database_writer_lock(db_option).map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn acquire_process_file_lock(
+    db_option: &DbOption,
+    handoff_deadline: Option<std::time::Instant>,
+) -> anyhow::Result<()> {
     if let Some(reason) = instance_lock_skip_reason(crate::options::store_mode()) {
         // run_app 与 run_cli 会各调一次，这句只该出现一遍。
         NO_INSTANCE_LOCK_NOTICE.call_once(|| println!("*** 不拿单实例锁：{reason}"));
@@ -205,7 +217,7 @@ pub fn acquire_process_instance_lock(db_option: &DbOption) -> anyhow::Result<()>
     let held = PROCESS_INSTANCE_LOCK.get_or_init(|| {
         let path = process_instance_lock_path()
             .ok_or_else(|| "未解析到运行目录（CWD），单实例锁无处可放".to_string())?;
-        let mut file = open_lock_within_handoff_window(&path).map_err(|error| {
+        let mut file = open_lock_within_handoff_window(&path, handoff_deadline).map_err(|error| {
             format!(
                 "这个运行目录已有 gen-model 实例，或单实例锁不可访问（{}）: {error}",
                 path.display()
@@ -230,7 +242,7 @@ pub fn acquire_process_instance_lock(db_option: &DbOption) -> anyhow::Result<()>
     });
 
     match held {
-        Ok(lock) if lock.project == project => {}
+        Ok(lock) if lock.project == project => Ok(()),
         Ok(lock) => anyhow::bail!(
             "本进程已持有项目 {} 的单实例锁 {}，不能再启动项目 {project}",
             lock.project,
@@ -238,9 +250,6 @@ pub fn acquire_process_instance_lock(db_option: &DbOption) -> anyhow::Result<()>
         ),
         Err(error) => anyhow::bail!("{error}"),
     }
-    // 运行目录锁挡不住「两个运行目录写同一台库」，那一层由机器级写者锁挡（2026-09-10
-    // Python 绑定的 full_init）一并被门住，不必各自记得再拿一把。
-    acquire_database_writer_lock(db_option).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 static DATABASE_WRITER_LOCK: OnceLock<
@@ -250,13 +259,19 @@ static DATABASE_WRITER_LOCK: OnceLock<
 /// 机器级写者锁：按端点 + namespace + database 一台库只许一个写者。拿不到就是启动失败——
 /// 「拿不到锁就当没有锁」正是两个写者互踩镜像的形状。重启交接窗口内照单实例锁的规矩重试
 fn acquire_database_writer_lock(db_option: &DbOption) -> Result<(), String> {
+    acquire_database_writer_lock_with_handoff(db_option, None)
+}
+
+fn acquire_database_writer_lock_with_handoff(
+    db_option: &DbOption,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
     use crate::data_interface::database_writer_lock::{self as writer_lock, WriterLockError};
 
     let wanted =
         writer_lock::WriterIdentity::from_db_option(db_option, crate::options::store_mode());
     let held = DATABASE_WRITER_LOCK.get_or_init(|| {
         let holder = format!("gen-model project={}", db_option.project_name);
-        let deadline = restart_handoff_deadline();
         loop {
             match writer_lock::acquire_for(db_option, crate::options::store_mode(), &holder) {
                 Ok(lock) => return Ok(lock),
@@ -292,9 +307,13 @@ fn acquire_database_writer_lock(db_option: &DbOption) -> Result<(), String> {
     }
 }
 
-/// 重启交接（`/api/v1/setup/restart`）的重试截止时刻；未注册 http_hook 时不重试。
-fn restart_handoff_deadline() -> Option<std::time::Instant> {
-    crate::http_hook::handoff_deadline()
+fn acquire_process_instance_lock_with_handoff(
+    db_option: &DbOption,
+    handoff_deadline: Option<std::time::Instant>,
+) -> anyhow::Result<()> {
+    acquire_process_file_lock(db_option, handoff_deadline)?;
+    acquire_database_writer_lock_with_handoff(db_option, handoff_deadline)
+        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 #[cfg(test)]
@@ -561,6 +580,13 @@ pub use aios_relay as relay;
 pub mod events;
 
 pub mod http_hook;
+
+/// 一次性注册子 crate（MBD / 规则校验 / RVM 比对）所需的宿主配置与服务适配器。
+pub fn init_host_bridges() {
+    crate::mbd::ensure_host_configs();
+    crate::fast_model::rule_check::ensure_host_registered();
+    crate::rvm_check::ensure_host_registered();
+}
 
 pub mod options;
 
@@ -846,6 +872,13 @@ fn print_route_directory_banner(
 }
 
 pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
+    run_cli_with_http_hook(db_option, None).await
+}
+
+async fn run_cli_with_http_hook(
+    db_option: DbOption,
+    http_hook: Option<Arc<dyn crate::http_hook::HttpServerHook>>,
+) -> anyhow::Result<()> {
     let startup_started = mark_process_start();
     // Must precede logging, schema repair, watcher startup and every model/
     // room write. A second process started from the same run directory exits
@@ -1174,14 +1207,15 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     crate::fast_model::pbs_rebuild::restore_at_startup().await;
 
     // 先把健康接口起起来，再做 watcher 的首次全目录扫描。扫描慢或阻断时，外部仍能
-    let web_task = if crate::http_hook::is_registered() {
+    let web_task = if let Some(hook) = http_hook.as_deref() {
         let stage = startup_step_begin(
             "http",
             "绑定 HTTP 监听地址并起 Web 服务（bind 失败就地失败）",
         );
         let mgr = mgr.clone();
         // `start_configured` 等 bind 成功才返回：bind 失败此前是 spawn 任务里一句
-        let task = crate::http_hook::start_configured(mgr)
+        let task = hook
+            .start_configured(mgr)
             .await
             .map_err(|error| anyhow::anyhow!("HTTP 服务绑定失败: {error:#}"))?;
         startup_step_done("http", stage, "");
@@ -1523,7 +1557,12 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
 
     // 到这里为止的每一步都只在启动跑一次；再往下 `watch_task.await` 就只是挂着
     // 等增量了。此前日志里没有这条边界线——「还在初始化」与「已经在监听、只是
-    print_startup_complete_banner(&db_option, startup_started, data_wait_degraded.as_deref());
+    print_startup_complete_banner(
+        &db_option,
+        startup_started,
+        data_wait_degraded.as_deref(),
+        http_hook.as_deref(),
+    );
 
     let _ = watch_task.await;
 
@@ -2095,6 +2134,7 @@ fn print_startup_complete_banner(
     db_option: &DbOption,
     started: Instant,
     data_wait_degraded: Option<&str>,
+    http_hook: Option<&dyn crate::http_hook::HttpServerHook>,
 ) {
     const RULE: &str = "==========================================================";
     println!("{RULE}");
@@ -2206,13 +2246,13 @@ fn print_startup_complete_banner(
             println!("  数据面：ingest（整库基线 + 稳态增量窗口，推进 applied_sesno）")
         }
     }
-    if crate::http_hook::is_registered() {
+    if let Some(hook) = http_hook {
         let ext = crate::get_db_option_ext();
-        let addr = crate::http_hook::effective_http_api_addr(
+        let addr = hook.effective_http_api_addr(
             ext.http_api_addr.as_deref(),
             &ext.server_release_ip,
         );
-        let public = crate::http_hook::public_http_addr(&addr, ext.http_public_addr.as_deref());
+        let public = hook.public_http_addr(&addr, ext.http_public_addr.as_deref());
         println!("  HTTP API：http://{public}/api/v1（监听 {addr}）");
     }
     println!("已进入增量更新监听：库文件一有变化就入队处理，往下的日志都是运行期输出。");
@@ -2537,7 +2577,10 @@ async fn targeted_model_refresh(
 /// File/memory-first service path.  No database operation is allowed before
 /// the HTTP core is ready; the optional mirror connects and drains its spool
 #[cfg(feature = "ws")]
-async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
+async fn run_read_through_core(
+    db_option: DbOption,
+    http_hook: Option<Arc<dyn crate::http_hook::HttpServerHook>>,
+) -> anyhow::Result<()> {
     let startup_started = Instant::now();
     // dblog 要在第一段打点之前装好——`[startup]` 行经 `log::info!` 落 `*_dblog.txt`，
     // 装晚了前面几段就只存在于控制台。`install_dblog_logger` 幂等，`enable_log=false`
@@ -2600,11 +2643,11 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
         "http",
         &format!(
             "绑定 HTTP 监听地址并起 Web 服务 enabled={}",
-            crate::http_hook::is_registered()
+            http_hook.is_some()
         ),
     );
-    let web_task = if crate::http_hook::is_registered() {
-        Some(crate::http_hook::start_configured(manager.clone()).await?)
+    let web_task = if let Some(hook) = http_hook.as_deref() {
+        Some(hook.start_configured(manager.clone()).await?)
     } else {
         None
     };
@@ -2771,8 +2814,16 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
 
 /// 运行app
 pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
+    run_app_with_http_hook(option, None).await
+}
+
+pub async fn run_app_with_http_hook(
+    option: Option<DbOptionExt>,
+    http_hook: Option<Arc<dyn crate::http_hook::HttpServerHook>>,
+) -> anyhow::Result<()> {
     use std::sync::mpsc;
 
+    init_host_bridges();
     mark_process_start();
     // 如果传入的是DbOptionExt，则取其内部的DbOption
     let stage = startup_step_begin("config", "装载 DbOption.toml 与环境变量覆盖、裁决资产根");
@@ -2797,19 +2848,20 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
         "instance-lock",
         "单实例锁与机器级写者锁（deny-share/flock）",
     );
-    acquire_process_instance_lock(&db_option)?;
+    let handoff_deadline = http_hook.as_deref().and_then(|hook| hook.handoff_deadline());
+    acquire_process_instance_lock_with_handoff(&db_option, handoff_deadline)?;
     startup_step_done("instance-lock", stage, "");
     // 设置模式（配置向导，计划 2026-09-09-setup-wizard-web-frontend.md / ADR-069，
     // 判据在 ADR-070 扩到 spawn 两档）：配置无效（project_path 缺/不存在，或需要端点
     // 的档位库地址留空——external 空地址是出厂模板形态，spawn 档空地址是必坏手改
-    if crate::http_hook::is_registered()
-        && let Some(reason) = crate::http_hook::setup_mode_reason(&db_option)
+    if let Some(hook) = http_hook.as_deref()
+        && let Some(reason) = hook.setup_mode_reason(&db_option)
     {
-        return crate::http_hook::run_setup_mode(reason).await;
+        return hook.run_setup_mode(reason).await;
     }
     #[cfg(feature = "ws")]
     if crate::options::data_face().is_read_through() {
-        return run_read_through_core(db_option).await;
+        return run_read_through_core(db_option, http_hook).await;
     }
     // 内嵌 rocksdb:// 那一支已随 `local` feature 删除：surrealdb 依赖没编 kv-rocksdb，
     // 这段连不上任何东西；持久层只有「连 v_ip:v_port 那台」与「进程内嵌 mem://」两档
@@ -2851,7 +2903,7 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
     crate::fast_model::spatial_state::spawn_spatial_revalidator();
     startup_step_done("spatial-tree", stage, "");
     // let (tx, mut rx) = mpsc::channel::<i32>();
-    run_cli(db_option).await
+    run_cli_with_http_hook(db_option, http_hook).await
 }
 
 pub mod admin;

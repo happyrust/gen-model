@@ -492,7 +492,6 @@ pub async fn rule_check_create_run(
     State(state): State<AppState>,
     Json(request): Json<RuleCheckCreateRunReq>,
 ) -> Result<(StatusCode, Json<rule_check::store::CheckRunRecord>), ApiError> {
-    rule_check::ensure_host_registered();
     resolve_identity(&state, &request.identity)?;
     let service = state
         .direct_tree
@@ -525,7 +524,6 @@ pub async fn rule_check_run_delta(
     State(state): State<AppState>,
     Json(request): Json<RuleCheckRunDeltaReq>,
 ) -> Result<(StatusCode, Json<rule_check::store::CheckRunRecord>), ApiError> {
-    rule_check::ensure_host_registered();
     resolve_identity(&state, &request.identity)?;
     let service = state
         .direct_tree

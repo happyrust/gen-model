@@ -35,7 +35,7 @@ use aios_core::{build_cate_relate, get_db_option};
 use aios_database::data_interface::tidb_manager::AiosDBManager;
 use aios_database::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
 use aios_database::versioned_db::database::*;
-use aios_database::{run_app, run_cli};
+use aios_database::run_app_with_http_hook;
 use bevy_reflect::list::List;
 use chrono::{Datelike, Local, Timelike};
 use futures::StreamExt;
@@ -349,7 +349,7 @@ struct TraceArgs {
 }
 
 fn main() -> anyhow::Result<()> {
-    aios_server::register_http_hook();
+    aios_database::init_host_bridges();
     aios_database::process_diagnostics::install_panic_hook();
     aios_database::process_diagnostics::install_crash_handlers();
     use clap::Parser;
@@ -398,7 +398,10 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .thread_stack_size(RUNTIME_STACK_SIZE)
         .build()?
-        .block_on(run_app(None))
+        .block_on(run_app_with_http_hook(
+            None,
+            Some(aios_server::http_server_hook()),
+        ))
 }
 
 /// 批量对拍。同步跑完整批（E3D、生成子进程、比对都是阻塞调用），不进 tokio、不拿实例锁。

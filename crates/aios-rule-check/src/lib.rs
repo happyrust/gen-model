@@ -4298,13 +4298,8 @@ fn transform_local_bounds(world: &glam::DMat4, lmin: [f64; 3], lmax: [f64; 3]) -
     Some(Aabb::new(mins.into(), maxs.into()))
 }
 
-/// 全量跑规则（AABB 口径），即 [`run_with`] 的缺省选项。
-pub async fn run(ids: Option<Vec<String>>, attrs: Arc<dyn ElementAttributes>) -> RuleCheckResponse {
-    run_with(ids, attrs, RunOptions::default()).await
-}
-
 /// 单次空间校验/增量重算共享的不可变空间快照（避免脏锥扩圈与规则评测之间发生 TOCTOU 快照分裂或重复读树/读管身库）。
-pub struct SpatialSnapshot {
+pub(crate) struct SpatialSnapshot {
     pub entries: Vec<Item>,
     pub tubes: HashMap<RefU64, Aabb>,
     pub equipment: HashMap<RefU64, Aabb>,
@@ -4315,7 +4310,7 @@ pub struct SpatialSnapshot {
 }
 
 /// 读取一次完整的空间快照（`GLOBAL_AABB_TREE` + 负几何孔洞 + 隐式管身并集盒 + 设备并集盒）。
-pub async fn load_spatial_snapshot(
+pub(crate) async fn load_spatial_snapshot(
     rules: &[&'static RuleSpec],
     attrs: Arc<dyn ElementAttributes>,
     load_all_nouns: bool,
@@ -4406,7 +4401,7 @@ pub async fn run_with(
 }
 
 /// 在已冻结的 [`SpatialSnapshot`] 上执行空间规则（供增量脏锥评测与全量回退共用同一快照，杜绝 TOCTOU 与重复读树）。
-pub async fn run_with_snapshot(
+pub(crate) async fn run_with_snapshot(
     rules: Vec<&'static RuleSpec>,
     mut warnings: Vec<String>,
     snapshot: Arc<SpatialSnapshot>,
