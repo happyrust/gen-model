@@ -172,37 +172,49 @@ fn collect_pic_subdirs(root: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<P
     }
 }
 
+fn pack_supports_padd(pack_dir: &Path) -> bool {
+    e3d_io::schema::SchemaPack::open(pack_dir)
+        .is_ok_and(|pack| pack.attlib().is_ok() && pack.template("PADD").is_ok())
+}
+
 fn resolve_schema_dir_from_roots(roots: &[PathBuf], version_hint: Option<&str>) -> Option<PathBuf> {
     let mut versions = Vec::new();
-    if let Some(v) = version_hint.map(str::trim).filter(|v| !v.is_empty()) {
-        versions.push(v.to_string());
+    if let Some(raw) = version_hint.map(str::trim).filter(|v| !v.is_empty())
+        && let Some(ver) = e3d_io::schema::version_by_id(raw)
+    {
+        versions.push(ver.id);
     }
-    if !versions.iter().any(|v| v.eq_ignore_ascii_case("e3d31")) {
-        versions.push("e3d31".to_string());
+    if !versions.contains(&"e3d31") {
+        versions.push("e3d31");
     }
 
     for root in roots {
         for ver in &versions {
             let candidate = root.join(ver);
-            if candidate.join("manifest.json").is_file() {
+            if pack_supports_padd(&candidate) {
                 return Some(candidate);
             }
         }
-        if root.join("manifest.json").is_file() {
+        if pack_supports_padd(root) {
             return Some(root.clone());
         }
     }
     None
 }
 
-fn detect_e3d_schema_dir(version_hint: Option<&str>) -> PathBuf {
+fn detect_e3d_schema_dir_with(
+    env_root: Option<&std::ffi::OsStr>,
+    exe_path: Option<&Path>,
+    bundled_root: PathBuf,
+    version_hint: Option<&str>,
+) -> PathBuf {
     let mut roots = Vec::new();
-    if let Some(env_root) = std::env::var_os("AIOS_E3D_SCHEMA_ROOT")
-        && !env_root.is_empty()
+    if let Some(env_val) = env_root
+        && !env_val.is_empty()
     {
-        roots.push(PathBuf::from(env_root));
+        roots.push(PathBuf::from(env_val));
     }
-    if let Ok(exe) = std::env::current_exe()
+    if let Some(exe) = exe_path
         && let Some(bin_dir) = exe.parent()
     {
         roots.push(bin_dir.join("schema"));
@@ -210,13 +222,26 @@ fn detect_e3d_schema_dir(version_hint: Option<&str>) -> PathBuf {
             roots.push(site_dir.join("schema"));
         }
     }
-    roots.push(e3d_io::bundled_schema_root());
+    roots.push(bundled_root);
     roots.push(PathBuf::from("vendor/e3d-io/schema"));
     roots.push(PathBuf::from("../vendor/e3d-io/schema"));
     roots.push(PathBuf::from("../e3d-io/schema"));
     roots.push(PathBuf::from("schema"));
 
     resolve_schema_dir_from_roots(&roots, version_hint).unwrap_or_default()
+}
+
+fn detect_e3d_schema_dir(version_hint: Option<&str>) -> PathBuf {
+    let env_root = std::env::var_os("AIOS_E3D_SCHEMA_ROOT");
+    let exe_path = std::env::current_exe().ok();
+    // PADD templates only ship in e3d31; unlike direct_store.rs (default e3d210),
+    // DRAFT endpoints always resolve a PADD-capable pack and fall back to e3d31.
+    detect_e3d_schema_dir_with(
+        env_root.as_deref(),
+        exe_path.as_deref(),
+        e3d_io::bundled_schema_root(),
+        version_hint,
+    )
 }
 
 pub(crate) fn parse_draft_refno(raw: &str) -> Result<RefNo, ApiError> {
@@ -711,27 +736,88 @@ mod tests {
         assert!(parse_draft_refno("1/2/3").is_err());
     }
 
-    #[test]
-    fn resolve_schema_dir_prefers_hint_then_e3d31_and_respects_root_order() {
-        let tmp = tempfile::tempdir().unwrap();
-        let deployed = tmp.path().join("deployed_schema");
-        let bundled = tmp.path().join("bundled_schema");
-        std::fs::create_dir_all(deployed.join("e3d31")).unwrap();
-        std::fs::create_dir_all(deployed.join("e3d210")).unwrap();
-        std::fs::create_dir_all(bundled.join("e3d31")).unwrap();
-        std::fs::write(deployed.join("e3d31/manifest.json"), "{}").unwrap();
-        std::fs::write(deployed.join("e3d210/manifest.json"), "{}").unwrap();
-        std::fs::write(bundled.join("e3d31/manifest.json"), "{}").unwrap();
+    fn write_stub_pack(dir: &Path, id: &str, with_padd: bool) {
+        let bin_dir = dir.join("binaries");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("attlib.dat"), b"stub").unwrap();
+        std::fs::write(bin_dir.join("desvir.dat"), b"stub").unwrap();
+        let padd_entry = if with_padd {
+            std::fs::write(bin_dir.join("padvir.dat"), b"stub").unwrap();
+            r#", "PADD": "padvir.dat""#
+        } else {
+            ""
+        };
+        let manifest = format!(
+            r#"{{
+  "schema": "e3d-io-schema-pack/v1",
+  "version": {{ "id": "{id}", "display": "{id}" }},
+  "binaries": {{
+    "attlib": "attlib.dat",
+    "templates": {{ "DESI": "desvir.dat"{padd_entry} }}
+  }}
+}}"#
+        );
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+    }
 
-        let missing = tmp.path().join("missing");
-        let resolved_hint = resolve_schema_dir_from_roots(
-            &[missing, deployed.clone(), bundled.clone()],
+    #[test]
+    fn resolve_schema_dir_requires_padd_canonicalizes_hint_and_respects_root_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_schema = tmp.path().join("env_schema");
+        let site_root = tmp.path().join("site");
+        let exe_path = site_root.join("bin").join("aios-database.exe");
+        let site_schema = site_root.join("schema");
+        let bundled = tmp.path().join("bundled_schema");
+
+        write_stub_pack(&env_schema.join("e3d31"), "e3d31", true);
+        write_stub_pack(&site_schema.join("e3d210"), "e3d210", false);
+        write_stub_pack(&site_schema.join("e3d31"), "e3d31", true);
+        write_stub_pack(&bundled.join("e3d31"), "e3d31", true);
+
+        // e3d210 lacks PADD, so hint="e3d210" must fall back to PADD-capable e3d31.
+        let resolved_210 = resolve_schema_dir_from_roots(
+            &[site_schema.clone(), bundled.clone()],
             Some("e3d210"),
         );
-        assert_eq!(resolved_hint.as_deref(), Some(deployed.join("e3d210").as_path()));
+        assert_eq!(resolved_210.as_deref(), Some(site_schema.join("e3d31").as_path()));
 
-        let resolved_default = resolve_schema_dir_from_roots(&[deployed.clone(), bundled], None);
-        assert_eq!(resolved_default.as_deref(), Some(deployed.join("e3d31").as_path()));
+        // Uppercase or invalid hints normalize safely via version_by_id or fall back to e3d31.
+        assert_eq!(
+            resolve_schema_dir_from_roots(&[site_schema.clone()], Some(" E3D31 ")).as_deref(),
+            Some(site_schema.join("e3d31").as_path())
+        );
+        assert_eq!(
+            resolve_schema_dir_from_roots(&[site_schema.clone()], Some("3.1")).as_deref(),
+            Some(site_schema.join("e3d31").as_path())
+        );
+
+        // Direct pack path in roots (e.g. AIOS_E3D_SCHEMA_ROOT=/.../e3d31) also resolves.
+        let direct_pack = env_schema.join("e3d31");
+        assert_eq!(
+            resolve_schema_dir_from_roots(&[direct_pack.clone()], None).as_deref(),
+            Some(direct_pack.as_path())
+        );
+
+        // Priority order: non-empty env_root overrides exe-adjacent site/schema and bundled.
+        assert_eq!(
+            detect_e3d_schema_dir_with(
+                Some(env_schema.as_os_str()),
+                Some(&exe_path),
+                bundled.clone(),
+                None,
+            ),
+            env_schema.join("e3d31")
+        );
+        // Empty env_root falls through to <site>/bin/../schema before bundled.
+        assert_eq!(
+            detect_e3d_schema_dir_with(
+                Some(std::ffi::OsStr::new("")),
+                Some(&exe_path),
+                bundled,
+                Some("e3d210"),
+            ),
+            site_schema.join("e3d31")
+        );
     }
 
     #[tokio::test]
