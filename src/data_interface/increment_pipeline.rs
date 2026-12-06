@@ -3625,7 +3625,7 @@ mod datacenter_tests {
         async fn seeded_db(name: &str) -> surrealdb::Surreal<surrealdb::engine::any::Any> {
             let db = connect("mem://").await.expect("mem boots");
             db.use_ns("dc_parity").use_db(name).await.expect("use db");
-            crate::data_interface::staging::lifecycle::init_staging_schema(&db)
+            crate::data_interface::table_parity::init_schema_on(&db)
                 .await
                 .expect("schema + fn definitions");
             db.query(

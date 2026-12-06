@@ -373,7 +373,7 @@ pub async fn model_lines(
             per_root_summary.push((raw_root.clone(), entries, segs));
         } else {
             let rows = aios_database::fast_model::line_rows::query_durable_batches_for_scope(
-                &aios_database::data_interface::staging::active_data_db(),
+                &*aios_core::SUL_DB,
                 parsed,
             )
             .await.map_err(ApiError::from_domain)?;

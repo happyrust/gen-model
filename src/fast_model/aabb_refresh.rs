@@ -190,7 +190,7 @@ pub async fn existing_geometric_aabb_changes(
             continue;
         }
         let keys = get_inst_relate_keys(chunk);
-        let mut response = crate::data_interface::staging::active_data_db()
+        let mut response = aios_core::SUL_DB
             .query(format!(
                 "SELECT in AS refno, in.noun AS noun FROM {keys} WHERE aabb.d != NONE;"
             ))
@@ -293,7 +293,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
         // 失败即中止，整批上抛（与 persist_latest_main_data 同一纪律）：本函数所有写入
         // 失败静默 continue——传输抖动直接 panic（同款 panic 在生产日志有实证，os error
         // 10054），坏一块就无声丢掉 100 个元素的包围盒与房间触发。
-        let db = crate::data_interface::staging::active_data_db();
+        let db = &*aios_core::SUL_DB;
         let mut response = db
             .query(sql)
             .await

@@ -323,8 +323,6 @@ mod direct_window_replay_parity;
 #[cfg(test)]
 mod projection_removal_contract;
 
-pub mod staging;
-
 /// 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬出来。
 pub mod statement_check;
 

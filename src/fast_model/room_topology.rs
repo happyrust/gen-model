@@ -1235,30 +1235,19 @@ mod tests {
             .split_once("pub async fn load_room_panel_map(")
             .expect("load_room_panel_map")
             .1
-            .split_once("pub async fn load_room_panel_map_from_pe(")
+            .split_once("/// hd 的房间号命名规则")
             .expect("load_room_panel_map end")
             .0;
         assert!(load.contains("load_room_panel_groups_by_mode("), "{load}");
         assert!(!load.contains("load_room_panel_groups(&"), "{load}");
 
-        let build = source
-            .split_once("async fn build_room_panels_relate_common<F>(")
-            .expect("build_room_panels_relate_common")
-            .1
-            .split_once("async fn load_room_panel_groups_by_mode<F>(")
-            .expect("build_room_panels_relate_common end")
-            .0;
-        assert!(build.contains("load_room_panel_groups_by_mode("), "{build}");
-        assert!(
-            !build.contains("load_room_panel_groups(room_key_word"),
-            "{build}"
-        );
         let by_mode = source
             .split_once("async fn load_room_panel_groups_by_mode<F>(")
             .expect("load_room_panel_groups_by_mode")
             .1
             .split_once("pub(crate) fn room_panel_map_from_groups<F>(")
-            .expect("by_mode end").0;
+            .expect("by_mode end")
+            .0;
         assert!(
             by_mode.contains("load_room_panel_map_from_files("),
             "实时文件来源必须存在: {by_mode}"
@@ -1270,11 +1259,18 @@ mod tests {
             concat!("load_room_panel_map_from_", "published_files("),
             concat!("published_", "file_inputs"),
         ] {
-            assert!(!by_mode.contains(forbidden), "legacy 读路由不许回来（{forbidden}）: {by_mode}");
+            assert!(
+                !by_mode.contains(forbidden),
+                "legacy 读路由不许回来（{forbidden}）: {by_mode}"
+            );
         }
         assert!(
             !source.contains(concat!("async fn load_room_panel", "_groups<F>(")),
             "legacy 的 load_room_panel_groups 已随 S4 退役，不许回来"
+        );
+        assert!(
+            !source.contains("load_room_panel_map_from_pe("),
+            "退役的 load_room_panel_map_from_pe 不许回来"
         );
     }
 

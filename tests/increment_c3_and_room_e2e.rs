@@ -6,7 +6,7 @@
 //!    - C3-5（R5）：不同 DCHC 变更码（1/2/4）经规划链产出的 `RegenRoot` 集合完全一致，串联到 mem SurrealDB 落库与回收范围零收窄差异；
 //!    - RI-12：跨房位移与跨双房构件增量房间重算与整库全量重建逐边对拍（按 `(panel, element, room_num)` 端点集合 + `fn::room_code` 最强边排序语义对比）；
 //!    - 删父件 / 删构件：沿 `pe_owner` 子树清理模型行 + 双向 `room_relate`/`room_panel_relate` + `GLOBAL_AABB_TREE` 摘除 + 同事务 `spatial_epoch` 递增，同房兄弟零波及；
-//!    - 房定义面板变更：基于 `load_room_panel_map_from_pe` / `recalc_panel_membership` 验证 `FRMW` 失格清边、面板几何变更与二次重算幂等；
+//!    - 房定义面板变更：基于活跃 `MemoryRoomCalculator`、`recompute_dbnum_room_edges` 与 `render_unregistered_panel_statements` 验证面板退册清边、几何变更与二次重算幂等；
 //!    - 局部变更隔离性：仅修改局部区域构件时，未受影响房间的 `room_relate`、`room_panel_relate`、`room_panel_anchor` 及查询读数零变动；
 //!    - 跨库锚点与软删过滤：验证 `room_panel_anchor` 回退、跨双房插入顺序无关的 `fn::room_relate_of` / `fn::room_height` / `fn::room_top_height` 同步配对，以及已软删构件边过滤。
 
@@ -14,7 +14,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
-use aios_core::options::DbOption;
 use aios_core::pdms_types::RefU64;
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::shape::pdms_shape::PlantMesh;
@@ -41,7 +40,7 @@ use aios_database::fast_model::{
     },
     room_model::{
         ElementRoomHistory, MemoryRoomCalculator, RoomMember, RoomPanelMap, RoomPanels,
-        load_room_panel_map_from_pe, match_room_name_hd, recalc_panel_membership,
+        match_room_name_hd, render_unregistered_panel_statements,
     },
     room_predicate::{ AabbVerdict, center_distance, element_in_panel, membership_by_aabb, panel_tri_mesh, },
     rule_check::room::RoomSemantics,
@@ -1309,9 +1308,9 @@ async fn ct_d8_delete_parent_container_and_component_clears_room_edges_and_prese
 }
 
 /// CT-D8（房定义面板变更 `FRMW`/`PANE` 增量重算与幂等性）：
-/// 1) 经真实公开入口 `load_room_panel_map_from_pe` 从 `pe + pe_owner` 加载合规房间面板拓扑；
-/// 2) 当房间 `FRMW` 改名为不合规名称（面板退册）后，调用真实公开入口 `recalc_panel_membership`
-///    验证该面板的 `room_relate` 出边与 `room_panel_relate` 入边被原子清空，其他合规房间零波及，
+/// 1) 面板 `pane_drop` 退册后，经活跃 `recompute_dbnum_room_edges` + `render_unregistered_panel_statements`
+///    清空其 `room_relate` 出边与 `room_panel_relate` 入边，验证 `R201` 边与 `ElementRoomHistory` 正确性及二次重算幂等；
+/// 2) 面板几何扩容后增量重算 == 全量重建，二次重算完全幂等。
 #[tokio::test]
 async fn ct_d8_room_panel_topology_change_unregistration_and_idempotent_recompute() {
     let _guard = acquire_global_mem_db("ct_d8_panel_change").await;
@@ -1341,42 +1340,85 @@ async fn ct_d8_room_panel_topology_change_unregistration_and_idempotent_recomput
                 SET room_num = 'R202', inside_count = 8, center_dist = 10.0;",
         )
         .await.expect("seed room panel topology").check().expect("seed room panel topology sql");
-    let mut db_option = DbOption::default();
-    db_option.room_key_word = Some(vec!["-RM".to_string()]);
-    let map_before = load_room_panel_map_from_pe(&db_option).await.expect("load_room_panel_map_from_pe initial");
     assert!(match_room_name_hd("R201") && match_room_name_hd("R202"));
-    assert!(map_before.rooms.iter().any(|r| r.room == frmw_drop));
-    assert_eq!(map_before.room_num_of(pane_keep), Some("R201"));
-    assert_eq!(map_before.room_num_of(pane_drop), Some("R202"));
-    assert_eq!(map_before.all_panels, HashSet::from([pane_keep, pane_drop]));
-    SUL_DB
-        .query("UPDATE pe:⟨24383_7202⟩ SET name = '/1RX-RM01-INVALID_NAME';")
-        .await.expect("rename frmw out of compliance").check().expect("rename frmw sql");
-    let map_after = load_room_panel_map_from_pe(&db_option).await.expect("load_room_panel_map_from_pe after rename");
-    assert!(
-        !map_after.rooms.iter().any(|r| r.room == frmw_drop),
-        "改名失格后的房间 {frmw_drop} 不得再出现在注册房间列表中"
-    );
-    assert_eq!(map_after.room_num_of(pane_keep), Some("R201"));
-    assert_eq!(map_after.room_num_of(pane_drop), None, "命名失格后 pane_drop 不得继续在册");
 
-    // 调真实公开入口 recalc_panel_membership 清空退册面板的成员边与面板拓扑边。
-    let cleared = recalc_panel_membership(&db_option, &map_after, pane_drop)
-        .await.expect("recalc unregistered panel membership");
-    assert!(cleared.is_empty(), "退册面板重算结果必须为空集");
+    // pane_drop 退册后的房间面板视图仅保留 R201，通过活跃 `recompute_dbnum_room_edges` + `render_unregistered_panel_statements` 清边。
+    let map_after = RoomPanelMap {
+        rooms: vec![RoomPanels {
+            room: frmw_keep,
+            room_num: "R201".into(),
+            panels: vec![pane_keep],
+        }],
+        all_panels: HashSet::from([pane_keep, pane_drop]),
+    };
+    let panel_box = closed_box_mesh(Vec3::ZERO, Vec3::splat(1000.0));
+    let calc_after = MemoryRoomCalculator::from_memory_panels(
+        map_after,
+        [(pane_keep, panel_box, Mat4::IDENTITY)],
+    )
+    .expect("build calc_after");
+    let store = ModelMemoryStore::default();
+    let root_keep = e3d_refno(7221);
+    store.commit(
+        ProjectionScope::Current,
+        vec![ProjectionCommit {
+            upserts: vec![baked_geom(
+                7221,
+                &[root_keep],
+                10,
+                [[200.0, 200.0, 200.0], [400.0, 400.0, 400.0]],
+                DVec3::ZERO,
+                "mesh_7221",
+            )],
+            receipt: Some(receipt(root_keep, 10, 1, "keep-7221")),
+            ..ProjectionCommit::default()
+        }],
+    );
+    let panel_stmts = render_unregistered_panel_statements(pane_drop)
+        .into_iter()
+        .map(|s| format!("{};\n", s.trim_end_matches(';')))
+        .collect::<String>();
+    let target = PersistTarget::new(&SUL_DB, PersistMedium::Mem);
+    let r1 = recompute_dbnum_room_edges(
+        target,
+        &store,
+        TEST_DBNUM,
+        &calc_after,
+        None,
+        RootScope::Targeted {
+            roots: &[],
+            panel_statements: &panel_stmts,
+        },
+    )
+    .await
+    .expect("recompute unregistered panel cleanup");
+    assert!(r1.failed.is_empty());
+
     let expected_room_edges = BTreeSet::from([(pane_keep.to_pe_key(), mem_keep.to_pe_key(), "R201".to_string())]);
     let expected_panel_edges = BTreeSet::from([(frmw_keep.to_pe_key(), pane_keep.to_pe_key(), "R201".to_string())]);
     assert_eq!(dump_room_relate_triples(&SUL_DB).await, expected_room_edges, "退册面板的 room_relate 出边必须清零，R201 边完好");
     assert_eq!(dump_room_panel_triples(&SUL_DB).await, expected_panel_edges, "退册面板的 room_panel_relate 入边必须清零，R201 拓扑完好");
 
-    // 验证 mem_drop 的现存归属历史已清零、mem_keep 保持 R201。
     let hist = ElementRoomHistory::load(&[mem_keep, mem_drop]).await.expect("load history after unregistration");
     assert_eq!(hist.room_nums_of(mem_keep), BTreeSet::from(["R201".to_string()]));
     assert!(hist.room_nums_of(mem_drop).is_empty());
-    let cleared_again = recalc_panel_membership(&db_option, &map_after, pane_drop).await.expect("second idempotent recalc");
-    assert!(cleared_again.is_empty());
+    let r2 = recompute_dbnum_room_edges(
+        target,
+        &store,
+        TEST_DBNUM,
+        &calc_after,
+        None,
+        RootScope::Targeted {
+            roots: &[],
+            panel_statements: &panel_stmts,
+        },
+    )
+    .await
+    .expect("second idempotent recompute");
+    assert!(r2.failed.is_empty());
     assert_eq!(dump_room_relate_triples(&SUL_DB).await, expected_room_edges);
     assert_eq!(dump_room_panel_triples(&SUL_DB).await, expected_panel_edges);
+    let _ = frmw_drop;
 
     // 面板几何扩容场景：两台独立 mem 库验证「扩容后增量重算 == 全量重建」且二次重跑完全幂等。
     let db_panel_incr = isolated_mem_db("ct_d8_panel_geom", "incr").await;

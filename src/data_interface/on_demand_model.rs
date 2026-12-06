@@ -378,9 +378,7 @@ impl AiosDBManager {
         align_rooms: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         // Detached producers must never lose an active transaction or frozen window.
-        if super::batch_worker::active_data_window().is_some()
-            || super::staging::write_context::active_staging_writes().is_some()
-        {
+        if super::batch_worker::active_data_window().is_some() {
             return self
                 .ensure_exact_generation_root_inner(
                     requested_refno,
@@ -1306,7 +1304,6 @@ fn describe(
 /// task, because they do not follow a closure onto a blocking thread.
 fn pinned_data_window() -> bool {
     super::batch_worker::active_data_window().is_some()
-        || super::staging::write_context::active_staging_writes().is_some()
 }
 
 /// 核对源文件身份要做文件 stat，不能占着 runtime 线程；判「窗口已钉」的那两个
@@ -1570,7 +1567,7 @@ async fn line_count_with_durable_fallback(
     for parsed in cold {
         let _probe = crate::bench_probe::span("counts.durable_line_count_per_root");
         durable_total += crate::fast_model::line_rows::durable_scope_line_count(
-            &crate::data_interface::staging::active_data_db(),
+            &*aios_core::SUL_DB,
             parsed,
         )
         .await?;

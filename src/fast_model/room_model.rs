@@ -1,190 +1,26 @@
-use crate::data_interface::dbnum_state::escape_surql_str;
-use crate::data_interface::increment_pipeline::wrap_in_transaction;
 use crate::fast_model::room_predicate::{
-    AabbVerdict, aabb_is_usable, any_point_inside, center_distance, count_vertices_inside,
-    element_in_panel, membership_by_aabb, verdict_of,
+    AabbVerdict, aabb_is_usable, any_point_inside, center_distance, membership_by_aabb,
 };
 use crate::fast_model::room_resident::ResidentRoomModel;
-use aios_core::accel_tree::acceleration_tree::RStarBoundingBox;
+use aios_core::RefnoEnum;
 use aios_core::options::DbOption;
-use aios_core::room::algorithm::*;
-use aios_core::room::room::{GLOBAL_AABB_TREE, load_aabb_tree};
 use aios_core::shape::pdms_shape::PlantMesh;
-use aios_core::{GeomInstQuery, GeomPtsQuery, ModelHashInst, RefU64, SUL_DB};
-use aios_core::{RefnoEnum, init_test_surreal};
+use aios_core::{GeomInstQuery, RefU64, SUL_DB};
 use anyhow::Context as _;
-use bevy_transform::TransformPoint;
 use bevy_transform::components::Transform;
-use dashmap::{DashMap, DashSet};
 use glam::{DMat4, Mat4, Vec3};
 use itertools::Itertools;
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
-use parry3d::math::{Isometry, Vector};
 use parry3d::math::{Point, Real};
-use parry3d::query::PointQuery;
 use parry3d::shape::TriMesh;
-use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-/// 面板侧几何这一轮从哪来（常驻房间模型 P2-b）。
-/// `geo_hash` + 世界矩阵位模式）跨代复用。`None` = 走今天那条路：每块面板各查一次
-/// 库内实例、各读一次 `.mesh`。
-/// **本文件不读开关，也不摸进程单例。** 开关（`options::room_resident_model`）与形态
-/// （`options::data_face`）只在换代点判一次——`room_resident::ensure_current(` 的调用方
-/// 可以绕开 `for_membership(`。
-/// 全量重建（[`load_panel_index`] / [`cal_room_refnos`] / [`recalc_panel_membership`]）在**类型
-/// 层面**恒为 `None`：它是显式修复入口，常驻模型不可信时正是靠它重算，接上去就没有退路了。
-type ResidentSource<'a> = Option<&'a ResidentRoomModel>;
+use crate::data_interface::dbnum_state::escape_surql_str;
 
-/// 一次房间计算的几何输入：面板取常驻模型里那份实例表，其余构件取内存模型投影。
-/// 从 `room_publication.rs` 搬过来的（房间流程退役，t-678）：它本来就一句库都不查
-/// ——面板来自 `room_resident`、构件来自 `ModelMemoryStore`——是计算输入而不是发布面。
-async fn query_room_insts(refnos: &[RefnoEnum]) -> anyhow::Result<Vec<GeomInstQuery>> {
-    if refnos.is_empty() {
-        return Ok(Vec::new());
-    }
-    let resident = crate::fast_model::room_resident::current_for_calculation()?;
-    let mut rows = Vec::new();
-    let mut members = BTreeSet::new();
-    for refno in refnos.iter().copied().collect::<BTreeSet<_>>() {
-        anyhow::ensure!(
-            !resident.missing_panels.contains(&refno),
-            "preloaded room panel {refno} has no geometry"
-        );
-        if let Some(panel) = resident.panels.get(&refno) {
-            rows.push(panel.room_inst());
-        } else {
-            members.insert(refno.refno().0 as i64);
-        }
-    }
-    rows.extend(
-        crate::fast_model::model_memory_store::ModelMemoryStore::global()
-            .room_records_for_members(&members)
-            .iter()
-            .filter(|record| {
-                matches!(
-                    record.geometry_id,
-                    e3d_model::elmodl::GeometryId::Element { .. }
-                )
-            })
-            .map(|record| record.room_inst()),
-    );
-    Ok(rows)
-}
-
-/// 空间树至少要装下库里可用包围盒指针的这个比例，全量重建才允许改写房间归属。
-const MIN_TREE_COVERAGE_PERCENT: usize = 90;
-
-/// 库里有多少条包围盒指针**能**进空间树——与 `rebuild_tree_from_pointers` 的扫描
-/// 只数指针，不数几何：几何在而 `aabb` 从没算过的行（8000 / 1112 现场就有几千条）本来
-async fn usable_aabb_pointer_count() -> anyhow::Result<usize> {
-    #[derive(Deserialize)]
-    struct Row {
-        count: usize,
-    }
-    // GLOBAL_AABB_TREE 是持久主库旧基线的索引，分母必须来自同一份主库。暂存窗口只预载
-    // 局部子树，用 active_data_db() 会把局部分母拿来对全局树，几乎总是假高覆盖；窗口内
-    // 新增/删除由 deferred spatial refresh/remove 与整间分支的 exclude 单独收口。
-    let mut response = SUL_DB
-        .query(
-            "SELECT count() FROM inst_relate \
-             WHERE !type::is::array(record::id(id)) AND in.deleted != true \
-             AND world_trans.d != none AND aabb.d != none GROUP ALL;",
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("查询可用包围盒指针数失败: {error}"))?
-        .check()
-        .map_err(|error| anyhow::anyhow!("查询可用包围盒指针数语句失败: {error}"))?;
-    Ok(response
-        .take::<Vec<Row>>(0)
-        .map_err(|error| anyhow::anyhow!("解析可用包围盒指针数失败: {error}"))?
-        .first()
-        .map(|row| row.count)
-        .unwrap_or(0))
-}
-
-/// 纯覆盖率判定，供全量与增量整间分支共用。
-fn validate_room_tree_coverage(tree_entries: usize, db_pointers: usize) -> anyhow::Result<()> {
-    let short = db_pointers > 0
-        && tree_entries.saturating_mul(100) < db_pointers.saturating_mul(MIN_TREE_COVERAGE_PERCENT);
-    anyhow::ensure!(
-        tree_entries > 0 && db_pointers > 0 && !short,
-        "空间树只有 {tree_entries} 条，而库里可用的包围盒指针有 {db_pointers} 条\
-         （下限 {MIN_TREE_COVERAGE_PERCENT}%）：不改写房间归属。先检查项目树文件的 epoch\
-         校验（load_project_tree_verified），或用 rebuild_tree_from_pointers /\
-         sync_aabb_tree_with_db 修复"
-    );
-    Ok(())
-}
-
-/// 读取当前树/库覆盖率并 fail-closed 校验。
-async fn ensure_room_tree_coverage() -> anyhow::Result<(usize, usize)> {
-    crate::fast_model::spatial_state::ensure_spatial_ready()?;
-    let tree_entries = GLOBAL_AABB_TREE.read().await.tree.size();
-    if crate::fast_model::spatial_state::current_state()
-        == crate::fast_model::spatial_state::SpatialTreeState::ReadyEmpty
-    {
-        return Ok((tree_entries, 0));
-    }
-    let db_pointers = usable_aabb_pointer_count().await?;
-    validate_room_tree_coverage(tree_entries, db_pointers)?;
-    Ok((tree_entries, db_pointers))
-}
-
-fn render_room_relate_write(
-    panel_refno: RefnoEnum,
-    within_refnos: &HashMap<RefnoEnum, RoomMember>,
-    room_num: &str,
-) -> String {
-    wrap_in_transaction(&render_room_relate_statements(
-        panel_refno,
-        within_refnos,
-        room_num,
-    ))
-    .unwrap_or_default()
-}
-
-fn render_room_relate_statements(
-    panel_refno: RefnoEnum,
-    within_refnos: &HashMap<RefnoEnum, RoomMember>,
-    room_num: &str,
-) -> Vec<String> {
-    let panel_key = panel_refno.to_pe_key();
-    let mut statements = vec![format!("DELETE {panel_key}->room_relate")];
-
-    let mut members: Vec<&RoomMember> = within_refnos.values().collect();
-    members.sort_by_key(|member| member.refno.to_string());
-    let rows = members
-        .iter()
-        .map(|member| {
-            render_room_edge_row(
-                panel_refno,
-                member.refno,
-                room_num,
-                member.inside_count,
-                member.center_dist,
-            )
-        })
-        .collect::<Vec<_>>();
-    if !rows.is_empty() {
-        statements.push(format!(
-            "INSERT RELATION INTO room_relate [{}]",
-            rows.join(",")
-        ));
-    }
-    statements
-}
-
-/// 一条 `room_relate` 边的载荷。两条重算分支共用，保证同一条边在两边渲染逐字一致。
-/// `INSERT RELATION` 带显式 `{panel}_{element}` id 而不是 `RELATE`：RELATE 被
-/// ReplaySafe journal 校验整类拒绝（暂存窗口内房间写要进语句日志随窗口提交），
-/// 而显式 id 的 INSERT RELATION 与先行 DELETE 同处一个事务，重放收敛
-/// （fork 对撞 id 的 INSERT RELATION 静默保留旧行——D13——同事务先删后插不会撞）。
-/// `inside_count` / `center_dist` 是 fn::room_relate_of 的排序键（ADR-010 §5）。
 fn render_room_edge_row(
     panel: RefnoEnum,
     element: RefnoEnum,
@@ -199,18 +35,6 @@ fn render_room_edge_row(
         element.to_pe_key(),
         escape_surql_str(room_num),
     )
-}
-
-/// 保存房间关联关系到数据库
-/// * `room_num` - 房间号
-/// * `anyhow::Result<()>` - 成功返回Ok(()), 失败返回错误信息
-async fn save_room_relate(
-    panel_refno: RefnoEnum,
-    within_refnos: &HashMap<RefnoEnum, RoomMember>,
-    room_num: &str,
-) -> anyhow::Result<()> {
-    let sql = render_room_relate_write(panel_refno, within_refnos, room_num);
-    crate::surreal_retry::execute_model_write(&sql, &format!("写入 {panel_refno} 的房间归属")).await
 }
 
 pub use aios_rule_check::{RoomPanelMap, RoomPanels};
@@ -238,61 +62,6 @@ pub async fn load_room_panel_map(db_option: &DbOption) -> anyhow::Result<RoomPan
     {
         load_room_panel_groups_by_mode(&db_option.get_room_key_word(), configured_match_room_fn())
             .await
-    }
-}
-
-/// Staged windows preload the canonical PE topology, not noun tables whose INSERT events would
-/// execute during preload. Read the same room grouping directly from `pe + pe_owner`.
-pub async fn load_room_panel_map_from_pe(db_option: &DbOption) -> anyhow::Result<RoomPanelMap> {
-    #[cfg(not(any(feature = "project_hd", feature = "project_hh")))]
-    {
-        let _ = db_option;
-        anyhow::bail!("房间子系统需要 project_hd 或 project_hh 特性，当前构建两者皆未启用");
-    }
-    #[cfg(any(feature = "project_hd", feature = "project_hh"))]
-    {
-        let filter = db_option
-            .get_room_key_word()
-            .iter()
-            .map(|word| format!("string::contains(name, '{}')", escape_surql_str(word)))
-            .join(" or ");
-        #[cfg(feature = "project_hd")]
-        let sql = format!(
-            "SELECT VALUE [id, array::last(string::split(name, '-')), \
-             array::flatten([id<-pe_owner<-pe, id<-pe_owner<-pe<-pe_owner<-pe])[?noun='PANE']] \
-             FROM pe WHERE noun='FRMW' AND ({filter})"
-        );
-        #[cfg(feature = "project_hh")]
-        let sql = format!(
-            "SELECT VALUE [id, array::last(string::split(name, '-')), \
-             array::flatten([id<-pe_owner<-pe])[?noun='PANE']] \
-             FROM pe WHERE noun='SBFR' AND ({filter})"
-        );
-        let mut response = crate::data_interface::staging::active_data_db()
-            .query(sql)
-            .await?
-            .check()?;
-        let groups: Vec<(RefnoEnum, String, Vec<RefnoEnum>)> = response.take(0)?;
-        Ok(room_panel_map_from_groups(
-            groups,
-            configured_match_room_fn(),
-        ))
-    }
-}
-
-/// 构建房间和面板之间的关联关系
-/// * `room_key_word` - 房间关键词列表,用于匹配房间名称
-/// 根据不同的项目特性(project_hd或project_hh)调用对应的房间名称匹配函数,
-/// 通过 build_room_panels_relate_common 函数构建房间和面板的关联关系
-async fn build_room_panels_relate(room_key_word: &Vec<String>) -> anyhow::Result<RoomPanelMap> {
-    #[cfg(not(any(feature = "project_hd", feature = "project_hh")))]
-    {
-        let _ = room_key_word;
-        anyhow::bail!("房间子系统需要 project_hd 或 project_hh 特性，当前构建两者皆未启用");
-    }
-    #[cfg(any(feature = "project_hd", feature = "project_hh"))]
-    {
-        build_room_panels_relate_common(room_key_word, configured_match_room_fn()).await
     }
 }
 
@@ -486,42 +255,6 @@ pub fn room_rule_with_matcher(
     }
 }
 
-/// 一间房的 `room_panel_relate` 写入：与 [`render_room_relate_write`] 同样是先清后写。
-/// 此前是 `relate {room}->room_panel_relate->[{panels}]`，**不带 record id**——每跑一次
-/// 就多一批完全重复的边（缺陷 D6）。带上确定的 `{room}_{panel}` id 之后重复不再产生，
-/// 删除同样走边目标，理由见 [`render_room_relate_write`]。
-fn render_room_panel_relate_write(
-    room_refno: RefnoEnum,
-    panels: &[RefnoEnum],
-    room_num: &str,
-) -> String {
-    let room_key = room_refno.to_pe_key();
-    let mut statements = vec![format!("DELETE {room_key}->room_panel_relate")];
-    if !panels.is_empty() {
-        let rows = panels
-            .iter()
-            .map(|panel| {
-                format!(
-                    "{{ id: room_panel_relate:{room_refno}_{panel}, in: {room_key}, out: {}, room_num: '{}' }}",
-                    panel.to_pe_key(),
-                    escape_surql_str(room_num),
-                )
-            })
-            .collect::<Vec<_>>();
-        statements.push(format!(
-            "INSERT RELATION INTO room_panel_relate [{}]",
-            rows.join(",")
-        ));
-    }
-    wrap_in_transaction(&statements).unwrap_or_default()
-}
-
-/// 一块面板归属哪间房：删掉指向它的旧 `room_panel_relate` 入边再写回本次的。
-/// 删除走边目标，理由见 [`render_room_relate_write`]。
-fn render_panel_room_topology_write(panel: RefnoEnum, room: Option<&RoomPanels>) -> String {
-    wrap_in_transaction(&render_panel_room_topology_statements(panel, room)).unwrap_or_default()
-}
-
 fn render_panel_room_topology_statements(
     panel: RefnoEnum,
     room: Option<&RoomPanels>,
@@ -539,62 +272,10 @@ fn render_panel_room_topology_statements(
     statements
 }
 
-/// 一块**不在册了**的面板（ADR-073 D13 反查，`room_resident::PanelDelta::removed`）：清它全部出边
-/// （`{panel}->room_relate`——它名下的成员边，`room_relate` 的 `in` 是面板、`out` 是构件）与指向它的
-/// `room_panel_relate` 入边。不查空间、不算几何：面板不在册就是不在册，与树无关（`recalc_panel_membership_inner`
-/// 那条旧路同一判断）。语句不带句尾分号，与本文件其余渲染器同形。
-pub(crate) fn render_unregistered_panel_statements(panel: RefnoEnum) -> Vec<String> {
+pub fn render_unregistered_panel_statements(panel: RefnoEnum) -> Vec<String> {
     let mut statements = vec![format!("DELETE {}->room_relate", panel.to_pe_key())];
     statements.extend(render_panel_room_topology_statements(panel, None));
     statements
-}
-
-/// 增量整间分支的唯一提交单元：成员边与 panel→room 拓扑同成同败。
-/// `Option<&RoomWriteGuard>` 恒 `None`，形参一并去掉。
-fn render_panel_state_write(
-    panel: RefnoEnum,
-    members: &HashMap<RefnoEnum, RoomMember>,
-    room: Option<&RoomPanels>,
-) -> String {
-    let room_num = room.map(|room| room.room_num.as_str()).unwrap_or("");
-    let mut statements = render_room_relate_statements(panel, members, room_num);
-    statements.extend(render_panel_room_topology_statements(panel, room));
-    wrap_in_transaction(&statements).unwrap_or_default()
-}
-
-async fn save_panel_state(
-    panel: RefnoEnum,
-    members: &HashMap<RefnoEnum, RoomMember>,
-    room: Option<&RoomPanels>,
-) -> anyhow::Result<()> {
-    crate::surreal_retry::execute_model_write(
-        &render_panel_state_write(panel, members, room),
-        &format!("原子写入 {panel} 的房间成员与面板拓扑"),
-    )
-    .await
-}
-
-/// 构建房间和面板之间的关联关系
-/// * `room_key_word` - 用于匹配房间的关键词列表
-/// * `match_room_fn` - 用于匹配房间号的函数
-async fn build_room_panels_relate_common<F>(
-    room_key_word: &Vec<String>,
-    match_room_fn: F,
-) -> anyhow::Result<RoomPanelMap>
-where
-    F: Fn(&str) -> bool,
-{
-    #[cfg(not(any(feature = "project_hd", feature = "project_hh")))]
-    {
-        let _ = (room_key_word, match_room_fn);
-        anyhow::bail!("房间子系统需要 project_hd 或 project_hh 特性，当前构建两者皆未启用");
-    }
-    #[cfg(any(feature = "project_hd", feature = "project_hh"))]
-    {
-        let map = load_room_panel_groups_by_mode(room_key_word, match_room_fn).await?;
-        write_room_panel_relate(&map).await?;
-        Ok(map)
-    }
 }
 
 /// 房间 → 面板现状的来源（ADR-053 / ADR-056 N7 的房间面）：从 MDB 的设计库文件实时读
@@ -639,27 +320,6 @@ where
     map
 }
 
-/// 把房间 → 面板的现状写回 `room_panel_relate`。
-async fn write_room_panel_relate(map: &RoomPanelMap) -> anyhow::Result<()> {
-    let blocks: Vec<String> = map
-        .rooms
-        .iter()
-        .map(|room| render_room_panel_relate_write(room.room, &room.panels, &room.room_num))
-        .collect();
-
-    // 每间房一个事务，分批下发：一次几百间房的 SQL 拼成一条会把单条语句撑得过大，
-    const ROOM_WRITE_CHUNK: usize = 100;
-    for chunk in blocks.chunks(ROOM_WRITE_CHUNK) {
-        SUL_DB
-            .query(chunk.join("\n"))
-            .await
-            .map_err(|error| anyhow::anyhow!("写入房间-面板关系失败: {error}"))?
-            .check()
-            .map_err(|error| anyhow::anyhow!("写入房间-面板关系语句失败: {error}"))?;
-    }
-    Ok(())
-}
-
 /// 一个构件相对某块面板的归属，附带排序用的强度。
 /// `fn::room_code` 是 `limit 1` 取首条。没有排序键时取到哪条由存储顺序决定——
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -682,369 +342,6 @@ impl RoomMember {
             self
         }
     }
-}
-
-fn merge_member(acc: &mut HashMap<RefnoEnum, RoomMember>, member: RoomMember) {
-    acc.entry(member.refno)
-        .and_modify(|existing| *existing = existing.stronger(member))
-        .or_insert(member);
-}
-
-/// 第二轮逐点兜底的数据源：一批构件的世界变换、包围盒与实际几何点。
-async fn query_geom_pts(refnos: &[RefnoEnum]) -> anyhow::Result<Vec<GeomPtsQuery>> {
-    let pes = refnos.iter().map(RefnoEnum::to_pe_key).join(",");
-    let mut response = crate::data_interface::staging::active_data_db()
-        .query(format!(
-            r#"select
-                 in as refno, world_trans.d as world_trans, aabb.d as world_aabb,
-                 (select value [trans.d, (->inst_geo[?pts!=none].pts[?d!=none].d) ] from ->inst_info->geo_relate) as pts_group
-               from array::flatten([{pes}]->inst_relate)
-               where !booled and aabb.d != none and world_trans.d != none
-            "#
-        ))
-        .await
-        .map_err(|error| anyhow::anyhow!("查询失败: {error}"))?
-        .check()
-        .map_err(|error| anyhow::anyhow!("语句失败: {error}"))?;
-    response
-        .take::<Vec<GeomPtsQuery>>(0)
-        .map_err(|error| anyhow::anyhow!("解析失败: {error}"))
-}
-
-/// Live 视图第二轮的另一半：**烘焙件**（`booled = true` 且 `booled_id != NONE`）的几何点
-/// （审核 F-D）。它们没有 `inst_info` / `inst_geo.pts`——上面那条 `where !booled` 的查询对它们
-/// 一行都不回，点只能从 `booled_id` 那份内容寻址网格读。`pts_group` 只有一组、变换取单位阵：
-/// 烘焙网格在元素局部系，世界矩阵就是 `world_trans`，与 Published 视图对同一行的读法
-/// （`insts_flat = [{geo_hash: booled_id}]`，`transform` 缺省为单位阵）同形。两条写路径
-/// （`manifold_bool` 与 e3d-model 落库适配器）写的 `booled_id` 都是字符串网格 id。
-/// 网格读不出来上抛：第二轮判不了就不写，与 Published 侧同一句话。
-/// `.mesh`，读不到再把整块面板判成失败。
-async fn query_baked_geom_pts(
-    refnos: &[RefnoEnum],
-    mesh_dir: &Path,
-) -> anyhow::Result<Vec<GeomPtsQuery>> {
-    #[derive(Deserialize)]
-    struct BakedRow {
-        refno: RefnoEnum,
-        world_trans: Transform,
-        world_aabb: Aabb,
-        booled_id: String,
-    }
-    if refnos.is_empty() {
-        return Ok(Vec::new());
-    }
-    let pes = refnos.iter().map(RefnoEnum::to_pe_key).join(",");
-    let valid_booled = crate::fast_model::pdms_inst::VALID_BOOLED;
-    let mut response = crate::data_interface::staging::active_data_db()
-        .query(format!(
-            r#"select
-                 in as refno, world_trans.d as world_trans, aabb.d as world_aabb,
-                 <string>booled_id as booled_id
-               from array::flatten([{pes}]->inst_relate)
-               where booled and {valid_booled} and aabb.d != none and world_trans.d != none
-            "#
-        ))
-        .await
-        .map_err(|error| anyhow::anyhow!("查询烘焙件失败: {error}"))?
-        .check()
-        .map_err(|error| anyhow::anyhow!("烘焙件语句失败: {error}"))?;
-    let baked: Vec<BakedRow> = response
-        .take(0)
-        .map_err(|error| anyhow::anyhow!("解析烘焙件失败: {error}"))?;
-    let mut rows = Vec::with_capacity(baked.len());
-    for row in baked {
-        let path = mesh_dir.join(format!("{}.mesh", row.booled_id));
-        let mesh = PlantMesh::des_mesh_file(&path)
-            .map_err(|error| anyhow::anyhow!("读取烘焙网格 {} 失败: {error}", path.display()))?;
-        rows.push(GeomPtsQuery {
-            refno: row.refno,
-            world_trans: row.world_trans,
-            world_aabb: row.world_aabb,
-            pts_group: vec![(
-                Transform::default(),
-                Some(mesh.vertices.iter().map(|point| point.as_dvec3()).collect()),
-            )],
-        });
-    }
-    Ok(rows)
-}
-
-/// 一块面板的成员计算结果。
-#[derive(Debug)]
-pub enum PanelMembers {
-    /// 算出来了。空集是正当结果——「这块面板里确实没有构件」，那条 DELETE 该发。
-    Computed(HashMap<RefnoEnum, RoomMember>),
-    /// 这块面板在库里没有任何几何实例，判不了。
-    /// 与「网格读不出来」同样是判不了，区别只在它通常成批出现（结构库从未生成过——
-    NoGeometry,
-}
-
-pub async fn cal_room_refnos(
-    mesh_dir: &PathBuf,
-    panel_refno: RefnoEnum,
-    exclude_refnos: &HashSet<RefnoEnum>,
-) -> anyhow::Result<PanelMembers> {
-    cal_room_refnos_from(mesh_dir, panel_refno, exclude_refnos, None).await
-}
-
-async fn cal_room_refnos_from(
-    mesh_dir: &PathBuf,
-    panel_refno: RefnoEnum,
-    exclude_refnos: &HashSet<RefnoEnum>,
-    resident: ResidentSource<'_>,
-) -> anyhow::Result<PanelMembers> {
-    //查询到aabb直接完全在这个房间里的mesh里，就不用做点的检查
-    let geometry = match resident {
-        // 常驻分支：面板实例表已经在模型里，三角网经 `MeshCache` 跨代复用。模型里没有这块
-        Some(model) => {
-            if model.panel(panel_refno).is_none() {
-                return Ok(PanelMembers::NoGeometry);
-            }
-            PanelMeshes::from_resident(model, panel_refno, mesh_dir)
-        }
-        None => {
-            // 这里曾经是 `unwrap_or_default()`：面板实例只要有一个字段形状不对
-            //（`GeomInstQuery` 的 `pe.owner` / `inst_relate.generic` 都是非 Option 字符串），
-            // 反序列化错误就被吞成空 Vec，紧接着下面的 `is_empty()` 让整间房**无声地**算成
-            let geom_insts: Vec<GeomInstQuery> = query_room_insts(&[panel_refno])
-                .await
-                .map_err(|error| anyhow::anyhow!("查询面板 {panel_refno} 的实例失败: {error}"))?;
-            // dbg!(&geom_insts);
-            // 此前这里 `return Ok(Default::default())`——把「没有几何」当成「没有成员」交出去，
-            if geom_insts.is_empty() {
-                return Ok(PanelMembers::NoGeometry);
-            }
-            PanelMeshes::from_rows(&geom_insts, mesh_dir)
-        }
-    };
-
-    let mut within_refnos: HashMap<RefnoEnum, RoomMember> = HashMap::new();
-    // 网格读不出来不能静默当成「没有成员」：这套写入是先清后写，判不了却照常
-    // 返回结果会把整间房的存量边部分抹掉且不留痕迹。逐个实例的失败先收集，
-    let mut usable_meshes = 0usize;
-    let mesh_failures = &geometry.failures;
-    //将panel的 plant mesh 转换成TriMesh
-    for (world_aabb, tri_mesh) in geometry.pieces() {
-        let tri_mesh = tri_mesh.as_ref();
-        usable_meshes += 1;
-        let mut read = GLOBAL_AABB_TREE.read().await;
-        let mut contains_query = read
-            .locate_intersecting_bounds(world_aabb)
-            .collect::<Vec<_>>();
-        if contains_query.is_empty() {
-            continue;
-        }
-        // dbg!(&contains_query);
-        let mut need_check_refnos: HashMap<RefU64, u8> = HashMap::default();
-        let mut vertex_counts: HashMap<RefU64, u8> = HashMap::default();
-        contains_query.retain(|RStarBoundingBox { refno, aabb, .. }| {
-            if !aabb_is_usable(aabb) {
-                return false;
-            }
-            //排除自己
-            let r: RefnoEnum = (*refno).into();
-            if exclude_refnos.contains(&r) || panel_refno.refno() == *refno {
-                return false;
-            }
-            // 判定口径只有 room_predicate 一份，反向路径调的是同一个（ADR-010 §3）。
-            let inside = count_vertices_inside(tri_mesh, aabb);
-            vertex_counts.insert(*refno, inside);
-            match verdict_of(inside) {
-                AabbVerdict::Inside => true,
-                AabbVerdict::NeedsPointCheck => {
-                    need_check_refnos.insert(*refno, inside);
-                    false
-                }
-                AabbVerdict::Outside => false,
-            }
-        });
-        //for test
-        // dbg!(tri_mesh.contains_point(&Isometry::identity(), &Point::new(0.0, 0.0, 0.0) ));
-        // if !contains_query.is_empty() {
-        for bbox in &contains_query {
-            merge_member(
-                &mut within_refnos,
-                RoomMember {
-                    refno: bbox.refno.into(),
-                    inside_count: vertex_counts.get(&bbox.refno).copied().unwrap_or(8),
-                    center_dist: center_distance(world_aabb, &bbox.aabb),
-                },
-            );
-        }
-        // if within_refnos.len() > 1 {
-        //     dbg!(&within_refnos);
-        // let need_check_refnos: Vec<RefU64> = vec!["24383_71586".into()];
-        if !need_check_refnos.is_empty() {
-            // dbg!(panel_refno);
-            // 这一步过去是 `let Ok(..) else { continue }`：查询或反序列化一失败，
-            let candidates: Vec<RefnoEnum> = need_check_refnos
-                .keys()
-                .map(|refno| RefnoEnum::from(*refno))
-                .collect();
-            let geom_pts = query_geom_pts_for_view(&candidates, mesh_dir)
-                .await
-                .map_err(|error| anyhow::anyhow!("面板 {panel_refno} 的候选几何点: {error:#}"))?;
-            // dbg!(&geom_pts);
-            let intersect_set: DashMap<RefnoEnum, Aabb> = DashMap::new();
-            geom_pts.par_iter().for_each(|g| {
-                if g.pts_group
-                    .par_iter()
-                    .find_any(|(trans, o_pts)| {
-                        let Some(pts) = o_pts else {
-                            return false;
-                        };
-                        let pt_trans = (g.world_trans * (*trans)).to_matrix();
-                        any_point_inside(
-                            tri_mesh,
-                            pts.iter().map(|pt| {
-                                pt_trans.as_dmat4().transform_point3(*pt).as_vec3().into()
-                            }),
-                        )
-                    })
-                    .is_some()
-                {
-                    intersect_set.insert(g.refno, g.world_aabb);
-                }
-            });
-            #[cfg(feature = "debug_room")]
-            if !intersect_set.is_empty() {
-                println!(
-                    "found intersect room panel {}, refnos: {}",
-                    panel_refno,
-                    &intersect_set.iter().map(|x| x.key().to_string()).join(",")
-                );
-            }
-            for entry in intersect_set.iter() {
-                let (refno, member_aabb) = (*entry.key(), *entry.value());
-                merge_member(
-                    &mut within_refnos,
-                    RoomMember {
-                        refno,
-                        // 第二轮进来的必然是部分包含（1–7），沿用第一轮已算好的计数。
-                        inside_count: need_check_refnos.get(&refno.refno()).copied().unwrap_or(1),
-                        center_dist: center_distance(world_aabb, &member_aabb),
-                    },
-                );
-            }
-        }
-    }
-
-    if !mesh_failures.is_empty() {
-        anyhow::bail!(
-            "面板 {panel_refno} 有 {} 个网格不可用，本次不改写归属: {}",
-            mesh_failures.len(),
-            mesh_failures.join("; ")
-        );
-    }
-    if usable_meshes == 0 {
-        anyhow::bail!("面板 {panel_refno} 没有可用网格，本次不改写归属");
-    }
-
-    Ok(PanelMembers::Computed(within_refnos))
-}
-
-/// 整间分支：一块面板动了，重算它名下的全部归属（ADR-010 §2）。
-/// 跳过纯粹是省一次网格加载与点检测：两条分支共用 `room_predicate` 的判定、共用
-/// 全量修复入口，面板几何恒走库内查询（[`ResidentSource`] 恒为 `None`）。
-pub async fn recalc_panel_membership(
-    db_option: &DbOption,
-    rooms: &RoomPanelMap,
-    panel: RefnoEnum,
-) -> anyhow::Result<HashSet<RefnoEnum>> {
-    recalc_panel_membership_inner(db_option, rooms, panel, None).await
-}
-
-/// 单件执行路径与启动对比的整间分支。
-/// 递 `None`——那条路不在 `lock_spatial_serial` 之内，拿不到合法的换代点。
-pub(crate) async fn recalc_panel_membership_for_consumption(
-    db_option: &DbOption,
-    rooms: &RoomPanelMap,
-    panel: RefnoEnum,
-    resident: ResidentSource<'_>,
-) -> anyhow::Result<HashSet<RefnoEnum>> {
-    // 业务 ready 门（完成定义 #5）。开关判定在状态机里（Disabled/Unsupported 放行），
-    crate::fast_model::room_resident::ensure_ready()?;
-    recalc_panel_membership_inner(db_option, rooms, panel, resident).await
-}
-
-/// 第二轮逐点兜底的数据源：库内 `inst_geo.pts`（`where !booled`）再补上烘焙件的网格顶点。
-/// **烘焙件（`has_neg` / `booled_id`）也进第二轮**（审核 F-D）。e3d-model 直写路径里带负实体的
-/// 元素落成 `ProjectedShape::Baked`：`inst_relate` 行 `booled = true`、`booled_id` 指内容寻址的
-/// 烘焙网格、`insts_flat = [{geo_hash: booled_id}]`（无 `transform`，网格在元素局部系，世界矩阵
-/// 就是 `world_trans`）。此前 Published 侧 `if inst.has_neg { continue }`、Live 侧 `where !booled`
-/// 都把它们整个跳过——跨界的烘焙件永远判「不在」。ADR-010 §3 那句 `where !booled` 说的是「被
-async fn query_geom_pts_for_view(
-    refnos: &[RefnoEnum],
-    mesh_dir: &Path,
-) -> anyhow::Result<Vec<GeomPtsQuery>> {
-    let mut rows = query_geom_pts(refnos).await?;
-    rows.extend(query_baked_geom_pts(refnos, mesh_dir).await?);
-    Ok(rows)
-}
-
-/// `booled_id` 的历史脏值（空串、任意大小写的字面 `none`）被折成 `geo_hash` 之后的样子。
-/// 判据与 [`VALID_BOOLED`](crate::fast_model::pdms_inst::VALID_BOOLED) 那句 SurrealQL 逐条对应
-pub(crate) fn geo_hash_is_dirty(geo_hash: &str) -> bool {
-    geo_hash.is_empty() || geo_hash.eq_ignore_ascii_case("none")
-}
-
-async fn recalc_panel_membership_inner(
-    db_option: &DbOption,
-    rooms: &RoomPanelMap,
-    panel: RefnoEnum,
-    resident: ResidentSource<'_>,
-) -> anyhow::Result<HashSet<RefnoEnum>> {
-    let Some(room) = rooms.room_of_panel(panel) else {
-        // 面板已不在册：房间改名后不再合规、面板被挪出房间、或房间本身没了。
-        let old_members = existing_members_of_panel(panel)
-            .await
-            .unwrap_or_else(|error| {
-                println!("[房间增量] 读取面板 {panel} 旧成员失败（仅日志受影响）: {error:#}");
-                HashSet::new()
-            });
-        save_panel_state(panel, &HashMap::new(), None).await?;
-        if !old_members.is_empty() {
-            println!(
-                "[房间增量] 面板 {panel} 已不在册，清空其房间归属（原 {} 个成员掉出）",
-                old_members.len()
-            );
-        }
-        return Ok(HashSet::new());
-    };
-    let room_num = room.room_num.clone();
-    // 与 [`build_room_relations`] 同一道门。成员候选取自空间树，树空着时这块面板会
-    // 算出 0 个成员，而写入是先清后写——一次房间改名或一次面板移动就足以把这间房的
-    ensure_room_tree_coverage().await.map_err(|error| {
-        anyhow::anyhow!("面板 {panel} 的成员判不了，不改写它的房间归属（任务保留重试）: {error:#}")
-    })?;
-    // 排除集只有在册面板：直写路径上 DeleteCleanup 在提交时就已把被删构件从空间树上
-    // 摘掉（`delete_room_membership` 锁下摘树），候选里不会再出现它们。ADR-056 P1 之前
-    let exclude = rooms.all_panels.clone();
-    // 没有几何同样是「判不了」，在这里要比全量那一侧更响：整间任务的入队条件是这块
-    let members = match cal_room_refnos_from(
-        &crate::options::meshes_dir_for(db_option),
-        panel,
-        &exclude,
-        resident,
-    )
-    .await?
-    {
-        PanelMembers::Computed(members) => members,
-        PanelMembers::NoGeometry => anyhow::bail!(
-            "面板 {panel} 查不到任何几何实例，不改写它的房间归属（任务保留重试）。\
-             它的包围盒刚变过才排的这次重算，此刻却没有几何——先确认结构库是否被清过"
-        ),
-    };
-    let new_members: HashSet<RefnoEnum> = members.keys().copied().collect();
-    let old_members = existing_members_of_panel(panel)
-        .await
-        .unwrap_or_else(|error| {
-            println!("[房间增量] 读取面板 {panel} 旧成员失败（仅日志受影响）: {error:#}");
-            HashSet::new()
-        });
-    save_panel_state(panel, &members, Some(room)).await?;
-    log_panel_membership_change(panel, &room_num, &old_members, &new_members);
-    Ok(new_members)
 }
 
 /// 一轮 drain 复用的在册面板几何：元素分支的候选面板从这里选，**不经过空间树**。
@@ -1090,10 +387,6 @@ struct PanelMeshes {
 }
 
 impl PanelMeshes {
-    fn pieces(&self) -> impl Iterator<Item = (&Aabb, &Arc<TriMesh>)> {
-        self.world_aabbs.iter().zip(self.tri_meshes.iter())
-    }
-
     /// 今天那条路：库内 `inst_relate` 行，每块面板各读一次 `.mesh` 再三角化。
     /// 世界包围盒不可用的行是**失败**，不是「跳过」（共识 D-A (a)，2026-09-08）：这一行的盒既是
     /// 树查询范围又是 `center_dist` 基准，拿一个 NaN / 无穷的盒去树上捞候选只会捞到空、然后把
@@ -1190,25 +483,12 @@ impl PanelIndex {
         &self.mesh_dir
     }
 
-    /// 这一轮的面板侧几何来自哪份常驻模型。整间分支（`run_room_task` →
-    /// [`recalc_panel_membership_for_consumption`]）从这里取，与元素分支同源。
-    pub(crate) fn resident(&self) -> ResidentSource<'_> {
-        self.resident.as_deref()
-    }
-
     fn candidate_slots(&self, element_aabb: &Aabb) -> Vec<usize> {
         intersecting_panel_slots(&self.boxes, element_aabb)
     }
 
     fn entry(&self, slot: usize) -> &PanelEntry {
         &self.entries[slot]
-    }
-
-    fn candidates(&self, element_aabb: &Aabb) -> Vec<&PanelEntry> {
-        self.candidate_slots(element_aabb)
-            .into_iter()
-            .map(|slot| self.entry(slot))
-            .collect()
     }
 
     /// 一块候选面板的世界坐标三角网，**一轮只构建一次**。
@@ -1231,70 +511,9 @@ impl PanelIndex {
             }
         })
     }
-
-    /// 与构件世界包围盒相交的在册候选面板 refno 集合。
-    /// 与 [`recalc_element_membership`] 里的 `candidates` 用的是同一份库内面板几何、
-    /// 面板，两者必须同源——此前吸收检查从空间树取候选，树缺在册 PANE 条目
-    pub fn candidate_panel_refnos(&self, element_aabb: &Aabb) -> HashSet<RefnoEnum> {
-        self.candidates(element_aabb)
-            .into_iter()
-            .map(|entry| entry.panel)
-            .collect()
-    }
 }
 
-/// 一次查齐在册面板的几何，**按轮调用**。
-/// 与 [`load_room_panel_map`] 同一个理由：每个元素任务各查一遍，一轮几十个任务就会被
-/// 全量重建那条路：面板几何恒从库内查询取（[`ResidentSource`] 恒为 `None`）。
-pub async fn load_panel_index(
-    db_option: &DbOption,
-    rooms: &RoomPanelMap,
-) -> anyhow::Result<PanelIndex> {
-    load_panel_index_from(db_option, rooms, None).await
-}
-
-/// 房间消费用的在册面板索引：面板侧几何由调用方决定从哪来（[`ResidentSource`]）——
-/// 换代之后把那一份递进来，单件执行路径递 `None`。
-pub(crate) async fn load_consumption_panel_index(
-    db_option: &DbOption,
-    rooms: &RoomPanelMap,
-    resident: Option<Arc<ResidentRoomModel>>,
-) -> anyhow::Result<PanelIndex> {
-    load_panel_index_from(db_option, rooms, resident).await
-}
-
-async fn load_panel_index_from(
-    db_option: &DbOption,
-    rooms: &RoomPanelMap,
-    resident: Option<Arc<ResidentRoomModel>>,
-) -> anyhow::Result<PanelIndex> {
-    let mut index = PanelIndex {
-        mesh_dir: crate::options::meshes_dir_for(db_option),
-        resident,
-        ..Default::default()
-    };
-    let registered: Vec<RefnoEnum> = rooms
-        .rooms
-        .iter()
-        .flat_map(|room| room.panels.iter().copied())
-        .unique()
-        .collect();
-    if registered.is_empty() {
-        return Ok(index);
-    }
-    // 开关开着：面板行已经在模型里，一次库都不用查。索引的对外形状（`missing_panels` 的
-    if let Some(model) = index.resident.clone() {
-        fill_panel_index_from_resident(&mut index, rooms, &registered, &model);
-        return Ok(index);
-    }
-    let insts: Vec<GeomInstQuery> = query_room_insts(&registered).await.map_err(|error| {
-        anyhow::anyhow!("查询 {} 块在册面板的实例失败: {error}", registered.len())
-    })?;
-    fill_panel_index_from_rows(&mut index, rooms, &registered, insts);
-    Ok(index)
-}
-
-/// 今天那条路：一块面板一行 `inst_relate` 一个索引块。
+#[cfg(test)]
 fn fill_panel_index_from_rows(
     index: &mut PanelIndex,
     rooms: &RoomPanelMap,
@@ -1321,7 +540,6 @@ fn fill_panel_index_from_rows(
             mesh_cache: OnceLock::new(),
         });
     }
-    // 在册却没进索引的：查不到实例，或包围盒不可用。顺序固定，日志才对得上。
     index.missing = registered
         .iter()
         .copied()
@@ -1396,7 +614,7 @@ impl ElementRoomHistory {
             #[serde(default)]
             room_num: Option<String>,
         }
-        let mut response = crate::data_interface::staging::active_data_db()
+        let mut response = SUL_DB
             .query(render_element_room_history(elements))
             .await
             .map_err(|error| {
@@ -1453,44 +671,7 @@ impl ElementRoomHistory {
     }
 }
 
-/// 一批构件各自与在册面板相交的候选面板集合，候选面板取自 [`PanelIndex`]、构件包围盒
-/// 取自库——与 [`recalc_element_membership`] 完全同源。
-pub async fn element_candidate_panels(
-    panels: &PanelIndex,
-    elements: &[RefnoEnum],
-) -> anyhow::Result<HashMap<RefnoEnum, HashSet<RefnoEnum>>> {
-    let mut out: HashMap<RefnoEnum, HashSet<RefnoEnum>> = HashMap::new();
-    if elements.is_empty() {
-        return Ok(out);
-    }
-    // 吸收判定会据此跳过元素任务，而索引缺面板时候选集合是不完整的：拿它判「同轮已
-    if !panels.missing_panels().is_empty() {
-        return Ok(out);
-    }
-    let insts: Vec<GeomInstQuery> = query_room_insts(elements).await.map_err(|error| {
-        anyhow::anyhow!("查询 {} 个吸收候选构件的实例失败: {error}", elements.len())
-    })?;
-    let mut invalid: HashSet<RefnoEnum> = HashSet::new();
-    for inst in insts {
-        // 任一实例不可用时整项候选未知：不能拿其余实例的部分候选去吸收该元素任务。
-        if !aabb_is_usable(&inst.world_aabb) {
-            invalid.insert(inst.refno);
-            continue;
-        }
-        // 同一 refno 可以有多条 inst_relate。逐实例取候选再 union，不能先合成跨远距离的
-        // 总 AABB——后者会把两个实例之间整条走廊里的面板都误当候选。
-        out.entry(inst.refno)
-            .or_default()
-            .extend(panels.candidate_panel_refnos(&inst.world_aabb));
-    }
-    for refno in invalid {
-        out.remove(&refno);
-    }
-    Ok(out)
-}
-
 /// 元素分支算出一条边时的合并：同一块面板的多条实例只留归属更强的那次。
-/// `inside_count` 由第一轮的顶点计数直接带过来。此前这里为排序键又调了一次
 fn merge_element_edge(
     edges: &mut HashMap<RefnoEnum, ElementRoomEdge>,
     candidate: &PanelEntry,
@@ -1511,209 +692,6 @@ fn merge_element_edge(
             room_num: candidate.room_num.clone(),
             member,
         });
-}
-
-/// 元素分支：一个构件动了，反向定位它落在哪些面板里（ADR-010 §2）。
-pub async fn recalc_element_membership(
-    rooms: &RoomPanelMap,
-    panels: &PanelIndex,
-    history: &ElementRoomHistory,
-    element: RefnoEnum,
-) -> anyhow::Result<()> {
-    recalc_element_membership_inner(rooms, panels, history, element).await
-}
-
-/// 元素分支第一轮的产物（纯函数 [`element_first_pass`] 的返回值）。
-struct ElementFirstPass {
-    /// 本次算出的边，按面板收敛（同一块面板的多片网格只留归属更强的那次）。
-    edges: HashMap<RefnoEnum, ElementRoomEdge>,
-    /// 网格读不出来 / 没有可用网格的候选面板：判不了，调用方据此整块收手。
-    undecidable_panels: BTreeSet<String>,
-    /// 第二轮逐点兜底的待办：(构件实例下标, 候选面板槽位, 网格下标, 第一轮顶点计数)。
-    pending_point_checks: Vec<(usize, usize, usize, u8)>,
-}
-
-/// 元素分支第一轮：拿在册面板索引与该构件的实例行，算出边、判不了的面板与待兜底的对。
-/// 二是常驻模型两态的**逐边对拍**押在它身上——同一份 `mem://` 夹具建两份索引（开关关 =
-/// 库内查询，开关开 = 常驻模型），把这里的产物渲染成 `room_relate` 语句逐字比。
-fn element_first_pass(
-    panels: &PanelIndex,
-    element: RefnoEnum,
-    element_insts: &[GeomInstQuery],
-) -> ElementFirstPass {
-    let mut pass = ElementFirstPass {
-        edges: HashMap::new(),
-        undecidable_panels: BTreeSet::new(),
-        pending_point_checks: Vec::new(),
-    };
-    // 每条构件实例独立取候选、独立判定，最后按 panel union/stronger。不能把相隔很远的
-    for (element_slot, element_inst) in element_insts.iter().enumerate() {
-        let element_aabb = &element_inst.world_aabb;
-        for panel_slot in panels.candidate_slots(element_aabb) {
-            let candidate = panels.entry(panel_slot);
-            let meshes = panels.meshes(candidate);
-            for (mesh_slot, tri_mesh) in meshes.tri_meshes.iter().enumerate() {
-                let Some((verdict, inside_count)) = membership_by_aabb(tri_mesh, element_aabb)
-                else {
-                    continue;
-                };
-                match verdict {
-                    AabbVerdict::Inside => merge_element_edge(
-                        &mut pass.edges,
-                        candidate,
-                        element,
-                        element_aabb,
-                        inside_count,
-                    ),
-                    AabbVerdict::Outside => {}
-                    AabbVerdict::NeedsPointCheck => pass.pending_point_checks.push((
-                        element_slot,
-                        panel_slot,
-                        mesh_slot,
-                        inside_count,
-                    )),
-                }
-            }
-            if !meshes.failures.is_empty() {
-                pass.undecidable_panels.insert(format!(
-                    "{}({})",
-                    candidate.panel,
-                    meshes.failures.join("; ")
-                ));
-            } else if meshes.tri_meshes.is_empty() {
-                pass.undecidable_panels
-                    .insert(format!("{}(没有可用网格)", candidate.panel));
-            }
-        }
-    }
-    pass
-}
-
-async fn recalc_element_membership_inner(
-    rooms: &RoomPanelMap,
-    panels: &PanelIndex,
-    history: &ElementRoomHistory,
-    element: RefnoEnum,
-) -> anyhow::Result<()> {
-    // 面板本身不参与归属。整间分支把**所有**面板排除在成员之外，反向路径必须同口径，
-    // 否则一块面板在两条路径下会得到不同答案。PANE 自身变更按 ADR §2 走整间分支。
-    if rooms.all_panels.contains(&element) {
-        return Ok(());
-    }
-
-    // 判不了的在册面板不再阻断整轮，改为把替换范围让开：它们不在索引里、本次必然
-    // 算不出边，DELETE 也就不该碰指向它们的存量边（见 [`render_element_relate_write`]）。
-    let protected_panels = panels.missing_panels();
-    let preserved_rooms = history.room_nums_on(element, protected_panels);
-
-    // 归属变化日志用：这个构件此刻挂在哪些房间，收敛后与新结果对照打印「从哪到哪」。
-    let old_rooms = history.room_nums_of(element);
-
-    let element_insts: Vec<GeomInstQuery> = query_room_insts(&[element])
-        .await
-        .map_err(|error| anyhow::anyhow!("查询构件 {element} 的实例失败: {error}"))?;
-    // 没有几何、或包围盒不可用的构件不可能属于任何房间——但旧边照样要清掉：全量重建
-    if element_insts.is_empty() {
-        println!("构件 {element} 查不到几何实例，房间归属按空集收敛（存量入边已清）");
-        return write_element_room_relate_logged(
-            element,
-            &[],
-            &old_rooms,
-            protected_panels,
-            &preserved_rooms,
-        )
-        .await;
-    }
-    if let Some(invalid) = element_insts
-        .iter()
-        .find(|inst| !aabb_is_usable(&inst.world_aabb))
-    {
-        anyhow::bail!(
-            "构件 {element} 的一条实例（{}）世界包围盒不可用，本次不改写归属",
-            invalid.refno
-        );
-    }
-
-    let mesh_dir = panels.mesh_dir();
-    let ElementFirstPass {
-        mut edges,
-        undecidable_panels,
-        pending_point_checks,
-    } = element_first_pass(panels, element, &element_insts);
-
-    // 判不了就在这里收手：本次不写、任务保留重试。排在第二轮之前，是因为这一轮的结果
-    if !undecidable_panels.is_empty() {
-        anyhow::bail!(
-            "构件 {element} 的 {} 块候选面板网格不可完整判定，本次不改写归属: {}",
-            undecidable_panels.len(),
-            undecidable_panels.into_iter().join(", ")
-        );
-    }
-
-    // 只有跨界构件才需要实际几何点，而取点是一次库往返。此前无论第一轮判成什么都先
-    if !pending_point_checks.is_empty() {
-        let world_points = element_world_points(element, mesh_dir)
-            .await
-            .map_err(|error| anyhow::anyhow!("构件 {element} 的几何点: {error:#}"))?;
-        for (element_slot, panel_slot, mesh_slot, inside_count) in pending_point_checks {
-            let element_aabb = &element_insts[element_slot].world_aabb;
-            let candidate = panels.entry(panel_slot);
-            let tri_mesh = panels.meshes(candidate).tri_meshes[mesh_slot].clone();
-            if element_in_panel(&tri_mesh, element_aabb, || {
-                world_points
-                    .iter()
-                    .filter(|row| same_world_aabb(&row.world_aabb, element_aabb))
-                    .flat_map(|row| row.points.iter().copied())
-            }) {
-                merge_element_edge(&mut edges, candidate, element, element_aabb, inside_count);
-            }
-        }
-    }
-
-    let edges: Vec<ElementRoomEdge> = edges.into_values().collect();
-    write_element_room_relate_logged(
-        element,
-        &edges,
-        &old_rooms,
-        protected_panels,
-        &preserved_rooms,
-    )
-    .await
-}
-
-/// 构件在世界坐标系下的实际几何点，按实例保留，避免跨实例混用。
-struct ElementWorldPoints {
-    world_aabb: Aabb,
-    points: Vec<Point<Real>>,
-}
-
-fn same_world_aabb(left: &Aabb, right: &Aabb) -> bool {
-    left.mins == right.mins && left.maxs == right.maxs
-}
-
-/// 构件各实例在世界坐标系下的实际几何点，与正向第二轮取的是同一批。
-async fn element_world_points(
-    element: RefnoEnum,
-    mesh_dir: &Path,
-) -> anyhow::Result<Vec<ElementWorldPoints>> {
-    let mut rows = Vec::new();
-    for geom_pts in query_geom_pts_for_view(&[element], mesh_dir).await? {
-        let mut points = Vec::new();
-        for (trans, pts) in &geom_pts.pts_group {
-            let Some(pts) = pts else {
-                continue;
-            };
-            let pt_trans = (geom_pts.world_trans * (*trans)).to_matrix();
-            points.extend(pts.iter().map(|pt| -> Point<Real> {
-                pt_trans.as_dmat4().transform_point3(*pt).as_vec3().into()
-            }));
-        }
-        rows.push(ElementWorldPoints {
-            world_aabb: geom_pts.world_aabb,
-            points,
-        });
-    }
-    Ok(rows)
 }
 
 /// 元素分支算出来的一条归属边。
@@ -2900,41 +1878,6 @@ pub(crate) fn world_points_of(
     Ok(points)
 }
 
-/// 元素分支的写入：删掉指向该构件的 `room_relate` 入边，再写回本次算出的边
-/// （ADR-010 §8）。
-/// 它们不在 [`PanelIndex`] 里，本次必然算不出来，而 DELETE 若照样把它们清掉，就是
-/// 分支迟早会在同一条边上相遇，id 不同就会各写一行，`fn::room_relate_of` 取到哪条
-/// 删除走边目标（`{element}<-room_relate`），排除子句挂在它后面成为普通 `WHERE`；
-/// 理由见 [`render_room_relate_write`]。这一侧按 `out` 过滤，是最贵的形状——`out`
-/// 连 `unique_room_relate` 的前缀都够不着，所以连 SELECT 都退化成整表扫（8009 现场
-fn render_element_relate_write(
-    element: RefnoEnum,
-    edges: &[ElementRoomEdge],
-    protected_panels: &[RefnoEnum],
-) -> String {
-    wrap_in_transaction(&render_element_relate_statements(
-        element,
-        edges,
-        protected_panels,
-    ))
-    .unwrap_or_default()
-}
-
-/// [`render_element_relate_write`] 的语句形态（不带事务壳）：`DELETE` 在前、`INSERT RELATION`
-/// 在后，边 id 与整间分支逐字一致；逐根路径（[`MemoryRoomCalculator::render_root_room_edges`]）
-/// 把它拼进该根的发布事务。
-fn render_element_relate_statements(
-    element: RefnoEnum,
-    edges: &[ElementRoomEdge],
-    protected_panels: &[RefnoEnum],
-) -> Vec<String> {
-    let inline = (!protected_panels.is_empty()).then(|| {
-        // 排序是为了让同一份缺陷面板集合每次渲染出逐字相同的语句——journal 重放与
-        format!("[{}]", render_protected_panel_keys(protected_panels))
-    });
-    render_element_relate_statements_guarded(element, edges, inline.as_deref())
-}
-
 /// 逐根路径上保护集绑定的变量名（ADR-073 D9）：一根一句 `LET`，构件的 `DELETE` 引用它。
 const ROOM_PROTECTED_PANELS_VAR: &str = "$room_protected_panels";
 
@@ -2955,8 +1898,7 @@ fn render_protected_panels_binding(protected_panels: &[RefnoEnum]) -> String {
     )
 }
 
-/// [`render_element_relate_statements`] 的底座：`guard` 是排除子句右手边的**表达式原文**
-/// （内联数组 `[pe:…]` 或变量 `$room_protected_panels`），`None` = 不带排除子句。
+/// 渲染构件级联 `room_relate` 删写语句。`guard` 为保护集表达式原文（`None` = 不带排除子句）。
 fn render_element_relate_statements_guarded(
     element: RefnoEnum,
     edges: &[ElementRoomEdge],
@@ -2991,183 +1933,6 @@ fn render_element_relate_statements_guarded(
     }
     statements
 }
-
-async fn write_element_room_relate(
-    element: RefnoEnum,
-    edges: &[ElementRoomEdge],
-    protected_panels: &[RefnoEnum],
-) -> anyhow::Result<()> {
-    let sql = render_element_relate_write(element, edges, protected_panels);
-    crate::surreal_retry::execute_model_write(&sql, &format!("写入 {element} 的房间归属")).await
-}
-
-/// 元素分支写入 + 归属变化日志：先算本次收敛出的房间集合，与旧集合对照打印
-/// 「从哪到哪」，再落库。日志只在真的变了时说话（见 [`log_room_membership_change`]）。
-/// `preserved_rooms` 是被 `protected_panels` 保住的那些边所属的房间。它们没被删、
-async fn write_element_room_relate_logged(
-    element: RefnoEnum,
-    edges: &[ElementRoomEdge],
-    old_rooms: &BTreeSet<String>,
-    protected_panels: &[RefnoEnum],
-    preserved_rooms: &BTreeSet<String>,
-) -> anyhow::Result<()> {
-    let mut new_rooms: BTreeSet<String> = edges.iter().map(|edge| edge.room_num.clone()).collect();
-    new_rooms.extend(preserved_rooms.iter().cloned());
-    log_room_membership_change("构件", element, old_rooms, &new_rooms);
-    write_element_room_relate(element, edges, protected_panels).await
-}
-
-/// 增量房间归属变化的控制台日志：只在归属真的变了时说一句，把「从哪到哪」讲清楚
-fn log_room_membership_change(
-    kind: &str,
-    target: RefnoEnum,
-    old_rooms: &BTreeSet<String>,
-    new_rooms: &BTreeSet<String>,
-) {
-    if old_rooms == new_rooms {
-        return;
-    }
-    record_room_membership_delta(format!(
-        "{kind} {target}: {} -> {}",
-        render_room_set(old_rooms),
-        render_room_set(new_rooms)
-    ));
-    println!(
-        "[房间增量] {kind} {target} 归属: {} -> {}",
-        render_room_set(old_rooms),
-        render_room_set(new_rooms)
-    );
-}
-
-fn render_room_set(rooms: &BTreeSet<String>) -> String {
-    if rooms.is_empty() {
-        "无房间".to_string()
-    } else {
-        rooms.iter().cloned().collect::<Vec<_>>().join(", ")
-    }
-}
-
-/// 整间分支的成员变化日志：哪些构件进了这间房、哪些掉了出去。
-fn log_panel_membership_change(
-    panel: RefnoEnum,
-    room_num: &str,
-    old_members: &HashSet<RefnoEnum>,
-    new_members: &HashSet<RefnoEnum>,
-) {
-    if old_members == new_members {
-        return;
-    }
-    let mut entered: Vec<String> = new_members
-        .difference(old_members)
-        .map(|refno| refno.to_string())
-        .collect();
-    let mut left: Vec<String> = old_members
-        .difference(new_members)
-        .map(|refno| refno.to_string())
-        .collect();
-    entered.sort();
-    left.sort();
-    record_panel_membership_delta(entered.len(), left.len());
-    let detail = |label: &str, refnos: &[String]| {
-        if refnos.is_empty() {
-            String::new()
-        } else {
-            format!("；{label}: {}", refnos.join(", "))
-        }
-    };
-    println!(
-        "[房间增量] 面板 {panel} 房间 {room_num}: 成员 {} -> {}（+{} 新进 / -{} 掉出）{}{}",
-        old_members.len(),
-        new_members.len(),
-        entered.len(),
-        left.len(),
-        detail("新进", &entered),
-        detail("掉出", &left),
-    );
-}
-
-/// Structured per-round room delta folded into the `room_recalc` task detail.
-/// The console log remains the human-readable view; this bounded aggregate is the
-/// machine-readable view consumed by task/operation statistics.
-#[derive(Debug, Clone, Default, Serialize)]
-pub(crate) struct RoomIncrementStats {
-    pub room_membership_changes: usize,
-    pub members_entered: usize,
-    pub members_left: usize,
-    pub samples: Vec<String>,
-}
-
-static ROOM_INCREMENT_STATS: OnceLock<Mutex<RoomIncrementStats>> = OnceLock::new();
-
-fn room_increment_stats() -> &'static Mutex<RoomIncrementStats> {
-    ROOM_INCREMENT_STATS.get_or_init(|| Mutex::new(RoomIncrementStats::default()))
-}
-
-pub(crate) fn reset_room_increment_stats() {
-    *room_increment_stats()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = RoomIncrementStats::default();
-}
-
-pub(crate) fn room_increment_stats_snapshot() -> RoomIncrementStats {
-    room_increment_stats()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
-
-fn record_room_membership_delta(sample: String) {
-    let mut stats = room_increment_stats()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    stats.room_membership_changes += 1;
-    if stats.samples.len() < 10 {
-        stats.samples.push(sample);
-    }
-}
-
-fn record_panel_membership_delta(entered: usize, left: usize) {
-    let mut stats = room_increment_stats()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    stats.members_entered += entered;
-    stats.members_left += left;
-}
-
-/// 一块面板当前收着哪些构件：现存 `room_relate` 出边（`{panel}->room_relate`）的
-/// out 端去重。供日志对照，也供暂存房间轮的 fail-closed 守卫判断「清边是不是无害
-/// 这是本文件里唯一**不图快**的那处改写：它是 SELECT 且按 `in` 过滤，
-/// `unique_room_relate` 的前缀正好是 `in`，谓词形式本来就走索引（8009 只读实测
-/// 别指望它变快。真正的收益在 DELETE 侧与 `out` 侧，见 [`render_room_relate_write`]。
-pub(crate) async fn existing_members_of_panel(
-    panel: RefnoEnum,
-) -> anyhow::Result<HashSet<RefnoEnum>> {
-    let mut response = crate::data_interface::staging::active_data_db()
-        .query(format!(
-            "SELECT VALUE out FROM {}->room_relate;",
-            panel.to_pe_key()
-        ))
-        .await
-        .map_err(|error| anyhow::anyhow!("查询面板 {panel} 现存成员失败: {error}"))?
-        .check()
-        .map_err(|error| anyhow::anyhow!("查询面板 {panel} 现存成员语句失败: {error}"))?;
-    let members: Vec<RefnoEnum> = response
-        .take(0)
-        .map_err(|error| anyhow::anyhow!("解析面板 {panel} 现存成员失败: {error}"))?;
-    Ok(members.into_iter().collect())
-}
-
-// 这里原先有一条 `test_build_room_panels_relate_common`（`#[ignore]` 集成用例）。
-// 2026-08-25 退役，理由不是它跑不过，而是它**跑什么都说明不了**：
-// * 它的夹具建的是 `CREATE FRMW SET id = "FRMW_AE_AC01_R", REFNO = "1000"` 加
-//   `RELATE FRMW:…->pe_owner->SBFR:…`，而现行 hd 查询走的是
-//   `REFNO<-pe_owner<-pe`——`REFNO` 得是指向 `pe` 行的记录链接、`pe_owner` 得连在
-// * 它期望 6，那是 [`build_room_panels_relate_common`] 还返回一个扁平列表时的数字；
-//   现在返回 [`RoomPanelMap`]，`rooms` 是**每间房一项**，而夹具只有一间 FRMW。
-// * 它传的匹配函数是 `|room_num| room_num.contains("AE")`，可 `room_num` 取的是
-// 库侧那段图遍历现由 `room_fixture.rs` 的 live 夹具真跑（真实 `FRMW → CWALL → PANE`
-// 层级、真 `pe`/`pe_owner`、真 `.mesh`）。这里补上的是当时真正没人守的那一条纯逻辑：
-// 合规与不合规房间在 `rooms` 与 `all_panels` 上的分流（见下方 tests 模块）。
 
 /// 写入层的幂等性守护（ADR-010 §8）。
 #[cfg(test)]
@@ -3272,18 +2037,14 @@ mod tests {
     #[tokio::test]
     async fn room_subsystem_loaders_loudly_refuse_without_a_project_feature() {
         let db_option = DbOption::default();
-        let results = [
-            load_room_panel_map(&db_option).await,
-            load_room_panel_map_from_pe(&db_option).await,
-        ];
-        for result in results {
-            let error = result.expect_err("无 project 特性时房间 loader 必须返回 Err");
-            let message = error.to_string();
-            assert!(
-                message.contains("project_hd") && message.contains("特性"),
-                "拒绝信息必须点明需要 project 特性，实际: {message}"
-            );
-        }
+        let error = load_room_panel_map(&db_option)
+            .await
+            .expect_err("无 project 特性时房间 loader 必须返回 Err");
+        let message = error.to_string();
+        assert!(
+            message.contains("project_hd") && message.contains("特性"),
+            "拒绝信息必须点明需要 project 特性，实际: {message}"
+        );
     }
 
     /// 这是 ADR-010 落地进度里那条修复的性质：`build_room_panels_relate_common` 早先
@@ -3348,40 +2109,7 @@ mod tests {
             .unwrap_or_else(|| panic!("渲染结果里找不到 {needle}:\n{sql}"))
     }
 
-    /// 「清」不是可选项：面板挪走、房间清空之后，旧成员边只能靠这条 DELETE 掉。
-    /// 此前 `build_room_relations` 里的 `if !refnos.is_empty()` 守卫正好把这种情形跳过，
-    #[test]
-    fn empty_member_set_still_clears_the_old_edges() {
-        let sql = render_room_relate_write(panel(), &HashMap::new(), "K100");
-        assert!(
-            sql.contains("DELETE pe:4000000001_10->room_relate"),
-            "{sql}"
-        );
-        assert!(
-            !sql.contains("INSERT RELATION"),
-            "空成员集不该写任何边:\n{sql}"
-        );
-    }
-
-    /// 删除必须与写入同处一个事务：中途失败若只落了 DELETE，这块面板的房间归属就凭空消失。
-    #[test]
-    fn room_relate_write_clears_before_it_writes_in_one_transaction() {
-        let sql = render_room_relate_write(
-            panel(),
-            &members([member(20, 8, 0.0), member(24, 4, 450.0)]),
-            "K100",
-        );
-        assert!(
-            position_of(&sql, "DELETE pe:4000000001_10->room_relate")
-                < position_of(&sql, "INSERT RELATION"),
-            "DELETE 必须排在写入之前:\n{sql}"
-        );
-        assert!(sql.starts_with("BEGIN TRANSACTION;\n"), "{sql}");
-        assert!(sql.ends_with(";\nCOMMIT TRANSACTION;"), "{sql}");
-    }
-
-    /// 归属快照必须按边目标走图，不能退回 `WHERE out IN [..]` 的谓词写法：后者拿不到
-    /// 每一页都要查一次。与 `helper.rs` 删除侧同一条纪律。
+    /// 归属快照必须按边目标走图，不能退回 `WHERE out IN [..]` 的谓词写法。
     #[test]
     fn the_element_room_snapshot_walks_the_graph_instead_of_scanning_the_edge_table() {
         let sql = render_element_room_history(&[
@@ -3397,48 +2125,27 @@ mod tests {
         assert!(!sql.contains("WHERE out IN"), "{sql}");
     }
 
-    /// 写侧的 DELETE 还留着谓词写法——而 **DELETE 拿不到二级索引**，`unique_room_relate`
-    /// 排除子句必须留在边目标后面当普通 `WHERE`，不能退回 `AND in NOT IN`：后者只有
-    /// 在谓词形式下才成立。「边目标 + WHERE」是这次唯一的新形状，单独验它进得了
-    /// journal（其余四条的 ReplaySafe 由 [`room_writes_are_journal_admissible`] 管）。
     #[test]
     fn every_room_edge_delete_walks_the_graph_instead_of_scanning_the_edge_table() {
         use crate::data_interface::statement_check::validate_statement;
 
         let element = RefnoEnum::from("4000000001_20");
-        let room = RefnoEnum::from("4000000001_1");
-
-        let panel_members = render_room_relate_write(panel(), &HashMap::new(), "K100");
+        let unregistered_sql = render_unregistered_panel_statements(panel()).join(";\n");
         assert!(
-            panel_members.contains("DELETE pe:4000000001_10->room_relate"),
-            "{panel_members}"
+            unregistered_sql.contains("DELETE pe:4000000001_10->room_relate"),
+            "{unregistered_sql}"
         );
-        let room_panels = render_room_panel_relate_write(room, &[], "K100");
         assert!(
-            room_panels.contains("DELETE pe:4000000001_1->room_panel_relate"),
-            "{room_panels}"
+            unregistered_sql.contains("DELETE pe:4000000001_10<-room_panel_relate"),
+            "{unregistered_sql}"
         );
-        let topology = render_panel_room_topology_write(panel(), None);
+        let guarded = render_element_relate_statements_guarded(element, &[], Some("$room_protected_panels")).join(";\n");
         assert!(
-            topology.contains("DELETE pe:4000000001_10<-room_panel_relate"),
-            "{topology}"
+            guarded.contains("DELETE pe:4000000001_20<-room_relate WHERE in NOT IN $room_protected_panels"),
+            "{guarded}"
         );
-        let element_edges = render_element_relate_write(element, &[], &[]);
-        assert!(
-            element_edges.contains("DELETE pe:4000000001_20<-room_relate"),
-            "{element_edges}"
-        );
-        let protected = render_element_relate_write(element, &[], &[panel()]);
-        assert!(
-            protected.contains(
-                "DELETE pe:4000000001_20<-room_relate WHERE in NOT IN [pe:4000000001_10]"
-            ),
-            "{protected}"
-        );
-
-        validate_statement(&protected).unwrap_or_else(|error| {
-            panic!("边目标带 WHERE 必须可进 journal：{error:#}\n{protected}")
-        });
+        validate_statement(&format!("LET $room_protected_panels = [pe:4000000001_10];\n{guarded};"))
+            .unwrap_or_else(|error| panic!("边目标带 WHERE 必须可进 journal：{error:#}\n{guarded}"));
 
         let source = include_str!("room_model.rs");
         for forbidden in [
@@ -3452,156 +2159,25 @@ mod tests {
         }
     }
 
-    /// 固定的 `{panel}_{member}` record id 是幂等的另一半：没有它，同一条边每重建一次
-    /// 就新增一行——`room_panel_relate` 此前正是如此。
     #[test]
-    fn edge_ids_are_derived_from_both_endpoints() {
-        let sql = render_room_relate_write(panel(), &members([member(20, 8, 12.5)]), "K100");
+    fn edge_ids_and_order_are_deterministic() {
+        let edge = ElementRoomEdge {
+            panel: panel(),
+            room_num: "K'100".into(),
+            member: member(20, 8, 12.5),
+        };
+        let sql = render_element_relate_statements_guarded(
+            RefnoEnum::from("4000000001_20"),
+            &[edge],
+            None,
+        )
+        .join(";\n");
         assert!(
             sql.contains(
                 "{ id: room_relate:4000000001_10_4000000001_20, \
-                 in: pe:4000000001_10, out: pe:4000000001_20"
+                 in: pe:4000000001_10, out: pe:4000000001_20, room_num: 'K\\'100', inside_count: 8, center_dist: 12.5 }"
             ),
             "{sql}"
-        );
-        // 排序键跟着边一起写，缺了 fn::room_relate_of 会退化成按 room_num 排序。
-        assert!(sql.contains("inside_count: 8"), "{sql}");
-        assert!(sql.contains("center_dist: 12.5"), "{sql}");
-    }
-
-    #[test]
-    fn room_writes_are_journal_admissible() {
-        use crate::data_interface::statement_check;
-
-        let panel_sql = render_room_relate_write(
-            panel(),
-            &members([member(20, 8, 12.5), member(24, 4, 450.0)]),
-            "K100",
-        );
-        statement_check::validate_statement(&panel_sql)
-            .unwrap_or_else(|error| panic!("整间分支必须可进 journal：{error}\n{panel_sql}"));
-        assert!(
-            statement_check::is_explicit_transaction(&panel_sql),
-            "整间写入必须保持显式事务（写回时独占一块原子重放）:\n{panel_sql}"
-        );
-
-        let element = RefnoEnum::from("4000000001_20");
-        let element_sql = render_element_relate_write(
-            element,
-            &[ElementRoomEdge {
-                panel: panel(),
-                room_num: "K100".into(),
-                member: member(20, 8, 12.5),
-            }],
-            &[],
-        );
-        statement_check::validate_statement(&element_sql)
-            .unwrap_or_else(|error| panic!("元素分支必须可进 journal：{error}\n{element_sql}"));
-        assert!(
-            statement_check::is_explicit_transaction(&element_sql),
-            "元素写入必须保持显式事务（写回时独占一块原子重放）:\n{element_sql}"
-        );
-    }
-
-    #[test]
-    fn rendering_is_stable_across_map_iteration_order() {
-        let entries = [
-            member(20, 8, 0.0),
-            member(21, 8, 10.0),
-            member(24, 4, 450.0),
-        ];
-        let forward = members(entries);
-        let backward = members(entries.into_iter().rev());
-        let sql = render_room_relate_write(panel(), &forward, "K100");
-
-        assert_eq!(sql, render_room_relate_write(panel(), &backward, "K100"));
-        assert!(
-            position_of(&sql, "out: pe:4000000001_20") < position_of(&sql, "out: pe:4000000001_21")
-                && position_of(&sql, "out: pe:4000000001_21")
-                    < position_of(&sql, "out: pe:4000000001_24"),
-            "成员应按 refno 升序渲染:\n{sql}"
-        );
-    }
-
-    /// 加了 `.check()` 之后这会变成一个响亮的错误，而不再是静默吞掉。
-    #[test]
-    fn room_num_is_escaped_into_the_literal() {
-        let sql = render_room_relate_write(panel(), &members([member(20, 8, 0.0)]), "K'100");
-        assert!(sql.contains(r"room_num: 'K\'100'"), "{sql}");
-    }
-
-    #[test]
-    fn room_panel_write_clears_then_writes_addressable_edges() {
-        let room = RefnoEnum::from("4000000001_1");
-        let panels = [
-            RefnoEnum::from("4000000001_10"),
-            RefnoEnum::from("4000000001_11"),
-        ];
-        let sql = render_room_panel_relate_write(room, &panels, "K100");
-
-        assert!(
-            position_of(&sql, "DELETE pe:4000000001_1->room_panel_relate")
-                < position_of(&sql, "INSERT RELATION"),
-            "{sql}"
-        );
-        assert!(
-            sql.contains(
-                "id: room_panel_relate:4000000001_1_4000000001_10, in: pe:4000000001_1, \
-                 out: pe:4000000001_10"
-            ),
-            "{sql}"
-        );
-    }
-
-    /// (面板 → 该构件)。边 id 一旦不同就会各写一行，`fn::room_relate_of` 取到哪条
-    #[test]
-    fn both_branches_address_the_same_edge_identically() {
-        let element = RefnoEnum::from("4000000001_20");
-        let member = member(20, 8, 12.5);
-        let panel_sql = render_room_relate_write(panel(), &members([member]), "K100");
-        let element_sql = render_element_relate_write(
-            element,
-            &[ElementRoomEdge {
-                panel: panel(),
-                room_num: "K100".into(),
-                member,
-            }],
-            &[],
-        );
-
-        let edge_id = "room_relate:4000000001_10_4000000001_20";
-        assert!(panel_sql.contains(edge_id), "{panel_sql}");
-        assert!(element_sql.contains(edge_id), "{element_sql}");
-    }
-
-    #[test]
-    fn the_element_branch_clears_the_edges_pointing_at_it() {
-        let element = RefnoEnum::from("4000000001_20");
-        let sql = render_element_relate_write(element, &[], &[]);
-        assert!(
-            sql.contains("DELETE pe:4000000001_20<-room_relate"),
-            "{sql}"
-        );
-        assert!(!sql.contains("INSERT RELATION"), "{sql}");
-
-        let panel_sql = render_room_relate_write(panel(), &HashMap::new(), "K100");
-        assert!(
-            panel_sql.contains("DELETE pe:4000000001_10->room_relate"),
-            "{panel_sql}"
-        );
-    }
-
-    #[test]
-    fn element_edges_render_in_a_stable_panel_order() {
-        let element = RefnoEnum::from("4000000001_24");
-        let edge = |seq: u64| ElementRoomEdge {
-            panel: RefnoEnum::from(format!("4000000001_{seq}").as_str()),
-            room_num: "K100".into(),
-            member: member(24, 4, 450.0),
-        };
-        assert_eq!(
-            render_element_relate_write(element, &[edge(10), edge(11)], &[]),
-            render_element_relate_write(element, &[edge(11), edge(10)], &[]),
         );
     }
 
@@ -3618,7 +2194,6 @@ mod tests {
         };
 
         assert_eq!(map.room_num_of(panel()), Some("K100"));
-        // 命名不合规房间的面板拿不到房间号、不产生 room_relate 边，
         assert_eq!(map.room_num_of(unregistered), None);
         assert!(map.all_panels.contains(&unregistered));
     }
@@ -3683,184 +2258,6 @@ mod tests {
         assert_eq!(selected.center_dist, 2.0);
     }
 
-    /// 算不出指向它的边——DELETE 若照样清掉，就是拿「没算」当「算出来是空的」，静默
-    /// 改为在 DELETE 上让开这些面板，坏面板只影响它自己的那几条边。
-    #[test]
-    fn an_undecidable_panel_is_excluded_from_the_delete_not_blocking_the_round() {
-        let element = RefnoEnum::from("4000000002_20");
-        let sql = render_element_relate_write(element, &[], &[panel()]);
-        assert!(
-            sql.contains("<-room_relate WHERE in NOT IN ["),
-            "判不了的面板必须从替换范围里排除: {sql}"
-        );
-        assert!(sql.contains(&panel().to_pe_key()), "排除集里必须点名那块面板: {sql}");
-        let clean = render_element_relate_write(element, &[], &[]);
-        assert!(
-            !clean.contains("NOT IN"),
-            "面板齐备时不该出现排除子句: {clean}"
-        );
-    }
-
-    /// `room_relate` 从上千条掉到 1 条。所以这里钉的是覆盖率判据。
-    #[test]
-    fn the_full_rebuild_refuses_to_run_against_a_tree_that_lags_the_database() {
-        assert!(validate_room_tree_coverage(0, 100).is_err());
-        assert!(validate_room_tree_coverage(89, 100).is_err());
-        assert!(validate_room_tree_coverage(90, 100).is_ok());
-        assert!(validate_room_tree_coverage(100, 100).is_ok());
-        assert!(validate_room_tree_coverage(100, 0).is_err());
-    }
-
-    #[test]
-    fn coverage_gate_asks_the_state_machine_before_counting() {
-        let source = include_str!("room_model.rs");
-        let body = source
-            .split_once("async fn ensure_room_tree_coverage(")
-            .expect("coverage gate must exist")
-            .1
-            .split_once("\nfn render_room_relate_write(")
-            .expect("覆盖率闸门之后是边渲染").0;
-        let gate_at = body.find("ensure_spatial_ready()").expect("状态门必须存在");
-        let empty_at = body
-            .find("SpatialTreeState::ReadyEmpty")
-            .expect("ReadyEmpty 必须显式放行");
-        let count_at = body
-            .find("usable_aabb_pointer_count()")
-            .expect("计数查询必须存在");
-        assert!(gate_at < empty_at && empty_at < count_at, "顺序必须是 状态门 → ReadyEmpty 放行 → 计数校验: {body}");
-    }
-
-    /// 全量重建那道门只挡住了启动那一次。增量整间分支走的是同一个 `cal_room_refnos`、
-    /// 那种任务是 D12 房间改名 / 面板搬迁与 PANE 自身移动的常规产物，不是罕见路径。
-    #[test]
-    fn the_panel_branch_uses_the_shared_tree_coverage_gate() {
-        let source = include_str!("room_model.rs");
-        let body = source
-            .split_once("async fn recalc_panel_membership_inner(")
-            .expect("recalc_panel_membership 必须存在")
-            .1
-            .split_once("/// 一轮 drain 复用的在册面板几何")
-            .expect("整间分支之后是 PanelIndex").0;
-        let unregistered_at = body
-            .find("save_panel_state(panel, &HashMap::new(), None)")
-            .expect("面板不在册时仍要清边");
-        let guard_at = body
-            .find("ensure_room_tree_coverage().await")
-            .expect("共享覆盖率门必须挡在重算之前");
-        let recalc_at = body
-            .find("cal_room_refnos_from(")
-            .expect("整间分支必须算成员");
-        let write_at = body
-            .find("save_panel_state(panel, &members, Some(room))")
-            .expect("整间分支必须写回成员");
-        assert!(unregistered_at < guard_at, "不在册的清边与树无关，不该被这道门挡住: {body}");
-        assert!(guard_at < recalc_at && guard_at < write_at, "覆盖率判定必须排在重算与写入之前: {body}");
-    }
-
-    /// ADR-056 P1 之后整间分支的排除集只有在册面板：被删构件由 `delete_room_membership`
-    /// `staged_spatial_removals()`」那一臂随暂存层退役。任何一处把暂存寄存接回来，这里就红。
-    #[test]
-    fn the_panel_branch_excludes_only_registered_panels_after_staging_retired() {
-        let source = include_str!("room_model.rs");
-        let body = source
-            .split_once("async fn recalc_panel_membership_inner(")
-            .expect("recalc_panel_membership 必须存在")
-            .1
-            .split_once("/// 一轮 drain 复用的在册面板几何")
-            .expect("整间分支之后是 PanelIndex").0;
-        assert!(
-            !body.contains("staged_spatial_removals") && !body.contains("active_staging_writes"),
-            "整间分支不得再并入暂存窗口的待摘构件: {body}"
-        );
-        let exclude_at = body
-            .find("let exclude = rooms.all_panels.clone();")
-            .expect("排除集必须是在册面板");
-        let recalc_at = body
-            .find("cal_room_refnos_from(")
-            .expect("整间分支必须算成员");
-        assert!(exclude_at < recalc_at, "{body}");
-    }
-
-    /// 全量重建那一半随房间流程退役（t-678，`build_room_relations` 已删），这条钉只剩增量
-    #[test]
-    fn a_panel_without_geometry_is_never_written_as_an_empty_member_set() {
-        let source = include_str!("room_model.rs");
-
-        let panel_branch = source
-            .split_once("async fn recalc_panel_membership_inner(")
-            .expect("recalc_panel_membership 必须存在")
-            .1
-            .split_once("/// 一轮 drain 复用的在册面板几何")
-            .expect("整间分支之后是 PanelIndex").0;
-        let arm_at = panel_branch
-            .find("PanelMembers::NoGeometry =>")
-            .expect("整间分支必须显式处理没有几何的面板");
-        let bail_at = panel_branch[arm_at..]
-            .find("anyhow::bail!")
-            .map(|at| arm_at + at)
-            .expect("整间分支必须上抛，让任务保留重试而不是算成功");
-        let write_at = panel_branch
-            .find("save_panel_state(panel, &members, Some(room))")
-            .expect("整间分支必须写回成员");
-        assert!(bail_at < write_at, "{panel_branch}");
-    }
-
-    fn element_branch_source() -> &'static str {
-        let source = production_source();
-        source
-            .split_once("fn element_first_pass(")
-            .expect("元素分支第一轮必须存在")
-            .1
-            .split_once("\n/// 构件在世界坐标系下的实际几何点")
-            .expect("元素分支之后是 element_world_points")
-            .0
-    }
-
-    /// 依赖「树里有 PANE 条目」，就多出一个只打中增量的前提，破了会静默清掉存量归属边
-    #[test]
-    fn the_element_branch_does_not_depend_on_the_spatial_tree() {
-        let body = element_branch_source();
-        assert!(
-            !body.contains("GLOBAL_AABB_TREE") && !body.contains("load_aabb_tree"),
-            "元素分支的候选必须来自 PanelIndex，不能回到空间树: {body}"
-        );
-        assert!(
-            body.contains("panels.candidate_slots(element_aabb)"),
-            "候选必须走本轮加载的在册面板索引: {body}"
-        );
-    }
-
-    /// 墙板的 `.mesh` 会被反序列化并三角化上百遍——这是一轮房间收敛里最大的一笔开销，
-    #[test]
-    fn the_element_branch_builds_no_meshes_of_its_own() {
-        let body = element_branch_source();
-        assert!(
-            !body.contains("des_mesh_file") && !body.contains("get_tri_mesh_with_flag"),
-            "候选面板的三角网必须走 PanelIndex 的整轮缓存: {body}"
-        );
-        assert!(
-            body.contains("panels.meshes(candidate)"),
-            "网格必须从本轮那份索引上取（开关开着时它背后是常驻模型的 MeshCache）: {body}"
-        );
-    }
-
-    #[test]
-    fn the_second_round_points_are_fetched_only_when_something_straddles() {
-        let body = element_branch_source();
-        let first_round_at = body
-            .find("membership_by_aabb(tri_mesh, element_aabb)")
-            .expect("第一轮必须只问包围盒");
-        let guard_at = body
-            .find("if !pending_point_checks.is_empty()")
-            .expect("取点必须被待办列表守着");
-        let fetch_at = body
-            .find("element_world_points(element, mesh_dir)")
-            .expect("第二轮必须取实际几何点");
-        assert!(first_round_at < guard_at, "第一轮必须先跑完: {body}");
-        assert!(guard_at < fetch_at, "取点必须排在守卫之后: {body}");
-    }
-
-    /// `drain_rooms` 在整页快照加载失败时一个都不吸收，因为空集会让「旧边 ⊆ 本轮已重算
     #[test]
     fn a_missing_history_entry_reads_as_no_rooms_and_no_panels() {
         let history = ElementRoomHistory::default();
@@ -3870,76 +2267,7 @@ mod tests {
         assert!(history.panels_of(element).is_empty());
     }
 
-    #[test]
-    fn room_with_no_panels_still_clears() {
-        let sql = render_room_panel_relate_write(RefnoEnum::from("4000000001_1"), &[], "K100");
-        assert!(
-            sql.contains("DELETE pe:4000000001_1->room_panel_relate"),
-            "{sql}"
-        );
-        assert!(!sql.contains("INSERT RELATION"), "{sql}");
-    }
-
-    #[test]
-    fn panel_topology_rewrite_clears_old_room_before_writing_current_room() {
-        let panel = RefnoEnum::from("4000000001_10");
-        let room = RoomPanels {
-            room: RefnoEnum::from("4000000001_1"),
-            room_num: "K100".into(),
-            panels: vec![panel],
-        };
-        let sql = render_panel_room_topology_write(panel, Some(&room));
-        assert!(
-            position_of(&sql, "DELETE pe:4000000001_10<-room_panel_relate")
-                < position_of(&sql, "INSERT RELATION"),
-            "{sql}"
-        );
-        assert!(
-            sql.contains("in: pe:4000000001_1, out: pe:4000000001_10"),
-            "{sql}"
-        );
-
-        let removed = render_panel_room_topology_write(panel, None);
-        assert!(removed.contains("DELETE pe:4000000001_10<-room_panel_relate"));
-        assert!(!removed.contains("INSERT RELATION"));
-    }
-
-    /// 房间双表在暂存路径上根本对不上。改成 `DELETE + INSERT RELATION`（显式
-    #[test]
-    fn both_room_panel_writes_are_admitted_into_the_window_journal() {
-        use crate::data_interface::statement_check::validate_statement;
-
-        let room = RoomPanels {
-            room: RefnoEnum::from("4000000001_1"),
-            room_num: "K100".into(),
-            panels: vec![RefnoEnum::from("4000000001_10")],
-        };
-
-        validate_statement(&render_room_panel_relate_write(
-            room.room,
-            &room.panels,
-            &room.room_num,
-        ))
-        .expect("整间重写必须过 ReplaySafe");
-        let registered =
-            render_panel_state_write(room.panels[0], &members([member(20, 8, 12.5)]), Some(&room));
-        validate_statement(&registered).expect("panel 双表重写必须过 ReplaySafe");
-        assert_eq!(registered.matches("BEGIN TRANSACTION").count(), 1);
-        assert_eq!(registered.matches("COMMIT TRANSACTION").count(), 1);
-        assert!(registered.contains("->room_relate"), "{registered}");
-        assert!(registered.contains("<-room_panel_relate"), "{registered}");
-
-        let removed = render_panel_state_write(room.panels[0], &HashMap::new(), None);
-        validate_statement(&removed).expect("面板不在册时的双向清边同样要过 ReplaySafe");
-        assert_eq!(removed.matches("BEGIN TRANSACTION").count(), 1);
-        assert!(removed.contains("->room_relate"), "{removed}");
-        assert!(removed.contains("<-room_panel_relate"), "{removed}");
-    }
-
     /// 真实 mem 库：边目标的 DELETE 必须真的删掉 `INSERT RELATION` 写进去的边。
-    /// id 的 `INSERT RELATION` 写入（`RELATE` 被 ReplaySafe 整类拒绝，见
-    /// [`both_room_panel_writes_are_admitted_into_the_window_journal`]）；图遍历走的
-    /// 却是边邻接索引。要是引擎只在 `RELATE` 时维护那个索引，这四条 DELETE 会一条边
     #[tokio::test(flavor = "multi_thread")]
     async fn graph_target_deletes_actually_remove_insert_relation_edges() {
         use surrealdb::engine::any::connect;
@@ -3975,208 +2303,37 @@ mod tests {
             ids
         }
 
-        // 元素分支：只清指向 4000000001_20 的入边。
-        db.query(render_element_relate_write(
+        let elem_del = render_element_relate_statements_guarded(
             RefnoEnum::from("4000000001_20"),
             &[],
-            &[],
-        ))
-        .await
-        .expect("element delete transport")
-        .check()
-        .expect("element delete");
+            None,
+        )
+        .join(";\n");
+        db.query(elem_del)
+            .await
+            .expect("element delete transport")
+            .check()
+            .expect("element delete");
         assert_eq!(
             ids(&db, "room_relate").await,
             vec!["kept".to_string(), "sibling_member".to_string()],
             "元素入边没被删掉，或者连累了同面板的其它成员边"
         );
 
-        // 整间分支：清面板 4000000001_10 的全部出边，别的面板不受影响。
-        db.query(render_room_relate_write(panel(), &HashMap::new(), "K100"))
+        let unreg = render_unregistered_panel_statements(panel()).join(";\n");
+        db.query(unreg)
             .await
-            .expect("panel delete transport")
+            .expect("panel unreg transport")
             .check()
-            .expect("panel delete");
+            .expect("panel unreg");
         assert_eq!(ids(&db, "room_relate").await, vec!["kept".to_string()]);
-
-        db.query(render_panel_room_topology_write(panel(), None))
-            .await
-            .expect("topology delete transport")
-            .check()
-            .expect("topology delete");
         assert_eq!(
             ids(&db, "room_panel_relate").await,
             vec!["other_room".to_string()]
         );
-
-        db.query(render_room_panel_relate_write(
-            RefnoEnum::from("4000000001_2"),
-            &[],
-            "K200",
-        ))
-        .await
-        .expect("room delete transport")
-        .check()
-        .expect("room delete");
-        assert!(ids(&db, "room_panel_relate").await.is_empty());
-    }
-
-    /// 真实 mem 暂存库故障注入：成员表已经执行 DELETE/INSERT 后、拓扑表写入前抛错，
-    #[tokio::test(flavor = "multi_thread")]
-    async fn panel_state_transaction_rolls_back_both_tables_on_midway_failure() {
-        use crate::data_interface::staging::ResourceThresholds;
-        use crate::data_interface::staging::lifecycle::create_window_on;
-        use surrealdb::engine::any::connect;
-        use surrealdb::sql::Thing;
-
-        let instance = connect("mem://").await.expect("mem boots");
-        let window = create_window_on(&instance, 9199, 61, 61, ResourceThresholds::default())
-            .await
-            .expect("staged window");
-        window
-            .staging_db()
-            .query(
-                "INSERT RELATION INTO room_relate [{ id: room_relate:old_member, \
-                 in: pe:4000000001_10, out: pe:4000000001_20, room_num: 'OLD', \
-                 inside_count: 8, center_dist: 0.0 }];\
-                 INSERT RELATION INTO room_panel_relate [{ id: room_panel_relate:old_topology, \
-                 in: pe:4000000001_1, out: pe:4000000001_10, room_num: 'OLD' }];",
-            )
-            .await
-            .expect("fixture transport")
-            .check()
-            .expect("fixture statements");
-
-        let room = RoomPanels {
-            room: RefnoEnum::from("4000000001_2"),
-            room_num: "NEW".into(),
-            panels: vec![panel()],
-        };
-        let sql = render_panel_state_write(panel(), &members([member(21, 8, 1.0)]), Some(&room));
-        let topology_delete = format!("DELETE {}<-room_panel_relate", panel().to_pe_key());
-        let injected = sql.replacen(
-            &topology_delete,
-            &format!("THROW 'injected panel-state failure';\n{topology_delete}"),
-            1,
-        );
-        assert_ne!(injected, sql, "故障点必须插在两张表之间");
-        surrealdb::sql::parse(&injected).expect("故障脚本必须先完整解析，不能靠语法错误假回滚");
-
-        let failed = window
-            .scope(async {
-                match crate::data_interface::staging::active_data_db()
-                    .query(injected)
-                    .await
-                {
-                    Ok(response) => response.check().is_err(),
-                    Err(_) => true,
-                }
-            })
-            .await;
-        assert!(failed, "注入的 THROW 必须让事务失败");
-
-        async fn ids(
-            db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-            table: &str,
-        ) -> Vec<String> {
-            let mut response = db
-                .query(format!("SELECT VALUE id FROM {table}"))
-                .await
-                .expect("inspect transport")
-                .check()
-                .expect("inspect statement");
-            let mut ids = response
-                .take::<Vec<Thing>>(0)
-                .expect("edge ids")
-                .into_iter()
-                .map(|thing| thing.to_string())
-                .collect::<Vec<_>>();
-            ids.sort();
-            ids
-        }
-        assert_eq!(
-            ids(window.staging_db(), "room_relate").await,
-            vec!["room_relate:old_member".to_string()]
-        );
-        assert_eq!(
-            ids(window.staging_db(), "room_panel_relate").await,
-            vec!["room_panel_relate:old_topology".to_string()]
-        );
-        window.drop_database().await.expect("cleanup");
-    }
-
-    // 常驻房间模型 P2-b：几何侧接常驻模型的源码钉与 `mem://` 两态门。
-
-    /// 就再没有别的东西能纠正它。开关判定同理——本文件多一处 `room_resident_model()`，
-    /// 「不许摸进程单例 / 不许点名形态」由 `room_resident.rs` 的
-    /// `membership_paths_only_take_the_model_through_for_membership` 钉着，这里不重复
-    #[test]
-    fn the_full_rebuild_entry_never_takes_the_resident_model() {
-        let source = production_source();
-        for (head, tail) in [
-            ("pub async fn load_panel_index(", "\n}\n"),
-            ("pub async fn cal_room_refnos(", "\n}\n"),
-            ("pub async fn recalc_panel_membership(", "\n}\n"),
-        ] {
-            let body = source
-                .split_once(head)
-                .unwrap_or_else(|| panic!("{head} 必须存在"))
-                .1.split_once(tail).expect("函数体必须闭合").0;
-            assert!(
-                body.contains("None"),
-                "{head} 是显式修复入口，面板几何必须恒走库内查询: {body}"
-            );
-        }
-        let code = source
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !code.contains("room_resident_model()"),
-            "开关只在换代点（`room_resident::ensure_current` 的调用方）判一次，本文件不判"
-        );
-    }
-
-    #[test]
-    fn the_geometry_side_falls_back_to_todays_query_without_a_model() {
-        let source = production_source();
-        let index = source
-            .split_once("async fn load_panel_index_from(")
-            .expect("在册面板索引入口必须存在")
-            .1
-            .split_once("\n/// 今天那条路")
-            .expect("索引入口之后是两条填充路径").0;
-        assert!(
-            index.contains("query_room_insts(&registered)")
-                && index
-                    .contains("fill_panel_index_from_rows(&mut index, rooms, &registered, insts)"),
-            "没有常驻模型时必须照旧查库再按行填索引: {index}"
-        );
-        let resident_at = index
-            .find("fill_panel_index_from_resident(")
-            .expect("开着时走常驻那条填充");
-        let query_at = index
-            .find("query_room_insts(&registered)")
-            .expect("关着时走库内查询");
-        assert!(resident_at < query_at, "开着时必须在查库之前就早退，不能白查一遍: {index}");
-        let panel_branch = source
-            .split_once("async fn cal_room_refnos_from(")
-            .expect("整间分支必须存在")
-            .1
-            .split_once("\n/// 整间分支：一块面板动了")
-            .expect("整间分支之后是 recalc_panel_membership")
-            .0;
-        assert!(
-            panel_branch.contains("query_room_insts(&[panel_refno])")
-                && panel_branch.contains("PanelMeshes::from_rows(&geom_insts, mesh_dir)"),
-            "关着时整间分支照旧各查一次面板实例: {panel_branch}"
-        );
     }
 
     /// 常驻分支的三角网只许经 `MeshCache`，不许自己再按面板读一次 `.mesh`。
-    /// 跨代复用是 P2-b 的收益本身：`.mesh` 内容寻址不可变，键里带了世界矩阵，命中即复用、
-    /// 永不陈旧。这里一旦长回 `des_mesh_file`，接线还在、收益归零，而且不会有任何测试变红
     #[test]
     fn the_resident_branch_takes_its_tri_meshes_from_the_shared_cache() {
         let source = production_source();

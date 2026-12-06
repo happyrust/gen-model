@@ -114,8 +114,7 @@ pub(crate) fn pe_thing_to_refno(value: Thing) -> anyhow::Result<RefnoEnum> {
 pub(crate) async fn collect_pe_subtree_refnos(
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
-    let db = crate::data_interface::staging::active_data_db();
-    collect_pe_subtree_refnos_via(ReadVia::Connection(&db), refnos, no_data_batch_running()).await
+    collect_pe_subtree_refnos_via(ReadVia::Connection(&*aios_core::SUL_DB), refnos, no_data_batch_running()).await
 }
 
 /// [`collect_pe_subtree_refnos`]，读的是 `db`。
@@ -578,7 +577,7 @@ async fn existing_inst_relate_refnos(
             .map(RefnoEnum::to_inst_relate_key)
             .collect::<Vec<_>>()
             .join(",");
-        let mut response = crate::data_interface::staging::active_data_db()
+        let mut response = aios_core::SUL_DB
             .query(format!(
                 "SELECT VALUE in FROM [{keys}] WHERE record::exists(id);"
             ))

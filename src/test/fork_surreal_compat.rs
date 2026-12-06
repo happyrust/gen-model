@@ -195,7 +195,7 @@ async fn assert_dual_same(case: &str, mem: &Surreal<Any>, fork: &Surreal<Any>, s
 /// 暂存库建库初始化（T0.3）＝生产启动序列减去 update_dbnum_event（F4：该事件
 /// `staging::lifecycle::init_staging_schema`——本套件排练的就是生产那个函数。
 async fn replay_startup_defines(db: &Surreal<Any>) -> anyhow::Result<()> {
-    crate::data_interface::staging::lifecycle::init_staging_schema(db).await
+    crate::data_interface::table_parity::init_schema_on(db).await
 }
 
 async fn info_for_db(db: &Surreal<Any>) -> String {

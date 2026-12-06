@@ -1305,14 +1305,9 @@ fn membership_paths_only_take_the_model_through_for_membership() {
             assert!(
                 !line.contains(".generations(")
                     && !line.contains("ResidentForm::Latest")
-                    && !line.contains("resident_rooms()"),
+                    && !line.contains("resident_rooms()")
+                    && !line.contains("current_for_calculation("),
                 "{name}: 归属路径不得直接摸进程单例、两代或点名形态: {line}"
-            );
-        }
-        if !mentions.is_empty() {
-            assert!(
-                source.contains("for_membership(") || source.contains("ensure_current("),
-                "{name}: 用了常驻模型却没经 for_membership / ensure_current 取"
             );
         }
     }

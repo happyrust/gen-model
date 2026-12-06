@@ -140,7 +140,7 @@ pub(crate) async fn scope_mesh_ids(
     let mut ids = projected_scope_mesh_ids(refno);
     if include_durable {
         ids.extend(
-            durable_scope_mesh_ids(&crate::data_interface::staging::active_data_db(), refno)
+            durable_scope_mesh_ids(&*aios_core::SUL_DB, refno)
                 .await?,
         );
     }
@@ -187,7 +187,7 @@ pub(crate) async fn dbnum_mesh_ids(
     let mut ids = projected_dbnum_mesh_ids(dbnum);
     if include_durable {
         ids.extend(
-            durable_dbnum_mesh_ids(&crate::data_interface::staging::active_data_db(), dbnum)
+            durable_dbnum_mesh_ids(&*aios_core::SUL_DB, dbnum)
                 .await?,
         );
     }
@@ -527,7 +527,7 @@ pub(crate) async fn scope_line_ids(
     if include_durable {
         ids.extend(
             crate::fast_model::line_rows::durable_scope_line_ids(
-                &crate::data_interface::staging::active_data_db(),
+                &*aios_core::SUL_DB,
                 root,
             )
             .await?,
@@ -550,7 +550,7 @@ pub(crate) async fn dbnum_line_ids(
     if include_durable {
         ids.extend(
             crate::fast_model::line_rows::durable_dbnum_line_ids(
-                &crate::data_interface::staging::active_data_db(),
+                &*aios_core::SUL_DB,
                 dbnum,
             )
             .await?,

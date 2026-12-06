@@ -52,7 +52,7 @@ pub async fn apply_cata_neg_boolean_manifold(
     }
 
     // println!("sql is {}", &sql);
-    let mut response = crate::data_interface::staging::active_data_db()
+    let mut response = aios_core::SUL_DB
         .query(sql)
         .await?
         .check()?;
@@ -89,7 +89,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                     pes
                 );
                 // println!("geom sql is {}", &sql);
-                let mut resp = crate::data_interface::staging::active_data_db()
+                let mut resp = aios_core::SUL_DB
                     .query(&sql)
                     .await?
                     .check()?;
@@ -320,7 +320,7 @@ pub async fn apply_insts_boolean_manifold_single(
     // if !replace_exist {
     //     sql.push_str(" and booled_id != none");
     // }
-    match crate::data_interface::staging::active_data_db()
+    match aios_core::SUL_DB
         .query(&sql)
         .await
     {
@@ -668,7 +668,7 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
         .split_once("pub async fn apply_insts_boolean_manifold(")
         .expect("catalogue manifold boundary")
         .0;
-    assert!(catalogue.contains("active_data_db()"), "{catalogue}");
+    assert!(catalogue.contains("SUL_DB"), "{catalogue}");
     assert!(catalogue.contains("execute_model_write("), "{catalogue}");
     assert!(catalogue.contains("join_all(tasks).await"), "{catalogue}");
     assert!(!catalogue.contains("try_join_all(tasks)"), "{catalogue}");
@@ -676,7 +676,7 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
         catalogue.contains("for result in task_results"),
         "{catalogue}"
     );
-    assert!(!catalogue.contains("SUL_DB"), "{catalogue}");
+    assert!(!catalogue.contains("staging::"), "{catalogue}");
     // specs/023：fan-out 宽度与在飞数都来自几何并发闸，写死的 16 不得回流。
     assert!(
         catalogue.contains("concurrency::spawn_gated_leaf(")
@@ -692,9 +692,9 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
         .split_once("fn manifold_io_uses_the_staged_router")
         .expect("design manifold boundary")
         .0;
-    assert!(design.contains("active_data_db()"), "{design}");
+    assert!(design.contains("SUL_DB"), "{design}");
     assert!(design.contains("execute_model_write("), "{design}");
-    assert!(!design.contains("SUL_DB"), "{design}");
+    assert!(!design.contains("staging::"), "{design}");
     // 设计路径的攒批宽度同样从闸派生；它是顺序循环，不得拿许可（防重入死锁）。
     assert!(
         design.contains(".chunk_size(boolean_query.len())"),
