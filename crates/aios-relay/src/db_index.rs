@@ -4,10 +4,10 @@
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::UNIX_EPOCH;
 
-use super::paths::RelayPaths;
+use super::config::RelayPaths;
 use super::store::RelayStore;
 
 #[derive(Debug, Clone)]
@@ -148,16 +148,19 @@ fn probe_db_file(path: &Path) -> Probe {
 
 type ProbeCache = HashMap<PathBuf, (String, Option<DbProbe>)>;
 
-fn probe_cache() -> &'static Mutex<ProbeCache> {
-    static CACHE: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
+#[derive(Debug, Clone, Default)]
+pub struct ProbeCacheHandle(Arc<Mutex<ProbeCache>>);
 
-pub fn prescan_roots(store: &RelayStore, roots: &[(String, PathBuf)], force: bool) -> ScanReport {
+pub fn prescan_roots(
+    store: &RelayStore,
+    cache_handle: &ProbeCacheHandle,
+    roots: &[(String, PathBuf)],
+    force: bool,
+) -> ScanReport {
     let mut report = ScanReport::default();
     let mut candidates: Vec<(String, PathBuf, String, DbProbe)> = Vec::new();
     let mut walked: HashSet<PathBuf> = HashSet::new();
-    let mut cache = probe_cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = cache_handle.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
     for (project, root) in roots {
         if !root.exists() {
@@ -293,8 +296,6 @@ impl LocalFileIndex {
     }
 
     pub fn len(&self) -> usize { read_lock(&self.paths).len() }
-
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
 }
 
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -325,15 +326,17 @@ pub fn load_file_index(paths: &RelayPaths) -> Result<LocalFileIndex> {
 
 pub async fn rebuild_file_index(
     paths: &RelayPaths,
+    cache: &ProbeCacheHandle,
     roots: &[(String, PathBuf)],
     force: bool,
 ) -> anyhow::Result<ScanReport> {
     let sqlite = paths.sqlite.clone();
+    let cache = cache.clone();
     let roots = roots.to_vec();
     let report = tokio::task::spawn_blocking(move || -> anyhow::Result<ScanReport> {
         let store = RelayStore::new(&sqlite);
         store.ensure_schema_blocking()?;
-        let report = prescan_roots(&store, &roots, force);
+        let report = prescan_roots(&store, &cache, &roots, force);
         if report.scanned > 0 || !report.errors.is_empty() {
             log::info!(
                 "db_index 文件索引: scanned={} skipped={} db_files={} errors={} → {}{}",
@@ -412,11 +415,12 @@ mod tests {
         std::fs::write(root.join("empty_0001"), b"").unwrap();
         let store = RelayStore::new(dir.path().join("relay.sqlite"));
         store.ensure_schema_blocking().unwrap();
+        let cache = ProbeCacheHandle::default();
         let roots = vec![("SCB".to_string(), root)];
-        let first = prescan_roots(&store, &roots, false);
+        let first = prescan_roots(&store, &cache, &roots, false);
         assert_eq!(first.db_files, 0);
         assert!(first.errors.is_empty(), "{:?}", first.errors);
-        let second = prescan_roots(&store, &roots, false);
+        let second = prescan_roots(&store, &cache, &roots, false);
         assert_eq!((second.scanned, second.db_files), (0, 0));
         assert!(second.errors.is_empty(), "{:?}", second.errors);
     }
@@ -466,7 +470,7 @@ mod tests {
     #[test]
     fn load_file_index_reads_the_relay_sqlite() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = super::super::paths::RelayPaths::under(dir.path());
+        let paths = RelayPaths::under(dir.path());
         paths.ensure_dirs().unwrap();
         assert_eq!(load_file_index(&paths).unwrap().len(), 0);
         {

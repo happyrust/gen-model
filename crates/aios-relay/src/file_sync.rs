@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::config::RelayConfig;
-use super::context::{MqttIdentity, RelayContext, SharedContext};
+use super::activity::ActivityTracker;
+use super::clock::Clock;
+use super::config::{MqttIdentity, RelayConfig, RelayPaths, same_ident};
 use super::inbox::{self, InboxItem, InboxRow};
-use super::mqtt_msg::SyncE3dFileMsg;
-use super::paths::RelayPaths;
-use super::signing::{self, SignatureVerdict};
+use super::protocol::{self, SyncE3dFileMsg};
+use super::runtime::{RelayContext, SharedContext};
 use super::store::{ChangeEntry, DiffStatus, DiffTally, Direction, LedgerRow, RelayStore, VerifyStatus};
+use super::transport::new_mqtt_inst_for;
 use super::verify;
 
 /// 发布端每个库保留的版本化 CBA 个数（`<name>.s<sesno>.cba`）。
@@ -38,22 +39,6 @@ pub struct PublishSourceFile {
     pub verify_detail: Option<String>,
     /// 库号；有它才会把这一版记进对账清单的源文件缓存（`relay_source_cache`）。
     pub dbnum: Option<u32>,
-}
-
-impl PublishSourceFile {
-    pub fn new(path: std::path::PathBuf, sesno: Option<u32>) -> Self {
-        Self {
-            path,
-            sesno,
-            sesno_from: None,
-            sesno_seen: None,
-            diff: None,
-            diff_status: None,
-            changes: Vec::new(),
-            verify_detail: None,
-            dbnum: None,
-        }
-    }
 }
 
 // 发布端
@@ -153,20 +138,17 @@ pub struct MqttFilePublisher {
     /// 激活时的配置：签名、`group_id`、`location`、`archives_url` 都从这里取。
     config: Arc<RelayConfig>,
     paths: RelayPaths,
+    clock: Arc<dyn Clock>,
 }
 
 impl MqttFilePublisher {
     /// 按激活时的配置建发布端连接（client id `collab:<group_id>:<location>:pub`，clean session = false）。
-    pub fn start(config: Arc<RelayConfig>, paths: RelayPaths) -> Self {
-        Self::start_with_reporter(config, paths, None)
-    }
-
     pub fn start_with_reporter(
         config: Arc<RelayConfig>,
         paths: RelayPaths,
         reporter: Option<super::health::ConnReporter>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
-        use super::mqtt_msg::new_mqtt_inst_for;
         let identity = MqttIdentity::from_config(&config);
         let mut mqtt = new_mqtt_inst_for(&identity, "pub", false);
         let client = mqtt.client.clone();
@@ -189,7 +171,7 @@ impl MqttFilePublisher {
                 }
             }
         });
-        Self { client, event_loop, config, paths, }
+        Self { client, event_loop, config, paths, clock }
     }
 
     /// 发布一条已经组好的消息（对账清单等也走这里）：有 secret 就签名。返回发出去的字节（算 msg_id 用）。
@@ -202,7 +184,7 @@ impl MqttFilePublisher {
     ) -> anyhow::Result<Vec<u8>> {
         use rumqttc::QoS;
         if let Some(secret) = self.config.shared_secret_opt() {
-            let sig = signing::sign(payload, secret);
+            let sig = protocol::sign(payload, secret);
             set_sig(payload, sig);
         }
         // 显式序列化一次：发布的字节与算 msg_id / 签名的字节必须是同一份，订阅端才能对得上。
@@ -219,7 +201,7 @@ impl MqttFilePublisher {
         let archives_dir = self.paths.archives.as_path();
         let temp_dir = self.paths.temp.as_path();
         let archives_url = self.config.archives_url();
-        let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+        let now_secs = self.clock.now_utc().timestamp().max(0) as u64;
         let mut file_names = Vec::new();
         let mut file_hashes = Vec::new();
         let mut file_sesnos = Vec::new();
@@ -279,7 +261,7 @@ impl MqttFilePublisher {
             file_names.push(file_name.to_string());
             file_hashes.push(hash);
             file_sesnos.push(file.sesno.unwrap_or(0));
-            file_urls.push(signing::tokenized_url(
+            file_urls.push(protocol::tokenized_url(
                 &archives_url,
                 &versioned_name,
                 self.config.shared_secret_opt(),
@@ -299,7 +281,7 @@ impl MqttFilePublisher {
         );
         payload.file_sesnos = file_sesnos;
         payload.file_urls = file_urls;
-        let topic = super::topics::sync_topic(&self.config.group_id);
+        let topic = protocol::sync_topic(&self.config.group_id);
         let bytes = self
             .publish_json(&topic, &mut payload, |msg, sig| msg.sig = sig, true)
             .await?;
@@ -494,7 +476,7 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
                             row.file_name,
                             row.location
                         );
-                        super::conflicts::record_foreign_edit(
+                        context.conflicts.record_foreign_edit(
                             dbnum,
                             &row.file_name,
                             &row.location,
@@ -524,10 +506,11 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
                 if actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected.trim())) {
                     // 已经是这一份了：只补水位、补只读，不再下载
                     if let Some(dbnum) = dbnum {
-                        RelayStore::new(&context.paths.sqlite)
+                        context
+                            .store
                             .upsert_watermark(dbnum, row.file_name.clone(), local)
                             .await;
-                        super::manifest::note_held_changed();
+                        context.manifest.note_held_changed();
                     }
                     if context.config.readonly_copies {
                         set_readonly(&path, true);
@@ -552,9 +535,9 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
     let incoming = incoming_path(&path);
     let _ = tokio::fs::remove_file(&incoming).await;
 
-    super::activity::set_stage(&row.id, super::activity::Stage::Download);
+    context.activity.set_stage(&row.id, super::activity::Stage::Download);
     let started = std::time::Instant::now();
-    if let Err(error) = clone_to_incoming(&row.url, &path, &incoming, &row.id).await {
+    if let Err(error) = clone_to_incoming(&row.url, &path, &incoming, &row.id, &context.activity).await {
         let _ = tokio::fs::remove_file(&incoming).await;
         let detail = super::text::redact_url_queries(&format!("{error:#}"));
         return LandOutcome::Retry {
@@ -566,7 +549,7 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
     log::info!("MQTT clone {} -> {} cost={:.3}s", row.file_name, incoming.display(), started.elapsed().as_secs_f64());
 
     // 校验在 .incoming 上做：hash（消息 file_hashes[i]）→ e3d-io 打开 → sesno（消息 file_sesnos[i]）
-    super::activity::set_stage(&row.id, super::activity::Stage::Verify);
+    context.activity.set_stage(&row.id, super::activity::Stage::Verify);
     let verdict = verify::verify_cloned_file(incoming.clone(), row.declared_hash.clone(), row.declared_sesno).await;
     if !verdict.file_is_trustworthy() {
         let _ = tokio::fs::remove_file(&incoming).await;
@@ -587,7 +570,7 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
     }
 
     // 上位：旧文件 → .bak.s<旧 sesno>，.incoming → 原名
-    super::activity::set_stage(&row.id, super::activity::Stage::Swap);
+    context.activity.set_stage(&row.id, super::activity::Stage::Swap);
     let swap_path = path.clone();
     let swap_incoming = incoming.clone();
     let swapped =
@@ -630,10 +613,11 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
 
     // 盘上是一个能打开的库且没有硬性不一致 → 把水位推到实际 sesno，防止本站中继轮询把刚收到的文件再广播出去。
     if let (Some(dbnum), Some(sesno_seen)) = (dbnum, verdict.sesno_seen) {
-        RelayStore::new(&context.paths.sqlite)
+        context
+            .store
             .upsert_watermark(dbnum, row.file_name.clone(), sesno_seen)
             .await;
-        super::manifest::note_held_changed();
+        context.manifest.note_held_changed();
     }
     match verdict.verify_status {
         VerifyStatus::Ok => log::info!(
@@ -671,6 +655,7 @@ async fn clone_to_incoming(
     seed: &Path,
     incoming: &Path,
     inbox_id: &str,
+    activity: &ActivityTracker,
 ) -> anyhow::Result<()> {
     use super::cba::{CloneOptions, CloneProgress, InputArchive, execute_clone};
 
@@ -688,8 +673,9 @@ async fn clone_to_incoming(
         input.receive_timeout = Some(Duration::from_secs(300));
     }
     let inbox_id = inbox_id.to_string();
+    let tracker = activity.clone();
     opts.progress = CloneProgress::with_callback(Arc::new(move |done, total| {
-        super::activity::set_bytes(&inbox_id, done, total);
+        tracker.set_bytes(&inbox_id, done, total);
     }));
     execute_clone(opts).await.map(|_| ())
 }
@@ -809,7 +795,7 @@ pub fn decide_local_ahead(local: u32, declared: u32, watermark: Option<u32>) -> 
 
 // 订阅循环
 
-pub async fn poll_sync_e3d_mqtt_events_with_stop(
+pub(crate) async fn poll_sync_e3d_mqtt_events_with_stop(
     shared: SharedContext,
     initial_backoff_ms: u64,
     max_backoff_ms: u64,
@@ -817,7 +803,6 @@ pub async fn poll_sync_e3d_mqtt_events_with_stop(
     sub_reporter: Option<super::health::SubReporter>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    use super::mqtt_msg::new_mqtt_inst_for;
     use rumqttc::{Event::Incoming, Packet, QoS};
 
     let mut backoff = initial_backoff_ms.max(100);
@@ -829,9 +814,9 @@ pub async fn poll_sync_e3d_mqtt_events_with_stop(
         // clean session：见 mqtt_msg::new_mqtt_inst_for。订阅端不靠 broker 记会话，
         let identity = shared.current().identity();
         let mut mqtt = new_mqtt_inst_for(&identity, "sub", true);
-        let sync_topic = super::topics::sync_topic(&identity.group_id);
-        let manifest_filter = super::topics::manifest_filter(&identity.group_id);
-        let manifest_prefix = super::topics::manifest_prefix(&identity.group_id);
+        let sync_topic = protocol::sync_topic(&identity.group_id);
+        let manifest_filter = protocol::manifest_filter(&identity.group_id);
+        let manifest_prefix = protocol::manifest_prefix(&identity.group_id);
         let topics = [(sync_topic.as_str(), QoS::ExactlyOnce), (manifest_filter.as_str(), QoS::AtLeastOnce),];
         for (topic, qos) in topics {
             if mqtt.client.subscribe(topic, qos).await.is_err()
@@ -935,12 +920,12 @@ pub async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) {
         RelayStore::new(&context.paths.sqlite).record_ledger(rows).await;
         return;
     }
-    if super::config::same_ident(&sync_message.location, &context.config.location) {
+    if same_ident(&sync_message.location, &context.config.location) {
         let ours = context.config.archives_url();
         let theirs = sync_message.file_server_host.trim_end_matches('/');
         let ours_host = ours.trim_end_matches('/');
         if theirs != ours_host {
-            super::conflicts::record_duplicate_location(
+            context.conflicts.record_duplicate_location(
                 &sync_message.location,
                 &ours,
                 &sync_message.file_server_host,
@@ -948,7 +933,7 @@ pub async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) {
             );
         } else if !ours_host.is_empty() {
             // 本站自己的回声说明这个 location 目前只有我们在用，重名警告消退。
-            super::conflicts::clear_duplicate_location(&sync_message.location);
+            context.conflicts.clear_duplicate_location(&sync_message.location);
         }
         return;
     }
@@ -956,27 +941,18 @@ pub async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) {
 }
 
 /// 按本站配置决定一条消息是否拒收。
-pub fn reject_reason(context: &RelayContext, payload: &[u8]) -> Option<String> {
-    let secret = context.config.shared_secret_opt();
-    match signing::verify_bytes(payload, secret) {
-        SignatureVerdict::Valid | SignatureVerdict::NotRequired => {}
-        SignatureVerdict::Missing if !context.config.require_signature => {
-            log::warn!("MQTT 消息未签名（旧发送端？），require_signature=false，放行");
-        }
-        SignatureVerdict::Missing => {
-            return Some("rejected: 消息未签名而本站要求签名（require_signature）".to_string());
-        }
-        SignatureVerdict::Mismatch => {
-            return Some("rejected: 签名校验不通过（shared_secret 不一致或消息被篡改）".to_string());
-        }
-    }
+pub(crate) fn reject_reason(context: &RelayContext, payload: &[u8]) -> Option<String> {
     let group_id = serde_json::from_slice::<SyncE3dFileMsg>(payload)
         .map(|msg| msg.group_id)
         .unwrap_or_default();
-    if group_id.is_empty() || !super::config::same_ident(&group_id, &context.config.group_id) {
-        return Some("rejected: group_mismatch".to_string());
-    }
-    None
+    protocol::verify_inbound_envelope(
+        payload,
+        None,
+        &group_id,
+        &context.config.group_id,
+        context.config.shared_secret_opt(),
+        context.config.require_signature,
+    )
 }
 
 #[cfg(test)]
@@ -1103,19 +1079,9 @@ mod tests {
 
     #[test]
     fn reject_reason_flags_group_mismatch_and_keeps_string_timestamp() {
-        use super::super::config::RelayConfig;
-        use super::super::context::RelayContext;
-        use super::super::db_index::LocalFileIndex;
-        use super::super::mqtt_msg::SyncE3dFileMsg;
-        use super::super::paths::RelayPaths;
-        let config = std::sync::Arc::new(RelayConfig::for_test("scb-main", "site-a"));
+        let config = Arc::new(RelayConfig::for_test("scb-main", "site-a"));
         let secret = config.shared_secret_opt().expect("测试配置带密钥");
-        let context = RelayContext {
-            config: std::sync::Arc::clone(&config),
-            paths: RelayPaths::under("relay-test"),
-            project_roots: Vec::new(),
-            files: std::sync::Arc::new(LocalFileIndex::default()),
-        };
+        let context = RelayContext::for_test(Arc::clone(&config), RelayPaths::under("relay-test"), Vec::new());
         let mut msg = SyncE3dFileMsg::new(
             vec!["scb6001_0001".into()],
             vec!["h".into()],
@@ -1124,20 +1090,20 @@ mod tests {
             config.group_id.clone(),
         );
         assert!(chrono::DateTime::parse_from_rfc3339(&msg.timestamp).is_ok(), "{}", msg.timestamp);
-        let mut sig = super::super::signing::sign(&msg, secret);
+        let mut sig = protocol::sign(&msg, secret);
         msg.sig = sig;
         assert_eq!(reject_reason(&context, &serde_json::to_vec(&msg).unwrap()), None);
         msg.group_id = "SCB-MAIN".into();
-        sig = super::super::signing::sign(&msg, secret);
+        sig = protocol::sign(&msg, secret);
         msg.sig = sig;
         assert_eq!(reject_reason(&context, &serde_json::to_vec(&msg).unwrap()), None, "组标识不分大小写");
         msg.group_id = "other-group".into();
-        sig = super::super::signing::sign(&msg, secret);
+        sig = protocol::sign(&msg, secret);
         msg.sig = sig;
         let reason = reject_reason(&context, &serde_json::to_vec(&msg).unwrap()).unwrap();
         assert!(reason.contains("group_mismatch"), "{reason}");
         msg.group_id.clear();
-        sig = super::super::signing::sign(&msg, secret);
+        sig = protocol::sign(&msg, secret);
         msg.sig = sig;
         let reason = reject_reason(&context, &serde_json::to_vec(&msg).unwrap()).unwrap();
         assert!(reason.contains("group_mismatch"), "{reason}");
@@ -1145,23 +1111,18 @@ mod tests {
 
     #[tokio::test]
     async fn land_inbox_item_skips_unindexed_target_outside_project_roots() {
-        use super::super::config::RelayConfig;
-        use super::super::context::RelayContext;
-        use super::super::db_index::LocalFileIndex;
         use super::super::inbox::{InboxRow, InboxState};
-        use super::super::paths::RelayPaths;
         let dir = tempfile::tempdir().unwrap();
         let root_dir = dir.path().join("SCB");
         std::fs::create_dir_all(&root_dir).unwrap();
         let escape_dir = dir.path().join("escaped_dir");
         let escape_target = escape_dir.join("evil_0001");
-        let config = std::sync::Arc::new(RelayConfig::for_test("scb-main", "site-a"));
-        let context = RelayContext {
+        let config = Arc::new(RelayConfig::for_test("scb-main", "site-a"));
+        let context = RelayContext::for_test(
             config,
-            paths: RelayPaths::under(dir.path().join("relay")),
-            project_roots: vec![("SCB".into(), root_dir)],
-            files: std::sync::Arc::new(LocalFileIndex::default()),
-        };
+            RelayPaths::under(dir.path().join("relay")),
+            vec![("SCB".into(), root_dir)],
+        );
         let row = InboxRow {
             id: "id-1".into(),
             msg_id: "manifest:site-b:t".into(),
@@ -1187,5 +1148,172 @@ mod tests {
             "expected Skipped(unsafe_target_path), got {outcome:?}"
         );
         assert!(!escape_dir.exists(), "不应当在工程根外建目录");
+    }
+
+    #[tokio::test]
+    async fn download_failure_does_not_leak_url_token_into_store_or_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RelayPaths::under(dir.path().join("relay"));
+        paths.ensure_dirs().unwrap();
+        let root_dir = dir.path().join("SCB");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let store = RelayStore::new(&paths.sqlite);
+        store.ensure_schema_blocking().unwrap();
+        let target = root_dir.join("scb7001_0001");
+        let token_url = "http://127.0.0.1:1/scb7001_0001.cba?e=9999999999&t=SENTINEL_TOKEN";
+        let item = InboxItem {
+            msg_id: "m-sentinel".into(),
+            location: "site-b".into(),
+            file_name: "scb7001_0001".into(),
+            dbnum: None,
+            url: token_url.to_string(),
+            declared_hash: None,
+            declared_sesno: None,
+            msg_timestamp: None,
+            target_path: Some(target.display().to_string()),
+        };
+        let outcomes = inbox::enqueue_at(paths.sqlite.clone(), vec![item]).await;
+        let inbox::EnqueueOutcome::Queued { id, .. } = &outcomes[0] else { panic!("{outcomes:?}") };
+        let row = inbox::list_at(paths.sqlite.clone(), None, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| &r.id == id)
+            .unwrap();
+        let config = Arc::new(RelayConfig::for_test("scb-main", "site-a"));
+        let context = RelayContext::for_test(config, paths.clone(), vec![("SCB".into(), root_dir)]);
+        let outcome = land_inbox_item(&context, &row, 2).await;
+        let LandOutcome::Retry { error, .. } = &outcome else { panic!("{outcome:?}") };
+        assert!(!error.contains("SENTINEL_TOKEN") && !error.contains("t="), "{error}");
+        inbox::settle_at(paths.sqlite.clone(), row, outcome, 12, chrono::Utc::now()).await;
+        let rows = inbox::list_at(paths.sqlite.clone(), None, 10).await.unwrap();
+        let settled = rows.iter().find(|r| &r.id == id).unwrap();
+        let last_err = settled.last_error.as_deref().unwrap_or("");
+        assert!(!last_err.contains("SENTINEL_TOKEN") && !last_err.contains("t="), "{last_err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clone_progress_records_at_least_three_monotonic_percentages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("scb6000_0001.s113.cba");
+        let source = dir.path().join("scb6000_0001");
+        let data = {
+            let mut x = 0x047_5c3_u64;
+            let mut out = Vec::with_capacity(512 * 1024);
+            while out.len() < 512 * 1024 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            out.truncate(512 * 1024);
+            out
+        };
+        std::fs::write(&source, &data).unwrap();
+        super::super::cba::execute_compress(super::super::cba::CompressOptions::new(
+            &source,
+            &archive_path,
+            dir.path(),
+        ))
+        .await
+        .unwrap();
+        let bytes = Arc::new(std::fs::read(&archive_path).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body_arc = Arc::clone(&bytes);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let data = Arc::clone(&body_arc);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let head = req.starts_with("HEAD ");
+                    let range = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_string())
+                    });
+                    let total = data.len();
+                    let (status, start, end) = match range.and_then(|r| r.strip_prefix("bytes=").map(str::to_string)) {
+                        Some(spec) => {
+                            let (s, e) = spec.split_once('-').unwrap();
+                            let s: usize = s.parse().unwrap_or(0);
+                            let e: usize = if e.is_empty() { total - 1 } else { e.parse::<usize>().unwrap_or(total - 1).min(total - 1) };
+                            ("206 Partial Content", s, e)
+                        }
+                        None => ("200 OK", 0, total - 1),
+                    };
+                    let slice = &data[start..=end];
+                    let mut resp = format!(
+                        "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\n",
+                        slice.len()
+                    );
+                    if status.starts_with("206") {
+                        resp.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    if !head {
+                        let _ = stream.write_all(slice).await;
+                    }
+                });
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/scb6000_0001.s113.cba");
+        let tracker = ActivityTracker::default();
+        let row = InboxRow {
+            id: "sc3-progress".into(),
+            msg_id: "m-sc3".into(),
+            location: "yi-scb".into(),
+            file_name: "scb6000_0001".into(),
+            dbnum: Some(6000),
+            url: url.clone(),
+            declared_hash: None,
+            declared_sesno: Some(113),
+            msg_timestamp: None,
+            target_path: None,
+            state: super::super::inbox::InboxState::Running,
+            attempts: 0,
+            next_retry_at: String::new(),
+            last_error: None,
+            last_status: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let _guard = tracker.begin(&row);
+        tracker.set_stage(&row.id, super::super::activity::Stage::Download);
+        let pcts = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let pcts_cb = Arc::clone(&pcts);
+        let tracker_cb = tracker.clone();
+        let out_path = dir.path().join("cloned_scb6000_0001");
+        let mut opts = super::super::cba::CloneOptions::new_remote(&url, &out_path).unwrap();
+        opts.seed_output = false;
+        opts.seed_files.clear();
+        opts.progress = super::super::cba::CloneProgress::with_callback(Arc::new(move |done, total| {
+            tracker_cb.set_bytes(&row.id, done, total);
+            if let Some(cur) = tracker_cb.current()
+                && let Some(tot) = cur.bytes_total
+                && tot > 0
+            {
+                pcts_cb.lock().unwrap().push((cur.bytes_done * 100) / tot);
+            }
+        }));
+        assert!(super::super::cba::execute_clone(opts).await.unwrap());
+        assert_eq!(std::fs::read(&out_path).unwrap(), data);
+        let vals = pcts.lock().unwrap().clone();
+        let mut prev = 0u64;
+        let mut distinct = std::collections::BTreeSet::new();
+        for p in &vals {
+            assert!(*p >= prev && *p <= 100, "{vals:?}");
+            prev = *p;
+            distinct.insert(*p);
+        }
+        assert!(distinct.len() >= 3, "{distinct:?}");
+        assert_eq!(*vals.last().unwrap(), 100);
+        server.abort();
     }
 }

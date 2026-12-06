@@ -1,7 +1,7 @@
 //! 中继唯一 SQLite 持久层（ADR-105）：集中持有全部 9 张在用表 DDL、WAL PRAGMA、连接与事务。
 //! 只读查询在库文件尚未创建时不建库不建表；读写侧在文件被删除或表缺失时自动重建。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -147,7 +147,6 @@ pub enum VerifyStatus {
     HashMismatch,
     OpenFailed,
     SesnoMismatch,
-    SesnoDisagree,
     CloneFailed,
     Skipped,
     PublishFailed,
@@ -161,7 +160,6 @@ impl VerifyStatus {
             VerifyStatus::HashMismatch => "hash_mismatch",
             VerifyStatus::OpenFailed => "open_failed",
             VerifyStatus::SesnoMismatch => "sesno_mismatch",
-            VerifyStatus::SesnoDisagree => "sesno_disagree",
             VerifyStatus::CloneFailed => "clone_failed",
             VerifyStatus::Skipped => "skipped",
             VerifyStatus::PublishFailed => "publish_failed",
@@ -304,6 +302,7 @@ impl RelayStore {
         }
     }
 
+    #[cfg(test)]
     pub fn in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
         ensure_schema_on(&conn)?;
@@ -315,8 +314,6 @@ impl RelayStore {
             }),
         })
     }
-
-    pub fn path(&self) -> Option<&Path> { self.inner.sqlite_path.as_deref() }
 
     fn with_rw<T>(&self, body: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
         match &self.inner.sqlite_path {
@@ -593,6 +590,7 @@ impl RelayStore {
         self.with_rw(|conn| claim_next_inbox_in(conn, now))
     }
 
+    #[cfg(test)]
     pub fn fail_inbox(
         &self,
         id: &str,
@@ -778,10 +776,6 @@ impl RelayStore {
 
     // --- DB File Index & Ref0 Owners ---
 
-    pub fn with_db_index<T>(&self, body: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
-        self.with_rw(|conn| body(conn))
-    }
-
     pub fn all_db_files(&self) -> Vec<DbFileRecord> {
         self.with_rw(|conn| query_all_db_files(conn)).unwrap_or_default()
     }
@@ -796,6 +790,7 @@ impl RelayStore {
         .unwrap_or(None)
     }
 
+    #[cfg(test)]
     pub fn fingerprint_of(&self, dbnum: u32) -> Option<String> {
         self.with_rw(|conn| {
             conn.query_row(
@@ -809,18 +804,17 @@ impl RelayStore {
         .flatten()
     }
 
-    pub fn file_by_dbnum(&self, dbnum: u32) -> Option<DbFileRecord> {
-        self.with_rw(|conn| file_by_dbnum_in(conn, dbnum)).ok().flatten()
-    }
-
+    #[cfg(test)]
     pub fn upsert_db_file(&self, rec: &DbFileRecord) -> rusqlite::Result<()> {
         self.with_rw(|conn| upsert_db_file_in(conn, rec))
     }
 
+    #[cfg(test)]
     pub fn replace_ref0_owners(&self, dbnum: u32, file_name: &str, ref0s: &[u32]) -> rusqlite::Result<()> {
         self.with_rw(|conn| replace_ref0_owners_in(conn, dbnum, file_name, ref0s))
     }
 
+    #[cfg(test)]
     pub fn dbnum_by_ref0(&self, ref0: u32) -> Option<u32> {
         self.with_rw(|conn| {
             conn.query_row("SELECT dbnum FROM ref0_owner WHERE ref0 = ?1", params![ref0], |r| r.get(0))
@@ -830,6 +824,7 @@ impl RelayStore {
         .flatten()
     }
 
+    #[cfg(test)]
     pub fn ref0s_by_dbnum(&self, dbnum: u32) -> Vec<u32> {
         self.with_rw(|conn| {
             let mut stmt = conn.prepare("SELECT ref0 FROM ref0_owner WHERE dbnum = ?1 ORDER BY ref0")?;
@@ -839,6 +834,7 @@ impl RelayStore {
         .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn dbfile_of(&self, dbnum: u32) -> Option<String> {
         self.with_rw(|conn| {
             conn.query_row(
@@ -852,9 +848,10 @@ impl RelayStore {
         .flatten()
     }
 
+    #[cfg(test)]
     pub fn resolve_dbnums(&self, ref0s: &[u32]) -> Vec<u32> {
         self.with_rw(|conn| {
-            let mut set = BTreeSet::new();
+            let mut set = std::collections::BTreeSet::new();
             let mut stmt = conn.prepare("SELECT dbnum FROM ref0_owner WHERE ref0 = ?1")?;
             for &ref0 in ref0s {
                 if let Some(dbnum) = stmt.query_row(params![ref0], |r| r.get::<_, u32>(0)).optional()? {
@@ -866,6 +863,7 @@ impl RelayStore {
         .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn dbnums_by_type(&self, db_type: &str) -> Vec<u32> {
         self.with_rw(|conn| {
             let mut stmt = conn.prepare("SELECT dbnum FROM db_file_index WHERE UPPER(db_type) = UPPER(?1)")?;
@@ -875,15 +873,7 @@ impl RelayStore {
         .unwrap_or_default()
     }
 
-    pub fn all_ref0_owners(&self) -> Vec<(u32, u32)> {
-        self.with_rw(|conn| {
-            let mut stmt = conn.prepare("SELECT ref0, dbnum FROM ref0_owner")?;
-            let rows = stmt.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)))?;
-            Ok(rows.flatten().collect())
-        })
-        .unwrap_or_default()
-    }
-
+    #[cfg(test)]
     pub fn db_file_count(&self) -> usize {
         self.with_rw(|conn| db_file_count_in(conn)).unwrap_or(0)
     }
@@ -920,120 +910,6 @@ impl RelayStore {
             let total = db_file_count_in(conn).unwrap_or(0);
             Ok((scanned, skipped, total, ref0_total, errors))
         })
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    pub fn test_get_last_error(&self, id: &str) -> String {
-        self.with_rw(|conn| {
-            conn.query_row("SELECT last_error FROM relay_inbox WHERE id = ?1", params![id], |r| r.get(0))
-        })
-        .unwrap()
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    pub fn test_set_last_error(&self, id: &str, err: &str) {
-        self.with_rw(|conn| {
-            conn.execute("UPDATE relay_inbox SET last_error = ?1 WHERE id = ?2", params![err, id])?;
-            Ok(())
-        })
-        .unwrap();
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    pub fn test_get_verify_detail(&self, file_name: &str) -> String {
-        self.with_rw(|conn| {
-            conn.query_row(
-                "SELECT verify_detail FROM e3d_sync_ledger WHERE file_name = ?1",
-                params![file_name],
-                |r| r.get(0),
-            )
-        })
-        .unwrap()
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn test_insert_inbox_activity_row(
-        &self,
-        id: &str,
-        file_name: &str,
-        dbnum: Option<i64>,
-        url: &str,
-        sesno: Option<i64>,
-        state: &str,
-        attempts: i64,
-        last_error: Option<&str>,
-        last_status: Option<&str>,
-        created_at: &str,
-        updated_at: &str,
-    ) {
-        self.with_rw(|conn| {
-            conn.execute(
-                "INSERT INTO relay_inbox (
-                    id, msg_id, location, file_name, dbnum, url, declared_hash, declared_sesno,
-                    msg_timestamp, target_path, state, attempts, next_retry_at, last_error,
-                    last_status, created_at, updated_at
-                ) VALUES (?1, 'm', 'yi-scb', ?2, ?3, ?4, NULL, ?5, NULL, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    id,
-                    file_name,
-                    dbnum,
-                    url,
-                    sesno,
-                    state,
-                    attempts,
-                    "2026-11-24T09:05:00+00:00",
-                    last_error,
-                    last_status,
-                    created_at,
-                    updated_at,
-                ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn test_insert_ledger_activity_row(
-        &self,
-        id: &str,
-        direction: &str,
-        location: &str,
-        file_name: &str,
-        sesno_from: Option<i64>,
-        sesno_to: Option<i64>,
-        sesno_seen: Option<i64>,
-        diff: Option<(i64, i64, i64, &str)>,
-        verify_status: &str,
-        created_at: &str,
-    ) {
-        self.with_rw(|conn| {
-            let (di, dd, dm, ds) = match diff {
-                Some((i, d, m, s)) => (Some(i), Some(d), Some(m), Some(s)),
-                None => (None, None, None, None),
-            };
-            conn.execute(
-                "INSERT INTO e3d_sync_ledger (
-                    id, msg_id, direction, location, file_name, file_hash,
-                    sesno_from, sesno_to, sesno_seen,
-                    diff_inserted, diff_deleted, diff_modified, diff_status,
-                    verify_status, verify_detail, msg_timestamp, created_at
-                ) VALUES (?1, 'm', ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13)",
-                params![
-                    id, direction, location, file_name, sesno_from, sesno_to, sesno_seen, di, dd, dm, ds,
-                    verify_status, created_at,
-                ],
-            )?;
-            Ok(())
-        })
-        .unwrap();
     }
 
     #[cfg(test)]

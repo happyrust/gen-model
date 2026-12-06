@@ -5,24 +5,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use super::config::{self, RelayConfig};
-use super::context::RelayContext;
+use super::config::{self, RelayConfig, RelayPaths};
+use super::conflicts::{ConflictRegistry, ConflictWarning};
 use super::db_index::{self};
 use super::file_sync::MqttFilePublisher;
 use super::inbox::{self, InboxItem};
-use super::paths::RelayPaths;
-use super::signing::{self, SignatureVerdict};
+use super::protocol::{self, SignatureVerdict};
+use super::runtime::RelayContext;
 use super::store::{RelayStore, StoredPeer};
-use super::topics;
 use super::verify;
 
 /// 清单线格式版本：加了 `group_id`，`pws_version` 改成 `relay_version`。
@@ -72,7 +70,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn topic(&self) -> String { topics::manifest_topic(&self.group_id, &self.location) }
+    pub fn topic(&self) -> String { protocol::manifest_topic(&self.group_id, &self.location) }
 }
 
 fn host_key(value: &str) -> &str { value.trim().trim_end_matches('/') }
@@ -89,40 +87,67 @@ fn same_host(left: &str, right: &str) -> bool {
     !left.is_empty() && left == right
 }
 
-/// `Sync/E3d/<group>/manifest/<location>`。对不上这个形状就当没有主题里的身份。
-fn manifest_topic_parts(topic: &str) -> Option<(&str, &str)> {
-    let rest = topic.strip_prefix("Sync/E3d/")?;
-    let (group, location) = rest.split_once("/manifest/")?;
-    if group.is_empty() || location.is_empty() || location.contains('/') {
-        return None;
+// 实例级发布调度与状态协调
+
+#[derive(Debug, Default)]
+struct ManifestCoordinatorInner {
+    push_notify: Notify,
+    held_changed: AtomicBool,
+    publish_snapshot: Mutex<Option<PublishSnapshot>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ManifestCoordinator {
+    inner: Arc<ManifestCoordinatorInner>,
+}
+
+impl ManifestCoordinator {
+    pub fn request_push(&self) {
+        self.inner.push_notify.notify_one();
     }
-    Some((group, location))
+
+    pub async fn wait_push_request(&self) {
+        self.inner.push_notify.notified().await;
+    }
+
+    pub fn note_held_changed(&self) {
+        self.inner.held_changed.store(true, Ordering::Relaxed);
+    }
+
+    fn take_held_changed(&self) -> bool {
+        self.inner.held_changed.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn publish_snapshot(&self) -> PublishSnapshot {
+        self.inner
+            .publish_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_default()
+    }
+
+    fn store_publish_snapshot(&self, state: &PublishState) {
+        *self
+            .inner
+            .publish_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PublishSnapshot {
+            last_published_at: state.last_published_at,
+            last_error: state.last_error.clone(),
+            owned_count: state.owned_count,
+        });
+    }
+
+    pub fn reset(&self) {
+        self.inner.held_changed.store(false, Ordering::Relaxed);
+        *self
+            .inner
+            .publish_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
 }
-
-// 发布
-
-static PUSH_REQUEST: OnceLock<Notify> = OnceLock::new();
-
-fn push_notify() -> &'static Notify { PUSH_REQUEST.get_or_init(Notify::new) }
-
-/// `POST relay/push`：让中继轮询立刻醒来并重发清单。
-pub fn request_push() {
-    push_notify().notify_one();
-}
-
-/// 中继轮询在 sleep 时同时等它；被唤醒就视为「本轮要发清单」。
-pub async fn wait_push_request() {
-    push_notify().notified().await;
-}
-
-static HELD_CHANGED: AtomicBool = AtomicBool::new(false);
-
-/// 收包推进了本站水位（清单的 `held` 变了）：下一轮就重发清单。对端的「对端」面板按 `held` 算本站滞后，
-pub fn note_held_changed() {
-    HELD_CHANGED.store(true, Ordering::Relaxed);
-}
-
-fn take_held_changed() -> bool { HELD_CHANGED.swap(false, Ordering::Relaxed) }
 
 /// 轮询侧的发布节拍。
 #[derive(Debug, Default)]
@@ -133,32 +158,12 @@ pub struct PublishState {
     pub owned_count: usize,
 }
 
-/// 给 `GET /status` 看的最近一次发布。轮询任务里的 `PublishState` 出不去，这里留一份副本。
-#[derive(Clone, Debug, Default)]
+/// 给 `GET /status` 看的最近一次发布。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PublishSnapshot {
     pub last_published_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub owned_count: usize,
-}
-
-static PUBLISH_SNAPSHOT: std::sync::Mutex<Option<PublishSnapshot>> = std::sync::Mutex::new(None);
-
-pub fn publish_snapshot() -> PublishSnapshot {
-    PUBLISH_SNAPSHOT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-        .unwrap_or_default()
-}
-
-fn store_publish_snapshot(state: &PublishState) {
-    *PUBLISH_SNAPSHOT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PublishSnapshot {
-        last_published_at: state.last_published_at,
-        last_error: state.last_error.clone(),
-        owned_count: state.owned_count,
-    });
 }
 
 impl PublishState {
@@ -174,7 +179,8 @@ impl PublishState {
 }
 
 /// 轮询每轮末尾调：到点 / 刚广播过 / 被 `request_push` 唤醒 / 收包推进了水位才真发。
-pub async fn maybe_publish(
+pub(crate) async fn maybe_publish(
+    coordinator: &ManifestCoordinator,
     publisher: &MqttFilePublisher,
     config: &RelayConfig,
     paths: &RelayPaths,
@@ -182,7 +188,7 @@ pub async fn maybe_publish(
     state: &mut PublishState,
     force: bool,
 ) {
-    let held_changed = take_held_changed();
+    let held_changed = coordinator.take_held_changed();
     if !state.due(config.manifest_interval_secs, force || held_changed) {
         return;
     }
@@ -215,7 +221,7 @@ pub async fn maybe_publish(
             log::warn!("relay-manifest 组装失败: {error:#}");
         }
     }
-    store_publish_snapshot(state);
+    coordinator.store_publish_snapshot(state);
 }
 
 /// 组装本站清单：自有库逐个登记**已确认的版本**（= 本站水位，即轮询已判定并广播过 / 基线记下的 sesno），
@@ -306,7 +312,7 @@ pub async fn build(
             rel_path,
             sesno: confirmed,
             hash,
-            url: signing::tokenized_url(&config.archives_url(), &cba_name, config.shared_secret_opt(), now_secs),
+            url: protocol::tokenized_url(&config.archives_url(), &cba_name, config.shared_secret_opt(), now_secs),
         });
     }
     owned.sort_by_key(|e| e.dbnum);
@@ -373,7 +379,7 @@ pub(crate) async fn store_cache_at(
 // 接收 + 对账
 
 /// 收到一条清单：验签 → 组 / 回声 → 存 `relay_peers` → 对账入收件箱。
-pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]) {
+pub(crate) async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]) {
     let manifest: Manifest = match serde_json::from_slice(payload) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -381,7 +387,7 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
             return;
         }
     };
-    let (topic_group, topic_location) = manifest_topic_parts(topic).unwrap_or(("", ""));
+    let (topic_group, topic_location) = protocol::parse_manifest_topic(topic).unwrap_or(("", ""));
     if !topic_location.is_empty() && !config::same_ident(topic_location, &manifest.location) {
         log::warn!("relay-manifest 主题 {topic} 与清单 location={} 不一致，按清单内容记录", manifest.location);
     }
@@ -390,7 +396,7 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
     let own_echo = config::same_ident(&manifest.location, &context.config.location);
     let our_host = context.config.archives_url();
     let self_host = same_host(&manifest.file_server_host, &our_host);
-    let sig_rejected = match signing::verify_bytes(payload, context.config.shared_secret_opt()) {
+    let sig_rejected = match protocol::verify_bytes(payload, context.config.shared_secret_opt()) {
         SignatureVerdict::Valid | SignatureVerdict::NotRequired => None,
         SignatureVerdict::Missing if !context.config.require_signature => None,
         SignatureVerdict::Missing => Some("rejected: 清单未签名而本站要求签名".to_string()),
@@ -399,21 +405,21 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
     // broker 按主题留最后一条 retained。本站改回不重名的 location 后，旧主题上仍是我们自己
     if self_host && !own_echo && sig_rejected.is_none() {
         if forget_stored_self_at(context.paths.sqlite.clone(), &manifest.location, &our_host).await {
-            super::conflicts::clear_dbnums_overlap(&manifest.location);
+            context.conflicts.clear_dbnums_overlap(&manifest.location);
         }
-        super::conflicts::clear_duplicate_location(&manifest.location);
+        context.conflicts.clear_duplicate_location(&manifest.location);
         log::debug!("relay-manifest 忽略本站留在旧 location={} 上的清单", manifest.location);
         return;
     }
     if own_echo && hosts_differ(&manifest.file_server_host, &our_host) {
-        super::conflicts::record_duplicate_location(
+        context.conflicts.record_duplicate_location(
             &manifest.location,
             &our_host,
             &manifest.file_server_host,
             "manifest_on_own_topic",
         );
     } else if own_echo && self_host && !group_bad && sig_rejected.is_none() {
-        super::conflicts::clear_duplicate_location(&manifest.location);
+        context.conflicts.clear_duplicate_location(&manifest.location);
     }
     if own_echo && !group_bad {
         return;
@@ -432,12 +438,12 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
             .filter(|db| context.config.location_dbs.contains(db))
             .collect();
         if overlap.is_empty() {
-            super::conflicts::clear_dbnums_overlap(&manifest.location);
+            context.conflicts.clear_dbnums_overlap(&manifest.location);
         } else {
-            super::conflicts::record_dbnums_overlap(&manifest.location, &overlap);
+            context.conflicts.record_dbnums_overlap(&manifest.location, &overlap);
         }
     }
-    store_peer_at(context.paths.sqlite.clone(), &manifest, payload, rejected.as_deref()).await;
+    store_peer_at(context.paths.sqlite.clone(), &context.conflicts, &manifest, payload, rejected.as_deref()).await;
     if let Some(reason) = rejected {
         log::warn!("relay-manifest 来自 {} 的清单被拒收: {reason}", manifest.location);
         return;
@@ -467,12 +473,19 @@ async fn forget_stored_self_at(sqlite_path: PathBuf, location: &str, our_host: &
     .unwrap_or(false)
 }
 
-async fn store_peer_at(sqlite_path: PathBuf, manifest: &Manifest, payload: &[u8], rejected: Option<&str>) {
+async fn store_peer_at(
+    sqlite_path: PathBuf,
+    conflicts: &ConflictRegistry,
+    manifest: &Manifest,
+    payload: &[u8],
+    rejected: Option<&str>,
+) {
     let location = manifest.location.clone();
     let text = String::from_utf8_lossy(payload).to_string();
     let outcome = if rejected.is_some() { "rejected" } else { "ok" };
     let detail = rejected.map(str::to_string);
     let incoming_host = manifest.file_server_host.clone();
+    let conflicts = conflicts.clone();
     let result = tokio::task::spawn_blocking(move || {
         let store = RelayStore::new(&sqlite_path);
         let prev = store
@@ -482,7 +495,7 @@ async fn store_peer_at(sqlite_path: PathBuf, manifest: &Manifest, payload: &[u8]
             && let Ok(previous) = serde_json::from_str::<Manifest>(&body)
             && hosts_differ(&previous.file_server_host, &incoming_host)
         {
-            super::conflicts::record_duplicate_location(
+            conflicts.record_duplicate_location(
                 &location,
                 &previous.file_server_host,
                 &incoming_host,
@@ -693,7 +706,7 @@ fn local_copies_blocking(sqlite_path: &Path, probes: &[(String, PathBuf)]) -> BT
 }
 
 /// `POST relay/pull`：把已收到的全部对端清单重新对账一遍（含 dead 行重新排队）。
-pub async fn pull_all(context: &RelayContext) -> (usize, usize) {
+pub(crate) async fn pull_all(context: &RelayContext) -> (usize, usize) {
     let peers = load_peers_at(context.paths.sqlite.clone()).await;
     let mut queued = 0;
     let mut considered = 0;
@@ -718,7 +731,119 @@ pub async fn load_peers_at(sqlite_path: PathBuf) -> Vec<StoredPeer> {
         .unwrap_or_default()
 }
 
-pub async fn peers_view_at(sqlite_path: PathBuf, own_group: &str, own_location: &str, own_dbs: &[u32]) -> Value {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OwnSummary {
+    pub location: String,
+    pub location_dbs: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeerOwnedSummary {
+    pub dbnum: u32,
+    pub file_name: String,
+    pub sesno: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerLagStatus {
+    NeverReceived,
+    Behind,
+    Ahead,
+    Synced,
+    NoLocalWatermark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LagEntry {
+    pub dbnum: u32,
+    pub mine: Option<u32>,
+    pub theirs: Option<u32>,
+    pub lag: Option<i64>,
+    pub status: PeerLagStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeerManifestItem {
+    pub location: String,
+    pub group_id: String,
+    pub project_code: String,
+    pub location_dbs: Vec<u32>,
+    pub file_server_host: String,
+    pub relay_version: String,
+    pub generated_at: String,
+    pub received_at: String,
+    pub age_secs: Option<i64>,
+    pub stale: bool,
+    pub outcome: String,
+    pub detail: Option<String>,
+    pub owned: Vec<PeerOwnedSummary>,
+    pub held_count: usize,
+    pub lag: Vec<LagEntry>,
+    pub behind_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CorruptedPeerItem {
+    pub location: String,
+    pub outcome: String,
+    pub detail: Option<String>,
+    pub received_at: String,
+    pub age_secs: Option<i64>,
+    pub parse_error: bool,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum PeerItem {
+    Valid(PeerManifestItem),
+    Corrupted(CorruptedPeerItem),
+}
+
+impl PeerItem {
+    pub fn location(&self) -> &str {
+        match self {
+            PeerItem::Valid(item) => &item.location,
+            PeerItem::Corrupted(item) => &item.location,
+        }
+    }
+
+    pub fn outcome(&self) -> &str {
+        match self {
+            PeerItem::Valid(item) => &item.outcome,
+            PeerItem::Corrupted(item) => &item.outcome,
+        }
+    }
+
+    pub fn is_stale(&self) -> bool {
+        match self {
+            PeerItem::Valid(item) => item.stale,
+            PeerItem::Corrupted(item) => item.stale,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeersSnapshot {
+    pub own: OwnSummary,
+    pub items: Vec<PeerItem>,
+    pub total: usize,
+    pub warnings: Vec<ConflictWarning>,
+    pub generated_at: String,
+    pub relay_active: bool,
+}
+
+pub(crate) async fn peers_snapshot_at(
+    sqlite_path: PathBuf,
+    own_group: &str,
+    own_location: &str,
+    own_dbs: &[u32],
+    manifest_interval_secs: u64,
+    relay_active: bool,
+    conflicts: &ConflictRegistry,
+    now: DateTime<Utc>,
+) -> PeersSnapshot {
     let peers = load_peers_at(sqlite_path.clone()).await;
     let last_broadcast: BTreeMap<u32, u32> = match tokio::task::spawn_blocking(move || {
         RelayStore::new(&sqlite_path).load_watermarks_ro()
@@ -728,74 +853,97 @@ pub async fn peers_view_at(sqlite_path: PathBuf, own_group: &str, own_location: 
         Ok(Ok(map)) => map.into_iter().map(|(dbnum, w)| (dbnum, w.sesno)).collect(),
         _ => BTreeMap::new(),
     };
-    let mut view = peers_view_from(own_group, own_location, own_dbs, &last_broadcast, &peers, Utc::now());
-    merge_conflict_warnings(&mut view, super::conflicts::as_warnings());
-    view
+    let mut snapshot = peers_snapshot_from(
+        own_group,
+        own_location,
+        own_dbs,
+        &last_broadcast,
+        &peers,
+        manifest_interval_secs,
+        relay_active,
+        now,
+    );
+    merge_conflict_warnings(&mut snapshot.warnings, conflicts.as_warnings());
+    snapshot
 }
 
-/// 把冲突簿里的（同 location 两实例、MQTT 互踢）并进 `warnings[]`，按 kind + location 去重。
-pub fn merge_conflict_warnings(view: &mut Value, conflicts: Vec<Value>) {
-    let Some(warnings) = view.get_mut("warnings").and_then(Value::as_array_mut) else { return };
-    for conflict in conflicts {
-        let dup = warnings.iter().any(|w| w["kind"] == conflict["kind"] && w["location"] == conflict["location"]);
+fn merge_conflict_warnings(warnings: &mut Vec<ConflictWarning>, extra: Vec<ConflictWarning>) {
+    for conflict in extra {
+        let dup = warnings
+            .iter()
+            .any(|w| w.kind == conflict.kind && w.location == conflict.location);
         if !dup {
             warnings.push(conflict);
         }
     }
 }
 
-/// 把存着的对端清单算成监控台能直接显示的视图。`own_watermarks` 是本站水位（自有库上 = 最近广播到的 sesno）。
-pub fn peers_view_from(
+/// 把存着的对端清单算成强类型视图。
+pub(crate) fn peers_snapshot_from(
     own_group: &str,
     own_location: &str,
     own_dbs: &[u32],
     own_watermarks: &BTreeMap<u32, u32>,
     peers: &[StoredPeer],
+    manifest_interval_secs: u64,
+    relay_active: bool,
     now: DateTime<Utc>,
-) -> Value {
+) -> PeersSnapshot {
     let own_set: BTreeSet<u32> = own_dbs.iter().copied().collect();
+    let stale_limit = (manifest_interval_secs as i64).saturating_mul(3);
     let mut items = Vec::new();
-    let mut warnings: Vec<Value> = Vec::new();
+    let mut warnings = Vec::new();
     for peer in peers {
         let received = DateTime::parse_from_rfc3339(&peer.received_at).ok().map(|t| t.with_timezone(&Utc));
         let age_secs = received.map(|t| (now - t).num_seconds().max(0));
+        let stale = age_secs.unwrap_or(0) > stale_limit;
         let manifest: Option<Manifest> = serde_json::from_str(&peer.manifest).ok();
         let Some(manifest) = manifest else {
-            items.push(json!({
-                "location": peer.location, "outcome": peer.outcome, "detail": peer.detail,
-                "received_at": peer.received_at, "age_secs": age_secs, "parse_error": true
+            items.push(PeerItem::Corrupted(CorruptedPeerItem {
+                location: peer.location.clone(),
+                outcome: peer.outcome.clone(),
+                detail: peer.detail.clone(),
+                received_at: peer.received_at.clone(),
+                age_secs,
+                parse_error: true,
+                stale,
             }));
             continue;
         };
         let held: BTreeMap<u32, u32> = manifest.held.iter().map(|h| (h.dbnum, h.sesno)).collect();
-        // 我的每个自有库：对方落后几个会话（对方没水位 = 从没收过）
-        let lag: Vec<Value> = own_dbs
+        let lag: Vec<LagEntry> = own_dbs
             .iter()
-            .map(|dbnum| {
-                let mine = own_watermarks.get(dbnum).copied();
-                let theirs = held.get(dbnum).copied();
-                let lag = match (mine, theirs) {
+            .map(|&dbnum| {
+                let mine = own_watermarks.get(&dbnum).copied();
+                let theirs = held.get(&dbnum).copied();
+                let lag_val = match (mine, theirs) {
                     (Some(m), Some(t)) => Some(m as i64 - t as i64),
                     _ => None,
                 };
-                json!({
-                    "dbnum": dbnum, "mine": mine, "theirs": theirs, "lag": lag,
-                    "status": match (mine, theirs) {
-                        (Some(_), None) => "never_received",
-                        (Some(m), Some(t)) if t < m => "behind",
-                        (Some(m), Some(t)) if t > m => "ahead",
-                        (Some(_), Some(_)) => "synced",
-                        (None, _) => "no_local_watermark",
-                    }
-                })
+                let status = match (mine, theirs) {
+                    (Some(_), None) => PeerLagStatus::NeverReceived,
+                    (Some(m), Some(t)) if t < m => PeerLagStatus::Behind,
+                    (Some(m), Some(t)) if t > m => PeerLagStatus::Ahead,
+                    (Some(_), Some(_)) => PeerLagStatus::Synced,
+                    (None, _) => PeerLagStatus::NoLocalWatermark,
+                };
+                LagEntry { dbnum, mine, theirs, lag: lag_val, status }
             })
             .collect();
         let overlap: Vec<u32> = manifest.location_dbs.iter().copied().filter(|d| own_set.contains(d)).collect();
         if config::same_ident(&manifest.location, own_location) {
-            warnings.push(json!({"kind": "duplicate_location", "location": manifest.location}));
+            warnings.push(ConflictWarning {
+                kind: "duplicate_location".into(),
+                location: manifest.location.clone(),
+                dbnums: Vec::new(),
+            });
         }
         if !overlap.is_empty() {
-            warnings.push(json!({"kind": "dbnums_overlap", "location": manifest.location, "dbnums": overlap}));
+            warnings.push(ConflictWarning {
+                kind: "dbnums_overlap".into(),
+                location: manifest.location.clone(),
+                dbnums: overlap,
+            });
         }
         let (outcome, detail) = if config::same_ident(&manifest.group_id, own_group) {
             (peer.outcome.clone(), peer.detail.clone())
@@ -807,33 +955,42 @@ pub fn peers_view_from(
             };
             ("rejected".to_string(), Some(detail))
         };
-        items.push(json!({
-            "location": manifest.location,
-            "group_id": manifest.group_id,
-            "project_code": manifest.project_code,
-            "location_dbs": manifest.location_dbs,
-            "file_server_host": manifest.file_server_host,
-            "relay_version": manifest.relay_version,
-            "generated_at": manifest.generated_at,
-            "received_at": peer.received_at,
-            "age_secs": age_secs,
-            "outcome": outcome,
-            "detail": detail,
-            "owned": manifest.owned.iter().map(|o| json!({"dbnum": o.dbnum, "file_name": o.file_name, "sesno": o.sesno})).collect::<Vec<_>>(),
-            "held_count": manifest.held.len(),
-            "lag": lag,
-            "behind_count": lag.iter().filter(|l| l["status"] == "behind" || l["status"] == "never_received").count(),
+        let behind_count = lag
+            .iter()
+            .filter(|l| matches!(l.status, PeerLagStatus::Behind | PeerLagStatus::NeverReceived))
+            .count();
+        items.push(PeerItem::Valid(PeerManifestItem {
+            location: manifest.location,
+            group_id: manifest.group_id,
+            project_code: manifest.project_code,
+            location_dbs: manifest.location_dbs,
+            file_server_host: manifest.file_server_host,
+            relay_version: manifest.relay_version,
+            generated_at: manifest.generated_at,
+            received_at: peer.received_at.clone(),
+            age_secs,
+            stale,
+            outcome,
+            detail,
+            owned: manifest
+                .owned
+                .into_iter()
+                .map(|o| PeerOwnedSummary { dbnum: o.dbnum, file_name: o.file_name, sesno: o.sesno })
+                .collect(),
+            held_count: manifest.held.len(),
+            lag,
+            behind_count,
         }));
     }
-    json!({
-        "success": true,
-        "own": {"location": own_location, "location_dbs": own_dbs},
-        "items": items,
-        "total": items.len(),
-        "warnings": warnings,
-        "generated_at": now.to_rfc3339(),
-        "mode": "standalone-real"
-    })
+    let total = items.len();
+    PeersSnapshot {
+        own: OwnSummary { location: own_location.to_string(), location_dbs: own_dbs.to_vec() },
+        items,
+        total,
+        warnings,
+        generated_at: now.to_rfc3339(),
+        relay_active,
+    }
 }
 
 #[cfg(test)]
@@ -842,13 +999,14 @@ mod tests {
 
     #[test]
     fn held_change_forces_exactly_one_publish() {
+        let coordinator = ManifestCoordinator::default();
         let mut state = PublishState::default();
         state.last_published = Some(Instant::now());
-        assert!(!state.due(300, take_held_changed()), "刚发过、水位没变：不发");
-        note_held_changed();
-        note_held_changed();
-        assert!(state.due(300, take_held_changed()), "收包推进了水位：下一轮就发");
-        assert!(!take_held_changed(), "标记只消费一次");
+        assert!(!state.due(300, coordinator.take_held_changed()), "刚发过、水位没变：不发");
+        coordinator.note_held_changed();
+        coordinator.note_held_changed();
+        assert!(state.due(300, coordinator.take_held_changed()), "收包推进了水位：下一轮就发");
+        assert!(!coordinator.take_held_changed(), "标记只消费一次");
     }
 
     fn manifest() -> Manifest {
@@ -982,18 +1140,23 @@ mod tests {
         mine.insert(7000u32, 9u32); // 我最近广播到 9，对方水位 5 → 落后 4
         mine.insert(7001, 3); // 对方没收过
         let now = DateTime::parse_from_rfc3339("2026-11-06T10:01:30Z").unwrap().with_timezone(&Utc);
-        let view = peers_view_from("scb-main", "site-b", &[7000, 7001, 6001], &mine, &peers, now);
+        let snap = peers_snapshot_from("scb-main", "site-b", &[7000, 7001, 6001], &mine, &peers, 300, true, now);
+        let view = serde_json::to_value(&snap).unwrap();
+        assert!(view.get("success").is_none());
+        assert!(view.get("mode").is_none());
+        assert_eq!(view["relay_active"], true);
         let item = &view["items"][0];
         assert_eq!(item["age_secs"], 60);
+        assert_eq!(item["stale"], false);
         assert_eq!(item["lag"][0]["lag"], 4);
         assert_eq!(item["lag"][0]["status"], "behind");
         assert_eq!(item["lag"][1]["status"], "never_received");
         assert_eq!(item["behind_count"], 2);
         // 6001 同时在对方 location_dbs 里 → dbnums_overlap
         assert_eq!(view["warnings"][0]["kind"], "dbnums_overlap");
-        assert_eq!(view["warnings"][0]["dbnums"], json!([6001]));
-        let dup = peers_view_from("scb-main", "SITE-A", &[], &mine, &peers, now);
-        assert_eq!(dup["warnings"][0]["kind"], "duplicate_location");
+        assert_eq!(view["warnings"][0]["dbnums"], serde_json::json!([6001]));
+        let dup = peers_snapshot_from("scb-main", "SITE-A", &[], &mine, &peers, 300, false, now);
+        assert_eq!(dup.warnings[0].kind, "duplicate_location");
         assert_eq!(view["items"][0]["group_id"], "scb-main");
         assert_eq!(view["items"][0]["relay_version"], "0.1");
         assert_eq!(view["items"][0]["outcome"], "ok");
@@ -1007,12 +1170,13 @@ mod tests {
             detail: None,
             received_at: "2026-11-06T10:00:30Z".into(),
         }];
-        let rejected = peers_view_from("scb-main", "site-b", &[], &mine, &peers, now);
-        assert_eq!(rejected["items"][0]["outcome"], "rejected");
+        let rejected = peers_snapshot_from("scb-main", "site-b", &[], &mine, &peers, 300, true, now);
+        let rejected_json = serde_json::to_value(&rejected).unwrap();
+        assert_eq!(rejected_json["items"][0]["outcome"], "rejected");
         assert!(
-            rejected["items"][0]["detail"].as_str().unwrap_or("").contains("group_mismatch"),
+            rejected_json["items"][0]["detail"].as_str().unwrap_or("").contains("group_mismatch"),
             "{}",
-            rejected["items"][0]["detail"]
+            rejected_json["items"][0]["detail"]
         );
     }
 
@@ -1025,10 +1189,11 @@ mod tests {
         assert!(state.due(300, true), "force 不看节拍");
     }
 
-    fn warns(kind: &str, location: &str) -> bool {
-        crate::conflicts::as_warnings()
+    fn warns(conflicts: &ConflictRegistry, kind: &str, location: &str) -> bool {
+        conflicts
+            .as_warnings()
             .iter()
-            .any(|warning| warning["kind"] == kind && warning["location"] == location)
+            .any(|warning| warning.kind == kind && warning.location == location)
     }
 
     fn wire(location: &str, host: &str, dbs: &[u32]) -> Vec<u8> {
@@ -1050,9 +1215,8 @@ mod tests {
 
     #[tokio::test]
     async fn changed_location_does_not_keep_a_stale_duplicate_warning() {
-        let _guard = crate::conflicts::test_lock();
         let dir = tempfile::tempdir().unwrap();
-        let relay_paths = crate::paths::RelayPaths::under(dir.path().join("relay"));
+        let relay_paths = RelayPaths::under(dir.path().join("relay"));
         relay_paths.ensure_dirs().unwrap();
         RelayStore::new(&relay_paths.sqlite).ensure_schema_blocking().unwrap();
         let mut config = RelayConfig::for_test("stkgrp", "stkb");
@@ -1061,46 +1225,42 @@ mod tests {
         config.location_dbs = vec![6003];
         config.advertise_base = "http://10.8.8.8:9".into();
         let our_host = config.archives_url();
-        let context = RelayContext {
-            config: std::sync::Arc::new(config),
-            paths: relay_paths.clone(),
-            project_roots: Vec::new(),
-            files: std::sync::Arc::new(crate::db_index::LocalFileIndex::default()),
-        };
+        let context = RelayContext::for_test(Arc::new(config), relay_paths.clone(), Vec::new());
+        let conflicts = &context.conflicts;
         let peer_host = "http://10.9.9.9:9/api/v1/collab/archives";
         let topic = |location: &str| format!("Sync/E3d/stkgrp/manifest/{location}");
         handle_incoming(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002, 6003])).await;
-        assert!(warns("dbnums_overlap", "stkp"), "库号重叠应当记上");
+        assert!(warns(conflicts, "dbnums_overlap", "stkp"), "库号重叠应当记上");
         handle_incoming(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002])).await;
-        assert!(!warns("dbnums_overlap", "stkp"), "对端改回不重叠的库号后警告应消退");
+        assert!(!warns(conflicts, "dbnums_overlap", "stkp"), "对端改回不重叠的库号后警告应消退");
         handle_incoming(&context, &topic("stkb"), &wire("stkb", peer_host, &[6002])).await;
-        assert!(warns("duplicate_location", "stkb"), "本站主题上来了别人的地址");
+        assert!(warns(conflicts, "duplicate_location", "stkb"), "本站主题上来了别人的地址");
         handle_incoming(&context, &topic("stkb"), &wire("stkb", &our_host, &[6003])).await;
-        assert!(!warns("duplicate_location", "stkb"), "本站回声应当把重名警告清掉");
+        assert!(!warns(conflicts, "duplicate_location", "stkb"), "本站回声应当把重名警告清掉");
         handle_incoming(&context, &topic("stkp"), &wire("stkp", peer_host, &[6003, 6002])).await;
-        assert!(warns("dbnums_overlap", "stkp"));
+        assert!(warns(conflicts, "dbnums_overlap", "stkp"));
         handle_incoming(&context, &topic("stkp"), &wire("stkp", &our_host, &[6003, 6002])).await;
-        assert!(warns("dbnums_overlap", "stkp"), "真实对端的重叠不能被本站旧清单清掉");
+        assert!(warns(conflicts, "dbnums_overlap", "stkp"), "真实对端的重叠不能被本站旧清单清掉");
         let peers = load_peers_at(relay_paths.sqlite.clone()).await;
         let stored = peers.iter().find(|peer| peer.location == "stkp").expect("对端清单还在");
         assert!(stored.manifest.contains(peer_host), "不能用本站旧清单覆盖真实对端");
-        assert!(!warns("duplicate_location", "stkp"), "本站旧清单不能记成地址翻转");
+        assert!(!warns(conflicts, "duplicate_location", "stkp"), "本站旧清单不能记成地址翻转");
         let stale = wire("stkold", &our_host, &[6003]);
         {
             RelayStore::new(&relay_paths.sqlite)
                 .upsert_peer("stkold", &String::from_utf8(stale.clone()).unwrap(), "ok", None, Utc::now())
                 .unwrap();
         }
-        crate::conflicts::record_duplicate_location("stkold", &our_host, peer_host, "peer_host_flip");
-        crate::conflicts::record_dbnums_overlap("stkold", &[6003]);
+        conflicts.record_duplicate_location("stkold", &our_host, peer_host, "peer_host_flip");
+        conflicts.record_dbnums_overlap("stkold", &[6003]);
         handle_incoming(&context, &topic("stkold"), &stale).await;
-        assert!(!warns("duplicate_location", "stkold"));
-        assert!(!warns("dbnums_overlap", "stkold"));
+        assert!(!warns(conflicts, "duplicate_location", "stkold"));
+        assert!(!warns(conflicts, "dbnums_overlap", "stkold"));
         assert!(
             load_peers_at(relay_paths.sqlite.clone()).await.iter().all(|peer| peer.location != "stkold"),
             "本站自己的旧清单行应当删掉"
         );
-        assert!(warns("dbnums_overlap", "stkp"), "清旧行时不能波及仍在重叠的对端");
+        assert!(warns(conflicts, "dbnums_overlap", "stkp"), "清旧行时不能波及仍在重叠的对端");
     }
 
     #[test]

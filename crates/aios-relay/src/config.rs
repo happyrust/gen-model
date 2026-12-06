@@ -1,12 +1,14 @@
-//! 成员配置 `RelayConfig`（规范 8.1.1）。
-//! 落盘键在 `relay.toml`，由控制面用 `toml_edit` 写（未知键保留）。这里只负责把已解析的
-//! 顶层表变成结构体并校验。不读环境变量，不读 `DbOption`。
+//! 成员配置、目录布局、`state.json` 激活意图与原子写盘（规范 8.1）。
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-/// 标识格式：`group_id` 与 `location`。比较用 [`same_ident`]（不分大小写）。
+use super::clock::now_rfc3339;
+use super::protocol::client_id;
+
 pub fn is_ident(value: &str) -> bool {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
@@ -27,6 +29,173 @@ pub fn is_ident(value: &str) -> bool {
 
 pub fn same_ident(left: &str, right: &str) -> bool { left.eq_ignore_ascii_case(right) }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayPaths {
+    pub root: PathBuf,
+    pub config: PathBuf,
+    pub sqlite: PathBuf,
+    pub archives: PathBuf,
+    pub temp: PathBuf,
+    pub state: PathBuf,
+}
+
+impl RelayPaths {
+    pub fn under(relay_dir: impl Into<PathBuf>) -> Self {
+        let root = relay_dir.into();
+        Self {
+            config: root.join("relay.toml"),
+            sqlite: root.join("relay.sqlite"),
+            archives: root.join("archives"),
+            temp: root.join("temp"),
+            state: root.join("state.json"),
+            root,
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        std::fs::create_dir_all(&self.archives)?;
+        std::fs::create_dir_all(&self.temp)?;
+        Ok(())
+    }
+}
+
+pub fn relay_dir_beside(db_option_toml: &Path) -> PathBuf {
+    db_option_toml
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("relay")
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp_name = format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("persist"),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default()
+    );
+    let tmp_path: PathBuf = match dir {
+        Some(dir) => dir.join(&tmp_name),
+        None => PathBuf::from(&tmp_name),
+    };
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    Active,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentFile {
+    pub version: u32,
+    pub intent: Intent,
+    pub changed_at: String,
+}
+
+pub fn load_state(path: &Path) -> Option<IntentFile> {
+    let bytes = std::fs::read(path).ok()?;
+    let parsed: IntentFile = serde_json::from_slice(&bytes).ok()?;
+    if parsed.version != 1 {
+        log::warn!("[relay-state] {} 的 version={}，按没有意图处理", path.display(), parsed.version);
+        return None;
+    }
+    Some(parsed)
+}
+
+pub fn store_state(path: &Path, intent: Intent) -> std::io::Result<()> {
+    let body = IntentFile { version: 1, intent, changed_at: now_rfc3339() };
+    let bytes = serde_json::to_vec(&body).map_err(std::io::Error::other)?;
+    atomic_write(path, &bytes)
+}
+
+#[derive(Clone, Eq)]
+pub struct MqttIdentity {
+    pub host: String,
+    pub port: u16,
+    pub location: String,
+    pub group_id: String,
+    pub project_code: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl PartialEq for MqttIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.location == other.location
+            && self.group_id == other.group_id
+            && self.username == other.username
+            && self.password == other.password
+    }
+}
+
+impl MqttIdentity {
+    pub fn from_config(config: &RelayConfig) -> Self {
+        Self {
+            host: config.broker_host.clone(),
+            port: config.broker_port,
+            location: config.location.clone(),
+            group_id: config.group_id.clone(),
+            project_code: config.project_code.clone(),
+            username: config.broker_username.clone(),
+            password: config.broker_password.clone(),
+        }
+    }
+
+    pub fn client_id(&self, role: &str) -> String { client_id(&self.group_id, &self.location, role) }
+}
+
+impl fmt::Debug for MqttIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MqttIdentity")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("location", &self.location)
+            .field("group_id", &self.group_id)
+            .field("project_code", &self.project_code)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl fmt::Display for MqttIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "collab:{}:{}@{}:{} user={}",
+            self.group_id, self.location, self.host, self.port, self.username
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldError {
     pub field: String,
@@ -34,12 +203,11 @@ pub struct FieldError {
 }
 
 impl FieldError {
-    fn new(field: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self { field: field.into(), reason: reason.into(), }
+    pub(crate) fn new(field: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self { field: field.into(), reason: reason.into() }
     }
 }
 
-/// 一次激活用的成员配置。秘密字段不进 [`Debug`] / [`Display`]。
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayConfig {
     pub schema: u32,
@@ -88,7 +256,6 @@ impl Default for RelayConfig {
 }
 
 impl RelayConfig {
-    /// 单测用的一份合法配置。秘密是固定哨兵，断言日志时不要把它打出来。
     pub fn for_test(group_id: &str, location: &str) -> Self {
         Self {
             schema: 1,
@@ -112,13 +279,10 @@ impl RelayConfig {
         }
     }
 
-    /// 其他成员下载 CBA 的基址：`<advertise_base>/api/v1/collab/archives`。
-    /// 消息和清单里的 `file_server_host` 填这个值。
     pub fn archives_url(&self) -> String {
         format!("{}/api/v1/collab/archives", self.advertise_base.trim_end_matches('/'))
     }
 
-    /// 空串视为没配。验签与令牌用它；不要把空串当密钥。
     pub fn shared_secret_opt(&self) -> Option<&str> {
         if self.shared_secret.is_empty() {
             None
@@ -130,6 +294,14 @@ impl RelayConfig {
     pub fn project_matches(&self, backend_project_code: &str) -> bool {
         self.project_code
             .eq_ignore_ascii_case(backend_project_code.trim())
+    }
+
+    pub fn same_except_stamp(&self, other: &Self) -> bool {
+        let mut left = self.clone();
+        let mut right = other.clone();
+        left.updated_at = None;
+        right.updated_at = None;
+        left == right
     }
 }
 
@@ -173,7 +345,74 @@ impl fmt::Display for RelayConfig {
     }
 }
 
-/// 从 toml 文本解析并校验。toml 本身不合法时 `field` 为 `relay.toml`。
+pub enum LoadedConfig {
+    Missing,
+    Invalid(String),
+    Ready(RelayConfig),
+}
+
+pub fn load_config(paths: &RelayPaths) -> LoadedConfig {
+    let text = match std::fs::read_to_string(&paths.config) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LoadedConfig::Missing,
+        Err(error) => return LoadedConfig::Invalid(error.to_string()),
+    };
+    match parse_toml(&text) {
+        Ok(config) => LoadedConfig::Ready(config),
+        Err(errors) => LoadedConfig::Invalid(
+            errors
+                .iter()
+                .map(|error| format!("{}: {}", error.field, error.reason))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+    }
+}
+
+pub fn write_relay_toml(paths: &RelayPaths, config: &RelayConfig) -> Result<(), (bool, String)> {
+    paths.ensure_dirs().map_err(|e| (false, format!("创建中继目录失败：{e}")))?;
+    let text = match std::fs::read_to_string(&paths.config) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err((false, format!("读 relay.toml 失败：{error}"))),
+    };
+    let mut document: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|error| (true, format!("现有文件不是合法 TOML：{error}")))?;
+    let mut dbs = toml_edit::Array::new();
+    for db in &config.location_dbs {
+        dbs.push(*db as i64);
+    }
+    for (key, item) in [
+        ("schema", toml_edit::value(config.schema as i64)),
+        ("group_id", toml_edit::value(&config.group_id)),
+        ("project_code", toml_edit::value(&config.project_code)),
+        ("location", toml_edit::value(&config.location)),
+        ("location_dbs", toml_edit::Item::Value(toml_edit::Value::Array(dbs))),
+        ("broker_host", toml_edit::value(&config.broker_host)),
+        ("broker_port", toml_edit::value(config.broker_port as i64)),
+        ("broker_username", toml_edit::value(&config.broker_username)),
+        ("broker_password", toml_edit::value(&config.broker_password)),
+        ("shared_secret", toml_edit::value(&config.shared_secret)),
+        ("advertise_base", toml_edit::value(&config.advertise_base)),
+        ("manifest_interval_secs", toml_edit::value(config.manifest_interval_secs as i64)),
+        ("detect_interval_secs", toml_edit::value(config.detect_interval_secs as i64)),
+        ("require_signature", toml_edit::value(config.require_signature)),
+        ("readonly_copies", toml_edit::value(config.readonly_copies)),
+        ("backup_keep", toml_edit::value(config.backup_keep as i64)),
+        ("inbox_max_attempts", toml_edit::value(config.inbox_max_attempts as i64)),
+        ("updated_at", toml_edit::value(config.updated_at.as_deref().unwrap_or(""))),
+    ] {
+        document[key] = item;
+    }
+    if paths.config.is_file() {
+        let backup = paths.config.with_extension("toml.bak");
+        std::fs::copy(&paths.config, &backup).map_err(|e| (false, format!("写备份失败：{e}")))?;
+    }
+    atomic_write(paths.config.as_path(), document.to_string().as_bytes())
+        .map_err(|e| (false, format!("写 relay.toml 失败：{e}")))
+}
+
 pub fn parse_toml(text: &str) -> Result<RelayConfig, Vec<FieldError>> {
     let value: toml::Value = toml::from_str(text).map_err(|error| {
         vec![FieldError::new("relay.toml", format!("不是合法的 TOML：{error}"))]
@@ -188,54 +427,31 @@ pub fn from_toml(value: &toml::Value) -> Result<RelayConfig, Vec<FieldError>> {
     if let Some(schema) = value.get("schema") {
         match schema.as_integer() {
             Some(1) => config.schema = 1,
-            Some(other) => errors.push(FieldError::new(
-                "schema",
-                format!("只认 1，读到 {other}"),
-            )),
+            Some(other) => errors.push(FieldError::new("schema", format!("只认 1，读到 {other}"))),
             None => errors.push(FieldError::new("schema", "必须是整数")),
         }
     }
 
-    match required_string(value, "group_id") {
-        Ok(text) => config.group_id = text,
-        Err(error) => errors.push(error),
-    }
-    match required_string(value, "project_code") {
-        Ok(text) => config.project_code = text,
-        Err(error) => errors.push(error),
-    }
-    match required_string(value, "location") {
-        Ok(text) => config.location = text,
-        Err(error) => errors.push(error),
-    }
-    match required_string(value, "broker_host") {
-        Ok(text) => config.broker_host = text,
-        Err(error) => errors.push(error),
-    }
-    match required_string(value, "broker_username") {
-        Ok(text) => config.broker_username = text,
-        Err(error) => errors.push(error),
-    }
-    match required_string(value, "broker_password") {
-        Ok(text) => config.broker_password = text,
-        Err(error) => errors.push(error),
-    }
-    match required_string(value, "shared_secret") {
-        Ok(text) => config.shared_secret = text,
-        Err(error) => errors.push(error),
-    }
-    match required_string(value, "advertise_base") {
-        Ok(text) => config.advertise_base = text,
-        Err(error) => errors.push(error),
+    for (key, slot) in [
+        ("group_id", &mut config.group_id),
+        ("project_code", &mut config.project_code),
+        ("location", &mut config.location),
+        ("broker_host", &mut config.broker_host),
+        ("broker_username", &mut config.broker_username),
+        ("broker_password", &mut config.broker_password),
+        ("shared_secret", &mut config.shared_secret),
+        ("advertise_base", &mut config.advertise_base),
+    ] {
+        match required_string(value, key) {
+            Ok(text) => *slot = text,
+            Err(error) => errors.push(error),
+        }
     }
 
     if let Some(port) = value.get("broker_port") {
         match port.as_integer() {
             Some(port) if (1..=65535).contains(&port) => config.broker_port = port as u16,
-            Some(port) => errors.push(FieldError::new(
-                "broker_port",
-                format!("必须在 1–65535，读到 {port}"),
-            )),
+            Some(port) => errors.push(FieldError::new("broker_port", format!("必须在 1–65535，读到 {port}"))),
             None => errors.push(FieldError::new("broker_port", "必须是整数")),
         }
     }
@@ -250,10 +466,7 @@ pub fn from_toml(value: &toml::Value) -> Result<RelayConfig, Vec<FieldError>> {
                             format!("location_dbs[{index}]"),
                             format!("必须在 1–2147483647，读到 {db}"),
                         )),
-                        None => errors.push(FieldError::new(
-                            format!("location_dbs[{index}]"),
-                            "必须是整数",
-                        )),
+                        None => errors.push(FieldError::new(format!("location_dbs[{index}]"), "必须是整数")),
                     }
                 }
                 config.location_dbs = parsed;
@@ -268,20 +481,14 @@ pub fn from_toml(value: &toml::Value) -> Result<RelayConfig, Vec<FieldError>> {
     if let Some(keep) = value.get("backup_keep") {
         match keep.as_integer() {
             Some(keep) if (0..=20).contains(&keep) => config.backup_keep = keep as usize,
-            Some(keep) => errors.push(FieldError::new(
-                "backup_keep",
-                format!("必须在 0–20，读到 {keep}"),
-            )),
+            Some(keep) => errors.push(FieldError::new("backup_keep", format!("必须在 0–20，读到 {keep}"))),
             None => errors.push(FieldError::new("backup_keep", "必须是整数")),
         }
     }
     if let Some(max) = value.get("inbox_max_attempts") {
         match max.as_integer() {
             Some(max) if (1..=100).contains(&max) => config.inbox_max_attempts = max as u32,
-            Some(max) => errors.push(FieldError::new(
-                "inbox_max_attempts",
-                format!("必须在 1–100，读到 {max}"),
-            )),
+            Some(max) => errors.push(FieldError::new("inbox_max_attempts", format!("必须在 1–100，读到 {max}"))),
             None => errors.push(FieldError::new("inbox_max_attempts", "必须是整数")),
         }
     }
@@ -294,11 +501,7 @@ pub fn from_toml(value: &toml::Value) -> Result<RelayConfig, Vec<FieldError>> {
     }
 
     errors.extend(validate(&config));
-    if errors.is_empty() {
-        Ok(config)
-    } else {
-        Err(errors)
-    }
+    if errors.is_empty() { Ok(config) } else { Err(errors) }
 }
 
 pub fn validate(config: &RelayConfig) -> Vec<FieldError> {
@@ -328,10 +531,7 @@ pub fn validate(config: &RelayConfig) -> Vec<FieldError> {
         || config.broker_host.contains('/')
         || config.broker_host.chars().any(|ch| ch.is_whitespace())
     {
-        errors.push(FieldError::new(
-            "broker_host",
-            "不能为空，且不能含 ://、/ 或空白",
-        ));
+        errors.push(FieldError::new("broker_host", "不能为空，且不能含 ://、/ 或空白"));
     }
     if !(1..=65535).contains(&config.broker_port) {
         errors.push(FieldError::new("broker_port", "必须在 1–65535"));
@@ -373,25 +573,18 @@ fn required_string(value: &toml::Value, key: &str) -> Result<String, FieldError>
 }
 
 fn assign_u64(value: &toml::Value, key: &str, min: u64, max: u64, slot: &mut u64, errors: &mut Vec<FieldError>) {
-    let Some(raw) = value.get(key) else {
-        return;
-    };
+    let Some(raw) = value.get(key) else { return };
     match raw.as_integer() {
         Some(number) if number >= 0 && (number as u64) >= min && (number as u64) <= max => {
             *slot = number as u64;
         }
-        Some(number) => errors.push(FieldError::new(
-            key,
-            format!("必须在 {min}–{max}，读到 {number}"),
-        )),
+        Some(number) => errors.push(FieldError::new(key, format!("必须在 {min}–{max}，读到 {number}"))),
         None => errors.push(FieldError::new(key, "必须是整数")),
     }
 }
 
 fn assign_bool(value: &toml::Value, key: &str, slot: &mut bool, errors: &mut Vec<FieldError>) {
-    let Some(raw) = value.get(key) else {
-        return;
-    };
+    let Some(raw) = value.get(key) else { return };
     match raw.as_bool() {
         Some(flag) => *slot = flag,
         None => errors.push(FieldError::new(key, "必须是布尔值")),
@@ -425,7 +618,6 @@ pub fn check_advertise(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 控制面把校验错误放进 `detail`。
 pub fn detail_json(error: &FieldError) -> JsonValue {
     serde_json::json!({ "field": error.field, "reason": error.reason })
 }
@@ -463,11 +655,43 @@ unknown_kept_by_writer = true
         assert!(config.readonly_copies);
         assert_eq!(config.backup_keep, 2);
         assert_eq!(config.inbox_max_attempts, 12);
-        assert_eq!(
-            config.archives_url(),
-            "http://10.0.0.8:9099/api/v1/collab/archives"
-        );
+        assert_eq!(config.archives_url(), "http://10.0.0.8:9099/api/v1/collab/archives");
         assert!(config.project_matches("scb"));
+    }
+
+    #[test]
+    fn under_lays_out_the_four_files_and_state_round_trip() {
+        let base = PathBuf::from("site").join("work").join("backend").join("relay");
+        let paths = RelayPaths::under(&base);
+        assert_eq!(paths.sqlite, base.join("relay.sqlite"));
+        assert_eq!(paths.archives, base.join("archives"));
+        assert_eq!(paths.temp, base.join("temp"));
+        assert_eq!(paths.state, base.join("state.json"));
+        assert_eq!(paths.config, base.join("relay.toml"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        assert!(load_state(&state_path).is_none());
+        std::fs::write(&state_path, b"not json").unwrap();
+        assert!(load_state(&state_path).is_none());
+        std::fs::write(&state_path, br#"{"version":2,"intent":"active","changed_at":"t"}"#).unwrap();
+        assert!(load_state(&state_path).is_none());
+        store_state(&state_path, Intent::Active).unwrap();
+        let loaded = load_state(&state_path).expect("写完能读");
+        assert_eq!(loaded.intent, Intent::Active);
+        assert_eq!(loaded.version, 1);
+    }
+
+    #[test]
+    fn identity_hides_password_and_compares_six_fields() {
+        let identity = MqttIdentity::from_config(&RelayConfig::for_test("scb-main", "site-a"));
+        assert_eq!(identity.client_id("pub"), "collab:scb-main:site-a:pub");
+        assert!(!identity.to_string().contains("test-broker-password"));
+        assert!(!format!("{identity:?}").contains("test-broker-password"));
+        let mut moved = identity.clone();
+        assert_eq!(moved, identity);
+        moved.port = 1884;
+        assert_ne!(moved, identity);
     }
 
     fn with_override(key: &str, literal: &str) -> String {
@@ -477,14 +701,15 @@ unknown_kept_by_writer = true
                 let trimmed = line.trim();
                 !(trimmed.starts_with(key) && trimmed[key.len()..].trim_start().starts_with('='))
             })
-            .map(str::to_string).collect();
+            .map(str::to_string)
+            .collect();
         lines.push(format!("{key} = {literal}"));
         lines.join("\n")
     }
 
     #[test]
     fn each_rule_reports_its_field() {
-        let cases = [
+        for (key, literal, field) in [
             ("group_id", "\"has space\"", "group_id"),
             ("location", "\"\"", "location"),
             ("project_code", "\"\"", "project_code"),
@@ -502,13 +727,9 @@ unknown_kept_by_writer = true
             ("backup_keep", "21", "backup_keep"),
             ("inbox_max_attempts", "0", "inbox_max_attempts"),
             ("schema", "2", "schema"),
-        ];
-        for (key, literal, field) in cases {
+        ] {
             let errors = parse_toml(&with_override(key, literal)).expect_err(field);
-            assert!(
-                errors.iter().any(|error| error.field == field),
-                "{field} 没有出现在 {errors:?}（{key} = {literal}）"
-            );
+            assert!(errors.iter().any(|error| error.field == field), "{field} 没有出现在 {errors:?}");
         }
     }
 

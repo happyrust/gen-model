@@ -42,6 +42,8 @@ pub mod setup;
 /// 异地协同控制面（`/api/v1/collab/*`，Spec 046）。没有 `collab_relay` 时这些路径整组不存在。
 #[cfg(feature = "collab_relay")]
 pub mod collab;
+#[cfg(feature = "collab_relay")]
+mod collab_archives;
 mod ws;
 
 use std::path::{Path, PathBuf};
@@ -1011,11 +1013,7 @@ async fn serve_with_ready(
     #[cfg(feature = "collab_relay")]
     let app = {
         let ctx = collab::CollabCtx::from_process();
-        aios_database::relay::resume::spawn(aios_database::relay::resume::ResumeHooks {
-            paths: ctx.paths.clone(),
-            backend_project_code: ctx.backend_project_code.clone(),
-            project_roots: std::sync::Arc::clone(&ctx.project_roots),
-        });
+        ctx.relay.spawn_resume();
         app.merge(collab::router(ctx))
     };
 

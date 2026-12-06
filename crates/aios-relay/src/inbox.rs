@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::Serialize;
 
-use super::context::SharedContext;
+use super::runtime::SharedContext;
 use super::store::{Direction, InboxSettlement, LedgerRow, RelayStore, VerifyStatus};
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -186,7 +186,7 @@ async fn sleep_or_stop(stop_rx: &mut tokio::sync::watch::Receiver<bool>, dur: Du
     }
 }
 
-pub async fn run_worker(
+pub(crate) async fn run_worker(
     shared: SharedContext,
     max_attempts: u32,
     backup_keep: usize,
@@ -199,14 +199,16 @@ pub async fn run_worker(
         if *stop_rx.borrow() {
             return;
         }
-        let sqlite = shared.current().paths.sqlite.clone();
-        let claimed = tokio::task::spawn_blocking(move || RelayStore::new(&sqlite).claim_next_inbox(Utc::now())).await;
+        let context = shared.current();
+        let store = context.store.clone();
+        let claim_now = context.clock.now_utc();
+        let claimed = tokio::task::spawn_blocking(move || store.claim_next_inbox(claim_now)).await;
         let row = match claimed {
             Ok(Ok(Some(row))) => row,
             Ok(Ok(None)) => {
                 if landed_since_idle {
                     landed_since_idle = false;
-                    super::manifest::request_push();
+                    context.manifest.request_push();
                 }
                 if sleep_or_stop(&mut stop_rx, POLL_INTERVAL).await {
                     return;
@@ -228,14 +230,14 @@ pub async fn run_worker(
                 continue;
             }
         };
-        let context = shared.current();
         let sqlite = context.paths.sqlite.clone();
-        let _guard = super::activity::begin(&row);
+        let settle_now = context.clock.now_utc();
+        let _guard = context.activity.begin(&row);
         let outcome = super::file_sync::land_inbox_item(&context, &row, backup_keep).await;
         if matches!(outcome, super::file_sync::LandOutcome::Landed { .. }) {
             landed_since_idle = true;
         }
-        settle_at(sqlite, row, outcome, max_attempts).await;
+        settle_at(sqlite, row, outcome, max_attempts, settle_now).await;
     }
 }
 
@@ -244,10 +246,10 @@ pub async fn settle_at(
     row: InboxRow,
     outcome: super::file_sync::LandOutcome,
     max_attempts: u32,
+    now: chrono::DateTime<Utc>,
 ) {
     use super::file_sync::LandOutcome;
 
-    let now = Utc::now();
     let make_row = |status: VerifyStatus, detail: Option<String>, sesno_seen: Option<u32>| {
         let mut ledger_row = LedgerRow::new(
             row.msg_id.clone(),
@@ -557,6 +559,7 @@ mod tests {
                 sesno_seen: Some(11),
             },
             12,
+            ts(1),
         )
         .await;
         let snapshot = store.read_activity_ro(dir.path(), 10);

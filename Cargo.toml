@@ -272,7 +272,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
-aios-relay = { path = "crates/aios-relay", features = ["test-helpers"] }
+aios-relay = { path = "crates/aios-relay" }
 # 属性测试（model-version-timeline-scrub 的后端 Correctness Properties）。
 proptest = "1"
 

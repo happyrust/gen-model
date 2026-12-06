@@ -4,9 +4,6 @@ version = "0.1.0"
 edition = "2024"
 description = "Cross-site E3D collaboration relay (watch, CBA archive, MQTT sync, SQLite ledger)"
 
-[features]
-test-helpers = []
-
 [dependencies]
 e3d-io = { path = "../../../vendor/e3d-io" }
 anyhow = "1.0.57"
@@ -26,6 +23,7 @@ serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
 sha2 = "0.10.9"
 tokio = { version = "1.37.0", features = ["full", "test-util"] }
 toml = "0.8.19"
+toml_edit = "0.22"
 url = "2.4.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2.5.0"

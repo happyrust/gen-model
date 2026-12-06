@@ -7,7 +7,7 @@ use blake2::{Blake2b512, Digest};
 use super::store::{RelayStore, VerifyStatus};
 use super::text::truncate_detail;
 
-/// 一段字节的 Blake2b512，小写 hex（与 CBA 压缩输出、消息 `file_hashes` 同算法同编码）。
+#[cfg(test)]
 pub fn blake2b512_hex(bytes: &[u8]) -> String {
     let mut hasher = Blake2b512::new();
     hasher.update(bytes);
@@ -72,7 +72,6 @@ pub struct InboundVerdict {
     pub verify_status: VerifyStatus,
     pub verify_detail: Option<String>,
     pub sesno_seen: Option<u32>,
-    pub actual_hash: Option<String>,
 }
 
 impl InboundVerdict {
@@ -115,7 +114,6 @@ pub fn verify_cloned_file_blocking(
                 verify_status: VerifyStatus::OpenFailed,
                 verify_detail: Some(truncate_detail(format!("read_failed: {error} ({})", path.display()))),
                 sesno_seen: None,
-                actual_hash: None,
             };
         }
     };
@@ -130,7 +128,6 @@ pub fn verify_cloned_file_blocking(
                     short_hash(actual)
                 )),
                 sesno_seen: None,
-                actual_hash,
             };
         }
     }
@@ -144,13 +141,11 @@ pub fn verify_cloned_file_blocking(
             verify_status: VerifyStatus::OpenFailed,
             verify_detail: Some(format!("{why}; {hash_note}")),
             sesno_seen: None,
-            actual_hash,
         },
         E3dProbe::Opened { latest_sesno: None } => InboundVerdict {
             verify_status: VerifyStatus::OpenFailed,
             verify_detail: Some(format!("e3d-io 会话链为空; {hash_note}")),
             sesno_seen: None,
-            actual_hash,
         },
         E3dProbe::Opened {
             latest_sesno: Some(seen),
@@ -159,19 +154,16 @@ pub fn verify_cloned_file_blocking(
                 verify_status: VerifyStatus::SesnoMismatch,
                 verify_detail: Some(format!("sesno_mismatch: declared={declared} seen={seen}; {hash_note}")),
                 sesno_seen: Some(seen),
-                actual_hash,
             },
             Some(_) => InboundVerdict {
                 verify_status: VerifyStatus::Ok,
                 verify_detail: (expected_hash.is_none()).then(|| hash_note.to_string()),
                 sesno_seen: Some(seen),
-                actual_hash,
             },
             None => InboundVerdict {
                 verify_status: VerifyStatus::Skipped,
                 verify_detail: Some(format!("file_sesnos 缺失（旧发送端）; {hash_note}; open=ok sesno_seen={seen}")),
                 sesno_seen: Some(seen),
-                actual_hash,
             },
         },
     }
@@ -192,7 +184,6 @@ pub async fn verify_cloned_file(
             verify_status: VerifyStatus::Skipped,
             verify_detail: Some(format!("verify task panicked: {error}")),
             sesno_seen: None,
-            actual_hash: None,
         },
     }
 }
@@ -232,7 +223,7 @@ mod tests {
         let good_hash = blake2b512_hex(b"definitely not an e3d database");
         let v = verify_cloned_file_blocking(&file, Some("00ff"), Some(3));
         assert_eq!(v.verify_status, VerifyStatus::HashMismatch);
-        assert_eq!(v.actual_hash.as_deref(), Some(good_hash.as_str()));
+        assert!(v.verify_detail.as_deref().unwrap().contains(&good_hash[..16]));
 
         let v = verify_cloned_file_blocking(&file, Some(&good_hash.to_uppercase()), Some(3));
         assert_eq!(v.verify_status, VerifyStatus::OpenFailed);

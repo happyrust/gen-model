@@ -9,21 +9,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::config::RelayConfig;
-use super::context::MqttIdentity;
-use super::db_index::{self, DbFileRecord};
+use super::clock::Clock;
+use super::config::{MqttIdentity, RelayConfig, RelayPaths};
+use super::db_index::{self, DbFileRecord, ProbeCacheHandle};
 use super::file_sync::{MqttFilePublisher, PublishSourceFile};
-use super::paths::RelayPaths;
+use super::manifest::ManifestCoordinator;
 use super::store::{
     ChangeEntry, DiffStatus, DiffTally, Direction, LedgerRow, MAX_CHANGES_PER_ROW, RelayStore,
     VerifyStatus, Watermark,
 };
 
-pub struct RelaySyncOptions {
+pub(crate) struct RelaySyncOptions {
     pub config: Arc<RelayConfig>,
     pub paths: RelayPaths,
     pub project_roots: Vec<(String, PathBuf)>,
     pub files: Arc<db_index::LocalFileIndex>,
+    pub manifest: ManifestCoordinator,
+    pub probe_cache: ProbeCacheHandle,
+    pub clock: Arc<dyn Clock>,
     /// 只跑一轮就返回（测试 / 手工触发）。
     pub once: bool,
     pub publisher: Option<super::health::ConnReporter>,
@@ -88,19 +91,27 @@ struct RelayState {
 
 /// 常驻中继轮询。`once = true` 时跑一轮返回；否则错误只记日志、循环不退出。
 /// 连接、清单、轮询周期都用 `options.config`（这一次激活的配置），不再读环境变量或别的 toml。
-pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
+pub(crate) async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
     let RelaySyncOptions {
         config,
         paths,
         project_roots,
         files,
+        manifest,
+        probe_cache,
+        clock,
         once,
         publisher: conn_reporter,
         watch: watch_reporter,
         mut stop_rx,
     } = options;
     let identity = MqttIdentity::from_config(&config);
-    let publisher = MqttFilePublisher::start_with_reporter(Arc::clone(&config), paths.clone(), conn_reporter);
+    let publisher = MqttFilePublisher::start_with_reporter(
+        Arc::clone(&config),
+        paths.clone(),
+        conn_reporter,
+        Arc::clone(&clock),
+    );
     let mut state = RelayState::default();
     let mut manifest_state = super::manifest::PublishState::default();
     log::info!(
@@ -120,9 +131,9 @@ pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
         }
         let interval = config.detect_interval_secs.max(1);
         if let Some(reporter) = &watch_reporter {
-            reporter.interval(interval);
+            reporter.set_interval(interval);
         }
-        let outcome = run_cycle(&config, &paths, &project_roots, &files, &publisher, &mut state).await;
+        let outcome = run_cycle(&config, &paths, &probe_cache, &project_roots, &files, &publisher, &mut state).await;
         let broadcast_now = outcome.as_ref().map(|report| report.broadcast > 0).unwrap_or(false);
         match &outcome {
             Ok(report) if report.is_quiet() => log::debug!(
@@ -147,6 +158,7 @@ pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
                 reporter.round_completed();
             }
             super::manifest::maybe_publish(
+                &manifest,
                 &publisher,
                 &config,
                 &paths,
@@ -175,7 +187,7 @@ pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
         };
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
-            _ = super::manifest::wait_push_request() => {
+            _ = manifest.wait_push_request() => {
                 log::info!("relay-sync 收到 relay/push，提前进入下一轮并重发清单");
                 push_requested = true;
             }
@@ -190,13 +202,14 @@ pub async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result<()> {
 async fn run_cycle(
     config: &RelayConfig,
     paths: &RelayPaths,
+    probe_cache: &ProbeCacheHandle,
     project_roots: &[(String, PathBuf)],
     files: &db_index::LocalFileIndex,
     publisher: &MqttFilePublisher,
     state: &mut RelayState,
 ) -> anyhow::Result<CycleReport> {
     let force = !state.index_bootstrapped && !paths.sqlite.exists();
-    let scan = db_index::rebuild_file_index(paths, project_roots, force).await?;
+    let scan = db_index::rebuild_file_index(paths, probe_cache, project_roots, force).await?;
     state.index_bootstrapped = true;
     log::debug!("relay-sync db_index: scanned={} skipped={} db_files={}", scan.scanned, scan.skipped, scan.db_files);
 

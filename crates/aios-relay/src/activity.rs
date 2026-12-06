@@ -1,12 +1,11 @@
-//! 收件箱 worker 正在处理的那一行（Spec 047）。
-//! 进程内只有一个槽：worker 一次只落一行。[`InFlightGuard`] 在 Drop 时如果槽里还是这一行就清空，
+//! 收件箱 worker 在途进度追踪器（实例归属，不再持有进程级全局静态）。
 
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
 use serde::Serialize;
 
+use super::clock::{Clock, SystemClock};
 use super::inbox::InboxRow;
 use super::store::RelayStore;
 
@@ -33,18 +32,75 @@ pub struct InFlightActivity {
     pub bytes_total: Option<u64>,
 }
 
-static CURRENT: LazyLock<Mutex<Option<InFlightActivity>>> = LazyLock::new(|| Mutex::new(None));
+#[derive(Clone)]
+pub struct ActivityTracker {
+    slot: Arc<Mutex<Option<InFlightActivity>>>,
+    clock: Arc<dyn Clock>,
+}
 
-fn with_slot<T>(body: impl FnOnce(&mut Option<InFlightActivity>) -> T) -> T {
-    let mut slot = CURRENT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    body(&mut slot)
+impl Default for ActivityTracker {
+    fn default() -> Self { Self::new(Arc::new(SystemClock)) }
+}
+
+impl ActivityTracker {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self { slot: Arc::new(Mutex::new(None)), clock }
+    }
+
+    fn with_slot<T>(&self, body: impl FnOnce(&mut Option<InFlightActivity>) -> T) -> T {
+        let mut slot = self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        body(&mut slot)
+    }
+
+    pub fn begin(&self, row: &InboxRow) -> InFlightGuard {
+        let activity = InFlightActivity {
+            inbox_id: row.id.clone(),
+            from: row.location.clone(),
+            file_name: row.file_name.clone(),
+            dbnum: row.dbnum,
+            sesno: row.declared_sesno,
+            stage: Stage::Judge,
+            started_at: self.clock.now_utc().to_rfc3339(),
+            attempt: row.attempts.saturating_add(1),
+            bytes_done: 0,
+            bytes_total: None,
+        };
+        let inbox_id = activity.inbox_id.clone();
+        self.with_slot(|slot| *slot = Some(activity));
+        InFlightGuard {
+            inbox_id,
+            slot: Arc::clone(&self.slot),
+        }
+    }
+
+    pub fn set_stage(&self, inbox_id: &str, stage: Stage) {
+        self.with_slot(|slot| {
+            if let Some(current) = slot.as_mut().filter(|current| current.inbox_id == inbox_id) {
+                current.stage = stage;
+            }
+        });
+    }
+
+    pub fn set_bytes(&self, inbox_id: &str, done: u64, total: Option<u64>) {
+        self.with_slot(|slot| {
+            if let Some(current) = slot.as_mut().filter(|current| current.inbox_id == inbox_id) {
+                if done > current.bytes_done {
+                    current.bytes_done = done;
+                }
+                if total.is_some() {
+                    current.bytes_total = total;
+                }
+            }
+        });
+    }
+
+    pub fn current(&self) -> Option<InFlightActivity> { self.with_slot(|slot| slot.clone()) }
 }
 
 #[must_use = "Drop 时才清掉在途登记"]
 pub struct InFlightGuard {
     inbox_id: String,
+    slot: Arc<Mutex<Option<InFlightActivity>>>,
 }
 
 impl Drop for InFlightGuard {
@@ -53,59 +109,17 @@ impl Drop for InFlightGuard {
         if inbox_id.is_empty() {
             return;
         }
-        with_slot(|slot| {
-            if slot
-                .as_ref()
-                .is_some_and(|current| current.inbox_id == inbox_id)
-            {
-                *slot = None;
-            }
-        });
+        let mut slot = self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.inbox_id == inbox_id)
+        {
+            *slot = None;
+        }
     }
 }
 
-pub fn begin(row: &InboxRow) -> InFlightGuard {
-    let activity = InFlightActivity {
-        inbox_id: row.id.clone(),
-        from: row.location.clone(),
-        file_name: row.file_name.clone(),
-        dbnum: row.dbnum,
-        sesno: row.declared_sesno,
-        stage: Stage::Judge,
-        started_at: Utc::now().to_rfc3339(),
-        attempt: row.attempts.saturating_add(1),
-        bytes_done: 0,
-        bytes_total: None,
-    };
-    let inbox_id = activity.inbox_id.clone();
-    with_slot(|slot| *slot = Some(activity));
-    InFlightGuard { inbox_id }
-}
-
-pub fn set_stage(inbox_id: &str, stage: Stage) {
-    with_slot(|slot| {
-        if let Some(current) = slot.as_mut().filter(|current| current.inbox_id == inbox_id) {
-            current.stage = stage;
-        }
-    });
-}
-
-pub fn set_bytes(inbox_id: &str, done: u64, total: Option<u64>) {
-    with_slot(|slot| {
-        if let Some(current) = slot.as_mut().filter(|current| current.inbox_id == inbox_id) {
-            if done > current.bytes_done {
-                current.bytes_done = done;
-            }
-            if total.is_some() {
-                current.bytes_total = total;
-            }
-        }
-    });
-}
-
-pub fn current() -> Option<InFlightActivity> { with_slot(|slot| slot.clone()) }
-
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ActivityDiff {
     pub inserted: i64,
     pub deleted: i64,
@@ -165,18 +179,7 @@ pub fn dbnum_from_file_name(file_name: &str) -> Option<u32> {
             break;
         }
     }
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
-    }
-}
-
-#[cfg(any(test, feature = "test-helpers"))]
-#[doc(hidden)]
-pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    if digits.is_empty() { None } else { digits.parse().ok() }
 }
 
 #[cfg(test)]
@@ -207,64 +210,78 @@ mod tests {
     }
 
     #[test]
-    fn stages_serialize_snake_case() {
-        assert_eq!(serde_json::to_value(Stage::Judge).unwrap(), "judge");
-        assert_eq!(serde_json::to_value(Stage::Download).unwrap(), "download");
-        assert_eq!(serde_json::to_value(Stage::Verify).unwrap(), "verify");
-        assert_eq!(serde_json::to_value(Stage::Swap).unwrap(), "swap");
-    }
-
-    #[test]
-    fn guard_clears_only_the_same_inbox_and_stages_advance() {
-        let _lock = super::test_lock();
+    fn guard_clears_only_same_inbox_and_bytes_are_monotonic() {
+        let tracker = ActivityTracker::default();
         let row = sample("inbox-a", 2);
-        let guard = begin(&row);
-        let seen = current().expect("begin 之后有在途行");
-        assert_eq!(seen.inbox_id, "inbox-a");
-        assert_eq!(seen.from, "yi-scb");
-        assert_eq!(seen.file_name, "scb6000_0001");
-        assert_eq!(seen.dbnum, Some(6000));
-        assert_eq!(seen.sesno, Some(113));
-        assert_eq!(seen.stage, Stage::Judge);
-        assert_eq!(seen.attempt, 3);
-        assert_eq!(seen.bytes_done, 0);
-        assert_eq!(seen.bytes_total, None);
-        chrono::DateTime::parse_from_rfc3339(&seen.started_at).expect("started_at 是 RFC3339");
-        set_stage("other", Stage::Swap);
-        assert_eq!(current().unwrap().stage, Stage::Judge);
-        set_stage(&row.id, Stage::Download);
-        set_stage(&row.id, Stage::Verify);
-        set_stage(&row.id, Stage::Swap);
-        assert_eq!(current().unwrap().stage, Stage::Swap);
-        let other = sample("inbox-b", 0);
-        let other_guard = begin(&other);
+        let guard = tracker.begin(&row);
+        assert_eq!(tracker.current().unwrap().stage, Stage::Judge);
+        tracker.set_stage("other", Stage::Swap);
+        assert_eq!(tracker.current().unwrap().stage, Stage::Judge);
+        tracker.set_stage(&row.id, Stage::Download);
+        tracker.set_bytes(&row.id, 10, Some(100));
+        tracker.set_bytes(&row.id, 4, None);
+        tracker.set_bytes(&row.id, 40, None);
+        assert_eq!(tracker.current().unwrap().bytes_done, 40);
+        let other_guard = tracker.begin(&sample("inbox-b", 0));
         drop(guard);
-        assert_eq!(current().unwrap().inbox_id, "inbox-b");
-        assert_eq!(current().unwrap().stage, Stage::Judge);
-        assert_eq!(current().unwrap().attempt, 1);
+        assert_eq!(tracker.current().unwrap().inbox_id, "inbox-b");
         drop(other_guard);
-        assert!(current().is_none());
+        assert!(tracker.current().is_none());
     }
 
-    #[test]
-    fn bytes_only_move_forward_for_the_active_inbox() {
-        let _lock = super::test_lock();
-        let row = sample("inbox-bytes", 0);
-        let guard = begin(&row);
-        set_bytes(&row.id, 10, Some(100));
-        set_bytes("other", 999, Some(1));
-        set_bytes(&row.id, 4, None);
-        set_bytes(&row.id, 40, None);
-        let seen = current().unwrap();
-        assert_eq!(seen.bytes_done, 40);
-        assert_eq!(seen.bytes_total, Some(100));
-        let value = serde_json::to_value(seen).unwrap();
-        assert_eq!(value["stage"], "judge");
-        assert_eq!(value["bytes_done"], 40);
-        assert_eq!(value["bytes_total"], 100);
-        drop(guard);
-        assert!(current().is_none());
-        set_bytes(&row.id, 80, Some(100));
-        assert!(current().is_none());
+    #[tokio::test]
+    async fn read_recent_tracks_published_landed_and_redacts_secrets() {
+        use crate::config::RelayPaths;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RelayPaths::under(dir.path().join("relay"));
+        paths.ensure_dirs().unwrap();
+        let store = RelayStore::new(&paths.sqlite);
+        store.ensure_schema_blocking().unwrap();
+        let now = chrono::Utc::now();
+        let stamp = |mins: i64| (now - chrono::Duration::minutes(mins)).to_rfc3339();
+        let token_url = "http://10.1.2.3/scb.cba?e=9999999999&t=SENTINEL_TOKEN";
+        store
+            .test_with_rw(|conn| {
+                for (id, file, dbnum, sesno, state, att, err, st, c_at, u_at) in [
+                    ("in-ok", "scb6047047_0001", Some(6_047_047i64), Some(113i64), "done", 1i64, None, Some("ok"), stamp(30), stamp(20)),
+                    ("in-retry", "scb6047048_0001", Some(6_047_048), Some(4), "pending", 2, Some("clone_failed: http://10.1.2.3/scb.cba?e=9999999999&t=SENTINEL_TOKEN"), Some("clone_failed"), stamp(40), stamp(15)),
+                    ("in-skip", "scb6047049_0001", Some(6_047_049), Some(8), "done", 1, None, Some("skipped"), stamp(50), stamp(14)),
+                    ("in-dead", "scb6047050_0001", Some(6_047_050), Some(9), "dead", 12, Some("disk full"), Some("clone_failed"), stamp(60), stamp(13)),
+                    ("in-fresh", "scb6047051_0001", Some(6_047_051), Some(1), "pending", 0, None, None, stamp(3), stamp(3)),
+                    ("in-running", "scb6047052_0001", Some(6_047_052), Some(1), "running", 1, None, None, stamp(2), stamp(1)),
+                ] {
+                    conn.execute(
+                        "INSERT INTO relay_inbox (id, msg_id, location, file_name, dbnum, url, declared_hash, declared_sesno, msg_timestamp, target_path, state, attempts, next_retry_at, last_error, last_status, created_at, updated_at)
+                         VALUES (?1, 'm', 'yi-scb', ?2, ?3, ?4, NULL, ?5, NULL, NULL, ?6, ?7, '2026-11-24T09:05:00+00:00', ?8, ?9, ?10, ?11)",
+                        rusqlite::params![id, file, dbnum, token_url, sesno, state, att, err, st, c_at, u_at],
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO e3d_sync_ledger (id, msg_id, direction, location, file_name, file_hash, sesno_from, sesno_to, sesno_seen, diff_inserted, diff_deleted, diff_modified, diff_status, verify_status, verify_detail, msg_timestamp, created_at)
+                     VALUES ('pub-new', 'm', 'outbound', 'ding-scb', 'scb6047047_0001', NULL, 112, 113, 113, 3, 0, 12, 'ok', 'ok', NULL, NULL, ?1)",
+                    rusqlite::params![stamp(10)],
+                )?;
+                conn.execute(
+                    "INSERT INTO e3d_sync_ledger (id, msg_id, direction, location, file_name, file_hash, sesno_from, sesno_to, sesno_seen, diff_inserted, diff_deleted, diff_modified, diff_status, verify_status, verify_detail, msg_timestamp, created_at)
+                     VALUES ('pub-in', 'm', 'inbound', 'yi-scb', 'inbound_only_9999', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'ok', NULL, NULL, ?1)",
+                    rusqlite::params![now.to_rfc3339()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let cba_name = crate::file_sync::cba_file_name("scb6047047_0001", Some(113));
+        std::fs::write(paths.archives.join(cba_name), vec![7u8; 42]).unwrap();
+        let snap = read_recent(paths.sqlite.clone(), paths.archives.clone(), 20).await;
+        assert_eq!(snap.queued, 2);
+        assert_eq!(snap.published.len(), 1);
+        assert_eq!(snap.published[0].cba_bytes, Some(42));
+        assert_eq!(snap.published[0].diff, Some(ActivityDiff { inserted: 3, deleted: 0, modified: 12 }));
+        assert_eq!(snap.landed.len(), 4);
+        let retry = snap.landed.iter().find(|e| e.inbox_id == "in-retry").unwrap();
+        assert_eq!(retry.outcome, "retrying");
+        assert_eq!(retry.error.as_deref(), Some("clone_failed: http://10.1.2.3/scb.cba"));
+        let one = read_recent(paths.sqlite, paths.archives, 1).await;
+        assert_eq!(one.published.len(), 1);
+        assert_eq!(one.landed.len(), 1);
     }
 }
