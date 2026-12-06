@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use aios_core::data_center::DataCenterRecordOperate;
@@ -159,6 +159,41 @@ pub(crate) fn model_plan_base_on_chain(
         .filter(|sesno| *sesno <= base)
         .max()
         .unwrap_or(base))
+}
+
+fn resolve_apply_base_sesno(
+    requested_start: &i32,
+    model_floor: Option<i32>,
+    precomputed_base_sesno: Option<u32>,
+    frozen: Option<&crate::data_interface::frozen_source::FrozenSource>,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<u32> {
+    let arithmetic_base = model_plan_base_sesno(*requested_start, model_floor);
+    let base_sesno = match precomputed_base_sesno {
+        Some(base) => base,
+        None => match frozen {
+            Some(frozen) => {
+                let chain: Vec<u32> = frozen
+                    .session_chain()?
+                    .iter()
+                    .map(|stamp| stamp.sesno)
+                    .collect();
+                model_plan_base_on_chain(&chain, *requested_start, model_floor)
+                    .map_err(anyhow::Error::msg)?
+            }
+            None => arithmetic_base,
+        },
+    };
+    if base_sesno != arithmetic_base {
+        let note = format!(
+            "窗口左端 {} 之前的会话已被 MERGE CHANGES 并掉，模型计划基锚取留存会话 {base_sesno}\
+             （与数据窗同锚）",
+            requested_start
+        );
+        println!("  [MERGE] {note}");
+        warnings.push(note);
+    }
+    Ok(base_sesno)
 }
 
 impl IncrResult {
@@ -923,6 +958,49 @@ impl IncrementPipeline {
             .await
     }
 
+    /// 单库预收集窗口的直入执行通道（不构造多文件 `IndexMap` 且允许复用上游已解析的 `base_sesno`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn apply_one_precollected_in(
+        &self,
+        env: TaskEnv<'_>,
+        path: &Path,
+        basic_info: &DbFileHeader,
+        requested_range: RangeInclusive<i32>,
+        db_type: &str,
+        precollected: (RangeInclusive<i32>, CollectedWindow),
+        model_floor: Option<i32>,
+        precomputed_base_sesno: Option<u32>,
+    ) -> IncrResult {
+        let mut result = IncrResult::default();
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        if !crate::data_interface::increment_manager::is_pdms_db_file_name(file_name) {
+            result.warnings.push(format!("skip copy file: {}", path.display()));
+            return result;
+        }
+        let path_buf = path.to_path_buf();
+        let (outcome, warnings) = self
+            .apply_one(
+                env,
+                &path_buf,
+                basic_info,
+                requested_range,
+                db_type,
+                Some(precollected),
+                model_floor,
+                precomputed_base_sesno,
+            )
+            .await;
+        result.warnings.extend(warnings);
+        match outcome {
+            Ok(success) => result.successes.push(success),
+            Err(e) => result.errors.push(IncrFileError {
+                path: path_buf,
+                error: e.to_string(),
+            }),
+        }
+        result
+    }
+
     /// [`Self::apply_with_precollected`] 在给定任务环境里的版本：落库、收口、工程名与
     pub(crate) async fn apply_with_precollected_in(
         &self,
@@ -959,6 +1037,7 @@ impl IncrementPipeline {
                     &db_type,
                     handed_in,
                     model_floor,
+                    None,
                 )
                 .await;
             result.warnings.extend(warnings);
@@ -976,6 +1055,7 @@ impl IncrementPipeline {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_one(
         &self,
         env: TaskEnv<'_>,
@@ -985,6 +1065,7 @@ impl IncrementPipeline {
         db_type: &str,
         precollected: Option<(RangeInclusive<i32>, CollectedWindow)>,
         model_floor: Option<i32>,
+        precomputed_base_sesno: Option<u32>,
     ) -> (anyhow::Result<IncrFileSuccess>, Vec<String>) {
         let mut warnings = Vec::new();
         let outcome = async {
@@ -995,47 +1076,26 @@ impl IncrementPipeline {
         // 崩溃恢复不在这一层了（ADR-072 D1）：从前这里先读 `increment_update_attempt`，
         let _ = &path_text;
         // 采信判定见 `accept_handed_in_window`；复用时 `timings.collect`
-        let collected = match accept_handed_in_window(precollected, &requested_range) {
-            Some(collected) => collected,
-            None => {
-                let start = Instant::now();
-                let collected = Self::collect_window(path, requested_range.clone())?;
-                timings.collect += start.elapsed();
-                collected
-            }
-        };
+        let (collected, handed_in_accepted) =
+            match accept_handed_in_window(precollected, &requested_range) {
+                Some(collected) => (collected, true),
+                None => {
+                    let start = Instant::now();
+                    let collected = Self::collect_window(path, requested_range.clone())?;
+                    timings.collect += start.elapsed();
+                    (collected, false)
+                }
+            };
         // 口径 warning 必须先于任何可能失败的计划 I/O 进入旁路；
         warnings.extend(collected.warnings.iter().cloned());
 
-        // Direct DESI uses the same file-pinned S→T root planner as the
-        // live e3d-model parity test.  Other modes retain the established
-        // CATA temporarily keeps its isolated ref_rev cascade planner.
-        let arithmetic_base = model_plan_base_sesno(*requested_range.start(), model_floor);
-        // MERGE CHANGES（CT-W6 / INC-T04）：基锚要落在文件会话链上，规则见 `model_plan_base_on_chain`。
-        // 水位被并掉的库由执行体在冻结点判整库重建（`manual_update::merged_watermark_wipe_reason`，
-        let base_sesno = match collected.frozen.as_ref() {
-            Some(frozen) => {
-                let chain: Vec<u32> = frozen
-                    .session_chain()?
-                    .iter()
-                    .map(|stamp| stamp.sesno)
-                    .collect();
-                let base =
-                    model_plan_base_on_chain(&chain, *requested_range.start(), model_floor)
-                        .map_err(anyhow::Error::msg)?;
-                if base != arithmetic_base {
-                    let note = format!(
-                        "窗口左端 {} 之前的会话已被 MERGE CHANGES 并掉，模型计划基锚取留存会话 {base}\
-                         （与数据窗同锚）",
-                        requested_range.start()
-                    );
-                    println!("  [MERGE] {note}");
-                    warnings.push(note);
-                }
-                base
-            }
-            None => arithmetic_base,
-        };
+        let base_sesno = resolve_apply_base_sesno(
+            requested_range.start(),
+            model_floor,
+            handed_in_accepted.then_some(precomputed_base_sesno).flatten(),
+            collected.frozen.as_ref(),
+            &mut warnings,
+        )?;
         let mut model_plan = StageTimings::measure(
             &mut timings.plan,
             crate::data_interface::window_root_plan::build_effective_model_update_plan(
@@ -2010,21 +2070,12 @@ mod cache_tests {
         assert_eq!(model_plan_base_on_chain(&chain, 1, None), Ok(0));
         assert_eq!(model_plan_base_on_chain(&[76, 77], 76, None), Ok(75));
 
-        assert!(
-            apply_one_body().contains("model_plan_base_on_chain(&chain"),
-            "apply_one 的基锚必须过 model_plan_base_on_chain"
+        let mut warnings = Vec::new();
+        assert_eq!(
+            resolve_apply_base_sesno(&76, None, Some(2), None, &mut warnings).unwrap(),
+            2
         );
-        let executor = include_str!("manual_update.rs")
-            .split_once("pub(crate) async fn execute_one_dbnum(")
-            .expect("execute_one_dbnum must exist")
-            .1.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            executor.contains(
-                "model_base_sesno: Some( chain_sesnos .as_deref() .and_then(|chain| { \
-                 crate::data_interface::increment_pipeline::model_plan_base_on_chain("
-            ),
-            "回执的模型左端必须从冻结点读到的会话链、过 model_plan_base_on_chain 算"
-        );
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]

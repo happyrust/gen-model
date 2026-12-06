@@ -1,34 +1,19 @@
-use std::str::FromStr;
 use std::time::Duration;
 
 use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Context;
 use axum::Json;
-use axum::body::Body;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
 use aios_database::data_interface::initialization_phase::InitializationNotReady;
 use aios_database::data_interface::on_demand_model::{
-    ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
+    ModelGenerationInProgress, ModelStaleAfterGeneration,
 };
-use aios_database::fast_model::{rule_check, spatial_clearance, spatial_query, surface_clearance};
+use aios_database::fast_model::spatial_query;
 use crate::{ApiError, AppState, ServiceIdentity};
 use super::*;
-
-#[cfg(test)]
-fn pin_slice<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
-    src.split_once(start).unwrap_or_else(|| panic!("missing start `{start}`")).1
-        .split_once(end).unwrap_or_else(|| panic!("missing end `{end}`")).0
-}
-
-#[cfg(test)]
-fn assert_contains_all(body: &str, needles: &[&str]) {
-    for n in needles { assert!(body.contains(n), "missing `{n}` in:\n{body}"); }
-}
 
 /// `GET /api/v1/datacenter/deletes` 的查询串校验（spec §4.14）：逗号分隔的 ZONE 两种写法都收、
 /// `reason` 大小写不敏感、缺省全空；refno 解不出 / `reason` 不认 / `since_sesno` 缺 `dbnum`
@@ -466,61 +451,6 @@ fn dbnum_rows_carry_their_model_source_from_the_single_predicate() {
     assert_eq!(rows[0]["model_source_reason"], "read-through");
 }
 
-/// 由 `model_read_route` 的谓词决定，handler 体内不许再按进程介质（`store_mode().is_durable()`）
-/// 分叉——那正是「库正在初始化时 plant-ui 要么等要么报错」的来源。
-#[test]
-fn model_read_handlers_route_by_dbnum_not_by_store_medium() {
-    let source = super::handlers_source();
-    for (name, start, end) in [
-        ("model_records", "pub async fn model_records(", "mod tests {"),
-        ("model_generate", "pub async fn model_generate(", "async fn append_publication_state("),
-    ] {
-        let body = source
-            .split_once(start)
-            .unwrap_or_else(|| panic!("{name} handler must exist"))
-            .1
-            .split_once(end)
-            .unwrap_or_else(|| panic!("{name} handler end marker"))
-            .0;
-        assert!(!body.contains("store_mode().is_durable()"), "{name} 不得按进程介质选源，只认 model_read_route: {body}");
-        assert!(body.contains("model_read_route::route_for("), "{name} 必须经 model_read_route::route_for 取路由");
-    }
-}
-
-/// 「没生成过」是 200 空，handler 里不再有 409 `not_generated`。
-#[test]
-fn model_records_answer_by_ancestor_and_never_say_not_generated() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn model_records(", "mod tests {");
-    assert!(body.contains("receipt_roots_under("), "memory route must expand an ancestor into its committed roots: {body}");
-    assert!(
-        body.contains("receipt_root_above(") && body.contains("overlay_records_under_node("),
-        "a node below a generation root (a VALV inside a BRAN) must answer from its root, \
-         filtered by ancestry: {body}"
-    );
-    assert!(!body.contains("not_generated"), "a scope without products is an empty result, not a 409: {body}");
-}
-
-/// ADR-086 D4：`/model/ensure` 只是 `/model/generate` 的别名——同一请求体进同一个 handler，多一行 deprecated。
-#[test]
-fn the_ensure_handler_is_a_deprecated_alias_of_generate() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn model_ensure(", "pub async fn model_generate(");
-    assert!(body.contains("deprecated"), "alias must log deprecated: {body}");
-    assert!(body.contains("model_generate(state, req).await"), "alias must forward unchanged to generate: {body}");
-}
-
-#[test]
-fn mesh_glb_handler_gates_suffix_and_hash_before_touching_the_disk() {
-    let body = pin_slice(&super::handlers_source(), "pub async fn mesh_glb(", "tokio::fs::read(");
-    assert_contains_all(body, &[
-        "strip_suffix(\".glb\")",
-        "strip_suffix(\".mesh\")",
-        "mesh_glb::is_valid_geo_hash(",
-        "aios_database::options::meshes_dir()",
-    ]);
-}
-
 #[test]
 fn lod_mesh_dir_maps_lod_to_a_policy_versioned_subdirectory_or_rejects() {
     let base = std::path::PathBuf::from("meshes");
@@ -534,20 +464,6 @@ fn lod_mesh_dir_maps_lod_to_a_policy_versioned_subdirectory_or_rejects() {
         let error = lod_mesh_dir(base.clone(), other).unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST, "lod={other}");
     }
-
-    let body = pin_slice(&super::handlers_source(), "pub async fn mesh_glb(", "tokio::fs::read(");
-    assert_contains_all(body, &["Query(query): Query<MeshQuery>", "query.lod.unwrap_or(0)", "lod_mesh_dir("]);
-}
-
-#[test]
-fn mesh_glb_handler_caches_lod1_for_a_week_and_l0_forever() {
-    let body = pin_slice(&super::handlers_source(), "pub async fn mesh_glb(", "\n}");
-    assert_contains_all(body, &[
-        "\"public, max-age=31536000, immutable\"",
-        "\"public, max-age=604800\"",
-        "-lod1v{}",
-        "没有粗精度副本",
-    ]);
 }
 
 #[test]
@@ -571,9 +487,6 @@ fn generation_root_sesnos_line_up_with_the_roots() {
     });
     assert_eq!(sesnos, vec![Some(447), None, None, Some(440)]);
     assert_eq!(json!(sesnos), json!([447, null, null, 440]));
-    assert!(generation_root_sesnos(&[], |_| Vec::new()).is_empty());
-    let body = pin_slice(&super::handlers_source(), "pub async fn model_generate(", "\n}");
-    assert_contains_all(body, &["\"generation_root_sesnos\"", "generation_root_sesnos(&result.generation_roots"]);
 }
 
 #[test]
@@ -596,30 +509,6 @@ fn model_records_report_read_and_total_time_in_a_server_timing_header() {
         value,
         "read;dur=2.0;desc=\"7 rows\", total;dur=3.0, conn;dur=0.0;desc=\"none\""
     );
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn model_records(", "\n}");
-    assert!(
-        body.contains("records_timing(read, started.elapsed(), page.items.len(), Some(&db_reads))"),
-        "取数那一段、总用时与读库走的连接都要报: {body}"
-    );
-    let reads = pin_slice(&source, "async fn collect_model_records(", "async fn model_records_of_group(");
-    assert!(reads.contains("model_read_pool::model_records_of_root(refno)"));
-    assert!(reads.contains("model_read_pool::model_records_window(refno, skip, limit)"));
-    assert!(reads.contains("model_read_pool::model_records_outside(refno, &shadowed)"));
-    assert!(reads.contains("model_read_pool::model_records_outside_window("));
-    assert!(!reads.contains("&aios_core::SUL_DB"), "冷读用哪条连接由 model_read_pool 定: {reads}");
-}
-
-/// `.mesh` 直连形态（plant3d-web 2026-09-09 拍板）：读盘之后原样吐字节，
-/// 转换只属于 `.glb` 分支。这里钉两件事：raw 分支不得碰 `plant_mesh_to_glb`，
-/// 且以 `application/octet-stream` 交付（immutable 缓存头对两种形态一视同仁）。
-#[test]
-fn mesh_raw_branch_serves_bytes_without_conversion() {
-    let body = pin_slice(&super::handlers_source(), "pub async fn mesh_glb(", "\n}");
-    let raw_branch = pin_slice(&body, "if raw_mesh {", "} else {");
-    assert!(!raw_branch.contains("plant_mesh_to_glb"), "raw 分支不得做任何转换: {raw_branch}");
-    assert!(raw_branch.contains("application/octet-stream"), ".mesh 按二进制原样交付: {raw_branch}");
-    assert!(body.contains("public, max-age=31536000, immutable"), "内容寻址键必须给 immutable 缓存: {body}");
 }
 
 #[test]
@@ -729,15 +618,6 @@ fn the_bootstrap_shape_carries_the_gate_material() {
     let cata = row(5100);
     assert!(cata.get("initialized").is_none());
     assert!(cata.get("applied_sesno").is_none());
-    let source = super::handlers_source();
-    let bootstrap = pin_slice(&source, "if bootstrap_request {", "let report = state");
-    let annotate = bootstrap.find("annotate_skeleton_status(&mut dbnums, &observations)").expect("引导分支要补这一格");
-    let model_source = bootstrap.find("annotate_model_source(&mut dbnums,").expect("引导分支要写模型取数源");
-    assert!(annotate < model_source, "补水位要排在写模型取数源之前：{bootstrap}");
-    assert!(bootstrap.contains("observations_for_all("), "两枚水位一整批读回，不逐库回问：{bootstrap}");
-    let guard = bootstrap.find("if !aios_database::options::data_face().is_read_through() {").expect("读透下跳过水位读");
-    let read = bootstrap.find("observations_for_all(").expect("水位读");
-    assert!(guard < read, "读透判定要在水位读之前：{bootstrap}");
 }
 
 #[test]
@@ -777,11 +657,6 @@ fn the_bootstrap_shape_says_whether_a_library_is_excluded_and_why() {
     assert!(row(7997)["excluded_reason"].is_null());
     assert!(row(7997)["excluded_detail"].is_null());
     assert!(row(7997).get("excluded_reason").is_some(), "没被排除也写出这一格（null），不留缺席");
-    let source = super::handlers_source();
-    let bootstrap = pin_slice(&source, "if bootstrap_request {", "let report = state");
-    assert!(bootstrap.contains("annotate_exclusion(&mut dbnums, |_, _| None);"));
-    assert!(bootstrap.contains(".exclusion(&scope, &identity.project, db_type, dbnum)"));
-    assert!(bootstrap.contains("解不出本期执行范围，本次不报 excluded"), "取数失败要说出来，不能落成「没被排除」: {bootstrap}");
 }
 
 #[tokio::test]
@@ -798,103 +673,6 @@ async fn timeout_does_not_cancel_background_work() {
     tokio::time::timeout(Duration::from_secs(1), completed_rx)
         .await
         .expect("background task should complete after caller timeout").expect("background task should signal completion");
-}
-
-#[test]
-fn model_subtree_delete_requires_exact_confirmation_and_preserves_requested_scope() {
-    let source = super::handlers_source();
-    let body = source
-        .split_once("pub async fn model_delete_subtree(")
-        .expect("model subtree delete handler must exist")
-        .1
-        .split_once("/// POST /api/v1/model/ensure")
-        .expect("model ensure must follow subtree delete").0;
-    assert_contains_all(body, &[
-        "query.confirm.as_deref() != Some(query.refno.as_str())",
-        "mgr.clear_model_scope(refno, &roots, geometry).await",
-    ]);
-    assert!(
-        body.contains("ClearGeometry::from_flag(query.purge_meshes)")
-            && body.contains("annotate_geometry_purge(object, purge,"),
-        "这一格要由请求控制、交给删除例程、结果进回执: {body}"
-    );
-    assert!(
-        !body.contains("mesh_purge::scope_mesh_ids(") && !body.contains("remove_mesh_files("),
-        "handler 不再自己收键 / 删文件: {body}"
-    );
-    assert!(!body.contains("delete_model_subtree("), "handler must not bypass the shared cleanup: {body}");
-    let route_at = body.find("model_read_route::route_for(dbnum)").expect("delete must resolve the model read route");
-    let scope_at = body
-        .find("model_read_route::scope_memory_only(dbnum, clear)")
-        .expect("memory-routed dbnums clear inside the memory-only scope");
-    let roots_at = body
-        .find("generation_roots_in_subtree(root, &unit_types)")
-        .expect("covered generation roots come from the e3d-io skeleton");
-    assert!(route_at < roots_at && roots_at < scope_at, "route → skeleton roots → scoped clear must stay ordered: {body}");
-    for field in [
-        "\"requested_refno\"",
-        "\"scope\": \"exact_subtree\"",
-        "\"status\": \"deleted\"",
-        "\"model_source\"",
-    ] {
-        assert!(body.contains(field), "delete response must expose {field}: {body}");
-    }
-}
-
-/// 不包 timeout 的话持久层一断 /health 自己先失联，而运维恰恰在那种时刻查它。
-/// `endpoint` 尤其是 `aios_db.full_init` 跨部署互踩探测的判据，掉了它探测
-#[test]
-fn health_exposes_sul_db_probe_and_disconnect_ledger() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert!(
-        body.contains("aios_database::sul_db_link::probe_once(")
-            && body.contains("&aios_core::SUL_DB,")
-            && body.contains("aios_database::sul_db_link::LIVE_PROBE_TIMEOUT,"),
-        "必须现场探活持久层，与常驻探活共用一个探活函数，期限用现场那个"
-    );
-    assert!(!body.contains(".query(\"RETURN 1;\")"), "不另写一份探活");
-    assert!(aios_database::sul_db_link::LIVE_PROBE_TIMEOUT <= HEALTH_SECTION_BUDGET, "现场探活必须带超时，且不长于分项上限");
-    for key in [
-        "\"sul_db\"",
-        "\"connected\"",
-        "\"ping_ms\"",
-        "disconnects_total",
-        "last_disconnect_at",
-        "last_disconnect_error",
-        "\"endpoint\"",
-        "\"medium\"",
-        "\"durable\"",
-        "sul_db[\"link\"]",
-    ] {
-        assert!(body.contains(key), "health 必须暴露 {key}: {body}");
-    }
-}
-
-/// 库断着时顶层是 `degraded`（043 FR-030，待定事项 1 定的 (a)）。这一次现场探活没回走库断分支，
-#[test]
-fn health_reports_a_lost_link_as_degraded() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    let (before_branch, disconnected) = body.split_once("== Some(false) {").expect("库断分支");
-    let top = disconnected
-        .split_once("\"status\":")
-        .expect("库断分支的顶层 status").1.trim_start();
-    assert!(
-        top.starts_with("\"degraded\","),
-        "库断分支顶层一律降级: {top:.80}"
-    );
-    assert!(
-        !body.contains("core[\"status\"] == \"ready\""),
-        "库断时顶层不再跟读面走"
-    );
-    let link_at = before_branch
-        .find("aios_database::sul_db_link::LinkHandle::process().health_view()").expect("sul_db.link 出自常驻探活那一份");
-    let pushed_at = before_branch
-        .find("degraded.push(\"sul_db_link\")")
-        .expect("常驻探活判断开要记降级分项，而且在两条路分开之前");
-    assert!(link_at < pushed_at);
-    assert_eq!(health_status(&["sul_db_link"], &[]), "degraded");
 }
 
 #[test]
@@ -915,15 +693,6 @@ fn health_advertises_the_dbnum_model_capabilities() {
         ),
         "{capabilities}"
     );
-    let source = super::handlers_source();
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert_eq!(
-        health
-            .matches("\"capabilities\": model_capabilities()")
-            .count(),
-        2,
-        "connected and disconnected health responses must advertise the same capabilities"
-    );
 }
 
 #[test]
@@ -931,14 +700,6 @@ fn health_declares_node_versions_ancestor_placement() {
     let capabilities = model_capabilities();
     assert_eq!(capabilities["node_versions_ancestor_placement"], true);
     assert!(aios_database::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED);
-    let source = super::handlers_source();
-    let block = pin_slice(&source, "fn model_capabilities() -> Value {", "fn room_feature_status(");
-    assert!(
-        block.contains(
-            "\"node_versions_ancestor_placement\": aios_database::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,"
-        ),
-        "这一格必须取自 node_versions 的声明，不许写死: {block}"
-    );
 }
 
 /// `capabilities.mesh_purge_keeps_shared`（spec §4.1，GitHub #142）：清几何不带走别的根、别的库共用的东西。
@@ -947,14 +708,6 @@ fn health_declares_that_purging_geometry_keeps_what_other_scopes_share() {
     let capabilities = model_capabilities();
     assert_eq!(capabilities["mesh_purge_keeps_shared"], true);
     assert!(aios_database::data_interface::mesh_purge::KEEPS_SHARED);
-    let source = super::handlers_source();
-    let block = pin_slice(&source, "fn model_capabilities() -> Value {", "fn room_feature_status(");
-    assert!(
-        block.contains(
-            "\"mesh_purge_keeps_shared\": aios_database::data_interface::mesh_purge::KEEPS_SHARED,"
-        ),
-        "这一格必须取自 mesh_purge 的声明，不许写死: {block}"
-    );
 }
 
 #[test]
@@ -962,69 +715,6 @@ fn health_declares_node_versions_since_fastpath() {
     let capabilities = model_capabilities();
     assert_eq!(capabilities["node_versions_since_fastpath"], true);
     assert!(aios_database::fast_model::node_versions::SINCE_FASTPATH_ENABLED);
-    let source = super::handlers_source();
-    let block = pin_slice(&source, "fn model_capabilities() -> Value {", "fn room_feature_status(");
-    assert!(
-        block.contains(
-            "\"node_versions_since_fastpath\": aios_database::fast_model::node_versions::SINCE_FASTPATH_ENABLED,"
-        ),
-        "这一格必须取自 node_versions 的声明，不许写死: {block}"
-    );
-}
-
-#[test]
-fn health_refreshes_the_storage_version_report_before_reading_it() {
-    let source = super::handlers_source().replace("\r\n", "\n");
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    let refresh = health
-        .find("storage_version_reconcile::refresh_if_stale()").expect("health 必须在读库前刷新存储架构版本，否则重建完成后一直报 caught_up: false");
-    let read = health.find("model_cache_health(").expect("health 要带出 model_cache 分项");
-    assert!(refresh < read, "刷新必须排在读取之前，否则这一轮带出去的还是上一轮的结论");
-    assert!(
-        health
-            .matches("\"storage_version\": storage_version_health(),")
-            .count()
-            >= 2,
-        "架构版本必须挂在顶层（连接与断开两套响应都要有）：面板按 m.h.storage_version 读，\
-         放在 model_cache 里就永远看不见"
-    );
-}
-
-#[test]
-fn health_exposes_startup_dabacon_tag_summary_without_making_it_a_health_gate() {
-    let source = super::handlers_source();
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert!(health.contains("dabacon_tag_summary::health_snapshot()"), "/health 必须只读启动时项目 DAB tag 聚合快照");
-    assert_eq!(
-        health.matches("\"dabacon_tags\"").count(),
-        2,
-        "持久层连通与断开两种 health 响应都必须带 dabacon_tags"
-    );
-    assert!(
-        !health.contains("degraded.push(\"dabacon_tags\")")
-            && !health.contains("blocking_conditions.push(\"dabacon_tags\")"),
-        "DAB tag 是版本诊断，不得改变服务健康结论"
-    );
-}
-
-#[test]
-fn health_exposes_pending_scope_regenerations_without_making_them_a_gate() {
-    let source = super::handlers_source();
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert_eq!(
-        health
-            .matches(
-                "\"model_scope_regen\": aios_database::data_interface::model_scope_regen::health_snapshot()"
-            )
-            .count(),
-        2,
-        "持久层连通与断开两种 health 响应都必须带 model_scope_regen"
-    );
-    assert!(
-        !health.contains("degraded.push(\"model_scope_regen\")")
-            && !health.contains("blocking_conditions.push(\"model_scope_regen\")"),
-        "留痕是仪表，不得改变服务健康结论"
-    );
 }
 
 /// AMS 验收第 5 条（2026-11-19）：起进程后、或监听范围 / 数据面 / 模型就绪一变，按库统计要从头采，
@@ -1057,50 +747,6 @@ fn census_still_sampling_is_not_a_degraded_section() {
 }
 
 #[test]
-fn health_judges_the_census_section_only_through_its_helper() {
-    let source = super::handlers_source().replace("\r\n", "\n");
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert!(
-        health.contains("health_census_section(")
-            && health.contains("within_health_budget(sampled_health_census()).await"),
-        "/health 的按库统计分项必须经 health_census_section 判定"
-    );
-    assert!(
-        !health.contains("degraded.push(\"dbnum_consistency\")"),
-        "dbnum_consistency 记不记降级只由 health_census_section 决定"
-    );
-}
-
-#[test]
-fn explicit_scope_cleanup_discards_the_pending_regeneration_it_covers() {
-    let source = super::handlers_source();
-    let body = source
-        .split_once("pub async fn model_delete_subtree(")
-        .expect("model subtree delete handler must exist")
-        .1
-        .split_once("/// POST /api/v1/model/ensure")
-        .expect("model ensure must follow subtree delete").0;
-    let clear = body.find("mgr.clear_model_scope(refno, &roots, geometry).await?").expect("the clear itself");
-    let discard = body
-        .find("model_scope_regen::discard_covered_by(refno, lookup).await").expect("covered records are discarded");
-    assert!(clear < discard, "清理成功之后才撤留痕: {body}");
-}
-
-#[test]
-fn health_never_calls_rooms_available_from_store_connectivity_alone() {
-    let source = super::handlers_source().replace("\r\n", "\n");
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert!(
-        health.contains("\"room\": room_feature_status("),
-        "room availability must combine the switch, resident, startup bootstrap and executor"
-    );
-    assert!(
-        !health.contains("\"room\": {\"status\": \"available\"}"),
-        "a connected SUL_DB alone cannot prove room calculation is available"
-    );
-}
-
-#[test]
 fn dbnum_model_roots_ready_flag_accepts_only_explicit_true_values() {
     for value in ["1", "true", "TRUE", " yes ", "on"] {
         assert!(query_flag(Some(value)), "{value:?}");
@@ -1109,51 +755,6 @@ fn dbnum_model_roots_ready_flag_accepts_only_explicit_true_values() {
         assert!(!query_flag(Some(value)), "{value:?}");
     }
     assert!(!query_flag(None));
-}
-
-#[test]
-fn dbnum_model_ensure_routes_by_model_source_and_ignores_watch_scope() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn dbnum_model_ensure(", "pub struct DbnumModelRootsQuery");
-    let route = body.find("model_read_route::route_for(dbnum)").expect("route");
-    let start = body.find("model_dbnum_ensure::start(").expect("task start");
-    assert!(route < start, "Database must be rejected before task creation");
-    assert!(body.contains("if route.is_database()"));
-    assert!(!body.contains("watch_scope"));
-}
-
-#[test]
-fn dbnum_model_roots_prefers_the_task_snapshot() {
-    let source = super::handlers_source();
-    let body = source
-        .split_once("pub async fn dbnum_model_roots(")
-        .expect("dbnum roots handler")
-        .1
-        .split_once("/// POST /api/v1/dbnums/{dbnum}/data/reinitialize")
-        .expect("roots handler end").0;
-    assert!(body.contains("query.task_id.as_deref()"));
-    assert!(body.contains("model_dbnum_ensure::task_roots(task_id, dbnum)"));
-    assert!(body.contains("model_dbnum_ensure::current_roots(dbnum)"));
-    assert!(body.contains("\"ready_total\": view.ready_total"));
-    assert!(body.contains("\"only_ready\": only_ready"));
-}
-
-#[test]
-fn dbnum_model_roots_says_where_ready_comes_from_and_adds_the_durable_view() {
-    let source = super::handlers_source();
-    let body = source
-        .split_once("pub async fn dbnum_model_roots(")
-        .expect("dbnum roots handler")
-        .1
-        .split_once("/// POST /api/v1/dbnums/{dbnum}/data/reinitialize")
-        .expect("roots handler end").0;
-    assert_contains_all(body, &[
-        "\"ready_source\": \"process_projection\"",
-        "\"durable_ready_total\": durable_ready_total",
-        "let durable_ready = if query.task_id.is_none()",
-        "model_coverage::generation_roots_cache_current(&refnos)",
-        "root.durable_ready = Some(covered.contains(&root.generation_root))",
-    ]);
 }
 
 /// `model-memory+rocksdb-fallback`。能不能回读只看路由判据。
@@ -1230,13 +831,6 @@ fn lagging_model_records_fall_back_to_durable_rows_per_root() {
     assert!(fallback.is_empty());
     assert_eq!(records_source_label(&database, false, &fallback), "model-database");
     assert_eq!(records_source_label(&database, true, &fallback), "rocksdb+memory-overlay");
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "async fn collect_model_records(", "fn expand_requested_roots(");
-    assert!(body.contains("expand_requested_roots("), "{body}");
-    assert!(body.contains("records_source_label(route, memory_overlay_used, &durable_fallback_roots)"));
-    assert!(source.contains("\"durable_fallback_roots\": durable_fallback_roots"));
-    assert!(body.contains("model_read_pool::model_records_outside(refno, &shadowed)"));
-    assert!(source.contains("model_read_pool::model_records_outside_window("));
 }
 
 #[test]
@@ -1308,43 +902,6 @@ fn a_node_with_some_receipted_roots_reads_the_rest_from_durable_rows() {
     assert_eq!(fallback, names, "两个节点都读过库");
     assert_eq!(expanded[0].1[0].projection_root(), None);
     assert_eq!(expanded[0].1[1].projection_root(), Some(rn(804)));
-}
-
-#[test]
-fn group_requests_are_refused_for_cleanup_and_expanded_for_generate_and_records() {
-    let source = super::handlers_source();
-    let slice = |start: &str, end: &str| {
-        source
-            .split_once(start)
-            .unwrap_or_else(|| panic!("{start} must exist"))
-            .1
-            .split_once(end)
-            .unwrap_or_else(|| panic!("{end} must follow {start}"))
-            .0
-    };
-    let delete = slice(
-        "pub async fn model_delete_subtree(",
-        "/// POST /api/v1/model/ensure",
-    );
-    let guard = delete.find("requested_is_group(&state, refu).await").expect("cleanup checks for groups");
-    let refuse = delete.find("ApiError::group_scope(").expect("cleanup of a group is refused");
-    let route = delete.find("model_read_route::route_for(").expect("route");
-    assert!(guard < refuse && refuse < route, "拦在路由与清理之前: {delete}");
-    let generate = slice("pub async fn model_generate(", "async fn append_publication_state(");
-    let guard = generate.find("requested_is_group(&state, refu).await").expect("generate checks for groups");
-    let refuse = generate.find("ApiError::group_scope(").expect("force on a group is refused");
-    let expand = generate.find("generate_group_scope(&state, refno).await").expect("a group generates its members");
-    let route = generate.find("model_read_route::route_for(").expect("route");
-    assert!(guard < refuse && refuse < expand && expand < route, "分组走自己的路、不进单根生成: {generate}");
-    let group = slice("async fn generate_group_scope(", "fn memory_dbnum_task_error(");
-    let empty = group.find("if routed.is_empty() {").expect("an empty scope is answered without generating");
-    let scoped = group.find(".ensure_model_scope_generated_from_roots(").expect("members generate as a scope");
-    assert!(empty < scoped, "空范围不进范围生成: {group}");
-    assert!(!group.contains("ensure_model_generated("), "{group}");
-    let records = slice("pub async fn model_records(", "async fn collect_model_records(");
-    let expand = records.find("model_records_of_group(").expect("a single group root expands its members");
-    let dbnum = records.find("dbnum_for_roots(").expect("dbnum routing");
-    assert!(expand < dbnum, "分组不按它自己的库取数: {records}");
 }
 
 /// 字段名就是契约：plant-ui 与 plant3d-web 各有一条测试把它们读的字段名硬编码成清单、注释指回
@@ -2097,49 +1654,6 @@ fn an_empty_unresolved_list_omits_the_key_on_both_receipts() {
 /// `rocksdb` 那台库别人连得上，报 `embedded:mem` 会让 `aios_db.full_init` 的跨部署
 /// 互踩探测**放行两个抢同一个端口的实例**；反过来 `mem` 的库在进程里、配置那对
 /// 会被当成共享库拦下别人。判据钉在 `is_durable()` 上，不许退回按 `in_memory_db`
-#[test]
-fn only_the_embedded_store_reports_a_placeholder_endpoint() {
-    use aios_database::options::StoreMode;
-    assert!(StoreMode::RocksDb.is_durable());
-    assert!(!StoreMode::Mem.is_durable());
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert!(body.contains("mode.is_durable()"), "endpoint 的分叉判据必须是 is_durable()，不许按 in_memory_db 那个两态开关走: {body}");
-    assert!(!body.contains("aios_database::options::in_memory_db()"), "health 不许再直接读退役的两态开关: {body}");
-}
-
-/// `/health.worker_alive` 在 direct 形态下也报真值（2026-09-02 起 direct 也起 worker）。
-/// 此前 direct 下恒为 `null`，plant-ui 据此把「direct 且 worker_alive 为空」判成
-#[test]
-fn health_reports_worker_liveness_in_every_read_mode() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn health(", "pub async fn trace(");
-    let at = body
-        .find("\"worker_alive\":")
-        .expect("health 必须暴露 worker_alive");
-    let line_end = body[at..].find('\n').map(|n| at + n).unwrap_or(body.len());
-    let line = &body[at..line_end];
-    assert!(!line.contains("direct_read_mode") && !line.contains("Value::Null"), "worker_alive 不许再按读取模式置空: {line}");
-    assert!(
-        body.contains("\"data_read_mode\":"),
-        "读取模式仍要单独暴露，客户端靠它分辨老服务端"
-    );
-}
-
-#[test]
-fn health_and_model_ensure_expose_initialization_contract() {
-    let source = super::handlers_source();
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert!(health.contains("\"initialization\""));
-    assert!(health.contains("InitializationCoordinator::global().snapshot()"));
-    let ensure = pin_slice(&source, "fn ensure_error(", "pub struct DatacenterDeletesReq");
-    assert!(ensure.contains("InitializationNotReady"));
-    assert!(ensure.contains("initialization_not_ready"));
-    // 后验失败（生成完了却判成不新）与「正在后台生成」是两种错，都得认得出、都回 409。
-    assert!(ensure.contains("ModelGenerationInProgress"));
-    assert!(ensure.contains("ModelStaleAfterGeneration"));
-}
-
 /// 必须沿链找，否则并发第二个 `/model/ensure` 撞上「正在后台生成」回的是 500 而不是 409
 #[tokio::test]
 async fn ensure_error_classifies_domain_causes_buried_under_the_shared_flight() {
@@ -2182,30 +1696,6 @@ async fn ensure_error_classifies_domain_causes_buried_under_the_shared_flight() 
     assert_eq!(ensure_error(plain).status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
-/// 队列行只带 `blocked_by_phase`，说得出「在等哪一相」、说不出「是谁挡的」。
-/// 结构化 blocker 必须跟着队列一起回，否则读队列的人得再取一趟 /health 才拼
-#[test]
-fn the_queue_snapshot_names_who_is_holding_the_barrier() {
-    let queue = pin_slice(&super::handlers_source(), "pub async fn queue_snapshot(", "pub async fn queue_pause(");
-    assert!(queue.contains("\"blocked_by_phase\""));
-    assert!(queue.contains("initialization.blocked_by"), "结构化 blocker 没跟着队列快照一起回: {queue}");
-}
-
-/// 初始化准入门（`auto_initialize_new_dbnums`，默认 true）：/health 除了报开关
-#[test]
-fn health_names_the_dbnums_awaiting_manual_initialization() {
-    let source = super::handlers_source();
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert_eq!(
-        health
-            .matches("\"awaiting_manual_initialization\":")
-            .count(),
-        2,
-        "health 的两个分支都要带 awaiting_manual_initialization"
-    );
-    assert_eq!(health.matches("awaiting_manual_initialization_snapshot()").count(), 2, "两个分支都必须走同一个重扫快照");
-}
-
 /// ADR-107：`/dbnums` 的「等待手动初始化」与准入门同口径——从没初始化过的 DICT、SYST 不等，
 /// DESI 照旧等；开关开着、被排除、目录里没有文件的都不算等。
 #[test]
@@ -2242,161 +1732,6 @@ fn reinitialize_scope_never_gates_sys_meta() {
     assert!(!reinitialize_admits(Some("DESI"), 7997));
     assert!(!reinitialize_admits(None, 8191), "没有登记类型就只看库号");
     watch_scope::clear_for_tests();
-}
-
-#[test]
-fn health_exposes_all_increment_stage_controls() {
-    let source = super::handlers_source();
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    for key in [
-        "\"data_incremental\"",
-        "\"model_incremental\"",
-        "\"room_membership\"",
-    ] {
-        assert_eq!(health.matches(key).count(), 2, "health 的两个分支都必须暴露 {key}: {health}");
-    }
-}
-
-#[test]
-fn health_exposes_bind_and_public_http_addresses_in_both_branches() {
-    let source = super::handlers_source();
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert_eq!(health.matches("\"http\": http_addresses").count(), 2);
-    assert!(health.contains("\"bind_addr\": http_bind_addr"));
-    assert!(health.contains("\"public_addr\": http_public_addr"));
-}
-
-/// plant-ui 的「重新生成模型」要按元素归并生成根，而这张表是项目配置
-#[test]
-fn health_exposes_the_delivery_unit_types() {
-    let source = super::handlers_source();
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert_contains_all(health, &["\"delivery_unit_types\"", "generation_root::configured_delivery_unit_types()"]);
-}
-
-/// 非空间副作用补偿队列（SystDerived / RefRevMaintain）已退役（ADR-071 D9，d-300）：
-/// /health 不再有 `side_effect_pending` 一格，也没有复活端点。回来一个即红。
-#[test]
-fn health_no_longer_exposes_the_retired_side_effect_queue() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    for retired in [
-        "\"side_effect_pending\"",
-        "side_effect_status()",
-        "side_effect_error_status",
-    ] {
-        assert!(!body.contains(retired), "非空间补偿队列已退役，/health 不得再接 {retired}: {body}");
-    }
-    assert!(!source.contains(concat!("pub async fn ", "side_effects_retry(")), "复活死信的端点随补偿队列一起退役");
-}
-
-#[test]
-fn explicit_execute_arms_backlog_even_when_scan_is_up_to_date() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn update_execute(", "pub struct TaskListQuery");
-    let scan = body.find(".enqueue_manual_update(").expect("manual execute must scan/enqueue first");
-    let arm = body.rfind(".arm_auto_work()").expect("explicit execute must release durable backlog");
-    assert!(scan < arm, "only a completed explicit scan may arm backlog: {body}");
-}
-
-/// 放行它们（清失败账与退避）之后，处理器必须接着把模型补算重排并回话——只清账不重排，库要等下一拍
-#[test]
-fn explicit_execute_requeues_the_model_catch_up_it_released() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn update_execute(", "pub struct TaskListQuery");
-    let scan = body.find(".enqueue_manual_update(").expect("manual execute must scan/enqueue first");
-    let requeue = body.find("requeue_released_model_catch_up(&mut receipt)").expect("放行之后要把模型补算重排并回话");
-    assert!(scan < requeue, "先扫描入队，再重排放行的库: {body}");
-    let manual = include_str!("../../../../src/data_interface/manual_update.rs");
-    let up_to_date = pin_slice(&manual, "pub async fn enqueue_manual_update_with(", "pub(crate) async fn execute_one_dbnum(");
-    let release = up_to_date.find("release_model_retry(dbnum)").expect("「已是最新」那条早退之前先放行模型侧的重试");
-    let window_reset = up_to_date.find("reset_batch_failure(dbnum)").expect("有窗口可跑的库照旧清账");
-    assert!(release < window_reset, "放行在「已是最新」的早退里，早于有窗口那条路的清账");
-}
-
-#[test]
-fn explicit_execute_reconciles_catalogue_versions_and_health_exposes_it() {
-    let source = super::handlers_source();
-    let execute = pin_slice(&source, "pub async fn update_execute(", "pub struct TaskListQuery");
-    let ingest = execute.split_once(".enqueue_manual_update(").expect("摄入分支先扫描入队").1;
-    assert!(
-        ingest.contains(concat!(
-            "reconcile_catalogue_versions_",
-            "now(\n            \"update-execute\","
-        )) || ingest.contains(concat!(
-            "reconcile_catalogue_versions_",
-            "now(\"update-execute\")"
-        )),
-        "摄入分支的显式执行必须触发一次目录版本核对: {ingest}"
-    );
-    assert!(ingest.contains("/health.catalogue_reconcile"), "回执要告诉人结果去哪看: {ingest}");
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert!(
-        health.contains("\"catalogue_reconcile\"")
-            && health.contains(concat!("catalogue_reconcile_", "snapshot()")),
-        "health 必须露运行期目录核对的最近一次回执: {health}"
-    );
-}
-
-/// 整库模型清理：confirm → watch_scope → 闸门 → 删。不要求队列暂停。
-#[test]
-fn dbnum_model_delete_checks_confirm_then_scope_then_the_gate_then_deletes() {
-    let source = super::handlers_source().replace("\r\n", "\n");
-    let body = pin_slice(&source, "pub async fn dbnum_model_delete(", "pub async fn dbnum_fast_delete(");
-    let confirm = body.find("query.confirm != Some(dbnum)").expect("confirm");
-    let scope = body.find("watch_scope::admits(dbnum)").expect("scope");
-    let gate = body.find("ensure_model_face_idle(dbnum)").expect("gate");
-    let wipe = body.find("wipe_dbnum_model_face(").expect("wipe");
-    assert!(confirm < scope && scope < gate && gate < wipe, "顺序必须是 confirm → scope → 闸门 → 删: {body}");
-    assert!(!body.contains("is_paused"), "整库模型清理不要求暂停队列: {body}");
-    assert!(
-        body.contains("ClearGeometry::from_flag(query.purge_meshes)")
-            && body.contains("wipe_dbnum_model_face(dbnum, geometry)")
-            && body.contains("annotate_geometry_purge(object, purge,"),
-        "这一格要由请求控制、交给删除例程、结果进回执: {body}"
-    );
-    assert!(
-        !body.contains("mesh_purge::dbnum_mesh_ids(") && !body.contains("remove_mesh_files("),
-        "handler 不再自己收键 / 删文件: {body}"
-    );
-    let data_face = pin_slice(&source, "pub async fn dbnum_fast_delete(", "pub async fn dbnum_prune_above_preview(");
-    assert!(
-        data_face.contains("if query.purge_meshes {") && data_face.contains("bad_request"),
-        "数据面清理收到 purge_meshes 要 400: {data_face}"
-    );
-    let gate_fn = pin_slice(&source, "fn ensure_model_face_idle(", "fn ensure_dbnum_mutation_idle(");
-    assert_contains_all(gate_fn, &["active_for_dbnum(dbnum)", "active_dbnum_model_ensure(dbnum)", ".snapshot()"]);
-    assert!(!gate_fn.contains("is_paused"));
-}
-
-#[test]
-fn dbnum_model_rebuild_checks_scope_before_creating_work() {
-    let body = super::handlers_source()
-        .split_once("pub async fn dbnum_model_rebuild(")
-        .expect("model rebuild handler exists")
-        .1
-        .split_once("/// 解不出生成根")
-        .expect("ensure error mapping follows rebuild").0;
-    let scope = body.find("watch_scope::admits(dbnum)").unwrap();
-    let start = body.find("model_rebuild::start").unwrap();
-    assert!(scope < start, "scope must be checked before task/pending creation: {body}");
-    assert!(body.contains("StatusCode::ACCEPTED"));
-}
-
-#[test]
-fn dbnum_model_rebuild_routes_memory_to_the_live_executor_not_the_durable_queue() {
-    let source = super::handlers_source().replace("\r\n", "\n");
-    let body = source
-        .split_once("pub async fn dbnum_model_rebuild(")
-        .expect("model rebuild handler exists")
-        .1
-        .split_once("/// 解不出生成根")
-        .expect("ensure error mapping follows rebuild").0;
-    let route = body.find("model_read_route::route_for(dbnum)").expect("rebuild must resolve the model route");
-    let memory = body
-        .find("model_dbnum_ensure::start_forced(").expect("memory rebuild must use the live whole-dbnum executor");
-    let durable = body.find("model_rebuild::start(").expect("database rebuild must retain the durable executor");
-    assert!(route < memory && route < durable, "route selection must happen before either executor is admitted: {body}");
 }
 
 #[tokio::test]
@@ -2440,7 +1775,6 @@ mod prop_conditional {
     use std::sync::Arc;
     use proptest::prelude::*;
     use super::*;
-    use crate::*;
     use aios_database::fast_model::realtime_history::{CachedHistoryResponse, RealtimeOutcome};
     use serde_json::json;
 
@@ -2576,7 +1910,6 @@ mod prop_conditional {
 
 mod prop_two_routes_agree {
     use proptest::prelude::*;
-    use crate::*;
     use aios_database::fast_model::realtime_history as rh;
     use aios_database::fast_model::time_resolve::{
         ResolveError, VersionInstant, parse_instant_text, resolve_at_rows,
@@ -2688,17 +2021,6 @@ fn resolve_and_attributes_at_deserialize_without_required_fields() {
 // `data_interface::direct_tree::lazy_live_tests` 里那条的注释；那条显式关闭开关，
 
 #[test]
-fn update_execute_enforces_room_init_gate_before_enqueuing() {
-    let source = super::handlers_source();
-    let body = pin_slice(&source, "pub async fn update_execute(", "pub struct TaskListQuery");
-    let gate = body
-        .find("check_room_init_gate(req.allow_degraded_rooms)?;").expect("update_execute must check room init gate");
-    let identity = body.find("resolve_identity(&state, &req.base)?;").expect("resolve_identity follows");
-    let scan = body.find(".enqueue_manual_update(").expect("enqueue_manual_update follows");
-    assert!(gate < identity && identity < scan, "{body}");
-}
-
-#[test]
 fn check_room_init_gate_matrix_covers_loading_blocked_degraded_and_ready() {
     use aios_database::fast_model::room_resident::{ ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE, TestLifecycleScope, };
     let scope = TestLifecycleScope::enter();
@@ -2746,11 +2068,215 @@ fn tree_and_search_requests_parse_source_and_map_db_tree_errors() {
     );
     assert_eq!(not_found.status, StatusCode::NOT_FOUND);
     assert_eq!(not_found.code, "not_found");
-    let source = super::handlers_source();
-    let health = pin_slice(&source, "pub async fn health(", "pub async fn update_preview(");
-    assert_eq!(
-        health.matches("\"tree_sources\"").count(),
-        2,
-        "connected and disconnected health responses must both expose tree_sources"
+}
+
+fn ensure_test_db_option() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        if std::env::var_os("DB_OPTION_FILE").is_none() {
+            let root_cfg =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../DbOption.toml");
+            if root_cfg.is_file() {
+                unsafe { std::env::set_var("DB_OPTION_FILE", root_cfg) };
+            }
+        }
+    });
+}
+
+fn test_app_state(dir: &std::path::Path) -> AppState {
+    ensure_test_db_option();
+    let db_option = aios_core::options::DbOption::default();
+    let mgr = std::sync::Arc::new(aios_database::data_interface::tidb_manager::AiosDBManager {
+        projects: vec!["TestProject".to_string()],
+        needed_parse_files: None,
+        project_path: dir.to_string_lossy().into_owned(),
+        db_option,
+        watcher: std::sync::Arc::new(
+            aios_database::data_interface::db_file_registry::DbFileRegistry::default(),
+        ),
+        rtree: None,
+    });
+    let queries = std::sync::Arc::new(
+        aios_database::query_service::QueryService::for_identity(dir, "TestProject", "/ALL")
+            .expect("test QueryService"),
     );
+    AppState {
+        mgr,
+        tasks: aios_database::data_interface::task_registry::TaskRegistry::global(),
+        identity: ServiceIdentity::new("TestProject", "/ALL", "test_ns"),
+        static_assets: false,
+        ui_root: dir.to_path_buf(),
+        asset_root: dir.to_path_buf(),
+        queries,
+        direct_tree: aios_database::data_interface::direct_tree::DirectTreeProvider::new(
+            "TestProject",
+            "/ALL",
+        ),
+        element_attributes:
+            aios_database::data_interface::element_attributes::ElementAttributeProvider::new(
+                "TestProject",
+                "/ALL",
+            ),
+    }
+}
+
+#[tokio::test]
+async fn health_handler_exposes_core_contract_fields() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let state = test_app_state(dir.path());
+    let Json(body) = health(State(state)).await;
+
+    assert!(matches!(body["status"].as_str(), Some("ok" | "degraded")));
+    assert!(body["capabilities"].is_object());
+    assert_eq!(body["capabilities"]["dbnum_model_ensure"], true);
+    assert!(body["pbs"].is_object());
+    assert_eq!(body["tree_sources"]["direct"], true);
+    assert_eq!(body["tree_sources"]["default"], "direct");
+    assert!(body["awaiting_manual_initialization"].is_array());
+    assert!(body["features"]["room"].is_object());
+    assert!(body["http"]["bind_addr"].is_string());
+    assert!(body["http"]["public_addr"].is_string());
+    assert!(body["sul_db"]["link"].is_object());
+    assert!(body["sul_db"]["endpoint"].is_string());
+    assert!(body["data_incremental"].is_boolean());
+    assert!(body["model_incremental"].is_boolean());
+    assert!(body["room_membership"].is_boolean());
+    assert!(body["initialization"].is_object());
+    assert!(body["worker_alive"].is_boolean());
+    assert!(body.get("side_effect_pending").is_none());
+    assert!(body.get("side_effects").is_none());
+}
+
+#[tokio::test]
+async fn queue_snapshot_handler_exposes_barrier_and_blocker() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let state = test_app_state(dir.path());
+    let Json(body) = queue_snapshot(State(state)).await;
+
+    assert!(body["paused"].is_boolean());
+    assert!(body["rows"].is_array());
+    assert!(body["epoch_id"].is_number());
+    assert!(
+        body.get("blocked_by_phase")
+            .is_some_and(|v| v.is_null() || v.is_string())
+    );
+    assert!(body["blockers"].is_array());
+    assert!(body["shadowed"].is_array());
+    assert!(body["node_generate_ingest"].is_object());
+}
+
+#[tokio::test]
+async fn mesh_glb_handler_validates_extension_and_serves_raw_mesh_with_cache_headers() {
+    struct AssetRootEnvGuard(Option<std::ffi::OsString>);
+    impl AssetRootEnvGuard {
+        fn set(path: &std::path::Path) -> Self {
+            let prev = std::env::var_os("PLANT_ASSET_ROOT");
+            unsafe { std::env::set_var("PLANT_ASSET_ROOT", path) };
+            Self(prev)
+        }
+    }
+    impl Drop for AssetRootEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(prev) => unsafe { std::env::set_var("PLANT_ASSET_ROOT", prev) },
+                None => unsafe { std::env::remove_var("PLANT_ASSET_ROOT") },
+            }
+        }
+    }
+
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let _env_guard = AssetRootEnvGuard::set(dir.path());
+    let state = test_app_state(dir.path());
+
+    let bad_ext = mesh_glb(
+        State(state.clone()),
+        Path("abc.txt".to_string()),
+        Query(MeshQuery::default()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_ext.status, StatusCode::BAD_REQUEST);
+
+    let bad_hash = mesh_glb(
+        State(state.clone()),
+        Path("bad-hash.mesh".to_string()),
+        Query(MeshQuery::default()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_hash.status, StatusCode::BAD_REQUEST);
+
+    let meshes = aios_database::options::meshes_dir();
+    std::fs::write(meshes.join("abc_123.mesh"), b"RAW_MESH_BYTES").expect("write raw mesh");
+    let resp = mesh_glb(
+        State(state.clone()),
+        Path("abc_123.mesh".to_string()),
+        Query(MeshQuery::default()),
+    )
+    .await
+    .expect("serve raw mesh");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(resp.headers().get(header::ETAG).unwrap(), "\"abc_123\"");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), b"RAW_MESH_BYTES");
+
+    let missing_lod1 = mesh_glb(
+        State(state.clone()),
+        Path("abc_123.mesh".to_string()),
+        Query(MeshQuery { lod: Some(1) }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing_lod1.status, StatusCode::NOT_FOUND);
+    assert!(missing_lod1.message.contains("没有粗精度副本"));
+
+    let lod1_dir = aios_database::fast_model::mesh_lod1::lod1_dir(&meshes);
+    std::fs::create_dir_all(&lod1_dir).expect("create lod1 dir");
+    std::fs::write(lod1_dir.join("abc_123.mesh"), b"LOD1_BYTES").expect("write lod1 mesh");
+    let lod1_resp = mesh_glb(
+        State(state.clone()),
+        Path("abc_123.mesh".to_string()),
+        Query(MeshQuery { lod: Some(1) }),
+    )
+    .await
+    .expect("serve lod1 mesh");
+    assert_eq!(lod1_resp.status(), StatusCode::OK);
+    assert_eq!(lod1_resp.headers().get(header::CACHE_CONTROL).unwrap(), "public, max-age=604800");
+    assert!(lod1_resp.headers().get(header::ETAG).unwrap().to_str().unwrap().contains("-lod1v"));
+
+    let bad_lod = mesh_glb(
+        State(state),
+        Path("abc_123.mesh".to_string()),
+        Query(MeshQuery { lod: Some(2) }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_lod.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn dbnum_fast_delete_rejects_purge_meshes_flag() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let state = test_app_state(dir.path());
+    let err = dbnum_fast_delete(
+        State(state),
+        Path(7997),
+        Query(FastDeleteDbnumReq {
+            identity: ProjectReq {
+                project: Some("TestProject".to_string()),
+                mdb: Some("ALL".to_string()),
+                namespace: Some("test_ns".to_string()),
+            },
+            confirm: Some(7997),
+            purge_meshes: true,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
 }

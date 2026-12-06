@@ -77,7 +77,7 @@ fn execute_one_dbnum_collects_the_window_exactly_once() {
          实际 {collects} 次"
     );
     assert_eq!(body.matches("collect_changes(").count(), 0, "执行体不得绕过 collect_window 直调回放收集——那会造出第二个口径决定点");
-    assert!(body.contains("apply_with_precollected_in("), "收集结果必须交给 apply_with_precollected，否则 pipeline 会把同一文件重新解析一遍");
+    assert!(body.contains("apply_one_precollected_in("), "收集结果必须交给单库预收集通道，否则 pipeline 会把同一文件重新解析一遍");
 }
 
 /// 空保存与净窗口内自抵消的会话。fresh 与 crash replay 两条成功路径都读取

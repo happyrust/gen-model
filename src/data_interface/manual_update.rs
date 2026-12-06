@@ -3678,6 +3678,22 @@ impl AiosDBManager {
         // Collect the window ONCE and hand it to the pipeline so the file is not
         let (start_sesno_time, end_sesno_time) =
             window_times_rfc3339(project, &cand.path, start_sesno, end_sesno);
+        let resolved_model_base_sesno = chain_sesnos
+            .as_deref()
+            .and_then(|chain| {
+                crate::data_interface::increment_pipeline::model_plan_base_on_chain(
+                    chain,
+                    *plan.range.start(),
+                    model_floor,
+                )
+                .ok()
+            })
+            .unwrap_or_else(|| {
+                crate::data_interface::increment_pipeline::model_plan_base_sesno(
+                    *plan.range.start(),
+                    model_floor,
+                )
+            });
         let mut batch = DataBatchResult {
             dbnum,
             db_type: cand.db_type.clone(),
@@ -3695,26 +3711,8 @@ impl AiosDBManager {
             modified_elements: 0,
             deleted_elements: 0,
             credential_advance: None,
-            // 这一窗的模型左端随批次带下去（ADR-092 D1），收尾的连续性闸靠它判该不该盖。它与
-            // 要取落到会话链上之后的值：窗口左端之前隔着被 MERGE CHANGES 并掉的一段时，算术上的
-            model_base_sesno: Some(
-                chain_sesnos
-                    .as_deref()
-                    .and_then(|chain| {
-                        crate::data_interface::increment_pipeline::model_plan_base_on_chain(
-                            chain,
-                            *plan.range.start(),
-                            model_floor,
-                        )
-                        .ok()
-                    })
-                    .unwrap_or_else(|| {
-                        crate::data_interface::increment_pipeline::model_plan_base_sesno(
-                            *plan.range.start(),
-                            model_floor,
-                        )
-                    }) as i32,
-            ),
+            // 这一窗的模型左端随批次带下去（ADR-092 D1），收尾的连续性闸靠它判该不该盖。
+            model_base_sesno: Some(resolved_model_base_sesno as i32),
         };
 
         Self::stage(
@@ -3770,23 +3768,19 @@ impl AiosDBManager {
             })
         });
 
-        // Apply through the shared pipeline: persist + datacenter side meta +
-        // watermark advance on ITS success path only (per-file isolation).
-        let mut apply_map = IndexMap::new();
-        apply_map.insert(
-            cand.path.clone(),
-            (
-                plan.basic_info.clone(),
-                plan.range.clone(),
-                cand.db_type.clone(),
-                model_floor,
-            ),
-        );
-        let mut precollected = IndexMap::new();
-        precollected.insert(cand.path.clone(), (plan.range.clone(), collected));
+        // Apply through the shared single-dbnum pipeline directly without single-entry map wrapping.
         Self::stage(dbnum, "stage_apply", "增量收集完成，开始暂存应用");
         let incr = IncrementPipeline::new()
-            .apply_with_precollected_in(env, apply_map, precollected)
+            .apply_one_precollected_in(
+                env,
+                &cand.path,
+                &plan.basic_info,
+                plan.range.clone(),
+                &cand.db_type,
+                (plan.range.clone(), collected),
+                model_floor,
+                Some(resolved_model_base_sesno),
+            )
             .await;
         println!("dbnum={dbnum} 阶段完成: 暂存应用返回");
         warnings.extend(incr.warnings.iter().map(|w| format!("dbnum={dbnum}: {w}")));

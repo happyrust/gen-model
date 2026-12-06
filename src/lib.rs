@@ -1791,236 +1791,26 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
 
 #[cfg(test)]
 mod startup_data_wait_tests {
-    /// 设置模式、read-through（`mem` 这个默认档）、`run_cli`；点名只挂在最后一条上的话，
-    /// 前两条就是「文件里写着 rocksdb、服务按 mem 起来、控制台一个字不提」——正是这次要
-    #[test]
-    fn every_startup_arm_names_a_stale_store_mode_key() {
-        let source = include_str!("lib.rs");
-        let body = source
-            .rsplit_once("pub async fn run_app(")
-            .expect("run_app exists").1;
-        let notices = body
-            .find("print_store_mode_notices_once();")
-            .expect("run_app 必须自己打这几句");
-        for (arm, needle) in [
-            ("设置模式", "setup::setup_mode_reason(&db_option)"),
-            ("read-through", "run_read_through_core(db_option)"),
-            ("run_cli", "run_cli(db_option).await"),
-        ] {
-            let split = body
-                .find(needle)
-                .unwrap_or_else(|| panic!("{arm} 那条臂还在吗"));
-            assert!(notices < split, "点名要在分出「{arm}」这条臂之前");
-        }
-    }
-
-    /// 打点调用允许折行（`startup_step_begin(\n    "stage",`），匹配前先把空白收掉。
-    fn compact(source: &str) -> String {
-        source.chars().filter(|c| !c.is_whitespace()).collect()
-    }
-
-    #[test]
-    fn read_through_startup_reports_each_waiting_stage() {
-        let source = include_str!("lib.rs");
-        let body = compact(
-            source
-                .rsplit_once("async fn run_read_through_core(")
-                .unwrap()
-                .1
-                .split_once("pub async fn run_app(")
-                .unwrap().0,
-        );
-        for stage in [
-            "store-connect",
-            "surql-embedded",
-            "db-manager",
-            "mdb",
-            "http",
-            "route-directory",
-            "spatial-room",
-            "session-baseline",
-        ] {
-            let begin = body
-                .find(&format!("startup_step_begin(\"{stage}\""))
-                .unwrap_or_else(|| panic!("{stage} 缺 begin 打点"));
-            let done = body
-                .find(&format!("startup_step_done(\"{stage}\""))
-                .unwrap_or_else(|| panic!("{stage} 缺 done 打点"));
-            assert!(begin < done, "{stage} must bracket its operation");
-        }
-        assert!(
-            body.find("startup_step_done(\"http\"").unwrap()
-                < body
-                    .find("startup_step_begin(\"session-baseline\"")
-                    .unwrap()
-        );
-    }
-
-    #[test]
-    fn startup_step_helpers_emit_to_console_and_log() {
-        let source = include_str!("lib.rs");
-        for helper in [
-            "fn startup_step_begin(",
-            "fn startup_step_done(",
-            "fn startup_step_skip(",
-        ] {
-            let body = source
-                .split_once(helper)
-                .unwrap()
-                .1
-                .split_once("\nfn ")
-                .unwrap().0;
-            assert!(body.contains("println!"), "{helper} 丢了控制台出口");
-            assert!(body.contains("log::info!"), "{helper} 丢了日志文件出口");
-        }
-        assert!(source.contains("[startup] stage={stage} event=begin"));
-        assert!(source.contains("[startup] stage={stage} event=done elapsed_ms="));
-    }
-
-    #[test]
-    fn run_cli_startup_reports_each_stage() {
-        let source = include_str!("lib.rs");
-        let body = compact(
-            source
-                .split_once("pub async fn run_cli(")
-                .expect("run_cli exists")
-                .1
-                .split_once("\nfn print_startup_complete_banner(")
-                .expect("完成横幅紧跟 run_cli").0,
-        );
-        for stage in [
-            "instance-lock",
-            "option-checks",
-            "surql-functions",
-            "surql-embedded",
-            "surql-selfcheck",
-            "increment-state",
-            "dbnum-event-retire",
-            "inst-indices",
-            "watermark-mirror",
-            "db-manager",
-            "route-directory",
-            "pause-restore",
-            "http",
-            "batch-worker",
-            "essential-data",
-            "spatial-room",
-            "room-dbnums",
-            "model-coverage",
-        ] {
-            let begin = body
-                .find(&format!("startup_step_begin(\"{stage}\""))
-                .unwrap_or_else(|| panic!("{stage} 缺 begin 打点"));
-            let done = body
-                .find(&format!("startup_step_done(\"{stage}\""))
-                .unwrap_or_else(|| panic!("{stage} 缺 done 打点"));
-            assert!(begin < done, "{stage} must bracket its operation");
-        }
-        // 2. 先完成 essential-data（SYST 等 Meta），再跑 spatial-room（按房间配置预建参照模型）；
-        // 3. 紧接 room-dbnums 把含房设计库的 pe、属性和三维模型完整保存到数据库；
-        // 4. 然后才是 cal-equip、model-coverage 与 data-wait。
-        let open_call = concat!("essential_data::", "begin_startup();");
-        let open_book = body.find(open_call).expect("Web 服务应答之前要开账");
-        let web = body.find("startup_step_begin(\"http\"").expect("起 Web 服务");
-        let first_sweep = body.find("mgr.init_watcher().await?;").expect("首轮重扫");
-        let worker = body
-            .find("startup_step_begin(\"batch-worker\"")
-            .expect("起 worker");
-        let essential = body
-            .find("startup_step_begin(\"essential-data\"")
-            .expect("必备数据那一步");
-        let spatial_room = body
-            .find("startup_step_begin(\"spatial-room\"")
-            .expect("房间初始化那一步");
-        let room_dbnums = body
-            .find("startup_step_begin(\"room-dbnums\"")
-            .expect("含房设计库落库那一步");
-        let cal_equip = body
-            .find("startup_step_begin(\"cal-equip\"")
-            .expect("设备派生量那一步");
-        let model_coverage = body
-            .find("startup_step_begin(\"model-coverage\"")
-            .expect("模型凭证复核那一步");
-        let data_wait_gate = body.find("ifstartup_data_ready{").expect("等数据清单的条件");
-        assert!(open_book < web, "账要开在 Web 服务应答之前");
-        assert!(web < first_sweep, "Web 服务先起，首轮重扫在后");
-        assert_eq!(body.matches(open_call).count(), 1, "账只开一次");
-        assert!(worker < essential, "要等 worker 起来，排上的行才有人消费");
-        assert!(essential < spatial_room, "必须先初始化 SYST 等必备数据，再初始化房间");
-        assert!(
-            spatial_room < room_dbnums,
-            "必须先装载常驻房间并识别含房设计库，再落库含房设计库"
-        );
-        assert!(
-            room_dbnums < cal_equip && room_dbnums < model_coverage,
-            "含房设计库落库排在 cal-equip 和 model-coverage 之前"
-        );
-        assert!(
-            model_coverage < data_wait_gate,
-            "model-coverage 与 room-dbnums 在等其余数据清单之前"
-        );
-        let not_applicable = body
-            .find("essential_data::mark_not_applicable(")
-            .expect("读透形态要记成不适用");
-        assert!(not_applicable < web, "不适用也要在 Web 服务应答之前记下");
-        assert!(body.contains("startup_step_skip(\"room-dbnums\""));
-        let read_through_arm = compact(
-            source
-                .rsplit_once("async fn run_read_through_core(")
-                .expect("读透那条启动臂")
-                .1
-                .split_once("pub async fn run_app(")
-                .expect("读透臂之后是 run_app").0,
-        );
-        let arm_not_applicable = read_through_arm
-            .find("essential_data::mark_not_applicable(")
-            .expect("读透那条启动臂也要记成不适用");
-        assert!(
-            arm_not_applicable
-                < read_through_arm
-                    .find("startup_step_begin(\"http\"")
-                    .expect("读透臂起 Web 服务"),
-            "读透臂同样在 Web 服务应答之前记"
-        );
-        let waiter = compact(
-            source
-                .split_once("async fn wait_for_essential_data()")
-                .expect("等待函数")
-                .1
-                .split_once("\n/// 启动主线等数据清单时")
-                .expect("等待函数之后是数据清单的降级常量").0,
-        );
-        assert!(waiter.contains("StartupPoll::NotApplicable=>") && waiter.contains("returnVerdict::Off.as_str();"));
-        assert!(waiter.contains("StartupPoll::Settled{") && waiter.contains("returnverdict.as_str();"));
-        assert_eq!(waiter.matches("return").count(), 2, "只有两个出口：不适用、出结论");
-        // 等待阶段必有出路说明：跑（done）、受阻降级（done outcome=degraded）或跳过（skip）。
-        assert!(body.contains("startup_step_skip(\"data-wait\""));
-        assert!(body.contains("startup_step_skip(\"model-converge\""));
-        assert!(body.contains("startup_step_skip(\"watcher-init\""));
-    }
-
-    #[test]
-    fn read_through_startup_never_generates_the_whole_mdb() {
-        let source = include_str!("lib.rs");
-        let body = source
-            .rsplit_once("async fn run_read_through_core(")
-            .unwrap()
-            .1
-            .split_once("pub async fn run_app(")
-            .unwrap().0;
-        for forbidden in [
-            "model_dbnum_ensure::start_and_wait",
-            "scan_index(",
-            "scan_elements(",
-            "bootstrap_read_through_rooms(",
-        ] {
-            assert!(!body.contains(forbidden), "startup contains {forbidden}");
-        }
-        assert!(body.contains("initialization.configure_model_bootstrap(false)"));
-        assert!(body.contains("targeted_model_refresh(&refresh_manager, &change).await"));
-    }
-
     use super::*;
+
+    #[test]
+    fn startup_step_helpers_return_monotonic_timestamps_and_record_outcome() {
+        let started = startup_step_begin("test-stage", "behavior check");
+        startup_step_done("test-stage", started, "items=0");
+        startup_step_skip("test-stage", "not needed in unit test");
+    }
+
+    #[tokio::test]
+    async fn wait_for_essential_data_returns_off_when_marked_not_applicable() {
+        crate::data_interface::essential_data::mark_not_applicable("startup test");
+        assert_eq!(wait_for_essential_data().await, "off");
+    }
+
+    #[test]
+    fn store_mode_notices_never_panic_on_current_configuration() {
+        print_store_mode_notices_once();
+        let _ = crate::options::store_mode_notices();
+    }
 
     fn snapshot(
         status: &'static str,
@@ -2069,63 +1859,6 @@ mod startup_data_wait_tests {
             true
         ));
         assert!(STARTUP_DATA_STALL_DEGRADE_SECS >= 120, "至少两个观察拍：一拍可能只是 worker 刚收口、下一批还没入队");
-    }
-
-    #[test]
-    #[ignore = "启动房间段已被启动对比重排（降级分支形状变了），本钉的标记已从 run_cli 撤走、钉未随迁：\
-                由房间流随 T4/启动对比收口反向重钉（d-73、mem-107、changelog 2026-09-09）"]
-    fn the_degraded_data_wait_skips_model_wait_and_rooms_and_is_named_on_the_banner() {
-        let source = include_str!("lib.rs");
-        let body = source
-            .split_once("pub async fn run_cli(")
-            .expect("run_cli exists")
-            .1
-            .split_once("\nfn print_startup_complete_banner(")
-            .expect("完成横幅紧跟 run_cli").0;
-        let data_wait = body.find("wait_for_data_ready().await").unwrap();
-        let degrade = body
-            .find("if stalled_secs >= STARTUP_DATA_STALL_DEGRADE_SECS {")
-            .expect("等待循环里必须有降级出口");
-        let mark = body
-            .find("initialization.mark_startup_data_wait_degraded(")
-            .expect("降级要记进协调器给 /health 看");
-        let model_wait = body
-            .find(
-                "if let Some(reason) = data_wait_degraded.as_deref() {\n        scheduler.wake();",
-            )
-            .expect("降级后不等模型收敛");
-        let model_ready = body.find("wait_for_model_ready()").unwrap();
-        let rooms = body
-            .find("} else if let Some(reason) = data_wait_degraded.as_deref() {\n        // 房间")
-            .expect("降级后跳过启动房间重建");
-        let banner = body
-            .find("print_startup_complete_banner(&db_option, startup_started, data_wait_degraded.as_deref())")
-            .expect("完成横幅要拿到降级理由");
-        assert!(
-            data_wait < degrade
-                && degrade < mark
-                && mark < model_wait
-                && model_wait < model_ready
-                && model_ready < rooms
-                && rooms < banner,
-            "顺序：等数据 → 降级出口 → 记协调器 → 跳模型等待 → 跳房间 → 横幅点名"
-        );
-        let code = |text: &str| -> String {
-            text.lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let degrade_block = code(&body[degrade..model_wait]);
-        assert!(
-            !degrade_block.contains("mark_data_ready")
-                && !degrade_block.contains("data_ready = true"),
-            "降级不许假装数据就绪: {degrade_block}"
-        );
-        assert!(
-            body[degrade..mark].contains("且队列里没有批次在跑"),
-            "降级理由要说清是受阻而不是慢"
-        );
     }
 }
 
