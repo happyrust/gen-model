@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -20,10 +19,11 @@ use super::context::RelayContext;
 use super::db_index::{self};
 use super::file_sync::MqttFilePublisher;
 use super::inbox::{self, InboxItem};
-use super::ledger;
 use super::paths::RelayPaths;
 use super::signing::{self, SignatureVerdict};
+use super::store::{RelayStore, StoredPeer};
 use super::topics;
+use super::verify;
 
 /// 清单线格式版本：加了 `group_id`，`pws_version` 改成 `relay_version`。
 pub const MANIFEST_VERSION: u32 = 2;
@@ -231,8 +231,15 @@ pub async fn build(
     let now_secs = Utc::now().timestamp().max(0) as u64;
     let archives_dir = paths.archives.clone();
     let temp_dir = paths.temp.clone();
-    let sqlite_for_wm = paths.sqlite.clone();
-    let watermarks = tokio::task::spawn_blocking(move || ledger::load_watermarks_blocking_at(&sqlite_for_wm)).await??;
+    let store = RelayStore::new(&paths.sqlite);
+    let store_for_wm = store.clone();
+    let watermarks = tokio::task::spawn_blocking(move || store_for_wm.load_watermarks()).await??;
+    let store_for_cache = store.clone();
+    let source_caches = tokio::task::spawn_blocking(move || store_for_cache.load_all_source_caches())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
 
     let mut owned = Vec::new();
     for record in records.into_iter().filter(|r| own_dbs.contains(&r.dbnum)) {
@@ -248,15 +255,14 @@ pub async fn build(
                 continue;
             }
         };
-        let cached = load_cache_at(paths.sqlite.clone(), record.dbnum).await;
+        let cached = source_caches.get(&record.dbnum);
         let (hash, cba_name) = match cached {
-            // 缓存里就是已确认那一版（广播 / 上次基线时记的）且 CBA 还在：直接用，不管文件此后有没有前进——
-            Some(c) if c.sesno == confirmed && archives_dir.join(&c.cba_name).exists() => (c.hash, c.cba_name),
+            Some(c) if c.sesno == confirmed && archives_dir.join(&c.cba_name).exists() => {
+                (c.hash.clone(), c.cba_name.clone())
+            }
             _ => {
-                // 没有已确认版本的 CBA（基线之后还没广播过、或 CBA 被清掉）：只有文件**现在**确实就是已确认的版本才现压一份。
-                // 判断用 e3d-io 读文件本身，不用 db_index 轮次开头扫到的 latest_sesno——同一轮里 E3D 可能已经提交了新会话
                 let probe = path.clone();
-                let actual = tokio::task::spawn_blocking(move || ledger::latest_sesno_of(&probe)).await.ok().flatten();
+                let actual = tokio::task::spawn_blocking(move || verify::latest_sesno_of(&probe)).await.ok().flatten();
                 if actual != Some(confirmed) {
                     log::debug!(
                         "relay-manifest 跳过 {}: 文件当前 sesno={:?} ≠ 水位 {confirmed}，且没有水位那一版的 CBA，等广播后再登记",
@@ -274,7 +280,6 @@ pub async fn build(
                     config.backup_keep,
                 )
                 .await?;
-                // 压缩期间文件变了（E3D 正好 SAVEWORK）→ 这份 CBA 不可信，不登记也不缓存，下一轮再来
                 let after = db_index::file_fingerprint(&path).unwrap_or_default();
                 if after != fingerprint {
                     log::warn!("relay-manifest {}: 压缩期间文件被改写（指纹 {fingerprint} → {after}），本轮不登记这个库", record.file_name);
@@ -345,33 +350,6 @@ pub fn relative_to_roots(path: &Path, roots: &[(String, PathBuf)]) -> (String, S
     )
 }
 
-#[derive(Debug, Clone)]
-struct SourceCache {
-    sesno: u32,
-    hash: String,
-    cba_name: String,
-}
-
-async fn load_cache_at(sqlite_path: PathBuf, dbnum: u32) -> Option<SourceCache> {
-    tokio::task::spawn_blocking(move || -> rusqlite::Result<Option<SourceCache>> {
-        let conn = ledger::open_shared_at(&sqlite_path)?;
-        conn.query_row(
-            "SELECT sesno, hash, cba_name FROM relay_source_cache WHERE dbnum = ?1",
-            params![dbnum],
-            |row| {
-                Ok(SourceCache { sesno: row.get::<_, i64>(0)? as u32, hash: row.get(1)?, cba_name: row.get(2)?, })
-            },
-        )
-        .optional()
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .flatten()
-}
-
-/// 记「dbnum 的 sesno 这一版 = 这个 hash、这个 CBA」；广播成功（`file_sync::publish_source_files`）与清单现压都写它，
-/// 清单组装按它登记已确认的版本。
 pub(crate) async fn store_cache_at(
     sqlite_path: PathBuf,
     dbnum: u32,
@@ -383,17 +361,8 @@ pub(crate) async fn store_cache_at(
 ) {
     let (file_name, fingerprint, hash, cba_name) =
         (file_name.to_string(), fingerprint.to_string(), hash.to_string(), cba_name.to_string());
-    let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-        let conn = ledger::open_shared_at(&sqlite_path)?;
-        conn.execute(
-            "INSERT INTO relay_source_cache (dbnum, file_name, sesno, fingerprint, hash, cba_name, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(dbnum) DO UPDATE SET file_name = excluded.file_name, sesno = excluded.sesno,
-               fingerprint = excluded.fingerprint, hash = excluded.hash, cba_name = excluded.cba_name,
-               updated_at = excluded.updated_at",
-            params![dbnum, file_name, sesno, fingerprint, hash, cba_name, Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
+    let result = tokio::task::spawn_blocking(move || {
+        RelayStore::new(&sqlite_path).put_source_cache(dbnum, &file_name, sesno, &fingerprint, &hash, &cba_name)
     })
     .await;
     if let Ok(Err(error)) = result {
@@ -481,30 +450,16 @@ pub async fn handle_incoming(context: &RelayContext, topic: &str, payload: &[u8]
     }
 }
 
-/// 删掉「这个 location 的清单地址就是本站」的那一行。真实对端（地址不同）留着。
 async fn forget_stored_self_at(sqlite_path: PathBuf, location: &str, our_host: &str) -> bool {
     let location = location.to_string();
     let our_host = our_host.to_string();
-    tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
-        let conn = ledger::open_shared_at(&sqlite_path)?;
-        let rows: Vec<(String, String)> = {
-            let mut stmt = conn.prepare("SELECT location, manifest FROM relay_peers")?;
-            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let Some(stored) = rows.into_iter().find_map(|(stored, body)| {
-            if !config::same_ident(&stored, &location) {
-                return None;
-            }
-            let Ok(previous) = serde_json::from_str::<Manifest>(&body) else {
-                return None;
+    tokio::task::spawn_blocking(move || {
+        RelayStore::new(&sqlite_path).forget_peer_if_matches(&location, |body| {
+            let Ok(previous) = serde_json::from_str::<Manifest>(body) else {
+                return false;
             };
-            same_host(&previous.file_server_host, &our_host).then_some(stored)
-        }) else {
-            return Ok(false);
-        };
-        conn.execute("DELETE FROM relay_peers WHERE location = ?1", params![stored])?;
-        Ok(true)
+            same_host(&previous.file_server_host, &our_host)
+        })
     })
     .await
     .ok()
@@ -518,37 +473,23 @@ async fn store_peer_at(sqlite_path: PathBuf, manifest: &Manifest, payload: &[u8]
     let outcome = if rejected.is_some() { "rejected" } else { "ok" };
     let detail = rejected.map(str::to_string);
     let incoming_host = manifest.file_server_host.clone();
-    let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-        let conn = ledger::open_shared_at(&sqlite_path)?;
-        let existing: Vec<(String, String)> = {
-            let mut stmt = conn.prepare("SELECT location, manifest FROM relay_peers")?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut stored_location = location.clone();
-        if let Some((stored, body)) = existing
-            .into_iter()
-            .find(|(stored, _)| config::same_ident(stored, &location))
+    let result = tokio::task::spawn_blocking(move || {
+        let store = RelayStore::new(&sqlite_path);
+        let prev = store
+            .upsert_peer(&location, &text, outcome, detail.as_deref(), Utc::now())
+            .map_err(|e| e.to_string())?;
+        if let Some(body) = prev
+            && let Ok(previous) = serde_json::from_str::<Manifest>(&body)
+            && hosts_differ(&previous.file_server_host, &incoming_host)
         {
-            stored_location = stored;
-            if let Ok(previous) = serde_json::from_str::<Manifest>(&body)
-                && hosts_differ(&previous.file_server_host, &incoming_host)
-            {
-                super::conflicts::record_duplicate_location(
-                    &location,
-                    &previous.file_server_host,
-                    &incoming_host,
-                    "peer_host_flip",
-                );
-            }
+            super::conflicts::record_duplicate_location(
+                &location,
+                &previous.file_server_host,
+                &incoming_host,
+                "peer_host_flip",
+            );
         }
-        conn.execute(
-            "INSERT INTO relay_peers (location, manifest, outcome, detail, received_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(location) DO UPDATE SET manifest = excluded.manifest, outcome = excluded.outcome,
-               detail = excluded.detail, received_at = excluded.received_at",
-            params![stored_location, text, outcome, detail, Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
+        Ok::<(), String>(())
     })
     .await;
     if let Ok(Err(error)) = result {
@@ -661,7 +602,7 @@ pub async fn reconcile(context: &RelayContext, manifest: &Manifest) -> usize {
     let own_dbs: BTreeSet<u32> = context.config.location_dbs.iter().copied().collect();
     let sqlite = context.paths.sqlite.clone();
     let watermarks: BTreeMap<u32, u32> = match tokio::task::spawn_blocking(move || {
-        ledger::load_watermarks_blocking_at(&sqlite)
+        RelayStore::new(&sqlite).load_watermarks()
     })
     .await
     {
@@ -736,7 +677,7 @@ fn local_copies_blocking(sqlite_path: &Path, probes: &[(String, PathBuf)]) -> BT
     let mut map = BTreeMap::new();
     for (file_name, path) in probes {
         let copy = if path.is_file() {
-            match ledger::cached_copy_hash_blocking_at(sqlite_path, path, file_name) {
+            match verify::cached_copy_hash_blocking_at(sqlite_path, path, file_name) {
                 Ok(hash) => LocalCopy { present: true, hash: Some(hash) },
                 Err(error) => {
                     log::debug!("relay-manifest 算本地副本 hash 失败 {}: {error}", path.display());
@@ -769,46 +710,18 @@ pub async fn pull_all(context: &RelayContext) -> (usize, usize) {
     (considered, queued)
 }
 
-#[derive(Debug, Clone)]
-pub struct StoredPeer {
-    pub location: String,
-    pub manifest: String,
-    pub outcome: String,
-    pub detail: Option<String>,
-    pub received_at: String,
-}
-
 pub async fn load_peers_at(sqlite_path: PathBuf) -> Vec<StoredPeer> {
-    tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<StoredPeer>> {
-        let Some(conn) = ledger::open_ro_if_exists(&sqlite_path) else {
-            return Ok(Vec::new());
-        };
-        if !ledger::table_exists(&conn, "relay_peers") {
-            return Ok(Vec::new());
-        }
-        let mut stmt = conn.prepare("SELECT location, manifest, outcome, detail, received_at FROM relay_peers ORDER BY location")?;
-        let rows = stmt.query_map([], |row| {
-            Ok(StoredPeer {
-                location: row.get(0)?,
-                manifest: row.get(1)?,
-                outcome: row.get(2)?,
-                detail: row.get(3)?,
-                received_at: row.get(4)?,
-            })
-        })?;
-        rows.collect()
-    })
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default()
+    tokio::task::spawn_blocking(move || RelayStore::new(&sqlite_path).list_peers_ro())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
-/// `GET /api/remote-sync/peers` 的响应体（纯函数部分 [`peers_view_from`]）。
 pub async fn peers_view_at(sqlite_path: PathBuf, own_group: &str, own_location: &str, own_dbs: &[u32]) -> Value {
     let peers = load_peers_at(sqlite_path.clone()).await;
     let last_broadcast: BTreeMap<u32, u32> = match tokio::task::spawn_blocking(move || {
-        ledger::load_watermarks_ro_at(&sqlite_path)
+        RelayStore::new(&sqlite_path).load_watermarks_ro()
     })
     .await
     {
@@ -1141,7 +1054,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let relay_paths = crate::paths::RelayPaths::under(dir.path().join("relay"));
         relay_paths.ensure_dirs().unwrap();
-        crate::ledger::ensure_schema_blocking_at(&relay_paths.sqlite).unwrap();
+        RelayStore::new(&relay_paths.sqlite).ensure_schema_blocking().unwrap();
         let mut config = RelayConfig::for_test("stkgrp", "stkb");
         config.shared_secret.clear();
         config.require_signature = false;
@@ -1174,12 +1087,9 @@ mod tests {
         assert!(!warns("duplicate_location", "stkp"), "本站旧清单不能记成地址翻转");
         let stale = wire("stkold", &our_host, &[6003]);
         {
-            let conn = rusqlite::Connection::open(&relay_paths.sqlite).unwrap();
-            conn.execute(
-                "INSERT INTO relay_peers (location, manifest, outcome, detail, received_at) VALUES (?1, ?2, 'ok', NULL, 't')",
-                rusqlite::params!["stkold", String::from_utf8(stale.clone()).unwrap()],
-            )
-            .unwrap();
+            RelayStore::new(&relay_paths.sqlite)
+                .upsert_peer("stkold", &String::from_utf8(stale.clone()).unwrap(), "ok", None, Utc::now())
+                .unwrap();
         }
         crate::conflicts::record_duplicate_location("stkold", &our_host, peer_host, "peer_host_flip");
         crate::conflicts::record_dbnums_overlap("stkold", &[6003]);

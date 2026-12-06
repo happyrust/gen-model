@@ -2300,15 +2300,15 @@ mod tests {
             logged.iter().all(|line| !line.contains("SENTINEL_TOKEN")),
             "日志缓冲区含令牌: {logged:?}"
         );
-        let last_error = aios_database::relay::inbox::test_get_last_error(&ctx.paths.sqlite, &id);
-        let detail = aios_database::relay::ledger::test_get_verify_detail(&ctx.paths.sqlite, "scb7001_0001");
+        let store = aios_database::relay::store::RelayStore::new(&ctx.paths.sqlite);
+        let last_error = store.test_get_last_error(&id);
+        let detail = store.test_get_verify_detail("scb7001_0001");
         assert_no_token("last_error", &last_error);
         assert_no_token("verify_detail", &detail);
         let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/inbox", "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_no_token("inbox 应答", &body.to_string());
-        aios_database::relay::inbox::test_set_last_error(
-            &ctx.paths.sqlite,
+        store.test_set_last_error(
             &id,
             "历史: error sending request for url (http://127.0.0.1:1/scb7001_0001.cba?e=9999999999&t=SENTINEL_TOKEN)",
         );
@@ -2558,6 +2558,7 @@ mod tests {
         let token_url = "http://10.1.2.3/scb.cba?e=9999999999&t=SENTINEL_TOKEN";
         {
             let sqlite = &ctx.paths.sqlite;
+            let store = aios_database::relay::store::RelayStore::new(sqlite);
             let insert_inbox = |id: &str,
                                 file_name: &str,
                                 dbnum: Option<i64>,
@@ -2568,8 +2569,7 @@ mod tests {
                                 last_status: Option<&str>,
                                 created_at: &str,
                                 updated_at: &str| {
-                aios_database::relay::inbox::test_insert_inbox_activity_row(
-                    sqlite,
+                store.test_insert_inbox_activity_row(
                     id,
                     file_name,
                     dbnum,
@@ -2679,8 +2679,7 @@ mod tests {
                 &stamp(2),
                 &stamp(1),
             );
-            aios_database::relay::ledger::test_insert_ledger_activity_row(
-                sqlite,
+            store.test_insert_ledger_activity_row(
                 "pub-new",
                 "outbound",
                 "ding-scb",
@@ -2692,8 +2691,7 @@ mod tests {
                 "ok",
                 &stamp(10),
             );
-            aios_database::relay::ledger::test_insert_ledger_activity_row(
-                sqlite,
+            store.test_insert_ledger_activity_row(
                 "pub-old",
                 "outbound",
                 "ding-scb",
@@ -2705,8 +2703,7 @@ mod tests {
                 "ok",
                 &stamp(80),
             );
-            aios_database::relay::ledger::test_insert_ledger_activity_row(
-                sqlite,
+            store.test_insert_ledger_activity_row(
                 "pub-in",
                 "inbound",
                 "yi-scb",

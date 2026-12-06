@@ -11,13 +11,13 @@ use std::time::Duration;
 
 use super::config::RelayConfig;
 use super::context::MqttIdentity;
-use super::db_index::{self, DbFileRecord, DbIndexStore};
+use super::db_index::{self, DbFileRecord};
 use super::file_sync::{MqttFilePublisher, PublishSourceFile};
-use super::ledger::{
-    self, ChangeEntry, DiffStatus, DiffTally, Direction, LedgerRow, MAX_CHANGES_PER_ROW,
+use super::paths::RelayPaths;
+use super::store::{
+    ChangeEntry, DiffStatus, DiffTally, Direction, LedgerRow, MAX_CHANGES_PER_ROW, RelayStore,
     VerifyStatus, Watermark,
 };
-use super::paths::RelayPaths;
 
 pub struct RelaySyncOptions {
     pub config: Arc<RelayConfig>,
@@ -201,13 +201,11 @@ async fn run_cycle(
     log::debug!("relay-sync db_index: scanned={} skipped={} db_files={}", scan.scanned, scan.skipped, scan.db_files);
 
     let sqlite = paths.sqlite.clone();
-    let records = tokio::task::spawn_blocking(move || {
-        Ok::<_, anyhow::Error>(DbIndexStore::open(&sqlite)?.all_db_files())
-    })
-    .await??;
+    let store = RelayStore::new(&sqlite);
+    let store_records = store.clone();
+    let records = tokio::task::spawn_blocking(move || store_records.all_db_files()).await?;
     files.merge_records(&records);
-    let sqlite_for_wm = paths.sqlite.clone();
-    let watermarks = tokio::task::spawn_blocking(move || ledger::load_watermarks_blocking_at(&sqlite_for_wm)).await??;
+    let watermarks = tokio::task::spawn_blocking(move || store.load_watermarks()).await??;
     // 自有库：只广播 `location_dbs` 里的库。空 = 本站没有自有库 = 什么都不广播。
     let own_dbs = &config.location_dbs;
     let mut report = CycleReport::default();
@@ -307,7 +305,7 @@ async fn process_record(
             );
             report.empty_diff += 1;
             state.last_problem.remove(&dbnum);
-            ledger::record_at(paths.sqlite.clone(), vec![row]).await;
+            RelayStore::new(&paths.sqlite).record_ledger(vec![row]).await;
         }
         Inspected::Ready(inspection) => {
             let file = PublishSourceFile {
@@ -365,7 +363,7 @@ async fn record_problem(sqlite_path: &Path, state: &mut RelayState, dbnum: u32, 
     }
     log::warn!("relay-sync dbnum={dbnum} {}: {} {detail}", row.file_name, row.verify_status.as_str());
     state.last_problem.insert(dbnum, signature);
-    ledger::record_at(sqlite_path.to_path_buf(), vec![row]).await;
+    RelayStore::new(sqlite_path).record_ledger(vec![row]).await;
 }
 
 async fn set_watermark(sqlite_path: &Path, dbnum: u32, file_name: &str, sesno: u32, fingerprint: Option<&str>) {
@@ -373,7 +371,7 @@ async fn set_watermark(sqlite_path: &Path, dbnum: u32, file_name: &str, sesno: u
     let file_name = file_name.to_string();
     let fingerprint = fingerprint.map(str::to_string);
     let result = tokio::task::spawn_blocking(move || {
-        ledger::set_watermark_blocking_at(&sqlite_path, dbnum, &file_name, sesno, fingerprint.as_deref())
+        RelayStore::new(&sqlite_path).set_watermark(dbnum, &file_name, sesno, fingerprint.as_deref())
     })
     .await;
     match result {
@@ -387,7 +385,7 @@ async fn touch_fingerprint(sqlite_path: &Path, dbnum: u32, fingerprint: &str) {
     let sqlite_path = sqlite_path.to_path_buf();
     let fingerprint = fingerprint.to_string();
     let result = tokio::task::spawn_blocking(move || {
-        ledger::touch_watermark_fingerprint_blocking_at(&sqlite_path, dbnum, &fingerprint)
+        RelayStore::new(&sqlite_path).touch_watermark_fingerprint(dbnum, &fingerprint)
     })
     .await;
     match result {

@@ -13,7 +13,6 @@ pub mod file_sync;
 pub mod health;
 pub mod inbox;
 pub mod landing;
-pub mod ledger;
 pub mod manifest;
 pub mod mqtt_msg;
 pub mod paths;
@@ -21,8 +20,10 @@ pub mod persist;
 pub mod resume;
 pub mod signing;
 pub mod state;
+pub mod store;
 pub mod text;
 pub mod topics;
+pub mod verify;
 pub mod watch;
 
 use std::path::PathBuf;
@@ -176,7 +177,7 @@ pub async fn start(request: StartRequest) -> anyhow::Result<StartOutcome> {
             "关"
         }
     );
-    ledger::ensure_schema_now_at(paths.sqlite.clone()).await;
+    store::RelayStore::new(&paths.sqlite).ensure_schema_now().await;
     inbox::housekeeping_at(paths.sqlite.clone()).await;
 
     let context = Arc::new(RelayContext {

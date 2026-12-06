@@ -9,10 +9,11 @@ use std::time::Duration;
 use super::config::RelayConfig;
 use super::context::{MqttIdentity, RelayContext, SharedContext};
 use super::inbox::{self, InboxItem, InboxRow};
-use super::ledger::{self, Direction, LedgerRow, VerifyStatus};
 use super::mqtt_msg::SyncE3dFileMsg;
 use super::paths::RelayPaths;
 use super::signing::{self, SignatureVerdict};
+use super::store::{ChangeEntry, DiffStatus, DiffTally, Direction, LedgerRow, RelayStore, VerifyStatus};
+use super::verify;
 
 /// 发布端每个库保留的版本化 CBA 个数（`<name>.s<sesno>.cba`）。
 pub const CBA_VERSIONS_KEEP: usize = 2;
@@ -29,10 +30,10 @@ pub struct PublishSourceFile {
     /// e3d-io 实际读到的 latest sesno（台账 `sesno_seen`）。
     pub sesno_seen: Option<u32>,
     /// e3d-io 会话 diff 计数；None 且 `diff_status` 为 None 时台账记 `diff_status = skipped`。
-    pub diff: Option<super::ledger::DiffTally>,
-    pub diff_status: Option<super::ledger::DiffStatus>,
+    pub diff: Option<DiffTally>,
+    pub diff_status: Option<DiffStatus>,
     /// 变更清单（RefNo 级），进 `e3d_sync_changes`。
-    pub changes: Vec<super::ledger::ChangeEntry>,
+    pub changes: Vec<ChangeEntry>,
     /// 台账 `verify_detail`：中继轮询用它记 diff 判不了的原因、清单截断（`changes_truncated:<总数>`）等。
     pub verify_detail: Option<String>,
     /// 库号；有它才会把这一版记进对账清单的源文件缓存（`relay_source_cache`）。
@@ -212,7 +213,6 @@ impl MqttFilePublisher {
 
     /// 压缩并发布本轮已成功提交（或中继轮询判定有变更）的源 db 文件。
     pub async fn publish_source_files(&self, files: &[PublishSourceFile]) -> anyhow::Result<()> {
-        use super::ledger::DiffStatus;
         if files.is_empty() {
             return Ok(());
         }
@@ -251,7 +251,7 @@ impl MqttFilePublisher {
             }
             if let Some(declared) = file.sesno {
                 let probe = file.path.clone();
-                let actual = tokio::task::spawn_blocking(move || ledger::latest_sesno_of(&probe))
+                let actual = tokio::task::spawn_blocking(move || verify::latest_sesno_of(&probe))
                     .await.ok().flatten();
                 if let Some(actual) = actual
                     && actual != declared
@@ -303,7 +303,7 @@ impl MqttFilePublisher {
         let bytes = self
             .publish_json(&topic, &mut payload, |msg, sig| msg.sig = sig, true)
             .await?;
-        let msg_id = ledger::msg_id_from_bytes(&bytes);
+        let msg_id = verify::msg_id_from_bytes(&bytes);
         let msg_timestamp = payload.timestamp.clone();
         let rows = published
             .iter()
@@ -328,7 +328,7 @@ impl MqttFilePublisher {
                 row
             })
             .collect();
-        ledger::record_at(self.paths.sqlite.clone(), rows).await;
+        RelayStore::new(&self.paths.sqlite).record_ledger(rows).await;
         Ok(())
     }
 }
@@ -388,7 +388,7 @@ pub async fn enqueue_sync_message(context: &RelayContext, msg: &SyncE3dFileMsg, 
             target_path: None,
         });
     }
-    ledger::record_at(context.paths.sqlite.clone(), skipped_rows).await;
+    RelayStore::new(&context.paths.sqlite).record_ledger(skipped_rows).await;
     let outcomes = inbox::enqueue_at(context.paths.sqlite.clone(), items).await;
     let queued = outcomes
         .iter()
@@ -470,19 +470,20 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
         && path.exists()
     {
         let probe_path = path.clone();
-        let local = tokio::task::spawn_blocking(move || ledger::latest_sesno_of(&probe_path))
+        let local = tokio::task::spawn_blocking(move || verify::latest_sesno_of(&probe_path))
             .await.ok().flatten();
         if let Some(local) = local {
             if local > declared {
                 let sqlite_for_wm = context.paths.sqlite.clone();
                 let watermark = match dbnum {
                     Some(dbnum) => tokio::task::spawn_blocking(move || {
-                        ledger::load_watermarks_blocking_at(&sqlite_for_wm)
+                        RelayStore::new(&sqlite_for_wm).get_watermark(dbnum)
                     })
                     .await
                     .ok()
                     .and_then(Result::ok)
-                    .and_then(|map| map.get(&dbnum).map(|w| w.sesno)),
+                    .flatten()
+                    .map(|w| w.sesno),
                     None => None,
                 };
                 match decide_local_ahead(local, declared, watermark) {
@@ -518,13 +519,14 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
             {
                 let hash_path = path.clone();
                 let actual =
-                    tokio::task::spawn_blocking(move || ledger::blake2b512_file_hex(&hash_path))
+                    tokio::task::spawn_blocking(move || verify::blake2b512_file_hex(&hash_path))
                         .await.ok().and_then(Result::ok);
                 if actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected.trim())) {
                     // 已经是这一份了：只补水位、补只读，不再下载
                     if let Some(dbnum) = dbnum {
-                        ledger::upsert_watermark_at(context.paths.sqlite.clone(), dbnum, row.file_name.clone(), local)
-                        .await;
+                        RelayStore::new(&context.paths.sqlite)
+                            .upsert_watermark(dbnum, row.file_name.clone(), local)
+                            .await;
                         super::manifest::note_held_changed();
                     }
                     if context.config.readonly_copies {
@@ -565,7 +567,7 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
 
     // 校验在 .incoming 上做：hash（消息 file_hashes[i]）→ e3d-io 打开 → sesno（消息 file_sesnos[i]）
     super::activity::set_stage(&row.id, super::activity::Stage::Verify);
-    let verdict = ledger::verify_cloned_file(incoming.clone(), row.declared_hash.clone(), row.declared_sesno).await;
+    let verdict = verify::verify_cloned_file(incoming.clone(), row.declared_hash.clone(), row.declared_sesno).await;
     if !verdict.file_is_trustworthy() {
         let _ = tokio::fs::remove_file(&incoming).await;
         log::warn!(
@@ -628,7 +630,9 @@ pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep
 
     // 盘上是一个能打开的库且没有硬性不一致 → 把水位推到实际 sesno，防止本站中继轮询把刚收到的文件再广播出去。
     if let (Some(dbnum), Some(sesno_seen)) = (dbnum, verdict.sesno_seen) {
-        ledger::upsert_watermark_at(context.paths.sqlite.clone(), dbnum, row.file_name.clone(), sesno_seen).await;
+        RelayStore::new(&context.paths.sqlite)
+            .upsert_watermark(dbnum, row.file_name.clone(), sesno_seen)
+            .await;
         super::manifest::note_held_changed();
     }
     match verdict.verify_status {
@@ -695,7 +699,7 @@ async fn clone_to_incoming(
 pub fn swap_in_place(path: &Path, incoming: &Path, keep: usize) -> std::io::Result<Option<PathBuf>> {
     let _window = super::landing::WindowGuard::open(path);
     let backup = if path.exists() {
-        let old_sesno = ledger::latest_sesno_of(path);
+        let old_sesno = verify::latest_sesno_of(path);
         let backup = backup_path(path, old_sesno);
         std::fs::rename(path, &backup)?;
         Some(backup)
@@ -906,7 +910,7 @@ pub async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) {
             return;
         }
     };
-    let msg_id = ledger::msg_id_from_bytes(payload);
+    let msg_id = verify::msg_id_from_bytes(payload);
     if let Some(reason) = reject_reason(context, payload) {
         log::warn!("MQTT 同步消息来自 {} 被拒收: {reason}", sync_message.location);
         let rows = sync_message
@@ -928,7 +932,7 @@ pub async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) {
                 row
             })
             .collect();
-        ledger::record_at(context.paths.sqlite.clone(), rows).await;
+        RelayStore::new(&context.paths.sqlite).record_ledger(rows).await;
         return;
     }
     if super::config::same_ident(&sync_message.location, &context.config.location) {

@@ -1,16 +1,14 @@
 //! 收件箱 worker 正在处理的那一行（Spec 047）。
 //! 进程内只有一个槽：worker 一次只落一行。[`InFlightGuard`] 在 Drop 时如果槽里还是这一行就清空，
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 use chrono::Utc;
-use rusqlite::{Connection, params};
 use serde::Serialize;
 
 use super::inbox::InboxRow;
-use super::{file_sync, ledger};
+use super::store::RelayStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,7 +42,6 @@ fn with_slot<T>(body: impl FnOnce(&mut Option<InFlightActivity>) -> T) -> T {
     body(&mut slot)
 }
 
-/// `begin` 到 Drop。只清掉自己登记的那一行，后来的 `begin` 不会被旧 guard 抹掉。
 #[must_use = "Drop 时才清掉在途登记"]
 pub struct InFlightGuard {
     inbox_id: String,
@@ -67,7 +64,6 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// 登记这一行，阶段从 `judge` 开始。`attempt` 是这次尝试（已失败次数 + 1）。
 pub fn begin(row: &InboxRow) -> InFlightGuard {
     let activity = InFlightActivity {
         inbox_id: row.id.clone(),
@@ -94,7 +90,6 @@ pub fn set_stage(inbox_id: &str, stage: Stage) {
     });
 }
 
-/// 更新已传输字节。`done` 只增不减；`total == None` 时保留已经知道的总量。
 pub fn set_bytes(inbox_id: &str, done: u64, total: Option<u64>) {
     with_slot(|slot| {
         if let Some(current) = slot.as_mut().filter(|current| current.inbox_id == inbox_id) {
@@ -151,189 +146,12 @@ pub struct ActivityDbSnapshot {
 }
 
 pub async fn read_recent(sqlite: PathBuf, archives: PathBuf, recent: u32) -> ActivityDbSnapshot {
-    tokio::task::spawn_blocking(move || read_activity_tables(&sqlite, &archives, recent))
+    tokio::task::spawn_blocking(move || RelayStore::new(&sqlite).read_activity_ro(&archives, recent))
         .await
         .unwrap_or_else(|error| {
             log::warn!("collab activity 查询任务异常，按空结果返回: {error}");
             ActivityDbSnapshot::default()
         })
-}
-
-fn read_activity_tables(sqlite: &Path, archives: &Path, recent: u32) -> ActivityDbSnapshot {
-    let Some(conn) = ledger::open_ro_if_exists(sqlite) else {
-        return ActivityDbSnapshot::default();
-    };
-    let published = if ledger::table_exists(&conn, "e3d_sync_ledger") {
-        match query_published(&conn, archives, recent) {
-            Ok(rows) => rows,
-            Err(error) => {
-                log::warn!("collab activity 读取 published 失败，按空列表返回: {error}");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    let has_inbox = ledger::table_exists(&conn, "relay_inbox");
-    let landed = if has_inbox {
-        match query_landed(&conn, recent) {
-            Ok(rows) => rows,
-            Err(error) => {
-                log::warn!("collab activity 读取 landed 失败，按空列表返回: {error}");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    let queued = if has_inbox {
-        match query_queued(&conn) {
-            Ok(count) => count,
-            Err(error) => {
-                log::warn!("collab activity 读取 queued 失败，按 0 返回: {error}");
-                0
-            }
-        }
-    } else {
-        0
-    };
-    ActivityDbSnapshot { queued, published, landed, }
-}
-
-fn query_published(conn: &Connection, archives: &Path, recent: u32) -> rusqlite::Result<Vec<PublishedEntry>> {
-    let mut stmt = conn.prepare(
-        "SELECT file_name, sesno_from, sesno_to, diff_inserted, diff_deleted, diff_modified, \
-         verify_status, created_at \
-         FROM e3d_sync_ledger WHERE direction = 'outbound' \
-         ORDER BY created_at DESC LIMIT ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![i64::from(recent)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    // 单次请求内对归档文件名做局部缓存，避免 2 秒高频轮询下对同名 .cba 重复调用 fs::metadata
-    let mut size_cache: HashMap<String, Option<u64>> = HashMap::new();
-    Ok(rows
-        .into_iter()
-        .map(
-            |(file_name, sesno_from, sesno_to, inserted, deleted, modified, status, at)| {
-                let sesno_to = opt_u32(sesno_to);
-                let cba_name = file_sync::cba_file_name(&file_name, sesno_to);
-                let cba_bytes = *size_cache
-                    .entry(cba_name)
-                    .or_insert_with(|| cba_len(archives, &file_name, sesno_to));
-                let diff = if inserted.is_none() && deleted.is_none() && modified.is_none() {
-                    None
-                } else {
-                    Some(ActivityDiff {
-                        inserted: inserted.unwrap_or(0).max(0),
-                        deleted: deleted.unwrap_or(0).max(0),
-                        modified: modified.unwrap_or(0).max(0),
-                    })
-                };
-                PublishedEntry {
-                    at,
-                    dbnum: dbnum_from_file_name(&file_name),
-                    file_name,
-                    sesno_from: opt_u32(sesno_from),
-                    sesno_to,
-                    cba_bytes,
-                    diff,
-                    status,
-                }
-            },
-        )
-        .collect())
-}
-
-fn query_landed(conn: &Connection, recent: u32) -> rusqlite::Result<Vec<LandedEntry>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, location, file_name, dbnum, declared_sesno, created_at, updated_at, \
-         state, attempts, last_error, last_status, next_retry_at \
-         FROM relay_inbox \
-         WHERE state IN ('done', 'dead') OR (state = 'pending' AND attempts > 0) \
-         ORDER BY updated_at DESC LIMIT ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![i64::from(recent)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, String>(11)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut items = Vec::new();
-    for (
-        id,
-        from,
-        file_name,
-        dbnum,
-        sesno,
-        received_at,
-        finished_at,
-        state,
-        attempts,
-        last_error,
-        last_status,
-        next_retry_at,
-    ) in rows
-    {
-        let Some(outcome) = landing_outcome(&state, attempts, last_status.as_deref()) else {
-            continue;
-        };
-        items.push(LandedEntry {
-            dbnum: opt_u32(dbnum).or_else(|| dbnum_from_file_name(&file_name)),
-            sesno: opt_u32(sesno),
-            error: last_error.as_deref().map(super::text::redact_url_queries),
-            next_retry_at: (outcome == "retrying").then_some(next_retry_at),
-            inbox_id: id,
-            from,
-            file_name,
-            received_at,
-            finished_at,
-            outcome,
-        });
-    }
-    Ok(items)
-}
-
-fn query_queued(conn: &Connection) -> rusqlite::Result<u64> {
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM relay_inbox WHERE state = 'pending'",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(count.max(0) as u64)
-}
-
-fn landing_outcome(state: &str, attempts: i64, last_status: Option<&str>) -> Option<&'static str> {
-    match state {
-        "done" if last_status == Some("skipped") => Some("skipped"),
-        "done" => Some("landed"),
-        "dead" => Some("dead"),
-        "pending" if attempts > 0 => Some("retrying"),
-        _ => None,
-    }
 }
 
 pub fn dbnum_from_file_name(file_name: &str) -> Option<u32> {
@@ -352,15 +170,6 @@ pub fn dbnum_from_file_name(file_name: &str) -> Option<u32> {
     } else {
         digits.parse().ok()
     }
-}
-
-fn opt_u32(value: Option<i64>) -> Option<u32> { value.and_then(|value| u32::try_from(value).ok()) }
-
-fn cba_len(archives: &Path, file_name: &str, sesno_to: Option<u32>) -> Option<u64> {
-    let name = file_sync::cba_file_name(file_name, sesno_to);
-    std::fs::metadata(archives.join(name))
-        .ok()
-        .map(|meta| meta.len())
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
