@@ -116,6 +116,50 @@ impl SyncE3dFileMsg {
     }
 }
 
+pub const MANIFEST_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnedEntry {
+    pub dbnum: u32,
+    pub file_name: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub rel_path: String,
+    pub sesno: u32,
+    pub hash: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeldEntry {
+    pub dbnum: u32,
+    pub file_name: String,
+    pub sesno: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Manifest {
+    pub version: u32,
+    #[serde(default)]
+    pub group_id: String,
+    pub location: String,
+    pub project_code: String,
+    pub location_dbs: Vec<u32>,
+    pub file_server_host: String,
+    #[serde(rename = "relay_version", default)]
+    pub relay_version: String,
+    pub generated_at: String,
+    pub owned: Vec<OwnedEntry>,
+    pub held: Vec<HeldEntry>,
+    #[serde(default)]
+    pub sig: String,
+}
+
+impl Manifest {
+    pub fn topic(&self) -> String { manifest_topic(&self.group_id, &self.location) }
+}
+
 fn hmac_hex(secret: &str, data: &[u8]) -> String {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts arbitrary secret length");
     mac.update(data);

@@ -13,7 +13,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use super::activity::{ActivityDbSnapshot, ActivityDiff, LandedEntry, PublishedEntry, dbnum_from_file_name};
 use super::config::same_ident;
 use super::db_index::DbFileRecord;
-use super::inbox::{EnqueueOutcome, InboxCounts, InboxItem, InboxRow, InboxState, MANIFEST_MSG_PREFIX};
+use super::inbound::{EnqueueOutcome, InboxCounts, InboxItem, InboxRow, InboxState, MANIFEST_MSG_PREFIX};
 use super::text::redact_url_queries;
 
 pub const MAX_CHANGES_PER_ROW: usize = 20_000;
@@ -1328,7 +1328,7 @@ fn query_published(conn: &Connection, archives: &Path, recent: u32) -> rusqlite:
         .into_iter()
         .map(|(file_name, sesno_from, sesno_to, inserted, deleted, modified, status, at)| {
             let sesno_to = opt_u32(sesno_to);
-            let cba_name = super::file_sync::cba_file_name(&file_name, sesno_to);
+            let cba_name = super::outbound::cba_file_name(&file_name, sesno_to);
             let cba_bytes = *size_cache
                 .entry(cba_name.clone())
                 .or_insert_with(|| std::fs::metadata(archives.join(&cba_name)).ok().map(|m| m.len()));

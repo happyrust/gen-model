@@ -9,10 +9,9 @@ mod clock;
 mod config;
 mod conflicts;
 mod db_index;
-mod file_sync;
 mod health;
-mod inbox;
-mod manifest;
+mod inbound;
+mod outbound;
 mod protocol;
 mod resume;
 mod runtime;
@@ -20,7 +19,6 @@ mod store;
 mod text;
 mod transport;
 mod verify;
-mod watch;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -42,12 +40,12 @@ pub use conflicts::ConflictWarning;
 use db_index::ProbeCacheHandle;
 use health::{ConnCellHandle, SubHandle, WatchHandle};
 pub use health::{ConnSnapshot, ConnState, SubSnapshot, WatchSnapshot};
-pub use inbox::{InboxCounts, InboxRow, InboxState};
-use manifest::ManifestCoordinator;
-pub use manifest::{
-    CorruptedPeerItem, LagEntry, OwnSummary, PeerItem, PeerLagStatus, PeerManifestItem,
-    PeerOwnedSummary, PeersSnapshot, PublishSnapshot,
+pub use inbound::{
+    CorruptedPeerItem, InboxCounts, InboxRow, InboxState, LagEntry, OwnSummary, PeerItem,
+    PeerLagStatus, PeerManifestItem, PeerOwnedSummary, PeersSnapshot,
 };
+use outbound::ManifestCoordinator;
+pub use outbound::PublishSnapshot;
 pub use protocol::{download_token, verify_download};
 use resume::ResumeTracker;
 pub use resume::{ResumeSnapshot, ResumeState};
@@ -666,7 +664,7 @@ impl Relay {
             if config.shared_secret_opt().is_some() { "开" } else { "关" }
         );
         self.core.store.ensure_schema_now().await;
-        inbox::housekeeping_at(self.core.paths.sqlite.clone()).await;
+        inbound::housekeeping_at(self.core.paths.sqlite.clone()).await;
 
         let context = Arc::new(RelayContext {
             config: Arc::clone(&config),
@@ -742,7 +740,7 @@ impl Relay {
         let watch_clock = Arc::clone(&self.core.clock);
         let watch_stop_rx = worker_stop_rx.clone();
         let watch_handle = tokio::spawn(async move {
-            if let Err(error) = watch::run_relay_watch(watch::RelaySyncOptions {
+            if let Err(error) = outbound::run_relay_watch(outbound::RelaySyncOptions {
                 config: watch_config,
                 paths: watch_paths,
                 project_roots: watch_roots,
@@ -763,7 +761,7 @@ impl Relay {
 
         let inbox_max = config.inbox_max_attempts;
         let backup_keep = config.backup_keep;
-        let inbox_handle = tokio::spawn(inbox::run_worker(
+        let inbox_handle = tokio::spawn(inbound::run_worker(
             shared.clone(),
             inbox_max,
             backup_keep,
@@ -864,7 +862,7 @@ impl Relay {
             _ => None,
         };
         let shown = view.config.as_deref().or(file_config);
-        let inbox_counts = inbox::counts_at(self.core.paths.sqlite.clone()).await;
+        let inbox_counts = inbound::counts_at(self.core.paths.sqlite.clone()).await;
         let resume_snap = self.core.resume.snapshot();
         let publish = self.core.manifest.publish_snapshot();
         StatusSnapshot {
@@ -914,7 +912,7 @@ impl Relay {
             _ => (String::new(), Vec::new(), String::new(), 300),
         };
         let active = self.is_active().await;
-        manifest::peers_snapshot_at(
+        inbound::peers_snapshot_at(
             self.core.paths.sqlite.clone(),
             &group,
             &location,
@@ -1039,7 +1037,7 @@ impl Relay {
         let view = self.runtime_snapshot().await;
         checks.push(doctor_mqtt_check("mqtt.publisher", view.active, view.publisher.as_ref()));
         checks.push(doctor_mqtt_check("mqtt.subscriber", view.active, view.subscriber.as_ref()));
-        let counts = inbox::counts_at(self.core.paths.sqlite.clone()).await;
+        let counts = inbound::counts_at(self.core.paths.sqlite.clone()).await;
         checks.push(if counts.dead > 0 {
             doc_check("inbox.dead", "warn", format!("{} 条死信", counts.dead), Some("在收件箱里重试或核对对端下载地址"))
         } else {
@@ -1178,19 +1176,19 @@ impl Relay {
                 message: "limit 必须在 1–500".into(),
             });
         }
-        let mut items = inbox::list_at(self.core.paths.sqlite.clone(), state, limit as usize)
+        let mut items = inbound::list_at(self.core.paths.sqlite.clone(), state, limit as usize)
             .await
             .map_err(RelayError::Internal)?;
         for row in &mut items {
             row.url = text::strip_url_query(&row.url);
             row.last_error = row.last_error.as_deref().map(text::redact_url_queries);
         }
-        let counts = inbox::counts_at(self.core.paths.sqlite.clone()).await;
+        let counts = inbound::counts_at(self.core.paths.sqlite.clone()).await;
         Ok(InboxListSnapshot { items, counts, limit })
     }
 
     pub async fn retry_inbox(&self, id: String) -> Result<(), RelayError> {
-        let ok = inbox::retry_at(self.core.paths.sqlite.clone(), id)
+        let ok = inbound::retry_at(self.core.paths.sqlite.clone(), id)
             .await
             .map_err(RelayError::Internal)?;
         if !ok {
@@ -1246,7 +1244,7 @@ impl Relay {
         let Some(context) = context else {
             return Err(RelayError::NotActive);
         };
-        Ok(manifest::pull_all(&context).await)
+        Ok(inbound::pull_all(&context).await)
     }
 
     pub async fn verify_archive_download(&self, name: &str, query: Option<&str>) -> Result<(), RelayError> {
@@ -1290,7 +1288,7 @@ fn spawn_subscriber(
     let sub_reporter = sub_health.reporter(clock);
     let shared = SharedContext::new(context);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let handle = tokio::spawn(file_sync::poll_sync_e3d_mqtt_events_with_stop(
+    let handle = tokio::spawn(inbound::poll_sync_e3d_mqtt_events_with_stop(
         shared.clone(),
         1_000,
         30_000,
@@ -1378,7 +1376,7 @@ async fn doctor_writable_check(paths: &RelayPaths, ready: Option<&RelayConfig>) 
         records
             .into_iter()
             .filter(|record| own_dbs.contains(&record.dbnum))
-            .filter(|record| file_sync::is_readonly(Path::new(&record.file_path)))
+            .filter(|record| inbound::is_readonly(Path::new(&record.file_path)))
             .map(|record| record.file_name)
             .collect::<Vec<_>>()
     })

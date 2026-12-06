@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 use super::clock::{Clock, SystemClock};
-use super::inbox::InboxRow;
+use super::inbound::InboxRow;
 use super::store::RelayStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -185,7 +185,7 @@ pub fn dbnum_from_file_name(file_name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inbox::{InboxRow, InboxState};
+    use crate::inbound::{InboxRow, InboxState};
 
     fn sample(id: &str, attempts: u32) -> InboxRow {
         InboxRow {
@@ -269,7 +269,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let cba_name = crate::file_sync::cba_file_name("scb6047047_0001", Some(113));
+        let cba_name = crate::outbound::cba_file_name("scb6047047_0001", Some(113));
         std::fs::write(paths.archives.join(cba_name), vec![7u8; 42]).unwrap();
         let snap = read_recent(paths.sqlite.clone(), paths.archives.clone(), 20).await;
         assert_eq!(snap.queued, 2);

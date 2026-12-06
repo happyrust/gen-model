@@ -8,7 +8,7 @@ use super::clock::Clock;
 use super::config::{MqttIdentity, RelayConfig, RelayPaths};
 use super::conflicts::ConflictRegistry;
 use super::db_index::LocalFileIndex;
-use super::manifest::ManifestCoordinator;
+use super::outbound::ManifestCoordinator;
 use super::store::RelayStore;
 
 #[derive(Clone)]
