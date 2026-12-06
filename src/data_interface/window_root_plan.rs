@@ -905,6 +905,9 @@ pub struct WindowRootSources {
     /// 元素级变化清单的候选（计划 2026-10-24 W3）：账本按 refno 折成一元素一条，带两端属主链；选完根之后
     /// 由 [`build_model_update_plan_from_window`] 折成清单寄存给执行体。不进计划、不持久。
     pub(crate) changes: crate::data_interface::task_change_list::WindowChanges,
+    /// 元数据门判定为仅缓存戳（[`NoModelTier::CacheStamp`]：`CACHID` / `SPAMAP`）跳变的元素 `(word0, word1)`：
+    /// 不得用于跳过结构事件，仅在 `room_definition_change_excluding_cache_stamps` 过滤 `AttributesModified`。
+    pub(crate) cache_stamp_refnos: BTreeSet<(u32, u32)>,
     /// GitHub #68：`collect` 内各段的墙钟，只记账。
     pub(crate) timings: WindowSourceTimings,
 }
@@ -1861,6 +1864,10 @@ impl WindowRootSources {
         };
         let tiers = tiers.into_inner();
         let unseeded = unseeded.into_inner();
+        let cache_stamp_refnos: BTreeSet<(u32, u32)> = tiers
+            .iter()
+            .filter_map(|(&key, &tier)| (tier == NoModelTier::CacheStamp).then_some(key))
+            .collect();
         timings.ledger = lap(&mut tick);
         let drop_no_geometry = crate::options::model_entry_drop_no_geometry();
         let closure = if drop_no_geometry || !unseeded.is_empty() {
@@ -2092,18 +2099,26 @@ impl WindowRootSources {
             let cable = cable_on.then(|| {
                 scope.spawn(|| {
                     let started = Instant::now();
+                    let sources = crate::data_interface::cable_endpoint::sources_from_plan_with_base_and_target_owners(
+                        &plan,
+                        &base_index.owners,
+                        &index.owners,
+                        &roots_s_full,
+                        &roots_t,
+                    );
                     let cascade =
-                        crate::data_interface::cable_endpoint::CableEndpointCascade::collect(
-                            &plan,
+                        crate::data_interface::cable_endpoint::CableEndpointCascade::from_sources_with_base(
+                            &sources,
                             file,
                             target_sesno,
+                            &base_index.owners,
                             &index.owners,
                             &roots_t,
                         )
-                        .with_foreign_members(
-                            &plan,
+                        .with_foreign_members_for_sources_with_base(
+                            &sources,
+                            &base_index.owners,
                             &index.owners,
-                            &roots_t,
                             index.dbnum,
                             design_dbs,
                         );
@@ -2198,10 +2213,11 @@ impl WindowRootSources {
         // 这两格与 `cascade_degraded` 是两件事：那一位说「整窗退化了」，这两格说
         // 「退化是因为几个成员读不动」。
         {
-            let unresolved_members = design_dbs.iter().filter(|db| db.sesno.is_none()).count();
-            timings.unreadable_members = unresolved_members
-                + structural_connection.unreadable_sources
-                + cable_endpoint.query_failures;
+            timings.unreadable_members = count_unreadable_cascade_members(
+                design_dbs,
+                &structural_connection,
+                &cable_endpoint,
+            );
             timings.unreadable_dbs = design_reference.unreadable_dbs.len();
         }
         timings.cascades = lap(&mut tick);
@@ -2248,6 +2264,7 @@ impl WindowRootSources {
             design_reference,
             rigid,
             changes,
+            cache_stamp_refnos,
             timings,
         })
     }
@@ -2358,8 +2375,7 @@ impl WindowRootSources {
     }
 
     /// 三条级联命中、却落在**别的设计库**里的元素——跨库交接的输入（GitHub #34 前置 2 / #35 / #143）：C2 的跨库对端、
-    /// C8 的跨库引用者、P4 里带条件那一类触发了的跨库引用者（被支撑的管件换了规格，别的库里经 `COMPRE` 指着它的
-    /// 支撑件）。关着的级联那一份是空的。
+    /// C8 的跨库引用者、P4 里触发了的跨库引用者（`POSREF` 直接引用者与带条件 `COMPRE` 引用者）。关着的级联那一份是空的。
     pub(crate) fn cross_db_cascade_elements(&self) -> impl Iterator<Item = e3d_io::RefNo> + '_ {
         self.structural_connection
             .far_end_cross_db
@@ -2428,13 +2444,52 @@ impl WindowRootSources {
         WindowImpact {
             touched,
             closure_complete: self.closure.is_complete(),
-            cascade_degraded: self.design_reference.degraded.clone(),
+            cascade_degraded: combine_cascade_degraded_reasons(
+                &self.design_reference,
+                &self.cable_endpoint,
+            ),
             unresolved: self.plan.report.unresolved.len(),
             candidates: self.plan.report.candidates,
             cache_stamp: self.plan.report.cache_stamp,
             index_keys: self.index_keys,
         }
     }
+}
+
+fn combine_cascade_degraded_reasons(
+    design_reference: &crate::data_interface::reverse_reference::DesignReferenceCascade,
+    cable_endpoint: &crate::data_interface::cable_endpoint::CableEndpointCascade,
+) -> Option<String> {
+    let cable_reason = cable_endpoint.degraded_reason();
+    let parts: Vec<&str> = [design_reference.degraded.as_deref(), cable_reason.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("；"))
+}
+
+fn count_unreadable_cascade_members(
+    design_dbs: &[crate::data_interface::reverse_reference::SourceDb],
+    structural_connection: &crate::data_interface::structural_connection::StructuralConnectionCascade,
+    cable_endpoint: &crate::data_interface::cable_endpoint::CableEndpointCascade,
+) -> usize {
+    let unresolved_member_dbs: BTreeSet<u32> = design_dbs
+        .iter()
+        .filter(|db| db.sesno.is_none())
+        .map(|db| db.dbnum)
+        .collect();
+    let extra_cable_unreadable_members = cable_endpoint
+        .foreign
+        .unreadable_members
+        .keys()
+        .filter(|dbnum| !unresolved_member_dbs.contains(dbnum))
+        .count();
+    unresolved_member_dbs.len()
+        + structural_connection.unreadable_sources
+        + usize::from(cable_endpoint.engine_unavailable)
+        + cable_endpoint.query_failures
+        + cable_endpoint.foreign.query_failures
+        + extra_cable_unreadable_members
 }
 
 /// `roots_S` 里「已发布且安定」的根（ADR-079）：S 端根集减去进程内账本里**还欠着**的根
@@ -2978,10 +3033,11 @@ pub(crate) async fn build_model_update_plan_from_window(
     // 面板自身的变化（d-819 / ADR-073 D13）：本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL /
     // CFLOOR）→ 给本库排一条 `RoomOnly`——任务在本批根刷盘之后用现有几何重算本库全部根的两张
     // 房间边。逐根路径只算「本根在哪些面板里」，面板那一侧变了、它名下别的根点不着，这是那个盲区
-    // 的填法；不解析账本 `detail` 散文，只按 noun 判。
-    if let Some(reason) =
-        crate::data_interface::room_recompute::room_definition_change(sources.plan.ledger.entries())
-    {
+    // 的填法；不解析账本 `detail` 散文，仅按元数据门全集判定的 `CacheStamp` 过滤纯戳属性修改。
+    if let Some(reason) = crate::data_interface::room_recompute::room_definition_change_excluding_cache_stamps(
+        sources.plan.ledger.entries(),
+        &sources.cache_stamp_refnos,
+    ) {
         out.warnings.push(format!(
             "dbnum={dbnum}: room definition changed — {reason}; a RoomOnly recompute of every \
              root's room edges runs in this task after the roots are durable (d-819)"
@@ -3143,6 +3199,8 @@ pub struct StartupWindowReport {
     /// `model_update_pending` 行再由任务领回来）。`RegenRoot` 是要重生成的根，其余是就地
     /// 执行的副动作。
     pub work_items: Vec<ModelWorkItem>,
+    /// 本窗跨库级联命中的外库元素（按对端库 `dbnum` 分组），交给调用方执行体派发跨库交接。
+    pub cross_db_elements: BTreeMap<u32, Vec<String>>,
 }
 
 /// 还没失败过的可解析根才并进批量重生成（ADR-012）；失败过的逐根跑，让它的错误自己说出口。
@@ -3156,6 +3214,15 @@ pub(crate) async fn enumerate_target_roots(
     dbnum: u32,
     target_sesno: u32,
 ) -> anyhow::Result<Vec<GenerationRoot>> {
+    enumerate_target_roots_with_owners(dbnum, target_sesno)
+        .await
+        .map(|(roots, _)| roots)
+}
+
+pub(crate) async fn enumerate_target_roots_with_owners(
+    dbnum: u32,
+    target_sesno: u32,
+) -> anyhow::Result<(Vec<GenerationRoot>, Arc<BTreeMap<(u32, u32), RefNo>>)> {
     let service = crate::fast_model::e3d_model_service::E3dModelService::from_current().await?;
     let unit_types = crate::data_interface::generation_root::configured_delivery_unit_types();
     let sesno = (target_sesno > 0).then_some(target_sesno);
@@ -3163,10 +3230,102 @@ pub(crate) async fn enumerate_target_roots(
         let file = service.source_file(dbnum)?.to_path_buf();
         let target = service.build_set(dbnum, sesno)?;
         let index = scan_index(&file, sesno)?;
-        enumerate_generation_roots(&target, &index.roots, &unit_types)
+        let roots = enumerate_generation_roots(&target, &index.roots, &unit_types)?;
+        anyhow::Ok((roots, index.owners))
     })
     .await
     .map_err(|error| anyhow::anyhow!("target root enumeration task failed: {error}"))?
+}
+
+fn collect_fallback_stale_delete_targets(
+    target_roots: &[GenerationRoot],
+    target_owners: &BTreeMap<(u32, u32), RefNo>,
+    projected_roots: &[RefNo],
+    chasing_roots: &[RefnoEnum],
+    durable_inst_rows: &[(RefnoEnum, Vec<i64>)],
+    durable_tubi_roots: &[RefnoEnum],
+) -> Vec<RefnoEnum> {
+    let target_root_set: BTreeSet<RefnoEnum> = target_roots.iter().map(|root| root.root).collect();
+    let target_packed: BTreeSet<i64> = target_roots
+        .iter()
+        .map(|root| crate::fast_model::model_memory_store::packed_refno(refno_to_e3d(root.root)))
+        .collect();
+    let mut stale = BTreeSet::new();
+    for root in projected_roots {
+        let refno = refno_from_e3d(*root);
+        if !target_root_set.contains(&refno) {
+            stale.insert(refno);
+        }
+    }
+    for refno in chasing_roots {
+        if !target_root_set.contains(refno) {
+            stale.insert(*refno);
+        }
+    }
+    for refno in durable_tubi_roots {
+        if target_root_set.contains(refno) {
+            continue;
+        }
+        let e3d = refno_to_e3d(*refno);
+        if target_owners.contains_key(&(e3d.word0, e3d.word1)) {
+            continue;
+        }
+        stale.insert(*refno);
+    }
+    for (refno, anc) in durable_inst_rows {
+        if target_root_set.contains(refno) {
+            continue;
+        }
+        if anc.iter().any(|packed| target_packed.contains(packed)) {
+            continue;
+        }
+        let e3d = refno_to_e3d(*refno);
+        if target_owners.contains_key(&(e3d.word0, e3d.word1)) {
+            continue;
+        }
+        stale.insert(*refno);
+    }
+    stale.into_iter().collect()
+}
+
+async fn load_durable_model_entries_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    dbnum: u32,
+) -> anyhow::Result<(Vec<(RefnoEnum, Vec<i64>)>, Vec<RefnoEnum>)> {
+    #[derive(serde::Deserialize)]
+    struct InstRow {
+        refno: Option<String>,
+        #[serde(default)]
+        anc: Option<Vec<i64>>,
+    }
+    let mut response = db
+        .query(format!(
+            "SELECT record::id(in) AS refno, anc FROM inst_relate WHERE dbnum = {dbnum} AND in != NONE;\n\
+             SELECT VALUE record::id(in) FROM tubi_relate WHERE dbnum = {dbnum} AND in != NONE;"
+        ))
+        .await
+        .with_context(|| format!("load durable model entries for dbnum {dbnum}"))?
+        .check()
+        .with_context(|| format!("load durable model entries statement for dbnum {dbnum}"))?;
+    let inst_rows_raw: Vec<InstRow> = response
+        .take(0)
+        .with_context(|| format!("decode inst_relate rows for dbnum {dbnum}"))?;
+    let tubi_rows_raw: Vec<Option<String>> = response
+        .take(1)
+        .with_context(|| format!("decode tubi_relate rows for dbnum {dbnum}"))?;
+    let inst_rows = inst_rows_raw
+        .into_iter()
+        .filter_map(|row| {
+            let refno = crate::data_interface::model_root_ledger::parse_root(row.refno.as_deref()?)?;
+            Some((refno, row.anc.unwrap_or_default()))
+        })
+        .collect();
+    let tubi_roots = tubi_rows_raw
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| crate::data_interface::model_root_ledger::parse_root(&raw))
+        .collect();
+    Ok((inst_rows, tubi_roots))
 }
 
 /// `RootScope::All` 的覆盖面分母（issue #56，2026-10-19）：文件侧 `DbSet@T` 枚举
@@ -3318,12 +3477,44 @@ pub async fn reconcile_startup_window(
     let never_caught_up = model_sesno.is_none_or(|floor| floor <= 0);
 
     let mut work_items: Vec<ModelWorkItem> = if never_caught_up || fell_back {
-        // 从没追平过（或开窗失败）：`DbSet@T` 上的每个根都要生成。账本里的欠账是它的子集。
-        enumerate_target_roots(dbnum, target_sesno)
-            .await?
+        // 从没追平过（或开窗失败）：`DbSet@T` 上的每个根都要生成；同时清理库 / 投影 / 账本里
+        // 不再属于 T 端根集的陈旧根，防止退化窗口留下幽灵几何。
+        let (target_roots, target_owners) =
+            enumerate_target_roots_with_owners(dbnum, target_sesno).await?;
+        let projected_roots: Vec<RefNo> =
+            crate::fast_model::model_memory_store::ModelMemoryStore::global()
+                .roots(crate::fast_model::model_memory_store::ProjectionScope::Current)
+                .into_iter()
+                .filter(|root| root.dbno() == dbnum)
+                .collect();
+        let chasing_roots: Vec<RefnoEnum> = chasing.iter().map(|(refno, _)| *refno).collect();
+        let (durable_inst_rows, durable_tubi_roots) =
+            if crate::options::data_face().is_read_through() {
+                (Vec::new(), Vec::new())
+            } else {
+                load_durable_model_entries_on(&aios_core::SUL_DB, dbnum).await?
+            };
+        let stale_deletes = collect_fallback_stale_delete_targets(
+            &target_roots,
+            &target_owners,
+            &projected_roots,
+            &chasing_roots,
+            &durable_inst_rows,
+            &durable_tubi_roots,
+        );
+        let mut items: Vec<ModelWorkItem> = target_roots
             .into_iter()
             .map(|root| regen_item(root.root, &root.noun))
-            .collect()
+            .collect();
+        items.extend(stale_deletes.into_iter().map(|refno| ModelWorkItem {
+            dbnum,
+            db_type: db_type.to_string(),
+            source_end_sesno: target_sesno as i32,
+            action: ModelWorkAction::DeleteCleanup,
+            target_refno: refno.to_pdms_str(),
+            noun: String::new(),
+        }));
+        items
     } else {
         chasing
             .iter()
@@ -3332,6 +3523,7 @@ pub async fn reconcile_startup_window(
     };
     let forced: BTreeSet<String> = work_items
         .iter()
+        .filter(|item| item.action == ModelWorkAction::RegenRoot)
         .map(|item| item.target_refno.clone())
         .collect();
 
@@ -3349,6 +3541,7 @@ pub async fn reconcile_startup_window(
             .iter()
             .filter(|root| !forced.contains(*root))
             .count();
+        report.cross_db_elements = plan.cross_db_elements;
         work_items.extend(plan.work_items);
     }
 
@@ -3438,6 +3631,64 @@ mod tests {
         assert!(line.ends_with("unreadable=[m3 d2]"), "{line}");
         assert!(line.contains("cache="), "旧字段一个都不能丢: {line}");
         assert!(line.contains("cascades="), "旧字段一个都不能丢: {line}");
+    }
+
+    #[test]
+    fn cable_endpoint_degradation_propagates_to_impact_and_unreadable_members_count() {
+        use crate::data_interface::cable_endpoint::CableEndpointCascade;
+        use crate::data_interface::reverse_reference::{DesignReferenceCascade, SourceDb};
+        use crate::data_interface::structural_connection::StructuralConnectionCascade;
+
+        let clean_design = DesignReferenceCascade::default();
+        let mut failed_cable = CableEndpointCascade {
+            enabled: true,
+            engine_unavailable: true,
+            query_failures: 2,
+            ..CableEndpointCascade::default()
+        };
+        failed_cable.foreign.query_failures = 1;
+        failed_cable
+            .foreign
+            .unreadable_members
+            .insert(250164, "locked".into());
+        failed_cable
+            .foreign
+            .unreadable_members
+            .insert(250170, "locked".into());
+
+        let combined_cable_only = combine_cascade_degraded_reasons(&clean_design, &failed_cable)
+            .expect("C8 失败必须触发整窗退化");
+        assert!(
+            combined_cable_only.contains("T 端引擎")
+                && combined_cable_only.contains("250164"),
+            "{combined_cable_only}"
+        );
+
+        let mut degraded_design = DesignReferenceCascade::default();
+        degraded_design.degraded = Some("P4 超预算".into());
+        let combined_both = combine_cascade_degraded_reasons(&degraded_design, &failed_cable)
+            .expect("P4 + C8 双退化应拼接原因");
+        assert!(
+            combined_both.starts_with("P4 超预算；") && combined_both.contains("T 端引擎"),
+            "{combined_both}"
+        );
+
+        // 250164 已在 design_dbs 中以 sesno: None 计入，不重复计数；250170 为额外打开失败计数
+        let dbs = vec![SourceDb {
+            dbnum: 250164,
+            db_type: "DESI".into(),
+            file: std::path::PathBuf::from("250164"),
+            sesno: None,
+        }];
+        let structural = StructuralConnectionCascade {
+            unreadable_sources: 3,
+            ..StructuralConnectionCascade::default()
+        };
+        assert_eq!(
+            count_unreadable_cascade_members(&dbs, &structural, &failed_cable),
+            // 1 (250164 unresolved) + 3 (structural) + 1 (engine_unavailable) + 2 (local query_failures) + 1 (foreign query_failures) + 1 (extra 250170)
+            9
+        );
     }
 
     #[test]
@@ -4006,6 +4257,14 @@ mod tests {
             !body.contains("gen_root") && body.contains("startup_window_base(model_sesno"),
             "{body}"
         );
+        // 退化兜底必须清理陈旧根、并把跨库元素带出给执行体交接（规划器自己不调用 hand_off）。
+        assert!(
+            body.contains("collect_fallback_stale_delete_targets")
+                && body.contains("ModelWorkAction::DeleteCleanup")
+                && body.contains("report.cross_db_elements = plan.cross_db_elements")
+                && !body.contains("cross_db_handoff::hand_off("),
+            "startup window must surface cross_db_elements and fallback delete cleanup: {body}"
+        );
     }
 
     /// 回执那一格的三种形状（plant-ui 计划 G3）：名单非空 → `requested = advanced = |名单|`；
@@ -4529,6 +4788,7 @@ mod tests {
             cable_endpoint: Default::default(),
             design_reference: Default::default(),
             changes: Default::default(),
+            cache_stamp_refnos: BTreeSet::new(),
             timings: Default::default(),
             rigid: RigidMotionSources {
                 enabled: true,
@@ -4674,6 +4934,7 @@ mod tests {
             cable_endpoint: Default::default(),
             design_reference: Default::default(),
             changes: Default::default(),
+            cache_stamp_refnos: BTreeSet::new(),
             timings: Default::default(),
             rigid: Default::default(),
             removed_units: Vec::new(),
@@ -4770,6 +5031,7 @@ mod tests {
             cable_endpoint: Default::default(),
             design_reference: Default::default(),
             changes: Default::default(),
+            cache_stamp_refnos: BTreeSet::new(),
             timings: Default::default(),
             rigid: Default::default(),
             removed_units: Vec::new(),
@@ -13075,5 +13337,76 @@ mod tests {
         )
         .expect("worl fallback");
         assert!(fallback.is_none());
+    }
+
+    #[test]
+    fn fallback_stale_delete_targets_collects_orphans_and_preserves_surviving_roots() {
+        let surviving_root = root(10, "BRAN", GenerationRootKind::DeliveryUnit);
+        let surviving_child = r(11);
+        let surviving_legacy_member = r(12);
+        let surviving_non_root_tubi = r(13);
+        let orphan_inst = r(20);
+        let stale_tubi = r(21);
+        let stale_projected = r(22);
+        let stale_chasing = r(23);
+
+        let e3d_ref = |refno| refno_to_e3d(refno);
+        let packed = |refno| crate::fast_model::model_memory_store::packed_refno(e3d_ref(refno));
+        let owners = BTreeMap::from([
+            (
+                (e3d_ref(surviving_legacy_member).word0, e3d_ref(surviving_legacy_member).word1),
+                e3d_ref(r(10)),
+            ),
+            (
+                (e3d_ref(surviving_non_root_tubi).word0, e3d_ref(surviving_non_root_tubi).word1),
+                e3d_ref(r(10)),
+            ),
+            ((e3d_ref(r(10)).word0, e3d_ref(r(10)).word1), e3d_ref(r(1))),
+        ]);
+        let stale = collect_fallback_stale_delete_targets(
+            &[surviving_root],
+            &owners,
+            &[e3d_ref(r(10)), e3d_ref(stale_projected)],
+            &[r(10), stale_chasing],
+            &[
+                (r(10), vec![packed(r(10))]),
+                (surviving_child, vec![packed(r(10))]),
+                (surviving_legacy_member, vec![]),
+                (orphan_inst, vec![packed(r(99))]),
+            ],
+            &[r(10), surviving_non_root_tubi, stale_tubi],
+        );
+        assert_eq!(
+            stale,
+            vec![orphan_inst, stale_tubi, stale_projected, stale_chasing]
+        );
+    }
+
+    #[tokio::test]
+    async fn load_durable_model_entries_reads_inst_relate_and_tubi_relate_for_dbnum() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("window_root_plan")
+            .use_db("fallback_durable_entries")
+            .await
+            .unwrap();
+        db.query(
+            "CREATE inst_relate:⟨24384_10⟩ SET in = pe:⟨24384_10⟩, dbnum = 8000, anc = [100];\n\
+             CREATE inst_relate:⟨24384_20⟩ SET in = pe:⟨24384_20⟩, dbnum = 8000, anc = [];\n\
+             CREATE inst_relate:⟨24385_30⟩ SET in = pe:⟨24385_30⟩, dbnum = 8001, anc = [200];\n\
+             CREATE tubi_relate:[pe:⟨24384_10⟩, 0] SET in = pe:⟨24384_10⟩, dbnum = 8000;\n\
+             CREATE tubi_relate:[pe:⟨24384_99⟩, 0] SET in = NONE, dbnum = 8000;\n\
+             CREATE tubi_relate:[pe:⟨24385_30⟩, 0] SET in = pe:⟨24385_30⟩, dbnum = 8001;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let (inst_rows, tubi_roots) = load_durable_model_entries_on(&db, 8000).await.unwrap();
+        assert_eq!(
+            inst_rows,
+            vec![(r(10), vec![100]), (r(20), Vec::new())]
+        );
+        assert_eq!(tubi_roots, vec![r(10)]);
     }
 }

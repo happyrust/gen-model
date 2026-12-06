@@ -709,6 +709,21 @@ impl BatchFailureLedger {
         })
     }
 
+    /// 该 dbnum 在当前右端是否因已停跑或仍在退避期内而不应摘除阶段阻断（只读）。
+    fn is_blocked_for_end(&self, dbnum: u32, file_latest_sesno: i32, now: Instant) -> bool {
+        let Some(entry) = self.entries.get(&dbnum) else {
+            return false;
+        };
+        if file_latest_sesno > entry.end_sesno {
+            return false;
+        }
+        entry.parked()
+            || entry
+                .retry_at
+                .and_then(|at| at.checked_duration_since(now))
+                .is_some_and(|left| !left.is_zero())
+    }
+
     /// 记一次整库重排失败（败在还会重试的根上、没 park 的那种），返回同右端连续第几次。
     /// 右端比上次前进的按新一轮从 1 数起——与 [`Self::record_caused`] 同一条规矩。
     fn record_whole_library_failure(
@@ -828,6 +843,11 @@ pub(crate) struct BackoffVerdict {
 /// 只读，不动账。到期的那一轮重扫由 worker 主循环补（`essential_data::take_due_retry`）。
 pub(crate) fn batch_failure_backoff(dbnum: u32, file_latest_sesno: i32) -> Option<BackoffVerdict> {
     batch_failure_ledger().backoff(dbnum, file_latest_sesno, Instant::now())
+}
+
+/// 摘除阶段 `scoped` 阻断前的并发双检：同步只读确认当前 `file_latest_sesno` 下该库未停跑也未在退避期。
+pub(crate) fn is_batch_failure_blocked_for_end(dbnum: u32, file_latest_sesno: i32) -> bool {
+    batch_failure_ledger().is_blocked_for_end(dbnum, file_latest_sesno, Instant::now())
 }
 
 const STALE_APPLY_WINDOW_GRACE: Duration = Duration::from_secs(30);
@@ -1263,6 +1283,9 @@ fn record_failure_barrier(
     streak: u32,
     blocker: crate::data_interface::initialization_phase::PhaseBlocker,
 ) {
+    // 与 `enqueue_discovered` / `next_dispatch` 共用活动 epoch 锁序（epoch_activation_guard -> coordinator），
+    // 防止 Running 任务失败写入 `scoped_to(dbnum)` 与同 epoch 重排收尾的摘阻断并发交错。
+    let _activation = crate::data_interface::batch_scheduler::epoch_activation_guard();
     let coordinator = crate::data_interface::initialization_phase::InitializationCoordinator::global();
     if blocker.phase == crate::data_interface::initialization_phase::DataPhase::Meta
         && park_cause == ParkCause::DataBatch
@@ -1338,6 +1361,10 @@ pub struct DataBatchTaskResult {
     #[serde(skip)]
     pub room_calculator:
         Option<std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+    /// 本任务消费了持久化跨库交接表（`cross_db_handoff:{dbnum}`）的这一代；任务落盘并收尾成功后按
+    /// `generation <= consumed` 条件清行，避免并发新交接被误删。不进回执。
+    #[serde(skip)]
+    pub consumed_handoff_generation: Option<u64>,
 }
 
 /// 确保本进程有且只有一个队列消费者（幂等；重复调用是无操作）。
@@ -1861,6 +1888,7 @@ async fn run_one_batch(
             room_recompute: None,
             room_generation_at_start: None,
             room_calculator: None,
+            consumed_handoff_generation: None,
         }
     } else {
         ACTIVE_DATA_TASK
@@ -1900,6 +1928,7 @@ async fn run_one_batch(
                                     room_recompute: None,
                                     room_generation_at_start: None,
                                     room_calculator: None,
+                                    consumed_handoff_generation: None,
                                 };
                             }
                         }
@@ -2017,6 +2046,7 @@ async fn run_one_batch(
                         room_recompute: None,
                         room_generation_at_start: None,
                         room_calculator: None,
+                        consumed_handoff_generation: None,
                     }
                 }
             }
@@ -2796,10 +2826,53 @@ async fn execute_frozen_batch(
         println!("{line}");
     }
     drop(_task_in_flight);
+    if let Some(consumed_generation) = result.consumed_handoff_generation
+        && write_marker_closed
+        && !marker_left_writing
+        && flush.as_ref().is_none_or(|f| f.all_acked())
+        && handoff_units_settled_for_clear(
+            result.status,
+            result.batch.as_ref(),
+            &result.units,
+        )
+        && let Err(error) = crate::data_interface::cross_db_handoff::clear_pending_up_to_on(
+            env.db,
+            job.dbnum,
+            consumed_generation,
+        )
+        .await
+    {
+        result.warnings.push(format!(
+            "清理已完成的跨库交接记录失败 dbnum={} gen={consumed_generation}（下次对账幂等重试）: {error:#}",
+            job.dbnum
+        ));
+    }
     if job.db_type.eq_ignore_ascii_case("DESI") {
         crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
     }
     result
+}
+
+/// 消费了 `cross_db_handoff` 的任务是否已把可重算的根全部结清：
+/// 全成功直接放行；若唯一未成功的是已判死的 `Refused` 根（旧模型已在收尾撤掉）且数据批未失败，
+/// 也放行清理，避免 `catch_up` 围绕同一批 `Generated + Refused` 根无限重入队。
+fn handoff_units_settled_for_clear(
+    status: ManualUpdateStatus,
+    batch: Option<&DataBatchResult>,
+    units: &[ModelUnitResult],
+) -> bool {
+    if status == ManualUpdateStatus::Success {
+        return true;
+    }
+    status == ManualUpdateStatus::Partial
+        && batch.is_none_or(|b| b.status == BatchStatus::Applied)
+        && !units.is_empty()
+        && units.iter().all(|unit| {
+            unit.status == UnitGenStatus::Generated
+                || crate::data_interface::model_root_ledger::parse_root(&unit.root_refno)
+                    .and_then(|root| crate::data_interface::model_root_ledger::entry(unit.dbnum, root))
+                    .is_some_and(|entry| entry.is_refused())
+        })
 }
 
 /// 一个批次跟在汇总行后面上运行日志的告警原文条数上限；多的只报个数，全文在任务回执里。
@@ -3824,9 +3897,19 @@ async fn execute_model_only_body(
                 room_recompute: None,
                 room_generation_at_start: None,
                 room_calculator: None,
+                consumed_handoff_generation: None,
             };
         }
     };
+    if !planned.cross_db_elements.is_empty() {
+        warnings.extend(
+            crate::data_interface::cross_db_handoff::hand_off(
+                job.dbnum,
+                &planned.cross_db_elements,
+            )
+            .await,
+        );
+    }
 
     // 模型半边开工前把常驻房间模型对齐到此刻的文件版本（ADR-073 D12）——ModelOnly 也是 dbnum 任务的
     // 模型半边：启动追平（`model_sesno → 文件最新`）与 `model/rebuild` 都走这里，停机期间新增 / 搬走的
@@ -3874,27 +3957,75 @@ async fn execute_model_only_body(
     }
 
     registry.set_stage(&job.task_id, "generation");
+    let mut consumed_handoff_generation = None;
     let (units, settlement_failed) = if failed {
         registry.set_unit_totals(&job.task_id, 0);
         (Vec::new(), true)
     } else {
-        // 明确要重算的根（目录级联反查命中的名单，ADR-071 S4）随任务本身进来，与规划器
-        // 排出来的根、级联展开出来的根并成一张工作单。
-        let mut worklist = explicit_regen_units(job, target.sesno as i32);
-        worklist.extend(regen_items.iter().map(unit_task_from_regen_item));
-        worklist.extend(derived_units);
-        let worklist = merge_unit_worklist(worklist);
-        run_unit_worklist(
-            env,
-            mgr,
-            registry,
-            &job.task_id,
-            worklist,
-            progress,
-            warnings,
-            &rooms,
-        )
-        .await
+        let pending_handoff = if job.db_type.eq_ignore_ascii_case("DESI") {
+            match crate::data_interface::cross_db_handoff::load_and_fold_pending_on(
+                env.db,
+                job.dbnum,
+                target.sesno,
+            )
+            .await
+            {
+                Ok(pending) => Ok(pending),
+                Err(error) => {
+                    warnings.push(format!("读取/折叠持久化跨库交接失败: {error:#}"));
+                    Err(())
+                }
+            }
+        } else {
+            Ok(None)
+        };
+        match pending_handoff {
+            Err(()) => {
+                registry.set_unit_totals(&job.task_id, 0);
+                (Vec::new(), true)
+            }
+            Ok(pending) => {
+                // 明确要重算的根（目录级联反查命中的名单，ADR-071 S4）随任务本身进来，与规划器
+                // 排出来的根、级联展开出来的根、持久化跨库交接折出的根并成一张工作单。
+                let mut worklist = explicit_regen_units(job, target.sesno as i32);
+                worklist.extend(regen_items.iter().map(unit_task_from_regen_item));
+                worklist.extend(derived_units);
+                if let Some((generation, folded, _)) = pending {
+                    consumed_handoff_generation = Some(generation);
+                    if !folded.unresolved.is_empty() {
+                        warnings.push(format!(
+                            "持久化跨库交接有 {} 个元素在会话 {} 下找不到生成根: {:?}",
+                            folded.unresolved.len(),
+                            target.sesno,
+                            folded.unresolved
+                        ));
+                    }
+                    worklist.extend(folded.roots.into_iter().map(|root| UnitTask {
+                        dbnum: job.dbnum,
+                        root_refno: root.refno,
+                        noun: root.noun,
+                        source_end_sesno: target.sesno as i32,
+                        attempts: 0,
+                        old_owner: None,
+                        new_owner: None,
+                        transform: None,
+                        unit_publish: None,
+                    }));
+                }
+                let worklist = merge_unit_worklist(worklist);
+                run_unit_worklist(
+                    env,
+                    mgr,
+                    registry,
+                    &job.task_id,
+                    worklist,
+                    progress,
+                    warnings,
+                    &rooms,
+                )
+                .await
+            }
+        }
     };
     failed |= settlement_failed
         || units
@@ -3943,6 +4074,7 @@ async fn execute_model_only_body(
         room_generation_at_start,
         // 收尾的定向房间重算复用这一台（H1）。
         room_calculator: rooms.frozen().cloned(),
+        consumed_handoff_generation,
     }
 }
 
@@ -4364,6 +4496,7 @@ fn failed_window_result(
         room_recompute: None,
         room_generation_at_start: None,
         room_calculator: None,
+        consumed_handoff_generation: None,
     }
 }
 
@@ -4547,6 +4680,7 @@ async fn execute_frozen_batch_body(
 
     // 本批新单元 + 明确要重算的根 + 级联展开出来的根并成一张工作单（同根只留最新一条）。
     registry.set_stage(&job.task_id, "units");
+    let mut consumed_handoff_generation = None;
     let (mut units, mut settlement_failed) = if defer_model_phase {
         registry.set_unit_totals(&job.task_id, 0);
         // 这句过去无条件打，失败批次照样宣告「已收口」——2026-08-18 现场
@@ -4570,27 +4704,74 @@ async fn execute_frozen_batch_body(
         }
         (Vec::new(), false)
     } else if batch_regen_is_allowed(non_regen_failed) {
-        // 明确要重算的根（目录级联并进这条 ApplyWindow 时带来的名单）也进本任务的工作单。
-        new_units.extend(explicit_regen_units(
-            job,
-            batch
-                .as_ref()
-                .map(|batch| batch.end_sesno)
-                .unwrap_or(job.end_sesno),
-        ));
-        new_units.extend(derived_units);
-        let worklist = merge_unit_worklist(new_units);
-        run_unit_worklist(
-            env,
-            mgr,
-            registry,
-            &job.task_id,
-            worklist,
-            progress,
-            warnings,
-            &rooms,
-        )
-        .await
+        let handoff_sesno = batch
+            .as_ref()
+            .map(|batch| batch.end_sesno)
+            .unwrap_or(job.end_sesno);
+        let pending_handoff = if initialization.is_none() && job.db_type.eq_ignore_ascii_case("DESI")
+        {
+            match crate::data_interface::cross_db_handoff::load_and_fold_pending_on(
+                env.db,
+                job.dbnum,
+                handoff_sesno.max(0) as u32,
+            )
+            .await
+            {
+                Ok(pending) => Ok(pending),
+                Err(error) => {
+                    warnings.push(format!("读取/折叠持久化跨库交接失败: {error:#}"));
+                    Err(())
+                }
+            }
+        } else {
+            Ok(None)
+        };
+        match pending_handoff {
+            Err(()) => {
+                side_effect_failed = true;
+                registry.set_unit_totals(&job.task_id, 0);
+                (Vec::new(), true)
+            }
+            Ok(pending) => {
+                // 明确要重算的根（目录级联并进这条 ApplyWindow 时带来的名单）也进本任务的工作单。
+                new_units.extend(explicit_regen_units(job, handoff_sesno));
+                new_units.extend(derived_units);
+                if let Some((generation, folded, _)) = pending {
+                    consumed_handoff_generation = Some(generation);
+                    if !folded.unresolved.is_empty() {
+                        warnings.push(format!(
+                            "持久化跨库交接有 {} 个元素在会话 {} 下找不到生成根: {:?}",
+                            folded.unresolved.len(),
+                            handoff_sesno,
+                            folded.unresolved
+                        ));
+                    }
+                    new_units.extend(folded.roots.into_iter().map(|root| UnitTask {
+                        dbnum: job.dbnum,
+                        root_refno: root.refno,
+                        noun: root.noun,
+                        source_end_sesno: handoff_sesno,
+                        attempts: 0,
+                        old_owner: None,
+                        new_owner: None,
+                        transform: None,
+                        unit_publish: None,
+                    }));
+                }
+                let worklist = merge_unit_worklist(new_units);
+                run_unit_worklist(
+                    env,
+                    mgr,
+                    registry,
+                    &job.task_id,
+                    worklist,
+                    progress,
+                    warnings,
+                    &rooms,
+                )
+                .await
+            }
+        }
     } else {
         registry.set_unit_totals(&job.task_id, 0);
         (Vec::new(), true)
@@ -4658,6 +4839,7 @@ async fn execute_frozen_batch_body(
         room_generation_at_start: None,
         // 收尾的定向房间重算复用这一台（H1）。
         room_calculator: rooms.frozen().cloned(),
+        consumed_handoff_generation,
     }
 }
 
@@ -7481,6 +7663,7 @@ mod tests {
             room_recompute: None,
             room_generation_at_start: None,
             room_calculator: None,
+            consumed_handoff_generation: None,
         };
         let json = serde_json::to_value(receipt).expect("task receipt serializes");
         assert_eq!(json["model_verdict"], "in_sync");
@@ -10814,5 +10997,106 @@ mod tests {
 
         clear_completed_apply_window(dbnum);
         assert_eq!(apply_window_already_completed(dbnum, 725, 726), None);
+    }
+
+    #[test]
+    fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_after_flush() {
+        let source = include_str!("batch_worker.rs");
+        let model_only = source
+            .split_once("async fn execute_model_only_body(")
+            .expect("execute_model_only_body")
+            .1
+            .split_once("fn explicit_regen_units(")
+            .expect("model_only end")
+            .0;
+        assert!(
+            model_only.contains("cross_db_handoff::hand_off(")
+                && model_only.contains("&planned.cross_db_elements"),
+            "ModelOnly 执行体必须派发启动规划带出的跨库交接"
+        );
+        assert!(
+            model_only.contains("cross_db_handoff::load_and_fold_pending_on("),
+            "ModelOnly 执行体必须消费持久化跨库交接表"
+        );
+
+        let batch_exec = source
+            .split_once("async fn execute_frozen_batch(")
+            .expect("execute_frozen_batch")
+            .1
+            .split_once("async fn execute_model_only_body(")
+            .expect("execute_frozen_batch end")
+            .0;
+        let release = batch_exec
+            .split_once("drop(_task_in_flight);")
+            .expect("release")
+            .1;
+        assert!(
+            release.contains("cross_db_handoff::clear_pending_up_to_on(")
+                && release.contains("write_marker_closed")
+                && release.contains("flush.as_ref().is_none_or(|f| f.all_acked())")
+                && release.contains("handoff_units_settled_for_clear("),
+            "必须在刷盘 ACK 与写入标记收尾之后按代数 CAS 清理跨库交接"
+        );
+    }
+
+    #[test]
+    fn handoff_clear_allows_success_and_mixed_generated_plus_refused_but_blocks_chasing_failures() {
+        use crate::data_interface::model_root_ledger as ledger;
+        let dbnum = 996_842;
+        ledger::forget_dbnum(dbnum);
+        let root_ok = "24384/1";
+        let root_dead = "24384/2";
+        let root_chasing = "24384/3";
+        let r_dead = ledger::parse_root(root_dead).unwrap();
+        let r_chasing = ledger::parse_root(root_chasing).unwrap();
+        ledger::record_refused(dbnum, r_dead, "EQUI", 10, "http_422");
+        ledger::record_failed(dbnum, r_chasing, "EQUI", 10, "transient");
+
+        let unit = |root: &str, status: UnitGenStatus| ModelUnitResult {
+            dbnum,
+            root_refno: root.into(),
+            noun: "EQUI".into(),
+            status,
+            attempts: 1,
+            message: None,
+            old_owner: None,
+            new_owner: None,
+            kind: UnitKind::Regen,
+            transform_fallback_reason: None,
+            unit_fallback_reason: None,
+            rooms_before: None,
+            rooms_after: None,
+            geometry_before: None,
+            geometry_after: None,
+            geometry_diff: None,
+        };
+
+        assert!(handoff_units_settled_for_clear(
+            ManualUpdateStatus::Success,
+            None,
+            &[],
+        ));
+        assert!(handoff_units_settled_for_clear(
+            ManualUpdateStatus::Partial,
+            None,
+            &[
+                unit(root_ok, UnitGenStatus::Generated),
+                unit(root_dead, UnitGenStatus::Failed),
+            ],
+        ));
+        assert!(!handoff_units_settled_for_clear(
+            ManualUpdateStatus::Partial,
+            None,
+            &[
+                unit(root_ok, UnitGenStatus::Generated),
+                unit(root_chasing, UnitGenStatus::Failed),
+            ],
+        ));
+        assert!(!handoff_units_settled_for_clear(
+            ManualUpdateStatus::Partial,
+            None,
+            &[],
+        ));
+        ledger::forget_dbnum(dbnum);
     }
 }

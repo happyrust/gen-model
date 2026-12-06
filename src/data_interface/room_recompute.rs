@@ -69,6 +69,17 @@ pub(crate) const ROOM_DEFINITION_NOUNS: [&str; 5] = ["PANE", "FRMW", "SBFR", "CW
 /// 变更集里碰到房间定义族的元素了没有。`Some(原因)` 点名前几个 `noun refno（改动种类）`；
 /// `None` = 这一窗一个都没碰。`Unresolved`（连是什么都读不出）的条目不算——它的 noun 是 `"?"`。
 pub(crate) fn room_definition_change(entries: &[e3d_model::ledger::LedgerEntry]) -> Option<String> {
+    room_definition_change_excluding_cache_stamps(entries, &BTreeSet::new())
+}
+
+/// [`room_definition_change`] 的去戳变体：同一元素的改动若已由元数据门全集判为纯缓存戳
+/// (`NoModelTier::CacheStamp`：`CACHID` / `SPAMAP`) 且条目类型为 `AttributesModified`，
+/// 则不触发 `RoomOnly` 整库重算；`MetadataOnly`（如房间 `NAME` 改名）、`UnreadAttribute`
+/// 以及所有结构性变更均照常触发。
+pub(crate) fn room_definition_change_excluding_cache_stamps(
+    entries: &[e3d_model::ledger::LedgerEntry],
+    cache_stamp_refnos: &BTreeSet<(u32, u32)>,
+) -> Option<String> {
     let hits: Vec<&e3d_model::ledger::LedgerEntry> = entries
         .iter()
         .filter(|entry| entry.kind != e3d_model::ledger::ChangeKind::Unresolved)
@@ -76,6 +87,10 @@ pub(crate) fn room_definition_change(entries: &[e3d_model::ledger::LedgerEntry])
             ROOM_DEFINITION_NOUNS
                 .iter()
                 .any(|noun| noun.eq_ignore_ascii_case(&entry.noun))
+        })
+        .filter(|entry| {
+            !(entry.kind == e3d_model::ledger::ChangeKind::AttributesModified
+                && cache_stamp_refnos.contains(&(entry.refno.word0, entry.refno.word1)))
         })
         .collect();
     if hits.is_empty() {
@@ -1440,6 +1455,19 @@ where
     local_update().await
 }
 
+/// 启动针对性增量写库前核对库上对齐凭据：只有库上 `model_room_generation` 与常驻代号一致、
+/// 且没有 `model_room_stray_generations` 杂记时，局部面板增量才足以保持整库边与当前代对齐；
+/// 否则必须回退单库整库重算以补齐并盖章。
+pub(crate) fn startup_targeted_dbnum_is_aligned(
+    state: Option<&crate::data_interface::dbnum_state::DbnumState>,
+    resident_generation: &str,
+) -> bool {
+    state.is_some_and(|s| {
+        s.model_room_generation.as_deref() == Some(resident_generation)
+            && s.model_room_stray_generations.is_empty()
+    })
+}
+
 /// 对检测到房间数据变更的 `dbnum` 执行针对性房间增量更新：
 /// - 若存在 `PanelDelta`（常驻模型换代差分或窗口命中构造的面板增量），优先通过 `room_reverse::affected_roots`
 ///   做面板包围盒 + 存量成员反向定位，仅对受影响根执行 `RootScope::Targeted` 边更新；
@@ -1506,7 +1534,18 @@ async fn apply_targeted_room_update_for_dbnum(
                         || async {
                             let _task =
                                 crate::data_interface::batch_worker::lock_dbnum_task(dbnum).await;
-                            if unresolved_elements_are_ignorable(
+                            let current_state = crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+                                .await
+                                .ok()
+                                .flatten();
+                            if !startup_targeted_dbnum_is_aligned(
+                                current_state.as_ref(),
+                                rooms.resident_generation(),
+                            ) {
+                                eprintln!(
+                                    "[房间启动检查] dbnum={dbnum} 水位对齐代号未对齐或存在 stray 记录，回退单库重算并盖章"
+                                );
+                            } else if unresolved_elements_are_ignorable(
                                 dbnum,
                                 target_sesno,
                                 &affected.unresolved,
@@ -1527,7 +1566,14 @@ async fn apply_targeted_room_update_for_dbnum(
                                 )
                                 .await
                                 {
-                                    Ok(report) if report.failed.is_empty() => {
+                                    Ok(report)
+                                        if report.failed.is_empty()
+                                            && room_recompute_uncovered(
+                                                Some(&affected.roots),
+                                                &report.covered_roots,
+                                            )
+                                            .is_some_and(|uncovered| uncovered.is_empty()) =>
+                                    {
                                         println!(
                                             "[房间启动检查] dbnum={dbnum} 针对性房间增量更新完成（{}）：命中根 {}、重算 {}、成员边 {}，耗时 {}ms",
                                             delta.summary(),
@@ -1539,9 +1585,15 @@ async fn apply_targeted_room_update_for_dbnum(
                                         return true;
                                     }
                                     Ok(report) => {
+                                        let uncovered_count = room_recompute_uncovered(
+                                            Some(&affected.roots),
+                                            &report.covered_roots,
+                                        )
+                                        .map_or(affected.roots.len(), |uncovered| uncovered.len());
                                         eprintln!(
-                                            "[房间启动检查] dbnum={dbnum} 针对性房间增量部分根失败（{} 根），回退单库重算",
-                                            report.failed.len()
+                                            "[房间启动检查] dbnum={dbnum} 针对性房间增量存在失败（{} 根）或未覆盖（{} 根），回退单库重算",
+                                            report.failed.len(),
+                                            uncovered_count
                                         );
                                     }
                                     Err(error) => {
@@ -4436,9 +4488,10 @@ mod tests {
             "pub(crate) async fn build_model_update_plan_from_window(",
         );
         assert!(
-            body.contains("room_definition_change(")
-                && body.contains("sources.plan.ledger.entries()"),
-            "规划器从本窗账本判房间定义族: {body}"
+            body.contains("room_definition_change_excluding_cache_stamps(")
+                && body.contains("sources.plan.ledger.entries()")
+                && body.contains("&sources.cache_stamp_refnos"),
+            "规划器从本窗账本判房间定义族（过滤纯缓存戳属性）: {body}"
         );
         assert!(body.contains("room_only_work_item("), "排 RoomOnly 工作项");
 
@@ -6051,5 +6104,126 @@ mod tests {
             record.room_updated_at, "2026-10-15T22:00:00+08:00",
             "整体时间戳照旧推进"
         );
+    }
+
+    #[test]
+    fn cache_stamp_only_room_definition_changes_do_not_trigger_room_only_while_real_and_rename_changes_do()
+     {
+        let pane_key = (24383, 101);
+        let frmw_key = (24383, 102);
+        let cache_stamps = BTreeSet::from([pane_key, frmw_key]);
+
+        // 纯缓存戳属性修改（PANE / FRMW / SBFR / CWALL / CFLOOR）不触发 RoomOnly。
+        for noun in ["PANE", "FRMW", "SBFR", "CWALL", "CFLOOR"] {
+            assert_eq!(
+                room_definition_change_excluding_cache_stamps(
+                    &[entry(noun, ChangeKind::AttributesModified, 101)],
+                    &cache_stamps,
+                ),
+                None,
+                "{noun} 纯缓存戳属性修改不应触发 RoomOnly"
+            );
+        }
+
+        // 房间 NAME 改名（MetadataOnly，不在 cache_stamps 中）仍必须触发 RoomOnly。
+        let rename = room_definition_change_excluding_cache_stamps(
+            &[entry("FRMW", ChangeKind::AttributesModified, 202)],
+            &cache_stamps,
+        )
+        .expect("FRMW 改名不在 cache_stamps 中必须触发 RoomOnly");
+        assert!(rename.contains("FRMW 24383/202"), "{rename}");
+
+        // 所有结构性变更即便 refno 在 cache_stamps 中也绝不允许被过滤。
+        for kind in [
+            ChangeKind::Created,
+            ChangeKind::Deleted,
+            ChangeKind::TypeChanged,
+            ChangeKind::Reparented,
+            ChangeKind::MembersChanged,
+            ChangeKind::OpaqueRecordChange,
+        ] {
+            assert!(
+                room_definition_change_excluding_cache_stamps(
+                    &[entry("PANE", kind, 101)],
+                    &cache_stamps,
+                )
+                .is_some(),
+                "{kind:?} 结构变更不得被 cache_stamp 过滤"
+            );
+        }
+
+        // 混合窗口：PANE 仅缓存戳 + FRMW 实改，仅报告 FRMW 实改。
+        let mixed = room_definition_change_excluding_cache_stamps(
+            &[
+                entry("PANE", ChangeKind::AttributesModified, 101),
+                entry("FRMW", ChangeKind::AttributesModified, 203),
+            ],
+            &cache_stamps,
+        )
+        .expect("混合窗口真实 FRMW 修改必须触发 RoomOnly");
+        assert!(
+            mixed.contains("FRMW 24383/203") && !mixed.contains("24383/101"),
+            "{mixed}"
+        );
+    }
+
+    #[test]
+    fn startup_targeted_alignment_guard_rejects_unstamped_mismatched_and_stray_watermarks() {
+        use crate::data_interface::dbnum_state::DbnumState;
+
+        assert!(!startup_targeted_dbnum_is_aligned(None, "gen-1"));
+        assert!(!startup_targeted_dbnum_is_aligned(
+            Some(&DbnumState {
+                dbnum: 8000,
+                model_room_generation: None,
+                ..Default::default()
+            }),
+            "gen-1"
+        ));
+        assert!(!startup_targeted_dbnum_is_aligned(
+            Some(&DbnumState {
+                dbnum: 8000,
+                model_room_generation: Some("gen-old".into()),
+                ..Default::default()
+            }),
+            "gen-1"
+        ));
+        assert!(!startup_targeted_dbnum_is_aligned(
+            Some(&DbnumState {
+                dbnum: 8000,
+                model_room_generation: Some("gen-1".into()),
+                model_room_stray_generations: vec!["gen-stray".into()],
+                ..Default::default()
+            }),
+            "gen-1"
+        ));
+        assert!(startup_targeted_dbnum_is_aligned(
+            Some(&DbnumState {
+                dbnum: 8000,
+                model_room_generation: Some("gen-1".into()),
+                model_room_stray_generations: Vec::new(),
+                ..Default::default()
+            }),
+            "gen-1"
+        ));
+
+        let source = include_str!("room_recompute.rs");
+        let targeted_startup = source
+            .split_once("async fn apply_targeted_room_update_for_dbnum(")
+            .expect("startup targeted updater")
+            .1
+            .split_once("pub(crate) async fn check_and_init_rooms_at_startup(")
+            .expect("end of startup targeted updater")
+            .0;
+        let guard_pos = targeted_startup
+            .find("startup_targeted_dbnum_is_aligned(")
+            .expect("必须检查库上对齐代号");
+        let coverage_pos = targeted_startup
+            .find("room_recompute_uncovered(")
+            .expect("必须检查 targeted 覆盖完整性");
+        let fallback_pos = targeted_startup
+            .find("recompute_dbnum_room_edges_now_locked(dbnum, \"startup_alignment\").await")
+            .expect("必须有单库全量兜底回退");
+        assert!(guard_pos < coverage_pos && coverage_pos < fallback_pos);
     }
 }

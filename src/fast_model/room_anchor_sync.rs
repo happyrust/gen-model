@@ -234,11 +234,14 @@ pub(crate) async fn sync_room_anchors_with_hierarchy_on(
             tx.push('\n');
         }
         tx.push_str("COMMIT TRANSACTION;");
-        db.query(tx)
-            .await
-            .context("room_panel_anchor 事务送达失败")?
-            .check()
-            .context("room_panel_anchor 事务提交失败")?;
+        crate::surreal_retry::retry_surreal_write_operation(
+            "room_panel_anchor 事务提交失败",
+            || async {
+                db.query(&tx).await?.check()?;
+                Ok::<_, surrealdb::Error>(())
+            },
+        )
+        .await?;
     }
 
     let cleanup_sql = if panel_owners.is_empty() {
@@ -246,11 +249,14 @@ pub(crate) async fn sync_room_anchors_with_hierarchy_on(
     } else {
         format!("DELETE room_panel_anchor WHERE generation != '{escaped_gen}';")
     };
-    db.query(cleanup_sql)
-        .await
-        .context("清理过期 room_panel_anchor 送达失败")?
-        .check()
-        .context("清理过期 room_panel_anchor 执行失败")?;
+    crate::surreal_retry::retry_surreal_write_operation(
+        "清理过期 room_panel_anchor 执行失败",
+        || async {
+            db.query(&cleanup_sql).await?.check()?;
+            Ok::<_, surrealdb::Error>(())
+        },
+    )
+    .await?;
 
     if !panel_owners.is_empty() {
         // 清理已从在册房间中删除或改名退册的旧 `room_panel_relate` 边：上面循环只对仍在
@@ -299,11 +305,14 @@ pub(crate) async fn sync_room_anchors_with_hierarchy_on(
                 tx.push('\n');
             }
             tx.push_str("COMMIT TRANSACTION;");
-            db.query(tx)
-                .await
-                .context("清理过期 room_panel_relate 事务送达失败")?
-                .check()
-                .context("清理过期 room_panel_relate 事务提交失败")?;
+            crate::surreal_retry::retry_surreal_write_operation(
+                "清理过期 room_panel_relate 事务提交失败",
+                || async {
+                    db.query(&tx).await?.check()?;
+                    Ok::<_, surrealdb::Error>(())
+                },
+            )
+            .await?;
         }
     }
 
@@ -726,5 +735,490 @@ mod tests {
         assert!(!is_generation_synced("gen-beta"));
         invalidate_synced_generation();
         assert!(!is_generation_synced("gen-alpha"));
+    }
+
+    #[test]
+    fn refresh_before_task_self_heals_unsynced_room_anchors_on_unchanged_path() {
+        let source = include_str!("room_resident.rs").replace("\r\n", "\n");
+        let body = source
+            .split_once("pub(crate) async fn refresh_before_task(")
+            .expect("refresh_before_task")
+            .1
+            .split_once("\n}\n")
+            .expect("refresh_before_task end")
+            .0;
+        let unchanged_ret = body
+            .find("return RoomReferenceRefresh::Unchanged {")
+            .expect("Unchanged branch");
+        let anchor_calls_before_unchanged = body[..unchanged_ret]
+            .matches("sync_room_anchors_best_effort(")
+            .count();
+        assert!(
+            anchor_calls_before_unchanged >= 1,
+            "Unchanged 快路径返回前必须调 sync_room_anchors_best_effort 以便前一次瞬态写失败在下一任务自愈: {body}"
+        );
+        let rebuilt_anchor = body[unchanged_ret..]
+            .find("sync_room_anchors_best_effort(")
+            .expect("Rebuilt branch also syncs room anchors");
+        assert!(rebuilt_anchor > 0);
+    }
+
+    #[tokio::test]
+    async fn sync_room_anchors_with_hierarchy_on_retries_cleanly_and_converges_on_panel_move_and_room_rename()
+     {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem boots");
+        db.use_ns("test")
+            .use_db("room_anchor_retry_converge")
+            .await
+            .expect("select db");
+
+        let room_a = RefnoEnum::from("24381_300");
+        let panel_a = RefnoEnum::from("24381_301");
+        let room_b = RefnoEnum::from("24381_310");
+        let panel_b = RefnoEnum::from("24381_311");
+
+        let model_v1 = ResidentRoomModel::assemble(
+            ResidentManifest {
+                form: ResidentForm::Published,
+                key: "k-conv-1".into(),
+            },
+            vec![
+                RoomGroup {
+                    room: room_a,
+                    name: "/1RX-RM01-R144-VOLU".into(),
+                    panels: vec![panel_a],
+                },
+                RoomGroup {
+                    room: room_b,
+                    name: "/1RX-RM02-R205-VOLU".into(),
+                    panels: vec![panel_b],
+                },
+            ],
+            room_panel_map_from_groups(
+                vec![
+                    (room_a, "R144".to_string(), vec![panel_a]),
+                    (room_b, "R205".to_string(), vec![panel_b]),
+                ],
+                |_| true,
+            ),
+            vec![
+                sample_inst(panel_a, 0.0, 2500.0),
+                sample_inst(panel_b, 0.0, 2500.0),
+            ],
+            Arc::new(MeshCache::default()),
+        );
+        sync_room_anchors_with_hierarchy_on(&db, &model_v1, RoomHierarchy::Hd)
+            .await
+            .expect("sync v1");
+
+        // 面板标高变化 + room_a 改名为 R144A + room_b 退册。
+        let model_v2 = ResidentRoomModel::assemble(
+            ResidentManifest {
+                form: ResidentForm::Published,
+                key: "k-conv-2".into(),
+            },
+            vec![RoomGroup {
+                room: room_a,
+                name: "/1RX-RM01-R144A-VOLU".into(),
+                panels: vec![panel_a],
+            }],
+            room_panel_map_from_groups(
+                vec![(room_a, "R144A".to_string(), vec![panel_a])],
+                |_| true,
+            ),
+            vec![sample_inst(panel_a, 100.0, 3200.0)],
+            Arc::new(MeshCache::default()),
+        );
+        sync_room_anchors_with_hierarchy_on(&db, &model_v2, RoomHierarchy::Hd)
+            .await
+            .expect("sync v2");
+
+        // 全新库对照：最终 anchor 与 relate 行必须与从零初始化完全一致，且 pe / inst_relate 零写入。
+        let fresh_db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("fresh mem");
+        fresh_db
+            .use_ns("test")
+            .use_db("room_anchor_retry_fresh")
+            .await
+            .expect("select fresh db");
+        sync_room_anchors_with_hierarchy_on(&fresh_db, &model_v2, RoomHierarchy::Hd)
+            .await
+            .expect("fresh sync v2");
+
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct AnchorState {
+            id: String,
+            room_num: Option<String>,
+            min_z: Option<f32>,
+            max_z: Option<f32>,
+        }
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+        struct RelateState {
+            id: String,
+            i: String,
+            o: String,
+            room_num: Option<String>,
+        }
+        async fn dump_state(db: &Surreal<Any>) -> (Vec<AnchorState>, Vec<RelateState>) {
+            let mut resp = db
+                .query(
+                    "SELECT <string>id AS id, room_num, min_z, max_z FROM room_panel_anchor ORDER BY id; \
+                     SELECT <string>id AS id, <string>in AS i, <string>out AS o, room_num FROM room_panel_relate ORDER BY id;",
+                )
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let anchors: Vec<AnchorState> = resp.take(0).unwrap();
+            let relates: Vec<RelateState> = resp.take(1).unwrap();
+            (anchors, relates)
+        }
+
+        assert_eq!(dump_state(&db).await, dump_state(&fresh_db).await);
+        assert_eq!(
+            crate::data_interface::dbnum_initialize::baseline_counts_on(&db, 24381)
+                .await
+                .unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn anchor_sync_and_targeted_room_recompute_match_full_rebuild_after_panel_move_and_room_removal()
+     {
+        use crate::data_interface::generation_root::{refno_from_e3d, refno_to_e3d};
+        use crate::fast_model::model_db_adapter::{
+            PersistMedium, PersistTarget, RootScope, persist_roots_batched,
+            recompute_dbnum_room_edges, render_panel_delta_statements,
+            render_recalc_panel_topology_statements,
+        };
+        use crate::fast_model::model_memory_store::{
+            ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionCommit, ProjectionScope,
+            RootReceipt, packed_refno,
+        };
+        use crate::fast_model::room_model::{MemoryRoomCalculator, box_mesh_for_test};
+        use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
+        use e3d_io::refno::RefNo;
+        use e3d_model::elmodl::GeometryId;
+        use glam::DMat4;
+        use std::collections::BTreeSet;
+
+        async fn init_mem(ns: &str, name: &str) -> Surreal<Any> {
+            let db = surrealdb::engine::any::connect("mem://")
+                .await
+                .expect("mem connect");
+            db.use_ns(ns).use_db(name).await.expect("use ns/db");
+            crate::data_interface::embedded_surql::define_embedded_functions_on(&db)
+                .await
+                .expect("define embedded functions");
+            db.query(
+                "CREATE pe:⟨24381_401⟩ SET noun = 'FRMW', name = '/1RX-RM01-R101-VOLU';
+                 CREATE pe:⟨24381_402⟩ SET noun = 'FRMW', name = '/1RX-RM01-R102-VOLU';
+                 CREATE pe:⟨24381_411⟩ SET noun = 'PANE', owner = pe:⟨24381_401⟩;
+                 CREATE pe:⟨24381_412⟩ SET noun = 'PANE', owner = pe:⟨24381_402⟩;
+                 CREATE pe:⟨24381_501⟩ SET noun = 'EQUI', deleted = false;
+                 CREATE pe:⟨24381_502⟩ SET noun = 'EQUI', deleted = false;
+                 CREATE pe:⟨24381_503⟩ SET noun = 'EQUI', deleted = false;",
+            )
+            .await
+            .expect("seed pe")
+            .check()
+            .expect("seed pe sql");
+            db
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+        let mesh_id = "unit_comp_box";
+        box_mesh_for_test(glam::Vec3::new(-50.0, -50.0, -50.0), glam::Vec3::new(50.0, 50.0, 50.0))
+            .ser_to_file(&dir_path.join(format!("{mesh_id}.mesh")))
+            .unwrap();
+
+        let room_1 = RefnoEnum::from("24381_401");
+        let panel_1 = RefnoEnum::from("24381_411");
+        let room_2 = RefnoEnum::from("24381_402");
+        let panel_2 = RefnoEnum::from("24381_412");
+
+        let root_a = RefNo::new(24381, 501);
+        let root_b = RefNo::new(24381, 502);
+        let root_c = RefNo::new(24381, 503);
+        let dbnum = root_a.dbno();
+
+        let build_calc = |include_r2: bool, r1_x_shift: f32, r1_z_max: f32| {
+            let suffix = if include_r2 { "with_r2" } else { "no_r2" };
+            let r1_mesh = format!("pane_r1_{}_{}", r1_x_shift as i64, r1_z_max as i64);
+            box_mesh_for_test(
+                glam::Vec3::new(r1_x_shift, 0.0, 0.0),
+                glam::Vec3::new(r1_x_shift + 1000.0, 1000.0, r1_z_max),
+            )
+            .ser_to_file(&dir_path.join(format!("{r1_mesh}.mesh")))
+            .unwrap();
+
+            let mut groups = vec![RoomGroup {
+                room: room_1,
+                name: "/1RX-RM01-R101-VOLU".into(),
+                panels: vec![panel_1],
+            }];
+            let mut raw_rooms = vec![(room_1, "R101".to_string(), vec![panel_1])];
+            let mut panels = vec![(
+                refno_to_e3d(panel_1),
+                r1_mesh.as_str(),
+                [r1_x_shift, 0.0, 0.0],
+                [r1_x_shift + 1000.0, 1000.0, r1_z_max],
+            )];
+            if include_r2 {
+                let r2_mesh = "pane_r2";
+                box_mesh_for_test(
+                    glam::Vec3::new(2000.0, 0.0, 0.0),
+                    glam::Vec3::new(3000.0, 1000.0, 1000.0),
+                )
+                .ser_to_file(&dir_path.join(format!("{r2_mesh}.mesh")))
+                .unwrap();
+                groups.push(RoomGroup {
+                    room: room_2,
+                    name: "/1RX-RM01-R102-VOLU".into(),
+                    panels: vec![panel_2],
+                });
+                raw_rooms.push((room_2, "R102".to_string(), vec![panel_2]));
+                panels.push((
+                    refno_to_e3d(panel_2),
+                    r2_mesh,
+                    [2000.0, 0.0, 0.0],
+                    [3000.0, 1000.0, 1000.0],
+                ));
+            }
+            let proj_panels: Vec<ProjectedGeometry> = panels
+                .iter()
+                .map(|(refno, mesh, min, max)| ProjectedGeometry {
+                    record_id: format!("{}_{}", refno.word0, refno.word1),
+                    geometry_id: GeometryId::Element {
+                        refno: format!("{}/{}", refno.word0, refno.word1),
+                    },
+                    source_refno: *refno,
+                    dbnum,
+                    source_sesno: 1,
+                    noun: "PANE".into(),
+                    mesh_id: (*mesh).to_string(),
+                    world_transform: DMat4::IDENTITY,
+                    world_bounds: [*min, *max],
+                    ancestors: vec![packed_refno(*refno)],
+                    shape: ProjectedShape::Baked,
+                    tube: None,
+                })
+                .collect();
+            let model = Arc::new(ResidentRoomModel::from_projection(
+                ResidentManifest {
+                    form: ResidentForm::Published,
+                    key: format!("k-{suffix}-{r1_x_shift}-{r1_z_max}"),
+                },
+                groups,
+                room_panel_map_from_groups(raw_rooms, |_| true),
+                &proj_panels,
+                Arc::new(MeshCache::default()),
+            ));
+            let calc = MemoryRoomCalculator::new(model.clone(), dir_path.to_path_buf())
+                .expect("calculator");
+            (model, calc)
+        };
+
+        let make_store = || {
+            let store = ModelMemoryStore::default();
+            let comp = |root: RefNo, min: [f32; 3], max: [f32; 3]| ProjectedGeometry {
+                record_id: format!("{}_{}", root.word0, root.word1),
+                geometry_id: GeometryId::Element {
+                    refno: format!("{}/{}", root.word0, root.word1),
+                },
+                source_refno: root,
+                dbnum,
+                source_sesno: 10,
+                noun: "EQUI".into(),
+                mesh_id: mesh_id.to_string(),
+                world_transform: DMat4::IDENTITY,
+                world_bounds: [min, max],
+                ancestors: vec![packed_refno(root)],
+                shape: ProjectedShape::Baked,
+                tube: None,
+            };
+            let rc = |root: RefNo| {
+                (
+                    root,
+                    RootReceipt {
+                        source_sesno: 10,
+                        model_target: None,
+                        manifest_hash: format!("sig-{}", root.word1),
+                        geometry_count: 1,
+                        published_line_count: 0,
+                        published_via: "regen".into(),
+                        room: None,
+                    },
+                )
+            };
+            store.commit(
+                ProjectionScope::Current,
+                vec![
+                    ProjectionCommit {
+                        upserts: vec![comp(root_a, [200.0, 200.0, 200.0], [400.0, 400.0, 400.0])],
+                        receipt: Some(rc(root_a)),
+                        ..ProjectionCommit::default()
+                    },
+                    ProjectionCommit {
+                        upserts: vec![comp(
+                            root_b,
+                            [2200.0, 200.0, 200.0],
+                            [2400.0, 400.0, 400.0],
+                        )],
+                        receipt: Some(rc(root_b)),
+                        ..ProjectionCommit::default()
+                    },
+                    ProjectionCommit {
+                        upserts: vec![comp(
+                            root_c,
+                            [4200.0, 200.0, 200.0],
+                            [4400.0, 400.0, 400.0],
+                        )],
+                        receipt: Some(rc(root_c)),
+                        ..ProjectionCommit::default()
+                    },
+                ],
+            );
+            store
+        };
+
+        let db_incr = init_mem("anchor_targeted_parity", "incr").await;
+        let db_full = init_mem("anchor_targeted_parity", "full").await;
+        let store_incr = make_store();
+        let store_full = make_store();
+
+        let (model_v1, calc_v1) = build_calc(true, 0.0, 1000.0);
+        sync_room_anchors_with_hierarchy_on(&db_incr, &model_v1, RoomHierarchy::Hd)
+            .await
+            .expect("sync v1");
+        persist_roots_batched(
+            PersistTarget::new(&db_incr, PersistMedium::Mem),
+            &store_incr,
+            dbnum,
+            &[root_a, root_b, root_c],
+            Some(&calc_v1),
+        )
+        .await
+        .expect("seed v1");
+
+        // v2: R101 面板移至 [4000, 5000] 且高度改为 1500（覆盖 root_c、离开 root_a）；R102 整间房退册（离开 root_b）。
+        let (model_v2, calc_v2) = build_calc(false, 4000.0, 1500.0);
+        sync_room_anchors_with_hierarchy_on(&db_incr, &model_v2, RoomHierarchy::Hd)
+            .await
+            .expect("sync v2 incr");
+        let delta = PanelDelta {
+            removed: vec![panel_2],
+            recalc: vec![PanelMove {
+                panel: panel_1,
+                old: Some(PanelBounds([[0.0, 0.0, 0.0], [1000.0, 1000.0, 1000.0]])),
+                new: Some(PanelBounds([[4000.0, 0.0, 0.0], [5000.0, 1000.0, 1500.0]])),
+            }],
+            geometry_changed: 1,
+            ..PanelDelta::default()
+        };
+        let mut panel_statements = render_panel_delta_statements(&delta);
+        panel_statements.push_str(&render_recalc_panel_topology_statements(
+            &calc_v2,
+            delta.recalc.iter().map(|entry| entry.panel),
+        ));
+        let targeted = recompute_dbnum_room_edges(
+            PersistTarget::new(&db_incr, PersistMedium::Mem),
+            &store_incr,
+            dbnum,
+            &calc_v2,
+            None,
+            RootScope::Targeted {
+                roots: &[root_a, root_b, root_c],
+                panel_statements: &panel_statements,
+            },
+        )
+        .await
+        .expect("targeted recompute v2");
+        assert!(targeted.failed.is_empty(), "{targeted:?}");
+
+        // 全量对照库：在 clean DB 上直接跑 v2 锚点同步 + RootScope::All 重算。
+        sync_room_anchors_with_hierarchy_on(&db_full, &model_v2, RoomHierarchy::Hd)
+            .await
+            .expect("sync v2 full");
+        persist_roots_batched(
+            PersistTarget::new(&db_full, PersistMedium::Mem),
+            &store_full,
+            dbnum,
+            &[root_a, root_b, root_c],
+            Some(&calc_v2),
+        )
+        .await
+        .expect("seed v2 full");
+        let all = recompute_dbnum_room_edges(
+            PersistTarget::new(&db_full, PersistMedium::Mem),
+            &store_full,
+            dbnum,
+            &calc_v2,
+            None,
+            RootScope::All,
+        )
+        .await
+        .expect("all recompute v2");
+        assert!(all.failed.is_empty(), "{all:?}");
+
+        async fn dump_parity(
+            db: &Surreal<Any>,
+        ) -> (
+            BTreeSet<(String, String, Option<String>)>,
+            BTreeSet<(String, String, Option<String>)>,
+            Vec<(String, Option<String>, Option<f32>, Option<f32>)>,
+        ) {
+            #[derive(serde::Deserialize)]
+            struct Rel {
+                i: String,
+                o: String,
+                room_num: Option<String>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Anchor {
+                id: surrealdb::sql::Thing,
+                room_num: Option<String>,
+                min_z: Option<f32>,
+                max_z: Option<f32>,
+            }
+            let mut resp = db
+                .query(
+                    "SELECT <string>in AS i, <string>out AS o, room_num FROM room_relate; \
+                     SELECT <string>in AS i, <string>out AS o, room_num FROM room_panel_relate; \
+                     SELECT id, room_num, min_z, max_z FROM room_panel_anchor ORDER BY id;",
+                )
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let room_rels: Vec<Rel> = resp.take(0).unwrap();
+            let panel_rels: Vec<Rel> = resp.take(1).unwrap();
+            let anchors: Vec<Anchor> = resp.take(2).unwrap();
+            (
+                room_rels.into_iter().map(|r| (r.i, r.o, r.room_num)).collect(),
+                panel_rels.into_iter().map(|r| (r.i, r.o, r.room_num)).collect(),
+                anchors
+                    .into_iter()
+                    .map(|a| (a.id.id.to_raw(), a.room_num, a.min_z, a.max_z))
+                    .collect(),
+            )
+        }
+
+        let incr_state = dump_parity(&db_incr).await;
+        let full_state = dump_parity(&db_full).await;
+        assert_eq!(incr_state, full_state);
+        assert_eq!(
+            incr_state.0,
+            BTreeSet::from([(
+                "pe:24381_411".to_string(),
+                "pe:24381_503".to_string(),
+                Some("R101".to_string()),
+            )])
+        );
     }
 }

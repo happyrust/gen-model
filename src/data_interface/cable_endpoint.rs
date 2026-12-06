@@ -61,7 +61,7 @@ pub const REFERENCE_ATTRIBUTES: [&str; 2] = ["STAREF", "ENDREF"];
 pub enum Rule {
     /// 规则 F：`EQUI` / `ELCONN` 变了 → `ELCXRF` = 引用它的电缆端点。
     Endpoint,
-    /// 规则 E：`CWBRAN`、桥架附着点（`HATTA` / `TATTA` / `RATTA` / `RNODE`）或所属 `CWBRAN`
+    /// 规则 E：`CWBRAN`、桥架附着点（`HATTA` / `TATTA` / `RATTA` / `RNODE` / `ROUTND`）或所属 `CWBRAN`
     /// 子路径（`RPATH` / `POINTR` / 桥架件）变了 → `CLIST` = 路过它的电缆（查路由节点被哪段 `EXTGEO` 引用）。
     Route,
 }
@@ -70,7 +70,7 @@ pub enum Rule {
 pub fn rule_for(noun: &str) -> Option<Rule> {
     match noun.trim().to_ascii_uppercase().as_str() {
         "EQUI" | "ELCONN" => Some(Rule::Endpoint),
-        "CWBRAN" | "HATTA" | "TATTA" | "RATTA" | "RNODE" => Some(Rule::Route),
+        "CWBRAN" | "HATTA" | "TATTA" | "RATTA" | "RNODE" | "ROUTND" => Some(Rule::Route),
         _ => None,
     }
 }
@@ -135,15 +135,32 @@ pub fn sources_from_plan_with_owners(
     owners: &BTreeMap<(u32, u32), RefNo>,
     roots_t: &[GenerationRoot],
 ) -> Vec<CascadeSource> {
-    let no_model = no_model_keys(plan);
-    let cwbran_roots: BTreeSet<(u32, u32)> = roots_t
+    sources_from_plan_with_base_and_target_owners(plan, &BTreeMap::new(), owners, &[], roots_t)
+}
+
+fn cwbran_root_keys(roots: &[GenerationRoot]) -> BTreeSet<(u32, u32)> {
+    roots
         .iter()
         .filter(|root| root.noun.trim().eq_ignore_ascii_case("CWBRAN"))
         .map(|root| {
             let refno = refno_to_e3d(root.root);
             (refno.word0, refno.word1)
         })
-        .collect();
+        .collect()
+}
+
+/// 双端版 [`sources_from_plan_with_owners`]：T 端之外同时参考 S 端 `base_owners` 与 `roots_s`，
+/// 使已删除或改挂的 `RPATH` / `POINTR` / 桥架件也能上卷到所属 S 端 `CWBRAN`，继续查出存活的关联电缆。
+pub fn sources_from_plan_with_base_and_target_owners(
+    plan: &UpdatePlan,
+    base_owners: &BTreeMap<(u32, u32), RefNo>,
+    target_owners: &BTreeMap<(u32, u32), RefNo>,
+    roots_s: &[GenerationRoot],
+    roots_t: &[GenerationRoot],
+) -> Vec<CascadeSource> {
+    let no_model = no_model_keys(plan);
+    let cwbran_roots_t = cwbran_root_keys(roots_t);
+    let cwbran_roots_s = cwbran_root_keys(roots_s);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for entry in plan.ledger.entries() {
@@ -161,8 +178,18 @@ pub fn sources_from_plan_with_owners(
             }
             continue;
         }
-        if !cwbran_roots.is_empty() && is_branch_route_input(&entry.noun) {
-            for branch in roots_on_owner_chain(owners, &cwbran_roots, entry.refno) {
+        if is_branch_route_input(&entry.noun) {
+            let t_branches = if !cwbran_roots_t.is_empty() {
+                roots_on_owner_chain(target_owners, &cwbran_roots_t, entry.refno)
+            } else {
+                Vec::new()
+            };
+            let s_branches = if !cwbran_roots_s.is_empty() {
+                roots_on_owner_chain(base_owners, &cwbran_roots_s, entry.refno)
+            } else {
+                Vec::new()
+            };
+            for branch in t_branches.into_iter().chain(s_branches) {
                 if seen.insert((branch.word0, branch.word1)) {
                     out.push(CascadeSource {
                         refno: branch,
@@ -173,7 +200,7 @@ pub fn sources_from_plan_with_owners(
             }
         }
     }
-    if !owners.is_empty() {
+    if !target_owners.is_empty() {
         let moved_containers: Vec<RefNo> = placement_moved_roots(plan)
             .into_iter()
             .filter(|(_, noun)| {
@@ -182,7 +209,7 @@ pub fn sources_from_plan_with_owners(
             .map(|(refno, _)| refno)
             .collect();
         if !moved_containers.is_empty() {
-            let children = children_index(owners);
+            let children = children_index(target_owners);
             let root_nouns: BTreeMap<(u32, u32), &str> = roots_t
                 .iter()
                 .map(|root| {
@@ -206,7 +233,7 @@ pub fn sources_from_plan_with_owners(
                         if !visited.insert(child_key) {
                             continue;
                         }
-                        if cwbran_roots.contains(&child_key) {
+                        if cwbran_roots_t.contains(&child_key) {
                             if seen.insert(child_key) {
                                 out.push(CascadeSource {
                                     refno: child,
@@ -413,11 +440,51 @@ fn children_index(owners: &BTreeMap<(u32, u32), RefNo>) -> BTreeMap<(u32, u32), 
     out
 }
 
+/// 双端合并的子节点表（`target_owners ∪ base_owners`），使已删 `CWBRAN` 子树内的路由节点
+/// 也能在规则 E 下展开点查（去重、确定序）。
+fn merged_children_index(
+    base_owners: &BTreeMap<(u32, u32), RefNo>,
+    target_owners: &BTreeMap<(u32, u32), RefNo>,
+) -> BTreeMap<(u32, u32), Vec<RefNo>> {
+    if base_owners.is_empty() {
+        return children_index(target_owners);
+    }
+    let mut out: BTreeMap<(u32, u32), BTreeSet<(u32, u32)>> = BTreeMap::new();
+    for (&(word0, word1), owner) in target_owners.iter().chain(base_owners.iter()) {
+        let key = (owner.word0, owner.word1);
+        if !owner.is_valid() || key == (word0, word1) {
+            continue;
+        }
+        out.entry(key).or_default().insert((word0, word1));
+    }
+    out.into_iter()
+        .map(|(owner, children)| {
+            (
+                owner,
+                children
+                    .into_iter()
+                    .map(|(w0, w1)| RefNo::new(w0, w1))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 /// I/O：对每个变更元素的每个键，点查 T 端文件的 `STAREF` / `ENDREF` 反向表。
 pub fn read_referrer_edges(
     sources: &[CascadeSource],
     engine: &mut ReadOnlyEngine,
     owners: &BTreeMap<(u32, u32), RefNo>,
+) -> ReferrerEdges {
+    read_referrer_edges_with_base_owners(sources, engine, &BTreeMap::new(), owners)
+}
+
+/// 双端 owner 版 [`read_referrer_edges`]：对规则 E 源按 `base_owners ∪ target_owners` 合并子树展开。
+pub fn read_referrer_edges_with_base_owners(
+    sources: &[CascadeSource],
+    engine: &mut ReadOnlyEngine,
+    base_owners: &BTreeMap<(u32, u32), RefNo>,
+    target_owners: &BTreeMap<(u32, u32), RefNo>,
 ) -> ReferrerEdges {
     let mut out = ReferrerEdges {
         sources: sources.len(),
@@ -437,7 +504,7 @@ pub fn read_referrer_edges(
         }
     }
     let children = if sources.iter().any(|source| source.rule == Rule::Route) {
-        children_index(owners)
+        merged_children_index(base_owners, target_owners)
     } else {
         BTreeMap::new()
     };
@@ -507,6 +574,23 @@ pub fn read_foreign_referrers(
     own_dbnum: u32,
     members: &[SourceDb],
 ) -> ForeignReferrers {
+    read_foreign_referrers_with_base_owners(
+        sources,
+        &BTreeMap::new(),
+        owners,
+        own_dbnum,
+        members,
+    )
+}
+
+/// 双端 owner 版 [`read_foreign_referrers`]：规则 E 子树取 `base_owners ∪ target_owners`。
+pub fn read_foreign_referrers_with_base_owners(
+    sources: &[CascadeSource],
+    base_owners: &BTreeMap<(u32, u32), RefNo>,
+    target_owners: &BTreeMap<(u32, u32), RefNo>,
+    own_dbnum: u32,
+    members: &[SourceDb],
+) -> ForeignReferrers {
     let mut out = ForeignReferrers::default();
     if sources.is_empty() {
         return out;
@@ -535,7 +619,12 @@ pub fn read_foreign_referrers(
                     return local;
                 }
             };
-            let edges = read_referrer_edges(sources, &mut engine, owners);
+            let edges = read_referrer_edges_with_base_owners(
+                sources,
+                &mut engine,
+                base_owners,
+                target_owners,
+            );
             if edges.tables_present.is_empty() {
                 return local;
             }
@@ -598,26 +687,115 @@ impl CableEndpointCascade {
         own_dbnum: u32,
         members: &[SourceDb],
     ) -> Self {
+        self.with_foreign_members_with_base(
+            plan,
+            &BTreeMap::new(),
+            owners,
+            &[],
+            roots_t,
+            own_dbnum,
+            members,
+        )
+    }
+
+    /// 双端 owner / root 版的跨库点查。
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_foreign_members_with_base(
+        self,
+        plan: &UpdatePlan,
+        base_owners: &BTreeMap<(u32, u32), RefNo>,
+        target_owners: &BTreeMap<(u32, u32), RefNo>,
+        roots_s: &[GenerationRoot],
+        roots_t: &[GenerationRoot],
+        own_dbnum: u32,
+        members: &[SourceDb],
+    ) -> Self {
         if !self.enabled || members.is_empty() {
             return self;
         }
-        let sources = sources_from_plan_with_owners(plan, owners, roots_t);
-        self.with_foreign_members_for_sources(&sources, owners, own_dbnum, members)
+        let sources = sources_from_plan_with_base_and_target_owners(
+            plan,
+            base_owners,
+            target_owners,
+            roots_s,
+            roots_t,
+        );
+        self.with_foreign_members_for_sources_with_base(
+            &sources,
+            base_owners,
+            target_owners,
+            own_dbnum,
+            members,
+        )
     }
 
     /// 给定源列表的跨库版点查（供主通道与 #333 二次传播通道共用）。
     pub fn with_foreign_members_for_sources(
-        mut self,
+        self,
         sources: &[CascadeSource],
         owners: &BTreeMap<(u32, u32), RefNo>,
+        own_dbnum: u32,
+        members: &[SourceDb],
+    ) -> Self {
+        self.with_foreign_members_for_sources_with_base(
+            sources,
+            &BTreeMap::new(),
+            owners,
+            own_dbnum,
+            members,
+        )
+    }
+
+    /// 双端 owner 版的给定源跨库点查。
+    pub fn with_foreign_members_for_sources_with_base(
+        mut self,
+        sources: &[CascadeSource],
+        base_owners: &BTreeMap<(u32, u32), RefNo>,
+        target_owners: &BTreeMap<(u32, u32), RefNo>,
         own_dbnum: u32,
         members: &[SourceDb],
     ) -> Self {
         if !self.enabled || members.is_empty() || sources.is_empty() {
             return self;
         }
-        self.foreign = read_foreign_referrers(sources, owners, own_dbnum, members);
+        self.foreign = read_foreign_referrers_with_base_owners(
+            sources,
+            base_owners,
+            target_owners,
+            own_dbnum,
+            members,
+        );
         self
+    }
+
+    /// C8 失败退化原因：本库打不开 T 端引擎 / 本库点查读挂 / 跨库设计成员打不开或点查读挂。
+    pub fn degraded_reason(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let mut reasons = Vec::new();
+        if self.engine_unavailable {
+            reasons.push("电缆级联打不开本库 T 端引擎（同库电缆引用者未知）".to_string());
+        }
+        if self.query_failures > 0 {
+            reasons.push(format!("电缆级联同库 {} 次点查读挂", self.query_failures));
+        }
+        if !self.foreign.unreadable_members.is_empty() {
+            reasons.push(format!(
+                "电缆级联跨库 MDB 设计成员 {:?} 打不开（跨库电缆引用者未知）",
+                self.foreign
+                    .unreadable_members
+                    .keys()
+                    .collect::<Vec<_>>()
+            ));
+        }
+        if self.foreign.query_failures > 0 {
+            reasons.push(format!(
+                "电缆级联跨库 {} 次点查读挂",
+                self.foreign.query_failures
+            ));
+        }
+        (!reasons.is_empty()).then(|| reasons.join("；"))
     }
 
     /// 合并二次传播（GitHub #333）的结果：计数相加、根集与跨库引用者取并集。
@@ -710,6 +888,26 @@ impl CableEndpointCascade {
         owners: &BTreeMap<(u32, u32), RefNo>,
         roots_t: &[GenerationRoot],
     ) -> Self {
+        Self::from_sources_with_base(
+            sources,
+            file,
+            target_sesno,
+            &BTreeMap::new(),
+            owners,
+            roots_t,
+        )
+    }
+
+    /// 双端 owner 版 [`Self::from_sources`]：规则 E 子树按 `base_owners ∪ target_owners` 展开点查，
+    /// 存活引用者仍按 `target_owners` 上卷至 `roots_t`。
+    pub fn from_sources_with_base(
+        sources: &[CascadeSource],
+        file: &Path,
+        target_sesno: u32,
+        base_owners: &BTreeMap<(u32, u32), RefNo>,
+        target_owners: &BTreeMap<(u32, u32), RefNo>,
+        roots_t: &[GenerationRoot],
+    ) -> Self {
         if sources.is_empty() {
             return Self {
                 enabled: true,
@@ -727,7 +925,12 @@ impl CableEndpointCascade {
                 };
             }
         };
-        let edges = read_referrer_edges(sources, &mut engine, owners);
+        let edges = read_referrer_edges_with_base_owners(
+            sources,
+            &mut engine,
+            base_owners,
+            target_owners,
+        );
         let root_keys: BTreeSet<(u32, u32)> = roots_t
             .iter()
             .map(|root| {
@@ -736,7 +939,7 @@ impl CableEndpointCascade {
             })
             .collect();
         Self::from_edges(sources, &edges, |referrer| {
-            roots_on_owner_chain(owners, &root_keys, referrer)
+            roots_on_owner_chain(target_owners, &root_keys, referrer)
         })
     }
 
@@ -748,8 +951,42 @@ impl CableEndpointCascade {
         owners: &BTreeMap<(u32, u32), RefNo>,
         roots_t: &[GenerationRoot],
     ) -> Self {
-        let sources = sources_from_plan_with_owners(plan, owners, roots_t);
-        Self::from_sources(&sources, file, target_sesno, owners, roots_t)
+        Self::collect_with_base(
+            plan,
+            file,
+            target_sesno,
+            &BTreeMap::new(),
+            owners,
+            &[],
+            roots_t,
+        )
+    }
+
+    /// 双端 owner / root 版 [`Self::collect`]。
+    pub fn collect_with_base(
+        plan: &UpdatePlan,
+        file: &Path,
+        target_sesno: u32,
+        base_owners: &BTreeMap<(u32, u32), RefNo>,
+        target_owners: &BTreeMap<(u32, u32), RefNo>,
+        roots_s: &[GenerationRoot],
+        roots_t: &[GenerationRoot],
+    ) -> Self {
+        let sources = sources_from_plan_with_base_and_target_owners(
+            plan,
+            base_owners,
+            target_owners,
+            roots_s,
+            roots_t,
+        );
+        Self::from_sources_with_base(
+            &sources,
+            file,
+            target_sesno,
+            base_owners,
+            target_owners,
+            roots_t,
+        )
     }
 
     /// 把引用者根并进 `touched`，回新增的个数。开关关 = 不动。
@@ -817,6 +1054,9 @@ impl CableEndpointCascade {
                     String::new()
                 }
             ));
+        }
+        if let Some(reason) = self.degraded_reason() {
+            line.push_str(&format!("；判不了：{reason}（放弃凭证前移）"));
         }
         line
     }
@@ -999,13 +1239,13 @@ mod tests {
         assert!(!children.contains_key(&(DB, 103)));
     }
 
-    /// 规则表：规则 F（EQUI / ELCONN）与规则 E（CWBRAN + 4 种附着点 HATTA / TATTA / RATTA / RNODE）；
+    /// 规则表：规则 F（EQUI / ELCONN）与规则 E（CWBRAN + 5 种路由节点 HATTA / TATTA / RATTA / RNODE / ROUTND）；
     /// 桥架子路径输入（RPATH / POINTR / 桥架件）由 `is_branch_route_input` 识别并沿 owner 链上卷到所属 CWBRAN。
     #[test]
     fn the_noun_table_is_exactly_the_two_core_rules() {
         assert_eq!(rule_for("EQUI"), Some(Rule::Endpoint));
         assert_eq!(rule_for("ELCONN"), Some(Rule::Endpoint));
-        for route_noun in [" cwbran ", "HATTA", "TATTA", "RATTA", "RNODE"] {
+        for route_noun in [" cwbran ", "HATTA", "TATTA", "RATTA", "RNODE", "ROUTND", " routnd "] {
             assert_eq!(rule_for(route_noun), Some(Rule::Route), "{route_noun}");
         }
         for noun in ["CABLE", "EXTGEO", "SUBE", "CWAY", "SCTN", "BRAN", ""] {
@@ -1383,6 +1623,163 @@ mod tests {
         assert_eq!(primary.referrer_roots, set(&[10, 20]));
         assert_eq!(primary.foreign.referrer_count(), 1);
         assert_eq!(primary.foreign.queries, 3);
+    }
+
+    #[test]
+    fn deleted_and_reparented_route_inputs_roll_up_via_base_and_target_owners() {
+        use e3d_model::element_diff::ElementDiff;
+        use e3d_model::increment::{IncrementReport, UpdatePlan};
+        use e3d_model::ledger::{ChangeLedger, Disposition};
+
+        let del_diff = |refno: RefNo, noun: &str| ElementDiff {
+            refno: refno.to_string(),
+            noun: noun.into(),
+            type_changed: None,
+            owner_changed: None,
+            members: None,
+            attributes: vec![],
+            opaque: true,
+        };
+        let move_diff = |refno: RefNo, noun: &str| ElementDiff {
+            refno: refno.to_string(),
+            noun: noun.into(),
+            type_changed: None,
+            owner_changed: Some((Some(r(100).to_string()), Some(r(200).to_string()))),
+            members: None,
+            attributes: vec![],
+            opaque: false,
+        };
+
+        // S side: CWBRAN 100 owns deleted RPATH 101 -> POINTR 102, plus reparented CTSTRA 103
+        let base_owners: BTreeMap<(u32, u32), RefNo> = [
+            ((DB, 100), r(100)),
+            ((DB, 101), r(100)),
+            ((DB, 102), r(101)),
+            ((DB, 103), r(100)),
+            ((DB, 200), r(200)),
+        ]
+        .into_iter()
+        .collect();
+        // T side: CWBRAN 100 & 101/102 removed; CTSTRA 103 moved under surviving CWBRAN 200
+        let target_owners: BTreeMap<(u32, u32), RefNo> =
+            [((DB, 200), r(200)), ((DB, 103), r(200))]
+                .into_iter()
+                .collect();
+        let roots_s = vec![root(100, "CWBRAN"), root(200, "CWBRAN")];
+        let roots_t = vec![root(200, "CWBRAN")];
+
+        let mut ledger = ChangeLedger::default();
+        ledger.record(r(102), &del_diff(r(102), "POINTR"));
+        ledger.dispose(r(102), Disposition::RolledUp);
+        ledger.record(r(103), &move_diff(r(103), "CTSTRA"));
+        ledger.dispose(r(103), Disposition::RolledUp);
+
+        let plan = UpdatePlan {
+            regenerate: BTreeSet::new(),
+            remove: BTreeSet::new(),
+            regenerate_derived: BTreeSet::new(),
+            derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
+            ledger,
+            full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
+            report: IncrementReport::default(),
+        };
+
+        // Single-side T-only lookup only finds T-side CWBRAN 200, missing S-side CWBRAN 100.
+        let t_only = sources_from_plan_with_owners(&plan, &target_owners, &roots_t);
+        assert_eq!(t_only.len(), 1);
+        assert_eq!(t_only[0].refno, r(200));
+
+        // Dual-side lookup catches BOTH deleted S-side CWBRAN 100 and surviving T-side CWBRAN 200.
+        let dual = sources_from_plan_with_base_and_target_owners(
+            &plan,
+            &base_owners,
+            &target_owners,
+            &roots_s,
+            &roots_t,
+        );
+        let found: Vec<(RefNo, Rule)> = dual.into_iter().map(|s| (s.refno, s.rule)).collect();
+        assert_eq!(found, vec![(r(100), Rule::Route), (r(200), Rule::Route)]);
+    }
+
+    #[test]
+    fn merged_children_index_includes_deleted_cwbran_nodes_without_duplicates() {
+        // S side: CWBRAN 100 -> shared 101, deleted RNODE 102, deleted ROUTND 103 (under 102)
+        let base_owners: BTreeMap<(u32, u32), RefNo> = [
+            ((DB, 100), r(100)),
+            ((DB, 101), r(100)),
+            ((DB, 102), r(100)),
+            ((DB, 103), r(102)),
+        ]
+        .into_iter()
+        .collect();
+        // T side: CWBRAN 100 keeps 101 and adds new HATTA 104
+        let target_owners: BTreeMap<(u32, u32), RefNo> =
+            [((DB, 100), r(100)), ((DB, 101), r(100)), ((DB, 104), r(100))]
+                .into_iter()
+                .collect();
+
+        let children = merged_children_index(&base_owners, &target_owners);
+        let points = query_points(&cwbran(100), |parent| {
+            children
+                .get(&(parent.word0, parent.word1))
+                .cloned()
+                .unwrap_or_default()
+        });
+        assert_eq!(points, vec![r(100), r(101), r(102), r(104), r(103)]);
+    }
+
+    #[test]
+    fn degraded_reason_covers_engine_query_and_foreign_failures_and_halts_advance() {
+        assert_eq!(CableEndpointCascade::off().degraded_reason(), None);
+
+        let clean = CableEndpointCascade::from_edges(&[equi(1)], &endpoint_edges(&[]), chain);
+        assert_eq!(clean.degraded_reason(), None);
+
+        let mut engine_down = clean.clone();
+        engine_down.engine_unavailable = true;
+        assert!(engine_down.degraded_reason().is_some());
+        assert!(engine_down.summary_line(DB).contains("放弃凭证前移"));
+
+        let mut local_fail = clean.clone();
+        local_fail.query_failures = 2;
+        assert!(local_fail.degraded_reason().is_some());
+
+        let mut foreign_fail = clean.clone();
+        foreign_fail.foreign.query_failures = 1;
+        foreign_fail
+            .foreign
+            .unreadable_members
+            .insert(250164, "locked".into());
+        let reason = foreign_fail
+            .degraded_reason()
+            .expect("foreign failure degrades cascade");
+        assert!(reason.contains("250164") && reason.contains("1 次点查读挂"), "{reason}");
+
+        // Feeding degraded_reason into WindowImpact halts settled-root advancement.
+        let impact = WindowImpact {
+            touched: set(&[1]),
+            closure_complete: true,
+            cascade_degraded: engine_down.degraded_reason(),
+            unresolved: 0,
+            candidates: 1,
+            cache_stamp: 0,
+            index_keys: 1000,
+        };
+        let roots_t = vec![root(1, "EQUI"), root(2, "CABLE")];
+        let roots_s = vec![crate::data_interface::window_root_plan::PersistedRoot {
+            refno: e(2),
+            noun: "CABLE".into(),
+        }];
+        let plan = plan_window_roots(&roots_t, &roots_s, &impact);
+        assert!(plan.advance.is_empty());
+        assert_eq!(
+            plan.regen.iter().map(|r| r.root).collect::<Vec<_>>(),
+            vec![e(1), e(2)]
+        );
     }
 
     // ---- 真库（手动）：zdj7200 的六根电缆 + 现有窗口两态逐字相同 ----

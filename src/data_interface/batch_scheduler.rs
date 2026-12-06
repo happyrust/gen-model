@@ -360,6 +360,9 @@ pub(crate) fn adopt_stale_rows_into(origin: &str, epoch_id: u64) -> usize {
 pub struct EnqueueOutcome {
     pub outcome: Enqueued,
     pub info: EnqueuedBatchInfo,
+    /// 本次入队后存在 `Queued` 行且首次进入非零 `found.epoch_id`（新建、或从 `epoch_id == 0`/旧 epoch 迁入），
+    /// 调用方据此补记 `coordinator.adopt_rows`，防止 `Merged`/`AlreadyCovered` 迁入时漏记 pending。
+    pub entered_epoch: bool,
 }
 
 /// [`BatchScheduler::next_dispatch`] 的结果（ADR-011 2026-08-09 修订）。
@@ -590,6 +593,11 @@ impl BatchScheduler {
         }
         let outcome = {
             let mut state = self.queue();
+            let prior_queued_epoch = state
+                .queue
+                .iter()
+                .find(|b| b.dbnum == found.dbnum && b.state == BatchState::Queued)
+                .map(|b| b.epoch_id);
             let mut outcome = batch_queue::enqueue(
                 &mut state.queue,
                 found.dbnum,
@@ -661,6 +669,9 @@ impl BatchScheduler {
             // 这里持着锁，panic 会把锁毒掉、连累看门狗与面板，所以失步也只退回
             // 空回执并告警。
             let rewrites_detail = queued_row.is_some();
+            let entered_epoch = queued_row.is_some()
+                && found.epoch_id != 0
+                && prior_queued_epoch != Some(found.epoch_id);
             let info = match queued_row {
                 None => {
                     let task_id = if outcome == Enqueued::AlreadyCovered {
@@ -817,7 +828,15 @@ impl BatchScheduler {
                 .filter_map(|running| state.meta.get(&(found.dbnum, running)))
                 .find(|meta| meta.task_id == info.task_id)
                 .and_then(|meta| meta.node_origin.clone());
-            (EnqueueOutcome { outcome, info }, origin, rewrites_detail)
+            (
+                EnqueueOutcome {
+                    outcome,
+                    info,
+                    entered_epoch,
+                },
+                origin,
+                rewrites_detail,
+            )
         };
         let (outcome, origin, rewrites_detail) = outcome;
         // 详情只按排队行重写。没有排队行时回执指向在跑的那条（或为空），它的详情不拿这次触发的意图去改写：
@@ -3039,5 +3058,52 @@ mod tests {
         ] {
             assert!(queued.get(absent).is_none(), "{absent}: {queued}");
         }
+    }
+
+    #[test]
+    fn entered_epoch_tracks_new_adoption_epoch_zero_promotion_and_running_coverage() {
+        let (scheduler, registry) = fresh();
+
+        // 1) 新建 epoch_id=7 的排队行：entered_epoch 为 true。
+        let mut f1 = found(8801, 1, 2);
+        f1.epoch_id = 7;
+        let out1 = scheduler.enqueue_live(&registry, &f1);
+        assert_eq!(out1.outcome, Enqueued::New);
+        assert!(out1.entered_epoch);
+        assert!(out1.info.position > 0);
+
+        // 2) 同一 epoch_id=7 下再次被 AlreadyCovered：entered_epoch 为 false。
+        let out2 = scheduler.enqueue_live(&registry, &f1);
+        assert_eq!(out2.outcome, Enqueued::AlreadyCovered);
+        assert!(!out2.entered_epoch);
+        assert!(out2.info.position > 0);
+
+        // 3) 独立队列中冻结成 Running（epoch 0 绕过全局协调器）且无 Queued 行，epoch 7 同右端触发落在 Running 上（position == 0）：entered_epoch 为 false。
+        let (scheduler_run, registry_run) = fresh();
+        let f_run = found(8803, 1, 2);
+        scheduler_run.enqueue_live(&registry_run, &f_run);
+        let _running = scheduler_run.freeze_next(&registry_run).expect("running 8803");
+        let mut f_cover = found(8803, 1, 2);
+        f_cover.epoch_id = 7;
+        let out_running = scheduler_run.enqueue_live(&registry_run, &f_cover);
+        assert_eq!(out_running.outcome, Enqueued::AlreadyCovered);
+        assert!(!out_running.entered_epoch);
+        assert_eq!(out_running.info.position, 0);
+
+        // 4) 后台ModelOnly 以 epoch_id=0 入队后，由 epoch_id=7 发现轮并入/覆盖：entered_epoch 为 true。
+        let mut bg = found(8802, 1, 2);
+        bg.intent = BatchIntent::ModelOnly;
+        bg.model_start_sesno = Some(1);
+        bg.epoch_id = 0;
+        let out_bg = scheduler.enqueue_live(&registry, &bg);
+        assert_eq!(out_bg.outcome, Enqueued::New);
+        assert!(!out_bg.entered_epoch, "epoch_id=0 不参与清单记账");
+
+        let mut fg = found(8802, 1, 2);
+        fg.epoch_id = 7;
+        let out_adopt = scheduler.enqueue_live(&registry, &fg);
+        assert_eq!(out_adopt.outcome, Enqueued::Merged);
+        assert!(out_adopt.entered_epoch, "从 epoch 0 迁入 epoch 7 必须置位 entered_epoch");
+        assert!(out_adopt.info.position > 0);
     }
 }

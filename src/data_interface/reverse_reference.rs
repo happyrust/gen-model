@@ -987,12 +987,13 @@ pub fn read_design_referrer_edges(
     design_dbs: &[SourceDb],
     budget: usize,
 ) -> DesignReferrerEdges {
-    read_design_referrer_edges_with_placement(sources, &[], design_dbs, budget)
+    read_design_referrer_edges_with_placement(sources, &[], None, design_dbs, budget)
 }
 
 fn read_design_referrer_edges_with_placement(
     sources: &[RefNo],
     placement_descendants: &[RefNo],
+    own_dbnum: Option<u32>,
     design_dbs: &[SourceDb],
     budget: usize,
 ) -> DesignReferrerEdges {
@@ -1044,7 +1045,7 @@ fn read_design_referrer_edges_with_placement(
     let planned = direct_planned + placement_planned;
     if planned > budget {
         out.over_budget = Some(planned);
-        walk_target_read_tables(&mut open, sources, &mut out);
+        walk_target_read_tables(&mut open, sources, placement_descendants, own_dbnum, &mut out);
         return out;
     }
     let outcomes: Vec<(Vec<DesignReferrerEdge>, usize, usize)> = open
@@ -1111,35 +1112,75 @@ fn read_design_referrer_edges_with_placement(
     out
 }
 
-/// 超预算时补的一手（GitHub #143）：带条件那一类（[`DESIGN_CASCADE_TARGET_READS`]，今天只有 `COMPRE`）的反向表
-/// **整张走一遍**，留下被引用件是本窗变更元素的边；别的表照旧一次都不查。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverBudgetWalkKind {
+    DirectOnly,
+    DirectAndPlacement,
+}
+
+fn over_budget_walk_kind(
+    table_name: &str,
+    dbnum: u32,
+    own_dbnum: Option<u32>,
+) -> Option<OverBudgetWalkKind> {
+    if target_reads_of(table_name).is_some() {
+        return Some(OverBudgetWalkKind::DirectOnly);
+    }
+    if own_dbnum.is_some_and(|own| dbnum != own)
+        && DESIGN_CASCADE_ATTRIBUTES.contains(&table_name)
+    {
+        return Some(OverBudgetWalkKind::DirectAndPlacement);
+    }
+    None
+}
+
+/// 超预算时补的一手（GitHub #143）：带条件那一类（[`DESIGN_CASCADE_TARGET_READS`]，今天只有 `COMPRE`）
+/// 以及别的设计库上的 [`DESIGN_CASCADE_ATTRIBUTES`]（`POSREF`）反向表**整张走一遍**，
+/// 留下被引用件是本窗变更元素的边；其余表照旧一次都不查。
 ///
 /// 为什么不能跟着整窗一起放弃：超预算的窗，本库已发布的根全部重算（[`DesignReferenceCascade::degraded`]），本库里的
-/// 引用者由此盖住；可这一类的引用者多数在**别的设计库**里，那里没有谁替它们兜底——而「一窗动了上千个元素」正是
-/// 成批换规格的样子。整张走一遍的成本只跟表的大小有关、与变更元素数无关（APS 样例工程四张 `COMPRE` 表共 234 条），
-/// 所以不占点查预算。表打不开 / 走到一半读挂记一笔 `query_failures`（这一窗本来就判不了，账上多一个原因）。
-fn walk_target_read_tables(open: &mut [OpenDb], sources: &[RefNo], out: &mut DesignReferrerEdges) {
-    let changed: BTreeSet<RefKey> = sources.iter().copied().map(key).collect();
+/// 引用者由此盖住；可跨库引用者都在**别的设计库**里，那里没有谁替它们兜底。整张走一遍的成本只跟表的大小有关、
+/// 与变更元素数无关，所以不占点查预算。表打不开 / 走到一半读挂记一笔 `query_failures`。
+fn walk_target_read_tables(
+    open: &mut [OpenDb],
+    sources: &[RefNo],
+    placement_descendants: &[RefNo],
+    own_dbnum: Option<u32>,
+    out: &mut DesignReferrerEdges,
+) {
+    let changed_direct: BTreeSet<RefKey> = sources.iter().copied().map(key).collect();
+    let changed_placement: BTreeSet<RefKey> = sources
+        .iter()
+        .chain(placement_descendants.iter())
+        .copied()
+        .map(key)
+        .collect();
     for db in open {
-        let tables: Vec<(String, u32)> = db
+        let dbnum = db.dbnum;
+        let tables: Vec<(String, u32, OverBudgetWalkKind)> = db
             .tables
             .iter()
-            .filter(|(name, _)| target_reads_of(name).is_some())
-            .cloned()
+            .filter_map(|(name, hash)| {
+                over_budget_walk_kind(name, dbnum, own_dbnum).map(|kind| (name.clone(), *hash, kind))
+            })
             .collect();
-        for (name, hash) in tables {
+        for (name, hash, kind) in tables {
             let Some(mut table) = db.engine.reference_table(hash) else {
                 out.query_failures += 1;
                 continue;
             };
             out.target_read_tables_walked += 1;
+            let matched = match kind {
+                OverBudgetWalkKind::DirectOnly => &changed_direct,
+                OverBudgetWalkKind::DirectAndPlacement => &changed_placement,
+            };
             for entry in table.iter() {
                 let Ok(entry) = entry else {
                     out.query_failures += 1;
                     break;
                 };
                 out.target_read_entries_walked += 1;
-                if entry.referrer.is_valid() && changed.contains(&key(entry.target)) {
+                if entry.referrer.is_valid() && matched.contains(&key(entry.target)) {
                     out.edges.push(DesignReferrerEdge {
                         target: entry.target,
                         attribute: name.clone(),
@@ -1253,15 +1294,10 @@ impl DesignReferenceCascade {
                 continue;
             }
             if edge.referrer.dbno() != dbnum {
-                if conditional.is_some() {
-                    // 带条件那一类的引用者多数在别的设计库里：点名交给那个库的任务，不只计数。
-                    if handed_off.insert(key(edge.referrer)) {
-                        out.handoff_referrers.push(edge.referrer);
-                    }
-                } else {
-                    *out.foreign_referrers
-                        .entry(edge.referrer.dbno())
-                        .or_default() += 1;
+                // 本窗口排不了别的库里的根：无论是带条件（COMPRE）还是直接行为属性（POSREF），
+                // 凡触发的跨库引用者均点名交给跨库交接。
+                if handed_off.insert(key(edge.referrer)) {
+                    out.handoff_referrers.push(edge.referrer);
                 }
                 continue;
             }
@@ -1282,7 +1318,7 @@ impl DesignReferenceCascade {
             );
             if edges.target_read_tables_walked > 0 {
                 reason.push_str(&format!(
-                    "（带条件那一类的 {} 张表整张走了一遍、{} 条表项：别的库里的引用者照常交接）",
+                    "（跨库交接那一类的 {} 张表整张走了一遍、{} 条表项：别的库里的引用者照常交接）",
                     edges.target_read_tables_walked, edges.target_read_entries_walked
                 ));
             }
@@ -1331,6 +1367,7 @@ impl DesignReferenceCascade {
         let edges = read_design_referrer_edges_with_placement(
             &sources,
             &placement_descendants,
+            Some(dbnum),
             &dbs,
             DESIGN_CASCADE_QUERY_BUDGET,
         );
@@ -1368,8 +1405,8 @@ impl DesignReferenceCascade {
             .count()
     }
 
-    /// 要交给跨库交接的引用者（[`crate::data_interface::cross_db_handoff::elements_by_dbnum`] 的输入）：带条件那一类
-    /// 触发了、引用者却在别的设计库里的。开关关着是空的。
+    /// 要交给跨库交接的引用者（[`crate::data_interface::cross_db_handoff::elements_by_dbnum`] 的输入）：
+    /// [`DESIGN_CASCADE_ATTRIBUTES`]（如 `POSREF`）或带条件那一类触发了、引用者却在别的设计库里的。开关关着是空的。
     pub fn handoff_referrer_elements(&self) -> impl Iterator<Item = RefNo> + '_ {
         self.handoff_referrers.iter().copied()
     }
@@ -2108,23 +2145,27 @@ mod tests {
         assert!(cascade.summary_line(OWN_DB).contains("cascade off"));
     }
 
-    /// 引用者在**别的**设计库里：本窗口排不了它（`roots_T` 是本库的），所以记成在案的跨库
-    /// 缺口——但**不判退化**，否则每有一条跨库边就把全库根打翻一遍。
+    /// 引用者在**别的**设计库里（例如跨库 `POSREF`）：本窗口排不了它（`roots_T` 是本库的），
+    /// 点名交给跨库交接（不再停留在「在案跨库缺口」），且**不判本窗退化**。
     #[test]
     fn a_referrer_in_another_design_db_is_recorded_not_dropped() {
+        let foreign_tray = design_refno(PEER_DB, 11);
         let cascade = DesignReferenceCascade::from_edges(
-            &queried(&[("POSREF", design_refno(PEER_DB, 11))]),
+            &queried(&[("POSREF", foreign_tray), ("POSREF", foreign_tray)]),
             OWN_DB,
             |_| panic!("别的库的引用者不该拿本库的 owner 索引上卷"),
         );
-        assert_eq!(cascade.foreign_referrers, BTreeMap::from([(PEER_DB, 1)]));
+        assert_eq!(cascade.handoff_referrers, vec![foreign_tray]);
+        assert!(cascade.foreign_referrers.is_empty());
         assert!(cascade.referrer_roots.is_empty());
         assert!(cascade.degraded.is_none());
-        assert!(
-            cascade.summary_line(OWN_DB).contains("在案跨库缺口"),
-            "{}",
-            cascade.summary_line(OWN_DB)
+        assert_eq!(
+            cascade.handoff_referrer_elements().collect::<Vec<_>>(),
+            vec![foreign_tray]
         );
+        let line = cascade.summary_line(OWN_DB);
+        assert!(line.contains("交给跨库交接"), "{line}");
+        assert!(!line.contains("在案跨库缺口"), "{line}");
     }
 
     /// 引用者上卷不到根（悬空表项）：记账，不加根。
@@ -2516,6 +2557,22 @@ mod tests {
         assert!(quiet.handoff_referrers.is_empty());
         assert!(quiet.degraded.is_some());
 
+        // 超预算窗口里的跨库 POSREF（含放置子孙命中的边）同样照常交接。
+        let foreign_tray = design_refno(PEER_DB, 22);
+        let mut walked_posref = queried(&[("POSREF", foreign_tray)]);
+        walked_posref.over_budget = Some(500_000);
+        walked_posref.target_read_tables_walked = 1;
+        walked_posref.target_read_entries_walked = 12;
+        let posref_cascade = DesignReferenceCascade::from_edges_with(
+            &walked_posref,
+            OWN_DB,
+            |_| panic!("跨库 POSREF 不该拿本库 owner 上卷"),
+            |_, _| false,
+        );
+        assert_eq!(posref_cascade.handoff_referrers, vec![foreign_tray]);
+        assert!(posref_cascade.foreign_referrers.is_empty());
+        assert!(posref_cascade.degraded.is_some());
+
         // 没走过表（库里没有这一类的表）时原因不提这一句。
         let mut bare = queried(&[]);
         bare.over_budget = Some(35_695);
@@ -2743,6 +2800,29 @@ mod tests {
             reads.len(),
             "被支撑的构件多了一处别的读法：核一遍读的是哪一格"
         );
+    }
+
+    #[test]
+    fn over_budget_table_selection_walks_compre_everywhere_and_posref_only_in_foreign_dbs() {
+        assert_eq!(
+            over_budget_walk_kind("COMPRE", OWN_DB, Some(OWN_DB)),
+            Some(OverBudgetWalkKind::DirectOnly)
+        );
+        assert_eq!(
+            over_budget_walk_kind("COMPRE", PEER_DB, Some(OWN_DB)),
+            Some(OverBudgetWalkKind::DirectOnly)
+        );
+        assert_eq!(
+            over_budget_walk_kind("COMPRE", PEER_DB, None),
+            Some(OverBudgetWalkKind::DirectOnly)
+        );
+        assert_eq!(over_budget_walk_kind("POSREF", OWN_DB, Some(OWN_DB)), None);
+        assert_eq!(
+            over_budget_walk_kind("POSREF", PEER_DB, Some(OWN_DB)),
+            Some(OverBudgetWalkKind::DirectAndPlacement)
+        );
+        assert_eq!(over_budget_walk_kind("POSREF", PEER_DB, None), None);
+        assert_eq!(over_budget_walk_kind("GOBREF", PEER_DB, Some(OWN_DB)), None);
     }
 
     const APS_DIR: &str = r"D:\AVEVA\Projects\E3D3.1\AvevaPlantSample\aps000";
