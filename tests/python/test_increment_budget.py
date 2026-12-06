@@ -243,7 +243,7 @@ class ServiceLogShapeTests(unittest.TestCase):
             'Operation::begin("model.source.begin"',
             "dbnum={dbnum} roots={roots:?}",
         ],
-        "src/web_service/handlers.rs": [
+        "crates/aios-server/src/handlers/model_gen.rs": [
             'Operation::begin("http.model.generate"',
             '"refno={} force={}"',
             '"generated refno={} available={}"',

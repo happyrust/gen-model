@@ -1,5 +1,4 @@
 //! SurrealDB-backed model-tree and name search queries for the Web API (`?source=db`).
-//!
 //! Reads persisted `MDB` / `pe` / `pe_owner` tables from `SUL_DB`. Intended for
 //! durable deployments (`store_mode = rocksdb`); in-memory / read-through mode
 //! does not persist element tables and returns [`DbTreeError::NotDurable`].
@@ -45,9 +44,7 @@ impl TreeSource {
         {
             return Ok(Self::Db);
         }
-        Err(format!(
-            "source 只接受 direct / e3d / db / database: {raw}"
-        ))
+        Err(format!("source 只接受 direct / e3d / db / database: {raw}"))
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -202,10 +199,7 @@ pub async fn db_tree_roots_on(
 
     let mut resp = db
         .query(MDB_ELEMENT_DBNOS_SQL)
-        .bind(("mdb", mdb_name))
-        .bind(("element_db_types", element_db_types))
-        .await?
-        .check()?;
+        .bind(("mdb", mdb_name)).bind(("element_db_types", element_db_types)).await?.check()?;
     let dbnos: Vec<u32> = resp.take(0)?;
 
     let mut out = Vec::new();
@@ -224,16 +218,13 @@ pub async fn db_tree_roots_on(
             .query(
                 "SELECT id, dbnum FROM pe WHERE noun = 'WORL' AND dbnum IN $dbnos AND deleted != true;",
             )
-            .bind(("dbnos", dbnos_i64))
-            .await?
-            .check()?;
+            .bind(("dbnos", dbnos_i64)).await?.check()?;
         world_resp.take(0)?
     } else {
         // 部分设计库单独初始化但尚未解析 SYST/MDB 时，回退查库中已写入的 WORL 根。
         let mut world_resp = db
             .query("SELECT id, dbnum FROM pe WHERE noun = 'WORL' AND deleted != true;")
-            .await?
-            .check()?;
+            .await?.check()?;
         world_resp.take(0)?
     };
 
@@ -278,11 +269,7 @@ pub async fn db_tree_roots_on(
                   AND in.noun IN $nouns;
                 "#
         );
-        let mut child_resp = db
-            .query(sql)
-            .bind(("nouns", wanted_nouns.clone()))
-            .await?
-            .check()?;
+        let mut child_resp = db.query(sql).bind(("nouns", wanted_nouns.clone())).await?.check()?;
         let mut rows: Vec<RawDbTreeRow> = child_resp.take(0)?;
         rows.sort_by_key(|row| row.edge_order.unwrap_or(i64::MAX));
         for (idx, row) in rows.into_iter().enumerate() {
@@ -313,10 +300,7 @@ pub async fn db_tree_roots_on(
                   AND deleted != true;
                 "#,
             )
-            .bind(("nouns", wanted_nouns))
-            .bind(("extra", extra_i64))
-            .await?
-            .check()?;
+            .bind(("nouns", wanted_nouns)).bind(("extra", extra_i64)).await?.check()?;
         let rows: Vec<RawDbTreeRow> = extra_resp.take(0)?;
         for (idx, row) in rows.into_iter().enumerate() {
             let converted = row.into_db_tree_node(idx);
@@ -333,10 +317,7 @@ pub async fn db_tree_roots_on(
 }
 
 /// Queries direct children of `parent` from `pe_owner` in SurrealDB, preserving stored slot order.
-pub async fn db_tree_children_on(
-    db: &Surreal<Any>,
-    parent: RefU64,
-) -> anyhow::Result<Vec<DbTreeNode>> {
+pub async fn db_tree_children_on(db: &Surreal<Any>, parent: RefU64) -> anyhow::Result<Vec<DbTreeNode>> {
     let parent_key = parent.to_pe_key();
     let exists_sql = format!(
         "SELECT VALUE id FROM {parent_key} WHERE deleted != true LIMIT 1;"
@@ -377,10 +358,7 @@ pub async fn db_tree_children_on(
 
 /// Walks the `pe.owner` chain from `start` up to the root (`WORL`).
 /// Returns `start` first, matching `/api/v1/tree/ancestors`.
-pub async fn db_tree_ancestors_on(
-    db: &Surreal<Any>,
-    start: RefU64,
-) -> anyhow::Result<Vec<RefnoEnum>> {
+pub async fn db_tree_ancestors_on(db: &Surreal<Any>, start: RefU64) -> anyhow::Result<Vec<RefnoEnum>> {
     let indexed =
         match crate::data_interface::tree_idx::indexed_ancestor_refnos_on(db, start).await {
             Ok(indexed) => indexed.filter(|indexed| indexed.len() < MAX_ANCESTOR_DEPTH),
@@ -394,7 +372,6 @@ pub async fn db_tree_ancestors_on(
     let mut cursor = Some(RefnoEnum::from(start));
     match indexed {
         // 索引里有它，它就是没删的元素。库里那一段链直接用；从顶起接着沿 `pe.owner` 往上读，
-        // 顶上的 WORL、库里没有的属主不在索引的键里，照原样补上。
         Some(indexed) => {
             if let Some((top, below)) = indexed.split_last() {
                 for refno in below {
@@ -450,7 +427,6 @@ pub async fn db_tree_ancestors_on(
         if hops.is_empty() {
             break;
         }
-
         let mut hop_count = 0usize;
         let mut last_added: Option<RefnoEnum> = None;
         let mut stopped = false;
@@ -478,10 +454,7 @@ pub async fn db_tree_ancestors_on(
             break;
         };
         let tail_key = tail.refno().to_pe_key();
-        let mut next_resp = db
-            .query(format!("SELECT VALUE owner FROM {tail_key} LIMIT 1;"))
-            .await?
-            .check()?;
+        let mut next_resp = db.query(format!("SELECT VALUE owner FROM {tail_key} LIMIT 1;")).await?.check()?;
         let next_owner: Vec<Option<RefnoEnum>> = next_resp.take(0)?;
         cursor = next_owner
             .into_iter()
@@ -509,7 +482,6 @@ struct RawDbSearchRow {
 
 /// Prefix range scan against `pe.name` (`name >= $lo AND name < $hi`), returning
 /// `(page_items, total_found_in_window, truncated)`.
-///
 /// Uses index-friendly range bounds (matching `plant-ui-data::search_names_by_prefix`)
 /// rather than `string::contains`, avoiding full table scans on large `pe` tables.
 pub async fn db_search_names_on(
@@ -524,10 +496,7 @@ pub async fn db_search_names_on(
     }
 
     let limit = limit.clamp(1, 500);
-    let scan_limit = cursor
-        .saturating_add(limit)
-        .saturating_add(1)
-        .min(MAX_DB_SEARCH_WINDOW);
+    let scan_limit = cursor.saturating_add(limit).saturating_add(1).min(MAX_DB_SEARCH_WINDOW);
 
     let slash_prefix = aios_core::helper::to_e3d_name(trimmed).into_owned();
     let mut prefixes = Vec::new();
@@ -557,9 +526,7 @@ pub async fn db_search_names_on(
             )
             .bind(("lo", prefix.clone()))
             .bind(("hi", format!("{prefix}\u{10FFFF}")))
-            .bind(("limit", scan_limit))
-            .await?
-            .check()?;
+            .bind(("limit", scan_limit)).await?.check()?;
         let rows: Vec<RawDbSearchRow> = resp.take(0)?;
         for row in rows {
             let refno_u64 = row.id.refno();
@@ -570,12 +537,7 @@ pub async fn db_search_names_on(
             let name = row.name.unwrap_or_default();
             let noun = row.noun.unwrap_or_default().trim().to_string();
             let key = (name.clone(), refno_u64);
-            dedup.entry(key).or_insert(DbSearchHit {
-                name,
-                refno: row.id,
-                dbnum,
-                noun,
-            });
+            dedup.entry(key).or_insert(DbSearchHit { name, refno: row.id, dbnum, noun, });
         }
     }
 
@@ -592,13 +554,8 @@ mod tests {
 
     async fn seed_test_db() -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://")
-            .await
-            .expect("connect mem surreal");
-        db.use_ns("test_ns")
-            .use_db("test_db")
-            .await
-            .expect("select ns/db");
-
+            .await.expect("connect mem surreal");
+        db.use_ns("test_ns").use_db("test_db").await.expect("select ns/db");
         db.query(
             r#"
             DEFINE TABLE pe SCHEMALESS;
@@ -630,11 +587,7 @@ mod tests {
             CREATE MDB:all SET NAME = '/ALL', CURD = CURD:1;
             "#,
         )
-        .await
-        .expect("seed schema and rows")
-        .check()
-        .expect("seed check");
-
+        .await.expect("seed schema and rows").check().expect("seed check");
         db
     }
 
@@ -653,40 +606,29 @@ mod tests {
     #[tokio::test]
     async fn db_tree_queries_roots_children_ancestors_and_search() {
         let db = seed_test_db().await;
-
-        let roots = db_tree_roots_on(&db, "ALL", &["SITE".into()], &[])
-            .await
-            .expect("roots");
+        let roots = db_tree_roots_on(&db, "ALL", &["SITE".into()], &[]).await.expect("roots");
         assert_eq!(roots.len(), 2);
         assert_eq!(roots[0].node.name, "/SITE-A");
         assert_eq!(roots[0].node.children_count, 1);
         assert_eq!(roots[0].dbnum, Some(8000));
         assert_eq!(roots[1].node.name, "SITE");
-
         let with_extra = db_tree_roots_on(&db, "/ALL", &["SITE".into(), "APPLDW".into()], &[8001])
-            .await
-            .expect("roots with extra");
+            .await.expect("roots with extra");
         assert_eq!(with_extra.len(), 4);
         assert_eq!(with_extra[2].node.noun, "APPLDW");
         assert_eq!(with_extra[3].node.name, "/SITE-EXTRA");
-
         let zone = RefU64::from_two_nums(100, 5);
         let children = db_tree_children_on(&db, zone).await.expect("children");
         assert_eq!(children.len(), 1, "soft-deleted child must be excluded");
         assert_eq!(children[0].node.name, "/PIPE-101");
-
         let missing = RefU64::from_two_nums(999, 999);
         let err = db_tree_children_on(&db, missing).await.unwrap_err();
         assert!(matches!(err.downcast_ref::<DbTreeError>(), Some(DbTreeError::NotFound(_))));
-
         let pipe = RefU64::from_two_nums(100, 6);
         let chain = db_tree_ancestors_on(&db, pipe).await.expect("ancestors");
         let chain_strs: Vec<String> = chain.iter().map(|r| r.to_pdms_str()).collect();
         assert_eq!(chain_strs, vec!["100/6", "100/5", "100/2", "100/1"]);
-
-        let (hits, total, truncated) = db_search_names_on(&db, "pipe", 10, 0)
-            .await
-            .expect("search");
+        let (hits, total, truncated) = db_search_names_on(&db, "pipe", 10, 0).await.expect("search");
         assert_eq!(total, 1);
         assert!(!truncated);
         assert_eq!(hits[0].name, "/PIPE-101");
@@ -697,13 +639,8 @@ mod tests {
     #[tokio::test]
     async fn db_tree_roots_on_falls_back_when_mdb_table_is_empty() {
         let db = surrealdb::engine::any::connect("mem://")
-            .await
-            .expect("connect mem surreal");
-        db.use_ns("test_ns")
-            .use_db("empty_mdb")
-            .await
-            .expect("select ns/db");
-
+            .await.expect("connect mem surreal");
+        db.use_ns("test_ns").use_db("empty_mdb").await.expect("select ns/db");
         db.query(
             r#"
             DEFINE TABLE pe SCHEMALESS;
@@ -720,14 +657,8 @@ mod tests {
             ];
             "#,
         )
-        .await
-        .expect("seed partial dbnums without MDB")
-        .check()
-        .expect("seed check");
-
-        let roots = db_tree_roots_on(&db, "ALL", &["SITE".into()], &[])
-            .await
-            .expect("roots fallback without MDB");
+        .await.expect("seed partial dbnums without MDB").check().expect("seed check");
+        let roots = db_tree_roots_on(&db, "ALL", &["SITE".into()], &[]).await.expect("roots fallback without MDB");
         assert_eq!(roots.len(), 2);
         assert_eq!(roots[0].node.name, "/INIT-SITE");
         assert_eq!(roots[0].dbnum, Some(7352));
@@ -737,13 +668,8 @@ mod tests {
     #[tokio::test]
     async fn db_tree_ancestors_on_matches_between_index_and_fallback() {
         let db = surrealdb::engine::any::connect("mem://")
-            .await
-            .expect("connect mem surreal");
-        db.use_ns("test_ns")
-            .use_db("tree_idx_ancestors")
-            .await
-            .expect("select ns/db");
-
+            .await.expect("connect mem surreal");
+        db.use_ns("test_ns").use_db("tree_idx_ancestors").await.expect("select ns/db");
         let dbnum = 7997u32;
         let at = |extent: u32, ref1: u32| RefU64::from_two_nums(dbnum | (extent << 13), ref1);
         let world = at(1, 0);
@@ -754,7 +680,6 @@ mod tests {
         let sube = at(3, 7);
         let deleted = at(2, 40);
         let missing = at(2, 999);
-
         db.query(format!(
             "
             DEFINE TABLE pe SCHEMALESS;
@@ -785,74 +710,37 @@ mod tests {
             deleted.to_pe_key(),
             zone.to_pe_key(),
         ))
-        .await
-        .expect("seed db")
-        .check()
-        .expect("seed check");
-
+        .await.expect("seed db").check().expect("seed check");
         let probe = [sube, site, meta, world];
         let mut fallback = Vec::new();
         for node in probe {
-            fallback.push(
-                db_tree_ancestors_on(&db, node)
-                    .await
-                    .expect("fallback ancestors"),
-            );
+            fallback.push(db_tree_ancestors_on(&db, node).await.expect("fallback ancestors"));
         }
         assert!(matches!(
-            db_tree_ancestors_on(&db, deleted)
-                .await
-                .unwrap_err()
-                .downcast_ref::<DbTreeError>(),
+            db_tree_ancestors_on(&db, deleted).await.unwrap_err().downcast_ref::<DbTreeError>(),
             Some(DbTreeError::NotFound(_))
         ));
         assert!(matches!(
-            db_tree_ancestors_on(&db, missing)
-                .await
-                .unwrap_err()
-                .downcast_ref::<DbTreeError>(),
+            db_tree_ancestors_on(&db, missing).await.unwrap_err().downcast_ref::<DbTreeError>(),
             Some(DbTreeError::NotFound(_))
         ));
-
-        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
-            .await
-            .expect("reconcile");
-        assert!(
-            crate::data_interface::tree_idx::ready_on(&db, dbnum)
-                .await
-                .expect("ready")
-        );
-
+        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum).await.expect("reconcile");
+        assert!(crate::data_interface::tree_idx::ready_on(&db, dbnum).await.expect("ready"));
         for (node, expected) in probe.iter().zip(fallback.iter()) {
-            let indexed = db_tree_ancestors_on(&db, *node)
-                .await
-                .expect("indexed ancestors");
+            let indexed = db_tree_ancestors_on(&db, *node).await.expect("indexed ancestors");
             assert_eq!(&indexed, expected, "node {node} should match fallback");
         }
         assert!(matches!(
-            db_tree_ancestors_on(&db, deleted)
-                .await
-                .unwrap_err()
-                .downcast_ref::<DbTreeError>(),
+            db_tree_ancestors_on(&db, deleted).await.unwrap_err().downcast_ref::<DbTreeError>(),
             Some(DbTreeError::NotFound(_))
         ));
         assert!(matches!(
-            db_tree_ancestors_on(&db, missing)
-                .await
-                .unwrap_err()
-                .downcast_ref::<DbTreeError>(),
+            db_tree_ancestors_on(&db, missing).await.unwrap_err().downcast_ref::<DbTreeError>(),
             Some(DbTreeError::NotFound(_))
         ));
-
-        // 断掉 sube 在 pe 上的 owner（保留 site -> world 补顶），仍必须返回完整链路以证明走的是 tree_idx。
         db.query(format!("UPDATE {} SET owner = pe:0_0;", sube.to_pe_key()))
-            .await
-            .expect("break pe owner")
-            .check()
-            .expect("break pe owner check");
-        let via_index = db_tree_ancestors_on(&db, sube)
-            .await
-            .expect("ancestors via index");
+            .await.expect("break pe owner").check().expect("break pe owner check");
+        let via_index = db_tree_ancestors_on(&db, sube).await.expect("ancestors via index");
         assert_eq!(via_index, fallback[0]);
     }
 }

@@ -1,32 +1,9 @@
 //! 跨库交接（GitHub #34 前置 2 / #35，2026-10-01）：一个设计库的窗口里级联命中、却落在**别的设计库**里的元素，
 //! 交给那个库自己的任务重算它们的生成根。
-//!
-//! 谁会产生它：结构连接级联的跨库对端（[`StructuralConnectionCascade::far_end_cross_db`]，#33 在 AvevaPlantSample
 //! 量到 12 条 `FIXING.CREF ↔ GENSEC.JOIE`）、电缆端点级联的跨库引用者（[`CableEndpointCascade::foreign`]，C6 普查
-//! 196 条 `CABLE.STAREF` / `ENDREF` 跨库边），以及设计侧一跳里带条件那一类的跨库引用者
 //! （[`DesignReferenceCascade::handoff_referrers`]，GitHub #143：被支撑的管件换了规格，别的库里经 `COMPRE` 指着它的
 //! 支撑件；APS 样例工程 234 条 `COMPRE` 边里 224 条跨库）。它们的根在那个库的 `DbSet@T` 上，本窗的计划（`roots_T`
-//! 只有本库）装不下。
-//!
-//! **形态与目录级联同一条路**（`model_coverage::enqueue_catalogue_cascade`，ADR-071 S4）：每个对端库一条 `ModelOnly`
 //! 任务，名单随行（[`DiscoveredBatch::regen_roots`]），目标会话 = 那个库的文件最新，`model_start_sesno` 也取它——
-//! 规划器不开窗，进工作单的只有名单与账本里还欠着的根；已有排队行就并进去（名单取并集），同库任务在跑就接在它后面
-//! （`BatchScheduler::enqueue`）。**不另设停放槽**：房间反查要停放（ADR-073 D13 U3 b `RoomRoots`），是因为房间的
-//! 欠账按「代」计、要接准入链；模型根没有代，一条带名单的任务就说得清欠什么。
-//!
-//! 元素 → 根在**执行时**、在那个库的文件最新会话上折（[`fold_elements_to_roots`]：那个库 T 端 owner 索引上溯，链上
-//! 每一个落在根集里的根都算——与同库对端 [`roots_on_owner_chain`] 同一口径），不在规划时折：预览不开别的库，任务的
-//! 目标会话与折根的会话是同一个。
-//!
-//! 先后无所谓：对端根的几何读本库的元素是读**文件**（`build_set` 里本库钉当前 pin），不读本库的模型；本窗落地时本库
-//! 文件已在 T，对端任务什么时候跑都读得到 T 或更新的会话。
-//!
-//! 只记账、不阻断：交接不成（不在监听范围 / 不在 MDB / 开不了 / 折不出根）逐库一行进本窗回执 `warnings`，本窗照常收尾
-//! ——那几个根停在旧几何，回执说得出是哪几个、为什么。
-//!
-//! [`StructuralConnectionCascade::far_end_cross_db`]: crate::data_interface::structural_connection::StructuralConnectionCascade::far_end_cross_db
-//! [`CableEndpointCascade::foreign`]: crate::data_interface::cable_endpoint::CableEndpointCascade::foreign
-//! [`DesignReferenceCascade::handoff_referrers`]: crate::data_interface::reverse_reference::DesignReferenceCascade::handoff_referrers
 //! [`DiscoveredBatch::regen_roots`]: crate::data_interface::batch_scheduler::DiscoveredBatch::regen_roots
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -207,10 +184,7 @@ const NAMED_LIMIT: usize = 12;
 pub fn elements_by_dbnum(elements: impl IntoIterator<Item = RefNo>) -> BTreeMap<u32, Vec<String>> {
     let mut grouped: BTreeMap<u32, BTreeSet<(u32, u32)>> = BTreeMap::new();
     for element in elements.into_iter().filter(RefNo::is_valid) {
-        grouped
-            .entry(element.dbno())
-            .or_default()
-            .insert((element.word0, element.word1));
+        grouped.entry(element.dbno()).or_default().insert((element.word0, element.word1));
     }
     grouped
         .into_iter()
@@ -244,7 +218,6 @@ pub struct FoldedRoots {
 }
 
 /// 纯函数：在对端库 T 端的 owner 索引与根集上把元素折成根——owner 链上（含自身）每一个落在根集里的根都算，
-/// 与同库对端 [`roots_on_owner_chain`] 同一口径（嵌套显著根各管各的几何，都要重算）。
 pub fn fold_elements_to_roots(
     owners: &BTreeMap<(u32, u32), RefNo>,
     roots_t: &[GenerationRoot],
@@ -272,10 +245,7 @@ pub fn fold_elements_to_roots(
                 continue;
             }
             if let Some(generation) = by_key.get(&key) {
-                out.roots.push(RegenRoot {
-                    refno: generation.root.to_pdms_str(),
-                    noun: generation.noun.clone(),
-                });
+                out.roots.push(RegenRoot { refno: generation.root.to_pdms_str(), noun: generation.noun.clone(), });
             }
         }
     }
@@ -283,7 +253,6 @@ pub fn fold_elements_to_roots(
 }
 
 /// 只带名单的 `ModelOnly`：目标会话 = 设计库文件最新，`model_start_sesno` 也取它（规划器不开窗，进工作单的只有
-/// 名单与账本里还欠着的根）。与目录级联排的任务同一形状，只是不带库级目录落款。
 pub(crate) fn model_only_batch(
     project: String,
     version: &SourceVersion,
@@ -338,12 +307,7 @@ pub(crate) async fn fold_at_target(
 }
 
 /// 执行体在一窗**落地之后**调（预览不调）：逐个对端库折根、排一条只带名单的 `ModelOnly`，每库一行回执。
-/// `elements` 是计划上的 [`crate::data_interface::model_update_plan::ModelUpdatePlan::cross_db_elements`]；
-/// 空 = 什么都不做、不出声。
-pub(crate) async fn hand_off(
-    source_dbnum: u32,
-    elements: &BTreeMap<u32, Vec<String>>,
-) -> Vec<String> {
+pub(crate) async fn hand_off(source_dbnum: u32, elements: &BTreeMap<u32, Vec<String>>) -> Vec<String> {
     if elements.is_empty() {
         return Vec::new();
     }
@@ -494,11 +458,7 @@ async fn hand_off_one(source_dbnum: u32, dbnum: u32, refnos: &[String]) -> Strin
         .map(|root| format!("{} {}", root.refno, root.noun))
         .collect();
     invalidate_peer_caches_and_receipts(&[source_dbnum], dbnum, &folded.roots);
-    let found = model_only_batch(
-        aios_core::get_db_option().project_name.clone(),
-        &version,
-        folded.roots,
-    );
+    let found = model_only_batch(aios_core::get_db_option().project_name.clone(), &version, folded.roots);
     let outcome = crate::data_interface::batch_scheduler::BatchScheduler::global().enqueue(
         crate::data_interface::task_registry::TaskRegistry::global(),
         &found,
@@ -684,9 +644,7 @@ mod tests {
     use crate::data_interface::generation_root::{GenerationRootKind, refno_from_e3d};
 
     /// 低 13 位放得下的库号在第一个 extent 上的 `word0`（`dbno = word0 & 0x1FFF | …`）。
-    fn refno(dbnum: u32, id: u32) -> RefNo {
-        RefNo::new(dbnum | (1 << 13), id)
-    }
+    fn refno(dbnum: u32, id: u32) -> RefNo { RefNo::new(dbnum | (1 << 13), id) }
 
     fn root(refno: RefNo, noun: &str) -> GenerationRoot {
         GenerationRoot {
@@ -697,7 +655,6 @@ mod tests {
         }
     }
 
-    /// 交接的输入按元素**所在的库**分组：去重、升序、无效 refno 丢掉——同一个对端被两条边命中只交一次。
     #[test]
     fn cross_db_elements_group_by_the_library_they_live_in() {
         let a = refno(7200, 30);
@@ -705,15 +662,8 @@ mod tests {
         let c = refno(7205, 4);
         let invalid = RefNo::new(0, 0);
         let grouped = elements_by_dbnum([a, c, b, a, invalid]);
-        assert_eq!(
-            grouped,
-            BTreeMap::from([
-                (7200, vec![b.to_string(), a.to_string()]),
-                (7205, vec![c.to_string()]),
-            ])
-        );
+        assert_eq!(grouped, BTreeMap::from([(7200, vec![b.to_string(), a.to_string()]), (7205, vec![c.to_string()]),]));
         assert!(elements_by_dbnum(std::iter::empty()).is_empty());
-        // 名单上的 `a/b` 拼回去还是原来那个 refno。
         assert_eq!(parse_refno(&a.to_string()), Some(a));
         assert_eq!(parse_refno(" 15392/30 "), Some(RefNo::new(15392, 30)));
         for bad in ["", "15392", "x/1", "15392/-1", "0/5"] {
@@ -721,9 +671,6 @@ mod tests {
         }
     }
 
-    /// 折根与同库对端同一口径：owner 链上每一个落在根集里的根都算（嵌套根两层都进），同一个根只交一次，
-    /// 链上一个根都没有的元素点名、不静默丢。
-    ///
     /// 对端库：STRU 10 ─ FRMW 20 ─ GENSEC 30；STRU 10 ─ FRMW 21 ─ GENSEC 31；ZONE 1 ─ 孤儿 PANE 99（无根族）。
     #[test]
     fn far_end_elements_fold_to_every_root_on_their_own_libraries_owner_chain() {
@@ -736,11 +683,7 @@ mod tests {
             ((r(10).word0, 10), r(1)),
             ((r(99).word0, 99), r(1)),
         ]);
-        let roots_t = vec![
-            root(r(10), "STRU"),
-            root(r(20), "FRMW"),
-            root(r(21), "FRMW"),
-        ];
+        let roots_t = vec![root(r(10), "STRU"), root(r(20), "FRMW"), root(r(21), "FRMW"),];
         let folded = fold_elements_to_roots(&owners, &roots_t, &[r(30), r(31), r(99), r(30)]);
         assert_eq!(
             folded
@@ -756,13 +699,9 @@ mod tests {
             "自下而上、去重"
         );
         assert_eq!(folded.unresolved, vec![r(99).to_string()]);
-        assert_eq!(
-            fold_elements_to_roots(&owners, &roots_t, &[]),
-            FoldedRoots::default()
-        );
+        assert_eq!(fold_elements_to_roots(&owners, &roots_t, &[]), FoldedRoots::default());
     }
 
-    /// 排的任务与目录级联同一形状：`ModelOnly`、目标与下限都是文件最新（规划器不开窗）、名单随行、不带落款。
     #[test]
     fn the_handoff_task_is_a_model_only_batch_at_the_far_end_librarys_latest_session() {
         let version = SourceVersion {
@@ -772,68 +711,46 @@ mod tests {
             sesno: 30,
             session_time: Some("2026-09-30T10:00:00Z".into()),
         };
-        let roots = vec![RegenRoot {
-            refno: "2013286654/1800".into(),
-            noun: "STRU".into(),
-        }];
+        let roots = vec![RegenRoot { refno: "2013286654/1800".into(), noun: "STRU".into(), }];
         let found = model_only_batch("APS".into(), &version, roots.clone());
-        assert_eq!(
-            found.intent,
-            crate::data_interface::batch_queue::BatchIntent::ModelOnly
-        );
+        assert_eq!(found.intent, crate::data_interface::batch_queue::BatchIntent::ModelOnly);
         assert_eq!(found.dbnum, 250110);
         assert_eq!(found.model_start_sesno, Some(30));
-        assert_eq!(
-            (
-                found.applied_sesno,
-                found.file_latest_sesno,
-                found.previous_observed_sesno
-            ),
-            (30, 30, 30)
-        );
+        assert_eq!((found.applied_sesno, found.file_latest_sesno, found.previous_observed_sesno), (30, 30, 30));
         assert_eq!(found.file_name, "aps250110_0001");
         assert_eq!(found.regen_roots, roots);
         assert!(found.catalogue_stamps.is_empty());
         assert!(!found.reinit_requested);
     }
 
-    /// 交接只在执行体、只在落地之后：`manual_update` 的成功分支在 `collect_unit_tasks` 之后调一次，规划器
     /// （预览与执行共用）只把名单放进计划、自己不排工。
     #[test]
     fn the_handoff_runs_once_after_the_window_lands_and_never_from_the_planner() {
-        let manual = include_str!("manual_update.rs").replace("\r\n", "\n");
+        let manual = concat!(
+            include_str!("manual_update/rollup.rs"),
+            "\n",
+            include_str!("manual_update/types.rs"),
+            "\n",
+            include_str!("manual_update.rs"),
+        )
+        .replace("\r\n", "\n");
         let production = manual.split_once("#[cfg(test)]").expect("tests follow").0;
-        assert_eq!(
-            production.matches("cross_db_handoff::hand_off(").count(),
-            1,
-            "执行体里恰好一处交接"
-        );
-        let units = production
-            .find("units = collect_unit_tasks(")
-            .expect("unit tasks");
-        let hand_off = production
-            .find("cross_db_handoff::hand_off(")
-            .expect("handoff");
+        assert_eq!(production.matches("cross_db_handoff::hand_off(").count(), 1, "执行体里恰好一处交接");
+        let units = production.find("units = collect_unit_tasks(").expect("unit tasks");
+        let hand_off = production.find("cross_db_handoff::hand_off(").expect("handoff");
         assert!(units < hand_off, "落地成功、收完单元任务之后才交接");
-        let success = production[..hand_off]
-            .rfind("if let Some(success) = incr.successes.first()")
-            .expect("成功分支");
+        let success = production[..hand_off].rfind("if let Some(success) = incr.successes.first()").expect("成功分支");
         assert!(success < hand_off);
-
         let planner = include_str!("window_root_plan.rs").replace("\r\n", "\n");
         // 这个文件开头就有 `#[cfg(test)]` 的单行声明，生产半边按测试模块的头切。
         let planner = planner
-            .split_once("#[cfg(test)]\nmod tests {")
-            .expect("tests follow")
-            .0;
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("tests follow").0;
         assert!(
             planner.contains("out.cross_db_elements = crate::data_interface::cross_db_handoff::elements_by_dbnum("),
             "规划器把跨库元素放进计划"
         );
-        assert!(
-            !planner.contains("cross_db_handoff::hand_off("),
-            "规划器（预览共用）不排工"
-        );
+        assert!(!planner.contains("cross_db_handoff::hand_off("), "规划器（预览共用）不排工");
     }
 
     #[tokio::test]

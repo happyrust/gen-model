@@ -1,14 +1,8 @@
 //! 节点两版之间的**差异摘要**（plant3d-web ADR 0066 / 词条「差异摘要」）。
-//!
 //! 「模型对比」选定 A / B 之后先出的那一张便宜的账：不生成任何几何，只做一次 `A→B` 的会话索引差分
 //! （e3d-model `collect_window`），把落在节点范围内的候选逐个按生成路同一把尺子判成
-//! 新增 / 删除 / 修改（mesh · placement）/ noop，再按所属最小交付单元分组——几何本来就按单元生成，
-//! 前端拿着「变了的单元」去逐个 `history/generate`，未变的单元一份都不用算。
-//!
-//! 范围（词条「对比范围」）：`self` 只认 `refno == 节点`；`subtree` 认节点自身 + 其下整棵子树
 //! （候选在变化那一侧的 owner 链上溯得到节点）。回执附 `needs_confirm` / `estimated_projections`：
 //! 阈值是服务端的成本策略（环境变量 `MODEL_HISTORY_CONFIRM_UNITS`，缺省 20），前端只负责问。
-//! 与历史投影同一条纪律：按需算、不落库、不进任何水位（ADR-081，d-179）。
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
@@ -21,9 +15,7 @@ use e3d_io::refno::RefNo;
 use serde::{Deserialize, Serialize};
 
 use crate::data_interface::db_file_header::session_chain;
-use crate::data_interface::generation_root::{
-    configured_delivery_unit_types, is_delivery_unit_noun,
-};
+use crate::data_interface::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::data_interface::model_impact::OperationImpact;
 use crate::fast_model::element_versions::{SessionSets, modified_impact, resolve_unit_root};
 use crate::fast_model::historical_model::source_service;
@@ -92,9 +84,7 @@ impl StatusCounts {
     }
 
     /// 有没有一行需要重算几何
-    pub fn geometry_changed(&self) -> bool {
-        self.added + self.deleted + self.modified > 0
-    }
+    pub fn geometry_changed(&self) -> bool { self.added + self.deleted + self.modified > 0 }
 }
 
 /// 按最小交付单元分的一组；`unit_root` 为空 = 这些行不在任何单元下（ZONE 自身之类）。
@@ -158,9 +148,7 @@ pub struct DiffSummaryReport {
     pub warnings: Vec<String>,
 }
 
-fn refno_text(refno: RefNo) -> String {
-    format!("{}/{}", refno.word0, refno.word1)
-}
+fn refno_text(refno: RefNo) -> String { format!("{}/{}", refno.word0, refno.word1) }
 
 /// 确认阈值：环境变量 `MODEL_HISTORY_CONFIRM_UNITS`，缺省 20；填 0 = 从不确认。
 pub fn confirm_threshold_units() -> usize {
@@ -250,11 +238,7 @@ pub fn node_diff_summary(
     if refno.dbno() != dbnum {
         return Err(UnitVersionsError::new(
             "INVALID_REFNO",
-            format!(
-                "refno {} 属于 dbnum {}，不是请求的 dbnum {dbnum}",
-                refno_text(refno),
-                refno.dbno()
-            ),
+            format!("refno {} 属于 dbnum {}，不是请求的 dbnum {dbnum}", refno_text(refno), refno.dbno()),
         ));
     }
     let service = source_service()
@@ -281,16 +265,10 @@ fn compute(
     let position = |sesno: u32| chain.iter().position(|stamp| stamp.sesno == sesno);
     let (Some(pos_a), Some(pos_b)) = (position(a), position(b)) else {
         let missing = if position(a).is_none() { a } else { b };
-        return Err(UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("会话 {missing} 不在 dbnum {dbnum} 的会话链上"),
-        ));
+        return Err(UnitVersionsError::new("SESSION_NOT_FOUND", format!("会话 {missing} 不在 dbnum {dbnum} 的会话链上")));
     };
     if pos_a >= pos_b {
-        return Err(UnitVersionsError::new(
-            "INVALID_VERSION_PAIR",
-            format!("A 必须早于 B（链序）：A={a} B={b}"),
-        ));
+        return Err(UnitVersionsError::new("INVALID_VERSION_PAIR", format!("A 必须早于 B（链序）：A={a} B={b}")));
     }
 
     let mut warnings = Vec::new();
@@ -303,22 +281,13 @@ fn compute(
     let node_at_b = set_b.element(refno);
     let node_at_a = set_a.element(refno);
     let exists_b = node_at_b.exists().map_err(|e| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("查 {} 在会话 {b} 失败: {e}", refno_text(refno)),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("查 {} 在会话 {b} 失败: {e}", refno_text(refno)))
     })?;
     let exists_a = node_at_a.exists().map_err(|e| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("查 {} 在会话 {a} 失败: {e}", refno_text(refno)),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("查 {} 在会话 {a} 失败: {e}", refno_text(refno)))
     })?;
     if !exists_a && !exists_b {
-        return Err(UnitVersionsError::new(
-            "REFNO_NOT_FOUND",
-            format!("{} 在会话 {a} 与 {b} 都不存在", refno_text(refno)),
-        ));
+        return Err(UnitVersionsError::new("REFNO_NOT_FOUND", format!("{} 在会话 {a} 与 {b} 都不存在", refno_text(refno))));
     }
     let noun = if exists_b {
         node_at_b.element_type().ok()
@@ -328,13 +297,7 @@ fn compute(
 
     let diff_started = Instant::now();
     let window = e3d_model::increment::collect_window(source_file, a, b).map_err(|e| {
-        UnitVersionsError::new(
-            "INDEX_DIFF_FAILED",
-            format!(
-                "e3d-io 索引差分 {a}→{b} 失败（{}）：{e}",
-                source_file.display()
-            ),
-        )
+        UnitVersionsError::new("INDEX_DIFF_FAILED", format!("e3d-io 索引差分 {a}→{b} 失败（{}）：{e}", source_file.display()))
     })?;
     stats.index_diff_ms = diff_started.elapsed().as_millis();
     stats.candidates = window.diff.changes.len();
@@ -347,11 +310,7 @@ fn compute(
         if started.elapsed() > COMPUTE_BUDGET {
             return Err(UnitVersionsError::new(
                 "COMPUTATION_TIMEOUT",
-                format!(
-                    "dbnum {dbnum} 节点 {} 的差异摘要 {a}→{b} 已超过 {} s，放弃",
-                    refno_text(refno),
-                    COMPUTE_BUDGET.as_secs()
-                ),
+                format!("dbnum {dbnum} 节点 {} 的差异摘要 {a}→{b} 已超过 {} s，放弃", refno_text(refno), COMPUTE_BUDGET.as_secs()),
             ));
         }
         let other = candidate.refno();
@@ -420,13 +379,7 @@ fn compute(
                 .entry((root.word0, root.word1))
                 .or_insert_with(|| side.element(*root).stored_name().ok().flatten());
         }
-        classified.push(Classified {
-            refno: other,
-            noun,
-            status,
-            impact,
-            unit,
-        });
+        classified.push(Classified { refno: other, noun, status, impact, unit, });
     }
 
     let mut elements = StatusCounts::default();
@@ -453,12 +406,7 @@ fn compute(
         .count();
 
     // 范围内单元总数
-    let mut units = UnitTally {
-        changed: changed_units,
-        unchanged: 0,
-        total: 0,
-        complete: true,
-    };
+    let mut units = UnitTally { changed: changed_units, unchanged: 0, total: 0, complete: true, };
     match scope {
         DiffScope::SelfOnly => {
             let side = if exists_b { &set_b } else { &set_a };
@@ -532,12 +480,7 @@ fn compute(
 }
 
 /// 在某一会话上枚举节点子树，数其中的最小交付单元根（含节点自身）。
-/// 返回 `(单元数, 走过的元素数, 是否数完)`。`node_versions` 在链头节点已在时也用它数「带着几个单元出现」。
-pub(crate) fn count_units_in_subtree(
-    set: &Arc<DbSet>,
-    root: RefNo,
-    unit_types: &[String],
-) -> (usize, usize, bool) {
+pub(crate) fn count_units_in_subtree(set: &Arc<DbSet>, root: RefNo, unit_types: &[String]) -> (usize, usize, bool) {
     let mut queue: VecDeque<RefNo> = VecDeque::from([root]);
     let mut seen: HashSet<(u32, u32)> = HashSet::new();
     let mut units = 0usize;
@@ -594,18 +537,9 @@ mod tests {
         let groups = group_rows(
             vec![
                 (None, row("9304/1842", DiffStatus::Noop, true)),
-                (
-                    Some(equi.clone()),
-                    row("24384/26495", DiffStatus::Added, false),
-                ),
-                (
-                    Some(bran.clone()),
-                    row("24384/23262", DiffStatus::Modified, false),
-                ),
-                (
-                    Some(bran.clone()),
-                    row("24384/23264", DiffStatus::Noop, false),
-                ),
+                (Some(equi.clone()), row("24384/26495", DiffStatus::Added, false)),
+                (Some(bran.clone()), row("24384/23262", DiffStatus::Modified, false)),
+                (Some(bran.clone()), row("24384/23264", DiffStatus::Noop, false)),
             ],
             &names,
         );
@@ -617,7 +551,6 @@ mod tests {
         assert!(groups[0].geometry_changed);
         assert_eq!(groups[1].unit_root.as_deref(), Some("24384/24776"));
         assert!(groups[1].geometry_changed);
-        // ZONE 自身只改了元数据：无单元的一组排最后、不算几何变化
         assert_eq!(groups[2].unit_root, None);
         assert!(!groups[2].geometry_changed);
         assert!(groups[2].rows[0].is_node);
@@ -626,10 +559,7 @@ mod tests {
     #[test]
     fn noop_only_groups_do_not_count_as_changed_units() {
         let bran = (RefNo::new(24384, 23257), "BRAN".to_owned());
-        let groups = group_rows(
-            vec![(Some(bran), row("24384/23264", DiffStatus::Noop, false))],
-            &BTreeMap::new(),
-        );
+        let groups = group_rows(vec![(Some(bran), row("24384/23264", DiffStatus::Noop, false))], &BTreeMap::new());
         assert_eq!(groups.len(), 1);
         assert!(!groups[0].geometry_changed);
         let changed = groups
@@ -649,18 +579,12 @@ mod tests {
 
     #[test]
     fn model_impact_maps_onto_row_status_with_the_generation_ruler() {
-        assert_eq!(
-            status_of(Some(OperationImpact::Regen)),
-            Some((DiffStatus::Modified, UnitVersionImpact::Mesh))
-        );
+        assert_eq!(status_of(Some(OperationImpact::Regen)), Some((DiffStatus::Modified, UnitVersionImpact::Mesh)));
         assert_eq!(
             status_of(Some(OperationImpact::TransformOnly)),
             Some((DiffStatus::Modified, UnitVersionImpact::Placement))
         );
-        assert_eq!(
-            status_of(Some(OperationImpact::Skip)),
-            Some((DiffStatus::Noop, UnitVersionImpact::Noop))
-        );
+        assert_eq!(status_of(Some(OperationImpact::Skip)), Some((DiffStatus::Noop, UnitVersionImpact::Noop)));
         assert_eq!(status_of(None), None, "原样换页不是一行");
     }
 

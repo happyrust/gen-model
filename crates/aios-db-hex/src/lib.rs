@@ -1,12 +1,5 @@
 //! E3D \u{5E93}\u{6587}\u{4EF6}\u{4E8C}\u{8FDB}\u{5236} Hex \u{8BCA}\u{65AD}\u{7684}\u{6838}\u{5FC3}\u{903B}\u{8F91}\u{FF08}\u{4E0D}\u{4F9D}\u{8D56} http_api \u{7279}\u{6027}\u{FF0C}console \u{6784}\u{5EFA}\u{540C}\u{6837}\u{53EF}\u{7528}\u{FF09}\u{3002}
-//!
 //! \u{5185}\u{7F51}\u{73B0}\u{573A}\u{5E38}\u{5E38}\u{53EA}\u{80FD}\u{62CD}\u{7167}\u{3001}\u{4E0D}\u{80FD}\u{5BFC}\u{51FA}\u{6587}\u{4EF6}\u{3002}\u{8FD9}\u{91CC}\u{628A}\u{4E00}\u{6BB5}\u{5B57}\u{8282}\u{6392}\u{6210}\u{4FBF}\u{4E8E}\u{62CD}\u{7167}\u{3001}\u{4FBF}\u{4E8E}\u{6284}\u{56DE}\u{7684}\u{6837}\u{5B50}\u{FF1A}
-//!
-//! - \u{9876}\u{90E8}\u{4E00}\u{884C}\u{8BCA}\u{65AD}\u{7801}\u{FF08}HX1 db.. e.. p.. @\u{504F}\u{79FB}+\u{957F}\u{5EA6} t=\u{9875}\u{7C7B}\u{578B} s=\u{6458}\u{8981} k=\u{6821}\u{9A8C}\u{FF09}\u{FF0C}\u{4E00}\u{884C}\u{5B57}\u{5C31}\u{80FD}\u{5B9A}\u{4F4D}\u{6587}\u{4EF6}\u{548C}\u{9875}\u{FF1B}
-//! - \u{6BCF}\u{884C} 16 \u{5B57}\u{8282}\u{5E26} CRC-8\u{FF0C}\u{7167}\u{7247}\u{6284}\u{56DE}\u{65F6}\u{80FD}\u{9010}\u{884C}\u{53D1}\u{73B0}\u{6284}\u{9519}\u{7684}\u{5B57}\u{FF1B}
-//! - \u{53EF}\u{7591}\u{5B57}\u{8282}\u{7ED9}\u{51FA}\u{9AD8}\u{4EAE}\u{533A}\u{95F4}\u{FF0C}\u{9875}\u{5934}\u{5DF2}\u{77E5}\u{5B57}\u{6BB5}\u{9010}\u{4E2A}\u{89E3}\u{7801}\u{FF1B}
-//! - parse_transcript \u{628A}\u{6284}\u{56DE}\u{7684}\u{6587}\u{672C}\u{8FD8}\u{539F}\u{6210}\u{5B57}\u{8282}\u{FF0C}\u{4F9B}\u{672C}\u{5730}\u{590D}\u{73B0}\u{FF08}examples/hex_replay.rs\u{FF09}\u{3002}
-//!
 //! \u{9875}\u{5934}\u{53EA}\u{89E3}\u{7801}\u{672C}\u{4ED3}\u{4E0E} e3d-io \u{5DF2}\u{7ECF}\u{786E}\u{8BA4}\u{8FC7}\u{7684}\u{4F4D}\u{7F6E}\u{FF0C}\u{6BCF}\u{4E2A}\u{5B57}\u{6BB5}\u{90FD}\u{5E26} source\u{FF0C}\u{4E0D}\u{786E}\u{5B9A}\u{7684}\u{5B57}\u{6BB5}\u{4E0D}\u{89E3}\u{3002}
 
 use std::fmt::Write as _;
@@ -174,9 +167,7 @@ pub fn parse_offset_param(raw: &str) -> Result<u64, String> {
 }
 
 /// \u{4ECE}\u{9519}\u{8BEF}\u{539F}\u{8BDD}\u{91CC}\u{81EA}\u{52A8}\u{63D0}\u{53D6}\u{51FA}\u{95EE}\u{9898}\u{7684} extent / \u{7269}\u{7406}\u{9875} / \u{504F}\u{79FB}\u{3002}
-///
 /// \u{539F}\u{8BDD}\u{91CC}\u{5355}\u{72EC}\u{51FA}\u{73B0}\u{8FC7} extent N\u{FF08}\u{4E0D}\u{7D27}\u{6328}\u{7740} page\u{FF09}\u{65F6}\u{FF0C}\u{540E}\u{9762}\u{51E0}\u{79CD}\u{5B9A}\u{4F4D}\u{90FD}\u{6CBF}\u{7528}\u{8FD9}\u{4E2A} extent\u{FF0C}
-/// \u{4E0D}\u{518D}\u{4E00}\u{5F8B}\u{5F53}\u{6210} extent 1\u{3002}
 pub fn parse_error_location(reason: &str) -> Option<ErrorLocation> {
     let lower = reason.to_ascii_lowercase();
 
@@ -441,7 +432,6 @@ pub fn resolve_extent_path(primary: &Path, requested_extent: u16) -> PathBuf {
 /// \u{4EE5} 4 \u{5B57}\u{8282}\u{FF08}Dabacon \u{5927}\u{7AEF}\u{5B57}\u{FF09}\u{4E3A}\u{5355}\u{4F4D}\u{5206}\u{7EC4}\u{683C}\u{5F0F}\u{5316} xxd \u{98CE}\u{683C}\u{5341}\u{516D}\u{8FDB}\u{5236}\u{884C}\u{FF0C}\u{6BCF}\u{884C}\u{5E26} CRC-8\u{3002}
 pub fn format_hex_lines(base_offset: u64, bytes: &[u8]) -> Vec<HexLine> {
     // 十六进制与 ASCII 列都交给 pretty-hex：每字节两位小写，4 字节一组、组间两个空格；
-    // 不可打印字节（非 0x20..=0x7e）显示为 '.'。width 为 0 表示不带地址前缀、不换行。
     const ROW_HEX: HexConfig = HexConfig {
         title: false,
         ascii: false,
@@ -497,12 +487,7 @@ fn header_field(base: u64, rel: usize, name: &str, value: u32, note: Option<Stri
 }
 
 /// \u{89E3}\u{7801}\u{9875}\u{9996}\u{5DF2}\u{786E}\u{8BA4}\u{542B}\u{4E49}\u{7684}\u{5B57}\u{3002}\u{5207}\u{7247}\u{4E0D}\u{5728}\u{9875}\u{9996}\u{65F6}\u{4EC0}\u{4E48}\u{4E5F}\u{4E0D}\u{89E3}\u{FF08}\u{4F4D}\u{7F6E}\u{4E0D}\u{5BF9}\u{FF0C}\u{89E3}\u{51FA}\u{6765}\u{53EA}\u{4F1A}\u{8BEF}\u{5BFC}\u{FF09}\u{3002}
-pub fn decode_page_header(
-    page: Option<u32>,
-    base: u64,
-    slice: &[u8],
-    page_size_bytes: u32,
-) -> Vec<HeaderField> {
+pub fn decode_page_header(page: Option<u32>, base: u64, slice: &[u8], page_size_bytes: u32) -> Vec<HeaderField> {
     if base % u64::from(page_size_bytes) != 0 {
         return Vec::new();
     }
@@ -552,8 +537,7 @@ fn compute_highlights(
     if aligned && let Some(ty) = be32(slice, 0) {
         let wants_session = reason.is_some_and(|r| r.to_ascii_lowercase().contains("not a session page"));
         let err_page = reason.and_then(parse_error_location).and_then(|l| l.page);
-        let expects_session =
-            wants_session && page != Some(0) && err_page.is_none_or(|p| Some(p) == page);
+        let expects_session = wants_session && page != Some(0) && err_page.is_none_or(|p| Some(p) == page);
         let suspicious = ty == PAGE_TYPE_UNWRITTEN
             || (ty == PAGE_TYPE_DESCRIPTOR && page != Some(0))
             || ![PAGE_TYPE_DESCRIPTOR, PAGE_TYPE_SESSION, PAGE_TYPE_TABLE].contains(&ty)
@@ -800,8 +784,6 @@ struct RenderInput<'a> {
 }
 
 /// \u{7EAF}\u{6587}\u{672C}\u{7248}\u{672C}\u{FF08}\u{590D}\u{5236}\u{6309}\u{94AE}\u{4E0E} hex_replay \u{7528}\u{7684}\u{5C31}\u{662F}\u{5B83}\u{FF09}\u{3002}
-///
-/// \u{6570}\u{636E}\u{884C}\u{683C}\u{5F0F}\u{FF1A}\u{504F}\u{79FB}  16 \u{5B57}\u{8282}  |ASCII|  crc8\u{FF1B}\u{4E0E}\u{9AD8}\u{4EAE}\u{533A}\u{95F4}\u{91CD}\u{53E0}\u{7684}\u{884C}\u{672B}\u{5C3E}\u{52A0} " !"\u{3002}
 fn render_text(r: &RenderInput<'_>) -> String {
     let mut text = String::new();
     let _ = writeln!(text, "{}", r.diag_code);
@@ -917,7 +899,6 @@ pub fn capture_failure_hex_context(file_path: &str, dbnum: u32, reason: &str) ->
 }
 
 /// 把失败记录里的 `hex_context`（[`capture_failure_hex_context`] 存的那段）还原成一份 [`DbHexDump`]，不碰磁盘。
-///
 /// 记录没有 `hex_context`（老记录、park 记录、失败当时文件读不出）或这一格认不出时为 `None`，调用方改读当前文件。
 /// 快照没存的格子按存下的推：`page_count` 由文件大小与页大小算，`page_size_words` 只在页大小不是假定的时候给，
 /// `page_type_be` 由 `page_type_hex` 解。存下的就是全部，所以 `truncated = false`、`requested_length = actual_length`。
@@ -958,9 +939,7 @@ pub fn captured_dump_from_record(record: &Value) -> Option<DbHexDump> {
         .filter(|&b| b > 0);
     let page_size_assumed = saved_page_size.is_none()
         || ctx
-            .get("page_size_assumed")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .get("page_size_assumed").and_then(Value::as_bool).unwrap_or(true);
     let page_size_bytes = saved_page_size.unwrap_or(ASSUMED_PAGE_SIZE);
     let page_size_words = (!page_size_assumed).then_some(page_size_bytes / 4);
     let page_count = file_size / u64::from(page_size_bytes);
@@ -984,7 +963,6 @@ pub fn captured_dump_from_record(record: &Value) -> Option<DbHexDump> {
     let failure_id = text_of(record, "id");
 
     // 第一行写明出处：照片上只有这段文字时，也分得清是失败那一刻的字节还是现在的文件。
-    // 行首不是 8 位十六进制，parse_transcript 当说明行跳过。
     let mut text = String::from("失败时保存的字节（不是当前文件）");
     if let Some(at) = &captured_at {
         let _ = write!(text, " | captured_at: {at}");
@@ -1068,7 +1046,6 @@ pub fn verify_path_within_roots(target: &Path, roots: &[PathBuf]) -> Result<Path
 }
 
 /// \u{6309}\u{987A}\u{5E8F}\u{6311}\u{7B2C}\u{4E00}\u{4E2A}\u{300C}\u{4ECD}\u{7136}\u{5B58}\u{5728}\u{4E14}\u{5728}\u{76D1}\u{63A7}\u{76EE}\u{5F55}\u{5185}\u{300D}\u{7684}\u{5019}\u{9009}\u{3002}\u{8D26}\u{672C}\u{91CC}\u{7684}\u{65E7}\u{8DEF}\u{5F84}\u{FF08}\u{6587}\u{4EF6}\u{5DF2}\u{642C}\u{8D70}\u{3001}
-/// \u{6216}\u{8BB0}\u{5F55}\u{6765}\u{81EA}\u{53E6}\u{4E00}\u{4EFD}\u{914D}\u{7F6E}\u{FF09}\u{4F1A}\u{88AB}\u{8DF3}\u{8FC7}\u{FF0C}\u{800C}\u{4E0D}\u{662F}\u{8BA9}\u{6574}\u{6B21}\u{8BF7}\u{6C42} 404/403\u{3002}
 pub fn pick_primary_within_roots(candidates: &[PathBuf], roots: &[PathBuf]) -> Option<PathBuf> {
     candidates
         .iter()
@@ -1076,7 +1053,6 @@ pub fn pick_primary_within_roots(candidates: &[PathBuf], roots: &[PathBuf]) -> O
 }
 
 /// 从最近记录（最新在前）挑选最适合用于自动定位的报错原话：
-/// 优先含可定位页/偏移的 `batch_failure.reason`，不被后写的摘要性 `batch_park` 遮蔽。
 pub fn pick_best_failure_reason(records: &[Value]) -> Option<String> {
     let reason_of = |rec: &Value| {
         rec.get("reason")
@@ -1145,9 +1121,7 @@ pub fn find_file_in_roots(roots: &[PathBuf], dbnum: u32, preferred_names: &[Stri
     None
 }
 
-// ---------------------------------------------------------------------------
 // \u{7167}\u{7247}\u{6284}\u{56DE}\u{7684}\u{6587}\u{672C} -> \u{5B57}\u{8282}
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TranscriptLine {
@@ -1162,9 +1136,7 @@ pub struct TranscriptLine {
 
 impl TranscriptLine {
     /// None = \u{6CA1}\u{6CD5}\u{6821}\u{9A8C}\u{FF08}\u{6CA1}\u{6284} CRC \u{5217}\u{FF09}\u{3002}
-    pub fn crc_ok(&self) -> Option<bool> {
-        self.crc_written.map(|w| w == self.crc_actual)
-    }
+    pub fn crc_ok(&self) -> Option<bool> { self.crc_written.map(|w| w == self.crc_actual) }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -1198,15 +1170,9 @@ impl Transcript {
     }
 }
 
-fn is_hex_byte(tok: &str) -> bool {
-    tok.len() == 2 && tok.bytes().all(|b| b.is_ascii_hexdigit())
-}
+fn is_hex_byte(tok: &str) -> bool { tok.len() == 2 && tok.bytes().all(|b| b.is_ascii_hexdigit()) }
 
 /// \u{89E3}\u{6790}\u{4ECE}\u{7167}\u{7247}\u{6284}\u{56DE}\u{FF08}\u{6216}\u{4ECE}\u{590D}\u{5236}\u{6309}\u{94AE}\u{7C98}\u{56DE}\u{FF09}\u{7684}\u{6587}\u{672C}\u{3002}
-///
-/// \u{5BBD}\u{677E}\u{63A5}\u{53D7}\u{FF1A}\u{5927}\u{5C0F}\u{5199}\u{3001}\u{591A}\u{4F59}\u{7A7A}\u{683C}\u{3001}\u{7701}\u{7565} ASCII \u{5217}\u{4E0E} CRC \u{5217}\u{90FD}\u{884C}\u{FF1B}\u{8868}\u{5934}\u{4E0E}\u{8BF4}\u{660E}\u{884C}\u{539F}\u{6837}\u{8DF3}\u{8FC7}\u{3002}
-/// \u{4E00}\u{884C}\u{7B97}\u{6570}\u{636E}\u{884C}\u{7684}\u{6761}\u{4EF6}\u{FF1A}\u{7B2C}\u{4E00}\u{4E2A}\u{8BCD}\u{662F} 8 \u{4F4D}\u{5341}\u{516D}\u{8FDB}\u{5236}\u{504F}\u{79FB}\u{FF0C}\u{540E}\u{9762}\u{8DDF}\u{81F3}\u{5C11}\u{4E00}\u{4E2A}\u{4E24}\u{4F4D}\u{5341}\u{516D}\u{8FDB}\u{5236}\u{5B57}\u{8282}\u{3002}
-/// \u{6CA1}\u{6709} ASCII \u{5217}\u{65F6}\u{FF0C}\u{7D27}\u{8DDF} 16 \u{4E2A}\u{5B57}\u{8282}\u{4E4B}\u{540E}\u{7684}\u{7B2C} 17 \u{4E2A}\u{4E24}\u{4F4D}\u{6570}\u{5F53}\u{4F5C} CRC\u{3002}
 pub fn parse_transcript(text: &str) -> Transcript {
     let mut t = Transcript::default();
     for (idx, raw_line) in text.lines().enumerate() {
@@ -1315,16 +1281,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!((loc.extent, loc.page, loc.offset), (Some(1), Some(47), None));
-
         let loc2 = parse_error_location("extent 2 page 9 is out of range").unwrap();
         assert_eq!((loc2.extent, loc2.page), (Some(2), Some(9)));
-
         let loc3 = parse_error_location("page type 3 header bad at page 12").unwrap();
         assert_eq!((loc3.extent, loc3.page), (Some(1), Some(12)));
-
         let loc4 = parse_error_location("bad magic at offset 0x17800").unwrap();
         assert_eq!(loc4.offset, Some(0x17800));
-
         let loc5 = parse_error_location("SYS \u{6587}\u{4EF6}\u{89E3}\u{6790}\u{5931}\u{8D25}: page_size=0").unwrap();
         assert_eq!((loc5.extent, loc5.page, loc5.offset), (Some(1), Some(0), Some(0)));
     }
@@ -1334,10 +1296,8 @@ mod tests {
         let loc = parse_error_location("read failed on extent 3: bad record at page 7").unwrap();
         assert_eq!((loc.extent, loc.page), (Some(3), Some(7)));
         assert_eq!(loc.label, "extent 3 page 7");
-
         let loc2 = parse_error_location("extent 2 corrupt, offset 0x40").unwrap();
         assert_eq!((loc2.extent, loc2.offset), (Some(2), Some(0x40)));
-
         assert_eq!(parse_error_location("bad page_offset 12"), None);
         assert_eq!(parse_error_location("xoffset 0x10 wrong"), None);
         assert_eq!(parse_error_location("subpage 3 broken"), None);
@@ -1365,7 +1325,6 @@ mod tests {
             *b = 0xff;
         }
         std::fs::write(&primary, &data).unwrap();
-
         let reason = "extent 1 page 47 is page type 4294967295, not a session page (type 3)";
         let dump = inspect_file_hex(&primary, 5100, 1, params(Some(47), None, 128, Some(reason))).unwrap();
         assert_eq!(dump.page, Some(47));
@@ -1395,19 +1354,16 @@ mod tests {
         data[s + 0x1c..s + 0x20].copy_from_slice(&9u32.to_be_bytes());
         data[s + 0x24..s + 0x28].copy_from_slice(&11u32.to_be_bytes());
         std::fs::write(&primary, &data).unwrap();
-
         let hdr = inspect_file_hex(&primary, 5100, 1, params(Some(0), None, 64, Some("extent 1 page 47 is not a session page (type 3)"))).unwrap();
         let names: Vec<&str> = hdr.header_fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["page_type", "latest_session_page", "page_size_words"]);
         assert_eq!(hdr.header_fields[1].value, 2);
         assert_eq!(hdr.header_fields[2].note.as_deref(), Some("2048 B / \u{9875}"));
         assert!(hdr.highlights.is_empty(), "valid Page 0 descriptor must not be flagged by another page's session error: {:?}", hdr.highlights);
-
         let ses = inspect_file_hex(&primary, 5100, 1, params(Some(2), None, 64, None)).unwrap();
         let got: Vec<(&str, u32)> = ses.header_fields.iter().map(|f| (f.name.as_str(), f.value)).collect();
         assert_eq!(got, [("page_type", 3), ("prev_session_page", 1), ("index_root_page", 9), ("claim_page", 11)]);
         assert!(ses.highlights.is_empty(), "{:?}", ses.highlights);
-
         let mid = inspect_file_hex(&primary, 5100, 1, params(None, Some(s as u64 + 8), 32, None)).unwrap();
         assert!(mid.header_fields.is_empty());
         assert_eq!(mid.page_type_be, None);
@@ -1433,7 +1389,6 @@ mod tests {
         let ok = inspect_file_hex(&empty, 5102, 1, params(None, Some(0), 64, None)).unwrap();
         assert_eq!(ok.actual_length, 0);
         assert!(inspect_file_hex(&empty, 5102, 1, params(None, Some(16), 64, None)).is_err());
-
         let primary = db_fixture(tmp.path(), "ams5103_0001", 2);
         assert!(inspect_file_hex(&primary, 5103, 1, params(Some(2), None, 64, None)).is_err());
     }
@@ -1459,11 +1414,9 @@ mod tests {
         let secret = outside.join("secret.bin");
         std::fs::write(&secret, b"topsecret").unwrap();
         let roots = vec![std::fs::canonicalize(&watch).unwrap()];
-
         assert!(verify_path_within_roots(&primary, &roots).is_ok());
         assert!(verify_path_within_roots(&secret, &roots).is_err());
         assert_eq!(resolve_extent_path(&primary, 2), watch.join("ams5100_0002"));
-
         let stale = watch.join("moved_away_5100_0001");
         let picked = pick_primary_within_roots(&[stale, secret, primary.clone()], &roots).unwrap();
         assert_eq!(picked, std::fs::canonicalize(&primary).unwrap());
@@ -1476,7 +1429,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let primary = db_fixture(tmp.path(), "ams5100_0001", 2);
         let d = inspect_file_hex(&primary, 5100, 1, params(Some(0), None, 64, None)).unwrap();
-
         let t = parse_transcript(&d.text);
         assert_eq!(t.diag_ok, Some(true));
         assert!(t.problems.is_empty(), "{:?}", t.problems);
@@ -1484,24 +1436,17 @@ mod tests {
         let (start, bytes) = t.contiguous_bytes().unwrap();
         assert_eq!(start, 0);
         assert_eq!(bytes, std::fs::read(&primary).unwrap()[..64].to_vec());
-
-        // \u{6284}\u{9519}\u{4E00}\u{4E2A}\u{5B57}\u{8282}\u{FF1A}+0x34 \u{7684} 00 00 02 00 \u{6284}\u{6210} 00 00 02 08
         let typo = d.text.replacen("00 00 02 00", "00 00 02 08", 1);
         assert_ne!(typo, d.text);
         let bad = parse_transcript(&typo);
         let bad_lines = bad.bad_crc_lines();
         assert_eq!(bad_lines.len(), 1);
         assert_eq!(bad_lines[0].offset, 0x30);
-
-        // \u{53EA}\u{6284}\u{4E86}\u{504F}\u{79FB}\u{3001}\u{5B57}\u{8282}\u{548C} CRC\u{FF08}\u{6CA1}\u{6709} ASCII \u{5217}\u{FF09}\u{4E5F}\u{80FD}\u{6821}\u{9A8C}
         let l = &d.lines[1];
         let bare = format!("{}  {}  {}\n", l.offset_hex, l.hex, l.crc8);
         assert_eq!(parse_transcript(&bare).lines[0].crc_ok(), Some(true));
-
-        // \u{6F0F}\u{6284}\u{4E00}\u{884C}\u{FF1A}\u{504F}\u{79FB}\u{63A5}\u{4E0D}\u{4E0A}\u{8981}\u{62A5}\u{51FA}\u{6765}
         let skipped: String = d.text.lines().filter(|l| !l.starts_with("00000010")).map(|l| format!("{l}\n")).collect();
         assert_eq!(parse_transcript(&skipped).problems.len(), 1);
-
         let wrong = d.diag_code.replacen("db5100", "db5101", 1);
         assert_eq!(verify_diag_code(&wrong), Some(false));
     }
@@ -1534,7 +1479,6 @@ mod tests {
         }
     }
 
-    /// 失败之后文件被改写甚至搬走：按记录还原的仍是失败那一刻的字节，文本抄回来照样能校验、还原。
     #[test]
     fn a_captured_dump_is_rebuilt_from_the_record_without_touching_disk() {
         let tmp = TempDir::new().unwrap();
@@ -1548,17 +1492,13 @@ mod tests {
         let ctx = capture_failure_hex_context(&primary.to_string_lossy(), 5100, reason).unwrap();
         let record = failure_record(&primary, reason, Some(ctx));
         std::fs::remove_file(&primary).unwrap();
-
         let dump = captured_dump_from_record(&record).expect("captured dump");
         assert_eq!(dump.source, HexSource::Captured);
         assert_eq!(dump.failure_id.as_deref(), Some(FAILURE_ID));
         assert_eq!(dump.captured_at.as_deref(), Some(CAPTURED_AT));
         assert!(dump.note.is_none());
         assert!(!dump.truncated);
-        assert_eq!(
-            (dump.requested_length, dump.actual_length),
-            (FAILURE_CONTEXT_BYTES, FAILURE_CONTEXT_BYTES)
-        );
+        assert_eq!((dump.requested_length, dump.actual_length), (FAILURE_CONTEXT_BYTES, FAILURE_CONTEXT_BYTES));
         assert_eq!((dump.dbnum, dump.extent, dump.page), (5100, 1, Some(47)));
         assert_eq!(dump.offset, 47 * 2048);
         assert_eq!(dump.offset_hex, "0x00017800");
@@ -1568,12 +1508,8 @@ mod tests {
         assert_eq!(dump.error_reason.as_deref(), Some(reason));
         assert_eq!(dump.lines.len(), FAILURE_CONTEXT_BYTES / 16);
         assert_eq!((dump.highlights[0].offset, dump.highlights[0].len), (0x17800, 64));
-
         let first = dump.text.lines().next().unwrap();
-        assert!(
-            first.starts_with("失败时保存的字节") && first.contains(CAPTURED_AT) && first.contains(FAILURE_ID),
-            "{first}"
-        );
+        assert!(first.starts_with("失败时保存的字节") && first.contains(CAPTURED_AT) && first.contains(FAILURE_ID), "{first}");
         assert_eq!(dump.text.lines().nth(1), Some(dump.diag_code.as_str()));
         let t = parse_transcript(&dump.text);
         assert_eq!(t.diag_ok, Some(true));
@@ -1581,7 +1517,6 @@ mod tests {
         let (start, bytes) = t.contiguous_bytes().unwrap();
         assert_eq!(start, 47 * 2048);
         assert_eq!(bytes, data[47 * 2048..47 * 2048 + FAILURE_CONTEXT_BYTES].to_vec());
-
         let wire = serde_json::to_value(&dump).unwrap();
         assert_eq!(wire["source"], "captured");
         assert_eq!(wire["captured_at"], CAPTURED_AT);
@@ -1612,10 +1547,7 @@ mod tests {
     #[test]
     fn pick_best_failure_reason_prefers_locatable_batch_failure_over_batch_park() {
         let records = vec![
-            json!({
-                "event": "batch_park",
-                "last_reason": "dbnum=5100 数据批次未完整收口",
-            }),
+            json!({ "event": "batch_park", "last_reason": "dbnum=5100 数据批次未完整收口", }),
             json!({
                 "event": "batch_failure",
                 "reason": "extent 1 page 47 is page type 4294967295, not a session page (type 3)",
@@ -1631,7 +1563,6 @@ mod tests {
         let t1 = parse_transcript(broken);
         assert!(t1.lines.is_empty());
         assert_eq!(t1.problems.len(), 1);
-
         let high = "100000010  00 01 02 03  04 05 06 07  08 09 0a 0b  0c 0d 0e 0f  |................|";
         let t2 = parse_transcript(high);
         assert!(t2.problems.is_empty(), "{:?}", t2.problems);

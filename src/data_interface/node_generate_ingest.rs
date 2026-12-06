@@ -1,17 +1,11 @@
 //! 节点缺数据时、经人确认后带出所属库整库入库（Spec 041，ADR-103）。
-//!
 //! 三件事，都只读：
 //! - [`evaluate`]：「库里有没有这个节点的数据」。生成预检与 `POST /api/v1/node/data-ingest` 共用这一份（FR-005）。
 //! - [`preflight`]：入队之前那几道便宜的检查，顺序固定——判定 → 队列 → 失败账 → 「已是最新却缺行」→
-//!   房间初始化门 → 执行范围 → 增量开关，任何一步有结论就停。生成预检走到底报 `would_enqueue`（前端据此问人），
 //!   新接口走到底才扫描入队。失败账只窥视（[`crate::data_interface::batch_worker::peek_batch_failure`]）。
-//! - 生成预检「数据」一块与新接口回执的取值、给人看的那句话。
-//!
 //! 不写 `pe` / 属性 / 属主边，不动水位、失败账、队列与暂停标志（FR-011、FR-042；生成预检只读，ADR-099）。
 //! 文件级的门（文件身份、同号多文件、回退、前置系统库）要到扫描时才知道，只在新接口的回执里出现。
-//!
 //! 新接口（[`ingest_block`]）走到 `would_enqueue` 才调人工执行那份扫描与入队的节点来源（`manual_update.rs`）；
-//! 那一侧逐库记进 [`NodeEnqueueLedger`]，这里把账翻成回执。本模块自己不入队。
 
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
@@ -61,11 +55,7 @@ pub enum MissingReason {
     /// 没有数据版本；或有数据版本、库里却一行 `pe` 都没有（ADR-021：水位要有数据支撑）。按首次导入排。
     NeverIngested,
     /// 入过库，但选中节点或生成根在库里查不到 `pe` 行。按增量排。
-    NodeRowsMissing {
-        checked: usize,
-        missing: usize,
-        truncated: bool,
-    },
+    NodeRowsMissing { checked: usize, missing: usize, truncated: bool, },
 }
 
 /// [`evaluate`] 的结果：结论与读到的库内数据版本（没读成为 `None`）。
@@ -131,7 +121,6 @@ pub enum Intent {
 }
 
 /// 「没排」的原因（FR-031），逐一可辨。前八个由入队前的只读检查给出（生成预检与新接口都有），
-/// 其余要到扫描工程目录、入队时才知道，只在新接口的回执里出现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
@@ -267,19 +256,11 @@ impl LibraryReceipt {
     }
 
     pub fn disabled(target: &Target) -> Self {
-        Self::blank(
-            target,
-            VerdictKind::Disabled,
-            "「节点缺数据时先解析保存」已关（node_generate_data_ingest），只生成模型、不入库".to_owned(),
-        )
+        Self::blank(target, VerdictKind::Disabled, "「节点缺数据时先解析保存」已关（node_generate_data_ingest），只生成模型、不入库".to_owned())
     }
 
     pub fn not_applicable(target: &Target) -> Self {
-        Self::blank(
-            target,
-            VerdictKind::NotApplicable,
-            "本形态不入库（内存 / 读透），只生成模型".to_owned(),
-        )
+        Self::blank(target, VerdictKind::NotApplicable, "本形态不入库（内存 / 读透），只生成模型".to_owned())
     }
 
     fn judged(target: &Target, evaluation: &Evaluation) -> Self {
@@ -292,10 +273,7 @@ impl LibraryReceipt {
                 receipt.truncated = *truncated;
                 let applied = evaluation.applied_sesno.unwrap_or_default();
                 receipt.message = if i64::from(target.file_latest_sesno) > i64::from(applied) {
-                    format!(
-                        "库里有这个节点的数据，版本落后：库内 {applied}，文件最新 {}",
-                        target.file_latest_sesno
-                    )
+                    format!("库里有这个节点的数据，版本落后：库内 {applied}，文件最新 {}", target.file_latest_sesno)
                 } else {
                     format!("库里有这个节点的数据（数据版本 {applied}）")
                 };
@@ -392,7 +370,6 @@ impl LibraryReceipt {
     }
 
     /// 新接口入队之后的结论（FR-031 – FR-033）。`queue` 是入队之后这个库的队列行：暂停与否、被哪条覆盖。
-    /// 前置库排不了时目标库一行都没排，原因带出前置库号。
     fn settle(mut self, outcome: NodeEnqueueOutcome, queue: QueueFact) -> Self {
         let (placement, task_id, prerequisites) = match outcome {
             NodeEnqueueOutcome::Refused(refusal) if refusal.dbnum == self.dbnum => {
@@ -416,11 +393,9 @@ impl LibraryReceipt {
         };
         let mut settled = match (placement, &queue.queued, &queue.running) {
             (Placement::AlreadyCovered, Some(row), _) => self
-                .rebuilding(row.rebuild)
-                .already(Action::AlreadyQueued, row.task_id.clone()),
+                .rebuilding(row.rebuild).already(Action::AlreadyQueued, row.task_id.clone()),
             (Placement::AlreadyCovered, None, Some(running)) => self
-                .rebuilding(queue.running_rebuild)
-                .already(Action::AlreadyRunning, running.clone()),
+                .rebuilding(queue.running_rebuild).already(Action::AlreadyRunning, running.clone()),
             (Placement::AlreadyCovered, None, None) => {
                 self.message = "这个库已有批次覆盖到文件最新版本，不再排".to_owned();
                 self.action = Action::AlreadyRunning;
@@ -450,9 +425,7 @@ impl LibraryReceipt {
                 .iter()
                 .map(|prerequisite| format!("{}（任务 {}）", prerequisite.dbnum, prerequisite.task_id))
                 .collect();
-            settled
-                .message
-                .push_str(&format!("；一并带出前置库 {}", named.join("、")));
+            settled.message.push_str(&format!("；一并带出前置库 {}", named.join("、")));
         }
         settled.prerequisites = prerequisites;
         if queue.paused && settled.action != Action::AlreadyRunning {
@@ -532,16 +505,10 @@ impl GateRefusal {
             "room_init_degraded" => Reason::RoomInitDegraded,
             "room_init_blocked" => Reason::RoomInitBlocked,
             _ => {
-                return Self {
-                    reason: Reason::RoomInitBlocked,
-                    detail: format!("{code}: {message}"),
-                };
+                return Self { reason: Reason::RoomInitBlocked, detail: format!("{code}: {message}"), };
             }
         };
-        Self {
-            reason,
-            detail: message,
-        }
+        Self { reason, detail: message, }
     }
 }
 
@@ -566,7 +533,7 @@ pub trait Probes {
 }
 
 /// 队列快照里这个库的行、暂停姿态与派发门在等的库连接。
-pub(crate) fn live_queue_fact(dbnum: u32) -> QueueFact {
+pub fn live_queue_fact(dbnum: u32) -> QueueFact {
     let scheduler = crate::data_interface::batch_scheduler::BatchScheduler::global();
     let mut fact = QueueFact {
         paused: scheduler.is_paused(),
@@ -597,7 +564,7 @@ pub(crate) fn live_queue_fact(dbnum: u32) -> QueueFact {
     fact
 }
 
-pub(crate) fn live_failure_fact(dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek> {
+pub fn live_failure_fact(dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek> {
     crate::data_interface::batch_worker::peek_batch_failure(
         dbnum,
         i32::try_from(file_latest_sesno).unwrap_or(i32::MAX),
@@ -706,10 +673,7 @@ where
     let missing = probe.checked.saturating_sub(present);
     if missing == 0 {
         return Evaluation {
-            verdict: Verdict::Present {
-                checked: probe.checked,
-                truncated: probe.truncated,
-            },
+            verdict: Verdict::Present { checked: probe.checked, truncated: probe.truncated, },
             applied_sesno: Some(applied),
         };
     }
@@ -751,11 +715,7 @@ async fn count_existing(statement: String) -> anyhow::Result<usize> {
 
 /// 入队之前的只读检查（plan 第 3 节第 2 – 7 步）。失败账每次都窥一眼（带出「上次入库失败」，FR-034），
 /// 其余按顺序问，有结论就停。走到底是 `would_enqueue`。
-pub(crate) async fn preflight<P: Probes>(
-    target: &Target,
-    evaluation: Evaluation,
-    probes: &P,
-) -> LibraryReceipt {
+pub(crate) async fn preflight<P: Probes>(target: &Target, evaluation: Evaluation, probes: &P) -> LibraryReceipt {
     let failure = probes.failure(target.dbnum, target.file_latest_sesno);
     let mut receipt = LibraryReceipt::judged(target, &evaluation);
     receipt.last_failure = failure.as_ref().map(LastFailure::from);
@@ -771,15 +731,12 @@ pub(crate) async fn preflight<P: Probes>(
     let queue = probes.queue(target.dbnum);
     if let Some(task_id) = queue.running {
         return receipt
-            .rebuilding(queue.running_rebuild)
-            .already(Action::AlreadyRunning, task_id);
+            .rebuilding(queue.running_rebuild).already(Action::AlreadyRunning, task_id);
     }
     // 排着且带标记、或没标记但队列没暂停也没挂起：它自己会走到。没标记、又被暂停或挂起挡着的，并入并打标记。
     let (merge_into, merge_rebuild) = match queue.queued {
         Some(row) if row.tagged || (!row.held && !queue.paused) => {
-            let mut receipt = receipt
-                .rebuilding(row.rebuild)
-                .already(Action::AlreadyQueued, row.task_id);
+            let mut receipt = receipt.rebuilding(row.rebuild).already(Action::AlreadyQueued, row.task_id);
             receipt.released_under_pause = queue.paused && row.tagged;
             return receipt;
         }
@@ -817,10 +774,7 @@ pub(crate) async fn preflight<P: Probes>(
 pub(crate) async fn precheck_block<P: Probes>(target: &Target, probes: &P) -> DataIngestBlock {
     let (enabled, library) = checked(target, probes).await;
     remember(target, "precheck", &library);
-    DataIngestBlock {
-        enabled,
-        libraries: vec![library],
-    }
+    DataIngestBlock { enabled, libraries: vec![library], }
 }
 
 /// 新接口（`POST /api/v1/node/data-ingest`）的「数据」一块（FR-020）：与生成预检同一份判定、同一串只读检查，
@@ -834,10 +788,7 @@ where
     let (enabled, library) = checked(target, probes).await;
     let library = place(target, library, probes, enqueue).await;
     remember(target, "ingest", &library);
-    DataIngestBlock {
-        enabled,
-        libraries: vec![library],
-    }
+    DataIngestBlock { enabled, libraries: vec![library], }
 }
 
 async fn checked<P: Probes>(target: &Target, probes: &P) -> (bool, LibraryReceipt) {
@@ -849,10 +800,7 @@ async fn checked<P: Probes>(target: &Target, probes: &P) -> (bool, LibraryReceip
     } else {
         let evaluation = evaluate(target.dbnum, target.selected, &target.roots).await;
         if let Verdict::Unknown { reason } = &evaluation.verdict {
-            log::warn!(
-                "[node-generate-ingest] dbnum={} 没查成有没有数据: {reason}",
-                target.dbnum
-            );
+            log::warn!("[node-generate-ingest] dbnum={} 没查成有没有数据: {reason}", target.dbnum);
         }
         preflight(target, evaluation, probes).await
     };
@@ -875,7 +823,7 @@ where
 
 /// 节点来源入队时，一个库为什么没排（新接口；人工执行不记）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LibraryRefusal {
+pub struct LibraryRefusal {
     pub dbnum: u32,
     pub reason: Reason,
     pub detail: String,
@@ -884,22 +832,11 @@ pub(crate) struct LibraryRefusal {
 }
 
 /// 节点来源扫描入队时逐库记下的「没排」（FR-031 – FR-033）。目标库是这次点名的库，其余都是按子集规则
-/// 一起带出的前置库（元数据、元件库）。
 #[derive(Debug)]
-pub(crate) struct NodeEnqueueLedger {
-    target: u32,
-    refusals: Vec<LibraryRefusal>,
-    origin: Option<NodeOrigin>,
-}
+pub(crate) struct NodeEnqueueLedger { target: u32, refusals: Vec<LibraryRefusal>, origin: Option<NodeOrigin>, }
 
 impl NodeEnqueueLedger {
-    pub(crate) fn new(target: u32) -> Self {
-        Self {
-            target,
-            refusals: Vec::new(),
-            origin: None,
-        }
-    }
+    pub(crate) fn new(target: u32) -> Self { Self { target, refusals: Vec::new(), origin: None, } }
 
     /// 哪个节点、什么时候要的：排上之后打在目标库的行上（[`Self::origin_for`]）。
     pub(crate) fn with_origin(mut self, origin: NodeOrigin) -> Self {
@@ -907,9 +844,7 @@ impl NodeEnqueueLedger {
         self
     }
 
-    pub(crate) fn target(&self) -> u32 {
-        self.target
-    }
+    pub(crate) fn target(&self) -> u32 { self.target }
 
     /// 排上之后要打在目标库行上的标记：记下这次一并带出的前置库批次（新排或并入的，空任务号不记）。
     pub(crate) fn origin_for(&self, receipt: &ManualEnqueueReceipt) -> Option<NodeOrigin> {
@@ -921,20 +856,12 @@ impl NodeEnqueueLedger {
             .filter(|info| info.dbnum != self.target && !info.task_id.is_empty())
             .map(|info| (info.dbnum, info.task_id.clone()))
             .collect();
-        Some(NodeOrigin {
-            prerequisites,
-            ..origin
-        })
+        Some(NodeOrigin { prerequisites,..origin })
     }
 
     /// 这个库排不了。目标库就是它自己的原因；前置库排不了，整次一行都不排。
     pub(crate) fn refuse(&mut self, dbnum: u32, reason: Reason, detail: impl Into<String>) {
-        self.refusals.push(LibraryRefusal {
-            dbnum,
-            reason,
-            detail: detail.into(),
-            failure: None,
-        });
+        self.refusals.push(LibraryRefusal { dbnum, reason, detail: detail.into(), failure: None, });
     }
 
     /// 只对目标库算「没排」的跳过：已是最新、配置为仅记录并跳过。前置库这样不挡，人工执行也照样排其余的库。
@@ -960,7 +887,6 @@ impl NodeEnqueueLedger {
     }
 
     /// 扫描入队之后的结论：先报目标库自己的原因，再报前置库的；都没有时看目标库落在哪。
-    /// 既没记原因、回执里又找不到目标库，按「没有可排的批次」报，不当成排上了。
     pub(crate) fn into_outcome(self, receipt: &ManualEnqueueReceipt) -> NodeEnqueueOutcome {
         let target = self.target;
         let mut refusals = self.refusals;
@@ -970,8 +896,7 @@ impl NodeEnqueueLedger {
         if let Some(first) = refusals.into_iter().next() {
             return NodeEnqueueOutcome::Refused(first);
         }
-        let task_of =
-            |info: &EnqueuedBatchInfo| Some(info.task_id.clone()).filter(|task_id| !task_id.is_empty());
+        let task_of = |info: &EnqueuedBatchInfo| Some(info.task_id.clone()).filter(|task_id| !task_id.is_empty());
         let (placement, task_id) =
             if let Some(info) = receipt.enqueued.iter().find(|info| info.dbnum == target) {
                 (Placement::New, task_of(info))
@@ -997,27 +922,19 @@ impl NodeEnqueueLedger {
                 task_id: info.task_id.clone(),
             })
             .collect();
-        NodeEnqueueOutcome::Placed {
-            placement,
-            task_id,
-            prerequisites,
-        }
+        NodeEnqueueOutcome::Placed { placement, task_id, prerequisites, }
     }
 }
 
 /// 节点来源扫描入队的结果，新接口把它翻成回执。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NodeEnqueueOutcome {
+pub enum NodeEnqueueOutcome {
     Refused(LibraryRefusal),
-    Placed {
-        placement: Placement,
-        task_id: Option<String>,
-        prerequisites: Vec<Prerequisite>,
-    },
+    Placed { placement: Placement, task_id: Option<String>, prerequisites: Vec<Prerequisite>, },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Placement {
+pub enum Placement {
     /// 新排的一行（含排在运行行之后的）。
     New,
     /// 并进了已排着的行（挂起或暂停中的积压）。
@@ -1079,9 +996,7 @@ fn push_recent(recent: &mut VecDeque<RecentJudgement>, judgement: RecentJudgemen
 }
 
 /// 此刻带着节点来源标记的库，每库一条（spec 041 T406，D3 的口径）：队列快照与 `/health` 的同名块共用。
-///
 /// `state`：`running`（在跑）/ `waiting_prerequisites`（被阶段闸挡着，或带出的系统库还没跑完）/ `queued`。
-/// `prerequisites` 按带出时记下的系统库任务号逐个查任务行：成了（含 `partial`）算 `done`，败了算 `failed`，
 /// 在跑的报 `running_dbnum`；任务行已经不在的按做完算——登记表只挤掉收了尾的行。
 fn active_libraries(
     rows: &[crate::data_interface::batch_scheduler::QueueRow],
@@ -1139,14 +1054,11 @@ pub fn queue_block() -> serde_json::Value {
     let origin_of = |row: &crate::data_interface::batch_scheduler::QueueRow| {
         scheduler.node_origin_of(row.dbnum, row.state == "running")
     };
-    serde_json::json!({
-        "active": active_libraries(&scheduler.snapshot(), origin_of, TaskRegistry::global()),
-    })
+    serde_json::json!({ "active": active_libraries(&scheduler.snapshot(), origin_of, TaskRegistry::global()), })
 }
 
 /// `/health.node_generate_ingest`（FR-033）：开关、本形态适不适用、此刻带着节点标记在跑 / 在等的库（被哪个阶段、
 /// 哪些前置库批次挡着）、队列暂停而有放行的批次在跑时写明（US2 场景 5）、最近几次判定与它们任务的当前状态。
-/// 只读进程内的队列、阶段协调器与任务登记表，不碰库。
 pub fn health_block() -> serde_json::Value {
     use crate::data_interface::batch_scheduler::BatchScheduler;
     use crate::data_interface::initialization_phase::InitializationCoordinator;
@@ -1166,11 +1078,7 @@ pub fn health_block() -> serde_json::Value {
                 .iter()
                 .filter_map(|(dbnum, task_id)| {
                     let queued = rows.iter().find(|other| &other.task_id == task_id)?;
-                    Some(serde_json::json!({
-                        "dbnum": dbnum,
-                        "task_id": task_id,
-                        "state": queued.state,
-                    }))
+                    Some(serde_json::json!({ "dbnum": dbnum, "task_id": task_id, "state": queued.state, }))
                 })
                 .collect();
             Some(serde_json::json!({
@@ -1216,8 +1124,7 @@ pub fn health_block() -> serde_json::Value {
         ),
         "blockers": blockers,
         "running_under_pause": running_under_pause,
-        "note": running_under_pause
-            .then_some("队列暂停中：节点带出的批次照样在跑，其余批次等恢复"),
+        "note": running_under_pause.then_some("队列暂停中：节点带出的批次照样在跑，其余批次等恢复"),
         "recent": recent,
     })
 }
@@ -1232,9 +1139,7 @@ mod tests {
 
     const DBNUM: u32 = 7997;
 
-    fn refno(id: u32) -> RefNo {
-        RefNo::new(17496, id)
-    }
+    fn refno(id: u32) -> RefNo { RefNo::new(17496, id) }
 
     fn target(file_latest_sesno: u32) -> Target {
         Target {
@@ -1247,27 +1152,15 @@ mod tests {
     }
 
     fn state(applied_sesno: i32, confirmed_empty_baseline_sesno: Option<i32>) -> DbnumState {
-        DbnumState {
-            dbnum: DBNUM,
-            applied_sesno,
-            confirmed_empty_baseline_sesno,
-            ..DbnumState::default()
-        }
+        DbnumState { dbnum: DBNUM, applied_sesno, confirmed_empty_baseline_sesno,..DbnumState::default() }
     }
 
     fn evaluation(verdict: Verdict, applied_sesno: i32) -> Evaluation {
-        Evaluation {
-            verdict,
-            applied_sesno: Some(applied_sesno),
-        }
+        Evaluation { verdict, applied_sesno: Some(applied_sesno), }
     }
 
     fn rows_missing(checked: usize, missing: usize) -> Verdict {
-        Verdict::Missing(MissingReason::NodeRowsMissing {
-            checked,
-            missing,
-            truncated: false,
-        })
+        Verdict::Missing(MissingReason::NodeRowsMissing { checked, missing, truncated: false, })
     }
 
     fn failure(parked: bool) -> BatchFailurePeek {
@@ -1296,10 +1189,7 @@ mod tests {
         fn note(&self, call: &'static str) {
             self.calls.lock().unwrap().push(call);
         }
-
-        fn calls(&self) -> Vec<&'static str> {
-            self.calls.lock().unwrap().clone()
-        }
+        fn calls(&self) -> Vec<&'static str> { self.calls.lock().unwrap().clone() }
     }
 
     impl Probes for FakeProbes {
@@ -1307,22 +1197,18 @@ mod tests {
             self.note("queue");
             self.queue.clone()
         }
-
         fn failure(&self, _dbnum: u32, _file_latest_sesno: u32) -> Option<BatchFailurePeek> {
             self.note("failure");
             self.failure.clone()
         }
-
         fn room_gate(&self) -> Result<(), GateRefusal> {
             self.note("room_gate");
             self.room.clone().map_or(Ok(()), Err)
         }
-
         async fn scope(&self, _db_type: &str, _dbnum: u32) -> ScopeFact {
             self.note("scope");
             self.scope.clone().unwrap_or(ScopeFact::Admitted)
         }
-
         fn data_incremental(&self) -> bool {
             self.note("data_incremental");
             !self.data_incremental_off
@@ -1339,13 +1225,11 @@ mod tests {
             "SELECT VALUE record::id(id) FROM [pe:17496_1,pe:17496_2,pe:17496_3] WHERE record::exists(id);"
         );
         assert_eq!((probe.checked, probe.truncated), (3, false));
-
         let many: Vec<RefNo> = (1..=MAX_CHECKED as u32 + 500).map(refno).collect();
         let capped = existence_probe(refno(1), &many).unwrap();
         assert_eq!(capped.checked, MAX_CHECKED);
         assert!(capped.truncated, "超出上限的不查，并标已截断");
         assert_eq!(capped.statement.matches("pe:").count(), MAX_CHECKED);
-
         let exact: Vec<RefNo> = (2..=MAX_CHECKED as u32).map(refno).collect();
         assert!(!existence_probe(refno(1), &exact).unwrap().truncated, "刚好上限不算截断");
     }
@@ -1389,11 +1273,7 @@ mod tests {
             },
         )
         .await;
-        (
-            evaluation,
-            point_queries.load(Ordering::SeqCst),
-            any_row_queries.load(Ordering::SeqCst),
-        )
+        (evaluation, point_queries.load(Ordering::SeqCst), any_row_queries.load(Ordering::SeqCst))
     }
 
     #[tokio::test]
@@ -1401,64 +1281,40 @@ mod tests {
         let (failed, point, _) = judge(Err(anyhow::anyhow!("镜像读不到")), Ok(0), Ok(true)).await;
         assert!(matches!(failed.verdict, Verdict::Unknown { ref reason } if reason.contains("镜像读不到")));
         assert_eq!((failed.applied_sesno, point), (None, 0), "水位没读成就不点查");
-
         for never in [Ok(None), Ok(Some(state(0, None)))] {
             let (verdict, point, _) = judge(never, Ok(0), Ok(true)).await;
             assert_eq!(verdict, evaluation(Verdict::Missing(MissingReason::NeverIngested), 0));
             assert_eq!(point, 0, "没有数据版本不查 pe");
         }
-
         let (present, _, any_row) = judge(Ok(Some(state(88, None))), Ok(3), Ok(true)).await;
         assert_eq!(
             present,
             evaluation(
-                Verdict::Present {
-                    checked: 3,
-                    truncated: false
-                },
+                Verdict::Present { checked: 3, truncated: false },
                 88
             )
         );
         assert_eq!(any_row, 0, "行都在就不探整库");
-
         let (point_failed, _, _) = judge(Ok(Some(state(88, None))), Err(anyhow::anyhow!("连不上")), Ok(true)).await;
         assert!(matches!(point_failed.verdict, Verdict::Unknown { .. }));
         assert_eq!(point_failed.applied_sesno, Some(88));
-
         let (rows, _, _) = judge(Ok(Some(state(88, None))), Ok(1), Ok(true)).await;
         assert_eq!(rows, evaluation(rows_missing(3, 2), 88));
-
         let (empty_library, _, _) = judge(Ok(Some(state(88, None))), Ok(0), Ok(false)).await;
-        assert_eq!(
-            empty_library,
-            evaluation(Verdict::Missing(MissingReason::NeverIngested), 88),
-            "水位在、整库没行：按从没入库处理"
-        );
-
+        assert_eq!(empty_library, evaluation(Verdict::Missing(MissingReason::NeverIngested), 88), "水位在、整库没行：按从没入库处理");
         let (confirmed_empty, _, _) = judge(Ok(Some(state(88, Some(88)))), Ok(0), Ok(false)).await;
-        assert_eq!(
-            confirmed_empty,
-            evaluation(rows_missing(3, 3), 88),
-            "确认过的空基线是有数据支撑的，缺行按增量"
-        );
-
+        assert_eq!(confirmed_empty, evaluation(rows_missing(3, 3), 88), "确认过的空基线是有数据支撑的，缺行按增量");
         let (probe_failed, _, _) = judge(Ok(Some(state(88, None))), Ok(0), Err(anyhow::anyhow!("探不到"))).await;
         assert!(matches!(probe_failed.verdict, Verdict::Unknown { .. }));
     }
 
     #[tokio::test]
     async fn present_or_unknown_stop_after_the_failure_peek() {
-        let probes = FakeProbes {
-            failure: Some(failure(false)),
-            ..FakeProbes::default()
-        };
+        let probes = FakeProbes { failure: Some(failure(false)),..FakeProbes::default() };
         let present = preflight(
             &target(95),
             evaluation(
-                Verdict::Present {
-                    checked: 3,
-                    truncated: false,
-                },
+                Verdict::Present { checked: 3, truncated: false, },
                 92,
             ),
             &probes,
@@ -1469,14 +1325,8 @@ mod tests {
         assert!(present.message.contains("版本落后"), "{}", present.message);
         assert_eq!(present.last_failure.as_ref().map(|failure| failure.parked), Some(false));
         assert_eq!(probes.calls(), ["failure"]);
-
         let probes = FakeProbes::default();
-        let unknown = preflight(
-            &target(95),
-            Evaluation::unknown("连不上".to_owned(), None),
-            &probes,
-        )
-        .await;
+        let unknown = preflight(&target(95), Evaluation::unknown("连不上".to_owned(), None), &probes).await;
         assert_eq!((unknown.verdict, unknown.action), (VerdictKind::Unknown, Action::NoAction));
         assert!(unknown.message.contains("没查成"));
         assert_eq!(unknown.applied_sesno, None);
@@ -1486,17 +1336,11 @@ mod tests {
     #[tokio::test]
     async fn a_library_already_running_or_queued_is_not_asked_about() {
         let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
-
         let probes = FakeProbes {
             queue: QueueFact {
                 running: Some("db-run".to_owned()),
                 running_rebuild: false,
-                queued: Some(QueuedRow {
-                    task_id: "db-next".to_owned(),
-                    held: false,
-                    tagged: false,
-                    rebuild: false,
-                }),
+                queued: Some(QueuedRow { task_id: "db-next".to_owned(), held: false, tagged: false, rebuild: false, }),
                 paused: false,
                 link_wait: None,
             },
@@ -1507,15 +1351,9 @@ mod tests {
         assert_eq!(running.task_id.as_deref(), Some("db-run"));
         assert_eq!(running.intent, Some(Intent::FirstImport));
         assert_eq!(probes.calls(), ["failure", "queue"]);
-
         let probes = FakeProbes {
             queue: QueueFact {
-                queued: Some(QueuedRow {
-                    task_id: "db-next".to_owned(),
-                    held: false,
-                    tagged: false,
-                    rebuild: false,
-                }),
+                queued: Some(QueuedRow { task_id: "db-next".to_owned(), held: false, tagged: false, rebuild: false, }),
                 ..QueueFact::default()
             },
             ..FakeProbes::default()
@@ -1524,18 +1362,12 @@ mod tests {
         assert_eq!(queued.action, Action::AlreadyQueued);
         assert_eq!(queued.task_id.as_deref(), Some("db-next"));
         assert_eq!(probes.calls(), ["failure", "queue"]);
-
         for (held, paused) in [(true, false), (false, true)] {
             let probes = FakeProbes {
                 queue: QueueFact {
                     running: None,
                     running_rebuild: false,
-                    queued: Some(QueuedRow {
-                        task_id: "db-held".to_owned(),
-                        held,
-                        tagged: false,
-                        rebuild: false,
-                    }),
+                    queued: Some(QueuedRow { task_id: "db-held".to_owned(), held, tagged: false, rebuild: false, }),
                     paused,
                     link_wait: None,
                 },
@@ -1552,25 +1384,19 @@ mod tests {
     #[tokio::test]
     async fn every_refusal_is_named_and_stops_the_chain() {
         let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
-
-        let probes = FakeProbes {
-            failure: Some(failure(true)),
-            ..FakeProbes::default()
-        };
+        let probes = FakeProbes { failure: Some(failure(true)),..FakeProbes::default() };
         let parked = preflight(&target(92), never(), &probes).await;
         assert_eq!(parked.action, Action::NotEnqueued);
         assert_eq!(parked.reason, Some(Reason::ParkedAfterFailures));
         assert!(parked.message.contains("写入通道断开"));
         assert_eq!(parked.last_failure.as_ref().map(|failure| failure.cause), Some("data_batch"));
         assert_eq!(probes.calls(), ["failure", "queue"]);
-
         let probes = FakeProbes::default();
         let up_to_date = preflight(&target(92), evaluation(rows_missing(3, 1), 92), &probes).await;
         assert_eq!(up_to_date.reason, Some(Reason::UpToDateRowsMissing));
         assert_eq!(up_to_date.intent, Some(Intent::Incremental));
         assert!(up_to_date.message.contains("缺 1 个"), "{}", up_to_date.message);
         assert_eq!(probes.calls(), ["failure", "queue"]);
-
         let probes = FakeProbes {
             room: Some(GateRefusal::room_init("room_init_loading", "阶段：panels")),
             ..FakeProbes::default()
@@ -1579,26 +1405,18 @@ mod tests {
         assert_eq!(room.reason, Some(Reason::RoomInitLoading));
         assert!(room.message.ends_with("：阶段：panels"), "{}", room.message);
         assert_eq!(probes.calls(), ["failure", "queue", "room_gate"]);
-
         let watched_out = "本进程按 watch_dbnums [7331] 限定监听范围（来自配置），跳过数据库 7997";
         for (scope, reason, detail) in [
             (ScopeFact::OutOfScope(watched_out.to_owned()), Reason::OutOfScope, watched_out),
             (ScopeFact::Unresolved("MDB 没填".to_owned()), Reason::ScopeUnresolved, "MDB 没填"),
         ] {
-            let probes = FakeProbes {
-                scope: Some(scope),
-                ..FakeProbes::default()
-            };
+            let probes = FakeProbes { scope: Some(scope),..FakeProbes::default() };
             let refused = preflight(&target(92), never(), &probes).await;
             assert_eq!(refused.reason, Some(reason));
             assert!(refused.message.ends_with(&format!("：{detail}")), "{}", refused.message);
             assert_eq!(probes.calls(), ["failure", "queue", "room_gate", "scope"]);
         }
-
-        let probes = FakeProbes {
-            data_incremental_off: true,
-            ..FakeProbes::default()
-        };
+        let probes = FakeProbes { data_incremental_off: true,..FakeProbes::default() };
         let off = preflight(&target(92), never(), &probes).await;
         assert_eq!(off.reason, Some(Reason::DataIncrementalOff));
         assert_eq!(probes.calls(), ALL_GATES);
@@ -1607,12 +1425,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_library_that_passes_every_check_would_be_enqueued() {
         let probes = FakeProbes::default();
-        let first = preflight(
-            &target(92),
-            evaluation(Verdict::Missing(MissingReason::NeverIngested), 0),
-            &probes,
-        )
-        .await;
+        let first = preflight(&target(92), evaluation(Verdict::Missing(MissingReason::NeverIngested), 0), &probes).await;
         assert_eq!(first.verdict, VerdictKind::Missing);
         assert_eq!(first.missing_reason, Some(MissingKind::NeverIngested));
         assert_eq!(first.action, Action::WouldEnqueue);
@@ -1620,13 +1433,7 @@ mod tests {
         assert_eq!((first.task_id, first.reason, first.last_failure), (None, None, None));
         assert!(first.message.contains("首次导入"));
         assert_eq!(probes.calls(), ALL_GATES);
-
-        let incremental = preflight(
-            &target(95),
-            evaluation(rows_missing(3, 1), 92),
-            &FakeProbes::default(),
-        )
-        .await;
+        let incremental = preflight(&target(95), evaluation(rows_missing(3, 1), 92), &FakeProbes::default()).await;
         assert_eq!(incremental.action, Action::WouldEnqueue);
         assert_eq!(incremental.intent, Some(Intent::Incremental));
         assert_eq!((incremental.checked, incremental.missing), (3, 1));
@@ -1643,14 +1450,8 @@ mod tests {
         assert_eq!(block.libraries.len(), 1);
         assert_eq!(block.libraries[0].verdict, VerdictKind::Disabled);
         assert_eq!(block.libraries[0].action, Action::NoAction);
-
         let calls = AtomicUsize::new(0);
-        let ingest = ingest_block(
-            &target(92),
-            &probes,
-            fake_enqueue(&calls, placed(Placement::New, "db-new", &[])),
-        )
-        .await;
+        let ingest = ingest_block(&target(92), &probes, fake_enqueue(&calls, placed(Placement::New, "db-new", &[]))).await;
         assert_eq!(ingest.libraries[0].verdict, VerdictKind::Disabled);
         assert_eq!(calls.load(Ordering::SeqCst), 0, "开关关着不入队");
         assert!(probes.calls().is_empty(), "开关关着什么都不查");
@@ -1687,14 +1488,9 @@ mod tests {
     }
 
     fn covered() -> NodeEnqueueOutcome {
-        NodeEnqueueOutcome::Placed {
-            placement: Placement::AlreadyCovered,
-            task_id: None,
-            prerequisites: Vec::new(),
-        }
+        NodeEnqueueOutcome::Placed { placement: Placement::AlreadyCovered, task_id: None, prerequisites: Vec::new(), }
     }
 
-    /// 假入队：记下被调了几次，交回事先给定的结果。
     fn fake_enqueue(
         calls: &AtomicUsize,
         outcome: NodeEnqueueOutcome,
@@ -1711,24 +1507,17 @@ mod tests {
         let mut ledger = NodeEnqueueLedger::new(DBNUM);
         assert!(!ledger.enqueues_nothing([8191, DBNUM]), "目标库收集到了、谁都没拦：排");
         assert!(ledger.enqueues_nothing([8191]), "没收集到目标库：一行都不排");
-
         ledger.skip(8191, Reason::UpToDateRowsMissing, "数据版本 5");
         ledger.skip(8192, Reason::DuplicateFiles, "两个文件，配置为仅记录并跳过");
         assert!(!ledger.enqueues_nothing([DBNUM]), "前置库已是最新、按配置跳过，都不挡");
-
         ledger.refuse(8191, Reason::FileRolledBack, "文件最新会话 3 < 库内数据版本 5");
         assert!(ledger.enqueues_nothing([8192, DBNUM]), "前置库回退：一行都不排");
-
         let mut ledger = NodeEnqueueLedger::new(DBNUM);
         ledger.skip(DBNUM, Reason::UpToDateRowsMissing, "数据版本 92");
         assert!(ledger.enqueues_nothing([8191]));
         assert!(matches!(
             ledger.into_outcome(&ManualEnqueueReceipt::default()),
-            NodeEnqueueOutcome::Refused(LibraryRefusal {
-                dbnum: DBNUM,
-                reason: Reason::UpToDateRowsMissing,
-                ..
-            })
+            NodeEnqueueOutcome::Refused(LibraryRefusal { dbnum: DBNUM, reason: Reason::UpToDateRowsMissing,.. })
         ));
     }
 
@@ -1744,30 +1533,18 @@ mod tests {
         assert_eq!((refusal.dbnum, refusal.reason), (DBNUM, Reason::ParkedAfterFailures));
         assert_eq!(refusal.detail, "写入通道断开");
         assert_eq!(refusal.failure, Some(failure(true)));
-
         let mut ledger = NodeEnqueueLedger::new(DBNUM);
         ledger.refuse(8191, Reason::FileRolledBack, "文件最新会话 3 < 库内数据版本 5");
-        let receipt = ManualEnqueueReceipt {
-            enqueued: vec![batch(DBNUM, "db-new")],
-            ..ManualEnqueueReceipt::default()
-        };
+        let receipt = ManualEnqueueReceipt { enqueued: vec![batch(DBNUM, "db-new")],..ManualEnqueueReceipt::default() };
         assert!(
             matches!(
                 ledger.into_outcome(&receipt),
-                NodeEnqueueOutcome::Refused(LibraryRefusal {
-                    dbnum: 8191,
-                    reason: Reason::FileRolledBack,
-                    ..
-                })
+                NodeEnqueueOutcome::Refused(LibraryRefusal { dbnum: 8191, reason: Reason::FileRolledBack,.. })
             ),
             "前置库排不了，回执里有什么都不算排上"
         );
-
         let warning = "dbnum=7997: 在执行范围内，但本次扫描没有找到它的候选文件，没有可入队的批次";
-        let silent = ManualEnqueueReceipt {
-            warnings: vec![warning.to_owned()],
-            ..ManualEnqueueReceipt::default()
-        };
+        let silent = ManualEnqueueReceipt { warnings: vec![warning.to_owned()],..ManualEnqueueReceipt::default() };
         assert_eq!(
             NodeEnqueueLedger::new(DBNUM).into_outcome(&silent),
             NodeEnqueueOutcome::Refused(LibraryRefusal {
@@ -1791,26 +1568,11 @@ mod tests {
             NodeEnqueueLedger::new(DBNUM).into_outcome(&receipt),
             placed(Placement::New, "db-new", &[(8191, "db-sys"), (8192, "db-cata")])
         );
-
-        let receipt = ManualEnqueueReceipt {
-            merged: vec![batch(DBNUM, "db-held")],
-            ..ManualEnqueueReceipt::default()
-        };
-        assert_eq!(
-            NodeEnqueueLedger::new(DBNUM).into_outcome(&receipt),
-            placed(Placement::Merged, "db-held", &[])
-        );
-
-        let receipt = ManualEnqueueReceipt {
-            already_covered: vec![DBNUM],
-            ..ManualEnqueueReceipt::default()
-        };
+        let receipt = ManualEnqueueReceipt { merged: vec![batch(DBNUM, "db-held")],..ManualEnqueueReceipt::default() };
+        assert_eq!(NodeEnqueueLedger::new(DBNUM).into_outcome(&receipt), placed(Placement::Merged, "db-held", &[]));
+        let receipt = ManualEnqueueReceipt { already_covered: vec![DBNUM],..ManualEnqueueReceipt::default() };
         assert_eq!(NodeEnqueueLedger::new(DBNUM).into_outcome(&receipt), covered());
-
-        let receipt = ManualEnqueueReceipt {
-            enqueued: vec![batch(DBNUM, "")],
-            ..ManualEnqueueReceipt::default()
-        };
+        let receipt = ManualEnqueueReceipt { enqueued: vec![batch(DBNUM, "")],..ManualEnqueueReceipt::default() };
         assert!(
             matches!(
                 NodeEnqueueLedger::new(DBNUM).into_outcome(&receipt),
@@ -1824,44 +1586,21 @@ mod tests {
     async fn only_a_would_enqueue_reaches_the_enqueue() {
         let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
         let calls = AtomicUsize::new(0);
-
         let queued = FakeProbes {
             queue: QueueFact {
-                queued: Some(QueuedRow {
-                    task_id: "db-next".to_owned(),
-                    held: false,
-                    tagged: false,
-                    rebuild: false,
-                }),
+                queued: Some(QueuedRow { task_id: "db-next".to_owned(), held: false, tagged: false, rebuild: false, }),
                 ..QueueFact::default()
             },
             ..FakeProbes::default()
         };
         let library = preflight(&target(92), never(), &queued).await;
-        let kept = place(
-            &target(92),
-            library,
-            &queued,
-            fake_enqueue(&calls, placed(Placement::New, "db-new", &[])),
-        )
-        .await;
+        let kept = place(&target(92), library, &queued, fake_enqueue(&calls, placed(Placement::New, "db-new", &[]))).await;
         assert_eq!((kept.action, kept.task_id.as_deref()), (Action::AlreadyQueued, Some("db-next")));
-
-        let off = FakeProbes {
-            data_incremental_off: true,
-            ..FakeProbes::default()
-        };
+        let off = FakeProbes { data_incremental_off: true,..FakeProbes::default() };
         let library = preflight(&target(92), never(), &off).await;
-        let refused = place(
-            &target(92),
-            library,
-            &off,
-            fake_enqueue(&calls, placed(Placement::New, "db-new", &[])),
-        )
-        .await;
+        let refused = place(&target(92), library, &off, fake_enqueue(&calls, placed(Placement::New, "db-new", &[]))).await;
         assert_eq!(refused.reason, Some(Reason::DataIncrementalOff));
         assert_eq!(calls.load(Ordering::SeqCst), 0, "排着的、被拦下的都不入队");
-
         let probes = FakeProbes::default();
         let library = preflight(&target(92), never(), &probes).await;
         let enqueued = place(
@@ -1877,15 +1616,9 @@ mod tests {
         assert_eq!(enqueued.task_id.as_deref(), Some("db-new"));
         assert_eq!(
             enqueued.prerequisites,
-            [Prerequisite {
-                dbnum: 8191,
-                task_id: "db-sys".to_owned(),
-            }]
+            [Prerequisite { dbnum: 8191, task_id: "db-sys".to_owned(), }]
         );
-        assert_eq!(
-            enqueued.message,
-            "这个库没有入库数据，已排入库（首次导入，整库，任务 db-new）；一并带出前置库 8191（任务 db-sys）"
-        );
+        assert_eq!(enqueued.message, "这个库没有入库数据，已排入库（首次导入，整库，任务 db-new）；一并带出前置库 8191（任务 db-sys）");
         assert!(!enqueued.released_under_pause);
         let mut expected = ALL_GATES.to_vec();
         expected.push("queue");
@@ -1895,47 +1628,24 @@ mod tests {
     #[tokio::test]
     async fn the_receipt_says_where_the_enqueue_went() {
         let calls = AtomicUsize::new(0);
-        let paused = FakeProbes {
-            queue: QueueFact {
-                paused: true,
-                ..QueueFact::default()
-            },
-            ..FakeProbes::default()
-        };
+        let paused = FakeProbes { queue: QueueFact { paused: true,..QueueFact::default() },..FakeProbes::default() };
         let library = preflight(&target(95), evaluation(rows_missing(3, 1), 92), &paused).await;
         assert_eq!(library.action, Action::WouldEnqueue, "暂停中照样可以排");
-        let merged = place(
-            &target(95),
-            library,
-            &paused,
-            fake_enqueue(&calls, placed(Placement::Merged, "db-held", &[])),
-        )
+        let merged = place(&target(95), library, &paused, fake_enqueue(&calls, placed(Placement::Merged, "db-held", &[])))
         .await;
         assert_eq!((merged.action, merged.task_id.as_deref()), (Action::Enqueued, Some("db-held")));
-        assert_eq!(
-            merged.message,
-            "库里缺这个节点的数据，已并入排着的批次（增量到文件最新版本 95，任务 db-held）；已排队，队列暂停中"
-        );
+        assert_eq!(merged.message, "库里缺这个节点的数据，已并入排着的批次（增量到文件最新版本 95，任务 db-held）；已排队，队列暂停中");
         assert!(!merged.released_under_pause, "入队之后队里没有带标记的行：不算放行");
-
         let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
         for (queue, action, task_id) in [
             (
-                QueueFact {
-                    running: Some("db-run".to_owned()),
-                    ..QueueFact::default()
-                },
+                QueueFact { running: Some("db-run".to_owned()),..QueueFact::default() },
                 Action::AlreadyRunning,
                 Some("db-run"),
             ),
             (
                 QueueFact {
-                    queued: Some(QueuedRow {
-                        task_id: "db-next".to_owned(),
-                        held: false,
-                        tagged: false,
-                        rebuild: false,
-                    }),
+                    queued: Some(QueuedRow { task_id: "db-next".to_owned(), held: false, tagged: false, rebuild: false, }),
                     ..QueueFact::default()
                 },
                 Action::AlreadyQueued,
@@ -1944,37 +1654,24 @@ mod tests {
             (QueueFact::default(), Action::AlreadyRunning, None),
         ] {
             let library = preflight(&target(92), never(), &FakeProbes::default()).await;
-            let after = FakeProbes {
-                queue,
-                ..FakeProbes::default()
-            };
+            let after = FakeProbes { queue,..FakeProbes::default() };
             let settled = place(&target(92), library, &after, fake_enqueue(&calls, covered())).await;
             assert_eq!((settled.action, settled.task_id.as_deref()), (action, task_id));
             assert!(!settled.message.is_empty());
         }
     }
 
-    /// Spec 043 FR-022：库断着时节点确认照常排进队列，回执说明恢复后开工。
     #[tokio::test]
     async fn the_receipt_says_the_link_holds_the_row() {
         let calls = AtomicUsize::new(0);
         let since = chrono::Local::now();
         let down = FakeProbes {
-            queue: QueueFact {
-                link_wait: Some(LinkWait::Down { since: Some(since) }),
-                ..QueueFact::default()
-            },
+            queue: QueueFact { link_wait: Some(LinkWait::Down { since: Some(since) }),..QueueFact::default() },
             ..FakeProbes::default()
         };
         let library = preflight(&target(95), evaluation(rows_missing(3, 1), 92), &down).await;
         assert_eq!(library.action, Action::WouldEnqueue, "库断着照样可以排");
-        let enqueued = place(
-            &target(95),
-            library,
-            &down,
-            fake_enqueue(&calls, placed(Placement::New, "db-new", &[])),
-        )
-        .await;
+        let enqueued = place(&target(95), library, &down, fake_enqueue(&calls, placed(Placement::New, "db-new", &[]))).await;
         assert_eq!(enqueued.action, Action::Enqueued);
         assert_eq!(
             enqueued.message,
@@ -1991,7 +1688,6 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
         let probes = FakeProbes::default();
-
         let library = preflight(&target(92), never(), &probes).await;
         let parked = LibraryRefusal {
             dbnum: DBNUM,
@@ -1999,17 +1695,10 @@ mod tests {
             detail: "写入通道断开".to_owned(),
             failure: Some(failure(true)),
         };
-        let own = place(
-            &target(92),
-            library,
-            &probes,
-            fake_enqueue(&calls, NodeEnqueueOutcome::Refused(parked)),
-        )
-        .await;
+        let own = place(&target(92), library, &probes, fake_enqueue(&calls, NodeEnqueueOutcome::Refused(parked))).await;
         assert_eq!((own.action, own.reason), (Action::NotEnqueued, Some(Reason::ParkedAfterFailures)));
         assert_eq!(own.last_failure.as_ref().map(|failure| failure.parked), Some(true));
         assert!(own.message.ends_with("：写入通道断开"), "{}", own.message);
-
         let library = preflight(&target(92), never(), &probes).await;
         let rolled_back = LibraryRefusal {
             dbnum: 8191,
@@ -2072,7 +1761,6 @@ mod tests {
         assert_eq!(serde_json::to_value(MissingKind::NodeRowsMissing).unwrap(), "node_rows_missing");
         assert_eq!(serde_json::to_value(Intent::FirstImport).unwrap(), "first_import");
         assert_eq!(serde_json::to_value(Intent::Reinitialize).unwrap(), "reinitialize");
-
         let reasons = [
             Reason::ParkedAfterFailures,
             Reason::UpToDateRowsMissing,
@@ -2095,7 +1783,6 @@ mod tests {
         let texts: HashSet<&str> = reasons.iter().map(|reason| reason.describe()).collect();
         assert_eq!(texts.len(), reasons.len(), "每个原因都有自己的一句话");
         assert!(texts.iter().all(|text| !text.trim().is_empty()));
-
         let receipt = LibraryReceipt::not_applicable(&target(92));
         assert_eq!(receipt.verdict, VerdictKind::NotApplicable);
         let json = serde_json::to_value(&receipt).unwrap();
@@ -2135,8 +1822,6 @@ mod tests {
     }
 
     /// FR-005 / FR-042：判定、只读检查与新接口的编排只有 `fast_model/node_model_status.rs` 在调；
-    /// `handlers.rs`（节点生成接口在那里）只在 `/health` 的两套应答里各读一次本功能块、在队列快照里读一次
-    /// 进行中的库（T406），别处不碰它。
     #[test]
     fn only_the_precheck_calls_the_judgement() {
         let calls = [
@@ -2146,16 +1831,39 @@ mod tests {
             concat!("node_generate_ingest::", "ingest_block("),
         ];
         assert_eq!(files_mentioning(&calls), ["fast_model/node_model_status.rs"]);
-        let handlers = include_str!("../web_service/handlers.rs");
-        let health = concat!("\"node_generate_ingest\": crate::data_interface::", "node_generate_ingest::health_block()");
-        let queue = concat!("\"node_generate_ingest\": crate::data_interface::", "node_generate_ingest::queue_block()");
+        let handlers = concat!(
+            include_str!("../../crates/aios-server/src/handlers/element.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/health_gate.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/rooms.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/health.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/spatial.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/rule_check.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/update_tasks.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/history.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/model_gen.rs"),
+            "\n",
+            include_str!("../../crates/aios-server/src/handlers/dbnums.rs"),
+        );
+        let health = concat!(
+            "\"node_generate_ingest\": aios_database::data_interface::",
+            "node_generate_ingest::health_block()"
+        );
+        let queue = concat!(
+            "\"node_generate_ingest\": aios_database::data_interface::",
+            "node_generate_ingest::queue_block()"
+        );
         assert_eq!(handlers.matches(health).count(), 2, "库连得上 / 断开两套 /health 应答各写一次");
         assert_eq!(handlers.matches(queue).count(), 1, "队列快照写一次");
         assert!(
-            !handlers
-                .replace(health, "")
-                .replace(queue, "")
-                .contains("node_generate_ingest"),
+            !handlers.replace(health, "").replace(queue, "").contains("node_generate_ingest"),
             "节点生成接口不判、不排（FR-042、FR-052）"
         );
     }
@@ -2165,15 +1873,17 @@ mod tests {
     fn only_the_new_endpoint_enqueues_for_a_node() {
         assert_eq!(
             files_mentioning(&[concat!("enqueue_node_", "generation_ingest(")]),
-            ["data_interface/manual_update.rs", "web_service/node_model_status.rs"]
+            ["crates/aios-server/src/node_model_status.rs", "data_interface/manual_update.rs",]
         );
     }
 
-    /// `src` 下提到这些调用的文件（相对路径，排好序）。
+    /// `src` 与 `crates/aios-server/src` 下提到这些调用的文件（相对路径，排好序）。
     fn files_mentioning(calls: &[&str]) -> Vec<String> {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = root.join("src");
+        let server_src = root.join("crates/aios-server/src");
         let mut callers = Vec::new();
-        let mut pending = vec![src.clone()];
+        let mut pending = vec![src.clone(), server_src.clone()];
         while let Some(dir) = pending.pop() {
             for entry in std::fs::read_dir(&dir).expect("read src") {
                 let path = entry.expect("dir entry").path();
@@ -2186,12 +1896,12 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&path).expect("read source");
                 if calls.iter().any(|call| text.contains(call)) {
-                    callers.push(
-                        path.strip_prefix(&src)
-                            .unwrap()
-                            .to_string_lossy()
-                            .replace('\\', "/"),
-                    );
+                    let rel = if path.starts_with(&src) {
+                        path.strip_prefix(&src).unwrap().to_path_buf()
+                    } else {
+                        path.strip_prefix(root).unwrap().to_path_buf()
+                    };
+                    callers.push(rel.to_string_lossy().replace('\\', "/"));
                 }
             }
         }
@@ -2200,16 +1910,9 @@ mod tests {
     }
 
     fn tagged_row(task_id: &str) -> QueuedRow {
-        QueuedRow {
-            task_id: task_id.to_owned(),
-            held: false,
-            tagged: true,
-            rebuild: false,
-        }
+        QueuedRow { task_id: task_id.to_owned(), held: false, tagged: true, rebuild: false, }
     }
 
-    /// Spec 041 P3：排着且带标记的行算已排（暂停中也放行）；没标记、被暂停挡着的并入并打标记；入队之后按队列行
-    /// 有没有标记如实写 `released_under_pause`。
     #[tokio::test]
     async fn a_tagged_row_is_released_under_pause() {
         let never = || evaluation(Verdict::Missing(MissingReason::NeverIngested), 0);
@@ -2223,19 +1926,13 @@ mod tests {
             },
             ..FakeProbes::default()
         };
-
         let already = preflight(&target(92), never(), &paused_with(Some(tagged_row("db-node")), None)).await;
         assert_eq!((already.action, already.task_id.as_deref()), (Action::AlreadyQueued, Some("db-node")));
         assert!(already.released_under_pause, "带标记的行暂停中照样出队");
-
-        let untagged = QueuedRow {
-            tagged: false,
-            ..tagged_row("db-held")
-        };
+        let untagged = QueuedRow { tagged: false,..tagged_row("db-held") };
         let merge = preflight(&target(92), never(), &paused_with(Some(untagged), None)).await;
         assert_eq!((merge.action, merge.task_id.as_deref()), (Action::WouldEnqueue, Some("db-held")));
         assert!(!merge.released_under_pause, "还没排，谈不上放行");
-
         let calls = AtomicUsize::new(0);
         let released = place(
             &target(92),
@@ -2246,14 +1943,7 @@ mod tests {
         .await;
         assert_eq!((released.action, released.task_id.as_deref()), (Action::Enqueued, Some("db-held")));
         assert!(released.released_under_pause);
-        assert!(
-            released
-                .message
-                .ends_with("；队列暂停中，节点带出的这几批照样放行，其余批次仍等恢复"),
-            "{}",
-            released.message
-        );
-
+        assert!(released.message.ends_with("；队列暂停中，节点带出的这几批照样放行，其余批次仍等恢复"), "{}", released.message);
         let started = place(
             &target(92),
             merge.clone(),
@@ -2262,7 +1952,6 @@ mod tests {
         )
         .await;
         assert!(started.released_under_pause, "探队列时已经出队在跑，也是放行了");
-
         let other_running = place(
             &target(92),
             merge,
@@ -2275,8 +1964,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
-    /// 落到整库重建那条行上时，预检与回执的 `intent` 照实报整库重建：在跑的、排着的、要并进去的都一样，
-    /// 措辞跟着说整库重建。没落到批次（被拦下）时仍报扫描判出的类型。
     #[tokio::test]
     async fn landing_on_a_rebuild_row_reports_a_rebuild() {
         let rows = || evaluation(rows_missing(3, 1), 92);
@@ -2285,101 +1972,62 @@ mod tests {
             tagged: false,
             ..tagged_row(task_id)
         };
-
         let running = preflight(
             &target(95),
             rows(),
             &FakeProbes {
-                queue: QueueFact {
-                    running: Some("db-rebuild".to_owned()),
-                    running_rebuild: true,
-                    ..QueueFact::default()
-                },
+                queue: QueueFact { running: Some("db-rebuild".to_owned()), running_rebuild: true,..QueueFact::default() },
                 ..FakeProbes::default()
             },
         )
         .await;
         assert_eq!((running.action, running.intent), (Action::AlreadyRunning, Some(Intent::Reinitialize)));
         assert_eq!(running.message, "这个库正在整库重建（任务 db-rebuild）");
-
         let queued = preflight(
             &target(95),
             rows(),
             &FakeProbes {
-                queue: QueueFact {
-                    queued: Some(rebuild_row("db-rebuild")),
-                    ..QueueFact::default()
-                },
+                queue: QueueFact { queued: Some(rebuild_row("db-rebuild")),..QueueFact::default() },
                 ..FakeProbes::default()
             },
         )
         .await;
         assert_eq!((queued.action, queued.intent), (Action::AlreadyQueued, Some(Intent::Reinitialize)));
         assert_eq!(queued.message, "这个库已排着等整库重建（任务 db-rebuild）");
-
         let paused = FakeProbes {
-            queue: QueueFact {
-                queued: Some(rebuild_row("db-rebuild")),
-                paused: true,
-                ..QueueFact::default()
-            },
+            queue: QueueFact { queued: Some(rebuild_row("db-rebuild")), paused: true,..QueueFact::default() },
             ..FakeProbes::default()
         };
         let merge = preflight(&target(95), rows(), &paused).await;
         assert_eq!((merge.action, merge.intent), (Action::WouldEnqueue, Some(Intent::Reinitialize)));
-        assert_eq!(
-            merge.message,
-            "库里缺这个节点的数据（查了 3 个、缺 1 个），可以先解析保存（整库重建到文件最新版本 95）；会并入已排着的任务 db-rebuild"
-        );
-
+        assert_eq!(merge.message, "库里缺这个节点的数据（查了 3 个、缺 1 个），可以先解析保存（整库重建到文件最新版本 95）；会并入已排着的任务 db-rebuild");
         let calls = AtomicUsize::new(0);
         let after = FakeProbes {
             queue: QueueFact {
-                queued: Some(QueuedRow {
-                    tagged: true,
-                    ..rebuild_row("db-rebuild")
-                }),
+                queued: Some(QueuedRow { tagged: true,..rebuild_row("db-rebuild") }),
                 paused: true,
                 ..QueueFact::default()
             },
             ..FakeProbes::default()
         };
-        let settled = place(
-            &target(95),
-            merge,
-            &after,
-            fake_enqueue(&calls, placed(Placement::Merged, "db-rebuild", &[])),
-        )
+        let settled = place(&target(95), merge, &after, fake_enqueue(&calls, placed(Placement::Merged, "db-rebuild", &[])))
         .await;
         assert_eq!((settled.action, settled.intent), (Action::Enqueued, Some(Intent::Reinitialize)));
-        assert!(
-            settled
-                .message
-                .starts_with("库里缺这个节点的数据，已并入排着的批次（整库重建到文件最新版本 95，任务 db-rebuild）"),
-            "{}",
-            settled.message
-        );
-
+        assert!(settled.message.starts_with("库里缺这个节点的数据，已并入排着的批次（整库重建到文件最新版本 95，任务 db-rebuild）"), "{}", settled.message);
         let refused = preflight(
             &target(95),
             rows(),
-            &FakeProbes {
-                data_incremental_off: true,
-                ..paused
-            },
+            &FakeProbes { data_incremental_off: true,..paused },
         )
         .await;
         assert_eq!(refused.reason, Some(Reason::DataIncrementalOff));
         assert_eq!(refused.intent, Some(Intent::Incremental), "没落到批次时仍报扫描判出的类型");
     }
 
-    /// Spec 041 T406：带出的库一条一条列出，系统库按任务行的状态数——成（含 partial）、败、在跑的报库号，
-    /// 任务行已经被挤掉的按做完算；系统库没跑完或被阶段闸挡着写「等系统库」，没带标记的行不列。
     #[test]
     fn active_libraries_count_prerequisites_by_task_state() {
         use crate::data_interface::batch_scheduler::QueueRow;
         use crate::data_interface::task_registry::{TaskRegistry, TaskState};
-
         let registry = TaskRegistry::default();
         for (task_id, dbnum) in [
             ("db-ok", 1112),
@@ -2394,7 +2042,6 @@ mod tests {
         registry.finish("db-partial", TaskState::Partial, serde_json::json!({}));
         registry.finish("db-bad", TaskState::Failed, serde_json::json!({}));
         registry.mark_started("db-run");
-
         let row = |dbnum: u32, state: &'static str, blocked: Option<&'static str>| QueueRow {
             task_id: format!("db-{dbnum}"),
             dbnum,
@@ -2460,15 +2107,10 @@ mod tests {
             active[1]["prerequisites"],
             serde_json::json!({ "total": 0, "done": 0, "failed": 0, "running_dbnum": null })
         );
-        assert_eq!(
-            state_of(7996),
-            Some("waiting_prerequisites".into()),
-            "系统库都做完了，阶段闸还挡着"
-        );
+        assert_eq!(state_of(7996), Some("waiting_prerequisites".into()), "系统库都做完了，阶段闸还挡着");
         assert_eq!(state_of(7995), Some("queued".into()));
     }
 
-    /// Spec 041 P3：`/health` 那一块的格子齐全；最近的判定只留 8 次，挨挤掉最早的。
     #[test]
     fn the_health_block_keeps_the_last_eight_judgements() {
         let block = health_block();
@@ -2486,7 +2128,6 @@ mod tests {
             assert!(block.get(key).is_some(), "缺 {key}: {block}");
         }
         assert!(queue_block()["active"].is_array());
-
         let mut ring = VecDeque::new();
         for dbnum in 1..=9 {
             push_recent(
@@ -2508,7 +2149,6 @@ mod tests {
         assert_eq!(ring.back().map(|judgement| judgement.dbnum), Some(9));
     }
 
-    /// Spec 041 P3：打在目标库行上的标记记下节点、时刻与这次一并带出的前置库批次；没给来源（人工执行）就不打。
     #[test]
     fn the_tag_names_the_node_and_the_prerequisites_it_brought() {
         let receipt = ManualEnqueueReceipt {
@@ -2523,13 +2163,8 @@ mod tests {
             prerequisites: Vec::new(),
         };
         assert_eq!(
-            NodeEnqueueLedger::new(DBNUM)
-                .with_origin(origin.clone())
-                .origin_for(&receipt),
-            Some(NodeOrigin {
-                prerequisites: vec![(8191, "db-sys".to_owned()), (8192, "db-cata".to_owned())],
-                ..origin
-            })
+            NodeEnqueueLedger::new(DBNUM).with_origin(origin.clone()).origin_for(&receipt),
+            Some(NodeOrigin { prerequisites: vec![(8191, "db-sys".to_owned()), (8192, "db-cata".to_owned())],..origin })
         );
     }
 }

@@ -1,21 +1,6 @@
 //! MQTT 只承载源 db 文件分发，不参与增量提交。
-//!
 //! 发布端：中继轮询（`watch`）判定有变更 → 本模块压缩 CBA → `Sync/E3d/<group_id>` 广播 → 台账 `outbound`。
-//! 订阅端：收到消息只解析、过滤回声、逐文件写**收件箱**（[`super::inbox`]），真正的下载 / 校验 /
-//! 落盘由收件箱 worker 调 [`land_inbox_item`] 完成，失败按退避重试——订阅循环里不再做任何 clone
-//! （relay-hardening P0-1，2026-11-06；此前 clone 失败即丢消息）。
-//!
 //! 落盘（P0-2）：clone 到 `<文件>.incoming`（以现有文件为 seed，只下差异块）→ hash / e3d-io / sesno
-//! 三项校验 → 旧文件改名 `<文件>.bak.s<旧 sesno>`（保留最近 N 个）→ rename 上位。任一步失败只删
-//! `.incoming`，源文件原样不动。CBA 按 `<name>.s<sesno>.cba` 版本化输出，消息带 `file_urls`，
-//! 对端下载中源站再压缩同一库也不会读到撕裂文件。
-//!
-//! 收发两端的台账写 SQLite（`ledger`），不碰 SurrealDB。
-//!
-//! 配置来自激活时的 [`RelayConfig`]：发布端用它建 [`MqttIdentity`]，消息里的 `location`、
-//! `file_server_host`（[`RelayConfig::archives_url`]）和 `group_id` 都取它。订阅端每收一条消息从
-//! [`SharedContext`] 取当前的 `location`（回声过滤）、`group_id`（组不对拒收）、`location_dbs`
-//! （自有库不写）与文件名索引。归档与临时目录来自 [`RelayPaths`]，不看进程当前目录。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,8 +24,6 @@ pub static MQTT_CONNECT_STATUS: Lazy<Mutex<Option<bool>>> = Lazy::new(|| Mutex::
 pub const CBA_VERSIONS_KEEP: usize = 2;
 
 /// 一次广播里的一个源文件，以及随它进台账的信息。
-///
-/// 完整站点（`watch_incremental`）只填 `path` + `sesno`；中继轮询（P3）还会带上广播前水位、
 /// e3d-io 读到的 sesno 与会话 diff。
 #[derive(Debug, Clone)]
 pub struct PublishSourceFile {
@@ -78,9 +61,7 @@ impl PublishSourceFile {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 发布端
-// ---------------------------------------------------------------------------
 
 /// 版本化 CBA 文件名：`<name>.s<sesno>.cba`；没有 sesno 时退回旧的 `<name>.cba`。
 pub fn cba_file_name(file_name: &str, sesno: Option<u32>) -> String {
@@ -91,7 +72,6 @@ pub fn cba_file_name(file_name: &str, sesno: Option<u32>) -> String {
 }
 
 /// 压缩一个源文件到 `archives_dir`：写版本化文件，再（尽力）同步一份到旧路径 `<name>.cba` 给老接收端，
-/// 最后把该库多余的旧版本删掉。返回 `(源文件 Blake2b512 hex, 版本化文件名)`。
 pub async fn compress_to_archives(
     source: &Path,
     file_name: &str,
@@ -106,9 +86,7 @@ pub async fn compress_to_archives(
     tokio::fs::create_dir_all(temp_dir).await?;
     let versioned_name = cba_file_name(file_name, sesno);
     let versioned_path = archives_dir.join(&versioned_name);
-    let hash = execute_compress(CompressOptions::new(source, &versioned_path, temp_dir))
-        .await?
-        .to_string();
+    let hash = execute_compress(CompressOptions::new(source, &versioned_path, temp_dir)).await?.to_string();
 
     let legacy_name = format!("{file_name}.cba");
     if versioned_name != legacy_name {
@@ -137,7 +115,6 @@ pub async fn compress_to_archives(
 }
 
 /// 旧路径 `<name>.cba`：先 copy 到 `.tmp` 再 rename（对正在下载的老接收端尽量原子），rename 被占用
-/// 时退回直接覆盖。
 fn mirror_legacy_cba(versioned: &Path, legacy: &Path) -> std::io::Result<()> {
     let tmp = legacy.with_extension("cba.tmp");
     std::fs::copy(versioned, &tmp)?;
@@ -160,11 +137,7 @@ pub fn prune_cba_versions(dir: &Path, file_name: &str, just_written: &str, keep:
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            let sesno = name
-                .strip_prefix(&prefix)?
-                .strip_suffix(".cba")?
-                .parse::<u32>()
-                .ok()?;
+            let sesno = name.strip_prefix(&prefix)?.strip_suffix(".cba")?.parse::<u32>().ok()?;
             Some((sesno, entry.path()))
         })
         .collect();
@@ -189,10 +162,7 @@ pub struct MqttFilePublisher {
 
 impl MqttFilePublisher {
     /// 按激活时的配置建发布端连接（client id `collab:<group_id>:<location>:pub`，clean session = false）。
-    /// 中继轮询每次激活都重建一个，所以连接参数跟着 activate 走。
-    ///
     /// `reporter` 为 `None` 时（测试 / 未接入监控面场景）只更新既有的 `MQTT_CONNECT_STATUS`，
-    /// 不碰 RelayHealth 登记簿。
     pub fn start(config: Arc<RelayConfig>, paths: RelayPaths) -> Self {
         Self::start_with_reporter(config, paths, None)
     }
@@ -203,7 +173,6 @@ impl MqttFilePublisher {
         reporter: Option<super::health::ConnReporter>,
     ) -> Self {
         use super::mqtt_msg::new_mqtt_inst_for;
-
         let identity = MqttIdentity::from_config(&config);
         let mut mqtt = new_mqtt_inst_for(&identity, "pub", false);
         let client = mqtt.client.clone();
@@ -228,12 +197,7 @@ impl MqttFilePublisher {
                 }
             }
         });
-        Self {
-            client,
-            event_loop,
-            config,
-            paths,
-        }
+        Self { client, event_loop, config, paths, }
     }
 
     /// 发布一条已经组好的消息（对账清单等也走这里）：有 secret 就签名。返回发出去的字节（算 msg_id 用）。
@@ -251,20 +215,13 @@ impl MqttFilePublisher {
         }
         // 显式序列化一次：发布的字节与算 msg_id / 签名的字节必须是同一份，订阅端才能对得上。
         let bytes = serde_json::to_vec(payload)?;
-        self.client
-            .publish(topic, QoS::ExactlyOnce, retain, bytes.clone())
-            .await?;
+        self.client.publish(topic, QoS::ExactlyOnce, retain, bytes.clone()).await?;
         Ok(bytes)
     }
 
     /// 压缩并发布本轮已成功提交（或中继轮询判定有变更）的源 db 文件。
-    ///
-    /// `location` / `file_server_host` / `group_id` 取构造时的 [`RelayConfig`]。主题是
-    /// `Sync/E3d/<group_id>`，QoS 2，retain。发布成功后每个文件写一行 `outbound` 台账；
-    /// 发布失败按原样上抛、不记台账。
     pub async fn publish_source_files(&self, files: &[PublishSourceFile]) -> anyhow::Result<()> {
         use super::ledger::DiffStatus;
-
         if files.is_empty() {
             return Ok(());
         }
@@ -272,7 +229,6 @@ impl MqttFilePublisher {
         let temp_dir = self.paths.temp.as_path();
         let archives_url = self.config.archives_url();
         let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
-
         let mut file_names = Vec::new();
         let mut file_hashes = Vec::new();
         let mut file_sesnos = Vec::new();
@@ -295,7 +251,6 @@ impl MqttFilePublisher {
             .await?;
             // 判定（读会话链）与压缩之间 E3D 可能刚好 SAVEWORK 了：CBA 里就会是 N+1 的内容却标着 N，对端落下来
             // sesno_mismatch（relay-sim-regions R1 复现）。压完再核一次指纹与实际 sesno，变了就当发布失败——
-            // 水位不动、台账 publish_failed、下一轮按新会话重来。
             let fingerprint_after =
                 super::db_index::file_fingerprint(&file.path).unwrap_or_default();
             if fingerprint_after != fingerprint_before {
@@ -306,9 +261,7 @@ impl MqttFilePublisher {
             if let Some(declared) = file.sesno {
                 let probe = file.path.clone();
                 let actual = tokio::task::spawn_blocking(move || ledger::latest_sesno_of(&probe))
-                    .await
-                    .ok()
-                    .flatten();
+                    .await.ok().flatten();
                 if let Some(actual) = actual
                     && actual != declared
                 {
@@ -346,7 +299,6 @@ impl MqttFilePublisher {
         if file_names.is_empty() {
             return Ok(());
         }
-
         let mut payload = SyncE3dFileMsg::new(
             file_names,
             file_hashes,
@@ -361,7 +313,6 @@ impl MqttFilePublisher {
             .publish_json(&topic, &mut payload, |msg, sig| msg.sig = sig, true)
             .await?;
         let msg_id = ledger::msg_id_from_bytes(&bytes);
-
         let msg_timestamp = payload.timestamp.clone();
         let rows = published
             .iter()
@@ -397,17 +348,10 @@ impl Drop for MqttFilePublisher {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 订阅端：入队
-// ---------------------------------------------------------------------------
 
 /// 一条 `Sync/E3d/<group_id>` 消息到达：逐文件判「未知本地文件 / 自有库」（直接落 `skipped` 台账，不入队），
-/// 其余写收件箱。自有库号（在 `location_dbs` 里）一律不入队。返回入队行数。
-pub async fn enqueue_sync_message(
-    context: &RelayContext,
-    msg: &SyncE3dFileMsg,
-    msg_id: &str,
-) -> usize {
+pub async fn enqueue_sync_message(context: &RelayContext, msg: &SyncE3dFileMsg, msg_id: &str) -> usize {
     let msg_timestamp = msg.timestamp.clone();
     let mut skipped_rows = Vec::new();
     let mut items = Vec::new();
@@ -428,18 +372,14 @@ pub async fn enqueue_sync_message(
         };
         let Some(path) = context.files.path_of(file_name) else {
             log::warn!("MQTT 文件同步跳过未知本地 db 文件: {file_name}");
-            skipped_rows.push(skip(
-                "unknown_local_file: 本站文件索引里没有这个 db 文件".to_string(),
-            ));
+            skipped_rows.push(skip("unknown_local_file: 本站文件索引里没有这个 db 文件".to_string()));
             continue;
         };
         let dbnum = context.files.dbnum_of(&path);
         if let Some(dbnum) = dbnum
             && context.config.location_dbs.contains(&dbnum)
         {
-            skipped_rows.push(skip(format!(
-                "own_location_db: dbnum={dbnum} 在本站 location_dbs 内，不接受远端覆盖"
-            )));
+            skipped_rows.push(skip(format!("own_location_db: dbnum={dbnum} 在本站 location_dbs 内，不接受远端覆盖")));
             continue;
         }
         let Some(url) = msg.download_url(index) else {
@@ -479,46 +419,28 @@ pub async fn enqueue_sync_message(
     queued + refreshed
 }
 
-// ---------------------------------------------------------------------------
 // 订阅端：落盘（收件箱 worker 调）
-// ---------------------------------------------------------------------------
 
 /// 一次落盘尝试的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandOutcome {
     /// 已上位（`status` 为 `ok`，或旧发送端没声明 sesno 时的 `skipped`）。
-    Landed {
-        status: VerifyStatus,
-        detail: Option<String>,
-        sesno_seen: Option<u32>,
-    },
+    Landed { status: VerifyStatus, detail: Option<String>, sesno_seen: Option<u32>, },
     /// 不该落 / 不必落（本地已更新、配置变了成自有库、索引里没有了）：行标 done，台账记 skipped。
     Skipped { reason: String },
     /// 可重试的失败（下载 / 校验 / 文件被占用）。
-    Retry {
-        status: VerifyStatus,
-        error: String,
-        sesno_seen: Option<u32>,
-    },
+    Retry { status: VerifyStatus, error: String, sesno_seen: Option<u32>, },
 }
 
 /// 收件箱一行 → 下载到 `.incoming` → 校验 → 备份旧文件 → rename 上位 → 台账 + 水位。
-///
-/// 全程**不改动**原文件直到最后一步 rename；任何失败只清掉 `.incoming`。
-pub async fn land_inbox_item(
-    context: &RelayContext,
-    row: &InboxRow,
-    backup_keep: usize,
-) -> LandOutcome {
+pub async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep: usize) -> LandOutcome {
     let indexed = context.files.path_of(&row.file_name);
     // 索引里没有 → 用对账清单推出来的落盘路径（首次全量）；两者都没有才是真的不认识
     let (path, is_new_file) = match (indexed, row.target_path.as_deref()) {
         (Some(path), _) => (path, false),
         (None, Some(target)) if !target.trim().is_empty() => (PathBuf::from(target), true),
         (None, _) => {
-            return LandOutcome::Skipped {
-                reason: "unknown_local_file: 本站文件索引里没有这个 db 文件".to_string(),
-            };
+            return LandOutcome::Skipped { reason: "unknown_local_file: 本站文件索引里没有这个 db 文件".to_string(), };
         }
     };
     if is_new_file {
@@ -530,9 +452,7 @@ pub async fn land_inbox_item(
             .iter()
             .any(|(_, root)| !root.as_os_str().is_empty() && path.starts_with(root) && path != *root);
         if has_parent_dir || !inside_root {
-            return LandOutcome::Skipped {
-                reason: "unsafe_target_path: 落盘路径不在工程根内".to_string(),
-            };
+            return LandOutcome::Skipped { reason: "unsafe_target_path: 落盘路径不在工程根内".to_string(), };
         }
     }
     if is_new_file
@@ -549,11 +469,7 @@ pub async fn land_inbox_item(
     if let Some(dbnum) = dbnum
         && context.config.location_dbs.contains(&dbnum)
     {
-        return LandOutcome::Skipped {
-            reason: format!(
-                "own_location_db: dbnum={dbnum} 在本站 location_dbs 内，不接受远端覆盖"
-            ),
-        };
+        return LandOutcome::Skipped { reason: format!("own_location_db: dbnum={dbnum} 在本站 location_dbs 内，不接受远端覆盖"), };
     }
 
     // 本地已经更新（retained 旧消息重放、manifest 迟到）→ 不往回退。同 sesno 但 hash 不同
@@ -564,9 +480,7 @@ pub async fn land_inbox_item(
     {
         let probe_path = path.clone();
         let local = tokio::task::spawn_blocking(move || ledger::latest_sesno_of(&probe_path))
-            .await
-            .ok()
-            .flatten();
+            .await.ok().flatten();
         if let Some(local) = local {
             if local > declared {
                 let sqlite_for_wm = context.paths.sqlite.clone();
@@ -603,9 +517,7 @@ pub async fn land_inbox_item(
                     }
                     LocalAheadDecision::SkipStale | LocalAheadDecision::Land => {
                         return LandOutcome::Skipped {
-                            reason: format!(
-                                "local_ahead: 本地 sesno={local} 已高于消息声明的 {declared}，不回退"
-                            ),
+                            reason: format!("local_ahead: 本地 sesno={local} 已高于消息声明的 {declared}，不回退"),
                         };
                     }
                 }
@@ -616,18 +528,11 @@ pub async fn land_inbox_item(
                 let hash_path = path.clone();
                 let actual =
                     tokio::task::spawn_blocking(move || ledger::blake2b512_file_hex(&hash_path))
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
+                        .await.ok().and_then(Result::ok);
                 if actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected.trim())) {
                     // 已经是这一份了：只补水位、补只读，不再下载
                     if let Some(dbnum) = dbnum {
-                        ledger::upsert_watermark_at(
-                            context.paths.sqlite.clone(),
-                            dbnum,
-                            row.file_name.clone(),
-                            local,
-                        )
+                        ledger::upsert_watermark_at(context.paths.sqlite.clone(), dbnum, row.file_name.clone(), local)
                         .await;
                         super::manifest::note_held_changed();
                     }
@@ -635,9 +540,7 @@ pub async fn land_inbox_item(
                         set_readonly(&path, true);
                     }
                     return LandOutcome::Skipped {
-                        reason: format!(
-                            "already_current: 本地 sesno={local} 且 hash 一致，无需下载"
-                        ),
+                        reason: format!("already_current: 本地 sesno={local} 且 hash 一致，无需下载"),
                     };
                 }
             }
@@ -663,27 +566,15 @@ pub async fn land_inbox_item(
         let detail = super::text::redact_url_queries(&format!("{error:#}"));
         return LandOutcome::Retry {
             status: VerifyStatus::CloneFailed,
-            error: super::text::redact_url_queries(&format!(
-                "clone_failed: {detail} (url={safe_url})"
-            )),
+            error: super::text::redact_url_queries(&format!("clone_failed: {detail} (url={safe_url})")),
             sesno_seen: None,
         };
     }
-    log::info!(
-        "MQTT clone {} -> {} cost={:.3}s",
-        row.file_name,
-        incoming.display(),
-        started.elapsed().as_secs_f64()
-    );
+    log::info!("MQTT clone {} -> {} cost={:.3}s", row.file_name, incoming.display(), started.elapsed().as_secs_f64());
 
     // 校验在 .incoming 上做：hash（消息 file_hashes[i]）→ e3d-io 打开 → sesno（消息 file_sesnos[i]）
     super::activity::set_stage(&row.id, super::activity::Stage::Verify);
-    let verdict = ledger::verify_cloned_file(
-        incoming.clone(),
-        row.declared_hash.clone(),
-        row.declared_sesno,
-    )
-    .await;
+    let verdict = ledger::verify_cloned_file(incoming.clone(), row.declared_hash.clone(), row.declared_sesno).await;
     if !verdict.file_is_trustworthy() {
         let _ = tokio::fs::remove_file(&incoming).await;
         log::warn!(
@@ -712,11 +603,7 @@ pub async fn land_inbox_item(
     match swapped {
         Ok(Ok(backup)) => {
             if let Some(backup) = backup {
-                log::info!(
-                    "MQTT 收包 {} 旧版本已备份到 {}",
-                    row.file_name,
-                    backup.display()
-                );
+                log::info!("MQTT 收包 {} 旧版本已备份到 {}", row.file_name, backup.display());
             }
         }
         Ok(Err(error)) => {
@@ -740,11 +627,7 @@ pub async fn land_inbox_item(
     // 首次全量落下来的新文件：登记进文件名索引，后续同步消息就能直接找到它
     if is_new_file {
         context.files.insert(&row.file_name, &path, row.dbnum);
-        log::info!(
-            "MQTT 收包 {} 是本站新文件，已登记到索引: {}",
-            row.file_name,
-            path.display()
-        );
+        log::info!("MQTT 收包 {} 是本站新文件，已登记到索引: {}", row.file_name, path.display());
     }
 
     // 别家的库在本站只是副本：设只读属性，E3D / e3d-write 在本站就打不开写（relay_readonly_copies，缺省开）
@@ -754,13 +637,7 @@ pub async fn land_inbox_item(
 
     // 盘上是一个能打开的库且没有硬性不一致 → 把水位推到实际 sesno，防止本站中继轮询把刚收到的文件再广播出去。
     if let (Some(dbnum), Some(sesno_seen)) = (dbnum, verdict.sesno_seen) {
-        ledger::upsert_watermark_at(
-            context.paths.sqlite.clone(),
-            dbnum,
-            row.file_name.clone(),
-            sesno_seen,
-        )
-        .await;
+        ledger::upsert_watermark_at(context.paths.sqlite.clone(), dbnum, row.file_name.clone(), sesno_seen).await;
         super::manifest::note_held_changed();
     }
     match verdict.verify_status {
@@ -780,11 +657,7 @@ pub async fn land_inbox_item(
         (None, Some(note)) => Some(note),
         (detail, None) => detail,
     };
-    LandOutcome::Landed {
-        status: verdict.verify_status,
-        detail,
-        sesno_seen: verdict.sesno_seen,
-    }
+    LandOutcome::Landed { status: verdict.verify_status, detail, sesno_seen: verdict.sesno_seen, }
 }
 
 /// `<path>.incoming`（db 文件本身没有扩展名，直接追加）。
@@ -830,19 +703,12 @@ async fn clone_to_incoming(
 struct LandingWindow(super::landing::WindowGuard);
 
 impl LandingWindow {
-    fn open(path: &Path) -> Self {
-        Self(super::landing::WindowGuard::open(path))
-    }
+    fn open(path: &Path) -> Self { Self(super::landing::WindowGuard::open(path)) }
 }
 
 /// 同步 IO：旧文件改名备份（保留最近 `keep` 个），`incoming` rename 到原名。返回备份路径。
 /// 第一步失败（文件被占用）直接报错、什么都没动；第二步失败把备份改回去。
-/// 全程用 [`LandingWindow`] 包住最终库路径（不含 `.incoming`），错误返回也会 `end`。
-pub fn swap_in_place(
-    path: &Path,
-    incoming: &Path,
-    keep: usize,
-) -> std::io::Result<Option<PathBuf>> {
+pub fn swap_in_place(path: &Path, incoming: &Path, keep: usize) -> std::io::Result<Option<PathBuf>> {
     let _window = LandingWindow::open(path);
     let backup = if path.exists() {
         let old_sesno = ledger::latest_sesno_of(path);
@@ -873,10 +739,7 @@ fn backup_path(path: &Path, sesno: Option<u32>) -> PathBuf {
         None => path.with_file_name(format!("{base}.bak.{}", chrono::Utc::now().timestamp())),
     };
     if candidate.exists() {
-        path.with_file_name(format!(
-            "{base}.bak.{}",
-            chrono::Utc::now().timestamp_millis()
-        ))
+        path.with_file_name(format!("{base}.bak.{}", chrono::Utc::now().timestamp_millis()))
     } else {
         candidate
     }
@@ -922,10 +785,7 @@ pub fn set_readonly(path: &Path, readonly: bool) {
     #[allow(clippy::permissions_set_readonly_false)]
     permissions.set_readonly(readonly);
     if let Err(error) = std::fs::set_permissions(path, permissions) {
-        log::debug!(
-            "relay: 设置 {} 只读={readonly} 失败: {error}",
-            path.display()
-        );
+        log::debug!("relay: 设置 {} 只读={readonly} 失败: {error}", path.display());
     }
 }
 
@@ -937,13 +797,6 @@ pub fn is_readonly(path: &Path) -> bool {
 }
 
 /// 收包端「本地版本比消息声明的高」该怎么办（纯函数，便于单测；多地区仿真 R8）。
-///
-/// - `local <= declared`：不归这里管（照常落）；
-/// - 本地没有水位（从没收过这个库）：按老规矩跳过——没有依据说它是谁改的；
-/// - `local > watermark`：水位是最近一次从源站落下来的版本，本地比它还高 = **有人在本站改了别家的库**（或从别处
-///   拷了一份更新的进来）。这个库不属于本站，源站才是事实来源，所以只要消息声明的版本不低于水位就用它覆盖
-///   （旧版本进 `.bak`），并登记 `foreign_edit`；声明版本低于水位的是过期重放，仍跳过；
-/// - 否则（`local == watermark > declared`）就是 retained 旧消息 / 迟到清单的重放，跳过。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalAheadDecision {
     /// 照常落盘（本地不高于声明）。
@@ -966,36 +819,23 @@ pub fn decide_local_ahead(local: u32, declared: u32, watermark: Option<u32>) -> 
     }
 }
 
-// ---------------------------------------------------------------------------
 // 订阅循环
-// ---------------------------------------------------------------------------
 
 pub async fn poll_sync_e3d_mqtt_events(shared: SharedContext) {
     poll_sync_e3d_mqtt_events_with_backoff_and_reporters(shared, 1_000, 30_000, None, None).await;
 }
 
 /// 订阅源 db 文件通知；收到即入收件箱，由 worker 下载落盘。
-///
-/// 连接参数在每次（重）连时从 `shared` 取；`location` / `location_dbs` / 文件名索引在每条消息
-/// 到达时取——重新激活只换了 `shared` 里的上下文、没换连接时，新配置对下一条消息就生效。
-/// 连接参数本身变了的情况由 `relay::start` 负责：它会把这个任务整个换掉。
 pub async fn poll_sync_e3d_mqtt_events_with_backoff(
     shared: SharedContext,
     initial_backoff_ms: u64,
     max_backoff_ms: u64,
 ) {
-    poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
-        shared,
-        initial_backoff_ms,
-        max_backoff_ms,
-        None,
-        None,
-    )
+    poll_sync_e3d_mqtt_events_with_backoff_and_reporters(shared, initial_backoff_ms, max_backoff_ms, None, None)
     .await;
 }
 
 /// 同 [`poll_sync_e3d_mqtt_events_with_backoff`]，额外接入 RelayHealth 上报句柄
-/// （`conn_reporter` 对应 ConnAck / 错误 / SubAck 被拒；`sub_reporter` 对应收到任意消息，R2.7）。
 /// 两者都为 `None` 时行为与原函数一致（未接入监控面场景 / 既有测试）。
 pub async fn poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
     shared: SharedContext,
@@ -1005,14 +845,7 @@ pub async fn poll_sync_e3d_mqtt_events_with_backoff_and_reporters(
     sub_reporter: Option<super::health::SubReporter>,
 ) {
     let (_tx, rx) = tokio::sync::watch::channel(false);
-    poll_sync_e3d_mqtt_events_with_stop(
-        shared,
-        initial_backoff_ms,
-        max_backoff_ms,
-        conn_reporter,
-        sub_reporter,
-        rx,
-    )
+    poll_sync_e3d_mqtt_events_with_stop(shared, initial_backoff_ms, max_backoff_ms, conn_reporter, sub_reporter, rx)
     .await;
 }
 
@@ -1034,16 +867,12 @@ pub async fn poll_sync_e3d_mqtt_events_with_stop(
             return;
         }
         // clean session：见 mqtt_msg::new_mqtt_inst_for。订阅端不靠 broker 记会话，
-        // 发布端是 retain 的，重连后立刻能拿到最后一条；漏掉的由对账清单（manifest）补。
         let identity = shared.current().identity();
         let mut mqtt = new_mqtt_inst_for(&identity, "sub", true);
         let sync_topic = super::topics::sync_topic(&identity.group_id);
         let manifest_filter = super::topics::manifest_filter(&identity.group_id);
         let manifest_prefix = super::topics::manifest_prefix(&identity.group_id);
-        let topics = [
-            (sync_topic.as_str(), QoS::ExactlyOnce),
-            (manifest_filter.as_str(), QoS::AtLeastOnce),
-        ];
+        let topics = [(sync_topic.as_str(), QoS::ExactlyOnce), (manifest_filter.as_str(), QoS::AtLeastOnce),];
         for (topic, qos) in topics {
             if mqtt.client.subscribe(topic, qos).await.is_err()
                 && let Some(reporter) = &conn_reporter
@@ -1051,7 +880,6 @@ pub async fn poll_sync_e3d_mqtt_events_with_stop(
                 reporter.suback_rejected();
             }
         }
-
         loop {
             let ev = tokio::select! {
                 ev = mqtt.el.poll() => ev,
@@ -1074,12 +902,7 @@ pub async fn poll_sync_e3d_mqtt_events_with_stop(
                     }
                     let context = shared.current();
                     if message.topic.starts_with(manifest_prefix.as_str()) {
-                        super::manifest::handle_incoming(
-                            &context,
-                            &message.topic,
-                            &message.payload,
-                        )
-                        .await;
+                        super::manifest::handle_incoming(&context, &message.topic, &message.payload).await;
                     } else {
                         handle_sync_publish(&context, &message.payload).await;
                     }
@@ -1088,8 +911,6 @@ pub async fn poll_sync_e3d_mqtt_events_with_stop(
                 }
                 Ok(Incoming(Packet::SubAck(ack))) => {
                     // broker 在连接建立后仍可能拒绝订阅（权限变更等），不止 `subscribe()`
-                    // 调用本身失败这一种情形；两处都要上报，否则这类迟到的拒绝不会反映到
-                    // Subscriber_Connection 的状态里。
                     if ack
                         .return_codes
                         .iter()
@@ -1123,24 +944,17 @@ pub async fn poll_sync_e3d_mqtt_events_with_stop(
 }
 
 /// 一条 `Sync/E3d/<group_id>`：解析 → 验签 → 组标识 → 回声过滤 → 入收件箱。
-/// 坏包 / 验签不过 / 组不对只记日志（与台账 `rejected`），不 panic。
 pub async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) {
     let sync_message: SyncE3dFileMsg = match serde_json::from_slice(payload) {
         Ok(parsed) => parsed,
         Err(error) => {
-            log::warn!(
-                "MQTT 同步消息无法解析，已跳过（{} 字节）: {error}",
-                payload.len()
-            );
+            log::warn!("MQTT 同步消息无法解析，已跳过（{} 字节）: {error}", payload.len());
             return;
         }
     };
     let msg_id = ledger::msg_id_from_bytes(payload);
     if let Some(reason) = reject_reason(context, payload) {
-        log::warn!(
-            "MQTT 同步消息来自 {} 被拒收: {reason}",
-            sync_message.location
-        );
+        log::warn!("MQTT 同步消息来自 {} 被拒收: {reason}", sync_message.location);
         let rows = sync_message
             .file_names
             .iter()
@@ -1184,9 +998,6 @@ pub async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) {
 }
 
 /// 按本站配置决定一条消息是否拒收。
-///
-/// 先验签：配了 secret 且要求签名时，缺签 / 签错都拒。然后 `group_id` 与本站不一致
-/// （不分大小写；空串也算不一致）拒收，详情带 `group_mismatch`。台账列仍是 `rejected`。
 pub fn reject_reason(context: &RelayContext, payload: &[u8]) -> Option<String> {
     let secret = context.config.shared_secret_opt();
     match signing::verify_bytes(payload, secret) {
@@ -1198,9 +1009,7 @@ pub fn reject_reason(context: &RelayContext, payload: &[u8]) -> Option<String> {
             return Some("rejected: 消息未签名而本站要求签名（require_signature）".to_string());
         }
         SignatureVerdict::Mismatch => {
-            return Some(
-                "rejected: 签名校验不通过（shared_secret 不一致或消息被篡改）".to_string(),
-            );
+            return Some("rejected: 签名校验不通过（shared_secret 不一致或消息被篡改）".to_string());
         }
     }
     let group_id = serde_json::from_slice::<SyncE3dFileMsg>(payload)
@@ -1218,13 +1027,9 @@ mod tests {
 
     #[test]
     fn cba_names_and_pruning() {
-        assert_eq!(
-            cba_file_name("scb6000_0001", Some(33)),
-            "scb6000_0001.s33.cba"
-        );
+        assert_eq!(cba_file_name("scb6000_0001", Some(33)), "scb6000_0001.s33.cba");
         assert_eq!(cba_file_name("scb6000_0001", None), "scb6000_0001.cba");
         assert_eq!(cba_file_name("scb6000_0001", Some(0)), "scb6000_0001.cba");
-
         let dir = tempfile::tempdir().unwrap();
         for name in [
             "scb6000_0001.s31.cba",
@@ -1243,12 +1048,7 @@ mod tests {
         left.sort();
         assert_eq!(
             left,
-            vec![
-                "scb6000_0001.cba",
-                "scb6000_0001.s32.cba",
-                "scb6000_0001.s33.cba",
-                "scb6001_0001.s9.cba"
-            ],
+            vec!["scb6000_0001.cba", "scb6000_0001.s32.cba", "scb6000_0001.s33.cba", "scb6001_0001.s9.cba"],
             "只删同一库里最旧的版本；旧路径与别的库不动"
         );
     }
@@ -1259,30 +1059,15 @@ mod tests {
         let path = dir.path().join("scb6000_0001");
         std::fs::write(&path, b"old").unwrap();
         let incoming = incoming_path(&path);
-        assert_eq!(
-            incoming.file_name().unwrap().to_string_lossy(),
-            "scb6000_0001.incoming"
-        );
+        assert_eq!(incoming.file_name().unwrap().to_string_lossy(), "scb6000_0001.incoming");
         std::fs::write(&incoming, b"new").unwrap();
-
-        let backup = swap_in_place(&path, &incoming, 2)
-            .unwrap()
-            .expect("有旧文件就有备份");
-        assert!(
-            !super::super::landing::is_active(&path),
-            "上位结束后落盘窗口要关掉"
-        );
+        let backup = swap_in_place(&path, &incoming, 2).unwrap().expect("有旧文件就有备份");
+        assert!(!super::super::landing::is_active(&path), "上位结束后落盘窗口要关掉");
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(std::fs::read(&backup).unwrap(), b"old");
         assert!(!incoming.exists());
         // 非 E3D 文件读不出 sesno → 时间戳命名
-        assert!(
-            backup
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("scb6000_0001.bak.")
-        );
+        assert!(backup.file_name().unwrap().to_string_lossy().starts_with("scb6000_0001.bak."));
 
         // 再落两次，备份只留 2 个
         for content in [b"v3".as_slice(), b"v4".as_slice()] {
@@ -1302,22 +1087,11 @@ mod tests {
             .count();
         assert_eq!(backups, 2);
         assert_eq!(std::fs::read(&path).unwrap(), b"v4");
-
-        // incoming 不存在 → 第二步失败，备份改回去、原文件内容不变
         let before = std::fs::read(&path).unwrap();
         let err = swap_in_place(&path, &incoming, 2).unwrap_err();
         assert!(err.kind() == std::io::ErrorKind::NotFound, "{err}");
-        assert!(
-            !super::super::landing::is_active(&path),
-            "失败路径也要关掉落盘窗口"
-        );
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            before,
-            "失败后原文件要还在原位"
-        );
-
-        // 没有旧文件：直接上位、无备份
+        assert!(!super::super::landing::is_active(&path), "失败路径也要关掉落盘窗口");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "失败后原文件要还在原位");
         let fresh = dir.path().join("scb6002_0001");
         let fresh_incoming = incoming_path(&fresh);
         std::fs::write(&fresh_incoming, b"first").unwrap();
@@ -1325,7 +1099,6 @@ mod tests {
         assert_eq!(std::fs::read(&fresh).unwrap(), b"first");
     }
 
-    /// 多地区仿真 R8：外库副本落盘后设只读；只读的旧版本能改名进 .bak，也能在裁剪时被删掉。
     #[test]
     fn readonly_copies_swap_and_prune() {
         let dir = tempfile::tempdir().unwrap();
@@ -1334,16 +1107,12 @@ mod tests {
         set_readonly(&path, true);
         assert!(is_readonly(&path));
         assert!(std::fs::write(&path, b"x").is_err(), "只读副本不能被覆写");
-
-        // 只读的旧文件 rename 进 .bak、新文件上位；再给新文件设只读
         let incoming = incoming_path(&path);
         std::fs::write(&incoming, b"v2").unwrap();
         let backup = swap_in_place(&path, &incoming, 1).unwrap().unwrap();
         set_readonly(&path, true);
         assert_eq!(std::fs::read(&path).unwrap(), b"v2");
         assert!(is_readonly(&backup), "备份带着只读属性过去了");
-
-        // 第三版：裁剪只留 1 个备份——只读的最旧备份必须能删掉
         std::thread::sleep(std::time::Duration::from_millis(1100));
         std::fs::write(&incoming, b"v3").unwrap();
         swap_in_place(&path, &incoming, 1).unwrap();
@@ -1366,16 +1135,11 @@ mod tests {
     #[test]
     fn local_ahead_decision_tells_stale_replay_from_foreign_edit() {
         use LocalAheadDecision::*;
-        // 本地不高于声明：照落
         assert_eq!(decide_local_ahead(16, 16, Some(16)), Land);
         assert_eq!(decide_local_ahead(16, 17, Some(16)), Land);
-        // 本地 == 水位 > 声明：retained 旧消息 / 迟到清单 → 跳过
         assert_eq!(decide_local_ahead(17, 16, Some(17)), SkipStale);
-        // 从没收过这个库（无水位）却本地更高：没有依据，跳过
         assert_eq!(decide_local_ahead(17, 16, None), SkipStale);
-        // 本地 18 > 水位 17，声明 17（源站当前版本）：本站改了别家的库 → 覆盖回去
         assert_eq!(decide_local_ahead(18, 17, Some(17)), RevertForeignEdit);
-        // 本地 18 > 水位 17，但声明 16 低于水位：过期重放，不能拿更老的版本去覆盖
         assert_eq!(decide_local_ahead(18, 16, Some(17)), SkipStale);
     }
 
@@ -1386,7 +1150,6 @@ mod tests {
         use super::super::db_index::LocalFileIndex;
         use super::super::mqtt_msg::SyncE3dFileMsg;
         use super::super::paths::RelayPaths;
-
         let config = std::sync::Arc::new(RelayConfig::for_test("scb-main", "site-a"));
         let secret = config.shared_secret_opt().expect("测试配置带密钥");
         let context = RelayContext {
@@ -1402,33 +1165,19 @@ mod tests {
             "site-b".into(),
             config.group_id.clone(),
         );
-        assert!(
-            chrono::DateTime::parse_from_rfc3339(&msg.timestamp).is_ok(),
-            "{}",
-            msg.timestamp
-        );
+        assert!(chrono::DateTime::parse_from_rfc3339(&msg.timestamp).is_ok(), "{}", msg.timestamp);
         let mut sig = super::super::signing::sign(&msg, secret);
         msg.sig = sig;
-        assert_eq!(
-            reject_reason(&context, &serde_json::to_vec(&msg).unwrap()),
-            None
-        );
-
+        assert_eq!(reject_reason(&context, &serde_json::to_vec(&msg).unwrap()), None);
         msg.group_id = "SCB-MAIN".into();
         sig = super::super::signing::sign(&msg, secret);
         msg.sig = sig;
-        assert_eq!(
-            reject_reason(&context, &serde_json::to_vec(&msg).unwrap()),
-            None,
-            "组标识不分大小写"
-        );
-
+        assert_eq!(reject_reason(&context, &serde_json::to_vec(&msg).unwrap()), None, "组标识不分大小写");
         msg.group_id = "other-group".into();
         sig = super::super::signing::sign(&msg, secret);
         msg.sig = sig;
         let reason = reject_reason(&context, &serde_json::to_vec(&msg).unwrap()).unwrap();
         assert!(reason.contains("group_mismatch"), "{reason}");
-
         msg.group_id.clear();
         sig = super::super::signing::sign(&msg, secret);
         msg.sig = sig;
@@ -1443,13 +1192,11 @@ mod tests {
         use super::super::db_index::LocalFileIndex;
         use super::super::inbox::{InboxRow, InboxState};
         use super::super::paths::RelayPaths;
-
         let dir = tempfile::tempdir().unwrap();
         let root_dir = dir.path().join("SCB");
         std::fs::create_dir_all(&root_dir).unwrap();
         let escape_dir = dir.path().join("escaped_dir");
         let escape_target = escape_dir.join("evil_0001");
-
         let config = std::sync::Arc::new(RelayConfig::for_test("scb-main", "site-a"));
         let context = RelayContext {
             config,
@@ -1476,7 +1223,6 @@ mod tests {
             created_at: "2026-11-30T00:00:00Z".into(),
             updated_at: "2026-11-30T00:00:00Z".into(),
         };
-
         let outcome = land_inbox_item(&context, &row, 2).await;
         assert!(
             matches!(outcome, LandOutcome::Skipped { ref reason } if reason.contains("unsafe_target_path")),

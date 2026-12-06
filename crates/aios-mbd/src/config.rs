@@ -12,9 +12,7 @@ pub struct MbdTypeRulesConfig {
 }
 
 impl Default for MbdTypeRulesConfig {
-    fn default() -> Self {
-        default_mbd_type_rules()
-    }
+    fn default() -> Self { default_mbd_type_rules() }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,10 +104,7 @@ impl Default for MbdCivilConfig {
 static TYPE_RULES_PROVIDER: OnceLock<fn() -> MbdTypeRulesConfig> = OnceLock::new();
 static CIVIL_CONFIG_PROVIDER: OnceLock<fn() -> MbdCivilConfig> = OnceLock::new();
 
-pub fn install_config_providers(
-    type_rules: fn() -> MbdTypeRulesConfig,
-    civil: fn() -> MbdCivilConfig,
-) {
+pub fn install_config_providers(type_rules: fn() -> MbdTypeRulesConfig, civil: fn() -> MbdCivilConfig) {
     let _ = TYPE_RULES_PROVIDER.set(type_rules);
     let _ = CIVIL_CONFIG_PROVIDER.set(civil);
 }

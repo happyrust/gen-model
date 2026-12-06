@@ -1,23 +1,11 @@
 //! 设备视图（plant3d-web#103 M3 宿主侧）：一台 EQUI → `plant_mbd::EquipmentQueryResult`。字段与 PML 口径见 plant-mbd
 //! `docs/field-dictionary.md`「设备视图」（markEqui 构造 L92-124、mbdlocation `getnozzdim` L628-681 /
-//! `drawEquiMlabel` L1533-1612）。
-//!
 //! - `origin` / `orientation`：EQUI 的世界矩阵（`pos / ori of $!equi wrt /*`）的平移列与三根轴。
 //! - `bbox`（`volume $!equi`）：EQUI 是容器，SPAMAP 里没有它；取它与全部后代（BOX / CYLI / DISH / NOZZ… 图元；负体与
-//!   容器同样没有条目）在本库 SPAMAP（[`host::spamap_index`]）里的包围盒之并。SPAMAP 是存盘快照、0.1 mm；一个条目都
 //!   没有时缺省并留一句话（求解器再报 `equipment.bbox_missing`）。e3d-io 的 `BuiltInAabb` 只认 BOX / CYLI，不用。
-//! - `elconn_pos`：后代里第一个 ELCONN（深度优先、文件原序，即 PML `coll all elconn` 的 `[1]`）的世界原点。
-//! - `nozzles`：后代里全部 NOZZ（同序）。P1 走 `CataloguePoints`（CATR → SCOM → PTSE，世界系）：位置、朝外方向、PBOR。
 //!   CATR 为空（AMS 很多管口是 0/0）就留空，求解器跳过并报 `equipment.nozzle_without_p1`；目录库没注册、目标不在所钉
-//!   会话也留空，另留一句话。
 //! - `civil_candidates`：基准点（ELCONN，否则原点）五条射线上的墙板（[`locate_candidates`]：搜 `DbSet` 里全部 DESI
 //!   库的 SPAMAP，墙在 7997、设备在 7999 也找得到）。
-//!
-//! 基准点离包围盒多远另算（[`base_offset`]）：远过 1 m 时新版求解器不画定位类图元、自己点名，旧版求解器不说时统一
-//! 入口在数据包里补一条 warning（`object::RULE_EQUIPMENT_BASE_FAR_FROM_GEOMETRY`）。
-//!
-//! 错误：EQUI 本身不在所钉会话里 → [`EquipmentQueryError::NotFound`]；读库出错原样上抛；其余（包围盒、单个管口、单个
-//! 候选、读不动的 SPAMAP）降级成 `issues` 里的一句话，求解器逐条转成 `data.view_issue`。
 
 use std::sync::Arc;
 
@@ -38,9 +26,7 @@ const MAX_DEPTH: usize = 64;
 #[derive(Debug)]
 pub enum EquipmentQueryError {
     /// refno 在所钉会话里不存在。
-    NotFound {
-        refno: RefNo,
-    },
+    NotFound { refno: RefNo, },
     Db(DbElementError),
 }
 
@@ -63,24 +49,17 @@ impl std::error::Error for EquipmentQueryError {
 }
 
 impl From<DbElementError> for EquipmentQueryError {
-    fn from(error: DbElementError) -> Self {
-        Self::Db(error)
-    }
+    fn from(error: DbElementError) -> Self { Self::Db(error) }
 }
 
 /// 一台设备的视图，见模块文档。归属不是 EQUI 时照读（求解器按 `subject_noun` 只出定位尺寸）。
-pub fn query_equipment(
-    set: &Arc<DbSet>,
-    subject_refno: RefNo,
-) -> Result<EquipmentQueryResult, EquipmentQueryError> {
+pub fn query_equipment(set: &Arc<DbSet>, subject_refno: RefNo) -> Result<EquipmentQueryResult, EquipmentQueryError> {
     let equi = set.element(subject_refno);
     match equi.exists() {
         Ok(true) => {}
         Ok(false)
         | Err(DbElementError::DbNotRegistered { .. } | DbElementError::NotFound { .. }) => {
-            return Err(EquipmentQueryError::NotFound {
-                refno: subject_refno,
-            });
+            return Err(EquipmentQueryError::NotFound { refno: subject_refno, });
         }
         Err(error) => return Err(error.into()),
     }
@@ -107,10 +86,7 @@ pub fn query_equipment(
     if let Some(elconn) = tree.elconns.first() {
         view.elconn_pos = host::world_origin(elconn)?.map(|point| point.to_array());
         if view.elconn_pos.is_none() {
-            view.issues.push(format!(
-                "ELCONN {} 的属主链折不进世界系，基准点退用设备原点",
-                wire_refno(elconn.refno())
-            ));
+            view.issues.push(format!("ELCONN {} 的属主链折不进世界系，基准点退用设备原点", wire_refno(elconn.refno())));
         }
     }
     for nozzle in &tree.nozzles {
@@ -144,20 +120,13 @@ pub fn base_offset(view: &EquipmentQueryResult) -> Option<BaseOffset> {
     if !(min.is_finite() && max.is_finite()) {
         return None;
     }
-    Some(BaseOffset {
-        from_elconn: elconn.is_some(),
-        distance_mm: base.max(min).min(max).distance(base),
-    })
+    Some(BaseOffset { from_elconn: elconn.is_some(), distance_mm: base.max(min).min(max).distance(base), })
 }
 
 /// 三根轴各自归一；有一根退化就不给。
 fn axes(rotation: DMat3) -> Option<EquipmentAxes> {
     let unit = |axis: DVec3| axis.try_normalize().map(|axis| axis.to_array());
-    Some(EquipmentAxes {
-        x: unit(rotation.x_axis)?,
-        y: unit(rotation.y_axis)?,
-        z: unit(rotation.z_axis)?,
-    })
+    Some(EquipmentAxes { x: unit(rotation.x_axis)?, y: unit(rotation.y_axis)?, z: unit(rotation.z_axis)?, })
 }
 
 /// 设备子树：全部后代的 refno，以及其中的 ELCONN / NOZZ（深度优先、文件原序）。
@@ -170,10 +139,7 @@ struct Descendants {
 
 fn walk(owner: &DbElement, depth: usize, tree: &mut Descendants) -> Result<(), DbElementError> {
     if depth >= MAX_DEPTH {
-        return Err(DbElementError::OwnerCycle {
-            start: owner.refno(),
-            at: owner.refno(),
-        });
+        return Err(DbElementError::OwnerCycle { start: owner.refno(), at: owner.refno(), });
     }
     for member in owner.members()? {
         tree.refnos.push(member.refno());
@@ -241,9 +207,7 @@ fn nozzle_view(nozzle: &DbElement, issues: &mut Vec<String>) -> Result<NozzleVie
             dbno,
             ..
         }) => {
-            issues.push(format!(
-                "管口 {refno} 的目录件 {target} 不在库 {dbno} 的所钉会话里，P1 缺"
-            ));
+            issues.push(format!("管口 {refno} 的目录件 {target} 不在库 {dbno} 的所钉会话里，P1 缺"));
             None
         }
         Err(error) => return Err(error),

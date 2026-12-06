@@ -1,11 +1,7 @@
 //! db_index — 本站工程里每个 E3D db 文件的 `dbnum / db_type / latest_sesno / 指纹` 与它拥有的区段号（ref0），
 //! 落在与台账同一份 `relay.sqlite`（[`super::paths::RelayPaths::sqlite`]，表 `db_file_index` /
 //! `ref0_owner`，与台账表名不撞）。中继每轮轮询先刷一遍；收包、对账清单按内存里的 [`LocalFileIndex`] 找本地文件。
-//!
 //! 识别与读取全用 e3d-io：[`e3d_io::ReadOnlyEngine::open`] 只读页 0（库号 / 类型 / 主区段）、页 1（区段表）
-//! 与最新会话页（sesno），不碰索引树。页 1 的签名字是把 db 文件与工程目录里那些无扩展名文本文件分开的唯一依据——
-//! 只看头部几个字节像不像库号，会把 `.bat` / `.xml` 当成库。每个文件按 `mtime:size` 指纹记住探测结果
-//! （不是 db 的也记），指纹没变就不再打开。
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -58,9 +54,7 @@ impl DbIndexStore {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("打开文件索引失败: {}", path.display()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;",
-        )
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;")
         .context("初始化 db_index pragma 失败")?;
         let store = Self { conn };
         store.ensure_schema()?;
@@ -91,9 +85,7 @@ impl DbIndexStore {
                 .unwrap_or(0)
                 > 0;
             if !has_file_name {
-                self.conn
-                    .execute_batch("DROP TABLE IF EXISTS ref0_owner;")
-                    .context("迁移 ref0_owner 旧结构失败")?;
+                self.conn.execute_batch("DROP TABLE IF EXISTS ref0_owner;").context("迁移 ref0_owner 旧结构失败")?;
             }
         }
         self.conn
@@ -167,7 +159,6 @@ impl DbIndexStore {
     }
 
     /// 用最新的区段号集合覆盖某 dbnum 的 ref0_owner 记录（事务）。
-    ///
     /// - `file_name`：该 dbnum 对应的 dbfile 文件名，随 ref0 一并存储。
     /// - 同一次传入的重复 ref0 先去重再写；跨 dbnum 的冲突（唯一索引 `unique_ref0_owner_ref0`）回滚整个事务——
     ///   一个 ref0 只能属于一个 dbnum。
@@ -175,13 +166,10 @@ impl DbIndexStore {
         let mut unique = ref0s.to_vec();
         unique.sort_unstable();
         unique.dedup();
-
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM ref0_owner WHERE dbnum = ?1", params![dbnum])?;
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO ref0_owner (dbnum, ref0, file_name) VALUES (?1, ?2, ?3)",
-            )?;
+            let mut stmt = tx.prepare("INSERT INTO ref0_owner (dbnum, ref0, file_name) VALUES (?1, ?2, ?3)")?;
             for &ref0 in &unique {
                 stmt.execute(params![dbnum, ref0, file_name])?;
             }
@@ -331,15 +319,10 @@ pub fn file_fingerprint(path: &Path) -> Result<String> {
 }
 
 /// 不当作本站在用库的路径：备份 / 归档目录，`_old` `_new` `_test` ` copy` 之类的手工副本，
-/// 以及中继自己落盘时的中间文件（`.bak.*` 旧版本、`.incoming`、`.cba`、`.tmp`）。
 fn inactive_db_path(path: &Path) -> bool {
     if path.components().any(|component| {
         matches!(
-            component
-                .as_os_str()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .as_str(),
+            component.as_os_str().to_string_lossy().to_ascii_lowercase().as_str(),
             "back" | "backup" | "cbas"
         )
     }) {
@@ -383,11 +366,7 @@ fn db_candidate_rank(path: &Path) -> (u8, usize, String) {
         .unwrap_or_default();
     let parent_rank = if parent.ends_with("000") { 0 } else { 1 };
     let depth = path.components().count();
-    (
-        parent_rank,
-        usize::MAX.saturating_sub(depth),
-        path.to_string_lossy().to_string(),
-    )
+    (parent_rank, usize::MAX.saturating_sub(depth), path.to_string_lossy().to_string())
 }
 
 /// 一个 db 文件头里中继要的东西。
@@ -458,10 +437,7 @@ fn probe_cache() -> &'static Mutex<ProbeCache> {
 }
 
 /// 扫描一组 `(project_name, root_path)`，写入索引库。
-///
 /// - `force=false`：指纹没变的文件沿用上次的探测结果；库号对应的路径与指纹也没变就不写库。
-/// - `force=true`：每个文件重新打开、每条记录重写。
-///
 /// 同一个库号出现在多个文件里（手工拷贝）时只登记一份：`…000` 目录下、层级浅的优先。
 pub fn prescan_roots(store: &DbIndexStore, roots: &[(String, PathBuf)], force: bool) -> ScanReport {
     let mut report = ScanReport::default();
@@ -471,9 +447,7 @@ pub fn prescan_roots(store: &DbIndexStore, roots: &[(String, PathBuf)], force: b
 
     for (project, root) in roots {
         if !root.exists() {
-            report
-                .errors
-                .push(format!("工程根不存在: {}", root.display()));
+            report.errors.push(format!("工程根不存在: {}", root.display()));
             continue;
         }
         for entry in walkdir::WalkDir::new(root)
@@ -503,9 +477,7 @@ pub fn prescan_roots(store: &DbIndexStore, roots: &[(String, PathBuf)], force: b
                     Probe::NotADb(reason) => {
                         if matches!(cache.get(&path), Some((_, Some(_)))) {
                             // 上一版还是库：多半是 E3D 正写到一半，不记住，下一轮再看
-                            report
-                                .errors
-                                .push(format!("{}: 暂时打不开（{reason}）", path.display()));
+                            report.errors.push(format!("{}: 暂时打不开（{reason}）", path.display()));
                         } else {
                             cache.insert(path.clone(), (fingerprint.clone(), None));
                         }
@@ -569,7 +541,6 @@ pub fn prescan_roots(store: &DbIndexStore, roots: &[(String, PathBuf)], force: b
 }
 
 /// 本站 db 文件的内存索引：文件名 → 路径、路径 → 库号。激活时按 `db_file_index` 填，中继每轮轮询合并一次，
-/// 收包落下的新文件当场登记。只增不删：文件被删了，后续消息 / 清单仍按原路径把它落回来。
 #[derive(Debug, Default)]
 pub struct LocalFileIndex {
     paths: RwLock<HashMap<String, PathBuf>>,
@@ -596,13 +567,9 @@ impl LocalFileIndex {
         }
     }
 
-    pub fn path_of(&self, file_name: &str) -> Option<PathBuf> {
-        read_lock(&self.paths).get(file_name).cloned()
-    }
+    pub fn path_of(&self, file_name: &str) -> Option<PathBuf> { read_lock(&self.paths).get(file_name).cloned() }
 
-    pub fn dbnum_of(&self, path: &Path) -> Option<u32> {
-        read_lock(&self.dbnums).get(path).copied()
-    }
+    pub fn dbnum_of(&self, path: &Path) -> Option<u32> { read_lock(&self.dbnums).get(path).copied() }
 
     /// 文件名 → 路径（按文件名排序）。
     pub fn snapshot(&self) -> BTreeMap<String, PathBuf> {
@@ -612,13 +579,9 @@ impl LocalFileIndex {
             .collect()
     }
 
-    pub fn len(&self) -> usize {
-        read_lock(&self.paths).len()
-    }
+    pub fn len(&self) -> usize { read_lock(&self.paths).len() }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
 }
 
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -673,9 +636,6 @@ pub fn load_file_index(paths: &RelayPaths) -> Result<LocalFileIndex> {
 }
 
 /// 按调用方给的工程根刷一遍文件索引，写入 `paths.sqlite`（与台账同一个文件）。
-/// `force=true` 时每个文件重新打开。
-///
-/// 放在阻塞线程池里跑：walkdir + 逐个文件读头是同步 IO。
 pub async fn rebuild_file_index(
     paths: &RelayPaths,
     roots: &[(String, PathBuf)],
@@ -703,8 +663,7 @@ pub async fn rebuild_file_index(
         }
         Ok(report)
     })
-    .await
-    .context("db_index 文件索引任务异常退出")??;
+    .await.context("db_index 文件索引任务异常退出")??;
     Ok(report)
 }
 
@@ -717,7 +676,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("relay.sqlite");
         let store = DbIndexStore::open(&path).unwrap();
-
         store
             .upsert_db_file(&DbFileRecord {
                 dbnum: 17496,
@@ -730,10 +688,7 @@ mod tests {
             })
             .unwrap();
         // 同一 ref0 传入两次，验证 (dbnum, ref0) 主键去重。
-        store
-            .replace_ref0_owners(17496, "aps250132_0001", &[2013286676, 100, 100])
-            .unwrap();
-
+        store.replace_ref0_owners(17496, "aps250132_0001", &[2013286676, 100, 100]).unwrap();
         assert_eq!(store.dbnum_by_ref0(2013286676), Some(17496));
         assert_eq!(store.dbnum_by_ref0(100), Some(17496));
         assert_eq!(store.dbnum_by_ref0(999), None);
@@ -745,11 +700,7 @@ mod tests {
         // dbnum -> 去重后的 ref0 列表（升序），以及随存的 dbfile。
         assert_eq!(store.ref0s_by_dbnum(17496), vec![100, 2013286676]);
         assert_eq!(store.dbfile_of(17496).as_deref(), Some("aps250132_0001"));
-
-        // 覆盖式更新 ref0（迁移/删除场景）。
-        store
-            .replace_ref0_owners(17496, "aps250132_0001", &[2013286676])
-            .unwrap();
+        store.replace_ref0_owners(17496, "aps250132_0001", &[2013286676]).unwrap();
         assert_eq!(store.dbnum_by_ref0(100), None);
         assert_eq!(store.dbnum_by_ref0(2013286676), Some(17496));
         assert_eq!(store.ref0s_by_dbnum(17496), vec![2013286676]);
@@ -762,7 +713,6 @@ mod tests {
         assert!(store.ref0s_by_dbnum(17497).is_empty());
     }
 
-    /// 工程目录里头部字节凑巧像库号的文本文件（`.bat` / `.xml` / 无扩展名配置）不是库，也不算错误。
     #[test]
     fn scan_ignores_text_files_without_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -776,14 +726,11 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("scbdflts").join("baseEngineeringData"), "Engineering data\n").unwrap();
         std::fs::write(root.join("empty_0001"), b"").unwrap();
-
         let store = DbIndexStore::open(dir.path().join("relay.sqlite")).unwrap();
         let roots = vec![("SCB".to_string(), root)];
         let first = prescan_roots(&store, &roots, false);
         assert_eq!(first.db_files, 0);
         assert!(first.errors.is_empty(), "{:?}", first.errors);
-
-        // 第二轮：指纹没变，全部按缓存跳过，依旧无错
         let second = prescan_roots(&store, &roots, false);
         assert_eq!((second.scanned, second.db_files), (0, 0));
         assert!(second.errors.is_empty(), "{:?}", second.errors);
@@ -821,8 +768,6 @@ mod tests {
         assert_eq!(index.len(), 1);
         assert_eq!(index.path_of("scb6000_0001"), Some(PathBuf::from("/p/scb000/scb6000_0001")));
         assert_eq!(index.dbnum_of(Path::new("/p/scb000/scb6000_0001")), Some(6000));
-
-        // 收包落下的新文件当场登记；合并不删已有项
         index.insert("scb6004_0001", Path::new("/p/scb000/scb6004_0001"), Some(6004));
         index.merge_records(&[record(6001, "scb6001_0001")]);
         assert_eq!(

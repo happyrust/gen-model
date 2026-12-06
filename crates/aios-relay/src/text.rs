@@ -17,7 +17,6 @@ pub fn strip_url_query(url: &str) -> String {
 }
 
 /// 文本里内嵌的 `http://` / `https://`，剥掉 query 与 fragment。
-///
 /// anyhow 错误链和历史 `last_error` 会把带 `?e=&t=` 的地址夹在句子中间。
 pub fn redact_url_queries(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

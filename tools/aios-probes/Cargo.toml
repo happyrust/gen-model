@@ -1,0 +1,52 @@
+[package]
+name = "aios-probes"
+version = "0.1.0"
+edition = "2024"
+description = "Developer diagnostic probes, L3 suites, and fixture generators extracted from aios-database"
+
+[features]
+default = ["aios-database/default"]
+rvm_verify = ["aios-database/rvm_verify", "dep:rvm-rs"]
+
+[[bin]]
+name = "rvm_verify"
+path = "src/bin/rvm_verify.rs"
+required-features = ["rvm_verify"]
+
+[[bin]]
+name = "rvm_generated_obj_compare"
+path = "src/bin/rvm_generated_obj_compare.rs"
+required-features = ["rvm_verify"]
+
+[dependencies]
+aios-database = { path = "../.." }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "272c21b499832c8a35d47c3669041f138d7c7dd6", default-features = false }
+anyhow = "1.0.57"
+chrono = "0.4.22"
+clap = { version = "4.3.5", features = ["derive"] }
+config = "0.14.1"
+e3d-attlib = { path = "../../../vendor/e3d-attlib" }
+e3d-io = { path = "../../../vendor/e3d-io" }
+e3d-model = { path = "../../../vendor/e3d-model" }
+glam = { version = "0.33", features = ["serde"] }
+hex = "0.4.3"
+notify = "8.0.0"
+parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = [
+    "serde-serialize",
+    "rkyv",
+] }
+rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
+rvm-rs = { git = "https://github.com/happyrust/rvm-rs", optional = true }
+serde = { version = "1.0.137", features = ["derive"] }
+serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
+sha2 = "0.10.9"
+simplelog = "0.12.2"
+surrealdb = { git = "https://gitee.com/happydpc/surrealdb.git", default-features = false, features = [
+    "protocol-ws",
+    "kv-mem",
+] }
+sysinfo = "0.33.1"
+tempfile = "3.27.0"
+tokio = { version = "1.37.0", features = ["full", "test-util"] }
+toml = "0.8.19"
+zip = { version = "4.0.0", default-features = false, features = ["deflate"] }

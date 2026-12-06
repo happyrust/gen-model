@@ -50,10 +50,7 @@ pub struct E3dDriverSpec {
 
 /// `L3-DONE` 之后的默认宽限，`E3D_MCP_DONE_GRACE_SECS` 覆盖。包装宏收尾是 `QUIT` / `FINISH` / `FINISH`，
 /// 但 2026-11-06 在影子工程上导出 `24381/106125` 之后，这三条并不让 `des.exe` 返回（包装宏里等满 90 s、
-/// 写进用户宏里同样卡住，控制台被藏起来，看不出是不是在等保存确认）。宽限才是实际收尾。
-pub fn done_grace_from_env() -> Duration {
-    Duration::from_secs(env_u64("E3D_MCP_DONE_GRACE_SECS", 5))
-}
+pub fn done_grace_from_env() -> Duration { Duration::from_secs(env_u64("E3D_MCP_DONE_GRACE_SECS", 5)) }
 
 /// 进程层只陈述可观察事实；是否已经保存由持有目标 DB 路径的变更执行器裁决。
 #[derive(Clone, Debug, Serialize)]
@@ -65,7 +62,6 @@ pub struct E3dProcessEvidence {
     /// 宏已走完（`L3-DONE` 在盘上），但 QUIT 后会话迟迟不退，宽限到期由驱动收掉。
     pub forced_after_done: bool,
     /// 包装宏 `QUIT` 之后的收尾标记走到了第几条：0 = `QUIT` 就结束了会话；1 = `QUIT` 没结束、走到了第一条
-    /// `FINISH`；2 = 第一条 `FINISH` 也没结束、走到了第二条。宏没跑到 `QUIT` 时也是 0。
     pub tail_markers: u8,
     pub log_path: PathBuf,
     pub scenario_log_path: PathBuf,
@@ -74,9 +70,7 @@ pub struct E3dProcessEvidence {
 }
 
 impl E3dProcessEvidence {
-    pub fn completed(&self) -> bool {
-        self.alive_seen && self.done_seen && !self.timed_out
-    }
+    pub fn completed(&self) -> bool { self.alive_seen && self.done_seen && !self.timed_out }
 }
 
 impl E3dDriver {
@@ -88,15 +82,10 @@ impl E3dDriver {
             r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample",
         );
         Ok(Self {
-            launcher: env_path(
-                "L3_E3D_DRIVER",
-                repo.join("scripts/e3d/run_ams_c_entrymacro.bat"),
-            ),
+            launcher: env_path("L3_E3D_DRIVER", repo.join("scripts/e3d/run_ams_c_entrymacro.bat")),
             projects_dir: env_path(
                 "L3_E3D_PROJECTS_DIR",
-                project_work
-                    .parent()
-                    .context("E3D project directory has no parent")?,
+                project_work.parent().context("E3D project directory has no parent")?,
             ),
             project_evar: env_path(
                 "L3_E3D_PROJECT_EVAR",
@@ -137,19 +126,12 @@ impl E3dDriver {
     }
 
     /// Run a stateful macro from an explicit path. The driver still owns the
-    /// session wrapper and rejects macros that terminate the session themselves.
     pub fn run_macro_file(&self, repo: &Path, macro_path: &Path, label: &str) -> Result<String> {
         self.run_file(repo, macro_path, label)
     }
 
     /// Run a stateful macro without collapsing marker/exit evidence into a string error.
-    /// Callers that can mutate a DB must combine this with the file's before/after sesno.
-    pub fn run_macro_file_evidence(
-        &self,
-        repo: &Path,
-        macro_path: &Path,
-        label: &str,
-    ) -> Result<E3dProcessEvidence> {
+    pub fn run_macro_file_evidence(&self, repo: &Path, macro_path: &Path, label: &str) -> Result<E3dProcessEvidence> {
         self.run_file_evidence(repo, macro_path, label)
     }
 
@@ -187,13 +169,7 @@ impl E3dDriver {
     }
 
     /// 与 [`Self::run_source`] 相同的只读宏，但把哨兵和退出证据原样交还。
-    /// 导出类调用要在会话没走完时仍能读到日志。
-    pub fn run_source_evidence(
-        &self,
-        repo: &Path,
-        label: &str,
-        body: &str,
-    ) -> Result<E3dProcessEvidence> {
+    pub fn run_source_evidence(&self, repo: &Path, label: &str, body: &str) -> Result<E3dProcessEvidence> {
         ensure!(
             !label.is_empty()
                 && label
@@ -238,29 +214,17 @@ impl E3dDriver {
             evidence.driver_log
         );
         evidence.scenario_log.with_context(|| {
-            format!(
-                "read E3D query log {}",
-                evidence.scenario_log_path.display()
-            )
+            format!("read E3D query log {}", evidence.scenario_log_path.display())
         })
     }
 
-    fn run_file_evidence(
-        &self,
-        repo: &Path,
-        macro_path: &Path,
-        label: &str,
-    ) -> Result<E3dProcessEvidence> {
+    fn run_file_evidence(&self, repo: &Path, macro_path: &Path, label: &str) -> Result<E3dProcessEvidence> {
         // ponytail: one process-wide session lock; split by project only if query throughput matters.
         let _session = E3D_SESSION
             .get_or_init(|| Mutex::new(()))
             .lock()
             .map_err(|_| anyhow::anyhow!("E3D session lock poisoned"))?;
-        ensure!(
-            macro_path.is_file(),
-            "E3D macro is missing: {}",
-            macro_path.display()
-        );
+        ensure!(macro_path.is_file(), "E3D macro is missing: {}", macro_path.display());
         let macro_source = fs::read_to_string(macro_path)?;
         ensure!(
             !macro_source
@@ -278,36 +242,23 @@ impl E3dDriver {
         let wrapper_path = driver_dir.join("driver.mac");
         let alive_log = driver_dir.join("driver-alive.log");
         let done_log = driver_dir.join("driver-done.log");
-        let tail_logs = [
-            driver_dir.join("driver-after-quit.log"),
-            driver_dir.join("driver-after-finish.log"),
-        ];
+        let tail_logs = [driver_dir.join("driver-after-quit.log"), driver_dir.join("driver-after-finish.log"),];
         let pid_file = driver_dir.join("driver.pid");
         let driver_log = driver_dir.join("driver.log");
         let scenario_log = macro_path.with_extension("log");
         let _ = fs::remove_file(&scenario_log);
-        fs::write(
-            &wrapper_path,
-            wrapper_macro(&alive_log, macro_path, &done_log, &tail_logs),
-        )?;
+        fs::write(&wrapper_path, wrapper_macro(&alive_log, macro_path, &done_log, &tail_logs))?;
         let stdout = File::create(&driver_log)?;
         let stderr = stdout.try_clone()?;
         // Other projects may already have a user-owned E3D session.  Remember
         // those processes so this single-purpose driver waits only for the
-        // session it is about to create.
         let baseline_sessions = e3d_session_processes()?.into_iter().collect();
         let mut launcher = Command::new("cmd");
-        launcher
-            .args(["/d", "/c"])
-            .arg(e3d_path(&self.launcher))
-            .arg(e3d_path(&wrapper_path));
+        launcher.args(["/d", "/c"]).arg(e3d_path(&self.launcher)).arg(e3d_path(&wrapper_path));
         for (key, value) in self.session_env(&pid_file) {
             launcher.env(key, value);
         }
-        let mut launcher = launcher
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
-            .spawn()?;
+        let mut launcher = launcher.stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr)).spawn()?;
         let started = Instant::now();
         let deadline = started + self.timeout + Duration::from_secs(15);
         let mut alive = false;
@@ -316,10 +267,6 @@ impl E3dDriver {
             if let Some(status) = launcher.try_wait()? {
                 let log = fs::read_to_string(&driver_log).unwrap_or_default();
                 // The wrapper's own markers are the verdict, not the exit code:
-                // the shadow install reliably dies during DLL_PROCESS_DETACH,
-                // long after L3-DONE is on disk, so a dirty exit says nothing
-                // about the macro.  A macro that died mid-run still fails here,
-                // because it never gets to write L3-DONE.
                 let reached_command_loop = contains(&alive_log, "L3-ALIVE");
                 let finished_macro = contains(&done_log, "L3-DONE");
                 if !reached_command_loop || !finished_macro {
@@ -330,10 +277,7 @@ impl E3dDriver {
                 }
                 // QUIT can let the launcher process exit a few seconds before
                 // E3D's console companion has released the project claim.
-                // Starting the next single-purpose session in that window
-                // produces a false "session is still running" failure.  The
                 // process-wide lock must therefore cover the whole shutdown,
-                // not just the launcher process lifetime.
                 wait_for_e3d_session_exit(&baseline_sessions, Duration::from_secs(45))
                     .with_context(|| format!("wait for E3D session shutdown after {label}"))?;
                 let tail_markers = tail_markers_reached(&tail_logs);
@@ -418,14 +362,8 @@ impl E3dDriver {
     /// 交给启动 bat 的环境。登录串只出现在 `L3_E3D_LOGIN`，不写进别的键。
     fn session_env(&self, pid_file: &Path) -> Vec<(&'static str, String)> {
         let mut env = vec![
-            (
-                "L3_E3D_PROJECTS_DIR",
-                self.projects_dir.display().to_string(),
-            ),
-            (
-                "L3_E3D_PROJECT_EVAR",
-                self.project_evar.display().to_string(),
-            ),
+            ("L3_E3D_PROJECTS_DIR", self.projects_dir.display().to_string()),
+            ("L3_E3D_PROJECT_EVAR", self.project_evar.display().to_string()),
             ("L3_E3D_PROJECT", self.project.clone()),
             ("L3_E3D_LOGIN", self.login.clone()),
             ("L3_E3D_MDB", self.mdb.clone()),
@@ -500,20 +438,10 @@ impl QueryField {
 }
 
 pub fn validate_refno(raw: &str) -> Result<String> {
-    let (db, index) = raw
-        .trim()
-        .split_once('/')
-        .context("refno must be db/index")?;
-    ensure!(
-        !db.is_empty() && !index.is_empty(),
-        "refno must be db/index"
-    );
-    let db = db
-        .parse::<u32>()
-        .context("invalid refno database component")?;
-    let index = index
-        .parse::<u32>()
-        .context("invalid refno element component")?;
+    let (db, index) = raw.trim().split_once('/').context("refno must be db/index")?;
+    ensure!(!db.is_empty() && !index.is_empty(), "refno must be db/index");
+    let db = db.parse::<u32>().context("invalid refno database component")?;
+    let index = index.parse::<u32>().context("invalid refno element component")?;
     Ok(format!("{db}/{index}"))
 }
 
@@ -589,15 +517,8 @@ pub fn parse_position(raw: &str) -> Result<PositionMm> {
     let text = section(raw, "POSITION").context("position section missing")?;
     let words = text.replace("Position", "").replace("mm", "");
     let tokens = words.split_whitespace().collect::<Vec<_>>();
-    ensure!(
-        tokens.len() >= 6,
-        "position has fewer than three axes: {text}"
-    );
-    let mut result = PositionMm {
-        east: 0.0,
-        north: 0.0,
-        up: 0.0,
-    };
+    ensure!(tokens.len() >= 6, "position has fewer than three axes: {text}");
+    let mut result = PositionMm { east: 0.0, north: 0.0, up: 0.0, };
     for pair in tokens.chunks_exact(2).take(3) {
         let value = pair[1]
             .parse::<f64>()
@@ -631,7 +552,6 @@ pub fn parse_members(raw: &str) -> Result<Vec<MemberRow>> {
     // The number E3D prints after the noun counts that **noun** inside this
     // member list, not the row: `40 GASK 12=…` / `41 FLAN 12/12` are the 12th
     // GASK and the 12th FLAN of the same parent.  The two only coincide on the
-    // first row, which is where the old `1 SITE 1 /NAME` reading came from.
     let mut noun_ordinals: HashMap<String, u32> = HashMap::new();
     for line in text.lines().map(str::trim) {
         if line.eq_ignore_ascii_case("Members") {
@@ -643,15 +563,12 @@ pub fn parse_members(raw: &str) -> Result<Vec<MemberRow>> {
         };
         let noun = parts.next().context("member noun missing")?.to_string();
         let ordinal = {
-            let seen = noun_ordinals
-                .entry(noun.to_ascii_uppercase())
-                .or_insert(0u32);
+            let seen = noun_ordinals.entry(noun.to_ascii_uppercase()).or_insert(0u32);
             *seen += 1;
             *seen
         };
         let mut values = parts.map(str::to_string).collect::<Vec<_>>();
         // Marker-based query output and older captures may omit that per-noun
-        // ordinal, so remove it only when it is actually there.
         if values.first().and_then(|v| v.parse::<u32>().ok()).is_some() {
             values.remove(0);
         }
@@ -659,10 +576,6 @@ pub fn parse_members(raw: &str) -> Result<Vec<MemberRow>> {
             let prefix = first.bytes().take_while(|b| b.is_ascii_digit()).count();
             let suffix = &first[prefix..];
             // The fixed-width listing can glue that ordinal to a slash-prefixed
-            // name: the 12th FLAN named `/12` becomes `12/12`.  That spelling
-            // also happens to be a valid RefNo, so validation alone cannot
-            // disambiguate it — only a prefix equal to the ordinal can.  Older
-            // fixtures are matched against the row number for the same reason.
             let glued_ordinal = prefix > 0
                 && suffix.starts_with('/')
                 && matches!(first[..prefix].parse::<u32>(), Ok(value) if value == ordinal || value == index);
@@ -681,12 +594,7 @@ pub fn parse_members(raw: &str) -> Result<Vec<MemberRow>> {
             let candidate = token.strip_prefix('=').unwrap_or(token);
             validate_refno(candidate).ok()
         });
-        rows.push(MemberRow {
-            index,
-            noun,
-            value,
-            refno,
-        });
+        rows.push(MemberRow { index, noun, value, refno, });
     }
     Ok(rows)
 }
@@ -736,14 +644,7 @@ enum WaitAction {
 }
 
 /// 驱动入口宏。用户宏跑完写 `L3-DONE`，然后 `QUIT` / `FINISH` / `FINISH`（GitHub #87）。仓里自称能自己退出的
-/// 导出宏也是这三条，但影子工程上一次真实导出之后 `QUIT` 本身不返回，后面的 `FINISH` 没机会跑；收尾标记用来
-/// 区分「哪一条真让它退了」和「宽限到期强制收掉」。`QUIT` 之后每条收尾前各开一份自己的标记日志（不用 `APPEND`）。
-fn wrapper_macro(
-    alive_log: &Path,
-    macro_path: &Path,
-    done_log: &Path,
-    tail_logs: &[PathBuf; 2],
-) -> String {
+fn wrapper_macro(alive_log: &Path, macro_path: &Path, done_log: &Path, tail_logs: &[PathBuf; 2]) -> String {
     format!(
         "ALPHA LOG \"{}\" OVER\n$P L3-ALIVE\nALPHA LOG END\n$M \"{}\"\nALPHA LOG \"{}\" OVER\n$P L3-DONE\nALPHA LOG END\n\
          QUIT\n\
@@ -771,15 +672,13 @@ fn tail_markers_reached(tail_logs: &[PathBuf; 2]) -> u8 {
 }
 
 /// 启动器还没退时这一轮该做什么。宽限只在超时之前多开一个出口：
-/// 见到 `L3-DONE` 但 deadline 先到，仍按超时处理。
 fn next_action(state: WaitState) -> WaitAction {
     if let Some(done_at) = state.done_at {
         if state.now >= done_at + state.done_grace && state.now < state.deadline {
             return WaitAction::ForceAfterDone;
         }
     }
-    let stalled_login =
-        !state.alive && state.now.duration_since(state.started) >= state.alive_timeout;
+    let stalled_login = !state.alive && state.now.duration_since(state.started) >= state.alive_timeout;
     if stalled_login || state.now >= state.deadline {
         return WaitAction::TimedOut;
     }
@@ -813,25 +712,16 @@ pub fn e3d_path(path: &Path) -> String {
 }
 
 fn pid_running(pid: u32) -> Result<bool> {
-    let output = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-        .output()?;
+    let output = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output()?;
     ensure!(output.status.success(), "tasklist failed for pid {pid}");
     Ok(String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")))
 }
 
-pub(crate) fn running_e3d_sessions() -> Result<Vec<String>> {
-    e3d_session_processes()
-}
+pub(crate) fn running_e3d_sessions() -> Result<Vec<String>> { e3d_session_processes() }
 
 fn e3d_session_processes() -> Result<Vec<String>> {
-    let output = Command::new("tasklist")
-        .args(["/FO", "CSV", "/NH"])
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "tasklist failed while checking E3D shutdown"
-    );
+    let output = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output()?;
+    ensure!(output.status.success(), "tasklist failed while checking E3D shutdown");
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| {
@@ -859,11 +749,7 @@ fn wait_for_e3d_session_exit(baseline: &HashSet<String>, timeout: Duration) -> R
             return Ok(());
         }
         if Instant::now() >= deadline {
-            bail!(
-                "E3D session did not exit within {}s: {}",
-                timeout.as_secs(),
-                sessions.join(", ")
-            );
+            bail!("E3D session did not exit within {}s: {}", timeout.as_secs(), sessions.join(", "));
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -873,9 +759,7 @@ fn terminate_tree(pid: u32) -> Result<()> {
     if !pid_running(pid)? {
         return Ok(());
     }
-    let output = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .output()?;
+    let output = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output()?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if !pid_running(pid)? {
@@ -913,18 +797,11 @@ mod tests {
         }
     }
 
-    /// GitHub #87：`L3-DONE` 之后是 `QUIT` / `FINISH` / `FINISH`，每条之后各写一份收尾标记，
-    /// 宏用不着再自己 `QUIT`。
     #[test]
     fn the_wrapper_ends_with_quit_then_two_finishes_each_followed_by_a_marker() {
         let dir = std::env::temp_dir().join(format!("e3d-wrapper-{}", std::process::id()));
         let tail = [dir.join("after-quit.log"), dir.join("after-finish.log")];
-        let text = wrapper_macro(
-            &dir.join("alive.log"),
-            &dir.join("user.mac"),
-            &dir.join("done.log"),
-            &tail,
-        );
+        let text = wrapper_macro(&dir.join("alive.log"), &dir.join("user.mac"), &dir.join("done.log"), &tail);
         let lines = text.lines().map(str::trim).collect::<Vec<_>>();
         let position = |needle: &str| {
             lines
@@ -972,41 +849,25 @@ mod tests {
 
     #[test]
     fn done_marker_inside_grace_keeps_waiting() {
-        assert_eq!(
-            next_action(wait_state(130, true, Some(100))),
-            WaitAction::Wait
-        );
+        assert_eq!(next_action(wait_state(130, true, Some(100))), WaitAction::Wait);
     }
 
     #[test]
     fn done_marker_past_grace_forces_shutdown() {
-        assert_eq!(
-            next_action(wait_state(160, true, Some(100))),
-            WaitAction::ForceAfterDone
-        );
+        assert_eq!(next_action(wait_state(160, true, Some(100))), WaitAction::ForceAfterDone);
     }
 
     #[test]
     fn missing_done_marker_times_out_at_deadline() {
         assert_eq!(next_action(wait_state(1214, true, None)), WaitAction::Wait);
-        assert_eq!(
-            next_action(wait_state(1215, true, None)),
-            WaitAction::TimedOut
-        );
-        // 宽限没到 deadline 就到了：仍是超时，不是强制成功。
-        assert_eq!(
-            next_action(wait_state(1215, true, Some(1200))),
-            WaitAction::TimedOut
-        );
+        assert_eq!(next_action(wait_state(1215, true, None)), WaitAction::TimedOut);
+        assert_eq!(next_action(wait_state(1215, true, Some(1200))), WaitAction::TimedOut);
     }
 
     #[test]
     fn stalled_login_times_out() {
         assert_eq!(next_action(wait_state(299, false, None)), WaitAction::Wait);
-        assert_eq!(
-            next_action(wait_state(300, false, None)),
-            WaitAction::TimedOut
-        );
+        assert_eq!(next_action(wait_state(300, false, None)), WaitAction::TimedOut);
         assert_eq!(next_action(wait_state(300, true, None)), WaitAction::Wait);
     }
 
@@ -1055,8 +916,7 @@ mod tests {
 
     #[test]
     fn renderer_only_emits_whitelisted_commands() {
-        let macro_ =
-            render_fields("24381/35844", &[QueryField::Type, QueryField::Position]).unwrap();
+        let macro_ = render_fields("24381/35844", &[QueryField::Type, QueryField::Position]).unwrap();
         assert!(macro_.contains("Q TYPE"));
         assert!(macro_.contains("Q POS"));
         assert!(!macro_.contains("SAVEWORK"));
@@ -1067,18 +927,13 @@ mod tests {
         let raw = "MCP-POSITION-BEGIN\nPosition W 6154.59mm N 2224.1mm D 2280mm\nMCP-POSITION-END";
         assert_eq!(
             parse_position(raw).unwrap(),
-            PositionMm {
-                east: -6154.59,
-                north: 2224.1,
-                up: -2280.0
-            }
+            PositionMm { east: -6154.59, north: 2224.1, up: -2280.0 }
         );
     }
 
     #[test]
     fn members_keep_optional_refno() {
-        let raw =
-            "MCP-MEMBERS-BEGIN\nMembers\n 1 PLOO 1 =24381/35845\n 2 SBFR /ROOM\nMCP-MEMBERS-END";
+        let raw = "MCP-MEMBERS-BEGIN\nMembers\n 1 PLOO 1 =24381/35845\n 2 SBFR /ROOM\nMCP-MEMBERS-END";
         let rows = parse_members(raw).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].refno.as_deref(), Some("24381/35845"));
@@ -1101,9 +956,6 @@ mod tests {
     }
 
     /// Verbatim `Q MEMBERS` of YCYK-E3D `/SLYK` BRANCH `38293/277`
-    /// (`output/e3d-mcp/query-64648-20260913224510689381`).  The column after
-    /// the noun counts that noun, and at two digits the fixed-width listing
-    /// glues it to the value — see row 41.
     const MEMBERS_38293_277: &str = "\
 Members
  1 ELBO 1 =38293/278
@@ -1153,24 +1005,18 @@ Members
 45 GASK 14=38293/323
 46 FLAN 14=38293/324";
 
-    /// Row 41 is the 12th FLAN and is **named** `/12`, so the glued column
-    /// spells `12/12` — itself a valid RefNo.  Reading that number as the row
     /// number left the glue in place and invented a phantom member `12/12`,
-    /// which showed up as the only real-looking mismatch in a 37601-parent
     /// direct-vs-TTY run.
     #[test]
     fn members_split_glued_per_noun_ordinal_that_reads_as_a_refno() {
         let raw = format!("MCP-MEMBERS-BEGIN\n{MEMBERS_38293_277}\nMCP-MEMBERS-END");
         let rows = parse_members(&raw).unwrap();
         assert_eq!(rows.len(), 46);
-
         let glued = &rows[40];
         assert_eq!(glued.index, 41);
         assert_eq!(glued.noun, "FLAN");
         assert_eq!(glued.value, "/12");
         assert_eq!(glued.refno, None);
-
-        // Its neighbours — one glued `=refno`, one spaced name — stay put.
         assert_eq!(rows[39].refno.as_deref(), Some("38293/318"));
         assert_eq!(rows[38].value, "/BV0308");
         assert_eq!(rows[41].refno.as_deref(), Some("38293/320"));

@@ -1,19 +1,6 @@
 //! 构件级核对结果：一次比对里每个带几何的构件一条（[`ElementCheck`]），按 refno 落进
 //! `rvm_check_element`（[`super::store`]）。通过的也有，不只是出问题的。
-//!
-//! 比对按名称配对，报告里没有 refno：配上的件 `pairs[].refno` 是生成成员的路径
-//! （`/GENERATED/<显示名>`），只在生成侧的两类也只有成员路径，只在基准侧的三类只有 E3D 的显示名。
-//! 身份从两头接回来：
-//!
-//! - **生成侧**：vendor 发出每个成员时记下它出自哪个元素（[`MemberSource`]，`export_rvm` 的结果里带），
-//!   这里按成员路径接（[`element_checks`]）；
 //! - **基准侧**：显示名逆着解回库里的元素（`e3d_model::rvm_export::resolve_member_names`，经
-//!   [`resolve_baseline_side`]）。解不出来的照样留一条，`refno` 空着。
-//!
-//! 没有自己库记录的几何（隐式管身一类）记在属主的 refno 名下，带 [`Derived`]。
-//!
-//! 判档口径不在这里：每条的 `grade` 抄的是比对器的档，问题说明走 [`super::report`] 判色时用的同一组
-//! 函数。所以一次比对里各档的条数与 [`RvmCounts`] 逐格对得上（[`counts_of`]）。
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -26,11 +13,6 @@ use serde::{Deserialize, Serialize};
 use super::report::{self, RvmCounts, RvmMismatch, reason};
 
 /// 判档的全部取值。前五个是配上的件（比对器的档）；`only_*` / `unkeyable_*` 是没配上的；
-/// `centreline_only` 不进判据；`container_*` 是并成一件的容器管身组内的逐根账。
-///
-/// 与 [`RvmCounts`] 的对应：`exact` … `off` 各对各的格（合起来是 `both`），`only_*` / `unkeyable_*` 同名，
-/// `centreline_only` 对 `centreline_only_baseline`，`container_off` / `container_only_*` 同名；
-/// `container_exact` / `container_chord` 在 `counts` 里没有格。
 pub mod grade {
     pub const EXACT: &str = "exact";
     pub const CHORD: &str = "chord";
@@ -69,7 +51,6 @@ pub mod grade {
 pub const SEVERITY_OK: &str = "ok";
 
 /// [`Derived::kind`]：E3D 把隐式管写在容器自己那一组里时，我们同一容器名下的几根管身并成一件去配
-/// （vendor 的 `merge_container_tubes`）。这一条是整组。
 pub const DERIVED_CONTAINER_TUBES: &str = "container_tubes";
 /// [`Derived::kind`]：容器组里 E3D 多画、我们没有对应管身的那条记录。
 pub const DERIVED_CONTAINER_RECORD: &str = "container_record";
@@ -78,7 +59,6 @@ pub const DERIVED_CONTAINER_RECORD: &str = "container_record";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Derived {
     /// `implied_tube`（隐式管身）/ `hang_axis_tube`（吊架轴线柱）——vendor 给的；
-    /// [`DERIVED_CONTAINER_TUBES`] / [`DERIVED_CONTAINER_RECORD`]。
     pub kind: String,
     /// 管身：显示名 `TUBI n of <属主>` 里的 n（只在基准侧的那根是 E3D 的 `TUBE n`）；
     /// 容器组里的记录：它在那一组里的序号（1 起）；整组为 0。
@@ -110,13 +90,11 @@ pub struct ElementCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived: Option<Derived>,
     /// 名词：库里的短名（工程派生的子类型是 UDET 名），管身是 `TUBI`。没解出 refno 的基准成员只有
-    /// E3D 显示名里的全称，命名元素则为空。
     pub noun: String,
     /// 构件在 RVM 里的显示名：命名元素是 `/NAME`，无名元素是 `<NOUN> <n> of <属主显示名>`。
     /// 生成侧有这件时是我们写出的名字（名词是短名），只在基准侧的是 E3D 写的（名词是全称）。
     pub name: String,
     /// 配对用的主键（比对报告的 `pairs[].key`），配上的件才有；差异行（`rvm_check_mismatch`）的 `name`
-    /// 对配上的件写的就是它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_key: Option<String>,
     /// 判档，取值见 [`grade`]。
@@ -128,7 +106,6 @@ pub struct ElementCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_axis_delta_mm: Option<f64>,
     /// `reference_artifact` / `film` 两档才有：滤掉断开薄片 / 贴体薄膜之后的差（这两档凭它算通过，
-    /// [`Self::max_axis_delta_mm`] 仍是原始的整盒差）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub significant_max_axis_delta_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -154,9 +131,7 @@ pub struct ElementCheck {
 
 impl ElementCheck {
     /// 这一档算不算通过（[`grade::passed`]）。图元种类是否一致另看 [`Self::kind_match`]。
-    pub fn passed(&self) -> bool {
-        grade::passed(&self.grade)
-    }
+    pub fn passed(&self) -> bool { grade::passed(&self.grade) }
 
     fn new(grade: &str, name: String, noun: String) -> Self {
         Self {
@@ -211,8 +186,7 @@ struct SourceIndex<'a> {
 
 impl<'a> SourceIndex<'a> {
     fn new(sources: &'a [MemberSource]) -> Self {
-        let mut by_path: HashMap<&str, Option<&MemberSource>> =
-            HashMap::with_capacity(sources.len());
+        let mut by_path: HashMap<&str, Option<&MemberSource>> = HashMap::with_capacity(sources.len());
         for source in sources {
             by_path
                 .entry(source.path.as_str())
@@ -228,9 +202,7 @@ impl<'a> SourceIndex<'a> {
         Self { by_path }
     }
 
-    fn get(&self, path: &str) -> Option<&'a MemberSource> {
-        self.by_path.get(path).copied().flatten()
-    }
+    fn get(&self, path: &str) -> Option<&'a MemberSource> { self.by_path.get(path).copied().flatten() }
 }
 
 /// 生成成员的路径还原成显示名：`/GENERATED/NAME` → `/NAME`，默认命名原样。
@@ -266,8 +238,6 @@ fn strip_note(entry: &str) -> &str {
 }
 
 /// 把一份比对报告摊成构件级结果：配上的每一对、容器组内的每一根、两侧各自多出来的、发不出主键的、
-/// 只画中心线的，各一条。`sources` 是生成侧每个成员的出处（[`MemberSource`]）；基准侧的几类此时
-/// `refno` 还空着，交给 [`resolve_baseline_side`]。
 pub fn element_checks(report: &CompareReport, sources: &[MemberSource]) -> Vec<ElementCheck> {
     let index = SourceIndex::new(sources);
     let mut checks = Vec::with_capacity(
@@ -290,11 +260,7 @@ pub fn element_checks(report: &CompareReport, sources: &[MemberSource]) -> Vec<E
     }
     for name in &report.only_baseline {
         checks.push(
-            ElementCheck::new(
-                grade::ONLY_BASELINE,
-                name.trim().to_string(),
-                noun_from_name(name),
-            )
+            ElementCheck::new(grade::ONLY_BASELINE, name.trim().to_string(), noun_from_name(name))
             .with_problem(Some(report::single_problem("only_baseline", name))),
         );
     }
@@ -309,11 +275,7 @@ pub fn element_checks(report: &CompareReport, sources: &[MemberSource]) -> Vec<E
     for entry in &report.unkeyable_baseline {
         let name = strip_note(entry);
         checks.push(
-            ElementCheck::new(
-                grade::UNKEYABLE_BASELINE,
-                name.to_string(),
-                noun_from_name(name),
-            )
+            ElementCheck::new(grade::UNKEYABLE_BASELINE, name.to_string(), noun_from_name(name))
             .with_problem(Some(report::single_problem("unkeyable_baseline", entry))),
         );
     }
@@ -326,11 +288,7 @@ pub fn element_checks(report: &CompareReport, sources: &[MemberSource]) -> Vec<E
         &index,
     );
     for name in &report.centreline_only_baseline {
-        let mut check = ElementCheck::new(
-            grade::CENTRELINE_ONLY,
-            name.trim().to_string(),
-            noun_from_name(name),
-        );
+        let mut check = ElementCheck::new(grade::CENTRELINE_ONLY, name.trim().to_string(), noun_from_name(name));
         check.reason_kind = reason::CENTRELINE_ONLY.to_string();
         check.reason = reason::CENTRELINE_ONLY_TEXT.to_string();
         check.severity = reason::INFO.to_string();
@@ -440,7 +398,6 @@ fn container_row_check(
 
 /// 只在基准一侧、还没有 refno 的那几条按显示名找回来。`resolve` 收一组名字、回同样多的出处
 /// （解不出的给 `None`）。返回 `(解出的条数, 没解出的条数)`；`resolve` 整个失败时这几条保持没解出，
-/// 原因在 `Err` 里，结果照样能入库。
 pub fn resolve_baseline_side(
     checks: &mut [ElementCheck],
     resolve: impl FnOnce(&[String]) -> Result<Vec<Option<MemberSource>>, String>,
@@ -458,11 +415,7 @@ pub fn resolve_baseline_side(
     let resolved = resolve(&names)
         .map_err(|error| format!("{} 个基准成员的 refno 没有解出来：{error}", names.len()))?;
     if resolved.len() != names.len() {
-        return Err(format!(
-            "按名字解 refno 给回 {} 条，问的是 {} 条",
-            resolved.len(),
-            names.len()
-        ));
+        return Err(format!("按名字解 refno 给回 {} 条，问的是 {} 条", resolved.len(), names.len()));
     }
     let mut found = 0usize;
     for (at, source) in pending.iter().zip(resolved) {
@@ -552,10 +505,7 @@ fn write_compact(path: &Path, value: &impl Serialize) -> Result<(), String> {
 pub(crate) fn write_checks(dir: &Path, checks: &[ElementCheck]) -> Result<(), String> {
     write_compact(
         &dir.join(ELEMENTS_FILE),
-        &ElementsFileOut {
-            version: ELEMENTS_FILE_VERSION,
-            rows: checks,
-        },
+        &ElementsFileOut { version: ELEMENTS_FILE_VERSION, rows: checks, },
     )
 }
 
@@ -571,11 +521,7 @@ pub(crate) fn read_checks(dir: &Path) -> Result<Option<Vec<ElementCheck>>, Strin
     let file: ElementsFileIn = serde_json::from_reader(reader)
         .map_err(|error| format!("解析 {} 失败：{error}", path.display()))?;
     if file.version != ELEMENTS_FILE_VERSION {
-        return Err(format!(
-            "{} 的版本是 {}，这个程序认的是 {ELEMENTS_FILE_VERSION}",
-            path.display(),
-            file.version
-        ));
+        return Err(format!("{} 的版本是 {}，这个程序认的是 {ELEMENTS_FILE_VERSION}", path.display(), file.version));
     }
     Ok(Some(file.rows))
 }
@@ -631,25 +577,20 @@ mod tests {
         }
     }
 
-    /// 一份真报告（同一份 RVM 自比对，全部配上）：每一对一条，refno 按成员路径接回来；各档条数与判色
-    /// 的计数逐格相同；通过的件没有原因。
     #[test]
     fn every_paired_member_gets_a_row_with_its_refno_and_the_rows_add_up_to_the_counts() {
         let fixture = rvm("1RCV0101-B1.rvm");
         let report = e3d_model::rvm_compare::compare_rvm_files(&fixture, &fixture).unwrap();
         let judgement = judge_report_full(&report);
         assert!(judgement.counts.both > 0);
-        // 生成侧每个成员给一个编出来的 refno：第 i 对是 9/<i+1>。
         let sources: Vec<MemberSource> = report
             .pairs
             .iter()
             .enumerate()
             .map(|(at, pair)| source(&pair.refno, &format!("9/{}", at + 1), "ELBO"))
             .collect();
-
         let checks = element_checks(&report, &sources);
         assert_eq!(counts_of(&checks), judgement.counts);
-        // 配上的件排在最前、与报告同序（这份夹具没有并成一件的容器）。
         let paired = &checks[..report.pairs.len()];
         for (at, (check, pair)) in paired.iter().zip(&report.pairs).enumerate() {
             assert_eq!(check.refno.as_deref(), Some(format!("9/{}", at + 1).as_str()));
@@ -658,39 +599,23 @@ mod tests {
             assert_eq!(check.noun, "ELBO", "名词取出处给的，不是报告里读不出来的空串");
             assert_eq!(check.baseline_aabb, Some(pair.baseline_aabb));
             assert_eq!(check.aabb_frame.as_deref(), Some(pair.comparison_frame));
-            assert_eq!(
-                check.significant_max_axis_delta_mm,
-                pair.significant_max_axis_delta_mm
-            );
+            assert_eq!(check.significant_max_axis_delta_mm, pair.significant_max_axis_delta_mm);
             assert!(check.passed() && check.severity == SEVERITY_OK);
             assert!(check.reason_kind.is_empty() && check.reason.is_empty());
         }
-
-        // 出处一条都没有（老产物目录）：行照样全，只是 refno 空着、名字从成员路径还原。
         let bare = element_checks(&report, &[]);
         assert_eq!(counts_of(&bare), judgement.counts);
         assert!(bare.iter().all(|check| check.refno.is_none()));
         assert!(bare.iter().all(|check| !check.name.starts_with("/GENERATED/")));
     }
 
-    /// 两份不相干的 RVM：全是单侧件与发不出主键的件。每条差异都有对应的构件行，原因与差异行逐字相同；
-    /// 只在生成侧的按成员路径接回 refno，只在基准侧的等按名字解。
     #[test]
     fn one_sided_members_get_rows_whose_reasons_match_the_mismatch_rows() {
-        let report = e3d_model::rvm_compare::compare_rvm_files(
-            &rvm("1RCV0101-B1.rvm"),
-            &rvm("1RS-WF03-W-C-RR001.rvm"),
-        )
+        let report = e3d_model::rvm_compare::compare_rvm_files(&rvm("1RCV0101-B1.rvm"), &rvm("1RS-WF03-W-C-RR001.rvm"))
         .unwrap();
         let judgement = judge_report_full(&report);
-        assert_eq!(
-            report.only_generated_members.len(),
-            report.only_generated.len()
-        );
-        assert_eq!(
-            report.unkeyable_generated_members.len(),
-            report.unkeyable_generated.len()
-        );
+        assert_eq!(report.only_generated_members.len(), report.only_generated.len());
+        assert_eq!(report.unkeyable_generated_members.len(), report.unkeyable_generated.len());
         assert!(!report.only_generated.is_empty() || !report.unkeyable_generated.is_empty());
         for (entry, member) in report
             .only_generated
@@ -706,10 +631,8 @@ mod tests {
             .enumerate()
             .map(|(at, path)| source(path, &format!("7/{}", at + 1), "PANE"))
             .collect();
-
         let checks = element_checks(&report, &sources);
         assert_eq!(counts_of(&checks), judgement.counts);
-        // 每条构件行的原因与同一件的差异行逐字相同（差异清单与构件清单同序；只记账的中心线不在差异清单里）。
         let problems: Vec<&ElementCheck> = checks
             .iter()
             .filter(|check| check.severity != SEVERITY_OK && check.severity != reason::INFO)
@@ -819,8 +742,6 @@ mod tests {
         }
     }
 
-    /// 隐式管身记在属主（BRAN）名下、带管号；超差的那一件带上与差异行相同的原因；种类不一致的件
-    /// 包围盒照样算通过、单标 `warning`；只画中心线的不进判据。
     #[test]
     fn derived_tubes_sit_under_their_owner_and_problem_rows_carry_the_reason() {
         let mut off = pair("ELBO 1 /B1", "/GENERATED/ELBO 1 of BRAN /B1", "off");
@@ -841,7 +762,6 @@ mod tests {
             tube_source("/GENERATED/TUBI 1 of BRAN /B1", "1/20", 1),
         ];
         let judgement = judge_report_full(&report);
-
         let checks = element_checks(&report, &sources);
         assert_eq!(counts_of(&checks), judgement.counts);
         let [off, kinds, tube, line] = checks.as_slice() else {
@@ -852,13 +772,11 @@ mod tests {
         assert_eq!(off.reason_kind, reason::AABB_SHIFTED);
         assert_eq!(off.reason, judgement.mismatches[0].reason);
         assert_eq!(off.severity, reason::ERROR);
-
         assert_eq!(kinds.name, "/NUT");
         assert!(kinds.passed(), "包围盒在容差内");
         assert_eq!(kinds.kind_match, Some(false));
         assert_eq!(kinds.severity, reason::WARNING);
         assert_eq!(kinds.reason_kind, judgement.mismatches[1].reason_kind);
-
         assert_eq!(tube.refno.as_deref(), Some("1/20"), "记在属主名下");
         let derived = tube.derived.as_ref().expect("派生件");
         assert_eq!(derived.kind, "implied_tube");
@@ -866,7 +784,6 @@ mod tests {
         assert_eq!(derived.from.as_deref(), Some("1/100"));
         assert_eq!(tube.noun, "TUBI");
         assert_eq!(tube.pair_key.as_deref(), Some("TUBI 2 /B1 ↔ TUBI 1 /B1"));
-
         assert_eq!(line.grade, grade::CENTRELINE_ONLY);
         assert_eq!(line.noun, "SNOD");
         assert_eq!(line.severity, reason::INFO);
@@ -874,8 +791,6 @@ mod tests {
         assert!(line.passed() && line.refno.is_none());
     }
 
-    /// E3D 把隐式管写在容器那一组里时：整组一条（记在容器名下），组内每一根、E3D 多画的每一条记录各一条，
-    /// 档名带 `container_` 前缀，条数与 `counts` 的三格对得上。
     #[test]
     fn a_merged_container_gets_a_group_row_plus_one_row_per_tube_and_record() {
         let mut group = pair("BRAN /B1", "BRAN /B1 名下的隐式管", "off");
@@ -907,13 +822,7 @@ mod tests {
             },
         ];
         group.container_tubes = Some(ContainerTubeReport {
-            tally: ContainerTubeTally {
-                exact: 1,
-                chord: 0,
-                off: 1,
-                only_baseline: 1,
-                only_generated: 1,
-            },
+            tally: ContainerTubeTally { exact: 1, chord: 0, off: 1, only_baseline: 1, only_generated: 1, },
             rows,
         });
         let report = report_of(vec![group]);
@@ -922,7 +831,6 @@ mod tests {
             .collect();
         let judgement = judge_report_full(&report);
         assert_eq!(judgement.counts.container_off, 1);
-
         let checks = element_checks(&report, &sources);
         assert_eq!(counts_of(&checks), judgement.counts);
         let grades: Vec<&str> = checks.iter().map(|check| check.grade.as_str()).collect();
@@ -945,7 +853,6 @@ mod tests {
         assert_eq!((record.kind.as_str(), record.ordinal), (DERIVED_CONTAINER_RECORD, 3));
         assert_eq!(checks[3].reason_kind, reason::CONTAINER_TUBE_MISSING);
         assert_eq!(checks[4].reason_kind, reason::CONTAINER_TUBE_EXTRA);
-        // 四条有问题的构件行（整组 + 三行）与差异行一一对应。
         let problems = checks
             .iter()
             .filter(|check| check.severity != SEVERITY_OK)
@@ -953,8 +860,6 @@ mod tests {
         assert_eq!(problems, judgement.mismatches.len());
     }
 
-    /// 基准侧的几条按名字解：解出的填上 refno / 名词 / 派生标记，解不出的保持空着；解析整个失败时
-    /// 一条都不动，原因报回来。生成侧没接上出处的不拿去问名字。
     #[test]
     fn baseline_side_rows_are_resolved_by_name_and_the_rest_stay_unresolved() {
         let mut report = report_of(vec![pair(" /A", "/GENERATED/A", "exact")]);
@@ -970,7 +875,6 @@ mod tests {
         let mut checks = element_checks(&report, &[]);
         assert_eq!(checks[1].noun, "BOX");
         assert_eq!(checks[2].noun, "TUBI");
-
         let mut asked = Vec::new();
         let outcome = resolve_baseline_side(&mut checks, |names| {
             asked = names.to_vec();
@@ -982,10 +886,7 @@ mod tests {
             ])
         });
         assert_eq!(outcome, Ok((3, 1)));
-        assert_eq!(
-            asked,
-            ["BOX 2 of EQUIPMENT /E1", "TUBE 3 of BRANCH /B1", "/GONE", "/NAMED"]
-        );
+        assert_eq!(asked, ["BOX 2 of EQUIPMENT /E1", "TUBE 3 of BRANCH /B1", "/GONE", "/NAMED"]);
         assert_eq!(checks[0].refno, None, "生成侧没有出处的不问名字");
         assert_eq!(checks[1].refno.as_deref(), Some("1/12"));
         assert_eq!(checks[1].name, "BOX 2 of EQUIPMENT /E1", "名字保持 E3D 写的那个");
@@ -996,8 +897,6 @@ mod tests {
         assert_eq!(checks[4].name, "/X");
         assert_eq!(checks[5].refno.as_deref(), Some("1/40"));
         assert_eq!(checks[5].noun, "EQUI");
-
-        // 已经都解过了：不再问。
         assert_eq!(
             resolve_baseline_side(&mut checks, |names| Ok(vec![None; names.len()])),
             Ok((0, 1))
@@ -1008,13 +907,9 @@ mod tests {
         assert!(fresh.iter().all(|check| check.refno.is_none()));
     }
 
-    /// 同一个成员路径指向两个不同元素时两个都不认；指向同一个元素（重复登记）照认。
     #[test]
     fn an_ambiguous_member_path_is_left_unresolved() {
-        let report = report_of(vec![
-            pair("BOX 1", "/GENERATED/BOX 1", "exact"),
-            pair(" /A", "/GENERATED/A", "exact"),
-        ]);
+        let report = report_of(vec![pair("BOX 1", "/GENERATED/BOX 1", "exact"), pair(" /A", "/GENERATED/A", "exact"),]);
         let sources = vec![
             source("/GENERATED/BOX 1", "1/1", "BOX"),
             source("/GENERATED/BOX 1", "1/2", "BOX"),
@@ -1034,7 +929,6 @@ mod tests {
         std::fs::create_dir_all(dir.join("ours")).unwrap();
         assert_eq!(read_checks(&dir), Ok(None));
         assert_eq!(read_sources(&dir), Ok(Vec::new()));
-
         let report = report_of(vec![pair("TUBI 1 /B1", "/GENERATED/TUBI 1 of BRAN /B1", "chord")]);
         let sources = vec![tube_source("/GENERATED/TUBI 1 of BRAN /B1", "1/20", 1)];
         let checks = element_checks(&report, &sources);
@@ -1042,10 +936,8 @@ mod tests {
         write_sources(&dir, &sources).unwrap();
         assert_eq!(read_checks(&dir), Ok(Some(checks)));
         assert_eq!(read_sources(&dir), Ok(sources));
-        // 紧凑 JSON、没值的格不写：通过的一行不带 reason / severity 之外的空格。
         let text = std::fs::read_to_string(dir.join(ELEMENTS_FILE)).unwrap();
         assert!(!text.contains('\n') && !text.contains("reason_kind"), "{text}");
-
         std::fs::write(dir.join(ELEMENTS_FILE), b"{\"version\":99,\"rows\":[]}").unwrap();
         assert!(read_checks(&dir).unwrap_err().contains("版本"));
         let _ = std::fs::remove_dir_all(&dir);

@@ -1,12 +1,5 @@
 //! Always-on coarse-grained progress journal, independent of the optional logger.
-use std::{
-    io::Write,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
-};
+use std::{ io::Write, sync::{ Mutex, atomic::{AtomicU64, Ordering}, }, time::Instant, };
 static LOCK: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 const LIMIT: u64 = 10 * 1024 * 1024;
@@ -58,10 +51,7 @@ fn append(path: &std::path::Path, line: &[u8]) -> std::io::Result<()> {
         }
         std::fs::rename(path, previous)?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(line)?;
     file.write_all(b"\n")?;
     file.flush()
@@ -82,9 +72,7 @@ pub fn event(id: u64, stage: &str, detail: &str) {
         id,
         detail.replace('\n', " ").replace('\r', " ")
     );
-    let _lock = LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(error) = append(
         std::path::Path::new("logs/process-events.jsonl"),
         line.as_bytes(),
@@ -99,28 +87,14 @@ pub struct Operation {
     finished: bool,
 }
 impl Operation {
-    pub fn id(&self) -> u64 {
-        self.id
-    }
+    pub fn id(&self) -> u64 { self.id }
     pub fn begin(stage: &str, detail: impl AsRef<str>) -> Self {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         event(id, stage, detail.as_ref());
-        Self {
-            id,
-            started: Instant::now(),
-            finished: false,
-        }
+        Self { id, started: Instant::now(), finished: false, }
     }
     pub fn stage(&self, stage: &str, detail: impl AsRef<str>) {
-        event(
-            self.id,
-            stage,
-            &format!(
-                "elapsed_ms={} {}",
-                self.started.elapsed().as_millis(),
-                detail.as_ref()
-            ),
-        );
+        event(self.id, stage, &format!("elapsed_ms={} {}", self.started.elapsed().as_millis(), detail.as_ref()));
     }
     pub fn finish(&mut self, outcome: impl AsRef<str>) {
         self.stage("finished", outcome);
@@ -130,10 +104,7 @@ impl Operation {
 impl Drop for Operation {
     fn drop(&mut self) {
         if !self.finished {
-            self.stage(
-                "interrupted",
-                "scope exited before completion (error, cancellation or unwind)",
-            );
+            self.stage("interrupted", "scope exited before completion (error, cancellation or unwind)");
         }
     }
 }
@@ -141,28 +112,18 @@ impl Drop for Operation {
 // ---- Crash forensics (GitHub #78) ----
 // Windows reports every abort as 0xC0000409 (`__fastfail`), so the exit code says no more than "aborted". The
 // fault offset says which kind of abort and nothing else: within one build every allocation failure dies at the
-// same instruction whatever was being allocated, an explicit `process::abort()` at another one, and the C
-// runtime's `abort()` (native C/C++ code, or a Rust panic raised while another one is unwinding) inside
 // ucrtbase.dll. None of them points at the code that was running; the test
 // `each_way_of_aborting_looks_the_same_from_outside` below shows all four, and
 // `a_stack_overflow_does_not_look_like_an_abort` the death that does have an exit code of its own (0xC00000FD).
-//
-// The hooks below run on the failing thread just before the process dies and leave one line naming the thread, the
 // generation root it was working on, the last journal stage and the process memory. They do not allocate: the
-// allocation-failure hook runs with the allocator already refusing. An explicit `process::abort()` reaches no hook
-// and leaves no line.
-//
 // The line also carries how much commit the whole machine had left. Every 0xC0000409 of a release build that could
-// be traced back (2026-10-16 / 10-19, see docs/analysis/2026-11-12-issue78-crash-root-cause.md) was an allocation of
 // a megabyte or two failing while Windows itself was reporting the machine out of virtual memory, with other
 // programs holding most of it. `commit_mb` against `sys_commit_free_mb` tells that case (the process is a
 // bystander) from a process that ate the memory itself.
 
 static LAST_STAGE: Mutex<([u8; 160], usize)> = Mutex::new(([0; 160], 0));
 static CRASH_NOTES: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
-thread_local! {
-    static CURRENT_ROOT: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
-}
+thread_local! { static CURRENT_ROOT: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) }; }
 
 fn remember_stage(id: u64, stage: &str, detail: &str) {
     use std::fmt::Write as _;
@@ -217,9 +178,7 @@ impl NoteLine {
         }
     }
 
-    fn bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
+    fn bytes(&self) -> &[u8] { &self.buf[..self.len] }
 }
 impl std::fmt::Write for NoteLine {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
@@ -245,9 +204,7 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
 pub(crate) fn process_memory() -> (usize, usize) {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::ProcessStatus::{
-            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-        };
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -260,7 +217,6 @@ pub(crate) fn process_memory() -> (usize, usize) {
 
 /// `(commit limit, commit still available, physical memory still available)` of the whole machine, in bytes;
 /// zeros where the platform query is not wired. One call into a struct on the stack, so it is safe with the
-/// allocator refusing.
 fn system_memory() -> (u64, u64, u64) {
     #[cfg(windows)]
     {
@@ -268,11 +224,7 @@ fn system_memory() -> (u64, u64, u64) {
         let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
-            return (
-                status.ullTotalPageFile,
-                status.ullAvailPageFile,
-                status.ullAvailPhys,
-            );
+            return (status.ullTotalPageFile, status.ullAvailPageFile, status.ullAvailPhys);
         }
     }
     (0, 0, 0)
@@ -316,10 +268,7 @@ fn crash_note(kind: &str, extra: std::fmt::Arguments<'_>) {
 }
 
 fn alloc_failed(layout: std::alloc::Layout) {
-    crash_note(
-        "alloc_failed",
-        format_args!("memory allocation of {} bytes failed", layout.size()),
-    );
+    crash_note("alloc_failed", format_args!("memory allocation of {} bytes failed", layout.size()));
 }
 
 #[cfg(windows)]
@@ -382,10 +331,7 @@ pub fn install_crash_handlers() {
     #[cfg(windows)]
     unsafe {
         const SIGABRT: i32 = 22;
-        windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(
-            1,
-            Some(first_chance_note),
-        );
+        windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(first_chance_note));
         signal(SIGABRT, native_abort_note as usize);
     }
 }
@@ -408,10 +354,7 @@ pub fn install_panic_hook() {
             "backtrace":std::backtrace::Backtrace::force_capture().to_string()}).to_string();
         eprintln!("[process] {line}");
         if let Ok(_lock) = LOCK.try_lock() {
-            let _ = append(
-                std::path::Path::new("logs/process-events.jsonl"),
-                line.as_bytes(),
-            );
+            let _ = append(std::path::Path::new("logs/process-events.jsonl"), line.as_bytes());
         }
         previous(info);
     }));
@@ -431,12 +374,7 @@ mod tests {
         for line in text.lines() {
             serde_json::from_str::<serde_json::Value>(line).unwrap();
         }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(LIMIT)
-            .unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(LIMIT).unwrap();
         append(&path, br#"{"stage":"next"}"#).unwrap();
         assert!(path.with_extension("jsonl.1").exists());
         assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 1);
@@ -449,16 +387,10 @@ mod tests {
         assert_eq!(console_label("custom"), "custom");
     }
 
-    /// GitHub #78：发布包那几次「同偏移连续崩」，事后查实每一次都是整机可提交内存用尽时一两兆的分配失败。
-    /// 笔记里要有整机还剩多少，才分得清进程是被牵连的，还是自己把内存吃光的。
     #[test]
     fn a_crash_note_says_how_much_memory_the_machine_had_left() {
         let mut line = NoteLine::default();
-        render_crash_note(
-            &mut line,
-            "alloc_failed",
-            format_args!("memory allocation of {} bytes failed", 1_671_856),
-        );
+        render_crash_note(&mut line, "alloc_failed", format_args!("memory allocation of {} bytes failed", 1_671_856));
         let text = std::str::from_utf8(line.bytes()).unwrap();
         assert!(text.starts_with("[crash] unix_ms="), "{text}");
         assert!(
@@ -472,7 +404,6 @@ mod tests {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or_else(|| panic!("{name} missing in {text}"))
         };
-        // 进程自己的两个数还在，整机的三个数是新加的。
         field("working_set_mb=");
         field("commit_mb=");
         let free = field("sys_commit_free_mb=");
@@ -484,7 +415,6 @@ mod tests {
         }
     }
 
-    /// 写满了也要收行：否则下一条笔记会接在这一条后面；截断不落在一个汉字中间。
     #[test]
     fn an_overlong_crash_note_still_ends_its_line_on_a_character_boundary() {
         use std::fmt::Write as _;
@@ -498,7 +428,6 @@ mod tests {
         assert!(text.ends_with("根\n"));
         assert_eq!(text.matches('\n').count(), 1);
         assert!(line.len < line.buf.len());
-        // 收过行之后再写、再收，写到头为止，不越界。
         for _ in 0..4 {
             let _ = line.write_str("tail");
             line.end();
@@ -509,21 +438,13 @@ mod tests {
     /// 起子进程用的环境变量：值是要它怎么死。
     #[cfg(windows)]
     const DEATH_DEMO: &str = "AIOS_DEATH_DEMO";
-    /// 两处分配要的大小：远超任何机器的提交上限，系统一口回绝，不真的占内存。
     #[cfg(windows)]
     const DEMO_VEC_BYTES: usize = 1 << 46;
     #[cfg(windows)]
     const DEMO_RAW_BYTES: usize = 3 << 44;
 
-    /// 手动演示（GitHub #78）：进程在 Windows 上自己 abort——分配失败、直接 `abort()`、展开途中再 panic——
     /// 从外面看退出码都是 `0xC0000409`，光凭它分不出是哪一种。分得出的是两样：崩溃笔记（分配失败一条
-    /// `alloc_failed`，展开途中再 panic 经 C 运行库的 `abort()` 一条 `abort`，直接 `abort()` 没有），和系统事件
-    /// 日志里的出错偏移（两处不同的分配失败同一个偏移，直接 `abort()` 另一个，C 运行库的落在 ucrtbase.dll 里）。
-    /// 每种方式真的弄死一个子进程，所以不随整套跑：
     /// `cargo test --lib -- --ignored --exact process_diagnostics::tests::each_way_of_aborting_looks_the_same_from_outside --nocapture`
-    /// 在普通控制台里跑，事件日志里各留一条应用崩溃（`scripts/Get-CrashEvidence.ps1 -Days 1 -Process '^aios_database-'`
-    /// 看偏移）；从 IDE / 代理的终端里跑什么都不留——那里起的进程继承了「崩了不上报」的错误模式，后端要是
-    /// 这么起的，崩了事件日志里同样没有，只有崩溃笔记和 stderr。
     #[cfg(windows)]
     #[test]
     #[ignore = "手动演示：真的弄死四个子进程"]
@@ -547,12 +468,9 @@ mod tests {
                     let failed = format!("memory allocation of {bytes} bytes failed\n");
                     assert!(death.notes.ends_with(&failed), "{way}\n{}", death.notes);
                 }
-                // 展开途中再 panic，由 C++ 运行库 terminate 到 C 运行库的 `abort()`，走 SIGABRT。
                 "panic-while-unwinding" => death.assert_one_note(way, "abort"),
-                // `process::abort()` 是一条 `__fastfail`，不过任何进程内的处理函数。
                 _ => assert!(death.notes.is_empty(), "{way}\n{}", death.notes),
             }
-            // 第一次 panic 由 panic 钩子记进了进程日志；别的死法进程日志里什么都没有。
             assert_eq!(
                 death.panic_lines > 0,
                 way == "panic-while-unwinding",
@@ -563,7 +481,6 @@ mod tests {
     }
 
     /// 对照（GitHub #78 起初怀疑过栈溢出）：栈溢出从外面看不是 abort——退出码是它自己的 `0xC00000FD`，崩溃笔记是
-    /// `stack_overflow`。这条笔记是在溢出的那个线程剩下的一点栈上写的，演示也顺带看着它写得出来。跑法同上，换个测试名。
     #[cfg(windows)]
     #[test]
     #[ignore = "手动演示：真的弄死一个子进程"]
@@ -582,20 +499,16 @@ mod tests {
         assert_eq!(death.panic_lines, 0, "{}", death.stderr);
     }
 
-    /// 一个子进程按指定的方式死掉之后，从外面看得到的东西。
     #[cfg(windows)]
     struct Death {
         exit_code: Option<u32>,
         stderr: String,
-        /// `logs/crash-notes.log` 的全文。
         notes: String,
-        /// 进程日志里 panic 钩子记下的行数。
         panic_lines: usize,
     }
 
     #[cfg(windows)]
     impl Death {
-        /// 恰好一条笔记：收了行，是 `kind` 这一类，带整机内存余量，stderr 里也有一份。
         fn assert_one_note(&self, way: &str, kind: &str) {
             let notes = &self.notes;
             assert_eq!(notes.lines().count(), 1, "{way}\n{notes}");
@@ -610,25 +523,15 @@ mod tests {
         }
     }
 
-    /// 把本测试程序再起一份，让它按 `way` 把自己弄死（`die_the_way_the_parent_asks`），收回它留下的东西。
     #[cfg(windows)]
     fn die_in_a_child(way: &str) -> Death {
         let dir = tempfile::tempdir().unwrap();
         let stderr_path = dir.path().join("stderr.txt");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "process_diagnostics::tests::die_the_way_the_parent_asks",
-                "--nocapture",
-            ])
+            .args(["--ignored", "--exact", "process_diagnostics::tests::die_the_way_the_parent_asks", "--nocapture",])
             .env(DEATH_DEMO, way)
             .current_dir(dir.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(&stderr_path).unwrap())
-            .spawn()
-            .unwrap();
-        // 机器上要是配了崩溃弹框，子进程会停在那儿等人点：两分钟不退就杀掉，不让演示挂住。
+            .stdout(std::process::Stdio::null()).stderr(std::fs::File::create(&stderr_path).unwrap()).spawn().unwrap();
         let started = Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -643,8 +546,7 @@ mod tests {
         let death = Death {
             exit_code: status.code().map(|code| code as u32),
             stderr: String::from_utf8_lossy(&std::fs::read(&stderr_path).unwrap()).into_owned(),
-            notes: std::fs::read_to_string(dir.path().join("logs/crash-notes.log"))
-                .unwrap_or_default(),
+            notes: std::fs::read_to_string(dir.path().join("logs/crash-notes.log")).unwrap_or_default(),
             panic_lines: std::fs::read_to_string(dir.path().join("logs/process-events.jsonl"))
                 .unwrap_or_default()
                 .lines()
@@ -688,7 +590,6 @@ mod tests {
             },
             "abort" => std::process::abort(),
             "stack-overflow" => {
-                // 每一层都留一块真的用到的局部数组，递归压不平，栈一定用完。
                 fn dig(depth: u64) -> u64 {
                     let pad = std::hint::black_box([depth; 64]);
                     if depth == u64::MAX {

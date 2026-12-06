@@ -1,30 +1,8 @@
 //! 快照（RVM 基准） vs SurrealDB（本仓生成结果）三层对拍。
-//!
 //! L1 成员清单：按真实 refno join，输出 matched / missing_in_gen / extra_in_gen。
-//! L2 几何构成：两侧几何数量与类型分布——**信息项，不判红灯**，原因见下。
-//! L3 空间级：world 平移和成员 AABB 都参与判定。成员 AABB 只在**窄口径**基准
-//! （`repre insu/obst off`）下可判——宽口径把保温与障碍/预留体一并写进 RVM，
-//! 生成侧有意不产出它们，两边比的不是同一个东西。口径由快照的
-//! [`ExportScope`] 声明并在这里强制校验，不再只是一句注释：它曾经只是注释，
 //! 而夹具恰好是宽口径导的，于是一个电缆槽 100mm 的预留净空被报成了几何缺陷。
-//!
-//! 为什么 L2 只能是信息项：两侧的几何表达根本不是一套。RVM 是 E3D 为渲染
 //! 做的原语分解（Cylinder / CircularTorus / Snout…），生成侧 `inst_geo.param`
-//! 是 catalogue 参数化几何（实测 BEND 的可见几何是 `PrimExtrusion` 拉伸体）。
-//! 同一个 BEND，RVM 给 3 个原语，生成侧给 6 个可见几何 + 若干 CataNeg，
-//! 逐参数比对没有共同基准。判定因此落在 L1（成员在不在）与 L3（位置和尺寸对不对）。
-//!
-//! 身份从哪来：快照里只有配了 `.att` 的那份带 refno（ATT 里只有**未命名元素**才写
-//! `NAME:= =ref0/ref1`）。其余的在这里连着库现解——见 [`super::resolve`]。隐式管段
 //! （`FTUBE n of BRANCH /x`）在 PDMS 里不是元素，落在 `tubi_relate` 上，单独一条路。
-//!
-//! L4 表面：世界姿态的判据。**不是**拿图元变换比旋转矩阵——RVM 的 CNTB 记录只写平移，
-//! 成员的世界姿态只能从它的图元变换里反推，而两侧的图元分解根本不是一套（同一个 BEND，
-//! RVM 给 3 个原语，生成侧给 6 个可见几何 + 若干 CataNeg）：按图元集比姿态会把**分解差异**
-//! 报成**姿态错误**，正是「一个口径分歧看上去像三十五个几何缺陷」的同一种错法。
-//! 用的是 [`super::mesh_compare`] 的**双向表面距离**（两侧统一到世界 mm、与三角化无关）：
-//! 姿态错了表面距离必然爆掉，而且它不需要图元一一对应。给了 `--rvm` 才跑；不给就把
-//! `world_rotation` 留在 `unsupported_checks` 上——没量就是没量，不许默认放行。
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -57,15 +35,8 @@ pub struct CompareOptions {
     /// RVM 原件。给了才做 L4 表面对拍（快照里只有 AABB，没有面）。
     pub rvm_path: Option<PathBuf>,
     /// 双向表面距离的 p95 容差（mm）。
-    ///
-    /// **不是 1mm**：两侧都是有限三角化，E3D FacetGroup 的弦误差就是判定地板，
-    /// 1mm 量的是三角化精度而不是几何。12mm 取自 `mesh_wall_live` 的实测门限
-    /// （`GEN_TO_RVM_P95_TOL` / `P95_TOL_MM`，见 `docs/2026-08-12_live-test-ledger.md`）。
     pub tol_surface_p95_mm: f64,
     /// 双向表面距离的 Hausdorff 容差（mm）。p95 管「整体贴不贴」，Hausdorff 管
-    /// 「有没有一处离谱」——开孔、多出/缺失的一块板只影响极少数采样点，p95 完全看不见
-    /// （1RS-WF03 的 GWALL 实测 p95 0.001 mm、Hausdorff 2,010 mm）。
-    /// 30 取自 `mesh_wall_live` 的实测门限。
     pub tol_surface_hausdorff_mm: f64,
     pub report_path: PathBuf,
     pub verbose: bool,
@@ -93,7 +64,6 @@ pub struct CompareSummary {
     /// Obstruction / Insulation 桶，按约定豁免 missing 判定。
     pub exempt_geo_type: usize,
     /// RVM 侧只有 `Line` 中心线、没有任何表面：E3D 自己就没画实体，生成侧没有实例是
-    /// 两边一致，不判缺件。
     pub exempt_centreline_only: usize,
     pub translation_compared: usize,
     pub translation_mismatch: usize,
@@ -105,7 +75,6 @@ pub struct CompareSummary {
     pub surface_compared: usize,
     pub surface_mismatch: usize,
     /// 匹配上了、但两侧至少一侧建不出网格，姿态因此没判到（隐式管段没有 `pe` 行，
-    /// 也落在这里）。**不是豁免**：没量到就不能 PASS。
     pub surface_unavailable: usize,
     pub max_surface_p95_mm: f64,
     pub max_surface_hausdorff_mm: f64,
@@ -115,7 +84,6 @@ pub struct CompareSummary {
 impl CompareSummary {
     pub fn passed(&self) -> bool {
         // 口径不对时下面的 aabb_compared 本来就凑不满，但那是「顺带不成立」；
-        // 显式写出来，是因为它是判定资格问题，不该靠计数巧合来兜。
         self.baseline_scope.allows_aabb_verdict()
             && self.compared > 0
             && self.matched == self.compared
@@ -128,7 +96,6 @@ impl CompareSummary {
             && self.translation_mismatch == 0
             && self.aabb_mismatch == 0
             // L4：姿态那一格。每个匹配上的成员都得真比过表面——`surface_unavailable`
-            // 是「没量到」，与「量了都对」不能共用一个退出码。
             && self.surface_compared == self.matched
             && self.surface_unavailable == 0
             && self.surface_mismatch == 0
@@ -213,12 +180,8 @@ fn inst_relate_key(refno: &str) -> String {
 }
 
 /// 一条 BRANCH 的隐式管段，按 E3D 数 `FTUBE n` 的那个次序排好。
-///
 /// `tubi_relate` 的 id 是 `[pe:{leave}, slot]`——`leave` 是这根管段**离开**的那个元件，
-/// 不是 BRANCH。所以一条 BRANCH 的管段要从「BRANCH 本身 + 它的成员」逐个顶点问出边
 /// （`pe:X->tubi_relate` 走 `in` 的索引；`WHERE in = pe:X` 会整表扫），再按
-/// 「leave 在成员表里的位置，其次 slot」排序：头管段的 leave 是 BRANCH 自己，排最前，
-/// 之后依次是各元件流出的那一根——正是 E3D 的编号次序。
 async fn load_branch_tubes(
     db: &Surreal<Any>,
     index: &SubtreeIndex,
@@ -317,7 +280,6 @@ async fn load_gen_side(
 // ───────────────────────────── 对拍主流程 ─────────────────────────────
 
 /// L4 的 RVM 侧：按 group 名归并的世界 mm 三角网格。`manifold` 关掉时生成侧建不出网格，
-/// 这一层整个不跑（`world_rotation` 留在未支持名单上）。
 #[cfg(feature = "manifold")]
 fn load_rvm_meshes(
     rvm_path: Option<&Path>,
@@ -361,7 +323,6 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
         .as_deref()
         .context("快照没有 root_name，无法枚举生成侧子树")?;
     // 根 refno：快照带了就用（`--root-refno` 或 ATT），没带就按名字在库里找一次。
-    // 这是整轮唯一一次全表扫；子树进了内存之后所有身份解析都不再碰库。
     let root_refno = match snapshot
         .members
         .iter()
@@ -387,7 +348,6 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
     let mut summary = CompareSummary {
         baseline_scope: snapshot.meta.export_scope,
         // 姿态由 L4 表面对拍判；没给 `--rvm`（或没有 `manifold`）就是没量到，
-        // 那时 `world_rotation` 仍然挂在未支持名单上阻止 PASS。
         unsupported_checks: match rvm_meshes.is_some() {
             true => Vec::new(),
             false => vec!["world_rotation".into()],
@@ -399,7 +359,6 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
     let mut geo_kind_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     // 先把全部成员的身份定下来（包括豁免的那些）：`extra_in_gen` 要拿「RVM 认识的
-    // refno 全集」去减，漏掉豁免成员会把它们的实例误报成生成侧多出来的。
     let identities: Vec<Option<(Resolved, ResolvedFrom)>> = snapshot
         .members
         .iter()
@@ -431,10 +390,7 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
         }
 
         // RVM 只给了中心线：`Line` 没有表面（`mesh_compare::add_geometry` 同样跳过它），
-        // 说明 **E3D 自己也没画实体**——SCTN 无 SPRE / 截面一个成员都出不了形状时它就只画
         // 中心线（`e3d-model::elmodl::section_body` 的 `CentrelineOnly` 臂，理由逐条写着）。
-        // 这种成员生成侧没有实例是**两边一致**，不是缺件。
-        // `1RX03-MSUP-E0110` 整份 41 个图元**全是 Line**，之前被逐个判成 `missing_in_gen`。
         let centreline_only = member.geometries.iter().all(|g| g.kind == "Line");
         if centreline_only {
             summary.exempt_centreline_only += 1;
@@ -519,7 +475,6 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
         }
 
         // L3-b：只有窄口径基准排除了保温与障碍/预留体，AABB 才与生成侧同口径。
-        // 口径不对就一条都不比——比出来的差异说的是口径，不是几何。
         if !aabb_is_judgeable {
             item["aabb_skipped"] = json!(summary.baseline_scope.as_str());
         } else if let (Some(rvm_aabb), Some(gen_aabb)) = (member.aabb_world_mm, instance.aabb) {
@@ -541,8 +496,6 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
         }
 
         // L4：双向表面距离——姿态错了它必然爆，而且不需要两侧图元一一对应。
-        // 口径不对时同样不能比（宽口径的 RVM 面里有保温/预留体，生成侧有意不产），
-        // 但那是**没量到**、不是豁免：照样挡住 PASS。
         if rvm_meshes.is_some() {
             if aabb_is_judgeable {
                 surface_check(
@@ -586,10 +539,6 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
 }
 
 /// 一个成员的 L4：RVM 面 vs 生成面的双向表面距离。
-///
-/// 量不到的三种情形都记进 `surface_unavailable`，**不是豁免**：隐式管段没有 `pe` 行、
-/// RVM 侧只有中心线（`Line` 没有表面）、生成侧建不出网格——三种都意味着这个成员的
-/// 姿态没有被判过，不能和「判了都对」共用一个退出码。
 #[cfg(feature = "manifold")]
 #[allow(clippy::too_many_arguments)]
 async fn surface_check(
@@ -643,7 +592,6 @@ async fn surface_check(
         "samples": distance.samples,
     });
     // p95 管「整体贴不贴」，Hausdorff 管「有没有一处离谱」——开孔或多出一块板只影响
-    // 极少数采样点，p95 完全看不见（GWALL 实测 p95 0.001 mm 而 Hausdorff 2,010 mm）。
     if distance.p95 as f64 > tol_p95_mm || distance.hausdorff as f64 > tol_hausdorff_mm {
         summary.surface_mismatch += 1;
         let mut payload = payload;
@@ -656,13 +604,6 @@ async fn surface_check(
 }
 
 /// 差在哪一块：**方向**说的是「谁多了面」，坐标说的是「多在什么位置」。
-///
-/// 双向合并会把方向信息抹掉，而方向正是要问的那件事：
-/// - `rvm_to_gen` 大 = RVM 有面而生成侧没有 → 我们**少了材料**（多切了一个洞 / 少了一块板）。
-/// - `gen_to_rvm` 大 = 生成侧有面而 RVM 没有 → 我们**多了材料**（该切的洞没切 / 多了一块板）。
-///
-/// 再给最远的几个点与它们在对侧的最近点：同一处的一簇点说明是**一块**局部差异
-/// （开孔、一块板），散在整面上才是姿态或尺寸问题。
 #[cfg(feature = "manifold")]
 fn locate_difference(
     rvm_mesh: &parry3d::shape::TriMesh,
@@ -855,11 +796,7 @@ pub fn default_report_path(root: Option<&str>) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// 宽口径基准不具备 AABB 判定资格，其它指标再漂亮也不能 PASS。
-    ///
-    /// 这条锁的是一次真实事故：口径要求只写在模块注释里，夹具却是
     /// `repre obst on` 导的，于是 17 个电缆槽的预留净空（100mm）被逐个报成
-    /// AABB 超限，一个口径分歧看上去像三十五个几何缺陷。
     #[test]
     fn a_wide_scope_baseline_cannot_produce_a_spatial_verdict() {
         let mut summary = CompareSummary {
@@ -875,11 +812,7 @@ mod tests {
 
         for scope in [ExportScope::Wide, ExportScope::Unknown] {
             summary.baseline_scope = scope;
-            assert!(
-                !summary.passed(),
-                "{} 口径的基准不该给出空间判定",
-                scope.as_str()
-            );
+            assert!(!summary.passed(), "{} 口径的基准不该给出空间判定", scope.as_str());
         }
     }
 
@@ -893,17 +826,13 @@ mod tests {
             !summary.passed(),
             "zero compared members cannot prove correctness"
         );
-
         summary.compared = 1;
         summary.matched = 1;
         summary.translation_compared = 1;
         summary.aabb_compared = 1;
         summary.surface_compared = 1;
         summary.aabb_mismatch = 1;
-        assert!(
-            !summary.passed(),
-            "an AABB mismatch must fail the spatial verdict"
-        );
+        assert!(!summary.passed(), "an AABB mismatch must fail the spatial verdict");
         summary.aabb_mismatch = 0;
         assert!(summary.passed());
 
@@ -915,12 +844,8 @@ mod tests {
             "an unimplemented required check cannot produce PASS"
         );
         summary.unsupported_checks.clear();
-
         summary.exempt_unresolved = 1;
-        assert!(
-            !summary.passed(),
-            "unresolved identities make the verdict incomplete"
-        );
+        assert!(!summary.passed(), "unresolved identities make the verdict incomplete");
         summary.exempt_unresolved = 0;
         summary.translation_compared = 0;
         assert!(
@@ -944,8 +869,6 @@ mod tests {
         assert!(canonical_refno("24384/22404 OR true").is_err());
     }
 
-    /// 隐式 TUBI 接上了，不该再挂在「未实现」名单上；world rotation 只有在
-    /// **真跑了** L4 表面对拍时才摘得掉——没给 `--rvm` 就没量到，必须继续挡着 PASS。
     #[test]
     fn world_rotation_leaves_the_unsupported_list_only_when_the_surface_layer_ran() {
         let source = include_str!("compare.rs");
@@ -954,8 +877,7 @@ mod tests {
             .expect("summary 初始化还在")
             .1
             .split_once("let aabb_is_judgeable")
-            .expect("summary 初始化的边界")
-            .0;
+            .expect("summary 初始化的边界").0;
         assert!(
             wired.contains("match rvm_meshes.is_some()")
                 && wired.contains("vec![\"world_rotation\".into()]"),
@@ -967,7 +889,6 @@ mod tests {
         );
     }
 
-    /// 「没量到」不许和「量了都对」共用一个退出码：匹配上的成员必须每一个都真比过表面。
     #[test]
     fn a_member_whose_surface_was_never_measured_cannot_pass() {
         let mut summary = CompareSummary {
@@ -980,11 +901,9 @@ mod tests {
             ..Default::default()
         };
         assert!(summary.passed(), "两个成员都判过表面时应当通过");
-
         summary.surface_compared = 1;
         summary.surface_unavailable = 1;
         assert!(!summary.passed(), "一个成员的姿态没量到，整轮就不能算通过");
-
         summary.surface_compared = 2;
         summary.surface_unavailable = 0;
         summary.surface_mismatch = 1;

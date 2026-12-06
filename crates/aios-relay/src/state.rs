@@ -26,22 +26,14 @@ pub fn load(path: &Path) -> Option<IntentFile> {
     let bytes = std::fs::read(path).ok()?;
     let parsed: IntentFile = serde_json::from_slice(&bytes).ok()?;
     if parsed.version != 1 {
-        log::warn!(
-            "[relay-state] {} 的 version={}，按没有意图处理",
-            path.display(),
-            parsed.version
-        );
+        log::warn!("[relay-state] {} 的 version={}，按没有意图处理", path.display(), parsed.version);
         return None;
     }
     Some(parsed)
 }
 
 pub fn store(path: &Path, intent: Intent) -> std::io::Result<()> {
-    let body = IntentFile {
-        version: 1,
-        intent,
-        changed_at: now_rfc3339(),
-    };
+    let body = IntentFile { version: 1, intent, changed_at: now_rfc3339(), };
     let bytes = serde_json::to_vec(&body).map_err(std::io::Error::other)?;
     persist::atomic_write(path, &bytes)
 }
@@ -65,15 +57,9 @@ mod tests {
     #[test]
     fn three_intents() {
         assert_eq!(resume_decision(Some(Intent::Active), false), Ok(()));
-        assert_eq!(
-            resume_decision(Some(Intent::Stopped), false),
-            Err("intent_stopped")
-        );
+        assert_eq!(resume_decision(Some(Intent::Stopped), false), Err("intent_stopped"));
         assert_eq!(resume_decision(None, false), Err("intent_never"));
-        assert_eq!(
-            resume_decision(Some(Intent::Active), true),
-            Err("already_active")
-        );
+        assert_eq!(resume_decision(Some(Intent::Active), true), Err("already_active"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "deploy-dash"
-version = "0.1.12"
+version = "0.1.14"
 edition.workspace = true
 publish.workspace = true
 default-run = "deploy-dash"

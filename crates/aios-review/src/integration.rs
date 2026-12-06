@@ -1,29 +1,13 @@
 //! 校审域 · 模型侧集成（`POST /api/review/aux-data`、`GET /api/review/collision-data`）。
-//!
 //! 旧端 `src/web_api/review_integration.rs`（377 行）的对外形状**逐字保留**：
 //! - 请求 / 响应结构体与 serde 重命名（`ObjectOneLoc` / `ObjectTowLoc` / `ObjectTow` 的拼写沿用旧端，
 //!   前端 `reviewApi.ts::CollisionItem` 就是按这个拼写读的，计划 N4：不「顺手改好」）；
 //! - `aux-data` 的 `UCode` / `UKey` 头校验：与环境变量 `AUX_DATA_UCODE`（缺省 `ZY`）/ `AUX_DATA_UKEY`
-//!   （缺省空串）比对，缺头或不匹配一律 401 空体；
 //! - 两端点成功一律 HTTP 200：`aux-data` 回 `{code:200,message:"ok",page,page_size,total,data:{collision,
 //!   quality,otverification,rules}}`，`collision-data` 回 `{success:true,data,total}`；`page` / `page_size`
-//!   原样回显请求值。
-//!
-//! 与旧端的**唯一差异**（计划 Q4 拍板，验收 A10）：碰撞数据从哪来。
 //! 旧端从 `aios_core::project_primary_db()` 直读 `collision_events` 表，查不到或查询失败时**静默回落到
 //! `generate_mock_collisions` 造两条假碰撞**——那正是宪法 III 定义的静默失效。gen-model 的模型数据面是
 //! e3d-direct / RocksDB（`QueryService` / direct store），既没有 `collision_events` 同形表，也没有任何写入
-//! 碰撞事件的生产者（旧端 `collision_api.rs` 的 `POST /api/collision/detect` 自己就是一句
-//! `Collision detection feature is not available` 的空壳，所以旧端线上这两条接口实际交付的一直是 mock）。
-//! 因此本文件：
-//! - 用 [`CollisionSource`] 把「碰撞数据源」收成一个接缝；今天唯一的形态是 [`CollisionSource::Unavailable`]，
-//!   原因是常量 [`COLLISION_SOURCE_UNAVAILABLE_REASON`]；
-//! - 没有数据源时返回**显式空集 + `reason` 字段**：两端点各多出一个 `reason: Option<String>`，
-//!   有数据源时不序列化，键集与旧端逐字相同；
-//! - **不造假的数据面、不返回 mock**。`collision_events` 的接入记在 `docs/adr/ADR-075-review-data-persistence.md` §未决「碰撞数据源待接」，
-//!   接的时候只换 [`collision_source`] 的实现（把 `AppState.queries` 穿进来），两条 handler 的形状不动。
-//!
-//! 文件归 T4（`docs/plans/2026-09-12-review-backend-port-plan.md` §5）；规范 `docs/specs/review-api.md` §9。
 
 use std::collections::HashSet;
 
@@ -54,12 +38,9 @@ use super::records::{
     build_confirmed_record_stable_id,
 };
 
-// ============================================================================
 // Routes
-// ============================================================================
 
 /// 模型侧集成路由（旧端 `create_review_integration_routes`）。
-///
 /// 不压 `review_auth_middleware`：旧端这两条就注册在 JWT 中间件之外——`aux-data` 自带 `UCode` / `UKey`
 /// 头校验（面向 PMS / 模型中心的 S2S 口令），`collision-data` 匿名可读；移植不改鉴权面。
 pub fn routes<S>() -> Router<S>
@@ -71,12 +52,9 @@ where
         .route("/api/review/collision-data", get(get_collision_data))
 }
 
-// ============================================================================
 // 契约类型（与旧端 review_integration.rs 逐字一致；`reason` 是唯一新增）
-// ============================================================================
 
 /// `POST /api/review/aux-data` 请求体（前端 `reviewApi.ts::AuxDataRequest`）。
-///
 /// `page` / `page_size` 按旧端收 `i32`（前端类型虽写 `number | string`，但旧端收到字符串就是 422，
 /// 契约以现状为准）。
 #[derive(Debug, Deserialize)]
@@ -224,9 +202,7 @@ fn finding_matches_refnos(finding: &CheckRunFinding, wanted: &HashSet<String>) -
 }
 
 /// 从指定 SurrealDB 读取最近一次已完成 CheckRun 的违规项，按 `model_refnos` 过滤并叠加豁免库：
-/// - 处于有效 `accepted`（未过期、几何未漂移）的豁免项自动从活跃列表抑制；
 /// - 仅在正式 `Completed` 运行下持久化 `auto_stale`，避免 `Degraded` 降级运行误伤有效豁免；
-/// - 返回 `(当前页切片, 活跃违规总数)`，供 `aux-data` 正确回填 `total`。
 pub async fn query_rule_items_on(
     db: &Surreal<Any>,
     model_refnos: &[String],
@@ -292,13 +268,11 @@ pub async fn query_rule_items_on(
 
 /// 将单条规则违规项转为三维校审任务（`review_forms` + `review_tasks` + `review_form_model` +
 /// `review_records`），携带 BCF 风格 3D 视点，并按需创建/回链 Waiver 记录。
-///
 /// 与 `tasks.rs` / `records.rs` / `platform/review_form.rs` 逐字段对齐：
 /// - `review_tasks.created_at` / `updated_at` 写 SurrealDB 原生 `time::now()`（供 `TaskRow` 反序列化）；
 /// - 同步写入 `review_forms` 主单据行（`task_created: true, status: 'draft'`），避免审批流报 409；
 /// - `review_records` 使用 `slot-<sha256>` 确定性槽位 ID 与 `confirmed_at = time::now()`、`slot_key`、
 ///   `snapshot_hash`、`record_revision = '1'`；
-/// - 先校验豁免参数再开事务，若第 2 步豁免落库失败则补偿清理第 1 步主单/任务/批注。
 pub async fn create_review_issue_from_finding_on(
     db: &Surreal<Any>,
     finding: &CheckRunFinding,
@@ -554,19 +528,14 @@ pub struct CollisionDataResponse {
     pub reason: Option<String>,
 }
 
-// ============================================================================
 // 碰撞数据源接缝
-// ============================================================================
 
 /// 碰撞数据源不可用时写进 `reason` 的固定说明。
-///
 /// 以稳定 token `collision_source_unavailable` 开头，便于脚本判别；后面是给人看的原因与出处。
 pub const COLLISION_SOURCE_UNAVAILABLE_REASON: &str = "collision_source_unavailable: gen-model 的模型数据面（e3d-direct/RocksDB）没有 collision_events 同形表，也没有碰撞事件生产者；碰撞数据源待接（docs/plans/2026-09-12-review-backend-port-plan.md Q4；docs/adr/ADR-075-review-data-persistence.md §未决）。本响应是显式空集，不是「查到了零条」。";
 
 /// 「碰撞数据从哪来」的接缝。
-///
 /// 接入真实数据源时在这里加一个变体（持有 `QueryService` / direct store 句柄或 PMS 代理客户端），
-/// 并让 [`collision_source`] 按配置返回它；两条 handler 只通过 [`CollisionSource::query`] 取数，形状不变。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollisionSource {
     /// 没有可用的碰撞数据源。`reason` 原样进响应。
@@ -582,8 +551,6 @@ pub enum CollisionQueryOutcome {
 
 impl CollisionSource {
     /// 按 refno 集合查碰撞（`aux-data`：`model_refnos`；`collision-data`：`refno` 单值或不限）。
-    ///
-    /// `limit` / `offset` 只对真实数据源有意义；不可用形态下原样忽略。
     pub fn query(&self, refnos: &[String], limit: i32, offset: i32) -> CollisionQueryOutcome {
         match self {
             CollisionSource::Unavailable { reason } => {
@@ -600,7 +567,6 @@ impl CollisionSource {
 }
 
 /// 当前进程的碰撞数据源。
-///
 /// 今天恒为 [`CollisionSource::Unavailable`]：gen-model 没有 `collision_events` 的来源（见模块文档）。
 /// 接入时把 `AppState.queries` 穿进来、按 `DbOptionExt` 配置挑实现，调用方不改。
 pub fn collision_source() -> CollisionSource {
@@ -609,14 +575,10 @@ pub fn collision_source() -> CollisionSource {
     }
 }
 
-// ============================================================================
 // 鉴权（旧端 `expected_aux_auth`）
-// ============================================================================
 
 /// `aux-data` 的期望口令：环境变量 `AUX_DATA_UCODE`（缺省 `ZY`）/ `AUX_DATA_UKEY`（缺省空串）。
-///
 /// 前端 `AUX_DATA_DEFAULT_AUTH.uKey` 是一枚非空 token，所以服务端不设 `AUX_DATA_UKEY` 时前端默认口令
-/// 会被 401 —— 这是旧端就有的部署口径，移植不改。
 fn expected_aux_auth() -> (String, String) {
     let u_code = std::env::var("AUX_DATA_UCODE").unwrap_or_else(|_| "ZY".to_string());
     let u_key = std::env::var("AUX_DATA_UKEY").unwrap_or_default();
@@ -640,9 +602,7 @@ fn check_aux_auth(headers: &HeaderMap) -> Result<(), StatusCode> {
     Ok(())
 }
 
-// ============================================================================
 // Handlers
-// ============================================================================
 
 /// `POST /api/review/aux-data` —— 外部模型中心 / PMS 查询辅助校审数据（碰撞 / 质量 / 二三维 / 规则）。
 async fn get_aux_data(
@@ -731,9 +691,7 @@ async fn get_collision_data(Query(params): Query<CollisionQueryParams>) -> impl 
     )
 }
 
-// ============================================================================
 // Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -756,7 +714,6 @@ mod tests {
         routes::<()>()
     }
 
-    /// 旧端 `tests::sample_request_body` 原样。
     fn sample_request_body() -> String {
         serde_json::json!({
             "project_id": "2410",
@@ -777,7 +734,6 @@ mod tests {
         serde_json::from_slice(&bytes).expect("json body")
     }
 
-    /// 旧端 `test_aux_data_rejects_incorrect_auth_headers` 原样。
     #[tokio::test]
     async fn aux_data_rejects_incorrect_auth_headers() {
         let response = app()
@@ -786,14 +742,10 @@ mod tests {
                     .method("POST")
                     .uri("/api/review/aux-data")
                     .header("content-type", "application/json")
-                    .header("UCode", "WRONG")
-                    .header("UKey", "WRONG")
-                    .body(Body::from(sample_request_body()))
-                    .unwrap(),
+                    .header("UCode", "WRONG").header("UKey", "WRONG").body(Body::from(sample_request_body())).unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
@@ -806,16 +758,13 @@ mod tests {
                     .method("POST")
                     .uri("/api/review/aux-data")
                     .header("content-type", "application/json")
-                    .body(Body::from(sample_request_body()))
-                    .unwrap(),
+                    .body(Body::from(sample_request_body())).unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// 旧端 `test_aux_data_accepts_matching_auth_headers` + A10：口令对上是 200；没有数据源时
     /// 是显式空集 + `reason`，不是 mock 的两条假碰撞；`page` / `page_size` 回显；键集比旧端只多 `reason`。
     #[tokio::test]
     async fn aux_data_accepts_matching_auth_headers_and_answers_explicit_empty_set_with_reason() {
@@ -826,14 +775,10 @@ mod tests {
                     .method("POST")
                     .uri("/api/review/aux-data")
                     .header("content-type", "application/json")
-                    .header("ucode", u_code)
-                    .header("ukey", u_key)
-                    .body(Body::from(sample_request_body()))
-                    .unwrap(),
+                    .header("ucode", u_code).header("ukey", u_key).body(Body::from(sample_request_body())).unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
         let payload = json_body(response).await;
         assert_eq!(
@@ -868,7 +813,6 @@ mod tests {
         assert_eq!(reason, COLLISION_SOURCE_UNAVAILABLE_REASON);
     }
 
-    /// A10：`collision-data` 匿名可读，没有数据源时 `success:true` + 空 `data` + `total:0` + `reason`；
     /// 键集比旧端只多 `reason`（`error_message` 为 None 时旧端也不序列化）。
     #[tokio::test]
     async fn collision_data_answers_explicit_empty_set_with_reason() {
@@ -877,12 +821,10 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri("/api/review/collision-data?refno=24381_145018&limit=100&offset=0")
-                    .body(Body::empty())
-                    .unwrap(),
+                    .body(Body::empty()).unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
         let payload = json_body(response).await;
         assert_eq!(
@@ -895,27 +837,22 @@ mod tests {
         assert_eq!(payload["reason"], COLLISION_SOURCE_UNAVAILABLE_REASON);
     }
 
-    /// 查询串全部可选（前端 `reviewGetCollisionData({})` 不带任何参数）；类型不合是 400（axum `Query` 拒绝），
-    /// 与旧端一致。
     #[tokio::test]
     async fn collision_data_accepts_empty_query_and_rejects_malformed_numbers() {
         let ok = app()
             .oneshot(
                 Request::builder()
                     .uri("/api/review/collision-data")
-                    .body(Body::empty())
-                    .unwrap(),
+                    .body(Body::empty()).unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
-
         let bad = app()
             .oneshot(
                 Request::builder()
                     .uri("/api/review/collision-data?limit=abc")
-                    .body(Body::empty())
-                    .unwrap(),
+                    .body(Body::empty()).unwrap(),
             )
             .await
             .unwrap();
@@ -923,7 +860,6 @@ mod tests {
     }
 
     /// 有数据源时的形状就是旧端的形状：`reason` 不出现，`CollisionItem` 的 12 个键名（含 `ObjectTow*` 拼写）
-    /// 逐字对齐 `reviewApi.ts::CollisionItem`。改这里的 rename 先红。
     #[test]
     fn legacy_shapes_are_preserved_when_a_source_exists() {
         let item = CollisionItem {
@@ -958,17 +894,13 @@ mod tests {
                 "UpUsr",
             ]
         );
-
         let aux = serde_json::to_value(AuxDataResponse {
             code: 200,
             message: "ok".into(),
             page: 1,
             page_size: 20,
             total: 1,
-            data: AuxDataContent {
-                collision: vec![item.clone()],
-                ..Default::default()
-            },
+            data: AuxDataContent { collision: vec![item.clone()],..Default::default() },
             reason: None,
         })
         .expect("serialize");
@@ -976,7 +908,6 @@ mod tests {
             sorted_keys(&aux),
             ["code", "data", "message", "page", "page_size", "total"]
         );
-
         let collision = serde_json::to_value(CollisionDataResponse {
             success: true,
             data: vec![item],
@@ -988,28 +919,21 @@ mod tests {
         assert_eq!(sorted_keys(&collision), ["data", "success", "total"]);
     }
 
-    /// 接缝的当前形态：没有数据源，且 `query` 把同一条原因原样交出来（handler 不另编一套文案）。
     #[test]
     fn collision_source_is_unavailable_today_and_reports_the_fixed_reason() {
         let source = collision_source();
         assert_eq!(
             source,
-            CollisionSource::Unavailable {
-                reason: COLLISION_SOURCE_UNAVAILABLE_REASON
-            }
+            CollisionSource::Unavailable { reason: COLLISION_SOURCE_UNAVAILABLE_REASON }
         );
         assert_eq!(
             source.query(&["24381_1001".to_string()], 100, 0),
-            CollisionQueryOutcome::Unavailable {
-                reason: COLLISION_SOURCE_UNAVAILABLE_REASON
-            }
+            CollisionQueryOutcome::Unavailable { reason: COLLISION_SOURCE_UNAVAILABLE_REASON }
         );
         assert!(COLLISION_SOURCE_UNAVAILABLE_REASON.starts_with("collision_source_unavailable:"));
     }
 
-    /// 路由清单护栏（宪法 VI · 计划 §6 A10 的静态半边）：`routes()` 里恰好是计划 §1.2「模型侧集成」
     /// 那两条方法·路径，少一条前端静默 404、多一条是契约外扩面。`common.rs` 的总护栏明确把这两条
-    /// 留给本模块自己钉。
     #[test]
     fn integration_routes_are_registered_verbatim() {
         let source = include_str!("integration.rs");
@@ -1018,8 +942,7 @@ mod tests {
             .expect("routes must exist")
             .1
             .split_once("\n}")
-            .expect("routes body must close")
-            .0;
+            .expect("routes body must close").0;
         let registrations: Vec<&str> = body
             .lines()
             .map(str::trim)
@@ -1042,9 +965,7 @@ mod tests {
             CheckRunRecord, CheckRunStatus, CheckRunSummary, apply_rule_check_schema_on,
             create_run_on, insert_findings_batch_on,
         };
-        use aios_rule_check::waiver::{
-            TransitionWaiverInput, WaiverAction, get_waiver_on, transition_waiver_on,
-        };
+        use aios_rule_check::waiver::{ TransitionWaiverInput, WaiverAction, get_waiver_on, transition_waiver_on, };
         use surrealdb::engine::any::connect;
 
         let db = connect("mem://").await.expect("mem surreal");
@@ -1058,7 +979,6 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-
         let run = CheckRunRecord {
             run_id: "rc-handoff-1".to_string(),
             project: "AMS".to_string(),
@@ -1192,14 +1112,11 @@ mod tests {
         assert_eq!(form_rows.len(), 1);
         assert_eq!(form_rows[0]["status"], "draft");
         assert_eq!(form_rows[0]["task_created"], true);
-
         let waiver = get_waiver_on(&db, &finding.fingerprint)
             .await
-            .unwrap()
-            .unwrap();
+            .unwrap().unwrap();
         assert_eq!(waiver.review_task_id.as_deref(), Some(handoff.task_id.as_str()));
 
-        // 3. 批准豁免后，aux-data 活跃违规列表自动抑制该项
         transition_waiver_on(
             &db,
             &finding.fingerprint,

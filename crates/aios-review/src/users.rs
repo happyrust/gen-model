@@ -1,5 +1,4 @@
 //! 校审域 · 用户（`GET /api/users`、`/api/users/me`、`/api/users/reviewers`）。
-//!
 //! 旧端 `src/web_api/review_api.rs`「用户 API」段逐字搬入：内置四个 PMS HumanCode 形态的演示用户
 //! （SJ / JH / SH / PZ），`/me` 优先按 JWT claims 映射。
 //! 鉴权：`review_auth_middleware` 压在本模块全部路由之上。
@@ -9,15 +8,13 @@ use axum::{
     Json, Router, extract::Query, http::StatusCode, middleware, response::IntoResponse,
     routing::get,
 };
-use log::{info, warn};
+use log::info;
 use serde::{Deserialize, Serialize};
 
-use super::auth::{REVIEW_AUTH_CONFIG, TokenClaims, review_auth_middleware};
+use super::auth::{REVIEW_AUTH_CONFIG, review_auth_middleware};
 use super::common::*;
 
-// ============================================================================
 // Routes
-// ============================================================================
 
 /// 用户路由（旧端 `create_review_api_routes` 的「用户 API」段）。
 pub fn routes<S>() -> Router<S>
@@ -34,9 +31,7 @@ where
         ))
 }
 
-// ============================================================================
 // Handlers - 用户 API
-// ============================================================================
 
 /// 用户信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,20 +226,13 @@ pub(super) async fn get_reviewers() -> impl IntoResponse {
     )
 }
 
-// ============================================================================
 // Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        Router,
-        body::{self, Body},
-        http::{Request, StatusCode},
-        routing::get,
-    };
-    use serde_json::json;
+    use axum::{ Router, body::{self, Body}, http::{Request, StatusCode}, routing::get, };
+    
     use tower::ServiceExt;
 
     use crate::auth::TokenClaims;
@@ -277,7 +265,6 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-
         assert_eq!(reviewers.len(), 3);
         assert!(reviewers.iter().all(|user| user.id != "SJ"));
         assert!(reviewers.iter().any(|user| user.id == "JH"));
@@ -288,7 +275,6 @@ mod tests {
     #[test]
     fn test_default_mock_user_matches_frontend_designer_contract() {
         let user = default_mock_user();
-
         assert_eq!(user.id, "SJ");
         assert_eq!(user.username, "SJ");
         assert_eq!(user.role, "designer");
@@ -303,19 +289,16 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri("/api/users/me")
-                    .body(Body::empty())
-                    .unwrap(),
+                    .body(Body::empty()).unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
         let body = body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let payload: UserResponse = serde_json::from_slice(&body).unwrap();
         let user = payload.user.expect("expected current user payload");
-
         assert_eq!(user.id, "SJ");
         assert_eq!(user.username, "SJ");
         assert_eq!(user.role, "designer");
@@ -330,12 +313,10 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri("/api/users/reviewers")
-                    .body(Body::empty())
-                    .unwrap(),
+                    .body(Body::empty()).unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
         let body = body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -346,7 +327,6 @@ mod tests {
             .iter()
             .map(|user| user.id.as_str())
             .collect::<Vec<_>>();
-
         assert_eq!(payload.users.len(), 3);
         assert!(!ids.contains(&"designer_001"));
         assert!(!ids.contains(&"proofreader_001"));
@@ -370,26 +350,21 @@ mod tests {
             exp: 4_102_444_800,
             iat: 1_704_067_200,
         };
-
         let response = app
             .oneshot(
                 Request::builder()
                     .method("GET")
                     .uri("/api/users/me")
-                    .extension(claims)
-                    .body(Body::empty())
-                    .unwrap(),
+                    .extension(claims).body(Body::empty()).unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
         let body = body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let payload: UserResponse = serde_json::from_slice(&body).unwrap();
         let user = payload.user.expect("expected current user payload");
-
         assert_eq!(user.id, "PZ");
         assert_eq!(user.username, "PZ");
         assert_eq!(user.name, "陈经理");
@@ -410,26 +385,21 @@ mod tests {
             exp: 4_102_444_800,
             iat: 1_704_067_200,
         };
-
         let response = app
             .oneshot(
                 Request::builder()
                     .method("GET")
                     .uri("/api/users/me")
-                    .extension(claims)
-                    .body(Body::empty())
-                    .unwrap(),
+                    .extension(claims).body(Body::empty()).unwrap(),
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
         let body = body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let payload: UserResponse = serde_json::from_slice(&body).unwrap();
         let user = payload.user.expect("expected current user payload");
-
         assert_eq!(user.id, "SH");
         assert_eq!(user.username, "SH");
         assert_eq!(user.name, "李审核员");

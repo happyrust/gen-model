@@ -1,42 +1,13 @@
 //! 比对结果入库：`rvm_check_run`（一次比对一行）与 `rvm_check_mismatch`（一条差异一行）。
-//!
 //! 页面单根（[`super::execute`]）与批量命令（[`super::batch`]）跑完都落这两张表，之后「某个根历次比对
 //! 怎么变的」「这一批哪些原因种类最多」「某个 noun 一直在差什么」都是一句 `SELECT`，不必再翻产物目录里的
 //! `compare.json` / `summary.json`。表是 SCHEMALESS 的，字段随 [`RunRow`] / [`MismatchRow`] 走；
 //! 首次用到时 `DEFINE … IF NOT EXISTS` 建表建索引（与 `dbnum_state::INCREMENT_STATE_SCHEMA` 同一纪律）。
-//!
 //! 一行差异带三样东西：`category`（比对器的分类：off / kind_differ / only_baseline …）、`reason_kind`
-//! （归因后的原因种类，见 [`super::report::reason`]）、`reason`（带数值的一句话）。某一步没跑完的
 //! （生成超时、E3D 没导出、比对 panic……）也落一行，`category = stage_failure`，`reason_kind` 由
 //! [`classify_failure`] 从阶段与报错文本里认（`generate_timeout` / `e3d_export_no_file` / …）。
-//!
 //! 写法：`UPSERT` 运行行（同一 `run_id` 重跑覆盖）、按 `run_id` 删旧差异行再分批 `INSERT`——重跑或续跑
-//! 不会留下两份。落库失败只记日志，产物目录里的 JSON 仍是完整的一份。
-//!
-//! 批量命令一行是一个比对单元：`unit` 记它是哪一种（`root` 是 WORLD 下的 SITE / APPLDW，`--unit zone`
-//! 时是 `zone` / `fallback`），`root_refno` / `root_noun` / `root_name` 记它所在的上级根——单元行是它的
-//! 上级 SITE / APPLDW，根行是它自己。所以「某个 SITE 下的全部 ZONE」是 `root_refno = …` 一个条件，
-//! [`rollup_on`] 再把一批按上级根收成一行。差异行同样带 `root_refno`。
-//!
-//! 批量命令不等整批跑完：[`StoreWorker`] 在自己的线程里连一次库，一个单元跑完就落一个；续跑时上次
 //! 没落进去的单元（中途断了、当时库连不上）按库里已有的 `run_id` 补上。
-//!
-//! ## 构件级结果：`rvm_check_element`
-//!
-//! 上面两张表到单元为止（差异表只有出问题的件，也没有构件自己的 refno）。第三张表一个带几何的构件一行
-//! （[`ElementRow`]，由 [`super::element::ElementCheck`] 摊出来），**通过的也有**，记录 id 由 refno 得出：
-//!
-//! | 构件 | 记录 id 的键 |
-//! |---|---|
-//! | 有自己 refno 的 | `<w0>_<w1>`（`rvm_check_element:⟨24383_1234⟩`，与 `pe` 的键同一写法） |
-//! | 隐式管身一类的派生件 | `<属主 w0>_<属主 w1>:TUBI:<管号>`；只在基准侧的那根是 `…:TUBI:E<E3D 管号>` |
-//! | 并成一件的容器管身整组 / 组里 E3D 多画的记录 | `<属主>:TUBES` / `<属主>:TUBES:R<序号>` |
-//! | refno 没解出来的 | `<单元 w0>_<单元 w1>~<判档>~<显示名>`，`refno_resolved = false` |
-//!
-//! 同一个构件再次被核对时覆盖旧行，只留**最后完成**的那一次（按 `finished_unix_ms`：补入库的老结果不会
-//! 盖掉更新的行）；`run_id` / `batch_id` 指回 `rvm_check_run` 里那一次。一个单元重新核对后，它名下比这次
-//! 更早、这次没再出现的行（构件删了、挪走了）随手清掉（[`StaleSweep`]）。某一步没跑完、没有比对结果的
-//! 运行不写这张表、也不清——上一次的结果留着。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -64,9 +35,6 @@ const INSERT_CHUNK: usize = 500;
 /// 一笔事务带多少条构件行。整根 8 万件分 80 笔；草稿库上实测首次写约 1.1 万行 / 秒、覆盖旧行约 0.4 万行 / 秒。
 const ELEMENT_CHUNK: usize = 1000;
 /// 排队等入库的构件行上限：超了就让交结果的一方等一等（[`StoreWorker::submit`]），父进程里攒着的行数有界
-/// ——最多是这个数再加一个单元（单元不拆：整根 8 万件自己就超线，它进去之后下一个等它写完）。
-/// 按 ZONE 边跑边写碰不到这条线（一个单元百来行，写得比生成快）；续跑补入库会碰到：跳过的单元是一口气
-/// 从作业目录读出来交的，一千多个单元十几万行，不拦就全在内存里排着。
 const PENDING_ELEMENT_ROWS_LIMIT: usize = 50_000;
 /// 失败文本落库前截到这么长（与 `model_scope_regen` 的 `last_error` 同口径）。
 const MESSAGE_LIMIT: usize = 2000;
@@ -103,11 +71,7 @@ static SCHEMA_READY: OnceCell<()> = OnceCell::const_new();
 
 /// 建表建索引（幂等）。
 pub async fn ensure_schema_on(db: &Surreal<Any>) -> Result<()> {
-    db.query(SCHEMA)
-        .await
-        .context("rvm_check 结果表 DDL")?
-        .check()
-        .context("rvm_check 结果表 DDL 语句")?;
+    db.query(SCHEMA).await.context("rvm_check 结果表 DDL")?.check().context("rvm_check 结果表 DDL 语句")?;
     Ok(())
 }
 
@@ -134,12 +98,9 @@ pub struct StageSeconds {
 
 /// 各单元某一阶段的秒数相加后的合计，取一位小数。`summary.json`（[`super::batch`]）与库里的汇总
 /// （[`rollup_on`]）用同一个算法，两处的数才对得上。
-///
 /// 各单元记到毫秒，合计先归到整毫秒再取一位小数：浮点累加出来的 `191.14999999999998` 与
 /// `191.15000000000003` 是同一个合计，不该一个舍掉、一个进位。
-pub(super) fn total_seconds(sum: f64) -> f64 {
-    ((sum * 1000.0).round() / 100.0).round() / 10.0
-}
+pub(super) fn total_seconds(sum: f64) -> f64 { ((sum * 1000.0).round() / 100.0).round() / 10.0 }
 
 /// `rvm_check_run` 的一行。
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -161,10 +122,8 @@ pub struct RunRow {
     pub noun: Option<String>,
     pub name: Option<String>,
     /// 比对单元的种类：`root`（WORLD 下的 SITE / APPLDW）/ `zone` / `fallback`。
-    /// 页面单根没有单元的概念，不写。
     pub unit: Option<String>,
     /// 所在上级根的 refno（`a/b`）：单元行是它的上级 SITE / APPLDW，根行是它自己。
-    /// 页面单根，以及加这一格之前写进来的行没有它，查询时把那一行的 `refno` 当上级根。
     pub root_refno: Option<String>,
     pub root_noun: Option<String>,
     pub root_name: Option<String>,
@@ -194,17 +153,14 @@ pub struct RunRow {
     pub finished_unix_ms: i64,
     /// 这次运行的项目父目录与配置的 `project_path` 不是同一个目录（GitHub #145）：两个目录各是什么。
     /// 这种运行比出来的差异可能不是模型造成的。一致的运行、加这一格之前写进来的行没有它——一致时不落这一格，
-    /// 行与改动前逐字段相同。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_dir_mismatch: Option<super::ProjectDirMismatch>,
     /// 这次运行只核对了单元里的一块（批量的 `--scope`，或页面上比的是单元之下的节点；GitHub #130 / #158）：
-    /// `node` / `subtree` 与选中节点。整单元运行、比对没跑完、以及加这一格之前写进来的行没有它——没有就是「整单元」，查询照旧。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_refno: Option<String>,
     /// 基准的 E3D 版本与项目数据不一致时的那一笔（GitHub #169）。一致、或基准没有版本标记时没有这一格——
-    /// 没有就是「这一批没有版本问题」，查询与界面照旧。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_version: Option<super::baseline::BaselineVersionMismatch>,
 }
@@ -258,7 +214,6 @@ pub struct ElementRow {
     pub tube_from: Option<String>,
     pub tube_to: Option<String>,
     /// 同一次比对里按 refno 得出的键已经被另一件占了（基准里按名字解出的 refno 与某个生成件相同），
-    /// 这一行改用带判档后缀的键。只有这种行才有这一格。
     pub key_shared: Option<bool>,
     /// 库号。
     pub dbnum: Option<u32>,
@@ -282,7 +237,6 @@ pub struct ElementRow {
     /// `page` / `batch`。
     pub source: String,
     /// 判档：exact / chord / reference_artifact / film / off / only_baseline / only_generated /
-    /// unkeyable_* / centreline_only / container_*（[`super::element::grade`]）。
     pub grade: String,
     /// 这一档算不算通过（包围盒在容差档内；只画中心线的不进判据，也算）。
     pub passed: bool,
@@ -297,7 +251,6 @@ pub struct ElementRow {
     pub baseline_kinds: Vec<String>,
     pub generated_kinds: Vec<String>,
     /// 两侧的包围盒 `[xmin, ymin, zmin, xmax, ymax, zmax]`（mm），在 `aabb_frame` 那一帧里
-    /// （`local` 元素局部系 / `world`）。
     pub baseline_aabb: Option<[f64; 6]>,
     pub generated_aabb: Option<[f64; 6]>,
     pub aabb_frame: Option<String>,
@@ -382,9 +335,6 @@ pub const SOURCE_BATCH: &str = "batch";
 pub const CATEGORY_STAGE_FAILURE: &str = "stage_failure";
 
 /// 某一步没跑完时的原因种类：从阶段名与报错文本里认。
-///
-/// 阶段名是 `rvm_check_run.stage` 的那四个（`super::STAGE_*`），页面单根与批量命令
-/// （[`super::batch::status::stage`]）写的是同一套；认不出的阶段落到兜底的 `run_failed`。
 pub fn classify_failure(stage: &str, message: &str) -> &'static str {
     let text = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
@@ -432,7 +382,6 @@ pub fn classify_failure(stage: &str, message: &str) -> &'static str {
             }
         }
         // 比对这一步没跑完：批量的 `compare-failed`（阶段名与跑完的比对同是 `compare`，见
-        // [`build_rows`]）。先认 panic，再认比对器自己报的三句话，剩下的都是「其他比对失败」。
         super::STAGE_COMPARE => {
             if has(&["panic"]) {
                 "compare_panic"
@@ -545,7 +494,6 @@ pub fn build_rows(facts: &RunFacts) -> (RunRow, Vec<MismatchRow>) {
     };
 
     // 某一步没跑完：一行 stage_failure。比对跑完但判红的不算（它的差异在清单里）。
-    // 停在比对这一步的两种情形阶段名相同，靠终态分：批量的 `compare-failed` 是比对没跑完，照样留一行，
     // 原因种类按报错文本分（panic / 主键重复 / E3D 名称重复 / bbox 帧认不出来 / 其他）。
     let compare_unfinished = facts.status == super::batch::status::COMPARE_FAILED;
     if facts.verdict != super::report::VERDICT_PASS
@@ -567,11 +515,6 @@ pub fn build_rows(facts: &RunFacts) -> (RunRow, Vec<MismatchRow>) {
         && !facts.message.is_empty()
     {
         // 比对跑完却一件都没配上：主键口径对不上，也要留一行能查到的原因。
-        //
-        // 「比对跑完了但一件都没配上」与「比对根本没跑完」要分开（GitHub #131）。两者的阶段名
-        // 都是 `compare`，区别在报错文本：比对器自己报的三句话（bbox 帧认不出、主键重复、
-        // e3d 名称重复）和 panic 是「没跑完」，`classify_failure` 已经能把它们认出来；
-        // 认成 `compare_failed` 才是「跑完了、只是没配上」。
         let mut row = base(0);
         row.category = CATEGORY_STAGE_FAILURE.to_string();
         let classified = classify_failure(&facts.stage, &facts.message);
@@ -738,7 +681,6 @@ pub async fn persist_facts(facts: &RunFacts) -> Result<Stored> {
 }
 
 /// 落一次比对的全部行。**构件行先写、运行行后写**：构件行写到一半失败时这次运行在库里还没有，续跑会把它
-/// 整个补上；反过来的话运行行已经在、构件行却不全，续跑看不出来。
 pub async fn persist_facts_on(db: &Surreal<Any>, facts: &RunFacts) -> Result<Stored> {
     let (run, rows) = build_rows(facts);
     let elements = facts
@@ -775,10 +717,7 @@ struct ElementWrite {
 impl ElementWrite {
     /// `facts` 给运行那一层的格（`run_id`、批次、库号、完成时间），`elements` 整份搬进来。
     fn new(facts: &RunFacts, elements: ElementFacts) -> Self {
-        Self {
-            target: ElementTarget::of(&elements),
-            rows: ElementRowStream::new(facts, elements),
-        }
+        Self { target: ElementTarget::of(&elements), rows: ElementRowStream::new(facts, elements), }
     }
 }
 
@@ -788,21 +727,15 @@ async fn persist_rows_on(
     rows: &[MismatchRow],
     elements: Option<ElementWrite>,
 ) -> Result<Stored> {
-    let mut stored = Stored {
-        mismatch_total: run.mismatch_total,
-        rows: rows.len(),
-        ..Stored::default()
-    };
+    let mut stored = Stored { mismatch_total: run.mismatch_total, rows: rows.len(),..Stored::default() };
     let started = std::time::Instant::now();
-    let millis =
-        |from: std::time::Instant| u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let millis = |from: std::time::Instant| u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(ElementWrite {
         target,
         rows: element_rows,
     }) = elements
     {
         // 这个单元已经有更晚的一次核对在库里：这次是补入库的老结果，构件表不动——它多出来的那些件
-        // 是后来那次已经清掉（或压根没有）的，写回去就成了陈旧行。运行行与差异行照常补。
         if newer_run_on(db, &target, run.finished_unix_ms)
             .await?
             .is_some()
@@ -829,14 +762,7 @@ async fn persist_rows_on(
 const COMPARED_STATUSES: [&str; 4] = ["pass", "empty", "kind_differ", "fail"];
 
 /// 这个单元（或包着它的整根）在库里有没有比 `finished_unix_ms` 更晚、比对出了结果的运行；有就给它的
-/// `run_id`。查的是 `rvm_check_run`（按 `refno` 走索引，一个单元没几行），不扫构件表。
-///
-/// 运行行不记 `--scope`，所以更晚的那次即使只核对了单元里的一块也算——宁可少写，不把陈旧行写回去。
-async fn newer_run_on(
-    db: &Surreal<Any>,
-    target: &ElementTarget,
-    finished_unix_ms: i64,
-) -> Result<Option<String>> {
+async fn newer_run_on(db: &Surreal<Any>, target: &ElementTarget, finished_unix_ms: i64) -> Result<Option<String>> {
     let root = target
         .root
         .clone()
@@ -852,19 +778,14 @@ async fn newer_run_on(
         .bind(("unit", target.unit.clone()))
         .bind(("root", root))
         .bind(("ms", finished_unix_ms))
-        .bind(("compared", COMPARED_STATUSES.to_vec()))
-        .await
-        .context("查这个单元有没有更晚的运行")?
-        .check()?;
+        .bind(("compared", COMPARED_STATUSES.to_vec())).await.context("查这个单元有没有更晚的运行")?.check()?;
     let unit: Vec<String> = response.take(0).context("读更晚的运行")?;
     let root: Vec<String> = response.take(1).context("读更晚的整根运行")?;
     Ok(unit.into_iter().chain(root).next())
 }
 
 /// `a/b` → 记录 id 里的写法 `a_b`（与 `pe` 的键同形）。
-fn refno_key(refno: &str) -> String {
-    refno.trim().trim_start_matches('=').replace('/', "_")
-}
+fn refno_key(refno: &str) -> String { refno.trim().trim_start_matches('=').replace('/', "_") }
 
 /// refno 没解出来的构件，键里带的显示名最多这么长；再长就截断、补上全名的哈希。
 const KEY_NAME_LIMIT: usize = 160;
@@ -903,10 +824,6 @@ fn element_key(check: &ElementCheck, unit_key: &str) -> String {
 }
 
 /// 每个构件在 `rvm_check_element` 里的键，与 `elements.checks` 同序；第二项是「这个键是撞了以后换的」。
-///
-/// 键先发给生成侧有的构件，再发给只在基准侧的：基准里按名字解出的 refno 万一与某个生成件相同
-/// （两侧名字对不上、其实是同一个元素），refno 那个键留给生成件，基准那一行用带判档后缀的键并标
-/// `key_shared`——两行都留，谁也不盖谁。
 fn element_keys(elements: &ElementFacts) -> Vec<(String, bool)> {
     let unit_key = refno_key(&elements.unit_refno);
     let mut keys: Vec<(String, bool)> = vec![(String::new(), false); elements.checks.len()];
@@ -950,8 +867,6 @@ struct ElementRowShared {
 }
 
 /// 把构件级结果一块一块摊成行。键要看过全体才发得出来（同一次比对里谁撞键），所以先一次发完；行按块
-/// 现摊（字符串直接搬过去，不复制），摊过的原始结果随即放掉——整根 8 万件不必「结果一份、行又一份」
-/// 同时留在内存里。
 struct ElementRowStream {
     shared: ElementRowShared,
     keys: std::vec::IntoIter<(String, bool)>,
@@ -992,12 +907,7 @@ impl ElementRowStream {
     }
 }
 
-fn element_row(
-    shared: &ElementRowShared,
-    check: ElementCheck,
-    key: String,
-    key_shared: bool,
-) -> ElementRow {
+fn element_row(shared: &ElementRowShared, check: ElementCheck, key: String, key_shared: bool) -> ElementRow {
     let passed = check.passed();
     let reason = (!check.reason.is_empty()).then(|| truncate_chars(&check.reason, MESSAGE_LIMIT));
     let (derived_kind, derived_ordinal, tube_from, tube_to) = match check.derived {
@@ -1050,7 +960,6 @@ fn element_row(
 }
 
 /// 把一次比对的构件级结果一次全摊成 `rvm_check_element` 的行；没有构件级结果就是空的。
-/// 落库不走这里（[`ElementRowStream`] 按块摊），这是给人看一整份用的。
 pub fn build_element_rows(facts: &RunFacts) -> Vec<ElementRow> {
     match facts.elements.clone() {
         Some(elements) => ElementRowStream::new(facts, elements).next_chunk(usize::MAX),
@@ -1059,7 +968,6 @@ pub fn build_element_rows(facts: &RunFacts) -> Vec<ElementRow> {
 }
 
 /// 一个单元重新核对后，要把哪一片里比这次更早的构件行清掉——这次没再出现的那些：构件删了、挪到别处了。
-/// 只清**更早**的：补入库的老结果不会删掉后来的行。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StaleSweep {
     /// 整个单元（ZONE / 兜底单元）核对过：记在它名下的旧行。
@@ -1084,10 +992,7 @@ impl StaleSweep {
 }
 
 /// 落一次比对的构件行，返回 `(写的行数, 清掉的陈旧行数)`。
-///
 /// 每块一笔事务：先把这一块的键里**不比这次新**的旧行删掉，再 `INSERT IGNORE`——库里那一行比这次还新
-/// （这次是补入库的老结果）时删不掉、也插不进，留着新的。全部写完再按 [`StaleSweep`] 清陈旧行。
-/// 同一次运行重写一遍结果相同。
 async fn persist_elements_on(
     db: &Surreal<Any>,
     run_id: &str,
@@ -1123,11 +1028,7 @@ async fn persist_elements_on(
         StaleSweep::Root(root) => ("root_refno = $unit", vec![("unit", root.clone())]),
         StaleSweep::Scope { unit, scope } => (
             "unit_refno = $unit AND scope_kind = $scope_kind AND scope_refno = $scope_refno",
-            vec![
-                ("unit", unit.clone()),
-                ("scope_kind", scope.kind.clone()),
-                ("scope_refno", scope.refno.clone()),
-            ],
+            vec![("unit", unit.clone()), ("scope_kind", scope.kind.clone()), ("scope_refno", scope.refno.clone()),],
         ),
     };
     let mut query = db
@@ -1184,8 +1085,6 @@ async fn connect_store() -> Result<()> {
 }
 
 /// 只读查询用的连接：连上、选库、登录，别的什么都不做——不重载函数定义、不修 `DB.STYP`、不建表建索引
-/// （[`connect_store`] 这三样都会做）。查询只用内置语句，所以在哪个目录下跑、服务开没开着，
-/// 都不会动库里的东西；库里还没有这两张表时查出来是空的。
 #[cfg(feature = "ws")]
 async fn connect_store_read_only() -> Result<()> {
     ensure_store_reachable()?;
@@ -1212,20 +1111,13 @@ async fn connect_store() -> Result<()> {
 }
 
 #[cfg(not(feature = "ws"))]
-async fn connect_store_read_only() -> Result<()> {
-    connect_store().await
-}
+async fn connect_store_read_only() -> Result<()> { connect_store().await }
 
 /// 这一批已经落进库的 `run_id`。续跑时拿它判断哪些单元上次没落进去。
 pub async fn stored_run_ids_on(db: &Surreal<Any>, batch_id: &str) -> Result<HashSet<String>> {
     let mut response = db
-        .query(format!(
-            "SELECT VALUE run_id FROM {RUN_TABLE} WHERE batch_id = $batch_id;"
-        ))
-        .bind(("batch_id", batch_id.to_string()))
-        .await
-        .context("查这一批已入库的 run_id")?
-        .check()?;
+        .query(format!("SELECT VALUE run_id FROM {RUN_TABLE} WHERE batch_id = $batch_id;"))
+        .bind(("batch_id", batch_id.to_string())).await.context("查这一批已入库的 run_id")?.check()?;
     let ids: Vec<String> = response.take(0).context("读这一批已入库的 run_id")?;
     Ok(ids.into_iter().collect())
 }
@@ -1243,7 +1135,6 @@ pub struct StoreOutcome {
     /// 库里已经有更晚的一次核对、所以没动构件表的运行数（补入库的老结果）。
     pub elements_superseded: usize,
     /// 落进去的那些运行写库合计用了多久（毫秒），以及其中构件表那一段。入库线程与生成并行，
-    /// 这不是整批多出来的墙钟。
     pub millis: u64,
     pub element_millis: u64,
     /// 没落进去的运行：`(run_id, 原因)`。
@@ -1261,23 +1152,18 @@ impl StoreOutcome {
         let Some((run_id, reason)) = self.failures.first() else {
             return Ok((self.runs, self.rows));
         };
-        Err(format!(
-            "{} 个落进去了，{} 个没落进去（第一个 {run_id}：{reason}）",
-            self.runs,
-            self.failures.len()
-        ))
+        Err(format!("{} 个落进去了，{} 个没落进去（第一个 {run_id}：{reason}）", self.runs, self.failures.len()))
     }
 }
 
 /// 排队的构件行数减去刚处理完的那一份（不许减成负的：测试里直接往信箱塞的那些没记过账）。
 fn release_pending(pending: &AtomicUsize, rows: usize) {
-    let _ = pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    let _ = pending.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_sub(rows))
     });
 }
 
 /// 把陆续送来的事实逐份落库，送完为止。哪一份失败或超时只记进 [`StoreOutcome::failures`]，不拦后面的。
-/// `pending` 是还在排队的构件行数（[`StoreWorker::submit`] 记的账），处理完一份放一份。
 async fn persist_stream(
     db: &Surreal<Any>,
     inbox: &mut tokio::sync::mpsc::UnboundedReceiver<RunFacts>,
@@ -1317,9 +1203,6 @@ async fn persist_stream(
 }
 
 /// 批量命令的入库线程：连一次库，一个单元跑完就落一个，不等整批结束。
-///
-/// 批量命令是同步代码、不在 tokio 里，所以线程自己起一个当前线程 runtime。事实从各个工人线程送进来，
-/// 收的一侧是异步的：等下一份的时候 runtime 仍在转，库连接的后台任务不会被饿死。
 pub struct StoreWorker {
     facts: tokio::sync::mpsc::UnboundedSender<RunFacts>,
     thread: std::thread::JoinHandle<StoreOutcome>,
@@ -1329,7 +1212,6 @@ pub struct StoreWorker {
 
 impl StoreWorker {
     /// 起线程并等它连上库。第二项是这一批已经在库里的 `run_id`（[`stored_run_ids_on`]）；连不上时是原因，
-    /// 返回的工人照样能收事实（收了就丢），调用方不必分两条路写。
     pub fn start(batch_id: &str) -> (Self, std::result::Result<HashSet<String>, String>) {
         let (facts, inbox) = tokio::sync::mpsc::unbounded_channel();
         let (ready, readiness) = std::sync::mpsc::channel();
@@ -1341,19 +1223,12 @@ impl StoreWorker {
             .recv()
             .unwrap_or_else(|_| Err("入库线程没连上库就退出了".to_string()));
         (
-            Self {
-                facts,
-                thread,
-                pending_rows,
-            },
+            Self { facts, thread, pending_rows, },
             stored,
         )
     }
 
     /// 交一份事实去落库，不等它写完。线程已经退出时这一份丢掉，账在 [`Self::finish`] 里。
-    ///
-    /// 排队的构件行超过 [`PENDING_ELEMENT_ROWS_LIMIT`] 时在这里等库写完一些再交：生成比入库快的时候
-    /// （几个整根前后脚跑完）父进程里攒着的行数有界，不随单元数涨。按 ZONE 跑一个单元百来行，碰不到这条线。
     pub fn submit(&self, facts: RunFacts) {
         let rows = facts
             .elements
@@ -1447,7 +1322,6 @@ pub struct RunFilter {
     pub batch_id: Option<String>,
     pub project: Option<String>,
     /// `true` 只看只核对了单元里一块的运行（`--scope`，GitHub #130），`false` 只看整单元的。
-    /// 加 `scope_kind` 这一格之前写进来的行没有它，按整单元算。
     pub scoped: Option<bool>,
     /// 只看 `finished_unix_ms` 早于它的（往回翻页）。
     pub before: Option<i64>,
@@ -1474,21 +1348,16 @@ pub struct MismatchFilter {
 
 const MAX_LIMIT: usize = 5000;
 
-fn clamp_limit(limit: Option<usize>, default: usize) -> usize {
-    limit.unwrap_or(default).clamp(1, MAX_LIMIT)
-}
+fn clamp_limit(limit: Option<usize>, default: usize) -> usize { limit.unwrap_or(default).clamp(1, MAX_LIMIT) }
 
 /// [`where_clause`] 的特殊算子：按上级根筛。没有 `root_refno` 的行（页面单根，以及加这一格之前写进来的
-/// 批量行——那时一行就是一个根）把自己的 `refno` 当上级根，所以按 SITE 查历史不会漏掉老记录。
 const ROOT_SCOPE: &str = "root-scope";
 
 /// [`where_clause`] 的「这一格有没有」：值是 `true` 要有，`false` 要没有（老行没写这一格也算没有）。不绑参数。
 const PRESENT: &str = "present";
 
 /// `WHERE a = $a AND b = $b` 这一段；返回子句与要绑的参数。
-fn where_clause(
-    terms: Vec<(&'static str, &'static str, Option<Value>)>,
-) -> (String, Vec<(&'static str, Value)>) {
+fn where_clause(terms: Vec<(&'static str, &'static str, Option<Value>)>) -> (String, Vec<(&'static str, Value)>) {
     let mut parts = Vec::new();
     let mut binds = Vec::new();
     for (column, operator, value) in terms {
@@ -1518,30 +1387,12 @@ fn where_clause(
     (clause, binds)
 }
 
-fn normalize_refno(raw: &str) -> String {
-    raw.trim().trim_start_matches('=').replace('_', "/")
-}
+fn normalize_refno(raw: &str) -> String { raw.trim().trim_start_matches('=').replace('_', "/") }
 
 fn run_where(filter: &RunFilter) -> (String, Vec<(&'static str, Value)>) {
     where_clause(vec![
-        (
-            "refno",
-            "=",
-            filter
-                .refno
-                .as_deref()
-                .map(normalize_refno)
-                .map(Value::from),
-        ),
-        (
-            "root_refno",
-            ROOT_SCOPE,
-            filter
-                .root_refno
-                .as_deref()
-                .map(normalize_refno)
-                .map(Value::from),
-        ),
+        ("refno", "=", filter.refno.as_deref().map(normalize_refno).map(Value::from)),
+        ("root_refno", ROOT_SCOPE, filter.root_refno.as_deref().map(normalize_refno).map(Value::from)),
         ("unit", "=", filter.unit.clone().map(Value::from)),
         ("dbnum", "=", filter.dbnum.map(Value::from)),
         ("verdict", "=", filter.verdict.clone().map(Value::from)),
@@ -1598,9 +1449,7 @@ pub async fn reason_summary_on(db: &Surreal<Any>, filter: &MismatchFilter) -> Re
         query = query.bind((name, value));
     }
     let mut response = query.await.context("汇总 rvm_check_mismatch")?.check()?;
-    let mut rows = response
-        .take::<Vec<Value>>(0)
-        .context("读 rvm_check_mismatch 汇总")?;
+    let mut rows = response.take::<Vec<Value>>(0).context("读 rvm_check_mismatch 汇总")?;
     rows.sort_by(|a, b| {
         b.get("n")
             .and_then(Value::as_u64)
@@ -1612,33 +1461,13 @@ pub async fn reason_summary_on(db: &Surreal<Any>, filter: &MismatchFilter) -> Re
 fn mismatch_where(filter: &MismatchFilter) -> (String, Vec<(&'static str, Value)>) {
     where_clause(vec![
         ("run_id", "=", filter.run_id.clone().map(Value::from)),
-        (
-            "refno",
-            "=",
-            filter
-                .refno
-                .as_deref()
-                .map(normalize_refno)
-                .map(Value::from),
-        ),
-        (
-            "root_refno",
-            ROOT_SCOPE,
-            filter
-                .root_refno
-                .as_deref()
-                .map(normalize_refno)
-                .map(Value::from),
-        ),
+        ("refno", "=", filter.refno.as_deref().map(normalize_refno).map(Value::from)),
+        ("root_refno", ROOT_SCOPE, filter.root_refno.as_deref().map(normalize_refno).map(Value::from)),
         ("dbnum", "=", filter.dbnum.map(Value::from)),
         ("batch_id", "=", filter.batch_id.clone().map(Value::from)),
         ("source", "=", filter.source.clone().map(Value::from)),
         ("category", "=", filter.category.clone().map(Value::from)),
-        (
-            "reason_kind",
-            "=",
-            filter.reason_kind.clone().map(Value::from),
-        ),
+        ("reason_kind", "=", filter.reason_kind.clone().map(Value::from)),
         ("noun", "=", filter.noun.clone().map(Value::from)),
         ("severity", "=", filter.severity.clone().map(Value::from)),
     ])
@@ -1688,22 +1517,12 @@ fn element_where(filter: &ElementFilter) -> (String, Vec<(&'static str, Value)>)
         ("passed", "=", filter.passed.map(Value::from)),
         ("kind_match", "=", filter.kind_match.map(Value::from)),
         ("derived", "=", filter.derived.map(Value::from)),
-        (
-            "refno_resolved",
-            "=",
-            filter.refno_resolved.map(Value::from),
-        ),
+        ("refno_resolved", "=", filter.refno_resolved.map(Value::from)),
     ])
 }
 
 /// 构件行，按记录 id（也就是 refno 的键）的顺序：同一组条件翻页时顺序不变。每行多一格 `key`
-/// （记录 id 的键）。第二项是这一页之后还有没有。
-///
-/// 不按完成时间排：一个整根八万行，排序要把命中的行全读一遍；按 id 顺序可以读到够数就停。
-pub async fn list_elements_on(
-    db: &Surreal<Any>,
-    filter: &ElementFilter,
-) -> Result<(Vec<Value>, bool)> {
+pub async fn list_elements_on(db: &Surreal<Any>, filter: &ElementFilter) -> Result<(Vec<Value>, bool)> {
     let (clause, binds) = element_where(filter);
     let limit = clamp_limit(filter.limit, 500);
     let offset = filter.offset.unwrap_or(0);
@@ -1715,9 +1534,7 @@ pub async fn list_elements_on(
         query = query.bind((name, value));
     }
     let mut response = query.await.context("查 rvm_check_element")?.check()?;
-    let mut rows = response
-        .take::<Vec<Value>>(0)
-        .context("读 rvm_check_element 行")?;
+    let mut rows = response.take::<Vec<Value>>(0).context("读 rvm_check_element 行")?;
     let more = rows.len() > limit;
     rows.truncate(limit);
     Ok((rows, more))
@@ -1802,11 +1619,6 @@ impl GradeSum {
 }
 
 /// 构件行按判档计数，按「哪次运行写的、记在哪个单元名下」分组。
-///
-/// 应答：`{count, rows, passed, not_passed, grades, counts, units: [...]}`。顶层是命中的全部行的合计；
-/// `units` 每组一行（`run_id`、`unit_refno`、`root_refno` 加同样五格）。`counts` 是把各档条数摆回
-/// `rvm_check_run.counts` 的形状——刚跑完的一个单元，它这一组的 `counts` 应当与它运行行里的 `counts`
-/// 逐格相同（之后别的运行重新核对了其中的构件，行就归到新的那次名下了）。
 pub async fn element_grades_on(db: &Surreal<Any>, filter: &ElementFilter) -> Result<Value> {
     let (clause, binds) = element_where(filter);
     let mut query = db.query(format!(
@@ -1821,9 +1633,7 @@ pub async fn element_grades_on(db: &Surreal<Any>, filter: &ElementFilter) -> Res
         .take::<Vec<Value>>(0)
         .context("读 rvm_check_element 汇总")?
         .into_iter()
-        .map(serde_json::from_value)
-        .collect::<std::result::Result<_, _>>()
-        .context("rvm_check_element 的汇总行读不成计数")?;
+        .map(serde_json::from_value).collect::<std::result::Result<_, _>>().context("rvm_check_element 的汇总行读不成计数")?;
     let mut total = GradeSum::default();
     let mut units: BTreeMap<(String, String), (Option<String>, GradeSum)> = BTreeMap::new();
     for tally in &tallies {
@@ -1856,7 +1666,6 @@ pub async fn element_grades_on(db: &Surreal<Any>, filter: &ElementFilter) -> Res
 }
 
 /// [`rollup_on`] 一次最多读多少行运行记录。九个库按 ZONE 跑一批约 2,500 行；超了就只汇总最新的
-/// 这么多行，并在应答里标 `truncated`。
 const ROLLUP_SCAN_LIMIT: usize = 20_000;
 /// 一行汇总里最多列多少个没过的运行；总数另记在 `not_clean_runs`。
 const ROLLUP_NOT_CLEAN_LIMIT: usize = 50;
@@ -1920,20 +1729,8 @@ struct RootRollup {
 }
 
 /// 批量结果按上级根汇总：每批、每个库、每个上级根（SITE / APPLDW）、每种跑法一行。
-///
-/// `mode` 是跑法：`root` 是把整个根当一个单元比的那一行，`zone` 是按 ZONE 拆开比的各单元之和（兜底单元
-/// 也算在里面，`units` 里分开计数）。同一批里两种跑法都有时各出一行，不相加——两行的 `counts` 正好
-/// 用来核对「各 ZONE 之和等于整根」。只核对了单元里一块的运行（`--scope`，GitHub #130）另成一行
-/// `mode = "scope"`：它们不是哪个单元的完整结论，不进前两种行的终态、计数与 `clean`。
-///
-/// 只汇总批量行（页面单根各是各的一次比对，没有批）。应答：`{count, scanned, truncated, roots: [...]}`，
-/// 最新的批在前；每行带单元数、各终态个数、计数合计、差异行数、各阶段耗时合计、生成峰值的最大值，以及
-/// 没过的运行（最多 [`ROLLUP_NOT_CLEAN_LIMIT`] 个）。
 pub async fn rollup_on(db: &Surreal<Any>, filter: &RunFilter) -> Result<Value> {
-    let (clause, binds) = run_where(&RunFilter {
-        source: Some(SOURCE_BATCH.to_string()),
-        ..filter.clone()
-    });
+    let (clause, binds) = run_where(&RunFilter { source: Some(SOURCE_BATCH.to_string()),..filter.clone() });
     let scan = ROLLUP_SCAN_LIMIT + 1;
     let mut query = db.query(format!(
         "SELECT batch_id, dbnum, refno, noun, name, unit, root_refno, root_noun, root_name, scope_kind, \
@@ -1944,19 +1741,15 @@ pub async fn rollup_on(db: &Surreal<Any>, filter: &RunFilter) -> Result<Value> {
         query = query.bind((name, value));
     }
     let mut response = query.await.context("汇总 rvm_check_run")?.check()?;
-    let mut rows = response
-        .take::<Vec<Value>>(0)
-        .context("读 rvm_check_run 汇总")?;
+    let mut rows = response.take::<Vec<Value>>(0).context("读 rvm_check_run 汇总")?;
     let truncated = rows.len() > ROLLUP_SCAN_LIMIT;
     rows.truncate(ROLLUP_SCAN_LIMIT);
     let scanned = rows.len();
 
-    let mut groups: BTreeMap<(String, Option<u32>, String, &'static str), RootRollup> =
-        BTreeMap::new();
+    let mut groups: BTreeMap<(String, Option<u32>, String, &'static str), RootRollup> = BTreeMap::new();
     let mut batch_latest: HashMap<String, i64> = HashMap::new();
     for row in rows {
-        let row: RollupSource =
-            serde_json::from_value(row).context("rvm_check_run 的行读不成汇总要的字段")?;
+        let row: RollupSource = serde_json::from_value(row).context("rvm_check_run 的行读不成汇总要的字段")?;
         let batch_id = row.batch_id.unwrap_or_default();
         let unit = row.unit.unwrap_or_else(|| "root".to_string());
         let mode = if row.scope_kind.is_some() {
@@ -1969,14 +1762,10 @@ pub async fn rollup_on(db: &Surreal<Any>, filter: &RunFilter) -> Result<Value> {
         let root = row.root_refno.unwrap_or_else(|| row.refno.clone());
         let latest = batch_latest.entry(batch_id.clone()).or_insert(i64::MIN);
         *latest = (*latest).max(row.finished_unix_ms);
-
         let group = groups.entry((batch_id, row.dbnum, root, mode)).or_default();
         // 根行没有单独的上级根：它的 noun / 名字就是上级根的。
         let (root_noun, root_name) = if mode == "root" {
-            (
-                row.root_noun.or(row.noun.clone()),
-                row.root_name.or(row.name.clone()),
-            )
+            (row.root_noun.or(row.noun.clone()), row.root_name.or(row.name.clone()))
         } else {
             (row.root_noun, row.root_name)
         };
@@ -2049,12 +1838,7 @@ pub async fn rollup_on(db: &Surreal<Any>, filter: &RunFilter) -> Result<Value> {
             })
         })
         .collect();
-    Ok(serde_json::json!({
-        "count": roots.len(),
-        "scanned": scanned,
-        "truncated": truncated,
-        "roots": roots,
-    }))
+    Ok(serde_json::json!({ "count": roots.len(), "scanned": scanned, "truncated": truncated, "roots": roots, }))
 }
 
 /// 一次查询与它的条件；应答体见 [`answer_on`]。
@@ -2106,13 +1890,9 @@ pub async fn answer(query: &Query) -> Result<Value> {
 }
 
 /// 命令行查询（同步代码、不在 tokio 里，服务不必开着）：自己连一次库再查，只读
-/// （[`connect_store_read_only`]）。
 pub fn query_blocking(query: &Query) -> Result<Value> {
     super::batch::ensure_db_option_present()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("起查询用的 runtime")?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().context("起查询用的 runtime")?;
     runtime.block_on(async {
         connect_store_read_only().await?;
         answer_on(&SUL_DB, query).await
@@ -2175,20 +1955,11 @@ mod tests {
             status: verdict.to_string(),
             stage: "compare".to_string(),
             message: "msg".to_string(),
-            counts: RvmCounts {
-                both: 10,
-                exact: 8,
-                off: mismatches.len() as u64,
-                ..RvmCounts::default()
-            },
+            counts: RvmCounts { both: 10, exact: 8, off: mismatches.len() as u64,..RvmCounts::default() },
             mismatches,
             centreline_only_baseline: vec!["SNOD 1 of SCTN /S".to_string()],
             e3d_export_by: Some("refno".to_string()),
-            seconds: StageSeconds {
-                generate: 2.5,
-                compare: 0.1,
-                ..StageSeconds::default()
-            },
+            seconds: StageSeconds { generate: 2.5, compare: 0.1,..StageSeconds::default() },
             gen_peak_private_mb: Some(900),
             artifact_dir: None,
             files: vec!["compare.json".to_string()],
@@ -2201,21 +1972,15 @@ mod tests {
     }
 
     /// GitHub #145：项目父目录与配置的 `project_path` 不一致的运行，库里那一行带着两个目录；一致的运行不落这一格
-    /// （行与改动前逐字段相同），加这一格之前写进来的行照样读得回。
     #[test]
     fn a_run_row_carries_the_project_dir_mismatch_only_when_there_is_one() {
         let consistent = facts("r-consistent", "24383/1", "pass", Vec::new());
         let (row, _) = build_rows(&consistent);
         assert_eq!(row.project_dir_mismatch, None);
         let value = serde_json::to_value(&row).unwrap();
-        assert!(
-            value.get("project_dir_mismatch").is_none(),
-            "一致的运行不落这一格: {value}"
-        );
-        // 加这一格之前的行（没有这个键）照样读得回。
+        assert!(value.get("project_dir_mismatch").is_none(), "一致的运行不落这一格: {value}");
         let old: RunRow = serde_json::from_value(value).unwrap();
         assert_eq!(old.project_dir_mismatch, None);
-
         let mismatch = crate::check::ProjectDirMismatch {
             projects_dir: r"E:\old-copy\Projects".to_string(),
             configured_roots: vec![r"D:\AVEVA\Projects".to_string()],
@@ -2258,7 +2023,6 @@ mod tests {
         assert_eq!(rows[3].reason_kind, reason::CENTRELINE_ONLY);
         assert_eq!(rows[3].noun, "SNOD");
         assert!(rows.iter().enumerate().all(|(i, r)| r.seq == i));
-
         let mut failed = facts("page-1", "1/3", VERDICT_FAIL, Vec::new());
         failed.stage = "generate_ours".to_string();
         failed.message = "生成超时（1200 秒）：…".to_string();
@@ -2272,72 +2036,26 @@ mod tests {
 
     #[test]
     fn failure_kinds_follow_stage_and_message() {
-        assert_eq!(
-            classify_failure("generate_ours", "生成时 panic：x"),
-            "generate_panic"
-        );
-        assert_eq!(
-            classify_failure("generate_ours", "生成的账没平：…"),
-            "generate_unbalanced"
-        );
-        assert_eq!(
-            classify_failure("gen-failed", "生成子进程退出码 1"),
-            "generate_failed"
-        );
-        assert_eq!(
-            classify_failure("commit-guard", "可提交内存余量低于 1.5 GB"),
-            "generate_commit_guard"
-        );
-        assert_eq!(
-            classify_failure("e3d_export", "按 refno 导出没有落出文件（exit=…）"),
-            "e3d_export_no_file"
-        );
-        assert_eq!(
-            classify_failure("e3d_export", "找不到 E3D 启动脚本"),
-            "e3d_launcher_missing"
-        );
-        assert_eq!(
-            classify_failure("compare", "比对时 panic：x"),
-            "compare_panic"
-        );
-        assert_eq!(
-            classify_failure("compare", "x 里有 3 条记录的 bbox 帧认不出来"),
-            "compare_unknown_bbox_frame"
-        );
+        assert_eq!(classify_failure("generate_ours", "生成时 panic：x"), "generate_panic");
+        assert_eq!(classify_failure("generate_ours", "生成的账没平：…"), "generate_unbalanced");
+        assert_eq!(classify_failure("gen-failed", "生成子进程退出码 1"), "generate_failed");
+        assert_eq!(classify_failure("commit-guard", "可提交内存余量低于 1.5 GB"), "generate_commit_guard");
+        assert_eq!(classify_failure("e3d_export", "按 refno 导出没有落出文件（exit=…）"), "e3d_export_no_file");
+        assert_eq!(classify_failure("e3d_export", "找不到 E3D 启动脚本"), "e3d_launcher_missing");
+        assert_eq!(classify_failure("compare", "比对时 panic：x"), "compare_panic");
+        assert_eq!(classify_failure("compare", "x 里有 3 条记录的 bbox 帧认不出来"), "compare_unknown_bbox_frame");
         assert_eq!(
             classify_failure("compare", "比对没有跑完：基准里主键重复：Name(\"/A\")"),
             "compare_duplicate_key"
         );
-        assert_eq!(
-            classify_failure("compare", "比对没有跑完：生成侧 E3D 名称重复：/A"),
-            "compare_duplicate_name"
-        );
-        assert_eq!(
-            classify_failure("compare", "解析 judgement.json 失败：EOF"),
-            "compare_failed"
-        );
-        // 比对这一步的阶段名只有 `compare` 一种写法：批量侧早先写的 `compare_failed`、这里早先认的
-        // `compare-failed`（那是终态，不是阶段）都不再是阶段名。
-        assert_eq!(
-            classify_failure("compare_failed", "比对时 panic：x"),
-            "run_failed"
-        );
-        assert_eq!(
-            classify_failure("compare-failed", "比对时 panic：x"),
-            "run_failed"
-        );
-        assert_eq!(
-            classify_failure("no-baseline", "基准目录里没有 …"),
-            "baseline_missing"
-        );
-        assert_eq!(
-            classify_failure("resolve", "节点 1/2 不在当前 MDB"),
-            "resolve_refno_invalid"
-        );
+        assert_eq!(classify_failure("compare", "比对没有跑完：生成侧 E3D 名称重复：/A"), "compare_duplicate_name");
+        assert_eq!(classify_failure("compare", "解析 judgement.json 失败：EOF"), "compare_failed");
+        assert_eq!(classify_failure("compare_failed", "比对时 panic：x"), "run_failed");
+        assert_eq!(classify_failure("compare-failed", "比对时 panic：x"), "run_failed");
+        assert_eq!(classify_failure("no-baseline", "基准目录里没有 …"), "baseline_missing");
+        assert_eq!(classify_failure("resolve", "节点 1/2 不在当前 MDB"), "resolve_refno_invalid");
     }
 
-    /// 停在比对这一步的两种情形阶段名都是 `compare`，靠终态分：批量的 `compare-failed` 是比对没跑完，
-    /// 留一行 `stage_failure`、原因种类按报错文本分；跑完却一件都没配上的仍是 `compare_nothing_paired`。
     #[test]
     fn a_compare_that_did_not_finish_is_told_apart_from_one_that_paired_nothing() {
         let stopped = |message: &str| {
@@ -2355,24 +2073,16 @@ mod tests {
             assert_eq!(row.mismatch_by_kind[rows[0].reason_kind.as_str()], 1);
             rows[0].reason_kind.clone()
         };
-        assert_eq!(
-            stopped("比对时 panic：index out of bounds"),
-            "compare_panic"
-        );
+        assert_eq!(stopped("比对时 panic：index out of bounds"), "compare_panic");
         assert_eq!(
             stopped("比对没有跑完：生成侧主键重复：Name(\"/A\")"),
             "compare_duplicate_key"
         );
         assert_eq!(stopped("没有跑到这个根"), "compare_failed");
-        // GitHub #163：基准的最外一层不是这个单元的上级根。
         assert_eq!(
-            stopped(
-                "比对没有跑完：基准不是这个单元——基准的最外一层是 /MDS/TEMPLATES，这个单元的上级根是 /MDS/TEMPLATES-OGL"
-            ),
+            stopped("比对没有跑完：基准不是这个单元——基准的最外一层是 /MDS/TEMPLATES，这个单元的上级根是 /MDS/TEMPLATES-OGL"),
             "compare_baseline_not_this_unit"
         );
-
-        // 比对跑完、判红、一件都没配上：终态是 `fail`，不是没跑完。
         let mut unpaired = facts("b-1/ams7999/1_5", "1/5", VERDICT_FAIL, Vec::new());
         unpaired.message = "没有配上任何构件".to_string();
         unpaired.counts = RvmCounts::default();
@@ -2380,10 +2090,6 @@ mod tests {
         let (_, rows) = build_rows(&unpaired);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].reason_kind, "compare_nothing_paired");
-
-        // 「比对跑完了但一件都没配上」与「比对根本没跑完」是两回事（GitHub #131）：
-        // 两者的阶段名都是 `compare`，靠终态分——批量的 `compare-failed` 是没跑完，
-        // 走上面那条 stage_failure 分支，原因种类按报错文本分，不能冒充 `compare_nothing_paired`。
         for (message, expected) in [
             ("比对时 panic：index out of bounds", "compare_panic"),
             (
@@ -2401,13 +2107,8 @@ mod tests {
             let (_, rows) = build_rows(&not_finished);
             assert_eq!(rows.len(), 1, "{message}");
             assert_eq!(rows[0].reason_kind, expected, "{message}");
-            assert_ne!(
-                rows[0].reason_kind, "compare_nothing_paired",
-                "比对没跑完不能冒充「跑完了但没配上」：{message}"
-            );
+            assert_ne!(rows[0].reason_kind, "compare_nothing_paired", "比对没跑完不能冒充「跑完了但没配上」：{message}");
         }
-
-        // 比对跑完、判红、差异在清单里：不另留 stage_failure。
         let red = facts(
             "b-1/ams7999/1_6",
             "1/6",
@@ -2421,7 +2122,6 @@ mod tests {
         );
     }
 
-    /// 写两次同一 `run_id` 不留两份；按 refno / 原因种类 / 运行号都查得到；汇总按种类计数。
     #[tokio::test]
     async fn persisting_twice_is_idempotent_and_rows_are_queryable() {
         let db = database("roundtrip").await;
@@ -2438,18 +2138,12 @@ mod tests {
         let (row, rows) = build_rows(&run);
         persist_on(&db, &row, &rows).await.unwrap();
         persist_on(&db, &row, &rows).await.unwrap();
-        // 幂等也包括表定义：再跑一遍 DDL 不许清行。
         ensure_schema_on(&db).await.unwrap();
-
         let runs = list_runs_on(
             &db,
-            &RunFilter {
-                refno: Some("=1/2".to_string()),
-                ..RunFilter::default()
-            },
+            &RunFilter { refno: Some("=1/2".to_string()),..RunFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert_eq!(runs[0]["run_id"], "b-1/ams7999/1_2");
         assert_eq!(runs[0]["verdict"], VERDICT_FAIL);
@@ -2457,22 +2151,16 @@ mod tests {
         assert_eq!(runs[0]["counts"]["both"], 10);
         assert_eq!(runs[0]["mismatch_by_kind"][reason::AABB_SHIFTED], 1);
         assert!(runs[0].get("id").is_none(), "不吐记录 id：{:?}", runs[0]);
-
         let all = list_mismatches_on(
             &db,
-            &MismatchFilter {
-                run_id: Some("b-1/ams7999/1_2".to_string()),
-                ..MismatchFilter::default()
-            },
+            &MismatchFilter { run_id: Some("b-1/ams7999/1_2".to_string()),..MismatchFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(all.len(), 4, "三条差异 + 一条中心线，重写不翻倍：{all:?}");
         assert_eq!(all[0]["seq"], 0);
         assert_eq!(all[0]["reason_kind"], reason::AABB_SHIFTED);
         assert_eq!(all[0]["reason"], "SJOI 1 /S 偏了 'x' \\ y");
         assert_eq!(all[0]["baseline_aabb"][3], 1.0);
-
         let swapped = list_mismatches_on(
             &db,
             &MismatchFilter {
@@ -2481,46 +2169,30 @@ mod tests {
                 ..MismatchFilter::default()
             },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(swapped.len(), 1);
         assert_eq!(swapped[0]["name"], "PCLA 1 /P");
-
         let errors_only = list_mismatches_on(
             &db,
-            &MismatchFilter {
-                severity: Some(reason::ERROR.to_string()),
-                ..MismatchFilter::default()
-            },
+            &MismatchFilter { severity: Some(reason::ERROR.to_string()),..MismatchFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(errors_only.len(), 2);
-
         let summary = reason_summary_on(
             &db,
-            &MismatchFilter {
-                batch_id: Some("b-1".to_string()),
-                ..MismatchFilter::default()
-            },
+            &MismatchFilter { batch_id: Some("b-1".to_string()),..MismatchFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         let kinds: BTreeMap<String, u64> = summary
             .iter()
             .map(|row| {
-                (
-                    row["reason_kind"].as_str().unwrap().to_string(),
-                    row["n"].as_u64().unwrap(),
-                )
+                (row["reason_kind"].as_str().unwrap().to_string(), row["n"].as_u64().unwrap())
             })
             .collect();
         assert_eq!(kinds[reason::AABB_SHIFTED], 1);
         assert_eq!(kinds[reason::AABB_AXES_SWAPPED], 1);
         assert_eq!(kinds[reason::FACET_VS_ANALYTIC], 1);
         assert_eq!(kinds[reason::CENTRELINE_ONLY], 1);
-
-        // 第二次运行同一个根：历史按时间倒序，最新在前，两条都在。
         let mut again = facts("b-2/ams7999/1_2", "1/2", "pass", Vec::new());
         again.batch_id = Some("b-2".to_string());
         again.finished_at = run.finished_at + chrono::Duration::seconds(5);
@@ -2528,36 +2200,22 @@ mod tests {
         persist_on(&db, &row2, &rows2).await.unwrap();
         let history = list_runs_on(
             &db,
-            &RunFilter {
-                dbnum: Some(7999),
-                ..RunFilter::default()
-            },
+            &RunFilter { dbnum: Some(7999),..RunFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0]["run_id"], "b-2/ams7999/1_2");
         assert_eq!(history[1]["run_id"], "b-1/ams7999/1_2");
         let only_pass = list_runs_on(
             &db,
-            &RunFilter {
-                verdict: Some("pass".to_string()),
-                ..RunFilter::default()
-            },
+            &RunFilter { verdict: Some("pass".to_string()),..RunFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(only_pass.len(), 1);
     }
 
     /// 一个 ZONE 单元的事实：自己是 `refno`，上级根是 `root`（SITE `/SITE-A`）。
-    fn zone_facts(
-        batch: &str,
-        refno: &str,
-        root: &str,
-        verdict: &str,
-        mismatches: Vec<RvmMismatch>,
-    ) -> RunFacts {
+    fn zone_facts(batch: &str, refno: &str, root: &str, verdict: &str, mismatches: Vec<RvmMismatch>) -> RunFacts {
         let run_id = format!("{batch}/ams7999/{}", refno.replace('/', "_"));
         let mut run = facts(&run_id, refno, verdict, mismatches);
         run.batch_id = Some(batch.to_string());
@@ -2576,20 +2234,12 @@ mod tests {
         persist_on(db, &row, &rows).await.unwrap();
     }
 
-    /// 三批：`b-old` 是加上级根字段之前的老行（整根，没有 `unit` / `root_refno`），`b-r` 是整根的新行，
-    /// `b-z` 是按 ZONE 拆开的四个单元（根 1/2 下两个 ZONE 加一个兜底，根 1/3 下一个 ZONE）；另有一条页面单根。
     async fn seed_roots_and_units(db: &Surreal<Any>) {
         let at = chrono::Local::now();
-        let mut old = facts(
-            "b-old/ams7999/1_2",
-            "1/2",
-            VERDICT_FAIL,
-            vec![mismatch("off", reason::AABB_OFF, "/OLD", "BOX")],
-        );
+        let mut old = facts("b-old/ams7999/1_2", "1/2", VERDICT_FAIL, vec![mismatch("off", reason::AABB_OFF, "/OLD", "BOX")]);
         old.batch_id = Some("b-old".to_string());
         old.finished_at = at - chrono::Duration::seconds(60);
         put(db, &old).await;
-
         let mut root = facts("b-r/ams7999/1_2", "1/2", "pass", Vec::new());
         root.batch_id = Some("b-r".to_string());
         root.unit = Some("root".to_string());
@@ -2598,7 +2248,6 @@ mod tests {
         root.root_name = Some("/SITE-A".to_string());
         root.finished_at = at - chrono::Duration::seconds(30);
         put(db, &root).await;
-
         let failing = zone_facts(
             "b-z",
             "5/1",
@@ -2614,29 +2263,21 @@ mod tests {
         fallback.status = "empty".to_string();
         put(db, &fallback).await;
         put(db, &zone_facts("b-z", "6/1", "1/3", "pass", Vec::new())).await;
-
         let mut page = facts("rvm-check-1", "1/2", "pass", Vec::new());
         page.source = SOURCE_PAGE;
         page.batch_id = None;
         put(db, &page).await;
     }
 
-    /// 按上级根查：它下面的单元行、它自己的根行都在；没有 `root_refno` 的老行与页面单根把自己的
-    /// refno 当上级根。差异行同样按上级根查得到。别的根不混进来。
     #[tokio::test]
     async fn runs_and_mismatches_are_found_by_their_root() {
         let db = database("by-root").await;
         seed_roots_and_units(&db).await;
-
         let under = list_runs_on(
             &db,
-            &RunFilter {
-                root_refno: Some("=1/2".to_string()),
-                ..RunFilter::default()
-            },
+            &RunFilter { root_refno: Some("=1/2".to_string()),..RunFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         let mut ids: Vec<&str> = under
             .iter()
             .map(|run| run["run_id"].as_str().unwrap())
@@ -2644,33 +2285,19 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(
             ids,
-            [
-                "b-old/ams7999/1_2",
-                "b-r/ams7999/1_2",
-                "b-z/ams7999/5_1",
-                "b-z/ams7999/5_2",
-                "b-z/ams7999/5_3",
-                "rvm-check-1",
-            ]
+            ["b-old/ams7999/1_2", "b-r/ams7999/1_2", "b-z/ams7999/5_1", "b-z/ams7999/5_2", "b-z/ams7999/5_3", "rvm-check-1",]
         );
-
         let zones = list_runs_on(
             &db,
-            &RunFilter {
-                root_refno: Some("1_2".to_string()),
-                unit: Some("zone".to_string()),
-                ..RunFilter::default()
-            },
+            &RunFilter { root_refno: Some("1_2".to_string()), unit: Some("zone".to_string()),..RunFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(zones.len(), 2, "{zones:?}");
         assert!(
             zones
                 .iter()
                 .all(|run| run["root_refno"] == "1/2" && run["root_name"] == "/SITE-A")
         );
-
         let errors = list_mismatches_on(
             &db,
             &MismatchFilter {
@@ -2679,8 +2306,7 @@ mod tests {
                 ..MismatchFilter::default()
             },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         let mut names: Vec<&str> = errors
             .iter()
             .map(|row| row["name"].as_str().unwrap())
@@ -2701,7 +2327,6 @@ mod tests {
             .collect()
     }
 
-    /// 「最近的」要真是最近的：按建了索引的字段（库号、批号）过滤再按完成时刻倒序截取。记录号越靠前
     /// 完成得越早，按索引顺序截就会拿到最旧的。这些单字段索引上实测不受 `pe_dbnum_noun` 那个排序分页坑影响
     /// （那个坑出在复合索引上，见 `common.surql`），这里钉住。
     #[tokio::test]
@@ -2721,8 +2346,6 @@ mod tests {
         assert_eq!(latest_run_ids(&db, RunFilter::default()).await, expected, "不过滤");
     }
 
-    /// 一次运行的差异行一页一页往后翻（按 `run_id` 过滤走单字段索引）：每行正好出现一次，顺序和一次取全
-    /// 一样。同上，实测是对的，这里钉住。
     #[tokio::test]
     async fn mismatch_pages_walk_every_row_once_when_the_run_index_filters_them() {
         let db = database("mismatch-pages").await;
@@ -2747,13 +2370,10 @@ mod tests {
         assert_eq!(walked, whole, "每页 5 条翻完要和一次取全一样");
     }
 
-    /// 汇总：一批里一个上级根一行，单元数、终态、计数、差异行数都是各单元之和，没过的单元列出来。
-    /// 整根那一行与按 ZONE 拆开的各行分开汇总（`mode`），不相加；页面单根不进汇总；最新的批在前。
     #[tokio::test]
     async fn rollup_sums_units_per_root_and_keeps_the_two_modes_apart() {
         let db = database("rollup").await;
         seed_roots_and_units(&db).await;
-
         let all = rollup_on(&db, &RunFilter::default()).await.unwrap();
         assert_eq!(all["scanned"], 6, "六条批量行，页面单根不算：{all}");
         assert_eq!(all["truncated"], false);
@@ -2761,23 +2381,10 @@ mod tests {
         let keys: Vec<(&str, &str, &str)> = roots
             .iter()
             .map(|root| {
-                (
-                    root["batch_id"].as_str().unwrap(),
-                    root["root_refno"].as_str().unwrap(),
-                    root["mode"].as_str().unwrap(),
-                )
+                (root["batch_id"].as_str().unwrap(), root["root_refno"].as_str().unwrap(), root["mode"].as_str().unwrap())
             })
             .collect();
-        assert_eq!(
-            keys,
-            [
-                ("b-z", "1/2", "zone"),
-                ("b-z", "1/3", "zone"),
-                ("b-r", "1/2", "root"),
-                ("b-old", "1/2", "root"),
-            ]
-        );
-
+        assert_eq!(keys, [("b-z", "1/2", "zone"), ("b-z", "1/3", "zone"), ("b-r", "1/2", "root"), ("b-old", "1/2", "root"),]);
         let zones = &roots[0];
         assert_eq!(zones["root_noun"], "SITE");
         assert_eq!(zones["root_name"], "/SITE-A");
@@ -2798,18 +2405,14 @@ mod tests {
         assert_eq!(zones["mismatch_total"], 1);
         assert_eq!(zones["seconds"]["generate"], 7.5);
         assert_eq!(zones["gen_peak_private_mb"], 900);
-
         assert_eq!(roots[1]["runs"], 1);
         assert_eq!(roots[1]["clean"], true);
-        // 整根的行：上级根的 noun / 名字就是它自己的；老行没有 `unit`，算整根。
         assert_eq!(roots[2]["units"]["root"], 1);
         assert_eq!(roots[2]["root_name"], "/SITE-A");
         assert_eq!(roots[2]["counts"]["both"], 10);
         assert_eq!(roots[3]["units"]["root"], 1);
         assert_eq!(roots[3]["root_noun"], "SITE");
         assert_eq!(roots[3]["clean"], false);
-
-        // 命令行与 HTTP 走的是同一个入口，条件照常收窄。
         let one = answer_on(
             &db,
             &Query::Rollup(RunFilter {
@@ -2818,38 +2421,28 @@ mod tests {
                 ..RunFilter::default()
             }),
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(one["count"], 1);
         assert_eq!(one["roots"][0]["root_refno"], "1/3");
         let runs = answer_on(
             &db,
-            &Query::Runs(RunFilter {
-                batch_id: Some("b-z".to_string()),
-                ..RunFilter::default()
-            }),
+            &Query::Runs(RunFilter { batch_id: Some("b-z".to_string()),..RunFilter::default() }),
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(runs["count"], 4);
         assert_eq!(runs["runs"].as_array().unwrap().len(), 4);
     }
 
-    /// GitHub #130 / #158：`build_rows` 带范围时写出两格，不带时两格都不落（老行按整单元）。
     #[test]
     fn build_rows_writes_scope_only_when_the_run_was_partial() {
         let mut partial = facts("b-1/ams7999/5_2", "5/2", VERDICT_FAIL, Vec::new());
-        partial.scope = Some(ElementScope {
-            kind: "subtree".to_string(),
-            refno: "5/9".to_string(),
-        });
+        partial.scope = Some(ElementScope { kind: "subtree".to_string(), refno: "5/9".to_string(), });
         let (row, _) = build_rows(&partial);
         assert_eq!(row.scope_kind.as_deref(), Some("subtree"));
         assert_eq!(row.scope_refno.as_deref(), Some("5/9"));
         let value = serde_json::to_value(&row).unwrap();
         assert_eq!(value["scope_kind"], "subtree");
         assert_eq!(value["scope_refno"], "5/9");
-
         let (whole, _) = build_rows(&facts("b-1/ams7999/5_1", "5/1", "pass", Vec::new()));
         assert_eq!(whole.scope_kind, None);
         assert_eq!(whole.scope_refno, None);
@@ -2858,8 +2451,6 @@ mod tests {
         assert!(value.get("scope_refno").is_none(), "{value}");
     }
 
-    /// GitHub #130：只核对了单元里一块的运行（`--scope`）在运行行上带范围，汇总时另成 `mode = "scope"` 一行，
-    /// 不进整单元那一行的终态与 `clean`；查询能按有没有范围筛，没有范围的行不出这两格。
     #[tokio::test]
     async fn scoped_runs_carry_their_scope_and_stay_out_of_the_whole_unit_rollup() {
         let db = database("rollup-scope").await;
@@ -2871,12 +2462,8 @@ mod tests {
             VERDICT_FAIL,
             vec![mismatch("off", reason::AABB_SHIFTED, "/P9", "PIPE")],
         );
-        scoped.scope = Some(ElementScope {
-            kind: "node".to_string(),
-            refno: "5/9".to_string(),
-        });
+        scoped.scope = Some(ElementScope { kind: "node".to_string(), refno: "5/9".to_string(), });
         put(&db, &scoped).await;
-
         let all = rollup_on(&db, &RunFilter::default()).await.unwrap();
         let roots = all["roots"].as_array().unwrap();
         let modes: Vec<&str> = roots
@@ -2887,54 +2474,35 @@ mod tests {
         let zone = &roots[1];
         assert_eq!(zone["runs"], 1);
         assert_eq!(zone["status"]["pass"], 1);
-        assert_eq!(
-            zone["clean"], true,
-            "只核对一块的那次不冒充整单元的结论：{zone}"
-        );
+        assert_eq!(zone["clean"], true, "只核对一块的那次不冒充整单元的结论：{zone}");
         let scope = &roots[0];
         assert_eq!(scope["runs"], 1);
         assert_eq!(scope["clean"], false);
         assert_eq!(scope["not_clean"][0]["refno"], "5/2");
-
         let only_scoped = list_runs_on(
             &db,
-            &RunFilter {
-                scoped: Some(true),
-                ..RunFilter::default()
-            },
+            &RunFilter { scoped: Some(true),..RunFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(only_scoped.len(), 1, "{only_scoped:?}");
         assert_eq!(only_scoped[0]["scope_kind"], "node");
         assert_eq!(only_scoped[0]["scope_refno"], "5/9");
         let whole = list_runs_on(
             &db,
-            &RunFilter {
-                scoped: Some(false),
-                ..RunFilter::default()
-            },
+            &RunFilter { scoped: Some(false),..RunFilter::default() },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(whole.len(), 1, "{whole:?}");
         assert_eq!(whole[0]["refno"], "5/1");
         assert!(whole[0].get("scope_kind").is_none(), "{}", whole[0]);
     }
 
-    /// 各单元的秒数记到毫秒，汇总相加之后才取一位小数。一次导出会话摊给各单元的那几份加起来就是会话
-    /// 耗时：10 秒的会话摊给三个单元是 3.334 / 3.333 / 3.333，汇总得 10.0。先前每份先四舍五入到 0.1 秒
-    /// （各记 3.3），汇总成了 9.9。
     #[tokio::test]
     async fn rollup_adds_the_seconds_up_before_rounding_them() {
         let db = database("rollup-seconds").await;
         for (unit, export_share) in [("5/1", 3.334), ("5/2", 3.333), ("5/3", 3.333)] {
             let mut run = zone_facts("b-x", unit, "1/2", "pass", Vec::new());
-            run.seconds = StageSeconds {
-                generate: 0.537,
-                e3d_export: export_share,
-                ..StageSeconds::default()
-            };
+            run.seconds = StageSeconds { generate: 0.537, e3d_export: export_share,..StageSeconds::default() };
             put(&db, &run).await;
         }
         let all = rollup_on(&db, &RunFilter::default()).await.unwrap();
@@ -2943,19 +2511,16 @@ mod tests {
         assert_eq!(root["runs"], 3);
         assert_eq!(root["seconds"]["e3d_export"], 10.0);
         assert_eq!(root["seconds"]["generate"], 1.6, "0.537 × 3 = 1.611");
-
         assert_eq!(total_seconds(3.334 + 3.333 + 3.333), 10.0);
         assert_eq!(total_seconds(191.149_999_999_999_98), 191.2);
         assert_eq!(total_seconds(191.150_000_000_000_03), 191.2);
         assert_eq!(total_seconds(212.400_000_000_000_03), 212.4);
     }
 
-    /// 入库线程的主体：送来几份落几份，送完即止；落进去的 `run_id` 按批读得回来（续跑靠它判断补不补）。
     #[tokio::test]
     async fn the_stream_persists_what_it_is_sent_and_stored_ids_read_back_per_batch() {
         let db = database("stream").await;
         assert!(stored_run_ids_on(&db, "b-z").await.unwrap().is_empty());
-
         let (facts, mut inbox) = tokio::sync::mpsc::unbounded_channel();
         let failing = zone_facts(
             "b-z",
@@ -2965,22 +2530,13 @@ mod tests {
             vec![mismatch("off", reason::AABB_SHIFTED, "/P1", "PIPE")],
         );
         facts.send(failing).unwrap();
-        facts
-            .send(zone_facts("b-z", "5/2", "1/2", "pass", Vec::new()))
-            .unwrap();
-        facts
-            .send(zone_facts("b-other", "5/9", "1/2", "pass", Vec::new()))
-            .unwrap();
+        facts.send(zone_facts("b-z", "5/2", "1/2", "pass", Vec::new())).unwrap();
+        facts.send(zone_facts("b-other", "5/9", "1/2", "pass", Vec::new())).unwrap();
         drop(facts);
-
         let outcome = untimed(persist_stream(&db, &mut inbox, &AtomicUsize::new(0)).await);
         assert_eq!(
             outcome,
-            StoreOutcome {
-                runs: 3,
-                rows: 1,
-                ..StoreOutcome::default()
-            }
+            StoreOutcome { runs: 3, rows: 1,..StoreOutcome::default() }
         );
         assert_eq!(outcome.into_result(), Ok((3, 1)));
         assert_eq!(
@@ -2989,14 +2545,10 @@ mod tests {
         );
     }
 
-    /// 命令行查询不建表：库里还没有这几张表（从没跑过对拍）时，各种查询都回空，不报错。
     #[tokio::test]
     async fn queries_on_a_store_without_the_tables_come_back_empty() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-        db.use_ns("rvm_check_store")
-            .use_db("no-tables")
-            .await
-            .unwrap();
+        db.use_ns("rvm_check_store").use_db("no-tables").await.unwrap();
         for query in [
             Query::Runs(RunFilter::default()),
             Query::Rollup(RunFilter::default()),
@@ -3010,13 +2562,8 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------------------------ 构件级结果
+    use crate::check::element::{ DERIVED_CONTAINER_RECORD, DERIVED_CONTAINER_TUBES, Derived, SEVERITY_OK, };
 
-    use crate::check::element::{
-        DERIVED_CONTAINER_RECORD, DERIVED_CONTAINER_TUBES, Derived, SEVERITY_OK,
-    };
-
-    /// 一条构件级结果：通过的档给 `ok`，其余给 `error` 加一句原因。
     fn element(refno: Option<&str>, grade: &str, name: &str) -> ElementCheck {
         let passed = grade::passed(grade);
         let paired = matches!(
@@ -3052,21 +2599,14 @@ mod tests {
         }
     }
 
-    /// 记在属主名下的派生件。
     fn derived(owner: &str, kind: &str, ordinal: usize, grade: &str) -> ElementCheck {
         ElementCheck {
-            derived: Some(Derived {
-                kind: kind.to_string(),
-                ordinal,
-                from: Some("7/100".to_string()),
-                to: None,
-            }),
+            derived: Some(Derived { kind: kind.to_string(), ordinal, from: Some("7/100".to_string()), to: None, }),
             noun: "TUBI".to_string(),
             ..element(Some(owner), grade, &format!("TUBI {ordinal} of BRAN /B"))
         }
     }
 
-    /// 一个 ZONE 单元（`unit`，上级根 `root`）在 `at` 完成的一次核对，带构件级结果。
     fn unit_run(
         batch: &str,
         unit: &str,
@@ -3090,14 +2630,10 @@ mod tests {
         list_elements_on(db, &filter).await.unwrap().0
     }
 
-    /// 库里全部构件行的 `(键, 判档, 所在单元)`，按键排。
     async fn element_table(db: &Surreal<Any>) -> Vec<(String, String, String)> {
         let mut rows: Vec<(String, String, String)> = elements_where(
             db,
-            ElementFilter {
-                limit: Some(5000),
-                ..ElementFilter::default()
-            },
+            ElementFilter { limit: Some(5000),..ElementFilter::default() },
         )
         .await
         .iter()
@@ -3117,9 +2653,6 @@ mod tests {
         (key.to_string(), grade.to_string(), unit.to_string())
     }
 
-    /// 记录 id 的键由 refno 得出：有自己 refno 的就是 `a_b`；派生件记在属主名下带序号，只在基准侧的管身
-    /// 另起一格；refno 没解出来的用「单元 + 判档 + 显示名」，名字太长就截断加哈希——都是确定的，重跑得同一个键。
-    /// 基准里按名字解出的 refno 与某个生成件相同时，refno 那个键留给生成件，基准那一行换带后缀的键。
     #[test]
     fn element_rows_are_keyed_by_refno_with_deterministic_fallbacks() {
         let long_name = format!("BOX 1 of EQUIPMENT /{}", "X".repeat(300));
@@ -3128,12 +2661,7 @@ mod tests {
             derived("1/20", "implied_tube", 2, "exact"),
             derived("1/20", "implied_tube", 2, "only_baseline"),
             derived("1/20", DERIVED_CONTAINER_TUBES, 0, "off"),
-            derived(
-                "1/20",
-                DERIVED_CONTAINER_RECORD,
-                3,
-                "container_only_baseline",
-            ),
+            derived("1/20", DERIVED_CONTAINER_RECORD, 3, "container_only_baseline"),
             element(None, "only_baseline", "BOX 2 of EQUIPMENT /E1"),
             element(Some("24383/1234"), "unkeyable_baseline", "/A-OLD-NAME"),
             element(None, "only_generated", &long_name),
@@ -3149,20 +2677,10 @@ mod tests {
         assert_eq!(keys[4], "1_20:TUBES:R3");
         assert_eq!(keys[5], "5_1~only_baseline~BOX 2 of EQUIPMENT /E1");
         assert_eq!(keys[6], "24383_1234~unkeyable_baseline");
-        assert!(
-            keys[7].starts_with("5_1~only_generated~BOX 1 of EQUIPMENT /XXXX")
-                && keys[7].contains('#'),
-            "{}",
-            keys[7]
-        );
+        assert!(keys[7].starts_with("5_1~only_generated~BOX 1 of EQUIPMENT /XXXX") && keys[7].contains('#'), "{}", keys[7]);
         assert!(keys[7].chars().count() < 220, "{}", keys[7].chars().count());
         assert_eq!(keys[8], "1_21:TUBI:1");
-        assert_eq!(
-            build_element_rows(&run)[7].id,
-            keys[7],
-            "同一个名字每次得同一个键"
-        );
-
+        assert_eq!(build_element_rows(&run)[7].id, keys[7], "同一个名字每次得同一个键");
         assert_eq!(rows[6].key_shared, Some(true));
         assert!(
             rows.iter()
@@ -3191,14 +2709,10 @@ mod tests {
         }
         let ids: HashSet<&str> = keys.iter().copied().collect();
         assert_eq!(ids.len(), rows.len(), "一次比对里键不重复");
-
-        // 没有构件级结果（某一步没跑完）：一行都不出。
         let failed = zone_facts("b-z", "5/1", "1/2", VERDICT_FAIL, Vec::new());
         assert!(build_element_rows(&failed).is_empty());
     }
 
-    /// 一个单元核对完，它下面每个带几何的构件各有一行（通过的也有），写两遍不翻倍；按记录 id、按 refno、
-    /// 按单元 / 判档 / 是否通过 / noun / 批次 / 库号都查得到，能翻页；没有值的格不存。
     #[tokio::test]
     async fn element_rows_land_once_per_component_and_are_queryable() {
         let db = database("elements").await;
@@ -3219,11 +2733,7 @@ mod tests {
         assert_eq!((stored.elements, stored.stale_elements), (5, 0));
         assert!(!stored.elements_superseded);
         let again = persist_facts_on(&db, &run).await.unwrap();
-        assert_eq!(
-            (again.elements, again.stale_elements),
-            (5, 0),
-            "同一次运行重写：不清自己"
-        );
+        assert_eq!((again.elements, again.stale_elements), (5, 0), "同一次运行重写：不清自己");
         ensure_schema_on(&db).await.unwrap();
         assert_eq!(
             element_table(&db).await,
@@ -3235,24 +2745,14 @@ mod tests {
                 triple("9_1:TUBI:2", "chord", "5/1"),
             ]
         );
-
-        // 记录 id 就是 refno 的键：直接按 id 取。
-        let mut response = db
-            .query("SELECT * OMIT id FROM type::thing('rvm_check_element', '7_2');")
-            .await
-            .unwrap();
+        let mut response = db.query("SELECT * OMIT id FROM type::thing('rvm_check_element', '7_2');").await.unwrap();
         let by_id: Vec<Value> = response.take(0).unwrap();
         assert_eq!(by_id.len(), 1);
         assert_eq!(by_id[0]["refno"], "7/2");
         assert_eq!(by_id[0]["reason"], "/B 超差");
-
-        // 按 refno：有自己 refno 的一行；属主的 refno 取到记在它名下的派生件。
         let own = elements_where(
             &db,
-            ElementFilter {
-                refno: Some("=7/1".to_string()),
-                ..ElementFilter::default()
-            },
+            ElementFilter { refno: Some("=7/1".to_string()),..ElementFilter::default() },
         )
         .await;
         assert_eq!(own.len(), 1, "{own:?}");
@@ -3298,10 +2798,7 @@ mod tests {
         }
         let tubes = elements_where(
             &db,
-            ElementFilter {
-                refno: Some("9_1".to_string()),
-                ..ElementFilter::default()
-            },
+            ElementFilter { refno: Some("9_1".to_string()),..ElementFilter::default() },
         )
         .await;
         assert_eq!(tubes.len(), 2);
@@ -3309,37 +2806,24 @@ mod tests {
             && row["derived_kind"] == "implied_tube"
             && row["tube_from"] == "7/100"));
         assert_eq!(tubes[1]["derived_ordinal"], 2);
-
-        // 没通过的：超差的那件带原因；refno 没解出来的那件没有 `refno` 这一格。
         let failed = elements_where(
             &db,
-            ElementFilter {
-                unit_refno: Some("5/1".to_string()),
-                passed: Some(false),
-                ..ElementFilter::default()
-            },
+            ElementFilter { unit_refno: Some("5/1".to_string()), passed: Some(false),..ElementFilter::default() },
         )
         .await;
         assert_eq!(failed.len(), 2, "{failed:?}");
         let unresolved = elements_where(
             &db,
-            ElementFilter {
-                refno_resolved: Some(false),
-                ..ElementFilter::default()
-            },
+            ElementFilter { refno_resolved: Some(false),..ElementFilter::default() },
         )
         .await;
         assert_eq!(unresolved.len(), 1);
         assert!(unresolved[0].get("refno").is_none());
         assert_eq!(unresolved[0]["name"], "/GONE");
         assert_eq!(unresolved[0]["reason_kind"], reason::AABB_OFF);
-
         for (filter, expected) in [
             (
-                ElementFilter {
-                    grade: Some("chord".to_string()),
-                    ..ElementFilter::default()
-                },
+                ElementFilter { grade: Some("chord".to_string()),..ElementFilter::default() },
                 1,
             ),
             (
@@ -3368,21 +2852,12 @@ mod tests {
                 2,
             ),
             (
-                ElementFilter {
-                    dbnum: Some(1),
-                    ..ElementFilter::default()
-                },
+                ElementFilter { dbnum: Some(1),..ElementFilter::default() },
                 0,
             ),
         ] {
-            assert_eq!(
-                elements_where(&db, filter.clone()).await.len(),
-                expected,
-                "{filter:?}"
-            );
+            assert_eq!(elements_where(&db, filter.clone()).await.len(), expected, "{filter:?}");
         }
-
-        // 翻页：命令行与 HTTP 走的同一个入口，应答 `{count, more, rows}`；两页接起来不重不漏。
         let page = |limit: usize, offset: usize| ElementFilter {
             unit_refno: Some("5/1".to_string()),
             limit: Some(limit),
@@ -3405,17 +2880,11 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), 5);
-
-        // 按判档计数：一个单元一组，`counts` 摆回运行行的形状。
         let grades = answer_on(
             &db,
-            &Query::ElementGrades(ElementFilter {
-                batch_id: Some("b-z".to_string()),
-                ..ElementFilter::default()
-            }),
+            &Query::ElementGrades(ElementFilter { batch_id: Some("b-z".to_string()),..ElementFilter::default() }),
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(grades["count"], 1);
         assert_eq!(grades["rows"], 5);
         assert_eq!(grades["passed"], 3);
@@ -3434,9 +2903,6 @@ mod tests {
         assert_eq!(unit["counts"]["kind_match"], 4);
     }
 
-    /// 重新核对：同一个构件覆盖旧行、只留最新一次（`run_id` / `batch_id` 跟着换）；上一次留下、这次已经
-    /// 不在这个单元下面的行清掉，别的单元的行不动。构件挪到另一个单元时跟着走，不被原单元清掉。
-    /// 整根核对一遍，这个根下此前按 ZONE 写的行也一并清。
     #[tokio::test]
     async fn a_recheck_overwrites_in_place_and_sweeps_what_left_the_unit() {
         let db = database("recheck").await;
@@ -3448,19 +2914,7 @@ mod tests {
             element(Some("7/3"), "exact", "/C"),
         ];
         put_all(&db, &unit_run("b-1", "5/1", "1/2", at(0), abc)).await;
-        put_all(
-            &db,
-            &unit_run(
-                "b-1",
-                "5/2",
-                "1/2",
-                at(1),
-                vec![element(Some("7/4"), "exact", "/D")],
-            ),
-        )
-        .await;
-
-        // 5/1 重新核对：A 这次超差，B 还在，C 没了。
+        put_all(&db, &unit_run("b-1", "5/2", "1/2", at(1), vec![element(Some("7/4"), "exact", "/D")])).await;
         let stored = put_all(
             &db,
             &unit_run(
@@ -3468,36 +2922,24 @@ mod tests {
                 "5/1",
                 "1/2",
                 at(5),
-                vec![
-                    element(Some("7/1"), "off", "/A"),
-                    element(Some("7/2"), "exact", "/B"),
-                ],
+                vec![element(Some("7/1"), "off", "/A"), element(Some("7/2"), "exact", "/B"),],
             ),
         )
         .await;
         assert_eq!((stored.elements, stored.stale_elements), (2, 1));
         assert_eq!(
             element_table(&db).await,
-            [
-                triple("7_1", "off", "5/1"),
-                triple("7_2", "exact", "5/1"),
-                triple("7_4", "exact", "5/2"),
-            ]
+            [triple("7_1", "off", "5/1"), triple("7_2", "exact", "5/1"), triple("7_4", "exact", "5/2"),]
         );
         let a = elements_where(
             &db,
-            ElementFilter {
-                refno: Some("7/1".to_string()),
-                ..ElementFilter::default()
-            },
+            ElementFilter { refno: Some("7/1".to_string()),..ElementFilter::default() },
         )
         .await;
         assert_eq!(a[0]["run_id"], "b-2/ams7999/5_1");
         assert_eq!(a[0]["batch_id"], "b-2");
         assert_eq!(a[0]["reason"], "/A 超差");
         assert_eq!(a[0]["finished_unix_ms"], at(5).timestamp_millis());
-
-        // B 挪到了 5/2：5/2 核对时行跟着换单元；随后 5/1 再核对（只剩 A）不会把它清掉。
         let stored = put_all(
             &db,
             &unit_run(
@@ -3505,104 +2947,47 @@ mod tests {
                 "5/2",
                 "1/2",
                 at(6),
-                vec![
-                    element(Some("7/4"), "exact", "/D"),
-                    element(Some("7/2"), "exact", "/B"),
-                ],
+                vec![element(Some("7/4"), "exact", "/D"), element(Some("7/2"), "exact", "/B"),],
             ),
         )
         .await;
         assert_eq!(stored.stale_elements, 0);
-        let stored = put_all(
-            &db,
-            &unit_run(
-                "b-3",
-                "5/1",
-                "1/2",
-                at(7),
-                vec![element(Some("7/1"), "exact", "/A")],
-            ),
-        )
-        .await;
+        let stored = put_all(&db, &unit_run("b-3", "5/1", "1/2", at(7), vec![element(Some("7/1"), "exact", "/A")])).await;
         assert_eq!(stored.stale_elements, 0, "B 已经记在 5/2 名下");
         assert_eq!(
             element_table(&db).await,
-            [
-                triple("7_1", "exact", "5/1"),
-                triple("7_2", "exact", "5/2"),
-                triple("7_4", "exact", "5/2"),
-            ]
+            [triple("7_1", "exact", "5/1"), triple("7_2", "exact", "5/2"), triple("7_4", "exact", "5/2"),]
         );
-
-        // 核对通过但两侧都空（empty）：这个单元名下一行不剩。
         let stored = put_all(&db, &unit_run("b-4", "5/2", "1/2", at(8), Vec::new())).await;
         assert_eq!((stored.elements, stored.stale_elements), (0, 2));
-
-        // 整根核对：根 1/2 下只剩 A 与新出现的 X；此前按 ZONE 写的行只要这次没再出现就清。
-        put_all(
-            &db,
-            &unit_run(
-                "b-4",
-                "5/3",
-                "1/2",
-                at(9),
-                vec![element(Some("7/7"), "exact", "/Z")],
-            ),
-        )
-        .await;
-        put_all(
-            &db,
-            &unit_run(
-                "b-4",
-                "6/1",
-                "1/3",
-                at(9),
-                vec![element(Some("8/1"), "exact", "/OTHER")],
-            ),
-        )
-        .await;
+        put_all(&db, &unit_run("b-4", "5/3", "1/2", at(9), vec![element(Some("7/7"), "exact", "/Z")])).await;
+        put_all(&db, &unit_run("b-4", "6/1", "1/3", at(9), vec![element(Some("8/1"), "exact", "/OTHER")])).await;
         let mut whole = unit_run(
             "b-root",
             "1/2",
             "1/2",
             at(20),
-            vec![
-                element(Some("7/1"), "exact", "/A"),
-                element(Some("7/9"), "exact", "/X"),
-            ],
+            vec![element(Some("7/1"), "exact", "/A"), element(Some("7/9"), "exact", "/X"),],
         );
         whole.unit = Some("root".to_string());
         whole.elements.as_mut().unwrap().unit_kind = "root".to_string();
         let stored = put_all(&db, &whole).await;
-        assert_eq!(
-            (stored.elements, stored.stale_elements),
-            (2, 1),
-            "5/3 留下的 /Z"
-        );
+        assert_eq!((stored.elements, stored.stale_elements), (2, 1), "5/3 留下的 /Z");
         assert_eq!(
             element_table(&db).await,
-            [
-                triple("7_1", "exact", "1/2"),
-                triple("7_9", "exact", "1/2"),
-                triple("8_1", "exact", "6/1"),
-            ],
+            [triple("7_1", "exact", "1/2"), triple("7_9", "exact", "1/2"), triple("8_1", "exact", "6/1"),],
             "别的根不动"
         );
     }
 
-    async fn put_all(db: &Surreal<Any>, run: &RunFacts) -> Stored {
-        persist_facts_on(db, run).await.unwrap()
-    }
+    async fn put_all(db: &Surreal<Any>, run: &RunFacts) -> Stored { persist_facts_on(db, run).await.unwrap() }
 
-    /// 入库线程交回的账去掉用时（每次跑都不一样），其余逐格比。
     fn untimed(mut outcome: StoreOutcome) -> StoreOutcome {
         outcome.millis = 0;
         outcome.element_millis = 0;
         outcome
     }
 
-    /// 只核对单元里的一块（`--scope`、页面上比单元之下的节点）：范围之外的行不动，范围里的行带上范围；
-    /// 同一范围再核对时只清这个范围上次留下的；之后整个单元核对一遍，范围留下的也一并清。
     #[tokio::test]
     async fn a_scoped_recheck_only_sweeps_what_the_same_scope_left() {
         let db = database("scoped").await;
@@ -3631,54 +3016,27 @@ mod tests {
             ),
         )
         .await;
-
         let stored = put_all(
             &db,
-            &scoped(
-                "b-s1",
-                5,
-                vec![
-                    element(Some("7/2"), "off", "/B"),
-                    element(Some("7/5"), "exact", "/E"),
-                ],
-            ),
+            &scoped("b-s1", 5, vec![element(Some("7/2"), "off", "/B"), element(Some("7/5"), "exact", "/E"),]),
         )
         .await;
-        assert_eq!(
-            (stored.elements, stored.stale_elements),
-            (2, 0),
-            "A、C 在范围外，不清"
-        );
+        assert_eq!((stored.elements, stored.stale_elements), (2, 0), "A、C 在范围外，不清");
         let b = elements_where(
             &db,
-            ElementFilter {
-                refno: Some("7/2".to_string()),
-                ..ElementFilter::default()
-            },
+            ElementFilter { refno: Some("7/2".to_string()),..ElementFilter::default() },
         )
         .await;
         assert_eq!(b[0]["grade"], "off");
         assert_eq!(b[0]["scope_kind"], "subtree");
         assert_eq!(b[0]["scope_refno"], "8/1");
         assert_eq!(b[0]["unit_refno"], "5/1", "仍记在所属单元名下");
-
-        // 同一范围再核对：这次只有 B，上次这个范围留下的 E 清掉；范围外的 A、C 仍在。
-        let stored = put_all(
-            &db,
-            &scoped("b-s2", 10, vec![element(Some("7/2"), "exact", "/B")]),
-        )
-        .await;
+        let stored = put_all(&db, &scoped("b-s2", 10, vec![element(Some("7/2"), "exact", "/B")])).await;
         assert_eq!(stored.stale_elements, 1);
         assert_eq!(
             element_table(&db).await,
-            [
-                triple("7_1", "exact", "5/1"),
-                triple("7_2", "exact", "5/1"),
-                triple("7_3", "exact", "5/1"),
-            ]
+            [triple("7_1", "exact", "5/1"), triple("7_2", "exact", "5/1"), triple("7_3", "exact", "5/1"),]
         );
-
-        // 整个单元核对一遍（这次没有 C）：范围写下的 B 被整单元的结果覆盖，范围标记随之消失。
         let stored = put_all(
             &db,
             &unit_run(
@@ -3686,46 +3044,26 @@ mod tests {
                 "5/1",
                 "1/2",
                 at(20),
-                vec![
-                    element(Some("7/1"), "exact", "/A"),
-                    element(Some("7/2"), "exact", "/B"),
-                ],
+                vec![element(Some("7/1"), "exact", "/A"), element(Some("7/2"), "exact", "/B"),],
             ),
         )
         .await;
         assert_eq!(stored.stale_elements, 1);
         let b = elements_where(
             &db,
-            ElementFilter {
-                refno: Some("7/2".to_string()),
-                ..ElementFilter::default()
-            },
+            ElementFilter { refno: Some("7/2".to_string()),..ElementFilter::default() },
         )
         .await;
         assert!(b[0].get("scope_kind").is_none(), "{}", b[0]);
         assert_eq!(b[0]["batch_id"], "b-2");
     }
 
-    /// 只留**最后完成**的那一次：补入库的老结果不盖更新的行、不清更新的行，也不把后来已经清掉的件写回去。
-    /// 某一步没跑完的运行（没有构件级结果）不动这张表。
     #[tokio::test]
     async fn an_older_result_never_clobbers_newer_rows() {
         let db = database("older").await;
         let t0 = chrono::Local::now();
         let at = |seconds: i64| t0 + chrono::Duration::seconds(seconds);
-        put_all(
-            &db,
-            &unit_run(
-                "b-new",
-                "5/1",
-                "1/2",
-                at(100),
-                vec![element(Some("7/1"), "exact", "/A")],
-            ),
-        )
-        .await;
-
-        // 更早的一批后来才补入库：这个单元已经有更晚的核对，构件表不动；运行行照补。
+        put_all(&db, &unit_run("b-new", "5/1", "1/2", at(100), vec![element(Some("7/1"), "exact", "/A")])).await;
         let stored = put_all(
             &db,
             &unit_run(
@@ -3733,42 +3071,23 @@ mod tests {
                 "5/1",
                 "1/2",
                 at(0),
-                vec![
-                    element(Some("7/1"), "off", "/A"),
-                    element(Some("7/3"), "exact", "/C"),
-                ],
+                vec![element(Some("7/1"), "off", "/A"), element(Some("7/3"), "exact", "/C"),],
             ),
         )
         .await;
         assert!(stored.elements_superseded);
         assert_eq!((stored.elements, stored.stale_elements), (0, 0));
         assert_eq!(element_table(&db).await, [triple("7_1", "exact", "5/1")]);
-        assert_eq!(
-            stored_run_ids_on(&db, "b-old").await.unwrap().len(),
-            1,
-            "运行行照常补进去"
-        );
-
-        // 页面上后来单比了这个单元下面的一个节点（运行行记的是那个节点，不是单元）：A 的行比下面这次新。
-        let mut page = unit_run(
-            "x",
-            "5/1",
-            "1/2",
-            at(200),
-            vec![element(Some("7/1"), "chord", "/A")],
-        );
+        assert_eq!(stored_run_ids_on(&db, "b-old").await.unwrap().len(), 1, "运行行照常补进去");
+        let mut page = unit_run("x", "5/1", "1/2", at(200), vec![element(Some("7/1"), "chord", "/A")]);
         page.run_id = "rvm-check-page-1".to_string();
         page.source = SOURCE_PAGE;
         page.batch_id = None;
         page.refno = "7/1".to_string();
         page.unit = None;
         page.root_refno = None;
-        page.elements.as_mut().unwrap().scope = Some(ElementScope {
-            kind: "subtree".to_string(),
-            refno: "7/1".to_string(),
-        });
+        page.elements.as_mut().unwrap().scope = Some(ElementScope { kind: "subtree".to_string(), refno: "7/1".to_string(), });
         put_all(&db, &page).await;
-        // 一批介于两者之间的整单元结果补进来：A 留着页面那次的（更新），它带来的 B 是 A 之外的最新信息，照写。
         let stored = put_all(
             &db,
             &unit_run(
@@ -3776,10 +3095,7 @@ mod tests {
                 "5/1",
                 "1/2",
                 at(150),
-                vec![
-                    element(Some("7/1"), "off", "/A"),
-                    element(Some("7/2"), "exact", "/B"),
-                ],
+                vec![element(Some("7/1"), "off", "/A"), element(Some("7/2"), "exact", "/B"),],
             ),
         )
         .await;
@@ -3787,10 +3103,7 @@ mod tests {
         assert_eq!(stored.stale_elements, 0, "比这次新的行不清");
         let rows = elements_where(
             &db,
-            ElementFilter {
-                unit_refno: Some("5/1".to_string()),
-                ..ElementFilter::default()
-            },
+            ElementFilter { unit_refno: Some("5/1".to_string()),..ElementFilter::default() },
         )
         .await;
         assert_eq!(rows.len(), 2);
@@ -3800,8 +3113,6 @@ mod tests {
         assert_eq!(a["source"], "page");
         let b = rows.iter().find(|row| row["key"] == "7_2").unwrap();
         assert_eq!(b["batch_id"], "b-mid");
-
-        // 没跑完的运行：不写、不清。
         let mut failed = zone_facts("b-fail", "5/1", "1/2", VERDICT_FAIL, Vec::new());
         failed.finished_at = at(300);
         failed.status = "gen-failed".to_string();
@@ -3811,7 +3122,6 @@ mod tests {
         assert_eq!(element_table(&db).await.len(), 2);
     }
 
-    /// 入库线程带着构件行走：写了几行、清了几行都记在账上，排队的行数处理完就放掉。
     #[tokio::test]
     async fn the_stream_writes_element_rows_and_releases_the_queue() {
         let db = database("stream-elements").await;
@@ -3819,43 +3129,20 @@ mod tests {
         let (facts, mut inbox) = tokio::sync::mpsc::unbounded_channel();
         let pending = AtomicUsize::new(0);
         for (seconds, checks) in [
-            (
-                0,
-                vec![
-                    element(Some("7/1"), "exact", "/A"),
-                    element(Some("7/2"), "exact", "/B"),
-                ],
-            ),
+            (0, vec![element(Some("7/1"), "exact", "/A"), element(Some("7/2"), "exact", "/B"),]),
             (5, vec![element(Some("7/1"), "exact", "/A")]),
         ] {
-            let run = unit_run(
-                &format!("b-{seconds}"),
-                "5/1",
-                "1/2",
-                t0 + chrono::Duration::seconds(seconds),
-                checks,
-            );
-            pending.fetch_add(
-                run.elements.as_ref().unwrap().checks.len(),
-                Ordering::Relaxed,
-            );
+            let run = unit_run(&format!("b-{seconds}"), "5/1", "1/2", t0 + chrono::Duration::seconds(seconds), checks);
+            pending.fetch_add(run.elements.as_ref().unwrap().checks.len(), Ordering::Relaxed);
             facts.send(run).unwrap();
         }
-        facts
-            .send(zone_facts("b-9", "5/9", "1/2", "pass", Vec::new()))
-            .unwrap();
+        facts.send(zone_facts("b-9", "5/9", "1/2", "pass", Vec::new())).unwrap();
         drop(facts);
         assert_eq!(pending.load(Ordering::Relaxed), 3);
-
         let outcome = untimed(persist_stream(&db, &mut inbox, &pending).await);
         assert_eq!(
             outcome,
-            StoreOutcome {
-                runs: 3,
-                elements: 3,
-                stale_elements: 1,
-                ..StoreOutcome::default()
-            }
+            StoreOutcome { runs: 3, elements: 3, stale_elements: 1,..StoreOutcome::default() }
         );
         assert_eq!(pending.load(Ordering::Relaxed), 0);
         assert_eq!(element_table(&db).await, [triple("7_1", "exact", "5/1")]);
@@ -3863,10 +3150,7 @@ mod tests {
 
     #[test]
     fn the_store_outcome_says_what_did_not_land() {
-        let unreachable = StoreOutcome {
-            connect_error: Some("连不上".to_string()),
-            ..StoreOutcome::default()
-        };
+        let unreachable = StoreOutcome { connect_error: Some("连不上".to_string()),..StoreOutcome::default() };
         assert_eq!(unreachable.into_result(), Err("连不上".to_string()));
         let partial = StoreOutcome {
             runs: 2,
@@ -3875,12 +3159,7 @@ mod tests {
             ..StoreOutcome::default()
         };
         let message = partial.into_result().unwrap_err();
-        assert!(
-            message.contains("2 个落进去了")
-                && message.contains("1 个没落进去")
-                && message.contains("b/x"),
-            "{message}"
-        );
+        assert!(message.contains("2 个落进去了") && message.contains("1 个没落进去") && message.contains("b/x"), "{message}");
     }
 
     #[test]

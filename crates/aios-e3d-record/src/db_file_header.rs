@@ -1,16 +1,10 @@
 //! 库文件头与会话页的读法——e3d-io 版（替代 old-pdms-io 的 `DbPageBasicInfo` / `PdmsIO`）。
-//!
 //! 出处：`docs/plans/2026-09-03-old-pdms-io-retirement-inventory.md` §E（T414）。
-//!
 //! 数据面对文件头只问四件事：这是哪个库（`dbnum` / 库类型）、最新会话号、那次保存的时刻、
 //! 文件多大。old-pdms-io 用 `PdmsIO::new(..).get_page_basic_info()` 一次给全；这里用 e3d-io
 //! 的 `DbDescriptor`（第 0 页）+ 最新 `SessionPage`（链尾，一页）给同样的四件事，不再拉
-//! 整条会话链、也不再解析任何元素。
-//!
 //! 会话时刻：e3d-io 把 `+0x34..+0x48` 五个字原样交出（它不肯替编码背书，见
-//! `e3d_io::session::SessionPage::stamp_words` 的注释）；old-pdms-io 的 `SessionPageData::get_dt`
 //! 多年来一直按「年 / 月 / (日×24+时) / (分×60+秒)」解它，`dbnum_watermark.end_sesno_time`
-//! 与批次回执里的时间都是这么来的。[`SessionStamp::local_time`] 沿用这条解法，保证换底座后
 //! 写出去的时间逐字相同；解不出来（字段全零 / 越界）给 `None`，不 panic。
 
 use std::path::Path;
@@ -35,7 +29,6 @@ pub struct SessionStamp {
     /// `+0x34..+0x48` 五个字，原样。
     pub stamp_words: [u32; 5],
     /// 写这一会话的用户名（`+0x7C`，长度在 `+0x78`，core.dll 的会话属性 `USER`）。
-    /// 曾叫 `machine`，2026-09-12 对照 core.dll 改正。
     pub user: String,
     pub comment: String,
 }
@@ -55,7 +48,6 @@ impl SessionStamp {
     }
 
     /// 与 old-pdms-io `SessionPageData::get_dt` 同一条解法：字 0 = 年，字 1 = 月，
-    /// 字 2 = 日×24 + 时，字 3 = 分×60 + 秒；按本机时区解释后换成 UTC。
     pub fn local_time(&self) -> Option<DateTime<Utc>> {
         let [year, month, hours, seconds, _] = self.stamp_words;
         let days = hours / 24;
@@ -63,22 +55,13 @@ impl SessionStamp {
         let minutes = seconds / 60;
         let seconds = seconds % 60;
         Local
-            .with_ymd_and_hms(
-                i32::try_from(year).ok()?,
-                month,
-                days,
-                hours,
-                minutes,
-                seconds,
-            )
+            .with_ymd_and_hms(i32::try_from(year).ok()?, month, days, hours, minutes, seconds)
             .single()
             .map(Into::into)
     }
 
     /// RFC 3339 文本；解不出时刻给 `None`。
-    pub fn rfc3339(&self) -> Option<String> {
-        self.local_time().map(|time| time.to_rfc3339())
-    }
+    pub fn rfc3339(&self) -> Option<String> { self.local_time().map(|time| time.to_rfc3339()) }
 }
 
 /// 一个库文件的头信息：`DbPageBasicInfo` 的 e3d-io 替身。
@@ -97,9 +80,7 @@ pub struct DbFileHeader {
 }
 
 impl DbFileHeader {
-    pub fn latest_sesno(&self) -> u32 {
-        self.latest_session.sesno
-    }
+    pub fn latest_sesno(&self) -> u32 { self.latest_session.sesno }
 
     /// 读一个库文件的头：第 0 页描述符 + 链尾会话页 + 文件长度。
     pub fn read(path: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -109,11 +90,7 @@ impl DbFileHeader {
         let file_size = std::fs::metadata(path)
             .map_err(|error| anyhow::anyhow!("读取 {} 元数据失败: {error}", path.display()))?
             .len();
-        Ok(Self::from_parts(
-            engine.descriptor(),
-            engine.session(),
-            file_size,
-        ))
+        Ok(Self::from_parts(engine.descriptor(), engine.session(), file_size))
     }
 
     pub fn from_parts(descriptor: &DbDescriptor, latest: &SessionPage, file_size: u64) -> Self {
@@ -136,16 +113,8 @@ pub fn db_type_name(descriptor: &DbDescriptor) -> String {
 }
 
 /// 头 60 字节能回答的三件事：库类型、最新会话页号、库号。
-///
-/// `old-parse-pdms-db::parse::parse_file_basic_info` 的替身（parse_pdms_db 退役清单 §B2）。
-/// 字段名与旧结构逐字相同，调用方只换 `use`。三个字都在第 0 页描述符上：`db_no` = `+0x08`、
 /// `db_type` = `+0x20` 反哈希、`ses_pgno` = `+0x28`——正是 e3d-io `DbDescriptor` 已经解出来
-/// 的三个字，这里不再自己数偏移。
-///
-/// 与旧读法的一处差别：旧版对任何 60 字节都给一个结构（不是库文件时 `db_type` 为空串），
-/// 这里交给 `DbDescriptor::parse` 裁决——第 0 页类型字不是 0 / 页大小非法的文件直接
 /// `None`。三条调用路径（自动重扫、手动候选扫描、CATA 候选枚举）本来就把空 `db_type`
-/// 当「跳过」，这里只是把跳过提前到读头那一步。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DbBasicInfo {
     /// 库类型名（`DESI` / `CATA` / …）；`+0x20` 反哈希不出来时为空串（与旧读法相同）。
@@ -157,7 +126,6 @@ pub struct DbBasicInfo {
 }
 
 /// 解 [`DbBasicInfo`] 需要的文件头长度：`DbDescriptor` 到 `primary_extent_ref` 为止恰好 60 字节，
-/// 与旧读法 `parse_file_basic_info` 的 60 字节缓冲相同。
 pub const BASIC_INFO_HEADER_BYTES: usize = 60;
 
 impl DbBasicInfo {
@@ -188,11 +156,7 @@ impl DbBasicInfo {
 }
 
 /// 一个快照文件坐在头指针会话上时，哪些 refno 在活索引里。
-///
 /// `old-parse-pdms-db::paged::PagedDbSession::{open, snapshot().sesno, read_raw_records}` 三连的替身
-/// （parse_pdms_db 退役清单 §G）：夹具构建器与集成测试的「验证闸」拿它核对切割快照自称的 sesno
-/// 与逐元素的存在性。每个 refno 走一次 `ReadOnlyEngine::find_element`——查活索引并把记录头的
-/// refno 核一遍，与旧读法「索引命中 + 读得出记录」同一口径。
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotPresence {
     /// 文件头指针指向的会话号。
@@ -202,15 +166,10 @@ pub struct SnapshotPresence {
 }
 
 impl SnapshotPresence {
-    pub fn contains(&self, refno: &aios_core::RefU64) -> bool {
-        self.present.contains(refno)
-    }
+    pub fn contains(&self, refno: &aios_core::RefU64) -> bool { self.present.contains(refno) }
 }
 
-pub fn snapshot_presence(
-    path: impl AsRef<Path>,
-    refnos: &[aios_core::RefU64],
-) -> anyhow::Result<SnapshotPresence> {
+pub fn snapshot_presence(path: impl AsRef<Path>, refnos: &[aios_core::RefU64]) -> anyhow::Result<SnapshotPresence> {
     let path = path.as_ref();
     let mut engine = ReadOnlyEngine::open(path)
         .map_err(|error| anyhow::anyhow!("打开快照 {} 失败: {error}", path.display()))?;
@@ -220,10 +179,7 @@ pub fn snapshot_presence(
         let found = engine
             .find_element(e3d_io::RefNo::new(refno.get_0(), refno.get_1()))
             .map_err(|error| {
-                anyhow::anyhow!(
-                    "在 {}（sesno={sesno}）查 {refno} 失败: {error}",
-                    path.display()
-                )
+                anyhow::anyhow!("在 {}（sesno={sesno}）查 {refno} 失败: {error}", path.display())
             })?;
         if found.is_some() {
             present.insert(*refno);
@@ -241,15 +197,11 @@ pub fn latest_sesno(path: impl AsRef<Path>) -> anyhow::Result<u32> {
 }
 
 /// 一次 `ReadOnlyEngine::open` 同时读出第 0 页基础头与最新会话号，供事件快道对
-/// 范围内/系统/目录库做无缓存核对（绕开 SMB 元数据缓存与避免二次开文件）。
 pub fn read_basic_and_latest_sesno(path: impl AsRef<Path>) -> anyhow::Result<(DbBasicInfo, u32)> {
     let path = path.as_ref();
     let engine = ReadOnlyEngine::open(path)
         .map_err(|error| anyhow::anyhow!("打开库文件 {} 失败: {error}", path.display()))?;
-    Ok((
-        DbBasicInfo::from_descriptor(engine.descriptor()),
-        engine.session().sesno,
-    ))
+    Ok((DbBasicInfo::from_descriptor(engine.descriptor()), engine.session().sesno))
 }
 
 /// 指定会话的会话页（`PdmsIO::get_ses_data(sesno)` 的替身）。会话不在链上是 `Err`。
@@ -269,18 +221,13 @@ pub fn session_chain(path: impl AsRef<Path>) -> anyhow::Result<Vec<SessionStamp>
     let mut chain: Vec<SessionStamp> = view
         .walk_sessions()
         .map_err(|error| anyhow::anyhow!("遍历 {} 的会话链失败: {error}", path.display()))?
-        .iter()
-        .map(SessionStamp::from_page)
-        .collect();
+        .iter().map(SessionStamp::from_page).collect();
     chain.reverse();
     Ok(chain)
 }
 
 /// 窗口内实际存在的会话号（含空保存）：`DabaconSnapshot::session_sesnos_in_range` 的替身。
-pub fn session_sesnos_in_range(
-    chain: &[SessionStamp],
-    range: &std::ops::RangeInclusive<i32>,
-) -> Vec<u32> {
+pub fn session_sesnos_in_range(chain: &[SessionStamp], range: &std::ops::RangeInclusive<i32>) -> Vec<u32> {
     chain
         .iter()
         .map(|stamp| stamp.sesno)
@@ -292,19 +239,10 @@ pub fn session_sesnos_in_range(
 mod tests {
     use super::*;
 
-    /// 与 old-pdms-io `SessionPageData::get_dt` 同解：2026 年 8 月、`hours = 3×24 + 14`、
-    /// `seconds = 25×60 + 7` → 2026-08-03 14:25:07（本机时区）。
     #[test]
     fn the_stamp_decodes_like_the_legacy_session_page() {
-        let stamp = SessionStamp {
-            stamp_words: [2026, 8, 3 * 24 + 14, 25 * 60 + 7, 0],
-            ..SessionStamp::default()
-        };
-        let expected: DateTime<Utc> = Local
-            .with_ymd_and_hms(2026, 8, 3, 14, 25, 7)
-            .single()
-            .unwrap()
-            .into();
+        let stamp = SessionStamp { stamp_words: [2026, 8, 3 * 24 + 14, 25 * 60 + 7, 0],..SessionStamp::default() };
+        let expected: DateTime<Utc> = Local.with_ymd_and_hms(2026, 8, 3, 14, 25, 7).single().unwrap().into();
         assert_eq!(stamp.local_time(), Some(expected));
         assert_eq!(stamp.rfc3339(), Some(expected.to_rfc3339()));
     }
@@ -318,7 +256,6 @@ mod tests {
     }
 
     /// 按 `ams8000_0001` 第 0 页的实测布局拼一个 60 字节头：`db_no` / 库类型 / 最新会话页
-    /// 三个字要与旧读法 `parse_file_basic_info` 落在同样的偏移上。
     fn synthetic_header(db_type_hash: u32) -> [u8; BASIC_INFO_HEADER_BYTES] {
         let mut header = [0u8; BASIC_INFO_HEADER_BYTES];
         let mut put = |offset: usize, word: u32| {
@@ -341,15 +278,10 @@ mod tests {
         let header = synthetic_header(e3d_attlib::db1_hash("DESI"));
         assert_eq!(
             DbBasicInfo::from_header_bytes(&header),
-            Some(DbBasicInfo {
-                db_type: "DESI".to_string(),
-                ses_pgno: 8897,
-                db_no: 8000,
-            })
+            Some(DbBasicInfo { db_type: "DESI".to_string(), ses_pgno: 8897, db_no: 8000, })
         );
     }
 
-    /// 类型字反哈希不出来时 `db_type` 为空串（旧读法同此），不是把哈希编成名字。
     #[test]
     fn basic_info_leaves_an_undecodable_type_word_empty() {
         let header = synthetic_header(0);

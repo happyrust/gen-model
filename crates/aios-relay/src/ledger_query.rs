@@ -1,24 +1,8 @@
 //! 中继台账**读侧**（只读查询）——`/api/remote-sync/ledger/*` 五个端点的实现。
-//!
 //! 与 [`super::ledger`]（只写）并列，共用 [`super::ledger::resolve_db_path`]。原则：
-//! - **只读连接**（`SQLITE_OPEN_READ_ONLY`），读侧绝不建表：库文件不存在、或三张表还没建
 //!   （旧版本激活后还没收发过消息）→ 一律当空结果，`note = "ledger_not_initialized"`。
-//! - 参数白名单：枚举只接受 [`super::ledger`] 定义的那几个取值；时间必须是 RFC3339
-//!   （或 `YYYY-MM-DD`，按 UTC 零点），统一转成 UTC 再与 `created_at` 做字符串比较
-//!   （`created_at` 由 `chrono::Utc::now().to_rfc3339()` 写入，恒为 `+00:00`）；
-//!   `limit / offset` 越界夹到范围内；SQL 一律绑定参数，`LIKE` 前缀做转义。
 //! - 全部同步执行，调用方（`standalone_services::RemoteSyncService`）包 `spawn_blocking`。
-//!
-//! 五个查询：
-//! | 端点 | 函数 |
-//! |---|---|
-//! | `GET ledger`                      | [`LedgerDb::list_rows`]  分页 + 过滤，`created_at DESC` |
-//! | `GET ledger/rows/{id}`            | [`LedgerDb::get_row`]    单行全字段 + 按种类计数 |
-//! | `GET ledger/rows/{id}/changes`    | [`LedgerDb::changes`]    RefNo 级变更清单，分页 / 种类 / 前缀 |
-//! | `GET ledger/summary`              | [`LedgerDb::summary`]    方向 × 校验状态计数、总量、最近问题行、水位数 |
 //! | `GET ledger/watermarks`           | [`LedgerDb::watermarks`] 每 dbnum 的中继水位 |
-//!
-//! 设计见 `plant-collab-monitor/docs/plans/2026-09-17-relay-ledger-read-api-plan.md` §3.1。
 
 use std::fmt;
 use std::path::Path;
@@ -29,7 +13,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter};
 use serde::Serialize;
 use serde_json::Value;
-
+#[cfg(test)]
 use super::ledger;
 
 pub const LIST_DEFAULT_LIMIT: i64 = 50;
@@ -62,15 +46,12 @@ pub const BENIGN_VERIFY_STATUSES: &[&str] = &["ok", "skipped"];
 const LEDGER_TABLES: [&str; 3] = ["e3d_sync_ledger", "e3d_sync_changes", "relay_sync_watermark"];
 
 /// 台账列表 / 详情共用的列清单（别名 `l`）。`changes_count` 是相关子查询，
-/// 走 `e3d_sync_changes` 的 `(ledger_id, refno)` 主键索引，一页最多 500 行可接受。
 const ROW_COLUMNS: &str = "l.id, l.msg_id, l.direction, l.location, l.file_name, l.file_hash, \
     l.sesno_from, l.sesno_to, l.sesno_seen, l.diff_inserted, l.diff_deleted, l.diff_modified, \
     l.diff_status, l.verify_status, l.verify_detail, l.msg_timestamp, l.created_at, \
     (SELECT COUNT(*) FROM e3d_sync_changes c WHERE c.ledger_id = l.id) AS changes_count";
 
-// ---------------------------------------------------------------------------
 // 错误
-// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub enum QueryError {
@@ -104,14 +85,10 @@ impl fmt::Display for QueryError {
 impl std::error::Error for QueryError {}
 
 impl From<rusqlite::Error> for QueryError {
-    fn from(error: rusqlite::Error) -> Self {
-        QueryError::Sqlite(error)
-    }
+    fn from(error: rusqlite::Error) -> Self { QueryError::Sqlite(error) }
 }
 
-// ---------------------------------------------------------------------------
 // 参数
-// ---------------------------------------------------------------------------
 
 /// `GET ledger` 的过滤 / 分页参数（全部可选；从 query string 或 body 解析）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,12 +155,7 @@ pub struct ChangesParams {
 
 impl Default for ChangesParams {
     fn default() -> Self {
-        Self {
-            kind: None,
-            refno: None,
-            limit: CHANGES_DEFAULT_LIMIT,
-            offset: 0,
-        }
+        Self { kind: None, refno: None, limit: CHANGES_DEFAULT_LIMIT, offset: 0, }
     }
 }
 
@@ -208,15 +180,11 @@ pub struct SummaryParams {
 
 impl SummaryParams {
     pub fn from_payload(payload: &Value) -> Result<Self, QueryError> {
-        Ok(Self {
-            since: param_time(payload, "since")?,
-        })
+        Ok(Self { since: param_time(payload, "since")?, })
     }
 }
 
-// ---------------------------------------------------------------------------
 // 结果
-// ---------------------------------------------------------------------------
 
 /// `e3d_sync_ledger` 的一行（全部列）+ `changes_count`。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -239,7 +207,6 @@ pub struct LedgerRowView {
     pub msg_timestamp: Option<String>,
     pub created_at: String,
     /// 落库的变更行数（单行上限 `ledger::MAX_CHANGES_PER_ROW`；超出的总数在 `verify_detail`
-    /// 的 `changes_truncated:<n>` 里）。
     pub changes_count: i64,
 }
 
@@ -327,9 +294,7 @@ pub struct WatermarksResult {
     pub note: Option<&'static str>,
 }
 
-// ---------------------------------------------------------------------------
 // 打开
-// ---------------------------------------------------------------------------
 
 /// 一次只读会话。
 pub enum LedgerDb {
@@ -362,7 +327,6 @@ pub enum BusyPolicy {
     /// 既有 5 个端点用的行为：`sqlite3_busy_timeout`，固定等待上限。
     Timeout(Duration),
     /// Overview 用：自定义 busy handler 每次睡 10 ms 并在线程局部累加，累计超过预算
-    /// 即返回 `SQLITE_BUSY`（不是让 SQLite 自己无限重试）。
     Budget(Duration),
 }
 
@@ -374,9 +338,7 @@ pub fn open(path: &str) -> Result<LedgerDb, QueryError> {
 /// 只读打开；文件不存在或表不全 → [`LedgerDb::Uninitialized`]，**不建文件、不建表**。
 pub fn open_read_only(path: &str, busy: BusyPolicy) -> Result<LedgerDb, QueryError> {
     if !Path::new(path).is_file() {
-        return Ok(LedgerDb::Uninitialized {
-            path: path.to_string(),
-        });
+        return Ok(LedgerDb::Uninitialized { path: path.to_string(), });
     }
     let conn = Connection::open_with_flags(
         path,
@@ -389,8 +351,6 @@ pub fn open_read_only(path: &str, busy: BusyPolicy) -> Result<LedgerDb, QueryErr
         BusyPolicy::Budget(budget) => {
             // `busy_handler` 只接受裸 `fn` 指针（不能捕获变量），预算用线程局部累加
             // （每个只读连接各自开新线程 / `spawn_blocking` 任务，互不干扰）。每次被
-            // SQLITE_BUSY 唤醒就睡 10 ms，累计超过预算即返回 false，让调用方拿到
-            // SQLITE_BUSY 而不是继续重试。
             BUSY_BUDGET_MS.with(|cell| cell.set(budget.as_millis().max(1) as u64));
             BUSY_ELAPSED_MS.with(|cell| cell.set(0));
             conn.busy_handler(Some(budget_busy_handler))?;
@@ -403,14 +363,9 @@ pub fn open_read_only(path: &str, busy: BusyPolicy) -> Result<LedgerDb, QueryErr
         |row| row.get(0),
     )?;
     if tables < LEDGER_TABLES.len() as i64 {
-        return Ok(LedgerDb::Uninitialized {
-            path: path.to_string(),
-        });
+        return Ok(LedgerDb::Uninitialized { path: path.to_string(), });
     }
-    Ok(LedgerDb::Ready {
-        conn,
-        path: path.to_string(),
-    })
+    Ok(LedgerDb::Ready { conn, path: path.to_string(), })
 }
 
 impl LedgerDb {
@@ -452,35 +407,21 @@ impl LedgerDb {
              ORDER BY l.created_at DESC, l.rowid DESC LIMIT ? OFFSET ?",
             filter.sql()
         ))?;
-        let items = stmt
-            .query_map(params_from_iter(binds.iter()), map_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ListResult {
-            items,
-            total,
-            limit: params.limit,
-            offset: params.offset,
-            note: None,
-        })
+        let items = stmt.query_map(params_from_iter(binds.iter()), map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ListResult { items, total, limit: params.limit, offset: params.offset, note: None, })
     }
 
     /// `GET ledger/rows/{id}`：单行 + 变更按种类计数；不存在 → [`QueryError::NotFound`]。
     pub fn get_row(&self, id: &str) -> Result<RowDetail, QueryError> {
         let conn = self.ready_or_not_found(id)?;
         let row = conn
-            .query_row(
-                &format!("SELECT {ROW_COLUMNS} FROM e3d_sync_ledger l WHERE l.id = ?"),
-                [id],
-                map_row,
-            )
+            .query_row(&format!("SELECT {ROW_COLUMNS} FROM e3d_sync_ledger l WHERE l.id = ?"), [id], map_row)
             .optional()?;
         let Some(row) = row else {
             return Err(QueryError::NotFound(format!("ledger row not found: {id}")));
         };
         let mut kinds = KindCounts::default();
-        let mut stmt = conn.prepare(
-            "SELECT kind, COUNT(*) FROM e3d_sync_changes WHERE ledger_id = ? GROUP BY kind",
-        )?;
+        let mut stmt = conn.prepare("SELECT kind, COUNT(*) FROM e3d_sync_changes WHERE ledger_id = ? GROUP BY kind")?;
         for entry in stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
             let (kind, count) = entry?;
             match kind.as_str() {
@@ -495,7 +436,6 @@ impl LedgerDb {
     }
 
     /// `GET ledger/rows/{id}/changes`：该行的 RefNo 级变更清单，`refno` 升序（主键顺序）。
-    /// 行不存在 → [`QueryError::NotFound`]；行存在但没有清单（inbound）→ 空列表。
     pub fn changes(&self, id: &str, params: &ChangesParams) -> Result<ChangesResult, QueryError> {
         let conn = self.ready_or_not_found(id)?;
         let exists: bool = conn.query_row(
@@ -528,19 +468,10 @@ impl LedgerDb {
         ))?;
         let items = stmt
             .query_map(params_from_iter(binds.iter()), |row| {
-                Ok(LedgerChange {
-                    refno: row.get(0)?,
-                    kind: row.get(1)?,
-                })
+                Ok(LedgerChange { refno: row.get(0)?, kind: row.get(1)?, })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ChangesResult {
-            ledger_id: id.to_string(),
-            items,
-            total,
-            limit: params.limit,
-            offset: params.offset,
-        })
+        Ok(ChangesResult { ledger_id: id.to_string(), items, total, limit: params.limit, offset: params.offset, })
     }
 
     /// `GET ledger/summary`。
@@ -562,12 +493,10 @@ impl LedgerDb {
             }
             LedgerDb::Ready { conn, .. } => conn,
         };
-
         let mut scope = Filter::default();
         if let Some(since) = &params.since {
             scope.add("l.created_at >= ?", [SqlValue::from(since.clone())]);
         }
-
         let mut stmt = conn.prepare(&format!(
             "SELECT l.direction, l.verify_status, COUNT(*) FROM e3d_sync_ledger l{} \
              GROUP BY l.direction, l.verify_status ORDER BY l.direction, l.verify_status",
@@ -575,15 +504,10 @@ impl LedgerDb {
         ))?;
         let by_direction_status = stmt
             .query_map(params_from_iter(scope.binds.iter()), |row| {
-                Ok(DirectionStatusCount {
-                    direction: row.get(0)?,
-                    verify_status: row.get(1)?,
-                    count: row.get(2)?,
-                })
+                Ok(DirectionStatusCount { direction: row.get(0)?, verify_status: row.get(1)?, count: row.get(2)?, })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let rows_total = by_direction_status.iter().map(|entry| entry.count).sum();
-
         let changes_total: i64 = if scope.binds.is_empty() {
             conn.query_row("SELECT COUNT(*) FROM e3d_sync_changes", [], |row| row.get(0))?
         } else {
@@ -596,7 +520,6 @@ impl LedgerDb {
                 |row| row.get(0),
             )?
         };
-
         let mut problems = scope.clone();
         let marks = vec!["?"; BENIGN_VERIFY_STATUSES.len()].join(", ");
         problems.add(
@@ -615,9 +538,7 @@ impl LedgerDb {
             problems.sql()
         ))?;
         let problems_recent = stmt
-            .query_map(params_from_iter(binds.iter()), map_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
+            .query_map(params_from_iter(binds.iter()), map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         let watermarks_total: i64 =
             conn.query_row("SELECT COUNT(*) FROM relay_sync_watermark", [], |row| row.get(0))?;
         let last_outbound_at: Option<String> = conn.query_row(
@@ -630,7 +551,6 @@ impl LedgerDb {
             [],
             |row| row.get(0),
         )?;
-
         Ok(Summary {
             by_direction_status,
             rows_total,
@@ -649,11 +569,7 @@ impl LedgerDb {
     pub fn watermarks(&self) -> Result<WatermarksResult, QueryError> {
         let conn = match self {
             LedgerDb::Uninitialized { .. } => {
-                return Ok(WatermarksResult {
-                    items: Vec::new(),
-                    total: 0,
-                    note: Some(NOTE_NOT_INITIALIZED),
-                });
+                return Ok(WatermarksResult { items: Vec::new(), total: 0, note: Some(NOTE_NOT_INITIALIZED), });
             }
             LedgerDb::Ready { conn, .. } => conn,
         };
@@ -673,11 +589,7 @@ impl LedgerDb {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let total = items.len() as i64;
-        Ok(WatermarksResult {
-            items,
-            total,
-            note: None,
-        })
+        Ok(WatermarksResult { items, total, note: None, })
     }
 
     /// 单行查询在没建表的库上：那一行必然不存在。
@@ -691,9 +603,7 @@ impl LedgerDb {
     }
 }
 
-// ---------------------------------------------------------------------------
 // SQL 拼装（子句全用 `?`，值进 binds）
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
 struct Filter {
@@ -785,9 +695,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerRowView> {
     })
 }
 
-// ---------------------------------------------------------------------------
 // 参数解析（顶层键优先，其次 `payload.query`；null / 空串 = 没给）
-// ---------------------------------------------------------------------------
 
 fn param<'a>(payload: &'a Value, key: &str) -> Option<&'a Value> {
     payload
@@ -806,10 +714,7 @@ fn param_text(payload: &Value, key: &str) -> Option<String> {
 }
 
 fn invalid_enum(key: &str, got: &str, allowed: &[&str]) -> QueryError {
-    QueryError::InvalidParam(format!(
-        "invalid {key}: {got:?} (expected one of {})",
-        allowed.join(" | ")
-    ))
+    QueryError::InvalidParam(format!("invalid {key}: {got:?} (expected one of {})", allowed.join(" | ")))
 }
 
 fn param_enum(payload: &Value, key: &str, allowed: &[&str]) -> Result<Option<String>, QueryError> {
@@ -827,10 +732,7 @@ fn param_enum_list(payload: &Value, key: &str, allowed: &[&str]) -> Result<Vec<S
     };
     let raw: Vec<String> = match value {
         Value::Array(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
+            .iter().filter_map(Value::as_str).map(str::to_string).collect(),
         Value::String(text) => text.split(',').map(str::to_string).collect(),
         other => return Err(invalid_enum(key, &other.to_string(), allowed)),
     };
@@ -904,22 +806,16 @@ fn param_offset(payload: &Value) -> Result<i64, QueryError> {
         .unwrap_or(0))
 }
 
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::params;
     use serde_json::json;
 
-    /// 白名单必须与 `ledger.rs` 的枚举一一对应，任何一边加值另一边都得跟上。
     #[test]
     fn whitelists_match_ledger_enums() {
         use ledger::{DiffStatus, Direction, VerifyStatus};
-        assert_eq!(
-            DIRECTIONS,
-            &[Direction::Outbound.as_str(), Direction::Inbound.as_str()]
-        );
+        assert_eq!(DIRECTIONS, &[Direction::Outbound.as_str(), Direction::Inbound.as_str()]);
         assert_eq!(
             VERIFY_STATUSES,
             &[
@@ -951,15 +847,10 @@ mod tests {
         }
     }
 
-    /// `budget_busy_handler` 的线程局部累加逻辑：预算内持续重试，超过预算即返回 false。
-    /// 不依赖真实文件锁（这类并发锁测试在不同文件系统上的锁语义差异很大，容易做成脆弱测试）；
-    /// 直接驱动同一个裸 `fn` 指针验证它的计数行为，等价于 `BusyPolicy::Budget` 被
-    /// `rusqlite::Connection::busy_handler` 反复调用的效果。
     #[test]
     fn budget_busy_handler_retries_within_budget_then_gives_up() {
         BUSY_BUDGET_MS.with(|cell| cell.set(55)); // 55ms 预算，10ms 一步：累计耗时 10,20,...,50 都 ≤ 55（真），60 起超预算（假）
         BUSY_ELAPSED_MS.with(|cell| cell.set(0));
-
         let mut retried = 0;
         for count in 0.. {
             if budget_busy_handler(count) {
@@ -974,8 +865,6 @@ mod tests {
         assert_eq!(retried, 5, "55ms 预算、10ms 一步应有 5 次累计耗时 ≤ 预算，第 6 次（60ms）才放弃");
     }
 
-    /// `BusyPolicy::Budget` 接入 `open_read_only` 后，没有锁争用时行为与 `Timeout` 一致
-    /// （正常打开已建表的库）。
     #[test]
     fn busy_policy_budget_does_not_affect_uncontended_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -994,17 +883,13 @@ mod tests {
         path: String,
     }
 
-    /// 建一个带表的临时库，返回可写连接（写样本用）与路径（读侧用只读连接打开）。
     fn fixture() -> (Fixture, Connection) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("relay.sqlite");
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(ledger::SCHEMA_SQL).unwrap();
         (
-            Fixture {
-                path: path.to_string_lossy().to_string(),
-                _dir: dir,
-            },
+            Fixture { path: path.to_string_lossy().to_string(), _dir: dir, },
             conn,
         )
     }
@@ -1039,7 +924,6 @@ mod tests {
         .unwrap();
     }
 
-    /// 六行样本：四条 outbound（其中一条 hash_mismatch、一条 file_name 带 `_` 用来验 LIKE 转义）、两条 inbound。
     fn seed(conn: &Connection) {
         insert(conn, "r1", "m1", "outbound", "local-a", "ams8000_0001", "ok", Some("ok"), "2026-09-16T01:00:00.100000+00:00");
         insert(conn, "r2", "m1", "outbound", "local-a", "acp7001_0001", "ok", Some("empty"), "2026-09-16T02:00:00+00:00");
@@ -1067,7 +951,6 @@ mod tests {
         let db = open(&missing).unwrap();
         assert!(!db.is_ready());
         assert!(!Path::new(&missing).exists(), "读侧不得创建库文件");
-
         let list = db.list_rows(&ListParams::default()).unwrap();
         assert_eq!((list.total, list.items.len(), list.note), (0, 0, Some(NOTE_NOT_INITIALIZED)));
         let summary = db.summary(&SummaryParams::default()).unwrap();
@@ -1076,13 +959,8 @@ mod tests {
         assert_eq!((wm.total, wm.note), (0, Some(NOTE_NOT_INITIALIZED)));
         assert!(matches!(db.get_row("x"), Err(QueryError::NotFound(_))));
         assert!(matches!(db.changes("x", &ChangesParams::default()), Err(QueryError::NotFound(_))));
-
-        // 文件在、表不全：同样当空，且不补表
         let partial = dir.path().join("partial.sqlite");
-        Connection::open(&partial)
-            .unwrap()
-            .execute_batch("CREATE TABLE unrelated (x INTEGER)")
-            .unwrap();
+        Connection::open(&partial).unwrap().execute_batch("CREATE TABLE unrelated (x INTEGER)").unwrap();
         let db = open(&partial.to_string_lossy()).unwrap();
         assert!(!db.is_ready());
         assert_eq!(db.list_rows(&ListParams::default()).unwrap().note, Some(NOTE_NOT_INITIALIZED));
@@ -1099,7 +977,6 @@ mod tests {
         seed(&writer);
         let db = open(&fx.path).unwrap();
         assert!(db.is_ready());
-
         let all = db.list_rows(&ListParams::default()).unwrap();
         assert_eq!(all.total, 6);
         assert_eq!(
@@ -1112,14 +989,10 @@ mod tests {
         assert_eq!(all.items[1].changes_count, 0);
         assert_eq!(all.items[5].sesno_to, Some(2));
         assert_eq!(all.items[5].diff_inserted, Some(3));
-
-        // 分页：最后一页拿到最早一行
         let page = db
-            .list_rows(&ListParams { limit: 1, offset: 5, ..Default::default() })
-            .unwrap();
+            .list_rows(&ListParams { limit: 1, offset: 5, ..Default::default() }).unwrap();
         assert_eq!((page.total, page.items.len(), page.items[0].id.as_str()), (6, 1, "r1"));
         assert_eq!((page.limit, page.offset), (1, 5));
-
         let by = |params: ListParams| -> Vec<String> {
             db.list_rows(&params).unwrap().items.into_iter().map(|r| r.id).collect()
         };
@@ -1135,7 +1008,6 @@ mod tests {
         assert_eq!(by(ListParams { file_name: Some("ams".into()), ..Default::default() }), ["r4", "r3", "r1"]);
         assert_eq!(by(ListParams { file_name: Some("ams8000_".into()), ..Default::default() }), ["r3", "r1"]);
         assert_eq!(by(ListParams { file_name: Some("ams_000".into()), ..Default::default() }), Vec::<String>::new());
-        // 时间范围：闭区间；带小数秒的 created_at 与整秒的 since 能正确比较
         assert_eq!(
             by(ListParams { since: Some("2026-09-16T03:00:00+00:00".into()), ..Default::default() }),
             ["r6", "r5", "r4", "r3"]
@@ -1153,7 +1025,6 @@ mod tests {
             }),
             ["r2", "r1"]
         );
-        // 组合
         assert_eq!(
             by(ListParams {
                 direction: Some("outbound".into()),
@@ -1170,7 +1041,6 @@ mod tests {
         let (fx, writer) = fixture();
         seed(&writer);
         let db = open(&fx.path).unwrap();
-
         let detail = db.get_row("r1").unwrap();
         assert_eq!(detail.row.id, "r1");
         assert_eq!(detail.row.changes_count, 8);
@@ -1178,42 +1048,31 @@ mod tests {
         let json = serde_json::to_value(&detail).unwrap();
         assert_eq!(json["id"], "r1", "flatten：行字段在顶层");
         assert_eq!(json["kinds"]["inserted"], 4);
-
-        // 没清单的 inbound 行：详情四个 0，清单空但不是 not_found
         let inbound = db.get_row("r3").unwrap();
         assert_eq!(inbound.kinds, KindCounts::default());
         let empty = db.changes("r3", &ChangesParams::default()).unwrap();
         assert_eq!((empty.total, empty.items.len()), (0, 0));
-
         assert!(matches!(db.get_row("nope"), Err(QueryError::NotFound(_))));
         assert!(matches!(db.changes("nope", &ChangesParams::default()), Err(QueryError::NotFound(_))));
-
         let all = db.changes("r1", &ChangesParams::default()).unwrap();
         assert_eq!((all.total, all.items.len(), all.ledger_id.as_str()), (8, 8, "r1"));
         assert_eq!(all.items[0].refno, "8000/0", "refno 升序（主键顺序）");
         assert_eq!(all.items[7].refno, "8001/1");
-
         let page = db
-            .changes("r1", &ChangesParams { limit: 3, offset: 6, ..Default::default() })
-            .unwrap();
+            .changes("r1", &ChangesParams { limit: 3, offset: 6, ..Default::default() }).unwrap();
         assert_eq!(page.total, 8);
         assert_eq!(
             page.items.iter().map(|c| c.refno.as_str()).collect::<Vec<_>>(),
             ["8000/6", "8001/1"]
         );
-
         let modified = db
-            .changes("r1", &ChangesParams { kind: Some("modified".into()), ..Default::default() })
-            .unwrap();
+            .changes("r1", &ChangesParams { kind: Some("modified".into()), ..Default::default() }).unwrap();
         assert_eq!(modified.total, 3);
         assert!(modified.items.iter().all(|c| c.kind == "modified"));
-
         let prefixed = db
-            .changes("r1", &ChangesParams { refno: Some("8001/".into()), ..Default::default() })
-            .unwrap();
+            .changes("r1", &ChangesParams { refno: Some("8001/".into()), ..Default::default() }).unwrap();
         assert_eq!(prefixed.total, 1);
         assert_eq!(prefixed.items[0].refno, "8001/1");
-
         let both = db
             .changes(
                 "r1",
@@ -1228,7 +1087,6 @@ mod tests {
         let (fx, writer) = fixture();
         seed(&writer);
         let db = open(&fx.path).unwrap();
-
         let s = db.summary(&SummaryParams::default()).unwrap();
         assert_eq!(s.rows_total, 6);
         assert_eq!(s.changes_total, 9);
@@ -1249,11 +1107,8 @@ mod tests {
         );
         assert_eq!(s.since, None);
         assert_eq!(s.note, None);
-
-        // since 只圈计数与问题行；last_*_at / watermarks_total 不受影响
         let scoped = db
-            .summary(&SummaryParams { since: Some("2026-09-16T04:30:00+00:00".into()) })
-            .unwrap();
+            .summary(&SummaryParams { since: Some("2026-09-16T04:30:00+00:00".into()) }).unwrap();
         assert_eq!(scoped.rows_total, 2);
         assert_eq!(scoped.changes_total, 1, "只剩 r6 的那一条变更");
         assert_eq!(scoped.problems_total, 0);
@@ -1294,7 +1149,6 @@ mod tests {
 
     #[test]
     fn rows_written_by_ledger_writer_read_back() {
-        // 用真正的写侧写一行（created_at 是 chrono 的 RFC3339），确认读侧的列映射与时间比较对得上
         let (fx, mut writer) = fixture();
         let mut row = ledger::LedgerRow::new("m9", ledger::Direction::Outbound, "local-a", "ams8000_0001", ledger::VerifyStatus::Ok);
         row.sesno_from = Some(10);
@@ -1308,7 +1162,6 @@ mod tests {
         let tx = writer.transaction().unwrap();
         ledger::insert_row(&tx, &row).unwrap();
         tx.commit().unwrap();
-
         let db = open(&fx.path).unwrap();
         let list = db.list_rows(&ListParams::default()).unwrap();
         assert_eq!(list.total, 1);
@@ -1320,24 +1173,18 @@ mod tests {
         assert!(view.created_at.ends_with("+00:00"), "写侧恒为 UTC: {}", view.created_at);
         let detail = db.get_row(&view.id).unwrap();
         assert_eq!(detail.kinds, KindCounts { inserted: 1, deleted: 0, modified: 0, relocated: 1 });
-
-        // 刚写入的行落在「一分钟前 .. 一分钟后」之内
         let now = Utc::now();
         let since = (now - chrono::Duration::minutes(1)).to_rfc3339();
         let until = (now + chrono::Duration::minutes(1)).to_rfc3339();
         let hit = db
-            .list_rows(&ListParams { since: Some(since), until: Some(until), ..Default::default() })
-            .unwrap();
+            .list_rows(&ListParams { since: Some(since), until: Some(until), ..Default::default() }).unwrap();
         assert_eq!(hit.total, 1);
     }
 
     #[test]
     fn params_parse_validate_and_clamp() {
-        // 空 payload → 默认
         assert_eq!(ListParams::from_payload(&Value::Null).unwrap(), ListParams::default());
         assert_eq!(ChangesParams::from_payload(&json!({})).unwrap(), ChangesParams::default());
-
-        // query string 形状（全是字符串）+ 逗号多选 + 时区归一 + 日期简写
         let p = ListParams::from_payload(&json!({
             "direction": "outbound",
             "verify_status": "ok, skipped,ok,",
@@ -1358,8 +1205,6 @@ mod tests {
         assert_eq!(p.since.as_deref(), Some("2026-09-16T02:00:00+00:00"));
         assert_eq!(p.until.as_deref(), Some("2026-09-17T00:00:00+00:00"));
         assert_eq!((p.limit, p.offset), (20, 40));
-
-        // body 形状（数字 / 数组）+ 嵌在 query 下也认
         let p = ListParams::from_payload(&json!({
             "verify_status": ["hash_mismatch", "ok"],
             "limit": 10,
@@ -1369,20 +1214,14 @@ mod tests {
         assert_eq!(p.verify_status, ["hash_mismatch", "ok"]);
         assert_eq!(p.direction.as_deref(), Some("inbound"));
         assert_eq!((p.limit, p.offset), (10, 3));
-
-        // 空串 / null = 没给
         let p = ListParams::from_payload(&json!({ "direction": "", "since": null, "limit": " " })).unwrap();
         assert_eq!(p, ListParams::default());
-
-        // 夹取
         let p = ListParams::from_payload(&json!({ "limit": 99999, "offset": -5 })).unwrap();
         assert_eq!((p.limit, p.offset), (LIST_MAX_LIMIT, 0));
         let p = ListParams::from_payload(&json!({ "limit": 0 })).unwrap();
         assert_eq!(p.limit, 1);
         let c = ChangesParams::from_payload(&json!({ "limit": "5000", "kind": "deleted", "refno": "6000/" })).unwrap();
         assert_eq!((c.limit, c.kind.as_deref(), c.refno.as_deref()), (CHANGES_MAX_LIMIT, Some("deleted"), Some("6000/")));
-
-        // 白名单 / 格式错误 → InvalidParam，消息带上参数名
         let invalid = |payload: Value| -> String {
             match ListParams::from_payload(&payload) {
                 Err(QueryError::InvalidParam(message)) => message,

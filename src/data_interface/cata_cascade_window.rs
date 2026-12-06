@@ -1,22 +1,10 @@
 //! CATA 窗口 S→T 的**变动目录件集合**——目录反向级联的触发源（ADR-058 D2，
 //! `docs/plans/2026-09-06-cascade-query-via-dab-ref-tables-plan.md` P2）。
-//!
 //! direct / 读透形态下目录库**没有数据批次**：`build_cata_cascade_plan` 吃的 `range_eles`
 //! 在这条路上根本不存在，「目录件变了 → 谁引用它」这一问的第一半——**哪些目录件变了**——
-//! 只能从文件自己回答。本模块就是那一半：对一个目录库文件做会话索引差分，把候选逐个读成
-//! `(refno, 变更类, noun, owner)`，并顺手报出该库在 T 端**有哪些反向引用表**——第二半
 //! （反查引用者，P3）要靠它们；一张都没有时（`ams7351_0001` 那种，见
-//! `docs/evidence/2026-09-06-ref-rev-vs-file-table-coverage.md` §3.5）P3 只能退化。
-//!
 //! 与 e3d-model `collect_window` 的分工：那边是 L1 索引候选（refno + 增/删/改），
-//! 这里多读一层记录头拿 noun / owner（模板无关，`ParsedElement::parse`），并把
-//! `Modified { relocated_only }`——两端字节完全相同、只是搬了位置——**剔出**变动集：
-//! 那不是变更，重算它引用者的每一根都是白算。
-//!
 //! 输入只有文件与两个会话号，不碰任何库；阻塞 I/O，异步上下文请放进 `spawn_blocking`。
-//! S 从哪来、T 是谁、算出来的集合交给谁，都不归这里——见
-//! [`crate::data_interface::model_update_pending`] 的目录版本核对（启动 / 读透形态的文件
-//! 事件都汇到那里）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -34,7 +22,6 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum CatalogueChangeKind {
     /// T 端有、S 端没有。**也是种子**：设计侧可能早就存着一个当时解不出的目录 refno，
-    /// 目录件后来出现时要唤醒那些根（`build_cata_cascade_plan` 同一口径）。
     Added,
     /// 两端都有、记录被重写且字节不同。
     Modified,
@@ -46,7 +33,6 @@ pub enum CatalogueChangeKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogueChange {
     /// `dbno/seq` 形式，与 `RefnoEnum::to_pdms_str` 同一写法。**显示用**——`word0` 还带着
-    /// extent 位，从这个字符串反解不回原 refno，反查请用 [`Self::refno`]。
     pub refno: String,
     /// 原样的 `(word0, word1)`，反查点表用它。
     pub key: (u32, u32),
@@ -59,9 +45,7 @@ pub struct CatalogueChange {
 
 impl CatalogueChange {
     /// 反查用的原 refno。
-    pub fn refno(&self) -> RefNo {
-        RefNo::new(self.key.0, self.key.1)
-    }
+    pub fn refno(&self) -> RefNo { RefNo::new(self.key.0, self.key.1) }
 }
 
 /// 一个目录库一窗的变动集合与它的反查条件。
@@ -77,11 +61,8 @@ pub struct CatalogueWindow {
     /// 记录头读不出来（noun / owner 为 `None`）的变动数，`changes` 里仍保留它们。
     pub unreadable_records: usize,
     /// 候选数超过调用方给的上限时**不逐条读记录**：这里是索引差分报的候选总数，
-    /// `changes` 为空、`relocated_only` 为 0。一次性导入的窗口（几万到上百万个 Inserted）
-    /// 就是这个形状——它本来也不是「改一个目录件」那种能精确反查的窗口。
     pub truncated_candidates: Option<usize>,
     /// T 端目录里**通过判据**的反向引用表名（4 字键、无值、引用者是本库 refno；
-    /// `TYPEX` 那类同形表被判据挡在外面）。空 = 这个库不留任何反向表，P3 对它只能退化。
     pub reference_tables: Vec<String>,
 }
 
@@ -155,8 +136,7 @@ impl CatalogueWindowReport {
             .nouns
             .iter()
             .map(|(noun, count)| format!("{noun}×{count}"))
-            .collect::<Vec<_>>()
-            .join(" ");
+            .collect::<Vec<_>>().join(" ");
         let tables = if self.reference_tables.is_empty() {
             "无反向引用表（P3 只能退化为该库依赖者全部过期）".to_string()
         } else {
@@ -195,17 +175,11 @@ impl CatalogueWindowReport {
 }
 
 impl CatalogueWindow {
-    pub fn added(&self) -> usize {
-        self.count(CatalogueChangeKind::Added)
-    }
+    pub fn added(&self) -> usize { self.count(CatalogueChangeKind::Added) }
 
-    pub fn modified(&self) -> usize {
-        self.count(CatalogueChangeKind::Modified)
-    }
+    pub fn modified(&self) -> usize { self.count(CatalogueChangeKind::Modified) }
 
-    pub fn deleted(&self) -> usize {
-        self.count(CatalogueChangeKind::Deleted)
-    }
+    pub fn deleted(&self) -> usize { self.count(CatalogueChangeKind::Deleted) }
 
     fn count(&self, kind: CatalogueChangeKind) -> usize {
         self.changes
@@ -226,16 +200,13 @@ impl CatalogueWindow {
     }
 
     /// 横幅一行：说清变了多少、变了什么、反查有没有表可用。
-    pub fn summary_line(&self) -> String {
-        CatalogueWindowReport::from_window(self).banner_line()
-    }
+    pub fn summary_line(&self) -> String { CatalogueWindowReport::from_window(self).banner_line() }
 }
 
 /// 判「是不是反向引用表」时最多看多少条：`TYPEX` 第一条就跨库，多看几条只是保险。
 const REFERENCE_TABLE_SAMPLE: usize = 8;
 
 /// 收一窗：索引差分 → 逐候选读记录头 → T 端反向表清单。不设候选上限。
-///
 /// 两个会话都必须在文件的会话链上（e3d-io `diff_sessions` 的判据，链序为准），否则报错——
 /// 「记在案的目录会话已被 MERGE CHANGES 折掉」是调用方要处理的形状，这里不猜。
 pub fn collect_catalogue_window(
@@ -261,10 +232,7 @@ pub fn collect_catalogue_window_bounded(
     let diff = view
         .diff_sessions(base_sesno, target_sesno)
         .with_context(|| {
-            format!(
-                "diff catalogue sessions {base_sesno}→{target_sesno} of {}",
-                file.display()
-            )
+            format!("diff catalogue sessions {base_sesno}→{target_sesno} of {}", file.display())
         })?;
     let candidates = diff.changes().len();
     if candidates > max_records {
@@ -285,10 +253,7 @@ pub fn collect_catalogue_window_bounded(
     let mut unreadable_records = 0usize;
     for element in view.changed_elements(&diff) {
         let element = element.with_context(|| {
-            format!(
-                "read a changed catalogue record of {} in {base_sesno}→{target_sesno}",
-                file.display()
-            )
+            format!("read a changed catalogue record of {} in {base_sesno}→{target_sesno}", file.display())
         })?;
         let kind = match element.kind {
             ChangeKind::Inserted => CatalogueChangeKind::Added,
@@ -341,10 +306,7 @@ pub fn collect_catalogue_window_bounded(
 }
 
 /// T 端目录里通过判据的反向引用表名，升序。
-///
 /// 判据与 e3d-io `tests/reference_table_real.rs` 同一条：页能按引用表解出来，**且**采样到的
-/// 引用者全是本库 refno（`db_put_reference` 把边记在引用库里，键后半不可能跨库）。
-/// `TYPEX` 第一条就跨库，被挡在外面；`NAME` / `SPAMAP` 那类别种表连页都解不出来。
 pub fn reference_tables_at(file: &Path, sesno: u32) -> anyhow::Result<Vec<String>> {
     let mut view = DbView::open_at(file, sesno)
         .with_context(|| format!("open {} at session {sesno}", file.display()))?;
@@ -377,9 +339,7 @@ pub fn reference_tables_at(file: &Path, sesno: u32) -> anyhow::Result<Vec<String
     Ok(names.into_iter().collect())
 }
 
-fn refno_text(refno: RefNo) -> String {
-    format!("{}/{}", refno.dbno(), refno.word1)
-}
+fn refno_text(refno: RefNo) -> String { format!("{}/{}", refno.dbno(), refno.word1) }
 
 #[cfg(test)]
 mod tests {
@@ -424,12 +384,10 @@ mod tests {
         assert_eq!(window.truncated_candidates, None);
     }
 
-    /// 上限只截逐条读记录那一步：候选总数照报、反向表照列，`changes` 为空且说明原因。
     #[test]
     fn a_window_over_the_record_cap_reports_its_candidate_count_instead() {
         let Some(file) = fixture(AMS5052) else { return };
-        let window =
-            collect_catalogue_window_bounded(5052, file, 184, 185, 0).expect("collect window");
+        let window = collect_catalogue_window_bounded(5052, file, 184, 185, 0).expect("collect window");
         assert_eq!(window.truncated_candidates, Some(1));
         assert!(window.changes.is_empty());
         assert!(!window.reference_tables.is_empty());
@@ -441,8 +399,7 @@ mod tests {
     /// 收不了的窗口在回执里是「未知」，不是零个变动。
     #[test]
     fn a_failed_window_is_reported_as_unknown_not_empty() {
-        let report =
-            CatalogueWindowReport::failed(7000, 5, 9, "session 5 is not on the chain".into());
+        let report = CatalogueWindowReport::failed(7000, 5, 9, "session 5 is not on the chain".into());
         let line = report.banner_line();
         assert!(line.contains("dbnum=7000 5→9 收不了"), "{line}");
         assert!(line.contains("未知"), "{line}");
@@ -454,7 +411,6 @@ mod tests {
     }
 
     /// `ams7351_0001` 一张反向表都没有——`reference_tables` 必须为空并在横幅上说出来，
-    /// 这是 P3 退路 (ii) 的开关。
     #[test]
     fn a_catalogue_without_reference_tables_says_so() {
         let Some(file) = fixture(AMS7351) else { return };
@@ -504,10 +460,7 @@ mod tests {
         };
         let line = window.summary_line();
         assert!(line.contains("dbnum=5052 184→185"), "{line}");
-        assert!(
-            line.contains("变动目录件 2（+1 ~1 -0，剔除仅搬迁 3）"),
-            "{line}"
-        );
+        assert!(line.contains("变动目录件 2（+1 ~1 -0，剔除仅搬迁 3）"), "{line}");
         assert!(line.contains("SCOM×1"), "{line}");
         assert!(line.contains("?×1"), "{line}");
         assert!(line.contains("1 条记录头读不出"), "{line}");

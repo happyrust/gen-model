@@ -1,16 +1,5 @@
 //! 消息签名：`Sync/E3d/<group_id>` 消息与对账清单的 HMAC-SHA256，以及 CBA 下载令牌。
-//!
 //! 威胁：broker 若能被外人连上（匿名、或口令泄露），发一条同步消息就能让全网站点 clone 他指定
-//! 的文件——消息里的 `file_hashes` 由发送方给出，校验只能挡传输损坏、挡不住恶意发送方。全网共享一个
-//! `relay_shared_secret`（toml / `RELAY_SHARED_SECRET`），发送端对消息签名，接收端验签不过直接丢弃并
-//! 落一行 `rejected` 台账。
-//!
-//! 规范化：对消息的 JSON 对象去掉 `sig` 键后**按键名排序**递归序列化（与 serde_json 是否开
-//! `preserve_order`、结构体字段顺序、新旧版本多出来的字段都无关——接收端按收到的字段原样算，
-//! 不会因为自己的结构体缺字段而对不上）。签名值为小写 hex。
-//!
-//! 下载令牌：`/assets/archives/<path>?e=<unix 秒>&t=<hex(HMAC(secret, "<path>\n<e>"))>`，
-//! 发送端生成 24 h 有效的地址；接收端照单下载即可（`file_urls` / manifest 里就是带令牌的完整 URL）。
 
 use hmac::{Hmac, Mac};
 use serde_json::Value;
@@ -64,9 +53,7 @@ pub fn canonical_bytes(value: &Value) -> Vec<u8> {
 }
 
 /// 对一个可序列化消息签名（忽略其 `sig` 字段）。
-pub fn sign_value(value: &Value, secret: &str) -> String {
-    hmac_hex(secret, &canonical_bytes(value))
-}
+pub fn sign_value(value: &Value, secret: &str) -> String { hmac_hex(secret, &canonical_bytes(value)) }
 
 pub fn sign<T: serde::Serialize>(message: &T, secret: &str) -> String {
     let value = serde_json::to_value(message).unwrap_or(Value::Null);
@@ -93,11 +80,7 @@ pub fn verify_bytes(payload: &[u8], secret: Option<&str>) -> SignatureVerdict {
     let Ok(value) = serde_json::from_slice::<Value>(payload) else {
         return SignatureVerdict::Mismatch;
     };
-    let provided = value
-        .get("sig")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+    let provided = value.get("sig").and_then(Value::as_str).map(str::trim).unwrap_or("");
     if provided.is_empty() {
         return SignatureVerdict::Missing;
     }
@@ -188,18 +171,12 @@ mod tests {
         assert_eq!(verify_bytes(&bytes, Some("secret")), SignatureVerdict::Valid);
         assert_eq!(verify_bytes(&bytes, Some("other")), SignatureVerdict::Mismatch);
         assert_eq!(verify_bytes(&bytes, None), SignatureVerdict::NotRequired);
-
-        // 旧发送端：没有 sig
         let mut legacy = msg.clone();
         legacy.sig.clear();
         assert_eq!(verify_bytes(&serde_json::to_vec(&legacy).unwrap(), Some("secret")), SignatureVerdict::Missing);
-
-        // 篡改 file_server_host → 不过
         let mut tampered: Value = serde_json::from_slice(&bytes).unwrap();
         tampered["file_server_host"] = Value::String("http://evil/x".into());
         assert_eq!(verify_bytes(&serde_json::to_vec(&tampered).unwrap(), Some("secret")), SignatureVerdict::Mismatch);
-
-        // 接收端多认识一个字段也不影响：按收到的字段算（这里模拟发送端多带了字段）
         let mut extended: Value = serde_json::from_slice(&bytes).unwrap();
         extended["future_field"] = Value::Bool(true);
         extended["sig"] = Value::String(sign_value(&extended, "secret"));
@@ -218,10 +195,7 @@ mod tests {
         msg.sig = sign(&msg, "secret");
         assert_eq!(verify_bytes(&serde_json::to_vec(&msg).unwrap(), Some("secret")), SignatureVerdict::Valid);
         msg.group_id = "other-group".into();
-        assert_eq!(
-            verify_bytes(&serde_json::to_vec(&msg).unwrap(), Some("secret")),
-            SignatureVerdict::Mismatch
-        );
+        assert_eq!(verify_bytes(&serde_json::to_vec(&msg).unwrap(), Some("secret")), SignatureVerdict::Mismatch);
     }
 
     #[test]

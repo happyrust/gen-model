@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     阶段二录制：在真实 E3D 上按案例清单逐条造变更，产出 recording.json 供
     `db_session_fixture pack` 打成便携夹具。
@@ -157,8 +157,7 @@ try {
     }
     Write-Host "  宏纪律通过：$($macroPaths.Count) 条腿 / $($manifest.cases.Count) 个案例"
 
-    cargo build --bin l3_suite --bin db_session_fixture `
-        --no-default-features --features "ws,gen_model,manifold,project_hd,http_api,collab_relay"
+    cargo build -p aios-probes --bin l3_suite --bin db_session_fixture
     Assert-Ok 'cargo build'
 
     $baseline = Get-Sesno

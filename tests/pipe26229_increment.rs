@@ -7,22 +7,12 @@ use aios_database::data_interface::{
     window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots},
 };
 
-fn id(n: u32) -> RefnoEnum {
-    RefU64::from_two_nums(24384, n).into()
-}
+fn id(n: u32) -> RefnoEnum { RefU64::from_two_nums(24384, n).into() }
 fn root(n: u32) -> GenerationRoot {
-    GenerationRoot {
-        root: id(n),
-        noun: "BRAN".into(),
-        name: format!("/case-{n}"),
-        kind: GenerationRootKind::DeliveryUnit,
-    }
+    GenerationRoot { root: id(n), noun: "BRAN".into(), name: format!("/case-{n}"), kind: GenerationRootKind::DeliveryUnit, }
 }
 fn published(n: u32) -> PersistedRoot {
-    PersistedRoot {
-        refno: id(n),
-        noun: "BRAN".into(),
-    }
+    PersistedRoot { refno: id(n), noun: "BRAN".into(), }
 }
 fn impact(touched: &[u32]) -> WindowImpact {
     WindowImpact {
@@ -38,11 +28,7 @@ fn impact(touched: &[u32]) -> WindowImpact {
 
 #[test]
 fn added_branch_is_generated_without_regenerating_untouched_sibling() {
-    let plan = plan_window_roots(
-        &[root(26229), root(90001)],
-        &[published(26229)],
-        &impact(&[90001]),
-    );
+    let plan = plan_window_roots(&[root(26229), root(90001)], &[published(26229)], &impact(&[90001]));
     assert_eq!(plan.regen, vec![root(90001)]);
     assert_eq!(plan.advance, vec![id(26229)]);
     assert!(plan.delete.is_empty());
@@ -60,8 +46,6 @@ fn deleted_branch_produces_cleanup_and_no_regeneration() {
 
 #[test]
 fn collected_member_changes_regenerate_branch_once() {
-    // Add/delete/move/rotate/catalogue changes share this planner boundary once
-    // the collector has independently established that their owning root is touched.
     let plan = plan_window_roots(
         &[root(26229), root(90001)],
         &[published(26229), published(90001)],
@@ -105,11 +89,7 @@ fn unreadable_owner_chain_cannot_claim_unchanged_geometry() {
 
 #[test]
 fn unrelated_unpublished_branch_stays_lazy() {
-    let plan = plan_window_roots(
-        &[root(26229), root(90001)],
-        &[published(26229)],
-        &impact(&[]),
-    );
+    let plan = plan_window_roots(&[root(26229), root(90001)], &[published(26229)], &impact(&[]));
     assert_eq!(plan.lazy, vec![root(90001)]);
     assert_eq!(plan.advance, vec![id(26229)]);
 }

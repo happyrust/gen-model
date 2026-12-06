@@ -1,10 +1,8 @@
 //! Startup snapshot of project-wide DAB session tags.
-//!
 //! The full inventory is file I/O over every retained session, so `/health`
 //! never performs it inline. Startup computes it once on a blocking worker,
 //! logs the aggregate and publishes a bounded process-local summary. This is
 //! diagnostic evidence only: missing/old tags neither block startup nor select
-//! an E3D SchemaPack.
 
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -69,14 +67,9 @@ impl Default for Snapshot {
 static SNAPSHOT: LazyLock<Mutex<Snapshot>> = LazyLock::new(|| Mutex::new(Snapshot::default()));
 
 /// Start the one-shot inventory after the health server has been spawned.
-///
-/// The scan stays off the async runtime and the caller does not await it:
 /// `/health` reports `pending` while it runs, so a slow project share cannot
 /// delay the rest of service startup.
-///
-/// Remote UNC shares (`\\...` / `//...`) skip the full session-chain scan by
 /// default to avoid thousands of SMB round-trips on startup; set
-/// `AIOS_STARTUP_DABACON_TAGS=1` to force it or `0` to disable locally too.
 pub fn start_at_startup(project_root: PathBuf) {
     let env_override = std::env::var(STARTUP_ENV).ok();
     let (should_run, reason) = should_run_at_startup(&project_root, env_override.as_deref());
@@ -277,14 +270,8 @@ mod tests {
                 })
                 .collect(),
             latest_tag_database_counts: BTreeMap::from([("2_35_23o".to_owned(), 2)]),
-            historical_tag_session_counts: BTreeMap::from([
-                ("2_28_19_".to_owned(), 7),
-                ("2_35_23o".to_owned(), 5),
-            ]),
-            historical_tag_database_counts: BTreeMap::from([
-                ("2_28_19_".to_owned(), 2),
-                ("2_35_23o".to_owned(), 2),
-            ]),
+            historical_tag_session_counts: BTreeMap::from([("2_28_19_".to_owned(), 7), ("2_35_23o".to_owned(), 5),]),
+            historical_tag_database_counts: BTreeMap::from([("2_28_19_".to_owned(), 2), ("2_35_23o".to_owned(), 2),]),
             latest_untagged_databases: 1,
             historical_untagged_databases: 1,
             historical_untagged_sessions: 3,
@@ -329,14 +316,8 @@ mod tests {
             should_run_at_startup(local, Some("false")),
             (false, "disabled_by_env")
         );
-        assert_eq!(
-            should_run_at_startup(unc_back, Some("1")),
-            (true, "enabled_by_env")
-        );
-        assert_eq!(
-            should_run_at_startup(unc_fwd, Some("true")),
-            (true, "enabled_by_env")
-        );
+        assert_eq!(should_run_at_startup(unc_back, Some("1")), (true, "enabled_by_env"));
+        assert_eq!(should_run_at_startup(unc_fwd, Some("true")), (true, "enabled_by_env"));
 
         let started = Instant::now();
         start_at_startup(unc_back.to_path_buf());

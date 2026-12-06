@@ -1,17 +1,5 @@
 //! 数值金标准：依赖升级（glam / Bevy）前后，落库路径上的变换分解与弯头摆放必须逐位相同。
-//!
 //! `aios_core::transform_from_mat4` 把 4×4 矩阵拆成 `Transform`，世界变换与本地变换都从它出。结果进
-//! `trans:⟨…⟩` 记录 id（变换字节的哈希），房间判定还要求现算的与库里读回的逐位相同，所以末位都不能动。
-//! glam 0.33 改写了 `Mat4::to_scale_rotation_translation`，约八分之一的输入末位差 1 ulp；aios_core
-//! 因此自己保留 0.29 的算法，这里拿升级前录下的结果钉住它。
-//!
-//! `RotateInfo::cal_rotate_info` 同理：它算弯头（圆环体）的圆心、半径与转角，中间用到的 `Mat3::inverse`
-//! 在 glam 0.33 里也换了算式，aios_core 同样留着旧算式。
-//!
-//! 金标准在 `tests/fixtures/numeric_golden.tsv`，是升级前（glam 0.29.3、gitee bevy fork `9d8f7921`）对
-//! `Transform::from_matrix` 录的。输入由本文件自带的生成器产生（不经过 glam），覆盖任意旋转、绕坐标轴
-//! 四分之一圈的整数倍、单位 / 等比 / 不等比 / 镜像缩放、带负零与大坐标的平移。
-//! 要重录（只在有意改算法时）：`AIOS_UPDATE_NUMERIC_GOLDEN=1 cargo test --test numeric_golden`。
 
 use std::path::PathBuf;
 
@@ -21,15 +9,11 @@ use glam::{DMat4, Mat4, Vec3};
 
 const BLOCKS: usize = 16;
 const CASES_PER_BLOCK: usize = 256;
-/// 每块开头这几例整行写进金标准，块哈希对不上时能直接看到是哪个分量差了多少。
 const SPELLED_OUT: usize = 4;
 const ROTATE_INFO_BLOCKS: usize = 8;
 
-fn decompose(matrix: Mat4) -> Transform {
-    aios_core::transform_from_mat4(matrix)
-}
+fn decompose(matrix: Mat4) -> Transform { aios_core::transform_from_mat4(matrix) }
 
-/// SplitMix64：输入只由这个种子决定，录制与校验用的是同一串矩阵。
 struct Rng(u64);
 
 impl Rng {
@@ -41,19 +25,12 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn unit(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
+    fn unit(&mut self) -> f64 { (self.next() >> 11) as f64 / (1u64 << 53) as f64 }
 
-    fn range(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + (hi - lo) * self.unit()
-    }
+    fn range(&mut self, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * self.unit() }
 
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
+    fn below(&mut self, n: u64) -> u64 { self.next() % n }
 
-    /// 坐标：大多是模型量级的数，另有整数、正负零、十万到千万毫米的大数。
     fn coordinate(&mut self) -> f64 {
         let p = self.unit();
         if p < 0.60 {
@@ -87,7 +64,6 @@ impl Rng {
         }
     }
 
-    /// 单位四元数 `[x, y, z, w]`：恒等、绕坐标轴转 90° 的整数倍、任意轴任意角。
     fn rotation(&mut self) -> [f64; 4] {
         let p = self.unit();
         if p < 0.12 {
@@ -122,7 +98,6 @@ impl Rng {
         }
     }
 
-    /// 列主序的「缩放 → 旋转 → 平移」矩阵，全程 f64 手算。
     fn matrix(&mut self) -> [f64; 16] {
         let [x, y, z, w] = self.rotation();
         let s = self.scale();
@@ -152,7 +127,6 @@ impl Rng {
     }
 }
 
-/// 平移、旋转、缩放十个 f32 的位模式。
 fn bits(transform: &Transform) -> [u32; 10] {
     let t = transform.translation.to_array();
     let r = transform.rotation.to_array();
@@ -161,23 +135,17 @@ fn bits(transform: &Transform) -> [u32; 10] {
 }
 
 /// 一组弯头输入的结果：圆心 3、转角、转轴 3、半径共八个 f32 的位模式；算不出来（`None`）记一个全 1。
-/// NaN 统一成同一个位模式——这里比的是数值，不是 NaN 的符号位。
 fn rotate_info_bits(rng: &mut Rng) -> Vec<u32> {
     fn direction(rng: &mut Rng) -> Vec3 {
         let axis = rng.axis();
         Vec3::new(axis[0] as f32, axis[1] as f32, axis[2] as f32)
     }
     fn point(rng: &mut Rng) -> Vec3 {
-        Vec3::new(
-            rng.coordinate() as f32,
-            rng.coordinate() as f32,
-            rng.coordinate() as f32,
-        )
+        Vec3::new(rng.coordinate() as f32, rng.coordinate() as f32, rng.coordinate() as f32)
     }
     let a_dir = direction(rng);
     let b_dir = direction(rng);
     let a_pt = point(rng);
-    // 一成的样本两点重合，走「只有方向、没有弦」的那条分支。
     let b_pt = if rng.unit() < 0.1 { a_pt } else { point(rng) };
     let default_r = rng.range(10.0, 500.0) as f32;
     match RotateInfo::cal_rotate_info(a_dir, a_pt, b_dir, b_pt, default_r) {
@@ -201,10 +169,8 @@ fn collect() -> Vec<String> {
     let mut lines = Vec::new();
     let mut rng = Rng(0x0061_696f_735f_6d34);
     for block in 0..BLOCKS {
-        // FNV-1a，吃这一块里每个结果的全部位。
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for case in 0..CASES_PER_BLOCK {
-            // 与生产路径同一个入口：f64 矩阵先 `as_mat4()` 再分解。
             let matrix = DMat4::from_cols_array(&rng.matrix()).as_mat4();
             let result = bits(&decompose(matrix));
             for word in result {
@@ -253,7 +219,6 @@ fn fixture_path() -> PathBuf {
 fn transform_decomposition_and_bend_placement_match_the_bits_recorded_before_the_upgrade() {
     let actual = collect();
     let path = fixture_path();
-
     if std::env::var_os("AIOS_UPDATE_NUMERIC_GOLDEN").is_some() {
         let mut text = actual.join("\n");
         text.push('\n');
@@ -265,11 +230,7 @@ fn transform_decomposition_and_bend_placement_match_the_bits_recorded_before_the
     let golden = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("读不到金标准 {}：{error}", path.display()));
     let expected: Vec<&str> = golden.lines().collect();
-    assert_eq!(
-        expected.len(),
-        actual.len(),
-        "金标准行数与现在不一致：样本集改过就要重录"
-    );
+    assert_eq!(expected.len(), actual.len(), "金标准行数与现在不一致：样本集改过就要重录");
     let differing: Vec<String> = expected
         .iter()
         .zip(&actual)

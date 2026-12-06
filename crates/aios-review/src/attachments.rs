@@ -1,5 +1,4 @@
 //! 校审域 · 附件（`POST /api/review/attachments` multipart、`DELETE /api/review/attachments/{id}`）。
-//!
 //! 旧端 `src/web_api/review_api.rs`「附件管理」段逐字搬入：扩展名白名单、50MB 单文件上限、
 //! 可预览格式的文件头校验、落盘到 `assets/review_attachments/`、`review_attachment` 表元数据、
 //! 并回写任务 `attachments` 数组；下载 URL 前缀 `/files/review_attachments/`（静态挂载归 T1）。
@@ -19,14 +18,11 @@ use axum::{
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::auth::{REVIEW_AUTH_CONFIG, TokenClaims, review_auth_middleware};
 use super::common::*;
 
-// ============================================================================
 // Routes
-// ============================================================================
 
 /// 附件路由（旧端 `create_review_api_routes` 的「附件 API」段；上传路由单独放宽 body 限制）。
 pub fn routes<S>() -> Router<S>
@@ -49,9 +45,7 @@ where
         ))
 }
 
-// ============================================================================
 // Handlers - 附件管理
-// ============================================================================
 
 /// 附件上传响应
 #[derive(Debug, Serialize)]
@@ -103,7 +97,6 @@ struct AttachmentTaskContextRow {
     components: Option<Vec<ReviewComponent>>,
     requester_id: Option<String>,
     /// 校核/审核人：批注截图走「工作流参与人」口径时要判当前节点负责人（见
-    /// `attachment_edit_denied_reason`），普通附件用不到。
     checker_id: Option<String>,
     reviewer_id: Option<String>,
     approver_id: Option<String>,
@@ -122,9 +115,6 @@ const ATTACHMENT_TASK_CONTEXT_BY_FORM_SQL: &str = "SELECT record::id(id) AS logi
      FROM review_tasks WHERE form_id = $form_id AND (deleted IS NONE OR deleted = false) ORDER BY created_at ASC LIMIT 1";
 
 /// 批注截图：`markup|file` 之外的第三种正式附件类型。它不是「用户手工挂的资料」，而是
-/// 批注自身的证据载体（前端架构「截图是附件，批注只保存引用」，
-/// `plant-9/docs/verification/review-annotation-handling-architecture-2026-04-28.md`），
-/// 由画批注的人当场自动上传，因此权限口径与普通附件不同。
 const ATTACHMENT_FILE_TYPE_ANNOTATION_SCREENSHOT: &str = "annotation_screenshot";
 
 /// 归一化 `type` 字段：白名单之外一律落成 `file`，避免任意字符串进库。
@@ -142,7 +132,6 @@ fn normalize_attachment_file_type(raw: Option<&str>) -> String {
 }
 
 /// 这次上传/删除是否按「批注截图」口径放宽权限：类型是 `annotation_screenshot`，
-/// 且带得出来源批注 ID（前端三条上传通道都会带，缺了说明不是批注证据流）。
 fn is_annotation_screenshot_edit(file_type: &str, source_annotation_id: Option<&str>) -> bool {
     file_type == ATTACHMENT_FILE_TYPE_ANNOTATION_SCREENSHOT
         && source_annotation_id
@@ -151,14 +140,6 @@ fn is_annotation_screenshot_edit(file_type: &str, source_annotation_id: Option<&
 }
 
 /// 已有任务的附件编辑权限。两条口径：
-///
-/// - 普通附件（`markup|file`）：仅任务发起人在 sj（设计）节点可上传/删除（旧端原样）。
-/// - 批注截图（`annotation_screenshot` + sourceAnnotationId）：云线/批注的证据由画它的人
-///   当场自动上传，而校核/审核/批准都发生在 jd/sh/pz——卡在 sj 等于任何审核角色都存不下
-///   证据截图（2026-09-17 实测：jd 节点画完云线自动截图 403）。放行给对该任务有工作流
-///   权限的人：**当前节点负责人或发起人**，节点不限；判定口径与
-///   `authorize_task_write` 一致，含外部驱动（本侧 owner 全空）放行分支。
-///
 /// 返回 None 表示允许；Some(message) 表示拒绝原因。
 fn attachment_edit_denied_reason(
     claims: &TokenClaims,
@@ -244,15 +225,9 @@ fn attachment_edit_denied_reason(
 }
 
 /// POST /api/review/attachments - 上传附件
-///
 /// 校验顺序（先验证、后落盘）：
-/// 1. multipart 解析（请求体超限 → 413，不再静默丢字段）
-/// 2. 单文件 ≤ 50MB → 413
 /// 3. 扩展名白名单 → 415；PDF/PNG/JPEG 文件头校验 → 415
-/// 4. 解析并验证 formId/taskId 与上传权限（按附件类型分两条口径，见
-///    `attachment_edit_denied_reason`）→ 400/403
 /// 5. 落盘 → 入库 → 同步 review_tasks.attachments 投影；
-///    入库/投影失败回滚已写文件与记录，避免孤儿文件。
 async fn upload_attachment(
     Extension(claims): Extension<TokenClaims>,
     mut multipart: Multipart,
@@ -759,11 +734,8 @@ async fn upload_attachment(
 }
 
 /// DELETE /api/review/attachments/:attachment_id - 删除附件
-///
 /// 一致性删除：数据库记录 → review_tasks.attachments 投影 → 磁盘文件。
 /// 任一步失败返回明确错误，避免界面显示“已删除”但文件/记录仍残留。
-/// 权限：附件关联任务存在时，普通附件仅任务发起人且当前节点为 sj 可删除；批注截图
-/// （`annotation_screenshot` + sourceAnnotationId）放宽到当前节点负责人或发起人，节点不限。
 async fn delete_attachment(
     Extension(claims): Extension<TokenClaims>,
     Path(attachment_id): Path<String>,
@@ -788,7 +760,6 @@ async fn delete_attachment(
     };
 
     // 读取附件记录（扩展名来自数据库，不再依赖固定扩展名数组猜测；
-    // 类型与来源批注决定走哪条权限口径，旧数据缺这两列时按普通附件判）
     #[derive(Debug, Deserialize)]
     struct AttachmentLookupRow {
         file_ext: Option<String>,
@@ -1018,9 +989,7 @@ async fn delete_attachment(
         .into_response()
 }
 
-// ============================================================================
 // Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -1050,7 +1019,6 @@ mod tests {
         }
     }
 
-    /// jd 节点、校核人当班的任务上下文
     fn task_at_jd() -> AttachmentTaskContextRow {
         AttachmentTaskContextRow {
             logical_id: Some("task-1".to_string()),
@@ -1066,7 +1034,6 @@ mod tests {
     }
 
     /// 两条任务上下文查询都必须能被本仓 2.1.4 fork 解析、读进 `AttachmentTaskContextRow`；
-    /// 按 form_id 的那条要取 `created_at` 最早的一行（旧端语义），且软删行不参与。
     #[tokio::test]
     async fn task_context_by_form_sql_picks_the_earliest_task() {
         let db = probe_db("attachments_task_context").await;
@@ -1079,7 +1046,6 @@ mod tests {
         .expect("seed")
         .check()
         .expect("seed ok");
-
         let mut by_form = db
             .query(ATTACHMENT_TASK_CONTEXT_BY_FORM_SQL)
             .bind(("form_id", "F-1"))
@@ -1095,7 +1061,6 @@ mod tests {
             row.components.as_ref().map(|c| c[0].ref_no.as_str()),
             Some("24381/145018")
         );
-
         let mut by_id = db
             .query(ATTACHMENT_TASK_CONTEXT_BY_ID_SQL)
             .bind(("id", "task-late"))
@@ -1105,14 +1070,11 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].logical_id.as_deref(), Some("task-late"));
         assert_eq!(rows[0].current_node.as_deref(), Some("jd"));
-        // 批注截图口径要判当前节点负责人，三列必须真的投影出来
         assert_eq!(rows[0].checker_id.as_deref(), Some("u-checker"));
         assert_eq!(rows[0].reviewer_id.as_deref(), Some("u-reviewer"));
         assert_eq!(rows[0].approver_id.as_deref(), Some("u-approver"));
     }
 
-    /// 批注截图（`annotation_screenshot` + sourceAnnotationId）在审核节点必须放行给当班人：
-    /// 这正是 2026-09-17 实测 jd 节点画完云线自动截图被 403 顶回来的那条路径。
     #[test]
     fn annotation_screenshot_is_allowed_for_the_current_node_owner() {
         let task = task_at_jd();
@@ -1120,38 +1082,27 @@ mod tests {
             attachment_edit_denied_reason(&claims_for("jh"), &task, true),
             None
         );
-        // 发起人（设计）在审核节点补拍证据同样放行
         assert_eq!(
             attachment_edit_denied_reason(&claims_for("sj"), &task, true),
             None
         );
-        // 不在这张单子上的人仍然挡住
-        let denied = attachment_edit_denied_reason(&claims_for("passerby"), &task, true)
-            .expect("局外人必须被拒");
+        let denied = attachment_edit_denied_reason(&claims_for("passerby"), &task, true).expect("局外人必须被拒");
         assert!(denied.contains("passerby"), "{denied}");
         assert!(denied.contains("jd"), "{denied}");
     }
 
-    /// 放宽只对批注截图生效：普通附件在非 sj 节点照旧只读。
     #[test]
     fn ordinary_attachment_keeps_the_designer_only_rule() {
         let task = task_at_jd();
-        let denied = attachment_edit_denied_reason(&claims_for("jh"), &task, false)
-            .expect("普通附件在 jd 节点必须被拒");
+        let denied = attachment_edit_denied_reason(&claims_for("jh"), &task, false).expect("普通附件在 jd 节点必须被拒");
         assert!(denied.contains("仅设计（sj）节点允许编辑附件"), "{denied}");
-
-        let sj_task = AttachmentTaskContextRow {
-            current_node: Some("sj".to_string()),
-            ..task_at_jd()
-        };
+        let sj_task = AttachmentTaskContextRow { current_node: Some("sj".to_string()),..task_at_jd() };
         assert_eq!(
             attachment_edit_denied_reason(&claims_for("sj"), &sj_task, false),
             None
         );
     }
 
-    /// 外部驱动（PMS 嵌入态）：本侧 owner 全空时无从判定，放行交 PMS 侧，
-    /// 口径与 `authorize_task_write` 一致。
     #[test]
     fn annotation_screenshot_passes_through_when_no_owner_is_configured() {
         let task = AttachmentTaskContextRow {
@@ -1167,14 +1118,9 @@ mod tests {
         );
     }
 
-    /// 类型白名单：`annotation_screenshot` 是正式类型，不再被归一成 `file`；
-    /// 放宽口径要求同时带得出来源批注 ID。
     #[test]
     fn annotation_screenshot_is_a_first_class_file_type() {
-        assert_eq!(
-            normalize_attachment_file_type(Some("Annotation_Screenshot")),
-            "annotation_screenshot"
-        );
+        assert_eq!(normalize_attachment_file_type(Some("Annotation_Screenshot")), "annotation_screenshot");
         assert_eq!(normalize_attachment_file_type(Some("markup")), "markup");
         assert_eq!(normalize_attachment_file_type(Some("weird")), "file");
         assert_eq!(normalize_attachment_file_type(None), "file");

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
@@ -8,11 +7,8 @@ use aios_core::pdms_types::*;
 use dashmap::DashMap;
 use futures::StreamExt;
 use glam::Vec3;
-use indexmap::IndexMap;
-use itertools::Itertools;
 use once_cell::sync::Lazy;
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
-use parry3d::math::Vector;
 use parry3d::query::{Ray, RayCast};
 use rayon::prelude::*;
 
@@ -25,44 +21,13 @@ use crate::defines::{CACHED_MDB_SITE_MAP, CACHED_REFNO_BASIC_MAP};
 pub const TUBI_TOL: f32 = 0.1f32;
 
 /// 隐式直管段的连接容差(mm):相邻构件的 leave→arrive 缝隙短于它时视为「已连接的
-/// 建模余量」,不再合成一段填充直管——与 E3D 的行为对齐。
-///
 /// 背景(2026-08-12 db8000 BRAN 增量取证,RVM 真值对拍):gen-model 的构件坐标与
-/// E3D 逐一吻合(≤1mm),但相邻显式管件在源数据里本就带亚毫米~几毫米的关节余量
 /// (实测 `/C-OR-1R345-C`:FTUB2 `POS+HEIG` 距 FTUB3 `POS` 为 1403 vs HEIG 1400,
-/// ~3mm)。E3D 对这类缝**零产管**(RVM 导出零隐式管容器);而 `TUBI_TOL=0.1mm`
 /// 太紧,gen-model 给每个关节都合成一段 0.66~2.70mm 的「薄饼管」,再以 leave_refno
-/// 为键覆盖掉构件自身几何(见 ADR / 审查记录的 D1 覆盖缺陷)。
-///
 /// 取值 5.0mm 的依据(非拍脑袋):db8000 全部 91 条 tubi 的长度分布在 4.18mm 与
-/// 6.70mm 之间有一条干净断层——54 条 ≤4.18mm 是薄饼,6.70mm 起才是成片真实管段;
-/// 5.0mm 落在断层内,且 > 本支管实测被 E3D 容忍的最大缝 2.70mm,既滤掉薄饼又不误杀
-/// 真管。E3D 的连接容差本身不是分支属性(实测 BRAN 的 121 个属性里无 BTOL/CBTOLE),
-/// 是 core.dll 内部规则;此处按实证取值,若日后从 core.dll 逆出权威阈值再精化。
 pub const TUBI_CONNECT_TOL: f32 = 5.0f32;
 
 // project + mdb + module
-pub static GLOBAL_MDB_WORLD_MAP: Lazy<DashMap<String, PdmsElement>> = Lazy::new(DashMap::new);
-
-static PDMS_GNERAL_TYPE_NAMES_MAP: Lazy<HashMap<&'static str, PdmsGenericType>> = Lazy::new(|| {
-    let mut m = HashMap::new();
-    m.insert("EQUI", PdmsGenericType::EQUI);
-    m.insert("PIPE", PdmsGenericType::PIPE);
-    m.insert("ROOM", PdmsGenericType::ROOM);
-    m.insert("STRU", PdmsGenericType::STRU);
-    m.insert("PANE", PdmsGenericType::PANE);
-    m.insert("HANG", PdmsGenericType::HANG);
-    m.insert("WALL", PdmsGenericType::WALL);
-    m.insert("GWALL", PdmsGenericType::WALL);
-    m.insert("CWALL", PdmsGenericType::WALL);
-    m.insert("STWALL", PdmsGenericType::WALL);
-    m.insert("CFLOOR", PdmsGenericType::CFLOOR);
-    m.insert("FLOOR", PdmsGenericType::FLOOR);
-    m.insert("EXTR", PdmsGenericType::EXTR);
-    m.insert("REVO", PdmsGenericType::REVO);
-    m
-});
-
 impl AiosDBManager {
     /// 从默认配置文件初始化
     pub async fn init_form_config() -> anyhow::Result<Self> {
@@ -74,9 +39,6 @@ impl AiosDBManager {
     //初始化watcher
     /// 看门狗的失败必须向上传播（T903）：过去这里 `.unwrap()`，init 失败直接 panic，
     /// 而 `async_watch` 静默返回 Ok 时又看不出任何异常。
-    ///
-    /// 合流后两条自动路径都只「发现即入队」，这里必须确保队列消费者在跑，
-    /// 否则批次入了队没人执行（`ensure_batch_worker` 幂等，重复调用无害）。
     pub async fn exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
         crate::data_interface::batch_worker::ensure_batch_worker(mgr.clone());
         mgr.init_watcher().await?;
@@ -110,15 +72,9 @@ impl AiosDBManager {
     }
 
     /// 初始化 mdb：把这个 MDB 声明了哪些库解出来并登记，供后续按类型取用。
-    ///
     /// 之前这里是个空壳（只有 `Ok(())`），于是「哪些库属于本 MDB」在初始化期
-    /// 无人回答，字典库只能靠扫项目目录去猜——而 MDB 是**跨项目**的：
     /// `AvevaMarineSample /ALL` 声明的六个字典库有四个在 `AvevaCatalogue`
     /// 与 `SCB` 底下。猜错不报错，少一个字典库跟「这个 UDA 没值」长得一模一样。
-    ///
-    /// `module` 暂时只入日志。E3D 里 UDA 看起来是按模块过滤的（Design 下
-    /// `q att` 不打印 `PSI` / `MDS` 那几个应用的 UDA），但字典元素里目前解不出
-    /// 任何字段支持这个说法，没证据就不按它筛。
     pub async fn init_mdb(&mut self, project: &str, mdb: &str, module: &str) -> anyhow::Result<()> {
         use crate::data_interface::mdb_membership;
 
@@ -146,8 +102,6 @@ impl AiosDBManager {
             .collect();
         // 两个数一起报。过去这一行左边写「按 STYP {8: 6}」、右边写「字典库 5 个」，
         // 矛盾摆在同一行上却没人看得出来，因为唯一解释它的那句话走 `log::warn!`
-        // ——而 `enable_log = false` 时 logger 压根没初始化（2026-08-27 沙箱：
-        // stdout 与 stderr 两份日志零命中）。
         println!(
             "MDB {} / {project} / module={module}：声明 {} 个库（按 STYP {counts:?}），\
              其中字典库 {} 个：盘上 {} 个，缺 {} 个",
@@ -163,7 +117,6 @@ impl AiosDBManager {
             }
         }
         // 缺的那一份要自己站出来点名，不能让人拿两个计数去减：它定义的 UDA 之后
-        // 一律读成「没值」，而那跟「这个属性本来就没填」在下游长得一模一样。
         for database in &missing_dicts {
             let line = format!(
                 "字典库缺件 dbnum={} ({}) PROJ={}：MDB 声明了它，配置的项目目录里没有\
@@ -175,7 +128,6 @@ impl AiosDBManager {
         }
         // 选主是这次唯一说得出「为什么是这个文件」的地方，而 dbnum 只在项目内唯一
         // ——同号在别的项目里还有文件、或声明的 PROJ 与实际落点不符，两件事都只有
-        // 在这里出声才看得见。
         for database in membership.databases() {
             let (Some(path), Some(owner)) = (&database.path, &database.project) else {
                 continue;
@@ -208,8 +160,6 @@ impl AiosDBManager {
             println!("  MDB 成员选主：{problem}");
         }
         // 声明了却不在盘上的库要出声。它不是「本 MDB 没有这个库」，是部署缺件，
-        // 两者对下游的意思完全不同。非字典的缺件合成一行：它们不像字典那样会把
-        // 缺失伪装成一个合法的空值，逐条铺开只会把上面那几行冲掉。
         let missing_others: Vec<String> = membership
             .unresolved()
             .filter(|database| database.styp != mdb_membership::DICT_STYP)
@@ -238,8 +188,6 @@ impl AiosDBManager {
         let projects = db_option.get_project_dir_names().clone();
 
         // 监控目录逐项目解析：本地盘与共享目录（UNC / 映射盘）混排都要认，而且一个
-        // 项目解析失败不能带走其余项目。解析结论无论成败都打出来——这份目录集合同时
-        // 是自动看门狗的监听面和手动摄入的候选面，它空着就等于「服务在跑但什么都不更新」，
         // 而过去这里是 `collect_db_dirs(..).unwrap_or_default()`，失败连一个字都不留。
         let plan = crate::data_interface::project_paths::plan_watch_dirs(db_option);
         // 「这个目录属于哪个项目」只有解析这一刻知道，摄入侧靠它给批次定归属。
@@ -264,7 +212,6 @@ impl AiosDBManager {
             eprintln!("监控目录解析失败: {problem}");
         }
         // 逐项目归档：一个项目解析不出库目录，外在表现就是「服务在跑但这个项目什么都
-        // 不更新」，而启动时那两行早就滚走了。按项目名归行，修好之后下次启动自动销账。
         for project in &plan.projects {
             match project.problem.as_deref() {
                 Some(problem) => {
@@ -274,7 +221,6 @@ impl AiosDBManager {
             }
         }
         // 这份名单来自配置、就是全集，所以不在名单里的在册项目一律销账：从配置里
-        // 删掉一个项目之后它再也不会被 note 到，逐目标的成功销账永远够不着它。
         crate::data_interface::parse_error::note_dir_scope(
             &plan
                 .projects
@@ -287,13 +233,7 @@ impl AiosDBManager {
         if let Err(error) = crate::data_interface::parse_error::flush().await {
             log::warn!("{error:#}");
         }
-        let mut watcher = DbFileRegistry::new(db_paths);
-        #[cfg(feature = "debug_watch")]
-        {
-            dbg!(&watcher.watch_dirs);
-            dbg!(watcher.headers.len());
-            dbg!(watcher.file_name_full_path_map.len());
-        }
+        let watcher = DbFileRegistry::new(db_paths);
         Ok(Self {
             projects,
             needed_parse_files: None,
@@ -304,29 +244,12 @@ impl AiosDBManager {
         })
     }
 
-    fn match_stype(input: i32) -> String {
-        match input {
-            1 => "DESI".to_string(),
-            2 => "CATA".to_string(),
-            4 => "PROP".to_string(),
-            6 => "ISOD".to_string(),
-            7 => "PADD".to_string(),
-            8 => "DICT".to_string(),
-            9 => "ENGI".to_string(),
-            14 => "SCHE".to_string(),
-            _ => "".to_string(),
-        }
-    }
-
     ///获得当前mdb下的site参考号
     pub async fn get_site_refnos(&self) -> anyhow::Result<Vec<RefU64>> {
         // let world_refno = self.get_desi_world().await?.refno;
         // let r = self
-        //     .get_cached_site_nodes(world_refno)
         //     .await?
         //     .unwrap_or_default()
-        //     .iter()
-        //     .map(|x| x.refno)
         //     .collect();
         Ok(vec![])
     }
@@ -360,10 +283,8 @@ fn test_compute_distance() {
 }
 
 /// 缺一个字典库的后果是「这个 UDA 没值」，所以它必须跟报数走同一个出口。
-///
 /// 2026-08-27 的沙箱：`init_mdb` 打出「按 STYP {8: 6}……其中字典库 5 个」，
 /// 而解释这 6→5 的那一句走 `log::warn!`；配置里 `enable_log = false`，logger
-/// 从未初始化，stdout 与 stderr 两份日志搜下来零命中。差额就这么在同一行里
 /// 自相矛盾地摆了一整天。`log::warn!` 可以留着给有 logger 的部署，但
 /// **`println!` 不能少**。
 #[test]

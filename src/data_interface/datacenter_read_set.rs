@@ -1,13 +1,7 @@
 //! 名称口径（ADR-098，happyrust/gen-model#135 / #136）：嵌入 rs-server 扫出的「提资读取清单」，
 //! 并按 #92 定稿的三条计算纯元数据属性名单。
-//!
 //! 判定纯元数据的三条（缺一不可）：
-//! 1. 属性字典的变化类 DCHC == 0（[`model_impact::raw_dchc_code`] == `Some(0)`）；
-//! 2. 模型生成器不读它（[`model_impact::generation_reads_attribute`] == `false`）；
 //! 3. 提资不读它（[`datacenter_reads_attribute`] == `false`）。
-//!
-//! 例外：`CACHID`、`SPAMAP` 两个戳由 `name_diff::STAMP_ATTRIBUTES` 直接算纯元数据；
-//! `NAME`、`DESC`、全部 `:` 开头的 UDA、以及字典里查不到变化类的属性一律算实质。
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
@@ -44,16 +38,9 @@ pub struct DatacenterReadEntry {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DatacenterReadAccess {
     Direct,
-    FromAncestor {
-        ancestor_noun: String,
-    },
-    ViaRef {
-        ref_attr: String,
-    },
-    ViaRefAncestor {
-        ref_attr: String,
-        ancestor_noun: String,
-    },
+    FromAncestor { ancestor_noun: String, },
+    ViaRef { ref_attr: String, },
+    ViaRefAncestor { ref_attr: String, ancestor_noun: String, },
 }
 
 /// 嵌入的 `datacenter_read_set.json`（来自 rs-server），懒解析一次。
@@ -126,9 +113,7 @@ pub fn pure_metadata_snapshot_text() -> String {
                 && datacenter_reads_attribute(&upper))
             .then_some(upper)
         })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+        .collect::<BTreeSet<_>>().into_iter().collect();
     let pure = name_diff_pure_metadata_names();
 
     let mut lines = vec![
@@ -160,8 +145,7 @@ mod tests {
         let expected = include_str!("name_diff_pure_metadata_snapshot.txt").replace("\r\n", "\n");
         if actual != expected {
             let actual_lines: BTreeSet<&str> = actual.lines().filter(|l| !l.starts_with('#')).collect();
-            let expected_lines: BTreeSet<&str> =
-                expected.lines().filter(|l| !l.starts_with('#')).collect();
+            let expected_lines: BTreeSet<&str> = expected.lines().filter(|l| !l.starts_with('#')).collect();
             let added: Vec<&str> = actual_lines.difference(&expected_lines).copied().collect();
             let removed: Vec<&str> = expected_lines.difference(&actual_lines).copied().collect();
             panic!(
@@ -178,28 +162,22 @@ mod tests {
         assert_eq!(file.source_repo, "happyrust/rs-server");
         assert_eq!(file.source_commit.len(), 40);
         assert!(file.source_commit.bytes().all(|b| b.is_ascii_hexdigit()));
-
         let pure = name_diff_pure_metadata_names();
 
         // #136 实施验证（V7）：FUNC、PURP 三票均满足，在纯元数据名单里。
         assert!(pure.contains("FUNC"), "FUNC must be pure metadata");
         assert!(pure.contains("PURP"), "PURP must be pure metadata");
-
-        // DESC 与 TSPE 前两票均过（DCHC=0、生成器不读），靠提资读取清单第三票拦下。
         for attr in ["DESC", "TSPE"] {
             assert_eq!(raw_dchc_code(attr), Some(0));
             assert!(!generation_reads_attribute(attr));
             assert!(datacenter_reads_attribute(attr));
             assert!(!pure.contains(attr), "{attr} must stay substantive");
         }
-
-        // NAME 与 #92 问题 4 全部 9 个引用属性均不在纯元数据名单里。
         for attr in [
             "NAME", "SPRE", "LSTU", "HSTU", "ISPE", "TSPE", "CATR", "CREF", "HREF", "TREF",
         ] {
             assert!(!pure.contains(attr), "{attr} must stay substantive");
         }
-
         let bzbm = file
             .entries
             .iter()

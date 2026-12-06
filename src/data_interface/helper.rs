@@ -13,8 +13,6 @@ use crate::surreal_retry::{execute_model_write, execute_surreal_checked};
 const SUBTREE_QUERY_BATCH: usize = 256;
 
 /// 互不依赖的只读查询在一条连接上同时在飞几条。库端一条连接默认同时处理 24 条请求，这里只占一小半。
-///
-/// 结果一律按发出的顺序收（`buffered`），所以收上来的集合、下一步的分块都与逐条发时一样，
 /// 只是不再一条等一条：7997 最大的 SITE（75,969 个元素）展开子树串行 5.5 s（2026-12-01 实测）。
 const READ_QUERY_CONCURRENCY: usize = 8;
 
@@ -43,9 +41,7 @@ impl<'a> ReadVia<'a> {
 }
 
 /// 把 `statements` 发出去，回应按发出的顺序逐个交给 `absorb`，每句恰好一次。
-///
 /// 回应没过 `check()`——语句级的错与连接级的错都原样交给 `absorb`，容不容忍由它定。
-/// 走写道时的规矩见 [`read_in_order_on`]。
 pub(crate) async fn read_in_order(
     via: ReadVia<'_>,
     statements: Vec<String>,
@@ -67,12 +63,6 @@ pub(crate) async fn read_in_order(
 }
 
 /// [`read_in_order`] 的本体：连接与写道由调用方给（单测对一次性实例跑）。
-///
-/// 有写道就按批读（一批 [`WriteLanes::read_batch_len`] 句，读齐才交给 `absorb`）。哪一批没读成，那一批一句都不交，
-/// 从它起改在 `db` 上读——只读的语句重发没有副作用，所以 `absorb` 看到的与全程在 `db` 上读一样。
-/// 回 `Some(错)` = 写道半路出过错，调用方把这一组写道收掉。
-///
-/// [`WriteLanes::read_batch_len`]: crate::fast_model::model_write_lanes::WriteLanes::read_batch_len
 async fn read_in_order_on(
     db: &Surreal<Any>,
     lanes: Option<&crate::fast_model::model_write_lanes::WriteLanes>,
@@ -137,7 +127,6 @@ pub(crate) async fn collect_pe_subtree_refnos_from(
 }
 
 /// [`collect_pe_subtree_refnos`] 的持久层大批量版：一层的块多时分到写道上读（[`ReadVia::Durable`]）。
-/// 页面上对一个范围删模型、生成模型开头展开整棵子树用它。
 pub(crate) async fn collect_pe_subtree_refnos_durable(
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
@@ -145,15 +134,12 @@ pub(crate) async fn collect_pe_subtree_refnos_durable(
 }
 
 /// 本进程此刻没有数据批次任务在跑。有的话它一落写入标记，层级索引就不能用了（`tree_idx::ready_on`）；一个窗口里的
-/// 清理要取成百上千次子树，不为每一次去库里问一趟这个答案。任务起跑到落标记之间索引其实还能用，这一小段也照
-/// 沿边走算，只是少走几次快路。这里只是省事：索引用得对不对由 `ready_on` 管，不靠这一句。
 fn no_data_batch_running() -> bool {
     !crate::data_interface::task_registry::TaskRegistry::global().has_running_data_batch()
 }
 
 /// 取子树的本体。`ask_index` 时根先问层级索引（[`subtrees_by_index_into`]），索引答不了的照旧沿 `pe_owner`
 /// 按层走。库里的层级自洽时两条路给出的是同一批元素，不自洽的一种情形见 [`subtrees_by_index_into`]。
-/// 查询往哪儿发由 `via` 定，问索引用的是它的那条共享连接。
 async fn collect_pe_subtree_refnos_via(
     via: ReadVia<'_>,
     refnos: &[RefnoEnum],
@@ -179,7 +165,7 @@ async fn collect_pe_subtree_refnos_via(
 
 /// [`collect_pe_subtree_refnos_from`] 只沿 `pe_owner` 按层走、不问层级索引的那一版。给索引对拍用
 /// （`/api/v1/dbnums/{dbnum}/tree-index?root=`：拿它和索引取到的比），别的调用方不要用它。
-pub(crate) async fn collect_pe_subtree_refnos_by_edges_from(
+pub async fn collect_pe_subtree_refnos_by_edges_from(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
@@ -187,31 +173,19 @@ pub(crate) async fn collect_pe_subtree_refnos_by_edges_from(
 }
 
 /// 一次调用里最多替几个根问层级索引。`subtrees_on` 整批共享前后各一次 `Footing` 校验；
-/// 根成百上千时（范围删除里的已删成员，它们是墓碑行，索引里本来就没有）仍交回沿边走。
 const INDEX_SUBTREE_ROOTS: usize = 64;
 
 /// 取子树要不要先问层级索引（`tree_idx`，ADR-114）。缺省开；环境变量 `AIOS_TREE_IDX_READ=0` 退回一律沿 `pe_owner` 走。
 /// 库里的层级自洽时两条路给出的是同一批元素（`subtrees_come_from_the_index_when_it_is_usable_and_from_the_edges_otherwise`
-/// + 真库对拍），开关只为两件事：在同一个二进制上量前后差；出了意外不必重编就能退回。进程启动后读一次。
 fn index_reads() -> bool {
     super::tree_idx::index_reads_enabled()
 }
 
 /// 能走层级索引的根，把它的整棵子树并进 `all`；回剩下要沿 `pe_owner` 走的根。
-///
 /// 一个根走索引的条件：它是当前版本的 refno；全部设计库的索引都对齐了（`tree_idx::ready_on`）；索引里有它
 /// （墓碑行没有）；读的前后索引没动过。都满足时它的子树是一段主键区间：7997 最大的 SITE 75,969 个元素，
-/// 删模型时收子树这一步 0.36–0.38 s，沿边走约 1.8 s（2026-12-02 实测，同一个程序关、开这条路各起两次实例，
-/// 取的是进程里第二遍的数；第一遍沿边走还要加上第一次借写道开连接的时间）。
 /// 索引是按元素行上的 `owner` 列对账出来的，沿边走看的是 `pe_owner` 边表。这两样一致时取到的元素与沿边走相同，
 /// 对拍见 `tree_idx::check_dbnum_on` 与 `tree_index_api`。
-///
-/// 已知的一种不一致：属主已删、自己没删的元素。属主落墓碑时它名下的成员边被拆掉，沿边走到不了这个元素；
-/// 索引仍把它排在属主的祖先名下（`tree_idx::index_rows`：墓碑行不建行，但照样占一段），走索引会多收到它。
-/// 数据窗口按两个会话的索引差分逐条判删，属主删了成员各自也有删除记录，不该留下这样的元素；
-/// 真出现了，对拍接口的 `only_index` 报得出来。
-///
-/// 读索引出错不让取子树失败：记一条警告，这个根交回沿边走。库真连不上的话，沿边走那一步自己会报。
 async fn subtrees_by_index_into(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
@@ -322,15 +296,11 @@ pub(crate) async fn collect_pe_ancestor_refnos_from(
 }
 
 /// `nodes` 名下已软删、几何行还挂在它们下面的构件（去重，不保序）。
-///
 /// 后代按 `inst_relate` / `tubi_relate` 的 `anc`（生成时记下的「自身 → 顶层」祖先链）走
 /// `idx_*_anc` 找、取行上的 `in`，不沿 `pe_owner`：父件连同子件一起删时，数据窗口写墓碑已经
 /// 拆掉了子件的 `pe_owner` 边，沿边只到得了父件自己，子件的房间边就一直留着。只收
 /// `deleted = true` 的：同一窗口里挪到别的父件下的活构件，归它新的根重算。
-///
 /// 按根删几何（`projection_removal::remove_subtree`）按同一个 `anc` 删掉这些行，要在那之前读。
-/// 墓碑删的是整个生成根，所以要把根也传进来：同一窗口里同一根下另一棵被删的子树，
-/// 行会跟着这一条的墓碑一起没掉，轮到它自己那条清理时已经找不回子件。
 pub(crate) async fn deleted_geometry_members_under_on(
     db: &Surreal<Any>,
     nodes: &[RefnoEnum],
@@ -372,7 +342,6 @@ const DELETED_MEMBERS_QUERY_NODES: usize = 32;
 
 /// 一组节点名下几何行的来源里已经删掉的那些。`anc CONTAINSANY […]` 选出来的是逐个 `anc CONTAINS` 的并集
 /// （同样走 `idx_*_anc`，与整片删、`increment_pipeline` 的搬家维护同一种写法）；调用方本来就把各个节点的
-/// 答案并在一起，所以几个节点合成一条问，收上来的集合不变。
 fn deleted_geometry_members_sql(nodes: &[RefnoEnum]) -> String {
     let packed = nodes
         .iter()
@@ -388,35 +357,14 @@ fn deleted_geometry_members_sql(nodes: &[RefnoEnum]) -> String {
 }
 
 /// 渲染单个 refno 的级联删除，模型关系与该 refno 的直管出边共一个事务。
-///
-/// 事务不是为了跨 refno 的原子性（那反而会让一个坏 refno 拖垮整批），而是因为
-/// 「删边」与「按引用计数回收 inst_info」之间**不能存在可观察的中间态**：清理条件
 /// 读的正是刚被删掉的那条 `inst_relate`。若边已删而 `if` 块没跑（语句报错、连接
-/// 中断、服务端重启），重试时 `$old_inst` 只会读到 `NONE`，整段清理被静默跳过，
-/// 而函数照样返回 `Ok`——inst_info 与 geo_relate 就此永久孤儿，且无告警。
-/// 包进事务后这种半执行会整体回滚，重试从干净状态开始，可自愈。
-///
-/// `inst_info` 本身用显式 `delete $old_inst` 回收，而不是靠 `geo_relate` 三元组的
-/// `in` 端顺带删除：几何生成半途失败会留下**没有任何 `geo_relate` 边**的 `inst_info`，
-/// 顺带删除对它是空集、永远删不掉（2026-07-26 审计 B2）。
-///
 /// **`geo_relate` 的 `out` 端（`inst_geo`）不删。** 它是内容寻址的——id 就是单位几何的
-/// 哈希——因而跨 `inst_info` 共享，而这里的引用计数守卫只数得到 `inst_info` 自己的引用
 /// （`<-inst_relate`），数不到还有谁指着那块几何。跟着删的后果是**跨生成根的数据损坏**：
 /// 一个根的清理把另一个根正在用的 `inst_geo` 抹掉，两边都不会报错。最极端的是隐含直管段
 /// ——`TUBI_GEO_HASH` / `BOXI_GEO_HASH` 是全局常量，全项目所有管段共用那一个单位圆柱。
-///
-/// 不删的代价只是泄漏，而且有界：同样的几何算出同样的哈希，反复重生成同一个根不会长出
-/// 新行，只有几何参数真的变成新值才会。`aabb` / `trans` / `vec3` 这几张内容寻址表一直
-/// 就是这么处理的。真要回收，正确的位置是一次按全库引用计数的后台 sweep，而不是写入
-/// 路径上的单边删除。
-///
-/// 2026-10-22 起唯一的显式回收在 `mesh_purge`：清理模型 / 强制重生成的先删按 `ClearGeometry::Purge`
 /// 把这片范围引用过的 `inst_geo` 行与 `.mesh` 一起清、靠重生成写回（不做跨范围引用计数，用户定）；
 /// 单位几何 `1` / `2` / `3` 在那里硬排除。这条级联删本身照旧不碰 `inst_geo`。
-///
 /// 投影保留 `[..]` + `array::flatten` 的原形、只摘掉 `out`：`DELETE` 的入参形状不变，
-/// 改动只落在删除集本身。
 fn render_cascade_delete(inst_relate_key: &str, pe_key: &str) -> String {
     format!(
         r#"BEGIN TRANSACTION;
@@ -432,30 +380,14 @@ COMMIT TRANSACTION;"#
 }
 
 /// 级联删除 inst_relate 及其关联的 geo_relate / inst_info
-///
 /// 当 replace_mesh 开启时，需要删除之前生成的数据：
 /// - inst_relate: 实例关系边（目标元素自己的那条）
-/// - geo_relate: 几何关系边
 /// - inst_info: 实例信息节点（仅在已无其他 inst_relate 引用时）
-///
 /// **不含 `inst_geo`**：它是内容寻址的共享节点，写入路径上不做单边回收，理由见
-/// [`render_cascade_delete`]。
-///
-/// # 参数
-/// * `refnos` - 需要删除的 refno 列表
 /// * `chunk_size` - 分批处理的大小
-///
-/// # 删除顺序
 /// 1. inst_relate（仅删除目标元素的关系）
 /// 2. 若 inst_info 已无其他 inst_relate 引用，再删除其 geo_relate 边与 inst_info 自身
-///
-/// inst_info 可能由相同 catalogue hash 的多个元素共享，不能在仍有引用时删除。
-/// 每个 refno 的这两步在一个事务里（见 [`render_cascade_delete`]），失败整体回滚。
-///
-/// 共享正是并发下的冲突来源：两个各自重生成的根同时删到同一个 `inst_info`，
 /// SurrealDB 的乐观事务会让后提交的那个报「read or write conflict」。整段 SQL 幂等
-/// ——边已删时 `$old_inst` 读到 NONE，清理块整个跳过——所以交给
-/// [`execute_surreal_checked`] 退避重试即可，不必在调用方另设补偿。
 pub async fn delete_inst_relate_cascade(
     refnos: &[RefnoEnum],
     chunk_size: usize,
@@ -498,19 +430,11 @@ pub async fn delete_inst_relate_cascade(
 
 /// 收集给定 refno 及其**子树（含已软删节点）**的全部节点，级联删除它们的
 /// `inst_relate / geo_relate / inst_info` 几何数据（F1：删除元素几何孤儿清理）。
-///
 /// 背景：被删元素只做软删（`pe.deleted = true`），几何重生成时被 `!deleted` 过滤，
-/// 因而**不会**进入 `save_instance_data(replace_exist)` 的删除集（那只删本次生成的键），
 /// 其旧 `inst_relate` 等会成为孤儿。这里按 `pe_owner` 子树（**不**过滤 deleted）收集
 /// self + 全部后代，再交给幂等的 [`delete_inst_relate_cascade`]（对无 inst_relate 的
-/// refno 为 no-op）。
-///
 /// `pe_owner` 只走得到还在的边：父件连同子件一起删时子件的边已被数据窗口拆掉，只传父件
 /// 进来，子件的房间边就清不掉。这种删法调用方要先用 [`deleted_geometry_members_under_on`]
-/// 把子件找出来一起传（见 `AiosDBManager::delete_model_subtree`）。
-///
-/// 子树收集失败必须上抛，让 pending/补偿任务保留并重试；否则只删根自身会把子件旧
-/// 模型永久遗留，同时错误地把任务标记为完成。
 pub async fn delete_inst_relate_subtree(
     refnos: &[RefnoEnum],
     chunk_size: usize,
@@ -539,14 +463,9 @@ pub async fn delete_inst_relate_subtree(
 
 /// [`delete_inst_relate_subtree`] 的后一半：`elements` 是**已经展开好**的构件名单（自身 + 后代），
 /// 级联删它们的几何行，再清房间归属与空间树。
-///
 /// 调用方手里已经有这份名单时直接进这里，不再沿 `pe_owner` 重收一遍：`AiosDBManager::delete_model_subtree`
 /// 解生成根之前就把请求节点的子树收过了，7997 最大的 SITE 重收一遍是 5.6 s（2026-12-01 实测）。
-///
-/// 级联删除只发给**有东西可删**的构件（[`cascade_delete_targets`]）：按整根删几何的墓碑先走过一遍之后，
 /// 名单里绝大多数构件既没有 `inst_relate` 行也没有管身出边，对它们发那笔事务是空操作，一样要付一笔事务的钱
-/// （同一个 SITE：75,969 笔空事务 10.8 s）。房间归属照旧按整份名单清——房间边不随几何行走，
-/// 没有几何行的构件也可能还挂着边。
 pub(crate) async fn delete_inst_relate_elements(
     elements: Vec<RefnoEnum>,
     chunk_size: usize,
@@ -579,7 +498,6 @@ pub(crate) async fn delete_inst_relate_elements(
 const CASCADE_PROBE_BATCH: usize = 512;
 
 /// `refnos` 里 [`render_cascade_delete`] **有东西可删**的那些，保持传入的顺序。
-///
 /// 那笔事务只动两样东西：这个构件自己的 `inst_relate` 行（连带按引用计数回收 `inst_info`），和它名下的
 /// `tubi_relate` 出边。两样都没有，事务从头到尾是空操作——所以按 `CASCADE_PROBE_BATCH` 批量发
 /// 两条查询（`inst_relate` 主键点名存在性 + `tubi_relate` 走 `idx_tubi_relate_in`），只对命中的发事务，
@@ -648,9 +566,7 @@ fn render_cascade_target_probe(refnos: &[RefnoEnum]) -> String {
 }
 
 /// 这些 refno 里，当前**确实还有** `inst_relate` 行的那些。
-///
 /// 只是为了让清理的数量与日志说的是同一件事：候选集来自 pe 子树，其中绝大多数元素
-/// 本来就没有几何，对它们调级联删除是空操作，但会把「清理了 N 行」虚报成子树大小。
 async fn existing_inst_relate_refnos(
     refnos: &[RefnoEnum],
     chunk_size: usize,
@@ -681,19 +597,7 @@ async fn existing_inst_relate_refnos(
 }
 
 /// 重生成收尾：清掉这些生成根名下**本轮没有产出任何几何**的旧模型行。
-///
-/// `save_instance_data(replace)` 的删除集是从本次产物推出来的，所以它只替换得掉「这次
-/// 也生成了」的那些行。上一版画得出、这一版画不出的元素——参数改到不再产生几何、分支
-/// 尾部不再有隐含直管段——旧行会一直留着，而模型里已经没有它了。
-///
-/// 判据是「仍挂在这个根下、却不在本轮产物里」。搬走或被删的元素**不**在这个集合里：
-/// `query_deep_visible_inst_refnos` 是对 `pe` 的活子树查询，它们早已不在根下，那条路
 /// 归 [`delete_inst_relate_subtree`]。
-///
-/// **只在生成与写入都成功之后调用。** 这个集合分不清「真的不画了」与「本轮生成没做
-/// 出来」，它的正确性押在「生成成功 ⇒ 产物完整」上（2026-08-05 决策；ADR-014 的
-/// 「保留旧显示」因此收窄为「生成失败时保留」，生成成功时以产物为准）。
-///
 /// 任何一步失败都上抛，让生成根保留 pending 并重试。尤其是 `inst_relate` 已删、房间边或
 /// 空间树清理失败时，下一轮仍须按原始候选补完收尾，不能因 stale 已空提前返回成功。
 pub async fn prune_roots_stale_model_rows(
@@ -747,26 +651,18 @@ pub async fn prune_roots_stale_model_rows(
     }
     // 元素还在，只是不再有几何——那它也不再属于任何房间，空间树上同样不该留着它。
     // 始终按原始候选清：若上次已删 inst_relate、却在这里失败，本轮 stale 会是空集，仍要
-    // 把未完成的房间边与空间树清理补上。
     delete_room_membership(&candidates, chunk_size).await?;
     Ok(stale.len())
 }
 
 /// 渲染一批被删元素的房间归属清理。
-///
 /// **两个方向都要删。** 作为成员，元素有 `room_relate` 入边；如果它本身是一块 PANE，
 /// 它还是某间房的面板，另有 `room_relate` 出边与 `room_panel_relate` 入边。这里不按
 /// noun 分情况：`pe.noun` 此刻可能已随软删一起不可靠，而对非面板元素那两条子句本来
-/// 就是空操作。
 /// 走图遍历，**不要**写成 `WHERE in IN [..] OR out IN [..]`：那个 `OR` 会让
-/// `(in, out)` 复合索引整个失效，退化成边表全扫。同一个构件的 2 条边，全扫写法实测
 /// 558.8ms，图遍历 2.1ms（`room_relate` 现有 6.6 万条边，全扫成本还随边数线性涨）。
-///
 /// 图遍历要写成 DELETE 的**边目标**（`{pe_key}<->{table}`），不能塞进目标表达式
 /// （`DELETE array::flatten(SELECT ... FROM [..])`）：后者的目标由执行时刻的查询结果
-/// 决定，ReplaySafe R1 整类拒绝，而暂存窗口里这道校验在执行之前——语句连跑都不会跑，
-/// 于是 staged 模式下**每一次**删除清理都必然失败、整窗口零落盘（2026-08-11 现场）。
-/// `<->` 与 `array::concat(->, <-)` 覆盖的方向完全相同。
 pub(crate) fn render_room_membership_delete(pe_keys: &[String]) -> String {
     let targets = |table: &str| {
         pe_keys
@@ -783,12 +679,7 @@ pub(crate) fn render_room_membership_delete(pe_keys: &[String]) -> String {
 }
 
 /// 同上，但把 spatial epoch 的递增并进同一个事务——本块确实要从空间树上摘条目时用。
-///
-/// 直写删除不产生 `spatial_reconcile` 意图行，epoch 是它在库侧留下的**唯一**痕迹。
-/// 少 bump 一次，「摘完树、落盘前崩溃」的重启就会看到 sidecar 与库指纹相等、按 Reuse
-/// 复用一棵还留着被删构件的树，启动全量房间重建随即把幽灵构件按旧包围盒重新收编进
 /// `room_relate`——ADR-010 D4 修掉的缺陷借崩溃复活，而 `DeleteCleanup` 任务早已 done，
-/// 没有任何重放会再清一次。
 fn render_room_membership_delete_transaction(pe_keys: &[String]) -> String {
     crate::data_interface::increment_pipeline::wrap_in_transaction(&[
         render_room_membership_delete(pe_keys),
@@ -798,19 +689,10 @@ fn render_room_membership_delete_transaction(pe_keys: &[String]) -> String {
 }
 
 /// 清掉被删元素在房间归属里留下的一切，并把它们从空间树上摘掉（ADR-010 §4）。
-///
-/// 删除是房间增量里唯一不走队列的分支：被删元素没有新的包围盒，「AABB 变了」这个触发源
-/// 对它根本不成立，所以由删除路径当场清边。此前生产路径上**从来没有人删过**
 /// `room_relate`——全仓只有夹具清理里有一条删除语句，于是房间归属只增不减。
-///
 /// 刻意不与 [`delete_inst_relate_cascade`] 合成一个事务：那个函数同时服务于重生成时的
-/// 「先删旧几何再写新几何」，而那条路径上元素还活着，房间边不该被动。两段各自幂等，
-/// 中间崩了 `DeleteCleanup` 任务会重试，从头再走一遍即可收敛。
-///
-/// 构件多（不止一块）而且有写道（`model_write_lanes`，ADR-111）就按片并发删边
 /// （[`delete_room_membership_on_lanes`]）。只有一块、没开写道、或者写道上没删完，就在共享连接上按块删
 /// （[`delete_room_membership_in_transactions`]），与原来一样——增量窗口的删除清理、重生成收尾一次只有几个构件，
-/// 走的都是这条。两条路都幂等：写道上做到一半再按块从头走一遍，已经删掉的边只是再删一遍空集。
 async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyhow::Result<()> {
     if refnos.len() > chunk_size
         && let Some(lanes) = crate::fast_model::model_write_lanes::lanes().await
@@ -828,18 +710,8 @@ async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyh
 
 /// 按片并发删房间边（ADR-111）：一片是「写道数 × `chunk_size`」个构件，片内每块一句、分到各条写道上同时跑。
 /// 次序是「锁下探测 → epoch bump 先提交 → 片内各块并发删边 → 摘树 → 标脏」。
-///
-/// 现在的删法对每个构件做 4 次图端点扫描（两张边表、两个方向），一块 300 个就是 1200 次，放在一笔事务里
 /// 只能一条一条来：7997 最大的 SITE（75,969 个构件，其中 29,725 个带边、共 75,604 条）254 块串行 15.1 s
-/// （2026-12-01 实测）。块与块之间的构件不重叠，分到几条连接上各删各的就不用排队。
-///
-/// **bump 先于边删除提交，不与它们同一个事务。** 要守住的是「树被摘过、而库侧版本号没动」这一种错位
 /// （见 [`render_room_membership_delete_transaction`] 的说明：少 bump 一次，「摘完树、落盘前崩溃」的重启会按
-/// 指纹相等复用一棵还留着被删构件的树），所以 bump 必须先于摘树提交；它与边删除是否同一笔并不要紧——
-/// bump 提交了而边没删完（库报错、进程死），至多让下次启动多做一次指针重建，清理任务重试时再走一遍。
-/// 整片攥着空间串行锁与树写锁，快照落盘进不到「bump 之后、摘树之前」来。同一笔的代价是并发不了。
-///
-/// 一片的持锁时长与原来一块一把锁同一量级（8 条写道、每块 300 个构件，一片约 0.1 s）。
 async fn delete_room_membership_on_lanes(
     refnos: &[RefnoEnum],
     chunk_size: usize,
@@ -862,7 +734,6 @@ async fn delete_room_membership_on_lanes(
         drop(scan_probe);
         if present {
             // 树上本来就没有这些条目时不 bump：删边不改变「树应有内容」，不作废别人的树文件。
-            // bump 也走写道：共享连接上此刻可能正排着写后台的大事务，排在它后面就是攥着两把锁干等。
             let _probe = crate::bench_probe::span("relate.room.epoch_bump");
             lanes
                 .run_all(
@@ -889,7 +760,6 @@ async fn delete_room_membership_on_lanes(
         let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
         if tree.remove_by_refnos(&stale) > 0 {
             // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
-            // 重启读回旧文件，被删构件会重新以候选身份出现在房间重算里。
             crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
         }
     }
@@ -897,27 +767,18 @@ async fn delete_room_membership_on_lanes(
 }
 
 /// 在共享连接上按块删房间边：没开写道时的路，也是写道上出错之后的退路。
-///
-/// 按块走「锁下探测 → 边删除与 epoch bump 同事务 → 摘树 → 标脏」
 /// （见 [`render_room_membership_delete_transaction`]）：直写路径的变更必须在库里留下
-/// 痕迹，崩溃后启动判据才认得出「树文件之后还有过空间提交」。
 async fn delete_room_membership_in_transactions(
     refnos: &[RefnoEnum],
     chunk_size: usize,
 ) -> anyhow::Result<()> {
     // 树上留着已删元素的包围盒，`locate_intersecting_bounds` 会继续把它当候选返回，
-    // 于是重算时一个已经不存在的构件仍会被算进某间房（缺陷 D4）。
-    // ADR-056 P1：暂存窗口退役，「窗口内不动树、摘除意图寄存到尾事务」那一臂随之消失，
-    // 只剩直写分支——锁下探测 → 边删除与 epoch bump 同事务 → 摘树 → 标脏。
     for chunk in refnos.chunks(chunk_size) {
         let pe_keys = chunk.iter().map(RefnoEnum::to_pe_key).collect::<Vec<_>>();
         let stale: HashSet<aios_core::RefU64> = chunk.iter().map(RefnoEnum::refno).collect();
 
         // 锁序（一致性闭环方案 D6）：SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，
         // 与 staged 提交后收敛、指针重建换树段、快照发布同一条串行线。
-        // 写锁跨「探测 → 提交 → 摘除」：探测放在锁下，「要不要 bump」与「树到底动
-        // 没动」才由同一个快照裁决，不会出现 bump 了却无人落盘追平（白白触发下次
-        // 重建）、或动了树却没 bump（回到静默漂移）的错位。
         let lock_probe = crate::bench_probe::span("relate.room.lock_wait");
         let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
         let mut tree = GLOBAL_AABB_TREE.write().await;
@@ -951,7 +812,6 @@ async fn delete_room_membership_in_transactions(
         let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
         if tree.remove_by_refnos(&stale) > 0 {
             // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
-            // 重启读回旧文件，被删构件会重新以候选身份出现在房间重算里。
             crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
         }
     }
@@ -959,17 +819,7 @@ async fn delete_room_membership_in_transactions(
 }
 
 /// 查询可参与几何计算的实例。
-///
-/// `aios_core::query_insts` 只过滤空 AABB；一条悬空的 `world_trans` 会让整批
-/// `GeomInstQuery` 反序列化失败。这里把两个必需字段的口径收齐，缺几何的行由调用方按
-/// “不可用/待重试”处理，而不是拖垮同批所有正常实例。
-///
 /// `owner` 先取 `in.owner`（解析进库的 `pe` 行），取不到就退到本行 `anc[1]`（见
-/// [`OWNER_PROJECTION`]）。零解析部署（ADR-054）下 `pe` 没有行，`in.owner` 是 NONE，
-/// 没有这一步整批实例会在 `owner: RefnoEnum` 反序列化上失败——模型已经生成好了，
-/// 却一条也报不出来。
-///
-/// `pub`：Python 调试绑定（`aios_db.model.export_obj`）复用同一口径取实例集。
 pub async fn query_valid_insts(
     refnos: &[aios_core::RefnoEnum],
 ) -> anyhow::Result<Vec<aios_core::GeomInstQuery>> {
@@ -1028,12 +878,9 @@ pub(crate) async fn query_valid_insts_on(
 }
 
 /// 实例行 `owner` 的投影：`in.owner` 取不到时，用本行 `anc[1]` 还原成 `pe` 记录链接。
-///
 /// `anc` 是「自身 → 顶层」的打包祖先链（`fn::anc_u64` 与 `e3d_model_service::ancestor_chain`
 /// 同口径：`[0]` 自身、`[1]` 属主），生成期就写进了产物行，不依赖解析进库的 `pe`。
-/// 还原成记录链接而不是直接给整数：`RefnoEnum` 的反序列化只认 Thing / 字符串 / u64，
 /// SurrealDB 的整数是 i64，裸给会照样报「RefnoEnum parse error」。
-/// 打包规则 `word0 << 32 | word1`，除法先 floor 再转 int，整数除法在 SurrealQL 里出浮点。
 const OWNER_PROJECTION: &str = "(in.owner ?? type::thing('pe', string::concat(\
     <string><int>math::floor(anc[1] / 4294967296), '_', <string>(anc[1] % 4294967296))))";
 
@@ -1086,9 +933,7 @@ mod valid_inst_tests {
         assert!(rows.iter().any(|row| row.generic == "TUBI"));
     }
 
-    /// ADR-054 零解析部署：`pe` 一行都没有，产物行的 `in` 指向一个不存在的记录，
     /// `in.owner` 是 NONE。`owner` 必须退到本行 `anc[1]`（打包祖先链，`[0]` 是自身），
-    /// 否则整批实例在 `owner: RefnoEnum` 反序列化上失败——2026-09-02 实测就是这一句
     /// 「Serialization error: RefnoEnum parse error」把已生成好的模型拦在 ensure 回执之外。
     #[tokio::test(flavor = "multi_thread")]
     async fn valid_inst_query_takes_the_owner_from_anc_when_pe_has_no_rows() {
@@ -1098,7 +943,6 @@ mod valid_inst_tests {
             .use_db("zero_parse_insts")
             .await
             .expect("use staging db");
-        // 24384/24829 归 24384/24828；打包值 = word0 << 32 | word1。
         let self_packed: i64 = ((24384u64 << 32) | 24829u64) as i64;
         let owner_packed: i64 = ((24384u64 << 32) | 24828u64) as i64;
         staging
@@ -1135,7 +979,6 @@ mod tests {
     use super::*;
 
     /// 第一次尝试可能已经删掉 inst_relate、随后才在房间/空间树收尾失败。重试时 stale
-    /// 是空集，但原始 candidates 仍须继续清理，不能提前报成功。
     #[test]
     fn stale_empty_retry_still_cleans_room_and_tree_for_original_candidates() {
         let source = include_str!("helper.rs");
@@ -1144,9 +987,7 @@ mod tests {
             .expect("prune function")
             .1
             .split_once("/// 渲染一批被删元素的房间归属清理")
-            .expect("prune tail")
-            .0;
-
+            .expect("prune tail").0;
         assert!(
             !body.contains("if stale.is_empty()"),
             "stale 空集不得跳过补偿收尾: {body}"
@@ -1175,22 +1016,14 @@ mod tests {
             Some("on"),
             Some("yes"),
         ] {
-            assert!(
-                crate::data_interface::tree_idx::index_reads_enabled_from(raw),
-                "{raw:?}"
-            );
+            assert!(crate::data_interface::tree_idx::index_reads_enabled_from(raw), "{raw:?}");
         }
         for raw in ["0", "false", "OFF", " no "] {
-            assert!(
-                !crate::data_interface::tree_idx::index_reads_enabled_from(Some(raw)),
-                "{raw:?}"
-            );
+            assert!(!crate::data_interface::tree_idx::index_reads_enabled_from(Some(raw)), "{raw:?}");
         }
     }
 
     /// 取子树：层级索引能用就走索引，不能用（还没建、有任务在写、根是墓碑行、根太多）就沿 `pe_owner` 走。
-    /// 库里故意少建一条边：沿边走到不了 `equi`，走索引到得了，从结果就看得出走的是哪条路。
-    /// 属主已删、自己没删的 `kept` 也是这样：沿边走到不了它，索引把它排在属主的祖先名下。
     #[tokio::test]
     async fn subtrees_come_from_the_index_when_it_is_usable_and_from_the_edges_otherwise() {
         use crate::data_interface::tree_idx::{self, Reconciled};
@@ -1229,9 +1062,7 @@ mod tests {
             row(zone, Some(site), "ZONE", false),
             row(equi, Some(zone), "EQUI", false),
             row(pipe, Some(site), "PIPE", false),
-            // 墓碑行：它在属主名下的边入库时已经拆掉，索引里也没有它。
             row(gone, Some(site), "ZONE", true),
-            // 属主删了、自己没删：挂在属主名下的边随属主的墓碑拆掉了，行上的 `owner` 还指着属主。
             row(kept, Some(gone), "EQUI", false),
             edge(world, 0, site),
             edge(site, 0, zone),
@@ -1253,16 +1084,12 @@ mod tests {
         let under_site = [RefnoEnum::from(site)];
         let by_edges = set(&[site, zone, pipe]);
         let by_index = set(&[site, zone, equi, pipe, kept]);
-
-        // 索引还没建。
         assert_eq!(
             collect_pe_subtree_refnos_from(&db, &under_site)
                 .await
                 .unwrap(),
             by_edges
         );
-
-        // 建好之后走索引；给对拍用的那一版照旧只沿边走。
         assert!(matches!(
             tree_idx::reconcile_dbnum_on(&db, DB).await.unwrap(),
             Reconciled::Done(_)
@@ -1279,29 +1106,18 @@ mod tests {
                 .unwrap(),
             by_edges
         );
-
-        // 两个根各走各的：一个在索引里；一个是墓碑行，索引里没有，沿边走只有它自己。
         assert_eq!(
             collect_pe_subtree_refnos_from(&db, &[RefnoEnum::from(zone), RefnoEnum::from(gone)])
                 .await
                 .unwrap(),
             set(&[zone, equi, gone])
         );
-
-        // 根多过上限：一个都不问索引。
         let many = vec![RefnoEnum::from(site); INDEX_SUBTREE_ROOTS + 1];
         assert_eq!(
             collect_pe_subtree_refnos_from(&db, &many).await.unwrap(),
             by_edges
         );
-
-        // 有任务在写这个库：沿边走。写完又走索引。
-        run(write_state::render_mark_writing(
-            DB,
-            5,
-            5,
-            WriteIntent::ModelOnly,
-        ))
+        run(write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly))
         .await;
         assert_eq!(
             collect_pe_subtree_refnos_from(&db, &under_site)
@@ -1320,9 +1136,6 @@ mod tests {
 
     /// 父件连同子件一起删之后的落库形态：子件的 `pe_owner` 边已被墓碑拆掉，几何行和
     /// `anc` 还在。沿 `pe_owner` 只找得到父件；按 `anc`
-    /// 要找回两个已删子件和管身那一路挂着的分支自己，同一窗口里挪走的活构件、别的分支下的
-    /// 已删构件都不收。找回来的一起清房间边之后，只剩那两条不该动的边。两句 `anc` 读都要走
-    /// 索引——删一整个 ZONE 时这是大表。
     #[tokio::test]
     async fn deleted_members_are_found_through_anc_after_owner_edges_are_gone() {
         let db = mem_db().await;
@@ -1389,7 +1202,6 @@ mod tests {
             sorted(found.clone()),
             sorted(vec![node, RefnoEnum::from(ftub), RefnoEnum::from(bend)])
         );
-
         let keys = walked
             .into_iter()
             .chain(found)
@@ -1439,9 +1251,6 @@ mod tests {
     }
 
     /// 同一窗口里同一个生成根下两棵被删的子树（没删的 STRU 下两个 FRMW 各带一块 PANE，增量套件 G06），
-    /// 清理按顶端逐条走，两条都解到 STRU，第一条的墓碑按 STRU 整根删几何，第二棵子树的行跟着没了。
-    /// 只按请求节点找，第一条只找回自己的子件；连根一起找，两棵子树的已删子件在第一条就都找回来、
-    /// 一起清房间边，根下的活构件不动。EQUI 下删 SUBE 不走这条路：EQUI 是交付单元，删成员是整根重生成。
     #[tokio::test]
     async fn deleted_members_under_the_generation_root_cover_sibling_subtrees() {
         let db = mem_db().await;
@@ -1505,7 +1314,6 @@ mod tests {
             sorted(vec![RefnoEnum::from(pane_a), RefnoEnum::from(pane_b)])
         );
 
-        // 一条查询问一组节点：节点多到要分几条问时，答案还是各个节点的并集，与根排在第几条里无关。
         let mut many = (0..DELETED_MEMBERS_QUERY_NODES as u32 * 2 + 5)
             .map(|n| RefnoEnum::from(format!("24383/{}", 90_000 + n).as_str()))
             .collect::<Vec<_>>();
@@ -1518,7 +1326,6 @@ mod tests {
             3,
             "这一组要分三条问"
         );
-
         let keys = std::iter::once(first)
             .chain(found)
             .map(|refno| refno.to_pe_key())
@@ -1543,12 +1350,6 @@ mod tests {
         assert_eq!(left, vec![RefnoEnum::from(live)]);
     }
 
-    /// 直写删除必须把两个方向的房间边删除与 spatial epoch bump 放进同一个事务。
-    ///
-    /// 直写路径不产生 `spatial_reconcile` 意图行，epoch 是它在库侧留下的唯一痕迹：
-    /// 少 bump 一次，「摘完树、落盘前崩溃」的重启就会按指纹相等复用一棵还留着被删
-    /// 构件的树，启动全量房间重建随即把幽灵构件按旧包围盒重新收编（ADR-010 D4 借
-    /// 崩溃复活，而 DeleteCleanup 任务早已 done，没有重放会再清一次）。
     #[test]
     fn direct_delete_pairs_the_room_edge_removal_with_the_spatial_epoch_bump() {
         let sql = render_room_membership_delete_transaction(&["pe:7997_1".to_string()]);
@@ -1568,13 +1369,7 @@ mod tests {
         );
     }
 
-    /// 窗口外删除的次序纪律：写锁 → 锁下探测 → 提交 → 摘树 → 标脏。
-    ///
-    /// 探测放在锁下，「要不要 bump」与「树到底动没动」才由同一个快照裁决，不会出现
-    /// bump 了却无人落盘追平、或动了树却没 bump 的错位；bump 必须先于
     /// `remove_by_refnos`，崩溃时才只会多做一次指针重建而不是静默漂移。暂存分支反过来
-    /// 一条 bump 都不许有——那条路的 epoch 由窗口尾事务与意图行统一收口，在这里提前
-    /// 递增等于拿未提交的窗口变更去作废别人已经落好的树文件。回退即红。
     #[test]
     fn direct_delete_bumps_under_the_tree_lock_before_it_evicts() {
         let source = include_str!("helper.rs");
@@ -1587,12 +1382,10 @@ mod tests {
             .unwrap_or(source);
 
         // ADR-056 P1：暂存分支（`defer_spatial_remove` 把摘除寄存进窗口尾事务）已退役，
-        // 房间边删除只剩直写这一条路——任何一处把窗口寄存接回来，这里就红。
         assert!(
             !body.contains("defer_spatial_remove") && !body.contains("active_staging_writes"),
             "delete_room_membership 不得再有暂存寄存分支: {body}"
         );
-
         let serial_at = body
             .find("lock_spatial_serial().await")
             .expect("窗口外分支必须先取空间串行锁（锁序 D6）");
@@ -1614,19 +1407,11 @@ mod tests {
         );
         assert!(lock_at < probe_at, "探测必须在锁下: {body}");
         assert!(probe_at < bump_at, "bump 与否由锁下那一个快照裁决: {body}");
-        assert!(
-            bump_at < evict_at,
-            "bump 必须先于摘树，否则崩溃即静默漂移: {body}"
-        );
+        assert!(bump_at < evict_at, "bump 必须先于摘树，否则崩溃即静默漂移: {body}");
         assert!(evict_at < dirty_at, "标脏在摘树之后: {body}");
     }
 
-    /// 写道上删房间边的次序纪律（ADR-111）：写锁 → 锁下探测 → epoch bump 先提交 → 片内各块删边 → 摘树 → 标脏。
-    ///
     /// 与按块那条路守的是同一件事：bump 必须先于 `remove_by_refnos` 提交，崩溃时才只会多做一次指针重建而不是
-    /// 静默漂移；探测在锁下，树上本来没有就不 bump。不同的只有一处：bump 不与边删除同一笔事务（同一笔就只能
-    /// 一条一条删），它先提交，边在同一把锁下分到各条写道上删。两把锁一片只拿一次、攥到摘完树：中途放锁，
-    /// 快照落盘就能插进「bump 之后、摘树之前」。写道用不上时退回按块那条路。回退即红。
     #[test]
     fn lane_delete_bumps_first_under_the_tree_lock_then_deletes_edges_and_evicts() {
         let source = include_str!("helper.rs");
@@ -1635,8 +1420,7 @@ mod tests {
             .expect("delete_room_membership_on_lanes must exist")
             .1
             .split_once("async fn delete_room_membership_in_transactions(")
-            .expect("the per-chunk path follows")
-            .0;
+            .expect("the per-chunk path follows").0;
         let serial_at = body
             .find("lock_spatial_serial().await")
             .expect("先取空间串行锁（锁序 D6）");
@@ -1659,14 +1443,8 @@ mod tests {
             serial_at < lock_at && lock_at < probe_at,
             "锁序 SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，探测在锁下: {body}"
         );
-        assert!(
-            probe_at < gate_at && gate_at < bump_at,
-            "bump 与否由锁下那一个快照裁决: {body}"
-        );
-        assert!(
-            bump_at < edges_at && edges_at < evict_at && evict_at < dirty_at,
-            "bump 先提交，再删边，然后摘树、标脏: {body}"
-        );
+        assert!(probe_at < gate_at && gate_at < bump_at, "bump 与否由锁下那一个快照裁决: {body}");
+        assert!(bump_at < edges_at && edges_at < evict_at && evict_at < dirty_at, "bump 先提交，再删边，然后摘树、标脏: {body}");
         assert_eq!(
             body.matches("lock_spatial_serial().await").count(),
             1,
@@ -1682,14 +1460,12 @@ mod tests {
                 && !body.contains("render_room_membership_delete_transaction(&"),
             "写道上发的是不带 bump 的那一份: {body}"
         );
-
         let entry = source
             .split_once("async fn delete_room_membership(")
             .expect("delete_room_membership must exist")
             .1
             .split_once("async fn delete_room_membership_on_lanes(")
-            .expect("the lane path follows")
-            .0;
+            .expect("the lane path follows").0;
         let few_at = entry
             .find("refnos.len() > chunk_size")
             .expect("只有一块不走写道");
@@ -1702,10 +1478,7 @@ mod tests {
         let fallback_at = entry
             .find("delete_room_membership_in_transactions(refnos, chunk_size).await")
             .expect("退回共享连接按块删");
-        assert!(
-            few_at < lanes_at && lanes_at < retire_at && retire_at < fallback_at,
-            "{entry}"
-        );
+        assert!(few_at < lanes_at && lanes_at < retire_at && retire_at < fallback_at, "{entry}");
     }
 
     #[test]
@@ -1722,7 +1495,6 @@ mod tests {
             "BRAN cleanup must remove its straight-run edges: {sql}"
         );
         // The GC condition reads the edge this block just deleted, so a commit
-        // boundary between the two would strand inst_info on retry.
         let delete_at = sql
             .find("delete from inst_relate:7997_1")
             .expect("edge delete");
@@ -1736,9 +1508,6 @@ mod tests {
         );
     }
 
-    /// B2（2026-07-26 审计 round2）：`inst_info` 必须被显式删除。若只靠
-    /// `geo_relate` 三元组的 `in` 端顺带删除，一个没有任何 `geo_relate` 边的
-    /// `inst_info`（几何生成半途失败的残留）将永远不被回收。
     #[test]
     fn cascade_delete_reclaims_inst_info_even_without_geo_relate_edges() {
         let sql = render_cascade_delete("inst_relate:7997_1", "pe:7997_1");
@@ -1746,7 +1515,6 @@ mod tests {
         let explicit_gc_at = sql
             .find("delete $old_inst;")
             .expect("inst_info must be deleted explicitly, not via geo_relate rows");
-        // 显式回收发生在引用计数守卫之内、几何三元组清理之后。
         let guard_at = sql
             .find("array::len($old_inst<-inst_relate)")
             .expect("gc guard");
@@ -1762,13 +1530,8 @@ mod tests {
     }
 
     /// 共享的 `inst_geo` 不许跟着 `inst_info` 一起删。
-    ///
-    /// 它是内容寻址的（id = 单位几何的哈希），跨 `inst_info` 共享；而这里的引用计数
     /// 守卫只数 `inst_info` 自己的引用（`<-inst_relate`），数不到谁还指着那块几何。
-    /// 跟着删就是跨生成根的数据损坏，且两边都不报错——最极端的是隐含直管段，
     /// `TUBI_GEO_HASH` / `BOXI_GEO_HASH` 是全局常量，全项目所有管段共用一个单位圆柱。
-    ///
-    /// 反过来「不删」只是有界泄漏：同样的几何算出同样的哈希，重生成同一个根不长新行。
     #[test]
     fn cascade_delete_never_reclaims_shared_content_addressed_geometry() {
         let sql = render_cascade_delete("inst_relate:7997_1", "pe:7997_1");
@@ -1787,7 +1550,6 @@ mod tests {
         );
     }
 
-    /// 删除是房间增量里唯一不走队列的分支（ADR-010 §4），两个方向都得清：作为成员是
     /// `room_relate` 入边，作为面板还有出边和 `room_panel_relate`。少清一个方向，
     /// 房间归属就会留下指向已删元素的悬空边，而 `fn::room_relate_of` 照样会把它取出来。
     #[test]
@@ -1797,23 +1559,15 @@ mod tests {
 
         for table in ["room_relate", "room_panel_relate"] {
             for key in ["pe:7997_1", "pe:7997_2"] {
-                assert!(
-                    sql.contains(&format!("{key}<->{table}")),
-                    "{table} 的两个方向都要取到: {sql}"
-                );
+                assert!(sql.contains(&format!("{key}<->{table}")), "{table} 的两个方向都要取到: {sql}");
             }
         }
-        // 边表全扫会让删除随边数线性变慢，回退即红。
         assert!(!sql.contains(" OR out IN ["), "{sql}");
-        // 被 validator 拒的语句连执行都到不了，而拒绝是静默的：准入本身必须有断言，
-        // 否则 staged 模式下每一次删除清理都失败、窗口零落盘，外面只看到「没反应」。
         crate::data_interface::statement_check::validate_statement(&sql)
             .unwrap_or_else(|error| panic!("房间归属清理必须能进 journal：{error}\n{sql}"));
     }
 
     /// 级联删除只发给有东西可删的构件（2026-12-01 方案 A2）：还留着 `inst_relate` 行的，或者名下还有管身
-    /// 出边的——哪怕它自己的 `pe` 行不在。两样都没有的构件那笔事务是空操作；筛掉它们之后库里剩下的东西
-    /// 必须与逐个都发时一模一样，两个构件共用一条 `inst_info` 的引用计数回收也不许走样。
     #[tokio::test]
     async fn cascade_targets_are_exactly_the_elements_the_cascade_would_change() {
         let setup = "CREATE pe:24383_81000 SET deleted = false;
@@ -1871,8 +1625,7 @@ mod tests {
                         "24383/81004",
                         "24383/81006"
                     ]
-                    .map(RefnoEnum::from)
-                    .to_vec(),
+                    .map(RefnoEnum::from).to_vec(),
                     "有行或有管身出边的才是目标，顺序与传入一致"
                 );
                 targets
@@ -1929,8 +1682,6 @@ mod tests {
         );
     }
 
-    /// 回应按发出的顺序逐个交回、每句恰好一次。写道上按批读：哪一批没读成，那一批一句都不交，从它起改在共享连接上读，
-    /// 并把写道上的错带回去（调用方据此收掉写道）。
     #[tokio::test]
     async fn bulk_reads_come_back_in_order_and_fall_back_to_the_shared_connection_mid_way() {
         use crate::fast_model::model_write_lanes::WriteLanes;
@@ -1977,16 +1728,13 @@ mod tests {
         }
 
         let plain = vec!["RETURN fn::origin();".to_owned(); 20];
-        // 没有写道：全在共享连接上读。
         let (seen, lane_error) = origins(&shared, None, &plain).await;
         assert_eq!(seen, vec!["shared"; 20]);
         assert!(lane_error.is_none());
-        // 有写道：全在写道上读。
         let (seen, lane_error) = origins(&shared, Some(&lanes), &plain).await;
         assert_eq!(seen, vec!["lane"; 20]);
         assert!(lane_error.is_none());
 
-        // 第二批（第 8 到 15 句）里有一句写道那只库答不了：第一批来自写道，第二批起整批在共享连接上重读。
         let mut mixed = plain.clone();
         mixed[10] = "RETURN fn::only_shared();".to_owned();
         let (seen, lane_error) = origins(&shared, Some(&lanes), &mixed).await;
@@ -1999,8 +1747,6 @@ mod tests {
             format!("{lane_error:#}").contains("only_shared"),
             "{lane_error:#}"
         );
-
-        // 共享连接上的错原样交给 absorb：容不容忍由它定。
         let broken = vec!["RETURN 1;".to_owned(), "THROW 'no such row';".to_owned()];
         let mut failures = 0;
         let mut tolerant = |_: usize,
@@ -2017,23 +1763,18 @@ mod tests {
         assert_eq!(failures, 1);
     }
 
-    /// 源码钉：借不借写道只看两件事——调用方说这是持久层上的读、语句够多；写道上出过错就收掉这一组。
-    /// 四步大批量只读都从 `read_in_order` 走，不再各自 `buffered`。
     #[test]
     fn bulk_reads_borrow_the_lanes_only_for_durable_reads_with_enough_statements() {
         let source = include_str!("helper.rs")
             .replace("\r\n", "\n")
             .split_once("\n#[cfg(test)]")
-            .expect("测试在生产代码之后")
-            .0
-            .to_owned();
+            .expect("测试在生产代码之后").0.to_owned();
         let entry = source
             .split_once("pub(crate) async fn read_in_order(")
             .expect("read_in_order")
             .1
             .split_once("\n}\n")
-            .expect("read_in_order ends")
-            .0;
+            .expect("read_in_order ends").0;
         let asked = entry
             .find("ReadVia::Durable if statements.len() >= LANE_READS_AT =>")
             .expect("持久层、语句够多才问有没有写道");
@@ -2060,14 +1801,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("{step}"))
                 .1
                 .split_once("\n}\n")
-                .expect("函数结束")
-                .0;
+                .expect("函数结束").0;
             assert!(body.contains("read_in_order(via, statements, "), "{step}");
         }
     }
 
-    /// 清理一份已经展开好的名单：先问哪些构件级联删除有东西可删、只对它们发事务；房间归属照旧按整份名单清
-    /// ——房间边不随几何行走，没有几何行的构件也可能还挂着边。
     #[test]
     fn expanded_cleanup_filters_the_cascade_but_not_the_room_membership() {
         let source = include_str!("helper.rs");
@@ -2076,8 +1814,7 @@ mod tests {
             .expect("delete_inst_relate_elements exists")
             .1
             .split_once("async fn cascade_delete_targets(")
-            .expect("the target probe follows")
-            .0;
+            .expect("the target probe follows").0;
         let probe_at = body
             .find("cascade_delete_targets(ReadVia::Durable, &elements)")
             .expect("问的与删的是同一个库（持久层；构件多时分到写道上问）");
@@ -2119,7 +1856,6 @@ mod tests {
         .unwrap()
         .check()
         .unwrap();
-
         let sql =
             render_cascade_target_probe(&[RefnoEnum::from("24383/81000"), RefnoEnum::from("24383/81001")]);
         let tubi_stmt = sql
@@ -2133,15 +1869,11 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let plan = response
-            .take::<surrealdb::Value>(0)
-            .unwrap()
-            .to_string();
+        let plan = response.take::<surrealdb::Value>(0).unwrap().to_string();
         assert!(
             !plan.contains("Iterate Table") && plan.contains("idx_tubi_relate_in"),
             "tubi_relate cascade probe must use idx_tubi_relate_in without table scan: {plan}"
         );
-
         let hits = cascade_delete_targets(
             ReadVia::Connection(&db),
             &[RefnoEnum::from("24383/81000"), RefnoEnum::from("24383/81001")],
@@ -2159,368 +1891,8 @@ mod tests {
         assert!(error.to_string().contains("chunk_size"));
     }
 
-    #[tokio::test]
-    #[ignore = "manual live: requires the configured AvevaMarineSample Surreal database"]
-    async fn live_deleted_branch_subtree_includes_known_damp_child() {
-        crate::test_support::init_test_db()
-            .await
-            .expect("connect surreal");
-        let branch = RefnoEnum::from("24381/100817");
-        let damp = RefnoEnum::from("24381/100819");
-        let subtree = collect_pe_subtree_refnos(&[branch])
-            .await
-            .expect("collect BRAN subtree");
-        assert!(subtree.contains(&branch));
-        assert!(subtree.contains(&damp));
-    }
-
-    #[tokio::test]
-    #[ignore = "manual live: requires the configured Surreal database"]
-    async fn live_shared_inst_info_is_deleted_only_after_last_reference() {
-        crate::test_support::init_test_db()
-            .await
-            .expect("connect surreal");
-        let first = RefnoEnum::from("4000000000/1");
-        let second = RefnoEnum::from("4000000000/2");
-        let cleanup = "delete inst_relate:4000000000_1, inst_relate:4000000000_2, \
-            geo_relate:zz_increment_cleanup_shared, inst_info:zz_increment_cleanup_shared, \
-            inst_geo:zz_increment_cleanup_shared, pe:4000000000_1, pe:4000000000_2;";
-        let setup = format!(
-            "{cleanup}
-            create pe:4000000000_1;
-            create pe:4000000000_2;
-            create inst_info:zz_increment_cleanup_shared;
-            create inst_geo:zz_increment_cleanup_shared;
-            relate pe:4000000000_1->inst_relate:4000000000_1->inst_info:zz_increment_cleanup_shared;
-            relate pe:4000000000_2->inst_relate:4000000000_2->inst_info:zz_increment_cleanup_shared;
-            relate inst_info:zz_increment_cleanup_shared->geo_relate:zz_increment_cleanup_shared
-                ->inst_geo:zz_increment_cleanup_shared;"
-        );
-        SUL_DB
-            .query(setup)
-            .await
-            .expect("create shared graph")
-            .check()
-            .expect("valid setup");
-
-        delete_inst_relate_cascade(&[first], 1)
-            .await
-            .expect("delete first reference");
-        let mut response = SUL_DB
-            .query(
-                "return [
-                    type::thing('inst_relate', '4000000000_2').id != none,
-                    inst_info:zz_increment_cleanup_shared.id != none,
-                    geo_relate:zz_increment_cleanup_shared.id != none,
-                    inst_geo:zz_increment_cleanup_shared.id != none
-                ];",
-            )
-            .await
-            .expect("query shared graph after first delete")
-            .check()
-            .expect("valid first-delete query");
-        let after_first = response
-            .take::<Vec<bool>>(0)
-            .expect("decode first-delete state");
-
-        delete_inst_relate_cascade(&[second], 1)
-            .await
-            .expect("delete last reference");
-        let mut response = SUL_DB
-            .query(
-                "return [
-                    inst_info:zz_increment_cleanup_shared.id != none,
-                    geo_relate:zz_increment_cleanup_shared.id != none,
-                    inst_geo:zz_increment_cleanup_shared.id != none
-                ];",
-            )
-            .await
-            .expect("query shared graph after last delete")
-            .check()
-            .expect("valid last-delete query");
-        let after_last = response
-            .take::<Vec<bool>>(0)
-            .expect("decode last-delete state");
-
-        SUL_DB
-            .query(cleanup)
-            .await
-            .expect("cleanup shared graph")
-            .check()
-            .expect("valid cleanup");
-        assert_eq!(after_first, vec![true, true, true, true]);
-        // inst_info 与它的 geo_relate 边在最后一个引用消失后回收；`inst_geo` 留着
-        // ——它是内容寻址的共享节点，写入路径上不做单边回收（见 render_cascade_delete）。
-        assert_eq!(after_last, vec![false, false, true]);
-    }
-
-    /// 临时探针：从 `AIOS_PROBE_SQL` 读 `;;` 分隔的查询并打印截断结果，用完即删。
-    ///
-    /// **没配 SQL 就跳过，不给默认值**：这条测试的语义是「跑我给的这几条查询」，
-    /// 没有查询就没有要跑的东西。编一个假默认 SQL 会让一次「跳过」伪装成一次
-    /// 「跑过」，比缺省更坏。要跑就显式设 `AIOS_PROBE_SQL`。
-    #[tokio::test]
-    #[ignore = "temp probe: run ad-hoc SQL from AIOS_PROBE_SQL"]
-    async fn probe_live_sql() {
-        let Ok(batch) = std::env::var("AIOS_PROBE_SQL") else {
-            eprintln!(
-                "skip probe_live_sql: 未设置 AIOS_PROBE_SQL——这条探针没有要跑的查询，\
-                 显式设置该环境变量后才会执行"
-            );
-            return;
-        };
-        crate::test_support::init_test_db()
-            .await
-            .expect("connect surreal");
-        for sql in batch.split(";;").map(str::trim).filter(|s| !s.is_empty()) {
-            let mut response = SUL_DB
-                .query(sql)
-                .await
-                .expect("probe query")
-                .check()
-                .expect("probe statement");
-            let v: surrealdb::Value = response.take(0).expect("take probe");
-            let s = format!("{v:?}");
-            println!("== {sql}\n{}\n", &s[..s.len().min(4000)]);
-        }
-    }
-
-    /// B2 Live：几何生成半途失败会留下没有任何 `geo_relate` 边的 `inst_info`。
-    /// 级联删除必须把它一并回收，而不是因「几何三元组为空集」而永久遗留。
-    #[tokio::test]
-    #[ignore = "manual live: requires the configured Surreal database"]
-    async fn live_inst_info_without_geo_relate_is_reclaimed() {
-        crate::test_support::init_test_db()
-            .await
-            .expect("connect surreal");
-        let orphan = RefnoEnum::from("4000000000/3");
-        let cleanup =
-            "delete inst_relate:4000000000_3, inst_info:zz_no_geo_orphan, pe:4000000000_3;";
-        let setup = format!(
-            "{cleanup}
-            create pe:4000000000_3;
-            create inst_info:zz_no_geo_orphan;
-            relate pe:4000000000_3->inst_relate:4000000000_3->inst_info:zz_no_geo_orphan;"
-        );
-        SUL_DB
-            .query(setup)
-            .await
-            .expect("create orphan graph")
-            .check()
-            .expect("valid setup");
-
-        delete_inst_relate_cascade(&[orphan], 1)
-            .await
-            .expect("delete lone reference");
-
-        let mut response = SUL_DB
-            .query(
-                "return [
-                    type::thing('inst_relate', '4000000000_3').id != none,
-                    inst_info:zz_no_geo_orphan.id != none
-                ];",
-            )
-            .await
-            .expect("query orphan state")
-            .check()
-            .expect("valid orphan query");
-        let state = response.take::<Vec<bool>>(0).expect("decode orphan state");
-
-        SUL_DB
-            .query(cleanup)
-            .await
-            .expect("cleanup orphan graph")
-            .check()
-            .expect("valid cleanup");
-        assert_eq!(
-            state,
-            vec![false, false],
-            "an inst_info with no geo_relate edges must still be reclaimed"
-        );
-    }
-
-    /// 「all model nodes」指的是这几个元素**自己的**行：`inst_relate`、它们独占的
-    /// `inst_info`、以及那些 `inst_info` 的 `geo_relate` 边。`inst_geo` 不在其列
-    /// ——内容寻址的共享节点，写入路径上不做单边回收（见 [`render_cascade_delete`]）。
-    /// 名字保留原样，因为两份测试计划文档按名字引用了它。
-    #[tokio::test]
-    #[ignore = "manual live: requires the configured Surreal database"]
-    async fn live_soft_deleted_subtree_removes_all_model_nodes() {
-        crate::test_support::init_test_db()
-            .await
-            .expect("connect surreal");
-        let root = RefnoEnum::from("4000000000/10");
-        let cleanup = "delete pe:4000000000_10, pe:4000000000_11, pe:4000000000_12, \
-            inst_relate:4000000000_10, inst_relate:4000000000_11, inst_relate:4000000000_12, \
-            inst_info:zz_delete_10, inst_info:zz_delete_11, inst_info:zz_delete_12, \
-            geo_relate:zz_delete_10, geo_relate:zz_delete_11, geo_relate:zz_delete_12, \
-            inst_geo:zz_delete_10, inst_geo:zz_delete_11, inst_geo:zz_delete_12;";
-        let setup = format!(
-            "{cleanup}
-            create pe:4000000000_10 set deleted = true;
-            create pe:4000000000_11 set deleted = true;
-            create pe:4000000000_12 set deleted = true;
-            relate pe:4000000000_11->pe_owner->pe:4000000000_10;
-            relate pe:4000000000_12->pe_owner->pe:4000000000_11;
-            create inst_info:zz_delete_10;
-            create inst_info:zz_delete_11;
-            create inst_info:zz_delete_12;
-            create inst_geo:zz_delete_10;
-            create inst_geo:zz_delete_11;
-            create inst_geo:zz_delete_12;
-            relate pe:4000000000_10->inst_relate:4000000000_10->inst_info:zz_delete_10;
-            relate pe:4000000000_11->inst_relate:4000000000_11->inst_info:zz_delete_11;
-            relate pe:4000000000_12->inst_relate:4000000000_12->inst_info:zz_delete_12;
-            relate inst_info:zz_delete_10->geo_relate:zz_delete_10->inst_geo:zz_delete_10;
-            relate inst_info:zz_delete_11->geo_relate:zz_delete_11->inst_geo:zz_delete_11;
-            relate inst_info:zz_delete_12->geo_relate:zz_delete_12->inst_geo:zz_delete_12;"
-        );
-        SUL_DB
-            .query(setup)
-            .await
-            .expect("create deleted subtree")
-            .check()
-            .expect("valid setup");
-
-        delete_inst_relate_subtree(&[root], 10)
-            .await
-            .expect("delete model subtree");
-        let mut response = SUL_DB
-            .query(
-                "return [
-                    type::thing('inst_relate', '4000000000_10').id != none,
-                    type::thing('inst_relate', '4000000000_11').id != none,
-                    type::thing('inst_relate', '4000000000_12').id != none,
-                    inst_info:zz_delete_10.id != none,
-                    inst_info:zz_delete_11.id != none,
-                    inst_info:zz_delete_12.id != none,
-                    geo_relate:zz_delete_10.id != none,
-                    geo_relate:zz_delete_11.id != none,
-                    geo_relate:zz_delete_12.id != none,
-                    inst_geo:zz_delete_10.id != none,
-                    inst_geo:zz_delete_11.id != none,
-                    inst_geo:zz_delete_12.id != none
-                ];",
-            )
-            .await
-            .expect("query deleted model subtree")
-            .check()
-            .expect("valid deleted-subtree query");
-        let state = response
-            .take::<Vec<bool>>(0)
-            .expect("decode deleted-subtree state");
-
-        SUL_DB
-            .query(cleanup)
-            .await
-            .expect("cleanup deleted subtree")
-            .check()
-            .expect("valid cleanup");
-        // 前九项（inst_relate / inst_info / geo_relate）全清；最后三项是 `inst_geo`,
-        // 内容寻址的共享节点，写入路径上不做单边回收（见 render_cascade_delete）。
-        let mut expected = vec![false; 9];
-        expected.extend([true; 3]);
-        assert_eq!(state, expected);
-    }
-
-    /// 2026-08-12 epoch 痕迹方案 §6 场景 1 的 live 验收：直写删除 → 落盘前
-    /// 「崩溃」→ 重启按指针重建，幽灵条目消失、指纹追平、/health 全程说得出话。
-    ///
-    /// 崩溃用「清空内存树 + 重新走启动加载」模拟：崩溃真正丢失的只有进程态
-    /// （内存树与脏标记），磁盘文件的陈旧与库侧 epoch 的痕迹与真实崩溃逐字节
-    /// 相同，恢复判据走的又是同一个 `load_project_tree_verified`——语义等价，
-    /// 差的只是没真的 kill 进程。真杀进程的剧本仍归 W5 门禁的故障注入轮。
-    ///
-    /// 注意：本用例会推进沙箱库的 spatial epoch、并以「按库指针重建」的结果
-    /// 覆盖项目树文件（终态自洽）。用 testbed 沙箱跑（`DB_OPTION_FILE` 指向
-    /// `python/testbed/DbOption-pytest`），别对着正式库。单独 `--exact` 跑最
-    /// 可靠：`startup_verdict` 是进程内一次性记录，与其它会触发启动加载的
-    /// 用例同进程会互相占位（本用例族期望值相同，混跑不误判，但别依赖）。
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "manual live: 用 testbed 沙箱库跑（见 python/testbed/README.md）；会推进 epoch 并重建项目树文件"]
-    async fn live_direct_delete_crash_before_persist_recovers_by_rebuild() {
-        use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
-
-        crate::test_support::init_test_db()
-            .await
-            .expect("connect surreal");
-        // 本用例自己灌树（幽灵构件）、不走启动装载：按状态机的测试装载模式显式
-        // 声明，否则进程态停在 Uninitialized，下面的基线 persist 会被发布门拒绝
-        // （一致性闭环方案 §2 步骤 0；用例写于状态机落地之前，2026-08-12 补）。
-        crate::fast_model::spatial_state::mark_spatial_tree_fixture_preloaded();
-        // 「沙箱库还有未收敛的空间意图」那道前置随 pending 表退了（ADR-072 D5）：空间树在落库
-        // 那一刻就地收敛，没有 HealByReplay 可走，启动判据只剩 Reuse / Rebuild 两档。
-
-        // 幽灵构件：只存在于内存树与树文件里，库中没有它的任何指针行——
-        // 正是「已删元素的旧包围盒」在崩溃窗口里的形态。
-        let ghost = RefnoEnum::from("4009999901/77");
-        let ghost_box = parry3d::bounding_volume::Aabb::new(
-            [0.0f32, 0.0, 0.0].into(),
-            [1000.0f32, 1000.0, 1000.0].into(),
-        );
-        GLOBAL_AABB_TREE
-            .write()
-            .await
-            .sync_refnos(vec![RStarBoundingBox::new(
-                ghost_box,
-                ghost,
-                "BOX".to_string(),
-            )]);
-        crate::fast_model::aabb_tree::persist_aabb_tree()
-            .await
-            .expect("baseline persist");
-        let baseline = crate::fast_model::aabb_tree::spatial_tree_status().await;
-        assert_eq!(baseline["drift"], false, "基线必须自洽: {baseline}");
-        let epoch_before = baseline["db_epoch"].as_u64().expect("baseline db epoch");
-
-        // 直写删除：树上有它 → 房间边删除与 epoch bump 同事务，随后摘树。
-        delete_room_membership(&[ghost], 16)
-            .await
-            .expect("direct delete");
-        let after_delete = crate::fast_model::aabb_tree::spatial_tree_status().await;
-        assert_eq!(
-            after_delete["db_epoch"].as_u64(),
-            Some(epoch_before + 1),
-            "在树上的直写删除必须恰好 bump 一次: {after_delete}"
-        );
-        assert_eq!(
-            after_delete["drift"], true,
-            "落盘前的漂移必须在 /health 可见（修复前这里恒 false）: {after_delete}"
-        );
-
-        // 模拟崩溃重启：进程态（内存树、脏标记）丢失，磁盘上是陈旧文件。
-        *GLOBAL_AABB_TREE.write().await = AccelerationTree::load(Vec::new());
-        crate::fast_model::aabb_tree::load_project_tree_verified()
-            .await
-            .expect("startup load");
-        let recovered = crate::fast_model::aabb_tree::spatial_tree_status().await;
-        assert_eq!(
-            recovered["startup_verdict"], "rebuilt",
-            "指纹失配且无意图必须走指针重建: {recovered}"
-        );
-        assert!(
-            !GLOBAL_AABB_TREE
-                .read()
-                .await
-                .iter()
-                .any(|entry| entry.refno == ghost.refno()),
-            "重建后的树不得再含幽灵条目（库里本没有它的指针）"
-        );
-        assert_eq!(
-            recovered["drift"], false,
-            "重建落盘后指纹必须追平: {recovered}"
-        );
-    }
-
-    /// C2-3 / 核对表 R19+R24：删除路径**不做**祖先吸收，但两条 `DeleteCleanup`
-    /// 的最终模型行集合与只做父级那一条**完全相同**。
-    ///
-    /// 同一窗口删掉 `EQUI` 下的一个 `NOZZ` 和 `EQUI` 自己：把 `[equi, nozz]` 与
-    /// `[equi]` 分别喂给同一套级联删除（子树收集 → 逐 refno 渲 `render_cascade_delete`），
     /// 两台 `mem://` 库的最终 `inst_relate` / `inst_info` / `geo_relate` / `inst_geo` /
     /// `pe` / `pe_owner` 行集合逐表相等——后代再单排一条只是重复劳动（生产计划层
-    /// `topmost_deleted_refnos` 已把这类项收敛掉，本条钉的是执行语义上的等价）。
-    /// 旁边一棵不受波及的支系两库都得活着（不许多删），被删的每一件都得干净（不许少删）。
     #[tokio::test]
     async fn delete_cleanup_rows_are_equivalent_with_or_without_the_descendant_item() {
         let zone = RefnoEnum::from(aios_core::RefU64((7997u64 << 32) | 1));
@@ -2564,7 +1936,6 @@ mod tests {
         }
 
         /// 节点表按行 id 对拍；边表（`geo_relate`/`pe_owner`）的 id 是 RELATE 现场
-        /// 生成的随机串，对拍要比端点对。
         async fn dump(db: &Surreal<Any>, table: &str) -> Vec<String> {
             let value = if ["geo_relate", "pe_owner"].contains(&table) {
                 format!("SELECT VALUE string::concat(<string>in, '->', <string>out) FROM {table};")
@@ -2581,7 +1952,6 @@ mod tests {
             ids.sort();
             ids
         }
-
         let pairs = [
             (zone, None),
             (equi, Some(zone)),
@@ -2592,22 +1962,16 @@ mod tests {
         let db_single = seed_model_db(&pairs).await;
         let db_double = seed_model_db(&pairs).await;
 
-        // 子树收集本身就幂等收敛：多排一条后代项与只排父项得到同一个 refno 集。
         let single = collect_pe_subtree_refnos_from(&db_single, &[equi])
             .await
             .expect("collect single");
         let double = collect_pe_subtree_refnos_from(&db_double, &[equi, nozz])
             .await
             .expect("collect double");
-        assert_eq!(
-            single,
-            HashSet::from([equi, nozz]),
-            "父项一条要覆盖整棵被删子树"
-        );
+        assert_eq!(single, HashSet::from([equi, nozz]), "父项一条要覆盖整棵被删子树");
         assert_eq!(single, double, "多排一条后代项不得改变被删集合");
 
         // 与 `delete_inst_relate_cascade` 同一路径逐 refno 渲级联删除（它内部就是
-        // `render_cascade_delete` 按块拼接，这里直接渲单条跑在传入库上）。
         for (db, refnos) in [(&db_single, &single), (&db_double, &double)] {
             let mut ordered: Vec<RefnoEnum> = refnos.iter().copied().collect();
             ordered.sort();
@@ -2622,7 +1986,6 @@ mod tests {
                 .expect("cascade delete sql");
             }
         }
-
         for table in [
             "inst_relate",
             "inst_info",
@@ -2637,7 +2000,6 @@ mod tests {
                 "{table} 两条 DeleteCleanup 与一条的最终行集合必须相同"
             );
         }
-        // 不许多删：sibling/nephew 两库都活着；不许少删：equi/nozz 的模型行两库都干净。
         for (el, alive) in [
             (sibling, true),
             (nephew, true),
@@ -2648,12 +2010,7 @@ mod tests {
                 .await
                 .into_iter()
                 .any(|id| id.contains(&el.refno().to_string()));
-            assert_eq!(
-                remaining,
-                alive,
-                "{} 的 inst_info 行残留状态不对",
-                el.to_pdms_str()
-            );
+            assert_eq!(remaining, alive, "{} 的 inst_info 行残留状态不对", el.to_pdms_str());
         }
     }
 }

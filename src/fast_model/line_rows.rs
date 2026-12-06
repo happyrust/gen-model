@@ -1,5 +1,4 @@
 //! `model_line` 独立线框持久表（2026-11-27 全链路线框计划 Phase 3 Task 3.1/3.2）。
-//!
 //! 线框与实体完全物理隔离：绝不写入 `inst_relate`、`tubi_relate`、`inst_geo`、`aabb`、`trans`、`room_relate`。
 //! 每根按 `(kind, line_id)` 聚合成紧凑的一行，指向内容寻址的 `<meshes_dir>/<line_id>.lines` 文件——
 //! 哪怕 `ams251007` 有 31,618 条 `REFGLN`，落库也只需 1 行 + 1 个 `.lines` 文件。
@@ -47,8 +46,7 @@ pub fn render_roots_clear(roots: &[RefNo]) -> String {
             let root_keys = many
                 .iter()
                 .map(|root| format!("pe:⟨{}⟩", refno_key(*root)))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect::<Vec<_>>().join(", ");
             format!("DELETE (SELECT VALUE id FROM {TABLE} WHERE root IN [{root_keys}]);\n")
         }
     }
@@ -86,13 +84,7 @@ pub fn render_rows(root: RefNo, sesno: u32, lines: &[ProjectedLine]) -> String {
                 .position(|&a| a == packed_root)
                 .map(|idx| line.ancestors[idx..].to_vec())
                 .unwrap_or_else(|| vec![packed_root]);
-            Agg {
-                dbnum: line.dbnum,
-                entry_count: 0,
-                segment_count: 0,
-                bounds: line.world_bounds,
-                root_anc,
-            }
+            Agg { dbnum: line.dbnum, entry_count: 0, segment_count: 0, bounds: line.world_bounds, root_anc, }
         });
         entry.entry_count = entry.entry_count.saturating_add(1);
         entry.segment_count = entry.segment_count.saturating_add(line.segment_count);
@@ -108,12 +100,7 @@ pub fn render_rows(root: RefNo, sesno: u32, lines: &[ProjectedLine]) -> String {
     for ((kind, line_id), agg) in grouped {
         let short = &line_id[line_id.len().saturating_sub(12)..];
         let row_id = format!("{root_k}_{}_{short}", kind.as_str());
-        let anc_list = agg
-            .root_anc
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let anc_list = agg.root_anc.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
         out.push_str(&format!(
             "UPSERT {TABLE}:⟨{row_id}⟩ CONTENT {{ \
              root: pe:⟨{root_k}⟩, root_pdms: {root_pdms_sql}, dbnum: {dbnum}, sesno: {sesno}, \
@@ -160,10 +147,7 @@ pub async fn durable_scope_line_count(db: &Surreal<Any>, root: RefNo) -> anyhow:
 }
 
 /// 收集某子树范围在持久库中引用的全部 `line_id`（删前收集，供 `mesh_purge` 引用计数回收）。
-pub async fn durable_scope_line_ids(
-    db: &Surreal<Any>,
-    root: RefNo,
-) -> anyhow::Result<BTreeSet<String>> {
+pub async fn durable_scope_line_ids(db: &Surreal<Any>, root: RefNo) -> anyhow::Result<BTreeSet<String>> {
     let packed = packed_refno(root);
     let root_k = refno_key(root);
     let sql = format!(
@@ -178,10 +162,7 @@ pub async fn durable_scope_line_ids(
 }
 
 /// 收集整库在持久库中引用的全部 `line_id`。
-pub async fn durable_dbnum_line_ids(
-    db: &Surreal<Any>,
-    dbnum: u32,
-) -> anyhow::Result<BTreeSet<String>> {
+pub async fn durable_dbnum_line_ids(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<BTreeSet<String>> {
     let sql = format!("SELECT VALUE line_id FROM {TABLE} WHERE dbnum = {dbnum};");
     let mut response = db.query(sql).await?.check()?;
     let ids: Vec<String> = response.take(0)?;
@@ -202,29 +183,22 @@ pub async fn durable_line_ids_in_use(
     let valid: Vec<String> = candidates
         .iter()
         .filter(|id| is_valid_mesh_key(id))
-        .cloned()
-        .collect();
+        .cloned().collect();
     if valid.is_empty() {
         return Ok(BTreeSet::new());
     }
     let mut in_use = BTreeSet::new();
     for chunk in valid.chunks(500) {
         let mut response = db
-            .query(format!(
-                "SELECT VALUE line_id FROM {TABLE} WHERE line_id IN $ids;"
-            ))
-            .bind(("ids", chunk.to_vec()))
-            .await?
-            .check()?;
+            .query(format!("SELECT VALUE line_id FROM {TABLE} WHERE line_id IN $ids;"))
+            .bind(("ids", chunk.to_vec())).await?.check()?;
         let found: Vec<String> = response.take(0)?;
         in_use.extend(found);
     }
     Ok(in_use)
 }
 
-fn refno_key(refno: RefNo) -> String {
-    format!("{}_{}", refno.word0, refno.word1)
-}
+fn refno_key(refno: RefNo) -> String { format!("{}_{}", refno.word0, refno.word1) }
 
 fn render_f32(value: f32) -> String {
     if !value.is_finite() || value == 0.0 {
@@ -234,6 +208,4 @@ fn render_f32(value: f32) -> String {
     }
 }
 
-fn sql_string(text: &str) -> String {
-    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
-}
+fn sql_string(text: &str) -> String { format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")) }

@@ -1,38 +1,10 @@
 //! 算完就释放：生成闲下来之后，把生成用的内存还回去（方案 2026-12-01 的 D2 / D3）。
-//!
 //! # 为什么
-//!
-//! 生成一遍之后进程里留着三样东西：生成输入缓存（每库一份 `DbSet`，连同它的池级元素缓存和整库索引）、
-//! 进程内模型投影 overlay、分配器手里空出来却没还给系统的页。ADR-082 / ADR-084 给前两样各设了**上限**
-//! （元素数、库数、根数），管的是「最多长到多大」；没有任何一处管「不用了什么时候放」。
-//!
 //! 2026-11-30 实测（服务形态，AMS 7997 最大的 SITE 重新生成一次）：进程 1163 MB → 1816 MB，其中元素缓存
-//! 15.7 MB → 479 MB，overlay 1.9 MB → 52.8 MB；之后空闲两个多小时，私有内存还是 1781 MB。
-//!
-//! # 做什么
-//!
 //! 自上一次释放以来有生成用过输入（[`note_generation_use`]），并且已经连着 [`IDLE_RELEASE_SECONDS_ENV`]
 //! 这么久（缺省 [`DEFAULT_IDLE_RELEASE_SECONDS`] 秒）没有再用、没有人攥着 [`hold`]（页面上的范围生成）、几何闸上
-//! 没有在算的也没有在等的、没有数据批次任务在跑（初始化 / 增量 / ModelOnly）、写后台没有待落库的根，就释放一次：
-//!
-//! 1. 生成输入缓存整份放掉（`e3d_model_service::forget_all_generation_inputs`）。还握着它的调用方照旧用完；
-//!    下一次生成从文件重开（产物逐字不变，与 ADR-084 按库数逐出同一口径）。
-//! 2. overlay 收到 [`IDLE_OVERLAY_ROOTS_ENV`] 根（缺省 `0` = 不动）。只逐已经落库、与回执逐字相符的根
-//!    （`ModelMemoryStore::enforce_root_limit`，与 d-149 那道闸同一个候选集），逐出之后页面读它走库上冷读。
-//!    缺省不动：overlay 是页面看模型快的原因，一根约 14 KB，量级比元素缓存小一个数量级。
 //! 3. 让分配器把空出来的页还给系统（[`return_freed_memory_to_system`]）。
-//!
-//! # 与 ADR-082 / ADR-084 的关系
-//!
-//! 那两份决定当时不做「每窗收尾无条件释放」：连着的数据窗口每次都要重开文件、重新读元素。这里按**空闲时间**放，
-//! 连着的窗口够不到这条线；真闲下来之后的第一次生成要重新读一遍元素，这是换回那几百 MB 的代价。
 //! 写 `AIOS_MODEL_IDLE_RELEASE_SECONDS=0` 关掉，就与没有这个模块时逐位相同。
-//!
-//! # 谁在看时间
-//!
-//! 一个常驻的小任务（[`ensure_watcher`]，第一次有生成用到输入时才起），每秒看一眼：没有东西可放就什么都不读；
-//! 有，就读一次几何闸与写后台的账、记一次进程私有内存（给 `/health` 的峰值那一格）。释放本身在阻塞线程上做——
-//! 放掉几十万条元素缓存是成百毫秒的活，不占运行时的线程。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -44,7 +16,6 @@ use serde::Serialize;
 pub const IDLE_RELEASE_SECONDS_ENV: &str = "AIOS_MODEL_IDLE_RELEASE_SECONDS";
 
 /// 缺省闲 30 秒就放。方案的验收线是「算完 60 秒内回到生成前的 1.15 倍以内」，留一半余量；
-/// 数据窗口连着来的时候两窗之间到不了 30 秒，够不到这条线。
 pub const DEFAULT_IDLE_RELEASE_SECONDS: u64 = 30;
 
 /// 环境变量名：释放时 overlay 收到多少根。`0`（缺省）= 不动 overlay。
@@ -139,7 +110,6 @@ impl Watch {
     }
 
     /// 看一眼。回 `Some((闲了多久, 这一段的峰值))` = 现在该放，同时把「有东西可放」的记号摘掉——
-    /// 下一次有生成用到输入才重新挂上。
     fn tick(
         &mut self,
         now: Instant,
@@ -184,9 +154,6 @@ static HOLDS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct ActivityHold(());
 
 /// 一段要用生成输入的活开工了，但中途有一长段既不过几何闸、也没有根在等落库：攥着返回值期间不释放。
-///
-/// 页面上对一个范围强制重新生成就是这样：先删要二十多秒，这期间上一次生成用过的输入看起来已经闲了；
-/// 没有这枚凭证，输入会在先删的中途被放掉（2026-12-01 实测发生过），紧接着的生成又得从文件重开一份。
 pub(crate) fn hold() -> ActivityHold {
     HOLDS.fetch_add(1, Ordering::AcqRel);
     ActivityHold(())
@@ -208,7 +175,6 @@ pub(crate) fn note_generation_use() {
 }
 
 /// 看时间的任务没在跑就起一个。当下不在运行时里（同步的工具路径）就先不起，下一次从运行时里调到再起；
-/// 起它的那个运行时收了，任务跟着没了，下一次调到会重起。
 fn ensure_watcher() {
     static WATCHER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
     let mut slot = WATCHER
@@ -263,10 +229,6 @@ async fn watch_loop() {
 }
 
 /// 还有没有在用生成内存的活：攥着 [`hold`] 的，几何闸上在算或在等的，正在跑的数据批次任务，写后台还等着
-/// 落库的根（卡死不再重试的不算，它们等的是人，不该让内存一直陪着）。
-///
-/// 数据批次任务（初始化 / 增量 / ModelOnly）要单独问：它的写入走自己的写道，不过几何闸、也不进写后台，
-/// 两段生成之间可以闲上几十秒。2026-12-01 实测，没有这一条时整库初始化中途被当成空闲、放过一次
 /// （7997 的输入，约 690 MB 的元素缓存；初始化自己还握着它，内存没有降下来）。
 fn busy_now() -> bool {
     if HOLDS.load(Ordering::Acquire) > 0 {
@@ -316,9 +278,6 @@ fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRele
 }
 
 /// 让分配器把空出来的页还给系统。
-///
-/// Windows 上 Rust 的全局分配器（`System`）与 C 运行库的 `malloc` 都落在进程默认堆上：`HeapCompact` 把相邻的
-/// 空闲块并起来、把整段空着的区域退还。别的平台眼下不做（这个服务只在 Windows 上部署）。
 #[cfg(windows)]
 fn return_freed_memory_to_system() {
     #[link(name = "kernel32")]
@@ -337,7 +296,7 @@ fn return_freed_memory_to_system() {
 fn return_freed_memory_to_system() {}
 
 /// `/health.model_cache.idle_release` 的读数。
-pub(crate) fn snapshot() -> IdleReleaseSnapshot {
+pub fn snapshot() -> IdleReleaseSnapshot {
     let (idle_seconds, overlay_roots) = configured();
     let watch = watch();
     IdleReleaseSnapshot {
@@ -354,7 +313,6 @@ pub(crate) fn snapshot() -> IdleReleaseSnapshot {
 mod tests {
     use super::*;
 
-    /// 开关的取值：没设、空白、认不出 → 缺省 30 秒；`0` 关掉。overlay 那一个缺省不动。
     #[test]
     fn idle_release_defaults_to_thirty_seconds_and_leaves_the_overlay_alone() {
         assert_eq!(IDLE_RELEASE_SECONDS_ENV, "AIOS_MODEL_IDLE_RELEASE_SECONDS");
@@ -368,7 +326,6 @@ mod tests {
         assert_eq!(idle_overlay_roots_from(Some("4096")), 4096);
     }
 
-    /// 没有生成用过输入就没有东西可放：看多少眼都不放，也不记内存。
     #[test]
     fn nothing_is_released_until_a_generation_has_used_an_input() {
         let start = Instant::now();
@@ -381,8 +338,6 @@ mod tests {
         assert_eq!(watch.peak_commit, 0);
     }
 
-    /// 闲够了才放，放一次：从最后一次用到输入、最后一次看见在忙，两者较晚的那一刻算起；
-    /// 放过之后要再有生成用到输入才会再放。
     #[test]
     fn the_release_fires_once_after_the_last_use_and_the_last_busy_tick_are_both_old_enough() {
         let idle_for = Duration::from_secs(30);
@@ -391,24 +346,18 @@ mod tests {
         let mut watch = Watch::default();
         watch.note_use(at(0));
 
-        // 还在算：不放，并且把钟往后拨到最后一次看见在忙的时刻。
         assert_eq!(watch.tick(at(10), true, 900 << 20, idle_for), None);
         assert_eq!(watch.tick(at(40), true, 1800 << 20, idle_for), None);
-        // 不忙了，但离最后一次看见在忙还不到 30 秒。
         assert_eq!(watch.tick(at(69), false, 1700 << 20, idle_for), None);
-        // 闲的中途又有生成用到输入：钟从它重新算。
         watch.note_use(at(69));
         assert_eq!(watch.tick(at(98), false, 1700 << 20, idle_for), None);
-        // 够了：放，带出这一段见到的最高读数。
         assert_eq!(
             watch.tick(at(99), false, 1600 << 20, idle_for),
             Some((Duration::from_secs(30), 1800 << 20))
         );
-        // 放过了：记号摘掉，峰值清零，再看不放。
         assert_eq!(watch.tick(at(500), false, 1200 << 20, idle_for), None);
         assert_eq!(watch.peak_commit, 0);
 
-        // 再有生成用到输入，才重新挂上。
         watch.note_use(at(600));
         assert_eq!(watch.tick(at(629), false, 1300 << 20, idle_for), None);
         assert_eq!(
@@ -417,7 +366,6 @@ mod tests {
         );
     }
 
-    /// 凭证攥着的时候算忙，丢掉就不算了；可以同时有几枚。
     #[test]
     fn a_hold_counts_as_busy_until_it_is_dropped() {
         let before = HOLDS.load(Ordering::Acquire);
@@ -429,12 +377,10 @@ mod tests {
         drop(second);
         assert_eq!(HOLDS.load(Ordering::Acquire), before);
 
-        // 页面上的范围生成从进门到出门都攥着：凭证拿在先删之前。
         let on_demand = include_str!("../data_interface/on_demand_model.rs").replace("\r\n", "\n");
         let scope = on_demand
             .split_once("\n    async fn regenerate_scope(")
-            .expect("regenerate_scope")
-            .1;
+            .expect("regenerate_scope").1;
         let held = scope
             .find("let _generating = crate::fast_model::model_idle_release::hold();")
             .expect("范围生成攥着凭证");
@@ -442,19 +388,15 @@ mod tests {
         assert!(held < clear);
     }
 
-    /// 源码钉：每次取生成输入都先记一笔「用到了」（命中缓存也算——保护的正是「最近在生成」这份热度）；
-    /// 释放走的是整份放掉生成输入、按给定根数收 overlay、再让分配器退页这三步，次序不能反
-    /// （先退页再放缓存，等于没退）。
     #[test]
     fn every_generation_notes_its_use_and_the_release_drops_before_it_compacts() {
-        let service = include_str!("e3d_model_service.rs").replace("\r\n", "\n");
+        let service = include_str!("e3d_model_service/input_cache.rs").replace("\r\n", "\n");
         let lookup = service
-            .split_once("\nfn generation_input(\n")
+            .split_once("fn generation_input(\n")
             .expect("generation_input")
             .1
             .split_once("\n}\n")
-            .expect("generation_input end")
-            .0;
+            .expect("generation_input end").0;
         let noted = lookup
             .find("crate::fast_model::model_idle_release::note_generation_use();")
             .expect("取生成输入先记一笔");
@@ -469,8 +411,7 @@ mod tests {
             .expect("release")
             .1
             .split_once("\n}\n")
-            .expect("release end")
-            .0;
+            .expect("release end").0;
         let forget = release
             .find("forget_all_generation_inputs()")
             .expect("放掉生成输入");
@@ -483,16 +424,12 @@ mod tests {
             release.contains("overlay_roots > 0 && crate::options::store_mode().is_durable()"),
             "不让动、或者 overlay 是唯一一份（内嵌库）时不收"
         );
-
-        // 忙不忙要问四处：攥着凭证的、几何闸、数据批次任务、写后台。少问数据批次任务，整库初始化中途就会被放一次；
-        // 少问凭证，页面上强制重新生成的先删中途就会被放一次。
         let busy = this
             .split_once("\nfn busy_now() -> bool {")
             .expect("busy_now")
             .1
             .split_once("\n}\n")
-            .expect("busy_now end")
-            .0;
+            .expect("busy_now end").0;
         for asked in [
             "HOLDS.load(Ordering::Acquire) > 0",
             "gate.active > 0 || gate.waiting > 0",

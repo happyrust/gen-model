@@ -1,11 +1,6 @@
 //! 基准用的计时探针。设了环境变量 `AIOS_BENCH_TIMING=1` 才出声，不设时什么也不打印、不记账。
-//!
 //! 两种用法：
 //! - [`stage`]：粗粒度的一步。开始和结束各打一行，卡住时能从日志看出停在哪一步。
-//! - [`span`]：循环里的细步。只往全局账本里累加次数和用时，由 [`dump`] 一次打出来；
-//!   单次超过 [`SLOW_SPAN_MS`] 的另外立刻打一行。
-//!
-//! 只打印、只计时，不改被测代码的行为。
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -30,9 +25,7 @@ fn ledger() -> &'static Mutex<BTreeMap<&'static str, (u64, u128, u128)>> {
 }
 
 fn record(step: &'static str, micros: u128) {
-    let mut guard = ledger()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = ledger().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let entry = guard.entry(step).or_insert((0, 0, 0));
     entry.0 += 1;
     entry.1 += micros;
@@ -54,28 +47,16 @@ impl Drop for Span {
         let micros = started.elapsed().as_micros();
         record(self.step, micros);
         if self.announce {
-            println!(
-                "[bench-probe] end   {} ms={:.1}",
-                self.step,
-                micros as f64 / 1000.0
-            );
+            println!("[bench-probe] end   {} ms={:.1}", self.step, micros as f64 / 1000.0);
         } else if micros / 1000 >= SLOW_SPAN_MS {
-            println!(
-                "[bench-probe] slow  {} ms={:.1}",
-                self.step,
-                micros as f64 / 1000.0
-            );
+            println!("[bench-probe] slow  {} ms={:.1}", self.step, micros as f64 / 1000.0);
         }
     }
 }
 
 /// 细步：只累加，慢的另报。
 pub fn span(step: &'static str) -> Span {
-    Span {
-        step,
-        started: enabled().then(Instant::now),
-        announce: false,
-    }
+    Span { step, started: enabled().then(Instant::now), announce: false, }
 }
 
 /// 粗步：开始、结束各打一行，同时累加。
@@ -84,11 +65,7 @@ pub fn stage(step: &'static str) -> Span {
     if on {
         println!("[bench-probe] begin {step}");
     }
-    Span {
-        step,
-        started: on.then(Instant::now),
-        announce: on,
-    }
+    Span { step, started: on.then(Instant::now), announce: on, }
 }
 
 /// 把一段在别处量好的用时记进账本（探针关着时不记）。给已经自己掐了表的地方用，不必再套一层守卫。
@@ -110,11 +87,7 @@ pub fn dump(tag: &str) {
     if !enabled() {
         return;
     }
-    let taken = std::mem::take(
-        &mut *ledger()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
+    let taken = std::mem::take(&mut *ledger().lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     println!("[bench-probe] dump  {tag} steps={}", taken.len());
     for (step, (count, micros, max)) in taken {
         println!(

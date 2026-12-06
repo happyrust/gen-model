@@ -1,5 +1,4 @@
 //! 校审域 · 批注评论与批注轻量字段 / 严重度（`/api/review/comments*`、`/api/review/annotations/{id}*`）。
-//!
 //! 旧端 `src/web_api/review_api.rs`「评论 CRUD」与「批注轻量字段 / 错误标记」两段逐字搬入。
 //! 独立批注状态表的 apply / 查询在 [`super::annotation_state`]（旧端 `review_annotation_state.rs`）。
 //! 鉴权：`review_auth_middleware` 压在本模块全部路由之上。
@@ -21,9 +20,7 @@ use super::auth::{REVIEW_AUTH_CONFIG, TokenClaims, review_auth_middleware};
 use super::common::*;
 use super::records::ReviewRecordRow;
 
-// ============================================================================
 // Routes
-// ============================================================================
 
 /// 评论 / 批注字段路由（旧端 `create_review_api_routes` 的「评论 CRUD」「批注轻量字段」「批注严重度」段）。
 pub fn routes<S>() -> Router<S>
@@ -57,9 +54,7 @@ where
         ))
 }
 
-// ============================================================================
 // Handlers - 评论 CRUD
-// ============================================================================
 
 /// 评论数据
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -590,9 +585,7 @@ pub(super) async fn delete_comment(
     }
 }
 
-// ============================================================================
 // Handlers - 批注轻量字段 / 错误标记
-// ============================================================================
 
 #[derive(Debug, Deserialize)]
 pub struct AnnotationSeverityTypeQuery {
@@ -774,8 +767,6 @@ where
 }
 
 /// PATCH /api/review/annotations/{annotation_id}?type=...
-///
-/// 只更新标题/描述，不修改几何字段。
 pub(super) async fn update_annotation_basic_fields(
     Path(annotation_id): Path<String>,
     Query(query): Query<AnnotationSeverityTypeQuery>,
@@ -887,7 +878,6 @@ pub(super) async fn update_annotation_basic_fields(
 }
 
 /// PATCH /api/review/annotations/{annotation_id}/severity?type=...
-///
 /// 持久化到 `review_annotation_severity` 表，并同步当前 form/task 的确认记录 JSON。
 pub(super) async fn update_annotation_severity(
     Path(annotation_id): Path<String>,

@@ -1,17 +1,7 @@
 //! `GET /api/v1/spatial/nearest-clearance`（计划
 //! `docs/plans/2026-09-16-bran-centerline-nearest-clearance-v1-dev-plan.md` §3.2）：
 //! 给一条 BRAN，沿它的真实中心线找最近的墙 / 柱（或按 NOUN 分桶找所有类型），每条候选都带上
-//! 可以直接画尺寸的两个端点。
-//!
 //! **与 legacy 的关系**：出入参名字、分桶语义、`noun_counts` / `excluded_self_members` /
-//! `resolved_filters` 的形状与 `plant-model-gen` 的 `/api/sqlite-spatial/nearest-clearance` 同形，
-//! 前端 `BranNearestClearanceRequest/Response` 一字不改就能吃。两点不同，都是本仓的既有约定：
-//! - 失败走 HTTP 状态码 + `ApiError` 信封（legacy 是 200 + `success:false`）；成功体里仍带
-//!   `success: true`，消费方按老形状取数不用改。
-//! - 多一个 `surface=1`：把中心线距离扣掉管外径的一半（legacy 没有外径这一列）。目标侧仍是 AABB。
-//!
-//! **候选从哪来**：与 `/nearby` 同一条流水线——[`spatial_query::scan_global_tree`] 在树的读锁里
-//! 解中心 + 取候选，本模块只做锁外的过滤 / 量距 / 分桶。走廊的预取（读 E3D 库）同样在 handler 侧、
 //! 读锁之前完成。本文件不碰 `GLOBAL_AABB_TREE`（有源码钉）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -23,7 +13,9 @@ use parry3d::bounding_volume::Aabb;
 use parry3d::math::{Point, Vector};
 use serde::{Deserialize, Serialize};
 
-use crate::fast_model::spatial_centerline::{BranCenterline, centerline_aabb_nearest};
+use crate::fast_model::spatial_centerline::{
+    BranCenterline, CenterlineSegment, centerline_aabb_nearest, segment_aabb_nearest,
+};
 use crate::fast_model::spatial_query::{
     self, Candidate, Center, ElementAttributes, MAX_RADIUS_MM, Scan, Shape, SortBy, SourceMode,
     SpatialQueryError, SpatialQueryParams, Target, aabb_min_distance, is_negative_noun, parse_f32,
@@ -64,7 +56,6 @@ pub struct RawClearanceQuery {
     /// `1` = 距离从管外表面起算（扣 `outside_diameter/2`），只在中心线模式下有意义。
     pub surface: Option<String>,
     /// 垂直距口径的 NOUN 白名单（如 `FLOOR`）：命中的候选不看三维最近点，按 Z 向高差量——
-    /// 管在板上方量管底到板顶、在板下方量管顶到板底；XY 不相交也照标高差。
     pub vertical_nouns: Option<String>,
     pub debug: Option<String>,
 }
@@ -128,7 +119,6 @@ pub struct ClearanceParams {
     pub include_self: bool,
     pub surface: bool,
     /// 这些 NOUN 的候选按 Z 向高差量（楼板类：板面是水平的，三维最近距会量到板边侧棱，
-    /// 不是设计要的「管底到板面净高」）。
     pub vertical_nouns: BTreeSet<String>,
     pub debug: bool,
 }
@@ -336,9 +326,7 @@ impl ClearanceParams {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 量距
-// ---------------------------------------------------------------------------
 
 /// 一条候选的量距结果：距离 + 两个端点（尺寸就画在这两点之间）。
 #[derive(Debug, Clone, PartialEq)]
@@ -353,7 +341,6 @@ pub struct Measured {
 }
 
 /// 两个盒的最近点对：逐轴取朝向对方的那个面；某轴上两盒重叠就取重叠区间的中点，
-/// 让标注落在两盒真正贴近的地方，而不是永远跑到角上。
 pub fn aabb_aabb_nearest(source: &Aabb, target: &Aabb) -> (Vec3, Vec3) {
     let mut from = [0.0f32; 3];
     let mut to = [0.0f32; 3];
@@ -392,8 +379,54 @@ fn to_surface(measured: Measured, pipe_radius_mm: f32) -> Measured {
     }
 }
 
-fn measure(center: &Center, target: &Aabb) -> Measured {
+fn segment_radius_mm(segment: &CenterlineSegment, fallback_od: Option<f32>) -> f32 {
+    segment
+        .outside_diameter_mm
+        .or(fallback_od)
+        .filter(|od| od.is_finite() && *od > 0.0)
+        .unwrap_or(0.0)
+        * 0.5
+}
+
+fn measure(center: &Center, target: &Aabb, surface: bool) -> Measured {
     match &center.centerline {
+        Some(centerline) if surface => {
+            let mut best: Option<(f32, u32, String, Measured)> = None;
+            for (idx, segment) in centerline.segments.iter().enumerate() {
+                let nearest = segment_aabb_nearest(idx, segment, target);
+                let radius = segment_radius_mm(segment, centerline.outside_diameter_mm);
+                let raw_measured = Measured {
+                    distance_mm: nearest.distance,
+                    intersects: nearest.intersects,
+                    source_point: nearest.source_point,
+                    target_point: nearest.target_point,
+                    segment_refno: Some(segment.refno.clone()),
+                    segment_order: Some(segment.order),
+                };
+                let signed = if nearest.intersects {
+                    -radius
+                } else {
+                    nearest.distance - radius
+                };
+                let surfaced = if radius > 0.0 {
+                    to_surface(raw_measured, radius)
+                } else {
+                    raw_measured
+                };
+                let better = best.as_ref().is_none_or(|(best_signed, best_ord, best_ref, _)| {
+                    signed
+                        .total_cmp(best_signed)
+                        .then_with(|| segment.order.cmp(best_ord))
+                        .then_with(|| segment.refno.cmp(best_ref))
+                        .is_lt()
+                });
+                if better {
+                    best = Some((signed, segment.order, segment.refno.clone(), surfaced));
+                }
+            }
+            best.expect("走廊至少有一段（BranCenterline::from_branch 保证）")
+                .3
+        }
         Some(centerline) => {
             let nearest = centerline_aabb_nearest(&centerline.segments, target)
                 .expect("走廊至少有一段（BranCenterline::from_branch 保证）");
@@ -428,39 +461,73 @@ fn measure(center: &Center, target: &Aabb) -> Measured {
 pub(crate) use aios_surface_clearance::vertical_z_gap;
 
 /// `vertical_nouns` 命中候选的量距：只量 Z 向高差，不看三维最近点（楼板类板面是水平的，
-/// 三维最近距会量到板边侧棱，不是设计要的「管底到板面净高」）。
-///
-/// - 取源（中心线 / 源盒）XY 投影上离目标 XY 矩形最近的那一点 P：目标盒的 Z 拉成 ±∞ 后
-///   `centerline_aabb_nearest` / `aabb_aabb_nearest` 退化成「只看 XY 最近点」，顺带给出
-///   P 是否落在目标 XY 矩形内（`intersects` → `xy_inside`）；
-/// - Z 向把源看成一个区间：中心线管是 `[p.z − r, p.z + r]`（r 为管半径，`surface=1` 才有，
-///   否则 r=0、量的是中心线到板面的高差），盒源是 `[mins.z, maxs.z]`；目标板是 `[mins.z, maxs.z]`；
-/// - 区间不重叠回正 gap（管上方→管底对板顶、管下方→管顶对板底），重叠且 XY 相交才是真相交——
-///   板边旁的高差为零只算「同一标高」，不算相交（照标高差口径）；
-/// - 标注线画在 P 的正上/下方：两端点同 XY，源端在源侧面 z、目标端在板面 z（悬空对板边）；
-///   Z 区间套叠（高差为 0）时两端点压到同一个标高——零长度点位，不画假长线。
-fn measure_vertical(center: &Center, target: &Aabb, pipe_radius_mm: Option<f32>) -> Measured {
+fn measure_vertical(center: &Center, target: &Aabb, surface: bool) -> Measured {
     let xy_target = Aabb::new(
         Point::new(target.mins.x, target.mins.y, f32::NEG_INFINITY),
         Point::new(target.maxs.x, target.maxs.y, f32::INFINITY),
     );
-    let (px, py, src_lo, src_hi, xy_inside, segment_refno, segment_order) = match &center.centerline
-    {
+    match &center.centerline {
+        Some(centerline) if surface => {
+            let mut best: Option<(bool, bool, f32, f32, u32, String, Measured)> = None;
+            for (idx, segment) in centerline.segments.iter().enumerate() {
+                let nearest = segment_aabb_nearest(idx, segment, &xy_target);
+                let p = nearest.source_point;
+                let xy_inside = nearest.intersects;
+                let xy_dist = nearest.distance;
+                let r = segment_radius_mm(segment, centerline.outside_diameter_mm);
+                let (distance_mm, z_overlap, src_face, tgt_face) =
+                    vertical_z_gap(p.z - r, p.z + r, target.mins.z, target.maxs.z);
+                let intersects = xy_inside && z_overlap;
+                let candidate = Measured {
+                    distance_mm,
+                    intersects,
+                    source_point: Vec3::new(p.x, p.y, src_face),
+                    target_point: Vec3::new(p.x, p.y, tgt_face),
+                    segment_refno: Some(segment.refno.clone()),
+                    segment_order: Some(segment.order),
+                };
+                let better = best.as_ref().is_none_or(
+                    |(b_inter, b_inside, b_xy_dist, b_dist, b_ord, b_ref, _)| {
+                        (!intersects)
+                            .cmp(&(!*b_inter))
+                            .then_with(|| (!xy_inside).cmp(&(!*b_inside)))
+                            .then_with(|| xy_dist.total_cmp(b_xy_dist))
+                            .then_with(|| distance_mm.total_cmp(b_dist))
+                            .then_with(|| segment.order.cmp(b_ord))
+                            .then_with(|| segment.refno.cmp(b_ref))
+                            .is_lt()
+                    },
+                );
+                if better {
+                    best = Some((
+                        intersects,
+                        xy_inside,
+                        xy_dist,
+                        distance_mm,
+                        segment.order,
+                        segment.refno.clone(),
+                        candidate,
+                    ));
+                }
+            }
+            best.expect("走廊至少有一段（BranCenterline::from_branch 保证）")
+                .6
+        }
         Some(centerline) => {
             let nearest = centerline_aabb_nearest(&centerline.segments, &xy_target)
                 .expect("走廊至少有一段（BranCenterline::from_branch 保证）");
             let segment = &centerline.segments[nearest.segment_index];
             let p = nearest.source_point;
-            let r = pipe_radius_mm.unwrap_or(0.0);
-            (
-                p.x,
-                p.y,
-                p.z - r,
-                p.z + r,
-                nearest.intersects,
-                Some(segment.refno.clone()),
-                Some(segment.order),
-            )
+            let (distance_mm, z_overlap, src_face, tgt_face) =
+                vertical_z_gap(p.z, p.z, target.mins.z, target.maxs.z);
+            Measured {
+                distance_mm,
+                intersects: nearest.intersects && z_overlap,
+                source_point: Vec3::new(p.x, p.y, src_face),
+                target_point: Vec3::new(p.x, p.y, tgt_face),
+                segment_refno: Some(segment.refno.clone()),
+                segment_order: Some(segment.order),
+            }
         }
         None => {
             let source = center
@@ -468,32 +535,21 @@ fn measure_vertical(center: &Center, target: &Aabb, pipe_radius_mm: Option<f32>)
                 .unwrap_or_else(|| Aabb::new(center.point, center.point));
             let (from, to) = aabb_aabb_nearest(&source, &xy_target);
             let xy_overlap = from.x == to.x && from.y == to.y;
-            (
-                from.x,
-                from.y,
-                source.mins.z,
-                source.maxs.z,
-                xy_overlap,
-                None,
-                None,
-            )
+            let (distance_mm, z_overlap, src_face, tgt_face) =
+                vertical_z_gap(source.mins.z, source.maxs.z, target.mins.z, target.maxs.z);
+            Measured {
+                distance_mm,
+                intersects: xy_overlap && z_overlap,
+                source_point: Vec3::new(from.x, from.y, src_face),
+                target_point: Vec3::new(from.x, from.y, tgt_face),
+                segment_refno: None,
+                segment_order: None,
+            }
         }
-    };
-    let (distance_mm, z_overlap, src_face, tgt_face) =
-        vertical_z_gap(src_lo, src_hi, target.mins.z, target.maxs.z);
-    Measured {
-        distance_mm,
-        intersects: xy_inside && z_overlap,
-        source_point: Vec3::new(px, py, src_face),
-        target_point: Vec3::new(px, py, tgt_face),
-        segment_refno,
-        segment_order,
     }
 }
 
-// ---------------------------------------------------------------------------
 // 响应
-// ---------------------------------------------------------------------------
 
 pub use aios_rule_check::{AabbJson, PointJson};
 
@@ -705,11 +761,18 @@ pub fn assemble_clearance(
         },
     };
 
-    // 扣外径只在中心线模式下成立，且要真有外径。
+    // 扣外径只在中心线模式下成立，且至少要有一段或分支给出可用外径。
     let pipe_radius_mm = if params.surface {
         match (&scan.center.centerline, params.source_mode) {
             (Some(centerline), SourceMode::BranCenterline) => {
-                match centerline.outside_diameter_mm {
+                let first_od = centerline.outside_diameter_mm.or_else(|| {
+                    centerline
+                        .segments
+                        .iter()
+                        .find_map(|segment| segment.outside_diameter_mm)
+                        .filter(|od| *od > 0.0)
+                });
+                match first_od {
                     Some(od) if od > 0.0 => Some(od / 2.0),
                     _ => {
                         warnings.push(
@@ -729,6 +792,7 @@ pub fn assemble_clearance(
     } else {
         None
     };
+    let surface_active = pipe_radius_mm.is_some();
 
     let mut noun_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut passed: Vec<(String, CandidateJson)> = Vec::new();
@@ -767,14 +831,9 @@ pub fn assemble_clearance(
 
         let vertical = params.vertical_nouns.contains(&noun);
         let measured = if vertical {
-            // 垂直口径内部自己扣半径（沿 Z 推区间，不走 to_surface 的连线推法）
-            measure_vertical(&scan.center, &entry.aabb, pipe_radius_mm)
+            measure_vertical(&scan.center, &entry.aabb, surface_active)
         } else {
-            let mut measured = measure(&scan.center, &entry.aabb);
-            if let Some(pipe_radius_mm) = pipe_radius_mm {
-                measured = to_surface(measured, pipe_radius_mm);
-            }
-            measured
+            measure(&scan.center, &entry.aabb, surface_active)
         };
         let vector = measured.target_point - measured.source_point;
         *noun_counts.entry(noun.clone()).or_default() += 1;
@@ -894,9 +953,6 @@ pub fn assemble_clearance(
 }
 
 /// 分桶（与 legacy 同语义）：
-/// - `target_groups`：一组一桶、桶序照请求里的组序；**空桶保留**并记一条 warning——「查了但没有」
-///   与「压根没查」对前端是两回事。
-/// - `noun`：出现过的每个 NOUN 一桶，桶序按各桶最近距离、再按 NOUN 名；没有空桶。
 fn bucket(
     passed: Vec<(String, CandidateJson)>,
     params: &ClearanceParams,
@@ -1014,6 +1070,7 @@ mod tests {
                 order: 0,
                 start: [0.0, 0.0, 0.0].into(),
                 end: [1000.0, 0.0, 0.0].into(),
+                outside_diameter_mm: None,
             }],
             member_refnos: HashSet::from([refno(60)]),
             outside_diameter_mm: Some(200.0),
@@ -1021,7 +1078,6 @@ mod tests {
         }
     }
 
-    /// 墙在 y=+500、柱在 y=-800、另有一根被 exclude 的焊缝与一个不在任何目标里的泵。
     fn tree() -> AccelerationTree {
         AccelerationTree::load(vec![
             entry(1, "BRAN", [0.0, -100.0, -100.0], [1000.0, 100.0, 100.0]),
@@ -1113,8 +1169,6 @@ mod tests {
         assemble_clearance(scan, &params, table)
     }
 
-    /// 垂直距场景的树：走廊同 [`tree`]，三块楼板分别在管上方罩住 XY / 管下方且 XY 不相交 /
-    /// 与管同标高穿透，另加一堵普通墙供「混合口径」断言。FLOOR 用 `70/71/72`。
     fn vertical_tree() -> AccelerationTree {
         AccelerationTree::load(vec![
             entry(1, "BRAN", [0.0, -100.0, -100.0], [1000.0, 100.0, 100.0]),
@@ -1178,7 +1232,6 @@ mod tests {
                 },
             ]
         );
-
         let named = params(&[
             ("target_nouns", " suppo , equi ,,"),
             ("max_per_group", "999"),
@@ -1216,15 +1269,10 @@ mod tests {
         assert_eq!(response.source.segment_count, Some(1));
         assert_eq!(response.source.outside_diameter_mm, Some(200.0));
         assert!(response.debug.is_none(), "没要 debug 就不出这一块");
-
         let wall = group(&response, "wall");
         assert_eq!(wall.candidates.len(), 1, "max_per_group 缺省 1");
         let nearest = &wall.candidates[0];
-        assert_eq!(
-            nearest.refno,
-            refno(10).to_string(),
-            "500 的墙比 900 的板近"
-        );
+        assert_eq!(nearest.refno, refno(10).to_string(), "500 的墙比 900 的板近");
         assert_eq!(nearest.distance_mm, 500.0);
         assert!(!nearest.intersects);
         assert_eq!(nearest.dbnum, Some(24383));
@@ -1233,16 +1281,10 @@ mod tests {
         assert_eq!(nearest.annotation.label_mm, 500.0);
         assert_eq!(nearest.nearest.vector.dy, 500.0);
         assert_eq!(nearest.nearest.source_segment_order, Some(0));
-        assert!(
-            nearest.nearest.source_segment_refno.contains('~'),
-            "隐式管身那一段"
-        );
-
+        assert!(nearest.nearest.source_segment_refno.contains('~'), "隐式管身那一段");
         let column = group(&response, "column");
         assert_eq!(column.candidates[0].refno, refno(20).to_string());
         assert_eq!(column.candidates[0].distance_mm, 700.0);
-
-        // noun_counts 是截断之前的计数：墙组两条都算上。
         assert_eq!(
             response.noun_counts,
             BTreeMap::from([
@@ -1251,12 +1293,7 @@ mod tests {
                 ("COLU".to_string(), 1),
             ])
         );
-        assert_eq!(
-            response.warnings.len(),
-            1,
-            "只有近似口径那一条: {:?}",
-            response.warnings
-        );
+        assert_eq!(response.warnings.len(), 1, "只有近似口径那一条: {:?}", response.warnings);
         assert!(response.warnings[0].starts_with("approximate_aabb: "));
         assert_eq!(
             response.query_bbox.unwrap().min.y,
@@ -1350,8 +1387,6 @@ mod tests {
         assert_eq!(wall.annotation.start_point.y, 100.0, "起点推到管外表面");
         assert_eq!(wall.annotation.end_point.y, 500.0);
         assert_eq!(wall.annotation.label_mm, 400.0);
-
-        // 整盒模式下 surface 无意义：出声并照常按中心线以外的口径答。
         let boxed = answer(
             &[
                 ("target_groups", "wall"),
@@ -1401,7 +1436,6 @@ mod tests {
         assert_eq!(same.resolved_filters.dbnums, Some(vec![24381]));
         assert!(!same.noun_counts.contains_key("WALL"));
 
-        // 源的库号答不出：退回不限并出声。
         let unknown = answer(
             &[("group_by", "noun"), ("scope", "same_dbnum")],
             &attrs(&[]),
@@ -1438,10 +1472,7 @@ mod tests {
         );
 
         let surface = answer(&[("target_groups", "wall"), ("surface", "1")], &attrs(&[]));
-        assert_eq!(
-            surface.accuracy_class, ACCURACY_APPROXIMATE_AABB,
-            "扣了外径目标侧仍是盒"
-        );
+        assert_eq!(surface.accuracy_class, ACCURACY_APPROXIMATE_AABB, "扣了外径目标侧仍是盒");
         assert_eq!(surface.geometry_inputs.source_radius_mm, Some(100.0));
         assert!(
             surface
@@ -1452,7 +1483,6 @@ mod tests {
             "{:?}",
             surface.warnings
         );
-
         let boxed = answer(
             &[("target_groups", "wall"), ("source_mode", "aabb")],
             &attrs(&[]),
@@ -1483,7 +1513,6 @@ mod tests {
             json["geometry_inputs"]["insulation_mm"],
             serde_json::Value::Null
         );
-
         let mut unversioned = answer(
             &[("target_groups", "wall"), ("source_mode", "aabb")],
             &attrs(&[]),
@@ -1526,14 +1555,8 @@ mod tests {
 
     #[test]
     fn vertical_nouns_parse_uppercase_dedup_and_echo() {
-        let parsed = params(&[
-            ("target_groups", "wall"),
-            ("vertical_nouns", " floor ,FLOOR, sctn ,"),
-        ]);
-        assert_eq!(
-            parsed.vertical_nouns,
-            BTreeSet::from(["FLOOR".to_string(), "SCTN".to_string()])
-        );
+        let parsed = params(&[("target_groups", "wall"), ("vertical_nouns", " floor ,FLOOR, sctn ,"),]);
+        assert_eq!(parsed.vertical_nouns, BTreeSet::from(["FLOOR".to_string(), "SCTN".to_string()]));
         let response = answer_on(
             vertical_tree(),
             &[
@@ -1546,8 +1569,6 @@ mod tests {
         assert_eq!(response.resolved_filters.vertical_nouns, vec!["FLOOR"]);
     }
 
-    /// 楼板在管上方、XY 罩住走廊：量的是管顶（surface=1 时管皮）到板底的竖直净距，
-    /// 标注线两端点同 XY、纯 Z 向。
     #[test]
     fn vertical_floor_above_measures_pipe_top_to_slab_bottom() {
         let floors = vertical_floors(&[]);
@@ -1556,25 +1577,15 @@ mod tests {
             .find(|candidate| candidate.refno == refno(70).to_string())
             .expect("上方楼板在桶里");
         assert!(above.vertical, "命中 vertical_nouns 要标记");
-        // 管中心 z=0（不扣径），板底 800 → 800，不是 3D 最近距。
         assert_eq!(above.distance_mm, 800.0);
         assert!(!above.intersects);
         assert_eq!(above.annotation.label_mm, 800.0);
         assert_eq!(above.annotation.start_point.z, 0.0, "源端在管中心线");
         assert_eq!(above.annotation.end_point.z, 800.0, "目标端在板底");
-        assert_eq!(
-            above.annotation.start_point.x, above.annotation.end_point.x,
-            "竖直线：两端点同 x"
-        );
-        assert_eq!(
-            above.annotation.start_point.y, above.annotation.end_point.y,
-            "竖直线：两端点同 y"
-        );
+        assert_eq!(above.annotation.start_point.x, above.annotation.end_point.x, "竖直线：两端点同 x");
+        assert_eq!(above.annotation.start_point.y, above.annotation.end_point.y, "竖直线：两端点同 y");
         assert_eq!(above.nearest.vector.dz, 800.0);
-        assert_eq!(
-            (above.nearest.vector.dx, above.nearest.vector.dy),
-            (0.0, 0.0)
-        );
+        assert_eq!((above.nearest.vector.dx, above.nearest.vector.dy), (0.0, 0.0));
     }
 
     /// `surface=1` 时半径沿 Z 推：上方楼板量管顶（z=+100）到板底；下方楼板量管底到板顶。
@@ -1588,7 +1599,6 @@ mod tests {
         assert_eq!(above.distance_mm, 700.0, "800 - 半径 100");
         assert_eq!(above.annotation.start_point.z, 100.0, "源端推到管顶皮");
         assert_eq!(above.annotation.end_point.z, 800.0);
-
         let below = floors
             .iter()
             .find(|candidate| candidate.refno == refno(71).to_string())
@@ -1601,8 +1611,6 @@ mod tests {
         assert_eq!(below.nearest.vector.dz, -900.0, "向下");
     }
 
-    /// XY 不相交也照标高差：下方楼板在走廊尽头之外，标注竖在走廊上离它最近的那一点，
-    /// 目标端悬空对板边标高。
     #[test]
     fn vertical_floor_beside_the_run_still_reports_elevation_gap() {
         let below = vertical_floors(&[])
@@ -1616,7 +1624,6 @@ mod tests {
         assert_eq!(below.annotation.end_point.z, -1000.0);
     }
 
-    /// 板与管同标高且 XY 罩住：z 区间套叠 + XY 内包才是真相交。
     #[test]
     fn vertical_floor_at_the_same_elevation_intersects() {
         let same = vertical_floors(&[])
@@ -1625,12 +1632,7 @@ mod tests {
             .unwrap();
         assert_eq!(same.distance_mm, 0.0);
         assert!(same.intersects, "z 套叠 + XY 罩住 = 穿透");
-        assert_eq!(
-            same.annotation.start_point, same.annotation.end_point,
-            "高差为 0 的标注必须是零长度点位，不能画两对脸面那么长的假线"
-        );
-
-        // 对照：同一块 XY 不相交的楼板即使 z 套叠也不算相交（z[-500,500] 换成悬空楼下）。
+        assert_eq!(same.annotation.start_point, same.annotation.end_point, "高差为 0 的标注必须是零长度点位，不能画两对脸面那么长的假线");
         let floors_only_miss = answer_on(
             AccelerationTree::load(vec![
                 entry(1, "BRAN", [0.0, -100.0, -100.0], [1000.0, 100.0, 100.0]),
@@ -1652,14 +1654,9 @@ mod tests {
         let miss = &group(&floors_only_miss, "FLOOR").candidates[0];
         assert_eq!(miss.distance_mm, 0.0, "z 套叠，标高差为 0");
         assert!(!miss.intersects, "XY 不相交只是同标高，不是穿透");
-        assert_eq!(
-            miss.annotation.start_point, miss.annotation.end_point,
-            "同标高的标注同样是零长度点位"
-        );
+        assert_eq!(miss.annotation.start_point, miss.annotation.end_point, "同标高的标注同样是零长度点位");
     }
 
-    /// 回归：z 区间套叠时两端点必须压到同一个标高（源的对脸面，必也落在目标区间内），
-    /// 否则画出「两对脸面那么长、标注却写 0mm」的假净距线。
     #[test]
     fn vertical_z_gap_overlap_collapses_to_a_single_elevation() {
         // 源中点更高（2150 > 1800）：对脸面是源底面 2000——落在目标 [0,3600] 内。
@@ -1667,7 +1664,6 @@ mod tests {
             vertical_z_gap(2000.0, 2300.0, 0.0, 3600.0),
             (0.0, true, 2000.0, 2000.0)
         );
-        // 源中点更高（3093.75 > 1800）：取源底面 2187.5——同样落在目标 [0,3600] 内。
         assert_eq!(
             vertical_z_gap(2187.5, 4000.0, 0.0, 3600.0),
             (0.0, true, 2187.5, 2187.5)
@@ -1677,7 +1673,6 @@ mod tests {
             vertical_z_gap(0.0, 1000.0, 500.0, 2000.0),
             (0.0, true, 1000.0, 1000.0)
         );
-        // 不重叠的正 gap 不受影响。
         assert_eq!(
             vertical_z_gap(2000.0, 2300.0, 3000.0, 3600.0),
             (700.0, false, 2300.0, 3000.0)
@@ -1688,7 +1683,6 @@ mod tests {
         );
     }
 
-    /// 同一响应里普通候选仍走三维最近距：墙 `10` 不按垂直口径（横向 500，扣半径后 400）。
     #[test]
     fn non_vertical_nouns_keep_the_3d_measurement_in_a_mixed_response() {
         let response = answer_on(
@@ -1707,7 +1701,6 @@ mod tests {
         assert_eq!(wall.distance_mm, 400.0);
         assert_eq!(wall.annotation.start_point.y, 100.0);
         assert_eq!(wall.annotation.end_point.y, 500.0);
-        // 同桶里的楼板仍按垂直口径。
         assert!(
             group(&response, "FLOOR")
                 .candidates
@@ -1716,16 +1709,13 @@ mod tests {
         );
     }
 
-    /// 源码钉：走廊与候选都由 `spatial_query` 在它那一把读锁里取，本模块不碰全局树、不取串行锁。
     /// 被禁的字面量用 `concat!` 拼——`aabb_tree.rs` 的写点白名单扫描是整文件 `contains`，
-    /// 写成整词会把本文件误判成一个新写点。
     #[test]
     fn clearance_never_touches_the_global_tree_directly() {
         let source = include_str!("spatial_clearance.rs");
         let body = source
             .split_once("#[cfg(test)]")
-            .expect("tests module follows the implementation")
-            .0;
+            .expect("tests module follows the implementation").0;
         for forbidden in [
             concat!("GLOBAL_AABB_TREE", ".read()"),
             concat!("GLOBAL_AABB_TREE", ".write()"),
@@ -1740,6 +1730,103 @@ mod tests {
             body.matches(".await").count(),
             1,
             "只在 nearest_clearance 里等那一次扫描"
+        );
+    }
+
+    #[test]
+    fn repro_varying_od_bran_surface_clearance_uses_each_segment_od() {
+        let branch: plant_mbd::BranchQueryResult = serde_json::from_value(serde_json::json!({
+            "branch_refno": "4000000012_1",
+            "members": [
+                {
+                    "refno": "4000000012_60~4000000012_61",
+                    "owner_refno": "4000000012_1",
+                    "start": [0.0, 0.0, 0.0],
+                    "end": [500.0, 0.0, 0.0],
+                    "order": 0,
+                    "outside_diameter": 400.0
+                },
+                {
+                    "refno": "4000000012_61~4000000012_62",
+                    "owner_refno": "4000000012_1",
+                    "start": [500.0, 0.0, 0.0],
+                    "end": [1200.0, 0.0, 0.0],
+                    "order": 1,
+                    "outside_diameter": 100.0
+                }
+            ]
+        }))
+        .expect("branch json");
+        let line = BranCenterline::from_branch(refno(1), &branch).expect("varying od line");
+
+        let run_case = |tree: AccelerationTree| {
+            let p = params(&[
+                ("group_by", "noun"),
+                ("target_nouns", "wall"),
+                ("surface", "1"),
+                ("max_per_group", "5"),
+            ]);
+            let scan = spatial_query::scan_tree(
+                &tree,
+                SpatialTreeState::Ready,
+                &p.to_spatial_query(),
+                Some(&line),
+                &ModelMemoryStore::default(),
+            )
+            .expect("scan");
+            assemble_clearance(scan, &p, &attrs(&[]))
+        };
+
+        let thin_near_tree = AccelerationTree::load(vec![
+            entry(1, "BRAN", [0.0, -200.0, -200.0], [1200.0, 200.0, 200.0]),
+            entry(10, "WALL", [900.0, 250.0, -500.0], [1100.0, 350.0, 500.0]),
+        ]);
+        let r1 = run_case(thin_near_tree);
+        let c1 = &group(&r1, "WALL").candidates[0];
+        assert!(
+            (c1.distance_mm - 200.0).abs() <= 0.1,
+            "segment 1 has OD=100mm (r=50mm), expected 250-50=200mm, got {}mm",
+            c1.distance_mm,
+        );
+
+        let competing_tree = AccelerationTree::load(vec![
+            entry(1, "BRAN", [0.0, -200.0, -200.0], [1200.0, 200.0, 200.0]),
+            entry(11, "WALL", [100.0, 260.0, -500.0], [300.0, 360.0, 500.0]),
+            entry(12, "WALL", [800.0, 250.0, -500.0], [1000.0, 350.0, 500.0]),
+        ]);
+        let r2 = run_case(competing_tree);
+        let c2 = &group(&r2, "WALL").candidates[0];
+        assert!(
+            (c2.distance_mm - 60.0).abs() <= 0.1,
+            "thick segment (OD=400, center=260, surface=60) is closer than thin segment (surface=200), got {}mm (refno={})",
+            c2.distance_mm,
+            c2.refno,
+        );
+
+        let vertical_varying_tree = AccelerationTree::load(vec![
+            entry(1, "BRAN", [0.0, -200.0, -200.0], [1200.0, 200.0, 200.0]),
+            entry(13, "FLOOR", [800.0, -100.0, -350.0], [1000.0, 100.0, -250.0]),
+        ]);
+        let p_vert = params(&[
+            ("group_by", "noun"),
+            ("target_nouns", "floor"),
+            ("vertical_nouns", "floor"),
+            ("surface", "1"),
+        ]);
+        let scan_vert = spatial_query::scan_tree(
+            &vertical_varying_tree,
+            SpatialTreeState::Ready,
+            &p_vert.to_spatial_query(),
+            Some(&line),
+            &ModelMemoryStore::default(),
+        )
+        .expect("scan vertical");
+        let r_vert = assemble_clearance(scan_vert, &p_vert, &attrs(&[]));
+        let c_vert = &group(&r_vert, "FLOOR").candidates[0];
+        assert!(
+            (c_vert.distance_mm - 200.0).abs() <= 0.1,
+            "vertical thin segment (OD=100, r=50) over floor z=[-350,-250] should be 250-50=200mm, got {}mm",
+            c_vert.distance_mm,
         );
     }
 }

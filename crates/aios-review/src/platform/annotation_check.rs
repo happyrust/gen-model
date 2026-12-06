@@ -1,21 +1,12 @@
 //! 批注闸门（`POST /api/review/annotations/check` 与 workflow verify/sync 内部复用；
 //! 旧端 `platform_api/annotation_check.rs` 逐字搬入）。
-//!
 //! 对外符号 `AnnotationCheckOptions` / `AnnotationCheckResult` / `annotation_check_failed_response` /
 //! `build_annotation_check_context` / `evaluate_annotation_check` 被 `tasks.rs`（T2）依赖，签名不动。
-//!
-//! 与旧端的差异：
-//! - SDK：行结构体去掉 `SurrealValue` derive，record id / datetime 用 `surrealdb::sql::{Thing, Datetime}`；
 //! - 旧端两处 `response.take(0).unwrap_or_default()` 会把反序列化失败吞成「没有批注」——对一个
-//!   放行闸门来说这是最坏的静默失效（宪法 III），这里改为显式上抛 500，错误文本带上原因。
 
 use std::collections::{HashMap, HashSet};
 
-use axum::{
-    Json,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-};
+use axum::{ Json, http::{HeaderMap, StatusCode}, response::IntoResponse, };
 use log::warn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -165,11 +156,7 @@ pub fn build_annotation_check_context(
     form_id: impl Into<String>,
     current_node: impl Into<String>,
 ) -> AnnotationCheckContext {
-    AnnotationCheckContext {
-        task_id: task_id.into(),
-        form_id: form_id.into(),
-        current_node: current_node.into(),
-    }
+    AnnotationCheckContext { task_id: task_id.into(), form_id: form_id.into(), current_node: current_node.into(), }
 }
 
 pub async fn check_annotations_handler(
@@ -265,10 +252,7 @@ fn authenticate_annotation_check(
         return verify_s2s_token(token);
     }
 
-    Err((
-        StatusCode::UNAUTHORIZED,
-        "缺少有效的校审身份凭证".to_string(),
-    ))
+    Err((StatusCode::UNAUTHORIZED, "缺少有效的校审身份凭证".to_string()))
 }
 
 pub async fn resolve_annotation_check_context(
@@ -290,18 +274,12 @@ pub async fn resolve_annotation_check_context(
             let task_context = find_annotation_check_task_by_id(task_id)
                 .await?
                 .ok_or_else(|| {
-                    (
-                        StatusCode::NOT_FOUND,
-                        format!("task_id={} 未找到活动 review task", task_id),
-                    )
+                    (StatusCode::NOT_FOUND, format!("task_id={} 未找到活动 review task", task_id))
                 })?;
             if task_context.form_id != form_id {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    format!(
-                        "task_id={} 与 form_id={} 不匹配（实际 form_id={}）",
-                        task_id, form_id, task_context.form_id
-                    ),
+                    format!("task_id={} 与 form_id={} 不匹配（实际 form_id={}）", task_id, form_id, task_context.form_id),
                 ));
             }
             Ok(task_context)
@@ -310,32 +288,19 @@ pub async fn resolve_annotation_check_context(
             find_annotation_check_task_by_id(task_id)
                 .await?
                 .ok_or_else(|| {
-                    (
-                        StatusCode::NOT_FOUND,
-                        format!("task_id={} 未找到活动 review task", task_id),
-                    )
+                    (StatusCode::NOT_FOUND, format!("task_id={} 未找到活动 review task", task_id))
                 })
         }
         (None, Some(form_id)) => {
             let task = find_task_by_form_id(form_id)
                 .await
                 .map_err(|error| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("查询任务失败: {}", error),
-                    )
+                    (StatusCode::INTERNAL_SERVER_ERROR, format!("查询任务失败: {}", error))
                 })?
                 .ok_or_else(|| {
-                    (
-                        StatusCode::NOT_FOUND,
-                        format!("form_id={} 未找到活动 review task", form_id),
-                    )
+                    (StatusCode::NOT_FOUND, format!("form_id={} 未找到活动 review task", form_id))
                 })?;
-            Ok(AnnotationCheckContext {
-                task_id: task.id,
-                form_id: task.form_id,
-                current_node: task.current_node,
-            })
+            Ok(AnnotationCheckContext { task_id: task.id, form_id: task.form_id, current_node: task.current_node, })
         }
         (None, None) => Err((
             StatusCode::BAD_REQUEST,
@@ -354,10 +319,7 @@ pub async fn evaluate_annotation_check(
     let current_node = resolve_effective_current_node(context, options.current_node.as_deref())?;
     let annotations = load_effective_annotations(context, &included_types).await?;
 
-    let mut summary = AnnotationCheckSummary {
-        total: annotations.len(),
-        ..AnnotationCheckSummary::default()
-    };
+    let mut summary = AnnotationCheckSummary { total: annotations.len(),..AnnotationCheckSummary::default() };
     for annotation in &annotations {
         match annotation.state {
             AnnotationGateState::Open => summary.open += 1,
@@ -368,8 +330,7 @@ pub async fn evaluate_annotation_check(
     }
 
     let blockers = build_annotation_check_blockers(&annotations);
-    let (passed, recommended_action, message) =
-        evaluate_annotation_gate_decision(&current_node, intent, &summary)?;
+    let (passed, recommended_action, message) = evaluate_annotation_gate_decision(&current_node, intent, &summary)?;
 
     Ok(AnnotationCheckResult {
         passed,
@@ -382,15 +343,9 @@ pub async fn evaluate_annotation_check(
 }
 
 /// Annotation gate 的 action-aware 检查策略。
-///
-/// 与 `SyncWorkflowRequest::action` 一一对应，由 verify/sync handler 把当前
-/// action 翻译成 intent 后传入。`SubmitNext` 是历史调用方（独立 annotation_check
-/// HTTP endpoint）使用的「按 current_node 自动推荐」语义，等价于 v3 之前的
-/// 唯一行为，仅作向后兼容保留。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationCheckIntent {
     /// `action = "active"`：sj 节点送审，要求所有批注都已被回复（open == 0）。
-    /// 允许 pending / approved / rejected 共存——"回复过"即可。
     ActiveSubmit,
     /// `action = "agree"`：jd/sh/pz 节点通过到下一节点，要求 0 open / 0 rejected /
     /// 0 pending。出现 rejected 时 recommended_action = "return"，出现 pending
@@ -401,7 +356,6 @@ pub enum AnnotationCheckIntent {
     ReturnReject,
     /// 历史 `intent = "submit_next"`：按 current_node 推荐（行为同 v3 之前）。
     /// 仅 `/api/review/annotations/check` HTTP endpoint 与未指定 intent 的旧调用
-    /// 走这条；workflow verify/sync 内部不再使用。
     SubmitNext,
 }
 
@@ -417,9 +371,7 @@ impl AnnotationCheckIntent {
     }
 }
 
-fn parse_annotation_check_intent(
-    intent: Option<&str>,
-) -> Result<AnnotationCheckIntent, (StatusCode, String)> {
+fn parse_annotation_check_intent(intent: Option<&str>) -> Result<AnnotationCheckIntent, (StatusCode, String)> {
     let normalized = intent.unwrap_or("submit_next").trim().to_lowercase();
     match normalized.as_str() {
         "" | "submit_next" => Ok(AnnotationCheckIntent::SubmitNext),
@@ -433,9 +385,7 @@ fn parse_annotation_check_intent(
     }
 }
 
-fn resolve_included_types(
-    included_types: Option<&[String]>,
-) -> Result<HashSet<String>, (StatusCode, String)> {
+fn resolve_included_types(included_types: Option<&[String]>) -> Result<HashSet<String>, (StatusCode, String)> {
     let raw_types = included_types
         .filter(|types| !types.is_empty())
         .map(|types| {
@@ -455,10 +405,7 @@ fn resolve_included_types(
     let mut resolved = HashSet::new();
     for annotation_type in raw_types {
         if !SUPPORTED_ANNOTATION_TYPES.contains(&annotation_type.as_str()) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("annotation check 暂不支持类型: {}", annotation_type),
-            ));
+            return Err((StatusCode::BAD_REQUEST, format!("annotation check 暂不支持类型: {}", annotation_type)));
         }
         resolved.insert(annotation_type);
     }
@@ -471,27 +418,18 @@ fn resolve_effective_current_node(
 ) -> Result<String, (StatusCode, String)> {
     let resolved_node = normalize_node_code(&context.current_node);
     if !is_supported_workflow_node(&resolved_node) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("任务当前节点不合法: {}", context.current_node),
-        ));
+        return Err((StatusCode::BAD_REQUEST, format!("任务当前节点不合法: {}", context.current_node)));
     }
 
     if let Some(override_value) = current_node_override {
         let override_node = normalize_node_code(override_value);
         if !is_supported_workflow_node(&override_node) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("current_node 不合法: {}", override_value),
-            ));
+            return Err((StatusCode::BAD_REQUEST, format!("current_node 不合法: {}", override_value)));
         }
         if override_node != resolved_node {
             return Err((
                 StatusCode::BAD_REQUEST,
-                format!(
-                    "current_node={} 与任务当前节点 {} 不一致",
-                    override_node, resolved_node
-                ),
+                format!("current_node={} 与任务当前节点 {} 不一致", override_node, resolved_node),
             ));
         }
     }
@@ -499,13 +437,9 @@ fn resolve_effective_current_node(
     Ok(resolved_node)
 }
 
-fn normalize_node_code(value: &str) -> String {
-    value.trim().to_lowercase()
-}
+fn normalize_node_code(value: &str) -> String { value.trim().to_lowercase() }
 
-fn is_supported_workflow_node(node: &str) -> bool {
-    matches!(node, "sj" | "jd" | "sh" | "pz")
-}
+fn is_supported_workflow_node(node: &str) -> bool { matches!(node, "sj" | "jd" | "sh" | "pz") }
 
 fn evaluate_annotation_gate_decision(
     current_node: &str,
@@ -513,10 +447,7 @@ fn evaluate_annotation_gate_decision(
     summary: &AnnotationCheckSummary,
 ) -> Result<(bool, &'static str, String), (StatusCode, String)> {
     if !is_supported_workflow_node(current_node) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("annotation check 暂不支持节点: {}", current_node),
-        ));
+        return Err((StatusCode::BAD_REQUEST, format!("annotation check 暂不支持节点: {}", current_node)));
     }
 
     if summary.total == 0 && matches!(intent, AnnotationCheckIntent::SubmitNext) {
@@ -542,7 +473,6 @@ fn evaluate_annotation_gate_decision(
 }
 
 /// `active`：仅 sj 可发起；要求所有批注都被回复（`open == 0`）。
-/// 允许 pending / approved / rejected 共存——"回复过"即可。
 fn evaluate_active_submit_gate(
     current_node: &str,
     has_open: bool,
@@ -551,18 +481,11 @@ fn evaluate_active_submit_gate(
         return Ok((
             false,
             "block",
-            format!(
-                "active 仅在 form 当前节点为 sj（编制）时允许；当前 form 节点为 {}。若需重新送审，请先 return 驳回到 sj。",
-                current_node
-            ),
+            format!("active 仅在 form 当前节点为 sj（编制）时允许；当前 form 节点为 {}。若需重新送审，请先 return 驳回到 sj。", current_node),
         ));
     }
     if has_open {
-        return Ok((
-            false,
-            "block",
-            "存在未处理批注，请逐条回复后再提交".to_string(),
-        ));
+        return Ok((false, "block", "存在未处理批注，请逐条回复后再提交".to_string()));
     }
     Ok((true, "submit", "批注检查通过，可以继续提交".to_string()))
 }
@@ -575,35 +498,16 @@ fn evaluate_agree_advance_gate(
     has_rejected: bool,
 ) -> Result<(bool, &'static str, String), (StatusCode, String)> {
     if !matches!(current_node, "jd" | "sh" | "pz") {
-        return Ok((
-            false,
-            "block",
-            format!(
-                "agree 仅在 form 当前节点为 jd/sh/pz 时允许；当前 form 节点为 {}。",
-                current_node
-            ),
-        ));
+        return Ok((false, "block", format!("agree 仅在 form 当前节点为 jd/sh/pz 时允许；当前 form 节点为 {}。", current_node)));
     }
     if has_rejected {
-        return Ok((
-            false,
-            "return",
-            "存在已驳回批注，请改走驳回流程".to_string(),
-        ));
+        return Ok((false, "return", "存在已驳回批注，请改走驳回流程".to_string()));
     }
     if has_open {
-        return Ok((
-            false,
-            "block",
-            "存在未处理批注，请逐条处理后再继续".to_string(),
-        ));
+        return Ok((false, "block", "存在未处理批注，请逐条处理后再继续".to_string()));
     }
     if has_pending_review {
-        return Ok((
-            false,
-            "block",
-            "存在待确认批注，请逐条确认后再继续".to_string(),
-        ));
+        return Ok((false, "block", "存在待确认批注，请逐条确认后再继续".to_string()));
     }
     Ok((true, "submit", "批注检查通过，可以继续流转".to_string()))
 }
@@ -615,27 +519,15 @@ fn evaluate_return_reject_gate(
     has_rejected: bool,
 ) -> Result<(bool, &'static str, String), (StatusCode, String)> {
     if !matches!(current_node, "jd" | "sh" | "pz") {
-        return Ok((
-            false,
-            "block",
-            format!(
-                "return 仅在 form 当前节点为 jd/sh/pz 时允许；当前 form 节点为 {}。",
-                current_node
-            ),
-        ));
+        return Ok((false, "block", format!("return 仅在 form 当前节点为 jd/sh/pz 时允许；当前 form 节点为 {}。", current_node)));
     }
     if !has_open && !has_rejected {
-        return Ok((
-            false,
-            "block",
-            "无未处理或被驳回的批注，不允许驳回".to_string(),
-        ));
+        return Ok((false, "block", "无未处理或被驳回的批注，不允许驳回".to_string()));
     }
     Ok((true, "return", "存在待处理批注，可以驳回".to_string()))
 }
 
 /// 历史 `submit_next` 语义：按 current_node 自动推荐。仅独立 annotation_check
-/// HTTP endpoint 与未指定 intent 的旧调用走这条；workflow verify/sync 内部不再使用。
 fn evaluate_submit_next_gate(
     current_node: &str,
     has_open: bool,
@@ -645,28 +537,16 @@ fn evaluate_submit_next_gate(
     match current_node {
         "sj" => {
             if has_open || has_rejected {
-                return Ok((
-                    false,
-                    "block",
-                    "存在未处理或被驳回的批注，请先处理并确认数据后再提交".to_string(),
-                ));
+                return Ok((false, "block", "存在未处理或被驳回的批注，请先处理并确认数据后再提交".to_string()));
             }
             Ok((true, "submit", "批注检查通过，可以继续提交".to_string()))
         }
         "jd" | "sh" | "pz" => {
             if has_open || has_rejected {
-                return Ok((
-                    false,
-                    "return",
-                    "存在未通过批注，应先驳回或重新处理".to_string(),
-                ));
+                return Ok((false, "return", "存在未通过批注，应先驳回或重新处理".to_string()));
             }
             if has_pending_review {
-                return Ok((
-                    false,
-                    "block",
-                    "存在待确认批注，请逐条确认后再继续".to_string(),
-                ));
+                return Ok((false, "block", "存在待确认批注，请逐条确认后再继续".to_string()));
             }
             Ok((true, "submit", "批注检查通过，可以继续流转".to_string()))
         }
@@ -677,9 +557,7 @@ fn evaluate_submit_next_gate(
     }
 }
 
-fn build_annotation_check_blockers(
-    annotations: &[EffectiveAnnotation],
-) -> Vec<AnnotationCheckBlocker> {
+fn build_annotation_check_blockers(annotations: &[EffectiveAnnotation]) -> Vec<AnnotationCheckBlocker> {
     let mut blockers = annotations
         .iter()
         .filter(|annotation| annotation.state != AnnotationGateState::Approved)
@@ -733,9 +611,6 @@ async fn load_effective_annotations(
     included_types: &HashSet<String>,
 ) -> Result<Vec<EffectiveAnnotation>, (StatusCode, String)> {
     // 取记录口径与 `workflow_sync::query_workflow_data` 对齐：按 form 取（PMS 那边看到的 records 就是
-    // 按 form_id 挂的），同时兼收只挂了 task_id 的旧记录。旧端只按 task_id 取，form 下出现重复 task
-    // （历史数据）时闸门评估的是 active task 名下的记录——可能为空而「无批注，直接放行」，PMS 看到的
-    // records 却挂在另一条 task 上（计划 D5b / T7）。form_id 为空（旧任务）时退回只按 task_id。
     let query_sql = if context.form_id.trim().is_empty() {
         r#"
         SELECT
@@ -763,35 +638,22 @@ async fn load_effective_annotations(
     };
 
     let db = fresh_review_db().await.map_err(|error| {
-        (
-            StatusCode::GATEWAY_TIMEOUT,
-            format!("连接校审数据库失败: {}", error),
-        )
+        (StatusCode::GATEWAY_TIMEOUT, format!("连接校审数据库失败: {}", error))
     })?;
     let mut response = await_review_query(
         "review.annotation_check.records",
         db.query(query_sql)
-            .bind(("task_id", context.task_id.clone()))
-            .bind(("form_id", context.form_id.trim().to_string())),
+            .bind(("task_id", context.task_id.clone())).bind(("form_id", context.form_id.trim().to_string())),
     )
     .await
     .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("查询 review_records 失败: {}", error),
-        )
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("查询 review_records 失败: {}", error))
     })?;
 
     // 旧端此处 `unwrap_or_default()`：解不出来就当「没有批注」放行——闸门最不能有的静默失效。
     let rows: Vec<AnnotationCheckRecordRow> = response.take(0).map_err(|error| {
-        warn!(
-            "[ANNOTATION_CHECK] review_records 反序列化失败 task_id={} error={}",
-            context.task_id, error
-        );
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("解析 review_records 失败: {}", error),
-        )
+        warn!("[ANNOTATION_CHECK] review_records 反序列化失败 task_id={} error={}", context.task_id, error);
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("解析 review_records 失败: {}", error))
     })?;
     let mut annotations: Vec<EffectiveAnnotation> = Vec::new();
     let mut annotation_index: HashMap<String, usize> = HashMap::new();
@@ -803,18 +665,15 @@ async fn load_effective_annotations(
             ("rect", row.rect_annotations.unwrap_or_default()),
             ("obb", row.obb_annotations.unwrap_or_default()),
         ];
-
         for (annotation_type, items) in bundles {
             if !included_types.contains(annotation_type) {
                 continue;
             }
-
             for item in items {
                 let Some(annotation_id) = extract_annotation_id(&item) else {
                     continue;
                 };
-                let next_annotation =
-                    build_effective_annotation(annotation_id.clone(), annotation_type, item);
+                let next_annotation = build_effective_annotation(annotation_id.clone(), annotation_type, item);
                 if let Some(index) = annotation_index.get(&annotation_id).copied() {
                     annotations[index] = next_annotation;
                 } else {
@@ -834,7 +693,6 @@ async fn load_effective_annotations(
 /// Overlay states from the independent `review_annotation_states` table onto
 /// the annotations collected from `review_records`. If an independent state
 /// exists for a given annotation, it takes precedence over the embedded
-/// `reviewState` from records; otherwise the embedded value is kept as fallback.
 async fn overlay_independent_states(
     context: &AnnotationCheckContext,
     annotations: &mut [EffectiveAnnotation],
@@ -843,10 +701,7 @@ async fn overlay_independent_states(
     let states = match load_annotation_states_by_task(&context.form_id, &context.task_id).await {
         Ok(s) => s,
         Err(e) => {
-            warn!(
-                "overlay_independent_states: failed to load states, falling back to embedded: {}",
-                e
-            );
+            warn!("overlay_independent_states: failed to load states, falling back to embedded: {}", e);
             return;
         }
     };
@@ -871,10 +726,7 @@ async fn overlay_independent_states(
     }
 }
 
-fn classify_from_independent_state(
-    resolution_status: &str,
-    decision_status: &str,
-) -> AnnotationGateState {
+fn classify_from_independent_state(resolution_status: &str, decision_status: &str) -> AnnotationGateState {
     match decision_status {
         "agreed" => AnnotationGateState::Approved,
         "rejected" => AnnotationGateState::Rejected,
@@ -888,11 +740,7 @@ fn classify_from_independent_state(
     }
 }
 
-fn build_effective_annotation(
-    annotation_id: String,
-    annotation_type: &str,
-    raw: Value,
-) -> EffectiveAnnotation {
+fn build_effective_annotation(annotation_id: String, annotation_type: &str, raw: Value) -> EffectiveAnnotation {
     let review_state = raw.get("reviewState").or_else(|| raw.get("review_state"));
     EffectiveAnnotation {
         annotation_id,
@@ -956,8 +804,7 @@ fn extract_annotation_refnos(raw: &Value) -> Vec<String> {
             .filter_map(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
+            .map(ToString::to_string).collect::<Vec<_>>();
         if !values.is_empty() {
             return values;
         }
@@ -979,17 +826,11 @@ fn classify_annotation_state(review_state: Option<&Value>) -> AnnotationGateStat
     let decision_status = review_state
         .get("decisionStatus")
         .or_else(|| review_state.get("decision_status"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("pending")
-        .to_lowercase();
+        .and_then(Value::as_str).map(str::trim).unwrap_or("pending").to_lowercase();
     let resolution_status = review_state
         .get("resolutionStatus")
         .or_else(|| review_state.get("resolution_status"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("open")
-        .to_lowercase();
+        .and_then(Value::as_str).map(str::trim).unwrap_or("open").to_lowercase();
 
     match decision_status.as_str() {
         "agreed" => AnnotationGateState::Approved,
@@ -1026,10 +867,7 @@ async fn find_annotation_check_task_by_id(
     "#;
 
     let db = fresh_review_db().await.map_err(|error| {
-        (
-            StatusCode::GATEWAY_TIMEOUT,
-            format!("连接校审数据库失败: {}", error),
-        )
+        (StatusCode::GATEWAY_TIMEOUT, format!("连接校审数据库失败: {}", error))
     })?;
     let mut response = await_review_query(
         "review.annotation_check.task",
@@ -1037,21 +875,12 @@ async fn find_annotation_check_task_by_id(
     )
     .await
     .map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("查询任务失败: {}", error),
-        )
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("查询任务失败: {}", error))
     })?;
 
     let rows: Vec<AnnotationCheckTaskRow> = response.take(0).map_err(|error| {
-        warn!(
-            "[ANNOTATION_CHECK] review_tasks 反序列化失败 task_id={} error={}",
-            task_id, error
-        );
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("解析任务失败: {}", error),
-        )
+        warn!("[ANNOTATION_CHECK] review_tasks 反序列化失败 task_id={} error={}", task_id, error);
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("解析任务失败: {}", error))
     })?;
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
@@ -1071,12 +900,7 @@ mod gate_decision_tests {
         parse_annotation_check_intent,
     };
 
-    fn summary(
-        open: usize,
-        pending: usize,
-        approved: usize,
-        rejected: usize,
-    ) -> AnnotationCheckSummary {
+    fn summary(open: usize, pending: usize, approved: usize, rejected: usize) -> AnnotationCheckSummary {
         AnnotationCheckSummary {
             total: open + pending + approved + rejected,
             open,
@@ -1086,30 +910,13 @@ mod gate_decision_tests {
         }
     }
 
-    // ---------- intent 解析 ----------
-
     #[test]
     fn parse_intent_default_and_aliases() {
-        assert_eq!(
-            parse_annotation_check_intent(None).unwrap(),
-            AnnotationCheckIntent::SubmitNext
-        );
-        assert_eq!(
-            parse_annotation_check_intent(Some("submit_next")).unwrap(),
-            AnnotationCheckIntent::SubmitNext
-        );
-        assert_eq!(
-            parse_annotation_check_intent(Some("ACTIVE_SUBMIT")).unwrap(),
-            AnnotationCheckIntent::ActiveSubmit
-        );
-        assert_eq!(
-            parse_annotation_check_intent(Some(" agree_advance ")).unwrap(),
-            AnnotationCheckIntent::AgreeAdvance
-        );
-        assert_eq!(
-            parse_annotation_check_intent(Some("return_reject")).unwrap(),
-            AnnotationCheckIntent::ReturnReject
-        );
+        assert_eq!(parse_annotation_check_intent(None).unwrap(), AnnotationCheckIntent::SubmitNext);
+        assert_eq!(parse_annotation_check_intent(Some("submit_next")).unwrap(), AnnotationCheckIntent::SubmitNext);
+        assert_eq!(parse_annotation_check_intent(Some("ACTIVE_SUBMIT")).unwrap(), AnnotationCheckIntent::ActiveSubmit);
+        assert_eq!(parse_annotation_check_intent(Some(" agree_advance ")).unwrap(), AnnotationCheckIntent::AgreeAdvance);
+        assert_eq!(parse_annotation_check_intent(Some("return_reject")).unwrap(), AnnotationCheckIntent::ReturnReject);
     }
 
     #[test]
@@ -1118,14 +925,11 @@ mod gate_decision_tests {
         assert!(err.1.contains("foo"));
     }
 
-    // ---------- ActiveSubmit ----------
-
     #[test]
     fn active_submit_requires_sj_node() {
         let summary = summary(0, 0, 0, 0);
         let (passed, action, msg) =
-            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::ActiveSubmit, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::ActiveSubmit, &summary).unwrap();
         assert!(!passed);
         assert_eq!(action, "block");
         assert!(msg.contains("active 仅在 form 当前节点为 sj"));
@@ -1133,11 +937,9 @@ mod gate_decision_tests {
 
     #[test]
     fn active_submit_blocks_when_open_exists() {
-        // sj 节点有 1 个 open 批注 → 还没回复，禁止提交
         let summary = summary(1, 0, 0, 0);
         let (passed, action, msg) =
-            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::ActiveSubmit, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::ActiveSubmit, &summary).unwrap();
         assert!(!passed);
         assert_eq!(action, "block");
         assert!(msg.contains("未处理批注"));
@@ -1145,11 +947,9 @@ mod gate_decision_tests {
 
     #[test]
     fn active_submit_passes_with_only_replied_states() {
-        // sj 节点：open=0，其他状态共存全部允许（pending/approved/rejected）
         let summary = summary(0, 1, 1, 1);
         let (passed, action, _msg) =
-            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::ActiveSubmit, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::ActiveSubmit, &summary).unwrap();
         assert!(passed);
         assert_eq!(action, "submit");
     }
@@ -1158,20 +958,16 @@ mod gate_decision_tests {
     fn active_submit_passes_with_empty_summary() {
         let summary = summary(0, 0, 0, 0);
         let (passed, action, _msg) =
-            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::ActiveSubmit, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::ActiveSubmit, &summary).unwrap();
         assert!(passed);
         assert_eq!(action, "submit");
     }
-
-    // ---------- AgreeAdvance ----------
 
     #[test]
     fn agree_advance_requires_review_node() {
         let summary = summary(0, 0, 0, 0);
         let (passed, _action, msg) =
-            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::AgreeAdvance, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::AgreeAdvance, &summary).unwrap();
         assert!(!passed);
         assert!(msg.contains("agree 仅在 form 当前节点为 jd/sh/pz"));
     }
@@ -1181,8 +977,7 @@ mod gate_decision_tests {
         // jd 节点有 rejected → 应当 return 而不是 agree
         let summary = summary(0, 0, 0, 1);
         let (passed, action, msg) =
-            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::AgreeAdvance, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::AgreeAdvance, &summary).unwrap();
         assert!(!passed);
         assert_eq!(action, "return");
         assert!(msg.contains("已驳回"));
@@ -1192,8 +987,7 @@ mod gate_decision_tests {
     fn agree_advance_blocks_on_open() {
         let summary = summary(1, 0, 0, 0);
         let (passed, action, _msg) =
-            evaluate_annotation_gate_decision("sh", AnnotationCheckIntent::AgreeAdvance, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("sh", AnnotationCheckIntent::AgreeAdvance, &summary).unwrap();
         assert!(!passed);
         assert_eq!(action, "block");
     }
@@ -1202,8 +996,7 @@ mod gate_decision_tests {
     fn agree_advance_blocks_on_pending() {
         let summary = summary(0, 1, 0, 0);
         let (passed, action, msg) =
-            evaluate_annotation_gate_decision("sh", AnnotationCheckIntent::AgreeAdvance, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("sh", AnnotationCheckIntent::AgreeAdvance, &summary).unwrap();
         assert!(!passed);
         assert_eq!(action, "block");
         assert!(msg.contains("待确认批注"));
@@ -1213,31 +1006,25 @@ mod gate_decision_tests {
     fn agree_advance_passes_with_clean_state() {
         let summary = summary(0, 0, 3, 0);
         let (passed, action, _msg) =
-            evaluate_annotation_gate_decision("pz", AnnotationCheckIntent::AgreeAdvance, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("pz", AnnotationCheckIntent::AgreeAdvance, &summary).unwrap();
         assert!(passed);
         assert_eq!(action, "submit");
     }
-
-    // ---------- ReturnReject ----------
 
     #[test]
     fn return_reject_requires_review_node() {
         let summary = summary(1, 0, 0, 0);
         let (passed, _action, msg) =
-            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::ReturnReject, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::ReturnReject, &summary).unwrap();
         assert!(!passed);
         assert!(msg.contains("return 仅在 form 当前节点为 jd/sh/pz"));
     }
 
     #[test]
     fn return_reject_blocks_when_no_problem_annotation() {
-        // jd 节点全是 approved/pending → 没理由驳回
         let summary = summary(0, 1, 2, 0);
         let (passed, action, msg) =
-            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::ReturnReject, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::ReturnReject, &summary).unwrap();
         assert!(!passed);
         assert_eq!(action, "block");
         assert!(msg.contains("不允许驳回"));
@@ -1247,8 +1034,7 @@ mod gate_decision_tests {
     fn return_reject_passes_with_open_annotation() {
         let summary = summary(1, 0, 0, 0);
         let (passed, action, _msg) =
-            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::ReturnReject, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::ReturnReject, &summary).unwrap();
         assert!(passed);
         assert_eq!(action, "return");
     }
@@ -1257,21 +1043,16 @@ mod gate_decision_tests {
     fn return_reject_passes_with_rejected_annotation() {
         let summary = summary(0, 0, 0, 1);
         let (passed, action, _msg) =
-            evaluate_annotation_gate_decision("sh", AnnotationCheckIntent::ReturnReject, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("sh", AnnotationCheckIntent::ReturnReject, &summary).unwrap();
         assert!(passed);
         assert_eq!(action, "return");
     }
 
-    // ---------- SubmitNext 向后兼容 ----------
-
     #[test]
     fn submit_next_keeps_legacy_sj_semantics() {
-        // 旧语义：sj 节点 open 或 rejected 都阻断
         let summary = summary(0, 0, 0, 1);
         let (passed, action, _msg) =
-            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::SubmitNext, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("sj", AnnotationCheckIntent::SubmitNext, &summary).unwrap();
         assert!(!passed);
         assert_eq!(action, "block");
     }
@@ -1280,23 +1061,15 @@ mod gate_decision_tests {
     fn submit_next_keeps_legacy_review_node_semantics() {
         let summary = summary(1, 0, 0, 0);
         let (passed, action, _msg) =
-            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::SubmitNext, &summary)
-                .unwrap();
+            evaluate_annotation_gate_decision("jd", AnnotationCheckIntent::SubmitNext, &summary).unwrap();
         assert!(!passed);
         assert_eq!(action, "return");
     }
 
-    // ---------- 节点合法性 ----------
-
     #[test]
     fn unknown_node_returns_bad_request() {
         let summary = summary(0, 0, 0, 0);
-        let err = evaluate_annotation_gate_decision(
-            "unknown",
-            AnnotationCheckIntent::SubmitNext,
-            &summary,
-        )
-        .unwrap_err();
+        let err = evaluate_annotation_gate_decision("unknown", AnnotationCheckIntent::SubmitNext, &summary).unwrap_err();
         assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
     }
 }

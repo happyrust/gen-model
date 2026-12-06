@@ -1,20 +1,12 @@
 //! 数据面事务切块上限（`docs/plans/2026-09-06-rocksdb-batch-write-and-cata-dependency-plan.md` §3 D3）。
-//!
 //! 此前 `dbnum_stats` 借的是 `staging::executor` 的三个常量（64 KiB / 250 行 / 100 元素）——那是
 //! 暂存期 `mem://` 的口径，而且寄居在 spec 035 P3 要删的目录里。模型侧在同一台 ws + rocksdb 上
 //! 「渲染 > 2 MiB 劈半、单块 ≤ 8 MiB」已被 7997 真库验证（模型侧后来收成「一根一笔、超上限
 //! 就整根失败」，那套切块退役了，但这个量级的结论照旧成立），
 //! ADR-017 记录的事故是整窗口**单事务**（几十 MiB），不是 2 MiB 级。数据面按同一量级重定：
-//!
 //! | 常量 | 默认 | `DbOption.toml` 键 |
-//! |---|---|---|
-//! | 一笔事务的 SQL 字节上限 | 2 MiB | `data_tx_max_bytes` |
 //! | 一笔事务的写行上限 | 5000 | `data_tx_max_write_rows` |
 //! | 一块的元素数上限 | 1000 | `data_tx_elements` |
-//!
-//! 三个都是**上限**：超过任一项就把块劈半（`element_batch` / `pe_batch::batches` 已有的形状）。
-//! `/health` 报生效值。Q6 的取舍：先 2 MiB，P0 实测单笔超 3 s 再降。
-//!
 //! 上限定的是**怎么切**，不是什么数据收不进来（gen-model #155）：`element_batch` 劈到只剩一个元素还超限时，
 //! 把它的成员边（`pe_owner`，一名成员一行——目录里一个 `CATE` 名下上万个 `SCOM` 是真数据）分几笔写，每一笔
 //! 仍在上限以内。此前这种元素直接报 `single element … exceeds the data transaction limits`，所在的库整库进不来。
@@ -46,11 +38,7 @@ impl Default for DataTxLimits {
 
 impl DataTxLimits {
     /// 从配置扩展字段合成；`None` / 0 一律回默认。
-    pub fn from_config(
-        max_bytes: Option<u64>,
-        max_write_rows: Option<u64>,
-        elements: Option<u64>,
-    ) -> Self {
+    pub fn from_config(max_bytes: Option<u64>, max_write_rows: Option<u64>, elements: Option<u64>) -> Self {
         let defaults = Self::default();
         Self {
             max_bytes: max_bytes
@@ -88,18 +76,9 @@ mod tests {
 
     #[test]
     fn zero_and_missing_fall_back_to_defaults() {
-        assert_eq!(
-            DataTxLimits::from_config(None, None, None),
-            DataTxLimits::default()
-        );
-        assert_eq!(
-            DataTxLimits::from_config(Some(0), Some(0), Some(0)),
-            DataTxLimits::default()
-        );
+        assert_eq!(DataTxLimits::from_config(None, None, None), DataTxLimits::default());
+        assert_eq!(DataTxLimits::from_config(Some(0), Some(0), Some(0)), DataTxLimits::default());
         let custom = DataTxLimits::from_config(Some(1024), Some(7), Some(3));
-        assert_eq!(
-            (custom.max_bytes, custom.max_write_rows, custom.elements),
-            (1024, 7, 3)
-        );
+        assert_eq!((custom.max_bytes, custom.max_write_rows, custom.elements), (1024, 7, 3));
     }
 }

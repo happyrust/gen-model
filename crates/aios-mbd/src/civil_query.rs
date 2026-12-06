@@ -1,71 +1,32 @@
 //! 土建 / 建筑视图（plant3d-web#103 M6 宿主侧）：一块墙板 → `plant_mbd::CivilQueryResult`。字段与 PML 口径见 plant-mbd
 //! `docs/field-dictionary.md`「土建 / 建筑视图」与 `civil/view.rs` 的模块注释：墙板给**面**，孔洞 / 埋件给**已求值的
-//! 棱线集**，板上的墙算不算、棱线与墙面求交都在求解器。PML 事实源 `object/markCivil/markCivil.pmlobj`（`getatts`
 //! L345-409、`getDataOfCivil` L431-1043、`getDataOfMem` L1338-1439、`getonwallindices` L1823、`getrooms` L2092-2135）、
-//! `civilMem.pmlobj`、`floorRoom.pmlobj`、`vertPoints.pmlobj`、`function/civil/getabakt.pmlfnc`。坐标一律世界 mm。
-//!
-//! # 墙板（`element`；楼板旁的墙 `walls[].element` 同一套）
-//!
 //! - 面、厚、高走找墙候选那套面构造（[`civil_shape_of`]）：STWALL 两张大面（截面链 + 两端切面，就是画出来的那堵墙；
-//!   目录设计表有 `HAUT` 时顶边从起端斜到终端，另给 `height_end`），FLOOR 上下两面，GWALL 拉伸体的全部面，`height`
-//!   取环高 `HEIG`。弧形 SPINE 的 WALL 不给面，给 SPINE 点（起点、各段弧中点、终点）、`cbow`（截面底边中点在起点处）
-//!   与截面宽 / 高，求解器照 L525-617 建两道弧；直线 SPINE 的 WALL 给两张大面（两端按 SPINE 的 DRNS / DRNE 斜切），
-//!   求解器照 STWALL 的面路径建（PML 在 L544 报错停画，plant-mbd 裁决 D-CIVIL-022）。多段 SPINE 只交得出最长的那段，
-//!   留一句话。
 //! - 轴向：STWALL 取截面系（x 厚度向、y 高度向、z 沿轴，即 PML `ori of STWALL wrt/*`），其余取元素的世界矩阵。
-//!   STWALL 另给 POSS / POSE（JUSL 线两端，JUSL 为 NA 时就是 `ppli na prop 0 / 1`）；给了面时求解器不用它们。
 //! - 属主 FRMW 的 NAME、PURP、`:JJ_QTHD` / `:JJ_QDDJ` / `:ZD_NBBM` / `:ROOM_NO`（字典里没有的 UDA 读成没有——AMS
-//!   就是这样），SITE 的 NAME。
-//!
 //! # 构件（`members`，库内顺序）
-//!
 //! 土建：墙板名下（任意深度，文件原序，PML `coll all … for`）的 NBOX / NXTR / NPYR / NCYL / NRTO / PFIT / FITT /
 //! SBFI / FIXING，后面接 AB / AK / AT 框架下的 PANE（[`abakt_names`]）；建筑：只给 NXTR（建筑只标楼板，楼板只要
-//! 排水沟，L1358-1363）。每件的棱线集：
-//!
 //! - NBOX：XLEN / YLEN / ZLEN 居中的 8 个角点、PML `getBoxTwelveLinesWithPoss` 的 12 条棱。
-//! - NPYR：顶面 XTOP × YTOP 在 P1（+XOFF/2, +YOFF/2, +HEIG/2）、底面 XBOT × YBOT 在 P2（取负），12 条棱
 //!   （`getNpyrEightPoss`；e3d-model `pyramid_solid` 同一约定）。
 //! - NCYL：局部 Z 上 ±HEIG/2 的轴线，`diameter` = DIAM（`getLines` L956-962）。
-//! - NXTR：第一个环（`vertPoints`：PLOO 认 SJUS，顶点按 `mergePointsRadiuss` 规整）。有倒圆时只给第一段弧的圆心
-//!   沿拉伸向的一条线、`diameter` = 2R，否则每个顶点一条竖棱（`getNxtrLines`）。
-//! - NRTO：上下各两道弧（按不超过 7.5° 折线）、弧上各分点的竖棱、两端的径向棱。PML 的 `getShape` 不认 NRTO，
-//!   求解器有棱线就照常标。
-//! - PFIT / FITT / SBFI / FIXING：目录件按实例求值，取 PML `getCataData` 挑的那几只——GMRE 下（任意深度）的 NLCY，
-//!   没有就 NSBO / NSEX，再没有换 NGMR 照找。NLCY 给 PAXI 上 PBDI → PTDI 的轴线、`diameter` = 最大 PDIA；NSBO 给
-//!   12 条棱（PX / PY / PZ 居中，轴同构件）；NSEX 给每个 SVER 的竖棱（PAAX / PBAX 标架、位置 = 标架 ·（PX, PY, PZ）、
 //!   沿标架 +Z 拉 PHEI——e3d-model `evaluate_sext` 的口径，即 E3D 的几何：Core3D 的 SEXT 与 NSEX 走同一支 `QSSEXT`，
 //!   AMS 的 `/B_600x300` 埋板正体 SEXT 与墙上凹槽 NSEX 同参数，按 +Z 才重合。PML 从构件原点按构件轴偏 PX / PY / PZ、
-//!   沿 PAAX × PBAX 拉 −PHEI，不照搬，plant-mbd 裁决 D-CIVIL-023）。公式里的 `ATTRIB ODES[n]` / `OPAR[n]`
 //!   在构件挂在 STWALL 上时由宿主答（STWALL 的 DESP / 目录 PARA）：e3d-io 照 E3D 的目录导出对墙上门不答
 //!   （GATPAR 202），而门洞那只 NSBO 的深度正是 `ODES[1]`（墙厚）。构件标架：PFIT 贴在属主板 SJUS 指的那面（e3d-model
 //!   `panel_fitting_world`，E3D TTY 在 ams1112 上 199/199 对上；PML 用 `pos of PFIT wrt/*`，差 POS.z 与板面之差，不照搬，
 //!   plant-mbd 裁决 D-CIVIL-024），FIXING 取 e3d-model 建目录实例
-//!   的标架（墙上 FIXING 的宿主标架只在那里），其余 `world_matrix`（已含 STWALL 上 FITT、CMFI 名下 SBFI 的现算标架）。
 //!   没有目录链（SPRE 空、指到 TEXT）的不给棱线，求解器报 `civil.member_shape_missing`（PML 静默丢掉）。
 //! - PANE：两张板面（`vertPoints(pane, true)` 的 points1 / points2）。
-//!
-//! # 楼板：附近的墙与房间
-//!
 //! - 墙（PML `getonwallindices` L1823 `coll all (wall gwall stwall) with (not(matchwild(name of site,'/MDS*')))
-//!   within volume 楼板 5`）：楼板的 SPAMAP 盒（E3D 的 `volume`）各向外扩
 //!   5 mm，在 `DbSet` 登记的全部 DESI 库的 SPAMAP 里收 WALL / GWALL / STWALL（按库号、refno），再拿墙自己的几何
-//!   包围盒复测一遍（求解器 `getonwallindices` 的第一条判据就是它，曲墙的 SPAMAP 盒松得多）。没有 `SPRE` 的 STWALL
-//!   不收（E3D 里没有实体，[`stwall_without_solid`]）。照 L1823 的 SITE 条件不收 SITE 名以 `/MDS` 开头、没有 SITE 的墙
-//!   （[`floor_wall_site_admits`]），建筑与土建楼板都是：PML 的土建窗体走的也是这一句（`.draw` → `getwallsonfloor`
-//!   L3266，那里收墙的 L2942、L3204 两段都在 `$( … $)` 注释块里）。墙在不在这块板上
 //!   （标高、墙底端点）由求解器判。建筑另给每面墙上的门：名下的 FITT 按 [`DoorRule`]（`DbOption.toml` 的
 //!   `[mbd_civil]`）判——AMS 的门没有 PURP = DOOR，缺省认 SPRE 所在 SPEC 为 `/DOOR-SPEC` 或名字合 `-M\d+`；判成门的
-//!   `purpose` 交 `DOOR`（求解器只认它）。
 //! - 房间（`getrooms`）：楼板盒的顶面再抬 1000 mm，收属主是 SBFR 的 PANE，按所在 FRMW 归并；FRMW 名含 `-ARCH-` /
 //!   `-RM` / `-R-` 且名下有 SBFR 才算（`floorRoom` L45-52），FRMW 名下每块 PANE 给中心较低的那张面（`getdrawpoints`）。
 //!   每个房间只归一块楼板（决定 #3 选 B，裁决 D-CIVIL-017）：`rooms` 只留按求解器 `plant_mbd::civil::rooms` 归这块板
 //!   的（[`owned_rooms`]）。
-//!
-//! # 问题
-//!
 //! 墙板读不出面、单个构件 / 墙 / 房间读不成、SPAMAP 读不动……都降级成 `issues` 里的一句话（求解器逐条转成
-//! `data.view_issue`），不让整个对象失败；只有归属对象本身不在所钉会话里是 [`CivilQueryError::NotFound`]。
 
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
@@ -148,9 +109,7 @@ impl CivilMode {
 #[derive(Debug)]
 pub enum CivilQueryError {
     /// refno 在所钉会话里不存在。
-    NotFound {
-        refno: RefNo,
-    },
+    NotFound { refno: RefNo, },
     Db(DbElementError),
 }
 
@@ -173,9 +132,7 @@ impl std::error::Error for CivilQueryError {
 }
 
 impl From<DbElementError> for CivilQueryError {
-    fn from(error: DbElementError) -> Self {
-        Self::Db(error)
-    }
+    fn from(error: DbElementError) -> Self { Self::Db(error) }
 }
 
 // ---- 门规则 --------------------------------------------------------------------------------------
@@ -190,9 +147,7 @@ pub struct DoorRule {
 
 impl DoorRule {
     /// 缺省规则（[`MbdCivilConfig::default`]）。
-    pub fn defaults() -> Self {
-        Self::from_config(&MbdCivilConfig::default()).0
-    }
+    pub fn defaults() -> Self { Self::from_config(&MbdCivilConfig::default()).0 }
 
     /// 编译一份配置：写错的正则跳过并各留一句话。
     pub fn from_config(config: &MbdCivilConfig) -> (Self, Vec<String>) {
@@ -219,10 +174,7 @@ impl DoorRule {
             })
             .collect();
         (
-            Self {
-                specs,
-                name_patterns,
-            },
+            Self { specs, name_patterns, },
             warnings,
         )
     }
@@ -268,10 +220,7 @@ impl DoorRule {
 // ---- 入口 ----------------------------------------------------------------------------------------
 
 /// 一块墙板的土建视图（土建窗体的取数），门规则取 [`DoorRule::current`]。见模块文档。
-pub fn query_civil(
-    set: &Arc<DbSet>,
-    subject_refno: RefNo,
-) -> Result<CivilQueryResult, CivilQueryError> {
+pub fn query_civil(set: &Arc<DbSet>, subject_refno: RefNo) -> Result<CivilQueryResult, CivilQueryError> {
     query_civil_with(set, subject_refno, CivilMode::Civil, &DoorRule::current())
 }
 
@@ -287,9 +236,7 @@ pub fn query_civil_with(
         Ok(true) => {}
         Ok(false)
         | Err(DbElementError::DbNotRegistered { .. } | DbElementError::NotFound { .. }) => {
-            return Err(CivilQueryError::NotFound {
-                refno: subject_refno,
-            });
+            return Err(CivilQueryError::NotFound { refno: subject_refno, });
         }
         Err(error) => return Err(error.into()),
     }
@@ -301,9 +248,7 @@ pub fn query_civil_with(
     };
     let label = format!("{} {}", view.subject_noun, view.subject_refno);
     if !CIVIL_CANDIDATE_NOUNS.contains(&view.subject_noun.as_str()) {
-        view.issues.push(format!(
-            "{label} 不是 STWALL / GWALL / WALL / FLOOR，没有墙板几何"
-        ));
+        view.issues.push(format!("{label} 不是 STWALL / GWALL / WALL / FLOOR，没有墙板几何"));
         return Ok(view);
     }
     let mut notes = Vec::new();
@@ -409,12 +354,9 @@ fn element_view(
     Ok((view, Some(shape)))
 }
 
-fn unit(axis: DVec3) -> Option<[f64; 3]> {
-    axis.try_normalize().map(|axis| axis.to_array())
-}
+fn unit(axis: DVec3) -> Option<[f64; 3]> { axis.try_normalize().map(|axis| axis.to_array()) }
 
 /// 文本 UDA：字典里没有 / 对这个 noun 无效按没有；没设的读回字典缺省 `UNSET`，PML 拿它比 `'UNSET'`（`getJgo`
-/// L589、`getowneratt` L615），同样按没有；存成数的按数写。
 fn uda_text(element: &DbElement, name: &str) -> Result<Option<String>, DbElementError> {
     match element.get_string(name) {
         Ok(value) => Ok(value
@@ -438,10 +380,7 @@ fn members_of(subject: &DbElement, mode: CivilMode, issues: &mut Vec<String>) ->
     };
     let mut found = Vec::new();
     if let Err(error) = descendants_of(subject, nouns, &mut found, 0) {
-        issues.push(format!(
-            "{} 名下的构件没收全：{error}",
-            wire_refno(subject.refno())
-        ));
+        issues.push(format!("{} 名下的构件没收全：{error}", wire_refno(subject.refno())));
     }
     if mode == CivilMode::Civil {
         match abakt_panes(subject) {
@@ -466,10 +405,7 @@ fn descendants_of(
     depth: usize,
 ) -> Result<(), DbElementError> {
     if depth >= MAX_DEPTH {
-        return Err(DbElementError::OwnerCycle {
-            start: owner.refno(),
-            at: owner.refno(),
-        });
+        return Err(DbElementError::OwnerCycle { start: owner.refno(), at: owner.refno(), });
     }
     for member in owner.members()? {
         if soft(noun_of(&member))?.is_some_and(|noun| nouns.contains(&noun.as_str())) {
@@ -481,7 +417,6 @@ fn descendants_of(
 }
 
 /// PML `!!getabakt`：新规则 `FRMW 名 + -AB / -AK / -AT`；旧规则把 CWALL（楼板是 CFLOOR，没有就属主）名字按 `-`
-/// 切开、倒数第二段换成 AB / AK / T。去重，保留先后。
 pub fn abakt_names(subject: &DbElement) -> Result<Vec<String>, DbElementError> {
     let mut names = Vec::new();
     if let Some(frmw) = host::ancestor_of_type(subject, "FRMW")?
@@ -558,10 +493,7 @@ fn find_named_below(
 
 /// 一个构件的视图；`door` 时 `purpose` 交 `DOOR`。读不成的部分留空，原因进 `issues`。
 fn member_view(member: &DbElement, door: bool, issues: &mut Vec<String>) -> CivilMember {
-    let mut view = CivilMember {
-        refno: wire_refno(member.refno()),
-        ..CivilMember::default()
-    };
+    let mut view = CivilMember { refno: wire_refno(member.refno()),..CivilMember::default() };
     if let Err(error) = fill_member(member, door, &mut view, issues) {
         issues.push(format!("构件 {} {} 读不成：{error}", view.noun, view.refno));
     }
@@ -627,14 +559,10 @@ fn fill_member(
 }
 
 /// E3D 给无名元素显示的 `=w0/w1`。
-fn equals_refno(refno: RefNo) -> String {
-    format!("={}/{}", refno.word0, refno.word1 as i32)
-}
+fn equals_refno(refno: RefNo) -> String { format!("={}/{}", refno.word0, refno.word1 as i32) }
 
 /// 属主链上停在墙 / 板（类型名含 FLOOR 或 WALL，PML `match`）之前（PML `getowneratt` L601-659）。
-fn is_civil_host(noun: &str) -> bool {
-    noun.contains("FLOOR") || noun.contains("WALL")
-}
+fn is_civil_host(noun: &str) -> bool { noun.contains("FLOOR") || noun.contains("WALL") }
 
 /// 无名构件往上第一个有名属主，停在墙 / 板之前（`getowneratt('name')`）。
 fn first_named_owner(member: &DbElement) -> Result<Option<String>, DbElementError> {
@@ -655,18 +583,13 @@ fn first_named_owner(member: &DbElement) -> Result<Option<String>, DbElementErro
 }
 
 /// `:JGOBJBASE` / `:JGOBJMAT` / `:JGOBJNOTE`：构件自己设了 BASE 就取自己的三项，否则取往上（停在墙 / 板之前）第一个
-/// 设了 BASE（且不以 `=` 开头）的属主的三项（`getJgo` L585-599 / `getowneratt` L601-628）。
 fn jgobj(member: &DbElement) -> Result<[Option<String>; 3], DbElementError> {
     let triple = |element: &DbElement| -> Result<Option<[Option<String>; 3]>, DbElementError> {
         let Some(base) = uda_text(element, ":JGOBJBASE")?.filter(|base| !base.starts_with('='))
         else {
             return Ok(None);
         };
-        Ok(Some([
-            Some(base),
-            uda_text(element, ":JGOBJMAT")?,
-            uda_text(element, ":JGOBJNOTE")?,
-        ]))
+        Ok(Some([Some(base), uda_text(element, ":JGOBJMAT")?, uda_text(element, ":JGOBJNOTE")?,]))
     };
     if let Some(own) = triple(member)? {
         return Ok(own);
@@ -730,9 +653,7 @@ fn box_lines(to_world: DMat4, upper: [DVec3; 4], lower: [DVec3; 4]) -> Vec<Civil
     lines
 }
 
-fn positive(value: Option<f64>) -> Option<f64> {
-    value.map(f64::abs).filter(|value| *value > LENGTH_EPS)
-}
+fn positive(value: Option<f64>) -> Option<f64> { value.map(f64::abs).filter(|value| *value > LENGTH_EPS) }
 
 fn nbox_shape(member: &DbElement) -> Result<MemberShape, DbElementError> {
     let dimension = |name: &str| host::optional_double(member, name).map(positive);
@@ -745,11 +666,7 @@ fn nbox_shape(member: &DbElement) -> Result<MemberShape, DbElementError> {
     };
     let half = DVec2::new(x, y) * 0.5;
     Ok(MemberShape {
-        lines: box_lines(
-            world,
-            rect_corners(DVec3::Z * (z * 0.5), half),
-            rect_corners(DVec3::Z * (-z * 0.5), half),
-        ),
+        lines: box_lines(world, rect_corners(DVec3::Z * (z * 0.5), half), rect_corners(DVec3::Z * (-z * 0.5), half)),
         ..MemberShape::default()
     })
 }
@@ -791,9 +708,7 @@ fn ncyl_shape(member: &DbElement) -> Result<MemberShape, DbElementError> {
     };
     let end = |z: f64| world.transform_point3(DVec3::Z * z);
     Ok(MemberShape {
-        lines: segment(end(-height * 0.5), end(height * 0.5))
-            .into_iter()
-            .collect(),
+        lines: segment(end(-height * 0.5), end(height * 0.5)).into_iter().collect(),
         diameter: Some(diameter),
         ..MemberShape::default()
     })
@@ -802,9 +717,7 @@ fn ncyl_shape(member: &DbElement) -> Result<MemberShape, DbElementError> {
 /// 矩形截面环（RINS..ROUT × ±HEIG/2）绕局部 Z 从 +X 扫 ANGL（负角从 −|ANGL| 扫到 0，e3d-model
 /// `rect_torus_solid_with_segments` 同一约定）。
 fn nrto_shape(member: &DbElement) -> Result<MemberShape, DbElementError> {
-    let rins = host::optional_double(member, "RINS")?
-        .unwrap_or(0.0)
-        .max(0.0);
+    let rins = host::optional_double(member, "RINS")?.unwrap_or(0.0).max(0.0);
     let (Some(rout), Some(height), Some(angle)) = (
         positive(host::optional_double(member, "ROUT")?),
         positive(host::optional_double(member, "HEIG")?),
@@ -849,10 +762,7 @@ fn nrto_shape(member: &DbElement) -> Result<MemberShape, DbElementError> {
             lines.extend(segment(at(inner, angle, z), at(outer, angle, z)));
         }
     }
-    Ok(MemberShape {
-        lines,
-        ..MemberShape::default()
-    })
+    Ok(MemberShape { lines,..MemberShape::default() })
 }
 
 /// 环拉伸元素（PANE / NXTR / 房间 PANE）的第一个环：世界标架（含 SJUS 下移，e3d-model `world_with_sjus`）、局部
@@ -889,10 +799,7 @@ impl Ring {
 
 /// `regularize` 时顶点按 PML `mergePointsRadiuss` 规整（`vertPoints(item, true)`；规整不成就用并掉重合点的原环）。
 /// 环读不成（没有环、顶点不够）给 `Ok(Err(原因))`。
-fn first_ring(
-    element: &DbElement,
-    regularize: bool,
-) -> Result<Result<Ring, String>, DbElementError> {
+fn first_ring(element: &DbElement, regularize: bool) -> Result<Result<Ring, String>, DbElementError> {
     let profile = match loop_profile(element) {
         Ok(profile) => profile,
         Err(ProfileError::Db(error)) => return Err(error),
@@ -912,16 +819,10 @@ fn first_ring(
     if vertices.len() < 3 {
         return Ok(Err(format!("环只剩 {} 个顶点", vertices.len())));
     }
-    Ok(Ok(Ring {
-        world,
-        vertices,
-        radii,
-        height: profile.height,
-    }))
+    Ok(Ok(Ring { world, vertices, radii, height: profile.height, }))
 }
 
 /// PML `getNxtrLines`（L661-683）：轮廓（`getLinesAndArcsfortwoarrays`）里有弧就取第一段弧的圆心沿拉伸向一条线、
-/// 直径 2R，否则每个顶点一条竖棱。
 fn nxtr_shape(ring: &Ring) -> MemberShape {
     if ring.height.abs() <= LENGTH_EPS {
         return MemberShape::default();
@@ -934,9 +835,7 @@ fn nxtr_shape(ring: &Ring) -> MemberShape {
                 .find(|segment| matches!(segment, ProfileSegment::Arc { .. }))
     {
         return MemberShape {
-            lines: segment(at(center, 0.0), at(center, ring.height))
-                .into_iter()
-                .collect(),
+            lines: segment(at(center, 0.0), at(center, ring.height)).into_iter().collect(),
             diameter: Some(radius * 2.0),
             ..MemberShape::default()
         };
@@ -995,9 +894,7 @@ fn catalogue_shape(
             return Ok(MemberShape::default());
         }
         Err(DbElementError::NotFound { refno, .. }) => {
-            issues.push(format!(
-                "{label} 的目录链指到 {refno}，不在所钉会话里，没有棱线"
-            ));
+            issues.push(format!("{label} 的目录链指到 {refno}，不在所钉会话里，没有棱线"));
             return Ok(MemberShape::default());
         }
         Err(error) => return Err(error),
@@ -1017,10 +914,7 @@ fn catalogue_shape(
     let mut shape = MemberShape::default();
     let mut unresolved = Vec::new();
     let push = |shape: &mut MemberShape, from: DVec3, to: DVec3| {
-        shape.lines.extend(segment(
-            frame.transform_point3(from),
-            frame.transform_point3(to),
-        ));
+        shape.lines.extend(segment(frame.transform_point3(from), frame.transform_point3(to)));
     };
     match picked {
         Picked::Cylinders(cylinders) => {
@@ -1053,10 +947,7 @@ fn catalogue_shape(
         }
     }
     if !unresolved.is_empty() {
-        issues.push(format!(
-            "{label} 的目录图元求不出、跳过：{}",
-            unresolved.join("；")
-        ));
+        issues.push(format!("{label} 的目录图元求不出、跳过：{}", unresolved.join("；")));
     }
     Ok(shape)
 }
@@ -1096,14 +987,11 @@ fn panel_fitting_world(member: &DbElement) -> Result<DMat4, DbElementError> {
         local.z_axis,
         DVec3::new(local.w_axis.x, local.w_axis.y, surface).extend(1.0),
     );
-    let bang = host::optional_double(member, "BANG")?
-        .unwrap_or(0.0)
-        .to_radians();
+    let bang = host::optional_double(member, "BANG")?.unwrap_or(0.0).to_radians();
     Ok(world_matrix(member)? * local.inverse() * on_panel * DMat4::from_rotation_z(bang))
 }
 
 /// 目录求值环境：e3d-io 的实例环境，再给墙上配件补上属主截面的参数。
-///
 /// e3d-io 的 `OPAR` / `ODES` 照 Core3D `GTOREF` 的表只认 SCTN / GENSEC 属主，FITT 挂在 STWALL 上就答不上（GATPAR
 /// 202，E3D 的目录导出因此只画门扇）。PML 标门时求的是门洞那只 NSBO，深度 `PZLE = ( ATTRIB ODES[1 ] )` 正是墙厚，
 /// 所以 FITT / CMFI / SBFI 往上三级内有 STWALL 时，`ODES[n]` 取它的 DESP、`OPAR[n]` 取它（或它目录件）的 PARA。
@@ -1116,8 +1004,7 @@ struct FittingEnv {
 impl FittingEnv {
     fn new(member: &DbElement, component: &DbElement) -> Result<Self, DbElementError> {
         let mut env = Self {
-            inner: DbElementParamEnv::new(Some(member.clone()), Some(component.clone()))
-                .without_insulation(),
+            inner: DbElementParamEnv::new(Some(member.clone()), Some(component.clone())).without_insulation(),
             owner_desp: None,
             owner_para: None,
         };
@@ -1166,13 +1053,9 @@ fn stwall_owner(member: &DbElement) -> Result<Option<DbElement>, DbElementError>
 }
 
 impl ParamEnv for FittingEnv {
-    fn param(&self, n: i32) -> Option<f64> {
-        self.inner.param(n)
-    }
+    fn param(&self, n: i32) -> Option<f64> { self.inner.param(n) }
 
-    fn iparam(&self, n: i32) -> Option<f64> {
-        self.inner.iparam(n)
-    }
+    fn iparam(&self, n: i32) -> Option<f64> { self.inner.iparam(n) }
 
     fn parameter(&self, array: ParamArray, n: i32) -> Option<f64> {
         self.inner
@@ -1180,9 +1063,7 @@ impl ParamEnv for FittingEnv {
             .or_else(|| self.owner_parameter(array, n))
     }
 
-    fn design_dimension(&self, id: i32) -> Option<f64> {
-        self.inner.design_dimension(id)
-    }
+    fn design_dimension(&self, id: i32) -> Option<f64> { self.inner.design_dimension(id) }
 
     fn attribute_number(&self, attribute: &AttribRef<'_>) -> Option<f64> {
         self.inner.attribute_number(attribute).or_else(|| {
@@ -1199,9 +1080,7 @@ impl ParamEnv for FittingEnv {
         })
     }
 
-    fn uda_number(&self, key: u32, subscript: Option<f64>) -> Option<f64> {
-        self.inner.uda_number(key, subscript)
-    }
+    fn uda_number(&self, key: u32, subscript: Option<f64>) -> Option<f64> { self.inner.uda_number(key, subscript) }
 
     fn lookup_parameter_attribute(&self, attribute: &AttribRef<'_>) -> ParameterLookup {
         match self.inner.lookup_parameter_attribute(attribute) {
@@ -1235,11 +1114,7 @@ impl ParamEnv for FittingEnv {
 }
 
 /// 目录属性按 `env` 求值：存的数、求得出的公式给 `Some`；没设、求不出、不在模板里都是 `None`。
-fn number(
-    target: &DbElement,
-    attribute: &str,
-    env: &dyn ParamEnv,
-) -> Result<Option<f64>, DbElementError> {
+fn number(target: &DbElement, attribute: &str, env: &dyn ParamEnv) -> Result<Option<f64>, DbElementError> {
     match target.get_number(attribute, env) {
         Ok(number) => Ok(number.value().filter(|value| value.is_finite())),
         Err(DbElementError::UnknownAttribute { .. }) => Ok(None),
@@ -1290,10 +1165,7 @@ fn catalogue_axis(
     };
     let sign = if negated { -1.0 } else { 1.0 };
     if number == 0 {
-        return Ok(Some(Axis {
-            origin: DVec3::ZERO,
-            direction: DVec3::Z * sign,
-        }));
+        return Ok(Some(Axis { origin: DVec3::ZERO, direction: DVec3::Z * sign, }));
     }
     Ok(points
         .iter()
@@ -1306,9 +1178,7 @@ fn catalogue_axis(
         }))
 }
 
-fn describe(element: &DbElement) -> String {
-    wire_refno(element.refno())
-}
+fn describe(element: &DbElement) -> String { wire_refno(element.refno()) }
 
 /// NLCY：PAXI 上从 PBDI 到 PTDI 的轴线（构件局部系）与直径（`getCataData` L1426-1487）。
 #[allow(clippy::type_complexity)]
@@ -1327,15 +1197,10 @@ fn cylinder_line(
     let Some(axis) = catalogue_axis(cylinder, "PAXI", env, points)? else {
         return Ok(Err(format!("{} 的 PAXI", describe(cylinder))));
     };
-    Ok(Ok((
-        axis.origin + axis.direction * bottom,
-        axis.origin + axis.direction * top,
-        diameter.abs(),
-    )))
+    Ok(Ok((axis.origin + axis.direction * bottom, axis.origin + axis.direction * top, diameter.abs())))
 }
 
 /// NSBO：PX / PY / PZ 居中、PXLE / PYLE / PZLE 的盒，轴同构件（`getBoxEightPossWithPos` 取 `this.ori`）。有一边为零的
-/// 不出（PML `poss.unique()` 不满 8 个就 `skip`）。
 #[allow(clippy::type_complexity)]
 fn box_edges(
     primitive: &DbElement,
@@ -1431,12 +1296,7 @@ fn floor_volume(set: &Arc<DbSet>, floor: &DbElement, shape: Option<&CivilShape>)
 
 /// `DbSet` 登记的全部 DESI 库的 SPAMAP 里包围盒碰到 `probe`、类型在 `nouns` 里的元素，按库号、refno。读不动的库跳过并
 /// 留一句话。
-fn spamap_hits(
-    set: &Arc<DbSet>,
-    probe: &Aabb,
-    nouns: &[&str],
-    issues: &mut Vec<String>,
-) -> Vec<RefNo> {
+fn spamap_hits(set: &Arc<DbSet>, probe: &Aabb, nouns: &[&str], issues: &mut Vec<String>) -> Vec<RefNo> {
     let mut hits = Vec::new();
     for dbnum in design_dbs(set) {
         let index = match host::spamap_index(set, dbnum) {
@@ -1482,16 +1342,11 @@ fn floor_walls(
             Ok(true) => {}
             Ok(false) => continue,
             Err(error) => {
-                issues.push(format!(
-                    "楼板旁的墙 {} 读不出所在 SITE，跳过：{error}",
-                    wire_refno(refno)
-                ));
+                issues.push(format!("楼板旁的墙 {} 读不出所在 SITE，跳过：{error}", wire_refno(refno)));
                 continue;
             }
         }
         // 没有 `SPRE` 的 STWALL 在 E3D 里没有实体，不算板上的墙，也不留话（`stwall_without_solid`，与找墙同一条）。
-        // PML 的 `getDataOfCivil` 在它上面什么都不读就返回（L443-447），`getonwallindices` 只收读出了 `lines` 的墙
-        // （L1846），不会拿它出尺寸。
         if stwall_without_solid(&wall) {
             continue;
         }
@@ -1499,18 +1354,11 @@ fn floor_walls(
         let (element, shape) = match element_view(&wall, &mut notes) {
             Ok((element, Some(shape))) => (element, shape),
             Ok((_, None)) => {
-                issues.push(format!(
-                    "楼板旁的墙 {} 没有几何，跳过：{}",
-                    wire_refno(refno),
-                    notes.join("；")
-                ));
+                issues.push(format!("楼板旁的墙 {} 没有几何，跳过：{}", wire_refno(refno), notes.join("；")));
                 continue;
             }
             Err(error) => {
-                issues.push(format!(
-                    "楼板旁的墙 {} 读不成，跳过：{error}",
-                    wire_refno(refno)
-                ));
+                issues.push(format!("楼板旁的墙 {} 读不成，跳过：{error}", wire_refno(refno)));
                 continue;
             }
         };
@@ -1551,13 +1399,11 @@ pub fn floor_wall_site(wall: &DbElement) -> Result<Option<String>, DbElementErro
 /// PML 楼板收板旁的墙时的 SITE 条件（`getonwallindices` L1823 `with (not(matchwild(name of site,'/MDS*')))`）：
 /// SITE 名以 [`FLOOR_WALL_EXCLUDED_SITE_PREFIX`] 开头的（标准件 / 模板站点）不收；没有 SITE 的（模板世界里的墙）
 /// `name of site` 取不到，按读代码推断同样不收（`site` 为 `None`）。大小写原样比（求解器 `kd_points::matchwild` 同一
-/// 口径）。
 pub fn floor_wall_site_admits(site: Option<&str>) -> bool {
     site.is_some_and(|name| !name.starts_with(FLOOR_WALL_EXCLUDED_SITE_PREFIX))
 }
 
 /// 楼板旁的墙过不过 SITE 条件：按 [`floor_wall_site_admits`] 判这面墙的 [`floor_wall_site`]。建筑与土建两种楼板都过
-/// 这一条——PML 两个窗体收板旁的墙走的是同一个 `getonwallindices`（L1823），见模块文档「楼板」。
 pub fn floor_wall_site_passes(mode: CivilMode, wall: &DbElement) -> Result<bool, DbElementError> {
     match mode {
         CivilMode::Arch | CivilMode::Civil => {
@@ -1570,10 +1416,7 @@ pub fn floor_wall_site_passes(mode: CivilMode, wall: &DbElement) -> Result<bool,
 fn doors_on(wall: &DbElement, doors: &DoorRule, issues: &mut Vec<String>) -> Vec<CivilMember> {
     let mut fitts = Vec::new();
     if let Err(error) = descendants_of(wall, &["FITT"], &mut fitts, 0) {
-        issues.push(format!(
-            "墙 {} 上的门没收全：{error}",
-            wire_refno(wall.refno())
-        ));
+        issues.push(format!("墙 {} 上的门没收全：{error}", wire_refno(wall.refno())));
     }
     let mut members = Vec::new();
     for fitt in &fitts {
@@ -1590,9 +1433,7 @@ fn doors_on(wall: &DbElement, doors: &DoorRule, issues: &mut Vec<String>) -> Vec
 }
 
 /// 楼板收房间的空间查询盒（`getrooms` L2093-2102）：楼板体积的顶面再抬 [`ROOM_RISE_MM`]。
-fn room_probe(volume: Aabb) -> Aabb {
-    Aabb::new(volume.min, volume.max + DVec3::Z * ROOM_RISE_MM)
-}
+fn room_probe(volume: Aabb) -> Aabb { Aabb::new(volume.min, volume.max + DVec3::Z * ROOM_RISE_MM) }
 
 /// 房间 PANE（属主是 SBFR）所在的房间 FRMW；别的 PANE 给 `None`。
 fn room_pane_of(pane: &DbElement) -> Result<Option<DbElement>, DbElementError> {
@@ -1606,11 +1447,7 @@ fn room_pane_of(pane: &DbElement) -> Result<Option<DbElement>, DbElementError> {
 }
 
 /// 楼板附近的房间与各自的 FRMW（见模块文档「楼板」）。
-fn floor_rooms(
-    set: &Arc<DbSet>,
-    volume: Aabb,
-    issues: &mut Vec<String>,
-) -> Vec<(DbElement, CivilRoom)> {
+fn floor_rooms(set: &Arc<DbSet>, volume: Aabb, issues: &mut Vec<String>) -> Vec<(DbElement, CivilRoom)> {
     let probe = room_probe(volume);
     let mut frames = Vec::new();
     let mut seen = HashSet::new();
@@ -1648,9 +1485,7 @@ fn floor_rooms(
 /// 叠放的楼板，同一个房间会被几块板的空间查询同时收进来，各写一遍房间号。`floor` 收到的每个房间，候选楼板 = 与
 /// `floor` 同类（按判型规则，建筑、土建分开）、同一个查询（[`room_probe`]）也会收进这个房间的全部楼板，含 `floor`
 /// 自己；交 [`assign_room`]，只留归 `floor` 的。视图契约不变：别的板的房间不出现在 `rooms` 里，不留话。
-///
 /// 候选从房间 PANE 的 SPAMAP 盒反查（盒底放低 [`ROOM_RISE_MM`]，一次请求一趟），每块邻板要判型、读它自己的板面求
-/// [`floor_top`]（[`neighbour_floor`]）；读不成、没有板顶的不当候选（求解器同样不在它上面写房间号）。
 fn owned_rooms(
     set: &Arc<DbSet>,
     floor: &CivilQueryResult,
@@ -1742,10 +1577,7 @@ fn neighbour_floor(set: &Arc<DbSet>, refno: RefNo, mode: CivilMode) -> Option<(A
 }
 
 /// PML `floorRoom`：名字含 `-ARCH-` / `-RM` / `-R-`、名下有 SBFR 的 FRMW；名下全部 PANE 各给中心较低的那张面。
-fn room_view(
-    frame: &DbElement,
-    issues: &mut Vec<String>,
-) -> Result<Option<CivilRoom>, DbElementError> {
+fn room_view(frame: &DbElement, issues: &mut Vec<String>) -> Result<Option<CivilRoom>, DbElementError> {
     let Some(name) = soft(frame.stored_name())?.flatten() else {
         return Ok(None);
     };
@@ -1779,8 +1611,5 @@ fn room_view(
             )),
         }
     }
-    Ok(Some(CivilRoom {
-        frmw_name: name,
-        panes: faces,
-    }))
+    Ok(Some(CivilRoom { frmw_name: name, panes: faces, }))
 }

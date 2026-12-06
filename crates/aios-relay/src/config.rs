@@ -1,5 +1,4 @@
 //! 成员配置 `RelayConfig`（规范 8.1.1）。
-//!
 //! 落盘键在 `relay.toml`，由控制面用 `toml_edit` 写（未知键保留）。这里只负责把已解析的
 //! 顶层表变成结构体并校验。不读环境变量，不读 `DbOption`。
 
@@ -26,9 +25,7 @@ pub fn is_ident(value: &str) -> bool {
     true
 }
 
-pub fn same_ident(left: &str, right: &str) -> bool {
-    left.eq_ignore_ascii_case(right)
-}
+pub fn same_ident(left: &str, right: &str) -> bool { left.eq_ignore_ascii_case(right) }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldError {
@@ -38,10 +35,7 @@ pub struct FieldError {
 
 impl FieldError {
     fn new(field: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self {
-            field: field.into(),
-            reason: reason.into(),
-        }
+        Self { field: field.into(), reason: reason.into(), }
     }
 }
 
@@ -121,10 +115,7 @@ impl RelayConfig {
     /// 其他成员下载 CBA 的基址：`<advertise_base>/api/v1/collab/archives`。
     /// 消息和清单里的 `file_server_host` 填这个值。
     pub fn archives_url(&self) -> String {
-        format!(
-            "{}/api/v1/collab/archives",
-            self.advertise_base.trim_end_matches('/')
-        )
+        format!("{}/api/v1/collab/archives", self.advertise_base.trim_end_matches('/'))
     }
 
     /// 空串视为没配。验签与令牌用它；不要把空串当密钥。
@@ -195,10 +186,7 @@ impl fmt::Display for RelayConfig {
 /// 从 toml 文本解析并校验。toml 本身不合法时 `field` 为 `relay.toml`。
 pub fn parse_toml(text: &str) -> Result<RelayConfig, Vec<FieldError>> {
     let value: toml::Value = toml::from_str(text).map_err(|error| {
-        vec![FieldError::new(
-            "relay.toml",
-            format!("不是合法的 TOML：{error}"),
-        )]
+        vec![FieldError::new("relay.toml", format!("不是合法的 TOML：{error}"))]
     })?;
     from_toml(&value)
 }
@@ -283,22 +271,8 @@ pub fn from_toml(value: &toml::Value) -> Result<RelayConfig, Vec<FieldError>> {
             None => errors.push(FieldError::new("location_dbs", "必须是整数数组")),
         }
     }
-    assign_u64(
-        value,
-        "manifest_interval_secs",
-        10,
-        u64::MAX,
-        &mut config.manifest_interval_secs,
-        &mut errors,
-    );
-    assign_u64(
-        value,
-        "detect_interval_secs",
-        1,
-        u64::MAX,
-        &mut config.detect_interval_secs,
-        &mut errors,
-    );
+    assign_u64(value, "manifest_interval_secs", 10, u64::MAX, &mut config.manifest_interval_secs, &mut errors);
+    assign_u64(value, "detect_interval_secs", 1, u64::MAX, &mut config.detect_interval_secs, &mut errors);
     assign_bool(value, "require_signature", &mut config.require_signature, &mut errors);
     assign_bool(value, "readonly_copies", &mut config.readonly_copies, &mut errors);
     if let Some(keep) = value.get("backup_keep") {
@@ -343,32 +317,20 @@ pub fn validate(config: &RelayConfig) -> Vec<FieldError> {
         errors.push(FieldError::new("schema", "只认 1"));
     }
     if !is_ident(&config.group_id) {
-        errors.push(FieldError::new(
-            "group_id",
-            "须为标识格式：字母或数字开头，其余为字母、数字、下划线或连字符，最长 32",
-        ));
+        errors.push(FieldError::new("group_id", "须为标识格式：字母或数字开头，其余为字母、数字、下划线或连字符，最长 32"));
     }
     if config.project_code.trim().is_empty() {
         errors.push(FieldError::new("project_code", "不能为空"));
     }
     if !is_ident(&config.location) {
-        errors.push(FieldError::new(
-            "location",
-            "须为标识格式：字母或数字开头，其余为字母、数字、下划线或连字符，最长 32",
-        ));
+        errors.push(FieldError::new("location", "须为标识格式：字母或数字开头，其余为字母、数字、下划线或连字符，最长 32"));
     }
     let mut seen = std::collections::BTreeSet::new();
     for (index, db) in config.location_dbs.iter().enumerate() {
         if !(1..=2_147_483_647).contains(db) {
-            errors.push(FieldError::new(
-                format!("location_dbs[{index}]"),
-                "必须在 1–2147483647",
-            ));
+            errors.push(FieldError::new(format!("location_dbs[{index}]"), "必须在 1–2147483647"));
         } else if !seen.insert(*db) {
-            errors.push(FieldError::new(
-                format!("location_dbs[{index}]"),
-                format!("库号 {db} 重复"),
-            ));
+            errors.push(FieldError::new(format!("location_dbs[{index}]"), format!("库号 {db} 重复")));
         }
     }
     if config.broker_host.trim().is_empty()
@@ -420,14 +382,7 @@ fn required_string(value: &toml::Value, key: &str) -> Result<String, FieldError>
     }
 }
 
-fn assign_u64(
-    value: &toml::Value,
-    key: &str,
-    min: u64,
-    max: u64,
-    slot: &mut u64,
-    errors: &mut Vec<FieldError>,
-) {
+fn assign_u64(value: &toml::Value, key: &str, min: u64, max: u64, slot: &mut u64, errors: &mut Vec<FieldError>) {
     let Some(raw) = value.get(key) else {
         return;
     };
@@ -443,12 +398,7 @@ fn assign_u64(
     }
 }
 
-fn assign_bool(
-    value: &toml::Value,
-    key: &str,
-    slot: &mut bool,
-    errors: &mut Vec<FieldError>,
-) {
+fn assign_bool(value: &toml::Value, key: &str, slot: &mut bool, errors: &mut Vec<FieldError>) {
     let Some(raw) = value.get(key) else {
         return;
     };
@@ -537,8 +487,7 @@ unknown_kept_by_writer = true
                 let trimmed = line.trim();
                 !(trimmed.starts_with(key) && trimmed[key.len()..].trim_start().starts_with('='))
             })
-            .map(str::to_string)
-            .collect();
+            .map(str::to_string).collect();
         lines.push(format!("{key} = {literal}"));
         lines.join("\n")
     }

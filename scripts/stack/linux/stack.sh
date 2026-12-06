@@ -17,7 +17,7 @@
 # 库版本的细查、房间。依赖：bash 4+、coreutils、curl、awk、ss（iproute2）、setsid 和 flock（util-linux）、jq（包里 bin/jq）。
 
 set -u
-STACK_VERSION='0.5.3'
+STACK_VERSION='0.5.5'
 SERVICES=(database backend rs_server frontend)
 export LC_ALL=C.UTF-8 2>/dev/null || true
 

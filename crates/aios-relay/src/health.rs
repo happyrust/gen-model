@@ -1,17 +1,6 @@
 //! RelayHealth 登记簿（R2）：中继两条 MQTT 连接与两个任务的细化运行态，供 Overview 读取。
-//!
 //! - Publisher_Connection / Subscriber_Connection 各一个 `ConnCell`：Connection_State
-//!   （`connected` / `disconnected` / `not_running`）、状态变化时刻（只在取值改变或激活重置时更新）、
-//!   最近一次错误（摘要 ≤ 200 码点 + 时刻，仅「因错误断开」时有值）、代次（每次重置 +1，
-//!   旧事件循环的迟到上报据此丢弃）。
-//! - Watch_Task 最近一次完成一轮检测的时刻与生效的 `detect_interval`；Subscriber_Task 最近一次
-//!   收到 `Sync/E3d` 消息的时刻；本次激活时刻。
-//! - 供事件循环上报的句柄：`ConnReporter`（ConnAck / 事件循环错误 / 订阅被拒）、
-//!   `WatchReporter`（一轮完成 / 当前轮询间隔）、`SubReporter`（收到消息）。
-//!
 //! 并发：每个单元一把 `std::sync::Mutex`，事件循环写、Overview 读，临界区只做赋值、不跨 `.await`。
-//! 既有的 [`super::file_sync::MQTT_CONNECT_STATUS`]（两条连接共用、停止后不复位）原样保留，
-//! 与这里分开维护（R2.19）。
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -48,7 +37,6 @@ struct ConnCell {
     /// 仅「因错误断开」时有值：`(截断后的摘要, 发生时刻)`。
     last_error: Option<(String, DateTime<Utc>)>,
     /// 最近一次 ConnAck 的时刻；出错时据此判「连上即掉」（relay-sim-regions R6：同 location 的两个实例 client id 相同，
-    /// broker 互踢，表现为每秒一次 ConnAck → 断开）。出错即清，避免一次 ConnAck 被算多次。
     last_connack_at: Option<DateTime<Utc>>,
     /// 连续「连上即掉」次数；正常断开（上次 ConnAck 不在窗口内）归零。
     flaps: u32,
@@ -104,9 +92,7 @@ pub struct ConnSnapshot {
 
 impl ConnCellHandle {
     pub fn new_not_running() -> Self {
-        Self {
-            cell: Arc::new(Mutex::new(ConnCell::new_not_running())),
-        }
+        Self { cell: Arc::new(Mutex::new(ConnCell::new_not_running())), }
     }
 
     /// 带角色与本站 location 的版本：flapping 登记到 `conflicts` 时要说清是哪条连接、哪个站。
@@ -114,14 +100,10 @@ impl ConnCellHandle {
         let mut cell = ConnCell::new_not_running();
         cell.label = label;
         cell.location = location.to_string();
-        Self {
-            cell: Arc::new(Mutex::new(cell)),
-        }
+        Self { cell: Arc::new(Mutex::new(cell)), }
     }
 
-    fn lock(&self) -> MutexGuard<'_, ConnCell> {
-        self.cell.lock().unwrap_or_else(|p| p.into_inner())
-    }
+    fn lock(&self) -> MutexGuard<'_, ConnCell> { self.cell.lock().unwrap_or_else(|p| p.into_inner()) }
 
     /// 激活重置（R2.2）：新建连接时调用——代次 +1，标 `Disconnected`，时刻 = 激活时刻，清错误。
     pub fn reset_for_activation(&self, at: DateTime<Utc>) {
@@ -141,21 +123,14 @@ impl ConnCellHandle {
     }
 
     /// 当前代次（配给 [`ConnReporter`]，使事件循环只能用自己那一代写入）。
-    pub fn generation(&self) -> u64 {
-        self.lock().generation
-    }
+    pub fn generation(&self) -> u64 { self.lock().generation }
 
     /// 取一个绑定当前代次的上报句柄。
     pub fn reporter(&self, clock: Arc<dyn Clock>) -> ConnReporter {
-        ConnReporter {
-            cell: self.cell.clone(),
-            generation: self.generation(),
-            clock,
-        }
+        ConnReporter { cell: self.cell.clone(), generation: self.generation(), clock, }
     }
 
     /// 按「有效状态」规则读出快照（R2.6）：未激活或任务已结束 → 惰性记为 `NotRunning`
-    /// （时刻 = 读取时刻，仅当当前记录值不是 `NotRunning` 时才改时刻/清错误）；否则取记录值。
     /// `last_error` 只在有效状态为 `disconnected` 时输出。
     pub fn snapshot(&self, inputs: EffectiveStateInputs, now: DateTime<Utc>) -> ConnSnapshot {
         let mut cell = self.lock();
@@ -177,12 +152,7 @@ impl ConnCellHandle {
         } else {
             (None, None)
         };
-        ConnSnapshot {
-            state: effective,
-            state_changed_at: cell.state_changed_at,
-            last_error,
-            last_error_at,
-        }
+        ConnSnapshot { state: effective, state_changed_at: cell.state_changed_at, last_error, last_error_at, }
     }
 }
 
@@ -214,7 +184,6 @@ impl ConnReporter {
 
     /// 事件循环错误（含 `Err(e)`）：→ `Disconnected`，`last_error` = (截断摘要, now)（R2.5）。
     /// 上次 ConnAck 在 [`super::conflicts::FLAP_WINDOW_SECS`] 内 → 记一次「连上即掉」，连续达到
-    /// [`super::conflicts::FLAP_THRESHOLD`] 次起每次都登记到冲突簿（同 location 两实例互踢的症状）。
     pub fn error(&self, summary: &str) {
         let truncated = super::text::truncate_summary(summary);
         let mut flap_report: Option<(&'static str, String, u32)> = None;
@@ -266,9 +235,7 @@ pub struct WatchSnapshot {
 
 impl WatchHandle {
     pub fn new() -> Self {
-        Self {
-            cell: Arc::new(Mutex::new(WatchCell::default())),
-        }
+        Self { cell: Arc::new(Mutex::new(WatchCell::default())), }
     }
 
     pub fn mark_running(&self) {
@@ -280,10 +247,7 @@ impl WatchHandle {
     }
 
     pub fn reporter(&self, clock: Arc<dyn Clock>) -> WatchReporter {
-        WatchReporter {
-            cell: self.cell.clone(),
-            clock,
-        }
+        WatchReporter { cell: self.cell.clone(), clock, }
     }
 
     pub fn snapshot(&self, task_running: bool) -> WatchSnapshot {
@@ -294,15 +258,11 @@ impl WatchHandle {
         }
     }
 
-    pub fn interval_secs(&self) -> Option<u64> {
-        self.cell.lock().unwrap_or_else(|p| p.into_inner()).interval_secs
-    }
+    pub fn interval_secs(&self) -> Option<u64> { self.cell.lock().unwrap_or_else(|p| p.into_inner()).interval_secs }
 }
 
 impl Default for WatchHandle {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 pub struct WatchReporter {
@@ -342,31 +302,21 @@ pub struct SubSnapshot {
 
 impl SubHandle {
     pub fn new() -> Self {
-        Self {
-            cell: Arc::new(Mutex::new(SubCell::default())),
-        }
+        Self { cell: Arc::new(Mutex::new(SubCell::default())), }
     }
 
     pub fn reporter(&self, clock: Arc<dyn Clock>) -> SubReporter {
-        SubReporter {
-            cell: self.cell.clone(),
-            clock,
-        }
+        SubReporter { cell: self.cell.clone(), clock, }
     }
 
     pub fn snapshot(&self, task_running: bool) -> SubSnapshot {
         let cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
-        SubSnapshot {
-            running: task_running,
-            last_message_at: cell.last_message_at,
-        }
+        SubSnapshot { running: task_running, last_message_at: cell.last_message_at, }
     }
 }
 
 impl Default for SubHandle {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 pub struct SubReporter {
@@ -389,16 +339,13 @@ mod tests {
     use proptest::prelude::*;
 
     fn clock_at(secs: i64) -> Arc<ManualClock> {
-        Arc::new(ManualClock::new(
-            DateTime::<Utc>::from_timestamp(secs, 0).unwrap(),
-        ))
+        Arc::new(ManualClock::new(DateTime::<Utc>::from_timestamp(secs, 0).unwrap()))
     }
 
     fn advance(clock: &ManualClock, by: chrono::Duration) {
         clock.set(clock.now_utc() + by);
     }
 
-    /// relay-sim-regions R6：ConnAck 后几秒内就断、连续三次 → 冲突簿记 mqtt_flapping；隔很久才断的不算。
     #[test]
     fn repeated_connect_then_drop_is_reported_as_flapping() {
         let _guard = super::super::conflicts::test_lock();
@@ -406,12 +353,10 @@ mod tests {
         let handle = ConnCellHandle::new_not_running_labeled("publisher", "unit-health-flap");
         handle.reset_for_activation(clock.now_utc());
         let reporter = handle.reporter(clock.clone());
-        // 正常断网：上次 ConnAck 在 60 s 前 → 不算 flap
         reporter.connack();
         advance(clock.as_ref(), chrono::Duration::seconds(60));
         reporter.error("connection reset");
         assert!(super::super::conflicts::active().iter().all(|c| c.location != "unit-health-flap"));
-        // 互踢：连上 1–2 s 就掉，三次
         for _ in 0..3 {
             advance(clock.as_ref(), chrono::Duration::seconds(1));
             reporter.connack();
@@ -422,7 +367,6 @@ mod tests {
         let flap = conflicts.iter().find(|c| c.kind == "mqtt_flapping" && c.location == "unit-health-flap").expect("flapping recorded");
         assert_eq!(flap.source, "publisher");
         assert!(flap.detail.contains("连续 3 次"), "{}", flap.detail);
-        // 之后一次正常的长连接再断：计数归零，不再新增
         let before = flap.count;
         advance(clock.as_ref(), chrono::Duration::seconds(1));
         reporter.connack();
@@ -437,38 +381,25 @@ mod tests {
         let handle = ConnCellHandle::new_not_running();
         handle.reset_for_activation(clock.now_utc());
         let reporter = handle.reporter(clock.clone());
-
         reporter.connack();
         let snap = handle.snapshot(
-            EffectiveStateInputs {
-                active: true,
-                task_running: true,
-            },
+            EffectiveStateInputs { active: true, task_running: true, },
             clock.now_utc(),
         );
         assert_eq!(snap.state, ConnState::Connected);
         assert!(snap.last_error.is_none());
-
         clock.set(DateTime::<Utc>::from_timestamp(1_010, 0).unwrap());
         reporter.error("connection refused");
         let snap = handle.snapshot(
-            EffectiveStateInputs {
-                active: true,
-                task_running: true,
-            },
+            EffectiveStateInputs { active: true, task_running: true, },
             clock.now_utc(),
         );
         assert_eq!(snap.state, ConnState::Disconnected);
         assert_eq!(snap.last_error.as_deref(), Some("connection refused"));
         assert!(snap.last_error_at.is_some());
-
-        // connack 清错误
         reporter.connack();
         let snap = handle.snapshot(
-            EffectiveStateInputs {
-                active: true,
-                task_running: true,
-            },
+            EffectiveStateInputs { active: true, task_running: true, },
             clock.now_utc(),
         );
         assert_eq!(snap.state, ConnState::Connected);
@@ -481,17 +412,12 @@ mod tests {
         let handle = ConnCellHandle::new_not_running();
         handle.reset_for_activation(clock.now_utc());
         let stale_reporter = handle.reporter(clock.clone());
-        // 再来一次激活重置：代次 +1，上面拿到的 reporter 变成旧代次
         handle.reset_for_activation(clock.now_utc());
         stale_reporter.connack();
         let snap = handle.snapshot(
-            EffectiveStateInputs {
-                active: true,
-                task_running: true,
-            },
+            EffectiveStateInputs { active: true, task_running: true, },
             clock.now_utc(),
         );
-        // 新一代仍是 Disconnected（激活重置的初值），旧代次的 connack 没有生效
         assert_eq!(snap.state, ConnState::Disconnected);
     }
 
@@ -501,24 +427,15 @@ mod tests {
         let handle = ConnCellHandle::new_not_running();
         handle.reset_for_activation(clock.now_utc());
         handle.reporter(clock.clone()).connack();
-
         let snap = handle.snapshot(
-            EffectiveStateInputs {
-                active: false,
-                task_running: true,
-            },
+            EffectiveStateInputs { active: false, task_running: true, },
             clock.now_utc(),
         );
         assert_eq!(snap.state, ConnState::NotRunning);
-
-        // 任务已结束同样算 not_running，即使 active = true
         handle.reset_for_activation(clock.now_utc());
         handle.reporter(clock.clone()).connack();
         let snap = handle.snapshot(
-            EffectiveStateInputs {
-                active: true,
-                task_running: false,
-            },
+            EffectiveStateInputs { active: true, task_running: false, },
             clock.now_utc(),
         );
         assert_eq!(snap.state, ConnState::NotRunning);
@@ -533,10 +450,7 @@ mod tests {
         reporter.connack();
         let t1 = handle
             .snapshot(
-                EffectiveStateInputs {
-                    active: true,
-                    task_running: true,
-                },
+                EffectiveStateInputs { active: true, task_running: true, },
                 clock.now_utc(),
             )
             .state_changed_at;
@@ -544,25 +458,18 @@ mod tests {
         reporter.connack(); // 已是 Connected，不应改时刻
         let t2 = handle
             .snapshot(
-                EffectiveStateInputs {
-                    active: true,
-                    task_running: true,
-                },
+                EffectiveStateInputs { active: true, task_running: true, },
                 clock.now_utc(),
             )
             .state_changed_at;
         assert_eq!(t1, t2);
     }
 
-    // Feature: relay-monitoring, Property 4: 连接状态单元不变式
-    // Validates: Requirements 2.1, 2.3, 2.4, 2.5
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
         #[test]
-        fn prop_conn_cell_invariants(
-            events in prop::collection::vec(0u8..=3, 0..30),
-        ) {
+        fn prop_conn_cell_invariants(events in prop::collection::vec(0u8..=3, 0..30)) {
             let clock = clock_at(1_000);
             let handle = ConnCellHandle::new_not_running();
             handle.reset_for_activation(clock.now_utc());
@@ -574,7 +481,6 @@ mod tests {
                     1 => reporter.error(&format!("err-{i}")),
                     2 => reporter.suback_rejected(),
                     _ => {
-                        // 激活重置：生成新 reporter，旧的变成过期代次
                         handle.reset_for_activation(clock.now_utc());
                         reporter = handle.reporter(clock.clone());
                     }

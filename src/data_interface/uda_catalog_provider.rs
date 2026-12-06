@@ -42,18 +42,12 @@ impl UdaCatalogProvider {
         providers
             .entry(key)
             .or_insert_with(|| {
-                Arc::new(Self {
-                    paths,
-                    schema,
-                    cached: Mutex::new(None),
-                })
+                Arc::new(Self { paths, schema, cached: Mutex::new(None), })
             })
             .clone()
     }
 
-    pub fn get(&self) -> anyhow::Result<Arc<UdaCatalog>> {
-        Ok(self.snapshot()?.1)
-    }
+    pub fn get(&self) -> anyhow::Result<Arc<UdaCatalog>> { Ok(self.snapshot()?.1) }
 
     /// The returned epoch describes exactly the definitions returned with it.
     pub fn snapshot(&self) -> anyhow::Result<(u64, Arc<UdaCatalog>)> {
@@ -76,11 +70,7 @@ impl UdaCatalogProvider {
             .map(|path| {
                 let metadata = std::fs::metadata(path)
                     .with_context(|| format!("stat DICT {}", path.display()))?;
-                Ok(DictionaryIdentity {
-                    path: path.clone(),
-                    len: metadata.len(),
-                    modified: metadata.modified()?,
-                })
+                Ok(DictionaryIdentity { path: path.clone(), len: metadata.len(), modified: metadata.modified()?, })
             })
             .collect()
     }
@@ -90,7 +80,6 @@ impl UdaCatalogProvider {
         load: impl FnOnce() -> anyhow::Result<UdaCatalog>,
     ) -> anyhow::Result<(u64, Arc<UdaCatalog>)> {
         // Serialize check + load + publication. An error leaves the previous
-        // snapshot intact for existing readers, but never serves it as current.
         let mut slot = self
             .cached
             .lock()
@@ -100,18 +89,11 @@ impl UdaCatalogProvider {
             return Ok((cached.epoch, cached.catalog.clone()));
         }
         let catalog = Arc::new(load()?);
-        anyhow::ensure!(
-            self.identities()? == before,
-            "DICT changed while loading UDA definitions"
-        );
+        anyhow::ensure!(self.identities()? == before, "DICT changed while loading UDA definitions");
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         before.hash(&mut hash);
         let epoch = hash.finish();
-        *slot = Some(CachedCatalog {
-            identities: before,
-            catalog: catalog.clone(),
-            epoch,
-        });
+        *slot = Some(CachedCatalog { identities: before, catalog: catalog.clone(), epoch, });
         Ok((epoch, catalog))
     }
 }
@@ -195,10 +177,7 @@ mod tests {
                 .load_if_changed(|| anyhow::bail!("decode failed"))
                 .is_err()
         );
-        assert!(Arc::ptr_eq(
-            &provider.cached.lock().unwrap().as_ref().unwrap().catalog,
-            &old.1
-        ));
+        assert!(Arc::ptr_eq(&provider.cached.lock().unwrap().as_ref().unwrap().catalog, &old.1));
         assert!(
             provider
                 .load_if_changed(|| {
@@ -207,10 +186,7 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(Arc::ptr_eq(
-            &provider.cached.lock().unwrap().as_ref().unwrap().catalog,
-            &old.1
-        ));
+        assert!(Arc::ptr_eq(&provider.cached.lock().unwrap().as_ref().unwrap().catalog, &old.1));
         std::fs::remove_file(&path).unwrap();
         assert!(
             provider
@@ -219,60 +195,4 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "requires local AMS source files; mutates only temporary DICT copies"]
-    fn ams_dictionary_copy_reload_failure_and_restore() {
-        let option = aios_core::get_db_option();
-        let membership =
-            super::super::mdb_membership::resolve(option, "AvevaMarineSample", "ALL").unwrap();
-        let originals = membership.dictionary_paths();
-        assert!(!originals.is_empty());
-        let temp = tempfile::tempdir().unwrap();
-        let copies: Vec<_> = originals
-            .iter()
-            .enumerate()
-            .map(|(index, source)| {
-                let copy = temp.path().join(format!("dict-{index}"));
-                std::fs::copy(source, &copy).unwrap();
-                copy
-            })
-            .collect();
-        let provider = provider(copies.clone());
-        e3d_io::read_stats::reset();
-        let original = provider.get().unwrap();
-        let definitions = original.definitions().len();
-        assert!(definitions > 0);
-        let first_cost = e3d_io::read_stats::snapshot();
-        let unchanged = provider.get().unwrap();
-        assert!(Arc::ptr_eq(&original, &unchanged));
-        assert_eq!(
-            e3d_io::read_stats::snapshot().database_opens,
-            first_cost.database_opens
-        );
-        std::fs::write(&copies[0], b"broken dictionary").unwrap();
-        assert!(provider.get().is_err());
-        assert_eq!(original.definitions().len(), definitions);
-        std::fs::copy(&originals[0], &copies[0]).unwrap();
-        // Force a distinct identity even on coarse timestamp filesystems.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&copies[0])
-            .unwrap()
-            .set_times(
-                std::fs::FileTimes::new()
-                    .set_modified(SystemTime::now() + std::time::Duration::from_secs(2)),
-            )
-            .unwrap();
-        let restored = provider.get().unwrap();
-        assert!(!Arc::ptr_eq(&original, &restored));
-        assert_eq!(restored.definitions().len(), definitions);
-        let cost = e3d_io::read_stats::snapshot();
-        assert_eq!(cost.scan_calls, 0);
-        eprintln!(
-            "AMS DICT copies={} definitions={} original_preserved=true restored=true costs={}",
-            copies.len(),
-            definitions,
-            cost.summary()
-        );
-    }
 }

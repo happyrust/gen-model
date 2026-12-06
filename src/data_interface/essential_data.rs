@@ -1,21 +1,7 @@
 //! 必备数据启动入库的账与结论（ADR-110）。
-//!
 //! 「必备数据」是 Meta 阶段整组（SYST / DICT / COMM / MISC / GLB / GLOB，ADR-107 决策 1）。站点每次启动要把其中
-//! 每个库入到「启动重扫那一刻文件的最新会话」。这个模块只记账、下结论，自己不排批次也不跑批次：
-//!
-//! - 启动主线在 Web 服务应答之前开账（[`begin_startup`]），走到「必备数据」那一步时轮询结论（[`poll_startup`]）；
-//! - 重扫把它看到的每个 Meta 文件报进来（[`record_sweep`]），没扫成也报（[`record_sweep_failure`]）；
-//! - 批次收口报应用到了哪个会话（[`note_applied`]）；
-//! - `/health.essential_data` 读 [`health`]。
-//!
-//! 自动重试（各 2 次，第 3 次还不行就停）也只是记账与约时间，扫与排还是重扫和队列的事：
-//!
-//! - 入库失败：worker 记失败时报进来（[`note_failed`]），这里约一轮 10 秒 / 30 秒后的整面重扫把它重新排上；
 //! - 文件读不出：重扫报来读不出的库（上次登记过的按路径认，[`seed_known`] / [`known_at`]）或认不出库号的系统库文件
 //!   （[`is_system_file_name`]），还没入到目标的同样约 10 秒 / 30 秒后再扫；
-//! - worker 主循环按时来取（[`take_due_retry`] / [`retry_wait`] / [`retry_lap_done`]）。
-//!
-//! 不经启动主线的入口（python 绑定、测试）不开账：[`startup_pending`] 对它们恒为假，队列那一侧的规矩与此前一样。
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -32,7 +18,6 @@ pub(crate) const STARTUP_WAIT_CAP_ENV: &str = "AIOS_STARTUP_ESSENTIAL_WAIT_SECS"
 
 /// 必备数据库入库失败（或文件读不出）之后，下一次自动重试之前等多久：第 1 次失败后 10 秒，第 2 次后 30 秒。
 /// 到期由 worker 主循环补一轮整面重扫（[`take_due_retry`]）；入库失败的库在到期之前别的发现轮不重排它
-/// （`batch_worker::batch_failure_backoff`）。
 pub(crate) const RETRY_BACKOFF_SECS: [u64; 2] = [10, 30];
 /// 连着失败几次就停自动重试：自动重试 2 次，第 3 次还失败就停。数据批次失败账本对 Meta 相用的是同一个数
 /// （`batch_worker::data_batch_park_after`）。
@@ -49,16 +34,10 @@ pub(crate) fn retry_backoff(streak: u32) -> Option<Duration> {
 /// 上一次运行登记过的一个必备数据库（启动时从水位登记表读来，[`seed_known`]）。重扫遇到连文件头都读不出的
 /// 文件时拿它认人（[`known_at`]）：读不出头就不知道库号和类型，光靠这一轮的扫描它只会被当成无关文件跳过。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KnownLibrary {
-    pub dbnum: u32,
-    pub db_type: String,
-    pub file: String,
-}
+pub(crate) struct KnownLibrary { pub dbnum: u32, pub db_type: String, pub file: String, }
 
 /// 路径比对用的键：斜杠统一、不分大小写（Windows 的路径）。
-fn path_key(path: &str) -> String {
-    path.trim().replace('/', "\\").to_ascii_lowercase()
-}
+fn path_key(path: &str) -> String { path.trim().replace('/', "\\").to_ascii_lowercase() }
 
 /// 主项目的系统库文件按文件名认：`<项目代号>sys` / `com` / `mis`（SYST / COMM / MISC）。文件头读不出时只剩文件名
 /// 可认；字典库（DICT）的文件名与设计库一个样子，认不出，靠 [`known_at`]。
@@ -197,19 +176,11 @@ impl Verdict {
 
 /// 队列里这个库的那一行（有两行时取在跑的）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RowSight {
-    Queued,
-    Held,
-    Running,
-}
+pub(crate) enum RowSight { Queued, Held, Running, }
 
 /// 失败账本上这个库的那一页。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FailureSight {
-    pub streak: u32,
-    pub parked: bool,
-    pub reason: String,
-}
+pub(crate) struct FailureSight { pub streak: u32, pub parked: bool, pub reason: String, }
 
 /// 算状态时要对照的现场：队列、失败账本、增量同步开关、初始化清单此刻是不是挡着 Meta 相。
 #[derive(Debug, Clone, Default)]
@@ -241,7 +212,6 @@ struct Library {
     /// 入到过 `target_sesno`。之后文件再长也不翻回去。
     reached: bool,
     /// 启动那一步算它的账：首轮整面重扫就在册的，和启动那一步出结论之前才认出来的（文件起先被占着、重试时才读出来）。
-    /// 出了结论之后才进范围的库不算启动没做完。
     startup_member: bool,
     problem: Option<Problem>,
     /// 连着几次读不出（文件头或最新会话）。读出来一次就清零。不是每轮整面重扫都算一次，见 `unreadable_next_at`。
@@ -349,9 +319,7 @@ impl Book {
     }
 
     /// 这个路径上的文件是不是上一次运行登记过的必备数据库。
-    fn known_at(&self, path: &str) -> Option<KnownLibrary> {
-        self.known.get(&path_key(path)).cloned()
-    }
+    fn known_at(&self, path: &str) -> Option<KnownLibrary> { self.known.get(&path_key(path)).cloned() }
 
     /// 下一轮自动重试的重扫最早什么时候到期：失败过的库各自的退避、读不出的那一拨，取最早的。没有在等的是 `None`。
     fn retry_at(&self) -> Option<Instant> {
@@ -363,9 +331,7 @@ impl Book {
     }
 
     /// 有一轮自动重试的重扫在等到期，或已经交给 worker、还没报账。
-    fn retry_scheduled(&self) -> bool {
-        self.retry_at().is_some() || self.retry_in_flight
-    }
+    fn retry_scheduled(&self) -> bool { self.retry_at().is_some() || self.retry_in_flight }
 
     /// 一个必备数据库的数据批次失败了（`streak` = 连着第几次）：失败账本上还没到停跑的次数就约一轮退避到期后的重扫，
     /// 到了（不再自动重试）就把这个库约过的那一轮也撤掉。
@@ -381,7 +347,6 @@ impl Book {
     }
 
     /// 重试的重扫到期了没有。到期就交出去（只交一次），并记下「正在扫」，直到那一轮重扫报账（[`Self::record_sweep`]）
-    /// 或 worker 那一圈走完（[`Self::retry_lap_done`]）。没到期的那几个库留在账上，等各自的那一轮。
     fn take_due_retry(&mut self, now: Instant) -> bool {
         if !self.retry_at().is_some_and(|at| at <= now) {
             return false;
@@ -395,7 +360,6 @@ impl Book {
     }
 
     /// worker 做完了到期的那一轮重扫所在的那一圈。重扫正常报了账的话这里是空操作；它没报（panic 被隔离了）也不能
-    /// 让「正在重试」一直挂着——启动那一步会一直等到上限。
     fn retry_lap_done(&mut self) {
         self.retry_in_flight = false;
     }
@@ -415,15 +379,11 @@ impl Book {
             .filter(|library| !library.reached)
             .filter(|library| matches!(library.problem, Some(Problem::Unreadable(_))))
             .filter_map(|library| library.unreadable_next_at);
-        let unidentified = (!self.unidentified.is_empty())
-            .then_some(self.unidentified_next_at)
-            .flatten();
+        let unidentified = (!self.unidentified.is_empty()).then_some(self.unidentified_next_at).flatten();
         // Meta 相被整相阻断挡着、而还有库没入到目标（或一个库都还没扫到）：约一轮重扫看阻断还在不在。库都入到了目标
-        // 的站点上（重启），这条阻断挡的是别的库，不归这本账约重试。
         let blocked = (!self.blocked.is_empty()
             && (self.libraries.is_empty() || self.libraries.values().any(|library| !library.reached)))
-        .then_some(self.blocked_next_at)
-        .flatten();
+        .then_some(self.blocked_next_at).flatten();
         libraries.chain(unidentified).chain(blocked).min()
     }
 
@@ -476,7 +436,6 @@ impl Book {
         }
         let reported = !observations.is_empty();
         // 启动那一步还没出结论时见到的库都算它的账：首轮重扫见到的，和之后才认出来的（文件起先被占着、重试时才读出来）。
-        // 只认首轮的话，重试读出来的那个库还在入库，结论就报了 ready（真机对照 S5t 查出来的）。
         let first_roster = !self.seeded || self.pending();
         let mut sighted_now = std::collections::BTreeSet::new();
         for seen in observations {
@@ -562,7 +521,6 @@ impl Book {
         }
         // 这一轮整面重扫用掉了在等的那次重试。还有读不出的（没到停的次数）就按它们各自的到期时刻约下一次——约的是
         // 记数那一刻定下的时刻，不是「这一轮重扫之后再等多久」：紧跟着的别的重扫不会把它往后拖。数据批次失败的重试由
-        // worker 记失败时按库另约（[`Self::note_failed`]），不在这里动。
         self.retry_in_flight = false;
         self.unreadable_due = self.transient_retry_at();
         self.unblocked_unreadable_dbnums()
@@ -601,9 +559,7 @@ impl Book {
     }
 
     /// 逐库算好状态：队列、失败账本、增量同步开关看 `sights`。
-    fn rows(&self, sights: &Sights) -> Vec<LibraryRow> {
-        rows_of(&self.libraries, sights)
-    }
+    fn rows(&self, sights: &Sights) -> Vec<LibraryRow> { rows_of(&self.libraries, sights) }
 }
 
 fn rows_of(libraries: &BTreeMap<u32, Library>, sights: &Sights) -> Vec<LibraryRow> {
@@ -656,13 +612,7 @@ fn state_of(
         return (LibraryState::Running, String::new());
     }
     if let Some(failure) = failure.filter(|failure| failure.parked) {
-        return (
-            LibraryState::Failed,
-            format!(
-                "入库失败 {} 次，已停止自动重试：{}",
-                failure.streak, failure.reason
-            ),
-        );
+        return (LibraryState::Failed, format!("入库失败 {} 次，已停止自动重试：{}", failure.streak, failure.reason));
     }
     if let Some(row) = row {
         // 入到过目标的库又排了一行，是启动之后文件长出来的会话：听增量同步开关、听挂起，不归启动那一步管。
@@ -677,10 +627,7 @@ fn state_of(
         return (LibraryState::Queued, String::new());
     }
     if let Some(failure) = failure {
-        return (
-            LibraryState::Retrying,
-            format!("第 {} 次失败，等自动重试：{}", failure.streak, failure.reason),
-        );
+        return (LibraryState::Retrying, format!("第 {} 次失败，等自动重试：{}", failure.streak, failure.reason));
     }
     match &library.problem {
         Some(Problem::Unreadable(reason)) => {
@@ -688,15 +635,9 @@ fn state_of(
             // 多半就读出来了。还没入到目标的库按 10 秒、30 秒补重扫；入到过目标的等周期对账那一拍，这期间不改结论。
             let streak = library.unreadable_streak;
             if streak < PARK_AFTER {
-                return (
-                    LibraryState::Retrying,
-                    format!("第 {} 次读不出，等自动重试：{reason}", streak.max(1)),
-                );
+                return (LibraryState::Retrying, format!("第 {} 次读不出，等自动重试：{reason}", streak.max(1)));
             }
-            return (
-                LibraryState::Unreadable,
-                format!("连着 {streak} 次读不出：{reason}"),
-            );
+            return (LibraryState::Unreadable, format!("连着 {streak} 次读不出：{reason}"));
         }
         Some(Problem::Blocked(reason)) => return (LibraryState::Failed, reason.clone()),
         None => {}
@@ -705,10 +646,7 @@ fn state_of(
         return (LibraryState::Current, String::new());
     }
     if library.reached {
-        return (
-            LibraryState::Behind,
-            "文件的新会话还没入库".to_string(),
-        );
+        return (LibraryState::Behind, "文件的新会话还没入库".to_string());
     }
     (LibraryState::Queued, "已发现，等入队".to_string())
 }
@@ -721,9 +659,7 @@ enum Settle {
     Now,
 }
 
-fn name_of(row: &LibraryRow) -> String {
-    format!("{} {}（{}）", row.db_type, row.dbnum, row.state.as_str())
-}
+fn name_of(row: &LibraryRow) -> String { format!("{} {}（{}）", row.db_type, row.dbnum, row.state.as_str()) }
 
 /// `retry_scheduled` = 有一轮自动重试的重扫在等或正在扫；`unidentified` = 读不出头的系统库文件。在排、在跑的库一直等；
 /// 「等自动重试」的库、读不出头的文件、排着却被阻断挡住出不了队的库，只在真有重试在等时才等——没有了（次数用完、或
@@ -759,13 +695,9 @@ fn settle_decision(
             retry_scheduled
                 || !(row.state == LibraryState::Retrying || row.stalled_by.is_some())
         })
-        .map(name_of)
-        .collect::<Vec<_>>();
+        .map(name_of).collect::<Vec<_>>();
     if retry_scheduled && !unidentified.is_empty() {
-        waiting.push(format!(
-            "系统库文件 {} 读不出头，等自动重试",
-            unidentified.join("、")
-        ));
+        waiting.push(format!("系统库文件 {} 读不出头，等自动重试", unidentified.join("、")));
     }
     if waiting.is_empty() {
         Settle::Now
@@ -785,8 +717,7 @@ fn verdict_of(
         let mut waiting = rows
             .iter()
             .filter(|row| row.state.in_progress())
-            .map(name_of)
-            .collect::<Vec<_>>();
+            .map(name_of).collect::<Vec<_>>();
         // 认不出库号的系统库文件不在逐库的行里，在这里点名：不然等重试的那几十秒里看不出在等什么。
         waiting.extend(
             unidentified
@@ -806,11 +737,7 @@ fn verdict_of(
     }
     let mut reasons = Vec::new();
     if rows.is_empty() {
-        reasons.push(
-            sweep_problem
-                .unwrap_or("没有扫到任何必备数据库文件（SYST 等）")
-                .to_string(),
-        );
+        reasons.push(sweep_problem.unwrap_or("没有扫到任何必备数据库文件（SYST 等）").to_string());
     }
     for name in unidentified {
         reasons.push(format!("系统库文件读不出头：{name}"));
@@ -826,13 +753,9 @@ fn verdict_of(
             .iter()
             .take(NAMED)
             .map(|row| format!("{} {}", row.db_type, row.dbnum))
-            .collect::<Vec<_>>()
-            .join("、");
+            .collect::<Vec<_>>().join("、");
         let more = if stalled.len() > NAMED { " 等" } else { "" };
-        reasons.push(format!(
-            "{} 个库排着入不了库（{names}{more}），被阻断挡住：{blocker}",
-            stalled.len()
-        ));
+        reasons.push(format!("{} 个库排着入不了库（{names}{more}），被阻断挡住：{blocker}", stalled.len()));
     }
     for row in rows {
         if row.state.is_problem() {
@@ -870,7 +793,6 @@ fn book() -> MutexGuard<'static, Book> {
 }
 
 /// 启动主线在 Web 服务应答之前调：`/health` 从第一次应答起就是 `loading`，不会先报一段「不适用」；从这一刻到
-/// 出结论，排出来的 Meta 行都算「启动必做」。
 pub(crate) fn begin_startup() {
     let mut book = book();
     if book.startup.is_none() {
@@ -887,22 +809,17 @@ pub(crate) fn mark_not_applicable(reason: &str) {
 }
 
 /// 启动那一步开了账、还没出结论。
-pub(crate) fn startup_pending() -> bool {
-    book().pending()
-}
+pub(crate) fn startup_pending() -> bool { book().pending() }
 
 /// 重扫排出来的这一行算不算「启动必做」：启动那一步还没出结论（`pending` = [`startup_pending`]），而且是 Meta 相的行。
 /// 出了结论以后新排的 Meta 行不算，照原来的规矩（首载放行、人工重新初始化放行、增量窗口听开关）；设计库、目录库
-/// 的行什么时候都不算。不走启动主线的进程 `pending` 恒为假。
 pub(crate) fn is_startup_must(pending: bool, phase: DataPhase) -> bool {
     pending && phase == DataPhase::Meta
 }
 
 /// 一轮重扫看到的 Meta 文件。`full` = 整面重扫（子集补扫只更新它看到的那几个库）。
 /// `unidentified` = 头读不出、认不出库号的主项目系统库文件。
-///
 /// `blocked` = 这一轮结束时挡着 Meta 相的整相阻断（原话）：有候选文件连头都读不出、目录清单读不出、同号多文件……挡着的时候
-/// 这一相的行一条都出不了队，所以也按 10 秒、30 秒各重扫一次；仍然挡着，启动那一步就出结论，不干等到上限。
 /// 返回本轮已耗尽自动重试（或已达标）的读不出必备库号：调用方据此摘除它们的 Meta 阶段阻断，避免拖死后续阶段与部署。
 pub(crate) fn record_sweep(
     full: bool,
@@ -931,9 +848,7 @@ pub(crate) fn seed_known(known: impl IntoIterator<Item = (String, KnownLibrary)>
 }
 
 /// 这个路径上的文件是不是上一次运行登记过的必备数据库。重扫在文件头读不出时问。
-pub(crate) fn known_at(path: &std::path::Path) -> Option<KnownLibrary> {
-    book().known_at(&path.to_string_lossy())
-}
+pub(crate) fn known_at(path: &std::path::Path) -> Option<KnownLibrary> { book().known_at(&path.to_string_lossy()) }
 
 /// 一个必备数据库的数据批次失败了、失败账本上还没到停跑的次数：约一轮退避到期后的重扫（第 1 次失败后 10 秒、
 /// 第 2 次后 30 秒）把它重新排上。调用方（`batch_worker::note_batch_failure`）只在 Meta 相的那一臂里调。
@@ -942,10 +857,7 @@ pub(crate) fn note_failed(dbnum: u32, streak: u32) {
 }
 
 /// worker 主循环问：重试的重扫到期了没有。到期只答一次「是」，调用方要接着做那一轮整面重扫，做完调
-/// [`retry_lap_done`]。
-pub(crate) fn take_due_retry() -> bool {
-    book().take_due_retry(Instant::now())
-}
+pub(crate) fn take_due_retry() -> bool { book().take_due_retry(Instant::now()) }
 
 /// worker 做完了到期的那一轮重扫所在的那一圈（重扫成没成都调）。
 pub(crate) fn retry_lap_done() {
@@ -953,9 +865,7 @@ pub(crate) fn retry_lap_done() {
 }
 
 /// 离下一轮重试的重扫还有多久（worker 据此定这一圈最多睡多久）；没有在等的是 `None`。
-pub(crate) fn retry_wait() -> Option<Duration> {
-    book().retry_wait(Instant::now())
-}
+pub(crate) fn retry_wait() -> Option<Duration> { book().retry_wait(Instant::now()) }
 
 /// 一个数据批次收口了：这个库应用到了 `applied_sesno`。不在账上的库（设计库）什么都不做。
 pub(crate) fn note_applied(dbnum: u32, applied_sesno: i32) {
@@ -995,9 +905,7 @@ fn copy_book() -> BookCopy {
 }
 
 impl BookCopy {
-    fn rows(&self, sights: &Sights) -> Vec<LibraryRow> {
-        rows_of(&self.libraries, sights)
-    }
+    fn rows(&self, sights: &Sights) -> Vec<LibraryRow> { rows_of(&self.libraries, sights) }
 }
 
 /// 此刻的队列、失败账本与增量同步开关。
@@ -1021,26 +929,18 @@ fn live_sights(libraries: &BTreeMap<u32, Library>) -> Sights {
     let failures = libraries
         .values()
         .filter_map(|library| {
-            crate::data_interface::batch_worker::peek_batch_failure(
-                library.dbnum,
-                library.file_sesno,
-            )
+            crate::data_interface::batch_worker::peek_batch_failure(library.dbnum, library.file_sesno)
             .map(|peek| {
                 (
                     library.dbnum,
-                    FailureSight {
-                        streak: peek.streak,
-                        parked: peek.parked,
-                        reason: peek.last_reason,
-                    },
+                    FailureSight { streak: peek.streak, parked: peek.parked, reason: peek.last_reason, },
                 )
             })
         })
         .collect();
     // Meta 相此刻是不是被整相阻断挡着：问协调器——只有清单状态是 blocked、屏障落在 Meta 相时才算（这时这一相的行
     // 一条都出不了队）。只挡某一个库的阻断（批次失败）不算，那归失败账本说。
-    let snapshot = crate::data_interface::initialization_phase::InitializationCoordinator::global()
-        .snapshot();
+    let snapshot = crate::data_interface::initialization_phase::InitializationCoordinator::global().snapshot();
     let phase_blocked = if snapshot.status == "blocked"
         && snapshot.current_phase == Some(DataPhase::Meta.as_str())
     {
@@ -1053,12 +953,7 @@ fn live_sights(libraries: &BTreeMap<u32, Library>) -> Sights {
     } else {
         Vec::new()
     };
-    Sights {
-        rows,
-        failures,
-        paused: scheduler.is_paused(),
-        phase_blocked,
-    }
+    Sights { rows, failures, paused: scheduler.is_paused(), phase_blocked, }
 }
 
 /// 启动主线问一次的回答。
@@ -1069,12 +964,7 @@ pub(crate) enum StartupPoll {
     /// 还要等：在等什么。
     Waiting(String),
     /// 出结论了（只会是 `ready` 或 `failed`）。
-    Settled {
-        verdict: Verdict,
-        reason: String,
-        waited: Duration,
-        libraries: usize,
-    },
+    Settled { verdict: Verdict, reason: String, waited: Duration, libraries: usize, },
 }
 
 /// 启动等待的上限：缺省 [`STARTUP_WAIT_CAP_SECS`]，环境变量 [`STARTUP_WAIT_CAP_ENV`] 可改。
@@ -1120,22 +1010,12 @@ pub(crate) fn poll_startup(cap: Duration) -> StartupPoll {
             }
         }
     }
-    let (verdict, reason) = verdict_of(
-        true,
-        copy.sweep_problem.as_deref(),
-        &copy.unidentified,
-        &rows,
-    );
-    StartupPoll::Settled {
-        verdict,
-        reason,
-        waited,
-        libraries: rows.len(),
-    }
+    let (verdict, reason) = verdict_of(true, copy.sweep_problem.as_deref(), &copy.unidentified, &rows);
+    StartupPoll::Settled { verdict, reason, waited, libraries: rows.len(), }
 }
 
 /// `/health.essential_data`。只读进程内的账，不读文件、不查库。
-pub(crate) fn health() -> serde_json::Value {
+pub fn health() -> serde_json::Value {
     let copy = copy_book();
     if !copy.opened {
         return serde_json::json!({
@@ -1153,14 +1033,7 @@ pub(crate) fn health() -> serde_json::Value {
         &copy.unidentified,
         &rows,
     );
-    health_of(
-        verdict,
-        &reason,
-        copy.settled.as_ref(),
-        &rows,
-        &copy.unidentified,
-        copy.unidentified_streak,
-    )
+    health_of(verdict, &reason, copy.settled.as_ref(), &rows, &copy.unidentified, copy.unidentified_streak)
 }
 
 /// `unidentified` / `unidentified_attempts`：头读不出、认不出库号的系统库文件和它们试了几次。它们不在逐库的行里（没有
@@ -1195,9 +1068,7 @@ fn health_of(
 /// `/health` 要不要把这一格记进 `blocking_conditions`：已改为永不阻断（`false`）。
 /// 失败的必备库仍会完整呈现在 `/health.essential_data`（`verdict: "failed"` 与完整 `reason`）并落盘
 /// `logs/batch-failures-*.jsonl`，但只跳过并记录日志，不把 `/health.status` 拉成 `degraded`、不阻断后续部署。
-pub(crate) fn blocks_health(_health: &serde_json::Value) -> bool {
-    false
-}
+pub fn blocks_health(_health: &serde_json::Value) -> bool { false }
 
 #[cfg(test)]
 mod tests {
@@ -1241,11 +1112,7 @@ mod tests {
                 .map(|(dbnum, streak, parked)| {
                     (
                         *dbnum,
-                        FailureSight {
-                            streak: *streak,
-                            parked: *parked,
-                            reason: "文件被占用".to_string(),
-                        },
+                        FailureSight { streak: *streak, parked: *parked, reason: "文件被占用".to_string(), },
                     )
                 })
                 .collect(),
@@ -1255,16 +1122,11 @@ mod tests {
     }
 
     /// 真机对照里查出来的：工程目录里有一个候选库文件连头都读不出（被别的程序占着）时，重扫给 Meta 相挂一条挡整相的阻断——
-    /// 这一相的行都排着，一条也出不了队。排着不等于在动：按 10 秒、30 秒各重扫一次，这期间等着；次数用完还挡着就出结论
-    /// （不干等到 15 分钟的上限），原因归成一句：几个库被哪条阻断挡住。阻断没了，行正常出队，一切照常。
     #[test]
     fn rows_stalled_behind_a_whole_phase_blocker_are_retried_then_settled_not_waited_to_the_cap() {
         let blocker = "候选数据库头不可读: D:\\p\\ams000\\amscom".to_string();
         let found = || {
-            vec![
-                seen(8191, "SYST", 1512, Sighting::Queued),
-                seen(5100, "DICT", 27, Sighting::Queued),
-            ]
+            vec![seen(8191, "SYST", 1512, Sighting::Queued), seen(5100, "DICT", 27, Sighting::Queued),]
         };
         let cap = Duration::from_secs(900);
         let soon = Duration::from_secs(5);
@@ -1273,8 +1135,6 @@ mod tests {
         book.note_blocked(true, vec![blocker.clone()], t0);
         book.record_sweep(true, found(), Vec::new(), t0);
         assert_eq!(book.retry_wait(t0), Some(Duration::from_secs(10)), "被挡着、又有库没入到：10 秒后重扫");
-
-        // 队列里两行都排着；协调器说 Meta 相被挡着。
         let mut live = sights(&[(8191, RowSight::Queued), (5100, RowSight::Queued)], &[], false);
         live.phase_blocked = vec![blocker.clone()];
         let rows = book.rows(&live);
@@ -1290,8 +1150,6 @@ mod tests {
         let (verdict, why) = verdict_of(false, None, &[], &rows);
         assert_eq!(verdict, Verdict::Loading);
         assert!(why.contains("入库被阻断挡住") && why.contains("amscom"), "{why}");
-
-        // 紧跟着的别的重扫不记数；到期的两轮各记一次，第 3 次以后不再约。
         book.note_blocked(true, vec![blocker.clone()], t0 + Duration::from_secs(2));
         book.record_sweep(true, found(), Vec::new(), t0 + Duration::from_secs(2));
         assert_eq!(book.blocked_streak, 1);
@@ -1306,36 +1164,18 @@ mod tests {
         book.record_sweep(true, found(), Vec::new(), t2);
         assert_eq!(book.blocked_streak, 3);
         assert!(!book.retry_scheduled(), "次数用完：不再约");
-
-        // 没有重试在等了，行还排着、还挡着：出结论，不等到上限。
         let rows = book.rows(&live);
-        assert_eq!(
-            settle_decision(true, None, &rows, book.retry_scheduled(), &[], soon, cap),
-            Settle::Now
-        );
+        assert_eq!(settle_decision(true, None, &rows, book.retry_scheduled(), &[], soon, cap), Settle::Now);
         let (verdict, why) = verdict_of(true, None, &[], &rows);
         assert_eq!(verdict, Verdict::Failed);
-        assert!(
-            why.contains("2 个库排着入不了库（DICT 5100、SYST 8191），被阻断挡住：候选数据库头不可读"),
-            "归成一句，点名是哪几个库、被什么挡住: {why}"
-        );
+        assert!(why.contains("2 个库排着入不了库（DICT 5100、SYST 8191），被阻断挡住：候选数据库头不可读"), "归成一句，点名是哪几个库、被什么挡住: {why}");
         assert!(!why.contains("还没入到会话"), "被挡住的库不再逐个说一遍: {why}");
-
-        // 没被挡着时（协调器说没有整相阻断），排着的行就是在动：照旧等。
         let moving = sights(&[(8191, RowSight::Queued), (5100, RowSight::Queued)], &[], false);
-        assert!(matches!(
-            settle_decision(true, None, &book.rows(&moving), false, &[], soon, cap),
-            Settle::Wait(_)
-        ));
-
-        // 阻断没了（文件放开了）：清零。
+        assert!(matches!(settle_decision(true, None, &book.rows(&moving), false, &[], soon, cap), Settle::Wait(_)));
         book.note_blocked(true, Vec::new(), t2 + Duration::from_secs(1));
         assert_eq!((book.blocked_streak, book.blocked_next_at), (0, None));
-        // 子集补扫看不到全貌：不动这一格。
         book.note_blocked(false, vec![blocker.clone()], t2 + Duration::from_secs(2));
         assert!(book.blocked.is_empty());
-
-        // 库都入到了目标的站点（重启）：这条阻断挡的是别的库，不归这本账约重试，也不改结论。
         let mut loaded = opened();
         loaded.note_blocked(true, vec![blocker.clone()], t0);
         loaded.record_sweep(true, vec![seen(8191, "SYST", 1512, Sighting::UpToDate)], Vec::new(), t0);
@@ -1386,17 +1226,10 @@ mod tests {
             seen(3, "COMM", 10, Sighting::Queued),
             seen(4, "MISC", 10, Sighting::Queued),
             seen(5, "GLB", 10, Sighting::Parked),
-            Observation {
-                file_sesno: None,
-                ..seen(6, "GLOB", 0, Sighting::Unreadable("最新会话号读取失败".to_string()))
-            },
+            Observation { file_sesno: None,..seen(6, "GLOB", 0, Sighting::Unreadable("最新会话号读取失败".to_string())) },
             seen(7, "DICT", 10, Sighting::Blocked("同号多文件".to_string())),
         ]);
-        let live = sights(
-            &[(2, RowSight::Queued), (3, RowSight::Running)],
-            &[(4, 1, false), (5, 3, true)],
-            false,
-        );
+        let live = sights(&[(2, RowSight::Queued), (3, RowSight::Running)], &[(4, 1, false), (5, 3, true)], false);
         assert_eq!(state_in(&book, &live, 1).0, LibraryState::Current);
         assert_eq!(state_in(&book, &live, 2).0, LibraryState::Queued);
         assert_eq!(state_in(&book, &live, 3).0, LibraryState::Running);
@@ -1418,14 +1251,8 @@ mod tests {
         let later = Instant::now();
         stuck.record_sweep(true, vec![unreadable()], Vec::new(), later + Duration::from_secs(11));
         stuck.record_sweep(true, vec![unreadable()], Vec::new(), later + Duration::from_secs(42));
-        assert_eq!(
-            state_in(&stuck, &live, 6),
-            (LibraryState::Unreadable, "连着 3 次读不出：最新会话号读取失败".to_string())
-        );
-        assert_eq!(
-            state_in(&book, &live, 7),
-            (LibraryState::Failed, "同号多文件".to_string())
-        );
+        assert_eq!(state_in(&stuck, &live, 6), (LibraryState::Unreadable, "连着 3 次读不出：最新会话号读取失败".to_string()));
+        assert_eq!(state_in(&book, &live, 7), (LibraryState::Failed, "同号多文件".to_string()));
 
         // 第七种：入到过目标，文件又长了，增量同步关着。
         let mut later = swept(vec![seen(1, "SYST", 10, Sighting::UpToDate)]);
@@ -1434,7 +1261,6 @@ mod tests {
         let (behind, why) = state_in(&later, &paused, 1);
         assert_eq!(behind, LibraryState::Behind);
         assert!(why.contains("增量同步关着"), "{why}");
-        // 同一行在增量同步开着时只是在排。
         let open = sights(&[(1, RowSight::Queued)], &[], false);
         assert_eq!(state_in(&later, &open, 1).0, LibraryState::Queued);
     }
@@ -1446,17 +1272,14 @@ mod tests {
         assert_eq!(state_in(&book, &idle, 8191).0, LibraryState::Queued, "发现了，等入队");
         book.note_applied(8191, 1512);
         assert_eq!(state_in(&book, &idle, 8191).0, LibraryState::Current);
-        // 启动之后文件又长了：目标不动，仍算入到过。
         book.record_sweep(true, vec![seen(8191, "SYST", 1520, Sighting::Queued)], Vec::new(), Instant::now());
         let row = &book.rows(&idle)[0];
         assert_eq!((row.target_sesno, row.file_sesno, row.applied_sesno), (1512, 1520, 1512));
         assert!(row.reached);
         assert_eq!(row.state, LibraryState::Behind);
-        // 应用到比目标旧的会话不算入到。
         let mut short = swept(vec![seen(8191, "SYST", 1512, Sighting::Queued)]);
         short.note_applied(8191, 1500);
         assert!(!short.rows(&idle)[0].reached);
-        // 不在账上的库（设计库）收口不动这本账。
         short.note_applied(7997, 40);
         assert_eq!(short.libraries.len(), 1);
     }
@@ -1465,42 +1288,26 @@ mod tests {
     fn the_startup_step_settles_when_nothing_is_still_moving_or_the_cap_is_hit() {
         let cap = Duration::from_secs(900);
         let soon = Duration::from_secs(5);
-        // 首轮重扫没报账：等。
-        assert_eq!(
-            settle_decision(false, None, &[], false, &[], soon, cap),
-            Settle::Wait("首轮重扫还没报账".to_string())
-        );
-        // 首轮重扫明确没扫成：不等。
+        assert_eq!(settle_decision(false, None, &[], false, &[], soon, cap), Settle::Wait("首轮重扫还没报账".to_string()));
         assert_eq!(settle_decision(false, Some("解不出执行范围"), &[], false, &[], soon, cap), Settle::Now);
-
         let book = swept(vec![
             seen(1, "SYST", 10, Sighting::Queued),
             seen(2, "DICT", 10, Sighting::UpToDate),
             seen(3, "COMM", 10, Sighting::Parked),
         ]);
-        // 有库在排、在跑、在等重试：等，并说出是谁。
         for live in [
             sights(&[(1, RowSight::Queued)], &[(3, 3, true)], false),
             sights(&[(1, RowSight::Running)], &[(3, 3, true)], true),
             sights(&[], &[(1, 1, false), (3, 3, true)], false),
         ] {
-            // 第三种（等重试）要真有一轮重试的重扫在等，所以这里一律按「有」算。
             match settle_decision(true, None, &book.rows(&live), true, &[], soon, cap) {
                 Settle::Wait(what) => assert!(what.contains("SYST 1"), "{what}"),
                 Settle::Now => panic!("还有库在动，不该出结论"),
             }
         }
-        // 失败过、账本上还没停，可没有任何重试在等：等下去不会有人再排它，出结论。
         let orphan = sights(&[], &[(1, 1, false), (3, 3, true)], false);
-        assert_eq!(
-            settle_decision(true, None, &book.rows(&orphan), false, &[], soon, cap),
-            Settle::Now
-        );
-        // 剩下的都不会再动（入完了的、停跑了的）：出结论。
-        let mut done = swept(vec![
-            seen(1, "SYST", 10, Sighting::Queued),
-            seen(3, "COMM", 10, Sighting::Parked),
-        ]);
+        assert_eq!(settle_decision(true, None, &book.rows(&orphan), false, &[], soon, cap), Settle::Now);
+        let mut done = swept(vec![seen(1, "SYST", 10, Sighting::Queued), seen(3, "COMM", 10, Sighting::Parked),]);
         done.note_applied(1, 10);
         let live = sights(&[], &[(3, 3, true)], false);
         assert_eq!(settle_decision(true, None, &done.rows(&live), false, &[], soon, cap), Settle::Now);
@@ -1510,11 +1317,7 @@ mod tests {
             Settle::Wait(what) => assert!(what.contains("amscom") && what.contains("等自动重试"), "{what}"),
             Settle::Now => panic!("重试还在等，不该出结论"),
         }
-        assert_eq!(
-            settle_decision(true, None, &done.rows(&live), false, &unidentified, soon, cap),
-            Settle::Now
-        );
-        // 到上限：不管还有没有在动的，都出结论。
+        assert_eq!(settle_decision(true, None, &done.rows(&live), false, &unidentified, soon, cap), Settle::Now);
         let stuck = sights(&[(1, RowSight::Queued)], &[], true);
         assert_eq!(settle_decision(true, None, &book.rows(&stuck), false, &[], cap, cap), Settle::Now);
         assert_eq!(settle_decision(false, None, &[], false, &[], cap, cap), Settle::Now);
@@ -1522,21 +1325,15 @@ mod tests {
 
     #[test]
     fn the_verdict_is_loading_until_settled_then_ready_or_failed_with_names() {
-        let mut book = swept(vec![
-            seen(8191, "SYST", 1512, Sighting::Queued),
-            seen(8190, "DICT", 30, Sighting::UpToDate),
-        ]);
+        let mut book = swept(vec![seen(8191, "SYST", 1512, Sighting::Queued), seen(8190, "DICT", 30, Sighting::UpToDate),]);
         let running = sights(&[(8191, RowSight::Running)], &[], false);
         let (verdict, why) = verdict_of(false, None, &[], &book.rows(&running));
         assert_eq!(verdict, Verdict::Loading);
         assert!(why.contains("SYST 8191"), "{why}");
-
-        // 到上限还没入完：failed，点名是哪个库、卡在什么状态。
         let stuck = sights(&[(8191, RowSight::Queued)], &[], true);
         let (verdict, why) = verdict_of(true, None, &[], &book.rows(&stuck));
         assert_eq!(verdict, Verdict::Failed);
         assert!(why.contains("SYST 8191") && why.contains("1512") && why.contains("queued"), "{why}");
-
         book.note_applied(8191, 1512);
         let idle = Sights::default();
         assert_eq!(verdict_of(true, None, &[], &book.rows(&idle)), (Verdict::Ready, String::new()));
@@ -1545,8 +1342,6 @@ mod tests {
         book.record_sweep(false, vec![seen(8191, "SYST", 1520, Sighting::Queued)], Vec::new(), Instant::now());
         let paused = sights(&[(8191, RowSight::Queued)], &[], true);
         assert_eq!(verdict_of(true, None, &[], &book.rows(&paused)).0, Verdict::Ready);
-
-        // 启动之后才进范围的库还在入库：不算启动没做完。
         book.record_sweep(false, vec![seen(8189, "DICT", 5, Sighting::Queued)], Vec::new(), Instant::now());
         let late = sights(&[(8189, RowSight::Queued)], &[], false);
         assert_eq!(verdict_of(true, None, &[], &book.rows(&late)).0, Verdict::Ready);
@@ -1556,12 +1351,9 @@ mod tests {
         let (verdict, why) = verdict_of(true, None, &[], &book.rows(&parked));
         assert_eq!(verdict, Verdict::Failed);
         assert!(why.contains("DICT 8190") && why.contains("已停止自动重试"), "{why}");
-        let (verdict, why) =
-            verdict_of(true, None, &["amssys".to_string()], &book.rows(&idle));
+        let (verdict, why) = verdict_of(true, None, &["amssys".to_string()], &book.rows(&idle));
         assert_eq!(verdict, Verdict::Failed);
         assert!(why.contains("amssys"), "{why}");
-
-        // 一个库都没扫到：failed，原因就是重扫那句话。
         let (verdict, why) = verdict_of(true, Some("无法确定本期执行范围"), &[], &[]);
         assert_eq!(verdict, Verdict::Failed);
         assert_eq!(why, "无法确定本期执行范围");
@@ -1575,7 +1367,6 @@ mod tests {
         assert!(!book.seeded);
         book.record_sweep(true, vec![seen(8191, "SYST", 1512, Sighting::UpToDate)], Vec::new(), Instant::now());
         assert!(book.seeded && book.sweep_problem.is_none());
-        // 子集补扫一个文件都没看到不算问题，也不动已经在册的库。
         book.record_sweep(false, Vec::new(), Vec::new(), Instant::now());
         assert!(book.sweep_problem.is_none());
         assert_eq!(book.libraries.len(), 1);
@@ -1588,17 +1379,11 @@ mod tests {
 
     #[test]
     fn health_counts_the_libraries_and_only_a_failed_verdict_blocks() {
-        let mut book = swept(vec![
-            seen(8191, "SYST", 1512, Sighting::UpToDate),
-            seen(8190, "DICT", 30, Sighting::Queued),
-        ]);
+        let mut book = swept(vec![seen(8191, "SYST", 1512, Sighting::UpToDate), seen(8190, "DICT", 30, Sighting::Queued),]);
         let live = sights(&[], &[(8190, 3, true)], false);
         let rows = book.rows(&live);
         let (verdict, reason) = verdict_of(true, None, &[], &rows);
-        let settled = Settled {
-            at: "2026-11-26T17:20:11+08:00".to_string(),
-            waited_ms: 10840,
-        };
+        let settled = Settled { at: "2026-11-26T17:20:11+08:00".to_string(), waited_ms: 10840, };
         let failed = health_of(verdict, &reason, Some(&settled), &rows, &[], 0);
         assert_eq!(failed["unreadable_files"], serde_json::json!([]));
         assert_eq!(failed["verdict"], "failed");
@@ -1612,7 +1397,6 @@ mod tests {
         assert_eq!(failed["libraries"][0]["attempts"], 3);
         assert!(failed["libraries"][0].get("reached").is_none(), "内部的格子不出接口");
         assert!(!blocks_health(&failed));
-
         book.note_applied(8190, 30);
         let rows = book.rows(&Sights::default());
         let (verdict, reason) = verdict_of(true, None, &[], &rows);
@@ -1633,15 +1417,11 @@ mod tests {
     }
 
     fn opened() -> Book {
-        Book {
-            startup: Some(Startup::default()),
-            ..Book::default()
-        }
+        Book { startup: Some(Startup::default()),..Book::default() }
     }
 
     /// 读不出的库（文件被占用、共享盘抖了一下）在启动那一步出结论之前自动重试两次：第 1 次读不出后 10 秒、第 2 次后
     /// 30 秒各补一轮重扫；这期间它算「等自动重试」，启动那一步等着。第 3 次还读不出就不再约，状态是读不出，结论
-    /// failed 并点名。中途读出来了就清零。
     #[test]
     fn an_unreadable_library_is_retried_twice_before_it_counts_as_unreadable() {
         let unreadable = || Observation {
@@ -1653,7 +1433,6 @@ mod tests {
         let soon = Duration::from_secs(5);
         let t0 = Instant::now();
         let mut book = opened();
-
         book.record_sweep(true, vec![seen(8191, "SYST", 1512, Sighting::UpToDate), unreadable()], Vec::new(), t0);
         assert_eq!(book.retry_wait(t0), Some(Duration::from_secs(10)), "第 1 次读不出：10 秒后再扫");
         let (state, why) = state_in(&book, &idle, 8190);
@@ -1663,8 +1442,6 @@ mod tests {
             settle_decision(true, None, &book.rows(&idle), book.retry_scheduled(), &[], soon, cap),
             Settle::Wait(_)
         ));
-        // 紧跟着的别的整面重扫（SYST 入库后的范围刷新、换阶段）不算「又试了一遍」：次数不动，约好的那一轮也不往后拖。
-        // 每轮都算的话，启动头几秒里的三轮重扫就把两次重试用完了，等不到文件被放开。
         let soon_after = t0 + Duration::from_secs(2);
         book.record_sweep(true, vec![seen(8191, "SYST", 1512, Sighting::UpToDate), unreadable()], Vec::new(), soon_after);
         assert_eq!(book.libraries[&8190].unreadable_streak, 1);
@@ -1674,16 +1451,13 @@ mod tests {
         assert!(!book.take_due_retry(t0 + Duration::from_secs(11)), "只交一次");
         assert!(book.retry_scheduled(), "那一轮重扫还没报账：仍算有重试在路上，不出结论");
         assert_eq!(state_in(&book, &idle, 8190).0, LibraryState::Retrying);
-
         let t1 = t0 + Duration::from_secs(11);
         book.record_sweep(true, vec![seen(8191, "SYST", 1512, Sighting::UpToDate), unreadable()], Vec::new(), t1);
         assert_eq!(book.retry_wait(t1), Some(Duration::from_secs(30)), "第 2 次读不出：30 秒后再扫");
         assert!(state_in(&book, &idle, 8190).1.contains("第 2 次读不出"));
-        // 这时候要是到了上限被迫出结论：点名它还没入库、正在等第几次重试（文件一次都没读出来过，说不出该入到哪个会话）。
         let (verdict, why) = verdict_of(true, None, &[], &book.rows(&idle));
         assert_eq!(verdict, Verdict::Failed);
         assert!(why.contains("COMM 8190 还没入库（retrying：第 2 次读不出"), "{why}");
-
         let t2 = t1 + Duration::from_secs(31);
         assert!(book.take_due_retry(t2));
         book.record_sweep(true, vec![seen(8191, "SYST", 1512, Sighting::UpToDate), unreadable()], Vec::new(), t2);
@@ -1694,15 +1468,10 @@ mod tests {
         assert!(why.contains("连着 3 次读不出"), "{why}");
         let rows = book.rows(&idle);
         assert_eq!(rows.iter().find(|row| row.dbnum == 8190).unwrap().attempts, 3);
-        assert_eq!(
-            settle_decision(true, None, &rows, book.retry_scheduled(), &[], soon, cap),
-            Settle::Now
-        );
+        assert_eq!(settle_decision(true, None, &rows, book.retry_scheduled(), &[], soon, cap), Settle::Now);
         let (verdict, why) = verdict_of(true, None, &[], &rows);
         assert_eq!(verdict, Verdict::Failed);
         assert!(why.contains("COMM 8190") && why.contains("读不出"), "{why}");
-
-        // 中途读出来了：计数清零，不再约重试。
         let mut healed = opened();
         healed.record_sweep(true, vec![unreadable()], Vec::new(), t0);
         healed.record_sweep(true, vec![seen(8190, "COMM", 1, Sighting::Queued)], Vec::new(), t1);
@@ -1728,62 +1497,44 @@ mod tests {
         let (verdict, why) = verdict_of(true, None, &nameless.unidentified, &nameless.rows(&idle));
         assert_eq!(verdict, Verdict::Failed);
         assert!(why.contains("amscom"), "{why}");
-        // 文件放开了，下一轮整面重扫认得出它：名单清空，计数清零。
         nameless.record_sweep(true, good(), Vec::new(), t2);
         assert_eq!(nameless.unidentified_streak, 0);
     }
 
     /// 数据批次失败、失败账本上还没到停跑的次数：约一轮退避到期后的重扫（第 1 次 10 秒、第 2 次 30 秒），第 3 次不约
-    /// （账本已经判停）。各库各记各的到期时刻：一轮重扫只排得上退避到了期的库，别的库约好的那一轮不能被它冲掉。
-    /// 入库成了、或到了停跑的次数，这个库约过的作罢。
     #[test]
     fn a_failed_batch_schedules_a_retry_sweep_until_the_ledger_parks_it() {
         let t0 = Instant::now();
         let both = || {
-            vec![
-                seen(8191, "SYST", 1512, Sighting::Queued),
-                seen(8190, "DICT", 30, Sighting::Queued),
-            ]
+            vec![seen(8191, "SYST", 1512, Sighting::Queued), seen(8190, "DICT", 30, Sighting::Queued),]
         };
         let mut book = opened();
         book.record_sweep(true, both(), Vec::new(), t0);
         assert_eq!(book.retry_wait(t0), None, "没失败过不约");
-
         book.note_failed(8191, 1, t0);
         assert_eq!(book.retry_wait(t0), Some(Duration::from_secs(10)));
-        // 另一个库晚 5 秒失败：各记各的，最早到期的还是 8191。
         let t5 = t0 + Duration::from_secs(5);
         book.note_failed(8190, 1, t5);
         assert_eq!(book.retry_wait(t5), Some(Duration::from_secs(5)));
-
         let t10 = t0 + Duration::from_secs(10);
         assert!(book.take_due_retry(t10), "8191 的退避到期");
         assert!(book.retry_scheduled());
         book.record_sweep(true, both(), Vec::new(), t10);
-        assert_eq!(
-            book.retry_wait(t10),
-            Some(Duration::from_secs(5)),
-            "8190 约的那一轮还在等，没被这一轮重扫冲掉"
-        );
+        assert_eq!(book.retry_wait(t10), Some(Duration::from_secs(5)), "8190 约的那一轮还在等，没被这一轮重扫冲掉");
         assert!(!book.take_due_retry(t10), "8190 还没到期");
         assert!(book.take_due_retry(t0 + Duration::from_secs(15)));
         assert_eq!(book.retry_wait(t0 + Duration::from_secs(15)), None);
         assert!(book.retry_scheduled(), "那一轮重扫还没报账：仍算有重试在路上");
-        // 重扫没报账（panic 被隔离了）：worker 那一圈走完时收口，不让它一直挂着。
         book.retry_lap_done();
         assert!(!book.retry_scheduled());
-
-        // 第 2 次失败约 30 秒；第 3 次（账本已经判停）不约，还把这个库约过的撤掉。
         book.note_failed(8191, 2, t10);
         book.note_failed(8190, 2, t10);
         assert_eq!(book.retry_wait(t10), Some(Duration::from_secs(30)));
         book.note_failed(8190, 3, t10);
         assert_eq!(book.failed_due.keys().copied().collect::<Vec<_>>(), [8191]);
-        // 入库成了：这个库约过的作罢。
         book.note_applied(8191, 1512);
         assert_eq!(book.retry_wait(t10), None);
         assert!(!book.retry_scheduled());
-
         assert_eq!(retry_backoff(1), Some(Duration::from_secs(10)));
         assert_eq!(retry_backoff(2), Some(Duration::from_secs(30)));
         assert_eq!(retry_backoff(3), None);
@@ -1810,21 +1561,15 @@ mod tests {
         let (state, why) = state_in(&book, &idle, 8190);
         assert_eq!(state, LibraryState::Retrying);
         assert!(why.contains("第 1 次读不出"), "{why}");
-        // 周期对账每 300 秒一拍：一拍算一次。
         let beat = |round: u32| t0 + Duration::from_secs(300 * u64::from(round));
         for round in 1..=2u32 {
             book.record_sweep(true, vec![unreadable()], Vec::new(), beat(round));
-            // 同一拍里紧跟着的另一轮重扫不记数。
             book.record_sweep(true, vec![unreadable()], Vec::new(), beat(round) + Duration::from_secs(1));
             assert_eq!(book.retry_wait(beat(round)), None, "入到过目标的库不约 10 秒、30 秒的重扫");
             let rows = book.rows(&idle);
             assert_eq!(rows[0].state, LibraryState::Retrying, "第 {round} 轮");
             assert_eq!(rows[0].attempts, round);
-            assert_eq!(
-                verdict_of(true, None, &[], &rows).0,
-                Verdict::Ready,
-                "读不出一两轮不改结论（第 {round} 轮）"
-            );
+            assert_eq!(verdict_of(true, None, &[], &rows).0, Verdict::Ready, "读不出一两轮不改结论（第 {round} 轮）");
         }
         book.record_sweep(true, vec![unreadable()], Vec::new(), beat(3));
         let rows = book.rows(&idle);
@@ -1832,7 +1577,6 @@ mod tests {
         let (verdict, why) = verdict_of(true, None, &[], &rows);
         assert_eq!(verdict, Verdict::Failed);
         assert!(why.contains("COMM 8190") && why.contains("连着 3 次读不出"), "{why}");
-        // 读出来了：清零，结论回到 ready。
         book.record_sweep(true, vec![seen(8190, "COMM", 30, Sighting::UpToDate)], Vec::new(), beat(4));
         assert_eq!(book.libraries[&8190].unreadable_streak, 0);
         let rows = book.rows(&idle);
@@ -1846,7 +1590,6 @@ mod tests {
     }
 
     /// 文件头读不出时认库的两条路：主项目的系统库文件按文件名（sys / com / mis 结尾）；上一次运行登记过的库按
-    /// 路径（不分大小写、斜杠不论正反）。设计库不进这份名单。
     #[test]
     fn libraries_are_recognised_by_name_or_by_their_registered_path_when_the_header_is_unreadable() {
         for name in ["amssys", "AMSCOM", "amsmis"] {
@@ -1870,17 +1613,12 @@ mod tests {
             ("D:\\p\\ams000\\ams7997_0001".to_string(), known(7997, "DESI", "ams7997_0001")),
             (String::new(), known(8190, "COMM", "amscom")),
         ]);
-        assert_eq!(
-            book.known_at("d:/P/ams000/AMS5100_0001"),
-            Some(known(5100, "DICT", "ams5100_0001")),
-            "路径不分大小写、斜杠不论正反"
-        );
+        assert_eq!(book.known_at("d:/P/ams000/AMS5100_0001"), Some(known(5100, "DICT", "ams5100_0001")), "路径不分大小写、斜杠不论正反");
         assert_eq!(book.known_at("D:\\p\\ams000\\ams7997_0001"), None, "设计库不记");
         assert_eq!(book.known.len(), 1, "没有路径的也不记");
     }
 
     /// 真机对照里查出来的：主项目的 amscom 起先被占着，重试时才读出来——COMM 这个库是在首轮重扫之后才上账的。启动那一步还没
-    /// 出结论，它就算启动要等的库：它还在入库时不出结论。出了结论之后才进范围的库不算；不走启动主线的进程只认首轮重扫。
     #[test]
     fn a_library_first_read_on_a_retry_before_the_verdict_still_counts_for_startup() {
         let t0 = Instant::now();
@@ -1905,20 +1643,14 @@ mod tests {
         }
         book.note_applied(8190, 1);
         let idle = Sights::default();
-        assert_eq!(
-            settle_decision(true, None, &book.rows(&idle), book.retry_scheduled(), &[], soon, cap),
-            Settle::Now
-        );
+        assert_eq!(settle_decision(true, None, &book.rows(&idle), book.retry_scheduled(), &[], soon, cap), Settle::Now);
         assert_eq!(verdict_of(true, None, &[], &book.rows(&idle)), (Verdict::Ready, String::new()));
-
-        // 出了结论之后才进范围的库不算启动没做完。
         book.startup.as_mut().unwrap().settled = Some(Settled {
             at: "2026-11-26T21:40:00+08:00".to_string(),
             waited_ms: 61000,
         });
         book.record_sweep(true, vec![seen(8189, "MISC", 1, Sighting::Queued)], Vec::new(), t1);
         assert!(!book.libraries[&8189].startup_member);
-        // 不走启动主线的进程（没开账）：只认首轮重扫。
         let mut plain = Book::default();
         plain.record_sweep(true, vec![seen(8191, "SYST", 1512, Sighting::UpToDate)], Vec::new(), t0);
         plain.record_sweep(true, vec![seen(8190, "COMM", 1, Sighting::Queued)], Vec::new(), t1);
@@ -1926,31 +1658,23 @@ mod tests {
     }
 
     /// 上一轮读不出的库，重试的那一轮重扫里连文件都没见到（文件被拿走了、目录不可达）：照样算一次读不出，节奏不变，
-    /// 第 3 次以后不再约。要是不算，没人再报这个库，它约的那一轮重试永远「到期」，worker 会一圈接一圈地重扫。
     #[test]
     fn a_retry_that_no_longer_sees_the_file_still_counts_and_stops_after_three() {
         let t0 = Instant::now();
         let good = || vec![seen(8191, "SYST", 1512, Sighting::UpToDate)];
         let mut book = opened();
         let mut first = good();
-        first.push(Observation {
-            file_sesno: None,
-            ..seen(5100, "DICT", 0, Sighting::Unreadable("文件头读不出".to_string()))
-        });
+        first.push(Observation { file_sesno: None,..seen(5100, "DICT", 0, Sighting::Unreadable("文件头读不出".to_string())) });
         book.record_sweep(true, first, Vec::new(), t0);
         assert_eq!(book.retry_wait(t0), Some(Duration::from_secs(10)));
-
-        // 没到期的重扫里没见到它：不算。
         book.record_sweep(true, good(), Vec::new(), t0 + Duration::from_secs(2));
         assert_eq!(book.libraries[&5100].unreadable_streak, 1);
-
         let t1 = t0 + Duration::from_secs(10);
         assert!(book.take_due_retry(t1));
         book.record_sweep(true, good(), Vec::new(), t1);
         assert_eq!(book.libraries[&5100].unreadable_streak, 2, "到期的那一轮没见到文件：照样算一次");
         assert_eq!(book.retry_wait(t1), Some(Duration::from_secs(30)), "约的是下一次，不是立刻再扫");
         assert!(!book.take_due_retry(t1 + Duration::from_secs(1)), "不会一圈接一圈地到期");
-
         let t2 = t1 + Duration::from_secs(30);
         assert!(book.take_due_retry(t2));
         book.record_sweep(true, good(), Vec::new(), t2);
@@ -1959,7 +1683,6 @@ mod tests {
         assert!(!book.retry_scheduled());
         let idle = Sights::default();
         assert_eq!(state_in(&book, &idle, 5100).0, LibraryState::Unreadable);
-        // 之后的重扫（周期对账）还是没见到它：不再记数、不再约。
         book.record_sweep(true, good(), Vec::new(), t2 + Duration::from_secs(300));
         assert_eq!(book.libraries[&5100].unreadable_streak, 3);
         assert_eq!(book.retry_wait(t2 + Duration::from_secs(300)), None);
@@ -1973,10 +1696,7 @@ mod tests {
         let sweep = || {
             vec![
                 seen(8191, "SYST", 1512, Sighting::UpToDate),
-                Observation {
-                    file_sesno: None,
-                    ..seen(5100, "DICT", 0, Sighting::Unreadable("文件头读不出".to_string()))
-                },
+                Observation { file_sesno: None,..seen(5100, "DICT", 0, Sighting::Unreadable("文件头读不出".to_string())) },
             ]
         };
         let mut book = opened();
@@ -1986,32 +1706,21 @@ mod tests {
         let idle = Sights::default();
         assert_eq!(state_in(&book, &idle, 5100).0, LibraryState::Unreadable);
         assert_eq!(verdict_of(true, None, &[], &book.rows(&idle)).0, Verdict::Failed);
-
         book.note_applied(5100, 27);
         let row = book
             .rows(&idle)
             .into_iter()
             .find(|row| row.dbnum == 5100)
             .expect("在册");
-        assert_eq!(
-            (row.state, row.attempts, row.target_sesno, row.applied_sesno),
-            (LibraryState::Current, 0, 27, 27)
-        );
+        assert_eq!((row.state, row.attempts, row.target_sesno, row.applied_sesno), (LibraryState::Current, 0, 27, 27));
         assert_eq!(verdict_of(true, None, &[], &book.rows(&idle)).0, Verdict::Ready);
     }
 
     #[test]
     fn only_meta_rows_swept_before_the_verdict_are_startup_musts() {
         for phase in [DataPhase::Meta, DataPhase::Catalogue, DataPhase::Design] {
-            assert_eq!(
-                is_startup_must(true, phase),
-                phase == DataPhase::Meta,
-                "启动那一步还没出结论：只认 Meta（{phase:?}）"
-            );
-            assert!(
-                !is_startup_must(false, phase),
-                "出了结论、或不走启动主线：都不算（{phase:?}）"
-            );
+            assert_eq!(is_startup_must(true, phase), phase == DataPhase::Meta, "启动那一步还没出结论：只认 Meta（{phase:?}）");
+            assert!(!is_startup_must(false, phase), "出了结论、或不走启动主线：都不算（{phase:?}）");
         }
     }
 
@@ -2021,7 +1730,6 @@ mod tests {
         assert_eq!(STARTUP_WAIT_CAP_ENV, "AIOS_STARTUP_ESSENTIAL_WAIT_SECS");
     }
 
-    /// 账开在 Web 服务应答之前，启动主线过一阵才走到「必备数据」那一步：上限从走到那一步算，不从开账算。
     #[test]
     fn the_wait_clock_starts_at_the_first_poll_not_when_the_book_opens() {
         let mut book = Book::default();
@@ -2032,11 +1740,7 @@ mod tests {
         assert!(book.pending(), "开了账、没出结论：这期间排出来的 Meta 行算启动必做");
         let first_poll = opened + Duration::from_secs(70);
         assert_eq!(book.wait_began(first_poll), Some(first_poll), "从走到这一步算");
-        assert_eq!(
-            book.wait_began(first_poll + Duration::from_secs(5)),
-            Some(first_poll),
-            "之后不再挪"
-        );
+        assert_eq!(book.wait_began(first_poll + Duration::from_secs(5)), Some(first_poll), "之后不再挪");
         book.startup.as_mut().unwrap().settled = Some(Settled {
             at: "2026-11-26T18:30:00+08:00".to_string(),
             waited_ms: 12,
@@ -2044,26 +1748,17 @@ mod tests {
         assert!(!book.pending(), "出了结论就不再算启动必做");
     }
 
-    /// 喂账的三处接线钉在源码上：少接一处，这本账就是空的、不动的，或者 /health 不认它。
     #[test]
     fn the_sweep_the_worker_and_health_are_wired_to_this_book() {
         let sweeps = include_str!("increment_manager.rs")
             .split_once("async fn sweep_dirs(")
-            .expect("sweep_dirs")
-            .1
-            .split_once("fn reinit_batch(")
-            .expect("sweep_dirs 之后是 reinit_batch")
-            .0;
+            .expect("sweep_dirs").1.split_once("fn reinit_batch(").expect("sweep_dirs 之后是 reinit_batch").0;
         // 整面重扫里 Meta 文件的每种裁决都记一笔：文件头读不出（上次登记过的库）、库号与文件头不一致、同号多抽取、
         // 最新会话读不出、同号多文件、文件身份阻断、失败账本判停、回退重建、排了窗口、已是最新、判窗口失败。
         assert_eq!(sweeps.matches("essential_data::sighted(").count(), 11);
         // 文件头读不出时认库的两条路：先按路径问上次登记过的库，再按文件名认主项目的系统库文件。
-        let by_path = sweeps
-            .find("essential_data::known_at(path)")
-            .expect("文件头读不出时按路径认上次登记过的库");
-        let by_name = sweeps
-            .find("essential_data::is_system_file_name(file_name)")
-            .expect("主项目的系统库文件按文件名认");
+        let by_path = sweeps.find("essential_data::known_at(path)").expect("文件头读不出时按路径认上次登记过的库");
+        let by_name = sweeps.find("essential_data::is_system_file_name(file_name)").expect("主项目的系统库文件按文件名认");
         assert!(by_path < by_name, "认得出库号的那条路排在前面");
         for sighting in [
             "Sighting::Blocked(",
@@ -2076,15 +1771,11 @@ mod tests {
         }
         // 主项目系统库文件头读不出：按文件名另报。
         assert!(sweeps.contains("essential_unidentified.push(file_name.to_string());"));
-        // 这一轮的见闻在入队之前报账，只报一次。
         assert_eq!(sweeps.matches("essential_data::record_sweep(").count(), 1);
         let report = sweeps.find("essential_data::record_sweep(").unwrap();
         let enqueue = sweeps.find("self.enqueue_discovered(").expect("入队");
         assert!(report < enqueue, "先报账再入队");
-        // 报账时把这一轮挡住 Meta 相的整相阻断一并报上：挡着的时候排着的行出不了队，这本账据此约重试、不干等。
-        let blocked = sweeps
-            .find("let essential_blocked = phase_blockers")
-            .expect("挡住 Meta 相的整相阻断要报给这本账");
+        let blocked = sweeps.find("let essential_blocked = phase_blockers").expect("挡住 Meta 相的整相阻断要报给这本账");
         assert!(blocked < report);
         assert!(
             sweeps[blocked..report].contains("DataPhase::Meta")
@@ -2092,48 +1783,36 @@ mod tests {
             "只报 Meta 相的、挡整相的那几条"
         );
         assert!(sweeps[report..enqueue].contains("essential_blocked,"));
-        // 两条没扫成的早退（解不出执行范围、目录枚举失败）都报「没扫成」。
         assert_eq!(sweeps.matches("essential_data::record_sweep_failure(").count(), 2);
         let scope_failure = sweeps.find("无法确定本期执行范围，未入队任何批次").unwrap();
         let first_report = sweeps.find("essential_data::record_sweep_failure(").unwrap();
         assert!(scope_failure < first_report && first_report < report);
-
-        // 启动主线：水位登记表读回来之后、首轮重扫之前，把上次登记过的必备数据库告诉这本账。
         let main_line = include_str!("../lib.rs");
-        let hydrate = main_line
-            .find("hydrate_watermark_mirror().await?;")
-            .expect("水位登记表读回来");
-        let seed = main_line
-            .find(concat!("essential_data::", "seed_known("))
-            .expect("告诉这本账上次登记过哪些库");
-        let first_sweep = main_line
-            .find("mgr.init_watcher().await?;")
-            .expect("首轮重扫");
+        let hydrate = main_line.find("hydrate_watermark_mirror().await?;").expect("水位登记表读回来");
+        let seed = main_line.find(concat!("essential_data::", "seed_known(")).expect("告诉这本账上次登记过哪些库");
+        let first_sweep = main_line.find("mgr.init_watcher().await?;").expect("首轮重扫");
         assert!(hydrate < seed && seed < first_sweep, "先读登记表、再告诉这本账、然后才首轮重扫");
-
-        // 数据批次收口（连败账清零那一臂）报应用到了哪个会话。
-        let worker = include_str!("batch_worker.rs");
+        let worker = concat!(
+            include_str!("batch_worker/task_context.rs"),
+            "\n",
+            include_str!("batch_worker/failure_ledger.rs"),
+            "\n",
+            include_str!("batch_worker/runner.rs"),
+            "\n",
+            include_str!("batch_worker.rs"),
+        );
         let clear_arm = worker
             .split_once("DataFailureBooking::Clear => {")
-            .expect("收口那一臂")
-            .1
-            .split_once("let result_json")
-            .expect("收口之后写任务结果")
-            .0;
+            .expect("收口那一臂").1.split_once("let result_json").expect("收口之后写任务结果").0;
         assert!(clear_arm.contains("essential_data::note_applied(job.dbnum, observed_end_sesno);"));
 
         // /health：只有结论是 failed 才记进 blocking_conditions，这一格本身总是出。
-        let health = include_str!("../web_service/handlers.rs")
+        let health = include_str!("../../crates/aios-server/src/handlers/health.rs")
             .split_once("pub async fn health(")
-            .expect("health")
-            .1
-            .split_once("pub async fn update_preview(")
-            .expect("health 之后是 update_preview")
-            .0;
+            .expect("health").1.split_once("pub async fn trace(").expect("health 之后是 trace").0;
         let read = health.find("essential_data::health();").expect("读账");
         let gate = health
-            .find("if crate::data_interface::essential_data::blocks_health(&essential_data) {")
-            .expect("只在没入库时记阻断");
+            .find("if aios_database::data_interface::essential_data::blocks_health(&essential_data) {").expect("只在没入库时记阻断");
         let push = health
             .find("blocking_conditions.push(\"essential_data\");")
             .expect("记阻断");
@@ -2157,32 +1836,16 @@ mod tests {
         // 第 2 次读不出（streak=2, next=t2+30s）：仍不摘阻断；子集补扫（full=false）不推进计数也不提前摘
         let t2 = start + Duration::from_secs(10);
         assert!(book.record_sweep(true, vec![obs()], Vec::new(), t2).is_empty());
-        assert!(
-            book.record_sweep(false, vec![obs()], Vec::new(), t2 + Duration::from_secs(30))
-                .is_empty()
-        );
+        assert!(book.record_sweep(false, vec![obs()], Vec::new(), t2 + Duration::from_secs(30)).is_empty());
 
         // 第 3 次整面重扫（streak=3 == PARK_AFTER）：返回 5100 以摘除阻断，且后续重扫不再膨胀 streak
         let t3 = t2 + Duration::from_secs(30);
         assert_eq!(book.record_sweep(true, vec![obs()], Vec::new(), t3), vec![5100]);
-        assert_eq!(
-            book.record_sweep(true, vec![obs()], Vec::new(), t3 + Duration::from_secs(60)),
-            vec![5100]
-        );
+        assert_eq!(book.record_sweep(true, vec![obs()], Vec::new(), t3 + Duration::from_secs(60)), vec![5100]);
         assert_eq!(book.libraries[&5100].unreadable_streak, PARK_AFTER);
-        assert_eq!(
-            book.record_sweep(false, vec![obs()], Vec::new(), t3 + Duration::from_secs(65)),
-            vec![5100]
-        );
-
-        // 文件恢复可读后清零 streak，不再返回摘阻断
+        assert_eq!(book.record_sweep(false, vec![obs()], Vec::new(), t3 + Duration::from_secs(65)), vec![5100]);
         assert!(
-            book.record_sweep(
-                true,
-                vec![seen(5100, "DICT", 27, Sighting::Queued)],
-                Vec::new(),
-                t3 + Duration::from_secs(70)
-            )
+            book.record_sweep(true, vec![seen(5100, "DICT", 27, Sighting::Queued)], Vec::new(), t3 + Duration::from_secs(70))
             .is_empty()
         );
         assert_eq!(book.libraries[&5100].unreadable_streak, 0);
@@ -2190,9 +1853,6 @@ mod tests {
         // 已达标（reached=true）的库运行期偶发读不出：不走 10s/30s 补重扫，直接返回摘阻断避免 Design 久等对账
         book.note_applied(5100, 27);
         assert!(book.libraries[&5100].reached);
-        assert_eq!(
-            book.record_sweep(true, vec![obs()], Vec::new(), t3 + Duration::from_secs(80)),
-            vec![5100]
-        );
+        assert_eq!(book.record_sweep(true, vec![obs()], Vec::new(), t3 + Duration::from_secs(80)), vec![5100]);
     }
 }

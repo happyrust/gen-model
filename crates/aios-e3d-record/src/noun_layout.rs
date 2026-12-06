@@ -1,12 +1,5 @@
 //! 隐含块寻址：把活 E3D 导出的 noun 有序属性表折算成 `AttrInfo.offset`。
-//!
 //! 见 ADR-008。`AttrInfo.offset` 是个打包字段：低 20 位是字偏移，高位是 bit 下标
-//! （只对 BOOL 非零）——这正是 `parse_implicit_attr_value` 已经在吃的编码，所以
-//! 本模块只负责生成偏移表，不需要动解析器。
-//!
-//! 【重要约束】“哪些属性占槽”无法从属性字典判定（ADR-008 已系统排除），因此
-//! [`compute_offsets`] 把占槽集作为**显式入参**：已知 noun 用快照的占槽集，未知 noun
-//! 需先由实测 `impl_len` 反解（目前交叉验证仅 66%，尚不可直接用于生产）。
 
 use std::collections::HashSet;
 
@@ -64,7 +57,6 @@ fn scalar_unit(type_code: i32) -> Option<u32> {
 }
 
 /// STRING 槽不是声明长度的函数：目录几何那批（PTDI/PBDI/PDIA/PAXI…）存的是编译
-/// 后的表达式，定长字符串才遵循 `1 + ceil(n/4)`。前者只能实测。
 fn string_words(a: &LayoutAttr) -> Option<u32> {
     match (a.max_size, a.true_size) {
         (1, 0) => Some(1),
@@ -84,23 +76,13 @@ pub fn word_len(a: &LayoutAttr) -> Option<u32> {
         4 => string_words(a),
         code => {
             let unit = scalar_unit(code)?;
-            Some(if a.is_array {
-                1 + a.max_size.max(0) as u32 * unit
-            } else {
-                unit
-            })
+            Some(if a.is_array { 1 + a.max_size.max(0) as u32 * unit } else { unit })
         }
     }
 }
 
 /// 按 ADR-008 的布局规则算出每个占槽属性的 `(hash, 打包 offset)`。
-///
-/// `slotted` 是占槽属性的 hash 集合；不在其中的属性直接跳过、不推进偏移。
-/// 遇到字长未知的属性会报错而不是猜：布局错一个字，后面整块全错。
-pub fn compute_offsets(
-    attrs: &[LayoutAttr],
-    slotted: &HashSet<i32>,
-) -> Result<Vec<(i32, u32)>, String> {
+pub fn compute_offsets(attrs: &[LayoutAttr], slotted: &HashSet<i32>) -> Result<Vec<(i32, u32)>, String> {
     let mut out = Vec::with_capacity(slotted.len());
     let mut cursor = IMPLICIT_BLOCK_START_WORD;
     // 该 noun 的所有 BOOL 塌缩进这一个字，位置由第一个 BOOL 出现处决定。
@@ -121,8 +103,7 @@ pub fn compute_offsets(
             bit_index += 1;
             continue;
         }
-        let w =
-            word_len(a).ok_or_else(|| format!("attribute {} has no known word length", a.name))?;
+        let w = word_len(a).ok_or_else(|| format!("attribute {} has no known word length", a.name))?;
         out.push((a.hash, cursor));
         cursor += w;
     }
@@ -130,7 +111,6 @@ pub fn compute_offsets(
 }
 
 /// 一个 noun 的隐含块总字长，即元素记录 word0 应该等于的值。
-/// 用实测 `impl_len` 反验占槽集时靠它。
 pub fn implicit_len(attrs: &[LayoutAttr], slotted: &HashSet<i32>) -> Result<u32, String> {
     let mut cursor = IMPLICIT_BLOCK_START_WORD;
     let mut saw_bool = false;
@@ -168,7 +148,6 @@ fn att_type_of(code: i32) -> DbAttributeType {
 }
 
 /// `parse_implicit_attr_value` 是按 `default_val` 的**变体**分派的（不是 `att_type`），
-/// 所以这里必须给对应变体的零值，否则会按错误的分支读。
 fn default_val_of(a: &LayoutAttr) -> AttrVal {
     match a.type_code {
         1 => AttrVal::IntegerType(0),
@@ -222,7 +201,6 @@ mod tests {
         }
     }
 
-    /// CYLINDER 是 ADR-008 里端到端跑通的例子：快照给的 offset 是
     /// POS 11 / ORI 18 / LEVE 25 / OBST 28 / DIAM 29 / HEIG 31。
     #[test]
     fn cylinder_offsets_match_snapshot() {
@@ -236,21 +214,11 @@ mod tests {
         ];
         let slotted: HashSet<i32> = attrs.iter().map(|a| a.hash).collect();
         let got = compute_offsets(&attrs, &slotted).unwrap();
-        let want = vec![
-            (545713, 11),
-            (538503, 18),
-            (646041, 25),
-            (939021, 28),
-            (788296, 29),
-            (675926, 31),
-        ];
+        let want = vec![(545713, 11), (538503, 18), (646041, 25), (939021, 28), (788296, 29), (675926, 31),];
         assert_eq!(got, want);
-        // 快照漏了末尾的 ORRF，所以实测 impl_len 是 35 而不是 33；这里只算到 HEIG。
         assert_eq!(implicit_len(&attrs, &slotted).unwrap(), 33);
     }
 
-    /// 一个 noun 的所有 BOOL 共用一个字，即使它们在声明序列里被其它属性隔开；
-    /// bit 下标按出现次序递增。HACC 就是这个形状。
     #[test]
     fn bools_collapse_into_one_word_with_rising_bit_index() {
         let attrs = vec![
@@ -275,16 +243,11 @@ mod tests {
     /// 不占槽的属性不能推进偏移：CYLINDER 的 NAME/PURP 就是这种。
     #[test]
     fn unslotted_attributes_do_not_advance_the_cursor() {
-        let attrs = vec![
-            attr("NAME", 1, 4, false, 500),
-            attr("PURP", 2, 6, false, 1),
-            attr("POS", 3, 8, true, 3),
-        ];
+        let attrs = vec![attr("NAME", 1, 4, false, 500), attr("PURP", 2, 6, false, 1), attr("POS", 3, 8, true, 3),];
         let slotted: HashSet<i32> = [3].into_iter().collect();
         assert_eq!(compute_offsets(&attrs, &slotted).unwrap(), vec![(3, 11)]);
     }
 
-    /// 字长未知必须报错，不能静默算下去。
     #[test]
     fn unknown_word_length_is_an_error() {
         let attrs = vec![attr("WEIRD", 1, 4, false, 777)];

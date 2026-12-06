@@ -47,16 +47,82 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: '20261204-r20' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.12' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.60' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.3' },
+  { id: 'all', label: '全部组件', latestVersion: '20261206-r22' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.14' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.62' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.5' },
   { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
   { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.20' },
   { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.0' }
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-06-r22',
+    date: '2026-12-06',
+    headline: '工作区模块化收口与全仓代码瘦身 21.08%（aios-server 独立拆分与超大模块子模块化）',
+    tag: '20261206-0.1.62-r22',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.1.14 (Web 0.3.6)',
+        items: [
+          '顶栏与页脚「帮助 / 更新日志」基线与变更明细同步升级至 `20261206-0.1.62-r22`。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database / gen-model)',
+        version: '0.1.62',
+        items: [
+          '拆出独立服务 crate `aios-server`，将全部离线探针迁入 `tools/aios-probes`，并按职责拆分子模块消除超 5,000 行巨型文件。',
+          '完成全仓 Rust 代码净削减 21.08%（-114,865 行），清理退役 legacy 与死代码并收敛规则表与测试夹具，增量检查与探针基准耗时进一步降低。'
+        ]
+      },
+      {
+        comp: 'stack',
+        compLabel: '一键部署入口与打包工具 (stack.ps1 / stack.sh)',
+        version: '0.5.5',
+        items: [
+          '`stack` 入口版本号升至 `0.5.5`，对齐 `aios-database 0.1.62` 与 `deploy-dash 0.1.14` 基线。'
+        ]
+      }
+    ]
+  },
+  {
+    id: '2026-12-05-r21',
+    date: '2026-12-05',
+    headline: '工作区 10 个子 crate 拆分合并 schema(v5) 与 PR #522-#529，适配 e3d-io v0.8.0 / e3d-model v0.1.32',
+    tag: '20261205-0.1.61-r21',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.1.13 (Web 0.3.5)',
+        items: [
+          '接入规则校验总览与版本包治理面板，更新日志与实时基线同步升级至 `20261205-0.1.61-r21`。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database / gen-model)',
+        version: '0.1.61',
+        items: [
+          '拆出 10 个工作区子 crate 并确立单向无环分层，合并 `schema(v5)` 与 PR #522-#529 全套规则校验（增量脏锥重算、规则包治理、Waiver DB 与精确复核）。',
+          '适配 `e3d-io` v0.8.0 与 `e3d-model` v0.1.32，与 `plant3d-web` 0.2.13 完成联调与增量更新探针验收。'
+        ]
+      },
+      {
+        comp: 'stack',
+        compLabel: '一键部署入口与打包工具 (stack.ps1 / stack.sh)',
+        version: '0.5.4',
+        items: [
+          '`stack` 入口版本号升至 `0.5.4`，对齐 `aios-database 0.1.61` 与 `deploy-dash 0.1.13` 基线。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-04-r20',
     date: '2026-12-04',
@@ -327,9 +393,9 @@ export function extractLiveBadges(st: StatusSnapshotLike | null | undefined): Li
   const stackVer = cleanVer(st?.stack?.version);
 
   const rows: Array<{ comp: Exclude<ChangelogCompId, 'all'>; label: string; current: string; latest: string }> = [
-    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.12' },
-    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.60' },
-    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.3' },
+    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.14' },
+    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.62' },
+    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.5' },
     { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.14' },
     { comp: 'plant-ui', label: 'plant-ui', current: st ? '随包内嵌' : '', latest: '0.1.20' },
     { comp: 'rs-server', label: 'rs-server', current: rsVer, latest: '0.2.0' }

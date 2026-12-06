@@ -1,18 +1,6 @@
 //! rkyv 0.7 归档字节的金标准：Bevy / glam 升级的护栏。
-//!
 //! 这几样东西的 rkyv 字节是契约，换依赖版本时一个字节都不许变：
-//!
-//! - `gen_bytes_hash` 的输入。`trans:⟨…⟩`、`aabb:⟨…⟩`、`geo_relate:…` 这些记录 id 就是它算出来的
-//!   （`fast_model::pdms_inst` / `cata_model` / `aabb_refresh` / `mesh_generate`），字节一变，库里既有的行就
-//!   再也对不上新算的 id。
 //! - `.mesh` 文件（`PlantMesh::ser_to_bytes`）：语料按内容寻址落盘，plant-ui 原生读这份字节。
-//! - aios_core 里其余带 glam / `Transform` 字段的 rkyv 类型：glam 0.30 起自带的 rkyv 实现换成了 rkyv 0.8，
-//!   这些类型要改成自己包装；包装前后的布局必须逐字节一致。
-//!
-//! 金标准在 `tests/fixtures/rkyv_layout_golden.tsv`，是升级前（glam 0.29.3、gitee bevy fork `9d8f7921`）
-//! 录的。要重录（只在有意改布局时）：`AIOS_UPDATE_RKYV_GOLDEN=1 cargo test --test rkyv_layout_golden`。
-//!
-//! 样本里的浮点数全是字面量直接填进字段，不经过任何 glam 运算——这里钉的是布局，不是数值算法。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -48,7 +36,6 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// 一行「归档字节」：名字、长度、十六进制。
 macro_rules! bytes_line {
     ($lines:expr, $name:expr, $value:expr) => {{
         let bytes = rkyv::to_bytes::<_, 1024>(&$value).expect("rkyv 序列化");
@@ -56,7 +43,6 @@ macro_rules! bytes_line {
     }};
 }
 
-/// 一行「记录 id 哈希」：与生产代码同一个 `gen_bytes_hash::<_, 64>`。
 macro_rules! hash_line {
     ($lines:expr, $name:expr, $value:expr) => {{
         let hash = aios_core::gen_bytes_hash::<_, 64>(&$value);
@@ -64,9 +50,7 @@ macro_rules! hash_line {
     }};
 }
 
-fn refno(n: u64) -> RefnoEnum {
-    RefnoEnum::Refno(RefU64(n))
-}
+fn refno(n: u64) -> RefnoEnum { RefnoEnum::Refno(RefU64(n)) }
 
 fn transforms() -> Vec<(&'static str, Transform)> {
     vec![
@@ -106,9 +90,7 @@ fn transforms() -> Vec<(&'static str, Transform)> {
     ]
 }
 
-fn aabb() -> Aabb {
-    Aabb::new(Point::new(-1.0, -2.0, -3.0), Point::new(4.0, 5.5, 6.25))
-}
+fn aabb() -> Aabb { Aabb::new(Point::new(-1.0, -2.0, -3.0), Point::new(4.0, 5.5, 6.25)) }
 
 fn axis(number: i32) -> CateAxisParam {
     CateAxisParam {
@@ -147,8 +129,6 @@ fn plant_mesh(with_aabb: bool) -> PlantMesh {
 
 fn collect() -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-
-    // ── 内存布局：包装成立的前提 ──
     for (name, size, align) in [
         ("Vec2", size_of::<Vec2>(), align_of::<Vec2>()),
         ("Vec3", size_of::<Vec3>(), align_of::<Vec3>()),
@@ -159,10 +139,7 @@ fn collect() -> Vec<String> {
         lines.push(format!("layout\t{name}\t{size}\t{align}"));
     }
 
-    // ── 记录 id 的输入：Transform / Aabb / 关系体字符串 ──
     for (name, transform) in transforms() {
-        // 上游 Bevy 的 `Transform` 没有 rkyv 实现：字节经 `RsTransform` 取，哈希走生产代码用的
-        // `gen_transform_hash`。金标准里这几行是 fork 时代直接对 `Transform` 录的，必须原样对上。
         bytes_line!(lines, format!("transform.{name}"), RsTransform(transform));
         lines.push(format!(
             "hash\ttransform.{name}\t{}",
@@ -192,7 +169,6 @@ fn collect() -> Vec<String> {
         ));
     }
 
-    // ── aios_core 里带 glam / Transform 字段的 rkyv 类型 ──
     bytes_line!(lines, "RsVec3", RsVec3(Vec3::new(1.0, -2.0, 3.5)));
     bytes_line!(lines, "RsTransform", RsTransform(transforms()[3].1));
     bytes_line!(lines, "CateAxisParam", axis(1));
@@ -327,10 +303,7 @@ fn collect() -> Vec<String> {
             pheig: 0.4,
             pdia: 2.0,
             prad: 0.0,
-            segments: Some(DishSegments::Spherical {
-                around: 24,
-                meridional: 6,
-            }),
+            segments: Some(DishSegments::Spherical { around: 24, meridional: 6, }),
         }
     );
     let extrusion = Extrusion {
@@ -413,10 +386,7 @@ fn collect() -> Vec<String> {
             pdia: 0.25,
         }
     );
-    let sbox = SBox {
-        center: Vec3::new(0.5, 0.5, 0.5),
-        size: Vec3::new(1.0, 2.0, 3.0),
-    };
+    let sbox = SBox { center: Vec3::new(0.5, 0.5, 0.5), size: Vec3::new(1.0, 2.0, 3.0), };
     bytes_line!(lines, "SBox", sbox);
     bytes_line!(
         lines,
@@ -462,11 +432,7 @@ fn collect() -> Vec<String> {
         pref_axis: Vec3::new(0.0, 1.0, 0.0),
     };
     bytes_line!(lines, "Arc3D", arc);
-    let line = Line3D {
-        start: Vec3::new(0.0, 0.0, 0.0),
-        end: Vec3::new(0.0, 0.0, 5.0),
-        is_spine: true,
-    };
+    let line = Line3D { start: Vec3::new(0.0, 0.0, 0.0), end: Vec3::new(0.0, 0.0, 5.0), is_spine: true, };
     bytes_line!(lines, "Line3D", line);
     bytes_line!(
         lines,
@@ -565,30 +531,15 @@ fn collect() -> Vec<String> {
         }
     );
     bytes_line!(lines, "PdmsGeoParam.extrusion", PdmsGeoParam::PrimExtrusion(extrusion.clone()));
-
-    // ── 枚举变体里的向量、属性表 ──
-    let sphere = Sphere {
-        center: Vec3::new(1.0, -2.0, 3.5),
-        radius: 4.25,
-        segments: Some(12),
-    };
+    let sphere = Sphere { center: Vec3::new(1.0, -2.0, 3.5), radius: 4.25, segments: Some(12), };
     bytes_line!(lines, "Sphere", sphere.clone());
     bytes_line!(lines, "PdmsGeoParam.sphere", PdmsGeoParam::PrimSphere(sphere));
-    bytes_line!(
-        lines,
-        "NamedAttrValue.vec3",
-        NamedAttrValue::Vec3Type(Vec3::new(1.0, -2.0, 3.5))
-    );
+    bytes_line!(lines, "NamedAttrValue.vec3", NamedAttrValue::Vec3Type(Vec3::new(1.0, -2.0, 3.5)));
     let mut attmap = NamedAttrMap::default();
-    attmap
-        .map
-        .insert("POS".into(), NamedAttrValue::Vec3Type(Vec3::new(10.0, 20.5, -30.25)));
-    attmap
-        .map
-        .insert("NAME".into(), NamedAttrValue::StringType("/PIPE-1".into()));
+    attmap.map.insert("POS".into(), NamedAttrValue::Vec3Type(Vec3::new(10.0, 20.5, -30.25)));
+    attmap.map.insert("NAME".into(), NamedAttrValue::StringType("/PIPE-1".into()));
     attmap.map.insert("HEIG".into(), NamedAttrValue::F32Type(12.5));
     bytes_line!(lines, "NamedAttrMap", attmap);
-
     lines
 }
 
@@ -603,7 +554,6 @@ fn fixture_path() -> PathBuf {
 fn rkyv_archive_bytes_and_record_id_hashes_match_the_golden_file() {
     let actual = collect();
     let path = fixture_path();
-
     if std::env::var_os("AIOS_UPDATE_RKYV_GOLDEN").is_some() {
         let mut text = actual.join("\n");
         text.push('\n');
@@ -615,7 +565,6 @@ fn rkyv_archive_bytes_and_record_id_hashes_match_the_golden_file() {
     let golden = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("读不到金标准 {}：{error}", path.display()));
     let expected: Vec<&str> = golden.lines().collect();
-
     let key = |line: &str| {
         let mut parts = line.splitn(3, '\t');
         let kind = parts.next().unwrap_or_default().to_owned();
@@ -624,7 +573,6 @@ fn rkyv_archive_bytes_and_record_id_hashes_match_the_golden_file() {
     };
     let expected_by_key: BTreeMap<_, _> = expected.iter().map(|line| (key(line), *line)).collect();
     let actual_by_key: BTreeMap<_, _> = actual.iter().map(|line| (key(line), line.as_str())).collect();
-
     let mut problems = Vec::new();
     for (k, want) in &expected_by_key {
         match actual_by_key.get(k) {

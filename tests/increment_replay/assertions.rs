@@ -15,19 +15,16 @@ fn room_nums(value: Option<&Value>) -> Option<BTreeSet<String>> {
         items
             .iter()
             .filter_map(|item| item.get("room_num").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect(),
+            .map(str::to_string).collect(),
     )
 }
 
-/// 一条模型记录的身份：refno + 隐式管身的 `tube{ordinal, from, to}`（spec §4.5 的四元组）；没有就退到整条的文本。
 pub fn record_identity(item: &Value) -> String {
     let refno = item.get("refno").map(Value::to_string).unwrap_or_default();
     let tube = item
         .get("tube")
         .filter(|tube| !tube.is_null())
-        .map(Value::to_string)
-        .unwrap_or_default();
+        .map(Value::to_string).unwrap_or_default();
     if refno.is_empty() {
         item.to_string()
     } else {
@@ -35,15 +32,10 @@ pub fn record_identity(item: &Value) -> String {
     }
 }
 
-/// 递归比两份 JSON：数字差超过 `tolerance` 才算不同，其余逐字比。回第一处不同的路径与两边的值。
-/// 键 `rotation` 下的四元数不分符号，见 [`rotation_differs`]。
 fn json_differs(a: &Value, b: &Value, tolerance: f64, path: &str) -> Option<String> {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
-            let (x, y) = (
-                x.as_f64().unwrap_or(f64::NAN),
-                y.as_f64().unwrap_or(f64::NAN),
-            );
+            let (x, y) = (x.as_f64().unwrap_or(f64::NAN), y.as_f64().unwrap_or(f64::NAN));
             ((x - y).abs() > tolerance || x.is_nan() != y.is_nan())
                 .then(|| format!("{path}: {x} vs {y}"))
         }
@@ -58,11 +50,7 @@ fn json_differs(a: &Value, b: &Value, tolerance: f64, path: &str) -> Option<Stri
         }
         (Value::Object(xs), Value::Object(ys)) => {
             if xs.len() != ys.len() || xs.keys().any(|k| !ys.contains_key(k)) {
-                return Some(format!(
-                    "{path}: 键集 {:?} vs {:?}",
-                    xs.keys().collect::<Vec<_>>(),
-                    ys.keys().collect::<Vec<_>>()
-                ));
+                return Some(format!("{path}: 键集 {:?} vs {:?}", xs.keys().collect::<Vec<_>>(), ys.keys().collect::<Vec<_>>()));
             }
             xs.iter().find_map(|(k, x)| {
                 let path = format!("{path}.{k}");
@@ -86,9 +74,6 @@ fn quaternion(value: &Value) -> Option<[f64; 4]> {
     Some(q)
 }
 
-/// 四元数不分符号地比：`q` 与 `-q` 是同一个旋转，刚体前移左乘 Δ 与整根重算各自分解矩阵，取到的符号可以不同。
-/// 取 `p - q` 与 `p + q` 里分量差小的那一边，不给单个四元数定符号：半圈附近（如 `Z is D` 的设备）`w` 只剩
-/// 浮点噪声，按「第一个不可忽略的分量」定符号，两边会各取各的。
 fn rotation_differs(p: [f64; 4], q: [f64; 4], tolerance: f64, path: &str) -> Option<String> {
     let gap = |sign: f64| {
         p.iter()
@@ -100,7 +85,6 @@ fn rotation_differs(p: [f64; 4], q: [f64; 4], tolerance: f64, path: &str) -> Opt
     (worst > tolerance).then(|| format!("{path}: {p:?} vs {q:?}（不分符号，分量最大差 {worst}）"))
 }
 
-/// 比两份按身份排好序的记录（四元数不分符号，见 [`rotation_differs`]）。
 pub fn records_differ(before: &[Value], after: &[Value], tolerance: f64) -> Option<String> {
     if before.len() != after.len() {
         return Some(format!("行数 {} vs {}", before.len(), after.len()));
@@ -114,7 +98,6 @@ pub fn records_differ(before: &[Value], after: &[Value], tolerance: f64) -> Opti
     })
 }
 
-/// 截到最多 `max` 个字符（报错里带一段任务 JSON，不要整个刷屏）。
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -124,16 +107,9 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// 把窗口规划那一行（`window_root_plan::plan_totals_line`）拆成「键 → 数」；不是那一行回 `None`。
-///
-/// 原文：`window S→T: candidates=N (+a ~b -c) rolled_up=… unchanged=… no_model=… (metadata_only=…
 /// unread_attribute=… cache_stamp=…) unresolved=… cascades=… units regen=… remove=… derived=…`。
-/// `+a ~b -c` 三格记成 `added` / `modified` / `deleted`，其余用它自己的名字。
-///
 /// 任务回执里这一行前面还拼着根一级的账：`dbnum=N: window S→T roots_T=… roots_S=… touched=…
-/// regen=… delete=… advance=… lazy=… | window S→T: candidates=…`。两半都有 `regen`，数还不一样
 /// （2026-11-12 实测删一个 BOX 的那一窗：根一级 `regen=1`，件一级 `units regen=0 remove=1`），
-/// 所以根一级的四格改名记成 `root_regen` / `root_delete` / `root_advance` / `root_lazy`，
-/// `roots_T` / `roots_S` / `touched` 用原名。
 pub fn parse_plan_totals(line: &str) -> Option<BTreeMap<String, u64>> {
     let candidates = line.find("candidates=")?;
     let start = line[..candidates].rfind("window ")?;
@@ -174,7 +150,6 @@ pub fn parse_plan_totals(line: &str) -> Option<BTreeMap<String, u64>> {
     Some(totals)
 }
 
-/// 包围盒平移比对的容差：生成器浮点往返会在最后一位上抖（与 `unit_geometry_snapshot::MOVED_TOLERANCE_MM` 同量级）。
 const AABB_TOLERANCE_MM: f32 = 1.0;
 
 /// `geometry_before` / `geometry_after` 两格的 `aabb` 对出来的 min / max 平移；任一格缺席或没盒就 `None`。
@@ -190,16 +165,8 @@ fn aabb_shift_of(unit: &Value) -> Option<([f32; 3], [f32; 3])> {
     let before = aabb("geometry_before")?;
     let after = aabb("geometry_after")?;
     Some((
-        [
-            after[0] - before[0],
-            after[1] - before[1],
-            after[2] - before[2],
-        ],
-        [
-            after[3] - before[3],
-            after[4] - before[4],
-            after[5] - before[5],
-        ],
+        [after[0] - before[0], after[1] - before[1], after[2] - before[2],],
+        [after[3] - before[3], after[4] - before[4], after[5] - before[5],],
     ))
 }
 
@@ -220,7 +187,6 @@ pub fn refno_u64(root: &str) -> u64 {
         | word2.trim().parse::<u64>().expect("refno word2")
 }
 
-/// INC-I01 / I02 / I04 / I05：`collect --check` 对基线。FAIL（含必需指标没样本）让这条用例红；
 /// WARN 与只记不判的不挡。样本写在运行目录的 `budget.json`。
 pub fn check_increment_budget(service: &mut Service, run_dir: &Path, case_name: &str) {
     let _ = service.child.kill();
@@ -240,10 +206,7 @@ pub fn check_increment_budget(service: &mut Service, run_dir: &Path, case_name: 
         .env("PYTHONIOENCODING", "utf-8")
         .output()
         .unwrap_or_else(|error| {
-            panic!(
-                "[{case_name}] 跑不了 python {}：{error}。预算门要本机 PATH 里有 python",
-                script.display()
-            )
+            panic!("[{case_name}] 跑不了 python {}：{error}。预算门要本机 PATH 里有 python", script.display())
         });
     let text = format!(
         "{}\n{}",
@@ -261,7 +224,6 @@ pub fn check_increment_budget(service: &mut Service, run_dir: &Path, case_name: 
 
 /// INC-J01 / J02：链已经追平之后看 `/health` 的监听范围和启动复核，再 `POST /update/execute` 只勾选本库。
 /// 非设计库不受勾选名单约束，回执里可能有它们的入队；这里不判 `enqueued` 为空。
-/// `catalogue_reconcile` 是另起的任务，不等它落定，只要求这一格在。
 pub fn assert_operator_surface(service: &Service, case: &Case) {
     let health = service
         .get("health")
@@ -271,29 +233,16 @@ pub fn assert_operator_surface(service: &Service, case: &Case) {
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_u64).collect())
         .unwrap_or_default();
-    assert!(
-        watched_nums.contains(&(case.dbnum as u64)),
-        "INC-J02 /health.watch_dbnums={watched_nums:?}，期望含 {}",
-        case.dbnum
-    );
-    let origin = health
-        .get("watch_dbnums_origin")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    assert!(
-        origin.contains("watch_dbnums"),
-        "INC-J02 watch_dbnums_origin={origin:?}，期望点名 watch_dbnums"
-    );
+    assert!(watched_nums.contains(&(case.dbnum as u64)), "INC-J02 /health.watch_dbnums={watched_nums:?}，期望含 {}", case.dbnum);
+    let origin = health.get("watch_dbnums_origin").and_then(Value::as_str).unwrap_or("");
+    assert!(origin.contains("watch_dbnums"), "INC-J02 watch_dbnums_origin={origin:?}，期望点名 watch_dbnums");
     let behind = health.pointer("/initialization/startup/reconcile/catalogue_behind_out_of_scope");
     assert!(
         behind.and_then(Value::as_array).is_some(),
         "INC-J02 启动复核没有 catalogue_behind_out_of_scope 数组：initialization={}",
         health.get("initialization").unwrap_or(&Value::Null)
     );
-    assert!(
-        health.get("catalogue_reconcile").is_some(),
-        "INC-J02 /health 没有 catalogue_reconcile 这一格"
-    );
+    assert!(health.get("catalogue_reconcile").is_some(), "INC-J02 /health 没有 catalogue_reconcile 这一格");
     let reconcile_state = match health.get("catalogue_reconcile") {
         Some(value) if value.is_null() => "null",
         Some(_) => "有",
@@ -302,7 +251,6 @@ pub fn assert_operator_surface(service: &Service, case: &Case) {
     eprintln!(
         "  [health] watch_dbnums={watched_nums:?} origin={origin} 域外落后目录={behind:?} catalogue_reconcile={reconcile_state}"
     );
-
     let receipt = service.post(
         "update/execute",
         serde_json::json!({ "dbnums": [case.dbnum] }),
@@ -334,10 +282,7 @@ pub fn assert_operator_surface(service: &Service, case: &Case) {
         .map(|items| items.iter().filter_map(Value::as_u64).collect())
         .unwrap_or_default();
     assert!(
-        receipt
-            .get("unselected")
-            .and_then(Value::as_array)
-            .is_some(),
+        receipt.get("unselected").and_then(Value::as_array).is_some(),
         "INC-J01 回执缺 unselected 数组：scanned={:?} up_to_date={:?}",
         receipt.get("scanned"),
         receipt.get("up_to_date")
@@ -349,7 +294,6 @@ pub fn assert_operator_surface(service: &Service, case: &Case) {
     );
     // 「非空」不能无条件断言：`subset_selects` 对非 DESI（SYST / DICT / CATA …）永远放行，
     // 而影子工程根里目前只有 8000 一个 DESI（2026-10-27 实测 scanned=18 / up_to_date=18 /
-    // unselected=[]），所以这里只判「回执里这一格在、且不把勾选的库算成未勾选」。
     // 等 INC-H03 把第二个 dbnum 的夹具做出来，再把 `expect_unselected_non_empty` 打开。
     if case.expect_unselected_non_empty {
         assert!(
@@ -378,7 +322,6 @@ pub fn assert_operator_surface(service: &Service, case: &Case) {
     );
 }
 
-/// INC-G02 的库上半边（O2）：这些根按边读到的房间号必须含 `present`、不含 `absent`。
 /// 与 `rooms_changed` 分工：那个比回执（O3，只在回执被拍对的那一版之后才有意义），这个比库上的边。
 pub fn assert_room_edges(service: &Service, step: &Step, what: &str) {
     for (root, expect) in &step.room_edges {
@@ -394,27 +337,13 @@ pub fn assert_room_edges(service: &Service, step: &Step, what: &str) {
                 problems.push(format!("还留着 {room}"));
             }
         }
-        assert!(
-            problems.is_empty(),
-            "[{what}] 根 {root} 库上 room_relate 边对不上：{}（实读 {rooms:?}）",
-            problems.join("、")
-        );
-        eprintln!(
-            "  [{what}] 根 {root} 库上房间边 {rooms:?}（present {:?} / absent {:?} 都对上）",
-            expect.present, expect.absent
-        );
+        assert!(problems.is_empty(), "[{what}] 根 {root} 库上 room_relate 边对不上：{}（实读 {rooms:?}）", problems.join("、"));
+        eprintln!("  [{what}] 根 {root} 库上房间边 {rooms:?}（present {:?} / absent {:?} 都对上）", expect.present, expect.absent);
     }
 }
 
 /// `rooms_equal_fresh_init` 的对拍：增量跑出来的三张房间表（`incremental`）与另一台从零初始化出来的（`fresh`）逐行比。
-/// 相同回空；不同时每张表一段：两边行数、只在一边的行（各列前几条）、identity 相同而数差出容差的行。
-///
-/// 按 identity 归组再配对，不假定表上有唯一约束：同一 identity 两边行数不等（一边重复写了）也算不同。
-pub fn room_tables_differ(
-    incremental: &RoomTables,
-    fresh: &RoomTables,
-    tolerance: f64,
-) -> Vec<String> {
+pub fn room_tables_differ(incremental: &RoomTables, fresh: &RoomTables, tolerance: f64) -> Vec<String> {
     const SAMPLE: usize = 6;
     fn by_identity(rows: &[RoomRow]) -> BTreeMap<&str, Vec<&RoomRow>> {
         let mut groups: BTreeMap<&str, Vec<&RoomRow>> = BTreeMap::new();
@@ -459,19 +388,12 @@ pub fn room_tables_differ(
                 continue;
             };
             if rows.len() != other.len() {
-                numbers_off.push(format!(
-                    "{identity}：增量 {} 行、全新初始化 {} 行",
-                    rows.len(),
-                    other.len()
-                ));
+                numbers_off.push(format!("{identity}：增量 {} 行、全新初始化 {} 行", rows.len(), other.len()));
                 continue;
             }
             for (left, right) in rows.iter().zip(other) {
                 if !close(&left.numbers, &right.numbers, tolerance) {
-                    numbers_off.push(format!(
-                        "{identity}：增量 {:?}、全新初始化 {:?}",
-                        left.numbers, right.numbers
-                    ));
+                    numbers_off.push(format!("{identity}：增量 {:?}、全新初始化 {:?}", left.numbers, right.numbers));
                 }
             }
         }
@@ -513,34 +435,21 @@ pub fn room_tables_differ(
     problems
 }
 
-/// 增量结果 == 同数据整库全量重建结果，两种口径共用一次重建：
-/// - INC-G01（RI-12）：`rebuild_edges_equal` 的根名下房间边集合逐边相等（O2），不比条数；
-/// - 刚体前移（ADR-066）：`rebuild_records_equal` 的根 `/model/records` 逐条相等（数字容差 `rebuild_records_tolerance`）。
 /// 全量重建是 `POST /api/v1/dbnums/{dbnum}/model/rebuild` 排的一条起点 0 的 `ModelOnly` 任务（ADR-079），
-/// 不改水位、不删模型，所以这条断言可以在链尾安全地打一枪。
 pub fn assert_rebuild_parity(service: &mut Service, case: &Case, what: &str) {
     let mut records_before = BTreeMap::new();
     for root in &case.rebuild_records_equal {
         let (source, items) = service
             .records_items(root)
             .unwrap_or_else(|| panic!("[{what}] 根 {root} 不在索引里，没法对拍"));
-        assert!(
-            !items.is_empty(),
-            "[{what}] 根 {root} 重建前一行都没有（source={source}）：先让它真生成过（generate_prime / records_present）"
-        );
-        eprintln!(
-            "  [{what}] 重建前根 {root}：{} 行（source={source}）",
-            items.len()
-        );
+        assert!(!items.is_empty(), "[{what}] 根 {root} 重建前一行都没有（source={source}）：先让它真生成过（generate_prime / records_present）");
+        eprintln!("  [{what}] 重建前根 {root}：{} 行（source={source}）", items.len());
         records_before.insert(root.clone(), items);
     }
     let mut before = BTreeMap::new();
     for root in &case.rebuild_edges_equal {
         let edges = service.store_room_edges_under(root);
-        assert!(
-            !edges.is_empty(),
-            "[{what}] 根 {root} 名下一条 room_relate 边都没有：增量那半本该写出边，先看根名 / 房间段是否真的跑过"
-        );
+        assert!(!edges.is_empty(), "[{what}] 根 {root} 名下一条 room_relate 边都没有：增量那半本该写出边，先看根名 / 房间段是否真的跑过");
         eprintln!("  [{what}] 重建前根 {root}：{} 条房间边", edges.len());
         before.insert(root.clone(), edges);
     }
@@ -548,15 +457,8 @@ pub fn assert_rebuild_parity(service: &mut Service, case: &Case, what: &str) {
         &format!("dbnums/{}/model/rebuild", case.dbnum),
         serde_json::json!({}),
     );
-    let task_id = receipt
-        .get("task_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    assert!(
-        !task_id.is_empty(),
-        "[{what}] model/rebuild 没回 task_id：{receipt}"
-    );
+    let task_id = receipt.get("task_id").and_then(Value::as_str).unwrap_or("").to_string();
+    assert!(!task_id.is_empty(), "[{what}] model/rebuild 没回 task_id：{receipt}");
     eprintln!(
         "  [{what}] 整库重建任务 {task_id}（expected_roots={:?} state={:?}）",
         receipt.get("expected_roots"),
@@ -570,10 +472,7 @@ pub fn assert_rebuild_parity(service: &mut Service, case: &Case, what: &str) {
             .unwrap_or_else(|| panic!("[{what}] /tasks/{task_id} 没有 JSON"));
         let state = task.get("state").and_then(Value::as_str).unwrap_or("");
         if matches!(state, "succeeded" | "failed" | "cancelled" | "partial") {
-            assert_eq!(
-                state, "succeeded",
-                "[{what}] 整库重建任务 {task_id} 落了 {state}：{task}"
-            );
+            assert_eq!(state, "succeeded", "[{what}] 整库重建任务 {task_id} 落了 {state}：{task}");
             break;
         }
         assert!(
@@ -592,10 +491,7 @@ pub fn assert_rebuild_parity(service: &mut Service, case: &Case, what: &str) {
             "[{what}] 根 {root} 的增量边集合 != 同数据全量重建边集合（RI-12）：\n\
              只在增量有 {missing:?}\n  只在重建有 {extra:?}"
         );
-        eprintln!(
-            "  [{what}] 根 {root}：增量后与全量重建后都是 {} 条房间边（逐边相等，RI-12）",
-            after.len()
-        );
+        eprintln!("  [{what}] 根 {root}：增量后与全量重建后都是 {} 条房间边（逐边相等，RI-12）", after.len());
     }
     let mut problems = Vec::new();
     for (root, before_items) in &records_before {
@@ -623,7 +519,6 @@ pub fn assert_rebuild_parity(service: &mut Service, case: &Case, what: &str) {
     );
 }
 
-/// 查询值里除了未保留字符都按百分号写进 URL。`created_at` 的 `+` 要是原样拼进去，会被读成空格。
 fn encode_query_component(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
@@ -647,8 +542,6 @@ fn task_page(service: &Service, query: &str, what: &str) -> Vec<Value> {
         .unwrap_or_else(|| panic!("[{what}] {query} 回的不是任务页：{page}"))
 }
 
-/// INC-F03：这一窗的数据批次在（可能的）冷重启之后仍在 `/tasks` 里，`?before=` 往回翻不含上界，
-/// 变化清单每条都有 `op` / `refno`，并且至少一条折进 `history_root`。
 pub fn assert_task_history(service: &Service, case: &Case, step: &Step, what: &str) {
     let root = step.history_root.as_deref().unwrap_or("");
     let rows = task_page(service, "tasks?limit=160&kind=data_batch", what);
@@ -660,33 +553,14 @@ pub fn assert_task_history(service: &Service, case: &Case, step: &Step, what: &s
         })
         .cloned()
         .unwrap_or_else(|| {
-            panic!(
-                "[{what}] /tasks?kind=data_batch 里找不到 dbnum {} 右端 {} 的批次（共 {} 条）",
-                case.dbnum,
-                step.to,
-                rows.len()
-            )
+            panic!("[{what}] /tasks?kind=data_batch 里找不到 dbnum {} 右端 {} 的批次（共 {} 条）", case.dbnum, step.to, rows.len())
         });
-    let task_id = task
-        .get("task_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let created_at = task
-        .get("created_at")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    assert!(
-        !task_id.is_empty() && !created_at.is_empty(),
-        "[{what}] 任务行缺 task_id / created_at：{task}"
-    );
+    let task_id = task.get("task_id").and_then(Value::as_str).unwrap_or("").to_string();
+    let created_at = task.get("created_at").and_then(Value::as_str).unwrap_or("").to_string();
+    assert!(!task_id.is_empty() && !created_at.is_empty(), "[{what}] 任务行缺 task_id / created_at：{task}");
     let older = task_page(
         service,
-        &format!(
-            "tasks?limit=160&kind=data_batch&before={}",
-            encode_query_component(&created_at)
-        ),
+        &format!("tasks?limit=160&kind=data_batch&before={}", encode_query_component(&created_at)),
         what,
     );
     assert!(
@@ -729,22 +603,15 @@ pub fn assert_task_history(service: &Service, case: &Case, step: &Step, what: &s
     for item in &items {
         let op = item.get("op").and_then(Value::as_str).unwrap_or("");
         let refno = item.get("refno").and_then(Value::as_str).unwrap_or("");
-        assert!(
-            !op.is_empty() && !refno.is_empty(),
-            "[{what}] 变化条目缺 op / refno：{item}"
-        );
+        assert!(!op.is_empty() && !refno.is_empty(), "[{what}] 变化条目缺 op / refno：{item}");
         if item.get("root_refno").and_then(Value::as_str) == Some(root) {
             rooted = true;
         }
     }
     assert!(rooted, "[{what}] 变化清单里没有折进根 {root} 的条目");
-    eprintln!(
-        "  [{what}] 任务 {task_id} 重启后仍在，?before= 翻出 {} 条更早的，变化清单 {total} 条含根 {root}",
-        older.len()
-    );
+    eprintln!("  [{what}] 任务 {task_id} 重启后仍在，?before= 翻出 {} 条更早的，变化清单 {total} 条含根 {root}", older.len());
 }
 
-/// `records_equal_to_step`：当前库上每一根的行与早先在 `at` 存下的行相等（数字容差）。
 pub fn compare_with_stash(
     service: &Service,
     stash: &BTreeMap<(u32, String), Vec<Value>>,
@@ -756,10 +623,7 @@ pub fn compare_with_stash(
         .iter()
         .filter(|((sesno, _), _)| *sesno == at)
         .collect();
-    assert!(
-        !stashed.is_empty(),
-        "[{what}] 没有在 sesno {at} 存过任何根的行（前面的步要带 stash_records）"
-    );
+    assert!(!stashed.is_empty(), "[{what}] 没有在 sesno {at} 存过任何根的行（前面的步要带 stash_records）");
     let mut problems = Vec::new();
     for ((_, root), before) in stashed {
         match service.records_items(root) {
@@ -783,17 +647,13 @@ pub fn compare_with_stash(
     );
 }
 
-/// INC-F02：重启前记 `/model/records`，冷重启，水位不动、库上行与重启前逐字段相等；再把根叫回投影，重算后仍相等。
 pub fn restart_parity(service: &mut Service, case: &Case, to: u32, restart: &Restart, what: &str) {
     let mut before = BTreeMap::new();
     for root in &restart.records_equal {
         let (source, items) = service
             .records_items(root)
             .unwrap_or_else(|| panic!("[{what}] 根 {root} 重启前已不在索引里"));
-        eprintln!(
-            "  [{what}] 重启前根 {root}：{} 行（source={source}）",
-            items.len()
-        );
+        eprintln!("  [{what}] 重启前根 {root}：{} 行（source={source}）", items.len());
         before.insert(root.clone(), items);
     }
 
@@ -808,16 +668,10 @@ pub fn restart_parity(service: &mut Service, case: &Case, to: u32, restart: &Res
             continue;
         };
         if let Some(diff) = records_differ(&before[root], &after, restart.tolerance) {
-            problems.push(format!(
-                "根 {root} 重启后库上行（source={source}）与重启前不同：{diff}"
-            ));
+            problems.push(format!("根 {root} 重启后库上行（source={source}）与重启前不同：{diff}"));
         } else {
-            log.push(format!(
-                "{root} 冷读 {} 行相等（source={source}）",
-                after.len()
-            ));
+            log.push(format!("{root} 冷读 {} 行相等（source={source}）", after.len()));
         }
-        // 叫回投影：首次 Generated（重算），第二次 AlreadyAvailable；重算后的行与重启前在容差内相等。
         let first = service.post("model/generate", serde_json::json!({ "refno": root }));
         let first_status = first.get("status").and_then(Value::as_str).unwrap_or("");
         let second = service.post("model/generate", serde_json::json!({ "refno": root }));
@@ -834,9 +688,7 @@ pub fn restart_parity(service: &mut Service, case: &Case, to: u32, restart: &Res
                 if let Some(diff) =
                     records_differ(&before[root], &reprimed, restart.reprime_tolerance)
                 {
-                    problems.push(format!(
-                        "根 {root} 重启 + 补常驻重算后（source={source}）与重启前不同：{diff}"
-                    ));
+                    problems.push(format!("根 {root} 重启 + 补常驻重算后（source={source}）与重启前不同：{diff}"));
                 } else {
                     log.push(format!(
                         "{root} 补常驻（{first_status} / {second_status}）后 {} 行相等（source={source}）",
@@ -859,14 +711,9 @@ pub fn restart_parity(service: &mut Service, case: &Case, to: u32, restart: &Res
     eprintln!("  [{what}] 重启对拍全过");
 }
 
-/// 一步（或初始化态）的断言：任务终态与单元 kind（O3）、库上行有无（O2：HTTP + 直查 surreal）、未触根 `AlreadyAvailable`。
-/// `/health` 里的一格满不满足期望；不满足时回「现在是什么、期望什么」。
 fn health_unmet(health: &Value, expect: &HealthExpect) -> Option<String> {
     if expect.present && expect.absent {
-        return Some(format!(
-            "/health 的 {} 同时写了 present 和 absent，用例写错了",
-            expect.path
-        ));
+        return Some(format!("/health 的 {} 同时写了 present 和 absent，用例写错了", expect.path));
     }
     let actual = health
         .pointer(&expect.path)
@@ -898,9 +745,6 @@ fn health_unmet(health: &Value, expect: &HealthExpect) -> Option<String> {
     })
 }
 
-/// 「后端自己的状态」那两样断言：`/health` 里的格子（轮询到全部满足）、这一步开始之后必须出现的日志。
-/// 都在这一步的时限内等。主库不动的步（`hold_primary`）只跑这两样。
-/// 一条任务的一句话：任务号、种类、终态、意图、会话区间、交付单元的根。
 fn task_brief(task: &Value) -> String {
     let text = |pointer: &str| {
         task.pointer(pointer)
@@ -938,10 +782,6 @@ fn shift_close(actual: [f32; 3], expected: [f32; 3], tolerance: f32) -> bool {
         .all(|(a, e)| (a - e).abs() <= tolerance)
 }
 
-/// 步上的 `companion_tasks`：主库这一窗做完之后，别的库上该多出来（或不该多出来）的任务。
-///
-/// `before` 是推文件之前各库已有的任务号。要等的是一条**新的**、已落终态的任务；写了 `intent_contains`
-/// 就只认意图里含它的。等到之后把它的每个交付单元打进日志（写期望的人从这里抄数），再按格子比。
 pub fn assert_companion_tasks(
     service: &mut Service,
     expectations: &[OtherDbTaskExpect],
@@ -981,10 +821,7 @@ pub fn assert_companion_tasks(
                 }
                 std::thread::sleep(Duration::from_millis(1000));
             }
-            eprintln!(
-                "  [{tag}] 看了 {} 秒，没有多出任务（对照）",
-                settle.as_secs()
-            );
+            eprintln!("  [{tag}] 看了 {} 秒，没有多出任务（对照）", settle.as_secs());
             continue;
         }
         let timeout = Duration::from_secs(expect.timeout_secs.unwrap_or(180));
@@ -1013,34 +850,21 @@ pub fn assert_companion_tasks(
             );
             std::thread::sleep(Duration::from_millis(1000));
         };
-        eprintln!(
-            "  [{tag}] {}（等了 {:.1}s）",
-            task_brief(&task),
-            started.elapsed().as_secs_f64()
-        );
-        let units = task
-            .pointer("/result/units")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        eprintln!("  [{tag}] {}（等了 {:.1}s）", task_brief(&task), started.elapsed().as_secs_f64());
+        let units = task.pointer("/result/units").and_then(Value::as_array).cloned().unwrap_or_default();
         for unit in &units {
             let shift = aabb_shift_of(unit)
                 .map(|(mins, maxs)| format!(" 包围盒 min 位移 {mins:?} max 位移 {maxs:?}"))
                 .unwrap_or_default();
             eprintln!(
                 "  [{tag}] 单元 {} kind={} 几何差 moved/added/removed={}/{}/{} 行数 {}→{}{shift}",
-                unit.get("root_refno")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?"),
+                unit.get("root_refno").and_then(Value::as_str).unwrap_or("?"),
                 unit.get("kind").and_then(Value::as_str).unwrap_or("regen"),
                 unit.pointer("/geometry_diff/moved").unwrap_or(&Value::Null),
                 unit.pointer("/geometry_diff/added").unwrap_or(&Value::Null),
-                unit.pointer("/geometry_diff/removed")
-                    .unwrap_or(&Value::Null),
-                unit.pointer("/geometry_before/records")
-                    .unwrap_or(&Value::Null),
-                unit.pointer("/geometry_after/records")
-                    .unwrap_or(&Value::Null),
+                unit.pointer("/geometry_diff/removed").unwrap_or(&Value::Null),
+                unit.pointer("/geometry_before/records").unwrap_or(&Value::Null),
+                unit.pointer("/geometry_after/records").unwrap_or(&Value::Null),
             );
         }
         let normal = |root: &str| root.trim().trim_start_matches('=').replace('_', "/");
@@ -1062,8 +886,7 @@ pub fn assert_companion_tasks(
             let have: BTreeSet<String> = units
                 .iter()
                 .filter_map(|unit| unit.get("root_refno").and_then(Value::as_str))
-                .map(normal)
-                .collect();
+                .map(normal).collect();
             let want: BTreeSet<String> = expected.iter().map(|root| normal(root)).collect();
             if have != want {
                 problems.push(format!(
@@ -1120,31 +943,11 @@ pub fn assert_companion_tasks(
                 continue;
             };
             let checks = [
-                (
-                    "geometry_diff.moved",
-                    "/geometry_diff/moved",
-                    expected.moved,
-                ),
-                (
-                    "geometry_diff.added",
-                    "/geometry_diff/added",
-                    expected.added,
-                ),
-                (
-                    "geometry_diff.removed",
-                    "/geometry_diff/removed",
-                    expected.removed,
-                ),
-                (
-                    "geometry_before.records",
-                    "/geometry_before/records",
-                    expected.records_before,
-                ),
-                (
-                    "geometry_after.records",
-                    "/geometry_after/records",
-                    expected.records_after,
-                ),
+                ("geometry_diff.moved", "/geometry_diff/moved", expected.moved),
+                ("geometry_diff.added", "/geometry_diff/added", expected.added),
+                ("geometry_diff.removed", "/geometry_diff/removed", expected.removed),
+                ("geometry_before.records", "/geometry_before/records", expected.records_before),
+                ("geometry_after.records", "/geometry_after/records", expected.records_after),
             ];
             for (label, pointer, want) in checks {
                 let Some(want) = want else {
@@ -1169,10 +972,7 @@ pub fn assert_companion_tasks(
             .unwrap_or_default();
         for needle in &expect.warnings_contain {
             if !warnings_text.contains(needle.as_str()) {
-                problems.push(format!(
-                    "任务回执的 warnings 里没有 {needle:?}：{}",
-                    truncate(&warnings_text, 600)
-                ));
+                problems.push(format!("任务回执的 warnings 里没有 {needle:?}：{}", truncate(&warnings_text, 600)));
             }
         }
         for needle in &expect.warnings_absent {
@@ -1189,13 +989,7 @@ pub fn assert_companion_tasks(
         );
         eprintln!("  [{tag}] 断言全过");
         if let Some(at) = expect.records_equal_to_step {
-            compare_with_stash(
-                service,
-                stash,
-                at,
-                expect.records_equal_tolerance.unwrap_or(0.5),
-                &tag,
-            );
+            compare_with_stash(service, stash, at, expect.records_equal_tolerance.unwrap_or(0.5), &tag);
         }
     }
 }
@@ -1238,7 +1032,6 @@ pub fn health_and_log_problems(service: &mut Service, step: &Step, what: &str) -
     problems
 }
 
-/// 目录版本核对（INC-E02 / E03）：独立函数供 `assert_step` 与 `hold_primary` 共用。
 pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str) {
     let catalogue_timeout = Duration::from_secs(step.timeout_secs.unwrap_or(300));
     // INC-E03（GitHub #67）：域外落后库在周期拍上**只点名、不出声、不排工**。
@@ -1253,41 +1046,27 @@ pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str
             .and_then(Value::as_array)
             .map(|items| items.len())
             .unwrap_or(0);
-        assert_eq!(
-            stale, 0,
-            "[{what}] 域外的库不该进点名 → 收窗 → 反查：stale_catalogue_dbnums 应空，实际 {snapshot:?}"
-        );
+        assert_eq!(stale, 0, "[{what}] 域外的库不该进点名 → 收窗 → 反查：stale_catalogue_dbnums 应空，实际 {snapshot:?}");
         let planned = snapshot
             .pointer("/catalogue_cascade/roots")
             .and_then(Value::as_object)
             .map(|roots| roots.len())
             .unwrap_or(0);
-        assert_eq!(
-            planned, 0,
-            "[{what}] 域外落后库本进程不排工，反查却排了 {planned} 个库的根：{snapshot:?}"
-        );
+        assert_eq!(planned, 0, "[{what}] 域外落后库本进程不排工，反查却排了 {planned} 个库的根：{snapshot:?}");
         let log = fs::read_to_string(&service.stdout_path).unwrap_or_default();
         let noisy = log
             .lines()
             .filter(|line| line.contains("但在监听限定（"))
             .collect::<Vec<_>>();
-        assert!(
-            noisy.is_empty(),
-            "[{what}] 域外落后库这一拍不该出声（周期拍没有别的过期库），日志里却有：{noisy:?}"
-        );
+        assert!(noisy.is_empty(), "[{what}] 域外落后库这一拍不该出声（周期拍没有别的过期库），日志里却有：{noisy:?}");
         eprintln!(
             "  [{what}] 域外落后库 {:?} 只在 /health 点名（trigger={:?}，stale 空、没排工），日志里没有那句横幅",
             step.expect_catalogue_out_of_scope_behind,
             snapshot.get("trigger")
         );
     }
-    // INC-E02（ADR-079）：域内落后、却一根都没被命中的库 → 一条只盖落款的空任务，盖完之后下一拍安静。
     if !step.expect_catalogue_stamp_only.is_empty() {
-        let snapshot = service.wait_catalogue_stamp_only(
-            &step.expect_catalogue_stamp_only,
-            catalogue_timeout,
-            what,
-        );
+        let snapshot = service.wait_catalogue_stamp_only(&step.expect_catalogue_stamp_only, catalogue_timeout, what);
         eprintln!(
             "  [{what}] 目录版本核对（trigger={:?}）排了只盖落款的空任务 {:?}，stale={:?}",
             snapshot.get("trigger"),
@@ -1295,15 +1074,11 @@ pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str
             snapshot.get("stale_catalogue_dbnums")
         );
         for dbnum in &step.expect_catalogue_stamp_only {
-            let rows = service.store_rows(&format!(
-                "SELECT model_catalogue_sessions FROM dbnum_watermark:{dbnum};"
-            ));
+            let rows = service.store_rows(&format!("SELECT model_catalogue_sessions FROM dbnum_watermark:{dbnum};"));
             let stamps = rows
                 .first()
                 .and_then(|row| row.get("model_catalogue_sessions"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+                .and_then(Value::as_array).cloned().unwrap_or_default();
             let sessions = stamps
                 .iter()
                 .filter_map(|stamp| stamp.get("session").and_then(Value::as_u64))
@@ -1319,22 +1094,13 @@ pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str
     }
 }
 
-/// 改后的模型对上 E3D 在这个状态导出的 RVM；独立函数供 `assert_step` 与 `hold_primary` 共用。
-pub fn check_rvm_compare(
-    service: &mut Service,
-    step: &Step,
-    label: &str,
-    what: &str,
-) -> Option<String> {
+pub fn check_rvm_compare(service: &mut Service, step: &Step, label: &str, what: &str) -> Option<String> {
     let compare = step.rvm_compare.as_ref()?;
     let snapshot = repo().join(&compare.snapshot);
     let rvm = compare.rvm.as_ref().map(|path| repo().join(path));
     match service.rvm_compare(&snapshot, rvm.as_deref(), label) {
         Ok(()) => {
-            eprintln!(
-                "  [{what}] 生成结果对上了 E3D 导出的快照 {}",
-                compare.snapshot
-            );
+            eprintln!("  [{what}] 生成结果对上了 E3D 导出的快照 {}", compare.snapshot);
             None
         }
         Err(reason) => Some(reason),
@@ -1344,50 +1110,30 @@ pub fn check_rvm_compare(
 pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) {
     {
         let mut problems = health_and_log_problems(service, step, what);
-        // 目录版本核对（INC-E02 / E03）先等：它们等的是「下一拍对账」，与这一窗的数据水位无关。
         assert_catalogue_reconcile(service, step, what);
-        // 赛跑步：单元 / 几何 / 房间断言落在追上来的后继窗（右端 next）上；被超越的那一窗另有断言。
         let end = step.race.as_ref().map_or(step.to, |race| race.next);
         if let Some(race) = &step.race {
             let refused = service.latest_task(case.dbnum, step.to).unwrap_or_else(|| {
-                panic!(
-                    "[{what}] /tasks 里找不到被追上的那一窗（dbnum {} 右端 {}）",
-                    case.dbnum, step.to
-                )
+                panic!("[{what}] /tasks 里找不到被追上的那一窗（dbnum {} 右端 {}）", case.dbnum, step.to)
             });
             let follow_up = service
                 .latest_task(case.dbnum, race.next)
                 .unwrap_or_else(|| {
-                    panic!(
-                        "[{what}] /tasks 里找不到后继窗（dbnum {} 右端 {}）",
-                        case.dbnum, race.next
-                    )
+                    panic!("[{what}] /tasks 里找不到后继窗（dbnum {} 右端 {}）", case.dbnum, race.next)
                 });
             let refused_id = refused.get("task_id").and_then(Value::as_str).unwrap_or("");
-            let follow_up_id = follow_up
-                .get("task_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let follow_up_id = follow_up.get("task_id").and_then(Value::as_str).unwrap_or("");
             let refused_state = refused.get("state").and_then(Value::as_str).unwrap_or("");
             if refused_state != "failed" {
-                problems.push(format!(
-                    "被追上的窗 {refused_id}（右端 {}）state={refused_state}，期望 failed",
-                    step.to
-                ));
+                problems.push(format!("被追上的窗 {refused_id}（右端 {}）state={refused_state}，期望 failed", step.to));
             }
             let refused_text = refused.to_string();
             if !refused_text.contains(race.message_contains.as_str()) {
-                problems.push(format!(
-                    "被追上的窗 {refused_id} 里没有「{}」：{}",
-                    race.message_contains,
-                    truncate(&refused_text, 600)
-                ));
+                problems.push(format!("被追上的窗 {refused_id} 里没有「{}」：{}", race.message_contains, truncate(&refused_text, 600)));
             }
             let superseded_by = refused.get("superseded_by").and_then(Value::as_str);
             if superseded_by != Some(follow_up_id) {
-                problems.push(format!(
-                    "被追上的窗 {refused_id}.superseded_by={superseded_by:?}，期望 {follow_up_id}"
-                ));
+                problems.push(format!("被追上的窗 {refused_id}.superseded_by={superseded_by:?}，期望 {follow_up_id}"));
             }
             let supersedes = follow_up
                 .get("supersedes")
@@ -1400,28 +1146,19 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                 })
                 .unwrap_or_default();
             if !supersedes.iter().any(|id| id == refused_id) {
-                problems.push(format!(
-                    "后继窗 {follow_up_id}.supersedes={supersedes:?}，期望含 {refused_id}"
-                ));
+                problems.push(format!("后继窗 {follow_up_id}.supersedes={supersedes:?}，期望含 {refused_id}"));
             }
             let start = follow_up.get("start_sesno").and_then(Value::as_u64);
             if start != Some(step.to as u64) {
-                problems.push(format!(
-                    "后继窗 {follow_up_id} 应从 {} 重覆盖（start_sesno），实际 {start:?}",
-                    step.to
-                ));
+                problems.push(format!("后继窗 {follow_up_id} 应从 {} 重覆盖（start_sesno），实际 {start:?}", step.to));
             }
             eprintln!(
                 "  [race] {refused_id}（{}..={}）{refused_state} → superseded_by {follow_up_id}（{start:?}..={}）",
-                refused
-                    .get("start_sesno")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
+                refused.get("start_sesno").and_then(Value::as_u64).unwrap_or(0),
                 step.to,
                 race.next
             );
         }
-        // 任务终态与单元 kind / 几何差 / 房间前后。
         if !step.unit_kinds.is_empty()
             || step.task_state.is_some()
             || step.unit_count.is_some()
@@ -1438,11 +1175,8 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             || !step.geometry_counts.is_empty()
             || !step.geometry_sample.is_empty()
         {
-            // 对账轮会把同一个右端反复重排，两处都踩过：① 预期失败的那一窗（模型侧生成失败不进连败账，
-            // 对账一直重试）；② **已经追平之后**——2026-10-27 实测 fail-inject 的 728：上一任务
             // `succeeded` 之后 2 s，日志里落下 `[reconcile] 新排 sesno 728..=728`，于是「最新一条」是
             // `queued`，断言读空（同一份代码连跑两次都红在同一行）。所以只要期望的是终态，就挑「最近一条
-            // 已落终态的」；期望排队 / 在跑时才看最新一条。
             let expected_state = step.task_state.as_deref().unwrap_or("succeeded");
             let want_terminal = matches!(expected_state, "succeeded" | "failed" | "partial");
             let task = if step.expect_model_sesno_stay.is_some() || want_terminal {
@@ -1451,10 +1185,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                 service.latest_task(case.dbnum, end)
             }
             .unwrap_or_else(|| {
-                panic!(
-                    "[{what}] /tasks 里找不到 dbnum {} 右端 {} 的批次",
-                    case.dbnum, end
-                )
+                panic!("[{what}] /tasks 里找不到 dbnum {} 右端 {} 的批次", case.dbnum, end)
             });
             let state = task.get("state").and_then(Value::as_str).unwrap_or("");
             if state != expected_state {
@@ -1477,9 +1208,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             if let Some(expected) = &step.expect_reinit_trigger {
                 let trigger = detail_str("reinit_trigger");
                 if &trigger != expected {
-                    problems.push(format!(
-                        "任务 detail.reinit_trigger={trigger}，期望 {expected}"
-                    ));
+                    problems.push(format!("任务 detail.reinit_trigger={trigger}，期望 {expected}"));
                 }
             }
             if step.expect_intent.is_some() || step.expect_reinit_trigger.is_some() {
@@ -1492,11 +1221,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                     task.get("end_sesno").and_then(Value::as_i64)
                 );
             }
-            let units = task
-                .pointer("/result/units")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let units = task.pointer("/result/units").and_then(Value::as_array).cloned().unwrap_or_default();
             if let Some(expected) = step.unit_count {
                 if units.len() != expected {
                     problems.push(format!(
@@ -1544,13 +1269,11 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                     None => problems.push(format!("根 {root} 不在这一窗的单元里（几何差）")),
                 }
             }
-            // 对照：这些根不该出现在这一窗的交付单元里。
             for root in &step.units_absent {
                 if unit_of(root).is_some() {
                     problems.push(format!("根 {root} 不该在这一窗的交付单元里，却在"));
                 }
             }
-            // 回执的 warnings：子串，以及窗口规划那一行按字段比。
             let warnings: Vec<String> = task
                 .pointer("/result/warnings")
                 .and_then(Value::as_array)
@@ -1562,8 +1285,6 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                 })
                 .unwrap_or_default();
             let warnings_text = warnings.join("\n");
-            // 把这一窗「后端说了什么」打进日志：规划那一行、每个交付单元的 kind 与几何差。
-            // 写期望的人第一次跑的时候从这里抄数（会话号每次录都不同，只有跑过才知道）。
             if let Some(line) = warnings
                 .iter()
                 .find(|line| parse_plan_totals(line).is_some())
@@ -1571,7 +1292,6 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                 eprintln!("  [{what}] {line}");
             }
             for unit in &units {
-                // 没走成单元路 / 变换路时后端写在回执里的原因（走成了就没有这两格）。
                 let fallback: Vec<String> = ["unit_fallback_reason", "transform_fallback_reason"]
                     .iter()
                     .filter_map(|key| {
@@ -1594,29 +1314,20 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                 };
                 eprintln!(
                     "  [{what}] 单元 {} kind={} 几何差 moved/added/removed={}/{}/{} 行数 {}→{} 样本 {}{}{rooms}",
-                    unit.get("root_refno")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?"),
+                    unit.get("root_refno").and_then(Value::as_str).unwrap_or("?"),
                     unit.get("kind").and_then(Value::as_str).unwrap_or("regen"),
                     unit.pointer("/geometry_diff/moved").unwrap_or(&Value::Null),
                     unit.pointer("/geometry_diff/added").unwrap_or(&Value::Null),
-                    unit.pointer("/geometry_diff/removed")
-                        .unwrap_or(&Value::Null),
-                    unit.pointer("/geometry_before/records")
-                        .unwrap_or(&Value::Null),
-                    unit.pointer("/geometry_after/records")
-                        .unwrap_or(&Value::Null),
-                    unit.pointer("/geometry_diff/sample")
-                        .unwrap_or(&Value::Null),
+                    unit.pointer("/geometry_diff/removed").unwrap_or(&Value::Null),
+                    unit.pointer("/geometry_before/records").unwrap_or(&Value::Null),
+                    unit.pointer("/geometry_after/records").unwrap_or(&Value::Null),
+                    unit.pointer("/geometry_diff/sample").unwrap_or(&Value::Null),
                     fallback.concat(),
                 );
             }
             for needle in &step.warnings_contain {
                 if !warnings_text.contains(needle.as_str()) {
-                    problems.push(format!(
-                        "任务回执的 warnings 里没有 {needle:?}：{}",
-                        truncate(&warnings_text, 600)
-                    ));
+                    problems.push(format!("任务回执的 warnings 里没有 {needle:?}：{}", truncate(&warnings_text, 600)));
                 }
             }
             for needle in &step.warnings_absent {
@@ -1642,36 +1353,15 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                     )),
                 }
             }
-            // 单元回执里的几何差与行数，只比写了的格。
             for (root, expected) in &step.geometry_counts {
                 match unit_of(root) {
                     Some(unit) => {
                         let checks = [
-                            (
-                                "geometry_diff.moved",
-                                "/geometry_diff/moved",
-                                expected.moved,
-                            ),
-                            (
-                                "geometry_diff.added",
-                                "/geometry_diff/added",
-                                expected.added,
-                            ),
-                            (
-                                "geometry_diff.removed",
-                                "/geometry_diff/removed",
-                                expected.removed,
-                            ),
-                            (
-                                "geometry_before.records",
-                                "/geometry_before/records",
-                                expected.records_before,
-                            ),
-                            (
-                                "geometry_after.records",
-                                "/geometry_after/records",
-                                expected.records_after,
-                            ),
+                            ("geometry_diff.moved", "/geometry_diff/moved", expected.moved),
+                            ("geometry_diff.added", "/geometry_diff/added", expected.added),
+                            ("geometry_diff.removed", "/geometry_diff/removed", expected.removed),
+                            ("geometry_before.records", "/geometry_before/records", expected.records_before),
+                            ("geometry_after.records", "/geometry_after/records", expected.records_after),
                         ];
                         for (label, pointer, want) in checks {
                             let Some(want) = want else {
@@ -1686,7 +1376,6 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                     None => problems.push(format!("根 {root} 不在这一窗的单元里（几何计数）")),
                 }
             }
-            // 几何有变化的是哪几只：样本没截断就要正好是这几只，截断了只要求列出的都在。
             for (root, expected) in &step.geometry_sample {
                 let Some(unit) = unit_of(root) else {
                     problems.push(format!("根 {root} 不在这一窗的单元里（几何样本）"));
@@ -1733,9 +1422,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                         let before = unit.get("rooms_before");
                         let after = unit.get("rooms_after");
                         if before.is_none() || before != after {
-                            problems.push(format!(
-                                "根 {root} 房间前后应相同：before={before:?} after={after:?}"
-                            ));
+                            problems.push(format!("根 {root} 房间前后应相同：before={before:?} after={after:?}"));
                         }
                     }
                     None => problems.push(format!("根 {root} 不在这一窗的单元里（房间）")),
@@ -1790,9 +1477,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                 };
                 let (before, after) = (records("geometry_before"), records("geometry_after"));
                 if before.is_none() || before != after {
-                    problems.push(format!(
-                        "根 {root} 刚体位移前后行数应相同：before={before:?} after={after:?}"
-                    ));
+                    problems.push(format!("根 {root} 刚体位移前后行数应相同：before={before:?} after={after:?}"));
                 }
             }
         }
@@ -1815,9 +1500,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             }
             let rows = service.store_rows_under(root);
             if rows != 0 {
-                problems.push(format!(
-                    "根 {root} 库上还留着 {rows} 条 inst_relate（ADR-088 那类老行）"
-                ));
+                problems.push(format!("根 {root} 库上还留着 {rows} 条 inst_relate（ADR-088 那类老行）"));
             }
         }
         for root in &step.generate_prime {
@@ -1834,14 +1517,9 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             let elapsed = started.elapsed();
             let second_status = second.get("status").and_then(Value::as_str).unwrap_or("");
             if second_status != "AlreadyAvailable" {
-                problems.push(format!(
-                    "根 {root} 常驻后第二次 /model/generate → {second_status}，期望 AlreadyAvailable"
-                ));
+                problems.push(format!("根 {root} 常驻后第二次 /model/generate → {second_status}，期望 AlreadyAvailable"));
             }
-            eprintln!(
-                "  根 {root} 常驻：首次 {first_status}，第二次 {second_status}（{} ms）",
-                elapsed.as_millis()
-            );
+            eprintln!("  根 {root} 常驻：首次 {first_status}，第二次 {second_status}（{} ms）", elapsed.as_millis());
         }
         for root in &step.generate_already_available {
             let started = Instant::now();
@@ -1849,33 +1527,20 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             let elapsed = started.elapsed();
             let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
             if status != "AlreadyAvailable" {
-                problems.push(format!(
-                    "根 {root} /model/generate → {status}，期望 AlreadyAvailable"
-                ));
+                problems.push(format!("根 {root} /model/generate → {status}，期望 AlreadyAvailable"));
             }
-            eprintln!(
-                "  根 {root} /model/generate → {status}，{} ms",
-                elapsed.as_millis()
-            );
+            eprintln!("  根 {root} /model/generate → {status}，{} ms", elapsed.as_millis());
             if let Some(budget) = step.generate_budget_ms {
                 if elapsed.as_millis() > u128::from(budget) {
-                    problems.push(format!(
-                        "根 {root} /model/generate 用了 {} ms，超过预算 {budget} ms",
-                        elapsed.as_millis()
-                    ));
+                    problems.push(format!("根 {root} /model/generate 用了 {} ms，超过预算 {budget} ms", elapsed.as_millis()));
                 }
             }
         }
-        // 改后的模型对上 E3D 在这个状态导出的 RVM。
         if let Some(reason) = check_rvm_compare(service, step, &step.to.to_string(), what) {
             problems.push(reason);
         }
-        // 交付删除记录：读本库、从用例起点会话往后的全部记录，逐条对期望。
         if !step.datacenter_deletes.is_empty() {
-            let route = format!(
-                "datacenter/deletes?dbnum={}&since_sesno={}&limit=1000",
-                case.dbnum, case.start
-            );
+            let route = format!("datacenter/deletes?dbnum={}&since_sesno={}&limit=1000", case.dbnum, case.start);
             let page = service.get(&route);
             if page.is_none() {
                 problems.push(format!("GET /{route} 没有回 JSON"));
@@ -1883,9 +1548,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             let items = page
                 .as_ref()
                 .and_then(|page| page.get("items"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+                .and_then(Value::as_array).cloned().unwrap_or_default();
             for expect in &step.datacenter_deletes {
                 let rows: Vec<&Value> = items
                     .iter()
@@ -1895,10 +1558,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                     .collect();
                 if !expect.present {
                     if !rows.is_empty() {
-                        problems.push(format!(
-                            "交付删除记录里不该有 {}，却有：{rows:?}",
-                            expect.refno
-                        ));
+                        problems.push(format!("交付删除记录里不该有 {}，却有：{rows:?}", expect.refno));
                     }
                     continue;
                 }
@@ -1932,9 +1592,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                         .lines()
                         .find(|line| line.contains(needle.as_str()))
                         .unwrap_or_default();
-                    problems.push(format!(
-                        "服务日志里不该有「{needle}」，却有 {hits} 行，如：{sample}"
-                    ));
+                    problems.push(format!("服务日志里不该有「{needle}」，却有 {hits} 行，如：{sample}"));
                 }
             }
         }

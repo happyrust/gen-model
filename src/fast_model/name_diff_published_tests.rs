@@ -6,11 +6,7 @@ const CHAIN: [u32; 5] = [100, 101, 102, 103, 104];
 const TARGET: u32 = 104;
 
 fn unit(n: u32, noun: &str, name: &str) -> CurrentUnit {
-    CurrentUnit {
-        key: k(n),
-        noun: noun.to_string(),
-        name: name.to_string(),
-    }
+    CurrentUnit { key: k(n), noun: noun.to_string(), name: name.to_string(), }
 }
 
 fn version(n: u32, published: Option<u32>, fingerprint: Option<u32>) -> (Key, VersionRecord) {
@@ -26,15 +22,9 @@ fn version(n: u32, published: Option<u32>, fingerprint: Option<u32>) -> (Key, Ve
 }
 
 fn deleted(n: u32, name: &str, noun: &str, reason: &str) -> DeleteRef {
-    DeleteRef {
-        refno: k(n),
-        name: name.to_string(),
-        noun: noun.to_string(),
-        reason: reason.to_string(),
-    }
+    DeleteRef { refno: k(n), name: name.to_string(), noun: noun.to_string(), reason: reason.to_string(), }
 }
 
-/// #137 验收第一条：六种基准情形各一条。
 #[test]
 fn six_baseline_situations() {
     let ledger = PublishedLedger {
@@ -96,15 +86,11 @@ fn six_baseline_situations() {
     );
 }
 
-/// 接替不认：类型不同、旧参考号就是它自己（改回原名）。
 #[test]
 fn succession_needs_same_noun_and_another_refno() {
     let ledger = PublishedLedger {
         versions: HashMap::from([version(50, Some(103), None), version(51, Some(102), None)]),
-        deletes: vec![
-            deleted(50, "/X", "BRAN", "deleted"),
-            deleted(51, "/Y", "EQUI", "renamed"),
-        ],
+        deletes: vec![deleted(50, "/X", "BRAN", "deleted"), deleted(51, "/Y", "EQUI", "renamed"),],
     };
     assert_eq!(successor_record(&unit(52, "EQUI", "/X"), &ledger, &CHAIN), None, "类型不同");
     assert_eq!(
@@ -114,7 +100,6 @@ fn succession_needs_same_noun_and_another_refno() {
     );
 }
 
-/// 接替有多条旧记录（同一个位号删了建、建了又删，前一代的删除没推）：取最近一次提资的那条，不取参考号最小的。
 #[test]
 fn succession_takes_the_most_recently_published_record() {
     let ledger = PublishedLedger {
@@ -141,7 +126,6 @@ fn succession_takes_the_most_recently_published_record() {
         plan_units(&[current], &ledger, &CHAIN, TARGET)[0].1,
         Plan::Compare { sesno: 103, source: SOURCE_SUPERSEDED_RECORD, superseded: Some(k(55)) }
     );
-
     let no_baseline = PublishedLedger {
         versions: HashMap::from([version(50, None, None), version(55, None, None)]),
         deletes: vec![deleted(50, "/X", "EQUI", "deleted"), deleted(55, "/X", "EQUI", "deleted")],
@@ -153,8 +137,6 @@ fn succession_takes_the_most_recently_published_record() {
     );
 }
 
-/// 消失的单元：有版本记录、还在待删除列表里、目标一侧不再是有真实名字的单元、没被接替。删除已经推过
-/// （交付删除记录清掉了）的不算。
 #[test]
 fn gone_records_need_a_pending_delete_and_skip_current_and_taken_over_units() {
     let ledger = PublishedLedger {
@@ -179,14 +161,12 @@ fn gone_records_need_a_pending_delete_and_skip_current_and_taken_over_units() {
     assert_eq!(gone, vec![k(3)], "4 的删除已经推过，交付删除记录不在了");
 }
 
-/// 目标一侧选单元：范围里有真实名字的单元；没有真实名字的只计数；重名的不进来、报出来。
 #[test]
 fn select_units_counts_unnamed_and_reports_duplicates() {
     let mut w = suite();
     w.add(70, "BRAN", Some(30), None, &[])
         .add(71, "EQUI", Some(2), Some("/Copy-of-AIOS-SUITE-EQ-B"), &[])
-        .add(72, "EQUI", Some(2), Some("/DUP"), &[])
-        .add(73, "EQUI", Some(2), Some("/DUP"), &[]);
+        .add(72, "EQUI", Some(2), Some("/DUP"), &[]).add(73, "EQUI", Some(2), Some("/DUP"), &[]);
     let index = w.index(TARGET);
     let selection = select_units(&index, &[], &NameRules::default(), &unit_types());
     let names: Vec<&str> = selection.in_scope.iter().map(|unit| unit.name.as_str()).collect();
@@ -194,7 +174,6 @@ fn select_units_counts_unnamed_and_reports_duplicates() {
     assert_eq!(selection.unnamed_units, 2, "无名 BRAN + 自动命名的 EQUI");
     assert_eq!(selection.duplicates.len(), 1);
     assert!(selection.all_keys.contains(&k(72)), "重名的单元不算消失");
-
     let scoped = select_units(&index, &[k(30)], &NameRules::default(), &unit_types());
     assert_eq!(scoped.in_scope.len(), 1);
     assert_eq!(scoped.unnamed_units, 1);
@@ -218,7 +197,6 @@ fn group_outcome(a: &World, b: &World, scope: &[Key]) -> DiffOutcome {
     })
 }
 
-/// 接替：旧单元删后同名重建、内容不变——新单元「未修改，换号」，旧、新参考号都对；容器行不出。
 #[test]
 fn succeeded_unit_is_unchanged_and_renumbered() {
     let a = suite();
@@ -245,7 +223,6 @@ fn succeeded_unit_is_unchanged_and_renumbered() {
     assert!(rows.iter().all(|row| row.category == Category::Unchanged));
 }
 
-/// 改名的单元：旧名删除、新名新增并互相指明，新名那条不标「从未提资」（它有自己的版本记录）。
 #[test]
 fn renamed_unit_is_deleted_plus_added_and_not_never_published() {
     let a = suite();
@@ -279,7 +256,6 @@ fn renamed_unit_is_deleted_plus_added_and_not_never_published() {
     assert!(units.iter().all(|unit| unit.baseline_sesno == Some(102)));
 }
 
-/// 跨单元对账：有名构件从一个单元挪到另一个单元（两个单元基准不同、分在两组里）——并成一行修改，两个单元都判修改。
 #[test]
 fn moving_between_units_in_different_groups_is_one_modified_row() {
     let a = suite();
@@ -289,10 +265,7 @@ fn moving_between_units_in_different_groups_is_one_modified_row() {
     let group_b = BTreeSet::from([k(20)]);
     let (rows_a, units_a) = keep_group(group_outcome(&a, &b, &[k(10)]), &group_a);
     let (rows_b, units_b) = keep_group(group_outcome(&a, &b, &[k(20)]), &group_b);
-    let (rows, units) = reconcile(
-        rows_a.into_iter().chain(rows_b).collect(),
-        units_a.into_iter().chain(units_b).collect(),
-    );
+    let (rows, units) = reconcile(rows_a.into_iter().chain(rows_b).collect(), units_a.into_iter().chain(units_b).collect());
     let moved: Vec<&NameRow> = rows.iter().filter(|row| row.name == "/AIOS-SUITE-BOX-A1").collect();
     assert_eq!(moved.len(), 1, "同一个名称只留一行");
     assert_eq!(moved[0].category, Category::Modified);
@@ -301,13 +274,9 @@ fn moving_between_units_in_different_groups_is_one_modified_row() {
         .iter()
         .map(|unit| (unit.name.as_str(), unit.category))
         .collect();
-    assert_eq!(
-        categories,
-        vec![("/AIOS-SUITE-EQ-A", Category::Modified), ("/AIOS-SUITE-EQ-B", Category::Modified)]
-    );
+    assert_eq!(categories, vec![("/AIOS-SUITE-EQ-A", Category::Modified), ("/AIOS-SUITE-EQ-B", Category::Modified)]);
 }
 
-/// 对账时同一个单元出现在两组里：新增 / 删除优先于修改、修改优先于未修改。
 #[test]
 fn reconcile_keeps_the_most_significant_summary() {
     let summary = |category: Category| UnitSummary {
@@ -336,7 +305,6 @@ fn reconcile_keeps_the_most_significant_summary() {
     assert_eq!(units[0].category, Category::Modified);
 }
 
-/// 对账时同一个名称在两组里判出不同的类别（基准不同）：只留一行，取更重的那个，与先后无关。
 #[test]
 fn reconcile_keeps_one_row_per_name_with_the_most_significant_category() {
     let a = suite();

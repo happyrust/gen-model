@@ -1,10 +1,6 @@
 //! 第 5 步：实时计算并发闸（design §1.2 第 5 步，Requirement 6.17、7.1、7.5）。
-//!
 //! 未命中结果缓存的请求先在这里取一个名额；名额满时立即拒绝（503 `HISTORY_BUSY` +
-//! `Retry-After`），不排队、不改变进行中的计算数。取到的 [`OwnedSemaphorePermit`]
 //! 要随计算闭包一起移进 `spawn_blocking`：handler 超时或客户端断开后，阻塞线程还会
-//! 跑到下一个取消检查点才退出，名额在那时（permit 被 drop）才归还，`in_flight`
-//! 因此反映真正还在占 CPU 的计算数。
 
 use std::sync::{Arc, OnceLock};
 
@@ -50,9 +46,7 @@ impl RealtimeGate {
     }
 
     /// 上限取 [`crate::options::model_history_realtime_concurrency`]。
-    pub fn from_options() -> Self {
-        Self::new(crate::options::model_history_realtime_concurrency())
-    }
+    pub fn from_options() -> Self { Self::new(crate::options::model_history_realtime_concurrency()) }
 
     /// 进程内共享的那一道闸（路由与 `/health` 共用）。
     pub fn global() -> &'static RealtimeGate {
@@ -61,9 +55,7 @@ impl RealtimeGate {
     }
 
     /// 并发上限。
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
+    pub fn limit(&self) -> usize { self.limit }
 
     /// 进行中的计算数：`limit − available_permits()`。
     pub fn in_flight(&self) -> usize {
@@ -72,8 +64,6 @@ impl RealtimeGate {
     }
 
     /// 不等待地取一个名额。满了返回 [`GateBusy`]，不改变 `in_flight`。
-    ///
-    /// 返回的 permit 是 owned 的，可以移进阻塞线程；drop 时归还名额。
     pub fn try_acquire(&self) -> Result<OwnedSemaphorePermit, GateBusy> {
         match self.semaphore.clone().try_acquire_owned() {
             Ok(permit) => Ok(permit),
@@ -104,7 +94,6 @@ mod tests {
         assert_eq!(retry_after_secs(8, 4), 3);
         assert_eq!(retry_after_secs(1000, 4), 5);
         assert_eq!(retry_after_secs(usize::MAX, 1), 5);
-        // 上限 0 不会除零，按 1 算。
         assert_eq!(retry_after_secs(1, 0), 2);
     }
 
@@ -113,23 +102,15 @@ mod tests {
         let gate = RealtimeGate::new(2);
         assert_eq!(gate.limit(), 2);
         assert_eq!(gate.in_flight(), 0);
-
         let a = gate.try_acquire().expect("first permit");
         let b = gate.try_acquire().expect("second permit");
         assert_eq!(gate.in_flight(), 2);
-
         let busy = gate.try_acquire().expect_err("gate full");
         assert_eq!(
             busy,
-            GateBusy {
-                in_flight: 2,
-                limit: 2,
-                retry_after_secs: 2,
-            }
+            GateBusy { in_flight: 2, limit: 2, retry_after_secs: 2, }
         );
-        // 拒绝不改变进行中的计算数。
         assert_eq!(gate.in_flight(), 2);
-
         drop(a);
         drop(b);
     }
@@ -140,7 +121,6 @@ mod tests {
         let permit = gate.try_acquire().expect("permit");
         assert_eq!(gate.in_flight(), 1);
         assert!(gate.try_acquire().is_err());
-
         drop(permit);
         assert_eq!(gate.in_flight(), 0);
         let again = gate.try_acquire().expect("slot freed after drop");
@@ -161,19 +141,15 @@ mod tests {
     async fn permit_moved_into_blocking_thread_is_released_when_work_stops() {
         let gate = RealtimeGate::new(1);
         let permit = gate.try_acquire().expect("permit");
-
-        // 模拟 handler 已经返回（例如超时），计算闭包仍在阻塞线程上跑。
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let handle = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             stop_rx.recv().expect("stop signal");
         });
-
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(gate.in_flight(), 1, "still held while work runs");
         let busy = gate.try_acquire().expect_err("still full");
         assert_eq!(busy.retry_after_secs, 2);
-
         stop_tx.send(()).expect("send stop");
         handle.await.expect("blocking task joined");
         assert_eq!(gate.in_flight(), 0, "released once work stopped");
@@ -185,7 +161,6 @@ mod tests {
         let gate = RealtimeGate::new(3);
         let permits: Vec<_> = (0..3).map(|_| gate.try_acquire().unwrap()).collect();
         assert_eq!(gate.in_flight(), 3);
-
         let handles: Vec<_> = permits
             .into_iter()
             .map(|p| std::thread::spawn(move || drop(p)))
@@ -196,25 +171,16 @@ mod tests {
         assert_eq!(gate.in_flight(), 0);
     }
 
-    // Feature: model-version-timeline-scrub, Property 37: 并发闸与无快照副作用（后端）。
-    //
-    // 闸的语义部分在这里做属性验证：任意交错的「取名额 / 放名额 / 满时再来一次」序列，
-    // 进行中计算数任一时刻不超过上限、忙拒绝不改变进行中计算数、每个名额恰好释放一次。
-    // 「整个序列前后 `HistoricalModelStore::stats().snapshots` 与任务表条数不变」需要真库
-    // 与真计算器，由 W4 集成脚本 `realtime-history-smoke.ps1` 覆盖（见 tasks.md 第 8 组）。
     mod prop_gate_model {
         use proptest::prelude::*;
-
         use super::super::*;
 
-        /// 一条操作：取名额、放掉某个已持有的名额、或在满时尝试取。
         #[derive(Debug, Clone)]
         enum Op {
             Acquire,
             Release(usize),
             TryWhileFull,
         }
-
         fn ops() -> impl Strategy<Value = Vec<Op>> {
             prop::collection::vec(
                 prop_oneof![
@@ -225,19 +191,14 @@ mod tests {
                 0..30,
             )
         }
-
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(200))]
 
             #[test]
-            fn interleaved_acquire_release_never_exceeds_the_limit(
-                limit in 1usize..=64,
-                operations in ops(),
-            ) {
+            fn interleaved_acquire_release_never_exceeds_the_limit(limit in 1usize..=64, operations in ops()) {
                 let gate = RealtimeGate::new(limit);
                 let mut held: Vec<OwnedSemaphorePermit> = Vec::new();
                 let mut acquired_total = 0usize;
-
                 for (step, op) in operations.iter().enumerate() {
                     match op {
                         Op::Acquire | Op::TryWhileFull => {
@@ -250,12 +211,10 @@ mod tests {
                                 }
                                 Err(busy) => {
                                     prop_assert!(full, "step {}: rejected below the limit", step);
-                                    // 忙拒绝不改变进行中计算数，Retry-After 落在 [1, 5]。
                                     prop_assert_eq!(busy.in_flight, held.len(), "step {}", step);
                                     prop_assert_eq!(busy.limit, limit);
                                     prop_assert!(
-                                        (RETRY_AFTER_MIN_SECS..=RETRY_AFTER_MAX_SECS)
-                                            .contains(&busy.retry_after_secs),
+                                        (RETRY_AFTER_MIN_SECS..=RETRY_AFTER_MAX_SECS).contains(&busy.retry_after_secs),
                                         "step {}: retry_after = {}",
                                         step,
                                         busy.retry_after_secs
@@ -267,7 +226,6 @@ mod tests {
                             if !held.is_empty() {
                                 let index = index % held.len();
                                 held.remove(index);
-                                // 名额恰好释放一次：in_flight 跟着持有数走。
                                 prop_assert_eq!(gate.in_flight(), held.len(), "step {}", step);
                             }
                         }
@@ -275,15 +233,12 @@ mod tests {
                     prop_assert_eq!(gate.in_flight(), held.len(), "step {}", step);
                     prop_assert!(gate.in_flight() <= limit, "step {}: over the limit", step);
                 }
-
-                // 全部放掉后回到零，且名额总数守恒。
                 let released = held.len();
                 drop(held);
                 prop_assert_eq!(gate.in_flight(), 0);
                 prop_assert!(acquired_total >= released);
             }
 
-            /// 上限 0 按 1 处理，永远只放一个名额进来。
             #[test]
             fn zero_limit_degrades_to_one_slot(attempts in 1usize..8) {
                 let gate = RealtimeGate::new(0);

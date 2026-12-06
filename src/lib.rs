@@ -35,11 +35,8 @@ use anyhow::anyhow;
 use chrono::{Datelike, Local, Timelike};
 use dashmap::mapref::one::Ref;
 use dashmap::{DashMap, DashSet};
-use itertools::Itertools;
-use lazy_static::lazy_static;
 use nom::combinator::map;
 use serde_json::from_str;
-use std::any::TypeId;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::fs::{self, File};
@@ -84,12 +81,9 @@ fn open_process_instance_lock(path: &std::path::Path) -> std::io::Result<File> {
 
 /// 重启交接窗口内重试拿锁（`/api/v1/setup/restart`，计划 2026-09-09 向导 §5）：
 /// 父进程 spawn 完子进程还有零点几秒才退出，deny-share 句柄随退出才释放；子进程
-/// 带着 `AIOS_RESTART_HANDOFF` 在窗口内重试，别因为抢跑一步就报「已有实例」死掉。
-/// 窗口外（平时）一次失败就是失败，语义不变。
-#[cfg(feature = "http_api")]
 fn open_lock_within_handoff_window(path: &std::path::Path) -> std::io::Result<File> {
     // 截止时刻只算一次：窗口是「从现在起最多 10 秒」，每轮重算就成了永不到期。
-    let deadline = crate::web_service::setup::handoff_deadline();
+    let deadline = crate::http_hook::handoff_deadline();
     loop {
         match open_process_instance_lock(path) {
             Ok(file) => return Ok(file),
@@ -106,18 +100,9 @@ fn open_lock_within_handoff_window(path: &std::path::Path) -> std::io::Result<Fi
     }
 }
 
-#[cfg(not(feature = "http_api"))]
-fn open_lock_within_handoff_window(path: &std::path::Path) -> std::io::Result<File> {
-    open_process_instance_lock(path)
-}
-
 /// The Unix branch's whole body, compiled on every platform on purpose: the
-/// development and CI machines are Windows, and ISSUE-023 happened precisely
-/// because the non-Windows code (`Ok(())`) and its tests never got built
 /// there. `File::try_lock` is `flock(LOCK_EX | LOCK_NB)` on Unix and
 /// `LockFileEx` on Windows — same acquire/refuse/release-on-drop shape — so a
-/// Windows test run type-checks and exercises the exact logic the CentOS
-/// deployment runs.
 #[cfg_attr(windows, allow(dead_code))] // Windows 生产路径走 deny-share；这里测试在用
 fn open_advisory_process_instance_lock(path: &std::path::Path) -> std::io::Result<File> {
     let file = OpenOptions::new()
@@ -129,8 +114,6 @@ fn open_advisory_process_instance_lock(path: &std::path::Path) -> std::io::Resul
         std::fs::TryLockError::WouldBlock => {
             // The holder wrote its identity into the file (project / pid /
             // started_at); read it back so the refusal names who is holding.
-            // On Windows the holder's exclusive range makes this read fail —
-            // acceptable, the advisory path is only a test vehicle there.
             let mut owner = String::new();
             let _ = std::io::Read::read_to_string(&mut (&file), &mut owner);
             std::io::Error::new(
@@ -146,17 +129,11 @@ fn open_advisory_process_instance_lock(path: &std::path::Path) -> std::io::Resul
 /// Unix side of the same contract. ISSUE-023: this used to be a bare
 /// `Ok(())`, which let a second CentOS process become a second writer of the
 /// same dabacon files, SurrealDB and meshes — every "process-wide is
-/// global-wide" invariant (geometry gate, staged executor, pending cleanup)
-/// silently lost its premise.
-///
 /// The `flock` lives on the open file description, so it holds exactly as
-/// long as the handle and the kernel reclaims it after any exit, `SIGKILL`
 /// included. Deliberately not "does the lock file exist" — that shape leaves
 /// stale locks for an operator to clean up. One flock caveat stays real:
 /// network filesystems may not honour it, so a project directory on NFS
-/// weakens this to best-effort (the deployment guide's problem; the code must
 /// never turn that into a silent pass — a silent pass is exactly the shape
-/// this issue had).
 #[cfg(not(windows))]
 fn open_process_instance_lock(path: &std::path::Path) -> std::io::Result<File> {
     open_advisory_process_instance_lock(path)
@@ -165,16 +142,9 @@ fn open_process_instance_lock(path: &std::path::Path) -> std::io::Result<File> {
 const INSTANCE_LOCK_FILE_NAME: &str = ".gen-model.instance.lock";
 
 /// 锁落在**运行目录**（进程 CWD），不落在项目文件夹。
-///
-/// 项目树是甲方的数据，我们的运行期文件不该往里写；运行目录本来就归这一次运行
 /// 所有——`DbOption.toml`、`accel_tree` 快照、日志都在那儿，锁跟它们同处一地。
-///
-/// 换锚点也换了这把锁挡的是什么：过去是「一个项目文件树只许一个进程」，现在是
-/// 「一个运行目录只许一个进程」。两个运行目录指着同一个工程不再被它拦下，这正是
-/// 并排跑两个实例所需要的。它并没有交出一条原本成立的保证：按项目根隔离的旧锁
 /// 同样挡不住两个部署包（各自的 `project_path`）写同一台 SurrealDB，那种互踩一直
 /// 由 `full_init` 的同工程活服务探测兜着（`python/src/exec_api.rs`
-/// `conflicting_services`），锚点换了它照旧管用。
 fn process_instance_lock_path() -> Option<PathBuf> {
     std::env::current_dir()
         .ok()
@@ -186,13 +156,8 @@ static NO_INSTANCE_LOCK_NOTICE: std::sync::Once = std::sync::Once::new();
 static STORE_MODE_NOTICES_PRINTED: std::sync::Once = std::sync::Once::new();
 
 /// 介质那一头所有过期来源的点名（[`options::store_mode_notices`]，ADR-083 D2）。
-///
-/// 放在这里而不是某一条臂里：`run_app` 有三条出口，只有一条走到 `run_cli`——设置模式与
 /// read-through（也就是 `mem` 这个**默认**档）都提前返回。只在 `run_cli` 打的话，最该看见
 /// 这句话的现场反而看不见：文件里写着 `store_mode = "rocksdb"`、服务按 mem 起来、控制台一个
-/// 字不提，正是 2026-09-18 那次查了半天的形状。
-///
-/// `run_app`（服务正门）与 `run_cli`（python 绑定、l3 夹具直接调的那道门）会各调一次，
 /// 这几句只该出现一遍——同 `NO_INSTANCE_LOCK_NOTICE` 的纪律。
 fn print_store_mode_notices_once() {
     STORE_MODE_NOTICES_PRINTED.call_once(|| {
@@ -215,17 +180,11 @@ fn print_store_mode_notices_once() {
 }
 
 /// 这一趟要不要拿锁；不拿时返回那句给人看的理由。
-///
 /// **只有 `mem` 不拿。** 锁挡的是「两个进程驱动同一份持久状态」，而
 /// `mem://` 那一档持久层就在进程里：两个实例各连各的 kv-mem，谁也读不到谁写的
-/// 字节，锁没有保护对象。放开它正是为了让两个实例并排跑起来。
-///
 /// `rocksdb` **照常拿锁**。那台库别人也连得上，两个 gen-model 配同一份
 /// `DbOption.toml` 就是冲着同一个端口去的——「不共享库」这个理由在那一档不成立。
-///
 /// 放开不是白送的。盘上还有东西是共享的：`meshes_path` 指的网格目录首当其冲——
-/// 增量路径内部会强制落网格，`gen_mesh=false` 拦不住它。运行目录相对的那些
-/// （`accel_tree` 快照、日志、`cata_dep_cache.bin`）天然分开，绝对路径的不会。
 /// 所以并排跑之前得先让两份配置的 `meshes_path` 分家。
 fn instance_lock_skip_reason(store_mode: crate::options::StoreMode) -> Option<&'static str> {
     matches!(store_mode, crate::options::StoreMode::Mem).then_some(
@@ -235,9 +194,7 @@ fn instance_lock_skip_reason(store_mode: crate::options::StoreMode) -> Option<&'
 
 /// pub：Python 调试绑定（python/aios-py）的 `full_init` 与 `run_app`/`run_cli`
 /// 共用同一把单实例锁——mutating 管线不允许有第二个进程并发驱动。
-///
 /// 两处例外写在 [`instance_lock_skip_reason`] 与 [`process_instance_lock_path`]：
-/// 内存模式整个不拿，拿的时候按运行目录而不是项目根隔离。
 pub fn acquire_process_instance_lock(db_option: &DbOption) -> anyhow::Result<()> {
     if let Some(reason) = instance_lock_skip_reason(crate::options::store_mode()) {
         // run_app 与 run_cli 会各调一次，这句只该出现一遍。
@@ -282,7 +239,6 @@ pub fn acquire_process_instance_lock(db_option: &DbOption) -> anyhow::Result<()>
         Err(error) => anyhow::bail!("{error}"),
     }
     // 运行目录锁挡不住「两个运行目录写同一台库」，那一层由机器级写者锁挡（2026-09-10
-    // 数据窗口计划 §2）。与单实例锁同一处拿：所有走到这里的入口（服务、`db_window_repair`、
     // Python 绑定的 full_init）一并被门住，不必各自记得再拿一把。
     acquire_database_writer_lock(db_option).map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -293,7 +249,6 @@ static DATABASE_WRITER_LOCK: OnceLock<
 
 /// 机器级写者锁：按端点 + namespace + database 一台库只许一个写者。拿不到就是启动失败——
 /// 「拿不到锁就当没有锁」正是两个写者互踩镜像的形状。重启交接窗口内照单实例锁的规矩重试
-/// （父进程的句柄要等它退出才释放）。同进程再来一份不同身份的配置同样拒绝。
 fn acquire_database_writer_lock(db_option: &DbOption) -> Result<(), String> {
     use crate::data_interface::database_writer_lock::{self as writer_lock, WriterLockError};
 
@@ -337,15 +292,9 @@ fn acquire_database_writer_lock(db_option: &DbOption) -> Result<(), String> {
     }
 }
 
-/// 重启交接（`/api/v1/setup/restart`）的重试截止时刻；没有 http_api 就没有交接，也就不重试。
-#[cfg(feature = "http_api")]
+/// 重启交接（`/api/v1/setup/restart`）的重试截止时刻；未注册 http_hook 时不重试。
 fn restart_handoff_deadline() -> Option<std::time::Instant> {
-    crate::web_service::setup::handoff_deadline()
-}
-
-#[cfg(not(feature = "http_api"))]
-fn restart_handoff_deadline() -> Option<std::time::Instant> {
-    None
+    crate::http_hook::handoff_deadline()
 }
 
 #[cfg(test)]
@@ -356,7 +305,6 @@ mod process_instance_lock_tests {
     };
 
     /// 单实例锁与机器级写者锁同一处拿（2026-09-10 数据窗口计划 §2）：凡经 `acquire_process_instance_lock`
-    /// 进来的入口都被写者锁门住。把写者锁从这里摘出去、让某个入口只拿运行目录锁，这条就红。
     #[test]
     fn the_instance_lock_entry_also_takes_the_database_writer_lock() {
         let source = include_str!("lib.rs");
@@ -365,17 +313,14 @@ mod process_instance_lock_tests {
             .expect("acquire_process_instance_lock")
             .1
             .split_once("\nstatic DATABASE_WRITER_LOCK")
-            .expect("写者锁静态紧跟其后")
-            .0;
+            .expect("写者锁静态紧跟其后").0;
         assert!(
             body.contains("acquire_database_writer_lock(db_option)"),
             "单实例锁入口必须顺手拿机器级写者锁：{body}"
         );
-        // 拿不到写者锁是启动失败，不是一句提示。
         assert!(!body.contains("println!(\"*** 不拿写者锁"));
     }
 
-    /// 锁落在运行目录，不落在项目树里。把锚点改回项目根这条就红。
     #[test]
     fn the_lock_file_sits_in_the_run_directory_not_the_project_tree() {
         let run_dir = std::env::current_dir().expect("运行目录总该拿得到");
@@ -394,11 +339,9 @@ mod process_instance_lock_tests {
 
     /// **只有进程内嵌那一档不拿锁。** `rocksdb` 那台库别人也连得上，两个 gen-model
     /// 配同一份 `DbOption.toml` 就是冲着同一个端口去的——「不共享库」这个理由在那一档
-    /// 不成立。翻回「凡内存模式都不拿」这条就红。
     #[test]
     fn only_the_embedded_store_needs_no_single_instance_lock() {
         use crate::options::StoreMode;
-
         assert!(
             instance_lock_skip_reason(StoreMode::RocksDb).is_none(),
             "持久层在进程外时锁仍有保护对象，不许跳过"
@@ -410,12 +353,7 @@ mod process_instance_lock_tests {
         );
     }
 
-    /// 两个平台同一句守卫语义：第一把手柄活着时第二个打开者被拒，手柄一掉锁随之
     /// 释放。Windows 靠 deny-share，Unix 靠 flock——flock 挂在 open file
-    /// description 上，同进程内第二次 `open` 就是一个新的 OFD，内核对它的裁决与
-    /// 第二个进程完全相同，所以这条测试在锁原语层面等价于双进程。ISSUE-023：
-    /// Unix 分支曾是空 `Ok(())`，而这条测试原先只在 Windows 下编译，缺口因此
-    /// 没有回归网；退回任何一种旧写法它都会红。
     #[test]
     fn the_project_lock_rejects_a_second_opener_until_the_handle_drops() {
         let path = std::env::temp_dir().join(format!(
@@ -438,9 +376,7 @@ mod process_instance_lock_tests {
     }
 
     /// CentOS 真跑的那条 advisory 路径（Unix `flock`）在 Windows 上以
-    /// `LockFileEx` 同形复现：拿到即排他、第二个尝试立刻被拒且错误里带
     /// 「锁被占用」、手柄一掉即释放。ISSUE-023 的教训就是非 Windows 代码在
-    /// Windows 机器上零编译零测试——这条让它至少天天被这台机器跑到。
     #[test]
     fn the_advisory_lock_used_on_unix_holds_refuses_and_releases() {
         let path = std::env::temp_dir().join(format!(
@@ -469,15 +405,11 @@ mod process_instance_lock_tests {
 /// 启动时把常驻房间模型建起来：房间→面板拓扑与在册面板几何，MDB 全部设计库、不看
 /// `watch_dbnums`。它是逐根房间归属那一步的**算法输入**（ADR-073 D1：一个生成根算完几何，
 /// 紧接着用这份面板集做点包含筛选，边与模型行同事务落库；`model_db_adapter::frozen_room_calculator`
-/// 在任务开工时从它冻一份不可变引用）——不是一条流程：不写归属边、不写发布视图 / 分片 / 清单，
-/// 没有启动对比、没有换代（ADR-067 作废）。
-///
 /// 位置：紧跟空间树装载、排在 watcher / worker **之前**。门只剩编译期 `project_hd` /
 /// `project_hh` 特性一道（`AIOS_SPATIAL_COMPUTE` 已退役，空间计算恒开），在
 /// [`prepare_room_resident_at_startup`] 判；
 /// `startup_data_ready` / 上弦位 / `startup_autorun` / `model_incremental` 一道都不看：
 /// 房间模型是参照系，不是增量的一部分。建不起来打印原因、记 `resident_blocked`，不拦启动
-/// ——之后每个任务开工冻计算器时拿不到模型，本批每根都算「房间算不出来」= 该根失败（D2）。
 async fn initialize_resident_rooms_at_startup(db_option: &DbOption) {
     use crate::fast_model::room_resident;
     use crate::fast_model::room_topology::RoomHierarchy;
@@ -587,17 +519,14 @@ async fn prepare_room_resident_at_startup(db_option: &DbOption) {
     );
 }
 
-pub mod api;
 /// 基准用的计时探针（`AIOS_BENCH_TIMING=1` 才出声）。
 pub mod bench_probe;
 pub mod build_info;
-pub mod cata;
 pub mod consts;
 pub mod data_interface;
 pub use aios_rvm_check::e3d_query;
 pub mod query_service;
 pub mod rvm_check;
-pub mod tables;
 pub mod defines;
 /// dabacon noun 字典快照（分类 flag + 能力矩阵），原 `parse_pdms_db::dict` 的消费面。
 pub use aios_e3d_record::noun_dict;
@@ -629,12 +558,15 @@ pub mod versioned_db;
 #[cfg(feature = "collab_relay")]
 pub use aios_relay as relay;
 
+pub mod events;
+
+pub mod http_hook;
+
 pub mod options;
 
-pub mod runtime_lag;
+pub mod room;
 
-#[cfg(feature = "http_api")]
-pub mod web_service;
+pub mod runtime_lag;
 
 // 添加options模块的重导出
 pub use options::DbOptionExt;
@@ -648,9 +580,6 @@ extern crate nom;
 extern crate anyhow;
 
 /// 进程起点，供「初始化完成」横幅报一次总耗时。
-///
-/// `run_app`（服务正门）与 `run_cli`（python 绑定、l3_suite 夹具直接调的那道门）
-/// 都在入口点一次名。`OnceLock` 让重复点名幂等，取到的永远是最早那次。
 static PROCESS_STARTED: OnceLock<Instant> = OnceLock::new();
 
 fn mark_process_start() -> Instant {
@@ -660,11 +589,6 @@ fn mark_process_start() -> Instant {
 /// 启动步骤打点：每个初始化步骤开始与完成各打一行——`println!` 上控制台（部署里
 /// stdout 重定向进运行日志文件），`log::info!` 进 `enable_log` 开的 `*_dblog.txt`
 /// （WriteLogger 收 Info 档；TermLogger 是 Warn 档，不会在终端二次回显）。
-///
-/// `run_app` 公共段、`run_cli` 与 `run_read_through_core` 三条启动路共用同一套
-/// 机器可读格式：`[startup] stage=<名> event=begin <这步干什么>` 与
-/// `... event=done elapsed_ms=<毫秒> [detail]`——同名步骤两条臂用同名 stage，
-/// 「哪一步在吃启动时间」一行 grep 就出来。
 fn startup_step_begin(stage: &str, what: &str) -> Instant {
     let line = format!("[startup] stage={stage} event=begin {what}");
     println!("{line}");
@@ -698,8 +622,6 @@ fn startup_step_skip(stage: &str, reason: &str) {
 /// `enable_log` 的 CombinedLogger 装载，`run_cli` 与 `run_read_through_core` 共用：
 /// 终端 Warn 档防刷屏，`*_dblog.txt` 收 Info 档——`[startup]` 打点经 `log::info!`
 /// 落在这里。此前只有 `run_cli` 装它，read-through（mem 部署形态）开 `enable_log`
-/// 也写不出 dblog。幂等：进程里已装过 logger（python 绑定两条臂都可能进门）时安静
-/// 返回，不抢先那一份。
 fn install_dblog_logger(db_option: &DbOption) {
     if !db_option.enable_log {
         return;
@@ -751,17 +673,10 @@ pub(crate) fn fmt_elapsed(elapsed: std::time::Duration) -> String {
 }
 
 /// 一次性迁移（ADR-071 S6 / ADR-072 D5）：没有写者的表存量库里若还留着就丢掉。
-/// `REMOVE TABLE IF EXISTS` 幂等，每次启动跑一遍也只是空转；失败只出声不拦启动——这些表不参与
-/// 任何读路。ADR-072 W4：退役表名在 `src/` 里**只许**出现在这份清单里。
-///
-/// - 初始化发布 run 那六张（ADR-071 S5）；
 /// - 第二条异步账那四张：`model_update_pending`（模型工作队列）/ `incr_side_effect_pending`
-///   （副作用补偿 + 文件轮次）/ `published_file_input`（房间输入发布清单）/
 ///   `increment_update_attempt`（固定区间重放的恢复记录，位置让给 `dbnum_write_state`）；
 /// - `room_published_*` 三张：房间输入的发布视图与拓扑源分片，常驻房间模型改从 `inst_relate`
-///   实时行装（d-21）、拓扑分片只进内存与磁盘工件；
 /// - 逐根凭证那两张（ADR-079）：`gen_root`（凭证 / 发布状态 / 目录落款，逐根成败改进进程内账本、
-///   目录落款收成水位行上的库级一份）与它旁边的 `root_dependency`（逐根目录依赖）；连同只服务
 ///   它们的 `fn::gen_root_*` / `fn::sync_gen_roots` / `fn::sync_root_covers` 函数一起删；
 /// - Ref0 统计那两张（ADR-071 D6）：`dbnum_info_table`（每个 Ref0 的活元素数与最大 sesno）/
 ///   `dbnum_stats_state`；dbnum 归属由 refno 直接算出（`refno_route::refno_dbnum`），水位只认
@@ -828,11 +743,9 @@ async fn retire_publish_run_tables() {
 }
 
 /// 启动链用的 dbnum 路由目录（`docs/plans/2026-09-12-lazy-startup-dev-plan.md` L3）。
-///
 /// 成员清单取 `init_mdb` 刚登记的那份（没有就从 SYS 解一次），模板目录取 schema pack；
 /// 目录构造**零元素 I/O**。此前这一步预热的是整份元素骨架（每个 DESI 一次头扫描：AMS 28 库 /
 /// 611,345 元素 0.72 s，JEU 417 库 / 1,221,858 元素 68 s），而属性、树的定位器与生成根定库都已改走
-/// RefNo 位解码 + 路由目录（跨库属性切片 W4–W6），启动链要的只剩「这个 MDB 有哪些库、文件在哪」。
 fn startup_route_directory(
     db_option: &DbOption,
 ) -> anyhow::Result<Arc<crate::data_interface::mdb_route_directory::MdbRouteDirectory>> {
@@ -860,10 +773,6 @@ fn startup_route_directory(
 
 /// 路由目录的启动横幅：路由数 / 元素库数 / 声明了没文件 / 构造期问题，尾巴带 e3d-io 读计数器
 /// ——启动期 `scans=0` 就是「没扫元素」的证据（lazy-startup 不变量 6）。
-///
-/// 然后核一遍每个成员文件的 60 字节头（不变量 3「文件自证」，只读头不读元素）：声明了却不在盘上
-/// 的库、自报库号与声明不符的文件——两者在下游都表现为「这个 refno 不存在」，跟元素真的被删了
-/// 长得一模一样，必须在这里当面点名。
 fn print_route_directory_banner(
     directory: &crate::data_interface::mdb_route_directory::MdbRouteDirectory,
     step_started: Instant,
@@ -971,7 +880,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
             .map_err(|error| anyhow::anyhow!("几何并发闸配置非法，拒绝启动：{error}"))?;
     println!("几何并发闸额度 = {geometry_workers}（geometry_workers 未配置时取物理核数）");
     // 调度延迟采样（specs/033 T003）：只观测、不改行为。放在这里是因为它要量的正是
-    // 后面这一整段启动与生成期间 runtime 有多挤，起晚了就错过了最拥挤的那一段。
     crate::runtime_lag::spawn_sampler();
     // 监听限定域（`watch_dbnums` / `--watch-dbnum`）：配置里的那份能躺一个月，
     // 所以它必须在启动时就自报家门，而不是等人从「怎么只有一个库在动」倒推。
@@ -980,7 +888,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     }
     // 模型增量类型限定（`model_incremental_types` / `AIOS_MODEL_INCREMENTAL_TYPES`）：
     // 形状与坑都和 watch_dbnums 一样——名单外的根照常入队却没人生成，不在启动时
-    // 说出来，人只会从「怎么 HANG 一直没模型」倒推。
     if let Some(notice) = crate::data_interface::model_type_scope::mode_notice() {
         eprintln!("*** {notice} ***");
     }
@@ -990,7 +897,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         &format!("geometry_workers={geometry_workers}"),
     );
     // dbg!("begin run task");
-    // 如果启用了日志功能
     if db_option.enable_log {
         let stage = startup_step_begin(
             "log-init",
@@ -1006,7 +912,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     // 统一 SurrealQL 架构初始化入口（aios_core）：
     // 若运行目录存在站点扩展 resource/surreal 则先加载，随后灌入 aios_core 编译期权威脚本、
     // 矫正 hd/hh 房间码口径、将架构元信息与内嵌变更日志写入统一的 storage_version:current，
-    // 并执行必需函数/表/探针检查。
     let preload_started = Instant::now();
     let stage = startup_step_begin(
         "surql-schema",
@@ -1045,10 +950,8 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     }
     startup_step_done("inst-anc-backfill", stage, "");
     // 模型 / 房间水位的兼容播种（用户 2026-09-10 拍板「模型水位 + 房间水位默认按数据水位
-    // 保持一致」，ADR-060 D10）：已有数据且旧管线留有模型投影、模型水位从未写过的库，两枚
     // 水位填成数据水位；数据在模型无的记 0。排在索引与 anc/dbnum 回填**之后**——投影探针要走
     // idx_inst_relate_dbnum / idx_inst_relate_in，没索引时是逐 pe 行全表扫；排在启动模型核对
-    // **之前**——否则那一轮会给这些库排从 0 起的恢复 Task。失败只提示，下次启动幂等重来。
     let stage = startup_step_begin(
         "watermark-seed",
         "模型/房间水位兼容播种（数据水位兜底两枚水位）",
@@ -1065,8 +968,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     }
     startup_step_done("watermark-seed", stage, "");
     // 写入标记回退（ADR-072 D2）：上一进程死在写库中途的库，先按各自的 `writing{S,T}` 退回 S、
-    // 再排 S→T 重跑。排在镜像水化**之前**——镜像是一次整表替换，先水化再回退，发布出去的
-    // 就是一版已经被删掉痕迹的水位，而且那几格再没有人来作废（理由见 `rollback_unfinished_writes`）。
     let stage = startup_step_begin(
         "write-marker-rollback",
         "写入标记回退：崩溃在写库中途的库退回 S 并排重跑",
@@ -1108,7 +1009,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         &format!("dbnums={}", hydrated_states.len()),
     );
     // 层级索引的后台对账（`tree_idx`）：启动时已有水位的库先排一遍，之后水位行每被写一次看一眼。
-    // 读透形态的库只是缓存，`pe` 行不全，不建。
     if !crate::options::data_face().is_read_through() {
         crate::data_interface::tree_idx::start(hydrated_states.iter().map(|state| state.dbnum));
     }
@@ -1117,7 +1017,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     retire_publish_run_tables().await;
     startup_step_done("retired-tables", stage, "");
     // 存量行平表副本清扫（P4 写时物化；幂等——pre-P4 库首轮付清，之后空转即返回。
-    // 崩溃在空闲轮清扫前留下的 NONE 行也在这里自愈）
     let stage = startup_step_begin("inst-flat-sweep", "inst_relate 平表副本清扫（幂等）");
     if let Err(e) = crate::fast_model::pdms_inst::sweep_inst_relate_flat().await {
         eprintln!("inst_relate 平表副本清扫失败（下次启动重试）: {}", e);
@@ -1125,7 +1024,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     startup_step_done("inst-flat-sweep", stage, "");
     // 老格式再现探针（Spec 025 FR-9 盲区补口）：迁移标记已落的库上又出现
     // booled_id 与 insts_flat 不符的行，只可能来自旧 writer 混跑——migration
-    // 按库上标记跳过、清扫两段也够不着，FR-8/T20 读侧自检落地前这里是唯一报告点。
     // 只挂启动序列（FR-1：inst_relate 全表谓词只许启动序列与人工诊断入口）。
     let stage = startup_step_begin(
         "flat-regression-probe",
@@ -1143,7 +1041,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     );
 
     // watcher **无条件起**（ADR-058 D8，2026-09-07）：`sync_live` 那个开关退役了。它此前把
-    // 「起不起 watcher」与「做不做启动数据重扫」两件事绑在一个布尔上，而「一个库都不监听」
     // 这个状态没人真的要——监听范围本来就由 `watch_dbnums` 说了算（不写 = 本 MDB 声明的全部
     // DESI，共识 d-207），关掉 watcher 只会让「改元素 → SAVEWORK → 自动更新」在那份配置上
     // 静默失效。启动那次数据重扫的去留由 `data_face` 单独回答（read-through 跳过它）。
@@ -1159,7 +1056,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     // 介质那一头所有该出声的：环境变量拼错 / 退役写法、环境变量压了配置文件
     // `store_mode`（向导持久化的档），以及 `in_memory_db` / `AIOS_IN_MEMORY_DB`
     // （ADR-083 起不再生效）——逐条打，不许只挑一条。
-    // 走 `run_app` 进来的那条路上已经打过了，这里是 python 绑定 / l3 夹具直接调时的出口。
     print_store_mode_notices_once();
     if let Some(notice) = crate::options::data_face_notice() {
         eprintln!("*** {notice} ***");
@@ -1169,7 +1065,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     // legacy 全量 / 历史解析（`sync_pdms` 与 `total_sync` / `incr_sync` / `only_sync_sys` /
     // `sync_history` 四个开关）2026-09-07 整条退役（ADR-058 D8）。direct 成为默认形态之后
     // 那条路一次也没被走到过，而它与水位、模型全程脱钩——「解析完了却
-    // 什么都没建立」这个坑随路一起没了。数据面从此只有一条：watcher 首扫与增量窗口经
     // e3d-io 摄入，首载 / 重建由数据批次 worker 按单个文件调
     // `versioned_db::baseline_ingest::ingest_file`（同日 `sync_total_async_threaded` 壳也退役）。
 
@@ -1179,12 +1074,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     );
     let mut manager = AiosDBManager::init_form_config().await?;
     // 本 MDB 声明了哪些库，在这里解一次并登记。位置是有讲究的：它读的是 SYS 库
-    // 文件而不是 SurrealDB，所以能在任何东西被同步之前回答——而字典库名单恰恰
-    // 是初始化期就得知道的东西（`UpdateScope` 那条查询要等 SYS 库先解析完，
-    // 拿它来定字典范围会形成「要范围得先同步、要同步得先有范围」的死结）。
-    //
-    // 失败只告警不中止：目前还没有消费者，把一个新增的诊断变成启动阻断，
-    // 代价与收益完全不成比例。真正要人看的那一条是「MDB 声明了这个库、
     // 但配置的项目目录里没有它」——`init_mdb` 内部逐条 warn。
     if let Err(error) = manager
         .init_mdb(
@@ -1205,11 +1094,7 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     // `dbnum → 文件`，再核一遍每个成员文件的 60 字节头。**不读任何元素**——此前这里预热的是
     // 整份元素骨架（`ref0 → dbnum` / `refno → 属主` / `refno → noun` 三张表，每个 DESI 一次头
     // 扫描），而属性、树的定位器与生成根定库都已改走 RefNo 位解码 + 路由目录，启动链不再需要它
-    // （`docs/plans/2026-09-12-lazy-startup-dev-plan.md` L3）。树服务剩下的 WORL 枚举与
-    // noun / owner 查询仍在骨架上，由它第一次被用到时自建（同计划 L5 把它也换掉）。
-    //
     // 放在这里而不是更早：它吃 `init_mdb` 刚登记的成员名单。失败只告警不中止：横幅不是启动门，
-    // 各服务开自己那份目录时会再报一次。
     let stage = startup_step_begin(
         "route-directory",
         "构造 dbnum 路由目录并核验每个成员文件头（零元素 I/O）",
@@ -1228,21 +1113,16 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     let initialization =
         crate::data_interface::initialization_phase::InitializationCoordinator::global();
     // `gen_model` / `gen_mesh` are model-stage capability switches, not a
-    // request to rebuild every root at each process start. Startup discovery
     // has already compared file_latest_sesno with applied_sesno and queued only
     // first-load/reinit/increment windows; let those batches create the exact
-    // model work for this process. Explicit full-build tools enter through
-    // `E3dModelService::generation_roots_of` + `generate_and_persist_roots`.
     initialization.configure_model_bootstrap(false);
     // 清单就绪会自动打开模型门，worker 第一圈空闲轮随即可能宣告 model_ready。
-    // 启动凭证复核必须先占住这道完成门，再允许唯一消费者起来。
     initialization.begin_startup_reconcile();
     println!(
         "启动模型策略：gen_model={} gen_mesh={} 仅控制增量模型阶段；按文件会话号与 applied_sesno 比对结果执行，不启动整库全量生成",
         db_option.gen_model, db_option.gen_mesh
     );
     // 必备数据入库是启动的必做一步（ADR-110）。账开在 Web 服务应答之前：/health 从第一次应答起说的就是
-    // loading（读透形态是 off），入口与面板不会先读到一段「不适用」、过一会儿又看它变成「还在入库」。
     if crate::options::data_face().is_read_through() {
         initialization.mark_data_ready_without_manifest();
         crate::data_interface::essential_data::mark_not_applicable(
@@ -1294,29 +1174,27 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     crate::fast_model::pbs_rebuild::restore_at_startup().await;
 
     // 先把健康接口起起来，再做 watcher 的首次全目录扫描。扫描慢或阻断时，外部仍能
-    // 从 /health 看到初始化快照，而不是只能等到扫描结束才连得上服务。
-    #[cfg(feature = "http_api")]
-    let web_task = {
+    let web_task = if crate::http_hook::is_registered() {
         let stage = startup_step_begin(
             "http",
             "绑定 HTTP 监听地址并起 Web 服务（bind 失败就地失败）",
         );
         let mgr = mgr.clone();
         // `start_configured` 等 bind 成功才返回：bind 失败此前是 spawn 任务里一句
-        // stderr、主进程带着没 Web 的服务继续跑——那才是最难查的挂法。
-        let task = crate::web_service::start_configured(mgr)
+        let task = crate::http_hook::start_configured(mgr)
             .await
             .map_err(|error| anyhow::anyhow!("HTTP 服务绑定失败: {error:#}"))?;
         startup_step_done("http", stage, "");
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             if let Err(e) = task.await {
                 eprintln!("Web 服务异常退出: {e:?}");
             }
-        })
+        }))
+    } else {
+        None
     };
 
     // 先做首轮重扫、起批次 worker 并等待 SYST 等必备数据（Meta 相）完成入库，
-    // 随后再按是否配置房间执行常驻房间初始化与含房设计库落库。
     if crate::options::data_face().is_read_through() {
         startup_step_skip(
             "watcher-init",
@@ -1338,7 +1216,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     startup_step_done("batch-worker", stage, "");
 
     // 显示用粗网格（ADR-096）：开着就把标准单位圆柱的粗网格一次写全——幂等、不阻塞启动，
-    // 生成期遇到标准图元只剩查表；同级的旧策略目录只点名不删。关着时什么都不碰。
     if crate::fast_model::mesh_lod1::lod1_enabled() {
         let mesh_dir = crate::options::meshes_dir();
         tokio::task::spawn_blocking(move || {
@@ -1545,14 +1422,8 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
 
     // 空间树装载此前在这里（等数据清单之后）；2026-09-07 起前移到 watcher / worker 之前，
     // 见上面「空间树装载」那段与 `initialize_resident_rooms_at_startup`（第 5 轮 Q17 (a)）。
-    // progress_sender.send(10)?;
     // 2026-09-04（S5-2）之前这里有一条 direct 专用分支：复核落地后立刻 `mark_model_ready()`
-    // 并跳过收敛等待，`/health.model_ready=true` 时复核排出的行还在跑，而且不看数据链。
     // direct 从此与 db 形态走同一条等待：门随清单开，收敛由 worker 空闲轮宣告。
-    //
-    // 数据等待已降级时不等模型收敛：`mark_model_ready` 要 `data_ready`（尾事务还会往积压
-    // 添行），而 `data_ready` 正是等不到的那一样——这里再等就是把同一个挂死换个名字。
-    // worker 照常在后台消化积压，模型门随清单开，按需生成不受影响。
     if let Some(reason) = data_wait_degraded.as_deref() {
         scheduler.wake();
         println!("数据初始化受阻（{reason}）：不等模型收敛，积压由 worker 后台消化");
@@ -1567,11 +1438,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         scheduler.wake();
         if !crate::options::model_incremental() {
             // worker 空闲轮的模型消费与 mark_model_ready 都挂在
-            // `model_incremental()` 上（batch_worker 的空闲模型门），开关关着时
-            // model_ready 在本进程内永远不会置位——这里若照常等待就是无限期挂死：
-            // watcher/web 已经起了，启动序列却永远走不到房间阶段与完成横幅。
-            // 模型门照开（按需生成沿用 require_model_generation 那道门），只跳过等待；
-            // 房间阶段由下方同一开关一并跳过。
             println!(
                 "模型增量阶段已关闭（model_incremental=false）：跳过启动模型收敛等待\
                  （重新开启后由恢复任务按凭证缺口回补；按需生成不受影响）"
@@ -1579,9 +1445,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
             startup_step_skip("model-converge", "model_incremental=false");
         } else {
             // 模型工作随各库任务同步做完（ADR-072 D5，没有 pending 积压可数），收敛只剩
-            // worker 空闲轮那几步（认领迟到批次、AABB 落盘、模型门）。主线可能要等在飞的
-            // 任务跑完；干等会让启动看起来像挂死——在飞任务变化时报实际进展，完全不变时
-            // 最多每 300s 提醒一次。
             let stage =
                 startup_step_begin("model-converge", "等模型积压收敛（空闲轮宣告 model_ready）");
             let mut waited_secs = 0u64;
@@ -1631,16 +1494,12 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     println!("房间关键字为: {:?}", db_option.get_room_key_word());
     // 项目级启动房间重建与数据库几何查询路径已经退役。常驻房间参照在 watcher
     // 之前由 E3D 文件预建；每个已完成模型的 dbnum 由自己的 Task（或三水位恢复）
-    // 立即消费内存投影。这里不设全项目屏障，也不扫描数据库推导计算范围。
     println!("房间计算采用逐 dbnum 实时内存模式；启动项目全算与数据库计算输入已停用");
     scheduler.wake();
 
     // `run_app` has already connected the process-global `SUL_DB`.  Calling
     // `AiosDBMgr::init_from_db_option()` here tries to connect that same
     // singleton a second time.  Recent SurrealDB clients reject the second
-    // connect with `Already connected` and, worse, leave the original router
-    // channel closed.  This legacy manager is only a thin option holder for
-    // the material/SYS/PBS calls below, so construct it over the established
     // connection instead of reconnecting.
     let aios_mgr = AiosDBMgr {
         db_option: db_option.as_ref().clone(),
@@ -1654,9 +1513,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     }
     // TEAM_DATA 生成随 `only_sync_sys` 一起退役（ADR-058 D8）：它的唯一开关是那个
     // legacy 全量键，仓里没有一份配置打开过，因此这段从来没跑过。2026-09-07 连本体也
-    // 收口了——它唯一的写出口是 MySQL 镜像表，随 `feature = "sql"` 一起退役
-    // （`team_data::sync_team_data` 现在只打一行声就返回）。真要 TEAM_DATA，它的家是
-    // Surreal，给它自己的写入路径，别再把这条 MySQL 镜像接回来。
 
     if db_option.rebuild_ssc_tree {
         // 与 `POST /api/v1/pbs/rebuild` 同一道门、同一份回执；没成只记回执，启动继续（PBS 不影响模型生成）。
@@ -1667,16 +1523,12 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
 
     // 到这里为止的每一步都只在启动跑一次；再往下 `watch_task.await` 就只是挂着
     // 等增量了。此前日志里没有这条边界线——「还在初始化」与「已经在监听、只是
-    // 这一轮没事发生」打出来的东西一模一样，只能靠猜。
     print_startup_complete_banner(&db_option, startup_started, data_wait_degraded.as_deref());
 
     let _ = watch_task.await;
 
     // 看门狗退出之后保持 Web 服务长驻，供前端触发 preview/execute 手动更新与按需生成。
-    // `http_api_addr` 缺失时 Web 服务会兼容旧 `server_release_ip` 或回环默认值，因此这里
-    // 不能再拿新键是否存在当成「Web 是否启用」的判据。
-    #[cfg(feature = "http_api")]
-    {
+    if let Some(web_task) = web_task {
         println!("Web 服务保持运行（Ctrl+C 退出）...");
         let _ = web_task.await;
     }
@@ -1685,9 +1537,6 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
 }
 
 /// 启动主线等必备数据入库的结论（ADR-110）。返回写进打点的那个词：`ready` / `failed` / `off`。
-///
-/// 判据都在 `essential_data`：没有库还在排、在跑、在等重试，或首轮重扫明确没扫成，或到了上限，就出结论。
-/// 这里只轮询、播报：第一拍马上说在等谁，之后每 60 秒说一次。
 async fn wait_for_essential_data() -> &'static str {
     use crate::data_interface::essential_data::{self, StartupPoll, Verdict};
     let cap = essential_data::startup_wait_cap();
@@ -1735,7 +1584,6 @@ async fn wait_for_essential_data() -> &'static str {
 }
 
 /// 启动主线等数据清单时，「受阻且无批次在跑」连续多久才放弃等待降级进入监听
-/// （09-04 审核 #10）。三个 60 s 的观察拍：一拍可能只是 worker 刚收口、下一批还没入队。
 const STARTUP_DATA_STALL_DEGRADE_SECS: u64 = 180;
 
 /// 数据等待是不是「受阻」（#10 的降级判据，纯函数）：清单报 blocked / 有阻断**且**队列里
@@ -1843,7 +1691,6 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
         settled = wait_for_room_dbnums_settled(&pass1, started, cap).await;
 
         // 仅对第一轮做了数据应用（ApplyWindow）的库检查模型水位是否仍落后，补一轮 ModelOnly；
-        // 第一轮本来就走 ModelOnly 且失败的库不在这里无退避立刻重排。
         if settled {
             let data_applied: std::collections::BTreeSet<u32> = pass1
                 .iter()
@@ -1905,17 +1752,14 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
 
 #[cfg(test)]
 mod startup_data_wait_tests {
-    /// 过期的介质来源要在**每一条**启动臂上都被点名（ADR-083 D2）。`run_app` 有三条出口：
     /// 设置模式、read-through（`mem` 这个默认档）、`run_cli`；点名只挂在最后一条上的话，
     /// 前两条就是「文件里写着 rocksdb、服务按 mem 起来、控制台一个字不提」——正是这次要
-    /// 根除的那个形状。所以钉住它在分臂**之前**。
     #[test]
     fn every_startup_arm_names_a_stale_store_mode_key() {
         let source = include_str!("lib.rs");
         let body = source
             .rsplit_once("pub async fn run_app(")
-            .expect("run_app exists")
-            .1;
+            .expect("run_app exists").1;
         let notices = body
             .find("print_store_mode_notices_once();")
             .expect("run_app 必须自己打这几句");
@@ -1945,8 +1789,7 @@ mod startup_data_wait_tests {
                 .unwrap()
                 .1
                 .split_once("pub async fn run_app(")
-                .unwrap()
-                .0,
+                .unwrap().0,
         );
         for stage in [
             "store-connect",
@@ -1974,8 +1817,6 @@ mod startup_data_wait_tests {
         );
     }
 
-    /// 打点的双出口是需求本身：控制台（stdout，部署里重定向进运行日志）与
-    /// `enable_log` 的 dblog.txt 要同时收到，少了哪一头都会有人看不到。
     #[test]
     fn startup_step_helpers_emit_to_console_and_log() {
         let source = include_str!("lib.rs");
@@ -1989,18 +1830,14 @@ mod startup_data_wait_tests {
                 .unwrap()
                 .1
                 .split_once("\nfn ")
-                .unwrap()
-                .0;
+                .unwrap().0;
             assert!(body.contains("println!"), "{helper} 丢了控制台出口");
             assert!(body.contains("log::info!"), "{helper} 丢了日志文件出口");
         }
-        // begin/done 行的机器可读 token 形状是测试与 grep 共用的契约。
         assert!(source.contains("[startup] stage={stage} event=begin"));
         assert!(source.contains("[startup] stage={stage} event=done elapsed_ms="));
     }
 
-    /// run_cli（持久介质臂）的关键步骤同样按 begin/done 配对——这条臂此前只有
-    /// 零散「耗时」行，哪天被精简掉一段都没人知道。
     #[test]
     fn run_cli_startup_reports_each_stage() {
         let source = include_str!("lib.rs");
@@ -2010,8 +1847,7 @@ mod startup_data_wait_tests {
                 .expect("run_cli exists")
                 .1
                 .split_once("\nfn print_startup_complete_banner(")
-                .expect("完成横幅紧跟 run_cli")
-                .0,
+                .expect("完成横幅紧跟 run_cli").0,
         );
         for stage in [
             "instance-lock",
@@ -2041,15 +1877,11 @@ mod startup_data_wait_tests {
                 .unwrap_or_else(|| panic!("{stage} 缺 done 打点"));
             assert!(begin < done, "{stage} must bracket its operation");
         }
-        // 启动顺序契约（ADR-110 + 房间库落库）：
-        // 1. 必备数据（SYST/DICT 等 Meta）在 Web 应答前开账、worker 起来后等待落库；
         // 2. 先完成 essential-data（SYST 等 Meta），再跑 spatial-room（按房间配置预建参照模型）；
         // 3. 紧接 room-dbnums 把含房设计库的 pe、属性和三维模型完整保存到数据库；
         // 4. 然后才是 cal-equip、model-coverage 与 data-wait。
         let open_call = concat!("essential_data::", "begin_startup();");
-        let open_book = body
-            .find(open_call)
-            .expect("Web 服务应答之前要开账");
+        let open_book = body.find(open_call).expect("Web 服务应答之前要开账");
         let web = body.find("startup_step_begin(\"http\"").expect("起 Web 服务");
         let first_sweep = body.find("mgr.init_watcher().await?;").expect("首轮重扫");
         let worker = body
@@ -2075,10 +1907,7 @@ mod startup_data_wait_tests {
         assert!(web < first_sweep, "Web 服务先起，首轮重扫在后");
         assert_eq!(body.matches(open_call).count(), 1, "账只开一次");
         assert!(worker < essential, "要等 worker 起来，排上的行才有人消费");
-        assert!(
-            essential < spatial_room,
-            "必须先初始化 SYST 等必备数据，再初始化房间"
-        );
+        assert!(essential < spatial_room, "必须先初始化 SYST 等必备数据，再初始化房间");
         assert!(
             spatial_room < room_dbnums,
             "必须先装载常驻房间并识别含房设计库，再落库含房设计库"
@@ -2102,8 +1931,7 @@ mod startup_data_wait_tests {
                 .expect("读透那条启动臂")
                 .1
                 .split_once("pub async fn run_app(")
-                .expect("读透臂之后是 run_app")
-                .0,
+                .expect("读透臂之后是 run_app").0,
         );
         let arm_not_applicable = read_through_arm
             .find("essential_data::mark_not_applicable(")
@@ -2115,15 +1943,13 @@ mod startup_data_wait_tests {
                     .expect("读透臂起 Web 服务"),
             "读透臂同样在 Web 服务应答之前记"
         );
-        // 出了结论就往下走：等待函数对 ready、failed、不适用都返回，只有「还要等」继续轮询。
         let waiter = compact(
             source
                 .split_once("async fn wait_for_essential_data()")
                 .expect("等待函数")
                 .1
                 .split_once("\n/// 启动主线等数据清单时")
-                .expect("等待函数之后是数据清单的降级常量")
-                .0,
+                .expect("等待函数之后是数据清单的降级常量").0,
         );
         assert!(waiter.contains("StartupPoll::NotApplicable=>") && waiter.contains("returnVerdict::Off.as_str();"));
         assert!(waiter.contains("StartupPoll::Settled{") && waiter.contains("returnverdict.as_str();"));
@@ -2142,8 +1968,7 @@ mod startup_data_wait_tests {
             .unwrap()
             .1
             .split_once("pub async fn run_app(")
-            .unwrap()
-            .0;
+            .unwrap().0;
         for forbidden in [
             "model_dbnum_ensure::start_and_wait",
             "scan_index(",
@@ -2182,8 +2007,6 @@ mod startup_data_wait_tests {
         }
     }
 
-    /// 09-04 审核 #10：降级判据是「受阻且无批次在跑」，两个条件缺一个都不算。
-    /// 按时长降级会误伤合法跑几小时的 Design 基线；只看阻断会在别的库还在正常推进时误降。
     #[test]
     fn the_data_wait_is_stalled_only_when_blocked_and_nothing_is_running() {
         assert!(startup_data_wait_is_stalled(
@@ -2206,14 +2029,9 @@ mod startup_data_wait_tests {
             &snapshot("discovering", &[]),
             true
         ));
-        assert!(
-            STARTUP_DATA_STALL_DEGRADE_SECS >= 120,
-            "至少两个观察拍：一拍可能只是 worker 刚收口、下一批还没入队"
-        );
+        assert!(STARTUP_DATA_STALL_DEGRADE_SECS >= 120, "至少两个观察拍：一拍可能只是 worker 刚收口、下一批还没入队");
     }
 
-    /// 降级要贯通三处：等待循环里退出、模型收敛等待与房间段跳过、完成横幅点名；且不许
-    /// 动 `data_ready`——阻断是真的，降级只是主线不再为它挂死。
     #[test]
     #[ignore = "启动房间段已被启动对比重排（降级分支形状变了），本钉的标记已从 run_cli 撤走、钉未随迁：\
                 由房间流随 T4/启动对比收口反向重钉（d-73、mem-107、changelog 2026-09-09）"]
@@ -2224,8 +2042,7 @@ mod startup_data_wait_tests {
             .expect("run_cli exists")
             .1
             .split_once("\nfn print_startup_complete_banner(")
-            .expect("完成横幅紧跟 run_cli")
-            .0;
+            .expect("完成横幅紧跟 run_cli").0;
         let data_wait = body.find("wait_for_data_ready().await").unwrap();
         let degrade = body
             .find("if stalled_secs >= STARTUP_DATA_STALL_DEGRADE_SECS {")
@@ -2274,10 +2091,6 @@ mod startup_data_wait_tests {
 }
 
 /// 「初始化完成 → 进入增量监听」这条边界的横幅。
-///
-/// 状态在这里复述一遍，而不是只打一行「完成」：阶段开关、监听限定、HTTP 地址
-/// 是出问题时第一批要确认的东西，而它们各自散在前面几十行启动日志里——等真出事
-/// 时，那些行早被稳态轮询的重扫日志刷走了。
 fn print_startup_complete_banner(
     db_option: &DbOption,
     started: Instant,
@@ -2393,14 +2206,13 @@ fn print_startup_complete_banner(
             println!("  数据面：ingest（整库基线 + 稳态增量窗口，推进 applied_sesno）")
         }
     }
-    #[cfg(feature = "http_api")]
-    {
+    if crate::http_hook::is_registered() {
         let ext = crate::get_db_option_ext();
-        let addr = crate::web_service::effective_http_api_addr(
+        let addr = crate::http_hook::effective_http_api_addr(
             ext.http_api_addr.as_deref(),
             &ext.server_release_ip,
         );
-        let public = crate::web_service::public_http_addr(&addr, ext.http_public_addr.as_deref());
+        let public = crate::http_hook::public_http_addr(&addr, ext.http_public_addr.as_deref());
         println!("  HTTP API：http://{public}/api/v1（监听 {addr}）");
     }
     println!("已进入增量更新监听：库文件一有变化就入队处理，往下的日志都是运行期输出。");
@@ -2409,19 +2221,12 @@ fn print_startup_complete_banner(
 
 /// 把进程全局 `SUL_DB` 接到进程内嵌的 kv-mem 引擎上（[`options::StoreMode::Mem`]，
 /// 由 `AIOS_STORE_MODE` > 配置文件 `store_mode` > 默认 分层选出，ADR-083 修订）。
-///
 /// 换掉的只是介质。`SUL_DB` 是 `Surreal<Any>`，引擎选择对调用方不可见，所以初始化
 /// 解析、增量窗口写回、模型与房间派生数据全部走原来那条路，只是落点从 rocksdb 变成
 /// kv-mem。ADR-017 的暂存窗口本来就各自占一个 `mem://` 实例，这里连的是**另一个**
 /// 实例：窗口与持久层仍是两个库，journal 分块重放与水位发布一个字都没改。
-///
-/// 嵌入式引擎没有认证面，因此不 `signin`——对着它调 `Root` 登录会直接失败。
 /// 命名空间与库名仍取配置里的那一对，让同一份 `DbOption.toml` 在两种介质下指向
-/// 同一个逻辑库。
-///
 /// 函数集在这里先灌一遍，与 ws 路径的 `init_surreal` 对齐：`run_app` 到 `run_cli`
-/// 之间还有清理与空间树装载要跑。灌不动不在这里定罪——`run_cli` 随后会用磁盘脚本
-/// 加内置快照再灌一遍并自检，那才是权威的那道门。
 #[cfg(feature = "ws")]
 async fn connect_in_memory_store(db_option: &DbOption) -> anyhow::Result<()> {
     SUL_DB.connect("mem://").with_capacity(1000).await?;
@@ -2446,7 +2251,6 @@ async fn connect_in_memory_store(db_option: &DbOption) -> anyhow::Result<()> {
     );
     // 这一句是 2026-09-18 补的：现场改了属性、模型跟着变了、库里的属性行却一动不动，
     // 查了半天才发现服务跑在 mem 上。数据面形态是 store_mode 派生的，不是另一个开关，
-    // 横幅上不说，人就只会盯着增量窗口找原因。
     println!(
         "*** 数据面随之是 read-through：**不做基线、不开数据窗口、水位不动**，\
          `pe` / `ATT_<noun>` / `pe_owner` 行只有「模型生成时写透」一个来源\
@@ -2459,13 +2263,9 @@ async fn connect_in_memory_store(db_option: &DbOption) -> anyhow::Result<()> {
 }
 
 /// 连配置里 `v_ip:v_port` 上那台 SurrealDB。
-///
-/// **本进程只连，不拉起。** 端口上没东西就是连不上——自己起一台空库再在上面作业，
-/// 失败会一声不响，现象是「查了半天什么都没有」，最难查的那一类。
 #[cfg(feature = "ws")]
 async fn connect_configured_store(db_option: &DbOption) -> anyhow::Result<()> {
     // 此前只 `dbg!` 一下就继续跑：连接失败被吞掉，进程一直走到后面第一次真正用库
-    // 的地方才炸，报错点漂移、根因难找。连接是后续一切步骤的前提，失败就地退出。
     aios_core::init_surreal().await.map_err(|error| {
         anyhow!(
             "SurrealDB 连接失败（{}）: {error:#}",
@@ -2482,10 +2282,6 @@ async fn connect_configured_store(db_option: &DbOption) -> anyhow::Result<()> {
 
 /// **连上持久层的唯一入口。** 两档介质、一条下游：`SUL_DB` 是 `Surreal<Any>`，
 /// 引擎选择对上层不可见，所以初始化解析、增量窗口写回、模型与房间派生数据全部照原路走。
-///
-/// 没有 `startup` 这个参数了。它原本回答「这一次有没有资格把库拉起来」——本进程从此
-/// 一台库都不拉，那个问题不存在了；`store_process.rs`（端口探针 / 署名 / 心跳 /
-/// 孤儿回收 / 收尸）随之整个删除。
 #[cfg(feature = "ws")]
 pub async fn ensure_store_connected(db_option: &DbOption) -> anyhow::Result<()> {
     match crate::options::store_mode() {
@@ -2509,14 +2305,8 @@ pub async fn attach_room_resident_prepared() {
 
 /// 一个库的文件变了（会话前进 / 回滚 / 换文件）：只动**这个 dbnum** 的模型
 /// （`docs/plans/2026-09-12-lazy-startup-dev-plan.md` L4 / §3.4，母计划不变量 7）。
-///
-/// 该库此前已发布的根 → 在新会话的索引里逐根点查（`snapshot_presence`，只开这一个文件）：没了的
-/// 删子树（否则 Plant UI 永远显示一条幽灵管线），还在的按新会话重生成；只作废**这个库**的发布回执；
 /// 最后记一笔「最近定向刷新」给 `/health`。别的库一根不碰、一个回执不作废——8000 保存了，7998
-/// 的世代与回执一动不动（跨库属性切片 §9 Q10 的验收形状）。
-///
 /// 目录库（CATA / DICT / PROP）的变化只记账不动模型：它们的依赖失效是阶段 5 余下的活。
-/// 属性 / 树两个服务不在这里刷：它们各自的 `is_current()` 看文件头，下一次请求自己重建。
 #[cfg(feature = "ws")]
 async fn targeted_model_refresh(
     manager: &Arc<AiosDBManager>,
@@ -2746,13 +2536,11 @@ async fn targeted_model_refresh(
 
 /// File/memory-first service path.  No database operation is allowed before
 /// the HTTP core is ready; the optional mirror connects and drains its spool
-/// in the background.
 #[cfg(feature = "ws")]
 async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
     let startup_started = Instant::now();
     // dblog 要在第一段打点之前装好——`[startup]` 行经 `log::info!` 落 `*_dblog.txt`，
     // 装晚了前面几段就只存在于控制台。`install_dblog_logger` 幂等，`enable_log=false`
-    // 时一步直返。
     if db_option.enable_log {
         let stage = startup_step_begin(
             "log-init",
@@ -2798,7 +2586,6 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
         crate::data_interface::initialization_phase::InitializationCoordinator::global();
     let rooms_required = crate::options::room_membership();
     // Startup prepares reference inputs only. Whole-database generation is an
-    // explicit model/rebuild operation, never implied by enabling room queries.
     initialization.configure_model_bootstrap(false);
     initialization.mark_data_ready_without_manifest();
     // 读透形态不入库：必备数据那一步（ADR-110）不适用，/health 照实说为什么。
@@ -2813,11 +2600,14 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
         "http",
         &format!(
             "绑定 HTTP 监听地址并起 Web 服务 enabled={}",
-            cfg!(feature = "http_api")
+            crate::http_hook::is_registered()
         ),
     );
-    #[cfg(feature = "http_api")]
-    let web_task = crate::web_service::start_configured(manager.clone()).await?;
+    let web_task = if crate::http_hook::is_registered() {
+        Some(crate::http_hook::start_configured(manager.clone()).await?)
+    } else {
+        None
+    };
     startup_step_done("http", stage, "");
     // HTTP 已就绪；这里只建立 dbnum 路由目录，不读取元素。
     // 属性与树服务按目标 RefNo 惰性访问，不建立全 MDB 元素骨架。
@@ -2827,7 +2617,6 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
     );
     // 路由目录构造是纯同步 IO（`verify_all_headers` 逐路由读文件头），进 spawn_blocking：
     // 共享盘上逐文件 stat 不是秒级以内的事，不能占 tokio worker。块内遮蔽一份克隆，
-    // 外层 `db_option` 留给错误信息与后续阶段原样使用。
     let directory = tokio::task::spawn_blocking({
         let db_option = db_option.clone();
         move || startup_route_directory(&db_option)
@@ -2863,7 +2652,6 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
     // `stat` 一次、身份变了才开一次头，报出「哪些库变了」；每个变了的库只动它自己的根与回执。
     // 此前这里是 `refresh_if_stale`——任一库的会话号一变就重解 MDB 成员、整份重扫全 MDB 重建
     // 元素骨架，再把**全部**发布回执作废；一个 DESI 的 SAVEWORK = 重扫 AMS 28 库 / JEU 417 库。
-    // 先叫一次把每个库的基线记进账本：第一次见只记不报，之后每轮返回的才是「自上次以来变了的库」。
     let stage = startup_step_begin(
         "session-baseline",
         "对每条路由 stat 一次文件头，把各库当前会话号记成基线（只记不报）",
@@ -2973,16 +2761,12 @@ async fn run_read_through_core(db_option: DbOption) -> anyhow::Result<()> {
         }
     });
 
-    #[cfg(feature = "http_api")]
-    {
+    if let Some(web_task) = web_task {
         web_task.await??;
         return Ok(());
     }
-    #[cfg(not(feature = "http_api"))]
-    {
-        std::future::pending::<()>().await;
-        Ok(())
-    }
+    std::future::pending::<()>().await;
+    Ok(())
 }
 
 /// 运行app
@@ -3009,8 +2793,6 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
     // `run_cli`，而「文件里还写着 store_mode」在设置模式与 mem 那两条上一样会骗人。
     print_store_mode_notices_once();
     // Public entrypoint guard: take the deny-share handle before connecting a
-    // local store or loading mutable process-global spatial state. `run_cli`
-    // repeats this call deliberately; OnceLock makes that check idempotent.
     let stage = startup_step_begin(
         "instance-lock",
         "单实例锁与机器级写者锁（deny-share/flock）",
@@ -3020,13 +2802,10 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
     // 设置模式（配置向导，计划 2026-09-09-setup-wizard-web-frontend.md / ADR-069，
     // 判据在 ADR-070 扩到 spawn 两档）：配置无效（project_path 缺/不存在，或需要端点
     // 的档位库地址留空——external 空地址是出厂模板形态，spawn 档空地址是必坏手改
-    // 形状）时，下面的连库与监控目录解析必死，而且死在 HTTP 起来之前，向导页根本
-    // 送不出去。所以在这里拐进最小启动臂：不连库、不扫描，只绑 HTTP 供 /setup.html
-    // 与 setup API；配置修好经 restart 口交接后，新进程自然走正常启动。
-    // 库地址**填了但连不上**不算配置无效——那照旧走下面的正常失败，不盖真故障。
-    #[cfg(feature = "http_api")]
-    if let Some(reason) = crate::web_service::setup::setup_mode_reason(&db_option) {
-        return crate::web_service::setup::run_setup_mode(reason).await;
+    if crate::http_hook::is_registered()
+        && let Some(reason) = crate::http_hook::setup_mode_reason(&db_option)
+    {
+        return crate::http_hook::run_setup_mode(reason).await;
     }
     #[cfg(feature = "ws")]
     if crate::options::data_face().is_read_through() {
@@ -3042,7 +2821,6 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
     #[cfg(feature = "ws")]
     {
         // 服务主进程是唯一给 `Spawn` 的调用方：只有它有资格把库拉起来、收自己的孤儿。
-        // 两档介质的分派全在 `ensure_store_connected` 里，旁路入口共用同一条。
         ensure_store_connected(&db_option).await?;
     }
     startup_step_done("store-connect", stage, "");
@@ -3059,17 +2837,10 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
     startup_step_done("data-face-claim", stage, "");
 
     // ADR-050: this table is only a scheduler ledger for the current process.
-    // Clear it after the database connection exists but before spatial loading,
     // preload, db-manager construction, watcher startup, or worker startup. A
-    // cleanup error is fatal: continuing would replay a prior process snapshot.
-    //
     // 初始化发布 run 的 journal 恢复（`recover_before_cleanup`）已退役（ADR-071 S5，d-300）；
-    // 模型投影不在启动期水化、也不在 root 请求处回填。启动清理
-    // `model_update_pending` 也没有了（ADR-072 D5）：那张表随第二条异步账退役，`run_cli` 的
-    // 水化段用 `REMOVE TABLE IF EXISTS` 一次收掉；崩溃残留的出路是写入标记回退。
 
     // 启动分层判据装载空间树，与 run_app 同一失败语义（方案决策 D3）：树是可
-    // 重建的派生数据，加载失败告警降级空树，不阻断启动；降级两态交给后台复检。
     let stage = startup_step_begin(
         "spatial-tree",
         "装载空间树（指纹一致复用，失配/缺失重建；失败降级空树不拦启动）",
@@ -3085,4 +2856,3 @@ pub async fn run_app(option: Option<DbOptionExt>) -> anyhow::Result<()> {
 
 pub mod admin;
 // `data_state` 整个模块 2026-09-07 随 `feature = "sql"` 退役：它只有一个文件，
-// 而那个文件从第一行到最后一行都在 sql 门后（往 MySQL 的 `data_status` 表写状态）。

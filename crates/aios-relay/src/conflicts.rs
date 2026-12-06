@@ -1,19 +1,6 @@
 //! 多地区部署里的「配置冲突」登记簿（relay-sim-regions R6，2026-11-07）。
-//!
 //! 两个实例配了同一个 `location` 时，线上的症状是：
 //! - 两边的 MQTT client id 一样（`<location>-<project_code>-<role>`），broker 把先连的那个踢掉，两边**每秒互踢**，
-//!   日志里只有一行行 `Connection closed by peer abruptly`，谁也不知道为什么；
-//! - 两边往同一个 retained 主题 `Sync/E3d/manifest/<location>` 发清单，对端的 `relay_peers` 那一行被两份内容
-//!   轮流覆盖，对端视图里这个地区的滞后 / 自有库一会儿一个样。
-//!
-//! 此前 `peers_view` 只在「收到的清单 location 等于本站」时报 `duplicate_location`，而 `handle_incoming` 对这种
-//! 清单一进来就当自己的 retained 丢掉了，所以永远报不出来。现在三条线索都进这本登记簿：
-//! 1. 本站主题上来了 `file_server_host` 与本站不同的清单（[`record_duplicate_location`]，来源 `manifest_on_own_topic`）；
-//! 2. 同一个对端 location 的清单 `file_server_host` 翻转（来源 `peer_host_flip`）；
-//! 3. 某条 MQTT 连接「连上没几秒就被断」连续 ≥ [`FLAP_THRESHOLD`] 次（[`record_mqtt_flapping`]，`health::ConnReporter` 调）。
-//!
-//! 登记簿在进程内（不落库），`last_seen` 超过 [`TTL_SECS`] 自动过期；`GET peers` 的 `warnings`、`runtime/status.conflicts`
-//! 与 doctor `peers.conflicts` 都从这里读。
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -50,9 +37,7 @@ pub struct Conflict {
 
 static REGISTRY: OnceLock<Mutex<BTreeMap<String, Conflict>>> = OnceLock::new();
 
-fn registry() -> &'static Mutex<BTreeMap<String, Conflict>> {
-    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
+fn registry() -> &'static Mutex<BTreeMap<String, Conflict>> { REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new())) }
 
 fn upsert(
     key: String,
@@ -193,10 +178,7 @@ pub fn as_warnings() -> Vec<Value> {
     active()
         .into_iter()
         .map(|conflict| {
-            let mut item = json!({
-                "kind": conflict.kind,
-                "location": conflict.location,
-            });
+            let mut item = json!({ "kind": conflict.kind, "location": conflict.location, });
             if !conflict.dbnums.is_empty() {
                 item["dbnums"] = json!(conflict.dbnums);
             }

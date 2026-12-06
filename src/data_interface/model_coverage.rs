@@ -1,18 +1,9 @@
 //! 模型覆盖的**只读取数**（ADR-058 D5 / ADR-054 / ADR-079）：「这个库的模型是照哪一版数据与目录
 //! 算出来的」怎么读——按需 `ensure` 的凭证命中判据（[`generation_roots_cache_current`]，设计会话 +
-//! 目录落款两半）、空闲轮的模型门（[`model_coverage_current`]）、已发布的模型落在哪一版目录上
-//! （[`published_catalogue_sessions_on`]）。
-//!
 //! `gen_root` 表退役之后（ADR-079）这里读的只有两样：**水位行**（`dbnum_watermark.model_sesno` 是模型面
 //! 唯一的持久事实；`model_catalogue_sessions` 是库级目录落款——逐根的 `published_model_target.catalogue`
-//! 收成每库一份）与**进程内的生成根账本**（[`crate::data_interface::model_root_ledger`]：本进程里哪些根
-//! 失败了、哪些按需生成到了更新的一版）。一条 SurrealDB 逐根凭证行都不读，一条都不碰 `model_update_pending`。
-//!
-//! 2026-09-10（ADR-071 S7）从 `model_update_pending.rs` 搬出。同日稍后**目录版本核对**（[`reconcile_catalogue_versions`]
 //! 点名 → 收窗 → 反查 → 排工，与运行期的 `_after_sweep` / `_now` 两个入口、`/health.catalogue_reconcile`
-//! 快照）也搬了进来：它的排工自 ADR-071 S4 起是**排带明确根名单的 ModelOnly 任务**
 //! （`DiscoveredBatch::regen_roots`），ADR-079 起任务还带着「成了就盖」的库级目录落款
-//! （`DiscoveredBatch::catalogue_stamps`）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,8 +34,6 @@ impl From<crate::data_interface::dbnum_state::CatalogueStampRow> for CatalogueSt
 }
 
 /// 目录落款是否仍覆盖此刻的目录文件（纯函数，H1 (c)）。
-///
-/// 每条落款 `session` 不早于该目录库文件最新会话才算覆盖（与设计库那半 `credential_covers`
 /// 同为单调判据：ensure 用更新的目录算过、记录比文件新，不是过期）。`latest(dbnum) == None`
 /// ——不在当前 MDB、stat 不到——是**未知**，不算过期，与 [`stale_catalogue_dbnums`] 同一口径：
 /// 判成过期会让一个读不到的目录库把每次显示都变成重算。缺 `dbnum` / `session` 的历史落款同样放行。
@@ -61,10 +50,7 @@ pub(crate) fn catalogue_stamps_current(
 }
 
 /// 这个生成根的完成凭证是否覆盖当前生成源版本。
-///
 /// 仅有 `inst_relate` 行不构成缓存命中：它可能属于较早会话。凭证会话号**不早于**文件最新会话
-/// 才算覆盖（ADR-054 实施约束 4：单调，不判等值）。文件被换回更旧版本时凭证会显得「超前」，
-/// 那是文件异常，由重建批次（ADR-021）清凭证，不在这里猜。判据见 [`generation_roots_cache_current`]。
 pub async fn generation_root_cache_current(root_refno: &str) -> anyhow::Result<bool> {
     Ok(generation_roots_cache_current(&[root_refno.to_string()])
         .await?
@@ -81,16 +67,7 @@ pub(crate) struct LibraryCredential {
 }
 
 /// 一根的凭证判据（纯函数，ADR-079）：**库级承诺 ∨ 根级按需生成**，且这根在本进程里没有失败悬着。
-///
-/// - 库级：`model_sesno` 不早于这根生成源的文件最新（任务收尾只在这一版的根全部落库时才盖它，
-///   ADR-072 D4，所以它覆盖到的每个根都算追平）∧ 库级目录落款不早于各目录文件最新
-///   （[`catalogue_stamps_current`]，H1 (c)）；
-/// - 根级：账本里这根 `Generated` 且 `source_end_sesno` 不早于文件最新——按需 `ensure` 在库水位之后
 ///   生成的根走这一半（它照的目录版本由投影回执那一半核，`on_demand_model::memory_root_current`）；
-/// - 账本里这根还欠着（失败 / 永久放弃）→ 未命中，不管库级承诺说什么：那份几何不可信。
-///
-/// 从没生成过、账本里没有的根，只看库级承诺：库追平了它就追平了（S 时刻每个根都已发布正是水位
-/// 承诺的东西）。
 pub(crate) fn root_credential_covers(
     library: Option<&LibraryCredential>,
     ledger_entry: Option<&crate::data_interface::model_root_ledger::RootEntry>,
@@ -115,11 +92,7 @@ pub(crate) fn root_credential_covers(
 }
 
 /// Batch form used by subtree display: resolve file versions off-thread once,
-/// then judge every root from the watermark mirror and the process ledger — no
-/// per-root table read (ADR-079).
-///
 /// 命中 = [`root_credential_covers`]。目录文件最新会话按 dbnum 只读一次（`latest_source_version`
-/// 自己还有按文件戳的缓存），一次子树显示多付的是几个目录库的头。
 pub async fn generation_roots_cache_current(
     root_refnos: &[String],
 ) -> anyhow::Result<HashSet<String>> {
@@ -186,9 +159,6 @@ pub async fn generation_roots_cache_current(
 }
 
 /// [`generation_roots_cache_current`] 的判定与持久库兜底回读本体（GitHub #146 / #168）。
-///
-/// 持久库回读是冷重启后的兜底手段：查询出错时只记 `warn`、把这批未命中内存缓存的根按「不算当前」处理，
-/// 不得用 `?` 让整次判定失败并丢掉已由库级承诺或进程账本判出的命中根。
 async fn judge_generation_roots_cache_current_with<L, E, F, Fut>(
     versions: Vec<(String, u32, i32)>,
     libraries: &BTreeMap<u32, Option<LibraryCredential>>,
@@ -254,7 +224,6 @@ where
 }
 
 /// 按根回读持久库 `model_sesno` 的单根四路查询（`inst_relate` / `tubi_relate` × `anc CONTAINS` / `in =`）。
-///
 /// 两路分开写以各自走 `idx_*_anc` 与 `idx_*_in`（合成 `OR` 会让优化器退回扫表）；每路取 `math::min`
 /// 而不是无序 `LIMIT 1` 再取 `max`（GitHub #168）：`anc CONTAINS <外层根>` 同时命中子树内嵌套子根的行，
 /// 子根在更新会话单独重建后 `max` 会把子根的新版本号冒充成外层旧根的版本。同根内部未触记录的旧 `model_sesno`
@@ -281,10 +250,7 @@ pub(crate) fn durable_root_min_sesno_queries(root: RefnoEnum) -> [String; 4] {
 }
 
 /// 从持久库（RocksDB）按生成根批量查回已落盘的保守 `model_sesno`（2026-11-13 GitHub #146；#168 改取最小值）。
-///
 /// 未建立库级水位的库上按需生成的结果会通过 write-behind 落盘，每条 `inst_relate` / `tubi_relate`
-/// 都带着 `anc` 与 `model_sesno`。进程重启后内存投影和账本为空，按每根覆盖行的最小正会话号
-/// 找回已落盘的会话版本，避免重启后重新触发全量生成，同时防止嵌套子根的新版本把外层旧根误判为当前。
 pub async fn durable_roots_model_sesnos(
     roots: &[RefnoEnum],
 ) -> anyhow::Result<HashMap<RefnoEnum, i64>> {
@@ -345,11 +311,8 @@ pub async fn durable_roots_model_sesnos_on(
 
 /// 库级凭证：这个库追平到哪一版（`dbnum_watermark.model_sesno`）、照的哪几版目录
 /// （`model_catalogue_sessions`，ADR-079）。
-///
 /// 任务收尾只在这一版的根**全部**落进去时才盖水位（ADR-072 D4 / `task_end::render_task_end_tail`
-/// 的 `TaskModelOutcome::all_roots_ok` 守卫），所以这一格本身就是凭据；原先另开一张
 /// `CompletionReceipt` 收据再交叉核验的那一路随 publish 阶段退了。`None` = 库上没有水位行。
-/// 生产库走水位镜像（`DbnumState::read`），测试夹具与旁路连接直查那一行。
 async fn library_credential_on(
     db: &Surreal<Any>,
     dbnum: u32,
@@ -488,7 +451,6 @@ fn a_root_is_current_when_the_library_promise_or_its_own_ledger_entry_covers_the
 }
 
 /// H1 (c)：凭证判据的目录那一半。设计会话够新、目录落款却早于目录文件最新 → 未命中；
-/// 落款不早于（等于或更新）→ 命中；目录库读不到 / 历史落款缺格 → 未知，放行。
 #[cfg(test)]
 #[test]
 fn catalogue_stamps_are_current_only_when_no_stamp_is_behind_its_file() {
@@ -538,20 +500,11 @@ fn catalogue_stamps_are_current_only_when_no_stamp_is_behind_its_file() {
 }
 
 /// ADR-025 模型门：这个库的模型是否追平**文件最新会话**、且本进程里没有根悬着失败。
-///
 /// 标尺是文件最新，不是 `applied_sesno`（ADR-054：水位只承诺数据落库，不是生成时点；
-/// ADR-058 D4 的启动复核也以文件最新为右端）。两边若不同尺，会出现启动复核刚判定
-/// 「落后、已开窗排队」而空闲轮同一刻判定「覆盖完整、模型就绪」——两个都对，只是
-/// 各拿一把尺。文件读取是同步 I/O（stat + 会话页），扔进阻塞线程。
-///
-/// 判据（ADR-079）：`model_sesno` **不早于**标尺（ADR-054 实施约束 4：单调；`0` = 从没追平，永不算）
-/// ∧ 进程内账本里这个库没有还在赶的根。库里不再有逐根的行可数，也不需要——水位只在这一版的根
-/// 全部落库时才盖，本进程之后又失败的根在账本里。
 pub async fn model_coverage_current(dbnum: u32) -> anyhow::Result<bool> {
     // Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边：`watch_dbnums` 收窄到
     // SYST 这类库时，MDB 成员表里没有它的库文件，`latest_source_version` 只会报
     // 「没有 dbnum N 的库文件」，空闲轮每轮刷错、模型就绪门永不过。库无模型可
-    // 覆盖——按水位登记的 db_type 判相，Meta 恒真放行。
     if crate::data_interface::dbnum_state::DbnumState::read(dbnum)
         .await?
         .is_some_and(|state| meta_library_is_vacuously_current(&state.db_type))
@@ -581,7 +534,6 @@ fn meta_library_is_vacuously_current(db_type: &str) -> bool {
 
 /// 每个设计库的库级目录落款（`dbnum_watermark.model_catalogue_sessions`，ADR-079）：
 /// `DESI dbnum → (CATA dbnum → 会话)`。没有落款的库不在里面。
-///
 /// 一条语句问完全部库的水位行（表很小，每库一行）；不逐库点查。
 pub(crate) async fn library_catalogue_stamps_on(
     db: &Surreal<Any>,
@@ -620,7 +572,6 @@ pub(crate) async fn library_catalogue_stamps_on(
 }
 
 /// 已发布的模型落在哪一版目录上：`CATA dbnum → 记在案的最旧会话`（纯函数，输入是各库的落款）。
-///
 /// 同一个 CATA 库会被不同 DESI 库、不同时刻的任务记成不同会话；取**最小**那个：这里问的
 /// 是「有没有库落在旧目录上」，最旧的那一版说了算。
 pub(crate) fn oldest_catalogue_sessions(
@@ -639,7 +590,6 @@ pub(crate) fn oldest_catalogue_sessions(
 }
 
 /// 已发布的模型落在哪一版目录上：`CATA dbnum → 记在案的最旧会话`。
-///
 /// 来源是水位行上的库级目录落款（ADR-079：随 `gen_root` 退役，逐根的 `published_model_target.catalogue`
 /// 收成每库一份）。这是**模型面自己**记下的「我是照哪一版目录算出来的」，不经 `pe`（ADR-056 N7 / ADR-054）。
 pub(crate) async fn published_catalogue_sessions_on(
@@ -651,13 +601,9 @@ pub(crate) async fn published_catalogue_sessions_on(
 }
 
 /// 一组设计库共用的「目录文件宇宙」：与 MDB 声明那份**不同**的目录库 → 这组库生成真读的副本。
-/// 空 = 全按 MDB 声明（绝大多数库）。
 pub(crate) type CatalogueFileOverrides = BTreeMap<u32, PathBuf>;
 
 /// 按目录文件把设计库分组（纯函数，GitHub #47）：库级落款记的是生成**真读的那份**文件的会话，
-/// 核对要在同一份文件上比。`file_for(设计库, 目录库)` 是生成的选法（[`crate::fast_model::e3d_model_service::CatalogueFileChoice::for_library`]），
-/// `declared(目录库)` 是 MDB 声明那份；两者不同（路径不分大小写比）的目录库进这一库的覆盖表，覆盖表相同的库
-/// 进同一组。生成解不出的目录库不进覆盖表——它在核对里照旧落「读不到」。
 pub(crate) fn group_libraries_by_catalogue_files(
     libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
     file_for: impl Fn(u32, u32) -> Option<PathBuf>,
@@ -688,7 +634,6 @@ pub(crate) fn group_libraries_by_catalogue_files(
 
 /// **落款仍在旧目录上**的设计库（纯函数，ADR-079 的库级替身，原 `roots_behind_catalogue_on`）：
 /// 库级落款里记着 `cata_dbnum` 且 `session < target_sesno` 的库。没有该目录落款的库不在名单上
-/// （它的模型没照过这个目录，或从没生成过）。
 pub(crate) fn libraries_behind_catalogue(
     libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
     cata_dbnum: u32,
@@ -706,11 +651,8 @@ pub(crate) fn libraries_behind_catalogue(
 }
 
 /// 库级目录落款按监听限定分成域内 / 域外两份（纯函数，GitHub #67）。
-///
 /// 目录版本核对只为**域内**的库点名 → 收窗 → 反查 → 排工：本进程的模型工作单只处理 `watch_dbnums`
 /// 里的库（[`crate::data_interface::watch_scope`]），域外的库排了也没人跑，每拍为它收窗、点查上千次再报成
-/// 「已发布的根落在旧目录上」就是把一个永远不会动的库报成待办。域外的那份只走
-/// [`libraries_behind_any_catalogue`] 点个名。没限定时 `admits` 恒真，域外为空，行为与此前逐位相同。
 pub(crate) fn split_libraries_by_watch_scope(
     libraries: BTreeMap<u32, BTreeMap<u32, u32>>,
     admits: impl Fn(u32) -> bool,
@@ -722,7 +664,6 @@ pub(crate) fn split_libraries_by_watch_scope(
 }
 
 /// 落款落在旧目录上的设计库（纯函数，GitHub #67）：任一目录落款 `session < 文件最新` 即算，升序。
-/// `latest(设计库, 目录库)` 是该设计库生成真读的那份目录文件的最新会话（GitHub #47 的选法）；
 /// `None`（读不到）是**未知**，不算落后——与 [`stale_catalogue_dbnums`] 同一口径。
 pub(crate) fn libraries_behind_any_catalogue(
     libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
@@ -740,15 +681,10 @@ pub(crate) fn libraries_behind_any_catalogue(
 }
 
 /// 记在案的目录版本与此刻文件上的一比：哪些 CATA 库已经前移了，哪些说不出来。
-///
 /// 纯函数，当前会话从 `latest` 注入——真正的文件读在调用方（`spawn_blocking`），
 /// 这里只负责判据，好让它单测得起来。
-///
 /// - `latest(dbnum) == Some(now)` 且 `now > 记录值` → **过期**，进第一个返回值；
 /// - `latest(dbnum) == None`（不在当前 MDB / stat 不到）→ 进第二个返回值的计数：
-///   那是**不知道**，不是「已确认过期」，两者合成一句就是拿未知冒充结论；
-/// - `now <= 记录值` → 追平（`<` 出现在「按需 ensure 用的是更新的目录、这条记录更旧」
-///   之外只可能是文件回退，那由数据面的回退阻断管，这里不重复判）。
 pub(crate) fn stale_catalogue_dbnums(
     recorded: &BTreeMap<u32, u32>,
     latest: impl Fn(u32) -> Option<u32>,
@@ -767,17 +703,13 @@ pub(crate) fn stale_catalogue_dbnums(
 }
 
 /// 启动路径上一个目录窗口最多逐条读多少个候选的记录头：超过就只报候选总数
-/// （[`crate::data_interface::cata_cascade_window::CatalogueWindow::truncated_candidates`]）。
-/// 「改一个目录件」的窗口是个位数；几万起的是一次性导入，本来就不是精确反查的形状。
 const STARTUP_CATALOGUE_WINDOW_RECORD_CAP: usize = 20_000;
 
 /// 过期目录库一窗变动目录件数超过这个数就不逐件反查，该库退化为依赖根全部过期
 /// （2026-09-06 计划 P3 护栏；阈值先取 09-04 inventory §2.10 的 50）。「改一个目录件」的窗口
-/// 是个位数，几十起就是批量改目录——那时逐件点查的闭包多半也覆盖到整库，直接全过期更便宜。
 const CATALOGUE_CASCADE_SEED_CAP: usize = 50;
 
 /// 目录版本核对的结果：过期名单、未知数、每个过期库的**变动目录件窗口**，以及对这些窗口
-/// 做的反查与排工。
 #[derive(Debug, Default)]
 pub(crate) struct CatalogueReconcile {
     /// 已确认前移的 CATA 库，升序。
@@ -796,15 +728,12 @@ pub(crate) struct CatalogueReconcile {
     /// 「排 RegenRoot 0 根」被当成「没有库落后」。没限定时恒空。
     pub(crate) behind_out_of_scope: Vec<u32>,
     /// A3（2026-09-08）：数据面那一半——已入库依赖行（`pe.dependency = true` 与它们的 `ref_rev`）
-    /// 随目录前移的账。每次核对都跑，候选是全部有 `cata_dependency_state` 行的目录库，
-    /// 与上面模型面的「过期」名单无关。
     pub(crate) dependency_refresh:
         crate::data_interface::cata_dependency::CatalogueDependencyRefreshReport,
 }
 
 impl CatalogueReconcile {
     /// 按目录文件分组核对（GitHub #47）之后把一组的结果并进来：过期库号与读不到的库号取并集，
-    /// 窗口挨个接上（同一个库号读两份文件就有两窗），反查回执相加。`dependency_refresh` 不在组里，不动。
     fn absorb(&mut self, other: CatalogueReconcile) {
         self.stale.extend(other.stale);
         self.stale.sort_unstable();
@@ -833,29 +762,15 @@ struct StaleCatalogueWindow {
 }
 
 /// 启动复核里的目录那一格（2026-09-04 启动增量审核 #4 → 2026-09-06 计划 P2 收窗 → P3 反查）。
-///
 /// 三步：**点名**（哪些 CATA 库在已发布的根落款之后前移了）→ **收窗**（每个过期库
-/// `记在案的最旧会话 → 文件最新` 这一窗具体变了哪些目录件、该库有没有反向引用表）→
 /// **反查排工**（[`cascade_stale_catalogue_windows`]：变动目录件 → 目录侧闭包 → 设计侧引用者 →
-/// 上卷到根 → 落款仍在旧目录上的根排 `RegenRoot`；判不了的库退化为依赖根全部重排，
 /// 并点名 `catalogue_cascade_degraded`——宁多算不漏算）。
-///
 /// ADR-058 D2 的触发源就在这里：direct / 读透形态下目录库没有数据批次，读透形态的文件事件也
-/// 汇到 `reconcile_model_coverage_at_startup`，所以启动与文件事件共用这一处。**摄入形态**
 /// （external / rocksdb，需显式配置）的文件事件走的是数据面 sweep，目录库在那条路上
 /// 被 `UpdateScope::admits` 挡在数据批次之外——2026-09-08 之前它们到不了这里，目录改了要等
 /// 重启；现在 sweep 收尾经 [`reconcile_catalogue_versions_after_sweep`]、`/update/execute` 经
-/// [`reconcile_catalogue_versions_now`] 也汇到这一处（H1）。三条入口串行（同一把
 /// [`CATALOGUE_RECONCILE_SERIAL`]），免得两次核对把同一批根排两遍。
-///
-/// 反查没跑成时的兜底：按需 `ensure` 的凭证判据自 2026-09-08 起也比目录落款
-/// （[`crate::data_interface::model_coverage::catalogue_stamps_current`]），落款早于目录文件最新即判未命中、照常重算。
-///
-/// **数据面那一半（A3，2026-09-08）**：模型面排完根之后，再把 `pe` 里 `dependency = true` 的目录行
-/// 与它们的 `ref_rev` 也随目录前移（[`crate::data_interface::cata_dependency::refresh_dependency_rows_of_moved_catalogues`]：
-/// 变动目录件 ∩ 已入库依赖行 → `Replace` 重渲、被删的落墓碑、推进 `cata_dependency_state`）。此前这一步
 /// 只在某个 DESI 批次的闭包碰到那个目录库时才跑（ADR-064 D5 的 D7）：目录改了、设计没改，属性面板看到的
-/// 目录属性就一直是旧的。两半各自对文件、互不依赖：模型面没跑成（读不到落款 / 一个根都没发布）数据面照做。
 pub(crate) async fn reconcile_catalogue_versions() -> CatalogueReconcile {
     // 目录核对的排工串行（防两次核对把同一批根排两遍）；数据面依赖刷新与模型面
     // 互不依赖、且自带远端窗口读取——它走自己的串行闸，不占 CATALOGUE_RECONCILE_SERIAL。
@@ -874,14 +789,9 @@ pub(crate) async fn reconcile_catalogue_versions() -> CatalogueReconcile {
 }
 
 /// 模型面那一半：点名 → 收窗 → 反查排工（三步见 [`reconcile_catalogue_versions`] 的文档）。
-/// 只在串行闸里被调；`dependency_refresh` 留空，由调用方补数据面那一半。
-///
 /// **按目录文件分组**（GitHub #47）：库级落款记的是生成**真读的那份**目录文件的会话。同一个 CATA 库号在
 /// 闭包里有几份文件时（AMS `/ALL` 实测：ACP 的 8 个设计库读 `acp7000`、AMS 的 20 个读 `ams7355`，MDB 声明的却是
 /// `ams7000` / `aps7355`），拿 MDB 声明那份去比，比的是两份文件的会话号——判过期、收窗、盖落款全落在别的文件上。
-/// 所以先按生成的选法（[`crate::fast_model::e3d_model_service::CatalogueFileChoice`]）把设计库分成「目录文件
-/// 宇宙」相同的几组（[`group_libraries_by_catalogue_files`]），每组在自己读的那几份文件上走一遍三步，结果合并。
-/// 全按 MDB 声明的库（绝大多数）走的仍是原来那一份。
 async fn reconcile_published_root_stamps() -> CatalogueReconcile {
     let libraries = match library_catalogue_stamps_on(&SUL_DB).await {
         Ok(libraries) => libraries,
@@ -894,8 +804,6 @@ async fn reconcile_published_root_stamps() -> CatalogueReconcile {
         }
     };
     // 监听限定（GitHub #67）：域外的库本进程不排，它们的落款不进点名 → 收窗 → 反查 → 排工——否则每一拍都为一个
-    // 永远不会排的库收窗、点查上千次，还把它报成「已发布的根落在旧目录上」而一字不提它被限定挡着。
-    // 域外的库只做最便宜的那一步（读它真读的那几份目录文件的头），落后的记进 `behind_out_of_scope`。
     let (libraries, outside) =
         split_libraries_by_watch_scope(libraries, crate::data_interface::watch_scope::admits);
     let recorded = oldest_catalogue_sessions(&libraries);
@@ -903,7 +811,6 @@ async fn reconcile_published_root_stamps() -> CatalogueReconcile {
         return CatalogueReconcile::default();
     }
     // 选法读不到（MDB 成员名单读挂）：每个记在案的目录库这次都是未知——与此前逐库 `latest_source_version`
-    // 全部失败时同一个结论。
     let unknown = |error: String| {
         println!(
             "目录版本核对失败：读不到当前 MDB 的目录文件选法，{} 个记在案的 CATA 库这次都是未知: {error}",
@@ -989,7 +896,6 @@ async fn libraries_behind_outside_scope(
 }
 
 /// 一组目录文件宇宙相同的设计库走一遍点名 → 收窗 → 反查排工（GitHub #47 之前这就是整个核对）。
-/// 目录库读哪份文件：覆盖表里有就是那份副本，没有就是 MDB 声明那份；落款、窗口、排工都只在这组库里。
 async fn reconcile_catalogue_group(
     choice: Arc<crate::fast_model::e3d_model_service::CatalogueFileChoice>,
     overrides: CatalogueFileOverrides,
@@ -1086,19 +992,14 @@ async fn reconcile_catalogue_group(
 }
 
 /// 目录版本核对的三条入口（启动 / sweep / `/update/execute`）共用的串行闸。
-///
 /// 两次核对前后脚跑，第二次会把第一次刚排、还没重算完的根再排一遍（落款仍旧），
-/// 白算一轮；串行之后至多剩「第一次排完、第二次紧跟着又排」这一种，靠任务入队的并集
-/// 同 `(action, target)` 一行收口，不会多出第二行。
 static CATALOGUE_RECONCILE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 数据面依赖刷新自己的串行闸：它与模型面排工互不依赖，但两个刷新彼此不能并跑
-/// （同一窗口两次 Replace/推进 `cata_dependency_state` 是浪费）。从
 /// [`CATALOGUE_RECONCILE_SERIAL`] 里拆出——它带的远端窗口读取不该压住排工闸。
 static DEPENDENCY_REFRESH_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 合并后的下一轮核对请求：保留最近触发上下文与前移库号并集，避免只用布尔位丢失
-/// `trigger` / `advanced` 元信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReconcileRequest {
     origin: String,
@@ -1112,7 +1013,6 @@ impl ReconcileRequest {
         merged.extend(incoming.advanced);
         self.advanced = merged.into_iter().collect();
         // 真实目录文件前移比周期复核更具体：两轮合并时优先保留前移触发的嗓音与点名，
-        // 避免 periodic 把新前移静音掉。
         if self.trigger == "periodic" || incoming.trigger == "catalogue_file_advanced" {
             self.origin = incoming.origin;
             self.trigger = incoming.trigger;
@@ -1121,7 +1021,6 @@ impl ReconcileRequest {
 }
 
 /// 另起任务的目录核对单飞状态（以同步互斥保护，避免双原子位在「清 running 与复检
-/// pending」之间的窗口丢唤醒或并发起两轮任务）。
 #[derive(Default)]
 struct ReconcileCoordinator {
     running: bool,
@@ -1151,8 +1050,6 @@ impl Drop for ReconcileRunningGuard<'_> {
 }
 
 /// sweep / 事件快道的核对触发：至多一轮在飞，在飞期间的触发合并成「下一轮一起核」。
-/// 返回 true = 本轮由调用方这边新起了一轮（调用方记日志用），false = 已合并进
-/// 在飞轮的 pending。
 fn request_reconcile_run(origin: &str, trigger: &'static str, advanced: &[u32]) -> bool {
     request_reconcile_run_with(
         &RECONCILE_COORDINATOR,
@@ -1232,7 +1129,6 @@ pub struct CatalogueReconcileSnapshot {
     /// 谁触发的：sweep 的 origin（`watch` / `reconcile` / `scope-refresh`）或 `update-execute`。
     pub origin: String,
     /// `catalogue_file_advanced` = sweep 看见某个目录库文件的会话前移了；`periodic` = 周期对账
-    /// 那一拍的强制复核（sweep 没看见前移也跑，兜住启动那次反查失败 / 目录文件不在监控目录
     /// 里的形状）；`requested` = 人工 `/update/execute`。
     pub trigger: &'static str,
     /// sweep 观察到前移 / 新出现的目录库号（`periodic` / `requested` 下为空）。
@@ -1253,7 +1149,6 @@ pub struct CatalogueReconcileSnapshot {
     /// 在不限定的进程里跑。没限定时恒空。
     pub behind_out_of_scope_libraries: Vec<u32>,
     /// A3：数据面那一半——已入库依赖行随目录前移的账（候选 = 全部有 `cata_dependency_state` 行的
-    /// 目录库；`refreshed` 空且 `errors` 空 = 这一次没有依赖行要前移）。
     pub catalogue_dependency_refresh:
         crate::data_interface::cata_dependency::CatalogueDependencyRefreshReport,
 }
@@ -1301,9 +1196,6 @@ impl CatalogueReconcileSnapshot {
     }
 
     /// 控制台上的话。周期复核没发现过期库时**一个字不打**（300 s 一拍，打了就是刷屏）；
-    /// 文件前移 / 人工触发那两种总要回一句，哪怕结论是「没有根落在旧目录上」——
-    /// 触发了却没声音，人分不清是没跑还是没事。数据面那一半（A3）真前移了行或有失败时
-    /// 另占一行，不管是哪种触发——安静的一次不出声。
     pub fn banner_lines(&self) -> Vec<String> {
         let origin = &self.origin;
         let mut lines = Vec::new();
@@ -1345,7 +1237,6 @@ impl CatalogueReconcileSnapshot {
             }
         }
         // 域外落后的库（GitHub #67）：周期拍只在本来就要出声时附上一句，安静的那一拍照旧不打；
-        // 文件前移 / 人工触发总说——这一句就是「为什么这个库没被排」的答案。
         if !self.behind_out_of_scope_libraries.is_empty()
             && (self.trigger != "periodic" || !self.stale_catalogue_dbnums.is_empty())
         {
@@ -1411,8 +1302,6 @@ pub enum CatalogueSweepVerdict {
 }
 
 /// 与上一轮观察相比**前移**或**新出现**的目录库（纯函数）。
-///
-/// 只看这一轮观察到的：上一轮见过、这一轮读不到头的库不算前移——读不到是未知，
 /// 而未知不触发任何工作（与 [`crate::data_interface::model_coverage::stale_catalogue_dbnums`] 同一口径）。
 pub(crate) fn catalogue_files_advanced<K: Ord + Clone>(
     previous: Option<&BTreeMap<K, u32>>,
@@ -1430,12 +1319,9 @@ pub(crate) fn catalogue_files_advanced<K: Ord + Clone>(
 }
 
 /// sweep 一轮观察到的目录库文件：`(库号, 文件) → 最新会话`。按**文件**记（GitHub #47）：同号的项目副本
-/// 也在里面——设计库所在项目里有副本时，生成读的就是那份，它前移同样要开一次核对；同一个项目里
-/// extract family 的下层也各占一格，彼此不覆盖。
 pub type ObservedCatalogueFiles = BTreeMap<(u32, PathBuf), u32>;
 
 /// 这一轮 sweep 要不要跑目录核对（纯函数）：第一轮只记观察；看见前移就跑；`force`
-/// （周期对账那一拍）没看见也跑。
 pub(crate) fn catalogue_sweep_verdict<K: Ord + Clone>(
     previous: Option<&BTreeMap<K, u32>>,
     observed: &BTreeMap<K, u32>,
@@ -1460,11 +1346,6 @@ pub(crate) fn catalogue_sweep_verdict<K: Ord + Clone>(
 }
 
 /// 摄入形态 sweep 的收尾（H1 (a)）：记下这一轮在监控目录里看到的每个目录库文件的最新会话，
-/// 与上一轮比；有前移（或 `force`）就**另起任务**跑一次目录版本核对——不在 sweep 里等：
-/// sweep 的 await 睡在看门狗的事件循环上，反查开 MDB 每个设计库要好几秒，等就是积压文件事件。
-///
-/// 只收整面重扫的观察（子集补扫没看其余目录，拿它当全集会把没扫到的库当成消失又出现）。
-/// 返回裁决给调用方写日志。
 pub fn reconcile_catalogue_versions_after_sweep(
     origin: &str,
     observed: ObservedCatalogueFiles,
@@ -1521,12 +1402,6 @@ fn observe_catalogue_files_in(
 }
 
 /// 事件快道的目录观察（[`sweep_changed_files` 的快道路径]）：只并入变了的那几份
-/// 目录文件——按 (库号,文件) 键覆盖对应观察，没扫到的库的观察原样保留（与整面
-/// 重扫的「整体覆写」相对：子集没看其余目录，没资格替它们表态）。
-///
-/// 前移判定与整扫同一谓词：并入后新值高于旧值、或键是新出现的 → 触发一次目录
-/// 版本核对（经 [`request_reconcile_run`] 与 sweep 共用同一条合并通道）。第一轮
-/// 观察表还没有时只播种不触发（启动那次核对另有人负责）。
 pub fn observe_catalogue_files_partial(
     origin: &str,
     observed: &ObservedCatalogueFiles,
@@ -1569,8 +1444,6 @@ async fn reconcile_catalogue_versions_now_with(
 }
 
 /// H1 (a)：sweep 对目录核对的裁决。第一轮只记观察（启动那次核对另有人负责）；此后看见
-/// 任一目录库文件会话前移、或新出现一个目录库，就跑；周期对账那一拍强制跑；读不到头的库
-/// 从观察里消失不算前移。
 #[cfg(test)]
 #[test]
 fn a_sweep_reconciles_catalogues_only_when_a_file_advanced_or_the_tick_forces_it() {
@@ -1742,7 +1615,6 @@ fn the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say() {
 }
 
 /// 逐个过期目录库收窗；收不了的记 `error`，**不**让一个库的失败挡住别的库。
-///
 /// 每窗收在调用方给的那份文件上（GitHub #47：这组设计库生成真读的那份，不一定是 MDB 声明那份）；
 /// `None` = 当前 MDB 里没有这个库的文件。
 fn collect_stale_catalogue_windows(
@@ -1780,14 +1652,9 @@ fn collect_stale_catalogue_windows(
 }
 
 /// 把过期目录库的窗口分成**种子**与**退化库**（2026-09-06 计划 P3 护栏）：
-///
 /// - 窗口收不了（`error`）→ 退化：这一窗变了什么是未知，不是零；
 /// - 导入级窗口（候选超上限、没逐件读）→ 退化：本来就不是精确反查的形状；
 /// - 变动件数 > [`CATALOGUE_CASCADE_SEED_CAP`] → 退化；
-/// - 其余的变动目录件（增 / 改 / 删都算，`build_cata_cascade_plan` 同一口径）进种子。
-///
-/// 零反向表 + 目录内部层种子那一档退化由 [`crate::data_interface::reverse_reference`] 自己判
-/// （退路 (ii)，共识 d-665），不在这里重复。纯函数，单测钉它。
 fn split_catalogue_seeds(
     collected: &[StaleCatalogueWindow],
 ) -> (
@@ -1847,14 +1714,8 @@ fn split_catalogue_seeds(
 }
 
 /// P3 主体：过期目录库的窗口 → 反查 → 排工。返回回执；`None` = 没有过期库。
-///
 /// 反查在阻塞任务里（纯文件 I/O：MDB 每个 CATA / DESI 库开一次、点查反向表、设计库 owner 链
 /// 上卷）。排工只对**库级落款仍在旧目录上**的设计库（ADR-079）：落款已到新目录的库不重排
-/// （`already_current`），限定域外 / 被发布队列阻断的库跳过。退化目录库（窗口级的 + 反查自己判的）
-/// 波及的库把全部根重排；落款仍旧却没被命中的库只排一条盖落款的空任务（`stamp_only`）。
-///
-/// 任何一步没跑成都不中止启动：回执带 `error`、一根不排，受影响的根只剩按需 `ensure` 的目录
-/// 指纹失配兜底——这与 P3 之前的行为逐位相同，只是现在会说出来。
 async fn cascade_stale_catalogue_windows(
     collected: &[StaleCatalogueWindow],
     overrides: &CatalogueFileOverrides,
@@ -1934,9 +1795,6 @@ async fn cascade_stale_catalogue_windows(
 }
 
 /// 反查本体（阻塞）：MDB 成员 → [`crate::data_interface::reverse_reference::SourceDb`]，
-/// 上卷用一份 `DbSet@最新`（设计库都在里面，目录经 locator 解）。
-///
-/// 目录库读哪份文件随这一组（GitHub #47）：`catalogue_files` 里有的读那份副本，其余读 MDB 声明那份。
 fn run_catalogue_cascade(
     service: &crate::fast_model::e3d_model_service::E3dModelService,
     pinned: &BTreeMap<u32, u32>,
@@ -1990,23 +1848,9 @@ struct CatalogueCascadeEnqueue {
 }
 
 /// 把反查命中的根与退化库排成**带明确根名单与库级目录落款的 ModelOnly 任务**（每个设计库一条）。
-///
 /// 「落款仍在旧目录上」是**库级**判据（ADR-079：随 `gen_root` 退役，逐根落款收成每库一份
 /// `dbnum_watermark.model_catalogue_sessions`）：逐个过期目录库 `X → T_X` 问一次
-/// [`libraries_behind_catalogue`]，落款里记着 `X` 且 `session < T_X` 的设计库才是「还落在旧目录上」。
-///
-/// - 命中根所在的库落款仍旧 → 排它（名单随任务）；库落款已到 `T` → `already_current`
-///   （重启前 / 上一次核对已按新目录重算过整库，再排是白算）；
 /// - 退化的目录库（窗口收不了 / 导入级 / 超阈 / 反查自己判的）→ 落款仍旧的库把 `DbSet@T` 上的
-///   **全部**根都排（宁多算不漏算）；
-/// - 落款仍旧、却一根都没被命中的库（反查精确、这个库没被这一窗波及）→ 排一条**只带落款**的
-///   ModelOnly：名单为空，任务什么都不用算，收尾把落款盖到 `T`——不盖的话下次核对又点名它。
-///
-/// 每条任务随身带 [`DiscoveredBatch::catalogue_stamps`]（该库要盖到的 `X → T_X`），成了才盖
-/// （`batch_worker::task_catalogue_stamps`）。任务的目标会话取设计库文件最新（ADR-054：生成时点是
-/// 文件最新），`model_start_sesno` 也取它——规划器于是不开窗，只有名单里的根与账本里还欠着的根进工作单。
-///
-/// 2026-09-10（ADR-071 S4）之前这里写的是 `model_update_pending` 行等空闲轮 drain 领；现在名单随
 /// [`DiscoveredBatch::regen_roots`] 进队列行、随冻结进任务，任务体并进自己的工作单——目录级联与
 /// 别的模型工作一样，是一个 dbnum 任务的事，不是第二条队列。
 async fn enqueue_catalogue_cascade(
@@ -2017,7 +1861,6 @@ async fn enqueue_catalogue_cascade(
 ) -> anyhow::Result<CatalogueCascadeEnqueue> {
     let mut account = CatalogueCascadeEnqueue::default();
     // `libraries` = 这一组设计库的库级落款（GitHub #47：按目录文件分组，窗口的 `T_X` 是这组读的那份文件上的）。
-    // 设计库 → 它要盖到的落款 `X → T_X`（只收落款仍旧的那几个目录库）；退化目录库另记一份。
     let mut behind: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
     let mut behind_degraded: BTreeSet<u32> = BTreeSet::new();
     for item in collected {
@@ -2111,7 +1954,6 @@ async fn enqueue_catalogue_cascade(
         account.stamp_only.push(dbnum);
     }
     // 4. 每个设计库一条 ModelOnly 任务，名单与落款随行。已有排队行就并进去（名单取并集、落款取
-    //    较新），同库任务在跑就接在它后面——都是 `BatchScheduler::enqueue` 的事。
     let project = aios_core::get_db_option().project_name.clone();
     for (dbnum, (version, roots)) in planned {
         let latest = version.sesno as i32;
@@ -2185,8 +2027,6 @@ async fn latest_design_version(
 mod tests {
     use super::*;
 
-    /// P2（2026-09-06 计划）：过期目录库的窗口要在两个出口都进 `/health`，横幅逐库一行，
-    /// 而且收窗只对**过期**库做（S 取记在案的最旧会话、T 取文件最新）——不是对全部记在案的库。
     #[test]
     fn stale_catalogue_windows_reach_both_exits_and_the_banner() {
         // 这棵树 CRLF / LF 混用，`include_str!` 原样带回来；探针按 LF 写，先归一。
@@ -2195,8 +2035,7 @@ mod tests {
         let startup = include_str!("startup_reconcile.rs").replace("\r\n", "\n");
         let inner = startup
             .split_once("async fn reconcile_model_coverage_at_startup_inner()")
-            .expect("inner exists")
-            .1;
+            .expect("inner exists").1;
         for (probe, why) in [
             ("windows: catalogue_windows,", "从核对结果里解构出来"),
             (
@@ -2219,8 +2058,7 @@ mod tests {
             .expect("reconcile exists")
             .1
             .split_once("fn collect_stale_catalogue_windows(")
-            .expect("collector follows")
-            .0;
+            .expect("collector follows").0;
         assert!(
             reconcile.contains("let spans: Vec<(u32, u32, u32, Option<PathBuf>)> = stale"),
             "只对过期库收窗，S/T 各取记在案与这组读的那份文件最新（GitHub #47）: {reconcile}"
@@ -2275,14 +2113,10 @@ mod tests {
             truncated_candidates: truncated,
             reference_tables: vec!["CATR".into()],
         };
-        StaleCatalogueWindow {
-            report: CatalogueWindowReport::from_window(&window),
-            window: Some(window),
-        }
+        StaleCatalogueWindow { report: CatalogueWindowReport::from_window(&window), window: Some(window), }
     }
 
     /// P3 护栏（2026-09-06 计划）：收不了 / 导入级 / 超阈的窗口退化并各说各的原因，其余窗口的
-    /// 变动目录件——增、改、删都算——进种子；退化库的一件都不进种子。
     #[test]
     fn catalogue_seeds_split_degraded_windows_from_seeds() {
         let collected = vec![
@@ -2334,7 +2168,6 @@ mod tests {
     /// 记着 `dbnum = X 且 session < T` 的设计库进名单；落款已到 T 的、记的是别的目录库的、没有落款的都不进。
     /// GitHub #47：设计库按「生成真读的目录文件」分组——AMS `/ALL` 的形状：ACP 的库读 `acp7000`、AMS 的库读
     /// `ams7355`，MDB 声明的是 `ams7000` / `aps7355`；全按声明读的库（SCB）自成一组、覆盖表为空。
-    /// 路径不分大小写比；生成解不出的目录库不进覆盖表（核对里照旧落「读不到」）。
     #[test]
     fn libraries_group_by_the_catalogue_files_their_generation_reads() {
         let file = |name: &str| PathBuf::from(format!(r"D:\proj\{name}"));
@@ -2352,7 +2185,6 @@ mod tests {
         let file_for = |library: u32, catalogue: u32| match (library, catalogue) {
             (7015 | 7022, 7000) => Some(file("acp7000_0001")),
             (8000, 7355) => Some(file("ams7355_0001")),
-            // 同一份文件、大小写不同：不算副本。
             (6003, 7000) => Some(PathBuf::from(r"d:\PROJ\AMS7000_0001")),
             (_, 7016) => None,
             (_, catalogue) => declared(catalogue),
@@ -2390,7 +2222,6 @@ mod tests {
         );
     }
 
-    /// GitHub #47：几组的核对结果并成一份——过期库号取并集、读不到的库号去重计数、窗口挨个接上、反查回执相加。
     #[test]
     fn grouped_reconcile_parts_merge_into_one_report() {
         use crate::data_interface::cata_cascade_window::CatalogueWindowReport;
@@ -2435,8 +2266,6 @@ mod tests {
         assert_eq!(cascade.error.as_deref(), Some("x"));
     }
 
-    /// GitHub #67：库级目录落款先按监听限定分成域内 / 域外；域外的只点名落后的那几个（任一落款 < 该库真读的
-    /// 那份文件最新），读不到最新的目录库是未知、不算落后，回退也不算；没限定时域外为空。
     #[test]
     fn catalogue_stamps_split_by_watch_scope_and_only_behind_outsiders_are_named() {
         let libraries = BTreeMap::from([
@@ -2468,15 +2297,13 @@ mod tests {
         assert!(libraries_behind_any_catalogue(&rolled_back, |_, _| Some(188)).is_empty());
     }
 
-    /// GitHub #67：核对先按监听限定分域再按目录文件分组，域外的库不进收窗 / 反查 / 排工；排工第 3 步不再
     /// 静默跳过被限定挡掉的库；启动复核两个出口都带 `catalogue_behind_out_of_scope`。
     #[test]
     fn the_catalogue_reconcile_scopes_stamps_before_grouping_and_never_skips_silently() {
         let source = include_str!("model_coverage.rs").replace("\r\n", "\n");
         let driver = source
             .split_once("async fn reconcile_published_root_stamps()")
-            .expect("driver exists")
-            .1;
+            .expect("driver exists").1;
         let split = driver
             .find("split_libraries_by_watch_scope(libraries,")
             .expect("域内 / 域外先分开");
@@ -2489,8 +2316,7 @@ mod tests {
             .expect("enqueue exists")
             .1
             .split_once("async fn latest_design_version(")
-            .expect("helper follows")
-            .0;
+            .expect("helper follows").0;
         assert!(
             !enqueue.contains("|| !in_scope(dbnum)")
                 && enqueue.contains("account.libraries_out_of_scope.push(dbnum);"),
@@ -2499,15 +2325,13 @@ mod tests {
         let startup = include_str!("startup_reconcile.rs").replace("\r\n", "\n");
         let inner = startup
             .split_once("async fn reconcile_model_coverage_at_startup_inner()")
-            .expect("inner exists")
-            .1;
+            .expect("inner exists").1;
         assert!(
             inner.matches("catalogue_behind_out_of_scope").count() >= 4,
             "解构、启动横幅、两个出口都要带上它"
         );
     }
 
-    /// 同一行上一个目录库只留最旧的会话；`published_catalogue_sessions_on` 再跨库取最旧。
     #[tokio::test]
     async fn libraries_behind_a_catalogue_are_those_still_stamped_before_its_target() {
         use surrealdb::engine::any::connect;
@@ -2561,14 +2385,9 @@ mod tests {
             libraries_behind_catalogue(&libraries, 7001, 4),
             BTreeSet::from([8000, 8001])
         );
-        assert_eq!(
-            libraries_behind_catalogue(&libraries, 7002, 4),
-            BTreeSet::new(),
-            "没人照过的目录库没有落后的库"
-        );
+        assert_eq!(libraries_behind_catalogue(&libraries, 7002, 4), BTreeSet::new(), "没人照过的目录库没有落后的库");
     }
 
-    /// 模型门与内存判据必须是同一口径：不早于文件最新会话即覆盖，未认领永不覆盖，时刻不比；
     /// ADR-079 之后它只读水位镜像与进程内账本，一行 `gen_root` 都不问。
     #[test]
     fn model_gate_is_monotone_reads_the_watermark_and_the_ledger_only() {
@@ -2577,8 +2396,7 @@ mod tests {
             .expect("model gate exists")
             .1
             .split_once("pub(crate) async fn library_catalogue_stamps_on(")
-            .expect("model gate ends before the stamps reader")
-            .0;
+            .expect("model gate ends before the stamps reader").0;
         assert!(
             body.contains("library_coverage_on(&SUL_DB, dbnum)"),
             "库级覆盖读水位镜像，不再问收据"
@@ -2609,27 +2427,18 @@ mod tests {
         );
     }
 
-    /// Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边：模型覆盖对它们恒真。
     /// `watch_dbnums` 收窄到 SYST 时若照常比文件最新会话，`source_file_of` 只会在
     /// MDB 成员表里扑空、空闲轮每轮报「没有 dbnum N 的库文件」，模型就绪门永不过。
     #[test]
     fn meta_db_types_are_vacuously_covered() {
         for db_type in ["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB"] {
-            assert!(
-                meta_library_is_vacuously_current(db_type),
-                "{db_type} 是 Meta 库，没有模型半边，覆盖恒真"
-            );
+            assert!(meta_library_is_vacuously_current(db_type), "{db_type} 是 Meta 库，没有模型半边，覆盖恒真");
         }
         for db_type in ["DESI", "CATA", "PDS", ""] {
-            assert!(
-                !meta_library_is_vacuously_current(db_type),
-                "{db_type} 有模型半边（或非 Meta），照常按水位比对"
-            );
+            assert!(!meta_library_is_vacuously_current(db_type), "{db_type} 有模型半边（或非 Meta），照常按水位比对");
         }
     }
 
-    /// 同上：`model_coverage_current` 必须先按水位登记的 `db_type` 判 Meta 早退，
-    /// 再碰 `latest_source_version`——顺序反了 Meta 库的源文件解析先炸。
     #[test]
     fn model_gate_early_returns_for_meta_before_source_version() {
         let body = include_str!("model_coverage.rs")
@@ -2638,9 +2447,7 @@ mod tests {
             .expect("model gate exists")
             .1
             .split_once("pub(crate) async fn library_catalogue_stamps_on(")
-            .expect("model gate ends before the stamps reader")
-            .0
-            .to_owned();
+            .expect("model gate ends before the stamps reader").0.to_owned();
         assert!(
             body.contains("DbnumState::read(dbnum)"),
             "Meta 判相读水位登记的 db_type: {body}"
@@ -2663,13 +2470,9 @@ mod tests {
         let source = include_str!("model_coverage.rs");
         let production = source
             .split(concat!("#[cfg(test)]\n", "mod tests"))
-            .next()
-            .expect("production half");
+            .next().expect("production half");
         for forbidden in ["FROM gen_root", "gen_root:", "type::thing('gen_root'"] {
-            assert!(
-                !production.contains(forbidden),
-                "覆盖取数不许再读逐根凭证行: {forbidden}"
-            );
+            assert!(!production.contains(forbidden), "覆盖取数不许再读逐根凭证行: {forbidden}");
         }
     }
 
@@ -2677,7 +2480,6 @@ mod tests {
     async fn request_reconcile_run_coalesces_inflight_triggers_and_never_runs_two_at_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::sync::Notify;
-
         static COORD: Mutex<ReconcileCoordinator> = Mutex::new(ReconcileCoordinator {
             running: false,
             pending: None,
@@ -2723,7 +2525,6 @@ mod tests {
                 }
             }
         };
-
         assert!(request_reconcile_run_with(
             &COORD,
             "watch",
@@ -2734,7 +2535,6 @@ mod tests {
         first_entered.notified().await;
 
         // 在飞期间先后合并三条触发（含 periodic 与另一组 advanced dbnum）：
-        // 返回 false、只并成一轮重跑、且保留前移嗓音与 [7001, 7002] 并集。
         assert!(!request_reconcile_run_with(
             &COORD,
             "watch",
@@ -2769,11 +2569,7 @@ mod tests {
             log,
             vec![
                 ("watch".to_string(), "catalogue_file_advanced", vec![7000]),
-                (
-                    "watch".to_string(),
-                    "catalogue_file_advanced",
-                    vec![7001, 7002]
-                ),
+                ("watch".to_string(), "catalogue_file_advanced", vec![7001, 7002]),
             ]
         );
         assert!(!COORD.lock().unwrap().running);
@@ -2783,7 +2579,6 @@ mod tests {
     #[tokio::test]
     async fn request_reconcile_run_never_loses_wakeups_or_overlaps_under_concurrent_triggers() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-
         static COORD: Mutex<ReconcileCoordinator> = Mutex::new(ReconcileCoordinator {
             running: false,
             pending: None,
@@ -2794,9 +2589,6 @@ mod tests {
         let last_seen = Arc::new(AtomicUsize::new(0));
         let latest_submitted = Arc::new(AtomicUsize::new(0));
 
-        // 并发制造大量触发，交叉在每一轮即将结束的窗口里，验证：
-        // 1. 任何时刻并发在飞 <= 1；
-        // 2. 最后一次提交的编号一定被最后一轮观测到（不丢唤醒）。
         let mut handles = Vec::new();
         for i in 1..=40usize {
             let active = active.clone();
@@ -2842,7 +2634,6 @@ mod tests {
         })
         .await
         .expect("coordinator drains cleanly");
-
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
         assert_eq!(last_seen.load(Ordering::SeqCst), 40);
     }
@@ -2851,7 +2642,6 @@ mod tests {
     async fn request_reconcile_run_recovers_running_flag_after_panic() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::sync::Notify;
-
         static COORD: Mutex<ReconcileCoordinator> = Mutex::new(ReconcileCoordinator {
             running: false,
             pending: None,
@@ -2878,7 +2668,6 @@ mod tests {
                 }
             }
         };
-
         assert!(request_reconcile_run_with(
             &COORD,
             "watch",
@@ -2896,7 +2685,6 @@ mod tests {
         })
         .await
         .expect("panic guard clears running flag");
-
         assert!(request_reconcile_run_with(
             &COORD,
             "watch",
@@ -2920,7 +2708,6 @@ mod tests {
         let f7001 = PathBuf::from("ams7001_0001");
         let f7002 = PathBuf::from("ams7002_0001");
 
-        // 第一轮只播种，不触发。
         let first = BTreeMap::from([((7000, f7000.clone()), 10), ((7001, f7001.clone()), 20)]);
         assert_eq!(
             observe_catalogue_files_in(&mut state, &first),
@@ -2932,18 +2719,12 @@ mod tests {
         assert_eq!(
             observe_catalogue_files_in(&mut state, &partial_adv),
             (
-                CatalogueSweepVerdict::Run {
-                    trigger: "catalogue_file_advanced"
-                },
+                CatalogueSweepVerdict::Run { trigger: "catalogue_file_advanced" },
                 vec![7000]
             )
         );
-        assert_eq!(
-            state.observed.as_ref().unwrap().get(&(7001, f7001.clone())),
-            Some(&20)
-        );
+        assert_eq!(state.observed.as_ref().unwrap().get(&(7001, f7001.clone())), Some(&20));
 
-        // 再扫到 7001 仍是 20：没前移也不触发。
         let partial_same = BTreeMap::from([((7001, f7001.clone()), 20)]);
         assert_eq!(
             observe_catalogue_files_in(&mut state, &partial_same),
@@ -2955,17 +2736,13 @@ mod tests {
         assert_eq!(
             observe_catalogue_files_in(&mut state, &partial_new),
             (
-                CatalogueSweepVerdict::Run {
-                    trigger: "catalogue_file_advanced"
-                },
+                CatalogueSweepVerdict::Run { trigger: "catalogue_file_advanced" },
                 vec![7002]
             )
         );
         assert_eq!(state.observed.as_ref().unwrap().len(), 3);
     }
 
-    /// GitHub #168（第 1 点）：持久库回读是冷重启兜底手段，查询报错时不得用 `?` 让整次判定失败；
-    /// 已由库级承诺或进程账本判出的命中根照常保留，未命中内存缓存的根按「不算当前」处理，整体正常返回。
     #[tokio::test]
     async fn durable_fallback_query_error_preserves_memory_hits_and_treats_misses_as_not_current() {
         use crate::data_interface::model_root_ledger::{RootEntry, RootOutcome, parse_root};
@@ -3029,11 +2806,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(
-            queried_roots,
-            vec![cold_miss_parsed],
-            "只有内存未命中且无悬着失败的根才去查持久库"
-        );
+        assert_eq!(queried_roots, vec![cold_miss_parsed], "只有内存未命中且无悬着失败的根才去查持久库");
         assert_eq!(
             current,
             HashSet::from([lib_hit_root.to_owned(), ledger_hit_root.to_owned()]),
@@ -3041,9 +2814,7 @@ mod tests {
         );
     }
 
-    /// GitHub #168（第 2 点）：外层根停在旧会话 10，内层嵌套子根单独按需重建到会话 20；
     /// `anc CONTAINS <外层根>` 同时命中两者的行，回读必须取保守最小值 10，不能拿子根的 20
-    /// 把外层旧根误判成已追平到 20。
     #[tokio::test]
     async fn nested_child_root_newer_sesno_does_not_mark_stale_outer_root_current() {
         use crate::data_interface::generation_root::refno_to_e3d;
@@ -3101,20 +2872,14 @@ mod tests {
         .expect("seed rows")
         .check()
         .expect("check seed");
-
         let sesnos = durable_roots_model_sesnos_on(&db, &[outer, inner, outer_tube_only, inner_tube_branch])
             .await
             .expect("query durable sesnos");
         assert_eq!(sesnos.get(&outer), Some(&10), "外层根保守版本应停在 10");
         assert_eq!(sesnos.get(&inner), Some(&20), "内层子根版本应为 20");
-        assert_eq!(
-            sesnos.get(&outer_tube_only),
-            Some(&10),
-            "管身表上外层根同样不能被子分支的 20 冒充"
-        );
+        assert_eq!(sesnos.get(&outer_tube_only), Some(&10), "管身表上外层根同样不能被子分支的 20 冒充");
         assert_eq!(sesnos.get(&inner_tube_branch), Some(&20));
 
-        // 走完整的缓存当前判定：目标会话 20 下，内层子根当前，外层旧根不当前；目标会话 10 下两者都当前。
         let libraries = BTreeMap::from([(7997, None)]);
         let current_at_20 = judge_generation_roots_cache_current_with(
             vec![
@@ -3137,7 +2902,6 @@ mod tests {
             HashSet::from(["24383/200".to_owned()]),
             "目标会话 20 下外层旧根不能被子根的新版本误判成已追平"
         );
-
         let current_at_10 = judge_generation_roots_cache_current_with(
             vec![
                 ("24383/100".to_owned(), 7997, 10),

@@ -1,3 +1,28 @@
+## 2026-12-06
+
+### 后端升至 0.1.62、部署面板/代理升至 0.1.14 (Web 0.3.6)、stack 升至 0.5.5（`20261206-0.1.62-r22`）
+
+- **后端 (`aios-database` 0.1.62 / `aios-server` 0.1.62)**：
+  - 将服务二进制与 HTTP/WS 路由入口彻底独立为工作区 crate `aios-server`，将各类离线探针收口迁移至 `tools/aios-probes`，并把核心超大模块（`e3d_model_service`、`increment_manager`、`manual_update`、`batch_worker`、`model_db_adapter`、`window_root_plan`、`room_recompute` 等）拆分为清晰的职责子模块，消除单文件超 5,000 行膨胀。
+  - 完成全仓代码瘦身 21.08%（545,013 → 430,148 行，净削减 114,865 行）：退役 `legacy_model` / `legacy_diagnostics` 与 0 引用历史探针、清理死代码及 191 个一次性手工 `#[ignore]` 探针、精简超长历史注释、收敛 `aios-rule-check` 共享测试夹具及静态规则表构造器；增量编译检查（Bench A）提速至 0.80s、运行时探针与全套测试保持零退化。
+- **部署面板与代理 (`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 0.1.14，`web-vue` 0.3.6)**：
+  - 桌面端与内嵌 Web 控制台更新日志及实时版本对照基线同步升级至 `20261206-0.1.62-r22`。
+- **部署入口 (`stack` 0.5.5)**：
+  - 对齐 `aios-database 0.1.62` 与 `deploy-dash 0.1.14` 发布基线，更新版本号至 `0.5.5`。
+
+## 2026-12-05
+
+### 后端升至 0.1.61、部署面板/代理升至 0.1.13 (Web 0.3.5)、stack 升至 0.5.4（`20261205-0.1.61-r21`）
+
+- **后端 (`aios-database` 0.1.61 / `aios_core @ 272c21b4`)**：
+  - 完成 10 个独立工作区子 crate（`aios-relay`、`aios-mbd`、`aios-review`、`aios-rule-check`、`aios-rvm-check`、`aios-mesh-tessellate`、`aios-surface-clearance`、`aios-scosel`、`aios-db-hex`、`aios-e3d-record`）拆分与无环单向依赖分层，移除根 crate 已退役模块与冗余代码。
+  - 合并 SurrealQL `schema(v5)` 与规则校验套件 PR #522-#529（脏锥增量重算、版本化规则包治理、Waiver DB 豁免库与 BCF 3D 视点、精确表面距复核与就绪度自检）。
+  - 适配 `e3d-io v0.8.0`（`ParamEnv::lookup_parameter_attribute` 与 `rejects_direction_angle_source`）与 `e3d-model v0.1.32`，并配套 `plant3d-web 0.2.13` 联调验证与离线包发布。
+- **部署面板与代理 (`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 0.1.13，`web-vue` 0.3.5)**：
+  - 接入规则校验总览与治理协议/页面（PR #526），桌面端与内嵌 Web 控制台同步升级至 `20261205-0.1.61-r21` 基线并同步 `e3d-io` 至 `0.8.0`。
+- **部署入口 (`stack` 0.5.4)**：
+  - 对齐 `aios-database 0.1.61` 与 `deploy-dash 0.1.13` 发布基线，更新版本号至 `0.5.4`。
+
 ## 2026-12-04
 
 ### 后端升至 0.1.60、部署面板/代理升至 0.1.12 (Web 0.3.4)、stack 升至 0.5.3（`20261204-0.1.60-r20`）

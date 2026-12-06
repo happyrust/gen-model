@@ -1,22 +1,8 @@
 //! 强制范围重生成的未完成留痕 `model_scope_regen`（issue #59 根因 2）。
-//!
 //! 右键「重新生成模型」= 先删后生成（`on_demand_model::clear_model_scope`）。摄入形态下那一删动的
 //! 是库 + 投影 + 账本，而模型面唯一的持久事实 `dbnum_watermark.model_sesno` 不跟着退：进程死在
-//! 「删完、还没生成完」之间，重启后水位说这个库已追平、账本是空的，没有哪条恢复路知道这片范围
-//! 被删过，洞会一直留到有人再点一次。这一行就是那一删的持久留痕：
-//!
-//! - 清理**之前**落（[`begin`]），落不下来就不清、请求整体失败；
 //! - 范围内每一根都生成成功、且 write-behind 确认这些根已落盘，才删（[`settle`]）。删按 `run_id`
-//!   比对：删之前又来了一轮强制重生成的，旧一轮的确认删不掉新一轮的行；
 //! - 有根没成：行留着，`last_error` 记最近一次的失败摘要；此后同一范围的 `force = false` 请求
-//!   （客户端补齐、人再点一次）全部成功一样删得掉（[`adopt`]）；
-//! - 启动就绪之后对残留的每一行以 `force = false` 续跑同一范围（[`resume_pending`]）；
-//! - 「清理模型」显式清掉的范围，连同被它覆盖的留痕一并撤掉（[`discard_covered_by`]），续跑不把它
-//!   生成回来。
-//!
-//! 它不是模型面的第二份真值（ADR-072 D5 退掉的那类逐根 pending 行）：不进规划、不拦水位、不参与任何
-//! 「已追平」判据，只回答「哪个范围被先删了、还没补回来」。只写内存与读透两种形态不落这一行——
-//! 它们的清理不删权威库。进程内另有一份同内容的登记表：`/health` 与按需请求只读它，不为此读库。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,7 +70,7 @@ pub(crate) struct ScopeRun {
 
 /// `/health.model_scope_regen`：进程内登记表的读数，不读库。
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ScopeRegenHealth {
+pub struct ScopeRegenHealth {
     /// 还没补回来的范围数。
     pub pending: usize,
     /// 启动续跑走到哪了；`null` = 本进程没起续跑（读透形态，或服务还没起来）。
@@ -103,7 +89,7 @@ fn set_resume_state(state: &'static str) {
     *RESUME_STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
 }
 
-pub(crate) fn health_snapshot() -> ScopeRegenHealth {
+pub fn health_snapshot() -> ScopeRegenHealth {
     let registry = registry();
     ScopeRegenHealth {
         pending: registry.len(),
@@ -205,7 +191,6 @@ pub async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<PendingScope>>
 }
 
 /// 强制重生成清理之前落行（只在摄入形态调）。同一范围已有一行（上一轮没收尾）就接着用：换上这一轮
-/// 的 `run_id`，其余沿用——这片范围从那时起就没补齐过。
 pub(crate) async fn begin(requested: RefnoEnum, root_count: usize) -> anyhow::Result<ScopeRun> {
     let run = ScopeRun {
         refno: requested.to_pdms_str(),
@@ -242,7 +227,6 @@ fn register(run: &ScopeRun, root_count: usize) {
 }
 
 /// `force = false` 的同一范围请求接手一行：只接**没有一轮在跑**的（启动读回的、或上一轮已收口却没删成的）。
-/// 在跑的那一轮清理可能还没做完，此刻判出的「凭证当前」替它作不了证。
 pub(crate) fn adopt(requested: RefnoEnum) -> Option<ScopeRun> {
     let refno = requested.to_pdms_str();
     let registry = registry();
@@ -275,7 +259,6 @@ fn forget_run(run: &ScopeRun) {
 }
 
 /// 一轮跑完的收口。每一根都成了 → 后台等这些根落盘，全部确认了才删行；有根没成 / 整轮报错 → 行留着、
-/// 记下失败摘要。
 pub(crate) async fn settle(run: ScopeRun, outcome: Result<&OnDemandModelResult, &anyhow::Error>) {
     release(&run);
     match outcome {
@@ -417,8 +400,7 @@ pub fn install_loaded(rows: Vec<PendingScope>) {
 }
 
 /// 启动续跑上一进程没补齐的范围：读回全部留痕 → 等就绪 → 逐个以 `force = false` 跑同一范围（凭证当前的
-/// 根直接命中，只补删掉没生成回来的），成了由 [`settle`] 删行。一次一个范围，不与按需请求抢并发。
-pub(crate) async fn resume_pending(mgr: Arc<AiosDBManager>, tree: DirectTreeProvider) {
+pub async fn resume_pending(mgr: Arc<AiosDBManager>, tree: DirectTreeProvider) {
     if crate::options::data_face().is_read_through() {
         return;
     }
@@ -571,7 +553,6 @@ fn scope_element_is_gone(error: &anyhow::Error) -> bool {
 }
 
 /// 与 `/model/generate` 同一组门：初始化门放行生成、房间参照模型在位（房间归属开着时）；另等启动凭证
-/// 复核落地——它排的 ModelOnly 窗口先认领各库的缺口，续跑补的是那之外被先删的洞。
 async fn wait_until_ready() {
     let coordinator = super::initialization_phase::InitializationCoordinator::global();
     loop {
@@ -624,7 +605,6 @@ mod tests {
             !begin.contains("last_error"),
             "新一轮不抹掉上一轮的失败摘要: {begin}"
         );
-
         let failure = render_failure(
             &run("24384/1234", "r1"),
             "第一行\n  第二行 'quoted' \\ back",
@@ -643,8 +623,6 @@ mod tests {
         );
     }
 
-    /// 留痕只归认领它的那一轮：后来的一轮换了身份，旧一轮迟到的失败与确认都碰不到它；收口删掉之后，
-    /// 迟到的失败也不会把行造回来。
     #[tokio::test]
     async fn only_the_run_that_owns_the_row_can_settle_it() {
         let db = database("ownership").await;
@@ -699,7 +677,6 @@ mod tests {
         );
     }
 
-    /// 在跑的那一轮别人不接手；它收口之后（不论成败）才可接手。登记表的摘除同样只认这一轮。
     #[test]
     fn a_scope_is_adoptable_only_after_its_run_has_settled() {
         let requested = RefnoEnum::from("6913/1");
@@ -730,7 +707,6 @@ mod tests {
         assert!(!registry().contains_key(&refno));
     }
 
-    /// 启动读回的行一律可接手；本进程已有一轮认领了同一范围的，以它为准。
     #[test]
     fn loaded_rows_are_adoptable_but_never_override_a_run_in_this_process() {
         let live = ScopeRun {
@@ -764,15 +740,13 @@ mod tests {
         });
     }
 
-    /// 续跑与按需请求同一组门、同一条生成路径，且只用 `force = false`——续跑不再删一遍。
     #[test]
     fn the_startup_resume_waits_for_readiness_and_never_forces() {
         let source = include_str!("model_scope_regen.rs");
         let production = source.split_once("#[cfg(test)]").expect("tests follow").0;
         let resume = production
-            .split_once("pub(crate) async fn resume_pending(")
-            .expect("resume exists")
-            .1;
+            .split_once("pub async fn resume_pending(")
+            .expect("resume exists").1;
         let ready = resume.find("wait_until_ready().await").expect("等就绪");
         let run = resume
             .find("resume_one(&mgr, &tree, &refno)")
@@ -786,8 +760,7 @@ mod tests {
         assert!(!production.contains("clear_model_scope("), "续跑不删");
         let gate = production
             .split_once("async fn wait_until_ready()")
-            .expect("gate")
-            .1;
+            .expect("gate").1;
         for required in [
             "startup_reconcile_pending()",
             "require_model_generation()",

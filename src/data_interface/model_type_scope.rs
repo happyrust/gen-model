@@ -1,40 +1,10 @@
 //! 模型增量类型限定：`DbOption.toml` 的 `model_incremental_types` 与环境变量
 //! `AIOS_MODEL_INCREMENTAL_TYPES=BRAN,EQUI`。
-//!
 //! 它只干一件事：把**模型生成的消费**圈到指定类型的生成根。这道门今天只有一个调用点——
 //! 初始化路（`dbnum_initialize::model_half_inner`）按 [`admits`] 把枚举出来的根分成放行 /
-//! 暂扣两堆，暂扣的一根不生成。**增量路没有这道门**：数据窗口规划出来的工作项不看名单、
-//! 全部交给任务生成，所以窗口回执里也没有「本窗 N 个根暂扣」那一句——它曾经是
-//! `window_plan_notice`，报的是一件实际没发生的事，2026-09-15 删掉。数据增量（窗口收集、
-//! `pe` / `ATT_*` 写回、水位推进）一律照旧；`Transform`（noun 为空）、`CascadeExpand`、
-//! `PostRegenAabb` 与房间任务不受限。
-//!
-//! # 为什么是消费门，不是计划门
-//!
-//! 直觉的做法是在规划器里把名单外的根从 `work_items` 里摘掉。那是错的：暂扣的根没生成，
-//! 这一版的根就没有「全部落库」，任务收尾不盖 `model_sesno`（`task_end` 守着 `all_roots_ok`），
 //! 下一窗 / 重启的启动核对按水位缺口把它重排（ADR-079：库里没有逐根的行可标 stale，水位不盖
-//! 就是它在库里的全部说法）。摘掉工作项 = 假装这一窗没有它 = 水位照盖 = 给陈旧几何盖新章，
-//! 而且此后没有任何路径会回补它。留下工作项、只是不领取，水位就守住了这个根：名单一撤就照常
-//! 消费。这与 `model_incremental = false`「只停消费、不删 durable 工作」是同一条纪律。
-//!
-//! # 与别的限定的分界
-//!
 //! | | `model_incremental_types` | `watch_dbnums` | `delivery_unit_types` |
-//! |---|---|---|---|
-//! | 圈的是什么 | 模型消费按**类型** | 数据批次与模型工作单按**库** | 生成根**怎么选**（哪些 noun 是 MDU） |
-//! | 动不动数据面 | 不动 | 动（数据批次只收域内库） | 不动 |
-//! | 名单外的根 | 行留在队列里不领取 | 行留在队列里不领取 | 不存在「名单外」：它改变的是根的归并 |
-//!
-//! 三者互不代替：`delivery_unit_types = ["BRAN","EQUI"]` 会让 HANG 底下的变化上溯到
-//! ZONE 级正常颗粒去生成，而本键让 HANG 的根照常选出、照常入队、只是不生成。
-//!
-//! # 有多大声
-//!
 //! 与 `watch_dbnums` 同一套护栏（它们的形状一样，坑也一样——配置里的名单能躺一个月）：
-//! 启动横幅、`/health` 的 `model_incremental_types` 栏、每份 preview / execute 回执的
-//! `warnings`（[`mode_notice`]）、初始化路暂扣根数的那一行日志、worker 空闲轮首次一句。
-//! 每一句都点名 [`MODEL_TYPE_CONFIG_KEY`] 与来源。
 
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
@@ -84,21 +54,14 @@ fn state() -> MutexGuard<'static, TypeScopeState> {
 /// [`super::watch_scope::test_guard`]：几个限定域都是进程级状态，同一批用例可能
 /// 都要碰，各持一把锁必然出现锁序问题。
 #[cfg(test)]
-pub(crate) fn test_guard() -> MutexGuard<'static, ()> {
-    super::debug_scope::test_guard()
-}
+pub(crate) fn test_guard() -> MutexGuard<'static, ()> { super::debug_scope::test_guard() }
 
 /// 生效的名单与它的来源。空表 = 没限定。
-///
-/// 只装载一次并记住：配置本身是 `OnceLock` 缓存的，这里再缓存一层是为了让来源
-/// （[`Origin`]）与取值同生共死——回执里说「来自配置」的那一刻，判定用的必须就是
-/// 那份配置值。
 pub fn resolved() -> (Vec<String>, Origin) {
     if let Some(resolved) = state().resolved.clone() {
         return resolved;
     }
     // 装载在锁外做：它要读文件并初始化 `options` 那边的 `OnceLock`，不该嵌在本模块
-    // 的锁里制造锁序问题。
     let (types, from_env) = crate::options::model_incremental_types_resolved();
     let origin = if from_env {
         Origin::Env
@@ -109,22 +72,14 @@ pub fn resolved() -> (Vec<String>, Origin) {
 }
 
 /// 生效的类型名单（已 trim + 大写 + 去重）。空表 = 不限类型。
-pub fn nouns() -> Vec<String> {
-    resolved().0
-}
+pub fn nouns() -> Vec<String> { resolved().0 }
 
 /// 本进程是否处于模型类型限定模式。
-pub fn active() -> bool {
-    !nouns().is_empty()
-}
+pub fn active() -> bool { !nouns().is_empty() }
 
 /// 这个类型的生成根允不允许被本进程生成 / 清理。
-///
 /// **未限定时恒为 `true`**：没写配置、没给环境变量，判定就必须与本特性引入前逐位相同。
-/// **noun 未知（空串）时也放行**：挡不准的东西不挡——静默漏做比多做一次贵得多。
-pub fn admits(noun: &str) -> bool {
-    admits_with(&nouns(), noun)
-}
+pub fn admits(noun: &str) -> bool { admits_with(&nouns(), noun) }
 
 /// [`admits`] 的纯函数形态：名单显式传入，不碰进程级状态，用例不必先装载配置。
 pub fn admits_with(allowed: &[String], noun: &str) -> bool {
@@ -137,9 +92,6 @@ pub fn admits_with(allowed: &[String], noun: &str) -> bool {
 }
 
 /// 被类型限定暂扣的根，说给人听的理由。
-///
-/// 必含 [`MODEL_TYPE_CONFIG_KEY`] 与来源，且与监听限定、MDB 范围判定那几句无交集
-/// ——三句话长得一样，就是 issue #10 本身。
 pub fn held_reason(noun: &str) -> String {
     let (types, origin) = resolved();
     format!(
@@ -151,7 +103,6 @@ pub fn held_reason(noun: &str) -> String {
 }
 
 /// 进每一份 preview / execute 回执 `warnings`、启动横幅与 `/health` 的声明。
-///
 /// 未限定时返回 `None`，回执一个字都不多。
 pub fn mode_notice() -> Option<String> {
     let (types, origin) = resolved();
@@ -169,9 +120,7 @@ pub fn mode_notice() -> Option<String> {
 }
 
 /// `BRAN,EQUI`——回执与日志里的名单写法。
-pub fn render_nouns(nouns: &[String]) -> String {
-    nouns.join(",")
-}
+pub fn render_nouns(nouns: &[String]) -> String { nouns.join(",") }
 
 #[cfg(test)]
 pub(crate) fn set_types_for_tests(types: Vec<String>, origin: Origin) {
@@ -188,11 +137,8 @@ pub(crate) fn clear_for_tests() {
 mod tests {
     use super::*;
 
-    fn owned(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
+    fn owned(values: &[&str]) -> Vec<String> { values.iter().map(|value| value.to_string()).collect() }
 
-    /// 拿下串行闸并清空进程级状态；闸随返回值的生命周期持有到用例结束。
     #[must_use]
     fn fresh() -> MutexGuard<'static, ()> {
         let lease = test_guard();
@@ -213,23 +159,17 @@ mod tests {
         clear_for_tests();
     }
 
-    /// 名单只放行自己的成员；noun 大小写不敏感；**空 noun 放行**——老规划器的
-    /// Transform / DeleteCleanup 行不带 noun，挡不准的不挡。
     #[test]
     fn a_type_scope_admits_only_its_members_and_never_blocks_unknown_nouns() {
         let _lease = fresh();
         set_types_for_tests(owned(&["BRAN", "EQUI"]), Origin::Config);
         assert!(admits("BRAN") && admits("EQUI") && admits("bran"));
         assert!(!admits("HANG") && !admits("SUPPO") && !admits("PANE"));
-        assert!(
-            admits("") && admits("  "),
-            "noun 未知的行不得被类型限定挡下"
-        );
+        assert!(admits("") && admits("  "), "noun 未知的行不得被类型限定挡下");
         assert!(active());
         clear_for_tests();
     }
 
-    /// 纯函数形态与进程级判定必须是同一口径——SQL 谓词那侧用的是它。
     #[test]
     fn the_pure_predicate_matches_the_process_level_one() {
         let allowed = owned(&["BRAN"]);
@@ -240,7 +180,6 @@ mod tests {
     }
 
     /// 来源必须进回执与理由：配置里的名单可能是一个月前写的，环境变量的是这一次的
-    /// 意图，两者该做的处置完全不同。
     #[test]
     fn every_announcement_names_where_the_narrowing_came_from() {
         let _lease = fresh();
@@ -259,7 +198,6 @@ mod tests {
         clear_for_tests();
     }
 
-    /// 类型限定的理由不许借用监听限定或 MDB 范围判定的措辞，也必须说清数据增量不受影响。
     #[test]
     fn the_type_holdback_has_a_voice_of_its_own() {
         let _lease = fresh();
@@ -267,14 +205,8 @@ mod tests {
         let reason = held_reason("HANG");
         assert!(reason.contains(MODEL_TYPE_CONFIG_KEY), "{reason}");
         assert!(reason.contains("数据增量不受影响"), "{reason}");
-        assert!(
-            !reason.contains("不在本期执行范围"),
-            "类型限定不得借用范围判定的措辞: {reason}"
-        );
-        assert!(
-            !reason.contains(super::super::watch_scope::WATCH_CONFIG_KEY),
-            "类型限定不得借用监听限定的措辞: {reason}"
-        );
+        assert!(!reason.contains("不在本期执行范围"), "类型限定不得借用范围判定的措辞: {reason}");
+        assert!(!reason.contains(super::super::watch_scope::WATCH_CONFIG_KEY), "类型限定不得借用监听限定的措辞: {reason}");
         clear_for_tests();
     }
 }

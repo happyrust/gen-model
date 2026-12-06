@@ -1,10 +1,8 @@
 //! 校审域 · 批注确认记录（`/api/review/records*`）。
-//!
 //! 旧端 `src/web_api/review_api.rs`「确认记录 CRUD」段逐字搬入：按 (form_id, current_node, operator_id)
 //! 槽位幂等落盘的确认快照（含尺寸标注文档版本 CAS）、按任务查询、单条删除、按任务清空。
 //! 写入确认记录时同步刷新独立批注状态表（[`super::annotation_state`]）。
 //! 鉴权：`review_auth_middleware` 压在本模块全部路由之上。
-//! 文件归 T2（`docs/plans/2026-09-12-review-backend-port-plan.md` §5）。
 
 use axum::{
     Json, Router,
@@ -23,9 +21,7 @@ use super::annotation_state::sync_annotation_states_from_snapshot;
 use super::auth::{REVIEW_AUTH_CONFIG, TokenClaims, review_auth_middleware};
 use super::common::*;
 
-// ============================================================================
 // Routes
-// ============================================================================
 
 /// 确认记录路由（旧端 `create_review_api_routes` 的「确认记录 CRUD（修复路由冲突）」段）。
 pub fn routes<S>() -> Router<S>
@@ -52,9 +48,7 @@ where
         ))
 }
 
-// ============================================================================
 // 快照归一化 / 槽位 id / 尺寸标注文档版本
-// ============================================================================
 
 pub(super) fn json_scalar_to_string(value: &Value) -> String {
     match value {
@@ -178,8 +172,6 @@ pub(super) struct DimensionDocumentVersionConflict {
 }
 
 /// 尺寸文档是单据级的：前端按单据号生成 documentId，取按任务读回的记录里版本最高的一份作基线。
-/// 所以基线和单据上最新的版本（`form_latest_version`）比，而不是只和本节点本人槽位里的那份（`existing_version`）比。
-/// Update 的 `base_version` 仍是本槽位的版本，供写语句核对这一行在预检查之后没有被改。
 pub(super) fn plan_dimension_document_version(
     record_exists: bool,
     existing_version: Option<u64>,
@@ -208,9 +200,7 @@ pub(super) fn plan_dimension_document_version(
     })
 }
 
-// ============================================================================
 // Handlers - 确认记录 CRUD
-// ============================================================================
 
 /// 确认记录数据
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,7 +230,6 @@ pub struct ConfirmedRecordData {
     #[serde(default)]
     pub note: String,
     /// 校审模型版本上下文（前端按它防串版本确认）。后端原样落盘并在响应里回显——
-    /// 前端把「写了但没回显」当保存失败，所以不能只收不返。
     /// 注意：SurrealDB 存对象会抹掉值为 NONE 的键（如 `dbnum:null`），透传保真只能存字符串。
     #[serde(default)]
     pub model_context: Option<serde_json::Value>,
@@ -272,7 +261,6 @@ pub struct ConfirmedRecordWithMeta {
     #[serde(default)]
     pub operator_id: String,
     /// 写入时随记录落盘的模型版本上下文 / 净距快照，读时原样回显（前端回执比对依赖）。
-    /// 库里存的是 JSON 字符串（见 model_context 透传注释），读出时解回对象。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_context: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,7 +305,6 @@ pub(super) struct ReviewRecordRow {
     pub(super) snapshot_hash: Option<String>,
     /// 透传字段在库里存 JSON 字符串：SurrealDB 会抹掉对象里值为 NONE 的键
     /// （`{dbnum:null}` → `{}`），前端 key 比对会判丢字段，只能整段存字符串保真。
-    /// 兼容旧行：曾按对象落盘的行读出的是 Object，照常回显。
     #[serde(default)]
     pub(super) model_context: Option<serde_json::Value>,
     #[serde(default)]
@@ -391,9 +378,6 @@ fn authorize_record_mutation(
 }
 
 /// 与流程变更写同一任务行，避免预检查后节点/负责人/修订号变化仍落盘。
-/// guard 与记录变更在同一事务内执行；失败时连 record_write_revision 一并回滚。索引 3 是记录语句结果。
-/// 带尺寸文档的写入（`$check_dimension_version`）在同一事务里再核对单据最新版本仍等于基线，
-/// 两个节点同时保存时不会拿到同一个新版本号。
 fn guarded_record_mutation_sql(body: &str) -> String {
     format!(
         r#"
@@ -953,7 +937,6 @@ pub(super) async fn create_record(
     // 语句级失败不再被吞：`await_review_query` 回 Ok 只说明这条查询发出去了，语句自己
     // 的错误要 `take(0)` 才交出来——旧写法 `unwrap_or_default()` 把它压成空结果，于是
     // 写冲突一律显示成「数据库未返回确认记录」，真因看不见（RUS-244 驳回前保存就是这么
-    // 丢的）。顺带按 SurrealDB 乐观事务的口径重试冲突：失败的写没有落库，重跑是安全的。
     let write_outcome =
         crate::host::retry_surreal_write_operation("review.records.write", || {
             let db = &db;
@@ -1285,7 +1268,6 @@ pub(super) async fn get_records_by_task(Path(task_id): Path<String>) -> impl Int
 /// `delete_record` 的语句。旧端原文 `DELETE [type::record('review_records', $id)]`（数组目标）
 /// 只有旧端 3.x fork 的解析器认；本仓 2.1.4 fork 报 ``Unexpected token `[` ``，整条 500——
 /// 改为单记录目标，语义相同（2026-09-13 R5 复核，护栏 `tests::delete_record_sql_removes_exactly_that_row`）。
-///
 /// 构造子也换了：本仓 2.1.4 fork 的 `type::record` 是**值在前、表在后**，写成
 /// `type::record('review_records', $id)` 会把表名当值、把 id 当表，运行时报
 /// ``ConvertTo { from: Strand("review_records"), into: "record<`rec-a`>" }``。
@@ -1459,23 +1441,14 @@ pub(super) async fn clear_records_by_task(
     remove_records_for_actor(claims, Some(task_id), None).await
 }
 
-// ============================================================================
 // Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        Router,
-        body::{self, Body},
-        http::{Request, StatusCode},
-        routing::get,
-    };
+    
     use serde_json::json;
     use tower::ServiceExt;
-
-    use crate::auth::TokenClaims;
 
     async fn probe_db(db_name: &str) -> surrealdb::Surreal<surrealdb::engine::any::Any> {
         let db = surrealdb::engine::any::connect("mem://")
@@ -1500,14 +1473,10 @@ mod tests {
     }
 
     /// 本域任何 SurrealQL 都不许再写 `type::record('表', $id)`。
-    ///
-    /// 为什么值得一道文本护栏：这一族语句**解析得过、编译得过、单测也测不到**，只有真打到库上
     /// 才会炸——本仓 2.1.4 fork 的 `type::record` 是「值在前、表在后」，写成表在前会把表名当值、
     /// 把 id 当表，运行时报 ``ConvertTo { from: Strand("review_records"), into: "record<`rec-a`>" }``，
     /// 前端看到的是 500。2026-09-13 R5 复核时本域一共 12 处这么写：records 5、comments 5、
-    /// annotation_states 2，覆盖「确认记录写入 / 评论删改 / 批注严重度 / 批注处理状态」四条前端主链路。
     /// 全部改成 `type::thing(表, id)`（与本文件 seed 语句同款，实跑验证过）。
-    ///
     /// 护栏只钉「表名字面量在前」那一种写法；`type::record($value)` 单参强转不在此列。
     #[test]
     fn type_thing_is_the_only_record_constructor_in_this_domain() {
@@ -1522,13 +1491,11 @@ mod tests {
             ("auth.rs", include_str!("auth.rs")),
         ];
 
-        // 针拆成两半拼出来：整串写在源码里，本护栏自己这一行就会被自己扫中。
         let needle = concat!("type::", "record('");
 
         let mut offenders = Vec::new();
         for (name, source) in SOURCES {
             for (lineno, line) in source.lines().enumerate() {
-                // 文档注释里引用旧端原文是允许的——那是史料，不是本仓要执行的语句。
                 if line.trim_start().starts_with("//") {
                     continue;
                 }
@@ -1537,7 +1504,6 @@ mod tests {
                 }
             }
         }
-
         assert!(
             offenders.is_empty(),
             "本仓 2.1.4 fork 的 type::record 是值在前、表在后；表名在前会在运行时炸成 500。\
@@ -1921,9 +1887,7 @@ mod tests {
     }
 
     /// 保存确认记录走 `CREATE ONLY … RETURN AFTER`，handler 用
-    /// `take::<Vec<ReviewRecordRow>>(0)` 读回写入的那一行。`CREATE ONLY` 回的是**单对象**
     /// 而不是数组，两者在本仓 2.1.4 fork 下能否对上，决定了「写进去了却报
-    /// 保存失败」这条路存不存在——RUS-244 的 pre_action 保存就挂在这儿。
     #[tokio::test]
     async fn create_only_return_after_reads_back_as_rows() {
         let db = probe_db("records_create_only").await;

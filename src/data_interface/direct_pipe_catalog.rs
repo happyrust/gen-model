@@ -1,24 +1,12 @@
 //! `pipe_model::PipeCatalog` 的生产实现：架在 [`DirectStore`]（e3d-io 文件直读面）上。
-//!
 //! 读面映射与 `e3d_collector::assemble_ele_data` 同一出处：
 //! noun 名取 `ElementExtraction.noun_name`（descriptor 层）、owner 取 `extraction.owner`
 //! （成员记录面，不是 `pe_owner` 边——`NamedAttrMap` 里的 `OWNER` identity 键作快路）、
 //! 成员表走 `DirectStore::members`（**原序**，BRAN 成员序即管路走向，不重排）、
-//! 属性走 `named_attmap`（`REFNO`/`OWNER`/`TYPE` identity 键随隐式面返回）。
-//!
-//! 写侧词是会话语义，能取证的取证、取证不了的显式注入，不猜：
 //! - `writable_dbnums`：本次会话可写的 dbnum 集——[`probe_writable_dbnums`]
 //!   读 `MdbMembership` 里各 CURD 声明元素的写权限证据（`ACCESSDB=Read` 或
-//!   `LREFO` 收窄才只读，缺席按 E3D 会话默认可写；见 `DbAccess::writable`），
-//!   外加文件可达性 fail-closed 检查；也可由接入方直接注入裁决集。
-//!   不在集内的元素 `writable()=false`，服务会在建批前拒；
-//! - `alloc_refno(under)`：E3D `NEW X` 恒落在**属主所在库**——库号由
 //!   `DirectStore::dbnum_of(under)` 位解，每库一条懒播种的 refno 高水位
-//!   （该库派生索引里已见 refno 最大值起递增）。属主解不出库号或索引拿不到
-//!   时退 `EDIT_FALLBACK_BASE` 起的计数段——该段与摄入行号段隔离（与
 //!   `MockCatalog` 的 1_000_000 基同一纪律），属**测试/降级档**；
-//! - `name_exists`/`refno_by_name` 扫全部已 pin 库的派生名索引（`DbIndexes::find_named`
-//!   存 NAME 原文——调用方负责规范化，与索引契约一致）。
 
 use crate::data_interface::direct_store::DirectStore;
 use crate::data_interface::mdb_membership::{DbAccess, MdbDatabase};
@@ -34,19 +22,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const EDIT_FALLBACK_BASE: u64 = 1_000_000;
 
 /// 按 MDB 声明逐库探测 `writable_dbnums`。
-///
 /// 写权限证据在 **CURD 声明元素**（SYS 侧 `TYPE=DB`）上，由
 /// `read_declaration` 读 SYS 时采集进 [`MdbMembership`]——DESI 数据文件里
 /// 没有 DB 元素（样本库实测：`refnos_of_noun("DB")` 为空），文件面没有
-/// `ACCESSDB` 可读。裁决：
-/// 1. 声明了但没绑到文件 → 不可写 + problem；
-/// 2. 文件 pin/索引打不开 → 不可写 + problem（不可读 fail-closed）；
-/// 3. 声明证据收窄（`ACCESSDB=Read` 或 `LREFO`）→ 不可写 + problem；
-/// 4. 其余按 E3D 会话默认可写（声明进 MDB 即可写，`ACCESSDB` 缺席是常态）。
-///
 /// `dbs` 传 `membership.element_databases()`（DESI/ISOD——管道模型只写元素库）；
 /// `access_of` 传 `|n| membership.access_of(n).cloned()`（测试可喂本地证据表）。
-/// 返回 `(可写集, 问题表)`：失读/收窄必须可见，不只记日志。
 pub fn probe_writable_dbnums<'a>(
     store: &DirectStore,
     dbs: impl IntoIterator<Item = &'a MdbDatabase>,
@@ -57,18 +37,11 @@ pub fn probe_writable_dbnums<'a>(
     for db in dbs {
         let dbnum = db.dbnum as i32;
         let Some(path) = db.path.as_ref() else {
-            problems.push(format!(
-                "dbnum={dbnum} ({}) 声明了但没绑到文件，按不可写计",
-                db.name
-            ));
+            problems.push(format!("dbnum={dbnum} ({}) 声明了但没绑到文件，按不可写计", db.name));
             continue;
         };
         if let Err(error) = store.indexes(dbnum) {
-            problems.push(format!(
-                "dbnum={dbnum} ({}) {} 打不开，按不可写计：{error:#}",
-                db.name,
-                path.display()
-            ));
+            problems.push(format!("dbnum={dbnum} ({}) {} 打不开，按不可写计：{error:#}", db.name, path.display()));
             continue;
         }
         match access_of(db.dbnum) {
@@ -87,9 +60,7 @@ pub fn probe_writable_dbnums<'a>(
 }
 
 /// 文件直读面的 `PipeCatalog`。
-///
 /// 构造后须先 `pin`/`pin_from_locator` 把目标库钉进来（读 `attrs`/`members` 会
-/// 按需自 pin，但 `writable`/`alloc_refno`/名索引只认已 pin 的库）。
 pub struct DirectPipeCatalog {
     store: Arc<DirectStore>,
     /// 本会话可写库（空集 = 全部只读——建批前的拒止是服务侧语义，这里如实报）。
@@ -103,12 +74,7 @@ pub struct DirectPipeCatalog {
 
 impl DirectPipeCatalog {
     pub fn new(store: Arc<DirectStore>, writable_dbnums: BTreeSet<i32>) -> Self {
-        Self {
-            store,
-            writable_dbnums,
-            waterlines: DashMap::new(),
-            seq: AtomicU64::new(0),
-        }
+        Self { store, writable_dbnums, waterlines: DashMap::new(), seq: AtomicU64::new(0), }
     }
 
     /// 懒播某库 refno 高水位：索引里全部已见 refno 的最大值。
@@ -143,13 +109,10 @@ impl PipeCatalog for DirectPipeCatalog {
         (ty != "unset").then_some(ty)
     }
 
-    fn name_of(&self, refno: RefU64) -> Option<String> {
-        self.store.named_attmap(refno).ok()?.get_name()
-    }
+    fn name_of(&self, refno: RefU64) -> Option<String> { self.store.named_attmap(refno).ok()?.get_name() }
 
     fn owner_of(&self, refno: RefU64) -> Option<RefU64> {
         // 快路：identity 键 OWNER 随隐式面返回；拿不到（owner 不落属性的 noun）走
-        // descriptor 抽取的 owner 字段——与 assemble_ele_data 同一出处。
         if let Ok(map) = self.store.named_attmap(refno) {
             let owner: RefU64 = map.get_owner().into();
             if owner != RefU64::default() {
@@ -169,13 +132,9 @@ impl PipeCatalog for DirectPipeCatalog {
         self.store.named_attmap(refno).ok()?.map.get(name).cloned()
     }
 
-    fn attmap_of(&self, refno: RefU64) -> Option<NamedAttrMap> {
-        self.store.named_attmap(refno).ok()
-    }
+    fn attmap_of(&self, refno: RefU64) -> Option<NamedAttrMap> { self.store.named_attmap(refno).ok() }
 
-    fn name_exists(&self, name: &str) -> bool {
-        self.refno_by_name(name).is_some()
-    }
+    fn name_exists(&self, name: &str) -> bool { self.refno_by_name(name).is_some() }
 
     fn refno_by_name(&self, name: &str) -> Option<RefU64> {
         for dbnum in self.store.opened_dbnums() {
@@ -208,8 +167,3 @@ impl PipeCatalog for DirectPipeCatalog {
     }
 }
 
-/// `RefNo`（e3d-io 双词）→ `RefU64` 的换算——与 `e3d_collector::refu64` 同一式。
-#[allow(dead_code)]
-fn refu64(refno: RefNo) -> RefU64 {
-    RefU64::from_two_nums(refno.word0, refno.word1)
-}

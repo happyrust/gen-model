@@ -1,10 +1,7 @@
 //! MBD 宿主测试共用的开库姿势（`.planning/2026-11-07-mbd-all-types-host-readers/guide.md` §5）。
-//!
 //! 直读 AvevaMarineSample 的 DESI 库，目录库经 AMS 优先的链式 resolver 惰性解析：WCC 支撑的 PCLA / SCTN
 //! 目录在 ZDJ 7600，墙的 SPCO 在 acp7001，MDS 在 acp7320；dbnum 7000 在 ams000 与 acp000 各有一份，三个目录合进
 //! 一次扫描会被判成分不出正身，所以每个目录单独扫、按序问（`aios_database::mbd::host::ChainedDbResolver`）。
-//! 服务端按 MDB 解析的 `build_set` 是 `pub(crate)`，测试里用不了。
-//!
 //! 样本库与模板目录不随仓库走：缺哪个都 `eprintln!("SKIP …")` 后返回 `None`，调用方直接 return（不用 `#[ignore]`）。
 //! 用法：`#[path = "common/mbd_db.rs"] mod mbd_db;`（不经 `common/mod.rs`，那边要连 SurrealDB）。
 
@@ -33,15 +30,10 @@ pub fn template_dir() -> PathBuf {
 }
 
 /// 钉入 `ams000` 下的这些 DESI 库（如 `ams7999_0001`），目录库按链惰性解析。
-pub fn open(dbs: &[&str]) -> Option<Arc<DbSet>> {
-    open_with(dbs, false)
-}
+pub fn open(dbs: &[&str]) -> Option<Arc<DbSet>> { open_with(dbs, false) }
 
-/// 同 [`open`]，再挂上三个目录里全部 DICT 库的 UDA 定义（按目录顺序、库号升序合并，先到先得）。
 /// 生产按 MDB 的 DICT 名单（`CURD` 序）读同一种表；AMS 的 `/ALL` 还有 DICT 在 SCB 底下，这里不全。
-pub fn open_with_uda(dbs: &[&str]) -> Option<Arc<DbSet>> {
-    open_with(dbs, true)
-}
+pub fn open_with_uda(dbs: &[&str]) -> Option<Arc<DbSet>> { open_with(dbs, true) }
 
 fn open_with(dbs: &[&str], with_uda: bool) -> Option<Arc<DbSet>> {
     let templates = template_dir();
@@ -68,8 +60,7 @@ fn open_with(dbs: &[&str], with_uda: bool) -> Option<Arc<DbSet>> {
     let uda = with_uda.then(|| {
         let mut merged = UdaCatalog::default();
         for resolver in &resolvers {
-            let (catalog, unreadable) =
-                resolver.uda_catalog(&resolver.dbnos_of_type("DICT"), &templates, &attlib);
+            let (catalog, unreadable) = resolver.uda_catalog(&resolver.dbnos_of_type("DICT"), &templates, &attlib);
             for (dbno, file, error) in unreadable {
                 eprintln!("note: DICT {dbno} ({}) unreadable: {error}", file.display());
             }

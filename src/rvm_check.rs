@@ -41,33 +41,21 @@ impl RvmTreeView for DirectTreeService {
             .collect())
     }
 
-    fn world_of(&self, dbnum: u32) -> anyhow::Result<Option<RefU64>> {
-        Ok(self.metadata()?.world_of(dbnum))
-    }
+    fn world_of(&self, dbnum: u32) -> anyhow::Result<Option<RefU64>> { Ok(self.metadata()?.world_of(dbnum)) }
 
     fn children(&self, parent: RefU64) -> anyhow::Result<Vec<EleTreeNode>> {
         DirectTreeService::children(self, parent)
     }
 
-    fn roots(&self) -> anyhow::Result<Vec<EleTreeNode>> {
-        DirectTreeService::roots(self)
-    }
+    fn roots(&self) -> anyhow::Result<Vec<EleTreeNode>> { DirectTreeService::roots(self) }
 
-    fn ancestors(&self, start: RefU64) -> anyhow::Result<Vec<RefnoEnum>> {
-        DirectTreeService::ancestors(self, start)
-    }
+    fn ancestors(&self, start: RefU64) -> anyhow::Result<Vec<RefnoEnum>> { DirectTreeService::ancestors(self, start) }
 
-    fn noun_of(&self, refno: RefU64) -> anyhow::Result<String> {
-        DirectTreeService::noun_of(self, refno)
-    }
+    fn noun_of(&self, refno: RefU64) -> anyhow::Result<String> { DirectTreeService::noun_of(self, refno) }
 
-    fn name_of(&self, refno: RefU64) -> Option<String> {
-        DirectTreeService::name_of(self, refno)
-    }
+    fn name_of(&self, refno: RefU64) -> Option<String> { DirectTreeService::name_of(self, refno) }
 
-    fn dbnum_of(&self, refno: RefU64) -> Option<u32> {
-        DirectTreeService::dbnum_of(self, refno)
-    }
+    fn dbnum_of(&self, refno: RefU64) -> Option<u32> { DirectTreeService::dbnum_of(self, refno) }
 
     fn source_metadata(&self, dbnum: u32) -> anyhow::Result<DbMetadata> {
         DirectTreeService::source_metadata(self, dbnum)
@@ -105,17 +93,13 @@ impl RvmCheckHost for GenModelRvmCheckHost {
         }
     }
 
-    fn default_e3d_version(&self) -> &'static str {
-        crate::data_interface::direct_store::DEFAULT_E3D_VERSION
-    }
+    fn default_e3d_version(&self) -> &'static str { crate::data_interface::direct_store::DEFAULT_E3D_VERSION }
 
     fn configured_e3d_version(&self) -> anyhow::Result<Option<String>> {
         crate::options::configured_e3d_version().map_err(anyhow::Error::msg)
     }
 
-    fn rvm_check_section(&self) -> RvmCheckSection {
-        crate::options::rvm_check_section()
-    }
+    fn rvm_check_section(&self) -> RvmCheckSection { crate::options::rvm_check_section() }
 
     fn configured_search_roots(&self) -> Vec<PathBuf> {
         crate::data_interface::mdb_closure::search_roots(&aios_core::get_db_option())
@@ -129,9 +113,7 @@ impl RvmCheckHost for GenModelRvmCheckHost {
         crate::options::store_mode().is_durable()
     }
 
-    fn db_option_inner(&self) -> DbOption {
-        crate::options::get_db_option_ext().inner
-    }
+    fn db_option_inner(&self) -> DbOption { crate::options::get_db_option_ext().inner }
 
     #[cfg(feature = "ws")]
     fn attach_store_connected(&self) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -253,9 +235,7 @@ pub mod batch {
 }
 
 pub mod store {
-    pub use aios_rvm_check::check::store::{
-        ElementFilter, MismatchFilter, Query, RunFacts, RunFilter, Stored,
-    };
+    pub use aios_rvm_check::check::store::{ElementFilter, MismatchFilter, Query, RunFacts, RunFilter, Stored};
 
     #[cfg(feature = "ws")]
     pub async fn persist_facts(facts: &RunFacts) -> anyhow::Result<Stored> {

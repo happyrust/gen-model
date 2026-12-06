@@ -1,22 +1,12 @@
 //! 元件库（CATA）按需解析 — 移植自 `../../plant-model-gen` 的 refno 级引用闭包。
-//!
 //! 设计见 `docs/adr/ADR-004-on-demand-cata-parsing-port.md`、
 //! `docs/plans/on-demand-cata-parsing-port.md`。
-//!
-//! 已落地：
 //! - **Phase 1**：ref0→dbnum 定位器（就地内存实现，Q2=B），复用 `dbnum_watermark`
-//!   + 文件 `ref0` 扫描（磁盘指纹缓存），不引 sqlite。
-//! - **Phase 2**：`parse_db_refnos`（by-refno 部分解析）+ `CataClosureResolver`
 //!   （refno 级 BFS 引用闭包：全出向 `RefU64` + owner 链 + 容器子树，`db_type` 收口 CATA）。
 //!   它今天的生产调用方是 `cata_dependency`（ADR-064 D5：每批 DESI 写回前按目录链属性播种，
 //!   `precise()` 容器白名单，只收 CATA）。
-//!
 //! Phase 3 的惰性兜底 `ensure_cata_refnos_parsed` 只剩 `staging::preload`（spec 035 P3 待拆）引用，
-//! 落库也走 `cata_dependency`（`element_batch` `Fresh`、`pe.dependency = true`）。**2026-09-07 随
-//! ADR-064 Q2 一并退役、已删除**：`cata_ref_rev` 补偿队列、根子树播种 `collect_design_subtree_outbound` /
-//! `run_cata_closure_pass_for_refnos` / `ensure_cata_parsed_for_roots`、resolve 层 `try_lazy_cata_fallback`、
 //! 依赖缓存 `CataDepCache` / `preload_cata_for_roots`、env 开关 `AIOS_CATA_CLOSURE_MODE`、
-//! 开/关几何冒烟 `geo_smoke_digest`（`bin/cata_smoke`）。目录行进库只有 `cata_dependency` 一个出口。
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -47,14 +37,9 @@ pub(crate) fn is_valid_ref0(ref0: u32) -> bool {
     ref0 != 0 && ref0 != INVALID_REF0_SENTINEL
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Phase 1：ref0→dbnum 定位器（Q2=B）
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// 把一个引用（`RefU64`）定位到它所属的 db —— 闭包引擎唯一的外部依赖。
-///
-/// 抽象成 trait 是为了让闭包引擎不强依赖具体存储（surreal / 文件扫描 / 将来的 sqlite），
-/// 便于替换实现与单测。语义与参考项目 `data_interface::cata_closure::CataDbLocator` 对齐。
 pub trait CataDbLocator {
     /// Membership is independent of source-file availability.
     fn contains_dbnum(&self, dbnum: u32) -> bool {
@@ -81,7 +66,6 @@ struct DbFileEntry {
 }
 
 /// 就地内存定位器：`ref0→dbnum` + `dbnum→(db_type, project, path)`。
-///
 /// 用 [`InMemoryCataLocator::build_for_project`] 从 `dbnum_watermark` + 文件 `ref0` 扫描构建；
 /// 或用 [`InMemoryCataLocator::from_parts`] 直接注入（单测 / 自定义来源）。
 #[derive(Debug, Default, Clone)]
@@ -318,7 +302,6 @@ impl InMemoryCataLocator {
     }
 
     /// 端到端构建：读 `dbnum_watermark` 得各库文件身份 → 扫描各库 `ref0` 集（带磁盘指纹缓存）。
-    ///
     /// `project`：工程名（legacy/compare 回读语义需要 + `file_of` 返回）。
     pub async fn build_for_project(project: &str) -> anyhow::Result<Self> {
         Self::build_for_project_on(&SUL_DB, get_db_option(), project).await
@@ -471,11 +454,8 @@ impl InMemoryCataLocator {
 
         // Outside the watcher lifecycle there is no installed priority manifest.
         // Watermarks may still contain a handful of stale/foreign CATA identities;
-        // treating their mere presence as a complete dependency set selected the
         // wrong same-dbnum file (AMS8000 ref0 23984 lives in ZDJ/zdj7600, not
-        // AvevaPlantSample/aps7600).  In standalone Python/HTTP generation, scan
         // every configured dependency project and merge the deterministic CATA
-        // selection.  Watcher mode keeps using its authoritative manifest.
         if manifest.is_empty() {
             let mut projects = vec![project.to_string()];
             // 依赖项目 = MDB 闭包（ADR-078），不再是 `included_projects`。
@@ -547,7 +527,6 @@ impl InMemoryCataLocator {
 
     /// 目录扫描构建（无需 SurrealDB）：遍历工程目录下全部 db 文件，建
     /// `ref0→dbnum` + `dbnum→(type, file)`。每个文件 index-only 解析（不解析属性）；
-    /// 供离线校验 / 无库环境定位用。
     pub fn build_from_dir(project: &str, root_dir: &Path) -> Self {
         Self::build_from_dir_matching(project, root_dir, |_| true, None).unwrap_or_else(|error| {
             log::warn!(
@@ -690,7 +669,6 @@ struct WatermarkFileRow {
 }
 
 /// 从 `dbnum_watermark` 读各库文件身份：`dbnum → DbFileEntry`。
-///
 /// 该表在（只读）扫描期即被 `DbnumState::record_scan` 登记，含**未解析**的 CATA 库，
 /// 因此按需定位不依赖 CATA 是否已整库解析。
 async fn load_dbnum_files_from_watermark_on(
@@ -700,8 +678,6 @@ async fn load_dbnum_files_from_watermark_on(
     let sql = format!("SELECT dbnum, db_type, file_path FROM {WATERMARK_TABLE};");
     // 读失败必须上浮，不得吞成空表（2026-08-13 审计 P2）：老写法
     // `take(0).unwrap_or_default()` 把语句/解码失败静默降级成「一个登记行都没有」，
-    // 整轮闭包的每个 ref0 都会被解析成 missing——一次读表失败被伪装成「登记缺失」，
-    // 排障方向从持久层故障被带偏到扫描/登记链路上。
     let mut response = db
         .query(sql)
         .await
@@ -756,10 +732,8 @@ fn scan_identity_ref0s(path: &Path, _db_type: &str, project: &str) -> anyhow::Re
 }
 
 /// 扫描单个 db 文件的 `ref0` 集（供 `ref0→dbnum` 反查）。
-///
 /// paged 模式流式遍历快照索引键并只保留去重后的 `ref0`；legacy/compare 保留旧
 /// `children_map` 基线作灰度与回滚。失败或成功空扫描均上浮（该库暂不可定位，且不发布缓存）。
-/// 失败只攒进解析错误账本、不落库：本函数是同步的，而三个调用点里有一个也在
 /// 同步路径上。落库交给 [`CataLocator::build_for_project`] 那个 async 收口点。
 fn scan_db_ref0s(path: &Path, project: &str) -> anyhow::Result<Vec<u32>> {
     match crate::data_interface::on_demand_db::scan_ref0s(path, project) {
@@ -1006,9 +980,7 @@ impl Ref0IndexCache {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Phase 2：by-refno 部分解析 + refno 级引用闭包（BFS）
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// 部分解析得到的单个 CATA 元素（闭包扩展所需的最小信息）。
 #[derive(Debug, Clone)]
@@ -1026,9 +998,7 @@ pub struct ParsedCataEle {
 }
 
 /// 从元素属性表抽取所有出向 `RefU64` 引用（`RefU64Type` / `RefnoEnumType` / `RefU64Array`）。
-///
 /// 与参考项目 `outbound_refs_of` 同源：不走白名单，自动覆盖 `GMRE/GSTR/NGMR/PTRE` 以及
-/// `XGMREF/UDGEOM/TGEOM/PSPREF/GEOM` 等几何辅助边。
 pub fn outbound_refs_of(att: &NamedAttrMap) -> Vec<RefU64> {
     let mut out = Vec::new();
     for value in att.map.values() {
@@ -1064,12 +1034,8 @@ fn open_db_session(_project: &str, path: &Path) -> anyhow::Result<OnDemandDbSess
 }
 
 /// 成员表收敛成可落库的形态：滤掉无效 ref0，同一 child 只保留首个槽位。
-///
 /// `unique_pe_owner` 建在 `(in, out)` 上，同一 owner 下同一个 child 占两个槽位在库里
-/// 根本无法表示，整块重插必撞唯一索引。这里就地收敛到唯一可表示的终态并告警定位到
 /// 元素，而不是中断整批解析：本函数同时服务 CATA 闭包与 DESI 设计子树遍历，且几行
-/// 之下的**解析失败**也只是跳过按 cache-miss 处理——一条成员表毛刺没有理由把整个
-/// 生成单元推进死信。
 pub(crate) fn dedupe_members(refno: RefU64, raw: &[RefU64]) -> Vec<RefU64> {
     let mut seen = HashSet::with_capacity(raw.len());
     let mut children = Vec::with_capacity(raw.len());
@@ -1091,9 +1057,7 @@ pub(crate) fn dedupe_members(refno: RefU64, raw: &[RefU64]) -> Vec<RefU64> {
 }
 
 /// 用已打开会话解析一批 refno（不重读文件 / 不重建索引）。
-///
 /// `attmap_sink`：可选保留完整属性表（Phase 3 惰性兜底落库需要；闭包发现 pass 传 `None` 省内存）。
-/// 这一批的解析失败落到 `db`。
 async fn parse_refnos_with_session(
     db: &Surreal<Any>,
     session: &mut OnDemandDbSession,
@@ -1109,7 +1073,6 @@ async fn parse_refnos_with_session(
                 let children = dedupe_members(refno, &ele.children);
                 let noun_name = merged.get_type_str().trim().to_uppercase();
                 // 属性表交给 sink 就不再用了——`noun_name` 已经取过，这里搬走而不是复制一份
-                // （闭包一轮上万个元素，多一次 `NamedAttrMap` 深拷贝就是白花的内存与时间）。
                 if let Some(sink) = attmap_sink.as_deref_mut() {
                     sink.insert(refno, (merged, children.clone()));
                 }
@@ -1132,7 +1095,6 @@ async fn parse_refnos_with_session(
                     return Err(error);
                 }
                 // 解析失败：跳过，由调用方按 cache-miss 处理。日志之外还要留痕——
-                // 跳过是静默降级，事后没有任何查询能说出「哪些元素解析不出来」。
                 let target = refno.to_pe_key();
                 log::warn!("[paged_db] element_parse_skipped refno={target} error={error:#}");
                 crate::data_interface::parse_error::note_element_failure(
@@ -1177,10 +1139,8 @@ pub struct CataClosureConfig {
     /// 防御性轮数上限。
     pub max_rounds: usize,
     /// 容器子树展开白名单（noun 名，大写）。
-    ///
     /// - `None`：全部展开；
     /// - `Some(set)`：仅展开集合内名词的 children —— 避免经 owner 链到达 SPEC/SELE
-    ///   后整个规格世界被子树展开拉爆。
     pub container_subtree_nouns: Option<HashSet<String>>,
 }
 
@@ -1202,14 +1162,8 @@ impl Default for CataClosureConfig {
 impl CataClosureConfig {
     /// 精确模式（refno 级按需 / 惰性小闭包）：children 仅对几何与点集容器展开
     /// （GMSE/GMSS/NGMS/PTSE/PTSS/SPRO/DTSE），不展开 SPEC/SELE 等规格容器。
-    ///
-    /// 挤出 / 回转体的轮廓是三层：`SEXT|NSEX|SREV|NSRE → SLOO → 顶点`。名单停在
-    /// 几何集这一层时闭包仍报 `missing=0`，落库的却是没有顶点的空壳几何。
-    ///
     /// 2026-09-07 对拍 oracle（e3d-model `catalogue_visited`，ams8000 全库）抓到两处漏、一并补进名单：
-    /// - **正体名下的负体**：Core3D `CSG_TreeBuilderCat::getCSGTree` 对每一个有成员的正体都开差集，
     ///   e3d-model 照做（`collect_owned_negatives` 读正体的 `members()`），所以 SBOX / SCYL / LCYL / SCON /
-    ///   LSNO / LPYR / SCTO / SRTO / SSPH / SSLC / SDSH / SDIS 名下的 NSBO / NLPY / NSRT / NLCY … 都是实读；
     ///   此前只展开 SEXT / SREV，7002 库里 SBOX 名下 8 只 NSBO、LPYR 名下 3 只 NLPY 就落不进库。
     /// - **p-line 集**：型材对齐读 `SPRF.PSTR → PTSS → PLIN`（`section.rs`），容器 noun 是 `PTSS`；
     ///   此前名单里写的是属性名 `PSTR`（没有这个 noun），PTSS 的 8 只 PLIN 一个都没展开。
@@ -1248,7 +1202,6 @@ impl CataClosureConfig {
 }
 
 /// 一次闭包的拆项账（plan 2026-09-15 S0 取证：解析缓存落地前先量「哪一步在重复、重复多少」）。
-/// **只记账，不改行为**——每一格都是 `resolve()` 本来就要做的事的计时 / 计数。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClosureAccount {
     /// 解析缓存命中的 refno 数（这些元素没有碰文件）。
@@ -1273,7 +1226,6 @@ pub struct ClosureAccount {
 
 /// 一个目录库此刻的身份（plan 2026-09-15 D2）：文件指纹 + 目录会话号。两者都取得到才敢复用
 /// 上一次的解析结果——指纹取不到（文件没了 / 读不到元数据）或文件头读不出会话号时回 `None`，
-/// 该库这一轮既不查缓存也不写缓存，照旧解析。
 fn catalogue_identity(path: &Path) -> Option<CatalogueIdentity> {
     let fingerprint = locator_fingerprint(path);
     if fingerprint.is_empty() {
@@ -1289,7 +1241,6 @@ fn catalogue_identity(path: &Path) -> Option<CatalogueIdentity> {
 }
 
 /// 每库一把闸（plan 2026-09-15 D4-3）：同库并发的 resolver 在「重查缓存 → 解析 → 写缓存」这一段
-/// 排队，异库并行。排到的先重查一遍缓存，重复解析就只剩「同一批同时 miss」这一种。
 static CATALOGUE_GATES: Lazy<std::sync::Mutex<HashMap<(String, u32), Arc<TokioMutex<()>>>>> =
     Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
 
@@ -1304,10 +1255,7 @@ fn catalogue_gate(project: &str, dbnum: u32) -> Arc<TokioMutex<()>> {
 }
 
 /// 一个元素的出向边 / owner / 容器子树 → 下一轮 frontier。
-///
-/// **命中路与解析路共用这一段**（plan 2026-09-15 D4-1）：缓存里存的是元素的原始事实，扩边规则
 /// （容器白名单 / owner 链 / 只收 CATA）由本次 `cfg` 现施加——两份扩边逻辑一旦分家，缓存命中的
-/// 那一半就会悄悄按另一套规则走。
 fn expand_into(
     ele: &ParsedCataEle,
     include_owner: bool,
@@ -1331,7 +1279,6 @@ fn expand_into(
 }
 
 /// 在解析缓存里过一遍这一批 refno：回「命中表 + 未命中名单 + 这次是否真查了缓存」。
-/// 缓存关着或说不清库身份时回 `(空, 全量, false)`——`cache_misses` 只统计真查过的那些。
 fn take_cached(
     scope: Option<&(String, CatalogueIdentity)>,
     dbnum: u32,
@@ -1379,9 +1326,7 @@ pub struct CataClosureManifest {
 }
 
 /// 一轮里交给一个库去解析的 refno 名单：滤掉已 visited 的，再去掉**本轮自身的重复**，保持首次出现的顺序。
-///
 /// 上一轮 `next` 里同一个 refno 被几个父元素各指一次、`frontier.push` 不去重，本轮它就在 `refs` 里出现几次；
-/// 只滤 visited 拦不住它，`parse_refnos_with_session` 会逐条真解、到 `HashMap` 收敛时才合成一个。
 /// 7997 实测（plan 2026-09-15 S0）：21,592 次 `parse_element` 里 6,088 次是这种白解（28 %），8000 是 9.5 %。
 fn round_parse_list(refs: Vec<RefU64>, visited: &HashSet<RefU64>) -> Vec<RefU64> {
     let mut seen_this_round = HashSet::with_capacity(refs.len());
@@ -1391,7 +1336,6 @@ fn round_parse_list(refs: Vec<RefU64>, visited: &HashSet<RefU64>) -> Vec<RefU64>
 }
 
 /// refno 级 CATA 引用闭包引擎（BFS）。
-///
 /// 用法：`new` → `seed`(DESI 出向引用) → `resolve()`。
 pub struct CataClosureResolver<'a, L: CataDbLocator> {
     locator: &'a L,
@@ -1407,7 +1351,6 @@ pub struct CataClosureResolver<'a, L: CataDbLocator> {
     /// 本次 resolve 里每库的解析缓存作用域 `(project, 身份)`，每库只算一次；`None` = 这库不走缓存。
     catalogue_scopes: HashMap<u32, Option<(String, CatalogueIdentity)>>,
     /// 库身份怎么取：默认读真文件（[`catalogue_identity`]）。单测换成桩，好在没有真 dabacon
-    /// 文件的情况下走完「查缓存 → 命中扩边」这条路。
     identity_probe: fn(&Path) -> Option<CatalogueIdentity>,
     /// 解析失败账本落到哪个库：默认本进程库，任务链用 [`Self::with_db`] 换成自己的。
     db: &'a Surreal<Any>,
@@ -1776,18 +1719,10 @@ impl<'a, L: CataDbLocator> CataClosureResolver<'a, L> {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase 3：运行期惰性兜底（命中未解析 CATA refno → 小闭包 → 落 pe/ATT_* → 重试）
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// 替换一个 owner 完整成员块的两条语句：先按复合 id 的 owner 前缀范围删掉旧块，
-/// 再整块重插。
-///
 /// 前缀范围直走 record range，不经过 `WHERE out = owner` 的全表扫。两条语句必须落在
-/// 同一个事务里才收敛（换槽、缩短、失败重放都靠这一点）。生产落库已改走 `element_batch`
-/// （同一条「owner 前缀范围删 + 整块重插」纪律）；这里保留给 `fork_surreal_compat` 双引擎对拍
-/// 与本模块的语义测试当标准形态。空 children 也必须发删除，才能清掉成员表缩短到 0 后留下的幽灵边。
-///
 /// 重复 child 在这里是硬错：解析路径已由 [`dedupe_members`] 收敛过，能走到这里说明
-/// 调用方绕开了那道收敛，宁可这一个 owner 带着 owner/child 报错，也不要放一段必然
 /// 撞 `unique_pe_owner` 的 SQL 进 journal。
 fn render_pe_owner_statements(op: &str, children: &[RefU64]) -> anyhow::Result<Vec<String>> {
     let mut seen = HashSet::with_capacity(children.len());
@@ -1817,7 +1752,6 @@ fn render_pe_owner_statements(op: &str, children: &[RefU64]) -> anyhow::Result<V
 }
 
 /// 单个 owner 自成一个事务。原子替换的最小单元，也是 ReplaySafe 断言与 fork 对拍
-/// 用的标准形态。
 pub(crate) fn render_pe_owner_replace(op: &str, children: &[RefU64]) -> anyhow::Result<String> {
     let statements = render_pe_owner_statements(op, children)?;
     Ok(wrap_in_transaction(&statements).expect("owner 替换至少有一条删除语句"))
@@ -1835,19 +1769,12 @@ pub struct LazyFallbackOutcome {
 
 /// 运行期惰性兜底：对未解析的 CATA refno 跑**小闭包**并即时落库
 /// （`pe` + `<NOUN>` + `ATT_UDA` + `pe_owner`），使随后 `get_named_attmap` 透明命中。
-///
 /// **落库走 `cata_dependency` 那一条路**（ADR-064 Q2，2026-09-07）：同一个闭包配置（`precise()`
 /// 容器白名单、db_type 只收 CATA）、同一个渲染器（`element_batch` `Fresh`，`pe.dependency = true`）、
-/// 同一份目录版本前移刷新（D7：先 `Replace` 再 `Fresh`）与 `cata_dependency_state`。此前这里
 /// 逐元素 `UPSERT … CONTENT`：对拍 oracle 修好 `on_demand_db` 的库类型字之后，这条路在真库上第一次
 /// 真的写进了行——`CONTENT` 会把 P4 落的 `dependency = true` 整行抹掉（P5 前移刷新与 `/dbnums`
 /// 从此认不出这些行），`precise()` 原样跑还会把回指到别的 DESI 库的元素一并写进去。
-///
-/// 同日 `cata_ref_rev` 补偿队列、resolve 层 `try_lazy_cata_fallback`、根子树预解析
-/// `ensure_cata_parsed_for_roots` / `preload_cata_for_roots` 与依赖缓存 `CataDepCache` 一并退役，
 /// 生产路径上没有人再走到这里；留下它只因 `staging::preload`（spec 035 P3 待拆）还引用。
-///
-/// 调用方约定：命中「pe 缺失」再调用（如 `get_named_attmap` 失败路径），成功后重试原查询。
 pub async fn ensure_cata_refnos_parsed(
     project: &str,
     seeds: &[RefU64],
@@ -1917,10 +1844,7 @@ mod tests {
     }
 
     #[test]
-    /// ADR-064 Q2：惰性兜底的落库只有 `cata_dependency` 这一条路——闭包配置与三个写入点同源
-    /// （`resolve_catalogue_rows_with`），行经 `persist_resolved_rows`（`element_batch` `Fresh`、
     /// `pe.dependency = true`、目录前移先刷新）。不再有逐元素 `UPSERT … CONTENT`：它会把 P4 落的
-    /// `dependency = true` 整行抹掉，P5 的前移刷新就再也认不出这些行。
     #[test]
     fn lazy_fallback_lands_rows_through_cata_dependency_and_renders_no_upsert() {
         let source = include_str!("cata_closure.rs");
@@ -1929,8 +1853,7 @@ mod tests {
             .expect("lazy fallback exists")
             .1
             .split_once("#[cfg(test)]")
-            .expect("lazy fallback boundary")
-            .0;
+            .expect("lazy fallback boundary").0;
         assert!(
             body.contains("cata_dependency::resolve_catalogue_rows_with("),
             "闭包要走 cata_dependency 的同一条路: {body}"
@@ -1962,12 +1885,9 @@ mod tests {
             .expect("build_for_project")
             .1
             .split_once("pub fn build_from_dir")
-            .expect("build boundary")
-            .0;
-        // 针要跟着调用点走：依赖身份清单那一版把这里从 `scan_db_ref0s(&entry.path,
+            .expect("build boundary").0;
         // project)?` 换成了 `scan_identity_ref0s(...)`，针没跟着改，于是 `unwrap()` 在
         // `None` 上炸开——这条守卫连着几周没有在守任何东西。用 `expect` 而不是
-        // `unwrap`，下一次改名至少能读到「谁没跟上」。
         let scan_at = build
             .find("scan_identity_ref0s(&entry.path, &entry.db_type, &entry.project)?")
             .expect(
@@ -1978,14 +1898,12 @@ mod tests {
             .find("cache.put(*dbnum")
             .expect("写缓存的调用点必须留在 build_for_project 里");
         assert!(scan_at < put_at, "先成功扫描，后写缓存");
-
         let scan = source
             .split_once("fn scan_db_ref0s(")
             .expect("scan function")
             .1
             .split_once("fn scan_db_header")
-            .expect("scan boundary")
-            .0;
+            .expect("scan boundary").0;
         assert!(scan.contains("anyhow::Result<Vec<u32>>"));
         assert!(scan.contains("Err(error)"));
         assert!(!scan.contains("Vec::new()"));
@@ -2005,8 +1923,7 @@ mod tests {
             .expect("build_for_project_on")
             .1
             .split_once("pub(crate) fn merge_cata_files")
-            .expect("build boundary")
-            .0;
+            .expect("build boundary").0;
         let announced = build
             .find("note_dependency_progress(")
             .expect("build_for_project_on 要报目录依赖那一步");
@@ -2031,8 +1948,7 @@ mod tests {
             .expect("watermark locator exists")
             .1
             .split_once("fn scan_db_ref0s(")
-            .expect("watermark locator boundary")
-            .0;
+            .expect("watermark locator boundary").0;
         // 定位器读的是持久层（登记契约在 dbnum_watermark），不许被路由进暂存。
         assert!(
             locator.contains("let mut response = db") && locator.contains(".query("),
@@ -2041,9 +1957,6 @@ mod tests {
     }
 
     /// 定位器读 dbnum_watermark 失败必须上浮，不得吞成空表（2026-08-13 审计 P2）。
-    ///
-    /// 老写法把 take 的语句/解码失败降级成空定位器，整轮闭包的每个 ref0 都假
-    /// missing——一次持久层读失败被伪装成「登记缺失」。
     #[test]
     fn a_failed_watermark_read_surfaces_instead_of_an_empty_locator() {
         let source = include_str!("cata_closure.rs");
@@ -2052,15 +1965,13 @@ mod tests {
             .expect("watermark locator exists")
             .1
             .split_once("fn scan_db_ref0s(")
-            .expect("watermark locator boundary")
-            .0;
+            .expect("watermark locator boundary").0;
         assert!(
             body.contains(".check()"),
             "读表必须 check() 上浮语句级错误: {body}"
         );
         let take_at = body.find(".take(0)").expect("必须有 take(0) 读行集");
         let rest = &body[take_at..];
-        // 200 字节窗口，向后走到字符边界（周边是中文注释，硬切会劈开多字节字符）。
         let mut end = rest.len().min(200);
         while !rest.is_char_boundary(end) {
             end += 1;
@@ -2077,7 +1988,6 @@ mod tests {
     }
 
     /// 文件身份从调用方给的库读：任务库里登记的就是它自己的身份。空路径只留 CATA 的阻断墓碑，
-    /// 没有路径的行跳过。
     #[tokio::test]
     async fn watermark_identities_are_read_from_the_given_database() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
@@ -2107,8 +2017,6 @@ mod tests {
         assert!(files[&7601].path.as_os_str().is_empty());
     }
 
-    /// 非本进程的库建出来的 locator 不进 [`LOCATOR_CACHE`]：缓存按工程名存，任务库与本进程库的
-    /// 同名工程共用一格就会互相顶替。
     #[test]
     fn a_locator_built_on_another_database_is_not_cached() {
         use crate::data_interface::watch_scope;
@@ -2121,7 +2029,6 @@ mod tests {
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("cata").use_db("uncached").await.unwrap();
             let project = format!("Q5Uncached{}", std::process::id());
-            // 空搜索根：目录兜底不碰任何真实项目目录。
             let mut option = DbOption::default();
             option.project_path = String::new();
             option.project_name = project.clone();
@@ -2140,17 +2047,13 @@ mod tests {
         });
     }
 
-    /// 失效只动本进程那一格：别的库从没进过缓存，拿它失效不得顶掉本进程的 locator。
     #[tokio::test]
     async fn invalidation_only_touches_the_process_cell() {
         let other = Surreal::<Any>::init();
         let project = format!("Q5Invalidate{}", std::process::id());
         LOCATOR_CACHE.lock().await.insert(
             project.clone(),
-            (
-                0,
-                InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
-            ),
+            (0, InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new())),
         );
 
         invalidate_project_locator_on(&other, &project).await;
@@ -2160,7 +2063,6 @@ mod tests {
     }
 
     /// 登记行缺 db_type 时不许被静默当「非 CATA」跳过（2026-08-13 审计 P3）：
-    /// 判不出类型的库按 missing 记账，闭包 manifest 上看得见，而不是无声少解析。
     #[tokio::test]
     async fn an_untyped_dbnum_is_counted_missing_not_silently_skipped() {
         let locator = InMemoryCataLocator::from_parts(
@@ -2200,14 +2102,11 @@ mod tests {
             .expect("owner 替换事务必须满足 ReplaySafe");
     }
 
-    /// 成员表毛刺的处置分工：解析边界就地收敛（不中断整批），渲染边界兜底硬拒
-    /// （挡住绕开收敛的调用方，且错误要能定位到 owner 与 child）。
     #[test]
     fn duplicate_members_converge_at_parse_and_are_refused_at_render() {
         let owner = RefU64((16189u64 << 32) | 0);
         let child_a = RefU64((24381u64 << 32) | 34109);
         let child_b = RefU64((24381u64 << 32) | 34110);
-
         assert_eq!(
             dedupe_members(owner, &[child_a, child_b, child_a]),
             vec![child_a, child_b],
@@ -2221,8 +2120,7 @@ mod tests {
         );
 
         let message = render_pe_owner_replace("pe:16189_0", &[child_a, child_a])
-            .expect_err("渲染边界不放行必然撞唯一索引的成员块")
-            .to_string();
+            .expect_err("渲染边界不放行必然撞唯一索引的成员块").to_string();
         assert!(
             message.contains("pe:16189_0"),
             "错误必须带 owner: {message}"
@@ -2233,30 +2131,22 @@ mod tests {
         );
     }
 
-    /// S1a（plan 2026-09-15）：同一轮里同一个 refno 被几个父元素各推进 frontier 一次，只能 `parse_element` 一次；
-    /// 已 visited 的不解；名单保持首次出现的顺序（`parse_refnos_with_session` 的告警 / 留痕顺序不因去重打乱）。
     #[test]
     fn a_round_parses_each_refno_once_even_when_several_parents_point_at_it() {
         let a = RefU64((5052u64 << 32) | 1);
         let b = RefU64((5052u64 << 32) | 2);
         let c = RefU64((5052u64 << 32) | 3);
         let visited = HashSet::from([c]);
-        assert_eq!(
-            round_parse_list(vec![a, b, a, c, b, a, c], &visited),
-            vec![a, b],
-            "重复的只留第一次，visited 的一个不留"
-        );
+        assert_eq!(round_parse_list(vec![a, b, a, c, b, a, c], &visited), vec![a, b], "重复的只留第一次，visited 的一个不留");
         assert_eq!(round_parse_list(vec![c, c], &visited), Vec::<RefU64>::new());
         assert_eq!(round_parse_list(Vec::new(), &visited), Vec::<RefU64>::new());
 
-        // 源码钉：`resolve()` 的 to_parse 必须经这一个口子——退回「只滤 visited」就是把 28 % 的白解请回来。
         assert!(
             resolve_body().contains("let to_parse = round_parse_list(refs, &self.visited);"),
             "resolve() 的本轮解析名单必须经 round_parse_list 去重"
         );
     }
 
-    /// `resolve()` 的函数体（源码钉取材用）：函数签名到 Phase 3 分隔线之间，不含本测试模块。
     fn resolve_body() -> String {
         include_str!("cata_closure.rs")
             .replace("\r\n", "\n")
@@ -2269,7 +2159,6 @@ mod tests {
             .to_string()
     }
 
-    /// S2 单测夹具：一个目录元素的原始事实（属性表只放 NAME，够认出是哪一条）。
     fn cata_element(dbnum: u32, n: u64, outbound: Vec<RefU64>) -> CachedCataElement {
         let refno = RefU64(((dbnum as u64) << 32) | n);
         let mut att = NamedAttrMap::default();
@@ -2301,8 +2190,6 @@ mod tests {
     }
 
     /// S2（plan 2026-09-15 D4）：缓存命中的元素不碰文件——连库会话都不开——但照样进 `by_dbnum`、
-    /// 照样按本次 cfg 扩边、照样交出属性表。定位器指向一个不存在的文件：真去开就必然失败，
-    /// `missing=0` 才说明这一轮一个字节都没读。
     #[tokio::test]
     async fn a_cached_element_expands_and_lands_without_opening_the_catalogue_file() {
         const PROJECT: &str = "s2-hit";
@@ -2313,7 +2200,6 @@ mod tests {
                 target_sesno: 7,
             })
         }
-
         let head = RefU64(((DBNUM as u64) << 32) | 1);
         let tail = RefU64(((DBNUM as u64) << 32) | 2);
         {
@@ -2325,8 +2211,7 @@ mod tests {
 
         let locator = cata_locator(PROJECT, DBNUM, "no-such-catalogue.db");
         let mut resolver = CataClosureResolver::new(&locator, CataClosureConfig::default())
-            .with_retain_attmaps(true)
-            .with_identity_probe(probe);
+            .with_retain_attmaps(true).with_identity_probe(probe);
         resolver.seed([head]);
         let manifest = resolver.resolve().await.expect("resolve");
 
@@ -2338,12 +2223,8 @@ mod tests {
         assert_eq!(manifest.missing, 0, "一个都没去文件里找");
         assert_eq!(manifest.account.cache_hits, 2);
         assert_eq!(manifest.account.cache_misses, 0);
-        assert_eq!(
-            manifest.account.parse_requests, 0,
-            "命中路不许调 parse_element"
-        );
+        assert_eq!(manifest.account.parse_requests, 0, "命中路不许调 parse_element");
         assert_eq!(manifest.account.sessions_opened, 0, "全命中的库不开会话");
-
         let attmaps = resolver.take_attmaps();
         assert_eq!(attmaps.len(), 2, "命中的元素也要交出属性表");
         let name = attmaps
@@ -2356,8 +2237,6 @@ mod tests {
         );
     }
 
-    /// S2：解析不出来的元素**不许**进缓存——打不开文件 / 库里没有 / 解析失败都一样。
-    /// 同一批连解两次，第二次照旧是 miss（缓存里若留了空壳，第二次就会变成命中的假数据）。
     #[tokio::test]
     async fn a_catalogue_that_cannot_be_opened_leaves_nothing_behind_to_hit() {
         const PROJECT: &str = "s2-open-fail";
@@ -2368,7 +2247,6 @@ mod tests {
                 target_sesno: 3,
             })
         }
-
         let seed = RefU64(((DBNUM as u64) << 32) | 1);
         let locator = cata_locator(PROJECT, DBNUM, "no-such-catalogue.db");
         for attempt in 1..=2 {
@@ -2378,19 +2256,11 @@ mod tests {
             let manifest = resolver.resolve().await.expect("resolve");
             assert_eq!(manifest.missing, 1, "第 {attempt} 次：打不开就是缺失");
             assert!(manifest.by_dbnum.is_empty(), "第 {attempt} 次：没有行");
-            assert_eq!(
-                manifest.account.cache_hits, 0,
-                "第 {attempt} 次：不该有命中"
-            );
-            assert_eq!(
-                manifest.account.cache_misses, 1,
-                "第 {attempt} 次：查了缓存、没有"
-            );
+            assert_eq!(manifest.account.cache_hits, 0, "第 {attempt} 次：不该有命中");
+            assert_eq!(manifest.account.cache_misses, 1, "第 {attempt} 次：查了缓存、没有");
         }
     }
 
-    /// S2（D4-3）：一库一把闸，同库并发的 resolver 在「重查缓存 → 解析 → 写缓存」这一段排队，
-    /// 异库、异项目照样并行。
     #[tokio::test]
     async fn one_gate_per_catalogue_queues_the_same_dbnum_and_lets_the_others_through() {
         let gate = catalogue_gate("s2-gate", 6000);
@@ -2408,8 +2278,6 @@ mod tests {
         assert!(same.try_lock().is_ok(), "放开就轮到它");
     }
 
-    /// 源码钉（plan 2026-09-15 D4）：命中路与解析路只能有一段扩边逻辑；解析前必须先过闸、
-    /// 过完闸再重查一次缓存——少了哪一步，同库并发就会把同一批元素各解一遍。
     #[test]
     fn the_hit_path_and_the_parse_path_share_one_expansion_behind_one_gate() {
         let body = resolve_body();
@@ -2425,10 +2293,7 @@ mod tests {
         let parse_at = body[gate_at..]
             .find("parse_refnos_with_session(")
             .expect("过闸之后才解析");
-        assert!(
-            recheck_at < parse_at,
-            "重查缓存必须排在解析之前，否则等闸期间别人解好的又白解一遍"
-        );
+        assert!(recheck_at < parse_at, "重查缓存必须排在解析之前，否则等闸期间别人解好的又白解一遍");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2448,7 +2313,6 @@ mod tests {
         .expect("define schema")
         .check()
         .expect("valid schema");
-
         let child_a = RefU64((24381u64 << 32) | 34109);
         let child_b = RefU64((24381u64 << 32) | 34110);
         let child_c = RefU64((24381u64 << 32) | 34111);
@@ -2464,7 +2328,6 @@ mod tests {
             .expect("write adjacent owner")
             .check()
             .expect("valid adjacent owner");
-
         let shrunk =
             render_pe_owner_replace("pe:16189_0", &[child_b]).expect("render shrunk block");
         for _ in 0..2 {
@@ -2481,9 +2344,7 @@ mod tests {
             .expect("read owner block")
             .check()
             .expect("valid owner query");
-        let children = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
-            .expect("decode children");
+        let children = response.take::<Vec<surrealdb::sql::Thing>>(0).expect("decode children");
         assert_eq!(children.len(), 1, "缩短后的尾槽必须全部删除");
         assert_eq!(children[0].to_string(), child_b.to_pe_key());
 
@@ -2493,9 +2354,7 @@ mod tests {
             .expect("read adjacent owner")
             .check()
             .expect("valid adjacent owner query");
-        let adjacent = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
-            .expect("decode adjacent owner");
+        let adjacent = response.take::<Vec<surrealdb::sql::Thing>>(0).expect("decode adjacent owner");
         assert_eq!(adjacent.len(), 1, "owner 范围删除不能越界到相邻 owner");
         assert_eq!(adjacent[0].to_string(), child_c.to_pe_key());
 
@@ -2515,9 +2374,7 @@ mod tests {
             .expect("read large owner")
             .check()
             .expect("valid large owner query");
-        let large_children = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
-            .expect("decode large owner");
+        let large_children = response.take::<Vec<surrealdb::sql::Thing>>(0).expect("decode large owner");
         assert_eq!(large_children.len(), 1000);
     }
 
@@ -2555,7 +2412,6 @@ mod tests {
                 ),
             ]),
         );
-
         primary.merge_cata_files(dependency);
 
         assert_eq!(primary.dbnum_of_ref0(13244), Some(7320));
@@ -2644,11 +2500,7 @@ mod tests {
     #[test]
     fn legacy_or_empty_ref0_cache_entries_are_never_fresh() {
         let legacy = r#"{"by_dbnum":{"7320":{"fingerprint":"100:200","ref0s":[]}}}"#;
-        assert!(
-            Ref0IndexCache::decode(legacy).is_none(),
-            "pre-ADR-037 cache format must be invalidated"
-        );
-
+        assert!(Ref0IndexCache::decode(legacy).is_none(), "pre-ADR-037 cache format must be invalidated");
         let mut cache = Ref0IndexCache::default();
         cache.put(7320, "100:200".into(), Vec::new());
         assert_eq!(cache.get_if_fresh(7320, "100:200"), None);
@@ -2677,10 +2529,7 @@ mod tests {
             "SBOX", "SCYL", "LCYL", "SCON", "LSNO", "LPYR", "SCTO", "SRTO", "SSPH", "SSLC", "SDSH",
             "SDIS", "SEXT", "SREV",
         ] {
-            assert!(
-                allow.contains(positive),
-                "正体 {positive} 名下的负体要随闭包入库"
-            );
+            assert!(allow.contains(positive), "正体 {positive} 名下的负体要随闭包入库");
         }
         assert!(allow.contains("PTSS"), "型材对齐读 PTSS 名下的 PLIN");
         assert!(
@@ -2704,21 +2553,14 @@ mod tests {
             let meta = std::fs::metadata(p).expect("metadata");
             format_file_fingerprint(meta.len(), metadata_modified_ms(&meta))
         };
-
-        let known_existing = HashSet::from([
-            leaf_with_parent.clone(),
-            parent_file.clone(),
-            standalone_leaf.clone(),
-        ]);
+        let known_existing = HashSet::from([leaf_with_parent.clone(), parent_file.clone(), standalone_leaf.clone(),]);
         let known_file_fingerprints = HashMap::from([
             (leaf_with_parent.clone(), meta_fp(&leaf_with_parent)),
             (parent_file.clone(), meta_fp(&parent_file)),
             (standalone_leaf.clone(), meta_fp(&standalone_leaf)),
         ]);
-
         let expected_with_parent = locator_fingerprint(&leaf_with_parent);
         let expected_standalone = locator_fingerprint(&standalone_leaf);
-
         let batch = locator_fingerprints_for_paths(
             &[leaf_with_parent.clone(), standalone_leaf.clone()],
             Some(&known_existing),
@@ -2727,31 +2569,20 @@ mod tests {
         assert_eq!(batch.get(&leaf_with_parent), Some(&expected_with_parent));
         assert_eq!(batch.get(&standalone_leaf), Some(&expected_standalone));
 
-        // Now create `missing_parent` on disk AFTER `known_existing` was captured:
-        // when `known_existing` is supplied and omits `missing_parent`, batch lookup
-        // must NOT stat the missing parent on disk.
         std::fs::write(&missing_parent, b"late-parent").expect("write late parent");
         let no_stat_batch = locator_fingerprints_for_paths(
             &[standalone_leaf.clone()],
             Some(&known_existing),
             Some(&known_file_fingerprints),
         );
-        assert_eq!(
-            no_stat_batch.get(&standalone_leaf),
-            Some(&expected_standalone)
-        );
-        // Without `known_existing`, disk probe sees the newly created parent.
+        assert_eq!(no_stat_batch.get(&standalone_leaf), Some(&expected_standalone));
         let disk_batch = locator_fingerprints_for_paths(
             &[standalone_leaf.clone()],
             None,
             Some(&known_file_fingerprints),
         );
-        assert_eq!(
-            disk_batch.get(&standalone_leaf),
-            Some(&locator_fingerprint(&standalone_leaf))
-        );
+        assert_eq!(disk_batch.get(&standalone_leaf), Some(&locator_fingerprint(&standalone_leaf)));
 
-        // PrecomputedFingerprintsGuard overrides locator_fingerprint on the current thread
         // and restores previous state on drop.
         let sentinel = "999:123456".to_string();
         {
@@ -2760,13 +2591,9 @@ mod tests {
                 sentinel.clone(),
             )]));
             assert_eq!(locator_fingerprint(&standalone_leaf), sentinel);
-            // Uncovered path still falls back cleanly to disk computation.
             assert_eq!(locator_fingerprint(&leaf_with_parent), expected_with_parent);
         }
         assert_ne!(locator_fingerprint(&standalone_leaf), sentinel);
-
-        // Verify dependency_manifest_fingerprints_snapshot reflects installed manifests
-        // under the guard without overwriting unrelated manifests permanently.
         let before_dep = dependency_manifest_snapshot();
         let before_id = dependency_identity_manifest_snapshot();
         {

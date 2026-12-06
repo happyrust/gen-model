@@ -1,15 +1,6 @@
 //! BRAN 拓扑原语（GitHub #176）：成员序列 / 流向 / 焊缝定位 / 前后直管段测量。
-//!
 //! 全部在 `mbd::branch_query_with_diameters` 给的成员表上纯派生，不新读库：
-//!
 //! - **序列 / 流向**：`members` 按 `order` 排序即「模型树顺序 = 流向」约定，`elems[0]` 是上游端；
-//! - **沿轴位置**：每个成员记 `along_start_mm` / `along_end_mm`（链首累计），焊缝定位、
-//!   焊缝间距、跨 BRAN 距离全用它；
-//! - **直管段**：隐式管身（refno 含 `~`）与显式 TUBE 是唯一占轴直段；零长穿过件
-//!   （WELD / ATTA，`start == end`）不打断直段、只跳过不计长；
-//! - **焊缝**：`noun == "WELD"`，`dtxr` 含 `SHOP` = 车间焊、含 `ADJUST` = 调整焊（否则现场焊），
-//!   `weld_number` 是 `:ZD_WLDN` 原文。
-//!
 //! 入口 `GET /api/v1/rule-check/bran/chain?refno=<bran>`（自检/下游工单共用的链视图）。
 
 use aios_core::RefU64;
@@ -79,25 +70,16 @@ pub struct ChainElem {
 
 impl ChainElem {
     /// 是不是「占轴直段」：隐式管身或显式 TUBE。
-    /// 直管段测量只累计它；其余成员（含零长件）见 [`BranchChain::straight_run`] 语义。
-    pub fn is_straight(&self) -> bool {
-        self.implicit || STRAIGHT_NOUNS.contains(&self.noun.as_str())
-    }
+    pub fn is_straight(&self) -> bool { self.implicit || STRAIGHT_NOUNS.contains(&self.noun.as_str()) }
 
     /// 零长穿过件：轴上只占一个点，不打断直段、不贡献长度。
-    pub fn is_pass_through(&self) -> bool {
-        self.length_mm <= ZERO_LEN_MM
-    }
+    pub fn is_pass_through(&self) -> bool { self.length_mm <= ZERO_LEN_MM }
 
     /// 焊缝件。
-    pub fn is_weld(&self) -> bool {
-        self.noun == "WELD"
-    }
+    pub fn is_weld(&self) -> bool { self.noun == "WELD" }
 
     /// 管附件件（`ATTA`）。
-    pub fn is_atta(&self) -> bool {
-        !self.implicit && self.noun == "ATTA"
-    }
+    pub fn is_atta(&self) -> bool { !self.implicit && self.noun == "ATTA" }
 
     /// 焊缝类别：`DTXR` 含 `ADJUST` → 调整焊；含 `SHOP` → 车间焊；否则现场焊。
     /// 非 WELD 成员返回 `None`。
@@ -134,7 +116,6 @@ pub struct BranchChain {
     /// 成员序 = 流向：`elems[0]` 上游端，`elems.last()` 下游端。
     pub elems: Vec<ChainElem>,
     /// BRAN 的 `FLOWDIRECTION` 原文（`FORWARD`/`BACKWARD`/`BOTH`…）：`BACKWARD`/`BOTH` 时
-    /// 「成员序即流向」不成立的信号，规则侧要按它裁定而不是假定正向。
     pub flow_direction: Option<String>,
     /// 尾端 `TREF` 是否有外部连接目标（通风#18：无连接关系时末端须有 CAP 或 MESH）。
     pub has_tail_connection: bool,
@@ -143,9 +124,7 @@ pub struct BranchChain {
     pub warnings: Vec<String>,
 }
 
-fn v3(source: [f64; 3]) -> Vec3 {
-    Vec3::new(source[0] as f32, source[1] as f32, source[2] as f32)
-}
+fn v3(source: [f64; 3]) -> Vec3 { Vec3::new(source[0] as f32, source[1] as f32, source[2] as f32) }
 
 /// 一处焊缝的快照（报告用）。
 #[derive(Debug, Clone, Serialize)]
@@ -170,9 +149,7 @@ pub struct WeldGap {
     pub gap_mm: f64,
 }
 
-fn positive_finite(v: Option<f64>) -> Option<f64> {
-    v.filter(|x| x.is_finite() && *x > 0.0)
-}
+fn positive_finite(v: Option<f64>) -> Option<f64> { v.filter(|x| x.is_finite() && *x > 0.0) }
 
 /// 从 `BranchMember` 提取 ATTA 护板宽（沿管轴向）与护板高/厚（径向/焊脚高），以及是否携带可见 `SRTO` 原语。
 fn extract_atta_pad_dims(member: &plant_mbd::BranchMember) -> (Option<f64>, Option<f64>, bool) {
@@ -220,7 +197,6 @@ fn extract_atta_pad_dims(member: &plant_mbd::BranchMember) -> (Option<f64>, Opti
 }
 
 /// 将未打断直管段的非焊缝零长穿过件（如 `!SPKBRK` `ATTA`）按自身 `pos` 投影回所在子段直管，
-/// 修正其 `along_start_mm` / `along_end_mm`（真实库成员序常为 `站点 -> ATTA -> 未切分 TUBI`）。
 fn project_passthrough_along_straight_runs(elems: &mut [ChainElem]) {
     let is_subrun_elem = |e: &ChainElem| {
         e.is_straight() || (!e.implicit && e.is_pass_through() && !e.is_weld())
@@ -282,7 +258,6 @@ fn project_passthrough_along_straight_runs(elems: &mut [ChainElem]) {
 
 impl BranchChain {
     /// 从 `branch_query` 结果建链：成员按 `order` 排序，累计沿轴距。
-    /// 成员表为空 → `Err`（整条 BRAN 没有成员）。
     pub fn from_query(branch_refno: RefU64, result: &BranchQueryResult) -> Result<Self, String> {
         if result.members.is_empty() {
             return Err(format!("BRAN {} 的成员表为空", branch_refno.to_pdms_str()));
@@ -363,28 +338,17 @@ impl BranchChain {
     }
 
     /// refno（含隐式 `a~b`）在链中的下标。
-    pub fn index_of(&self, refno: &str) -> Option<usize> {
-        self.elems.iter().position(|e| e.refno == refno)
-    }
+    pub fn index_of(&self, refno: &str) -> Option<usize> { self.elems.iter().position(|e| e.refno == refno) }
 
     /// `a` 是否在 `b` 上游（成员序 = 流向）；任一不在链中返回 `None`。
-    pub fn is_upstream(&self, a: &str, b: &str) -> Option<bool> {
-        Some(self.index_of(a)? < self.index_of(b)?)
-    }
+    pub fn is_upstream(&self, a: &str, b: &str) -> Option<bool> { Some(self.index_of(a)? < self.index_of(b)?) }
 
     /// 元件 `index` 朝 `dir` 方向的连续直管段长度 mm：
-    /// 从紧邻成员起逐件走，零长穿过件跳过不计长但继续，
-    /// 遇到第一个有长度的非直段成员（弯头/阀/法兰/三通…）或链端停止。
-    /// `index` 自身长度不计入。
-    pub fn straight_run(&self, index: usize, dir: Dir) -> f64 {
-        self.run_walk(index, dir).0
-    }
+    pub fn straight_run(&self, index: usize, dir: Dir) -> f64 { self.run_walk(index, dir).0 }
 
     /// 同 [`straight_run`]，顺带给出直段终点处的打断件下标（链端为 `None`）。
     /// 报告「谁在挡路」用——比如「距前弯头 850mm」里的前弯头。
-    pub fn run_boundary(&self, index: usize, dir: Dir) -> (f64, Option<usize>) {
-        self.run_walk(index, dir)
-    }
+    pub fn run_boundary(&self, index: usize, dir: Dir) -> (f64, Option<usize>) { self.run_walk(index, dir) }
 
     fn run_walk(&self, index: usize, dir: Dir) -> (f64, Option<usize>) {
         let step: i64 = match dir {
@@ -439,9 +403,7 @@ impl BranchChain {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 链视图 JSON（`/api/v1/rule-check/bran/chain`；也是后续 BRAN 规则违规详情里的元件描述）
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 pub struct ChainElemJson {
@@ -511,16 +473,13 @@ impl BranchChain {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 测试
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use plant_mbd::BranchMember;
 
-    /// `BranchMember` 跨仓契约字段多，按 JSON 构造（同 spatial_centerline 测试的理由）。
     fn member(refno: &str, order: u32, noun: &str, start: [f64; 3], end: [f64; 3]) -> BranchMember {
         serde_json::from_value(serde_json::json!({
             "refno": refno,
@@ -533,12 +492,7 @@ mod tests {
         .expect("BranchMember 夹具字段名须与 vendor 契约一致")
     }
 
-    fn weld(
-        order: u32,
-        refno: &str,
-        dtxr: Option<&str>,
-        weld_number: Option<&str>,
-    ) -> BranchMember {
+    fn weld(order: u32, refno: &str, dtxr: Option<&str>, weld_number: Option<&str>) -> BranchMember {
         serde_json::from_value(serde_json::json!({
             "refno": refno,
             "owner_refno": "1_100",
@@ -555,46 +509,31 @@ mod tests {
     fn chain(members: Vec<BranchMember>) -> BranchChain {
         BranchChain::from_query(
             RefU64(1_100),
-            &BranchQueryResult {
-                branch_refno: "1_100".to_string(),
-                members,
-                ..Default::default()
-            },
+            &BranchQueryResult { branch_refno: "1_100".to_string(), members,..Default::default() },
         )
         .unwrap()
     }
 
-    /// 管-弯头-管的链：直段上游到弯头止。
     #[test]
     fn straight_run_stops_at_elbow() {
         // 0: TUBI 500 → 1: ELBO(弦 100) → 2: TUBI 800 → 3: VALV 50
         let chain = chain(vec![
             member("1_1~1_2", 0, "TUBI", [0.0, 0.0, 0.0], [500.0, 0.0, 0.0]),
             member("1_2", 1, "ELBO", [500.0, 0.0, 0.0], [600.0, 100.0, 0.0]),
-            member(
-                "1_2~1_3",
-                2,
-                "TUBI",
-                [600.0, 100.0, 0.0],
-                [600.0, 900.0, 0.0],
-            ),
+            member("1_2~1_3", 2, "TUBI", [600.0, 100.0, 0.0], [600.0, 900.0, 0.0]),
             member("1_3", 3, "VALV", [600.0, 900.0, 0.0], [600.0, 950.0, 0.0]),
         ]);
-        // 阀门(3)上游直段 = TUBI(2) 800mm，到 ELBO 止
         assert_eq!(chain.straight_run(3, Dir::Upstream), 800.0);
         let (run, boundary) = chain.run_boundary(3, Dir::Upstream);
         assert_eq!(run, 800.0);
         assert_eq!(boundary, Some(1));
-        // 阀门下游直段 = 0（链端）
         assert_eq!(chain.straight_run(3, Dir::Downstream), 0.0);
-        // 弯头(1)下游直段 = 800
         assert_eq!(chain.straight_run(1, Dir::Downstream), 800.0);
         // 沿轴累计：ELBO 起点 500、终点 ≈641.42（弦长 √2·100，弯头按弦计长）
         assert_eq!(chain.elems[1].along_start_mm, 500.0);
         assert!((chain.elems[1].along_end_mm - 641.421).abs() < 0.01);
     }
 
-    /// 零长焊缝不打断直段：跨过它继续累计。
     #[test]
     fn welds_do_not_break_straight_run() {
         // 0: TUBI 300 → 1: WELD → 2: TUBI 400 → 3: ELBO
@@ -604,9 +543,7 @@ mod tests {
             member("w~1_2", 2, "TUBI", [300.0, 0.0, 0.0], [700.0, 0.0, 0.0]),
             member("1_2", 3, "ELBO", [700.0, 0.0, 0.0], [800.0, 100.0, 0.0]),
         ]);
-        // 弯头(3)上游直段 = 400+300 = 700（焊缝被跨过）
         assert_eq!(chain.straight_run(3, Dir::Upstream), 700.0);
-        // 焊缝定位：noun/编号/类别/沿轴位置
         let welds = chain.welds();
         assert_eq!(welds.len(), 1);
         assert_eq!(welds[0].refno, "1_w");
@@ -615,7 +552,6 @@ mod tests {
         assert_eq!(welds[0].along_mm, 300.0);
     }
 
-    /// 两焊缝间距 = 它们之间成员长度之和（TUBI+穿过件混合）。
     #[test]
     fn weld_gaps_sum_members_between() {
         let chain = chain(vec![
@@ -630,11 +566,9 @@ mod tests {
         assert_eq!(gaps[0].gap_mm, 80.0);
         assert_eq!(gaps[1].gap_mm, 200.0);
         assert_eq!(chain.welds()[1].kind, WeldKind::Adjust);
-        // 默认现场焊
         assert_eq!(chain.welds()[0].kind, WeldKind::Field);
     }
 
-    /// 流向 = 成员序；乱序输入按 order 归位。
     #[test]
     fn order_is_flow_direction() {
         let chain = chain(vec![

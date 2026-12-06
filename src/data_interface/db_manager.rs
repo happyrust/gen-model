@@ -1,16 +1,11 @@
 use aios_core::options::DbOption;
 use aios_core::pdms_types::*;
 use std::collections::HashMap;
-use std::str::FromStr;
 // use bevy::utils::HashMap;
-// use crate::aql_api::children::{
-//     query_travel_children_with_types_and_cata_hash, query_travel_children_with_types_aql,
-// };
 use crate::data_interface::interface::PdmsDataInterface;
 use crate::data_interface::tidb_manager::AiosDBManager;
 
 use bitflags::bitflags;
-use dashmap::DashMap;
 
 bitflags! {
     #[derive(Copy, Clone, Eq, PartialEq)]
@@ -38,12 +33,9 @@ impl AiosDBManager {
         let db_option = &self.db_option;
         let mut target_refnos = vec![];
         for &db_no in db_nos {
-            let refnos = self
-                .get_refnos_by_types(db_option.project_name.as_str(), &["SITE"], &[db_no])
-                .await?;
+            let refnos = self.get_refnos_by_types(db_option.project_name.as_str(), &["SITE"], &[db_no]).await?;
             target_refnos.extend_from_slice(&refnos);
         }
-
         Ok(target_refnos)
     }
 

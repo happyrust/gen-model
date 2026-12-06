@@ -1,24 +1,18 @@
 //! L2 回放夹具（`docs/plans/2026-10-25-incremental-update-automated-test-suite-plan.md` §3.1 / §5.2）：
 //! 把录好的会话链按 SAVEWORK 逐步「就地」喂给**真的**监听器 / 调度器 / worker / 水位 / 任务表，不要 E3D。
-//!
 //! 每条用例（`cases/*.json`）一套进程：先在随机回环端口起一台一次性的 `bin/surreal.exe`（rocksdb 在运行目录里，
 //! 与 `l3_suite` 同款），再从仓根 `DbOption.toml` 派生一份配置（`project_path` → 影子工程根、`watch_dbnums` 只圈用例
 //! 的库、`auto_initialize_new_dbnums = true`、`v_ip` / `v_port` 指向那台 surreal、随机 HTTP 端口），以 `AIOS_STORE_MODE=rocksdb`
 //! + `AIOS_DATA_FACE=ingest` 起本仓的 `aios-database.exe`（**摄入形态**——批次 / 水位 / 任务都在这一面；`mem` 存储走的是
 //! 读透形态，没有水位，不是本夹具要测的那一层），等该库从会话 S 初始化到三水位相等，然后逐步
 //! `db_session_fixture replay-step` → 等 `applied == file_latest == model == to` → 按用例断言（O2 库上行 / O3 回执与水位）。
-//!
 //! 前置（每条回放用例独立 `#[test] #[ignore]`；缺任一条真跑时显式 `panic!`，不再静默通过）：
-//! - `AIOS_REPLAY_PROJECT_ROOT`：影子工程根（`scripts/replay/New-ShadowProjectRoot.ps1` 造，别的项目 junction、
 //!   `ams000` 硬链接，被回放的 DESI 留空）；
 //! - 仓根 `DbOption.toml`（本机开发配置，模板 / 资产路径从它来）。
-//!
-//! 跑法：
 //! - 仅编译与自测（CI / 无影子根）：`cargo test --test increment_replay`（14 条回放用例显式记 `ignored`）；
 //! - 本机全量回放：`cargo test --test increment_replay -- --include-ignored --nocapture --test-threads=1`；
 //! - 只跑单条：`cargo test --test increment_replay <test_name> -- --include-ignored --nocapture`
 //!   （亦兼容旧环境变量 `AIOS_REPLAY_CASE=<name>`）。
-//! 单条用例的超时：初始化 10 min、每步 180 s。
 
 mod assertions;
 mod case;
@@ -56,8 +50,6 @@ struct FreshRoomCheck {
     tables: RoomTables,
 }
 
-/// 三张房间表对拍时数的容差（毫米）：成员到面板中心的距离、面板的高度范围。两台服务一台是增量前移出来的、
-/// 一台是从文件整个算的，盒是 f32，末位会差；真挪了位置的差是整毫米起跳。
 const ROOM_TABLE_TOLERANCE: f64 = 0.05;
 
 fn run_case(env: &Env, case: &Case) {
@@ -75,7 +67,6 @@ fn run_case(env: &Env, case: &Case) {
     );
 
     // 这条用例的工程目录要在影子工程根里（缺省 AMS；别的工程要用以它为主造出来的那一份影子根）。
-    // 不认识的键不参与判定：先说清楚，免得把「没判」当成「判过了」。
     if !case.unknown_keys.is_empty() {
         eprintln!(
             "== 用例 {} 里有回放程序不认识的键，这些格**没有判**（拼错了？想当注释就以下划线开头）：{}",
@@ -137,7 +128,6 @@ fn run_case(env: &Env, case: &Case) {
         ));
     }
 
-    // 2. 起服务，等初始化到 S（命中起点快照时跳过冷初始化）。
     let port = free_port();
     let surreal_port = free_port();
     let derived_config_path = run_dir.join("DbOption.toml");
@@ -253,7 +243,6 @@ fn run_case(env: &Env, case: &Case) {
     } else if seed_hit {
         service.wait_startup_settled(Duration::from_secs(180), "seed-cache-hit");
     }
-    // 前置状态（`seed`）：只在这里造得了的东西——库级目录落款只有真跑过整库生成才会写，
     // 而「落后」要一个钉在旧会话上的落款。写在 init 断言之前，断言块就在同一拍里等对账。
     for sql in &case.seed {
         let rows = service.store_rows(sql);
@@ -282,7 +271,6 @@ fn run_case(env: &Env, case: &Case) {
         stash_after(&service, &mut stash, case.start, init_checks, "init");
     }
 
-    // 3. 逐步回放。
     // 步时刻序号（INC-I04）：每次 fixture 写盘完成后记 steps.jsonl，主库与伙伴库共用一支计数器。
     let step_seq = std::cell::Cell::new(0u64);
     let replay_step = |to: u32, half: Option<&str>, rollback: bool| {
@@ -313,16 +301,10 @@ fn run_case(env: &Env, case: &Case) {
         .collect();
     let mut fresh_room_checks: Vec<FreshRoomCheck> = Vec::new();
     for step in &case.steps {
-        // 步一级的 `known_red`：这一步的规格钉住了、产品还没修。整条用例的 `known_red` 是另一回事
-        // （在 `load_cases` 之后统一跳过）。步一级跳过会把本条剩下的步一起跳过——步与步是串起来的，
-        // 中间少一步后面的水位就对不上，所以现在没有用例这么写；留着这一格是为了将来「末尾补一刀」那种。
         if step.known_red && !known_red_allowed(&case.name) {
             eprintln!("== 跳过 {} 的这一步（known_red）：{step:?}", case.name);
             break;
         }
-        // 失败注入要发生在「文件前移」之前，服务才是在这一窗的生成里失败（INC-F05 / H05，计划 §6 D6）。
-        // 若同一步还设了 `push_while_down`（非 `hold_primary`），把改 `AIOS_TEST_FAIL_ROOTS` 与
-        // 「停机 → 推文件 → 拉起」合并成一次停机窗口，避免服务先按旧文件冷启动抢跑补算。
         let fail_roots_change: Option<(Option<String>, &str)> = if !step.fail_roots.is_empty() {
             Some((Some(step.fail_roots.join(",")), "失败注入"))
         } else if step.clear_fail_injection {
@@ -336,19 +318,16 @@ fn run_case(env: &Env, case: &Case) {
                 service.restart_with_fail_roots(roots.clone(), what);
             }
         }
-        // 步一级的前置状态：要在这一窗的文件前移之前写进库。
         for sql in &step.seed {
             let rows = service.store_rows(sql);
             eprintln!("  [seed → {}] {sql} → {} 行", step.to, rows.len());
         }
-        // 别的库（或 hold_primary 时的主库）上「因这一步多出来的任务」与日志锚点都要在推任何文件之前记下，
         // 防止非 DESI 伙伴库刚一落盘就被监听器抢跑触发级联而漏捉。
         let tasks_before: BTreeMap<u32, std::collections::BTreeSet<String>> = step
             .companion_tasks
             .iter()
             .map(|expect| (expect.dbnum, service.task_ids(expect.dbnum)))
             .collect();
-        // 这一步的日志从这里算起（`log_must_contain`、`kill_on_log` 只看这之后的）。
         service.mark_log();
         for (&dbnum, &to) in &step.companion_to {
             let companion = companion_of(case, dbnum);
@@ -371,8 +350,6 @@ fn run_case(env: &Env, case: &Case) {
         }
         if !step.hold_primary {
             if step.push_while_down {
-                // 后端停着的时候有人保存：停 →（若同停清/挂钩子则先改 env）→ 推文件 → 拉起，
-                // 启动时要自己发现落后并按新文件水位重对账。
                 let what = fail_roots_change
                     .as_ref()
                     .map(|(_, what)| *what)
@@ -387,7 +364,6 @@ fn run_case(env: &Env, case: &Case) {
                 replay_step(step.to, step.half.as_deref(), step.rollback);
             }
             if let Some(needle) = &step.kill_on_log {
-                // 一窗做到一半杀进程：等这一步的日志里出现这一句（位置由延时钩撑开），杀掉再拉起。
                 let line = service
                     .wait_for_log_after_mark(needle, Duration::from_secs(180), "kill_on_log")
                     .unwrap_or_else(|| {
@@ -451,8 +427,6 @@ fn run_case(env: &Env, case: &Case) {
             continue;
         }
         if let Some(race) = &step.race {
-            // 等监听器把 to 的批次跑起来（测试钩正在冻结与复核之间等着），再把下一会话按真机的写序塞进去：
-            // 先页（含对 to 会话页的就地改写——anchor 就是在这一半变的），后头。
             let needle = format!("[测试钩] 窗口右端 {}：", step.to);
             let line = service.wait_for_log_line(&needle, Duration::from_secs(120), "race");
             eprintln!("  [race] {line}");
@@ -475,7 +449,6 @@ fn run_case(env: &Env, case: &Case) {
         };
         let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
         if let Some(stay) = step.expect_model_sesno_stay {
-            // 预期失败的那一窗不能等三水位（它们不该追上来）：等任务落终态，然后只判 model_sesno 没被推。
             let deadline = Instant::now() + timeout;
             let task = loop {
                 service.assert_alive(&what);
@@ -551,7 +524,6 @@ fn run_case(env: &Env, case: &Case) {
             );
             eprintln!("  [{what}] 连败账已清");
         }
-        // 先对拍再断言：对拍要看的是这一窗（如整库重建）落库的行，不是 `generate_prime` 补常驻之后的投影。
         if let Some(at) = step.records_equal_to_step {
             compare_with_stash(&service, &stash, at, step.records_equal_tolerance, &what);
         }
@@ -595,7 +567,6 @@ fn run_case(env: &Env, case: &Case) {
             });
         }
     }
-    // RI-12 与刚体前移对拍都要打一枪整库全量重建，放在全部步骤之后：它会把这几个根重算一遍，中途打会把后面的窗搅乱。
     if !case.rebuild_edges_equal.is_empty() || !case.rebuild_records_equal.is_empty() {
         assert_rebuild_parity(&mut service, case, "rebuild 对拍");
     }
@@ -603,13 +574,11 @@ fn run_case(env: &Env, case: &Case) {
     if case.probe_execute {
         assert_operator_surface(&service, case);
     }
-    // 预算门要在服务进程退出、stdout 句柄关上之后采日志（和事后手工 collect 同一时刻）。
     if case.budget_gate {
         check_increment_budget(&mut service, &run_dir, &case.name);
     }
     // 服务随 Drop 按句柄杀掉；工作文件留在终态，下一条用例 init 前删掉重写（`clear_for_replay_init`）。
     drop(service);
-    // 全新初始化对拍放在被测服务退出之后：它要把工作文件重置到那一步的时刻，服务还活着会把这当成文件回退。
     for check in &fresh_room_checks {
         assert_rooms_equal_fresh_init(env, case, &run_dir, check);
     }
@@ -625,10 +594,7 @@ fn room_table_sizes(tables: &RoomTables) -> String {
 
 /// `rooms_equal_fresh_init`：把工作文件重置到那一步的时刻，另起一台空库的后端从零初始化，等房间收敛后读三张房间表，
 /// 与增量那台当时记下的逐行对拍（`room_tables_differ`）。
-///
 /// 这一台的派生配置、监听名单、额外环境变量与增量那台相同；用例的 `seed` 不重放（那是给目录落款这类前置状态用的，
-/// 不进房间表）。运行目录是用例运行目录的兄弟 `<用例运行目录>-fresh-<会话>`：日志、配置、一次性库自成一套，
-/// 不和增量那台的混在一起（预算门、`log_must_not_contain` 都是按目录收日志的）。
 fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: &FreshRoomCheck) {
     let what = format!("全新初始化对拍 @ {}", check.to);
     let name = run_dir
@@ -637,7 +603,6 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
         .unwrap_or("run");
     let fresh_dir = run_dir.with_file_name(format!("{name}-fresh-{}", check.to));
     fs::create_dir_all(&fresh_dir).expect("fresh run dir");
-    // 「运行目录 <路径>」这几个字是给 `Invoke-SuiteReplay.ps1` 认的：它按这个字样找到目录，跑完把里面的一次性库删掉。
     eprintln!(
         "  [{what}] 另起一台空库的后端从零初始化，运行目录 {}",
         fresh_dir.display()
@@ -722,13 +687,8 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
 }
 
 /// init 前把影子根里 `relative` 这个路径上的东西删掉（不碰原件），回完整路径。
-///
 /// `replay-init` 对已有文件是就地覆写；影子根里凡是没列进 `-Replayed` 的库都是到真工程原件的硬链接，覆写会写穿过去。
 /// 先删掉这一个链接，让 `replay-init` 写出独立的新文件（服务此时还没起、surreal 每条用例新建，没有要保的 `StableFileId`）。
-/// `db_session_fixture` 自己也拒绝覆写多链接文件（TH-1），这里是第一道，那里是兑底。
-///
-/// 影子根里别的项目目录都是 junction：从工程根到文件的每一级目录只要有一级是重解析点（junction / 符号链接），
-/// 写进去就是写真工程，删链接也救不了——直接拒绝，让人把这个库列进影子根的 `-Replayed`。
 fn clear_for_replay_init(project_root: &Path, relative: &str) -> PathBuf {
     let path = project_root.join(relative);
     #[cfg(windows)]
@@ -759,9 +719,6 @@ fn clear_for_replay_init(project_root: &Path, relative: &str) -> PathBuf {
 }
 
 /// 兼容旧习惯 `AIOS_REPLAY_CASE=<name>`（去掉 `.json` 或带 `.json` 都认）：
-/// - 未设或空串 → 正常跑；
-/// - 设了且命中本用例 → 正常跑；
-/// - 设了且命中另一条已声明用例 → 返回 `Ok(false)`，调用方打一行提示后跳过；
 /// - 设了却不对应任何已声明用例 → 返回 `Err(...)`，由调用方显式 `panic!`（拼错名字不静默放行）。
 fn should_run_replay_case(
     file: &str,
@@ -867,7 +824,6 @@ replay_cases! {
 }
 
 /// 宏声明的 `DECLARED` 名单必须与磁盘上 `tests/increment_replay/cases/*.json` 一一对应：
-/// 新增用例文件漏登记、删除文件忘清理，或文件名与 JSON `name` 对不上，都在这里先红。不要回放环境。
 #[test]
 fn declared_replay_cases_match_cases_directory() {
     let dir = repo().join("tests/increment_replay/cases");
@@ -956,11 +912,9 @@ fn clearing_for_replay_init_detaches_the_link_without_touching_the_original() {
     assert_eq!(cleared, root.join(relative));
     assert!(!cleared.exists(), "链接该被删掉，给 replay-init 写独立文件");
     assert_eq!(fs::read(&original).unwrap(), b"the real project file");
-    // 再来一次（路径已经不在）也不报错。
     assert_eq!(clear_for_replay_init(&root, relative), cleared);
 }
 
-/// 用例里拼错的、还没实现的键报得出来（带路径），注释键、别名、映射里的数据键不误报。不要回放环境。
 #[test]
 fn unknown_case_keys_are_reported_with_their_path() {
     let text = serde_json::json!({
@@ -993,7 +947,6 @@ fn unknown_case_keys_are_reported_with_their_path() {
     );
 }
 
-/// 派生配置跟着用例的工程走：不写工程，除了那六个键一个字不动；写了工程，工程名、工程码、库的命名空间、
 /// MDB、元件库次序换成它的，退役的 `included_projects` 和注释掉的行不动。不要回放环境。
 #[test]
 fn derived_config_follows_the_case_project() {
@@ -1082,10 +1035,6 @@ fn derived_config_follows_the_case_project() {
     assert!(!other.contains("AvevaMarineSample"), "{other}");
 }
 
-/// `records_differ` 把 `q` 与 `-q` 当同一个旋转（刚体前移对拍：便宜路与整根重算各自分解矩阵），
-/// 真不同的旋转与平移照样报出来。不要回放环境。
-/// 没有伙伴库的用例（现有八条）形状与加伙伴库之前完全一样：监听名单仍是「写了的名单或主库」，
-/// 步上不出现伙伴库字段。
 #[test]
 fn cases_without_companions_keep_the_single_dbnum_shape() {
     for case in load_cases() {
@@ -1129,9 +1078,7 @@ fn records_compare_rotations_up_to_sign() {
         )
         .is_none()
     );
-    // 半圈附近 w 只剩浮点噪声、两边噪声的符号还相反：`Z is D` 的 EQUI 绕 U 转 90° 后就是这样
     // （ams8000-equi-rotate-chain 的 736：转后 Y is W 5 S and Z is D，q ≈ ±(0.737, -0.676, 0, 0)）。
-    // 按分量给单个四元数定符号会在这里误报。
     assert!(
         records_differ(
             &[record([0.737, -0.676, 0.0, 3e-7], 10.0)],
@@ -1153,10 +1100,7 @@ fn records_compare_rotations_up_to_sign() {
 
 /// 被测服务的 CWD 必须是运行目录，不能是仓根：服务按进程 CWD 取单实例锁（`.gen-model.instance.lock`，Windows 上
 /// deny-share 打开），仓根那把锁常被本机常驻开发服务（监听 0.0.0.0:8022）持有，每条用例都会在 `stage=instance-lock`
-/// 退出 1；CWD 在仓根还会把 `<stamp>_dblog.txt` / `accel_tree_*.snapshot` / `accel_tree.bin` 写进仓根，污染检出。
 /// 而 `aios_core` 连库时按 CWD 相对路径 `resource/surreal` 装函数脚本，目录不在就 `Failed to define common functions …
-/// (os error 3)`，所以 `Service::start` 必须先把仓根的脚本拷进运行目录再 spawn。首次启动与冷重启共用 `spawn_server`，
-/// 两条路一起钉住。不要回放环境。
 #[test]
 fn the_service_under_test_runs_from_the_run_directory_with_staged_surql_scripts() {
     let source = include_str!("harness.rs");
@@ -1195,7 +1139,6 @@ fn the_service_under_test_runs_from_the_run_directory_with_staged_surql_scripts(
     );
 }
 
-/// 窗口规划那一行拆成数：会话号每次录都不同，回放用例按字段比（`Step::plan_totals`）。
 #[test]
 fn plan_totals_line_parses_into_numbers() {
     let line = "window 1262→1264: candidates=3 (+1 ~2 -0) rolled_up=0 unchanged=1 no_model=1 \
@@ -1216,7 +1159,6 @@ fn plan_totals_line_parses_into_numbers() {
     );
     assert!(parse_plan_totals("别的告警，不是规划那一行").is_none());
 
-    // 任务回执里的原样：前面拼着根一级的账，两半都有 `regen`，各记各的。
     let receipt = "dbnum=8000: dbnum=8000: window 1543→1544 roots_T=1024 roots_S=1024 touched=1 regen=1 \
                    delete=0 advance=1023 lazy=0 | window 1543→1544: candidates=2 (+0 ~1 -1) rolled_up=1 \
                    unchanged=0 no_model=1 (metadata_only=0 unread_attribute=0 cache_stamp=0) unresolved=0 \
@@ -1239,7 +1181,6 @@ fn plan_totals_line_parses_into_numbers() {
 }
 
 /// 新录的链用的那几格解得开：本机终稿 `source_file`、别的工程 `project`、步一级的 `seed`，以及落到件上的期望
-/// （不在单元里的根、warnings、规划各项、几何计数与样本、交付删除记录）。
 #[test]
 fn cases_accept_a_local_final_file_and_unit_level_expectations() {
     let case: Case = serde_json::from_value(serde_json::json!({
@@ -1297,7 +1238,6 @@ fn cases_accept_a_local_final_file_and_unit_level_expectations() {
 }
 
 /// 非 DESI 伙伴库（如目录库 CATA 5052）：不进 `watch_list`，`strict_keys` 认识 `non_desi`，
-/// `hold_primary` 步允许用 `companion_tasks` 核对主库收到的目录级联任务。
 #[test]
 fn non_desi_companions_skip_watch_list_and_allow_primary_tasks_when_held() {
     let raw = serde_json::json!({
@@ -1389,7 +1329,6 @@ fn data_batch_still_closing_handles_syst_window_rollback_and_reconcile_requeue()
         8191,
         1456
     ));
-    // 2. 回退后重跑：历史里已有更早的同右端 succeeded，但新任务仍在 running → 仍须等待
     assert!(data_batch_still_closing_from_tasks(
         &[task(8000, 729, "running"), task(8000, 729, "succeeded")],
         8000,
@@ -1407,7 +1346,6 @@ fn data_batch_still_closing_handles_syst_window_rollback_and_reconcile_requeue()
         8000,
         728
     ));
-    // 5. 已落终态或冷重启空表或其它库/其它右端 running → 立即放行
     assert!(!data_batch_still_closing_from_tasks(
         &[task(8191, 1456, "succeeded")],
         8191,
@@ -1420,7 +1358,6 @@ fn data_batch_still_closing_handles_syst_window_rollback_and_reconcile_requeue()
         1456
     ));
 
-    // Meta 库判相名单与 DataPhase::of_db_type 一致
     for meta in ["SYST", "syst", "DICT", "COMM", "MISC", "GLB", "GLOB"] {
         assert!(is_meta_db_type(meta), "{meta} 应判为 meta 库");
     }
@@ -1430,7 +1367,6 @@ fn data_batch_still_closing_handles_syst_window_rollback_and_reconcile_requeue()
 }
 
 /// `rooms_equal_fresh_init` 的比法：两台服务各自算出来的浮点尾数不算差别；多一行、少一行、数真的变了、一边有数一边空、
-/// 同一行一边写了两遍、某张表只有一边读到，都要报出来，没差别的表不出现在报告里。不要回放环境。
 #[test]
 fn room_tables_compare_by_identity_and_numbers_within_tolerance() {
     let row = |identity: &str, numbers: &[Option<f64>]| RoomRow {
@@ -1460,7 +1396,6 @@ fn room_tables_compare_by_identity_and_numbers_within_tolerance() {
     );
     assert!(room_tables_differ(&base(), &noisy, 0.05).is_empty());
 
-    // 成员挪走了、旧归属没撤：增量那边多留一行。反过来就是新归属没写上。
     let mut stale = base();
     stale
         .get_mut("room_relate")
@@ -1478,7 +1413,6 @@ fn room_tables_compare_by_identity_and_numbers_within_tolerance() {
         "{problems}"
     );
 
-    // 面板挪了 200、高度范围没跟上。
     let moved = tables(
         base()["room_relate"].clone(),
         vec![row("面板 a 房间 r", &[Some(6230.0), Some(6530.0)])],
@@ -1517,7 +1451,6 @@ fn room_tables_compare_by_identity_and_numbers_within_tolerance() {
 }
 
 /// `rooms_equal_fresh_init` 只能写在「库停在 `to`」的步上：`init` 上、不等主库水位的步上写了，装载用例时就报出来——
-/// 不然对拍的是另一个时刻，红了绿了都不说明问题。回退步（`rollback`）库是重建到 `to` 的，可以开。不要回放环境。
 #[test]
 fn fresh_init_comparison_is_refused_where_the_store_does_not_land_on_the_step() {
     let case = |init: Value, step: Value| -> Case {
@@ -1572,7 +1505,6 @@ fn fresh_init_comparison_is_refused_where_the_store_does_not_land_on_the_step() 
     }
 }
 
-/// `t4-whole-library-retry-limit` 第二步必须把「清失败钩子」和「停机推 726 再拉起」合在同一次重启里，
 /// 避免服务先带着 `ams8000=725, model_sesno=0` 冷启时 `room-dbnums` 先把 `1..=725` 补齐而与推 726 竞态。
 #[test]
 fn t4_whole_library_retry_limit_step_726_updates_fail_roots_atomically_while_down() {

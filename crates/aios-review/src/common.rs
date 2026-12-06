@@ -1,23 +1,10 @@
 //! 校审域 · 各子模块共用的类型、行映射、授权判定与持久层接缝。
-//!
 //! 旧端 `src/web_api/review_api.rs` 是 7k 行单文件；按计划 §5 T2 拆成
 //! `tasks / records / comments / attachments / sync / users` 后，跨文件共用的东西集中在这里：
-//! - 对外契约类型（`ReviewTask` / `ReviewComponent` / `ReviewAttachment` / `WorkflowStep`，
-//!   `platform`（T3）与 `sync` 也从这里取）与通用响应信封（`ActionResponse` 等）；
 //! - `review_tasks` 行映射（`TaskRow`）以及对旧数据形态的动态值转换；
-//! - 任务节点负责人判定与任务写操作授权（`authorize_task_write`）；
-//! - 附件白名单 / MIME / 文件头校验常量（上传 handler 与任务附件水合共用）；
 //! - 持久层接缝：`fresh_review_db` / `await_review_query*` / `review_workflow_history_schema_ready`
-//!   四个名字，自 T1b 落地起只是 `db.rs` / `schema.rs` 的再导出（落点、超时口径、持久化闸与
-//!   首启建表都在那两个文件里），六个子模块的 `use super::common::…` 不动。
-//!
-//! 与旧端的差异只在 SDK：surrealdb 3.x fork 的 `types::{RecordId, RecordIdKey, Datetime, Value}`、
 //! `SurrealValue` derive、`IndexedResults`，对应 gen-model 所用 2.1.4 fork 的
-//! `sql::{Thing, Id, Datetime, Value}`、serde derive、`Response`；取值语义不变。
-//!
 //! `review_tasks` 软删过滤：凡出现 `(deleted IS NONE OR deleted = false)` 的语句须与
-//! `platform::REVIEW_TASK_ACTIVE_SQL` 保持同步（见 plant-surrealdb 技能：可选 bool / 逻辑删除）。
-//! 文件归 T2（`docs/plans/2026-09-12-review-backend-port-plan.md` §5）。
 
 use anyhow::Result;
 use axum::http::StatusCode;
@@ -27,18 +14,13 @@ use serde_json::Value;
 
 use super::auth::TokenClaims;
 
-// ============================================================================
 // 持久层接缝（T1b `db.rs` / `schema.rs` 的再导出；旧端 review_db.rs 的调用面）
-// ============================================================================
 
 // 落点、超时与慢查询口径、持久化闸、首启建表建索引都在 `db.rs` / `schema.rs`；这里只把四个
-// 名字搬过来，六个业务子模块的 `use super::common::…` 一行不改。
 pub(super) use super::db::{await_review_query, await_review_query_long, fresh_review_db};
 pub(super) use super::schema::review_workflow_history_schema_ready;
 
-// ============================================================================
 // 契约类型（旧端 review_api.rs「Request/Response Types」中跨文件共用的部分）
-// ============================================================================
 
 /// 工作流步骤
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,9 +217,7 @@ pub struct TaskListQuery {
     pub offset: Option<i64>,
 }
 
-// ============================================================================
 // Database Row Types
-// ============================================================================
 
 #[derive(Debug, Deserialize)]
 pub(super) struct TaskRow {
@@ -262,15 +242,9 @@ pub(super) struct TaskRow {
     pub(super) created_at: Option<surrealdb::sql::Datetime>,
     pub(super) updated_at: Option<surrealdb::sql::Datetime>,
     /// Historical writes stored RFC3339 strings (see `create_task` /
-    /// `update_task`), while newer rows may store native `time::*` datetime.
-    /// Accept a dynamic value here so deserialization does not fail the entire
     /// page when a single legacy row carries a string.
-    ///
     /// 旧端接的是 `Option<surrealdb_types::Value>`（`SurrealValue` 原生取值）；本仓 2.1.4 fork
     /// 走 serde 桥（`mod.rs::sdk_compat_probe`），桥把 datetime / 字符串都送成裸字符串、数字送成
-    /// 数字，`sql::Value` 的 enum `Deserialize` 接不住裸字符串（`unknown variant`），一行带
-    /// due_date 就让 `take::<Vec<TaskRow>>` 整页报错。`serde_json::Value` 三种形态都接得住，
-    /// 再交给 [`value_to_timestamp_millis`]（RFC 3339 / 毫秒数 / 秒数都认）——
     /// 护栏 `task_row_reads_every_due_date_shape_through_the_sdk_bridge`。
     pub(super) due_date: Option<Value>,
     pub(super) current_node: Option<String>,
@@ -446,7 +420,6 @@ pub(super) fn mime_type_for_extension(ext: &str) -> Option<String> {
 }
 
 /// 对可在线预览的格式做文件头（magic bytes）校验，防止伪装文件借在线预览执行。
-/// 返回 false 表示声明的扩展名与实际内容不匹配。
 pub(super) fn attachment_content_matches_extension(ext: &str, data: &[u8]) -> bool {
     match ext {
         // ISO 32000 允许 %PDF- 出现在前 1024 字节内（与前端 validateAttachmentBytes 对齐）
@@ -803,11 +776,7 @@ pub(super) async fn query_review_task_page(
 
 /// Maximum number of single-row probes allowed when the bulk page query returns
 /// zero rows but `count()` reports rows exist. The fallback is a defensive net
-/// against partial-deserialize edge cases — historically it was bounded by
-/// `total`, which collapsed under large datasets (e.g. 200+ rows triggered
 /// 200+ serial ws queries, exhausting the SurrealDB ws channel and dead-locking
-/// every subsequent /api/review/* request). Capping the probe count keeps the
-/// recovery cheap even when deserialization is broken.
 pub(super) const REVIEW_TASK_FALLBACK_PROBE_CAP: i64 = 50;
 
 pub(super) async fn recover_review_task_page_with_row_probes(
@@ -860,15 +829,6 @@ pub(super) fn datetime_to_millis(dt: &Option<surrealdb::sql::Datetime>) -> i64 {
 }
 
 // 旧端 `flexible_value_to_millis(Option<&surrealdb_types::Value>)` 在这里没有对应物：
-// `TaskRow.due_date` 经 serde 桥落成 `serde_json::Value`，直接交给 `value_to_timestamp_millis`
-// （见 `TaskRow::due_date` 的注释与护栏测试）。
-
-pub(super) fn parse_datetime(s: &Option<String>) -> i64 {
-    s.as_ref()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
-}
 
 pub(super) fn parse_datetime_value(dt: &Option<surrealdb::sql::Datetime>) -> i64 {
     dt.as_ref()
@@ -950,8 +910,6 @@ pub(super) async fn lookup_task_record_context(
 }
 
 /// 节点 → 负责人的唯一口径（sj=发起人、jd=校核人且缺失时回退 reviewer、sh|pz=审核人）。
-/// 入参已 trim；`TaskRow` / `TaskRecordContext` / 附件上下文行三处都走这里，避免同一张
-/// 映射表抄三份后各自漂移。
 pub(super) fn current_node_owner_of<'a>(
     requester_id: &'a str,
     checker_id: &'a str,
@@ -988,17 +946,8 @@ pub(super) fn current_node_owner_for_task_row<'a>(
 }
 
 /// 当 JWT user_id 与节点指定的 owner_id 不一致时，给调用方一条能定位真正问题的错误消息。
-///
-/// 设计前提（外部驱动模式 / PMS 集成）：
-/// - 创建 task 时 PMS **不需要** 显式传 checker_id / approver_id；
 /// - 节点 owner 由 PMS 在每次 `POST /api/review/workflow/sync` 调用时通过
-///   `next_step.assignee_id` 显式同步给 plant3d；
-/// - plant3d 只负责按 next_step 记录与校验，不维护任何 owner 命名空间。
-///
-/// 因此能撞到这条错误的真实场景几乎只有一种：调用方走了**内部**
 /// `/api/review/tasks/{id}/{submit,return,approve,reject}` 路径，而那条路径
-/// 要求 `claims.user_id == task.<owner>_id` 完全相等（按内部 mode 设计）。
-/// 把当前实际值打出来 + 指引切到 `/workflow/sync` 才是有用的诊断。
 pub(super) fn format_owner_mismatch_error(
     operator_user: &str,
     current_node: &str,
@@ -1026,18 +975,8 @@ pub(super) fn format_owner_mismatch_error(
 }
 
 /// 任务写操作的操作者授权。
-///
 /// 背景：`review_auth_middleware` 只做认证不做授权；`submit_to_next_node` /
 /// `return_to_node` / 附件上传各自内联了操作者校验，但任务本身的增删改、
-/// start-review、cancel 这些旁路写操作此前完全不校验操作者，等于“持任意有效
-/// token 即可改他人单子”。这里统一补上。
-///
-/// 授权策略（必须兼容双驱动模式，不能把外部 PMS 驱动的正常调用挡掉）：
-/// - 内部模式：task 配置了节点负责人时，要求 `claims.user_id` 为**当前节点负责人**
-///   或**发起人**（requester）之一；
-/// - 外部驱动模式：task 的 requester/checker/approver/reviewer **全部为空**
-///   （PMS 不在 plant3d 侧维护 owner 命名空间，owner 由 PMS 每次 sync 显式声明），
-///   本侧无从判定 owner，放行以保持与现状一致，授权由 PMS 侧负责；
 /// - task 不存在或已删除 → Err(404)。
 pub(super) async fn authorize_task_write(
     id: &str,
@@ -1146,23 +1085,19 @@ pub(super) async fn lookup_task_form_id(id: &str) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-// ============================================================================
 // Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{
         Router,
-        body::{self, Body},
+        body::Body,
         http::{Request, StatusCode},
-        routing::get,
     };
     use serde_json::json;
     use tower::ServiceExt;
 
-    use crate::auth::TokenClaims;
     #[test]
     fn test_get_node_display_name() {
         assert_eq!(get_node_display_name("sj"), "编制");
@@ -1223,12 +1158,10 @@ mod tests {
         assert_eq!(task.status, "draft");
         assert_eq!(task.priority, "high");
         assert_eq!(task.current_node, "jd");
-        // checker_id 为空时应回退到 reviewer_id
         assert_eq!(task.checker_id, "user-2");
         assert_eq!(task.checker_name, "李四");
         assert_eq!(task.approver_id, "user-3");
         assert_eq!(task.approver_name, "王五");
-        // reviewer 字段兼容
         assert_eq!(task.reviewer_id, "user-2");
         assert_eq!(task.reviewer_name, "李四");
     }
@@ -1264,14 +1197,11 @@ mod tests {
 
         let task = row.to_review_task();
 
-        // checker_id 有值时优先使用
         assert_eq!(task.checker_id, "checker-1");
         assert_eq!(task.checker_name, "校核员");
         assert_eq!(task.approver_id, "approver-1");
-        // reviewer 字段仍保留原值
         assert_eq!(task.reviewer_id, "old-reviewer");
         assert_eq!(task.reviewer_name, "旧审核人");
-        // 默认值回退
         assert_eq!(task.status, "draft");
         assert_eq!(task.priority, "medium");
         assert_eq!(task.current_node, "sj");
@@ -1378,9 +1308,6 @@ mod tests {
     /// 计划 §7「7k 行拆分时形状走样」的 SDK 半边（2026-09-13 R5 复核）：`review_tasks` 整页经
     /// 2.1.4 fork 的 serde 桥读成 `TaskRow` 时，`due_date` 的三种在库形态——`create_task` /
     /// `update_task` 写的 RFC 3339 **字符串**、原生 datetime、缺省——都必须落成毫秒 / None。
-    /// 旧端 `Option<surrealdb_types::Value>` 走 `SurrealValue` 原生取值天然接得住；这里走
-    /// serde 桥，桥把 datetime / 字符串都送成裸字符串，`sql::Value` 的 enum `Deserialize`
-    /// 接不住（`unknown variant`），一行 due_date 就让 `take::<Vec<TaskRow>>` 整页报错——
     /// 表现是带截止日期的任务从列表消失、对它的写操作 404。用嵌入式 `mem://` 实跑钉住。
     #[tokio::test]
     async fn task_row_reads_every_due_date_shape_through_the_sdk_bridge() {
@@ -1438,13 +1365,10 @@ mod tests {
             "原生 datetime 形态"
         );
         assert_eq!(by_id("due-none").due_date, None, "缺省形态");
-        // 对外仍是北京时间字符串（`serialize_optional_beijing_datetime_millis`），与旧端逐字一致。
         let json = serde_json::to_value(by_id("due-string")).expect("serialize");
         assert_eq!(json["dueDate"], "2026-09-20 16:00:00");
     }
 
-    /// 从（已剥注释的）源码里挑出 SurrealQL 字面量：`r#"…"#` 原始串（可多行）与普通 `"…"` 串
-    /// （处理 `\"` 与行尾 `\` 续行），只认以语句关键字开头的。返回 `(起始行号, 文本)`。
     fn surrealql_literals(source: &str) -> Vec<(usize, String)> {
         const KEYWORDS: [&str; 12] = [
             "SELECT", "UPDATE", "CREATE", "DELETE", "INSERT", "UPSERT", "LET ", "BEGIN", "RETURN",
@@ -1489,7 +1413,6 @@ mod tests {
                 out.push((line_of(i), text));
                 i = j + 1;
             } else {
-                // 按字符步进：源码里有中文注释与字面量，按字节 +1 会切进多字节字符。
                 i += source[i..].chars().next().map_or(1, char::len_utf8);
             }
         }
@@ -1503,10 +1426,7 @@ mod tests {
             .collect()
     }
 
-    /// 计划 §7 SDK 风险的另一半：handler 逐字搬运，SurrealQL 字符串也逐字搬运，但引擎从旧端
     /// 3.x fork 换成了本仓 2.1.4 fork——语法不被本仓解析器接受的语句会在运行时整条 500，
-    /// 对前端就是「旧端能用、新端静默失效」。这里把八个 T2 文件里每条静态 SurrealQL 字面量
-    /// 过一遍 `surrealdb::sql::parse`（含 `{}` 的是 `format!` 模板，跳过并计数）。
     #[test]
     fn every_static_surrealql_literal_in_review_handlers_parses_under_the_bundled_engine() {
         let sources: [(&str, &str); 8] = [
@@ -1545,25 +1465,13 @@ mod tests {
         );
     }
 
-    // ========================================================================
-    // 路由清单护栏（宪法 VI · 计划 §6 A3；旧端对应 `stateless_web_api_route_paths()`）
-    // ========================================================================
-
-    /// 计划 §1.2 表里「鉴权 / 用户 / 提资单·任务 / 批注记录 / 评论·批注状态 / 附件 / 同步 /
     /// 健康」八个域的方法·路径全集，逐条对照 `plant3d-web/src/api/reviewApi.ts`。
-    ///
-    /// 表里有而这里没有的两处，都不是校审模块 `routes()` 能钉的：
     /// - 静态 `GET /files/review_attachments/{stored_name}`（旧端 `web_server/mod.rs:1434` 的
-    ///   `ServeDir`）挂在 Web 服务总入口，不经本域路由；
-    /// - PMS 平台入站 6 条与模型侧集成 2 条分属 T3 / T4，护栏由各自模块自己立。
-    ///
     /// 末两条（`returned` / `batch-reactivate`）前端当前未调用，但旧端
     /// `review_api.rs:1733` 起注册着，移植不减项，故一并钉住。
     const REVIEW_CONTRACT_ROUTES: &[(&str, &str, &str)] = &[
-        // 鉴权（reviewApi.ts:2356-2408）
         ("auth.rs", "post", "/api/auth/token"),
         ("auth.rs", "post", "/api/auth/verify"),
-        // 用户（reviewApi.ts:1775-1801）
         ("users.rs", "get", "/api/users"),
         ("users.rs", "get", "/api/users/me"),
         ("users.rs", "get", "/api/users/reviewers"),
@@ -1573,20 +1481,17 @@ mod tests {
         ("tasks.rs", "get", "/api/review/tasks/{id}"),
         ("tasks.rs", "patch", "/api/review/tasks/{id}"),
         ("tasks.rs", "delete", "/api/review/tasks/{id}"),
-        // 审核操作（reviewApi.ts:1103-1468）
         ("tasks.rs", "post", "/api/review/tasks/{id}/start-review"),
         ("tasks.rs", "post", "/api/review/tasks/{id}/approve"),
         ("tasks.rs", "post", "/api/review/tasks/{id}/reject"),
         ("tasks.rs", "post", "/api/review/tasks/{id}/cancel"),
         ("tasks.rs", "get", "/api/review/tasks/{id}/history"),
-        // 多级审批流转（reviewApi.ts:1167-1202）
         ("tasks.rs", "post", "/api/review/tasks/{id}/submit"),
         ("tasks.rs", "post", "/api/review/tasks/{id}/return"),
         ("tasks.rs", "get", "/api/review/tasks/{id}/workflow"),
         // 驳回重流转（旧端 `review_api.rs:1733`）
         ("tasks.rs", "get", "/api/review/tasks/returned"),
         ("tasks.rs", "post", "/api/review/tasks/batch-reactivate"),
-        // 批注记录（reviewApi.ts:1410-1455）
         ("records.rs", "post", "/api/review/records"),
         ("records.rs", "get", "/api/review/records/by-task/{task_id}"),
         (
@@ -1599,7 +1504,6 @@ mod tests {
             "delete",
             "/api/review/records/clear-task/{task_id}",
         ),
-        // 评论（reviewApi.ts:1493-1556）
         ("comments.rs", "post", "/api/review/comments"),
         (
             "comments.rs",
@@ -1616,7 +1520,6 @@ mod tests {
             "patch",
             "/api/review/comments/item/{comment_id}",
         ),
-        // 批注轻量字段与严重度（reviewApi.ts:1585-1637）
         (
             "comments.rs",
             "patch",
@@ -1627,7 +1530,6 @@ mod tests {
             "patch",
             "/api/review/annotations/{annotation_id}/severity",
         ),
-        // 批注处理状态（reviewApi.ts:1747-1760）
         (
             "annotation_state.rs",
             "post",
@@ -1638,21 +1540,18 @@ mod tests {
             "get",
             "/api/review/annotation-states",
         ),
-        // 附件（reviewApi.ts:1927-2084）
         ("attachments.rs", "post", "/api/review/attachments"),
         (
             "attachments.rs",
             "delete",
             "/api/review/attachments/{attachment_id}",
         ),
-        // 同步（reviewApi.ts:2497-2510）
         ("sync.rs", "post", "/api/review/sync/export"),
         ("sync.rs", "post", "/api/review/sync/import"),
         // 健康（旧端 `review_api.rs:1752`）
         ("lib.rs", "get", "/api/review/health"),
     ];
 
-    /// 切出路由函数体：从 `marker` 之后到行首 `}`（体内的 `}` 都带缩进）。CRLF / LF 都能匹配。
     fn router_fn_body<'a>(file: &str, source: &'a str, marker: &str) -> &'a str {
         source
             .split_once(marker)
@@ -1751,8 +1650,6 @@ mod tests {
             .unwrap_or_else(|| panic!("{file}: 路径字面量没有闭合：{call}"))]
     }
 
-    /// 取本次注册用到的 HTTP 方法。只认前面不接标识符字符的 `verb(`，
-    /// 免得把 `get(get_current_user)` 里的 handler 名认成第二个方法。
     fn route_methods(call: &str) -> Vec<&'static str> {
         ["get", "post", "put", "patch", "delete"]
             .into_iter()
@@ -1775,8 +1672,6 @@ mod tests {
             .collect()
     }
 
-    /// 逐条钉住计划 §1.2 的契约路由：少一条（前端静默 404）红，
-    /// 多一条没登记在册的（契约外扩面）也红。
     #[test]
     fn review_contract_routes_are_registered_verbatim() {
         use std::collections::BTreeSet;
@@ -1854,8 +1749,6 @@ mod tests {
     }
 
     /// 契约路由必须真的能被 `Router` 接住：把每条 `.route()` 原样搭一遍，
-    /// 确认 axum 不会因为路径冲突（同一段上既有 `{id}` 又有字面量）在启动时 panic，
-    /// 且每条都不是 404。
     #[tokio::test]
     async fn contract_routes_are_reachable_without_path_conflicts() {
         use axum::routing::{MethodRouter, any};
@@ -1873,7 +1766,6 @@ mod tests {
         }
 
         // `/api/review/tasks/returned` 与 `/api/review/tasks/{id}` 同段共存是旧端就有的形状，
-        // axum 0.8 的 matchit 按「字面量优先」解析，这里顺带钉住它不退化成 404。
         for probe in [
             "/api/review/tasks/returned",
             "/api/review/tasks/batch-reactivate",
@@ -1899,19 +1791,12 @@ mod tests {
         }
     }
 
-    // ========================================================================
     // 分页 / 排序默认值与 id 线上形制（2026-09-13 R5 复核，计划 §7「形状走样」）
-    // ========================================================================
 
-    /// 分页与排序默认值不写在响应结构体里，所以 §2 那轮结构体逐字对比覆盖不到它们：
     /// 换掉一个 `ORDER BY` 方向或一个 `unwrap_or`，响应键集一字不变，前端却会拿到
-    /// 顺序相反的列表或凭空多出来的一页——正是计划 §7 说的「静默失效」。
-    ///
-    /// 每条右边是旧端出处（`plant-model-gen` 只读基线，sha256 见
     /// `docs/evidence/2026-09-13-plant-model-gen-baseline-sha256.md`）。
     #[test]
     fn review_pagination_and_sort_defaults_are_pinned_verbatim() {
-        // (新端文件, 出现次数, 字面量, 旧端出处)
         const PINS: &[(&str, usize, &str, &str)] = &[
             // 列表分页：两端都是 limit 缺省 100 / offset 缺省 0，页内 created_at 倒序。
             (
@@ -1932,7 +1817,6 @@ mod tests {
                 "SELECT * FROM review_tasks {} ORDER BY created_at DESC LIMIT {} START {}",
                 "review_api.rs:1123",
             ),
-            // 工作流历史：history 倒序、workflow 正序，两条方向相反且都被前端渲染。
             (
                 "tasks.rs",
                 1,
@@ -1945,14 +1829,12 @@ mod tests {
                 "ORDER BY timestamp ASC",
                 "review_api.rs:5644",
             ),
-            // 驳回重流转列表。
             (
                 "tasks.rs",
                 1,
                 "ORDER BY updated_at DESC",
                 "review_api.rs:4794",
             ),
-            // 确认记录与评论。
             (
                 "records.rs",
                 1,
@@ -1971,14 +1853,12 @@ mod tests {
                 "SELECT * FROM review_records WHERE {} ORDER BY confirmed_at DESC",
                 "review_api.rs:4333",
             ),
-            // 批注处理状态：三条分支（仅 form_id / form_id+task_id / 回退）同款倒序。
             (
                 "annotation_state.rs",
                 3,
                 "ORDER BY updated_at DESC",
                 "review_annotation_state.rs:472,477,483",
             ),
-            // 导出的三条硬上限，换一个数就是「导出悄悄少了一截」。
             (
                 "sync.rs",
                 2,
@@ -2015,7 +1895,6 @@ mod tests {
                 .find(|(name, _)| name == file)
                 .unwrap_or_else(|| panic!("{file} 不在扫描清单里"));
             // 本测试自己这张表也在 common.rs 里，扫 common.rs 时会把表项数进去；
-            // 剥掉本函数体之后再数（针在 `PINS` 里，不在被扫的 handler 代码中）。
             let body = strip_comments(source);
             let scanned = match body.split_once("const PINS: &[(&str, usize, &str, &str)] = &[") {
                 Some((before, after)) => match after.split_once("\n        ];") {
@@ -2038,15 +1917,10 @@ mod tests {
         );
     }
 
-    /// `get_comments_by_annotation` / `get_task_history` / `sync export` 三处把行主键写成
-    /// `format!("{:?}", r.id.id)`，这个字符串**直接进响应体**，前端再拿它回头调
     /// `DELETE|PATCH /api/review/comments/item/{comment_id}`。
-    ///
     /// 旧端同位是 `r.id.key`（3.x fork 的 `RecordIdKey`，`crates/types/src/value/record_id/key.rs:18`
     /// 起 `#[derive(Debug)]`，变体名 `String` / `Number`）；本仓 2.1.4 fork 是
     /// `sql::Id`（`crates/core/src/sql/id/mod.rs:31` 起同样 `#[derive(Debug)]`，变体名也是
-    /// `String` / `Number`）。字段名换了、Debug 输出没换——这条断言就是钉住「没换」，
-    /// 哪天 SDK 给 `Id` 加了自定义 `Display`/`Debug`，前端的评论 id 会整体变形。
     #[test]
     fn record_id_debug_shape_matches_the_legacy_sdk() {
         use surrealdb::sql::{Id, Thing};

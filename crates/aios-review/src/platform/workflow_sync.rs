@@ -1,13 +1,10 @@
 //! `POST /api/review/workflow/sync` 与 `POST /api/review/workflow/verify`
 //! （旧端 `platform_api/workflow_sync.rs` 逐字搬入）—— PMS 推节点 / 干跑校验。
-//!
 //! SurrealQL 遵循 plant-surrealdb 技能中的通用约定：列表仅取一列时用 `SELECT VALUE`，
 //! 明确列投影而非 `SELECT *`，并保持与 `review_form::REVIEW_TASK_ACTIVE_SQL` 一致的任务可见性语义。
-//!
 //! 口径（计划 §5 T3 constraints）：写 `review_workflow_history` 的 `source` 取
 //! `metadata.source`，缺省 `workflow_sync` / `workflow_sync_external`（旧端原值；PMS 侧传
 //! `pms-sync` 时原样落库）。
-//!
 //! 与旧端的差异：SDK 类型（`RecordId` → `sql::Thing`、`types::Datetime` → `sql::Datetime`、
 //! 去掉 `SurrealValue`）；后端对外基址不再在这里自读 `DbOption.toml`，改从
 //! [`super::config::PLATFORM_CONFIG`] 取（同一组键）；`review-internal-workflow` 不移植（Q7），
@@ -65,7 +62,6 @@ struct WorkflowMutationPrecheck {
 }
 
 /// verify 路径专用 precheck —— 不读 next_step，仅承载 (task, current_node,
-/// task_status, intent) 用于响应字段填充。
 #[derive(Debug, Clone)]
 struct WorkflowVerifyPrecheck {
     task: ReviewTask,
@@ -153,9 +149,7 @@ impl WorkflowSyncActionError {
             verify_current_node: current_node,
             verify_task_status: task_status,
             verify_next_step: next_step,
-            verify_recommended_action: Some(
-                map_verify_recommended_action(&result.recommended_action).to_string(),
-            ),
+            verify_recommended_action: Some(map_verify_recommended_action(&result.recommended_action).to_string()),
             verify_block_code: Some("ANNOTATION_CHECK_FAILED".to_string()),
             verify_actor_id: None,
             verify_owner_id: None,
@@ -236,7 +230,6 @@ impl WorkflowSyncActionError {
                 }),
             );
         }
-
         (
             self.status,
             Json(VerifyWorkflowResponse {
@@ -298,9 +291,7 @@ struct WorkflowMutationWrite {
     form_source: &'static str,
 }
 
-async fn apply_workflow_mutation_transaction(
-    write: WorkflowMutationWrite,
-) -> Result<(), WorkflowSyncActionError> {
+async fn apply_workflow_mutation_transaction(write: WorkflowMutationWrite) -> Result<(), WorkflowSyncActionError> {
     if !review_workflow_history_schema_ready() {
         warn!(
             "[WORKFLOW_SYNC.mutation] workflow history schema warmup is not ready; continuing without blocking request"
@@ -368,15 +359,10 @@ async fn apply_workflow_mutation_transaction(
 
     let form_id_for_error = write.form_id.clone();
     let db = fresh_review_db().await.map_err(|error| {
-        WorkflowSyncActionError::plain(
-            StatusCode::GATEWAY_TIMEOUT,
-            format!("获取校审数据库独立连接失败: {}", error),
-        )
+        WorkflowSyncActionError::plain(StatusCode::GATEWAY_TIMEOUT, format!("获取校审数据库独立连接失败: {}", error))
     })?;
     // 写冲突要重试：SurrealDB 是乐观事务，另一个写入器碰到同一批 key 时后提交的这笔
     // 会收到「read or write conflict … can be retried」。整段 BEGIN/COMMIT 要么全提交要么
-    // 全回滚，重跑一遍是安全的；WORKFLOW_STATE_CHANGED 这类业务 THROW 不在重试之列，
-    // 由 is_retryable_surreal_write_error 挡掉后立即上抛。
     crate::host::retry_surreal_write_operation("workflow_sync.mutation", || {
         let write = &write;
         let form_status = form_status.clone();
@@ -437,10 +423,7 @@ async fn apply_workflow_mutation_transaction(
         }
         WorkflowSyncActionError::plain(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "事务写入 review_tasks/review_forms/review_workflow_history 失败: {}",
-                message
-            ),
+            format!("事务写入 review_tasks/review_forms/review_workflow_history 失败: {}", message),
         )
         .with_error_code("WORKFLOW_MUTATION_TRANSACTION_FAILED")
     })?;
@@ -449,10 +432,7 @@ async fn apply_workflow_mutation_transaction(
 }
 
 /// 旧端 `load_web_public_base_url`（`web_server.public_base_url` / `web_server.backend_url`），
-/// 现由 [`PLATFORM_CONFIG`] 统一读取。
-fn load_web_public_base_url() -> Option<String> {
-    PLATFORM_CONFIG.web_public_base_url.clone()
-}
+fn load_web_public_base_url() -> Option<String> { PLATFORM_CONFIG.web_public_base_url.clone() }
 
 fn normalize_route_url(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -509,18 +489,9 @@ fn extract_annotation_ids(values: &[Value], output: &mut BTreeSet<String>) {
     }
 }
 
-// ============================================================================
 // Handler / preflight
-// ============================================================================
 
 /// 把 [`SyncWorkflowRequest::actor`] 规范化为下游可直接用的形式。
-///
-/// 两条路径：
-/// - 显式传 `actor`：保留 `id` / `roles`，仅当 `name` 为空时用 `id` 兜底。
-/// - 未传 `actor`：从 JWT [`TokenClaims`] 推导 `id` / `roles` / `name`；
-///   `name` 优先取 `user_name`，user_name 空再用 `user_id`。
-///
-/// debug_token 模式（`PLATFORM_AUTH_CONFIG.enabled = false`）下 claims 为
 /// `None`；此时若请求体也没带 actor 则返回 BAD_REQUEST，要求调用方显式传。
 /// `review-internal-workflow` 不移植（Q7）：claims 为 None 时 `workflow_mode` 保持 `None`
 /// （= external 语义），与旧端默认特性集一致。
@@ -536,7 +507,6 @@ fn fill_actor_from_claims(
         }
         // actor 绑 claims：请求体自报的 actor.id 必须就是签出这枚 token 的人。PMS 是按人经
         // `/api/auth/token` 取 token 再送审的（e2e 与 online-review-acceptance 都是每个角色各领一枚），
-        // 不受影响；嵌入页拿自己的 user_token 只能以自己的身份推进。旧端不比对，任一持嵌入 token
         // 的浏览器都能冒任意 actor（`docs/plans/2026-09-28-review-workflow-defects-fix-plan.md` D8 / T7，Q6=A）。
         // debug_token 模式（claims=None）没有可比对的身份，照旧只要求 actor 必传。
         if let Some(c) = claims.as_ref() {
@@ -544,43 +514,28 @@ fn fill_actor_from_claims(
             if !claimed.is_empty() && !claimed.eq_ignore_ascii_case(actor.id.trim()) {
                 return Err((
                     StatusCode::FORBIDDEN,
-                    format!(
-                        "actor.id={} 与 token 持有人 {} 不一致；workflow 动作只能以 token 持有人的身份执行",
-                        actor.id.trim(),
-                        claimed
-                    ),
+                    format!("actor.id={} 与 token 持有人 {} 不一致；workflow 动作只能以 token 持有人的身份执行", actor.id.trim(), claimed),
                 ));
             }
         }
         return Ok(());
     }
     let c = claims.ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            "actor required when token has no JWT claims (debug_token mode)".to_string(),
-        )
+        (StatusCode::BAD_REQUEST, "actor required when token has no JWT claims (debug_token mode)".to_string())
     })?;
     let role = c.role.clone().ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            "token claims missing role; cannot infer actor".to_string(),
-        )
+        (StatusCode::BAD_REQUEST, "token claims missing role; cannot infer actor".to_string())
     })?;
     let name = if c.user_name.trim().is_empty() {
         c.user_id.clone()
     } else {
         c.user_name.clone()
     };
-    request.actor = Some(WorkflowActor {
-        id: c.user_id,
-        name,
-        roles: role,
-    });
+    request.actor = Some(WorkflowActor { id: c.user_id, name, roles: role, });
     Ok(())
 }
 
 /// `fill_actor_from_claims` 失败时的 `error_code`：400 是「没 actor 又推不出」（ACTOR_REQUIRED），
-/// 403 是「actor 与 token 持有人不一致」（ACTOR_MISMATCH）。
 fn actor_error_code(status: StatusCode) -> &'static str {
     if status == StatusCode::FORBIDDEN {
         "ACTOR_MISMATCH"
@@ -594,45 +549,25 @@ fn is_external_workflow(request: &SyncWorkflowRequest) -> bool {
         Some("manual" | "internal") => false,
         Some("external") | None => true,
         Some(other) => {
-            warn!(
-                "[WORKFLOW_SYNC] unexpected workflow_mode={:?}, treating as external",
-                other
-            );
+            warn!("[WORKFLOW_SYNC] unexpected workflow_mode={:?}, treating as external", other);
             true
         }
     }
 }
 
 /// `POST /api/review/workflow/verify`
-///
 /// 仅消费 `form_id` + `token` + `action` 三个语义入参（actor 自动从 token claims
-/// 推；`next_step` / `target_node` / `comments` / `metadata` 字段被静默忽略，
-/// 仅 sync 路径会消费）。
-///
-/// verify 不写库；语义为：
-///
-/// 1. token + actor + action 合法性
-/// 2. 加载 form 对应活动 task；终态拒绝
 /// 3. action 与 current_node 匹配（active 仅 sj；agree/return/stop 仅 jd/sh/pz）
-/// 4. owner 校验：actor.id == 当前节点负责人
-/// 5. annotation_check 按 action 分化（active / agree@sj = ActiveSubmit；
 ///    agree@jd/sh/pz = AgreeAdvance；return / stop 跳过，见
-///    [`annotation_check_intent_for_action`]）
-///
 /// 任意业务阻断走 soft block：返 200 OK + `passed=false` + 结构化诊断。
-pub async fn verify_workflow_handler(
-    Json(mut request): Json<SyncWorkflowRequest>,
-) -> impl IntoResponse {
+pub async fn verify_workflow_handler(Json(mut request): Json<SyncWorkflowRequest>) -> impl IntoResponse {
     let action = request.action.trim().to_lowercase();
     let request_start_time = std::time::Instant::now();
 
     let claims = match verify_s2s_token_with_claims(&request.token) {
         Ok(claims) => claims,
         Err((_status, msg)) => {
-            warn!(
-                "[WORKFLOW_VERIFY] Token校验失败 - form_id={}, reason={}",
-                request.form_id, msg
-            );
+            warn!("[WORKFLOW_VERIFY] Token校验失败 - form_id={}, reason={}", request.form_id, msg);
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(VerifyWorkflowResponse {
@@ -647,10 +582,7 @@ pub async fn verify_workflow_handler(
     };
 
     if let Err((status, msg)) = fill_actor_from_claims(&mut request, claims) {
-        warn!(
-            "[WORKFLOW_VERIFY] actor 解析失败 - form_id={}, reason={}",
-            request.form_id, msg
-        );
+        warn!("[WORKFLOW_VERIFY] actor 解析失败 - form_id={}, reason={}", request.form_id, msg);
         return (
             status,
             Json(VerifyWorkflowResponse {
@@ -683,10 +615,6 @@ pub async fn verify_workflow_handler(
     };
 
     // verify ≡ sync 的干跑：同一 (form_id, action, actor) 下，这里的 passed 与随后 sync 的 2xx / 非 2xx
-    // 必须一致，差别只在不写库。旧端给 `active` + 空白主单据（尚未建 task）留了一条显式放行分支
-    // （「表单尚未创建 task，active 可继续」），而 sync active 对同一状态回 409——PMS PreValidate
-    // 通过、送审却失败、单据停在原节点看不到原因。2026-09-29 起删掉那条分支，空白主单据按
-    // `load_task_for_workflow` 的 TASK_NOT_CREATED 软阻断回 passed=false；主单据不存在一律 404
     //（`docs/plans/2026-09-28-review-workflow-defects-fix-plan.md` D3 / T3，Q1=A）。
     let (result, outcome_passed, outcome_block_code, outcome_reason) =
         match validate_workflow_for_verify(&request, kind).await {
@@ -742,13 +670,7 @@ pub async fn verify_workflow_handler(
 }
 
 /// action → annotation_check intent，verify 与 sync 两条路径共用这一张表。
-///
-/// - `active`（sj 首次送审 / 驳回后重新送审）与 `agree@sj` 都是「从 sj 往 jd 提」，同走
-///   [`AnnotationCheckIntent::ActiveSubmit`]：要求 open == 0——每条批注都得被回复过
-///   （fixed / wont_fix / agreed / rejected 都算），没批注直接放行。2026-09-17 之前 active
-///   被整个跳过，驳回后带着校核人新加的未处理批注也能原样重提回 jd
 ///   （`returned-sj-active-block` 场景那 6 条断言倒的就是这里）。
-/// - `agree@jd/sh/pz` 走 [`AnnotationCheckIntent::AgreeAdvance`]。
 /// - `return` / `stop` 跳过：return 本身就是带问题批注退回设计。
 fn annotation_check_intent_for_action(
     kind: WorkflowMutationKind,
@@ -777,19 +699,13 @@ fn format_node_with_cn(current_node: &str) -> (String, String) {
     if current_node.is_empty() {
         ("<empty>".to_string(), "未知".to_string())
     } else {
-        (
-            current_node.to_string(),
-            get_node_display_name(current_node).to_string(),
-        )
+        (current_node.to_string(), get_node_display_name(current_node).to_string())
     }
 }
 
 fn format_jd_sh_pz_only_action_message(action: &str, current_node: &str) -> String {
     let (displayed, displayed_cn) = format_node_with_cn(current_node);
-    format!(
-        "{} 仅在 form 当前节点为 jd/sh/pz 时允许；当前 form 节点为 {}（{}）。",
-        action, displayed, displayed_cn
-    )
+    format!("{} 仅在 form 当前节点为 jd/sh/pz 时允许；当前 form 节点为 {}（{}）。", action, displayed, displayed_cn)
 }
 
 fn ensure_action_allowed_on_node(
@@ -846,8 +762,6 @@ fn verify_expected_next_node(kind: WorkflowMutationKind, current_node: &str) -> 
 }
 
 /// verify-only validator —— 与 sync 路径的 `validate_workflow_mutation` 平行。
-///
-/// 不读 `request.next_step` / `request.target_node`；不写库。
 async fn validate_workflow_for_verify(
     request: &SyncWorkflowRequest,
     kind: WorkflowMutationKind,
@@ -907,17 +821,10 @@ async fn validate_workflow_for_verify(
         }
     }
 
-    Ok(WorkflowVerifyPrecheck {
-        task,
-        current_node,
-        task_status,
-        intent,
-    })
+    Ok(WorkflowVerifyPrecheck { task, current_node, task_status, intent, })
 }
 
 /// verify 通过时构造 `VerifyWorkflowData`。诊断字段 `next_step`/`expected_next_node`
-/// 来自静态推算，不依赖客户端请求体。
-///
 /// `actor_id / owner_id / owner_source` 在 external 模式下也回填（旧端通过响应恒空，PMS 端
 /// 「目标人预选」拿不到平台侧负责人）——**只是诊断**，不参与判定：external 模式的 owner 校验
 /// 仍由 `ensure_owner_matches` 首行短路（`docs/plans/2026-09-28-review-workflow-defects-fix-plan.md`
@@ -950,9 +857,7 @@ fn build_verify_pass_data(
     }
 }
 
-pub async fn sync_workflow_handler(
-    Json(mut request): Json<SyncWorkflowRequest>,
-) -> impl IntoResponse {
+pub async fn sync_workflow_handler(Json(mut request): Json<SyncWorkflowRequest>) -> impl IntoResponse {
     let action = request.action.trim().to_lowercase();
     let is_query = action == "query";
     let request_start_time = std::time::Instant::now();
@@ -960,10 +865,7 @@ pub async fn sync_workflow_handler(
     let claims = match verify_s2s_token_with_claims(&request.token) {
         Ok(claims) => claims,
         Err((_status, msg)) => {
-            warn!(
-                "[WORKFLOW_SYNC] Token校验失败 - form_id={}, reason={}",
-                request.form_id, msg
-            );
+            warn!("[WORKFLOW_SYNC] Token校验失败 - form_id={}, reason={}", request.form_id, msg);
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(SyncWorkflowResponse {
@@ -978,10 +880,7 @@ pub async fn sync_workflow_handler(
     };
 
     if let Err((status, msg)) = fill_actor_from_claims(&mut request, claims) {
-        warn!(
-            "[WORKFLOW_SYNC] actor 解析失败 - form_id={}, reason={}",
-            request.form_id, msg
-        );
+        warn!("[WORKFLOW_SYNC] actor 解析失败 - form_id={}, reason={}", request.form_id, msg);
         return (
             status,
             Json(SyncWorkflowResponse {
@@ -1053,10 +952,7 @@ pub async fn sync_workflow_handler(
             d
         }
         Err(e) => {
-            warn!(
-                "[WORKFLOW_SYNC] 数据查询失败 - form_id={}, error={}",
-                request.form_id, e
-            );
+            warn!("[WORKFLOW_SYNC] 数据查询失败 - form_id={}, error={}", request.form_id, e);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(SyncWorkflowResponse {
@@ -1089,9 +985,7 @@ pub async fn sync_workflow_handler(
     )
 }
 
-fn parse_workflow_mutation_kind(
-    action: &str,
-) -> Result<WorkflowMutationKind, WorkflowSyncActionError> {
+fn parse_workflow_mutation_kind(action: &str) -> Result<WorkflowMutationKind, WorkflowSyncActionError> {
     match action.trim().to_lowercase().as_str() {
         "active" => Ok(WorkflowMutationKind::Active),
         "agree" => Ok(WorkflowMutationKind::Agree),
@@ -1108,13 +1002,9 @@ fn parse_workflow_mutation_kind(
     }
 }
 
-fn normalize_workflow_node(raw: &str) -> String {
-    raw.trim().to_lowercase()
-}
+fn normalize_workflow_node(raw: &str) -> String { raw.trim().to_lowercase() }
 
-fn normalize_task_status(raw: &str) -> String {
-    raw.trim().to_lowercase()
-}
+fn normalize_task_status(raw: &str) -> String { raw.trim().to_lowercase() }
 
 fn workflow_node_rank(node: &str) -> Option<usize> {
     match node {
@@ -1193,14 +1083,7 @@ fn assign_review_task_fields(
         _ => {}
     }
 
-    (
-        checker_id,
-        checker_name,
-        reviewer_id,
-        reviewer_name,
-        approver_id,
-        approver_name,
-    )
+    (checker_id, checker_name, reviewer_id, reviewer_name, approver_id, approver_name)
 }
 
 fn map_verify_recommended_action(raw: &str) -> &'static str {
@@ -1211,9 +1094,7 @@ fn map_verify_recommended_action(raw: &str) -> &'static str {
     }
 }
 
-fn workflow_next_step_diagnostic(
-    next_step: Option<&WorkflowNextStep>,
-) -> Option<WorkflowVerifyNextStepDiagnostic> {
+fn workflow_next_step_diagnostic(next_step: Option<&WorkflowNextStep>) -> Option<WorkflowVerifyNextStepDiagnostic> {
     next_step.map(|step| WorkflowVerifyNextStepDiagnostic {
         assignee_id: step.assignee_id.trim().to_string(),
         name: step.name.trim().to_string(),
@@ -1233,7 +1114,6 @@ mod tests {
     use crate::common::ReviewTask;
     use axum::http::StatusCode;
 
-    /// 批注闸门按 action 分表：active（含驳回后重新送审）与 agree@sj 同走 ActiveSubmit，
     /// agree@jd/sh/pz 走 AgreeAdvance，return / stop 不查。谁把 active 再放回 None，
     /// `returned-sj-active-block`（驳回后带 open 批注重提被放行）就会回来。
     #[test]
@@ -1251,21 +1131,12 @@ mod tests {
                 annotation_check_intent_for_action(WorkflowMutationKind::Agree, node),
                 Some(AnnotationCheckIntent::AgreeAdvance)
             );
-            assert_eq!(
-                annotation_check_intent_for_action(WorkflowMutationKind::Return, node),
-                None
-            );
-            assert_eq!(
-                annotation_check_intent_for_action(WorkflowMutationKind::Stop, node),
-                None
-            );
+            assert_eq!(annotation_check_intent_for_action(WorkflowMutationKind::Return, node), None);
+            assert_eq!(annotation_check_intent_for_action(WorkflowMutationKind::Stop, node), None);
         }
     }
 
-    fn sync_request_with_next_step(
-        assignee_id: &str,
-        workflow_mode: Option<&str>,
-    ) -> SyncWorkflowRequest {
+    fn sync_request_with_next_step(assignee_id: &str, workflow_mode: Option<&str>) -> SyncWorkflowRequest {
         SyncWorkflowRequest {
             form_id: "FORM-EXTERNAL-FLOW".to_string(),
             token: "token".to_string(),
@@ -1286,10 +1157,7 @@ mod tests {
     fn normalize_pms_human_code_accepts_real_pms_style_ids() {
         assert_eq!(normalize_pms_human_code(" JH "), Some("JH".to_string()));
         assert_eq!(normalize_pms_human_code("sh"), Some("SH".to_string()));
-        assert_eq!(
-            normalize_pms_human_code("USER-01"),
-            Some("USER-01".to_string())
-        );
+        assert_eq!(normalize_pms_human_code("USER-01"), Some("USER-01".to_string()));
     }
 
     #[test]
@@ -1302,10 +1170,7 @@ mod tests {
     #[test]
     fn external_workflow_next_step_preserves_raw_assignee_id() {
         let request = sync_request_with_next_step("proofreader_001", Some("external"));
-
-        let next_step =
-            resolve_required_next_step(&request, "active", true).expect("external raw id passes");
-
+        let next_step = resolve_required_next_step(&request, "active", true).expect("external raw id passes");
         assert_eq!(next_step.assignee_id, "proofreader_001");
         assert_eq!(next_step.target_node, "jd");
     }
@@ -1313,26 +1178,20 @@ mod tests {
     #[test]
     fn missing_workflow_mode_defaults_to_external_semantics() {
         let request = sync_request_with_next_step("proofreader_001", None);
-
         assert!(super::is_external_workflow(&request));
     }
 
     #[test]
     fn internal_workflow_next_step_still_rejects_non_human_code() {
         let request = sync_request_with_next_step("proofreader_001", Some("manual"));
-
         let error = resolve_required_next_step(&request, "active", false).unwrap_err();
-
         assert!(error.message.contains("PMS HumanCode"));
     }
 
     #[test]
     fn external_workflow_return_preserves_raw_assignee_id() {
         let request = sync_request_with_next_step("reviewer_ext_99", Some("external"));
-
-        let next_step =
-            resolve_required_next_step(&request, "return", true).expect("external return passes");
-
+        let next_step = resolve_required_next_step(&request, "return", true).expect("external return passes");
         assert_eq!(next_step.assignee_id, "reviewer_ext_99");
     }
 
@@ -1378,24 +1237,14 @@ mod tests {
     #[test]
     fn dominant_records_task_id_picks_first_non_empty_in_desc_order() {
         // Records are ORDER BY confirmed_at DESC, so head 是最近确认的批注。
-        let records = vec![
-            record_with_task_id("task-c3f25"),
-            record_with_task_id("task-c3f25"),
-        ];
-        assert_eq!(
-            dominant_records_task_id(&records),
-            Some("task-c3f25".to_string())
-        );
+        let records = vec![record_with_task_id("task-c3f25"), record_with_task_id("task-c3f25"),];
+        assert_eq!(dominant_records_task_id(&records), Some("task-c3f25".to_string()));
     }
 
     #[test]
     fn dominant_records_task_id_skips_empty_task_id_rows() {
-        // 兜底场景：旧数据行 task_id 为空，应跳过到下一条。
         let records = vec![record_with_task_id("   "), record_with_task_id("task-real")];
-        assert_eq!(
-            dominant_records_task_id(&records),
-            Some("task-real".to_string())
-        );
+        assert_eq!(dominant_records_task_id(&records), Some("task-real".to_string()));
     }
 
     #[test]
@@ -1404,11 +1253,7 @@ mod tests {
         assert_eq!(dominant_records_task_id(&records), None);
     }
 
-    fn review_task_with_owners(
-        current_node: &str,
-        checker_id: &str,
-        approver_id: &str,
-    ) -> ReviewTask {
+    fn review_task_with_owners(current_node: &str, checker_id: &str, approver_id: &str) -> ReviewTask {
         ReviewTask {
             id: "task-test".to_string(),
             form_id: "FORM-OWNER-TEST".to_string(),
@@ -1442,28 +1287,16 @@ mod tests {
     #[test]
     fn external_workflow_return_and_agree_check_owner() {
         let task = review_task_with_owners("jd", "JH", "SH");
-        let err = ensure_owner_matches(
-            "return",
-            &task,
-            "jd",
-            "EXT-USER-THAT-DOES-NOT-MATCH",
-            None,
-            None,
-            None,
-            true,
-        )
+        let err = ensure_owner_matches("return", &task, "jd", "EXT-USER-THAT-DOES-NOT-MATCH", None, None, None, true)
         .expect_err("external return by a non-owner must be rejected");
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.verify_block_code.as_deref(), Some("OWNER_MISMATCH"));
         assert_eq!(err.verify_owner_id.as_deref(), Some("JH"));
         assert_eq!(err.verify_owner_source.as_deref(), Some("checker"));
-
         let err = ensure_owner_matches("agree", &task, "jd", "SH", None, None, None, true)
             .expect_err("external agree by the approver at jd must be rejected");
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.verify_block_code.as_deref(), Some("OWNER_MISMATCH"));
-
-        // 负责人本人照常放行（大小写不敏感：HumanCode 统一按大写比）
         assert!(ensure_owner_matches("agree", &task, "jd", "jh", None, None, None, true).is_ok());
         assert!(ensure_owner_matches("return", &task, "jd", "JH", None, None, None, true).is_ok());
     }
@@ -1478,17 +1311,7 @@ mod tests {
         );
         let task = review_task_with_owners("sh", "JH", "SH");
         assert!(
-            ensure_owner_matches(
-                "stop",
-                &task,
-                "sh",
-                "external_proofreader_99",
-                None,
-                None,
-                None,
-                true
-            )
-            .is_ok(),
+            ensure_owner_matches("stop", &task, "sh", "external_proofreader_99", None, None, None, true).is_ok(),
             "external stop keeps trusting PMS"
         );
     }
@@ -1499,35 +1322,23 @@ mod tests {
         let err = ensure_owner_matches("agree", &task, "jd", "OTHER", None, None, None, false)
             .expect_err("internal mode must reject mismatched actor");
         assert_eq!(err.status, StatusCode::FORBIDDEN);
-        assert!(
-            err.message.contains("权限"),
-            "error message should mention 权限: {}",
-            err.message
-        );
+        assert!(err.message.contains("权限"), "error message should mention 权限: {}", err.message);
     }
 }
 
 async fn load_task_for_workflow(form_id: &str) -> Result<ReviewTask, WorkflowSyncActionError> {
     if let Some(task) = find_task_by_form_id(form_id).await.map_err(|error| {
-        WorkflowSyncActionError::plain(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("查询任务失败: {}", error),
-        )
+        WorkflowSyncActionError::plain(StatusCode::INTERNAL_SERVER_ERROR, format!("查询任务失败: {}", error))
     })? {
         return Ok(task);
     }
 
     let form = get_review_form_by_form_id(form_id).await.map_err(|error| {
-        WorkflowSyncActionError::plain(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("查询主单据失败: {}", error),
-        )
+        WorkflowSyncActionError::plain(StatusCode::INTERNAL_SERVER_ERROR, format!("查询主单据失败: {}", error))
     })?;
 
     let Some(form) = form else {
         // 主单据不存在：404，**不**带 task_status=blank——旧端这里也填 blank，verify 的
-        // 「active + blank 放行」分支就把不存在的 form 也放过去了（计划 D3 / T3）。404 不是
-        // 软阻断，verify 与 sync 都原样 404。
         return Err(WorkflowSyncActionError::blocked(
             StatusCode::NOT_FOUND,
             format!("form_id={} 未找到 review form", form_id),
@@ -1540,24 +1351,12 @@ async fn load_task_for_workflow(form_id: &str) -> Result<ReviewTask, WorkflowSyn
 
     let form_status = normalize_review_form_status(&form.status);
     let (message, block_code) = if form_status == "deleted" {
-        (
-            format!("form_id={} 对应主单据已删除，不可继续流转", form_id),
-            None,
-        )
+        (format!("form_id={} 对应主单据已删除，不可继续流转", form_id), None)
     } else if form.task_created {
-        (
-            format!(
-                "form_id={} 当前主单据状态为 {}，但未找到活动 review task",
-                form_id, form_status
-            ),
-            None,
-        )
+        (format!("form_id={} 当前主单据状态为 {}，但未找到活动 review task", form_id, form_status), None)
     } else {
         (
-            format!(
-                "form_id={} 当前主单据状态为 {}，尚未创建活动 review task：表单尚未保存编校审数据，请设计人员先在三维页保存",
-                form_id, form_status
-            ),
+            format!("form_id={} 当前主单据状态为 {}，尚未创建活动 review task：表单尚未保存编校审数据，请设计人员先在三维页保存", form_id, form_status),
             Some("TASK_NOT_CREATED"),
         )
     };
@@ -1582,10 +1381,7 @@ fn resolve_required_next_step(
     external_workflow: bool,
 ) -> Result<WorkflowValidatedNextStep, WorkflowSyncActionError> {
     let next_step = request.next_step.as_ref().ok_or_else(|| {
-        WorkflowSyncActionError::plain(
-            StatusCode::BAD_REQUEST,
-            format!("{} 缺少 next_step", action_label),
-        )
+        WorkflowSyncActionError::plain(StatusCode::BAD_REQUEST, format!("{} 缺少 next_step", action_label))
     })?;
 
     let target_node = normalize_workflow_node(&next_step.roles);
@@ -1617,11 +1413,7 @@ fn resolve_required_next_step(
         ));
     }
 
-    Ok(WorkflowValidatedNextStep {
-        target_node,
-        assignee_id,
-        assignee_name: next_step.name.trim().to_string(),
-    })
+    Ok(WorkflowValidatedNextStep { target_node, assignee_id, assignee_name: next_step.name.trim().to_string(), })
 }
 
 fn ensure_task_not_terminal(
@@ -1664,7 +1456,6 @@ fn ensure_owner_matches(
     // external 模式（PMS 驱动）：`agree` / `return` 也校 owner——当前节点负责人就是上一步 PMS 经
     // `next_step` 写进 `checker_* / approver_*` 的那个人，平台侧有据可查；`active`（sj 首次 / 驳回后
     // 重提，负责人是建单的设计人）与 `stop`（PMS 终止）照旧全信 PMS。2026-09-29 之前 external 一律
-    // 短路，配合「嵌入 token ≡ S2S token」任何持 token 的浏览器都能推进任意单据
     // （`docs/plans/2026-09-28-review-workflow-defects-fix-plan.md` D4 / D8 / T7，Q6=A）。
     if external_workflow && !matches!(action_label, "agree" | "return") {
         return Ok(());
@@ -1678,10 +1469,7 @@ fn ensure_owner_matches(
     let owner_human_code = normalize_pms_human_code(owner_id).ok_or_else(|| {
         WorkflowSyncActionError::blocked(
             StatusCode::FORBIDDEN,
-            format!(
-                "{} 权限校验失败：{} 节点负责人 {} 不是合法 PMS HumanCode",
-                action_label, owner_source, owner_id
-            ),
+            format!("{} 权限校验失败：{} 节点负责人 {} 不是合法 PMS HumanCode", action_label, owner_source, owner_id),
             Some(current_node.to_string()),
             Some(normalize_task_status(&task.status)),
             next_step.clone(),
@@ -1700,11 +1488,7 @@ fn ensure_owner_matches(
     let actor_human_code = normalize_pms_human_code(actor_id).ok_or_else(|| {
         WorkflowSyncActionError::blocked(
             StatusCode::FORBIDDEN,
-            format!(
-                "{} 权限校验失败：当前请求人 {} 不是合法 PMS HumanCode",
-                action_label,
-                actor_id.trim()
-            ),
+            format!("{} 权限校验失败：当前请求人 {} 不是合法 PMS HumanCode", action_label, actor_id.trim()),
             Some(current_node.to_string()),
             Some(normalize_task_status(&task.status)),
             next_step.clone(),
@@ -1803,7 +1587,6 @@ async fn validate_workflow_active(
         &request.actor().id,
         Some(next_step.target_node.clone()),
         // active 的「期望下一节点」由契约固定为 jd（active 路径前面已校验
-        // next_step.target_node == "jd"），与请求体值无关；区别于 agree 由
         // current_node 推算，return 由调用方指定。
         Some("jd".to_string()),
         workflow_next_step_diagnostic(request.next_step.as_ref()),
@@ -1812,16 +1595,11 @@ async fn validate_workflow_active(
 
     // 批注闸门（与 verify 路径同一张表）：驳回后 SJ 重新送审，校核/审核人留下的未处理批注
     // 必须先逐条回复（fixed / wont_fix），否则这里 block，任务留在 sj——之前 active 不过闸门，
-    // 带着 open 批注也能原样推回 jd。
     if let Some(intent) =
         annotation_check_intent_for_action(WorkflowMutationKind::Active, &current_node)
     {
         let annotation_check = evaluate_annotation_check(
-            &build_annotation_check_context(
-                task.id.clone(),
-                task.form_id.clone(),
-                task.current_node.clone(),
-            ),
+            &build_annotation_check_context(task.id.clone(), task.form_id.clone(), task.current_node.clone()),
             AnnotationCheckOptions {
                 current_node: Some(current_node.clone()),
                 intent: Some(intent.as_str().to_string()),
@@ -1878,24 +1656,15 @@ async fn validate_workflow_return(
     }
 
     let current_rank = workflow_node_rank(&current_node).ok_or_else(|| {
-        WorkflowSyncActionError::plain(
-            StatusCode::BAD_REQUEST,
-            format!("return 无法识别当前节点 {}", current_node),
-        )
+        WorkflowSyncActionError::plain(StatusCode::BAD_REQUEST, format!("return 无法识别当前节点 {}", current_node))
     })?;
     let target_rank = workflow_node_rank(&next_step.target_node).ok_or_else(|| {
-        WorkflowSyncActionError::plain(
-            StatusCode::BAD_REQUEST,
-            format!("return 无法识别目标节点 {}", next_step.target_node),
-        )
+        WorkflowSyncActionError::plain(StatusCode::BAD_REQUEST, format!("return 无法识别目标节点 {}", next_step.target_node))
     })?;
     if target_rank >= current_rank {
         return Err(WorkflowSyncActionError::plain(
             StatusCode::BAD_REQUEST,
-            format!(
-                "return 目标节点 {} 必须位于当前节点 {} 之前",
-                next_step.target_node, current_node
-            ),
+            format!("return 目标节点 {} 必须位于当前节点 {} 之前", next_step.target_node, current_node),
         ));
     }
 
@@ -1935,10 +1704,7 @@ async fn validate_workflow_agree(
     {
         return Err(WorkflowSyncActionError::blocked(
             StatusCode::CONFLICT,
-            format!(
-                "agree 仅在 form 当前节点为 sj/jd/sh/pz 时允许；当前 form 节点为 {}。",
-                current_node
-            ),
+            format!("agree 仅在 form 当前节点为 sj/jd/sh/pz 时允许；当前 form 节点为 {}。", current_node),
             Some(current_node.clone()),
             Some(normalize_task_status(&task.status)),
             requested_next_step.clone(),
@@ -1965,21 +1731,14 @@ async fn validate_workflow_agree(
         if next_step.target_node != expected_node {
             return Err(WorkflowSyncActionError::plain(
                 StatusCode::BAD_REQUEST,
-                format!(
-                    "agree 从 {} 仅允许推进到 {}，收到 {}",
-                    current_node, expected_node, next_step.target_node
-                ),
+                format!("agree 从 {} 仅允许推进到 {}，收到 {}", current_node, expected_node, next_step.target_node),
             ));
         }
         Some(next_step)
     };
 
     let annotation_check = evaluate_annotation_check(
-        &build_annotation_check_context(
-            task.id.clone(),
-            task.form_id.clone(),
-            task.current_node.clone(),
-        ),
+        &build_annotation_check_context(task.id.clone(), task.form_id.clone(), task.current_node.clone()),
         AnnotationCheckOptions {
             current_node: Some(current_node.clone()),
             intent: Some(if current_node == "sj" {
@@ -2010,12 +1769,7 @@ async fn validate_workflow_agree(
         ));
     }
 
-    Ok(WorkflowMutationPrecheck {
-        task_status: normalize_task_status(&task.status),
-        task,
-        current_node,
-        next_step,
-    })
+    Ok(WorkflowMutationPrecheck { task_status: normalize_task_status(&task.status), task, current_node, next_step, })
 }
 
 async fn validate_workflow_stop(
@@ -2037,16 +1791,7 @@ async fn validate_workflow_stop(
         ));
     }
 
-    ensure_owner_matches(
-        "stop",
-        &task,
-        &current_node,
-        &request.actor().id,
-        None,
-        None,
-        None,
-        external_workflow,
-    )?;
+    ensure_owner_matches("stop", &task, &current_node, &request.actor().id, None, None, None, external_workflow)?;
 
     Ok(WorkflowMutationPrecheck {
         task_status: normalize_task_status(&task.status),
@@ -2069,9 +1814,7 @@ async fn apply_workflow_mutation(
     }
 }
 
-async fn load_review_form_for_mutation(
-    form_id: &str,
-) -> Result<super::types::ReviewForm, WorkflowSyncActionError> {
+async fn load_review_form_for_mutation(form_id: &str) -> Result<super::types::ReviewForm, WorkflowSyncActionError> {
     get_review_form_by_form_id(form_id)
         .await
         .map_err(|error| {
@@ -2094,17 +1837,10 @@ async fn apply_workflow_active(
 ) -> Result<Option<String>, WorkflowSyncActionError> {
     let task = &precheck.task;
     let current_node = precheck.current_node.clone();
-    let next_step = precheck
-        .next_step
-        .as_ref()
-        .expect("active precheck requires next_step");
+    let next_step = precheck.next_step.as_ref().expect("active precheck requires next_step");
     let next_status = workflow_task_status_for_target_node(&next_step.target_node);
     let (checker_id, checker_name, reviewer_id, reviewer_name, approver_id, approver_name) =
-        assign_review_task_fields(
-            &next_step.target_node,
-            &next_step.assignee_id,
-            &next_step.assignee_name,
-        );
+        assign_review_task_fields(&next_step.target_node, &next_step.assignee_id, &next_step.assignee_name);
 
     let review_form = load_review_form_for_mutation(&request.form_id).await?;
     let history_comment = request
@@ -2148,17 +1884,10 @@ async fn apply_workflow_return(
 ) -> Result<Option<String>, WorkflowSyncActionError> {
     let task = &precheck.task;
     let current_node = precheck.current_node.clone();
-    let next_step = precheck
-        .next_step
-        .as_ref()
-        .expect("return precheck requires next_step");
+    let next_step = precheck.next_step.as_ref().expect("return precheck requires next_step");
     let next_status = workflow_task_status_for_target_node(&next_step.target_node);
     let (checker_id, checker_name, reviewer_id, reviewer_name, approver_id, approver_name) =
-        assign_review_task_fields(
-            &next_step.target_node,
-            &next_step.assignee_id,
-            &next_step.assignee_name,
-        );
+        assign_review_task_fields(&next_step.target_node, &next_step.assignee_id, &next_step.assignee_name);
     let return_reason = request
         .comments
         .as_ref()
@@ -2230,17 +1959,10 @@ async fn apply_workflow_agree(
             String::new(),
         )
     } else {
-        let next_step = precheck
-            .next_step
-            .as_ref()
-            .expect("agree precheck requires next_step before pz");
+        let next_step = precheck.next_step.as_ref().expect("agree precheck requires next_step before pz");
         let next_status = workflow_task_status_for_target_node(&next_step.target_node);
         let (checker_id, checker_name, reviewer_id, reviewer_name, approver_id, approver_name) =
-            assign_review_task_fields(
-                &next_step.target_node,
-                &next_step.assignee_id,
-                &next_step.assignee_name,
-            );
+            assign_review_task_fields(&next_step.target_node, &next_step.assignee_id, &next_step.assignee_name);
         (
             next_step.target_node.clone(),
             next_status,
@@ -2337,9 +2059,7 @@ async fn apply_workflow_stop(
     Ok(None)
 }
 
-// ============================================================================
 // DB queries
-// ============================================================================
 
 async fn query_workflow_models(form_id: &str) -> anyhow::Result<Vec<String>> {
     let db = fresh_review_db().await?;
@@ -2512,9 +2232,7 @@ async fn query_workflow_records_by_task_id(task_id: &str) -> anyhow::Result<Vec<
         .collect())
 }
 
-async fn query_annotation_comments(
-    annotation_ids: &[String],
-) -> anyhow::Result<Vec<WorkflowAnnotationComment>> {
+async fn query_annotation_comments(annotation_ids: &[String]) -> anyhow::Result<Vec<WorkflowAnnotationComment>> {
     #[derive(Debug, Deserialize)]
     struct CommentRow {
         id: Thing,
@@ -2544,7 +2262,6 @@ async fn query_annotation_comments(
             .bind(("annotation_id", annotation_id.to_string())),
         )
         .await?;
-
         let rows: Vec<CommentRow> = response.take(0)?;
         comments.extend(rows.into_iter().map(|row| {
             WorkflowAnnotationComment {
@@ -2569,9 +2286,6 @@ async fn query_annotation_comments(
 
 /// 当 `review_tasks` 因数据问题对同一 form_id 出现多条记录时，从 `records`（已按
 /// `confirmed_at DESC` 排序）中取最近一条非空的 `task_id` 作为「记录主导任务」。
-///
-/// 调用方用这个值把响应里的 `data.task_id` 对齐到真正承载批注血缘的那条任务，
-/// 避免出现 `data.task_id != records[].task_id` 的不自洽响应。
 fn dominant_records_task_id(records: &[WorkflowRecord]) -> Option<String> {
     records
         .iter()
@@ -2580,10 +2294,7 @@ fn dominant_records_task_id(records: &[WorkflowRecord]) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn query_workflow_data(
-    form_id: &str,
-    next_step: Option<String>,
-) -> anyhow::Result<SyncWorkflowData> {
+async fn query_workflow_data(form_id: &str, next_step: Option<String>) -> anyhow::Result<SyncWorkflowData> {
     let models = query_workflow_models(form_id).await?;
     let attachments = query_workflow_attachments(form_id).await?;
     let review_form = get_review_form_by_form_id(form_id).await?;
@@ -2601,8 +2312,6 @@ async fn query_workflow_data(
     };
     // 对齐 data.task_id 与 records 血缘：当 review_tasks 出现 form_id 维度的重复
     // （例如返工后重新建空任务），active task 与 records 真实承载者会分裂。
-    // 这里以 records 为准，保证响应自洽；保留 current_node / task_status 仍来自
-    // active task —— 它描述的是当前 form 在工作流里的位置，不应被旧任务覆盖。
     let task_id = match (dominant_records_task_id(&records), active_task_id.clone()) {
         (Some(records_dominant), Some(active)) if records_dominant != active => {
             warn!(
@@ -2705,8 +2414,7 @@ async fn latest_workflow_action(task_id: &str) -> Option<String> {
         )
         .bind(("task_id", task_id.to_string())),
     )
-    .await
-    .ok()?;
+    .await.ok()?;
     let rows: Vec<ActionRow> = response.take(0).unwrap_or_default();
     rows.into_iter().next().and_then(|row| {
         let action = row.action.unwrap_or_default().trim().to_string();

@@ -1,17 +1,5 @@
 //! 名称口径的缺省入口（ADR-098，#137）：不给会话号时，以上一次提资为基准。
-//!
 //! - 目标一侧取这个库的应用水位（调用方读好传进来，D22）；
-//! - 逐个单元找基准（D16、P7）：版本记录上的「提资时的会话号」→ 指纹里的会话号 → 都没有按修改处理；
-//!   没有自己的版本记录、但同库的交付删除记录里有同名同类型、旧参考号有版本记录的，是**接替**，用旧记录的基准
-//!   （多条时取最近一次提资的那条）；
-//!   都没有是从未提资。基准不在会话链上按修改处理（D27）；
-//! - 已提资、还在待删除列表（交付删除记录）里、现在已经不叫原来那个名称、也没有被接替的单元，旧名称出一行删除（P3）；
-//!   删除已经推过、交付删除记录清掉了的旧单元不再出行；
-//! - 按基准会话分组，每组做一次两会话对比（[`compare_sessions`]），再跨组对账：同一个名称只留一行、
-//!   同一个单元只留一条汇总；
-//! - 不出容器行、不出所在单元没有真实名字的行（D27、P1）。
-//!
-//! 只读：版本记录、交付删除记录由调用方读好传进来，本模块一条语句都不发。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
@@ -93,18 +81,9 @@ pub struct CurrentUnit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
     /// 和基准会话 `sesno` 按名称对比；`superseded` 是被它接替的旧参考号。
-    Compare {
-        sesno: u32,
-        source: &'static str,
-        superseded: Option<Key>,
-    },
+    Compare { sesno: u32, source: &'static str, superseded: Option<Key>, },
     /// 找不到可用的基准：按修改处理，标原因。
-    Problem {
-        problem: &'static str,
-        sesno: Option<u32>,
-        source: Option<&'static str>,
-        superseded: Option<Key>,
-    },
+    Problem { problem: &'static str, sesno: Option<u32>, source: Option<&'static str>, superseded: Option<Key>, },
     /// 从未提资。
     NeverPublished,
 }
@@ -115,12 +94,7 @@ fn usable(chain: &[u32], sesno: u32, target: u32) -> bool {
     matches!((position(sesno), position(target)), (Some(base), Some(top)) if base <= top)
 }
 
-fn plan_from_record(
-    record: &VersionRecord,
-    superseded: Option<Key>,
-    chain: &[u32],
-    target: u32,
-) -> Plan {
+fn plan_from_record(record: &VersionRecord, superseded: Option<Key>, chain: &[u32], target: u32) -> Plan {
     match record_baseline(record) {
         None => Plan::Problem {
             problem: PROBLEM_NO_BASELINE,
@@ -135,31 +109,16 @@ fn plan_from_record(
                 source
             };
             if usable(chain, sesno, target) {
-                Plan::Compare {
-                    sesno,
-                    source,
-                    superseded,
-                }
+                Plan::Compare { sesno, source, superseded, }
             } else {
-                Plan::Problem {
-                    problem: PROBLEM_NOT_ON_CHAIN,
-                    sesno: Some(sesno),
-                    source: Some(source),
-                    superseded,
-                }
+                Plan::Problem { problem: PROBLEM_NOT_ON_CHAIN, sesno: Some(sesno), source: Some(source), superseded, }
             }
         }
     }
 }
 
 /// 被 `unit` 接替的交付删除记录（P7）：旧位号等于它的名称、类型相同、旧参考号不是它、旧参考号有版本记录。
-/// 原因是删除还是改名都算。多条时取最近一次提资的那条（基准是上一次提资，D6）：比各自版本记录的基准会话在
-/// 链上的先后，不在链上的排在链上的后面，没有基准的排最后；一样时取参考号大的。
-pub fn successor_record<'a>(
-    unit: &CurrentUnit,
-    ledger: &'a PublishedLedger,
-    chain: &[u32],
-) -> Option<&'a DeleteRef> {
+pub fn successor_record<'a>(unit: &CurrentUnit, ledger: &'a PublishedLedger, chain: &[u32]) -> Option<&'a DeleteRef> {
     ledger
         .deletes
         .iter()
@@ -199,7 +158,6 @@ pub fn plan_units(
 }
 
 /// 已提资、还在待删除列表（交付删除记录）里、目标一侧不再是「有真实名字的单元」、也没有被谁接替的版本记录
-/// （方案 §5.3 第 5 步）。版本记录只写不删：删除推过之后交付删除记录就清掉了，那样的旧单元不再出删除行。
 pub fn gone_records<'a>(
     ledger: &'a PublishedLedger,
     current_unit_keys: &BTreeSet<Key>,
@@ -223,13 +181,9 @@ pub fn gone_records<'a>(
 struct Nothing;
 
 impl ContentSource for Nothing {
-    fn members(&self, _key: Key) -> Result<Vec<Key>, String> {
-        Ok(Vec::new())
-    }
+    fn members(&self, _key: Key) -> Result<Vec<Key>, String> { Ok(Vec::new()) }
 
-    fn attributes(&self, _key: Key) -> Result<Vec<(String, AttrValue)>, String> {
-        Ok(Vec::new())
-    }
+    fn attributes(&self, _key: Key) -> Result<Vec<(String, AttrValue)>, String> { Ok(Vec::new()) }
 }
 
 /// 一组：同一个基准会话下要比的单元。
@@ -283,12 +237,7 @@ pub fn name_diff_published(
     if let Some(foreign) = scope.iter().find(|refno| refno.dbno() != dbnum) {
         return Err(UnitVersionsError::new(
             "INVALID_REFNO",
-            format!(
-                "refno {}/{} 属于 dbnum {}，不是请求的 dbnum {dbnum}",
-                foreign.word0,
-                foreign.word1,
-                foreign.dbno()
-            ),
+            format!("refno {}/{} 属于 dbnum {}，不是请求的 dbnum {dbnum}", foreign.word0, foreign.word1, foreign.dbno()),
         ));
     }
     let service = source_service()
@@ -303,10 +252,7 @@ pub fn name_diff_published(
         .map(|stamp| stamp.sesno)
         .collect();
     if !chain.contains(&target) {
-        return Err(UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("应用水位 {target} 不在 dbnum {dbnum} 的会话链上"),
-        ));
+        return Err(UnitVersionsError::new("SESSION_NOT_FOUND", format!("应用水位 {target} 不在 dbnum {dbnum} 的会话链上")));
     }
 
     let mut warnings = Vec::new();
@@ -318,10 +264,7 @@ pub fn name_diff_published(
     let index_b = side_index(&file, dbnum, target, &mut warnings)?;
     for node in &scope {
         if index_b.header(*node).is_none() {
-            return Err(UnitVersionsError::new(
-                "REFNO_NOT_FOUND",
-                format!("{} 在应用水位 {target} 上不存在", key_text(*node)),
-            ));
+            return Err(UnitVersionsError::new("REFNO_NOT_FOUND", format!("{} 在应用水位 {target} 上不存在", key_text(*node))));
         }
     }
 
@@ -351,11 +294,7 @@ pub fn name_diff_published(
                 group.scope.extend(*superseded);
                 baselines.insert(
                     unit.key,
-                    Baseline {
-                        sesno: *sesno,
-                        source: *source,
-                        superseded: *superseded,
-                    },
+                    Baseline { sesno: *sesno, source: *source, superseded: *superseded, },
                 );
             }
             Plan::Problem {
@@ -380,7 +319,6 @@ pub fn name_diff_published(
     }
 
     // 已提资、还在待删除列表里、目标一侧不再是有真实名字的单元的：在它基准那一侧确认它当时是范围里的、有真实名字的
-    // 单元，归进那一组。每条要到它的基准会话取名称表，所以逐条看时间预算。
     let mut gone_without_baseline = 0usize;
     let mut gone_unchecked = 0usize;
     for record in gone_records(ledger, &selection.all_keys, &taken_over) {
@@ -403,11 +341,7 @@ pub fn name_diff_published(
                     groups.entry(sesno).or_default().scope.insert(record.refno);
                     baselines.insert(
                         record.refno,
-                        Baseline {
-                            sesno,
-                            source,
-                            superseded: None,
-                        },
+                        Baseline { sesno, source, superseded: None, },
                     );
                 }
             }
@@ -470,14 +404,8 @@ pub fn name_diff_published(
         let scope_keys: Vec<Key> = never.scope.iter().copied().collect();
         let outcome = diff_by_name(&DiffInput {
             dbnum,
-            a: Side {
-                index: &empty,
-                source: &Nothing,
-            },
-            b: Side {
-                index: &index_b,
-                source: &content_b,
-            },
+            a: Side { index: &empty, source: &Nothing, },
+            b: Side { index: &index_b, source: &content_b, },
             scope: &scope_keys,
             candidates: None,
             unit_types: &unit_types,
@@ -505,11 +433,7 @@ pub fn name_diff_published(
     let skipped = skipped_in_scope(&index_b, &scope, &rules, &unit_types);
     duplicates.sort_by(|x, y| (x.name.as_str(), x.side, &x.refnos).cmp(&(y.name.as_str(), y.side, &y.refnos)));
     duplicates.dedup();
-    let outcome = DiffOutcome {
-        rows,
-        units,
-        ..Default::default()
-    };
+    let outcome = DiffOutcome { rows, units,..Default::default() };
     let (counts, units, rows, truncated, next_cursor) = shape_report(outcome, query);
     cap_warnings(&mut warnings);
     Ok(NameDiffReport {
@@ -603,12 +527,7 @@ pub struct UnitSelection {
     pub duplicates: Vec<Duplicate>,
 }
 
-pub fn select_units(
-    index: &SideIndex,
-    scope: &[Key],
-    rules: &NameRules,
-    unit_types: &[String],
-) -> UnitSelection {
+pub fn select_units(index: &SideIndex, scope: &[Key], rules: &NameRules, unit_types: &[String]) -> UnitSelection {
     let in_scope = |key: Key| scope.is_empty() || index.chain(key).iter().any(|at| scope.contains(at));
     let mut by_name: BTreeMap<String, Vec<(Key, String)>> = BTreeMap::new();
     let mut unnamed_units = 0usize;
@@ -650,7 +569,6 @@ pub fn select_units(
 }
 
 /// 跨组对账（方案 §5.3 第 6 步）：同一个名称、类型只留一行；同一个单元（名称、类型）只留一条汇总。两处都是
-/// 新增 / 删除优先于修改、修改优先于未修改，一样重时留先到的。
 pub fn reconcile(rows: Vec<NameRow>, units: Vec<UnitSummary>) -> (Vec<NameRow>, Vec<UnitSummary>) {
     let mut by_row: BTreeMap<(String, String), NameRow> = BTreeMap::new();
     for row in rows {

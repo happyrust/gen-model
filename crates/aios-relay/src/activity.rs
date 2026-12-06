@@ -1,7 +1,5 @@
 //! 收件箱 worker 正在处理的那一行（Spec 047）。
-//!
 //! 进程内只有一个槽：worker 一次只落一行。[`InFlightGuard`] 在 Drop 时如果槽里还是这一行就清空，
-//! 异常和提前返回都不会把「正在同步」留在面板上。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -110,9 +108,7 @@ pub fn set_bytes(inbox_id: &str, done: u64, total: Option<u64>) {
     });
 }
 
-pub fn current() -> Option<InFlightActivity> {
-    with_slot(|slot| slot.clone())
-}
+pub fn current() -> Option<InFlightActivity> { with_slot(|slot| slot.clone()) }
 
 #[derive(Debug, Clone, Default)]
 pub struct ActivityDiff {
@@ -201,18 +197,10 @@ fn read_activity_tables(sqlite: &Path, archives: &Path, recent: u32) -> Activity
     } else {
         0
     };
-    ActivityDbSnapshot {
-        queued,
-        published,
-        landed,
-    }
+    ActivityDbSnapshot { queued, published, landed, }
 }
 
-fn query_published(
-    conn: &Connection,
-    archives: &Path,
-    recent: u32,
-) -> rusqlite::Result<Vec<PublishedEntry>> {
+fn query_published(conn: &Connection, archives: &Path, recent: u32) -> rusqlite::Result<Vec<PublishedEntry>> {
     let mut stmt = conn.prepare(
         "SELECT file_name, sesno_from, sesno_to, diff_inserted, diff_deleted, diff_modified, \
          verify_status, created_at \
@@ -316,9 +304,7 @@ fn query_landed(conn: &Connection, recent: u32) -> rusqlite::Result<Vec<LandedEn
         items.push(LandedEntry {
             dbnum: opt_u32(dbnum).or_else(|| dbnum_from_file_name(&file_name)),
             sesno: opt_u32(sesno),
-            error: last_error
-                .as_deref()
-                .map(super::text::redact_url_queries),
+            error: last_error.as_deref().map(super::text::redact_url_queries),
             next_retry_at: (outcome == "retrying").then_some(next_retry_at),
             inbox_id: id,
             from,
@@ -368,9 +354,7 @@ pub fn dbnum_from_file_name(file_name: &str) -> Option<u32> {
     }
 }
 
-fn opt_u32(value: Option<i64>) -> Option<u32> {
-    value.and_then(|value| u32::try_from(value).ok())
-}
+fn opt_u32(value: Option<i64>) -> Option<u32> { value.and_then(|value| u32::try_from(value).ok()) }
 
 fn cba_len(archives: &Path, file_name: &str, sesno_to: Option<u32>) -> Option<u64> {
     let name = file_sync::cba_file_name(file_name, sesno_to);
@@ -437,14 +421,12 @@ mod tests {
         assert_eq!(seen.bytes_done, 0);
         assert_eq!(seen.bytes_total, None);
         chrono::DateTime::parse_from_rfc3339(&seen.started_at).expect("started_at 是 RFC3339");
-
         set_stage("other", Stage::Swap);
         assert_eq!(current().unwrap().stage, Stage::Judge);
         set_stage(&row.id, Stage::Download);
         set_stage(&row.id, Stage::Verify);
         set_stage(&row.id, Stage::Swap);
         assert_eq!(current().unwrap().stage, Stage::Swap);
-
         let other = sample("inbox-b", 0);
         let other_guard = begin(&other);
         drop(guard);

@@ -1,5 +1,4 @@
 //! 增量窗口的数据操作、终态投影与 SurrealQL 渲染。
-//!
 //! 生产持久化消费 [`PersistElementChange`]：Add/Modified 都携带 e3d-io 目标会话解析出的
 //! 完整元素状态。差分操作仍供模型影响、反向索引和诊断使用。
 
@@ -20,10 +19,7 @@ pub enum PersistElementState {
     /// 元素在窗口终态被删。`base` 是它在窗口基侧（`DbSet@S`）的完整状态——墓碑 `pe` 行
     /// （noun / owner / name 保留、`deleted = true`）从它渲染，旧 noun 行按它的 noun 删；
     /// 基侧读不到时为 `None`，墓碑退化成只带 id / dbnum / sesno / deleted 的最小行并出声
-    /// （`element_batch::RenderedElementBatch::tombstones_without_base`）。
-    Deleted {
-        base: Option<EleData>,
-    },
+    Deleted { base: Option<EleData>, },
 }
 
 #[derive(Clone)]
@@ -76,11 +72,7 @@ pub fn terminal_persist_changes(
             };
             latest.insert(
                 operation.refno,
-                PersistElementChange {
-                    refno: operation.refno,
-                    sesno,
-                    state,
-                },
+                PersistElementChange { refno: operation.refno, sesno, state, },
             );
         }
     }
@@ -89,28 +81,20 @@ pub fn terminal_persist_changes(
 
 impl PersistElementChange {
     /// 终态落库语句由 `data_interface::element_batch` 按**批**渲染（批量先删后插，plan 2026-09-06
-    /// §3 D1/D2）；这里不再有逐元素的 `to_surql`——那正是被退出的写法。
 
-    pub fn is_add(&self) -> bool {
-        matches!(self.state, PersistElementState::Add(_))
-    }
+    pub fn is_add(&self) -> bool { matches!(self.state, PersistElementState::Add(_)) }
 
     pub fn is_deleted(&self) -> bool {
         matches!(self.state, PersistElementState::Deleted { .. })
     }
 
     /// 这一条终态在库里对应的 `pe` id（`ref0_ref1`）。
-    pub fn id(&self) -> String {
-        self.refno.to_string()
-    }
+    pub fn id(&self) -> String { self.refno.to_string() }
 }
 
 #[cfg(test)]
 mod persist_projection_tests {
-    use super::{
-        EleOperationData, EleOperationDetail, PersistElementState, diff_ele_data,
-        terminal_persist_changes,
-    };
+    use super::{EleOperationData, EleOperationDetail, PersistElementState, diff_ele_data, terminal_persist_changes};
     use crate::data_interface::ele_data::EleData;
     use aios_core::pdms_types::{RefU64, RefU64Vec};
     use std::collections::BTreeMap;
@@ -119,14 +103,8 @@ mod persist_projection_tests {
     fn projection_keeps_only_latest_terminal_state() {
         let refno = RefU64((8000_u64 << 32) | 7);
         let window = BTreeMap::from([
-            (
-                1,
-                vec![EleOperationData::new(refno, 1, EleOperationDetail::Deleted)],
-            ),
-            (
-                2,
-                vec![EleOperationData::new(refno, 2, EleOperationDetail::None)],
-            ),
+            (1, vec![EleOperationData::new(refno, 1, EleOperationDetail::Deleted)]),
+            (2, vec![EleOperationData::new(refno, 2, EleOperationDetail::None)]),
         ]);
         let changes = terminal_persist_changes(&window, &Default::default());
         assert_eq!(changes.len(), 1);
@@ -136,8 +114,6 @@ mod persist_projection_tests {
             changes[0].state,
             PersistElementState::Deleted { base: None }
         ));
-
-        // 收集器给了基侧状态就带上：墓碑行从它渲染。
         let mut base = EleData::default();
         base.refno = refno;
         let changes = terminal_persist_changes(&window, &[(refno, base)].into_iter().collect());
@@ -154,15 +130,7 @@ mod persist_projection_tests {
         let mut target = EleData::default();
         target.children = RefU64Vec(vec![RefU64((8000_u64 << 32) | 9)]);
         let modified = diff_ele_data(&base, &target).expect("child change");
-        let window = BTreeMap::from([(
-            3,
-            vec![EleOperationData::new(
-                refno,
-                3,
-                EleOperationDetail::Modified(modified),
-            )],
-        )]);
-
+        let window = BTreeMap::from([(3, vec![EleOperationData::new(refno, 3, EleOperationDetail::Modified(modified))])]);
         let changes = terminal_persist_changes(&window, &Default::default());
         assert!(matches!(
             &changes[0].state,
@@ -209,7 +177,6 @@ pub enum ChildrenDelta {
 }
 
 /// Classify an ordered child-list change. Comparing only sets loses pure
-/// reorder events; comparing only vectors cannot distinguish reorder from
 /// membership changes.
 pub fn classify_children_delta(old: &RefU64Vec, new: &RefU64Vec) -> ChildrenDelta {
     if old.iter().eq(new.iter()) {
@@ -226,16 +193,8 @@ pub fn classify_children_delta(old: &RefU64Vec, new: &RefU64Vec) -> ChildrenDelt
 
 /// Compare two parsed versions of one element and return the exact attribute /
 /// explicit-attribute / UDA / ordered-child delta consumed by incremental writes.
-///
-/// This is the single implementation shared by session replay and the
-/// core.dll-style two-root net-window collector. It is intentionally pure:
-/// callers own record lookup and deletion classification; this function only
-/// compares the two resolved element versions.
 pub fn diff_ele_data(prev: &EleData, latest: &EleData) -> Option<ModifiedElement> {
-    let children_changed = (!matches!(
-        classify_children_delta(&prev.children, &latest.children),
-        ChildrenDelta::None
-    ))
+    let children_changed = (!matches!(classify_children_delta(&prev.children, &latest.children), ChildrenDelta::None))
     .then(|| (prev.children.clone(), latest.children.clone()));
 
     let mut added_attrs = HashMap::new();
@@ -288,8 +247,7 @@ pub fn diff_ele_data(prev: &EleData, latest: &EleData) -> Option<ModifiedElement
             .find(|prev_uda| prev_uda.hash_val == uda.hash_val)
         {
             Some(prev_uda) if prev_uda.value != uda.value => {
-                modified_uda_attrs
-                    .insert(uda.hash_val, (prev_uda.value.clone(), uda.value.clone()));
+                modified_uda_attrs.insert(uda.hash_val, (prev_uda.value.clone(), uda.value.clone()));
             }
             Some(_) => {}
             None => {
@@ -366,23 +324,15 @@ pub fn changed_qualifiers(old: &NamedAttrValue, new: &NamedAttrValue) -> Vec<usi
 
 /// Quote/escape an attribute name for use as an object-literal key in a
 /// SurrealQL `MERGE` object (e.g. `OWNER` → `"OWNER"`).
-fn quote_ident(key: &str) -> String {
-    serde_json::to_string(key).unwrap_or_else(|_| format!("{key:?}"))
-}
+fn quote_ident(key: &str) -> String { serde_json::to_string(key).unwrap_or_else(|_| format!("{key:?}")) }
 
 /// Merge scalar/JSON fields (`main_fields`) with record-link entries
 /// (`record_entries`, each already formatted as `"KEY": pe:refno`) into one
 /// SurrealQL object literal `{ ... }` for `UPSERT ... MERGE`. Returns `None`
-/// when there is nothing to merge.
-///
 /// Single source of truth that fixes three historical bugs where scalar and
-/// reference fields were assembled separately:
 ///   1. a modify that changed ONLY reference attributes emitted no statement at
-///      all (the change was silently dropped);
-///   2. a modify that changed both a reference and a scalar attribute nested the
 ///      whole JSON object as a keyless member (`{ K: pe:1, {"A":1} }`) — invalid
 ///      SurrealQL that failed the whole batch and stalled the dbnum watermark;
-///   3. multiple reference attributes were concatenated without a comma.
 fn build_merge_fields(
     main_fields: &serde_json::Map<String, serde_json::Value>,
     record_entries: &[String],
@@ -396,11 +346,8 @@ fn build_merge_fields(
 }
 
 /// Extract the NEW `OWNER` reference from a modify's attribute-change maps when
-/// the element was relocated. Used to keep the denormalized `pe.owner` scalar in
 /// sync on modify: the noun record's `OWNER` field and the `pe_owner` graph (via
-/// the parent's `children_changed`) already move to the new owner, but `pe.owner`
 /// previously stayed pointing at the OLD owner. Returns `None` when OWNER did not
-/// change to a record reference.
 fn new_owner_from_changes(
     added_attrs: &HashMap<String, NamedAttrValue>,
     modified_attrs: &HashMap<String, (NamedAttrValue, NamedAttrValue)>,
@@ -438,9 +385,7 @@ mod merge_fields_tests {
         m
     }
 
-    fn rec(key: &str, refno: u64) -> String {
-        format!("{}: pe:{}", quote_ident(key), refno)
-    }
+    fn rec(key: &str, refno: u64) -> String { format!("{}: pe:{}", quote_ident(key), refno) }
 
     #[test]
     fn reference_only_modify_is_not_dropped() {
@@ -451,22 +396,17 @@ mod merge_fields_tests {
 
     #[test]
     fn reference_plus_scalar_is_one_valid_object() {
-        // 引用+标量并存：不能把 JSON 对象嵌套成无键成员（旧 bug 会生成非法 SurrealQL）。
         let body = build_merge_fields(&map(&[("PDIA", Value::from(100))]), &[rec("OWNER", 123)])
             .expect("should emit merge body");
         assert_eq!(body, "{ \"PDIA\": 100, \"OWNER\": pe:123 }");
         assert!(!body.contains(", {"), "must not nest a JSON object: {body}");
-        assert!(
-            !body.contains("}}"),
-            "must not contain nested closing braces: {body}"
-        );
+        assert!(!body.contains("}}"), "must not contain nested closing braces: {body}");
     }
 
     #[test]
     fn multiple_reference_attrs_are_comma_separated() {
         // 多个引用属性历史实现无逗号拼接（`pe:1"TREF"`）；现在必须逗号分隔。
-        let body = build_merge_fields(&Map::new(), &[rec("OWNER", 1), rec("TREF", 2)])
-            .expect("should emit merge body");
+        let body = build_merge_fields(&Map::new(), &[rec("OWNER", 1), rec("TREF", 2)]).expect("should emit merge body");
         assert_eq!(body, "{ \"OWNER\": pe:1, \"TREF\": pe:2 }");
     }
 
@@ -497,33 +437,23 @@ mod owner_sync_tests {
 
     #[test]
     fn owner_change_extracts_new_owner() {
-        // OWNER 从 10 改到 20 → 应提取新 owner 20，供同步 pe.owner。
         let mut modified = HashMap::new();
         modified.insert(
             "OWNER".to_string(),
-            (
-                NamedAttrValue::RefU64Type(RefU64(10)),
-                NamedAttrValue::RefU64Type(RefU64(20)),
-            ),
+            (NamedAttrValue::RefU64Type(RefU64(10)), NamedAttrValue::RefU64Type(RefU64(20))),
         );
-        let got =
-            new_owner_from_changes(&HashMap::new(), &modified, &HashMap::new(), &HashMap::new());
+        let got = new_owner_from_changes(&HashMap::new(), &modified, &HashMap::new(), &HashMap::new());
         assert_eq!(got, Some(RefU64(20)));
     }
 
     #[test]
     fn non_owner_change_yields_none() {
-        // 只改了 NAME → 不触发 pe.owner 同步。
         let mut modified = HashMap::new();
         modified.insert(
             "NAME".to_string(),
-            (
-                NamedAttrValue::StringType("a".to_string()),
-                NamedAttrValue::StringType("b".to_string()),
-            ),
+            (NamedAttrValue::StringType("a".to_string()), NamedAttrValue::StringType("b".to_string())),
         );
-        let got =
-            new_owner_from_changes(&HashMap::new(), &modified, &HashMap::new(), &HashMap::new());
+        let got = new_owner_from_changes(&HashMap::new(), &modified, &HashMap::new(), &HashMap::new());
         assert_eq!(got, None);
     }
 }
@@ -534,24 +464,13 @@ mod children_delta_tests {
     use aios_core::NamedAttrValue;
     use aios_core::pdms_types::{RefU64, RefU64Vec};
 
-    fn children(ids: &[u64]) -> RefU64Vec {
-        RefU64Vec(ids.iter().copied().map(RefU64).collect())
-    }
+    fn children(ids: &[u64]) -> RefU64Vec { RefU64Vec(ids.iter().copied().map(RefU64).collect()) }
 
     #[test]
     fn distinguishes_reorder_membership_and_no_change() {
-        assert_eq!(
-            classify_children_delta(&children(&[1, 2]), &children(&[1, 2])),
-            ChildrenDelta::None
-        );
-        assert_eq!(
-            classify_children_delta(&children(&[1, 2]), &children(&[2, 1])),
-            ChildrenDelta::Reordered
-        );
-        assert_eq!(
-            classify_children_delta(&children(&[1, 2]), &children(&[1, 3])),
-            ChildrenDelta::MemberChanged
-        );
+        assert_eq!(classify_children_delta(&children(&[1, 2]), &children(&[1, 2])), ChildrenDelta::None);
+        assert_eq!(classify_children_delta(&children(&[1, 2]), &children(&[2, 1])), ChildrenDelta::Reordered);
+        assert_eq!(classify_children_delta(&children(&[1, 2]), &children(&[1, 3])), ChildrenDelta::MemberChanged);
     }
 
     #[test]
@@ -563,7 +482,6 @@ mod children_delta_tests {
             ),
             vec![2, 4]
         );
-
         let mut modified = ModifiedElement {
             current_data: Default::default(),
             added_attrs: Default::default(),
@@ -580,15 +498,9 @@ mod children_delta_tests {
         };
         modified.modified_attrs.insert(
             "PARA".into(),
-            (
-                NamedAttrValue::F32VecType(vec![1.0, 2.0]),
-                NamedAttrValue::F32VecType(vec![1.0, 3.0]),
-            ),
+            (NamedAttrValue::F32VecType(vec![1.0, 2.0]), NamedAttrValue::F32VecType(vec![1.0, 3.0])),
         );
-        assert_eq!(
-            modified.qualified_attribute_changes(),
-            vec![("PARA".into(), 2)]
-        );
+        assert_eq!(modified.qualified_attribute_changes(), vec![("PARA".into(), 2)]);
     }
 }
 
@@ -599,9 +511,7 @@ mod element_diff_tests {
     use aios_core::pdms_types::{RefU64, RefU64Vec};
     use aios_core::types::whole_attmap::ExplicitAttr;
 
-    fn string(value: &str) -> NamedAttrValue {
-        NamedAttrValue::StringType(value.to_owned())
-    }
+    fn string(value: &str) -> NamedAttrValue { NamedAttrValue::StringType(value.to_owned()) }
 
     fn element(children: &[u64]) -> EleData {
         let mut data = EleData::default();
@@ -610,12 +520,7 @@ mod element_diff_tests {
     }
 
     fn uda(hash_val: i32, value: &str) -> ExplicitAttr {
-        ExplicitAttr {
-            name: format!(":UDA{hash_val}"),
-            value: string(value),
-            is_uda: true,
-            hash_val,
-        }
+        ExplicitAttr { name: format!(":UDA{hash_val}"), value: string(value), is_uda: true, hash_val, }
     }
 
     #[test]
@@ -638,9 +543,7 @@ mod element_diff_tests {
             ("EXPLICIT".into(), string("before")),
             ("EXPLICIT_OLD".into(), string("gone")),
         ]);
-        prev.uda_atts_mut()
-            .extend([uda(10, "before"), uda(20, "gone")]);
-
+        prev.uda_atts_mut().extend([uda(10, "before"), uda(20, "gone")]);
         let mut latest = element(&[2, 1]);
         latest.att_map_mut().map.extend([
             ("TYPE".into(), string("BOX")),
@@ -651,43 +554,19 @@ mod element_diff_tests {
             ("EXPLICIT".into(), string("after")),
             ("EXPLICIT_NEW".into(), string("added")),
         ]);
-        latest
-            .uda_atts_mut()
-            .extend([uda(10, "after"), uda(30, "added")]);
-
+        latest.uda_atts_mut().extend([uda(10, "after"), uda(30, "added")]);
         let delta = diff_ele_data(&prev, &latest).expect("versions differ");
         assert_eq!(delta.noun, "BOX");
-        assert!(
-            delta
-                .current_data
-                .children
-                .iter()
-                .eq(latest.children.iter())
-        );
+        assert!(delta.current_data.children.iter().eq(latest.children.iter()));
         assert_eq!(delta.added_attrs.get("NEW"), Some(&string("added")));
         assert_eq!(delta.deleted_attrs.get("OLD"), Some(&string("gone")));
-        assert_eq!(
-            delta.modified_attrs.get("XLEN"),
-            Some(&(string("100"), string("200")))
-        );
-        assert_eq!(
-            delta.added_explicit_attrs.get("EXPLICIT_NEW"),
-            Some(&string("added"))
-        );
-        assert_eq!(
-            delta.deleted_explicit_attrs.get("EXPLICIT_OLD"),
-            Some(&string("gone"))
-        );
-        assert_eq!(
-            delta.modified_explicit_attrs.get("EXPLICIT"),
-            Some(&(string("before"), string("after")))
-        );
+        assert_eq!(delta.modified_attrs.get("XLEN"), Some(&(string("100"), string("200"))));
+        assert_eq!(delta.added_explicit_attrs.get("EXPLICIT_NEW"), Some(&string("added")));
+        assert_eq!(delta.deleted_explicit_attrs.get("EXPLICIT_OLD"), Some(&string("gone")));
+        assert_eq!(delta.modified_explicit_attrs.get("EXPLICIT"), Some(&(string("before"), string("after"))));
         assert_eq!(delta.added_uda_attrs.get(&30), Some(&string("added")));
         assert_eq!(delta.deleted_uda_attrs.get(&20), Some(&string("gone")));
-        assert_eq!(
-            delta.modified_uda_attrs.get(&10),
-            Some(&(string("before"), string("after")))
-        );
+        assert_eq!(delta.modified_uda_attrs.get(&10), Some(&(string("before"), string("after"))));
         let (old_children, new_children) = delta.children_changed.expect("ordered child delta");
         assert!(old_children.iter().eq(prev.children.iter()));
         assert!(new_children.iter().eq(latest.children.iter()));
@@ -696,19 +575,11 @@ mod element_diff_tests {
     #[test]
     fn raw_uda_hash_value_path_preserves_add_modify_delete() {
         let mut previous = element(&[]);
-        previous
-            .uda_atts_mut()
-            .extend([uda(101, "before"), uda(202, "deleted")]);
+        previous.uda_atts_mut().extend([uda(101, "before"), uda(202, "deleted")]);
         let mut latest = element(&[]);
-        latest
-            .uda_atts_mut()
-            .extend([uda(101, "after"), uda(303, "added")]);
-
+        latest.uda_atts_mut().extend([uda(101, "after"), uda(303, "added")]);
         let delta = diff_ele_data(&previous, &latest).expect("UDA delta");
-        assert_eq!(
-            delta.modified_uda_attrs.get(&101),
-            Some(&(string("before"), string("after")))
-        );
+        assert_eq!(delta.modified_uda_attrs.get(&101), Some(&(string("before"), string("after"))));
         assert_eq!(delta.deleted_uda_attrs.get(&202), Some(&string("deleted")));
         assert_eq!(delta.added_uda_attrs.get(&303), Some(&string("added")));
     }
@@ -725,25 +596,21 @@ mod escape_surql_tests {
 
     #[test]
     fn single_quote_is_escaped() {
-        // F5：名字含单引号不得破坏单引号 SurrealQL 字面量。
         assert_eq!(ModifiedElement::escape_surql_str("O'Brien"), "O\\'Brien");
     }
 
     #[test]
     fn backslash_is_escaped() {
-        // Windows 路径 / 特殊字符里的反斜杠需转义。
         assert_eq!(ModifiedElement::escape_surql_str("C:\\pipe"), "C:\\\\pipe");
     }
 
     #[test]
     fn backslash_and_quote_combined() {
-        // 先转义反斜杠、再转义单引号，二者共存结果正确。
         assert_eq!(ModifiedElement::escape_surql_str("a'\\b"), "a\\'\\\\b");
     }
 }
 
 /// F4 / T402：`Add` 的 `pe_owner` 关系写必须幂等。
-///
 /// 落库按 `TX_CHUNK` 分块提交，整窗口不是单事务。早块已提交、后块失败时按 ADR-001
 /// 会用同一 sesno 窗口重放；若 `Add` 仍是裸 `INSERT RELATION`，重放会撞上已存在的
 /// 复合 id `[pe:{id}, i]` 反复报错，把该 dbnum 的水位永久卡死。语句里先 `DELETE` 本
@@ -754,18 +621,10 @@ mod add_relate_idempotency_tests {
     use aios_core::NamedAttrValue;
     use aios_core::pdms_types::{RefU64, RefU64Vec};
 
-    /// 最小可渲染的 `Add` 载荷：`gen_sur_json_exclude` 会 `expect` 解析阶段注入的
-    /// DBNUM，`get_type` 没有 TYPE 时退化成 `unset`，两者都补上才能渲染出真语句。
     fn add_with_children(children: &[u64]) -> EleOperationDetail {
         let mut ele = EleData::default();
-        ele.whole_attmap.attmap.map.insert(
-            "TYPE".to_string(),
-            NamedAttrValue::StringType("BOX".to_string()),
-        );
-        ele.whole_attmap
-            .attmap
-            .map
-            .insert("DBNUM".to_string(), NamedAttrValue::IntegerType(7997));
+        ele.whole_attmap.attmap.map.insert("TYPE".to_string(), NamedAttrValue::StringType("BOX".to_string()));
+        ele.whole_attmap.attmap.map.insert("DBNUM".to_string(), NamedAttrValue::IntegerType(7997));
         ele.children = RefU64Vec(children.iter().copied().map(RefU64).collect());
         EleOperationDetail::Add(ele)
     }
@@ -773,13 +632,8 @@ mod add_relate_idempotency_tests {
     #[test]
     fn add_with_children_deletes_before_inserting_relations() {
         let sql = add_with_children(&[2, 3]).to_surql("1_100", 7997, 42);
-
-        let delete_at = sql
-            .find("DELETE pe:1_100<-pe_owner")
-            .expect("Add 必须先删除本元素的入向 pe_owner 边");
-        let insert_at = sql
-            .find("INSERT RELATION INTO pe_owner")
-            .expect("Add 仍要写入 children 关系");
+        let delete_at = sql.find("DELETE pe:1_100<-pe_owner").expect("Add 必须先删除本元素的入向 pe_owner 边");
+        let insert_at = sql.find("INSERT RELATION INTO pe_owner").expect("Add 仍要写入 children 关系");
         assert!(
             delete_at < insert_at,
             "DELETE 必须在 INSERT RELATION 之前，否则重放会撞已存在关系:\n{sql}"
@@ -788,8 +642,6 @@ mod add_relate_idempotency_tests {
 
     #[test]
     fn rendering_twice_is_byte_identical() {
-        // 语句本身不含时间戳/随机量，重放同一窗口渲染出的 SQL 必须完全一致，
-        // 幂等性才只取决于「先删后插」这一条性质。
         let first = add_with_children(&[2, 3]).to_surql("1_100", 7997, 42);
         let second = add_with_children(&[2, 3]).to_surql("1_100", 7997, 42);
         assert_eq!(first, second);
@@ -807,7 +659,6 @@ mod add_relate_idempotency_tests {
 }
 
 /// B8.1（2026-09-04）：生产终态渲染器的两处护栏——`ATT_UDA` 行与 `pe_owner` 边方向。
-///
 /// 这两条都是增量路**既有**缺陷，与基线换底座无关：渲染器此前不写 `ATT_UDA`
 /// （收集器装进 `uda_atts` 的 UDA 值到库里就没了），`pe_owner` 边写成 `in = owner`
 /// （读侧 `{owner}<-pe_owner` 拿不到 children）。
@@ -822,14 +673,9 @@ mod terminal_render_guard_tests {
 
     const DBNUM: i32 = 7997;
 
-    fn refu(n: u64) -> RefU64 {
-        RefU64((DBNUM as u64) << 32 | n)
-    }
+    fn refu(n: u64) -> RefU64 { RefU64((DBNUM as u64) << 32 | n) }
 
-    /// 真实形状的 UDA 键：高于 `0x171FAD39` 才被 `is_uda` 认。
-    fn uda_hash(offset: i32) -> i32 {
-        0x171F_AD39 + offset
-    }
+    fn uda_hash(offset: i32) -> i32 { 0x171F_AD39 + offset }
 
     fn element(refno: RefU64, children: &[RefU64], udas: &[(i32, NamedAttrValue)]) -> EleData {
         let mut ele = EleData::default();
@@ -859,25 +705,17 @@ mod terminal_render_guard_tests {
     }
 
     fn change(state: PersistElementState, refno: RefU64) -> PersistElementChange {
-        PersistElementChange {
-            refno,
-            sesno: 42,
-            state,
-        }
+        PersistElementChange { refno, sesno: 42, state, }
     }
 
-    /// 生产写法（`element_batch`，Replace）渲出的一块。
     fn batch_sql(changes: &[PersistElementChange], keys: &UdaKeyMap) -> String {
         use crate::data_interface::element_batch::{WriteMode, items_from_changes, render_items};
         let items = items_from_changes(changes, &[], DBNUM, keys);
         render_items(&items, DBNUM, WriteMode::Replace).sql
     }
 
-    fn line_with<'a>(sql: &'a str, needle: &str) -> Option<&'a str> {
-        sql.lines().find(|line| line.contains(needle))
-    }
+    fn line_with<'a>(sql: &'a str, needle: &str) -> Option<&'a str> { sql.lines().find(|line| line.contains(needle)) }
 
-    /// 与 legacy 基线 `gen_sur_json_uda` 逐字节同形：同一份 UDA 值经两条路渲染出同一段 CONTENT。
     #[test]
     fn uda_row_content_is_byte_identical_to_legacy_gen_sur_json_uda() {
         let refno = refu(100);
@@ -886,27 +724,16 @@ mod terminal_render_guard_tests {
         let ele = element(
             refno,
             &[],
-            &[
-                (h_room, NamedAttrValue::StringType("A101".into())),
-                (h_ref, NamedAttrValue::RefU64Type(target)),
-            ],
+            &[(h_room, NamedAttrValue::StringType("A101".into())), (h_ref, NamedAttrValue::RefU64Type(target)),],
         );
         let keys = keys(&[(h_room, 11), (h_ref, 12)]);
-
         let rows = super::ElementRows::render(&ele, &refno.to_string(), DBNUM, 42, &keys);
-        let uda = rows
-            .uda_row
-            .clone()
-            .expect("Add 带 UDA 值必须写 ATT_UDA 行");
+        let uda = rows.uda_row.clone().expect("Add 带 UDA 值必须写 ATT_UDA 行");
 
         // legacy 写法：`UDA:<定义 refno>` 键进 NamedAttrMap → gen_sur_json_uda → normalize。
         let mut legacy = NamedAttrMap::default();
-        legacy
-            .map
-            .insert("REFNO".into(), NamedAttrValue::RefU64Type(refno));
-        legacy
-            .map
-            .insert("TYPE".into(), NamedAttrValue::StringType("EQUI".into()));
+        legacy.map.insert("REFNO".into(), NamedAttrValue::RefU64Type(refno));
+        legacy.map.insert("TYPE".into(), NamedAttrValue::StringType("EQUI".into()));
         legacy.map.insert(
             format!("UDA:{}", RefU64((24381u64 << 32) | 11)),
             NamedAttrValue::StringType("A101".into()),
@@ -916,48 +743,28 @@ mod terminal_render_guard_tests {
             NamedAttrValue::RefU64Type(target),
         );
         let expected = normalize_sql_string(&legacy.gen_sur_json_uda(&[]).expect("legacy json"));
-        assert_eq!(
-            uda, expected,
-            "ATT_UDA CONTENT 必须与 legacy 基线逐字节同形"
-        );
+        assert_eq!(uda, expected, "ATT_UDA CONTENT 必须与 legacy 基线逐字节同形");
         // 消费者读的三样都在：`refno: <TYPE>:<id>`、`udas`、`u` 是 UDA:<refno> 记录链接。
-        // 标量 `v` 是 NamedAttrValue 的带标签形（`{"StringType": …}`）——legacy 基线就这么写，
-        // rs-core `NamedAttrValue::from((utype, Value::Object))` 取第一个字段值解回来；这里钉住
-        // 的是「与现库同形」，不是「形状好看」。
         assert!(uda.contains("\"refno\": EQUI:"), "{uda}");
         assert!(uda.contains("\"udas\": ["), "{uda}");
         assert!(uda.contains("'u': UDA:24381_11"), "{uda}");
         assert!(uda.contains("'v': {\"StringType\":\"A101\"}"), "{uda}");
-        assert!(
-            uda.contains("'v': pe:7997_300"),
-            "引用型 UDA 值走 to_pe_key: {uda}"
-        );
+        assert!(uda.contains("'v': pe:7997_300"), "引用型 UDA 值走 to_pe_key: {uda}");
         assert!(keys.take_misses().is_empty());
         // 批里它就是 ATT_UDA 那一条 INSERT 的内容，外加回退谓词要的 `dbnum` / `sesno`
-        // 两列（计划 §9-6，`element_batch::stamp_owner_columns` 统一补）。CONTENT 本体
-        // 仍与 legacy 逐字节同形——补列只在开头那个 `{` 后面插两格。
-        let stamped =
-            crate::data_interface::element_batch::stamp_owner_columns(&expected, DBNUM, 42);
+        let stamped = crate::data_interface::element_batch::stamp_owner_columns(&expected, DBNUM, 42);
         let sql = batch_sql(&[change(PersistElementState::Add(ele), refno)], &keys);
-        assert!(
-            sql.contains(&format!(
-                "INSERT IGNORE INTO ATT_UDA [{stamped}] RETURN NONE;"
-            )),
-            "{sql}"
-        );
+        assert!(sql.contains(&format!("INSERT IGNORE INTO ATT_UDA [{stamped}] RETURN NONE;")), "{sql}");
         assert!(
             stamped.contains(expected.trim_start_matches('{')),
             "补列不得改动 CONTENT 本体: {stamped}"
         );
     }
 
-    /// 没有 UDA 值的元素：删除块照样清它的 `ATT_UDA` 行（Modified 清空 / Add 复用 refno 的旧世代行
-    /// 都不许残留），插入块不发 `ATT_UDA` 语句。
     #[test]
     fn empty_uda_is_deleted_and_never_inserted() {
         let refno = refu(101);
         let keys = UdaKeyMap::empty();
-
         for state in [
             PersistElementState::Modified(element(refno, &[], &[])),
             PersistElementState::Add(element(refno, &[], &[])),
@@ -974,20 +781,12 @@ mod terminal_render_guard_tests {
         }
     }
 
-    /// 查不到定义的 UKEY 不静默丢：那个值不写，miss 记账给回执。
     #[test]
     fn unresolved_uda_key_is_recorded_instead_of_silently_dropped() {
         let refno = refu(102);
         let known = uda_hash(0x0100);
         let unknown = uda_hash(0x0200);
-        let ele = element(
-            refno,
-            &[],
-            &[
-                (known, NamedAttrValue::IntegerType(1)),
-                (unknown, NamedAttrValue::IntegerType(2)),
-            ],
-        );
+        let ele = element(refno, &[], &[(known, NamedAttrValue::IntegerType(1)), (unknown, NamedAttrValue::IntegerType(2)),]);
         let keys = keys(&[(known, 21)]);
         let sql = batch_sql(&[change(PersistElementState::Modified(ele), refno)], &keys);
         assert!(
@@ -1000,49 +799,34 @@ mod terminal_render_guard_tests {
             1,
             "查不到的键不许编一个链接写进去:\n{sql}"
         );
-
         let misses = keys.take_misses();
         assert_eq!(misses.len(), 1);
         assert!(misses[&unknown].contains(&refno));
     }
 
     /// `pe_owner` 边：`in = child, out = owner`，与 `cata_closure::render_pe_owner_replace`
-    /// 同一份 children 渲染出同一批边——两处写口不许再各说各话。
     #[test]
     fn pe_owner_edges_point_child_to_owner_exactly_like_cata_closure() {
         let owner = refu(200);
         let children = [refu(201), refu(202), refu(203)];
         let keys = UdaKeyMap::empty();
-        let sql = batch_sql(
-            &[change(
-                PersistElementState::Modified(element(owner, &children, &[])),
-                owner,
-            )],
-            &keys,
-        );
-
+        let sql = batch_sql(&[change(PersistElementState::Modified(element(owner, &children, &[])), owner)], &keys);
         let owner_key = owner.to_pe_key();
-        let terminal_insert = line_with(&sql, "INSERT RELATION IGNORE INTO pe_owner")
-            .expect("有 children 必须写 pe_owner");
+        let terminal_insert = line_with(&sql, "INSERT RELATION IGNORE INTO pe_owner").expect("有 children 必须写 pe_owner");
         let terminal_edges = terminal_insert
             .split_once('[')
             .and_then(|(_, rest)| rest.rsplit_once(']'))
             .map(|(edges, _)| edges)
             .expect("边列表");
         let cata =
-            crate::data_interface::cata_closure::render_pe_owner_replace(&owner_key, &children)
-                .expect("cata 渲染");
+            crate::data_interface::cata_closure::render_pe_owner_replace(&owner_key, &children).expect("cata 渲染");
         let cata_edges = line_with(&cata, "INSERT RELATION INTO pe_owner")
             .expect("cata 有 INSERT")
             .split_once('[')
             .and_then(|(_, rest)| rest.rsplit_once(']'))
             .map(|(edges, _)| edges)
             .expect("cata 边列表");
-        assert_eq!(
-            terminal_edges, cata_edges,
-            "两处 pe_owner 写口渲出的边必须逐字节同形"
-        );
-
+        assert_eq!(terminal_edges, cata_edges, "两处 pe_owner 写口渲出的边必须逐字节同形");
         for (slot, child) in children.iter().enumerate() {
             assert!(
                 terminal_insert.contains(&format!(
@@ -1053,13 +837,7 @@ mod terminal_render_guard_tests {
             );
         }
         // 删除块清的是本元素**作为 owner** 的子槽位（id 区间 `[owner, NONE]..=[owner, ..]`），
-        // 与插入方向一致；Modified 不清自己的出向边（那由它的 owner 侧重插）。
-        assert!(
-            sql.contains(&format!(
-                "DELETE pe_owner:[{owner_key}, NONE]..=[{owner_key}, ..];"
-            )),
-            "{sql}"
-        );
+        assert!(sql.contains(&format!("DELETE pe_owner:[{owner_key}, NONE]..=[{owner_key}, ..];")), "{sql}");
         assert!(
             !sql.contains(&format!("DELETE {owner_key}->pe_owner")),
             "Modified 不许清自己的出向边:\n{sql}"
@@ -1072,7 +850,6 @@ mod terminal_render_guard_tests {
 }
 
 impl ModifiedElement {
-    /// Attribute + one-based qualifier pairs for modified array values.
     pub fn qualified_attribute_changes(&self) -> Vec<(String, usize)> {
         let mut changes = self
             .modified_attrs
@@ -1098,59 +875,27 @@ impl ModifiedElement {
         changes
     }
 
-    ///生成json patch的语句
     pub fn to_patch_json(&self) -> String {
         let mut operations = Vec::new();
-
-        // 处理新增的普通属性
         for (key, attr) in &self.added_attrs {
             let value: serde_json::Value = attr.clone().into();
-            operations.push(serde_json::json!({
-                "op": "add",
-                "path": key,
-                "value": value
-            }));
+            operations.push(serde_json::json!({ "op": "add", "path": key, "value": value }));
         }
-
-        // 处理删除的普通属性
         for (key, _) in &self.deleted_attrs {
-            operations.push(serde_json::json!({
-                "op": "remove",
-                "path": key
-            }));
+            operations.push(serde_json::json!({ "op": "remove", "path": key }));
         }
-
-        // 处理修改的普通属性
         for (key, (old_value, new_value)) in &self.modified_attrs {
             let value: serde_json::Value = new_value.clone().into();
             let old_value: serde_json::Value = old_value.clone().into();
-            operations.push(serde_json::json!({
-                "op": "replace",
-                "path": key,
-                "value": value,
-                "old": old_value
-            }));
+            operations.push(serde_json::json!({ "op": "replace", "path": key, "value": value, "old": old_value }));
         }
-
-        // 处理新增的显式属性
         for (key, attr) in &self.added_explicit_attrs {
             let value: serde_json::Value = attr.clone().into();
-            operations.push(serde_json::json!({
-                "op": "add",
-                "path": format!("{}", key),
-                "value": value
-            }));
+            operations.push(serde_json::json!({ "op": "add", "path": format!("{}", key), "value": value }));
         }
-
-        // 处理删除的显式属性
         for (key, _) in &self.deleted_explicit_attrs {
-            operations.push(serde_json::json!({
-                "op": "remove",
-                "path": format!("{}", key)
-            }));
+            operations.push(serde_json::json!({ "op": "remove", "path": format!("{}", key) }));
         }
-
-        // 处理修改的显式属性
         for (key, (old_value, new_value)) in &self.modified_explicit_attrs {
             let value: serde_json::Value = new_value.clone().into();
             let old_value: serde_json::Value = old_value.clone().into();
@@ -1161,16 +906,9 @@ impl ModifiedElement {
                 "old": old_value
             }));
         }
-
-        // 处理子元素变更
         if let Some((old_children, new_children)) = &self.children_changed {
-            // 将children序列化为RefU64的数组格式
-            let old_children_json: Vec<String> =
-                old_children.iter().map(|refno| refno.to_string()).collect();
-
-            let new_children_json: Vec<String> =
-                new_children.iter().map(|refno| refno.to_string()).collect();
-
+            let old_children_json: Vec<String> = old_children.iter().map(|refno| refno.to_string()).collect();
+            let new_children_json: Vec<String> = new_children.iter().map(|refno| refno.to_string()).collect();
             operations.push(serde_json::json!({
                 "op": "replace",
                 "path": "children",
@@ -1179,49 +917,23 @@ impl ModifiedElement {
             }));
         }
 
-        // // 处理新增的UDA属性
-        // for (key, attr) in &self.added_uda_attrs {
         //     operations.push(serde_json::json!({
-        //         "op": "add",
-        //         "path": format!("uda/{}", key),
         //         "value": serde_json::to_value(attr.clone()).unwrap_or(serde_json::Value::Null)
         //     }));
-        // }
 
-        // // 处理删除的UDA属性
-        // for (key, _) in &self.deleted_uda_attrs {
         //     operations.push(serde_json::json!({
-        //         "op": "remove",
-        //         "path": format!("uda/{}", key)
         //     }));
-        // }
 
-        // // 处理修改的UDA属性
-        // for (key, (_, new_value)) in &self.modified_uda_attrs {
         //     operations.push(serde_json::json!({
-        //         "op": "replace",
-        //         "path": format!("uda/{}", key),
         //         "value": serde_json::to_value(new_value.clone()).unwrap_or(serde_json::Value::Null)
         //     }));
-        // }
-
-        // 序列化为字符串
         serde_json::to_string(&operations).unwrap_or_default()
     }
 
-    /// 转义嵌入单引号 SurrealQL 字符串字面量的外部文本（如 NAME）：反斜杠与单引号。
     /// 与 gen-model 的 `dbnum_state::escape_surql_str` 同规则，避免名字含 `'` 或 `\`
-    /// （中文录入 / 特殊字符）破坏 SQL 字面量甚至注入。
-    fn escape_surql_str(raw: &str) -> String {
-        raw.replace('\\', "\\\\").replace('\'', "\\'")
-    }
+    fn escape_surql_str(raw: &str) -> String { raw.replace('\\', "\\\\").replace('\'', "\\'") }
 
     /// 生成SurrealQL的UPSERT MERGE语句，用于将ModifiedElement的修改应用到数据库
-    ///
-    /// # 参数
-    /// * `id` - 要修改的记录ID
-    ///
-    /// # 返回值
     /// 返回完整的SurrealQL UPSERT MERGE语句
     pub fn to_modify_surql(&self, id: &str, sesno: u32) -> String {
         let mut main_fields = serde_json::Map::new();
@@ -1230,7 +942,6 @@ impl ModifiedElement {
         // 引用型(record link)字段条目，如 `"OWNER": pe:123`。必须与标量字段合并进
         // 同一个 MERGE 对象，且条目间以逗号分隔（历史实现用无分隔的字符串拼接，见 build_merge_fields）。
         let mut record_entries: Vec<String> = Vec::new();
-        // 默认更新 sesno
         let mut pe_update_sql = format!("UPDATE pe:{} SET sesno = {}", id, sesno);
         let mut relate_sql = String::new();
         let mut final_sql = String::new();
@@ -1239,14 +950,9 @@ impl ModifiedElement {
         if let Some((_, new_children)) = &self.children_changed {
             // 删除现有的pe_owner关系
             final_sql.push_str(&format!("DELETE pe:{}<-pe_owner;\n", id));
-
             let mut json = Vec::new();
-            // 插入新的children关系
             for (i, child) in new_children.iter().enumerate() {
-                json.push(format!(
-                    "{{ id:[pe:{}, {}], in: pe:{}, out: pe:{} }}",
-                    id, i, child, id
-                ));
+                json.push(format!("{{ id:[pe:{}, {}], in: pe:{}, out: pe:{} }}", id, i, child, id));
             }
             if !json.is_empty() {
                 final_sql.push_str(&format!(
@@ -1255,9 +961,6 @@ impl ModifiedElement {
                 ));
             }
         }
-        // dbg!(&final_sql);
-
-        // 处理新增的普通属性
         for (key, attr) in &self.added_attrs {
             if let NamedAttrValue::RefU64Type(refno) = attr {
                 record_entries.push(format!("{}: pe:{refno}", quote_ident(key)));
@@ -1265,8 +968,6 @@ impl ModifiedElement {
                 main_fields.insert(key.clone(), attr.clone().into());
             }
         }
-
-        // 处理修改的普通属性
         for (key, (_, new_attr)) in &self.modified_attrs {
             if let NamedAttrValue::RefU64Type(refno) = new_attr {
                 record_entries.push(format!("{}: pe:{refno}", quote_ident(key)));
@@ -1274,17 +975,12 @@ impl ModifiedElement {
                 main_fields.insert(key.clone(), new_attr.clone().into());
             }
         }
-
-        // 处理删除的普通属性
         for key in self.deleted_attrs.keys() {
             main_fields.insert(key.clone(), serde_json::Value::Null);
         }
-
-        // 处理新增的显式属性
         for (key, attr) in &self.added_explicit_attrs {
             if key == "NAME" {
                 if let NamedAttrValue::StringType(name) = attr {
-                    // 如果是NAME属性，生成pe的更新语句，同时更新name和sesno
                     pe_update_sql = format!(
                         "UPDATE pe:{} SET name = '{}', sesno = {}",
                         id,
@@ -1299,12 +995,9 @@ impl ModifiedElement {
                 main_fields.insert(key.clone(), attr.clone().into());
             }
         }
-
-        // 处理修改的显式属性
         for (key, (_, new_attr)) in &self.modified_explicit_attrs {
             if key == "NAME" {
                 if let NamedAttrValue::StringType(name) = new_attr {
-                    // 如果是NAME属性，生成pe的更新语句，同时更新name和sesno
                     pe_update_sql = format!(
                         "UPDATE pe:{} SET name = '{}', sesno = {}",
                         id,
@@ -1319,13 +1012,9 @@ impl ModifiedElement {
                 main_fields.insert(key.clone(), new_attr.clone().into());
             }
         }
-
-        // 处理删除的显式属性
         for key in self.deleted_explicit_attrs.keys() {
             main_fields.insert(key.clone(), serde_json::Value::Null);
         }
-
-        // 处理新增的UDA属性
         for (key, attr) in &self.added_uda_attrs {
             if let NamedAttrValue::RefU64Type(refno) = attr {
                 uda_attrs.insert(
@@ -1336,8 +1025,6 @@ impl ModifiedElement {
                 uda_attrs.insert(key.to_string(), attr.clone().into());
             }
         }
-
-        // 处理修改的UDA属性
         for (key, (_, new_attr)) in &self.modified_uda_attrs {
             if let NamedAttrValue::RefU64Type(refno) = new_attr {
                 uda_attrs.insert(
@@ -1348,20 +1035,14 @@ impl ModifiedElement {
                 uda_attrs.insert(key.to_string(), new_attr.clone().into());
             }
         }
-
-        // 处理删除的UDA属性
         for key in self.deleted_uda_attrs.keys() {
             uda_attrs.insert(key.to_string(), serde_json::Value::Null);
         }
-
-        // 如果有UDA属性，则添加到main_fields中
         if !uda_attrs.is_empty() {
             main_fields.insert("uda".to_string(), serde_json::Value::Object(uda_attrs));
         }
 
-        // P2-1：OWNER 变更（元素搬迁）时同步更新 pe.owner 标量。否则搬迁后 noun 记录
         // 的 OWNER 与父 children_changed 重建的 pe_owner 图都指向新父，唯独 pe.owner
-        // 仍停留在旧父，造成数据面不一致（Add 路径已写 owner，这里对齐 modify）。
         if let Some(new_owner) = new_owner_from_changes(
             &self.added_attrs,
             &self.modified_attrs,
@@ -1371,25 +1052,19 @@ impl ModifiedElement {
             pe_update_sql.push_str(&format!(", owner = pe:{}", new_owner));
         }
 
-        // 构建完整的SurrealQL语句：把标量/UDA/置空字段与引用型(record link)字段
         // 合并进同一个 MERGE 对象（历史实现分开拼接，导致引用属性丢失 / 生成非法 SQL /
-        // 多引用缺逗号三处正确性 bug，详见 build_merge_fields 文档）。
         let id = format!("{}:{}", &self.noun, id);
         if let Some(merge_body) = build_merge_fields(&main_fields, &record_entries) {
             final_sql.push_str(&format!("UPSERT {} MERGE {}", id, merge_body));
         }
-
-        // 总是包含pe更新语句（至少更新sesno）
         if !final_sql.is_empty() {
             final_sql = format!("{};\n{}", final_sql, pe_update_sql);
         } else {
             final_sql = pe_update_sql;
         }
-
         final_sql
     }
 
-    /// 获取所有属性名称
     pub fn att_names(&self) -> HashSet<String> {
         let mut names = HashSet::new();
         names.extend(self.added_attrs.keys().cloned());
@@ -1401,7 +1076,6 @@ impl ModifiedElement {
         names
     }
 
-    /// 获取所有UDA属性键
     pub fn uda_keys(&self) -> HashSet<i32> {
         let mut keys = HashSet::new();
         keys.extend(self.added_uda_attrs.keys().cloned());
@@ -1411,71 +1085,38 @@ impl ModifiedElement {
     }
 }
 
-/// 参考号操作状态的详细信息
 #[derive(Clone)]
 pub enum EleOperationDetail {
-    /// 新增元素，包含完整属性映射
     Add(EleData),
-    /// 已删除的元素, 里面包含的是类型
     Deleted,
-    /// 已修改的元素，包含新增、删除和修改的属性
     Modified(ModifiedElement),
-    /// 无操作
     None,
 }
 
-/// 元素操作数据，包含操作明细、参考号和会话号
 #[derive(Clone, Debug)]
 pub struct EleOperationData {
-    /// 参考号
     pub refno: RefU64,
-    /// 会话号
     pub sesno: u32,
-    /// 操作明细
     pub detail: EleOperationDetail,
 }
 
 impl EleOperationData {
-    /// 创建新的元素操作数据
     pub fn new(refno: RefU64, sesno: u32, detail: EleOperationDetail) -> Self {
-        Self {
-            refno,
-            sesno,
-            detail,
-        }
+        Self { refno, sesno, detail, }
     }
 
-    /// 获取操作类型
-    pub fn get_op_type(&self) -> &'static str {
-        self.detail.get_op_type()
-    }
+    pub fn get_op_type(&self) -> &'static str { self.detail.get_op_type() }
 
-    /// 获取元素类型
-    pub fn get_noun_type(&self) -> String {
-        self.detail.get_noun_type()
-    }
+    pub fn get_noun_type(&self) -> String { self.detail.get_noun_type() }
 
-    /// 检查是否为几何体变化
-    pub fn is_geometry_update(&self) -> bool {
-        self.detail.is_geometry_update()
-    }
+    pub fn is_geometry_update(&self) -> bool { self.detail.is_geometry_update() }
 
-    /// 检查是否为变换（位置旋转等）变化
-    pub fn is_transform_change(&self) -> bool {
-        self.detail.is_transform_change()
-    }
+    pub fn is_transform_change(&self) -> bool { self.detail.is_transform_change() }
 
-    /// 将操作状态转换为SurrealQL语句
-    pub fn to_surql(&self, id: &str, dbnum: i32, sesno: u32) -> String {
-        self.detail.to_surql(id, dbnum, sesno)
-    }
+    pub fn to_surql(&self, id: &str, dbnum: i32, sesno: u32) -> String { self.detail.to_surql(id, dbnum, sesno) }
 }
 
-/// 将RefU64到EleOperationDetail的映射转换为EleOperationData向量
-pub fn convert_to_operation_data(
-    map: HashMap<RefU64, EleOperationDetail>,
-    sesno: u32,
-) -> Vec<EleOperationData> {
+pub fn convert_to_operation_data(map: HashMap<RefU64, EleOperationDetail>, sesno: u32) -> Vec<EleOperationData> {
     map.into_iter()
         .map(|(refno, detail)| EleOperationData::new(refno, sesno, detail))
         .collect()
@@ -1487,18 +1128,13 @@ pub(crate) enum UdaRowPolicy {
     /// `Add`：refno 复用留下的旧行由 `render_terminal_persist_statements` 的前置清理
     /// （`DELETE ATT_UDA:{pe}`）负责，这里不再发一条。
     AbsentIsClean,
-    /// `Modified`：UDA 值全被清掉时旧行不许残留（与 `RetiredTypeRow` 同理）。
     DeleteWhenEmpty,
 }
 
 /// `pe_owner` 边的唯一写法：`in = child, out = owner`，id 是 `[owner, 槽位]`。
-///
 /// 读侧（rs-core `{owner}<-pe_owner` 取 `in` 当 children、`->pe_owner.out` 取 owner）、
 /// `unique_pe_owner (in, out)` 索引、`cata_closure::render_pe_owner_statements`、
-/// legacy `EleOperationDetail::to_surql` 全按这个方向；基线路自 2026-09-04 换成
 /// e3d-io 退化窗口后直接经 `ElementRows` 调本函数，不再有第二个 `pe_owner` 写口；
-/// 2026-09-04 之前本文件的终态渲染器是唯一写反的地方（`in = owner, out = child`），
-/// 增量路写出的子树在树面板上读不到。
 pub(crate) fn pe_owner_edge(owner_key: &str, slot: usize, child_key: &str) -> String {
     format!("{{ id: pe_owner:[{owner_key}, {slot}], in: {child_key}, out: {owner_key} }}")
 }
@@ -1506,11 +1142,7 @@ pub(crate) fn pe_owner_edge(owner_key: &str, slot: usize, child_key: &str) -> St
 /// `ATT_UDA:{id}` 行的 CONTENT：与 legacy 基线 `gen_sur_json_uda` **同一个函数**产出
 /// （`{ id, TYPE, refno: <TYPE>:<id>, udas: [{ u: UDA:<def>, v }] }`），只是 UKEY → `UDA:<refno>`
 /// 的换算走内存表。没有一个 UDA 值能落库时返回 `None`。
-fn render_uda_row_content(
-    ele_data: &EleData,
-    att_map: &NamedAttrMap,
-    uda_keys: &UdaKeyMap,
-) -> Option<String> {
+fn render_uda_row_content(ele_data: &EleData, att_map: &NamedAttrMap, uda_keys: &UdaKeyMap) -> Option<String> {
     if ele_data.whole_attmap.uda_atts.is_empty() {
         return None;
     }
@@ -1529,9 +1161,7 @@ fn render_uda_row_content(
         let Some(definition) = uda_keys.resolve_for(element, attr.hash_val) else {
             continue;
         };
-        uda_map
-            .map
-            .insert(format!("UDA:{definition}"), attr.value.clone());
+        uda_map.map.insert(format!("UDA:{definition}"), attr.value.clone());
         resolved += 1;
     }
     if resolved == 0 {
@@ -1543,10 +1173,8 @@ fn render_uda_row_content(
 }
 
 /// 一个元素终态的**行形状**：`pe` / `<NOUN>` / `ATT_UDA` / `pe_owner` 边。
-///
 /// rocksdb 形态下基线与增量都经 `data_interface::element_batch` 把它们攒成
 /// 「先删后插」的批（每表一条 `INSERT IGNORE INTO … [..]`，plan 2026-09-06 §3 D2）——语句形状
-/// 与行形状都只有这一份（宪法 II）：`pe` 行 = `SPdmsElement::gen_sur_json`、noun 行 =
 /// `NamedAttrMap::gen_sur_json`、UDA 行 = `gen_sur_json_uda`、边 = [`pe_owner_edge`]。
 /// 读透形态（内存库）刷新缓存行走 [`Self::read_through_statements`]（逐元素 UPSERT），
 /// **那不是 rocksdb 口径**。
@@ -1555,7 +1183,6 @@ pub struct ElementRows {
     pub id: String,
     pub noun: String,
     pe: aios_core::pe::SPdmsElement,
-    /// `ATT_<noun>:{id}` 的 CONTENT（自带 `"id"` 字段）。
     pub noun_row: String,
     /// `ATT_UDA:{id}` 的 CONTENT；没有一个 UDA 值能落库时为 `None`。
     pub uda_row: Option<String>,
@@ -1564,13 +1191,7 @@ pub struct ElementRows {
 }
 
 impl ElementRows {
-    pub fn render(
-        ele_data: &EleData,
-        id: &str,
-        dbnum: i32,
-        sesno: u32,
-        uda_keys: &UdaKeyMap,
-    ) -> Self {
+    pub fn render(ele_data: &EleData, id: &str, dbnum: i32, sesno: u32, uda_keys: &UdaKeyMap) -> Self {
         let att_map = ele_data.whole_attmap.merge();
         let mut pe = att_map.pe(dbnum);
         pe.sesno = sesno as _;
@@ -1591,11 +1212,8 @@ impl ElementRows {
         }
     }
 
-    pub fn pe_key(&self) -> String {
-        format!("pe:{}", self.id)
-    }
+    pub fn pe_key(&self) -> String { format!("pe:{}", self.id) }
 
-    /// 这一行 `pe` 在层级里的位置，口径与后台对账从库里读回来的一样（`tree_idx::elements_on`）：
     /// 历史版本的记录号、空哨兵 `pe:0_0` 当作没有。
     pub(crate) fn hierarchy(&self) -> Option<crate::data_interface::tree_idx::Element> {
         let latest = |refno: &aios_core::RefnoEnum| {
@@ -1610,18 +1228,13 @@ impl ElementRows {
     }
 
     /// `pe` 行 CONTENT，不带 `id`（给 `UPSERT pe:{id} CONTENT …`）。
-    pub fn pe_row(&self) -> String {
-        self.pe.gen_sur_json(None)
-    }
+    pub fn pe_row(&self) -> String { self.pe.gen_sur_json(None) }
 
     /// `pe` 行 JSON，带 `id: pe:{id}`（给 `INSERT IGNORE INTO pe [..]`）。
-    pub fn pe_row_with_id(&self) -> String {
-        self.pe.gen_sur_json(Some(self.pe_key()))
-    }
+    pub fn pe_row_with_id(&self) -> String { self.pe.gen_sur_json(Some(self.pe_key())) }
 
     /// 墓碑 `pe` 行 JSON（带 id）：与 [`Self::pe_row_with_id`] 同一形状，只是 `deleted = true`、
     /// `sesno` 换成删除落地的那个会话。noun / owner / name 原样保留——`datacenter` 的 Deleted
-    /// 分支、ADR-036 成员补删、`cleanup_deleted_by_pe_state` 读的都是它们。
     pub fn tombstone_row_with_id(&self, sesno: u32) -> String {
         let mut pe = self.pe.clone();
         pe.deleted = true;
@@ -1630,14 +1243,11 @@ impl ElementRows {
     }
 
     /// 基侧读不到时的最小墓碑：只带 id / dbnum / sesno / deleted。没有 noun 与 owner，
-    /// 读它的人会把这一条当「链断」跳过——比不留痕迹好，比完整墓碑差，所以要出声。
     pub fn minimal_tombstone_row(id: &str, dbnum: i32, sesno: u32) -> String {
         format!("{{ \"id\": pe:{id}, \"dbnum\": {dbnum}, \"sesno\": {sesno}, \"deleted\": true }}")
     }
 
-    pub(crate) fn sesno(&self) -> u32 {
-        self.pe.sesno.max(0) as u32
-    }
+    pub(crate) fn sesno(&self) -> u32 { self.pe.sesno.max(0) as u32 }
 
     /// 读透形态（内存库）刷新缓存行的逐元素语句（`DeleteWhenEmpty`）。**不是 rocksdb 口径**：
     /// 摄入形态的基线与增量一律走 `element_batch` 的批量先删后插；这里保留 UPSERT 只因为
@@ -1660,18 +1270,11 @@ impl ElementRows {
         }
         statements.push(format!("DELETE {owner_key}<-pe_owner;"));
         if !self.owner_edges.is_empty() {
-            statements.push(format!(
-                "INSERT RELATION INTO pe_owner [{}];",
-                self.owner_edges.join(",")
-            ));
+            statements.push(format!("INSERT RELATION INTO pe_owner [{}];", self.owner_edges.join(",")));
         }
         statements.join("\n")
     }
 
-    /// Read-through cache replacement guarded by the element's last-touch
-    /// session in the same transaction as every dependent row.  An older
-    /// parse that finishes late therefore cannot overwrite a newer `pe`, noun,
-    /// UDA or owner-edge view.
     pub(crate) fn read_through_guarded_statements(&self, uda_policy: UdaRowPolicy) -> String {
         let variable = format!("current_{}", self.id.replace(['-', '/'], "_"));
         let noun_variable = format!("noun_{}", self.id.replace(['-', '/'], "_"));
@@ -1692,12 +1295,6 @@ impl ElementRows {
 }
 
 impl EleOperationDetail {
-    /// 根据操作类型生成SurrealQL语句
-    ///
-    /// # 参数
-    /// * `id` - 要操作的记录ID
-    ///
-    /// # 返回值
     /// 返回完整的SurrealQL语句（CREATE/UPSERT/DELETE）
     pub fn to_surql(&self, id: &str, dbnum: i32, sesno: u32) -> String {
         match self {
@@ -1707,7 +1304,6 @@ impl EleOperationDetail {
 
                 // pe 记录：用 UPSERT ... CONTENT（幂等 create-or-replace）。
                 // 原来的 `INSERT INTO pe [...]` 在记录已存在时会报错——ADR-001 下
-                // 失败批次会按同一 sesno 窗口重试，若上次已部分写入，重试就会撞已
                 // 存在记录而反复失败、导致该 dbnum 水位永久卡死。gen_sur_json(None)
                 // 不含 id 字段，由 UPSERT 目标 pe:{id} 指定。
                 let mut pe_data = att_map.pe(dbnum);
@@ -1716,30 +1312,17 @@ impl EleOperationDetail {
                 let pe_sql = format!("UPSERT pe:{} CONTENT {};", id, pe_json);
 
                 // noun 主记录同样改用 UPSERT（原 CREATE 撞已存在记录会失败）；
-                // 「只保留最新状态」下 create-or-replace 正是期望语义。
-                let create_sql = format!(
-                    "UPSERT {}:{} CONTENT {};",
-                    att_map.get_type(),
-                    id,
-                    att_map.gen_sur_json().unwrap()
-                );
-
+                let create_sql = format!("UPSERT {}:{} CONTENT {};", att_map.get_type(), id, att_map.gen_sur_json().unwrap());
                 let mut relate_sql = String::new();
                 if !ele_data.children.is_empty() {
                     // 先删后插，保证幂等（与 Modified 路径一致）：pe 主记录已用 UPSERT，
                     // 但 pe_owner 关系用固定复合 id `[pe:{id}, i]`，裸 INSERT RELATION 在
-                    // 记录已存在时会报错。ADR-001 下失败批次按同一 sesno 窗口重试；若上次
                     // 已部分写入 pe_owner，重试就会撞已存在关系反复失败、卡死该 dbnum 水位。
                     // 先 DELETE 本元素的入向 pe_owner 边再重插，使重放收敛。
                     relate_sql.push_str(&format!("DELETE pe:{}<-pe_owner;\n", id));
-
-                    // 插入新的children关系
                     let mut json = Vec::new();
                     for (i, child) in ele_data.children.iter().enumerate() {
-                        json.push(format!(
-                            "{{ id:[pe:{}, {}], in: pe:{}, out: pe:{} }}",
-                            id, i, child, id
-                        ));
+                        json.push(format!("{{ id:[pe:{}, {}], in: pe:{}, out: pe:{} }}", id, i, child, id));
                     }
                     if !json.is_empty() {
                         relate_sql.push_str(&format!(
@@ -1748,8 +1331,6 @@ impl EleOperationDetail {
                         ));
                     }
                 }
-
-                // 合并两个SQL语句
                 format!("{}\n{}\n{}", pe_sql, create_sql, relate_sql)
             }
 
@@ -1760,13 +1341,10 @@ impl EleOperationDetail {
             Self::Deleted => {
                 format!("UPDATE pe:{} SET deleted = true, sesno = {}", id, sesno)
             }
-
-            // 无操作：返回空字符串
             Self::None => String::new(),
         }
     }
 
-    /// 获取操作类型
     pub fn get_op_type(&self) -> &'static str {
         match self {
             Self::Add(_) => "新增",
@@ -1776,7 +1354,6 @@ impl EleOperationDetail {
         }
     }
 
-    /// 获取元素的类型名称
     pub fn get_noun_type(&self) -> String {
         match self {
             Self::Add(ele) => ele.att_map().get_type(),
@@ -1786,7 +1363,6 @@ impl EleOperationDetail {
         }
     }
 
-    //增加方法检查是否是几何体的变化
     pub fn is_geometry_update(&self) -> bool {
         //if is none return false
         let noun_type = self.get_noun_type();
@@ -1794,14 +1370,10 @@ impl EleOperationDetail {
         if noun_type.is_empty() {
             return false;
         }
-
-        //判断是否是结合体类型
         let is_cata_geo_type = CATA_WITHOUT_REUSE_GEO_NAMES.contains(&noun_type_str)
             || CATA_HAS_TUBI_GEO_NAMES.contains(&noun_type_str)
             || CATA_SINGLE_REUSE_GEO_NAMES.contains(&noun_type_str);
-
         let is_piping_type = PIPING_NOUN_NAMES.contains(&noun_type_str);
-
         let is_prim_geo_type = PRIMITIVE_NOUN_NAMES.contains(&noun_type_str)
             || GENRAL_NEG_NOUN_NAMES.contains(&noun_type_str);
         if is_prim_geo_type {
@@ -1829,7 +1401,6 @@ impl EleOperationDetail {
         }
     }
 
-    //还要加入是否是transform 变化，让子节点都去更新 world transform
     pub fn is_transform_change(&self) -> bool {
         match self {
             Self::Add(_) => false,
@@ -1848,7 +1419,6 @@ impl std::fmt::Debug for EleOperationDetail {
         if self.is_transform_change() {
             writeln!(f, "  存在坐标变换修改")?;
         }
-
         let is_geometry_update = self.is_geometry_update();
         match self {
             Self::Add(ele) => {
@@ -1868,22 +1438,16 @@ impl std::fmt::Debug for EleOperationDetail {
             }
             Self::Modified(ele) => {
                 writeln!(f, "EleOperationDetail::Modified {{")?;
-
                 let mut has_changes = false;
-                // 打印类型
                 writeln!(f, "  类型: {}", ele.noun)?;
                 if is_geometry_update {
                     writeln!(f, "  几何体变化")?;
                 }
-
-                // 检查子元素变化
                 if let Some((old_children, new_children)) = &ele.children_changed {
                     has_changes = true;
                     writeln!(f, "  子元素变化:")?;
                     writeln!(f, "    - 旧子元素数量: {}", old_children.len())?;
                     writeln!(f, "    - 新子元素数量: {}", new_children.len())?;
-
-                    // 找出新增的子元素
                     let added: Vec<_> = new_children
                         .iter()
                         .filter(|refno| !old_children.contains(refno))
@@ -1897,8 +1461,6 @@ impl std::fmt::Debug for EleOperationDetail {
                             writeln!(f, "      * ... 及其他 {} 个", added.len() - 5)?;
                         }
                     }
-
-                    // 找出删除的子元素
                     let removed: Vec<_> = old_children
                         .iter()
                         .filter(|refno| !new_children.contains(refno))
@@ -1913,8 +1475,6 @@ impl std::fmt::Debug for EleOperationDetail {
                         }
                     }
                 }
-
-                // 普通属性变化
                 if !ele.added_attrs.is_empty() {
                     has_changes = true;
                     writeln!(f, "  新增属性 ({}):", ele.added_attrs.len())?;
@@ -1922,7 +1482,6 @@ impl std::fmt::Debug for EleOperationDetail {
                         writeln!(f, "    - {}: {}", name, value.get_val_as_string())?;
                     }
                 }
-
                 if !ele.deleted_attrs.is_empty() {
                     has_changes = true;
                     writeln!(f, "  删除属性 ({}):", ele.deleted_attrs.len())?;
@@ -1930,23 +1489,13 @@ impl std::fmt::Debug for EleOperationDetail {
                         writeln!(f, "    - {}: {}", name, value.get_val_as_string())?;
                     }
                 }
-
                 if !ele.modified_attrs.is_empty() {
                     has_changes = true;
                     writeln!(f, "  修改属性 ({}):", ele.modified_attrs.len())?;
                     for (name, (old_val, new_val)) in &ele.modified_attrs {
-                        // dbg!(&new_val);
-                        writeln!(
-                            f,
-                            "    - {}: {} -> {}",
-                            name,
-                            old_val.get_val_as_string(),
-                            new_val.get_val_as_string()
-                        )?;
+                        writeln!(f, "    - {}: {} -> {}", name, old_val.get_val_as_string(), new_val.get_val_as_string())?;
                     }
                 }
-
-                // 显式属性变化
                 if !ele.added_explicit_attrs.is_empty() {
                     has_changes = true;
                     writeln!(f, "  新增显式属性 ({}):", ele.added_explicit_attrs.len())?;
@@ -1954,7 +1503,6 @@ impl std::fmt::Debug for EleOperationDetail {
                         writeln!(f, "    - {} = {}", name, value.get_val_as_string())?;
                     }
                 }
-
                 if !ele.deleted_explicit_attrs.is_empty() {
                     has_changes = true;
                     writeln!(f, "  删除显式属性 ({}):", ele.deleted_explicit_attrs.len())?;
@@ -1962,22 +1510,13 @@ impl std::fmt::Debug for EleOperationDetail {
                         writeln!(f, "    - {} = {}", name, value.get_val_as_string())?;
                     }
                 }
-
                 if !ele.modified_explicit_attrs.is_empty() {
                     has_changes = true;
                     writeln!(f, "  修改显式属性 ({}):", ele.modified_explicit_attrs.len())?;
                     for (name, (old_val, new_val)) in &ele.modified_explicit_attrs {
-                        writeln!(
-                            f,
-                            "    - {} = {} -> {}",
-                            name,
-                            old_val.get_val_as_string(),
-                            new_val.get_val_as_string()
-                        )?;
+                        writeln!(f, "    - {} = {} -> {}", name, old_val.get_val_as_string(), new_val.get_val_as_string())?;
                     }
                 }
-
-                // UDA属性变化
                 if !ele.added_uda_attrs.is_empty() {
                     has_changes = true;
                     writeln!(f, "  新增UDA属性 ({}):", ele.added_uda_attrs.len())?;
@@ -1985,7 +1524,6 @@ impl std::fmt::Debug for EleOperationDetail {
                         writeln!(f, "    - {} = {}", name, value.get_val_as_string())?;
                     }
                 }
-
                 if !ele.deleted_uda_attrs.is_empty() {
                     has_changes = true;
                     writeln!(f, "  删除UDA属性 ({}):", ele.deleted_uda_attrs.len())?;
@@ -1993,26 +1531,16 @@ impl std::fmt::Debug for EleOperationDetail {
                         writeln!(f, "    - {} = {}", name, value.get_val_as_string())?;
                     }
                 }
-
                 if !ele.modified_uda_attrs.is_empty() {
                     has_changes = true;
                     writeln!(f, "  修改UDA属性 ({}):", ele.modified_uda_attrs.len())?;
                     for (name, (old_val, new_val)) in &ele.modified_uda_attrs {
-                        writeln!(
-                            f,
-                            "    - {} = {} -> {}",
-                            name,
-                            old_val.get_val_as_string(),
-                            new_val.get_val_as_string()
-                        )?;
+                        writeln!(f, "    - {} = {} -> {}", name, old_val.get_val_as_string(), new_val.get_val_as_string())?;
                     }
                 }
-
-                // 如果所有属性都为空，显示无变化信息
                 if !has_changes {
                     writeln!(f, "  无任何属性变化")?;
                 }
-
                 write!(f, "}}")
             }
             Self::None => write!(f, "EleOperationDetail::None"),

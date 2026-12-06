@@ -23,13 +23,7 @@ fn path(directory: &Path, input: &str) -> PathBuf {
 }
 
 /// A miss/corrupt artifact asks the caller to regenerate this root, never to
-/// infer an empty model. Mesh files must be durable before storing a receipt.
-pub(crate) fn load(
-    directory: &Path,
-    meshes: &Path,
-    input: &str,
-    root: RefNo,
-) -> Option<ProjectionCommit> {
+pub(crate) fn load(directory: &Path, meshes: &Path, input: &str, root: RefNo) -> Option<ProjectionCommit> {
     let commit: ProjectionCommit = load_value(directory, &format!("root:{root}:{input}"))?;
     if commit.receipt.as_ref()?.0 != root
         || commit
@@ -43,10 +37,7 @@ pub(crate) fn load(
 }
 
 /// Shared checksum envelope for model output and source-derived room topology.
-pub(crate) fn load_value<T: serde::de::DeserializeOwned>(
-    directory: &Path,
-    input: &str,
-) -> Option<T> {
+pub(crate) fn load_value<T: serde::de::DeserializeOwned>(directory: &Path, input: &str) -> Option<T> {
     let bytes = std::fs::read(path(directory, input)).ok()?;
     let artifact: Artifact = serde_json::from_slice(&bytes).ok()?;
     if artifact.version != 1
@@ -91,8 +82,7 @@ pub(crate) fn store_value<T: Serialize>(
     serde_json::to_writer(&mut file, &artifact)?;
     file.flush()?;
     file.as_file().sync_all()?;
-    file.persist(path(directory, input))
-        .context("publish model artifact")?;
+    file.persist(path(directory, input)).context("publish model artifact")?;
     Ok(())
 }
 
@@ -120,57 +110,19 @@ mod tests {
             )),
             ..Default::default()
         };
-        store(
-            dir.path(),
-            "source-session-dependencies-rules",
-            root,
-            &commit,
-        )
-        .unwrap();
+        store(dir.path(), "source-session-dependencies-rules", root, &commit).unwrap();
         for _ in 0..3 {
-            let restored = load(
-                dir.path(),
-                dir.path(),
-                "source-session-dependencies-rules",
-                root,
-            )
-            .unwrap();
+            let restored = load(dir.path(), dir.path(), "source-session-dependencies-rules", root).unwrap();
             assert!(restored.upserts.is_empty());
             assert_eq!(restored.receipt, commit.receipt);
         }
         assert!(load(dir.path(), dir.path(), "replacement-source", root).is_none());
-        let cache_path = path(
-            dir.path(),
-            &format!("root:{root}:source-session-dependencies-rules"),
-        );
-        let mut artifact: Artifact =
-            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        let cache_path = path(dir.path(), &format!("root:{root}:source-session-dependencies-rules"));
+        let mut artifact: Artifact = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
         artifact.payload.push(' ');
         std::fs::write(&cache_path, serde_json::to_vec(&artifact).unwrap()).unwrap();
-        assert!(
-            load(
-                dir.path(),
-                dir.path(),
-                "source-session-dependencies-rules",
-                root
-            )
-            .is_none()
-        );
-        store(
-            dir.path(),
-            "source-session-dependencies-rules",
-            root,
-            &commit,
-        )
-        .unwrap();
-        assert!(
-            load(
-                dir.path(),
-                dir.path(),
-                "source-session-dependencies-rules",
-                root
-            )
-            .is_some()
-        );
+        assert!(load(dir.path(), dir.path(), "source-session-dependencies-rules", root).is_none());
+        store(dir.path(), "source-session-dependencies-rules", root, &commit).unwrap();
+        assert!(load(dir.path(), dir.path(), "source-session-dependencies-rules", root).is_some());
     }
 }

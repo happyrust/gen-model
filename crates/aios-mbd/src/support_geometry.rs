@@ -1,52 +1,22 @@
 //! 支架视图的几何取数（plant3d-web#103 M4 / M5 宿主侧，[`super::support_query`] 调用）：型钢（SCTN / GENSEC）的
 //! 截面标架、截面点与 PPLI 线，PANE 的基面轮廓 / NXTR 轮廓差 / 弧形护板，以及目录原语按实例参数求值。字段口径见
 //! plant-mbd `docs/field-dictionary.md`「支架视图」，坐标一律世界 mm（PML `wrt /*`）。
-//!
 //! # 型钢
-//!
 //! 与 `web_service::plines` 同一条截面链（`section_catalogue → evaluate_section_profile → section_placement`，GENSEC
-//! 走直 SPINE 的 `placement_between`）：标架 = `world_matrix × SectionPlacement::local`，列 x / y 是截面平面、z 沿
 //! `POSS → POSE`，原点在 `POSS`——这就是 PML `ori / pos of $!sctn wrt /*`。截面点（`!!getSctnPoints`）是截面原点
-//! （`getsctnpos`：`POS` 退回 `JUSL` 线的 `PX` / `PY`）沿标架 x / y 偏 SPVE 的 `PX` / `PY`，即截面坐标减 `JUSL` 对齐
-//! 量（`LMIRR` 时沿 x 镜像，与画出来的梁同一张截面）后乘标架；只取第一个有效（LEVEL 含 6、OBST 0 / 2）的 SPRO（≥ 3
-//! 个不同顶点）/ SREC 四角 / PRAD 方框（裁决 D-SUPP9-HOST-01）。PPLI 线（`pos ppli KEY prop 0 / 1`）是那条 p-line 在
-//! `POSS` / `POSE` 两个截面平面上的点（不按 `DRNS` / `DRNE` 斜切）。没有 SPRE 的型钢（E3D 只画中心线）照给两端与
-//! 端向、标架按空截面放，截面点、PPLI 与原语都空。
-//!
-//! # 板
-//!
 //! PML `vertPoints(item, false)`：基面过 PANE 的 `POS`、法向 `ORI z`；第一个 PLOO（没有时 LOOP）的 `SJUS` 含 `TO` 时
-//! 厚度方向反过来，含 `CEN` 时基面沿 `ORI z` 下移半厚；PAVE / VERT 的世界位置投到基面上就是 `vertices`（环序原样、
-//! 不并圆角），原样的世界位置是 EM4 的 `paves`。板下有 NXTR 时 `cut_vertices` 是轮廓（逐点 FRAD 倒圆）减去各 NXTR
 //! 第一个 LOOP 之后的第一块的各边起点（`supportpane.pmlobj` L84-104），在 PANE 的局部平面里做二维布尔、落回基面。
-//!
 //! 弧形护板（`supppanepad`，没有 PLOO 或同时有 NBOX 与 NCYL 的 PANE）：两面轮廓（`vertPoints(item, true)`：并点并
 //! 圆角）的中心连线是管长方向与 `len`，第一面轮廓减去与该方向垂直的 NBOX 矩形、减去以第一面中心为圆心的 NCYL 圆，
-//! 剩下的轮廓里半径最大的弧是大弧、另一条是小弧：`thick` = 半径差（1 位小数），`angle_deg` = 大弧扫角，`arc_len` =
-//! `R × angle × π / 180`，锚点 = 大弧中点沿管长挪半个 `len`。
-//!
-//! # 目录原语
-//!
 //! `gmref of catref`（取不到 `gstref`）的成员原序、含无效的，各带 `LEVE` / `OBST` / `TUFL`。求值环境是设计构件 + 目录
 //! 件（[`super::host::CatalogueEval`]），轴（`PAXI` / `PAAX` / `PBAX`）具名的走 `axis_spec::direction`，`Pn` 形的取那个
 //! P 点（局部系，`1000 + n` 是反向）；最后乘构件的世界矩阵：
-//!
 //! - SBOX：中心 `(PX, PY, PZ)`、三向长度 `|PXLE| / |PYLE| / |PZLE|`（沿构件 ORI x / y / z）；
-//! - SCYL / SSCY：中心 `轴原点 + 轴向 · (PDIS + PHEI / 2)`、高 `|PHEI|`；LCYL：中心 `轴原点 + 轴向 · (PBDI + PTDI) / 2`、
-//!   高 `|PTDI − PBDI|`；直径 `|PDIA|`，轴向原样（PAXI）。构件带保温（`ipara` 非空）时另给 `pdia_bare`：`|PDIA|` 在
 //!   不带保温的环境（`IPARAM` 一律答 0）里的值。`CatalogueEval` 的环境本身就不带保温，所以它与直径相同；它告诉求解器
 //!   这是裸径，`!!getPipeMaxdia` 不再扣 `IPARA[1]`（plant-mbd `D-SUPP9-021` / `D-SUPP4-020`）；
-//! - SEXT：`PAAX` 为 x、`PBAX` 正交化为 y、z = x × y 的标架放在 `轴原点 + R · (PX, PY, PZ)`，第一个 SLOO 的 SVER 顶点
-//!   与 PRAD，沿 z 拉伸 `|PHEI|`；
 //! - 型钢 GMSS 的 SPRO（SPVE + PRAD）/ SREC（四角）/ SANN（圆心与直径）落在 `POSS` 截面平面上，拉伸方向与长度取标架
-//!   z 与 `|POSE − POSS|`；
-//! - 其余原语只给类型与有效性。
-//!
-//! 单个原语、截面、板求不出只记一句话（进视图 `issues`），不拖垮别的；只有读库出错才 `Err`。
 
-use cavalier_contours::polyline::{
-    BooleanOp, PlineSource, PlineSourceMut, Polyline, seg_arc_radius_and_center,
-};
+use cavalier_contours::polyline::{BooleanOp, PlineSource, PlineSourceMut, Polyline, seg_arc_radius_and_center};
 use e3d_io::db_element::{DbElement, DbElementError};
 use e3d_io::db_param_env::DbElementParamEnv;
 use e3d_io::record::axis_spec;
@@ -82,10 +52,7 @@ const PAD_AXIS_DEG: f64 = 0.1;
 // ---- 属性读法 ------------------------------------------------------------------------------------
 
 /// 按字存的属性（`LEVE`、轴规格 `PAXI` …）；不在模板里、没写都给 `None`。
-pub fn attribute_words(
-    element: &DbElement,
-    name: &str,
-) -> Result<Option<Vec<u32>>, DbElementError> {
+pub fn attribute_words(element: &DbElement, name: &str) -> Result<Option<Vec<u32>>, DbElementError> {
     let value = match element.attribute(name) {
         Ok(value) => value,
         Err(DbElementError::UnknownAttribute { .. }) => return Ok(None),
@@ -108,9 +75,7 @@ pub fn attribute_word(element: &DbElement, name: &str) -> Result<Option<u32>, Db
 }
 
 /// 目录原语的有效性三件（PML `checkvalid`）：`LEVE` 的上下限、`OBST`、`TUFL`。
-fn validity(
-    primitive: &DbElement,
-) -> Result<(Option<[i32; 2]>, Option<i32>, Option<bool>), DbElementError> {
+fn validity(primitive: &DbElement) -> Result<(Option<[i32; 2]>, Option<i32>, Option<bool>), DbElementError> {
     let level = attribute_words(primitive, "LEVE")?.and_then(|words| match words[..] {
         [low, high, ..] => Some([low as i32, high as i32]),
         _ => None,
@@ -131,11 +96,7 @@ fn level_obst_ok(level: Option<[i32; 2]>, obst: Option<i32>) -> bool {
 }
 
 /// 目录表达式按环境求值：存的数或求得出的数；unset / 求不出 / 不在模板里都是 `None`。
-pub fn number(
-    element: &DbElement,
-    name: &str,
-    env: &DbElementParamEnv,
-) -> Result<Option<f64>, DbElementError> {
+pub fn number(element: &DbElement, name: &str, env: &DbElementParamEnv) -> Result<Option<f64>, DbElementError> {
     match element.get_number(name, env) {
         Ok(outcome) => Ok(outcome.value().filter(|value| value.is_finite())),
         Err(DbElementError::UnknownAttribute { .. }) => Ok(None),
@@ -148,18 +109,13 @@ fn offset(element: &DbElement, name: &str, env: &DbElementParamEnv) -> Result<f6
     Ok(number(element, name, env)?.unwrap_or(0.0))
 }
 
-fn arr(point: DVec3) -> [f64; 3] {
-    point.to_array()
-}
+fn arr(point: DVec3) -> [f64; 3] { point.to_array() }
 
-fn tidy(value: f64) -> f64 {
-    (value * 1e6).round() / 1e6
-}
+fn tidy(value: f64) -> f64 { (value * 1e6).round() / 1e6 }
 
 // ---- 目录原语 ------------------------------------------------------------------------------------
 
 /// 一个设计构件的目录求值上下文：环境、世界矩阵与（按需求的）局部 P 点；构件带保温时另有不带保温的环境
-/// （`pdia_bare`，见模块文档）。
 pub struct PrimitiveContext<'a> {
     member: &'a DbElement,
     env: &'a DbElementParamEnv,
@@ -170,13 +126,7 @@ pub struct PrimitiveContext<'a> {
 
 impl<'a> PrimitiveContext<'a> {
     pub fn new(member: &'a DbElement, env: &'a DbElementParamEnv, world: DMat4) -> Self {
-        Self {
-            member,
-            env,
-            bare_env: None,
-            world,
-            points: None,
-        }
+        Self { member, env, bare_env: None, world, points: None, }
     }
 
     /// 构件带保温（`ipara` 非空）时给：LCYL / SCYL / SSCY 的 `PDIA` 在这个环境里再求一次，填 `pdia_bare`。
@@ -200,11 +150,7 @@ impl<'a> PrimitiveContext<'a> {
     }
 
     /// 轴规格 → 构件局部系里的（原点, 单位方向）：具名轴原点在构件原点，`Pn` 过那个 P 点。
-    fn axis(
-        &mut self,
-        primitive: &DbElement,
-        name: &str,
-    ) -> Result<Option<(DVec3, DVec3)>, DbElementError> {
+    fn axis(&mut self, primitive: &DbElement, name: &str) -> Result<Option<(DVec3, DVec3)>, DbElementError> {
         let Some(words) = attribute_words(primitive, name)? else {
             return Ok(None);
         };
@@ -230,25 +176,15 @@ impl<'a> PrimitiveContext<'a> {
         }))
     }
 
-    fn to_world(&self, local: DVec3) -> DVec3 {
-        self.world.transform_point3(local)
-    }
+    fn to_world(&self, local: DVec3) -> DVec3 { self.world.transform_point3(local) }
 
-    fn to_world_dir(&self, local: DVec3) -> Option<DVec3> {
-        self.world.transform_vector3(local).try_normalize()
-    }
+    fn to_world_dir(&self, local: DVec3) -> Option<DVec3> { self.world.transform_vector3(local).try_normalize() }
 
     /// 一个原语（见模块文档「目录原语」）。几何求不出的只留类型与有效性。
     pub fn primitive(&mut self, primitive: &DbElement) -> Result<SupportPrimitive, DbElementError> {
         let kind = noun_of(primitive)?;
         let (level, obst, tuflag) = validity(primitive)?;
-        let mut out = SupportPrimitive {
-            kind: kind.clone(),
-            level,
-            obst,
-            tuflag,
-            ..SupportPrimitive::default()
-        };
+        let mut out = SupportPrimitive { kind: kind.clone(), level, obst, tuflag,..SupportPrimitive::default() };
         let env = self.env;
         match kind.as_str() {
             "SBOX" => {
@@ -300,11 +236,7 @@ impl<'a> PrimitiveContext<'a> {
     }
 
     /// SEXT：`PAAX` / `PBAX` 标架、`(PX, PY, PZ)` 放置、第一个 SLOO 的 SVER 与 PRAD、沿标架 z 拉伸 `|PHEI|`。
-    fn sext(
-        &mut self,
-        primitive: &DbElement,
-        out: &mut SupportPrimitive,
-    ) -> Result<(), DbElementError> {
+    fn sext(&mut self, primitive: &DbElement, out: &mut SupportPrimitive) -> Result<(), DbElementError> {
         let env = self.env;
         let (Some((origin, x)), Some((_, b))) =
             (self.axis(primitive, "PAAX")?, self.axis(primitive, "PBAX")?)
@@ -334,11 +266,7 @@ impl<'a> PrimitiveContext<'a> {
             }
             let local = placed
                 + frame
-                    * DVec3::new(
-                        offset(&vertex, "PX", env)?,
-                        offset(&vertex, "PY", env)?,
-                        0.0,
-                    );
+                    * DVec3::new(offset(&vertex, "PX", env)?, offset(&vertex, "PY", env)?, 0.0);
             out.vertices.push(arr(self.to_world(local)));
             out.radii.push(offset(&vertex, "PRAD", env)?);
         }
@@ -427,9 +355,7 @@ pub fn read_section(
         Ok(SectionChain::Resolved(catalogue)) => Some(catalogue),
         Ok(SectionChain::NoSpre) => None,
         Ok(SectionChain::Broken { hop, at, why }) => {
-            notes.push(format!(
-                "{label} 的截面目录链第 {hop} 跳断在 {at}（{why}），没有截面点与目录原语"
-            ));
+            notes.push(format!("{label} 的截面目录链第 {hop} 跳断在 {at}（{why}），没有截面点与目录原语"));
             None
         }
         Err(error) => {
@@ -474,10 +400,7 @@ pub fn read_section(
                     }
                 }
                 None => {
-                    notes.push(format!(
-                        "{label} 的 SPINE 不是单一直段（{} 段），没有截面标架与截面点",
-                        path.segments.len()
-                    ));
+                    notes.push(format!("{label} 的 SPINE 不是单一直段（{} 段），没有截面标架与截面点", path.segments.len()));
                     None
                 }
             },
@@ -518,9 +441,7 @@ pub fn read_section(
     let frame = world * local;
     data.frame = Some(frame);
     if let Some(catalogue) = &catalogue {
-        section_catalogue_data(
-            element, catalogue, &profile, frame, length, &mut data, &label, notes,
-        )?;
+        section_catalogue_data(element, catalogue, &profile, frame, length, &mut data, &label, notes)?;
     }
     Ok(data)
 }
@@ -572,8 +493,7 @@ fn section_catalogue_data(
     label: &str,
     notes: &mut Vec<String>,
 ) -> Result<(), DbElementError> {
-    let env = DbElementParamEnv::new(Some(element.clone()), Some(catalogue.sprf.clone()))
-        .without_insulation();
+    let env = DbElementParamEnv::new(Some(element.clone()), Some(catalogue.sprf.clone())).without_insulation();
     let place = |x: f64, y: f64| frame.transform_point3(place_in_section(profile, x, y));
     let extrusion = frame.transform_vector3(DVec3::Z).try_normalize();
     for member in catalogue.gmss.members()? {
@@ -650,17 +570,13 @@ fn section_catalogue_data(
                 } else {
                     ring.clone()
                 }
-                .into_iter()
-                .map(arr)
-                .collect();
+                .into_iter().map(arr).collect();
             }
         }
         data.primitives.push(primitive);
     }
     if data.section.section_points.is_empty() {
-        notes.push(format!(
-            "{label} 的截面里没有有效（LEVEL 含 6、OBST 0 / 2）的 SPRO / SREC / SANN，没有截面点"
-        ));
+        notes.push(format!("{label} 的截面里没有有效（LEVEL 含 6、OBST 0 / 2）的 SPRO / SREC / SANN，没有截面点"));
     }
     let Some(ptss) = host::optional_element(&catalogue.sprf, "PSTR")? else {
         return Ok(());
@@ -673,11 +589,7 @@ fn section_catalogue_data(
         else {
             continue;
         };
-        let offset_2d = place_in_section(
-            profile,
-            offset(&pline, "PX", &env)?,
-            offset(&pline, "PY", &env)?,
-        );
+        let offset_2d = place_in_section(profile, offset(&pline, "PX", &env)?, offset(&pline, "PY", &env)?);
         let start = frame.transform_point3(offset_2d);
         let end = frame.transform_point3(offset_2d + DVec3::Z * length);
         if key == NEUTRAL_AXIS_KEY && data.section.na_start.is_none() {
@@ -687,11 +599,7 @@ fn section_catalogue_data(
         if FLANGE_LINE_KEYS.contains(&key.as_str())
             && !data.section.flange_lines.iter().any(|line| line.key == key)
         {
-            data.section.flange_lines.push(SupportFlangeLine {
-                key,
-                start: arr(start),
-                end: arr(end),
-            });
+            data.section.flange_lines.push(SupportFlangeLine { key, start: arr(start), end: arr(end), });
         }
     }
     Ok(())
@@ -760,9 +668,7 @@ struct PlateFrame {
 }
 
 impl PlateFrame {
-    fn project(&self, point: DVec3) -> DVec3 {
-        point - self.ori_z * (point - self.base).dot(self.ori_z)
-    }
+    fn project(&self, point: DVec3) -> DVec3 { point - self.ori_z * (point - self.base).dot(self.ori_z) }
 }
 
 fn plate_frame(
@@ -800,22 +706,11 @@ fn plate_frame(
     } else {
         (ori_z, origin, 0.0)
     };
-    Ok(Some(PlateFrame {
-        world,
-        ori_z,
-        base,
-        zdir,
-        height,
-        base_z,
-    }))
+    Ok(Some(PlateFrame { world, ori_z, base, zdir, height, base_z, }))
 }
 
 /// PANE 的板数据与（该算的）护板，见模块文档「板」。`world` 是 `world_matrix(pane)`。
-pub fn read_plate(
-    pane: &DbElement,
-    world: DMat4,
-    notes: &mut Vec<String>,
-) -> Result<PlateData, DbElementError> {
+pub fn read_plate(pane: &DbElement, world: DMat4, notes: &mut Vec<String>) -> Result<PlateData, DbElementError> {
     let label = format!("PANE {}", wire_refno(pane.refno()));
     let members: Vec<DbElement> = pane.members()?.collect();
     let mut nouns = Vec::with_capacity(members.len());
@@ -840,17 +735,12 @@ pub fn read_plate(
         return Ok(data);
     };
     let Some(frame) = plate_frame(pane, lp, is_ploo, world)? else {
-        notes.push(format!(
-            "{label} 的环高缺或为 0（E3D 同样不出几何），没有板数据"
-        ));
+        notes.push(format!("{label} 的环高缺或为 0（E3D 同样不出几何），没有板数据"));
         return Ok(data);
     };
     let vertices = loop_vertices(lp)?;
     if vertices.len() < 3 {
-        notes.push(format!(
-            "{label} 的第一个环只有 {} 个顶点，没有板数据",
-            vertices.len()
-        ));
+        notes.push(format!("{label} 的第一个环只有 {} 个顶点，没有板数据", vertices.len()));
         return Ok(data);
     }
     let world_points: Vec<DVec3> = vertices
@@ -881,17 +771,10 @@ pub fn read_plate(
             host::world_origin(member)?,
             host::optional_double(member, "DIAM")?,
         ) else {
-            notes.push(format!(
-                "{label} 下的 NCYL {} 缺位置或 DIAM，不进孔表",
-                wire_refno(member.refno())
-            ));
+            notes.push(format!("{label} 下的 NCYL {} 缺位置或 DIAM，不进孔表", wire_refno(member.refno())));
             continue;
         };
-        plate.ncyls.push(SupportHole {
-            refno: wire_refno(member.refno()),
-            pos: arr(pos),
-            diameter,
-        });
+        plate.ncyls.push(SupportHole { refno: wire_refno(member.refno()), pos: arr(pos), diameter, });
     }
     let nxtrs: Vec<&DbElement> = members
         .iter()
@@ -919,9 +802,7 @@ pub fn read_plate(
 }
 
 /// 局部平面坐标（PANE 系的 x / y）。
-fn planar(point: DVec3) -> DVec2 {
-    DVec2::new(point.x, point.y)
-}
+fn planar(point: DVec3) -> DVec2 { DVec2::new(point.x, point.y) }
 
 /// 并点并圆角（`mergePointsRadiuss`）后建线 / 弧（`getLinesAndArcsfortwoarrays`），转成闭合多段线（逆时针）。
 fn ring_polyline(points: &[DVec2], radii: &[f64], merge: bool) -> Option<Polyline<f64>> {
@@ -982,16 +863,10 @@ pub type Ring = (Vec<DVec2>, Vec<f64>);
 /// 各 NXTR 第一个 LOOP 在 PANE 局部平面里的环（NXTR 自己的世界矩阵 → PANE 局部系）。
 fn nxtr_ring(frame: &PlateFrame, nxtr: &DbElement) -> Result<Result<Ring, String>, DbElementError> {
     let Some(lp) = nxtr.members_of_type("LOOP")?.into_iter().next() else {
-        return Ok(Err(format!(
-            "NXTR {} 下没有 LOOP",
-            wire_refno(nxtr.refno())
-        )));
+        return Ok(Err(format!("NXTR {} 下没有 LOOP", wire_refno(nxtr.refno()))));
     };
     let Some(nxtr_world) = host::world_matrix_soft(nxtr)? else {
-        return Ok(Err(format!(
-            "NXTR {} 的属主链折不进世界系",
-            wire_refno(nxtr.refno())
-        )));
+        return Ok(Err(format!("NXTR {} 的属主链折不进世界系", wire_refno(nxtr.refno()))));
     };
     let to_pane = frame.world.inverse() * nxtr_world;
     let vertices = loop_vertices(&lp)?;
@@ -1034,7 +909,6 @@ fn cut_outline(
 }
 
 /// PML `profile.difference(…)[1]` 的二维版：轮廓（并点并圆角后建线 / 弧）逐个减去 `cutters`，取剩下的第一块，
-/// 返回它各边的起点（`edges()` 的 `startposition`，环序原样）。
 pub fn cut_ring(outline: &Ring, cutters: &[Ring]) -> Result<Vec<DVec2>, String> {
     let Some(mut rest) = ring_polyline(&outline.0, &outline.1, true) else {
         return Err("板轮廓建不成".into());
@@ -1064,12 +938,7 @@ fn pane_pad(
     let dir = to_local.transform_vector3(frame.zdir).normalize_or_zero();
     let len = frame.height;
     let parallel = |axis: DVec3| {
-        let angle = axis
-            .normalize_or_zero()
-            .dot(dir)
-            .clamp(-1.0, 1.0)
-            .acos()
-            .to_degrees();
+        let angle = axis.normalize_or_zero().dot(dir).clamp(-1.0, 1.0).acos().to_degrees();
         angle < PAD_AXIS_DEG || angle > 180.0 - PAD_AXIS_DEG
     };
     let mut boxes = Vec::new();
@@ -1147,13 +1016,7 @@ pub struct PadSection {
 }
 
 /// `supppanepad` 的截面那一半（L30-90）：轮廓并点并圆角（`vertPoints(item, true)`），逐个减去 `boxes`（已投到截面
-/// 平面的四角）与以轮廓包围盒中心为圆心、半径 `hole_radii` 的圆（L52：PML 认定护板的孔就是管），并同心同径的相邻弧
-/// （`mergearcs`），再按边序取第一条弧为大弧、遇到更大的就换（L63-81）。
-pub fn pad_section(
-    outline: &Ring,
-    boxes: &[[DVec2; 4]],
-    hole_radii: &[f64],
-) -> Result<PadSection, String> {
+pub fn pad_section(outline: &Ring, boxes: &[[DVec2; 4]], hole_radii: &[f64]) -> Result<PadSection, String> {
     let Some((merged, merged_radii)) = regularize_vertices(&outline.0, &outline.1) else {
         return Err("轮廓并点后不成环".into());
     };

@@ -1,11 +1,8 @@
 //! MBD 成员结点视图的真库口径门（计划 `2026-09-06-plant-mbd-pipe-dimension` Phase 1）。
-//!
 //! 直读 AvevaMarineSample 的 E3D `.dat`（ams7999 + 目录库经目录扫描惰性解析），对 rs-mbd 时期
 //! 的首选 BRAN `24383/99996` 断言**旋转不变量**：成员按文件原序、站点成员两端都有方向、
 //! 端口方向**朝外**（`next.arrive_axis == -prev.leave_axis` 逐对成立，已知断点除外）、
-//! 弯头 `adir ≠ ldir`、Head 取真实 HPOS/HDIR；再与 plant-mbd 里那份 Surreal 路径导出的
 //! `fixtures/field-24383_99996.json` 逐成员交叉核对（位置 ≤ 1 mm、方向 ≤ 0.1°）。
-//!
 //! 样本库与模板目录不随仓库走，缺哪个都整体跳过（与 `direct_index_contract.rs` 同款）。
 
 use std::collections::BTreeMap;
@@ -25,13 +22,11 @@ use plant_mbd::{BranchMember, MbdPrimitive, MemberKind, SplitMember, member_kind
 
 const AMS000: &str = r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000";
 const AMS7999: &str = r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7999_0001";
-/// 风管与管道混在一起的那座库，学科门的靶都在里面。
 const AMS7997: &str = r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001";
 const TEMPLATE_DIR_DEFAULT: &str = r"E:\reverse\e3d\shadow_e3d31_aps_all";
 /// rs-mbd 2026-08-20 勘察选定的首选候选：31 个成序成员（BEND/ELBO/FTUB/ATTA 混排）。
 const BRAN: RefNo = RefNo::new(24383, 99996);
 /// 源模型里真实的断点（`100018 → 100019`，85° 拐角、缺管件、还差 50 mm），
-/// 朝外不变量在这一对上不成立是数据事实，不是适配层的错。
 const KNOWN_BREAK: (&str, &str) = ("24383_100018", "24383_100019");
 /// ams7997 的风管支管 `/-VES-E-2-L-3807`：E3D 给它画了 300 / 280 两段 1460×1520 的矩形隐式直段，
 /// 引擎从 e3d-model `f93fd66` 起也建这两段（`ledger-seg15-frameall.md` §13）。
@@ -53,12 +48,10 @@ fn fixtures() -> Option<(PathBuf, PathBuf)> {
 
 /// 与 e3d-model `gen_ams` 同一姿势：目录扫描 resolver 惰性解析目录库，DESI 主库显式钉入。
 fn open_set(db: &Path, templates: &Path) -> Arc<DbSet> {
-    let resolver = DirectoryDbResolver::scan(&[PathBuf::from(AMS000)], templates)
-        .expect("scan AvevaMarineSample ams000");
+    let resolver = DirectoryDbResolver::scan(&[PathBuf::from(AMS000)], templates).expect("scan AvevaMarineSample ams000");
     let set =
         DbSet::with_attlib_file_and_resolver(templates.join("attlib.dat"), Box::new(resolver))
-            .expect("DbSet opens")
-            .with_element_cache();
+            .expect("DbSet opens").with_element_cache();
     set.add_db(DbFilePin {
         file: db.to_path_buf(),
         template: template_file_for(templates, "DESI").expect("DESI template"),
@@ -71,12 +64,10 @@ fn open_set(db: &Path, templates: &Path) -> Arc<DbSet> {
 
 /// 同一姿势，钉的是 ams7997（风管与管道混在一起那座）。
 fn open_ams7997(templates: &Path) -> Arc<DbSet> {
-    let resolver = DirectoryDbResolver::scan(&[PathBuf::from(AMS000)], templates)
-        .expect("scan AvevaMarineSample ams000");
+    let resolver = DirectoryDbResolver::scan(&[PathBuf::from(AMS000)], templates).expect("scan AvevaMarineSample ams000");
     let set =
         DbSet::with_attlib_file_and_resolver(templates.join("attlib.dat"), Box::new(resolver))
-            .expect("DbSet opens")
-            .with_element_cache();
+            .expect("DbSet opens").with_element_cache();
     set.add_db(DbFilePin {
         file: PathBuf::from(AMS7997),
         template: template_file_for(templates, "DESI").expect("DESI template"),
@@ -87,9 +78,7 @@ fn open_ams7997(templates: &Path) -> Arc<DbSet> {
     Arc::new(set)
 }
 
-fn v(a: [f64; 3]) -> DVec3 {
-    DVec3::from_array(a)
-}
+fn v(a: [f64; 3]) -> DVec3 { DVec3::from_array(a) }
 
 fn angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
     v(a).normalize()
@@ -105,29 +94,18 @@ fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
         return;
     };
     let set = open_set(&db, &templates);
-
     let query = branch_query(&set, BRAN).expect("BRAN 24383/99996 yields a member node view");
     assert_eq!(query.branch_refno, "24383_99996");
 
     // 成员表非空且按文件原序连续编号（order 是 `container.members()` 的下标）。
-    assert!(
-        query.members.len() >= 20,
-        "got {} members",
-        query.members.len()
-    );
+    assert!(query.members.len() >= 20, "got {} members", query.members.len());
     for (index, member) in query.members.iter().enumerate() {
-        assert_eq!(
-            member.order as usize, index,
-            "member {} out of order",
-            member.refno
-        );
+        assert_eq!(member.order as usize, index, "member {} out of order", member.refno);
     }
 
     let mut by_noun: BTreeMap<String, usize> = BTreeMap::new();
     for member in &query.members {
-        *by_noun
-            .entry(member.noun.clone().unwrap_or_default())
-            .or_default() += 1;
+        *by_noun.entry(member.noun.clone().unwrap_or_default()).or_default() += 1;
     }
     eprintln!("noun composition: {by_noun:?}");
     eprintln!("adapter issues: {}", query.issues.len());
@@ -140,15 +118,8 @@ fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
         );
     }
 
-    // Head 取真实 HPOS/HDIR，不是兜底；Tail 带 TPOS/TDIR（PML 对 Tail 一律取 tpos）。
-    assert!(
-        query.head_pos.is_some() && query.head_dir.is_some(),
-        "BRAN has HPOS/HDIR"
-    );
-    assert!(
-        query.tail_pos.is_some() && query.tail_dir.is_some(),
-        "BRAN has TPOS/TDIR"
-    );
+    assert!(query.head_pos.is_some() && query.head_dir.is_some(), "BRAN has HPOS/HDIR");
+    assert!(query.tail_pos.is_some() && query.tail_dir.is_some(), "BRAN has TPOS/TDIR");
     assert!(
         !query
             .issues
@@ -156,25 +127,15 @@ fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
             .any(|issue| issue.rule_id.as_deref() == Some("adapter.head_attrs_missing")),
         "Head must come from HPOS/HDIR on this branch"
     );
-
-    // 站点成员（直管 / 弯头）两端都有单位方向；穿过件（ATTA）没有方向但留在序列里。
     let stations: Vec<&BranchMember> = query
         .members
         .iter()
         .filter(|member| member.arrive_axis.is_some() && member.leave_axis.is_some())
         .collect();
-    assert!(
-        stations.len() >= 10,
-        "expected the straight runs and fittings to resolve, got {}",
-        stations.len()
-    );
+    assert!(stations.len() >= 10, "expected the straight runs and fittings to resolve, got {}", stations.len());
     for member in &stations {
         for axis in [member.arrive_axis.unwrap(), member.leave_axis.unwrap()] {
-            assert!(
-                (v(axis).length() - 1.0).abs() < 1e-6,
-                "{} axis not unit: {axis:?}",
-                member.refno
-            );
+            assert!((v(axis).length() - 1.0).abs() < 1e-6, "{} axis not unit: {axis:?}", member.refno);
         }
     }
     let pass_through = query
@@ -182,12 +143,7 @@ fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
         .iter()
         .filter(|member| member_kind_from_noun(member.noun.as_deref()) == MemberKind::Atta)
         .count();
-    assert!(
-        pass_through >= 5,
-        "ATTA pass-through members must stay in the sequence, got {pass_through}"
-    );
-
-    // 端口方向朝外：相邻两个站点成员在接口处 next.arrive == -prev.leave。
+    assert!(pass_through >= 5, "ATTA pass-through members must stay in the sequence, got {pass_through}");
     let mut violations = Vec::new();
     for pair in stations.windows(2) {
         let (prev, next) = (pair[0], pair[1]);
@@ -205,7 +161,6 @@ fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
         );
     }
 
-    // 弯头：到达 / 离开轴不共线（朝外口径下直通是 180°，弯头 = 180° − 偏折）。
     let bends: Vec<&BranchMember> = stations
         .iter()
         .copied()
@@ -219,15 +174,10 @@ fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
     assert!(!bends.is_empty(), "the sample branch has bends and elbows");
     for bend in &bends {
         let turn = 180.0 - angle_deg(bend.arrive_axis.unwrap(), bend.leave_axis.unwrap());
-        eprintln!(
-            "  {} {} turns {turn:.3}°",
-            bend.noun.as_deref().unwrap_or("?"),
-            bend.refno
-        );
+        eprintln!("  {} {} turns {turn:.3}°", bend.noun.as_deref().unwrap_or("?"), bend.refno);
         assert!(turn > 0.5, "{} should turn, got {turn:.3}°", bend.refno);
     }
 
-    // 直管：声明的离开方向与 apos→lpos 实际向量一致。
     for tube in stations
         .iter()
         .filter(|member| member_kind_from_noun(member.noun.as_deref()) == MemberKind::Tubi)
@@ -235,17 +185,12 @@ fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
         let span = v(tube.end) - v(tube.start);
         if span.length() > 1.0 {
             let deviation = angle_deg(span.to_array(), tube.leave_axis.unwrap());
-            assert!(
-                deviation < 0.1,
-                "{} leave axis deviates {deviation:.3}° from its span",
-                tube.refno
-            );
+            assert!(deviation < 0.1, "{} leave axis deviates {deviation:.3}° from its span", tube.refno);
         }
     }
 }
 
 /// 同一条 BRAN 的两条数据路径：rs-mbd 时期从 SurrealDB（8009 实例）导出的成员视图 vs 本仓
-/// 直读 `.dat`。位置 ≤ 1 mm、方向 ≤ 0.1°（plant-mbd CONTEXT「布局容差」）。
 #[test]
 fn direct_read_agrees_with_the_surreal_era_field_fixture() {
     let Some((db, templates)) = fixtures() else {
@@ -272,7 +217,6 @@ fn direct_read_agrees_with_the_surreal_era_field_fixture() {
         .filter(|member| !matches!(member.kind, MemberKind::Head | MemberKind::Tail))
         .map(|member| (member.refno.as_str(), member))
         .collect();
-
     let set = open_set(&db, &templates);
     let query = branch_query(&set, BRAN).expect("member node view");
     let direct: BTreeMap<&str, &BranchMember> = query
@@ -282,7 +226,6 @@ fn direct_read_agrees_with_the_surreal_era_field_fixture() {
         .collect();
 
     // Surreal 路径在导出时抑制掉了几个成员（fixture 标题「24 members after suppression」）；
-    // 直读路径不丢成员，所以 fixture 里的每一个都必须在这里出现，反向不要求。
     let mut compared = 0usize;
     let mut worst_pos = 0.0f64;
     let mut worst_dir = 0.0f64;
@@ -299,10 +242,7 @@ fn direct_read_agrees_with_the_surreal_era_field_fixture() {
         if let (Some(exp), Some(act)) = (expected.pos, actual.pos) {
             let delta = (v(exp) - v(act)).length();
             worst_pos = worst_pos.max(delta);
-            assert!(
-                delta <= 1.0,
-                "{refno} pos differs by {delta:.3} mm: fixture {exp:?} vs direct {act:?}"
-            );
+            assert!(delta <= 1.0, "{refno} pos differs by {delta:.3} mm: fixture {exp:?} vs direct {act:?}");
         }
         for (side, exp, act) in [
             ("arrive", expected.arrive_dir, actual.arrive_axis),
@@ -311,55 +251,38 @@ fn direct_read_agrees_with_the_surreal_era_field_fixture() {
             if let (Some(exp), Some(act)) = (exp, act) {
                 let delta = angle_deg(exp, act);
                 worst_dir = worst_dir.max(delta);
-                assert!(
-                    delta <= 0.1,
-                    "{refno} {side} axis differs by {delta:.4}°: fixture {exp:?} vs direct {act:?}"
-                );
+                assert!(delta <= 0.1, "{refno} {side} axis differs by {delta:.4}°: fixture {exp:?} vs direct {act:?}");
             }
         }
         compared += 1;
     }
-    eprintln!(
-        "cross-check: {compared} members compared, worst pos {worst_pos:.4} mm, worst dir {worst_dir:.5}°"
-    );
+    eprintln!("cross-check: {compared} members compared, worst pos {worst_pos:.4} mm, worst dir {worst_dir:.5}°");
     assert!(compared >= 20);
 
-    // Head 也要对上。fixture 的 Head 是 Surreal 时期导出的 `HPOS` **原值**（BRAN 的属主系）：这条 BRAN 在 ZONE
     // `/1RX02-LCT`（POS 0 0 80）下，原值比世界系低 80——fixture 里 Head 的 Z 是 −3060，紧接着的首根 FTUB 的到达点是
     // −2980。宿主交给求解器的 Head 是世界系（PML `hpos of bran wrt/*`），与成员同系：原值加 ZONE 的 POS，也就是首根
-    // FTUB 的到达点。ZONE 没有转角，HDIR 两系相同。
     let head = file.cases[0]
         .members
         .iter()
         .find(|m| m.kind == MemberKind::Head)
         .expect("fixture Head");
     let zone_offset = zone_pos(&set, BRAN);
-    assert_eq!(
-        zone_offset,
-        [0.0, 0.0, 80.0],
-        "ZONE /1RX02-LCT sits 80 mm up"
-    );
+    assert_eq!(zone_offset, [0.0, 0.0, 80.0], "ZONE /1RX02-LCT sits 80 mm up");
     let hpos = query.head_pos.expect("direct HPOS");
     assert!(
         (v(head.arrive_pos.unwrap()) + v(zone_offset) - v(hpos)).length() <= 1.0,
         "HPOS differs: fixture (owner frame) {:?} + ZONE POS {zone_offset:?} vs direct {hpos:?}",
         head.arrive_pos
     );
-    let first_tube = surreal
-        .get("24383_99997")
-        .expect("the fixture starts with FTUB 24383_99997");
+    let first_tube = surreal.get("24383_99997").expect("the fixture starts with FTUB 24383_99997");
     assert!(
         (v(first_tube.arrive_pos.unwrap()) - v(hpos)).length() <= 1.0,
         "Head sits on the first tube's arrive point: {:?} vs {hpos:?}",
         first_tube.arrive_pos
     );
-    assert!(
-        angle_deg(head.leave_dir.unwrap(), query.head_dir.unwrap()) <= 0.1,
-        "HDIR differs"
-    );
+    assert!(angle_deg(head.leave_dir.unwrap(), query.head_dir.unwrap()) <= 0.1, "HDIR differs");
 }
 
-/// 端到端：真实 BRAN 经 `layout_pipe` 出多段线性尺寸（不再是 Head/Tail 退化条）。
 #[test]
 fn real_branch_lays_out_into_multiple_isolines() {
     let Some((db, templates)) = fixtures() else {
@@ -369,12 +292,7 @@ fn real_branch_lays_out_into_multiple_isolines() {
     let data = layout_pipe(&set, BRAN, "24383_99996").expect("layout");
     assert_eq!(data.branch_refno, "24383_99996");
     assert_eq!(data.input_refno, "24383_99996");
-
-    let version = data
-        .meta
-        .source_version
-        .as_ref()
-        .expect("host stamps meta.source_version");
+    let version = data.meta.source_version.as_ref().expect("host stamps meta.source_version");
     assert_eq!(version.dbnum, BRAN.dbno());
     let mut dbnums: Vec<u32> = version
         .databases
@@ -383,12 +301,7 @@ fn real_branch_lays_out_into_multiple_isolines() {
         .collect();
     let total = dbnums.len();
     dbnums.dedup();
-    assert_eq!(
-        dbnums.len(),
-        total,
-        "databases are unique per dbnum: {dbnums:?}"
-    );
-
+    assert_eq!(dbnums.len(), total, "databases are unique per dbnum: {dbnums:?}");
     let dims: Vec<(&str, &str)> = data
         .primitives
         .iter()
@@ -403,25 +316,14 @@ fn real_branch_lays_out_into_multiple_isolines() {
     eprintln!("dimensions: {dims:?}");
     eprintln!("issues: {}", data.issues.len());
     for issue in &data.issues {
-        eprintln!(
-            "  [{:?}/{}] {}",
-            issue.category,
-            issue.rule_id.as_deref().unwrap_or("-"),
-            issue.message
-        );
+        eprintln!("  [{:?}/{}] {}", issue.category, issue.rule_id.as_deref().unwrap_or("-"), issue.message);
     }
-    assert!(
-        dims.len() >= 2,
-        "expected several member dimensions, got {dims:?}"
-    );
+    assert!(dims.len() >= 2, "expected several member dimensions, got {dims:?}");
     let isolines: usize = data.meta.notes[0]
         .split_whitespace()
         .find_map(|token| token.strip_prefix("isolines=").and_then(|n| n.parse().ok()))
         .expect("isoline count in notes");
-    assert!(
-        isolines >= 2,
-        "a bendy branch must split into several isolines, got {isolines}"
-    );
+    assert!(isolines >= 2, "a bendy branch must split into several isolines, got {isolines}");
     assert!(
         data.meta.source_to_design.is_some()
             && data.meta.layout_mode.as_deref() == Some(plant_mbd::LAYOUT_MODE_ISODIM_MAIN),
@@ -441,7 +343,6 @@ fn real_branch_lays_out_into_multiple_isolines() {
     );
 }
 
-/// Phase 4 宿主补的数据：站点成员带 P1 / P2 / P3 与到达 / 离开口编号；外径来自目录（不再是通径）。
 #[test]
 fn real_branch_members_carry_ppoints_and_catalogue_od() {
     let Some((db, templates)) = fixtures() else {
@@ -451,10 +352,7 @@ fn real_branch_members_carry_ppoints_and_catalogue_od() {
     let enriched = branch_query_with_diameters(&set, BRAN).expect("branch query");
     let query = &enriched.result;
     assert_eq!(enriched.source_version.dbnum, BRAN.dbno());
-    assert_eq!(
-        Some(enriched.source_version.sesno),
-        set.pinned_sesno(BRAN.dbno())
-    );
+    assert_eq!(Some(enriched.source_version.sesno), set.pinned_sesno(BRAN.dbno()));
     assert!(
         enriched
             .source_version
@@ -479,9 +377,7 @@ fn real_branch_members_carry_ppoints_and_catalogue_od() {
             }
             "bore-estimate" => {
                 estimate_count += 1;
-                let bore = evidence
-                    .arrive_bore_mm
-                    .expect("estimate must retain its input");
+                let bore = evidence.arrive_bore_mm.expect("estimate must retain its input");
                 assert_eq!(member.outside_diameter, Some((bore * 1.1).min(bore + 10.0)));
                 assert!(evidence.catalogue_od_mm.is_none());
             }
@@ -490,9 +386,7 @@ fn real_branch_members_carry_ppoints_and_catalogue_od() {
         }
     }
     assert!(catalogue_count > 0);
-    eprintln!(
-        "real member diameter sources: {catalogue_count} catalogue, {estimate_count} bore estimates"
-    );
+    eprintln!("real member diameter sources: {catalogue_count} catalogue, {estimate_count} bore estimates");
     let stations: Vec<&BranchMember> = query
         .members
         .iter()
@@ -508,30 +402,16 @@ fn real_branch_members_carry_ppoints_and_catalogue_od() {
             member.noun,
             member.ppoints
         );
-        assert_eq!(
-            member.arrive_ppoint.is_some(),
-            true,
-            "{} arrive ppoint",
-            member.refno
-        );
-        assert_eq!(
-            member.leave_ppoint.is_some(),
-            true,
-            "{} leave ppoint",
-            member.refno
-        );
+        assert_eq!(member.arrive_ppoint.is_some(), true, "{} arrive ppoint", member.refno);
+        assert_eq!(member.leave_ppoint.is_some(), true, "{} leave ppoint", member.refno);
         let od = member.outside_diameter.expect("outside diameter");
         assert!(od > 0.0 && od.is_finite(), "{} od {od}", member.refno);
     }
-    // 弯头没有手柄：P3 不该被当成手柄（P2 不在 P1 轴线上）。手柄判定在求解器里，这里只看数据齐。
     let elbows = stations
         .iter()
         .filter(|m| matches!(m.noun.as_deref(), Some("ELBO" | "BEND")))
         .count();
-    assert!(
-        elbows >= 5,
-        "sample branch has 7 bends/elbows, got {elbows}"
-    );
+    assert!(elbows >= 5, "sample branch has 7 bends/elbows, got {elbows}");
     // 外径来自目录 PARA[2]，而不是通径回落：FTUB 通径 ≠ 外径。
     let tubes: Vec<f64> = query
         .members
@@ -551,13 +431,8 @@ fn real_branch_carries_tag_texts_and_lays_out_labels() {
     };
     let set = open_set(&db, &templates);
     let query = branch_query(&set, BRAN).expect("branch query");
-    assert_eq!(
-        query.name.as_deref(),
-        Some("/LV-GR-1RX215-B"),
-        "BRAN NAME 原文（带 /）"
-    );
+    assert_eq!(query.name.as_deref(), Some("/LV-GR-1RX215-B"), "BRAN NAME 原文（带 /）");
     assert!(query.label_bore_text.is_none(), "样本库没有 :ZD_GDWJ");
-    // 支撑 ATTA 成对出现：`…/DATUM` 带 STEXT（支架位号），`…/SREF` 没有。
     let stexts: Vec<(&str, &str)> = query
         .members
         .iter()
@@ -577,7 +452,6 @@ fn real_branch_carries_tag_texts_and_lays_out_labels() {
             .all(|m| m.name.is_none()),
         "implied tubes never carry a stored name"
     );
-
     let data = layout_pipe(&set, BRAN, "24383_99996").expect("layout");
     let labels: Vec<&str> = data
         .primitives
@@ -594,10 +468,7 @@ fn real_branch_carries_tag_texts_and_lays_out_labels() {
         .count();
     eprintln!("labels: {labels:?}");
     assert_eq!(labels.len(), leaders, "每条标签一条引线");
-    assert!(
-        labels.contains(&"LV"),
-        "管道名称取 NAME 第一段（无 :ZD_GDWJ 不拼口径）"
-    );
+    assert!(labels.contains(&"LV"), "管道名称取 NAME 第一段（无 :ZD_GDWJ 不拼口径）");
     assert!(
         labels
             .iter()
@@ -620,8 +491,6 @@ fn real_branch_carries_tag_texts_and_lays_out_labels() {
     );
 }
 
-/// 成员视图为空的两种情形不是一回事：库里就没有成员的是空支管（没有东西可标，出图入口照常给空视图）；库里有成员、
-/// 一个都没进视图的是根错误（视图不可信）。没有成员但头尾之间画得出一根隐式管身的，视图不空。
 #[test]
 fn an_empty_view_is_an_empty_branch_only_when_the_database_has_no_members() {
     assert_eq!(empty_view_verdict(0, 0), EmptyVerdict::EmptyBranch);
@@ -644,15 +513,12 @@ fn empty_branch_set() -> Option<Arc<DbSet>> {
         _ => None,
     };
     if members != Some(0) {
-        eprintln!(
-            "SKIP: {EMPTY_BRAN} is no longer an empty BRAN in this database ({members:?} members)"
-        );
+        eprintln!("SKIP: {EMPTY_BRAN} is no longer an empty BRAN in this database ({members:?} members)");
         return None;
     }
     Some(set)
 }
 
-/// 空支管的数据包：零图元，求解器的 `data.empty_branch`，宿主照填读取版本。
 fn assert_empty_branch_package(data: &plant_mbd::MbdV2PipeData) {
     assert_eq!(data.branch_refno, "24383_101220");
     assert!(data.primitives.is_empty());
@@ -663,13 +529,9 @@ fn assert_empty_branch_package(data: &plant_mbd::MbdV2PipeData) {
         "{:?}",
         data.issues
     );
-    assert!(
-        data.meta.source_version.is_some(),
-        "host stamps the source version"
-    );
+    assert!(data.meta.source_version.is_some(), "host stamps the source version");
 }
 
-/// 只要成员序的入口（中心线）：空支管仍是根错误，话说的是「没有成员」，不是「成员都被跳过」。
 #[test]
 fn an_empty_branch_is_a_root_error_that_says_it_has_no_members() {
     let Some(set) = empty_branch_set() else {
@@ -683,60 +545,40 @@ fn an_empty_branch_is_a_root_error_that_says_it_has_no_members() {
         .iter()
         .filter_map(|issue| issue.rule_id.as_deref())
         .collect();
-    assert!(
-        rules.contains(&"adapter.branch_has_no_members"),
-        "{rules:?}"
-    );
-    assert!(
-        !rules.contains(&"adapter.no_members_with_geometry"),
-        "{rules:?}"
-    );
+    assert!(rules.contains(&"adapter.branch_has_no_members"), "{rules:?}");
+    assert!(!rules.contains(&"adapter.no_members_with_geometry"), "{rules:?}");
 }
 
-/// 出图入口：空支管照常给一份没有成员的视图。
 #[test]
 fn an_empty_branch_gives_the_layout_entry_an_empty_view() {
     let Some(set) = empty_branch_set() else {
         return;
     };
-    let view = branch_query_for_layout(&set, EMPTY_BRAN)
-        .expect("the layout entry gets an empty view")
-        .result;
+    let view = branch_query_for_layout(&set, EMPTY_BRAN).expect("the layout entry gets an empty view").result;
     assert_eq!(view.branch_refno, "24383_101220");
     assert!(view.members.is_empty());
 }
 
-/// `/pipe` 别名：空支管是一份空包（端点 200），不是 422。
 #[test]
 fn the_pipe_alias_answers_an_empty_package_for_an_empty_branch() {
     let Some(set) = empty_branch_set() else {
         return;
     };
-    let data =
-        layout_pipe(&set, EMPTY_BRAN, "24383_101220").expect("an empty package, not an error");
+    let data = layout_pipe(&set, EMPTY_BRAN, "24383_101220").expect("an empty package, not an error");
     assert_empty_branch_package(&data);
 }
 
-/// 统一端点：同上。
 #[test]
 fn the_object_entry_answers_an_empty_package_for_an_empty_branch() {
     let Some(set) = empty_branch_set() else {
         return;
     };
-    let data = layout_object_refno(&set, EMPTY_BRAN, "24383_101220")
-        .expect("an empty package, not an error");
+    let data = layout_object_refno(&set, EMPTY_BRAN, "24383_101220").expect("an empty package, not an error");
     assert_empty_branch_package(&data);
-    assert_eq!(
-        data.annotation_type,
-        Some(plant_mbd::AnnotationType::Em4Pipe)
-    );
+    assert_eq!(data.annotation_type, Some(plant_mbd::AnnotationType::Em4Pipe));
 }
 
-/// 学科门：风管支管不进 MBD。
-///
-/// 2026-09-02 到 2026-09-18 之间是派生门自己把风管关在外面的，这里只问 `derives_implied_tubes`
 /// 就够。e3d-model `f93fd66` 让属主 HVAC 的 BRAN 也派生隐式直段之后那道门开了，而 MBD 量的是
-/// 管道等轴测：风管断面是矩形 / 圆两制，外径会回落成 `PBOR = 宽 + 高`，答出来的标注没有意义。
 #[test]
 fn a_duct_branch_is_refused_although_it_now_derives_implied_straights() {
     let Some((_db, templates)) = fixtures() else {
@@ -747,27 +589,18 @@ fn a_duct_branch_is_refused_although_it_now_derives_implied_straights() {
         return;
     }
     let set = open_ams7997(&templates);
-
     let error = branch_query(&set, HVAC_BRAN).expect_err("HVAC-owned BRAN must be refused");
     assert!(
         matches!(&error, BranchQueryError::NotPipeRoute { noun, .. } if noun.trim() == "BRAN"),
         "got {error:?}"
     );
-
-    // 挡的是学科，不是派生门——同一座库里的管道支管照答。
     let query = branch_query(&set, PIPE_BRAN).expect("pipe branch in the same db still answers");
-    assert!(
-        !query.members.is_empty(),
-        "pipe branch {PIPE_BRAN} came back empty"
-    );
+    assert!(!query.members.is_empty(), "pipe branch {PIPE_BRAN} came back empty");
 }
 
 /// WELD 的 `dtxr` 沿目录链读（`SPRE → SPCO.DETA → SDTE.RTEX`，PML `dtxr of $!mem`），不按属性名读。
-///
-/// `DTXR` 是 E3D 查询时现算的伪属性，WELD 的模板里没有：按属性读是 `UnknownAttribute`，「可选属性」的读法把它读成
 /// 没有、不报错。2026-11-11 之前就是这么读的——AMS 全部 2425 条管道 BRAN 的 1234 条 WELD 的 `dtxr` 全空，413 条车间焊
 /// 成了现场焊（仪表管上的焊口号写成 `M#`，该是 `A#`），全库唯一的调整焊认不出来。
-///
 /// `/Copy-of-1RCV0215-33.4-NMC-R80-R422]R522-OLD`（24383/76302，EM4）：打头的 WELD 24383/76303 的 SPCO
 /// `/NMC/CPW00201:TW,25` 的 DETA 是 `/00WC000-D`（`FIELD AND ADJUST WELD`，全库唯一的调整焊）；其余六条 WELD 的 SPCO
 /// `/NMC/CPW00105:SW,25` 指到 `/00WD000-D`（`SHOP WELD`）。
@@ -790,9 +623,7 @@ fn weld_detail_text_comes_from_the_catalogue_detail_not_from_a_design_attribute(
         ),
         "DTXR is expected to be a pseudo attribute absent from the WELD template, got {direct:?}"
     );
-
-    let query =
-        branch_query(&set, ADJUST_BRAN).expect("BRAN 24383/76302 yields a member node view");
+    let query = branch_query(&set, ADJUST_BRAN).expect("BRAN 24383/76302 yields a member node view");
     let welds: Vec<(&str, Option<&str>)> = query
         .members
         .iter()
@@ -800,11 +631,7 @@ fn weld_detail_text_comes_from_the_catalogue_detail_not_from_a_design_attribute(
         .map(|member| (member.refno.as_str(), member.dtxr.as_deref()))
         .collect();
     eprintln!("welds: {welds:?}");
-    assert_eq!(
-        welds.len(),
-        7,
-        "the branch has seven WELD members: {welds:?}"
-    );
+    assert_eq!(welds.len(), 7, "the branch has seven WELD members: {welds:?}");
     assert_eq!(
         welds
             .iter()
@@ -815,7 +642,6 @@ fn weld_detail_text_comes_from_the_catalogue_detail_not_from_a_design_attribute(
     for (refno, dtxr) in welds.iter().filter(|(refno, _)| *refno != ADJUST_WELD) {
         assert_eq!(*dtxr, Some("SHOP WELD"), "{refno}");
     }
-    // 只有 WELD 给：PML 的车间焊 / 调整焊 / 管段切分都只对 WELD 读 `dtxr`。
     assert!(
         query
             .members
@@ -832,8 +658,6 @@ fn weld_detail_text_comes_from_the_catalogue_detail_not_from_a_design_attribute(
         "no field of this branch is unreadable: {:?}",
         query.issues
     );
-
-    // 端到端：焊点标记按 `dtxr` 分车间焊 / 现场焊，调整焊出符号（类别「调整焊」）与主尺寸上的「+N」（「调整焊附加长度」）。
     let data = layout_pipe(&set, ADJUST_BRAN, "24383_76302").expect("layout");
     let weld_type = |refno: &str| {
         data.primitives
@@ -875,24 +699,12 @@ fn weld_detail_text_comes_from_the_catalogue_detail_not_from_a_design_attribute(
         })
         .collect();
     // AMS 的字典里没有 `:PIPE-ADLONGTH`：附加长度是 PML 的缺省 50（`isoadjustweld.pmlobj:190`）。
-    assert_eq!(
-        plus_texts,
-        [" +50"],
-        "one adjust-length text on the main dimension"
-    );
+    assert_eq!(plus_texts, [" +50"], "one adjust-length text on the main dimension");
 }
 
-/// BRAN 所在 ZONE 的 `POS`（BRAN → PIPE → ZONE，属主系原值）。
 fn zone_pos(set: &Arc<DbSet>, bran: RefNo) -> [f64; 3] {
-    let pipe = set
-        .element(bran)
-        .owner()
-        .expect("read the BRAN owner")
-        .expect("a BRAN has an owner");
-    let zone = pipe
-        .owner()
-        .expect("read the PIPE owner")
-        .expect("a PIPE has an owner");
+    let pipe = set.element(bran).owner().expect("read the BRAN owner").expect("a BRAN has an owner");
+    let zone = pipe.owner().expect("read the PIPE owner").expect("a PIPE has an owner");
     assert_eq!(zone.element_type().expect("ZONE noun").trim(), "ZONE");
     zone.get_position("POS")
         .expect("read ZONE POS")
@@ -900,10 +712,7 @@ fn zone_pos(set: &Arc<DbSet>, bran: RefNo) -> [f64; 3] {
 }
 
 /// 交给求解器的 Head / Tail 是世界系（PML `hpos / hdir / tpos / tdir of bran wrt/*`），与成员同一个系。
-///
 /// `HPOS / HDIR / TPOS / TDIR` 存在 BRAN 的属主系里。属主链是单位阵时两个系相同；AMS 有 4 个 ZONE 带 `POS` / `ORI`
-/// （名下 340 条管道 BRAN），2026-11-12 之前宿主把原值交了出去，这些 BRAN 的 Head / Tail 就落在别处：
-///
 /// - 24383/76302 在 ZONE `/1RCV-漳州改进方案-OLD-备用`（POS −300 −300 0）下：世界系的 Head 正落在打头的 WELD
 ///   24383/76303 上（全库唯一的调整焊就焊在管口），原值偏出 424 mm；
 /// - ams7997 的 24381/147888 在 ZONE `/Copy-of-2#主泵辅助管线`（绕 Z 转 120°）下：原值离真正的管口二十多米。
@@ -915,11 +724,7 @@ fn head_and_tail_are_given_in_world_coordinates_not_in_the_owner_frame() {
     };
     let set = open_set(&db, &templates);
     let offset = zone_pos(&set, SHIFTED_BRAN);
-    assert_eq!(
-        offset,
-        [-300.0, -300.0, 0.0],
-        "the premise: this BRAN's ZONE is displaced"
-    );
+    assert_eq!(offset, [-300.0, -300.0, 0.0], "the premise: this BRAN's ZONE is displaced");
     let bran = set.element(SHIFTED_BRAN);
     let raw = |attribute: &str| {
         v(bran
@@ -940,7 +745,6 @@ fn head_and_tail_are_given_in_world_coordinates_not_in_the_owner_frame() {
         "tail_pos {tail:?} is TPOS {:?} folded into world",
         raw("TPOS")
     );
-    // 与成员同系：打头的 WELD 就在管口上。
     let first = &query.members[0];
     assert_eq!(first.refno, "24383_76303");
     assert!(
@@ -948,8 +752,6 @@ fn head_and_tail_are_given_in_world_coordinates_not_in_the_owner_frame() {
         "the first WELD sits on the head: {:?} vs {head:?}",
         first.pos
     );
-
-    // 带转角的 ZONE：方向也要转。Head 起的那根隐式管身是宿主按世界系合成的，起点就是世界系的 Head，走向与 HDIR 同向。
     if !Path::new(AMS7997).is_file() {
         eprintln!("SKIP the rotated ZONE: {AMS7997} not present");
         return;
@@ -958,11 +760,7 @@ fn head_and_tail_are_given_in_world_coordinates_not_in_the_owner_frame() {
     let query = branch_query(&set, PIPE_BRAN).expect("member node view");
     let head = v(query.head_pos.expect("head_pos"));
     let head_dir = v(query.head_dir.expect("head_dir"));
-    let raw_head = v(set
-        .element(PIPE_BRAN)
-        .get_position("HPOS")
-        .expect("read HPOS")
-        .expect("the BRAN stores HPOS"));
+    let raw_head = v(set.element(PIPE_BRAN).get_position("HPOS").expect("read HPOS").expect("the BRAN stores HPOS"));
     assert!(
         (raw_head - head).length() > 1_000.0,
         "the premise: under the rotated ZONE the raw HPOS {raw_head:?} is far from the world head {head:?}"
@@ -978,15 +776,10 @@ fn head_and_tail_are_given_in_world_coordinates_not_in_the_owner_frame() {
         head_tube.start
     );
     let along = (v(head_tube.end) - v(head_tube.start)).normalize();
-    assert!(
-        head_dir.dot(along) > 0.999_9,
-        "head_dir {head_dir:?} runs along the Head tube {along:?}"
-    );
+    assert!(head_dir.dot(along) > 0.999_9, "head_dir {head_dir:?} runs along the Head tube {along:?}");
 }
 
-/// 焊口号 UDA `:ZD_WLDN` 给三种成员读：WELD、ATTA（护板 / 支腿 / 挡块的焊点，一串号）、KD 管件 PCOM（`;` 分开的几个号）
 /// ——PML `isobran.getwelds` L4597-4717，求解器三种都从 `weld_number` 领号。AMS 的字典里没有这个 UDA（全库 WELD 1234、
-/// ATTA 6701、PCOM 5，读出来都是「模板里没有」），真库守不住「读没读」，这里只守住读哪几种。
 #[test]
 fn weld_numbers_are_read_for_welds_attas_and_kd_components() {
     use aios_database::mbd::branch_query::carries_weld_number;

@@ -73,12 +73,8 @@ pub fn is_case_structurally_cacheable(case: &Case) -> bool {
     true
 }
 
-/// 仅当开关开启且用例结构允许时，才启用起点快照的复用与保存。
-pub fn is_case_cacheable(case: &Case) -> bool {
-    enabled() && is_case_structurally_cacheable(case)
-}
+pub fn is_case_cacheable(case: &Case) -> bool { enabled() && is_case_structurally_cacheable(case) }
 
-/// 剔除每次随机分配端口的 `v_port` 与 `http_api_addr` 行，使同一份推导配置得出相同指纹。
 pub fn normalize_db_option(text: &str) -> String {
     text.lines()
         .filter(|line| {
@@ -139,9 +135,7 @@ fn exe_stamp(path: &Path) -> io::Result<String> {
     Ok(format!("{}:{mtime}", meta.len()))
 }
 
-fn canonical_or_norm(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
+fn canonical_or_norm(path: &Path) -> PathBuf { fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) }
 
 fn feed(hasher: &mut Sha256, label: &str, value: &str) {
     hasher.update(label.as_bytes());
@@ -151,7 +145,6 @@ fn feed(hasher: &mut Sha256, label: &str, value: &str) {
     hasher.update(b"\n");
 }
 
-/// 为一条回放用例的起点状态生成 24 位小写 hex 强指纹键；读取输入失败时返回 `Err` 以便回退冷初始化。
 pub fn compute_seed_key(
     case: &Case,
     project_root: &Path,
@@ -165,30 +158,20 @@ pub fn compute_seed_key(
     feed(&mut hasher, "format", SEED_FORMAT_VERSION);
     let root_norm = project_root.to_string_lossy().replace('\\', "/");
     feed(&mut hasher, "project_root", &root_norm);
-
     match &case.project {
         Some(spec) => {
             feed(&mut hasher, "project.name", &spec.name);
             feed(&mut hasher, "project.code", &spec.code.to_string());
             feed(&mut hasher, "project.mdb", &spec.mdb);
-            feed(
-                &mut hasher,
-                "project.cat",
-                &spec.catalogue_project_priority.join(","),
-            );
+            feed(&mut hasher, "project.cat", &spec.catalogue_project_priority.join(","));
         }
         None => feed(&mut hasher, "project", "<default-ams>"),
     }
 
     let mut watches = watch_list(case);
     watches.sort_unstable();
-    let watches_text = watches
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
+    let watches_text = watches.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     feed(&mut hasher, "watch_list", &watches_text);
-
     let mut files = work_files.to_vec();
     files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     let mut work_set = BTreeSet::new();
@@ -203,7 +186,6 @@ pub fn compute_seed_key(
         }
     }
 
-    // 纳入同目录所有非工作库文件的头尾与长度指纹，避免前序用例留在影子根中的库状态造成串扰。
     for dir in parent_dirs {
         let dir_rel = dir
             .strip_prefix(project_root)
@@ -225,20 +207,11 @@ pub fn compute_seed_key(
         siblings.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, path) in siblings {
             let stamp = fast_sibling_stamp(&path)?;
-            feed(
-                &mut hasher,
-                "sibling_db_file",
-                &format!("{dir_rel}|{name}|{stamp}"),
-            );
+            feed(&mut hasher, "sibling_db_file", &format!("{dir_rel}|{name}|{stamp}"));
         }
     }
 
-    feed(
-        &mut hasher,
-        "db_option",
-        &normalize_db_option(derived_db_option),
-    );
-
+    feed(&mut hasher, "db_option", &normalize_db_option(derived_db_option));
     let mut scripts: Vec<(String, PathBuf)> = Vec::new();
     for entry in fs::read_dir(surreal_scripts_dir)? {
         let entry = entry?;
@@ -260,7 +233,6 @@ pub fn compute_seed_key(
         "startup_cal_equip",
         if startup_cal_equip_enabled() { "1" } else { "0" },
     );
-
     let starts = init_starts(case);
     let init_env: BTreeMap<&str, &str> = case
         .service_env
@@ -307,9 +279,7 @@ fn copy_dir_tree(src: &Path, dst: &Path, skip_lock: bool, hardlink_sst: bool) ->
     Ok(())
 }
 
-fn is_accel_tree_file(name: &str) -> bool {
-    name.starts_with("accel_tree")
-}
+fn is_accel_tree_file(name: &str) -> bool { name.starts_with("accel_tree") }
 
 fn cleanup_restored_run_dir(run_dir: &Path) {
     let _ = fs::remove_dir_all(run_dir.join("store"));
@@ -434,10 +404,7 @@ pub fn save_seed(cache_root: &Path, key: &str, run_dir: &Path) -> io::Result<()>
         fs::create_dir_all(&tmp_dir)?;
         let src_store = run_dir.join("store");
         if !src_store.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("missing store dir {}", src_store.display()),
-            ));
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("missing store dir {}", src_store.display())));
         }
         copy_dir_tree(&src_store, &tmp_dir.join("store"), true, false)?;
         let src_assets = run_dir.join("assets");
@@ -499,10 +466,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "increment-replay-seed-cache-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("increment-replay-seed-cache-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
@@ -534,42 +498,31 @@ mod tests {
         fs::write(&surreal, b"sdb").unwrap();
         fs::write(&work, b"v1").unwrap();
         fs::write(&sibling, b"sib-v1").unwrap();
-
         let mut case_a = sample_case();
         case_a.service_env.insert("AIOS_WATCH_POLL_SECS".into(), "1".into());
-        case_a
-            .service_env
-            .insert("AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY".into(), "727:20000".into());
-
+        case_a.service_env.insert("AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY".into(), "727:20000".into());
         let mut case_b = sample_case();
         case_b.name = "another-case".into();
         case_b.service_env.insert("AIOS_WATCH_POLL_SECS".into(), "30".into());
-
         let files = [(8000u32, "AvevaMarineSample/ams000/ams8000_0001", 725u32, false, work.as_path())];
         let k1 = compute_seed_key(&case_a, &dir, &files, "watch_dbnums = [8000]\nv_port = 1\n", &surql_dir, &server, &surreal).unwrap();
         let k2 = compute_seed_key(&case_b, &dir, &files, "watch_dbnums = [8000]\nv_port = 9999\n", &surql_dir, &server, &surreal).unwrap();
         assert_eq!(k1, k2, "相同起点、配置、非 init 环境变量应共享同一个种子键");
-
         fs::write(&sibling, b"sib-v2").unwrap();
         let k_sib = compute_seed_key(&case_a, &dir, &files, "watch_dbnums = [8000]\nv_port = 1\n", &surql_dir, &server, &surreal).unwrap();
         assert_ne!(k1, k_sib, "同目录伙伴/兄弟库文件内容变化必须使种子键失效");
-
         let mut case_reconcile = sample_case();
         case_reconcile.service_env.insert("AIOS_WATCH_RECONCILE_SECS".into(), "5".into());
         let k_rec = compute_seed_key(&case_reconcile, &dir, &files, "watch_dbnums = [8000]\nv_port = 1\n", &surql_dir, &server, &surreal).unwrap();
         assert_ne!(k_sib, k_rec, "AIOS_WATCH_RECONCILE_SECS 影响 init 对账，必须使种子键失效");
-
         fs::write(&work, b"v2").unwrap();
         let k3 = compute_seed_key(&case_a, &dir, &files, "watch_dbnums = [8000]\nv_port = 1\n", &surql_dir, &server, &surreal).unwrap();
         assert_ne!(k_sib, k3, "工作文件内容变化必须使种子键失效");
-
         case_b.watch_dbnums = vec![8000, 7997];
         let k4 = compute_seed_key(&case_b, &dir, &files, "watch_dbnums = [8000, 7997]\nv_port = 9999\n", &surql_dir, &server, &surreal).unwrap();
         assert_ne!(k3, k4, "watch_list 变化必须使种子键失效");
-
         let missing = dir.join("missing.exe");
         assert!(compute_seed_key(&case_a, &dir, &files, "watch_dbnums = [8000]\n", &surql_dir, &missing, &surreal).is_err());
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -578,28 +531,17 @@ mod tests {
         let mut c = sample_case();
         c.service_env.insert("AIOS_WATCH_POLL_SECS".into(), "1".into());
         c.service_env.insert("AIOS_TEST_FAIL_DATA_ENDS".into(), "8000:726".into());
-        c.service_env
-            .insert("AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY".into(), "727:20000".into());
+        c.service_env.insert("AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY".into(), "727:20000".into());
         assert!(is_case_structurally_cacheable(&c));
-
         let mut c_init_delay = sample_case();
-        c_init_delay
-            .service_env
-            .insert("AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH".into(), "8000/725:5000".into());
+        c_init_delay.service_env.insert("AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH".into(), "8000/725:5000".into());
         assert!(!is_case_structurally_cacheable(&c_init_delay));
-
         let mut c_init_fail = sample_case();
-        c_init_fail
-            .service_env
-            .insert("AIOS_TEST_FAIL_DATA_ENDS".into(), "8000:725".into());
+        c_init_fail.service_env.insert("AIOS_TEST_FAIL_DATA_ENDS".into(), "8000:725".into());
         assert!(!is_case_structurally_cacheable(&c_init_fail));
-
         let mut c_wildcard = sample_case();
-        c_wildcard
-            .service_env
-            .insert("AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY".into(), "*:20000".into());
+        c_wildcard.service_env.insert("AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY".into(), "*:20000".into());
         assert!(!is_case_structurally_cacheable(&c_wildcard));
-
         let mut c_companion: Case = serde_json::from_value(serde_json::json!({
             "name": "sample-companion",
             "dbnum": 8000,
@@ -613,9 +555,7 @@ mod tests {
         }))
         .expect("companion case");
         assert!(!is_case_structurally_cacheable(&c_companion));
-        c_companion
-            .service_env
-            .insert("AIOS_TEST_FAIL_DATA_ENDS".into(), "7997:444".into());
+        c_companion.service_env.insert("AIOS_TEST_FAIL_DATA_ENDS".into(), "7997:444".into());
         assert!(is_case_structurally_cacheable(&c_companion));
     }
 
@@ -645,18 +585,15 @@ mod tests {
         fs::create_dir_all(run1.join("store/sub")).unwrap();
         fs::create_dir_all(run1.join("assets/mesh")).unwrap();
         fs::create_dir_all(&run2).unwrap();
-
         fs::write(run1.join("store/LOCK"), b"locked").unwrap();
         fs::write(run1.join("store/000012.sst"), b"sst-bytes").unwrap();
         fs::write(run1.join("store/CURRENT"), b"MANIFEST-000001\n").unwrap();
         fs::write(run1.join("store/sub/extra"), b"nested").unwrap();
         fs::write(run1.join("assets/mesh/a.glb"), b"glb").unwrap();
         fs::write(run1.join("accel_tree.bin"), b"accel").unwrap();
-
         save_seed(&cache, "abc123", &run1).expect("save seed");
         assert!(cache.join("abc123/READY").is_file());
         assert!(!cache.join("abc123/store/LOCK").exists());
-
         assert!(restore_seed(&cache, "abc123", &run2));
         assert!(!run2.join("store/LOCK").exists());
         assert_eq!(fs::read(run2.join("store/000012.sst")).unwrap(), b"sst-bytes");
@@ -665,7 +602,6 @@ mod tests {
         assert_eq!(fs::read(run2.join("assets/mesh/a.glb")).unwrap(), b"glb");
         assert_eq!(fs::read(run2.join("accel_tree.bin")).unwrap(), b"accel");
         assert!(!restore_seed(&cache, "missing", &run2));
-
         let _ = fs::remove_dir_all(&dir);
     }
 }

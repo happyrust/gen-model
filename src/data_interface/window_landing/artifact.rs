@@ -2,15 +2,6 @@
 //! refno 复用的旧 noun 行、解好的 CATA 依赖闭包行，以及已经渲染成纯字串的 `ref_rev` 语句与
 //! 随窗语句（`datacenter_version` 状态 + OWNER 搬迁 anc 修复）装进来，随即由
 //! `window_landing::land_increment_window` **同步**落库（ADR-071 D1 / D11）——渲染器仍是
-//! `IncrementPipeline::terminal_persist_batches` / `cata_dependency::persist_resolved_rows_on`
-//! 那一份，产物里放的是事实，不是 SQL。它不落盘、不进 journal：任务与库之间没有中间文件。
-//!
-//! **为什么自带一套线格式、不直接 `serde` 领域类型**：`aios_core::NamedAttrValue` 的
-//! `Deserialize` 是手写的、按库行形状猜类型（数字→`IntegerType`、字串→`StringType`、序列按
-//! 首元素猜），与它派生出来的 `Serialize`（外部标签枚举）不成对——`RefU64Type` / `WordType` /
-//! `ElementType` / `Vec3Type` 一来一回全变形。线格式是这份产物的稳定形状（日志 / 诊断导出 /
-//! 测试对拍都靠它），必须逐位忠实，所以这里每个变体显式带标签、浮点按位存（`NaN` 也要原样
-//! 回来），两边各一个 `match`。钉：`wire_round_trip_preserves_every_attribute_variant`。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,9 +20,6 @@ use crate::data_interface::ele_ops::{PersistElementChange, PersistElementState};
 /// 产物 `kind` 字段的取值。
 pub const INCREMENT_WINDOW_KIND: &str = "increment_window";
 /// 线格式版本。字段增删就 +1。
-///
-/// v2（2026-09-10）：加 `cache_refnos`——Task 侧算出的进程内缓存失效集随产物走，落库后
-/// 再失效一次（见 [`IncrementWindowArtifact::cache_refnos`]）。
 pub const INCREMENT_WINDOW_VERSION: u32 = 2;
 
 /// 一个增量数据窗口的全部落库材料。
@@ -57,9 +45,6 @@ pub struct IncrementWindowArtifact {
     /// `datacenter_version` 状态更新 + OWNER 搬迁 anc 修复，固定目标 UPDATE（纯字串）。
     pub window_statements: Vec<String>,
     /// Task 侧 `collect_cache_invalidation_refnos` + 生成根算出的进程内缓存失效集（packed
-    /// refno，升序去重）。Task 在装产物之前已经失效过一次；落库入口在结构行全部落定之后按这份
-    /// 名单再失效一次（[`Self::cache_refnos`] 还并上产物里的元素与属主，名单缺席也不至于漏掉
-    /// 本窗元素）——落库中途失败时前一次失效已生效，不留陈旧缓存。
     #[serde(default)]
     pub cache_refnos: Vec<u64>,
 }
@@ -80,7 +65,6 @@ impl IncrementWindowArtifact {
         cache_refnos: impl IntoIterator<Item = RefnoEnum>,
     ) -> Self {
         // 升序去重：同一窗口重建出的工件必须逐字节相同（同内容同 id 才能在 journal 里认出
-        // 「已经 accept 过」），`HashSet` 的遍历序不能漏进线格式。
         let cache_refnos: BTreeSet<u64> = cache_refnos
             .into_iter()
             .map(|refno| refno.refno().0)
@@ -94,10 +78,7 @@ impl IncrementWindowArtifact {
             from_sesno,
             target_sesno,
             changes: changes.iter().map(WireElementChange::from).collect(),
-            retired_type_rows: retired_type_rows
-                .iter()
-                .map(WireRetiredTypeRow::from)
-                .collect(),
+            retired_type_rows: retired_type_rows.iter().map(WireRetiredTypeRow::from).collect(),
             cata: cata
                 .filter(|rows| rows.elements() > 0 || rows.manifest.missing > 0)
                 .map(WireCataDependencyRows::from),
@@ -145,9 +126,7 @@ impl IncrementWindowArtifact {
             .collect()
     }
 
-    pub fn cata_rows(&self) -> Option<CataDependencyRows> {
-        self.cata.as_ref().map(CataDependencyRows::from)
-    }
+    pub fn cata_rows(&self) -> Option<CataDependencyRows> { self.cata.as_ref().map(CataDependencyRows::from) }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -325,11 +304,7 @@ impl From<&RefnoEnum> for WireRefno {
 
 impl From<&RetiredTypeRow> for WireRetiredTypeRow {
     fn from(row: &RetiredTypeRow) -> Self {
-        Self {
-            refno: row.refno.0,
-            old_noun: row.old_noun.clone(),
-            new_noun: row.new_noun.clone(),
-        }
+        Self { refno: row.refno.0, old_noun: row.old_noun.clone(), new_noun: row.new_noun.clone(), }
     }
 }
 
@@ -462,11 +437,7 @@ impl From<&WireRefno> for RefnoEnum {
 
 impl From<&WireRetiredTypeRow> for RetiredTypeRow {
     fn from(row: &WireRetiredTypeRow) -> Self {
-        Self {
-            refno: RefU64(row.refno),
-            old_noun: row.old_noun.clone(),
-            new_noun: row.new_noun.clone(),
-        }
+        Self { refno: RefU64(row.refno), old_noun: row.old_noun.clone(), new_noun: row.new_noun.clone(), }
     }
 }
 
@@ -487,11 +458,7 @@ impl From<&WireCataDependencyRows> for CataDependencyRows {
         manifest.missing = rows.missing;
         manifest.missing_samples = rows.missing_samples.clone();
         // 解析账不过线：落库侧只有渲染 / 字节那一半的账（`CataDependencyReport` 里零值不序列化）。
-        Self {
-            by_dbnum,
-            manifest,
-            account: Default::default(),
-        }
+        Self { by_dbnum, manifest, account: Default::default(), }
     }
 }
 
@@ -501,12 +468,8 @@ mod tests {
     use crate::data_interface::ele_ops::UdaKeyMap;
     use crate::data_interface::increment_pipeline::IncrementPipeline;
 
-    fn refu(n: u64) -> RefU64 {
-        RefU64((4000000001u64 << 32) | n)
-    }
+    fn refu(n: u64) -> RefU64 { RefU64((4000000001u64 << 32) | n) }
 
-    /// 一个把 `NamedAttrValue` 十六个变体都用上的元素，含 `NaN` / 负零 / 空数组这类
-    /// JSON 天然会走样的值。
     fn every_variant_element(refno: RefU64, owner: RefU64) -> EleData {
         let mut element = EleData::default();
         element.refno = refno;
@@ -525,45 +488,20 @@ mod tests {
         map.insert("BIG".into(), NamedAttrValue::LongType(i64::MAX - 7));
         map.insert("ANGLE".into(), NamedAttrValue::F32Type(-0.0));
         map.insert("NOTANUMBER".into(), NamedAttrValue::F32Type(f32::NAN));
-        map.insert(
-            "PARA".into(),
-            NamedAttrValue::F32VecType(vec![1.5, f32::INFINITY, -2.25e-7]),
-        );
+        map.insert("PARA".into(), NamedAttrValue::F32VecType(vec![1.5, f32::INFINITY, -2.25e-7]));
         map.insert("EMPTYPARA".into(), NamedAttrValue::F32VecType(Vec::new()));
-        map.insert(
-            "POS".into(),
-            NamedAttrValue::Vec3Type(glam::Vec3::new(1.0, -2.0, f32::NEG_INFINITY)),
-        );
-        map.insert(
-            "DESC".into(),
-            NamedAttrValue::StringArrayType(vec!["a".into(), "".into()]),
-        );
-        map.insert(
-            "FLAGS".into(),
-            NamedAttrValue::BoolArrayType(vec![true, false]),
-        );
-        map.insert(
-            "INTS".into(),
-            NamedAttrValue::IntArrayType(vec![-1, 0, i32::MAX]),
-        );
+        map.insert("POS".into(), NamedAttrValue::Vec3Type(glam::Vec3::new(1.0, -2.0, f32::NEG_INFINITY)));
+        map.insert("DESC".into(), NamedAttrValue::StringArrayType(vec!["a".into(), "".into()]));
+        map.insert("FLAGS".into(), NamedAttrValue::BoolArrayType(vec![true, false]));
+        map.insert("INTS".into(), NamedAttrValue::IntArrayType(vec![-1, 0, i32::MAX]));
         map.insert("ELEM".into(), NamedAttrValue::ElementType("SITE".into()));
         map.insert("WORD".into(), NamedAttrValue::WordType("UNSET".into()));
         map.insert(
             "REFS".into(),
-            NamedAttrValue::RefU64Array(vec![
-                RefnoEnum::Refno(refu(9)),
-                RefnoEnum::SesRef(RefnoSesno::new(refu(10), 44)),
-            ]),
+            NamedAttrValue::RefU64Array(vec![RefnoEnum::Refno(refu(9)), RefnoEnum::SesRef(RefnoSesno::new(refu(10), 44)),]),
         );
-        map.insert(
-            "SESREF".into(),
-            NamedAttrValue::RefnoEnumType(RefnoEnum::SesRef(RefnoSesno::new(refu(11), 45))),
-        );
-        element
-            .whole_attmap
-            .explicit_attmap
-            .map
-            .insert("PURP".into(), NamedAttrValue::StringType("pump".into()));
+        map.insert("SESREF".into(), NamedAttrValue::RefnoEnumType(RefnoEnum::SesRef(RefnoSesno::new(refu(11), 45))));
+        element.whole_attmap.explicit_attmap.map.insert("PURP".into(), NamedAttrValue::StringType("pump".into()));
         element.whole_attmap.uda_atts.push(ExplicitAttr {
             name: ":ROOM".into(),
             value: NamedAttrValue::StringType("R-101".into()),
@@ -583,27 +521,11 @@ mod tests {
                 sesno: 42,
                 state: PersistElementState::Add(every_variant_element(refu(1), refu(0))),
             },
-            PersistElementChange {
-                refno: refu(2),
-                sesno: 43,
-                state: PersistElementState::Modified(modified),
-            },
-            PersistElementChange {
-                refno: refu(3),
-                sesno: 43,
-                state: PersistElementState::Deleted { base: Some(base) },
-            },
-            PersistElementChange {
-                refno: refu(4),
-                sesno: 43,
-                state: PersistElementState::Deleted { base: None },
-            },
+            PersistElementChange { refno: refu(2), sesno: 43, state: PersistElementState::Modified(modified), },
+            PersistElementChange { refno: refu(3), sesno: 43, state: PersistElementState::Deleted { base: Some(base) }, },
+            PersistElementChange { refno: refu(4), sesno: 43, state: PersistElementState::Deleted { base: None }, },
         ];
-        let retired = vec![RetiredTypeRow {
-            refno: refu(2),
-            old_noun: "NOZZ".into(),
-            new_noun: "EQUI".into(),
-        }];
+        let retired = vec![RetiredTypeRow { refno: refu(2), old_noun: "NOZZ".into(), new_noun: "EQUI".into(), }];
         (changes, retired)
     }
 
@@ -613,14 +535,11 @@ mod tests {
             .0
     }
 
-    /// 线格式 → JSON → 线格式逐位相等；解回领域类型后渲出的 SQL 与原件逐字相等——
-    /// 渲染器读的是每一个属性值，所以这一步也覆盖了走样最容易发生的地方。
     #[test]
     fn wire_round_trip_preserves_every_attribute_variant() {
         let (changes, retired) = fixture_changes();
         let mut cata = CataDependencyRows::default();
-        cata.by_dbnum
-            .insert(6001, vec![(17, every_variant_element(refu(21), refu(20)))]);
+        cata.by_dbnum.insert(6001, vec![(17, every_variant_element(refu(21), refu(20)))]);
         cata.manifest.missing = 2;
         cata.manifest.missing_samples = vec!["6002/1".into()];
         let artifact = IncrementWindowArtifact::from_window(
@@ -634,23 +553,13 @@ mod tests {
             Some(&cata),
             vec!["RELATE a->ref_rev->b;".into()],
             vec!["UPDATE datacenter_version:x SET status = 'Modify';".into()],
-            // 故意乱序 + 重复：线格式里必须是升序去重的。
             [refu(30), refu(1), refu(30)].map(RefnoEnum::from),
         );
-        assert_eq!(
-            artifact.cache_refnos,
-            vec![refu(1).0, refu(30).0],
-            "失效名单升序去重，工件才能同内容同 id"
-        );
-
-        assert_eq!(
-            (artifact.kind.as_str(), artifact.version),
-            (INCREMENT_WINDOW_KIND, INCREMENT_WINDOW_VERSION)
-        );
+        assert_eq!(artifact.cache_refnos, vec![refu(1).0, refu(30).0], "失效名单升序去重，工件才能同内容同 id");
+        assert_eq!((artifact.kind.as_str(), artifact.version), (INCREMENT_WINDOW_KIND, INCREMENT_WINDOW_VERSION));
         let json = serde_json::to_vec(&artifact).expect("encode");
         let restored: IncrementWindowArtifact = serde_json::from_slice(&json).expect("decode");
         assert_eq!(restored, artifact, "线格式一来一回必须逐位相等");
-
         assert_eq!(
             render(&restored.persist_changes(), &restored.retired_rows()),
             render(&changes, &retired),
@@ -659,13 +568,7 @@ mod tests {
         let cata_back = restored.cata_rows().expect("cata rows");
         assert_eq!(cata_back.elements(), 1);
         assert_eq!(cata_back.manifest.missing, 2);
-        assert_eq!(
-            cata_back.manifest.by_dbnum.get(&6001).map(BTreeSet::len),
-            Some(1),
-            "闭包名单从行重建"
-        );
-
-        // 直接 `serde` 领域类型会走样的那几个值，逐个点名核一遍。
+        assert_eq!(cata_back.manifest.by_dbnum.get(&6001).map(BTreeSet::len), Some(1), "闭包名单从行重建");
         let add = restored
             .persist_changes()
             .into_iter()
@@ -690,17 +593,11 @@ mod tests {
             other => panic!("-0.0 变形成 {other:?}"),
         }
         assert_eq!(map["EMPTYPARA"], NamedAttrValue::F32VecType(Vec::new()));
-        assert_eq!(
-            map["SESREF"],
-            NamedAttrValue::RefnoEnumType(RefnoEnum::SesRef(RefnoSesno::new(refu(11), 45)))
-        );
+        assert_eq!(map["SESREF"], NamedAttrValue::RefnoEnumType(RefnoEnum::SesRef(RefnoSesno::new(refu(11), 45))));
         assert_eq!(element.whole_attmap.uda_atts.len(), 1);
         assert_eq!(element.children.0, vec![refu(2), refu(3)]);
     }
 
-    /// 反例：直接 `serde_json` 领域类型确实会走样——这条钉住「为什么要自带线格式」，
-    /// 若某天 aios_core 把 `NamedAttrValue` 的 `Deserialize` 修成对的，这条会红，届时可以
-    /// 评估退掉本模块的手写编码。
     #[test]
     fn deriving_serde_on_the_domain_value_is_not_a_faithful_round_trip() {
         let original = NamedAttrValue::RefU64Type(refu(1));
@@ -734,8 +631,6 @@ mod tests {
         assert!(artifact.cata_rows().is_none());
     }
 
-    /// lane 侧的失效名单 = Task 名单 ∪ 本窗元素 ∪ 属主（Deleted 取基侧属主）：名单缺席
-    /// （`cache_refnos` 为空）时本窗元素与属主也一个不漏。
     #[test]
     fn lane_cache_targets_cover_the_task_list_plus_every_element_and_owner() {
         let (changes, retired) = fixture_changes();
@@ -754,23 +649,15 @@ mod tests {
         );
         let derived = without_list.cache_refnos();
         for change in &changes {
-            assert!(
-                derived.contains(&RefnoEnum::from(change.refno)),
-                "本窗元素 {:?} 必须在失效名单里",
-                change.refno
-            );
+            assert!(derived.contains(&RefnoEnum::from(change.refno)), "本窗元素 {:?} 必须在失效名单里", change.refno);
             let owner = match &change.state {
                 PersistElementState::Add(e) | PersistElementState::Modified(e) => Some(e.owner),
                 PersistElementState::Deleted { base } => base.as_ref().map(|e| e.owner),
             };
             if let Some(owner) = owner.filter(|owner| owner.0 != 0) {
-                assert!(
-                    derived.contains(&RefnoEnum::from(owner)),
-                    "属主 {owner:?} 必须在失效名单里"
-                );
+                assert!(derived.contains(&RefnoEnum::from(owner)), "属主 {owner:?} 必须在失效名单里");
             }
         }
-
         let with_list = IncrementWindowArtifact::from_window(
             "AMS",
             7981,
@@ -785,10 +672,7 @@ mod tests {
             [RefnoEnum::from(refu(900))],
         );
         let merged = with_list.cache_refnos();
-        assert!(
-            merged.contains(&RefnoEnum::from(refu(900))),
-            "Task 名单要并进来"
-        );
+        assert!(merged.contains(&RefnoEnum::from(refu(900))), "Task 名单要并进来");
         assert!(merged.is_superset(&derived), "并集，不是二选一");
     }
 }

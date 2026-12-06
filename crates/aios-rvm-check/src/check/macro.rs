@@ -8,9 +8,7 @@ use anyhow::{Result, ensure};
 
 use crate::e3d_query::{e3d_path, validate_refno};
 
-pub fn login_probe_body() -> &'static str {
-    "$P RVM-CHECK-LOGIN-OK\n"
-}
+pub fn login_probe_body() -> &'static str { "$P RVM-CHECK-LOGIN-OK\n" }
 
 /// 用 refno（`=a/b`）导航并导出。
 pub fn export_body(refno: &str, rvm_file: &Path) -> Result<String> {
@@ -28,11 +26,7 @@ pub fn export_body_by_name(name: &str, rvm_file: &Path) -> Result<String> {
 }
 
 /// 一次会话里逐个导出多个根（批量对拍：一个库的全部 SITE / APPLDW 共用一次登录）。
-///
-/// 表现级与导出开关只设一次；每个根各自 `export file … export finish`，并在后面打一个带
-/// refno 的哨兵 [`export_done_marker`]，调用方按哨兵 + 文件大小逐根判有没有导出来。
 /// `onerror continue` 让一个根导不出（不在 MDB、没名字）时后面的根照常导，单根失败由
-/// 调用方再按 [`export_body`] / [`export_body_by_name`] 单独补一次。
 pub fn export_batch_body(roots: &[(String, std::path::PathBuf)]) -> Result<String> {
     ensure!(!roots.is_empty(), "批量导出至少要一个根");
     let mut body = String::from(
@@ -69,9 +63,7 @@ pub fn export_batch_body(roots: &[(String, std::path::PathBuf)]) -> Result<Strin
 }
 
 /// 批量导出里某个根做完的哨兵行。
-pub fn export_done_marker(refno: &str) -> String {
-    format!("RVM-CHECK-EXPORT-DONE ={refno}")
-}
+pub fn export_done_marker(refno: &str) -> String { format!("RVM-CHECK-EXPORT-DONE ={refno}") }
 
 /// 批量导出的日志里有没有这个根的哨兵。
 pub fn export_done_for(log: &str, refno: &str) -> bool {
@@ -160,13 +152,9 @@ pub fn check_named_export(log: &str, refno: &str, name: &str) -> Result<(), Stri
     }
 }
 
-pub fn export_finished(log: &str) -> bool {
-    log.contains("RVM-CHECK-EXPORT-DONE")
-}
+pub fn export_finished(log: &str) -> bool { log.contains("RVM-CHECK-EXPORT-DONE") }
 
-pub fn login_ok(log: &str) -> bool {
-    log.contains("RVM-CHECK-LOGIN-OK")
-}
+pub fn login_ok(log: &str) -> bool { log.contains("RVM-CHECK-LOGIN-OK") }
 
 #[cfg(test)]
 mod tests {
@@ -195,8 +183,6 @@ mod tests {
 
     /// 没有这两行时 E3D 会把 EQUI 的隐式 BOX 展成 `/GENERATED/BOX n of EQUI ...`
     /// 成员，和我们生成器的缺省表现级（e3d-model `RepreDiscipline::default_level`）
-    /// 对不上，拍出成百条假 `only_generated`。顺序要求在 export 之前，否则对
-    /// 后续元素的表现级不生效。
     #[test]
     fn export_macro_sets_representation_level_before_export() {
         let body = export_body("24381/145018", Path::new(r"D:\out\e3d.rvm")).unwrap();
@@ -220,7 +206,6 @@ mod tests {
         assert!(export_body("24381/1; QUIT", Path::new("e3d.rvm")).is_err());
     }
 
-    /// 批量宏：开关只设一次、每个根各自 `export file … finish` 并带自己的哨兵，一个根坏了
     /// 不许打断后面的（`onerror continue`），依旧不许带会话命令。
     #[test]
     fn batch_macro_exports_each_root_into_its_own_file_and_marks_it() {
@@ -268,7 +253,6 @@ mod tests {
         assert!(export_body_by_name("/A$B", Path::new("e3d.rvm")).is_err());
     }
 
-    /// GitHub #162：按名称补导要读回 refno；名字解到别的库的同名元素、或者读不回来，都判失败。
     #[test]
     fn a_named_export_must_read_back_the_wanted_refno() {
         let body = export_body_by_name("/MDS/FRAMES/FT04-HORI", Path::new("e3d.rvm")).unwrap();
@@ -281,10 +265,7 @@ mod tests {
         assert!(check_named_export(log, "=23727/2", "/MDS/FRAMES/FT04-HORI").is_ok());
         let wrong = "Q REF\nRef =23713/2\n";
         let problem = check_named_export(wrong, "23727/2", "/MDS/FRAMES/FT04-HORI").unwrap_err();
-        assert!(
-            problem.contains("=23713/2") && problem.contains("=23727/2"),
-            "{problem}"
-        );
+        assert!(problem.contains("=23713/2") && problem.contains("=23727/2"), "{problem}");
         assert!(check_named_export("Q NAME\nName /Z\n", "23727/2", "/Z").is_err());
     }
 

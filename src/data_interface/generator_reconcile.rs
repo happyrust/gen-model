@@ -1,11 +1,9 @@
 //! 生成器身份核对（GitHub #73）：水位行的库级落款 `dbnum_watermark.model_generator` ↔ 本进程的生成器指纹。
-//!
 //! 库级水位 `model_sesno` 追平的库在启动 / `update/execute` 时一根都不碰（ADR-079：两枚水位就是全部的持久证据），
 //! 逐根回执里的 `generator_fingerprint` 再准也拦不住它——换了 e3d-model（几何修复）之后旧行照用，直到有人手打
 //! `model/rebuild`（#73 的 1112 / 7997 / 7999 / 7329 就是这样留下的）。这里给水位行补上「这个库的几何是哪一版生成器
 //! 算的」，不一致就整库排 `ModelOnly` 起点 0（与 `model_rebuild::start` 同一条任务形状，由 worker 照常跑；收尾盖
 //! `model_sesno` 时把新指纹一并盖上，`task_end::render_watermark_update`）。
-//!
 //! 两个入口：启动复核（`startup_reconcile`，与模型水位核对同一个循环，判决由 [`generator_recovery_plan`] 给）；
 //! `update/execute`（[`reconcile_generator_now`]，与目录版本核对对称地另起任务跑一次）。旧行没有这一列（`None`）
 //! 也算不一致——那正是换过 vendor 却从没按新口径整库算过的库。开关 `model_rebuild_on_generator_change`（默认开）
@@ -259,7 +257,6 @@ pub async fn reconcile_generator_now(origin: &'static str) -> GeneratorReconcile
 mod tests {
     use super::*;
 
-    /// 判据：只看盖过模型水位的库；落款缺席（旧行）或不等都算变了；相等不算。
     #[test]
     fn a_library_is_stale_when_its_stamp_is_missing_or_differs_from_the_running_generator() {
         assert!(
@@ -275,7 +272,6 @@ mod tests {
         assert!(!generator_stale(-1, Some("gen-v1"), "gen-v2"));
     }
 
-    /// 启动判决：变了就是整库重排（起点 0），理由点名生成器；开关关着一条都不排。
     #[test]
     fn a_changed_generator_rebuilds_the_whole_library_unless_the_switch_is_off() {
         let plan = generator_recovery_plan(26, Some("gen-v1"), "gen-v2", true).expect("stale");

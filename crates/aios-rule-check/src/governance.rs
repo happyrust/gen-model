@@ -1,12 +1,5 @@
 //! 项目级规范校验规则包治理（GitHub #513 M2-3）。
-//!
 //! 能力：
-//! - 按项目持久化版本化规则包（`rule_check_packs` 表）：单条规则的 `enabled` 开关、
-//!   空间净距规则的 `threshold_mm` 覆盖与 `severity` 严重度覆盖；
-//! - 每次保存必须携带 `expected_revision` 乐观锁（CAS），并按规范 JSON 计算 `sha256:<64-hex>`
-//!   校验和，防止多运维并发覆盖；
-//! - 回滚采用 append-only 新修订号（`revision = current + 1`，带 `rollback_from_revision`），
-//!   完整保留可审计的历史修订链。
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -77,9 +70,7 @@ impl RuleOverride {
                 .is_none_or(str::is_empty)
     }
 
-    pub fn is_disabled(&self) -> bool {
-        self.enabled == Some(false)
-    }
+    pub fn is_disabled(&self) -> bool { self.enabled == Some(false) }
 }
 
 /// 版本化规则包记录（`rule_check_packs` 表）。
@@ -187,14 +178,10 @@ impl std::fmt::Display for GovernanceError {
 impl std::error::Error for GovernanceError {}
 
 impl From<anyhow::Error> for GovernanceError {
-    fn from(err: anyhow::Error) -> Self {
-        Self::Internal(err)
-    }
+    fn from(err: anyhow::Error) -> Self { Self::Internal(err) }
 }
 
-// ============================================================================
 // 确定性校验和与边界校验
-// ============================================================================
 
 fn update_len_str(h: &mut Sha256, s: &str) {
     h.update((s.len() as u64).to_le_bytes());
@@ -242,9 +229,7 @@ pub fn compute_rule_pack_checksum(overrides: &BTreeMap<String, RuleOverride>) ->
 }
 
 /// 校验并清理覆盖表：
-/// 1. 每条 rule_id 必须存在于内置四大引擎目录之一；
 /// 2. `threshold_mm` 仅允许用于 `spatial` 引擎规则，且必须为 `[0, 1_000_000]` 有限数；
-/// 3. 自动剔除空无副作用的覆盖条目，并修剪 `note` 空白。
 pub fn validate_and_normalize_overrides(
     raw: &BTreeMap<String, RuleOverride>,
 ) -> Result<BTreeMap<String, RuleOverride>, String> {
@@ -269,14 +254,10 @@ pub fn validate_and_normalize_overrides(
         }
         if let Some(th) = ov.threshold_mm {
             if !spatial_overridable.contains(id) {
-                return Err(format!(
-                    "规则 '{id}' 不支持单阈值 threshold_mm 覆盖（仅单阈值空间净距规则可覆盖）"
-                ));
+                return Err(format!("规则 '{id}' 不支持单阈值 threshold_mm 覆盖（仅单阈值空间净距规则可覆盖）"));
             }
             if !th.is_finite() || !(0.0..=MAX_THRESHOLD_MM).contains(&th) {
-                return Err(format!(
-                    "规则 '{id}' 的 threshold_mm={th} 非法，必须为 0..={MAX_THRESHOLD_MM} 的有限数值"
-                ));
+                return Err(format!("规则 '{id}' 的 threshold_mm={th} 非法，必须为 0..={MAX_THRESHOLD_MM} 的有限数值"));
             }
         }
         let note = ov
@@ -303,9 +284,7 @@ pub fn validate_and_normalize_overrides(
     Ok(clean)
 }
 
-// ============================================================================
 // SurrealDB CRUD（均提供 `*_on` 供 `mem://` 单测实跑）
-// ============================================================================
 
 const PACK_PROJECTION: &str = "project, revision, checksum, active, overrides, actor, comment, \
     rollback_from_revision, created_at";
@@ -315,10 +294,7 @@ pub async fn get_active_rule_pack(project: &str) -> Result<RulePackRecord> {
     get_active_rule_pack_on(&SUL_DB, project).await
 }
 
-pub async fn get_active_rule_pack_on(
-    db: &Surreal<Any>,
-    project: &str,
-) -> Result<RulePackRecord> {
+pub async fn get_active_rule_pack_on(db: &Surreal<Any>, project: &str) -> Result<RulePackRecord> {
     let proj = project.trim();
     let sql = format!(
         "SELECT * FROM (\
@@ -329,10 +305,7 @@ pub async fn get_active_rule_pack_on(
     let mut resp = db
         .query(sql)
         .bind(("project", proj.to_string()))
-        .await
-        .context("select active rule_check_packs")?
-        .check()
-        .context("check select active rule_check_packs")?;
+        .await.context("select active rule_check_packs")?.check().context("check select active rule_check_packs")?;
     let rows: Vec<RulePackRecord> = resp.take(0).context("decode active RulePackRecord")?;
     Ok(rows
         .into_iter()
@@ -340,11 +313,7 @@ pub async fn get_active_rule_pack_on(
         .unwrap_or_else(|| RulePackRecord::builtin_default(proj)))
 }
 
-async fn get_revision_on(
-    db: &Surreal<Any>,
-    project: &str,
-    revision: u64,
-) -> Result<Option<RulePackRecord>> {
+async fn get_revision_on(db: &Surreal<Any>, project: &str, revision: u64) -> Result<Option<RulePackRecord>> {
     let sql = format!(
         "SELECT {PACK_PROJECTION} FROM rule_check_packs \
          WHERE project = $project AND revision = $revision LIMIT 1;"
@@ -354,9 +323,7 @@ async fn get_revision_on(
         .bind(("project", project.to_string()))
         .bind(("revision", revision))
         .await
-        .context("select rule_check_packs revision")?
-        .check()
-        .context("check select rule_check_packs revision")?;
+        .context("select rule_check_packs revision")?.check().context("check select rule_check_packs revision")?;
     let rows: Vec<RulePackRecord> = resp.take(0).context("decode RulePackRecord")?;
     Ok(rows.into_iter().next())
 }
@@ -370,8 +337,7 @@ async fn latest_revision_number_on(db: &Surreal<Any>, project: &str) -> Result<u
         .bind(("project", project.to_string()))
         .await
         .context("select latest rule_check_packs revision")?
-        .check()
-        .context("check select latest rule_check_packs revision")?;
+        .check().context("check select latest rule_check_packs revision")?;
     #[derive(Deserialize)]
     struct RevRow {
         revision: u64,
@@ -380,11 +346,7 @@ async fn latest_revision_number_on(db: &Surreal<Any>, project: &str) -> Result<u
     Ok(rows.into_iter().next().map(|r| r.revision).unwrap_or(0))
 }
 
-pub async fn list_rule_pack_revisions(
-    project: &str,
-    limit: usize,
-    offset: usize,
-) -> Result<RulePackRevisionPage> {
+pub async fn list_rule_pack_revisions(project: &str, limit: usize, offset: usize) -> Result<RulePackRevisionPage> {
     ensure_rule_check_schema().await?;
     list_rule_pack_revisions_on(&SUL_DB, project, limit, offset).await
 }
@@ -401,23 +363,12 @@ pub async fn list_rule_pack_revisions_on(
     } else {
         limit.min(MAX_PAGE_LIMIT)
     };
-    let count_sql =
-        "RETURN array::len((SELECT VALUE id FROM rule_check_packs WHERE project = $project));";
+    let count_sql = "RETURN array::len((SELECT VALUE id FROM rule_check_packs WHERE project = $project));";
     let Ok(offset_i64) = i64::try_from(offset) else {
         let mut resp = db
-            .query(count_sql)
-            .bind(("project", proj.clone()))
-            .await
-            .context("count rule_check_packs")?
-            .check()?;
+            .query(count_sql).bind(("project", proj.clone())).await.context("count rule_check_packs")?.check()?;
         let total: usize = resp.take::<Option<usize>>(0)?.unwrap_or(0);
-        return Ok(RulePackRevisionPage {
-            project: proj,
-            total,
-            limit: lim,
-            offset,
-            items: Vec::new(),
-        });
+        return Ok(RulePackRevisionPage { project: proj, total, limit: lim, offset, items: Vec::new(), });
     };
     let page_sql = format!(
         "SELECT * FROM (\
@@ -429,22 +380,10 @@ pub async fn list_rule_pack_revisions_on(
         .bind(("project", proj.clone()))
         .bind(("limit", lim as i64))
         .bind(("offset", offset_i64))
-        .await
-        .context("list rule_check_packs revisions")?
-        .check()
-        .context("check list rule_check_packs revisions")?;
-    let total: usize = resp
-        .take::<Option<usize>>(0)
-        .context("decode rule_check_packs total")?
-        .unwrap_or(0);
+        .await.context("list rule_check_packs revisions")?.check().context("check list rule_check_packs revisions")?;
+    let total: usize = resp.take::<Option<usize>>(0).context("decode rule_check_packs total")?.unwrap_or(0);
     let items: Vec<RulePackRecord> = resp.take(1).context("decode rule_check_packs page")?;
-    Ok(RulePackRevisionPage {
-        project: proj,
-        total,
-        limit: lim,
-        offset,
-        items,
-    })
+    Ok(RulePackRevisionPage { project: proj, total, limit: lim, offset, items, })
 }
 
 fn project_write_lock(project: &str) -> Arc<Mutex<()>> {
@@ -471,10 +410,7 @@ async fn append_revision_cas_on(
 
     let current_rev = latest_revision_number_on(db, project).await?;
     if expected_revision != current_rev {
-        return Err(GovernanceError::RevisionConflict {
-            expected: expected_revision,
-            actual: current_rev,
-        });
+        return Err(GovernanceError::RevisionConflict { expected: expected_revision, actual: current_rev, });
     }
     let next_rev = current_rev.saturating_add(1);
     let record = RulePackRecord {
@@ -507,9 +443,7 @@ async fn append_revision_cas_on(
         .and_then(|r| r.check().context("check commit rule_check_packs revision"));
 
     if let Err(err) = write_res {
-        let observed = latest_revision_number_on(db, project)
-            .await
-            .unwrap_or(current_rev);
+        let observed = latest_revision_number_on(db, project).await.unwrap_or(current_rev);
         let msg = format!("{err:#}").to_ascii_lowercase();
         let is_tx_conflict = observed != expected_revision
             || msg.contains("conflict")
@@ -519,10 +453,7 @@ async fn append_revision_cas_on(
             || msg.contains("transaction")
             || msg.contains("retry");
         if is_tx_conflict {
-            return Err(GovernanceError::RevisionConflict {
-                expected: expected_revision,
-                actual: observed,
-            });
+            return Err(GovernanceError::RevisionConflict { expected: expected_revision, actual: observed, });
         }
         return Err(GovernanceError::Internal(err));
     }
@@ -541,12 +472,9 @@ pub async fn save_rule_pack_on(
     let project = input.project.trim().to_string();
     let actor = input.actor.trim().to_string();
     if project.is_empty() || actor.is_empty() {
-        return Err(GovernanceError::BadRequest(
-            "project 与 actor 不能为空".to_string(),
-        ));
+        return Err(GovernanceError::BadRequest("project 与 actor 不能为空".to_string()));
     }
-    let normalized =
-        validate_and_normalize_overrides(&input.overrides).map_err(GovernanceError::BadRequest)?;
+    let normalized = validate_and_normalize_overrides(&input.overrides).map_err(GovernanceError::BadRequest)?;
     append_revision_cas_on(
         db,
         &project,
@@ -559,9 +487,7 @@ pub async fn save_rule_pack_on(
     .await
 }
 
-pub async fn rollback_rule_pack(
-    input: RollbackRulePackInput,
-) -> Result<RulePackRecord, GovernanceError> {
+pub async fn rollback_rule_pack(input: RollbackRulePackInput) -> Result<RulePackRecord, GovernanceError> {
     ensure_rule_check_schema().await?;
     rollback_rule_pack_on(&SUL_DB, input).await
 }
@@ -573,9 +499,7 @@ pub async fn rollback_rule_pack_on(
     let project = input.project.trim().to_string();
     let actor = input.actor.trim().to_string();
     if project.is_empty() || actor.is_empty() {
-        return Err(GovernanceError::BadRequest(
-            "project 与 actor 不能为空".to_string(),
-        ));
+        return Err(GovernanceError::BadRequest("project 与 actor 不能为空".to_string()));
     }
     let target_overrides = if input.target_revision == 0 {
         BTreeMap::new()
@@ -613,10 +537,7 @@ mod tests {
 
     async fn fresh_mem_db(label: &str) -> Surreal<Any> {
         let db = connect("mem://").await.expect("mem surreal");
-        db.use_ns("rule_check_governance_test")
-            .use_db(label)
-            .await
-            .unwrap();
+        db.use_ns("rule_check_governance_test").use_db(label).await.unwrap();
         apply_rule_check_schema_on(&db).await.unwrap();
         db
     }
@@ -626,74 +547,42 @@ mod tests {
         let mut unknown = BTreeMap::new();
         unknown.insert(
             "no-such-rule".to_string(),
-            RuleOverride {
-                enabled: Some(false),
-                ..Default::default()
-            },
+            RuleOverride { enabled: Some(false),..Default::default() },
         );
         assert!(validate_and_normalize_overrides(&unknown).is_err());
-
         let mut neg = BTreeMap::new();
         neg.insert(
             "layout-001".to_string(),
-            RuleOverride {
-                threshold_mm: Some(-10.0),
-                ..Default::default()
-            },
+            RuleOverride { threshold_mm: Some(-10.0),..Default::default() },
         );
         assert!(validate_and_normalize_overrides(&neg).is_err());
-
-        // BRAN 规则不支持单阈值覆盖
         let mut non_spatial = BTreeMap::new();
         non_spatial.insert(
             "hyd-007".to_string(),
-            RuleOverride {
-                threshold_mm: Some(50.0),
-                ..Default::default()
-            },
+            RuleOverride { threshold_mm: Some(50.0),..Default::default() },
         );
         assert!(validate_and_normalize_overrides(&non_spatial).is_err());
-
-        // 非单阈值 spatial 规则（Range / OneOf / OutsideForbiddenRange）也拒绝 threshold_mm 覆盖
         for non_scalar_spatial in ["hyd-004-2", "hvac-007", "elec-b35"] {
             let mut m = BTreeMap::new();
             m.insert(
                 non_scalar_spatial.to_string(),
-                RuleOverride {
-                    threshold_mm: Some(120.0),
-                    ..Default::default()
-                },
+                RuleOverride { threshold_mm: Some(120.0),..Default::default() },
             );
             assert!(
                 validate_and_normalize_overrides(&m).is_err(),
                 "{non_scalar_spatial} must reject scalar threshold_mm override"
             );
         }
-
-        // enabled: Some(true) 规范化为 noop
         let mut noop_enabled = BTreeMap::new();
         noop_enabled.insert(
             "layout-001".to_string(),
-            RuleOverride {
-                enabled: Some(true),
-                ..Default::default()
-            },
+            RuleOverride { enabled: Some(true),..Default::default() },
         );
-        assert!(
-            validate_and_normalize_overrides(&noop_enabled)
-                .unwrap()
-                .is_empty()
-        );
-
-        // BRAN 规则允许 enabled 与 severity 覆盖
+        assert!(validate_and_normalize_overrides(&noop_enabled).unwrap().is_empty());
         let mut valid_bran = BTreeMap::new();
         valid_bran.insert(
             "hyd-007".to_string(),
-            RuleOverride {
-                enabled: Some(false),
-                severity: Some(RuleSeverity::Reminder),
-                ..Default::default()
-            },
+            RuleOverride { enabled: Some(false), severity: Some(RuleSeverity::Reminder),..Default::default() },
         );
         assert_eq!(validate_and_normalize_overrides(&valid_bran).unwrap().len(), 1);
     }
@@ -701,8 +590,6 @@ mod tests {
     #[tokio::test]
     async fn rule_pack_cas_save_history_and_rollback_work_on_mem_surreal() {
         let db = fresh_mem_db("cas_rollback").await;
-
-        // 0. 初始基线为 revision 0
         let initial = get_active_rule_pack_on(&db, "AMS").await.unwrap();
         assert_eq!(initial.revision, 0);
         assert!(initial.overrides.is_empty());
@@ -720,10 +607,7 @@ mod tests {
         );
         ov1.insert(
             "hyd-007".to_string(),
-            RuleOverride {
-                enabled: Some(false),
-                ..Default::default()
-            },
+            RuleOverride { enabled: Some(false),..Default::default() },
         );
         let rev1 = save_rule_pack_on(
             &db,
@@ -735,12 +619,9 @@ mod tests {
                 comment: "initial pack".to_string(),
             },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(rev1.revision, 1);
         assert!(rev1.checksum.starts_with("sha256:"));
-
-        // 2. 用过期 expected_revision=0 再次写入必须报 RevisionConflict
         let stale = save_rule_pack_on(
             &db,
             SaveRulePackInput {
@@ -754,20 +635,12 @@ mod tests {
         .await;
         assert!(matches!(
             stale,
-            Err(GovernanceError::RevisionConflict {
-                expected: 0,
-                actual: 1
-            })
+            Err(GovernanceError::RevisionConflict { expected: 0, actual: 1 })
         ));
-
-        // 3. 保存 rev 2（改为 200 mm）
         let mut ov2 = BTreeMap::new();
         ov2.insert(
             "layout-001".to_string(),
-            RuleOverride {
-                threshold_mm: Some(200.0),
-                ..Default::default()
-            },
+            RuleOverride { threshold_mm: Some(200.0),..Default::default() },
         );
         let rev2 = save_rule_pack_on(
             &db,
@@ -779,12 +652,9 @@ mod tests {
                 comment: "tighten".to_string(),
             },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(rev2.revision, 2);
         assert_ne!(rev2.checksum, rev1.checksum);
-
-        // 4. 回滚到 rev 1：生成新修订 rev 3，校验和与 rev 1 字节级一致
         let rev3 = rollback_rule_pack_on(
             &db,
             RollbackRulePackInput {
@@ -795,24 +665,17 @@ mod tests {
                 comment: "revert to rev 1".to_string(),
             },
         )
-        .await
-        .unwrap();
+        .await.unwrap();
         assert_eq!(rev3.revision, 3);
         assert_eq!(rev3.rollback_from_revision, Some(1));
         assert_eq!(rev3.checksum, rev1.checksum);
-        assert_eq!(
-            get_active_rule_pack_on(&db, "AMS").await.unwrap().revision,
-            3
-        );
-
+        assert_eq!(get_active_rule_pack_on(&db, "AMS").await.unwrap().revision, 3);
         let history = list_rule_pack_revisions_on(&db, "AMS", 10, 0).await.unwrap();
         assert_eq!(history.total, 3);
         assert_eq!(
             history.items.iter().map(|r| r.revision).collect::<Vec<_>>(),
             vec![3, 2, 1]
         );
-
-        // 5. 并发保存同一 expected_revision=3：恰好一个成功、另一个返回 RevisionConflict，且仍保持单活
         let (r_a, r_b) = tokio::join!(
             save_rule_pack_on(
                 &db,
@@ -840,16 +703,10 @@ mod tests {
             + usize::from(matches!(r_b, Err(GovernanceError::RevisionConflict { .. })));
         assert_eq!(ok_count, 1);
         assert_eq!(conflict_count, 1);
-        assert_eq!(
-            get_active_rule_pack_on(&db, "AMS").await.unwrap().revision,
-            4
-        );
+        assert_eq!(get_active_rule_pack_on(&db, "AMS").await.unwrap().revision, 4);
         let mut active_resp = db
             .query("SELECT VALUE revision FROM rule_check_packs WHERE project = 'AMS' AND active = true;")
-            .await
-            .unwrap()
-            .check()
-            .unwrap();
+            .await.unwrap().check().unwrap();
         let active_revs: Vec<u64> = active_resp.take(0).unwrap();
         assert_eq!(active_revs, vec![4]);
         let after_race = list_rule_pack_revisions_on(&db, "AMS", 10, 0).await.unwrap();
@@ -858,9 +715,7 @@ mod tests {
         // 6. 库侧确定性主键兜底：绕过应用层直接重插同 (project, revision) 必须被 SurrealDB 拒绝
         let dup_res = db
             .query("CREATE type::thing('rule_check_packs', ['AMS', 4]) CONTENT { project: 'AMS', revision: 4, active: false };")
-            .await
-            .unwrap()
-            .check();
+            .await.unwrap().check();
         assert!(dup_res.is_err(), "duplicate deterministic PK must be rejected by SurrealDB");
     }
 }

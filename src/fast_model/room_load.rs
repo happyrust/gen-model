@@ -1,18 +1,7 @@
 //! 房间模型装载的策略、计数与认定漏斗（Spec 036 §3）。
-//!
 //! 常驻房间模型从设计文件装载时有两层缓存：分组（进程内两代 + 盘上分组工件）与面板几何（盘上工件，
 //! 版本键与内容签名键各一份）。启动与任务开工前对齐读它们（[`RoomLoadPolicy::Reuse`]）；「重新初始化房间模型」
-//! 要的是「本次结果只来自设计文件」，这四处读取一律跳过、写回照旧（另一个取值）——做完之后缓存里全是本次的
-//! 条目，之后的启动照常命中。
-//!
 //! 装载顺手记一份账，挂在模型上、进 `/health`，启动、开工前对齐、重新初始化报的是同一套数：
-//!
-//! - 分组：读缓存 / 重扫设计文件各多少个库；
-//! - 面板：读缓存 / 重新生成 / 无几何 / 失败各多少块，失败的逐块点名；
-//! - 认定漏斗：候选房间节点 → 名字含关键字 → 房间号合规；
-//! - 现行认定规则：节点类型、面板层数、关键字、命名规则。
-//!
-//! 本文件只有类型与纯函数：不读文件、不读库，也不认识监听限定域。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -20,7 +9,7 @@ use aios_core::RefnoEnum;
 
 /// 装载时缓存怎么用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum RoomLoadPolicy {
+pub enum RoomLoadPolicy {
     /// 命中就用：进程内分组缓存、盘上分组工件、面板的版本键工件与内容签名键工件。启动与开工前对齐用它。
     #[default]
     Reuse,
@@ -44,7 +33,7 @@ impl RoomLoadPolicy {
 
 /// 分组装载：多少个库的分组是读缓存得到的、多少个库重扫了设计文件。两数之和 = 有文件的设计库数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct GroupLoadCounts {
+pub struct GroupLoadCounts {
     pub from_cache: usize,
     pub rescanned: usize,
 }
@@ -63,7 +52,7 @@ pub(crate) struct RoomFunnel {
 /// 现行房间认定规则，给人看的那一份。只描述、不判定；取数处与判定用的是同一组常量
 /// （`room_model::room_rule`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RoomRule {
+pub struct RoomRule {
     pub room_noun: String,
     /// 面板离房间节点最多几层。
     pub panel_depth: usize,
@@ -84,9 +73,6 @@ pub(crate) struct FailedPanel {
 }
 
 /// 面板几何的来源账：每块在册面板恰好落在三类之一，所以三类之和就是在册面板数。
-///
-/// 「有没有几何」不在这里——读缓存或重新生成拿回来的也可能是空的，或者事后网格预热失败；那要对着装好的
-/// 模型算（[`PanelProvenance::counts`]）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PanelProvenance {
     /// 几何来自盘上工件（版本键或内容签名键命中）的面板。
@@ -99,7 +85,6 @@ pub(crate) struct PanelProvenance {
 
 impl PanelProvenance {
     /// 一个文件处理完。`panels` 是该文件全部在册面板及其根键；`missing` 是没命中缓存、交给生成的根键；
-    /// `failed` 是其中没生成出来的 `(根键, 原因)`。
     pub(crate) fn note_file(
         &mut self,
         dbnum: u32,
@@ -148,9 +133,6 @@ impl PanelProvenance {
     }
 
     /// 对着装好的模型算四个数。`has_geometry` = 这块面板此刻在模型里有可用几何。
-    ///
-    /// 无几何 = 拿回来了（读缓存或重新生成）却没有可用几何的；失败的不算在内，所以
-    /// `读缓存 + 重新生成 + 无几何 + 失败 = 在册` 恒成立。
     pub(crate) fn counts(&self, has_geometry: impl Fn(RefnoEnum) -> bool) -> PanelLoadCounts {
         let from_cache = self
             .cached
@@ -318,7 +300,6 @@ mod tests {
         assert_eq!(RoomLoadPolicy::Regenerate.as_str(), "regenerate");
     }
 
-    /// 三类来源各就各位；无几何 = 拿回来却没有几何的，失败的不算在内；四个数加起来等于在册。
     #[test]
     fn panel_counts_add_up_and_missing_geometry_excludes_failures() {
         let mut provenance = PanelProvenance::default();
@@ -332,10 +313,7 @@ mod tests {
         // 8000：6 读缓存。
         provenance.note_file(8000, &file_panels(&[6]), &[], &[]);
 
-        assert_eq!(
-            provenance.cached,
-            BTreeSet::from([panel(1), panel(2), panel(6)])
-        );
+        assert_eq!(provenance.cached, BTreeSet::from([panel(1), panel(2), panel(6)]));
         assert_eq!(provenance.generated, BTreeSet::from([panel(3), panel(4)]));
         assert_eq!(
             provenance.failed,
@@ -346,40 +324,21 @@ mod tests {
             }]
         );
         assert_eq!(provenance.registered(), 6);
-
-        // 模型里 2（读缓存）与 4（重新生成）没有可用几何。
         let with_geometry = BTreeSet::from([panel(1), panel(3), panel(6)]);
         let counts = provenance.counts(|panel| with_geometry.contains(&panel));
         assert_eq!(
             counts,
-            PanelLoadCounts {
-                registered: 6,
-                from_cache: 2,
-                regenerated: 1,
-                without_geometry: 2,
-                failed: 1,
-            }
+            PanelLoadCounts { registered: 6, from_cache: 2, regenerated: 1, without_geometry: 2, failed: 1, }
         );
         assert_eq!(
             counts.from_cache + counts.regenerated + counts.without_geometry + counts.failed,
             counts.registered,
             "四个数要对得上在册总数"
         );
-
-        // 全部有几何：无几何为 0，失败那一块仍然只算失败。
         let all = provenance.counts(|_| true);
-        assert_eq!(
-            (
-                all.from_cache,
-                all.regenerated,
-                all.without_geometry,
-                all.failed
-            ),
-            (3, 2, 0, 1)
-        );
+        assert_eq!((all.from_cache, all.regenerated, all.without_geometry, all.failed), (3, 2, 0, 1));
     }
 
-    /// 整个文件的生成服务起不来：只有没命中缓存的那些算失败，逐块点名、同一个原因。
     #[test]
     fn a_file_without_a_generation_service_fails_only_its_uncached_panels() {
         let mut provenance = PanelProvenance::default();
@@ -404,8 +363,6 @@ mod tests {
         );
     }
 
-    /// `/health` 三格的形状：有报告时各格有数；失败面板最多列 50 条而总数照实；不校验房间号的层级
-    /// `name_rule` 是 `null`；没有报告时三格都是 `null`。
     #[test]
     fn the_health_fields_render_counts_and_say_null_when_there_is_nothing_to_report() {
         let mut provenance = PanelProvenance::default();
@@ -415,15 +372,8 @@ mod tests {
         provenance.note_file_unavailable(8000, &file_panels(&ids), &roots, "boom");
         let report = RoomLoadReport {
             policy: RoomLoadPolicy::Regenerate,
-            groups: GroupLoadCounts {
-                from_cache: 0,
-                rescanned: 29,
-            },
-            funnel: RoomFunnel {
-                candidates: 2889,
-                keyword_hits: 220,
-                compliant: 215,
-            },
+            groups: GroupLoadCounts { from_cache: 0, rescanned: 29, },
+            funnel: RoomFunnel { candidates: 2889, keyword_hits: 220, compliant: 215, },
             rule: rule(),
             panels: provenance,
         };
@@ -465,7 +415,6 @@ mod tests {
             9,
             "装载计数就这 9 格，增减要同步接口文档: {load}"
         );
-
         let unchecked = RoomLoadSummary {
             rule: RoomRule {
                 room_noun: "SBFR".to_string(),
@@ -481,16 +430,9 @@ mod tests {
         assert_eq!(unchecked.rule_json()["key_words"], serde_json::json!([]));
 
         for (name, value) in health_fields(None) {
-            assert!(
-                value.is_null(),
-                "没有装载报告时 {name} 必须是 null，不是 0: {value}"
-            );
+            assert!(value.is_null(), "没有装载报告时 {name} 必须是 null，不是 0: {value}");
         }
     }
-
-    // ------------------------------------------------------------------------------------------
-    // 源码钉（Spec 036 T108）：谁在要「全部重新生成」是一张表。
-    // ------------------------------------------------------------------------------------------
 
     fn each_rs_file(dir: &std::path::Path, visit: &mut impl FnMut(&std::path::Path, &str)) {
         let entries = std::fs::read_dir(dir)
@@ -531,79 +473,85 @@ mod tests {
         text
     }
 
-    /// 代码行（去掉 `//` 之后的注释）里出现 `needle` 的 `文件:所在函数`，去重、排序。
     fn production_sites(needle: &str) -> Vec<String> {
-        let src_root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src_root = root.join("src");
+        let server_root = root.join("crates/aios-server/src");
         let mut sites = Vec::new();
-        each_rs_file(&src_root, &mut |path, text| {
-            let file = path
-                .strip_prefix(&src_root)
-                .expect("src 之下")
-                .to_string_lossy()
-                .replace('\\', "/");
-            // 这个取值的定义处不算「有人在要」。
-            if file == "fast_model/room_load.rs" {
-                return;
-            }
-            // 整个文件都是测试的模块（父模块里 `#[cfg(test)] mod xxx_tests;` 声明的那种）没有内联测试段
-            // 可截，按文件名认：以 `_tests.rs` 结尾、叫 `tests.rs`，或在 `test/` 目录下。
-            if file.ends_with("_tests.rs")
-                || file.ends_with("/tests.rs")
-                || file.starts_with("test/")
-            {
-                return;
-            }
-            let mut current_fn = String::from("<file>");
-            for line in production_part(text).lines() {
-                let code = line.split("//").next().unwrap_or_default();
-                let trimmed = code.trim_start();
-                let signature = ["pub(crate) ", "pub(super) ", "pub "]
-                    .iter()
-                    .find_map(|prefix| trimmed.strip_prefix(prefix))
-                    .unwrap_or(trimmed);
-                let signature = ["const ", "async ", "unsafe "]
-                    .iter()
-                    .fold(signature, |s, prefix| s.strip_prefix(prefix).unwrap_or(s));
-                if let Some(rest) = signature.strip_prefix("fn ") {
-                    current_fn = rest
-                        .split(|c: char| c == '(' || c == '<')
-                        .next()
-                        .unwrap_or_default()
-                        .to_string();
+        for scan_root in [&src_root, &server_root] {
+            each_rs_file(scan_root, &mut |path, text| {
+                let file = if path.starts_with(&src_root) {
+                    path.strip_prefix(&src_root)
+                        .expect("src 之下")
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                } else {
+                    path.strip_prefix(&root)
+                        .expect("仓库根之下")
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                };
+                if file == "fast_model/room_load.rs" {
+                    return;
                 }
-                if code.contains(needle) {
-                    let site = format!("{file}::{current_fn}");
-                    if !sites.contains(&site) {
-                        sites.push(site);
+                // 整个文件都是测试的模块（父模块里 `#[cfg(test)] mod xxx_tests;` 声明的那种）没有内联测试段
+                // 可截，按文件名认：以 `_tests.rs` 结尾、叫 `tests.rs`、在 `tests/` 或 `test/` 目录下。
+                if file.ends_with("_tests.rs")
+                    || file.ends_with("/tests.rs")
+                    || file.contains("/tests/")
+                    || file.starts_with("test/")
+                {
+                    return;
+                }
+                let mut current_fn = String::from("<file>");
+                for line in production_part(text).lines() {
+                    let code = line.split("//").next().unwrap_or_default();
+                    let trimmed = code.trim_start();
+                    let signature = ["pub(crate) ", "pub(super) ", "pub "]
+                        .iter()
+                        .find_map(|prefix| trimmed.strip_prefix(prefix))
+                        .unwrap_or(trimmed);
+                    let signature = ["const ", "async ", "unsafe "]
+                        .iter()
+                        .fold(signature, |s, prefix| s.strip_prefix(prefix).unwrap_or(s));
+                    if let Some(rest) = signature.strip_prefix("fn ") {
+                        current_fn = rest
+                            .split(|c: char| c == '(' || c == '<')
+                            .next()
+                            .unwrap_or_default()
+                            .to_string();
+                    }
+                    if code.contains(needle) {
+                        let site = format!("{file}::{current_fn}");
+                        if !sites.contains(&site) {
+                            sites.push(site);
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         sites.sort();
         sites
     }
 
     /// 「全部重新生成」只许重新初始化那一条调用链要：启动与任务开工前对齐一旦也要它，每次启动、每个任务开工都
     /// 整份重扫设计文件——不报错，只是慢，而且把缓存变成摆设。新增调用点先确认它确实是「人按下的重新初始化」，
-    /// 再进这张表。
     #[test]
     fn regenerate_is_requested_only_by_the_reinitialize_entry() {
         let needle = ["RoomLoadPolicy::", "Regenerate"].concat();
         assert_eq!(
             production_sites(&needle),
-            vec!["web_service/handlers.rs::run_rooms_rebuild".to_string()],
+            vec!["crates/aios-server/src/handlers/rooms.rs::run_rooms_rebuild".to_string()],
             "要「全部重新生成」的生产调用点变了"
         );
 
-        // 启动入口不接策略参数：「启动只读缓存」由签名保证，不靠调用方自觉。
         let resident = production_part(include_str!("room_resident.rs")).replace("\r\n", "\n");
         let startup = resident
             .split_once("pub(crate) async fn initialize_at_startup(")
             .expect("启动入口")
             .1
             .split_once("\n}\n")
-            .expect("函数总有结尾")
-            .0;
+            .expect("函数总有结尾").0;
         // 签名到行首的右括号为止（参数里的 `impl Fn(&str) -> bool` 也有「) -> 」，不能切在那里）。
         let (signature, body) = startup.split_once("\n) -> ").expect("签名与函数体");
         assert!(
@@ -614,22 +562,18 @@ mod tests {
             body.contains("RoomLoadPolicy::Reuse"),
             "启动入口内部固定读缓存: {body}"
         );
-
-        // 任务开工前对齐传的是读缓存。
         let refresh = resident
             .split_once("pub(crate) async fn refresh_before_task(")
             .expect("开工前对齐")
             .1
             .split_once("\n}\n")
-            .expect("函数总有结尾")
-            .0;
+            .expect("函数总有结尾").0;
         let rebuild = refresh
             .split_once("initialize_file_backed_at_startup(")
             .expect("开工前对齐经装载器换代")
             .1
             .split_once(".await")
-            .expect("调用总有结尾")
-            .0;
+            .expect("调用总有结尾").0;
         assert!(
             rebuild.contains("RoomLoadPolicy::Reuse"),
             "开工前对齐读缓存: {rebuild}"

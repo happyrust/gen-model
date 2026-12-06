@@ -1,28 +1,12 @@
 //! 快照组名 → 站点库身份，在 **compare 这一步**补齐。
-//!
 //! import 做不了这件事：它只读 RVM/ATT，而 RVM 里根本没有 refno，ATT 里也只有
-//! **未命名元素**才带 `NAME:= =ref0/ref1`（命名元素的 NAME 就是名字）。`test_data/rvm/`
-//! 五份基准里只有 `C-IY-1R330-B` 配了 `.att`，其余四份的成员身份全是空的——
-//! 于是「参与判定 0」，对拍等于没跑。重导一次 E3D TTY 补 ATT 是一条路，但身份本来
-//! 就在站点库里，连着库的 compare 自己就能解，不必每加一份基准都回 E3D 跑一趟。
-//!
-//! E3D 的组名只有两种形态，各对应一条解法：
-//!
-//! | 组名 | 解法 |
-//! | --- | --- |
 //! | `/C-IY-1R330-B`（命名元素） | 按 `pe.name` 反查 |
 //! | `BEND 3 of BRANCH /x`（默认命名） | 先把 owner 解成 refno，再取它成员表里第 3 个 BEND |
-//!
 //! 默认命名可以套娃（`BRANCH 1 of PIPE 1 of ZONE /1RX07-LCT`），owner 递归解一层即可。
-//!
 //! 「第 n 个」的次序来自 `pe_owner` 的复合 id `[pe:{owner}, slot]`——`slot` 就是这个成员在
-//! 属主成员表里的位置（`ele_ops::ElementRows::render` 按 `EleData.children` 的顺序编号）。
-//! E3D 的默认命名数的是「同属主、同名词的第几个」，所以按 slot 排序后在同名词子序列里取第 n 个。
-//!
 //! **隐式管段是个例外**：`FTUBE n of BRANCH /x` 在 PDMS 里根本不是元素（管段是两个元件
 //! 之间隐含出来的），站点库里没有它的 `pe` 行，生成侧落在 `tubi_relate` 上。这类解成
 //! [`Resolved::Tube`]，由对拍侧改查 `tubi_relate`。1RX07-LCT 的 159 个成员里 109 个是 FTUB，
-//! 不认它就等于认不出三分之二。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -34,11 +18,9 @@ use surrealdb::engine::any::Any;
 use super::identity::{full_noun_to_short, named_owner_from_desc, parse_default_name};
 
 /// 一次查询里塞多少个 refno。SurrealQL 的长 id 列表解析起来慢，分批更稳
-/// （与 [`super::compare`] 的 `QUERY_CHUNK` 同一个理由与数量级）。
 const QUERY_CHUNK: usize = 200;
 
 /// PDMS 里没有实体元素、只在两个元件之间隐含出来的管段。E3D 默认命名里叫 FTUBE，
-/// 老口径的 TUBE / TUBING 一并收下。
 const IMPLICIT_TUBE_NOUNS: &[&str] = &["FTUB", "TUBI", "TUBE"];
 
 /// 一个组名解出来的身份。
@@ -93,7 +75,6 @@ struct PeRow {
 }
 
 /// 一棵子树的身份索引：名字表 + 按成员序排好的成员表。整棵树一次性读进内存，
-/// 之后所有解析都不再碰库——一个组名一次查询的话，299 个成员就是 299 趟往返。
 #[derive(Debug, Default)]
 pub struct SubtreeIndex {
     elements: HashMap<String, PeElement>,
@@ -131,7 +112,6 @@ impl SubtreeIndex {
 }
 
 /// 从根 refno 出发按 `pe_owner` 广搜整棵子树，顺带把成员序、名字与名词都读回来。
-///
 /// 广搜走 `pe:X<-pe_owner`（属主的入边）——**不要**写成 `WHERE out = pe:X`：
 /// `unique_pe_owner` 的前缀是 `in`，谓词形式用不上索引，会整表扫
 /// （`docs/2026-08-06_pe-owner-uniqueness-fix-audit.md`：778,925 行上 3.83 秒 vs 0.65 毫秒）。
@@ -183,7 +163,6 @@ pub async fn load_subtree(db: &Surreal<Any>, root_refno: &str) -> Result<Subtree
             let noun = row.noun.unwrap_or_default().trim().to_ascii_uppercase();
             if !name.is_empty() {
                 // 同名元素在一个子树里不该出现；真出现了就两个都别信——
-                // 挑一个等于抛硬币，报未解析至少看得见。
                 if index.by_name.insert(name.clone(), refno.clone()).is_some() {
                     index.ambiguous_names.insert(name.clone());
                 }
@@ -196,10 +175,7 @@ pub async fn load_subtree(db: &Surreal<Any>, root_refno: &str) -> Result<Subtree
 }
 
 /// 按名字在整个 dbnum 里找一个元素。
-///
 /// **这是一次全表扫**（`pe` 上没有 name 索引），所以只用在「还不知道根 refno、
-/// 连子树都枚举不了」这一处，一次对拍最多一次。子树装进 [`SubtreeIndex`] 之后
-/// 所有解析都在内存里做。
 pub async fn find_refno_by_name(
     db: &Surreal<Any>,
     dbnum: u32,
@@ -223,7 +199,6 @@ pub async fn find_refno_by_name(
 }
 
 /// 把组名解成身份。命中的结果缓存起来——嵌套的 owner 描述会被重复问到
-/// （一条 BRANCH 下每个成员都要解一遍它的 owner）。
 #[derive(Debug)]
 pub struct Resolver<'a> {
     index: &'a SubtreeIndex,
@@ -269,11 +244,7 @@ impl<'a> Resolver<'a> {
 
         // 成员表里数不出这一个，而它又是管段类名词 → 这是**隐式**管段：PDMS 里两个元件
         // 之间隐含出来的那一段，没有 `pe` 行，生成侧落在 `tubi_relate` 上。
-        //
-        // 顺序不能反过来（先按名词认管段、再查成员表）：`FTUB` 在不少项目里是**真元素**
         // ——AvevaMarineSample 的 1RX07-LCT 就有 109 个 FTUB 的 `pe` 行。先认名词会把它们
-        // 全判成「生成侧缺了 109 根管段」，同时把那 109 个真元素报成「生成侧多出来的」，
-        // 一个身份错配印成两笔账。
         if IMPLICIT_TUBE_NOUNS.contains(&noun.as_str()) {
             return Some((
                 Resolved::Tube {
@@ -287,19 +258,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// 属主成员表里第 `ordinal` 个该名词的成员。
-    ///
-    /// **同一个名词在站点库里有三种拼法，一次只认一种。** 2026-09-15 在 1112 上逐个量过：
-    ///
-    /// | RVM 全称 | `pe.noun` | 规律 |
-    /// | --- | --- | --- |
-    /// | `GWALL` / `CWALL` / `FIXING` / `STWALL` | 原样 | 本来就不超 6 字 |
-    /// | `PLDATUM` / `JLDATUM` | `PLDATU` / `JLDATU` | **截到 6 字** |
-    /// | `FTUBE` / `ELBOW` / `BRANCH` | `FTUB` / `ELBO` / `BRAN` | 字典短名词（4 字为主） |
-    ///
-    /// 只按 `full_noun_to_short`（4 字 + 例外表）数，前两行一个都对不上：1RS-WF03 的
     /// 118 个 `GWALL n of CWALL /…` 与 38 个 `PLDATUM 1 of JLDATUM /…` 就是这么全数
-    /// 解不出来的。三种拼法**按序试**，哪一种在这个属主下有成员就用哪一种数完为止——
-    /// 混在一起数会把序号数歪，所以是「三选一」不是「都要」。
     fn nth_child_of_noun(&self, owner: &str, noun_full: &str, ordinal: usize) -> Option<String> {
         let full = noun_full.to_ascii_uppercase();
         let six: String = full.chars().take(6).collect();
@@ -361,10 +320,7 @@ mod tests {
     fn element(refno: &str, name: &str, noun: &str) -> (String, PeElement) {
         (
             refno.to_string(),
-            PeElement {
-                name: name.to_string(),
-                noun: noun.to_string(),
-            },
+            PeElement { name: name.to_string(), noun: noun.to_string(), },
         )
     }
 
@@ -415,8 +371,6 @@ mod tests {
         assert_eq!(resolver.resolve("/NOT-THERE"), None);
     }
 
-    /// 默认命名数的是「同属主、同名词的第几个」，不是成员表里的第几个：
-    /// 成员序是 BEND / FLAN / BEND / VALV，所以 `BEND 2` 是第三个成员。
     #[test]
     fn a_default_name_counts_within_its_noun_in_member_order() {
         let index = fixture();
@@ -443,7 +397,6 @@ mod tests {
         );
     }
 
-    /// owner 描述本身是默认命名时要再剥一层（E3D 的 owner 链可以套好几层）。
     #[test]
     fn nested_owner_descriptions_peel_one_layer_at_a_time() {
         let index = fixture();
@@ -464,11 +417,7 @@ mod tests {
         );
     }
 
-    /// 管段类名词先当**真元素**查成员表，查不到才当隐式管段。
-    ///
     /// 反过来会两头错：AvevaMarineSample 的 1RX07-LCT 有 109 个 FTUB 的真 `pe` 行，
-    /// 先按名词认管段会把它们全判成「生成侧缺了 109 根管段」，同时把那 109 个真元素
-    /// 报成「生成侧多出来的」——一个身份错配印成两笔账（2026-09-15 实测）。
     #[test]
     fn a_tube_noun_is_an_element_when_the_member_table_has_one() {
         let mut index = fixture();
@@ -507,7 +456,6 @@ mod tests {
         );
     }
 
-    /// 站点库里一个管段元素都没有时，整批都按隐式管段解（老口径的 TUBE 一并收下）。
     #[test]
     fn implicit_tubes_resolve_to_a_branch_and_an_ordinal_not_an_element() {
         let index = fixture();
@@ -535,8 +483,6 @@ mod tests {
         );
     }
 
-    /// 三种拼法都认，一次只认一种：全称（`GWALL`）、截 6 字（`PLDATUM` → `PLDATU`）、
-    /// 字典短名词（`FTUBE` → `FTUB`）。2026-09-15 在 1112 上逐个量过，三种都真实存在。
     #[test]
     fn a_noun_capped_at_six_characters_still_resolves() {
         let mut index = fixture();
@@ -570,9 +516,7 @@ mod tests {
         );
     }
 
-    /// 站点库里存的名词可能是**全称**（1112 的 CWALL 下实测是 GWALL / STWALL / WALL），
     /// 截成 4 字的 GWAL / STWA 一个都对不上——1RS-WF03 的 118 个 `GWALL n of CWALL /…`
-    /// 就是这么全数解不出来的。三种拼法都认，但一次只认一种。
     #[test]
     fn a_noun_stored_in_full_resolves_just_like_a_shortened_one() {
         let mut index = fixture();
@@ -612,7 +556,6 @@ mod tests {
             None,
             "全称这一拼法只有两个，数不出第 3 个就是没有——不许换个拼法再数一遍"
         );
-        // 短名词那一侧照旧（BEND 在夹具里存的就是 4 字）。
         assert_eq!(
             resolver.resolve("BEND 1 of BRANCH 1 of PIPE 1 of ZONE /1RX07-LCT"),
             Some((
@@ -622,7 +565,6 @@ mod tests {
         );
     }
 
-    /// 同名元素两份时两个都不信：挑一个等于抛硬币，报未解析至少看得见。
     #[test]
     fn an_ambiguous_name_resolves_to_nothing() {
         let mut index = fixture();
@@ -636,7 +578,6 @@ mod tests {
         );
     }
 
-    /// 环形 owner 描述不能把解析器转死。
     #[test]
     fn a_self_referencing_owner_terminates() {
         let index = SubtreeIndex::default();
@@ -645,11 +586,8 @@ mod tests {
     }
 
     /// 广搜必须走图形式 `pe:X<-pe_owner`，不许退回谓词。
-    ///
     /// `unique_pe_owner` 的前缀是 `in`，`WHERE out = Y` 用不上它：
-    /// `docs/2026-08-06_pe-owner-uniqueness-fix-audit.md` 实测 778,925 行的表上
     /// `Iterate Table` / 3.83 秒，走索引的形式 0.65 毫秒。广搜每层每个属主各发一次，
-    /// 写错这一句就是一次对拍把整张边表扫上几十遍。
     #[test]
     fn the_subtree_walk_goes_through_the_indexed_edge_form() {
         let body = include_str!("resolve.rs")
@@ -657,8 +595,7 @@ mod tests {
             .expect("广搜入口还在")
             .1
             .split_once("\npub async fn find_refno_by_name(")
-            .expect("广搜的边界")
-            .0;
+            .expect("广搜的边界").0;
         assert!(body.contains("<-pe_owner"), "必须走图形式");
         assert!(!body.contains("WHERE out"), "不许退回 out 谓词: {body}");
         assert_eq!(pe_key("24384/22404"), "pe:24384_22404");

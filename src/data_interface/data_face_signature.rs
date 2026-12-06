@@ -23,11 +23,7 @@ enum ClaimDecision {
     RefuseMismatch,
 }
 
-fn legacy_ingest_evidence(
-    has_applied: bool,
-    has_attributes: bool,
-    has_model_projection: bool,
-) -> bool {
+fn legacy_ingest_evidence(has_applied: bool, has_attributes: bool, has_model_projection: bool) -> bool {
     has_applied || (has_attributes && has_model_projection)
 }
 
@@ -46,10 +42,7 @@ fn decide_claim(
     }
 }
 
-pub async fn validate_or_claim(
-    project: &str,
-    namespace: &str,
-) -> anyhow::Result<DataFaceSignature> {
+pub async fn validate_or_claim(project: &str, namespace: &str) -> anyhow::Result<DataFaceSignature> {
     let expected = DataFaceSignature {
         project: project.to_owned(),
         namespace: namespace.to_owned(),
@@ -95,7 +88,6 @@ pub async fn validate_or_claim(
     let nonempty = !pe.is_empty() || !watermarks.is_empty();
     // 旧版本还没有水位表时，`pe` 与模型投影同时存在就是一份可识别的 ingest 库；
     // 后续 `ensure_increment_state_storage` 会从 `pe.sesno` 建表播种，两枚水位再由
-    // 启动模型对账统一。只有其中一面仍属来源不明，继续拒绝自动认领。
     let has_legacy_ingest_evidence = legacy_ingest_evidence(
         !applied.is_empty(),
         !pe.is_empty(),
@@ -149,26 +141,11 @@ mod tests {
 
     #[test]
     fn claim_matrix_is_fail_closed() {
-        assert_eq!(
-            decide_claim(None, false, false, false),
-            ClaimDecision::ClaimEmpty
-        );
-        assert_eq!(
-            decide_claim(None, true, true, true),
-            ClaimDecision::ClaimLegacyIngest
-        );
-        assert_eq!(
-            decide_claim(None, true, false, false),
-            ClaimDecision::RefuseAmbiguous
-        );
-        assert_eq!(
-            decide_claim(Some(false), true, true, true),
-            ClaimDecision::RefuseMismatch
-        );
-        assert_eq!(
-            decide_claim(Some(true), true, false, false),
-            ClaimDecision::UseExisting
-        );
+        assert_eq!(decide_claim(None, false, false, false), ClaimDecision::ClaimEmpty);
+        assert_eq!(decide_claim(None, true, true, true), ClaimDecision::ClaimLegacyIngest);
+        assert_eq!(decide_claim(None, true, false, false), ClaimDecision::RefuseAmbiguous);
+        assert_eq!(decide_claim(Some(false), true, true, true), ClaimDecision::RefuseMismatch);
+        assert_eq!(decide_claim(Some(true), true, false, false), ClaimDecision::UseExisting);
         assert!(legacy_ingest_evidence(false, true, true));
         assert!(legacy_ingest_evidence(true, false, false));
         assert!(!legacy_ingest_evidence(false, true, false));

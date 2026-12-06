@@ -1,22 +1,9 @@
 //! 第 6–8 步：实时历史几何查询的编排（design §1.2 第 3–8 步）。
-//!
 //! 一次请求的固定顺序（前一步失败不再做后一步，Requirement 6.16）：
-//!
-//! 1. 会话解析：`sesno` 选择器校验它在会话链上；`time` 选择器在该单元「仅自身」版本表上
-//!    按链序规则（[`resolve_parsed_at_rows`](crate::fast_model::time_resolve::resolve_parsed_at_rows)）
-//!    解析成 `(sesno, session_time)`。两条路都要那张版本表，所以先取它一次：`unit_noun` 用来判
-//!    `NOT_A_DELIVERY_UNIT_ROOT`，行集用来在根不在索引时判 [`classify_absent`]。
 //! 2. 源文件集指纹 → 结果缓存。命中不占并发名额；`If-None-Match` 含命中的 `geometryKey` 回
-//!    `NotModified`，否则回 `Body`（Requirement 7.3）。
-//! 3. 并发闸：满则 `Busy`（503 + `Retry-After`），不计命中 / 未命中（7.1）。
 //! 4. `spawn_blocking` 跑 [`RealtimeCalculator::compute`]，permit 随闭包进阻塞线程，计算真停下
-//!    才归还名额。
 //! 5. 超时（`model_history_query_timeout_secs`）：置位 [`CancelToken`] 并回 `Timeout`；阻塞线程
-//!    在下一个检查点退出（Requirement 6.9）。
 //! 6. 只写 200 进缓存，再按 `If-None-Match` 决定 304 / 200（Requirement 6.17、7.2、7.7）。
-//!
-//! 整条路不建任务、不碰 [`HistoricalModelStore`](crate::fast_model::historical_model::HistoricalModelStore)、
-//! 不写投影存储（Requirement 6.12）。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,9 +15,7 @@ use crate::fast_model::historical_model::{
     HistoricalModelError, MAX_HISTORY_ELEMENTS, instance_json, source_service, tube_json,
 };
 use crate::fast_model::realtime_history::absent::{AbsentKind, classify_absent};
-use crate::fast_model::realtime_history::cache::{
-    CachedHistoryResponse, RealtimeCacheKey, RealtimeResultCache,
-};
+use crate::fast_model::realtime_history::cache::{ CachedHistoryResponse, RealtimeCacheKey, RealtimeResultCache, };
 use crate::fast_model::realtime_history::digest::{geometry_digest, source_set_fingerprint};
 use crate::fast_model::realtime_history::gate::{GateBusy, RealtimeGate};
 use crate::fast_model::realtime_history::validate::{
@@ -54,11 +39,7 @@ pub enum RealtimeOutcome {
     /// 200：已序列化的体与头部。
     Body(Arc<CachedHistoryResponse>),
     /// 304：摘要相同，调用方复用已装入的那份几何。
-    NotModified {
-        sesno: u32,
-        session_time: Option<String>,
-        geometry_key: String,
-    },
+    NotModified { sesno: u32, session_time: Option<String>, geometry_key: String, },
     /// 503：并发闸满，`retry_after_secs` 给 `Retry-After`。
     Busy(GateBusy),
 }
@@ -74,12 +55,7 @@ pub struct RealtimeError {
 
 impl RealtimeError {
     fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            code,
-            message: message.into(),
-            detail: None,
-        }
+        Self { status, code, message: message.into(), detail: None, }
     }
 
     fn with_detail(mut self, detail: Value) -> Self {
@@ -88,31 +64,16 @@ impl RealtimeError {
     }
 
     /// 请求被取消（客户端断开或超时）：handler 通常已经丢弃了 future，走到这里说明
-    /// 取消是在返回路径上才被观察到的。回 504 与超时同码，调用方不必分辨。
-    fn cancelled() -> Self {
-        Self::new(
-            504,
-            "HISTORY_QUERY_TIMEOUT",
-            "query cancelled before it finished",
-        )
-    }
+    fn cancelled() -> Self { Self::new(504, "HISTORY_QUERY_TIMEOUT", "query cancelled before it finished") }
 
     fn timed_out(secs: u64) -> Self {
-        Self::new(
-            504,
-            "HISTORY_QUERY_TIMEOUT",
-            format!("query exceeded {secs} seconds"),
-        )
+        Self::new(504, "HISTORY_QUERY_TIMEOUT", format!("query exceeded {secs} seconds"))
     }
 }
 
 impl From<RequestError> for RealtimeError {
     fn from(error: RequestError) -> Self {
-        Self::new(
-            error.status() as u16,
-            error.code(),
-            error.message().to_string(),
-        )
+        Self::new(error.status() as u16, error.code(), error.message().to_string())
         .with_detail(error.detail())
     }
 }
@@ -172,13 +133,9 @@ pub struct ComputedGeometry {
 
 /// 实时几何的计算器。真实现包 [`E3dModelService::realtime_compute_source`] 与
 /// [`project_historical_records`]；测试注入假实现（Requirement 6.6–6.8）。
-///
 /// 实现必须是可跨线程的：编排在 `spawn_blocking` 里调它。
 pub trait RealtimeCalculator: Send + Sync {
     /// 同步阻塞：冷输入要扫索引、建 `DbSet`，求值要三角化。
-    ///
-    /// 取消时返回 [`RealtimeError`] 的 504；超元素上限回 413；根不在索引回 404 并带
-    /// `detail.reason`（`not-yet` / `deleted`）。
     fn compute(
         &self,
         dbnum: u32,
@@ -189,9 +146,7 @@ pub trait RealtimeCalculator: Send + Sync {
 }
 
 /// 生产实现：与 Legacy 快照路共用 `realtime_compute_source` + `project_historical_records`。
-///
 /// 网格写入不加锁：`ensure_mesh_file` 是内容寻址 + 同目录临时文件 + `hard_link` 原子发布，
-/// 与生成并发写同一 `mesh_id` 也安全（`docs/verification/model-version-timeline-scrub/phase1-mesh-write-safety.md`）。
 pub struct ServiceCalculator;
 
 impl RealtimeCalculator for ServiceCalculator {
@@ -235,11 +190,7 @@ impl RealtimeCalculator for ServiceCalculator {
                 {
                     return Err(RealtimeError::cancelled());
                 }
-                return Err(RealtimeError::new(
-                    500,
-                    "GEOMETRY_GENERATION_FAILED",
-                    format!("{error:#}"),
-                ));
+                return Err(RealtimeError::new(500, "GEOMETRY_GENERATION_FAILED", format!("{error:#}")));
             }
         };
 
@@ -265,7 +216,6 @@ impl RealtimeCalculator for ServiceCalculator {
         }
         sort_and_dedup(&mut instances);
         sort_and_dedup(&mut tubes);
-
         let _elapsed = started.elapsed();
         Ok(ComputedGeometry {
             instances,
@@ -327,10 +277,7 @@ struct UnitVersionRows {
 }
 
 /// 取全表：`unit_versions` 一次最多 5000 行，截断时按 `since_sesno` 翻页续取。
-fn unit_version_rows(
-    dbnum: u32,
-    unit: e3d_io::refno::RefNo,
-) -> Result<UnitVersionRows, RealtimeError> {
+fn unit_version_rows(dbnum: u32, unit: e3d_io::refno::RefNo) -> Result<UnitVersionRows, RealtimeError> {
     const PAGE: usize = 5000;
     let mut all = Vec::new();
     let mut since: Option<u32> = None;
@@ -355,9 +302,7 @@ fn unit_version_rows(
 }
 
 /// 按 `(source_refno, id)` 排序，同 `id` 只留**最后**一条（与投影存储「后写覆盖先写」的语义一致）。
-///
 /// `Vec::dedup_by` 留的是先出现的那条，所以从后往前扫一遍记已见 id 再翻转回来：排序是稳定的，
-/// 同 id 的相对顺序仍是产出顺序，翻转后第一条就是原来最后写入的那条。
 fn sort_and_dedup(rows: &mut Vec<Value>) {
     let key_of = |row: &Value| {
         (
@@ -386,9 +331,6 @@ fn sort_and_dedup(rows: &mut Vec<Value>) {
 }
 
 /// 编排状态：闸、结果缓存、超时与计算器。
-///
-/// 生产走 [`RealtimeHistoryState::global`]（各项取配置），测试用 [`RealtimeHistoryState::new`]
-/// 注入假计算器与可控时钟。
 pub struct RealtimeHistoryState {
     gate: RealtimeGate,
     cache: Arc<RealtimeResultCache>,
@@ -403,12 +345,7 @@ impl RealtimeHistoryState {
         timeout: Duration,
         calculator: Arc<dyn RealtimeCalculator>,
     ) -> Self {
-        Self {
-            gate,
-            cache,
-            timeout,
-            calculator,
-        }
+        Self { gate, cache, timeout, calculator, }
     }
 
     /// 进程内共享的那一份（路由与 `/health` 共用同一道闸、同一张缓存）。
@@ -424,17 +361,11 @@ impl RealtimeHistoryState {
         })
     }
 
-    pub fn gate(&self) -> &RealtimeGate {
-        &self.gate
-    }
+    pub fn gate(&self) -> &RealtimeGate { &self.gate }
 
-    pub fn cache(&self) -> &RealtimeResultCache {
-        &self.cache
-    }
+    pub fn cache(&self) -> &RealtimeResultCache { &self.cache }
 
-    pub fn timeout_secs(&self) -> u64 {
-        self.timeout.as_secs()
-    }
+    pub fn timeout_secs(&self) -> u64 { self.timeout.as_secs() }
 }
 
 /// 入口：`GET /api/v1/model/history/geometry` 的编排。
@@ -468,12 +399,7 @@ pub async fn query_realtime_with(
         .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?;
     let fingerprint = source_set_fingerprint(&source_file)
         .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?;
-    let key = RealtimeCacheKey {
-        dbnum,
-        unit: (unit.word0, unit.word1),
-        sesno,
-        fingerprint: fingerprint.clone(),
-    };
+    let key = RealtimeCacheKey { dbnum, unit: (unit.word0, unit.word1), sesno, fingerprint: fingerprint.clone(), };
     if let Some(cached) = state.cache.get(&key) {
         return Ok(if matches_key(&req.if_none_match, &cached.geometry_key) {
             RealtimeOutcome::NotModified {
@@ -511,11 +437,7 @@ pub async fn query_realtime_with(
         }
     };
     let computed = joined.map_err(|error| {
-        RealtimeError::new(
-            500,
-            "internal",
-            format!("实时历史计算线程异常退出: {error}"),
-        )
+        RealtimeError::new(500, "internal", format!("实时历史计算线程异常退出: {error}"))
     })??;
     if cancel.is_cancelled() {
         return Err(RealtimeError::cancelled());
@@ -539,32 +461,20 @@ pub async fn query_realtime_with(
         },
     }))
     .map_err(|error| RealtimeError::new(500, "internal", format!("响应序列化失败: {error}")))?;
-    let cached = Arc::new(CachedHistoryResponse::new(
-        sesno,
-        session_time.clone(),
-        geometry_key.clone(),
-        body,
-    ));
+    let cached = Arc::new(CachedHistoryResponse::new(sesno, session_time.clone(), geometry_key.clone(), body));
     state.cache.insert(key, 200, Arc::clone(&cached));
     Ok(if matches_key(&req.if_none_match, &geometry_key) {
-        RealtimeOutcome::NotModified {
-            sesno,
-            session_time,
-            geometry_key,
-        }
+        RealtimeOutcome::NotModified { sesno, session_time, geometry_key, }
     } else {
         RealtimeOutcome::Body(cached)
     })
 }
 
-fn configured_unit_types() -> Vec<String> {
-    crate::data_interface::generation_root::configured_delivery_unit_types()
-}
+fn configured_unit_types() -> Vec<String> { crate::data_interface::generation_root::configured_delivery_unit_types() }
 
 /// `If-None-Match` 是否命中这个 `geometryKey`（已去引号、去 `W/`）。
-///
 /// `pub(crate)`：handler 层用它做 `If-None-Match` 一致性的属性测试（Property 38）。
-pub(crate) fn matches_key(candidates: &[String], geometry_key: &str) -> bool {
+pub fn matches_key(candidates: &[String], geometry_key: &str) -> bool {
     candidates
         .iter()
         .any(|candidate| candidate == geometry_key || candidate == "*")
@@ -582,11 +492,7 @@ fn resolve_session(
                 .iter()
                 .find(|row| row.sesno == *sesno)
                 .ok_or_else(|| {
-                    RealtimeError::new(
-                        404,
-                        "SESSION_NOT_FOUND",
-                        format!("会话 {sesno} 不在该单元的版本表上"),
-                    )
+                    RealtimeError::new(404, "SESSION_NOT_FOUND", format!("会话 {sesno} 不在该单元的版本表上"))
                 })?;
             Ok((row.sesno, row.session_time.clone()))
         }
@@ -612,9 +518,6 @@ fn resolve_session(
 }
 
 /// 时间点解析失败在 HTTP 上的状态码（Requirement 8.3、8.6、8.10）。
-///
-/// `node/versions/resolve` 用同一张映射（Property 32「两条路由的时间解析一致」）：
-/// 两条路由对同一张表同一时间点给出同一个 sesno，失败时错误码也相同。
 pub fn resolve_error_status(error: ResolveError) -> u16 {
     match error {
         ResolveError::InvalidFormat => 400,
@@ -647,7 +550,6 @@ mod tests {
     use super::*;
     use crate::fast_model::realtime_history::validate::RealtimeQueryParams;
 
-    /// 假计算器：按 `(sesno)` 返回固定行，可注入延迟、取消与错误。
     struct FakeCalculator {
         calls: AtomicUsize,
         rows: Mutex<Vec<(u32, usize)>>,
@@ -656,11 +558,7 @@ mod tests {
 
     impl FakeCalculator {
         fn new() -> Arc<Self> {
-            Arc::new(Self {
-                calls: AtomicUsize::new(0),
-                rows: Mutex::new(Vec::new()),
-                fail: Mutex::new(None),
-            })
+            Arc::new(Self { calls: AtomicUsize::new(0), rows: Mutex::new(Vec::new()), fail: Mutex::new(None), })
         }
     }
 
@@ -689,7 +587,6 @@ mod tests {
         }
     }
 
-    /// 把版本表与源文件都换掉的注入点：这里只验证编排顺序，不碰真库。
     #[test]
     fn dedup_keeps_the_last_row_for_the_same_id() {
         let mut rows = vec![
@@ -729,11 +626,7 @@ mod tests {
     #[test]
     fn absent_kind_maps_to_status_and_reason_detail() {
         use crate::fast_model::unit_versions::{UnitVersion, UnitVersionImpact};
-        let rows = vec![UnitVersion {
-            sesno: 10,
-            session_time: None,
-            impact_kind: UnitVersionImpact::Tombstone,
-        }];
+        let rows = vec![UnitVersion { sesno: 10, session_time: None, impact_kind: UnitVersionImpact::Tombstone, }];
         let kind = classify_absent(&rows, 20);
         assert_eq!(kind.status(), 404);
         assert_eq!(kind.reason().map(|reason| reason.as_str()), Some("deleted"));
@@ -741,22 +634,11 @@ mod tests {
 
     #[test]
     fn health_section_reports_cache_gate_and_input_cache() {
-        // 只验证形状与取值来源：全局状态的读数与配置一致，且字段名与 design §1.8 对齐。
         let state = RealtimeHistoryState::global();
         let stats = state.cache().stats();
-        assert_eq!(
-            stats.capacity,
-            crate::options::model_history_realtime_cache()
-        );
-        assert_eq!(
-            state.gate().limit(),
-            crate::options::model_history_realtime_concurrency()
-        );
-        assert_eq!(
-            state.timeout_secs(),
-            crate::options::model_history_query_timeout_secs() as u64
-        );
-        // 没有在跑的计算时，闸的读数就是 0；并发上限与配置一致。
+        assert_eq!(stats.capacity, crate::options::model_history_realtime_cache());
+        assert_eq!(state.gate().limit(), crate::options::model_history_realtime_concurrency());
+        assert_eq!(state.timeout_secs(), crate::options::model_history_query_timeout_secs() as u64);
         assert!(state.gate().in_flight() <= state.gate().limit());
     }
 
@@ -764,16 +646,10 @@ mod tests {
     fn fake_calculator_counts_calls() {
         let fake = FakeCalculator::new();
         let cancel = CancelToken::new();
-        let computed = fake
-            .compute(8000, e3d_io::refno::RefNo::new(1, 2), 7, &cancel)
-            .expect("computed");
+        let computed = fake.compute(8000, e3d_io::refno::RefNo::new(1, 2), 7, &cancel).expect("computed");
         assert_eq!(computed.visited, 3);
         assert_eq!(fake.calls.load(Ordering::Relaxed), 1);
     }
-
-    // 例子测试（tasks.md 6.10）：错误码与 HTTP 状态的映射表。需要真库的那几条
-    // （`SESSION_NOT_FOUND`、`NOT_A_DELIVERY_UNIT_ROOT`、413、`REFNO_NOT_IN_CHAIN`）由 W4 的
-    // `scripts/verify/realtime-history-smoke.ps1` 走 HTTP 覆盖。
 
     #[test]
     fn unit_versions_errors_map_to_the_documented_status_codes() {
@@ -789,11 +665,7 @@ mod tests {
             ("SOMETHING_NEW", 500),
         ];
         for (code, want) in cases {
-            let error = UnitVersionsError {
-                code,
-                message: format!("{code} 的说明"),
-                detail: None,
-            };
+            let error = UnitVersionsError { code, message: format!("{code} 的说明"), detail: None, };
             let mapped: RealtimeError = error.into();
             assert_eq!(mapped.status, want, "{code}");
             assert_eq!(mapped.code, code);
@@ -824,16 +696,11 @@ mod tests {
         }
     }
 
-    /// 时间点解析失败在两条路由上的状态与错误码必须一致（Requirement 8.3、8.6、8.10）。
     #[test]
     fn resolve_errors_share_one_mapping_for_both_routes() {
         for (error, status, code) in [
             (ResolveError::InvalidFormat, 400u16, "INVALID_SELECTOR"),
-            (
-                ResolveError::BeforeOldest,
-                422,
-                "TIME_BEFORE_OLDEST_SESSION",
-            ),
+            (ResolveError::BeforeOldest, 422, "TIME_BEFORE_OLDEST_SESSION"),
             (ResolveError::NoResolvable, 422, "NO_RESOLVABLE_SESSION"),
         ] {
             assert_eq!(resolve_error_status(error), status, "{error:?}");
@@ -841,7 +708,6 @@ mod tests {
         }
     }
 
-    /// `Retry-After` 与忙拒绝的 `detail` 取值一致（Requirement 7.1）。
     #[test]
     fn busy_outcome_carries_the_gate_numbers() {
         let gate = RealtimeGate::new(1);
@@ -850,24 +716,14 @@ mod tests {
         assert_eq!(busy.in_flight, 1);
         assert_eq!(busy.limit, 1);
         assert!((1..=5).contains(&busy.retry_after_secs));
-        assert_eq!(
-            busy.retry_after_secs,
-            crate::fast_model::realtime_history::retry_after_secs(busy.in_flight, busy.limit)
-        );
+        assert_eq!(busy.retry_after_secs, crate::fast_model::realtime_history::retry_after_secs(busy.in_flight, busy.limit));
     }
 
-    /// 超时与取消都归 504 `HISTORY_QUERY_TIMEOUT`，调用方不必分辨（Requirement 6.9、6.14）。
     #[test]
     fn timeout_and_cancel_share_the_504_code() {
         let timed_out = RealtimeError::timed_out(1);
-        assert_eq!(
-            (timed_out.status, timed_out.code),
-            (504, "HISTORY_QUERY_TIMEOUT")
-        );
+        assert_eq!((timed_out.status, timed_out.code), (504, "HISTORY_QUERY_TIMEOUT"));
         let cancelled = RealtimeError::cancelled();
-        assert_eq!(
-            (cancelled.status, cancelled.code),
-            (504, "HISTORY_QUERY_TIMEOUT")
-        );
+        assert_eq!((cancelled.status, cancelled.code), (504, "HISTORY_QUERY_TIMEOUT"));
     }
 }

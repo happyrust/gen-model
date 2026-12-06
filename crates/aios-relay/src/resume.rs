@@ -1,5 +1,4 @@
 //! 启动自恢复（规范 8.1.14）。
-//!
 //! 进程起来后由 [`spawn`] 起一个任务：读 `paths.config`（`relay.toml`）和 `paths.state`
 //! （`state.json`）。`state::resume_decision` 不该拉就记 `skipped` 并返回。该拉就
 //! `relay::start`，成功记 `done`（不写 `state.json`，意图已经是 active）。失败记 `retrying`
@@ -44,13 +43,7 @@ pub struct ResumeSnapshot {
 
 impl Default for ResumeSnapshot {
     fn default() -> Self {
-        Self {
-            state: ResumeState::Idle,
-            attempts: 0,
-            reason: None,
-            last_error: None,
-            updated_at: None,
-        }
+        Self { state: ResumeState::Idle, attempts: 0, reason: None, last_error: None, updated_at: None, }
     }
 }
 
@@ -94,8 +87,7 @@ fn read_config(paths: &RelayPaths) -> Result<RelayConfig, String> {
         let detail = errors
             .iter()
             .map(|error| format!("{}: {}", error.field, error.reason))
-            .collect::<Vec<_>>()
-            .join("; ");
+            .collect::<Vec<_>>().join("; ");
         format!("config_invalid: {detail}")
     })
 }
@@ -182,7 +174,6 @@ async fn run(hooks: ResumeHooks) {
                 }
             }
         };
-
         match step_result {
             Ok(()) => {
                 log::info!("[relay-resume] 进程重启后已按 relay.toml 自动拉起中继（第 {attempts} 次尝试）");
@@ -197,10 +188,7 @@ async fn run(hooks: ResumeHooks) {
             }
             Err(error) => {
                 let summary = super::text::truncate_summary(&error);
-                log::warn!(
-                    "[relay-resume] 自动拉起中继失败（第 {attempts} 次），{}s 后重试: {summary}",
-                    RETRY_INTERVAL.as_secs()
-                );
+                log::warn!("[relay-resume] 自动拉起中继失败（第 {attempts} 次），{}s 后重试: {summary}", RETRY_INTERVAL.as_secs());
                 set(ResumeSnapshot {
                     state: ResumeState::Retrying,
                     attempts,
@@ -258,10 +246,7 @@ advertise_base = "http://127.0.0.1:9099"
             plan(Err("config_invalid: group_id".into()), Some(Intent::Active), false, "SCB"),
             Plan::Retry(error) if error.contains("config_invalid")
         ));
-        assert!(matches!(
-            plan(Err("config_missing".into()), Some(Intent::Active), true, "SCB"),
-            Plan::Retry(_)
-        ));
+        assert!(matches!(plan(Err("config_missing".into()), Some(Intent::Active), true, "SCB"), Plan::Retry(_)));
     }
 
     #[test]
@@ -271,10 +256,7 @@ advertise_base = "http://127.0.0.1:9099"
             plan(Ok(config.clone()), Some(Intent::Stopped), false, "SCB"),
             Plan::Skip(reason) if reason == "intent_stopped"
         ));
-        assert!(matches!(
-            plan(Ok(config.clone()), None, false, "SCB"),
-            Plan::Skip(reason) if reason == "intent_never"
-        ));
+        assert!(matches!(plan(Ok(config.clone()), None, false, "SCB"), Plan::Skip(reason) if reason == "intent_never"));
         assert!(matches!(
             plan(Ok(config.clone()), Some(Intent::Active), true, "SCB"),
             Plan::Skip(reason) if reason == "already_active"
@@ -311,17 +293,9 @@ advertise_base = "http://127.0.0.1:9099"
             updated_at: None,
         };
         let value = serde_json::to_value(&snap).expect("可序列化");
-        let mut keys: Vec<&str> = value
-            .as_object()
-            .expect("对象")
-            .keys()
-            .map(String::as_str)
-            .collect();
+        let mut keys: Vec<&str> = value.as_object().expect("对象").keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec!["attempts", "last_error", "reason", "state", "updated_at"]
-        );
+        assert_eq!(keys, vec!["attempts", "last_error", "reason", "state", "updated_at"]);
         assert_eq!(value["state"], "retrying");
         assert_eq!(value["attempts"], 2);
         assert_eq!(value["last_error"], "boom");
@@ -345,9 +319,6 @@ advertise_base = "http://127.0.0.1:9099"
         assert!(finished.is_ok(), "project_mismatch 应当直接 Skip 返回，不应进入重试循环");
         let snap = snapshot();
         assert_eq!(snap.state, ResumeState::Skipped);
-        assert!(
-            snap.reason.as_deref().unwrap_or("").contains("project_mismatch"),
-            "{snap:?}"
-        );
+        assert!(snap.reason.as_deref().unwrap_or("").contains("project_mismatch"), "{snap:?}");
     }
 }

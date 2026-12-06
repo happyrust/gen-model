@@ -1,15 +1,6 @@
 //! `GET /api/v1/spatial/pipe-clearance`（plant3d-web #61）：两条 BRAN 的**直管身**之间的解析外表面净距。
-//!
 //! **几何**：直管身是圆柱，轴线取 [`crate::mbd::branch_query`] 的隐式管身 `TUBI`（refno `A~B`，到达 → 离开），
 //! 半径取这一段**自己的**外径 / 2 + 保温厚（调用方给的；成员序里没有保温，缺省不扣、`insulation_mm: null`）。
-//! 两段轴线的最近点对用 f64 解析求（Ericson 的线段–线段最近点），距离 = 轴距 − 两侧有效半径。
-//!
-//! **什么时候是精确的**：线段 + 半径是胶囊体，圆柱 ⊂ 胶囊。两侧见证点都落在真圆柱上（连线同时垂直于两条
-//! 轴——内部最近点必然如此，端点处只有连线恰好垂直于轴时才是）时，胶囊距离就是圆柱距离，标
-//! `exact-analytic`；否则最近点在管端的半球帽上，真实距离只会更大，标 `approximate-capsule` 并出声。
-//!
-//! **相交**：轴距小于两侧半径和时 `intersects: true`、`distance_mm: 0`、`penetration_mm` = 半径和 − 轴距，
-//! 不回无说明的负距离。弯头 / 管件的到达 → 离开是弦不是轴，不参与（计数进 warnings）。
 
 use std::str::FromStr;
 
@@ -78,9 +69,7 @@ fn parse_insulation(name: &str, raw: Option<&str>) -> Result<Option<f32>, String
     };
     let value = parse_f32(name, text)?;
     if !(0.0..=MAX_INSULATION_MM).contains(&value) {
-        return Err(format!(
-            "{name} 必须在 [0, {MAX_INSULATION_MM}] mm 之内（收到 {text}）"
-        ));
+        return Err(format!("{name} 必须在 [0, {MAX_INSULATION_MM}] mm 之内（收到 {text}）"));
     }
     Ok(Some(value))
 }
@@ -106,14 +95,8 @@ impl PipeClearanceParams {
             target,
             source_segment: parse_segment(raw.source_segment.as_deref()),
             target_segment: parse_segment(raw.target_segment.as_deref()),
-            source_insulation_mm: parse_insulation(
-                "source_insulation_mm",
-                raw.source_insulation_mm.as_deref(),
-            )?,
-            target_insulation_mm: parse_insulation(
-                "target_insulation_mm",
-                raw.target_insulation_mm.as_deref(),
-            )?,
+            source_insulation_mm: parse_insulation("source_insulation_mm", raw.source_insulation_mm.as_deref())?,
+            target_insulation_mm: parse_insulation("target_insulation_mm", raw.target_insulation_mm.as_deref())?,
             debug: parse_flag("debug", raw.debug.as_deref(), false)?,
         })
     }
@@ -133,7 +116,6 @@ pub struct StraightPipe {
 }
 
 /// 从成员序挑直管身：只认隐式管身（refno 含 `~`），且要有有限、正的外径与非零长度。
-/// `only` 给了就只留那一段；没找到它在 warnings 里说。
 pub fn straight_pipes(
     result: &BranchQueryResult,
     only: Option<&str>,
@@ -190,7 +172,6 @@ pub fn straight_pipes(
 }
 
 /// 两条线段的最近点参数 `(s, t)`（Ericson, *Real-Time Collision Detection* §5.1.9）。
-/// 两线平行且投影有重叠时取重叠区间的中点，让见证点落在两管真正并行的那一截上，而不是永远在端点。
 pub fn segment_closest_params(p0: DVec3, p1: DVec3, q0: DVec3, q1: DVec3) -> (f64, f64) {
     let d1 = p1 - p0;
     let d2 = q1 - q0;
@@ -291,12 +272,7 @@ pub fn pipe_pair(
     let axis_distance = source_axis_point.distance(target_axis_point);
     let source_radius = source.outside_diameter_mm * 0.5 + source_insulation_mm;
     let target_radius = target.outside_diameter_mm * 0.5 + target_insulation_mm;
-    let direction = connecting_direction(
-        source_axis_point,
-        target_axis_point,
-        source_axis,
-        target_axis,
-    );
+    let direction = connecting_direction(source_axis_point, target_axis_point, source_axis, target_axis);
     let clearance = axis_distance - source_radius - target_radius;
     let intersects = clearance < 0.0;
     let exact = direction.dot(source_axis).abs() <= PERPENDICULAR_COS_TOL
@@ -354,11 +330,7 @@ pub struct PointJson {
 
 impl From<DVec3> for PointJson {
     fn from(v: DVec3) -> Self {
-        Self {
-            x: v.x,
-            y: v.y,
-            z: v.z,
-        }
+        Self { x: v.x, y: v.y, z: v.z, }
     }
 }
 
@@ -441,19 +413,10 @@ fn segment_json(pipe: &StraightPipe, radius: f64) -> PipeSegmentJson {
 }
 
 /// 两侧直管身 → 响应（纯函数）。
-pub fn assemble(
-    source: PipeSide<'_>,
-    target: PipeSide<'_>,
-    mut warnings: Vec<String>,
-) -> PipeClearanceResponse {
+pub fn assemble(source: PipeSide<'_>, target: PipeSide<'_>, mut warnings: Vec<String>) -> PipeClearanceResponse {
     let source_insulation = f64::from(source.insulation_mm.unwrap_or(0.0));
     let target_insulation = f64::from(target.insulation_mm.unwrap_or(0.0));
-    let hit = pipe_pipe_clearance(
-        source.pipes,
-        source_insulation,
-        target.pipes,
-        target_insulation,
-    );
+    let hit = pipe_pipe_clearance(source.pipes, source_insulation, target.pipes, target_insulation);
     for (side, pipes) in [("source", source.pipes), ("target", target.pipes)] {
         if pipes.is_empty() {
             warnings.push(format!(
@@ -476,11 +439,7 @@ pub fn assemble(
             axis_distance_mm: hit.axis_distance,
             source_point: hit.source_point.into(),
             target_point: hit.target_point.into(),
-            vector: DeltaJson {
-                dx: vector.x,
-                dy: vector.y,
-                dz: vector.z,
-            },
+            vector: DeltaJson { dx: vector.x, dy: vector.y, dz: vector.z, },
             source_axis_point: hit.source_axis_point.into(),
             target_axis_point: hit.target_axis_point.into(),
             source_segment: segment_json(&source.pipes[hit.source_index], hit.source_radius),
@@ -526,13 +485,7 @@ mod tests {
         }
     }
 
-    fn member(
-        refno: &str,
-        order: u32,
-        start: [f64; 3],
-        end: [f64; 3],
-        od: Option<f64>,
-    ) -> BranchMember {
+    fn member(refno: &str, order: u32, start: [f64; 3], end: [f64; 3], od: Option<f64>) -> BranchMember {
         let mut value = serde_json::json!({
             "refno": refno,
             "owner_refno": "1_100",
@@ -547,35 +500,20 @@ mod tests {
     }
 
     fn version() -> ModelVersionJson {
-        ModelVersionJson {
-            dbnum: 24381,
-            sesno: 9,
-        }
+        ModelVersionJson { dbnum: 24381, sesno: 9, }
     }
 
     fn side<'a>(seq: u32, pipes: &'a [StraightPipe], insulation_mm: Option<f32>) -> PipeSide<'a> {
-        PipeSide {
-            refno: RefU64::from_two_nums(4_000_000_061, seq),
-            pipes,
-            insulation_mm,
-            model_version: version(),
-        }
+        PipeSide { refno: RefU64::from_two_nums(4_000_000_061, seq), pipes, insulation_mm, model_version: version(), }
     }
 
-    fn close(a: f64, b: f64) -> bool {
-        (a - b).abs() <= 1.0e-9
-    }
+    fn close(a: f64, b: f64) -> bool { (a - b).abs() <= 1.0e-9 }
 
     #[test]
     fn crossing_pipes_measure_axis_distance_minus_both_radii() {
         // 源沿 X、z=0；目标沿 Y、z=500。轴距 500，外径 100 / 60 → 半径 50 / 30 → 净距 420。
         let source = [pipe("1_1~1_2", [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], 100.0)];
-        let target = [pipe(
-            "2_1~2_2",
-            [400.0, -500.0, 500.0],
-            [400.0, 500.0, 500.0],
-            60.0,
-        )];
+        let target = [pipe("2_1~2_2", [400.0, -500.0, 500.0], [400.0, 500.0, 500.0], 60.0)];
         let response = assemble(side(1, &source, None), side(2, &target, None), Vec::new());
         assert_eq!(response.method, METHOD);
         assert_eq!(response.accuracy_class, ACCURACY_EXACT_ANALYTIC);
@@ -586,19 +524,11 @@ mod tests {
         assert_eq!(result.penetration_mm, None);
         assert_eq!(
             result.source_point,
-            PointJson {
-                x: 400.0,
-                y: 0.0,
-                z: 50.0
-            }
+            PointJson { x: 400.0, y: 0.0, z: 50.0 }
         );
         assert_eq!(
             result.target_point,
-            PointJson {
-                x: 400.0,
-                y: 0.0,
-                z: 470.0
-            }
+            PointJson { x: 400.0, y: 0.0, z: 470.0 }
         );
         assert!(close(result.vector.dz, 420.0));
         assert!(close(result.source_segment.effective_radius_mm, 50.0));
@@ -608,17 +538,8 @@ mod tests {
     #[test]
     fn insulation_is_added_to_the_effective_radius() {
         let source = [pipe("1_1~1_2", [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], 100.0)];
-        let target = [pipe(
-            "2_1~2_2",
-            [400.0, -500.0, 500.0],
-            [400.0, 500.0, 500.0],
-            60.0,
-        )];
-        let response = assemble(
-            side(1, &source, Some(40.0)),
-            side(2, &target, Some(10.0)),
-            Vec::new(),
-        );
+        let target = [pipe("2_1~2_2", [400.0, -500.0, 500.0], [400.0, 500.0, 500.0], 60.0)];
+        let response = assemble(side(1, &source, Some(40.0)), side(2, &target, Some(10.0)), Vec::new());
         let result = response.result.expect("result");
         assert!(close(result.distance_mm, 370.0), "420 − 40 − 10");
         assert!(close(result.source_segment.effective_radius_mm, 90.0));
@@ -627,48 +548,25 @@ mod tests {
 
     #[test]
     fn overlapping_pipes_report_intersection_and_penetration_never_negative_distance() {
-        // 轴距 60，半径和 80 → 穿透 20。
         let source = [pipe("1_1~1_2", [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], 100.0)];
-        let target = [pipe(
-            "2_1~2_2",
-            [400.0, -500.0, 60.0],
-            [400.0, 500.0, 60.0],
-            60.0,
-        )];
-        let result = assemble(side(1, &source, None), side(2, &target, None), Vec::new())
-            .result
-            .expect("result");
+        let target = [pipe("2_1~2_2", [400.0, -500.0, 60.0], [400.0, 500.0, 60.0], 60.0)];
+        let result = assemble(side(1, &source, None), side(2, &target, None), Vec::new()).result.expect("result");
         assert!(result.intersects);
         assert_eq!(result.distance_mm, 0.0);
         assert!(close(result.penetration_mm.expect("penetration"), 20.0));
-
-        // 两轴正相交：方向取叉积，穿透 = 半径和。
-        let cross = [pipe(
-            "2_1~2_2",
-            [400.0, -500.0, 0.0],
-            [400.0, 500.0, 0.0],
-            60.0,
-        )];
+        let cross = [pipe("2_1~2_2", [400.0, -500.0, 0.0], [400.0, 500.0, 0.0], 60.0)];
         let crossed = assemble(side(1, &source, None), side(2, &cross, None), Vec::new());
         assert_eq!(crossed.accuracy_class, ACCURACY_EXACT_ANALYTIC);
         let result = crossed.result.expect("result");
         assert!(close(result.penetration_mm.expect("penetration"), 80.0));
-        assert!(
-            result.source_point.z.abs() > 49.0,
-            "见证点仍在管面上而不是轴上"
-        );
+        assert!(result.source_point.z.abs() > 49.0, "见证点仍在管面上而不是轴上");
     }
 
     #[test]
     fn parallel_pipes_measure_the_overlapping_stretch() {
         // 两管平行 300 间距，投影重叠 [500, 1000]：见证点在重叠中点、是圆柱距离。
         let source = [pipe("1_1~1_2", [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], 100.0)];
-        let target = [pipe(
-            "2_1~2_2",
-            [500.0, 300.0, 0.0],
-            [1500.0, 300.0, 0.0],
-            100.0,
-        )];
+        let target = [pipe("2_1~2_2", [500.0, 300.0, 0.0], [1500.0, 300.0, 0.0], 100.0)];
         let response = assemble(side(1, &source, None), side(2, &target, None), Vec::new());
         assert_eq!(response.accuracy_class, ACCURACY_EXACT_ANALYTIC);
         let result = response.result.expect("result");
@@ -678,14 +576,8 @@ mod tests {
 
     #[test]
     fn end_to_end_nearest_points_are_labelled_capsule_approximations() {
-        // 同轴首尾相隔 300：最近点在两管端面，胶囊距离 200 是下界，真实 300。
         let source = [pipe("1_1~1_2", [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], 100.0)];
-        let target = [pipe(
-            "2_1~2_2",
-            [1300.0, 0.0, 0.0],
-            [2000.0, 0.0, 0.0],
-            100.0,
-        )];
+        let target = [pipe("2_1~2_2", [1300.0, 0.0, 0.0], [2000.0, 0.0, 0.0], 100.0)];
         let response = assemble(side(1, &source, None), side(2, &target, None), Vec::new());
         assert_eq!(response.accuracy_class, ACCURACY_APPROXIMATE_CAPSULE);
         assert!(close(response.result.as_ref().unwrap().distance_mm, 200.0));
@@ -705,12 +597,7 @@ mod tests {
             pipe("1_1~1_2", [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], 100.0),
             pipe("1_3~1_4", [0.0, 0.0, 900.0], [1000.0, 0.0, 900.0], 100.0),
         ];
-        let target = [pipe(
-            "2_1~2_2",
-            [400.0, -500.0, 700.0],
-            [400.0, 500.0, 700.0],
-            60.0,
-        )];
+        let target = [pipe("2_1~2_2", [400.0, -500.0, 700.0], [400.0, 500.0, 700.0], 60.0)];
         let response = assemble(side(1, &source, None), side(2, &target, None), Vec::new());
         assert_eq!(response.pairs_evaluated, 2);
         let result = response.result.expect("result");
@@ -722,34 +609,10 @@ mod tests {
     fn straight_pipes_take_only_implicit_tubes_with_their_own_diameter() {
         let result = BranchQueryResult {
             members: vec![
-                member(
-                    "1_10~1_11",
-                    0,
-                    [0.0, 0.0, 0.0],
-                    [500.0, 0.0, 0.0],
-                    Some(114.3),
-                ),
-                member(
-                    "1_11",
-                    1,
-                    [500.0, 0.0, 0.0],
-                    [600.0, 100.0, 0.0],
-                    Some(114.3),
-                ),
-                member(
-                    "1_11~1_12",
-                    2,
-                    [600.0, 100.0, 0.0],
-                    [600.0, 900.0, 0.0],
-                    Some(60.3),
-                ),
-                member(
-                    "1_12~1_13",
-                    3,
-                    [600.0, 900.0, 0.0],
-                    [600.0, 1500.0, 0.0],
-                    None,
-                ),
+                member("1_10~1_11", 0, [0.0, 0.0, 0.0], [500.0, 0.0, 0.0], Some(114.3)),
+                member("1_11", 1, [500.0, 0.0, 0.0], [600.0, 100.0, 0.0], Some(114.3)),
+                member("1_11~1_12", 2, [600.0, 100.0, 0.0], [600.0, 900.0, 0.0], Some(60.3)),
+                member("1_12~1_13", 3, [600.0, 900.0, 0.0], [600.0, 1500.0, 0.0], None),
             ],
             ..BranchQueryResult::default()
         };
@@ -773,7 +636,6 @@ mod tests {
             warnings.iter().any(|w| w.starts_with("od_missing: 1 ")),
             "{warnings:?}"
         );
-
         let mut warnings = Vec::new();
         let only = straight_pipes(&result, Some("1_11~1_12"), &mut warnings);
         assert_eq!(only.len(), 1);
@@ -828,7 +690,6 @@ mod tests {
         assert_eq!(parsed.source_segment.as_deref(), Some("24381_10~24381_11"));
         assert_eq!(parsed.source_insulation_mm, Some(50.0));
         assert_eq!(parsed.target_insulation_mm, None);
-
         let bad = |pairs: &[(&str, &str)]| PipeClearanceParams::parse(&raw(pairs)).unwrap_err();
         assert!(bad(&[("target_refno", "24381/1")]).contains("同一条"));
         assert!(bad(&[("source_insulation_mm", "-1")]).contains("source_insulation_mm"));
@@ -841,8 +702,7 @@ mod tests {
         let o = DVec3::ZERO;
         let x = DVec3::new(10.0, 0.0, 0.0);
         assert_eq!(segment_closest_params(o, o, o, o), (0.0, 0.0));
-        let (s, t) =
-            segment_closest_params(o, x, DVec3::new(20.0, 5.0, 0.0), DVec3::new(30.0, 5.0, 0.0));
+        let (s, t) = segment_closest_params(o, x, DVec3::new(20.0, 5.0, 0.0), DVec3::new(30.0, 5.0, 0.0));
         assert_eq!((s, t), (1.0, 0.0), "平行不重叠取最近的两端");
     }
 }

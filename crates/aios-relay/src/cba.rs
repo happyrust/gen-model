@@ -1,9 +1,7 @@
 //! CBA 增量归档：发布端把源 db 文件按内容定义分块（BuzHash）+ brotli 压成 `.cba`；接收端以本地旧版本为
 //! 种子，只按 HTTP range 拉缺的块（dpcsync）。
-//!
 //! 归档参数（滚动窗口 8、块哈希 64 字节、brotli 6、头里的 `application_version`）与 `pdms_io::sync` 写出的
 //! 归档逐字节相同——plant-model-gen 完整站点仍用 `pdms_io::sync` 收发，混跑时互相下载、互当种子都要成立。
-//! [`tests::archive_digest_is_stable`] 守着这一点。
 
 use std::collections::HashMap;
 use std::io::{SeekFrom, Write as _};
@@ -61,9 +59,7 @@ pub fn human_size(size: u64) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 压缩
-// ---------------------------------------------------------------------------
 
 /// 把一个文件压成 `.cba`。
 #[derive(Debug, Clone)]
@@ -76,11 +72,7 @@ pub struct CompressOptions {
 
 impl CompressOptions {
     /// 临时文件放 `temp_dir/<输出文件名去掉最后一个扩展名>.tmp`。
-    pub fn new(
-        input: impl AsRef<Path>,
-        output: impl AsRef<Path>,
-        temp_dir: impl AsRef<Path>,
-    ) -> Self {
+    pub fn new(input: impl AsRef<Path>, output: impl AsRef<Path>, temp_dir: impl AsRef<Path>) -> Self {
         let output = output.as_ref().to_path_buf();
         let stem = output
             .file_stem()
@@ -103,9 +95,6 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 /// 压缩；返回源文件的 Blake2b512（台账与消息里的 `file_hashes` 就是它）。
-///
-/// 放在独立任务里跑：分块流里的 panic 变成这里的错误，不会带倒调用方（中继轮询）。
-/// 外部任务被取消时，Drop 自动 abort 子任务，不遗留孤儿任务。
 pub async fn execute_compress(opts: CompressOptions) -> Result<HashSum> {
     let mut handle = AbortOnDrop(tokio::spawn(compress(opts)));
     (&mut handle.0)
@@ -166,20 +155,12 @@ async fn compress(opts: CompressOptions) -> Result<HashSum> {
         let mut temp_file = std::fs::File::open(&opts.temp_file)
             .with_context(|| format!("打开临时文件 {} 失败", opts.temp_file.display()))?;
         std::io::copy(&mut temp_file, &mut output_file).with_context(|| {
-            format!(
-                "把 {} 接到归档 {} 后面失败",
-                opts.temp_file.display(),
-                opts.output.display()
-            )
+            format!("把 {} 接到归档 {} 后面失败", opts.temp_file.display(), opts.output.display())
         })?;
     }
     drop(output_file);
     let _ = std::fs::remove_file(&opts.temp_file);
-    log::info!(
-        "Archive created {} in {:.3}s",
-        opts.input.display(),
-        started.elapsed().as_secs_f32()
-    );
+    log::info!("Archive created {} in {:.3}s", opts.input.display(), started.elapsed().as_secs_f32());
     Ok(HashSum::from(source_hash))
 }
 
@@ -232,24 +213,15 @@ where
                     }
                 };
                 chunk_order.push(chunk_index);
-                future::ready(if unique {
-                    Some((chunk_index, offset, verified))
-                } else {
-                    None
-                })
+                future::ready(if unique { Some((chunk_index, offset, verified)) } else { None })
             })
             .map(|(chunk_index, offset, verified)| {
                 spawn_blocking(move || {
-                    let compressed = verified
-                        .chunk()
-                        .clone()
-                        .compress(compression)
-                        .expect("compress chunk");
+                    let compressed = verified.chunk().clone().compress(compression).expect("compress chunk");
                     (chunk_index, offset, verified, compressed)
                 })
             })
             .buffered(num_chunk_buffers);
-
         while let Some(result) = chunk_stream.next().await {
             let (_, _, verified, compressed) = result.context("压缩块失败")?;
             let chunk_len = verified.len();
@@ -268,25 +240,15 @@ where
                 archive_size: use_data.len() as u32,
             });
             archive_offset += use_data.len() as u64;
-            temp_file
-                .write_all(use_data)
-                .await
-                .context("写临时文件失败")?;
+            temp_file.write_all(use_data).await.context("写临时文件失败")?;
         }
     }
     // tokio 的 File 写是后台进行的：不 flush 就关，紧接着用 std 读这个文件可能读不到最后一块
     temp_file.flush().await.context("刷临时文件失败")?;
-    Ok((
-        source_hasher.finalize().to_vec(),
-        archive_chunks,
-        source_size,
-        chunk_order,
-    ))
+    Ok((source_hasher.finalize().to_vec(), archive_chunks, source_size, chunk_order))
 }
 
-// ---------------------------------------------------------------------------
 // 克隆
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct RemoteInput {
@@ -313,8 +275,6 @@ impl InputArchive {
 }
 
 /// 克隆进度。`bytes_done` 是已经复用或解压写回的源字节，`bytes_total` 是归档头里的源大小。
-///
-/// 回调在内部锁里执行，序列是单调的。回调不要再调用本结构的方法，否则会和这把锁死锁。
 #[derive(Clone)]
 pub struct CloneProgress {
     counters: Arc<(AtomicU64, AtomicU64)>,
@@ -346,15 +306,10 @@ impl std::fmt::Debug for CloneProgress {
 
 impl CloneProgress {
     pub fn with_callback(on_progress: Arc<dyn Fn(u64, Option<u64>) + Send + Sync>) -> Self {
-        Self {
-            on_progress: Some(on_progress),
-            ..Self::default()
-        }
+        Self { on_progress: Some(on_progress),..Self::default() }
     }
 
-    pub fn bytes_done(&self) -> u64 {
-        self.counters.0.load(Ordering::Relaxed)
-    }
+    pub fn bytes_done(&self) -> u64 { self.counters.0.load(Ordering::Relaxed) }
 
     pub fn bytes_total(&self) -> Option<u64> {
         if self.total_known.load(Ordering::Relaxed) {
@@ -454,7 +409,6 @@ impl CloneOptions {
 }
 
 /// 克隆；成功返回 `true`。和压缩一样放在独立任务里跑，不让 dpcsync 里的 panic 带倒收件箱 worker。
-/// 外部任务被取消时，Drop 自动 abort 子任务，不遗留孤儿任务。
 pub async fn execute_clone(opts: CloneOptions) -> Result<bool> {
     let mut handle = AbortOnDrop(tokio::spawn(clone(opts)));
     (&mut handle.0)
@@ -475,9 +429,7 @@ async fn clone(opts: CloneOptions) -> Result<bool> {
             if let Some(timeout) = input.receive_timeout {
                 request = request.timeout(timeout);
             }
-            let reader = HttpReader::from_request(request)
-                .retries(input.retries)
-                .retry_delay(input.retry_delay);
+            let reader = HttpReader::from_request(request).retries(input.retries).retry_delay(input.retry_delay);
             clone_archive(opts, reader).await
         }
     }
@@ -539,15 +491,8 @@ where
     let mut output = CloneOutput::new(output_file, clone_index);
     if let Some(output_index) = output_index {
         log::info!("Re-ordering chunks of {}...", opts.output.display());
-        let used_from_self = output
-            .reorder_in_place(output_index)
-            .await
-            .context("Failed to clone in place")?;
-        log::info!(
-            "Used {} from {}",
-            human_size(used_from_self),
-            opts.output.display()
-        );
+        let used_from_self = output.reorder_in_place(output_index).await.context("Failed to clone in place")?;
+        log::info!("Used {} from {}", human_size(used_from_self), opts.output.display());
         total_read_from_seed += used_from_self;
         opts.progress.set(total_read_from_seed, Some(total));
     }
@@ -556,24 +501,11 @@ where
         let file = File::open(seed_path)
             .await
             .with_context(|| format!("Failed to open seed file {}", seed_path.display()))?;
-        log::info!(
-            "Scanning {} for chunks ({} left to find)...",
-            seed_path.display(),
-            output.len()
-        );
-        let bytes_to_output = clone_from_readable(
-            opts.num_chunk_buffers,
-            archive.chunker_config(),
-            file,
-            &mut output,
-        )
+        log::info!("Scanning {} for chunks ({} left to find)...", seed_path.display(), output.len());
+        let bytes_to_output = clone_from_readable(opts.num_chunk_buffers, archive.chunker_config(), file, &mut output)
         .await
         .with_context(|| format!("Failed to clone from {}", seed_path.display()))?;
-        log::info!(
-            "Used {} bytes from {}",
-            human_size(bytes_to_output),
-            seed_path.display()
-        );
+        log::info!("Used {} bytes from {}", human_size(bytes_to_output), seed_path.display());
         total_read_from_seed += bytes_to_output;
         opts.progress.set(total_read_from_seed, Some(total));
     }
@@ -655,9 +587,7 @@ async fn is_block_dev(file: &File) -> std::io::Result<bool> {
 }
 
 #[cfg(not(unix))]
-async fn is_block_dev(_file: &File) -> std::io::Result<bool> {
-    Ok(false)
-}
+async fn is_block_dev(_file: &File) -> std::io::Result<bool> { Ok(false) }
 
 async fn feed_output<S, C>(output: &mut CloneOutput<C>, mut chunk_stream: S) -> Result<u64>
 where
@@ -771,7 +701,6 @@ mod tests {
     use super::*;
     use sha2::Sha256;
 
-    /// xorshift64：可复现的伪随机字节。
     fn synthetic(len: usize, seed: u64) -> Vec<u8> {
         let mut x = seed;
         let mut out = Vec::with_capacity(len + 8);
@@ -785,7 +714,6 @@ mod tests {
         out
     }
 
-    /// 随机段 + 一段重复（走块去重）+ 一段全零（走压缩）。
     fn sample() -> Vec<u8> {
         let mut data = synthetic(1_500_000, 0x5eed_cba);
         let repeated = data[200_000..500_000].to_vec();
@@ -806,21 +734,12 @@ mod tests {
         let data = sample();
         std::fs::write(&input, &data).unwrap();
         let output = dir.path().join("sample_0001.cba");
-        let source_hash = execute_compress(CompressOptions::new(&input, &output, dir.path()))
-            .await
-            .unwrap();
-        assert_eq!(
-            source_hash.to_string(),
-            hex::encode(Blake2b512::digest(&data))
-        );
+        let source_hash = execute_compress(CompressOptions::new(&input, &output, dir.path())).await.unwrap();
+        assert_eq!(source_hash.to_string(), hex::encode(Blake2b512::digest(&data)));
         assert!(!dir.path().join("sample_0001.tmp").exists(), "临时文件已删");
-
         let archive = std::fs::read(&output).unwrap();
         assert_eq!(archive.len(), PDMS_IO_SAMPLE_ARCHIVE_LEN);
-        assert_eq!(
-            hex::encode(Sha256::digest(&archive)),
-            PDMS_IO_SAMPLE_ARCHIVE_SHA256
-        );
+        assert_eq!(hex::encode(Sha256::digest(&archive)), PDMS_IO_SAMPLE_ARCHIVE_SHA256);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -830,66 +749,42 @@ mod tests {
         let mut new = old.clone();
         new[600_000..620_000].copy_from_slice(&synthetic(20_000, 2));
         new.extend_from_slice(&synthetic(50_000, 3));
-
         let seed = dir.path().join("seed_0001");
         let source = dir.path().join("source_0001");
         let archive = dir.path().join("source_0001.cba");
         std::fs::write(&seed, &old).unwrap();
         std::fs::write(&source, &new).unwrap();
-        execute_compress(CompressOptions::new(&source, &archive, dir.path()))
-            .await
-            .unwrap();
-
+        execute_compress(CompressOptions::new(&source, &archive, dir.path())).await.unwrap();
         let output = dir.path().join("out_0001");
         let mut opts = CloneOptions::new_local(&archive, &output);
         opts.seed_output = false;
         opts.seed_files.push(seed);
         assert!(execute_clone(opts).await.unwrap());
-        assert!(
-            std::fs::read(&output).unwrap() == new,
-            "克隆结果与新版本逐字节一致"
-        );
+        assert!(std::fs::read(&output).unwrap() == new, "克隆结果与新版本逐字节一致");
     }
 
-    /// 规范 SC-7 / T302：三种大小各压一次，空种子克隆、再用上一份输出做种子各还原一次。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn round_trip_three_sizes_empty_seed_and_prior_output() {
-        let cases = [
-            ("small", 4 * 1024usize, 0x11u64),
-            ("kib64", 64 * 1024, 0x22),
-            ("mib1", 1024 * 1024, 0x33),
-        ];
+        let cases = [("small", 4 * 1024usize, 0x11u64), ("kib64", 64 * 1024, 0x22), ("mib1", 1024 * 1024, 0x33),];
         let dir = tempfile::tempdir().unwrap();
         for (name, len, seed) in cases {
             let data = synthetic(len, seed);
             let input = dir.path().join(name);
             std::fs::write(&input, &data).unwrap();
             let archive = dir.path().join(format!("{name}.cba"));
-            execute_compress(CompressOptions::new(&input, &archive, dir.path()))
-                .await
-                .unwrap();
-
+            execute_compress(CompressOptions::new(&input, &archive, dir.path())).await.unwrap();
             let plain = dir.path().join(format!("{name}.plain"));
             let mut bare = CloneOptions::new_local(&archive, &plain);
             bare.seed_output = false;
             bare.seed_files.clear();
             assert!(execute_clone(bare).await.unwrap(), "{name} 空种子克隆失败");
-            assert_eq!(
-                std::fs::read(&plain).unwrap(),
-                data,
-                "{name} 空种子克隆与原文件不一致"
-            );
-
+            assert_eq!(std::fs::read(&plain).unwrap(), data, "{name} 空种子克隆与原文件不一致");
             let seeded_path = dir.path().join(format!("{name}.seeded"));
             let mut seeded = CloneOptions::new_local(&archive, &seeded_path);
             seeded.seed_output = false;
             seeded.seed_files.push(plain);
             assert!(execute_clone(seeded).await.unwrap(), "{name} 种子克隆失败");
-            assert_eq!(
-                std::fs::read(&seeded_path).unwrap(),
-                data,
-                "{name} 用上一份输出做种子后与原文件不一致"
-            );
+            assert_eq!(std::fs::read(&seeded_path).unwrap(), data, "{name} 用上一份输出做种子后与原文件不一致");
         }
     }
 
@@ -898,13 +793,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("bad.cba");
         std::fs::write(&archive, synthetic(4096, 9)).unwrap();
-        let error = execute_clone(CloneOptions::new_local(&archive, dir.path().join("out")))
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("Failed to read archive"),
-            "{error:#}"
-        );
+        let error = execute_clone(CloneOptions::new_local(&archive, dir.path().join("out"))).await.unwrap_err();
+        assert!(format!("{error:#}").contains("Failed to read archive"), "{error:#}");
     }
 
     #[test]
@@ -926,15 +816,7 @@ mod tests {
         progress.add_done(25);
         progress.set(5, Some(30));
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(
-            seen,
-            vec![
-                (0, Some(30)),
-                (10, Some(30)),
-                (30, Some(30)),
-                (30, Some(30))
-            ]
-        );
+        assert_eq!(seen, vec![(0, Some(30)), (10, Some(30)), (30, Some(30)), (30, Some(30))]);
         assert_eq!(progress.bytes_done(), 30);
         assert_eq!(progress.bytes_total(), Some(30));
     }
@@ -946,10 +828,7 @@ mod tests {
         let input = dir.path().join("src");
         std::fs::write(&input, &data).unwrap();
         let archive = dir.path().join("src.cba");
-        execute_compress(CompressOptions::new(&input, &archive, dir.path()))
-            .await
-            .unwrap();
-
+        execute_compress(CompressOptions::new(&input, &archive, dir.path())).await.unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let collect = std::sync::Arc::clone(&seen);
         let progress = CloneProgress::with_callback(std::sync::Arc::new(move |done, total| {
@@ -961,7 +840,6 @@ mod tests {
         opts.progress = progress.clone();
         assert!(execute_clone(opts).await.unwrap());
         assert_eq!(std::fs::read(&output).unwrap(), data);
-
         let seen = seen.lock().unwrap().clone();
         let total = data.len() as u64;
         assert!(!seen.is_empty(), "{seen:?}");

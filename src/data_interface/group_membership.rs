@@ -1,16 +1,9 @@
 //! GPWL / GPSET 分组的二级成员解析（E3D secondary hierarchy 的读侧）。
-//!
 //! 存储视图与解析视图分层：GPSET 成员链上挂的是 GPITEM 元素记录，真身在 GPITEM 的
-//! `GPREF`（可跨库）；GPWL 的成员就是 GPSET。这里只产出解析结果，不改任何存储视图的
-//! 口径——`children` / `subtree_refnos` / 共用的生成根遍历照旧按存储成员走。
-//! 取证见 `docs/plans/2026-11-08-gpwl-gpset-group-nodes.md` §0，接口契约见同目录 `-dev-plan.md` §2。
-//!
-//! **规则组（G3）**：APS 的 29 个 GPSET 全部是存储成员为 0 的 `SCOSEL` 规则组，存储成员
 //! 这条路解出空表。 [`resolved_members_with_rules`] 在存储成员之后按规则求值补上命中成员，
 //! 来源是 [`ResolvedMember::Rule`]——它没有 GPITEM，`via()` 是 `None`。规则求值本身在
 //! `scosel_eval`（纯函数），这里只负责「读 `SCOSEL` → decode → evaluate → 去重追加」。
 //! 坏槽走 [`UnresolvedReason::ScoselEvalFailed`] / [`UnresolvedReason::ScoselUnsupported`]，
-//! 与 GPREF 链的三条原因码分开，既有语义一个不复用（`library/scosel-semantics.md` §9）。
 
 use std::collections::{HashMap, HashSet};
 
@@ -39,11 +32,6 @@ pub enum ResolvedMember {
     /// 成员链上的元素本身就是成员（GPWL 下的 GPSET 等）。
     Owned(RefU64),
     /// GPITEM 经 `GPREF` 解出来的成员。`target` 是宿主元素的 refno。
-    ///
-    /// `noun == 0`（`GPRFTY` 缺省或为 0）时，成员就是宿主本身。
-    /// `noun != 0` 时，成员是 `DB_Ref(宿主, noun)` 还原出的隐含元素
-    /// （`defined == 4` 的 noun，典型 `TUBI`）：`noun` 是名词哈希，不另编一套 refno。
-    /// 它的属主是宿主自己的主链，不是这个分组。
     Reference { via: RefU64, target: RefU64, noun: u32 },
     /// 规则组 `SCOSEL` 求值命中的元素。它**没有** GPITEM：分组里根本没写这个成员，
     /// 是规则把它算了进来，所以 `via()` 是 `None`（不是「丢了 via」，是本来就没有）。
@@ -75,7 +63,6 @@ impl ResolvedMember {
     }
 
     /// 隐含元素的 noun hash。`0` 表示成员就是 [`Self::element`] 指向的那个元素本身
-    /// （宿主、主链成员、规则命中都是 0）。
     pub fn noun(&self) -> u32 {
         match *self {
             Self::Reference { noun, .. } => noun,
@@ -94,29 +81,13 @@ pub enum UnresolvedReason {
     /// 库在，元素不在。
     TargetMissing,
     /// 规则组的 `SCOSEL` 字节解不出来（`ScoselError`），整条规则没参与求值。
-    ///
-    /// 与 GPREF 链的三条原因码分家：`SCOSEL` 坏掉时槽上没有 `via` 也没有 `target`，
-    /// 它描述的是「这条规则没算」，不是「某个成员指针断了」。
     ScoselEvalFailed,
     /// 规则解出来了，但求值器有部分形状认不出（`EvalOutcome.unsupported` 非空）。
-    ///
-    /// 命中到的合法成员**仍然返回**（部分成功）——这一码只说「还缺一块」，不是「全丢」。
     ScoselUnsupported,
     /// 规则完整解出、求值器也没有认不出的形状，但**一个成员都没命中**。
-    ///
-    /// 为什么单独一码（`validation-contract.md` VAL-LIVE-003）：APS 的 `/AREA01_HVAC`、
-    /// `/AREA03_HVAC`、`/AREA03_SUPP` 三条规则在当前语料里命中 0 个。若这里只回空表、不出槽，
-    /// 前端看到的就是「0 行 + 无原因」——与「这条规则坏了」无法区分，正是本 mission 要消灭的
     /// 静默空转。`scosel_eval` 的注释说「空 members + 空 unsupported 是真正的没命中，可以
-    /// 安全地当成空分组」，那是**求值器**的语义（它答「命中了谁」）；上层要把「没命中」
-    /// 这件事说出来，才不是静默。实测 27 条规则组里正好 3 条走这条码。
     ScoselNoMatch,
     /// 分组既没有存储成员、也没有规则（或规则为空），展开出来什么都没有。
-    ///
-    /// 为什么也要一条码：VAL-LIVE-003 的判定是「29 个 GPSET 里无一个是 0 节点且 0 unresolved」。
-    /// APS 的 `/ACCEPT-GROUP`（`2013286764_3`）就是这种组——0 个 GPITEM、0 字 `SCOSEL`。
-    /// 它不属于「规则组」，但同样会让前端点开是空白且无任何提示，所以按「空分组」点名。
-    /// **开关关着时不会出现**（前两层判据在它之前就返回），所以「开关关 = 逐字不变」不受影响。
     GroupEmpty,
 }
 
@@ -148,12 +119,6 @@ pub struct GroupMembers {
 }
 
 /// 按存储原序解析 `parent` 的成员：GPITEM 换成 `GPREF` 指向的元素，其余原样。
-///
-/// 对任何元素都成立——成员里没有 GPITEM 时结果就是存储成员，调用方不必先判 noun。
-/// 同一真身（宿主 refno + `GPRFTY` noun）被多个 GPITEM 引用只留第一次：`GPRFTY` 为 0
-/// 时按宿主去重，非 0 的隐含元素与宿主本身是两条成员。`GPREF` 跨库靠 store 按 refno
-/// 自动路由；坏槽（空引用 / 库不在 MDB / 元素不在）进 `unresolved`，其余读错整体上抛，
-/// 不静默漏成员。
 pub fn resolved_members_on(store: &dyn TreeStore, parent: RefU64) -> anyhow::Result<GroupMembers> {
     let mut out = GroupMembers::default();
     let mut seen = HashSet::new();
@@ -175,21 +140,15 @@ pub fn resolved_members_on(store: &dyn TreeStore, parent: RefU64) -> anyhow::Res
             continue;
         };
         // `GPRFTY` 是显式整数，不在 GPITEM 模板的隐式槽里，`named_attmap` 的描述符投影
-        // 拿不到（offset 0 记成 NonImplicit）。缺属性与 0 一样：解析结果就是宿主本身。
         let implied = match store.explicit_int(member, GROUP_REF_TYPE_ATTRIBUTE)? {
             Some(value) if value != 0 => value as u32,
             _ => 0,
         };
         // 存在性用成员表探宿主：隐含管段没有自己的元素记录。比整张属性表便宜，
-        // 库不在 / 元素不在的错误形状相同。
         match store.members(target) {
             Ok(_) => {
                 if seen.insert((target, implied)) {
-                    out.members.push(ResolvedMember::Reference {
-                        via: member,
-                        target,
-                        noun: implied,
-                    });
+                    out.members.push(ResolvedMember::Reference { via: member, target, noun: implied, });
                 }
             }
             Err(error) => {
@@ -203,11 +162,7 @@ pub fn resolved_members_on(store: &dyn TreeStore, parent: RefU64) -> anyhow::Res
                             .context(format!("读 GPITEM {member} 的 GPREF 目标 {target} 失败")));
                     }
                 };
-                out.unresolved.push(UnresolvedSlot {
-                    via: member,
-                    target: Some(target),
-                    reason,
-                });
+                out.unresolved.push(UnresolvedSlot { via: member, target: Some(target), reason, });
             }
         }
     }
@@ -215,25 +170,14 @@ pub fn resolved_members_on(store: &dyn TreeStore, parent: RefU64) -> anyhow::Res
 }
 
 /// 规则组 `SCOSEL` 的属性名（`db1_hash("SCOSEL")` = 175760542，见
-/// `library/scosel-semantics.md` §4）。真库里它是 type-20 hunk，读侧走
-/// [`TreeStore::explicit_int_array`] 取解好的 int 数组。
 pub const GROUP_RULE_ATTRIBUTE: &str = "SCOSEL";
 
 /// 按存储原序解析 `parent` 的成员，**再按规则求值追加命中成员**（G3）。
-///
 /// 三层判据依次收窄，任一层不成立就与 [`resolved_members_on`] **逐字相同**：
-///
 /// 1. `scope` 是 `None`——调用方没有求值域，规则无从算起（这是 wiring 之前的老路径）；
-/// 2. 开关 `group_scosel` 显式关闭时才与旧口径逐字相同；默认开，有非空 SCOSEL 就求值；
-/// 3. `parent` 上没有非空 `SCOSEL`——普通分组、或显式写了个空规则组。
-///
 /// 三层都过了才读规则：`decode` 失败记 [`UnresolvedReason::ScoselEvalFailed`]，求值有
 /// 认不出的形状记 [`UnresolvedReason::ScoselUnsupported`] 但**已算出的成员照常返回**
-/// （部分成功）。两条原因码与 GPREF 链的三条彻底分开——坏的是规则，不是成员指针。
-///
 /// 存储成员在前（原序、`via` 有值），规则命中在后（按求值顺序、`via` 是 `None`）。
-/// `seen` 去重且**存储成员优先**：同一个元素既写在 GPITEM 里又被规则命中时，保留存储
-/// 那条路径（它有 `via`，前端据此显示「引用」角标）。
 pub fn resolved_members_with_rules(
     store: &dyn TreeStore,
     parent: RefU64,
@@ -249,7 +193,6 @@ pub fn resolved_members_with_rules(
     }
     // 判据 3：没有 SCOSEL 就不是规则组。空数组（len=0 的 hunk）同样是「没有规则」——
     // 若属性存在但不是数组类型，store 会返回 `DirectStoreError::Extract`，此处记为
-    // `ScoselEvalFailed`，绝不静默吞成空规则组。
     let words = match store.explicit_int_array(parent, GROUP_RULE_ATTRIBUTE) {
         Ok(Some(words)) => words,
         Ok(None) => {
@@ -275,7 +218,6 @@ pub fn resolved_members_with_rules(
         Ok(decoded) => decoded,
         Err(error) => {
             // 字节坏了：整条规则都没参与求值。槽挂在分组自己身上（`via` = parent）——
-            // 坏的是这个分组的规则，不是某个 GPITEM。
             log::warn!("GPSET {parent} 的 SCOSEL 解不出来：{error}");
             out.unresolved.push(UnresolvedSlot {
                 via: parent,
@@ -294,8 +236,7 @@ pub fn resolved_members_with_rules(
         .members
         .iter()
         .filter(|member| member.noun() == 0)
-        .map(ResolvedMember::element)
-        .collect();
+        .map(ResolvedMember::element).collect();
     let mut unsupported: Vec<String> = Vec::new();
     // 统计规则求值器原始命中的元素数（在 `seen.insert` 去重之前累计）：
     // 若规则命中恰好全部与存储 GPITEM 重叠，规则本身确实命中了，不应误报 `scosel_no_match`。
@@ -315,11 +256,7 @@ pub fn resolved_members_with_rules(
     if !unsupported.is_empty() {
         // 一条槽聚合本次所有认不出的形状：`UnresolvedSlot` 没有 detail 字段，逐条开槽
         // 会把前端列表撑成噪声。合法命中已经在 `members` 里了（部分成功）。
-        log::warn!(
-            "GPSET {parent} 的 SCOSEL 有 {} 处求值器认不出的形状：{}",
-            unsupported.len(),
-            unsupported.join("；")
-        );
+        log::warn!("GPSET {parent} 的 SCOSEL 有 {} 处求值器认不出的形状：{}", unsupported.len(), unsupported.join("；"));
         out.unresolved.push(UnresolvedSlot {
             via: parent,
             target: None,
@@ -327,33 +264,21 @@ pub fn resolved_members_with_rules(
         });
     }
     // 「规则完整解出、没有认不出的形状，但一个成员都没命中」——不能什么都不说。
-    //
     // 判据同时要求 `unsupported` 为空：有认不出的形状时已经出了 `scosel_unsupported`，
-    // 再叠一条 no_match 会让同一条规则出两个槽，前端只能猜哪个才是原因。
-    // 存储成员有没有不影响这条判定——它说的是「规则这条来源没命中」，与 GPITEM 那条无关。
     if rule_hits == 0 && unsupported.is_empty() {
         log::warn!(
             "GPSET {parent} 的 SCOSEL 完整解出（{} 条规则）但命中 0 个元素——规则本身没有坏，\
              是当前语料里没有 DESC 等于这些文本的元素",
             decoded.rules.len()
         );
-        out.unresolved.push(UnresolvedSlot {
-            via: parent,
-            target: None,
-            reason: UnresolvedReason::ScoselNoMatch,
-        });
+        out.unresolved.push(UnresolvedSlot { via: parent, target: None, reason: UnresolvedReason::ScoselNoMatch, });
     }
     Ok(out)
 }
 
 /// 分组既没有存储成员、也没有规则（或规则为空）时，把「这个分组是空的」记成一条槽。
-///
 /// 只在**真的什么都没解析出来**时记：已经出了坏槽（`gpref_missing` / `db_not_in_mdb` /
-/// `target_missing`）的分组不算静默——那三条本身就是「为什么没有成员」的答案，再叠一条
-/// `group_empty` 会让同一次解析出两个互相矛盾的原因码（`VAL-MEMBER-008` 钉住既有三码的语义）。
-///
 /// 开关关着时走不到这里：`resolved_members_with_rules` 的前两层判据在调用它之前就返回了，
-/// 所以「开关关 = 逐字不变」不受影响。
 fn note_empty_group(
     store: &dyn TreeStore,
     parent: RefU64,
@@ -367,17 +292,11 @@ fn note_empty_group(
         return Ok(());
     }
     log::warn!("分组 {parent} 既没有存储成员、也没有规则，展开出来是空的");
-    out.unresolved.push(UnresolvedSlot {
-        via: parent,
-        target: None,
-        reason: UnresolvedReason::GroupEmpty,
-    });
+    out.unresolved.push(UnresolvedSlot { via: parent, target: None, reason: UnresolvedReason::GroupEmpty, });
     Ok(())
 }
 
 /// 某个元素被哪个分组收录。
-///
-/// 显式 GPITEM：`via` 是那条 GPITEM，`rule` 为 false。
 /// 规则命中：没有 GPITEM，`via` 为 `None`，`rule` 为 true。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecondaryParent {
@@ -388,9 +307,6 @@ pub struct SecondaryParent {
 }
 
 /// 二级成员的反查表：元素 → 收录它的分组。
-///
-/// 从各库 WORLD 出发只走分组层级（WORL → GPWL → GPSET → GPITEM，嵌套分组一并展开），
-/// 读的是 WORLD 直接成员、分组本身与各成员的 TYPE，不进设计层级，建表代价与分组规模同阶。
 #[derive(Debug, Default)]
 pub struct GroupIndex {
     by_member: HashMap<RefU64, Vec<SecondaryParent>>,
@@ -398,7 +314,6 @@ pub struct GroupIndex {
 
 impl GroupIndex {
     /// 不含规则成员的建表：等价于 [`Self::build_with_scope`] 传 `None`。
-    ///
     /// 写侧校验（`group_write`）与既有调用方走这条，形状与 G3 引入前逐字相同。
     pub fn build(store: &dyn TreeStore, worlds: &[RefU64]) -> anyhow::Result<Self> {
         Self::build_with_scope(store, worlds, None)
@@ -406,7 +321,6 @@ impl GroupIndex {
 
     /// 含规则成员的建表：`scope` 给了且 `group_scosel` 开着时，规则组按 `SCOSEL` 求值补成员，
     /// 命中的元素也进反查表（`via` 为 `None`、`rule` 为 true）。显式 GPITEM 仍按原样反查。
-    ///
     /// 开关关着或 `scope` 是 `None` 时不求值、不收规则行，与 [`Self::build`] 逐字相同
     /// （`resolved_members_with_rules` 的前两层判据）。嵌套分组仍按解析成员往下展开。
     pub fn build_with_scope(
@@ -437,12 +351,7 @@ impl GroupIndex {
                         .by_member
                         .entry(element)
                         .or_default()
-                        .push(SecondaryParent {
-                            group,
-                            group_noun: group_noun.clone(),
-                            via: None,
-                            rule: true,
-                        });
+                        .push(SecondaryParent { group, group_noun: group_noun.clone(), via: None, rule: true, });
                 } else if let Some(via) = member.via() {
                     index
                         .by_member
@@ -482,7 +391,6 @@ pub struct GroupScope {
 }
 
 /// 把 `group` 展开到设计元素：嵌套的 GPWL / GPSET（含经 `GPREF` 引用来的）按前序展开，每个分组只展开
-/// 一次，引用成环也会停；非分组成员原样收下，同一元素经多条路径收录只留第一次。分组本身不进
 /// `members`——它不出几何，交给生成 / 记录的是它管的元素。
 pub fn expand_group_on(store: &dyn TreeStore, group: RefU64) -> anyhow::Result<GroupScope> {
     expand_group_with_rules_on(store, group, None)
@@ -490,7 +398,6 @@ pub fn expand_group_on(store: &dyn TreeStore, group: RefU64) -> anyhow::Result<G
 
 /// [`expand_group_on`] 的规则感知版：每一层成员都走 [`resolved_members_with_rules`]，
 /// 于是规则组在嵌套展开时也补出 `SCOSEL` 命中的成员。
-///
 /// `scope = None`（或开关关、或该层没有非空 `SCOSEL`）时与 [`expand_group_on`] 逐字相同——
 /// 判据全在 [`resolved_members_with_rules`] 里，这里不再重复一遍。
 pub fn expand_group_with_rules_on(
@@ -533,9 +440,8 @@ fn noun_of(store: &dyn TreeStore, refno: RefU64) -> anyhow::Result<String> {
 }
 
 /// 内存里的树（[`TreeStore`] 的测试替身）：每个元素只有 TYPE、成员和（GPITEM 才有的）GPREF。
-/// 本模块的单测与 `web_service::handlers` 的分组契约快照共用。
-#[cfg(test)]
-pub(crate) mod fake_store {
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod fake_store {
     use std::collections::{HashMap, HashSet};
 
     use aios_core::{NamedAttrMap, NamedAttrValue, RefU64};
@@ -545,63 +451,40 @@ pub(crate) mod fake_store {
     use crate::data_interface::direct_tree::TreeStore;
 
     #[derive(Default)]
-    pub(crate) struct FakeStore {
+    pub struct FakeStore {
         elements: HashMap<RefU64, (&'static str, Vec<RefU64>, Option<RefU64>)>,
-        /// 显式 int 数组属性（只有 `SCOSEL` 用得上），按属性名存原字。
         int_arrays: HashMap<(RefU64, String), Vec<i32>>,
-        /// 显式标量整数（`GPRFTY`）。没挂这条就当属性不存在。
         ints: HashMap<(RefU64, String), i32>,
-        /// 存在但非整数数组的显式属性（模拟非 `IntArray`/`RawWords` 的异常 `SCOSEL`）。
         non_array_attrs: HashSet<(RefU64, String)>,
-        /// 这些高位字的库不在 MDB，指过去回 `DbNotInMdb`；其余缺失回 `NoSuchElement`。
-        pub(crate) foreign: HashSet<u32>,
+        pub foreign: HashSet<u32>,
     }
 
     impl FakeStore {
-        pub(crate) fn add(&mut self, refno: RefU64, noun: &'static str, members: &[RefU64]) {
+        pub fn add(&mut self, refno: RefU64, noun: &'static str, members: &[RefU64]) {
             self.elements.insert(refno, (noun, members.to_vec(), None));
         }
-
-        pub(crate) fn item(&mut self, refno: RefU64, gpref: Option<RefU64>) {
-            self.elements
-                .insert(refno, (GROUP_ITEM_NOUN, Vec::new(), gpref));
+        pub fn item(&mut self, refno: RefU64, gpref: Option<RefU64>) {
+            self.elements.insert(refno, (GROUP_ITEM_NOUN, Vec::new(), gpref));
         }
-
-        /// 给元素挂一段 `SCOSEL` 原字（夹具里的规则组用）。
-        pub(crate) fn scosel(&mut self, refno: RefU64, words: &[i32]) {
-            self.non_array_attrs
-                .remove(&(refno, GROUP_RULE_ATTRIBUTE.to_string()));
-            self.int_arrays
-                .insert((refno, GROUP_RULE_ATTRIBUTE.to_string()), words.to_vec());
+        pub fn scosel(&mut self, refno: RefU64, words: &[i32]) {
+            self.non_array_attrs.remove(&(refno, GROUP_RULE_ATTRIBUTE.to_string()));
+            self.int_arrays.insert((refno, GROUP_RULE_ATTRIBUTE.to_string()), words.to_vec());
         }
-
-        /// 给 GPITEM 挂显式整数 `GPRFTY`。`0` 与缺属性在解析侧同义。
-        pub(crate) fn gprfty(&mut self, refno: RefU64, value: i32) {
-            self.ints
-                .insert((refno, super::GROUP_REF_TYPE_ATTRIBUTE.to_string()), value);
+        pub fn gprfty(&mut self, refno: RefU64, value: i32) {
+            self.ints.insert((refno, super::GROUP_REF_TYPE_ATTRIBUTE.to_string()), value);
         }
 
         /// 模拟 `SCOSEL` 属性存在但存储类型不是数组（触发 `DirectStoreError::Extract`）。
-        pub(crate) fn scosel_non_array(&mut self, refno: RefU64) {
-            self.int_arrays
-                .remove(&(refno, GROUP_RULE_ATTRIBUTE.to_string()));
-            self.non_array_attrs
-                .insert((refno, GROUP_RULE_ATTRIBUTE.to_string()));
+        pub fn scosel_non_array(&mut self, refno: RefU64) {
+            self.int_arrays.remove(&(refno, GROUP_RULE_ATTRIBUTE.to_string()));
+            self.non_array_attrs.insert((refno, GROUP_RULE_ATTRIBUTE.to_string()));
         }
-
         fn missing(&self, refno: RefU64) -> DirectStoreError {
             let high = (refno.0 >> 32) as u32;
             if self.foreign.contains(&high) {
-                DirectStoreError::DbNotInMdb {
-                    dbnum: high as i32,
-                    refno: refno.to_string(),
-                }
+                DirectStoreError::DbNotInMdb { dbnum: high as i32, refno: refno.to_string(), }
             } else {
-                DirectStoreError::NoSuchElement {
-                    refno: refno.to_string(),
-                    dbnum: high as i32,
-                    sesno: None,
-                }
+                DirectStoreError::NoSuchElement { refno: refno.to_string(), dbnum: high as i32, sesno: None, }
             }
         }
     }
@@ -613,49 +496,29 @@ pub(crate) mod fake_store {
                 .get(&refno)
                 .ok_or_else(|| self.missing(refno))?;
             let mut attrs = NamedAttrMap::default();
-            attrs.map.insert(
-                "TYPE".into(),
-                NamedAttrValue::StringType((*noun).to_string()),
-            );
+            attrs.map.insert("TYPE".into(), NamedAttrValue::StringType((*noun).to_string()));
             if let Some(target) = gpref {
-                attrs
-                    .map
-                    .insert("GPREF".into(), NamedAttrValue::RefU64Type(*target));
+                attrs.map.insert("GPREF".into(), NamedAttrValue::RefU64Type(*target));
             }
             Ok(attrs)
         }
-
         fn members(&self, refno: RefU64) -> Result<Vec<RefU64>, DirectStoreError> {
             self.elements
                 .get(&refno)
                 .map(|(_, members, _)| members.clone())
                 .ok_or_else(|| self.missing(refno))
         }
-
-        fn explicit_int_array(
-            &self,
-            refno: RefU64,
-            attr: &str,
-        ) -> Result<Option<Vec<i32>>, DirectStoreError> {
-            // 元素本身不存在时要报错（与真实现一致：先定位元素，再找属性），
+        fn explicit_int_array(&self, refno: RefU64, attr: &str) -> Result<Option<Vec<i32>>, DirectStoreError> {
             // 元素在但没这个属性才回 `None`。
             if !self.elements.contains_key(&refno) {
                 return Err(self.missing(refno));
             }
             if self.non_array_attrs.contains(&(refno, attr.to_string())) {
-                return Err(DirectStoreError::Extract {
-                    refno: refno.to_string(),
-                    detail: format!("属性 {attr} 存在但不是整数数组"),
-                });
+                return Err(DirectStoreError::Extract { refno: refno.to_string(), detail: format!("属性 {attr} 存在但不是整数数组"), });
             }
             Ok(self.int_arrays.get(&(refno, attr.to_string())).cloned())
         }
-
-        fn explicit_int(
-            &self,
-            refno: RefU64,
-            attr: &str,
-        ) -> Result<Option<i32>, DirectStoreError> {
+        fn explicit_int(&self, refno: RefU64, attr: &str) -> Result<Option<i32>, DirectStoreError> {
             if !self.elements.contains_key(&refno) {
                 return Err(self.missing(refno));
             }
@@ -669,12 +532,8 @@ mod tests {
     use super::fake_store::FakeStore;
     use super::*;
 
-    fn r(high: u32, low: u32) -> RefU64 {
-        RefU64::from_two_nums(high, low)
-    }
+    fn r(high: u32, low: u32) -> RefU64 { RefU64::from_two_nums(high, low) }
 
-    /// 设计库 1：WORL 1/1 ─ SITE 1/2 ─ ZONE 1/3 ─ BRAN 1/4。
-    /// 分组库 2：WORL 2/1 ─ GPWL 2/10 ─ GPSET 2/11 ─ GPITEM 2/12（→ ZONE 1/3）、GPITEM 2/13（→ BRAN 1/4）。
     fn sample() -> FakeStore {
         let mut store = FakeStore::default();
         store.add(r(1, 1), "WORL", &[r(1, 2)]);
@@ -695,16 +554,8 @@ mod tests {
         assert_eq!(
             resolved.members,
             vec![
-                ResolvedMember::Reference {
-                    via: r(2, 12),
-                    target: r(1, 3),
-                    noun: 0,
-                },
-                ResolvedMember::Reference {
-                    via: r(2, 13),
-                    target: r(1, 4),
-                    noun: 0,
-                },
+                ResolvedMember::Reference { via: r(2, 12), target: r(1, 3), noun: 0, },
+                ResolvedMember::Reference { via: r(2, 13), target: r(1, 4), noun: 0, },
             ]
         );
         assert!(resolved.unresolved.is_empty());
@@ -731,30 +582,14 @@ mod tests {
         let resolved = resolved_members_on(&store, r(2, 11)).unwrap();
         assert_eq!(
             resolved.members,
-            vec![ResolvedMember::Reference {
-                via: r(2, 12),
-                target: r(1, 3),
-                noun: 0,
-            }]
+            vec![ResolvedMember::Reference { via: r(2, 12), target: r(1, 3), noun: 0, }]
         );
         assert_eq!(
             resolved.unresolved,
             vec![
-                UnresolvedSlot {
-                    via: r(2, 20),
-                    target: None,
-                    reason: UnresolvedReason::GprefMissing
-                },
-                UnresolvedSlot {
-                    via: r(2, 21),
-                    target: Some(r(9, 5)),
-                    reason: UnresolvedReason::DbNotInMdb
-                },
-                UnresolvedSlot {
-                    via: r(2, 22),
-                    target: Some(r(1, 999)),
-                    reason: UnresolvedReason::TargetMissing
-                },
+                UnresolvedSlot { via: r(2, 20), target: None, reason: UnresolvedReason::GprefMissing },
+                UnresolvedSlot { via: r(2, 21), target: Some(r(9, 5)), reason: UnresolvedReason::DbNotInMdb },
+                UnresolvedSlot { via: r(2, 22), target: Some(r(1, 999)), reason: UnresolvedReason::TargetMissing },
             ]
         );
     }
@@ -767,15 +602,10 @@ mod tests {
         let resolved = resolved_members_on(&store, r(2, 11)).unwrap();
         assert_eq!(
             resolved.members,
-            vec![ResolvedMember::Reference {
-                via: r(2, 12),
-                target: r(1, 3),
-                noun: 0,
-            }]
+            vec![ResolvedMember::Reference { via: r(2, 12), target: r(1, 3), noun: 0, }]
         );
     }
 
-    /// `GPRFTY == 0`：解析结果就是 `GPREF` 指向的宿主，不带隐含 noun。
     #[test]
     fn gprfty_zero_resolves_to_the_host() {
         let mut store = sample();
@@ -783,17 +613,12 @@ mod tests {
         let resolved = resolved_members_on(&store, r(2, 11)).unwrap();
         assert_eq!(
             resolved.members[0],
-            ResolvedMember::Reference {
-                via: r(2, 12),
-                target: r(1, 3),
-                noun: 0,
-            }
+            ResolvedMember::Reference { via: r(2, 12), target: r(1, 3), noun: 0, }
         );
         assert_eq!(resolved.members[0].element(), r(1, 3));
         assert_eq!(resolved.members[0].noun(), 0);
     }
 
-    /// `GPRFTY != 0`：宿主 refno 不变，成员带上这个 noun hash（隐含管段，典型 TUBI）。
     #[test]
     fn a_nonzero_gprfty_resolves_to_an_implied_element_of_that_noun() {
         let mut store = sample();
@@ -804,38 +629,20 @@ mod tests {
         let resolved = resolved_members_on(&store, r(2, 11)).unwrap();
         assert_eq!(
             resolved.members[0],
-            ResolvedMember::Reference {
-                via: r(2, 12),
-                target: r(1, 3),
-                noun: tubi,
-            }
+            ResolvedMember::Reference { via: r(2, 12), target: r(1, 3), noun: tubi, }
         );
-        assert_eq!(
-            resolved.members[0].element(),
-            r(1, 3),
-            "隐含元素不另编 refno，element() 仍是宿主"
-        );
+        assert_eq!(resolved.members[0].element(), r(1, 3), "隐含元素不另编 refno，element() 仍是宿主");
         assert_eq!(resolved.members[0].noun(), tubi);
         assert_eq!(resolved.members[0].via(), Some(r(2, 12)));
-        // 同一宿主上的普通引用（GPRFTY 缺省）与隐含管段是两条成员。
         assert_eq!(
             &resolved.members[1..],
             &[
-                ResolvedMember::Reference {
-                    via: r(2, 14),
-                    target: r(1, 3),
-                    noun: 0,
-                },
-                ResolvedMember::Reference {
-                    via: r(2, 13),
-                    target: r(1, 4),
-                    noun: 0,
-                },
+                ResolvedMember::Reference { via: r(2, 14), target: r(1, 3), noun: 0, },
+                ResolvedMember::Reference { via: r(2, 13), target: r(1, 4), noun: 0, },
             ]
         );
     }
 
-    /// 没写 `GPRFTY` 与写成 0 一样：解到宿主，noun 为 0。
     #[test]
     fn a_missing_gprfty_is_treated_as_zero() {
         let resolved = resolved_members_on(&sample(), r(2, 11)).unwrap();
@@ -846,18 +653,13 @@ mod tests {
         );
         assert_eq!(
             resolved.members[0],
-            ResolvedMember::Reference {
-                via: r(2, 12),
-                target: r(1, 3),
-                noun: 0,
-            }
+            ResolvedMember::Reference { via: r(2, 12), target: r(1, 3), noun: 0, }
         );
     }
 
     #[test]
     fn index_maps_targets_back_to_their_groups_through_nested_sets() {
         let mut store = sample();
-        // 嵌套：GPSET 2/11 再收录 GPSET 2/30，后者收录 SITE 1/2。
         store.add(r(2, 11), "GPSET", &[r(2, 12), r(2, 13), r(2, 15)]);
         store.item(r(2, 15), Some(r(2, 30)));
         store.add(r(2, 30), "GPSET", &[r(2, 31)]);
@@ -873,10 +675,7 @@ mod tests {
         assert_eq!(index.parents_of(r(1, 4)), &[parent(r(2, 11), r(2, 13))]);
         assert_eq!(index.parents_of(r(2, 30)), &[parent(r(2, 11), r(2, 15))]);
         assert_eq!(index.parents_of(r(1, 2)), &[parent(r(2, 30), r(2, 31))]);
-        assert!(
-            index.parents_of(r(2, 11)).is_empty(),
-            "GPWL → GPSET 是主链，不算二级收录"
-        );
+        assert!(index.parents_of(r(2, 11)).is_empty(), "GPWL → GPSET 是主链，不算二级收录");
         assert!(index.parents_of(r(1, 1)).is_empty());
     }
 
@@ -890,7 +689,6 @@ mod tests {
     #[test]
     fn nested_and_cyclic_groups_expand_once_in_preorder() {
         let mut store = sample();
-        // GPSET 2/11 → ZONE 1/3、GPSET 2/30、BRAN 1/4；GPSET 2/30 → SITE 1/2、BRAN 1/4、回指 GPSET 2/11。
         store.add(r(2, 11), "GPSET", &[r(2, 12), r(2, 15), r(2, 13)]);
         store.item(r(2, 15), Some(r(2, 30)));
         store.add(r(2, 30), "GPSET", &[r(2, 31), r(2, 32), r(2, 33)]);
@@ -919,15 +717,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![UnresolvedReason::GprefMissing, UnresolvedReason::DbNotInMdb]
         );
-
         store.add(r(2, 11), "GPSET", &[]);
-        assert_eq!(
-            expand_group_on(&store, r(2, 10)).unwrap(),
-            GroupScope::default()
-        );
+        assert_eq!(expand_group_on(&store, r(2, 10)).unwrap(), GroupScope::default());
     }
-
-    // ── G3：规则成员 ──────────────────────────────────────────────────────────
 
     /// 夹具求值域：`DESC` 文本表 + noun 表，口径与 `scosel_eval` 的 `FixtureScope` 一致。
     #[derive(Default)]
@@ -939,15 +731,11 @@ mod tests {
     impl RuleScope {
         fn with_text(mut self, text: &str, refnos: &[RefU64]) -> Self {
             self.texts.insert(
-                (
-                    super::super::scosel_eval::desc_attribute_hash(),
-                    text.to_string(),
-                ),
+                (super::super::scosel_eval::desc_attribute_hash(), text.to_string()),
                 refnos.iter().copied().collect(),
             );
             self
         }
-
         fn with_noun(mut self, noun: u32, refnos: &[RefU64]) -> Self {
             self.nouns.insert(noun, refnos.iter().copied().collect());
             self
@@ -961,7 +749,6 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         }
-
         fn refnos_of_noun(&self, noun_hash: u32) -> HashSet<RefU64> {
             self.nouns.get(&noun_hash).cloned().unwrap_or_default()
         }
@@ -969,12 +756,8 @@ mod tests {
 
     const ZONE_HASH: u32 = 640_493;
 
-    /// 一条 `ALL ZONE WITH ( ATTRIB DESC OF ZONE EQ '<text>' )` 的 SCOSEL 原字，
-    /// 逐字照 `library/scosel-semantics.md` §2 的 35 字真实样本，只换文本。
     fn zone_rule_words(text: &str) -> Vec<i32> {
-        use super::super::scosel::{
-            OP_ATTR_OF, OP_ATTRIBUTE_ID, OP_CLASS, OP_FILTER, OP_RULE_GROUP, OP_STR_EQ, OP_TEXT,
-        };
+        use super::super::scosel::{ OP_ATTR_OF, OP_ATTRIBUTE_ID, OP_CLASS, OP_FILTER, OP_RULE_GROUP, OP_STR_EQ, OP_TEXT, };
         let chars: Vec<i32> = text.chars().map(|c| c as i32).collect();
         let mut words = vec![
             0,
@@ -987,7 +770,6 @@ mod tests {
             OP_FILTER,
             0,
             1,
-            // 106,4,<DESC>,1,120,0
             106,
             4,
             super::super::scosel_eval::desc_attribute_hash() as i32,
@@ -1008,41 +790,24 @@ mod tests {
         words.push(OP_STR_EQ);
         // `100015` 的 len **含自身**：`len = 1(len) + 1(前导 1) + 表达式字数`。
         // 表达式从 `filter_at + 3` 起（`filter_at` 是 `100015` 自己），所以表达式字数
-        // = `words.len() - (filter_at + 3)`。
         let filter_at = 7;
         words[filter_at + 1] = (2 + (words.len() - filter_at - 3)) as i32;
         words[0] = words.len() as i32;
         words
     }
 
-    /// VAL-MEMBER-001：`Rule` 变体的两个访问器；两个既有变体行为不变。
     #[test]
     fn a_rule_member_returns_its_element_and_carries_no_via() {
         let element = r(1, 3);
         let rule = ResolvedMember::Rule { element };
-        assert_eq!(
-            rule.element(),
-            element,
-            "规则成员的 element() 必须是那个元素"
-        );
-        assert_eq!(
-            rule.via(),
-            None,
-            "规则成员没有经由的 GPITEM，via() 必须是 None"
-        );
+        assert_eq!(rule.element(), element, "规则成员的 element() 必须是那个元素");
+        assert_eq!(rule.via(), None, "规则成员没有经由的 GPITEM，via() 必须是 None");
         assert!(rule.is_rule());
-
-        // 既有两个变体不变。
         let owned = ResolvedMember::Owned(r(2, 11));
         assert_eq!(owned.element(), r(2, 11));
         assert_eq!(owned.via(), None);
         assert!(!owned.is_rule());
-
-        let reference = ResolvedMember::Reference {
-            via: r(2, 12),
-            target: r(1, 3),
-            noun: 0,
-        };
+        let reference = ResolvedMember::Reference { via: r(2, 12), target: r(1, 3), noun: 0, };
         assert_eq!(reference.element(), r(1, 3));
         assert_eq!(reference.via(), Some(r(2, 12)));
         assert!(!reference.is_rule());
@@ -1062,14 +827,11 @@ mod tests {
         }
     }
 
-    /// VAL-MEMBER-003：开关关着时，即使有非空 SCOSEL、即使给了 scope，也不追加规则成员。
     #[test]
     fn a_closed_switch_appends_no_rule_member_even_with_a_non_empty_scosel() {
         let mut store = sample();
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
-        let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3)])
-            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
         let _off = crate::options::GroupScoselOverride::set(false);
         assert_eq!(
             resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap(),
@@ -1078,13 +840,10 @@ mod tests {
         );
     }
 
-    /// VAL-MEMBER-004：GPSET 没有 SCOSEL 时，即使开关开、即使给了 scope，也不追加。
     #[test]
     fn a_set_without_scosel_gets_no_rule_member_even_with_the_switch_on() {
         let store = sample();
-        let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3)])
-            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
         let _on = crate::options::GroupScoselOverride::set(true);
         assert_eq!(
             resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap(),
@@ -1093,7 +852,6 @@ mod tests {
         );
     }
 
-    /// 空数组（len=0 的 hunk）等同于「没有规则」，不是一条坏槽。
     #[test]
     fn an_empty_scosel_counts_as_no_rule_at_all() {
         let mut store = sample();
@@ -1105,27 +863,19 @@ mod tests {
         assert!(resolved.unresolved.is_empty(), "空规则组不该产生坏槽");
     }
 
-    /// VAL-MEMBER-005：存储成员在前（原序、via 有值），规则命中在后；重复的元素只留存储那条。
     #[test]
     fn stored_members_come_first_and_rule_hits_are_appended_without_duplicates() {
         let mut store = sample();
-        // 规则命中 BRAN 1/4（已在存储成员里，经 GPITEM 2/13）与 ZONE 1/3（不在存储成员里）。
-        // 夹具改成：存储成员只留 GPITEM 2/13 → BRAN 1/4。
         store.add(r(2, 11), "GPSET", &[r(2, 13)]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
         let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3), r(1, 4)])
-            .with_noun(ZONE_HASH, &[r(1, 3), r(1, 4)]);
+            .with_text("AREA01PIPE", &[r(1, 3), r(1, 4)]).with_noun(ZONE_HASH, &[r(1, 3), r(1, 4)]);
         let _on = crate::options::GroupScoselOverride::set(true);
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
         assert_eq!(
             resolved.members,
             vec![
-                ResolvedMember::Reference {
-                    via: r(2, 13),
-                    target: r(1, 4),
-                    noun: 0,
-                },
+                ResolvedMember::Reference { via: r(2, 13), target: r(1, 4), noun: 0, },
                 ResolvedMember::Rule { element: r(1, 3) },
             ],
             "存储成员在前（via 有值），规则命中在后；BRAN 1/4 已在存储里，不再作为规则成员重复出现"
@@ -1141,11 +891,7 @@ mod tests {
         let scope = RuleScope::default();
         let _on = crate::options::GroupScoselOverride::set(true);
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
-        // 存储成员照常解析（坏的是规则，不是 GPREF 链）。
-        assert_eq!(
-            resolved.members,
-            resolved_members_on(&store, r(2, 11)).unwrap().members
-        );
+        assert_eq!(resolved.members, resolved_members_on(&store, r(2, 11)).unwrap().members);
         assert_eq!(
             resolved
                 .unresolved
@@ -1161,30 +907,22 @@ mod tests {
     #[test]
     fn an_unsupported_rule_reports_scosel_unsupported_and_keeps_the_good_hits() {
         let mut store = sample();
-        // 存储成员只留 GPITEM 2/13（→ BRAN 1/4），让第一条规则算出的 ZONE 1/3 不在存储成员里，
-        // 这样「部分成功」的成员一定是规则路径带进来的。
         store.add(r(2, 11), "GPSET", &[r(2, 13)]);
-        // 两条规则：第一条认得出（ZONE + DESC），第二条属性 hash 不是 DESC（NAME）。
         let good = zone_rule_words("AREA01PIPE");
         let mut bad = zone_rule_words("WHATEVER");
-        // 把 `106,4,<DESC>` 的 hash 换成 NAME（639374）。
         let desc_at = bad
             .iter()
             .position(|word| *word == super::super::scosel_eval::desc_attribute_hash() as i32)
             .expect("夹具里应有 DESC hash");
         bad[desc_at] = e3d_attlib::db1_hash("NAME") as i32;
         // 第二条规则自成一段：用段外的老形状 `100007,<attr>,100015,...`——decode 两种形状
-        // 都认（`scosel.rs` 的 `OP_RULE_GROUP` 分支），而 class 段里的规则组标记只够配第一条。
         let mut words = good.clone();
         words[0] = 0;
         words.extend_from_slice(&[super::super::scosel::OP_RULE_GROUP, ZONE_HASH as i32]);
         words.extend_from_slice(&bad[7..]);
         words[0] = words.len() as i32;
         store.scosel(r(2, 11), &words);
-
-        let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3)])
-            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
         let _on = crate::options::GroupScoselOverride::set(true);
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
         assert!(
@@ -1205,21 +943,14 @@ mod tests {
         );
     }
 
-    /// VAL-LIVE-003 的单元侧底座：规则完整解出、求值器没有认不出的形状、但命中 0 个成员时，
     /// 必须出一条 `scosel_no_match`——不能回「0 成员 + 0 槽」的静默空转。
-    ///
-    /// APS 实测正好三条走这条码（`/AREA01_HVAC`、`/AREA03_HVAC`、`/AREA03_SUPP`），
     /// 见 `library/g3-rule-members.md` §5 与 E3D `Q ALL` 的 `None`。
     #[test]
     fn a_rule_that_matches_nothing_reports_scosel_no_match() {
         let mut store = sample();
-        // 存储成员清零：这条码只说「规则这条来源没命中」，别被 GPITEM 成员的成败干扰。
         store.add(r(2, 11), "GPSET", &[]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01HVAC"));
-        // 求值域里没有任何 DESC == AREA01HVAC 的元素（真库语料就是这样）。
-        let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3)])
-            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
         let _on = crate::options::GroupScoselOverride::set(true);
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
         assert!(resolved.members.is_empty(), "{:?}", resolved.members);
@@ -1232,15 +963,12 @@ mod tests {
             vec!["scosel_no_match"],
             "规则没坏、只是没命中：必须出 scosel_no_match，不能静默"
         );
-
-        // 反向：命中非空时不许出这条码。
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
         assert_eq!(resolved.members.len(), 1, "{:?}", resolved.members);
         assert!(resolved.unresolved.is_empty(), "{:?}", resolved.unresolved);
 
         // 反向：有认不出的形状时只出 `scosel_unsupported`，不叠一条 no_match
-        // （同一规则两个槽，前端只能猜哪个是原因）。
         let mut bad = zone_rule_words("AREA01PIPE");
         let desc_at = bad
             .iter()
@@ -1260,10 +988,6 @@ mod tests {
         );
     }
 
-    /// 空分组也要点名：既没有存储成员、也没有规则时，出 `group_empty`。
-    ///
-    /// APS 的 `/ACCEPT-GROUP`（`2013286764_3`）就是这种组——0 个 GPITEM、0 字 `SCOSEL`。
-    /// 它是 VAL-LIVE-003「无一个是 0 节点且 0 unresolved」在真库上的最后一个缺口。
     #[test]
     fn a_group_with_neither_members_nor_rules_reports_group_empty() {
         let mut store = sample();
@@ -1281,8 +1005,6 @@ mod tests {
             vec!["group_empty"],
             "空分组必须出 group_empty，不能 0 节点 + 0 槽"
         );
-
-        // 空 SCOSEL 也是空分组（不是一条坏槽）。
         store.scosel(r(2, 11), &[]);
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
         assert_eq!(
@@ -1293,8 +1015,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["group_empty"]
         );
-
-        // 已有坏槽的分组不再叠 group_empty（同一次解析两个原因码会自相矛盾）。
         let mut bad = sample();
         bad.add(r(2, 11), "GPSET", &[r(2, 20)]);
         bad.item(r(2, 20), None);
@@ -1308,32 +1028,19 @@ mod tests {
             vec!["gpref_missing"],
             "坏 GPREF 槽本身就是「为什么没有成员」，不再叠 group_empty"
         );
-
-        // 开关关着时一个槽都不多（「开关关 = 逐字不变」）。
-        // 注意：`GroupScoselOverride::set` 是进程级互斥量，两个守卫同时在栈上会自锁——
-        // 先把上一个守卫落掉（作用域结束）再取下一个。
         drop(_on);
         let _off = crate::options::GroupScoselOverride::set(false);
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
         assert!(resolved.unresolved.is_empty(), "{:?}", resolved.unresolved);
     }
 
-    /// VAL-MEMBER-008：三个既有原因码仍然只表示 GPREF 链的三种失败，语义没被复用。
     #[test]
     fn the_three_gpref_reason_codes_keep_their_meaning() {
         assert_eq!(UnresolvedReason::GprefMissing.as_str(), "gpref_missing");
         assert_eq!(UnresolvedReason::DbNotInMdb.as_str(), "db_not_in_mdb");
         assert_eq!(UnresolvedReason::TargetMissing.as_str(), "target_missing");
-        assert_eq!(
-            UnresolvedReason::ScoselEvalFailed.as_str(),
-            "scosel_eval_failed"
-        );
-        assert_eq!(
-            UnresolvedReason::ScoselUnsupported.as_str(),
-            "scosel_unsupported"
-        );
-
-        // 开关开着 + 有 scope，坏 GPREF 槽仍然出原三条码，一条规则码都不多。
+        assert_eq!(UnresolvedReason::ScoselEvalFailed.as_str(), "scosel_eval_failed");
+        assert_eq!(UnresolvedReason::ScoselUnsupported.as_str(), "scosel_unsupported");
         let mut store = sample();
         store.foreign.insert(9);
         store.add(r(2, 11), "GPSET", &[r(2, 20), r(2, 21), r(2, 22)]);
@@ -1349,43 +1056,27 @@ mod tests {
                 .iter()
                 .map(|slot| slot.reason)
                 .collect::<Vec<_>>(),
-            vec![
-                UnresolvedReason::GprefMissing,
-                UnresolvedReason::DbNotInMdb,
-                UnresolvedReason::TargetMissing,
-            ]
+            vec![UnresolvedReason::GprefMissing, UnresolvedReason::DbNotInMdb, UnresolvedReason::TargetMissing,]
         );
     }
 
     /// 接线：`expand_group_with_rules_on` 在 `scope = None` 时必须与 `expand_group_on`
-    /// 逐字相同——这是「开关关时响应逐字不变」在生成 / 记录这条路上的底座。
     #[test]
     fn expanding_without_a_scope_matches_the_stored_only_expansion() {
         let store = sample();
-        assert_eq!(
-            expand_group_with_rules_on(&store, r(2, 10), None).unwrap(),
-            expand_group_on(&store, r(2, 10)).unwrap()
-        );
+        assert_eq!(expand_group_with_rules_on(&store, r(2, 10), None).unwrap(), expand_group_on(&store, r(2, 10)).unwrap());
     }
 
     /// 接线：规则组的成员要能进 `GroupScope.members`，否则 `/model/generate` 与
-    /// `/model/records` 对规则组仍然是空的（G3 的核心修复点）。
     #[test]
     fn a_rule_group_expands_to_its_rule_hits_when_the_scope_is_given() {
         let mut store = sample();
-        // GPSET 2/11 的存储成员清零，只留规则：命中 ZONE 1/3。
         store.add(r(2, 11), "GPSET", &[]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
-        let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3)])
-            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
         let _on = crate::options::GroupScoselOverride::set(true);
         let expanded = expand_group_with_rules_on(&store, r(2, 10), Some(&scope)).unwrap();
-        assert_eq!(
-            expanded.members,
-            vec![r(1, 3)],
-            "规则命中的 ZONE 必须进 GroupScope.members，生成与记录才有范围"
-        );
+        assert_eq!(expanded.members, vec![r(1, 3)], "规则命中的 ZONE 必须进 GroupScope.members，生成与记录才有范围");
         assert!(expanded.unresolved.is_empty());
     }
 
@@ -1395,9 +1086,7 @@ mod tests {
         let mut store = sample();
         store.add(r(2, 11), "GPSET", &[]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
-        let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3)])
-            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
         let _off = crate::options::GroupScoselOverride::set(false);
         assert_eq!(
             expand_group_with_rules_on(&store, r(2, 10), Some(&scope)).unwrap(),
@@ -1407,7 +1096,6 @@ mod tests {
     }
 
     /// 接线：`GroupIndex::build_with_scope(None)` 与 `build` 逐字相同（反查表不得因
-    /// G3 接线而变形状）。
     #[test]
     fn the_group_index_without_a_scope_matches_the_plain_build() {
         let store = sample();
@@ -1419,65 +1107,38 @@ mod tests {
         }
     }
 
-    /// 接线：给了求值域且开关开着时，规则命中进反查表。行上没有 GPITEM，
     /// `via` 是 `None`、`rule` 是 true。同一张表里的显式 GPITEM 仍按原样反查。
     #[test]
     fn rule_hits_are_indexed_when_the_scope_is_given() {
         let mut store = sample();
-        // 存储成员只留 GPITEM 2/13 → BRAN 1/4；规则另命中 ZONE 1/3。
         store.add(r(2, 11), "GPSET", &[r(2, 13)]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
-        let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3)])
-            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
         let _on = crate::options::GroupScoselOverride::set(true);
-        let index =
-            GroupIndex::build_with_scope(&store, &[r(1, 1), r(2, 1)], Some(&scope)).unwrap();
+        let index = GroupIndex::build_with_scope(&store, &[r(1, 1), r(2, 1)], Some(&scope)).unwrap();
         assert_eq!(
             index.parents_of(r(1, 4)),
-            &[SecondaryParent {
-                group: r(2, 11),
-                group_noun: GROUP_SET_NOUN.to_string(),
-                via: Some(r(2, 13)),
-                rule: false,
-            }],
+            &[SecondaryParent { group: r(2, 11), group_noun: GROUP_SET_NOUN.to_string(), via: Some(r(2, 13)), rule: false, }],
             "显式成员仍按 GPITEM 反查"
         );
         assert_eq!(
             index.parents_of(r(1, 3)),
-            &[SecondaryParent {
-                group: r(2, 11),
-                group_noun: GROUP_SET_NOUN.to_string(),
-                via: None,
-                rule: true,
-            }]
+            &[SecondaryParent { group: r(2, 11), group_noun: GROUP_SET_NOUN.to_string(), via: None, rule: true, }]
         );
     }
 
-    /// 开关关着时即使给了 scope，也不求值、不收规则行。显式成员与旧反查表一致。
     #[test]
     fn a_closed_switch_does_not_index_rule_hits() {
         let mut store = sample();
         store.add(r(2, 11), "GPSET", &[r(2, 13)]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
-        let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3)])
-            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
         let _off = crate::options::GroupScoselOverride::set(false);
-        let index =
-            GroupIndex::build_with_scope(&store, &[r(1, 1), r(2, 1)], Some(&scope)).unwrap();
-        assert!(
-            index.parents_of(r(1, 3)).is_empty(),
-            "开关关着时规则命中不进反查表"
-        );
+        let index = GroupIndex::build_with_scope(&store, &[r(1, 1), r(2, 1)], Some(&scope)).unwrap();
+        assert!(index.parents_of(r(1, 3)).is_empty(), "开关关着时规则命中不进反查表");
         assert_eq!(
             index.parents_of(r(1, 4)),
-            &[SecondaryParent {
-                group: r(2, 11),
-                group_noun: GROUP_SET_NOUN.to_string(),
-                via: Some(r(2, 13)),
-                rule: false,
-            }]
+            &[SecondaryParent { group: r(2, 11), group_noun: GROUP_SET_NOUN.to_string(), via: Some(r(2, 13)), rule: false, }]
         );
     }
 
@@ -1506,31 +1167,19 @@ mod tests {
     #[test]
     fn rule_hits_fully_overlapping_stored_gpitems_do_not_report_scosel_no_match() {
         let mut store = sample();
-        // 存储 GPITEM 2/12 已收录 ZONE 1/3，规则也只命中 ZONE 1/3。
         store.add(r(2, 11), "GPSET", &[r(2, 12)]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
-        let scope = RuleScope::default()
-            .with_text("AREA01PIPE", &[r(1, 3)])
-            .with_noun(ZONE_HASH, &[r(1, 3)]);
+        let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
         let _on = crate::options::GroupScoselOverride::set(true);
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
         assert_eq!(
             resolved.members,
-            vec![ResolvedMember::Reference {
-                via: r(2, 12),
-                target: r(1, 3),
-                noun: 0,
-            }],
+            vec![ResolvedMember::Reference { via: r(2, 12), target: r(1, 3), noun: 0, }],
             "存储成员优先保留且不重复"
         );
-        assert!(
-            resolved.unresolved.is_empty(),
-            "规则命中全部与存储成员重叠时不该误报 scosel_no_match：{:?}",
-            resolved.unresolved
-        );
+        assert!(resolved.unresolved.is_empty(), "规则命中全部与存储成员重叠时不该误报 scosel_no_match：{:?}", resolved.unresolved);
     }
 
-    /// P1-2：合法解码但 `decoded.rules` 为空（如 `encode(&Scosel::default())`）走 `note_empty_group`，
     /// 不误报 `scosel_no_match`。
     #[test]
     fn a_decoded_scosel_with_no_rules_reports_group_empty_not_scosel_no_match() {
@@ -1556,10 +1205,6 @@ mod tests {
         store.add(r(2, 11), "GPSET", &[r(2, 12)]);
         let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
         assert_eq!(resolved.members.len(), 1);
-        assert!(
-            resolved.unresolved.is_empty(),
-            "有存储成员且 decoded.rules 为空不应出任何坏槽：{:?}",
-            resolved.unresolved
-        );
+        assert!(resolved.unresolved.is_empty(), "有存储成员且 decoded.rules 为空不应出任何坏槽：{:?}", resolved.unresolved);
     }
 }

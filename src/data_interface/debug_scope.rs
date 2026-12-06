@@ -1,25 +1,12 @@
 //! 调试限定域与增量链路追踪（计划 `docs/plans/2026-08-17-dbnum-increment-trace-plan.md`）。
-//!
 //! 一个开关干两件事（D3）：把本轮**数据批次**的检查圈到指定 dbnum，并把这些库在
 //! 链路六个裁决点上的中间量记下来。只能从命令行来（D2：`aios-database serve
 //! --debug-dbnum 7998,8000`），进不了配置文件，因此不会有人一个月前写进去忘了拿掉。
-//!
 //! 为什么需要它：2026-08-17 两次 live 轮次都停在第一道断言，而两次都因为关键中间量
-//! 只活在内存里、任务终态不落库、服务一拆栈就什么都不剩，无法当场定位。
-//!
-//! # 与 issue #10 的分界
-//!
 //! 这个形状与被剥夺了增量否决权的 `manual_db_nums` 长得一样。issue #10 的病**不是
 //! 「能收窄」**，是收窄之后它静默：7999 被划掉，watcher 每 30 秒发现一次增量、每次
-//! 跳过，日志与「MDB 里没这个库」一字不差。所以区别全部做在「有多大声」上：
-//!
-//! - [`excluded_reason`] 与 [`super::increment_manager::out_of_scope_reason`] 的输出
 //!   无交集，且必含 `--debug-dbnum`；
 //! - [`mode_notice`] 进每一份 preview / execute 回执的 `warnings`——只有 `println!`
-//!   而调用方回执里看不见的报告，视同没有报告；
-//! - `/health` 常驻一栏，任何人随时能看出这个服务是跛的。
-//!
-//! 三条都有测试钉着（D7）。
 
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -30,7 +17,6 @@ use serde_json::{Value, json};
 const TRACE_CAPACITY: usize = 4096;
 
 /// stdout 上每条追踪行的前缀。固定不变——它的用途就是从满屏
-/// `read file … finished in 14ms` 里被 grep 出来。
 pub const TRACE_PREFIX: &str = "AIOS-TRACE";
 
 /// 链路上的六个裁决点（计划 §4）。
@@ -82,9 +68,8 @@ fn state() -> MutexGuard<'static, DebugState> {
 
 /// 测试串行闸。本模块的状态是进程级的，而 `cargo test` 默认多线程并行：一条用例
 /// 装载限定域、另一条断言它是空的，谁先跑都会红。任何会碰 [`set_dbnums`] 的用例
-/// （包括别的模块里的）都必须先拿它。
-#[cfg(test)]
-pub(crate) fn test_guard() -> MutexGuard<'static, ()> {
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn test_guard() -> MutexGuard<'static, ()> {
     static GUARD: Mutex<()> = Mutex::new(());
     GUARD
         .lock()
@@ -92,11 +77,7 @@ pub(crate) fn test_guard() -> MutexGuard<'static, ()> {
 }
 
 /// 解析 `--debug-dbnum` 的取值（逗号分隔，允许空白）。
-///
 /// 认不出的值**报错**，不回落。这与 `AIOS_STARTUP_AUTORUN` 那类「认不出就退回配置
-/// 值」的处置刻意相反：那些开关有一个合法的配置缺省可退，而这里一旦把 `799x`
-/// 悄悄吞成「全范围」或「空集」，现场会表现为「参数写了但没生效」或「什么都没跑」，
-/// 两种都要人再花一轮才发现是自己拼错了。
 pub fn parse_dbnums(raw: &str) -> Result<Vec<u32>, String> {
     parse_dbnum_list(raw, "--debug-dbnum")
 }
@@ -129,28 +110,20 @@ pub fn set_dbnums(dbnums: Vec<u32>) {
     state().dbnums = dbnums;
 }
 
-pub fn dbnums() -> Vec<u32> {
-    state().dbnums.clone()
-}
+pub fn dbnums() -> Vec<u32> { state().dbnums.clone() }
 
 /// 本进程是否处于调试限定模式。
-pub fn active() -> bool {
-    !state().dbnums.is_empty()
-}
+pub fn active() -> bool { !state().dbnums.is_empty() }
 
 /// 这个 dbnum 允不允许进本轮数据批次。
-///
 /// **未启用时恒为 `true`**——这条是 D7 第二条护栏的全部内容：没给开关，判定就必须
-/// 与本特性引入前逐位相同。
 pub fn admits(dbnum: u32) -> bool {
     let dbnums = &state().dbnums;
     dbnums.is_empty() || dbnums.contains(&dbnum)
 }
 
 /// 被调试限定挡掉的库，说给人听的理由。
-///
 /// 必含 `--debug-dbnum`，且与 `out_of_scope_reason` 无交集（D7 第一条护栏）：两句话
-/// 长得一样，就是 issue #10 本身。
 pub fn excluded_reason(dbnum: u32) -> String {
     format!(
         "本进程按 --debug-dbnum {} 限定，跳过数据库 {dbnum}（这是调试限定，不是 MDB 范围判定）",
@@ -159,7 +132,6 @@ pub fn excluded_reason(dbnum: u32) -> String {
 }
 
 /// 进每一份 preview / execute 回执 `warnings` 的声明（D7 第三条护栏）。
-///
 /// 未启用时返回 `None`，回执一个字都不多。
 pub fn mode_notice() -> Option<String> {
     let dbnums = state().dbnums.clone();
@@ -183,10 +155,6 @@ fn render_dbnums(dbnums: &[u32]) -> String {
 
 /// 记一条追踪。未启用、或该 dbnum 不在限定域内时是无操作，且 `fields` 闭包
 /// **不会执行**——载荷构造（json 分配、协调器快照这类取证成本）只在真要记的时候
-/// 发生。「未启用时零成本」不能只靠调用点自觉：json! 的实参是急切求值的，扫描点
-/// 每轮全面重扫都会逐文件走到这里（2026-08-18 审核 P3）。
-///
-/// 同时写 stdout（JSON 行，带 [`TRACE_PREFIX`]）与进程内环形缓存（供
 /// `GET /api/v1/trace` 与 `aios-database trace` 在服务拆栈前取走）。
 pub fn trace(point: TracePoint, dbnum: u32, fields: impl FnOnce() -> Value) {
     {
@@ -196,9 +164,6 @@ pub fn trace(point: TracePoint, dbnum: u32, fields: impl FnOnce() -> Value) {
         }
     }
     // 闭包在锁外执行：取证可能要拿别的锁（如 batch_scheduler 入队点取
-    // InitializationCoordinator 快照），不许嵌在本模块的锁里制造锁序问题。
-    // 代价是「判定通过 → 落缓存」之间限定域理论上可变，但限定域只在 main 启动
-    // 时装载一次（测试另有串行闸），多记一条无害。
     let record = json!({
         "at": chrono::Local::now().to_rfc3339(),
         "point": point.as_str(),
@@ -215,7 +180,6 @@ pub fn trace(point: TracePoint, dbnum: u32, fields: impl FnOnce() -> Value) {
 }
 
 /// 取走缓存快照。`dbnum` 为 `None` 时不筛；`limit` 为 0 时取全部。
-///
 /// `dropped` 必须一起交出去：读的人得知道自己看的是不是完整的一段。
 pub fn snapshot(dbnum: Option<u32>, limit: usize) -> Value {
     let guard = state();
@@ -244,7 +208,6 @@ pub fn snapshot(dbnum: Option<u32>, limit: usize) -> Value {
 mod tests {
     use super::*;
 
-    /// 拿下串行闸并把进程级状态清空；闸随返回值的生命周期持有到用例结束。
     #[must_use]
     fn fresh() -> MutexGuard<'static, ()> {
         let lease = test_guard();
@@ -262,8 +225,6 @@ mod tests {
         assert_eq!(parse_dbnums("7998,7998").unwrap(), vec![7998]);
     }
 
-    /// 拼错的取值必须报错。回落成「全范围」会表现为「参数没生效」，回落成空集会
-    /// 表现为「什么都没跑」，两种都要人再花一轮才发现是自己手误。
     #[test]
     fn unparseable_values_are_rejected_instead_of_falling_back() {
         assert!(parse_dbnums("799x").is_err());
@@ -271,7 +232,6 @@ mod tests {
         assert!(parse_dbnums(" , ").is_err());
     }
 
-    /// D7 护栏二：没给开关，入范围判定与本特性引入前逐位相同。
     #[test]
     fn an_empty_debug_scope_admits_everything() {
         let _lease = fresh();
@@ -293,24 +253,16 @@ mod tests {
         set_dbnums(Vec::new());
     }
 
-    /// D7 护栏一：调试排除的理由必须点名开关，且不能与 MDB 范围判定那句混同。
     #[test]
     fn the_exclusion_reason_names_the_switch_and_denies_being_a_scope_verdict() {
         let _lease = fresh();
         set_dbnums(vec![7998]);
         let reason = excluded_reason(7997);
-        assert!(
-            reason.contains("--debug-dbnum"),
-            "理由必须点名开关: {reason}"
-        );
-        assert!(
-            reason.contains("不是 MDB 范围判定"),
-            "理由必须自证它不是范围判定: {reason}"
-        );
+        assert!(reason.contains("--debug-dbnum"), "理由必须点名开关: {reason}");
+        assert!(reason.contains("不是 MDB 范围判定"), "理由必须自证它不是范围判定: {reason}");
         set_dbnums(Vec::new());
     }
 
-    /// 缓存满了要挤掉最旧的并如实计数——悄悄丢比丢本身更糟。
     #[test]
     fn the_ring_evicts_the_oldest_and_counts_what_it_dropped() {
         let _lease = fresh();
@@ -321,15 +273,11 @@ mod tests {
         let snapshot = snapshot(Some(7998), 0);
         assert_eq!(snapshot["dropped"], 5);
         assert_eq!(snapshot["returned"], TRACE_CAPACITY);
-        assert_eq!(
-            snapshot["records"][0]["fields"]["seq"], 5,
-            "挤掉的必须是最旧的那几条"
-        );
+        assert_eq!(snapshot["records"][0]["fields"]["seq"], 5, "挤掉的必须是最旧的那几条");
         set_dbnums(Vec::new());
     }
 
     /// 限定域外的 dbnum 一条都不记：追踪目标与限定目标是同一个集合（D3）。
-    /// 顺带钉惰性：域外调用连载荷闭包都不许执行。
     #[test]
     fn tracing_ignores_dbnums_outside_the_debug_scope() {
         let _lease = fresh();
@@ -340,8 +288,6 @@ mod tests {
         set_dbnums(Vec::new());
     }
 
-    /// 未启用时连缓存都不该长、载荷闭包也不许执行——默认路径上这个模块必须是
-    /// 零成本的。json! 实参是急切求值的，只有闭包形态才守得住这句承诺。
     #[test]
     fn tracing_is_inert_until_the_switch_is_set() {
         let _lease = fresh();

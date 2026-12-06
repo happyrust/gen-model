@@ -413,7 +413,7 @@ else {
         # 符号。RUSTFLAGS 一给就整体顶掉配置里的 rustflags，这里只把 -Z threads=8 带回来；行表级调试信息够把偏移解到函数与行号。
         $env:RUSTFLAGS = '-Z threads=8'
         $env:CARGO_PROFILE_RELEASE_DEBUG = 'line-tables-only'
-        cargo build --release --features http_api --bin aios-database
+        cargo build --release -p aios-server --features http_api --bin aios-database
         if ($LASTEXITCODE) { throw "cargo build 失败（exit $LASTEXITCODE）" }
     }
     finally {

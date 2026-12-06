@@ -1,17 +1,8 @@
 //! 终态任务的落盘账本（每日 JSONL）+ 进程内归档缓存：`GET /api/v1/tasks` 的「历史」那一半。
-//!
 //! 任务注册表（[`super::task_registry`]）是进程内的 UI 视图：`MAX_TASKS` 封顶、重启即空。增量记录页
 //! （plant-ui「增量记录」页签）要回答的却是「这几天每一轮增量改了什么」：服务一重启账本就空，在
 //! 用的人眼里就是历史被吃掉了（`docs/plans/2026-10-24-increment-records-server-gaps-plan.md` W5）。
-//!
-//! 所以每条任务收口时（[`super::task_registry::TaskRegistry::finish`]）按注册表行的**同一形状**往
 //! `logs/task-history-YYYY-MM-DD.jsonl` 追加一行，形制与 [`super::batch_failure_log`] 一致（同一个目录、
-//! 每日切分、一行一条 JSON）。读侧不每次翻文件：首次访问时把最近几天预热进一个有界的进程内归档
-//! （按 `created_at` 倒序），以后收口一条推一条；`/tasks` 列表 = 注册表里的（含未收口的）⊕ 归档里
-//! 注册表已经没有的，按 `created_at` 倒序、`?before=` 往回翻。
-//!
-//! 不记 `model_drain`：模型消费页一轮几十条，它们不是「一轮增量」的账，只会把文件撑大。
-//! 不进库：这是 UI 视图不是水位，丢了只是看不到，不影响数据正确性。
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -45,9 +36,7 @@ static HISTORY: OnceLock<TaskHistory> = OnceLock::new();
 
 impl TaskHistory {
     /// 进程级单例；第一次拿到时把 `logs/` 里最近几天的行预热进来。
-    pub fn global() -> &'static TaskHistory {
-        HISTORY.get_or_init(|| TaskHistory::open(Path::new(DIRECTORY)))
-    }
+    pub fn global() -> &'static TaskHistory { HISTORY.get_or_init(|| TaskHistory::open(Path::new(DIRECTORY))) }
 
     /// 开一份指定目录的归档（单测用临时目录）。目录不存在 / 读不动就是空归档，不拦启动。
     pub fn open(directory: &Path) -> Self {
@@ -55,10 +44,7 @@ impl TaskHistory {
             Ok(cache) => cache,
             Err(error) => {
                 if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!(
-                        "[任务历史] 读不动 {}：{error}；归档从空开始，这次进程收口的任务照记",
-                        directory.display()
-                    );
+                    eprintln!("[任务历史] 读不动 {}：{error}；归档从空开始，这次进程收口的任务照记", directory.display());
                 }
                 VecDeque::new()
             }
@@ -70,10 +56,7 @@ impl TaskHistory {
                 cache.len()
             );
         }
-        Self {
-            directory: directory.to_path_buf(),
-            cache: Mutex::new(cache),
-        }
+        Self { directory: directory.to_path_buf(), cache: Mutex::new(cache), }
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, VecDeque<Value>> {
@@ -92,11 +75,7 @@ impl TaskHistory {
         };
         let path = daily_path(&self.directory, Local::now());
         if let Err(error) = append_json_line(&path, &value) {
-            eprintln!(
-                "[任务历史] {} 落盘失败 {}: {error}——这条只活在进程内",
-                entry.task_id,
-                path.display()
-            );
+            eprintln!("[任务历史] {} 落盘失败 {}: {error}——这条只活在进程内", entry.task_id, path.display());
         }
         self.push(value);
     }
@@ -117,7 +96,6 @@ impl TaskHistory {
     }
 
     /// 翻一页归档：`exclude` 是注册表里还在的 task_id（那份更新，不重复给）；`before` 是入队时刻上界（不含）；
-    /// 返回最多 `limit` 条（已按 created_at 倒序）。调用方多要一条就能知道还有没有。
     pub fn page(
         &self,
         exclude: &HashSet<String>,
@@ -150,28 +128,18 @@ impl TaskHistory {
     }
 
     /// 归档里有几条（单测与 `/health` 用）。
-    pub fn len(&self) -> usize {
-        self.cache().len()
-    }
+    pub fn len(&self) -> usize { self.cache().len() }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
 }
 
-fn created_at_of(row: &Value) -> &str {
-    row.get("created_at").and_then(Value::as_str).unwrap_or("")
-}
+fn created_at_of(row: &Value) -> &str { row.get("created_at").and_then(Value::as_str).unwrap_or("") }
 
 fn daily_path(directory: &Path, now: DateTime<Local>) -> PathBuf {
-    directory.join(format!(
-        "{FILE_PREFIX}{}{FILE_SUFFIX}",
-        now.format("%Y-%m-%d")
-    ))
+    directory.join(format!("{FILE_PREFIX}{}{FILE_SUFFIX}", now.format("%Y-%m-%d")))
 }
 
 /// 几个任务可能同一时刻收口、从不同线程追加。`writeln!` 会把一行拆成许多次小写，交错了两行都读不回来
-/// （预热时跳过），所以整行先拼好，在锁里一次写完。
 fn append_json_line(path: &Path, record: &Value) -> std::io::Result<()> {
     static ONE_WRITER: Mutex<()> = Mutex::new(());
     if let Some(parent) = path.parent() {
@@ -179,16 +147,13 @@ fn append_json_line(path: &Path, record: &Value) -> std::io::Result<()> {
     }
     let mut line = record.to_string();
     line.push('\n');
-    let _one_writer = ONE_WRITER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one_writer = ONE_WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(line.as_bytes())?;
     file.flush()
 }
 
 /// 预热：最近 [`MAX_FILES_SCANNED`] 天的文件，按文件名（即日期）倒序读，认不出的行跳过而不是整份放弃；
-/// 同一 task_id 只留最后一条；最后按 created_at 倒序、截到 [`MAX_CACHED`]。
 fn preload(directory: &Path) -> std::io::Result<VecDeque<Value>> {
     let mut files: Vec<PathBuf> = fs::read_dir(directory)?
         .filter_map(Result::ok)
@@ -261,32 +226,14 @@ mod tests {
         entry
     }
 
-    /// 收口一条落一行；重开目录预热回来的就是那些行，按 created_at 倒序；`?before=` 往回翻不含上界。
     #[test]
     fn finished_tasks_survive_a_reopen_newest_first() {
         let dir = temp_dir("reopen");
         let history = TaskHistory::open(&dir);
-        history.record(&entry(
-            "db-1",
-            TASK_KIND_DATA_BATCH,
-            TaskState::Succeeded,
-            "2026-10-23T12:12:54+08:00",
-        ));
-        history.record(&entry(
-            "db-3",
-            TASK_KIND_DATA_BATCH,
-            TaskState::Failed,
-            "2026-10-23T13:06:24+08:00",
-        ));
-        // 排久的行：入队比 db-3 早、收口比它晚——列表要按入队时刻排。
-        history.record(&entry(
-            "db-2",
-            TASK_KIND_DATA_BATCH,
-            TaskState::Succeeded,
-            "2026-10-23T12:53:29+08:00",
-        ));
+        history.record(&entry("db-1", TASK_KIND_DATA_BATCH, TaskState::Succeeded, "2026-10-23T12:12:54+08:00"));
+        history.record(&entry("db-3", TASK_KIND_DATA_BATCH, TaskState::Failed, "2026-10-23T13:06:24+08:00"));
+        history.record(&entry("db-2", TASK_KIND_DATA_BATCH, TaskState::Succeeded, "2026-10-23T12:53:29+08:00"));
         assert_eq!(history.len(), 3);
-
         let reopened = TaskHistory::open(&dir);
         let ids: Vec<String> = reopened
             .page(&HashSet::new(), None, None, None, 10)
@@ -294,28 +241,14 @@ mod tests {
             .map(|row| row["task_id"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(ids, vec!["db-3", "db-2", "db-1"]);
-
         let older: Vec<String> = reopened
-            .page(
-                &HashSet::new(),
-                None,
-                None,
-                Some("2026-10-23T12:53:29+08:00"),
-                10,
-            )
+            .page(&HashSet::new(), None, None, Some("2026-10-23T12:53:29+08:00"), 10)
             .iter()
             .map(|row| row["task_id"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(older, vec!["db-1"], "上界不含，只剩更早的");
-
         let failed: Vec<String> = reopened
-            .page(
-                &HashSet::new(),
-                Some("failed"),
-                Some(TASK_KIND_DATA_BATCH),
-                None,
-                10,
-            )
+            .page(&HashSet::new(), Some("failed"), Some(TASK_KIND_DATA_BATCH), None, 10)
             .iter()
             .map(|row| row["task_id"].as_str().unwrap().to_owned())
             .collect();
@@ -323,37 +256,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 注册表里还在的行不重复给；`model_drain` 与未收口的行不记；残行不连累整份文件。
     #[test]
     fn live_rows_drains_and_torn_lines_stay_out() {
         let dir = temp_dir("filters");
         let history = TaskHistory::open(&dir);
-        history.record(&entry(
-            "db-1",
-            TASK_KIND_DATA_BATCH,
-            TaskState::Succeeded,
-            "2026-10-23T12:12:54+08:00",
-        ));
-        history.record(&entry(
-            "drain-1",
-            TASK_KIND_MODEL_DRAIN,
-            TaskState::Succeeded,
-            "2026-10-23T12:13:00+08:00",
-        ));
-        history.record(&entry(
-            "db-9",
-            TASK_KIND_DATA_BATCH,
-            TaskState::Running,
-            "2026-10-23T12:14:00+08:00",
-        ));
+        history.record(&entry("db-1", TASK_KIND_DATA_BATCH, TaskState::Succeeded, "2026-10-23T12:12:54+08:00"));
+        history.record(&entry("drain-1", TASK_KIND_MODEL_DRAIN, TaskState::Succeeded, "2026-10-23T12:13:00+08:00"));
+        history.record(&entry("db-9", TASK_KIND_DATA_BATCH, TaskState::Running, "2026-10-23T12:14:00+08:00"));
         assert_eq!(history.len(), 1, "只有终态的非 drain 行进账");
-
         let live: HashSet<String> = ["db-1".to_owned()].into_iter().collect();
-        assert!(
-            history.page(&live, None, None, None, 10).is_empty(),
-            "注册表里还在的不重复给"
-        );
-
+        assert!(history.page(&live, None, None, None, 10).is_empty(), "注册表里还在的不重复给");
         let path = daily_path(&dir, Local::now());
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         write!(

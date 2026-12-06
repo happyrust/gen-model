@@ -14,10 +14,8 @@ use glam::Vec3;
 
 // #[async_trait]
 /// 只读数据访问面。
-///
 /// 这里**不含**同步/增量入口：曾经挂着的 `sync_total_project` /
 /// `sync_incremental_project` 是一对返回 `Ok(true)` 的空壳，没有实现方也没有调用方，
-/// 却因为名字最像「增量同步的接口」而反复被当成入口去找。真正的入口是
 /// `AiosDBManager::{init_watcher, async_watch, enqueue_manual_update}`（发现即入队）
 /// 与消费队列的 `batch_worker`（执行体 `execute_one_dbnum` → `IncrementPipeline`）。
 pub trait PdmsDataInterface: Send + Sync {
@@ -53,11 +51,7 @@ pub trait PdmsDataInterface: Send + Sync {
         t_types: &[&str],
     ) -> anyhow::Result<Option<RefU64>>;
 
-    async fn get_implicit_attr(
-        &self,
-        refno: RefU64,
-        columns: Option<Vec<&str>>,
-    ) -> anyhow::Result<AttrMap>;
+    async fn get_implicit_attr(&self, refno: RefU64, columns: Option<Vec<&str>>) -> anyhow::Result<AttrMap>;
 
     async fn get_implicit_attrs_by_owner(
         &self,
@@ -81,12 +75,7 @@ pub trait PdmsDataInterface: Send + Sync {
 
     fn get_cur_mdb(&self) -> &str;
 
-    async fn get_world(
-        &self,
-        project: &str,
-        mdb_name: &str,
-        module: &str,
-    ) -> anyhow::Result<PdmsElement>;
+    async fn get_world(&self, project: &str, mdb_name: &str, module: &str) -> anyhow::Result<PdmsElement>;
 
     async fn get_desi_world(&self) -> anyhow::Result<PdmsElement>;
 
@@ -105,11 +94,7 @@ pub trait PdmsDataInterface: Send + Sync {
     ) -> anyhow::Result<RefU64Vec>;
 
     ///获得db的world参考号
-    async fn get_db_world(
-        &self,
-        project: &str,
-        db_no: u32,
-    ) -> anyhow::Result<Option<(RefU64, String)>>;
+    async fn get_db_world(&self, project: &str, db_no: u32) -> anyhow::Result<Option<(RefU64, String)>>;
 
     ///获得refno的祖先参考号
     fn get_ancestors_refnos(&self, refno: RefU64) -> Vec<RefU64>;
@@ -124,19 +109,13 @@ pub trait PdmsDataInterface: Send + Sync {
     ) -> anyhow::Result<HashMap<RefU64, (Vec<RefU64>, Vec<RefU64>)>>;
 
     ///查询哪些节点下面有负实体
-    async fn query_parent_refnos_has_neg_geos(
-        &self,
-        refnos: &[RefU64],
-    ) -> anyhow::Result<Vec<RefU64>>;
+    async fn query_parent_refnos_has_neg_geos(&self, refnos: &[RefU64]) -> anyhow::Result<Vec<RefU64>>;
 
     ///查询有几何体的父节点 refno
     async fn query_refnos_has_geos(&self, refno: RefU64) -> anyhow::Result<Vec<RefU64>>;
 
     ///查询指定参考号下负实体的集合
-    async fn query_refnos_has_neg_map(
-        &self,
-        refno: RefU64,
-    ) -> anyhow::Result<HashMap<RefU64, Vec<RefU64>>>;
+    async fn query_refnos_has_neg_map(&self, refno: RefU64) -> anyhow::Result<HashMap<RefU64, Vec<RefU64>>>;
 
     ///获得祖先参考属性集合
     async fn get_ancestors_attrs(&self, refno: RefU64) -> Vec<AttrMap>;
@@ -150,25 +129,13 @@ pub trait PdmsDataInterface: Send + Sync {
     async fn get_world_transform_or_default(&self, refno: RefU64) -> Transform;
 
     ///获取当前节点深度遍历后的所有子节点, 是否指定目标节点
-    async fn get_deep_children_attrs(
-        &self,
-        refno: RefU64,
-        nouns: &[&str],
-    ) -> anyhow::Result<Vec<NamedAttrMap>>;
+    async fn get_deep_children_attrs(&self, refno: RefU64, nouns: &[&str]) -> anyhow::Result<Vec<NamedAttrMap>>;
 
     /*******  几何相关算法    ********/
 
     ///获得在一定范围的构件参考号列表
-    async fn get_refnos_within_bound_radius(
-        &self,
-        refno: RefU64,
-        distance: f32,
-    ) -> anyhow::Result<Vec<RefU64>>;
-    fn get_refnos_within_bound_radius_by_pos(
-        &self,
-        pos: Vec3,
-        distance: f32,
-    ) -> anyhow::Result<Vec<RefU64>>;
+    async fn get_refnos_within_bound_radius(&self, refno: RefU64, distance: f32) -> anyhow::Result<Vec<RefU64>>;
+    fn get_refnos_within_bound_radius_by_pos(&self, pos: Vec3, distance: f32) -> anyhow::Result<Vec<RefU64>>;
 
     ///获得spline的路径，包括直线路径，圆弧路径
     async fn get_spline_path(&self, refno: RefU64) -> anyhow::Result<Vec<Spine3D>>;
