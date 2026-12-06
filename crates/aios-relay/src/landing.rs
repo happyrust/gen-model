@@ -21,24 +21,14 @@ fn key(path: &Path) -> String {
     strip_verbatim(&normalized.to_string_lossy().replace('\\', "/")).to_ascii_lowercase()
 }
 
-/// `\\?\UNC\server\share` → `//server/share`，`\\?\C:\...` → `C:/...`。前缀大小写不敏感。
 fn strip_verbatim(text: &str) -> String {
-    if let Some(rest) = strip_prefix_ignore_ascii_case(text, "//?/UNC/") {
+    if let Some(rest) = text.get(..8).filter(|s| s.eq_ignore_ascii_case("//?/UNC/")).map(|_| &text[8..]) {
         return format!("//{rest}");
     }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(text, "//?/") {
+    if let Some(rest) = text.get(..4).filter(|s| s.eq_ignore_ascii_case("//?/")).map(|_| &text[4..]) {
         return rest.to_string();
     }
     text.to_string()
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    let prefix_len = prefix.len();
-    if text.len() >= prefix_len && text[..prefix_len].eq_ignore_ascii_case(prefix) {
-        Some(&text[prefix_len..])
-    } else {
-        None
-    }
 }
 
 pub fn is_active(path: &Path) -> bool {
@@ -46,7 +36,7 @@ pub fn is_active(path: &Path) -> bool {
     with_set(|set| set.contains(&key))
 }
 
-/// `begin` 到 Drop。键在打开时算好，工作目录中途变化也不会撤错登记。
+/// 键在打开时算好，工作目录中途变化也不会撤错登记。
 pub struct WindowGuard {
     key: String,
 }
@@ -63,12 +53,9 @@ impl WindowGuard {
 
 impl Drop for WindowGuard {
     fn drop(&mut self) {
-        let key = std::mem::take(&mut self.key);
-        if !key.is_empty() {
-            with_set(|set| {
-                set.remove(&key);
-            });
-        }
+        with_set(|set| {
+            set.remove(&self.key);
+        });
     }
 }
 

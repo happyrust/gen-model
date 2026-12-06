@@ -400,8 +400,6 @@ impl RelayStore {
         }
     }
 
-    // --- Ledger ---
-
     pub fn record_ledger_blocking(&self, rows: &[LedgerRow]) -> rusqlite::Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -425,8 +423,6 @@ impl RelayStore {
             Err(error) => log::warn!("[sync-ledger] 写台账任务异常: {error}"),
         }
     }
-
-    // --- Watermark ---
 
     pub fn load_watermarks(&self) -> rusqlite::Result<BTreeMap<u32, Watermark>> {
         self.with_rw(|conn| load_watermarks_in(conn))
@@ -491,8 +487,6 @@ impl RelayStore {
             Ok(())
         })
     }
-
-    // --- Source & Copy Hash Cache ---
 
     pub fn load_all_source_caches(&self) -> rusqlite::Result<HashMap<u32, SourceCache>> {
         self.with_rw(|conn| {
@@ -568,8 +562,6 @@ impl RelayStore {
             Ok(())
         })
     }
-
-    // --- Inbox ---
 
     pub fn enqueue_inbox_blocking(&self, items: &[InboxItem], now: DateTime<Utc>) -> rusqlite::Result<Vec<EnqueueOutcome>> {
         if items.is_empty() {
@@ -656,8 +648,6 @@ impl RelayStore {
         })
     }
 
-    // --- Peers ---
-
     pub fn list_peers_ro(&self) -> rusqlite::Result<Vec<StoredPeer>> {
         self.with_ro(Vec::new(), |conn| {
             if !table_exists(conn, "relay_peers") {
@@ -731,8 +721,6 @@ impl RelayStore {
         })
     }
 
-    // --- Activity ---
-
     pub fn read_activity_ro(&self, archives: &Path, recent: u32) -> ActivityDbSnapshot {
         self.with_ro(ActivityDbSnapshot::default(), |conn| {
             let published = if table_exists(conn, "e3d_sync_ledger") {
@@ -773,8 +761,6 @@ impl RelayStore {
         })
         .unwrap_or_default()
     }
-
-    // --- DB File Index & Ref0 Owners ---
 
     pub fn all_db_files(&self) -> Vec<DbFileRecord> {
         self.with_rw(|conn| query_all_db_files(conn)).unwrap_or_default()

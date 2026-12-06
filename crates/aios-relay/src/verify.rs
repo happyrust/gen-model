@@ -1,9 +1,10 @@
-//! 文件哈希、消息指纹与收包端 e3d-io 校验。从存储层剥离，不持有任何 SQLite 逻辑。
+//! 文件哈希、消息指纹与收包端 e3d-io 校验。
 
 use std::path::{Path, PathBuf};
 
 use blake2::{Blake2b512, Digest};
 
+use super::db_index;
 use super::store::{RelayStore, VerifyStatus};
 use super::text::truncate_detail;
 
@@ -14,7 +15,6 @@ pub fn blake2b512_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// 整个文件的 Blake2b512，小写 hex（4 MiB 缓冲流式读）。
 pub fn blake2b512_file_hex(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
@@ -30,7 +30,6 @@ pub fn blake2b512_file_hex(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// 消息分组键：payload 字节的 Blake2b512 前 16 字节 hex（32 个字符）。
 pub fn msg_id_from_bytes(payload: &[u8]) -> String {
     let mut hasher = Blake2b512::new();
     hasher.update(payload);
@@ -44,20 +43,12 @@ pub fn latest_sesno_of(path: &Path) -> Option<u32> {
         .map(|engine| engine.session().sesno)
 }
 
-/// 接收端本地副本的 Blake2b512，按 `mtime:size` 指纹经 [`RelayStore`] 缓存。文件不存在返回 `Err(NotFound)`。
 pub fn cached_copy_hash_blocking_at(
     sqlite_path: &Path,
     path: &Path,
     file_name: &str,
 ) -> std::io::Result<String> {
-    let metadata = std::fs::metadata(path)?;
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let fingerprint = format!("{mtime}:{}", metadata.len());
+    let fingerprint = db_index::file_fingerprint(path).map_err(std::io::Error::other)?;
     let store = RelayStore::new(sqlite_path);
     if let Some(hash) = store.get_copy_hash_cache(file_name, &fingerprint) {
         return Ok(hash);
@@ -108,7 +99,7 @@ pub fn verify_cloned_file_blocking(
     declared_sesno: Option<u32>,
 ) -> InboundVerdict {
     let actual_hash = match blake2b512_file_hex(path) {
-        Ok(hash) => Some(hash),
+        Ok(hash) => hash,
         Err(error) => {
             return InboundVerdict {
                 verify_status: VerifyStatus::OpenFailed,
@@ -117,15 +108,15 @@ pub fn verify_cloned_file_blocking(
             };
         }
     };
-    if let (Some(expected), Some(actual)) = (expected_hash, actual_hash.as_deref()) {
+    if let Some(expected) = expected_hash {
         let expected_norm = expected.trim().to_ascii_lowercase();
-        if !expected_norm.is_empty() && actual != expected_norm {
+        if !expected_norm.is_empty() && actual_hash != expected_norm {
             return InboundVerdict {
                 verify_status: VerifyStatus::HashMismatch,
                 verify_detail: Some(format!(
                     "hash_mismatch: expected={} actual={}",
                     short_hash(&expected_norm),
-                    short_hash(actual)
+                    short_hash(&actual_hash)
                 )),
                 sesno_seen: None,
             };

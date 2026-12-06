@@ -46,6 +46,5 @@ impl Clock for ManualClock {
     fn now_utc(&self) -> DateTime<Utc> { *self.utc_guard() }
 }
 
-/// 线格式与 `state.json` 用的时刻：RFC 3339，UTC。
 #[cfg(test)]
 pub fn now_rfc3339() -> String { Utc::now().to_rfc3339() }

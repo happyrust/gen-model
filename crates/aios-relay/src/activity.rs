@@ -105,14 +105,10 @@ pub struct InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let inbox_id = std::mem::take(&mut self.inbox_id);
-        if inbox_id.is_empty() {
-            return;
-        }
         let mut slot = self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot
             .as_ref()
-            .is_some_and(|current| current.inbox_id == inbox_id)
+            .is_some_and(|current| current.inbox_id == self.inbox_id)
         {
             *slot = None;
         }

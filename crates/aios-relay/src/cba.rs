@@ -25,13 +25,10 @@ use url::Url;
 
 /// 归档头的 `application_version`：必须与 `pdms_io::sync` 写的值一致，归档才逐字节相同。
 const APPLICATION_VERSION: &str = "0.1.0";
-/// 块哈希长度（字节）。
 const HASH_LENGTH: usize = 64;
-/// BuzHash 滚动窗口（字节）。
 const ROLLING_WINDOW: usize = 8;
 const BROTLI_LEVEL: u32 = 6;
 
-/// 同时在飞的块数：单核 1，否则逻辑核数 × 2。
 fn chunk_buffers() -> usize {
     match std::thread::available_parallelism()
         .map(|n| n.get())
@@ -59,19 +56,14 @@ pub fn human_size(size: u64) -> String {
     }
 }
 
-// 压缩
-
-/// 把一个文件压成 `.cba`。
 #[derive(Debug, Clone)]
 pub struct CompressOptions {
     pub input: PathBuf,
     pub output: PathBuf,
-    /// 压缩后的块先写到这里，最后接在归档头后面。
     pub temp_file: PathBuf,
 }
 
 impl CompressOptions {
-    /// 临时文件放 `temp_dir/<输出文件名去掉最后一个扩展名>.tmp`。
     pub fn new(input: impl AsRef<Path>, output: impl AsRef<Path>, temp_dir: impl AsRef<Path>) -> Self {
         let output = output.as_ref().to_path_buf();
         let stem = output
@@ -164,7 +156,6 @@ async fn compress(opts: CompressOptions) -> Result<HashSum> {
     Ok(HashSum::from(source_hash))
 }
 
-/// 分块 → 每块哈希 → 去重 → 压缩唯一块写进临时文件；返回 `(源文件 Blake2b512, 块描述, 源大小, 重建顺序)`。
 async fn chunk_input<T>(
     mut input: T,
     chunker_config: &chunker::Config,
@@ -248,8 +239,6 @@ where
     Ok((source_hasher.finalize().to_vec(), archive_chunks, source_size, chunk_order))
 }
 
-// 克隆
-
 #[derive(Debug, Clone)]
 pub struct RemoteInput {
     pub url: Url,
@@ -319,7 +308,6 @@ impl CloneProgress {
         }
     }
 
-    /// 把已完成字节抬到 `done`（不回退），并在给出总量时记下 `bytes_total`。
     pub fn set(&self, done: u64, total: Option<u64>) {
         if let Some(total) = total {
             self.counters.1.store(total, Ordering::Relaxed);
@@ -333,7 +321,6 @@ impl CloneProgress {
         self.emit();
     }
 
-    /// 累加一块已经解压的源字节。超过总量时停在总量上。
     pub fn add_done(&self, bytes: u64) {
         if bytes > 0 {
             self.counters.0.fetch_add(bytes, Ordering::Relaxed);
@@ -356,21 +343,15 @@ impl CloneProgress {
     }
 }
 
-/// 从归档还原一个文件。
 #[derive(Debug, Clone)]
 pub struct CloneOptions {
     pub input_archive: InputArchive,
     pub output: PathBuf,
-    /// 按块复用的本地文件（中继用本站旧版本）。
     pub seed_files: Vec<PathBuf>,
-    /// 把输出文件本身也当种子（原地更新）。
     pub seed_output: bool,
-    /// 写完对着归档头里的源 checksum 核一遍。
     pub verify_output: bool,
-    /// 输出文件已存在时覆盖（否则要求是新文件）。
     pub force_create: bool,
     pub num_chunk_buffers: usize,
-    /// 下载 / 复用过程中的源字节进度。缺省不回调。
     pub progress: CloneProgress,
 }
 
@@ -460,19 +441,6 @@ where
 
     log::info!("Cloning archive {source} to {}...", opts.output.display());
 
-    // 块设备要先核大小；普通文件最后 set_len 到源大小
-    let output_is_block_dev = is_block_dev(&output_file).await?;
-    if output_is_block_dev {
-        let size = file_size(&mut output_file).await?;
-        if size < archive.total_source_size() {
-            return Err(anyhow!(
-                "Size of output device ({}) is less than archive target file ({})",
-                human_size(size),
-                human_size(archive.total_source_size())
-            ));
-        }
-    }
-
     let output_index = if opts.seed_output {
         log::info!("Building chunk index of {}...", opts.output.display());
         Some(
@@ -521,12 +489,10 @@ where
     .with_context(|| format!("Failed to clone from archive at {source}"))?;
 
     let mut output_file = output.into_inner();
-    if !output_is_block_dev {
-        output_file
-            .set_len(archive.total_source_size())
-            .await
-            .with_context(|| format!("Failed to resize {}", opts.output.display()))?;
-    }
+    output_file
+        .set_len(archive.total_source_size())
+        .await
+        .with_context(|| format!("Failed to resize {}", opts.output.display()))?;
 
     opts.progress.set(total, Some(total));
 
@@ -557,11 +523,6 @@ where
     Ok(true)
 }
 
-async fn file_size(file: &mut File) -> std::io::Result<u64> {
-    file.seek(SeekFrom::Start(0)).await?;
-    file.seek(SeekFrom::End(0)).await
-}
-
 async fn file_checksum(file: &mut File) -> std::io::Result<HashSum> {
     file.seek(SeekFrom::Start(0)).await?;
     let mut hasher = Blake2b512::new();
@@ -575,19 +536,6 @@ async fn file_checksum(file: &mut File) -> std::io::Result<HashSum> {
     }
     Ok(HashSum::from(&hasher.finalize()[..]))
 }
-
-#[cfg(unix)]
-async fn is_block_dev(file: &File) -> std::io::Result<bool> {
-    #[cfg(target_os = "linux")]
-    use std::os::linux::fs::MetadataExt;
-    #[cfg(target_os = "macos")]
-    use std::os::macos::fs::MetadataExt;
-    let meta = file.metadata().await?;
-    Ok(meta.st_mode() & 0x6000 == 0x6000)
-}
-
-#[cfg(not(unix))]
-async fn is_block_dev(_file: &File) -> std::io::Result<bool> { Ok(false) }
 
 async fn feed_output<S, C>(output: &mut CloneOutput<C>, mut chunk_stream: S) -> Result<u64>
 where

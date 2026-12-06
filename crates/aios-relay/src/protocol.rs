@@ -206,7 +206,7 @@ pub fn canonical_bytes(value: &Value) -> Vec<u8> {
 pub fn sign_value(value: &Value, secret: &str) -> String { hmac_hex(secret, &canonical_bytes(value)) }
 
 pub fn sign<T: serde::Serialize>(message: &T, secret: &str) -> String {
-    let value = serde_json::to_value(message).unwrap_or(Value::Null);
+    let value = serde_json::to_value(message).expect("签名载荷序列化失败");
     sign_value(&value, secret)
 }
 
@@ -259,7 +259,6 @@ pub fn verify_inbound_envelope(
     match (group_bad, sig_reason) {
         (false, reason) => reason,
         (true, None) => Some("rejected: group_mismatch".to_string()),
-        (true, Some(reason)) if reason.contains("group_mismatch") => Some(reason),
         (true, Some(reason)) => Some(format!("{reason}; group_mismatch")),
     }
 }

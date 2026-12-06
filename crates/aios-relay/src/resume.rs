@@ -12,7 +12,6 @@ use super::Relay;
 use super::clock::Clock;
 use super::config::{self, Intent, RelayConfig, RelayPaths};
 
-/// 失败后的重试间隔。
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -96,8 +95,6 @@ fn resume_decision(intent: Option<Intent>, already_active: bool) -> Result<(), &
     }
 }
 
-/// toml 解析失败且意图不是 active -> 跳过；意图是 active 但 toml 不行 -> 重试；
-/// 其余检查恢复意图与 `project_matches`。
 pub(crate) fn plan(
     parsed: Result<RelayConfig, String>,
     intent: Option<Intent>,

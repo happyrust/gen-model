@@ -537,7 +537,7 @@ pub fn validate(config: &RelayConfig) -> Vec<FieldError> {
     {
         errors.push(FieldError::new("broker_host", "不能为空，且不能含 ://、/ 或空白"));
     }
-    if !(1..=65535).contains(&config.broker_port) {
+    if config.broker_port == 0 {
         errors.push(FieldError::new("broker_port", "必须在 1–65535"));
     }
     if config.broker_username.trim().is_empty() {

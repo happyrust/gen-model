@@ -21,13 +21,11 @@ pub fn truncate_detail(text: String) -> String {
     }
 }
 
-/// 截断 URL 的 `?` query 与 `#` fragment。签名令牌只留在真正发出的下载请求里。
 pub fn strip_url_query(url: &str) -> String {
     let end = url.find(['?', '#']).unwrap_or(url.len());
     url[..end].to_string()
 }
 
-/// 文本里内嵌的 `http://` / `https://`，剥掉 query 与 fragment。
 /// anyhow 错误链和历史 `last_error` 会把带 `?e=&t=` 的地址夹在句子中间。
 pub fn redact_url_queries(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -44,15 +42,11 @@ pub fn redact_url_queries(text: &str) -> String {
 }
 
 fn find_http_url(text: &str) -> Option<usize> {
-    let lower = text.to_ascii_lowercase();
-    let http = lower.find("http://");
-    let https = lower.find("https://");
-    match (http, https) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    let bytes = text.as_bytes();
+    (0..bytes.len()).find(|&i| {
+        bytes.get(i..i + 7).is_some_and(|s| s.eq_ignore_ascii_case(b"http://"))
+            || bytes.get(i..i + 8).is_some_and(|s| s.eq_ignore_ascii_case(b"https://"))
+    })
 }
 
 fn url_token_len(text: &str) -> usize {

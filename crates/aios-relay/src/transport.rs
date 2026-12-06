@@ -84,38 +84,29 @@ pub async fn probe_broker(
         }
     })
     .await;
+    let refused = |code: u8| {
+        let message = match code {
+            4 | 5 => format!("口令错（CONNACK {code}）"),
+            _ => format!("broker 拒绝连接（CONNACK {code}）"),
+        };
+        BrokerProbeResult {
+            reachable: false,
+            auth,
+            connack: Some(code),
+            subscribe_ok: None,
+            message,
+            latency_ms: started.elapsed().as_millis() as u64,
+        }
+    };
     let connack = match connect {
         Ok(Ok(0)) => 0,
         Ok(Ok(code)) => {
             let _ = client.disconnect().await;
-            let message = match code {
-                4 | 5 => format!("口令错（CONNACK {code}）"),
-                _ => format!("broker 拒绝连接（CONNACK {code}）"),
-            };
-            return BrokerProbeResult {
-                reachable: false,
-                auth,
-                connack: Some(code),
-                subscribe_ok: None,
-                message,
-                latency_ms: started.elapsed().as_millis() as u64,
-            };
+            return refused(code);
         }
         Ok(Err(rumqttc::ConnectionError::ConnectionRefused(code))) => {
-            let code = code as u8;
             let _ = client.disconnect().await;
-            let message = match code {
-                4 | 5 => format!("口令错（CONNACK {code}）"),
-                _ => format!("broker 拒绝连接（CONNACK {code}）"),
-            };
-            return BrokerProbeResult {
-                reachable: false,
-                auth,
-                connack: Some(code),
-                subscribe_ok: None,
-                message,
-                latency_ms: started.elapsed().as_millis() as u64,
-            };
+            return refused(code as u8);
         }
         Ok(Err(error)) => {
             let _ = client.disconnect().await;
@@ -251,8 +242,6 @@ pub trait MqttBus: Send + Sync {
         group_id: Option<&'a str>,
     ) -> BoxFuture<'a, BrokerProbeResult>;
 }
-
-// 生产 MQTT 适配器
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RumqttcBus;
@@ -408,8 +397,6 @@ impl MqttBus for RumqttcBus {
         Box::pin(probe_broker(host, port, username, password, group_id))
     }
 }
-
-// 内存 MQTT Broker（E2E 测试）
 
 #[derive(Default)]
 struct BrokerState {
@@ -606,8 +593,6 @@ impl MqttBus for InMemoryBroker {
         })
     }
 }
-
-// 归档下载双适配器
 
 pub trait ArchiveTransfer: Send + Sync {
     fn download_to_file<'a>(

@@ -187,7 +187,6 @@ impl ConnReporter {
 #[derive(Debug, Default)]
 struct WatchCell {
     last_round_completed_at: Option<DateTime<Utc>>,
-    interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -227,10 +226,6 @@ impl WatchReporter {
     pub fn round_completed(&self) {
         let now = self.clock.now_utc();
         self.cell.lock().unwrap_or_else(|p| p.into_inner()).last_round_completed_at = Some(now);
-    }
-
-    pub fn set_interval(&self, secs: u64) {
-        self.cell.lock().unwrap_or_else(|p| p.into_inner()).interval_secs = Some(secs);
     }
 }
 

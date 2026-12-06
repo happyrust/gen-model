@@ -119,7 +119,6 @@ fn primary_refno(dbnum: u32) -> u32 {
     (dbnum & 0x1FFF) | (1 << 13) | ((dbnum & 0x3E000) << 13)
 }
 
-/// 生成包含 1 个初始 WORL 元素与会话 `sesno` 的合法合成 E3D DB。
 fn write_synthetic_e3d_db(path: &Path, dbnum: u32, sesno: u32) {
     const WORDS_PER_PAGE: u32 = 512;
     const PAGE_BYTES: usize = WORDS_PER_PAGE as usize * 4;
@@ -170,15 +169,7 @@ fn write_synthetic_e3d_db(path: &Path, dbnum: u32, sesno: u32) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// 在合成 DB 上追加一个包含 1 条新元素的会话，使 `sesno` 递增且 `diff_sessions` 非空。
 fn append_element_session(path: &Path, dbnum: u32, word1: u32) -> u32 {
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            std::fs::set_permissions(path, perms).unwrap();
-        }
-    }
     let primary = primary_refno(dbnum);
     let mut implicit = vec![0_u32; 11];
     implicit[10] = 0x2000_0000;
@@ -257,7 +248,6 @@ async fn scenario_1_bidirectional_sync_and_readonly_copies() {
     wait_baseline(&site_a).await;
     wait_baseline(&site_b).await;
 
-    // A 修改自己的 scb6000_0001 -> 同步到 B，B 落盘并置为只读。
     let sesno_a = append_element_session(&site_a.db_path("scb6000_0001"), 6000, 10);
     assert_eq!(sesno_a, 8);
     wait_until(Duration::from_secs(5), "B 收到 scb6000_0001 s8", || async {
@@ -276,7 +266,6 @@ async fn scenario_1_bidirectional_sync_and_readonly_copies() {
         "B 上非本地管辖的库应置为只读"
     );
 
-    // B 修改自己的 scb6001_0001 -> 反向同步到 A，A 落盘并置为只读。
     let sesno_b = append_element_session(&site_b.db_path("scb6001_0001"), 6001, 20);
     assert_eq!(sesno_b, 8);
     wait_until(Duration::from_secs(5), "A 收到 scb6001_0001 s8", || async {
@@ -313,7 +302,6 @@ async fn scenario_2_offline_site_onboarding_catches_up_via_retained_manifest() {
     site_a.configure_and_activate("scb-s2").await;
     wait_baseline(&site_a).await;
 
-    // 让 A 广播一次并形成 s8 归档与最新 Manifest。
     assert_eq!(append_element_session(&site_a.db_path("scb6000_0001"), 6000, 11), 8);
     wait_until(Duration::from_secs(5), "A 广播 scb6000_0001 并发布清单", || async {
         let act = site_a.relay.activity(Some(5)).await.unwrap();
@@ -324,7 +312,6 @@ async fn scenario_2_offline_site_onboarding_catches_up_via_retained_manifest() {
     .await;
     site_a.relay.push().await.unwrap();
 
-    // 离线站点 B 上线，本地尚无 scb6000_0001。
     let site_b = TestSite::new(&env, "site-b", "site-b", vec![6001], 9202);
     let b_target = site_b.db_path("scb6000_0001");
     assert!(!b_target.exists());
@@ -398,7 +385,6 @@ async fn scenario_3_download_failure_backoff_to_dead_and_manual_retry_recovers()
         assert!(!err.contains("?t=") && !err.contains("&t="), "last_error 不得含 token: {err}");
     }
 
-    // 人工重试恢复。
     site_b.relay.retry_inbox(dead_row.id.clone()).await.unwrap();
     wait_until(Duration::from_secs(5), "retry_inbox 后 B 成功落盘 s8", || async {
         latest_sesno(&site_b.db_path("scb6000_0001")) == Some(8)
@@ -428,16 +414,20 @@ async fn scenario_4_local_ahead_foreign_edit_overwritten_with_backup_and_conflic
     wait_baseline(&site_a).await;
     wait_baseline(&site_b).await;
 
-    // 先由 A 正常推送一轮（7 -> 8），在 B 建立 scb6000_0001 的接收水位 8。
     assert_eq!(append_element_session(&site_a.db_path("scb6000_0001"), 6000, 12), 8);
-    wait_until(Duration::from_secs(5), "B 先正常收到 A 的 s8 并建立接收水位", || async {
-        latest_sesno(&site_b.db_path("scb6000_0001")) == Some(8)
+    let b_copy = site_b.db_path("scb6000_0001");
+    wait_until(Duration::from_secs(5), "B 先正常收到 A 的 s8 并置为只读", || async {
+        latest_sesno(&b_copy) == Some(8)
+            && std::fs::metadata(&b_copy).is_ok_and(|m| m.permissions().readonly())
     })
     .await;
 
-    // 副本侧 B 误改别人的库到 sesno=10（> 水位 8）；源头 A 推进到 sesno=9（>= 水位 8）。
-    assert_eq!(append_element_session(&site_b.db_path("scb6000_0001"), 6000, 100), 9);
-    assert_eq!(append_element_session(&site_b.db_path("scb6000_0001"), 6000, 101), 10);
+    // 显式破坏副本只读属性以模拟误改远端库至 sesno=10（> 水位 8）。
+    let mut perms = std::fs::metadata(&b_copy).unwrap().permissions();
+    perms.set_readonly(false);
+    std::fs::set_permissions(&b_copy, perms).unwrap();
+    assert_eq!(append_element_session(&b_copy, 6000, 100), 9);
+    assert_eq!(append_element_session(&b_copy, 6000, 101), 10);
     assert_eq!(append_element_session(&site_a.db_path("scb6000_0001"), 6000, 13), 9);
 
     wait_until(Duration::from_secs(5), "B 被 A s9 覆盖并记录 foreign_edit", || async {
@@ -497,7 +487,6 @@ async fn scenario_5_duplicate_location_conflict_raised_and_cleared_on_rename() {
     })
     .await;
 
-    // B 改名并重新激活后，A 推送自身清单应自动消解该冲突。
     site_b.location = "site-b".to_string();
     site_b.configure_and_activate("scb-s5").await;
     site_a.relay.push().await.unwrap();
@@ -527,7 +516,6 @@ async fn scenario_6_warm_reload_reuses_subscriber_iff_identity_unchanged() {
     let first = site_a.configure_and_activate("scb-s6").await;
     assert!(!first.reused_subscriber, "首次激活无前序订阅者");
 
-    // 仅改非 MQTT identity 字段（location_dbs / detect_interval_secs），应复用订阅者。
     let mut non_id_cfg = site_a.put_config_input("scb-s6");
     non_id_cfg.location_dbs = vec![6000, 6002];
     non_id_cfg.detect_interval_secs = Some(2);
@@ -535,7 +523,6 @@ async fn scenario_6_warm_reload_reuses_subscriber_iff_identity_unchanged() {
     let warm = site_a.relay.activate().await.unwrap();
     assert!(warm.reused_subscriber, "6 个 identity 字段未变时应热重载并复用订阅者");
 
-    // 修改 6 个 MQTT identity 字段之一（location）后重新激活，必须新建订阅者。
     site_a.location = "site-a-renamed".to_string();
     let cold = site_a.configure_and_activate("scb-s6").await;
     assert!(!cold.reused_subscriber, "identity 变化时不得复用旧订阅者");
@@ -573,7 +560,6 @@ fn scenario_7_restart_auto_resumes_when_state_intent_is_active() {
         Relay::new(init)
     };
 
-    // 第 1 次生命周期：配置并激活，不调用 stop()，直接 drop 模拟进程重启。
     let rt1 = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -611,7 +597,6 @@ fn scenario_7_restart_auto_resumes_when_state_intent_is_active() {
     });
     drop(rt1);
 
-    // 第 2 次生命周期：新 Relay 实例调用 spawn_resume() 自动恢复为 active。
     let rt2 = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

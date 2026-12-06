@@ -22,7 +22,6 @@ use super::store::{
 use super::transport::{MqttBus, MqttPublishPort};
 use super::verify;
 
-/// 发布端每个库保留的版本化 CBA 个数（`<name>.s<sesno>.cba`）。
 pub const CBA_VERSIONS_KEEP: usize = 2;
 
 #[derive(Debug, Clone)]
@@ -97,7 +96,7 @@ pub(crate) async fn compress_to_archives(
     Ok((hash, versioned_name))
 }
 
-/// 唯一压缩+防并发改写+写缓存原语：发布与清单构建共用，固定保留 `CBA_VERSIONS_KEEP` 个历史归档。
+/// 发布与清单构建共用的原子归档原语。
 pub(crate) async fn compress_and_cache_archive(
     source: &Path,
     file_name: &str,
@@ -173,7 +172,6 @@ fn mirror_legacy_cba(versioned: &Path, legacy: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 只保留 `<name>.s<sesno>.cba` 里 sesno 最大的 `keep` 个（`just_written` 一定保留）。
 pub(crate) fn prune_cba_versions(dir: &Path, file_name: &str, just_written: &str, keep: usize) {
     let prefix = format!("{file_name}.s");
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -380,13 +378,11 @@ impl ManifestCoordinator {
 
 #[derive(Debug, Default)]
 pub(crate) struct PublishState {
-    pub last_published: Option<DateTime<Utc>>,
     pub last_published_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub owned_count: usize,
 }
 
-/// 给 `GET /status` 看的最近一次发布。
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PublishSnapshot {
     pub last_published_at: Option<DateTime<Utc>>,
@@ -399,7 +395,7 @@ impl PublishState {
         if force {
             return true;
         }
-        match self.last_published {
+        match self.last_published_at {
             None => true,
             Some(at) => (now - at) >= chrono::Duration::seconds(interval_secs.max(10) as i64),
         }
@@ -428,7 +424,6 @@ async fn maybe_publish_manifest(
                 .await
             {
                 Ok(_) => {
-                    state.last_published = Some(now);
                     state.last_published_at = Some(now);
                     state.last_error = None;
                     state.owned_count = manifest.owned.len();
@@ -570,8 +565,6 @@ pub(crate) fn relative_to_roots(path: &Path, roots: &[(String, PathBuf)]) -> (St
     )
 }
 
-// 变更监控与轮询循环
-
 pub(crate) struct RelaySyncOptions {
     pub config: Arc<RelayConfig>,
     pub paths: RelayPaths,
@@ -676,9 +669,6 @@ pub(crate) async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result
         }
         let interval = config.detect_interval_secs.max(1);
         let sleep_dur = detect_interval_override.unwrap_or_else(|| Duration::from_secs(interval));
-        if let Some(reporter) = &watch_reporter {
-            reporter.set_interval(interval);
-        }
         let outcome = run_cycle(&config, &paths, &probe_cache, &project_roots, &files, &publisher, &mut state).await;
         let broadcast_now = outcome.as_ref().map(|report| report.broadcast > 0).unwrap_or(false);
         match &outcome {
@@ -1135,7 +1125,7 @@ mod tests {
         let coordinator = ManifestCoordinator::default();
         let now = Utc::now();
         let mut state = PublishState::default();
-        state.last_published = Some(now);
+        state.last_published_at = Some(now);
         assert!(!state.due(300, coordinator.take_held_changed(), now));
         coordinator.note_held_changed();
         coordinator.note_held_changed();
@@ -1148,7 +1138,7 @@ mod tests {
         let t0 = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let mut state = PublishState::default();
         assert!(state.due(300, false, t0));
-        state.last_published = Some(t0);
+        state.last_published_at = Some(t0);
         assert!(!state.due(300, false, t0 + chrono::Duration::seconds(299)));
         assert!(state.due(300, false, t0 + chrono::Duration::seconds(300)));
         assert!(state.due(300, true, t0));

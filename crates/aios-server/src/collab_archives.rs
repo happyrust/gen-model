@@ -28,8 +28,6 @@ async fn archives_root() -> Json<Value> {
 fn archive_name_ok(name: &str) -> bool {
     !name.is_empty()
         && !name.contains("..")
-        && !name.contains('/')
-        && !name.contains('\\')
         && name.ends_with(".cba")
         && name
             .chars()
@@ -102,13 +100,12 @@ fn apply_archive_headers(response: &mut Response, len: u64, content_range: Optio
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, value);
-    }
-    if let Some(content_range) = content_range
-        && let Ok(value) = HeaderValue::from_str(content_range)
-    {
-        headers.insert(header::CONTENT_RANGE, value);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    if let Some(content_range) = content_range {
+        headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(content_range).expect("ASCII Content-Range header"),
+        );
     }
 }
 
@@ -118,9 +115,10 @@ fn range_not_satisfiable(total: u64) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
-        headers.insert(header::CONTENT_RANGE, value);
-    }
+    headers.insert(
+        header::CONTENT_RANGE,
+        HeaderValue::from_str(&format!("bytes */{total}")).expect("ASCII Content-Range header"),
+    );
     response
 }
 

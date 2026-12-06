@@ -78,7 +78,6 @@ pub const DOCTOR_IDS: &[&str] = &[
     "peers.stale",
 ];
 
-/// 初始化 [`Relay`] 实例所需的外部依赖。
 #[derive(Clone)]
 pub struct RelayInit {
     pub paths: RelayPaths,
@@ -130,7 +129,7 @@ impl RelayInit {
     }
 }
 
-/// 异地协同中继深模块：以实例持有全部状态，不依赖进程级全局静态。
+/// 异地协同中继实例，持有运行期与持久化状态（无进程级全局状态）。
 #[derive(Clone)]
 pub struct Relay {
     core: Arc<RelayCore>,
@@ -607,14 +606,9 @@ impl Relay {
         } else {
             previous.as_ref().unwrap_or(&candidate)
         };
-        let pending_activation = if active && (saved || previous.is_some()) {
-            match running_config {
-                Some(running) => !same_except_stamp(&running, compared),
-                None => false,
-            }
-        } else {
-            false
-        };
+        let pending_activation = running_config
+            .as_ref()
+            .is_some_and(|running| (saved || previous.is_some()) && !running.same_except_stamp(compared));
         Ok(PutConfigOutcome {
             saved,
             active,
@@ -749,22 +743,26 @@ impl Relay {
                         let _ = previous.sub_stop_tx.send(true);
                         shutdown_task(previous.subscribe_handle).await;
                         log::info!("relay: 重新激活，重建订阅（{identity}）");
-                        spawn_subscriber(
+                        let (s, h, tx, ch, sh) = spawn_subscriber(
                             Arc::clone(&self.core.mqtt_bus),
                             Arc::clone(&context),
                             activated_at,
                             &self.core.conflicts,
                             Arc::clone(&self.core.clock),
-                        )
+                        );
+                        (s, h, tx, ch, sh, false)
                     }
                 }
-                None => spawn_subscriber(
-                    Arc::clone(&self.core.mqtt_bus),
-                    Arc::clone(&context),
-                    activated_at,
-                    &self.core.conflicts,
-                    Arc::clone(&self.core.clock),
-                ),
+                None => {
+                    let (s, h, tx, ch, sh) = spawn_subscriber(
+                        Arc::clone(&self.core.mqtt_bus),
+                        Arc::clone(&context),
+                        activated_at,
+                        &self.core.conflicts,
+                        Arc::clone(&self.core.clock),
+                    );
+                    (s, h, tx, ch, sh, false)
+                }
             };
 
         self.core.conflicts.clear();
@@ -1088,8 +1086,8 @@ impl Relay {
             ),
         });
         let view = self.runtime_snapshot().await;
-        checks.push(doctor_mqtt_check("mqtt.publisher", view.active, view.publisher.as_ref()));
-        checks.push(doctor_mqtt_check("mqtt.subscriber", view.active, view.subscriber.as_ref()));
+        checks.push(doctor_mqtt_check("mqtt.publisher", view.publisher.as_ref()));
+        checks.push(doctor_mqtt_check("mqtt.subscriber", view.subscriber.as_ref()));
         let counts = inbound::counts_at(self.core.paths.sqlite.clone()).await;
         checks.push(if counts.dead > 0 {
             doc_check("inbox.dead", "warn", format!("{} 条死信", counts.dead), Some("在收件箱里重试或核对对端下载地址"))
@@ -1177,7 +1175,7 @@ impl Relay {
             || host.contains("://")
             || host.contains('/')
             || host.chars().any(|ch| ch.is_whitespace())
-            || !(1..=65535).contains(&port)
+            || port == 0
         {
             return Err(RelayError::InvalidParam {
                 param: "host",
@@ -1261,13 +1259,10 @@ impl Relay {
                 message: "recent 必须在 1–50".into(),
             });
         }
-        let paths_for_cfg = self.core.paths.clone();
-        let location = tokio::task::spawn_blocking(move || match load_config(&paths_for_cfg) {
+        let location = match load_config(&self.core.paths) {
             LoadedConfig::Ready(config) => Some(config.location),
             LoadedConfig::Missing | LoadedConfig::Invalid(_) => None,
-        })
-        .await
-        .unwrap_or(None);
+        };
         let read = activity::read_recent(
             self.core.paths.sqlite.clone(),
             self.core.paths.archives.clone(),
@@ -1335,7 +1330,6 @@ fn spawn_subscriber(
     tokio::sync::watch::Sender<bool>,
     ConnCellHandle,
     SubHandle,
-    bool,
 ) {
     let subscriber_health =
         ConnCellHandle::new_not_running_labeled("subscriber", &context.config.location, conflicts.clone());
@@ -1354,7 +1348,7 @@ fn spawn_subscriber(
         Some(sub_reporter),
         stop_rx,
     ));
-    (shared, handle, stop_tx, subscriber_health, sub_health, false)
+    (shared, handle, stop_tx, subscriber_health, sub_health)
 }
 
 async fn shutdown_task(mut handle: JoinHandle<()>) {
@@ -1365,14 +1359,6 @@ async fn shutdown_task(mut handle: JoinHandle<()>) {
         handle.abort();
         let _ = handle.await;
     }
-}
-
-fn same_except_stamp(left: &RelayConfig, right: &RelayConfig) -> bool {
-    let mut left = left.clone();
-    let mut right = right.clone();
-    left.updated_at = None;
-    right.updated_at = None;
-    left == right
 }
 
 fn take_secret(incoming: Option<String>, previous: Option<&str>) -> Result<String, RelayError> {
@@ -1452,10 +1438,7 @@ async fn doctor_writable_check(paths: &RelayPaths, ready: Option<&RelayConfig>) 
     }
 }
 
-fn doctor_mqtt_check(id: &'static str, active: bool, snapshot: Option<&ConnSnapshot>) -> DoctorCheck {
-    if !active {
-        return doc_check(id, "skip", "中继没在跑", None);
-    }
+fn doctor_mqtt_check(id: &'static str, snapshot: Option<&ConnSnapshot>) -> DoctorCheck {
     match snapshot {
         Some(snapshot) if snapshot.state == ConnState::Connected => doc_check(id, "ok", "已连接", None),
         Some(snapshot) => doc_check(
@@ -1500,8 +1483,7 @@ fn advertise_is_loopback(base: &str) -> bool {
     let Ok(url) = url::Url::parse(base) else {
         return false;
     };
-    match url.host_str().unwrap_or("") {
-        "localhost" | "127.0.0.1" | "::1" | "[::1]" => true,
-        host => host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
-    }
+    let host = url.host_str().unwrap_or("");
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    bare == "localhost" || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }

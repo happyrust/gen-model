@@ -340,8 +340,6 @@ pub(crate) async fn settle_at(
     }
 }
 
-// 收包入队与落盘
-
 async fn enqueue_sync_message(context: &RelayContext, msg: &SyncE3dFileMsg, msg_id: &str) -> usize {
     let msg_timestamp = msg.timestamp.clone();
     let mut skipped_rows = Vec::new();
@@ -775,8 +773,6 @@ pub(crate) fn decide_local_ahead(local: u32, declared: u32, watermark: Option<u3
     }
 }
 
-// 订阅循环与同步消息处理
-
 pub(crate) async fn poll_sync_e3d_mqtt_events_with_stop(
     mqtt_bus: Arc<dyn MqttBus>,
     shared: SharedContext,
@@ -915,8 +911,6 @@ pub(crate) fn reject_reason(context: &RelayContext, payload: &[u8]) -> Option<St
     )
 }
 
-// 清单接收、对账与对端视图
-
 fn host_key(value: &str) -> &str { value.trim().trim_end_matches('/') }
 
 fn hosts_differ(left: &str, right: &str) -> bool {
@@ -978,7 +972,6 @@ pub(crate) async fn handle_incoming_manifest(context: &RelayContext, topic: &str
     let rejected = match (group_bad, sig_rejected) {
         (false, reason) => reason,
         (true, None) => Some("rejected: group_mismatch".to_string()),
-        (true, Some(reason)) if reason.contains("group_mismatch") => Some(reason),
         (true, Some(reason)) => Some(format!("{reason}; group_mismatch")),
     };
     if !own_echo {
@@ -1072,11 +1065,7 @@ async fn store_peer_at(
 
 pub(crate) fn sanitize_rel_path(rel_path: &str) -> Option<PathBuf> {
     let trimmed = rel_path.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-    {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
     let mut clean = PathBuf::new();

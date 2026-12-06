@@ -33,7 +33,7 @@ pub struct CollabCtx {
 }
 
 impl CollabCtx {
-    /// 正常启动时用。工程根在每次激活 / 预检时现算。
+    /// 工程根在每次激活 / 预检时现算，确保跟随运行时配置变化。
     pub fn from_process() -> Self {
         let option = aios_core::get_db_option();
         let paths = RelayPaths::under(relay_dir_beside(&aios_database::options::active_config_path()));
@@ -141,7 +141,7 @@ pub(crate) fn map_relay_error(error: RelayError) -> ApiError {
 }
 
 fn status_json(snap: &StatusSnapshot) -> Value {
-    let mut val = serde_json::to_value(snap).unwrap_or_default();
+    let mut val = serde_json::to_value(snap).expect("StatusSnapshot serializes to JSON");
     if let Some(obj) = val.as_object_mut() {
         obj.insert("backend_version".into(), json!(env!("CARGO_PKG_VERSION")));
     }
@@ -150,7 +150,7 @@ fn status_json(snap: &StatusSnapshot) -> Value {
 
 async fn get_config(State(ctx): State<CollabCtx>) -> Json<Value> {
     let snap = ctx.relay.get_config().await;
-    let mut val = serde_json::to_value(snap).unwrap_or_default();
+    let mut val = serde_json::to_value(snap).expect("GetConfigSnapshot serializes to JSON");
     if let Some(obj) = val.as_object_mut() {
         obj.insert("backend_project_name".into(), json!(ctx.backend_project_name));
     }
@@ -160,15 +160,15 @@ async fn get_config(State(ctx): State<CollabCtx>) -> Json<Value> {
 async fn put_config(
     State(ctx): State<CollabCtx>,
     body: Result<Json<PutConfigInput>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<relay::PutConfigOutcome>, ApiError> {
     let Json(input) = body.map_err(|err| map_relay_error(RelayError::InvalidBody(err.to_string())))?;
     let outcome = ctx.relay.put_config(input).await.map_err(map_relay_error)?;
-    Ok(Json(serde_json::to_value(outcome).unwrap_or_default()))
+    Ok(Json(outcome))
 }
 
-async fn delete_config(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
+async fn delete_config(State(ctx): State<CollabCtx>) -> Result<Json<relay::DeleteConfigOutcome>, ApiError> {
     let outcome = ctx.relay.delete_config().await.map_err(map_relay_error)?;
-    Ok(Json(serde_json::to_value(outcome).unwrap_or_default()))
+    Ok(Json(outcome))
 }
 
 async fn activate(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
@@ -181,9 +181,9 @@ async fn activate(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError>
     })))
 }
 
-async fn stop(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
+async fn stop(State(ctx): State<CollabCtx>) -> Result<Json<relay::StopOutcome>, ApiError> {
     let outcome = ctx.relay.stop().await.map_err(map_relay_error)?;
-    Ok(Json(serde_json::to_value(outcome).unwrap_or_default()))
+    Ok(Json(outcome))
 }
 
 async fn status(State(ctx): State<CollabCtx>) -> Json<Value> {
@@ -191,25 +191,23 @@ async fn status(State(ctx): State<CollabCtx>) -> Json<Value> {
     Json(status_json(&snap))
 }
 
-async fn peers(State(ctx): State<CollabCtx>) -> Json<Value> {
-    let snap = ctx.relay.peers().await;
-    Json(serde_json::to_value(snap).unwrap_or_default())
+async fn peers(State(ctx): State<CollabCtx>) -> Json<relay::PeersSnapshot> {
+    Json(ctx.relay.peers().await)
 }
 
-async fn doctor(State(ctx): State<CollabCtx>) -> Json<Value> {
-    let report = ctx.relay.doctor().await;
-    Json(serde_json::to_value(report).unwrap_or_default())
+async fn doctor(State(ctx): State<CollabCtx>) -> Json<relay::DoctorReport> {
+    Json(ctx.relay.doctor().await)
 }
 
 async fn test_broker(
     State(ctx): State<CollabCtx>,
     body: Result<Json<BrokerProbeInput>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<relay::BrokerProbeResult>, ApiError> {
     let Json(input) = body.map_err(|err| {
         map_relay_error(RelayError::InvalidParam { param: "body", message: err.to_string() })
     })?;
     let probe = ctx.relay.probe_broker(input).await.map_err(map_relay_error)?;
-    Ok(Json(serde_json::to_value(probe).unwrap_or_default()))
+    Ok(Json(probe))
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,13 +216,16 @@ struct InboxQuery {
     limit: Option<u32>,
 }
 
-async fn inbox_list(State(ctx): State<CollabCtx>, Query(query): Query<InboxQuery>) -> Result<Json<Value>, ApiError> {
+async fn inbox_list(
+    State(ctx): State<CollabCtx>,
+    Query(query): Query<InboxQuery>,
+) -> Result<Json<relay::InboxListSnapshot>, ApiError> {
     let snap = ctx
         .relay
         .list_inbox(query.state.as_deref(), query.limit)
         .await
         .map_err(map_relay_error)?;
-    Ok(Json(serde_json::to_value(snap).unwrap_or_default()))
+    Ok(Json(snap))
 }
 
 async fn inbox_retry(State(ctx): State<CollabCtx>, AxumPath(id): AxumPath<String>) -> Result<Json<Value>, ApiError> {
