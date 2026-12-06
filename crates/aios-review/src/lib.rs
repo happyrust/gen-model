@@ -51,6 +51,10 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/api/review/health", get(health))
 }
 
+pub fn router_with_store<S: Clone + Send + Sync + 'static>(store: db::ReviewStore) -> Router<S> {
+    db::attach_store(router::<S>(), store)
+}
+
 /// 探针超时，与旧端 `review_db.rs::REVIEW_QUERY_TIMEOUT` 同值。
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 

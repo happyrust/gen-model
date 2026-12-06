@@ -349,7 +349,7 @@ pub(super) fn confirmed_record_with_meta_from_row(row: ReviewRecordRow) -> Confi
         dimension_document: row.dimension_document,
         dimension_document_version: row.dimension_document_version.unwrap_or(0),
         note: row.note.unwrap_or_default(),
-        confirmed_at: parse_datetime_value(&row.confirmed_at),
+        confirmed_at: datetime_to_millis(&row.confirmed_at),
     }
 }
 

@@ -1903,7 +1903,7 @@ async fn get_task_history(Path(id): Path<String>) -> impl IntoResponse {
                     user_id: r.operator_id.unwrap_or_default(),
                     user_name: r.operator_name.unwrap_or_default(),
                     comment: r.comment,
-                    timestamp: parse_datetime_value(&r.timestamp),
+                    timestamp: datetime_to_millis(&r.timestamp),
                 })
                 .collect();
 

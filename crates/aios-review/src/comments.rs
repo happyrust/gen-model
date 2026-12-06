@@ -305,7 +305,7 @@ pub(super) async fn get_comments_by_annotation(
                     author_role: r.author_role.unwrap_or_default(),
                     content: r.content.unwrap_or_default(),
                     reply_to_id: r.reply_to_id,
-                    created_at: parse_datetime_value(&r.created_at),
+                    created_at: datetime_to_millis(&r.created_at),
                 })
                 .collect();
 

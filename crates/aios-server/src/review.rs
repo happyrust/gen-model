@@ -1,10 +1,8 @@
 use std::sync::Once;
 
-use axum::Router;
-
 pub use aios_review::{
-    annotation_state, attachments, auth, comments, host, integration, platform, records, schema,
-    sync, tasks, users,
+    annotation_state, attachments, auth, comments, db, host, integration, platform, records,
+    router, schema, sync, tasks, users,
 };
 
 fn to_review_auth_config() -> aios_review::host::ReviewAuthConfig {
@@ -44,18 +42,4 @@ pub fn ensure_host_hooks() {
             review_allow_ephemeral_store: aios_database::options::review_allow_ephemeral_store,
         });
     });
-}
-
-pub mod db {
-    pub use aios_review::db::{ReviewPersistence, ReviewPersistenceRefusal, fresh_review_db, refusal_router};
-
-    pub fn review_persistence() -> ReviewPersistence {
-        super::ensure_host_hooks();
-        aios_review::db::review_persistence()
-    }
-}
-
-pub fn router() -> Router<super::AppState> {
-    ensure_host_hooks();
-    aios_review::router::<super::AppState>()
 }

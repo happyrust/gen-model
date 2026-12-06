@@ -632,15 +632,23 @@ async fn get_aux_data(
         CollisionQueryOutcome::Rows(rows) => (rows, None),
         CollisionQueryOutcome::Unavailable { reason } => (Vec::new(), Some(reason.to_string())),
     };
-    let (rules, rules_total) = match query_rule_items_on(
-        &aios_core::SUL_DB,
-        &request.model_refnos,
-        request.page_size,
-        offset,
-    )
-    .await
-    {
-        Ok(pair) => pair,
+    let (rules, rules_total) = match crate::db::ReviewStore::current().db().await {
+        Ok(db) => {
+            match query_rule_items_on(
+                &db,
+                &request.model_refnos,
+                request.page_size,
+                offset,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(error) => {
+                    warn!("[REVIEW.integration] aux-data rule-check lookup skipped: {error:#}");
+                    (Vec::new(), 0)
+                }
+            }
+        }
         Err(error) => {
             warn!("[REVIEW.integration] aux-data rule-check lookup skipped: {error:#}");
             (Vec::new(), 0)

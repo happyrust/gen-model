@@ -350,6 +350,7 @@ struct TraceArgs {
 
 fn main() -> anyhow::Result<()> {
     aios_database::init_host_bridges();
+    aios_server::review::ensure_host_hooks();
     aios_database::process_diagnostics::install_panic_hook();
     aios_database::process_diagnostics::install_crash_handlers();
     use clap::Parser;

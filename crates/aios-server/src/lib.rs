@@ -515,6 +515,7 @@ async fn serve_with_ready(
     bound_listener: Option<tokio::net::TcpListener>,
 ) -> anyhow::Result<()> {
     aios_database::init_host_bridges();
+    review::ensure_host_hooks();
     let listener = match bound_listener {
         Some(listener) => listener,
         None => setup::bind_with_handoff(addr).await?,

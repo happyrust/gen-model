@@ -19,58 +19,31 @@
 use super::*;
 use axum::{ Router, body::Body, http::{Request, StatusCode}, };
 use serde::Deserialize;
-use std::sync::OnceLock;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use tower::ServiceExt;
 
 use super::super::auth::{create_token, verify_token};
-use super::super::common::fresh_review_db;
+use super::super::db::ReviewStore;
 
-static TEST_DB: OnceLock<()> = OnceLock::new();
-static ENGINE_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-/// 把 `SUL_DB` 接到 `mem://`（进程内一次）。`fresh_review_db()` 之后首次调用会在它上面建表建索引。
-/// 连接**不能**在某条测试自己的 runtime 里建：`mem://` 引擎的 router 是一个 `tokio::spawn`
-/// 出来的任务，`#[tokio::test]` 一条测试一个 runtime，那条测试跑完 runtime 一落，引擎跟着没，
-async fn ensure_test_db() {
-    TEST_DB.get_or_init(|| {
-        // 夹具就是一台会蒸发的 `mem://`，而持久化闸（ADR-075）拒的正是 `mem`。介质的默认档 2026-09-18
-        // 起翻成了 rocksdb（ADR-083 D6），所以不设环境变量跑测试时闸并不拒；但会话里只要有
-        // `AIOS_STORE_MODE=mem` 就会撞上，而这个默认档已经翻过两次——夹具不押在它身上，照旧显式
-        super::super::db::TEST_ALLOW_EPHEMERAL_STORE.store(true, std::sync::atomic::Ordering::Relaxed);
-        // `Runtime::block_on` 不允许在 runtime 线程上调，借一条普通线程把引擎起起来。
-        std::thread::spawn(|| {
-            ENGINE_RUNTIME
-                .get_or_init(|| {
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(1)
-                        .enable_all()
-                        .build()
-                        .expect("引擎 runtime")
-                })
-                .block_on(async {
-                    match aios_core::SUL_DB.connect("mem://").await {
-                        Ok(()) => {}
-                        Err(surrealdb::Error::Api(surrealdb::error::Api::AlreadyConnected)) => {}
-                        Err(error) => panic!("mem 引擎应能启动（kv-mem feature）：{error}"),
-                    }
-                    aios_core::SUL_DB.use_ns("review_platform_test").use_db("platform").await.expect("use ns/db");
-                });
-        })
-        .join().expect("引擎初始化线程");
-    });
+async fn with_test_store<F: std::future::Future>(fut: F) -> F::Output {
+    let db = surrealdb::engine::any::connect("mem://")
+        .await
+        .expect("mem 引擎应能启动（kv-mem feature）");
+    db.use_ns("review_platform_test")
+        .use_db("platform")
+        .await
+        .expect("use ns/db");
+    ReviewStore::from_db(db).scope(fut).await
 }
 
 async fn test_db() -> Surreal<Any> {
-    ensure_test_db().await;
-    fresh_review_db().await.expect("review db")
+    ReviewStore::current().db().await.expect("review db")
 }
 
 fn app() -> Router<()> { routes::<()>() }
 
 async fn post_json(uri: &str, body: serde_json::Value) -> (StatusCode, Vec<u8>) {
-    ensure_test_db().await;
     let response = app()
         .oneshot(
             Request::builder()
@@ -149,7 +122,6 @@ async fn cleanup_form(form_id: &str) {
 }
 
 async fn seed_form_stub(form_id: &str, requester_id: &str, role: Option<&str>) {
-    ensure_test_db().await;
     super::review_form::ensure_review_form_stub(form_id, "project-1", requester_id, role, "pms")
         .await.expect("seed review form stub");
 }
@@ -351,6 +323,7 @@ fn response_token_role(data: &serde_json::Value) -> Option<String> {
 
 #[tokio::test]
 async fn test_embed_url_ignores_mismatched_form_id_from_jwt() {
+    with_test_store(async {
     let (status, payload) = post_embed(serde_json::json!({
         "project_id": "project-1",
         "user_id": "user-1",
@@ -369,10 +342,12 @@ async fn test_embed_url_ignores_mismatched_form_id_from_jwt() {
         query.get("form_id").and_then(|value| value.as_str()),
         Some("FORM-OTHER")
     );
+    }).await;
 }
 
 #[tokio::test]
 async fn test_embed_url_accepts_matching_form_id_from_jwt() {
+    with_test_store(async {
     cleanup_form("FORM-EXPECTED").await;
     let (status, payload) = post_embed(serde_json::json!({
         "project_id": "project-1",
@@ -406,10 +381,12 @@ async fn test_embed_url_accepts_matching_form_id_from_jwt() {
     assert_eq!(form["exists"], true);
     assert_eq!(form["status"], "blank");
     assert_eq!(form["task_created"], false);
+    }).await;
 }
 
 #[tokio::test]
 async fn test_embed_url_includes_workflow_role_in_signed_token_when_extra_has_workflow_role() {
+    with_test_store(async {
     let form_id = "FORM-ROLE-REQUEST";
     cleanup_form(form_id).await;
     let (status, payload) = post_embed(serde_json::json!({
@@ -423,10 +400,12 @@ async fn test_embed_url_includes_workflow_role_in_signed_token_when_extra_has_wo
     assert_eq!(status, StatusCode::OK);
     let data = payload.data.expect("embed data");
     assert_eq!(response_token_role(&data).as_deref(), Some("jd"));
+    }).await;
 }
 
 #[tokio::test]
 async fn test_embed_url_accepts_workflow_role_field_name() {
+    with_test_store(async {
     let form_id = "FORM-WORKFLOW-ROLE-ALIAS";
     cleanup_form(form_id).await;
     let (status, payload) = post_embed(serde_json::json!({
@@ -440,10 +419,12 @@ async fn test_embed_url_accepts_workflow_role_field_name() {
     assert_eq!(status, StatusCode::OK);
     let data = payload.data.expect("embed data");
     assert_eq!(response_token_role(&data).as_deref(), Some("sh"));
+    }).await;
 }
 
 #[tokio::test]
 async fn test_embed_url_accepts_legacy_json_key_role() {
+    with_test_store(async {
     let form_id = "FORM-LEGACY-ROLE-KEY";
     cleanup_form(form_id).await;
     let (status, payload) = post_embed(serde_json::json!({
@@ -457,10 +438,12 @@ async fn test_embed_url_accepts_legacy_json_key_role() {
     assert_eq!(status, StatusCode::OK);
     let data = payload.data.expect("embed data");
     assert_eq!(response_token_role(&data).as_deref(), Some("pz"));
+    }).await;
 }
 
 #[tokio::test]
 async fn test_embed_url_jwt_defaults_role_sj_when_workflow_role_omitted() {
+    with_test_store(async {
     let form_id = "FORM-DEFAULT-JWT-ROLE";
     cleanup_form(form_id).await;
     let (status, payload) = post_embed(serde_json::json!({
@@ -473,10 +456,12 @@ async fn test_embed_url_jwt_defaults_role_sj_when_workflow_role_omitted() {
     assert_eq!(status, StatusCode::OK);
     let data = payload.data.expect("embed data");
     assert_eq!(response_token_role(&data).as_deref(), Some("sj"));
+    }).await;
 }
 
 #[tokio::test]
 async fn test_embed_url_reuses_persisted_form_role_when_followup_request_omits_role() {
+    with_test_store(async {
     let form_id = "FORM-ROLE-PERSISTED";
     cleanup_form(form_id).await;
     let (first_status, _) = post_embed(serde_json::json!({
@@ -501,10 +486,12 @@ async fn test_embed_url_reuses_persisted_form_role_when_followup_request_omits_r
     assert_eq!(second_status, StatusCode::OK);
     let data = payload.data.expect("embed data");
     assert_eq!(response_token_role(&data).as_deref(), Some("jd"));
+    }).await;
 }
 
 #[tokio::test]
 async fn test_embed_url_rejects_tampered_jwt_even_if_form_id_matches() {
+    with_test_store(async {
     let token = s2s_token("user-1", "sj");
     let mut parts = token.split('.').collect::<Vec<_>>();
     parts[2] = "tampered-signature";
@@ -520,10 +507,12 @@ async fn test_embed_url_rejects_tampered_jwt_even_if_form_id_matches() {
     assert_eq!(payload.code, 401);
     assert_eq!(payload.message, "unauthorized");
     assert!(payload.data.is_none());
+    }).await;
 }
 
 #[tokio::test]
 async fn test_embed_url_returns_existing_task_for_form_id() {
+    with_test_store(async {
     let form_id = "FORM-DB-BACKED-EXISTING";
     insert_task_with_form_id(form_id, "user-existing").await;
     let (status, payload) = post_embed(serde_json::json!({
@@ -583,10 +572,12 @@ async fn test_embed_url_returns_existing_task_for_form_id() {
     let token_claims = verify_token(response_token).unwrap();
     assert_eq!(token_claims.legacy_form_id, None);
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_embed_url_preserves_original_requester_id_when_reviewer_opens_form() {
+    with_test_store(async {
     let form_id = "FORM-PRESERVE-REQUESTER";
     let (status1, _) = post_embed(serde_json::json!({
         "project_id": "project-1",
@@ -611,6 +602,7 @@ async fn test_embed_url_preserves_original_requester_id_when_reviewer_opens_form
     assert_eq!(form.requester_id, "designer-sj");
     assert_eq!(form.role.as_deref(), Some("jd"));
     cleanup_form(form_id).await;
+    }).await;
 }
 
 async fn post_verify(body: serde_json::Value) -> (StatusCode, VerifyWorkflowResponseBody) {
@@ -622,6 +614,7 @@ async fn post_verify(body: serde_json::Value) -> (StatusCode, VerifyWorkflowResp
 
 #[tokio::test]
 async fn test_workflow_verify_rejects_unauthorized_token() {
+    with_test_store(async {
     let (status, payload) = post_verify(serde_json::json!({
         "form_id": "FORM-VERIFY-UNAUTH",
         "token": "invalid-token",
@@ -634,10 +627,12 @@ async fn test_workflow_verify_rejects_unauthorized_token() {
     assert_eq!(payload.code, 401);
     assert_eq!(payload.message, "unauthorized");
     assert!(payload.data.is_none());
+    }).await;
 }
 
 #[tokio::test]
 async fn test_workflow_verify_rejects_unsupported_action() {
+    with_test_store(async {
     let (status, payload) = post_verify(serde_json::json!({
         "form_id": "FORM-VERIFY-BAD-ACTION",
         "token": s2s_token("SJ", "sj"),
@@ -648,10 +643,12 @@ async fn test_workflow_verify_rejects_unsupported_action() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(payload.code, 400);
     assert!(payload.message.contains("verify 不支持 action=query"));
+    }).await;
 }
 
 #[tokio::test]
 async fn test_workflow_verify_active_does_not_require_next_step() {
+    with_test_store(async {
     let form_id = "FORM-VERIFY-MISSING-NEXT";
     insert_task_seed(form_id, "SJ", "JH", "SH", "sj", "draft").await;
     let (status, payload) = post_verify(serde_json::json!({
@@ -671,6 +668,7 @@ async fn test_workflow_verify_active_does_not_require_next_step() {
     assert_eq!(data.next_step.as_deref(), Some("jd"));
     assert_eq!(data.recommended_action, "proceed");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 /// 旧名 `test_workflow_verify_blank_form_without_task_returns_soft_block`（再往前一版曾断言
@@ -678,6 +676,7 @@ async fn test_workflow_verify_active_does_not_require_next_step() {
 /// （`docs/plans/2026-09-28-review-workflow-defects-fix-plan.md` D3 / T3，Q1=A）。
 #[tokio::test]
 async fn test_workflow_verify_blank_form_without_task_soft_blocks_active() {
+    with_test_store(async {
     let form_id = "FORM-VERIFY-BLANK-NO-TASK";
     cleanup_form(form_id).await;
     seed_form_stub(form_id, "SJ", Some("sj")).await;
@@ -718,10 +717,12 @@ async fn test_workflow_verify_blank_form_without_task_soft_blocks_active() {
     assert_eq!(data.recommended_action, "block");
     assert!(data.reason.contains("尚未创建活动 review task"));
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_workflow_verify_matches_sync_outcome_for_active() {
+    with_test_store(async {
     let actor = serde_json::json!({ "id": "SJ", "name": "SJ", "roles": "sj" });
     let next_step = serde_json::json!({ "assignee_id": "JH", "name": "JH", "roles": "jd" });
     let body = |form_id: &str| {
@@ -768,11 +769,13 @@ async fn test_workflow_verify_matches_sync_outcome_for_active() {
     let after = super::review_form::find_task_by_form_id(draft_form).await.expect("query").expect("task");
     assert_eq!(after.current_node, "jd");
     cleanup_form(draft_form).await;
+    }).await;
 }
 
 /// V6：external 模式（S2S JWT 不带 `workflow_mode`）verify 通过时也回填 `actor_id / owner_id /
 #[tokio::test]
 async fn test_workflow_verify_pass_carries_owner_diagnostics_in_external_mode() {
+    with_test_store(async {
     let form_id = "FORM-VERIFY-OWNER-DIAG";
     insert_task_seed(form_id, "SJ", "JH", "SH", "sj", "draft").await;
     let (status, payload) = post_verify(serde_json::json!({
@@ -791,10 +794,12 @@ async fn test_workflow_verify_pass_carries_owner_diagnostics_in_external_mode() 
     assert_eq!(data.current_node.as_deref(), Some("sj"));
     assert_eq!(data.next_step.as_deref(), Some("jd"));
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_workflow_verify_active_on_non_sj_node_returns_soft_block() {
+    with_test_store(async {
     let form_id = "FORM-VERIFY-ACTIVE-NON-SJ";
     insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
     let (status, payload) = post_verify(serde_json::json!({
@@ -820,11 +825,13 @@ async fn test_workflow_verify_active_on_non_sj_node_returns_soft_block() {
     assert_eq!(task_after.current_node, "jd");
     assert_eq!(task_after.status, "submitted");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 /// 旧名 `test_workflow_verify_missing_form_returns_404`。主单据不存在时任何 action 都 404
 #[tokio::test]
 async fn test_workflow_verify_missing_form_returns_404_for_every_action() {
+    with_test_store(async {
     let form_id = "FORM-VERIFY-FORM-NOT-FOUND";
     cleanup_form(form_id).await;
     let (status, payload) = post_verify(serde_json::json!({
@@ -850,10 +857,12 @@ async fn test_workflow_verify_missing_form_returns_404_for_every_action() {
     assert_eq!(payload.code, 404);
     assert!(payload.data.is_none());
     assert!(payload.message.contains("未找到 review form"));
+    }).await;
 }
 
 #[tokio::test]
 async fn test_workflow_verify_agree_terminal_task_returns_soft_block() {
+    with_test_store(async {
     let form_id = "FORM-VERIFY-AGREE-TERMINAL";
     insert_task_seed(form_id, "SJ", "JH", "SH", "pz", "approved").await;
     let (status, payload) = post_verify(serde_json::json!({
@@ -877,6 +886,7 @@ async fn test_workflow_verify_agree_terminal_task_returns_soft_block() {
     assert_eq!(task_after.current_node, "pz");
     assert_eq!(task_after.status, "approved");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 /// 旧名 `test_workflow_verify_agree_owner_mismatch_returns_structured_diagnostics`：
@@ -885,6 +895,7 @@ async fn test_workflow_verify_agree_terminal_task_returns_soft_block() {
 /// （`docs/plans/2026-09-28-review-workflow-defects-fix-plan.md` D4 / D8 / T7）。
 #[tokio::test]
 async fn test_workflow_agree_external_mode_rejects_non_owner() {
+    with_test_store(async {
     let form_id = "FORM-VERIFY-OWNER-MISMATCH";
     insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
     seed_form_stub(form_id, "SJ", Some("sj")).await;
@@ -927,10 +938,12 @@ async fn test_workflow_agree_external_mode_rejects_non_owner() {
     assert!(data.passed, "{}", data.reason);
     assert_eq!(data.owner_id.as_deref(), Some("JH"));
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_workflow_actor_must_match_token_holder() {
+    with_test_store(async {
     let form_id = "FORM-ACTOR-MISMATCH";
     insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
     seed_form_stub(form_id, "SJ", Some("sj")).await;
@@ -962,10 +975,12 @@ async fn test_workflow_actor_must_match_token_holder() {
     assert_eq!(status, StatusCode::OK, "{}", payload.message);
     assert!(payload.data.expect("verify data").passed);
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_workflow_verify_agree_returns_annotation_gate_block_without_mutation() {
+    with_test_store(async {
     let form_id = "FORM-VERIFY-ANNOTATION-BLOCK";
     insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
     let task = super::review_form::find_task_by_form_id(form_id).await.expect("query task").expect("seeded task");
@@ -1011,10 +1026,12 @@ async fn test_workflow_verify_agree_returns_annotation_gate_block_without_mutati
     assert_eq!(task_after.current_node, "jd");
     assert_eq!(task_after.status, "submitted");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_workflow_verify_pass_does_not_mutate_task_state() {
+    with_test_store(async {
     let form_id = "FORM-VERIFY-PASS-NO-MUTATION";
     insert_task_seed(form_id, "SJ", "JH", "SH", "sj", "draft").await;
     let (status, payload) = post_verify(serde_json::json!({
@@ -1040,6 +1057,7 @@ async fn test_workflow_verify_pass_does_not_mutate_task_state() {
     assert_eq!(task_after.current_node, "sj");
     assert_eq!(task_after.status, "draft");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[derive(Debug, Deserialize)]
@@ -1090,7 +1108,6 @@ async fn review_route_request(
     token: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, serde_json::Value) {
-    ensure_test_db().await;
     let mut builder = Request::builder().method(method).uri(uri).header("authorization", format!("Bearer {token}"));
     let body = match body {
         Some(json) => {
@@ -1189,6 +1206,7 @@ async fn annotation_state_by_id(form_id: &str, task_id: &str, token: &str, annot
 
 #[tokio::test]
 async fn test_record_save_with_stale_snapshot_keeps_agreed_annotation_state() {
+    with_test_store(async {
     let form_id = "FORM-456-STALE";
     let task_id = seed_agreed_annotation_at_sh(form_id, "ann-456-agreed").await;
     let sh = save_record_with_stale_snapshot(&task_id, "ann-456-agreed", "ann-456-new").await;
@@ -1201,10 +1219,12 @@ async fn test_record_save_with_stale_snapshot_keeps_agreed_annotation_state() {
     assert_eq!(fresh["resolutionStatus"], "open", "{fresh}");
     assert_eq!(fresh["decisionStatus"], "pending", "{fresh}");
     cleanup_form_bundle(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_record_save_in_next_round_does_not_reopen_agreed_annotation() {
+    with_test_store(async {
     let form_id = "FORM-456-ROUND";
     let task_id = seed_agreed_annotation_at_sh(form_id, "ann-456-round").await;
     test_db()
@@ -1231,6 +1251,7 @@ async fn test_record_save_in_next_round_does_not_reopen_agreed_annotation() {
     let rounds: Vec<u32> = rounds.take(0).expect("rounds");
     assert_eq!(rounds, vec![1], "只有第 1 轮那一行");
     cleanup_form_bundle(form_id).await;
+    }).await;
 }
 
 async fn insert_obb_only_record(task_id: &str, form_id: &str, annotation_id: &str) {
@@ -1275,6 +1296,7 @@ async fn insert_obb_only_record(task_id: &str, form_id: &str, annotation_id: &st
 /// T6（D7，Q7=A）：只画了 OBB 批注并留着 open 时，`agree` 必须被闸门挡下、blocker 类型是 `obb`；
 #[tokio::test]
 async fn test_obb_only_open_annotation_blocks_agree() {
+    with_test_store(async {
     let form_id = "FORM-OBB-ONLY-GATE";
     insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
     let task = super::review_form::find_task_by_form_id(form_id).await.expect("query task").expect("seeded task");
@@ -1312,10 +1334,12 @@ async fn test_obb_only_open_annotation_blocks_agree() {
     assert_eq!(check["data"]["passed"], false);
     assert_eq!(check["data"]["summary"]["open"], 1);
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_annotation_gate_sees_records_hung_on_sibling_task_of_same_form() {
+    with_test_store(async {
     let form_id = "FORM-GATE-SIBLING-TASK";
     insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
     test_db()
@@ -1362,12 +1386,14 @@ async fn test_annotation_gate_sees_records_hung_on_sibling_task_of_same_form() {
     assert_eq!(data.block_code.as_deref(), Some("ANNOTATION_CHECK_FAILED"));
     assert_eq!(payload.annotation_check.expect("annotation_check")["blockers"][0]["annotation_id"], "ann-sibling-open-1");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 // 把 `(Active, _)` 收进 ActiveSubmit，verify 与 sync 共用一张表——此前 Active => None 被整个跳过，JH 驳回后
 // SJ 不回复新批注就能原样重提）。带一条 open（没人回过的）批注 → soft block：200 + passed=false +
 #[tokio::test]
 async fn test_verify_active_blocks_when_open_exists() {
+    with_test_store(async {
     let form_id = "FORM-V3-ACTIVE-OPEN";
     seed_task_with_record(form_id, "sj", "draft", "ann-open-1", "未回复批注", None, None, "v3-active-open").await;
     let (status, payload) = post_verify(serde_json::json!({
@@ -1393,10 +1419,12 @@ async fn test_verify_active_blocks_when_open_exists() {
     assert_eq!(task.current_node, "sj");
     assert_eq!(task.status, "draft");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_verify_active_passes_with_only_replied_annotations() {
+    with_test_store(async {
     let form_id = "FORM-V3-ACTIVE-REPLIED";
     insert_task_seed(form_id, "SJ", "JH", "SH", "sj", "draft").await;
     let task = super::review_form::find_task_by_form_id(form_id).await.expect("query task").expect("seeded task");
@@ -1442,11 +1470,13 @@ async fn test_verify_active_passes_with_only_replied_annotations() {
     assert_eq!(data.action, "active");
     assert_eq!(data.recommended_action, "proceed");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 // 3.6.3 agree + jd + 仅 pending → block "待确认批注"
 #[tokio::test]
 async fn test_verify_agree_blocks_on_pending() {
+    with_test_store(async {
     let form_id = "FORM-V3-AGREE-PENDING";
     seed_task_with_record(
         form_id,
@@ -1472,11 +1502,13 @@ async fn test_verify_agree_blocks_on_pending() {
     assert_eq!(data.recommended_action, "block");
     assert!(data.reason.contains("待确认批注"));
     cleanup_form(form_id).await;
+    }).await;
 }
 
 // 3.6.4 agree + jd + rejected → recommend "return"
 #[tokio::test]
 async fn test_verify_agree_recommends_return_when_rejected() {
+    with_test_store(async {
     let form_id = "FORM-V3-AGREE-REJECTED";
     seed_task_with_record(
         form_id,
@@ -1501,12 +1533,14 @@ async fn test_verify_agree_recommends_return_when_rejected() {
     assert_eq!(data.action, "agree");
     assert_eq!(data.recommended_action, "return");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 // 3.6.5（旧名 test_verify_return_blocks_when_no_problem）：verify 对 return 不跑批注闸门，
 // 全部 approved 也放行（return 本身就是带问题批注退回的设计，闸门不拦它）。
 #[tokio::test]
 async fn test_verify_return_skips_annotation_gate() {
+    with_test_store(async {
     let form_id = "FORM-V3-RETURN-NOPROB";
     seed_task_with_record(
         form_id,
@@ -1532,11 +1566,13 @@ async fn test_verify_return_skips_annotation_gate() {
     assert_eq!(data.recommended_action, "proceed");
     assert!(payload.annotation_check.is_none());
     cleanup_form(form_id).await;
+    }).await;
 }
 
 // 3.6.6 return + jd + 1 条 open 批注 → pass
 #[tokio::test]
 async fn test_verify_return_passes_with_open_or_rejected() {
+    with_test_store(async {
     let form_id = "FORM-V3-RETURN-PASS";
     seed_task_with_record(form_id, "jd", "submitted", "ann-open-prob", "未回复有问题", None, None, "v3-return-pass").await;
     let (status, payload) = post_verify(serde_json::json!({
@@ -1551,10 +1587,12 @@ async fn test_verify_return_passes_with_open_or_rejected() {
     assert_eq!(data.action, "return");
     assert_eq!(data.recommended_action, "proceed");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_verify_stop_passes_without_annotation_check() {
+    with_test_store(async {
     let form_id = "FORM-V3-STOP-PASS";
     seed_task_with_record(
         form_id,
@@ -1579,10 +1617,12 @@ async fn test_verify_stop_passes_without_annotation_check() {
     assert_eq!(data.action, "stop");
     assert_eq!(data.recommended_action, "proceed");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_verify_ignores_next_step_field() {
+    with_test_store(async {
     let form_id = "FORM-V3-IGNORE-NEXTSTEP";
     seed_task_with_record(form_id, "jd", "submitted", "ann-open-ignore", "open 批注", None, None, "v3-ignore-nextstep").await;
     let (status, payload) = post_verify(serde_json::json!({
@@ -1598,11 +1638,13 @@ async fn test_verify_ignores_next_step_field() {
     assert_eq!(data.action, "return");
     assert_eq!(data.recommended_action, "proceed");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 // 3.6.9（旧名 test_sync_return_blocks_without_problem_annotation）：sync 路径的批注闸门在
 #[tokio::test]
 async fn test_sync_agree_blocks_on_pending_annotation() {
+    with_test_store(async {
     let form_id = "FORM-V3-SYNC-AGREE-PENDING";
     seed_task_with_record(
         form_id,
@@ -1641,11 +1683,13 @@ async fn test_sync_agree_blocks_on_pending_annotation() {
     assert_eq!(task_after.current_node, "jd");
     assert_eq!(task_after.status, "submitted");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 // 顺带钉住 history 的 source 口径（metadata.source 原样落库，PMS 传 pms-sync 就是 pms-sync）。
 #[tokio::test]
 async fn test_sync_actor_name_default_falls_back_to_id() {
+    with_test_store(async {
     let form_id = "FORM-V3-ACTOR-NAME-FALLBACK";
     insert_task_seed(form_id, "SJ", "JH", "SH", "sj", "draft").await;
     seed_form_stub(form_id, "SJ", Some("sj")).await;
@@ -1709,10 +1753,12 @@ async fn test_sync_actor_name_default_falls_back_to_id() {
     assert_eq!(task_after.status, "submitted");
     assert_eq!(task_after.checker_id, "JH");
     cleanup_form(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn all_six_platform_paths_are_reachable_not_404() {
+    with_test_store(async {
     let body = serde_json::json!({
         "token": "__invalid_s2s_token__",
         "project_id": "P-ROUTE-PROBE",
@@ -1738,6 +1784,7 @@ async fn all_six_platform_paths_are_reachable_not_404() {
 
     let (status, _) = post_json("/api/review/not-a-real-endpoint", body).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    }).await;
 }
 
 // 设计端二次保存 / `review_forms.project_id` 护栏
@@ -1762,7 +1809,6 @@ async fn tasks_request(
     token: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, serde_json::Value) {
-    ensure_test_db().await;
     let mut builder = Request::builder().method(method).uri(uri).header("authorization", format!("Bearer {token}"));
     let body = match body {
         Some(json) => {
@@ -1879,6 +1925,7 @@ async fn cleanup_form_bundle(form_id: &str) {
 /// `GET /api/review/tasks/{id}` 与 `workflow/sync action=query` 两条读路一致；历史是 `resave` 而不是
 #[tokio::test]
 async fn test_create_task_resave_in_sj_updates_fields_and_form_models() {
+    with_test_store(async {
     let form_id = "FORM-RESAVE-SJ";
     cleanup_form_bundle(form_id).await;
     seed_form_stub(form_id, "SJ", Some("sj")).await;
@@ -1940,12 +1987,14 @@ async fn test_create_task_resave_in_sj_updates_fields_and_form_models() {
     assert_eq!(form_model_refnos(form_id).await, vec!["24381/2", "24381/3"]);
     assert_eq!(history_actions(&task_id).await, vec!["resave"]);
     cleanup_form_bundle(form_id).await;
+    }).await;
 }
 
 /// V2：任务已在 `jd`，二次保存 → 409 + 含当前节点中文名的原文；`review_tasks` /
 /// `review_workflow_history` / `review_form_model` 一个字节不变。
 #[tokio::test]
 async fn test_create_task_resave_off_sj_node_is_rejected_without_writes() {
+    with_test_store(async {
     let form_id = "FORM-RESAVE-JD";
     cleanup_form_bundle(form_id).await;
     insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
@@ -1975,11 +2024,13 @@ async fn test_create_task_resave_off_sj_node_is_rejected_without_writes() {
     assert!(history_actions(&task_id).await.is_empty());
     assert!(form_model_refnos(form_id).await.is_empty());
     cleanup_form_bundle(form_id).await;
+    }).await;
 }
 
 /// G5：`PATCH /api/review/tasks/{id}` 改 `components` 后 `review_form_model` 与之一致（按 refno 去重）。
 #[tokio::test]
 async fn test_update_task_components_refreshes_review_form_model() {
+    with_test_store(async {
     let form_id = "FORM-PATCH-MODELS";
     cleanup_form_bundle(form_id).await;
     seed_form_stub(form_id, "SJ", Some("sj")).await;
@@ -2018,10 +2069,12 @@ async fn test_update_task_components_refreshes_review_form_model() {
     assert_eq!(status, StatusCode::OK, "{patched_title}");
     assert_eq!(form_model_refnos(form_id).await, vec!["24381/5", "24381/6"]);
     cleanup_form_bundle(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_create_task_dedup_and_find_task_by_form_id_pick_the_same_task() {
+    with_test_store(async {
     let form_id = "FORM-DEDUP-ORDER";
     cleanup_form_bundle(form_id).await;
     seed_form_stub(form_id, "SJ", Some("sj")).await;
@@ -2067,11 +2120,13 @@ async fn test_create_task_dedup_and_find_task_by_form_id_pick_the_same_task() {
     .await;
     assert_eq!(older, vec!["older"], "另一条一个字节没动");
     cleanup_form_bundle(form_id).await;
+    }).await;
 }
 
 /// V4：embed-url 建存根写入的 `review_forms.project_id`，在设计端首次保存（含 claims 无项目号的
 #[tokio::test]
 async fn test_review_forms_project_id_survives_create_task_and_internal_submit() {
+    with_test_store(async {
     let form_id = "FORM-PROJECT-ID-GUARD";
     cleanup_form_bundle(form_id).await;
     super::review_form::ensure_review_form_stub(form_id, "P-REAL", "SJ", Some("sj"), "pms").await.expect("embed-url stub");
@@ -2112,11 +2167,13 @@ async fn test_review_forms_project_id_survives_create_task_and_internal_submit()
     let task = super::review_form::find_task_by_form_id(form_id).await.expect("query task").expect("task");
     assert_eq!(task.current_node, "jd");
     cleanup_form_bundle(form_id).await;
+    }).await;
 }
 
 /// 外部模式（claims 不带 workflow_mode）不能走设计端 submit / return / start-review。
 #[tokio::test]
 async fn test_external_workflow_mode_blocks_internal_transitions() {
+    with_test_store(async {
     let token = designer_token("P-REAL", "SJ");
     for (path, body) in [
         (
@@ -2137,6 +2194,7 @@ async fn test_external_workflow_mode_blocks_internal_transitions() {
         assert_eq!(payload["error_code"], "WORKFLOW_MODE_EXTERNAL");
         assert_eq!(payload["error_message"], "外部流程模式下流转由 PMS 驱动");
     }
+    }).await;
 }
 
 async fn annotation_state_request(
@@ -2145,7 +2203,6 @@ async fn annotation_state_request(
     token: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, serde_json::Value) {
-    ensure_test_db().await;
     let mut builder = Request::builder().method(method).uri(uri).header("authorization", format!("Bearer {token}"));
     let body = match body {
         Some(json) => {
@@ -2165,6 +2222,7 @@ async fn annotation_state_request(
 /// （含 history 第二条），且过 `POST /api/review/annotations/check` 判为已通过、不拦流转。
 #[tokio::test]
 async fn test_agree_after_wont_fix_preserves_wont_fix_and_passes_annotation_check() {
+    with_test_store(async {
     let form_id = "FORM-445-WONT-FIX";
     cleanup_form_bundle(form_id).await;
     seed_task_with_record(form_id, "jd", "submitted", "ann-445-wontfix", "直管段长度复核", None, None, "rec-445-wontfix").await;
@@ -2247,10 +2305,12 @@ async fn test_agree_after_wont_fix_preserves_wont_fix_and_passes_annotation_chec
         "{check}"
     );
     cleanup_form_bundle(form_id).await;
+    }).await;
 }
 
 #[tokio::test]
 async fn test_agree_after_fixed_keeps_fixed_in_state_and_history() {
+    with_test_store(async {
     let form_id = "FORM-445-FIXED";
     cleanup_form_bundle(form_id).await;
     seed_task_with_record(form_id, "jd", "submitted", "ann-445-fixed", "管径已修正", None, None, "rec-445-fixed").await;
@@ -2297,6 +2357,7 @@ async fn test_agree_after_fixed_keeps_fixed_in_state_and_history() {
     assert_eq!(history[1]["resolutionStatus"], "fixed");
     assert_eq!(history[1]["decisionStatus"], "agreed");
     cleanup_form_bundle(form_id).await;
+    }).await;
 }
 
 async fn records_request(
@@ -2305,7 +2366,6 @@ async fn records_request(
     token: &str,
     body: Option<serde_json::Value>,
 ) -> (StatusCode, serde_json::Value) {
-    ensure_test_db().await;
     let mut builder = Request::builder().method(method).uri(uri).header("authorization", format!("Bearer {token}"));
     let body = match body {
         Some(json) => {
@@ -2325,6 +2385,7 @@ async fn records_request(
 /// #446：终态（approved / cancelled）确认记录读写守卫，以及审核中单据的 recordBaseRevision CAS。
 #[tokio::test]
 async fn test_record_terminal_readonly_and_revision_cas_handlers() {
+    with_test_store(async {
     // 1. approved 终态：POST / DELETE item / DELETE clear-task 一律 409 只读，GET 照常返回。
     let approved_form = "FORM-446-APPROVED";
     cleanup_form_bundle(approved_form).await;
@@ -2472,6 +2533,7 @@ async fn test_record_terminal_readonly_and_revision_cas_handlers() {
     assert_eq!(final_list["records"][0]["note"], "第二版确认");
     assert_eq!(final_list["records"][0]["recordRevision"], rev3);
     cleanup_form_bundle(active_form).await;
+    }).await;
 }
 
 async fn move_task_to_node(task_id: &str, node: &str) {
@@ -2505,6 +2567,7 @@ async fn save_dimension_record(
 
 #[tokio::test]
 async fn test_next_node_first_confirm_follows_form_dimension_version() {
+    with_test_store(async {
     let form_id = "FORM-454-NEXT-NODE";
     cleanup_form_bundle(form_id).await;
     insert_task_seed(form_id, "SJ", "JH", "SH", "jd", "submitted").await;
@@ -2546,4 +2609,5 @@ async fn test_next_node_first_confirm_follows_form_dimension_version() {
     assert_eq!(status, StatusCode::OK, "{fresh}");
     assert_eq!(fresh["record"]["dimensionDocumentVersion"], 4, "{fresh}");
     cleanup_form_bundle(form_id).await;
+    }).await;
 }

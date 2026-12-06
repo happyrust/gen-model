@@ -147,23 +147,90 @@ pub fn review_persistence() -> ReviewPersistence {
     review_persistence_for(crate::host::store_mode(), allow_ephemeral_store())
 }
 
-/// 测试专用逃生门（d-410）：`platform::tests` 把 `SUL_DB` 接到进程内 `mem://` 夹具上实跑六条
-/// handler，而闸会把 `mem` 当成「会蒸发的库」拒掉——跑测试的会话里只要有 `AIOS_STORE_MODE=mem`
-/// 就会撞上（介质的默认档 2026-09-18 起是 rocksdb，但它翻过两次，夹具不押在它身上）。
-/// lib 测试是一个多线程进程，不能 `std::env::set_var`（`options.rs` 同一条纪律），所以给一个
-/// 只在 `cfg(test)` 下存在的进程级开关，由夹具显式置位、声明「知道会丢」；生产路径只认环境变量
-/// [`crate::host::REVIEW_ALLOW_EPHEMERAL_STORE_ENV`]。闸本身在单测里照常活着——不许用
-/// `#[cfg(not(test))]` 把它编掉，那样「Refused → [`fresh_review_db`] 回 Err」这条路就永远测不到。
-#[cfg(test)]
-pub(crate) static TEST_ALLOW_EPHEMERAL_STORE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+fn allow_ephemeral_store() -> bool { crate::host::review_allow_ephemeral_store() }
 
-fn allow_ephemeral_store() -> bool {
-    #[cfg(test)]
-    if TEST_ALLOW_EPHEMERAL_STORE.load(std::sync::atomic::Ordering::Relaxed) {
-        return true;
+#[derive(Clone)]
+pub struct ReviewStore {
+    inner: ReviewStoreInner,
+}
+
+#[derive(Clone)]
+enum ReviewStoreInner {
+    Global,
+    Injected {
+        db: Surreal<Any>,
+        schema_ready: Arc<tokio::sync::OnceCell<()>>,
+    },
+}
+
+impl ReviewStore {
+    pub fn global() -> Self {
+        Self {
+            inner: ReviewStoreInner::Global,
+        }
     }
-    crate::host::review_allow_ephemeral_store()
+
+    pub fn from_db(db: Surreal<Any>) -> Self {
+        Self {
+            inner: ReviewStoreInner::Injected {
+                db,
+                schema_ready: Arc::new(tokio::sync::OnceCell::new()),
+            },
+        }
+    }
+
+    pub fn current() -> Self {
+        CURRENT_STORE
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| Self::global())
+    }
+
+    pub async fn scope<F>(self, fut: F) -> F::Output
+    where
+        F: Future,
+    {
+        CURRENT_STORE.scope(self, fut).await
+    }
+
+    pub fn schema_ready(&self) -> bool {
+        match &self.inner {
+            ReviewStoreInner::Global => super::schema::global_review_schema_ready(),
+            ReviewStoreInner::Injected { schema_ready, .. } => schema_ready.initialized(),
+        }
+    }
+
+    pub async fn db(&self) -> Result<Surreal<Any>> {
+        match &self.inner {
+            ReviewStoreInner::Global => fresh_review_db_under(review_persistence()).await,
+            ReviewStoreInner::Injected { db, schema_ready } => {
+                if let Err(error) = schema_ready
+                    .get_or_try_init(|| super::schema::apply_review_schema(db))
+                    .await
+                {
+                    warn!(
+                        "[REVIEW_DB.schema] 校审建表/建索引未完成，本次照常放行（下次调用会重试）：{error:#}"
+                    );
+                }
+                Ok(db.clone())
+            }
+        }
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_STORE: ReviewStore;
+}
+
+pub fn attach_store<S>(router: Router<S>, store: ReviewStore) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let store = store.clone();
+            async move { store.scope(next.run(req)).await }
+        },
+    ))
 }
 
 fn review_persistence_for(mode: StoreMode, allow_ephemeral: bool) -> ReviewPersistence {
@@ -301,7 +368,9 @@ where
 /// 取一个可用的校审库句柄。
 /// 每次调用做三件事：过持久化闸 → 取 `SUL_DB` 句柄 → 确保 schema 已就位。
 /// 「首启建表建索引」：它们本来每次操作前就调一次 `fresh_review_db()`。进程内 OnceCell
-pub async fn fresh_review_db() -> Result<Surreal<Any>> { fresh_review_db_under(review_persistence()).await }
+pub async fn fresh_review_db() -> Result<Surreal<Any>> {
+    ReviewStore::current().db().await
+}
 
 /// [`fresh_review_db`] 的主体，落点裁决由调用方给：生产路径永远是 [`review_persistence`]；
 /// 单测拿它钉「Refused 必须回 Err」这条路（d-410），不必碰进程级开关、也不会和

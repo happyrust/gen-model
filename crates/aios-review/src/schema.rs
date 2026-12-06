@@ -26,15 +26,18 @@ pub async fn ensure_review_schema(db: &Surreal<Any>) -> Result<()> {
     Ok(())
 }
 
-/// schema 是否已在本进程就位。
-pub fn review_schema_ready() -> bool { REVIEW_SCHEMA_READY.get().is_some() }
+/// 全局 `SUL_DB` 的 schema 是否已在本进程就位。
+pub(crate) fn global_review_schema_ready() -> bool { REVIEW_SCHEMA_READY.get().is_some() }
+
+/// 当前作用域校审存储的 schema 是否已就位。
+pub fn review_schema_ready() -> bool { crate::db::ReviewStore::current().schema_ready() }
 
 /// `review_workflow_history` 是否已升级到 RUS-244 形态（旧端
 /// `review_db::review_workflow_history_schema_ready` 的同名同义替身）。
 /// 旧端把它单独做成一个 OnceCell，是因为那张表的升级与索引预热分两次跑；这里整份 DDL
 pub fn review_workflow_history_schema_ready() -> bool { review_schema_ready() }
 
-async fn apply_review_schema(db: &Surreal<Any>) -> Result<()> {
+pub(crate) async fn apply_review_schema(db: &Surreal<Any>) -> Result<()> {
     await_review_ddl("review.ensure_schema", db.query(REVIEW_SCHEMA_SURQL)).await?.check()?;
     info!(
         "[REVIEW_DB.schema] 校审表与索引已确认（tasks/forms/form_model/records/comments/\
