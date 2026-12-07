@@ -160,7 +160,7 @@ describe('组状态的列表', () => {
     await nextTick();
     const expand = () => w.find('tr.ct-expand[data-member="' + KEY_B + '"]');
     expect(expand().find('.card-note').text()).toBe('点「重新预检」看这一台的检查项。');
-    expect(expand().findAll('.ct-detail-acts button').map((b) => b.text() + ':' + (b.attributes('aria-disabled') || ''))).toEqual(['重试死信:true', '重新预检:', '移出这个成员…:']);
+    expect(expand().findAll('.ct-detail-acts button').map((b) => b.text() + ':' + (b.attributes('aria-disabled') || ''))).toEqual(['重试死信:true', '重新预检:', '查看同步记录:', '移出这个成员…:']);
     let open: () => void = () => undefined;
     doctorGate = new Promise<void>((r) => { open = r; });
     await expand().find('[data-collab-act="doctor"]').trigger('click');

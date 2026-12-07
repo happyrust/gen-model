@@ -1053,3 +1053,30 @@ fn room_progress_text_names_the_stage_and_its_own_pair_of_counts() {
         assert_eq!(super::room_progress_text(&frame(phase)), expected);
     }
 }
+
+#[test]
+fn retryable_surreal_conflict_classifier_matches_occ_conflicts_only() {
+    assert!(super::is_retryable_surreal_conflict_message(
+        "Failed to commit transaction due to a read or write conflict. This transaction can be retried"
+    ));
+    assert!(super::is_retryable_surreal_conflict_message(
+        "There was a problem with the database: Read or Write Conflict"
+    ));
+    assert!(!super::is_retryable_surreal_conflict_message(
+        "There was a problem with the database: Parse error"
+    ));
+    assert!(!super::is_retryable_surreal_conflict_message(
+        "connection refused"
+    ));
+}
+
+#[test]
+fn room_rebuild_drains_debt_sweep_before_clearing_edges() {
+    let body = run_rooms_rebuild_body();
+    let reasserted = body.find("ticket.reassert_loading();").expect("reassert loading");
+    let drained = body
+        .find("wait_for_debt_sweep_idle().await;")
+        .expect("drain active debt sweep tick");
+    let clear = body.find("clear_room_rebuild_edges_on(").expect("clear edges");
+    assert!(reasserted < drained && drained < clear, "{body}");
+}

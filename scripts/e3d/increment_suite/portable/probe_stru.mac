@@ -1,0 +1,622 @@
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-PROBE-STRU-ALIVE
+!ptSpecCount = 0
+!ptProfSpre = ''
+!ptProfBest = ''
+!ptJoinSpre = ''
+!ptJoinSpre2 = ''
+!ptJoinBest2 = ''
+!ptJoinBest2Vis = ''
+!ptJoinCat = ''
+!ptJoinVis = ''
+!ptJoinVisCut = ''
+!ptJoinMulti = ''
+!ptJoinMulti2 = ''
+!ptJoinMultiCat = ''
+!ptJoinCutSpre = ''
+!ptJoinDiag = ''
+!ptJoinList = ARRAY()
+!ptPjoiSpre = ''
+!ptPjoiSpre2 = ''
+!ptPjoiBest2 = ''
+!ptPjoiCat = ''
+!ptPjoiCutSpre = ''
+!ptPjoiFreeSpre = ''
+!ptPjoiLooseSpre = ''
+!ptFixiSpre = ''
+!ptFixiSpre2 = ''
+!ptFixiBest = ''
+!ptFixiEndSpre = ''
+!ptFixiEndSpre2 = ''
+!ptFixiEndBest = ''
+!ptFixiEndBest2 = ''
+!ptFixiEndGm = ''
+!ptFixiEndCat = ''
+!ptFixiDiag = ''
+!ptSbfiSpre = ''
+!ptSbfiDiag = ''
+!ptDiagPurps = ''
+!ptDiagGtyps = ''
+!ptPurpArr = ARRAY()
+!ptGtypArr = ARRAY()
+!ptSpecs = ARRAY()
+VAR !ptSpecs COLLECT ALL SPEC
+HANDLE ANY
+  !ptSpecs = ARRAY()
+ENDHANDLE
+IF (!ptSpecs.SET()) THEN
+  !ptSpecCount = !ptSpecs.SIZE()
+ENDIF
+DO !ptS VALUES !ptSpecs
+  !ptSRef = !ptS.dbref()
+  HANDLE ANY
+    SKIP
+  ENDHANDLE
+  !ptSpName = ''
+  !ptSpName = !ptSRef.NAME
+  HANDLE ANY
+    !ptSpName = ''
+  ENDHANDLE
+  IF (NOT MATCHWILD(!ptSpName, '/*')) THEN
+    SKIP
+  ENDIF
+  IF (MATCHWILD(!ptSpName, '/*LIMBO*') OR MATCHWILD(!ptSpName, '* *') OR MATCHWILD(!ptSpName, '*(*') OR MATCHWILD(!ptSpName, '*)*') OR MATCHWILD(!ptSpName, '*,*') OR MATCHWILD(!ptSpName, '*;*') OR MATCHWILD(!ptSpName, '*$$*') OR MATCHWILD(!ptSpName, '*"*') OR MATCHWILD(!ptSpName, |*'*|)) THEN
+    SKIP
+  ENDIF
+  !ptPurp = ''
+  !ptPurp = !ptSRef.PURP
+  HANDLE ANY
+    !ptPurp = ''
+  ENDHANDLE
+  !ptPurpKey = !ptPurp
+  IF (!ptPurpKey EQ '') THEN
+    !ptPurpKey = 'NONE'
+  ENDIF
+  IF (!ptPurpArr.SIZE() LT 25 AND NOT !ptPurpArr.FIND(!ptPurpKey).SET()) THEN
+    !ptPurpArr.APPEND(!ptPurpKey)
+  ENDIF
+  IF (!ptPurp EQ 'PIPE' OR !ptPurp EQ 'NOZZ' OR !ptPurp EQ 'INSU' OR !ptPurp EQ 'TRAC' OR !ptPurp EQ 'HVAC' OR !ptPurp EQ 'CABL' OR !ptPurp EQ 'CWAY' OR !ptPurp EQ 'HAND' OR !ptPurp EQ 'ASL' OR !ptPurp EQ 'HANG' OR !ptPurp EQ 'MDS' OR !ptPurp EQ 'EQUI' OR !ptPurp EQ 'TRAY' OR !ptPurp EQ 'PIPI' OR !ptPurp EQ 'FFIT' OR !ptPurp EQ 'TRIM' OR !ptPurp EQ 'STEP' OR !ptPurp EQ 'GCIV') THEN
+    SKIP
+  ENDIF
+  !ptSpcos = ARRAY()
+  VAR !ptSpcos COLLECT ALL SPCO FOR $!ptSRef
+  HANDLE ANY
+    !ptSpcos = ARRAY()
+  ENDHANDLE
+  DO !ptC VALUES !ptSpcos
+    !ptCRef = !ptC.dbref()
+    HANDLE ANY
+      SKIP
+    ENDHANDLE
+    !ptCName = ''
+    !ptCName = !ptCRef.NAME
+    HANDLE ANY
+      !ptCName = ''
+    ENDHANDLE
+    IF (NOT MATCHWILD(!ptCName, '/*')) THEN
+      SKIP
+    ENDIF
+    IF (MATCHWILD(!ptCName, '/*LIMBO*') OR MATCHWILD(!ptCName, '* *') OR MATCHWILD(!ptCName, '*(*') OR MATCHWILD(!ptCName, '*)*') OR MATCHWILD(!ptCName, '*,*') OR MATCHWILD(!ptCName, '*;*') OR MATCHWILD(!ptCName, '*$$*') OR MATCHWILD(!ptCName, '*"*') OR MATCHWILD(!ptCName, |*'*|)) THEN
+      SKIP
+    ENDIF
+    !ptGtyp = ''
+    !ptGtyp = !ptCRef.CATREF.GTYPE
+    HANDLE ANY
+      !ptGtyp = ''
+    ENDHANDLE
+    IF (!ptGtyp NEQ '' AND !ptGtypArr.SIZE() LT 35 AND NOT !ptGtypArr.FIND(!ptGtyp).SET()) THEN
+      !ptGtypArr.APPEND(!ptGtyp)
+    ENDIF
+    !ptIsProfGtyp = (!ptGtyp EQ 'BEAM' OR !ptGtyp EQ 'COLU' OR !ptGtyp EQ 'PROF' OR !ptGtyp EQ 'SCTN' OR !ptGtyp EQ 'GENS' OR !ptGtyp EQ 'UB' OR !ptGtyp EQ 'UC' OR !ptGtyp EQ 'CH' OR !ptGtyp EQ 'AN' OR !ptGtyp EQ 'IPE' OR !ptGtyp EQ 'HEB' OR !ptGtyp EQ 'PFC' OR !ptGtyp EQ 'BOX')
+    !ptIsProfPurp = (!ptPurp EQ 'STL' OR !ptPurp EQ 'STEE' OR !ptPurp EQ 'PROF' OR !ptPurp EQ 'SCTN' OR !ptPurp EQ 'GENS' OR !ptPurp EQ 'STRU')
+    !ptIsJoinGtyp = (!ptGtyp EQ 'JOIN' OR !ptGtyp EQ 'SJOI' OR !ptGtyp EQ 'PJOI' OR !ptGtyp EQ 'JNT' OR !ptGtyp EQ 'PJOIN' OR !ptGtyp EQ 'SJOIN')
+    !ptIsJoinPurp = (!ptPurp EQ 'JOIN' OR !ptPurp EQ 'JNT' OR !ptPurp EQ 'STJ' OR !ptPurp EQ 'PJOI' OR !ptPurp EQ 'SJOI')
+    !ptUpF = UPCASE(!ptCName)
+    !ptIsNonFixiArch = (!ptGtyp EQ 'DOOR' OR !ptGtyp EQ 'WIND' OR !ptGtyp EQ 'WALL' OR !ptGtyp EQ 'PANE' OR !ptGtyp EQ 'PENH' OR !ptGtyp EQ 'PENI' OR !ptGtyp EQ 'FLOO' OR !ptGtyp EQ 'HOLE' OR MATCHWILD(!ptUpF, '*DOOR*') OR MATCHWILD(!ptUpF, '*WIND*') OR MATCHWILD(!ptUpF, '*WALL*') OR MATCHWILD(!ptUpF, '*STAIR*'))
+    !ptIsFixiGtyp = ((NOT !ptIsNonFixiArch) AND (!ptGtyp EQ 'FIXI' OR !ptGtyp EQ 'SFIT' OR (!ptGtyp EQ 'FITT' AND !ptPurp NEQ 'SBFI' AND !ptPurp NEQ 'PFIT' AND !ptPurp NEQ 'WFIT' AND !ptPurp NEQ 'WALL' AND !ptPurp NEQ 'DOOR' AND !ptPurp NEQ 'WIND' AND !ptPurp NEQ 'PANE' AND !ptPurp NEQ 'ARCH' AND !ptPurp NEQ 'PENH' AND !ptPurp NEQ 'PENI' AND !ptPurp NEQ 'PLT' AND !ptPurp NEQ 'FLR')))
+    !ptIsFixiPurp = ((NOT !ptIsNonFixiArch) AND (!ptPurp EQ 'FIXI' OR !ptPurp EQ 'FITT'))
+    !ptIsSbfiCand = (!ptPurp EQ 'SBFI' OR !ptGtyp EQ 'SBFI')
+    IF ((!ptIsProfGtyp OR !ptIsProfPurp) AND (!ptProfBest EQ '' OR !ptProfSpre EQ '') AND NOT !ptIsJoinGtyp AND NOT !ptIsFixiGtyp AND NOT !ptIsSbfiCand) THEN
+      IF (!ptProfSpre EQ '') THEN
+        !ptProfSpre = !ptCName
+      ENDIF
+      !ptParaCnt = 0
+      !ptParaCnt = !ptCRef.CATREF.PARA.SIZE()
+      HANDLE ANY
+        !ptParaCnt = 0
+      ENDHANDLE
+      !ptIsWideProf = (!ptGtyp EQ 'BEAM' OR !ptGtyp EQ 'COLU' OR !ptGtyp EQ 'UB' OR !ptGtyp EQ 'UC' OR !ptGtyp EQ 'IPE' OR !ptGtyp EQ 'HEB' OR !ptGtyp EQ 'PROF' OR !ptGtyp EQ 'SCTN' OR !ptGtyp EQ 'CH' OR !ptGtyp EQ 'AN' OR !ptGtyp EQ 'PFC')
+      IF (!ptParaCnt GE 8 AND !ptIsWideProf AND !ptProfBest EQ '') THEN
+        !ptProfBest = !ptCName
+      ENDIF
+    ENDIF
+    IF (!ptPjoiLooseSpre EQ '' AND NOT !ptIsNonFixiArch AND !ptGtyp NEQ 'PFIT' AND !ptGtyp NEQ 'BPFI' AND !ptGtyp NEQ 'BEAM' AND !ptGtyp NEQ 'COLU' AND !ptGtyp NEQ 'PROF' AND !ptGtyp NEQ 'SCTN' AND !ptGtyp NEQ 'GENS' AND (!ptIsJoinGtyp OR !ptIsJoinPurp OR !ptGtyp EQ '') AND (!ptPurp EQ '' OR !ptPurp EQ 'NONE' OR !ptIsJoinPurp OR !ptPurp EQ 'STRU' OR !ptPurp EQ 'STL')) THEN
+      !ptLGmCnt = 0
+      !ptLGmCnt = !ptCRef.CATREF.GMREF.MEMBERS.SIZE()
+      HANDLE ANY
+        !ptLGmCnt = 0
+      ENDHANDLE
+      !ptLNgmCnt = 0
+      !ptLNgmCnt = !ptCRef.CATREF.NGMREF.MEMBERS.SIZE()
+      HANDLE ANY
+        !ptLNgmCnt = 0
+      ENDHANDLE
+      !ptLUp = UPCASE(!ptCName)
+      IF (!ptLGmCnt EQ 0 AND !ptLNgmCnt GT 0 AND NOT MATCHWILD(!ptLUp, '*BEAM*') AND NOT MATCHWILD(!ptLUp, '*WALL*') AND NOT MATCHWILD(!ptLUp, '*HOLE*')) THEN
+        !ptLHasOsec = FALSE
+        !ptLDt = !ptCRef.CATREF.DTREF
+        HANDLE ANY
+        ENDHANDLE
+        IF (!ptLDt.SET()) THEN
+          !ptLDms = ARRAY()
+          VAR !ptLDms COLLECT ALL DATA FOR $!ptLDt
+          HANDLE ANY
+            !ptLDms = ARRAY()
+          ENDHANDLE
+          DO !ptLDm VALUES !ptLDms
+            !ptLDmR = !ptLDm.dbref()
+            !ptLDk = ''
+            !ptLDk = !ptLDmR.DKEY
+            HANDLE ANY
+              !ptLDk = ''
+            ENDHANDLE
+            !ptLDp = ''
+            !ptLDp = !ptLDmR.PURP
+            HANDLE ANY
+              !ptLDp = ''
+            ENDHANDLE
+            IF (!ptLDk EQ 'OSEC' OR !ptLDp EQ 'OWNE') THEN
+              !ptLHasOsec = TRUE
+            ENDIF
+          ENDDO
+        ENDIF
+        IF (NOT !ptLHasOsec) THEN
+          !ptLNgmMems = !ptCRef.CATREF.NGMREF.MEMBERS
+          HANDLE ANY
+            !ptLNgmMems = ARRAY()
+          ENDHANDLE
+          IF (!ptLNgmMems.SET()) THEN
+            IF (!ptLNgmMems.SIZE() GT 0) THEN
+              !ptLNm1 = !ptLNgmMems[1]
+              !ptLNmType = ''
+              !ptLNmType = !ptLNm1.TYPE
+              HANDLE ANY
+                !ptLNmType = ''
+              ENDHANDLE
+              IF (!ptLNmType EQ 'NSCY') THEN
+                !ptLPdRaw = ''
+                !ptLPdRaw = !ptLNm1.Attribute('PDIA')
+                HANDLE ANY
+                  !ptLPdRaw = ''
+                ENDHANDLE
+                !ptLPhRaw = ''
+                !ptLPhRaw = !ptLNm1.Attribute('PHEI')
+                HANDLE ANY
+                  !ptLPhRaw = ''
+                ENDHANDLE
+                !ptLPsRaw = ''
+                !ptLPsRaw = !ptLNm1.Attribute('PDIS')
+                HANDLE ANY
+                  !ptLPsRaw = ''
+                ENDHANDLE
+                !ptLPd = UPCASE('$!ptLPdRaw')
+                !ptLPh = UPCASE('$!ptLPhRaw')
+                !ptLPs = UPCASE('$!ptLPsRaw')
+                !ptLUsesDesp = (MATCHWILD(!ptLPd, '*DESP[1*') AND MATCHWILD(!ptLPh, '*DESP[2*'))
+                !ptLBadExpr = (MATCHWILD(!ptLPd, '*OPAR*') OR MATCHWILD(!ptLPh, '*OPAR*') OR MATCHWILD(!ptLPs, '*OPAR*') OR MATCHWILD(!ptLPd, '*APAR*') OR MATCHWILD(!ptLPh, '*APAR*') OR MATCHWILD(!ptLPs, '*APAR*') OR MATCHWILD(!ptLPd, '*LOHE*') OR MATCHWILD(!ptLPh, '*LOHE*') OR MATCHWILD(!ptLPd, '*RPRO*') OR MATCHWILD(!ptLPh, '*RPRO*'))
+                IF (!ptLUsesDesp AND NOT !ptLBadExpr) THEN
+                  !ptPjoiLooseSpre = !ptCName
+                ENDIF
+              ENDIF
+            ENDIF
+          ENDIF
+        ENDIF
+      ENDIF
+    ENDIF
+    IF ((!ptIsJoinGtyp OR !ptIsJoinPurp) AND (!ptJoinCutSpre EQ '' OR !ptJoinMulti2 EQ '' OR !ptJoinVisCut EQ '' OR !ptJoinBest2Vis EQ '' OR !ptJoinSpre2 EQ '' OR !ptPjoiCutSpre EQ '' OR !ptPjoiBest2 EQ '' OR !ptPjoiFreeSpre EQ '' OR !ptPjoiLooseSpre EQ '')) THEN
+      !ptGmCnt = 0
+      !ptGmCnt = !ptCRef.CATREF.GMREF.MEMBERS.SIZE()
+      HANDLE ANY
+        !ptGmCnt = 0
+      ENDHANDLE
+      !ptNgmCnt = 0
+      !ptNgmCnt = !ptCRef.CATREF.NGMREF.MEMBERS.SIZE()
+      HANDLE ANY
+        !ptNgmCnt = 0
+      ENDHANDLE
+      !ptHasOsec = FALSE
+      !ptHasAsec = FALSE
+      !ptDt = !ptCRef.CATREF.DTREF
+      HANDLE ANY
+      ENDHANDLE
+      IF (!ptDt.SET()) THEN
+        !ptDms = ARRAY()
+        VAR !ptDms COLLECT ALL DATA FOR $!ptDt
+        HANDLE ANY
+          !ptDms = ARRAY()
+        ENDHANDLE
+        DO !ptDm VALUES !ptDms
+          !ptDmR = !ptDm.dbref()
+          !ptDk = ''
+          !ptDk = !ptDmR.DKEY
+          HANDLE ANY
+            !ptDk = ''
+          ENDHANDLE
+          !ptDp = ''
+          !ptDp = !ptDmR.PURP
+          HANDLE ANY
+            !ptDp = ''
+          ENDHANDLE
+          IF (!ptDk EQ 'OSEC' OR !ptDp EQ 'OWNE') THEN
+            !ptHasOsec = TRUE
+          ENDIF
+          IF (!ptDk EQ 'ASEC' OR !ptDp EQ 'ATTA') THEN
+            !ptHasAsec = TRUE
+          ENDIF
+        ENDDO
+      ENDIF
+      IF (!ptGmCnt GT 0) THEN
+        !ptGmLow = 99
+        !ptGmHigh = 0
+        !ptGmType = ''
+        !ptGmMems = !ptCRef.CATREF.GMREF.MEMBERS
+        HANDLE ANY
+        ENDHANDLE
+        IF (!ptGmMems.SET()) THEN
+          IF (!ptGmMems.SIZE() GT 0) THEN
+            !ptGm1 = !ptGmMems[1]
+            !ptGmType = !ptGm1.TYPE
+            HANDLE ANY
+              !ptGmType = ''
+            ENDHANDLE
+            !ptLeve = !ptGm1.LEVE
+            HANDLE ANY
+              !ptLeve = ARRAY()
+            ENDHANDLE
+            IF (!ptLeve.SET()) THEN
+              IF (!ptLeve.SIZE() GT 0) THEN
+                !ptGmLow = !ptLeve[1]
+                HANDLE ANY
+                  !ptGmLow = 99
+                ENDHANDLE
+              ENDIF
+              IF (!ptLeve.SIZE() GT 1) THEN
+                !ptGmHigh = !ptLeve[2]
+                HANDLE ANY
+                  !ptGmHigh = 0
+                ENDHANDLE
+              ENDIF
+            ENDIF
+          ENDIF
+        ENDIF
+        !ptIsJoinVis = (!ptGmLow LE 5 AND !ptGmHigh GE 1)
+        IF (!ptHasOsec AND !ptJoinList.SIZE() LT 15) THEN
+          !ptJoinList.APPEND('$!ptCName($!ptGmType,$!ptGmLow-$!ptGmHigh,G$!ptGmCnt,N$!ptNgmCnt)')
+        ENDIF
+        IF (!ptIsJoinVis AND !ptGmCnt GE 2 AND !ptNgmCnt GT 0 AND !ptHasOsec) THEN
+          IF (!ptJoinMulti EQ '') THEN
+            !ptJoinMulti = !ptCName
+            !ptJoinMultiCat = ''
+            !ptJoinMultiCat = !ptCRef.CATREF.OWNER.NAME
+            HANDLE ANY
+              !ptJoinMultiCat = ''
+            ENDHANDLE
+          ELSEIF (!ptJoinMulti2 EQ '' AND !ptCName NEQ !ptJoinMulti) THEN
+            !ptCurMCat = ''
+            !ptCurMCat = !ptCRef.CATREF.OWNER.NAME
+            HANDLE ANY
+              !ptCurMCat = ''
+            ENDHANDLE
+            IF (!ptCurMCat NEQ '' AND !ptCurMCat NEQ !ptJoinMultiCat) THEN
+              !ptJoinMulti2 = !ptCName
+            ENDIF
+          ENDIF
+        ENDIF
+        IF (!ptNgmCnt GT 0 AND !ptJoinCutSpre EQ '') THEN
+          !ptJoinCutSpre = !ptCName
+          !ptJoinDiag = 'GM=$!ptGmCnt,NGM=$!ptNgmCnt,LEV=$!ptGmLow'
+        ENDIF
+        IF (!ptIsJoinVis AND !ptNgmCnt GT 0 AND !ptJoinVisCut EQ '') THEN
+          !ptJoinVisCut = !ptCName
+        ENDIF
+        IF (!ptIsJoinVis AND !ptJoinVis EQ '') THEN
+          !ptJoinVis = !ptCName
+        ENDIF
+        IF (!ptJoinSpre EQ '') THEN
+          !ptJoinSpre = !ptCName
+          !ptJoinCat = ''
+          !ptJoinCat = !ptCRef.CATREF.OWNER.NAME
+          HANDLE ANY
+            !ptJoinCat = ''
+          ENDHANDLE
+          IF (!ptJoinDiag EQ '') THEN
+            !ptJoinDiag = 'GM=$!ptGmCnt,NGM=$!ptNgmCnt,LEV=$!ptGmLow'
+          ENDIF
+        ELSEIF (!ptCName NEQ !ptJoinSpre) THEN
+          IF (!ptJoinSpre2 EQ '') THEN
+            !ptJoinSpre2 = !ptCName
+          ENDIF
+          !ptCurJCat = ''
+          !ptCurJCat = !ptCRef.CATREF.OWNER.NAME
+          HANDLE ANY
+            !ptCurJCat = ''
+          ENDHANDLE
+          IF (!ptJoinBest2 EQ '' AND !ptCurJCat NEQ '' AND !ptCurJCat NEQ !ptJoinCat) THEN
+            !ptJoinBest2 = !ptCName
+          ENDIF
+          IF (!ptIsJoinVis AND !ptJoinBest2Vis EQ '' AND !ptCurJCat NEQ '' AND !ptCurJCat NEQ !ptJoinCat) THEN
+            !ptJoinBest2Vis = !ptCName
+          ENDIF
+        ENDIF
+        IF (!ptIsJoinPurp AND NOT !ptHasOsec) THEN
+          IF (NOT !ptHasAsec AND !ptPjoiFreeSpre EQ '') THEN
+            !ptUpC = UPCASE(!ptCName)
+            IF (NOT MATCHWILD(!ptUpC, '*BEAM*') AND NOT MATCHWILD(!ptUpC, '*COL*') AND NOT MATCHWILD(!ptUpC, '*WALL*')) THEN
+              !ptPjoiFreeSpre = !ptCName
+            ENDIF
+          ENDIF
+          IF (!ptNgmCnt GT 0 AND !ptPjoiCutSpre EQ '') THEN
+            !ptPjoiCutSpre = !ptCName
+          ENDIF
+          IF (!ptPjoiSpre EQ '') THEN
+            !ptPjoiSpre = !ptCName
+            !ptPjoiCat = ''
+            !ptPjoiCat = !ptCRef.CATREF.OWNER.NAME
+            HANDLE ANY
+              !ptPjoiCat = ''
+            ENDHANDLE
+          ELSEIF (!ptCName NEQ !ptPjoiSpre) THEN
+            IF (!ptPjoiSpre2 EQ '') THEN
+              !ptPjoiSpre2 = !ptCName
+            ENDIF
+            !ptCurCat = ''
+            !ptCurCat = !ptCRef.CATREF.OWNER.NAME
+            HANDLE ANY
+              !ptCurCat = ''
+            ENDHANDLE
+            IF (!ptPjoiBest2 EQ '' AND !ptCurCat NEQ '' AND !ptCurCat NEQ !ptPjoiCat) THEN
+              !ptPjoiBest2 = !ptCName
+            ENDIF
+          ENDIF
+        ENDIF
+      ENDIF
+    ENDIF
+    IF ((!ptIsFixiGtyp OR !ptIsFixiPurp) AND (!ptFixiBest EQ '' OR !ptFixiSpre EQ '' OR !ptFixiSpre2 EQ '' OR !ptFixiEndBest EQ '' OR !ptFixiEndBest2 EQ '' OR !ptFixiEndSpre EQ '' OR !ptFixiEndSpre2 EQ '')) THEN
+      !ptGmCnt = 0
+      !ptGmCnt = !ptCRef.CATREF.GMREF.MEMBERS.SIZE()
+      HANDLE ANY
+        !ptGmCnt = 0
+      ENDHANDLE
+      !ptNgmCnt = 0
+      !ptNgmCnt = !ptCRef.CATREF.NGMREF.MEMBERS.SIZE()
+      HANDLE ANY
+        !ptNgmCnt = 0
+      ENDHANDLE
+      IF (!ptGmCnt GT 0) THEN
+        !ptFHasOsec = FALSE
+        !ptFHasAsec = FALSE
+        !ptFDt = !ptCRef.CATREF.DTREF
+        HANDLE ANY
+        ENDHANDLE
+        IF (!ptFDt.SET()) THEN
+          !ptFDms = ARRAY()
+          VAR !ptFDms COLLECT ALL DATA FOR $!ptFDt
+          HANDLE ANY
+            !ptFDms = ARRAY()
+          ENDHANDLE
+          DO !ptFDm VALUES !ptFDms
+            !ptFDmR = !ptFDm.dbref()
+            !ptFDk = ''
+            !ptFDk = !ptFDmR.DKEY
+            HANDLE ANY
+              !ptFDk = ''
+            ENDHANDLE
+            !ptFDp = ''
+            !ptFDp = !ptFDmR.PURP
+            HANDLE ANY
+              !ptFDp = ''
+            ENDHANDLE
+            IF (!ptFDk EQ 'OSEC' OR !ptFDp EQ 'OWNE') THEN
+              !ptFHasOsec = TRUE
+            ENDIF
+            IF (!ptFDk EQ 'ASEC' OR !ptFDp EQ 'ATTA') THEN
+              !ptFHasAsec = TRUE
+            ENDIF
+          ENDDO
+        ENDIF
+        IF (!ptFixiDiag EQ '') THEN
+          !ptFixiDiag = '$!ptCName:O=$!ptFHasOsec,A=$!ptFHasAsec,GM=$!ptGmCnt,NGM=$!ptNgmCnt'
+        ENDIF
+        IF (!ptNgmCnt GT 0 AND !ptFixiBest EQ '') THEN
+          !ptFixiBest = !ptCName
+        ENDIF
+        IF (!ptFixiSpre EQ '') THEN
+          !ptFixiSpre = !ptCName
+        ELSEIF (!ptFixiSpre2 EQ '' AND !ptCName NEQ !ptFixiSpre) THEN
+          !ptFixiSpre2 = !ptCName
+        ENDIF
+        IF (NOT !ptFHasOsec) THEN
+          !ptCurFGm = ''
+          !ptCurFGm = !ptCRef.CATREF.GMREF.NAME
+          HANDLE ANY
+            !ptCurFGm = ''
+          ENDHANDLE
+          !ptCurFCat = ''
+          !ptCurFCat = !ptCRef.CATREF.OWNER.NAME
+          HANDLE ANY
+            !ptCurFCat = ''
+          ENDHANDLE
+          IF (!ptNgmCnt GT 0) THEN
+            IF (!ptFixiEndBest EQ '') THEN
+              !ptFixiEndBest = !ptCName
+              !ptFixiEndGm = !ptCurFGm
+              !ptFixiEndCat = !ptCurFCat
+            ELSEIF (!ptFixiEndBest2 EQ '' AND !ptCName NEQ !ptFixiEndBest AND !ptCurFGm NEQ '' AND !ptCurFGm NEQ !ptFixiEndGm AND !ptCurFCat NEQ '' AND !ptCurFCat NEQ !ptFixiEndCat) THEN
+              !ptFixiEndBest2 = !ptCName
+            ENDIF
+          ENDIF
+          IF (!ptFixiEndSpre EQ '') THEN
+            !ptFixiEndSpre = !ptCName
+          ELSEIF (!ptFixiEndSpre2 EQ '' AND !ptCName NEQ !ptFixiEndSpre) THEN
+            !ptFixiEndSpre2 = !ptCName
+          ENDIF
+        ENDIF
+      ENDIF
+    ENDIF
+    IF (!ptIsSbfiCand AND !ptSbfiSpre EQ '') THEN
+      !ptGmCnt = 0
+      !ptGmCnt = !ptCRef.CATREF.GMREF.MEMBERS.SIZE()
+      HANDLE ANY
+        !ptGmCnt = 0
+      ENDHANDLE
+      !ptNgmCnt = 0
+      !ptNgmCnt = !ptCRef.CATREF.NGMREF.MEMBERS.SIZE()
+      HANDLE ANY
+        !ptNgmCnt = 0
+      ENDHANDLE
+      IF (!ptGmCnt GT 0 AND !ptNgmCnt GT 0) THEN
+        !ptSbfiSpre = !ptCName
+        !ptSbfiDiag = 'GM=$!ptGmCnt,NGM=$!ptNgmCnt'
+      ENDIF
+    ENDIF
+    IF (!ptProfBest NEQ '' AND !ptJoinMulti2 NEQ '' AND !ptJoinVisCut NEQ '' AND !ptJoinBest2Vis NEQ '' AND !ptPjoiCutSpre NEQ '' AND !ptPjoiBest2 NEQ '' AND !ptPjoiFreeSpre NEQ '' AND !ptPjoiLooseSpre NEQ '' AND !ptFixiBest NEQ '' AND !ptFixiSpre2 NEQ '' AND !ptFixiEndBest2 NEQ '' AND !ptSbfiSpre NEQ '') THEN
+      BREAK
+    ENDIF
+  ENDDO
+  IF (!ptProfBest NEQ '' AND !ptJoinMulti2 NEQ '' AND !ptJoinVisCut NEQ '' AND !ptJoinBest2Vis NEQ '' AND !ptPjoiCutSpre NEQ '' AND !ptPjoiBest2 NEQ '' AND !ptPjoiFreeSpre NEQ '' AND !ptPjoiLooseSpre NEQ '' AND !ptFixiBest NEQ '' AND !ptFixiSpre2 NEQ '' AND !ptFixiEndBest2 NEQ '' AND !ptSbfiSpre NEQ '') THEN
+    BREAK
+  ENDIF
+ENDDO
+IF (!ptProfBest NEQ '') THEN
+  !ptProfSpre = !ptProfBest
+ENDIF
+!ptJoinOld = !ptJoinSpre
+IF (!ptJoinMulti NEQ '' AND !ptJoinMulti2 NEQ '') THEN
+  !ptJoinSpre = !ptJoinMulti
+  !ptJoinSpre2 = !ptJoinMulti2
+  !ptJoinCutSpre = !ptJoinMulti
+ELSE
+  IF (!ptJoinBest2Vis NEQ '') THEN
+    !ptJoinSpre2 = !ptJoinBest2Vis
+  ELSEIF (!ptJoinBest2 NEQ '') THEN
+    !ptJoinSpre2 = !ptJoinBest2
+  ENDIF
+  IF (!ptJoinVisCut NEQ '') THEN
+    !ptJoinCutSpre = !ptJoinVisCut
+  ENDIF
+  !ptJoinTarget = ''
+  IF (!ptJoinMulti NEQ '') THEN
+    !ptJoinTarget = !ptJoinMulti
+  ELSEIF (!ptJoinVisCut NEQ '') THEN
+    !ptJoinTarget = !ptJoinVisCut
+  ELSEIF (!ptJoinVis NEQ '') THEN
+    !ptJoinTarget = !ptJoinVis
+  ELSEIF (!ptJoinCutSpre NEQ '') THEN
+    !ptJoinTarget = !ptJoinCutSpre
+  ENDIF
+  IF (!ptJoinTarget NEQ '' AND !ptJoinTarget NEQ !ptJoinSpre) THEN
+    !ptJoinSpre = !ptJoinTarget
+  ENDIF
+  IF (!ptJoinSpre2 EQ !ptJoinSpre) THEN
+    IF (!ptJoinVis NEQ '' AND !ptJoinVis NEQ !ptJoinSpre) THEN
+      !ptJoinSpre2 = !ptJoinVis
+    ELSEIF (!ptJoinOld NEQ '' AND !ptJoinOld NEQ !ptJoinSpre) THEN
+      !ptJoinSpre2 = !ptJoinOld
+    ELSEIF (!ptJoinBest2 NEQ '' AND !ptJoinBest2 NEQ !ptJoinSpre) THEN
+      !ptJoinSpre2 = !ptJoinBest2
+    ELSE
+      !ptJoinSpre2 = ''
+    ENDIF
+  ENDIF
+ENDIF
+!ptPjoiOld = !ptPjoiSpre
+IF (!ptPjoiBest2 NEQ '') THEN
+  !ptPjoiSpre2 = !ptPjoiBest2
+ENDIF
+IF (!ptPjoiCutSpre NEQ '' AND !ptPjoiCutSpre NEQ !ptPjoiSpre) THEN
+  IF (!ptPjoiBest2 EQ '') THEN
+    !ptPjoiSpre2 = !ptPjoiOld
+  ENDIF
+  !ptPjoiSpre = !ptPjoiCutSpre
+ENDIF
+IF (!ptPjoiSpre2 EQ !ptPjoiSpre) THEN
+  IF (!ptPjoiOld NEQ '' AND !ptPjoiOld NEQ !ptPjoiSpre) THEN
+    !ptPjoiSpre2 = !ptPjoiOld
+  ELSEIF (!ptPjoiBest2 NEQ '' AND !ptPjoiBest2 NEQ !ptPjoiSpre) THEN
+    !ptPjoiSpre2 = !ptPjoiBest2
+  ELSE
+    !ptPjoiSpre2 = ''
+  ENDIF
+ENDIF
+IF (!ptFixiBest NEQ '' AND !ptFixiBest NEQ !ptFixiSpre) THEN
+  !ptFixiSpre2 = !ptFixiSpre
+  !ptFixiSpre = !ptFixiBest
+ENDIF
+!ptFixiEndOld = !ptFixiEndSpre
+IF (!ptFixiEndBest NEQ '' AND !ptFixiEndBest NEQ !ptFixiEndSpre) THEN
+  IF (!ptFixiEndBest2 NEQ '') THEN
+    !ptFixiEndSpre2 = !ptFixiEndBest2
+  ELSEIF (!ptFixiEndOld NEQ !ptFixiEndBest) THEN
+    !ptFixiEndSpre2 = !ptFixiEndOld
+  ENDIF
+  !ptFixiEndSpre = !ptFixiEndBest
+ELSEIF (!ptFixiEndBest2 NEQ '' AND !ptFixiEndBest2 NEQ !ptFixiEndSpre) THEN
+  !ptFixiEndSpre2 = !ptFixiEndBest2
+ENDIF
+!ptFirst = TRUE
+DO !ptP VALUES !ptPurpArr
+  IF (!ptFirst) THEN
+    !ptDiagPurps = !ptP
+    !ptFirst = FALSE
+  ELSE
+    !ptDiagPurps = !ptDiagPurps + ',' + !ptP
+  ENDIF
+ENDDO
+!ptFirst = TRUE
+DO !ptG VALUES !ptGtypArr
+  IF (!ptFirst) THEN
+    !ptDiagGtyps = !ptG
+    !ptFirst = FALSE
+  ELSE
+    !ptDiagGtyps = !ptDiagGtyps + ',' + !ptG
+  ENDIF
+ENDDO
+!ptStruFound = 0
+IF (!ptProfSpre NEQ '' OR !ptJoinSpre NEQ '' OR !ptJoinCutSpre NEQ '' OR !ptPjoiSpre NEQ '' OR !ptPjoiFreeSpre NEQ '' OR !ptPjoiLooseSpre NEQ '' OR !ptFixiSpre NEQ '' OR !ptSbfiSpre NEQ '') THEN
+  !ptStruFound = 1
+ENDIF
+$P PORTABLE-PROBE-STRU SPEC_COUNT=$!ptSpecCount
+$P PORTABLE-PROBE-STRU DIAG_SPEC_PURPS=$!ptDiagPurps
+$P PORTABLE-PROBE-STRU DIAG_GTYPS=$!ptDiagGtyps
+!ptDiagJoinSamples = ''
+!ptFirst = TRUE
+DO !ptJ VALUES !ptJoinList
+  IF (!ptFirst) THEN
+    !ptDiagJoinSamples = !ptJ
+    !ptFirst = FALSE
+  ELSE
+    !ptDiagJoinSamples = !ptDiagJoinSamples + '; ' + !ptJ
+  ENDIF
+ENDDO
+$P PORTABLE-PROBE-STRU DIAG_JOIN=$!ptJoinDiag
+$P PORTABLE-PROBE-STRU DIAG_JOIN_SAMPLES=$!ptDiagJoinSamples
+$P PORTABLE-PROBE-STRU DIAG_FIXI=$!ptFixiDiag
+$P PORTABLE-PROBE-STRU DIAG_SBFI=$!ptSbfiDiag
+$P PORTABLE-PROBE-STRU CATA_STRU_PROF_SPRE=$!ptProfSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_JOIN_SPRE=$!ptJoinSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_JOIN_SPRE_2=$!ptJoinSpre2
+$P PORTABLE-PROBE-STRU CATA_STRU_JOIN_CUT_SPRE=$!ptJoinCutSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_PJOI_SPRE=$!ptPjoiSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_PJOI_SPRE_2=$!ptPjoiSpre2
+$P PORTABLE-PROBE-STRU CATA_STRU_PJOI_CUT_SPRE=$!ptPjoiCutSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_PJOI_FREE_SPRE=$!ptPjoiFreeSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_PJOI_LOOSE_SPRE=$!ptPjoiLooseSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_FIXI_SPRE=$!ptFixiSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_FIXI_SPRE_2=$!ptFixiSpre2
+$P PORTABLE-PROBE-STRU CATA_STRU_FIXI_END_SPRE=$!ptFixiEndSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_FIXI_END_SPRE_2=$!ptFixiEndSpre2
+$P PORTABLE-PROBE-STRU CATA_STRU_SBFI_SPRE=$!ptSbfiSpre
+$P PORTABLE-PROBE-STRU CATA_STRU_FOUND=$!ptStruFound
+$P PORTABLE-PROBE-STRU-DONE
+ALPHA LOG END

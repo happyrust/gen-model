@@ -1,0 +1,17 @@
+-- 登记: D2-pohe-move（CT-D2 / CT-A3；GitHub #330；Core3D.dll EVALAT 0x1022C679 POHE 强制 cls=4）
+-- 语义: 平移闭合 6 面多面体 POHE {{RUN_PREFIX}}-T5-POHE1（BY E 500 WRT /*），验证与 E3D RVM 一致且核对刚体排除口径。
+-- expected_net: modified | restore 搭档: ida_gaps/pohe_move_restore.mac | 前置: ida_gaps/setup_p2.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-POHE-MOVE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-POHE1
+Q REF
+Q NAME
+Q TYPE
+Q POS
+Q POS WRT /*
+BY E 500 WRT /*
+Q POS
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/pohe_move apply: POHE1 BY E 500'
+$P PORTABLE-CASE-T5-POHE-MOVE-APPLY-DONE
+ALPHA LOG END

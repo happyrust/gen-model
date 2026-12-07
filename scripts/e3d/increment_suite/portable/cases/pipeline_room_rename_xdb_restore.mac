@@ -1,0 +1,16 @@
+-- 登记: G03 | 语义: 把房间容器的名字改回来 | apply 搭档: pipeline/room_rename_xdb_apply.mac | 存盘只落在 7998
+-- 该有的行为: R901 又是一间房，8000 里的 EQ-RM1 又属于它。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T4-ROOM-RENAME-XDB-RESTORE-ALIVE
+{{RUN_PREFIX}}-W4-RM-STRU
+VAR !f COLLECT ALL FRMW WITH (NAME EQ '{{RUN_PREFIX}}-W4-NOT-ROOM') FOR CE
+DO !x VALUES !f
+  !!CE = !x.dbref()
+  Q REF
+  Q NAME
+  NAME {{RUN_PREFIX}}-W4-RM-R901
+  Q NAME
+ENDDO
+SAVEWORK 'AIOS suite T4 pipeline/room_rename_xdb restore: R901 name back'
+$P PORTABLE-CASE-T4-ROOM-RENAME-XDB-RESTORE-DONE
+ALPHA LOG END

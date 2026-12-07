@@ -1,0 +1,16 @@
+-- 登记: gen-model #132 | 语义: 把 <portable-specimen> 的 COMPRE 写回 /300-A-42/B1（<portable-ref>）。
+-- expected_net: cancelled | restore 搭档: 本文件是 support/anci_compre_apply.mac 的 restore
+--
+-- 工程: APS（MDB /ALL），只在私有副本上跑。写绝对值，重跑幂等。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-SUPPORT-ANCI-COMPRE-RESTORE-ALIVE
+{{RUN_PREFIX}}-W3-SUPP-S1-A1
+Q REF
+Q NAME
+Q COMPRE
+COMPRE {{RUN_PREFIX}}-W3-SUPP-B1
+Q COMPRE
+Q POS WRT /*
+SAVEWORK 'AIOS suite support/anci_compre restore: {{RUN_PREFIX}}-W3-SUPP-S1-A1 COMPRE -> {{RUN_PREFIX}}-W3-SUPP-B1'
+$P PORTABLE-CASE-SUPPORT-ANCI-COMPRE-RESTORE-DONE
+ALPHA LOG END

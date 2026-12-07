@@ -1,0 +1,13 @@
+-- 登记: G01（G06 收尾） | 语义: 删掉 G06 留下的 SIB-STRU（连同可能残留的成员），回到套件基线；没有就是空保存 | expected_net: cancelled | restore 搭档: 无（在 room/sibling_frmw_restore.mac 之后跑）
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-ROOM-SIBLING-FRMW-TEARDOWN-ALIVE
+VAR !s COLLECT ALL STRU WITH (NAME EQ '{{RUN_PREFIX}}-SIB-STRU')
+DO !x VALUES !s
+  !!CE = !x.dbref()
+  Q REF
+  Q MEMB
+  DELETE STRU
+ENDDO
+SAVEWORK 'AIOS suite room/sibling_frmw teardown: leftover STRU deleted'
+$P PORTABLE-CASE-ROOM-SIBLING-FRMW-TEARDOWN-DONE
+ALPHA LOG END

@@ -1,0 +1,12 @@
+-- 登记: G03 | 语义: 改回房间名 | expected_net: cancelled | restore 搭档: 本文件是 room/frmw_rename_apply.mac 的 restore
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-ROOM-FRMW-RESTORE-ALIVE
+{{RUN_PREFIX}}-NOT-A-ROOM
+Q REF
+Q NAME
+NAME {{RUN_PREFIX}}-RM-R201
+Q REF
+Q NAME
+SAVEWORK 'AIOS suite room/frmw_rename restore'
+$P PORTABLE-CASE-ROOM-FRMW-RESTORE-DONE
+ALPHA LOG END

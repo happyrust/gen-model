@@ -1,0 +1,233 @@
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-PROBE-CATA-ALIVE
+!ptSpecCount = 0
+!ptPipeSpecCount = 0
+!ptBestScore = 0
+!ptPspe = ''
+!ptHstu = ''
+!ptHstu2 = ''
+!ptElboSpre = ''
+!ptElboSpre2 = ''
+!ptTeeSpre = ''
+!ptFlanSpre = ''
+!ptNozzCatr = ''
+!ptNozzPspe = ''
+!ptPBSpecs = ARRAY()
+!ptPBBores = ARRAY()
+!ptNBCatrs = ARRAY()
+!ptNBBores = ARRAY()
+!ptSpecs = ARRAY()
+VAR !ptSpecs COLLECT ALL SPEC
+HANDLE ANY
+  !ptSpecs = ARRAY()
+ENDHANDLE
+IF (!ptSpecs.SET()) THEN
+  !ptSpecCount = !ptSpecs.SIZE()
+ENDIF
+DO !ptS VALUES !ptSpecs
+  !ptSRef = !ptS.dbref()
+  HANDLE ANY
+    SKIP
+  ENDHANDLE
+  !ptPurp = ''
+  !ptPurp = !ptSRef.PURP
+  HANDLE ANY
+    !ptPurp = ''
+  ENDHANDLE
+  !ptSpName = ''
+  !ptSpName = !ptSRef.NAME
+  HANDLE ANY
+    !ptSpName = ''
+  ENDHANDLE
+  IF (NOT MATCHWILD(!ptSpName, '/*')) THEN
+    SKIP
+  ENDIF
+  IF (MATCHWILD(!ptSpName, '/*LIMBOSPEC*') OR MATCHWILD(!ptSpName, '* *') OR MATCHWILD(!ptSpName, '*(*') OR MATCHWILD(!ptSpName, '*)*') OR MATCHWILD(!ptSpName, '*,*') OR MATCHWILD(!ptSpName, '*;*') OR MATCHWILD(!ptSpName, '*$$*') OR MATCHWILD(!ptSpName, '*"*') OR MATCHWILD(!ptSpName, |*'*|)) THEN
+    SKIP
+  ENDIF
+  !ptIsNozzSpec = (!ptPurp EQ 'NOZZ') OR MATCHWILD(!ptSpName, '/*NOZZ*')
+  IF (!ptPurp EQ 'PIPE') THEN
+    !ptPipeSpecCount = !ptPipeSpecCount + 1
+    !ptTryHstu = ''
+    !ptTryHstu2 = ''
+    !ptTryElbo = ''
+    !ptTryElbo2 = ''
+    !ptTryTee = ''
+    !ptTryFlan = ''
+    !ptSpcos = ARRAY()
+    VAR !ptSpcos COLLECT ALL SPCO FOR $!ptSRef
+    HANDLE ANY
+      !ptSpcos = ARRAY()
+    ENDHANDLE
+    DO !ptC VALUES !ptSpcos
+      !ptCRef = !ptC.dbref()
+      HANDLE ANY
+        SKIP
+      ENDHANDLE
+      !ptCName = ''
+      !ptCName = !ptCRef.NAME
+      HANDLE ANY
+        !ptCName = ''
+      ENDHANDLE
+      IF (NOT MATCHWILD(!ptCName, '/*')) THEN
+        SKIP
+      ENDIF
+      IF (MATCHWILD(!ptCName, '/*LIMBO*') OR MATCHWILD(!ptCName, '* *') OR MATCHWILD(!ptCName, '*(*') OR MATCHWILD(!ptCName, '*)*') OR MATCHWILD(!ptCName, '*,*') OR MATCHWILD(!ptCName, '*;*') OR MATCHWILD(!ptCName, '*$$*') OR MATCHWILD(!ptCName, '*"*') OR MATCHWILD(!ptCName, |*'*|)) THEN
+        SKIP
+      ENDIF
+      !ptGtyp = ''
+      !ptGtyp = !ptCRef.CATREF.GTYPE
+      HANDLE ANY
+        !ptGtyp = ''
+      ENDHANDLE
+      IF (!ptGtyp EQ 'TUBE') THEN
+        IF (!ptTryHstu EQ '') THEN
+          !ptTryHstu = !ptCName
+        ELSEIF (!ptTryHstu2 EQ '' AND !ptCName NEQ !ptTryHstu) THEN
+          !ptTryHstu2 = !ptCName
+        ENDIF
+        IF (!ptPBSpecs.SIZE() LT 60) THEN
+          !ptBore = 0
+          !ptBore = !ptCRef.PBOR
+          HANDLE ANY
+            !ptBore = 0
+          ENDHANDLE
+          IF (!ptBore LE 0) THEN
+            !ptBore = !ptCRef.CATREF.PARA[1]
+            HANDLE ANY
+              !ptBore = 0
+            ENDHANDLE
+          ENDIF
+          IF (!ptBore GT 0) THEN
+            !ptPBSpecs.APPEND(!ptSpName)
+            !ptPBBores.APPEND(!ptBore)
+          ENDIF
+        ENDIF
+      ELSEIF (!ptGtyp EQ 'ELBO' AND !ptTryElbo EQ '') THEN
+        !ptTryElbo = !ptCName
+      ELSEIF (!ptGtyp EQ 'ELBO' AND !ptCName NEQ !ptTryElbo AND !ptTryElbo2 EQ '') THEN
+        !ptTryElbo2 = !ptCName
+      ELSEIF (!ptGtyp EQ 'TEE' AND !ptTryTee EQ '') THEN
+        !ptTryTee = !ptCName
+      ELSEIF (!ptGtyp EQ 'FLAN' AND !ptTryFlan EQ '') THEN
+        !ptTryFlan = !ptCName
+      ENDIF
+      IF (!ptTryHstu NEQ '' AND !ptTryHstu2 NEQ '' AND !ptTryElbo NEQ '' AND !ptTryElbo2 NEQ '' AND !ptTryTee NEQ '' AND !ptTryFlan NEQ '' AND !ptPBSpecs.SIZE() GE 60) THEN
+        BREAK
+      ENDIF
+    ENDDO
+    !ptScore = 0
+    IF (!ptTryHstu NEQ '' AND !ptTryHstu2 NEQ '' AND !ptTryElbo NEQ '' AND !ptTryElbo2 NEQ '' AND !ptTryTee NEQ '') THEN
+      !ptScore = 5
+    ELSEIF (!ptTryHstu NEQ '' AND !ptTryHstu2 NEQ '' AND !ptTryElbo NEQ '' AND !ptTryElbo2 NEQ '') THEN
+      !ptScore = 4
+    ELSEIF (!ptTryHstu NEQ '' AND !ptTryElbo NEQ '' AND !ptTryElbo2 NEQ '') THEN
+      !ptScore = 3
+    ELSEIF (!ptTryHstu NEQ '' AND !ptTryElbo NEQ '') THEN
+      !ptScore = 2
+    ELSEIF (!ptTryHstu NEQ '') THEN
+      !ptScore = 1
+    ENDIF
+    IF (!ptScore GT !ptBestScore) THEN
+      !ptBestScore = !ptScore
+      !ptPspe = !ptSpName
+      !ptHstu = !ptTryHstu
+      !ptHstu2 = !ptTryHstu2
+      !ptElboSpre = !ptTryElbo
+      !ptElboSpre2 = !ptTryElbo2
+      !ptTeeSpre = !ptTryTee
+      !ptFlanSpre = !ptTryFlan
+    ENDIF
+  ELSEIF (!ptIsNozzSpec AND !ptNBCatrs.SIZE() LT 40) THEN
+    !ptSpcos = ARRAY()
+    VAR !ptSpcos COLLECT ALL SPCO FOR $!ptSRef
+    HANDLE ANY
+      !ptSpcos = ARRAY()
+    ENDHANDLE
+    DO !ptC VALUES !ptSpcos
+      !ptCRef = !ptC.dbref()
+      HANDLE ANY
+        SKIP
+      ENDHANDLE
+      !ptCatRef = !ptCRef.CATREF
+      HANDLE ANY
+        SKIP
+      ENDHANDLE
+      !ptGtyp = ''
+      !ptGtyp = !ptCatRef.GTYPE
+      HANDLE ANY
+        !ptGtyp = ''
+      ENDHANDLE
+      IF (!ptGtyp EQ 'NOZZ') THEN
+        !ptScomName = ''
+        !ptScomName = !ptCatRef.NAME
+        HANDLE ANY
+          !ptScomName = ''
+        ENDHANDLE
+        IF (MATCHWILD(!ptScomName, '/*')) THEN
+          IF (NOT MATCHWILD(!ptScomName, '/*LIMBO*') AND NOT MATCHWILD(!ptScomName, '* *') AND NOT MATCHWILD(!ptScomName, '*(*') AND NOT MATCHWILD(!ptScomName, '*)*') AND NOT MATCHWILD(!ptScomName, '*,*') AND NOT MATCHWILD(!ptScomName, '*;*') AND NOT MATCHWILD(!ptScomName, '*$$*') AND NOT MATCHWILD(!ptScomName, '*"*') AND NOT MATCHWILD(!ptScomName, |*'*|)) THEN
+            !ptBore = 0
+            !ptBore = !ptCRef.PBOR
+            HANDLE ANY
+              !ptBore = 0
+            ENDHANDLE
+            IF (!ptBore LE 0) THEN
+              !ptBore = !ptCatRef.PARA[1]
+              HANDLE ANY
+                !ptBore = 0
+              ENDHANDLE
+            ENDIF
+            IF (!ptBore GT 0) THEN
+              !ptNBCatrs.APPEND(!ptScomName)
+              !ptNBBores.APPEND(!ptBore)
+              IF (!ptNBCatrs.SIZE() GE 40) THEN
+                BREAK
+              ENDIF
+            ENDIF
+          ENDIF
+        ENDIF
+      ENDIF
+    ENDDO
+  ENDIF
+ENDDO
+!ptNI = 0
+DO !ptNC VALUES !ptNBCatrs
+  !ptNI = !ptNI + 1
+  !ptNB = !ptNBBores[!ptNI]
+  !ptPJ = 0
+  DO !ptPS VALUES !ptPBSpecs
+    !ptPJ = !ptPJ + 1
+    !ptPB = !ptPBBores[!ptPJ]
+    IF (ABS(!ptNB - !ptPB) LT 0.1) THEN
+      IF (!ptNozzCatr EQ '' OR !ptPS EQ !ptPspe) THEN
+        !ptNozzCatr = !ptNC
+        !ptNozzPspe = !ptPS
+      ENDIF
+      IF (!ptNozzPspe EQ !ptPspe) THEN
+        BREAK
+      ENDIF
+    ENDIF
+  ENDDO
+  IF (!ptNozzCatr NEQ '' AND !ptNozzPspe EQ !ptPspe) THEN
+    BREAK
+  ENDIF
+ENDDO
+!ptFound = 0
+IF (!ptPspe NEQ '' AND !ptHstu NEQ '') THEN
+  !ptFound = 1
+ENDIF
+$P PORTABLE-PROBE-CATA SPEC_COUNT=$!ptSpecCount
+$P PORTABLE-PROBE-CATA PIPE_SPEC_COUNT=$!ptPipeSpecCount
+$P PORTABLE-PROBE-CATA CATA_PSPE=$!ptPspe
+$P PORTABLE-PROBE-CATA CATA_HSTU=$!ptHstu
+$P PORTABLE-PROBE-CATA CATA_HSTU_2=$!ptHstu2
+$P PORTABLE-PROBE-CATA CATA_ELBO_SPRE=$!ptElboSpre
+$P PORTABLE-PROBE-CATA CATA_ELBO_SPRE_2=$!ptElboSpre2
+$P PORTABLE-PROBE-CATA CATA_TEE_SPRE=$!ptTeeSpre
+$P PORTABLE-PROBE-CATA CATA_FLAN_SPRE=$!ptFlanSpre
+$P PORTABLE-PROBE-CATA CATA_NOZZ_CATR=$!ptNozzCatr
+$P PORTABLE-PROBE-CATA CATA_NOZZ_PSPE=$!ptNozzPspe
+$P PORTABLE-PROBE-CATA CATA_FOUND=$!ptFound
+$P PORTABLE-PROBE-CATA-DONE
+ALPHA LOG END

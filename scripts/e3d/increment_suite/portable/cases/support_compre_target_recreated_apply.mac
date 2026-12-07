@@ -1,0 +1,31 @@
+-- 登记: gen-model #143 的对照（变更类型 CT-S4 删后同名重建，兼 CT-D11） | 语义: 被删的支管同名重建——
+-- 前置：support/compre_target_deleted_apply.mac。本宏在同一个 PIPE 下重新建一根同名的 {{RUN_PREFIX}}-T1-S7-B1（HSTU /A3B/PA300）。
+-- 新支管是新的 refno；<portable-specimen> 的 COMPRE 记的是旧 refno，仍然悬空（宏里 Q COMPRE 留证）。
+-- 预期：250132 这一窗新建的支管没有任何 COMPRE 指着——不点名、不交接；支撑件保持悬空时的形状。
+-- expected_net: modified | 收尾: support/compre_target_own_teardown.mac
+--
+-- 工程: APS（AvevaPlantSample，MDB /ALL）。只在私有副本上跑——动的是生产元素，全部写绝对值，重跑幂等。不用世界锚点，按名字导航。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-SUPPORT-COMPRE-TARGET-RECREATED-APPLY-ALIVE
+{{RUN_PREFIX}}-W3-SUPP-S7-P
+Q REF
+Q NAME
+Q MEMB
+NEW BRAN {{RUN_PREFIX}}-W3-SUPP-S7-B1
+HSTU {{CATA_HSTU}}
+HBOR 100
+TBOR 100
+HPOS E 0 N 0 U 2500
+TPOS E 3000 N 0 U 2500
+HDIR W
+TDIR E
+Q REF
+Q NAME
+Q HSTU
+Q OWNER
+{{RUN_PREFIX}}-W3-SUPP-S1-A1
+Q NAME
+Q COMPRE
+SAVEWORK 'AIOS suite support/compre_target_recreated apply: recreate {{RUN_PREFIX}}-W3-SUPP-S7-B1 under the same PIPE'
+$P PORTABLE-CASE-SUPPORT-COMPRE-TARGET-RECREATED-APPLY-DONE
+ALPHA LOG END

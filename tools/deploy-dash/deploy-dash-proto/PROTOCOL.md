@@ -18,6 +18,7 @@
 - 2026-11-22 定稿（Spec 045，检查点 G）：服务守护这一组名字在规范里原来标的是「提议」（附录 A）——6.13 的路径、类型名、字段和取值，能力名 `watchdog.v1`，审计动作 `watchdog.*`，模拟故障名，夹具 `watchdog.json`。成功标准逐条对过（`specs\045-deploy-dash-service-watchdog\acceptance\success-criteria.md`；守护在本机的沙盒安装上验过，见同目录的 `watchdog-report.md`），用户确认照现在的名字定稿，一个没改；6.13 和上面那条修改记录反引号里的名字，一共 100 个，逐个到 proto、代理、面板和网页的源码里找过，都找得到。从此和别的部分一样守上面那条规矩，只加不改。开机自启要重启机器的那部分验收还没做，它不碰协议。同一天第 7 节的安装类子命令补上 `install-boot-start`（和另外三个一样缺省只打印、加 `--apply` 才执行），接口没动。
 - 2026-11-23 定稿（Spec 046）：异地协同——`SiteSummary` 多可缺省的 `code`（6.12）；能力名 `collab.v1`、`broker.v1`（3.2）；`/v1/collab/*` 转发、`/v1/collab/group`、`/v1/broker/*`（6.14）；错误码 `collab_unsupported`、`broker_not_installed`、`broker_port_taken`；夹具 `collab-forward.json`、`collab-group.json`、`collab-group-put.json`、`broker-status.json`、`broker-start.json`、`broker-account-put.json`、`broker-account-delete.json`。名字以规范 046 第 8.3 节为准。
 - 2026-11-24 只加（`schema` 仍是 1，Spec 047）：能力名 `collab.activity.v1`（3.2，每个站点都报）；`GET /v1/collab/activity`（6.14，查询参数 `recent`，超时 10 秒，不记审计，应答 `data` 同规范 047 第 4.1 节）；夹具 `collab-activity.json`。
+- 2026-12-04 只加（`schema` 仍是 1）：同步记录（中继事件）——能力名 `collab.events.v1`（3.2，每个站点都报）；`GET /v1/collab/events`（6.14，查询参数 `limit`、`kind`、`dbnum`、`peer`、`before`、`after` 原样转发，超时 10 秒，不记审计，应答 `data` 是 `{ events, oldest_id, limit }`）。没有夹具。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-109）：数据管理——新端点 `/v1/db/*`（6.15）；能力名 `db.v1`、`db.write.v1`（3.2）；错误码 `db_write_disabled`（403）；审计动作 `db.query`、`db.write`（第 7 节）；`agent.toml` 多 `db_write`（缺省 `true`）；夹具 `db-info.json`、`db-tables.json`、`db-table.json`、`db-records.json`、`db-count.json`、`db-record.json`、`db-query-request.json`、`db-query.json`、`db-query-parse-error.json`、`db-write-request.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-108）：新端点 `GET /v1/project`、`GET /v1/project/elements`（6.16）；任务种类 `reinit_meta`（5.1）；`caps` 多 `project`（3.2）；队列行的 `pause_release` 多一个取值 `manual_reinit`（人工点名的必备数据重新初始化，增量同步暂停时照样执行）；夹具多两份 `project-meta.json`、`project-elements.json`。
 - 2026-11-27 只加（`schema` 仍是 1）：新端点 `GET /v1/name-diff`（6.17，名称口径：同一个库里名称相同就是同一个构件，网页「增量任务」页的「按名称」一档用）；`caps` 多 `name_diff`（3.2）；夹具多一份 `name-diff.json`。
@@ -149,6 +150,7 @@
 | `POST /v1/debug/fixture` | 切固定场景（**只 mock**）〔新增〕 | `DebugResponse` | `debug-fixture.json`（请求） |
 | `GET /v1/collab/status` 等 | 异地协同：转给本机后端（6.14）〔新增〕 | `CollabForward` | `collab-forward.json` |
 | `GET /v1/collab/activity?recent=` | 异地协同实况：转给本机后端（6.14）〔新增〕 | `CollabForward` | `collab-activity.json` |
+| `GET /v1/collab/events?…` | 某一成员的同步记录（中继事件）：转给本机后端（6.14）〔新增〕 | `CollabForward` | — |
 | `GET` / `PUT` / `DELETE /v1/collab/group` | 协同组定义，落在站点上（6.14）〔新增〕 | JSON（`group` 是 `CollabGroup`） | `collab-group.json`、`collab-group-put.json`（请求） |
 | `GET /v1/broker/status` | 这台机器上的 mosquitto（6.14）〔新增〕 | `BrokerStatus` | `broker-status.json` |
 | `POST /v1/broker/start`、`POST /v1/broker/stop` | 拉起 / 停下 broker（6.14）〔新增〕 | `BrokerStatus` | `broker-start.json`（start 的请求） |
@@ -679,10 +681,11 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 
 ### 6.14 异地协同：`/v1/collab/*`、`/v1/collab/group`、`/v1/broker/*`〔新增，2026-11-23 定稿〕
 
-规范 046 第 8.3 节，实况见规范 047 第 4 节。三样能力：
+规范 046 第 8.3 节，实况见规范 047 第 4 节。四样能力：
 
 - `collab.v1`（`CAP_COLLAB`）：代理有 `/v1/collab/*`（含组定义）。带站点、不带站点的 `/v1/info` 都报。有它只说明代理会转发，后端编没编协同看 `/v1/collab/status` 的结果。
 - `collab.activity.v1`（`CAP_COLLAB_ACTIVITY`）：代理有 `GET /v1/collab/activity`（路径常量 `COLLAB_ACTIVITY`）。带站点、不带站点的 `/v1/info` 都报，不进只对默认站点开放的那一组。有它只说明代理会转发，后端有没有这个路由看调用结果（没有则 501 `collab_unsupported`，面板改走降级）。
+- `collab.events.v1`（`CAP_COLLAB_EVENTS`）：代理有 `GET /v1/collab/events`（路径常量 `COLLAB_EVENTS`）。报法同 `collab.activity.v1`。后端没有这个路由时同样是 501 `collab_unsupported`。
 - `broker.v1`（`CAP_BROKER`）：代理有 `/v1/broker/*`。机器级，只在默认站点的 `/v1/info` 报（和升级那一组一样，带着别的站点来问时从 `caps` 里拿掉）。装没装 mosquitto 看 `GET /v1/broker/status` 的 `installed`，不看这项。
 
 路径照 6.12：不带站点是默认站点，带站点是 `/v1/sites/<名字>/collab/…`。都要令牌。`/v1/broker/*` **只认不带站点的路径**；`/v1/sites/<名字>/broker/…` 回 404 `not_found`，不管那个站点在不在。CBA 下载不经代理。
@@ -702,6 +705,7 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 | `POST /v1/collab/test-broker` | `POST /api/v1/collab/test-broker` | 15 秒 | — |
 | `GET /v1/collab/inbox` | `GET /api/v1/collab/inbox`（查询串原样） | 10 秒 | — |
 | `GET /v1/collab/activity` | `GET /api/v1/collab/activity`（查询串原样，`recent` 缺省由后端取 20，合法 1–50） | 10 秒 | — |
+| `GET /v1/collab/events` | `GET /api/v1/collab/events`（查询串原样：`limit` 缺省 100、合法 1–500；`kind` 逗号分隔；`dbnum`；`peer`；`before` / `after` 是事件 id） | 10 秒 | — |
 | `POST /v1/collab/inbox/<id>/retry` | `POST /api/v1/collab/inbox/<id>/retry` | 10 秒 | `collab.inbox_retry` |
 | `POST /v1/collab/push` | `POST /api/v1/collab/push` | 10 秒 | `collab.push` |
 | `POST /v1/collab/pull` | `POST /api/v1/collab/pull` | 30 秒 | `collab.pull` |

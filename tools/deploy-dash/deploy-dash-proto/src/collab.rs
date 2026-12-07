@@ -11,6 +11,11 @@ pub const CAP_COLLAB: &str = "collab.v1";
 pub const CAP_COLLAB_ACTIVITY: &str = "collab.activity.v1";
 /// `GET /v1/collab/activity`（带站点是 `/v1/sites/<名字>/collab/activity`）。查询串原样转发。
 pub const COLLAB_ACTIVITY: &str = "/v1/collab/activity";
+/// 代理有 `GET /v1/collab/events`（某一成员的同步记录 / 中继事件）。每个站点都报，不进只对默认站点开放的那一组。
+/// 有它不代表后端支持：老后端回 404，代理照转发规则报 501 `collab_unsupported`。
+pub const CAP_COLLAB_EVENTS: &str = "collab.events.v1";
+/// `GET /v1/collab/events`（带站点是 `/v1/sites/<名字>/collab/events`）。查询串（`limit`、`kind`、`dbnum`、`peer`、`before`、`after`）原样转发。
+pub const COLLAB_EVENTS: &str = "/v1/collab/events";
 /// 代理有 `/v1/broker/*`。机器级：只在默认站点的 `/v1/info` 报。装没装看 `installed`。
 pub const CAP_BROKER: &str = "broker.v1";
 

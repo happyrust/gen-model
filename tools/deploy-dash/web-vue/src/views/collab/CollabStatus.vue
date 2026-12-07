@@ -9,6 +9,8 @@ import { topoEdgeState, topoEdges, topoLayout } from '../../domain/collabTopo.js
 import { fmtClock } from '../../domain/core.js';
 import { useCollabStore, type CollabData } from '../../stores/collabStore';
 import CollabDefine from './CollabDefine.vue';
+import CollabHistory from './CollabHistory.vue';
+import CollabOpResult from './CollabOpResult.vue';
 import CollabKpi from './CollabKpi.vue';
 import CollabLiveBar from './CollabLiveBar.vue';
 import CollabLiveSide from './CollabLiveSide.vue';
@@ -131,6 +133,7 @@ const v = computed(() => {
       </div>
     </div>
     <div data-collab-status-banner><div v-if="v.open && v.banner" class="collab-banner collab-banner-warn">这几台的组定义不一致（最新是 rev {{ v.banner }}）。<button type="button" class="btn-sm" data-collab-act="cover">以最新的覆盖</button></div></div>
+    <CollabOpResult v-if="v.open" />
     <div data-collab-status-kpis><div v-if="v.open && v.kpis" class="ct-kpis"><CollabKpi v-for="k in v.kpis" :key="k.label" :tone="k.tone" :label="k.label" :value="k.value" :unit="k.unit" :foot="k.foot" /></div></div>
     <div class="ct-main">
       <section class="ct-card ct-members">
@@ -142,6 +145,7 @@ const v = computed(() => {
           <div class="ct-legend"><span class="ct-swatch">MQTT 连线</span><span class="ct-swatch ct-swatch-bc">广播</span><span class="ct-swatch ct-swatch-dl">CBA 下载</span><span class="ct-swatch ct-swatch-done">刚落盘</span><span class="ct-swatch ct-swatch-bad">死信 / 失败</span></div>
           <div data-collab-topo-live><CollabLiveBar v-if="v.open && v.live" :live="v.live" /></div>
         </div>
+        <CollabHistory v-if="v.open" />
       </section>
       <div class="ct-side">
         <section class="ct-card" data-collab-recent><template v-if="v.open"><CollabLiveSide v-if="v.live" :entries="v.entries" :live="v.live" /><CollabRecent v-else :entries="v.entries" /></template></section>

@@ -1,0 +1,77 @@
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-PROBE-CABLE-ALIVE
+!ptSpecCount = 0
+!ptCableSpec = ''
+!ptCwaySpec = ''
+!ptDiagPurps = ''
+!ptPurpArr = ARRAY()
+!ptSpecs = ARRAY()
+VAR !ptSpecs COLLECT ALL SPEC
+HANDLE ANY
+  !ptSpecs = ARRAY()
+ENDHANDLE
+IF (!ptSpecs.SET()) THEN
+  !ptSpecCount = !ptSpecs.SIZE()
+ENDIF
+DO !ptS VALUES !ptSpecs
+  !ptSRef = !ptS.dbref()
+  HANDLE ANY
+    SKIP
+  ENDHANDLE
+  !ptSpName = ''
+  !ptSpName = !ptSRef.NAME
+  HANDLE ANY
+    !ptSpName = ''
+  ENDHANDLE
+  IF (NOT MATCHWILD(!ptSpName, '/*')) THEN
+    SKIP
+  ENDIF
+  IF (MATCHWILD(!ptSpName, '/*LIMBO*') OR MATCHWILD(!ptSpName, '* *') OR MATCHWILD(!ptSpName, '*(*') OR MATCHWILD(!ptSpName, '*)*') OR MATCHWILD(!ptSpName, '*,*') OR MATCHWILD(!ptSpName, '*;*') OR MATCHWILD(!ptSpName, '*$$*') OR MATCHWILD(!ptSpName, '*"*') OR MATCHWILD(!ptSpName, |*'*|)) THEN
+    SKIP
+  ENDIF
+  !ptPurp = ''
+  !ptPurp = !ptSRef.PURP
+  HANDLE ANY
+    !ptPurp = ''
+  ENDHANDLE
+  !ptPurpKey = !ptPurp
+  IF (!ptPurpKey EQ '') THEN
+    !ptPurpKey = 'NONE'
+  ENDIF
+  IF (!ptPurpArr.SIZE() LT 25 AND NOT !ptPurpArr.FIND(!ptPurpKey).SET()) THEN
+    !ptPurpArr.APPEND(!ptPurpKey)
+  ENDIF
+  IF (!ptPurp EQ 'CABL' OR !ptPurp EQ 'ELEC' OR MATCHWILD(!ptSpName, '*CABL*')) THEN
+    IF (!ptCableSpec EQ '') THEN
+      !ptCableSpec = !ptSpName
+    ENDIF
+  ELSEIF (!ptPurp EQ 'CWAY' OR !ptPurp EQ 'CTRA' OR !ptPurp EQ 'TRAY' OR MATCHWILD(!ptSpName, '*CWAY*') OR MATCHWILD(!ptSpName, '*TRAY*') OR MATCHWILD(!ptSpName, '*LADDER*')) THEN
+    IF (!ptCwaySpec EQ '') THEN
+      !ptCwaySpec = !ptSpName
+    ENDIF
+  ENDIF
+  IF (!ptCableSpec NEQ '' AND !ptCwaySpec NEQ '') THEN
+    BREAK
+  ENDIF
+ENDDO
+!ptFirst = TRUE
+DO !ptP VALUES !ptPurpArr
+  IF (!ptFirst) THEN
+    !ptDiagPurps = !ptP
+    !ptFirst = FALSE
+  ELSE
+    !ptDiagPurps = !ptDiagPurps + ',' + !ptP
+  ENDIF
+ENDDO
+!ptCableFound = 0
+IF (!ptCableSpec NEQ '' OR !ptCwaySpec NEQ '') THEN
+  !ptCableFound = 1
+ENDIF
+$P PORTABLE-PROBE-CABLE SPEC_COUNT=$!ptSpecCount
+$P PORTABLE-PROBE-CABLE DIAG_SPEC_PURPS=$!ptDiagPurps
+$P PORTABLE-PROBE-CABLE CATA_CABLE_SPEC=$!ptCableSpec
+$P PORTABLE-PROBE-CABLE CATA_CWAY_SPEC=$!ptCwaySpec
+$P PORTABLE-PROBE-CABLE CATA_CABLE_FOUND=$!ptCableFound
+$P PORTABLE-PROBE-CABLE-DONE
+ALPHA LOG END

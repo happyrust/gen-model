@@ -1,8 +1,9 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('preflight', 'capture', 'apply', 'restore', 'verify', 'run')]
     [string]$Mode = 'preflight',
-    [string]$ProjectDir = 'D:\AVEVA\Projects\E3D3.1\AvevaMarineSample',
+    [string]$ProjectDir = '',
+    [string]$ForbiddenSource = 'D:\AVEVA\Projects\E3D3.1',
     [string]$DbFile = '',
     [int]$Dbnum = 8000,
     [int]$CompanionDbnum = 7998,
@@ -303,9 +304,10 @@ function Compare-RvmPair([string]$BeforePath, [string]$AfterPath, [double[]]$Exp
     return $resultPath
 }
 
-$ProjectDir = Require-Path $ProjectDir 'AMS 项目目录'
+$ProjectDir = Assert-IsolatedProjectDir -ProjectDir $ProjectDir -ForbiddenSource $ForbiddenSource -ScriptName 'Run-AmsIncrementInPlace.ps1'
+Write-Warning 'Run-AmsIncrementInPlace.ps1 已弃用：禁止直写正式 AMS 工程；请改用 scripts/e3d/increment_suite/Run-PortableIncrement.ps1 -Target <name>。'
 if (-not $DbFile) { $DbFile = Join-Path $ProjectDir ("ams000\ams{0}_0001" -f $Dbnum) }
-$DbFile = Require-Path $DbFile '目标 DESI 库'
+$DbFile = Assert-IsolatedDbFile -DbFile $DbFile -ForbiddenSource $ForbiddenSource -ScriptName 'Run-AmsIncrementInPlace.ps1'
 if ((Split-Path -Leaf $DbFile) -notmatch "ams${Dbnum}_") { throw "目标库文件名与 dbnum 不匹配：$DbFile / $Dbnum" }
 $defaults = Get-CaseDefaults
 $blockedReason = $null

@@ -252,7 +252,7 @@ jobs:
       - name: Prove legacy replay API is absent from production docs build
         shell: pwsh
         run: >-
-          cargo test --locked --doc -p aios-database
+          cargo test --locked -p aios-database --doc
           --no-default-features
           --features ws,gen_model,manifold,project_hd
           LegacySessionReplayUnavailableInProduction
@@ -276,7 +276,7 @@ jobs:
       - name: Run pure planner-contract increment cases
         shell: pwsh
         run: >-
-          cargo test --locked
+          cargo test --locked -p aios-database
           --test pipe26229_increment
           --test equi_increment
           --test hvac_bran_increment
@@ -291,7 +291,7 @@ jobs:
       - name: Run portable db8000 model-increment cases
         shell: pwsh
         run: >-
-          cargo test --locked
+          cargo test --locked -p aios-database
           --test db8000_two_delete_fixture
           --no-default-features
           --features ws,gen_model,manifold,project_hd
@@ -303,7 +303,7 @@ jobs:
       - name: Replay issue-019 history with the generic session cutter
         shell: pwsh
         run: >-
-          cargo test --locked
+          cargo test --locked -p aios-database
           --test db_session_fixture_selfcheck
           --no-default-features
           --features ws,gen_model,manifold,project_hd
@@ -318,7 +318,7 @@ jobs:
           AIOS_SESSION_FIXTURE_KEEP: ${{ github.workspace }}\artifacts\session-fixture
         run: |
           New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\artifacts" | Out-Null
-          cargo test --locked `
+          cargo test --locked -p aios-database `
             --test db8000_session_pairs `
             --no-default-features `
             --features ws,gen_model,manifold,project_hd `
@@ -346,7 +346,7 @@ jobs:
       - name: Run baseline-stream and read-through regressions
         shell: pwsh
         run: >-
-          cargo test --locked
+          cargo test --locked -p aios-database
           --test baseline_stream_8000
           --test read_through_rows_parity
           --no-default-features
@@ -356,7 +356,7 @@ jobs:
       - name: Verify topmost model delete cleanup
         shell: pwsh
         run: >-
-          cargo test --locked --lib -p aios-database
+          cargo test --locked -p aios-database --lib
           child_delete_then_parent_delete_across_sessions_schedules_only_the_parent
           --no-default-features
           --features ws,gen_model,manifold,project_hd
@@ -369,7 +369,7 @@ jobs:
       - name: Pin the increment test-case registry
         shell: pwsh
         run: >-
-          cargo test --locked
+          cargo test --locked -p aios-database
           --test increment_cases_registry
           --no-default-features
           --features ws,gen_model,manifold,project_hd
@@ -382,7 +382,7 @@ jobs:
       - name: Compile and self-test the increment replay harness
         shell: pwsh
         run: >-
-          cargo test --locked
+          cargo test --locked -p aios-database
           --test increment_replay
           --no-default-features
           --features ws,gen_model,manifold,project_hd
@@ -393,7 +393,7 @@ jobs:
       - name: Run the unit-test layer (cargo test --lib)
         shell: pwsh
         run: >-
-          cargo test --locked --lib -p aios-database
+          cargo test --locked -p aios-database --lib
           --no-default-features
           --features ws,gen_model,manifold,project_hd
           -- --nocapture
@@ -408,10 +408,52 @@ jobs:
       - name: Run the unit-test layer under project_hh
         shell: pwsh
         run: >-
-          cargo test --locked --lib -p aios-database
+          cargo test --locked -p aios-database --lib
           --no-default-features
           --features ws,gen_model,manifold,project_hh
           -- --nocapture
+
+      - name: Run offline contract and guard tests
+        shell: pwsh
+        run: >-
+          cargo test --locked -p aios-database
+          --test refno_native_api_contract
+          --test refno_native_guards
+          --test merge_window_midpoint
+          --test shared_read_view_invalidation
+          --no-default-features
+          --features ws,gen_model,manifold,project_hd
+          -- --nocapture
+
+      - name: Run workspace crate unit tests (aios-server, aios-e3d-record, aios-probes)
+        shell: pwsh
+        run: |
+          cargo test --locked -p aios-server --lib --no-default-features --features ws,gen_model,manifold,project_hd,http_api -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "aios-server --lib failed ($LASTEXITCODE)" }
+          cargo test --locked -p aios-e3d-record --lib -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "aios-e3d-record --lib failed ($LASTEXITCODE)" }
+          cargo test --locked -p aios-probes --bin db_session_fixture -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "aios-probes db_session_fixture failed ($LASTEXITCODE)" }
+
+      - name: Run suite process-tree and portable offline contracts
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/e3d/increment_suite/Test-SuiteProcessTree.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Test-SuiteProcessTree.ps1 failed ($LASTEXITCODE)" }
+          cargo test --locked --manifest-path pml_increment_contract/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "pml_increment_contract failed ($LASTEXITCODE)" }
+          pwsh -NoProfile -File scripts/e3d/increment_suite/Test-PortableRunner.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Test-PortableRunner.ps1 failed ($LASTEXITCODE)" }
+          pwsh -NoProfile -File scripts/e3d/increment_suite/Test-PortableRvm.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Test-PortableRvm.ps1 failed ($LASTEXITCODE)" }
+          pwsh -NoProfile -File scripts/e3d/increment_suite/Test-AmsIncrementCoverage.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Test-AmsIncrementCoverage.ps1 failed ($LASTEXITCODE)" }
+          python -m unittest tests/python/test_increment_budget.py tests/python/test_portable_increment.py
+          if ($LASTEXITCODE -ne 0) { throw "Python offline increment unit tests failed ($LASTEXITCODE)" }
+          python scripts/e3d/increment_suite/tools/migrate_portable_batch2.py --check
+          if ($LASTEXITCODE -ne 0) { throw "migrate_portable_batch2.py --check failed ($LASTEXITCODE)" }
+          python -I scripts/e3d/increment_suite/compare_attrs.py --run-tier1-gate
+          if ($LASTEXITCODE -ne 0) { throw "compare_attrs.py --run-tier1-gate failed ($LASTEXITCODE)" }
 
   # PyO3 绑定（python/）：建 abi3 wheel + 跑离线档 pytest。
   #

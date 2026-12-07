@@ -3,7 +3,8 @@
 // 连线从 s.topoCache 里找（组状态页重画时先算好）。
 import { computed } from 'vue';
 import { collabFmtBytes } from '../../domain/collabLive.js';
-import { collabConnWord, collabDeadCount, collabDeadItems, collabLagText, collabRelayWord, collabUsername } from '../../domain/collabPlan.js';
+import { relayWordAt } from '../../domain/collabHistory';
+import { collabConnWord, collabDeadCount, collabDeadItems, collabLagText, collabUsername } from '../../domain/collabPlan.js';
 import { useCollabStore, type CollabData } from '../../stores/collabStore';
 import { collabBrokerFace } from './statusModel';
 
@@ -58,7 +59,7 @@ function edgeDetail(edge: Loose, entries: Loose[]): { title: string; text: strin
 function nodeDetail(entry: Loose): { title: string; text: string; acts: Act[] | null } {
   const m = entry.member;
   const st = entry.snap && entry.snap.status;
-  const relay = collabRelayWord(st);
+  const relay = relayWordAt(st);
   const pub = collabConnWord(st && st.publisher);
   const sub = collabConnWord(st && st.subscriber);
   const dead = collabDeadItems(entry.snap);
@@ -69,6 +70,7 @@ function nodeDetail(entry: Loose): { title: string; text: string; acts: Act[] | 
     { act: 'push-loc', label: '让 ' + m.location + ' 推送', kind: 'btn-sm', loc: m.location },
     { act: 'retry-member-dead', label: '重试死信', kind: 'primary btn-sm', member: entry.key, off: !dead.length },
     { act: 'doctor', label: '重新预检', kind: 'btn-sm', member: entry.key },
+    { act: 'history', label: '查看同步记录', kind: 'btn-sm', member: entry.key },
     { act: 'remove', label: '移出这个成员…', kind: 'danger btn-sm', member: entry.key }
   ];
   return { title: m.location || '', text, acts };

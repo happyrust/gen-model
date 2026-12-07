@@ -1,0 +1,15 @@
+-- 登记: D2-flrcov-move（CT-D2 / CT-A3；GitHub #330；P23 地面铺层 FLRCOV 平移，验证 P23 刚体排除）
+-- 语义: 仅平移 P23 名词 FLRCOV {{RUN_PREFIX}}-T5-P5-FC1（BY E 500 WRT /*），不动其下 FLRLAY 与 LOOP 顶点。
+-- expected_net: modified | restore 搭档: ida_gaps/flrcov_move_restore.mac | 前置: ida_gaps/setup_p5.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-FLRCOV-MOVE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P5-FC1
+Q REF
+Q NAME
+Q TYPE
+Q POS WRT /*
+BY E 500 WRT /*
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/flrcov_move apply: FLRCOV FC1 BY E 500'
+$P PORTABLE-CASE-T5-FLRCOV-MOVE-APPLY-DONE
+ALPHA LOG END

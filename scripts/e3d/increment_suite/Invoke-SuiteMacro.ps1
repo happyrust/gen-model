@@ -1,4 +1,4 @@
-#requires -Version 7
+﻿#requires -Version 7
 <#
 .SYNOPSIS
     在 E3D 私有副本上跑一份或一串 PML 宏：静态审宏 → 等锁、看内存 → 逐份开 TTY 会话 → 收日志 → 判成败。
@@ -77,6 +77,11 @@ param(
     [Parameter(Mandatory)][string]$Who,
     [string]$Label = '',
     [string]$Copy = 'ams',
+    [string]$Target = '',
+    [switch]$ConfirmHostMode,
+    [string]$RunPrefix = '',
+    [string]$SiteOrigin = '',
+    [string]$WorldRefno = '',
     [int]$Dbnum = 0,
     [string]$Mdb = '',
     [string]$Anchor = '',
@@ -87,6 +92,7 @@ param(
     [switch]$AllowMultiSave,
     [switch]$AllowSessionRewrite,
     [switch]$ContinueOnFail,
+    [switch]$AlwaysRunTeardown,
     [switch]$CheckOnly,
     [switch]$DryRun,
     [int]$WaitMinutes = 30,
@@ -99,9 +105,60 @@ $suiteDir = $PSScriptRoot
 $repo = (Resolve-Path -LiteralPath (Join-Path $suiteDir '..\..\..')).Path
 . (Join-Path $suiteDir '..\LinkageE3dCommon.ps1')
 . (Join-Path $suiteDir 'SuiteProcessTree.ps1')
+. (Join-Path $suiteDir 'SuitePortable.ps1')
 
 function Stop-With([int]$code, [string]$message) { Write-Host $message; exit $code }
 function Split-List([string[]]$items) { @($items | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+
+function New-SuiteRevertMacro([string]$Dbnum, [int]$Sesno, [string]$LogFile) {
+    $lines = @(
+        'ONERROR CONTINUE'
+        ('ALPHA LOG "{0}" OVER' -f ($LogFile -replace '\\', '/'))
+        ('$P SUITE-REVERT-BEGIN db={0} to={1}' -f $Dbnum, $Sesno)
+    )
+    if ($Sesno -lt 2) { $lines += '$P SUITE-REVERT-ERROR no session to revert to (E3D cannot revert to the first session of a database)' }
+    else {
+        $lines += @(
+            "!suiteRevertName = ''"
+            '!suiteRevertDbs = DBS'
+            'DO !suiteRevertI INDICES !suiteRevertDbs'
+            '  !suiteRevertDb = !suiteRevertDbs[!suiteRevertI]'
+            "  !suiteRevertNum = ''"
+            '  !suiteRevertNum = !suiteRevertDb.number.String()'
+            '  HANDLE ANY'
+            '  ENDHANDLE'
+            ("  IF (!suiteRevertNum EQ '{0}') THEN" -f $Dbnum)
+            '    !suiteRevertName = !suiteRevertDb.name'
+            '  ENDIF'
+            'ENDDO'
+            '$P SUITE-REVERT-NAME $!suiteRevertName'
+            'IF (!suiteRevertName.Empty()) THEN'
+            ('  $P SUITE-REVERT-ERROR no database numbered {0} in this project' -f $Dbnum)
+            'ELSE'
+            ('  REVERT $!suiteRevertName TO SESSION {0}' -f $Sesno)
+            '  HANDLE (1,267)'
+            '    $P SUITE-REVERT-EXPUNGE $!!ERROR.TEXT'
+            '    EXPUNGE'
+            '    HANDLE ANY'
+            '      $P SUITE-REVERT-EXPUNGE-FAILED $!!ERROR.TEXT'
+            '    ENDHANDLE'
+            ('    REVERT $!suiteRevertName TO SESSION {0}' -f $Sesno)
+            '    HANDLE ANY'
+            '      $P SUITE-REVERT-ERROR $!!ERROR.TEXT'
+            '    ELSEHANDLE NONE'
+            '      $P SUITE-REVERT-OK'
+            '    ENDHANDLE'
+            '  ELSEHANDLE ANY'
+            '    $P SUITE-REVERT-ERROR $!!ERROR.TEXT'
+            '  ELSEHANDLE NONE'
+            '    $P SUITE-REVERT-OK'
+            '  ENDHANDLE'
+            'ENDIF'
+        )
+    }
+    $lines += 'ALPHA LOG END'
+    return (($lines -join "`n") + "`n")
+}
 
 # ── -Case：按用例号从主清单和片段里取腿 ──────────────────────────────────────────
 $caseSteps = @()
@@ -112,62 +169,109 @@ if ($caseIds.Count) {
     try { $expanded = Expand-SuiteCaseSteps -Merged $merged -Ids $caseIds -WithSetup:$WithSetup -WithTeardown:$WithTeardown }
     catch { Stop-With 2 $_.Exception.Message }
     $caseSteps = @($expanded.steps)
-    if ($PSBoundParameters.ContainsKey('Copy') -and $Copy -ne $expanded.copy) { Stop-With 2 "这些用例登记在副本 $($expanded.copy) 上，和 -Copy $Copy 不一致" }
-    $Copy = $expanded.copy
-    if (-not $PSBoundParameters.ContainsKey('Mdb') -and $expanded.mdb) { $Mdb = $expanded.mdb }
+    if (-not $Target) {
+        if ($PSBoundParameters.ContainsKey('Copy') -and $Copy -ne $expanded.copy) { Stop-With 2 "这些用例登记在副本 $($expanded.copy) 上，和 -Copy $Copy 不一致" }
+        $Copy = $expanded.copy
+        if (-not $PSBoundParameters.ContainsKey('Mdb') -and $expanded.mdb) { $Mdb = $expanded.mdb }
+    }
     if (-not $Label) { $Label = $caseIds[0] }
 }
 elseif ($WithSetup -or $WithTeardown) { Stop-With 2 '-WithSetup / -WithTeardown 要和 -Case 一起用' }
 
-# ── 本机配置与私有副本 ────────────────────────────────────────────────────────────
-if (-not $LocalConfig) { $LocalConfig = Join-Path $repo 'output\increment-suite\local.json' }
+if ($Target -and $PSBoundParameters.ContainsKey('Copy')) {
+    Stop-With 2 '-Target 与 -Copy 不能同时指定'
+}
+
+# ── 本机配置与执行目标（-Target 便携目标 / -Copy 既有私有副本） ────────────────────
+$LocalConfig = Resolve-SuiteLocalConfigPath -LocalConfig $LocalConfig -RepoRoot $repo
 if (-not (Test-Path -LiteralPath $LocalConfig)) {
-    Stop-With 7 "没有本机配置 $LocalConfig（它指出私有副本、E3D 安装目录和现成程序在哪；由准备私有副本的人生成，不进仓库）"
+    Stop-With 7 "没有本机配置 $LocalConfig（可传 -LocalConfig 或设环境变量 INCR_SUITE_LOCAL_CONFIG）"
 }
 $cfg = Get-Content -LiteralPath $LocalConfig -Raw -Encoding UTF8 | ConvertFrom-Json
-$copyCfg = $cfg.copies.PSObject.Properties[$Copy]
-if (-not $copyCfg) { Stop-With 7 "本机配置里没有副本 '$Copy'（有：$(@($cfg.copies.PSObject.Properties.Name) -join '、')）" }
-$copyCfg = $copyCfg.Value
-$root = ([string]$copyCfg.root).TrimEnd('\')
-$markerPath = Join-Path $root '.private-copy.json'
-if (-not (Test-Path -LiteralPath $markerPath)) { Stop-With 7 "不是私有副本（没有标记 .private-copy.json）：$root" }
-$marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
-if ([string]$marker.round -ne [string]$cfg.round) { Stop-With 7 "标记的轮次 $($marker.round) 与本机配置的 $($cfg.round) 不符：$root" }
-if (([string]$marker.root).TrimEnd('\') -ine $root) { Stop-With 7 "标记里记的路径不是这个目录（标记是从别处拷来的？）：$root" }
-if ([string]$marker.key -ne $Copy) { Stop-With 7 "标记的副本名 $($marker.key) 不是 $Copy：$root" }
-$projectsHome = (Join-Path ([string]$cfg.workspace) 'project').TrimEnd('\') + '\'
-if (-not ($root + '\').StartsWith($projectsHome, [StringComparison]::OrdinalIgnoreCase)) { Stop-With 7 "私有副本不在这一轮工作区的 project 目录下：$root" }
-$projectName = [string]$marker.project_name
-$projectCode = [string]$marker.project_code
-$projectDir = Join-Path $root $projectName
-$evarBats = @((Join-Path $root 'custom_evars.bat'), (Join-Path $projectDir "evars$projectName.bat"))
-$evarBats += @(Get-ChildItem -LiteralPath $root -Directory | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File -Filter 'evars*.bat' } | ForEach-Object FullName)
-foreach ($bat in ($evarBats | Select-Object -Unique)) {
-    if (-not (Test-Path -LiteralPath $bat)) { Stop-With 7 "私有副本不完整，缺 $bat" }
-    $text = [IO.File]::ReadAllText($bat)
-    if ($text -match '(?i)%projects_dir%') { Stop-With 7 "环境变量脚本里还有 %projects_dir%，没有只指向私有副本：$bat" }
-    # 盘符路径只许指到这一轮 project 目录下另一份带标记的私有副本（两份副本共用一份目录库时是这样）
-    foreach ($hit in [regex]::Matches($text, '(?im)^\s*(?:set|call)\b[^\r\n]*?([a-z]:\\[^"\r\n]*)')) {
-        $abs = $hit.Groups[1].Value
-        $inside = $abs.StartsWith($projectsHome, [StringComparison]::OrdinalIgnoreCase)
-        $other = if ($inside) { Join-Path ($projectsHome + ($abs.Substring($projectsHome.Length) -split '\\')[0]) '.private-copy.json' } else { '' }
-        $sameRound = $inside -and (Test-Path -LiteralPath $other) -and ([string](Get-Content -LiteralPath $other -Raw -Encoding UTF8 | ConvertFrom-Json).round -eq [string]$cfg.round)
-        if (-not $sameRound) { Stop-With 7 "环境变量脚本指到了这一轮私有副本之外：$bat" }
-    }
-}
-$reparse = Get-ChildItem -LiteralPath $root -Recurse -Depth 2 -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($reparse) { Stop-With 7 "私有副本里有 junction / 符号链接：$($reparse.FullName)" }
-if (-not $Mdb) { $Mdb = [string]$copyCfg.mdb }
-if (-not $Anchor) { $Anchor = [string]$copyCfg.anchor }
-if (-not $Dbnum -and $copyCfg.PSObject.Properties['default_dbnum']) { $Dbnum = [int]$copyCfg.default_dbnum }
-# 副本没有主库（如 APS：各用例写各自的库）时，写步必须用 @库号 点名
-$defaultTargets = if ($Dbnum) { @("$Dbnum") } else { @() }
+$targetMode = 'copy'
+$targetCtx = $null
+$marker = $null
+$markerPath = ''
 $dbFiles = @{}
-foreach ($p in $copyCfg.dbs.PSObject.Properties) { $dbFiles[[string]$p.Name] = Join-Path $projectDir ([string]$p.Value) }
-function Get-DbFile([string]$num) {
-    if (-not $dbFiles.ContainsKey($num)) { Stop-With 2 "本机配置没有登记库 $num 的文件（副本 $Copy 登记了：$(@($dbFiles.Keys | Sort-Object) -join '、')）" }
+if ($Target) {
+    try {
+        $targetCtx = Resolve-TargetExecutionContext -Config $cfg -TargetName $Target -MdbOverride $Mdb -DbnumOverride $Dbnum -RunPrefixOverride $RunPrefix -SiteOriginOverride $SiteOrigin -WorldRefnoOverride $WorldRefno -ConfirmHostMode:$ConfirmHostMode -CheckOnly:$CheckOnly
+    }
+    catch { Stop-With 7 $_.Exception.Message }
+    $targetMode = $targetCtx.mode
+    $Copy = $Target
+    $root = $targetCtx.root
+    $projectName = $targetCtx.project_name
+    $projectCode = $targetCtx.project_code
+    $projectDir = $targetCtx.project_dir
+    $Mdb = $targetCtx.mdb
+    $Dbnum = $targetCtx.default_dbnum
+    $defaultTargets = if ($Dbnum) { @("$Dbnum") } else { @() }
+    $dbFiles = $targetCtx.dbs
+}
+else {
+    $copyCfg = $cfg.copies.PSObject.Properties[$Copy]
+    if (-not $copyCfg) { Stop-With 7 "本机配置里没有副本 '$Copy'（有：$(@($cfg.copies.PSObject.Properties.Name) -join '、')）" }
+    $copyCfg = $copyCfg.Value
+    $root = ([string]$copyCfg.root).TrimEnd('\')
+    $markerPath = Join-Path $root '.private-copy.json'
+    if (-not (Test-Path -LiteralPath $markerPath)) { Stop-With 7 "不是私有副本（没有标记 .private-copy.json）：$root" }
+    $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]$marker.round -ne [string]$cfg.round) { Stop-With 7 "标记的轮次 $($marker.round) 与本机配置的 $($cfg.round) 不符：$root" }
+    if (([string]$marker.root).TrimEnd('\') -ine $root) { Stop-With 7 "标记里记的路径不是这个目录（标记是从别处拷来的？）：$root" }
+    if ([string]$marker.key -ne $Copy) { Stop-With 7 "标记的副本名 $($marker.key) 不是 $Copy：$root" }
+    $projectsHome = (Join-Path ([string]$cfg.workspace) 'project').TrimEnd('\') + '\'
+    if (-not ($root + '\').StartsWith($projectsHome, [StringComparison]::OrdinalIgnoreCase)) { Stop-With 7 "私有副本不在这一轮工作区的 project 目录下：$root" }
+    $projectName = [string]$marker.project_name
+    $projectCode = [string]$marker.project_code
+    $projectDir = Join-Path $root $projectName
+    $evarBats = @((Join-Path $root 'custom_evars.bat'), (Join-Path $projectDir "evars$projectName.bat"))
+    $evarBats += @(Get-ChildItem -LiteralPath $root -Directory | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File -Filter 'evars*.bat' } | ForEach-Object FullName)
+    foreach ($bat in ($evarBats | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $bat)) { Stop-With 7 "私有副本不完整，缺 $bat" }
+        $text = [IO.File]::ReadAllText($bat)
+        if ($text -match '(?i)%projects_dir%') { Stop-With 7 "环境变量脚本里还有 %projects_dir%，没有只指向私有副本：$bat" }
+        # 盘符路径只许指到这一轮 project 目录下另一份带标记的私有副本（两份副本共用一份目录库时是这样）
+        foreach ($hit in [regex]::Matches($text, '(?im)^\s*(?:set|call)\b[^\r\n]*?([a-z]:\\[^"\r\n]*)')) {
+            $abs = $hit.Groups[1].Value
+            $inside = $abs.StartsWith($projectsHome, [StringComparison]::OrdinalIgnoreCase)
+            $other = if ($inside) { Join-Path ($projectsHome + ($abs.Substring($projectsHome.Length) -split '\\')[0]) '.private-copy.json' } else { '' }
+            $sameRound = $inside -and (Test-Path -LiteralPath $other) -and ([string](Get-Content -LiteralPath $other -Raw -Encoding UTF8 | ConvertFrom-Json).round -eq [string]$cfg.round)
+            if (-not $sameRound) { Stop-With 7 "环境变量脚本指到了这一轮私有副本之外：$bat" }
+        }
+    }
+    $reparse = Get-ChildItem -LiteralPath $root -Recurse -Depth 2 -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($reparse) { Stop-With 7 "私有副本里有 junction / 符号链接：$($reparse.FullName)" }
+    if (-not $Mdb) { $Mdb = [string]$copyCfg.mdb }
+    if (-not $Anchor) { $Anchor = [string]$copyCfg.anchor }
+    if (-not $Dbnum -and $copyCfg.PSObject.Properties['default_dbnum']) { $Dbnum = [int]$copyCfg.default_dbnum }
+    # 副本没有主库（如 APS：各用例写各自的库）时，写步必须用 @库号 点名
+    $defaultTargets = if ($Dbnum) { @("$Dbnum") } else { @() }
+    foreach ($p in $copyCfg.dbs.PSObject.Properties) { $dbFiles[[string]$p.Name] = Join-Path $projectDir ([string]$p.Value) }
+}
+function Get-DbFile([string]$num, [switch]$AllowMissingDedicated) {
+    $dedicatedDbnums = @()
+    if ($targetMode -eq 'dedicated' -and $targetCtx -and $targetCtx.dedicated) {
+        $dedicatedDbnums += [string]$targetCtx.dedicated.dbno
+        if ($targetCtx.has_dual_db -and $targetCtx.dedicated_secondary) {
+            $dedicatedDbnums += [string]$targetCtx.dedicated_secondary.dbno
+        }
+    }
+    $isDedicatedDb = ($num -in $dedicatedDbnums)
+    if (-not $dbFiles.ContainsKey($num)) {
+        if ($isDedicatedDb) {
+            $file = Join-Path $projectDir ("$($projectCode.ToLowerInvariant())000\$($projectCode.ToLowerInvariant())${num}_0001")
+            $dbFiles[$num] = $file
+        }
+        else {
+            Stop-With 2 "本机配置没有登记库 $num 的文件（$Copy 登记了：$(@($dbFiles.Keys | Sort-Object) -join '、')）"
+        }
+    }
     $file = $dbFiles[$num]
-    if (-not (Test-Path -LiteralPath $file)) { Stop-With 7 "私有副本里没有库文件：$file" }
+    if (-not (Test-Path -LiteralPath $file)) {
+        if (($CheckOnly -and $Target) -or ($AllowMissingDedicated -and $isDedicatedDb)) { return $file }
+        Stop-With 7 "缺少库文件：$file"
+    }
     $names = @(fsutil hardlink list $file 2>$null | Where-Object { $_ })
     if ($names.Count -gt 1) { Stop-With 7 "库文件是硬链接（$($names.Count) 个名字），E3D 会写穿：$file" }
     return $file
@@ -176,13 +280,30 @@ $l3Exe = [string]$cfg.l3_exe
 $fixtureExe = [string]$cfg.fixture_exe
 $installDir = [string]$cfg.install_dir
 $launcher = if ($cfg.PSObject.Properties['launcher'] -and $cfg.launcher) { [string]$cfg.launcher } else { Join-Path $repo 'scripts\e3d\run_ams_c_entrymacro.bat' }
+$admInstallDir = if ($cfg.PSObject.Properties['admin_install_dir'] -and $cfg.admin_install_dir) { ([string]$cfg.admin_install_dir).TrimEnd('\') } else { '' }
+$admLauncher = if ($cfg.PSObject.Properties['admin_launcher'] -and $cfg.admin_launcher) { [string]$cfg.admin_launcher } else { Join-Path $repo 'scripts\e3d\run_admin_entrymacro.bat' }
+$admEnv = [ordered]@{}
+if ($cfg.PSObject.Properties['admin_env'] -and $cfg.admin_env) {
+    foreach ($e in $cfg.admin_env.PSObject.Properties) {
+        if ([string]$e.Name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or [string]$e.Name -like 'L3_E3D_*') { Stop-With 7 "本机配置 admin_env 里的变量名不能用：$($e.Name)" }
+        $admEnv[[string]$e.Name] = [string]$e.Value
+    }
+}
+function Test-AdminInstall([string]$What) {
+    if (-not $admInstallDir) { return "${What}：本机配置没有 admin_install_dir（AVEVA Administration 1.8 安装目录）" }
+    if (-not $CheckOnly -and -not (Test-Path -LiteralPath (Join-Path $admInstallDir 'adm.exe'))) { return "${What}：管理模块安装目录里没有 adm.exe：$admInstallDir" }
+    if (-not (Test-Path -LiteralPath $admLauncher)) { return "${What}：缺管理模块启动脚本 $admLauncher" }
+    return ''
+}
 $rvmVerifyExe = ''
 if ($cfg.PSObject.Properties['rvm_verify_exe'] -and $cfg.rvm_verify_exe -and (Test-Path -LiteralPath ([string]$cfg.rvm_verify_exe))) { $rvmVerifyExe = [string]$cfg.rvm_verify_exe }
-foreach ($need in @($l3Exe, $fixtureExe, $launcher, (Join-Path $installDir 'des.exe'))) {
-    if (-not (Test-Path -LiteralPath $need)) { Stop-With 7 "缺少前置：$need（本脚本不编译）" }
+if (-not ($CheckOnly -and $Target)) {
+    foreach ($need in @($l3Exe, $fixtureExe, $launcher, (Join-Path $installDir 'des.exe'))) {
+        if (-not (Test-Path -LiteralPath $need)) { Stop-With 7 "缺少前置：$need（本脚本不编译）" }
+    }
 }
-$ready = Join-Path ([string]$cfg.workspace) 'READY-run.md'
-if ($Who -ne 'T0' -and -not $CheckOnly -and -not (Test-Path -LiteralPath $ready)) { Stop-With 7 "READY-run.md 还没发布：现在只有 T0 开 E3D（-CheckOnly 只审不跑，随时可以用）" }
+$ready = if ($cfg.PSObject.Properties['workspace'] -and $cfg.workspace) { Join-Path ([string]$cfg.workspace) 'READY-run.md' } else { '' }
+if (-not $Target -and $Who -ne 'T0' -and -not $CheckOnly -and $ready -and -not (Test-Path -LiteralPath $ready)) { Stop-With 7 "READY-run.md 还没发布：现在只有 T0 开 E3D（-CheckOnly 只审不跑，随时可以用）" }
 if ($Who -notmatch '^[A-Za-z0-9_-]+$') { Stop-With 2 '-Who 只用字母、数字、下划线、短横' }
 # 进别的模块（如 Paragon）：模块开关接在 MDB 后面交给 des.exe。只认 `-module=<号> -modulename=<名>` 这一种写法。
 if ($ModuleArgs -and $ModuleArgs -notmatch '^-module=\d+\s+-modulename=[A-Za-z]+$') { Stop-With 2 "-ModuleArgs 要写成 '-module=<号> -modulename=<名>'（如 '-module=81 -modulename=Paragon'）" }
@@ -191,14 +312,41 @@ if ($ModuleArgs -and $ModuleArgs -notmatch '^-module=\d+\s+-modulename=[A-Za-z]+
 $steps = @($caseSteps) + @(Split-List $Macro)
 if (-not $steps.Count) { Stop-With 2 '要给 -Macro（步）或 -Case（用例号）' }
 $vars = [ordered]@{}
+if ($Target -and $targetCtx) {
+    $vars['RUN_PREFIX'] = $targetCtx.run_prefix
+    $vars['RUN_PREFIX_LOWER'] = $targetCtx.run_prefix.ToLowerInvariant()
+    $vars['RUN_PREFIX_STEM'] = $targetCtx.run_prefix.TrimStart('/')
+    $vars['SITE_ORIGIN'] = $targetCtx.site_origin
+    if ($targetCtx.world_refno) { $vars['WORLD_REFNO'] = $targetCtx.world_refno }
+    $vars['MDB_NAME'] = $Mdb
+    if ($targetCtx.dedicated) {
+        $vars['DB_TEAM'] = $targetCtx.dedicated.team
+        $vars['DB_NAME'] = $targetCtx.dedicated.db_name
+        $vars['DB_NO'] = [string]$targetCtx.dedicated.dbno
+        $vars['MDB_NAME'] = $targetCtx.dedicated.mdb
+        if ($targetCtx.has_dual_db -and $targetCtx.dedicated_secondary) {
+            $vars['WORLD_REFNO_2'] = [string]$targetCtx.dedicated_secondary.world_refno
+            $vars['DB_TEAM_2'] = [string]$targetCtx.dedicated_secondary.team
+            $vars['DB_NAME_2'] = [string]$targetCtx.dedicated_secondary.db_name
+            $vars['DB_NO_2'] = [string]$targetCtx.dedicated_secondary.dbno
+            $vars['TARGET_DB_2'] = "$($targetCtx.dedicated_secondary.team)/$($targetCtx.dedicated_secondary.db_name)"
+        }
+    }
+}
+$reservedTargetVars = @('LOG_PATH', 'RUN_PREFIX', 'RUN_PREFIX_LOWER', 'RUN_PREFIX_STEM', 'SITE_ORIGIN', 'WORLD_REFNO', 'WORLD_REFNO_2', 'MDB_NAME', 'DB_TEAM', 'DB_NAME', 'DB_NO', 'DB_TEAM_2', 'DB_NAME_2', 'DB_NO_2', 'TARGET_DB_2')
 foreach ($pair in (Split-List $Var)) {
     $at = $pair.IndexOf('=')
     if ($at -lt 1) { Stop-With 2 "-Var 要写成 NAME=值：$pair" }
-    $vars[$pair.Substring(0, $at)] = $pair.Substring($at + 1)
+    $vk = $pair.Substring(0, $at)
+    $vv = $pair.Substring($at + 1)
+    if ($Target) {
+        if ($vk -in $reservedTargetVars) { Stop-With 2 "-Target 模式下禁止用 -Var 覆盖受控目标变量 $vk（请使用对应专用参数或目标配置）" }
+        if ($vv -match '[\r\n]') { Stop-With 2 "-Var $vk 的值不得含换行符" }
+    }
+    $vars[$vk] = $vv
 }
 if (-not $Label) {
-    # 先算好再传给方法：方法调用的括号里，-replace 的逗号会被当成「第二个实参」（requests\T2-04）
-    $firstStep = ($steps[0] -replace '^export(np)?:', 'export') -replace '@.*$', ''
+    $firstStep = (($steps[0] -replace '^phase=[a-z]+:', '') -replace '^(?:noop|multisave):', '') -replace '^(export(np)?|adm|revert):', 'step-' -replace '@.*$', ''
     $Label = [IO.Path]::GetFileNameWithoutExtension($firstStep) -replace '[^A-Za-z0-9_-]', '-'
 }
 if ($Label -notmatch '^[A-Za-z0-9_-]+$') { Stop-With 2 '-Label 只用字母、数字、下划线、短横' }
@@ -218,20 +366,35 @@ function Resolve-MacroPath([string]$spec) {
 $plan = New-Object System.Collections.Generic.List[object]
 $problems = New-Object System.Collections.Generic.List[string]
 $n = 0
-foreach ($spec in $steps) {
+foreach ($rawSpec in $steps) {
     $n++
     $prefix = '{0:d2}' -f $n
+    try { $parsedStep = Split-SuiteStepPhase -Spec $rawSpec }
+    catch { $problems.Add("第 $n 步 ${rawSpec}：$($_.Exception.Message)"); continue }
+    $explicitPhase = $parsedStep.phase
+    $spec = $parsedStep.spec
+    $allowNoopSavework = $false
+    $allowMultiSaveStep = $false
+    if ($spec -match '^(noop|multisave):(.+)$') {
+        $stepModifier = $Matches[1]
+        $spec = $Matches[2]
+        if ($stepModifier -eq 'noop') { $allowNoopSavework = $true } else { $allowMultiSaveStep = $true }
+        if ($spec -match '^(export|exportnp|revert|adm|noop|multisave):') {
+            $problems.Add("第 $n 步 ${rawSpec}：${stepModifier}: 只能用于 DESIGN SAVEWORK 写步，不能与 $($Matches[1]): 连用")
+            continue
+        }
+    }
     if ($spec -match '^(export|exportnp):(.+)$') {
         $exportMode = $Matches[1]
         $element = $Matches[2]
+        foreach ($k in $vars.Keys) { $element = $element.Replace('{{' + $k + '}}', [string]$vars[$k]) }
+        if ($element -match '\{\{') { $problems.Add("第 $n 步 ${spec}：导出元素名还有未渲染占位符 $element"); continue }
+        if ($Target -and ($element -match '[\r\n]')) { $problems.Add("第 $n 步 ${spec}：导出元素名不得含换行符"); continue }
         $name = "$prefix-export"
         $macroOut = Join-Path $evidence "$name.mac"
         $logOut = Join-Path $evidence "$name.log"
         $rvmOut = Join-Path $evidence "$name.rvm"
         New-RvmExportMacro -Path $macroOut -Element $element -RvmFile $rvmOut -LogFile $logOut -Note "suite export $element ($Who $Label step $n)" -QueryRef -NoPosQuery:($exportMode -eq 'exportnp')
-        # 同一次会话里顺手把这棵子树的「名字 → refno」倒进日志：窄口径 RVM 不带元素身份，导成快照时要靠它
-        # （没有它，rvm_verify 会把给的根 refno 钉到「一路只有一个子组」的最深那一层上——设备下只有一只命名
-        # 基本体时就钉错了）。导出宏加 ONERROR CONTINUE：倒名字那几句万一报错，留一行报错，不把会话弄崩。
         $exportText = [IO.File]::ReadAllText($macroOut)
         $dump = @(
             '$P SUITE-ATT-DUMP-BEGIN'
@@ -250,33 +413,100 @@ foreach ($spec in $steps) {
             $exportText = "ONERROR CONTINUE`n" + $exportText.Replace($doneLine, $dump + $doneLine)
             Write-Utf8NoBom $macroOut $exportText
         }
-        $plan.Add([pscustomobject]@{ index = $n; spec = $spec; kind = 'export'; macro = $macroOut; log = $logOut; marker = 'LINKAGE-RVM-EXPORT-DONE'; dbs = $defaultTargets; rvm = $rvmOut; element = $element })
+        $stepPhase = Resolve-SuiteStepPhase -ExplicitPhase $explicitPhase -Kind 'export' -Spec $spec
+        $plan.Add([pscustomobject]@{ index = $n; spec = $spec; kind = 'export'; phase = $stepPhase; macro = $macroOut; log = $logOut; marker = 'LINKAGE-RVM-EXPORT-DONE'; dbs = $defaultTargets; rvm = $rvmOut; element = $element; module = ''; revert_to = 0; allow_noop_savework = $false; allow_multi_save = $false })
         continue
     }
+    if ($spec -match '^revert:(\d+)(?:@(\d+))?$') {
+        $revertDb = $Matches[1]
+        $revertTo = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
+        if ($DryRun) { $problems.Add("第 $n 步 ${spec}：试跑（-DryRun）里不能有还原步，REVERT 一做就落盘") }
+        if ($ModuleArgs) { $problems.Add("第 $n 步 ${spec}：还原步在管理模块里跑，不能和 -ModuleArgs 放在同一批") }
+        $admProblem = Test-AdminInstall "第 $n 步 $spec"
+        if ($admProblem) { $problems.Add($admProblem) }
+        if (-not $revertTo -and -not @($plan | Where-Object { $_.kind -eq 'write' -and @($_.dbs) -contains $revertDb }).Count) { $problems.Add("第 $n 步 ${spec}：这一批里在它之前没有写库 $revertDb 的步，要点明还原到哪个会话（revert:$revertDb@<会话号>）") }
+        $name = "$prefix-revert-$revertDb"
+        $stepPhase = Resolve-SuiteStepPhase -ExplicitPhase $explicitPhase -Kind 'revert' -Spec $spec
+        $plan.Add([pscustomobject]@{ index = $n; spec = $spec; kind = 'revert'; phase = $stepPhase; macro = (Join-Path $evidence "$name.mac"); log = (Join-Path $evidence "$name.log"); marker = 'SUITE-REVERT-OK'; dbs = @($revertDb); rvm = $null; element = $null; module = 'adm.exe'; revert_to = $revertTo; allow_noop_savework = $false; allow_multi_save = $false })
+        continue
+    }
+    $module = ''
+    if ($spec -match '^adm:(.+)$') {
+        $module = 'adm.exe'
+        if ($DryRun) { $problems.Add("第 $n 步 ${spec}：试跑（-DryRun）里不能有管理模块步（adm:），ADMIN 命令直接落盘不走 SAVEWORK") }
+        if ($ModuleArgs) { $problems.Add("第 $n 步 ${spec}：管理模块的步不能和 -ModuleArgs 放在同一批") }
+        $admProblem = Test-AdminInstall "第 $n 步 $spec"
+        if ($admProblem) { $problems.Add($admProblem) }
+    }
     $targets = $defaultTargets
-    $path = $spec
-    if ($spec -match '^(.+)@([0-9+]+)$') { $path = $Matches[1]; $targets = @($Matches[2] -split '\+' | Where-Object { $_ }) }
+    $path = $spec -replace '^adm:', ''
+    if ($path -match '^(.+)@([0-9+]+)$') {
+        $path = $Matches[1]
+        $targets = @($Matches[2] -split '\+' | Where-Object { $_ })
+    }
+    elseif ($path -match '^(.+)@(primary|secondary|both)$') {
+        $path = $Matches[1]
+        $alias = $Matches[2]
+        if ($alias -eq 'primary') {
+            if (-not $defaultTargets.Count) {
+                Stop-With 2 "第 $n 步 ${spec}：@primary 需要配置主目标库"
+            }
+            $targets = $defaultTargets
+        }
+        else {
+            if (-not ($targetCtx -and $targetCtx.has_dual_db -and $targetCtx.dedicated -and $targetCtx.dedicated_secondary)) {
+                Stop-With 2 "第 $n 步 ${spec}：@${alias} 仅在配置了双专用库 (has_dual_db) 的目标上可用"
+            }
+            $primaryDb = [string]$targetCtx.dedicated.dbno
+            $secondaryDb = [string]$targetCtx.dedicated_secondary.dbno
+            $targets = if ($alias -eq 'secondary') { @($secondaryDb) } else { @($primaryDb, $secondaryDb) }
+        }
+    }
     $template = Resolve-MacroPath $path
     if (-not (Test-Path -LiteralPath $template -PathType Leaf)) { $problems.Add("第 $n 步：宏不存在 $path"); continue }
     $stem = [IO.Path]::GetFileNameWithoutExtension($template) -replace '[^A-Za-z0-9_-]', '-'
     $name = "$prefix-$stem"
     $macroOut = Join-Path $evidence "$name.mac"
     $logOut = Join-Path $evidence "$name.log"
-    $text = Get-Content -LiteralPath $template -Raw -Encoding UTF8
-    if (-not $Anchor -and $text.Contains('{{WORLD_ANCHOR}}')) { $problems.Add("第 $n 步 ${path}：宏里用了 {{WORLD_ANCHOR}}，但副本 $Copy 没有登记世界锚点（用 -Anchor 给一个生产元素的名字，或者在宏里按名字导航）") }
-    $text = $text.Replace('{{LOG_PATH}}', ($logOut -replace '\\', '/')).Replace('{{WORLD_ANCHOR}}', "$Anchor`nOWNER")
+    $templateText = Get-Content -LiteralPath $template -Raw -Encoding UTF8
+    $effectiveAllowMultiSave = [bool]$AllowMultiSave -or $allowMultiSaveStep
+    if ($Target) {
+        $contractMode = if ($module -eq 'adm.exe') { 'admin' } else { 'design' }
+        foreach ($cp in (Test-PortableMacroContract -TemplateText $templateText -Label "第 $n 步 $path" -Mode $contractMode -AllowMultiSave:$effectiveAllowMultiSave -AllowSessionRewrite:$AllowSessionRewrite -NoDoneMarker:$NoDoneMarker)) {
+            $problems.Add($cp)
+        }
+    }
+    $text = $templateText
+    if (-not $Target) {
+        if (-not $Anchor -and $text.Contains('{{WORLD_ANCHOR}}')) { $problems.Add("第 $n 步 ${path}：宏里用了 {{WORLD_ANCHOR}}，但副本 $Copy 没有登记世界锚点（用 -Anchor 给一个生产元素的名字，或者在宏里按名字导航）") }
+        $text = $text.Replace('{{WORLD_ANCHOR}}', "$Anchor`nOWNER")
+    }
+    $text = $text.Replace('{{LOG_PATH}}', ($logOut -replace '\\', '/'))
     foreach ($k in $vars.Keys) { $text = $text.Replace('{{' + $k + '}}', [string]$vars[$k]) }
     $left = @($text -split "`n" | Where-Object { $_ -match '\{\{' })
     if ($left.Count) { $problems.Add("第 $n 步 ${path}：还有没渲染的占位符（用 -Var 给）：$(($left | ForEach-Object { $_.Trim() }) -join ' | ')") }
     $bare = @($text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('--') })
+    if ($Target) {
+        foreach ($bLine in $bare) {
+            if ($bLine -match '^(?:NEW\s+[A-Z0-9_]+\s+|NAME\s+)(/\S+)') {
+                $elemName = $Matches[1]
+                if ($elemName.Length -gt 50) {
+                    $problems.Add("第 $n 步 ${path}：[name_too_long] 渲染后元素名超过 E3D 50 字符上限 ($($elemName.Length)): $elemName")
+                }
+            }
+        }
+    }
     $saves = @($bare | Where-Object { $_ -match '^(SAVEWORK\b|SAVE\s+WORK\b)' }).Count
     if ($DryRun) {
         $text = [regex]::Replace($text, '(?im)^[ \t]*(SAVEWORK\b|SAVE[ \t]+WORK\b).*$', '$$P DRYRUN-SAVEWORK-SKIPPED')
         if ($text -notmatch '(?im)^[ \t]*ONERROR[ \t]+CONTINUE\b') { $text = "ONERROR CONTINUE`n" + $text }
     }
-    if (@($bare | Where-Object { $_ -match '^(QUIT|FINISH)\b' }).Count) { $problems.Add("第 $n 步 ${path}：不得自带 QUIT / FINISH，会话由驱动器收尾") }
+    if ($module -eq 'adm.exe') {
+        if (@($bare | Where-Object { $_ -match '^QUIT\b' }).Count) { $problems.Add("第 $n 步 ${path}：ADMIN 宏不得自带 QUIT") }
+    }
+    elseif (@($bare | Where-Object { $_ -match '^(QUIT|FINISH)\b' }).Count) { $problems.Add("第 $n 步 ${path}：不得自带 QUIT / FINISH，会话由驱动器收尾") }
     if (-not $AllowSessionRewrite -and @($bare | Where-Object { $_ -match '^(MERGE|PURGE|COMPACT)\b' }).Count) { $problems.Add("第 $n 步 ${path}：含 MERGE / PURGE / COMPACT，会改写会话链（确实要测就加 -AllowSessionRewrite，并先在 requests 里说一声）") }
-    if ($saves -gt 1 -and -not $AllowMultiSave) { $problems.Add("第 $n 步 ${path}：SAVEWORK 有 $saves 句；一份宏一次存盘（要多次就拆成几份，或加 -AllowMultiSave）") }
+    if ($saves -gt 1 -and -not $effectiveAllowMultiSave) { $problems.Add("第 $n 步 ${path}：SAVEWORK 有 $saves 句；一份宏一次存盘（要多次就拆成几份，或加 -AllowMultiSave / multisave:）") }
     $opens = @($bare | Where-Object { $_ -match '^ALPHA\s+LOG\s+"' }).Count
     $closes = @($bare | Where-Object { $_ -match '^ALPHA\s+LOG\s+END\b' }).Count
     if ($opens -lt 1 -or $opens -ne $closes) { $problems.Add("第 $n 步 ${path}：ALPHA LOG 没成对（开 $opens 关 $closes）；不闭合整段日志不落盘") }
@@ -286,20 +516,35 @@ foreach ($spec in $steps) {
     $nonAscii = @($bare | Where-Object { $_ -match '[^\x00-\x7F]' }).Count
     if ($nonAscii) { Write-Host "提醒：第 $n 步 $path 的非注释行里有 $nonAscii 行带非 ASCII 字符；E3D 怎么读它的编码没有验证过" }
     Write-Utf8NoBom $macroOut (($text -replace "`r`n", "`n").TrimEnd() + "`n")
+    if ($allowNoopSavework -and $saves -eq 0) { $problems.Add("第 $n 步 ${path}：加了 noop: 但宏里没有 SAVEWORK（noop: 只允许用于写步）") }
+    if ($allowNoopSavework -and $targets.Count -ne 1) { $problems.Add("第 $n 步 ${path}：noop: 仅允许单目标库写步，不支持多库（当前目标库：$($targets -join '+')）") }
+    if ($allowMultiSaveStep -and $saves -lt 2) { $problems.Add("第 $n 步 ${path}：加了 multisave: 但宏里 SAVEWORK 只有 $saves 句（至少需要 2 句）") }
     $kind = if ($saves -gt 0 -and -not $DryRun) { 'write' } else { 'probe' }
-    if ($kind -eq 'write' -and -not $targets.Count) { $problems.Add("第 $n 步 ${path}：这是写步，但没说 SAVEWORK 落在哪个库；副本 $Copy 没有缺省主库，步要写成 宏.mac@库号") }
-    $plan.Add([pscustomobject]@{ index = $n; spec = $spec; kind = $kind; macro = $macroOut; log = $logOut; marker = $doneMarker; dbs = $targets; rvm = $null; element = $null })
+    if ($kind -eq 'write' -and -not $targets.Count) { $problems.Add("第 $n 步 ${path}：这是写步，但没说 SAVEWORK 落在哪个库；$Copy 没有缺省主库，步要写成 宏.mac@库号") }
+    $stepPhase = Resolve-SuiteStepPhase -ExplicitPhase $explicitPhase -Kind $kind -Spec $spec
+    $plan.Add([pscustomobject]@{ index = $n; spec = $spec; kind = $kind; phase = $stepPhase; macro = $macroOut; log = $logOut; marker = $doneMarker; dbs = [string[]]@($targets); rvm = $null; element = $null; module = $module; revert_to = 0; allow_noop_savework = $allowNoopSavework; allow_multi_save = $allowMultiSaveStep })
 }
 if ($problems.Count) {
     $problems | ForEach-Object { Write-Host "静态审不过：$_" }
     Stop-With 2 "整批不跑（$($problems.Count) 处）。渲染出来的宏在 $evidence"
 }
+$hasAdminInit = ($targetMode -eq 'dedicated' -and @($plan | Where-Object { $_.module -eq 'adm.exe' -and $_.phase -in @('init', 'admin') }).Count -gt 0)
+$isReadOnlyDedicatedProbe = ($targetMode -eq 'dedicated' -and $plan.Count -gt 0 -and @($plan | Where-Object { $_.kind -ne 'probe' -or $_.module -eq 'adm.exe' }).Count -eq 0)
+$allowMissingDedicated = $hasAdminInit -or $isReadOnlyDedicatedProbe
 $watch = @{}
-foreach ($k in $dbFiles.Keys) { $watch[$k] = Get-DbFile $k }
-foreach ($p in $plan) { foreach ($d in $p.dbs) { [void](Get-DbFile $d) } }
-Write-Host "副本 $Copy = $root（项目 $projectCode，MDB $Mdb）；证据 $evidence"
-foreach ($p in $plan) { Write-Host ('  {0,2}. {1,-6} 库 {2,-10} {3}' -f $p.index, $p.kind, ($p.dbs -join '+'), $p.spec) }
-if ($CheckOnly) { Stop-With 0 "-CheckOnly：静态审过了，没有开 E3D。渲染出来的宏在 $evidence" }
+foreach ($k in @($dbFiles.Keys)) { $watch[$k] = Get-DbFile $k -AllowMissingDedicated:$allowMissingDedicated }
+foreach ($p in $plan) { foreach ($d in $p.dbs) { $watch[[string]$d] = Get-DbFile ([string]$d) -AllowMissingDedicated:$allowMissingDedicated } }
+Write-Host "目标[$targetMode] $Copy = $root（项目 $projectCode，MDB $Mdb）；证据 $evidence"
+foreach ($p in $plan) { Write-Host ('  {0,2}. {1,-8} {2,-6} 库 {3,-10} {4}' -f $p.index, $p.phase, $p.kind, ($p.dbs -join '+'), $p.spec) }
+if ($CheckOnly) {
+    $checkSummary = [ordered]@{
+        who = $Who; label = $Label; target_mode = $targetMode; target = $Copy; project = $projectCode; mdb = $Mdb
+        check_only = $true; always_run_teardown = [bool]$AlwaysRunTeardown; verdict = 'pass'; steps_planned = $plan.Count
+        steps = @($plan | ForEach-Object { [ordered]@{ index = $_.index; phase = $_.phase; kind = $_.kind; module = $_.module; dbs = @($_.dbs); spec = $_.spec; macro = $_.macro; allow_noop_savework = [bool]$_.allow_noop_savework; allow_multi_save = [bool]$_.allow_multi_save } })
+    }
+    Write-Utf8NoBom (Join-Path $evidence 'check-plan.json') ((ConvertTo-Json -InputObject $checkSummary -Depth 6) + "`n")
+    Stop-With 0 "-CheckOnly：静态审过了，没有开 E3D。渲染出来的宏在 $evidence"
+}
 
 # ── 等到能开会话 ─────────────────────────────────────────────────────────────────
 $lock = Join-Path $repo 'output\.e3d-session.lock'
@@ -314,7 +559,7 @@ $queueDir = Join-Path $repo 'output\.e3d-session.queue'
 [void](New-Item -ItemType Directory -Force -Path $queueDir)
 # 同一批（同一个人、同一个标签、步完全相同）已经在排队或在跑时，后来的这一次直接退出，不再排一遍：
 # 工具层偶尔会把同一条命令执行两遍，带相对位移的写步重复一遍会把库弄歪（requests\T1-02）。
-$batchKey = '{0}|{1}|{2}|{3}|{4}' -f $Who, $Label, $Copy, $Mdb, ($steps -join ',')
+$batchKey = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $Who, $Label, $targetMode, $Copy, $root, $Mdb, [bool]$DryRun, ($steps -join ',')
 $batchHash = [BitConverter]::ToString([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($batchKey))).Replace('-', '').Substring(0, 16)
 foreach ($other in (Get-ChildItem -LiteralPath $queueDir -Filter '*.ticket' -File -ErrorAction SilentlyContinue)) {
     $text = try { [IO.File]::ReadAllText($other.FullName) } catch { '' }
@@ -415,24 +660,69 @@ function Get-AllSesno { $h = [ordered]@{}; foreach ($k in ($watch.Keys | Sort-Ob
 $t0 = Get-Date
 $results = New-Object System.Collections.Generic.List[object]
 $journal = Join-Path $runsDir 'sessions.log'
-$originDir = if ($marker.PSObject.Properties['source']) { [string]$marker.source } else { '' }
+$originDir = if ($marker -and $marker.PSObject.Properties['source']) { [string]$marker.source } else { '' }
+$businessShaBefore = $null
+$businessShaAfter = $null
+$businessShaDiffs = @()
+$dedicatedExcludeDbnums = @()
+if ($targetMode -eq 'dedicated' -and $targetCtx -and $targetCtx.dedicated) {
+    $dedicatedExcludeDbnums += $targetCtx.dedicated.dbno
+    if ($targetCtx.has_dual_db -and $targetCtx.dedicated_secondary) {
+        $dedicatedExcludeDbnums += $targetCtx.dedicated_secondary.dbno
+    }
+    $businessShaBefore = Get-BusinessDbFileHashes -ProjectDir $projectDir -ProjectCode $projectCode -ExcludeDbnums $dedicatedExcludeDbnums
+}
+$listingRoot = if ($Target) { $projectDir } else { $root }
 $batchOk = $true
+$skipUntilTeardown = $false
+$teardownAfterFailure = $false
 try {
-    $before = Get-Listing $root
+    $before = Get-Listing $listingRoot
     Save-Listing $before (Join-Path $evidence 'files-before.tsv')
     $originBefore = Get-Listing $originDir
     foreach ($p in $plan) {
+        if ($skipUntilTeardown -and $p.phase -ne 'teardown') { continue }
+        if ($skipUntilTeardown -and $p.phase -eq 'teardown') { $teardownAfterFailure = $true }
         $stepDir = Join-Path $evidence ('{0:d2}-driver' -f $p.index)
         New-Item -ItemType Directory -Force -Path $stepDir | Out-Null
         $console = Join-Path $stepDir 'console.log'
+        if ($p.kind -eq 'write' -and -not $p.module) {
+            $allowMissingDb = ($p.phase -eq 'teardown' -and $targetMode -eq 'dedicated')
+            foreach ($d in @($p.dbs)) {
+                $watch[[string]$d] = Get-DbFile ([string]$d) -AllowMissingDedicated:$allowMissingDb
+            }
+            if ($allowMissingDb) {
+                $missingDbs = @($p.dbs | Where-Object { $f = $watch[[string]$_]; -not $f -or -not (Test-Path -LiteralPath $f -PathType Leaf) })
+                if ($missingDbs.Count -gt 0) {
+                    Write-Host "  teardown 跳过（专用库文件尚未建立 db=$($missingDbs -join ',')）：$($p.spec)"
+                    $results.Add([pscustomobject][ordered]@{
+                        index = $p.index; phase = $p.phase; spec = $p.spec; kind = $p.kind; module = $p.module; dbs = [string[]]@($p.dbs); verdict = 'skipped'
+                        reasons = @("dedicated db file not created: $($missingDbs -join ',')")
+                        warnings = @(); seconds = 0; exit = 0; e3d_exit = 0; crash_dumps_removed = 0; timed_out = $false; done_marker = $false; error_lines = 0
+                        sesno_before = $sesBefore; sesno_after = $sesBefore; refs = @{}; opened_project = ''; killed_leftover = 0; external_e3d = @()
+                        macro = $p.macro; log = $p.log; rvm = $p.rvm; snapshot = $null; element = $p.element; driver = $stepDir
+                    })
+                    continue
+                }
+            }
+        }
         $sesBefore = Get-AllSesno
-        $targetFile = if (@($p.dbs).Count) { $watch[[string]@($p.dbs)[0]] } else { $null }
+        $revertTo = 0
+        if ($p.kind -eq 'revert') {
+            $revertDb = [string]@($p.dbs)[0]
+            $revertTo = [int]$p.revert_to
+            if (-not $revertTo) {
+                $firstWrite = $results | Where-Object { $_.kind -eq 'write' -and @($_.dbs) -contains $revertDb } | Select-Object -First 1
+                if ($firstWrite -and $null -ne $firstWrite.sesno_before[$revertDb]) { $revertTo = [int]$firstWrite.sesno_before[$revertDb] }
+            }
+            Write-Utf8NoBom $p.macro (New-SuiteRevertMacro -Dbnum $revertDb -Sesno $revertTo -LogFile $p.log)
+        }
+        $targetFile = if (@($p.dbs).Count -and $watch.ContainsKey([string]@($p.dbs)[0])) { $watch[[string]@($p.dbs)[0]] } else { $null }
         $mdbArg = if ($ModuleArgs) { "$Mdb $ModuleArgs" } else { $Mdb }
         $l3Args = @('--check-driver', $p.macro, '--project-dir', $projectDir, '--e3d-project', $projectCode, '--e3d-mdb', $mdbArg, '--output', $stepDir)
-        if ($p.kind -eq 'write') { $l3Args += @('--target-db-file', $targetFile, '--aios-project', $projectName) }
+        if ($p.kind -eq 'write' -and $targetFile) { $l3Args += @('--target-db-file', $targetFile, '--aios-project', $projectName) }
         $psi = [Diagnostics.ProcessStartInfo]::new($l3Exe)
         foreach ($a in $l3Args) { $psi.ArgumentList.Add($a) }
-        # 驱动器把当前目录当仓根：证据（output/l3-suite/driver-*）落在这一步自己的目录里，不落进仓库
         $psi.WorkingDirectory = $stepDir
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
@@ -441,6 +731,14 @@ try {
         $psi.Environment['L3_E3D_INSTALL_DIR'] = $installDir
         $psi.Environment['L3_E3D_PROJECTS_DIR'] = $root
         $psi.Environment['L3_E3D_DRIVER'] = $launcher
+        if ($p.module) {
+            $psi.Environment['L3_E3D_INSTALL_DIR'] = $admInstallDir
+            $psi.Environment['L3_E3D_DRIVER'] = $admLauncher
+            foreach ($name in $admEnv.Keys) {
+                if ($admEnv[$name]) { $psi.Environment[$name] = $admEnv[$name] } else { [void]$psi.Environment.Remove($name) }
+            }
+            if (-not $psi.Environment.ContainsKey('E3D_MCP_DONE_GRACE_SECS')) { $psi.Environment['E3D_MCP_DONE_GRACE_SECS'] = '30' }
+        }
         $stepStart = Get-Date
         $timedOut = $false
         $out = [IO.FileStream]::new($console, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
@@ -500,7 +798,11 @@ try {
             $warnings.Add("检测到入口之外的 E3D 进程（未触碰）：$($externalE3dLabels -join '、')")
         }
         if ($timedOut) { $reasons.Add("超过 $TimeoutSecs 秒，已收掉") }
-        elseif ($rc -ne 0) { $reasons.Add("驱动器退出码 $rc") }
+        elseif ($rc -ne 0) {
+            $stderrText = if (Test-Path -LiteralPath "$console.stderr") { [string](Get-Content -LiteralPath "$console.stderr" -Raw -Encoding UTF8) } else { '' }
+            $noopAccepted = $p.allow_noop_savework -and (Test-AcceptedNoopSaveworkDriverResult -ExitCode $rc -EvidenceJsonPath (Join-Path $stepDir 'check-driver-evidence.json') -StderrText $stderrText)
+            if (-not $noopAccepted) { $reasons.Add("驱动器退出码 $rc") }
+        }
         # 不用「if 当表达式」赋值：日志只剩 BOM 时 Get-Content -Raw 给空串，经 if 表达式会变成 $null（requests\T2-02）
         $logText = ''
         if (Test-Path -LiteralPath $p.log) { $logText = [string](Get-Content -LiteralPath $p.log -Raw -Encoding UTF8) }
@@ -535,7 +837,7 @@ try {
         # 宏走完之后 E3D 退出时再崩不算数（这份安装常在进程收尾时以 0xC0000005 退出）：只在宏没走完时把它写进原因
         $markerSeen = $p.marker -and $logText.Contains([string]$p.marker)
         if ($p.marker -and -not $markerSeen) { $reasons.Add("宏日志里没有结束标记 $($p.marker)（宏中途停了$(if ($crashed -and $logText.Trim()) { '，E3D 以 0xC0000005 退出' })）") }
-        $errorLines = @($logText -split "`r?`n" | Where-Object { $_ -match '^\s*\(\d+,\s*\d+\)' })
+        $errorLines = @($logText -split "`r?`n" | Where-Object { $_ -match '^\s*(?:\(\d+,\s*\d+\)|Catalogue error\b)' })
         if ($errorLines.Count -and -not $AllowErrorLines) { $reasons.Add("宏日志里有 $($errorLines.Count) 行 E3D 报错，第一行：$($errorLines[0].Trim())") }
         # 名字 → refno：宏里相邻的 Q REF / Q NAME 在日志里是 `Ref =a/b` 紧跟 `Name /X`
         $refs = [ordered]@{}
@@ -548,15 +850,21 @@ try {
         }
         $moved = @($sesAfter.Keys | Where-Object { $null -ne $sesBefore[$_] -and $null -ne $sesAfter[$_] -and $sesAfter[$_] -gt $sesBefore[$_] })
         if ($p.kind -eq 'write') {
-            foreach ($d in $p.dbs) { if ($moved -notcontains $d) { $reasons.Add("库 $d 的会话号没前进（$($sesBefore[$d]) → $($sesAfter[$d])）：SAVEWORK 没落到它上面") } }
+            if (-not $p.allow_noop_savework) {
+                foreach ($d in $p.dbs) { if ($moved -notcontains $d) { $reasons.Add("库 $d 的会话号没前进（$($sesBefore[$d]) → $($sesAfter[$d])）：SAVEWORK 没落到它上面") } }
+            }
             $stray = @($moved | Where-Object { $p.dbs -notcontains $_ })
             if ($stray.Count) { $warnings.Add("没点名的库 $($stray -join '、') 的会话号也前进了（锚点错了会写进缺省库；一次存盘写两个库的步要写成 @库+库）") }
         }
         elseif ($DryRun -and $moved.Count) { $warnings.Add("试跑不存盘，但库 $($moved -join '、') 的会话号前进了（登录自己记的账；要是每次都这样就不是宏的事）") }
-        # 这次会话开的是哪份工程：启动脚本报出的项目目录的上一级必须带着同一份标记
         $projectLine = if ($driverLog) { Select-String -LiteralPath $driverLog.FullName -Pattern '^E3D project root:\s*(.+)$' | Select-Object -Last 1 } else { $null }
         $opened = if ($projectLine) { $projectLine.Matches[0].Groups[1].Value.Trim() } else { '' }
         if (-not $opened) { $reasons.Add('启动脚本没有报出项目目录，核不了这次会话开的是哪份工程') }
+        elseif ($Target) {
+            $normOpened = ([IO.Path]::GetFullPath($opened)).TrimEnd('\')
+            $normExpected = ([IO.Path]::GetFullPath($projectDir)).TrimEnd('\')
+            if ($normOpened -ine $normExpected) { $reasons.Add("启动脚本开的项目目录与目标不符：$opened（期望 $projectDir）") }
+        }
         else {
             $openedMarker = Join-Path (Split-Path -Parent $opened.TrimEnd('\')) '.private-copy.json'
             $same = (Test-Path -LiteralPath $openedMarker) -and ([IO.File]::ReadAllText($openedMarker) -ceq [IO.File]::ReadAllText($markerPath))
@@ -610,13 +918,28 @@ try {
         $notes = @($reasons) + @($warnings | ForEach-Object { "提醒：$_" })
         Write-Host ('  {0,2}. {1,-4} {2,-6} {3,4}s  {4}  {5}{6}' -f $p.index, $verdict, $p.kind, $secs, $sesNote, $p.spec, $(if ($notes.Count) { "`n        " + ($notes -join "`n        ") } else { '' }))
         $results.Add([pscustomobject][ordered]@{
-                index = $p.index; spec = $p.spec; kind = $p.kind; dbs = $p.dbs; verdict = $verdict; reasons = @($reasons); warnings = @($warnings)
+                index = $p.index; phase = $p.phase; spec = $p.spec; kind = $p.kind; module = $p.module; dbs = [string[]]@($p.dbs); verdict = $verdict; reasons = @($reasons); warnings = @($warnings)
                 seconds = $secs; exit = $rc; e3d_exit = $e3dExit; crash_dumps_removed = $dumpsRemoved; timed_out = $timedOut; done_marker = [bool]$markerSeen; error_lines = $errorLines.Count
                 sesno_before = $sesBefore; sesno_after = $sesAfter; refs = $refs; opened_project = $opened; killed_leftover = $killed; external_e3d = @($externalE3dLabels)
                 macro = $p.macro; log = $p.log; rvm = $p.rvm; snapshot = $snapshot; element = $p.element; driver = $stepDir
             })
         Add-Content -LiteralPath $journal -Encoding utf8 -Value ("{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}`t{7}s`t{8}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Who, $Label, $p.index, $p.kind, $verdict, $sesNote, $secs, $p.spec)
-        if ($verdict -ne 'pass') { $batchOk = $false; if (-not $ContinueOnFail) { Write-Host '  后面的步不跑：库里的状态已经不可信'; break } }
+        if ($verdict -ne 'pass') {
+            $batchOk = $false
+            if (-not $ContinueOnFail) {
+                if ($AlwaysRunTeardown) {
+                    if ($p.phase -ne 'teardown') {
+                        $skipUntilTeardown = $true
+                        Write-Host '  后面的非 teardown 步跳过，继续执行 teardown 清理现场'
+                    } else {
+                        Write-Host '  teardown 步失败，继续执行其余 teardown 清理现场'
+                    }
+                    continue
+                }
+                Write-Host '  后面的步不跑：库里的状态已经不可信'
+                break
+            }
+        }
     }
 }
 finally {
@@ -625,7 +948,7 @@ finally {
 }
 
 # ── 收尾：副本里哪些文件变了、来源目录动没动 ─────────────────────────────────────
-$after = Get-Listing $root
+$after = Get-Listing $listingRoot
 Save-Listing $after (Join-Path $evidence 'files-after.tsv')
 $grown = @(); $touched = 0; $added = @(); $removed = @()
 foreach ($k in $after.Keys) {
@@ -638,16 +961,44 @@ $originAfter = Get-Listing $originDir
 $originDiff = 0
 foreach ($k in $originAfter.Keys) { if (-not $originBefore.Contains($k) -or $originBefore[$k][0] -ne $originAfter[$k][0] -or $originBefore[$k][1] -ne $originAfter[$k][1]) { $originDiff++ } }
 foreach ($k in $originBefore.Keys) { if (-not $originAfter.Contains($k)) { $originDiff++ } }
+if ($targetMode -eq 'dedicated' -and $targetCtx -and $targetCtx.dedicated -and $null -ne $businessShaBefore) {
+    $businessShaAfter = Get-BusinessDbFileHashes -ProjectDir $projectDir -ProjectCode $projectCode -ExcludeDbnums $dedicatedExcludeDbnums
+    $businessShaDiffs = @(Compare-BusinessDbFileHashes -Before $businessShaBefore -After $businessShaAfter)
+    if ($businessShaDiffs.Count) {
+        $batchOk = $false
+        foreach ($d in $businessShaDiffs) { Write-Host "严重违约：$d" }
+    }
+}
+$hostSessionDeltas = [ordered]@{}
+$hostSessionWarnings = @()
+if ($targetMode -eq 'host' -and $results.Count) {
+    $firstStep = $results[0]
+    $lastStep = $results[$results.Count - 1]
+    foreach ($k in $firstStep.sesno_before.Keys) {
+        $b = $firstStep.sesno_before[$k]
+        $a = $lastStep.sesno_after[$k]
+        if ($null -ne $b -and $null -ne $a) {
+            $hostSessionDeltas[$k] = [int]$a - [int]$b
+            if ($targetCtx -and [int]$a -ge $targetCtx.host_session_warn_threshold) {
+                $hostSessionWarnings += "宿主库 $k 当前会话号 $a 已达告警阈值 $($targetCtx.host_session_warn_threshold)，建议切换专用库或刷新测试库副本"
+            }
+        }
+    }
+}
 $notRun = $plan.Count - $results.Count
 $summary = [ordered]@{
-    who = $Who; label = $Label; copy = $Copy; root = $root; project = $projectCode; mdb = $Mdb; dry_run = [bool]$DryRun
+    who = $Who; label = $Label; target_mode = $targetMode; copy = $Copy; root = $root; project = $projectCode; mdb = $Mdb; dry_run = [bool]$DryRun
     started = $t0.ToString('yyyy-MM-dd HH:mm:ss'); waited_minutes = $waited; seconds = [math]::Round(((Get-Date) - $t0).TotalSeconds)
     verdict = $(if ($batchOk -and -not $notRun) { 'pass' } else { 'fail' })
     steps_planned = $plan.Count; steps_run = $results.Count
     steps = @($results.ToArray())
     copy_files_resized = @($grown); copy_files_added = @($added); copy_files_removed = @($removed); copy_files_touched_only = $touched
     origin_listing_changes = $originDiff
+    business_db_sha256_mismatches = @($businessShaDiffs)
+    host_session_deltas = $hostSessionDeltas
+    host_session_warnings = @($hostSessionWarnings)
     lock_released = -not (Test-Path -LiteralPath $lock)
+    teardown_executed_after_failure = [bool]$teardownAfterFailure
     leftover_e3d = @(Get-E3dProcesses | ForEach-Object { $_.Name + ':' + $_.Id })
 }
 Write-Utf8NoBom (Join-Path $evidence 'result.json') ((ConvertTo-Json -InputObject $summary -Depth 8) + "`n")

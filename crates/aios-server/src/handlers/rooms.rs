@@ -502,6 +502,15 @@ pub async fn rooms_rebuild(
     ))
 }
 
+pub(crate) fn is_retryable_surreal_conflict_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("read or write conflict") || lower.contains("transaction can be retried")
+}
+
+pub(crate) fn is_retryable_surreal_conflict(error: &surrealdb::Error) -> bool {
+    is_retryable_surreal_conflict_message(&error.to_string())
+}
+
 // Explicit connection seam for isolated tests; production still passes SUL_DB.
 // 清边必须在同一笔里作废整库对齐承诺：边已全库归零，水位若还留着旧代号，
 // `library_alignment_owed` 只比代号就会判「不欠」，逐库重算失败 / 被跳过的库
@@ -511,24 +520,40 @@ pub(crate) async fn clear_room_rebuild_edges_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     running_receipt: &str,
 ) -> Result<aios_database::fast_model::room_reinit::ClearCounts, surrealdb::Error> {
+    const RETRY_DELAYS_MS: [u64; 4] = [50, 100, 200, 400];
+    let sql = format!(
+        "BEGIN TRANSACTION; \
+         LET $room_relate = (SELECT count() FROM room_relate GROUP ALL)[0].count ?? 0; \
+         LET $room_panel_relate = (SELECT count() FROM room_panel_relate GROUP ALL)[0].count ?? 0; \
+         LET $room_panel_anchor = (SELECT count() FROM room_panel_anchor GROUP ALL)[0].count ?? 0; \
+         LET $alignment_rows = (SELECT count() FROM dbnum_watermark WHERE model_room_generation != NONE GROUP ALL)[0].count ?? 0; \
+         DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; \
+         UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; \
+         UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE, resident_reference = NONE, {receipt}; \
+         RETURN {{ room_relate: $room_relate, room_panel_relate: $room_panel_relate, room_panel_anchor: $room_panel_anchor, alignment_rows: $alignment_rows }}; \
+         COMMIT TRANSACTION;",
+        receipt = aios_database::fast_model::room_reinit::receipt_assignment(running_receipt),
+    );
     // One request is not one transaction: failure of either invalidation must
     // roll back both edge deletes, otherwise old credentials can certify empty edges.
-    let mut response = db
-        .query(format!(
-            "BEGIN TRANSACTION; \
-             LET $room_relate = (SELECT count() FROM room_relate GROUP ALL)[0].count ?? 0; \
-             LET $room_panel_relate = (SELECT count() FROM room_panel_relate GROUP ALL)[0].count ?? 0; \
-             LET $room_panel_anchor = (SELECT count() FROM room_panel_anchor GROUP ALL)[0].count ?? 0; \
-             LET $alignment_rows = (SELECT count() FROM dbnum_watermark WHERE model_room_generation != NONE GROUP ALL)[0].count ?? 0; \
-             DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; \
-             UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; \
-             UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE, resident_reference = NONE, {receipt}; \
-             RETURN {{ room_relate: $room_relate, room_panel_relate: $room_panel_relate, room_panel_anchor: $room_panel_anchor, alignment_rows: $alignment_rows }}; \
-             COMMIT TRANSACTION;",
-            receipt = aios_database::fast_model::room_reinit::receipt_assignment(running_receipt),
-        ))
-        .await
-        .and_then(|response| response.check())?;
+    let mut response = {
+        let mut attempt = 0usize;
+        loop {
+            match db.query(&sql).await.and_then(|resp| resp.check()) {
+                Ok(resp) => break resp,
+                Err(error) if is_retryable_surreal_conflict(&error) && attempt < RETRY_DELAYS_MS.len() => {
+                    let delay_ms = RETRY_DELAYS_MS[attempt];
+                    attempt += 1;
+                    eprintln!(
+                        "[房间重建] 清边事务遇可重试写冲突（第 {attempt}/{} 次重试，等待 {delay_ms}ms）: {error}",
+                        RETRY_DELAYS_MS.len()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
         aios_database::fast_model::room_anchor_sync::invalidate_synced_generation();
     }
@@ -558,6 +583,9 @@ pub(crate) async fn run_rooms_rebuild(
     // S0：持开工前对齐的那把串行锁，直到新模型装上、状态翻过（S7）。拿到锁时排在前面的那一趟对齐已经走完——
     let refresh_guard = resident::hold_refresh_lock().await;
     ticket.reassert_loading();
+    // 等在飞的那一拍欠账清扫落定再进 S1/S3：清扫持 `DEBT_SWEEP_TICK_LOCK` 且不持 `refresh_lock`，
+    // 排空后既不会与 `clear_room_rebuild_edges_on` 发生 OCC 写冲突，也不会在新状态翻成 loading 后继续误扫记失败。
+    aios_database::data_interface::room_recompute::wait_for_debt_sweep_idle().await;
 
     // S1：逐库清单在库里的三路来源必须在**清理之前**读齐：清理那一笔会把水位行整表改写、把
     // `room_update_record` 清空，之后再想枚举「哪些库有过房间 / 有过模型」就晚了。任何一路读不出来就此中止

@@ -1,0 +1,15 @@
+-- 登记: A3-bpfitt-bfori-change（CT-A3；全仓唯一 BFORI 位姿属性实证，规约 R-P-2：BFORI MUST NOT 进刚体便宜路径）
+-- 语义: 仅修改 BPFITT {{RUN_PREFIX}}-T5-P4-BF1 的 BFORI（Y is N and Z is U -> Y is E and Z is U），不动 POS/ORI。
+-- expected_net: modified | restore 搭档: ida_gaps/bpfitt_bfori_restore.mac | 前置: ida_gaps/setup_p4.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-BFORI-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P4-BF1
+Q REF
+Q NAME
+Q TYPE
+Q BFORI
+BFORI Y is E and Z is U
+Q BFORI
+SAVEWORK 'AIOS suite T5 ida_gaps/bpfitt_bfori apply: BPFITT BFORI Y is N -> Y is E'
+$P PORTABLE-CASE-T5-BFORI-APPLY-DONE
+ALPHA LOG END

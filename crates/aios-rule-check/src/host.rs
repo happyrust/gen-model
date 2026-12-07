@@ -96,7 +96,10 @@ pub(crate) mod test_support {
 
     impl RuleCheckHost for InMemoryRuleCheckHost {
         fn spatial_tree_state(&self) -> (String, bool) {
-            (format!("{:?}", self.tree_status), self.tree_status.is_ready())
+            (
+                self.tree_status.as_str().to_string(),
+                self.tree_status.is_ready(),
+            )
         }
 
         fn spatial_tree_status(&self) -> SpatialTreeState {

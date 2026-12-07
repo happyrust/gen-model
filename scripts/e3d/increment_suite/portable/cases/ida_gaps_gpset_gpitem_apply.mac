@@ -1,0 +1,18 @@
+-- 登记: A13-gpset-gpitem-secondary（CT-A13；现代 E3D 二级层级 GPWL->GPSET->GPITEM(SITEM) 成员增删实测）
+-- 语义: 在 GPSET {{RUN_PREFIX}}-T5-P5-GPSET1 下新建 GPITEM {{RUN_PREFIX}}-T5-P5-GPI1 并设 SITEM 指向 {{RUN_PREFIX}}-T5-P5-EQ1，验证几何零变化。
+-- expected_net: modified | restore 搭档: ida_gaps/gpset_gpitem_restore.mac | 前置: ida_gaps/setup_p5.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-GPSET-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P5-GPSET1
+Q REF
+Q NAME
+NEW GPITEM {{RUN_PREFIX}}-T5-P5-GPI1
+SITEM {{RUN_PREFIX}}-T5-P5-EQ1
+Q REF
+Q NAME
+{{RUN_PREFIX}}-T5-P5-GPSET1
+Q SMEMB
+Q SEXPND
+SAVEWORK 'AIOS suite T5 ida_gaps/gpset_gpitem apply: GPSET1 add GPITEM GPI1 -> EQ1'
+$P PORTABLE-CASE-T5-GPSET-APPLY-DONE
+ALPHA LOG END

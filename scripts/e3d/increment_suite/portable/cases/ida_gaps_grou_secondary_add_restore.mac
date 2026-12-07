@@ -1,0 +1,11 @@
+-- restore 搭档: ida_gaps/grou_secondary_add_apply.mac | 从 GROU1 次级列表移除 EQ1 与 B2
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-GROU-ADD-RESTORE-ALIVE
+{{RUN_PREFIX}}-T5-P5-GROU1
+GREM {{RUN_PREFIX}}-T5-P5-EQ1
+GREM {{RUN_PREFIX}}-T5-P5-B2
+Q MEM
+Q SMEMB
+SAVEWORK 'AIOS suite T5 ida_gaps/grou_secondary_add restore: GROU1 GREM EQ1 & B2'
+$P PORTABLE-CASE-T5-GROU-ADD-RESTORE-DONE
+ALPHA LOG END

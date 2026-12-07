@@ -185,16 +185,44 @@ class GateIndex:
 
     def __init__(self, repo: Path = REPO) -> None:
         self.repo = repo
-        self.lib_tests: dict[str, bool] = {}
-        src_dir = repo / "src"
-        if src_dir.is_dir():
+        self.lib_tests: dict[str, tuple[bool, bool]] = {}
+        workflow = repo / ".github" / "workflows" / "windows-tests.yml"
+        if workflow.is_file():
+            wf_text = workflow.read_text(encoding="utf-8", errors="replace")
+            wf_clean = "\n".join(line.split("#", 1)[0] for line in wf_text.splitlines())
+            self.ci_test_targets: set[str] | None = set(
+                re.findall(r"--test\s+([A-Za-z0-9_]+)", wf_clean)
+            )
+            self.ci_lib_crates: set[str] | None = set(
+                re.findall(r"-p\s+([A-Za-z0-9_-]+)\s+--lib\b", wf_clean)
+            )
+        else:
+            self.ci_test_targets = None
+            self.ci_lib_crates = None
+
+        scan_crates: list[tuple[str, Path]] = [("aios-database", repo / "src")]
+        crates_dir = repo / "crates"
+        if crates_dir.is_dir():
+            for crate_dir in sorted(crates_dir.iterdir()):
+                if crate_dir.is_dir():
+                    scan_crates.append((crate_dir.name, crate_dir / "src"))
+        for crate_name, src_dir in scan_crates:
+            if not src_dir.is_dir():
+                continue
+            crate_in_ci = (self.ci_lib_crates is None) or (crate_name in self.ci_lib_crates)
             for path in src_dir.rglob("*.rs"):
                 try:
                     text = path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
                 for name, ignored in _scan_rust_test_fns(text).items():
-                    self.lib_tests[name] = self.lib_tests.get(name, True) and ignored
+                    prev = self.lib_tests.get(name)
+                    if prev is None:
+                        self.lib_tests[name] = (ignored, crate_in_ci and not ignored)
+                    else:
+                        merged_ignored = prev[0] and ignored
+                        merged_in_ci = prev[1] or (crate_in_ci and not ignored)
+                        self.lib_tests[name] = (merged_ignored, merged_in_ci)
         self._test_file_cache: dict[str, str] = {}
 
     def _classify_test_file(self, target: str) -> str:
@@ -205,12 +233,9 @@ class GateIndex:
             gate = "unresolved"
         else:
             fns = _scan_rust_test_fns(path.read_text(encoding="utf-8", errors="replace"))
-            if not fns:
-                gate = "ci"
-            elif any(not ignored for ignored in fns.values()):
-                gate = "ci"
-            else:
-                gate = "local_real"
+            has_active = (not fns) or any(not ignored for ignored in fns.values())
+            in_ci = (self.ci_test_targets is None) or (target in self.ci_test_targets)
+            gate = "ci" if (has_active and in_ci) else "local_real"
         self._test_file_cache[target] = gate
         return gate
 
@@ -219,10 +244,11 @@ class GateIndex:
             return "unresolved"
         kind, target = reference.split(":", 1)
         if kind in ("lib", "matrix"):
-            ignored = self.lib_tests.get(target)
-            if ignored is None:
+            info = self.lib_tests.get(target)
+            if info is None:
                 return "unresolved"
-            return "local_real" if ignored else "ci"
+            _ignored, in_ci = info
+            return "ci" if in_ci else "local_real"
         if kind == "test":
             return self._classify_test_file(target)
         if kind == "replay":

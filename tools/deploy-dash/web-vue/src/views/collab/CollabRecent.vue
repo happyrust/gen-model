@@ -33,6 +33,7 @@ const r = computed(() => {
       word: collabInboxWord(it),
       retry: !!(it.state === 'dead' && it.id),
       memberKey: row.entry.key as string,
+      toName: (row.entry.member.location || '') as string,
       id: String(it.id || '')
     };
   });
@@ -43,6 +44,6 @@ const r = computed(() => {
 <template>
   <div class="ct-card-head"><h3 class="ct-card-title">最近同步</h3></div>
   <p v-if="r.empty" class="empty-cell">{{ r.empty }}</p>
-  <div v-else class="ct-recent-list"><div v-for="(row, i) in r.rows" :key="i" class="ct-recent-row" :class="{ 'ct-recent-row-dead': row.dead }"><div class="ct-recent-meta">{{ row.clock }}</div><div class="ct-recent-route">{{ row.route }}<div class="card-note">{{ row.fromTo }}</div></div><div class="ct-recent-meta"><CollabPill :tone="row.word.cls" :text="row.word.text" /><button v-if="row.retry" type="button" class="btn-sm" data-collab-act="retry-inbox" :data-member="row.memberKey" :data-inbox-id="row.id">重试</button></div></div></div>
+  <div v-else class="ct-recent-list"><div v-for="(row, i) in r.rows" :key="i" class="ct-recent-row" :class="{ 'ct-recent-row-dead': row.dead }"><div class="ct-recent-meta">{{ row.clock }}</div><div class="ct-recent-route">{{ row.route }}<div class="card-note">{{ row.fromTo }}</div></div><div class="ct-recent-meta"><CollabPill :tone="row.word.cls" :text="row.word.text" /><button v-if="row.retry" type="button" class="btn-sm" data-collab-act="retry-inbox" :data-member="row.memberKey" :data-inbox-id="row.id">重试</button><button type="button" class="btn-sm" data-collab-act="history" :data-member="row.memberKey" :aria-label="'查看 ' + row.toName + ' 的同步记录'">记录</button></div></div></div>
   <p class="card-note ct-foot-note">待处理 {{ r.totals.pending }} · 死信 {{ r.totals.dead }} · 已完成 {{ r.totals.done }} · 各成员最近 15 条</p>
 </template>

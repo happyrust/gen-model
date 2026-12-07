@@ -1,0 +1,33 @@
+-- 登记: D7-fixing-delete-auto-prune（CT-D7 / CT-S3 / CT-D5；Core3D.dll descases/VDESDL 0x101F1B24）
+-- 语义: 删除 GENSEC->JLDATU->PLDATU 下的唯一子件 FIXING，触发 E3D 同会话自动 ELDEL 清掉变空的 PLDATU / JLDATU；
+--   验证宿主 GENSEC 与被接横杆 GE1 同步重算、且库上无残留孤儿行。
+-- expected_net: deleted | restore 搭档: ida_gaps/fixing_prune_restore.mac | 前置: ida_gaps/setup.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-FIXING-PRUNE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-PRUNE-FR1-GE2
+Q REF
+Q NAME
+Q MEMB
+{{RUN_PREFIX}}-T5-PRUNE-FR1-GE2-JL1
+Q REF
+Q NAME
+Q MEMB
+{{RUN_PREFIX}}-T5-PRUNE-FR1-GE2-JL1-PL1
+Q REF
+Q NAME
+Q MEMB
+{{RUN_PREFIX}}-T5-PR-FI1
+Q REF
+Q NAME
+Q CREF
+DELETE FIXING
+{{RUN_PREFIX}}-T5-PRUNE-FR1-GE2
+Q MEMB
+{{RUN_PREFIX}}-T5-PRUNE-FR1-GE1
+Q REF
+Q NAME
+Q JOIS
+Q CUTL
+SAVEWORK 'AIOS suite T5 ida_gaps/fixing_prune apply: DELETE FIXING triggering VDESDL empty datum auto-delete'
+$P PORTABLE-CASE-T5-FIXING-PRUNE-APPLY-DONE
+ALPHA LOG END

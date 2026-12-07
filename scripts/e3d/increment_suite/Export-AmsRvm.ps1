@@ -1,6 +1,7 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [string]$ProjectDir = 'D:\AVEVA\Projects\E3D3.1\AvevaMarineSample',
+    [string]$ProjectDir = '',
+    [string]$ForbiddenSource = 'D:\AVEVA\Projects\E3D3.1',
     [string]$DbFile = '',
     [int]$Dbnum = 8000,
     [string]$Element = '/1-LNR-Q005-PJ',
@@ -17,7 +18,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 . (Join-Path $repo 'scripts\e3d\LinkageE3dCommon.ps1')
+$ProjectDir = Assert-IsolatedProjectDir -ProjectDir $ProjectDir -ForbiddenSource $ForbiddenSource -ScriptName 'Export-AmsRvm.ps1'
+Write-Warning 'Export-AmsRvm.ps1 已弃用；请改用 scripts/e3d/increment_suite/Export-SuiteRvmTruth.ps1 或 Invoke-SuiteMacro.ps1 -Target <name> export:...。'
 if (-not $DbFile) { $DbFile = Join-Path $ProjectDir ("ams000\ams{0}_0001" -f $Dbnum) }
+$DbFile = Assert-IsolatedDbFile -DbFile $DbFile -ForbiddenSource $ForbiddenSource -ScriptName 'Export-AmsRvm.ps1'
 if (-not $ProjectEvar) { $ProjectEvar = Join-Path $ProjectDir 'evarsAvevaMarineSample.bat' }
 if (-not $Output) { $Output = Join-Path $repo ("output\ams-increment-in-place\rvm-{0}" -f (Get-Date -Format 'yyyyMMdd-HHmmss')) }
 New-Item -ItemType Directory -Force -Path $Output | Out-Null

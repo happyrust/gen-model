@@ -1,0 +1,111 @@
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-INIT-DEDICATED-ADMIN-ALIVE
+!ptAdminOk = TRUE
+!ptDbExists = FALSE
+!ptDbs = DBS
+DO !ptI INDICES !ptDbs
+  !ptDb = !ptDbs[!ptI]
+  !ptName = ''
+  !ptName = !ptDb.name
+  HANDLE ANY
+    !ptName = ''
+  ENDHANDLE
+  IF (!ptName EQ '{{DB_TEAM}}/{{DB_NAME}}') THEN
+    !ptDbExists = TRUE
+  ENDIF
+ENDDO
+IF (NOT !ptDbExists) THEN
+  CREATE TEAM {{DB_TEAM}}
+  HANDLE ANY
+    $P PORTABLE-ADMIN-TEAM-INFO $!!ERROR.TEXT
+  ENDHANDLE
+  CREATE DB {{DB_TEAM}}/{{DB_NAME}} DESI ACCESS Multiwrite CLAIM IMPLICIT DBNO {{DB_NO}}
+  HANDLE ANY
+    !ptAdminOk = FALSE
+    $P PORTABLE-ADMIN-CREATE-ERROR $!!ERROR.TEXT
+  ENDHANDLE
+ELSE
+  $P PORTABLE-ADMIN-DB-ALREADY-EXISTS {{DB_TEAM}}/{{DB_NAME}}
+ENDIF
+!ptMdbCreated = FALSE
+IF (!ptAdminOk) THEN
+  SET MDB {{MDB_NAME}}
+  HANDLE ANY
+    IF (MATCHWILD('{{MDB_NAME}}', '/AIOSPT*')) THEN
+      CREATE MDB {{MDB_NAME}} DESCRIPTION |AIOS portable isolated test MDB|
+      HANDLE ANY
+        !ptAdminOk = FALSE
+        $P PORTABLE-ADMIN-CREATE-MDB-ERROR $!!ERROR.TEXT
+      ELSEHANDLE NONE
+        !ptMdbCreated = TRUE
+        SET MDB {{MDB_NAME}}
+        HANDLE ANY
+          !ptAdminOk = FALSE
+          $P PORTABLE-ADMIN-SET-MDB-ERROR $!!ERROR.TEXT
+        ENDHANDLE
+      ENDHANDLE
+    ELSE
+      !ptAdminOk = FALSE
+      $P PORTABLE-ADMIN-SET-MDB-ERROR $!!ERROR.TEXT
+    ENDIF
+  ENDHANDLE
+ENDIF
+IF (!ptAdminOk) THEN
+  ADD {{DB_TEAM}}/{{DB_NAME}}
+  HANDLE ANY
+    IF (NOT !ptDbExists) THEN
+      !ptAdminOk = FALSE
+      $P PORTABLE-ADMIN-ADD-ERROR $!!ERROR.TEXT
+    ELSE
+      $P PORTABLE-ADMIN-ADD-INFO $!!ERROR.TEXT
+    ENDIF
+  ENDHANDLE
+ENDIF
+IF (!ptAdminOk) THEN
+  CURRENT {{DB_TEAM}}/{{DB_NAME}} 1
+  HANDLE ANY
+    IF (NOT !ptDbExists) THEN
+      !ptAdminOk = FALSE
+      $P PORTABLE-ADMIN-CURRENT-ERROR $!!ERROR.TEXT
+    ELSE
+      $P PORTABLE-ADMIN-CURRENT-INFO $!!ERROR.TEXT
+    ENDIF
+  ELSEHANDLE NONE
+    $P PORTABLE-ADMIN-CURRENT-OK {{DB_TEAM}}/{{DB_NAME}}
+  ENDHANDLE
+ENDIF
+IF (!ptAdminOk AND !ptMdbCreated) THEN
+  !ptCurPos = 1
+  DO !ptJ INDICES !ptDbs
+    !ptRefDb = !ptDbs[!ptJ]
+    !ptRefType = ''
+    !ptRefType = !ptRefDb.type
+    HANDLE ANY
+      !ptRefType = ''
+    ENDHANDLE
+    IF (!ptRefType EQ 'CATA' OR !ptRefType EQ 'DICT' OR !ptRefType EQ 'PROP') THEN
+      !ptRefName = ''
+      !ptRefName = !ptRefDb.name
+      HANDLE ANY
+        !ptRefName = ''
+      ENDHANDLE
+      IF (!ptRefName NEQ '') THEN
+        ADD $!ptRefName
+        HANDLE ANY
+          SKIP
+        ENDHANDLE
+        !ptCurPos = !ptCurPos + 1
+        CURRENT $!ptRefName $!ptCurPos
+        HANDLE ANY
+          SKIP
+        ENDHANDLE
+      ENDIF
+    ENDIF
+  ENDDO
+  $P PORTABLE-ADMIN-ISOLATED-MDB-READY {{MDB_NAME}} REF_DBS=$!ptCurPos
+ENDIF
+IF (!ptAdminOk) THEN
+  $P PORTABLE-INIT-DEDICATED-ADMIN-DONE
+ENDIF
+ALPHA LOG END

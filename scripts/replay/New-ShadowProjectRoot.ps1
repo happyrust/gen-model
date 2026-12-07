@@ -31,7 +31,9 @@ param(
     # 相对 Source 的路径；这些文件不链接，留给 replay-init。缺省从用例 json 推导。
     [string[]]$Replayed = @(),
     # 推导 -Replayed 用的用例目录。
-    [string]$CasesDir = (Join-Path $PSScriptRoot '..\..\tests\increment_replay\cases')
+    [string]$CasesDir = (Join-Path $PSScriptRoot '..\..\tests\increment_replay\cases'),
+    # 保留被回放文件为指向源工程的只读硬链接（由 increment_replay::ShadowFileRestoreGuard 在单条用例前后备份/复原，避免未参测库缺席导致房间面板缺失）。
+    [switch]$KeepReplayedLinked
 )
 
 $ErrorActionPreference = 'Stop'
@@ -102,19 +104,21 @@ Get-ChildItem -LiteralPath $mainSrc -Directory | Where-Object { $_.Name -ne $DbD
     if ((New-JunctionIfMissing (Join-Path $mainDst $_.Name) $_.FullName) -eq 'junction') { $summary.junctions++ }
 }
 
-# 3. DbDir：逐文件硬链接，被回放的文件留空；上次留下的独立文件（不是硬链接）删掉重链。
+# 3. DbDir：逐文件硬链接，被回放的文件留空（除非 -KeepReplayedLinked 或 sys 库）；上次留下的独立文件/备份清理重链。
 $dbSrc = Join-Path $mainSrc $DbDir
 $dbDst = Join-Path $mainDst $DbDir
 New-Item -ItemType Directory -Force -Path $dbDst | Out-Null
+Get-ChildItem -LiteralPath $dbDst -Filter '*.replay-backup-*' -File -ErrorAction SilentlyContinue | Remove-Item -Force
 Get-ChildItem -LiteralPath $dbSrc -File | ForEach-Object {
     $dest = Join-Path $dbDst $_.Name
     $isSysFile = $_.Name -imatch '^[a-z0-9]+sys$'
-    if (($replayedFull -contains $_.FullName) -and -not $isSysFile) {
+    $keepLinked = $KeepReplayedLinked.IsPresent -or $isSysFile
+    if (($replayedFull -contains $_.FullName) -and -not $keepLinked) {
         $summary.left_for_replay += $dest
         if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
         return
     }
-    if (($replayedFull -contains $_.FullName) -and $isSysFile) {
+    if (($replayedFull -contains $_.FullName) -and $keepLinked) {
         $summary.sys_kept_linked += $dest
     }
     if (Test-Path -LiteralPath $dest) {

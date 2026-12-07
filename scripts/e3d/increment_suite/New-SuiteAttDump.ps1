@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     从 PML 侧生成 rvm_verify 能吃的 ATT 文件，把 RVM 成员的 refno 身份补齐。
 
@@ -50,6 +50,7 @@ param(
     [string]$Element = '/AIOS-SUITE-8000',
     [Parameter(Mandatory)][string]$OutFile,
     [string]$IsolatedProjectsDir = 'E:\reverse\e3d\replay-src\E3D3.1',
+    [string]$Source = 'D:\AVEVA\Projects\E3D3.1',
     [string]$MainProject = 'AvevaMarineSample',
     [string]$DbFile = 'AvevaMarineSample\ams000\ams8000_0001',
     [string]$L3Exe = 'D:\Rust\target\debug\l3_suite.exe',
@@ -62,6 +63,14 @@ $ErrorActionPreference = 'Stop'
 $suiteDir = $PSScriptRoot
 $repo = (Resolve-Path -LiteralPath (Join-Path $suiteDir '..\..\..')).Path
 . (Join-Path $suiteDir '..\LinkageE3dCommon.ps1')
+$IsolatedProjectsDir = Assert-IsolatedProjects $IsolatedProjectsDir $Source
+if ([string]::IsNullOrWhiteSpace($MainProject) -or $MainProject -match '[\\/]|^\.\.?$' -or $MainProject -match ':') {
+    throw "New-SuiteAttDump.ps1: -MainProject 不能包含路径分隔符或相对跳转：$MainProject"
+}
+$mainProjectDir = Format-CanonicalLocalPath (Join-Path $IsolatedProjectsDir $MainProject) -RequireValidSyntax
+if (-not (Test-PathIsWithinOrEqual -Candidate $mainProjectDir -Ancestor $IsolatedProjectsDir)) {
+    throw "New-SuiteAttDump.ps1: 解析后的项目目录越出了隔离根目录：$mainProjectDir"
+}
 
 if (-not $EvidenceDir) {
     $EvidenceDir = Join-Path (Split-Path -Parent $OutFile) 'att-dump'
@@ -95,8 +104,10 @@ ALPHA LOG END
 Set-Content -LiteralPath $macroPath -Value $macro -Encoding ascii
 
 # DbFile 已含项目名（AvevaMarineSample\ams000\ams8000_0001），不要再前置 MainProject。
-$workFile = Join-Path $IsolatedProjectsDir $DbFile
-if (-not (Test-Path -LiteralPath $workFile)) { throw "隔离副本里没有目标库：$workFile" }
+$workFile = Assert-IsolatedDbFile -DbFile (Join-Path $IsolatedProjectsDir $DbFile) -ForbiddenSource $Source -ScriptName 'New-SuiteAttDump.ps1'
+if (-not (Test-PathIsWithinOrEqual -Candidate $workFile -Ancestor $IsolatedProjectsDir)) {
+    throw "New-SuiteAttDump.ps1: 目标库文件越出了隔离根目录（不允许通过 -DbFile 跳出）：$workFile"
+}
 
 # 走现成封装：它负责设 L3_E3D_PROJECTS_DIR、切到仓根、传 --project-dir <ProjectsDir>\<MainProject>。
 # 手拼 l3_suite 参数会在 --project-dir 上踩坑（要的是项目子目录，不是 ProjectsDir 根）。

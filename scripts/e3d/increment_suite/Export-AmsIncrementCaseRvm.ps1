@@ -1,8 +1,9 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('plan','run')][string]$Mode = 'plan',
     [Parameter(Mandatory)][string]$Case,
-    [string]$ProjectDir = 'D:\AVEVA\Projects\E3D3.1\AvevaMarineSample',
+    [string]$ProjectDir = '',
+    [string]$ForbiddenSource = 'D:\AVEVA\Projects\E3D3.1',
     [string]$DbFile = '',
     [int]$Dbnum = 8000,
     [string]$RunId = '',
@@ -26,7 +27,7 @@ if (-not $spec -and $manifest.aliases.PSObject.Properties[$Case]) {
     $spec = @($manifest.cases | Where-Object { $_.id -eq $alias.case }) | Select-Object -First 1
 }
 if (-not $spec) { throw "ams-inplace-manifest.json 没有 case：$Case" }
-if (-not $DbFile) { $DbFile = Join-Path $ProjectDir ("ams000\ams{0}_0001" -f $Dbnum) }
+if (-not $DbFile -and $ProjectDir) { $DbFile = Join-Path $ProjectDir ("ams000\ams{0}_0001" -f $Dbnum) }
 if (-not $Output) { $Output = Join-Path $repo ("output\ams-increment-in-place\{0}\{1}" -f $RunId, $Case) }
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 $Output = (Resolve-Path -LiteralPath $Output).Path
@@ -158,10 +159,14 @@ if ($effectiveStatus -eq 'blocked') {
     Write-Host "状态：blocked（$($spec.blocked_reason)）"
     exit 0
 }
+$ProjectDir = Assert-IsolatedProjectDir -ProjectDir $ProjectDir -ForbiddenSource $ForbiddenSource -ScriptName 'Export-AmsIncrementCaseRvm.ps1'
+if (-not $DbFile) { $DbFile = Join-Path $ProjectDir ("ams000\ams{0}_0001" -f $Dbnum) }
+$DbFile = Assert-IsolatedDbFile -DbFile $DbFile -ForbiddenSource $ForbiddenSource -ScriptName 'Export-AmsIncrementCaseRvm.ps1'
+Write-Warning 'Export-AmsIncrementCaseRvm.ps1 已弃用；请改用 scripts/e3d/increment_suite/Run-PortableIncrement.ps1 -Target <name>。'
 $runner = Join-Path $suiteDir 'Run-AmsIncrementInPlace.ps1'
 $skipMoveComparison = -not ($expectedSource -and $expectedSource.moved -and $expectedSource.moved.all)
 try {
-    $runnerParams = @{ Mode='run'; Case=$Case; ProjectDir=$ProjectDir; DbFile=$DbFile; Dbnum=$Dbnum; TargetName=$target; ApplyMacro=$actionPath; RestoreMacro=$restorePath; L3Exe=$L3Exe; RvmVerifyExe=$RvmVerifyExe; E3dInstallDir=$E3dInstallDir; EnableRvm=$true; Output=$Output; RunId=$RunId; RvmElement=$rvmRoot; AllowExistingE3dSession=[bool]$AllowExistingE3dSession }
+    $runnerParams = @{ Mode='run'; Case=$Case; ProjectDir=$ProjectDir; ForbiddenSource=$ForbiddenSource; DbFile=$DbFile; Dbnum=$Dbnum; TargetName=$target; ApplyMacro=$actionPath; RestoreMacro=$restorePath; L3Exe=$L3Exe; RvmVerifyExe=$RvmVerifyExe; E3dInstallDir=$E3dInstallDir; EnableRvm=$true; Output=$Output; RunId=$RunId; RvmElement=$rvmRoot; AllowExistingE3dSession=[bool]$AllowExistingE3dSession }
     if ($hasSetup) { $runnerParams.SetupMacro = $setupPath }
     if ($hasTeardown) { $runnerParams.TeardownMacro = $teardownPath }
     if ($skipMoveComparison) { $runnerParams.SkipMoveComparison = $true }

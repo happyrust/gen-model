@@ -161,14 +161,16 @@ def collect_listener_samples(run_dir: Path, dbnums: set[int] | None) -> list[dic
     steps_path = run_dir / "steps.jsonl"
     if not steps_path.is_file():
         return []
-    applied: dict[tuple[int, int], datetime] = {}
+    applied: dict[tuple[int, int], list[datetime]] = {}
     for line in steps_path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             entry = json.loads(line)
             key = (int(entry["dbnum"]), int(entry["applied_sesno"]))
-            applied[key] = datetime.fromisoformat(entry["applied_at"])
+            applied.setdefault(key, []).append(datetime.fromisoformat(entry["applied_at"]))
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             continue
+    for times in applied.values():
+        times.sort()
     samples: list[dict] = []
     for path in task_history_logs(run_dir):
         with path.open(encoding="utf-8", errors="replace") as handle:
@@ -187,9 +189,10 @@ def collect_listener_samples(run_dir: Path, dbnums: set[int] | None) -> list[dic
                     key = (int(entry["dbnum"]), int(entry["end_sesno"]))
                 except (KeyError, TypeError, ValueError):
                     continue
-                applied_at = applied.get(key)
-                if applied_at is None:
+                candidates = [t for t in applied.get(key, ()) if t <= created]
+                if not candidates:
                     continue
+                applied_at = candidates[-1]
                 samples.append({
                     "metric": "listener_ms",
                     "value_ms": round((created - applied_at).total_seconds() * 1000, 1),

@@ -452,6 +452,7 @@ dependencies = [
  "clap",
  "dashmap 7.0.0-rc2",
  "e3d-attlib",
+ "e3d-draft",
  "e3d-io",
  "e3d-model",
  "flume",
@@ -3246,6 +3247,18 @@ name = "e3d-attlib"
 version = "0.1.0"
 dependencies = [
  "nom 8.0.0",
+ "thiserror 2.0.19",
+]
+
+[[package]]
+name = "e3d-draft"
+version = "0.1.0"
+dependencies = [
+ "e3d-attlib",
+ "e3d-io",
+ "encoding_rs",
+ "serde",
+ "serde_json",
  "thiserror 2.0.19",
 ]
 
