@@ -21,7 +21,7 @@
 //! 此后本库「ACK ≠ 库上代号」只剩一种含义——盖章之后另一代写的，读侧 `query_service::room_edges_ready` 拿它一票否决。
 
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
-use crate::data_interface::room_reverse::RoomRoots;
+use crate::fast_model::room_sync::room_reverse::RoomRoots;
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
 use crate::fast_model::room_resident::RoomReferenceRefresh;
 use e3d_io::refno::RefNo;
@@ -586,9 +586,9 @@ pub(crate) fn swaps_for_task(alignment: Option<&DurableAlignment>) -> Vec<PanelS
 /// 水位读不出）不动槽、也不接链。
 pub(crate) fn parked_for_task(dbnum: u32, alignment: Option<&DurableAlignment>) -> Vec<RoomRoots> {
     match alignment.map(DurableAlignment::owed) {
-        Some(Some(_)) => crate::data_interface::room_reverse::pending(dbnum),
+        Some(Some(_)) => crate::fast_model::room_sync::room_reverse::pending(dbnum),
         Some(None) => {
-            let cleared = crate::data_interface::room_reverse::clear(dbnum);
+            let cleared = crate::fast_model::room_sync::room_reverse::clear(dbnum);
             if cleared > 0 {
                 println!(
                     "dbnum={dbnum} 库上房间对齐代号已与常驻同代，槽里 {cleared} 段停放物说的都是越过的代，清掉"
@@ -1298,7 +1298,7 @@ async fn apply_targeted_room_update_for_dbnum(
     outcome: &crate::fast_model::room_resident::StartupInitOutcome,
     window_delta: Option<&crate::fast_model::room_resident::PanelDelta>,
 ) -> bool {
-    use crate::data_interface::room_reverse::ReverseLookup;
+    use crate::fast_model::room_sync::room_reverse::ReverseLookup;
     use crate::fast_model::model_db_adapter::PersistTarget;
     use crate::fast_model::room_edge_recompute::{
         RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
@@ -1336,7 +1336,7 @@ async fn apply_targeted_room_update_for_dbnum(
                     delta.recalc.iter().map(|m| m.panel),
                 ));
                 if let Ok(ReverseLookup::Resolved(affected)) =
-                    crate::data_interface::room_reverse::affected_roots(
+                    crate::fast_model::room_sync::room_reverse::affected_roots(
                         &aios_core::SUL_DB,
                         store,
                         dbnum,
@@ -1972,7 +1972,7 @@ pub(crate) async fn recompute_targeted_for_library(
     expected_generation: Option<&str>,
     rooms: &crate::fast_model::room_model::MemoryRoomCalculator,
 ) -> TargetedRecomputeOutcome {
-    use crate::data_interface::room_reverse::{
+    use crate::fast_model::room_sync::room_reverse::{
         AffectedRoots, ReverseLookup, affected_roots, fold_parked, park_foreign_hits,
     };
     use crate::fast_model::room_edge_recompute::{
@@ -2442,7 +2442,7 @@ async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRec
                     let stamped = stamp_dbnum_room_generation(dbnum, &generation, "定向").await;
                     if stamped {
                         let (consumed, left) =
-                            crate::data_interface::room_reverse::clear_consumed(dbnum, &used_parked);
+                            crate::fast_model::room_sync::room_reverse::clear_consumed(dbnum, &used_parked);
                         if consumed > 0 || left > 0 {
                             println!(
                                 "dbnum={dbnum} 欠账清扫定向重算盖章后清理消费过的停放记录 {consumed} 段（并发新停 {left} 段保留）"
@@ -2513,7 +2513,7 @@ async fn recompute_dbnum_room_edges_now_inner(
     use crate::fast_model::room_edge_recompute::{
         RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
     };
-    let parked_before = crate::data_interface::room_reverse::pending(dbnum);
+    let parked_before = crate::fast_model::room_sync::room_reverse::pending(dbnum);
     let rooms = match frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
@@ -2618,7 +2618,7 @@ async fn recompute_dbnum_room_edges_now_inner(
             let stamped =
                 stamp_dbnum_room_generation(dbnum, rooms.resident_generation(), "整库").await;
             if stamped {
-                let (cleared, _) = crate::data_interface::room_reverse::clear_covered_by_stamp(
+                let (cleared, _) = crate::fast_model::room_sync::room_reverse::clear_covered_by_stamp(
                     dbnum,
                     &parked_before,
                     rooms.resident_generation(),
@@ -3059,7 +3059,7 @@ async fn sweep_once(
         &project,
         owed,
         limit,
-        |dbnum| !crate::data_interface::room_reverse::pending(dbnum).is_empty(),
+        |dbnum| !crate::fast_model::room_sync::room_reverse::pending(dbnum).is_empty(),
         || {
             crate::fast_model::room_resident::rebuild_in_progress()
                 || crate::fast_model::room_resident::progress().edge_recompute_in_flight

@@ -235,7 +235,7 @@ async fn a_targeted_recompute_writes_the_recalc_panels_own_topology_edge() {
 #[tokio::test]
 async fn a_panel_that_regains_geometry_elsewhere_drops_its_stale_members_through_the_durable_edges()
  {
-    use crate::data_interface::room_reverse::{self, ReverseLookup};
+    use crate::fast_model::room_sync::room_reverse::{self, ReverseLookup};
     use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
     use std::collections::BTreeSet;
     let dir = tempfile::tempdir().unwrap();
@@ -317,8 +317,8 @@ async fn a_panel_that_regains_geometry_elsewhere_drops_its_stale_members_through
 #[tokio::test]
 async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes_only_those_roots()
  {
-    use crate::data_interface::room_recompute::{RoomRecomputeScope, scope_for_task};
-    use crate::data_interface::room_reverse::{ self, ReverseLookup, RoomRoots, fold_parked, park_foreign_hits, };
+    use crate::fast_model::room_sync::room_recompute::{RoomRecomputeScope, scope_for_task};
+    use crate::fast_model::room_sync::room_reverse::{ self, ReverseLookup, RoomRoots, fold_parked, park_foreign_hits, };
     use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
     use std::collections::{BTreeMap, BTreeSet};
     const LIB_B: u32 = RefNo::new(24382, 1).dbno();
@@ -488,8 +488,8 @@ async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes
 /// （Q = R1 2000–3000 → 4000–5000，也记进账本）。
 #[tokio::test]
 async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_calculator() {
-    use crate::data_interface::room_recompute::{ PanelSwap, RoomRecomputeScope, library_alignment_owed, scope_for_task, };
-    use crate::data_interface::room_reverse::{self, ReverseLookup};
+    use crate::fast_model::room_sync::room_recompute::{ PanelSwap, RoomRecomputeScope, library_alignment_owed, scope_for_task, };
+    use crate::fast_model::room_sync::room_reverse::{self, ReverseLookup};
     use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
     use std::collections::BTreeSet;
     let a1 = ROOM_ROOT_A;
@@ -668,7 +668,7 @@ async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_cal
 /// （`align_room_acks_along_chain`）：链上任一代的对齐到链尾，链外的（正是这种证据）与没算房间的不动。
 #[tokio::test]
 async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_resident_returns() {
-    use crate::data_interface::room_recompute::{
+    use crate::fast_model::room_sync::room_recompute::{
         AckedRoot, DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task,
         scope_for_task,
     };
@@ -809,7 +809,7 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
 /// 现在：刷盘一组按 g2 写边、而库上盖章的是 g1 → 随那一组同一笔事务在水位行记 `model_room_stray_generations += [g2]`
 #[tokio::test]
 async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_the_recompute() {
-    use crate::data_interface::room_recompute::{DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task};
+    use crate::fast_model::room_sync::room_recompute::{DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task};
     use crate::fast_model::room_resident::RoomReferenceRefresh;
     let a1 = ROOM_ROOT_A;
     let a2 = RefNo::new(24383, 30);
@@ -931,7 +931,7 @@ async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_t
 #[tokio::test]
 async fn a_stray_generation_written_before_the_restart_forces_the_whole_library_even_when_another_generation_is_witnessed()
  {
-    use crate::data_interface::room_recompute::{
+    use crate::fast_model::room_sync::room_recompute::{
         DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task, scope_for_task,
     };
     use crate::fast_model::room_resident::RoomReferenceRefresh;

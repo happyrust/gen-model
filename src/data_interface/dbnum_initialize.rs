@@ -408,7 +408,7 @@ pub(crate) async fn initialize(
     crate::bench_probe::dump(&format!("initialize dbnum={dbnum}"));
 
     if request.db_type.eq_ignore_ascii_case("DESI") {
-        crate::data_interface::room_recompute::trigger_immediate_debt_sweep();
+        crate::fast_model::room_sync::room_recompute::trigger_immediate_debt_sweep();
     }
 
     Ok(InitializationOutcome {

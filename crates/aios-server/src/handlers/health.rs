@@ -283,11 +283,11 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "bootstrap": state.increment.initialization_snapshot().room_bootstrap,
         // 反向传播停放给别的库的根级工作项（ADR-073 D13，U3 b 档）：`{dbnum: {entries, elements, oldest_age_ms,
         // segments}}`，进程内读数；`{}` = 谁也不欠谁。停放物由那个库的下一个任务消费、成功后清空。
-        "parked": aios_database::data_interface::room_reverse::parked_health(),
+        "parked": aios_database::fast_model::room_sync::room_reverse::parked_health(),
         // 欠账点名（issue #57）：库上整库对齐代号与常驻代号不等（含从没盖过、或盖章后按别代写过根）
-        "alignment_debt": aios_database::data_interface::room_recompute::alignment_debt_health().await,
+        "alignment_debt": aios_database::fast_model::room_sync::room_recompute::alignment_debt_health().await,
         // 欠账清扫器（issue #153 / #165）最近一次 tick：
-        "debt_sweep": aios_database::data_interface::room_recompute::debt_sweep_health(),
+        "debt_sweep": aios_database::fast_model::room_sync::room_recompute::debt_sweep_health(),
         // 最近一次「重新初始化房间模型」的回执（Spec 036 FR-041）：进行中的、做完的、没做成的都在这一格，
         // 清理 / 生成 / 重算三段各自的数与失败原因；重启后从 `room_build:main` 读回。`null` = 从没跑过。
         "reinit": aios_database::fast_model::room_reinit::health(),

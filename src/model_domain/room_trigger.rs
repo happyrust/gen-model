@@ -1,5 +1,5 @@
 //! 房间触发的纯判据：窗口规划器看变更集，判断要不要排一条整库房间归属重算（`RoomOnly`）。
-//! 自 `data_interface::room_recompute` 迁出（plan 2026-12-07 dissolve-data-interface 5.3）：规划器在模型域，不能向上引用房间域。
+//! 自 `fast_model::room_sync::room_recompute` 迁出（plan 2026-12-07 dissolve-data-interface 5.3）：规划器在模型域，不能向上引用房间域。
 
 use std::collections::BTreeSet;
 

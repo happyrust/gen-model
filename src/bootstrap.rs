@@ -428,7 +428,7 @@ async fn initialize_resident_rooms_at_startup(
     room_resident::record_startup_init(result.as_ref()).await;
     if let Ok(outcome) = &result {
         crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
-        crate::data_interface::room_recompute::check_and_init_rooms_at_startup(outcome, increment)
+        crate::fast_model::room_sync::room_recompute::check_and_init_rooms_at_startup(outcome, increment)
             .await;
     }
 }
@@ -1620,7 +1620,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
     }
 
     crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&model).await;
-    let _ = crate::data_interface::room_recompute::refresh_room_update_record_with_model(
+    let _ = crate::fast_model::room_sync::room_recompute::refresh_room_update_record_with_model(
         &model,
         &unchecked,
         None,

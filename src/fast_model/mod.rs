@@ -95,6 +95,7 @@ pub mod room_resident;
 pub mod room_anchor_sync;
 
 pub mod room_reinit;
+pub mod room_sync;
 
 pub mod pbs_rebuild;
 

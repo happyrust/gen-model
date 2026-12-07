@@ -14,7 +14,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use crate::store_ops::dbnum_state::{self, escape_surql_str};
-use crate::data_interface::room_recompute::{self, LibraryRoomRecompute};
+use crate::fast_model::room_sync::room_recompute::{self, LibraryRoomRecompute};
 use crate::fast_model::room_load::RoomLoadSummary;
 use crate::fast_model::room_resident::{
     ForgottenRooms, ResidentBuildError, ResidentRoomModel, RoomUpdateRecord, StartupInitOutcome,
@@ -1415,7 +1415,7 @@ pub struct InProcessInvalidation {
 pub fn invalidate_in_process() -> InProcessInvalidation {
     let group_generations = crate::fast_model::room_topology::clear_group_cache();
     let rooms = crate::fast_model::room_resident::forget_installed_models();
-    let parked_reverse = crate::data_interface::room_reverse::clear_all();
+    let parked_reverse = crate::fast_model::room_sync::room_reverse::clear_all();
     crate::fast_model::room_anchor_sync::invalidate_synced_generation();
     crate::fast_model::room_resident::record_room_update_record(None);
     InProcessInvalidation {
@@ -1468,7 +1468,7 @@ pub(crate) async fn count_room_rows_on(db: &Surreal<Any>) -> RowsAfter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::room_recompute::LibraryRecomputeNumbers;
+    use crate::fast_model::room_sync::room_recompute::LibraryRecomputeNumbers;
     use crate::fast_model::room_load::{
         FailedPanel, GroupLoadCounts, PanelLoadCounts, RoomFunnel, RoomLoadPolicy, RoomRule,
     };
@@ -3213,7 +3213,7 @@ mod tests {
     /// - 全部算齐才写记录，按写库结果分叉；只补收尾、逐库重算两个出口都把回执收尾落库。
     #[test]
     fn startup_completion_is_wired_as_the_first_statement_of_the_startup_room_check() {
-        let room_recompute = production_part(include_str!("../data_interface/room_recompute.rs"));
+        let room_recompute = production_part(include_str!("room_sync/room_recompute.rs"));
         let startup = function_text(
             room_recompute,
             "pub(crate) async fn check_and_init_rooms_at_startup(",

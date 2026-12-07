@@ -585,7 +585,7 @@ pub(crate) async fn run_rooms_rebuild(
     ticket.reassert_loading();
     // 等在飞的那一拍欠账清扫落定再进 S1/S3：清扫持 `DEBT_SWEEP_TICK_LOCK` 且不持 `refresh_lock`，
     // 排空后既不会与 `clear_room_rebuild_edges_on` 发生 OCC 写冲突，也不会在新状态翻成 loading 后继续误扫记失败。
-    aios_database::data_interface::room_recompute::wait_for_debt_sweep_idle().await;
+    aios_database::fast_model::room_sync::room_recompute::wait_for_debt_sweep_idle().await;
 
     // S1：逐库清单在库里的三路来源必须在**清理之前**读齐：清理那一笔会把水位行整表改写、把
     // `room_update_record` 清空，之后再想枚举「哪些库有过房间 / 有过模型」就晚了。任何一路读不出来就此中止
@@ -599,7 +599,7 @@ pub(crate) async fn run_rooms_rebuild(
                     .collect::<Vec<_>>()
             })
             .map_err(|error| format!("{error:#}")),
-        model_rows: aios_database::data_interface::room_recompute::dbnums_with_model_rows()
+        model_rows: aios_database::fast_model::room_sync::room_recompute::dbnums_with_model_rows()
             .await
             .map_err(|error| format!("{error:#}")),
         previous_record: resident::read_room_update_record_on(&aios_core::SUL_DB)
@@ -712,7 +712,7 @@ pub(crate) async fn run_rooms_rebuild(
     // S7：逐库清单 = 清理之前读齐的库内三路 + 新模型的两路（MDB 声明的设计库、常驻含房的库），五路并集。
     // 只拿 MDB 声明的 DESI 库号会漏掉「已经生成过模型、但不在声明里」的库——它们的边被整表清掉后永远补不回来
     let resident_room_dbnums = outcome.model.room_dbnums();
-    let dbnums: Vec<u32> = aios_database::data_interface::room_recompute::room_rebuild_targets(
+    let dbnums: Vec<u32> = aios_database::fast_model::room_sync::room_recompute::room_rebuild_targets(
         &outcome.expected_dbnums(),
         &resident_room_dbnums,
         &sources.registered,
@@ -752,7 +752,7 @@ pub(crate) async fn run_rooms_rebuild(
     // 由 `require_room_resident_ready` 拦到这一趟走完）；进度只走 `progress` 槽的 `edge-recompute` 相位。
     let mut all_ok = true;
     for dbnum in &dbnums {
-        let library = aios_database::data_interface::room_recompute::recompute_dbnum_room_edges_reporting(
+        let library = aios_database::fast_model::room_sync::room_recompute::recompute_dbnum_room_edges_reporting(
             *dbnum,
             reinit::TRIGGER_ROOMS_REBUILD,
         )
@@ -766,7 +766,7 @@ pub(crate) async fn run_rooms_rebuild(
     // S9：全部成功才写房间更新记录。
     if all_ok {
         // 整库重建没有「没看」的库：空集合 + 上一笔记录为空（库里那一格随清理清了，进程内的镜像随 S4 清了）。
-        if aios_database::data_interface::room_recompute::refresh_room_update_record_with_model(
+        if aios_database::fast_model::room_sync::room_recompute::refresh_room_update_record_with_model(
             &outcome.model,
             &std::collections::BTreeSet::new(),
             None,

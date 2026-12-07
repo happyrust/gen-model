@@ -270,7 +270,7 @@
 "src/fast_model/room_topology.rs",
 "src/fast_model/room_predicate.rs",
 "src/fast_model/room_resident.rs",
-"src/data_interface/room_read_through.rs",
+"src/fast_model/room_sync/room_read_through.rs",
 "src/model_domain/structural_connection.rs",
 "src/model_domain/cable_endpoint.rs",
 "src/model_domain/window_root_plan.rs",
