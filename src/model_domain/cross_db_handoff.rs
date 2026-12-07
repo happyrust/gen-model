@@ -553,7 +553,7 @@ pub(crate) async fn replay_pending_handoffs(
             && (increment
                 .batch_failure_parked(dbnum, version.sesno as i32)
                 .is_some()
-                || crate::data_interface::startup_reconcile::all_chasing_backing_off(
+                || crate::model_domain::model_root_ledger::all_chasing_backing_off(
                     dbnum,
                     version.sesno as i32,
                     now,

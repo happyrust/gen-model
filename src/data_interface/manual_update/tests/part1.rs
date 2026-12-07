@@ -631,7 +631,8 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
         DataPhase, IncrementHost, ModelRetryReleased, ParkCause,
     };
     use crate::model_domain::model_root_ledger as ledger;
-    use crate::data_interface::startup_reconcile::{ all_chasing_backing_off, steady_catch_up_plan, };
+    use crate::data_interface::startup_reconcile::steady_catch_up_plan;
+    use crate::model_domain::model_root_ledger::all_chasing_backing_off;
     use std::time::Instant;
     let increment = IncrementHost::for_tests();
     let dbnum = 996_401;

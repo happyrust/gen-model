@@ -433,6 +433,16 @@ fn census_of<'a>(entries: impl Iterator<Item = &'a RootEntry>) -> LedgerCensus {
 
 fn truncate(error: &str) -> String { error.chars().take(2000).collect() }
 
+/// `startup_reconcile::steady_catch_up_verdict` 的第二道闸：这个库的欠账根（生成根账本里还在赶的）是不是**全**在退避期。
+pub(crate) fn all_chasing_backing_off(dbnum: u32, applied_sesno: i32, now: Instant) -> bool {
+    let chasing = chasing_entries(dbnum);
+    !chasing.is_empty()
+        && chasing.iter().all(|(root, _)| {
+            deferral(dbnum, *root, applied_sesno, now)
+                .is_some()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

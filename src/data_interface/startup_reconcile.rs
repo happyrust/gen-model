@@ -8,6 +8,7 @@
 //! 搬出 `model_update_pending.rs` 是计划 §4 **S5a**（缺口 G1）；两个调用点（`lib.rs:1348` 的服务启动、
 //! `web_service::handlers:2068` 的人工 `update/execute`）一律写
 
+use crate::model_domain::model_root_ledger::all_chasing_backing_off;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -527,16 +528,6 @@ pub(crate) enum CatchUpOutcome {
     },
     /// 没排，一句话说为什么。
     Skipped(String),
-}
-
-/// [`steady_catch_up_verdict`] 的第二道闸：这个库的欠账根（生成根账本里还在赶的）是不是**全**在退避期。
-pub(crate) fn all_chasing_backing_off(dbnum: u32, applied_sesno: i32, now: Instant) -> bool {
-    let chasing = crate::model_domain::model_root_ledger::chasing_entries(dbnum);
-    !chasing.is_empty()
-        && chasing.iter().all(|(root, _)| {
-            crate::model_domain::model_root_ledger::deferral(dbnum, *root, applied_sesno, now)
-                .is_some()
-        })
 }
 
 /// 周期对账拍上的稳态模型补偿（WP-E）：数据追平、模型却落后的库各补一条 `ModelOnly`——
