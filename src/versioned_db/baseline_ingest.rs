@@ -916,7 +916,7 @@ mod tests {
                     .display()
                     .to_string()
                     .replace('\\', "/");
-                if relative == "data_interface/e3d_collector.rs"
+                if relative == "e3d_direct/e3d_collector.rs"
                     || relative == "versioned_db/baseline_ingest.rs"
                 {
                     continue;
