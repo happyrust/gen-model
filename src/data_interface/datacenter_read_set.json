@@ -2,18 +2,10 @@
   "schema_version": 1,
   "source_repo": "happyrust/rs-server",
   "source_path": "data/datacenter_read_set.json",
-  "source_commit": "bea9fdd7a5bfc34ce03e90237590a010469f29dc",
-  "aios_core_rev": "4567fc038de8310413a60d9797a2a039ca71c1c0",
+  "source_commit": "71f9ba327c519d00b0f19b8f54c677237f7814d6",
+  "aios_core_rev": "85bfd0d7d22c80922c86ae3dc30c01395fedc9b1",
   "generator": "scripts/gen_datacenter_read_set.py",
   "scanned_sources": [
-    "resource/surreal/common.surql",
-    "resource/surreal/fn_query_room_code.surql",
-    "resource/surreal/fn_query_room_code_hh.surql",
-    "resource/surreal/fn_query_room_height.surql",
-    "resource/surreal/get_room_nodes.surql",
-    "resource/surreal/gy_common.surql",
-    "resource/surreal/init_status.surql",
-    "resource/surreal/material_common.surql",
     "src/datacenter/code_book.rs",
     "src/datacenter/data_center.rs",
     "src/datacenter/delete_key.rs",
@@ -28,16 +20,20 @@
     "src/datacenter/gy_fixing.rs",
     "src/datacenter/hhg/equi.rs",
     "src/datacenter/hhg/excel.rs",
-    "src/datacenter/hhg/gy_excel.rs",
     "src/datacenter/hhg/mod.rs",
     "src/datacenter/hhg/yk_hh.rs",
     "src/datacenter/increment.rs",
+    "src/datacenter/ledger.rs",
     "src/datacenter/live.rs",
     "src/datacenter/mod.rs",
-    "src/datacenter/name_keyed.rs",
+    "src/datacenter/name_keyed/client.rs",
+    "src/datacenter/name_keyed/mod.rs",
+    "src/datacenter/name_keyed/plan.rs",
     "src/datacenter/nominal_diameter.rs",
     "src/datacenter/plat_auth.rs",
     "src/datacenter/preview.rs",
+    "src/datacenter/publish.rs",
+    "src/datacenter/publish_deletes.rs",
     "src/datacenter/publish_state.rs",
     "src/datacenter/query.rs",
     "src/datacenter/read_excel.rs",
@@ -45,7 +41,8 @@
     "src/datacenter/tf.rs",
     "src/datacenter/yk.rs",
     "src/datacenter/yk_fixing.rs",
-    "src/handle_api/heat_dissipation.rs"
+    "src/handle_api/heat_dissipation.rs",
+    "src/metadata_surql/metadata.surql"
   ],
   "names": [
     "AEXCES",
@@ -60,7 +57,6 @@
     "DESC",
     "DESP",
     "DETR",
-    "GTYP",
     "HBOR",
     "HEIG",
     "HPOS",
@@ -193,7 +189,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/fn_query_room_code.surql"
+        "aios_core:resource/surreal/fn_query_room_code.surql"
       ]
     },
     {
@@ -369,7 +365,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql"
+        "aios_core:resource/surreal/common.surql"
       ]
     },
     {
@@ -477,7 +473,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/fn_query_room_code_hh.surql",
+        "aios_core:resource/surreal/fn_query_room_code_hh.surql",
         "src/datacenter/hhg/yk_hh.rs"
       ]
     },
@@ -923,8 +919,8 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
-        "resource/surreal/material_common.surql"
+        "aios_core:resource/surreal/common.surql",
+        "aios_core:resource/surreal/material_common.surql"
       ]
     },
     {
@@ -948,7 +944,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/gy_common.surql",
+        "aios_core:resource/surreal/gy_common.surql",
         "src/datacenter/dq_bran.rs",
         "src/datacenter/query.rs",
         "src/handle_api/heat_dissipation.rs"
@@ -982,7 +978,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql"
+        "src/metadata_surql/metadata.surql"
       ]
     },
     {
@@ -997,7 +993,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql"
+        "src/metadata_surql/metadata.surql"
       ]
     },
     {
@@ -1032,10 +1028,10 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
         "src/datacenter/query.rs",
         "src/datacenter/read_excel.rs",
-        "src/handle_api/heat_dissipation.rs"
+        "src/handle_api/heat_dissipation.rs",
+        "src/metadata_surql/metadata.surql"
       ]
     },
     {
@@ -1052,7 +1048,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/material_common.surql",
+        "aios_core:resource/surreal/material_common.surql",
         "src/datacenter/gy.rs"
       ]
     },
@@ -1131,27 +1127,9 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
         "src/datacenter/query.rs",
-        "src/datacenter/read_excel.rs"
-      ]
-    },
-    {
-      "attribute": "GTYP",
-      "nouns": [
-        "EQUI",
-        "GENSEC",
-        "PANE",
-        "SCTN"
-      ],
-      "access": [
-        {
-          "kind": "direct"
-        }
-      ],
-      "sources": [
-        "src/datacenter/dq.rs",
-        "src/datacenter/dq_fixing.rs"
+        "src/datacenter/read_excel.rs",
+        "src/metadata_surql/metadata.surql"
       ]
     },
     {
@@ -1169,8 +1147,8 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
-        "resource/surreal/material_common.surql"
+        "aios_core:resource/surreal/common.surql",
+        "aios_core:resource/surreal/material_common.surql"
       ]
     },
     {
@@ -1184,7 +1162,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/material_common.surql"
+        "aios_core:resource/surreal/material_common.surql"
       ]
     },
     {
@@ -1217,8 +1195,8 @@
         }
       ],
       "sources": [
+        "aios_core:resource/surreal/common.surql",
         "aios_core:src/material/yk.rs",
-        "resource/surreal/common.surql",
         "src/datacenter/gy.rs",
         "src/datacenter/tf.rs"
       ]
@@ -1246,7 +1224,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
+        "aios_core:resource/surreal/common.surql",
         "src/datacenter/gy.rs",
         "src/datacenter/gy_fixing.rs",
         "src/datacenter/read_excel.rs",
@@ -1277,9 +1255,8 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
-        "resource/surreal/material_common.surql",
-        "src/datacenter/gy.rs",
+        "aios_core:resource/surreal/common.surql",
+        "aios_core:resource/surreal/material_common.surql",
         "src/datacenter/query.rs",
         "src/datacenter/tf.rs"
       ]
@@ -1305,7 +1282,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/gy_common.surql",
+        "aios_core:resource/surreal/gy_common.surql",
         "src/datacenter/dq_bran.rs",
         "src/datacenter/query.rs",
         "src/handle_api/heat_dissipation.rs"
@@ -1341,7 +1318,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
+        "aios_core:resource/surreal/common.surql",
         "src/datacenter/gy.rs",
         "src/datacenter/gy_fixing.rs",
         "src/datacenter/read_excel.rs",
@@ -1375,8 +1352,8 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
-        "resource/surreal/material_common.surql"
+        "aios_core:resource/surreal/common.surql",
+        "aios_core:resource/surreal/material_common.surql"
       ]
     },
     {
@@ -1503,16 +1480,15 @@
         }
       ],
       "sources": [
+        "aios_core:resource/surreal/common.surql",
+        "aios_core:resource/surreal/fn_query_room_code.surql",
+        "aios_core:resource/surreal/material_common.surql",
         "aios_core:src/material/yk.rs",
         "aios_core:src/rs_surreal/queries/basic.rs",
-        "resource/surreal/common.surql",
-        "resource/surreal/fn_query_room_code.surql",
-        "resource/surreal/material_common.surql",
         "src/datacenter/dq.rs",
         "src/datacenter/dq_bran.rs",
         "src/datacenter/dq_fixing.rs",
         "src/datacenter/dq_query.rs",
-        "src/datacenter/draft.rs",
         "src/datacenter/gy.rs",
         "src/datacenter/gy_fixing.rs",
         "src/datacenter/hhg/equi.rs",
@@ -1547,7 +1523,6 @@
         }
       ],
       "sources": [
-        "src/datacenter/dq.rs",
         "src/datacenter/dq_bran.rs",
         "src/datacenter/dq_fixing.rs",
         "src/datacenter/gy.rs"
@@ -1578,10 +1553,8 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
-        "resource/surreal/material_common.surql",
-        "src/datacenter/dq.rs",
-        "src/datacenter/dq_fixing.rs",
+        "aios_core:resource/surreal/common.surql",
+        "aios_core:resource/surreal/material_common.surql",
         "src/datacenter/query.rs",
         "src/datacenter/read_excel.rs",
         "src/handle_api/heat_dissipation.rs"
@@ -1606,7 +1579,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/material_common.surql",
+        "aios_core:resource/surreal/material_common.surql",
         "src/datacenter/dq_fixing.rs"
       ]
     },
@@ -1622,7 +1595,6 @@
         }
       ],
       "sources": [
-        "src/datacenter/dq.rs",
         "src/datacenter/dq_query.rs",
         "src/datacenter/gy.rs"
       ]
@@ -1639,7 +1611,6 @@
         }
       ],
       "sources": [
-        "src/datacenter/dq.rs",
         "src/datacenter/dq_query.rs",
         "src/datacenter/gy.rs"
       ]
@@ -1685,8 +1656,8 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
-        "src/datacenter/query.rs"
+        "src/datacenter/query.rs",
+        "src/metadata_surql/metadata.surql"
       ]
     },
     {
@@ -1716,9 +1687,8 @@
         }
       ],
       "sources": [
+        "aios_core:resource/surreal/material_common.surql",
         "aios_core:src/rs_surreal/datacenter_query.rs",
-        "resource/surreal/common.surql",
-        "resource/surreal/material_common.surql",
         "src/datacenter/dq.rs",
         "src/datacenter/dq_fixing.rs",
         "src/datacenter/gy.rs",
@@ -1726,7 +1696,8 @@
         "src/datacenter/hhg/yk_hh.rs",
         "src/datacenter/query.rs",
         "src/datacenter/read_excel.rs",
-        "src/datacenter/yk_fixing.rs"
+        "src/datacenter/yk_fixing.rs",
+        "src/metadata_surql/metadata.surql"
       ]
     },
     {
@@ -1755,8 +1726,8 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
-        "resource/surreal/material_common.surql"
+        "aios_core:resource/surreal/common.surql",
+        "aios_core:resource/surreal/material_common.surql"
       ]
     },
     {
@@ -1789,7 +1760,7 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
+        "aios_core:resource/surreal/common.surql",
         "src/datacenter/gy.rs",
         "src/datacenter/tf.rs"
       ]
@@ -1843,11 +1814,10 @@
         }
       ],
       "sources": [
-        "resource/surreal/common.surql",
-        "resource/surreal/fn_query_room_code_hh.surql",
-        "resource/surreal/fn_query_room_height.surql",
-        "resource/surreal/material_common.surql",
-        "src/datacenter/draft.rs",
+        "aios_core:resource/surreal/common.surql",
+        "aios_core:resource/surreal/fn_query_room_code_hh.surql",
+        "aios_core:resource/surreal/fn_query_room_height.surql",
+        "aios_core:resource/surreal/material_common.surql",
         "src/datacenter/tf.rs"
       ]
     },
@@ -1863,7 +1833,6 @@
       ],
       "sources": [
         "aios_core:src/rs_surreal/graph.rs",
-        "src/datacenter/draft.rs",
         "src/datacenter/gy.rs",
         "src/datacenter/yk.rs"
       ]
