@@ -2485,7 +2485,7 @@ pub fn negative_noun_names() → &'static [String]  :14-29  # Negative-geometry 
 pub fn negative_noun_refs() → Vec<&'static str>  :31-33
 pub fn is_negative_noun(noun: &str) → bool  :35-40
 pub fn aabb_apply_transform(aabb: &Aabb, t: &Transform) → Aabb  :54-61  # 针对aabb，应用transform
-pub fn aabb_z_revolve_apply_transform(aabb: &Aabb, t: &Transform, sweep_rad: f32, clockwise: bool,) → Aabb  :68-135  # OCC 把 `SpineArc` 扫掠成绕局部 +Z、从 +X 起扫的环扇；`inst_geo
+pub fn aabb_z_revolve_apply_transform(aabb: &Aabb, t: &Transform, sweep_rad: f32, clockwise: bool,) → Aabb  :68-135  # `SpineArc` 扫掠成绕局部 +Z、从 +X 起扫的环扇；`inst_geo
 pub fn one_way_surface_distance(from: &TriMesh, to: &TriMesh, samples: usize,) → Option<SurfaceDistance>  :238-250  # 单向表面距离：在 `from` 表面采样，逐点求到 `to` 表面最近距离。
 pub fn farthest_from_surface(from: &TriMesh, to: &TriMesh, samples: usize, k: usize,) → Vec<([f32  :253-253  # 诊断：`from` 表面上离 `to` 最远的 `k` 个采样点及其距离（定位差异区域）。
 pub fn farthest_surface_pairs(from: &TriMesh, to: &TriMesh, samples: usize, k: usize,) → Vec<([f32  :266-266  # 与 [`farthest_from_surface`] 相同，但同时返回目标表面的最近点。

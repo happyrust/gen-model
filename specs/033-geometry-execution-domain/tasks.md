@@ -103,8 +103,7 @@
 - [ ] T015 [P] `src/fast_model/prim_model.rs:71`：叶子迁移，独立提交。依赖：T013。
 - [ ] T016 [P] `src/fast_model/loop_model.rs:46`：叶子迁移，独立提交。依赖：T013。
 - [ ] T017 [P] `src/fast_model/gen_model.rs:851`、`:877`：两处叶子迁移。依赖：T013。
-- [ ] T018 `src/fast_model/mesh_generate.rs:645`、`:1475`：先与 `specs/009-retire-occ`
-      对进度——OCC 退役先落地就直接删除不迁；否则迁移并同步源码断言。依赖：T013。
+- [ ] T018 `src/fast_model/mesh_generate.rs:645`、`:1475`：两处迁移并同步源码断言。依赖：T013。
 - [ ] T019 `src/fast_model/cata_model.rs:1915`、`prim_model.rs:62`、`loop_model.rs:37`、
       `manifold_bool.rs:78`：静态均分 `chunk_size` 改 `min(quota, jobs)` 个常驻 worker
       共享队列逐件领取；禁「每元素一 task 挤信号量」。依赖：T014、T015、T016、T017。

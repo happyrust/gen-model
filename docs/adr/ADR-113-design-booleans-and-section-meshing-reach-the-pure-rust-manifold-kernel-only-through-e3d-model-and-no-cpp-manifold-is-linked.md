@@ -3,7 +3,7 @@
 - 状态：**已接受**（2026-12-01。e3d-model 的迁移计划第五稿经 plannotator 批准：gen-model 自己的设计布尔一起迁、aios-core 的
   `manifold-sys` 一起删）。取代 ADR-029 的内核选择（决策 1 的 manifold-csg）与决策 4（aios-core 的 `manifold-sys` 先不动）。
 - 日期：2026-12-01
-- 沿用：ADR-029（设计布尔的入口、负体外让、空差集是失败）、ADR-030（参数化三角化走 `manifold_tessellate`）、ADR-093（生成器指纹的
+- 沿用：ADR-029（设计布尔的入口、负体外让、空差集是失败）、ADR-093（生成器指纹的
   `RULE_TAGS`）。
 - 计划与验收记录在 e3d-model 仓：`docs/plans/2026-11-30-manifold-rust-migration.md`（Phase 4b、4c、5），
   `docs/verification/2026-11-30-manifold-rust-phase*.md`。

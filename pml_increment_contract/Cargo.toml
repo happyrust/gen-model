@@ -1,7 +1,7 @@
 # PML 增量更新测试案例的独立契约校验模块。
 #
 # 设计约束（为什么单独一个 crate）：
-# - 根 crate `aios-database` 要编 manifold / OCC / axum / SurrealDB，4 核 8G 的服务器上
+# - 根 crate `aios-database` 要编 manifold / axum / SurrealDB，4 核 8G 的服务器上
 #   单次 `cargo test` 是几十分钟量级，且需要 MSVC / C++ 工具链；
 # - PML 宏的真机执行需要 E3D 本体，服务器上没有；
 # - 但「案例在哪一层、认哪条裁判、由哪些测试承载、宏文件在不在、变更类型合不合法」

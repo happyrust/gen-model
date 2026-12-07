@@ -348,7 +348,7 @@ mod tests {
         );
     }
 
-    /// （`DIAM`/`HEIG` 都缺省成 0），OCC 建不出合法 BREP。定向生成为此 bail 掉整个
+    /// （`DIAM`/`HEIG` 都缺省成 0），建不出合法 BREP。定向生成为此 bail 掉整个
     /// 生成根，7997 sweep 里 FRMW `24381/38614` 就常驻 500、`regen_root` 连撞 5 次成
     /// 一律记账后跳过——与布尔那条链（`manifold_bool.rs` 的 `note_skip`）同一纪律。
     #[test]

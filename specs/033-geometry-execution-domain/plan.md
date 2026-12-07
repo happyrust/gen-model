@@ -103,8 +103,7 @@ SurrealDB 2.1.x 数据目录，不碰已被 3.x 写坏的 `.surreal/ams-8009`。
 1. 按收益排序迁移：`cata_model.rs:1934`（resolve 段是 258s 里最大的一块，排第一）、
    `prim_model.rs:71`、`loop_model.rs:46`、`gen_model.rs:851` / `:877`、
    `mesh_generate.rs:645`。每文件一个可独立回滚的提交。
-2. `mesh_generate.rs` 若 `specs/009-retire-occ` 先行落地则直接删除、不迁——动手前
-   先跟 009 对进度。
+2. `mesh_generate.rs` 迁移时同步更新对应的源码断言。
 3. 静态均分改动态领取：`cata_model.rs:1915`、`prim_model.rs:62`、`loop_model.rs:37`、
    `manifold_bool.rs:78` 的 `chunk_size` fan-out 换成 `min(quota, job_count)` 个常驻
    worker 共享队列逐件领取。**不得**改成「每个元素一个 task 再去挤信号量」。

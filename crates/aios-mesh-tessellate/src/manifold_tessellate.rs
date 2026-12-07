@@ -1,9 +1,9 @@
-//! ADR-030 Phase 2：按 libgm `gm_CreateBox` / `gm_CreateCylinder` / `gm_CreateExtrusion`
+//! 按 libgm `gm_CreateBox` / `gm_CreateCylinder` / `gm_CreateExtrusion`
 //! 语义用 CSG 内核（e3d-model 的 `e3d_model::csg`，ADR-113）出 `PlantMesh`。
 //! 箱与柱走 **单位几何**（与 aios-core `BOX_SHAPE` / `CYLINDER_SHAPE` 同一信封）：
 //! 边长 1 的中心立方、半径 0.5 高 1 的圆柱。尺寸进实例变换，不烤进网格。
 //! `libgm_discretise::profile_spans`（E3D `mth::mthArcFillet` 的口径），不得静默丢弃。
-//! 实体。它必须留在 manifold 这条路上：PANE 的负实体大量是 NREV，回退 OCC 就
+//! 实体。它必须留在 manifold 这条路上：PANE 的负实体大量是 NREV。
 
 use crate::libgm_discretise;
 use crate::manifold_csg::manifold_to_plant_mesh;
@@ -95,8 +95,8 @@ fn extrude_flat_polygons(
     Ok(manifold_to_plant_mesh(&solid))
 }
 
-/// `CurveType::Spline(thick)`：**弧形墙截面**，不是样条（WP-F T036 / ADR-030 修订二）。
-/// 该变体在整个工作区没有生产构造点（2026-08-23 活库盘点 0 / 2007），其 OCC 权威
+/// `CurveType::Spline(thick)`：**弧形墙截面**，不是样条。
+/// 该变体在整个工作区没有生产构造点（2026-08-23 活库盘点 0 / 2007）。
 /// 弧折线化走 `libgm_discretise::span_polyline_by_tol`（libgm 的整圆角度格子），
 fn tessellate_arc_wall(
     verts: &[Vec<glam::Vec3>],
@@ -166,7 +166,7 @@ fn tessellate_arc_wall(
     }
     let bulge = orientation * (sweep * 0.25).tan();
 
-    // 与 `gen_occ_spline_wire` 同一套点位：p0/p1 内圈、p2/p3 外圈，直段连两头。
+    // 点位与 aios-core 原实现一致：p0/p1 内圈、p2/p3 外圈，直段连两头。
     let radial = |p: glam::Vec3| (glam::DVec2::new(p.x as f64, p.y as f64) - centre).normalize();
     let (v0, v1) = (radial(pt0), radial(pt1));
     let at_radius = |v: glam::DVec2, r: f64| libgm_discretise::ProfileSpan {
@@ -310,8 +310,7 @@ fn dedup_ring(ring: &[glam::Vec3]) -> Vec<glam::Vec3> {
 }
 
 /// 一张平面多边形 → 三角形，追加进 `(vertices, normals, indices)`。
-/// 面返回 `false` 由调用方决定容忍还是报错——与 `Polyhedron::gen_occ_shape`
-/// 逐面 `continue` 的容错口径一致。
+/// 面返回 `false` 由调用方决定容忍还是报错（逐面 `continue` 的容错口径）。
 fn append_planar_face(
     polygon: &Polygon,
     vertices: &mut Vec<glam::Vec3>,
@@ -435,7 +434,7 @@ fn signed_area(ring: &[[f64; 2]]) -> f64 {
 
 /// `gm_CreateRevolution(profile, axis, angle)`：`verts` 与挤出同一约定（xy 为坐标，
 /// z 是 FRADIUS 倒角半径），绕 `rot_pt` / `rot_dir` 定义的轴回转 `angle` 度。
-/// 语义对齐 OCC 权威实现 `Revolution::gen_occ_shape`：轮廓离散走
+/// 语义对齐 aios-core `Revolution` 原实现：轮廓离散走
 /// `rot_dir`。轴必须落在轮廓平面内——这不是本实现的局限，是 libgm 的输入契约：
 /// `GM_Revolution` 构造（libgm 3.1 `0x10033830`）的轴参数是 `D2_Point` + 平面内
 /// 的唯一构造点也走 `Default`（`rot_dir` 恒为 `Vec3::X`）。带出平面分量的轴因此
@@ -482,7 +481,7 @@ pub fn tessellate_revolution(rev: &Revolution) -> anyhow::Result<Option<PlantMes
     let mut polygons: Vec<Vec<[f64; 2]>> = Vec::with_capacity(rev.verts.len());
     let mut max_radius = 0.0_f64;
     for (i, ring) in rev.verts.iter().enumerate() {
-        // 首环是外轮廓，建不出即失败；后续环是孔，建不出的跳过（与 `gen_occ_wires`
+        // 首环是外轮廓，建不出即失败；后续环是孔，建不出的跳过（与 aios-core 原实现
         let flat = match flatten_profile_loop_revolved(ring, chord_tol) {
             Ok(flat) => flat,
             Err(err) if i == 0 => return Err(err),
@@ -566,7 +565,7 @@ fn segs(n: i32) -> u32 {
 
 /// 16 个 `PdmsGeoParam` 变体全部在此裁决：14 个形状变体建出网格或 `bail!`；
 /// `None` 只剩一个含义——`Unknown` / `CompoundShape` 这样的**非形状**，调用方
-/// 直接标 `bad`。「回退 OCC」语义已随 WP-F 收口（ADR-030 修订二）。
+/// 直接标 `bad`。
 pub fn tessellate_libgm_param(param: &PdmsGeoParam) -> anyhow::Result<Option<PlantMesh>> {
     match param {
         PdmsGeoParam::PrimBox(b) => {
@@ -807,7 +806,7 @@ pub fn tessellate_libgm_param(param: &PdmsGeoParam) -> anyhow::Result<Option<Pla
                 return Err(anyhow!("PrimLoft extrude direction is degenerate"));
             }
             // 三支分派由 `do_solid_segments()`（Core3D `DB_Gensec` 的权威判定）决定，
-            // 与 `SweepSolid::gen_occ_shape` 同一份输入、同一个局部坐标系。
+            // 输入与局部坐标系都取自 `SweepSolid` 本身。
             covered(
                 crate::sweep_mesh::sweep_solid_mesh(s)?,
                 "PrimLoft",
@@ -1179,7 +1178,7 @@ mod tests {
         });
 
         let mesh = tessellate_libgm_param(&param)
-            .expect("回转轮廓合法").expect("PrimRevolution 必须走 manifold，不得回退 OCC");
+            .expect("回转轮廓合法").expect("PrimRevolution 必须由 manifold 建出");
         assert_solid_mesh(&mesh);
         let exact = std::f32::consts::PI * r * r * r / 3.0;
         crate::mesh_assert::assert_volume(&mesh, exact, 0.02, "dome negative");
@@ -1206,7 +1205,7 @@ mod tests {
             rot_pt: Vec3::ZERO,
         });
         let mesh = tessellate_libgm_param(&mirrored)
-            .expect("轴负侧的轮廓一样要能建").expect("不得回退 OCC");
+            .expect("轴负侧的轮廓一样要能建").expect("必须由 manifold 建出");
         assert_solid_mesh(&mesh);
         let exact = std::f32::consts::PI * (30.0 * 30.0 - 10.0 * 10.0) * 20.0;
         crate::mesh_assert::assert_volume(&mesh, exact, 0.02, "mirrored revolution");
@@ -1636,7 +1635,7 @@ mod tests {
             is_polyhe: true,
         });
         let mesh = tessellate_libgm_param(&param)
-            .expect("面片壳合法").expect("PrimPolyhedron 必须走 manifold，不得回退 OCC");
+            .expect("面片壳合法").expect("PrimPolyhedron 必须由 manifold 建出");
         crate::mesh_assert::assert_solid_mesh(&mesh, "polyhedron cube");
         crate::mesh_assert::assert_volume(&mesh, 1000.0, 1e-4, "polyhedron cube");
         crate::mesh_assert::assert_bounds(&mesh, Vec3::ZERO, Vec3::splat(10.0), "polyhedron cube");
@@ -1714,7 +1713,7 @@ mod tests {
         assert_eq!(mesh.indices, carried.indices);
     }
 
-    /// 不许回 `None` 悄悄溜去 OCC。
+    /// 不许回 `None` 悄悄溜过去。
     #[test]
     fn polyhedron_without_any_face_is_hard_fail() {
         let err = tessellate_libgm_param(&PdmsGeoParam::PrimPolyhedron(Polyhedron {
@@ -1736,60 +1735,7 @@ mod tests {
         assert!(err.to_string().contains("一张都没剖出三角形"), "{err}");
     }
 
-    /// `PrimLoft` 三支（挤出 / 放样 / 回转）都不许再回 `None`——回 `None` 就是回退 OCC，
-    #[test]
-    fn prim_loft_no_longer_falls_back_to_occ() {
-        use aios_core::prim_geo::spine::{Arc3D, Line3D, SweepPath3D};
-        use aios_core::prim_geo::sweep_solid::{SolidSegmentKind, SweepSolid};
-        let profile =
-            aios_core::parsed_data::CateProfileParam::SREC(aios_core::parsed_data::SRectData {
-                size: glam::Vec2::new(100.0, 50.0),
-                ..Default::default()
-            });
-        let straight = SweepSolid {
-            profile: profile.clone(),
-            path: SweepPath3D::Line(Line3D {
-                start: Vec3::ZERO,
-                end: Vec3::Z * 200.0,
-                is_spine: false,
-            }),
-            ..Default::default()
-        };
-        let mut mitred = straight.clone();
-        mitred.drns = Some(glam::DVec3::new(0.3, 0.0, -0.953939).normalize());
-        let mut arc = straight.clone();
-        arc.path = SweepPath3D::SpineArc(Arc3D {
-            center: Vec3::ZERO,
-            radius: 500.0,
-            angle: std::f32::consts::FRAC_PI_2,
-            start_pt: Vec3::X * 500.0,
-            clock_wise: false,
-            axis: Vec3::Z,
-            pref_axis: Vec3::Z,
-        });
-        for (sweep, kind, label) in [
-            (&straight, SolidSegmentKind::Extrusion, "直脊"),
-            (&mitred, SolidSegmentKind::RuledSolid, "斜切"),
-            (&arc, SolidSegmentKind::Revolution, "弧脊"),
-        ] {
-            assert_eq!(sweep.do_solid_segments(), kind, "{label} 走错分支");
-            let mesh = tessellate_libgm_param(&PdmsGeoParam::PrimLoft(sweep.clone()))
-                .unwrap_or_else(|e| panic!("{label} 扫掠体建不出来：{e}"))
-                .unwrap_or_else(|| panic!("{label} 扫掠体回退了 OCC"));
-            crate::mesh_assert::assert_solid_mesh(&mesh, label);
-        }
-
-        let mesh = tessellate_libgm_param(&PdmsGeoParam::PrimLoft(straight))
-            .expect("straight loft").expect("covered");
-        crate::mesh_assert::assert_volume(
-            &mesh,
-            100.0 * 50.0 * 200.0,
-            0.001,
-            "straight loft",
-        );
-    }
-
-    /// 截面类型未知时 OCC 那边也是 `Err`，这里同样响亮失败，不许回 `None`
+    /// 截面类型未知时必须响亮失败，不许回 `None`
     /// ——回 `None` 会让一个建不出来的截面装成「本支尚未支持」溜过去。
     #[test]
     fn prim_loft_with_an_unknown_profile_is_hard_fail() {

@@ -119,7 +119,7 @@ pub async fn execute_manual_update(
 
 ## 阶段 3：解析 ZONE 和模型交付单元
 
-状态：已完成（`manual_update.rs`：`OwnershipSnapshot`/`build_owner_overlay`/`resolve_zone`/`resolve_delivery_unit`/`build_zone_rollup`，预览 DTO `DbnumPreview.zones` 填充仅限 DESI 库；单测覆盖本阶段全部最小检查。测试运行用 `cargo test --lib --no-default-features --features "ws,gen_model,project_hd"`——默认 occ/manifold 特性生成的测试二进制在本机因 OCCT 7.8 的 `jemalloc.dll`/`tbb12.dll` 运行时依赖缺失无法启动，库本身 `cargo check --lib` 默认特性编译通过）
+状态：已完成（`manual_update.rs`：`OwnershipSnapshot`/`build_owner_overlay`/`resolve_zone`/`resolve_delivery_unit`/`build_zone_rollup`，预览 DTO `DbnumPreview.zones` 填充仅限 DESI 库；单测覆盖本阶段全部最小检查。测试运行用 `cargo test --lib --no-default-features --features "ws,gen_model,project_hd"`，库本身 `cargo check --lib` 默认特性编译通过）
 
 后端主要文件：
 

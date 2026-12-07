@@ -467,9 +467,8 @@ jobs:
   # 数据全来自仓内 issue-019 会话快照夹具。房间增量档要 bin/surreal.exe 与
   # testbed 项目副本，留在本地跑（见 python/README.md）。
   #
-  # 绑定按 Q7 决策钉死「与服务同一套默认 feature」的单一构建形态。OCC 摘除
-  # （specs/009 X1a/X1b）之后这套 feature 不再链任何外部原生库，OCCT provisioning
-  # 随之删除。
+  # 绑定按 Q7 决策钉死「与服务同一套默认 feature」的单一构建形态。这套 feature
+  # 不链接任何外部原生库。
   python-bindings:
     runs-on: windows-latest
     timeout-minutes: 180
@@ -645,8 +644,7 @@ jobs:
           python -m pip install --force-reinstall $wheel.FullName
 
       # 先单独试一次 import：加载失败会让整档 60+ 条用例一起变成同一条错误，
-      # 噪声盖过信号。OCC 摘除后扩展不再链外部原生库，一句真 import 就够了；
-      # 原先那套读 PE 导入表递归找缺失 DLL 的探针是为 OCCT 写的，随它一起删。
+      # 噪声盖过信号。扩展不链接外部原生库，一句真 import 就够了。
       - name: Smoke-import the extension
         shell: pwsh
         run: |

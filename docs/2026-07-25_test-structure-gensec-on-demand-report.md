@@ -6,7 +6,7 @@
 
 - 当前样本库中 398 个 GENSEC 均来自 dbnum 8000，dbnum 7997 没有 GENSEC，故本轮使用真实 8000 数据，未伪造 7997 通过结果。
 - GENSEC 的生成根正确归一到 `SUPPO`；修改 GENSEC 或其 `SPINE` 子构件时，不会把 GENSEC/FTUB 错当成最小交付单元。
-- 修复前，真实圆角 SPRO 在 OCC 网格化阶段报错 `encountered a face with no triangulation`。
+- 修复前，真实圆角 SPRO 在网格化阶段报错 `encountered a face with no triangulation`。
 - 修复后，BEAM、BOX 两种 GTYP 以及 3 种不同 SPRE 的真实 GENSEC 均已产生 `inst_relate`、`inst_info`、有限 AABB 和可用 mesh。
 - 首次遇到未解析 SPRE 时，开启默认 CATA 闭包可以自动解析依赖；关闭闭包时失败属于预期的“目录尚未加载”，不是伪通过。
 
@@ -31,9 +31,9 @@
 
 真实 `24384/25743` 使用 20 点 SPRO，包含 16 个非零 FRADIUS。新接入的
 `rust-ploop-processor` 处理后又在 `convert_vertices_to_polyline` 中把 FRADIUS
-转换为 bulge，OCC 可以创建 shape，但其中存在无法三角化的 face。
+转换为 bulge，生成的 shape 中存在无法三角化的 face。
 
-修复：OCC wire 恢复使用项目已有的 `gen_polyline_original` 圆角算法。真实参数回归
+修复：截面 wire 恢复使用项目已有的 `gen_polyline_original` 圆角算法。真实参数回归
 测试由红转绿。
 
 ### 2. 直线 SPINE 端面方向误判
@@ -44,7 +44,7 @@ GENSEC 直线 SPINE 的外法向是起点 `-Z`、终点 `+Z`。旧逻辑把起�
 修复：
 
 - 起点以 `-Z` 为标准法向；
-- 非斜切恒截面直线使用 OCC 原生 extrusion，不再用两个近似重合截面 loft；
+- 非斜切恒截面直线直接按截面挤出（extrusion），不再用两个近似重合截面 loft；
 - 仅对真正的斜切端面应用端面矩阵。
 
 ### 3. `SweepSolid::default()` 无限递归
@@ -102,7 +102,7 @@ cargo test live_generates_a_missing_model --lib -- --ignored --nocapture
 
 结果：
 
-- GENSEC 真实 SPRO/OCC 回归：1 passed
+- GENSEC 真实 SPRO 回归：1 passed
 - 结构生成根、FLOOR 极端圆角、增量属性路由：3 passed
 - 真实 Surreal 按需生成：BEAM/BOX/SPRE 变体通过
 

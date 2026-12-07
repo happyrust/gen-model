@@ -36,7 +36,7 @@
    数据快照、权威根数、PE/水位、分段日志和语义 hash 命令。
 3. 为 `gen-model-cata-throughput` 建 focused integration manifest，只列其现有解析缓存模块、
    resolver/CATA 调用点、配置、测试和依赖失效 hook；不导入
-   OCC/RVM/其他未完成改动。
+   RVM/其他未完成改动。
 4. 在当前分支建立唯一集成点，先让已有解析缓存的 cache-off/on 测试重新通过，再开始产品优化。
 
 ### 阶段 1：归因与 CATA 产品边界

@@ -64,7 +64,7 @@
       （不立即消费，FR-4）。
 - [ ] T12 调用点改造 —— `src/fast_model/mesh_generate.rs` AABB 段尾：把 `target_refnos`
       （本批刚落 `aabb` / `aabb_d`、因而刚满足 `aabb.d != none` 的那批）并入候选集。
-- [ ] T13 消费点搬到生成任务终态：mesh / OCC / manifold / AABB 全部完成且任务成功之后
+- [ ] T13 消费点搬到生成任务终态：mesh / manifold / AABB 全部完成且任务成功之后
       才刷新（FR-4）。用源码顺序断言钉住「`insts_flat` 写入点不早于几何终态」
       （验收 5）。
 - [ ] T14 刷新实现：按 record id 点名
