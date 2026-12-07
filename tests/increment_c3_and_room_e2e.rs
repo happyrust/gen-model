@@ -19,8 +19,8 @@ use aios_core::pdms_types::RefU64;
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::shape::pdms_shape::PlantMesh;
 use aios_core::{NamedAttrValue, RefnoEnum, SUL_DB};
+use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 use aios_database::data_interface::{
-    ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement},
     embedded_surql::{define_embedded_functions_on, missing_embedded_functions_on},
     generation_root::{GenerationRoot, GenerationRootKind, resolve_delivery_unit_types},
     helper::{delete_inst_relate_cascade, delete_inst_relate_subtree},

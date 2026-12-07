@@ -14,11 +14,11 @@ use anyhow::Context;
 
 use aios_e3d_record::direct_index::DbIndexes;
 use super::direct_store::{DirectStore, DirectStoreError};
-use super::generation_root::{
+use crate::data_interface::generation_root::{
     GenerationNode, GenerationRoot, SubtreeElement, enumerate_generation_roots_in_subtree,
     resolve_element_generation_root,
 };
-use super::group_membership::{
+use crate::data_interface::group_membership::{
     GroupIndex, GroupMembers, GroupScope, ResolvedMember, SecondaryParent, UnresolvedSlot,
     expand_group_with_rules_on, is_group_noun, resolved_members_with_rules,
 };
@@ -1095,9 +1095,9 @@ mod lazy_live_tests {
 
     #[test]
     fn tree_metadata_open_preserves_declaration_order_and_file_sizes() {
-        use crate::data_interface::direct_store::DirectSchema;
-        use crate::data_interface::mdb_membership::MdbDatabase;
-        use crate::data_interface::mdb_route_directory::MdbRouteDirectory;
+        use crate::e3d_direct::direct_store::DirectSchema;
+        use crate::e3d_direct::mdb_membership::MdbDatabase;
+        use crate::e3d_direct::mdb_route_directory::MdbRouteDirectory;
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let order = [9204_u32, 9201, 9203, 9202];
@@ -1180,13 +1180,13 @@ mod lazy_live_tests {
 
     #[tokio::test]
     async fn direct_tree_provider_drops_stale_service_when_is_current_false_and_invalidate_all_clears_slot() {
-        use crate::data_interface::direct_store::DirectSchema;
-        use crate::data_interface::mdb_membership::MdbDatabase;
-        use crate::data_interface::mdb_route_directory::MdbRouteDirectory;
+        use crate::e3d_direct::direct_store::DirectSchema;
+        use crate::e3d_direct::mdb_membership::MdbDatabase;
+        use crate::e3d_direct::mdb_route_directory::MdbRouteDirectory;
 
         let _invalidate_all_tests =
-            crate::data_interface::mdb_read_store::invalidate_all_test_guard();
-        let _remove_test_provider = crate::data_interface::mdb_read_store::RemoveTestProvider::new(
+            crate::e3d_direct::mdb_read_store::invalidate_all_test_guard();
+        let _remove_test_provider = crate::e3d_direct::mdb_read_store::RemoveTestProvider::new(
             "tree-provider-drop-test",
             "ALL",
         );
@@ -1302,7 +1302,7 @@ mod lazy_live_tests {
         let _ = err;
         assert!(provider.service.read().await.is_none(), "stale service slot must be cleared on failed open");
         assert_eq!(weak_svc.strong_count(), 0, "stale DirectTreeService (and its DbSet File handles) must be dropped immediately");
-        let _ = crate::data_interface::mdb_read_store::invalidate_all();
+        let _ = crate::e3d_direct::mdb_read_store::invalidate_all();
 
         let store2 = reader.view().expect("view2");
         let svc2 = Arc::new(DirectTreeService {

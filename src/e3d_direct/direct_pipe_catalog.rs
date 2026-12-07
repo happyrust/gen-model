@@ -8,8 +8,8 @@
 //!   `DirectStore::dbnum_of(under)` 位解，每库一条懒播种的 refno 高水位
 //!   `MockCatalog` 的 1_000_000 基同一纪律），属**测试/降级档**；
 
-use crate::data_interface::direct_store::DirectStore;
-use crate::data_interface::mdb_membership::{DbAccess, MdbDatabase};
+use crate::e3d_direct::direct_store::DirectStore;
+use crate::e3d_direct::mdb_membership::{DbAccess, MdbDatabase};
 use aios_core::{NamedAttrMap, NamedAttrValue, RefU64};
 use dashmap::DashMap;
 use e3d_io::refno::RefNo;

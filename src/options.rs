@@ -872,8 +872,8 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         // 夹具和配置里的 Windows 路径在 Linux 上不存在，按两种斜杠归一后的字面比较。
         _ => {
-            crate::data_interface::project_paths::path_key(a)
-                == crate::data_interface::project_paths::path_key(b)
+            crate::e3d_direct::project_paths::path_key(a)
+                == crate::e3d_direct::project_paths::path_key(b)
         }
     }
 }
@@ -1604,7 +1604,7 @@ pub fn watch_dbnums() -> Vec<u32> {
 /// 补充成员（`DbOption.toml` 的 `extra_element_dbnums`，**默认空**）：MDB 的 CURD 里没有、
 /// 但要和 MDB 声明的库一样追增量、建模型的设计库，以及它们引用、MDB 也没声明的目录库（CATA
 /// 只进模型面的目录定位，见 ADR-095 D7）。
-/// 只增不减（ADR-095）：它只能往 [`crate::data_interface::update_scope::UpdateScope`] 的
+/// 只增不减（ADR-095）：它只能往 [`crate::e3d_direct::update_scope::UpdateScope`] 的
 /// 放行集合里加库，不能把 MDB 声明的库挡掉——那是 issue #10 `manual_db_nums` 的老路。
 /// 去重保序口径与 [`watch_dbnums`] 相同。
 pub fn extra_element_dbnums() -> Vec<u32> {
@@ -1654,7 +1654,7 @@ pub fn catalogue_project_priority() -> Vec<String> {
 }
 
 /// `project_path` 之外的搜索根（ADR-078 D2），配置里写什么就给什么；归一与去重在
-/// [`crate::data_interface::mdb_closure::search_roots`]。默认空。
+/// [`crate::e3d_direct::mdb_closure::search_roots`]。默认空。
 pub fn project_search_paths() -> Vec<String> {
     load_ext_fields()
         .project_search_paths

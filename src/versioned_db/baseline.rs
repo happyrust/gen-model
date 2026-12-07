@@ -9,8 +9,8 @@
 
 use aios_core::RefU64;
 
-use crate::data_interface::e3d_collector::BaselineChunk;
-use crate::data_interface::ele_ops::{ElementRows, UdaKeyMap};
+use crate::e3d_direct::e3d_collector::BaselineChunk;
+use crate::e3d_direct::ele_ops::{ElementRows, UdaKeyMap};
 use crate::data_interface::element_batch::{
     BatchItem, ElementBatchReport, WriteMode, render_item_transactions_with_limits,
 };
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn uda_values_produce_an_att_uda_batch() {
-        use crate::data_interface::uda_keys::UdaDefinitionRow;
+        use crate::e3d_direct::uda_keys::UdaDefinitionRow;
         let hash = 0x171F_AD39 + 77;
         let keys = UdaKeyMap::from_rows([UdaDefinitionRow {
             id: RefU64((24381u64 << 32) | 9),

@@ -240,8 +240,8 @@ async fn capture_snapshot(
         );
         source.verify_path_identity()?;
 
-        let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
-        let set = crate::data_interface::e3d_collector::open_pinned_set(
+        let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
+        let set = crate::e3d_direct::e3d_collector::open_pinned_set(
             schema.as_ref(),
             source.path(),
             source.db_type(),

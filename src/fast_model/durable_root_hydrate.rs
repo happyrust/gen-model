@@ -25,7 +25,7 @@ use super::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectedTube, RootReceipt, packed_refno,
 };
 use crate::data_interface::generation_root::refno_from_e3d;
-use crate::data_interface::refno_route::refno_dbnum_of;
+use aios_e3d_record::refno_route::refno_dbnum_of;
 
 /// 回执上的来源标记：这根是从持久库装回来的，落款要现算，不能假装内存里本来就有目标。
 pub(crate) const HYDRATED_VIA: &str = "hydrate";

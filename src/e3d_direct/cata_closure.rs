@@ -22,12 +22,12 @@ use serde::{Deserialize, Serialize};
 use surrealdb::{Surreal, engine::any::Any};
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::data_interface::cata_closure_cache::{
+use crate::e3d_direct::cata_closure_cache::{
     CachedCataElement, CatalogueIdentity, closure_cache,
 };
-use crate::data_interface::dbnum_state::WATERMARK_TABLE;
-use crate::data_interface::increment_pipeline::wrap_in_transaction;
-use crate::data_interface::on_demand_db::OnDemandDbSession;
+use aios_increment::dbnum_state::WATERMARK_TABLE;
+use super::primitives::wrap_in_transaction;
+use crate::e3d_direct::on_demand_db::OnDemandDbSession;
 
 /// B+树索引起始标记 / 无效 ref0（需跳过）。
 const INVALID_REF0_SENTINEL: u32 = 0x8000_0001;
@@ -39,23 +39,7 @@ pub(crate) fn is_valid_ref0(ref0: u32) -> bool {
 
 // Phase 1：ref0→dbnum 定位器（Q2=B）
 
-/// 把一个引用（`RefU64`）定位到它所属的 db —— 闭包引擎唯一的外部依赖。
-pub trait CataDbLocator {
-    /// Membership is independent of source-file availability.
-    fn contains_dbnum(&self, dbnum: u32) -> bool {
-        self.file_of(dbnum).is_some()
-    }
-    /// `ref0`（`RefU64::get_0()`）-> 所属 dbnum。
-    fn dbnum_of_ref0(&self, ref0: u32) -> Option<u32>;
-    /// Resolve an affiliation without hiding an ambiguous Ref0 behind iteration order.
-    fn resolve_ref0(&self, ref0: u32) -> anyhow::Result<Option<u32>> {
-        Ok(self.dbnum_of_ref0(ref0))
-    }
-    /// dbnum -> db_type（如 "CATA" / "DESI"）。
-    fn db_type_of(&self, dbnum: u32) -> Option<String>;
-    /// dbnum -> (project, db 文件路径)。
-    fn file_of(&self, dbnum: u32) -> Option<(String, PathBuf)>;
-}
+pub use super::primitives::CataDbLocator;
 
 /// 一个 dbnum 的文件身份（供 `db_type_of` / `file_of`）。
 #[derive(Debug, Clone)]
@@ -463,12 +447,12 @@ impl InMemoryCataLocator {
         if manifest.is_empty() {
             let mut projects = vec![project.to_string()];
             // 依赖项目 = MDB 闭包（ADR-078），不再是 `included_projects`。
-            projects.extend(crate::data_interface::project_paths::project_names(option));
+            projects.extend(crate::e3d_direct::project_paths::project_names(option));
             projects.sort_unstable();
             projects.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
             for catalogue_project in projects {
                 let Some(catalogue_dir) =
-                    crate::data_interface::project_paths::resolve_project_root(
+                    crate::e3d_direct::project_paths::resolve_project_root(
                         option,
                         &catalogue_project,
                     )
@@ -588,7 +572,7 @@ impl InMemoryCataLocator {
             }
             discovered.push((header, path.to_path_buf()));
         }
-        let collapsed = crate::data_interface::extract_family::collapse_extract_families(
+        let collapsed = crate::e3d_direct::extract_family::collapse_extract_families(
             discovered
                 .iter()
                 .map(|(header, path)| (project.to_string(), header.db_no, path.clone())),
@@ -745,7 +729,7 @@ fn scan_identity_ref0s(path: &Path, _db_type: &str, project: &str) -> anyhow::Re
 /// `children_map` 基线作灰度与回滚。失败或成功空扫描均上浮（该库暂不可定位，且不发布缓存）。
 /// 同步路径上。落库交给 [`CataLocator::build_for_project`] 那个 async 收口点。
 fn scan_db_ref0s(path: &Path, project: &str) -> anyhow::Result<Vec<u32>> {
-    match crate::data_interface::on_demand_db::scan_ref0s(path, project) {
+    match crate::e3d_direct::on_demand_db::scan_ref0s(path, project) {
         Ok(ref0s) if !ref0s.is_empty() => {
             crate::data_interface::parse_error::note_file_success(path);
             Ok(ref0s)
@@ -790,7 +774,7 @@ fn locator_fingerprint(path: &Path) -> String {
 
 fn compute_locator_fingerprint(path: &Path) -> String {
     let leaf = file_fingerprint(path);
-    match crate::data_interface::extract_family::parent_path_of(path)
+    match crate::e3d_direct::extract_family::parent_path_of(path)
         .filter(|parent| parent.is_file())
     {
         Some(parent) => format!("{leaf}|{}", file_fingerprint(&parent)),
@@ -830,7 +814,7 @@ pub(crate) fn locator_fingerprints_for_paths(
             continue;
         }
         let known_leaf = known_file_fingerprints.and_then(|map| map.get(path).cloned());
-        let parent_opt = crate::data_interface::extract_family::parent_path_of(path);
+        let parent_opt = crate::e3d_direct::extract_family::parent_path_of(path);
         match (known_leaf, parent_opt) {
             (Some(leaf), None) => {
                 resolved.insert(path.clone(), leaf);
@@ -854,7 +838,7 @@ pub(crate) fn locator_fingerprints_for_paths(
         let compute_one = |(path, known_leaf): (PathBuf, Option<String>)| {
             let fp = match known_leaf {
                 Some(leaf) => {
-                    match crate::data_interface::extract_family::parent_path_of(&path)
+                    match crate::e3d_direct::extract_family::parent_path_of(&path)
                         .filter(|parent| parent.is_file())
                     {
                         Some(parent) => format!("{leaf}|{}", file_fingerprint(&parent)),
@@ -863,7 +847,7 @@ pub(crate) fn locator_fingerprints_for_paths(
                 }
                 None => {
                     let leaf = file_fingerprint(&path);
-                    match crate::data_interface::extract_family::parent_path_of(&path) {
+                    match crate::e3d_direct::extract_family::parent_path_of(&path) {
                         Some(parent) => {
                             if let Some(parent_fp) =
                                 known_file_fingerprints.and_then(|map| map.get(&parent))
@@ -1799,7 +1783,7 @@ pub async fn ensure_cata_refnos_parsed(
 
     // 2. 小闭包 → 行（与三个写入点同一条闭包路，只收 CATA）。
     let seeds: BTreeSet<RefU64> = seeds.iter().copied().collect();
-    let rows = super::cata_dependency::resolve_catalogue_rows_with(&locator, &seeds).await?;
+    let rows = crate::data_interface::cata_dependency::resolve_catalogue_rows_with(&locator, &seeds).await?;
     for (dbnum, elements) in &rows.by_dbnum {
         crate::data_interface::batch_worker::note_dependency_location(
             "dependency_write",
@@ -1813,7 +1797,7 @@ pub async fn ensure_cata_refnos_parsed(
 
     // 3. 落库：目录行只有这一个出口（`Fresh` 命中即零成本；文件前移的先 Replace 刷新）。
     let report =
-        super::cata_dependency::persist_resolved_rows(project, &rows, watch_policy).await?;
+        crate::data_interface::cata_dependency::persist_resolved_rows(project, &rows, watch_policy).await?;
     crate::data_interface::batch_worker::note_dependency_progress(
         "dependency_write",
         None,

@@ -30,7 +30,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::Value;
 
-use aios_database::data_interface::direct_tree::DirectTreeService;
+use aios_database::e3d_direct::direct_tree::DirectTreeService;
 use aios_database::fast_model::room_model::RoomPanels;
 use aios_database::fast_model::spatial_rooms::{self, RoomsAvailability};
 

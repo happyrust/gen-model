@@ -43,9 +43,9 @@ async fn fast_path_stored_is_file_runs_through_remote_io_gate() {
         crate::data_interface::dbnum_state::escape_surql_str(&stored_old.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
-            projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
+            projects: vec![crate::e3d_direct::project_paths::ProjectWatchDirs {
                 project: "AvevaMarineSample".into(),
                 root: Some(tmp.path().join("AvevaMarineSample")),
                 db_dirs: vec![ams_dir.clone()],
@@ -156,7 +156,7 @@ async fn resolve_changed_file_and_dir_sweep_never_skip_disk_open_for_in_scope_or
     let refreshed = super::super::resolve_changed_file_header_and_sesno_with(
         &desi_path,
         meta.len(),
-        crate::data_interface::cata_closure::metadata_modified_ms(&meta),
+        crate::e3d_direct::cata_closure::metadata_modified_ms(&meta),
         |p| aios_e3d_record::db_file_header::read_basic_and_latest_sesno(p).map_err(|e| format!("{e:#}")),
         super::super::try_parse_db_basic_info,
     );
@@ -172,7 +172,7 @@ async fn resolve_changed_file_and_dir_sweep_never_skip_disk_open_for_in_scope_or
     let truncated = super::super::resolve_changed_file_header_and_sesno_with(
         &desi_path,
         meta.len(),
-        crate::data_interface::cata_closure::metadata_modified_ms(&meta),
+        crate::e3d_direct::cata_closure::metadata_modified_ms(&meta),
         |p| aios_e3d_record::db_file_header::read_basic_and_latest_sesno(p).map_err(|e| format!("{e:#}")),
         super::super::try_parse_db_basic_info,
     );
@@ -249,9 +249,9 @@ async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalatin
         crate::data_interface::dbnum_state::escape_surql_str(&comm_grown.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
-            projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
+            projects: vec![crate::e3d_direct::project_paths::ProjectWatchDirs {
                 project: "AvevaMarineSample".into(),
                 root: Some(tmp.path().join("AvevaMarineSample")),
                 db_dirs: vec![ams_dir.clone()],
@@ -903,9 +903,9 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
         .expect("997801 watermark row seeded");
     cleanup_state.applied_sesno = 2;
 
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
-            projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
+            projects: vec![crate::e3d_direct::project_paths::ProjectWatchDirs {
                 project: "AvevaMarineSample".into(),
                 root: Some(tmp.path().join("AvevaMarineSample")),
                 db_dirs: vec![ams_dir.clone()],

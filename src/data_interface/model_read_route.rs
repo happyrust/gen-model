@@ -26,8 +26,7 @@ pub async fn route_for(dbnum: u32) -> anyhow::Result<ModelReadRoute> {
         .await?
         .map(|state| (state.applied_sesno, state.model_sesno))
         .unwrap_or_default();
-    let in_flight = crate::data_interface::task_registry::TaskRegistry::global()
-        .has_running_data_batch_for(dbnum);
+    let in_flight = crate::e3d_direct::primitives::has_running_data_batch(Some(dbnum));
     Ok(route(dbnum, face, applied, model, in_flight))
 }
 
@@ -83,4 +82,11 @@ mod tests {
         .await;
         assert!(!memory_only_for(8000));
     }
+}
+
+pub async fn route_for_with(dbnum: u32, in_flight: bool) -> anyhow::Result<ModelReadRoute> {
+    let face = crate::options::data_face();
+    if face.is_read_through() { return Ok(route(dbnum, face, 0, 0, false)); }
+    let (applied, model) = crate::data_interface::dbnum_state::read(dbnum).await?.map(|s| (s.applied_sesno, s.model_sesno)).unwrap_or_default();
+    Ok(route(dbnum, face, applied, model, in_flight))
 }

@@ -13,7 +13,7 @@ mod archive;
 use aios_core::RefnoEnum;
 use aios_core::pdms_types::RefU64;
 use aios_e3d_record::db_file_header::snapshot_presence;
-use aios_database::data_interface::e3d_collector::{read_element_at, stream_baseline};
+use aios_database::e3d_direct::e3d_collector::{read_element_at, stream_baseline};
 use aios_e3d_record::ele_data::EleData;
 use aios_e3d_record::frozen_source::FrozenSource;
 use archive::verify_and_extract;
@@ -80,7 +80,7 @@ fn view(ele: &EleData) -> ElementView {
 struct StreamedBaseline {
     _extracted: archive::ExtractedFixture,
     frozen: FrozenSource,
-    stats: aios_database::data_interface::e3d_collector::BaselineStats,
+    stats: aios_database::e3d_direct::e3d_collector::BaselineStats,
     elements: Vec<(u32, EleData)>,
     chunk_sizes: Vec<usize>,
 }

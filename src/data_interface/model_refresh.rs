@@ -718,31 +718,31 @@ impl ModelRefreshPolicy {
         persisted: &crate::fast_model::e3d_mesh_store::E3dPersistReport,
     ) -> anyhow::Result<(
         std::sync::Arc<e3d_io::db_element::DbSet>,
-        crate::data_interface::read_through::ReadThroughSource,
+        crate::e3d_direct::read_through::ReadThroughSource,
     )> {
         let sesno = persisted
             .source_sesno
             .context("generation report carries no source session; cannot write through")?;
         let (file, db_type) = service.source_pin(dbnum)?;
-        let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
-        let set = crate::data_interface::e3d_collector::open_pinned_set(
+        let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
+        let set = crate::e3d_direct::e3d_collector::open_pinned_set(
             schema.as_ref(),
             &file,
             &db_type,
             sesno,
         )?;
-        let source = crate::data_interface::read_through::ReadThroughSource { dbnum, file, sesno };
+        let source = crate::e3d_direct::read_through::ReadThroughSource { dbnum, file, sesno };
         Ok((set, source))
     }
 
     /// 一根的写透：`visited ∪ 祖先链` → durable mirror spool。文件属性读取本身不受
     async fn write_through_root(
         set: &std::sync::Arc<e3d_io::db_element::DbSet>,
-        source: &crate::data_interface::read_through::ReadThroughSource,
+        source: &crate::e3d_direct::read_through::ReadThroughSource,
         root: e3d_io::refno::RefNo,
         visited: &[e3d_io::refno::RefNo],
     ) -> anyhow::Result<()> {
-        use crate::data_interface::read_through;
+        use crate::e3d_direct::read_through;
         let refnos = match read_through::subtree_with_ancestors(set, root, visited) {
             Ok(refnos) => refnos,
             Err(error) => {
@@ -800,7 +800,7 @@ impl ModelRefreshPolicy {
     /// as the element mirror.  The queued SQL is a full idempotent replacement;
     /// replay never reads the current source files or the current memory store.
     fn spool_model_root(
-        source: &crate::data_interface::read_through::ReadThroughSource,
+        source: &crate::e3d_direct::read_through::ReadThroughSource,
         root: e3d_io::refno::RefNo,
     ) -> anyhow::Result<()> {
         let option = aios_core::get_db_option();
@@ -814,7 +814,7 @@ impl ModelRefreshPolicy {
             &option.mdb_name,
         )?;
         let snapshot_epoch =
-            crate::data_interface::mdb_memory_store::get(&option.project_name, &option.mdb_name)
+            crate::e3d_direct::mdb_memory_store::get(&option.project_name, &option.mdb_name)
                 .map(|snapshot| snapshot.epoch())
                 .unwrap_or_else(|| u64::from(source.sesno));
         spool.persist(
@@ -841,7 +841,7 @@ impl ModelRefreshPolicy {
             let sql = format!("SELECT VALUE id FROM [{keys}] WHERE deleted = true;");
             let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
             for value in response.take::<Vec<surrealdb::sql::Thing>>(0)? {
-                deleted.push(crate::data_interface::pe_hierarchy::pe_thing_to_refno(value)?);
+                deleted.push(crate::e3d_direct::primitives::pe_thing_to_refno(value)?);
             }
         }
         if deleted.is_empty() {

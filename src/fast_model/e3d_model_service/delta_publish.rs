@@ -28,11 +28,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::data_interface::cata_closure::{CataDbLocator, InMemoryCataLocator};
-use crate::data_interface::direct_store::{DbPin, DirectSchema};
+use crate::e3d_direct::cata_closure::{CataDbLocator, InMemoryCataLocator};
+use crate::e3d_direct::direct_store::{DbPin, DirectSchema};
 use crate::data_interface::geom_error::GeometryFailurePolicy;
-use crate::data_interface::mdb_membership;
-use crate::data_interface::model_source;
+use crate::e3d_direct::mdb_membership;
+use crate::e3d_direct::model_source;
 use crate::data_interface::rigid_motion::{
     RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
 };

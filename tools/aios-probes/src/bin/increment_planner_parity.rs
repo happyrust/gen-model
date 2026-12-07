@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aios_core::{RefU64, RefnoEnum};
-use aios_database::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
+use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
 use aios_database::data_interface::generation_root::resolve_delivery_unit_types;
 use aios_database::data_interface::increment_pipeline::IncrementPipeline;
 use aios_database::data_interface::manual_update::{

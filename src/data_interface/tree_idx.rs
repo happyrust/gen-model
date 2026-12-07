@@ -37,7 +37,7 @@ use surrealdb::sql::Thing;
 use surrealdb::{Surreal, engine::any::Any};
 
 use super::dbnum_state::{self, escape_surql_str};
-use super::refno_route::{EXTENTS, word0_of};
+use aios_e3d_record::refno_route::{EXTENTS, word0_of};
 
 pub(crate) use aios_increment::tree_idx_sql::{
     IngestIndex, LAYOUT, MARKER_BASE, MARKER_BASE_ROWS, STATE_TABLE, render_base_for_marker,
@@ -131,7 +131,7 @@ pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
         .filter_map(|element| element.owner)
         .filter(|owner| {
             !by_refno.contains_key(owner)
-                && super::refno_route::refno_dbnum(*owner).is_some_and(|other| other != dbnum)
+                && aios_e3d_record::refno_route::refno_dbnum(*owner).is_some_and(|other| other != dbnum)
         })
         .collect::<Vec<_>>();
     let dangling = ordered
@@ -139,7 +139,7 @@ pub(crate) fn index_rows(dbnum: u32, elements: &[Element]) -> IndexRows {
         .filter_map(|element| element.owner)
         .filter(|owner| {
             !by_refno.contains_key(owner)
-                && super::refno_route::refno_dbnum(*owner).is_none_or(|other| other == dbnum)
+                && aios_e3d_record::refno_route::refno_dbnum(*owner).is_none_or(|other| other == dbnum)
         })
         .count();
 
@@ -223,7 +223,7 @@ fn latest_refno(thing: Thing) -> Option<RefU64> {
 }
 
 /// 一个 `word0` 的全部 `pe` 行：字符串主键 `{word0}_{ref1}` 的一段。和整库清除圈行用的是同一个写法。
-fn pe_segment(word0: u32) -> String { super::fast_delete::range_of("pe", &word0.to_string()) }
+fn pe_segment(word0: u32) -> String { crate::e3d_direct::primitives::range_of("pe", &word0.to_string()) }
 
 /// 这个库的 `pe` 行在主键上占的几段，回各段的 `word0`（按 extent 序号升序）。每个 extent 一个 `word0`，一段就是
 /// （7997 实测 2.9 秒）。这里反过来问：按 extent 序号从小到大一批一批数各段的行数（只数键，17 万行的一段 57 毫秒），
@@ -295,7 +295,7 @@ async fn elements_paged_on(db: &Surreal<Any>, dbnum: u32, page: usize) -> anyhow
         loop {
             let from = match &after {
                 None => pe_segment(word0),
-                Some(last) => format!("pe:{last}>..{word0}_{}", super::fast_delete::RANGE_END),
+                Some(last) => format!("pe:{last}>..{word0}_{}", crate::e3d_direct::primitives::RANGE_END),
             };
             let rows: Vec<PeRow> = db
                 .query(format!("SELECT id, owner, noun, deleted, dbnum FROM {from} LIMIT {page};"))
@@ -767,7 +767,7 @@ pub(crate) fn ingest_enabled() -> bool {
 pub(crate) fn render_ingest(dbnum: u32, elements: &[Element]) -> Result<(Vec<String>, IngestIndex), &'static str> {
     if elements
         .iter()
-        .any(|element| super::refno_route::refno_dbnum(element.refno) != Some(dbnum))
+        .any(|element| aios_e3d_record::refno_route::refno_dbnum(element.refno) != Some(dbnum))
     {
         return Err("有元素的 refno 不属于这个库");
     }
@@ -907,7 +907,7 @@ impl Side<'_> {
                 Some(owner) if chain.contains(&packed(owner)) => {
                     return Climb::Broken("属主成环");
                 }
-                Some(owner) if super::refno_route::refno_dbnum(owner) != Some(self.dbnum) => {
+                Some(owner) if aios_e3d_record::refno_route::refno_dbnum(owner) != Some(self.dbnum) => {
                     return Climb::Broken("有元素的属主在别的库里");
                 }
                 Some(owner) => current = owner,
@@ -1030,7 +1030,7 @@ async fn try_begin_window_on(
     let changed = changed.into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
     if changed
         .iter()
-        .any(|refno| super::refno_route::refno_dbnum(*refno) != Some(dbnum))
+        .any(|refno| aios_e3d_record::refno_route::refno_dbnum(*refno) != Some(dbnum))
     {
         return Ok(Err("变更元素里有 refno 不属于这个库的"));
     }
@@ -1368,7 +1368,7 @@ pub(crate) async fn paths_on(db: &Surreal<Any>, refnos: &[RefU64]) -> anyhow::Re
     let mut out = HashMap::new();
     let mut active: HashMap<RefU64, PathClimbState> = HashMap::new();
     for &refno in refnos {
-        let Some(dbnum) = super::refno_route::refno_dbnum(refno) else {
+        let Some(dbnum) = aios_e3d_record::refno_route::refno_dbnum(refno) else {
             continue;
         };
         active.entry(refno).or_insert_with(|| PathClimbState {
@@ -1502,7 +1502,7 @@ where
     if check_live && !can_read_live_index() {
         return Ok(None);
     }
-    let Some(dbnum) = super::refno_route::refno_dbnum(refno) else {
+    let Some(dbnum) = aios_e3d_record::refno_route::refno_dbnum(refno) else {
         return Ok(None);
     };
     let Some(before) = Footing::read_on(db)
@@ -1657,7 +1657,7 @@ pub(crate) async fn batch_ancestors_on(
                 .query(format!("array::distinct(array::flatten(SELECT VALUE ->pe_owner.out FROM [{pe_keys}]));"))
                 .await.context("补顶层祖先 1 跳 pe_owner 没送达")?.check().context("补顶层祖先 1 跳 pe_owner 失败")?;
             for thing in resp.take::<Vec<Thing>>(0)? {
-                ancestors.insert(super::pe_hierarchy::pe_thing_to_refno(thing)?);
+                ancestors.insert(crate::e3d_direct::primitives::pe_thing_to_refno(thing)?);
             }
         }
     }
@@ -2175,7 +2175,7 @@ pub(crate) async fn resolve_nodes_for_generation_roots_on(
             return Ok(None);
         }
         let r_u64 = refno.refno();
-        let Some(dbnum) = super::refno_route::refno_dbnum(r_u64) else {
+        let Some(dbnum) = aios_e3d_record::refno_route::refno_dbnum(r_u64) else {
             return Ok(None);
         };
         required_dbnums.insert(dbnum);
@@ -2524,7 +2524,7 @@ async fn prepare_footing_batch_on(
         let r_u64 = root.refno();
         let ok = root.is_valid()
             && root.is_latest()
-            && super::refno_route::refno_dbnum(r_u64).is_some_and(|dbnum| before.covers(dbnum));
+            && aios_e3d_record::refno_route::refno_dbnum(r_u64).is_some_and(|dbnum| before.covers(dbnum));
         if ok {
             covered.push(root);
         } else {

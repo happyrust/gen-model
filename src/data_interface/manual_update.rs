@@ -30,8 +30,8 @@ use crate::data_interface::batch_worker::TaskEnv;
 use crate::data_interface::dbnum_state::{
     self, DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
-use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
-use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
+use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
+use crate::e3d_direct::primitives::pe_thing_to_refno;
 use crate::data_interface::increment_manager::{
     INGEST_MAX_DEPTH, ScanGate, duplicate_dbnums, in_scope_with, is_candidate_db_file,
 };
@@ -45,11 +45,11 @@ use crate::data_interface::model_update_plan::{ModelUpdatePlan, ModelWorkAction,
 use crate::data_interface::node_generate_ingest::{
     NodeEnqueueLedger, NodeEnqueueOutcome, Reason as IngestReason,
 };
-use crate::data_interface::project_paths::resolve_project_root;
+use crate::e3d_direct::project_paths::resolve_project_root;
 use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
 use crate::data_interface::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::data_interface::tidb_manager::AiosDBManager;
-use crate::data_interface::update_scope::UpdateScope;
+use crate::e3d_direct::update_scope::UpdateScope;
 
 mod rollup;
 mod types;
@@ -405,7 +405,7 @@ pub(crate) fn collapse_scanned_file_candidates(
         .flat_map(|(_, group)| group)
         .chain(out_of_scope_cata.iter().cloned())
         .collect();
-    let collapsed = crate::data_interface::extract_family::collapse_extract_families(
+    let collapsed = crate::e3d_direct::extract_family::collapse_extract_families(
         all.iter()
             .map(|cand| (cand.project.clone(), cand.db_num, cand.path.clone())),
     );
@@ -1438,12 +1438,12 @@ impl AiosDBManager {
         };
         let handles = pins
             .into_iter()
-            .filter(|pin| crate::data_interface::model_source::is_element_db(&pin.db_type))
+            .filter(|pin| crate::e3d_direct::model_source::is_element_db(&pin.db_type))
             .filter_map(|pin| u32::try_from(pin.dbnum).ok().map(|dbnum| (dbnum, pin)))
             .map(|(dbnum, pin)| {
                 crate::data_interface::increment_manager::remote_io(move || {
                     let version =
-                        crate::data_interface::model_source::latest_source_version_of_file(
+                        crate::e3d_direct::model_source::latest_source_version_of_file(
                             dbnum,
                             &pin.db_type,
                             &pin.file,
@@ -1527,7 +1527,7 @@ impl AiosDBManager {
         Vec<crate::data_interface::increment_host::PhaseBlocker>,
     ) {
         // 候选项目 = MDB 闭包（ADR-078），不再是人手勾的 `included_projects`。
-        let mut projects = crate::data_interface::project_paths::project_names(&self.db_option);
+        let mut projects = crate::e3d_direct::project_paths::project_names(&self.db_option);
         if !projects
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(requested_project))
@@ -1621,7 +1621,7 @@ impl AiosDBManager {
             let selection =
                 crate::data_interface::increment_host::select_catalogue_candidates(
                     candidates,
-                    &crate::data_interface::project_paths::project_names(&self.db_option),
+                    &crate::e3d_direct::project_paths::project_names(&self.db_option),
                     &crate::options::catalogue_project_priority(),
                 );
             let selection_blocked = !selection.blockers.is_empty();
@@ -1898,7 +1898,7 @@ impl AiosDBManager {
                             cand.db_num
                         ));
                     }
-                    crate::data_interface::cata_closure::invalidate_project_locator_on(db, project)
+                    crate::e3d_direct::cata_closure::invalidate_project_locator_on(db, project)
                         .await;
                     warnings.push(format!(
                         "dbnum={}: 范围外 CATA 同号多文件，整组阻断且未登记任何观察值: {}",
@@ -2066,7 +2066,7 @@ impl AiosDBManager {
                         let base_sesno = chain
                             .ok()
                             .and_then(|chain| {
-                                crate::data_interface::e3d_collector::retained_sesno_at_or_before(
+                                crate::e3d_direct::e3d_collector::retained_sesno_at_or_before(
                                     &chain, base_sesno,
                                 )
                             })
@@ -2695,7 +2695,7 @@ impl AiosDBManager {
                 source.path(),
             ));
             let live_latest = tokio::task::spawn_blocking(move || {
-                crate::data_interface::model_source::latest_source_version(dbnum)
+                crate::e3d_direct::model_source::latest_source_version(dbnum)
                     .ok()
                     .map(|target| target.sesno as i32)
                     .unwrap_or(0)

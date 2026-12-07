@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use crate::data_interface::cata_cascade_window::CatalogueWindowReportExt;
+use crate::e3d_direct::cata_cascade_window::CatalogueWindowReportExt;
 use crate::data_interface::increment_host::{
     BatchIntent, DataPhase, DiscoveredBatch, IncrementHost, RegenRoot, WATCH_CONFIG_KEY,
     WATCH_SWITCH,
@@ -204,7 +204,7 @@ pub(crate) struct CatalogueReconcile {
     pub(super) unreadable_dbnums: BTreeSet<u32>,
     /// 每个过期库一条：`记在案的最旧会话 → 文件最新` 这一窗变了哪些目录件、该库有没有
     /// 反向引用表可供反查。收不了的窗口也在，带 `error`。
-    pub(crate) windows: Vec<crate::data_interface::cata_cascade_window::CatalogueWindowReport>,
+    pub(crate) windows: Vec<crate::e3d_direct::cata_cascade_window::CatalogueWindowReport>,
     /// P3：对上面那些窗口做的反查与排工。`None` = 没有过期库，没跑。
     pub(crate) cascade: Option<crate::data_interface::reverse_reference::CatalogueCascadeReport>,
     /// 监听限定（`watch_dbnums`）之外、库级目录落款却落在旧目录上的设计库，升序（GitHub #67）。
@@ -240,9 +240,9 @@ impl CatalogueReconcile {
 
 /// 收成的一窗：回执 + 窗口本体（逐件清单是反查的种子，不上 `/health`）。
 pub(super) struct StaleCatalogueWindow {
-    pub(super) report: crate::data_interface::cata_cascade_window::CatalogueWindowReport,
+    pub(super) report: crate::e3d_direct::cata_cascade_window::CatalogueWindowReport,
     /// 收不了是 `None`，回执里带 `error`。
-    pub(super) window: Option<crate::data_interface::cata_cascade_window::CatalogueWindow>,
+    pub(super) window: Option<crate::e3d_direct::cata_cascade_window::CatalogueWindow>,
 }
 
 /// 启动复核里的目录那一格（2026-09-04 启动增量审核 #4 → 2026-09-06 计划 P2 收窗 → P3 反查）。
@@ -366,7 +366,7 @@ async fn libraries_behind_outside_scope(
         let latest_by_file: BTreeMap<(u32, PathBuf), Option<u32>> = unique_files
             .into_par_iter()
             .map(|(catalogue, file)| {
-                let sesno = crate::data_interface::model_source::latest_source_version_of_file(
+                let sesno = crate::e3d_direct::model_source::latest_source_version_of_file(
                     catalogue, "CATA", &file,
                 )
                 .ok()
@@ -412,7 +412,7 @@ async fn reconcile_catalogue_group(
                 .into_par_iter()
                 .map(|(dbnum, file)| {
                     let sesno = file.and_then(|file| {
-                        crate::data_interface::model_source::latest_source_version_of_file(
+                        crate::e3d_direct::model_source::latest_source_version_of_file(
                             dbnum, "CATA", &file,
                         )
                         .ok()
@@ -639,7 +639,7 @@ pub struct CatalogueReconcileSnapshot {
     pub unreadable_catalogue_dbnums: usize,
     /// 前移了**且**反查没能精确回答（与 `StartupReconcile` 同一语义）。
     pub catalogue_cascade_degraded: bool,
-    pub catalogue_windows: Vec<crate::data_interface::cata_cascade_window::CatalogueWindowReport>,
+    pub catalogue_windows: Vec<crate::e3d_direct::cata_cascade_window::CatalogueWindowReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalogue_cascade: Option<crate::data_interface::reverse_reference::CatalogueCascadeReport>,
     /// 监听限定（`watch_dbnums`）之外、库级目录落款却落在旧目录上的设计库，升序（GitHub #67）。本进程
@@ -1049,7 +1049,7 @@ fn the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say() {
         CatalogueReconcile {
             stale: vec![7000],
             windows: vec![
-                crate::data_interface::cata_cascade_window::CatalogueWindowReport::failed(
+                crate::e3d_direct::cata_cascade_window::CatalogueWindowReport::failed(
                     7000,
                     11,
                     12,
@@ -1124,7 +1124,7 @@ fn the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say() {
 fn collect_stale_catalogue_windows(
     spans: &[(u32, u32, u32, Option<PathBuf>)],
 ) -> Vec<StaleCatalogueWindow> {
-    use crate::data_interface::cata_cascade_window::{
+    use crate::e3d_direct::cata_cascade_window::{
         CatalogueWindowReport, collect_catalogue_window_bounded,
     };
     spans
@@ -1384,11 +1384,11 @@ async fn enqueue_catalogue_cascade(
     let mut planned: BTreeMap<
         u32,
         (
-            crate::data_interface::model_source::SourceVersion,
+            crate::e3d_direct::model_source::SourceVersion,
             BTreeMap<String, String>,
         ),
     > = BTreeMap::new();
-    let mut versions: BTreeMap<u32, Option<crate::data_interface::model_source::SourceVersion>> =
+    let mut versions: BTreeMap<u32, Option<crate::e3d_direct::model_source::SourceVersion>> =
         BTreeMap::new();
     // 1. 反查命中的根：所在库落款仍旧的排；库落款已到 T 的算「已重算过」。
     for (dbnum, roots) in &cascade.roots {
@@ -1504,12 +1504,12 @@ async fn enqueue_catalogue_cascade(
 }
 /// 设计库文件最新会话，同一库只问一次（`latest_source_version` 自己还有按文件戳的缓存）。
 async fn latest_design_version(
-    versions: &mut BTreeMap<u32, Option<crate::data_interface::model_source::SourceVersion>>,
+    versions: &mut BTreeMap<u32, Option<crate::e3d_direct::model_source::SourceVersion>>,
     dbnum: u32,
-) -> anyhow::Result<crate::data_interface::model_source::SourceVersion> {
+) -> anyhow::Result<crate::e3d_direct::model_source::SourceVersion> {
     if !versions.contains_key(&dbnum) {
         let version = tokio::task::spawn_blocking(move || {
-            crate::data_interface::model_source::latest_source_version(dbnum)
+            crate::e3d_direct::model_source::latest_source_version(dbnum)
         })
         .await
         .ok()

@@ -1,3 +1,4 @@
+pub(crate) mod read_via;
 /// CATA 依赖闭包按需入库：每一批 DESI 写回都把它依赖的目录元素一起写进库（plan 2026-09-06 §3 D5–D7）。
 pub mod cata_dependency;
 pub mod db_model;
@@ -6,29 +7,23 @@ pub mod dbnum_initialize;
 /// 元素数据行的批量渲染器：先删后插、每表一条 `INSERT IGNORE`（plan 2026-09-06 §3 D1/D2）。
 /// rocksdb 形态下基线与增量唯一的写法出口。
 pub mod element_batch;
-pub mod mdb_read_store;
 /// PE 写事务的包装（`BEGIN / COMMIT`、上限、切块、执行；原 `dbnum_stats`，ADR-071 D6 / S7 搬出）。
 pub mod pe_batch;
 /// 落盘写者（ADR-077）：按 lane 的有界通道 + 后台单写者，属性 / 模型各一条 lane，不同 lane 并发、同 lane 串行。
 pub mod persist_writer;
 /// 数据面事务切块上限（plan 2026-09-06 §3 D3）：2 MiB / 5000 行 / 1000 元素，可配。
-pub mod uda_catalog_provider;
 // pub mod spatial_model;
 pub mod structs;
 pub mod tidb_manager;
 
 
 
-pub mod project_paths;
 
 /// 项目定位器（ADR-078 D2）：项目码 → 库目录，只在人指定的搜索根里按 `<code>000` 找。
-pub mod project_locator;
 
 /// MDB 闭包（ADR-078 D1）：要开哪些项目由主项目 SYS 里该 MDB 的 CURD 声明按项目码派生，
 /// 每个码交给 `project_locator` 定位；`included_projects` 不再参与。
-pub mod mdb_closure;
 
-pub mod extract_family;
 
 /// 模型增量类型限定（`model_incremental_types`）：只圈模型消费，数据增量不受影响。
 pub mod model_type_scope;
@@ -57,23 +52,16 @@ pub mod sesno_range;
 
 /// 数据面的元素记录 `EleData`（自 old-parse-pdms-db `parse::EleData` 原样搬入，e3d-io 收集器的产物）。
 
-pub mod direct_pipe_catalog;
-pub mod direct_spec_catalog;
 /// 数据面操作类型与 SurrealQL 渲染（`EleOperationData` 家族，自 old-pdms-io `io.rs` 原样搬入）。
-pub mod ele_ops;
-pub mod pipe_model_adapter;
 
 /// UKEY → UDA 定义 refno（`ATT_UDA` 行 `u` 链接的来源；替代 `aios_core::get_uda_refno` 的逐个点查）。
-pub mod uda_keys;
 
 /// 库文件头 / 会话页读法（e3d-io 版，替代 `DbPageBasicInfo` / `PdmsIO`）。
 
 /// 按 dbnum 的文件世代账本：`(FileIdentity, latest_sesno)` 任一变化 +1，区分会话前进 / 回滚 / 换文件
 /// （母计划不变量 7；阶段 4/5 切片接线，本模块纯内存）。
-pub mod db_generation;
 
 /// 项目内全部数据库的 DAB session tag 启动聚合，以及 `/health` 的有界只读快照。
-pub mod dabacon_tag_summary;
 
 /// 冻结源：收集时冻住的文件世代与目标会话（替代 `SnapshotToken` / `DabaconSnapshot`）。
 
@@ -92,18 +80,14 @@ pub mod pe_hierarchy;
 pub(crate) mod task_effects;
 
 /// e3d-io 净窗口收集器：数据面增量窗口的默认底座（替代 old-pdms-io `net_window`）。
-pub mod e3d_collector;
 
 /// 数据面读透：读透形态（`data_face = read-through`）下 `pe` / `ATT_*` / `pe_owner` 行的唯一
 /// 来源——生成一根顺手写透子树、`element/ensure` 按需读透；行形状与基线 / 增量同一份。
-pub mod read_through;
 
 /// Complete file-side element attributes (system, explicit and Dictionary UDA)
 /// plus the bounded read-through backup queue used by the HTTP API.
-pub mod element_attributes;
 
 /// 文件观察登记：监控目录、文件名→全路径、文件头缓存（替代 old-pdms-io `PdmsWatcher` 的状态部分）。
-pub mod db_file_registry;
 
 // `file_sync`（`.cba` 压缩与远端 clone）2026-11-23 随 feature `mqtt` 退役。
 
@@ -129,13 +113,11 @@ pub mod fast_delete;
 
 pub mod manual_update;
 
-pub mod mdb_membership;
 
 /// SHA-256 摘要（原 `model_publish_queue::digest`，ADR-071 S7 搬出）。
 pub mod digest;
 /// 本 MDB 的元素骨架（noun + owner + ref0 归属），进程级常驻，启动时从 e3d-io 预热。
 /// 属性不在里面——那一档实测 1.29 GiB，见模块头。
-pub mod mdb_memory_store;
 pub mod mirror_spool;
 /// 模型覆盖的只读取数（模型门 / 目录落款核对与反向级联排工；原 `model_update_pending`，
 /// ADR-071 S7 搬出）。`gen_root` 表退役后（ADR-079）它只读水位行与进程内账本。
@@ -148,7 +130,6 @@ pub mod model_scope_regen;
 /// 数据窗口的内存产物 + 同步落库口（原 `model_publish_queue/{structured_data_sink,
 pub mod window_landing;
 
-pub mod update_scope;
 
 pub mod on_demand_model;
 
@@ -162,7 +143,6 @@ pub(crate) mod ingest_progress;
 /// 投影删除的入口：根锁 → 库级生成锁 → 结算受影响的根 → 墓碑 → 删除提交，锁序只在这里定。
 pub(crate) mod projection_removal;
 
-pub(crate) mod on_demand_db;
 
 // `sync_publisher` 2026-11-23 随 feature `mqtt` 退役。
 
@@ -174,21 +154,14 @@ pub mod helper;
 /// `model.delete_dbnum`）都调用它；HTTP 层只传 `ClearGeometry` 开关。
 pub mod mesh_purge;
 
-pub mod cata_closure;
 /// 依赖闭包的进程级解析缓存（plan 2026-09-15）：目录元素解析一次、跨调用复用；RocksDB 仍是唯一事实。
-pub(crate) mod cata_closure_cache;
 
 /// dbnum → 文件的路由目录，从 SYS/CURD 成员清单造，不含逐元素表（母计划 §5.1 / 切片 W2）。
-pub mod mdb_route_directory;
 /// RefNo → dbnum 的唯一解法：位解码（母计划 2026-09-12 refno 原生路由，不变量 1）。
-pub mod refno_route;
 
 /// ADR-053 direct 模式的取数底座：按 dbnum 池化 e3d-io 引擎、钉在各库
 /// `applied_sesno` 上，直接从 db 文件取元素属性，不经 SurrealDB。
 pub mod db_tree;
-pub mod direct_store;
-pub mod direct_tree;
-pub mod model_source;
 
 /// e3d-io 的 `ElementExtraction` → 生成链消费的 `NamedAttrMap`（ADR-053 Q4）。
 
@@ -239,7 +212,6 @@ pub mod cross_db_handoff;
 
 /// CATA 窗口 S→T 的变动目录件集合 + T 端反向引用表清单——目录反向级联的触发源
 /// （ADR-058 D2；2026-09-06 计划 P2）。文件侧纯函数，不碰库。
-pub mod cata_cascade_window;
 
 /// 反向引用查询（「联动查询」）：目录件变了 → 谁引用它 → 上卷到生成根。照 core
 pub mod reverse_reference;

@@ -1,6 +1,6 @@
 //! MDB 闭包（ADR-078 D1）：这个服务要开哪些项目，由 MDB 说了算。
 //! 主项目 SYS 里该 MDB 的 CURD 声明每条自带项目码（`PROJ` 字符向量，空 = 主项目），按码分组就是
-//! 「项目闭包」；每个外部项目码交给 [`super::project_locator`]，只在人指定的搜索根里按
+//! 「项目闭包」；每个外部项目码交给 [`aios_e3d_record::project_locator`]，只在人指定的搜索根里按
 //! `<code>000` 找目录。core.dll 从头到尾就是这么做的（`DB_DB::makeDirectoryName` 拼
 //! `/%<PROJ>000%`），没有「项目名单」这回事；仓里过去用人手勾的 `included_projects` 替它，
 //! 少勾一个就成批落空（2026-09-15 部署事故：AMS `/ALL` 41 条声明落空，ACP 34 / SCB 4 / APS 2 / ZDJ 1）。
@@ -21,7 +21,7 @@ use aios_core::options::DbOption;
 use serde_json::json;
 
 use super::mdb_membership::MdbDatabase;
-use super::project_locator::{
+use aios_e3d_record::project_locator::{
     DEFAULT_ROOT_SCAN_TIMEOUT, LocateFailure, ProjectLocation, RootScan, locate_code,
     locate_project_folder, scan_roots,
 };

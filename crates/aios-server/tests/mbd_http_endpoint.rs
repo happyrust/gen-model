@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aios_database::data_interface::direct_store::TEMPLATE_DIR_ENV;
+use aios_database::e3d_direct::direct_store::TEMPLATE_DIR_ENV;
 use aios_database::fast_model::e3d_model_service::parse_refno;
 use aios_server::mbd::respond;
 use axum::Router;

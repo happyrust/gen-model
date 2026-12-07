@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aios_database::data_interface::direct_store::TEMPLATE_DIR_ENV;
+use aios_database::e3d_direct::direct_store::TEMPLATE_DIR_ENV;
 use aios_database::mbd::{
     BranchQueryError, EmptyVerdict, branch_query, branch_query_for_layout,
     branch_query_with_diameters, empty_view_verdict, layout_object_refno, layout_pipe,

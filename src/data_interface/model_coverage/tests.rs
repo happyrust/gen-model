@@ -7,7 +7,7 @@ use super::reconcile::{
     request_reconcile_run_with, split_catalogue_seeds,
 };
 use super::*;
-use crate::data_interface::cata_cascade_window::CatalogueWindowReportExt;
+use crate::e3d_direct::cata_cascade_window::CatalogueWindowReportExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -67,7 +67,7 @@ use crate::data_interface::increment_host::IncrementHost;
         truncated: Option<usize>,
         error: Option<&str>,
     ) -> StaleCatalogueWindow {
-        use crate::data_interface::cata_cascade_window::{
+        use crate::e3d_direct::cata_cascade_window::{
             CatalogueChange, CatalogueChangeKind, CatalogueWindow, CatalogueWindowReport,
         };
         if let Some(error) = error {
@@ -217,7 +217,7 @@ use crate::data_interface::increment_host::IncrementHost;
 
     #[test]
     fn grouped_reconcile_parts_merge_into_one_report() {
-        use crate::data_interface::cata_cascade_window::CatalogueWindowReport;
+        use crate::e3d_direct::cata_cascade_window::CatalogueWindowReport;
         use crate::data_interface::reverse_reference::CatalogueCascadeReport;
         let mut merged = CatalogueReconcile::default();
         merged.absorb(CatalogueReconcile {

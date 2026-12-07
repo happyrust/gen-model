@@ -8,3 +8,8 @@ pub mod frozen_source;
 pub mod noun_dict;
 pub mod noun_layout;
 pub mod uda_table;
+pub mod refno_route;
+pub mod project_locator;
+pub mod db_generation;
+pub mod dabacon_tag_summary;
+pub mod db_file_registry;

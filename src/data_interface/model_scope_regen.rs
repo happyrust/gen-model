@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use surrealdb::{Surreal, engine::any::Any};
 
 use super::dbnum_state::escape_surql_str;
-use super::direct_store::DirectStoreError;
-use super::direct_tree::{DirectTreeProvider, DirectTreeService};
+use crate::e3d_direct::direct_store::DirectStoreError;
+use crate::e3d_direct::direct_tree::{DirectTreeProvider, DirectTreeService};
 use super::generation_root::GenerationRoot;
 use super::on_demand_model::{OnDemandModelResult, root_failure_is_retryable};
 use super::tidb_manager::AiosDBManager;

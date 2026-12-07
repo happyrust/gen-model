@@ -5,21 +5,16 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::sql::Thing;
 
-use super::helper::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
+use super::read_via::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
+use crate::e3d_direct::primitives::{has_running_data_batch, pe_thing_to_refno};
 use super::tree_idx;
 
 const INDEX_SUBTREE_ROOTS: usize = 64;
 const DELETED_MEMBERS_QUERY_NODES: usize = 32;
 
-pub(crate) fn pe_thing_to_refno(value: Thing) -> anyhow::Result<RefnoEnum> {
-    let raw = value.to_string();
-    let refno = RefnoEnum::from(value);
-    anyhow::ensure!(refno.is_valid(), "invalid PE record id: {raw}");
-    Ok(refno)
-}
 
 fn no_data_batch_running() -> bool {
-    !crate::data_interface::task_registry::TaskRegistry::global().has_running_data_batch()
+    !has_running_data_batch(None)
 }
 
 pub(crate) async fn subtree_refnos(refnos: &[RefnoEnum]) -> anyhow::Result<HashSet<RefnoEnum>> {

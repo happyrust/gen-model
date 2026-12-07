@@ -7,8 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use aios_core::pdms_types::{RefU64, RefU64Vec};
 use aios_core::{NamedAttrValue, RefnoEnum};
+use aios_database::e3d_direct::ele_ops::{
+    ChildrenDelta, EleOperationData, EleOperationDetail, ModifiedElement, classify_children_delta,
+};
 use aios_database::data_interface::{
-    ele_ops::{ChildrenDelta, EleOperationData, EleOperationDetail, ModifiedElement, classify_children_delta},
     generation_root::{ GenerationRoot, GenerationRootKind, resolve_delivery_unit_types, },
     increment_host::{
         BatchIntent, BatchState, DataBatch, DataPhase, Enqueued, queue as batch_queue,

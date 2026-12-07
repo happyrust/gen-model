@@ -1,10 +1,8 @@
 //! Net changes for one observed session window. Never bootstrap a missing base.
 use aios_e3d_record::frozen_source::FrozenSource;
+use aios_e3d_record::db_generation::{FileIdentity, GenerationChange};
 use crate::{
-    data_interface::{
-        db_generation::FileIdentity, db_generation::GenerationChange, ele_ops::EleOperationDetail,
-        mdb_route_directory::RouteRefresh,
-    },
+    e3d_direct::{ele_ops::EleOperationDetail, mdb_route_directory::RouteRefresh},
     process_diagnostics::event,
 };
 
@@ -43,7 +41,7 @@ pub fn report(change: &RouteRefresh, operation: u64) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("session overflow"))?,
     )?;
     let last = i32::try_from(change.to.latest_sesno)?;
-    let changes = crate::data_interface::e3d_collector::collect_net_window(
+    let changes = crate::e3d_direct::e3d_collector::collect_net_window(
         &frozen,
         first..=last,
         &change.db_type,

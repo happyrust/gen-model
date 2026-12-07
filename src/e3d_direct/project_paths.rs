@@ -2,7 +2,7 @@
 //! 当期扫描范围 = **MDB 闭包**（ADR-078）：主项目 `project_name` 在搜索根
 //! （`[project_path] ++ project_search_paths`）里按文件夹名找到，它的 SYS 里该 MDB 的 CURD
 //! 声明按项目码分组，每个外部项目码再到搜索根里按 `<code>000` 定位——闭包本身在
-//! [`super::mdb_closure`]，目录定位在 [`super::project_locator`]，这里只是把它们折成监控目录
+//! [`super::mdb_closure`]，目录定位在 [`aios_e3d_record::project_locator`]，这里只是把它们折成监控目录
 //! 计划与「路径 → 项目」归属。`included_projects` 不再参与解析（字段保留只为旧配置不炸），
 //! `project_dirs` 同样。
 //! 这里取代 `aios_core::file_helper::collect_db_dirs`。那个实现把整批项目

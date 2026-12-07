@@ -572,11 +572,11 @@ async fn data_half(
     let mut hierarchy = leaf.hierarchy.take();
     let parent = extract_parent
         .map(Path::to_path_buf)
-        .or_else(|| crate::data_interface::extract_family::parent_path_of(file_path))
+        .or_else(|| crate::e3d_direct::extract_family::parent_path_of(file_path))
         .filter(|path| path.is_file() && path != file_path);
     let mut parent_filled = false;
     if let Some(parent) = parent {
-        match crate::data_interface::extract_family::parent_gap_refno_count(file_path, &parent) {
+        match crate::e3d_direct::extract_family::parent_gap_refno_count(file_path, &parent) {
             Ok(0) => {}
             Ok(gap) => {
                 println!(

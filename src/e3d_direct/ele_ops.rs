@@ -10,7 +10,7 @@ use aios_core::{NamedAttrMap, NamedAttrValue, RefU64Vec};
 use std::collections::{HashMap, HashSet};
 
 pub use aios_e3d_record::ele_data::EleData;
-pub use crate::data_interface::uda_keys::UdaKeyMap;
+pub use crate::e3d_direct::uda_keys::UdaKeyMap;
 
 #[derive(Clone)]
 pub enum PersistElementState {
@@ -665,7 +665,7 @@ mod add_relate_idempotency_tests {
 #[cfg(test)]
 mod terminal_render_guard_tests {
     use super::{EleData, PersistElementChange, PersistElementState, UdaKeyMap};
-    use crate::data_interface::uda_keys::UdaDefinitionRow;
+    use crate::e3d_direct::uda_keys::UdaDefinitionRow;
     use aios_core::NamedAttrValue;
     use aios_core::pdms_types::{RefU64, RefU64Vec};
     use aios_core::types::whole_attmap::ExplicitAttr;
@@ -819,7 +819,7 @@ mod terminal_render_guard_tests {
             .map(|(edges, _)| edges)
             .expect("边列表");
         let cata =
-            crate::data_interface::cata_closure::render_pe_owner_replace(&owner_key, &children).expect("cata 渲染");
+            crate::e3d_direct::cata_closure::render_pe_owner_replace(&owner_key, &children).expect("cata 渲染");
         let cata_edges = line_with(&cata, "INSERT RELATION INTO pe_owner")
             .expect("cata 有 INSERT")
             .split_once('[')

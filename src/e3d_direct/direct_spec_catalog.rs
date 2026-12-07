@@ -6,7 +6,7 @@
 //! └─ SPEC  /A150        QUES="TYPE" QUAL=0            ← 根问题节点：元件 noun
 //!   的 `DEFA`/`TDEF` 默认子项，`TDEF="EQUA"` 时走 member[1] 等值链（§18.8）。
 
-use crate::data_interface::direct_store::DirectStore;
+use crate::e3d_direct::direct_store::DirectStore;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefU64};
 use pipe_model::{QuestionAnswers, SpecCatalog};
 use std::sync::Arc;

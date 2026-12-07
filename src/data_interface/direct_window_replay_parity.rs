@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use aios_e3d_record::ele_data::EleData;
-use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
+use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 use aios_core::{NamedAttrValue, RefU64, RefU64Vec, RefnoEnum};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
@@ -417,7 +417,7 @@ fn full_element(
 /// 生产路的窗口：同一批事实（新增 `new_box`、EQUI 改名 + 改 children、删 `gone`、`reused` 以 BOX
 /// 重建），但 Modified 携带**完整**终态、Deleted 带基侧状态——e3d-io 收集器交给 `terminal_persist_changes`
 /// 的就是这个形状。
-fn production_changes(f: &Fixture) -> Vec<crate::data_interface::ele_ops::PersistElementChange> {
+fn production_changes(f: &Fixture) -> Vec<crate::e3d_direct::ele_ops::PersistElementChange> {
     let mut equi_modified = ModifiedElement {
         current_data: full_element(f.equi, f.site, "EQUI", "/RP-EQUI-2", &[("FUNC", "pump")], &[f.reused, f.new_box]),
         added_attrs: Default::default(),
@@ -457,11 +457,11 @@ fn production_changes(f: &Fixture) -> Vec<crate::data_interface::ele_ops::Persis
     ]);
     let tombstones: HashMap<RefU64, EleData> = [(f.gone, full_element(f.gone, f.equi, "BOX", "/RP-GONE", &[], &[]))]
     .into_iter().collect();
-    crate::data_interface::ele_ops::terminal_persist_changes(&window, &tombstones)
+    crate::e3d_direct::ele_ops::terminal_persist_changes(&window, &tombstones)
 }
 
-fn retired_rows(f: &Fixture) -> Vec<crate::data_interface::e3d_collector::RetiredTypeRow> {
-    vec![crate::data_interface::e3d_collector::RetiredTypeRow {
+fn retired_rows(f: &Fixture) -> Vec<crate::e3d_direct::e3d_collector::RetiredTypeRow> {
+    vec![crate::e3d_direct::e3d_collector::RetiredTypeRow {
         refno: f.reused,
         old_noun: "NOZZ".into(),
         new_noun: "BOX".into(),
@@ -474,7 +474,7 @@ fn production_batches(f: &Fixture) -> Vec<String> {
         &production_changes(f),
         &retired_rows(f),
         DBNUM as i32,
-        &crate::data_interface::uda_keys::UdaKeyMap::empty(),
+        &crate::e3d_direct::uda_keys::UdaKeyMap::empty(),
     )
     .unwrap();
     assert_eq!(report.tombstones, 1);
@@ -489,7 +489,7 @@ fn production_batches_with_elements(f: &Fixture, elements: usize) -> Vec<String>
         &production_changes(f),
         &retired_rows(f),
         DBNUM as i32,
-        &crate::data_interface::uda_keys::UdaKeyMap::empty(),
+        &crate::e3d_direct::uda_keys::UdaKeyMap::empty(),
         crate::data_interface::element_batch::WriteMode::Replace,
         limits,
     )
@@ -864,7 +864,7 @@ fn subtree_base_statements(case: &SubtreeCase) -> Vec<String> {
 }
 
 /// 收集器交给生产路的形状：子树每个成员一条 `Deleted`（带基侧状态），属主一条 `Modified`（完整终态，
-fn subtree_delete_changes(case: &SubtreeCase) -> Vec<crate::data_interface::ele_ops::PersistElementChange> {
+fn subtree_delete_changes(case: &SubtreeCase) -> Vec<crate::e3d_direct::ele_ops::PersistElementChange> {
     let sesno = END_SESNO as u32;
     let owner_modified = ModifiedElement {
         current_data: full_element(
@@ -904,7 +904,7 @@ fn subtree_delete_changes(case: &SubtreeCase) -> Vec<crate::data_interface::ele_
     for (child, noun) in &case.children {
         tombstones.insert(*child, full_element(*child, case.top.0, noun, &subtree_name(*child), &[], &[]));
     }
-    crate::data_interface::ele_ops::terminal_persist_changes(&BTreeMap::from([(sesno, operations)]), &tombstones)
+    crate::e3d_direct::ele_ops::terminal_persist_changes(&BTreeMap::from([(sesno, operations)]), &tombstones)
 }
 
 async fn subtree_db(case: &SubtreeCase, label: &str) -> Surreal<Any> {
@@ -928,7 +928,7 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
             &changes,
             &[],
             DBNUM as i32,
-            &crate::data_interface::uda_keys::UdaKeyMap::empty(),
+            &crate::e3d_direct::uda_keys::UdaKeyMap::empty(),
         )
         .unwrap();
         assert_eq!(report.tombstones, 1 + case.children.len(), "{label}: 子树每个成员一块墓碑");
@@ -1025,7 +1025,7 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
             &changes,
             &[],
             DBNUM as i32,
-            &crate::data_interface::uda_keys::UdaKeyMap::empty(),
+            &crate::e3d_direct::uda_keys::UdaKeyMap::empty(),
             crate::data_interface::element_batch::WriteMode::Replace,
             limits,
         )
@@ -1503,13 +1503,13 @@ fn initialization_steps(f: &Fixture) -> Vec<Step> {
             ),
         ],
     )]);
-    let changes = crate::data_interface::ele_ops::terminal_persist_changes(&window, &HashMap::new());
+    let changes = crate::e3d_direct::ele_ops::terminal_persist_changes(&window, &HashMap::new());
     let limits = aios_increment::tx_limits::DataTxLimits { elements: 1,..Default::default() };
     let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
         &changes,
         &[],
         DBNUM as i32,
-        &crate::data_interface::uda_keys::UdaKeyMap::empty(),
+        &crate::e3d_direct::uda_keys::UdaKeyMap::empty(),
         crate::data_interface::element_batch::WriteMode::Fresh,
         limits,
     )

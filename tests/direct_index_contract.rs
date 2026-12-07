@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aios_core::RefU64;
-use aios_database::data_interface::cata_closure::CataDbLocator;
+use aios_database::e3d_direct::cata_closure::CataDbLocator;
 use aios_e3d_record::direct_index::BackRefVia;
-use aios_database::data_interface::direct_store::{ DbPin, DirectSchema, DirectStore, TEMPLATE_DIR_ENV, };
-use aios_database::data_interface::direct_tree::DirectTreeService;
+use aios_database::e3d_direct::direct_store::{ DbPin, DirectSchema, DirectStore, TEMPLATE_DIR_ENV, };
+use aios_database::e3d_direct::direct_tree::DirectTreeService;
 use aios_database::e3d_query::parse_members;
 use e3d_io::refno::RefNo;
 use e3d_io::{ReadOnlyEngine, ScanTier};

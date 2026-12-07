@@ -27,7 +27,7 @@ mod preview_session_tests {
 #[cfg(test)]
 mod metadata_gate_caliber_tests {
     use super::super::super::*;
-    use crate::data_interface::ele_ops::ModifiedElement;
+    use crate::e3d_direct::ele_ops::ModifiedElement;
     use aios_core::NamedAttrValue;
 
     const ELBO: RefU64 = RefU64((24384u64 << 32) | 1);

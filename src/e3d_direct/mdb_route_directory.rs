@@ -19,7 +19,7 @@ use aios_core::RefU64;
 use e3d_io::db_element::{DbFilePin, DbFileResolver, template_file_for};
 use e3d_io::refno::RefNo;
 
-use super::cata_closure::CataDbLocator;
+use super::primitives::CataDbLocator;
 
 // The HTTP health reader observes the exact directory used by the watcher.
 // Reading health must never initialize a provider or open source files.
@@ -114,11 +114,11 @@ pub fn explain_unregistered_dbs_with(message: &str, directory: &MdbRouteDirector
     format!("{message}；路由目录给出的原因：{}", reasons.join("；"))
 }
 use aios_e3d_record::db_file_header::{DbBasicInfo, DbFileHeader};
-use super::db_generation::{
+use aios_e3d_record::db_generation::{
     DbGeneration, FileIdentity, GenerationChange, GenerationLedger, Observation,
 };
 use super::mdb_membership::{MdbDatabase, MdbMembership};
-use super::refno_route::{refno_dbnum_of, to_refno};
+use aios_e3d_record::refno_route::{refno_dbnum_of, to_refno};
 
 /// SYS `STYP` → 库类型名（模板文件名与 `DbFilePin.db_type` 用它）。
 pub fn styp_name(value: i64) -> Option<&'static str> {
@@ -523,7 +523,7 @@ impl MdbRouteDirectory {
                 }) {
                     continue;
                 }
-                if !super::increment_manager::is_candidate_db_file(path) {
+                if !aios_increment::discovery::is_candidate_db_file(path) {
                     continue;
                 }
                 candidate_paths.push(path.to_path_buf());
@@ -789,7 +789,7 @@ impl MdbRouteDirectory {
             }
             if let Observation::Changed { from, to, kind } = state.ledger.observe_session(
                 route.dbnum,
-                super::db_generation::Observed::new(identity, latest_sesno, base_sesno),
+                aios_e3d_record::db_generation::Observed::new(identity, latest_sesno, base_sesno),
             ) {
                 changes.push(RouteRefresh {
                     dbnum: route.dbnum,
@@ -798,7 +798,7 @@ impl MdbRouteDirectory {
                     from,
                     to,
                     kind: if crossed_backtrack {
-                        super::db_generation::GenerationChange::RolledBack
+                        aios_e3d_record::db_generation::GenerationChange::RolledBack
                     } else {
                         kind
                     },
@@ -852,7 +852,7 @@ impl MdbRouteDirectory {
             "stale_dbnums": stale,
             "failed_dbnums": failed,
             "problems": self.problems(),
-            "last_targeted_refresh": super::db_generation::last_targeted_refresh(),
+            "last_targeted_refresh": aios_e3d_record::db_generation::last_targeted_refresh(),
         })
     }
 

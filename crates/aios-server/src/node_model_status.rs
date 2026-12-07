@@ -12,7 +12,7 @@ use e3d_io::refno::RefNo;
 use serde::Deserialize;
 
 use aios_database::data_interface::increment_host::{BatchFailurePeek, NodeOrigin};
-use aios_database::data_interface::direct_tree::DirectTreeService;
+use aios_database::e3d_direct::direct_tree::DirectTreeService;
 use aios_database::data_interface::node_generate_ingest::{GateRefusal, Probes, QueueFact, ScopeFact};
 use aios_database::data_interface::tidb_manager::AiosDBManager;
 use aios_database::fast_model::node_model_status::{NodeDataIngest, NodeModelStatus, NodeStatusError};

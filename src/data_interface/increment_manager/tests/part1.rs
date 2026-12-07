@@ -147,7 +147,7 @@ fn project_dabacon_tag_summary_is_pending_before_health_without_blocking_startup
         .find("start_configured(prepared.manager())")
         .expect("run_server 再绑定 HTTP 服务");
     assert!(prepare_host < start_http, "health 接请求前先登记 pending；实际文件扫描仍须在后台");
-    let sampler = include_str!("../../dabacon_tag_summary.rs");
+    let sampler = include_str!("../../../../crates/aios-e3d-record/src/dabacon_tag_summary.rs");
     assert!(sampler.contains("tokio::spawn(refresh(project_root))"), "DAB tag 诊断不得让慢共享盘阻塞服务启动");
     for required in [
         "项目 DAB tag 聚合:",
@@ -888,16 +888,16 @@ async fn collect_dir_sweep_facts_derives_manifest_and_extract_families_in_one_pa
     let ams_desi = write_synthetic_sweep_db(&ams_dir, "ams8000_0001", 8000, "DESI", 7, 1024);
     let _ams_copy = write_synthetic_sweep_db(&ams_dir, "ams8000_0001 copy", 8000, "DESI", 7, 1024);
     let acp_cata = write_synthetic_sweep_db(&acp_dir, "acp7001_0001", 7001, "CATA", 8, 0);
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
             projects: vec![
-                crate::data_interface::project_paths::ProjectWatchDirs {
+                crate::e3d_direct::project_paths::ProjectWatchDirs {
                     project: "AvevaMarineSample".into(),
                     root: Some(tmp.path().join("AvevaMarineSample")),
                     db_dirs: vec![ams_dir.clone()],
                     problem: None,
                 },
-                crate::data_interface::project_paths::ProjectWatchDirs {
+                crate::e3d_direct::project_paths::ProjectWatchDirs {
                     project: "AvevaCatalogue".into(),
                     root: Some(tmp.path().join("AvevaCatalogue")),
                     db_dirs: vec![acp_dir.clone()],
@@ -1013,16 +1013,16 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
             sesno: Some(Ok(7)),
         },
     ];
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
             projects: vec![
-                crate::data_interface::project_paths::ProjectWatchDirs {
+                crate::e3d_direct::project_paths::ProjectWatchDirs {
                     project: "AvevaMarineSample".into(),
                     root: Some(tmp.path().join("AvevaMarineSample")),
                     db_dirs: vec![ams_dir.clone()],
                     problem: None,
                 },
-                crate::data_interface::project_paths::ProjectWatchDirs {
+                crate::e3d_direct::project_paths::ProjectWatchDirs {
                     project: "ZDJ".into(),
                     root: Some(tmp.path().join("ZDJ")),
                     db_dirs: vec![zdj_dir.clone()],
@@ -1127,9 +1127,9 @@ async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_lat
         crate::data_interface::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
-            projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
+            projects: vec![crate::e3d_direct::project_paths::ProjectWatchDirs {
                 project: "AvevaMarineSample".into(),
                 root: Some(tmp.path().join("AvevaMarineSample")),
                 db_dirs: vec![ams_dir.clone()],
@@ -1206,9 +1206,9 @@ async fn prefetch_changed_file_skips_directories_and_preserves_deleted_file_esca
         crate::data_interface::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
-            projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
+            projects: vec![crate::e3d_direct::project_paths::ProjectWatchDirs {
                 project: "AvevaMarineSample".into(),
                 root: Some(tmp.path().join("AvevaMarineSample")),
                 db_dirs: vec![ams_dir.clone()],
@@ -1281,9 +1281,9 @@ async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_man
         crate::data_interface::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
-            projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
+            projects: vec![crate::e3d_direct::project_paths::ProjectWatchDirs {
                 project: "AvevaMarineSample".into(),
                 root: Some(tmp.path().join("AvevaMarineSample")),
                 db_dirs: vec![ams_dir.clone()],
@@ -1399,9 +1399,9 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
         crate::data_interface::dbnum_state::escape_surql_str(&desi_ok.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
-            projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
+            projects: vec![crate::e3d_direct::project_paths::ProjectWatchDirs {
                 project: "AvevaMarineSample".into(),
                 root: Some(tmp.path().join("AvevaMarineSample")),
                 db_dirs: vec![ams_dir.clone()],
@@ -1581,9 +1581,9 @@ async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches()
         crate::data_interface::dbnum_state::escape_surql_str(&desi_c_old.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
-    crate::data_interface::project_paths::record_watch_dir_owners(
-        &crate::data_interface::project_paths::WatchDirPlan {
-            projects: vec![crate::data_interface::project_paths::ProjectWatchDirs {
+    crate::e3d_direct::project_paths::record_watch_dir_owners(
+        &crate::e3d_direct::project_paths::WatchDirPlan {
+            projects: vec![crate::e3d_direct::project_paths::ProjectWatchDirs {
                 project: "AvevaMarineSample".into(),
                 root: Some(tmp.path().join("AvevaMarineSample")),
                 db_dirs: vec![ams_dir.clone()],
@@ -1659,7 +1659,7 @@ async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches()
 
 #[tokio::test]
 async fn blocking_thread_panic_returns_error_without_wiping_manifest_or_extract_cache() {
-    use crate::data_interface::extract_family::CollapseResult;
+    use crate::e3d_direct::extract_family::CollapseResult;
     use crate::data_interface::increment_host::{DataPhase, PhaseBlocker};
 
     struct TestHooksGuard {

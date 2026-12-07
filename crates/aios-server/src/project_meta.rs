@@ -404,7 +404,7 @@ async fn live_file_latest(libraries: &[DbnumState], warnings: &mut Vec<String>) 
         files
             .into_iter()
             .map(|(dbnum, db_type, path)| {
-                let latest = aios_database::data_interface::model_source::latest_source_version_of_file(
+                let latest = aios_database::e3d_direct::model_source::latest_source_version_of_file(
                     dbnum,
                     &db_type,
                     FsPath::new(&path),

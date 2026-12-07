@@ -14,7 +14,7 @@ use aios_core::{NamedAttrValue, RefU64Vec, RefnoEnum};
 pub use e3d_model::increment::NoModelTier;
 use serde::Deserialize;
 
-use super::ele_ops::{ChildrenDelta, EleOperationData, EleOperationDetail, ModifiedElement, classify_children_delta};
+use crate::e3d_direct::ele_ops::{ChildrenDelta, EleOperationData, EleOperationDetail, ModifiedElement, classify_children_delta};
 
 /// 属性对模型生成输入的影响（三态，保留作向后兼容 / 粗判）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -681,18 +681,7 @@ pub fn noun_is_no_geometry_model_entry(noun: &str) -> bool {
 
 /// 是否为 loop/坐标辅助类型（LOOP/PLOO/VERT/PAVE、*DATU 等）：这些自身不是
 /// 几何生成根，需上溯到非容器 owner（如 PANE/EXTR/WALL/GENSEC）再重生成。
-pub fn is_loop_container_noun(noun: &str) -> bool {
-    let n = noun.trim().to_ascii_uppercase();
-    matches!(n.as_str(), "JLDATU" | "PLDATU" | "ENDATU")
-        || crate::noun_dict::default_noun_capabilities()
-            .get(&n)
-            .map(|caps| caps.point)
-            // Keep the established lists as a safe fallback for custom nouns absent
-            .unwrap_or_else(|| {
-                TOTAL_LOOP_NOUN_NAMES.contains(&n.as_str())
-                    || TOTAL_VERT_NOUN_NAMES.contains(&n.as_str())
-            })
-}
+pub use crate::e3d_direct::primitives::is_loop_container_noun;
 
 pub fn named_attr_refno(value: &NamedAttrValue) -> Option<RefnoEnum> {
     let refno = match value {

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use aios_core::{DBType, SUL_DB};
 
-use crate::data_interface::sesno_range::COLD_START_DB_TYPES;
+use aios_increment::sesno_plan::COLD_START_DB_TYPES;
 
 /// 同名多条 MDB 取 CURD 最长的那条。设计库与目录库的 SYS 同时解析时，同名
 /// `/ALL` 会并存，而目录侧那条的 CURD 往往只有一项甚至为空——`limit 1` 会在

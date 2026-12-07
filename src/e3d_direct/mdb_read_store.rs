@@ -11,7 +11,7 @@ use super::direct_store::{
 };
 use super::mdb_membership::MdbMembership;
 use super::mdb_route_directory::MdbRouteDirectory;
-use super::refno_route::{refno_dbnum, to_refno};
+use aios_e3d_record::refno_route::{refno_dbnum, to_refno};
 
 pub struct MdbReadStore {
     set: Arc<DbSet>,
@@ -595,7 +595,7 @@ impl Drop for RemoveTestProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::mdb_membership::MdbDatabase;
+    use crate::e3d_direct::mdb_membership::MdbDatabase;
 
     fn write_minimal_db_header(dir: &std::path::Path, name: &str, dbnum: u32) -> std::path::PathBuf {
         let mut page = [0_u8; 64];

@@ -22,8 +22,8 @@ use notify::{Config, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
 
 use aios_e3d_record::db_file_header;
 use aios_e3d_record::db_file_header::DbBasicInfo;
-use crate::data_interface::db_file_registry::DbFileRegistry;
-use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
+use aios_e3d_record::db_file_registry::DbFileRegistry;
+use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 
 // 其他依赖导入
 use tokio::fs::create_dir_all;
@@ -34,11 +34,11 @@ use crate::data_interface::increment_host::{
     Enqueued, IncrementHost, Observation, ParkCause, ParkedVerdict, PhaseBlocker, QueueRow,
     TracePoint, WATCH_CONFIG_KEY, is_system_file_name, select_catalogue_candidates,
 };
-use crate::data_interface::project_paths::{MountState, path_starts_with};
+use crate::e3d_direct::project_paths::{MountState, path_starts_with};
 use crate::data_interface::sesno_range::COLD_START_DB_TYPES;
 use crate::data_interface::sweep_log;
 use crate::data_interface::tidb_manager::AiosDBManager;
-use crate::data_interface::update_scope::UpdateScope;
+use crate::e3d_direct::update_scope::UpdateScope;
 use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
 use crate::fast_model::*;
 use tracing_subscriber::fmt::format;
@@ -243,7 +243,7 @@ impl AiosDBManager {
 
     /// 当前真正生效的监控目录：启动时解析出的那批，并上共享盘恢复后才补挂进来的那批。
     pub(crate) fn watch_dirs(&self) -> Vec<PathBuf> {
-        use crate::data_interface::project_paths::{discovered_watch_dirs, path_identity};
+        use crate::e3d_direct::project_paths::{discovered_watch_dirs, path_identity};
 
         let mut dirs = self.watcher.watch_dirs.clone();
         let mut seen: HashSet<String> = dirs.iter().map(|dir| path_identity(dir)).collect();
@@ -376,13 +376,13 @@ impl AiosDBManager {
             &dependency_identities,
         )
         .await;
-        let _fp_guard = crate::data_interface::cata_closure::PrecomputedFingerprintsGuard::enter(
+        let _fp_guard = crate::e3d_direct::cata_closure::PrecomputedFingerprintsGuard::enter(
             precomputed_fingerprints,
         );
         let dependency_version =
-            crate::data_interface::cata_closure::install_dependency_manifest(cata_dependencies);
+            crate::e3d_direct::cata_closure::install_dependency_manifest(cata_dependencies);
         let identity_version =
-            crate::data_interface::cata_closure::install_dependency_identity_manifest(
+            crate::e3d_direct::cata_closure::install_dependency_identity_manifest(
                 dependency_identities,
             );
         drop(_fp_guard);
@@ -691,7 +691,7 @@ impl AiosDBManager {
         let extract_families = if surface == SweepSurface::Full {
             Some(partial_families())
         } else {
-            use crate::data_interface::project_paths::path_identity;
+            use crate::e3d_direct::project_paths::path_identity;
             let seen_dirs: HashSet<String> = dir_facts
                 .iter()
                 .map(|dir| path_identity(&dir.watch_dir))
@@ -1781,7 +1781,7 @@ impl AiosDBManager {
             .map(|item| {
                 (
                     item.path.clone(),
-                    crate::data_interface::cata_closure::format_file_fingerprint(
+                    crate::e3d_direct::cata_closure::format_file_fingerprint(
                         item.file_size,
                         item.modified_ms,
                     ),
@@ -2004,8 +2004,8 @@ impl AiosDBManager {
                 Ok(Some(state)) => {
                     let stored = PathBuf::from(&state.file_path);
                     let stored_differs = !state.file_path.is_empty()
-                        && crate::data_interface::project_paths::path_key(&stored)
-                            != crate::data_interface::project_paths::path_key(path);
+                        && crate::e3d_direct::project_paths::path_key(&stored)
+                            != crate::e3d_direct::project_paths::path_key(path);
                     let stored_exists = if stored_differs {
                         let stored_probe = stored.clone();
                         remote_io(move || stored_probe.is_file()).await
@@ -2442,17 +2442,17 @@ impl AiosDBManager {
             // CATA 依赖清单按当前快照原样重装（幂等：内容相同不升版本）；身份清单同理。
             // 快道不重选正本——选主是整面重扫的事。
             let cata_dependencies: Vec<(String, u32, PathBuf)> =
-                crate::data_interface::cata_closure::dependency_manifest_snapshot()
+                crate::e3d_direct::cata_closure::dependency_manifest_snapshot()
                     .into_iter()
                     .map(|f| (f.project, f.dbnum, f.path))
                     .collect();
             let dependency_identities: Vec<(String, u32, String, PathBuf)> =
-                crate::data_interface::cata_closure::dependency_identity_manifest_snapshot()
+                crate::e3d_direct::cata_closure::dependency_identity_manifest_snapshot()
                     .into_iter()
                     .map(|f| (f.project, f.dbnum, f.db_type, f.path))
                     .collect();
             let mut precomputed_fingerprints =
-                crate::data_interface::cata_closure::dependency_manifest_fingerprints_snapshot();
+                crate::e3d_direct::cata_closure::dependency_manifest_fingerprints_snapshot();
             let mut dirty_or_missing = Vec::new();
             let mut seen_dep_paths = HashSet::new();
             for path in cata_dependencies
@@ -2464,7 +2464,7 @@ impl AiosDBManager {
                     continue;
                 }
                 let dirty = fetched_paths.contains(path)
-                    || crate::data_interface::extract_family::parent_path_of(path)
+                    || crate::e3d_direct::extract_family::parent_path_of(path)
                         .is_some_and(|parent| fetched_paths.contains(&parent));
                 if dirty || !precomputed_fingerprints.contains_key(path) {
                     dirty_or_missing.push(path.clone());
@@ -2472,7 +2472,7 @@ impl AiosDBManager {
             }
             if !dirty_or_missing.is_empty() {
                 let refreshed = remote_io(move || {
-                    crate::data_interface::cata_closure::locator_fingerprints_for_paths(
+                    crate::e3d_direct::cata_closure::locator_fingerprints_for_paths(
                         &dirty_or_missing,
                         None,
                         Some(&fetched_file_fingerprints),
@@ -2712,7 +2712,7 @@ impl AiosDBManager {
             }
             let selection = select_catalogue_candidates(
                 candidates,
-                &crate::data_interface::project_paths::project_names(&self.db_option),
+                &crate::e3d_direct::project_paths::project_names(&self.db_option),
                 &crate::options::catalogue_project_priority(),
             );
             let selected = selection
@@ -2902,21 +2902,21 @@ impl AiosDBManager {
             return;
         }
         // 两份清单各有独立的版本计数器，谁也不是谁的续号；此前后者遮蔽前者，
-        let _fp_guard = crate::data_interface::cata_closure::PrecomputedFingerprintsGuard::enter(
+        let _fp_guard = crate::e3d_direct::cata_closure::PrecomputedFingerprintsGuard::enter(
             precomputed_fingerprints,
         );
         let dependency_manifest_version =
-            crate::data_interface::cata_closure::install_dependency_manifest(cata_dependencies);
+            crate::e3d_direct::cata_closure::install_dependency_manifest(cata_dependencies);
         let identity_manifest_version =
-            crate::data_interface::cata_closure::install_dependency_identity_manifest(
+            crate::e3d_direct::cata_closure::install_dependency_identity_manifest(
                 dependency_identities,
             );
         drop(_fp_guard);
         sweep_log::note(format!(
             "[manifest] CATA 依赖清单已激活：{} 个选中文件，版本={dependency_manifest_version}；\
              依赖身份清单：{} 个文件，版本={identity_manifest_version}",
-            crate::data_interface::cata_closure::dependency_manifest_snapshot().len(),
-            crate::data_interface::cata_closure::dependency_identity_manifest_snapshot().len()
+            crate::e3d_direct::cata_closure::dependency_manifest_snapshot().len(),
+            crate::e3d_direct::cata_closure::dependency_identity_manifest_snapshot().len()
         ));
         let active_epoch = self.increment.initialization_snapshot().epoch_id;
         // 并入活动 epoch 只对「已经有清单」的进程成立。epoch 0 是启动前的初态，
@@ -3148,7 +3148,7 @@ impl AiosDBManager {
     /// `*000` 子目录都列不出来，那些目录压根没进过启动列表，只重试老列表永远等不到它们。
     /// 新解析出来的目录同时登记进 `project_paths::record_discovered_watch_dirs`，摄入侧才看得见它们。
     async fn remount_watch_dirs(&self, watcher: &mut PollWatcher, mounted: &mut MountState) {
-        use crate::data_interface::project_paths::{
+        use crate::e3d_direct::project_paths::{
             path_identity, plan_watch_dirs, record_discovered_watch_dirs, record_watch_dir_owners,
         };
 
@@ -3171,7 +3171,7 @@ impl AiosDBManager {
         let missing = mounted.missing_with(dirs, |dir| reachable.contains(dir));
 
         // 健康闸：最近一份闭包有缺口（根不可达 / 声明的项目没定位到 / 主项目没了 /
-        let cached_plan = crate::data_interface::mdb_closure::cached_plan_for(&self.db_option);
+        let cached_plan = crate::e3d_direct::mdb_closure::cached_plan_for(&self.db_option);
         let plan_has_gaps = cached_plan
             .as_ref()
             .map(|plan| plan.has_watch_gaps())
@@ -3263,11 +3263,11 @@ impl AiosDBManager {
         // 声明重做成员绑定（ADR-085 D3），房间参照的缺件清单与生成来源清单才看得见它们。
         let db_option = self.db_option.clone();
         let rebound = tokio::task::spawn_blocking(move || {
-            crate::data_interface::mdb_membership::rebind(
+            crate::e3d_direct::mdb_membership::rebind(
                 &db_option,
                 &db_option.project_name,
                 &db_option.mdb_name,
-                crate::data_interface::mdb_membership::RebindReason::Remount,
+                crate::e3d_direct::mdb_membership::RebindReason::Remount,
             )
         })
         .await;
@@ -3840,7 +3840,8 @@ impl AiosDBManager {
         refnos: &HashSet<RefnoEnum>,
     ) -> anyhow::Result<HashSet<RefnoEnum>> {
         use aios_core::SUL_DB;
-        use crate::data_interface::pe_hierarchy::{pe_thing_to_refno, subtree_refnos};
+        use crate::e3d_direct::primitives::pe_thing_to_refno;
+use crate::data_interface::pe_hierarchy::{subtree_refnos};
         use surrealdb::sql::Thing;
 
         if refnos.is_empty() {

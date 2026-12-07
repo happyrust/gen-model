@@ -100,8 +100,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         aios_database::data_interface::model_type_scope::resolved();
     let model_incremental_types_origin =
         (!model_incremental_types.is_empty()).then(|| model_type_origin.describe());
-    let dabacon_tags = aios_database::data_interface::dabacon_tag_summary::health_snapshot();
-    let mut core = aios_database::data_interface::mdb_route_directory::active(
+    let dabacon_tags = aios_e3d_record::dabacon_tag_summary::health_snapshot();
+    let mut core = aios_database::e3d_direct::mdb_route_directory::active(
         &state.identity.project,
         &state.identity.mdb,
     )
@@ -113,7 +113,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "last_targeted_refresh": null,
         })
     });
-    let (mut opened, cached_elements) = aios_database::data_interface::mdb_read_store::cache_stats(
+    let (mut opened, cached_elements) = aios_database::e3d_direct::mdb_read_store::cache_stats(
         &state.identity.project,
         &state.identity.mdb,
     );
@@ -160,7 +160,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "project": state.identity.project,
             "mdb": state.identity.mdb,
             "namespace": state.identity.namespace,
-            "mdb_closure": aios_database::data_interface::mdb_closure::latest()
+            "mdb_closure": aios_database::e3d_direct::mdb_closure::latest()
                 .map(|plan| plan.health_json())
                 .unwrap_or(Value::Null),
             "dabacon_tags": dabacon_tags.clone(),
@@ -257,7 +257,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         || Value::Null,
     );
     // MDB 闭包（ADR-078 D6）：进程内最近一份，不扫盘、不读 SYS。声明落空 / 根不可达 /
-    let mdb_closure = aios_database::data_interface::mdb_closure::latest();
+    let mdb_closure = aios_database::e3d_direct::mdb_closure::latest();
     if mdb_closure.as_ref().is_some_and(|plan| plan.is_degraded()) {
         degraded.push("mdb_closure");
     }
@@ -296,7 +296,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         Some(health) => health,
         None => {
             degraded.push("read_through");
-            aios_database::data_interface::element_attributes::ReadThroughHealth::default()
+            aios_database::e3d_direct::element_attributes::ReadThroughHealth::default()
         }
     };
     Json(json!({
@@ -595,7 +595,7 @@ pub(crate) fn tree_refno(request: &TreeReq) -> Result<RefU64, ApiError> {
 /// ——在 JSON 层外包一格，多余字段旧消费者照旧忽略。浏览器端（plant3d-web）的缓存、
 /// 可见性、选中全按 dbnum 分桶，而 refno 的前半段只是 ref0，不是库号（见
 pub(crate) fn tree_nodes_with_dbnum(
-    service: &aios_database::data_interface::direct_tree::DirectTreeService,
+    service: &aios_database::e3d_direct::direct_tree::DirectTreeService,
     nodes: Vec<aios_core::pdms_types::EleTreeNode>,
 ) -> Result<Vec<Value>, ApiError> {
     nodes
@@ -752,7 +752,7 @@ pub async fn tree_children(
 /// `/tree/children?resolved=1`：分组父节点的行换成解析成员（契约见
 pub(crate) async fn tree_children_resolved(
     increment: &aios_database::data_interface::increment_host::IncrementHost,
-    service: std::sync::Arc<aios_database::data_interface::direct_tree::DirectTreeService>,
+    service: std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
     parent: RefU64,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let worker = service.clone();
@@ -786,7 +786,7 @@ pub(crate) fn unresolved_slots_json(
 /// [`tree_children_resolved`] 的回执本体。与取数分开，分组契约的响应快照（`tests/fixtures/group-contract/`）
 pub(crate) fn resolved_children_body(
     parent: RefU64,
-    layer: &aios_database::data_interface::direct_tree::ResolvedChildren,
+    layer: &aios_database::e3d_direct::direct_tree::ResolvedChildren,
     dbnum_of: impl Fn(RefU64) -> Option<u32>,
 ) -> Result<Value, ApiError> {
     let mut nodes = layer

@@ -14,11 +14,11 @@ pub use aios_increment::phase::{
 /// Directory sibling of an extract leaf: strip `_NNNN` → unsuffixed master name.
 /// Does not check that the file exists.
 pub fn parent_path_of(leaf: &Path) -> Option<PathBuf> {
-    let name = crate::data_interface::project_paths::logical_file_name(leaf)?;
+    let name = crate::e3d_direct::project_paths::logical_file_name(leaf)?;
     let parsed = parse_extract_file_name(&name)?;
     parsed.extract?;
     Some(
-        crate::data_interface::project_paths::logical_with_file_name(
+        crate::e3d_direct::project_paths::logical_with_file_name(
             leaf,
             &format!("{}{}", parsed.prefix, parsed.dbnum),
         ),

@@ -14,9 +14,9 @@ use e3d_io::refno::RefNo;
 use serde::Serialize;
 
 use aios_e3d_record::db_file_header::session_chain;
-use crate::data_interface::direct_store::DirectSchema;
-use crate::data_interface::e3d_collector::read_ele_data;
-use crate::data_interface::ele_ops::{ EleOperationData, EleOperationDetail, ModifiedElement, diff_ele_data, };
+use crate::e3d_direct::direct_store::DirectSchema;
+use crate::e3d_direct::e3d_collector::read_ele_data;
+use crate::e3d_direct::ele_ops::{ EleOperationData, EleOperationDetail, ModifiedElement, diff_ele_data, };
 use crate::data_interface::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::data_interface::model_impact::{
     OperationImpact, classify_operation_impact, normalize_attribute_name, raw_dchc_code,
@@ -239,8 +239,8 @@ pub(crate) struct SessionSets {
 
 impl SessionSets {
     /// 这个池对应的库文件与类型，按 `sesno` 钉成属性面板那套渲染器要的 `PinnedRead`
-    pub(crate) fn pin(&self, sesno: u32) -> crate::data_interface::element_attributes::PinnedRead {
-        crate::data_interface::element_attributes::PinnedRead {
+    pub(crate) fn pin(&self, sesno: u32) -> crate::e3d_direct::element_attributes::PinnedRead {
+        crate::e3d_direct::element_attributes::PinnedRead {
             dbnum: self.dbnum as i32,
             db_type: self.db_type.clone(),
             file: self.file.clone(),
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn ancestor_placement_filter_propagates_pose_and_owner_but_ignores_metadata_and_siblings() {
-        use crate::data_interface::ele_ops::EleData;
+        use crate::e3d_direct::ele_ops::EleData;
         use aios_core::{NamedAttrValue, RefU64Vec};
         let make_modified = |attrs: &[&str], children_changed: bool| {
             let mut modified_attrs = HashMap::new();

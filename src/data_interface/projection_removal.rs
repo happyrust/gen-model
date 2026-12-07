@@ -211,7 +211,7 @@ fn persist_spooled_tombstone(
     }));
     if sessions.is_empty() {
         sessions.extend(
-            super::mdb_memory_store::get(&option.project_name, &option.mdb_name)
+            crate::e3d_direct::mdb_memory_store::get(&option.project_name, &option.mdb_name)
                 .into_iter()
                 .flat_map(|snapshot| snapshot.session_fingerprint())
                 .map(|(dbnum, _, sesno)| (dbnum, sesno)),
@@ -224,7 +224,7 @@ fn persist_spooled_tombstone(
         .map(|(_, sesno)| u64::from(*sesno))
         .max()
         .unwrap_or_default();
-    let epoch = super::mdb_memory_store::get(&option.project_name, &option.mdb_name)
+    let epoch = crate::e3d_direct::mdb_memory_store::get(&option.project_name, &option.mdb_name)
         .map(|snapshot| snapshot.epoch())
         .unwrap_or(source_sesno_epoch);
     let transaction = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
@@ -687,7 +687,7 @@ fn spool_dbnum_tombstones(store: &ModelMemoryStore, dbnum: u32) -> anyhow::Resul
             .map(|(_, sesno)| u64::from(*sesno))
             .max()
             .unwrap_or_default();
-        let epoch = super::mdb_memory_store::get(&option.project_name, &option.mdb_name)
+        let epoch = crate::e3d_direct::mdb_memory_store::get(&option.project_name, &option.mdb_name)
             .map(|snapshot| snapshot.epoch())
             .unwrap_or(source_sesno_epoch);
         spool.persist(

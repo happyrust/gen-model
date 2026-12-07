@@ -21,8 +21,8 @@ use crate::data_interface::batch_worker::TaskEnv;
 use crate::data_interface::dbnum_state::{
     DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
-use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
-use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
+use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
+use crate::e3d_direct::primitives::pe_thing_to_refno;
 use crate::data_interface::increment_manager::{
     INGEST_MAX_DEPTH, ScanGate, duplicate_dbnums, in_scope_with, is_candidate_db_file,
 };
@@ -36,11 +36,11 @@ use crate::data_interface::model_update_plan::{ModelUpdatePlan, ModelWorkAction,
 use crate::data_interface::node_generate_ingest::{
     NodeEnqueueLedger, NodeEnqueueOutcome, Reason as IngestReason,
 };
-use crate::data_interface::project_paths::resolve_project_root;
+use crate::e3d_direct::project_paths::resolve_project_root;
 use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
 use crate::data_interface::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::data_interface::tidb_manager::AiosDBManager;
-use crate::data_interface::update_scope::UpdateScope;
+use crate::e3d_direct::update_scope::UpdateScope;
 
 use super::{BaselineNodeRow, DbnumPreview, Exclusion, MAX_ANCESTOR_DEPTH, configured_delivery_unit_types, emit, resolve_delivery_unit_types};
 

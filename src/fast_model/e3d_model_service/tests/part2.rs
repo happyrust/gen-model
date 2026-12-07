@@ -1018,7 +1018,7 @@ fn a_db_outside_the_mdb_member_list_is_outside_and_a_member_without_a_file_is_no
 /// （写了却没收下是配置问题）；声明里有条目没解出来，清单就说不全——交 `None`，不拿残缺的清单去判。
 #[test]
 fn the_member_list_keeps_unbound_declarations_and_refuses_an_incomplete_declaration() {
-    use crate::data_interface::mdb_membership::{ CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership, };
+    use crate::e3d_direct::mdb_membership::{ CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership, };
     let db = |dbnum: u32, styp: i64, on_disk: bool| MdbDatabase {
         dbnum,
         styp,
@@ -1243,7 +1243,7 @@ fn window_plan_cache_evicts_the_least_recently_used_window_not_the_smallest_sess
 
 #[test]
 fn shadowed_header_cache_hits_invalidates_and_preserves_deterministic_order() {
-    use crate::data_interface::mdb_membership::{ CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership, };
+    use crate::e3d_direct::mdb_membership::{ CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership, };
     use std::io::Write;
     use std::time::{Duration, SystemTime};
 

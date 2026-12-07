@@ -48,10 +48,10 @@ impl CollabCtx {
 
 fn live_project_roots() -> Vec<(String, PathBuf)> {
     let option = aios_core::get_db_option();
-    aios_database::data_interface::project_paths::project_names(option)
+    aios_database::e3d_direct::project_paths::project_names(option)
         .into_iter()
         .filter_map(|name| {
-            aios_database::data_interface::project_paths::resolve_project_root(option, &name)
+            aios_database::e3d_direct::project_paths::resolve_project_root(option, &name)
                 .map(|path| (name, path))
         })
         .collect()

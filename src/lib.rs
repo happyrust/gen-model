@@ -22,6 +22,7 @@ pub mod bootstrap;
 pub mod build_info;
 pub mod consts;
 pub mod data_interface;
+pub mod e3d_direct;
 pub mod defines;
 pub mod events;
 pub mod fast_model;

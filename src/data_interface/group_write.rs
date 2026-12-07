@@ -9,13 +9,13 @@ use std::collections::{HashMap, HashSet};
 
 use aios_core::RefU64;
 
-use super::direct_store::DirectStoreError;
-use super::direct_tree::TreeStore;
+use crate::e3d_direct::direct_store::DirectStoreError;
+use crate::e3d_direct::direct_tree::TreeStore;
 use super::group_membership::{
     GROUP_ITEM_NOUN, GROUP_SET_NOUN, GROUP_WORLD_NOUN, ResolvedMember, is_group_noun,
     resolved_members_on,
 };
-use super::refno_route::refno_dbnum;
+use aios_e3d_record::refno_route::refno_dbnum;
 
 /// 每个库的根；GPWL 建在它下面。
 const WORLD_NOUN: &str = "WORL";

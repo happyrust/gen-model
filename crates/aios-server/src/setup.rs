@@ -590,11 +590,12 @@ pub struct MdbProbeRequest {
 }
 
 /// MDB 闭包探测（ADR-078 D7）：向导态没有服务、没有全局 `DbOption`，直接拿页面上的四个值跑
-/// 一次 [`aios_database::data_interface::mdb_closure::resolve`]——就是 E3D 登录时 `BuildProjectsList` +
+/// 一次 [`aios_database::e3d_direct::mdb_closure::resolve`]——就是 E3D 登录时 `BuildProjectsList` +
 /// 打开 MDB 那一下的等价物，只是结论画成一张表而不是写成名单。
 /// 声明缓存先忘掉再算：向导里 `project_path` 换来换去，同名主项目 + 同名 MDB 在另一棵目录树里
 fn probe_mdb_closure(request: &MdbProbeRequest) -> serde_json::Value {
-    use aios_database::data_interface::{mdb_closure, project_locator};
+    use aios_database::e3d_direct::{mdb_closure};
+use aios_e3d_record::{project_locator};
 
     let mdb = request
         .mdb_name

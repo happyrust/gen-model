@@ -26,9 +26,9 @@ pub trait Lineage {
     fn lineage_step(&self, refno: RefU64) -> Option<LineageStep>;
 }
 
-impl Lineage for crate::data_interface::direct_tree::DirectTreeService {
+impl Lineage for crate::e3d_direct::direct_tree::DirectTreeService {
     fn lineage_step(&self, refno: RefU64) -> Option<LineageStep> {
-        crate::data_interface::direct_tree::DirectTreeService::lineage_step(self, refno)
+        crate::e3d_direct::direct_tree::DirectTreeService::lineage_step(self, refno)
     }
 }
 

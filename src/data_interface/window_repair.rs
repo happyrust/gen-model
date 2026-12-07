@@ -14,7 +14,7 @@ use anyhow::Context;
 use serde::Serialize;
 
 use super::dbnum_state;
-use super::ele_ops::{EleOperationData, EleOperationDetail};
+use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
 use super::increment_pipeline::IncrementPipeline;
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,7 +173,7 @@ pub async fn repair_committed_window(
     let live_at_target = if orphans.is_empty() {
         BTreeSet::new()
     } else {
-        super::e3d_collector::contains_refnos_at(&frozen, &orphans)
+        crate::e3d_direct::e3d_collector::contains_refnos_at(&frozen, &orphans)
             .context("纠正成员审计查冻结目标会话索引失败")?
     };
     // 索引差分是终态：不再按 base 成员表扩枝（见模块头）。
@@ -190,7 +190,7 @@ pub async fn repair_committed_window(
     let hard_delete_rows = deleted_nouns(&deleted_refnos).await?;
 
     // 纠正的是一个已提交窗口，水位不动；重新投影审计补出的删除后，使用与生产相同的
-    let uda_keys = crate::data_interface::uda_keys::UdaKeyMap::load().await?;
+    let uda_keys = crate::e3d_direct::uda_keys::UdaKeyMap::load().await?;
     let (batches, report) = IncrementPipeline::terminal_persist_batches(
         &collected.persist_changes,
         &collected.retired_type_rows,

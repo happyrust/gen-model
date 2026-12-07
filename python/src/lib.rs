@@ -173,7 +173,7 @@ fn collapse_extract_files(
     py: Python<'_>,
     entries: Vec<(String, u32, PathBuf)>,
 ) -> PyResult<Py<PyAny>> {
-    let result = aios_database::data_interface::extract_family::collapse_extract_families(entries);
+    let result = aios_database::e3d_direct::extract_family::collapse_extract_families(entries);
     let mut duplicate_keys: Vec<_> = result
         .duplicate_keys
         .into_iter()
@@ -201,7 +201,7 @@ fn collapse_extract_files(
 /// 父层索引里有、叶子索引里没有的 refno 个数。基线只在 gap>0 时补缺。
 #[pyfunction]
 fn parent_gap_refno_count(leaf: PathBuf, parent: PathBuf) -> PyResult<usize> {
-    aios_database::data_interface::extract_family::parent_gap_refno_count(&leaf, &parent)
+    aios_database::e3d_direct::extract_family::parent_gap_refno_count(&leaf, &parent)
         .map_err(anyhow_to_py)
 }
 
@@ -272,7 +272,7 @@ fn element_impl(path: &Path, refno: &str, sesno: Option<u32>) -> anyhow::Result<
         None => aios_e3d_record::frozen_source::FrozenSource::capture(path),
     }
     .map_err(|error| anyhow::anyhow!("冻结 dabacon 源失败: {error}"))?;
-    let data = aios_database::data_interface::e3d_collector::read_element_at(&frozen, parsed)?;
+    let data = aios_database::e3d_direct::e3d_collector::read_element_at(&frozen, parsed)?;
     Ok(convert::ele_data_to_json(&data, frozen.target_sesno()))
 }
 
@@ -312,7 +312,7 @@ fn net_window(
                 &path, target,
             )
             .map_err(|error| anyhow::anyhow!("冻结 dabacon 源失败: {error}"))?;
-            let outcome = aios_database::data_interface::e3d_collector::collect_net_window(
+            let outcome = aios_database::e3d_direct::e3d_collector::collect_net_window(
                 &frozen,
                 start..=end,
                 frozen.db_type(),
@@ -323,7 +323,7 @@ fn net_window(
                 ("modified".into(), serde_json::json!(0usize)),
             ]);
             for operation in outcome.window.values().flatten() {
-                use aios_database::data_interface::ele_ops::EleOperationDetail;
+                use aios_database::e3d_direct::ele_ops::EleOperationDetail;
                 let key = match &operation.detail {
                     EleOperationDetail::Add(_) => "added",
                     EleOperationDetail::Deleted => "deleted",

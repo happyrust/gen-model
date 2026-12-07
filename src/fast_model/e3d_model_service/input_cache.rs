@@ -27,11 +27,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::data_interface::cata_closure::{CataDbLocator, InMemoryCataLocator};
-use crate::data_interface::direct_store::{DbPin, DirectSchema};
+use crate::e3d_direct::cata_closure::{CataDbLocator, InMemoryCataLocator};
+use crate::e3d_direct::direct_store::{DbPin, DirectSchema};
 use crate::data_interface::geom_error::GeometryFailurePolicy;
-use crate::data_interface::mdb_membership;
-use crate::data_interface::model_source;
+use crate::e3d_direct::mdb_membership;
+use crate::e3d_direct::model_source;
 use crate::data_interface::rigid_motion::{
     RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
 };
@@ -255,7 +255,7 @@ pub(crate) fn dependency_sessions_still_current(
     }
     dependency_sessions_match_current(dependency_sessions, |target_dbnum, dep_dbnum| {
         let selected = service.dependency_file(target_dbnum, dep_dbnum)?;
-        crate::data_interface::model_source::latest_source_version_of_file(
+        crate::e3d_direct::model_source::latest_source_version_of_file(
             dep_dbnum,
             &selected.db_type,
             &selected.path,
@@ -293,7 +293,7 @@ pub(crate) fn peer_sessions_still_current(
             .pins
             .iter()
             .find(|pin| pin.dbnum == peer_dbnum as i32 && pin.sesno.is_none())?;
-        crate::data_interface::model_source::latest_source_version_of_file(
+        crate::e3d_direct::model_source::latest_source_version_of_file(
             peer_dbnum,
             &pin.db_type,
             &pin.file,

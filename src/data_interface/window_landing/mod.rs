@@ -15,8 +15,8 @@ use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
 use crate::data_interface::cata_dependency::CataDependencyRows;
-use crate::data_interface::e3d_collector::RetiredTypeRow;
-use crate::data_interface::ele_ops::{PersistElementChange, PersistElementState, UdaKeyMap};
+use crate::e3d_direct::e3d_collector::RetiredTypeRow;
+use crate::e3d_direct::ele_ops::{PersistElementChange, PersistElementState, UdaKeyMap};
 use crate::data_interface::increment_pipeline::{
     IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches,
 };
@@ -207,9 +207,9 @@ pub async fn land_increment_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::e3d_collector::RetiredTypeRow;
+    use crate::e3d_direct::e3d_collector::RetiredTypeRow;
     use aios_e3d_record::ele_data::EleData;
-    use crate::data_interface::ele_ops::{PersistElementChange, PersistElementState};
+    use crate::e3d_direct::ele_ops::{PersistElementChange, PersistElementState};
     use crate::data_interface::table_parity::{
         apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
     };

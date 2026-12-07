@@ -40,12 +40,12 @@ pub(crate) fn collect_project_db_files(
         if file_name.contains('.') {
             continue;
         }
-        match crate::data_interface::extract_family::parse_extract_file_name(file_name) {
+        match crate::e3d_direct::extract_family::parse_extract_file_name(file_name) {
             Some(parsed) => numbered.push((".".to_string(), parsed.dbnum, path)),
             None => passthrough.push(path),
         }
     }
-    let collapsed = crate::data_interface::extract_family::collapse_extract_families(numbered);
+    let collapsed = crate::e3d_direct::extract_family::collapse_extract_families(numbered);
     if !collapsed.duplicate_keys.is_empty() {
         anyhow::bail!(
             "项目目录存在同号兄弟抽取，拒绝静默选一份: {:?}",

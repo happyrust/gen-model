@@ -15,7 +15,7 @@ async fn main() -> anyhow::Result<()> {
     option.project_name = project.clone();
     if args.get(1).is_some_and(|value| value == "sessions") {
         let project_dir =
-            aios_database::data_interface::project_paths::resolve_project_root(&option, &project)
+            aios_database::e3d_direct::project_paths::resolve_project_root(&option, &project)
                 .ok_or_else(|| anyhow::anyhow!("project path missing: {project}"))?;
         for state in dbnum_state::list_registered()
             .await?

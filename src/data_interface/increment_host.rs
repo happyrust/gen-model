@@ -743,12 +743,12 @@ impl IncrementHost {
         }
     }
 
-    pub fn inspect_and_record_stalls(&self, directory: &Path) {
+    pub fn inspect_and_record_stalls(&self, directory: &Path, worker_liveness: (bool, Option<i64>)) {
         let now = Local::now();
         let now_secs = now.timestamp();
         let now_rfc3339 = now.to_rfc3339();
         let data_incremental = crate::options::data_incremental();
-        let (worker_alive, worker_idle_secs) = crate::data_interface::batch_worker::worker_liveness();
+        let (worker_alive, worker_idle_secs) = worker_liveness;
         let rows = self.plane.snapshot();
         let mut row_contexts = HashMap::new();
         let mut seen_ids = HashSet::new();
@@ -800,7 +800,7 @@ pub async fn run_stall_diagnostics(host: Arc<IncrementHost>) {
     );
     loop {
         interval.tick().await;
-        host.inspect_and_record_stalls(Path::new("logs"));
+        host.inspect_and_record_stalls(Path::new("logs"), (true, Some(0)));
     }
 }
 

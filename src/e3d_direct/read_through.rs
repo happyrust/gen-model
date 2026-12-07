@@ -27,7 +27,7 @@ use surrealdb::engine::any::Any;
 use aios_e3d_record::db_file_header::session_chain;
 use super::e3d_collector::{PageSessions, read_ele_data, read_ele_data_with_uda_catalog};
 use super::ele_ops::{ElementRows, UdaKeyMap, UdaRowPolicy};
-use super::pe_batch;
+use crate::data_interface::pe_batch;
 
 /// 一次读透读的是哪个 DESI 库的哪一版文件。
 /// `set` 里那个库钉在 `sesno` 上；`file` 是同一个文件——last-touch 会话要从它的会话链
@@ -470,7 +470,7 @@ pub(crate) fn spool_write_through(
     if transactions.is_empty() {
         transactions.push("BEGIN TRANSACTION;\nRETURN NONE;\nCOMMIT TRANSACTION;\n".into());
     }
-    let spool = super::mirror_spool::MirrorSpool::for_process(
+    let spool = crate::data_interface::mirror_spool::MirrorSpool::for_process(
         &option.surreal_ns,
         &option.project_name,
         &option.mdb_name,

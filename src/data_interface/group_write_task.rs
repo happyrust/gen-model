@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::direct_store::DirectSchema;
-use super::direct_tree::{DirectTreeService, TreeStore};
+use crate::e3d_direct::direct_store::DirectSchema;
+use crate::e3d_direct::direct_tree::{DirectTreeService, TreeStore};
 use super::group_exec;
 use super::group_write::{GroupWriteOp, Skipped, ValidatedBatch, plan_stages, validate_ops};
 
@@ -102,7 +102,7 @@ fn run_blocking(
     // 写提交成功后立刻失效已提交库在共享读视图里的缓存，消除写后读旧窗口。
     for &dbnum in &report.committed {
         if let Err(error) =
-            super::mdb_read_store::invalidate_cached(tree.project(), tree.mdb(), dbnum)
+            crate::e3d_direct::mdb_read_store::invalidate_cached(tree.project(), tree.mdb(), dbnum)
         {
             log::warn!("分组写提交 dbnum={dbnum} 后刷新共享读视图缓存失败（不影响已提交数据）: {error:#}");
         }

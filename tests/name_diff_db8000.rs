@@ -10,8 +10,8 @@ mod archive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aios_database::data_interface::direct_store::DirectSchema;
-use aios_database::data_interface::e3d_collector::open_pinned_set;
+use aios_database::e3d_direct::direct_store::DirectSchema;
+use aios_database::e3d_direct::e3d_collector::open_pinned_set;
 use aios_database::data_interface::generation_root::resolve_delivery_unit_types;
 use aios_database::fast_model::name_diff::{
     AttrValue, Category, ContentSource, DiffInput, DiffOutcome, Key, NameRules, NoForeignNames,

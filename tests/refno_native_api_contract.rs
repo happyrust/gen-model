@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use aios_database::data_interface::element_attributes::{
+use aios_database::e3d_direct::element_attributes::{
     AttributeDiagnostics, AttributeValue, BackupStatus, ElementAttributesResponse,
 };
 use aios_database::data_interface::on_demand_model::{OnDemandModelResult, OnDemandModelStatus};

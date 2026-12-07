@@ -20,7 +20,8 @@ use aios_db_hex::{
 };
 use aios_database::data_interface::dbnum_state;
 use aios_database::data_interface::increment_host::IncrementHost;
-use aios_database::data_interface::{batch_failure_log, project_paths};
+use aios_database::data_interface::{batch_failure_log};
+use aios_database::e3d_direct::{project_paths};
 
 #[derive(Debug, Deserialize)]
 pub struct DbHexQuery {

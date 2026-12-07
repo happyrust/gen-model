@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use aios_core::RefU64;
-use aios_database::data_interface::direct_store::{ DirectSchema, DirectStoreError, TEMPLATE_DIR_ENV, };
-use aios_database::data_interface::mdb_membership::{MdbDatabase, MdbMembership};
-use aios_database::data_interface::mdb_read_store::{ MdbReadProvider, MdbReadStore, invalidate_cached, };
-use aios_database::data_interface::mdb_route_directory::MdbRouteDirectory;
+use aios_database::e3d_direct::direct_store::{ DirectSchema, DirectStoreError, TEMPLATE_DIR_ENV, };
+use aios_database::e3d_direct::mdb_membership::{MdbDatabase, MdbMembership};
+use aios_database::e3d_direct::mdb_read_store::{ MdbReadProvider, MdbReadStore, invalidate_cached, };
+use aios_database::e3d_direct::mdb_route_directory::MdbRouteDirectory;
 use e3d_io::db_element::DbElementError;
 use e3d_io::read_stats::{self, ReadStats};
 use e3d_io::record::element::ParsedElement;
@@ -49,7 +49,7 @@ fn schema(template_dir: &Path) -> Arc<DirectSchema> {
 fn declared(dbnum: u32, name: &str, path: &Path) -> MdbDatabase {
     MdbDatabase {
         dbnum,
-        styp: aios_database::data_interface::mdb_membership::DESI_STYP,
+        styp: aios_database::e3d_direct::mdb_membership::DESI_STYP,
         proj: 0,
         declared_project_code: None,
         name: name.to_string(),

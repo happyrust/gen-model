@@ -19,10 +19,10 @@ use aios_core::types::NamedAttrValue;
 use aios_core::{NamedAttrMap, RefU64, RefnoEnum, SUL_DB};
 use aios_e3d_record::db_file_header::DbFileHeader;
 use aios_e3d_record::direct_attmap::DirectAttrs;
-use aios_database::data_interface::direct_store::{DirectSchema, DirectStore, pins_from_watermark};
-use aios_database::data_interface::mdb_route_directory::MdbRouteDirectory;
-use aios_database::data_interface::refno_route::refno_dbnum;
-use aios_database::data_interface::{mdb_membership, project_paths};
+use aios_database::e3d_direct::direct_store::{DirectSchema, DirectStore, pins_from_watermark};
+use aios_database::e3d_direct::mdb_route_directory::MdbRouteDirectory;
+use aios_e3d_record::refno_route::refno_dbnum;
+use aios_database::e3d_direct::{mdb_membership, project_paths};
 use clap::Parser;
 use config::{Config, File};
 use std::collections::BTreeMap;
@@ -776,8 +776,8 @@ fn refno_of(attrs: &DirectAttrs) -> String {
 }
 
 /// 把错误收敛成一个可计数的类名——明细另留样本，直方图要能看出「哪一类多」。
-fn error_kind(error: &aios_database::data_interface::direct_store::DirectStoreError) -> String {
-    use aios_database::data_interface::direct_store::DirectStoreError as E;
+fn error_kind(error: &aios_database::e3d_direct::direct_store::DirectStoreError) -> String {
+    use aios_database::e3d_direct::direct_store::DirectStoreError as E;
     match error {
         E::InvalidRefNo { .. } => "InvalidRefNo".into(),
         E::DbNotInMdb { .. } => "DbNotInMdb".into(),

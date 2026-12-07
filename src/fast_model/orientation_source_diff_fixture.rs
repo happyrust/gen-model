@@ -692,13 +692,13 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
         .transform.get(&root).expect("pure ORI window must classify the unit root as a transform").clone();
 
     let service = E3dModelService::from_source_files(
-        vec![crate::data_interface::direct_store::DbPin {
+        vec![crate::e3d_direct::direct_store::DbPin {
             dbnum: SOURCE_DB as i32,
             db_type: "DESI".into(),
             file: path.clone(),
             sesno: None,
         }],
-        crate::data_interface::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+        crate::e3d_direct::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
         dir.path().to_path_buf(),
     )
     .unwrap();
@@ -783,13 +783,13 @@ fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
     let anchors = rigid
         .transform.get(&root).expect("pure ORI window must classify the unit root as a transform").clone();
     let service = E3dModelService::from_source_files(
-        vec![crate::data_interface::direct_store::DbPin {
+        vec![crate::e3d_direct::direct_store::DbPin {
             dbnum: SOURCE_DB as i32,
             db_type: "DESI".into(),
             file: path.clone(),
             sesno: None,
         }],
-        crate::data_interface::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+        crate::e3d_direct::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
         dir.path().to_path_buf(),
     )
     .unwrap();
@@ -890,13 +890,13 @@ fn window_plan_cache_is_scoped_by_source_file_and_keeps_both_projects() {
     assert_eq!(plan_a.key.file(), path_a, "A's cached plan still names A's file");
 
     let service = E3dModelService::from_source_files(
-        vec![crate::data_interface::direct_store::DbPin {
+        vec![crate::e3d_direct::direct_store::DbPin {
             dbnum: SOURCE_DB as i32,
             db_type: "DESI".into(),
             file: path_b.clone(),
             sesno: None,
         }],
-        crate::data_interface::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+        crate::e3d_direct::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
         dir.path().to_path_buf(),
     )
     .unwrap();
@@ -918,13 +918,13 @@ fn cached_window_inputs_are_reused_only_with_the_planner_dependency_sessions() {
     save(&path, [0., 0., 90.], None);
     let service = || {
         E3dModelService::from_source_files(
-            vec![crate::data_interface::direct_store::DbPin {
+            vec![crate::e3d_direct::direct_store::DbPin {
                 dbnum: SOURCE_DB as i32,
                 db_type: "DESI".into(),
                 file: path.clone(),
                 sesno: None,
             }],
-            crate::data_interface::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+            crate::e3d_direct::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
             dir.path().to_path_buf(),
         )
         .unwrap()

@@ -1165,7 +1165,7 @@ mod tests {
         use std::path::{Path, PathBuf};
         use e3d_io::db_element::{DbFilePin, template_file_for};
         use super::*;
-        use crate::data_interface::direct_store::DirectSchema;
+        use crate::e3d_direct::direct_store::DirectSchema;
         use crate::data_interface::generation_root::{ enumerate_generation_roots, resolve_delivery_unit_types, };
         use crate::data_interface::window_root_plan::{PersistedRoot, WindowRootSources};
         use crate::fast_model::e3d_model_service::scan_index;

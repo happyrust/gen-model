@@ -661,31 +661,31 @@ async fn retire_publish_run_tables() {
 
 fn startup_route_directory(
     db_option: &DbOption,
-) -> anyhow::Result<Arc<crate::data_interface::mdb_route_directory::MdbRouteDirectory>> {
+) -> anyhow::Result<Arc<crate::e3d_direct::mdb_route_directory::MdbRouteDirectory>> {
     let membership =
-        crate::data_interface::mdb_membership::get(&db_option.project_name, &db_option.mdb_name)
+        crate::e3d_direct::mdb_membership::get(&db_option.project_name, &db_option.mdb_name)
             .map(Ok)
             .unwrap_or_else(|| {
-                crate::data_interface::mdb_membership::resolve(
+                crate::e3d_direct::mdb_membership::resolve(
                     db_option,
                     &db_option.project_name,
                     &db_option.mdb_name,
                 )
                 .map(Arc::new)
             })?;
-    let schema = crate::data_interface::direct_store::DirectSchema::open_from_env()?;
+    let schema = crate::e3d_direct::direct_store::DirectSchema::open_from_env()?;
     let directory = Arc::new(
-        crate::data_interface::mdb_route_directory::MdbRouteDirectory::from_membership(
+        crate::e3d_direct::mdb_route_directory::MdbRouteDirectory::from_membership(
             &membership,
             schema.template_dir(),
         ),
     );
-    crate::data_interface::mdb_route_directory::register_active(directory.clone());
+    crate::e3d_direct::mdb_route_directory::register_active(directory.clone());
     Ok(directory)
 }
 
 fn print_route_directory_banner(
-    directory: &crate::data_interface::mdb_route_directory::MdbRouteDirectory,
+    directory: &crate::e3d_direct::mdb_route_directory::MdbRouteDirectory,
     step_started: Instant,
 ) {
     let stats = directory.stats();
@@ -714,7 +714,7 @@ fn print_route_directory_banner(
                     "{}({}: {})",
                     code.as_deref().unwrap_or("本项目"),
                     dbnums.len(),
-                    crate::data_interface::mdb_closure::summarize_dbnums(dbnums)
+                    crate::e3d_direct::mdb_closure::summarize_dbnums(dbnums)
                 )
             })
             .collect::<Vec<_>>()
@@ -723,7 +723,7 @@ fn print_route_directory_banner(
             "*** MDB 路由目录：MDB {} 声明的 {total} 个库没有文件，按项目归并：{groups} ***",
             directory.mdb()
         );
-        if let Some(closure) = crate::data_interface::mdb_closure::latest() {
+        if let Some(closure) = crate::e3d_direct::mdb_closure::latest() {
             for unresolved in &closure.unresolved {
                 eprintln!(
                     "*** MDB 路由目录：项目 {} 未定位——{}；把装着 {}000 的目录（本地或 \\\\服务器\\共享）加进 project_search_paths ***",
@@ -1084,7 +1084,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         "tag-summary",
         "dabacon noun 字典快照后台装载（分类 flag + 能力矩阵）",
     );
-    crate::data_interface::dabacon_tag_summary::start_at_startup(PathBuf::from(
+    aios_e3d_record::dabacon_tag_summary::start_at_startup(PathBuf::from(
         &db_option.project_path,
     ));
     startup_step_done("tag-summary", stage, "spawned 后台任务自报耗时");
@@ -1937,9 +1937,9 @@ pub async fn attach_room_resident_prepared(
 
 async fn targeted_model_refresh(
     manager: &Arc<AiosDBManager>,
-    change: &crate::data_interface::mdb_route_directory::RouteRefresh,
+    change: &crate::e3d_direct::mdb_route_directory::RouteRefresh,
 ) {
-    use crate::data_interface::db_generation::{TargetedRefresh, record_targeted_refresh};
+    use aios_e3d_record::db_generation::{TargetedRefresh, record_targeted_refresh};
     use crate::data_interface::generation_root::refno_from_e3d;
     use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
 
@@ -2003,7 +2003,7 @@ async fn targeted_model_refresh(
         "refresh source view and cached handles",
     );
     let option = aios_core::get_db_option();
-    if let Err(error) = crate::data_interface::mdb_read_store::invalidate_cached(
+    if let Err(error) = crate::e3d_direct::mdb_read_store::invalidate_cached(
         &option.project_name,
         &option.mdb_name,
         change.dbnum,
@@ -2013,7 +2013,7 @@ async fn targeted_model_refresh(
         record_targeted_refresh(refresh);
         return;
     }
-    if !crate::data_interface::model_source::is_element_db(&change.db_type) {
+    if !crate::e3d_direct::model_source::is_element_db(&change.db_type) {
         refresh.outcome = "catalogue_change_recorded_only".to_string();
         diagnostic.finish(&refresh.outcome);
         record_targeted_refresh(refresh);
@@ -2025,7 +2025,7 @@ async fn targeted_model_refresh(
         .roots(ProjectionScope::Current)
         .into_iter()
         .filter(|root| {
-            crate::data_interface::refno_route::refno_dbnum_of(*root) == Some(change.dbnum)
+            aios_e3d_record::refno_route::refno_dbnum_of(*root) == Some(change.dbnum)
         })
         .collect();
     refresh.roots_seen = roots.len();

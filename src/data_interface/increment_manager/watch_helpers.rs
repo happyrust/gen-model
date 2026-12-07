@@ -22,8 +22,8 @@ use notify::{Config, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
 
 use aios_e3d_record::db_file_header;
 use aios_e3d_record::db_file_header::DbBasicInfo;
-use crate::data_interface::db_file_registry::DbFileRegistry;
-use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
+use aios_e3d_record::db_file_registry::DbFileRegistry;
+use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 
 // 其他依赖导入
 use tokio::fs::create_dir_all;
@@ -32,11 +32,11 @@ use tokio::fs::create_dir_all;
 use crate::data_interface::increment_host::{
     CatalogueCandidate, DataPhase, IncrementHost, PhaseBlocker, select_catalogue_candidates,
 };
-use crate::data_interface::project_paths::{MountState, path_starts_with};
+use crate::e3d_direct::project_paths::{MountState, path_starts_with};
 use crate::data_interface::sesno_range::COLD_START_DB_TYPES;
 use crate::data_interface::sweep_log;
 use crate::data_interface::tidb_manager::AiosDBManager;
-use crate::data_interface::update_scope::UpdateScope;
+use crate::e3d_direct::update_scope::UpdateScope;
 use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
 use crate::fast_model::*;
 use tracing_subscriber::fmt::format;
@@ -88,17 +88,17 @@ pub(crate) fn configured_e3d_version_label() -> String {
     match crate::options::configured_e3d_version() {
         Ok(Some(version)) => version,
         Ok(None)
-            if std::env::var_os(crate::data_interface::direct_store::TEMPLATE_DIR_ENV)
+            if std::env::var_os(crate::e3d_direct::direct_store::TEMPLATE_DIR_ENV)
                 .is_some() =>
         {
             format!(
                 "explicit({})",
-                crate::data_interface::direct_store::TEMPLATE_DIR_ENV
+                crate::e3d_direct::direct_store::TEMPLATE_DIR_ENV
             )
         }
         Ok(None) => format!(
             "{}(default)",
-            crate::data_interface::direct_store::DEFAULT_E3D_VERSION
+            crate::e3d_direct::direct_store::DEFAULT_E3D_VERSION
         ),
         Err(error) => format!("读取失败({error})"),
     }
@@ -365,12 +365,12 @@ pub(crate) fn resolve_header_probe_secs(native_failed: bool, has_watch_dbnums: b
 
 pub(crate) fn watched_dir_key_set(dirs: &[PathBuf]) -> HashSet<String> {
     dirs.iter()
-        .map(|dir| crate::data_interface::project_paths::path_key(dir))
+        .map(|dir| crate::e3d_direct::project_paths::path_key(dir))
         .collect()
 }
 
 pub(crate) fn is_watched_dir_path(path: &Path, watched_dir_keys: &HashSet<String>) -> bool {
-    watched_dir_keys.contains(&crate::data_interface::project_paths::path_key(path))
+    watched_dir_keys.contains(&crate::e3d_direct::project_paths::path_key(path))
 }
 
 /// 收包正在把这个库 rename 上位。监视先别入队，等窗口结束后的事件或轮询再拾取。
@@ -686,7 +686,7 @@ pub(crate) fn dirs_under(watch_dirs: &[PathBuf], project_dir: &std::path::Path) 
 
 /// 闭包里已经解析出来、监控清单里却还没有的库目录。
 pub(crate) fn dirs_not_in_watch_list(plan_dirs: &[PathBuf], watch_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    use crate::data_interface::project_paths::path_identity;
+    use crate::e3d_direct::project_paths::path_identity;
 
     let listed: HashSet<String> = watch_dirs.iter().map(|dir| path_identity(dir)).collect();
     plan_dirs
@@ -727,10 +727,10 @@ pub(crate) fn unmatched_prefixes(watch_dirs: &[PathBuf], prefixes: &[PathBuf]) -
 }
 
 /// 热目录告警的按前缀去重（GitHub #160）。
-/// [`crate::data_interface::project_paths::path_key`]（字面归一 + Windows 大小写
+/// [`crate::e3d_direct::project_paths::path_key`]（字面归一 + Windows 大小写
 /// 不敏感），同一个前缀只报一次；进程内不重置——配置是环境变量，改它必然重启。
 /// 走 `log::warn!` + `eprintln!` 双打：只有 log 的话现场控制台看不见退化已经发生
-/// （与 [`crate::data_interface::project_paths::warn_unattributed_once`] 同一条纪律）。
+/// （与 [`crate::e3d_direct::project_paths::warn_unattributed_once`] 同一条纪律）。
 pub(crate) fn warn_hot_dirs_once(headline: &str, subjects: &[PathBuf], prefixes: &[PathBuf]) -> usize {
     static WARNED_HOT_MISS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
         std::sync::OnceLock::new();
@@ -740,7 +740,7 @@ pub(crate) fn warn_hot_dirs_once(headline: &str, subjects: &[PathBuf], prefixes:
     };
     let fresh: Vec<String> = subjects
         .iter()
-        .filter(|path| warned.insert(crate::data_interface::project_paths::path_key(path)))
+        .filter(|path| warned.insert(crate::e3d_direct::project_paths::path_key(path)))
         .map(|path| path.display().to_string())
         .collect();
     if fresh.is_empty() {
@@ -820,7 +820,7 @@ where
                     (
                         m.len(),
                         m.modified().ok(),
-                        crate::data_interface::cata_closure::metadata_modified_ms(&m),
+                        crate::e3d_direct::cata_closure::metadata_modified_ms(&m),
                     )
                 })
                 .unwrap_or((fallback_file_size, None, fallback_modified_ms));
@@ -862,8 +862,8 @@ pub(crate) fn sys_meta_escalation_detail(
         (Some(Ok(file_latest_sesno)), Some(state)) => {
             let mut reasons = Vec::new();
             let stored = PathBuf::from(&state.file_path);
-            if crate::data_interface::project_paths::path_key(&stored)
-                != crate::data_interface::project_paths::path_key(path)
+            if crate::e3d_direct::project_paths::path_key(&stored)
+                != crate::e3d_direct::project_paths::path_key(path)
             {
                 reasons.push(format!("path={}->{}", stored.display(), path.display()));
             }
@@ -926,7 +926,7 @@ where
     }
     let file_size = meta.len();
     let modified = meta.modified().ok();
-    let modified_ms = crate::data_interface::cata_closure::metadata_modified_ms(&meta);
+    let modified_ms = crate::e3d_direct::cata_closure::metadata_modified_ms(&meta);
     let info = cached_db_basic_info_with(&path, file_size, modified, parse_header);
     Some(FetchedChangedFile {
         path,
@@ -940,9 +940,9 @@ where
 /// `IncrementManager::owning_project` 的纯函数版：不挂 `self`，blocking 线程池里
 /// 的目录扫描也能用它（远程共享盘上枚举与读头都是 SMB 往返，不能睡在 async
 pub(crate) fn owning_project_of(db_option: &DbOption, path: &std::path::Path) -> String {
-    crate::data_interface::project_paths::project_of_path(path).unwrap_or_else(|| {
+    crate::e3d_direct::project_paths::project_of_path(path).unwrap_or_else(|| {
         let fallback = db_option.project_name.clone();
-        crate::data_interface::project_paths::warn_unattributed_once(path, &fallback);
+        crate::e3d_direct::project_paths::warn_unattributed_once(path, &fallback);
         fallback
     })
 }
@@ -960,7 +960,7 @@ pub(crate) fn catalogue_manifest_from_facts(
     Vec<(String, u32, PathBuf)>,
     Vec<(String, u32, String, PathBuf)>,
 ) {
-    let closure_projects = crate::data_interface::project_paths::project_names(db_option);
+    let closure_projects = crate::e3d_direct::project_paths::project_names(db_option);
     let project_priority = crate::options::catalogue_project_priority();
     catalogue_manifest_from_facts_with(
         increment,
@@ -1038,7 +1038,7 @@ pub(crate) fn catalogue_manifest_from_facts_with(
         .into_iter()
         .map(|entry| (entry.3.clone(), entry))
         .collect::<HashMap<_, _>>();
-    let identity_families = crate::data_interface::extract_family::collapse_extract_families(
+    let identity_families = crate::e3d_direct::extract_family::collapse_extract_families(
         identity_by_path
             .values()
             .map(|(project, dbnum, _, path)| (project.clone(), *dbnum, path.clone())),
@@ -1109,8 +1109,8 @@ pub(crate) fn catalogue_manifest_from_facts_with(
 pub(crate) fn collapse_extract_families_from_facts<'a>(
     db_option: &DbOption,
     dir_facts: impl IntoIterator<Item = &'a DirSweepFacts>,
-) -> crate::data_interface::extract_family::CollapseResult {
-    crate::data_interface::extract_family::collapse_extract_families(
+) -> crate::e3d_direct::extract_family::CollapseResult {
+    crate::e3d_direct::extract_family::collapse_extract_families(
         dir_facts.into_iter().flat_map(|dir| {
             let project = owning_project_of(db_option, &dir.watch_dir);
             dir.candidates.iter().filter_map(move |cand| {
@@ -1149,54 +1149,7 @@ pub(crate) struct DirSweepFacts {
 /// 会话或客户端重定向器打满，表现为读全体挂起、blocking 线程与 async worker
 /// 一起停摆（/health 整体无应答）。permit 在 async 侧排队——等待不占 worker
 /// 也不占 blocking 线程，只有真正跑文件 I/O 的那 N 个任务在 SMB 上。
-pub(crate) fn remote_io_permits() -> Arc<tokio::sync::Semaphore> {
-    static PERMITS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
-    PERMITS
-        .get_or_init(|| {
-            let permits = std::env::var("AIOS_REMOTE_IO_PERMITS")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(16)
-                .max(1);
-            Arc::new(tokio::sync::Semaphore::new(permits))
-        })
-        .clone()
-}
-
-/// 在远端 I/O 闸内跑一段同步文件操作：先占 permit（async 侧排队），再进
-/// blocking 池执行，permit 随 guard 离开作用域归还。
-pub(crate) async fn remote_io<T, F>(work: F) -> T
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    let permits = remote_io_permits();
-    // 闸从不关闭，acquire_owned 只会因关闭失败——不会发生。
-    let permit = permits.acquire_owned().await.expect("remote io gate closed");
-    let join = tokio::task::spawn_blocking(work);
-    let result = join.await;
-    drop(permit);
-    match result {
-        Ok(value) => value,
-        Err(error) => std::panic::resume_unwind(error.into_panic()),
-    }
-}
-
-/// 与 [`remote_io`] 共用同一把远端 I/O 并发闸，但 blocking 线程异常退出时
-/// 返回 `Err` 而不是在 async 侧 `resume_unwind`——给「枚举/扫盘失败时整轮返回错误、
-pub(crate) async fn try_remote_io<T, F>(work: F) -> anyhow::Result<T>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    let permits = remote_io_permits();
-    let permit = permits.acquire_owned().await.expect("remote io gate closed");
-    let join = tokio::task::spawn_blocking(work);
-    let result = join.await;
-    drop(permit);
-    result.map_err(|error| anyhow::anyhow!("远端 I/O 阻塞线程异常退出: {error}"))
-}
+pub(crate) use crate::e3d_direct::primitives::{remote_io, remote_io_permits, try_remote_io};
 
 #[cfg(test)]
 pub(crate) static TEST_FORCE_DIR_SWEEP_PANIC_DIR: std::sync::Mutex<Option<PathBuf>> =
@@ -1315,7 +1268,7 @@ pub(crate) async fn collect_dir_sweep_facts(
                             (
                                 m.len(),
                                 m.modified().ok(),
-                                crate::data_interface::cata_closure::metadata_modified_ms(&m),
+                                crate::e3d_direct::cata_closure::metadata_modified_ms(&m),
                             )
                         })
                         .unwrap_or((0, None, None))
@@ -1394,7 +1347,7 @@ pub(crate) struct CachedExtractVerdicts {
 pub(crate) static LAST_EXTRACT_VERDICTS: std::sync::Mutex<Option<CachedExtractVerdicts>> =
     std::sync::Mutex::new(None);
 
-pub(crate) fn cache_extract_verdicts(collapse: &crate::data_interface::extract_family::CollapseResult) {
+pub(crate) fn cache_extract_verdicts(collapse: &crate::e3d_direct::extract_family::CollapseResult) {
     let mut represented: HashSet<PathBuf> = collapse.shadowed_parents.iter().cloned().collect();
     represented.extend(collapse.shadowed_aliases.iter().cloned());
     *LAST_EXTRACT_VERDICTS
@@ -1469,8 +1422,8 @@ pub(crate) fn is_unchanged_sys_meta_state(
     file_latest_sesno: u32,
 ) -> bool {
     let stored = PathBuf::from(&state.file_path);
-    let same_path = crate::data_interface::project_paths::path_key(&stored)
-        == crate::data_interface::project_paths::path_key(path);
+    let same_path = crate::e3d_direct::project_paths::path_key(&stored)
+        == crate::e3d_direct::project_paths::path_key(path);
     aios_increment::discovery::is_unchanged_sys_meta_state_with(
         state,
         same_path,
@@ -1490,8 +1443,8 @@ pub(crate) fn is_runtime_sys_append_without_sesno_change(
     file_latest_sesno: u32,
 ) -> bool {
     let stored = PathBuf::from(&state.file_path);
-    let same_path = crate::data_interface::project_paths::path_key(&stored)
-        == crate::data_interface::project_paths::path_key(path);
+    let same_path = crate::e3d_direct::project_paths::path_key(&stored)
+        == crate::e3d_direct::project_paths::path_key(path);
     aios_increment::discovery::is_runtime_sys_append_without_sesno_change_with(
         state,
         same_path,
@@ -1529,7 +1482,7 @@ pub(crate) async fn precompute_locator_fingerprints_from_facts(
             if cand.info.is_some() && cand.file_size > 0 && cand.modified_ms.is_some() {
                 known_file_fingerprints.insert(
                     cand.path.clone(),
-                    crate::data_interface::cata_closure::format_file_fingerprint(
+                    crate::e3d_direct::cata_closure::format_file_fingerprint(
                         cand.file_size,
                         cand.modified_ms,
                     ),
@@ -1539,7 +1492,7 @@ pub(crate) async fn precompute_locator_fingerprints_from_facts(
     }
 
     let mut precomputed = if surface == SweepSurface::RemountedSubset {
-        crate::data_interface::cata_closure::dependency_manifest_fingerprints_snapshot()
+        crate::e3d_direct::cata_closure::dependency_manifest_fingerprints_snapshot()
     } else {
         HashMap::new()
     };
@@ -1564,7 +1517,7 @@ pub(crate) async fn precompute_locator_fingerprints_from_facts(
     if !paths_to_compute.is_empty() {
         let computed = remote_io(move || {
             let existing_ref = all_dirs_walked_cleanly.then_some(&known_existing);
-            crate::data_interface::cata_closure::locator_fingerprints_for_paths(
+            crate::e3d_direct::cata_closure::locator_fingerprints_for_paths(
                 &paths_to_compute,
                 existing_ref,
                 Some(&known_file_fingerprints),
@@ -1600,9 +1553,9 @@ pub(crate) async fn probe_existing_dirs(dirs: Vec<PathBuf>) -> HashSet<PathBuf> 
 /// 共享盘断线期间若仍挂着已失效的 `std::fs::File` 句柄，Windows SMB2 + 内核缓存管理器
 pub(crate) async fn release_cached_source_handles() {
     clear_candidate_basic_info_cache();
-    let tree_cleared = crate::data_interface::direct_tree::invalidate_all().await;
-    let attr_cleared = crate::data_interface::element_attributes::invalidate_all().await;
-    let read_views_cleared = crate::data_interface::mdb_read_store::invalidate_all().unwrap_or(0);
+    let tree_cleared = crate::e3d_direct::direct_tree::invalidate_all().await;
+    let attr_cleared = crate::e3d_direct::element_attributes::invalidate_all().await;
+    let read_views_cleared = crate::e3d_direct::mdb_read_store::invalidate_all().unwrap_or(0);
     let model_inputs_cleared =
         crate::fast_model::e3d_model_service::forget_all_cached_db_handles();
     if tree_cleared + attr_cleared + read_views_cleared + model_inputs_cleared > 0 {

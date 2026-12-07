@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use aios_core::RefU64;
 use e3d_io::record::explicit::ExplicitValue;
 
-use super::direct_store::DirectStoreError;
-use super::direct_tree::TreeStore;
+use crate::e3d_direct::direct_store::DirectStoreError;
+use crate::e3d_direct::direct_tree::TreeStore;
 use aios_scosel::scosel_eval::{ScoselScope, evaluate};
 
 pub const GROUP_WORLD_NOUN: &str = "GPWL";
@@ -474,8 +474,8 @@ pub mod fake_store {
     use aios_core::{NamedAttrMap, NamedAttrValue, RefU64};
 
     use super::{GROUP_ITEM_NOUN, GROUP_RULE_ATTRIBUTE};
-    use crate::data_interface::direct_store::DirectStoreError;
-    use crate::data_interface::direct_tree::TreeStore;
+    use crate::e3d_direct::direct_store::DirectStoreError;
+    use crate::e3d_direct::direct_tree::TreeStore;
 
     #[derive(Default)]
     pub struct FakeStore {

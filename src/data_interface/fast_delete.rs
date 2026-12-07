@@ -11,7 +11,7 @@ use aios_core::SUL_DB;
 
 use crate::data_interface::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 
-pub(crate) const RANGE_END: &str = "9999999999";
+pub(crate) use crate::e3d_direct::primitives::RANGE_END;
 const RANGE_TABLES: &[&str] = &[
     "pe",
     "inst_relate",
@@ -108,9 +108,7 @@ fn valid_table_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-pub(crate) fn range_of(table: &str, ref0: &str) -> String {
-    format!("{table}:{ref0}_0..{ref0}_{RANGE_END}")
-}
+pub(crate) use crate::e3d_direct::primitives::range_of;
 
 /// 本 Ref0 下全部 owner 的成员块，按 `pe_owner` 的复合 record id 一段区间圈住。
 /// 边 id 固定是 `[OWNER_PE, 槽位]`（`ele_ops::pe_owner_edge` 与 `cata_closure` 两个写口
@@ -1030,12 +1028,12 @@ async fn dependency_state_dbnums_on(db: &Surreal<Any>) -> anyhow::Result<Vec<u32
 async fn catalogue_dbnums_declared() -> anyhow::Result<Vec<u32>> {
     let option = aios_core::get_db_option().clone();
     tokio::task::spawn_blocking(move || {
-        let membership = match crate::data_interface::mdb_membership::get(
+        let membership = match crate::e3d_direct::mdb_membership::get(
             &option.project_name,
             &option.mdb_name,
         ) {
             Some(membership) => membership,
-            None => std::sync::Arc::new(crate::data_interface::mdb_membership::resolve(
+            None => std::sync::Arc::new(crate::e3d_direct::mdb_membership::resolve(
                 &option,
                 &option.project_name,
                 &option.mdb_name,
@@ -1043,7 +1041,7 @@ async fn catalogue_dbnums_declared() -> anyhow::Result<Vec<u32>> {
         };
         Ok::<_, anyhow::Error>(
             membership
-                .of_type(crate::data_interface::mdb_membership::CATA_STYP)
+                .of_type(crate::e3d_direct::mdb_membership::CATA_STYP)
                 .map(|database| database.dbnum)
                 .collect::<Vec<_>>(),
         )
@@ -1605,7 +1603,7 @@ pub(crate) async fn model_face_scope_on(
                 continue;
             }
             let owner = ref0.parse::<u32>().ok().and_then(|word0| {
-                crate::data_interface::refno_route::refno_dbnum(aios_core::RefU64::from_two_nums(
+                aios_e3d_record::refno_route::refno_dbnum(aios_core::RefU64::from_two_nums(
                     word0, 0,
                 ))
             });
@@ -2302,7 +2300,7 @@ mod tests {
         for ref0 in &ref0s {
             let word0: u32 = ref0.parse().unwrap();
             assert_eq!(
-                crate::data_interface::refno_route::refno_dbnum(aios_core::RefU64::from_two_nums(
+                aios_e3d_record::refno_route::refno_dbnum(aios_core::RefU64::from_two_nums(
                     word0, 1
                 )),
                 Some(7333),

@@ -28,8 +28,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use aios_core::RefU64;
 
-use crate::data_interface::e3d_collector::RetiredTypeRow;
-use crate::data_interface::ele_ops::{
+use crate::e3d_direct::e3d_collector::RetiredTypeRow;
+use crate::e3d_direct::ele_ops::{
     ElementRows, PersistElementChange, PersistElementState, UdaKeyMap,
 };
 use crate::data_interface::pe_batch;

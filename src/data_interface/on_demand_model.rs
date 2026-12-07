@@ -1187,7 +1187,7 @@ impl ScopeRootTally {
 
 /// 重发同一请求有没有意义（`ScopeRootFailure::retryable`，也是账本记不记、启动续跑再不再试的判据）：
 pub fn root_failure_is_retryable(increment: &IncrementHost, error: &anyhow::Error) -> bool {
-    use crate::data_interface::direct_store::DirectStoreError;
+    use crate::e3d_direct::direct_store::DirectStoreError;
 
     fn caused_by<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> bool {
         error.downcast_ref::<T>().is_some()
@@ -1343,7 +1343,7 @@ fn memory_root_current_on_thread(root: RefnoEnum, pinned_window: bool, rule: Ses
 async fn generation_source_identity(root: RefnoEnum) -> anyhow::Result<String> {
     tokio::task::spawn_blocking(move || {
         let native = super::generation_root::refno_to_e3d(root);
-        let version = super::model_source::root_source_version(native)?;
+        let version = crate::e3d_direct::model_source::root_source_version(native)?;
         cached_commit_token(&version.file)
     })
     .await?
@@ -2353,7 +2353,7 @@ mod tests {
 
     #[test]
     fn retryable_root_failures_are_the_http_retry_classes() {
-        use crate::data_interface::direct_store::DirectStoreError;
+        use crate::e3d_direct::direct_store::DirectStoreError;
         let increment = IncrementHost::for_tests();
         let retryable = [
             in_progress("6911/1").context("生成根 6911/1"),

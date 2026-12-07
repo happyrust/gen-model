@@ -172,14 +172,18 @@ dependencies = [
  "anyhow",
  "bincode",
  "chrono",
+ "dashmap 7.0.0-rc2",
  "e3d-attlib",
  "e3d-io",
  "glam 0.33.12",
  "hex",
+ "log",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "surrealdb",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

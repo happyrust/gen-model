@@ -1395,7 +1395,7 @@ pub(crate) async fn execute_model_only_body(
     warnings: &mut Vec<String>,
 ) -> DataBatchTaskResult {
     // 没有「保留的初始化 run」可接管了（ADR-071 S5，d-300）：ModelOnly 任务一律按镜像里的
-    let target = crate::data_interface::model_source::SourceVersion {
+    let target = crate::e3d_direct::model_source::SourceVersion {
         dbnum: job.dbnum,
         db_type: job.db_type.clone(),
         file: cand.path.clone(),
@@ -2106,7 +2106,7 @@ pub(crate) async fn execute_frozen_batch_body(
         registry.set_stage(&job.task_id, "mdb_reload");
         let option = env.db_option;
         let reloaded = tokio::task::spawn_blocking(move || {
-            crate::data_interface::mdb_membership::reload_declaration_and_rebind(
+            crate::e3d_direct::mdb_membership::reload_declaration_and_rebind(
                 option,
                 &option.project_name,
                 &option.mdb_name,
@@ -3736,7 +3736,7 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
         file_size: frozen.opened_len(),
         file_modified_at: None,
         frozen: Some(frozen),
-        extract_parent: crate::data_interface::extract_family::parent_path_of(&job.path)
+        extract_parent: crate::e3d_direct::extract_family::parent_path_of(&job.path)
             .filter(|path| path.is_file()),
     })
 }

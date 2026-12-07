@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
+use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 use crate::data_interface::manual_update::{
     DeliveryUnitSummary, NetChangeDetail, NetOp, OwnerNode, merge_net_change_details,
     resolve_unit_rollup_on,
@@ -408,7 +408,8 @@ async fn derived_geometry_units_under(
     db: &Surreal<Any>,
     targets: &[RefnoEnum],
 ) -> anyhow::Result<BTreeMap<String, String>> {
-    use crate::data_interface::pe_hierarchy::{pe_thing_to_refno, subtree_refnos_from};
+    use crate::e3d_direct::primitives::pe_thing_to_refno;
+use crate::data_interface::pe_hierarchy::{subtree_refnos_from};
     use surrealdb::sql::Thing;
 
     #[derive(serde::Deserialize)]
@@ -559,7 +560,7 @@ async fn baseline_existing_cancelled(
     db: &Surreal<Any>,
     details: &[NetChangeDetail],
 ) -> anyhow::Result<HashSet<RefnoEnum>> {
-    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
+    use crate::e3d_direct::primitives::pe_thing_to_refno;
     use surrealdb::sql::Thing;
 
     let cancelled = details
@@ -710,7 +711,7 @@ async fn panels_under_rooms(
     db: &Surreal<Any>,
     rooms: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
-    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
+    use crate::e3d_direct::primitives::pe_thing_to_refno;
     use surrealdb::sql::Thing;
 
     let mut panels = Vec::new();
@@ -782,7 +783,7 @@ async fn panels_under_containers(
     db: &Surreal<Any>,
     containers: &[RefnoEnum],
 ) -> anyhow::Result<Vec<RefnoEnum>> {
-    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
+    use crate::e3d_direct::primitives::pe_thing_to_refno;
     use surrealdb::sql::Thing;
 
     let mut panels = Vec::new();

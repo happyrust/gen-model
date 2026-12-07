@@ -34,7 +34,7 @@ pub(crate) struct OnDemandDbSession {
 impl OnDemandDbSession {
     pub(crate) fn open(path: &Path) -> anyhow::Result<Self> {
         let mut session = Self::open_single(path)?;
-        if let Some(parent) = crate::data_interface::extract_family::parent_path_of(path)
+        if let Some(parent) = crate::e3d_direct::extract_family::parent_path_of(path)
             .filter(|parent| parent.is_file() && parent != path)
         {
             session.parent = Some(Box::new(Self::open_single(&parent)?));
@@ -152,7 +152,7 @@ impl OnDemandDbSession {
 
 pub(crate) fn scan_ref0s(path: &Path, _project: &str) -> anyhow::Result<Vec<u32>> {
     let mut values = scan_ref0s_one(path)?;
-    if let Some(parent) = crate::data_interface::extract_family::parent_path_of(path)
+    if let Some(parent) = crate::e3d_direct::extract_family::parent_path_of(path)
         .filter(|parent| parent.is_file() && parent != path)
     {
         values.extend(scan_ref0s_one(&parent)?);

@@ -24,10 +24,10 @@ use e3d_io::schema::MANIFEST_FILE;
 use e3d_io::engine::ResolveError;
 use e3d_io::{E3dVersion, ReadOnlyEngine, SchemaPack};
 
-use super::cata_closure::CataDbLocator;
+use super::primitives::CataDbLocator;
 use aios_e3d_record::direct_attmap::{self, DirectAttrs};
 use aios_e3d_record::direct_index::{DbIndexes, IndexFingerprint};
-use super::refno_route::{refno_dbnum, to_refno};
+use aios_e3d_record::refno_route::{refno_dbnum, to_refno};
 
 /// 显式覆盖模板与字典文件所在目录。
 /// 不设置时不再默认为某台机器的 E3D 3.1 shadow：[`DirectSchema::open_from_env`]
@@ -535,7 +535,7 @@ impl DirectSchema {
              template_dir={} attlib={} validated_templates={template_validation} \
              elapsed_ms={elapsed_ms}",
             self.template_dir.display(),
-            crate::data_interface::project_paths::logical_join(&self.template_dir, "attlib.dat")
+            crate::e3d_direct::project_paths::logical_join(&self.template_dir, "attlib.dat")
                 .display()
         )
     }

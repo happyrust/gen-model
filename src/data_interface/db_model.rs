@@ -13,7 +13,7 @@ use parry3d::query::{Ray, RayCast};
 use rayon::prelude::*;
 
 use crate::consts::*;
-use crate::data_interface::db_file_registry::DbFileRegistry;
+use aios_e3d_record::db_file_registry::DbFileRegistry;
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::defines::{CACHED_MDB_SITE_MAP, CACHED_REFNO_BASIC_MAP};
 
@@ -87,7 +87,7 @@ impl AiosDBManager {
     /// `AvevaMarineSample /ALL` 声明的六个字典库有四个在 `AvevaCatalogue`
     /// 与 `SCB` 底下。猜错不报错，少一个字典库跟「这个 UDA 没值」长得一模一样。
     pub async fn init_mdb(&mut self, project: &str, mdb: &str, module: &str) -> anyhow::Result<()> {
-        use crate::data_interface::mdb_membership;
+        use crate::e3d_direct::mdb_membership;
 
         // 绑定并登记（ADR-085：启动是成员绑定的三个重做时刻之一，阶段行 `reason=startup` 由它打）。
         // `rebind` 是纯同步 IO（重扫搜索根 + 逐目录枚举），按它自己的注释要求进
@@ -214,9 +214,9 @@ impl AiosDBManager {
 
         // 监控目录逐项目解析：本地盘与共享目录（UNC / 映射盘）混排都要认，而且一个
         // 而过去这里是 `collect_db_dirs(..).unwrap_or_default()`，失败连一个字都不留。
-        let plan = crate::data_interface::project_paths::plan_watch_dirs(db_option);
+        let plan = crate::e3d_direct::project_paths::plan_watch_dirs(db_option);
         // 「这个目录属于哪个项目」只有解析这一刻知道，摄入侧靠它给批次定归属。
-        crate::data_interface::project_paths::record_watch_dir_owners(&plan);
+        crate::e3d_direct::project_paths::record_watch_dir_owners(&plan);
         let db_paths = plan.dirs();
         println!(
             "监控目录解析（共 {} 个库目录）:\n{}",
@@ -224,10 +224,10 @@ impl AiosDBManager {
             plan.describe()
         );
         // 闭包那一句（ADR-078 D6）：搜索根几个、哪个不可达、闭包几个项目、外部库定位了几个。
-        if let Some(closure) = crate::data_interface::mdb_closure::latest() {
+        if let Some(closure) = crate::e3d_direct::mdb_closure::latest() {
             println!("{}", closure.banner_line());
             if let Some(notice) =
-                crate::data_interface::mdb_closure::included_projects_notice(db_option, &closure)
+                crate::e3d_direct::mdb_closure::included_projects_notice(db_option, &closure)
             {
                 println!("{notice}");
             }

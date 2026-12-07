@@ -6,18 +6,18 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use aios_database::data_interface::direct_store::DbPin;
-use aios_database::data_interface::model_source::{RootDbError, dbnum_of_root_in};
+use aios_database::e3d_direct::direct_store::DbPin;
+use aios_database::e3d_direct::model_source::{RootDbError, dbnum_of_root_in};
 use e3d_io::{RefNo, read_stats};
 
-const DIRECT_STORE: &str = include_str!("../src/data_interface/direct_store.rs");
-const MODEL_SOURCE: &str = include_str!("../src/data_interface/model_source.rs");
+const DIRECT_STORE: &str = include_str!("../src/e3d_direct/direct_store.rs");
+const MODEL_SOURCE: &str = include_str!("../src/e3d_direct/model_source.rs");
 const INCREMENT_RECONCILE: &str = include_str!("../crates/aios-increment/src/reconcile.rs");
-const ELEMENT_ATTRIBUTES: &str = include_str!("../src/data_interface/element_attributes.rs");
-const DIRECT_TREE: &str = include_str!("../src/data_interface/direct_tree.rs");
-const REFNO_ROUTE: &str = include_str!("../src/data_interface/refno_route.rs");
-const ROUTE_DIRECTORY: &str = include_str!("../src/data_interface/mdb_route_directory.rs");
-const MDB_READ_STORE: &str = include_str!("../src/data_interface/mdb_read_store.rs");
+const ELEMENT_ATTRIBUTES: &str = include_str!("../src/e3d_direct/element_attributes.rs");
+const DIRECT_TREE: &str = include_str!("../src/e3d_direct/direct_tree.rs");
+const REFNO_ROUTE: &str = include_str!("../crates/aios-e3d-record/src/refno_route.rs");
+const ROUTE_DIRECTORY: &str = include_str!("../src/e3d_direct/mdb_route_directory.rs");
+const MDB_READ_STORE: &str = include_str!("../src/e3d_direct/mdb_read_store.rs");
 const BOOTSTRAP: &str = include_str!("../src/bootstrap.rs");
 
 /// 去掉 `#[cfg(test)]` 之后的测试模块，只留生产代码；换行统一成 `\n`，Windows 检出的
@@ -108,9 +108,9 @@ fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
 
 #[test]
 fn uda_catalogue_and_spool_do_not_depend_on_the_element_skeleton() {
-    let legacy = production(include_str!("../src/data_interface/mdb_memory_store.rs"));
+    let legacy = production(include_str!("../src/e3d_direct/mdb_memory_store.rs"));
     assert!(!legacy.contains("uda_catalog"));
-    let read_through = include_str!("../src/data_interface/read_through.rs");
+    let read_through = include_str!("../src/e3d_direct/read_through.rs");
     let spool = function_body(read_through, "pub(crate) fn spool_write_through(");
     assert!(!spool.contains("mdb_memory_store::"));
     assert!(spool.contains("UdaCatalogProvider::shared("));

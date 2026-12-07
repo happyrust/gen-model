@@ -203,7 +203,7 @@ fn room_alignment_current(durable: bool, library: Option<&str>, resident: Option
 pub struct QueryService {
     repo: PathBuf,
     driver: E3dDriver,
-    direct_tree: crate::data_interface::direct_tree::DirectTreeProvider,
+    direct_tree: crate::e3d_direct::direct_tree::DirectTreeProvider,
     increment: Arc<crate::data_interface::increment_host::IncrementHost>,
 }
 
@@ -291,7 +291,7 @@ impl QueryService {
         Ok(Self {
             repo: repo.canonicalize()?,
             driver: E3dDriver::from_env(repo)?,
-            direct_tree: crate::data_interface::direct_tree::DirectTreeProvider::new(
+            direct_tree: crate::e3d_direct::direct_tree::DirectTreeProvider::new(
                 option.project_name.clone(),
                 option.mdb_name.clone(),
             ),
@@ -314,7 +314,7 @@ impl QueryService {
         // L3_E3D_PROJECT/default configuration and use identity only at the HTTP gate.
         service.driver.mdb = aios_core::helper::to_e3d_name(mdb.trim()).into_owned();
         service.direct_tree =
-            crate::data_interface::direct_tree::DirectTreeProvider::new(project, mdb);
+            crate::e3d_direct::direct_tree::DirectTreeProvider::new(project, mdb);
         Ok(service)
     }
 
@@ -1086,7 +1086,7 @@ fn db_error(error: impl ToString) -> QueryError {
 /// 不存在**——索引里没有它（`NoSuchElement`，只认问的那一个，祖先缺了是另一回事）、解出的库不在
 /// 500「internal」——2026-09-19 f20 部署实测 `24381/42528` 就是这么回的。
 fn room_source_error(error: anyhow::Error, refno: &RefnoEnum) -> QueryError {
-    use crate::data_interface::direct_store::DirectStoreError;
+    use crate::e3d_direct::direct_store::DirectStoreError;
     let missing = error
         .chain()
         .any(|cause| match cause.downcast_ref::<DirectStoreError>() {
@@ -1127,7 +1127,7 @@ fn e3d_error(error: anyhow::Error) -> QueryError {
 mod tests {
     #[test]
     fn room_lookup_of_a_missing_refno_is_not_found_not_internal() {
-        use crate::data_interface::direct_store::DirectStoreError;
+        use crate::e3d_direct::direct_store::DirectStoreError;
         let refno = aios_core::RefnoEnum::from("24381/42528");
         let missing = |target: &str| {
             anyhow::Error::new(DirectStoreError::NoSuchElement {

@@ -29,7 +29,7 @@ use super::direct_store::{DirectElementSnapshot, DirectSchema, DirectStoreError}
 use super::e3d_collector::open_pinned_set;
 use super::mdb_membership::MdbMembership;
 use super::mdb_read_store::{MdbReadProvider, MdbReadStore};
-use super::mirror_spool::MirrorSpool;
+use crate::data_interface::mirror_spool::MirrorSpool;
 use super::read_through::{
     ReadThroughSource, render_rows_with_catalog, rendered_transaction_batches,
     write_through_on_with_catalog_and_prerequisites,
@@ -1646,13 +1646,13 @@ mod tests {
     #[tokio::test]
     async fn element_attribute_provider_drops_stale_service_when_is_current_false_and_invalidate_all_clears_slot()
      {
-        use crate::data_interface::direct_store::DirectSchema;
-        use crate::data_interface::mdb_membership::MdbDatabase;
-        use crate::data_interface::mdb_route_directory::MdbRouteDirectory;
+        use crate::e3d_direct::direct_store::DirectSchema;
+        use crate::e3d_direct::mdb_membership::MdbDatabase;
+        use crate::e3d_direct::mdb_route_directory::MdbRouteDirectory;
 
         let _invalidate_all_tests =
-            crate::data_interface::mdb_read_store::invalidate_all_test_guard();
-        let _remove_test_provider = crate::data_interface::mdb_read_store::RemoveTestProvider::new(
+            crate::e3d_direct::mdb_read_store::invalidate_all_test_guard();
+        let _remove_test_provider = crate::e3d_direct::mdb_read_store::RemoveTestProvider::new(
             "attr-provider-drop-test",
             "ALL",
         );
@@ -1778,7 +1778,7 @@ mod tests {
             0,
             "stale ElementAttributeService (and its DbSet File handles) must be dropped immediately"
         );
-        let _ = crate::data_interface::mdb_read_store::invalidate_all();
+        let _ = crate::e3d_direct::mdb_read_store::invalidate_all();
 
         let store2 = reader.view().expect("view2");
         let svc2 = Arc::new(ElementAttributeService {

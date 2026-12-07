@@ -23,7 +23,7 @@ use e3d_model::increment::{
 };
 use e3d_model::ledger::{ChangeKind, ChangeLedger, Disposition};
 
-use crate::data_interface::e3d_collector::open_pinned_set;
+use crate::e3d_direct::e3d_collector::open_pinned_set;
 use crate::data_interface::generation_root::{
     GenerationRoot, GenerationRootKind, enumerate_from_seeds, enumerate_generation_roots,
     enumerate_generation_roots_in_subtree, is_coarse_hierarchy_noun, is_delivery_unit_noun,
@@ -1981,7 +1981,7 @@ fn enumerate_generation_roots_parallel_per_root(
     let owned_bootstrap = match bootstrap {
         Some(_) => None,
         None => {
-            let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
+            let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
             let set = open_pinned_set(&schema, file, db_type, sesno)
                 .context("pin db for root enumeration")?;
             cached_schema = Some(schema);
@@ -2054,7 +2054,7 @@ fn enumerate_generation_roots_parallel_per_root(
     // 至少有一条子树凑足并行宽度：同一批只在并行前取一次 schema，各 rayon worker 复用本地 DbSet。
     let schema = match cached_schema {
         Some(schema) => schema,
-        None => crate::data_interface::direct_store::DirectSchema::shared()?,
+        None => crate::e3d_direct::direct_store::DirectSchema::shared()?,
     };
     let db_type = db_type.to_string();
     let file = file.to_path_buf();
@@ -3705,7 +3705,7 @@ pub(crate) async fn build_effective_model_update_plan(
     target_sesno: u32,
     range_eles: &std::collections::BTreeMap<
         u32,
-        Vec<crate::data_interface::ele_ops::EleOperationData>,
+        Vec<crate::e3d_direct::ele_ops::EleOperationData>,
     >,
 ) -> anyhow::Result<ModelUpdatePlan> {
     if db_type.eq_ignore_ascii_case("DESI") {
@@ -3995,7 +3995,7 @@ pub async fn reconcile_startup_window(
     dbnum: u32,
     db_type: &str,
     model_sesno: Option<i32>,
-    target: &crate::data_interface::model_source::SourceVersion,
+    target: &crate::e3d_direct::model_source::SourceVersion,
 ) -> anyhow::Result<StartupWindowReport> {
     let target_sesno = target.sesno;
     let mut report = StartupWindowReport {

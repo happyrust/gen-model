@@ -382,7 +382,7 @@ pub async fn model_generate(
         object.insert(
             "snapshot_epoch".into(),
             json!(
-                aios_database::data_interface::mdb_memory_store::get(
+                aios_database::e3d_direct::mdb_memory_store::get(
                     &state.identity.project,
                     &state.identity.mdb,
                 )
@@ -717,7 +717,7 @@ pub(crate) async fn generate_group_scope(
     )?;
     if aios_database::options::data_face().is_read_through() {
         payload["snapshot_epoch"] = json!(
-            aios_database::data_interface::mdb_memory_store::get(
+            aios_database::e3d_direct::mdb_memory_store::get(
                 &state.identity.project,
                 &state.identity.mdb,
             )
@@ -758,7 +758,7 @@ pub(crate) fn group_route_entry(
 pub(crate) fn group_generate_receipt(
     requested: &str,
     noun: String,
-    scope: &aios_database::data_interface::direct_tree::GroupGenerationScope,
+    scope: &aios_database::e3d_direct::direct_tree::GroupGenerationScope,
     tally: GroupGenerateTally,
     routed: &[(
         aios_database::data_interface::model_read_route::ModelReadRoute,

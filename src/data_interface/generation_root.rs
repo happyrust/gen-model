@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::helper::ReadVia;
-use crate::data_interface::model_impact::is_loop_container_noun;
+use crate::data_interface::read_via::{ReadVia, read_in_order};
+use crate::e3d_direct::primitives::is_loop_container_noun;
 
 #[cfg(test)]
 const CORE_NOUN_GRANULARITY_SNAPSHOT_JSON: &str =
@@ -504,7 +504,7 @@ pub(crate) async fn resolve_generation_roots_from_nodes(
         })
         .collect::<Vec<_>>();
     let mut names: HashMap<RefnoEnum, String> = HashMap::with_capacity(unique_roots.len());
-    crate::data_interface::helper::read_in_order(via, statements, |_, response| {
+    read_in_order(via, statements, |_, response| {
         let mut resp = response?.check()?;
         for (id, name) in resp.take::<Vec<(surrealdb::sql::Thing, String)>>(0)? {
             let refno = RefnoEnum::from(id);
@@ -557,7 +557,7 @@ async fn preload_nodes(
             format!("SELECT VALUE id FROM [{keys}]; SELECT * OMIT id FROM [{keys}];")
         })
         .collect::<Vec<_>>();
-    let read = crate::data_interface::helper::read_in_order(via, statements, |_, response| {
+    let read = read_in_order(via, statements, |_, response| {
         let loaded = response
             .map_err(anyhow::Error::from)
             .and_then(|mut response| {
@@ -1681,7 +1681,7 @@ mod tests {
     /// `direct_tree.rs` 只准做 `DirectStore` 的取数适配，不准再养一份自己的 DFS。
     #[test]
     fn direct_tree_root_enumeration_is_the_shared_traversal() {
-        let source = include_str!("direct_tree.rs");
+        let source = include_str!("../e3d_direct/direct_tree.rs");
         let body = source
             .split_once("pub fn generation_roots_in_subtree(")
             .expect("direct tree keeps its generation-root entry")

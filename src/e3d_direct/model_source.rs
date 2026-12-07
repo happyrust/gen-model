@@ -18,8 +18,8 @@ use e3d_io::ReadOnlyEngine;
 use e3d_io::refno::RefNo;
 use once_cell::sync::Lazy;
 
-use crate::data_interface::direct_store::DbPin;
-use crate::data_interface::refno_route::refno_dbnum_of;
+use crate::e3d_direct::direct_store::DbPin;
+use aios_e3d_record::refno_route::refno_dbnum_of;
 use crate::fast_model::e3d_model_service::current_mdb_sources;
 use crate::fast_model::historical_model::{SessionSelector, resolve_session};
 
@@ -78,7 +78,7 @@ fn cached_mdb_pins() -> anyhow::Result<std::sync::Arc<Vec<DbPin>>> {
     let option = aios_core::get_db_option();
     let project = option.project_name.clone();
     let mdb = option.mdb_name.clone();
-    let Some(membership) = crate::data_interface::mdb_membership::get(&project, &mdb) else {
+    let Some(membership) = crate::e3d_direct::mdb_membership::get(&project, &mdb) else {
         if let Some(slot) = MDB_PINS.get() {
             let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard
@@ -124,7 +124,7 @@ fn cached_mdb_pins() -> anyhow::Result<std::sync::Arc<Vec<DbPin>>> {
 }
 
 struct MdbPinCache {
-    membership: std::sync::Arc<crate::data_interface::mdb_membership::MdbMembership>,
+    membership: std::sync::Arc<crate::e3d_direct::mdb_membership::MdbMembership>,
     project: String,
     mdb: String,
     pins: std::sync::Arc<Vec<DbPin>>,
@@ -568,7 +568,7 @@ mod tests {
 
     #[test]
     fn cached_mdb_pins_skips_cache_when_unbound_and_invalidates_on_reinstall() {
-        use crate::data_interface::mdb_membership::{
+        use crate::e3d_direct::mdb_membership::{
             self, DESI_STYP, MdbDatabase, MdbMembership, REGISTRY_TEST_LOCK, RegistryRestore,
         };
 

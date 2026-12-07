@@ -14,7 +14,7 @@ use e3d_io::write::group::GpsetMember;
 use e3d_io::write::{self as e3d_write, SessionRequest, SpatialPolicy, Transaction};
 
 use super::group_write::{Create, Fill, MemberPosition, Skipped, Slot, Stage};
-use super::refno_route::{refno_dbnum, to_refno};
+use aios_e3d_record::refno_route::{refno_dbnum, to_refno};
 
 /// GPWL / GPSET / GPITEM 只在设计库里；模板文件和模板类型都按它取。
 const DESIGN_DB_TYPE: &str = "DESI";
@@ -276,7 +276,7 @@ mod tests {
 
     use super::*;
     use crate::data_interface::group_write::{ContainerRef, GroupWriteOp, SkipReason, plan_stages};
-    use crate::data_interface::refno_route::refno_dbnum_of;
+    use aios_e3d_record::refno_route::refno_dbnum_of;
 
     fn template_dir() -> PathBuf { e3d_io::bundled_schema_root().join("e3d31").join("binaries") }
 

@@ -869,7 +869,7 @@ fn batch_change_counts_use_the_frozen_net_operations() {
             EleOperationData::new(
                 r(2).into(),
                 235,
-                EleOperationDetail::Modified(crate::data_interface::ele_ops::ModifiedElement {
+                EleOperationDetail::Modified(crate::e3d_direct::ele_ops::ModifiedElement {
                     current_data: Default::default(),
                     added_attrs: Default::default(),
                     deleted_attrs: Default::default(),

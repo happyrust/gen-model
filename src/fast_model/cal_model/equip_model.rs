@@ -451,7 +451,7 @@ async fn column_dependents(
 ) -> anyhow::Result<(Vec<Node>, bool)> {
     let to_node =
         |id: Option<surrealdb::sql::Thing>, noun: Option<String>, deleted: Option<bool>| {
-            let refno = crate::data_interface::pe_hierarchy::pe_thing_to_refno(id?).ok()?;
+            let refno = crate::e3d_direct::primitives::pe_thing_to_refno(id?).ok()?;
             Some((refno, noun, deleted.unwrap_or(false)))
         };
     let mut nodes = Vec::new();
@@ -577,7 +577,7 @@ async fn fetch_nodes(sql: String) -> anyhow::Result<Vec<(RefnoEnum, Option<Strin
     Ok(rows
         .into_iter()
         .filter_map(|row| {
-            let refno = crate::data_interface::pe_hierarchy::pe_thing_to_refno(row.id).ok()?;
+            let refno = crate::e3d_direct::primitives::pe_thing_to_refno(row.id).ok()?;
             Some((refno, row.noun, row.deleted.unwrap_or(false)))
         })
         .collect())
@@ -1498,7 +1498,7 @@ mod incremental_live_tests {
 
     use super::*;
     use crate::attach_store_connected;
-    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
+    use crate::e3d_direct::primitives::pe_thing_to_refno;
     use crate::fast_model::spatial_state;
 
 }

@@ -37,7 +37,7 @@ pub struct AiosDBManager {
     pub db_option: DbOption,
 
     /// 监控目录清单 + 文件名→全路径 + 文件头缓存（启动快照；摄入侧读 [`Self::watch_dirs`]）。
-    pub watcher: Arc<crate::data_interface::db_file_registry::DbFileRegistry>,
+    pub watcher: Arc<aios_e3d_record::db_file_registry::DbFileRegistry>,
 
     // `mqtt_client` 2026-11-23 随 feature `mqtt`（sync_publisher / mqtt_service）退役。
 

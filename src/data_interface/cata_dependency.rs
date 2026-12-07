@@ -23,12 +23,12 @@ use aios_core::{NamedAttrMap, NamedAttrValue, RefU64, SUL_DB, get_db_option};
 use anyhow::Context;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::cata_closure::{
+use crate::e3d_direct::cata_closure::{
     CataClosureConfig, CataClosureManifest, CataClosureResolver, CataDbLocator,
     InMemoryCataLocator, is_valid_ref0,
 };
 use aios_e3d_record::ele_data::EleData;
-use crate::data_interface::ele_ops::{ElementRows, UdaKeyMap};
+use crate::e3d_direct::ele_ops::{ElementRows, UdaKeyMap};
 use crate::data_interface::element_batch::{BatchItem, WriteMode, render_item_transactions};
 
 /// e3d-model 几何管线实读的目录链引用属性（`vendor/e3d-model/tests/reference_reads_guard.rs`：
@@ -101,7 +101,7 @@ pub struct DependencyResolveAccount {
     /// `take_attmaps` → `element_from_attmap` 装行。
     pub rows_ms: u128,
     /// 闭包引擎自己的拆项。
-    pub closure: crate::data_interface::cata_closure::ClosureAccount,
+    pub closure: crate::e3d_direct::cata_closure::ClosureAccount,
 }
 
 fn zero_usize(value: &usize) -> bool {
@@ -426,7 +426,7 @@ pub async fn refresh_moved_catalogues_on(
         let window = {
             let file = file.clone();
             tokio::task::spawn_blocking(move || {
-                crate::data_interface::cata_cascade_window::collect_catalogue_window_bounded(
+                crate::e3d_direct::cata_cascade_window::collect_catalogue_window_bounded(
                     dbnum,
                     &file,
                     base_sesno,
@@ -445,7 +445,7 @@ pub async fn refresh_moved_catalogues_on(
                 for change in &window.changes {
                     let refno = RefU64::from_two_nums(change.key.0, change.key.1);
                     match change.kind {
-                        crate::data_interface::cata_cascade_window::CatalogueChangeKind::Deleted => {
+                        crate::e3d_direct::cata_cascade_window::CatalogueChangeKind::Deleted => {
                             deleted.push(refno)
                         }
                         _ => targets.push(refno),
@@ -511,10 +511,10 @@ pub async fn refresh_moved_catalogues_on(
             let changes = gone
                 .iter()
                 .map(
-                    |refno| crate::data_interface::ele_ops::PersistElementChange {
+                    |refno| crate::e3d_direct::ele_ops::PersistElementChange {
                         refno: *refno,
                         sesno: target_sesno,
-                        state: crate::data_interface::ele_ops::PersistElementState::Deleted {
+                        state: crate::e3d_direct::ele_ops::PersistElementState::Deleted {
                             base: None,
                         },
                     },
@@ -995,7 +995,7 @@ pub async fn persist_for_design_subtree(
     let mut seeds = BTreeSet::new();
     for refno in visited {
         let refno = RefU64::from_two_nums(refno.word0, refno.word1);
-        if let Some(element) = crate::data_interface::e3d_collector::read_ele_data(set, refno)? {
+        if let Some(element) = crate::e3d_direct::e3d_collector::read_ele_data(set, refno)? {
             seeds.extend(seeds_from_attmap(element.att_map()));
         }
     }
@@ -1030,7 +1030,7 @@ pub async fn persist_for_design_subtrees(
             if !seen.insert(refno) {
                 continue;
             }
-            if let Some(element) = crate::data_interface::e3d_collector::read_ele_data(set, refno)?
+            if let Some(element) = crate::e3d_direct::e3d_collector::read_ele_data(set, refno)?
             {
                 seeds.extend(seeds_from_attmap(element.att_map()));
             }
@@ -1932,7 +1932,7 @@ mod tests {
 
     #[test]
     fn refreshing_moved_catalogues_builds_its_locator_on_the_given_database() {
-        use crate::data_interface::cata_closure;
+        use crate::e3d_direct::cata_closure;
         // 建 locator 要 flush 账本，和 parse_error 的测试共用一把锁。
         crate::data_interface::parse_error::with_ledger_locked(async {
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
@@ -2066,7 +2066,7 @@ mod tests {
         use std::path::Path;
         use e3d_model::db_discovery::DirectoryDbResolver;
 
-        use crate::data_interface::direct_store::DirectSchema;
+        use crate::e3d_direct::direct_store::DirectSchema;
 
         if !project_dir.is_dir() {
             return None;
@@ -2111,7 +2111,7 @@ mod tests {
         use e3d_io::db_element::{DbFilePin, DbFileResolver, DbSet, template_file_for};
         use e3d_io::engine::{ReadOnlyEngine, ScanTier};
         use e3d_model::db_discovery::DirectoryDbResolver;
-        use crate::data_interface::e3d_collector::read_ele_data;
+        use crate::e3d_direct::e3d_collector::read_ele_data;
         struct Shared(Arc<DirectoryDbResolver>);
         impl DbFileResolver for Shared {
             fn resolve(&self, dbno: u32) -> Option<DbFilePin> {

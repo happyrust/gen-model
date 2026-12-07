@@ -33,11 +33,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::data_interface::cata_closure::{CataDbLocator, InMemoryCataLocator};
-use crate::data_interface::direct_store::{DbPin, DirectSchema};
+use crate::e3d_direct::cata_closure::{CataDbLocator, InMemoryCataLocator};
+use crate::e3d_direct::direct_store::{DbPin, DirectSchema};
 use crate::data_interface::geom_error::GeometryFailurePolicy;
-use crate::data_interface::mdb_membership;
-use crate::data_interface::model_source;
+use crate::e3d_direct::mdb_membership;
+use crate::e3d_direct::model_source;
 use crate::data_interface::rigid_motion::{
     RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
 };
@@ -787,7 +787,7 @@ impl E3dModelService {
             }
         }
         let verify_tasks = unique_tokens.into_iter().map(|token| {
-            crate::data_interface::increment_manager::remote_io(move || {
+            crate::e3d_direct::primitives::remote_io(move || {
                 let frozen = FrozenSource::from_commit_token_json(&token)?.reopen_verified()?;
                 // 摘要故意记 sha256(commit_token_json) 而不是现场身份（2026-10-24 起是冻结锚 `model_file_identity`，
                 // 此前是 `model_file_identity_digest` 路径 + 长度 + 修改时间 + 会话）：token 里全是冻结那一刻的值，同一份 token 之后重开、文件被 SAVEWORK
@@ -835,7 +835,7 @@ impl E3dModelService {
         published_only: bool,
     ) -> anyhow::Result<Self> {
         let reopen_tasks = sources.iter().cloned().map(|source| {
-            crate::data_interface::increment_manager::remote_io(move || {
+            crate::e3d_direct::primitives::remote_io(move || {
                 let verified = source.reopen_verified()?;
                 let token = verified.commit_token_json()?;
                 Ok::<_, anyhow::Error>((verified, token))
@@ -1260,7 +1260,7 @@ impl E3dModelService {
                 // GitHub #74：初始化是冷根（没有回执、没有旧行），`incomplete_root_policy(false, false)` 的判决是
                 // `Publish`——幸存件照发，没算出来的那几件记在 `partial` 里点名。此前这里把整根当死信丢掉，
                 let failure =
-                    crate::data_interface::mdb_route_directory::explain_unregistered_dbs(&format!(
+                    crate::e3d_direct::mdb_route_directory::explain_unregistered_dbs(&format!(
                         "{root_failed} geometry element(s) failed: {:?}",
                         snapshot.report.failed
                     ));
@@ -1998,7 +1998,7 @@ impl E3dModelService {
                 );
                 // e3d-io 的「db N 没注册进这个 DbSet」补上路由目录知道的原因（ADR-078 D5）：
                 // 现场人看到的才是「项目 ACP 的目录没定位到」，不是一个库号。
-                crate::data_interface::mdb_route_directory::explain_unregistered_dbs(&format!(
+                crate::e3d_direct::mdb_route_directory::explain_unregistered_dbs(&format!(
                     "{root_failed} geometry element(s) failed: {:?}",
                     snapshot.report.failed
                 ))
@@ -2351,7 +2351,7 @@ impl E3dModelService {
                 } else if pin.sesno.is_some() {
                     pin.sesno
                 } else if pin.dbnum > 0 {
-                    let live = crate::data_interface::model_source::latest_source_version_of_file(
+                    let live = crate::e3d_direct::model_source::latest_source_version_of_file(
                         pin.dbnum as u32,
                         &pin.db_type,
                         &pin.file,
@@ -2624,7 +2624,7 @@ impl VerifiedInitializationInventory {
             }
         }
         let verify_tasks = unique_tokens.into_iter().map(|token| {
-            crate::data_interface::increment_manager::remote_io(move || {
+            crate::e3d_direct::primitives::remote_io(move || {
                 let frozen = FrozenSource::from_commit_token_json(&token)?.reopen_verified()?;
                 let digest = hex::encode(Sha256::digest(frozen.commit_token_json()?.as_bytes()));
                 Ok::<_, anyhow::Error>((token, frozen, digest))
@@ -2659,7 +2659,7 @@ impl VerifiedInitializationInventory {
             Some((verified, _)) => verified.clone(),
             None => {
                 let owned = source.clone();
-                crate::data_interface::increment_manager::remote_io(move || owned.reopen_verified())
+                crate::e3d_direct::primitives::remote_io(move || owned.reopen_verified())
                     .await?
             }
         };
@@ -2712,7 +2712,7 @@ pub(crate) fn current_uda_catalog() -> Option<Arc<e3d_io::uda_catalog::UdaCatalo
         });
     let catalog = membership.and_then(|membership| {
         let schema = DirectSchema::shared()?;
-        crate::data_interface::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema)
+        crate::e3d_direct::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema)
             .get()
     });
     match catalog {
@@ -2874,8 +2874,8 @@ pub(crate) fn build_base_mdb_sources(
     MdbMemberDbnums,
     Arc<mdb_membership::MdbMembership>,
 )> {
-    let watch_dirs = crate::data_interface::mdb_closure::latest_for(option).watch_dir_plan();
-    crate::data_interface::project_paths::record_watch_dir_owners(&watch_dirs);
+    let watch_dirs = crate::e3d_direct::mdb_closure::latest_for(option).watch_dir_plan();
+    crate::e3d_direct::project_paths::record_watch_dir_owners(&watch_dirs);
     build_base_mdb_sources_from_membership(option)
 }
 
@@ -2924,8 +2924,8 @@ pub(crate) fn current_mdb_source_inventory() -> anyhow::Result<(
 )> {
     let option = aios_core::get_db_option();
     // 与下面成员清单的 `get()` 同一口径：拿最近一次权威解析（startup / SYST 刷新 /
-    let watch_dirs = crate::data_interface::mdb_closure::latest_for(option).watch_dir_plan();
-    crate::data_interface::project_paths::record_watch_dir_owners(&watch_dirs);
+    let watch_dirs = crate::e3d_direct::mdb_closure::latest_for(option).watch_dir_plan();
+    crate::e3d_direct::project_paths::record_watch_dir_owners(&watch_dirs);
     let (pins, files, mut project_files, mdb_dbnums, membership) =
         build_base_mdb_sources_from_membership(option)?;
 
@@ -2942,7 +2942,7 @@ pub(crate) fn current_mdb_source_inventory() -> anyhow::Result<(
         &mut project_files,
         &membership,
         &shadowed_headers,
-        crate::data_interface::project_paths::project_of_path,
+        crate::e3d_direct::project_paths::project_of_path,
     );
 
     Ok((
@@ -2981,7 +2981,7 @@ pub(crate) fn design_members(
 
 /// `design_members` 里某个成员问不出会话时的告警，按 `(dbnum, 文件)` 去重。
 /// `log::warn!` + `eprintln!` 双打：只有 log 的话现场控制台看不见（与
-/// [`crate::data_interface::project_paths::warn_unattributed_once`] 同一条纪律）。
+/// [`crate::e3d_direct::project_paths::warn_unattributed_once`] 同一条纪律）。
 pub(crate) fn warn_design_member_session_once(dbnum: u32, file: &Path, error: &anyhow::Error) {
     static WARNED: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
     let warned = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -2990,7 +2990,7 @@ pub(crate) fn warn_design_member_session_once(dbnum: u32, file: &Path, error: &a
     };
     let key = format!(
         "{dbnum}:{}",
-        crate::data_interface::project_paths::path_key(file)
+        crate::e3d_direct::project_paths::path_key(file)
     );
     if !warned.insert(key) {
         return;

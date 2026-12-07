@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 
-use aios_e3d_record::db_file_header::DbFileHeader;
+use crate::db_file_header::DbFileHeader;
 
 /// 监控目录清单 + 文件名→全路径 + 文件头缓存。
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

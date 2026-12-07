@@ -1594,7 +1594,7 @@ async fn preload_panel_projection(
         .filter(|pin| !pin.db_type.eq_ignore_ascii_case("DESI"))
         .collect();
     let capture_non_desi = non_desi_pins.into_iter().map(|pin| {
-        crate::data_interface::increment_manager::remote_io(move || {
+        crate::e3d_direct::primitives::remote_io(move || {
             let dbnum = pin.dbnum as u32;
             let is_dict = pin.db_type.eq_ignore_ascii_case("DICT");
             let frozen = FrozenSource::capture_cached(pin.file)?;
@@ -1776,7 +1776,7 @@ async fn preload_panel_projection(
             // lightweight projection rows and immutable mesh references.
             crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
             let owned_source = source.clone();
-            crate::data_interface::increment_manager::remote_io(move || {
+            crate::e3d_direct::primitives::remote_io(move || {
                 owned_source.reopen_verified()
             })
             .await?;
@@ -1799,7 +1799,7 @@ async fn preload_panel_projection(
     }
     // 4. 所有共享依赖本轮只需并发校验一次，避免 29 次重复 SMB 打开。
     let verify_tasks = dependencies.iter().cloned().map(|token| {
-        crate::data_interface::increment_manager::remote_io(move || {
+        crate::e3d_direct::primitives::remote_io(move || {
             FrozenSource::from_commit_token_json(&token)?.reopen_verified()
         })
     });

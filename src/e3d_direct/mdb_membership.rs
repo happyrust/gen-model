@@ -10,7 +10,7 @@
 //! SYS PROJ is a character vector (ACP / SCB / APS), not an integer flag.
 //! An empty vector selects the declaring project. Never substitute another
 //! project merely because it contains a file with the same dbnum.
-//! For the configured MDB, [`crate::data_interface::update_scope::UpdateScope`]
+//! For the configured MDB, [`crate::e3d_direct::update_scope::UpdateScope`]
 //! reads the membership registered here (ADR-085): the execution scope and the
 //! available during initialization — before anything has been synced — which is
 
@@ -80,7 +80,7 @@ impl MdbDatabase {
                 .as_ref()
                 .and_then(|path| path.file_name())
                 .and_then(|name| name.to_str())
-                .and_then(crate::data_interface::extract_family::parse_extract_file_name)
+                .and_then(crate::e3d_direct::extract_family::parse_extract_file_name)
                 .is_some_and(|file| file.prefix.eq_ignore_ascii_case(code)),
         }
     }
@@ -324,7 +324,7 @@ fn mdb_parse_summary_message(
 /// Read `<project>`'s SYS database and resolve `mdb`'s declaration.
 /// Which projects the declared files may come from is the MDB closure
 /// (ADR-078): the declaration is read once (cached by
-/// [`crate::data_interface::mdb_closure::declaration`]), every declared
+/// [`crate::e3d_direct::mdb_closure::declaration`]), every declared
 /// project code is located in the configured search roots, and only then is
 /// each declaration bound to a file inside its own project's directories.
 pub fn resolve(db_option: &DbOption, project: &str, mdb: &str) -> anyhow::Result<MdbMembership> {
@@ -334,7 +334,7 @@ pub fn resolve(db_option: &DbOption, project: &str, mdb: &str) -> anyhow::Result
     report_sys_info(&format!(
         "[mdb-bind] 闭包定位开始: project={project} mdb={mdb}"
     ));
-    let closure = crate::data_interface::mdb_closure::resolve_for(db_option);
+    let closure = crate::e3d_direct::mdb_closure::resolve_for(db_option);
     let plan = closure.watch_dir_plan();
     report_sys_info(&format!(
         "[mdb-bind] 闭包定位完成: project={project} mdb={mdb} projects={} dirs={} elapsed_ms={}",
@@ -352,7 +352,7 @@ pub fn resolve(db_option: &DbOption, project: &str, mdb: &str) -> anyhow::Result
         .filter(|entry| !entry.db_dirs.is_empty())
         .map(|entry| (entry.project.clone(), entry.db_dirs.clone()))
         .collect();
-    let declaration = crate::data_interface::mdb_closure::declaration(&own_dirs, project, mdb)?;
+    let declaration = crate::e3d_direct::mdb_closure::declaration(&own_dirs, project, mdb)?;
     let extra = if aios_core::helper::to_e3d_name(mdb)
         == aios_core::helper::to_e3d_name(&db_option.mdb_name)
     {
@@ -475,7 +475,7 @@ fn admit_extra_members(
 /// `project`'s own database directories in `plan` — where its SYS file lives.
 /// Empty is an error rather than an empty answer: there is no SYS to read.
 fn own_db_dirs(
-    plan: &crate::data_interface::project_paths::WatchDirPlan,
+    plan: &crate::e3d_direct::project_paths::WatchDirPlan,
     project: &str,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let own_dirs: Vec<PathBuf> = plan
@@ -804,7 +804,7 @@ fn read_declaration(
     project: &str,
     wanted: &str,
 ) -> anyhow::Result<Option<ReadDeclaration>> {
-    let schema = crate::data_interface::direct_store::DirectSchema::shared()
+    let schema = crate::e3d_direct::direct_store::DirectSchema::shared()
         .with_context(|| format!("为 SYS {} 加载 schema", sys.display()))?;
     let templates = e3d_io::mdb::TemplateDir(schema.template_dir().to_path_buf());
     let Some(declaration) = e3d_io::mdb::MdbDeclaration::read(&templates, sys, wanted)
@@ -996,7 +996,7 @@ fn retired_element_dbnums_notice(removed: &[u32]) -> Option<String> {
 }
 
 /// SYST 批次落库后的声明刷新（ADR-085 D2）：先从主项目库目录重读 SYS 里 `mdb` 的声明
-/// （[`crate::data_interface::mdb_closure::reload_declaration`]，读成功才替换），再按新声明重做
+/// （[`crate::e3d_direct::mdb_closure::reload_declaration`]，读成功才替换），再按新声明重做
 /// 成员绑定并登记。任何一步失败都原样返回，旧声明与旧登记表不动——调用方把原因写进那一批的回执。
 /// 同步 I/O，async 侧放进 `spawn_blocking`。
 pub fn reload_declaration_and_rebind(
@@ -1004,10 +1004,10 @@ pub fn reload_declaration_and_rebind(
     project: &str,
     mdb: &str,
 ) -> anyhow::Result<Arc<MdbMembership>> {
-    let plan = crate::data_interface::mdb_closure::resolve_for(db_option).watch_dir_plan();
+    let plan = crate::e3d_direct::mdb_closure::resolve_for(db_option).watch_dir_plan();
     let own_dirs = own_db_dirs(&plan, project)?;
     let reload_started = Instant::now();
-    crate::data_interface::mdb_closure::reload_declaration(&own_dirs, project, mdb)?;
+    crate::e3d_direct::mdb_closure::reload_declaration(&own_dirs, project, mdb)?;
     // 重读与重绑分开报（GitHub #69）：重绑那段的 `[ams-phase]` 阶段行自带 `elapsed_ms=`（[`rebind_phase_line`]），
     println!(
         "[SYS 解析] SYST 刷新重读声明 project={project} mdb={mdb} reload_ms={}",

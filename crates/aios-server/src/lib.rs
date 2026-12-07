@@ -61,8 +61,8 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
-use aios_database::data_interface::direct_tree::DirectTreeProvider;
-use aios_database::data_interface::element_attributes::ElementAttributeProvider;
+use aios_database::e3d_direct::direct_tree::DirectTreeProvider;
+use aios_database::e3d_direct::element_attributes::ElementAttributeProvider;
 use aios_database::data_interface::task_registry::TaskRegistry;
 use aios_database::data_interface::tidb_manager::AiosDBManager;
 use aios_database::query_service::{QueryError, QueryService};
@@ -342,7 +342,7 @@ impl ApiError {
         } else if is_missing_element(&error) {
             Self::not_found(message)
         } else if let Some(classified) = error
-            .downcast_ref::<aios_database::data_interface::direct_store::DirectStoreError>()
+            .downcast_ref::<aios_database::e3d_direct::direct_store::DirectStoreError>()
             .and_then(|error| dependency_unavailable(error, &message, ingest_lookup))
         {
             classified
@@ -373,11 +373,11 @@ impl ApiError {
 /// 「这个元素在本 MDB 里不存在」的三种领域错误（[`ApiError::from_domain`] 据此回 404）。单列出来是给要在业务里
 pub(crate) fn is_missing_element(error: &anyhow::Error) -> bool {
     matches!(
-        error.downcast_ref::<aios_database::data_interface::direct_store::DirectStoreError>(),
+        error.downcast_ref::<aios_database::e3d_direct::direct_store::DirectStoreError>(),
         Some(
-            aios_database::data_interface::direct_store::DirectStoreError::NoSuchElement { .. }
-                | aios_database::data_interface::direct_store::DirectStoreError::DbNotInMdb { .. }
-                | aios_database::data_interface::direct_store::DirectStoreError::InvalidRefNo { .. }
+            aios_database::e3d_direct::direct_store::DirectStoreError::NoSuchElement { .. }
+                | aios_database::e3d_direct::direct_store::DirectStoreError::DbNotInMdb { .. }
+                | aios_database::e3d_direct::direct_store::DirectStoreError::InvalidRefNo { .. }
         )
     )
 }
@@ -386,11 +386,11 @@ pub(crate) fn is_missing_element(error: &anyhow::Error) -> bool {
 /// 一个 DESI 库要读它依赖的 CATA；那个 CATA 还在入库、文件根本不在、或者路径上那份
 /// `detail.dbnum` 点名那个库，客户端不必从 `message` 里抠数字；`detail.ingest` 是
 fn dependency_unavailable(
-    error: &aios_database::data_interface::direct_store::DirectStoreError,
+    error: &aios_database::e3d_direct::direct_store::DirectStoreError,
     message: &str,
     ingest_lookup: impl FnOnce(u32) -> aios_increment::DbnumIngestState,
 ) -> Option<ApiError> {
-    use aios_database::data_interface::direct_store::DirectStoreError;
+    use aios_database::e3d_direct::direct_store::DirectStoreError;
     use aios_increment::DbnumIngestState;
 
     let detail = |dbnum: i32, ingest: Option<&DbnumIngestState>| serde_json::json!({ "dbnum": dbnum, "ingest": ingest });
@@ -1869,7 +1869,7 @@ mod tests {
     #[test]
     fn a_deleted_direct_element_is_not_an_internal_server_error() {
         let error = ApiError::from_domain(anyhow::Error::new(
-            aios_database::data_interface::direct_store::DirectStoreError::NoSuchElement {
+            aios_database::e3d_direct::direct_store::DirectStoreError::NoSuchElement {
                 refno: "24384_26291".into(),
                 dbnum: 8000,
                 sesno: Some(302),
@@ -1898,7 +1898,7 @@ mod tests {
         let error = ApiError::from_domain_on(
             &host,
             anyhow::Error::new(
-                aios_database::data_interface::direct_store::DirectStoreError::NoFileForDbnum {
+                aios_database::e3d_direct::direct_store::DirectStoreError::NoFileForDbnum {
                     dbnum: 6001,
                 },
             ),
@@ -1911,7 +1911,7 @@ mod tests {
     #[test]
     fn a_refno_outside_the_mdb_is_not_found_not_an_internal_server_error() {
         let error = ApiError::from_domain(anyhow::Error::new(
-            aios_database::data_interface::direct_store::DirectStoreError::DbNotInMdb {
+            aios_database::e3d_direct::direct_store::DirectStoreError::DbNotInMdb {
                 dbnum: 1,
                 refno: "1_1".into(),
             },
@@ -1924,7 +1924,7 @@ mod tests {
     #[test]
     fn a_dependency_database_still_being_ingested_is_retryable_not_internal() {
         let error = ApiError::from_domain(anyhow::Error::new(
-            aios_database::data_interface::direct_store::DirectStoreError::NoFileForDbnum { dbnum: 6001 },
+            aios_database::e3d_direct::direct_store::DirectStoreError::NoFileForDbnum { dbnum: 6001 },
         ));
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error.code, "dependency_db_initializing");
@@ -1968,7 +1968,7 @@ mod tests {
     #[test]
     fn a_dependency_file_of_the_wrong_database_is_not_retryable() {
         let error = ApiError::from_domain(anyhow::Error::new(
-            aios_database::data_interface::direct_store::DirectStoreError::DbNumberMismatch {
+            aios_database::e3d_direct::direct_store::DirectStoreError::DbNumberMismatch {
                 dbnum: 6001,
                 actual: 6002,
                 file: std::path::PathBuf::from("/p/cata6001"),
@@ -1985,7 +1985,7 @@ mod tests {
     #[test]
     fn an_invalid_refno_is_not_found_not_an_internal_server_error() {
         let error = ApiError::from_domain(anyhow::Error::new(
-            aios_database::data_interface::direct_store::DirectStoreError::InvalidRefNo {
+            aios_database::e3d_direct::direct_store::DirectStoreError::InvalidRefNo {
                 refno: "0_0".into(),
             },
         ));
@@ -1997,15 +1997,15 @@ mod tests {
     #[test]
     fn other_direct_store_errors_stay_internal() {
         for error in [
-            aios_database::data_interface::direct_store::DirectStoreError::FileReplaced {
+            aios_database::e3d_direct::direct_store::DirectStoreError::FileReplaced {
                 dbnum: 8000,
                 file: std::path::PathBuf::from("ams8000_0001"),
             },
-            aios_database::data_interface::direct_store::DirectStoreError::Extract {
+            aios_database::e3d_direct::direct_store::DirectStoreError::Extract {
                 refno: "24384_42".into(),
                 detail: "unexpected page".into(),
             },
-            aios_database::data_interface::direct_store::DirectStoreError::Poisoned { slot: "sessions" },
+            aios_database::e3d_direct::direct_store::DirectStoreError::Poisoned { slot: "sessions" },
         ] {
             let error = ApiError::from_domain(anyhow::Error::new(error));
             assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);

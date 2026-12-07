@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
 use aios_e3d_record::db_file_header::DbFileHeader;
-use crate::data_interface::element_attributes::{ElementAttributeService, PinnedRead};
+use crate::e3d_direct::element_attributes::{ElementAttributeService, PinnedRead};
 use crate::data_interface::geom_error::GeometryFailurePolicy;
 use crate::fast_model::e3d_model_service::{
     E3dModelService, SnapshotSourceError, apply_geometry_delta_on, current_mdb_sources,
@@ -340,7 +340,7 @@ pub fn read_attributes_at(
     target: RefNo,
     unit: Option<RefNo>,
 ) -> Result<
-    Option<crate::data_interface::element_attributes::ElementAttributesResponse>,
+    Option<crate::e3d_direct::element_attributes::ElementAttributesResponse>,
     HistoricalModelError,
 > {
     let header = DbFileHeader::read(file)

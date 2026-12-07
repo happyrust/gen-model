@@ -1240,7 +1240,7 @@ mod tests {
         if !fixtures_present() {
             return;
         }
-        let window = crate::data_interface::cata_cascade_window::collect_catalogue_window(5052, Path::new(AMS5052), 184, 185)
+        let window = crate::e3d_direct::cata_cascade_window::collect_catalogue_window(5052, Path::new(AMS5052), 184, 185)
         .expect("collect the P2 window");
         assert_eq!(window.changes.len(), 1);
         let change = &window.changes[0];
@@ -2394,7 +2394,7 @@ mod tests {
         use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
         use e3d_io::session::SessionSelector;
         use super::*;
-        use crate::data_interface::direct_store::DirectSchema;
+        use crate::e3d_direct::direct_store::DirectSchema;
         use crate::data_interface::generation_root::{ enumerate_generation_roots, resolve_delivery_unit_types, };
         use crate::data_interface::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
         use crate::fast_model::e3d_model_service::scan_index;

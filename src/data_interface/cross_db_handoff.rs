@@ -15,7 +15,7 @@ use surrealdb::{Surreal, engine::any::Any};
 
 use crate::data_interface::increment_host::{DataPhase, DiscoveredBatch, IncrementHost, RegenRoot, BatchIntent};
 use crate::data_interface::generation_root::{GenerationRoot, refno_to_e3d};
-use crate::data_interface::model_source::SourceVersion;
+use crate::e3d_direct::model_source::SourceVersion;
 use crate::data_interface::structural_connection::roots_on_owner_chain;
 
 /// 持久化跨库交接表（每目标库一行，键为 `cross_db_handoff:{target_dbnum}`）。
@@ -267,7 +267,7 @@ pub(crate) fn model_only_batch(
         epoch_id: 0,
         intent: BatchIntent::ModelOnly,
         model_start_sesno: Some(latest),
-        file_name: crate::data_interface::project_paths::logical_file_name(&version.file)
+        file_name: crate::e3d_direct::project_paths::logical_file_name(&version.file)
             .unwrap_or_default(),
         path: version.file.clone(),
         applied_sesno: latest,
@@ -405,7 +405,7 @@ async fn hand_off_one(
         .filter_map(|text| parse_refno(text))
         .collect();
     let version = match tokio::task::spawn_blocking(move || {
-        crate::data_interface::model_source::latest_source_version(dbnum)
+        crate::e3d_direct::model_source::latest_source_version(dbnum)
     })
     .await
     {
@@ -423,7 +423,7 @@ async fn hand_off_one(
             );
         }
     };
-    if !crate::data_interface::model_source::is_element_db(&version.db_type) {
+    if !crate::e3d_direct::model_source::is_element_db(&version.db_type) {
         return format!(
             "{prefix}: not handed off — dbnum {dbnum} is {}, not an element database{}",
             version.db_type,
@@ -524,7 +524,7 @@ pub(crate) async fn replay_pending_handoffs(
             continue;
         }
         let version = match tokio::task::spawn_blocking(move || {
-            crate::data_interface::model_source::latest_source_version(dbnum)
+            crate::e3d_direct::model_source::latest_source_version(dbnum)
         })
         .await
         {
@@ -546,7 +546,7 @@ pub(crate) async fn replay_pending_handoffs(
                 continue;
             }
         };
-        if !crate::data_interface::model_source::is_element_db(&version.db_type) {
+        if !crate::e3d_direct::model_source::is_element_db(&version.db_type) {
             continue;
         }
         if periodic

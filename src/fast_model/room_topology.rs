@@ -22,7 +22,7 @@ use anyhow::Context;
 use e3d_io::db_element::DbSet;
 use e3d_io::refno::RefNo;
 
-use crate::data_interface::e3d_collector::open_pinned_set;
+use crate::e3d_direct::e3d_collector::open_pinned_set;
 use crate::data_interface::generation_root::{
     SubtreeElement, refno_from_e3d, subtree_element_from_set,
 };
@@ -136,7 +136,7 @@ fn room_groups_from_file_parallel(
     if index.owners.len() < ROOM_COLLECT_PARALLEL_MIN_ELEMENTS {
         return room_groups_from_set(set, &index.roots, hierarchy);
     }
-    let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
+    let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
     let db_type = db_type.to_string();
     let file = file.to_path_buf();
     // `map_init` 按迭代分段各开一个池（文件句柄 + 页缓存各自一份）——不能用 thread_local：
@@ -235,7 +235,7 @@ fn room_groups_from_file_bounded(
         return Ok(Vec::new());
     }
 
-    let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
+    let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
     let db_type = db_type.to_string();
     let file = file.to_path_buf();
     let build_local = || -> Arc<DbSet> {
@@ -662,15 +662,15 @@ pub fn flatten_groups_by_file(by_file: Vec<(u32, Vec<RoomGroup>)>) -> Vec<RoomGr
 pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSources> {
     let option = aios_core::get_db_option();
     let membership =
-        crate::data_interface::mdb_membership::get(&option.project_name, &option.mdb_name)
+        crate::e3d_direct::mdb_membership::get(&option.project_name, &option.mdb_name)
             .map(Ok)
             .unwrap_or_else(|| {
-                crate::data_interface::mdb_membership::resolve(
+                crate::e3d_direct::mdb_membership::resolve(
                     option,
                     &option.project_name,
                     &option.mdb_name,
                 )
-                .map(crate::data_interface::mdb_membership::install)
+                .map(crate::e3d_direct::mdb_membership::install)
             })?;
     let missing_design = membership.missing_design_files();
     let (pins, _) = crate::fast_model::e3d_model_service::current_mdb_sources()?;
@@ -679,11 +679,11 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
         .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
         .collect();
     let capture_tasks = desi_pins.into_iter().map(|pin| {
-        crate::data_interface::increment_manager::remote_io(move || {
+        crate::e3d_direct::primitives::remote_io(move || {
             let sesno = match pin.sesno {
                 Some(sesno) => sesno,
                 None => {
-                    crate::data_interface::model_source::latest_source_version_of_file(
+                    crate::e3d_direct::model_source::latest_source_version_of_file(
                         pin.dbnum as u32,
                         &pin.db_type,
                         &pin.file,
@@ -916,7 +916,7 @@ pub async fn load_room_groups_from_files(
             let tasks = misses.into_iter().map(|miss| {
                 let set = Arc::clone(&set);
                 let hierarchy = hierarchy.clone();
-                crate::data_interface::increment_manager::remote_io(move || {
+                crate::e3d_direct::primitives::remote_io(move || {
                     let started = std::time::Instant::now();
                     let file = miss.source.path().to_path_buf();
                     let dbnum = miss.dbnum;

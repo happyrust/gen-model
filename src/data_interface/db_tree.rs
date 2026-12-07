@@ -12,7 +12,7 @@ use serde::Deserialize;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::mdb_membership::ISOD_STYP;
+use crate::e3d_direct::mdb_membership::ISOD_STYP;
 
 /// Maximum ancestor chain depth returned by [`db_tree_ancestors_on`].
 const MAX_ANCESTOR_DEPTH: usize = 64;

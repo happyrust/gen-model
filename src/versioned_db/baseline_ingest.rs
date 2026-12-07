@@ -21,13 +21,13 @@ use aios_core::RefU64;
 use aios_core::options::DbOption;
 use anyhow::Context;
 
-use crate::data_interface::e3d_collector::{
+use crate::e3d_direct::e3d_collector::{
     BaselineChunk, BaselineStats, stream_baseline_with_progress,
 };
 use crate::data_interface::ingest_progress::{self, IngestProgress};
 use aios_e3d_record::frozen_source::FrozenSource;
 use crate::data_interface::persist_writer::WriteSegment;
-use crate::data_interface::uda_keys::UdaKeyMap;
+use crate::e3d_direct::uda_keys::UdaKeyMap;
 use crate::sul_db_link::{LinkHandle, LinkKind, LinkLost};
 use crate::versioned_db::baseline::{
     render_baseline_batches, render_baseline_batches_collecting, source_for_file,

@@ -15,8 +15,8 @@ use serde_json::json;
 use tokio::sync::OnceCell;
 
 use aios_core::SUL_DB;
-use aios_database::data_interface::direct_tree::{DirectTreeProvider, DirectTreeService};
-use aios_database::data_interface::element_attributes::{
+use aios_database::e3d_direct::direct_tree::{DirectTreeProvider, DirectTreeService};
+use aios_database::e3d_direct::element_attributes::{
     ElementAttributeProvider, ElementAttributeService,
 };
 use aios_database::data_interface::tidb_manager::AiosDBManager;
@@ -66,7 +66,7 @@ pub(crate) async fn element_attributes() -> anyhow::Result<Arc<ElementAttributeS
 
 /// 读透属性备份队列健康快照（与 `AppState.element_attributes.health()` 同源）。
 pub(crate) async fn element_attributes_health()
--> aios_database::data_interface::element_attributes::ReadThroughHealth {
+-> aios_database::e3d_direct::element_attributes::ReadThroughHealth {
     match ELEMENT_ATTRIBUTES.get() {
         Some(provider) => provider.health().await,
         None => Default::default(),
@@ -77,7 +77,7 @@ pub(crate) async fn element_attributes_health()
 /// `AppState.element_attributes` 同源）。本进程还没打开过属性服务时返回 `None`：没有缓存可刷，
 /// 不为此新开一份。
 pub(crate) async fn refresh_element_attributes_if_open()
--> Option<anyhow::Result<aios_database::data_interface::element_attributes::EnsureReceipt>> {
+-> Option<anyhow::Result<aios_database::e3d_direct::element_attributes::EnsureReceipt>> {
     let provider = ELEMENT_ATTRIBUTES.get()?;
     Some(provider.refresh_cached().await)
 }
@@ -85,7 +85,7 @@ pub(crate) async fn refresh_element_attributes_if_open()
 /// 读取当前 `(project, mdb)` 在 `MdbMemoryStore` 中已预热快照的 `(snapshot_epoch, session_vector)`。
 pub(crate) fn mdb_snapshot_epoch_and_vector() -> (u64, Vec<serde_json::Value>) {
     let (project, mdb) = current_identity();
-    let snapshot = aios_database::data_interface::mdb_memory_store::get(&project, &mdb);
+    let snapshot = aios_database::e3d_direct::mdb_memory_store::get(&project, &mdb);
     let session_vector = snapshot
         .as_ref()
         .map(|snapshot| snapshot.session_fingerprint())

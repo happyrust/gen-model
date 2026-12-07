@@ -15,8 +15,8 @@ use indexmap::IndexMap;
 
 use crate::data_interface::batch_worker::TaskEnv;
 use aios_e3d_record::db_file_header::DbFileHeader;
-use crate::data_interface::e3d_collector::RetiredTypeRow;
-use crate::data_interface::ele_ops::{
+use crate::e3d_direct::e3d_collector::RetiredTypeRow;
+use crate::e3d_direct::ele_ops::{
     EleOperationData, EleOperationDetail, ModifiedElement, PersistElementChange, UdaKeyMap,
     terminal_persist_changes,
 };
@@ -223,15 +223,7 @@ impl IncrResult {
 /// applied watermark and the same window replays idempotently. Returns `None`
 /// when there is nothing to run. Statements keep the original `;\n` separator
 /// (SurrealDB tolerates the resulting empty statements).
-pub(crate) fn wrap_in_transaction(statements: &[String]) -> Option<String> {
-    if statements.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "BEGIN TRANSACTION;\n{};\nCOMMIT TRANSACTION;",
-        statements.join(";\n")
-    ))
-}
+pub(crate) use crate::e3d_direct::primitives::wrap_in_transaction;
 
 /// 直写窗口每块事务的语句数。
 /// 原实现把整窗口拼成「单个事务」，大型系统库（如 amssys 冷启动 168 会话 ~4000+ 元素）
@@ -519,7 +511,7 @@ fn net_caliber_warning(
     added: usize,
     deleted: usize,
     modified: usize,
-    outcome: &crate::data_interface::e3d_collector::NetWindowOutcome,
+    outcome: &crate::e3d_direct::e3d_collector::NetWindowOutcome,
 ) -> String {
     format!(
         "收集口径：净窗口（会话索引差分，ADR-031/036 单一口径；e3d-io 底座）——added={added} deleted={deleted} \
@@ -848,7 +840,7 @@ fn reconcile_plan_final_presence(
         "存活复核 target={end_sesno} 与冻结源目标会话 {} 不一致",
         frozen.target_sesno()
     );
-    let live = crate::data_interface::e3d_collector::contains_refnos_at(frozen, &candidates)
+    let live = crate::e3d_direct::e3d_collector::contains_refnos_at(frozen, &candidates)
         .map_err(|error| anyhow::anyhow!("读取模型计划冻结目标 root 失败: {error:#}"))?
         .into_iter()
         .collect::<std::collections::HashSet<_>>();
@@ -862,7 +854,7 @@ impl IncrementPipeline {
 
     /// 收集一个增量窗口的操作流——预览与执行体共用的**唯一**入口（ADR-011 同
     /// 口径只有一种：净窗口（会话索引双根差分 + 两端版本合成，
-    /// [`crate::data_interface::e3d_collector::collect_net_window`]，e3d-io 底座），与 core.dll
+    /// [`crate::e3d_direct::e3d_collector::collect_net_window`]，e3d-io 底座），与 core.dll
     /// `DB_IndexTableCompare` 同思想。ADR-031 之后**没有分支**——逐会话回放
     pub fn collect_window(
         path: &std::path::Path,
@@ -896,7 +888,7 @@ impl IncrementPipeline {
             &frozen.session_chain()?,
             &sesno_range,
         );
-        let outcome = crate::data_interface::e3d_collector::collect_net_window(
+        let outcome = crate::e3d_direct::e3d_collector::collect_net_window(
             &frozen,
             sesno_range,
             frozen.db_type(),
@@ -1159,11 +1151,11 @@ impl IncrementPipeline {
         let cata_rows = if db_type.eq_ignore_ascii_case("DESI") {
             let seeds = crate::data_interface::cata_dependency::seeds_from_elements(
                 persist_changes.iter().filter_map(|change| match &change.state {
-                    crate::data_interface::ele_ops::PersistElementState::Add(data)
-                    | crate::data_interface::ele_ops::PersistElementState::Modified(data) => {
+                    crate::e3d_direct::ele_ops::PersistElementState::Add(data)
+                    | crate::e3d_direct::ele_ops::PersistElementState::Modified(data) => {
                         Some(data)
                     }
-                    crate::data_interface::ele_ops::PersistElementState::Deleted { .. } => None,
+                    crate::e3d_direct::ele_ops::PersistElementState::Deleted { .. } => None,
                 }),
             );
             if seeds.is_empty() {
@@ -1574,7 +1566,7 @@ impl IncrementPipeline {
     fn window_net_states(
         data: &BTreeMap<u32, Vec<EleOperationData>>,
     ) -> HashMap<RefU64, PeChainView> {
-        use crate::data_interface::cata_closure::is_valid_ref0;
+        use crate::e3d_direct::cata_closure::is_valid_ref0;
         use crate::data_interface::model_impact::{added_owner, owner_change};
         let mut states: HashMap<RefU64, PeChainView> = HashMap::new();
         for op in data.values().flatten() {
@@ -1654,7 +1646,7 @@ impl IncrementPipeline {
             F: FnMut(Vec<RefU64>) -> Fut,
             Fut: std::future::Future<Output = anyhow::Result<HashMap<RefU64, PeChainView>>>,
         {
-            use crate::data_interface::cata_closure::is_valid_ref0;
+            use crate::e3d_direct::cata_closure::is_valid_ref0;
             let overlay_entry = overlay.get(&refno).cloned().unwrap_or_default();
             if overlay_entry.noun.is_some() && overlay_entry.owner.is_some() {
                 return Ok(overlay_entry);
@@ -2415,7 +2407,7 @@ mod cache_tests {
 
     #[test]
     fn the_net_caliber_warning_carries_the_tolerated_shape_counts() {
-        use crate::data_interface::e3d_collector::{NetWindowOutcome, RetiredTypeRow, WindowStats};
+        use crate::e3d_direct::e3d_collector::{NetWindowOutcome, RetiredTypeRow, WindowStats};
         let outcome = NetWindowOutcome {
             frozen: FrozenSource::synthetic("D:/proj/ams8000_0001", 8000, "DESI", 46),
             window: BTreeMap::new(),

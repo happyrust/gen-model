@@ -72,7 +72,7 @@ fn root_failure_is_retryable(
     increment: &aios_database::data_interface::increment_host::IncrementHost,
     error: &anyhow::Error,
 ) -> bool {
-    use aios_database::data_interface::direct_store::DirectStoreError;
+    use aios_database::e3d_direct::direct_store::DirectStoreError;
     use aios_database::data_interface::increment_host::{
         DbnumIngestState, InitializationNotReady,
     };
@@ -111,7 +111,7 @@ fn root_failure_is_retryable(
 
 fn publication_state_of(generation_root: &str, model_available: bool) -> Value {
     use aios_database::data_interface::model_root_ledger;
-    use aios_database::data_interface::refno_route::refno_dbnum;
+    use aios_e3d_record::refno_route::refno_dbnum;
     use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
     use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
 
@@ -837,11 +837,11 @@ pub fn release_source_handles(py: Python<'_>) -> PyResult<Py<PyAny>> {
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                let tree = aios_database::data_interface::direct_tree::invalidate_all().await;
+                let tree = aios_database::e3d_direct::direct_tree::invalidate_all().await;
                 let attr =
-                    aios_database::data_interface::element_attributes::invalidate_all().await;
+                    aios_database::e3d_direct::element_attributes::invalidate_all().await;
                 let read_view =
-                    aios_database::data_interface::mdb_read_store::invalidate_all().unwrap_or(0);
+                    aios_database::e3d_direct::mdb_read_store::invalidate_all().unwrap_or(0);
                 let model_input =
                     aios_database::fast_model::e3d_model_service::forget_all_cached_db_handles();
                 anyhow::Ok(json!({
@@ -1150,7 +1150,7 @@ async fn count_unique_instances_across_roots(roots: &[String]) -> anyhow::Result
 
 async fn execute_group_scope(
     mgr: &std::sync::Arc<aios_database::data_interface::tidb_manager::AiosDBManager>,
-    tree: &std::sync::Arc<aios_database::data_interface::direct_tree::DirectTreeService>,
+    tree: &std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
     refno: RefnoEnum,
     force: bool,
 ) -> anyhow::Result<ExecutedScope> {
@@ -1399,7 +1399,7 @@ async fn execute_group_scope(
 
 async fn execute_single_scope(
     mgr: &std::sync::Arc<aios_database::data_interface::tidb_manager::AiosDBManager>,
-    tree: &std::sync::Arc<aios_database::data_interface::direct_tree::DirectTreeService>,
+    tree: &std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
     raw: &str,
     force: bool,
     settled_roots: &HashSet<String>,
@@ -2266,7 +2266,7 @@ async fn collect_records_for_route(
 }
 
 async fn records_of_group_json(
-    tree: &std::sync::Arc<aios_database::data_interface::direct_tree::DirectTreeService>,
+    tree: &std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
     requested: &str,
     group: RefU64,
     cursor: usize,
@@ -3606,7 +3606,7 @@ mod tests {
         normalize_endpoint, obj_normal, obj_normal_basis, page_records_across_roots,
         parse_refno_enum, root_failure_is_retryable, rows_drained_beyond_rebuild,
     };
-    use aios_database::data_interface::direct_store::DirectStoreError;
+    use aios_database::e3d_direct::direct_store::DirectStoreError;
     use aios_database::data_interface::increment_host::{
         IncrementHost, InitializationNotReady, QueueRow,
     };

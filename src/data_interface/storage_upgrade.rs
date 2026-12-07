@@ -316,7 +316,7 @@ pub async fn write_version_if_fresh_database() -> bool {
 /// 持久层按裸 dbnum 建键，一份 Surreal 库只服务一个主项目
 /// 不能由本库的版本记录作证。`project = None`（声明了却没文件）同样不写进分母。
 fn owned_design_dbnums(
-    membership: &crate::data_interface::mdb_membership::MdbMembership,
+    membership: &crate::e3d_direct::mdb_membership::MdbMembership,
     project: &str,
 ) -> Vec<u32> {
     let project = project.trim();
@@ -339,12 +339,12 @@ fn owned_design_dbnums(
 pub async fn declared_dbnums() -> anyhow::Result<Vec<u32>> {
     let option = aios_core::get_db_option().clone();
     let declared = tokio::task::spawn_blocking(move || {
-        let membership = match crate::data_interface::mdb_membership::get(
+        let membership = match crate::e3d_direct::mdb_membership::get(
             &option.project_name,
             &option.mdb_name,
         ) {
             Some(membership) => membership,
-            None => std::sync::Arc::new(crate::data_interface::mdb_membership::resolve(
+            None => std::sync::Arc::new(crate::e3d_direct::mdb_membership::resolve(
                 &option,
                 &option.project_name,
                 &option.mdb_name,
@@ -679,10 +679,10 @@ mod tests {
     fn design_db(
         dbnum: u32,
         project: Option<&str>,
-    ) -> crate::data_interface::mdb_membership::MdbDatabase {
-        crate::data_interface::mdb_membership::MdbDatabase {
+    ) -> crate::e3d_direct::mdb_membership::MdbDatabase {
+        crate::e3d_direct::mdb_membership::MdbDatabase {
             dbnum,
-            styp: crate::data_interface::mdb_membership::DESI_STYP,
+            styp: crate::e3d_direct::mdb_membership::DESI_STYP,
             proj: 0,
             declared_project_code: None,
             name: format!("*DB{dbnum}"),
@@ -695,7 +695,7 @@ mod tests {
     /// 同号的外部项目设计库不能进整库分母：持久层按裸 dbnum 建键，它们的行
     #[test]
     fn only_design_databases_owned_by_this_project_count_as_the_whole_database() {
-        let membership = crate::data_interface::mdb_membership::MdbMembership::test_with_databases(
+        let membership = crate::e3d_direct::mdb_membership::MdbMembership::test_with_databases(
             "AvevaMarineSample",
             "ALL",
             vec![
