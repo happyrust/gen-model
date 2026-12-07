@@ -287,3 +287,38 @@ Wave 6 收尾后，以下全部检查必须一次性通过才算完工。
 
 - **推荐选项 A（从 PR 1 Wave 0 开始，直接落地已验证的实验 A + 实验 B1 原语下沉准备）**。PR 1 风险最小、已做过完整原型实测（净减 695 行且全绿），可立即清理死代码并验证所有消费方。
 - **备选选项 B（先跳过 Wave 0 死代码清壳，先抽某一个特定子域）**。例如先单独抽离 `tree_idx` 或 `group_membership`。
+---
+
+## 10. Wave 3 执行记录（2026-12-08）
+
+实测，分支 `dissolve-data-interface`，Windows，`RUST_MIN_STACK=16777216`。
+
+| 提交 | 内容 | 向上引用 |
+|---|---|---:|
+| `1b7c7504a` | 26 个模块和 7 个数据文件搬到 `src/model_domain/`，不改行为 | 26 |
+| `c873ecab6` | 修第 1 波留下的护栏路径（`e3d_direct/e3d_collector.rs`） | 26 |
+| `1950198fd` | `all_chasing_backing_off` 挪进 `model_root_ledger` | 25 |
+| `eb5bd53e5` | `DATACENTER_DELETE` 定义挪到 `datacenter_delete_reader` | 24 |
+| `b1ea48ec9` | 控制面类型直接从 `aios-increment` 取 | 23 |
+| `cb16aeb11` | 数据窗口作为参数传入 `cata_dependency` 的两个入口 | 21 |
+| `3636a2839` | 房间触发的 9 个纯判据挪到 `model_domain::room_trigger` | 13 |
+| `068dcfef0` | `task_change_list::attach_to_task` 改用回调报条数 | 12 |
+
+每个提交都过了 `forge check --lib --tests` 和库单测。库单测 2818 条：2814 过，1 条失败，3 条忽略。失败的是 `the_generation_read_set_mirrors_e3d_model_and_the_model_side_modules`，搬之前就失败，主线 CI 上也失败（GitHub #408 那条线）。
+
+「向上引用」指 `src/model_domain/` 的非测试代码里出现的 `crate::data_interface::<模块>`，按出现次数数。
+
+### 还剩 12 处，建议的切法
+
+| 指向 | 处数 | 在哪 | 建议 |
+|---|---:|---|---|
+| `manual_update` | 5 | `model_update_plan.rs` 4，`window_root_plan.rs` 1 | `DeliveryUnitSummary`、`load_base_graph_on`、`build_owner_overlay`、`propagate_deletes_to_descendants`、`merge_net_change_details` 都在 `manual_update/rollup.rs`（1866 行）。这个文件的生产代码还引用 `increment_host`、`batch_worker`、`increment_manager`、`increment_pipeline`、`node_generate_ingest`、`tidb_manager` 各 1 次，所以不能整文件搬。要先把这 5 项和它们用到的类型拆成一个纯模块，再搬进模型域 |
+| `increment_host` | 3 | `cross_db_handoff.rs`、`model_coverage/reconcile.rs`、`model_scope_regen.rs` | 都是拿 `IncrementHost` 入队或等待。改成返回「要入队的批」，由调用方入队；或在模型域定一个小 trait，宿主实现它 |
+| `on_demand_model`、`tidb_manager`、`batch_worker` | 3 | 都在 `model_scope_regen.rs` | 这个模块是执行体，不是规划。建议把它留给 Wave 5 的 `runtime_exec`，不进模型域。这样连同它的 1 处 `increment_host` 一起消掉 4 处 |
+| `model_concurrency` | 1 | `model_coverage/reconcile.rs` | 只是记一次 Surreal 读耗时。把记耗时的函数和它的计数器下沉到 `store_ops`，或改成调用方传回调 |
+
+测试代码里另有 9 处向上引用（`manual_update` 5、`increment_host` 3、`increment_pipeline` 1），没有计入上表。
+
+### 前两波留下的
+
+实测（搬迁前）：`src/store_ops/` 还有 53 行引用 `data_interface`，`src/e3d_direct/` 还有 14 行。第 2 节和第 6 节写的「零向上引用」还没有达到。
