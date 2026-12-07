@@ -38,6 +38,42 @@ use crate::data_interface::structural_connection::{ placement_moved_descendants,
 /// 设计库里的 `CATR` → `TABITE`）。退路 (ii) 只放行这一层——它们不需要目录内部闭包也能在设计库
 pub const DESIGN_REFERABLE_NOUNS: &[&str] = &["SPCO", "SPEC", "TABITE"];
 
+/// 目录侧无全量文件反向表的规格/数据表 noun（`PDAREF`/`WTHREF`/`CMPR`/`HSPE`/`PSPE` 无反向表）；
+/// 变动或沿属主上溯经过它们时必须显式降级，不能当成「无引用者」静默跳过。
+pub const UNINDEXED_CATALOGUE_TABLE_NOUNS: [&str; 5] = [
+    "WTHTAB", "PDATAB", "WTHELE", "PDAELE", "CABD",
+];
+
+fn unindexed_table_noun_match(noun: &str) -> Option<&'static str> {
+    let normalized = noun.trim().to_ascii_uppercase();
+    UNINDEXED_CATALOGUE_TABLE_NOUNS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == normalized)
+}
+
+#[cfg(test)]
+fn is_unindexed_catalogue_table_noun(noun: &str) -> bool {
+    unindexed_table_noun_match(noun).is_some()
+}
+
+fn unindexed_catalogue_seed_reason(
+    seed_noun: Option<&str>,
+    ancestor_nouns: &[&str],
+) -> Option<&'static str> {
+    if let Some(noun) = seed_noun {
+        if noun.trim().eq_ignore_ascii_case("SPEC") {
+            return Some("SPEC");
+        }
+        if let Some(matched) = unindexed_table_noun_match(noun) {
+            return Some(matched);
+        }
+    }
+    ancestor_nouns
+        .iter()
+        .find_map(|noun| unindexed_table_noun_match(noun))
+}
+
 /// 目录祖先链最多走多少层——目录树很浅（`SDTE` → `DTSE` → `DTAB`/`SECT` → `CATA` → `WORL`），
 /// 超过就是 owner 链成环或坏数据，停下来记账而不是转圈。
 const MAX_ANCESTOR_DEPTH: usize = 32;
@@ -322,11 +358,13 @@ pub fn expand_reverse_cascade(
     let mut closure: BTreeSet<RefKey> = BTreeSet::new();
     let mut frontier: VecDeque<RefNo> = VecDeque::new();
     let mut degraded_reasons: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut unindexed_degraded: BTreeMap<u32, Vec<String>> = BTreeMap::new();
 
     for seed in seeds {
         // 种子 ∪ 祖先。祖先链只在种子自己所在的目录库里读。
         let mut chain = vec![seed.refno];
         let mut noun_of_seed = seed.noun.clone();
+        let mut ancestor_nouns: Vec<String> = Vec::new();
         if let Some(db) = catalogues.get_mut(&seed.refno.dbno()) {
             let mut current = seed.refno;
             for depth in 0..MAX_ANCESTOR_DEPTH {
@@ -338,6 +376,8 @@ pub fn expand_reverse_cascade(
                 };
                 if depth == 0 && noun_of_seed.is_none() {
                     noun_of_seed = Some(noun.clone());
+                } else if depth > 0 {
+                    ancestor_nouns.push(noun.clone());
                 }
                 if noun == "WORL" || owner.word0 == 0 && owner.word1 == 0 || owner == current {
                     break;
@@ -363,6 +403,15 @@ pub fn expand_reverse_cascade(
             degraded_reasons
                 .entry(seed.refno.dbno()).or_default().push(format!("{}（所在目录库不在 MDB 里）", text(seed.refno)));
         }
+        let ancestor_refs: Vec<&str> = ancestor_nouns.iter().map(String::as_str).collect();
+        if let Some(unindexed_noun) =
+            unindexed_catalogue_seed_reason(noun_of_seed.as_deref(), &ancestor_refs)
+        {
+            unindexed_degraded
+                .entry(seed.refno.dbno())
+                .or_default()
+                .push(format!("{}（{unindexed_noun}）", text(seed.refno)));
+        }
         for refno in chain {
             if closure.insert(key(refno)) {
                 frontier.push_back(refno);
@@ -385,6 +434,20 @@ pub fn expand_reverse_cascade(
 
     for (dbnum, items) in degraded_reasons {
         cascade.degraded.insert(dbnum, format!("目录库 {dbnum} 没有任何反向引用表，算不出这些目录内部层变动的引用者：{}", items.join("、")));
+    }
+    for (dbnum, items) in unindexed_degraded {
+        let msg = format!(
+            "目录库 {dbnum} 命中无反向表的规格/数据表变动（PDAREF/WTHREF/CMPR/HSPE/PSPE 无全量文件反向表），需整库重算：{}",
+            items.join("、")
+        );
+        cascade
+            .degraded
+            .entry(dbnum)
+            .and_modify(|existing| {
+                existing.push('；');
+                existing.push_str(&msg);
+            })
+            .or_insert(msg);
     }
     for (dbnum, db) in &catalogues {
         if !db.tables.is_empty() {
@@ -1267,6 +1330,164 @@ mod tests {
         )
         .expect("no seeds, no I/O");
         assert_eq!(cascade, ReverseCascade::default());
+    }
+
+    #[test]
+    fn unindexed_catalogue_tables_and_direct_spec_are_detected_but_spco_under_spec_is_not() {
+        for noun in UNINDEXED_CATALOGUE_TABLE_NOUNS {
+            assert!(is_unindexed_catalogue_table_noun(noun));
+            assert_eq!(unindexed_catalogue_seed_reason(Some(noun), &[]), Some(noun));
+            assert_eq!(unindexed_catalogue_seed_reason(Some("SCOM"), &[noun]), Some(noun));
+        }
+        assert_eq!(unindexed_catalogue_seed_reason(Some("SPEC"), &["CATE"]), Some("SPEC"));
+        assert_eq!(unindexed_catalogue_seed_reason(Some("SPCO"), &["SPEC", "CATA"]), None);
+        assert_eq!(unindexed_catalogue_seed_reason(Some("SCOM"), &["CATE", "CATA"]), None);
+    }
+
+    #[test]
+    fn expand_reverse_cascade_degrades_for_unindexed_catalogue_seeds_and_direct_spec() {
+        use e3d_attlib::db1_hash;
+        use e3d_io::record::template::TemplateProvider;
+        use e3d_io::write::RecordDraft;
+        use e3d_io::write::record::pack_offset;
+
+        const CATA_DB: u32 = 7000;
+        const PAGE_WORDS: usize = 1024;
+        const PAGE_BYTES: usize = PAGE_WORDS * 4;
+        let cref = |n: u32| RefNo::new(encode_dbno(CATA_DB), n);
+        let put = |page: &mut [u8], offset: usize, value: u32| {
+            page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+        let mut provider =
+            TemplateProvider::open(binaries.join("catvir.dat"), Some(db1_hash("CATA"))).expect("CATA template");
+        let mut draft = |n: u32, noun: &str, owner: RefNo, members: &[u32]| {
+            let tpl = provider.template_for(db1_hash(noun)).unwrap().unwrap();
+            let mut d = RecordDraft::from_template(cref(n), owner, tpl).unwrap();
+            for &m in members {
+                d.push_member(cref(m));
+            }
+            d
+        };
+        let drafts = vec![
+            draft(1, "WORL", RefNo::new(0, 0), &[10, 20]),
+            draft(2, "DBMETA", RefNo::new(0, 0), &[3]),
+            draft(3, "DBMDAT", cref(2), &[]),
+            draft(4, "MNUM", RefNo::new(0, 0), &[]),
+            draft(10, "SPEC", cref(1), &[11]),
+            draft(11, "SPCO", cref(10), &[]),
+            draft(20, "WTHTAB", cref(1), &[21]),
+            draft(21, "WTHELE", cref(20), &[]),
+        ];
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_file = dir.path().join("ams7000_0001");
+        let count = drafts.len();
+        let mut pages = vec![vec![0u8; PAGE_BYTES]; 3 + count];
+        for (offset, value) in [
+            (0x08, CATA_DB),
+            (0x20, db1_hash("CATA")),
+            (0x28, 1),
+            (0x2c, 1),
+            (0x30, 1),
+            (0x34, PAGE_WORDS as u32),
+            (0x38, cref(1).word0),
+            (0x3c, cref(1).word1),
+            (0x154, 1),
+        ] {
+            put(&mut pages[0], offset, value);
+        }
+        for (offset, value) in [
+            (0, 3),
+            (4, u32::MAX),
+            (0x0c, 1),
+            (0x10, u32::MAX),
+            (0x14, (pages.len() - 1) as u32),
+            (0x18, 1),
+            (0x1c, 2),
+            (0x20, 1),
+        ] {
+            put(&mut pages[1], offset, value);
+        }
+        let free = PAGE_WORDS - 7 - count * 4;
+        for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut pages[2], i * 4, value);
+        }
+        for (i, d) in drafts.into_iter().enumerate() {
+            let page = 3 + i;
+            put(&mut pages[page], 0, 7);
+            let placed = d.encode(page as u32, 10, 1);
+            pages[page][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+            for (j, value) in [
+                placed.refno.word0,
+                placed.refno.word1,
+                page as u32,
+                pack_offset(10, 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(&mut pages[2], (7 + i * 4 + j) * 4, value);
+            }
+        }
+        std::fs::write(&db_file, pages.concat()).expect("write synthetic CATA db");
+
+        let sources = vec![SourceDb {
+            dbnum: CATA_DB,
+            db_type: "CATA".into(),
+            file: db_file,
+            sesno: Some(1),
+        }];
+
+        // SPCO under SPEC must NOT degrade for unindexed table rule.
+        let spco_res = expand_reverse_cascade(
+            &sources,
+            &[CatalogueSeed {
+                refno: cref(11),
+                noun: None,
+            }],
+            self_as_root,
+        )
+        .unwrap();
+        assert!(spco_res.degraded.is_empty(), "{:?}", spco_res.degraded);
+
+        // Direct SPEC seed degrades.
+        let spec_res = expand_reverse_cascade(
+            &sources,
+            &[CatalogueSeed {
+                refno: cref(10),
+                noun: Some("SPEC".into()),
+            }],
+            self_as_root,
+        )
+        .unwrap();
+        let spec_reason = spec_res.degraded.get(&CATA_DB).expect("direct SPEC must degrade");
+        assert!(spec_reason.contains("SPEC"), "{spec_reason}");
+
+        // WTHTAB ancestor (or deleted WTHTAB seed) degrades.
+        let wthtab_res = expand_reverse_cascade(
+            &sources,
+            &[
+                CatalogueSeed {
+                    refno: cref(21),
+                    noun: Some("WTHELE".into()),
+                },
+                CatalogueSeed {
+                    refno: cref(999),
+                    noun: Some("PDATAB".into()),
+                },
+            ],
+            self_as_root,
+        )
+        .unwrap();
+        let wthtab_reason = wthtab_res.degraded.get(&CATA_DB).expect("WTHTAB/PDATAB must degrade");
+        assert!(
+            wthtab_reason.contains("WTHELE") && wthtab_reason.contains("PDATAB"),
+            "{wthtab_reason}"
+        );
     }
 
     fn encode_dbno(dbno: u32) -> u32 { (dbno & 0x1FFF) | ((dbno & 0x3E000) << 13) }

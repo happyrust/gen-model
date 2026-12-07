@@ -1,0 +1,68 @@
+{
+  "name": "ams8000-stress-freeze-race-rollback-storm",
+  "registry": [],
+  "_doc": "压测：组合冻结期追越竞态、连续多跳排队合并、回退整库重建、5 连跳突发合并、冷重启与链尾全库重建逐边对拍。",
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "rebuild_edges_equal": ["24384/24776"],
+  "rebuild_records_equal": ["24384/24776"],
+  "service_env": {
+    "AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY": "727:15000",
+    "AIOS_WATCH_POLL_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_SETTLE_MS": "1000"
+  },
+  "start": 725,
+  "init": {
+    "to": 725,
+    "records_present": ["24384/24776", "24384/23257"],
+    "generate_prime": ["24384/24776", "24384/23257"],
+    "stash_records": ["24384/24776", "24384/23257"]
+  },
+  "steps": [
+    { "to": 726, "task_state": "succeeded" },
+    {
+      "to": 727,
+      "race": { "next": 728 },
+      "records_present": ["24384/24776", "24384/23257"],
+      "rooms_unchanged": ["24384/24776"],
+      "aabb_shift": { "24384/24776": [0.0, 0.0, 500.0] },
+      "generate_already_available": ["24384/24776", "24384/23257"],
+      "timeout_secs": 240
+    },
+    { "to": 729, "no_wait": true },
+    { "to": 730, "no_wait": true },
+    {
+      "to": 731,
+      "task_state": "succeeded",
+      "records_present": ["24384/24776", "24384/23257"],
+      "records_equal_to_step": 725,
+      "generate_already_available": ["24384/24776", "24384/23257"],
+      "timeout_secs": 240
+    },
+    {
+      "to": 726,
+      "rollback": true,
+      "expect_intent": "reinitialize",
+      "expect_reinit_trigger": "rollback",
+      "records_present": ["24384/24776", "24384/23257"],
+      "timeout_secs": 300
+    },
+    { "to": 727, "no_wait": true },
+    { "to": 728, "no_wait": true },
+    { "to": 729, "no_wait": true },
+    { "to": 730, "no_wait": true },
+    {
+      "to": 731,
+      "task_state": "succeeded",
+      "records_present": ["24384/24776", "24384/23257"],
+      "records_equal_to_step": 725,
+      "room_edges": { "24384/24776": { "present": ["R224"], "exact": true } },
+      "restart": { "records_equal": ["24384/24776", "24384/23257"] },
+      "generate_already_available": ["24384/24776", "24384/23257"],
+      "log_must_not_contain": ["[模型目标核对]"],
+      "timeout_secs": 300
+    }
+  ]
+}

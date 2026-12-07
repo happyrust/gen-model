@@ -118,6 +118,23 @@ impl NodeOrigin {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AbsorbedQueuedMeta {
+    pub epoch_id: Option<u64>,
+    pub regen_roots: Vec<RegenRoot>,
+    pub catalogue_stamps: BTreeMap<u32, u32>,
+    pub node_origin: Option<NodeOrigin>,
+}
+
+impl AbsorbedQueuedMeta {
+    pub fn is_empty(&self) -> bool {
+        self.epoch_id.is_none()
+            && self.regen_roots.is_empty()
+            && self.catalogue_stamps.is_empty()
+            && self.node_origin.is_none()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FrozenBatch {
     pub task_id: String,
@@ -137,6 +154,24 @@ pub struct FrozenBatch {
     pub reinit_requested: bool,
     pub regen_roots: Vec<RegenRoot>,
     pub catalogue_stamps: BTreeMap<u32, u32>,
+}
+
+impl FrozenBatch {
+    pub fn apply_frozen_end(&mut self, end_sesno: i32, absorbed: &AbsorbedQueuedMeta) {
+        self.end_sesno = end_sesno;
+        if let Some(epoch_id) = absorbed.epoch_id {
+            self.epoch_id = epoch_id;
+        }
+        if !absorbed.regen_roots.is_empty() {
+            self.regen_roots.extend(absorbed.regen_roots.iter().cloned());
+            self.regen_roots.sort();
+            self.regen_roots.dedup();
+        }
+        crate::control_plane::merge_catalogue_stamps(
+            &mut self.catalogue_stamps,
+            &absorbed.catalogue_stamps,
+        );
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

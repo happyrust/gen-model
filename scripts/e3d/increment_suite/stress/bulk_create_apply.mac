@@ -1,0 +1,39 @@
+-- 登记: S1-stress-bulk-create-delete（CT-S1 / CT-S3 / CT-W10）
+-- 语义: 在空 ZONE /AIOS-SUITE-T7-BULK-Z 下单次 SAVEWORK 新建 500 EQUI + 500 BOX = 1000 个元素（25x20 阵列），压测大窗索引退化、批量入库与 RVM 导出。
+-- expected_net: cancelled | restore 搭档: stress/bulk_create_restore.mac | 前置: stress/setup_bulk.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T7-STRESS-BULK-CREATE-APPLY-ALIVE
+/AIOS-SUITE-T7-BULK-Z
+!bz = !!CE
+!idx = 0
+DO !r FROM 1 TO 25
+  !y = (!r - 1) * 1500
+  DO !c FROM 1 TO 20
+    !idx = !idx + 1
+    !x = 20000 + (!c - 1) * 1500
+    !!CE = !bz
+    NEW EQUI /AIOS-SUITE-T7-BK-EQ$!idx
+    POS E $!x N $!y U 0
+    NEW BOX /AIOS-SUITE-T7-BK-BX$!idx
+    XLEN 600 YLEN 600 ZLEN 600
+    POS E 0 N 0 U 0
+  ENDDO
+ENDDO
+/AIOS-SUITE-T7-BK-EQ1
+Q REF
+Q NAME
+/AIOS-SUITE-T7-BK-BX1
+Q REF
+Q NAME
+/AIOS-SUITE-T7-BK-EQ250
+Q REF
+Q NAME
+/AIOS-SUITE-T7-BK-EQ500
+Q REF
+Q NAME
+/AIOS-SUITE-T7-BK-BX500
+Q REF
+Q NAME
+SAVEWORK 'AIOS suite T7 stress/bulk_create apply: 500 EQUI + 500 BOX created in one window'
+$P SUITE-T7-STRESS-BULK-CREATE-APPLY-DONE
+ALPHA LOG END

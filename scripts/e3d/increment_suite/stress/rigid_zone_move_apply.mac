@@ -1,0 +1,23 @@
+-- 登记: D10-stress-rigid-zone-move（CT-D10 / CT-A3）
+-- 语义: 仅平移包含 320 台 EQUI x (BOX + CYLI)（960 元素）的顶层 ZONE BY E 2000 WRT /*，压测刚体前移快路径（零 CSG 重算）大扇出位姿更新。
+-- expected_net: modified | restore 搭档: stress/rigid_zone_move_restore.mac | 前置: stress/setup_rigid_attr.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T7-STRESS-RIGID-MOVE-APPLY-ALIVE
+/AIOS-SUITE-T7-RIGID-Z
+Q REF
+Q NAME
+Q POS WRT /*
+/AIOS-SUITE-T7-RG-BX1
+Q POS WRT /*
+/AIOS-SUITE-T7-RG-BX320
+Q POS WRT /*
+/AIOS-SUITE-T7-RIGID-Z
+BY E 2000 WRT /*
+Q POS WRT /*
+/AIOS-SUITE-T7-RG-BX1
+Q POS WRT /*
+/AIOS-SUITE-T7-RG-BX320
+Q POS WRT /*
+SAVEWORK 'AIOS suite T7 stress/rigid_zone_move apply: ZONE (320 EQUI / 640 prims) BY E 2000'
+$P SUITE-T7-STRESS-RIGID-MOVE-APPLY-DONE
+ALPHA LOG END

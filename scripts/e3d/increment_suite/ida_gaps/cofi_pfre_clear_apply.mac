@@ -1,0 +1,22 @@
+-- 登记: D5-cofi-pfre-clear（CT-D5 / CT-D3 / CT-A6 / CT-A7；Core3D EVALRF 0x1022DCAC + Wave 2 Base-side 清空读回 + Wave 3 CFRA）
+-- 语义: 将 CMPF1 的引用数组 CFRA 从 [COFI1, COFI2] 缩减为 [COFI1] 并清空 COFI2.PFRE =0/0，验证断链双方与 DbRefArray 属性对拍。
+-- expected_net: modified | restore 搭档: ida_gaps/cofi_pfre_clear_restore.mac | 前置: ida_gaps/setup_p6.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-COFI-PFRE-CLEAR-APPLY-ALIVE
+/AIOS-SUITE-T5-P6-CMPF1
+Q REF
+Q NAME
+Q TYPE
+Q CFRA
+CFRA /AIOS-SUITE-T5-P6-COFI1
+Q CFRA
+/AIOS-SUITE-T5-P6-COFI2
+Q REF
+Q NAME
+Q TYPE
+Q PFRE
+PFRE =0/0
+Q PFRE
+SAVEWORK 'AIOS suite T5 ida_gaps/cofi_pfre_clear apply: shrink CMPF1.CFRA and clear COFI2.PFRE'
+$P SUITE-T5-COFI-PFRE-CLEAR-APPLY-DONE
+ALPHA LOG END

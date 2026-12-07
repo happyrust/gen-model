@@ -427,7 +427,7 @@ impl ModelHarness {
                 let queued_was_reinit = before_queue.iter().any(|r| {
                     r.dbnum == db.dbnum() && r.state == "queued" && r.intent == "reinitialize"
                 });
-                let _effects = self.plane.record_frozen_end(db.dbnum(), new_end, None);
+                let (_absorbed, _effects) = self.plane.record_frozen_end(db.dbnum(), new_end, None);
                 if queued_was_reinit {
                     let still_has_reinit = self.plane.snapshot().iter().any(|r| {
                         r.dbnum == db.dbnum() && r.state == "queued" && r.intent == "reinitialize"
@@ -700,6 +700,8 @@ fn bmc_phase_barrier_and_epoch_isolation() {
                     hold: false,
                 });
                 if snap.iter().any(|r| r.dbnum == db.dbnum() && r.state == "running") {
+                    acts.push(Action::RecordFrozenEnd { db, new_end: 1 });
+                    acts.push(Action::RecordFrozenEnd { db, new_end: 2 });
                     acts.push(Action::Finish(db));
                 }
             }
@@ -755,6 +757,10 @@ fn bmc_reinitialize_intent_survives_overlap() {
             if snap.iter().any(|r| r.dbnum == DESI_DB && r.state == "running") {
                 acts.push(Action::RecordFrozenEnd {
                     db: DbTarget::Desi,
+                    new_end: 1,
+                });
+                acts.push(Action::RecordFrozenEnd {
+                    db: DbTarget::Desi,
                     new_end: 2,
                 });
                 acts.push(Action::Finish(DbTarget::Desi));
@@ -769,7 +775,6 @@ fn bmc_reinitialize_intent_survives_overlap() {
 }
 
 #[test]
-#[ignore = "open formal finding; run with -- --include-ignored"]
 fn bmc_model_ready_safety_under_full_model_inflight() {
     run_bmc(
         "bmc_model_ready_safety_under_full_model_inflight",
@@ -824,7 +829,6 @@ fn bmc_model_ready_safety_under_full_model_inflight() {
 }
 
 #[test]
-#[ignore = "open formal finding; run with -- --include-ignored"]
 fn bmc_whole_phase_blocker_preserves_earlier_phase() {
     run_bmc(
         "bmc_whole_phase_blocker_preserves_earlier_phase",
@@ -880,7 +884,6 @@ fn bmc_whole_phase_blocker_preserves_earlier_phase() {
 }
 
 #[test]
-#[ignore = "open formal finding; run with -- --include-ignored"]
 fn bmc_retire_covered_window_keeps_phase_in_sync() {
     run_bmc(
         "bmc_retire_covered_window_keeps_phase_in_sync",

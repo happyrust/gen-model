@@ -141,6 +141,8 @@ fn fixture_sources(regenerate: &[u32], closure: &[u32]) -> WindowRootSources {
         removed_units: Vec::new(),
         changes: Default::default(),
         cache_stamp_refnos: BTreeSet::new(),
+        type_changed_base_room_nouns: Vec::new(),
+        panel_descendant_room_changes: Vec::new(),
         timings: Default::default(),
     }
 }
@@ -651,6 +653,8 @@ impl Site {
             removed_units: Vec::new(),
             changes: Default::default(),
             cache_stamp_refnos: BTreeSet::new(),
+            type_changed_base_room_nouns: Vec::new(),
+            panel_descendant_room_changes: Vec::new(),
             timings: Default::default(),
         };
         sources.cable_endpoint.enabled = true;

@@ -1,0 +1,25 @@
+-- 登记: D5-cmpf-cofi-cfra-pfre-move（CT-D5 / CT-D3 / CT-D10 / CT-A3 / CT-A6 / CT-A7；Core3D ADSTCH 0x1022D774 + Wave 2）
+-- 语义: 仅平移含 FLOOR->CMPF1(CFRA->COFI1/COFI2) 的容器 STRU FLR-ST（BY E 500 WRT /*），不触碰对端根 PN-ST/PANE2；
+--   验证容器位姿漂移沿 XTREE 展开并经 CMPF.CFRA <-> COFI.PFRE 级联对端宿主重算，同时验证刚体排除。
+-- expected_net: modified | restore 搭档: ida_gaps/cmpf_cofi_move_restore.mac | 前置: ida_gaps/setup_p6.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-CMPF-COFI-MOVE-APPLY-ALIVE
+/AIOS-SUITE-T5-P6-FLR-ST
+Q REF
+Q NAME
+Q TYPE
+Q POS WRT /*
+BY E 500 WRT /*
+Q POS WRT /*
+/AIOS-SUITE-T5-P6-CMPF1
+Q REF
+Q CFRA
+/AIOS-SUITE-T5-P6-COFI1
+Q REF
+Q PFRE
+/AIOS-SUITE-T5-P6-COFI2
+Q REF
+Q PFRE
+SAVEWORK 'AIOS suite T5 ida_gaps/cmpf_cofi_move apply: STRU FLR-ST BY E 500'
+$P SUITE-T5-CMPF-COFI-MOVE-APPLY-DONE
+ALPHA LOG END

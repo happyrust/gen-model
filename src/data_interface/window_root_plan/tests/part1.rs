@@ -35,7 +35,7 @@ fn cable_endpoint_degradation_propagates_to_impact_and_unreadable_members_count(
         .unreadable_members
         .insert(250170, "locked".into());
 
-    let combined_cable_only = combine_cascade_degraded_reasons(&clean_design, &failed_cable)
+    let combined_cable_only = combine_cascade_degraded_reasons(&clean_design, &failed_cable, &[], &[])
         .expect("C8 失败必须触发整窗退化");
     assert!(
         combined_cable_only.contains("T 端引擎")
@@ -45,7 +45,7 @@ fn cable_endpoint_degradation_propagates_to_impact_and_unreadable_members_count(
 
     let mut degraded_design = DesignReferenceCascade::default();
     degraded_design.degraded = Some("P4 超预算".into());
-    let combined_both = combine_cascade_degraded_reasons(&degraded_design, &failed_cable)
+    let combined_both = combine_cascade_degraded_reasons(&degraded_design, &failed_cable, &[], &[])
         .expect("P4 + C8 双退化应拼接原因");
     assert!(
         combined_both.starts_with("P4 超预算；") && combined_both.contains("T 端引擎"),
@@ -806,6 +806,94 @@ fn root_set_cache_needs_the_same_session_scope_and_index_shape() {
     assert!(cached_root_set(dbnum + 1, file, 7, &unit_types, &index).is_none());
 }
 
+#[test]
+fn root_set_cache_retains_recent_sessions_per_file_and_evicts_past_cap() {
+    let file = Path::new("issue462-multi-sesno-cache-test");
+    let dbnum = 68_000_002;
+    let index = SourceIndex {
+        db_type: "DESI".to_string(),
+        dbnum,
+        roots: vec![RefNo::new(1, 1)],
+        owners: Arc::new(BTreeMap::from([((1, 10), RefNo::new(1, 1))])),
+        locations: Arc::new(BTreeMap::new()),
+        noun_hashes: Arc::new(HashMap::new()),
+    };
+    let unit_types = vec!["EQUI".to_string()];
+    let r726 = Arc::new(vec![root(726, "EQUI", GenerationRootKind::DeliveryUnit)]);
+    let r727 = Arc::new(vec![root(727, "EQUI", GenerationRootKind::DeliveryUnit)]);
+    let r728 = Arc::new(vec![root(728, "EQUI", GenerationRootKind::DeliveryUnit)]);
+    let r729 = Arc::new(vec![root(729, "EQUI", GenerationRootKind::DeliveryUnit)]);
+    let r730 = Arc::new(vec![root(730, "EQUI", GenerationRootKind::DeliveryUnit)]);
+
+    remember_root_set(dbnum, file, 726, &unit_types, &index, r726.clone());
+    remember_root_set(dbnum, file, 727, &unit_types, &index, r727.clone());
+    // Must still hit 726 when 727 failed freeze verify and retries 726 -> 728.
+    assert_eq!(cached_root_set(dbnum, file, 726, &unit_types, &index), Some(r726.clone()));
+    assert_eq!(cached_root_set(dbnum, file, 727, &unit_types, &index), Some(r727));
+
+    remember_root_set(dbnum, file, 728, &unit_types, &index, r728);
+    remember_root_set(dbnum, file, 729, &unit_types, &index, r729);
+    // Cap is 4; inserting 730 must evict the oldest (726) while keeping 727..=730.
+    remember_root_set(dbnum, file, 730, &unit_types, &index, r730.clone());
+    assert!(cached_root_set(dbnum, file, 726, &unit_types, &index).is_none());
+    assert_eq!(cached_root_set(dbnum, file, 730, &unit_types, &index), Some(r730));
+}
+
+#[test]
+fn persisted_root_set_cache_round_trips_validates_shape_and_prunes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_dir = dir.path().join("project");
+    std::fs::create_dir_all(&db_dir).expect("mkdir");
+    let db_file = db_dir.join("ams7997_0001");
+    std::fs::write(&db_file, b"seed-bytes-v1").expect("write mock db");
+    let cache_dir = dir.path().join("root_set_cache");
+
+    let dbnum = 7997;
+    let index = SourceIndex {
+        db_type: "DESI".to_string(),
+        dbnum,
+        roots: vec![RefNo::new(16189, 0)],
+        owners: Arc::new(BTreeMap::from([((1, 10), RefNo::new(16189, 0))])),
+        locations: Arc::new(BTreeMap::new()),
+        noun_hashes: Arc::new(HashMap::new()),
+    };
+    let unit_types = vec!["EQUI".to_string(), "BRAN".to_string()];
+    let roots = vec![
+        root(10, "EQUI", GenerationRootKind::DeliveryUnit),
+        root(20, "PIPE", GenerationRootKind::Normal),
+    ];
+
+    for ses in [440_u32, 441, 442, 443, 444] {
+        save_persisted_root_set_in_dir(&cache_dir, dbnum, &db_file, ses, &unit_types, &index, &roots);
+    }
+
+    // Pruned to 4 files (440 dropped, 441..=444 retained).
+    assert!(!root_set_disk_path(&cache_dir, dbnum, 440).exists());
+    assert!(root_set_disk_path(&cache_dir, dbnum, 444).exists());
+
+    let loaded = load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &index)
+        .expect("must load matching persisted root set");
+    assert_eq!(loaded.as_ref(), &roots);
+
+    // Appending newer session bytes to the same file keeps historical session valid.
+    std::fs::write(&db_file, b"seed-bytes-v1-plus-new-session").expect("append mock db");
+    let loaded_after_append =
+        load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &index)
+            .expect("append-only session growth must keep cached historical sesno");
+    assert_eq!(loaded_after_append.as_ref(), &roots);
+
+    // Mismatched unit_types, owners_len, locations digest, or shrunken file must miss fail-closed.
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &["EQUI".into()], &index).is_none());
+    let mut wider = index.clone();
+    wider.owners = Arc::new(BTreeMap::from([((1, 10), RefNo::new(16189, 0)), ((1, 11), RefNo::new(16189, 0))]));
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &wider).is_none());
+    let mut rewritten = index.clone();
+    rewritten.locations = Arc::new(BTreeMap::from([((1, 10), (99, 12))]));
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &rewritten).is_none());
+    std::fs::write(&db_file, b"short").expect("truncate file");
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &index).is_none());
+}
+
 /// （C2 / C8 / P4）的目标根时，`impact.touched.difference(&direct)` 会把它漏掉；`WindowRootSources::rigid_motion`
 #[test]
 fn rigid_motion_excludes_cascaded_roots_even_when_also_directly_touched() {
@@ -844,6 +932,8 @@ fn rigid_motion_excludes_cascaded_roots_even_when_also_directly_touched() {
         design_reference: Default::default(),
         changes: Default::default(),
         cache_stamp_refnos: BTreeSet::new(),
+        type_changed_base_room_nouns: Vec::new(),
+        panel_descendant_room_changes: Vec::new(),
         timings: Default::default(),
         rigid: RigidMotionSources {
             enabled: true,
@@ -970,6 +1060,8 @@ fn unit_publish_cascade_targets_are_the_regen_roots_some_open_cascade_points_at(
         design_reference: Default::default(),
         changes: Default::default(),
         cache_stamp_refnos: BTreeSet::new(),
+        type_changed_base_room_nouns: Vec::new(),
+        panel_descendant_room_changes: Vec::new(),
         timings: Default::default(),
         rigid: Default::default(),
         removed_units: Vec::new(),
@@ -1045,6 +1137,8 @@ fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() 
         design_reference: Default::default(),
         changes: Default::default(),
         cache_stamp_refnos: BTreeSet::new(),
+        type_changed_base_room_nouns: Vec::new(),
+        panel_descendant_room_changes: Vec::new(),
         timings: Default::default(),
         rigid: Default::default(),
         removed_units: Vec::new(),
@@ -1612,6 +1706,274 @@ fn subtree_exclusion_rejects_host_cutters_wall_datum_frames_and_cross_boundary_j
 }
 
 #[test]
+fn subtree_exclusion_rejects_sctn_joints_cofi_and_fitting_host_cutters() {
+    let anchor = RefNo::new(24381, 100);
+    let chain = |nouns: &[(u32, &str)]| -> Vec<(RefnoEnum, String)> {
+        nouns
+            .iter()
+            .map(|(word1, noun)| (refno_from_e3d(RefNo::new(24381, *word1)), noun.to_string()))
+            .collect()
+    };
+    let facts_with = |extra: &[RefNo]| {
+        let mut facts = AnchorSubtreeFacts::default();
+        facts.inside.insert((anchor.word0, anchor.word1));
+        for refno in extra {
+            facts.inside.insert((refno.word0, refno.word1));
+        }
+        facts
+    };
+    let frame = chain(&[(204, "STRU"), (205, "SITE")]);
+    let sctn = RefNo::new(24381, 400);
+    let sjoi = RefNo::new(24381, 401);
+    let pjoi = RefNo::new(24381, 402);
+
+    let mut sctn_leaving = facts_with(&[sctn]);
+    sctn_leaving.beam_joints.push((sctn, "JOIS", sjoi));
+    let reason = anchor_subtree_exclusion(anchor, &frame, &sctn_leaving).unwrap_err();
+    assert!(reason.contains("structural connection") && reason.contains("JOIS"), "{reason}");
+
+    let mut sjoi_leaving = facts_with(&[sjoi]);
+    sjoi_leaving.joint_consumers.push((sjoi, sctn));
+    let reason = anchor_subtree_exclusion(anchor, &frame, &sjoi_leaving).unwrap_err();
+    assert!(reason.contains("structural connection"), "{reason}");
+
+    let mut pjoi_leaving = facts_with(&[pjoi]);
+    pjoi_leaving.joint_consumers.push((pjoi, sctn));
+    let reason = anchor_subtree_exclusion(anchor, &frame, &pjoi_leaving).unwrap_err();
+    assert!(reason.contains("structural connection"), "{reason}");
+
+    let mut sctn_closed = facts_with(&[sctn, sjoi, pjoi]);
+    sctn_closed.beam_joints.push((sctn, "JOIS", sjoi));
+    sctn_closed.beam_joints.push((sctn, "JOIE", pjoi));
+    sctn_closed.joint_consumers.push((sjoi, sctn));
+    sctn_closed.joint_consumers.push((pjoi, sctn));
+    assert_eq!(anchor_subtree_exclusion(anchor, &frame, &sctn_closed), Ok(()));
+
+    let cmpf = RefNo::new(24381, 500);
+    let cofi = RefNo::new(24381, 501);
+    let mut cmpf_leaving = facts_with(&[cmpf]);
+    cmpf_leaving.cofi_links.push((cmpf, "CFRA", cofi));
+    let reason = anchor_subtree_exclusion(anchor, &frame, &cmpf_leaving).unwrap_err();
+    assert!(reason.contains("structural connection") && reason.contains("CFRA"), "{reason}");
+
+    let mut cofi_closed = facts_with(&[cmpf, cofi]);
+    cofi_closed.cofi_links.push((cmpf, "CFRA", cofi));
+    cofi_closed.cofi_links.push((cofi, "PFRE", cmpf));
+    assert_eq!(anchor_subtree_exclusion(anchor, &frame, &cofi_closed), Ok(()));
+
+    for (cutter_noun, host_noun) in [
+        ("FITT", "STWALL"),
+        ("CMFI", "STWALL"),
+        ("SBFI", "STWALL"),
+        ("PFIT", "FLOOR"),
+        ("CMPF", "FLOOR"),
+        ("SBFI", "FLOOR"),
+        ("COFI", "FLOOR"),
+    ] {
+        let mut cutter = facts_with(&[]);
+        cutter.fitting_cutters.push((anchor, cutter_noun, host_noun));
+        let under_host = chain(&[(201, host_noun), (204, "STRU")]);
+        let reason = anchor_subtree_exclusion(anchor, &under_host, &cutter).unwrap_err();
+        assert!(reason.contains(host_noun), "{cutter_noun} under {host_noun}: {reason}");
+        assert_eq!(anchor_subtree_exclusion(anchor, &frame, &cutter), Ok(()));
+    }
+}
+
+#[test]
+fn anchor_subtree_facts_extracts_sctn_joints_cofi_links_and_fitting_cutters() {
+    use e3d_attlib::db1_hash;
+    use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+    use e3d_io::record::descriptor::DescriptorValue;
+    use e3d_io::record::template::TemplateProvider;
+    use e3d_io::record::text::TextFormat;
+    use e3d_io::write::RecordDraft;
+    use e3d_io::write::record::pack_offset;
+
+    const SOURCE_DB: u32 = 8000;
+    const PAGE_WORDS: usize = 1024;
+    const PAGE_BYTES: usize = PAGE_WORDS * 4;
+    let rref = |n: u32| RefNo::new(SOURCE_DB | (1 << 13), n);
+    let put = |page: &mut [u8], offset: usize, value: u32| {
+        page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    };
+    let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+    let mut provider =
+        TemplateProvider::open(binaries.join("desvir.dat"), Some(db1_hash("DESI"))).expect("DESI template");
+
+    let mut drafts = Vec::new();
+    let mut draft_of = |n: u32, noun: &str, owner: RefNo, members: &[u32], attrs: &[(&str, DescriptorValue)]| {
+        let template = provider.template_for(db1_hash(noun)).unwrap().unwrap();
+        let mut d = RecordDraft::from_template(rref(n), owner, template).unwrap();
+        for &m in members {
+            d.push_member(rref(m));
+        }
+        for (attr, value) in attrs {
+            d.set_attribute(template, db1_hash(attr), value, TextFormat::Detect).unwrap();
+        }
+        d
+    };
+
+    drafts.push(draft_of(1, "WORL", RefNo::new(0, 0), &[10, 20, 30, 40, 41, 50, 51], &[]));
+    drafts.push(draft_of(2, "DBMETA", RefNo::new(0, 0), &[3], &[]));
+    drafts.push(draft_of(3, "DBMDAT", rref(2), &[], &[]));
+    drafts.push(draft_of(4, "MNUM", RefNo::new(0, 0), &[], &[]));
+
+    drafts.push(draft_of(
+        10,
+        "SCTN",
+        rref(1),
+        &[22],
+        &[
+            ("JOIS", DescriptorValue::RefNo(rref(20))),
+            ("JOIE", DescriptorValue::RefNo(rref(21))),
+        ],
+    ));
+    drafts.push(draft_of(
+        20,
+        "SJOI",
+        rref(1),
+        &[],
+        &[("CREF", DescriptorValue::RefNo(rref(10)))],
+    ));
+    drafts.push(draft_of(
+        21,
+        "PJOI",
+        rref(1),
+        &[],
+        &[("CREF", DescriptorValue::RefNo(rref(10)))],
+    ));
+    drafts.push(draft_of(22, "FITT", rref(10), &[], &[]));
+    drafts.push(draft_of(
+        30,
+        "CMPF",
+        rref(1),
+        &[],
+        &[("CFRA", DescriptorValue::RefNoArray(vec![rref(40)]))],
+    ));
+    drafts.push(draft_of(
+        40,
+        "COFI",
+        rref(1),
+        &[],
+        &[("PFRE", DescriptorValue::RefNo(rref(30)))],
+    ));
+    drafts.push(draft_of(
+        41,
+        "COFI",
+        rref(1),
+        &[],
+        &[("PFRE", DescriptorValue::RefNo(rref(40)))],
+    ));
+    drafts.push(draft_of(
+        50,
+        "GENSEC",
+        rref(1),
+        &[],
+        &[("JOIS", DescriptorValue::RefNo(rref(51)))],
+    ));
+    drafts.push(draft_of(
+        51,
+        "PJOI",
+        rref(1),
+        &[],
+        &[("CREF", DescriptorValue::RefNo(rref(50)))],
+    ));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_file = dir.path().join("ams8000_0001");
+    let count = drafts.len();
+    let mut pages = vec![vec![0u8; PAGE_BYTES]; 3 + count];
+    for (offset, value) in [
+        (0x08, SOURCE_DB),
+        (0x20, db1_hash("DESI")),
+        (0x28, 1),
+        (0x2c, 1),
+        (0x30, 1),
+        (0x34, PAGE_WORDS as u32),
+        (0x38, rref(1).word0),
+        (0x3c, rref(1).word1),
+        (0x154, 1),
+    ] {
+        put(&mut pages[0], offset, value);
+    }
+    for (offset, value) in [
+        (0, 3),
+        (4, u32::MAX),
+        (0x0c, 1),
+        (0x10, u32::MAX),
+        (0x14, (pages.len() - 1) as u32),
+        (0x18, 1),
+        (0x1c, 2),
+        (0x20, 1),
+    ] {
+        put(&mut pages[1], offset, value);
+    }
+    let free = PAGE_WORDS - 7 - count * 4;
+    for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32]
+        .into_iter()
+        .enumerate()
+    {
+        put(&mut pages[2], i * 4, value);
+    }
+    for (i, draft) in drafts.into_iter().enumerate() {
+        let page = 3 + i;
+        put(&mut pages[page], 0, 7);
+        let placed = draft.encode(page as u32, 10, 1);
+        pages[page][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+        for (j, value) in [
+            placed.refno.word0,
+            placed.refno.word1,
+            page as u32,
+            pack_offset(10, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(&mut pages[2], (7 + i * 4 + j) * 4, value);
+        }
+    }
+    std::fs::write(&db_file, pages.concat()).expect("write session 1");
+
+    let set = Arc::new(DbSet::with_attlib_file(binaries.join("attlib.dat")).expect("attlib"));
+    set.add_db(DbFilePin {
+        file: db_file.clone(),
+        template: template_file_for(&binaries, "DESI").expect("DESI template"),
+        db_type: Some("DESI".into()),
+        sesno: Some(1),
+    })
+    .expect("pin DESI");
+
+    let sctn_facts = anchor_subtree_facts(&set, rref(10)).expect("sctn facts");
+    assert!(sctn_facts.beam_joints.contains(&(rref(10), "JOIS", rref(20))), "{sctn_facts:?}");
+    assert!(sctn_facts.beam_joints.contains(&(rref(10), "JOIE", rref(21))), "{sctn_facts:?}");
+    assert!(sctn_facts.fitting_cutters.contains(&(rref(22), "FITT", "STWALL")), "{sctn_facts:?}");
+
+    let sjoi_facts = anchor_subtree_facts(&set, rref(20)).expect("sjoi facts");
+    assert_eq!(sjoi_facts.joint_consumers, vec![(rref(20), rref(10))]);
+
+    let pjoi_facts = anchor_subtree_facts(&set, rref(21)).expect("pjoi facts");
+    assert_eq!(pjoi_facts.joint_consumers, vec![(rref(21), rref(10))]);
+
+    let cmpf_facts = anchor_subtree_facts(&set, rref(30)).expect("cmpf facts");
+    assert_eq!(cmpf_facts.cofi_links, vec![(rref(30), "CFRA", rref(40))]);
+    assert!(cmpf_facts.fitting_cutters.contains(&(rref(30), "CMPF", "FLOOR")), "{cmpf_facts:?}");
+
+    let cofi_facts = anchor_subtree_facts(&set, rref(40)).expect("cofi facts");
+    assert_eq!(cofi_facts.cofi_links, vec![(rref(40), "PFRE", rref(30))]);
+    assert!(cofi_facts.fitting_cutters.contains(&(rref(40), "COFI", "FLOOR")), "{cofi_facts:?}");
+
+    let cofi_chain_facts = anchor_subtree_facts(&set, rref(41)).expect("2-hop cofi facts");
+    assert!(cofi_chain_facts.cofi_links.contains(&(rref(41), "PFRE", rref(40))), "{cofi_chain_facts:?}");
+    assert!(cofi_chain_facts.cofi_links.contains(&(rref(41), "PFRE", rref(30))), "{cofi_chain_facts:?}");
+
+    let gensec_facts = anchor_subtree_facts(&set, rref(50)).expect("gensec pjoi facts");
+    assert!(gensec_facts.beam_joints.contains(&(rref(50), "JOIS", rref(51))), "{gensec_facts:?}");
+
+    let gensec_pjoi_facts = anchor_subtree_facts(&set, rref(51)).expect("pjoi gensec consumer");
+    assert_eq!(gensec_pjoi_facts.joint_consumers, vec![(rref(51), rref(50))]);
+}
+
+#[test]
 fn effective_increment_planner_has_no_legacy_read_route() {
     let source = include_str!("../../window_root_plan.rs");
     let dispatch = source
@@ -1624,5 +1986,413 @@ fn effective_increment_planner_has_no_legacy_read_route() {
     assert!(dispatch.contains("db_type.eq_ignore_ascii_case(\"DESI\")"));
     assert!(dispatch.contains("db_type.eq_ignore_ascii_case(\"CATA\")"));
     assert!(dispatch.contains("Ok(ModelUpdatePlan::default())"));
+}
+
+#[test]
+fn derived_stale_unreadable_degrades_window_impact() {
+    use crate::data_interface::cable_endpoint::CableEndpointCascade;
+    use crate::data_interface::reverse_reference::DesignReferenceCascade;
+
+    let design = DesignReferenceCascade::default();
+    let cable = CableEndpointCascade::default();
+    assert_eq!(combine_cascade_degraded_reasons(&design, &cable, &[], &[]), None);
+
+    let incidents = vec![e3d_model::pipeline::Incident {
+        refno: "24384/12".into(),
+        noun: "BRAN".into(),
+        detail: "unreadable base leave/arrive".into(),
+    }];
+    let combined = combine_cascade_degraded_reasons(&design, &cable, &incidents, &[])
+        .expect("derived_stale_unreadable must degrade window");
+    assert!(
+        combined.contains("derived_stale_unreadable=1") && combined.contains("BRAN 24384/12"),
+        "{combined}"
+    );
+
+    let mut impact = WindowImpact {
+        closure_complete: true,
+        ..Default::default()
+    };
+    impact.cascade_degraded = Some(combined);
+    let reason = impact.degraded_reason().expect("WindowImpact must report degraded");
+    assert!(reason.contains("derived_stale_unreadable=1"), "{reason}");
+}
+
+#[test]
+fn reconcile_uncovered_removed_units_protects_live_roots_degrades_unknown_and_cleans_orphans() {
+    // Case 1: 已删 BOX (26481) 的 S 端父根 EQUI (26480) 在 roots_t 中存活（原在 advance/lazy），
+    // 不得下发 DeleteCleanup，应将其提升进 regen 并从 advance / lazy 移除。
+    let mut plan = WindowRootPlan {
+        advance: vec![r(26480), r(99)],
+        lazy: vec![root(500, "BRAN", GenerationRootKind::DeliveryUnit)],
+        ..Default::default()
+    };
+    let roots_t = vec![
+        root(26480, "EQUI", GenerationRootKind::DeliveryUnit),
+        root(500, "BRAN", GenerationRootKind::DeliveryUnit),
+        root(99, "EQUI", GenerationRootKind::DeliveryUnit),
+    ];
+    let roots_s = vec![persisted(26480, "EQUI"), persisted(99, "EQUI")];
+    let removed_live = vec![
+        removed(26481, "BOX", &[26480, 24775]),
+        removed(501, "FTUB", &[500, 24775]),
+    ];
+    let gap = uncovered_removed_units(&removed_live, &plan.delete, &plan.regen);
+    let res = reconcile_uncovered_removed_units(&mut plan, &roots_t, &roots_s, &gap, &removed_live);
+    assert_eq!(res.promoted_live_roots, vec![r(26480), r(500)]);
+    assert!(res.scheduled_orphan_deletes.is_empty());
+    assert!(res.degraded_unknown_ancestry.is_empty());
+    assert!(plan.delete.is_empty(), "存活父根下的子件绝不能送入 DeleteCleanup");
+    assert_eq!(ids(&plan.regen), vec![r(26480), r(500)]);
+    assert_eq!(plan.advance, vec![r(99)]);
+    assert!(plan.lazy.is_empty());
+
+    // Case 2: ancestors_s 为空（属主链读挂），不得盲删，必须降级整窗并保留安全推进屏障。
+    let mut plan_unknown = WindowRootPlan {
+        advance: vec![r(99)],
+        ..Default::default()
+    };
+    let removed_unknown = vec![removed(888, "BOX", &[])];
+    let gap_unknown = uncovered_removed_units(&removed_unknown, &plan_unknown.delete, &plan_unknown.regen);
+    let res_unknown = reconcile_uncovered_removed_units(
+        &mut plan_unknown,
+        &roots_t,
+        &roots_s,
+        &gap_unknown,
+        &removed_unknown,
+    );
+    assert_eq!(res_unknown.degraded_unknown_ancestry, vec![r(888)]);
+    assert!(plan_unknown.delete.is_empty());
+    assert!(plan_unknown.degraded.as_deref().is_some_and(|s| s.contains("unreadable S-side ancestry")));
+    assert!(plan_unknown.advance.is_empty());
+    assert_eq!(ids(&plan_unknown.regen), vec![r(26480), r(99)]);
+
+    // Case 3: ancestors_s 非空且均不在 roots_t（确认属主已亡），安全补发去重后的 DeleteCleanup。
+    let mut plan_orphan = WindowRootPlan {
+        delete: vec![persisted(10, "BRAN")],
+        ..Default::default()
+    };
+    let removed_orphan = vec![
+        removed(10, "BRAN", &[5]),
+        removed(26481, "BOX", &[26480, 24775]),
+    ];
+    let roots_t_dead: Vec<GenerationRoot> = Vec::new();
+    let gap_orphan = uncovered_removed_units(&removed_orphan, &plan_orphan.delete, &plan_orphan.regen);
+    let res_orphan = reconcile_uncovered_removed_units(
+        &mut plan_orphan,
+        &roots_t_dead,
+        &[],
+        &gap_orphan,
+        &removed_orphan,
+    );
+    assert_eq!(res_orphan.scheduled_orphan_deletes, vec![r(26481)]);
+    let res_orphan_again = reconcile_uncovered_removed_units(
+        &mut plan_orphan,
+        &roots_t_dead,
+        &[],
+        &gap_orphan,
+        &removed_orphan,
+    );
+    assert_eq!(res_orphan_again.scheduled_orphan_deletes, vec![r(26481)]);
+    assert_eq!(plan_orphan.delete, vec![persisted(10, "BRAN"), persisted(26481, "BOX")]);
+
+    let items = plan_orphan.work_items(8000, "DESI", 120);
+    let del_targets: Vec<String> = items
+        .into_iter()
+        .filter(|it| it.action == ModelWorkAction::DeleteCleanup)
+        .map(|it| it.target_refno)
+        .collect();
+    assert_eq!(del_targets, vec![r(10).to_pdms_str(), r(26481).to_pdms_str()]);
+}
+
+#[test]
+fn unreadable_plan_notes_degrade_impact_while_foreign_and_cycle_notes_do_not() {
+    use crate::data_interface::cable_endpoint::CableEndpointCascade;
+    use crate::data_interface::reverse_reference::DesignReferenceCascade;
+
+    for readable_fail in [
+        "反向关节级联读挂，关节可能停在旧几何：io",
+        "梁在 target 端读不出，端头负体可能停在旧刀口",
+        "电缆反向引用表打开失败（dbno=8000）",
+        "读取 STAREF/ENDREF 反向引用表失败",
+        "电缆锚点 base 端反向引用查询失败",
+    ] {
+        assert!(is_unreadable_plan_note(readable_fail), "{readable_fail}");
+    }
+    assert!(!is_unreadable_plan_note("关节的 CREF 指到别的库（24385/9），单库窗重建不了"));
+    assert!(!is_unreadable_plan_note("成员表回环（24384/1 子树级联遍历中二次到达），已跳过"));
+
+    let design = DesignReferenceCascade::default();
+    let cable = CableEndpointCascade::default();
+    let benign_notes = vec![
+        e3d_model::pipeline::Incident {
+            refno: "24384/9".into(),
+            noun: "FIXING".into(),
+            detail: "关节的 CREF 指到别的库（24385/9），单库窗重建不了".into(),
+        },
+        e3d_model::pipeline::Incident {
+            refno: "24384/10".into(),
+            noun: "EQUI".into(),
+            detail: "成员表回环，已跳过".into(),
+        },
+    ];
+    assert_eq!(combine_cascade_degraded_reasons(&design, &cable, &[], &benign_notes), None);
+
+    let bad_notes = vec![e3d_model::pipeline::Incident {
+        refno: "24384/15".into(),
+        noun: "PANE".into(),
+        detail: "墙在 target 端读不出".into(),
+    }];
+    let combined = combine_cascade_degraded_reasons(&design, &cable, &[], &bad_notes)
+        .expect("unreadable plan note must degrade window");
+    assert!(combined.contains("plan_notes_unreadable=1") && combined.contains("PANE 24384/15"), "{combined}");
+}
+
+#[test]
+fn find_pane_ancestor_in_index_distinguishes_pane_descendants_from_equi_and_handles_cycles() {
+    let pane_hash = e3d_attlib::db1_hash("PANE");
+    let equi_hash = e3d_attlib::db1_hash("EQUI");
+    let ploo_hash = e3d_attlib::db1_hash("PLOO");
+    let pave_hash = e3d_attlib::db1_hash("PAVE");
+    let nbox_hash = e3d_attlib::db1_hash("NBOX");
+
+    let e3d = |id: u32| refno_to_e3d(r(id));
+    let k = |id: u32| (e3d(id).word0, e3d(id).word1);
+    let idx = crate::fast_model::e3d_model_service::SourceIndex {
+        dbnum: 8000,
+        db_type: "DESI".into(),
+        roots: Vec::new(),
+        owners: Arc::new(BTreeMap::from([
+            (k(1), e3d(1)),
+            (k(10), e3d(1)),
+            (k(11), e3d(10)),
+            (k(12), e3d(11)),
+            (k(20), e3d(1)),
+            (k(21), e3d(20)),
+            // 显式制造 2-node 环以验证深度上限 16 安全终止。
+            (k(30), e3d(31)),
+            (k(31), e3d(30)),
+        ])),
+        locations: Arc::new(BTreeMap::new()),
+        noun_hashes: Arc::new(HashMap::from([
+            (k(10), pane_hash),
+            (k(11), ploo_hash),
+            (k(12), pave_hash),
+            (k(20), equi_hash),
+            (k(21), nbox_hash),
+        ])),
+    };
+
+    assert_eq!(find_pane_ancestor_in_index(&idx, e3d(11), pane_hash), Some(e3d(10)));
+    assert_eq!(find_pane_ancestor_in_index(&idx, e3d(12), pane_hash), Some(e3d(10)));
+    assert_eq!(find_pane_ancestor_in_index(&idx, e3d(21), pane_hash), None);
+    assert_eq!(find_pane_ancestor_in_index(&idx, e3d(30), pane_hash), None);
+}
+
+#[test]
+fn plan_degraded_from_unknown_ancestry_blocks_rigid_motion_and_transform_units() {
+    let roots_t = vec![root(10, "EQUI", GenerationRootKind::DeliveryUnit)];
+    let roots_s = vec![persisted(10, "EQUI")];
+    let settled = BTreeSet::from([r(10)]);
+    let removed_unknown = vec![removed(888, "BOX", &[])];
+    let sources = WindowRootSources {
+        base_sesno: 100,
+        target_sesno: 101,
+        roots_s: roots_s.clone(),
+        roots_t: roots_t.clone(),
+        plan: UpdatePlan {
+            regenerate: BTreeSet::new(),
+            remove: BTreeSet::new(),
+            regenerate_derived: BTreeSet::new(),
+            derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
+            ledger: ChangeLedger::new(),
+            full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
+            report: Default::default(),
+        },
+        closure: AffectedClosure {
+            refnos: BTreeSet::from([(24384, 1), (24384, 10)]),
+            unreadable: Vec::new(),
+        },
+        index_keys: 100,
+        xgeometry_observed: 0,
+        xgeometry_unreadable: 0,
+        nested_roots: 0,
+        duplicate_coverage_elements: 0,
+        structural_connection: Default::default(),
+        cable_endpoint: Default::default(),
+        design_reference: crate::data_interface::reverse_reference::DesignReferenceCascade {
+            enabled: true,
+            ..Default::default()
+        },
+        rigid: RigidMotionSources {
+            enabled: true,
+            candidates: vec![WindowCandidate {
+                refno: r(1),
+                kind: CandidateKind::Anchor {
+                    delta: glam::DMat4::from_translation(glam::DVec3::new(10.0, 0.0, 0.0)),
+                    rigid: Ok(()),
+                },
+                chain_t: Vec::new(),
+                chain_s: Vec::new(),
+            }],
+            root_ancestors_t: BTreeMap::from([(r(10), vec![r(1)])]),
+            notes: Vec::new(),
+        },
+        removed_units: removed_unknown.clone(),
+        changes: Default::default(),
+        cache_stamp_refnos: BTreeSet::new(),
+        type_changed_base_room_nouns: Vec::new(),
+        panel_descendant_room_changes: Vec::new(),
+        timings: Default::default(),
+    };
+    let impact = sources.impact(&roots_s);
+    assert_eq!(impact.degraded_reason(), None);
+
+    let mut plan = plan_window_roots(&roots_t, &roots_s, &impact);
+    let gap = uncovered_removed_units(&sources.removed_units, &plan.delete, &plan.regen);
+    let res = reconcile_uncovered_removed_units(&mut plan, &roots_t, &roots_s, &gap, &removed_unknown);
+    assert_eq!(res.degraded_unknown_ancestry, vec![r(888)]);
+    assert!(plan.degraded.is_some());
+
+    // 未传入 plan.degraded 时基线可走刚体前移（验证构造条件真实触发刚体）。
+    let non_degraded_rigid = sources.rigid_motion(&roots_s, &settled, &impact);
+    assert!(non_degraded_rigid.transform.contains_key(&r(10)));
+
+    // 传入 plan.degraded 后必须全盘拒绝刚体前移，且 transform_units_for 兜底返回空表。
+    let degraded_rigid =
+        sources.rigid_motion_with_degraded(&roots_s, &settled, &impact, plan.degraded.as_deref());
+    assert!(degraded_rigid.transform.is_empty(), "{:?}", degraded_rigid.transform);
+    assert!(
+        degraded_rigid
+            .rejected
+            .iter()
+            .any(|(refno, reason)| *refno == r(10) && reason.contains("unreadable S-side ancestry")),
+        "{:?}",
+        degraded_rigid.rejected
+    );
+    assert!(
+        transform_units_for(&plan, &non_degraded_rigid, 100).is_empty(),
+        "transform_units_for 入口必须在 plan.degraded 为 Some 时兜底清空刚体提示"
+    );
+}
+
+#[test]
+fn stress_plan_window_roots_5000_roots_mixed_churn() {
+    let started = std::time::Instant::now();
+
+    let mut roots_t = Vec::with_capacity(5000);
+    let mut roots_s = Vec::with_capacity(5000);
+    let mut touched_ids = Vec::with_capacity(2500);
+
+    for id in 1..=4000u32 {
+        roots_t.push(root(id, "EQUI", GenerationRootKind::DeliveryUnit));
+        roots_s.push(persisted(id, "EQUI"));
+        if id <= 1500 {
+            touched_ids.push(id);
+        }
+    }
+    for id in 5001..=6000u32 {
+        roots_t.push(root(id, "PIPE", GenerationRootKind::DeliveryUnit));
+        touched_ids.push(id);
+    }
+    for id in 10001..=11000u32 {
+        roots_s.push(persisted(id, "BRAN"));
+    }
+
+    let impact = impact(&touched_ids);
+    let plan = plan_window_roots(&roots_t, &roots_s, &impact);
+
+    assert_eq!(plan.regen.len(), 2500, "1500 modified + 1000 created");
+    assert_eq!(plan.delete.len(), 1000, "1000 persisted missing at target");
+    assert_eq!(plan.advance.len(), 2500, "2500 untouched settled roots");
+    assert!(plan.lazy.is_empty());
+    assert_eq!(plan.degraded, None);
+
+    let mut removed_units = Vec::with_capacity(2000);
+    for idx in 0..1995u32 {
+        let anchor = if idx < 1000 { 10001 + idx } else { 1 + (idx - 1000) };
+        removed_units.push(removed(30000 + idx, "BOX", &[anchor, 999_999]));
+    }
+    for orphan_idx in 0..5u32 {
+        removed_units.push(removed(40000 + orphan_idx, "BOX", &[1501 + orphan_idx]));
+    }
+
+    let gap = uncovered_removed_units(&removed_units, &plan.delete, &plan.regen);
+    let expected_gap: Vec<RefnoEnum> = (0..5u32).map(|i| r(40000 + i)).collect();
+    assert_eq!(gap, expected_gap);
+
+    let items = plan.work_items(8000, "DESI", 999);
+    assert_eq!(items.len(), 3500, "2500 regen + 1000 delete cleanup items");
+
+    let elapsed_ms = started.elapsed().as_millis();
+    assert!(
+        elapsed_ms < 5000,
+        "plan_window_roots 5000-root churn regressed: {elapsed_ms} ms"
+    );
+    println!(
+        "[stress_plan_window_roots_5000_roots_mixed_churn] regen={} delete={} advance={} gap={} elapsed_ms={elapsed_ms}",
+        plan.regen.len(),
+        plan.delete.len(),
+        plan.advance.len(),
+        gap.len(),
+    );
+}
+
+#[test]
+fn stress_nested_root_observation_large_hierarchy() {
+    let started = std::time::Instant::now();
+    let e3d = |id: u32| refno_to_e3d(r(id));
+    let mut roots = Vec::with_capacity(4000);
+    let mut owners = BTreeMap::new();
+
+    let mut next_id = 1u32;
+    for _group in 0..1000u32 {
+        let outer_id = next_id;
+        next_id += 1;
+        roots.push(root(outer_id, "BRAN", GenerationRootKind::DeliveryUnit));
+        owners.insert((e3d(outer_id).word0, e3d(outer_id).word1), e3d(outer_id));
+
+        for _child in 0..3u32 {
+            let child_id = next_id;
+            next_id += 1;
+            roots.push(root(child_id, "AIDTEX", GenerationRootKind::Normal));
+            owners.insert((e3d(child_id).word0, e3d(child_id).word1), e3d(outer_id));
+
+            for _leaf in 0..2u32 {
+                let leaf_id = next_id;
+                next_id += 1;
+                owners.insert((e3d(leaf_id).word0, e3d(leaf_id).word1), e3d(child_id));
+            }
+        }
+        for _direct_leaf in 0..2u32 {
+            let leaf_id = next_id;
+            next_id += 1;
+            owners.insert((e3d(leaf_id).word0, e3d(leaf_id).word1), e3d(outer_id));
+        }
+    }
+
+    let (nested_roots, duplicate_coverage_elements) = nested_root_observation(&roots, &owners);
+    assert_eq!(nested_roots, 3000, "1000 outer * 3 nested AIDTEX roots");
+    assert_eq!(
+        duplicate_coverage_elements, 9000,
+        "1000 outer * (3 nested AIDTEX + 6 leaf elements) = 9000 doubly covered elements"
+    );
+
+    let elapsed_ms = started.elapsed().as_millis();
+    assert!(
+        elapsed_ms < 5000,
+        "nested_root_observation 12k hierarchy regressed: {elapsed_ms} ms"
+    );
+    println!(
+        "[stress_nested_root_observation_large_hierarchy] roots={} owners={} nested_roots={} dup_leaves={} elapsed_ms={elapsed_ms}",
+        roots.len(),
+        owners.len(),
+        nested_roots,
+        duplicate_coverage_elements,
+    );
 }
 

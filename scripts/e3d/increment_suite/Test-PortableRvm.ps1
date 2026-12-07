@@ -126,6 +126,21 @@ elif mode == 'crash_no_report':
     & pwsh -NoProfile -File (Join-Path $suiteDir 'Invoke-PortableRvmVerify.ps1') @common -Report (Join-Path $tmpRoot 'r_del_bad.json') -AllowZeroCompared | Out-Null
     Assert-True ($LASTEXITCODE -eq 1) "M8: Invoke-PortableRvmVerify rejects wide/unsupported under -AllowZeroCompared (got $LASTEXITCODE)"
 
+    $env:MOCK_RVM_MODE = 'pass'
+    $httpLog = Join-Path $tmpRoot 'http_ws.log'
+    $httpArgs = $common.Clone()
+    $httpArgs.Url = 'http://127.0.0.1:19999'
+    & pwsh -NoProfile -File (Join-Path $suiteDir 'Invoke-PortableRvmVerify.ps1') @httpArgs -Report (Join-Path $tmpRoot 'r_http.json') -LogFile $httpLog | Out-Null
+    $httpLogText = Get-Content -LiteralPath $httpLog -Raw -Encoding UTF8
+    Assert-True ($LASTEXITCODE -eq 0 -and $httpLogText.Contains('--url ws://127.0.0.1:19999')) 'Invoke-PortableRvmVerify normalizes http:// to ws:// for rvm_verify' ($httpLogText)
+
+    $httpsLog = Join-Path $tmpRoot 'https_wss.log'
+    $httpsArgs = $common.Clone()
+    $httpsArgs.Url = 'https://127.0.0.1:19443'
+    & pwsh -NoProfile -File (Join-Path $suiteDir 'Invoke-PortableRvmVerify.ps1') @httpsArgs -Report (Join-Path $tmpRoot 'r_https.json') -LogFile $httpsLog | Out-Null
+    $httpsLogText = Get-Content -LiteralPath $httpsLog -Raw -Encoding UTF8
+    Assert-True ($LASTEXITCODE -eq 0 -and $httpsLogText.Contains('--url wss://127.0.0.1:19443')) 'Invoke-PortableRvmVerify normalizes https:// to wss:// for rvm_verify' ($httpsLogText)
+
     & pwsh -NoProfile -File (Join-Path $suiteDir 'Invoke-PortableRvmVerify.ps1') @common -Report (Join-Path $tmpRoot 'r_blind.json') -BlindDelegated | Out-Null
     $bRep = Get-Content -LiteralPath (Join-Path $tmpRoot 'r_blind.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert-True ($LASTEXITCODE -eq 0 -and $bRep.verdict -eq 'blind_delegated') 'Invoke-PortableRvmVerify -BlindDelegated -> exit 0 & blind_delegated'

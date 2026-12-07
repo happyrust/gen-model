@@ -1,0 +1,323 @@
+{
+  "version": 1,
+  "owner": "T5",
+  "topic": "ida-gaps6",
+  "copy": "ams",
+  "mdb": "/ALL",
+  "sites": [
+    "/AIOS-SUITE-T5-P6",
+    "/AIOS-SUITE-T5-P6-BB1"
+  ],
+  "setup": [
+    "ida_gaps/setup_p6.mac"
+  ],
+  "teardown": [
+    "ida_gaps/teardown_p6.mac"
+  ],
+  "description": "第七批逆向缺口与 Wave 1/2/3 模型修复专项覆盖（4 例零目录 Wave 1 + 3 例目录增强 Wave 3，共 7 例 + 2 组 CT-W2 并窗）：结合 Core3D.dll（descases/VDESR1 0x101F27F2、EVALAT 0x1022C679、change/ADSTCH 0x1022D774、EVALRF 0x1022DCAC、descases/VDESDL 0x101F1B24）与 gen-model Wave 1/2 源码核对，补齐 FLRCOV 重排、AIDARC/AIDCIR 与 baked 3D line 退 regen、FLOOR->CMPF(TMPL/NBOX) 与 STWALL(SPRE)->FITT(DELP=0) 宿主切刀、CMPF(SBFI).CFRA<->PANE2/PANE3.COFI.PFRE 跨根容器漂移与断链清空读回、以及 FIXING 空子件触发 VDESDL 自动删宿主（attr_only）场景。",
+  "cases": [
+    {
+      "id": "S6-flrcov-reorder",
+      "situation": "用户在 BBLOCK->BLEVEL->ROOM->DETGRP->FLRCOV 下仅执行 REORDER FL2 BEFORE FL1 纯换序，不增删 FLRLAY 成员也不改厚度，然后保存；再 REORDER FL1 BEFORE FL2 复原并保存。",
+      "change_types": [
+        "CT-S6",
+        "CT-D2"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "ida_gaps/flrcov_reorder_apply.mac",
+      "restore": "ida_gaps/flrcov_reorder_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T5-P6-FC1（FLRCOV）成员顺序：FL1 -> FL2 互换为 FL2 -> FL1（MembersChanged 纯换序）"
+        ],
+        "rebuild": [
+          "/AIOS-SUITE-T5-P6-RM1 / /AIOS-SUITE-T5-P6-DG1（FLRCOV 属 Core3D VDESR1 0x101F27F2 除 BRAN 外唯一重排特判容器，拒绝刚体并走 regen）"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T5-P6-CTRL-EQ"
+        ],
+        "geometry": "预期铺层重排后按新成员序重建并保持还原后 0.00 mm 差异，验证 VDESR1 双名词覆盖。",
+        "why": "Core3D.dll descases/VDESR1（0x101F27F2）除 BRAN(808220) 外仅特判 FLRCOV(324251511) 重算属主，补齐此前 0 用例空白。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "ida-bridge Core3D.dll::descases/VDESR1 0x101F27F2（suite 宏对与 portable 条目已就绪待真机跑）"
+    },
+    {
+      "id": "D2-aidarc-aidcir-move",
+      "situation": "用户在 AIDGRO 下同时将 P23 辅助弧 AIDARC 平移 BY E 500 WRT /* 并修改 AIDCIR 半径 RADI 400 -> 600 后保存；随后 BY W 500 与 RADI 400 还原并保存。",
+      "change_types": [
+        "CT-D2",
+        "CT-A3",
+        "CT-A4"
+      ],
+      "tickets": [
+        "gen-model#330",
+        "gen-model#328"
+      ],
+      "apply": "ida_gaps/aidarc_aidcir_move_apply.mac",
+      "restore": "ida_gaps/aidarc_aidcir_move_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T5-P6-AIDARC1（POS BY E 500）、/AIOS-SUITE-T5-P6-AIDCIR1（RADI 400 -> 600）"
+        ],
+        "rebuild": [
+          "/AIOS-SUITE-T5-P6-AID1（AIDARC/AIDCIR 命中 EVALAT P23 排除且携带 baked 3D line，Wave 1 e3d_model_service 回退走 regen）"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T5-P6-CTRL-EQ"
+        ],
+        "geometry": "预期 AIDARC 3D 线平移 +500 E、AIDCIR 半径扩至 600，restore 后与基线逐项一致。",
+        "why": "覆盖 Core3D.dll EVALAT 0x1022C679 的 AIDARC/AIDCIR 分支，并实测 Wave 1 durable_root_hydrate/e3d_model_service 3D 线根回退 regen 修复。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "ida-bridge Core3D.dll::EVALAT 0x1022C679 + Wave 1 durable_root_hydrate.rs（待真机跑）"
+    },
+    {
+      "id": "D3-floor-cmpf-move",
+      "situation": "用户仅沿楼板平面平移 FLOOR 名下挂有 TMPL->NBOX 设计负体的成员组合配件刀 FCMP1（BY E 400 WRT /*），不动宿主 FLOOR 与 PLOO，然后保存；再 BY W 400 还原并保存。",
+      "change_types": [
+        "CT-D3",
+        "CT-A3"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "ida_gaps/floor_cmpf_move_apply.mac",
+      "restore": "ida_gaps/floor_cmpf_move_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T5-P6-FCMP1（CMPF）位置 BY E 400"
+        ],
+        "rebuild": [
+          "/AIOS-SUITE-T5-P6-FLR-ST（命中 Wave 1 FITTING_HOST_CUTTERS (CMPF, FLOOR)，拒绝刚体并触发宿主开孔重算）"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T5-P6-CTRL-EQ"
+        ],
+        "geometry": "预期 FCMP1 位移带动 FLOOR 扣孔重算，restore 后恢复 0.00 mm 差异。",
+        "why": "直接对应 Wave 1 window_root_plan.rs 新增的 FITTING_HOST_CUTTERS (CMPF, FLOOR) 成员切刀与 E3D 3.1 合法层级 CMPF->TMPL->NBOX。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "Wave 1 window_root_plan.rs::FITTING_HOST_CUTTERS + e3d-model/src/elmodl/negatives.rs:463（待真机跑）"
+    },
+    {
+      "id": "D3-stwall-fitt-zdis",
+      "situation": "用户仅修改带 SPRE 截面的直墙 STWALL 名下成员配件 FITT1（DELP E 0 N 0 U 0，下挂 TMPL -> NBOX 模板负体）的沿墙距离 ZDIS（1200 -> 1800），不动宿主 STWALL，然后保存；再改回 1200 并保存。",
+      "change_types": [
+        "CT-D3",
+        "CT-A4"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "ida_gaps/stwall_fitt_zdis_apply.mac",
+      "restore": "ida_gaps/stwall_fitt_zdis_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T5-P6-FITT1（FITT）ZDIS：1200 -> 1800 -> 1200"
+        ],
+        "rebuild": [
+          "/AIOS-SUITE-T5-P6-STW-ST（命中 Wave 1 FITTING_HOST_CUTTERS (FITT, STWALL)，重算直墙模板负体开孔）"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T5-P6-CTRL-EQ"
+        ],
+        "geometry": "预期 STWALL 开孔随 FITT1.ZDIS 移动 +600 mm，restore 后回到原孔位 0.00 mm 差异。",
+        "why": "直接对应 Wave 1 window_root_plan.rs::FITTING_HOST_CUTTERS (FITT, STWALL) 与 e3d-model STWALL->FITT->TMPL 模板负体路径。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "Wave 1 window_root_plan.rs::FITTING_HOST_CUTTERS + e3d-model/src/elmodl/negatives.rs:461（待真机跑）"
+    },
+    {
+      "id": "D5-cmpf-cofi-cfra-pfre-move",
+      "situation": "用户仅平移含 FLOOR->CMPF1(SBFI1, CFRA 指向独立根 PN-ST 下两块面板 PANE2/COFI1 与 PANE3/COFI2) 的上层容器 STRU /AIOS-SUITE-T5-P6-FLR-ST（BY E 500 WRT /*），不动对端根 PN-ST/PANE2/PANE3，然后保存；再 BY W 500 还原并保存。",
+      "change_types": [
+        "CT-D5",
+        "CT-D3",
+        "CT-D10",
+        "CT-A3",
+        "CT-A6",
+        "CT-A7"
+      ],
+      "tickets": [
+        "gen-model#329",
+        "gen-model#328"
+      ],
+      "apply": "ida_gaps/cmpf_cofi_move_apply.mac",
+      "restore": "ida_gaps/cmpf_cofi_move_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T5-P6-FLR-ST（STRU）POS BY E 500"
+        ],
+        "rebuild": [
+          "/AIOS-SUITE-T5-P6-FLR-ST（cofi_links 跨锚点结构连接拒绝刚体）、/AIOS-SUITE-T5-P6-PN-ST（Wave 2 structural_connection 容器漂移展开 XTREE 经 CMPF.CFRA -> COFI1/COFI2.PFRE 级联对端 PANE2/PANE3 开孔重算）"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T5-P6-CTRL-EQ"
+        ],
+        "geometry": "预期 FLR-ST 平移 +500 E 且对端未触碰 PN-ST 名下 PANE2/PANE3 按新孔位重算，restore 后恢复 0.00 mm 差异。",
+        "why": "直接对应 Core3D.dll change/ADSTCH 0x1022D774 + EVALRF 0x1022DCAC 与 Wave 1 cofi_links / Wave 2 容器漂移 CFRA<->COFI 2-hop 级联修复。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "ida-bridge Core3D.dll::ADSTCH/EVALRF + Wave 2 structural_connection.rs（待真机跑）"
+    },
+    {
+      "id": "D5-cofi-pfre-clear",
+      "situation": "用户将 CMPF1(SBFI1) 的引用数组 CFRA 从 [COFI1(PANE2), COFI2(PANE3)] 缩减为 [COFI1] 并清空 COFI2.PFRE =0/0，验证断开跨根连接时 PANE3 孔位退回取消、PANE2 孔位保留及 Base 侧引用恢复；再写回双引用复原。",
+      "change_types": [
+        "CT-D5",
+        "CT-D3",
+        "CT-A6",
+        "CT-A7"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "ida_gaps/cofi_pfre_clear_apply.mac",
+      "restore": "ida_gaps/cofi_pfre_clear_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T5-P6-CMPF1 CFRA=[COFI1, COFI2] -> [COFI1]、/AIOS-SUITE-T5-P6-COFI2 PFRE=CMPF1 -> =0/0"
+        ],
+        "rebuild": [
+          "/AIOS-SUITE-T5-P6-FLR-ST 与 /AIOS-SUITE-T5-P6-PN-ST（Base 侧引用清零仍追溯对端开孔退回重算）"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T5-P6-CTRL-EQ"
+        ],
+        "geometry": "预期 PANE3 上 COFI2 对应孔位取消且 PANE2 上 COFI1 孔位保留，Wave 3 属性比对通过 ref_array 精确核对 CFRA 与 PFRE。",
+        "why": "直接对应 Wave 2 structural_connection.rs Base 侧清空前引用读回与 Wave 3 compare_attrs.py CMPF.CFRA ref_array 对拍。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "ida-bridge Core3D.dll::EVALRF + Wave 2 structural_connection.rs + Wave 3 compare_attrs.py（待真机跑）"
+    },
+    {
+      "id": "D7-fixing-child-auto-prune",
+      "situation": "在 CREF=0/0 且 SPRE=0/0 的 FIXING 下仅有一个子件 DPSE 时，用户执行 DELETE DPSE 删空该子件，触发 Core3D VDESDL 同会话自动 ELDEL 删除空的 FIXING 宿主；restore 腿幂等重建 FIXING 与 DPSE。",
+      "change_types": [
+        "CT-D7",
+        "CT-S3",
+        "CT-D5"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "ida_gaps/fixing_child_prune_apply.mac",
+      "restore": "ida_gaps/fixing_child_prune_restore.mac",
+      "db": 8000,
+      "expected_net": "deleted",
+      "expect": {
+        "changed": [
+          "仅执行 DELETE DPSE，E3D VDESDL 在 MCOU==0 且 CREF/SPRE 均空时同会话自动删除宿主 /AIOS-SUITE-T5-P6-FX1"
+        ],
+        "rebuild": [
+          "/AIOS-SUITE-T5-P6-FX-ST（FIXING 宿主自动移除后父帧与库行同步清理，无孤儿 inst_relate）"
+        ],
+        "remove": [
+          "/AIOS-SUITE-T5-P6-FX1",
+          "/AIOS-SUITE-T5-P6-FX1-DP1"
+        ],
+        "untouched": [
+          "/AIOS-SUITE-T5-P6-CTRL-EQ"
+        ],
+        "geometry": "FIXING(CREF/SPRE 均空) 与子件 DPSE 均属非几何/无实体元素（portable 采用 attr_only 预言机），预期 apply 后 sesno 递增且两元素在库表均呈 exists=false、check_deleted_inst_relate 零残留；restore 重建后回到基线。",
+        "why": "补全 Core3D.dll descases/VDESDL 0x101F1B24 对 FIXING 空子件且 CREF/SPRE 均空时的自动删宿主路径（与 D7-fixing-delete-auto-prune 互补）。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "ida-bridge Core3D.dll::descases/VDESDL 0x101F1B24（待真机跑）"
+    }
+  ],
+  "replay_windows": {
+    "note": "复用第六+七批结构与 3D 线终稿直接切窗验证跨多会话净抵消并窗（CT-W2）。",
+    "windows": [
+      {
+        "id": "W2-p6-flrcov-aid-roundtrip-merged",
+        "shape": "FLRCOV 重排 + AIDARC/AIDCIR 位移扩径两组 apply+restore 并窗净抵消",
+        "from": "ida_gaps/flrcov_reorder_apply.mac",
+        "to": "ida_gaps/aidarc_aidcir_move_restore.mac",
+        "change_types": [
+          "CT-W2",
+          "CT-W1",
+          "CT-S6",
+          "CT-D2"
+        ],
+        "tickets": [
+          "gen-model#328"
+        ],
+        "expect": {
+          "sessions": {
+            "8000": "跨 FLRCOV 重排与 AIDARC/AIDCIR 往返并窗净值为零"
+          },
+          "rebuild": [],
+          "remove": [],
+          "untouched": [
+            "/AIOS-SUITE-T5-P6-CTRL-EQ",
+            "/AIOS-SUITE-T5-P6-FC1",
+            "/AIOS-SUITE-T5-P6-AIDARC1",
+            "/AIOS-SUITE-T5-P6-AIDCIR1"
+          ],
+          "why": "验证 VDESR1 重排与 baked 3D line 根往返并窗终态与基线逐行相等。"
+        },
+        "status": "draft"
+      },
+      {
+        "id": "W2-p6-cofi-cutter-roundtrip-merged",
+        "shape": "FLOOR->CMPF + STWALL->FITT + CMPF/COFI 跨根漂移与断链四组往返并窗净抵消",
+        "from": "ida_gaps/floor_cmpf_move_apply.mac",
+        "to": "ida_gaps/cofi_pfre_clear_restore.mac",
+        "change_types": [
+          "CT-W2",
+          "CT-W1",
+          "CT-D3",
+          "CT-D5"
+        ],
+        "tickets": [
+          "gen-model#328"
+        ],
+        "expect": {
+          "sessions": {
+            "8000": "跨切刀与 CMPF.CFRA<->COFI.PFRE 四组往返并窗净值为零"
+          },
+          "rebuild": [],
+          "remove": [],
+          "untouched": [
+            "/AIOS-SUITE-T5-P6-CTRL-EQ",
+            "/AIOS-SUITE-T5-P6-FCMP1",
+            "/AIOS-SUITE-T5-P6-FITT1",
+            "/AIOS-SUITE-T5-P6-CMPF1",
+            "/AIOS-SUITE-T5-P6-COFI2"
+          ],
+          "why": "验证 Wave 1 FITTING_HOST_CUTTERS 与 Wave 2 跨根 CFRA<->PFRE 往返并窗净抵消。"
+        },
+        "status": "draft"
+      }
+    ]
+  }
+}

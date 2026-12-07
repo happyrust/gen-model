@@ -1,0 +1,13 @@
+-- restore 搭档: stress/room_bulk_members_apply.mac | 西移 50000 mm 复原 R951-P1 并恢复 200 条 room_relate 边。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T7-STRESS-ROOM-BULK-RESTORE-ALIVE
+{{RUN_PREFIX}}-T7-RM-R951-P1
+Q TYPE
+Q REF
+Q NAME
+Q POS
+BY W 50000 WRT /*
+Q POS
+SAVEWORK 'AIOS suite T7 stress/room_bulk_members restore: R951-P1 moved BY W 50000'
+$P PORTABLE-CASE-T7-STRESS-ROOM-BULK-RESTORE-DONE
+ALPHA LOG END

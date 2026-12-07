@@ -943,6 +943,29 @@ impl TaskRegistry {
         }
     }
 
+    pub fn sync_applied_window(
+        &self,
+        task_id: &str,
+        start_sesno: i32,
+        start_sesno_time: Option<String>,
+        end_sesno: i32,
+        end_sesno_time: Option<String>,
+    ) {
+        let mut inner = self.entries();
+        if let Some(entry) = inner.get_mut(task_id) {
+            if entry.state == TaskState::Running {
+                if start_sesno > 0 && entry.start_sesno.is_none_or(|cur| start_sesno < cur) {
+                    entry.start_sesno = Some(start_sesno);
+                    entry.start_sesno_time = start_sesno_time;
+                }
+                if end_sesno > 0 && entry.end_sesno.is_none_or(|cur| end_sesno > cur) {
+                    entry.end_sesno = Some(end_sesno);
+                    entry.end_sesno_time = end_sesno_time;
+                }
+            }
+        }
+    }
+
     /// 出队冻结：queued → running，记录开跑时刻。
     pub fn mark_started(&self, task_id: &str) {
         let mut inner = self.entries();
@@ -1076,34 +1099,41 @@ impl TaskRegistry {
         }
     }
 
+    pub fn finish_in_memory(
+        &self,
+        task_id: &str,
+        state: TaskState,
+        result: serde_json::Value,
+    ) -> Option<(TaskEntry, Option<serde_json::Value>)> {
+        let mut inner = self.entries();
+        let entry = inner.get_mut(task_id)?;
+        let now = Local::now();
+        // 最后一步在这儿结算。`current_stage` 照旧不清（它是「死在哪一步」那
+        settle_step(
+            entry,
+            now,
+            matches!(state, TaskState::Succeeded | TaskState::Partial),
+        );
+        entry.state = state;
+        entry.finished_at = Some(now.to_rfc3339());
+        entry.stall_deadline = None;
+        entry.result = Some(result);
+        let finished_payload = (entry.kind == TASK_KIND_MODEL_DRAIN)
+            .then(|| model_drain_finished_payload(entry));
+        Some((entry.clone(), finished_payload))
+    }
+
+    pub fn record_finished_entry(entry: &TaskEntry) {
+        record_history(entry);
+    }
+
     pub fn finish(&self, task_id: &str, state: TaskState, result: serde_json::Value) {
         // 只有模型消费页在这儿镜像 `task_finished`：数据批次 / 房间轮的那条由
-        let mut finished_payload: Option<serde_json::Value> = None;
-        let mut finished_entry: Option<TaskEntry> = None;
-        {
-            let mut inner = self.entries();
-            if let Some(entry) = inner.get_mut(task_id) {
-                let now = Local::now();
-                // 最后一步在这儿结算。`current_stage` 照旧不清（它是「死在哪一步」那
-                settle_step(
-                    entry,
-                    now,
-                    matches!(state, TaskState::Succeeded | TaskState::Partial),
-                );
-                entry.state = state;
-                entry.finished_at = Some(now.to_rfc3339());
-                entry.stall_deadline = None;
-                entry.result = Some(result);
-                if entry.kind == TASK_KIND_MODEL_DRAIN {
-                    finished_payload = Some(model_drain_finished_payload(entry));
-                }
-                finished_entry = Some(entry.clone());
-            }
-        }
+        let Some((entry, finished_payload)) = self.finish_in_memory(task_id, state, result) else {
+            return;
+        };
         // 落盘账本在锁外写：文件 IO 不该让别的读者等。
-        if let Some(entry) = finished_entry.as_ref() {
-            record_history(entry);
-        }
+        Self::record_finished_entry(&entry);
         if let Some(payload) = finished_payload {
             crate::events::publish(crate::events::Topic::Tasks, "task_finished", Some(task_id.to_string()), payload);
         }
@@ -1859,5 +1889,135 @@ mod tests {
             drain_events_for(&mut rx, task_id).is_empty(),
             "数据批次的 task_started / task_finished 由 batch_worker 在调用点发；注册表再发就是同一收口两条事件"
         );
+    }
+
+    #[test]
+    fn sync_applied_window_links_failed_predecessor_for_behind_running_successor() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "db-1", 8000, 727, 727);
+        registry.mark_started("db-1");
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        queue_row(&registry, "db-2", 8000, 728, 728);
+        assert!(registry.link_supersession("db-2").is_empty());
+
+        registry.finish(
+            "db-1",
+            TaskState::Failed,
+            serde_json::json!({ "batch": { "status": "failed" } }),
+        );
+        registry.mark_started("db-2");
+        registry.sync_applied_window(
+            "db-2",
+            727,
+            Some("2026-12-07T18:00:00+08:00".into()),
+            728,
+            Some("2026-12-07T18:01:00+08:00".into()),
+        );
+        let linked = registry.link_supersession("db-2");
+        assert_eq!(linked, vec!["db-1".to_string()]);
+        registry.finish(
+            "db-2",
+            TaskState::Succeeded,
+            serde_json::json!({ "batch": { "status": "applied", "start_sesno": 727, "end_sesno": 728 } }),
+        );
+
+        let pred = registry.get("db-1").expect("predecessor");
+        assert_eq!(pred.superseded_by.as_deref(), Some("db-2"));
+        let succ = registry.get("db-2").expect("successor");
+        assert_eq!(succ.start_sesno, Some(727));
+        assert_eq!(succ.start_sesno_time.as_deref(), Some("2026-12-07T18:00:00+08:00"));
+        assert_eq!(succ.end_sesno, Some(728));
+        assert_eq!(succ.supersedes, vec!["db-1".to_string()]);
+    }
+
+    #[test]
+    fn reinitialize_behind_running_successor_links_failed_predecessor_and_updates_end_time() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "db-1", 8000, 727, 727);
+        registry.mark_started("db-1");
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        registry.insert_queued_batch(
+            "db-2",
+            "P",
+            8000,
+            "DESI",
+            1,
+            None,
+            727,
+            Some("2026-12-07T17:59:00+08:00".into()),
+        );
+        assert!(registry.link_supersession("db-2").is_empty());
+
+        registry.finish(
+            "db-1",
+            TaskState::Failed,
+            serde_json::json!({ "batch": { "status": "failed" } }),
+        );
+        registry.mark_started("db-2");
+        registry.sync_applied_window(
+            "db-2",
+            0,
+            None,
+            728,
+            Some("2026-12-07T18:02:00+08:00".into()),
+        );
+        let linked = registry.link_supersession("db-2");
+        assert_eq!(linked, vec!["db-1".to_string()]);
+
+        let succ = registry.get("db-2").expect("successor");
+        assert_eq!(succ.start_sesno, Some(1));
+        assert_eq!(succ.end_sesno, Some(728));
+        assert_eq!(succ.end_sesno_time.as_deref(), Some("2026-12-07T18:02:00+08:00"));
+        assert_eq!(succ.supersedes, vec!["db-1".to_string()]);
+
+        registry.sync_applied_window("db-2", 0, None, 729, None);
+        let cleared = registry.get("db-2").expect("cleared end time");
+        assert_eq!(cleared.end_sesno, Some(729));
+        assert_eq!(cleared.end_sesno_time, None);
+    }
+
+    #[test]
+    fn initial_load_behind_running_apply_window_normalizes_left_bound_and_links_failed_predecessor() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "db-1", 8000, 1, 727);
+        registry.mark_started("db-1");
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        registry.insert_queued_batch(
+            "db-2",
+            "P",
+            8000,
+            "DESI",
+            728,
+            Some("2026-12-07T18:00:00+08:00".into()),
+            728,
+            Some("2026-12-07T18:00:00+08:00".into()),
+        );
+        assert!(registry.link_supersession("db-2").is_empty());
+
+        registry.finish(
+            "db-1",
+            TaskState::Failed,
+            serde_json::json!({ "batch": { "status": "failed" } }),
+        );
+        registry.mark_started("db-2");
+        registry.sync_applied_window("db-2", 1, None, 728, None);
+        let linked = registry.link_supersession("db-2");
+        assert_eq!(linked, vec!["db-1".to_string()]);
+        registry.finish(
+            "db-2",
+            TaskState::Succeeded,
+            serde_json::json!({ "batch": { "status": "applied", "start_sesno": 0, "end_sesno": 728 } }),
+        );
+
+        let pred = registry.get("db-1").expect("predecessor");
+        assert_eq!(pred.superseded_by.as_deref(), Some("db-2"));
+        let succ = registry.get("db-2").expect("successor");
+        assert_eq!(succ.start_sesno, Some(1));
+        assert_eq!(succ.start_sesno_time, None);
+        assert_eq!(succ.end_sesno, Some(728));
+        assert_eq!(succ.supersedes, vec!["db-1".to_string()]);
     }
 }

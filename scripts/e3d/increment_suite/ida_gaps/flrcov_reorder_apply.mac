@@ -1,0 +1,24 @@
+-- 登记: S6-flrcov-reorder（CT-S6 / CT-D2；Core3D.dll descases/VDESR1 0x101F27F2）
+-- 语义: 对铺层容器 FLRCOV 执行纯重排（REORDER FL2 BEFORE FL1），不增删成员；验证 VDESR1 特判与隐含重建。
+-- expected_net: modified | restore 搭档: ida_gaps/flrcov_reorder_restore.mac | 前置: ida_gaps/setup_p6.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-FLRCOV-REORDER-APPLY-ALIVE
+/AIOS-SUITE-T5-P6-FC1
+Q REF
+Q NAME
+Q TYPE
+Q MEMB
+/AIOS-SUITE-T5-P6-FL1
+Q REF
+Q NAME
+Q FLLTHK
+/AIOS-SUITE-T5-P6-FL2
+Q REF
+Q NAME
+Q FLLTHK
+/AIOS-SUITE-T5-P6-FC1
+REORDER /AIOS-SUITE-T5-P6-FL2 BEFORE /AIOS-SUITE-T5-P6-FL1
+Q MEMB
+SAVEWORK 'AIOS suite T5 ida_gaps/flrcov_reorder apply: REORDER FL2 BEFORE FL1'
+$P SUITE-T5-FLRCOV-REORDER-APPLY-DONE
+ALPHA LOG END

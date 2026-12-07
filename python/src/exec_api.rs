@@ -4170,6 +4170,8 @@ mod tests {
             shared_unit_skipped: 1,
             in_use_kept: 4,
             lod1_removed: 2,
+            lines_removed: 0,
+            lines_in_use_kept: 0,
         };
         let mut obj = serde_json::Map::new();
         insert_mesh_purge_fields(&mut obj, &report);

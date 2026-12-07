@@ -172,6 +172,7 @@ ROOM_ORACLE_IDS: frozenset[str] = frozenset({
     "G06-sibling-frmw-delete",
     "D8-room-panel-xdb",
     "D8-room-rename-xdb",
+    "D8-stress-room-bulk-members",
 })
 
 ATTR_ONLY_ORACLE_IDS: frozenset[str] = frozenset({
@@ -196,6 +197,8 @@ ATTR_ONLY_ORACLE_IDS: frozenset[str] = frozenset({
     "A10-uda-zone-reset",
     "W1-create-delete-unit",
     "D5-fixing-endatu",
+    "D7-fixing-child-auto-prune",
+    "A1-stress-bulk-attr-storm",
 })
 
 # CT-W3 / same-value SAVEWORK steps that legitimately leave DB state unchanged and may not advance sesno.
@@ -414,6 +417,15 @@ W3_T5_CMPF_IDS: frozenset[str] = frozenset({
     "D3-cmpf-sbfi-desp",
     "D3-cmpf-z-noop",
     "D3-sbfi-delp-noop",
+})
+
+W3_T5_P6_STWALL_IDS: frozenset[str] = frozenset({
+    "D3-stwall-fitt-zdis",
+})
+
+W3_T5_P6_COFI_IDS: frozenset[str] = frozenset({
+    "D5-cmpf-cofi-cfra-pfre-move",
+    "D5-cofi-pfre-clear",
 })
 
 # Local-coordinate rewrite needed for room/sibling_frmw_apply.mac so sibling PANE
@@ -1771,6 +1783,147 @@ def _build_w3_ida_p2_cmpf_overlay() -> str:
     return "\n".join(lines) + "\n"
 
 
+def _build_w3_ida_p6_stwall_overlay() -> str:
+    lines = [
+        "-- Wave 3 T5 P6 STWALL/FITT overlay (appended after ida_gaps_setup_w1_p6.mac)",
+        'ALPHA LOG "{{LOG_PATH}}" OVER',
+        "$P PORTABLE-SETUP-W3-T5-P6-STWALL-ALIVE",
+        "{{RUN_PREFIX}}-T5-P6-Z",
+        "!z = !!CE",
+        "VAR !old COLLECT ALL STRU WITH (NAME EQ '{{RUN_PREFIX}}-T5-P6-STW-ST') FOR CE",
+        "DO !s VALUES !old",
+        "  !!CE = !s.dbref()",
+        "  DELETE STRU",
+        "ENDDO",
+        "!!CE = !z",
+        "NEW STRU {{RUN_PREFIX}}-T5-P6-STW-ST",
+        "Q REF",
+        "Q NAME",
+        "NEW FRMW {{RUN_PREFIX}}-T5-P6-STW-FR",
+        "Q REF",
+        "Q NAME",
+        "NEW STWALL {{RUN_PREFIX}}-T5-P6-STW1",
+        "SPRE {{CATA_STRU_PROF_SPRE}}",
+        "POSS E 184000 N 64000 U 0",
+        "POSE E 188000 N 64000 U 0",
+        "Q REF",
+        "Q NAME",
+        "NEW FITT {{RUN_PREFIX}}-T5-P6-FITT1",
+        "ZDIS 1200",
+        "DELP E 0 N 0 U 0",
+        "Q REF",
+        "Q NAME",
+        "Q ZDIS",
+        "NEW TMPL {{RUN_PREFIX}}-T5-P6-FITT1-TM",
+        "NEW NBOX {{RUN_PREFIX}}-T5-P6-FITT1-NB",
+        "XLEN 500 YLEN 500 ZLEN 500",
+        "POS E 0 N 0 U 0",
+        "Q REF",
+        "Q NAME",
+        "SAVEWORK 'AIOS portable W3 T5 p6 stwall overlay: self-built STWALL(SPRE)/FITT/TMPL/NBOX'",
+        "$P PORTABLE-SETUP-W3-T5-P6-STWALL-DONE",
+        "ALPHA LOG END",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _build_w3_ida_p6_cofi_overlay() -> str:
+    lines = [
+        "-- Wave 3 T5 P6 CMPF/SBFI + peer PANE2/COFI1 & PANE3/COFI2 overlay (appended after ida_gaps_setup_w1_p6.mac)",
+        'ALPHA LOG "{{LOG_PATH}}" OVER',
+        "$P PORTABLE-SETUP-W3-T5-P6-COFI-ALIVE",
+        "{{RUN_PREFIX}}-T5-P6-FLR1",
+        "!flr1 = !!CE",
+        "VAR !oldCmpf COLLECT ALL CMPF WITH (NAME EQ '{{RUN_PREFIX}}-T5-P6-CMPF1') FOR CE",
+        "DO !c VALUES !oldCmpf",
+        "  !!CE = !c.dbref()",
+        "  DELETE CMPF",
+        "ENDDO",
+        "{{RUN_PREFIX}}-T5-P6-Z",
+        "!z = !!CE",
+        "VAR !oldPn COLLECT ALL STRU WITH (NAME EQ '{{RUN_PREFIX}}-T5-P6-PN-ST') FOR CE",
+        "DO !s VALUES !oldPn",
+        "  !!CE = !s.dbref()",
+        "  DELETE STRU",
+        "ENDDO",
+        "!!CE = !flr1",
+        "NEW CMPF {{RUN_PREFIX}}-T5-P6-CMPF1",
+        "POS E 2500 N 1500 U 0",
+        "DESP 500 500 250",
+        "Q REF",
+        "Q NAME",
+        "Q TYPE",
+        "!cmpf1 = !!CE",
+        "NEW SBFI {{RUN_PREFIX}}-T5-P6-CMPF1-SB1",
+        "SPRE {{CATA_STRU_SBFI_SPRE}}",
+        "DESP 100 124 12 400 100 100 1200 0 0 0",
+        "DELP E 0 N 0 U 0",
+        "Q REF",
+        "Q NAME",
+        "!!CE = !z",
+        "NEW STRU {{RUN_PREFIX}}-T5-P6-PN-ST",
+        "POS E 179500 N 64500 U 0",
+        "Q REF",
+        "Q NAME",
+        "NEW FRMW {{RUN_PREFIX}}-T5-P6-PN-FR",
+        "!pnfr = !!CE",
+        "Q REF",
+        "Q NAME",
+        "NEW PANE {{RUN_PREFIX}}-T5-P6-PANE2",
+        "POS E 0 N 0 U -200",
+        "ORI Y IS N AND Z IS U",
+        "Q REF",
+        "Q NAME",
+        "!pane2 = !!CE",
+        "NEW PLOO",
+        "HEIG 150",
+        "NEW PAVE",
+        "POS E 0 N 0 U 0",
+        "NEW PAVE",
+        "POS E 2000 N 0 U 0",
+        "NEW PAVE",
+        "POS E 2000 N 2000 U 0",
+        "NEW PAVE",
+        "POS E 0 N 2000 U 0",
+        "!!CE = !pane2",
+        "NEW COFI {{RUN_PREFIX}}-T5-P6-COFI1",
+        "PFRE $!cmpf1",
+        "Q REF",
+        "Q NAME",
+        "Q PFRE",
+        "!!CE = !pnfr",
+        "NEW PANE {{RUN_PREFIX}}-T5-P6-PANE3",
+        "POS E 0 N 0 U -450",
+        "ORI Y IS N AND Z IS U",
+        "Q REF",
+        "Q NAME",
+        "!pane3 = !!CE",
+        "NEW PLOO",
+        "HEIG 150",
+        "NEW PAVE",
+        "POS E 0 N 0 U 0",
+        "NEW PAVE",
+        "POS E 2000 N 0 U 0",
+        "NEW PAVE",
+        "POS E 2000 N 2000 U 0",
+        "NEW PAVE",
+        "POS E 0 N 2000 U 0",
+        "!!CE = !pane3",
+        "NEW COFI {{RUN_PREFIX}}-T5-P6-COFI2",
+        "PFRE $!cmpf1",
+        "Q REF",
+        "Q NAME",
+        "Q PFRE",
+        "!!CE = !cmpf1",
+        "CFRA {{RUN_PREFIX}}-T5-P6-COFI1 {{RUN_PREFIX}}-T5-P6-COFI2",
+        "Q CFRA",
+        "SAVEWORK 'AIOS portable W3 T5 p6 cofi overlay: CMPF/SBFI -> PANE2/COFI1 + PANE3/COFI2'",
+        "$P PORTABLE-SETUP-W3-T5-P6-COFI-DONE",
+        "ALPHA LOG END",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def transform_macro_text(
     legacy_rel: str,
     text: str,
@@ -1998,6 +2151,8 @@ def build_migration() -> tuple[dict[str, str], dict[str, Any]]:
     t5_p3 = json.loads((SUITE_DIR / "manifest.d" / "T5-ida-gaps3.json").read_text(encoding="utf-8"))
     t5_p4 = json.loads((SUITE_DIR / "manifest.d" / "T5-ida-gaps4.json").read_text(encoding="utf-8"))
     t5_p5 = json.loads((SUITE_DIR / "manifest.d" / "T5-ida-gaps5.json").read_text(encoding="utf-8"))
+    t5_p6 = json.loads((SUITE_DIR / "manifest.d" / "T5-ida-gaps6.json").read_text(encoding="utf-8"))
+    t7_stress = json.loads((SUITE_DIR / "manifest.d" / "T7-stress.json").read_text(encoding="utf-8"))
     t3_docs = [
         json.loads((SUITE_DIR / "manifest.d" / fn).read_text(encoding="utf-8"))
         for fn in (
@@ -2137,6 +2292,21 @@ def build_migration() -> tuple[dict[str, str], dict[str, Any]]:
     _validate_portable_macro("portable/cases/ida_gaps_setup_w3_p1_cut.mac", generated_files["portable/cases/ida_gaps_setup_w3_p1_cut.mac"])
     generated_files["portable/cases/ida_gaps_setup_w3_p2.mac"] = _build_w3_ida_p2_cmpf_overlay()
     _validate_portable_macro("portable/cases/ida_gaps_setup_w3_p2.mac", generated_files["portable/cases/ida_gaps_setup_w3_p2.mac"])
+    w1_p6_setup_text = _strip_section(
+        "ida_gaps/setup_p6.mac",
+        (SUITE_DIR / "ida_gaps" / "setup_p6.mac").read_text(encoding="utf-8"),
+        "-- 3b. CMPF -> SBFI",
+        "-- 5. STRU -> FRMW -> FIXING",
+    )
+    generated_files["portable/cases/ida_gaps_setup_w1_p6.mac"] = transform_macro_text(
+        "ida_gaps/setup_p6.mac",
+        w1_p6_setup_text,
+        is_setup=True,
+    )
+    generated_files["portable/cases/ida_gaps_setup_w3_p6_stwall.mac"] = _build_w3_ida_p6_stwall_overlay()
+    _validate_portable_macro("portable/cases/ida_gaps_setup_w3_p6_stwall.mac", generated_files["portable/cases/ida_gaps_setup_w3_p6_stwall.mac"])
+    generated_files["portable/cases/ida_gaps_setup_w3_p6_cofi.mac"] = _build_w3_ida_p6_cofi_overlay()
+    _validate_portable_macro("portable/cases/ida_gaps_setup_w3_p6_cofi.mac", generated_files["portable/cases/ida_gaps_setup_w3_p6_cofi.mac"])
     generated_files["portable/cases/joint_setup_w3_joint2.mac"] = _build_w3_joint2_setup()
     _validate_portable_macro("portable/cases/joint_setup_w3_joint2.mac", generated_files["portable/cases/joint_setup_w3_joint2.mac"])
     generated_files["portable/cases/joint_setup_w3_joint2_loose.mac"] = _build_w3_joint2_loose_overlay()
@@ -2166,6 +2336,12 @@ def build_migration() -> tuple[dict[str, str], dict[str, Any]]:
         "D2-flrlay-thk-change",
         "D2-wlopen-move",
         "D2-bpopen-move",
+    }
+    w1_p6_ids = {
+        "S6-flrcov-reorder",
+        "D2-aidarc-aidcir-move",
+        "D3-floor-cmpf-move",
+        "D7-fixing-child-auto-prune",
     }
 
     source_entries: list[tuple[str, dict[str, Any], str | list[str] | None, str | None]] = []
@@ -2306,6 +2482,47 @@ def build_migration() -> tuple[dict[str, str], dict[str, Any]]:
     for c in t5_p5["cases"]:
         if c["id"] in w1_p5_ids:
             source_entries.append(("w1-t4-t5", c, "ida_gaps/setup_p5.mac", "{{RUN_PREFIX}}-T5-P5"))
+    for c in t5_p6["cases"]:
+        if c["id"] == "S6-flrcov-reorder":
+            source_entries.append(("w1-t4-t5", c, "portable/cases/ida_gaps_setup_w1_p6.mac", "{{RUN_PREFIX}}-T5-P6-BB1"))
+        elif c["id"] in w1_p6_ids:
+            source_entries.append(("w1-t4-t5", c, "portable/cases/ida_gaps_setup_w1_p6.mac", "{{RUN_PREFIX}}-T5-P6"))
+        elif c["id"] in W3_T5_P6_STWALL_IDS:
+            source_entries.append((
+                "w3-t5-stru",
+                c,
+                [
+                    "portable/cases/ida_gaps_setup_w1_p6.mac",
+                    "portable/cases/ida_gaps_setup_w3_p6_stwall.mac",
+                ],
+                "{{RUN_PREFIX}}-T5-P6",
+            ))
+        elif c["id"] in W3_T5_P6_COFI_IDS:
+            source_entries.append((
+                "w3-t5-cmpf",
+                c,
+                [
+                    "portable/cases/ida_gaps_setup_w1_p6.mac",
+                    "portable/cases/ida_gaps_setup_w3_p6_cofi.mac",
+                ],
+                "{{RUN_PREFIX}}-T5-P6",
+            ))
+    t7_stress_routes: dict[str, tuple[str, str]] = {
+        "S1-stress-bulk-create-delete": ("stress/setup_bulk.mac", "{{RUN_PREFIX}}-T7-BULK"),
+        "S2-stress-bulk-copy-delete": ("stress/setup_bulk.mac", "{{RUN_PREFIX}}-T7-BULK"),
+        "D10-stress-rigid-zone-move": ("stress/setup_rigid_attr.mac", "{{RUN_PREFIX}}-T7-RIGID"),
+        "A1-stress-bulk-attr-storm": ("stress/setup_rigid_attr.mac", "{{RUN_PREFIX}}-T7-RIGID"),
+        "A4-stress-bulk-csg-regen": ("stress/setup_csg.mac", "{{RUN_PREFIX}}-T7-CSG"),
+        "D8-stress-room-bulk-members": ("stress/setup_room.mac", "{{RUN_PREFIX}}-T7-RM"),
+        "W10-stress-mixed-churn": ("stress/setup_mix_burst.mac", "{{RUN_PREFIX}}-T7-MIX"),
+        "W2-stress-rapid-save-chain": ("stress/setup_mix_burst.mac", "{{RUN_PREFIX}}-T7-MIX"),
+    }
+    for c in t7_stress["cases"]:
+        cid_t7 = c["id"]
+        if cid_t7 not in t7_stress_routes:
+            raise KeyError(f"Unmapped T7 stress case id: {cid_t7}")
+        setup_t7, root_t7 = t7_stress_routes[cid_t7]
+        source_entries.append(("w5-stress", c, setup_t7, root_t7))
     for c in t5_p1["cases"]:
         if c["id"] in w1_p1_ids:
             source_entries.append(("w1-t5-core", c, "portable/cases/ida_gaps_setup_w1_p1.mac", "{{RUN_PREFIX}}-T5-IDA"))
@@ -2466,6 +2683,8 @@ def build_migration() -> tuple[dict[str, str], dict[str, Any]]:
         elif batch == "w3-t5-stru":
             if cid in W3_T5_JOINT_CUT_IDS:
                 case_requires = ["stru_spec", "stru_joint_cut"]
+            elif cid in W3_T5_P6_STWALL_IDS:
+                case_requires = ["stru_spec"]
             else:
                 case_requires = ["stru_spec", "stru_joint", "stru_fixing"]
         elif batch == "w3-joint2":
@@ -2599,6 +2818,7 @@ def build_migration() -> tuple[dict[str, str], dict[str, Any]]:
             "batch_w3_t5_cmpf": sum(1 for x in portable_cases if x["batch"] == "w3-t5-cmpf"),
             "batch_w3_joint2": sum(1 for x in portable_cases if x["batch"] == "w3-joint2"),
             "batch_w4_dual_db": sum(1 for x in portable_cases if x["batch"] == "w4-dual-db"),
+            "batch_w5_stress": sum(1 for x in portable_cases if x["batch"] == "w5-stress"),
             "batch_4a_proto": sum(1 for x in portable_cases if x["batch"] == "4a-proto"),
             "tier_a": sum(1 for x in portable_cases if x["tier"] == "A"),
             "tier_b": sum(1 for x in portable_cases if x["tier"] == "B"),

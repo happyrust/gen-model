@@ -1411,3 +1411,180 @@ fn handoff_clear_allows_success_and_mixed_generated_plus_refused_but_blocks_chas
     ));
     ledger::forget_dbnum(dbnum);
 }
+
+#[test]
+fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() {
+    use crate::data_interface::increment_host::{BatchIntent, DataPhase, FrozenBatch, RegenRoot};
+    use crate::fast_model::e3d_model_service::{ModelFileTarget, ModelTarget};
+    use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionCommit, RootReceipt};
+    use e3d_io::refno::RefNo;
+
+    let dbnum = 9808;
+    let whole_root = "24384/98081";
+    let explicit_root = "24384/98082";
+    let whole_ref = RefNo::new(24384, 98081);
+    let store = ModelMemoryStore::global();
+    store.try_commit_current(vec![ProjectionCommit {
+        receipt: Some((
+            whole_ref,
+            RootReceipt {
+                source_sesno: 10,
+                model_target: Some(ModelTarget {
+                    project: "P".into(),
+                    design: ModelFileTarget {
+                        dbnum,
+                        db_type: "DESI".into(),
+                        file: "db9808".into(),
+                        session: 10,
+                        digest: String::new(),
+                    },
+                    catalogue: vec![ModelFileTarget {
+                        dbnum: 7000,
+                        db_type: "CATA".into(),
+                        file: "cata7000".into(),
+                        session: 12,
+                        digest: String::new(),
+                    }],
+                    template_attlib_digest: String::new(),
+                    generator_fingerprint: String::new(),
+                    tessellation_profile: String::new(),
+                }),
+                manifest_hash: "h".into(),
+                geometry_count: 1,
+                published_line_count: 0,
+                published_via: "regen".into(),
+                room: None,
+            },
+        )),
+        ..Default::default()
+    }]);
+
+    let job = FrozenBatch {
+        task_id: "db-test-cata".into(),
+        project: "P".into(),
+        dbnum,
+        db_type: "DESI".into(),
+        phase: DataPhase::Design,
+        epoch_id: 1,
+        intent: BatchIntent::ModelOnly,
+        model_start_sesno: Some(0),
+        path: std::path::PathBuf::from("D:/proj/db9808"),
+        file_name: "db9808".into(),
+        start_sesno: 1,
+        end_sesno: 10,
+        previous_observed_sesno: 0,
+        frozen_source_token: None,
+        reinit_requested: false,
+        regen_roots: vec![RegenRoot {
+            refno: explicit_root.into(),
+            noun: "EQUI".into(),
+        }],
+        catalogue_stamps: [(5052, 192), (7000, 15)].into_iter().collect(),
+    };
+
+    let unit = |root: &str, status: UnitGenStatus| ModelUnitResult {
+        dbnum,
+        root_refno: root.into(),
+        noun: "EQUI".into(),
+        status,
+        attempts: 1,
+        message: None,
+        old_owner: None,
+        new_owner: None,
+        kind: UnitKind::Regen,
+        transform_fallback_reason: None,
+        unit_fallback_reason: None,
+        rooms_before: None,
+        rooms_after: None,
+        geometry_before: None,
+        geometry_after: None,
+        geometry_diff: None,
+    };
+
+    assert_eq!(
+        task_catalogue_stamps(&job, &[unit(whole_root, UnitGenStatus::Generated)]),
+        None,
+        "显式目录级联根未全部成功时不得盖落款"
+    );
+
+    let merged = task_catalogue_stamps(
+        &job,
+        &[
+            unit(whole_root, UnitGenStatus::Generated),
+            unit(explicit_root, UnitGenStatus::Generated),
+        ],
+    )
+    .expect("整库与显式落款应一并收集并合并");
+    assert_eq!(merged.get(&7000), Some(&15));
+    assert_eq!(merged.get(&5052), Some(&192));
+
+    let narrow_job = FrozenBatch {
+        model_start_sesno: Some(5),
+        start_sesno: 6,
+        ..job
+    };
+    let narrow = task_catalogue_stamps(
+        &narrow_job,
+        &[
+            unit(whole_root, UnitGenStatus::Generated),
+            unit(explicit_root, UnitGenStatus::Generated),
+        ],
+    )
+    .expect("窄区间仅保留显式落款");
+    assert_eq!(
+        narrow,
+        std::collections::BTreeMap::from([(5052, 192), (7000, 15)])
+    );
+    store.drop_cached_root(whole_ref);
+}
+
+#[test]
+fn applied_window_sync_bounds_normalizes_initial_load_and_rejects_empty() {
+    use crate::data_interface::batch_worker::runner::applied_window_sync_bounds;
+    use crate::data_interface::manual_update::{BatchStatus, DataBatchResult};
+
+    let base = DataBatchResult {
+        dbnum: 8000,
+        db_type: "DESI".into(),
+        file_path: "P/ams8000_0001".into(),
+        start_sesno: 0,
+        end_sesno: 0,
+        start_sesno_time: Some("2026-12-07T18:00:00+08:00".into()),
+        end_sesno_time: Some("2026-12-07T18:01:00+08:00".into()),
+        status: BatchStatus::Applied,
+        message: None,
+        merged_sesnos: Vec::new(),
+        merged_sesno_times: Vec::new(),
+        changed_elements: 0,
+        added_elements: 0,
+        modified_elements: 0,
+        deleted_elements: 0,
+        credential_advance: None,
+        model_base_sesno: None,
+    };
+    assert_eq!(applied_window_sync_bounds(&base), None);
+
+    let initial_load = DataBatchResult {
+        end_sesno: 728,
+        ..base.clone()
+    };
+    assert_eq!(
+        applied_window_sync_bounds(&initial_load),
+        Some((1, None, 728, Some("2026-12-07T18:01:00+08:00".into())))
+    );
+
+    let apply_window = DataBatchResult {
+        start_sesno: 10,
+        end_sesno: 728,
+        ..base
+    };
+    assert_eq!(
+        applied_window_sync_bounds(&apply_window),
+        Some((
+            10,
+            Some("2026-12-07T18:00:00+08:00".into()),
+            728,
+            Some("2026-12-07T18:01:00+08:00".into()),
+        ))
+    );
+}

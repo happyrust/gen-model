@@ -1442,6 +1442,18 @@ impl E3dModelService {
                     continue;
                 }
             }
+            let stored_lines = store.lines_of_root(ProjectionScope::Current, root).len();
+            if old_receipt.published_line_count > 0 || stored_lines > 0 {
+                report.fallbacks.push((
+                    root_refno.clone(),
+                    format!(
+                        "root {root} carries baked world-space 3D lines (receipt={}, store={stored_lines}); \
+                         falling back to regen",
+                        old_receipt.published_line_count
+                    ),
+                ));
+                continue;
+            }
             // 落款先算、先核（便宜，且不动任何记录）：pin@T 的目标与旧回执在设计窗之外逐格相同才往下走。
             let model_target = match (|| -> anyhow::Result<_> {
                 self.hydrate_published_dependencies(&old_receipt, &dependency_sessions)?;

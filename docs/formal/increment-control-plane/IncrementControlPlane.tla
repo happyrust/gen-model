@@ -1,6 +1,7 @@
 ---- MODULE IncrementControlPlane ----
 \* Formal protocol model of `crates/aios-increment` (`PhaseCoordinator` + `BatchControlPlane`).
-\* Faithfully mirrors the Rust state machine at commit 355107a341542b6f30dcf4e121250bc255d979fe.
+\* Mirrors the fixed Rust state machine with PhaseBarrierRespected, ModelReadyExcludesInFlight,
+\* BlockerKeepsEarliestPhase, and RetireKeepsPhaseInSync enforced.
 
 EXTENDS Naturals
 
@@ -57,7 +58,8 @@ BeginDiscovery ==
     /\ modelReady' = FALSE
     /\ modelPhaseOpen' = FALSE
     /\ wholeDesiBlocker' = FALSE
-    /\ UNCHANGED <<desiRowEpoch, desiRowState, modelInFlight, lastDispatchBad>>
+    /\ desiRowState' = IF desiRowState = "retired" THEN "none" ELSE desiRowState
+    /\ UNCHANGED <<desiRowEpoch, modelInFlight, lastDispatchBad>>
 
 \* crates/aios-increment/src/phase.rs :: PhaseCoordinator::install_manifest
 \* combined with BatchControlPlane::enqueue for a Meta+Design round (epoch 1) or Design-only round.
@@ -139,24 +141,34 @@ DispatchAndFinishDesign ==
     /\ UNCHANGED <<epoch, metaPending, modelPhaseOpen, modelInFlight, modelReady, wholeDesiBlocker>>
 
 \* crates/aios-increment/src/control_plane.rs :: BatchControlPlane::retire_covered_window
-\* Faithfully reflects that retire_covered_window removes the queue row WITHOUT calling reconcile_pending.
+\* Removes the queued row and reconciles pending phase counts for the active epoch.
 RetireCoveredDesignWindow ==
     /\ epoch > 0
     /\ desiRowState = "queued"
-    /\ desiRowState' = "retired"
+    /\ desiRowState' = IF desiRowEpoch = epoch THEN "retired" ELSE "none"
     /\ desiRowEpoch' = 0
-    /\ UNCHANGED <<epoch, status, currentPhase, metaPending, desiPending, dataReady,
-                   modelPhaseOpen, modelInFlight, modelReady, wholeDesiBlocker, lastDispatchBad>>
+    /\ IF desiRowEpoch = epoch THEN
+          /\ desiPending' = 0
+          /\ currentPhase' = MinPhase(metaPending, 0, wholeDesiBlocker)
+          /\ dataReady' = (currentPhase' = "none")
+          /\ status' = IF currentPhase' = "none" THEN
+                          IF modelReady THEN "model_ready" ELSE "data_ready"
+                       ELSE IF currentPhase' = "design" /\ wholeDesiBlocker THEN "blocked"
+                       ELSE status
+       ELSE
+          UNCHANGED <<status, currentPhase, desiPending, dataReady>>
+    /\ UNCHANGED <<epoch, metaPending, modelPhaseOpen, modelInFlight, modelReady,
+                   wholeDesiBlocker, lastDispatchBad>>
 
 \* crates/aios-increment/src/phase.rs :: PhaseCoordinator::mark_failed (whole-phase Design blocker)
-\* Faithfully reflects line 741: `self.current_phase = Some(phase)` without min(current_phase, phase).
+\* Recomputes current_phase via MinPhase so earlier pending/blocked phases keep priority.
 MarkDesignWholePhaseFailed ==
     /\ epoch > 0
     /\ status \in {"running", "data_ready"}
     /\ ~wholeDesiBlocker
     /\ wholeDesiBlocker' = TRUE
-    /\ status' = "blocked"
-    /\ currentPhase' = "design"
+    /\ currentPhase' = MinPhase(metaPending, desiPending, TRUE)
+    /\ status' = IF currentPhase' = "design" THEN "blocked" ELSE status
     /\ dataReady' = FALSE
     /\ modelReady' = FALSE
     /\ UNCHANGED <<epoch, metaPending, desiPending, desiRowEpoch, desiRowState,
@@ -181,10 +193,11 @@ EndFullModel ==
                    dataReady, modelPhaseOpen, modelReady, wholeDesiBlocker, lastDispatchBad>>
 
 \* crates/aios-increment/src/phase.rs :: PhaseCoordinator::mark_model_ready
-\* Faithfully reflects line 965: checks data_ready & model_phase_open, but omits !model_in_flight.
+\* Checks data_ready, model_phase_open, and ~model_in_flight before entering model_ready.
 MarkModelReady ==
     /\ dataReady
     /\ modelPhaseOpen
+    /\ ~modelInFlight
     /\ ~modelReady
     /\ modelReady' = TRUE
     /\ status' = "model_ready"

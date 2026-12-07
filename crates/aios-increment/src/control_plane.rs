@@ -7,9 +7,9 @@ use serde_json::Value;
 
 use crate::batch_queue::{self, BatchIntent, BatchState, DataBatch, Enqueued, NextDispatch};
 use crate::effects::{
-    AdoptedRow, AppliedWatermark, ControlEffect, ControlPlaneConfig, DbnumIngestState,
-    DiscoveredBatch, DispatchOutcome, EnqueueOutcome, EnqueuedBatchInfo, FrozenBatch,
-    LinkGateState, NodeOrigin, QueueRow, RegenRoot, TaskRowCells,
+    AbsorbedQueuedMeta, AdoptedRow, AppliedWatermark, ControlEffect, ControlPlaneConfig,
+    DbnumIngestState, DiscoveredBatch, DispatchOutcome, EnqueueOutcome, EnqueuedBatchInfo,
+    FrozenBatch, LinkGateState, NodeOrigin, QueueRow, RegenRoot, TaskRowCells,
 };
 use crate::essential::{
     self, Book, FailureSight, KnownLibrary, Observation, RowSight, Sights, StartupPoll,
@@ -1144,8 +1144,18 @@ impl BatchControlPlane {
         }) else {
             return (false, Vec::new());
         };
-        inner.queue.remove(index);
+        let removed = inner.queue.remove(index);
         inner.meta.remove(&(applied.dbnum, false));
+        let epoch_id = inner.phase.epoch_id();
+        if removed.epoch_id != 0 && removed.epoch_id == epoch_id {
+            let pending = inner
+                .queue
+                .iter()
+                .filter(|batch| batch.epoch_id == epoch_id)
+                .map(|batch| (batch.phase, batch.state == BatchState::Running))
+                .collect::<Vec<_>>();
+            inner.phase.reconcile_pending(epoch_id, pending);
+        }
         let effect = ControlEffect::FinishTaskSucceeded {
             task_id: task_id.to_string(),
             result: serde_json::json!({
@@ -1179,48 +1189,133 @@ impl BatchControlPlane {
         dbnum: u32,
         end_sesno: i32,
         end_sesno_time: Option<String>,
-    ) -> Vec<ControlEffect> {
+    ) -> (AbsorbedQueuedMeta, Vec<ControlEffect>) {
         let mut inner = self.lock();
-        let changed = match inner
+        let Some(running_index) = inner
             .queue
-            .iter_mut()
-            .find(|b| b.dbnum == dbnum && b.state == BatchState::Running)
-        {
-            Some(row) if row.end_sesno != end_sesno => {
-                row.end_sesno = end_sesno;
-                true
-            }
-            _ => false,
+            .iter()
+            .position(|b| b.dbnum == dbnum && b.state == BatchState::Running)
+        else {
+            return (AbsorbedQueuedMeta::default(), Vec::new());
         };
-        if !changed {
-            return Vec::new();
+        let running_intent = inner.queue[running_index].intent;
+        let running_start = inner.queue[running_index].start_sesno;
+        let running_model_start = inner.queue[running_index].model_start_sesno;
+        let running_reinit_requested = inner.queue[running_index].reinit_requested;
+        let end_changed = inner.queue[running_index].end_sesno != end_sesno;
+        if end_changed {
+            inner.queue[running_index].end_sesno = end_sesno;
         }
-        let task_id = inner.meta.get(&(dbnum, true)).map(|m| m.task_id.clone());
+
+        let running_is_whole_library_model = running_intent == BatchIntent::ModelOnly
+            && running_model_start.is_none_or(|floor| floor <= 0);
+
+        let mut absorbed = AbsorbedQueuedMeta::default();
         let mut absorbed_task_id = None;
         let mut shifted_task_id = None;
-        if let Some(index) = inner
+        let mut running_origin_adopted = false;
+        if let Some(queued_index) = inner
             .queue
             .iter()
             .position(|b| b.dbnum == dbnum && b.state == BatchState::Queued)
         {
-            if inner.queue[index].intent == BatchIntent::Reinitialize {
-                // Control intent must survive numeric overlap.
-            } else if inner.queue[index].end_sesno <= end_sesno {
-                inner.queue.remove(index);
-                absorbed_task_id = inner.meta.remove(&(dbnum, false)).map(|m| m.task_id);
-            } else if inner.queue[index].start_sesno <= end_sesno {
-                inner.queue[index].start_sesno = end_sesno + 1;
-                shifted_task_id = inner.meta.get(&(dbnum, false)).map(|m| m.task_id.clone());
+            let queued_intent = inner.queue[queued_index].intent;
+            let queued_start = inner.queue[queued_index].start_sesno;
+            let queued_end = inner.queue[queued_index].end_sesno;
+            let queued_model_start = inner.queue[queued_index].model_start_sesno;
+            let queued_is_whole_library_model = queued_intent == BatchIntent::ModelOnly
+                && queued_model_start.is_none_or(|floor| floor <= 0);
+            let keep_queued_intact = queued_intent == BatchIntent::Reinitialize
+                || (queued_intent == BatchIntent::ModelOnly
+                    && running_intent != BatchIntent::ModelOnly)
+                || (running_intent == BatchIntent::ModelOnly
+                    && queued_intent != BatchIntent::ModelOnly)
+                || (queued_intent == BatchIntent::ModelOnly
+                    && (queued_start < running_start
+                        || (queued_is_whole_library_model && !running_is_whole_library_model)));
+            if !keep_queued_intact {
+                if queued_end <= end_sesno {
+                    let queued_row = inner.queue.remove(queued_index);
+                    let active_epoch = inner.phase.epoch_id();
+                    if queued_row.epoch_id != 0 && queued_row.epoch_id == active_epoch {
+                        if let Some(running_row) = inner
+                            .queue
+                            .iter_mut()
+                            .find(|b| b.dbnum == dbnum && b.state == BatchState::Running)
+                        {
+                            if running_row.epoch_id != queued_row.epoch_id {
+                                running_row.epoch_id = queued_row.epoch_id;
+                                absorbed.epoch_id = Some(queued_row.epoch_id);
+                            }
+                        }
+                        let pending = inner
+                            .queue
+                            .iter()
+                            .filter(|batch| batch.epoch_id == active_epoch)
+                            .map(|batch| (batch.phase, batch.state == BatchState::Running))
+                            .collect::<Vec<_>>();
+                        inner.phase.reconcile_pending(active_epoch, pending);
+                    }
+                    if let Some(queued_meta) = inner.meta.remove(&(dbnum, false)) {
+                        absorbed_task_id = Some(queued_meta.task_id);
+                        absorbed.regen_roots = queued_meta.regen_roots;
+                        absorbed.catalogue_stamps = queued_meta.catalogue_stamps;
+                        absorbed.node_origin = queued_meta.node_origin;
+                        if let Some(running_meta) = inner.meta.get_mut(&(dbnum, true)) {
+                            if !absorbed.regen_roots.is_empty() {
+                                running_meta
+                                    .regen_roots
+                                    .extend(absorbed.regen_roots.iter().cloned());
+                                running_meta.regen_roots.sort();
+                                running_meta.regen_roots.dedup();
+                            }
+                            merge_catalogue_stamps(
+                                &mut running_meta.catalogue_stamps,
+                                &absorbed.catalogue_stamps,
+                            );
+                            if running_meta.node_origin.is_none() {
+                                if let Some(origin) = absorbed.node_origin.clone() {
+                                    running_meta.node_origin = Some(origin);
+                                    running_origin_adopted = true;
+                                }
+                            }
+                        }
+                    }
+                } else if queued_intent == BatchIntent::ApplyWindow && queued_start <= end_sesno {
+                    inner.queue[queued_index].start_sesno = end_sesno + 1;
+                    shifted_task_id = inner.meta.get(&(dbnum, false)).map(|m| m.task_id.clone());
+                }
             }
         }
+
+        let running_meta_snapshot = inner
+            .meta
+            .get(&(dbnum, true))
+            .map(|m| (m.task_id.clone(), m.node_origin.clone()));
         let mut effects = Vec::new();
-        if let Some(task_id) = task_id {
-            effects.push(ControlEffect::SetFrozenRange {
-                task_id: task_id.clone(),
-                end_sesno,
-                end_sesno_time,
-            });
-            effects.push(ControlEffect::LinkSupersession { task_id });
+        if let Some((task_id, running_origin)) = running_meta_snapshot {
+            if end_changed {
+                effects.push(ControlEffect::SetFrozenRange {
+                    task_id: task_id.clone(),
+                    end_sesno,
+                    end_sesno_time,
+                });
+                effects.push(ControlEffect::LinkSupersession {
+                    task_id: task_id.clone(),
+                });
+            }
+            if end_changed || running_origin_adopted {
+                effects.push(ControlEffect::SetTaskDetail {
+                    task_id,
+                    detail: batch_detail(
+                        running_intent.as_str(),
+                        running_model_start,
+                        end_sesno,
+                        reinit_trigger(running_intent, running_reinit_requested),
+                        running_origin.as_ref(),
+                    ),
+                });
+            }
         }
         if let Some(task_id) = shifted_task_id {
             effects.push(ControlEffect::SetQueuedStart {
@@ -1236,7 +1331,7 @@ impl BatchControlPlane {
                 publish_event: true,
             });
         }
-        effects
+        (absorbed, effects)
     }
 
     pub fn record_frozen_source(&self, dbnum: u32, running: bool, token: String) {
@@ -2084,5 +2179,382 @@ mod tests {
         let settled = cp.begin_discovery();
         cp.install_manifest(settled, [], false, []);
         assert_eq!(cp.dbnum_ingest_state(6001), DbnumIngestState::Settled);
+    }
+
+    fn regen(refno: &str, noun: &str) -> RegenRoot {
+        RegenRoot {
+            refno: refno.to_owned(),
+            noun: noun.to_owned(),
+        }
+    }
+
+    fn node_origin(refno: &str) -> NodeOrigin {
+        NodeOrigin {
+            refno: refno.to_owned(),
+            requested_at: "2026-12-07T16:00:00+08:00".to_owned(),
+            prerequisites: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sim_same_dbnum_multiple_queued_events_coalesce_into_single_run() {
+        let cp = plane();
+        let mut id = next_id();
+        let _ = cp.enqueue(&found(7997, 0, 5), false, "t0", &mut id);
+        let (running_7997, _) = cp.freeze_next(&LinkGateState::Open);
+        assert_eq!(running_7997.expect("running 7997").dbnum, 7997);
+
+        let (e1, _) = cp.enqueue(&found(8000, 725, 726), false, "t1", &mut id);
+        let (e2, _) = cp.enqueue(&found(8000, 725, 727), false, "t2", &mut id);
+        let (other, _) = cp.enqueue(&found(8001, 10, 11), false, "t3", &mut id);
+        let (e3, _) = cp.enqueue(&found(8000, 725, 728), false, "t4", &mut id);
+        let (e4, _) = cp.enqueue(&found(8000, 725, 730), false, "t5", &mut id);
+
+        assert_eq!(e1.outcome, Enqueued::New);
+        assert_eq!(e2.outcome, Enqueued::Merged);
+        assert_eq!(other.outcome, Enqueued::New);
+        assert_eq!(e3.outcome, Enqueued::Merged);
+        assert_eq!(e4.outcome, Enqueued::Merged);
+
+        assert_eq!(e2.info.task_id, e1.info.task_id);
+        assert_eq!(e3.info.task_id, e1.info.task_id);
+        assert_eq!(e4.info.task_id, e1.info.task_id);
+        assert_eq!(e4.info.position, 1);
+        assert_eq!(other.info.position, 2);
+
+        let rows = cp.snapshot();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].dbnum, 7997);
+        assert_eq!(rows[0].state, "running");
+        assert_eq!(rows[1].dbnum, 8000);
+        assert_eq!(rows[1].state, "queued");
+        assert_eq!((rows[1].start_sesno, rows[1].end_sesno), (726, 730));
+        assert_eq!(rows[2].dbnum, 8001);
+        assert_eq!(rows[2].state, "queued");
+        assert_eq!((rows[2].start_sesno, rows[2].end_sesno), (11, 11));
+
+        cp.finish(7997);
+        let (frozen_8000, _) = cp.freeze_next(&LinkGateState::Open);
+        let frozen_8000 = frozen_8000.expect("frozen 8000");
+        assert_eq!(frozen_8000.dbnum, 8000);
+        assert_eq!((frozen_8000.start_sesno, frozen_8000.end_sesno), (726, 730));
+
+        let (frozen_8001, _) = cp.freeze_next(&LinkGateState::Open);
+        assert_eq!(frozen_8001.expect("frozen 8001").dbnum, 8001);
+        assert!(cp.freeze_next(&LinkGateState::Open).0.is_none());
+    }
+
+    #[test]
+    fn sim_same_dbnum_running_absorbs_later_queued_events_at_freeze_point() {
+        let cp = plane();
+        let mut id = next_id();
+        let _ = cp.enqueue(&found(8000, 725, 727), false, "t1", &mut id);
+        let (running, _) = cp.freeze_next(&LinkGateState::Open);
+        let running = running.expect("running 8000");
+        assert_eq!((running.start_sesno, running.end_sesno), (726, 727));
+
+        let (b1, _) = cp.enqueue(&found(8000, 725, 728), false, "t2", &mut id);
+        let (b2, _) = cp.enqueue(&found(8000, 725, 729), false, "t3", &mut id);
+        let (b3, _) = cp.enqueue(&found(8000, 725, 730), false, "t4", &mut id);
+
+        assert_eq!(b1.outcome, Enqueued::BehindRunning);
+        assert_eq!(b2.outcome, Enqueued::Merged);
+        assert_eq!(b3.outcome, Enqueued::Merged);
+        assert_eq!(b2.info.task_id, b1.info.task_id);
+        assert_eq!(b3.info.task_id, b1.info.task_id);
+        assert_eq!((b3.info.start_sesno, b3.info.end_sesno), (728, 730));
+
+        let (_absorbed, effects) = cp.record_frozen_end(8000, 730, None);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            ControlEffect::FinishTaskSucceeded { task_id, result, publish_event: true }
+                if task_id == &b1.info.task_id && result["status"] == "absorbed_by_running"
+        )));
+        let rows = cp.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "running");
+        assert_eq!((rows[0].start_sesno, rows[0].end_sesno), (726, 730));
+
+        cp.finish(8000);
+        assert!(cp.freeze_next(&LinkGateState::Open).0.is_none());
+
+        let cp_trim = plane();
+        let mut id_trim = next_id();
+        let _ = cp_trim.enqueue(&found(8000, 725, 727), false, "t1", &mut id_trim);
+        let _ = cp_trim.freeze_next(&LinkGateState::Open);
+        let (queued, _) = cp_trim.enqueue(&found(8000, 725, 731), false, "t2", &mut id_trim);
+        assert_eq!(queued.outcome, Enqueued::BehindRunning);
+        assert_eq!((queued.info.start_sesno, queued.info.end_sesno), (728, 731));
+
+        let (_absorbed, trim_effects) = cp_trim.record_frozen_end(8000, 729, None);
+        assert!(trim_effects.iter().any(|effect| matches!(
+            effect,
+            ControlEffect::SetQueuedStart { task_id, start_sesno: 730, .. }
+                if task_id == &queued.info.task_id
+        )));
+        let rows_trim = cp_trim.snapshot();
+        assert_eq!(rows_trim.len(), 2);
+        assert_eq!(rows_trim[0].state, "running");
+        assert_eq!((rows_trim[0].start_sesno, rows_trim[0].end_sesno), (726, 729));
+        assert_eq!(rows_trim[1].state, "queued");
+        assert_eq!((rows_trim[1].start_sesno, rows_trim[1].end_sesno), (730, 731));
+
+        cp_trim.finish(8000);
+        let (next, _) = cp_trim.freeze_next(&LinkGateState::Open);
+        let next = next.expect("trimmed successor");
+        assert_eq!((next.start_sesno, next.end_sesno), (730, 731));
+    }
+
+    #[test]
+    fn sim_same_dbnum_freeze_point_absorbs_same_end_model_only_and_merges_metadata() {
+        let cp = plane();
+        let mut id = next_id();
+        let running_model = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(725),
+            ..found(8000, 725, 728)
+        };
+        let _ = cp.enqueue(&running_model, false, "t1", &mut id);
+        let (running, _) = cp.freeze_next(&LinkGateState::Open);
+        let mut running = running.expect("running 8000");
+
+        let cascade = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(727),
+            regen_roots: vec![regen("24384/24776", "EQUI")],
+            catalogue_stamps: BTreeMap::from([(5052, 192)]),
+            ..found(8000, 727, 728)
+        };
+        let (queued, _) = cp.enqueue(&cascade, false, "t2", &mut id);
+        assert_eq!(queued.outcome, Enqueued::BehindRunning);
+        assert_eq!(cp.snapshot().len(), 2);
+
+        let (absorbed, effects) = cp.record_frozen_end(8000, 728, None);
+        running.apply_frozen_end(728, &absorbed);
+
+        assert_eq!(cp.snapshot().len(), 1);
+        assert_eq!(absorbed.regen_roots, vec![regen("24384/24776", "EQUI")]);
+        assert_eq!(absorbed.catalogue_stamps, BTreeMap::from([(5052, 192)]));
+        assert_eq!(running.regen_roots, vec![regen("24384/24776", "EQUI")]);
+        assert_eq!(running.catalogue_stamps, BTreeMap::from([(5052, 192)]));
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            ControlEffect::FinishTaskSucceeded { task_id, result, .. }
+                if task_id == &queued.info.task_id && result["status"] == "absorbed_by_running"
+        )));
+        let running_meta = cp.lock().meta.get(&(8000, true)).cloned().expect("running meta");
+        assert_eq!(running_meta.regen_roots, vec![regen("24384/24776", "EQUI")]);
+        assert_eq!(running_meta.catalogue_stamps, BTreeMap::from([(5052, 192)]));
+
+        let cp_cross = plane();
+        let mut id_cross = next_id();
+        let _ = cp_cross.enqueue(&found(8000, 725, 728), false, "t1", &mut id_cross);
+        let _ = cp_cross.freeze_next(&LinkGateState::Open);
+        let cross_cascade = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(727),
+            regen_roots: vec![regen("24384/24776", "EQUI")],
+            catalogue_stamps: BTreeMap::from([(5052, 192)]),
+            ..found(8000, 728, 728)
+        };
+        let (cross_queued, _) = cp_cross.enqueue(&cross_cascade, false, "t2", &mut id_cross);
+        assert_eq!(cross_queued.outcome, Enqueued::BehindRunning);
+        let (cross_absorbed, _) = cp_cross.record_frozen_end(8000, 728, None);
+        assert!(cross_absorbed.is_empty());
+        assert_eq!(
+            cp_cross.snapshot().len(),
+            2,
+            "ApplyWindow 在飞不得提前完结并吸收后继 ModelOnly"
+        );
+    }
+
+    #[test]
+    fn sim_same_dbnum_freeze_point_absorption_preserves_queued_metadata_and_node_origin() {
+        let cp = plane();
+        let mut id = next_id();
+        let _ = cp.enqueue(&found(8000, 725, 727), false, "t1", &mut id);
+        let (running, _) = cp.freeze_next(&LinkGateState::Open);
+        let mut running = running.expect("running 8000");
+
+        let successor = DiscoveredBatch {
+            regen_roots: vec![regen("24384/24776", "EQUI")],
+            catalogue_stamps: BTreeMap::from([(5052, 192)]),
+            ..found(8000, 725, 728)
+        };
+        let (queued, _) = cp.enqueue(&successor, false, "t2", &mut id);
+        assert_eq!(queued.outcome, Enqueued::BehindRunning);
+        let _ = cp.tag_node_origin(8000, node_origin("24384/24776"));
+
+        let (absorbed, effects) = cp.record_frozen_end(8000, 730, None);
+        running.apply_frozen_end(730, &absorbed);
+
+        assert_eq!(cp.snapshot().len(), 1);
+        assert_eq!(running.end_sesno, 730);
+        assert_eq!(running.regen_roots, vec![regen("24384/24776", "EQUI")]);
+        assert_eq!(running.catalogue_stamps, BTreeMap::from([(5052, 192)]));
+        let running_meta = cp.lock().meta.get(&(8000, true)).cloned().expect("running meta");
+        assert_eq!(running_meta.regen_roots, vec![regen("24384/24776", "EQUI")]);
+        assert_eq!(running_meta.catalogue_stamps, BTreeMap::from([(5052, 192)]));
+        assert_eq!(
+            cp.node_origin_of(8000, true).map(|origin| origin.refno),
+            Some("24384/24776".to_owned())
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            ControlEffect::SetTaskDetail { task_id, detail }
+                if task_id == &running.task_id
+                    && detail["frozen_target_sesno"] == 730
+                    && detail["origin"]["refno"] == "24384/24776"
+        )));
+    }
+
+    #[test]
+    fn sim_same_dbnum_freeze_point_protects_whole_library_model_only_and_apply_behind_model_only() {
+        let cp_whole = plane();
+        let mut id_whole = next_id();
+        let _ = cp_whole.enqueue(&found(8000, 725, 728), false, "t1", &mut id_whole);
+        let _ = cp_whole.freeze_next(&LinkGateState::Open);
+        let whole_model = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(0),
+            ..found(8000, 728, 728)
+        };
+        let _ = cp_whole.enqueue(&whole_model, false, "t2", &mut id_whole);
+        let (absorbed, _) = cp_whole.record_frozen_end(8000, 729, None);
+        assert!(absorbed.is_empty());
+        let rows = cp_whole.snapshot();
+        assert_eq!(rows.len(), 2, "整库或更早起点 ModelOnly 不得被窄增量批吞掉");
+        assert_eq!(rows[1].intent, "model_only");
+        assert_eq!((rows[1].start_sesno, rows[1].end_sesno), (1, 728));
+
+        let cp_none_whole = plane();
+        let mut id_none_whole = next_id();
+        let narrow_model = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(725),
+            ..found(8000, 725, 728)
+        };
+        let _ = cp_none_whole.enqueue(&narrow_model, false, "t1", &mut id_none_whole);
+        let _ = cp_none_whole.freeze_next(&LinkGateState::Open);
+        let none_whole = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: None,
+            ..found(8000, 725, 728)
+        };
+        let _ = cp_none_whole.enqueue(&none_whole, false, "t2", &mut id_none_whole);
+        let (none_absorbed, _) = cp_none_whole.record_frozen_end(8000, 728, None);
+        assert!(none_absorbed.is_empty());
+        assert_eq!(
+            cp_none_whole.snapshot().len(),
+            2,
+            "model_start_sesno=None 的整库 ModelOnly 不得被窄 ModelOnly 吞掉"
+        );
+
+        let cp_apply = plane();
+        let mut id_apply = next_id();
+        let queued_model = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(720),
+            ..found(8000, 725, 725)
+        };
+        let _ = cp_apply.enqueue(&queued_model, false, "t1", &mut id_apply);
+        let _ = cp_apply.freeze_next(&LinkGateState::Open);
+        let (behind_apply, _) = cp_apply.enqueue(&found(8000, 725, 727), false, "t2", &mut id_apply);
+        assert_eq!(behind_apply.outcome, Enqueued::BehindRunning);
+        let _ = cp_apply.record_frozen_end(8000, 728, None);
+        let apply_rows = cp_apply.snapshot();
+        assert_eq!(apply_rows.len(), 2, "ModelOnly 运行中不得吞掉后继 ApplyWindow");
+        assert_eq!(apply_rows[1].intent, "apply_window");
+        assert_eq!((apply_rows[1].start_sesno, apply_rows[1].end_sesno), (726, 727));
+    }
+
+    #[test]
+    fn sim_same_dbnum_freeze_point_absorption_keeps_active_epoch_alive_until_running_finishes() {
+        let cp = plane();
+        let mut id = next_id();
+        let _ = cp.enqueue(&found(8000, 725, 727), false, "t1", &mut id);
+        let (running, _) = cp.freeze_next(&LinkGateState::Open);
+        let mut running = running.expect("running 8000");
+
+        let epoch = cp.begin_discovery();
+        let mut active_queued = found(8000, 725, 728);
+        active_queued.epoch_id = epoch;
+        cp.install_manifest(epoch, [DataPhase::Design], false, []);
+        let _ = cp.enqueue(&active_queued, false, "t2", &mut id);
+
+        let (absorbed, _) = cp.record_frozen_end(8000, 729, None);
+        assert_eq!(absorbed.epoch_id, Some(epoch));
+        running.apply_frozen_end(729, &absorbed);
+        assert_eq!(running.epoch_id, epoch);
+
+        let init_mid = cp.initialization_snapshot();
+        assert_eq!(init_mid.status, "running");
+        assert!(!init_mid.data_ready, "活跃 epoch 行被 running 吸收后在 finish 前不得提前 data_ready");
+        let rows = cp.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].epoch_id, epoch);
+
+        cp.finish(8000);
+        let init_done = cp.initialization_snapshot();
+        assert!(init_done.data_ready);
+        assert_eq!(init_done.status, "data_ready");
+    }
+
+    #[test]
+    fn retire_covered_window_for_stale_epoch_does_not_corrupt_new_epoch_manifest() {
+        let cp = plane();
+        let mut id = next_id();
+        let epoch1 = cp.begin_discovery();
+        let mut stale = found(8000, 1, 5);
+        stale.epoch_id = epoch1;
+        cp.install_manifest(epoch1, [DataPhase::Design], false, []);
+        let (stale_outcome, _) = cp.enqueue(&stale, false, "t1", &mut id);
+
+        let epoch2 = cp.begin_discovery();
+        cp.install_manifest(epoch2, [DataPhase::Design], false, []);
+        let applied = AppliedWatermark {
+            dbnum: 8000,
+            initialized: true,
+            owner_project: "P".into(),
+            db_type: "DESI".into(),
+            file_path: "D:/proj/db8000".into(),
+            applied_sesno: 5,
+        };
+        let (retired, _) = cp.retire_covered_window(&stale_outcome.info.task_id, &applied);
+        assert!(retired);
+
+        let snap = cp.initialization_snapshot();
+        assert_eq!(snap.epoch_id, epoch2);
+        assert_eq!(snap.status, "running");
+        assert!(!snap.data_ready);
+        assert_eq!(snap.current_phase, Some("design"));
+        assert!(!cp.rescan_requested());
+    }
+
+    #[test]
+    fn retire_covered_window_at_epoch_zero_preserves_steady_state() {
+        let cp = plane();
+        let mut id = next_id();
+        cp.mark_data_ready_without_manifest();
+        assert!(cp.mark_model_ready());
+
+        let (e1, _) = cp.enqueue(&found(8000, 1, 5), false, "t1", &mut id);
+        let _ = cp.enqueue(&found(8001, 1, 6), false, "t2", &mut id);
+        let applied = AppliedWatermark {
+            dbnum: 8000,
+            initialized: true,
+            owner_project: "P".into(),
+            db_type: "DESI".into(),
+            file_path: "D:/proj/db8000".into(),
+            applied_sesno: 5,
+        };
+        let (retired, _) = cp.retire_covered_window(&e1.info.task_id, &applied);
+        assert!(retired);
+
+        let snap = cp.initialization_snapshot();
+        assert!(snap.data_ready);
+        assert!(snap.model_ready);
+        assert_eq!(snap.status, "model_ready");
+        assert!(!cp.rescan_requested());
     }
 }

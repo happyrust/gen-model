@@ -1,0 +1,85 @@
+{
+  "name": "ams8000-stress-multi-db-concurrent-burst",
+  "registry": [],
+  "_doc": "压测：三库（8000 主库 + 7997 6772 根大库 + 7741 MERGE CHANGES 库）并发突发推盘并叠加紧缩数据事务切片上限（data_tx_max_bytes=131072 / rows=250 / elements=100）。",
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "probe_execute": true,
+  "expect_unselected_non_empty": true,
+  "companions": [
+    {
+      "dbnum": 7997,
+      "db_file": "AvevaMarineSample/ams000/ams7997_0001",
+      "fixture_dir": "tests/fixtures/sessions/ams7997-plan-chain",
+      "start": 443
+    },
+    {
+      "dbnum": 7741,
+      "db_file": "AvevaMarineSample/ams000/ams7741_0001",
+      "fixture_dir": "tests/fixtures/sessions/ams7741-merge-chain",
+      "start": 2
+    }
+  ],
+  "config_overrides": {
+    "data_tx_max_bytes": 131072,
+    "data_tx_max_write_rows": 250,
+    "data_tx_elements": 100
+  },
+  "service_env": {
+    "AIOS_WATCH_POLL_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_SETTLE_MS": "1500",
+    "AIOS_ROOT_ENUMERATION_PARITY": "0",
+    "AIOS_ROOM_COLLECT_PARITY": "0"
+  },
+  "start": 725,
+  "init": {
+    "to": 725,
+    "records_present": ["24384/24776", "24384/23257"],
+    "generate_prime": ["24384/24776", "24384/23257"],
+    "stash_records": ["24384/24776", "24384/23257"]
+  },
+  "steps": [
+    {
+      "to": 726,
+      "no_wait": true,
+      "companion_to": { "7997": 444, "7741": 76 }
+    },
+    {
+      "to": 727,
+      "no_wait": true,
+      "companion_to": { "7997": 445, "7741": 77 }
+    },
+    {
+      "to": 728,
+      "task_state": "succeeded",
+      "expect_in_sync": { "7997": 445, "7741": 77 },
+      "records_present": ["24384/24776", "24384/23257"],
+      "room_edges": { "24384/24776": { "present": ["R224"], "exact": true } },
+      "generate_already_available": ["24384/24776", "24384/23257"],
+      "timeout_secs": 300
+    },
+    {
+      "to": 729,
+      "no_wait": true,
+      "companion_to": { "7997": 446 }
+    },
+    {
+      "to": 730,
+      "no_wait": true,
+      "companion_to": { "7997": 447, "7741": 91 }
+    },
+    {
+      "to": 731,
+      "task_state": "succeeded",
+      "expect_in_sync": { "7997": 447, "7741": 91 },
+      "records_present": ["24384/24776", "24384/23257"],
+      "records_equal_to_step": 725,
+      "room_edges": { "24384/24776": { "present": ["R224"], "exact": true } },
+      "generate_already_available": ["24384/24776", "24384/23257"],
+      "log_must_not_contain": ["[模型目标核对]"],
+      "timeout_secs": 300
+    }
+  ]
+}
