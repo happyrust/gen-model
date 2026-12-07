@@ -631,7 +631,8 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
         DataPhase, IncrementHost, ModelRetryReleased, ParkCause,
     };
     use crate::data_interface::model_root_ledger as ledger;
-    use crate::data_interface::startup_reconcile::{ all_chasing_backing_off, steady_catch_up_plan, };
+    use crate::data_interface::startup_reconcile::all_chasing_backing_off;
+    use aios_increment::reconcile::steady_catch_up_verdict;
     use std::time::Instant;
     let increment = IncrementHost::for_tests();
     let dbnum = 996_401;
@@ -641,7 +642,7 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
         ledger::forget_dbnum(dbnum);
     }
     let catch_up_enqueues = |dbnum: u32| {
-        steady_catch_up_plan(
+        steady_catch_up_verdict(
             1139,
             1130,
             1139,
@@ -649,7 +650,7 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
             all_chasing_backing_off(dbnum, 1139, Instant::now()),
             increment.batch_failure_parked(dbnum, 1139).is_some(),
         )
-        .is_some()
+        .is_ok()
     };
     assert_eq!(release_model_retry(&increment, dbnum), None, "没有账的库：什么都不发生");
     assert!(catch_up_enqueues(dbnum));

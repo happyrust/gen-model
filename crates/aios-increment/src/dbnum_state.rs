@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -880,6 +880,64 @@ pub async fn applied_sesno_on(
         row.map(|r| (r.applied_sesno, r.sesno)),
     )
     .unwrap_or(0))
+}
+
+/// 水位行上的库级生成器落款：`dbnum -> model_generator`，仅收已盖过模型水位的库。
+pub async fn stamped_generators_on(
+    db: &Surreal<Any>,
+) -> anyhow::Result<BTreeMap<u32, Option<String>>> {
+    #[derive(Deserialize)]
+    struct Row {
+        dbnum: u32,
+        #[serde(default)]
+        model_generator: Option<String>,
+    }
+    let mut response = db
+        .query(
+            "SELECT dbnum, model_generator FROM dbnum_watermark \
+             WHERE dbnum != NONE AND model_sesno != NONE AND model_sesno > 0;",
+        )
+        .await?
+        .check()?;
+    let rows: Vec<Row> = response.take(0)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.dbnum, row.model_generator))
+        .collect())
+}
+
+/// 每个设计库的库级目录落款：`DESI dbnum -> (CATA dbnum -> 最小会话)`。
+pub async fn library_catalogue_stamps_on(
+    db: &Surreal<Any>,
+) -> anyhow::Result<BTreeMap<u32, BTreeMap<u32, u32>>> {
+    #[derive(Deserialize)]
+    struct Row {
+        dbnum: u32,
+        #[serde(default)]
+        model_catalogue_sessions: Option<Vec<CatalogueStampRow>>,
+    }
+    let mut response = db
+        .query(
+            "SELECT dbnum, model_catalogue_sessions FROM dbnum_watermark \
+             WHERE model_catalogue_sessions != NONE AND array::len(model_catalogue_sessions) > 0;",
+        )
+        .await?
+        .check()?;
+    let mut out: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
+    for row in response.take::<Vec<Row>>(0)? {
+        let stamps = row.model_catalogue_sessions.unwrap_or_default();
+        if stamps.is_empty() {
+            continue;
+        }
+        let entry = out.entry(row.dbnum).or_default();
+        for stamp in stamps {
+            entry
+                .entry(stamp.dbnum)
+                .and_modify(|kept| *kept = (*kept).min(stamp.session))
+                .or_insert(stamp.session);
+        }
+    }
+    Ok(out)
 }
 
 pub fn classify_scan_against_prior(
@@ -1924,5 +1982,35 @@ mod tests {
         assert!(restore_persisted_pause_on(&db).await.unwrap());
         set_paused_persistent_on(&db, false).await.unwrap();
         assert!(!restore_persisted_pause_on(&db).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn watermark_stamp_queries_read_generator_and_catalogue_stamps_from_mem_db() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("watermark_stamps").await.unwrap();
+        db.query(
+            "CREATE dbnum_watermark:8000 SET dbnum = 8000, model_sesno = 10, model_generator = 'gen-v2', \
+             model_catalogue_sessions = [{ dbnum: 7000, session: 50 }, { dbnum: 7000, session: 40 }, { dbnum: 7001, session: 8 }];\
+             CREATE dbnum_watermark:8001 SET dbnum = 8001, model_sesno = 5, model_catalogue_sessions = [];\
+             CREATE dbnum_watermark:8002 SET dbnum = 8002, model_sesno = 0, model_generator = 'gen-v1';\
+             CREATE dbnum_watermark:8003 SET dbnum = 8003, model_sesno = 3, model_catalogue_sessions = NONE;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let generators = stamped_generators_on(&db).await.unwrap();
+        assert_eq!(generators.len(), 3, "model_sesno == 0 的 8002 不收入");
+        assert_eq!(generators.get(&8000), Some(&Some("gen-v2".to_string())));
+        assert_eq!(generators.get(&8001), Some(&None));
+        assert_eq!(generators.get(&8003), Some(&None));
+        assert!(!generators.contains_key(&8002));
+
+        let cata = library_catalogue_stamps_on(&db).await.unwrap();
+        assert_eq!(cata.len(), 1, "忽略空数组 8001 与 NONE 8003");
+        let lib8000 = cata.get(&8000).unwrap();
+        assert_eq!(lib8000.get(&7000), Some(&40), "同目录多条落款取最小会话");
+        assert_eq!(lib8000.get(&7001), Some(&8));
     }
 }

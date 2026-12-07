@@ -2975,7 +2975,7 @@ impl AiosDBManager {
         }
         let mut applied = verdict.applied_sesno();
         // 这一窗的模型左端（ADR-058 D4 修订 / ADR-079）：模型水位落后于数据水位时，
-        let model_floor = crate::data_interface::startup_reconcile::startup_model_recovery_plan(
+        let model_floor = aios_increment::reconcile::startup_model_recovery_plan(
             applied,
             verdict
                 .prior

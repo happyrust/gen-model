@@ -13,13 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::data_interface::increment_host::{
-    BatchIntent, DataPhase, DiscoveredBatch, Enqueued, IncrementHost, StartupCoverage,
-    StartupReconcile,
+    DataPhase, DiscoveredBatch, Enqueued, IncrementHost, StartupCoverage, StartupReconcile,
 };
 use crate::data_interface::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
 
-pub(crate) use aios_increment::reconcile::{
-    StartupModelRecoveryPlan, startup_model_recovery_plan,
+use aios_increment::reconcile::{
+    GeneratorCheck, StartupPlan, model_only_batch, plan_startup_recovery,
 };
 
 /// 启动期把模型水位与数据水位对齐，落后的库排 ModelOnly（ADR-058 D4 / ADR-079）。
@@ -149,7 +148,7 @@ enum StartupTargetLookup {
     Unreadable(anyhow::Error),
 }
 
-pub(crate) use aios_increment::reconcile::startup_reconcile_result;
+use aios_increment::reconcile::startup_reconcile_result;
 
 async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) -> StartupCoverage {
     let mut coverage = StartupCoverage {
@@ -299,7 +298,6 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
     }
 
     // GitHub #73：库级生成器落款。读不到（`None`）这一轮不按生成器排——不许一次库抖动把每个库都排一遍。
-    let generator = crate::data_interface::generator_reconcile::current_generator();
     let generator_rebuild_enabled = crate::options::model_rebuild_on_generator_change();
     let stamped_generators = match crate::data_interface::generator_reconcile::stamped_generators()
         .await
@@ -310,137 +308,46 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
             None
         }
     };
-    let mut generator_stale: Vec<u32> = Vec::new();
-
-    let mut examined = 0usize;
-    let mut windows = 0usize;
-    let mut enqueued = 0usize;
-    let mut unreadable = 0usize;
-    let mut not_in_mdb: Vec<u32> = Vec::new();
-    let window_failed = 0usize;
-    for dbnum in candidate_dbnums {
-        if !increment.watch_admits(dbnum) {
-            continue;
-        }
-        examined += 1;
-        let Some(state) = registered_by_dbnum.get(&dbnum) else {
-            not_in_mdb.push(dbnum);
-            continue;
-        };
-        if !state.db_type.eq_ignore_ascii_case("DESI") || state.applied_sesno <= 0 {
-            continue;
-        }
-        // GitHub #73：生成器变了的库整库重排（起点 0），压过「只欠一窗」的水位判决——那一窗的根也在整库里。
-        // 落款读不到时这一轮不按生成器排；开关关着只点名（`generator_stale_dbnums`）。
-        let stamped_generator = stamped_generators
-            .as_ref()
-            .map(|stamped| stamped.get(&dbnum).and_then(|stamped| stamped.as_deref()));
-        if let Some(stamped_generator) = stamped_generator
-            && crate::data_interface::generator_reconcile::generator_stale(
-                state.model_sesno,
-                stamped_generator,
-                generator,
-            )
-        {
-            generator_stale.push(dbnum);
-        }
-        let generator_plan = stamped_generator.and_then(|stamped_generator| {
-            crate::data_interface::generator_reconcile::generator_recovery_plan(
-                state.model_sesno,
-                stamped_generator,
-                generator,
-                generator_rebuild_enabled,
-            )
-        });
-        // 一级过滤：两枚水位决定要不要排 ModelOnly（ADR-079）。这个纯决策也由真实停机重启测试
-        let Some(recovery) = generator_plan
-            .or_else(|| startup_model_recovery_plan(state.applied_sesno, state.model_sesno))
-        else {
-            continue;
-        };
-        // 先问「在不在当前 MDB」，再问「文件最新是哪一版」：两句失败的含义不同（#7），
-        let source = match tokio::task::spawn_blocking(move || {
-            match crate::data_interface::model_source::source_file_lookup(dbnum) {
-                Ok(None) => StartupTargetLookup::NotInMdb,
-                Err(error) => StartupTargetLookup::Unreadable(error),
-                Ok(Some(_)) => {
-                    match crate::data_interface::model_source::latest_source_version(dbnum) {
-                        Ok(target) => StartupTargetLookup::Found(target),
-                        Err(error) => StartupTargetLookup::Unreadable(error),
+    let StartupRecoveryExecution {
+        examined,
+        windows,
+        enqueued,
+        unreadable,
+        mut not_in_mdb,
+        generator_stale,
+    } = execute_startup_recoveries(
+        increment,
+        &candidate_dbnums,
+        &registered_by_dbnum,
+        &GeneratorCheck {
+            current: crate::data_interface::generator_reconcile::current_generator(),
+            enabled: generator_rebuild_enabled,
+            stamps: stamped_generators.as_ref(),
+        },
+        |dbnum| async move {
+            match tokio::task::spawn_blocking(move || {
+                match crate::data_interface::model_source::source_file_lookup(dbnum) {
+                    Ok(None) => StartupTargetLookup::NotInMdb,
+                    Err(error) => StartupTargetLookup::Unreadable(error),
+                    Ok(Some(_)) => {
+                        match crate::data_interface::model_source::latest_source_version(dbnum) {
+                            Ok(target) => StartupTargetLookup::Found(target),
+                            Err(error) => StartupTargetLookup::Unreadable(error),
+                        }
                     }
                 }
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => StartupTargetLookup::Unreadable(anyhow::anyhow!(
+                    "读取文件最新会话的阻塞任务异常: {error}"
+                )),
             }
-        })
-        .await
-        {
-            Ok(StartupTargetLookup::Found(target)) => target,
-            Ok(StartupTargetLookup::NotInMdb) => {
-                not_in_mdb.push(dbnum);
-                continue;
-            }
-            Ok(StartupTargetLookup::Unreadable(error)) => {
-                unreadable += 1;
-                println!(
-                    "模型水位核对跳过 dbnum={dbnum}（取不到文件最新会话，按未确认处理，\
-                     启动继续）: {error:#}"
-                );
-                continue;
-            }
-            Err(error) => {
-                unreadable += 1;
-                println!(
-                    "模型水位核对跳过 dbnum={dbnum}（读取文件最新会话的阻塞任务异常，\
-                     按未确认处理，启动继续）: {error}"
-                );
-                continue;
-            }
-        };
-        println!(
-            "[model-completion] dbnum={dbnum} applied={} model={} reason={}",
-            state.applied_sesno, state.model_sesno, recovery.reason,
-        );
-        if source.sesno < state.applied_sesno as u32 {
-            unreadable += 1;
-            println!(
-                "模型恢复跳过 dbnum={dbnum}：登记应用水位 {} 超过文件最新 {}",
-                state.applied_sesno, source.sesno
-            );
-            continue;
-        }
-        windows += 1;
-        let model_start_sesno = recovery.model_start_sesno;
-        let found = DiscoveredBatch {
-            project: state.owner_project.clone(),
-            dbnum,
-            db_type: state.db_type.clone(),
-            phase: DataPhase::Design,
-            epoch_id: 0,
-            intent: BatchIntent::ModelOnly,
-            model_start_sesno: Some(model_start_sesno),
-            path: source.file.clone(),
-            file_name: source
-                .file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| state.file_name.clone()),
-            applied_sesno: state.applied_sesno,
-            file_latest_sesno: state.applied_sesno,
-            previous_observed_sesno: state.applied_sesno,
-            first_pending_sesno_time: None,
-            file_latest_sesno_time: state.applied_sesno_time.clone(),
-            reinit_requested: false,
-            regen_roots: Vec::new(),
-            catalogue_stamps: BTreeMap::new(),
-        };
-        let outcome = increment.enqueue(&found, false);
-        if outcome.outcome != Enqueued::AlreadyCovered {
-            enqueued += 1;
-        }
-        println!(
-            "启动模型恢复已排 Task dbnum={dbnum} model={}→{} intent={} task={}",
-            model_start_sesno, state.applied_sesno, outcome.info.intent, outcome.info.task_id
-        );
-    }
+        },
+    )
+    .await;
+    let window_failed = 0usize;
     for line in crate::data_interface::cross_db_handoff::replay_pending_handoffs(
         increment, "startup", false, None,
     )
@@ -503,6 +410,91 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
     coverage
 }
 
+struct StartupRecoveryExecution {
+    examined: usize,
+    windows: usize,
+    enqueued: usize,
+    unreadable: usize,
+    not_in_mdb: Vec<u32>,
+    generator_stale: Vec<u32>,
+}
+
+async fn execute_startup_recoveries<F, Fut>(
+    increment: &IncrementHost,
+    declared: &BTreeSet<u32>,
+    registered: &BTreeMap<u32, crate::data_interface::dbnum_state::DbnumState>,
+    generator: &GeneratorCheck<'_>,
+    mut lookup_source: F,
+) -> StartupRecoveryExecution
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = StartupTargetLookup>,
+{
+    let StartupPlan {
+        examined,
+        not_registered: mut not_in_mdb,
+        generator_stale,
+        recoveries,
+    } = plan_startup_recovery(
+        declared,
+        registered,
+        |dbnum| increment.watch_admits(dbnum),
+        generator,
+    );
+
+    let mut windows = 0usize;
+    let mut enqueued = 0usize;
+    let mut unreadable = 0usize;
+    for (dbnum, recovery) in recoveries {
+        let state = &registered[&dbnum];
+        let source = match lookup_source(dbnum).await {
+            StartupTargetLookup::Found(target) => target,
+            StartupTargetLookup::NotInMdb => {
+                not_in_mdb.push(dbnum);
+                continue;
+            }
+            StartupTargetLookup::Unreadable(error) => {
+                unreadable += 1;
+                println!(
+                    "模型水位核对跳过 dbnum={dbnum}（取不到文件最新会话，按未确认处理，\
+                     启动继续）: {error:#}"
+                );
+                continue;
+            }
+        };
+        println!(
+            "[model-completion] dbnum={dbnum} applied={} model={} reason={}",
+            state.applied_sesno, state.model_sesno, recovery.reason,
+        );
+        if source.sesno < state.applied_sesno as u32 {
+            unreadable += 1;
+            println!(
+                "模型恢复跳过 dbnum={dbnum}：登记应用水位 {} 超过文件最新 {}",
+                state.applied_sesno, source.sesno
+            );
+            continue;
+        }
+        windows += 1;
+        let outcome = increment.enqueue(&model_only_batch(state, recovery, source.file), false);
+        if outcome.outcome != Enqueued::AlreadyCovered {
+            enqueued += 1;
+        }
+        println!(
+            "启动模型恢复已排 Task dbnum={dbnum} model={}→{} intent={} task={}",
+            recovery.model_start_sesno, state.applied_sesno, outcome.info.intent, outcome.info.task_id
+        );
+    }
+
+    StartupRecoveryExecution {
+        examined,
+        windows,
+        enqueued,
+        unreadable,
+        not_in_mdb,
+        generator_stale,
+    }
+}
+
 /// `/health.model_catch_up_enqueued_total`：本进程稳态补偿累计排了几条 `ModelOnly`（进程内计数）。
 static MODEL_CATCH_UP_ENQUEUED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
@@ -512,8 +504,8 @@ pub fn model_catch_up_enqueued_total() -> u64 {
 }
 
 #[cfg(test)]
-pub(crate) use aios_increment::reconcile::steady_catch_up_plan;
-pub(crate) use aios_increment::reconcile::steady_catch_up_verdict;
+use aios_increment::reconcile::steady_catch_up_verdict;
+use aios_increment::reconcile::{CatchUpGates, plan_steady_catch_up};
 
 /// 稳态补偿这一拍对一个库的去向（[`reconcile_model_catch_up_for`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -548,29 +540,24 @@ pub(crate) async fn reconcile_model_catch_up(increment: &IncrementHost) {
 /// [`reconcile_model_catch_up`] 的本体。`only = None` 是周期对账那一拍：看范围里的每个库，不看返回值。
 /// `only = Some(名单)` 是人工执行（`update/execute`，2026-11-12）：它刚给名单里的库清了失败账与失败根的退避
 /// （`manual_update::release_model_retry`），模型补算这就该重排——排法还是这里的同一枚水位判据、同一个入队形状，
-pub(crate) async fn reconcile_model_catch_up_for(
+async fn execute_steady_catch_up<B, F, Fut>(
     increment: &IncrementHost,
+    declared: &BTreeSet<u32>,
+    registered: &BTreeMap<u32, crate::data_interface::dbnum_state::DbnumState>,
     only: Option<&BTreeSet<u32>>,
-) -> BTreeMap<u32, CatchUpOutcome> {
+    is_backing_off: B,
+    mut lookup_source: F,
+) -> (usize, BTreeMap<u32, CatchUpOutcome>)
+where
+    B: Fn(u32, i32) -> bool,
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<
+        Output = anyhow::Result<crate::data_interface::model_source::SourceVersion>,
+    >,
+{
     let mut outcomes: BTreeMap<u32, CatchUpOutcome> = BTreeMap::new();
-    // 这一拍整个没跑成：名单里的库各记一句（周期对账没有名单，只留日志）。
-    let aborted = |reason: &str| -> BTreeMap<u32, CatchUpOutcome> {
-        only.into_iter()
-            .flatten()
-            .map(|dbnum| (*dbnum, CatchUpOutcome::Skipped(reason.to_owned())))
-            .collect()
-    };
-    let declared = match current_mdb_design_dbnums().await {
-        Ok(dbnums) => dbnums,
-        Err(error) => {
-            log::warn!(
-                "[reconcile] model catch-up：取不到当前 MDB 的 DESI 成员，这一拍不排: {error:#}"
-            );
-            return aborted("取不到当前 MDB 的 DESI 成员，这一拍没跑成（见服务日志）");
-        }
-    };
     if let Some(only) = only {
-        for dbnum in only.difference(&declared) {
+        for dbnum in only.difference(declared) {
             outcomes.insert(
                 *dbnum,
                 CatchUpOutcome::Skipped("不在当前 MDB 的 DESI 成员里，稳态补偿不管它".to_owned()),
@@ -578,83 +565,44 @@ pub(crate) async fn reconcile_model_catch_up_for(
         }
     }
     if declared.is_empty() {
-        return outcomes;
+        return (0, outcomes);
     }
-    let registered = match crate::data_interface::dbnum_state::list_registered().await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|state| (state.dbnum, state))
-            .collect::<BTreeMap<_, _>>(),
-        Err(error) => {
-            log::warn!("[reconcile] model catch-up：读不到 DBNUM 注册表，这一拍不排: {error:#}");
-            return aborted("读不到 DBNUM 注册表，这一拍没跑成（见服务日志）");
-        }
-    };
-    // 队列行取一次快照：这一拍的入队决定都按它看；上一拍排的行在里面，
     let queued: BTreeSet<u32> = increment
         .snapshot()
         .into_iter()
         .map(|row| row.dbnum)
         .collect();
-    let now = Instant::now();
+    let verdicts = plan_steady_catch_up(
+        declared,
+        registered,
+        |dbnum| increment.watch_admits(dbnum),
+        only,
+        &CatchUpGates {
+            queued: &queued,
+            all_chasing_backing_off: &is_backing_off,
+            parked: &|dbnum, latest| increment.batch_failure_parked(dbnum, latest).is_some(),
+        },
+    );
     let mut enqueued = 0usize;
-    for dbnum in declared {
-        if only.is_some_and(|only| !only.contains(&dbnum)) {
-            continue;
-        }
-        // 去向只在有名单时记（人工执行要回话）；周期对账那一拍不看，不为它攒几百句话。
+    for (dbnum, verdict) in verdicts {
         let mut skip = |reason: &str| {
             if only.is_some() {
                 outcomes.insert(dbnum, CatchUpOutcome::Skipped(reason.to_owned()));
             }
         };
-        if !increment.watch_admits(dbnum) {
-            skip("不在监听范围内，稳态补偿不管它");
-            continue;
-        }
-        let Some(state) = registered.get(&dbnum) else {
-            skip("DBNUM 注册表里没有它");
-            continue;
-        };
-        if !state.db_type.eq_ignore_ascii_case("DESI") {
-            skip("登记的不是 DESI 库");
-            continue;
-        }
-        let all_backing_off = all_chasing_backing_off(dbnum, state.applied_sesno, now);
-        let plan = match steady_catch_up_verdict(
-            state.applied_sesno,
-            state.model_sesno,
-            state.file_latest_sesno,
-            queued.contains(&dbnum),
-            all_backing_off,
-            increment
-                .batch_failure_parked(dbnum, state.file_latest_sesno)
-                .is_some(),
-        ) {
+        let plan = match verdict {
             Ok(plan) => plan,
             Err(reason) => {
                 skip(reason);
                 continue;
             }
         };
-        // 文件身份与启动核对同一把尺：MDB 声明文件 + 它的最新会话。读不到这一库只跳过
-        // （按「本轮未确认」），不中止整拍。
-        let source = match tokio::task::spawn_blocking(move || {
-            crate::data_interface::model_source::latest_source_version(dbnum)
-        })
-        .await
-        {
-            Ok(Ok(source)) => source,
-            Ok(Err(error)) => {
-                log::warn!(
-                    "[reconcile] model catch-up 跳过 dbnum={dbnum}（取不到文件最新会话）: {error:#}"
-                );
-                skip("取不到文件最新会话（见服务日志）");
-                continue;
-            }
+        let state = &registered[&dbnum];
+        let source = match lookup_source(dbnum).await {
+            Ok(source) => source,
             Err(error) => {
                 log::warn!(
-                    "[reconcile] model catch-up 跳过 dbnum={dbnum}（取文件最新会话的阻塞任务异常）: {error}"
+                    "[reconcile] model catch-up 跳过 dbnum={dbnum}（取不到文件最新会话）: {error:#}"
                 );
                 skip("取不到文件最新会话（见服务日志）");
                 continue;
@@ -665,37 +613,12 @@ pub(crate) async fn reconcile_model_catch_up_for(
             skip("文件比数据水位还旧（回退过）：等数据面裁决");
             continue;
         }
-        let model_start_sesno = plan.model_start_sesno;
-        let found = DiscoveredBatch {
-            project: state.owner_project.clone(),
-            dbnum,
-            db_type: state.db_type.clone(),
-            phase: DataPhase::Design,
-            epoch_id: 0,
-            intent: BatchIntent::ModelOnly,
-            model_start_sesno: Some(model_start_sesno),
-            path: source.file.clone(),
-            file_name: source
-                .file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| state.file_name.clone()),
-            applied_sesno: state.applied_sesno,
-            file_latest_sesno: state.applied_sesno,
-            previous_observed_sesno: state.applied_sesno,
-            first_pending_sesno_time: None,
-            file_latest_sesno_time: state.applied_sesno_time.clone(),
-            reinit_requested: false,
-            regen_roots: Vec::new(),
-            catalogue_stamps: BTreeMap::new(),
-        };
-        let outcome = increment.enqueue(&found, false);
+        let outcome = increment.enqueue(&model_only_batch(state, plan, source.file), false);
         if outcome.outcome == Enqueued::AlreadyCovered {
             skip("队列里已有覆盖它的任务");
             continue;
         }
         enqueued += 1;
-        MODEL_CATCH_UP_ENQUEUED_TOTAL.fetch_add(1, Ordering::Relaxed);
         println!(
             "[reconcile] model catch-up dbnum={dbnum} model={} applied={} reason={} task={}",
             state.model_sesno, state.applied_sesno, plan.reason, outcome.info.task_id
@@ -711,7 +634,70 @@ pub(crate) async fn reconcile_model_catch_up_for(
             );
         }
     }
+    (enqueued, outcomes)
+}
+
+pub(crate) async fn reconcile_model_catch_up_for(
+    increment: &IncrementHost,
+    only: Option<&BTreeSet<u32>>,
+) -> BTreeMap<u32, CatchUpOutcome> {
+    let aborted = |reason: &str| -> BTreeMap<u32, CatchUpOutcome> {
+        only.into_iter()
+            .flatten()
+            .map(|dbnum| (*dbnum, CatchUpOutcome::Skipped(reason.to_owned())))
+            .collect()
+    };
+    let declared = match current_mdb_design_dbnums().await {
+        Ok(dbnums) => dbnums,
+        Err(error) => {
+            log::warn!(
+                "[reconcile] model catch-up：取不到当前 MDB 的 DESI 成员，这一拍不排: {error:#}"
+            );
+            return aborted("取不到当前 MDB 的 DESI 成员，这一拍没跑成（见服务日志）");
+        }
+    };
+    if declared.is_empty() {
+        return only
+            .into_iter()
+            .flatten()
+            .map(|dbnum| {
+                (
+                    *dbnum,
+                    CatchUpOutcome::Skipped(
+                        "不在当前 MDB 的 DESI 成员里，稳态补偿不管它".to_owned(),
+                    ),
+                )
+            })
+            .collect();
+    }
+    let registered = match crate::data_interface::dbnum_state::list_registered().await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|state| (state.dbnum, state))
+            .collect::<BTreeMap<_, _>>(),
+        Err(error) => {
+            log::warn!("[reconcile] model catch-up：读不到 DBNUM 注册表，这一拍不排: {error:#}");
+            return aborted("读不到 DBNUM 注册表，这一拍没跑成（见服务日志）");
+        }
+    };
+    let now = Instant::now();
+    let (enqueued, outcomes) = execute_steady_catch_up(
+        increment,
+        &declared,
+        &registered,
+        only,
+        |dbnum, applied| all_chasing_backing_off(dbnum, applied, now),
+        |dbnum| async move {
+            tokio::task::spawn_blocking(move || {
+                crate::data_interface::model_source::latest_source_version(dbnum)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("取文件最新会话的阻塞任务异常: {error}"))?
+        },
+    )
+    .await;
     if enqueued > 0 {
+        MODEL_CATCH_UP_ENQUEUED_TOTAL.fetch_add(enqueued as u64, Ordering::Relaxed);
         increment.wake();
     }
     let _ = crate::data_interface::cross_db_handoff::replay_pending_handoffs(
@@ -726,133 +712,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn durable_watermark_gap_becomes_model_only_recovery_window() {
-        let plan = startup_model_recovery_plan(43, 42).expect("a durable model watermark gap must be rebuilt after restart");
-        assert_eq!(plan.model_start_sesno, 42);
-        assert_eq!(plan.reason, "model_watermark_behind");
-    }
-
-    #[test]
-    fn aligned_watermarks_do_not_requeue() {
-        assert!(startup_model_recovery_plan(43, 43).is_none());
-        assert!(startup_model_recovery_plan(43, 44).is_none(), "模型水位不该高于数据水位（M2），真高了也不是欠账");
-        assert!(startup_model_recovery_plan(0, 0).is_none(), "数据水位未建立：没有东西可对");
-    }
-
-    #[test]
-    fn a_never_stamped_model_watermark_rebuilds_the_whole_library() {
-        let plan = startup_model_recovery_plan(43, 0).expect("never stamped is behind");
-        assert_eq!(plan.model_start_sesno, 0);
-        assert_eq!(plan.reason, "model_never_stamped");
-        let negative = startup_model_recovery_plan(43, -1).expect("negative is never stamped");
-        assert_eq!(negative.model_start_sesno, 0);
-    }
-
-    #[test]
-    fn no_credential_dbnums_are_the_declared_design_dbnums_without_a_model_watermark() {
-        use crate::data_interface::dbnum_state::DbnumState;
-        let state = |dbnum: u32, model: i32| DbnumState {
-            dbnum,
-            model_sesno: model,
-            applied_sesno: 10,
-            ..Default::default()
-        };
-        let registered: BTreeMap<u32, DbnumState> = [state(8000, 10), state(8001, 0)]
-            .into_iter()
-            .map(|state| (state.dbnum, state))
-            .collect();
-        let declared: BTreeSet<u32> = [8000, 8001, 8002, 8003].into_iter().collect();
-        // 8000 盖过；8001 登记了没盖过；8002 声明了却没有登记行——后两者都在名单上；
-        assert_eq!(
-            dbnums_without_model_watermark(&declared, &registered, |dbnum| dbnum != 8003),
-            vec![8001, 8002]
-        );
-    }
-
-    /// 声明着的、非元素库（CATA 由依赖状态表管）、从没盖过水位的历史行都不算。只点名，不清、不排工。
-    #[test]
-    fn retired_from_mdb_names_stamped_element_rows_the_current_mdb_no_longer_declares() {
-        use crate::data_interface::dbnum_state::DbnumState;
-        let state = |dbnum: u32, db_type: &str, applied: i32, model: i32| DbnumState {
-            dbnum,
-            db_type: db_type.to_string(),
-            applied_sesno: applied,
-            model_sesno: model,
-            ..Default::default()
-        };
-        let registered: BTreeMap<u32, DbnumState> = [
-            state(8000, "DESI", 10, 10), // 还声明着
-            state(7999, "DESI", 12, 12), // 移出：数据、模型都盖过
-            state(7998, "DESI", 0, 5),   // 移出：只剩模型水位
-            state(9002, "ISOD", 3, 0),   // 移出的 ISOD：只有数据水位
-            state(7355, "CATA", 40, 0),  // 目录库不在这一栏
-            state(7997, "DESI", 0, 0),   // 从没盖过水位的历史行没有东西可清
-        ]
-        .into_iter()
-        .map(|state| (state.dbnum, state))
-        .collect();
-        let declared: BTreeSet<u32> = [8000, 8001].into_iter().collect();
-
-        let retired = dbnums_retired_from_mdb(&declared, &registered);
-        assert_eq!(retired, vec![7998, 7999, 9002]);
-        let banner = retired_from_mdb_banner(&retired).expect("有移出的库要出声");
-        assert!(
-            banner.contains("3 个元素库")
-                && banner.contains("7998、7999、9002。")
-                && banner.contains("不自动清")
-                && banner.contains("DELETE /api/v1/dbnums/{dbnum}/data"),
-            "{banner}"
-        );
-        assert!(retired_from_mdb_banner(&[]).is_none(), "空列表不出声");
-        let many: Vec<u32> = (1..=13).collect();
-        let truncated = retired_from_mdb_banner(&many).expect("13 个");
-        assert!(
-            truncated.contains("13 个元素库") && truncated.contains("11、12 …。"),
-            "超过 12 个只列前 12 个: {truncated}"
-        );
-    }
-
-    #[test]
-    fn steady_state_catch_up_truth_table() {
-        let enqueues = |applied, model, latest, queued, backoff, parked| {
-            steady_catch_up_plan(applied, model, latest, queued, backoff, parked).is_some()
-        };
-        let plan = steady_catch_up_plan(26, 20, 26, false, false, false).expect("稳态落后要排");
-        assert_eq!(plan.model_start_sesno, 20);
-        assert_eq!(plan.reason, "model_watermark_behind");
-        let never = steady_catch_up_plan(26, 0, 26, false, false, false).expect("没盖过也要排");
-        assert_eq!(never.model_start_sesno, 0);
-        assert_eq!(never.reason, "model_never_stamped");
-        assert!(!enqueues(26, 26, 26, false, false, false));
-        assert!(!enqueues(26, 30, 26, false, false, false));
-        assert!(!enqueues(0, 0, 0, false, false, false));
-        assert!(!enqueues(26, 20, 30, false, false, false));
-        assert!(!enqueues(26, 20, 10, false, false, false));
-        assert!(!enqueues(26, 20, 26, true, false, false), "队列已有该库行");
-        assert!(
-            !enqueues(26, 20, 26, false, true, false),
-            "欠账根全在退避期"
-        );
-        assert!(!enqueues(26, 20, 26, false, false, true), "数据批次 park");
-
-        let why = |applied, model, latest, queued, backoff, parked| {
-            steady_catch_up_verdict(applied, model, latest, queued, backoff, parked)
-                .expect_err("这一格不排")
-        };
-        assert!(why(26, 20, 30, true, true, true).contains("数据水位与文件最新会话不一致"));
-        assert!(why(26, 26, 26, true, true, true).contains("模型水位已追平"));
-        assert!(why(0, 0, 0, false, false, false).contains("模型水位已追平"));
-        assert!(why(26, 20, 26, true, true, true).contains("队列里已经有这个库的任务"));
-        assert!(why(26, 20, 26, false, true, true).contains("欠账的根全在退避期"));
-        assert!(why(26, 20, 26, false, false, true).contains("失败账上还停着"));
-        assert_eq!(
-            steady_catch_up_verdict(26, 20, 26, false, false, false).ok(),
-            steady_catch_up_plan(26, 20, 26, false, false, false),
-            "排的那一格两个函数是同一个答案"
-        );
-    }
-
-    #[test]
     fn the_steady_catch_up_waits_out_a_failed_roots_backoff_and_then_retries() {
         use crate::data_interface::model_root_ledger as ledger;
         use std::time::Duration;
@@ -861,7 +720,7 @@ mod tests {
         ledger::forget_dbnum(dbnum);
         let root = ledger::parse_root("24384/7").expect("refno");
         let enqueues = |at: Instant, parked: bool| {
-            steady_catch_up_plan(
+            steady_catch_up_verdict(
                 1139,
                 1138,
                 1139,
@@ -869,7 +728,7 @@ mod tests {
                 all_chasing_backing_off(dbnum, 1139, at),
                 parked,
             )
-            .is_some()
+            .is_ok()
         };
         assert!(
             !all_chasing_backing_off(dbnum, 1139, Instant::now()),
@@ -897,5 +756,176 @@ mod tests {
 
         assert!(!enqueues(first_due, true));
         ledger::forget_dbnum(dbnum);
+    }
+
+    fn desi_state(dbnum: u32, applied: i32, model: i32) -> crate::data_interface::dbnum_state::DbnumState {
+        crate::data_interface::dbnum_state::DbnumState {
+            dbnum,
+            owner_project: "AMS".to_owned(),
+            db_type: "DESI".to_owned(),
+            file_name: format!("ams{dbnum}_0001"),
+            applied_sesno: applied,
+            file_latest_sesno: applied,
+            model_sesno: model,
+            ..Default::default()
+        }
+    }
+
+    fn source_version(dbnum: u32, sesno: u32) -> crate::data_interface::model_source::SourceVersion {
+        crate::data_interface::model_source::SourceVersion {
+            dbnum,
+            db_type: "DESI".to_owned(),
+            file: std::path::PathBuf::from(format!("/ams/ams{dbnum}_0001")),
+            sesno,
+            session_time: Some("2026-12-07T00:00:00Z".to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_execution_enqueues_changed_generators_and_lagging_libraries_and_classifies_source_errors() {
+        let increment = IncrementHost::for_tests();
+        let registered: BTreeMap<u32, _> = [
+            desi_state(8000, 26, 20), // 普通落后：应排 20→26
+            desi_state(8001, 26, 20), // 同时落后又生成器陈旧：生成器应压过水位，排 0→26
+            desi_state(8002, 26, 20), // 不在当前 MDB：应入 not_in_mdb
+            desi_state(8003, 26, 20), // 源回退（sesno < applied）：应入 unreadable，不入队
+            desi_state(8004, 26, 20), // 读源报错：应入 unreadable，不入队
+            desi_state(8005, 26, 26), // 已追平：不动
+        ]
+        .into_iter()
+        .map(|state| (state.dbnum, state))
+        .collect();
+        let declared: BTreeSet<u32> = [8000, 8001, 8002, 8003, 8004, 8005, 8006].into_iter().collect();
+        let stamps: BTreeMap<u32, Option<String>> = [
+            (8000, Some("gen-v2".to_owned())),
+            (8001, Some("gen-v1".to_owned())),
+            (8002, Some("gen-v2".to_owned())),
+            (8003, Some("gen-v2".to_owned())),
+            (8004, Some("gen-v2".to_owned())),
+            (8005, Some("gen-v2".to_owned())),
+        ]
+        .into_iter()
+        .collect();
+        let check = GeneratorCheck {
+            current: "gen-v2",
+            enabled: true,
+            stamps: Some(&stamps),
+        };
+
+        let first = execute_startup_recoveries(&increment, &declared, &registered, &check, |dbnum| async move {
+            match dbnum {
+                8000 | 8001 => StartupTargetLookup::Found(source_version(dbnum, 26)),
+                8002 => StartupTargetLookup::NotInMdb,
+                8003 => StartupTargetLookup::Found(source_version(dbnum, 25)),
+                _ => StartupTargetLookup::Unreadable(anyhow::anyhow!("stat failed")),
+            }
+        })
+        .await;
+
+        assert_eq!(first.examined, 7);
+        assert_eq!(first.windows, 2);
+        assert_eq!(first.enqueued, 2);
+        assert_eq!(first.unreadable, 2);
+        assert_eq!(first.not_in_mdb, vec![8006, 8002]);
+        assert_eq!(first.generator_stale, vec![8001]);
+
+        let rows = increment.snapshot();
+        assert_eq!(rows.len(), 2);
+        let by_db: BTreeMap<u32, _> = rows.into_iter().map(|row| (row.dbnum, row)).collect();
+        assert_eq!(by_db[&8000].intent, "model_only");
+        assert_eq!(by_db[&8000].model_start_sesno, Some(20));
+        assert_eq!(by_db[&8001].intent, "model_only");
+        assert_eq!(by_db[&8001].model_start_sesno, Some(0));
+
+        // 重复跑一次：队列已有同库行，enqueued 不应再累加。
+        let second = execute_startup_recoveries(&increment, &declared, &registered, &check, |dbnum| async move {
+            match dbnum {
+                8000 | 8001 => StartupTargetLookup::Found(source_version(dbnum, 26)),
+                8002 => StartupTargetLookup::NotInMdb,
+                8003 => StartupTargetLookup::Found(source_version(dbnum, 25)),
+                _ => StartupTargetLookup::Unreadable(anyhow::anyhow!("stat failed")),
+            }
+        })
+        .await;
+        assert_eq!(second.windows, 2);
+        assert_eq!(second.enqueued, 0, "重复执行命中 AlreadyCovered，不重复计数");
+
+        // 开关关闭：8001 只点名（仍出现在 generator_stale），按普通水位排 20。
+        let fresh = IncrementHost::for_tests();
+        let disabled_check = GeneratorCheck {
+            current: "gen-v2",
+            enabled: false,
+            stamps: Some(&stamps),
+        };
+        let off = execute_startup_recoveries(&fresh, &declared, &registered, &disabled_check, |dbnum| async move {
+            match dbnum {
+                8000 | 8001 => StartupTargetLookup::Found(source_version(dbnum, 26)),
+                8002 => StartupTargetLookup::NotInMdb,
+                8003 => StartupTargetLookup::Found(source_version(dbnum, 25)),
+                _ => StartupTargetLookup::Unreadable(anyhow::anyhow!("stat failed")),
+            }
+        })
+        .await;
+        assert_eq!(off.generator_stale, vec![8001]);
+        let off_rows: BTreeMap<u32, _> = fresh.snapshot().into_iter().map(|row| (row.dbnum, row)).collect();
+        assert_eq!(off_rows[&8001].model_start_sesno, Some(20), "开关关闭时不整库重排");
+    }
+
+    #[tokio::test]
+    async fn steady_catch_up_execution_enqueues_only_eligible_libraries_and_reports_skip_reasons() {
+        let increment = IncrementHost::for_tests();
+        let registered: BTreeMap<u32, _> = [
+            desi_state(8000, 26, 20), // 合格：应入队
+            desi_state(8001, 26, 20), // 预先排队：应 Skipped
+            desi_state(8002, 26, 20), // 退避中：应 Skipped
+            desi_state(8003, 26, 20), // 源回退：应 Skipped
+            desi_state(8004, 26, 20), // 在 declared 中但不在 only 中：不进 outcomes 也不入队
+        ]
+        .into_iter()
+        .map(|state| (state.dbnum, state))
+        .collect();
+        let declared: BTreeSet<u32> = [8000, 8001, 8002, 8003, 8004].into_iter().collect();
+
+        // 预先把 8001 放进队列。
+        let _ = increment.enqueue(
+            &model_only_batch(
+                &registered[&8001],
+                aios_increment::reconcile::StartupModelRecoveryPlan {
+                    model_start_sesno: 20,
+                    reason: "seed",
+                },
+                std::path::PathBuf::from("/ams/ams8001_0001"),
+            ),
+            false,
+        );
+
+        let only: BTreeSet<u32> = [8000, 8001, 8002, 8003, 8009].into_iter().collect();
+        let (enqueued, outcomes) = execute_steady_catch_up(
+            &increment,
+            &declared,
+            &registered,
+            Some(&only),
+            |dbnum, _| dbnum == 8002,
+            |dbnum| async move {
+                match dbnum {
+                    8003 => Ok(source_version(dbnum, 25)),
+                    _ => Ok(source_version(dbnum, 26)),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(enqueued, 1);
+        assert!(!outcomes.contains_key(&8004), "only 名单外不出现在结果里");
+        assert!(matches!(outcomes.get(&8000), Some(CatchUpOutcome::Enqueued { model_sesno: 20, applied_sesno: 26, .. })));
+        assert!(matches!(outcomes.get(&8001), Some(CatchUpOutcome::Skipped(msg)) if msg.contains("队列")));
+        assert!(matches!(outcomes.get(&8002), Some(CatchUpOutcome::Skipped(msg)) if msg.contains("退避")));
+        assert!(matches!(outcomes.get(&8003), Some(CatchUpOutcome::Skipped(msg)) if msg.contains("回退")));
+        assert!(matches!(outcomes.get(&8009), Some(CatchUpOutcome::Skipped(msg)) if msg.contains("MDB")));
+
+        let rows: BTreeMap<u32, _> = increment.snapshot().into_iter().map(|row| (row.dbnum, row)).collect();
+        assert_eq!(rows[&8000].intent, "model_only");
+        assert_eq!(rows[&8000].model_start_sesno, Some(20));
+        assert!(!rows.contains_key(&8004));
     }
 }

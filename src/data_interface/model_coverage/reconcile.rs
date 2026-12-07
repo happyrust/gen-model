@@ -1,7 +1,7 @@
 //! 目录落款核对、窗口收拢与级联入队协调（ADR-079）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -13,7 +13,7 @@ use crate::data_interface::increment_host::{
 use crate::data_interface::reverse_reference::CatalogueCascadeReportExt;
 use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
 /// 每个设计库的库级目录落款（`dbnum_watermark.model_catalogue_sessions`，ADR-079）：
@@ -22,56 +22,19 @@ use surrealdb::{Surreal, engine::any::Any};
 pub(crate) async fn library_catalogue_stamps_on(
     db: &Surreal<Any>,
 ) -> anyhow::Result<BTreeMap<u32, BTreeMap<u32, u32>>> {
-    #[derive(Debug, Deserialize)]
-    struct Row {
-        dbnum: u32,
-        #[serde(default)]
-        model_catalogue_sessions:
-            Option<Vec<crate::data_interface::dbnum_state::CatalogueStampRow>>,
-    }
     let started = Instant::now();
-    let mut response = db
-        .query(
-            "SELECT dbnum, model_catalogue_sessions FROM dbnum_watermark \
-             WHERE model_catalogue_sessions != NONE AND array::len(model_catalogue_sessions) > 0;",
-        )
-        .await?
-        .check()?;
+    let result = aios_increment::dbnum_state::library_catalogue_stamps_on(db).await;
     crate::data_interface::model_concurrency::record_surreal_read(started.elapsed());
-    let mut out: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
-    for row in response.take::<Vec<Row>>(0)? {
-        let stamps = row.model_catalogue_sessions.unwrap_or_default();
-        if stamps.is_empty() {
-            continue;
-        }
-        let entry = out.entry(row.dbnum).or_default();
-        for stamp in stamps {
-            entry
-                .entry(stamp.dbnum)
-                .and_modify(|kept| *kept = (*kept).min(stamp.session))
-                .or_insert(stamp.session);
-        }
-    }
-    Ok(out)
+    result
 }
 
-/// 已发布的模型落在哪一版目录上：`CATA dbnum → 记在案的最旧会话`（纯函数，输入是各库的落款）。
-/// 同一个 CATA 库会被不同 DESI 库、不同时刻的任务记成不同会话；取**最小**那个：这里问的
-/// 是「有没有库落在旧目录上」，最旧的那一版说了算。
-pub(crate) fn oldest_catalogue_sessions(
-    libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
-) -> BTreeMap<u32, u32> {
-    let mut oldest: BTreeMap<u32, u32> = BTreeMap::new();
-    for stamps in libraries.values() {
-        for (&dbnum, &session) in stamps {
-            oldest
-                .entry(dbnum)
-                .and_modify(|kept| *kept = (*kept).min(session))
-                .or_insert(session);
-        }
-    }
-    oldest
-}
+pub use aios_increment::reconcile::{CatalogueSweepVerdict, ObservedCatalogueFiles};
+pub(crate) use aios_increment::reconcile::{
+    CatalogueFileOverrides, apply_catalogue_sweep_observation, catalogue_files_advanced,
+    catalogue_sweep_verdict, group_libraries_by_catalogue_files, libraries_behind_any_catalogue,
+    libraries_behind_catalogue, oldest_catalogue_sessions, split_libraries_by_watch_scope,
+    stale_catalogue_dbnums,
+};
 
 /// 已发布的模型落在哪一版目录上：`CATA dbnum → 记在案的最旧会话`。
 /// 来源是水位行上的库级目录落款（ADR-079：随 `gen_root` 退役，逐根的 `published_model_target.catalogue`
@@ -82,108 +45,6 @@ pub(crate) async fn published_catalogue_sessions_on(
     Ok(oldest_catalogue_sessions(
         &library_catalogue_stamps_on(db).await?,
     ))
-}
-
-/// 一组设计库共用的「目录文件宇宙」：与 MDB 声明那份**不同**的目录库 → 这组库生成真读的副本。
-pub(crate) type CatalogueFileOverrides = BTreeMap<u32, PathBuf>;
-
-/// 按目录文件把设计库分组（纯函数，GitHub #47）：库级落款记的是生成**真读的那份**文件的会话，
-pub(crate) fn group_libraries_by_catalogue_files(
-    libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
-    file_for: impl Fn(u32, u32) -> Option<PathBuf>,
-    declared: impl Fn(u32) -> Option<PathBuf>,
-) -> BTreeMap<CatalogueFileOverrides, BTreeMap<u32, BTreeMap<u32, u32>>> {
-    let same_file = |a: &Path, b: &Path| {
-        a.to_string_lossy().to_ascii_lowercase() == b.to_string_lossy().to_ascii_lowercase()
-    };
-    let mut groups: BTreeMap<CatalogueFileOverrides, BTreeMap<u32, BTreeMap<u32, u32>>> =
-        BTreeMap::new();
-    for (&library, stamps) in libraries {
-        let overrides: CatalogueFileOverrides = stamps
-            .keys()
-            .filter_map(|&catalogue| {
-                let read = file_for(library, catalogue)?;
-                let is_copy =
-                    declared(catalogue).is_none_or(|declared| !same_file(&declared, &read));
-                is_copy.then_some((catalogue, read))
-            })
-            .collect();
-        groups
-            .entry(overrides)
-            .or_default()
-            .insert(library, stamps.clone());
-    }
-    groups
-}
-
-/// **落款仍在旧目录上**的设计库（纯函数，ADR-079 的库级替身，原 `roots_behind_catalogue_on`）：
-/// 库级落款里记着 `cata_dbnum` 且 `session < target_sesno` 的库。没有该目录落款的库不在名单上
-pub(crate) fn libraries_behind_catalogue(
-    libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
-    cata_dbnum: u32,
-    target_sesno: u32,
-) -> BTreeSet<u32> {
-    libraries
-        .iter()
-        .filter(|(_, stamps)| {
-            stamps
-                .get(&cata_dbnum)
-                .is_some_and(|session| *session < target_sesno)
-        })
-        .map(|(dbnum, _)| *dbnum)
-        .collect()
-}
-
-/// 库级目录落款按监听限定分成域内 / 域外两份（纯函数，GitHub #67）。
-/// 目录版本核对只为**域内**的库点名 → 收窗 → 反查 → 排工：本进程的模型工作单只处理 `watch_dbnums`
-/// 里的库（[`crate::data_interface::watch_scope`]），域外的库排了也没人跑，每拍为它收窗、点查上千次再报成
-pub(crate) fn split_libraries_by_watch_scope(
-    libraries: BTreeMap<u32, BTreeMap<u32, u32>>,
-    admits: impl Fn(u32) -> bool,
-) -> (
-    BTreeMap<u32, BTreeMap<u32, u32>>,
-    BTreeMap<u32, BTreeMap<u32, u32>>,
-) {
-    libraries.into_iter().partition(|(dbnum, _)| admits(*dbnum))
-}
-
-/// 落款落在旧目录上的设计库（纯函数，GitHub #67）：任一目录落款 `session < 文件最新` 即算，升序。
-/// `None`（读不到）是**未知**，不算落后——与 [`stale_catalogue_dbnums`] 同一口径。
-pub(crate) fn libraries_behind_any_catalogue(
-    libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
-    mut latest: impl FnMut(u32, u32) -> Option<u32>,
-) -> Vec<u32> {
-    libraries
-        .iter()
-        .filter(|(library, stamps)| {
-            stamps.iter().any(|(&catalogue, &session)| {
-                latest(**library, catalogue).is_some_and(|now| now > session)
-            })
-        })
-        .map(|(&library, _)| library)
-        .collect()
-}
-
-/// 记在案的目录版本与此刻文件上的一比：哪些 CATA 库已经前移了，哪些说不出来。
-/// 纯函数，当前会话从 `latest` 注入——真正的文件读在调用方（`spawn_blocking`），
-/// 这里只负责判据，好让它单测得起来。
-/// - `latest(dbnum) == Some(now)` 且 `now > 记录值` → **过期**，进第一个返回值；
-/// - `latest(dbnum) == None`（不在当前 MDB / stat 不到）→ 进第二个返回值的计数：
-pub(crate) fn stale_catalogue_dbnums(
-    recorded: &BTreeMap<u32, u32>,
-    latest: impl Fn(u32) -> Option<u32>,
-) -> (Vec<u32>, usize) {
-    let mut stale = Vec::new();
-    let mut unreadable = 0usize;
-    for (&dbnum, &recorded_session) in recorded {
-        match latest(dbnum) {
-            Some(now) if now > recorded_session => stale.push(dbnum),
-            Some(_) => {}
-            None => unreadable += 1,
-        }
-    }
-    stale.sort_unstable();
-    (stale, unreadable)
 }
 
 /// 启动路径上一个目录窗口最多逐条读多少个候选的记录头：超过就只报候选总数
@@ -787,62 +648,6 @@ pub fn catalogue_reconcile_snapshot() -> Option<CatalogueReconcileSnapshot> {
     catalogue_reconcile_state().latest.clone()
 }
 
-/// 一轮摄入形态 sweep 对目录核对的裁决。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatalogueSweepVerdict {
-    /// 进程里第一轮 sweep：只记下观察。启动那一次核对由 `reconcile_model_coverage_at_startup`
-    /// 负责（`run_cli` 里它排在 `init_watcher` 之后），这里再跑一遍就是把同一批根排两遍。
-    Seeded,
-    /// 与上一轮相比没有目录库前移，也不是强制复核那一拍。
-    Unchanged,
-    /// 要跑：`catalogue_file_advanced`（看见前移）或 `periodic`（强制）。
-    Run { trigger: &'static str },
-}
-
-/// 与上一轮观察相比**前移**或**新出现**的目录库（纯函数）。
-/// 而未知不触发任何工作（与 [`crate::data_interface::model_coverage::stale_catalogue_dbnums`] 同一口径）。
-pub(crate) fn catalogue_files_advanced<K: Ord + Clone>(
-    previous: Option<&BTreeMap<K, u32>>,
-    observed: &BTreeMap<K, u32>,
-) -> Vec<K> {
-    observed
-        .iter()
-        .filter(|(key, now)| {
-            previous
-                .and_then(|previous| previous.get(*key))
-                .is_none_or(|seen| *now > seen)
-        })
-        .map(|(key, _)| key.clone())
-        .collect()
-}
-
-/// sweep 一轮观察到的目录库文件：`(库号, 文件) → 最新会话`。按**文件**记（GitHub #47）：同号的项目副本
-pub type ObservedCatalogueFiles = BTreeMap<(u32, PathBuf), u32>;
-
-/// 这一轮 sweep 要不要跑目录核对（纯函数）：第一轮只记观察；看见前移就跑；`force`
-pub(crate) fn catalogue_sweep_verdict<K: Ord + Clone>(
-    previous: Option<&BTreeMap<K, u32>>,
-    observed: &BTreeMap<K, u32>,
-    force: bool,
-) -> (CatalogueSweepVerdict, Vec<K>) {
-    let Some(previous) = previous else {
-        return (CatalogueSweepVerdict::Seeded, Vec::new());
-    };
-    let advanced = catalogue_files_advanced(Some(previous), observed);
-    let verdict = if !advanced.is_empty() {
-        CatalogueSweepVerdict::Run {
-            trigger: "catalogue_file_advanced",
-        }
-    } else if force {
-        CatalogueSweepVerdict::Run {
-            trigger: "periodic",
-        }
-    } else {
-        CatalogueSweepVerdict::Unchanged
-    };
-    (verdict, advanced)
-}
-
 /// 摄入形态 sweep 的收尾（H1 (a)）：记下这一轮在监控目录里看到的每个目录库文件的最新会话，
 pub fn reconcile_catalogue_versions_after_sweep(
     increment: Arc<IncrementHost>,
@@ -852,17 +657,7 @@ pub fn reconcile_catalogue_versions_after_sweep(
 ) -> CatalogueSweepVerdict {
     let (verdict, advanced) = {
         let mut state = catalogue_reconcile_state();
-        let (verdict, advanced) =
-            catalogue_sweep_verdict(state.observed.as_ref(), &observed, force);
-        state.observed = Some(observed);
-        // 回执按库号点名：同一个库号两份文件都前移只记一次。
-        let advanced: Vec<u32> = advanced
-            .into_iter()
-            .map(|(dbnum, _)| dbnum)
-            .collect::<BTreeSet<u32>>()
-            .into_iter()
-            .collect();
-        (verdict, advanced)
+        apply_catalogue_sweep_observation(&mut state.observed, observed, false, force)
     };
     if let CatalogueSweepVerdict::Run { trigger } = verdict {
         request_reconcile_run(increment, origin, trigger, &advanced);
@@ -874,30 +669,7 @@ pub(super) fn observe_catalogue_files_in(
     state: &mut CatalogueReconcileState,
     observed: &ObservedCatalogueFiles,
 ) -> (CatalogueSweepVerdict, Vec<u32>) {
-    let previous = state.observed.clone();
-    let merged = state.observed.get_or_insert_with(BTreeMap::new);
-    for (key, sesno) in observed {
-        merged.insert(key.clone(), *sesno);
-    }
-    let Some(previous) = previous else {
-        return (CatalogueSweepVerdict::Seeded, Vec::new());
-    };
-    // 只对「这轮快道看到的键」判前移：没扫到的库上一轮是什么还是什么。
-    let advanced_keys = catalogue_files_advanced(Some(&previous), observed);
-    let verdict = if !advanced_keys.is_empty() {
-        CatalogueSweepVerdict::Run {
-            trigger: "catalogue_file_advanced",
-        }
-    } else {
-        CatalogueSweepVerdict::Unchanged
-    };
-    let advanced = advanced_keys
-        .iter()
-        .map(|(dbnum, _)| *dbnum)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    (verdict, advanced)
+    apply_catalogue_sweep_observation(&mut state.observed, observed.clone(), true, false)
 }
 
 /// 事件快道的目录观察（[`sweep_changed_files` 的快道路径]）：只并入变了的那几份
