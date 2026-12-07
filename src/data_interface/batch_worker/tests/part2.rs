@@ -86,14 +86,14 @@ fn the_whole_library_retry_count_lives_and_dies_with_the_failure_ledger() {
 async fn the_steady_catch_up_stops_at_the_whole_library_retry_limit_and_runs_again_once_released()
  {
     use crate::data_interface::increment_host::{DataPhase, IncrementHost};
-    use crate::data_interface::startup_reconcile::steady_catch_up_plan;
+    use aios_increment::reconcile::steady_catch_up_verdict;
     use DataFailureBooking::{Record, Untouched};
     let increment = IncrementHost::for_tests();
     let dbnum = 996_301;
     increment.reset_batch_failure(dbnum);
     let key = dbnum.to_string();
     let enqueues = |file_latest: i32| {
-        steady_catch_up_plan(
+        steady_catch_up_verdict(
             file_latest,
             0,
             file_latest,
@@ -101,6 +101,7 @@ async fn the_steady_catch_up_stops_at_the_whole_library_retry_limit_and_runs_aga
             false,
             increment.batch_failure_parked(dbnum, file_latest).is_some(),
         )
+        .ok()
         .map(|plan| plan.model_start_sesno)
     };
     assert_eq!(enqueues(1139), Some(0), "没失败过：排整库重排（起点 0）");
@@ -991,7 +992,7 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
     use crate::data_interface::increment_host::{BatchIntent, IncrementHost};
     use crate::data_interface::generation_root::resolve_delivery_unit_types;
     use crate::data_interface::increment_pipeline::model_plan_base_sesno;
-    use crate::data_interface::startup_reconcile::{ startup_model_recovery_plan, steady_catch_up_plan, };
+    use aios_increment::reconcile::{ startup_model_recovery_plan, steady_catch_up_verdict, };
     use crate::data_interface::table_parity::{fresh_mem_db, init_schema_on};
     use crate::data_interface::task_end::{ RoomGenerationStamp, TaskEnd, TaskModelOutcome, commit_task_end_on, };
     use crate::data_interface::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
@@ -1120,7 +1121,7 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
     assert_eq!(settle_whole_library_failure(&increment, ledger_dbnum, 1, 3).await, Record);
     let parked = increment.batch_failure_parked(ledger_dbnum, 1).expect("整库重排到上限应停跑");
     assert_eq!(parked.cause, ParkCause::WholeLibraryRetryLimit);
-    assert!(steady_catch_up_plan(1, 0, 1, false, false, true).is_none(), "停下之后同一右端不再自动重排");
+    assert!(steady_catch_up_verdict(1, 0, 1, false, false, true).is_err(), "停下之后同一右端不再自动重排");
     let mut engine = e3d_io::ReadOnlyEngine::open(&db_file).expect("open session 1");
     let element = engine.find_element(source_ref(10)).expect("read index").expect("EQUI 10 exists");
     let mut updated = RecordDraft::from_record_bytes(&element.raw_bytes).expect("decode EQUI");
@@ -1200,7 +1201,7 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
         "数据已 Applied 的连续性闸 Partial 不记 data_batch 停跑"
     );
     assert_eq!(
-        steady_catch_up_plan(2, 0, 2, false, false, increment.batch_failure_parked(ledger_dbnum, 2).is_some())
+        steady_catch_up_verdict(2, 0, 2, false, false, increment.batch_failure_parked(ledger_dbnum, 2).is_some()).ok()
         .map(|recovery| recovery.model_start_sesno),
         Some(0),
         "数据批次完成后稳态补偿继续排起点 0 的整库重排"

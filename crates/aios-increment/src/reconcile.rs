@@ -126,26 +126,6 @@ pub fn steady_catch_up_verdict(
     Ok(plan)
 }
 
-/// 稳态补偿只问「排不排」的便捷包装。
-pub fn steady_catch_up_plan(
-    applied_sesno: i32,
-    model_sesno: i32,
-    file_latest_sesno: i32,
-    queue_has_row: bool,
-    all_chasing_backing_off: bool,
-    parked: bool,
-) -> Option<StartupModelRecoveryPlan> {
-    steady_catch_up_verdict(
-        applied_sesno,
-        model_sesno,
-        file_latest_sesno,
-        queue_has_row,
-        all_chasing_backing_off,
-        parked,
-    )
-    .ok()
-}
-
 /// 库级模型生成器落款是否陈旧或缺失。
 pub fn generator_stale(model_sesno: i32, stamped: Option<&str>, current: &str) -> bool {
     model_sesno > 0 && stamped != Some(current)
@@ -185,7 +165,13 @@ mod tests {
         assert_eq!(never.model_start_sesno, 0);
         assert_eq!(never.reason, "model_never_stamped");
         assert!(startup_model_recovery_plan(43, 43).is_none());
+        assert!(startup_model_recovery_plan(43, 44).is_none(), "模型水位高于数据水位也不是欠账");
         assert!(startup_model_recovery_plan(0, 0).is_none());
+        assert_eq!(
+            startup_model_recovery_plan(43, -1).map(|plan| plan.model_start_sesno),
+            Some(0),
+            "负值按从没盖过"
+        );
 
         assert_eq!(startup_reconcile_result(1, 2), "window_failed");
         assert_eq!(startup_reconcile_result(0, 2), "unreadable");
@@ -205,6 +191,8 @@ mod tests {
             row(8000, "DESI", 10, 10),
             row(8001, "DESI", 10, 0),
             row(7999, "DESI", 12, 12),
+            row(7998, "DESI", 0, 5),
+            row(7997, "DESI", 0, 0),
             row(9002, "ISOD", 3, 0),
             row(7355, "CATA", 40, 0),
         ]
@@ -218,22 +206,44 @@ mod tests {
             vec![8001, 8002]
         );
         let retired = dbnums_retired_from_mdb(&declared, &registered);
-        assert_eq!(retired, vec![7999, 9002]);
+        assert_eq!(retired, vec![7998, 7999, 9002], "只剩模型水位也算；从没盖过的历史行不算");
         let banner = retired_from_mdb_banner(&retired).expect("banner");
-        assert!(banner.contains("7999、9002。") && banner.contains("不自动清"));
+        assert!(
+            banner.contains("3 个元素库")
+                && banner.contains("7998、7999、9002。")
+                && banner.contains("不自动清")
+                && banner.contains("DELETE /api/v1/dbnums/{dbnum}/data"),
+            "{banner}"
+        );
         assert!(retired_from_mdb_banner(&[]).is_none());
+        let truncated = retired_from_mdb_banner(&(1..=13).collect::<Vec<_>>()).expect("13 个");
+        assert!(truncated.contains("13 个元素库") && truncated.contains("11、12 …。"), "{truncated}");
     }
 
     #[test]
     fn reconcile_steady_catch_up_and_generator_stale() {
         assert_eq!(
-            steady_catch_up_plan(26, 20, 26, false, false, false).map(|p| p.model_start_sesno),
-            Some(20)
+            steady_catch_up_verdict(26, 20, 26, false, false, false).map(|p| p.model_start_sesno),
+            Ok(20)
         );
         assert!(steady_catch_up_verdict(26, 20, 30, false, false, false).is_err());
         assert!(steady_catch_up_verdict(26, 20, 26, true, false, false).is_err());
         assert!(steady_catch_up_verdict(26, 20, 26, false, true, false).is_err());
         assert!(steady_catch_up_verdict(26, 20, 26, false, false, true).is_err());
+        let never = steady_catch_up_verdict(26, 0, 26, false, false, false).expect("没盖过也要排");
+        assert_eq!((never.model_start_sesno, never.reason), (0, "model_never_stamped"));
+        assert!(steady_catch_up_verdict(26, 30, 26, false, false, false).is_err());
+        assert!(steady_catch_up_verdict(26, 20, 10, false, false, false).is_err());
+        let why = |applied, model, latest, queued, backoff, parked| {
+            steady_catch_up_verdict(applied, model, latest, queued, backoff, parked)
+                .expect_err("这一格不排")
+        };
+        assert!(why(26, 20, 30, true, true, true).contains("数据水位与文件最新会话不一致"));
+        assert!(why(26, 26, 26, true, true, true).contains("模型水位已追平"));
+        assert!(why(0, 0, 0, false, false, false).contains("模型水位已追平"));
+        assert!(why(26, 20, 26, true, true, true).contains("队列里已经有这个库的任务"));
+        assert!(why(26, 20, 26, false, true, true).contains("欠账的根全在退避期"));
+        assert!(why(26, 20, 26, false, false, true).contains("失败账上还停着"));
 
         assert!(generator_stale(26, None, "gen-v2"));
         assert!(generator_stale(26, Some("gen-v1"), "gen-v2"));

@@ -511,9 +511,7 @@ pub fn model_catch_up_enqueued_total() -> u64 {
     MODEL_CATCH_UP_ENQUEUED_TOTAL.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
-pub(crate) use aios_increment::reconcile::steady_catch_up_plan;
-pub(crate) use aios_increment::reconcile::steady_catch_up_verdict;
+use aios_increment::reconcile::steady_catch_up_verdict;
 
 /// 稳态补偿这一拍对一个库的去向（[`reconcile_model_catch_up_for`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -726,133 +724,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn durable_watermark_gap_becomes_model_only_recovery_window() {
-        let plan = startup_model_recovery_plan(43, 42).expect("a durable model watermark gap must be rebuilt after restart");
-        assert_eq!(plan.model_start_sesno, 42);
-        assert_eq!(plan.reason, "model_watermark_behind");
-    }
-
-    #[test]
-    fn aligned_watermarks_do_not_requeue() {
-        assert!(startup_model_recovery_plan(43, 43).is_none());
-        assert!(startup_model_recovery_plan(43, 44).is_none(), "模型水位不该高于数据水位（M2），真高了也不是欠账");
-        assert!(startup_model_recovery_plan(0, 0).is_none(), "数据水位未建立：没有东西可对");
-    }
-
-    #[test]
-    fn a_never_stamped_model_watermark_rebuilds_the_whole_library() {
-        let plan = startup_model_recovery_plan(43, 0).expect("never stamped is behind");
-        assert_eq!(plan.model_start_sesno, 0);
-        assert_eq!(plan.reason, "model_never_stamped");
-        let negative = startup_model_recovery_plan(43, -1).expect("negative is never stamped");
-        assert_eq!(negative.model_start_sesno, 0);
-    }
-
-    #[test]
-    fn no_credential_dbnums_are_the_declared_design_dbnums_without_a_model_watermark() {
-        use crate::data_interface::dbnum_state::DbnumState;
-        let state = |dbnum: u32, model: i32| DbnumState {
-            dbnum,
-            model_sesno: model,
-            applied_sesno: 10,
-            ..Default::default()
-        };
-        let registered: BTreeMap<u32, DbnumState> = [state(8000, 10), state(8001, 0)]
-            .into_iter()
-            .map(|state| (state.dbnum, state))
-            .collect();
-        let declared: BTreeSet<u32> = [8000, 8001, 8002, 8003].into_iter().collect();
-        // 8000 盖过；8001 登记了没盖过；8002 声明了却没有登记行——后两者都在名单上；
-        assert_eq!(
-            dbnums_without_model_watermark(&declared, &registered, |dbnum| dbnum != 8003),
-            vec![8001, 8002]
-        );
-    }
-
-    /// 声明着的、非元素库（CATA 由依赖状态表管）、从没盖过水位的历史行都不算。只点名，不清、不排工。
-    #[test]
-    fn retired_from_mdb_names_stamped_element_rows_the_current_mdb_no_longer_declares() {
-        use crate::data_interface::dbnum_state::DbnumState;
-        let state = |dbnum: u32, db_type: &str, applied: i32, model: i32| DbnumState {
-            dbnum,
-            db_type: db_type.to_string(),
-            applied_sesno: applied,
-            model_sesno: model,
-            ..Default::default()
-        };
-        let registered: BTreeMap<u32, DbnumState> = [
-            state(8000, "DESI", 10, 10), // 还声明着
-            state(7999, "DESI", 12, 12), // 移出：数据、模型都盖过
-            state(7998, "DESI", 0, 5),   // 移出：只剩模型水位
-            state(9002, "ISOD", 3, 0),   // 移出的 ISOD：只有数据水位
-            state(7355, "CATA", 40, 0),  // 目录库不在这一栏
-            state(7997, "DESI", 0, 0),   // 从没盖过水位的历史行没有东西可清
-        ]
-        .into_iter()
-        .map(|state| (state.dbnum, state))
-        .collect();
-        let declared: BTreeSet<u32> = [8000, 8001].into_iter().collect();
-
-        let retired = dbnums_retired_from_mdb(&declared, &registered);
-        assert_eq!(retired, vec![7998, 7999, 9002]);
-        let banner = retired_from_mdb_banner(&retired).expect("有移出的库要出声");
-        assert!(
-            banner.contains("3 个元素库")
-                && banner.contains("7998、7999、9002。")
-                && banner.contains("不自动清")
-                && banner.contains("DELETE /api/v1/dbnums/{dbnum}/data"),
-            "{banner}"
-        );
-        assert!(retired_from_mdb_banner(&[]).is_none(), "空列表不出声");
-        let many: Vec<u32> = (1..=13).collect();
-        let truncated = retired_from_mdb_banner(&many).expect("13 个");
-        assert!(
-            truncated.contains("13 个元素库") && truncated.contains("11、12 …。"),
-            "超过 12 个只列前 12 个: {truncated}"
-        );
-    }
-
-    #[test]
-    fn steady_state_catch_up_truth_table() {
-        let enqueues = |applied, model, latest, queued, backoff, parked| {
-            steady_catch_up_plan(applied, model, latest, queued, backoff, parked).is_some()
-        };
-        let plan = steady_catch_up_plan(26, 20, 26, false, false, false).expect("稳态落后要排");
-        assert_eq!(plan.model_start_sesno, 20);
-        assert_eq!(plan.reason, "model_watermark_behind");
-        let never = steady_catch_up_plan(26, 0, 26, false, false, false).expect("没盖过也要排");
-        assert_eq!(never.model_start_sesno, 0);
-        assert_eq!(never.reason, "model_never_stamped");
-        assert!(!enqueues(26, 26, 26, false, false, false));
-        assert!(!enqueues(26, 30, 26, false, false, false));
-        assert!(!enqueues(0, 0, 0, false, false, false));
-        assert!(!enqueues(26, 20, 30, false, false, false));
-        assert!(!enqueues(26, 20, 10, false, false, false));
-        assert!(!enqueues(26, 20, 26, true, false, false), "队列已有该库行");
-        assert!(
-            !enqueues(26, 20, 26, false, true, false),
-            "欠账根全在退避期"
-        );
-        assert!(!enqueues(26, 20, 26, false, false, true), "数据批次 park");
-
-        let why = |applied, model, latest, queued, backoff, parked| {
-            steady_catch_up_verdict(applied, model, latest, queued, backoff, parked)
-                .expect_err("这一格不排")
-        };
-        assert!(why(26, 20, 30, true, true, true).contains("数据水位与文件最新会话不一致"));
-        assert!(why(26, 26, 26, true, true, true).contains("模型水位已追平"));
-        assert!(why(0, 0, 0, false, false, false).contains("模型水位已追平"));
-        assert!(why(26, 20, 26, true, true, true).contains("队列里已经有这个库的任务"));
-        assert!(why(26, 20, 26, false, true, true).contains("欠账的根全在退避期"));
-        assert!(why(26, 20, 26, false, false, true).contains("失败账上还停着"));
-        assert_eq!(
-            steady_catch_up_verdict(26, 20, 26, false, false, false).ok(),
-            steady_catch_up_plan(26, 20, 26, false, false, false),
-            "排的那一格两个函数是同一个答案"
-        );
-    }
-
-    #[test]
     fn the_steady_catch_up_waits_out_a_failed_roots_backoff_and_then_retries() {
         use crate::data_interface::model_root_ledger as ledger;
         use std::time::Duration;
@@ -861,7 +732,7 @@ mod tests {
         ledger::forget_dbnum(dbnum);
         let root = ledger::parse_root("24384/7").expect("refno");
         let enqueues = |at: Instant, parked: bool| {
-            steady_catch_up_plan(
+            steady_catch_up_verdict(
                 1139,
                 1138,
                 1139,
@@ -869,7 +740,7 @@ mod tests {
                 all_chasing_backing_off(dbnum, 1139, at),
                 parked,
             )
-            .is_some()
+            .is_ok()
         };
         assert!(
             !all_chasing_backing_off(dbnum, 1139, Instant::now()),
