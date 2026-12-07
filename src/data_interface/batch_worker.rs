@@ -2045,11 +2045,11 @@ pub(crate) async fn execute_frozen_batch_body(
         .filter(|batch| batch.status == BatchStatus::Applied)
     {
         crate::model_domain::task_change_list::attach_to_task(
-            registry,
             &job.task_id,
             job.dbnum,
             batch.start_sesno,
             batch.end_sesno,
+            |total| registry.set_changes_total(&job.task_id, total),
         );
     }
     let model_incremental = crate::options::model_incremental();

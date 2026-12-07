@@ -19,7 +19,6 @@ use e3d_model::ledger::{ChangeKind, Disposition};
 use serde::{Deserialize, Serialize};
 
 use crate::model_domain::generation_root::refno_from_e3d;
-use crate::data_interface::task_registry::TaskRegistry;
 
 /// 一任务的清单封顶。
 pub const MAX_ITEMS: usize = 5000;
@@ -327,7 +326,8 @@ pub(crate) fn claim(dbnum: u32, base_sesno: u32, target_sesno: u32) -> Option<(u
 }
 
 /// 批次执行体在窗口落地后调：认领这一窗的清单、挂到任务上、落盘。没有清单（非 DESI / 回放 / 老计划）就什么都不做。
-pub(crate) fn attach_to_task(registry: &TaskRegistry, task_id: &str, dbnum: u32, start_sesno: i32, end_sesno: i32) {
+/// `on_total` 拿到清单的条数，在清单落盘之前调一次：调用方用它把条数写进任务行。
+pub(crate) fn attach_to_task(task_id: &str, dbnum: u32, start_sesno: i32, end_sesno: i32, on_total: impl FnOnce(u32)) {
     let base_sesno = u32::try_from(start_sesno.saturating_sub(1)).unwrap_or(0);
     let Ok(target_sesno) = u32::try_from(end_sesno) else {
         return;
@@ -344,7 +344,7 @@ pub(crate) fn attach_to_task(registry: &TaskRegistry, task_id: &str, dbnum: u32,
         truncated: (total as usize) > items.len(),
         items,
     };
-    registry.set_changes_total(task_id, total);
+    on_total(total);
     ChangeStore::global().record(changes);
 }
 
