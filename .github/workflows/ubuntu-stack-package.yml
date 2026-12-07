@@ -230,13 +230,13 @@ jobs:
           RUSTFLAGS: "-Z threads=8 --cfg rustix_use_libc"
         run: |
           set -euo pipefail
-          cargo test --locked --lib \
+          cargo test --locked --lib -p aios-database \
             --no-default-features \
-            --features ws,gen_model,manifold,project_hd,http_api,collab_relay \
+            --features project_hd,collab_relay \
             -- mesh_coplanar_clean receipt_roots_under e3d_mesh_store generator_identity model_read_route
-          cargo build --release --locked --bin aios-database \
+          cargo build --release --locked -p aios-server --bin aios-database \
             --no-default-features \
-            --features ws,gen_model,manifold,project_hd,http_api,collab_relay
+            --features project_hd,http_api,collab_relay
           ls -lh "${CARGO_TARGET_DIR}/release/aios-database"
           "${CARGO_TARGET_DIR}/release/aios-database" version
 

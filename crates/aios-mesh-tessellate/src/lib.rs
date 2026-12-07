@@ -1,7 +1,5 @@
 pub mod libgm_discretise;
-#[cfg(feature = "manifold")]
 pub mod manifold_csg;
-#[cfg(feature = "manifold")]
 pub mod manifold_tessellate;
 pub mod mesh_assert;
 pub mod mesh_coplanar_clean;

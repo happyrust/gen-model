@@ -255,7 +255,6 @@ pub struct MeshPairResult {
     pub note: Option<String>,
 }
 
-#[cfg(feature = "manifold")]
 mod gen_side {
     use super::*;
     use aios_core::parsed_data::geo_params_data::PdmsGeoParam;
@@ -412,10 +411,9 @@ mod gen_side {
     }
 }
 
-#[cfg(feature = "manifold")]
 pub use gen_side::gen_world_mesh;
 
-#[cfg(all(test, feature = "manifold"))]
+#[cfg(test)]
 mod mesh_wall_live {
     use super::*;
     use surrealdb::engine::any::connect;
@@ -508,7 +506,7 @@ mod mesh_source_tests {
             .split_once("mod gen_side {")
             .expect("gen_side exists")
             .1
-            .split_once("\n#[cfg(all(test, feature = \"manifold\"))]")
+            .split_once("\n#[cfg(test)]\nmod mesh_wall_live")
             .expect("gen_side boundary").0;
         assert!(
             !body.contains("gen_occ_shape") && !body.contains("gen_occ_mesh"),

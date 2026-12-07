@@ -64,7 +64,7 @@ param(
     [string]$ShadowRoot = '',
     # 运行产物归属，决定 _runs\l2-<Owner>\ 的目录名。
     [string]$Owner = $(if ($env:USERNAME) { $env:USERNAME } else { 'local' }),
-    [string]$Features = 'ws,gen_model,manifold,project_hd,collab_relay',
+    [string]$Features = 'project_hd,collab_relay',
     # 允许 -TargetDir 指向尚不存在的目录（从零编译，未经验证；见顶部说明）。
     [switch]$AllowNewTargetDir,
     # 只打印将要执行的环境、命令与路径，不跑、不落盘。

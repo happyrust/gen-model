@@ -8,7 +8,7 @@
     "并先冷备后再跑（2026-08-13 实测 1800s 超时中断，靠冷备回滚）。"
   ],
   "config": "python/testbed/DbOption-pytest",
-  "features": "http_api",
+  "features": "project_hd",
   "default_timeout_secs": 1200,
   "tests": [
     { "name": "live_deleted_branch_subtree_includes_known_damp_child" },

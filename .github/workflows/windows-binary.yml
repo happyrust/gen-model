@@ -69,9 +69,9 @@ jobs:
 
       - name: Build release binary
         run: >-
-          cargo build --release --locked --bin aios-database
+          cargo build --release --locked -p aios-server --bin aios-database
           --no-default-features
-          --features ws,gen_model,manifold,project_hd,http_api
+          --features project_hd,http_api
 
       # 只在没命中同一 key 时保存，避免每次运行都重写同一份大缓存。
       - name: Save cargo cache

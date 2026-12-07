@@ -76,7 +76,6 @@ pub trait RvmCheckHost: Send + Sync + 'static {
     fn template_dir_from_env(&self) -> anyhow::Result<PathBuf>;
     fn store_is_durable(&self) -> bool;
     fn db_option_inner(&self) -> DbOption;
-    #[cfg(feature = "ws")]
     fn attach_store_connected(&self) -> BoxFuture<'_, anyhow::Result<()>>;
     fn open_tree(&self, project: &str, mdb: &str) -> anyhow::Result<Arc<dyn RvmTreeView>>;
     fn normalize_path_input(&self, raw: &str) -> PathBuf;
@@ -118,7 +117,6 @@ impl RvmCheckHost for StandaloneTestHost {
     }
     fn store_is_durable(&self) -> bool { false }
     fn db_option_inner(&self) -> DbOption { DbOption::default() }
-    #[cfg(feature = "ws")]
     fn attach_store_connected(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async { anyhow::bail!("attach_store_connected unavailable in standalone test host") })
     }

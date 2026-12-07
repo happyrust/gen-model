@@ -1074,7 +1074,6 @@ fn ensure_store_reachable() -> Result<()> {
 
 /// 入库用的连接：走旁路入口 [`crate::attach_store_connected`]（与改成逐个落库之前同一条路，
 /// 连上时会照例重载 `resource/surreal` 下的函数定义），再确保两张表在。
-#[cfg(feature = "ws")]
 async fn connect_store() -> Result<()> {
     ensure_store_reachable()?;
     tokio::time::timeout(CONNECT_TIMEOUT, crate::host::host().attach_store_connected())
@@ -1085,7 +1084,6 @@ async fn connect_store() -> Result<()> {
 }
 
 /// 只读查询用的连接：连上、选库、登录，别的什么都不做——不重载函数定义、不修 `DB.STYP`、不建表建索引
-#[cfg(feature = "ws")]
 async fn connect_store_read_only() -> Result<()> {
     ensure_store_reachable()?;
     let db_option = crate::host::host().db_option_inner();
@@ -1105,15 +1103,6 @@ async fn connect_store_read_only() -> Result<()> {
     .with_context(|| format!("连 SurrealDB（{endpoint}）"))
 }
 
-#[cfg(not(feature = "ws"))]
-async fn connect_store() -> Result<()> {
-    anyhow::bail!("这个构建没有 ws 特性，连不上 SurrealDB")
-}
-
-#[cfg(not(feature = "ws"))]
-async fn connect_store_read_only() -> Result<()> { connect_store().await }
-
-/// 这一批已经落进库的 `run_id`。续跑时拿它判断哪些单元上次没落进去。
 pub async fn stored_run_ids_on(db: &Surreal<Any>, batch_id: &str) -> Result<HashSet<String>> {
     let mut response = db
         .query(format!("SELECT VALUE run_id FROM {RUN_TABLE} WHERE batch_id = $batch_id;"))

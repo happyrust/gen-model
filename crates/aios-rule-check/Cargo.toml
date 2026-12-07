@@ -4,31 +4,33 @@ version = "0.1.0"
 edition = "2024"
 description = "3D engineering rule check engine: clearance, BRAN topology, room semantics, and attribute rules"
 
+[features]
+default = []
+kv_mem = ["surrealdb/kv-mem", "aios-surface-clearance/kv_mem"]
+
 [dependencies]
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "85bfd0d7d22c80922c86ae3dc30c01395fedc9b1", default-features = false }
+aios_core = { workspace = true }
 aios-mbd = { path = "../aios-mbd" }
 aios-surface-clearance = { path = "../aios-surface-clearance" }
 e3d-io = { path = "../../../vendor/e3d-io" }
 e3d-model = { path = "../../../vendor/e3d-model" }
-anyhow = "1.0.57"
-chrono = { version = "0.4.22", features = ["serde"] }
+anyhow = { workspace = true }
+chrono = { workspace = true }
 config = "0.14.1"
-dashmap = { version = "=7.0.0-rc2", features = ["serde", "rayon"] }
-futures = "^0.3"
-glam = { version = "0.33", features = ["serde"] }
-log = "0.4.17"
-parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = ["serde-serialize"] }
+dashmap = { workspace = true }
+futures = { workspace = true }
+glam = { workspace = true }
+log = { workspace = true }
+parry3d = { workspace = true }
 plant-mbd = { path = "../../../vendor/plant-mbd/crates/plant-mbd" }
-rayon = "1.10.0"
-serde = { version = "1.0.137", features = ["derive"] }
-serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
-sha2 = "0.10.9"
-surrealdb = { git = "https://gitee.com/happydpc/surrealdb.git", default-features = false, features = [
-    "protocol-ws",
-    "kv-mem",
-] }
-tokio = { version = "1.37.0", features = ["full", "test-util"] }
-toml = "0.8.19"
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+surrealdb = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.27.0"
+surrealdb = { workspace = true, features = ["kv-mem"] }
+tempfile = { workspace = true }

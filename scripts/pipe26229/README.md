@@ -11,7 +11,7 @@
 
 ```powershell
 python -m unittest discover -s scripts/pipe26229 -p test_verify.py
-cargo test --locked --test pipe26229_increment --no-default-features --features ws,gen_model,manifold,project_hd -- --nocapture
+cargo test --locked --test pipe26229_increment --no-default-features --features project_hd -- --nocapture
 ```
 
 - Rust：7 个公开规划器行为用例，验证新增根、删除清理、成员影响归根、改挂两端、纯数据前移、

@@ -77,10 +77,8 @@ pub use aios_mesh_tessellate::mesh_assert;
 pub mod manifold_bool;
 pub(crate) mod manifold_types;
 
-#[cfg(feature = "manifold")]
 pub use aios_mesh_tessellate::manifold_csg;
 
-#[cfg(feature = "manifold")]
 pub use aios_mesh_tessellate::manifold_tessellate;
 
 pub mod room_predicate;

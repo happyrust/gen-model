@@ -1911,7 +1911,7 @@ impl ModelMemoryStore {
     }
 
     /// 删掉一根的进程内投影：记录与回执同一把写锁。记录已经没了也要摘回执。
-    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
     pub fn retire_deleted_root(&self, scope: ProjectionScope<'_>, root: RefNo) -> usize {
         let mut scopes = self.write();
         let Some(state) = scopes.get_mut(&scope.key()) else {

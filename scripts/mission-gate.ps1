@@ -1,4 +1,4 @@
-# scripts/mission-gate.ps1 —— 里程碑门禁（scrutiny 逐字执行）
+﻿# scripts/mission-gate.ps1 —— 里程碑门禁（scrutiny 逐字执行）
 #
 # 为什么需要这个脚本而不是把一长串命令塞进 services.yaml：
 #   1. L2 必须用独立 CARGO_TARGET_DIR（否则 os error 5，退出码同为 101，会被误读成 L2 红）；
@@ -29,8 +29,8 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 
-$features = 'ws,gen_model,manifold,project_hd,collab_relay'
-$featuresHttp = 'ws,gen_model,manifold,project_hd,http_api,collab_relay'
+$features = 'project_hd,collab_relay'
+$featuresHttp = 'project_hd,http_api,collab_relay'
 $results = [System.Collections.Generic.List[object]]::new()
 
 function Invoke-Gate {
@@ -91,7 +91,7 @@ if ($OnlyL2) {
     }
 } else {
     Invoke-Gate -Name 'typecheck' -Required {
-        & cargo check --locked --features $featuresHttp
+        & cargo check --locked -p aios-server --features $featuresHttp
     }
 
     Invoke-Gate -Name 'lint' -Required {
@@ -99,7 +99,7 @@ if ($OnlyL2) {
         # --no-deps 必需：vendor 的 e3d-model / pipe-model 带 1 / 13 条既有警告，
         # 不加 --no-deps 时 -D warnings 会把这些升级成错误，门禁永久红（已实测）。
         # aios-database 自身 lib 实测 0 条警告，故 -D warnings 对本包成立。
-        & cargo clippy --locked --features $featuresHttp --no-deps --lib -- -D warnings
+        & cargo clippy --locked -p aios-database --features $features --no-deps --lib -- -D warnings
     }
 
     Invoke-Gate -Name 'L0-lib' -Required {

@@ -568,7 +568,6 @@ pub use aios_e3d_record::uda_table;
 #[cfg(feature = "rvm_verify")]
 pub mod rvm_baseline;
 
-#[cfg(feature = "gen_model")]
 pub mod fast_model;
 
 /// MBD 管道尺寸标注宿主侧：e3d-model Route → plant-mbd 成员结点视图 → V2 契约
@@ -2022,43 +2021,49 @@ fn print_startup_complete_banner(
 /// 实例：窗口与持久层仍是两个库，journal 分块重放与水位发布一个字都没改。
 /// 命名空间与库名仍取配置里的那一对，让同一份 `DbOption.toml` 在两种介质下指向
 /// 函数集在这里先灌一遍，与 ws 路径的 `init_surreal` 对齐：`run_app` 到 `run_cli`
-#[cfg(feature = "ws")]
 async fn connect_in_memory_store(db_option: &DbOption) -> anyhow::Result<()> {
-    SUL_DB.connect("mem://").with_capacity(1000).await?;
-    SUL_DB
-        .use_ns(&db_option.surreal_ns)
-        .use_db(&db_option.project_name)
-        .await?;
-    aios_core::function::define_common_functions().await?;
-    println!(
-        "*** 内存模式（这一档由 {} 定的）：持久层是进程内嵌 kv-mem，ns={} db={}（未连 {}）",
-        crate::options::store_mode_source(),
-        db_option.surreal_ns,
-        db_option.project_name,
-        db_option.get_version_db_conn_str()
-    );
-    println!(
-        "*** 进程一退整库即消失，外部没有端口可连（rvm_verify / /sql 探针 / \
-         Capture-*Evidence 与 plant-ui 的「库供数」读面都够不着）。\
-         要留证据请在向导第②步选 external（写进 store_mode），或临时以 \
-         AIOS_STORE_MODE=rocksdb 启动，并把 v_ip:v_port 指到一台真在跑的库\
-         （介质按 环境变量 > 配置文件 > 默认 裁决，ADR-083 修订）。"
-    );
-    // 这一句是 2026-09-18 补的：现场改了属性、模型跟着变了、库里的属性行却一动不动，
-    // 查了半天才发现服务跑在 mem 上。数据面形态是 store_mode 派生的，不是另一个开关，
-    println!(
-        "*** 数据面随之是 read-through：**不做基线、不开数据窗口、水位不动**，\
-         `pe` / `ATT_<noun>` / `pe_owner` 行只有「模型生成时写透」一个来源\
-         （`POST /api/v1/element/ensure` 在这一档直接回 skipped-memory）。\
-         所以改了属性之后库里那一行不会跟着变——属性由 /api/v1/element/attributes 从 E3D 文件现读，\
-         值是对的。要让属性行真的进库，切到 rocksdb（向导第②步选 external，或 \
-         AIOS_STORE_MODE=rocksdb）这一条路。"
-    );
-    Ok(())
+    #[cfg(not(any(test, feature = "kv_mem")))]
+    {
+        let _ = db_option;
+        anyhow::bail!(
+            "当前构建未启用 kv_mem 特性，无法使用进程内嵌 mem:// 引擎；请配置外部 SurrealDB（AIOS_STORE_MODE=rocksdb）或以 --features kv_mem 重新编译"
+        );
+    }
+    #[cfg(any(test, feature = "kv_mem"))]
+    {
+        SUL_DB.connect("mem://").with_capacity(1000).await?;
+        SUL_DB
+            .use_ns(&db_option.surreal_ns)
+            .use_db(&db_option.project_name)
+            .await?;
+        aios_core::function::define_common_functions().await?;
+        println!(
+            "*** 内存模式（这一档由 {} 定的）：持久层是进程内嵌 kv-mem，ns={} db={}（未连 {}）",
+            crate::options::store_mode_source(),
+            db_option.surreal_ns,
+            db_option.project_name,
+            db_option.get_version_db_conn_str()
+        );
+        println!(
+            "*** 进程一退整库即消失，外部没有端口可连（rvm_verify / /sql 探针 / \
+             Capture-*Evidence 与 plant-ui 的「库供数」读面都够不着）。\
+             要留证据请在向导第②步选 external（写进 store_mode），或临时以 \
+             AIOS_STORE_MODE=rocksdb 启动，并把 v_ip:v_port 指到一台真在跑的库\
+             （介质按 环境变量 > 配置文件 > 默认 裁决，ADR-083 修订）。"
+        );
+        println!(
+            "*** 数据面随之是 read-through：**不做基线、不开数据窗口、水位不动**，\
+             `pe` / `ATT_<noun>` / `pe_owner` 行只有「模型生成时写透」一个来源\
+             （`POST /api/v1/element/ensure` 在这一档直接回 skipped-memory）。\
+             所以改了属性之后库里那一行不会跟着变——属性由 /api/v1/element/attributes 从 E3D 文件现读，\
+             值是对的。要让属性行真的进库，切到 rocksdb（向导第②步选 external，或 \
+             AIOS_STORE_MODE=rocksdb）这一条路。"
+        );
+        Ok(())
+    }
 }
 
 /// 连配置里 `v_ip:v_port` 上那台 SurrealDB。
-#[cfg(feature = "ws")]
 async fn connect_configured_store(db_option: &DbOption) -> anyhow::Result<()> {
     // 此前只 `dbg!` 一下就继续跑：连接失败被吞掉，进程一直走到后面第一次真正用库
     aios_core::init_surreal().await.map_err(|error| {
@@ -2077,7 +2082,6 @@ async fn connect_configured_store(db_option: &DbOption) -> anyhow::Result<()> {
 
 /// **连上持久层的唯一入口。** 两档介质、一条下游：`SUL_DB` 是 `Surreal<Any>`，
 /// 引擎选择对上层不可见，所以初始化解析、增量窗口写回、模型与房间派生数据全部照原路走。
-#[cfg(feature = "ws")]
 pub async fn ensure_store_connected(db_option: &DbOption) -> anyhow::Result<()> {
     match crate::options::store_mode() {
         crate::options::StoreMode::Mem => connect_in_memory_store(db_option).await,
@@ -2086,7 +2090,6 @@ pub async fn ensure_store_connected(db_option: &DbOption) -> anyhow::Result<()> 
 }
 
 /// 旁路入口（探针 / 一次性工具 / python 调试）：读配置、连上去。
-#[cfg(feature = "ws")]
 pub async fn attach_store_connected() -> anyhow::Result<()> {
     let db_option = get_db_option_ext().inner;
     ensure_store_connected(&db_option).await
@@ -2104,7 +2107,6 @@ pub async fn attach_room_resident_prepared(
 /// （`docs/plans/2026-09-12-lazy-startup-dev-plan.md` L4 / §3.4，母计划不变量 7）。
 /// 最后记一笔「最近定向刷新」给 `/health`。别的库一根不碰、一个回执不作废——8000 保存了，7998
 /// 目录库（CATA / DICT / PROP）的变化只记账不动模型：它们的依赖失效是阶段 5 余下的活。
-#[cfg(feature = "ws")]
 async fn targeted_model_refresh(
     manager: &Arc<AiosDBManager>,
     change: &crate::data_interface::mdb_route_directory::RouteRefresh,
@@ -2333,7 +2335,6 @@ async fn targeted_model_refresh(
 
 /// File/memory-first service path.  No database operation is allowed before
 /// the HTTP core is ready; the optional mirror connects and drains its spool
-#[cfg(feature = "ws")]
 async fn run_read_through_core(
     db_option: DbOption,
     http_hook: Option<Arc<dyn crate::http_hook::HttpServerHook>>,
@@ -2626,7 +2627,6 @@ pub async fn run_app_with_http_hook_and_overrides(
     {
         return hook.run_setup_mode(reason).await;
     }
-    #[cfg(feature = "ws")]
     if crate::options::data_face().is_read_through() {
         return run_read_through_core(db_option, http_hook, increment).await;
     }
@@ -2637,7 +2637,6 @@ pub async fn run_app_with_http_hook_and_overrides(
         "store-connect",
         "连接持久层（配置端点的 SurrealDB；本进程只连不拉起）",
     );
-    #[cfg(feature = "ws")]
     {
         // 服务主进程是唯一给 `Spawn` 的调用方：只有它有资格把库拉起来、收自己的孤儿。
         ensure_store_connected(&db_option).await?;

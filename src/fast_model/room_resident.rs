@@ -4064,13 +4064,12 @@ fn note_degraded_probe_unchanged(key: &str, now: Instant) {
     });
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
 pub struct TestLifecycleScope {
     restore: ResidentLifecycle,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 impl TestLifecycleScope {
     pub fn enter() -> Self {
         static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
@@ -4089,7 +4088,6 @@ impl TestLifecycleScope {
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 impl Drop for TestLifecycleScope {
     fn drop(&mut self) {
         set_lifecycle(self.restore.clone());

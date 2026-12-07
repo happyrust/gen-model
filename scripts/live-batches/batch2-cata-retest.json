@@ -5,7 +5,7 @@
     "或直接由修复后的基线/扫描路径落行），空间树 ready，队列净。"
   ],
   "config": "python/testbed/DbOption-pytest",
-  "features": "http_api",
+  "features": "project_hd",
   "default_timeout_secs": 1200,
   "tests": [
     { "name": "live_hang_pending_is_actually_regenerated" },

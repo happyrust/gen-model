@@ -21,7 +21,7 @@ $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path 
 Push-Location $repo
 try {
     cargo build -p aios-server --bin aios-database `
-        --no-default-features --features "ws,gen_model,manifold,project_hd,http_api,collab_relay"
+        --no-default-features --features "project_hd,http_api,collab_relay"
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     cargo build -p aios-probes --bin l3_suite `
         --bin initialize_ams_dbnums --bin manual_scan_probe

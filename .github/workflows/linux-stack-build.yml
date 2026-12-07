@@ -181,9 +181,9 @@ jobs:
           RUSTFLAGS: "-Z threads=4 --cfg rustix_use_libc"
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin aios-database \
+          cargo build --release --locked -p aios-server --bin aios-database \
             --no-default-features \
-            --features ws,gen_model,manifold,project_hd,http_api
+            --features project_hd,http_api
           ./target/release/aios-database version
 
       - name: Save aios-database Linux cargo cache
@@ -408,11 +408,11 @@ jobs:
       - name: Check production build and run lib tests on merged refactor
         shell: pwsh
         run: |
-          cargo check --locked -p aios-server --bin aios-database --no-default-features --features ws,gen_model,manifold,project_hd,http_api
+          cargo check --locked -p aios-server --bin aios-database --no-default-features --features project_hd,http_api
           if ($LASTEXITCODE -ne 0) { throw "aios-database cargo check failed ($LASTEXITCODE)" }
           ./scripts/check-production-no-legacy.ps1
           if ($LASTEXITCODE -ne 0) { throw "check-production-no-legacy failed ($LASTEXITCODE)" }
-          cargo test --locked --lib --no-default-features --features ws,gen_model,manifold,project_hd,http_api
+          cargo test --locked --lib -p aios-database --no-default-features --features project_hd
           if ($LASTEXITCODE -ne 0) { throw "aios-database cargo test --lib failed ($LASTEXITCODE)" }
 
       - name: Save cargo cache

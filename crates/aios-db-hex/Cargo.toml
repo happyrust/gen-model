@@ -7,9 +7,9 @@ description = "Offline E3D binary DB hex forensic dump, CRC-8 verification, and 
 [dependencies]
 crc = "3.3.0"
 pretty-hex = "0.4.1"
-serde = { version = "1.0.137", features = ["derive"] }
-serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
-sha2 = "0.10.9"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile = { workspace = true }

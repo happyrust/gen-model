@@ -8,7 +8,7 @@
     "issue5×2 与 scom×2 阻塞于 CATA 前置（无已解析目录行），见台账。"
   ],
   "config": "python/testbed/DbOption-pytest",
-  "features": "http_api",
+  "features": "project_hd",
   "default_timeout_secs": 900,
   "tests": [
     { "name": "live_database_uncovered_noun_histogram" },

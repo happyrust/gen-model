@@ -6,6 +6,7 @@ description = "Developer diagnostic probes, L3 suites, and fixture generators ex
 
 [features]
 default = ["aios-database/default"]
+kv_mem = ["aios-database/kv_mem", "surrealdb/kv-mem"]
 rvm_verify = ["aios-database/rvm_verify", "dep:rvm-rs"]
 
 [[bin]]
@@ -20,33 +21,25 @@ required-features = ["rvm_verify"]
 
 [dependencies]
 aios-database = { path = "../.." }
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "85bfd0d7d22c80922c86ae3dc30c01395fedc9b1", default-features = false }
-anyhow = "1.0.57"
-chrono = "0.4.22"
-clap = { version = "4.3.5", features = ["derive"] }
+aios_core = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
 config = "0.14.1"
 e3d-attlib = { path = "../../../vendor/e3d-attlib" }
 e3d-io = { path = "../../../vendor/e3d-io" }
 e3d-model = { path = "../../../vendor/e3d-model" }
-glam = { version = "0.33", features = ["serde"] }
-hex = "0.4.3"
-notify = "8.0.0"
-parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = [
-    "serde-serialize",
-    "rkyv",
-] }
+hex = { workspace = true }
+parry3d = { workspace = true }
 rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
 rvm-rs = { git = "https://github.com/happyrust/rvm-rs", optional = true }
-serde = { version = "1.0.137", features = ["derive"] }
-serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
-sha2 = "0.10.9"
-simplelog = "0.12.2"
-surrealdb = { git = "https://gitee.com/happydpc/surrealdb.git", default-features = false, features = [
-    "protocol-ws",
-    "kv-mem",
-] }
-sysinfo = "0.33.1"
-tempfile = "3.27.0"
-tokio = { version = "1.37.0", features = ["full", "test-util"] }
-toml = "0.8.19"
-zip = { version = "4.0.0", default-features = false, features = ["deflate"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+simplelog = { workspace = true }
+surrealdb = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+zip = { workspace = true }

@@ -440,7 +440,7 @@ fn noun_of(store: &dyn TreeStore, refno: RefU64) -> anyhow::Result<String> {
 }
 
 /// 内存里的树（[`TreeStore`] 的测试替身）：每个元素只有 TYPE、成员和（GPITEM 才有的）GPREF。
-#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
 pub mod fake_store {
     use std::collections::{HashMap, HashSet};
 

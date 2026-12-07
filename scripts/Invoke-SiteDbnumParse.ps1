@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     以「端口号 = 站点」的方式解析一个 dbnum：起独立 SurrealDB、备好站点运行目录、跑完基线三步并验收。
 
@@ -140,7 +140,7 @@ function Invoke-SiteBin {
     param([string]$Exe, [string[]]$BinArgs = @(), [string]$LogName)
 
     $path = Join-Path $ReleaseDir $Exe
-    if (-not (Test-Path $path)) { throw "缺少 $path；先跑 cargo build --release --features console" }
+    if (-not (Test-Path $path)) { throw "缺少 $path；先跑 cargo build --release -p aios-server --bin aios-database --no-default-features --features project_hd" }
 
     Push-Location $SiteDir
     try {

@@ -840,7 +840,6 @@ mod tests {
         assert_eq!(kept.indices.len() / 3, 2);
     }
 
-    #[cfg(feature = "manifold")]
     #[test]
     fn touching_manifold_cubes_cancel_internal_interface_faces() {
         use crate::manifold_csg::{dmat4_to_affine4x3, manifolds_to_plant_mesh};
@@ -858,7 +857,6 @@ mod tests {
         assert_eq!(crate::mesh_assert::mesh_volume(&cleaned).round(), 16_000.0);
     }
 
-    #[cfg(feature = "manifold")]
     #[test]
     fn partially_overlapping_cubes_stay_24_triangles() {
         use crate::manifold_csg::{dmat4_to_affine4x3, manifolds_to_plant_mesh};
@@ -874,7 +872,6 @@ mod tests {
         assert_eq!(cleaned.indices.len() / 3, 24);
     }
 
-    #[cfg(feature = "manifold")]
     #[test]
     fn detached_micro_shells_are_removed_without_affecting_main_body() {
         use crate::manifold_csg::{ dmat4_to_affine4x3, manifolds_to_plant_mesh, plant_mesh_to_manifold, };
@@ -898,7 +895,6 @@ mod tests {
         assert!((roundtrip.volume() - 1_000_000.0).abs() < 1e-3);
     }
 
-    #[cfg(feature = "manifold")]
     #[test]
     fn rm13_dome_tangent_sliver_cleanup_preserves_genus_and_volume() {
         use crate::manifold_csg::{

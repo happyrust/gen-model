@@ -4,19 +4,14 @@ version = "0.1.0"
 edition = "2024"
 description = "Pure geometric discretization, primitive/sweep mesh builders, coplanar cleanup, and manifold CSG helpers"
 
-[features]
-default = []
-manifold = ["dep:e3d-model"]
-
 [dependencies]
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "85bfd0d7d22c80922c86ae3dc30c01395fedc9b1", default-features = false }
-anyhow = "1.0.57"
-bevy_transform = { version = "0.20.1" }
+aios_core = { workspace = true }
+anyhow = { workspace = true }
 cavalier_contours = { git = "https://gitee.com/happydpc/cavalier_contours" }
-e3d-model = { path = "../../../vendor/e3d-model", optional = true }
+e3d-model = { path = "../../../vendor/e3d-model" }
 earcutr = "0.4.3"
-glam = { version = "0.33", features = ["serde"] }
-log = "0.4.17"
-parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = ["serde-serialize"] }
-serde = { version = "1.0.137", features = ["derive"] }
-serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
+glam = { workspace = true }
+log = { workspace = true }
+parry3d = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -5,6 +5,6 @@ edition = "2024"
 description = "Pure AVEVA SCOSel bytecode codec and evaluator DSL"
 
 [dependencies]
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "85bfd0d7d22c80922c86ae3dc30c01395fedc9b1", default-features = false }
+aios_core = { workspace = true }
 e3d-attlib = { path = "../../../vendor/e3d-attlib" }
-serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
+serde_json = { workspace = true }

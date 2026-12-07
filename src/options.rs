@@ -2737,7 +2737,6 @@ pub const GROUP_SCOSEL_ENV: &str = "AIOS_GROUP_SCOSEL";
 /// （契约快照 `tests/fixtures/group-contract/tree-children-resolved-gpset-switch-off.json` 钉住）。
 /// 环境变量压过配置，取值规则同 [`startup_autorun`]。
 pub fn group_scosel() -> bool {
-    #[cfg(any(test, feature = "test-helpers"))]
     match GROUP_SCOSEL_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
         1 => return true,
         2 => return false,
@@ -2751,18 +2750,16 @@ pub fn group_scosel() -> bool {
 
 /// 单测里摁住 [`group_scosel`] 的进程内覆盖（0 = 按配置来）。形状与
 /// 在 2024 edition 起是 unsafe 的。
-#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
 static GROUP_SCOSEL_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-#[cfg(any(test, feature = "test-helpers"))]
 static GROUP_SCOSEL_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
 pub struct GroupScoselOverride {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 impl GroupScoselOverride {
     pub fn set(on: bool) -> Self {
         let lock = GROUP_SCOSEL_OVERRIDE_LOCK
@@ -2773,7 +2770,6 @@ impl GroupScoselOverride {
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 impl Drop for GroupScoselOverride {
     fn drop(&mut self) {
         GROUP_SCOSEL_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);

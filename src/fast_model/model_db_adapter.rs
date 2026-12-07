@@ -123,17 +123,10 @@ pub struct PersistTarget<'a> {
 }
 
 impl PersistTarget<'_> {
-    /// 本进程配置指定的那个目标：全局 `SUL_DB`，介质按 `options::store_mode()` 判。
-    /// 判法与 `lib.rs` 的连库分派逐档对齐：`ws` 在场时由 `store_mode` 说了算，
-    /// 只有不带 `ws` 的 `local` 构建才落在进程内嵌 rocksdb 上。
     pub fn process() -> PersistTarget<'static> {
-        let medium = if cfg!(feature = "ws") {
-            match crate::options::store_mode() {
-                crate::options::StoreMode::RocksDb => PersistMedium::RocksDb,
-                crate::options::StoreMode::Mem => PersistMedium::Mem,
-            }
-        } else {
-            PersistMedium::RocksDb
+        let medium = match crate::options::store_mode() {
+            crate::options::StoreMode::RocksDb => PersistMedium::RocksDb,
+            crate::options::StoreMode::Mem => PersistMedium::Mem,
         };
         PersistTarget {
             db: &aios_core::SUL_DB,

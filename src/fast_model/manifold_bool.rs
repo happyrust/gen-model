@@ -115,7 +115,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                         continue;
                     };
 
-                    #[cfg(any(feature = "debug_model", feature = "debug_model_no_obj"))]
+                    #[cfg(feature = "debug_model")]
                     println!("正在负实体计算的mesh hash: {}", &pos.id);
 
                     // 网格进不了 manifold（不闭合 / 退化 / 自交）是这块几何自身的
@@ -270,7 +270,7 @@ pub async fn apply_cata_neg_boolean_manifold(
             result.map_err(|error| anyhow!("catalogue manifold worker join failed: {error}"))?;
         result?;
     }
-    #[cfg(any(feature = "debug_model", feature = "debug_model_no_obj"))]
+    #[cfg(feature = "debug_model")]
     println!("元件库的负实体计算{:?}完成", refnos);
     Ok(())
 }
@@ -341,10 +341,7 @@ pub async fn apply_insts_boolean_manifold_single(
                                 let inst_relate_id = b.refno.to_table_key("inst_relate");
                                 let mut pos_manifolds = vec![];
                                 for (pos_id, pos_t) in b.ts.iter() {
-                                    #[cfg(any(
-                                        feature = "debug_model",
-                                        feature = "debug_model_no_obj"
-                                    ))]
+                                    #[cfg(feature = "debug_model")]
                                     println!("正在负实体计算的mesh hash: {}", &pos_id);
                                     // 与目录路径同一条门：载不进 manifold 的网格是确定性
                                     match load_manifold(
@@ -567,7 +564,7 @@ pub async fn apply_insts_boolean_manifold_single(
             return Err(anyhow!(e.to_string()));
         }
     }
-    #[cfg(any(feature = "debug_model", feature = "debug_model_no_obj"))]
+    #[cfg(feature = "debug_model")]
     println!("design的负实体计算{}完成", refno);
     Ok(())
 }

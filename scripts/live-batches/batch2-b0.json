@@ -6,7 +6,7 @@
     "用 -Only 分两次调用：先 manual_baseline，出清+冷备后再 generation_failure。"
   ],
   "config": "python/testbed/DbOption-pytest",
-  "features": "http_api",
+  "features": "project_hd",
   "default_timeout_secs": 900,
   "tests": [
     { "name": "live_manual_baseline_all_design_dbnums", "timeout_secs": 7200,

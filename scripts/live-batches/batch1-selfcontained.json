@@ -7,7 +7,7 @@
     "只能跑一次性空库实例。破坏性最强的 aabb 全量重写放最后。"
   ],
   "config": "python/testbed/DbOption-pytest",
-  "features": "http_api",
+  "features": "project_hd",
   "default_timeout_secs": 900,
   "tests": [
     { "name": "live_record_scan_never_moves_the_applied_watermark" },

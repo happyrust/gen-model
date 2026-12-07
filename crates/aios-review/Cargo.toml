@@ -4,27 +4,31 @@ version = "0.1.0"
 edition = "2024"
 description = "3D review, workflow, annotation state, and PMS integration HTTP domain"
 
+[features]
+default = []
+kv_mem = ["surrealdb/kv-mem", "aios-rule-check/kv_mem"]
+
 [dependencies]
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "85bfd0d7d22c80922c86ae3dc30c01395fedc9b1", default-features = false }
+aios_core = { workspace = true }
 aios-rule-check = { path = "../aios-rule-check" }
-anyhow = "1.0.57"
+anyhow = { workspace = true }
 axum = { version = "0.8.9", features = ["ws", "multipart"] }
 base64 = "0.22"
-chrono = { version = "0.4.22", features = ["serde"] }
+chrono = { workspace = true }
 config = "0.14.1"
-hex = "0.4.3"
+hex = { workspace = true }
 jsonwebtoken = "9.0"
 lazy_static = "1.4.0"
-log = "0.4.17"
-serde = { version = "1.0.137", features = ["derive"] }
-serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
-sha2 = "0.10.9"
-surrealdb = { git = "https://gitee.com/happydpc/surrealdb.git", default-features = false, features = ["protocol-ws", "kv-mem"] }
-tokio = { version = "1.37.0", features = ["full", "test-util"] }
-url = "2.4.1"
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+surrealdb = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
 urlencoding = "2.1.3"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+surrealdb = { workspace = true, features = ["kv-mem"] }
 tower = { version = "0.5", features = ["util"] }
-tempfile = "3.27.0"

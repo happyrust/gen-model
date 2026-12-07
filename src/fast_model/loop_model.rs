@@ -237,8 +237,6 @@ mod tests {
                     && vertex.bulge.is_finite())
         );
 
-        // 而 CI 口径（ws,gen_model,manifold,project_hd）根本不编它——一条从来不跑的
-        #[cfg(feature = "manifold")]
         {
             use aios_core::parsed_data::geo_params_data::PdmsGeoParam;
             use aios_core::prim_geo::Extrusion;

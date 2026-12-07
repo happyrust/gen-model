@@ -6,7 +6,6 @@ use aios_core::pdms_types::EleTreeNode;
 use aios_core::parsed_data::geo_params_data::PdmsGeoParam;
 use aios_core::shape::pdms_shape::PlantMesh;
 use aios_core::{RefU64, RefnoEnum};
-#[cfg(feature = "ws")]
 use aios_rvm_check::host::BoxFuture;
 use aios_rvm_check::{RvmCheckHost, RvmCheckSection, RvmTaskSink, RvmTreeDb, RvmTreeView};
 use e3d_io::db_element::DbMetadata;
@@ -76,15 +75,7 @@ impl RvmTaskSink for TaskRegistry {
 
 impl RvmCheckHost for GenModelRvmCheckHost {
     fn tessellate_libgm_param(&self, param: &PdmsGeoParam) -> anyhow::Result<Option<PlantMesh>> {
-        #[cfg(feature = "gen_model")]
-        {
-            crate::fast_model::manifold_tessellate::tessellate_libgm_param(param)
-        }
-        #[cfg(not(feature = "gen_model"))]
-        {
-            let _ = param;
-            anyhow::bail!("tessellate_libgm_param requires gen_model feature")
-        }
+        crate::fast_model::manifold_tessellate::tessellate_libgm_param(param)
     }
 
     fn default_e3d_version(&self) -> &'static str { crate::data_interface::direct_store::DEFAULT_E3D_VERSION }
@@ -109,7 +100,6 @@ impl RvmCheckHost for GenModelRvmCheckHost {
 
     fn db_option_inner(&self) -> DbOption { crate::options::get_db_option_ext().inner }
 
-    #[cfg(feature = "ws")]
     fn attach_store_connected(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async { crate::attach_store_connected().await })
     }

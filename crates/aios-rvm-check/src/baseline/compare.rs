@@ -279,8 +279,6 @@ async fn load_gen_side(
 
 // ───────────────────────────── 对拍主流程 ─────────────────────────────
 
-/// L4 的 RVM 侧：按 group 名归并的世界 mm 三角网格。`manifold` 关掉时生成侧建不出网格，
-#[cfg(feature = "manifold")]
 fn load_rvm_meshes(
     rvm_path: Option<&Path>,
 ) -> Result<Option<HashMap<String, parry3d::shape::TriMesh>>> {
@@ -288,11 +286,6 @@ fn load_rvm_meshes(
         return Ok(None);
     };
     Ok(Some(super::mesh_compare::rvm_world_meshes_by_name(path)?))
-}
-
-#[cfg(not(feature = "manifold"))]
-fn load_rvm_meshes(_rvm_path: Option<&Path>) -> Result<Option<()>> {
-    Ok(None)
 }
 
 pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
@@ -539,7 +532,6 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
 }
 
 /// 一个成员的 L4：RVM 面 vs 生成面的双向表面距离。
-#[cfg(feature = "manifold")]
 #[allow(clippy::too_many_arguments)]
 async fn surface_check(
     rvm_meshes: Option<&HashMap<String, parry3d::shape::TriMesh>>,
@@ -604,7 +596,6 @@ async fn surface_check(
 }
 
 /// 差在哪一块：**方向**说的是「谁多了面」，坐标说的是「多在什么位置」。
-#[cfg(feature = "manifold")]
 fn locate_difference(
     rvm_mesh: &parry3d::shape::TriMesh,
     gen_mesh: &parry3d::shape::TriMesh,
@@ -638,20 +629,6 @@ fn locate_difference(
         "worst_rvm_points_without_gen_surface": worst(rvm_mesh, gen_mesh),
         "worst_gen_points_without_rvm_surface": worst(gen_mesh, rvm_mesh),
     })
-}
-
-#[cfg(not(feature = "manifold"))]
-#[allow(clippy::too_many_arguments)]
-async fn surface_check(
-    _rvm_meshes: Option<&()>,
-    _db: &Surreal<Any>,
-    _resolved: &Resolved,
-    _member_name: &str,
-    _tol: (f64, f64),
-    _summary: &mut CompareSummary,
-    _item: &mut serde_json::Value,
-) -> Result<()> {
-    Ok(())
 }
 
 fn write_report(
