@@ -1,0 +1,50 @@
+[package]
+name = "aios-probes"
+version = "0.1.0"
+edition = "2024"
+description = "Developer diagnostic probes, L3 suites, and fixture generators extracted from aios-database"
+
+[features]
+default = ["aios-database/default"]
+kv_mem = ["aios-database/kv_mem", "surrealdb/kv-mem"]
+rvm_verify = ["aios-database/rvm_verify", "dep:rvm-rs"]
+
+[[bin]]
+name = "rvm_verify"
+path = "src/bin/rvm_verify.rs"
+required-features = ["rvm_verify"]
+
+[[bin]]
+name = "rvm_generated_obj_compare"
+path = "src/bin/rvm_generated_obj_compare.rs"
+required-features = ["rvm_verify"]
+
+[dependencies]
+aios-database = { path = "../.." }
+aios_core = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+config = "0.14.1"
+e3d-attlib = { path = "../../../vendor/e3d-attlib" }
+e3d-io = { path = "../../../vendor/e3d-io" }
+e3d-model = { path = "../../../vendor/e3d-model" }
+hex = { workspace = true }
+parry3d = { workspace = true }
+rmcp = { version = "=3.1.1", features = ["server", "transport-io"] }
+rvm-rs = { git = "https://github.com/happyrust/rvm-rs", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+simplelog = { workspace = true }
+surrealdb = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../../crates/aios-workspace-hack" }
+aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
+surrealdb = { workspace = true, features = ["kv-mem"] }

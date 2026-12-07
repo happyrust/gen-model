@@ -12,7 +12,7 @@
 
 ## 1. `http_api` 补进 `console` feature
 
-`Cargo.toml` 现在是 `console = ["ws", "gen_model", "manifold", "occ", "project_hd", "mqtt"]`，
+`Cargo.toml` 当时的 `console` 特性列表含 `ws`、`gen_model`、`manifold`、`project_hd`、`mqtt` 等（`mqtt` 特性已退役，不要再打开），
 漏了 `http_api`。而 `docs/specs/web-service-api.md` §2 写的是「默认不启用，`console` feature
 可包含它」——实现漂离了文档。`default` 不动。
 

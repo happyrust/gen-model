@@ -1,0 +1,18 @@
+[package]
+name = "aios-mbd"
+version = "0.1.0"
+edition = "2024"
+description = "E3D host-side MBD annotation query and dimensioning adapter"
+
+[dependencies]
+e3d-io = { path = "../../../vendor/e3d-io" }
+e3d-model = { path = "../../../vendor/e3d-model" }
+e3d-attlib = { path = "../../../vendor/e3d-attlib" }
+plant-mbd = { path = "../../../vendor/plant-mbd/crates/plant-mbd" }
+cavalier_contours = { git = "https://gitee.com/happydpc/cavalier_contours" }
+glam = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }

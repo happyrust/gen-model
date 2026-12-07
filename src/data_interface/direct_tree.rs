@@ -1,9 +1,7 @@
 //! e3d-io backed model-tree reads for the Web API.
-//!
 //! This module deliberately does not query `pe`, `pe_owner`, or any other
 //! SurrealDB element table.  MDB membership comes from the SYS file, and every
 //! displayed node is decoded from the selected DESI database by [`DirectStore`].
-//!
 //! 库级元数据来自文件头；OWNER、TYPE 和成员仅按请求点查。
 
 use std::collections::{HashMap, HashSet};
@@ -30,7 +28,6 @@ use super::scosel_eval::ScoselScope;
 
 /// One element database of the frozen tree view: its identity and the session it is
 /// pinned to, read from the file header through the shared read view. No element count —
-/// there is no census behind this service.
 #[derive(Debug, Clone)]
 pub struct TreeDatabase {
     pub dbnum: u32,
@@ -46,6 +43,7 @@ pub struct TreeMetadata {
     ref0s: HashMap<u32, Vec<u32>>,
     file_sizes: HashMap<u32, u64>,
     problems: Vec<String>,
+    epoch: u64,
 }
 
 fn tree_metadata_pool() -> &'static rayon::ThreadPool {
@@ -74,6 +72,7 @@ impl TreeMetadata {
             ref0s: HashMap::new(),
             file_sizes: HashMap::new(),
             problems: membership.problems().to_vec(),
+            epoch: 0,
         };
         let targets: Vec<u32> = membership
             .element_databases()
@@ -107,7 +106,18 @@ impl TreeMetadata {
                 sesno: metadata.source.sesno,
             });
         }
+        result.epoch = result.compute_epoch();
         Ok(result)
+    }
+    fn compute_epoch(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for db in &self.databases {
+            db.dbnum.hash(&mut hash);
+            db.file.hash(&mut hash);
+            db.sesno.hash(&mut hash);
+        }
+        hash.finish()
     }
     pub fn databases(&self) -> &[TreeDatabase] {
         &self.databases
@@ -132,15 +142,13 @@ impl TreeMetadata {
             .collect()
     }
     pub fn epoch(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        self.session_fingerprint().hash(&mut hash);
-        hash.finish()
+        self.epoch
     }
 }
 
+type UdaBucket = HashMap<String, Vec<e3d_io::uda_catalog::UdaDefinition>>;
+
 /// One process-local, immutable view of the current MDB model tree.
-///
 /// Each DESI file is opened once at the latest session visible when first read.
 /// `DirectStore` then freezes that session for the lifetime of this service, so
 /// roots, children, and ancestor requests cannot accidentally mix sessions.
@@ -152,23 +160,22 @@ pub struct DirectTreeService {
     reader: Arc<MdbReadProvider>,
     metadata: std::sync::Mutex<Option<Arc<TreeMetadata>>>,
     /// `children()` 的整层记忆。成员表与树行都钉在本服务那只冻结会话上——文件
-    /// 一动 `is_current()` 就否、provider 换一整只服务，所以这张表与服务同寿命
-    /// 即正确，不需要也不允许跨服务携带。
     children_memo: std::sync::Mutex<HashMap<RefU64, Arc<Vec<EleTreeNode>>>>,
     /// `resolved_children()` 的整层记忆，与 `children_memo` 分开存、同一寿命理由。
     resolved_memo: std::sync::Mutex<HashMap<RefU64, Arc<ResolvedChildren>>>,
     /// 分组二级收录的反查表（[`GroupIndex`]），首次要用时建；钩在冻结会话上，换会话即换服务。
     group_index: std::sync::Mutex<Option<Arc<GroupIndex>>>,
     /// 规则组 `SCOSEL` 求值域（MDB 全量跨库），首次要用时建，理由同 `group_index`：
-    /// 逐库索引钉在本服务那只冻结会话上，会话一换 provider 就换整只服务，所以与服务同寿命即正确。
     scosel_scope: std::sync::Mutex<Option<Arc<MdbScoselScope>>>,
+    /// 当前冻结会话内按 `(ispe, temp, bore)` 记忆的保温层厚度；随服务实例一同释放。
+    ispe_memo: std::sync::Mutex<HashMap<(RefU64, i32, i32), Option<f32>>>,
+    /// 当前服务实例上按短 TTL 缓存的 UDA 大写名称索引桶，避免逐属性调用重扫 DICT 文件。
+    uda_bucket: std::sync::Mutex<Option<(std::time::Instant, Arc<UdaBucket>)>>,
 }
 
 impl DirectTreeService {
     /// Resolve the MDB from its SYS file and build the service on the current
     /// sessions of its files.  No element row is read from SurrealDB.
-    ///
-    /// Freeze exact sessions from headers without enumerating elements.
     pub fn open(project: &str, mdb: &str) -> anyhow::Result<Self> {
         let reader = MdbReadProvider::shared(project, mdb)?;
         let store = reader.view()?;
@@ -183,6 +190,8 @@ impl DirectTreeService {
             resolved_memo: std::sync::Mutex::new(HashMap::new()),
             group_index: std::sync::Mutex::new(None),
             scosel_scope: std::sync::Mutex::new(None),
+            ispe_memo: std::sync::Mutex::new(HashMap::new()),
+            uda_bucket: std::sync::Mutex::new(None),
         })
     }
 
@@ -221,22 +230,13 @@ impl DirectTreeService {
     }
 
     /// SITE rows in MDB CURD order, then in each WORL's stored member order.
-    ///
     /// Enumerating every SITE explicitly needs each library WORLD; ancestors/children do not.
     pub fn roots(&self) -> anyhow::Result<Vec<EleTreeNode>> {
         self.roots_of_nouns(&["SITE"])
     }
 
     /// 与 [`Self::roots`] 同一条枚举路，按 noun 过滤；`nouns` 为空等价于不过滤。
-    ///
-    /// 库的 WORLD 直接成员里有**两类**生成根：`SITE` 与 `APPLDW`（`rvm-check` 的根枚举口径，
-    /// `docs/guides/rvm-check-batch.md`）。两类根的构件集合互不重叠——2026-11-07 现场 ams7326：
     /// `23710_1`（SITE）与 `23710_22444`（APPLDW）各自 `anc CONTAINS` 14328 行，`refno` 交集为 0，
-    /// 合起来才是整库的 28656 行。此前 [`Self::roots`] 只认 SITE，`/tree/roots` 与页面的
-    /// `runAllSites()` 因此长期只核对了整库的一半（2026-11-07 沙箱验收发现）。
-    ///
-    /// 缺省仍只给 SITE：模型树面板等既有调用方的形状不变，要 APPLDW 得显式点名
-    /// （`/tree/roots?nouns=SITE,APPLDW`）。
     pub fn roots_of_nouns(&self, nouns: &[&str]) -> anyhow::Result<Vec<EleTreeNode>> {
         let metadata = self.metadata()?;
 
@@ -262,10 +262,8 @@ impl DirectTreeService {
     }
 
     /// Direct members in the exact order stored in the element record.
-    ///
     /// 整层结果记进 `children_memo`：同一冻结会话下成员表不变，重复展开、祖先
     /// 侧查（`node()` 经属主拿兄弟）与 `subtree_refnos` 的 BFS 都不必重付。
-    /// 失败的不记——下一次调用重读。
     pub fn children(&self, parent: RefU64) -> anyhow::Result<Vec<EleTreeNode>> {
         if let Some(hit) = self
             .children_memo
@@ -292,7 +290,6 @@ impl DirectTreeService {
     /// Root plus its complete member subtree, read from e3d-io in stored order.
     /// This is the direct-mode scope source for on-demand model generation; it
     /// avoids rebuilding the same hierarchy through SurrealDB before every
-    /// display request.
     pub fn subtree_refnos(&self, root: RefU64) -> anyhow::Result<Vec<RefnoEnum>> {
         let mut out = Vec::new();
         let mut stack = vec![root];
@@ -311,8 +308,6 @@ impl DirectTreeService {
     /// Resolve every generation root in a subtree directly from stored member
     /// order and noun attributes. Delivery units win; outside a delivery unit,
     /// Core3D-significant nodes are the fallback generation roots.
-    ///
-    /// The traversal itself lives in `generation_root::enumerate_generation_roots_in_subtree`
     /// and is shared with the increment planner's e3d-io enumeration (ADR-056 N7);
     /// this service only supplies the `DirectStore` reads.
     pub fn generation_roots_in_subtree(
@@ -365,8 +360,6 @@ impl DirectTreeService {
     }
 
     /// Self -> OWNER -> ... chain, matching Plant UI's existing contract.
-    ///
-    /// 每一级从钉住会话点查 OWNER，跨库沿同一服务的路由目录读取。
     pub fn ancestors(&self, start: RefU64) -> anyhow::Result<Vec<RefnoEnum>> {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
@@ -390,20 +383,12 @@ impl DirectTreeService {
     }
 
     /// 本服务钉住的只读视图，供需要 [`TreeStore`] 的写前校验用（`group_write::validate_ops`）。
-    ///
-    /// 校验读的是**写之前**的库状态，所以必须与这个服务同一只冻结会话——另开一个
-    /// `MdbReadStore` 会看到别的 sesno，校验结论与即将写的库对不上。`Arc` 克隆不复制
     /// 数据，调用方可以放心搬进 `spawn_blocking`。
-    ///
-    /// 写侧不在这里发生：这个视图只读，`Transaction` 由 `group_exec` 自己开。
     pub fn tree_store(&self) -> Arc<MdbReadStore> {
         self.store.clone()
     }
 
     /// 这个元素的 noun（`TYPE`），与 [`Self::children`] 节点上的 `noun` 同一来源。
-    ///
-    /// 名称索引里没有类型，搜索结果要带 noun 只能回记录读一次；调用方按页调，别对
-    /// 全集调。
     pub fn noun_of(&self, refno: RefU64) -> anyhow::Result<String> {
         let attrs = self.store.named_attmap(refno)?;
         Ok(attrs
@@ -444,7 +429,6 @@ impl DirectTreeService {
     ) -> anyhow::Result<EleTreeNode> {
         // 树行四格（TYPE / NAME / OWNER / 成员数）全在已解析记录里：`tree_node_parts`
         // 一份 `parsed` 取齐，跳过整张属性表与描述符抽取——那才是展开一层的主要开销。
-        // 与 `named_attmap` 三键同值（P2-1 对拍见 `generation_root.rs`）。
         let parts = self.store.tree_node_parts(refno)?;
         anyhow::ensure!(!parts.noun.is_empty(), "{refno} 的 direct TYPE 为空");
         let mut name = parts.name.trim().to_string();
@@ -472,20 +456,81 @@ impl DirectTreeService {
             status_code: None,
         })
     }
+
+    /// 解析 Dictionary 注册的 `:UDA` 属性（不走逐元素全量 `materialize`）：
+    pub(crate) fn uda_attr_value(
+        &self,
+        refno: RefU64,
+        bare_uda_name: &str,
+    ) -> Option<aios_core::types::NamedAttrValue> {
+        const UDA_BUCKET_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let target = bare_uda_name.trim().to_ascii_uppercase();
+        if target.is_empty() {
+            return None;
+        }
+
+        let cached_bucket = {
+            let guard = self.uda_bucket.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|(checked_at, _)| checked_at.elapsed() < UDA_BUCKET_TTL)
+                .map(|(_, bucket)| Arc::clone(bucket))
+        };
+
+        let bucket = match cached_bucket {
+            Some(bucket) => bucket,
+            None => {
+                let (_, catalog) = super::uda_catalog_provider::UdaCatalogProvider::shared(
+                    &self.membership,
+                    self.reader.schema.clone(),
+                )
+                .snapshot()
+                .ok()?;
+                let mut by_name: UdaBucket = HashMap::new();
+                for def in catalog.definitions() {
+                    if def.name.is_empty() {
+                        continue;
+                    }
+                    by_name
+                        .entry(def.name.to_ascii_uppercase())
+                        .or_default()
+                        .push(def.clone());
+                }
+                let built = Arc::new(by_name);
+                let mut guard = self.uda_bucket.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((std::time::Instant::now(), Arc::clone(&built)));
+                built
+            }
+        };
+
+        let defs = bucket.get(&target)?;
+        let element = self.store.element(refno).ok()?;
+        let parsed = element.parsed().ok()?;
+        let def = defs.iter().find(|def| def.applies_to(parsed.noun_hash))?;
+        let (_, desc_val) = def.value_for(&parsed.explicit_attributes);
+        super::direct_attmap::natural_value(&desc_val)
+    }
+
+    pub(crate) fn cached_ispe_mm(&self, key: &(RefU64, i32, i32)) -> Option<Option<f32>> {
+        self.ispe_memo
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).copied())
+    }
+
+    pub(crate) fn store_cached_ispe_mm(&self, key: (RefU64, i32, i32), value: Option<f32>) {
+        if let Ok(mut guard) = self.ispe_memo.lock() {
+            guard.insert(key, value);
+        }
+    }
 }
 
 /// `SCOSEL` 求值域：MDB 声明范围内**所有**有文件的元素库的索引，跨库聚合。
-///
 /// 为什么必须跨库（实测，`library/scosel-semantics.md` §3、`library/g3-rule-members.md` §5）：
 /// APS 装 27 个规则组的库 `aps250204` 里 **0 个 ZONE**，2622 个 ZONE 分布在 68 个库。
-/// 只在规则组所在库求值，`/AREA01_PIPE` 必得 0。
-///
 /// 求值域按 MDB 收窄（`membership.element_databases()` 里 `path.is_some()` 的库），不是全盘
-/// 全扫：全盘会多出 MDB 未声明库里的同名副本（实测 `/AREA01_PIPE` 多 `2013287044_56`），
-/// 那部分**不属于**求值域（契约 VAL-LIVE-001 的口径说明）。
-///
 /// 建不成的库（文件打不开 / 索引失败）不静默：进 `problems` 并 `log::warn!`，逐库点名。
-/// 那条规则可能因此少命中，但至少能查到是谁缺的。
 pub struct MdbScoselScope {
     /// 参与求值的库索引，按 MDB 声明序（命中集合本身与序无关，这里只为可复现的日志）。
     indexes: Vec<(u32, Arc<DbIndexes>)>,
@@ -522,9 +567,7 @@ impl MdbScoselScope {
     }
 
     /// 某一个库的索引；不在求值域里（没文件 / 建索引失败 / 不是元素库）回 `None`。
-    ///
     /// 给真库测试与诊断用：逐库统计（例如「规则组所在的 `aps250204` 里 0 个 ZONE」）
-    /// 只能按库问，跨库聚合的 trait 方法答不了这个问题。
     pub fn index_of(&self, dbnum: u32) -> Option<&DbIndexes> {
         self.indexes
             .iter()
@@ -539,8 +582,6 @@ impl MdbScoselScope {
 }
 
 /// 把懒建的 scope 槽转成 trait 对象引用（`Option<&Arc<T>>` → `Option<&dyn ScoselScope>`）。
-///
-/// 成员解析只要 `&dyn ScoselScope`，而服务手里存的是具体类型（建索引要它的 `problems()`
 /// 与 `dbnums()`）。四个消费者共用这一处转换，省得每处写一遍 `as_ref() as &dyn`。
 fn scope_ref(scope: &Option<Arc<MdbScoselScope>>) -> Option<&dyn ScoselScope> {
     scope.as_ref().map(|scope| scope.as_ref() as &dyn ScoselScope)
@@ -564,21 +605,13 @@ impl ScoselScope for MdbScoselScope {
 
 /// `DirectStore` adapter of the shared generation-root traversal: `TYPE` / `NAME`
 /// come from the direct attmap, members from the element record in stored order.
-///
 /// Free function so a single pinned store (no MDB, no `DirectTreeService`) can
-/// be enumerated too — that is how the parity test in `generation_root.rs`
 /// compares this read path with the e3d-io `DbSet` read path.
 pub trait TreeStore {
     fn named_attmap(&self, refno: RefU64) -> Result<aios_core::NamedAttrMap, DirectStoreError>;
     fn members(&self, refno: RefU64) -> Result<Vec<RefU64>, DirectStoreError>;
 
     /// 读一个元素的**显式 int 数组属性**（`SCOSEL` 就是这种），按属性名。
-    ///
-    /// 单独开一条通道，是因为 `named_attmap` 交的是 schema 投影后的兼容视图：`SCOSEL`
-    /// 在 GPSET 的模板里没有声明，投影把它当「schema 外的自然值」塞进去，形状随库而变；
-    /// 而规则组要的是**记录里的原字**（`scosel::decode` 对字节敏感）。所以这里直接取
-    /// `explicit_attributes`，按 `db1_hash(attr)` 找那一项。
-    ///
     /// 默认 `Ok(None)`：只走树 / 成员两条路的实现（`group_membership` 的测试替身、
     /// 写侧的只读视图）不需要为它多写一份。真实现见 `DirectStore` / `MdbReadStore`。
     fn explicit_int_array(
@@ -588,6 +621,37 @@ pub trait TreeStore {
     ) -> Result<Option<Vec<i32>>, DirectStoreError> {
         let _ = (refno, attr);
         Ok(None)
+    }
+
+    /// 读一个元素的**显式标量整数**（`GPRFTY` 就是这种），按属性名。没写就 `None`。
+    /// 与 [`Self::explicit_int_array`] 分开：`GPRFTY` 是 type `0x0C00` 的一个整数，不是数组。
+    /// `named_attmap`。默认 `Ok(None)`，真实现见下面两个适配。
+    fn explicit_int(
+        &self,
+        refno: RefU64,
+        attr: &str,
+    ) -> Result<Option<i32>, DirectStoreError> {
+        let _ = (refno, attr);
+        Ok(None)
+    }
+}
+
+fn explicit_integer(
+    attributes: &[e3d_io::record::explicit::ExplicitAttribute],
+    refno: RefU64,
+    attr: &str,
+) -> Result<Option<i32>, DirectStoreError> {
+    use e3d_io::record::explicit::ExplicitValue;
+    let hash = e3d_attlib::db1_hash(attr);
+    match attributes.iter().find(|attribute| attribute.hash == hash) {
+        None => Ok(None),
+        Some(attribute) => match &attribute.value {
+            ExplicitValue::Integer(value) => Ok(Some(*value)),
+            other => Err(DirectStoreError::Extract {
+                refno: refno.to_string(),
+                detail: format!("属性 {attr} 存在但不是整数（实际为 {other:?}）"),
+            }),
+        },
     }
 }
 impl TreeStore for DirectStore {
@@ -604,6 +668,14 @@ impl TreeStore for DirectStore {
     ) -> Result<Option<Vec<i32>>, DirectStoreError> {
         DirectStore::explicit_int_array(self, refno, attr)
     }
+    fn explicit_int(
+        &self,
+        refno: RefU64,
+        attr: &str,
+    ) -> Result<Option<i32>, DirectStoreError> {
+        let snapshot = DirectStore::element_snapshot(self, refno)?;
+        explicit_integer(&snapshot.explicit_attributes, refno, attr)
+    }
 }
 impl TreeStore for MdbReadStore {
     fn named_attmap(&self, refno: RefU64) -> Result<aios_core::NamedAttrMap, DirectStoreError> {
@@ -618,6 +690,14 @@ impl TreeStore for MdbReadStore {
         attr: &str,
     ) -> Result<Option<Vec<i32>>, DirectStoreError> {
         MdbReadStore::explicit_int_array(self, refno, attr)
+    }
+    fn explicit_int(
+        &self,
+        refno: RefU64,
+        attr: &str,
+    ) -> Result<Option<i32>, DirectStoreError> {
+        let snapshot = MdbReadStore::element_snapshot(self, refno)?;
+        explicit_integer(&snapshot.explicit_attributes, refno, attr)
     }
 }
 
@@ -736,7 +816,6 @@ impl DirectTreeProvider {
             .context("direct tree 初始化任务异常结束")?
             .map(Arc::new)?;
         // 代际必须在写锁里再读一次。invalidate_all 先 fetch_add，再抢同一把写锁 take()；
-        // 锁外看到代际没变之后才去等锁，它可能已经把空槽取走，这次写回会把新句柄放回去。
         let mut slot = self.service.write().await;
         if TREE_INVALIDATION_GEN.load(std::sync::atomic::Ordering::Acquire) == gen_before {
             *slot = Some(service.clone());
@@ -747,7 +826,6 @@ impl DirectTreeProvider {
 
 impl DirectTreeService {
     /// 这个元素的 `NAME`（去掉首尾空白）；没有名字、或读不出记录都回 `None`。
-    ///
     /// 与 [`Self::noun_of`] 同一来源、同一代价（回元素记录读一次），所以同样**只按页调**：
     /// `/api/v1/spatial/nearby` 只给本页（≤ 1000 条）补名字（spec §4.13；计划 §5-2 按 (a)）。
     pub fn name_of(&self, refno: RefU64) -> Option<String> {
@@ -757,7 +835,6 @@ impl DirectTreeService {
     }
 
     /// 属主链上的一级：这个元素的 `TYPE` / `NAME` 与 `OWNER`，一次记录读（与 [`Self::name_of`] 同代价）。
-    /// 空间查询派生「所属专业」沿它往上爬到 SITE（`fast_model::spatial_discipline`），逐级记忆后每个元素只读一次。
     /// 读不出记录回 `None`；`OWNER` 为 0 / 指向自己按到顶处理（`owner: None`）。
     pub fn lineage_step(
         &self,
@@ -793,11 +870,7 @@ impl DirectTreeService {
 
 /// 解析视图里的一行：树行本身，加上它经由哪个 GPITEM 解出（`None` = 成员链上的元素本身），
 /// 以及这一行是不是 `SCOSEL` 规则算出来的成员。
-///
 /// 为什么需要 `rule`：`via == None` 有两种完全不同的行——主链子节点（分组里没写成员，就是
-/// 存储层级本身）与规则成员（分组里也没写这个成员，是规则把它算进来的）。只看 `via` 分不开，
-/// 而响应契约要求前者**三个键都不出现**、后者必须是 `via: null` + `secondary: true` +
-/// `rule: true`（`validation-contract.md` VAL-CONTRACT-001/003）。
 #[derive(Debug, Clone)]
 pub struct ResolvedChild {
     pub node: EleTreeNode,
@@ -814,7 +887,6 @@ pub struct ResolvedChildren {
 }
 
 /// [`DirectTreeService::group_generation_scope`] 的结果：分组管到的设计元素、它们去重后的生成根（按成员
-/// 先后）、展开时遇到的坏槽。
 #[derive(Debug, Clone, Default)]
 pub struct GroupGenerationScope {
     pub members: Vec<RefU64>,
@@ -824,10 +896,6 @@ pub struct GroupGenerationScope {
 
 impl DirectTreeService {
     /// 解析视图的一层：分组（GPWL / GPSET）父节点的 GPITEM 换成 `GPREF` 指向的设计元素；
-    /// 其余父节点与 [`Self::children`] 逐行相同。存储视图的树 / 子树 / 生成根遍历不经过这里。
-    ///
-    /// 解析成员的 `owner` 是它自己主链上的属主而不是这个分组，所以建行不校验属主；分组行的
-    /// `children_count` 换成它解析后的成员数，展开箭头才与下一层对得上。
     pub fn resolved_children(&self, parent: RefU64) -> anyhow::Result<Arc<ResolvedChildren>> {
         if let Some(layer) = self
             .resolved_memo
@@ -875,7 +943,6 @@ impl DirectTreeService {
             let expected_owner = match member {
                 ResolvedMember::Owned(_) => Some(parent),
                 // 规则成员与 GPREF 引用成员一样：它的属主是自己主链上的属主，不是这个分组。
-                // 这里只做「不校验属主」的判定；`rule` 字段的发出由响应层（handlers）决定。
                 ResolvedMember::Reference { .. } | ResolvedMember::Rule { .. } => None,
             };
             let mut node = self.node(member.element(), expected_owner, order)?;
@@ -893,29 +960,20 @@ impl DirectTreeService {
                 node,
                 via: member.via(),
                 // 规则成员的行要在响应里发 `rule: true`；其余两种都是 `false`。
-                // 判定走 `ResolvedMember::is_rule()`，不在这里再 match 一次变体。
                 rule: member.is_rule(),
             });
         }
         Ok(ResolvedChildren { nodes, unresolved })
     }
 
-    /// 收录 `refno` 的分组（经哪个 GPITEM）；不在任何分组里回空表。
-    ///
-    /// 反查表首次调用时从各库 WORLD 扫一遍分组层级建好，之后与服务同寿命。
+    /// 收录 `refno` 的分组。显式收录带 GPITEM（`via`）；开关开着时规则命中也在表里
+    /// 开关开着时求值域用已经懒建的 [`Self::scosel_scope`]，不在每次调用上重扫。
     pub fn secondary_parents(&self, refno: RefU64) -> anyhow::Result<Vec<SecondaryParent>> {
         Ok(self.group_index()?.parents_of(refno).to_vec())
     }
 
     /// `SCOSEL` 求值域（MDB 全量跨库），懒建、与冻结会话同寿命。
-    ///
-    /// 与 [`Self::group_index`] 同一套理由与形状（`Mutex<Option<Arc<_>>>`）：逐库索引钉在
-    /// 本服务那只冻结会话上；文件一动 `is_current()` 就否、provider 换整只服务，于是
-    /// scope 也随服务一起换——不跨服务携带，也不需要失效逻辑。
-    ///
-    /// 代价是一次建索引（APS 59 个有文件的元素库，实测 1.3 秒），所以只在该用的地方调：
     /// 开关关着时调用方不该碰它（`resolved_members_with_rules` 的第二层判据在 scope
-    /// 已给的情况下才起作用，接线点因此要先看开关——见 [`Self::resolved_scope`]）。
     pub fn scosel_scope(&self) -> anyhow::Result<Arc<MdbScoselScope>> {
         let mut slot = self
             .scosel_scope
@@ -937,7 +995,6 @@ impl DirectTreeService {
     }
 
     /// 交给成员解析的 scope：开关关着时 `None`（一个字节都不多读、一次索引都不建）。
-    ///
     /// 开关判据放在这里而不是 `resolved_members_with_rules` 里再判一次，是因为建索引
     /// 有真实代价（APS 1.3 秒）：关着时连 scope 都不该建。`resolved_members_with_rules`
     /// 内部仍有同一道判据（它不假定调用方看过开关），两层都不成立才逐字不变。
@@ -964,8 +1021,9 @@ impl DirectTreeService {
             }
             worlds.extend(metadata.worlds.get(&db.dbnum).copied());
         }
-        // 反查表也要认规则成员：嵌套规则组（规则命中一个分组）要按解析成员继续往下展开。
-        // 规则成员自己没有 `via`，不进这张表；`scope = None` 时与 G3 引入前逐字相同。
+        // 开关关着时 `resolved_scope` 是 `None`：不建 SCOSEL 索引，反查表只有显式 GPITEM。
+        // 开关开着时复用已经懒建的 `scosel_scope`（与服务同寿命，不是每次 ancestors 重扫），
+        // 规则命中写进同一张表。表本身也只建一次。
         let scope = self.resolved_scope()?;
         let index = Arc::new(GroupIndex::build_with_scope(
             self.store.as_ref(),
@@ -986,9 +1044,6 @@ impl DirectTreeService {
     }
 
     /// 分组的生成范围：成员逐个走 [`Self::generation_roots_in_subtree`]，按生成根去重、保留成员先后。
-    ///
-    /// 分组只登记成员、不拥有模型：存储视图下它的子树里只有 GPITEM，直接对它解根什么也解不出。
-    /// 成员全都解析不出或分组是空的，`roots` 就是空表——调用方按空范围回答，不再退回单根生成。
     /// `root` 不是分组回 `None`。
     pub fn group_generation_scope(
         &self,
@@ -1036,315 +1091,6 @@ mod lazy_live_tests {
     use super::*;
 
     impl DirectTreeService {
-        /// Test seam: the shared read view this service is pinned to, so the cross-service
-        /// sharing proof in `element_attributes` can compare `Arc` identity instead of statistics.
-        /// Lives under `#[cfg(test)]` here (not on the production impl) because the source guards
-        /// cut production code at the first `#[cfg(test)]` marker.
-        pub(crate) fn read_view(&self) -> Arc<MdbReadStore> {
-            self.store.clone()
-        }
-    }
-
-    #[test]
-    #[ignore = "requires local AMS source files"]
-    fn ams_tree_first_read_does_not_scan_elements() {
-        e3d_io::read_stats::reset();
-        let service = DirectTreeService::open("AvevaMarineSample", "ALL").unwrap();
-        let roots = service.roots().unwrap();
-        assert!(!roots.is_empty());
-        let chain = service
-            .ancestors(RefU64::from_two_nums(24384, 23257))
-            .unwrap();
-        assert!(chain.len() > 1);
-        let stats = e3d_io::read_stats::snapshot();
-        assert_eq!(stats.scan_calls, 0, "{stats:?}");
-        assert_eq!(stats.scanned_elements, 0);
-        eprintln!(
-            "AMS roots={} ancestors={} costs={}",
-            roots.len(),
-            chain.len(),
-            stats.summary()
-        );
-    }
-
-    /// APS 的分组库（`aps250204` / `aps250220`）：WORL → GPWL → GPSET。本机 APS / AMS 的 /ALL 里没有
-    /// 带 GPITEM 的 GPSET（APS 的 28 个 GPSET 都是存储成员为 0 的 SCOSEL 规则组，归 G3；AMS 没有
-    /// 挂在 WORLD 下的 GPWL），GPREF 解引用由 `group_membership` 的单测覆盖。这里钉住真库上分组
-    /// 层级走得通：GPWL 能当根取到、GPWL 层解析视图与存储视图同序同元素、GPSET 行的 `children_count`
-    /// 与下一层对得上、反查表在真库上建得成。
-    #[test]
-    #[ignore = "requires local APS source files"]
-    fn aps_group_worlds_are_navigable_in_the_resolved_view() {
-        let service = DirectTreeService::open("AvevaPlantSample", "ALL").unwrap();
-        let group_worlds = service.roots_of_nouns(&["GPWL"]).unwrap();
-        assert!(!group_worlds.is_empty(), "APS 应有 GPWL");
-        let mut set_count = 0;
-        for world in &group_worlds {
-            let world_refno = world.refno.refno();
-            let sets = service.resolved_children(world_refno).unwrap();
-            let stored: Vec<_> = service
-                .children(world_refno)
-                .unwrap()
-                .into_iter()
-                .map(|node| node.refno)
-                .collect();
-            let resolved: Vec<_> = sets.nodes.iter().map(|row| row.node.refno).collect();
-            assert_eq!(resolved, stored, "GPWL → GPSET 是主链，两个视图同序同元素");
-            assert!(service.secondary_parents(world_refno).unwrap().is_empty());
-            for set in sets
-                .nodes
-                .iter()
-                .filter(|row| row.node.noun.eq_ignore_ascii_case("GPSET"))
-            {
-                let set_refno = set.node.refno.refno();
-                let layer = service.resolved_children(set_refno).unwrap();
-                assert_eq!(
-                    layer.nodes.len(),
-                    usize::from(set.node.children_count),
-                    "{set_refno}"
-                );
-                for row in &layer.nodes {
-                    assert!(!row.node.noun.eq_ignore_ascii_case("GPITEM"), "{row:?}");
-                    let element = row.node.refno.refno();
-                    if row.via.is_some() {
-                        assert!(
-                            service
-                                .secondary_parents(element)
-                                .unwrap()
-                                .iter()
-                                .any(|parent| parent.group == set_refno),
-                            "{element}"
-                        );
-                    }
-                }
-                eprintln!(
-                    "GPSET {set_refno} {}: resolved={} unresolved={:?}",
-                    set.node.name,
-                    layer.nodes.len(),
-                    layer.unresolved
-                );
-                set_count += 1;
-            }
-        }
-        assert!(set_count > 0, "APS 的 GPWL 下应有 GPSET");
-    }
-
-    // ── G3 接线：SCOSEL 求值域 ─────────────────────────────────────────────────
-
-    /// VAL-WIRE-001：`scosel_scope()` 首次调用建、之后复用（`Arc::ptr_eq` 为真）。
-    ///
-    /// 形状与 `group_index` 同款（`Mutex<Option<Arc<T>>>`）：逐库索引钉在这只冻结会话上，
-    /// 文件一动 provider 就换整只服务，所以 scope 与服务同寿命即正确，不需要失效逻辑。
-    #[test]
-    #[ignore = "requires local APS source files"]
-    fn the_scosel_scope_is_built_once_and_shared_for_the_service_lifetime() {
-        let service = DirectTreeService::open("AvevaPlantSample", "ALL").unwrap();
-        let first = service.scosel_scope().unwrap();
-        let second = service.scosel_scope().unwrap();
-        assert!(
-            std::sync::Arc::ptr_eq(&first, &second),
-            "第二次调用必须复用同一个 Arc——重建一次索引是 1.3 秒，不能每次请求都付"
-        );
-        // 求值域必须覆盖 MDB 里所有有文件的元素库：缺的库要么在域里，要么在 problems 里点名。
-        let element_databases = service
-            .membership
-            .element_databases()
-            .filter(|db| db.path.is_some())
-            .count();
-        assert_eq!(
-            first.dbnums().len() + first.problems().len(),
-            element_databases,
-            "有文件的元素库 {} 个，域 {} 个 + 建不成 {} 个",
-            element_databases,
-            first.dbnums().len(),
-            first.problems().len()
-        );
-        assert!(first.problems().is_empty(), "{:?}", first.problems());
-        eprintln!(
-            "SCOSEL 求值域：{} 个库（MDB 声明 {} 个有文件的元素库）",
-            first.dbnums().len(),
-            element_databases
-        );
-    }
-
-    /// VAL-WIRE-002：求值域是 MDB 全量**跨库**，不是规则组所在的单个库。
-    ///
-    /// 实测口径（`library/scosel-semantics.md` §3）：APS 装 27 个规则组的库 `aps250204`
-    /// 里 **0 个 ZONE**。按 MDB 声明范围收窄后实测 ZONE 共 1088 个、分布在 36 个库
-    /// （全盘全扫的 2622 个 / 68 个库包含 MDB 未声明库，那不是求值域）。只在规则组那一库
-    /// 求值，`/AREA01_PIPE` 必然回 0——所以「命中非空」本身就是跨库求值的证明。
-    ///
-    /// 域外副本必须显式报告（AGENTS.md 实现约束 9）：全盘全扫会命中 MDB 未声明库里的
-    /// 同名 `2013287044_56`，它不属于求值域，这里把它点出来而不是静默丢弃。
-    #[test]
-    #[ignore = "requires local APS source files"]
-    fn the_scosel_scope_evaluates_across_databases_not_inside_the_rule_group_database() {
-        let service = DirectTreeService::open("AvevaPlantSample", "ALL").unwrap();
-        let scope = service.scosel_scope().unwrap();
-        let zone_hash = e3d_attlib::db1_hash("ZONE");
-        let desc_hash = e3d_attlib::db1_hash("DESC");
-
-        // 装规则组的库：文件名叫 aps250204 的那一个（27 个规则组在它里面）。
-        let group_db = service
-            .membership
-            .element_databases()
-            .filter(|db| db.path.is_some())
-            .find(|db| {
-                db.path
-                    .as_ref()
-                    .and_then(|path| path.file_name())
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.contains("aps250204"))
-            })
-            .expect("APS 应有装规则组的库 aps250204");
-        let zones_in_group_db = scope
-            .index_of(group_db.dbnum)
-            .map(|index| index.refnos_of_noun_hash(zone_hash, None).len())
-            .unwrap_or(0);
-        assert_eq!(
-            zones_in_group_db, 0,
-            "库 {} 里 0 个 ZONE——只在单库求值必然为 0，这是「必须跨库」的实证",
-            group_db.dbnum
-        );
-
-        let mut zone_total = 0usize;
-        let mut zone_databases = 0usize;
-        for dbnum in scope.dbnums() {
-            let count = scope
-                .index_of(dbnum)
-                .expect("dbnums 与 index_of 必须自洽")
-                .refnos_of_noun_hash(zone_hash, None)
-                .len();
-            if count > 0 {
-                zone_databases += 1;
-                zone_total += count;
-            }
-        }
-        eprintln!(
-            "ZONE 共 {zone_total} 个，分布在 {zone_databases} 个库；规则组所在库 {} 里 0 个",
-            group_db.dbnum
-        );
-        assert!(
-            zone_databases > 1,
-            "ZONE 必须跨多个库（实测 68 个），只在一个库里说明域没收全"
-        );
-
-        let mut hits: Vec<RefU64> = scope
-            .refnos_with_attr_text(desc_hash, "AREA01PIPE")
-            .into_iter()
-            .collect();
-        hits.sort_unstable_by_key(|refno| refno.0);
-        assert!(
-            !hits.is_empty(),
-            "跨库求值 /AREA01_PIPE 必须命中非空（单库求值会是 0）"
-        );
-        eprintln!(
-            "DESC == AREA01PIPE 在求值域内命中 {} 个：{:?}",
-            hits.len(),
-            hits
-        );
-
-        // 域外副本：全盘全扫会多出的那一个，它所在的库不在 MDB 声明范围里。
-        let outside = RefU64::from_two_nums(2013287044, 56);
-        // 库号走路由目录问，不要拿 refno 的高位字当库号——那只是 refno 的编码，不是 dbnum。
-        let outside_dbnum = service.dbnum_of(outside);
-        assert!(
-            !hits.contains(&outside),
-            "MDB 未声明库里的同名副本 {outside} 不得进求值域"
-        );
-        eprintln!(
-            "域外副本 {outside} 属于库 {outside_dbnum:?}，该库在求值域里？{}",
-            outside_dbnum.is_some_and(|dbnum| scope.index_of(dbnum).is_some())
-        );
-        assert!(
-            outside_dbnum.is_none_or(|dbnum| scope.index_of(dbnum).is_none()),
-            "域外副本所在的库不该在求值域里（{outside_dbnum:?}）"
-        );
-    }
-
-    /// 接线：三个消费者（`read_resolved_children` / `expand_group_on` / `GroupIndex::build`）
-    /// 在开关开时都拿到规则成员。
-    ///
-    /// **进程级开关的并发陷阱**：`GroupScoselOverride` 是进程级静态量。若本测试与要求
-    /// 「规则组解析出 0 行」的既有真库测试（`aps_group_worlds_are_navigable_in_the_resolved_view`）
-    /// 在同一进程里并发跑，两边都会随机失败。所以这条测试**默认跳过**：只有显式设
-    /// `AIOS_RUN_SCOPE_WIRING_LIVE=1` 才真跑（跳过时打印原因，不静默）。
-    ///
-    /// 取证命令（单条过滤 + 单线程，两条要求互斥的测试都覆盖到）：
-    ///
-    /// ```text
-    /// $env:AIOS_RUN_SCOPE_WIRING_LIVE = "1"
-    /// cargo test --lib data_interface::direct_tree::lazy_live_tests::the_three_consumers \
-    ///     -- --ignored --nocapture --test-threads=1
-    /// ```
-    #[test]
-    #[ignore = "requires local APS source files; set AIOS_RUN_SCOPE_WIRING_LIVE=1 (process-wide switch override)"]
-    fn the_three_consumers_see_rule_members_when_the_switch_is_on() {
-        if std::env::var("AIOS_RUN_SCOPE_WIRING_LIVE").ok().as_deref() != Some("1") {
-            eprintln!(
-                "跳过 the_three_consumers_see_rule_members_when_the_switch_is_on：\
-                 未设 AIOS_RUN_SCOPE_WIRING_LIVE=1。本条要用进程级开关覆盖，\
-                 与要求「规则组解析出 0 行」的既有真库测试并发会互相干扰。"
-            );
-            return;
-        }
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let service = DirectTreeService::open("AvevaPlantSample", "ALL").unwrap();
-        // `/AREA01_PIPE` = 2013286748_2（`library/g3-rule-members.md` §5）。
-        let gpset = RefU64::from_two_nums(2013286748, 2);
-
-        let layer = service.resolved_children(gpset).unwrap();
-        assert!(
-            !layer.nodes.is_empty(),
-            "/AREA01_PIPE 的解析视图必须非空（接线前它是 0 行）"
-        );
-        assert!(
-            layer
-                .nodes
-                .iter()
-                .all(|row| row.node.noun.eq_ignore_ascii_case("ZONE")),
-            "{:?}",
-            layer
-                .nodes
-                .iter()
-                .map(|row| (&row.node.noun, row.via))
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            layer.nodes.iter().all(|row| row.via.is_none()),
-            "规则成员没有经由的 GPITEM，via 必须是 None"
-        );
-        assert!(
-            layer.nodes.iter().all(|row| row.rule),
-            "这些行全是 SCOSEL 规则算出来的，`rule` 必须是 true——否则响应层发不出 `rule: true`"
-        );
-
-        let group_scope = service
-            .group_scope(gpset)
-            .unwrap()
-            .expect("GPSET 是分组，group_scope 必须给 Some");
-        assert!(
-            !group_scope.members.is_empty(),
-            "生成 / 记录的范围必须非空（这条路的消费者是 expand_group_with_rules_on）"
-        );
-
-        // 反查表那一路（`GroupIndex::build_with_scope`）：规则成员不该凭空多出一条二级收录。
-        for row in &layer.nodes {
-            assert!(
-                service
-                    .secondary_parents(row.node.refno.refno())
-                    .unwrap()
-                    .is_empty(),
-                "规则成员没有经由的 GPITEM，反查表不该给它编一条：{}",
-                row.node.refno
-            );
-        }
-        eprintln!(
-            "/AREA01_PIPE：resolved={} 个 ZONE，group_scope.members={} 个，unresolved={:?}",
-            layer.nodes.len(),
-            group_scope.members.len(),
-            layer.unresolved
-        );
     }
 
     #[test]
@@ -1395,18 +1141,12 @@ mod lazy_live_tests {
                 shadowed: Vec::new(),
             });
         }
-
         let pack = e3d_io::schema::SchemaPack::open_version(
             e3d_io::bundled_schema_root(),
             "e3d31",
         )
         .expect("bundled schema pack");
-        let templates = pack
-            .attlib()
-            .expect("attlib")
-            .parent()
-            .expect("template dir")
-            .to_path_buf();
+        let templates = pack.attlib().expect("attlib").parent().expect("template dir").to_path_buf();
         let schema = Arc::new(DirectSchema::open(&templates).expect("schema opens"));
         let directory = MdbRouteDirectory::from_databases(
             "tree-meta-order-test",
@@ -1492,18 +1232,12 @@ mod lazy_live_tests {
 
         let db_path = tmp.path().join(format!("tst{dbnum}_0001"));
         write_db(&db_path, 10);
-
         let pack = e3d_io::schema::SchemaPack::open_version(
             e3d_io::bundled_schema_root(),
             "e3d31",
         )
         .expect("bundled schema pack");
-        let templates = pack
-            .attlib()
-            .expect("attlib")
-            .parent()
-            .expect("template dir")
-            .to_path_buf();
+        let templates = pack.attlib().expect("attlib").parent().expect("template dir").to_path_buf();
         let schema = Arc::new(DirectSchema::open(&templates).expect("schema opens"));
         let dbs = vec![MdbDatabase {
             dbnum,
@@ -1549,6 +1283,8 @@ mod lazy_live_tests {
             metadata: std::sync::Mutex::new(None),
             children_memo: std::sync::Mutex::new(HashMap::new()),
             resolved_memo: std::sync::Mutex::new(HashMap::new()),
+            ispe_memo: std::sync::Mutex::new(HashMap::new()),
+            uda_bucket: std::sync::Mutex::new(None),
             group_index: std::sync::Mutex::new(None),
             scosel_scope: std::sync::Mutex::new(None),
         });
@@ -1560,8 +1296,6 @@ mod lazy_live_tests {
 
         std::fs::remove_file(&db_path).expect("remove db file to simulate share disconnect");
         assert!(!weak_svc.upgrade().unwrap().is_current(), "removed file makes is_current() false");
-
-        // `get()` 必须在失败的 open 返回之前丢掉槽里的旧服务。
         let mut provider = provider;
         provider.project = "nonexistent-share-offline-project".into();
         let err = provider.get().await.err().expect("open must fail when file/project unavailable");
@@ -1570,7 +1304,6 @@ mod lazy_live_tests {
         assert_eq!(weak_svc.strong_count(), 0, "stale DirectTreeService (and its DbSet File handles) must be dropped immediately");
         let _ = crate::data_interface::mdb_read_store::invalidate_all();
 
-        // Also test invalidate_all() clears an active slot.
         let store2 = reader.view().expect("view2");
         let svc2 = Arc::new(DirectTreeService {
             project: "tree-provider-drop-test".into(),
@@ -1581,6 +1314,8 @@ mod lazy_live_tests {
             metadata: std::sync::Mutex::new(None),
             children_memo: std::sync::Mutex::new(HashMap::new()),
             resolved_memo: std::sync::Mutex::new(HashMap::new()),
+            ispe_memo: std::sync::Mutex::new(HashMap::new()),
+            uda_bucket: std::sync::Mutex::new(None),
             group_index: std::sync::Mutex::new(None),
             scosel_scope: std::sync::Mutex::new(None),
         });

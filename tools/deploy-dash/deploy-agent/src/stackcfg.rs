@@ -5,7 +5,9 @@
 use std::path::Path;
 
 use deploy_dash_proto as proto;
-use proto::{BackendConfigInfo, ConfigSummary, DatabaseConfigSummary, FsConfig, GuardConfig, InitConfig, ListenConfig, ProjectForm, ProjectInfo, RoomsConfig, ServiceConfig, SvcName};
+use proto::{
+    BackendConfigInfo, ConfigSummary, DatabaseConfigSummary, FsConfig, GuardConfig, InitConfig, ListenConfig, ProjectForm, ProjectInfo, RoomsConfig, RsServerConfigSummary, ServiceConfig, SvcName,
+};
 
 use crate::backend::StackState;
 
@@ -26,7 +28,7 @@ pub fn summary(stack_toml: &Path, root: &Path, snap: Option<&StackState>, browse
     out
 }
 
-fn text(v: Option<&toml::Value>) -> String {
+pub(crate) fn text(v: Option<&toml::Value>) -> String {
     match v {
         Some(toml::Value::String(s)) => s.clone(),
         Some(toml::Value::Integer(i)) => i.to_string(),
@@ -44,21 +46,25 @@ fn num(v: Option<&toml::Value>) -> f64 {
     }
 }
 
-fn read_toml_file(path: &Path) -> Option<toml::Table> {
+pub(crate) fn read_toml_file(path: &Path) -> Option<toml::Table> {
     std::fs::read_to_string(path).ok()?.trim_start_matches('\u{feff}').parse::<toml::Table>().ok()
 }
 
-fn resolve_cfg_path(root: &Path, raw: &str) -> std::path::PathBuf {
+pub(crate) fn resolve_cfg_path(root: &Path, raw: &str) -> std::path::PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
 }
 
-/// 后端配置里管房间的两个键：本站点有没有房间、房间名称关键字。
+/// 后端配置里管房间的键：开关、名称关键字、节点类型、面板层数、房间号命名正则。
 const ROOM_ENABLED_KEY: &str = "room_enabled";
 const ROOM_KEY_WORD_KEY: &str = "room_key_word";
+const ROOM_NOUN_KEY: &str = "room_noun";
+const ROOM_PANEL_DEPTH_KEY: &str = "room_panel_depth";
+const ROOM_EXTRACT_RULE_KEY: &str = "room_extract_rule";
+const ROOM_NAME_RULE_KEY: &str = "room_name_rule";
 
-/// 房间那两项此刻算什么：生成的后端配置里写了就是它（后端读的就是这份），没生成或没写看
-/// `[backend.config_set]`（下次生成时带进去），再没有看模板；都没写就是有房间、关键字不知道。
+/// 房间配置此刻算什么：生成的后端配置里写了就是它（后端读的就是这份），没生成或没写看
+/// `[backend.config_set]`（下次生成时带进去），再没有看模板；都没写就是有房间、其余按后端默认。
 fn rooms_from(backend: Option<&toml::Table>, work_dbopt: &Path, root: &Path) -> RoomsConfig {
     let config_set = backend.and_then(|b| b.get("config_set")).and_then(|v| v.as_table()).cloned();
     let template = backend
@@ -72,6 +78,15 @@ fn rooms_from(backend: Option<&toml::Table>, work_dbopt: &Path, root: &Path) -> 
         key_words: first(ROOM_KEY_WORD_KEY)
             .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))
             .unwrap_or_default(),
+        room_noun: first(ROOM_NOUN_KEY)
+            .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_uppercase()))
+            .filter(|s| !s.is_empty()),
+        panel_depth: first(ROOM_PANEL_DEPTH_KEY)
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&d| (1..=8).contains(&d)),
+        extract_rule: first(ROOM_EXTRACT_RULE_KEY).and_then(|v| v.as_str().map(|s| s.trim().to_string())),
+        name_rule: first(ROOM_NAME_RULE_KEY).and_then(|v| v.as_str().map(|s| s.trim().to_string())),
     }
 }
 
@@ -106,7 +121,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         .collect();
     let db_sec = section("database");
     let db_host = db_sec.map(|s| text(s.get("host"))).unwrap_or_default().trim().to_string();
-    let db_host = if db_host.is_empty() { "127.0.0.1".into() } else { db_host };
+    let db_host = if db_host.is_empty() { crate::server::default_local_ip() } else { db_host };
     let mut db_user = db_sec.map(|s| text(s.get("user"))).unwrap_or_default().trim().to_string();
     let mut db_pass_set = db_sec.and_then(|s| s.get("password")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
     let be_work_dbopt = section("backend")
@@ -133,6 +148,51 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
             }
         }
     }
+    let rs_sec = section("rs_server");
+    let rs_work_dbopt = rs_sec
+        .map(|b| text(b.get("work_dir")))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+        .unwrap_or_else(|| root.join("work/rs-server/DbOption.toml"));
+    let rs_work_tbl = read_toml_file(&rs_work_dbopt);
+    let mut rs_plat_url = rs_sec.map(|s| text(s.get("plat_url"))).unwrap_or_default().trim().trim_end_matches('/').to_string();
+    let mut rs_plat_ukey_set = rs_sec.and_then(|s| s.get("plat_ukey")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
+    let mut rs_puhua_ip = rs_sec.map(|s| text(s.get("puhua_database_ip"))).unwrap_or_default().trim().to_string();
+    let mut rs_puhua_user = rs_sec.map(|s| text(s.get("puhua_database_user"))).unwrap_or_default().trim().to_string();
+    let mut rs_puhua_pass_set = rs_sec.and_then(|s| s.get("puhua_database_password")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
+    let mut rs_mysql_ip = rs_sec.map(|s| text(s.get("mysql_ip"))).unwrap_or_default().trim().to_string();
+    let mut rs_mysql_port = rs_sec.map(|s| text(s.get("mysql_port"))).unwrap_or_default().trim().to_string();
+    let mut rs_mysql_user = rs_sec.map(|s| text(s.get("mysql_user"))).unwrap_or_default().trim().to_string();
+    let mut rs_mysql_pass_set = rs_sec.and_then(|s| s.get("mysql_password")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
+    if let Some(ref tbl) = rs_work_tbl {
+        if rs_plat_url.is_empty() {
+            rs_plat_url = text(tbl.get("plat_url")).trim().trim_end_matches('/').to_string();
+        }
+        if !rs_plat_ukey_set && tbl.get("plat_ukey").and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty()) {
+            rs_plat_ukey_set = true;
+        }
+        if rs_puhua_ip.is_empty() {
+            rs_puhua_ip = text(tbl.get("puhua_database_ip")).trim().to_string();
+        }
+        if rs_puhua_user.is_empty() {
+            rs_puhua_user = text(tbl.get("puhua_database_user")).trim().to_string();
+        }
+        if !rs_puhua_pass_set && tbl.get("puhua_database_password").and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty()) {
+            rs_puhua_pass_set = true;
+        }
+        if rs_mysql_ip.is_empty() {
+            rs_mysql_ip = text(tbl.get("ip")).trim().to_string();
+        }
+        if rs_mysql_port.is_empty() && !rs_mysql_ip.is_empty() {
+            rs_mysql_port = text(tbl.get("port")).trim().to_string();
+        }
+        if rs_mysql_user.is_empty() {
+            rs_mysql_user = text(tbl.get("user")).trim().to_string();
+        }
+        if !rs_mysql_pass_set && tbl.get("password").and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty()) {
+            rs_mysql_pass_set = true;
+        }
+    }
     let guard = section("guard");
     let g = |k: &str| num(guard.and_then(|g| g.get(k)));
     let ints = |v: Option<&toml::Value>| -> Vec<i64> { v.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_integer()).collect()).unwrap_or_default() };
@@ -146,6 +206,17 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         services,
         listen: ListenConfig { loopback_only: section("listen").and_then(|l| l.get("loopback_only")).and_then(|v| v.as_bool()).unwrap_or(false) },
         database: DatabaseConfigSummary { host: db_host, user: db_user, password_set: db_pass_set },
+        rs_server: RsServerConfigSummary {
+            plat_url: rs_plat_url,
+            plat_ukey_set: rs_plat_ukey_set,
+            puhua_database_ip: rs_puhua_ip,
+            puhua_database_user: rs_puhua_user,
+            puhua_database_password_set: rs_puhua_pass_set,
+            mysql_ip: rs_mysql_ip,
+            mysql_port: rs_mysql_port,
+            mysql_user: rs_mysql_user,
+            mysql_password_set: rs_mysql_pass_set,
+        },
         guard: GuardConfig {
             min_commit_free_gb: g("min_commit_free_gb"),
             abort_commit_free_gb: g("abort_commit_free_gb"),
@@ -234,6 +305,179 @@ pub struct ServicesPortUpdate {
     /// 房间名称关键字（含任一个即可）；不传 = 不改。写法同 `room_enabled`。
     #[serde(default)]
     pub room_key_words: Option<Vec<String>>,
+    /// 房间节点类型（如 `FRMW`、`SBFR`）；不传 = 不改。
+    #[serde(default)]
+    pub room_noun: Option<String>,
+    /// 面板搜索层数（1..=8）；不传 = 不改。
+    #[serde(default)]
+    pub room_panel_depth: Option<u32>,
+    /// 房间号提取正则（空串 `""` = 默认按 `-` 分割取最后一段）；不传 = 不改。
+    #[serde(default)]
+    pub room_extract_rule: Option<String>,
+    /// 房间号命名正则（空串 `""` = 显式不校验）；不传 = 不改。
+    #[serde(default)]
+    pub room_name_rule: Option<String>,
+    /// 普华数据中心推送地址（空串 `""` = 清空）；不传 = 不改。
+    #[serde(default)]
+    pub rs_plat_url: Option<String>,
+    /// 普华数据中心推送令牌（空串 `""` 或 None = 保留原令牌）；不传 = 不改。
+    #[serde(default)]
+    pub rs_plat_ukey: Option<String>,
+    /// 普华材料库 MySQL 地址（含端口，如 `10.0.0.10:3306`；空串 `""` = 清空）。
+    #[serde(default)]
+    pub rs_puhua_database_ip: Option<String>,
+    /// 普华材料库 MySQL 用户名（空串 `""` = 清空）。
+    #[serde(default)]
+    pub rs_puhua_database_user: Option<String>,
+    /// 普华材料库 MySQL 密码（空串 `""` 或 None = 保留原密码）。
+    #[serde(default)]
+    pub rs_puhua_database_password: Option<String>,
+    /// MySQL 业务库地址（不带端口；空串 `""` = 清空）。
+    #[serde(default)]
+    pub rs_mysql_ip: Option<String>,
+    /// MySQL 业务库端口（1..=65535；空串 `""` = 清空）。
+    #[serde(default)]
+    pub rs_mysql_port: Option<String>,
+    /// MySQL 业务库用户名（空串 `""` = 清空）。
+    #[serde(default)]
+    pub rs_mysql_user: Option<String>,
+    /// MySQL 业务库密码（空串 `""` 或 None = 保留原密码）。
+    #[serde(default)]
+    pub rs_mysql_password: Option<String>,
+}
+
+/// 单独修改房间规则（`PUT /v1/config/rooms`，无需停服或重新部署）。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RoomsRuleUpdate {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub key_words: Option<Vec<String>>,
+    #[serde(default)]
+    pub room_noun: Option<String>,
+    #[serde(default)]
+    pub panel_depth: Option<u32>,
+    /// 不传 = 不改；空串 `""` = 默认按 `-` 分割取最后一段；非空 = 正则提取房间号。
+    #[serde(default)]
+    pub extract_rule: Option<String>,
+    /// 不传 = 不改；空串 `""` = 不校验房间号；非空 = 校验房间号的正则。
+    #[serde(default)]
+    pub name_rule: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedRoomsRule {
+    pub enabled: Option<bool>,
+    pub key_words: Option<Vec<String>>,
+    pub room_noun: Option<String>,
+    pub panel_depth: Option<u32>,
+    pub extract_rule: Option<String>,
+    pub name_rule: Option<String>,
+}
+
+fn check_room_noun(raw: &str) -> Result<String, String> {
+    let noun = raw.trim().to_ascii_uppercase();
+    if noun.is_empty() || noun.len() > 16 || !noun.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err("房间节点类型须为 1~16 位字母或数字（如 FRMW、SBFR）".into());
+    }
+    Ok(noun)
+}
+
+fn check_room_panel_depth(depth: u32) -> Result<u32, String> {
+    if !(1..=8).contains(&depth) {
+        return Err("面板搜索层数须在 1 到 8 之间".into());
+    }
+    Ok(depth)
+}
+
+fn check_room_name_rule(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 256 {
+        return Err("房间号命名正则太长（最多 256 个字符）".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("房间号命名正则里不能有控制字符".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn check_rooms_rule_update(u: &RoomsRuleUpdate) -> Result<CheckedRoomsRule, String> {
+    let key_words = match u.key_words.as_deref() {
+        None => None,
+        Some(words) if u.enabled == Some(false) && words.iter().all(|w| w.trim().is_empty()) => None,
+        Some(words) => Some(check_room_key_words(words)?),
+    };
+    let room_noun = u.room_noun.as_deref().map(check_room_noun).transpose()?;
+    let panel_depth = u.panel_depth.map(check_room_panel_depth).transpose()?;
+    let extract_rule = u.extract_rule.as_deref().map(check_room_name_rule).transpose()?;
+    let name_rule = u.name_rule.as_deref().map(check_room_name_rule).transpose()?;
+    Ok(CheckedRoomsRule { enabled: u.enabled, key_words, room_noun, panel_depth, extract_rule, name_rule })
+}
+
+/// 仅写入房间配置到 `stack.toml` 的 `[backend.config_set]`，并同步到已生成的 `work/backend/DbOption.toml`。
+/// 不碰端口、不要求服务停止，供 `PUT /v1/config/rooms` 热更新使用。
+pub fn update_rooms_toml(stack_toml: &Path, u: &CheckedRoomsRule) -> Result<(), String> {
+    let def_path = stack_toml.with_file_name("stack.default.toml");
+    let src = if stack_toml.is_file() {
+        std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?
+    } else if def_path.is_file() {
+        std::fs::read_to_string(&def_path).map_err(|e| format!("读取 stack.default.toml 失败: {e}"))?
+    } else {
+        return Err("找不到 stack.toml 或 stack.default.toml".into());
+    };
+    let mut next = src.trim_start_matches('\u{feff}').to_string();
+    if let Some(on) = u.enabled {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_ENABLED_KEY, if on { "true" } else { "false" });
+    }
+    if let Some(words) = u.key_words.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_KEY_WORD_KEY, &toml_str_array(words));
+    }
+    if let Some(noun) = u.room_noun.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_NOUN_KEY, &toml_quote_str(noun));
+    }
+    if let Some(depth) = u.panel_depth {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_PANEL_DEPTH_KEY, &depth.to_string());
+    }
+    if let Some(extract) = u.extract_rule.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract));
+    }
+    if let Some(rule) = u.name_rule.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_NAME_RULE_KEY, &toml_quote_str(rule));
+    }
+    let parsed: toml::Table = next.parse().map_err(|e| format!("加上房间规则后 stack.toml 读不回来（{e}），没有写入"))?;
+    std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
+    if let Some(root) = stack_toml.parent() {
+        let be_path = parsed
+            .get("backend")
+            .and_then(|v| v.as_table())
+            .map(|b| text(b.get("work_dir")))
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+            .unwrap_or_else(|| root.join("work/backend/DbOption.toml"));
+        if be_path.is_file() {
+            let mut s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
+            if let Some(on) = u.enabled {
+                s = set_toml_top_level_kv(&s, ROOM_ENABLED_KEY, if on { "true" } else { "false" });
+            }
+            if let Some(words) = u.key_words.as_deref() {
+                s = set_toml_top_level_kv(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words));
+            }
+            if let Some(noun) = u.room_noun.as_deref() {
+                s = set_toml_top_level_kv(&s, ROOM_NOUN_KEY, &toml_quote_str(noun));
+            }
+            if let Some(depth) = u.panel_depth {
+                s = set_toml_top_level_kv(&s, ROOM_PANEL_DEPTH_KEY, &depth.to_string());
+            }
+            if let Some(extract) = u.extract_rule.as_deref() {
+                s = set_toml_top_level_kv(&s, ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract));
+            }
+            if let Some(rule) = u.name_rule.as_deref() {
+                s = set_toml_top_level_kv(&s, ROOM_NAME_RULE_KEY, &toml_quote_str(rule));
+            }
+            std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// 房间名称关键字：去掉两头空白、丢掉空的、去重。至少留一个，最多 16 个，每个最多 32 个字符；
@@ -479,6 +723,54 @@ fn check_toml_host(field: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_puhua_host_port(field: &str, val: &str) -> Result<(), String> {
+    check_toml_safe_str(field, val)?;
+    if val.len() > 253 {
+        return Err(format!("{field} 不能超过 253 个字符"));
+    }
+    if val.chars().any(|c| c.is_whitespace() || c == '/') {
+        return Err(format!("{field} 不能包含空白或斜杠"));
+    }
+    Ok(())
+}
+
+fn check_plat_url(field: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    check_toml_safe_str(field, trimmed)?;
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("{field} 不能包含空白"));
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("普华平台地址（plat_url）须以 http:// 或 https:// 开头".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn check_plat_ukey(field: &str, raw: &str) -> Result<(), String> {
+    if raw.len() > 1024 {
+        return Err(format!("{field} 太长（超过 1024 个字符）"));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(format!("{field} 不能包含控制字符"));
+    }
+    Ok(())
+}
+
+fn check_mysql_port(field: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let port: u16 = trimmed.parse().map_err(|_| format!("{field} 必须是 1 到 65535 之间的整数"))?;
+    if port == 0 {
+        return Err(format!("{field} 必须是 1 到 65535 之间的整数"));
+    }
+    Ok(port.to_string())
+}
+
 pub fn update_services_toml(stack_toml: &Path, u: &ServicesPortUpdate) -> Result<(), String> {
     update_services_toml_with_agent_port(stack_toml, u, None)
 }
@@ -488,7 +780,20 @@ struct CheckedServices {
     db_host: Option<String>,
     db_user: Option<String>,
     db_pass: Option<String>,
+    rs_plat_url: Option<String>,
+    rs_plat_ukey: Option<String>,
+    rs_puhua_ip: Option<String>,
+    rs_puhua_user: Option<String>,
+    rs_puhua_pass: Option<String>,
+    rs_mysql_ip: Option<String>,
+    rs_mysql_port: Option<String>,
+    rs_mysql_user: Option<String>,
+    rs_mysql_pass: Option<String>,
     room_words: Option<Vec<String>>,
+    room_noun: Option<String>,
+    room_panel_depth: Option<u32>,
+    room_extract_rule: Option<String>,
+    room_name_rule: Option<String>,
     stack_name: Option<String>,
 }
 
@@ -512,7 +817,7 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
         }
     }
     let db_host = match u.database_host.as_deref().map(str::trim) {
-        Some("") => Some("127.0.0.1".to_string()),
+        Some("") => Some(crate::server::default_local_ip()),
         Some(h) => {
             check_toml_host("database.host", h)?;
             Some(h.to_string())
@@ -534,7 +839,66 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
             Some(pass.to_string())
         }
     };
+    let rs_plat_url = u.rs_plat_url.as_deref().map(|v| check_plat_url("rs_server.plat_url", v)).transpose()?;
+    let rs_plat_ukey = match u.rs_plat_ukey.as_deref() {
+        Some("") | None => None,
+        Some(ukey) => {
+            check_plat_ukey("rs_server.plat_ukey", ukey)?;
+            Some(ukey.to_string())
+        }
+    };
+    let rs_puhua_ip = match u.rs_puhua_database_ip.as_deref().map(str::trim) {
+        None => None,
+        Some("") => Some(String::new()),
+        Some(ip) => {
+            check_puhua_host_port("rs_server.puhua_database_ip", ip)?;
+            Some(ip.to_string())
+        }
+    };
+    let rs_puhua_user = match u.rs_puhua_database_user.as_deref().map(str::trim) {
+        None => None,
+        Some("") => Some(String::new()),
+        Some(user) => {
+            check_toml_escapable_str("rs_server.puhua_database_user", user)?;
+            Some(user.to_string())
+        }
+    };
+    let rs_puhua_pass = match u.rs_puhua_database_password.as_deref() {
+        Some("") | None => None,
+        Some(pass) => {
+            check_toml_escapable_str("rs_server.puhua_database_password", pass)?;
+            Some(pass.to_string())
+        }
+    };
+    let rs_mysql_ip = match u.rs_mysql_ip.as_deref().map(str::trim) {
+        None => None,
+        Some("") => Some(String::new()),
+        Some(ip) => {
+            check_toml_host("rs_server.mysql_ip", ip)?;
+            Some(ip.to_string())
+        }
+    };
+    let rs_mysql_port = u.rs_mysql_port.as_deref().map(|v| check_mysql_port("rs_server.mysql_port", v)).transpose()?;
+    let rs_mysql_user = match u.rs_mysql_user.as_deref().map(str::trim) {
+        None => None,
+        Some("") => Some(String::new()),
+        Some(user) => {
+            check_toml_escapable_str("rs_server.mysql_user", user)?;
+            Some(user.to_string())
+        }
+    };
+    let rs_mysql_pass = match u.rs_mysql_password.as_deref() {
+        Some("") | None => None,
+        Some(pass) => {
+            check_toml_escapable_str("rs_server.mysql_password", pass)?;
+            Some(pass.to_string())
+        }
+    };
     let room_words = u.room_key_words.as_deref().map(check_room_key_words).transpose()?;
+    let room_noun = u.room_noun.as_deref().map(check_room_noun).transpose()?;
+    let room_panel_depth = u.room_panel_depth.map(check_room_panel_depth).transpose()?;
+    let room_extract_rule = u.room_extract_rule.as_deref().map(check_room_name_rule).transpose()?;
+    let room_name_rule = u.room_name_rule.as_deref().map(check_room_name_rule).transpose()?;
     let stack_name = match u.stack_name.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => {
             check_toml_safe_str("stack_name", name)?;
@@ -542,7 +906,26 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
         }
         _ => None,
     };
-    Ok(CheckedServices { db_host, db_user, db_pass, room_words, stack_name })
+    Ok(CheckedServices {
+        db_host,
+        db_user,
+        db_pass,
+        rs_plat_url,
+        rs_plat_ukey,
+        rs_puhua_ip,
+        rs_puhua_user,
+        rs_puhua_pass,
+        rs_mysql_ip,
+        rs_mysql_port,
+        rs_mysql_user,
+        rs_mysql_pass,
+        room_words,
+        room_noun,
+        room_panel_depth,
+        room_extract_rule,
+        room_name_rule,
+        stack_name,
+    })
 }
 
 /// 只查不写：[`update_services_toml_with_agent_port`] 会做的、不用读文件的那些检查。
@@ -552,7 +935,26 @@ pub fn check_services_update(u: &ServicesPortUpdate, agent_port: Option<u16>) ->
 }
 
 pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<(), String> {
-    let CheckedServices { db_host, db_user, db_pass, room_words, stack_name } = checked_services(u, agent_port)?;
+    let CheckedServices {
+        db_host,
+        db_user,
+        db_pass,
+        rs_plat_url,
+        rs_plat_ukey,
+        rs_puhua_ip,
+        rs_puhua_user,
+        rs_puhua_pass,
+        rs_mysql_ip,
+        rs_mysql_port,
+        rs_mysql_user,
+        rs_mysql_pass,
+        room_words,
+        room_noun,
+        room_panel_depth,
+        room_extract_rule,
+        room_name_rule,
+        stack_name,
+    } = checked_services(u, agent_port)?;
     let ports = [("database", u.database), ("backend", u.backend), ("rs_server", u.rs_server), ("frontend", u.frontend)];
     let def_path = stack_toml.with_file_name("stack.default.toml");
     let src = if stack_toml.is_file() {
@@ -596,6 +998,28 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
     if let Some(pass) = db_pass.as_deref() {
         next = set_toml_section_kv(&next, "database", "password", &toml_quote_str(pass));
     }
+    let set_or_remove_rs = |doc: String, key: &str, opt: Option<&str>| -> String {
+        match opt {
+            None => doc,
+            Some("") => remove_toml_section_key(&doc, "rs_server", key),
+            Some(v) => set_toml_section_kv(&doc, "rs_server", key, &toml_quote_str(v)),
+        }
+    };
+    next = set_or_remove_rs(next, "plat_url", rs_plat_url.as_deref());
+    if let Some(ukey) = rs_plat_ukey.as_deref() {
+        next = set_toml_section_kv(&next, "rs_server", "plat_ukey", &toml_quote_str(ukey));
+    }
+    next = set_or_remove_rs(next, "puhua_database_ip", rs_puhua_ip.as_deref());
+    next = set_or_remove_rs(next, "puhua_database_user", rs_puhua_user.as_deref());
+    if let Some(pass) = rs_puhua_pass.as_deref() {
+        next = set_toml_section_kv(&next, "rs_server", "puhua_database_password", &toml_quote_str(pass));
+    }
+    next = set_or_remove_rs(next, "mysql_ip", rs_mysql_ip.as_deref());
+    next = set_or_remove_rs(next, "mysql_port", rs_mysql_port.as_deref());
+    next = set_or_remove_rs(next, "mysql_user", rs_mysql_user.as_deref());
+    if let Some(pass) = rs_mysql_pass.as_deref() {
+        next = set_toml_section_kv(&next, "rs_server", "mysql_password", &toml_quote_str(pass));
+    }
     next = set_toml_section_kv(&next, "listen", "loopback_only", if u.loopback_only { "true" } else { "false" });
     if let Some(name) = stack_name.as_deref() {
         next = set_toml_section_kv(&next, "stack", "name", &format!("\"{name}\""));
@@ -606,8 +1030,29 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
     if let Some(words) = room_words.as_deref() {
         next = set_toml_section_kv(&next, "backend.config_set", ROOM_KEY_WORD_KEY, &toml_str_array(words));
     }
-    if u.room_enabled.is_some() || room_words.is_some() {
-        next.parse::<toml::Table>().map_err(|e| format!("加上房间设置后 stack.toml 读不回来（{e}），没有写入"))?;
+    if let Some(noun) = room_noun.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_NOUN_KEY, &toml_quote_str(noun));
+    }
+    if let Some(depth) = room_panel_depth {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_PANEL_DEPTH_KEY, &depth.to_string());
+    }
+    if let Some(extract) = room_extract_rule.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract));
+    }
+    if let Some(rule) = room_name_rule.as_deref() {
+        next = set_toml_section_kv(&next, "backend.config_set", ROOM_NAME_RULE_KEY, &toml_quote_str(rule));
+    }
+    let has_rs_ext = rs_plat_url.is_some()
+        || rs_plat_ukey.is_some()
+        || rs_puhua_ip.is_some()
+        || rs_puhua_user.is_some()
+        || rs_puhua_pass.is_some()
+        || rs_mysql_ip.is_some()
+        || rs_mysql_port.is_some()
+        || rs_mysql_user.is_some()
+        || rs_mysql_pass.is_some();
+    if has_rs_ext || u.room_enabled.is_some() || room_words.is_some() || room_noun.is_some() || room_panel_depth.is_some() || room_extract_rule.is_some() || room_name_rule.is_some() {
+        next.parse::<toml::Table>().map_err(|e| format!("加上设置后 stack.toml 读不回来（{e}），没有写入"))?;
     }
     std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
     if let Some(root) = stack_toml.parent() {
@@ -630,6 +1075,37 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
             }
         } else {
             sync_work_dboptions(root, stack_toml)?;
+            let cleared_rs = [
+                ("plat_url", rs_plat_url.as_deref()),
+                ("puhua_database_ip", rs_puhua_ip.as_deref()),
+                ("puhua_database_user", rs_puhua_user.as_deref()),
+                ("ip", rs_mysql_ip.as_deref()),
+                ("user", rs_mysql_user.as_deref()),
+            ];
+            let need_clear_rs = cleared_rs.iter().any(|(_, v)| *v == Some("")) || rs_mysql_port.as_deref() == Some("");
+            if need_clear_rs {
+                let parsed = next.parse::<toml::Table>().ok();
+                let rs_path = parsed
+                    .as_ref()
+                    .and_then(|t| t.get("rs_server"))
+                    .and_then(|v| v.as_table())
+                    .map(|s| text(s.get("work_dir")))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+                    .unwrap_or_else(|| root.join("work/rs-server/DbOption.toml"));
+                if rs_path.is_file() {
+                    let mut s = std::fs::read_to_string(&rs_path).map_err(|e| format!("读取 rs-server DbOption.toml 失败: {e}"))?;
+                    for (k, v) in cleared_rs {
+                        if v == Some("") {
+                            s = set_toml_top_level_kv(&s, k, "\"\"");
+                        }
+                    }
+                    if rs_mysql_port.as_deref() == Some("") {
+                        s = set_toml_top_level_kv(&s, "port", "\"3306\"");
+                    }
+                    std::fs::write(&rs_path, s.as_bytes()).map_err(|e| format!("写入 rs-server DbOption.toml 失败: {e}"))?;
+                }
+            }
         }
     }
     Ok(())
@@ -749,7 +1225,7 @@ pub fn write_project(stack_toml: &Path, p: &ProjectForm) -> Result<(), String> {
     let code: i64 = p.code.trim().parse().map_err(|_| "工程代号（code）太大".to_string())?;
     let src = std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?;
     let mdb = mdb_of(p);
-    let e3d_root = p.e3d_root.trim().replace('\\', "/");
+    let e3d_root = crate::fsx::normalize_path(&p.e3d_root).replace('\\', "/");
     let mut next = src.trim_start_matches('\u{feff}').to_string();
     next = set_toml_section_value(&next, "project", "e3d_root", &toml_quote_str(&e3d_root));
     next = set_toml_section_value(&next, "project", "name", &toml_quote_str(p.name.trim()));
@@ -852,7 +1328,7 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
 
     let db_sec = sec("database");
     let db_host = db_sec.map(|d| text(d.get("host"))).unwrap_or_default().trim().to_string();
-    let db_host = if db_host.is_empty() { "127.0.0.1".into() } else { db_host };
+    let db_host = if db_host.is_empty() { crate::server::default_local_ip() } else { db_host };
     check_toml_host("database.host", &db_host)?;
     let db_user = db_sec.map(|d| text(d.get("user"))).unwrap_or_default().trim().to_string();
     if !db_user.is_empty() {
@@ -879,8 +1355,28 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         }
     };
 
+    let room_noun = match config_set.and_then(|s| s.get(ROOM_NOUN_KEY)) {
+        None => None,
+        Some(v) => Some(check_room_noun(v.as_str().ok_or("[backend.config_set] 的 room_noun 要写成字符串，如 \"FRMW\"")?)?),
+    };
+    let room_panel_depth = match config_set.and_then(|s| s.get(ROOM_PANEL_DEPTH_KEY)) {
+        None => None,
+        Some(v) => {
+            let n = v.as_integer().and_then(|i| u32::try_from(i).ok()).ok_or("[backend.config_set] 的 room_panel_depth 要写成 1~8 的整数")?;
+            Some(check_room_panel_depth(n)?)
+        }
+    };
+    let room_extract_rule = match config_set.and_then(|s| s.get(ROOM_EXTRACT_RULE_KEY)) {
+        None => None,
+        Some(v) => Some(check_room_name_rule(v.as_str().ok_or("[backend.config_set] 的 room_extract_rule 要写成字符串")?)?),
+    };
+    let room_name_rule = match config_set.and_then(|s| s.get(ROOM_NAME_RULE_KEY)) {
+        None => None,
+        Some(v) => Some(check_room_name_rule(v.as_str().ok_or("[backend.config_set] 的 room_name_rule 要写成字符串")?)?),
+    };
+
     let proj = sec("project");
-    let e3d_root = proj.map(|p| text(p.get("e3d_root")).replace('\\', "/")).unwrap_or_default();
+    let e3d_root = proj.map(|p| crate::fsx::normalize_path(&text(p.get("e3d_root"))).replace('\\', "/")).unwrap_or_default();
     let proj_name = proj.map(|p| text(p.get("name"))).unwrap_or_default();
     let proj_dir = proj.map(|p| text(p.get("dir"))).unwrap_or_default();
     let proj_folder = if !proj_dir.trim().is_empty() { proj_dir.trim().to_string() } else { proj_name.clone() };
@@ -933,10 +1429,46 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{be_port}\""));
         if let Some(on) = room_enabled { s = set_toml_top_level_kv(&s, ROOM_ENABLED_KEY, if on { "true" } else { "false" }); }
         if let Some(words) = room_words.as_deref() { s = set_toml_top_level_kv(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words)); }
+        if let Some(noun) = room_noun.as_deref() { s = set_toml_top_level_kv(&s, ROOM_NOUN_KEY, &toml_quote_str(noun)); }
+        if let Some(depth) = room_panel_depth { s = set_toml_top_level_kv(&s, ROOM_PANEL_DEPTH_KEY, &depth.to_string()); }
+        if let Some(extract) = room_extract_rule.as_deref() { s = set_toml_top_level_kv(&s, ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract)); }
+        if let Some(rule) = room_name_rule.as_deref() { s = set_toml_top_level_kv(&s, ROOM_NAME_RULE_KEY, &toml_quote_str(rule)); }
         std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
     }
 
-    let rs_path = sec("rs_server")
+    let rs_sec = sec("rs_server");
+    let rs_plat_url = rs_sec.map(|s| text(s.get("plat_url"))).map(|v| check_plat_url("rs_server.plat_url", &v)).transpose()?.unwrap_or_default();
+    let rs_plat_ukey = rs_sec.and_then(|s| s.get("plat_ukey")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !rs_plat_ukey.is_empty() {
+        check_plat_ukey("rs_server.plat_ukey", &rs_plat_ukey)?;
+    }
+    let rs_puhua_ip = rs_sec.map(|s| text(s.get("puhua_database_ip"))).unwrap_or_default().trim().to_string();
+    if !rs_puhua_ip.is_empty() {
+        check_puhua_host_port("rs_server.puhua_database_ip", &rs_puhua_ip)?;
+    }
+    let rs_puhua_user = rs_sec.map(|s| text(s.get("puhua_database_user"))).unwrap_or_default().trim().to_string();
+    if !rs_puhua_user.is_empty() {
+        check_toml_escapable_str("rs_server.puhua_database_user", &rs_puhua_user)?;
+    }
+    let rs_puhua_pass = rs_sec.and_then(|s| s.get("puhua_database_password")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !rs_puhua_pass.is_empty() {
+        check_toml_escapable_str("rs_server.puhua_database_password", &rs_puhua_pass)?;
+    }
+    let rs_mysql_ip = rs_sec.map(|s| text(s.get("mysql_ip"))).unwrap_or_default().trim().to_string();
+    if !rs_mysql_ip.is_empty() {
+        check_toml_host("rs_server.mysql_ip", &rs_mysql_ip)?;
+    }
+    let rs_mysql_port = rs_sec.map(|s| text(s.get("mysql_port"))).map(|v| check_mysql_port("rs_server.mysql_port", &v)).transpose()?.unwrap_or_default();
+    let rs_mysql_user = rs_sec.map(|s| text(s.get("mysql_user"))).unwrap_or_default().trim().to_string();
+    if !rs_mysql_user.is_empty() {
+        check_toml_escapable_str("rs_server.mysql_user", &rs_mysql_user)?;
+    }
+    let rs_mysql_pass = rs_sec.and_then(|s| s.get("mysql_password")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if !rs_mysql_pass.is_empty() {
+        check_toml_escapable_str("rs_server.mysql_password", &rs_mysql_pass)?;
+    }
+
+    let rs_path = rs_sec
         .map(|b| text(b.get("work_dir")))
         .filter(|s| !s.trim().is_empty())
         .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
@@ -959,6 +1491,15 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         s = set_toml_top_level_kv(&s, "http_api_addr", &format!("\"{bind_host}:{be_port}\""));
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{rs_port}\""));
         s = set_toml_top_level_kv(&s, "aios_database_url", &format!("\"http://127.0.0.1:{be_port}\""));
+        if !rs_plat_url.is_empty() { s = set_toml_top_level_kv(&s, "plat_url", &toml_quote_str(&rs_plat_url)); }
+        if !rs_plat_ukey.is_empty() { s = set_toml_top_level_kv(&s, "plat_ukey", &toml_quote_str(&rs_plat_ukey)); }
+        if !rs_puhua_ip.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_ip", &toml_quote_str(&rs_puhua_ip)); }
+        if !rs_puhua_user.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_user", &toml_quote_str(&rs_puhua_user)); }
+        if !rs_puhua_pass.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_password", &toml_quote_str(&rs_puhua_pass)); }
+        if !rs_mysql_ip.is_empty() { s = set_toml_top_level_kv(&s, "ip", &toml_quote_str(&rs_mysql_ip)); }
+        if !rs_mysql_port.is_empty() { s = set_toml_top_level_kv(&s, "port", &toml_quote_str(&rs_mysql_port)); }
+        if !rs_mysql_user.is_empty() { s = set_toml_top_level_kv(&s, "user", &toml_quote_str(&rs_mysql_user)); }
+        if !rs_mysql_pass.is_empty() { s = set_toml_top_level_kv(&s, "password", &toml_quote_str(&rs_mysql_pass)); }
         std::fs::write(&rs_path, s.as_bytes()).map_err(|e| format!("写入 rs-server DbOption.toml 失败: {e}"))?;
     }
     Ok(())
@@ -1026,6 +1567,11 @@ mod tests {
             database_password: Some("supersecret99".into()),
             room_enabled: None,
             room_key_words: None,
+            room_noun: None,
+            room_panel_depth: None,
+            room_extract_rule: None,
+            room_name_rule: None,
+            ..Default::default()
         };
         // stack_name 含反斜杠或引号：不能静默跳过，直接回 Err
         let inj = ServicesPortUpdate { stack_name: Some("bad\\".into()), ..base.clone() };
@@ -1299,6 +1845,154 @@ mod tests {
         assert_eq!(packaged_defaults(&dir), bare);
         std::fs::remove_file(dir.join("stack.default.toml")).unwrap();
         assert_eq!(packaged_defaults(&dir), bare);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_project_normalizes_unc_and_double_escaped_unc_paths() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-stackcfg-unc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml_p = dir.join("stack.toml");
+        std::fs::write(&toml_p, PACKAGED).unwrap();
+
+        for raw in [
+            "\\\\10.30.230.8\\projects$\\E3D2.1",
+            "//10.30.230.8/projects$/E3D2.1",
+            "\\\\\\\\10.30.230.8\\\\projects$\\\\E3D2.1",
+        ] {
+            let form = ProjectForm {
+                e3d_root: raw.into(),
+                name: "AMS".into(),
+                dir: String::new(),
+                code: "1516".into(),
+                mdb: "ALL".into(),
+                e3d_version: "2.1".into(),
+            };
+            write_project(&toml_p, &form).unwrap();
+            let t: toml::Table = std::fs::read_to_string(&toml_p).unwrap().parse().unwrap();
+            assert_eq!(t["project"]["e3d_root"].as_str(), Some("//10.30.230.8/projects$/E3D2.1"), "raw={raw}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rs_server_puhua_and_mysql_config_syncs_safely_without_leaking_secrets() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-stackcfg-rs-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work/rs-server")).unwrap();
+        let toml_p = dir.join("stack.toml");
+        let rs_dbopt = dir.join("work/rs-server/DbOption.toml");
+        std::fs::write(&toml_p, "[database]\nport = 8009\n[backend]\nport = 8022\n[rs_server]\nport = 9098\n[frontend]\nport = 3100\n").unwrap();
+        std::fs::write(&rs_dbopt, "server_release_ip = \"0.0.0.0:9098\"\nplat_url = \"\"\npuhua_database_ip = \"\"\n").unwrap();
+
+        let base = ServicesPortUpdate { database: 8009, backend: 8022, rs_server: 9098, frontend: 3100, ..Default::default() };
+
+        // 1. 写入普华接口与 MySQL 配置
+        let upd = ServicesPortUpdate {
+            rs_plat_url: Some(" http://plat.example.invalid:8080/ ".into()),
+            rs_plat_ukey: Some("secret\\ukey\"01".into()),
+            rs_puhua_database_ip: Some("10.0.0.10:3306".into()),
+            rs_puhua_database_user: Some("ph_admin".into()),
+            rs_puhua_database_password: Some("ph\\pass\"99".into()),
+            rs_mysql_ip: Some("10.0.0.11".into()),
+            rs_mysql_port: Some("3307".into()),
+            rs_mysql_user: Some("my_admin".into()),
+            rs_mysql_password: Some("my_pass_88".into()),
+            ..base.clone()
+        };
+        update_services_toml_with_agent_port(&toml_p, &upd, Some(8600)).unwrap();
+
+        let t: toml::Table = std::fs::read_to_string(&toml_p).unwrap().parse().unwrap();
+        let rs = t["rs_server"].as_table().unwrap();
+        assert_eq!(rs["plat_url"].as_str(), Some("http://plat.example.invalid:8080"));
+        assert_eq!(rs["plat_ukey"].as_str(), Some("secret\\ukey\"01"));
+        assert_eq!(rs["puhua_database_ip"].as_str(), Some("10.0.0.10:3306"));
+        assert_eq!(rs["puhua_database_user"].as_str(), Some("ph_admin"));
+        assert_eq!(rs["puhua_database_password"].as_str(), Some("ph\\pass\"99"));
+        assert_eq!(rs["mysql_ip"].as_str(), Some("10.0.0.11"));
+        assert_eq!(rs["mysql_port"].as_str(), Some("3307"));
+        assert_eq!(rs["mysql_user"].as_str(), Some("my_admin"));
+        assert_eq!(rs["mysql_password"].as_str(), Some("my_pass_88"));
+
+        let d: toml::Table = std::fs::read_to_string(&rs_dbopt).unwrap().parse().unwrap();
+        assert_eq!(d["plat_url"].as_str(), Some("http://plat.example.invalid:8080"));
+        assert_eq!(d["plat_ukey"].as_str(), Some("secret\\ukey\"01"));
+        assert_eq!(d["puhua_database_ip"].as_str(), Some("10.0.0.10:3306"));
+        assert_eq!(d["puhua_database_user"].as_str(), Some("ph_admin"));
+        assert_eq!(d["puhua_database_password"].as_str(), Some("ph\\pass\"99"));
+        assert_eq!(d["ip"].as_str(), Some("10.0.0.11"));
+        assert_eq!(d["port"].as_str(), Some("3307"));
+        assert_eq!(d["user"].as_str(), Some("my_admin"));
+        assert_eq!(d["password"].as_str(), Some("my_pass_88"));
+
+        // 2. summary 绝不回传明文密钥
+        let sum = summary(&toml_p, &dir, None, &[], "0.1.0");
+        assert_eq!(sum.rs_server.plat_url, "http://plat.example.invalid:8080");
+        assert!(sum.rs_server.plat_ukey_set);
+        assert_eq!(sum.rs_server.puhua_database_ip, "10.0.0.10:3306");
+        assert_eq!(sum.rs_server.puhua_database_user, "ph_admin");
+        assert!(sum.rs_server.puhua_database_password_set);
+        assert_eq!(sum.rs_server.mysql_ip, "10.0.0.11");
+        assert_eq!(sum.rs_server.mysql_port, "3307");
+        assert_eq!(sum.rs_server.mysql_user, "my_admin");
+        assert!(sum.rs_server.mysql_password_set);
+        let json = serde_json::to_string(&sum).unwrap();
+        for secret in ["secret", "ukey\"01", "ph\\pass", "my_pass_88"] {
+            assert!(!json.contains(secret), "摘要绝不能泄漏 {secret}");
+        }
+
+        // 3. 留空密钥再次保存：保留原密钥不被清空；清空 plat_url 则同步清空
+        let keep_and_clear = ServicesPortUpdate {
+            rs_plat_url: Some(String::new()),
+            rs_puhua_database_ip: Some(String::new()),
+            rs_mysql_ip: Some(String::new()),
+            rs_mysql_port: Some(String::new()),
+            ..base.clone()
+        };
+        update_services_toml_with_agent_port(&toml_p, &keep_and_clear, Some(8600)).unwrap();
+        let d2: toml::Table = std::fs::read_to_string(&rs_dbopt).unwrap().parse().unwrap();
+        assert_eq!(d2["plat_ukey"].as_str(), Some("secret\\ukey\"01"));
+        assert_eq!(d2["puhua_database_password"].as_str(), Some("ph\\pass\"99"));
+        assert_eq!(d2["password"].as_str(), Some("my_pass_88"));
+        assert_eq!(d2["plat_url"].as_str(), Some(""));
+        assert_eq!(d2["puhua_database_ip"].as_str(), Some(""));
+        assert_eq!(d2["ip"].as_str(), Some(""));
+        assert_eq!(d2["port"].as_str(), Some("3306"));
+
+        // 4. 从已手工编辑的 work/rs-server/DbOption.toml 兜底读取
+        let dir_fb = dir.join("fb");
+        std::fs::create_dir_all(dir_fb.join("work/rs-server")).unwrap();
+        let fb_toml = dir_fb.join("stack.toml");
+        std::fs::write(&fb_toml, "[database]\nport = 8009\n[backend]\nport = 8022\n[rs_server]\nport = 9098\n[frontend]\nport = 3100\n").unwrap();
+        std::fs::write(
+            dir_fb.join("work/rs-server/DbOption.toml"),
+            "plat_url = \"http://hand.example.invalid/\"\nplat_ukey = \"hand-ukey\"\npuhua_database_ip = \"10.1.2.3:3306\"\npuhua_database_user = \"hand_ph\"\npuhua_database_password = \"hand_pw\"\nip = \"10.1.2.4\"\nport = \"3308\"\nuser = \"hand_my\"\npassword = \"hand_mypw\"\n",
+        )
+        .unwrap();
+        let sum_fb = summary(&fb_toml, &dir_fb, None, &[], "0.1.0");
+        assert_eq!(sum_fb.rs_server.plat_url, "http://hand.example.invalid");
+        assert!(sum_fb.rs_server.plat_ukey_set);
+        assert_eq!(sum_fb.rs_server.puhua_database_ip, "10.1.2.3:3306");
+        assert_eq!(sum_fb.rs_server.mysql_ip, "10.1.2.4");
+        assert_eq!(sum_fb.rs_server.mysql_port, "3308");
+        assert!(sum_fb.rs_server.mysql_password_set);
+
+        // 5. 非法输入拦截
+        for bad in [
+            ServicesPortUpdate { rs_plat_url: Some("ftp://bad".into()), ..base.clone() },
+            ServicesPortUpdate { rs_plat_url: Some("http://bad url".into()), ..base.clone() },
+            ServicesPortUpdate { rs_mysql_port: Some("0".into()), ..base.clone() },
+            ServicesPortUpdate { rs_mysql_port: Some("70000".into()), ..base.clone() },
+            ServicesPortUpdate { rs_mysql_port: Some("abc".into()), ..base.clone() },
+            ServicesPortUpdate { rs_mysql_ip: Some("10.0.0.1:3306".into()), ..base.clone() },
+            ServicesPortUpdate { rs_puhua_database_ip: Some("10.0.0.1/bad".into()), ..base.clone() },
+            ServicesPortUpdate { rs_plat_ukey: Some("bad\nukey".into()), ..base.clone() },
+        ] {
+            assert!(check_services_update(&bad, Some(8600)).is_err(), "{bad:?}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

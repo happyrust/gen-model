@@ -64,6 +64,13 @@ impl StackState {
         self.backend_ok() || self.service(SvcName::Backend).is_some_and(|s| s.reason_code == proto::ReasonCode::DbDisconnected)
     }
 
+    /// 队列摘要还可以留着：后端有应答，或者进程还在、只是这一次健康检查超时（`HealthFailed`）。
+    /// 进程已经退出（`pid == 0`，没在跑或已停止）时不留，进度条该清掉。
+    pub fn backend_jobs_retained(&self) -> bool {
+        self.backend_answering()
+            || self.service(SvcName::Backend).is_some_and(|s| s.pid != 0 && s.reason_code == proto::ReasonCode::HealthFailed)
+    }
+
     /// 这个服务有进程在（`pid` 不是 0，或者状态是 ok）。
     pub fn running(&self, svc: SvcName) -> bool {
         self.service(svc).is_some_and(|s| s.pid != 0 || s.state == SvcState::Ok)
@@ -106,7 +113,7 @@ pub fn assemble(snap: &Snap, x: &Extras) -> Option<StatusSnapshot> {
         services: services_wire(stack, snap.metrics.as_ref()),
         host: snap.metrics.as_ref().map(host_wire),
         backend: if backend_ok { stack.backend.clone() } else { None },
-        jobs_summary: if stack.backend_answering() { snap.backend_jobs.as_ref().map(jobs_summary_wire) } else { None },
+        jobs_summary: if stack.backend_jobs_retained() { snap.backend_jobs.as_ref().map(jobs_summary_wire) } else { None },
         guard: stack.guard,
         backend_config_generated: stack.backend_config_generated,
         backend_exe_note: stack.backend_exe_note.clone(),
@@ -185,7 +192,7 @@ pub fn jobs_summary_wire(b: &BackendJobs) -> BackendJobsSummary {
                 extra: r.extra.clone(),
             })
             .collect(),
-        failures_24h: b.failures_24h.iter().map(|f| FailureRow { at: Some(timefmt::iso(f.at)), dbnum: f.dbnum, message: f.message.clone() }).collect(),
+        failures_24h: b.failures_24h.iter().map(|f| FailureRow { at: Some(timefmt::iso(f.at)), dbnum: f.dbnum, message: f.message.clone(), id: f.id.clone() }).collect(),
         upgrade: b.upgrade.map(|(done, total)| UpgradeProgress { done, total }),
         recent: b.recent.iter().take(proto::RECENT_MAX).cloned().collect(),
         done_24h: b.done_24h,
@@ -415,6 +422,35 @@ mod tests {
         assert!(s.backend.is_none());
         assert!(s.jobs_summary.is_none());
         assert!(s.host.is_none(), "还没有指标：host 是 null");
+    }
+
+    /// 后端进程还在，只是这一次 `/api/v1/health` 超时：留着最近一份队列摘要，`backend` 仍是 null。
+    /// 进程已经退出（`pid == 0`）则照旧清空，避免停了以后进度条还挂着。
+    #[test]
+    fn jobs_summary_stays_when_a_live_backend_fails_one_health_check() {
+        let mut live = stack([(SvcState::Ok, 11), (SvcState::Bad, 12), (SvcState::Stopped, 0), (SvcState::Stopped, 0)]);
+        for s in live.services.iter_mut().filter(|s| s.svc == SvcName::Backend) {
+            s.reason_code = ReasonCode::HealthFailed;
+            s.pid = 12;
+        }
+        assert!(!live.backend_ok() && !live.backend_answering() && live.backend_jobs_retained());
+        let snap = Snap { stack: Some(live), backend_jobs: Some(BackendJobs { paused: true, held: 3, ..Default::default() }), ..Default::default() };
+        let s = assemble(&snap, &extras(None)).unwrap();
+        assert!(s.backend.is_none(), "单次健康检查失败：backend 仍是 null");
+        let summary = s.jobs_summary.expect("进程还在，留着最近一份队列摘要");
+        assert!(summary.paused);
+        assert_eq!(summary.held, 3);
+
+        let mut gone = stack([(SvcState::Ok, 11), (SvcState::Bad, 0), (SvcState::Stopped, 0), (SvcState::Stopped, 0)]);
+        for s in gone.services.iter_mut().filter(|s| s.svc == SvcName::Backend) {
+            s.reason_code = ReasonCode::HealthFailed;
+            assert_eq!(s.pid, 0);
+        }
+        assert!(!gone.backend_jobs_retained());
+        let snap = Snap { stack: Some(gone), backend_jobs: Some(BackendJobs { paused: true, held: 3, ..Default::default() }), ..Default::default() };
+        let s = assemble(&snap, &extras(None)).unwrap();
+        assert!(s.backend.is_none());
+        assert!(s.jobs_summary.is_none(), "进程已退出：队列摘要清空");
     }
 
     /// Spec 043：后端有应答、只是连不上数据库时队列照常给（排着的行报「等库连接」），`backend` 仍是 null。

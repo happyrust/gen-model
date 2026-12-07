@@ -1,0 +1,33 @@
+-- 登记: G03 | 语义: 改 R201-P1 的 V2/V3，沿 PLOO 局部 W 外扩 200
+-- PAVE 的 POS 是 PLOO 局部坐标。2026-11-04 日志：改前 V2 是 W 150 N 150 U 0，V3 是 W 150 S 150 U 0。
+-- 写成世界坐标 E 8803/9003 会把顶点甩出约 11 m。局部 W 150 再向外 200，写成 E -350。
+-- V2 保持 N 150，V3 保持 S 150（N -150）。V1/V4 只查询，不改。
+-- expected_net: modified | restore 搭档: room/pave_move_restore.mac
+--
+-- 录制审查注意: Q REF / Q NAME 只能解出 PANE 的 refno（Record-Db8000SessionChain.ps1:99-110），
+-- 清单 elements 里登 PANE，不要登 PAVE。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-ROOM-PAVE-APPLY-ALIVE
+{{RUN_PREFIX}}-RM-R201-P1
+Q REF
+Q NAME
+Q MEMB
+{{RUN_PREFIX}}-RM-R201-P1-V1
+Q REF
+Q POS
+{{RUN_PREFIX}}-RM-R201-P1-V4
+Q REF
+Q POS
+{{RUN_PREFIX}}-RM-R201-P1-V2
+Q REF
+Q POS
+POS E -350 N 150 U 0
+Q POS
+{{RUN_PREFIX}}-RM-R201-P1-V3
+Q REF
+Q POS
+POS E -350 N -150 U 0
+Q POS
+SAVEWORK 'AIOS suite room/pave_move apply: R201-P1 V2/V3 local W +200'
+$P PORTABLE-CASE-ROOM-PAVE-APPLY-DONE
+ALPHA LOG END

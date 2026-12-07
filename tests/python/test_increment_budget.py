@@ -140,7 +140,8 @@ class CheckTests(unittest.TestCase):
         fails, warns, oks, notes = MODULE.check([budget_of(sample("room_snapshot_ms_per_root", 30))], BASELINE)
         self.assertEqual(len(fails), 1)
         self.assertIn("plan_ms: 没有样本", fails[0])
-        self.assertEqual((len(warns), len(oks), len(notes)), (0, 1, 0))
+        # generate_cached_ms 无样本（required=false 如实露面）也是一条只记。
+        self.assertEqual((len(warns), len(oks), len(notes)), (0, 1, 1))
 
     def test_windows_wider_than_the_baseline_are_left_out(self):
         fails, warns, oks, notes = MODULE.check([budget_of(
@@ -170,9 +171,10 @@ class CheckTests(unittest.TestCase):
             sample("generate_rebuild_ms", 1269),
         )], BASELINE)
         self.assertEqual((fails, warns), ([], []))
-        self.assertEqual(len(notes), 1)
-        self.assertIn("generate_rebuild_ms", notes[0])
-        self.assertIn("只记不判", notes[0])
+        # 两条只记：generate_cached_ms 无样本（required=false 也如实露面，不再静默）+ generate_rebuild_ms 只记不判。
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(any("generate_cached_ms" in line and "无样本" in line for line in notes))
+        self.assertTrue(any("generate_rebuild_ms" in line and "只记不判" in line for line in notes))
 
     def test_median_limit_and_idle_rules(self):
         fails, warns, oks, notes = MODULE.check([budget_of(
@@ -194,8 +196,10 @@ class CheckTests(unittest.TestCase):
         fails, warns, oks, notes = MODULE.check([collect_fixture()], baseline)
         self.assertEqual((fails, warns), ([], []))
         self.assertEqual(len(oks), 4)
-        self.assertEqual(len(notes), 1)
-        self.assertIn("generate_rebuild_ms", notes[0])
+        # generate_rebuild_ms 只记不判 + sys_batch_ms 无样本（required=false 如实露面）。
+        self.assertEqual(len(notes), 2)
+        self.assertTrue(any("generate_rebuild_ms" in line for line in notes))
+        self.assertTrue(any("sys_batch_ms" in line and "无样本" in line for line in notes))
 
     def test_check_command_exit_code(self):
         with tempfile.TemporaryDirectory() as td:
@@ -210,8 +214,38 @@ class CheckTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(MODULE.main(["check", str(good), "--baseline", str(baseline)]), 0)
                 self.assertEqual(MODULE.main(["check", str(bad), "--baseline", str(baseline)]), 1)
-        self.assertIn("预算门：ok 2 / warn 0 / fail 0 / 只记 0", out.getvalue())
+        self.assertIn("预算门：ok 2 / warn 0 / fail 0 / 只记 1", out.getvalue())
         self.assertIn("FAIL [t] plan_ms: 没有样本", out.getvalue())
+
+    def test_listener_samples_do_not_clobber_rollback_revisited_sesno(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            logs_dir = run_dir / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "steps.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"seq": 1, "dbnum": 8000, "applied_sesno": 730, "applied_at": "2026-12-06T10:00:00+08:00"}),
+                    json.dumps({"seq": 2, "dbnum": 8000, "applied_sesno": 730, "applied_at": "2026-12-06T10:01:00+08:00"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (logs_dir / "task-history-2026-12-06.jsonl").write_text(
+                "\n".join([
+                    json.dumps({
+                        "kind": "data_batch", "state": "succeeded", "dbnum": 8000,
+                        "start_sesno": 729, "end_sesno": 730, "task_id": "t1",
+                        "created_at": "2026-12-06T10:00:02+08:00",
+                    }),
+                    json.dumps({
+                        "kind": "data_batch", "state": "succeeded", "dbnum": 8000,
+                        "start_sesno": 729, "end_sesno": 730, "task_id": "t2",
+                        "created_at": "2026-12-06T10:01:03+08:00",
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            samples = MODULE.collect_listener_samples(run_dir, {8000})
+            self.assertEqual([s["value_ms"] for s in samples], [2000.0, 3000.0])
 
 
 class ServiceLogShapeTests(unittest.TestCase):
@@ -239,7 +273,7 @@ class ServiceLogShapeTests(unittest.TestCase):
             'Operation::begin("model.source.begin"',
             "dbnum={dbnum} roots={roots:?}",
         ],
-        "src/web_service/handlers.rs": [
+        "crates/aios-server/src/handlers/model_gen.rs": [
             'Operation::begin("http.model.generate"',
             '"refno={} force={}"',
             '"generated refno={} available={}"',

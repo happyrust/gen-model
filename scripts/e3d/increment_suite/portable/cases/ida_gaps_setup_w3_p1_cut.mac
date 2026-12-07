@@ -1,0 +1,10 @@
+-- Wave 3 T5 cut-joint overlay (appended after ida_gaps_setup_w3_p1.mac for cross-frmw SJOI cut)
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-SETUP-W3-T5-P1-CUT-ALIVE
+{{RUN_PREFIX}}-T5-SJ-A-FR1-SC2-SN1-SJ1
+SPRE {{CATA_STRU_JOIN_CUT_SPRE}}
+CUTP W
+DESP 15 15 50 210 0 0
+SAVEWORK 'AIOS portable W3 T5 p1 cut-joint overlay'
+$P PORTABLE-SETUP-W3-T5-P1-CUT-DONE
+ALPHA LOG END

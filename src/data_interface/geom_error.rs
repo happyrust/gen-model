@@ -1,36 +1,12 @@
 //! 布尔降级账本。
-//!
 //! 起因：2026-08-19 现场，BEND `24384/23259` 的正实体网格进不了 manifold
-//! （`manifold3d status: NotManifold`），这一句错抛上去把 BRAN `/C-OR-1R345-C` 的
 //! `regen_root` 连撞 5 次撞成死信——同一批里另外 9 个根做完了也没用，
-//! `model_ready` 就此永远停在 false。窗口外的确定性坏几何采用可观察降级；活动
-//! 暂存窗口是正确性边界，采用 `Required` 并阻断水位。
-//!
-//! 跳过之后这件事就没有落脚点了：`model_update_pending` 那一行不再产生（不失败
 //! 也就没有 `last_error` 与死信计数），控制台那句 `println!` 会滚走。这张表补的
-//! 就是这个洞——**哪些元素的布尔被降级了、栽在哪块几何上、多少次、最近一次什么
-//! 时候**，直接查表就能回答：
-//!
-//! ```surql
 //! SELECT * FROM geom_error ORDER BY last_seen_at DESC;
 //! SELECT target, geom, occurrences, last_error FROM geom_error WHERE kind = 'bool_pos';
-//! ```
-//!
-//! 它**不是工作队列**——没有人重试这些行。几何修好（或换目录）之后，同一个元素
-//! 下次布尔成功时自动销账。
-//!
 //! ## 为什么直接写 `SUL_DB`
-//!
-//! 这是诊断账本，不是数据面：窗口回滚了它也得留着——几何确实是坏的，这件事跟那
-//! 个暂存窗口成不成功没关系。累加计数（`occurrences + 1`）本身也不满足 journal
-//! 要求的幂等，进不了暂存语句日志。
-//!
-//! ## 销账为什么要先播种
-//!
 //! 只对**表里确实有行**的目标发 DELETE（[`KNOWN`]，首次记账/销账时从表里播种）。
 //! 否则每一轮布尔成功的几万个元素都要陪跑一条 DELETE，而其中绝大多数本来就不在
-//! 表里。播种同时解决跨进程的问题：上一个进程记下的行，本进程没见过它失败，不
-//! 播种就永远等不到销账。
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -67,16 +43,11 @@ fn known() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn known_key(kind: &str, target: &str) -> String {
-    format!("{kind}\0{target}")
-}
+fn known_key(kind: &str, target: &str) -> String { format!("{kind}\0{target}") }
 
-fn record_id(kind: &str, target: &str) -> String {
-    format!("{TABLE}:['{kind}', '{}']", escape_surql_str(target))
-}
+fn record_id(kind: &str, target: &str) -> String { format!("{TABLE}:['{kind}', '{}']", escape_surql_str(target)) }
 
 /// 累计计数只涨不覆盖、首见时刻只写一次——同一块坏几何会被成百上千个实例踩到，
-/// 这两条决定了这本账能不能回答「有多大规模、从什么时候开始」。
 fn render_upsert(kind: &str, target: &str, geom: &str, error: &str) -> String {
     format!(
         "UPSERT {id} SET kind = '{kind}', target = '{target_text}', geom = '{geom_text}', \
@@ -104,7 +75,6 @@ fn render_primitive_upsert(target: &str, noun: &str, error: &str) -> String {
 }
 
 /// 一个元素布尔成功就把它这两类降级记录一起清掉：正/负实体是同一件事的两侧，
-/// 留半条会让清单说「它还坏着」。
 fn render_clear(target: &str) -> String {
     BOOL_KINDS
         .iter()
@@ -112,19 +82,14 @@ fn render_clear(target: &str) -> String {
         .collect()
 }
 
-fn render_clear_kind(kind: &str, target: &str) -> String {
-    format!("DELETE {};", record_id(kind, target))
-}
+fn render_clear_kind(kind: &str, target: &str) -> String { format!("DELETE {};", record_id(kind, target)) }
 
 /// 把表里现有的行播种进 [`KNOWN`]。
 async fn seed() -> anyhow::Result<()> {
     if known().is_some() {
         return Ok(());
     }
-    let mut response = SUL_DB
-        .query(format!("SELECT kind, target FROM {TABLE};"))
-        .await?
-        .check()?;
+    let mut response = SUL_DB.query(format!("SELECT kind, target FROM {TABLE};")).await?.check()?;
     #[derive(serde::Deserialize)]
     struct Row {
         kind: String,
@@ -140,9 +105,6 @@ async fn seed() -> anyhow::Result<()> {
 }
 
 /// 记一次布尔降级。
-///
-/// 记账失败只发一句 warn：跳过这件事已经定了，不能因为账本写不进去又把它变回硬
-/// 错误——那正是这次改动要拆掉的东西。
 pub(crate) async fn note_skip(kind: &'static str, target: &str, geom: &str, error: &str) {
     if let Err(error) = seed().await {
         log::warn!("[geom_error] 已有降级行播种失败（本轮不销账）: {error:#}");
@@ -161,9 +123,6 @@ pub(crate) async fn note_skip(kind: &'static str, target: &str, geom: &str, erro
 }
 
 /// 记一次基本体数据降级。
-///
-/// 与 [`note_skip`] 同一条纪律：跳过这件事已经定了，记账失败只发一句 warn，不能
-/// 因为账本写不进去又把它变回硬错误。
 pub(crate) async fn note_primitive_skip(target: &str, noun: &str, error: &str) {
     if let Err(seed_error) = seed().await {
         log::warn!("[geom_error] 已有错误行播种失败（继续尝试写当前基本体）: {seed_error:#}");
@@ -188,10 +147,7 @@ pub(crate) async fn clear_primitive_failure(target: &str) -> anyhow::Result<()> 
     if !known().as_ref().is_some_and(|set| set.contains(&key)) {
         return Ok(());
     }
-    SUL_DB
-        .query(render_clear_kind(PRIMITIVE, target))
-        .await?
-        .check()?;
+    SUL_DB.query(render_clear_kind(PRIMITIVE, target)).await?.check()?;
     if let Some(set) = known().as_mut() {
         set.remove(&key);
     }
@@ -242,14 +198,6 @@ fn render_equip_floor_miss_upsert(target: &str, noun: &str, reason: &str) -> Str
 }
 
 /// 记一次「设备 / 阀门重算楼板边时射线打不中」。
-///
-/// `reason` 用两个字符串之一：
-/// - `no_child_geometry`：子件 aabb 一条都取不到（源库里本来就没有几何）
-/// - `no_floor_below`：有几何，但射线打不中楼板（脚下确实没有楼板，或楼板网格在该
-///   (x,y) 处镂空）
-///
-/// 与 [`note_skip`] 同一条纪律：记账失败只发一句 warn，不能因为账本写不进去又把它
-/// 变回硬错误——跳过这件事已经定了。
 pub(crate) async fn note_equip_floor_miss(target: &str, noun: &str, reason: &str) {
     if let Err(seed_error) = seed().await {
         log::warn!("[geom_error] 已有错误行播种失败（继续尝试写当前楼板未挂）: {seed_error:#}");
@@ -268,11 +216,6 @@ pub(crate) async fn note_equip_floor_miss(target: &str, noun: &str, reason: &str
 }
 
 /// 这台设备 / 阀门这一轮重新挂上了楼板边：销掉它的楼板未挂记录。
-///
-/// 销账是这本账能用的前提。`note_equip_floor_miss` 的 `occurrences` 只增不减，
-/// 没有销账的话，一台设备修好之后那行会永远留着，清单一直说它坏着——账本从「当前
-/// 有哪些挂不上」退化成「历史上曾经挂不上过」，排查时反而要自己去反查边。
-///
 /// 与 [`note_success`] 同一条纪律：先播种，只对**表里确实有行**的目标发 DELETE，
 /// 否则每轮几千台正常设备都要陪跑一条 DELETE。
 pub(crate) async fn clear_equip_floor_miss(target: &str) -> anyhow::Result<()> {
@@ -280,10 +223,7 @@ pub(crate) async fn clear_equip_floor_miss(target: &str) -> anyhow::Result<()> {
 }
 
 /// 批量销账：一次 `DELETE ... WHERE target IN [...]` 替掉逐条 DELETE。
-///
 /// 阀门侧每轮要对 500+ 台已挂边的阀门销账，逐条一个请求在真库实测要 2～3 秒；
-/// 合并成一条后降到几十毫秒。仍然先过 [`KNOWN`]：不在册的目标不点名，
-/// 语句长度只跟「账本里真有的行」走。
 pub(crate) async fn clear_equip_floor_misses(targets: &[String]) -> anyhow::Result<()> {
     if targets.is_empty() {
         return Ok(());
@@ -306,14 +246,8 @@ pub(crate) async fn clear_equip_floor_misses(targets: &[String]) -> anyhow::Resu
     let list = listed
         .iter()
         .map(|target| format!("'{}'", escape_surql_str(target)))
-        .collect::<Vec<_>>()
-        .join(",");
-    SUL_DB
-        .query(format!(
-            "DELETE {TABLE} WHERE kind = '{EQUIP_FLOOR_MISS}' AND target IN [{list}];"
-        ))
-        .await?
-        .check()?;
+        .collect::<Vec<_>>().join(",");
+    SUL_DB.query(format!("DELETE {TABLE} WHERE kind = '{EQUIP_FLOOR_MISS}' AND target IN [{list}];")).await?.check()?;
     if let Some(set) = known().as_mut() {
         for target in &listed {
             set.remove(&known_key(EQUIP_FLOOR_MISS, target));
@@ -323,9 +257,6 @@ pub(crate) async fn clear_equip_floor_misses(targets: &[String]) -> anyhow::Resu
 }
 
 /// `/health` 用：现在有多少件的布尔被降级了、最近一条长什么样。
-///
-/// 表为空就是 `null`——与 `parse_errors` / `idle_round_panic` 同一个约定：没有问题
-/// 时不占版面。
 pub async fn snapshot() -> Option<serde_json::Value> {
     #[derive(serde::Deserialize)]
     struct Row {
@@ -378,40 +309,20 @@ pub async fn snapshot() -> Option<serde_json::Value> {
 mod tests {
     use super::*;
 
-    /// 同一块坏几何会被成百上千个实例踩到：计数必须累加、首见时刻不许被覆盖，
-    /// 否则这本账只能回答「最近一次」，回答不了「有多大、从什么时候开始」。
     #[test]
     fn the_upsert_accumulates_instead_of_overwriting() {
-        let sql = render_upsert(
-            BOOL_POS,
-            "24384/23259",
-            "9217283283071768476",
-            "manifold3d status: NotManifold",
-        );
+        let sql = render_upsert(BOOL_POS, "24384/23259", "9217283283071768476", "manifold3d status: NotManifold");
         assert!(sql.contains("occurrences = (occurrences?:0) + 1"), "{sql}");
-        assert!(
-            sql.contains("first_seen_at = first_seen_at?:time::now()"),
-            "{sql}"
-        );
+        assert!(sql.contains("first_seen_at = first_seen_at?:time::now()"), "{sql}");
         assert!(sql.contains("last_seen_at = time::now()"), "{sql}");
-        assert!(
-            sql.starts_with("UPSERT geom_error:['bool_pos', '24384/23259']"),
-            "{sql}"
-        );
+        assert!(sql.starts_with("UPSERT geom_error:['bool_pos', '24384/23259']"), "{sql}");
     }
 
-    /// 一次成功要把正负两侧一起清掉：留半条会让清单继续说「它还坏着」。
     #[test]
     fn a_success_clears_both_sides_of_the_same_element() {
         let sql = render_clear("24384/23259");
-        assert!(
-            sql.contains("DELETE geom_error:['bool_pos', '24384/23259'];"),
-            "{sql}"
-        );
-        assert!(
-            sql.contains("DELETE geom_error:['bool_neg', '24384/23259'];"),
-            "{sql}"
-        );
+        assert!(sql.contains("DELETE geom_error:['bool_pos', '24384/23259'];"), "{sql}");
+        assert!(sql.contains("DELETE geom_error:['bool_neg', '24384/23259'];"), "{sql}");
     }
 
     #[test]
@@ -429,16 +340,11 @@ mod tests {
             "NCYL",
             "primitive 24381_38635 (NCYL) produced an invalid BREP shape; DIAM=0, HEIG=0",
         );
-        assert!(
-            sql.contains("geom_error:['primitive', '24381/38635']"),
-            "{sql}"
-        );
+        assert!(sql.contains("geom_error:['primitive', '24381/38635']"), "{sql}");
         assert!(sql.contains("noun = 'NCYL'"), "{sql}");
         assert!(sql.contains("DIAM=0, HEIG=0"), "{sql}");
     }
 
-    /// 目标与错误文本进的是记录 id 与字段，单引号必须逃逸——否则一句带撇号的错误
-    /// 就能让整条语句解析失败，而这条语句正是「降级」的唯一记录。
     #[test]
     fn quotes_cannot_break_the_statement() {
         let sql = render_upsert(BOOL_NEG, "o'brien/1", "o'geom", "o'boom");
@@ -448,141 +354,70 @@ mod tests {
         assert!(sql.contains("o\\'boom"), "{sql}");
     }
 
-    /// 楼板未挂的行必须与布尔 / 基本体分开记：它有自己的 kind，销账时也只清自己
-    /// 那一条，否则一次「设备挂上楼板」会顺手抹掉同 refno 的几何降级记录。
     #[test]
     fn equip_floor_miss_is_its_own_kind_and_clears_only_itself() {
         let sql = render_equip_floor_miss_upsert("pe:24381_46895", "EQUI", "no_floor_below");
-        assert!(
-            sql.contains("geom_error:['equip_floor_miss', 'pe:24381_46895']"),
-            "{sql}"
-        );
+        assert!(sql.contains("geom_error:['equip_floor_miss', 'pe:24381_46895']"), "{sql}");
         assert!(sql.contains("noun = 'EQUI'"), "{sql}");
         assert!(sql.contains("last_error = 'no_floor_below'"), "{sql}");
         assert!(sql.contains("occurrences = (occurrences?:0) + 1"), "{sql}");
         assert!(!sql.contains("bool_pos"), "{sql}");
         assert!(!sql.contains("primitive"), "{sql}");
-
         let clear = render_clear_kind(EQUIP_FLOOR_MISS, "pe:24381_46895");
-        assert_eq!(
-            clear,
-            "DELETE geom_error:['equip_floor_miss', 'pe:24381_46895'];"
-        );
+        assert_eq!(clear, "DELETE geom_error:['equip_floor_miss', 'pe:24381_46895'];");
         assert!(!clear.contains("bool_pos"), "{clear}");
         assert!(!clear.contains("primitive"), "{clear}");
     }
 
-    /// 两种原因要能分辨：`no_child_geometry` 是源库没有几何（改代码没用），
-    /// `no_floor_below` 是脚下真没楼板（换位置才有用）。混成一个字符串，排查时
-    /// 就得自己去反查子件，账本等于白记。
     #[test]
     fn the_two_miss_reasons_stay_distinguishable() {
         let no_geom = render_equip_floor_miss_upsert("pe:1_1", "EQUI", "no_child_geometry");
         let no_floor = render_equip_floor_miss_upsert("pe:1_1", "EQUI", "no_floor_below");
-        assert!(
-            no_geom.contains("last_error = 'no_child_geometry'"),
-            "{no_geom}"
-        );
-        assert!(
-            no_floor.contains("last_error = 'no_floor_below'"),
-            "{no_floor}"
-        );
+        assert!(no_geom.contains("last_error = 'no_child_geometry'"), "{no_geom}");
+        assert!(no_floor.contains("last_error = 'no_floor_below'"), "{no_floor}");
         assert_ne!(no_geom, no_floor);
     }
 
-    /// 语句得真能在 SurrealDB 上跑：数组记录 id、计数累加、销账。
-    ///
-    /// 纯字符串断言查不出 `geom_error:['bool_pos', '…']` 是不是合法 SurrealQL，而这
-    /// 批语句一旦解析失败，「布尔被降级过」这件事就彻底没了记录。
     #[tokio::test(flavor = "multi_thread")]
     async fn the_ledger_statements_round_trip_on_surreal() {
         use surrealdb::engine::any::connect;
-
         let db = connect("mem://").await.expect("mem boots");
-        db.use_ns("test")
-            .use_db("geom_error")
-            .await
-            .expect("select fixture db");
-
-        db.query(render_upsert(
-            BOOL_POS,
-            "24384/23259",
-            "9217283283071768476",
-            "manifold3d status: NotManifold",
-        ))
-        .await
-        .expect("first upsert")
-        .check()
-        .expect("first upsert statement");
+        db.use_ns("test").use_db("geom_error").await.expect("select fixture db");
+        db.query(render_upsert(BOOL_POS, "24384/23259", "9217283283071768476", "manifold3d status: NotManifold"))
+        .await.expect("first upsert").check().expect("first upsert statement");
         let mut response = db
-            .query(format!(
-                "SELECT type::string(first_seen_at) AS first_seen_at FROM {TABLE};"
-            ))
-            .await
-            .expect("read first_seen_at")
-            .check()
-            .expect("read first_seen_at statement");
+            .query(format!("SELECT type::string(first_seen_at) AS first_seen_at FROM {TABLE};"))
+            .await.expect("read first_seen_at").check().expect("read first_seen_at statement");
         let first: Vec<serde_json::Value> = response.take(0).expect("decode first_seen_at");
         let first_seen = first[0]["first_seen_at"].clone();
-
-        db.query(render_upsert(
-            BOOL_POS,
-            "24384/23259",
-            "9217283283071768476",
-            "manifold3d status: NotManifold",
-        ))
-        .await
-        .expect("second upsert")
-        .check()
-        .expect("second upsert statement");
-
+        db.query(render_upsert(BOOL_POS, "24384/23259", "9217283283071768476", "manifold3d status: NotManifold"))
+        .await.expect("second upsert").check().expect("second upsert statement");
         let mut response = db
             .query(format!(
                 "SELECT kind, target, geom, occurrences, \
                  type::string(first_seen_at) AS first_seen_at FROM {TABLE};"
             ))
-            .await
-            .expect("read")
-            .check()
-            .expect("read statement");
+            .await.expect("read").check().expect("read statement");
         let rows: Vec<serde_json::Value> = response.take(0).expect("decode");
         assert_eq!(rows.len(), 1, "同一目标同一类只占一行: {rows:?}");
         assert_eq!(rows[0]["occurrences"], 2, "计数必须累加而不是覆盖");
         assert_eq!(rows[0]["target"], "24384/23259");
         assert_eq!(rows[0]["geom"], "9217283283071768476");
         assert_eq!(rows[0]["first_seen_at"], first_seen, "首见时刻只写一次");
-
-        db.query(render_clear("24384/23259"))
-            .await
-            .expect("clear")
-            .check()
-            .expect("clear statement");
+        db.query(render_clear("24384/23259")).await.expect("clear").check().expect("clear statement");
         let mut response = db
-            .query(format!("SELECT target FROM {TABLE};"))
-            .await
-            .expect("recount")
-            .check()
-            .expect("recount statement");
+            .query(format!("SELECT target FROM {TABLE};")).await.expect("recount").check().expect("recount statement");
         let remaining: Vec<serde_json::Value> = response.take(0).expect("decode remaining");
         assert!(remaining.is_empty(), "销账之后不该还有行: {remaining:?}");
-
         db.query(render_primitive_upsert(
             "24381/38635",
             "NCYL",
             "primitive 24381_38635 (NCYL) produced an invalid BREP shape; DIAM=0, HEIG=0",
         ))
-        .await
-        .expect("primitive upsert")
-        .check()
-        .expect("primitive upsert statement");
+        .await.expect("primitive upsert").check().expect("primitive upsert statement");
         let mut response = db
-            .query(format!(
-                "SELECT kind, target, noun, last_error FROM {TABLE};"
-            ))
-            .await
-            .expect("read primitive")
-            .check()
-            .expect("read primitive statement");
+            .query(format!("SELECT kind, target, noun, last_error FROM {TABLE};"))
+            .await.expect("read primitive").check().expect("read primitive statement");
         let rows: Vec<serde_json::Value> = response.take(0).expect("decode primitive");
         assert_eq!(rows.len(), 1, "基本体错误必须真实落库: {rows:?}");
         assert_eq!(rows[0]["kind"], PRIMITIVE);
@@ -594,50 +429,20 @@ mod tests {
                 .is_some_and(|error| error.contains("DIAM=0") && error.contains("HEIG=0")),
             "尺寸诊断必须跟记录一起落库: {rows:?}"
         );
-
         db.query(render_clear_kind(PRIMITIVE, "24381/38635"))
-            .await
-            .expect("clear primitive")
-            .check()
-            .expect("clear primitive statement");
+            .await.expect("clear primitive").check().expect("clear primitive statement");
         let mut response = db
             .query(format!("SELECT target FROM {TABLE};"))
-            .await
-            .expect("recount primitive")
-            .check()
-            .expect("recount primitive statement");
-        let remaining: Vec<serde_json::Value> =
-            response.take(0).expect("decode primitive remaining");
+            .await.expect("recount primitive").check().expect("recount primitive statement");
+        let remaining: Vec<serde_json::Value> = response.take(0).expect("decode primitive remaining");
         assert!(remaining.is_empty(), "基本体恢复后必须销账: {remaining:?}");
-
-        // 楼板未挂：两次记账计数累加，销账后整行消失。销账是本轮新增的能力——
-        // 只记不清的话，设备修好之后那行会永远留着，清单会一直说它坏着。
-        db.query(render_equip_floor_miss_upsert(
-            "pe:24381_46895",
-            "EQUI",
-            "no_floor_below",
-        ))
-        .await
-        .expect("floor miss upsert 1")
-        .check()
-        .expect("floor miss upsert statement 1");
-        db.query(render_equip_floor_miss_upsert(
-            "pe:24381_46895",
-            "EQUI",
-            "no_floor_below",
-        ))
-        .await
-        .expect("floor miss upsert 2")
-        .check()
-        .expect("floor miss upsert statement 2");
+        db.query(render_equip_floor_miss_upsert("pe:24381_46895", "EQUI", "no_floor_below"))
+        .await.expect("floor miss upsert 1").check().expect("floor miss upsert statement 1");
+        db.query(render_equip_floor_miss_upsert("pe:24381_46895", "EQUI", "no_floor_below"))
+        .await.expect("floor miss upsert 2").check().expect("floor miss upsert statement 2");
         let mut response = db
-            .query(format!(
-                "SELECT kind, target, noun, occurrences, last_error FROM {TABLE};"
-            ))
-            .await
-            .expect("read floor miss")
-            .check()
-            .expect("read floor miss statement");
+            .query(format!("SELECT kind, target, noun, occurrences, last_error FROM {TABLE};"))
+            .await.expect("read floor miss").check().expect("read floor miss statement");
         let rows: Vec<serde_json::Value> = response.take(0).expect("decode floor miss");
         assert_eq!(rows.len(), 1, "同一设备只占一行: {rows:?}");
         assert_eq!(rows[0]["kind"], EQUIP_FLOOR_MISS);
@@ -645,20 +450,12 @@ mod tests {
         assert_eq!(rows[0]["noun"], "EQUI");
         assert_eq!(rows[0]["occurrences"], 2, "计数必须累加");
         assert_eq!(rows[0]["last_error"], "no_floor_below");
-
         db.query(render_clear_kind(EQUIP_FLOOR_MISS, "pe:24381_46895"))
-            .await
-            .expect("clear floor miss")
-            .check()
-            .expect("clear floor miss statement");
+            .await.expect("clear floor miss").check().expect("clear floor miss statement");
         let mut response = db
             .query(format!("SELECT target FROM {TABLE};"))
-            .await
-            .expect("recount floor miss")
-            .check()
-            .expect("recount floor miss statement");
-        let remaining: Vec<serde_json::Value> =
-            response.take(0).expect("decode floor miss remaining");
+            .await.expect("recount floor miss").check().expect("recount floor miss statement");
+        let remaining: Vec<serde_json::Value> = response.take(0).expect("decode floor miss remaining");
         assert!(remaining.is_empty(), "挂上楼板后必须销账: {remaining:?}");
     }
 }

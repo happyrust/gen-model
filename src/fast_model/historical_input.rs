@@ -1,13 +1,6 @@
 //! 只给历史用的生成输入缓存（实时历史几何查询，Requirement 7.5）。
-//!
 //! 当前模型那份输入走 `e3d_model_service::generation_input`（ADR-084，每库一条、按库数设上限）；
-//! 历史查询来回拖动时要的是**同一库的相邻会话**，若共用那张表，每换一个 sesno 就把当前模型的输入替掉。
 //! 所以另起一张表：键 `(dbnum, sesno, identity)`，容量 `model_history_input_max`（0–64，缺省 4，
-//! 0 = 不缓存、每次现建），按最近使用淘汰。同键并发构建用 `DashMap<Key, Arc<OnceCell<V>>>`
-//! 合并成一次：后到的调用方阻塞在同一个 `OnceCell` 上，等第一个建完直接拿结果。
-//!
-//! 值类型是泛型：生产里是 `GenerationInput`（由实时计算源实例化），单测不用开真文件。
-//! 值应是廉价可克隆的句柄（`Arc` 包着的 `DbSet` / 索引）；被淘汰的那份由还握着它的调用方继续用完。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,31 +36,16 @@ pub struct HistoricalInputLru<V> {
 
 impl<V: Clone> HistoricalInputLru<V> {
     pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            cells: DashMap::new(),
-            recency: Mutex::new(Recency::default()),
-        }
+        Self { capacity, cells: DashMap::new(), recency: Mutex::new(Recency::default()), }
     }
 
     /// 容量取配置 `model_history_input_max`（启动时已夹到 0–64）。
-    pub fn with_configured_capacity() -> Self {
-        Self::new(crate::options::model_history_input_max())
-    }
+    pub fn with_configured_capacity() -> Self { Self::new(crate::options::model_history_input_max()) }
 
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
+    pub fn capacity(&self) -> usize { self.capacity }
 
     /// 命中直接返回并刷新最近使用；未命中调 `build` 建一份放进表里，超出容量时淘汰最久没用的一条。
-    ///
-    /// 同键并发只建一次：别的调用方阻塞等结果（`build` 本身不可中断，设计 §1.2）。
-    /// `build` 失败不留条目，错误原样返回，下一次调用重建。容量 0 时每次都调 `build`、不存。
-    pub fn get_or_build<E>(
-        &self,
-        key: HistoricalInputKey,
-        build: impl FnOnce() -> Result<V, E>,
-    ) -> Result<V, E> {
+    pub fn get_or_build<E>(&self, key: HistoricalInputKey, build: impl FnOnce() -> Result<V, E>) -> Result<V, E> {
         if self.capacity == 0 {
             return build();
         }
@@ -97,20 +75,51 @@ impl<V: Clone> HistoricalInputLru<V> {
 
     /// 条数与容量（给 `/health`）。
     pub fn stats(&self) -> HistoricalInputStats {
-        HistoricalInputStats {
-            entries: self.lock_recency().entries.len(),
-            capacity: self.capacity,
-        }
+        HistoricalInputStats { entries: self.lock_recency().entries.len(), capacity: self.capacity, }
     }
 
     /// 清空全部缓存条（在锁外 drop `OnceCell`，释放其中 `DbSet` 持有的源文件句柄）。
     pub fn clear(&self) -> usize {
         let mut recency = self.lock_recency();
         recency.entries.clear();
-        let keys: Vec<HistoricalInputKey> =
-            self.cells.iter().map(|entry| entry.key().clone()).collect();
+        let keys: Vec<HistoricalInputKey> = self.cells.iter().map(|entry| entry.key().clone()).collect();
         let mut removed = Vec::with_capacity(keys.len());
         for key in keys {
+            if let Some((_, cell)) = self.cells.remove(&key) {
+                removed.push(cell);
+            }
+        }
+        drop(recency);
+        let count = removed.len();
+        drop(removed);
+        count
+    }
+
+    /// 摘掉单条过期缓存（例如所依赖的目录库已前移）；在锁外 drop `OnceCell`。
+    pub fn forget_key(&self, key: &HistoricalInputKey) -> usize {
+        let mut recency = self.lock_recency();
+        recency.entries.remove(key);
+        let removed = self.cells.remove(key).map(|(_, cell)| cell);
+        drop(recency);
+        let count = usize::from(removed.is_some());
+        drop(removed);
+        count
+    }
+
+    /// 按值条件摘掉所有命中的已建好条目（例如依赖会话表含已前移目录库的 `DbSet`）；在锁外 drop。
+    pub fn forget_where(&self, mut predicate: impl FnMut(&V) -> bool) -> usize {
+        let mut recency = self.lock_recency();
+        let matching: Vec<HistoricalInputKey> = self
+            .cells
+            .iter()
+            .filter_map(|entry| {
+                let value = entry.value().get()?;
+                predicate(value).then(|| entry.key().clone())
+            })
+            .collect();
+        let mut removed = Vec::with_capacity(matching.len());
+        for key in matching {
+            recency.entries.remove(&key);
             if let Some((_, cell)) = self.cells.remove(&key) {
                 removed.push(cell);
             }
@@ -126,11 +135,7 @@ impl<V: Clone> HistoricalInputLru<V> {
     }
 
     /// 记这一键刚被用到，再按容量淘汰别的键。返回被摘掉的 cell，调用方在锁外 drop。
-    fn touch_and_evict(
-        &self,
-        key: &HistoricalInputKey,
-        cell: &Arc<OnceCell<V>>,
-    ) -> Vec<Arc<OnceCell<V>>> {
+    fn touch_and_evict(&self, key: &HistoricalInputKey, cell: &Arc<OnceCell<V>>) -> Vec<Arc<OnceCell<V>>> {
         let mut recency = self.lock_recency();
         // 建完到这里之间这只 cell 可能已被别的线程淘汰：那就不再记它，免得条目数里多一条表里没有的键。
         let still_cached = self
@@ -172,11 +177,8 @@ mod tests {
 
     use super::*;
 
-    fn key(dbnum: u32, sesno: u32) -> HistoricalInputKey {
-        (dbnum, sesno, "identity".to_string())
-    }
+    fn key(dbnum: u32, sesno: u32) -> HistoricalInputKey { (dbnum, sesno, "identity".to_string()) }
 
-    /// 取一次，返回值与这次是否真的调了 `build`。
     fn fetch(lru: &HistoricalInputLru<String>, k: HistoricalInputKey) -> (String, bool) {
         let built = std::cell::Cell::new(false);
         let label = format!("{}/{}", k.0, k.1);
@@ -199,10 +201,7 @@ mod tests {
         assert_eq!(fetch(&lru, key(1, 12)), ("1/12".to_string(), true));
         assert_eq!(
             lru.stats(),
-            HistoricalInputStats {
-                entries: 2,
-                capacity: 2
-            }
+            HistoricalInputStats { entries: 2, capacity: 2 }
         );
         assert!(!fetch(&lru, key(1, 10)).1, "1/10 still cached");
         assert!(!fetch(&lru, key(1, 12)).1, "1/12 still cached");
@@ -225,10 +224,7 @@ mod tests {
         assert!(fetch(&lru, key(1, 10)).1);
         assert_eq!(
             lru.stats(),
-            HistoricalInputStats {
-                entries: 0,
-                capacity: 0
-            }
+            HistoricalInputStats { entries: 0, capacity: 0 }
         );
     }
 
@@ -255,7 +251,6 @@ mod tests {
                     barrier.wait();
                     lru.get_or_build::<()>(key(7, 3), || {
                         builds.fetch_add(1, Ordering::SeqCst);
-                        // 让其余线程都赶上这只还空着的 cell。
                         thread::sleep(Duration::from_millis(100));
                         Ok(Arc::new(42u32))
                     })
@@ -271,10 +266,7 @@ mod tests {
         );
         assert_eq!(
             lru.stats(),
-            HistoricalInputStats {
-                entries: 1,
-                capacity: 4
-            }
+            HistoricalInputStats { entries: 1, capacity: 4 }
         );
     }
 
@@ -283,15 +275,30 @@ mod tests {
         let lru = HistoricalInputLru::new(3);
         assert_eq!(
             lru.stats(),
-            HistoricalInputStats {
-                entries: 0,
-                capacity: 3
-            }
+            HistoricalInputStats { entries: 0, capacity: 3 }
         );
         for sesno in 1..=5 {
             fetch(&lru, key(2, sesno));
             assert_eq!(lru.stats().entries, (sesno as usize).min(3));
         }
         assert_eq!(lru.capacity(), 3);
+    }
+
+    #[test]
+    fn forget_key_and_forget_where_evict_matching_entries_only() {
+        let lru = HistoricalInputLru::new(4);
+        assert_eq!(fetch(&lru, key(8000, 10)), ("8000/10".to_string(), true));
+        assert_eq!(fetch(&lru, key(8000, 11)), ("8000/11".to_string(), true));
+        assert_eq!(fetch(&lru, key(7998, 20)), ("7998/20".to_string(), true));
+        assert_eq!(lru.forget_key(&key(8000, 10)), 1);
+        assert_eq!(lru.forget_key(&key(8000, 10)), 0);
+        assert_eq!(lru.stats().entries, 2);
+        // 8000/10 已被忘掉，再次获取需重建；8000/11 仍在缓存里。
+        assert_eq!(fetch(&lru, key(8000, 10)), ("8000/10".to_string(), true));
+        assert_eq!(fetch(&lru, key(8000, 11)), ("8000/11".to_string(), false));
+        assert_eq!(lru.forget_where(|v| v.starts_with("8000/")), 2);
+        assert_eq!(lru.stats().entries, 1);
+        assert_eq!(fetch(&lru, key(7998, 20)), ("7998/20".to_string(), false));
+        assert_eq!(fetch(&lru, key(8000, 11)), ("8000/11".to_string(), true));
     }
 }

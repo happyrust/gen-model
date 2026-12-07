@@ -47,7 +47,7 @@ export async function preflight(cfg) {
         `后端不可达：${healthUrl}（${health.error}，耗时 ${health.elapsedMs}ms）。\n`
         + `  先把 gen-model 起到 ${cfg.backendBaseUrl}：在 worktree 根目录\n`
         + '    . .\\scripts\\review\\env.ps1\n'
-        + '    cargo run --features http_api\n'
+        + '    cargo run -p aios-server --features http_api\n'
         + `  确认 curl ${healthUrl} 返回 200 之后再跑本走查。\n`
         + '  （只想换个地址：REVIEW_BACKEND_URL=http://host:port）',
     });
@@ -94,7 +94,7 @@ export async function preflight(cfg) {
       detail: ok
         ? `${r.status}（401/403 也算在册：鉴权在起作用，路由不是 404）`
         : `${c.method} ${c.path} → ${r.reached ? r.status : r.error}；路由没注册，前端会静默 404。`
-          + '先跑 cargo test --features http_api --lib web_service::review 看护栏。',
+          + '先跑 cargo test -p aios-review --lib 看护栏。',
     });
     if (!ok) return { ok: false, checks };
   }

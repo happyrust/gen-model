@@ -1,0 +1,20 @@
+-- 登记: 名称口径用例 4 的 restore | 语义: 删掉 2500 长的 BOX-A1，按 setup 基线（2000×1000×500）同名重建（又一个新 refno）
+-- expected_net: modified（终态与基线按名相等、按 refno 不等） | apply 搭档: name_keyed/box_recreate_resized_apply.mac
+-- 预期名称口径（apply 前 → restore 后）: {{RUN_PREFIX}}-BOX-A1「未修改，换号」，与用例 3（delete/recreate_same_name_apply.mac）同一个结论。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-NK-BOX-RECREATE-RESIZED-RESTORE-ALIVE
+{{RUN_PREFIX}}-BOX-A1
+Q REF
+Q NAME
+Q XLEN
+DELETE BOX
+{{RUN_PREFIX}}-EQ-A
+NEW BOX XLEN 2000 YLEN 1000 ZLEN 500
+NAME {{RUN_PREFIX}}-BOX-A1
+Q REF
+Q NAME
+Q OWNE
+Q XLEN
+SAVEWORK 'AIOS suite name_keyed/box_recreate_resized restore: BOX-A1 recreated at baseline size'
+$P PORTABLE-CASE-NK-BOX-RECREATE-RESIZED-RESTORE-DONE
+ALPHA LOG END

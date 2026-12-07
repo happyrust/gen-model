@@ -1,0 +1,17 @@
+OK   登录成功：令牌和账号名存进浏览器  ({"modal":false,"tok":true,"user":"admin"})
+eval> 「服务」卡片的对比下拉框选「不对比」（只存一台服务器、又没选过时会自动显示那台，选了「不对比」才看得出新页面读没读这个键）: __none__ | __add__
+OK   对比下拉框的选择记进浏览器  (__none__)
+eval> 填二号机的地址、备注名、密码: ok
+OK   二号机记进服务器列表（带令牌和别名）  ([{"base":"http://127.0.0.1:18792","name":"兼容二号机","token":true}])
+eval> 本页这台上再建一个站点（直接调接口备环境，请求体照 walk.json 建站那一条）: 202 {"schema":1,"agent_version":"0.1.6","job_id":1,"job":{"id":1,"kind":"create_site","args":{"project":{"e3d_root":"D:/walk-e3d","name":"兼容二号","dir":"","code":"7102","mdb":"ALL","e3d_version":"e3d31"}},"
+eval> 顶栏的站点下拉框换到「兼容二号」: 兼容二号
+OK   本页这台上次看的站点记进浏览器（local → 兼容二号）  ({"stored":{"local":"兼容二号"},"curSite":"兼容二号"})
+OK   切到二号机：正看着的服务器记进浏览器  (http://127.0.0.1:18792)
+OK   深色主题、侧栏收起都记进浏览器  ({"theme":"dark","sidebar":"1","dark":true,"collapsed":true})
+shot> k01-old-end.png
+eval> 兼容基线: {"local":{"aios_agent_username":"8c6976e5b5410415","aios_dash_cur_sites":"89c652bdb101a67a","aios_dash_sidebar_collapsed":"6b86b273ff34fce1","aios_dash_cmp_server":"1434fd84d5313626","aios_dash_servers":"00e97e6f73222315","aios_dash_active_server":"69115c1ad0bf33e3","aios_dash_theme":"e6bb5689beec52c4","aios_agent_token":"4f1d29cf7b40880d"},"hist":{"aios_dash_hist:local":{"n":5,"t0":1795628455903,"t1":1795628476902},"aios_dash_hist:http://127.0.0.1:18792":{"n":1,"t0":1795628462304,"t1":1795628462304},"aios_dash_hist:local|兼容二号":{"n":1,"t0":1795628476958,"t1":1795628476958}}}
+OK   旧页面这一段没有未捕获的异常  (0 个未捕获异常)
+storage> localStorage 8 个键、sessionStorage 3 个键，密钥命中 0 处，记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\storage-base-a\walk-compat-old.storage.json
+reqlog> 301 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\storage-base-a\walk-compat-old.reqlog.jsonl
+netlog> 303 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\storage-base-a\walk-compat-old.netlog.jsonl
+== 7/7 通过

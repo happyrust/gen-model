@@ -8,7 +8,9 @@
 //! - 路径把关（`bad_manifest`）与「本机改过不覆盖」（`kept_modified` / `conflicts`）。
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use deploy_agent::backend::{AgentBackend, BackendCommand, BackendEvent, EventSink};
@@ -36,9 +38,9 @@ impl Resp {
     }
 }
 
-/// 最小客户端：方法、路径、可选的二进制体、可选的额外头。
-async fn raw_call(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Resp {
-    let mut s = TcpStream::connect(addr).await.unwrap();
+/// 最小客户端（容错版本）：方法、路径、可选的二进制体、可选的额外头。
+async fn try_raw_call(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Resp, String> {
+    let mut s = TcpStream::connect(addr).await.map_err(|e| format!("connect: {e}"))?;
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nX-Client: TEST-PC\\tester\r\nAuthorization: Bearer {TOKEN}\r\n");
     for (k, v) in headers {
         head += &format!("{k}: {v}\r\n");
@@ -47,16 +49,31 @@ async fn raw_call(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, 
         head += &format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len());
     }
     head += "\r\n";
-    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(head.as_bytes()).await.map_err(|e| format!("write head: {e}"))?;
     if let Some(b) = &body {
-        s.write_all(b).await.unwrap();
+        s.write_all(b).await.map_err(|e| format!("write body: {e}"))?;
     }
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw).await.unwrap();
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("应答没有头部结束标记");
+    s.read_to_end(&mut raw).await.map_err(|e| format!("read: {e}"))?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| "应答没有头部结束标记".to_string())?;
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
-    Resp { status, body: String::from_utf8_lossy(&raw[split + 4..]).into_owned() }
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| format!("缺少状态行：{head}"))?
+        .parse::<u16>()
+        .map_err(|e| format!("状态码解析失败：{e}"))?;
+    Ok(Resp { status, body: String::from_utf8_lossy(&raw[split + 4..]).into_owned() })
+}
+
+async fn try_get(addr: SocketAddr, path: &str) -> Result<Resp, String> {
+    try_raw_call(addr, "GET", path, &[], None).await
+}
+
+/// 最小客户端：方法、路径、可选的二进制体、可选的额外头。
+async fn raw_call(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, String)], body: Option<Vec<u8>>) -> Resp {
+    try_raw_call(addr, method, path, headers, body).await.unwrap()
 }
 
 async fn get(addr: SocketAddr, path: &str) -> Resp {
@@ -732,16 +749,33 @@ fn fake_stack_root_with(tag: &str, up_exit: i32, down_exit: i32) -> PathBuf {
         ),
     )
     .unwrap();
-    let script = format!(
-        "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '', [switch]$NoInit)\r\n\
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '', [switch]$NoInit)\r\n\
 Write-Output \"fake: $Command\"\r\n\
 $callLog = Join-Path $PSScriptRoot 'run\\stack-calls.log'\r\n\
 if (Test-Path -LiteralPath (Split-Path -Parent $callLog)) {{ Add-Content -LiteralPath $callLog -Value $Command }}\r\n\
 if ($Command -eq 'up') {{ Write-Output 'fake: starting services'; exit {up_exit} }}\r\n\
 if ($Command -eq 'down') {{ Write-Output 'fake: stopping services'; exit {down_exit} }}\r\n\
 exit 0\r\n"
-    );
-    std::fs::write(root.join("stack.ps1"), script).unwrap();
+        );
+        std::fs::write(root.join("stack.ps1"), script).unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+cmd=\"${{1:-help}}\"\n\
+echo \"fake: $cmd\"\n\
+root=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
+if [[ -d \"$root/run\" ]]; then echo \"$cmd\" >> \"$root/run/stack-calls.log\"; fi\n\
+if [[ \"$cmd\" == \"up\" ]]; then echo 'fake: starting services'; exit {up_exit}; fi\n\
+if [[ \"$cmd\" == \"down\" ]]; then echo 'fake: stopping services'; exit {down_exit}; fi\n\
+exit 0\n"
+        );
+        std::fs::write(root.join("stack.sh"), script).unwrap();
+    }
     std::fs::write(root.join("stack.toml"), "[project]\nname = \"t\"\n").unwrap();
     root
 }
@@ -751,6 +785,7 @@ exit 0\r\n"
 /// 后端手上的活一行一条：问的时候读 `<根>\busy.txt`；`down` 读 `<根>\down-busy.txt`（没有就也读 `busy.txt`），
 /// 有活又没带 `-Force` 就照真脚本的样子拒停（退出码 6）。`stack-calls.log` 里记的命令带着 `-Force`。
 /// 脚本带 BOM：Windows PowerShell 5.1 才按 UTF-8 读里面的中文。
+#[cfg(windows)]
 fn fake_stack_root_with_busy(tag: &str, busy: &[&str]) -> PathBuf {
     let root = fake_stack_root(tag, false);
     std::fs::create_dir_all(root.join("run")).unwrap();
@@ -998,6 +1033,7 @@ async fn real_upgrade_whose_down_fails_starts_services_again_and_writes_history(
 }
 
 /// 交清单、传内容、下升级任务（把 `bin/aios-database.exe` 换成 `new_bytes`），等它结束，返回报告。
+#[cfg(windows)]
 async fn upgrade_backend_exe(root: &PathBuf, new_bytes: &[u8]) -> (AgentHandle, proto::UpgradeReport) {
     let key = UpgradeKey::generate().unwrap();
     upgrade_key::write_key(root, &key, false).unwrap();
@@ -1017,11 +1053,13 @@ async fn upgrade_backend_exe(root: &PathBuf, new_bytes: &[u8]) -> (AgentHandle, 
 }
 
 /// 代理跑过的 `up` / `down`（带着 `-Force`）。
+#[cfg(windows)]
 fn stack_calls(root: &Path) -> Vec<String> {
     let log = std::fs::read_to_string(root.join("run").join("stack-calls.log")).unwrap_or_default();
     log.lines().map(str::trim).filter(|l| l.starts_with("up") || l.starts_with("down")).map(String::from).collect()
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn real_upgrade_with_only_queued_rows_in_a_paused_queue_stops_with_force() {
     // 2026-11-21 腾讯云：队列暂停着、里面排着一行，`stack down` 不带 -Force 就拒停（退出码 6），升级一次都成不了
@@ -1036,6 +1074,7 @@ async fn real_upgrade_with_only_queued_rows_in_a_paused_queue_stops_with_force()
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(windows)]
 #[tokio::test]
 async fn real_upgrade_whose_down_refuses_stops_nothing_and_says_why() {
     // 问的时候后端还闲，轮到 `stack down` 时又接了活：它在动任何一个服务之前就拒停（退出码 6）。
@@ -1400,6 +1439,11 @@ async fn upgrade_agent_trial_fail_and_live_takeover_self_update() {
     let _ = cfg2;
     let running_exe = root.join("bin").join("deploy-agent-live.exe");
     std::fs::copy(&dev_bin, &running_exe).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&running_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     // 构造合法的 v2 PE（在末尾追加 8 字节 overlay 数据：保持 PE 可执行与 --self-test 有效，同时改变 sha256）
     let mut v2_bytes = std::fs::read(&dev_bin).unwrap();
@@ -1425,7 +1469,7 @@ async fn upgrade_agent_trial_fail_and_live_takeover_self_update() {
     // 等真代理进程就绪
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(r) = tokio::time::timeout(Duration::from_secs(1), get(live_addr, "/v1/status")).await
+        if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(1), try_get(live_addr, "/v1/status")).await
             && r.status == 200
         {
             break;
@@ -1462,14 +1506,12 @@ async fn upgrade_agent_trial_fail_and_live_takeover_self_update() {
     let ho_deadline = Instant::now() + Duration::from_secs(30);
     let final_job = loop {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(live_addr)).await {
-            drop(res);
-            let jr = get(live_addr, &format!("/v1/jobs/{jid}")).await;
-            if jr.status == 200 {
-                let detail: proto::JobDetail = jr.json();
-                if !detail.job.state.is_active() {
-                    break detail;
-                }
+        if let Ok(Ok(jr)) = tokio::time::timeout(Duration::from_secs(2), try_get(live_addr, &format!("/v1/jobs/{jid}"))).await
+            && jr.status == 200
+        {
+            let detail: proto::JobDetail = jr.json();
+            if !detail.job.state.is_active() {
+                break detail;
             }
         }
         assert!(Instant::now() < ho_deadline, "自更新 --takeover 30 秒内未完成");
@@ -1497,6 +1539,24 @@ async fn upgrade_agent_trial_fail_and_live_takeover_self_update() {
             ])
             .env_remove("PSModulePath")
             .output();
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(target) = std::fs::canonicalize(&running_exe) {
+            if let Ok(entries) = std::fs::read_dir("/proc") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let pid = name.to_string_lossy();
+                    if pid.chars().all(|c| c.is_ascii_digit()) {
+                        if let Ok(exe) = std::fs::read_link(entry.path().join("exe")) {
+                            if exe == target {
+                                let _ = std::process::Command::new("kill").args(["-TERM", &pid]).output();
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     for _ in 0..10 {
         if std::fs::remove_dir_all(&root).is_ok() {

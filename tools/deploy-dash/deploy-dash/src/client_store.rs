@@ -8,10 +8,12 @@
 //!   内存里是 [`Secret`]：没有 `Display`，`Debug` 只打 `••••`，丢掉时清零。提示文字里从不出现令牌。
 #![cfg_attr(any(test, not(feature = "remote"), feature = "headless-agent"), allow(dead_code))]
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
@@ -107,6 +109,10 @@ pub struct ServerEntry {
     /// 主机名或 IP；以后允许 `https://` 开头（第一版是 http）。
     pub address: String,
     pub port: u16,
+    /// 登录账号（默认 `admin`）。
+    pub username: String,
+    /// 登录密码（按当前用户 DPAPI 加密保存）。
+    pub password: StoredToken,
     pub token: StoredToken,
     pub note: String,
     /// 排序（从 1 起）。读的时候按它排；写的时候按列表顺序重新编号。
@@ -123,6 +129,8 @@ impl Default for ServerEntry {
             name: String::new(),
             address: String::new(),
             port: 0,
+            username: "admin".to_string(),
+            password: StoredToken::None,
             token: StoredToken::None,
             note: String::new(),
             order: 0,
@@ -182,6 +190,12 @@ pub struct PanelSettings {
     pub selected: Option<String>,
     /// 自动升级设置（来源包目录、摆包说明、摆包前命令、并发上传数）。
     pub upgrade: UpgradeSettings,
+    /// `rs-server` `/forward` 上次选择的测试人员编码。
+    pub rs_forward_user: Option<String>,
+    /// `rs-server` `/forward` 上次选择的专业（如 `GY`）。
+    pub rs_forward_major: Option<String>,
+    /// `rs-server` `/forward` 上次选择的角色（`设计` 或 `查看`）。
+    pub rs_forward_role: Option<String>,
 }
 
 /// 读的结果：读不懂的地方变成提示，不会失败。
@@ -354,6 +368,14 @@ fn render_servers(list: &ServerList) -> Result<String, String> {
         out += &format!("name = {}\n", quote(&s.name));
         out += &format!("address = {}\n", quote(&s.address));
         out += &format!("port = {}\n", s.port);
+        if !s.username.trim().is_empty() && s.username.trim() != "admin" {
+            out += &format!("username = {}\n", quote(s.username.trim()));
+        }
+        match &s.password {
+            StoredToken::None => {}
+            StoredToken::Present(secret) => out += &format!("password = {}\n", quote(&protect_secret(secret, ENTROPY_PASSWORD)?)),
+            StoredToken::Unreadable(raw) => out += &format!("password = {}\n", quote(raw)),
+        }
         match &s.token {
             StoredToken::None => {}
             StoredToken::Present(secret) => out += &format!("token = {}\n", quote(&protect_token(secret)?)),
@@ -444,6 +466,23 @@ fn server_from(sec: &Section, out: &mut Loaded<ServerList>) -> Option<ServerEntr
         }
         None => port_in_address.unwrap_or(DEFAULT_PORT),
     };
+    let username = text_of("username", out).map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).unwrap_or_else(|| "admin".to_string());
+    let password = match text_of("password", out) {
+        None => StoredToken::None,
+        Some(t) if t.is_empty() => StoredToken::None,
+        Some(t) if t.starts_with(TOKEN_PREFIX) => match unprotect_secret(&t, ENTROPY_PASSWORD) {
+            Ok(secret) => StoredToken::Present(secret),
+            Err(e) => {
+                out.notes.push(format!("「{name}」的密码在这台电脑上解不开（{e}）"));
+                StoredToken::Unreadable(t)
+            }
+        },
+        Some(t) => {
+            out.notes.push(format!("「{name}」的密码是明文写的，下次保存时会加密"));
+            out.rewrite = true;
+            StoredToken::Present(Secret::new(t))
+        }
+    };
     let token = match text_of("token", out) {
         None => StoredToken::None,
         Some(t) if t.is_empty() => StoredToken::None,
@@ -496,7 +535,7 @@ fn server_from(sec: &Section, out: &mut Loaded<ServerList>) -> Option<ServerEntr
         }
         None => u32::MAX,
     };
-    Some(ServerEntry { name, address, port, token, note, order, upgrade_key, auto_upgrade })
+    Some(ServerEntry { name, address, port, username, password, token, note, order, upgrade_key, auto_upgrade })
 }
 
 /// 「主机:端口」拆成主机和端口；IPv6（多个冒号）和带方括号的照规矩来；`http://` 去掉（第一版就是 http）。
@@ -532,6 +571,15 @@ fn render_panel(s: &PanelSettings) -> String {
     if let Some(name) = &s.selected {
         out += &format!("selected = {}\n", quote(name));
     }
+    if let Some(u) = &s.rs_forward_user {
+        out += &format!("rs_forward_user = {}\n", quote(u));
+    }
+    if let Some(m) = &s.rs_forward_major {
+        out += &format!("rs_forward_major = {}\n", quote(m));
+    }
+    if let Some(r) = &s.rs_forward_role {
+        out += &format!("rs_forward_role = {}\n", quote(r));
+    }
     if s.upgrade != UpgradeSettings::default() {
         out += "\n[upgrade]\n";
         out += &format!("source_dir = {}\n", quote(&s.upgrade.source_dir));
@@ -565,6 +613,20 @@ fn parse_panel(text: &str) -> Loaded<PanelSettings> {
         Some((_, line)) => {
             out.notes.push(format!("{PANEL_FILE} 第 {line} 行：selected 要用引号写成服务器名字"));
             out.damaged = true;
+        }
+    }
+    for (key, slot) in [
+        ("rs_forward_user", &mut out.value.rs_forward_user),
+        ("rs_forward_major", &mut out.value.rs_forward_major),
+        ("rs_forward_role", &mut out.value.rs_forward_role),
+    ] {
+        match root.get(key) {
+            Some((Val::Str(s), _)) if !s.trim().is_empty() => *slot = Some(s.trim().to_string()),
+            Some((Val::Str(_), _)) | None => {}
+            Some((_, line)) => {
+                out.notes.push(format!("{PANEL_FILE} 第 {line} 行：{key} 要用引号写成文字"));
+                out.damaged = true;
+            }
         }
     }
     for sec in doc.sections.iter().filter(|s| s.head == Head::Table("upgrade".into())) {
@@ -828,20 +890,24 @@ fn quote(s: &str) -> String {
 
 // ───────────────────────── DPAPI ─────────────────────────
 
+#[cfg(windows)]
 #[repr(C)]
 struct Blob {
     len: u32,
     data: *mut u8,
 }
 
+#[cfg(windows)]
 const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 /// 附加熵：同一个用户下别的程序调 DPAPI 也解不开这些令牌，除非知道这串字。
 const ENTROPY: &[u8] = b"AiosDeployDash servers.toml token v1";
 /// 升级密钥单独一份 entropy：和令牌的密文不能互换（设计 7.3）。
 pub const ENTROPY_UPGRADE_KEY: &[u8] = b"AiosDeployDash servers.toml upgrade-key v1";
+pub const ENTROPY_PASSWORD: &[u8] = b"AiosDeployDash servers.toml password v1";
 
 // windows-sys 没开 Win32_Security_Cryptography 特性（开了会让 tokio 等一串基础包连带重编），
 // 照 winsys.rs 处理 DWM 的办法手写这两条。
+#[cfg(windows)]
 #[link(name = "crypt32")]
 unsafe extern "system" {
     fn CryptProtectData(
@@ -864,6 +930,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
@@ -876,6 +943,7 @@ pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// DPAPI 加密，用指定的 entropy（令牌和升级密钥各用各的，密文不能互换）。
+#[cfg(windows)]
 pub fn dpapi_protect_with(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let input = Blob { len: plain.len() as u32, data: plain.as_ptr() as *mut u8 };
     let entropy = Blob { len: entropy_bytes.len() as u32, data: entropy_bytes.as_ptr() as *mut u8 };
@@ -889,6 +957,11 @@ pub fn dpapi_protect_with(plain: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
+#[cfg(not(windows))]
+pub fn dpapi_protect_with(_plain: &[u8], _entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Err("当前系统不支持 Windows DPAPI 加密".into())
+}
+
 /// DPAPI 解密。换了电脑、换了用户、密文被改过都会失败。
 #[cfg(test)]
 pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
@@ -896,6 +969,7 @@ pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// DPAPI 解密，用指定的 entropy。
+#[cfg(windows)]
 pub fn dpapi_unprotect_with(cipher: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let input = Blob { len: cipher.len() as u32, data: cipher.as_ptr() as *mut u8 };
     let entropy = Blob { len: entropy_bytes.len() as u32, data: entropy_bytes.as_ptr() as *mut u8 };
@@ -909,6 +983,11 @@ pub fn dpapi_unprotect_with(cipher: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u
     wipe(plain);
     unsafe { LocalFree(out.data as *mut c_void) };
     Ok(copy)
+}
+
+#[cfg(not(windows))]
+pub fn dpapi_unprotect_with(_cipher: &[u8], _entropy_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Err("当前系统不支持 Windows DPAPI 解密".into())
 }
 
 /// 令牌 → `dpapi:<base64>`。
@@ -1036,6 +1115,7 @@ mod tests {
         ServerEntry { name: name.into(), address: address.into(), port, token, note: note.into(), order, ..Default::default() }
     }
 
+    #[cfg(windows)]
     #[test]
     fn servers_round_trip_and_token_never_in_plain_text() {
         let tmp = TempDir::new("round-trip");
@@ -1137,6 +1217,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(store.servers_path()).unwrap(), text);
     }
 
+    #[cfg(windows)]
     #[test]
     fn plaintext_token_is_kept_and_flagged_without_echo() {
         let tmp = TempDir::new("plain");
@@ -1185,7 +1266,7 @@ mod tests {
         assert!(bad.damaged && bad.notes.len() == 2);
         assert_eq!(bad.value, PanelSettings::default());
 
-        // [upgrade] 段往返和老文件兼容
+        // [upgrade] 段与 rs_forward 字段往返和老文件兼容
         let up = PanelSettings {
             list_collapsed: Some(false),
             selected: Some("乙".into()),
@@ -1195,11 +1276,15 @@ mod tests {
                 pre_command: "pwsh -Command echo ok".into(),
                 parallel_uploads: 3,
             },
+            rs_forward_user: Some("KANGWP".into()),
+            rs_forward_major: Some("DQ".into()),
+            rs_forward_role: Some("查看".into()),
         };
         store.save_panel(&up).unwrap();
         assert_eq!(store.load_panel().value, up);
     }
 
+    #[cfg(windows)]
     #[test]
     fn dpapi_round_trip_same_account() {
         let plain = "中文 token \u{1F512} 0123456789".as_bytes();

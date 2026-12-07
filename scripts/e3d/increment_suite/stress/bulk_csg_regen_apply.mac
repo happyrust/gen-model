@@ -1,0 +1,26 @@
+-- 登记: A4-stress-bulk-csg-regen（CT-A4 / CT-D3 / CT-A3）
+-- 语义: 单次 SAVEWORK 同时修改 200 台 EQUI 下全部 BOX 的 XLEN（1000->1400）与子负体 NBOX 位移（BY E 150），压测 200 根并发 CSG 布尔与分批发布。
+-- expected_net: modified | restore 搭档: stress/bulk_csg_regen_restore.mac | 前置: stress/setup_csg.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T7-STRESS-CSG-REGEN-APPLY-ALIVE
+DO !i FROM 1 TO 200
+  /AIOS-SUITE-T7-CG-BX$!i
+  XLEN 1400
+  /AIOS-SUITE-T7-CG-NB$!i
+  BY E 150 WRT /*
+ENDDO
+/AIOS-SUITE-T7-CG-BX1
+Q REF
+Q NAME
+Q XLEN
+/AIOS-SUITE-T7-CG-BX100
+Q REF
+Q NAME
+Q XLEN
+/AIOS-SUITE-T7-CG-BX200
+Q REF
+Q NAME
+Q XLEN
+SAVEWORK 'AIOS suite T7 stress/bulk_csg_regen apply: 200 BOX+NBOX boolean regen'
+$P SUITE-T7-STRESS-CSG-REGEN-APPLY-DONE
+ALPHA LOG END

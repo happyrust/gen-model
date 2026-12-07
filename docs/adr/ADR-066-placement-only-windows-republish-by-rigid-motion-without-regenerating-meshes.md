@@ -243,7 +243,7 @@ Baked / Canonical 在这条规则下没有区别，不必补本地盒字段。
 ## 实施约束
 
 1. **顺序**：本 ADR 过目 → 计划 §4 加一步 **S4b「Transform 档搬家」**（规划器桶 + 执行体 + 开关 + 对拍门）→ 过门 → 再删老 PE 规划器与
-   `update_world_transforms` 一族。S4 的「删」排在 S4b 之后；删之前先改 `occ_generate.rs:976` 那条钉
+   `update_world_transforms` 一族。S4 的「删」排在 S4b 之后；删之前先改 `mesh_generate.rs` 里那条钉
    （`targeted_regen_and_transform_use_the_incremental_aabb_entrypoint` 以 `refresh_world_transform_products(` 为锚，要求 transform 走
    durable 增量 AABB 入口、不在指针提交后单独入队房间重算）——改成钉本 ADR 的执行体，判据不变。
 2. **源码钉**：`plan_window_roots` 只把 `roots_S ∩ roots_T` 且安定的根放进 `transform`；`regen ∩ transform = ∅`；退化时 `transform = ∅`；

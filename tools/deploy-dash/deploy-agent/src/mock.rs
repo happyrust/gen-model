@@ -288,7 +288,7 @@ impl RoomOutcome {
 }
 
 fn mock_room_rule() -> RoomRule {
-    RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() }
+    RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], extract_rule: None, name_rule: Some(r"^[A-Z]\d{3}$".into()), name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() }
 }
 
 /// 认定的三个数：命中关键字的、房间号合规的，都是在册的那几间。
@@ -650,6 +650,17 @@ impl Sim {
             BackendCommand::RebuildRooms => {
                 self.room_begin();
                 (JobKind::RebuildRooms, Vec::new(), Payload::Rebuild(0))
+            }
+            BackendCommand::ReinitMeta { dbnums } => {
+                let what = match &dbnums {
+                    Some(d) => format!("库 {}", d.iter().map(u32::to_string).collect::<Vec<_>>().join("、")),
+                    None => "全部必备数据库".to_string(),
+                };
+                let message = format!("已排进数据队列：{what}按整库重建重新解析（模拟）");
+                self.send(BackendEvent::JobStarted { id, kind: JobKind::ReinitMeta });
+                self.log(LogSourceName::Job, message.clone());
+                self.send(BackendEvent::JobFinished { id, kind: JobKind::ReinitMeta, exit_code: 0, message });
+                return;
             }
             BackendCommand::PreviewUpdate(dbs) => (JobKind::Update, Vec::new(), Payload::Preview(dbs)),
             BackendCommand::IncrementalUpdate(dbs) => (JobKind::Update, Vec::new(), Payload::Update(dbs)),
@@ -1107,8 +1118,9 @@ impl Sim {
                 self.disk_slope_per_min = 0.2;
                 let now = SystemTime::now();
                 self.failures = vec![
-                    FailureState { at: now - Duration::from_secs(12 * 60), dbnum: 7997, message: "模型生成失败：根 23736/1 网格为空".into() },
-                    FailureState { at: now - Duration::from_secs(40 * 60), dbnum: 8000, message: "解析失败：元件 0042 的属性表读不到".into() },
+                    // 不带 id 的一行：老后端那样按原因定位的路也要走得到
+                    FailureState { at: now - Duration::from_secs(12 * 60), dbnum: 7997, message: "模型生成失败：根 23736/1 网格为空".into(), id: None },
+                    FailureState { at: now - Duration::from_secs(40 * 60), dbnum: 8000, message: "解析失败：元件 0042 的属性表读不到".into(), id: Some("bf-mock-8000-1".into()) },
                 ];
                 self.queue = vec![
                     qrow(7997, QueueState::Running, "增量", "生成模型", now - Duration::from_secs(95), "trigger"),
@@ -1401,6 +1413,9 @@ impl Sim {
                 requests_total: Some(self.requests),
                 queue_paused: self.paused,
                 storage_caught_up: !mock_storage_fail,
+                // 必备数据（SYST 等）：模拟的站点起来就是入好了的。
+                essential_verdict: "ready".into(),
+                essential_counts: Some(proto::EssentialCounts { total: 9, reached: 9, failed: 0, behind: 0 }),
                 ..Default::default()
             };
             self.apply_room(&mut health);
@@ -1782,7 +1797,7 @@ mod tests {
         assert_eq!(last.room_funnel, Some(RoomFunnel { candidates: 96, keyword_hits: 0, compliant: 0 }));
         assert_eq!(
             last.room_rule,
-            Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() })
+            Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-RM".into()], extract_rule: None, name_rule: Some(r"^[A-Z]\d{3}$".into()), name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() })
         );
         assert!(!last.room_busy());
         assert_eq!((r.state.as_str(), r.stage.as_str(), r.rooms, r.panels, r.libraries), ("succeeded", "done", Some(0), Some(0), None));

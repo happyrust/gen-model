@@ -3,13 +3,14 @@
 //! 每个控件都有读得出来的名字（AccessKit），agent-desktop 能按名字点。
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::DashApp;
-use crate::model::{JobKind, ReasonCode, Svc, SvcState};
+use crate::model::{JobKind, RS_FORWARD_MAJORS, RS_FORWARD_ROLES, ReasonCode, Svc, SvcState};
 use crate::ui::tokens::{Tokens, tnum};
 
 impl DashApp {
@@ -23,7 +24,7 @@ impl DashApp {
         let (incr_text, incr_color) = match incr {
             Some(true) => ("开 · 文件变了就处理", t.ink2),
             Some(false) => ("关 · 批次先攒着不处理", t.muted),
-            None => ("后端没在跑", t.muted),
+            None => (self.st.backend_down_label(), t.muted),
         };
         let generated = self.dbnums.iter().filter(|r| r.initialized).count();
         let gen_text = if generating {
@@ -41,31 +42,57 @@ impl DashApp {
         // 以它正常为开关、没起好时置灰并说原因，这时后端根路径另列「后端界面」；没启用 rs-server 还是后端自带的那份。
         let rs = snap.and_then(|s| s.svc(Svc::RsServer)).filter(|x| x.enabled && x.state != SvcState::Disabled && !urls.rs_server.is_empty());
         let via_rs = rs.is_some();
-        let (pui, pui_ok, pui_why) = match rs {
-            Some(x) if x.state == SvcState::Ok => (urls.rs_server.clone(), true, String::new()),
-            Some(x) => (urls.rs_server.clone(), false, rs_down_phrase(x.state, x.reason_code, x.pid)),
-            None => (urls.backend.clone(), svc_ok(Svc::Backend), String::new()),
+        let (pui_display, pui, pui_ok, pui_why) = match rs {
+            Some(x) if x.state == SvcState::Ok => (urls.rs_server.clone(), self.rs_server_open_url(&urls.rs_server), true, String::new()),
+            Some(x) => (urls.rs_server.clone(), urls.rs_server.clone(), false, rs_down_phrase(x.state, x.reason_code, x.pid)),
+            None => (urls.backend.clone(), urls.backend.clone(), svc_ok(Svc::Backend), String::new()),
         };
         let backend_ui = urls.backend.clone();
-        let link = |id: &'static str, title: &'static str, url: String, enabled: bool, why: &str| {
-            let u = url.clone();
+        let selected_tester = self.selected_rs_forward_user().cloned();
+        let has_tester = selected_tester.is_some();
+        let tester_label = match &selected_tester {
+            Some(u) => format!("测试人员：{}", u.display_label()),
+            None if !self.rs_forward_user.is_empty() => format!("测试人员：{}（未加载）", self.rs_forward_user),
+            None => "测试人员：不带人员".to_string(),
+        };
+        let major_label = RS_FORWARD_MAJORS
+            .iter()
+            .find(|(code, _)| *code == self.rs_forward_major)
+            .map(|(_, name)| *name)
+            .unwrap_or(&self.rs_forward_major);
+        let role_label = RS_FORWARD_ROLES
+            .iter()
+            .find(|(code, _)| *code == self.rs_forward_role)
+            .map(|(_, name)| *name)
+            .unwrap_or(&self.rs_forward_role);
+        let users_snapshot = self.rs_users.users.clone();
+        let cur_user_code = self.rs_forward_user.clone();
+        let cur_major = self.rs_forward_major.clone();
+        let cur_role = self.rs_forward_role.clone();
+        let tester_tip = if !self.rs_users.reason.is_empty() {
+            format!("{}（{}）", tester_label, self.rs_users.reason)
+        } else {
+            "选择 rs-server /forward 跳转携带的测试人员".to_string()
+        };
+        let weak = cx.entity().downgrade();
+        let link = |id: &'static str, title: &'static str, display_url: String, open_url: String, enabled: bool, why: &str| {
             let shown = if !enabled && !why.is_empty() {
                 why.to_string()
-            } else if url.is_empty() {
+            } else if display_url.is_empty() {
                 "—".to_string()
             } else {
-                url.trim_end_matches('/').to_string()
+                display_url.trim_end_matches('/').to_string()
             };
-            let tip = if why.is_empty() { format!("在浏览器里打开 {title}：{url}") } else { format!("{why}，起好后才能打开 {title}") };
+            let tip = if why.is_empty() { format!("在浏览器里打开 {title}：{open_url}") } else { format!("{why}，起好后才能打开 {title}") };
             Button::new(id)
                 .ghost()
                 .small()
                 .icon(IconName::ExternalLink)
                 .label(format!("{title}  {shown}"))
                 .accessibility_label(format!("打开 {title}"))
-                .disabled(!enabled || url.is_empty())
+                .disabled(!enabled || open_url.is_empty())
                 .when(self.hover_ui(), |b| b.tooltip(tip))
-                .on_click(move |_, _, cx| cx.open_url(&u))
+                .on_click(move |_, _, cx| cx.open_url(&open_url))
         };
         h_flex()
             .w_full()
@@ -96,9 +123,91 @@ impl DashApp {
             )
             .child(div().text_xs().text_color(if generating { t.accent } else { t.muted }).font_features(tnum()).whitespace_nowrap().child(gen_text))
             .child(div().flex_1())
-            .child(link("open-plant3d-web", "plant3d-web", p3d, svc_ok(Svc::Frontend), ""))
-            .child(link("open-plant-ui", "plant-ui", pui, pui_ok, &pui_why))
-            .when(via_rs, |this| this.child(link("open-backend-ui", "后端界面", backend_ui, svc_ok(Svc::Backend), "")))
+            .child(link("open-plant3d-web", "plant3d-web", p3d.clone(), p3d, svc_ok(Svc::Frontend), ""))
+            .when(via_rs, |this| {
+                let w_user = weak.clone();
+                let w_major = weak.clone();
+                let w_role = weak.clone();
+                let users = users_snapshot.clone();
+                let cur_u = cur_user_code.clone();
+                let cur_m = cur_major.clone();
+                let cur_r = cur_role.clone();
+                this.child(
+                    Button::new("rs-forward-user")
+                        .outline()
+                        .small()
+                        .label(tester_label.clone())
+                        .accessibility_label("选择 rs-server 测试人员")
+                        .when(self.hover_ui(), |b| b.tooltip(tester_tip.clone()))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let w_none = w_user.clone();
+                            let none_lbl = if cur_u.is_empty() { "✓ 不带人员" } else { "不带人员" };
+                            menu = menu.item(PopupMenuItem::new(none_lbl).on_click(move |_, _, cx| {
+                                let _ = w_none.update(cx, |app, cx| app.set_rs_forward_user(String::new(), cx));
+                            }));
+                            if !users.is_empty() {
+                                menu = menu.separator();
+                            }
+                            for u in &users {
+                                let code = u.code.clone();
+                                let w = w_user.clone();
+                                let mark = if cur_u == u.code { "✓ " } else { "" };
+                                menu = menu.item(PopupMenuItem::new(format!("{mark}{}", u.display_label())).on_click(move |_, _, cx| {
+                                    let c = code.clone();
+                                    let _ = w.update(cx, |app, cx| app.set_rs_forward_user(c, cx));
+                                }));
+                            }
+                            let w_ref = w_user.clone();
+                            menu.separator().item(PopupMenuItem::new("刷新人员列表").icon(IconName::RefreshCw).on_click(move |_, _, cx| {
+                                let _ = w_ref.update(cx, |app, cx| app.refresh_rs_forward_users(cx));
+                            }))
+                        }),
+                )
+                .child(
+                    Button::new("rs-forward-major")
+                        .outline()
+                        .small()
+                        .label(format!("专业：{major_label}"))
+                        .accessibility_label("选择 rs-server 测试专业")
+                        .disabled(!has_tester)
+                        .when(self.hover_ui(), |b| b.tooltip("选择 /forward 携带的专业"))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (code, name) in RS_FORWARD_MAJORS {
+                                let c = (*code).to_string();
+                                let w = w_major.clone();
+                                let mark = if cur_m == *code { "✓ " } else { "" };
+                                menu = menu.item(PopupMenuItem::new(format!("{mark}{name} ({code})")).on_click(move |_, _, cx| {
+                                    let val = c.clone();
+                                    let _ = w.update(cx, |app, cx| app.set_rs_forward_major(val, cx));
+                                }));
+                            }
+                            menu
+                        }),
+                )
+                .child(
+                    Button::new("rs-forward-role")
+                        .outline()
+                        .small()
+                        .label(format!("角色：{role_label}"))
+                        .accessibility_label("选择 rs-server 测试角色")
+                        .disabled(!has_tester)
+                        .when(self.hover_ui(), |b| b.tooltip("选择 /forward 携带的角色"))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (code, name) in RS_FORWARD_ROLES {
+                                let c = (*code).to_string();
+                                let w = w_role.clone();
+                                let mark = if cur_r == *code { "✓ " } else { "" };
+                                menu = menu.item(PopupMenuItem::new(format!("{mark}{name}")).on_click(move |_, _, cx| {
+                                    let val = c.clone();
+                                    let _ = w.update(cx, |app, cx| app.set_rs_forward_role(val, cx));
+                                }));
+                            }
+                            menu
+                        }),
+                )
+            })
+            .child(link("open-plant-ui", "plant-ui", pui_display, pui, pui_ok, &pui_why))
+            .when(via_rs, |this| this.child(link("open-backend-ui", "后端界面", backend_ui.clone(), backend_ui, svc_ok(Svc::Backend), "")))
             .when(!self.driver.is_real(), |this| {
                 this.child(h_flex().gap_1().items_center().text_xs().text_color(t.muted).child(Icon::new(IconName::Info).size_3p5()).child("模拟数据"))
             })

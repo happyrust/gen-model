@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     按名对拍两份 rvm_verify import 快照，并按 rvm-truth.json 里登记的预期判定一条腿的 RVM 真值是否自洽。
 
@@ -32,12 +32,17 @@ param(
     [string]$Leg = '',
     # 导出根（RVM 路径里不带前导斜杠的那一段名字之前的部分都会被剥掉）
     [string]$Root = '/AIOS-SUITE-8000',
+    [string]$SiteOriginMm = '0,0,0',
     [double]$ToleranceMm = 1.0,
     [string]$Report = '',
+    [switch]$DelegateBlind,
     [switch]$Quiet
 )
 
 $ErrorActionPreference = 'Stop'
+$originTokens = @($SiteOriginMm -split '[,;\s]+' | Where-Object { $_ -ne '' })
+if ($originTokens.Count -ne 3) { throw "-SiteOriginMm 必须是 3 个毫米数（如 '500000,500000,0'），实得 '$SiteOriginMm'" }
+[double[]]$siteOriginVec = @([double]$originTokens[0], [double]$originTokens[1], [double]$originTokens[2])
 
 function Read-Json([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "文件不存在：$Path" }
@@ -45,7 +50,7 @@ function Read-Json([string]$Path) {
 }
 
 # 快照 → 哈希表：相对键 → @{ aabb = double[6]; path = 原路径 }
-function Get-GeometryMembers($Snapshot, [string]$RootName) {
+function Get-GeometryMembers($Snapshot, [string]$RootName, [double[]]$OriginMm) {
     $map = [ordered]@{}
     foreach ($m in @($Snapshot.members)) {
         if ($null -eq $m.aabb_world_mm) { continue }
@@ -53,12 +58,16 @@ function Get-GeometryMembers($Snapshot, [string]$RootName) {
         $marker = "/$RootName/"
         $idx = $path.IndexOf($marker)
         if ($idx -lt 0) {
-            # 导出根自己或根之外的祖先：不参与对拍（SITE / ZONE 本身没有几何）
             continue
         }
         $key = $path.Substring($idx + $marker.Length)
         if ($map.Contains($key)) { throw "快照里同一相对路径出现两次：$key（$path）——按名对拍失去唯一性" }
-        $map[$key] = @{ aabb = @($m.aabb_world_mm | ForEach-Object { [double]$_ }); path = $path }
+        $raw = @($m.aabb_world_mm | ForEach-Object { [double]$_ })
+        $shifted = @(
+            ($raw[0] - $OriginMm[0]), ($raw[1] - $OriginMm[1]), ($raw[2] - $OriginMm[2]),
+            ($raw[3] - $OriginMm[0]), ($raw[4] - $OriginMm[1]), ($raw[5] - $OriginMm[2])
+        )
+        $map[$key] = @{ aabb = $shifted; path = $path }
     }
     return $map
 }
@@ -124,8 +133,8 @@ function Format-Vec($v) {
 $beforeSnap = Read-Json $Before
 $afterSnap = Read-Json $After
 $rootName = $Root.TrimStart('/')
-$beforeMembers = Get-GeometryMembers $beforeSnap $rootName
-$afterMembers = Get-GeometryMembers $afterSnap $rootName
+$beforeMembers = Get-GeometryMembers $beforeSnap $rootName $siteOriginVec
+$afterMembers = Get-GeometryMembers $afterSnap $rootName $siteOriginVec
 
 $expect = $null
 $truthModel = $null
@@ -323,6 +332,7 @@ if ($expect) {
         $levels = @($findings | ForEach-Object { $_.level })
         if ($levels -contains 'fail') { $verdict = 'fail' }
         elseif ($levels -contains 'calibrate') { $verdict = 'calibrate' }
+        elseif ($DelegateBlind -and $isBlind) { $verdict = 'blind_delegated' }
         else { $verdict = 'pass' }
     }
 }
@@ -333,6 +343,7 @@ $result = [ordered]@{
     after = (Resolve-Path -LiteralPath $After).Path
     leg = $Leg
     root = $Root
+    site_origin_mm = @($siteOriginVec)
     tolerance_mm = $ToleranceMm
     verdict = $verdict
     counts = [ordered]@{ before = $beforeMembers.Count; after = $afterMembers.Count; added = $added.Count; removed = $removed.Count; moved = $moved.Count; resized = $resized.Count; unchanged = $unchanged.Count }

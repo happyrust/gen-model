@@ -1,0 +1,17 @@
+-- 登记: 名称口径用例 8b 的 restore | 语义: 删掉 apply 建的 /Copy-of-{{RUN_PREFIX_STEM}}-EQ-B
+-- expected_net: cancelled | apply 搭档: name_keyed/copyof_equi_apply.mac
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-NK-COPYOF-EQUI-RESTORE-ALIVE
+{{RUN_PREFIX}}-8000-Z
+Q REF
+Q NAME
+VAR !t COLLECT ALL EQUIPMENT WITH (NAME EQ '/Copy-of-{{RUN_PREFIX_STEM}}-EQ-B') FOR CE
+DO !e VALUES !t
+  !!CE = !e.dbref()
+  Q REF
+  Q NAME
+  DELETE EQUI
+ENDDO
+SAVEWORK 'AIOS suite name_keyed/copyof_equi restore: Copy-of EQUI deleted'
+$P PORTABLE-CASE-NK-COPYOF-EQUI-RESTORE-DONE
+ALPHA LOG END

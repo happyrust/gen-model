@@ -1,0 +1,103 @@
+import { mount } from '@vue/test-utils';
+import { createPinia, setActivePinia } from 'pinia';
+import { defineComponent, h, nextTick } from 'vue';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import FooterBar from '../../src/components/layout/FooterBar.vue';
+import TopHeader from '../../src/components/layout/TopHeader.vue';
+import ChangelogModal from '../../src/modals/ChangelogModal.vue';
+import { CHANGELOG_RELEASES, extractLiveBadges, filterChangelogReleases } from '../../src/stores/changelogModel';
+import { useStatusStore } from '../../src/stores/statusStore';
+import { useUiStore } from '../../src/stores/uiStore';
+
+describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+  afterEach(() => {
+    document.body.replaceChildren();
+  });
+
+  it('extractLiveBadges 能从站点状态提取实时版本号并判断是否对齐最新基线', () => {
+    const disconnected = extractLiveBadges(null);
+    expect(disconnected.every((b) => b.current === '—' && !b.upToDate)).toBe(true);
+
+    const live = extractLiveBadges({
+      schema: 1,
+      agent_version: '0.1.15',
+      stack: { version: '0.5.6', root: '/opt/plant-stack' },
+      services: [
+        { name: 'backend', state: 'ok', version: '0.1.63+gabcdef123456' },
+        { name: 'frontend', state: 'ok', version: 'plant3d-web 0.2.14（nginx）' },
+        { name: 'rs_server', enabled: false, state: 'disabled', version: '' }
+      ]
+    });
+    const byComp = Object.fromEntries(live.map((b) => [b.comp, `${b.current}:${b.upToDate}`]));
+    expect(byComp['deploy-dash']).toBe('0.1.15:true');
+    expect(byComp.backend).toBe('0.1.63:true');
+    expect(byComp.stack).toBe('0.5.6:true');
+    expect(byComp.frontend).toBe('0.2.14:true');
+    expect(byComp['rs-server']).toBe('未启用:false');
+  });
+
+  it('filterChangelogReleases 支持按组件与关键字组合过滤', () => {
+    const onlyStack = filterChangelogReleases(CHANGELOG_RELEASES, 'stack', '');
+    expect(onlyStack.length).toBeGreaterThan(0);
+    expect(onlyStack.every((r) => r.sections.every((s) => s.comp === 'stack'))).toBe(true);
+
+    const byKeyword = filterChangelogReleases(CHANGELOG_RELEASES, 'all', '0.1.58');
+    expect(byKeyword.length).toBe(1);
+    expect(byKeyword[0].tag).toContain('0.1.58');
+
+    const none = filterChangelogReleases(CHANGELOG_RELEASES, 'all', '__nonexistent_keyword_xyz__');
+    expect(none.length).toBe(0);
+  });
+
+  it('顶栏与页脚「更新日志」按钮可打开弹窗，支持筛选、搜索与关闭', async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const ui = useUiStore();
+    const status = useStatusStore();
+    status.lastStatus = {
+      schema: 1,
+      agent_version: '0.1.15',
+      stack: { version: '0.5.6', root: '/data/stack' },
+      services: [{ name: 'backend', state: 'ok', version: '0.1.63' }]
+    };
+
+    const Shell = defineComponent({
+      render: () => h('div', [h(TopHeader), h(FooterBar), h(ChangelogModal)])
+    });
+    const w = mount(Shell, { attachTo: document.body, global: { plugins: [pinia] } });
+
+    expect(w.find('#changelog-modal').classes()).toContain('hidden');
+
+    await w.find('#btn-changelog').trigger('click');
+    await nextTick();
+    expect(w.find('#changelog-modal').classes()).not.toContain('hidden');
+    expect(w.find('#changelog-modal').text()).toContain('0.1.63');
+    expect(w.find('#changelog-modal').text()).toContain('0.1.15');
+
+    await w.find('[data-cl-comp="backend"]').trigger('click');
+    await nextTick();
+    expect(w.find('#changelog-list').text()).toContain('aios-database');
+
+    await w.find('#changelog-search').setValue('不存在的词条999');
+    await nextTick();
+    expect(w.find('#changelog-empty').exists()).toBe(true);
+
+    await w.find('#changelog-search').setValue('');
+    await w.find('[data-cl-comp="all"]').trigger('click');
+    await nextTick();
+    expect(w.find('#changelog-list').exists()).toBe(true);
+
+    ui.hideModal('changelog-modal');
+    await nextTick();
+    expect(w.find('#changelog-modal').classes()).toContain('hidden');
+
+    await w.find('#btn-foot-changelog').trigger('click');
+    await nextTick();
+    expect(w.find('#changelog-modal').classes()).not.toContain('hidden');
+
+    w.unmount();
+  });
+});

@@ -1,0 +1,12 @@
+-- restore 搭档: ida_gaps/cmpf_cofi_move_apply.mac | 西移 500 mm 复原容器 STRU FLR-ST
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-CMPF-COFI-MOVE-RESTORE-ALIVE
+{{RUN_PREFIX}}-T5-P6-FLR-ST
+Q REF
+Q NAME
+Q POS WRT /*
+BY W 500 WRT /*
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/cmpf_cofi_move restore: STRU FLR-ST BY W 500'
+$P PORTABLE-CASE-T5-CMPF-COFI-MOVE-RESTORE-DONE
+ALPHA LOG END

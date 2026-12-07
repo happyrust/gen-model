@@ -1,0 +1,18 @@
+-- 登记: D3-stwall-fitt-zdis（CT-D3 / CT-A4；Wave 1 FITTING_HOST_CUTTERS (FITT, STWALL)）
+-- 语义: 仅修改 STWALL 名下成员配件 FITT1（TMPL->NBOX 模板负体）沿墙位置 ZDIS（1200 -> 1800），验证直墙开孔重算。
+-- expected_net: modified | restore 搭档: ida_gaps/stwall_fitt_zdis_restore.mac | 前置: ida_gaps/setup_p6.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-STWALL-FITT-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P6-FITT1
+Q REF
+Q NAME
+Q TYPE
+Q ZDIS
+ZDIS 1800
+Q ZDIS
+{{RUN_PREFIX}}-T5-P6-STW1
+Q REF
+Q NAME
+SAVEWORK 'AIOS suite T5 ida_gaps/stwall_fitt_zdis apply: FITT1 ZDIS 1200 -> 1800'
+$P PORTABLE-CASE-T5-STWALL-FITT-APPLY-DONE
+ALPHA LOG END

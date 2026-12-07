@@ -37,13 +37,13 @@
 2. **Given** 一行没有 `booled_id`，**When** 平表读取行，**Then** insts 原样返回 `insts_flat`，`has_neg = false`，三分法兜底行为不变。
 3. **Given** 库中旧行缺 `has_neg` 可投影的任何字段组合，**When** 平表读取行，**Then** 反序列化不失败（`#[serde(default)]`）。
 
-### User Story 3 - 双引擎产出同形态（Priority: P2）
+### User Story 3 - 布尔成品行字段齐全（Priority: P2）
 
-作为增量链路维护者，我希望 Manifold 与 OCC 布尔成功后写出的 inst_relate 行形态一致（`booled_id` / `booled` / `insts_flat` 三字段等价），使按 `booled` 过滤的人工排查与后续工具不因引擎不同而分叉。
+作为增量链路维护者，我希望 Manifold 布尔成功后写出的 inst_relate 行带齐 `booled_id` / `booled` / `insts_flat` 三字段，使按 `booled` 过滤的人工排查与后续工具不漏行。
 
 **Acceptance Scenarios**:
 
-1. **Given** Manifold 布尔成功，**When** 落库语句执行，**Then** 行带 `booled = true`，与 OCC 路径等价。
+1. **Given** Manifold 布尔成功，**When** 落库语句执行，**Then** 行带 `booled = true`。
 
 ### Edge Cases
 
@@ -60,7 +60,7 @@
 - **FR-002**: 修复段 MUST 复用清扫既有的两个挂点（启动序列 + worker 空闲轮脏位门控），不引入新的触发机制或队列 action。
 - **FR-003**: 修复段 MUST 不触碰无 `booled_id` 的行；正体行的 `insts_flat` 修复前后逐字节一致。
 - **FR-004**: `query_insts_flat` MUST 在 SQL 投影内优先 `booled_id`（`IF booled_id != NONE THEN [{ geo_hash: booled_id }] ELSE insts_flat END`）并投影 `booled_id != NONE AS has_neg`，使平表读与 slim / insts / zone 同语义；三分法兜底不变。
-- **FR-005**: Manifold 布尔成功路径 MUST 写 `booled = true`，与 OCC 等价。
+- **FR-005**: Manifold 布尔成功路径 MUST 写 `booled = true`。
 - **FR-006**: `booled_id` 为空串或字面 `'none'` 的脏值 MUST 当缺失处理，禁止把坏值写进 `insts_flat`；此类行的存在 MUST 可见（日志计数或证据查询），不得静默。
 - **FR-007**: 修复段 MUST 走持久层非 journal 路径（与既有清扫同族），不进暂存窗口、不推水位。
 - **FR-008**: 回归测试 MUST 在恢复旧写法（删掉修复段、或平表读退回原样信任 `insts_flat`）后变红。

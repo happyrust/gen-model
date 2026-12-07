@@ -1,0 +1,16 @@
+[package]
+name = "aios-db-hex"
+version = "0.1.0"
+edition = "2024"
+description = "Offline E3D binary DB hex forensic dump, CRC-8 verification, and xxd formatting"
+
+[dependencies]
+crc = "3.3.0"
+pretty-hex = "0.4.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
+tempfile = { workspace = true }

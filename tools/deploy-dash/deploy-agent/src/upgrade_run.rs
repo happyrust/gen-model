@@ -86,6 +86,10 @@ pub trait Env {
     fn mock_fail_step(&self) -> Option<&str> {
         None
     }
+    /// 换文件前停掉本机的协同 broker，不改它「想不想跑」。没在跑就什么都不做。
+    fn quiesce_broker(&self) {}
+    /// 文件落定之后：上次是要跑着的，就再拉起。
+    fn resume_broker(&self) {}
 }
 
 /// 检查的结论。
@@ -302,6 +306,8 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     }
 
     // ── 4. 换文件 ──
+    // broker 跟服务不是一路，但换文件会换到 bin\mosquitto：先停进程，换完再按 desired 拉起。
+    env.quiesce_broker();
     let swap: Result<u32, String> = if p.kind == proto::JobKindName::Rollback {
         do_rollback(p, env, &mut lines)
     } else {
@@ -311,6 +317,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         Ok(n) => n,
         Err(msg) => {
             if p.kind == proto::JobKindName::Rollback {
+                env.resume_broker();
                 let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: msg.clone(), ..Default::default() });
                 if services_running {
                     let _ = restart_and_check(p, env, &mut lines);
@@ -328,6 +335,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             }
             // 换文件中途失败：先换回
             let (restored, errs) = apply::rollback(&p.root, &applied);
+            env.resume_broker();
             if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: msg.clone(), ..Default::default() }) {
                 say(env, &mut lines, format!("写日志失败（rollback_begin）：{e}"));
             }
@@ -372,6 +380,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         say(env, &mut lines, format!("写日志失败（swapped）：{e}"));
     }
     say(env, &mut lines, format!("文件换完：新增 {added}、替换 {replaced}、删除 {deleted}"));
+    env.resume_broker();
 
     // ── 5. 起 ──
     if needs_stop && services_running {
@@ -605,7 +614,9 @@ fn rollback_and_report(
 ) -> Outcome {
     env.line(&why);
     lines.push(why.clone());
+    env.quiesce_broker();
     let (restored, errs) = apply::rollback(&p.root, &applied);
+    env.resume_broker();
     let _ = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: why.clone(), ..Default::default() });
     let restore_ok = errs.is_empty();
     let mut recover_ok = restore_ok;
@@ -757,6 +768,10 @@ fn busy_reason(busy: &stack_cli::BusyCheck) -> String {
 /// 检查：每个启用的服务都在跑且 `ok`，后端自报健康 `ok`，库版本对得上。
 ///
 /// 「连续两份」用 `check_secs` 里的两次采样实现（间隔 3 秒），不依赖面板的节奏。
+///
+/// 必备数据（SYST 等，ADR-110）：后端每次启动都要先把它们入到文件的最新会话。后端报了这一格、结论还是「在入库」时
+/// 不判——健康状态说的还不是最后的样子，接着等；结论是「没有全部入库」时不算通过，原因用后端给的那一句。老后端
+/// 不报这一格，照原来的判。
 fn check_services(p: &Plan, env: &dyn Env, expect_running: bool) -> Check {
     if !expect_running {
         return Check::Ok;
@@ -764,13 +779,27 @@ fn check_services(p: &Plan, env: &dyn Env, expect_running: bool) -> Check {
     let deadline = Instant::now() + Duration::from_secs(p.check_secs.max(1) as u64);
     let mut last_why = String::new();
     let mut stable = 0;
+    let mut logged_essential_skip = false;
     loop {
         if let Some(s) = env.snapshot() {
             let bad: Vec<String> = s.services.iter().filter(|sv| sv.enabled && sv.state != proto::SvcState::Ok).map(|sv| format!("{}（{:?}）", sv.svc.title(), sv.state)).collect();
             let backend = s.backend.as_ref();
-            let backend_ok = backend.map(|b| b.status == "ok").unwrap_or(false);
+            let essential_loading = backend.is_some_and(|b| b.essential_loading());
+            let essential_failed = backend.is_some_and(|b| b.essential_failed());
+            let only_essential_degraded = essential_failed
+                && backend.is_some_and(|b| {
+                    b.status == "degraded"
+                        && b.degraded_sections.is_empty()
+                        && (b.mdb_closure_status.is_empty() || b.mdb_closure_status == "ok")
+                });
+            let backend_ok = backend.is_some_and(|b| b.status == "ok" || only_essential_degraded);
             let storage_ok = backend.map(|b| b.storage_caught_up).unwrap_or(true);
-            if bad.is_empty() && backend_ok && storage_ok {
+            if essential_failed && !logged_essential_skip {
+                let reason = backend.map(|b| b.essential_reason.as_str()).filter(|r| !r.is_empty()).unwrap_or("后端没有给出原因");
+                env.line(&format!("⚠ 必备数据部分入库失败（已跳过并记录日志，不阻断部署）：{reason}"));
+                logged_essential_skip = true;
+            }
+            if bad.is_empty() && backend_ok && storage_ok && !essential_loading {
                 stable += 1;
                 if stable >= 2 {
                     return Check::Ok;
@@ -779,6 +808,8 @@ fn check_services(p: &Plan, env: &dyn Env, expect_running: bool) -> Check {
                 stable = 0;
                 last_why = if !bad.is_empty() {
                     format!("{} 没起来", bad.join("、"))
+                } else if essential_loading {
+                    "必备数据（SYST 等）还在入库，没等到结论".into()
                 } else if !backend_ok {
                     format!("后端自报健康是 {}", backend.map(|b| b.status.as_str()).unwrap_or("（没有）"))
                 } else {
@@ -857,7 +888,8 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
         let kind = applied.kind();
         let first = lines.first().cloned().unwrap_or_default();
         if kind == proto::JobKindName::Rollback.as_str() {
-            // 换回做到一半：接着做完，不往回走
+            // 换回做到一半：接着做完，不往回走。先停 broker，免得换文件时 exe 被占着。
+            env.quiesce_broker();
             let (restored, errs) = if let Some(prev) = apply::last_committed_upgrade(root) {
                 let res = apply::rollback(root, &prev);
                 if res.1.is_empty() {
@@ -867,6 +899,7 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
             } else {
                 apply::rollback(root, &applied)
             };
+            env.resume_broker();
             let ok = errs.is_empty();
             let _ = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok, ..Default::default() });
             let msg = format!(
@@ -889,8 +922,10 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
             out.push(report);
             continue;
         }
-        // 升级做到一半：换回、恢复服务
+        // 升级做到一半：换回、恢复服务。broker 同样先停再按 desired 拉起。
+        env.quiesce_broker();
         let (restored, errs) = apply::rollback(root, &applied);
+        env.resume_broker();
         let _ = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: "代理中途退出".into(), ..Default::default() });
         let restore_ok = errs.is_empty();
         let mut recover_ok = restore_ok;
@@ -1541,6 +1576,85 @@ mod tests {
         assert!(hist.contains("\"failed_step\":\"down\""), "{hist}");
         // 日志收了尾：代理重启以后不会把它当成没做完的升级再处理一遍
         assert!(recover(&root, &env).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 快照一份一份地给（最后一份一直重复）：用来表达「后端起来以后必备数据先是在入库，过一会儿才出结论」。
+    struct SeqEnv {
+        snaps: RefCell<Vec<StackState>>,
+        asked: RefCell<usize>,
+    }
+
+    impl SeqEnv {
+        fn new(snaps: Vec<StackState>) -> SeqEnv {
+            SeqEnv { snaps: RefCell::new(snaps), asked: RefCell::new(0) }
+        }
+    }
+
+    impl Env for SeqEnv {
+        fn snapshot(&self) -> Option<StackState> {
+            *self.asked.borrow_mut() += 1;
+            let mut snaps = self.snaps.borrow_mut();
+            if snaps.len() > 1 { Some(snaps.remove(0)) } else { snaps.first().cloned() }
+        }
+        fn stack(&self, _args: &[&str], _on_line: &mut dyn FnMut(&str)) -> anyhow::Result<stack_cli::StackRun> {
+            Ok(stack_cli::StackRun { code: 0, lines: Vec::new() })
+        }
+        fn set_increments(&self, _on: bool) -> Option<bool> {
+            Some(true)
+        }
+        fn line(&self, _text: &str) {}
+        fn sleep(&self, _d: Duration) {}
+    }
+
+    /// 同一份快照，后端报了必备数据的结论。
+    fn essential(mut s: StackState, verdict: &str, reason: &str) -> StackState {
+        let b = s.backend.as_mut().unwrap();
+        b.essential_verdict = verdict.into();
+        b.essential_reason = reason.into();
+        s
+    }
+
+    /// ADR-110：后端每次启动都要先把必备数据（SYST 等）入到文件的最新会话。升级换完文件起服务以后的检查：后端报「还在
+    /// 入库」时不判、接着等（哪怕健康状态已经是 ok），等到结论是「已入库」才数稳定的那两份；一直在入库到时限，说清是
+    /// 没等到结论；结论是「没有全部入库」不算通过，原因用后端给的那一句。老后端不报这一格，照原来的判。
+    #[test]
+    fn check_waits_for_the_essential_data_verdict_and_fails_when_it_did_not_load() {
+        let root = temp_root("essential-check");
+        let mut p = plan(&root, &[], proto::JobKindName::Upgrade);
+        p.check_secs = 1;
+        let ok = || snap(healthy(), "ok", true, 5);
+
+        // 先是在入库（健康状态已经是 ok），第三份起入好了：要等到入好以后的两份才算过。
+        let env = SeqEnv::new(vec![essential(ok(), "loading", "还在入库：SYST 8191（running）"), essential(ok(), "loading", ""), essential(ok(), "ready", "")]);
+        assert_eq!(check_services(&p, &env, true), Check::Ok);
+        assert_eq!(*env.asked.borrow(), 4, "两份在入库的不算数，入好以后再数两份");
+
+        // 一直在入库：等到时限，不算过，说清是没等到结论。
+        let env = SeqEnv::new(vec![essential(ok(), "loading", "还在入库：SYST 8191（running）")]);
+        match check_services(&p, &env, true) {
+            Check::Unhealthy(why) => assert!(why.contains("必备数据") && why.contains("还在入库"), "{why}"),
+            other => panic!("还在入库不该算过: {other:?}"),
+        }
+        assert!(*env.asked.borrow() > 2, "是等到时限的，不是一问就回");
+
+        // 没有全部入库：跳过并记录日志，不阻断部署（即便老后端因此标成 degraded 也不回退）；如果另有别的降级项仍不放过。
+        let failed = essential(snap(healthy(), "degraded", true, 5), "failed", "DICT 5100：入库失败 3 次，已停止自动重试：文件被占用");
+        assert_eq!(check_services(&p, &SeqEnv::new(vec![failed]), true), Check::Ok);
+        assert_eq!(check_services(&p, &SeqEnv::new(vec![essential(ok(), "failed", "")]), true), Check::Ok);
+
+        let mut other_degraded = essential(snap(healthy(), "degraded", true, 5), "failed", "DICT 5100：文件被占用");
+        other_degraded.backend.as_mut().unwrap().degraded_sections.push("dbnum_consistency".into());
+        match check_services(&p, &SeqEnv::new(vec![other_degraded]), true) {
+            Check::Unhealthy(why) => assert!(why.contains("degraded"), "{why}"),
+            other => panic!("另有别的降级项时仍不应通过: {other:?}"),
+        }
+
+        // 老后端不报这一格、读透形态报 off：照原来的判，两份 ok 就过。
+        let env = SeqEnv::new(vec![ok()]);
+        assert_eq!(check_services(&p, &env, true), Check::Ok);
+        assert_eq!(*env.asked.borrow(), 2);
+        assert_eq!(check_services(&p, &SeqEnv::new(vec![essential(ok(), "off", "读透形态不入库")]), true), Check::Ok);
         let _ = std::fs::remove_dir_all(&root);
     }
 

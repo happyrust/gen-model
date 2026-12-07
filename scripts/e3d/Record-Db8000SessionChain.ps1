@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     阶段二录制：在真实 E3D 上按案例清单逐条造变更，产出 recording.json 供
     `db_session_fixture pack` 打成便携夹具。
@@ -22,9 +22,9 @@
     假设是整套切割机制的地基，压缩过的文件切不出历史。
 
 .EXAMPLE
-    powershell -File scripts\e3d\Record-Db8000SessionChain.ps1 `
-      -TargetDbFile 'D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams8000_0001' `
-      -ProjectDir  'D:\AVEVA\Projects\E3D3.1\AvevaMarineSample'
+    pwsh -File scripts\e3d\Record-Db8000SessionChain.ps1 `
+      -TargetDbFile 'E:\reverse\e3d\isolated\AvevaMarineSample\ams000\ams8000_0001' `
+      -ProjectDir  'E:\reverse\e3d\isolated\AvevaMarineSample'
 #>
 [CmdletBinding()]
 param(
@@ -36,11 +36,13 @@ param(
     [string]$E3dProject = 'AMS',
     [string]$E3dLogin = 'SYSTEM/XXXXXX',
     [string]$E3dMdb = '/ALL',
+    [string]$ForbiddenSource = 'D:\AVEVA\Projects\E3D3.1',
     # 只审宏与前置校验，不登录 E3D、不改库。开生产空窗之前先跑这一档。
     [switch]$CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'LinkageE3dCommon.ps1')
 # 本脚本在 scripts/e3d/ 下，比 scripts/ 里的编排脚本多一层。
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location $repo
@@ -157,8 +159,12 @@ try {
     }
     Write-Host "  宏纪律通过：$($macroPaths.Count) 条腿 / $($manifest.cases.Count) 个案例"
 
-    cargo build --bin l3_suite --bin db_session_fixture `
-        --no-default-features --features "ws,gen_model,manifold,project_hd,http_api"
+    if (-not $CheckOnly) {
+        $ProjectDir = Assert-IsolatedProjectDir -ProjectDir $ProjectDir -ForbiddenSource $ForbiddenSource -ScriptName 'Record-Db8000SessionChain.ps1'
+        $TargetDbFile = Assert-IsolatedDbFile -DbFile $TargetDbFile -ForbiddenSource $ForbiddenSource -ScriptName 'Record-Db8000SessionChain.ps1'
+    }
+
+    cargo build -p aios-probes --bin l3_suite --bin db_session_fixture
     Assert-Ok 'cargo build'
 
     $baseline = Get-Sesno

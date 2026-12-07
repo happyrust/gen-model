@@ -1,20 +1,7 @@
 //! 直写版崩溃重放对拍（ADR-056 实施约束 3 / spec 035 T171，R1）。
-//!
 //! 接替 `staging/parity.rs` 里随 kv-mem 暂存退役的三条「写回前零落盘」用例：暂存路径
 //! 靶的是「写回之前持久层不得变」，直写路径没有这个不变量——它靶的是 **ADR-001 的
-//! 另一半**：窗口语句批分块提交（`persist_transaction_batches`），任一块之后进程 kill，
-//! 水位没动、恢复记录还在，重启后 `apply_one` 按持久化的固定区间**整窗口重放**，终态必须
-//! 与一次成功逐表相等。块内原子，所以「块边界」是崩溃能落在的全部位置；本文件把每一个
-//! 边界都停一次再重放，与干净一次跑的数据面快照逐表比较。
-//!
-//! 窗口是合成的（不读 .dat 文件），但语句全部来自**真实渲染**：生产路
-//! （`IncrementPipeline::terminal_persist_batches` → `element_batch` 批量先删后插，
 //! plan 2026-09-06 §3 D2）与兼容路（`render_persist_statements` → old-pdms-io `to_surql` /
-//! `to_modify_surql`）各对拍一遍；分块来自真实分块、收口使用真实 `render_finalize_tail`：
-//! 对拍的是生产写法，不是测试自己拼的 SQL。语句形态覆盖 Add（含 refno 复用的边清理）、
-//! Modified（属性修改 / 置空 + children）、删除（生产路落墓碑、兼容路软删）。
-//!
-//! 载体与快照助手在 `table_parity`；P3 删暂存目录时本文件与它都不动。
 
 #![cfg(test)]
 
@@ -26,9 +13,7 @@ use aios_core::{NamedAttrValue, RefU64, RefU64Vec, RefnoEnum};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::increment_pipeline::{
-    IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches,
-};
+use crate::data_interface::increment_pipeline::{ IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches, };
 use crate::data_interface::increment_tail::render_finalize_tail;
 use crate::data_interface::model_update_plan::ModelUpdatePlan;
 use crate::data_interface::table_parity::{
@@ -45,9 +30,7 @@ const BASE_SESNO: i32 = 41;
 const START_SESNO: u32 = 42;
 const END_SESNO: i32 = 43;
 
-fn refu(n: u64) -> RefU64 {
-    RefU64((4000000001u64 << 32) | n)
-}
+fn refu(n: u64) -> RefU64 { RefU64((4000000001u64 << 32) | n) }
 
 /// 窗口前的世界与窗口里要动的元素。
 struct Fixture {
@@ -76,12 +59,9 @@ fn fixture() -> Fixture {
     }
 }
 
-fn pe(refno: RefU64) -> String {
-    RefnoEnum::from(refno).to_pe_key()
-}
+fn pe(refno: RefU64) -> String { RefnoEnum::from(refno).to_pe_key() }
 
 /// 窗口前持久态 + 水位 + 任务开工时落下的写入标记（`writing{BASE_SESNO, END_SESNO}`，
-/// ADR-072 D1：崩溃后靠它决定退到哪一版再重跑）。
 fn base_statements(f: &Fixture) -> Vec<String> {
     let (site, equi, gone, reused, stale_child) = (
         pe(f.site),
@@ -92,19 +72,11 @@ fn base_statements(f: &Fixture) -> Vec<String> {
     );
     let (site_id, equi_id, gone_id, reused_id) = (f.site, f.equi, f.gone, f.reused);
     vec![
-        format!(
-            "UPSERT {site} CONTENT {{ noun: 'SITE', deleted: false, refno: SITE:⟨{site_id}⟩ }};"
-        ),
+        format!("UPSERT {site} CONTENT {{ noun: 'SITE', deleted: false, refno: SITE:⟨{site_id}⟩ }};"),
         format!("UPSERT SITE:⟨{site_id}⟩ CONTENT {{ TYPE: 'SITE', NAME: '/RP-SITE' }};"),
-        format!(
-            "UPSERT {equi} CONTENT {{ noun: 'EQUI', deleted: false, owner: {site}, refno: EQUI:⟨{equi_id}⟩ }};"
-        ),
-        format!(
-            "UPSERT EQUI:⟨{equi_id}⟩ CONTENT {{ TYPE: 'EQUI', NAME: '/RP-EQUI', PURP: 'old-purpose' }};"
-        ),
-        format!(
-            "UPSERT {gone} CONTENT {{ noun: 'BOX', deleted: false, owner: {equi}, refno: BOX:⟨{gone_id}⟩ }};"
-        ),
+        format!("UPSERT {equi} CONTENT {{ noun: 'EQUI', deleted: false, owner: {site}, refno: EQUI:⟨{equi_id}⟩ }};"),
+        format!("UPSERT EQUI:⟨{equi_id}⟩ CONTENT {{ TYPE: 'EQUI', NAME: '/RP-EQUI', PURP: 'old-purpose' }};"),
+        format!("UPSERT {gone} CONTENT {{ noun: 'BOX', deleted: false, owner: {equi}, refno: BOX:⟨{gone_id}⟩ }};"),
         format!("UPSERT BOX:⟨{gone_id}⟩ CONTENT {{ TYPE: 'BOX', NAME: '/RP-GONE' }};"),
         format!(
             "UPSERT {reused} CONTENT {{ noun: 'NOZZ', deleted: false, owner: {equi}, refno: NOZZ:⟨{reused_id}⟩ }};"
@@ -130,7 +102,6 @@ fn add(refno: RefU64, owner: RefU64, noun: &str, name: &str, sesno: u32) -> EleO
     ele.refno = refno;
     ele.owner = owner;
     // 渲染器（NamedAttrMap::pe / gen_sur_json）的 id、refno、owner 全部取自属性映射的
-    // REFNO / OWNER 属性而非 EleData 字段——缺 REFNO 会渲染出 id 冲突语句。
     let map = &mut ele.whole_attmap.attmap.map;
     map.insert("REFNO".into(), NamedAttrValue::RefU64Type(refno));
     map.insert("OWNER".into(), NamedAttrValue::RefU64Type(owner));
@@ -140,9 +111,7 @@ fn add(refno: RefU64, owner: RefU64, noun: &str, name: &str, sesno: u32) -> EleO
     EleOperationData::new(refno, sesno, EleOperationDetail::Add(ele))
 }
 
-fn text(value: &str) -> NamedAttrValue {
-    NamedAttrValue::StringType(value.into())
-}
+fn text(value: &str) -> NamedAttrValue { NamedAttrValue::StringType(value.into()) }
 
 fn modified_equi(
     f: &Fixture,
@@ -179,7 +148,6 @@ fn modified_equi(
 
 /// 合成窗口：会话 42 新增 `new_box`、改 EQUI 的 NAME 并把 `new_box` 挂进 children；会话 43
 /// 软删 `gone`、以 BOX 重建 `reused`、再改 EQUI 的 FUNC / 置空 PURP 并从 children 摘掉 `gone`。
-/// 两次 EQUI 修改在扁平序里是同 refno 的连续 Modified，`fold_window` 会把它们折成一条。
 fn window(f: &Fixture) -> BTreeMap<u32, Vec<EleOperationData>> {
     BTreeMap::from([
         (
@@ -213,20 +181,13 @@ fn window(f: &Fixture) -> BTreeMap<u32, Vec<EleOperationData>> {
 }
 
 async fn seeded_db(label: &str) -> Surreal<Any> {
-    let db = fresh_mem_db("replay_parity", label)
-        .await
-        .expect("mem boots");
+    let db = fresh_mem_db("replay_parity", label).await.expect("mem boots");
     init_schema_on(&db).await.expect("production schema");
-    apply_all(&db, &base_statements(&fixture()))
-        .await
-        .expect("base fixture");
+    apply_all(&db, &base_statements(&fixture())).await.expect("base fixture");
     // 窗口前的行归本库、停在窗口前水位：生产路的事务带 pe 统计观测
     // （`pe_batch::render` 的 `$row.dbnum != dbnum → THROW`），没有 dbnum 的行会被当成别库的。
     db.query(format!("UPDATE pe SET dbnum={DBNUM}, sesno={BASE_SESNO};"))
-        .await
-        .expect("stamp dbnum transport")
-        .check()
-        .expect("stamp dbnum");
+        .await.expect("stamp dbnum transport").check().expect("stamp dbnum");
     db
 }
 
@@ -236,32 +197,24 @@ async fn run_batches(db: &Surreal<Any>, batches: &[String]) {
 
 async fn finalize(db: &Surreal<Any>) {
     let render = render_finalize_tail(DBNUM, END_SESNO, None, &ModelUpdatePlan::default(), &[]);
-    apply_all(db, &render.window_batches)
-        .await
-        .expect("finalize window batches");
+    apply_all(db, &render.window_batches).await.expect("finalize window batches");
     db.query(format!(
         "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
         render.tail
     ))
-    .await
-    .expect("finalize tail transport")
-    .check()
-    .expect("finalize tail");
+    .await.expect("finalize tail transport").check().expect("finalize tail");
 }
 
 async fn watermark(db: &Surreal<Any>) -> Option<i32> {
     let mut response = db
         .query(format!("RETURN dbnum_watermark:{DBNUM}.applied_sesno;"))
-        .await
-        .expect("watermark transport");
+        .await.expect("watermark transport");
     response.take(0).expect("watermark value")
 }
 
 async fn write_state_status(db: &Surreal<Any>) -> Option<String> {
     let mut response = db
-        .query(format!("RETURN {WRITE_STATE_TABLE}:{DBNUM}.status;"))
-        .await
-        .expect("write state transport");
+        .query(format!("RETURN {WRITE_STATE_TABLE}:{DBNUM}.status;")).await.expect("write state transport");
     response.take(0).expect("write state status")
 }
 
@@ -273,27 +226,20 @@ async fn ids(db: &Surreal<Any>, sql: String) -> Vec<String> {
 }
 
 /// 每一个块边界停一次再整窗口重放，终态都得与一次成功逐表相等；三种分块（每条一块 /
-/// 三条一块 / 生产值）都跑——生产值下整窗口只有一块，等于「崩溃只可能在持久化之前或
-/// 之后」，小块才把中间态真正暴露出来。
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_window_replay_converges_from_every_crash_point() {
     let f = fixture();
     let statements = IncrementPipeline::render_persist_statements(&window(&f), DBNUM as i32);
-    assert!(
-        statements.len() >= 6,
-        "对拍对象不能是空集，窗口至少要有 Add 清理 + 四条操作: {statements:?}"
-    );
+    assert!(statements.len() >= 6, "对拍对象不能是空集，窗口至少要有 Add 清理 + 四条操作: {statements:?}");
 
     for chunk in [1usize, 3, PERSIST_TX_CHUNK] {
         let batches = persist_transaction_batches(&statements, chunk);
         assert!(!batches.is_empty());
-
         let clean = seeded_db(&format!("clean_{chunk}")).await;
         run_batches(&clean, &batches).await;
         finalize(&clean).await;
         let expected = snapshot_data_tables(&clean).await.expect("clean snapshot");
         assert_eq!(watermark(&clean).await, Some(END_SESNO));
-
         for crashed_after in 0..=batches.len() {
             let db = seeded_db(&format!("crash_{chunk}_{crashed_after}")).await;
             // 第一次尝试：写了前 crashed_after 块就被 kill。
@@ -311,7 +257,6 @@ async fn direct_window_replay_converges_from_every_crash_point() {
             // 重启：按固定区间整窗口重放 + 收口。
             run_batches(&db, &batches).await;
             finalize(&db).await;
-
             let replayed = snapshot_data_tables(&db).await.expect("replayed snapshot");
             let changed = changed_data_tables(&expected, &replayed);
             assert!(
@@ -330,7 +275,6 @@ async fn direct_window_replay_converges_from_every_crash_point() {
 }
 
 /// 整窗口写完但尾事务没跑到（崩在 persist 与 finalize 之间）：水位与写入标记都不动——
-/// 这是 N1/N2「水位只在尾事务推进」的可执行形态，也是上面每个 crash 点的前提。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_before_the_tail_leaves_watermark_and_write_marker_untouched() {
     let f = fixture();
@@ -352,26 +296,19 @@ async fn a_crash_before_the_tail_leaves_watermark_and_write_marker_untouched() {
 }
 
 /// 一次成功的终态就是它该有的形状——没有这条，「重放 ≡ 一次成功」可能只是两边都
-/// 什么都没写。同时钉住今天渲染的一处已知残留（spec 035 清理清单 §6.1 第 2 条）。
 #[tokio::test(flavor = "multi_thread")]
 async fn the_direct_window_lands_the_expected_shapes() {
     let f = fixture();
     let statements = IncrementPipeline::render_persist_statements(&window(&f), DBNUM as i32);
     let db = seeded_db("shapes").await;
-    run_batches(
-        &db,
-        &persist_transaction_batches(&statements, PERSIST_TX_CHUNK),
-    )
-    .await;
+    run_batches(&db, &persist_transaction_batches(&statements, PERSIST_TX_CHUNK)).await;
     finalize(&db).await;
 
     let (equi, gone, reused, new_box) = (pe(f.equi), pe(f.gone), pe(f.reused), pe(f.new_box));
 
     // 软删：只翻 pe.deleted。
     let mut response = db
-        .query(format!("RETURN {gone}.deleted;"))
-        .await
-        .expect("deleted transport");
+        .query(format!("RETURN {gone}.deleted;")).await.expect("deleted transport");
     let deleted: Option<bool> = response.take(0).expect("deleted flag");
     assert_eq!(deleted, Some(true), "Deleted 渲染成软删");
 
@@ -381,41 +318,21 @@ async fn the_direct_window_lands_the_expected_shapes() {
             "RETURN EQUI:⟨{}⟩.NAME; RETURN EQUI:⟨{}⟩.FUNC; RETURN EQUI:⟨{}⟩.PURP; RETURN {equi}.name;",
             f.equi, f.equi, f.equi
         ))
-        .await
-        .expect("equi transport");
+        .await.expect("equi transport");
     let name: Option<String> = response.take(0).expect("NAME");
     let func: Option<String> = response.take(1).expect("FUNC");
     let purp: Option<String> = response.take(2).expect("PURP");
     let pe_name: Option<String> = response.take(3).expect("pe.name");
-    assert_eq!(
-        name.as_deref(),
-        Some("/RP-EQUI-2"),
-        "会话 42 的 NAME 修改在折叠后仍落库"
-    );
-    assert_eq!(
-        func.as_deref(),
-        Some("pump"),
-        "会话 43 的 FUNC 修改在折叠后仍落库"
-    );
+    assert_eq!(name.as_deref(), Some("/RP-EQUI-2"), "会话 42 的 NAME 修改在折叠后仍落库");
+    assert_eq!(func.as_deref(), Some("pump"), "会话 43 的 FUNC 修改在折叠后仍落库");
     assert_eq!(purp, None, "deleted_explicit_attrs 渲染成 null，属性被置空");
-    assert_eq!(
-        pe_name.as_deref(),
-        Some("/RP-EQUI-2"),
-        "NAME 同步进 pe.name"
-    );
+    assert_eq!(pe_name.as_deref(), Some("/RP-EQUI-2"), "NAME 同步进 pe.name");
 
     // children_changed 折叠取最旧 old / 最新 new：EQUI 名下只剩 reused + new_box。
-    let children = ids(
-        &db,
-        format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {equi};"),
-    )
-    .await;
+    let children = ids(&db, format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {equi};")).await;
     let mut expected_children = vec![f.reused.to_string(), f.new_box.to_string()];
     expected_children.sort();
-    assert_eq!(
-        children, expected_children,
-        "EQUI 的 pe_owner 边 = 窗口终态 children"
-    );
+    assert_eq!(children, expected_children, "EQUI 的 pe_owner 边 = 窗口终态 children");
 
     // refno 复用：旧世代的出向边与子槽位都被 Add 前置清理掉，只剩新 owner 边。
     let owners = ids(
@@ -423,24 +340,11 @@ async fn the_direct_window_lands_the_expected_shapes() {
         format!("SELECT VALUE record::id(out) FROM pe_owner WHERE in = {reused};"),
     )
     .await;
-    assert_eq!(
-        owners,
-        vec![f.equi.to_string()],
-        "复用 refno 只剩一条指向新 owner 的边"
-    );
-    let stale_slots = ids(
-        &db,
-        format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {reused};"),
-    )
-    .await;
-    assert!(
-        stale_slots.is_empty(),
-        "旧世代子槽位必须被清掉: {stale_slots:?}"
-    );
+    assert_eq!(owners, vec![f.equi.to_string()], "复用 refno 只剩一条指向新 owner 的边");
+    let stale_slots = ids(&db, format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {reused};")).await;
+    assert!(stale_slots.is_empty(), "旧世代子槽位必须被清掉: {stale_slots:?}");
     let mut response = db
-        .query(format!("RETURN {reused}.noun; RETURN {new_box}.noun;"))
-        .await
-        .expect("noun transport");
+        .query(format!("RETURN {reused}.noun; RETURN {new_box}.noun;")).await.expect("noun transport");
     let reused_noun: Option<String> = response.take(0).expect("reused noun");
     let new_noun: Option<String> = response.take(1).expect("new noun");
     assert_eq!(reused_noun.as_deref(), Some("BOX"), "pe 行整行替换成新世代");
@@ -450,15 +354,9 @@ async fn the_direct_window_lands_the_expected_shapes() {
     // 这里钉的是**今天的行为**；P4 给 `TypeChanged` 配上 `DELETE <old_noun>:{id}` 时把它翻成
     // `None`，不许静默改。
     let mut response = db
-        .query(format!("RETURN NOZZ:⟨{}⟩.NAME;", f.reused))
-        .await
-        .expect("nozz transport");
+        .query(format!("RETURN NOZZ:⟨{}⟩.NAME;", f.reused)).await.expect("nozz transport");
     let lingering: Option<String> = response.take(0).expect("NOZZ row");
-    assert_eq!(
-        lingering.as_deref(),
-        Some("/RP-OLD-NOZZ"),
-        "今天 refno 复用不清旧 noun 行（已知残留，P4 TypeChanged 收口时翻转本断言）"
-    );
+    assert_eq!(lingering.as_deref(), Some("/RP-OLD-NOZZ"), "今天 refno 复用不清旧 noun 行（已知残留，P4 TypeChanged 收口时翻转本断言）");
 }
 
 /// Compatibility renderer tests above remain separate from terminal production writes.
@@ -470,24 +368,19 @@ fn production_persist_uses_the_shared_chunking() {
         .expect("persist_latest_main_data exists")
         .1
         .split_once("pub(crate) fn terminal_persist_batches(")
-        .expect("terminal_persist_batches follows")
-        .0;
+        .expect("terminal_persist_batches follows").0;
     assert!(
         body.contains("Self::terminal_persist_batches(changes, retired, dbnum, &uda_keys)?"),
         "生产分块必须经 element_batch + 显式统计事务: {body}"
     );
-    assert!(
-        !body.contains(".chunks("),
-        "不得在生产路径另起一套分块: {body}"
-    );
+    assert!(!body.contains(".chunks("), "不得在生产路径另起一套分块: {body}");
     // 生产写法只有一种：逐元素 UPSERT / UPDATE 不许再回到 increment_pipeline 的落库路上。
     let persist_body = source
         .split_once("async fn persist_latest_main_data(")
         .unwrap()
         .1
         .split_once("/// 渲染差分操作的兼容语句")
-        .expect("compat renderer doc follows the production entry points")
-        .0;
+        .expect("compat renderer doc follows the production entry points").0;
     assert!(
         !persist_body.contains("UPSERT ") && !persist_body.contains("UPDATE pe:"),
         "生产落库路径不得渲染逐元素 UPSERT / UPDATE: {persist_body}"
@@ -526,14 +419,7 @@ fn full_element(
 /// 的就是这个形状。
 fn production_changes(f: &Fixture) -> Vec<crate::data_interface::ele_ops::PersistElementChange> {
     let mut equi_modified = ModifiedElement {
-        current_data: full_element(
-            f.equi,
-            f.site,
-            "EQUI",
-            "/RP-EQUI-2",
-            &[("FUNC", "pump")],
-            &[f.reused, f.new_box],
-        ),
+        current_data: full_element(f.equi, f.site, "EQUI", "/RP-EQUI-2", &[("FUNC", "pump")], &[f.reused, f.new_box]),
         added_attrs: Default::default(),
         deleted_attrs: Default::default(),
         modified_attrs: Default::default(),
@@ -544,28 +430,16 @@ fn production_changes(f: &Fixture) -> Vec<crate::data_interface::ele_ops::Persis
         deleted_uda_attrs: Default::default(),
         modified_uda_attrs: Default::default(),
         noun: "EQUI".into(),
-        children_changed: Some((
-            RefU64Vec(vec![f.gone, f.reused]),
-            RefU64Vec(vec![f.reused, f.new_box]),
-        )),
+        children_changed: Some((RefU64Vec(vec![f.gone, f.reused]), RefU64Vec(vec![f.reused, f.new_box]))),
     };
-    equi_modified
-        .modified_explicit_attrs
-        .insert("NAME".into(), (text("/RP-EQUI"), text("/RP-EQUI-2")));
+    equi_modified.modified_explicit_attrs.insert("NAME".into(), (text("/RP-EQUI"), text("/RP-EQUI-2")));
     let window = BTreeMap::from([
         (
             START_SESNO,
             vec![EleOperationData::new(
                 f.new_box,
                 START_SESNO,
-                EleOperationDetail::Add(full_element(
-                    f.new_box,
-                    f.equi,
-                    "BOX",
-                    "/RP-NEW-BOX",
-                    &[],
-                    &[],
-                )),
+                EleOperationDetail::Add(full_element(f.new_box, f.equi, "BOX", "/RP-NEW-BOX", &[], &[])),
             )],
         ),
         (
@@ -575,29 +449,14 @@ fn production_changes(f: &Fixture) -> Vec<crate::data_interface::ele_ops::Persis
                 EleOperationData::new(
                     f.reused,
                     END_SESNO as u32,
-                    EleOperationDetail::Add(full_element(
-                        f.reused,
-                        f.equi,
-                        "BOX",
-                        "/RP-REUSED-BOX",
-                        &[],
-                        &[],
-                    )),
+                    EleOperationDetail::Add(full_element(f.reused, f.equi, "BOX", "/RP-REUSED-BOX", &[], &[])),
                 ),
-                EleOperationData::new(
-                    f.equi,
-                    END_SESNO as u32,
-                    EleOperationDetail::Modified(equi_modified),
-                ),
+                EleOperationData::new(f.equi, END_SESNO as u32, EleOperationDetail::Modified(equi_modified)),
             ],
         ),
     ]);
-    let tombstones: HashMap<RefU64, EleData> = [(
-        f.gone,
-        full_element(f.gone, f.equi, "BOX", "/RP-GONE", &[], &[]),
-    )]
-    .into_iter()
-    .collect();
+    let tombstones: HashMap<RefU64, EleData> = [(f.gone, full_element(f.gone, f.equi, "BOX", "/RP-GONE", &[], &[]))]
+    .into_iter().collect();
     crate::data_interface::ele_ops::terminal_persist_changes(&window, &tombstones)
 }
 
@@ -625,10 +484,7 @@ fn production_batches(f: &Fixture) -> Vec<String> {
 
 /// 同一渲染器、元素上限压到 `elements`：让每 N 个元素自成一块，把块边界（= 崩溃点）全部暴露出来。
 fn production_batches_with_elements(f: &Fixture, elements: usize) -> Vec<String> {
-    let limits = crate::data_interface::tx_limits::DataTxLimits {
-        elements,
-        ..Default::default()
-    };
+    let limits = crate::data_interface::tx_limits::DataTxLimits { elements,..Default::default() };
     let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
         &production_changes(f),
         &retired_rows(f),
@@ -642,27 +498,20 @@ fn production_batches_with_elements(f: &Fixture, elements: usize) -> Vec<String>
 }
 
 /// 生产路：每一个事务边界停一次再整窗口重放，终态都得与一次成功逐表相等。三种切法（每元素一块 /
-/// 两元素一块 / 生效上限）都跑——生效上限下整窗口只有前置块 + 一块，小块才把中间态真正暴露出来。
 #[tokio::test(flavor = "multi_thread")]
 async fn production_window_replay_converges_from_every_crash_point() {
     let f = fixture();
     for elements in [1usize, 2, 1000] {
         let batches = production_batches_with_elements(&f, elements);
-        assert!(
-            batches.len() >= 2,
-            "elements={elements}: 前置块 + 元素块，至少两笔: {}",
-            batches.len()
-        );
+        assert!(batches.len() >= 2, "elements={elements}: 前置块 + 元素块，至少两笔: {}", batches.len());
         if elements == 1 {
             assert_eq!(batches.len(), 1 + 4, "每个元素自成一块：前置块 + 4 个元素");
         }
-
         let clean = seeded_db(&format!("prod_clean_{elements}")).await;
         run_batches(&clean, &batches).await;
         finalize(&clean).await;
         let expected = snapshot_data_tables(&clean).await.expect("clean snapshot");
         assert_eq!(watermark(&clean).await, Some(END_SESNO));
-
         for crashed_after in 0..=batches.len() {
             let db = seeded_db(&format!("prod_crash_{elements}_{crashed_after}")).await;
             run_batches(&db, &batches[..crashed_after]).await;
@@ -688,13 +537,7 @@ async fn production_window_replay_converges_from_every_crash_point() {
 }
 
 /// ADR-072 D2 的可执行形态，也是 R1 的验收②：**回退 → 重跑**（而不是「原样重放」）之后，
-/// 终态必须与一次成功逐表相等。
-///
-/// 与上面那条的区别正是这一轮换掉的东西：从前崩溃后按持久化的固定区间**接着写**（半应用
 /// 的库直接被当成重放的起点），现在先 `rollback_to_watermark(dbnum, S, intent)` 把
-/// `sesno > S` 的痕迹删掉、三水位退回 S，再从头跑 S→T。kill 点覆盖每一个事务边界，
-/// 外加「数据全写完、尾事务前」与「尾事务已提交（applied 已到 T）」两处——D3 说崩在任何
-/// 一面都退回 S，已经盖到 T 的水位也要退。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rolled_back_window_reruns_into_the_same_state_as_one_clean_pass() {
     use crate::data_interface::fast_delete::rollback_to_watermark_on;
@@ -702,7 +545,6 @@ async fn a_rolled_back_window_reruns_into_the_same_state_as_one_clean_pass() {
     let f = fixture();
     for elements in [1usize, 2, 1000] {
         let batches = production_batches_with_elements(&f, elements);
-
         let clean = seeded_db(&format!("rollback_clean_{elements}")).await;
         run_batches(&clean, &batches).await;
         finalize(&clean).await;
@@ -717,51 +559,34 @@ async fn a_rolled_back_window_reruns_into_the_same_state_as_one_clean_pass() {
             run_batches(&db, &batches[..written]).await;
             if tail_committed {
                 finalize(&db).await;
-                assert_eq!(
-                    watermark(&db).await,
-                    Some(END_SESNO),
-                    "前提：这一档数据水位已经盖到 T"
-                );
+                assert_eq!(watermark(&db).await, Some(END_SESNO), "前提：这一档数据水位已经盖到 T");
             }
 
             // 重启的水化段：见 writing → 回退到 S。
             let marker = write_state_status(&db).await;
             assert_eq!(marker.as_deref(), Some("writing"), "崩溃残留必须是 writing");
             let report = rollback_to_watermark_on(&db, DBNUM, BASE_SESNO, WriteIntent::ApplyWindow)
-                .await
-                .expect("rollback to watermark");
+                .await.expect("rollback to watermark");
             assert!(!report.wiped);
             assert_eq!(
                 watermark(&db).await,
                 Some(BASE_SESNO),
                 "elements={elements} crash_after={crashed_after}: 三水位必须退回 S"
             );
-            assert_eq!(
-                write_state_status(&db).await,
-                None,
-                "回退的最后一句删掉标记行，下一次开工重写 writing"
-            );
+            assert_eq!(write_state_status(&db).await, None, "回退的最后一句删掉标记行，下一次开工重写 writing");
 
             // 重跑 S→T：开工写标记 → 数据块 → 尾事务。
             crate::data_interface::table_parity::apply_all(
                 &db,
-                &[render_mark_writing(
-                    DBNUM,
-                    BASE_SESNO,
-                    END_SESNO,
-                    WriteIntent::ApplyWindow,
-                )],
+                &[render_mark_writing(DBNUM, BASE_SESNO, END_SESNO, WriteIntent::ApplyWindow)],
             )
-            .await
-            .expect("re-mark writing");
+            .await.expect("re-mark writing");
             run_batches(&db, &batches).await;
             finalize(&db).await;
-
             let replayed = snapshot_data_tables(&db).await.expect("replayed snapshot");
             let mut changed = changed_data_tables(&expected, &replayed);
             // `spatial_epoch` 是控制面计数器，回退**故意**要 bump 它（§4.3-7：不 bump 就会
             // 按指纹相等复用一棵还留着被删构件包围盒的树）。它在两边不等正是回退干过活
-            // 的证据，不是数据面差异。
             assert!(
                 changed.remove("spatial_epoch"),
                 "回退必须在库侧留下空间痕迹（epoch bump）"
@@ -777,15 +602,9 @@ async fn a_rolled_back_window_reruns_into_the_same_state_as_one_clean_pass() {
 }
 
 /// 属主没进本窗口的 Modified 元素，回退之后**它在属主名下那条成员边还在**。
-///
-/// 这是 t-468 量出来、这一版修掉的那处缺口：`pe` 是图顶点，删它会级联带走
 /// `pe_owner:[属主, 槽位]`（`in` 指着被删元素的那条），而槽位号只存在于属主的成员表里
-/// ——属主这一版没被改、不进 S→T 重放窗口，那条入边就再也补不回来。所以回退只删卫星行
-/// （noun / `ATT_UDA`）与模型 / 房间面，**不删 `pe` 顶点**：数据面靠行幂等收敛，重放的
 /// `INSERT … ON DUPLICATE KEY UPDATE` 整行覆盖。
-///
 /// 夹具刻意补上 `site → equi` 那条边：原来的 `base_statements` 里 EQUI 没有入边，
-/// 缺口正好测不出来。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_modified_element_keeps_the_membership_edge_its_unchanged_owner_owns() {
     use crate::data_interface::fast_delete::rollback_to_watermark_on;
@@ -801,8 +620,7 @@ async fn a_modified_element_keeps_the_membership_edge_its_unchanged_owner_owns()
                {{ id: pe_owner:[{site}, 0], in: {equi}, out: {site} }}];"
         )],
     )
-    .await
-    .expect("owner edge fixture");
+    .await.expect("owner edge fixture");
 
     let batches = production_batches_with_elements(&f, 1);
     let clean = seeded_db("membership_edge_clean").await;
@@ -813,8 +631,7 @@ async fn a_modified_element_keeps_the_membership_edge_its_unchanged_owner_owns()
                {{ id: pe_owner:[{site}, 0], in: {equi}, out: {site} }}];"
         )],
     )
-    .await
-    .expect("owner edge fixture");
+    .await.expect("owner edge fixture");
     run_batches(&clean, &batches).await;
     finalize(&clean).await;
     let expected = snapshot_data_tables(&clean).await.expect("clean snapshot");
@@ -822,44 +639,29 @@ async fn a_modified_element_keeps_the_membership_edge_its_unchanged_owner_owns()
     // 崩在第一块之后 → 回退 → 重跑。
     run_batches(&db, &batches[..1]).await;
     rollback_to_watermark_on(&db, DBNUM, BASE_SESNO, WriteIntent::ApplyWindow)
-        .await
-        .expect("rollback");
+        .await.expect("rollback");
     let owners = ids(
         &db,
         format!("SELECT VALUE record::id(out) FROM pe_owner WHERE in = {equi};"),
     )
     .await;
-    assert_eq!(
-        owners,
-        vec![f.site.to_string()],
-        "回退不得带走属主名下那条成员边（删 pe 顶点就会）"
-    );
+    assert_eq!(owners, vec![f.site.to_string()], "回退不得带走属主名下那条成员边（删 pe 顶点就会）");
 
     crate::data_interface::table_parity::apply_all(
         &db,
-        &[render_mark_writing(
-            DBNUM,
-            BASE_SESNO,
-            END_SESNO,
-            WriteIntent::ApplyWindow,
-        )],
+        &[render_mark_writing(DBNUM, BASE_SESNO, END_SESNO, WriteIntent::ApplyWindow)],
     )
-    .await
-    .expect("re-mark writing");
+    .await.expect("re-mark writing");
     run_batches(&db, &batches).await;
     finalize(&db).await;
 
     let replayed = snapshot_data_tables(&db).await.expect("replayed snapshot");
     let mut changed = changed_data_tables(&expected, &replayed);
     changed.remove("spatial_epoch");
-    assert!(
-        changed.is_empty(),
-        "回退重跑之后逐表仍须与一次成功相等，差异表 {changed:?}"
-    );
+    assert!(changed.is_empty(), "回退重跑之后逐表仍须与一次成功相等，差异表 {changed:?}");
 }
 
 /// 回退把三枚水位一起退回 S（ADR-072 D3「崩溃不分面」），模型面 / 房间面的行按谓词一起走，
-/// 而 S 及以前的行一个都不许动。
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rollback_takes_every_face_back_to_s_and_leaves_the_older_rows_alone() {
     use crate::data_interface::fast_delete::rollback_to_watermark_on;
@@ -887,32 +689,15 @@ async fn the_rollback_takes_every_face_back_to_s_and_leaves_the_older_rows_alone
             format!("UPDATE dbnum_watermark:{DBNUM} SET model_sesno = {END_SESNO};"),
         ],
     )
-    .await
-    .expect("model and room fixture");
+    .await.expect("model and room fixture");
 
     rollback_to_watermark_on(&db, DBNUM, BASE_SESNO, WriteIntent::ApplyWindow)
-        .await
-        .expect("rollback");
+        .await.expect("rollback");
 
-    let survivors = ids(
-        &db,
-        "SELECT VALUE record::id(id) FROM inst_relate;".to_string(),
-    )
-    .await;
-    assert_eq!(
-        survivors,
-        vec!["old".to_string()],
-        "只带走 sesno > S 的模型行"
-    );
-    let rooms = ids(
-        &db,
-        "SELECT VALUE record::id(id) FROM room_relate;".to_string(),
-    )
-    .await;
-    assert!(
-        rooms.is_empty(),
-        "房间边整库删（本来就是整库重算）: {rooms:?}"
-    );
+    let survivors = ids(&db, "SELECT VALUE record::id(id) FROM inst_relate;".to_string()).await;
+    assert_eq!(survivors, vec!["old".to_string()], "只带走 sesno > S 的模型行");
+    let rooms = ids(&db, "SELECT VALUE record::id(id) FROM room_relate;".to_string()).await;
+    assert!(rooms.is_empty(), "房间边整库删（本来就是整库重算）: {rooms:?}");
 
     #[derive(Debug, serde::Deserialize)]
     struct Marks {
@@ -923,8 +708,7 @@ async fn the_rollback_takes_every_face_back_to_s_and_leaves_the_older_rows_alone
         .query(format!(
             "SELECT applied_sesno, model_sesno FROM ONLY dbnum_watermark:{DBNUM};"
         ))
-        .await
-        .expect("watermark transport");
+        .await.expect("watermark transport");
     let marks: Option<Marks> = response.take(0).expect("watermark row");
     let marks = marks.expect("watermark row exists");
     assert_eq!(
@@ -935,7 +719,6 @@ async fn the_rollback_takes_every_face_back_to_s_and_leaves_the_older_rows_alone
 }
 
 /// 生产路一次成功的终态就是它该有的形状：墓碑保留 noun / owner、被删元素的 noun 行与 UDA 行
-/// 消失、换 noun 的旧表行消失、children 边 = 终态、refno 复用只剩新 owner 边。
 #[tokio::test(flavor = "multi_thread")]
 async fn the_production_window_lands_the_expected_shapes() {
     let f = fixture();
@@ -950,57 +733,26 @@ async fn the_production_window_lands_the_expected_shapes() {
             "RETURN {gone}.deleted; RETURN {gone}.noun; RETURN record::id({gone}.owner); RETURN {gone}.sesno; RETURN BOX:⟨{}⟩.NAME;",
             f.gone
         ))
-        .await
-        .expect("tombstone transport");
+        .await.expect("tombstone transport");
     assert_eq!(response.take::<Option<bool>>(0).unwrap(), Some(true));
-    assert_eq!(
-        response.take::<Option<String>>(1).unwrap().as_deref(),
-        Some("BOX")
-    );
-    assert_eq!(
-        response.take::<Option<String>>(2).unwrap().as_deref(),
-        Some(f.equi.to_string().as_str())
-    );
-    assert_eq!(
-        response.take::<Option<i64>>(3).unwrap(),
-        Some(END_SESNO as i64)
-    );
-    assert_eq!(
-        response.take::<Option<String>>(4).unwrap(),
-        None,
-        "被删元素的 noun 行随删除块消失"
-    );
+    assert_eq!(response.take::<Option<String>>(1).unwrap().as_deref(), Some("BOX"));
+    assert_eq!(response.take::<Option<String>>(2).unwrap().as_deref(), Some(f.equi.to_string().as_str()));
+    assert_eq!(response.take::<Option<i64>>(3).unwrap(), Some(END_SESNO as i64));
+    assert_eq!(response.take::<Option<String>>(4).unwrap(), None, "被删元素的 noun 行随删除块消失");
 
     // 被删元素在 owner 名下的边没了；EQUI 的 children 边 = 终态。
-    let children = ids(
-        &db,
-        format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {equi};"),
-    )
-    .await;
+    let children = ids(&db, format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {equi};")).await;
     let mut expected_children = vec![f.reused.to_string(), f.new_box.to_string()];
     expected_children.sort();
     assert_eq!(children, expected_children);
 
     // Modified 的属性终态与 pe.name 同步。
     let mut response = db
-        .query(format!(
-            "RETURN EQUI:⟨{}⟩.NAME; RETURN EQUI:⟨{}⟩.FUNC; RETURN {equi}.name;",
-            f.equi, f.equi
-        ))
-        .await
-        .expect("equi transport");
-    assert_eq!(
-        response.take::<Option<String>>(0).unwrap().as_deref(),
-        Some("/RP-EQUI-2")
-    );
-    assert_eq!(
-        response.take::<Option<String>>(1).unwrap().as_deref(),
-        Some("pump")
-    );
-    assert_eq!(
-        response.take::<Option<String>>(2).unwrap().as_deref(),
-        Some("/RP-EQUI-2")
-    );
+        .query(format!("RETURN EQUI:⟨{}⟩.NAME; RETURN EQUI:⟨{}⟩.FUNC; RETURN {equi}.name;", f.equi, f.equi))
+        .await.expect("equi transport");
+    assert_eq!(response.take::<Option<String>>(0).unwrap().as_deref(), Some("/RP-EQUI-2"));
+    assert_eq!(response.take::<Option<String>>(1).unwrap().as_deref(), Some("pump"));
+    assert_eq!(response.take::<Option<String>>(2).unwrap().as_deref(), Some("/RP-EQUI-2"));
 
     // refno 复用：旧出向边与旧子槽位清掉、只剩新 owner 边；旧 noun（NOZZ）行随删除块消失。
     let owners = ids(
@@ -1009,39 +761,19 @@ async fn the_production_window_lands_the_expected_shapes() {
     )
     .await;
     assert_eq!(owners, vec![f.equi.to_string()]);
-    let stale_slots = ids(
-        &db,
-        format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {reused};"),
-    )
-    .await;
+    let stale_slots = ids(&db, format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {reused};")).await;
     assert!(stale_slots.is_empty(), "{stale_slots:?}");
     let mut response = db
-        .query(format!(
-            "RETURN NOZZ:⟨{}⟩.NAME; RETURN {reused}.noun; RETURN BOX:⟨{}⟩.NAME;",
-            f.reused, f.reused
-        ))
-        .await
-        .expect("reused transport");
-    assert_eq!(
-        response.take::<Option<String>>(0).unwrap(),
-        None,
-        "换 noun 的旧表行随删除块消失（D2）"
-    );
-    assert_eq!(
-        response.take::<Option<String>>(1).unwrap().as_deref(),
-        Some("BOX")
-    );
-    assert_eq!(
-        response.take::<Option<String>>(2).unwrap().as_deref(),
-        Some("/RP-REUSED-BOX")
-    );
+        .query(format!("RETURN NOZZ:⟨{}⟩.NAME; RETURN {reused}.noun; RETURN BOX:⟨{}⟩.NAME;", f.reused, f.reused))
+        .await.expect("reused transport");
+    assert_eq!(response.take::<Option<String>>(0).unwrap(), None, "换 noun 的旧表行随删除块消失（D2）");
+    assert_eq!(response.take::<Option<String>>(1).unwrap().as_deref(), Some("BOX"));
+    assert_eq!(response.take::<Option<String>>(2).unwrap().as_deref(), Some("/RP-REUSED-BOX"));
 }
 
 // ───────────────────── 整棵子树被删（GitHub #30 EQUI + BOX、#18 BRAN + 管件）─────────────────────
-//
 // 上面那条删的是叶子 BOX。E3D 删一个带成员的元素时，两端索引差分给子树里**每个** refno 各一条
 // `Deleted`（成员表净减少的子树在索引里就是 Deleted，`e3d_collector` 模块头），属主那一级是
-// `Modified`（成员表摘掉子树顶）。这里把这个形状原样喂给生产路，钉住 #30 报的三类残留都不再出现：
 // 子树每个成员落墓碑、noun 行全删、子树内外的 `pe_owner` 边全清；属主名下的兄弟与属主自己的入边不动。
 
 /// 一棵待删子树：`root → owner → { top → children…, keep }`，窗口里删掉 `top` 整棵。
@@ -1079,9 +811,7 @@ fn subtree_cases() -> Vec<SubtreeCase> {
     ]
 }
 
-fn subtree_name(refno: RefU64) -> String {
-    format!("/ST-{refno}")
-}
+fn subtree_name(refno: RefU64) -> String { format!("/ST-{refno}") }
 
 /// 窗口前：五级都在、成员边齐全、水位在 `BASE_SESNO`、开工标记已落。
 fn subtree_base_statements(case: &SubtreeCase) -> Vec<String> {
@@ -1109,12 +839,7 @@ fn subtree_base_statements(case: &SubtreeCase) -> Vec<String> {
         ));
     }
     let edge = |owner: RefU64, slot: usize, child: RefU64| {
-        format!(
-            "{{ id: [{}, {slot}], in: {}, out: {} }}",
-            pe(owner),
-            pe(child),
-            pe(owner)
-        )
+        format!("{{ id: [{}, {slot}], in: {}, out: {} }}", pe(owner), pe(child), pe(owner))
     };
     let mut edges = vec![
         edge(case.root.0, 0, case.owner.0),
@@ -1134,20 +859,12 @@ fn subtree_base_statements(case: &SubtreeCase) -> Vec<String> {
     statements.push(format!(
         "UPSERT dbnum_watermark:{DBNUM} SET dbnum = {DBNUM}, applied_sesno = {BASE_SESNO};"
     ));
-    statements.push(render_mark_writing(
-        DBNUM,
-        BASE_SESNO,
-        END_SESNO,
-        WriteIntent::ApplyWindow,
-    ));
+    statements.push(render_mark_writing(DBNUM, BASE_SESNO, END_SESNO, WriteIntent::ApplyWindow));
     statements
 }
 
 /// 收集器交给生产路的形状：子树每个成员一条 `Deleted`（带基侧状态），属主一条 `Modified`（完整终态，
-/// 成员表只剩 `keep`）。
-fn subtree_delete_changes(
-    case: &SubtreeCase,
-) -> Vec<crate::data_interface::ele_ops::PersistElementChange> {
+fn subtree_delete_changes(case: &SubtreeCase) -> Vec<crate::data_interface::ele_ops::PersistElementChange> {
     let sesno = END_SESNO as u32;
     let owner_modified = ModifiedElement {
         current_data: full_element(
@@ -1168,18 +885,11 @@ fn subtree_delete_changes(
         deleted_uda_attrs: Default::default(),
         modified_uda_attrs: Default::default(),
         noun: case.owner.1.into(),
-        children_changed: Some((
-            RefU64Vec(vec![case.top.0, case.keep.0]),
-            RefU64Vec(vec![case.keep.0]),
-        )),
+        children_changed: Some((RefU64Vec(vec![case.top.0, case.keep.0]), RefU64Vec(vec![case.keep.0]))),
     };
     let mut operations = vec![
         EleOperationData::new(case.top.0, sesno, EleOperationDetail::Deleted),
-        EleOperationData::new(
-            case.owner.0,
-            sesno,
-            EleOperationDetail::Modified(owner_modified),
-        ),
+        EleOperationData::new(case.owner.0, sesno, EleOperationDetail::Modified(owner_modified)),
     ];
     operations.extend(
         case.children
@@ -1189,40 +899,20 @@ fn subtree_delete_changes(
     let child_refnos: Vec<RefU64> = case.children.iter().map(|(child, _)| *child).collect();
     let mut tombstones: HashMap<RefU64, EleData> = HashMap::from([(
         case.top.0,
-        full_element(
-            case.top.0,
-            case.owner.0,
-            case.top.1,
-            &subtree_name(case.top.0),
-            &[],
-            &child_refnos,
-        ),
+        full_element(case.top.0, case.owner.0, case.top.1, &subtree_name(case.top.0), &[], &child_refnos),
     )]);
     for (child, noun) in &case.children {
-        tombstones.insert(
-            *child,
-            full_element(*child, case.top.0, noun, &subtree_name(*child), &[], &[]),
-        );
+        tombstones.insert(*child, full_element(*child, case.top.0, noun, &subtree_name(*child), &[], &[]));
     }
-    crate::data_interface::ele_ops::terminal_persist_changes(
-        &BTreeMap::from([(sesno, operations)]),
-        &tombstones,
-    )
+    crate::data_interface::ele_ops::terminal_persist_changes(&BTreeMap::from([(sesno, operations)]), &tombstones)
 }
 
 async fn subtree_db(case: &SubtreeCase, label: &str) -> Surreal<Any> {
-    let db = fresh_mem_db("replay_parity", &format!("subtree_{}_{label}", case.label))
-        .await
-        .expect("mem boots");
+    let db = fresh_mem_db("replay_parity", &format!("subtree_{}_{label}", case.label)).await.expect("mem boots");
     init_schema_on(&db).await.expect("production schema");
-    apply_all(&db, &subtree_base_statements(case))
-        .await
-        .expect("subtree base fixture");
+    apply_all(&db, &subtree_base_statements(case)).await.expect("subtree base fixture");
     db.query(format!("UPDATE pe SET dbnum={DBNUM}, sesno={BASE_SESNO};"))
-        .await
-        .expect("stamp dbnum transport")
-        .check()
-        .expect("stamp dbnum");
+        .await.expect("stamp dbnum transport").check().expect("stamp dbnum");
     db
 }
 
@@ -1241,18 +931,12 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
             &crate::data_interface::uda_keys::UdaKeyMap::empty(),
         )
         .unwrap();
-        assert_eq!(
-            report.tombstones,
-            1 + case.children.len(),
-            "{label}: 子树每个成员一块墓碑"
-        );
+        assert_eq!(report.tombstones, 1 + case.children.len(), "{label}: 子树每个成员一块墓碑");
         assert_eq!(report.tombstones_without_base, 0, "{label}");
-
         let db = subtree_db(&case, "shapes").await;
         run_batches(&db, &batches).await;
         finalize(&db).await;
         assert_eq!(watermark(&db).await, Some(END_SESNO), "{label}");
-
         let mut members = vec![(case.top.0, case.top.1, case.owner.0)];
         members.extend(
             case.children
@@ -1266,8 +950,7 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
                     "RETURN {key}.deleted; RETURN {key}.noun; RETURN record::id({key}.owner); \
                      RETURN {key}.sesno; RETURN {noun}:⟨{refno}⟩.NAME;"
                 ))
-                .await
-                .expect("tombstone transport");
+                .await.expect("tombstone transport");
             assert_eq!(
                 response.take::<Option<bool>>(0).unwrap(),
                 Some(true),
@@ -1293,34 +976,20 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
                 None,
                 "{label} {noun}:{refno}: noun 行随删除块消失（#30：名词属性行完整残留）"
             );
-
             let out_edges = ids(
                 &db,
                 format!("SELECT VALUE record::id(out) FROM pe_owner WHERE in = {key};"),
             )
             .await;
-            assert!(
-                out_edges.is_empty(),
-                "{label} {refno}: 被删成员挂在属主名下的边要清掉（#30：pe_owner 残留）: {out_edges:?}"
-            );
-            let slots = ids(
-                &db,
-                format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {key};"),
-            )
-            .await;
-            assert!(
-                slots.is_empty(),
-                "{label} {refno}: 被删成员名下的子槽位要清掉: {slots:?}"
-            );
+            assert!(out_edges.is_empty(), "{label} {refno}: 被删成员挂在属主名下的边要清掉（#30：pe_owner 残留）: {out_edges:?}");
+            let slots = ids(&db, format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {key};")).await;
+            assert!(slots.is_empty(), "{label} {refno}: 被删成员名下的子槽位要清掉: {slots:?}");
         }
 
         // 属主名下只剩兄弟；属主自己在它的属主名下那条边不动；兄弟与属主都是活行、noun 行在。
         let owner_children = ids(
             &db,
-            format!(
-                "SELECT VALUE record::id(in) FROM pe_owner WHERE out = {};",
-                pe(case.owner.0)
-            ),
+            format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {};", pe(case.owner.0)),
         )
         .await;
         assert_eq!(owner_children, vec![case.keep.0.to_string()], "{label}");
@@ -1336,11 +1005,8 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
         for (refno, noun) in [case.owner, case.keep] {
             let key = pe(refno);
             let mut response = db
-                .query(format!(
-                    "RETURN {key}.deleted; RETURN {noun}:⟨{refno}⟩.NAME;"
-                ))
-                .await
-                .expect("survivor transport");
+                .query(format!("RETURN {key}.deleted; RETURN {noun}:⟨{refno}⟩.NAME;"))
+                .await.expect("survivor transport");
             assert_eq!(
                 response.take::<Option<bool>>(0).unwrap(),
                 Some(false),
@@ -1354,10 +1020,7 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
         }
 
         // 每个事务边界崩一次 → 整窗口重放：终态与一次成功逐表相等。
-        let limits = crate::data_interface::tx_limits::DataTxLimits {
-            elements: 1,
-            ..Default::default()
-        };
+        let limits = crate::data_interface::tx_limits::DataTxLimits { elements: 1,..Default::default() };
         let (small, _) = crate::data_interface::element_batch::render_transactions_with_limits(
             &changes,
             &[],
@@ -1371,13 +1034,8 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
         run_batches(&clean, &small).await;
         finalize(&clean).await;
         let expected = snapshot_data_tables(&clean).await.expect("clean snapshot");
-        let one_pass = snapshot_data_tables(&db)
-            .await
-            .expect("production snapshot");
-        assert!(
-            changed_data_tables(&expected, &one_pass).is_empty(),
-            "{label}: 元素上限只改切块、不改终态"
-        );
+        let one_pass = snapshot_data_tables(&db).await.expect("production snapshot");
+        assert!(changed_data_tables(&expected, &one_pass).is_empty(), "{label}: 元素上限只改切块、不改终态");
         for crashed_after in 0..=small.len() {
             let db = subtree_db(&case, &format!("crash_{crashed_after}")).await;
             run_batches(&db, &small[..crashed_after]).await;
@@ -1386,10 +1044,7 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
             finalize(&db).await;
             let replayed = snapshot_data_tables(&db).await.expect("replayed snapshot");
             let changed = changed_data_tables(&expected, &replayed);
-            assert!(
-                changed.is_empty(),
-                "{label} crash_after={crashed_after}: 重放终态与一次成功不一致，差异表 {changed:?}"
-            );
+            assert!(changed.is_empty(), "{label} crash_after={crashed_after}: 重放终态与一次成功不一致，差异表 {changed:?}");
         }
     }
 }
@@ -1398,17 +1053,11 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
 async fn terminal_production_batches_replay_statistics_before_watermark() {
     let f = fixture();
     let db = seeded_db("terminal_stats").await;
-    db.query(format!("UPDATE pe SET dbnum={DBNUM}, sesno={BASE_SESNO};"))
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
+    db.query(format!("UPDATE pe SET dbnum={DBNUM}, sesno={BASE_SESNO};")).await.unwrap().check().unwrap();
     let batches = production_batches(&f);
     for _ in 0..2 {
         for sql in &batches {
-            crate::data_interface::pe_batch::execute_on(&db, sql)
-                .await
-                .unwrap();
+            crate::data_interface::pe_batch::execute_on(&db, sql).await.unwrap();
         }
         assert_eq!(watermark(&db).await, Some(BASE_SESNO));
         assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"));
@@ -1416,8 +1065,7 @@ async fn terminal_production_batches_replay_statistics_before_watermark() {
     // Ref0 统计已退役（ADR-071 D6）：终态批次重放两遍，`dbnum_info_table` 一行都不出现。
     let mut response = db
         .query("SELECT count() AS n FROM pe GROUP ALL; SELECT count() AS n FROM dbnum_info_table GROUP ALL;")
-        .await
-        .unwrap();
+        .await.unwrap();
     #[derive(Debug, serde::Deserialize)]
     struct Count {
         n: i64,
@@ -1435,14 +1083,7 @@ async fn terminal_production_batches_replay_statistics_before_watermark() {
 }
 
 // ───────────────────── 整任务的崩溃点重放（ADR-072 D2 / D3，计划 §6-2，R1 验收）─────────────────────
-//
-// 上面几条只在**数据面**的块边界 kill。计划 §3 的时间线还有三段：数据尾事务之后的模型块、
 // 房间提交、`task_end` 收尾——崩在任何一段，D3 说都退回 S 再整窗口重跑。下面把一个 dbnum 任务
-// 的整条写库时间线摆成一串 [`Step`]，在**每一个**步骤边界停一次：重启见 `writing` → 回退 →
-// 重跑 → 逐表与一次成功相等。三种意图各一组：ApplyWindow（S = 窗口前水位）、ModelOnly
-// （S = 模型水位）、Initialize（S = 0，回退 = 整库 wipe）。
-//
-// 数据块与两笔尾事务是真实渲染 / 真实入口；模型块与房间提交是**合成行**——生成器要 e3d 几何，
 // mem:// 上摆不出来，但回退删的正是这些行的 `dbnum` / `model_sesno` / `source_end_sesno`
 // / `in.dbnum` 列，行形状照生产写（`the_rollback_takes_every_face_back_to_s_…` 同一套）。
 
@@ -1450,9 +1091,7 @@ async fn terminal_production_batches_replay_statistics_before_watermark() {
 enum Step {
     Data(String),
     /// 数据尾事务：`render_finalize_tail`（窗口）或 `render_watermark_advance`（基线）。
-    DataTail {
-        baseline: bool,
-    },
+    DataTail { baseline: bool, },
     Model(String),
     Rooms(String),
     TaskEnd,
@@ -1482,13 +1121,10 @@ async fn run_step(db: &Surreal<Any>, step: &Step) {
                 db,
                 &[format!(
                     "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
-                    crate::data_interface::increment_tail::render_watermark_advance(
-                        DBNUM, END_SESNO, None
-                    )
+                    crate::data_interface::increment_tail::render_watermark_advance(DBNUM, END_SESNO, None)
                 )],
             )
-            .await
-            .expect("baseline tail");
+            .await.expect("baseline tail");
         }
         Step::TaskEnd => {
             let receipt = crate::data_interface::task_end::commit_task_end_on(
@@ -1507,8 +1143,7 @@ async fn run_step(db: &Surreal<Any>, step: &Step) {
                     model_base_sesno: None,
                 },
             )
-            .await
-            .expect("task end");
+            .await.expect("task end");
             assert_eq!(receipt.model_sesno, Some(END_SESNO), "收尾必须盖上模型水位");
         }
     }
@@ -1553,10 +1188,7 @@ fn room_block(room: RefU64, panel: RefU64, member: RefU64) -> String {
 
 /// ApplyWindow 一个任务的整条时间线：每元素一块的数据块 → 尾事务 → 三根各一块 → 房间 → 收尾。
 fn apply_window_steps(f: &Fixture) -> Vec<Step> {
-    let mut steps: Vec<Step> = production_batches_with_elements(f, 1)
-        .into_iter()
-        .map(Step::Data)
-        .collect();
+    let mut steps: Vec<Step> = production_batches_with_elements(f, 1).into_iter().map(Step::Data).collect();
     steps.push(Step::DataTail { baseline: false });
     steps.extend(model_steps(f));
     steps.push(Step::Rooms(room_block(f.equi, f.reused, f.new_box)));
@@ -1582,8 +1214,7 @@ async fn watermark_pair(db: &Surreal<Any>) -> Option<WatermarkPair> {
         .query(format!(
             "SELECT applied_sesno, model_sesno FROM ONLY dbnum_watermark:{DBNUM};"
         ))
-        .await
-        .expect("watermark transport");
+        .await.expect("watermark transport");
     response.take(0).expect("watermark row")
 }
 
@@ -1616,13 +1247,8 @@ async fn assert_converged(
         "{context}: 两水位都该在 T"
     );
     let marker = crate::data_interface::write_state::load_on(db, DBNUM)
-        .await
-        .expect("load marker")
-        .expect("marker row stays after finished");
-    assert_eq!(
-        marker.status, "finished",
-        "{context}: 收尾那一笔盖成 finished"
-    );
+        .await.expect("load marker").expect("marker row stays after finished");
+    assert_eq!(marker.status, "finished", "{context}: 收尾那一笔盖成 finished");
     assert_eq!(
         (marker.start_sesno, marker.end_sesno, marker.intent),
         (start_sesno, END_SESNO, intent),
@@ -1633,7 +1259,6 @@ async fn assert_converged(
 
 /// ApplyWindow：数据第 k 块 / 尾事务后 / 模型第 k 块 / 房间提交前 / `task_end` 前，每一处 kill 一次
 /// → 重启见 `writing` → `rollback_to_watermark(S, ApplyWindow)` → 重跑 → 逐表与一次成功相等。
-/// 「房间提交前」= 最后一个模型块之后；「`task_end` 前」= 房间块之后。
 #[tokio::test(flavor = "multi_thread")]
 async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_the_clean_state() {
     use crate::data_interface::fast_delete::rollback_to_watermark_on;
@@ -1668,16 +1293,11 @@ async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_t
         );
         let db = seeded_db(&format!("task_crash_{killed_after}")).await;
         run_steps(&db, &steps[..killed_after]).await;
-        assert_eq!(
-            write_state_status(&db).await.as_deref(),
-            Some("writing"),
-            "{context}: 崩溃残留必须是 writing"
-        );
+        assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"), "{context}: 崩溃残留必须是 writing");
 
         // 重启的水化段。
         let report = rollback_to_watermark_on(&db, DBNUM, BASE_SESNO, WriteIntent::ApplyWindow)
-            .await
-            .expect("rollback to watermark");
+            .await.expect("rollback to watermark");
         assert!(!report.wiped, "{context}");
         // 夹具的窗口前世界只有数据水位（模型水位是 NONE）：`math::min([NONE ?: 0, S])` = 0，
         // 而已经盖到 T 的那几档（尾事务后 / task_end 前）都得退回 S——崩溃不分面（D3）。
@@ -1689,11 +1309,7 @@ async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_t
             }),
             "{context}: 两水位退到 S（崩溃不分面）"
         );
-        assert_eq!(
-            write_state_status(&db).await,
-            None,
-            "{context}: 回退删标记行"
-        );
+        assert_eq!(write_state_status(&db).await, None, "{context}: 回退删标记行");
         let leftovers = ids(
             &db,
             format!(
@@ -1702,42 +1318,18 @@ async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_t
             ),
         )
         .await;
-        assert!(
-            leftovers.is_empty(),
-            "{context}: 模型面 sesno > S 的行必须删干净 {leftovers:?}"
-        );
+        assert!(leftovers.is_empty(), "{context}: 模型面 sesno > S 的行必须删干净 {leftovers:?}");
 
         // 重跑 S→T：开工标记 → 整条时间线。
-        apply_all(
-            &db,
-            &[render_mark_writing(
-                DBNUM,
-                BASE_SESNO,
-                END_SESNO,
-                WriteIntent::ApplyWindow,
-            )],
-        )
-        .await
-        .expect("re-mark writing");
+        apply_all(&db, &[render_mark_writing(DBNUM, BASE_SESNO, END_SESNO, WriteIntent::ApplyWindow)])
+        .await.expect("re-mark writing");
         run_steps(&db, &steps).await;
-        assert_converged(
-            &db,
-            &expected,
-            BASE_SESNO,
-            WriteIntent::ApplyWindow,
-            &context,
-        )
-        .await;
+        assert_converged(&db, &expected, BASE_SESNO, WriteIntent::ApplyWindow, &context).await;
     }
 }
 
 /// ModelOnly：数据已经在 T、模型停在 S 的库上跑一个只写模型的任务，在模型第 k 块 kill。
-///
-/// 回退按标记记的 S = 模型水位走，但**不动数据面**（t-664 ⑥，`fast_delete::render_rollback`）：
-/// 这类任务没写过数据，退数据面只会把上一窗已收口的 (S, applied] 数据行删掉、而重排的 ModelOnly
-/// 又不补数据。所以回退只删 `model_sesno > S` 的模型行、`source_end_sesno > S` 的凭证、
 /// 整库房间边，`model_sesno` 退到 S、`applied_sesno` 原地不动；重跑就是同意图的
-/// ModelOnly S→T（模型 + 开关开启时的房间 + 收尾），终态与一次成功逐表相等。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_watermark_and_reruns() {
     use crate::data_interface::fast_delete::rollback_to_watermark_on;
@@ -1747,10 +1339,7 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
     async fn data_at_t(label: &str) -> Surreal<Any> {
         let f = fixture();
         let db = seeded_db(label).await;
-        let mut steps: Vec<Step> = production_batches_with_elements(&f, 1)
-            .into_iter()
-            .map(Step::Data)
-            .collect();
+        let mut steps: Vec<Step> = production_batches_with_elements(&f, 1).into_iter().map(Step::Data).collect();
         steps.push(Step::DataTail { baseline: false });
         run_steps(&db, &steps).await;
         apply_all(
@@ -1760,8 +1349,7 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
                 render_mark_writing(DBNUM, BASE_SESNO, END_SESNO, WriteIntent::ModelOnly),
             ],
         )
-        .await
-        .expect("model-only fixture");
+        .await.expect("model-only fixture");
         db
     }
     let mut model_only: Vec<Step> = model_steps(&f);
@@ -1773,23 +1361,16 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
     let expected = snapshot_data_tables(&clean).await.expect("clean snapshot");
 
     // 数据面在崩溃前后都该原样：拿一份「数据在 T、还没跑模型」的快照当对照。
-    let data_only = snapshot_data_tables(&data_at_t("model_only_data_only").await)
-        .await
-        .expect("data-only snapshot");
+    let data_only = snapshot_data_tables(&data_at_t("model_only_data_only").await).await.expect("data-only snapshot");
 
     for killed_after in 1..model_only.len() {
         let context = format!("model-only kill after {} step(s)", killed_after);
         let db = data_at_t(&format!("model_only_crash_{killed_after}")).await;
         run_steps(&db, &model_only[..killed_after]).await;
-        assert_eq!(
-            write_state_status(&db).await.as_deref(),
-            Some("writing"),
-            "{context}"
-        );
+        assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"), "{context}");
 
         let report = rollback_to_watermark_on(&db, DBNUM, BASE_SESNO, WriteIntent::ModelOnly)
-            .await
-            .expect("rollback");
+            .await.expect("rollback");
         assert!(!report.wiped, "{context}");
         assert_eq!(
             watermark_pair(&db).await,
@@ -1800,16 +1381,9 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
             "{context}: 模型水位退回 S，数据水位原地不动"
         );
         // 数据面一行不少、模型面 / 房间面回到「还没跑模型」那一刻。被删空的表还留着表定义，
-        // 对照库里则从没建过——「不存在」与「空」在这里是一回事。
-        let after_rollback = snapshot_data_tables(&db)
-            .await
-            .expect("post-rollback snapshot");
+        let after_rollback = snapshot_data_tables(&db).await.expect("post-rollback snapshot");
         for (table, rows) in &data_only {
-            assert_eq!(
-                after_rollback.get(table),
-                Some(rows),
-                "{context}: 回退不得动 {table}（数据面）"
-            );
+            assert_eq!(after_rollback.get(table), Some(rows), "{context}: 回退不得动 {table}（数据面）");
         }
         for (table, rows) in &after_rollback {
             if table == "spatial_epoch" || data_only.contains_key(table) {
@@ -1823,17 +1397,8 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
         }
 
         // 重排同意图：ModelOnly S→T。
-        apply_all(
-            &db,
-            &[render_mark_writing(
-                DBNUM,
-                BASE_SESNO,
-                END_SESNO,
-                WriteIntent::ModelOnly,
-            )],
-        )
-        .await
-        .expect("re-mark writing");
+        apply_all(&db, &[render_mark_writing(DBNUM, BASE_SESNO, END_SESNO, WriteIntent::ModelOnly)])
+        .await.expect("re-mark writing");
         run_steps(&db, &model_only).await;
         assert_converged(&db, &expected, BASE_SESNO, WriteIntent::ModelOnly, &context).await;
     }
@@ -1848,21 +1413,10 @@ async fn an_initialization_killed_at_any_step_wipes_and_reruns_from_scratch() {
     let f = fixture();
     let steps = initialization_steps(&f);
     async fn empty_db(label: &str) -> Surreal<Any> {
-        let db = fresh_mem_db("replay_parity", label)
-            .await
-            .expect("mem boots");
+        let db = fresh_mem_db("replay_parity", label).await.expect("mem boots");
         init_schema_on(&db).await.expect("production schema");
-        apply_all(
-            &db,
-            &[render_mark_writing(
-                DBNUM,
-                0,
-                END_SESNO,
-                WriteIntent::Initialize,
-            )],
-        )
-        .await
-        .expect("initialize marker");
+        apply_all(&db, &[render_mark_writing(DBNUM, 0, END_SESNO, WriteIntent::Initialize)])
+        .await.expect("initialize marker");
         db
     }
 
@@ -1881,21 +1435,13 @@ async fn an_initialization_killed_at_any_step_wipes_and_reruns_from_scratch() {
     );
 
     for killed_after in 1..steps.len() {
-        let context = format!(
-            "init kill after step {killed_after} ({})",
-            steps[killed_after - 1].label()
-        );
+        let context = format!("init kill after step {killed_after} ({})", steps[killed_after - 1].label());
         let db = empty_db(&format!("init_crash_{killed_after}")).await;
         run_steps(&db, &steps[..killed_after]).await;
-        assert_eq!(
-            write_state_status(&db).await.as_deref(),
-            Some("writing"),
-            "{context}"
-        );
+        assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"), "{context}");
 
         let report = rollback_to_watermark_on(&db, DBNUM, 0, WriteIntent::Initialize)
-            .await
-            .expect("rollback = wipe");
+            .await.expect("rollback = wipe");
         assert!(report.wiped, "{context}: 初始化的回退是整库 wipe");
         assert_eq!(report.target_watermark, 0);
         for table in [
@@ -1908,28 +1454,11 @@ async fn an_initialization_killed_at_any_step_wipes_and_reruns_from_scratch() {
             "room_panel_relate",
         ] {
             let rows = ids(&db, format!("SELECT VALUE <string>id FROM {table};")).await;
-            assert!(
-                rows.is_empty(),
-                "{context}: wipe 之后 {table} 还剩 {rows:?}"
-            );
+            assert!(rows.is_empty(), "{context}: wipe 之后 {table} 还剩 {rows:?}");
         }
-        assert_eq!(
-            write_state_status(&db).await,
-            None,
-            "{context}: 标记行最后删"
-        );
-
-        apply_all(
-            &db,
-            &[render_mark_writing(
-                DBNUM,
-                0,
-                END_SESNO,
-                WriteIntent::Initialize,
-            )],
-        )
-        .await
-        .expect("re-mark writing");
+        assert_eq!(write_state_status(&db).await, None, "{context}: 标记行最后删");
+        apply_all(&db, &[render_mark_writing(DBNUM, 0, END_SESNO, WriteIntent::Initialize)])
+        .await.expect("re-mark writing");
         run_steps(&db, &steps).await;
         assert_converged(&db, &expected, 0, WriteIntent::Initialize, &context).await;
     }
@@ -1943,14 +1472,7 @@ fn initialization_steps(f: &Fixture) -> Vec<Step> {
             EleOperationData::new(
                 f.site,
                 END_SESNO as u32,
-                EleOperationDetail::Add(full_element(
-                    f.site,
-                    RefU64(0),
-                    "SITE",
-                    "/RP-SITE",
-                    &[],
-                    &[f.equi],
-                )),
+                EleOperationDetail::Add(full_element(f.site, RefU64(0), "SITE", "/RP-SITE", &[], &[f.equi])),
             ),
             EleOperationData::new(
                 f.equi,
@@ -1972,35 +1494,17 @@ fn initialization_steps(f: &Fixture) -> Vec<Step> {
             EleOperationData::new(
                 f.reused,
                 END_SESNO as u32,
-                EleOperationDetail::Add(full_element(
-                    f.reused,
-                    f.equi,
-                    "NOZZ",
-                    "/RP-OLD-NOZZ",
-                    &[],
-                    &[],
-                )),
+                EleOperationDetail::Add(full_element(f.reused, f.equi, "NOZZ", "/RP-OLD-NOZZ", &[], &[])),
             ),
             EleOperationData::new(
                 f.new_box,
                 END_SESNO as u32,
-                EleOperationDetail::Add(full_element(
-                    f.new_box,
-                    f.equi,
-                    "BOX",
-                    "/RP-NEW-BOX",
-                    &[],
-                    &[],
-                )),
+                EleOperationDetail::Add(full_element(f.new_box, f.equi, "BOX", "/RP-NEW-BOX", &[], &[])),
             ),
         ],
     )]);
-    let changes =
-        crate::data_interface::ele_ops::terminal_persist_changes(&window, &HashMap::new());
-    let limits = crate::data_interface::tx_limits::DataTxLimits {
-        elements: 1,
-        ..Default::default()
-    };
+    let changes = crate::data_interface::ele_ops::terminal_persist_changes(&window, &HashMap::new());
+    let limits = crate::data_interface::tx_limits::DataTxLimits { elements: 1,..Default::default() };
     let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
         &changes,
         &[],
@@ -2021,7 +1525,6 @@ fn initialization_steps(f: &Fixture) -> Vec<Step> {
 // ───────────────────────────── 源码钉（ADR-072 W2，计划 R1 验收）─────────────────────────────
 
 /// 数据尾事务**不写** `finished`、也不再删旧恢复记录 `increment_update_attempt`；`finished`
-/// 全库只有任务收尾那一笔写得出、而且恰好一句。
 #[test]
 fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once() {
     let render = crate::data_interface::increment_tail::render_finalize_tail(
@@ -2045,27 +1548,24 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
         "DELETE increment_update_attempt:",
         WRITE_STATE_TABLE,
     ] {
-        assert!(
-            !tail.contains(forbidden),
-            "数据尾事务不许出现 {forbidden:?}（ADR-072 D1 / W2）: {tail}"
-        );
+        assert!(!tail.contains(forbidden), "数据尾事务不许出现 {forbidden:?}（ADR-072 D1 / W2）: {tail}");
     }
     // 源码本身也钉一遍：渲染器改了形状、测试没跟上时，这一句先红。
-    let production = include_str!("increment_tail.rs")
-        .split("#[cfg(test)]")
-        .next()
-        .unwrap()
-        .to_owned();
+    let production = [
+        include_str!("increment_tail.rs"),
+        include_str!("../../crates/aios-increment/src/increment_tail.rs"),
+    ]
+    .into_iter()
+    .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))
+    .collect::<Vec<_>>()
+    .join("\n");
     for forbidden in [
         "'finished'",
         "STATUS_FINISHED",
         "render_mark_finished",
         "DELETE increment_update_attempt:",
     ] {
-        assert!(
-            !production.contains(forbidden),
-            "increment_tail.rs 生产段不许出现 {forbidden:?}"
-        );
+        assert!(!production.contains(forbidden), "increment_tail.rs 生产段不许出现 {forbidden:?}");
     }
 
     let end = crate::data_interface::task_end::TaskEnd {

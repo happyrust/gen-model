@@ -5,7 +5,7 @@
     "suppo/spco-cascade 靶不在 testbed（8009 专属）；manual_update 二遍是长跑专项——均不在此批。"
   ],
   "config": "python/testbed/DbOption-pytest",
-  "features": "http_api",
+  "features": "project_hd",
   "default_timeout_secs": 1200,
   "tests": [
     { "name": "live_bran_pending_is_actually_regenerated" },

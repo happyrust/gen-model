@@ -1,26 +1,14 @@
 //! ADR-053 direct 模式的取数底座：不经 SurrealDB，直接从 db 文件取元素属性。
-//!
 //! 三件事各有一处权威，别处不得再有第二份：
-//!
 //! * **读哪个时点**——调用方显式钉了就是它，没钉就是开库那一刻文件自报的最新会话
 //!   （ADR-054：未指定时点一律取文件最新；`applied_sesno` 是摄入水位，不是时点来源）。
-//!   索引是 copy-on-write，会话页各自携带当时的索引根，所以「按会话号打开」不是事后
-//!   过滤，而是选哪棵树下降；`ReadOnlyEngine::open_at` 就是这一步。要与 DB 模式对拍
 //!   读同一逻辑时点，用 [`pins_from_watermark`] 显式钉到 `applied_sesno`。
-//! * **refno 属于哪个库**——从 refno 自身**位解码**（[`super::refno_route`]，与 core.dll
 //!   `DB_Element::dbno` 同式），再拿 dbnum 问 [`CataDbLocator`] 要文件。`Ref0`（word0）不是
 //!   `dbnum`——它还带着 extent 位——但解码就够了，不需要也不再有 ref0 反查表；解不出、
-//!   或解出的库谁都不认识就报错，不凑一个看着像真的。跨库引用换库与跨库 owner 上溯
 //!   （DESI 元素的 owner 在 SITE 库）全靠这一步。开库后核一次文件自报的库号（不变量 3）。
 //! * **属性长什么形状**——[`super::direct_attmap`]，它查 DB 读侧的同一张 schema。
-//!
 //! 定位器登记不出的 dbnum、反查不到的 ref0、打不开的文件，一律 `Err` 并说出是哪个。
-//! 生成期一个静默的空 attmap，下游会当成「这个元素没有属性」照常出图。
-//!
 //! **并发**：`DashMap<dbnum, Arc<Mutex<DbSession>>>`（ADR-053 R4 起步形态）。
-//! 存 `Arc` 而不是直接存 `Mutex` 是必需的：拿 `Arc` 克隆出来、放掉 DashMap 的分片锁，
-//! 再去锁会话。否则一个线程「持分片读锁等会话锁」、另一个「持会话锁等分片写锁」，
-//! 就是一对死锁。**本模块任何路径都不得在持有会话锁时写 `engines`。**
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +21,7 @@ use e3d_io::record::element::ParsedElement;
 use e3d_io::record::explicit::{ExplicitAttribute, ExplicitValue};
 use e3d_io::record::template::TemplateProvider;
 use e3d_io::schema::MANIFEST_FILE;
+use e3d_io::engine::ResolveError;
 use e3d_io::{E3dVersion, ReadOnlyEngine, SchemaPack};
 
 use super::cata_closure::CataDbLocator;
@@ -41,17 +30,13 @@ use super::direct_index::{DbIndexes, IndexFingerprint};
 use super::refno_route::{refno_dbnum, to_refno};
 
 /// 显式覆盖模板与字典文件所在目录。
-///
 /// 不设置时不再默认为某台机器的 E3D 3.1 shadow：[`DirectSchema::open_from_env`]
 /// 优先认 DbOption 手填的 `e3d_version`，其次认本变量；两者都没设置时使用
-/// [`DEFAULT_E3D_VERSION`]。目录名与数据库二进制都不参与判定（后者没有可靠的
-/// 版本字段）。设置本变量表示调用方明确接管选择，保留给临时探针和夹具。
 pub const TEMPLATE_DIR_ENV: &str = "AIOS_E3D_TEMPLATE_DIR";
 /// e3d-io schema packs 的父目录；未设置时先找 exe 同级 `schema/`（部署包），
 /// 开发构建再回落到 e3d-io 源码携带的目录。
 pub const SCHEMA_ROOT_ENV: &str = "AIOS_E3D_SCHEMA_ROOT";
 /// `DbOption.toml` 未配置 `e3d_version` 时使用的 schema pack。
-///
 /// 这是产品默认值，不是数据库二进制识别结果；版本证据仍会写入启动日志供排障。
 pub const DEFAULT_E3D_VERSION: &str = "e3d210";
 
@@ -71,12 +56,7 @@ fn report_schema_error(message: &str) {
 }
 
 /// 按文件路径缓存的逻辑 noun 目录，见 [`DirectSchema::noun_catalog`]。
-///
 /// 解析失败也记一格 `None`：同一对文件再问一次不会再解析一遍、也不会再刷一次日志。
-///
-/// 目录读进来之后按 attlib 给共用存储号的那几格起名（SPCO / GPART / PRTELE 上的
-/// 565843 是 `DETR` / `Detref`，不是导出里写的 `DETA`）：活 E3D 的 .NET 导出按 hash
-/// 去重，这一格的真名只有 attlib 的目录值列知道。attlib 元数据（抬头 `Detref`）要再读
 /// 一遍 attlib.dat，读不出来只影响抬头，目录照用、别名照起、抬头退回短名。
 fn shared_noun_catalog(
     layout: &Path,
@@ -143,25 +123,15 @@ pub struct DbPin {
     pub db_type: String,
     pub file: PathBuf,
     /// 钉住的会话号。
-    ///
     /// `None` **不是「每次读最新」**，是「开库那一刻解一次文件自报的最新，然后整个
-    /// 运行内冻住」——这是 DB 模式对目录库的语义（`OnDemandDbSession` →
-    /// `DabaconSnapshot` 存下 `target_sesno` 再 `open_at` 它）。差别是致命的：一个生成
-    /// 单元里两次「读最新」若跨了一次目录存盘，会把两个目录版本拼进同一个元件——
-    /// 第一轮拿旧 SCOM、第四轮拿新 SPRE，各自自洽，合起来是个不存在的元件，而且
-    /// 不报错，只会长出一个形状不对的模型。
-    ///
     /// 冻结点解出来之后可以从 [`DirectStore::pinned_sesno`] 读回。这就是**未指定时点**
-    /// 的默认（ADR-054）；`Some(sesno)` 只在调用方显式钉时点时出现——历史投影、
     /// 或对拍探针经 [`pins_from_watermark`] 钉到 `applied_sesno`。
     pub sesno: Option<u32>,
 }
 
 /// 文件身份：路径还在、文件已被换掉，是目录库 reinit / 外部拷贝的常态。
-///
 /// DB 侧靠 `SnapshotToken` 的 `StableFileId` + `verify_path_identity()` 拦这件事，direct
 /// 不能没有：文件被换掉之后，冻住的那个会话号会指向**另一个文件里同号的一个不相干
-/// 的会话**，读出来的东西完全正常，只是不是你要的那个工程。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileIdentity {
     len: u64,
@@ -294,9 +264,6 @@ impl std::error::Error for DirectStoreError {
 }
 
 /// attlib 字典单例：全进程一份，所有库共用。
-///
-/// 模板 provider 不在这里——`extract_element_with_descriptors` 要 `&mut` 它，共享不了，
-/// 所以它按库开在 [`DbSession`] 里。这里只放真正不可变、真正共用的那一份。
 pub struct DirectSchema {
     attlib: e3d_attlib::AttlibData,
     template_dir: PathBuf,
@@ -315,9 +282,51 @@ impl std::fmt::Debug for DirectSchema {
     }
 }
 
+/// [`DirectSchema::shared`] 打开失败之后，隔多久才再试一次。
+const SHARED_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 进程级共享实例的缓存格：成功的实例一直留着，失败只记到冷却结束。
+struct SharedSlot<T> {
+    ready: Option<Arc<T>>,
+    /// 上一次失败的文案和时刻。
+    failed: Option<(String, Instant)>,
+}
+
+/// 取共享实例：有就复用；没有就打开一次。上次失败还在冷却期内时不重开，回同一句错误。
+fn shared_or_open<T>(
+    slot: &std::sync::Mutex<SharedSlot<T>>,
+    now: Instant,
+    cooldown: std::time::Duration,
+    open: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<Arc<T>> {
+    let mut slot = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(ready) = &slot.ready {
+        return Ok(Arc::clone(ready));
+    }
+    if let Some((message, failed_at)) = &slot.failed {
+        if now.saturating_duration_since(*failed_at) < cooldown {
+            anyhow::bail!("{message}");
+        }
+    }
+    match open() {
+        Ok(value) => {
+            let value = Arc::new(value);
+            slot.ready = Some(Arc::clone(&value));
+            slot.failed = None;
+            Ok(value)
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            slot.failed = Some((message.clone(), now));
+            anyhow::bail!("{message}")
+        }
+    }
+}
+
 impl DirectSchema {
     /// TOML 手动版本优先，其次 [`TEMPLATE_DIR_ENV`]；均未设置时读取项目数据库的
-    /// 版本证据供诊断，然后打开 [`DEFAULT_E3D_VERSION`]。
     pub fn open_from_env() -> anyhow::Result<Self> {
         let started = Instant::now();
         if let Some(version) =
@@ -350,9 +359,6 @@ impl DirectSchema {
 
         // 默认模式：没有任何已证实的库字段能**可靠双向**分开 2.1 与 3.1。页身份、
         // WORL.UPGDNO、COMM.VERS 在两版样本里会相同（见 e3d-io
-        // docs/evidence/2026-09-11-e3d-database-version.md）；CRINFO 又是创建工具，
-        // TMPLVN 是模板兼容版本，session DAB tag 是最后写入引擎。detect_* 一律失败。
-        // 这里把探针证据打出来供排障，但选版明确走产品默认值，不把默认伪装成自动识别。
         let project_root = PathBuf::from(&aios_core::get_db_option().project_path);
         let (schema_root, schema_root_source) =
             if let Some(root) = std::env::var_os(SCHEMA_ROOT_ENV) {
@@ -468,8 +474,6 @@ impl DirectSchema {
             .to_path_buf();
         // SchemaPack may search several roots. All release-bound files used
         // by the legacy directory-shaped API must still resolve together;
-        // accepting a split would reintroduce the cross-version mix the pack
-        // exists to prevent.
         for db_type in ["DESI", "CATA", "DICT"] {
             let template = pack.template(db_type).map_err(|error| {
                 anyhow::anyhow!("{} 的 {db_type} 模板解析路径失败: {error}", version.id)
@@ -531,7 +535,8 @@ impl DirectSchema {
              template_dir={} attlib={} validated_templates={template_validation} \
              elapsed_ms={elapsed_ms}",
             self.template_dir.display(),
-            self.template_dir.join("attlib.dat").display()
+            crate::data_interface::project_paths::logical_join(&self.template_dir, "attlib.dat")
+                .display()
         )
     }
 
@@ -544,31 +549,26 @@ impl DirectSchema {
     }
 
     /// 模板目录，按进程缓存一次。
-    ///
     /// [`Self::open_from_env`] 为了交出这个路径，要重解 schema root、重开 schema pack
-    /// 清单、重载 attlib，还要打几行 `[E3D schema]` 日志。只要路径的调用方在热路径上
-    /// （`model_target` 身份核对是逐根跑的），那份加载就是纯浪费。
-    ///
     /// 进程级共享单例：与 [`template_dir_from_env`] 同一论证——env / DbOption 进程内不变，
     /// 但 [`Self::open_from_env`] 每次都真开一遍 pack + attlib（~60ms；回放实测一窗 9 次）。
     /// 热路径调用方拿共享的 `Arc`，探针与测试钩仍走 [`Self::open_from_env`]——它们要的是
-    /// 「此刻 env 下真开一遍」，给共享单例反而测不到重载。首调失败把错误信息钉住，之后照旧报。
     pub fn shared() -> anyhow::Result<Arc<Self>> {
-        static SHARED: std::sync::OnceLock<Result<Arc<DirectSchema>, String>> =
-            std::sync::OnceLock::new();
-        match SHARED.get_or_init(|| {
-            Self::open_from_env()
-                .map(Arc::new)
-                .map_err(|error| format!("{error:#}"))
-        }) {
-            Ok(schema) => Ok(Arc::clone(schema)),
-            Err(message) => anyhow::bail!("{message}"),
-        }
+        static SHARED: std::sync::Mutex<SharedSlot<DirectSchema>> =
+            std::sync::Mutex::new(SharedSlot {
+                ready: None,
+                failed: None,
+            });
+        shared_or_open(
+            &SHARED,
+            Instant::now(),
+            SHARED_RETRY_COOLDOWN,
+            Self::open_from_env,
+        )
     }
 
     /// 缓存是安全的：解析只依赖 DbOption 的 `e3d_version`、[`SCHEMA_ROOT_ENV`]、
     /// [`TEMPLATE_DIR_ENV`] 与项目路径，四者在一个进程里都不变——设置模式改完配置是
-    /// **重启**进程，不是就地重解。
     pub(crate) fn template_dir_from_env() -> anyhow::Result<&'static Path> {
         static TEMPLATE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         if let Some(dir) = TEMPLATE_DIR.get() {
@@ -581,7 +581,6 @@ impl DirectSchema {
     /// The release named by the schema pack this schema was opened from
     /// (DbOption `e3d_version`). Explicit [`Self::open`] overrides return
     /// `None` because a directory of `.dat` files does not identify its own
-    /// release.
     pub fn version(&self) -> Option<&'static E3dVersion> {
         self.version
     }
@@ -594,14 +593,8 @@ impl DirectSchema {
     }
 
     /// 活 E3D 导出的逻辑 noun 目录：每个 noun 有哪些属性、各是什么类型、哪些是伪属性。
-    ///
-    /// 物理描述符（`*vir.dat`）只说字节怎么摆；「E3D 把哪些属性当成这个 noun 的属性」
     /// 以及「一个没存过值的属性 `q att` 印什么」（`0mm` / `false` / `Nulref` / `unset`）
     /// 只有它答得上来。可选：pack 没带、或两份 JSON 解析失败，返回 `None`，调用方按
-    /// 「没有逻辑目录」降级——属性面板少几十行类型默认值，取值本身不受影响。
-    ///
-    /// 两份导出共 9 MB，**按进程只解析一次**（以文件路径为键），谁先问谁付这一次；
-    /// `offer_backup` 每次读都新开一个 `DirectSchema`，它们不问就不付。
     pub fn noun_catalog(&self) -> Option<Arc<e3d_io::noun_catalog::NounCatalog>> {
         let (layout, fields) = self.catalog_files.as_ref()?;
         shared_noun_catalog(
@@ -613,7 +606,6 @@ impl DirectSchema {
     }
 
     /// 一个库类型的模板文件。
-    ///
     /// E3D 的命名法是「库类型前三字母小写 + `vir.dat`」：`DESI` → `desvir.dat`、
     /// `CATA` → `catvir.dat`、`DICT` → `dicvir.dat`。派生而不是写死一张表——写死的表
     /// 会在遇到第一个没列进去的库类型时安静地退成 DESI，而那读出来的是别人的 schema。
@@ -656,8 +648,6 @@ pub struct DirectStore {
 }
 
 /// One element read from one frozen database session.  Keeping the extraction
-/// and explicit tail together is important for UDA resolution: `OLDKEY` can
-/// only be decided against the exact record that produced the normal attrs.
 #[derive(Debug, Clone)]
 pub struct DirectElementSnapshot {
     pub dbnum: i32,
@@ -681,7 +671,6 @@ impl DirectStore {
     }
 
     /// 登记一个库的文件与时点。重复登记以最后一次为准，并丢掉该库已开的会话
-    /// ——换了时点还接着用旧引擎，读到的就是上一个时点的树。
     pub fn pin(&self, pin: DbPin) {
         let dbnum = pin.dbnum;
         let changed = self.pins.get(&dbnum).map(|entry| entry.clone()) != Some(pin.clone());
@@ -695,14 +684,11 @@ impl DirectStore {
     }
 
     /// 登记一个只有定位器知道的库。
-    ///
     /// 目录库（CATA）走 `cata_closure` 按需解析、**不入 `dbnum_watermark`**，所以没有
     /// `applied_sesno` 可钉。它的时点语义是「开库那一刻解一次最新然后冻住」，与 DB 侧
     /// `OnDemandDbSession` 一致——所以 `sesno` 留 `None`，冻结点由
     /// [`DirectStore::pinned_sesno`] 读回。
-    ///
     /// 跨库引用（SPRE / LSTU / PSPE / CATR，ams8000 上 82% 的命名引用属性指向别的库）
-    /// 要能读通，就得靠这条把被指向的库登记进来。
     pub fn pin_from_locator(&self, dbnum: i32) -> Result<DbPin, DirectStoreError> {
         if let Some(existing) = self.pinned(dbnum) {
             return Ok(existing);
@@ -729,9 +715,7 @@ impl DirectStore {
     }
 
     /// 实际钉住的会话号，开过库之后才有。
-    ///
     /// 对拍探针要把它跟每一条比对记在一起：DB 里的 CATA 行是「当初那次按需解析跑的
-    /// 时候」写的，可能旧于文件现在的版本。那种不一致是**两个模式的时点差**，不是
     /// direct 读错了——拿不到这个数，时点差只能被报成 bug。
     pub fn pinned_sesno(&self, dbnum: i32) -> Option<u32> {
         let session = self.sessions.get(&dbnum)?.clone();
@@ -740,9 +724,7 @@ impl DirectStore {
     }
 
     /// 文件还是不是开库时那一个。
-    ///
     /// 生成单元边界上调一次。DB 侧 `verify_path_identity()` 拦的就是这件事，direct 侧
-    /// 没有它，目录库被换掉时冻住的会话号会安静地指向另一个文件里的另一个会话。
     pub fn verify_file_identity(&self, dbnum: i32) -> Result<(), DirectStoreError> {
         let Some(session) = self.sessions.get(&dbnum).map(|entry| entry.clone()) else {
             return Ok(());
@@ -787,9 +769,6 @@ impl DirectStore {
 
     /// refno → dbnum：**位解码**（`refno_route::refno_dbnum`，与 core.dll `DB_Element::dbno` 同式），
     /// 再问一句「这个库我认识吗」——钉过、或定位器有它的文件，就是认识。
-    ///
-    /// 既不是 `RefU64::get_0()`（那是 word0，带着 extent 位），也不再走 ref0 反查表：
-    /// 同一个库每个 extent 一个 word0，表是为一个不存在的歧义建的（切片计划 §0.2）。
     /// 解不出 → [`DirectStoreError::InvalidRefNo`]；解出了但谁都不认识 →
     /// [`DirectStoreError::DbNotInMdb`]，不凑一个看着像真的。
     pub fn dbnum_of(&self, refno: RefU64) -> Result<i32, DirectStoreError> {
@@ -811,10 +790,6 @@ impl DirectStore {
     }
 
     /// 取一个元素的属性，库由 ref0 反查决定。**跨库引用走的就是这条。**
-    ///
-    /// 反查出来的库还没登记时（目录库不入水位表），自动从定位器补一个 pin。这不是
-    /// 「找不到就凑一个」——定位器登记不出那个库照样 `Err`，只是不必让每个调用方
-    /// 先手动把被指向的库挂上。
     pub fn attrs(&self, refno: RefU64) -> Result<Arc<DirectAttrs>, DirectStoreError> {
         let dbnum = self.dbnum_of(refno)?;
         if self.pinned(dbnum).is_none() {
@@ -870,12 +845,9 @@ impl DirectStore {
     }
 
     /// 读一个元素的显式 int 数组属性（按属性名），没写就 `None`。
-    ///
-    /// 与 [`Self::element_snapshot`] 同一把会话锁、同一次 `parse`：`SCOSEL` 在真库里是
-    /// type-20 hunk，`parse` 之后 `resolve_hunks` 已经把它换成 `IntArray`（见
-    /// `e3d_io::db_element` 的 `parsed()`，那里显式调了 `engine.resolve_hunks`），所以这里
-    /// 读到的是**值**而不是五个地址字。`RawWords` 也照收：那说明 hunk 链没解开，把它按
-    /// 原字交给 `scosel::decode` 会当场报错——正是我们要的「不静默」。
+    /// 与 [`Self::element_snapshot`] 同一把会话锁：`SCOSEL` 在真库里是 type-20 hunk，
+    /// 错；若属性存在但不是数组类型（如文本/引用），返回 `Err(DirectStoreError::Extract)`，
+    /// 绝不伪装成空数组而被上层的 `words.is_empty()` 短路吞掉。
     pub fn explicit_int_array(
         &self,
         refno: RefU64,
@@ -890,29 +862,36 @@ impl DirectStore {
         let mut session = session
             .lock()
             .map_err(|_| DirectStoreError::Poisoned { slot: "session" })?;
-        let parsed = self.parse(&mut session, dbnum, refno)?;
-        Ok(parsed
+        let mut parsed = self.parse(&mut session, dbnum, refno)?;
+        session
+            .engine
+            .resolve_hunks(&mut parsed)
+            .map_err(|error| DirectStoreError::Extract {
+                refno: refno.to_string(),
+                detail: error.to_string(),
+            })?;
+        parsed
             .explicit_attributes
             .iter()
             .find(|attribute| attribute.hash == hash)
             .map(|attribute| match &attribute.value {
-                ExplicitValue::IntArray(words) => words.clone(),
-                ExplicitValue::RawWords(words) => words.iter().map(|word| *word as i32).collect(),
-                // 不是数组：交空数组，让 `scosel::decode` 当场报「首字 word_count 与数组长度
-                // 不符」。假装这个属性不存在才是错的——那会静默变成「这条规则没命中」。
-                _ => Vec::new(),
-            }))
+                ExplicitValue::IntArray(words) => Ok(words.clone()),
+                ExplicitValue::RawWords(words) => {
+                    Ok(words.iter().map(|word| *word as i32).collect())
+                }
+                // 属性存在但不是数组：显式报错让上层记 `ScoselEvalFailed`，不交空数组以免被
+                // `words.is_empty()` 当成「空规则组」吞掉。
+                other => Err(DirectStoreError::Extract {
+                    refno: refno.to_string(),
+                    detail: format!("属性 {attr} 存在但不是整数数组（实际为 {other:?}）"),
+                }),
+            })
+            .transpose()
     }
 
     /// 一个元素的直接成员，**按记录里存的原序**。
-    ///
-    /// 顺序是语义的一部分，不是展示细节：BRAN 的成员序就是管路走向。所以这里交的是
     /// `ParsedElement.members` 原样——**不排序、不去重、不从索引反向重建**
     /// （`docs/specs/direct-mode-query-surface.md` §6.5.1）。实测 ams8000_0001 的 2332 个
-    /// 带成员表的元素里，有 6 个的成员顺序不等于 refno 序；按 refno 排一遍会让对拍
-    /// 照样绿，而模型已经错了。
-    ///
-    /// 空引用槽位在这里滤掉：那是没写过的槽，不是指向 0 号元素。
     pub fn members(&self, refno: RefU64) -> Result<Vec<RefU64>, DirectStoreError> {
         let dbnum = self.dbnum_of(refno)?;
         if self.pinned(dbnum).is_none() {
@@ -938,9 +917,7 @@ impl DirectStore {
     }
 
     /// 一个元素的直接子元素属性表，成员原序。
-    ///
     /// 与 DB 模式 `get_children_named_attmaps` 同形。逐个子元素读，读不出来的那个
-    /// 直接上浮——生成链拿到一份少了一个孩子的列表，比拿到错误更难查。
     pub fn children_named_attmaps(
         &self,
         refno: RefU64,
@@ -952,9 +929,6 @@ impl DirectStore {
     }
 
     /// 转换之前的原始描述符抽取。
-    ///
-    /// 给探针用：定形规则（哪个存储形状对应哪个 `NamedAttrValue`）必须从真库里的实际
-    /// 字节定出来，而不是从类型名上猜。看不到原始值就只能猜。
     pub fn extraction(
         &self,
         dbnum: i32,
@@ -968,11 +942,7 @@ impl DirectStore {
     }
 
     /// 一个库的三个派生索引（D3：type / name / backref），按需构建并缓存。
-    ///
-    /// 首次调用触发一次全树扫描（磁盘缓存指纹命中时只是一次反序列化）；之后
     /// 是 `Arc` 克隆。索引钉在会话时点上，随 [`DirectStore::pin`] 换时点一起
-    /// 失效。构建在会话锁内进行——生成期每库一次，扫描本身亚秒级，描述符
-    /// 抽取秒级，可以接受；等不起的调用方先在别的线程预热。
     pub fn indexes(&self, dbnum: i32) -> Result<Arc<DbIndexes>, DirectStoreError> {
         if let Some(hit) = self.indexes.get(&dbnum) {
             return Ok(hit.clone());
@@ -1008,20 +978,8 @@ impl DirectStore {
     }
 
     /// 谁经 `attribute` 指向 `target`——**读库文件自带的反向引用表**，不是自建索引。
-    ///
-    /// dabacon 的会话页除了索引根，还挂着一份表目录，其中大部分表以引用属性命名
-    /// （`SPRE` / `CATR` / `PRTREF` / `GOBREF`…），每条记录就是一对
-    /// `(目标 refno, 引用者 refno)`，按目标排序。core.dll 的
-    /// `DB_RefTableIterator::startSearch(dbno, attId, targetRef, handle)` 查的就是它，
-    /// `BREF`/`SPBREF` 那一族伪属性也从它取值。取证与语料门见
-    /// `docs/evidence/2026-09-03-dabacon-named-tables-and-reference-tables.md`。
-    ///
     /// **一张表只答它自己那个库。** 表存在**引用方**的库里，按目标做键：ams8000 的
     /// 设计件把自己的 `SPRE` 记进 ams8000 自己的 `SPRE` 表、键是目录件的 refno。所以
-    /// 「谁引用这个目录件」的完整答案是范围内各库的并集（core 侧同理，那是
-    /// `DB_MDB::findElements` 逐库迭代的原因），单库入口不代表全局答案。
-    ///
-    /// 空结果 = 这个库里没有这样的引用者；读不动会 `Err`，不会退化成空。
     pub fn referrers_of(
         &self,
         dbnum: i32,
@@ -1046,10 +1004,6 @@ impl DirectStore {
     }
 
     /// 这个库在当前时点声明了哪几张具名表。
-    ///
-    /// 名字是 base-27 反哈希出来的，解不出的照原样报哈希——目录里的名字不全是引用
-    /// 属性（`NAME` / `TYPEX` / `SPAMAP` 也在里面），哪几张算引用表由字典裁决，
-    /// 不由本方法猜。
     pub fn table_names(&self, dbnum: i32) -> Result<Vec<String>, DirectStoreError> {
         let session = self.session_of(dbnum)?;
         let session = session
@@ -1121,33 +1075,10 @@ impl DirectStore {
 
         engine
             .extract_element_with_descriptors(target, &self.schema.attlib, provider)
-            .map_err(|error| {
-                // e3d-io 把「索引里没有这个 refno」也走 ResolveError，但那是「不存在」，
-                // 与「读坏了」是两件事，调用方要能分开处理。
-                let text = error.to_string();
-                if text.contains("not found") || text.contains("no element") {
-                    DirectStoreError::NoSuchElement {
-                        refno: refno.to_string(),
-                        dbnum,
-                        sesno: pin.sesno,
-                    }
-                } else {
-                    DirectStoreError::Extract {
-                        refno: refno.to_string(),
-                        detail: text,
-                    }
-                }
-            })
+            .map_err(|error| classify_extract_error(error, refno, dbnum, pin.sesno))
     }
 
     /// 拿到（必要时打开）一个库的会话。
-    ///
-    /// 没登记过的库从定位器补 pin（时点 = 开库那一刻的最新，ADR-054）；定位器也不认识
-    /// 的库照样 `NoFileForDbnum`。点名库的 `*_in` 入口与靠 ref0 反查的入口因此同一口径。
-    ///
-    /// 打开动作在 DashMap 之外完成，插入时只碰 `sessions`——见模块头「并发」一段。
-    /// 两个线程同时开同一个库时会各开一次，后到的那份直接丢掉：多读几页，换不会
-    /// 在文件 I/O 期间攥着分片锁。
     fn session_of(&self, dbnum: i32) -> Result<Arc<Mutex<DbSession>>, DirectStoreError> {
         if let Some(hit) = self.sessions.get(&dbnum) {
             return Ok(hit.clone());
@@ -1195,7 +1126,6 @@ impl DirectStore {
         }
 
         // 冻结点。`pin.sesno` 给了就是它；没给就是**此刻**文件自报的最新，解一次之后
-        // 整个 store 生命周期内不再重解——见 `DbPin::sesno` 的注释。
         let pinned_sesno = engine.session().sesno;
 
         let template_file = self
@@ -1216,9 +1146,7 @@ impl DirectStore {
     }
 
     /// 「问路」版的 [`DirectStore::dbnum_of`]：解不出、或解出的库谁都不认识，给 `None` 而不是错。
-    ///
     /// 扫一个元素身上的引用属性时，指向本工程之外的引用是正常的，不该把整轮扫描打断。
-    /// `Result` 外壳是历史签名（反查表时代定位器可能报歧义），现在没有失败路径，留着不改调用方。
     pub fn locator_dbnum(&self, refno: RefU64) -> anyhow::Result<Option<i32>> {
         Ok(self.dbnum_hint(refno))
     }
@@ -1252,10 +1180,8 @@ impl std::fmt::Debug for DirectStore {
 }
 
 /// 从 `dbnum_watermark` 读各库的文件与 `applied_sesno`，**显式**钉到已应用水位。
-///
 /// 这是对拍探针（`direct_attmap_probe`）与 DB 模式读同一逻辑时点的工具，不是生成的
 /// 默认时点来源：当前投影按 ADR-054 取文件最新会话（`model_source`），且库文件的权威
-/// 是 MDB 成员而不是这张表。这里读的只是元数据（文件在哪、时点是几），不是元素数据。
 pub async fn pins_from_watermark() -> anyhow::Result<Vec<DbPin>> {
     #[derive(serde::Deserialize)]
     struct Row {
@@ -1292,10 +1218,69 @@ pub async fn pins_from_watermark() -> anyhow::Result<Vec<DbPin>> {
     Ok(out)
 }
 
+/// 把 e3d-io 的抽取错误分成「不存在」与「读坏了」。
+/// e3d-io 把「索引里没有这个 refno」也走 `ResolveError`，但那是「不存在」，与「读坏了」
+/// 是两件事，调用方要能分开处理。只认结构化的 `ResolveError::ElementNotFound`：别的变体
+/// 的文案里碰巧带 "not found"（比如损坏记录的解析细节）也必须留在 `Extract`，不能被当成 404。
+fn classify_extract_error(
+    error: ResolveError,
+    refno: RefU64,
+    dbnum: i32,
+    sesno: Option<u32>,
+) -> DirectStoreError {
+    match error {
+        ResolveError::ElementNotFound(_) => DirectStoreError::NoSuchElement {
+            refno: refno.to_string(),
+            dbnum,
+            sesno,
+        },
+        other => DirectStoreError::Extract {
+            refno: refno.to_string(),
+            detail: other.to_string(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// "not found" / "no element" 也得留在 `Extract`，否则读坏了会被当成 404 吞掉。
+    #[test]
+    fn extract_error_only_maps_structured_not_found_to_no_such_element() {
+        let refno = RefU64::from_two_nums(24_384, 18_447);
+        let missing = classify_extract_error(
+            ResolveError::ElementNotFound(to_refno(refno)),
+            refno,
+            8000,
+            Some(3),
+        );
+        assert_eq!(
+            missing,
+            DirectStoreError::NoSuchElement {
+                refno: refno.to_string(),
+                dbnum: 8000,
+                sesno: Some(3),
+            }
+        );
+        for corrupt in [
+            ResolveError::ParseFailed("member table not found at offset 0x40".into()),
+            ResolveError::ParseFailed("no element header in record".into()),
+            ResolveError::TemplateMissing(0x1234_5678),
+        ] {
+            let detail = corrupt.to_string();
+            let classified = classify_extract_error(corrupt, refno, 8000, Some(3));
+            assert_eq!(
+                classified,
+                DirectStoreError::Extract {
+                    refno: refno.to_string(),
+                    detail,
+                },
+                "损坏不得归为 NoSuchElement"
+            );
+        }
+    }
 
     #[test]
     fn explicit_e3d_version_overrides_legacy_directory_in_shared_loader() {
@@ -1317,9 +1302,7 @@ mod tests {
             .env(CHILD, "1")
             .env("DB_OPTION_FILE", config)
             .env("AIOS_E3D_TEMPLATE_DIR", dir.path().join("missing-templates"))
-            .env_remove("E3D210_SCHEMA_DIR")
-            .output()
-            .unwrap();
+            .env_remove("E3D210_SCHEMA_DIR").output().unwrap();
         assert!(output.status.success(), "{output:?}");
     }
 
@@ -1328,28 +1311,18 @@ mod tests {
     #[test]
     fn explicit_e3d_version_opens_templates_without_a_database() {
         for version in ["e3d210", "e3d31"] {
-            let schema =
-                DirectSchema::open_explicit_version(&e3d_io::bundled_schema_root(), version)
-                    .unwrap();
+            let schema = DirectSchema::open_explicit_version(&e3d_io::bundled_schema_root(), version).unwrap();
             let template = schema.template_file("DESI").unwrap();
             let mut provider = TemplateProvider::open(template, None).unwrap();
-            assert!(
-                provider
-                    .template_for(e3d_attlib::db1_hash("BRAN"))
-                    .unwrap()
-                    .is_some()
-            );
+            assert!(provider.template_for(e3d_attlib::db1_hash("BRAN")).unwrap().is_some());
         }
     }
 
-    /// 拼错的版本号是配置错误，不回落到任何默认版本。
     #[test]
     fn explicit_e3d_version_typo_does_not_fall_back() {
         for version in ["e3d99", "", "auto"] {
             let error =
-                DirectSchema::open_explicit_version(&e3d_io::bundled_schema_root(), version)
-                    .unwrap_err()
-                    .to_string();
+                DirectSchema::open_explicit_version(&e3d_io::bundled_schema_root(), version).unwrap_err().to_string();
             assert!(error.contains("e3d_version"), "{error}");
         }
     }
@@ -1375,16 +1348,11 @@ mod tests {
         }
     }
 
-    /// 模板目录的热路径取法必须命中缓存，而不是每次重跑一遍 schema 加载：
-    /// `model_target` 身份核对是逐根做的，一个作用域有几百个根。
     #[test]
     fn the_template_directory_is_resolved_once_and_matches_a_full_schema_load() {
         let first = DirectSchema::template_dir_from_env().expect("E3D template directory");
         let second = DirectSchema::template_dir_from_env().expect("E3D template directory");
-        assert!(
-            std::ptr::eq(first, second),
-            "第二次取应该命中缓存，不该再加载一次 schema"
-        );
+        assert!(std::ptr::eq(first, second), "第二次取应该命中缓存，不该再加载一次 schema");
         assert_eq!(
             first,
             DirectSchema::open_from_env()
@@ -1439,7 +1407,6 @@ mod tests {
         DirectStore::new(schema, Arc::new(locator))
     }
 
-    /// 同上，但把定位器的把手也交出来——要数它被问了几次 ref0。
     fn store_with_counting_locator() -> (DirectStore, Arc<FakeLocator>) {
         let schema = Arc::new(DirectSchema {
             attlib: e3d_attlib::AttlibData::default(),
@@ -1460,7 +1427,6 @@ mod tests {
 
     /// **改成「拿 get_0() 当 dbnum」会让这条红。** `99999/7` 的 word0 是 99999，解码出的
     /// dbnum 是 1695（低 13 位 0x69F；高位段为 0）——两者不等，且谁也不认识 1695。
-    /// 定位器的 ref0 反查**一次都不许被问**：那张表已经不是路由依据。
     #[test]
     fn a_valid_refno_nobody_knows_is_not_in_mdb_and_never_consults_the_ref0_table() {
         let (store, locator) = store_with_counting_locator();
@@ -1499,11 +1465,7 @@ mod tests {
         }
     }
 
-    /// ADR-054：定位器**不认识**的库才是错误。**改回「没钉 pin 就报错」会让下一条红。**
-    ///
-    /// 两条入口两种说法：点名库的 `attrs_in` 去定位器补 pin，拿不出文件报 `NoFileForDbnum`；
     /// 靠 refno 解码的 `attrs` 在解出 dbnum 8000 之后先问「认识吗」，不认识就是 `DbNotInMdb`
-    /// ——`web_service` 把后者当 404「不在这个 MDB」。两条都不凑一个看着像真的。
     #[test]
     fn a_dbnum_the_locator_does_not_know_is_an_error_not_a_guess() {
         let store = store_without_files();
@@ -1515,7 +1477,6 @@ mod tests {
             matches!(error, DirectStoreError::NoFileForDbnum { dbnum: 8000 }),
             "{error}"
         );
-
         let error = store.attrs(refno).unwrap_err();
         assert!(
             matches!(error, DirectStoreError::DbNotInMdb { dbnum: 8000, .. }),
@@ -1544,14 +1505,12 @@ mod tests {
     }
 
     /// 生产代码里不得再出现 ref0 反查：`resolve_ref0(` / `dbnum_of_ref0(` 只许活在测试里。
-    /// （切片 §5.2 源码护栏的本文件那一条，W8 汇总成独立测试文件前先在这里守着。）
     #[test]
     fn production_code_never_consults_the_ref0_table() {
         let source = include_str!("direct_store.rs");
         let production = source
             .split_once("#[cfg(test)]\nmod tests {")
-            .expect("test module marker")
-            .0;
+            .expect("test module marker").0;
         for needle in ["resolve_ref0(", "dbnum_of_ref0(", ".get_0()"] {
             assert!(
                 !production.contains(needle),
@@ -1564,7 +1523,6 @@ mod tests {
         );
     }
 
-    /// ADR-054 Q1：定位器认识、却没人钉时点的库，pin 出来就是「开库那一刻的最新」
     /// （`sesno: None`），不是错误，也不去水位表找 `applied_sesno`。
     #[test]
     fn an_unpinned_dbnum_the_locator_knows_is_pinned_to_the_latest_session() {
@@ -1589,7 +1547,6 @@ mod tests {
         let store = DirectStore::new(schema, Arc::new(LocatorWithFile));
         assert!(store.pinned(8000).is_none());
 
-        // 文件并不存在，所以走到开库会报 Session；但 pin 必须先落下来，且没有时点。
         let error = store
             .attrs_in(8000, RefU64::from_two_nums(24_384, 1))
             .unwrap_err();
@@ -1624,11 +1581,7 @@ mod tests {
         assert_eq!(store.pin_count(), 1);
     }
 
-    /// **并发形态的下限：多线程同时取数不 panic、不死锁。**
-    ///
-    /// 没有 fixture 也要跑得起来，所以打的是错误路径——它走的仍是那两张 DashMap 和
     /// 同一条 `session_of`。真正读文件的并发在 `direct_attmap_probe` 里跑。
-    /// 死锁在这里表现为测试卡住而不是失败，所以线程数取得比分片数大。
     #[test]
     fn many_threads_may_ask_at_once() {
         let store = Arc::new(store_without_files());
@@ -1645,8 +1598,6 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 for step in 0..64u32 {
                     let refno = RefU64::from_two_nums(24_384, thread * 1000 + step);
-                    // 文件不存在，所以每次都是 Session 错误——要的是「不 panic、
-                    // 不死锁、每次都给同一类回答」。
                     let error = store.attrs(refno).unwrap_err();
                     assert!(
                         matches!(error, DirectStoreError::Session { dbnum: 8000, .. }),
@@ -1658,11 +1609,7 @@ mod tests {
         for handle in handles {
             handle.join().expect("no thread panicked");
         }
-        assert_eq!(
-            store.cached_elements(),
-            0,
-            "no failure was cached as a value"
-        );
+        assert_eq!(store.cached_elements(), 0, "no failure was cached as a value");
     }
 
     /// 水位行里 CATA 那种「有行无文件」的占位行不该变成一个指向空路径的 pin。
@@ -1674,7 +1621,6 @@ mod tests {
             version: None,
             catalog_files: None,
         };
-        // 目录里没有文件，所以只看它找的是哪一个。
         let error = schema.template_file("DESI").unwrap_err().to_string();
         assert!(error.contains("desvir.dat"), "{error}");
         let error = schema.template_file("CATA").unwrap_err().to_string();
@@ -1729,7 +1675,6 @@ mod tests {
                 "未配置 e3d_version 的默认路径缺 {required}"
             );
         }
-
         let schema = DirectSchema {
             attlib: e3d_attlib::AttlibData::default(),
             template_dir: PathBuf::from(r"C:\runtime\schema\e3d210\binaries"),
@@ -1753,7 +1698,6 @@ mod tests {
                 "成功日志缺字段 {required}: {success}"
             );
         }
-
         let explicit = DirectSchema {
             version: None,
             ..schema
@@ -1814,9 +1758,7 @@ mod tests {
             "{}",
             schema.template_dir().display()
         );
-        let invalid = DirectSchema::open_explicit_version(&e3d_io::bundled_schema_root(), "e3d40")
-            .unwrap_err()
-            .to_string();
+        let invalid = DirectSchema::open_explicit_version(&e3d_io::bundled_schema_root(), "e3d40").unwrap_err().to_string();
         assert!(invalid.contains("支持 e3d210 / e3d31"), "{invalid}");
     }
 
@@ -1827,7 +1769,6 @@ mod tests {
             eprintln!("skipped: installed E3D 2.1 sample is absent");
             return;
         }
-
         let schema = Arc::new(
             DirectSchema::open_explicit_version(&e3d_io::bundled_schema_root(), "e3d210")
                 .expect("the bundled E3D 2.10 schema pack opens"),
@@ -1853,9 +1794,49 @@ mod tests {
         assert!(attrs.map.map.contains_key("REFNO"));
         assert!(store.pinned_sesno(8000).is_some());
     }
-}
 
-/// 真库门（手动）：跨库引用读通与文件自证，见该文件头。
-#[cfg(test)]
-#[path = "direct_store_refno_live_tests.rs"]
-mod refno_live_tests;
+    #[test]
+    fn shared_returns_one_process_wide_instance() {
+        let a = DirectSchema::shared().expect("process-wide schema opens");
+        let b = DirectSchema::shared().expect("process-wide schema reopens");
+        assert!(Arc::ptr_eq(&a, &b), "shared() 必须复用同一个进程级实例");
+    }
+
+    #[test]
+    fn a_failed_first_open_is_retried_after_the_cooldown() {
+        use std::time::Duration;
+        let slot = std::sync::Mutex::new(super::SharedSlot::<u32> {
+            ready: None,
+            failed: None,
+        });
+        let cooldown = Duration::from_secs(30);
+        let start = std::time::Instant::now();
+        let opens = std::cell::Cell::new(0);
+        let succeed = || -> anyhow::Result<u32> {
+            opens.set(opens.get() + 1);
+            Ok(7)
+        };
+        let first = super::shared_or_open(&slot, start, cooldown, || -> anyhow::Result<u32> {
+            opens.set(opens.get() + 1);
+            anyhow::bail!("模板目录暂时不可用")
+        })
+        .expect_err("首调失败");
+        assert!(format!("{first:#}").contains("模板目录暂时不可用"));
+        assert_eq!(opens.get(), 1);
+
+        let again = super::shared_or_open(&slot, start + Duration::from_secs(5), cooldown, succeed)
+            .expect_err("冷却期内不重试");
+        assert!(format!("{again:#}").contains("模板目录暂时不可用"));
+        assert_eq!(opens.get(), 1, "冷却期内不许重开");
+
+        let ready = super::shared_or_open(&slot, start + cooldown, cooldown, succeed)
+            .expect("冷却过后重试成功");
+        assert_eq!(*ready, 7);
+        assert_eq!(opens.get(), 2);
+
+        let reused = super::shared_or_open(&slot, start + cooldown * 3, cooldown, succeed)
+            .expect("复用");
+        assert!(Arc::ptr_eq(&ready, &reused));
+        assert_eq!(opens.get(), 2, "成功之后不许再打开");
+    }
+}

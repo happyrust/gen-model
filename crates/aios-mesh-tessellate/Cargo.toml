@@ -1,0 +1,22 @@
+[package]
+name = "aios-mesh-tessellate"
+version = "0.1.0"
+edition = "2024"
+description = "Pure geometric discretization, primitive/sweep mesh builders, coplanar cleanup, and manifold CSG helpers"
+
+[dependencies]
+aios_core = { workspace = true }
+anyhow = { workspace = true }
+cavalier_contours = { git = "https://gitee.com/happydpc/cavalier_contours" }
+e3d-model = { path = "../../../vendor/e3d-model" }
+earcutr = "0.4.3"
+glam = { workspace = true }
+log = { workspace = true }
+parry3d = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
+aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
+serde_json = { workspace = true }
+surrealdb = { workspace = true, features = ["kv-mem"] } # forge-unused: ignore

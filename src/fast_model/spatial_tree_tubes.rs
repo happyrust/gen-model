@@ -1,12 +1,8 @@
 //! 房间层级树 `tubes=1` 的直段来源（plant3d-web 方案 B；计划
 //! `docs/plans/2026-09-22-room-tree-tube-segments-backend-dev-plan.md` §2.2 / §2.5）。
-//!
 //! 隐式管身不进空间树（ADR-072 D4，`aabb_tree::projected_tree_entry`），所以两条树路由折完管件之后按树里出现的
 //! **BRAN 单元**读它根名下的管身记录：投影里有回执的根取 [`ModelMemoryStore::root_snapshot`]（与 `/model/records` 同一谓词
 //! ——回执在就是本进程的现值），其余一次冷读 `tubi_relate`（[`durable_tube_rows_of_branches`]，只按 `in` 一路）。
-//! 这里只负责「拿到 [`TubeRecord`]」；量距离 / 过滤 / 归房 / 挂单元在 `spatial_tree_view::TreeDraft::finish`。
-//!
-//! 身份是 `(BRAN, from, to, ordinal)` 四元组（D3）：内存路直接来自 `ProjectedTube`；冷读路 `route_ordinal` 要到 T2 才落盘，
 //! 老行按同 `(from, to)` 内的出现序补号（与 e3d-model `slot_ordinals` 同一规则，行按分支槽位排）。
 
 use std::collections::HashMap;
@@ -41,9 +37,7 @@ pub struct TubeRecord {
 pub type TubeKey = (RefU64, RefU64, RefU64, u32);
 
 impl TubeRecord {
-    pub fn key(&self) -> TubeKey {
-        (self.bran, self.from, self.to, self.ordinal)
-    }
+    pub fn key(&self) -> TubeKey { (self.bran, self.from, self.to, self.ordinal) }
 
     /// 投影记录 → 直段；不是管身 / 盒不可用（NaN / Inf / 反向）回 `None`。
     pub fn from_projected(record: &ProjectedGeometry) -> Option<Self> {
@@ -68,7 +62,6 @@ fn usable_aabb(mins: [f32; 3], maxs: [f32; 3]) -> Option<Aabb> {
 }
 
 /// 冷读行 → 直段。`tube_ordinal` 没落盘的按同 `(BRAN, from, to)` 内的出现序补 0、1、2…（行已按槽位排）；
-/// refno 解析不出 / 盒不可用的行丢弃。
 pub fn from_durable_rows(rows: &[DurableTubeRow]) -> Vec<TubeRecord> {
     let mut seen: HashMap<(RefU64, RefU64, RefU64), u32> = HashMap::new();
     rows.iter()
@@ -95,14 +88,12 @@ pub fn from_durable_rows(rows: &[DurableTubeRow]) -> Vec<TubeRecord> {
 }
 
 /// 按 BRAN 取直段：投影里有回执的根取投影，其余一次冷读；每个点到的根在返回表里都有一格（没有直段就是空）。
-/// 同一根的直段按身份键排，两条路答案同序。
 pub async fn load_tube_records_from(
     store: &ModelMemoryStore,
     db: &Surreal<Any>,
     roots: &[RefU64],
 ) -> anyhow::Result<HashMap<RefU64, Vec<TubeRecord>>> {
-    let mut by_root: HashMap<RefU64, Vec<TubeRecord>> =
-        roots.iter().map(|root| (*root, Vec::new())).collect();
+    let mut by_root: HashMap<RefU64, Vec<TubeRecord>> = roots.iter().map(|root| (*root, Vec::new())).collect();
     let mut cold = Vec::new();
     for root in roots {
         match store.root_snapshot(
@@ -130,9 +121,7 @@ pub async fn load_tube_records_from(
 }
 
 /// 生产入口：全局投影 + `SUL_DB`。
-pub async fn load_tube_records(
-    roots: &[RefU64],
-) -> anyhow::Result<HashMap<RefU64, Vec<TubeRecord>>> {
+pub async fn load_tube_records(roots: &[RefU64]) -> anyhow::Result<HashMap<RefU64, Vec<TubeRecord>>> {
     load_tube_records_from(ModelMemoryStore::global(), &aios_core::SUL_DB, roots).await
 }
 
@@ -147,27 +136,12 @@ mod tests {
     use glam::{DMat4, DQuat, DVec3};
 
     /// 本文件的用例独占 `4000000017/*` 这一组 refno。
-    fn refno(seq: u32) -> RefU64 {
-        RefU64::from_two_nums(4_000_000_017, seq)
-    }
+    fn refno(seq: u32) -> RefU64 { RefU64::from_two_nums(4_000_000_017, seq) }
 
-    fn e3d(seq: u32) -> RefNo {
-        refno_to_e3d(RefnoEnum::from(refno(seq)))
-    }
+    fn e3d(seq: u32) -> RefNo { refno_to_e3d(RefnoEnum::from(refno(seq))) }
 
-    /// 挂在 BRAN `bran` 上的一段直管：`from → to`，长 `length`，绕 z 转 0.3 rad 再平移——z 轴列的模仍是长度。
-    fn tube(
-        bran: u32,
-        from: u32,
-        to: u32,
-        ordinal: u32,
-        length: f64,
-        invalid: bool,
-    ) -> ProjectedGeometry {
-        let world = DMat4::from_rotation_translation(
-            DQuat::from_rotation_z(0.3),
-            DVec3::new(10.0, 20.0, 30.0),
-        );
+    fn tube(bran: u32, from: u32, to: u32, ordinal: u32, length: f64, invalid: bool) -> ProjectedGeometry {
+        let world = DMat4::from_rotation_translation(DQuat::from_rotation_z(0.3), DVec3::new(10.0, 20.0, 30.0));
         let local = DMat4::from_translation(DVec3::new(0.0, 0.0, -length / 2.0))
             * DMat4::from_scale(DVec3::new(50.0, 50.0, length));
         ProjectedGeometry {
@@ -187,21 +161,14 @@ mod tests {
             world_bounds: [[0.0, 0.0, 0.0], [length as f32, 100.0, 100.0]],
             ancestors: vec![packed_refno(e3d(bran))],
             shape: ProjectedShape::Baked,
-            tube: Some(ProjectedTube {
-                route_ordinal: ordinal,
-                from: e3d(from),
-                to: e3d(to),
-                invalid,
-            }),
+            tube: Some(ProjectedTube { route_ordinal: ordinal, from: e3d(from), to: e3d(to), invalid, }),
         }
     }
 
     fn element(seq: u32, bran: u32) -> ProjectedGeometry {
         let mut record = tube(bran, seq, seq, 0, 1.0, false);
         record.record_id = format!("element-{seq}");
-        record.geometry_id = GeometryId::Element {
-            refno: RefnoEnum::from(refno(seq)).to_pdms_str(),
-        };
+        record.geometry_id = GeometryId::Element { refno: RefnoEnum::from(refno(seq)).to_pdms_str(), };
         record.source_refno = e3d(seq);
         record.noun = "ELBO".into();
         record.tube = None;
@@ -215,12 +182,7 @@ mod tests {
         assert!((record.length - 1234.5).abs() < 1e-2, "{}", record.length);
         assert!(record.invalid);
         assert_eq!(record.aabb.maxs.x, 1234.5);
-
-        assert_eq!(
-            TubeRecord::from_projected(&element(11, 10)),
-            None,
-            "构件不是直段"
-        );
+        assert_eq!(TubeRecord::from_projected(&element(11, 10)), None, "构件不是直段");
         let mut bad = tube(10, 11, 12, 0, 10.0, false);
         bad.world_bounds = [[5.0, 0.0, 0.0], [1.0, 1.0, 1.0]];
         assert_eq!(TubeRecord::from_projected(&bad), None, "反向盒丢弃");
@@ -228,13 +190,7 @@ mod tests {
         assert_eq!(TubeRecord::from_projected(&bad), None, "NaN 盒丢弃");
     }
 
-    fn row(
-        container: &str,
-        from: &str,
-        to: &str,
-        ordinal: Option<u32>,
-        length: f32,
-    ) -> DurableTubeRow {
+    fn row(container: &str, from: &str, to: &str, ordinal: Option<u32>, length: f32) -> DurableTubeRow {
         DurableTubeRow {
             container: container.into(),
             tube_from: from.into(),
@@ -250,15 +206,10 @@ mod tests {
         }
     }
 
-    /// 补号只在同 `(BRAN, from, to)` 内数；落了盘的 `route_ordinal` 原样用；解析不出的行丢。
     #[test]
     fn durable_rows_are_numbered_within_the_same_end_pair_only() {
         let a = refno(10).to_string();
-        let (m1, m2, m3) = (
-            refno(11).to_string(),
-            refno(12).to_string(),
-            refno(13).to_string(),
-        );
+        let (m1, m2, m3) = (refno(11).to_string(), refno(12).to_string(), refno(13).to_string());
         let records = from_durable_rows(&[
             row(&a, &m1, &m2, None, 100.0),
             row(&a, &m2, &m3, None, 200.0),
@@ -282,7 +233,6 @@ mod tests {
         assert!(records.iter().all(|r| r.bran == refno(10)));
     }
 
-    /// 有回执的根走投影、没有的走冷读，一次调用两路都走；每个点到的根都有一格。
     #[tokio::test]
     async fn resident_roots_read_the_projection_and_the_rest_are_read_cold_once() {
         let store = ModelMemoryStore::default();
@@ -291,22 +241,18 @@ mod tests {
             model_target: None,
             manifest_hash: "m".into(),
             geometry_count: 3,
+            published_line_count: 0,
             published_via: "regen".into(),
             room: None,
         };
         store.commit(
             ProjectionScope::Current,
             vec![ProjectionCommit {
-                upserts: vec![
-                    element(11, 10),
-                    tube(10, 11, 12, 0, 500.0, false),
-                    tube(10, 12, 10, 0, 700.0, true),
-                ],
+                upserts: vec![element(11, 10), tube(10, 11, 12, 0, 500.0, false), tube(10, 12, 10, 0, 700.0, true),],
                 receipt: Some((e3d(10), receipt)),
                 ..Default::default()
             }],
         );
-
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("test").use_db("tube_records").await.unwrap();
         let cold_bran = refno(20);
@@ -325,11 +271,7 @@ mod tests {
             resident = refno(10),
             m = refno(21),
         ))
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
-
+        .await.unwrap().check().unwrap();
         let roots = [refno(10), cold_bran, refno(30)];
         let by_root = load_tube_records_from(&store, &db, &roots).await.unwrap();
         assert_eq!(by_root.len(), 3, "点到的根都有一格");
@@ -338,10 +280,7 @@ mod tests {
                 .iter()
                 .map(|r| (r.from, r.to, r.length.round() as i32, r.invalid))
                 .collect::<Vec<_>>(),
-            [
-                (refno(11), refno(12), 500, false),
-                (refno(12), refno(10), 700, true)
-            ],
+            [(refno(11), refno(12), 500, false), (refno(12), refno(10), 700, true)],
             "有回执的根只看投影——库里那条挂在它名下的行不来"
         );
         assert_eq!(

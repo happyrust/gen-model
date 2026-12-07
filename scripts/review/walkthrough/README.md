@@ -34,7 +34,7 @@ npx playwright install chromium
 ```powershell
 # worktree 根目录
 . .\scripts\review\env.ps1
-cargo run --features http_api
+cargo run -p aios-server --features http_api
 # 另开一个窗口确认
 curl http://localhost:8022/api/review/health
 ```
@@ -214,7 +214,7 @@ A4 说「无 fallback 告警」，但 plant3d-web 里 fallback 有两种，后�
 | 现象 | 多半是 |
 | --- | --- |
 | `preflight FAIL backend-reachable` | gen-model 没起，或 `REVIEW_BACKEND_URL` 指错 |
-| `preflight FAIL route-registered` | 后端起着但校审路由没注册；先跑 `cargo test --features http_api --lib web_service::review` 看护栏 |
+| `preflight FAIL route-registered` | 后端起着但校审路由没注册；先跑 `cargo test -p aios-review --lib` 看护栏 |
 | `preflight FAIL u3-wiring` | U3 用了 query 档，改 `REVIEW_BACKEND_WIRING=env` |
 | `等不到自动化钩子 window.__plant3d…` | 面板没点开 / URL 少了 `automation_review=1` / 前端版本不含该钩子 |
 | `点不开「…」面板` | ribbon 文案变了，改 `ui.mjs` 的 `RIBBON` |

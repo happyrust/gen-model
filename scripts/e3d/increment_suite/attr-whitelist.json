@@ -1,0 +1,1854 @@
+{
+  "version": 1,
+  "source": "desvir.dat + attlib.dat (exmap_dispatch) intersected with src/data_interface/model_impact.rs",
+  "tolerances": {
+    "mm_tol": 1.0,
+    "deg_tol": 0.05,
+    "ori_deg_tol": 0.05,
+    "float_tol": 0.01
+  },
+  "backend_strategy": {
+    "primary": "GET /api/v1/element/attributes-at?dbnum=<dbnum>&refno=<refno>&sesno=<sesno>",
+    "rocksdb_ingest_companion": "SurrealDB point lookup on pe:{id} + <NOUN>:{id} matching origin in (stored, explicit)"
+  },
+  "nouns": {
+    "BOX": {
+      "attributes": {
+        "LEVE": {
+          "attlib_type": "IntArray",
+          "effect": "StructuralMembership",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "LEVE"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "NAME"
+        },
+        "OBST": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "OBST"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "none",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "POS"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "PURP"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        },
+        "XLEN": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "XLEN"
+        },
+        "YLEN": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "YLEN"
+        },
+        "ZLEN": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "ZLEN"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "BRAN": {
+      "attributes": {
+        "HBOR": {
+          "attlib_type": "RealScalar",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "HBOR"
+        },
+        "HDIR": {
+          "attlib_type": "Direction",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "dir_vec",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "HDIR"
+        },
+        "HPOS": {
+          "attlib_type": "Position",
+          "effect": "DependencyCascade",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "HPOS"
+        },
+        "HREF": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "HREF"
+        },
+        "HSTU": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "HSTU"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "NAME"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "OWNE"
+        },
+        "PSPE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "PSPE"
+        },
+        "TBOR": {
+          "attlib_type": "RealScalar",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "TBOR"
+        },
+        "TDIR": {
+          "attlib_type": "Direction",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "dir_vec",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "TDIR"
+        },
+        "TPOS": {
+          "attlib_type": "Position",
+          "effect": "DependencyCascade",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "TPOS"
+        },
+        "TREF": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "TREF"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {
+        "DESC": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "avoided_by_suite",
+          "e3d_query_alias": "DESC",
+          "risky_reason": "Recorded E3D abort / avoided by suite"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "avoided_by_suite",
+          "e3d_query_alias": "PURP",
+          "risky_reason": "Recorded E3D abort / avoided by suite"
+        }
+      }
+    },
+    "CYLI": {
+      "attributes": {
+        "DIAM": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "DIAM"
+        },
+        "HEIG": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "HEIG"
+        },
+        "LEVE": {
+          "attlib_type": "IntArray",
+          "effect": "StructuralMembership",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "LEVE"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "OBST": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "OBST"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "none",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "POS"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "PURP"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "ELBO": {
+      "attributes": {
+        "ANGL": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "deg_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "ANGL"
+        },
+        "ARRI": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "ARRI"
+        },
+        "CREF": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "CREF"
+        },
+        "DESP": {
+          "attlib_type": "RealArray",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "float_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "DESP"
+        },
+        "LEAV": {
+          "attlib_type": "Integer",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "LEAV"
+        },
+        "LSTU": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "LSTU"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "POS"
+        },
+        "RADI": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "RADI"
+        },
+        "SLODIR": {
+          "attlib_type": "RealArray",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "dir_vec",
+          "probe_status": "none",
+          "e3d_query_alias": "SLODIR"
+        },
+        "SPRE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "SPRE"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "EQUI": {
+      "attributes": {
+        "DESC": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "DESC"
+        },
+        "DESP": {
+          "attlib_type": "RealArray",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "float_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "DESP"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "NAME"
+        },
+        "NUMB": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NUMB"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "POS"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "PURP"
+        },
+        "SPRE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "SPRE"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "FLAN": {
+      "attributes": {
+        "ARRI": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "ARRI"
+        },
+        "CREF": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "CREF"
+        },
+        "DESP": {
+          "attlib_type": "RealArray",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "float_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "DESP"
+        },
+        "HEIG": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "HEIG"
+        },
+        "LEAV": {
+          "attlib_type": "Integer",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "LEAV"
+        },
+        "LSTU": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "LSTU"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "NOMDIR": {
+          "attlib_type": "Direction",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "dir_vec",
+          "probe_status": "none",
+          "e3d_query_alias": "NOMDIR"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "none",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "POS"
+        },
+        "SLODIR": {
+          "attlib_type": "RealArray",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "dir_vec",
+          "probe_status": "none",
+          "e3d_query_alias": "SLODIR"
+        },
+        "SPRE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "SPRE"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "FRMW": {
+      "attributes": {
+        "DESC": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "DESC"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "NAME"
+        },
+        "NUMB": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NUMB"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "OWNE"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "PURP"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "NBOX": {
+      "attributes": {
+        "LEVE": {
+          "attlib_type": "IntArray",
+          "effect": "StructuralMembership",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "LEVE"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "NAPP": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAPP"
+        },
+        "OBST": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "OBST"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "none",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "POS"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "PURP"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        },
+        "XLEN": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "XLEN"
+        },
+        "YLEN": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "YLEN"
+        },
+        "ZLEN": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "ZLEN"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "NOZZ": {
+      "attributes": {
+        "ANGL": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "deg_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "ANGL"
+        },
+        "CATR": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "CATR"
+        },
+        "CREF": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "CREF"
+        },
+        "DESC": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "DESC"
+        },
+        "DESP": {
+          "attlib_type": "RealArray",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "float_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "DESP"
+        },
+        "HEIG": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "HEIG"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "none",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "POS"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "PURP"
+        },
+        "RADI": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "RADI"
+        },
+        "SLODIR": {
+          "attlib_type": "RealArray",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "dir_vec",
+          "probe_status": "none",
+          "e3d_query_alias": "SLODIR"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "PANE": {
+      "attributes": {
+        "DESC": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "DESC"
+        },
+        "DESP": {
+          "attlib_type": "RealArray",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "float_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "DESP"
+        },
+        "GTYP": {
+          "attlib_type": "Text",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "GTYP"
+        },
+        "LEVE": {
+          "attlib_type": "IntArray",
+          "effect": "StructuralMembership",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "LEVE"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "NAME"
+        },
+        "NUMB": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NUMB"
+        },
+        "OBST": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "OBST"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "none",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "POS"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "PURP"
+        },
+        "SPRE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "SPRE"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "PAVE": {
+      "attributes": {
+        "BANG": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "deg_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "BANG"
+        },
+        "DESP": {
+          "attlib_type": "RealArray",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "float_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "DESP"
+        },
+        "FRAD": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "FRAD"
+        },
+        "GTYP": {
+          "attlib_type": "Text",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "GTYP"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "NUMB": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NUMB"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "POS"
+        },
+        "SPRE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "SPRE"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "PIPE": {
+      "attributes": {
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "measured_ok",
+          "e3d_query_alias": "NAME"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "PSPE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "PSPE"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {
+        "DESC": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "avoided_by_suite",
+          "e3d_query_alias": "DESC",
+          "risky_reason": "Recorded E3D abort / avoided by suite"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "avoided_by_suite",
+          "e3d_query_alias": "PURP",
+          "risky_reason": "Recorded E3D abort / avoided by suite"
+        }
+      }
+    },
+    "PLOO": {
+      "attributes": {
+        "HEIG": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "HEIG"
+        },
+        "LBLIND": {
+          "attlib_type": "Boolean",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "LBLIND"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "SJUS": {
+          "attlib_type": "Text",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "SJUS"
+        },
+        "SPRE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "SPRE"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "SITE": {
+      "attributes": {
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "NUMB": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NUMB"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {
+        "DESC": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "avoided_by_suite",
+          "e3d_query_alias": "DESC",
+          "risky_reason": "Recorded E3D abort / avoided by suite"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "avoided_by_suite",
+          "e3d_query_alias": "ORI",
+          "risky_reason": "Recorded E3D abort / avoided by suite"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "avoided_by_suite",
+          "e3d_query_alias": "POS",
+          "risky_reason": "Recorded E3D abort / avoided by suite"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "avoided_by_suite",
+          "e3d_query_alias": "PURP",
+          "risky_reason": "Recorded E3D abort / avoided by suite"
+        }
+      }
+    },
+    "STRU": {
+      "attributes": {
+        "DESC": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "DESC"
+        },
+        "DESP": {
+          "attlib_type": "RealArray",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "float_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "DESP"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "NUMB": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NUMB"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "none",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "POS"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "PURP"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "TUBI": {
+      "attributes": {
+        "LBOR": {
+          "attlib_type": "RealScalar",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "LBOR"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "SPRE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "SPRE"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "ZONE": {
+      "attributes": {
+        "DESC": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "DESC"
+        },
+        "NAME": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NAME"
+        },
+        "NUMB": {
+          "attlib_type": "Integer",
+          "effect": "DirectGeometry",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "NUMB"
+        },
+        "ORI": {
+          "attlib_type": "Orientation",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ori_matrix",
+          "probe_status": "none",
+          "e3d_query_alias": "ORI"
+        },
+        "OWNER": {
+          "attlib_type": "DbRef",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "OWNE"
+        },
+        "POS": {
+          "attlib_type": "Position",
+          "effect": "TransformOnly",
+          "tier": "plan_seed",
+          "generation_reads": true,
+          "compare_rule": "mm_tol",
+          "probe_status": "none",
+          "e3d_query_alias": "POS"
+        },
+        "PSPE": {
+          "attlib_type": "DbRef",
+          "effect": "DependencyCascade",
+          "tier": "generation_read",
+          "generation_reads": true,
+          "compare_rule": "ref",
+          "probe_status": "none",
+          "e3d_query_alias": "PSPE"
+        },
+        "PURP": {
+          "attlib_type": "Text",
+          "effect": "DataOnly",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "PURP"
+        },
+        "TYPE": {
+          "attlib_type": "Text",
+          "effect": "StructuralMembership",
+          "tier": "plan_seed",
+          "generation_reads": false,
+          "compare_rule": "exact",
+          "probe_status": "none",
+          "e3d_query_alias": "TYPE"
+        }
+      },
+      "risky_isolated": {}
+    },
+    "SCTN": {
+      "attributes": {
+        "BANG": {"attlib_type": "RealScalar", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "deg_tol", "probe_status": "none", "e3d_query_alias": "BANG"},
+        "JOIE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "JOIE"},
+        "JOIS": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "JOIS"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "POSE": {"attlib_type": "Position", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POSE"},
+        "POSS": {"attlib_type": "Position", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POSS"},
+        "SPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "SPRE"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "GENSEC": {
+      "attributes": {
+        "BANG": {"attlib_type": "RealScalar", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "deg_tol", "probe_status": "none", "e3d_query_alias": "BANG"},
+        "JOIE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "JOIE"},
+        "JOIS": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "JOIS"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "SPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "SPRE"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "SJOI": {
+      "attributes": {
+        "CREF": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "CREF"},
+        "DESP": {"attlib_type": "RealArray", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "float_tol", "probe_status": "none", "e3d_query_alias": "DESP"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "SPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "SPRE"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "PJOI": {
+      "attributes": {
+        "CREF": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "CREF"},
+        "DESP": {"attlib_type": "RealArray", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "float_tol", "probe_status": "none", "e3d_query_alias": "DESP"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "SPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "SPRE"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "FIXING": {
+      "attributes": {
+        "CREF": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "CREF"},
+        "DESP": {"attlib_type": "RealArray", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "float_tol", "probe_status": "none", "e3d_query_alias": "DESP"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "SPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "SPRE"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "SUPPO": {
+      "attributes": {
+        "COMPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "COMPRE"},
+        "DESP": {"attlib_type": "RealArray", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "float_tol", "probe_status": "none", "e3d_query_alias": "DESP"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "SPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "SPRE"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "HANG": {
+      "attributes": {
+        "HPOS": {"attlib_type": "Position", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "HPOS"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "SPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "SPRE"},
+        "TPOS": {"attlib_type": "Position", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "TPOS"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "CWBRAN": {
+      "attributes": {
+        "HPOS": {"attlib_type": "Position", "effect": "DependencyCascade", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "HPOS"},
+        "HREF": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "HREF"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "PSPE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "PSPE"},
+        "TPOS": {"attlib_type": "Position", "effect": "DependencyCascade", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "TPOS"},
+        "TREF": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "TREF"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "CTRAY": {
+      "attributes": {
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "CABLE": {
+      "attributes": {
+        "ENDREF": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "ENDREF"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "STAREF": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "STAREF"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "STWALL": {
+      "attributes": {
+        "JOIE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "JOIE"},
+        "JOIS": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "JOIS"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "POSE": {"attlib_type": "Position", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POSE"},
+        "POSS": {"attlib_type": "Position", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POSS"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "FLOOR": {
+      "attributes": {
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "ORI": {"attlib_type": "Orientation", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "ORI"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "POS": {"attlib_type": "Position", "effect": "TransformOnly", "tier": "plan_seed", "generation_reads": true, "compare_rule": "mm_tol", "probe_status": "none", "e3d_query_alias": "POS"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "CMPF": {
+      "attributes": {
+        "BFORI": {"attlib_type": "Orientation", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "ori_matrix", "probe_status": "none", "e3d_query_alias": "BFORI"},
+        "CATR": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "CATR"},
+        "CFRA": {"attlib_type": "DbRefArray", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref_array", "probe_status": "none", "e3d_query_alias": "CFRA"},
+        "DESP": {"attlib_type": "RealArray", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "float_tol", "probe_status": "none", "e3d_query_alias": "DESP"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "SPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "SPRE"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "COFI": {
+      "attributes": {
+        "CATR": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "CATR"},
+        "DESP": {"attlib_type": "RealArray", "effect": "DirectGeometry", "tier": "generation_read", "generation_reads": true, "compare_rule": "float_tol", "probe_status": "none", "e3d_query_alias": "DESP"},
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "PFRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "PFRE"},
+        "SPRE": {"attlib_type": "DbRef", "effect": "DependencyCascade", "tier": "generation_read", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "SPRE"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    },
+    "GPSET": {
+      "attributes": {
+        "NAME": {"attlib_type": "Text", "effect": "DataOnly", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "NAME"},
+        "OWNER": {"attlib_type": "DbRef", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": true, "compare_rule": "ref", "probe_status": "none", "e3d_query_alias": "OWNE"},
+        "TYPE": {"attlib_type": "Text", "effect": "StructuralMembership", "tier": "plan_seed", "generation_reads": false, "compare_rule": "exact", "probe_status": "none", "e3d_query_alias": "TYPE"}
+      },
+      "risky_isolated": {}
+    }
+  }
+}

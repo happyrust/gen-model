@@ -1,20 +1,12 @@
 //! Issue #10（https://github.com/happyrust/gen-model/issues/10）在**直写路径**上的对应用例：
 //! 「多次增量后，程序只能检测到增量变化，但模型树中看不到新增的节点」。
-//!
 //! 现场形态：E3D 里复制一条 BRAN（Copy-of-1WCC0211-...）并 SAVEWORK，增量扫描能看到变化，
 //! 但查看器模型树里 PIPE 下只有旧的那条 BRAN。模型树的数据源是持久层的 `pe` 行 +
 //! `pe_owner` 入边（rs-core `get_children_refnos` / `get_children_pes`），所以「新增节点可见」
-//! 等价于两件事同时落库：
-//!
 //! 1. 新元素自己的 `pe` 行（Add 渲染的 `UPSERT pe CONTENT`）；
 //! 2. 父元素 `children_changed` 重建的 `pe_owner` 边（`DELETE owner<-pe_owner` + 带显式成员序
 //!    id 的 `INSERT RELATION`）。
-//!
 //! ADR-056 P1 之后没有暂存窗口与 journal：这两笔写由 `render_persist_statements` 渲染后**直接**
-//! 打在持久层（`persist_latest_main_data` 同一份渲染），水位由 `finalize_attempt` 的尾事务单独
-//! 推进。本模块只验数据面：连续两次增量后树可见、成员序正确、兄弟子树不受伤、水位不被
-//! 持久化阶段碰到。前身 `staging/issue10_add_node.rs` 借真实暂存窗口 + 写回模拟同一场景，
-//! 其中「窗口阻断 / 毒语句卡死写回」两条症状随暂存层一起退役（spec 035 T304）。
 
 #![cfg(test)]
 
@@ -33,13 +25,9 @@ use crate::data_interface::table_parity::{apply_all, fresh_mem_db, init_schema_o
 const DBNUM: u32 = 7997;
 
 /// 保留段 refno（与仓内其它夹具一致，避开真实项目数据）。
-fn refu(n: u64) -> RefU64 {
-    RefU64((4000000001u64 << 32) | n)
-}
+fn refu(n: u64) -> RefU64 { RefU64((4000000001u64 << 32) | n) }
 
-fn pe_key(refno: RefU64) -> String {
-    RefnoEnum::from(refno).to_pe_key()
-}
+fn pe_key(refno: RefU64) -> String { RefnoEnum::from(refno).to_pe_key() }
 
 const SITE: u64 = 1;
 const ZONE: u64 = 2;
@@ -50,7 +38,6 @@ const TUBI2: u64 = 21;
 const BRAN3: u64 = 30;
 
 /// 一个 Add 操作：属性映射带 REFNO / TYPE / NAME / OWNER / DBNUM（渲染器的 id、owner 全部
-/// 取自属性映射，缺 REFNO 会渲染出 id 冲突语句）。
 fn add_op(
     refno: RefU64,
     owner: RefU64,
@@ -67,18 +54,9 @@ fn add_op(
     let map = &mut ele.whole_attmap.attmap.map;
     map.insert("REFNO".to_string(), NamedAttrValue::RefU64Type(refno));
     map.insert("OWNER".to_string(), NamedAttrValue::RefU64Type(owner));
-    map.insert(
-        "TYPE".to_string(),
-        NamedAttrValue::StringType(noun.to_string()),
-    );
-    map.insert(
-        "NAME".to_string(),
-        NamedAttrValue::StringType(name.to_string()),
-    );
-    map.insert(
-        "DBNUM".to_string(),
-        NamedAttrValue::IntegerType(DBNUM as i32),
-    );
+    map.insert("TYPE".to_string(), NamedAttrValue::StringType(noun.to_string()));
+    map.insert("NAME".to_string(), NamedAttrValue::StringType(name.to_string()));
+    map.insert("DBNUM".to_string(), NamedAttrValue::IntegerType(DBNUM as i32));
     EleOperationData::new(refno, sesno, EleOperationDetail::Add(ele))
 }
 
@@ -132,12 +110,7 @@ async fn persistent_with_baseline() -> Surreal<Any> {
         pipe = pe_key(refu(PIPE)),
         bran1 = pe_key(refu(BRAN1)),
     );
-    target
-        .query(baseline)
-        .await
-        .expect("baseline transport")
-        .check()
-        .expect("baseline applied");
+    target.query(baseline).await.expect("baseline transport").check().expect("baseline applied");
     target
 }
 
@@ -158,18 +131,15 @@ async fn viewer_children(db: &Surreal<Any>, owner: RefU64) -> Vec<String> {
 async fn applied_sesno(db: &Surreal<Any>) -> Option<i32> {
     let mut response = db
         .query(format!("RETURN dbnum_watermark:{DBNUM}.applied_sesno;"))
-        .await
-        .expect("watermark transport");
+        .await.expect("watermark transport");
     response.take(0).expect("watermark value")
 }
 
 /// 直写路径的数据面：生产同一份渲染（主数据 + 反向索引）直接打在持久层。
-/// 水位不在这里推进——那是 `finalize_attempt` 尾事务的事。
 async fn run_direct_increment(db: &Surreal<Any>, range: &BTreeMap<u32, Vec<EleOperationData>>) {
     let statements = IncrementPipeline::render_persist_statements(range, DBNUM as i32)
         .into_iter()
-        .chain(crate::data_interface::manual_update::build_reverse_index_statements(range))
-        .collect::<Vec<_>>();
+        .chain(crate::data_interface::manual_update::build_reverse_index_statements(range)).collect::<Vec<_>>();
     assert!(!statements.is_empty(), "检测到的变化必须渲染出落库语句");
     apply_all(db, &statements).await.expect("direct persist");
 }
@@ -199,8 +169,7 @@ fn copy_branch_session(
             sesno,
         ));
     }
-    let mut pipe_children_after: Vec<RefU64> =
-        pipe_children_before.iter().map(|&n| refu(n)).collect();
+    let mut pipe_children_after: Vec<RefU64> = pipe_children_before.iter().map(|&n| refu(n)).collect();
     pipe_children_after.push(refu(new_bran));
     ops.push(children_changed_op(
         refu(PIPE),
@@ -213,40 +182,22 @@ fn copy_branch_session(
 }
 
 /// 连续多次增量新增节点，每次直写之后模型树都能看见新 BRAN。
-///
-/// 这正是 issue #10 报「失效」的路径：第 1 次增量加 BRAN2（带子 TUBI），第 2 次增量再加
-/// BRAN3。任何一环把 Add 或父成员表重建丢掉，这里的树查询立刻空悬。
 #[tokio::test(flavor = "multi_thread")]
 async fn added_branches_land_in_the_model_tree_across_consecutive_direct_increments() {
     let target = persistent_with_baseline().await;
-    assert_eq!(
-        viewer_children(&target, refu(PIPE)).await,
-        vec!["4000000001_10"]
-    );
+    assert_eq!(viewer_children(&target, refu(PIPE)).await, vec!["4000000001_10"]);
 
     // 增量 #1：复制出 BRAN2（子元素 TUBI2）。
-    run_direct_increment(
-        &target,
-        &copy_branch_session(2, BRAN2, vec![TUBI2], vec![BRAN1]),
-    )
-    .await;
+    run_direct_increment(&target, &copy_branch_session(2, BRAN2, vec![TUBI2], vec![BRAN1])).await;
     assert_eq!(
         viewer_children(&target, refu(PIPE)).await,
         vec!["4000000001_10", "4000000001_20"],
         "第一次增量后新 BRAN 必须出现在模型树"
     );
-    assert_eq!(
-        viewer_children(&target, refu(BRAN2)).await,
-        vec!["4000000001_21"],
-        "新 BRAN 的子树边也必须落库"
-    );
+    assert_eq!(viewer_children(&target, refu(BRAN2)).await, vec!["4000000001_21"], "新 BRAN 的子树边也必须落库");
 
     // 增量 #2：再复制出 BRAN3——「多次增量」的第二拍。
-    run_direct_increment(
-        &target,
-        &copy_branch_session(3, BRAN3, Vec::new(), vec![BRAN1, BRAN2]),
-    )
-    .await;
+    run_direct_increment(&target, &copy_branch_session(3, BRAN3, Vec::new(), vec![BRAN1, BRAN2])).await;
     assert_eq!(
         viewer_children(&target, refu(PIPE)).await,
         vec!["4000000001_10", "4000000001_20", "4000000001_30"],
@@ -264,16 +215,11 @@ async fn added_branches_land_in_the_model_tree_across_consecutive_direct_increme
             "RETURN [record::id(pe_owner:[{pipe}, 0].in), record::id(pe_owner:[{pipe}, 1].in), record::id(pe_owner:[{pipe}, 2].in)];",
             pipe = pe_key(refu(PIPE))
         ))
-        .await
-        .expect("member order transport");
+        .await.expect("member order transport");
     let order: Vec<Option<String>> = response.take(0).expect("member order");
     assert_eq!(
         order,
-        vec![
-            Some("4000000001_10".into()),
-            Some("4000000001_20".into()),
-            Some("4000000001_30".into())
-        ],
+        vec![Some("4000000001_10".into()), Some("4000000001_20".into()), Some("4000000001_30".into())],
         "成员序必须与父成员表一致"
     );
 

@@ -6,7 +6,7 @@
     "判定）、spco_cascade（67 BRAN 级联）。suppo 靶（24384/25725）仍不在店，不含。"
   ],
   "config": "python/testbed/DbOption-pytest",
-  "features": "http_api",
+  "features": "project_hd",
   "default_timeout_secs": 1200,
   "tests": [
     { "name": "scom_geometry_resolves_from_stored_reference_attributes" },

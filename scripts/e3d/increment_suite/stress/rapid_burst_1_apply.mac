@@ -1,0 +1,24 @@
+-- 登记: W2-stress-rapid-save-chain leg 1/5（CT-W2 / CT-W1 / CT-A3）
+-- 语义: 连续 5 个独立 E3D 会话的第 1 跳，将 100 台 BS-EQ1..100 统一东移 200 mm；压测连续高频提交、增量合并并窗与凭据追赶。
+-- expected_net: modified | restore 搭档: stress/rapid_burst_restore.mac | 前置: stress/setup_mix_burst.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T7-STRESS-RAPID-1-APPLY-ALIVE
+DO !i FROM 1 TO 100
+  /AIOS-SUITE-T7-BS-EQ$!i
+  BY E 200 WRT /*
+ENDDO
+/AIOS-SUITE-T7-BS-EQ1
+Q REF
+Q NAME
+Q POS WRT /*
+/AIOS-SUITE-T7-BS-EQ50
+Q REF
+Q NAME
+Q POS WRT /*
+/AIOS-SUITE-T7-BS-EQ100
+Q REF
+Q NAME
+Q POS WRT /*
+SAVEWORK 'AIOS suite T7 stress/rapid_burst leg 1: 100 BS-EQ BY E 200'
+$P SUITE-T7-STRESS-RAPID-1-APPLY-DONE
+ALPHA LOG END

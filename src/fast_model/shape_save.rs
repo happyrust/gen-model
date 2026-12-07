@@ -1,7 +1,5 @@
 //! 模型实例保存的有界合批、不可变计划与统一 receiver。
-//!
 //! 生产者的小尾批必须保持原样进入 [`FrozenShapeBatch`]；这里刻意不调用
-//! `ShapeInstancesData::merge/merge_ref`，因为那两个接口不保留全部关系字段。
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,7 +117,6 @@ impl BatchMeasure {
                 .map(Vec::len)
                 .sum::<usize>();
         // serde 覆盖所有可持久字段；neg_relate 被上游标成 serde(skip)，按每个引用
-        // 额外预留 32 字节，确保上限只会保守提前 flush。
         let estimated_bytes = serde_json::to_vec(batch)
             .map_err(|error| anyhow::anyhow!("估算 ShapeInstancesData 载荷失败: {error}"))?
             .len()
@@ -426,11 +423,7 @@ mod tests {
     }
 
     fn measure(instances: usize, geos: usize, bytes: usize) -> BatchMeasure {
-        BatchMeasure {
-            instance_rows: instances,
-            geo_occurrences: geos,
-            estimated_bytes: bytes,
-        }
+        BatchMeasure { instance_rows: instances, geo_occurrences: geos, estimated_bytes: bytes, }
     }
 
     #[test]
@@ -499,7 +492,6 @@ mod tests {
             .await
             .expect("first send");
         let task = tokio::spawn(run_shape_save_receiver(receiver, SaveMode::FullBuild));
-        // Windows 默认计时粒度约 15.6ms；留足两个 tick，避免测试与 2ms timer 同拍。
         tokio::time::sleep(Duration::from_millis(40)).await;
         sender
             .send_async(ShapeInstancesData::default())

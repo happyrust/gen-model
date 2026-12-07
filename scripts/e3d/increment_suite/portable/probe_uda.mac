@@ -1,0 +1,118 @@
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-PROBE-UDA-ALIVE
+!ptUdaCount = 0
+!ptEquiUda = ''
+!ptEquiUdaType = ''
+!ptFallbackUda = ''
+!ptFallbackType = ''
+!ptBendUda = ''
+!ptZoneUda = ''
+!ptZoneUda2 = ''
+!ptUdas = ARRAY()
+VAR !ptUdas COLLECT ALL UDA
+HANDLE ANY
+  !ptUdas = ARRAY()
+ENDHANDLE
+IF (!ptUdas.SET()) THEN
+  !ptUdaCount = !ptUdas.SIZE()
+ENDIF
+DO !ptU VALUES !ptUdas
+  !ptRef = !ptU.dbref()
+  HANDLE ANY
+    SKIP
+  ENDHANDLE
+  !ptUName = ''
+  !ptUName = !ptRef.UDNA
+  HANDLE ANY
+    !ptUName = ''
+  ENDHANDLE
+  IF (!ptUName EQ '' OR MATCHWILD(!ptUName, '* *') OR MATCHWILD(!ptUName, '*-*') OR MATCHWILD(!ptUName, '*/*') OR MATCHWILD(!ptUName, '*:*') OR MATCHWILD(!ptUName, '*.*') OR MATCHWILD(!ptUName, '*;*') OR MATCHWILD(!ptUName, '*$$*') OR MATCHWILD(!ptUName, '*,*') OR MATCHWILD(!ptUName, '*(*') OR MATCHWILD(!ptUName, '*)*') OR MATCHWILD(!ptUName, '*+*') OR MATCHWILD(!ptUName, '*&*') OR MATCHWILD(!ptUName, '*"*') OR MATCHWILD(!ptUName, |*'*|)) THEN
+    SKIP
+  ENDIF
+  IF (MATCHWILD(!ptUName, '0*') OR MATCHWILD(!ptUName, '1*') OR MATCHWILD(!ptUName, '2*') OR MATCHWILD(!ptUName, '3*') OR MATCHWILD(!ptUName, '4*') OR MATCHWILD(!ptUName, '5*') OR MATCHWILD(!ptUName, '6*') OR MATCHWILD(!ptUName, '7*') OR MATCHWILD(!ptUName, '8*') OR MATCHWILD(!ptUName, '9*') OR MATCHWILD(!ptUName, '_*')) THEN
+    SKIP
+  ENDIF
+  !ptUType = ''
+  !ptUType = !ptRef.UTYP
+  HANDLE ANY
+    !ptUType = ''
+  ENDHANDLE
+  !ptNormType = ''
+  IF (!ptUType EQ 'TEXT') THEN
+    !ptNormType = 'TEXT'
+  ELSEIF (!ptUType EQ 'REAL') THEN
+    !ptNormType = 'REAL'
+  ELSEIF (!ptUType EQ 'INT' OR !ptUType EQ 'INTEGER') THEN
+    !ptNormType = 'INT'
+  ELSE
+    SKIP
+  ENDIF
+  !ptULen = 0
+  !ptULen = !ptRef.ULEN
+  HANDLE ANY
+    !ptULen = 0
+  ENDHANDLE
+  !ptElems = ARRAY()
+  !ptElems = !ptRef.ELEL
+  HANDLE ANY
+    !ptElems = ARRAY()
+  ENDHANDLE
+  !ptHasEqui = FALSE
+  !ptHasBend = FALSE
+  !ptHasZone = FALSE
+  DO !ptEl VALUES !ptElems
+    !ptElStr = '$!ptEl'
+    IF (!ptElStr EQ 'EQUI' OR !ptElStr EQ 'EQUIPMENT') THEN
+      !ptHasEqui = TRUE
+    ELSEIF (!ptElStr EQ 'BEND') THEN
+      !ptHasBend = TRUE
+    ELSEIF (!ptElStr EQ 'ZONE') THEN
+      !ptHasZone = TRUE
+    ELSEIF (!ptElStr EQ 'ALL') THEN
+      !ptHasEqui = TRUE
+      !ptHasBend = TRUE
+      !ptHasZone = TRUE
+    ENDIF
+  ENDDO
+  !ptColonName = ':' + !ptUName
+  IF (!ptHasEqui) THEN
+    IF (!ptNormType EQ 'TEXT' AND !ptULen GE 25 AND !ptEquiUda EQ '') THEN
+      !ptEquiUda = !ptColonName
+      !ptEquiUdaType = 'TEXT'
+    ELSEIF (!ptNormType NEQ 'TEXT' AND !ptFallbackUda EQ '') THEN
+      !ptFallbackUda = !ptColonName
+      !ptFallbackType = !ptNormType
+    ENDIF
+  ENDIF
+  IF (!ptHasBend AND !ptNormType EQ 'TEXT' AND !ptULen GE 25 AND !ptBendUda EQ '') THEN
+    !ptBendUda = !ptColonName
+  ENDIF
+  IF (!ptHasZone AND !ptNormType EQ 'TEXT' AND !ptULen GE 10) THEN
+    IF (!ptZoneUda EQ '') THEN
+      !ptZoneUda = !ptColonName
+    ELSEIF (!ptZoneUda2 EQ '' AND !ptColonName NEQ !ptZoneUda) THEN
+      !ptZoneUda2 = !ptColonName
+    ENDIF
+  ENDIF
+  IF (!ptEquiUda NEQ '' AND !ptBendUda NEQ '' AND !ptZoneUda NEQ '' AND !ptZoneUda2 NEQ '') THEN
+    BREAK
+  ENDIF
+ENDDO
+IF (!ptEquiUda EQ '' AND !ptFallbackUda NEQ '') THEN
+  !ptEquiUda = !ptFallbackUda
+  !ptEquiUdaType = !ptFallbackType
+ENDIF
+!ptUdaFound = 0
+IF (!ptEquiUda NEQ '') THEN
+  !ptUdaFound = 1
+ENDIF
+$P PORTABLE-PROBE-UDA UDA_COUNT=$!ptUdaCount
+$P PORTABLE-PROBE-UDA UDA_EQUI_NAME=$!ptEquiUda
+$P PORTABLE-PROBE-UDA UDA_EQUI_TYPE=$!ptEquiUdaType
+$P PORTABLE-PROBE-UDA UDA_BEND_NAME=$!ptBendUda
+$P PORTABLE-PROBE-UDA UDA_ZONE_NAME=$!ptZoneUda
+$P PORTABLE-PROBE-UDA UDA_ZONE_NAME_2=$!ptZoneUda2
+$P PORTABLE-PROBE-UDA UDA_FOUND=$!ptUdaFound
+$P PORTABLE-PROBE-UDA-DONE
+ALPHA LOG END

@@ -102,6 +102,15 @@ pub struct ConfigForm {
     pub services_saving: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DbnumSortKey {
+    Dbnum,
+    DbType,
+    Name,
+    Size,
+    Model,
+}
+
 /// 没选中的那几台：各自的数据层、面板状态、日志与选库生成状态。
 pub(crate) struct ServerSlot {
     pub(crate) driver: Box<dyn StackDriver>,
@@ -112,6 +121,9 @@ pub(crate) struct ServerSlot {
     pub(crate) gen_checked: bool,
     pub(crate) generating: Vec<u32>,
     pub(crate) preview: Option<Vec<(u32, u32)>>,
+    pub(crate) rs_users: RsForwardUsersRead,
+    pub(crate) rs_users_loaded: bool,
+    pub(crate) rs_last_state: Option<SvcState>,
 }
 
 /// 服务器抽屉里表单那一半的状态（行来自 `FleetState::drawer_rows`）。
@@ -168,6 +180,7 @@ pub struct DashApp {
     pub(crate) config_step: usize,
     pub(crate) form_errors: Vec<(&'static str, String)>,
     pub(crate) dbnums: Vec<DbnumRow>,
+    pub(crate) dbnum_sort: (DbnumSortKey, bool),
     pub(crate) picked: BTreeSet<u32>,
     /// 控制条上的「生成模型」勾选：缺省不勾；勾上才打开选库的抽屉。
     pub(crate) gen_checked: bool,
@@ -176,6 +189,12 @@ pub struct DashApp {
     /// 正在生成的库（最近一次「生成」点名的）。
     pub(crate) generating: Vec<u32>,
     pub(crate) preview: Option<Vec<(u32, u32)>>,
+    pub(crate) rs_users: RsForwardUsersRead,
+    pub(crate) rs_users_loaded: bool,
+    pub(crate) rs_last_state: Option<SvcState>,
+    pub(crate) rs_forward_user: String,
+    pub(crate) rs_forward_major: String,
+    pub(crate) rs_forward_role: String,
     pub(crate) sheet: Option<SheetKind>,
     pub(crate) dark: bool,
     pub(crate) dropped: Arc<AtomicU64>,
@@ -243,7 +262,7 @@ impl DashApp {
             code: input(window, cx, "整数，例如 1516"),
             mdb: input(window, cx, "ALL"),
             version: cx.new(|cx| SelectState::new(vec![SharedString::from("e3d31"), SharedString::from("e3d210")], Some(IndexPath::new(0)), window, cx)),
-            db_host: input(window, cx, "127.0.0.1（远程库填服务器 IP）"),
+            db_host: input(window, cx, "默认本机 IP（远程库填服务器 IP）"),
             db_user: input(window, cx, "缺省 root"),
             db_pass: cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("留空保留原密码")),
             port_db: input(window, cx, "8009"),
@@ -407,6 +426,9 @@ impl DashApp {
         if dark {
             Theme::change(ThemeMode::Dark, Some(window), cx);
         }
+        let rs_forward_user = panel.value.rs_forward_user.clone().unwrap_or_default();
+        let rs_forward_major = panel.value.rs_forward_major.clone().filter(|m| RS_FORWARD_MAJORS.iter().any(|(code, _)| code == m)).unwrap_or_else(|| "GY".to_string());
+        let rs_forward_role = panel.value.rs_forward_role.clone().filter(|r| RS_FORWARD_ROLES.iter().any(|(code, _)| code == r)).unwrap_or_else(|| "设计".to_string());
         let app = Self {
             opts,
             driver: slot.driver,
@@ -423,11 +445,18 @@ impl DashApp {
             config_step: 0,
             form_errors: Vec::new(),
             dbnums: slot.dbnums,
+            dbnum_sort: (DbnumSortKey::Dbnum, false),
             picked: slot.picked,
             gen_checked: slot.gen_checked,
             allow_degraded_rooms: false,
             generating: slot.generating,
             preview: slot.preview,
+            rs_users: slot.rs_users,
+            rs_users_loaded: slot.rs_users_loaded,
+            rs_last_state: slot.rs_last_state,
+            rs_forward_user,
+            rs_forward_major,
+            rs_forward_role,
             sheet: None,
             dark,
             dropped,
@@ -758,7 +787,24 @@ impl DashApp {
                 UiEvent::Dbnums(rows) => self.dbnums = rows,
                 // 房间清单只在网页的「房间」页显示，桌面窗口版不读也不显示
                 UiEvent::Rooms(_) => {}
+                UiEvent::RsForwardUsers(read) => {
+                    self.rs_users_loaded = true;
+                    self.rs_users = read;
+                }
                 UiEvent::UpdatePreview(rows) => self.preview = Some(rows),
+            }
+        }
+        let rs_svc = self.st.snapshot.as_ref().and_then(|s| s.svc(Svc::RsServer));
+        if let Some(svc) = rs_svc {
+            if svc.enabled && svc.state != SvcState::Disabled {
+                let became_ok = svc.state == SvcState::Ok && self.rs_last_state != Some(SvcState::Ok);
+                self.rs_last_state = Some(svc.state);
+                if svc.state == SvcState::Ok && (became_ok || !self.rs_users_loaded) {
+                    self.rs_users_loaded = true;
+                    self.cmd(Command::ListRsForwardUsers);
+                }
+            } else {
+                self.rs_last_state = None;
             }
         }
         let rs_server = self.st.snapshot.as_ref().and_then(|s| s.svc(Svc::RsServer).map(|x| (x.state, s.urls.rs_server.as_str())));
@@ -775,13 +821,52 @@ impl DashApp {
     fn apply_plant_ui_verdict(&mut self, verdict: PlantUiVerdict, window: &mut Window, cx: &mut Context<Self>) {
         match verdict {
             PlantUiVerdict::Open(url) => {
-                tracing::info!(target: "app", "rs-server 起好了，在浏览器里打开 plant-ui：{url}");
-                cx.open_url(&url);
+                let target = self.rs_server_open_url(&url);
+                tracing::info!(target: "app", "rs-server 起好了，在浏览器里打开 plant-ui：{target}");
+                cx.open_url(&target);
             }
             PlantUiVerdict::Skip(why) => {
                 self.push_notice(NoticeKind::Info, "plant-ui 没有自动打开".into(), why.into(), window, cx);
             }
         }
+    }
+
+    pub(crate) fn selected_rs_forward_user(&self) -> Option<&RsForwardUser> {
+        if self.rs_forward_user.is_empty() {
+            return None;
+        }
+        self.rs_users.users.iter().find(|u| u.code == self.rs_forward_user)
+    }
+
+    pub(crate) fn rs_server_open_url(&self, base_url: &str) -> String {
+        build_rs_forward_url(base_url, self.selected_rs_forward_user(), &self.rs_forward_major, &self.rs_forward_role)
+    }
+
+    pub(crate) fn set_rs_forward_user(&mut self, code: String, cx: &mut Context<Self>) {
+        self.rs_forward_user = code.clone();
+        self.panel.rs_forward_user = if code.is_empty() { None } else { Some(code) };
+        self.save_panel();
+        cx.notify();
+    }
+
+    pub(crate) fn set_rs_forward_major(&mut self, major: String, cx: &mut Context<Self>) {
+        self.rs_forward_major = major.clone();
+        self.panel.rs_forward_major = Some(major);
+        self.save_panel();
+        cx.notify();
+    }
+
+    pub(crate) fn set_rs_forward_role(&mut self, role: String, cx: &mut Context<Self>) {
+        self.rs_forward_role = role.clone();
+        self.panel.rs_forward_role = Some(role);
+        self.save_panel();
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_rs_forward_users(&mut self, cx: &mut Context<Self>) {
+        self.rs_users_loaded = true;
+        self.cmd(Command::ListRsForwardUsers);
+        cx.notify();
     }
 
     fn on_job_finished(&mut self, kind: JobKind, code: i32, message: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -797,7 +882,7 @@ impl DashApp {
                     self.cmd(Command::Doctor);
                 }
             }
-            (JobKind::Doctor, _) | (JobKind::Init, 0) | (JobKind::Update, 0) => {}
+            (JobKind::Doctor, _) | (JobKind::Init, 0) | (JobKind::Update, 0) | (JobKind::ReinitMeta, 0) => {}
             (JobKind::RebuildRooms, c) => {
                 let (ok, title, body) = crate::model::rebuild_rooms_notice(c, message);
                 let note = if ok { Notification::success(body) } else { Notification::error(body) };
@@ -1161,6 +1246,9 @@ impl DashApp {
             gen_checked: std::mem::replace(&mut self.gen_checked, slot.gen_checked),
             generating: std::mem::replace(&mut self.generating, slot.generating),
             preview: std::mem::replace(&mut self.preview, slot.preview),
+            rs_users: std::mem::replace(&mut self.rs_users, slot.rs_users),
+            rs_users_loaded: std::mem::replace(&mut self.rs_users_loaded, slot.rs_users_loaded),
+            rs_last_state: std::mem::replace(&mut self.rs_last_state, slot.rs_last_state),
         };
         let from = std::mem::replace(&mut self.current, to);
         if from != ServerId::MAX {
@@ -1250,14 +1338,14 @@ impl DashApp {
             }
             FleetAction::Edit(id) => {
                 let Some(e) = self.entries.get(&id).cloned() else { return };
-                let has_token = e.token.is_saved();
+                let has_token = e.password.is_saved() || e.token.is_saved();
                 let has_key = e.upgrade_key.is_saved();
                 self.drawer = DrawerState {
                     mode: FormMode::Editing { id, has_token, has_upgrade_key: has_key },
                     auto_upgrade: e.auto_upgrade,
                     ..DrawerState::closed()
                 };
-                self.server_form.load(Some((&e.name, &e.address, e.port, &e.note, has_token, has_key)), window, cx);
+                self.server_form.load(Some((&e.name, &e.address, e.port, &e.username, &e.note, has_token, has_key)), window, cx);
                 self.fleet_action(FleetAction::OpenServers, window, cx);
             }
             FleetAction::Delete(id) => self.delete_server(id, window, cx),
@@ -1365,7 +1453,7 @@ impl DashApp {
         };
         let now = Instant::now();
         let endpoint = client_store::endpoint(&form.address, form.port);
-        let token_changed = form.token.is_some();
+        let token_changed = form.password.is_some() || form.token.is_some();
         let id = match editing {
             None => {
                 let id = self.fleet.add(&form.name, &endpoint, false, now);
@@ -1374,6 +1462,8 @@ impl DashApp {
                     name: form.name,
                     address: form.address,
                     port: form.port,
+                    username: form.username,
+                    password: form.password.map(StoredToken::Present).unwrap_or_default(),
                     token: form.token.map(StoredToken::Present).unwrap_or_default(),
                     note: form.note,
                     order: 0,
@@ -1385,11 +1475,19 @@ impl DashApp {
             }
             Some((id, _)) => {
                 let Some(e) = self.entries.get_mut(&id) else { return };
+                let user_changed = e.username != form.username;
                 e.name = form.name;
                 e.address = form.address;
                 e.port = form.port;
+                e.username = form.username;
                 e.note = form.note;
                 e.auto_upgrade = form.auto_upgrade;
+                if let Some(p) = form.password {
+                    e.password = StoredToken::Present(p);
+                    e.token = StoredToken::None;
+                } else if user_changed {
+                    e.token = StoredToken::None;
+                }
                 if let Some(t) = form.token {
                     e.token = StoredToken::Present(t);
                 }
@@ -1484,19 +1582,33 @@ impl DashApp {
                 return;
             }
         };
-        let typed = input.token.trim();
-        let saved = match self.drawer.mode {
-            FormMode::Editing { id, .. } => self.entries.get(&id).and_then(|e| e.token.secret()).map(|s| s.expose().to_string()),
-            _ => None,
+        let username = {
+            let u = input.username.trim();
+            if u.is_empty() { "admin".to_string() } else { u.to_string() }
         };
-        let token = Token::new(if typed.is_empty() { saved.unwrap_or_default() } else { typed.to_string() });
+        let (saved_pass, saved_tok) = match self.drawer.mode {
+            FormMode::Editing { id, .. } => self
+                .entries
+                .get(&id)
+                .map(|e| (
+                    e.password.secret().map(|s| s.expose().to_string()),
+                    e.token.secret().map(|s| s.expose().to_string()),
+                ))
+                .unwrap_or((None, None)),
+            _ => (None, None),
+        };
+        let password = if !input.password.is_empty() { input.password.clone() } else { saved_pass.unwrap_or_default() };
+        let token = Token::new(saved_tok.unwrap_or_default());
         self.drawer.errors.clear();
         self.drawer.test_gen = self.drawer.test_gen.wrapping_add(1);
         let test_gen = self.drawer.test_gen;
         self.drawer.test = TestState::Running;
         self.drawer.test_endpoint = client_store::endpoint(&address, port);
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { remote::test_connection(&address, port, &token) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { remote::test_connection_with_login(&address, port, &username, &password, &token).map(|(p, _)| p) })
+                .await;
             let probe = match result {
                 Ok(p) => Probe::Ok {
                     agent_version: p.info.agent_version,
@@ -1687,6 +1799,34 @@ impl DashApp {
         cx.notify();
     }
 
+    /// 无需逐个勾选，将全部未初始化的设计库一次性排入初始化队列。
+    pub(crate) fn start_generate_all(&mut self, cx: &mut Context<Self>) {
+        if !self.gen_checked {
+            return;
+        }
+        let room = self.st.snapshot.as_ref().and_then(|s| s.backend.as_ref());
+        let status = room.map(|b| b.room_status.as_str()).unwrap_or("");
+        let busy = room.is_some_and(|b| b.room_busy());
+        let allow = status == "degraded" && self.allow_degraded_rooms;
+        if crate::model::room_init_block(status, busy, allow).is_some() {
+            return;
+        }
+        let mut dbs: Vec<u32> = self
+            .dbnums
+            .iter()
+            .filter(|r| !r.initialized && (r.db_type.is_empty() || r.db_type == "DESI" || r.db_type == "ISOD"))
+            .map(|r| r.dbnum)
+            .collect();
+        dbs.sort_unstable();
+        dbs.dedup();
+        if dbs.is_empty() {
+            return;
+        }
+        self.generating = dbs.clone();
+        self.cmd(Command::Init { dbnums: dbs, allow_degraded_rooms: allow });
+        cx.notify();
+    }
+
     // ───────────────────────── 抽屉和对话框 ─────────────────────────
 
     pub(crate) fn open_sheet(&mut self, kind: SheetKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -1759,7 +1899,7 @@ impl DashApp {
                 ports[i] = s.port;
             }
         }
-        let db_host = if cfg.database.host.trim().is_empty() { "127.0.0.1".to_string() } else { cfg.database.host.clone() };
+        let db_host = if cfg.database.host.trim().is_empty() { deploy_agent::server::default_local_ip() } else { cfg.database.host.clone() };
         for (state, val) in [
             (&self.form.db_host, db_host),
             (&self.form.db_user, cfg.database.user.clone()),
@@ -1802,7 +1942,8 @@ impl DashApp {
                 state.update(cx, |s, cx| s.set_value(val, window, cx));
             }
             if self.form_value(&self.form.db_host, cx).is_empty() {
-                self.form.db_host.update(cx, |s, cx| s.set_value("127.0.0.1".to_string(), window, cx));
+                let ip = deploy_agent::server::default_local_ip();
+                self.form.db_host.update(cx, |s, cx| s.set_value(ip, window, cx));
             }
         }
         #[cfg(feature = "remote")]
@@ -1877,7 +2018,7 @@ impl DashApp {
             mdb: self.form_value(&self.form.mdb, cx),
         };
         let db_host_raw = self.form_value(&self.form.db_host, cx);
-        let db_host = if db_host_raw.is_empty() { "127.0.0.1".to_string() } else { db_host_raw };
+        let db_host = if db_host_raw.is_empty() { deploy_agent::server::default_local_ip() } else { db_host_raw };
         let db_user = self.form_value(&self.form.db_user, cx);
         let db_pass = self.form.db_pass.read(cx).value().to_string();
         let parse_port = |s: &str, def: u16| -> Result<u16, String> {
@@ -1985,6 +2126,7 @@ impl DashApp {
                 database_password: (!db_pass.is_empty()).then_some(db_pass),
                 room_enabled: None,
                 room_key_words: None,
+                ..Default::default()
             };
             if let Err(msg) = deploy_agent::stackcfg::update_services_toml(&local_root.join("stack.toml"), &upd) {
                 self.form_errors = vec![("services", msg)];
@@ -2019,6 +2161,12 @@ impl DashApp {
             anyhow::Ok(())
         })
         .detach();
+    }
+
+    pub(crate) fn open_changelog_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity();
+        let view = cx.new(|cx| crate::ui::changelog::ChangelogView::new(&app, cx));
+        window.open_dialog(cx, move |dialog, _, _| dialog.title("全栈版本与更新说明").w(px(720.)).child(view.clone()));
     }
 
     pub(crate) fn open_db_dialog(&mut self, kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -2064,6 +2212,9 @@ fn empty_slot(driver: Box<dyn StackDriver>) -> ServerSlot {
         gen_checked: false,
         generating: Vec::new(),
         preview: None,
+        rs_users: RsForwardUsersRead::default(),
+        rs_users_loaded: false,
+        rs_last_state: None,
     }
 }
 
@@ -2124,6 +2275,10 @@ fn feed_background(slot: &mut ServerSlot, batch: Vec<UiEvent>, now: Instant) {
                 st.doctor = Some(report);
             }
             UiEvent::Dbnums(rows) => slot.dbnums = rows,
+            UiEvent::RsForwardUsers(read) => {
+                slot.rs_users_loaded = true;
+                slot.rs_users = read;
+            }
             UiEvent::UpdatePreview(rows) => slot.preview = Some(rows),
             _ => {}
         }
@@ -2461,7 +2616,9 @@ fn summary_from_proto(s: &deploy_dash_proto::StatusSummary) -> fleet_state::Summ
 #[cfg(feature = "remote")]
 fn connect_remote(id: ServerId, entry: &ServerEntry, focus: Focus, window: &mut Window, cx: &mut Context<DashApp>) -> (ServerSlot, AgentHandle) {
     let token = Token::new(entry.token.secret().map(|s| s.expose()).unwrap_or_default());
-    let mut opts = AgentClientOptions::new(entry.name.clone(), entry.address.clone(), entry.port, token);
+    let password = Token::new(entry.password.secret().map(|s| s.expose()).unwrap_or_default());
+    let mut opts = AgentClientOptions::new(entry.name.clone(), entry.address.clone(), entry.port, token)
+        .with_credentials(entry.username.clone(), password);
     opts.backoff = fleet_state::backoff;
     let client = AgentClient::new(opts);
     let handle = client.handle();

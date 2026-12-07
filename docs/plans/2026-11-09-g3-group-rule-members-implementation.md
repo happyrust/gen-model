@@ -12,7 +12,7 @@
 2. **求值域是 MDB 声明范围，不是全盘全扫**。这是本 mission 与「按库查」的关键分歧：APS 装 27 个规则组的 `aps250204` 里 **0 个 ZONE**，ZONE 散在别的库；只在规则组所在库求值，`/AREA01_PIPE` 必得 0。
 3. **`ScoselRule.attr` 是 noun hash，不参与筛选**。它和 `Attr.qualifiers` 里的 noun 限定在 27 条真实样本里逐条相同；拿它再取一次交，一旦 scope 对某个 noun 没有索引就会静默清零——正是本 mission 要消灭的失败模式。
 4. **认不出的限定让整条规则归空**（`fully_understood` 闸门），所以「空 members + 空 unsupported」才是真正的没命中，上层据此出 `scosel_no_match`；有认不出的形状则出 `scosel_unsupported`，两者不叠。
-5. **开关默认关，关着时响应逐字不变**（契约快照 `tree-children-resolved-gpset-switch-off.json` 与开关引入前的既有快照逐字相同）。
+5. **默认有非空 `SCOSEL` 就求值；开关只用于回退**。E3D 没有这道开关。显式关闭时响应与旧口径逐字相同（契约快照 `tree-children-resolved-gpset-switch-off.json` 与开关引入前的既有快照逐字相同）。
 6. `scosel.rs`（decode / encode）**整段 mission 一行未改**——它的口径在 G3 之前已经被真实字节钉死，本次只消费它。
 
 ## 1. 范围
@@ -33,11 +33,11 @@
 |---|---|---|---|
 | 1 | `6c8d7c3cd` | `src/data_interface/direct_index.rs`（+469/-7） | `DbIndexes` 加 `by_attr_text: HashMap<u32, HashMap<String, Vec<u64>>>` 倒排索引与 `refnos_of_attr_text(attr_hash, text)`；`FORMAT_VERSION` 1→2。**为什么**：规则是「`DESC` 全串等于某串」，没有文本倒排就得每次全库扫属性；索引随库快照持久化，跨请求复用。版本号必须提，否则旧快照会被 bincode 反序列化成「`by_attr_text` 为空」的新结构，规则静默全不命中——少任何一道都会踩这个坑。 |
 | 2 | `2bc915b65` | 新建 `src/data_interface/scosel_eval.rs`（784 行）、`mod.rs` +2 | SCOSEL 求值器：`ScoselScope` trait（`refnos_with_attr_text` / `refnos_of_noun`）+ `evaluate()`。纯函数，**不碰 store、不碰文件系统、不知道库和 MDB 的概念**——「求值域是 MDB 全量跨库」是 trait 实现方的事。**为什么**：把语义与数据面切开，求值器就能用 27 条真实字节做单测（往返 + 求值 + 栈自检），不必起真库。 |
-| 3 | `538dbbd05` | `direct_store.rs`、`direct_tree.rs`、`group_membership.rs`（+458）、`mdb_read_store.rs`、`options.rs`、`DbOption.toml` | `ResolvedMember::Rule { element }` 第三变体 + `resolved_members_with_rules()`；`TreeStore` 加 `explicit_int_array` 通道（默认 `Ok(None)`）；`group_scosel` 开关（默认 false）。**为什么**：规则成员与 GPITEM 成员在树上是同一种行，但「它从哪来」不同，必须有个变体承载；`SCOSEL` 走单独通道读原字，是因为 `named_attmap` 交的是 schema 投影后的兼容视图，形状随库而变，而 `scosel::decode` 对字节敏感。 |
+| 3 | `538dbbd05` | `direct_store.rs`、`direct_tree.rs`、`group_membership.rs`（+458）、`mdb_read_store.rs`、`options.rs`、`DbOption.toml` | `ResolvedMember::Rule { element }` 第三变体 + `resolved_members_with_rules()`；`TreeStore` 加 `explicit_int_array` 通道（默认 `Ok(None)`）；`group_scosel` 开关（引入时默认 false；现行默认开，见 §7）。**为什么**：规则成员与 GPITEM 成员在树上是同一种行，但「它从哪来」不同，必须有个变体承载；`SCOSEL` 走单独通道读原字，是因为 `named_attmap` 交的是 schema 投影后的兼容视图，形状随库而变，而 `scosel::decode` 对字节敏感。 |
 | 4 | `de18a5634` | `src/options.rs`（+75/-8） | 把 `group_scosel` 的覆盖守卫与配置行各钉成独立用例。**为什么**：进程级静态量的开关最容易「谁的守卫漏了归零」，测试并发时静默串台；单独钉住两个分支 + `DbOption.toml` 的生效行，才不会在后续改动里悄悄变成常开或常关。 |
 | 5 | `764150f07` | `direct_tree.rs`（+378）、`group_membership.rs`（+126） | `MdbScoselScope`（跨库聚合：逐库 `DbIndexes` + `problems` 逐库点名）+ `DirectTreeService::scosel_scope()` 懒建（`Arc` 复用，与冻结会话同寿命）+ 三消费者接线。**为什么**：求值域要跨库，但「跨哪些库」由 `membership.element_databases()` 里 `path.is_some()` 的库决定；建不成的库不静默跳过，进 `problems` 并 `log::warn!`，否则规则少命中时查不到是谁缺的。 |
 | 6 | `5150c409c` | `direct_tree.rs`（+24）、`handlers.rs`（+216） | `ResolvedChild.rule: bool`；`resolved_children_body` 把三键（`via` / `secondary` / `rule`）从同一个 `if let (Some(via), Some(object))` 守卫里拆开，按行类型独立决定。**为什么**：`via == None` 的行有两种——主链子节点与规则成员，旧写法把两者一起吞掉，于是规则成员三键全不输出、`rule: true` 永远发不出去。只看 `via` 分不开这两种行，所以响应层需要 `rule` 这个标记。 |
-| 7 | `0f3072bae` | `handlers.rs`（+259）、`tests/fixtures/group-contract/tree-children-resolved-gpset-{switch-off,with-rules}.json` | 两份契约快照基准：开关关（与引入前逐字相同）与开关开（含规则成员）。**为什么**：开关的语义是「关着时逐字不变」，只有快照能证明「逐字」；开关开的那份把三键矩阵固化成可 diff 的文本。 |
+| 7 | `0f3072bae` | `handlers.rs`（+259）、`tests/fixtures/group-contract/tree-children-resolved-gpset-{switch-off,with-rules}.json` | 两份契约快照基准：显式关闭（与引入前逐字相同）与开关开（含规则成员）。**为什么**：开关的语义是「显式关闭时逐字不变」，只有快照能证明「逐字」；开关开的那份把三键矩阵固化成可 diff 的文本。 |
 | 8 | `c493ab821` | `group_membership.rs`（+183）、`handlers.rs`（+539）、`tests/fixtures/group-contract/e3d-rule-groups.json`（362 行）、`scripts/e3d/g3-rule-groups/`（5 文件） | 5 条真库 `#[ignore]` 测试（VAL-LIVE-001..005）+ E3D 真值夹具（27 条规则组的 `Q ATT` 原文、`Q ALL` 成员名、成员 refno）+ 新原因码 `scosel_no_match` / `group_empty` + 只读宏与固化脚本。**为什么**：Rust 侧自洽不证明对，必须与 E3D 自己那套求值口径逐条比；E3D 侧不能从 Rust 测试里驱动（`des.exe` 会话要串行、单次 6-13 秒、`l3_suite` 是独立二进制），所以走「先跑宏、再把日志固化成夹具」。 |
 
 ## 3. 关键设计决定
@@ -66,19 +66,21 @@
 
 ### 3.4 大小写不折叠（两处都不做 `to_ascii_lowercase`）
 
-真实语料的 `DESC` 全大写，没有大小写混合样本，E3D 的真实口径无法判定。首版取保守值「宁可漏命中，不可错命中」，原文原样交给 scope。契约 VAL-EVAL-009 钉住这个决定；将来若拿到混合大小写样本，改的是 scope 侧或求值器的一处，不影响契约形状。
+真实语料的 `DESC` 全大写，初版基于「宁可漏命中，不可错命中」保持原文不折叠（契约 VAL-EVAL-009 钉住）。**2026-11-23 IDA 反编译确证**：`core.dll` `LicFeatureCheckOut_StrEq`（`0x5819BF0`）就是**区分大小写、不裁剪尾空格、全串相等**，说明不折叠大小写与 E3D 真值行为完全一致。
 
 ### 3.5 `Typed.words` 的类型码在倒数第二字
 
 `1602,4,2,<noun>,6,1701` 的 `6` 是 noun 限定标记，末字 `1701` 只是终止符标记。按「末字是类型码」读，27 条样本全部解不出限定，`qualifiers` 会被当成 `Value` 型，于是每条规则都进 `unsupported`。
 
-### 3.6 开关默认关，关着时响应与改动前逐字相同
+> **IDA 补注（2026-11-23）**：`DBE_Attribute::constructFromIntArray`（`core.dll` `0x59D7B30`）证实，整段 12 字 `106,4,604480,1,120,0,1602,4,2,<noun>,6,1701` 是一个 `DBE_Attribute` 节点：其中 `1602` 为 `OF` 标记，后跟 `DBE_IdExpression` `[4, 2, <noun>, 6]`（`len=4` 不含 `1602` 与 `1701`，末字 `6` = `DBE_IdNoun`），末尾 `1701` 是独立尾部（无 `WRT`/无 `\NOUN`）。详阅 [`2026-11-08-scosel-opcode-reference.md`](./2026-11-08-scosel-opcode-reference.md) §3.1。
 
-`DbOption.toml` 的 `group_scosel = false`，环境变量 `AIOS_GROUP_SCOSEL` 可覆盖（取值规则同 `AIOS_STARTUP_AUTORUN`，拼错退回配置值）。关着时 `resolved_scope()` 回 `None`，成员解析只看 GPITEM 链——与 M2 完全一致。两份契约快照（开关关 / 开关开）就是这条的判据。
+### 3.6 默认跟随库内 SCOSEL；开关只用于回退
+
+E3D 没有 `group_scosel` 这道开关。gen-model 默认有非空 `SCOSEL` 就求值：配置缺省、`DbOption.toml` 未写或写 `true` 都求值。显式 `group_scosel = false` 或环境变量 `AIOS_GROUP_SCOSEL=0` / `false` 才关闭（环境变量压过配置，取值规则同 `AIOS_STARTUP_AUTORUN`，拼错退回配置值）。显式关闭时 `resolved_scope()` 回 `None`，不读 `SCOSEL`、不建 `MdbScoselScope`、不产出 `rule: true` 行及 `scosel_*` / `group_empty` 坏槽，成员解析只看 GPITEM 链——与 M2 既有快照（GPITEM 行带 `"rule": false`，纯规则组 `nodes: []`）逐字相同。两份契约快照（显式关闭 / 开关开）就是这条的判据；`tree-children-resolved-gpset-switch-off.json` 仍是显式关闭的基准，字节不改。
 
 ### 3.7 `scosel.rs` 一行未改
 
-decode / encode 的口径在 G3 之前已由 27 条真实字节钉死（`word_count` 含自身、`100009` 的 `N` 含自身、`100015` 的 `len` 含自身；`106` / `1602` 的计数字含 opcode 自身，`118` 只是字符数）。G3 只新增**消费方**（求值器），不碰解码器——这样「27 条能解 + `encode(decode(样本)) == 样本` 逐字相等」这条验收线不会因为新增语义而漂移。
+decode / encode 的口径在 G3 之前已由 27 条真实字节钉死（`word_count` 含自身、`100009` 的 `N` 含自身、`100015` 的 `len` 含自身；2026-11-23 IDA 反编译进一步核清了 `106` 整段 12 字与 `DBE_IdExpression` 的权威字段布局，详见 [`2026-11-08-scosel-opcode-reference.md`](./2026-11-08-scosel-opcode-reference.md) §3.1）。G3 只新增**消费方**（求值器），不碰解码器——这样「27 条能解 + `encode(decode(样本)) == 样本` 逐字相等」这条验收线不会因为新增语义而漂移。
 
 ## 4. 契约形状：三键矩阵
 
@@ -121,12 +123,12 @@ decode / encode 的口径在 G3 之前已由 27 条真实字节钉死（`word_co
 
 ### 5.2 HTTP 端到端
 
-开关开（`AIOS_GROUP_SCOSEL=true`）、rocksdb 档、APS 真库：
+开关开（现行默认即开；当时取证用 `AIOS_GROUP_SCOSEL=true`）、rocksdb 档、APS 真库：
 
 - 树：4 个 GPWL → 28 个 GPSET → 24 个规则组共 **57 个 `rule` 成员**；逐成员取子树，**57/57 回 200**。
 - 28 个 GPSET = 27 条规则组 + `/ACCEPT-GROUP`。27 条里 24 条有命中（合计 57 个成员），3 条走 `scosel_no_match`（`/AREA01_HVAC`、`/AREA03_HVAC`、`/AREA03_SUPP`）；`/ACCEPT-GROUP` 走 `group_empty`。这两类都不产生 `rule` 行，但都带明确原因码，没有一个是「0 节点 + 0 unresolved」。
 - 加载：`/AREA01_PIPE` 的 `generate` 回 **98 个生成根**；同节点 `/model/records`（POST）`total=727`。
-- 开关关：规则组的 **28 份回执全部 `nodes: []`**（存储成员为 0，旧口径下就是这个结果），且**没有任何 `rule` 键**——`rule` 是 G3 新增的唯一响应键。`view` / `via` / `secondary` / `unresolved` 是 M2 的既有键，不随 G3 变化（快照 `tree-children-resolved-gpset-switch-off.json` 与开关引入前的既有基准逐字相同）。
+- 显式关闭：APS 这 28 个纯规则组（均 0 个 GPITEM）的 **28 份回执全部 `nodes: []`**（没有成员行，也不出 `scosel_*` / `group_empty` 坏槽）。通用口径是显式关闭时不读 `SCOSEL`、不建 `MdbScoselScope`、不产出 `rule: true` 行及 `scosel_*` / `group_empty` 坏槽，与 M2 既有快照（GPITEM 显式成员行照旧带 `"rule": false`，纯规则组 `nodes: []`）逐字相同（快照 `tree-children-resolved-gpset-switch-off.json` 与 `tree-children-resolved-gpset.json` 逐字相同）。
 
 ### 5.3 与 E3D 的对照
 
@@ -145,30 +147,32 @@ decode / encode 的口径在 G3 之前已由 27 条真实字节钉死（`word_co
 | 契约快照 | 「开关关 = 逐字不变」与「开关开 = 三键矩阵」两份基准，字段序与值都可 diff | `cargo test --lib` 内的快照断言 |
 | 真库 `#[ignore]` | VAL-LIVE-001..003：`/AREA01_PIPE` 解析出非空 ZONE 行且三键齐、`/AREA01_GRID` 两条规则取并集且 noun 全 REFGRD、GPSET 无一是「0 节点且 0 unresolved」（契约文字写「29 个」是历史口径，实测按 GPWL 展开与按 noun 索引都得 **28**，测试按 28 断言并把两个数都打印出来，不让差异被静默吞掉） | `cargo test --lib live_rule_groups -- --ignored --nocapture --test-threads=1` |
 | E3D `Q ATT` + `Q ALL` 只读对照 | 语义与真值：规则原文四元组、命中集合 | 先跑 `scripts/e3d/g3-rule-groups/` 两个只读宏，再 `build_fixture.py` + `merge_refs.py` 固化夹具，最后跑上面的 `live_rule_groups` |
-| HTTP e2e | 端到端可用性：树、生成根、记录、开关关的逐字回退 | 起服务 + 开关，按 §5.2 走 |
+| HTTP e2e | 端到端可用性：树、生成根、记录、显式关闭的逐字回退 | 起服务后默认即求值；回退时把开关关掉，按 §5.2 走 |
 
-`--test-threads=1` 是必须的：开关用进程级静态量，与要求「GPSET 全部 resolved=0」的既有真库测试并发会互相干扰。
+`--test-threads=1` 是必须的：开关用进程级静态量，与要求「GPSET 全部 resolved=0」的既有真库测试（须显式关闭开关，进程默认已开）并发会互相干扰。
 
 ## 7. 开关语义
 
 | 项 | 值 |
 |---|---|
-| 配置键 | `DbOption.toml` 的 `group_scosel`，**默认 `false`** |
-| 环境变量 | `AIOS_GROUP_SCOSEL`（压过配置；取值规则同 `AIOS_STARTUP_AUTORUN`，拼错退回配置值） |
-| 关着时 | `resolved_scope()` 回 `None`，连 scope 索引都不建；成员解析只看 GPITEM 链；响应与改动前**逐字相同**——`rule` 键完全不出现（`view` / `via` / `secondary` / `unresolved` 是 M2 的既有键，照旧在） |
-| 开着时 | 读 `SCOSEL` → `decode` → `evaluate` → 按存储原序去重追加到存储成员之后；规则行三键为 `via: null` / `secondary: true` / `rule: true` |
+| 配置键 | `DbOption.toml` 的 `group_scosel`，**默认开**（缺省、未写或 `true` 都求值；E3D 没有这道开关，它只用于回退） |
+| 环境变量 | `AIOS_GROUP_SCOSEL`（压过配置；`0` / `false` / `no` / `off` 关，`1` / `true` / `yes` / `on` 开；拼错退回配置值，取值规则同 `AIOS_STARTUP_AUTORUN`） |
+| 关着时 | 显式关闭才走这条：`resolved_scope()` 回 `None`，不读 `SCOSEL`、不建 `MdbScoselScope`；成员解析只看 GPITEM 链，不产出 `rule: true` 行及 `scosel_*` / `group_empty` 坏槽，响应与 M2 既有快照（GPITEM 行带 `"rule": false`，纯规则组 `nodes: []`）**逐字相同** |
+| 开着时 | 默认即这条。有非空 `SCOSEL` 就读 → `decode` → `evaluate` → 按存储原序去重追加到存储成员之后；规则行三键为 `via: null` / `secondary: true` / `rule: true`。空 `SCOSEL` 不求值 |
 | 灰度 | 只有规则组受影响；显式成员组（GPITEM 链）与主链子节点两种情形下开关不改变结果 |
 
 ## 8. 已知限制
 
 1. **`/AREA01_GRID` 的 `generate` 回 `NoRenderableGeometry`**。这条规则命中 3 个 REFGRD（网格定义），REFGRD 本身没有几何——**这是数据侧的应有表现，不是缺陷**。树与记录都正常，只是没有可渲染的几何体。
 2. **E3D 只读会话会刷新真库文件的 mtime，但没有数据写入**。已核实 `latest_sesno=138` 与 `saved_at=2016-01-08` 均未变；宏里没有 `SAVEWORK` / `NEW` / `DELETE` / `MOVE` / `COPY`，也没有 PML 集合对象（`COLL` + `Size()` 实测会让 `des.exe` 崩 `0xC0000005`）。文件时间戳变化是打开会话的副作用，不是数据变更。
-3. **大小写不折叠**：见 §3.4。当前语料无混合大小写样本，E3D 口径未定。
-4. **`scosel_eval` 只实现等值分组**（`402` 全串相等 + `301` / `302` 集合运算）。`1306` / `1307` / `1308` / `1311` / `1317`–`1319` 这些字符串函数与通配匹配在 27 条真实样本里一个都没出现，首版一律 `unsupported` 报错，不静默跳过。
+3. **大小写不折叠（已由 IDA 确证与 E3D 一致）**：见 §3.4。`core.dll` `LicFeatureCheckOut_StrEq`（`0x5819BF0`）确证 E3D `402` 为**区分大小写、不裁剪尾空格、全串相等**，现行求值口径与 E3D 真值完全对齐，不再属于未知项。
+4. **`scosel_eval` 只实现等值分组**（`402` 全串相等 + `301` / `302` 集合运算）。`1306` / `1307` / `1308` / `1311` / `1317`–`1319` 这些字符串函数与通配匹配，以及 `106` 的 `1601` / `1702` / `1703` 与 `118` 非 ASCII UTF-32 码点在 27 条真实样本里未出现，首版一律 `unsupported` 报错，不静默跳过。
 5. **`unsupported` 与 `scosel_no_match` 互斥**：有认不出的形状时只出 `scosel_unsupported`，不叠一条 `no_match`；同一次解析不出两个互相矛盾的原因码。
 
-## 9. 未做
+## 9. 后续已落地与当前边界（2026-11-23 更新）
 
-- **写侧（G4 / M5）**：建 GPWL / GPSET / GPITEM、写 `GPREF` / `SCOSEL` 的便捷封装与真库演练，见 [`2026-11-08-gpwl-gpset-m5-write-side.md`](./2026-11-08-gpwl-gpset-m5-write-side.md)。本 mission 全部是读侧。
-- **增量（G5）**：GPITEM 增删 / `GPREF` 改动 / 规则改动的变更分类与缓存失效，未在本 mission 落地。
-- **`/tree/ancestors` 的 `secondary_parents`**：契约里留了位置，G3 未接线，前端也没有消费方。
+G3 当时列出的三项后续均已推进落地，记录现状与边界如下：
+
+- **写侧（G4 / M5）——已落地**：`vendor/e3d-io/src/write/group.rs`（`insert_gpwl` / `insert_gpset` / `insert_gpset_member` / `set_gpset_rules`，`GPREF` 实走隐式槽 `word_offset=11`）+ `gen-model` `group_write.rs` / `group_exec.rs` / `group_write_task.rs` + HTTP `POST /api/v1/group/write`（202 异步任务、`409` 并发忙拒），并已在 E3D 3.1 副本 TTY 验证同库/跨库 GPITEM 与 `SCOSEL` 读回与求值（详见 [`2026-11-08-gpwl-gpset-m5-write-side.md`](./2026-11-08-gpwl-gpset-m5-write-side.md) 与 `docs/specs/web-service-api.md` §4.10.1）。当前边界：暂不含删除/移除分组或成员的 op、跨库提交失败即停不回滚、写前不校验 `MemberPosition` 锚点存在性、暂不设置 `GPRFTY`（隐含 `TUBI` 成员）。
+- **增量（G5）——元数据门控已落地**：E3D TTY + 0.1.46 L3 实测已确认 `GPWL` / `GPSET` / `GPITEM`（含 `GPREF` / `SITEM` 与 `SCOSEL`）变更全部落 `no_model` 零重建（不触发 DESI 几何重算，`manifest.d/T5-ida-gaps5.json` `A13-gpset-gpitem-secondary` 与 `A13-gpitem-gpref-vs-sitem`）；树与规则视图的缓存随 `DirectTreeService` 会话指纹变化自动切换。当前边界：尚无针对分组变更的独立细粒度增量事件推送与增量反查局部刷新。
+- **`/tree/ancestors` 的 `secondary_parents`——后端已接线落地**：`handlers::tree_ancestors` 已接入 `GroupIndex` 反查（契约快照 `tests/fixtures/group-contract/tree-ancestors-secondary-parents.json`，接口规范 `docs/specs/web-service-api.md` §4.10），返回主链各级经 `GPITEM` 显式收录的 `{ member, group, group_noun, group_name, via }`。当前边界：仅收录显式 `GPITEM` 成员（不含无 `via` 的 `SCOSEL` 规则成员；`group_scosel` 默认开，嵌套规则组会继续向下展开索引其内显式成员，显式关闭时不展开），反查表不可用时省略该键，前端按需对接。

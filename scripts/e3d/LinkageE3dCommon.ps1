@@ -8,27 +8,139 @@ function Write-Utf8NoBom([string]$Path, [string]$Text) {
     [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding $false))
 }
 
-# E3D 一登录就改写所有打开的库的文件头：副本不许是原件、不许有 junction / 符号链接、库文件不许是硬链接。返回规范化后的副本根。
-function Assert-IsolatedProjects([string]$Root, [string]$Original) {
-    if (-not (Test-Path -LiteralPath $Root)) { throw "隔离副本不存在：$Root" }
-    $resolved = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\')
-    if ($Original -and (Test-Path -LiteralPath $Original)) {
-        if ($resolved -ieq (Resolve-Path -LiteralPath $Original).Path.TrimEnd('\')) {
-            throw "隔离副本不能是原件本身：$resolved"
+# E3D 一登录就改写所有打开的库的文件头：副本不许是原件、不许是原件的子目录/父目录、不许有 junction / 符号链接（含任意祖先目录）、库文件不许是硬链接。返回规范化后的副本根。
+function Format-CanonicalLocalPath([string]$Path, [switch]$RequireValidSyntax) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    $trimmed = $Path.Trim()
+    if ($RequireValidSyntax -and $trimmed.StartsWith('\\')) {
+        throw "禁止使用 UNC 或设备命名空间路径（\\\\?\\ / \\\\server）：$Path"
+    }
+    $full = [System.IO.Path]::GetFullPath($trimmed)
+    if ($full -match '^[A-Za-z]:\\?$') {
+        return ($full.Substring(0, 2).ToUpperInvariant() + '\')
+    }
+    return $full.TrimEnd('\')
+}
+
+function Test-PathIsWithinOrEqual([string]$Candidate, [string]$Ancestor) {
+    $c = Format-CanonicalLocalPath $Candidate
+    $a = Format-CanonicalLocalPath $Ancestor
+    if (-not $c -or -not $a) { return $false }
+    if ($c -ieq $a) { return $true }
+    $prefix = if ($a.EndsWith('\')) { $a } else { "$a\" }
+    return $c.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Resolve-ForbiddenNormalizedPaths([string[]]$Candidates) {
+    $list = [System.Collections.Generic.List[string]]::new()
+    foreach ($cand in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($cand)) { continue }
+        $trimmed = $cand.Trim()
+        if ($trimmed.StartsWith('\\')) { continue }
+        $norm = Format-CanonicalLocalPath $trimmed
+        if ($norm -and -not ($list -contains $norm)) { $list.Add($norm) }
+    }
+    return @($list)
+}
+
+function Assert-NoReparsePointInChain([string]$Path, [string]$Label) {
+    $cur = Format-CanonicalLocalPath $Path -RequireValidSyntax
+    while ($cur) {
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+            if ($item -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw "$Label 的路径链中存在 junction / 符号链接：$cur——E3D 会顺着它写到原件"
+            }
+        }
+        if ($cur -match '^[A-Za-z]:\\$') { break }
+        $parent = Split-Path -Parent $cur
+        if (-not $parent -or $parent -eq $cur) { break }
+        $cur = $parent
+    }
+}
+
+function Assert-SingleHardlink([string]$FilePath, [string]$Label) {
+    $rawNames = & fsutil hardlink list $FilePath 2>&1
+    $fsCode = $LASTEXITCODE
+    if ($fsCode -ne 0) {
+        $global:LASTEXITCODE = 0
+        throw "${Label}：无法校验硬链接状态（fsutil exit=${fsCode}）：$FilePath"
+    }
+    $names = @($rawNames | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($names.Count -lt 1) {
+        throw "${Label}：fsutil 未返回任何硬链接记录，拒绝放行：$FilePath"
+    }
+    if ($names.Count -gt 1) {
+        throw "${Label}存在硬链接：$FilePath（$($names.Count) 个名字）——E3D 改写文件头会改到原件"
+    }
+}
+
+function Assert-NotInForbiddenSource([string]$ResolvedPath, [string[]]$ForbiddenSources, [string]$Label) {
+    $resolved = Format-CanonicalLocalPath $ResolvedPath -RequireValidSyntax
+    $forbList = Resolve-ForbiddenNormalizedPaths -Candidates (@($ForbiddenSources) + @($env:L3_E3D_BASELINE_DIR))
+    foreach ($forb in $forbList) {
+        if ($resolved -ieq $forb) {
+            throw "$Label 不能指向正式原件本身：$resolved（禁止目录：$forb）"
+        }
+        if (Test-PathIsWithinOrEqual -Candidate $resolved -Ancestor $forb) {
+            throw "$Label 不能落在正式原件目录内：$resolved（禁止目录：$forb）"
+        }
+        if (Test-PathIsWithinOrEqual -Candidate $forb -Ancestor $resolved) {
+            throw "$Label 不能包含正式原件目录：$resolved（禁止目录：$forb）"
         }
     }
-    $reparse = Get-ChildItem -LiteralPath $resolved -Recurse -Depth 2 -Attributes ReparsePoint -ErrorAction SilentlyContinue |
+}
+
+function Assert-IsolatedProjects([string]$Root, [string]$Original = 'D:\AVEVA\Projects\E3D3.1') {
+    if ([string]::IsNullOrWhiteSpace($Root)) {
+        throw "隔离副本路径不能为空；请使用隔离工程副本或改用 scripts/e3d/increment_suite/Run-PortableIncrement.ps1 -Target <name>。"
+    }
+    $canonical = Format-CanonicalLocalPath $Root -RequireValidSyntax
+    if (-not (Test-Path -LiteralPath $canonical)) { throw "隔离副本不存在：$Root" }
+    Assert-NoReparsePointInChain -Path $canonical -Label '隔离副本'
+    Assert-NotInForbiddenSource -ResolvedPath $canonical -ForbiddenSources @($Original) -Label '隔离副本'
+    $reparse = Get-ChildItem -LiteralPath $canonical -Recurse -Depth 3 -Attributes ReparsePoint -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if ($reparse) { throw "隔离副本里有 junction / 符号链接：$($reparse.FullName)——E3D 会顺着它写到原件" }
-    $dbFiles = Get-ChildItem -LiteralPath $resolved -Recurse -Depth 3 -File -ErrorAction SilentlyContinue |
+    $dbFiles = Get-ChildItem -LiteralPath $canonical -Recurse -Depth 3 -File -ErrorAction SilentlyContinue |
         Where-Object { $_.DirectoryName -match '\\[A-Za-z]{3}000$' }
     foreach ($file in $dbFiles) {
-        $names = @(fsutil hardlink list $file.FullName 2>$null | Where-Object { $_ })
-        if ($names.Count -gt 1) {
-            throw "隔离副本里有硬链接：$($file.FullName)（$($names.Count) 个名字）——E3D 改写文件头会改到原件"
-        }
+        Assert-SingleHardlink -FilePath $file.FullName -Label "隔离副本库文件 $($file.FullName) "
     }
-    return $resolved
+    return $canonical
+}
+
+function Assert-IsolatedProjectDir {
+    param(
+        [string]$ProjectDir,
+        [string]$ForbiddenSource = 'D:\AVEVA\Projects\E3D3.1',
+        [string]$ScriptName = ''
+    )
+    $prefix = if ($ScriptName) { "${ScriptName}: " } else { '' }
+    if ([string]::IsNullOrWhiteSpace($ProjectDir)) {
+        throw "${prefix}必须显式指定隔离的 -ProjectDir（禁止默认直写正式 E3D 工程）；推荐使用 scripts/e3d/increment_suite/Run-PortableIncrement.ps1 -Target <name>。"
+    }
+    return (Assert-IsolatedProjects -Root $ProjectDir -Original $ForbiddenSource)
+}
+
+function Assert-IsolatedDbFile {
+    param(
+        [string]$DbFile,
+        [string]$ForbiddenSource = 'D:\AVEVA\Projects\E3D3.1',
+        [string]$ScriptName = ''
+    )
+    $prefix = if ($ScriptName) { "${ScriptName}: " } else { '' }
+    if ([string]::IsNullOrWhiteSpace($DbFile)) {
+        throw "${prefix}必须显式指定隔离的目标库文件（-DbFile / -TargetDbFile）。"
+    }
+    $canonicalDb = Format-CanonicalLocalPath $DbFile -RequireValidSyntax
+    if (-not (Test-Path -LiteralPath $canonicalDb -PathType Leaf)) {
+        throw "${prefix}目标库文件不存在：$DbFile"
+    }
+    Assert-NoReparsePointInChain -Path $canonicalDb -Label "${prefix}目标库文件"
+    Assert-NotInForbiddenSource -ResolvedPath $canonicalDb -ForbiddenSources @($ForbiddenSource) -Label "${prefix}目标库文件"
+    Assert-SingleHardlink -FilePath $canonicalDb -Label "${prefix}目标库文件"
+    return $canonicalDb
 }
 
 function Get-ReplayCase([string]$Repo, [string]$Case) {
@@ -180,7 +292,7 @@ function Import-RvmSnapshot {
     } else {
         Push-Location $Repo
         try {
-            & cargo run --quiet --features rvm_verify --bin rvm_verify -- @importArgs | Out-Host
+            & cargo run --quiet -p aios-probes --features rvm_verify --bin rvm_verify -- @importArgs | Out-Host
         } finally {
             Pop-Location
         }

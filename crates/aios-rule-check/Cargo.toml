@@ -1,0 +1,38 @@
+[package]
+name = "aios-rule-check"
+version = "0.1.0"
+edition = "2024"
+description = "3D engineering rule check engine: clearance, BRAN topology, room semantics, and attribute rules"
+
+[features]
+default = []
+kv_mem = ["surrealdb/kv-mem", "aios-surface-clearance/kv_mem"]
+
+[dependencies]
+aios_core = { workspace = true }
+aios-mbd = { path = "../aios-mbd" }
+aios-surface-clearance = { path = "../aios-surface-clearance" }
+e3d-io = { path = "../../../vendor/e3d-io" }
+e3d-model = { path = "../../../vendor/e3d-model" }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+config = "0.14.1"
+dashmap = { workspace = true }
+futures = { workspace = true }
+glam = { workspace = true }
+log = { workspace = true }
+parry3d = { workspace = true }
+plant-mbd = { path = "../../../vendor/plant-mbd/crates/plant-mbd" }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+surrealdb = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
+aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
+surrealdb = { workspace = true, features = ["kv-mem"] }
+tempfile = { workspace = true }

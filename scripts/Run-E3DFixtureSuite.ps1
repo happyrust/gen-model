@@ -20,9 +20,11 @@ $repo = Split-Path -Parent $PSScriptRoot
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo "target" }
 Push-Location $repo
 try {
-    cargo build --bin aios-database --bin l3_suite `
-        --bin initialize_ams_dbnums --bin manual_scan_probe `
-        --no-default-features --features "ws,gen_model,manifold,project_hd,http_api"
+    cargo build -p aios-server --bin aios-database `
+        --no-default-features --features "project_hd,http_api,collab_relay"
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    cargo build -p aios-probes --bin l3_suite `
+        --bin initialize_ams_dbnums --bin manual_scan_probe
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     # The baseline bootstrap walks a deep ownership graph on the process main
     # thread. Rust's RUST_MIN_STACK only covers spawned threads, so reserve the

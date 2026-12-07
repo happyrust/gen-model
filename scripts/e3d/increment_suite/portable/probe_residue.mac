@@ -1,0 +1,32 @@
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-RESIDUE-CHECK-ALIVE
+={{WORLD_REFNO}}
+VAR !ptResidueSites COLLECT ALL SITE WITH (MATCHWILD(NAME, '{{RUN_PREFIX}}*') OR MATCHWILD(NAME, '/Copy-of-{{RUN_PREFIX_STEM}}-*')) FOR CE
+={{WORLD_REFNO}}
+VAR !ptResidueGpwls COLLECT ALL GPWL WITH (MATCHWILD(NAME, '{{RUN_PREFIX}}*')) FOR CE
+={{WORLD_REFNO}}
+VAR !ptResidueBblocks COLLECT ALL BBLOCK WITH (MATCHWILD(NAME, '{{RUN_PREFIX}}*')) FOR CE
+!ptResidueCount = !ptResidueSites.Size() + !ptResidueGpwls.Size() + !ptResidueBblocks.Size()
+$P PORTABLE-RESIDUE-COUNT $!ptResidueCount
+DO !ptItem VALUES !ptResidueSites
+  !!CE = !ptItem.dbref()
+  Q REF
+  Q NAME
+ENDDO
+DO !ptItem VALUES !ptResidueGpwls
+  !!CE = !ptItem.dbref()
+  Q REF
+  Q NAME
+ENDDO
+DO !ptItem VALUES !ptResidueBblocks
+  !!CE = !ptItem.dbref()
+  Q REF
+  Q NAME
+ENDDO
+IF (!ptResidueCount EQ 0) THEN
+  $P PORTABLE-RESIDUE-CHECK-DONE
+ELSE
+  $P PORTABLE-RESIDUE-NONZERO $!ptResidueCount
+ENDIF
+ALPHA LOG END

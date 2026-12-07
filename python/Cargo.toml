@@ -21,10 +21,11 @@ default = []
 
 [dependencies]
 aios-database = { path = ".." }
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "3a3df626a8a32dee303b181e54592559047741b4", default-features = false }
+aios-server = { path = "../crates/aios-server" }
+aios_core = { workspace = true }
 
-anyhow = "1.0.57"
-serde_json = "1.0.81"
+anyhow = { workspace = true }
+serde_json = { workspace = true }
 tokio = { version = "1.37.0", features = ["rt-multi-thread"] }
 # 只为了 db.query 直通里的 surrealdb::Value 类型；与主 crate 同源（Cargo.lock 锁同一 rev）。
 surrealdb = { git = "https://gitee.com/happydpc/surrealdb.git", default-features = false }

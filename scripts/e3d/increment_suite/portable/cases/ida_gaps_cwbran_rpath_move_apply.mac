@@ -1,0 +1,20 @@
+-- 登记: D9-cwbran-rpath-move（CT-D9 / CT-A3 / CT-D4；补齐全仓 0 用例的桥架分支 CWBRAN 分类）
+-- 语义: 不动宿主 CWBRAN 自身属性，仅平移桥架路径点 POINTR {{RUN_PREFIX}}-T5-P3-PR-SRC2（BY U 300 WRT /*）；
+--   验证跨两层（POINTR -> RPATH -> CWBRAN）上卷到桥架分支根重建，同时沿 POSREF 级联引用它的 RNODE。
+-- expected_net: modified | restore 搭档: ida_gaps/cwbran_rpath_move_restore.mac | 前置: ida_gaps/setup_p3.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-CWBRAN-RPATH-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P3-CWB-SRC
+Q REF
+Q NAME
+{{RUN_PREFIX}}-T5-P3-PR-SRC2
+Q REF
+Q NAME
+Q POS
+Q POS WRT /*
+BY U 300 WRT /*
+Q POS
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/cwbran_rpath_move apply: POINTR PR-SRC2 BY U 300'
+$P PORTABLE-CASE-T5-CWBRAN-RPATH-APPLY-DONE
+ALPHA LOG END

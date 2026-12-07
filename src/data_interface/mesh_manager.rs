@@ -16,21 +16,12 @@ impl AiosDBManager {
         // let new_hashes = {
         //     let m = self.cached_mesh_mgr.read().await;
         //     if !overwrite {
-        //         let h = geo_hashes.into_iter()
-        //             .filter_map(|x| (!m.contains_key(x)).then(|| Some(*x)))
-        //             .map(|s| s.unwrap())
-        //             .collect::<Vec<_>>();
-        //         h
         //     } else {
-        //         geo_hashes.into_iter().cloned().collect::<Vec<_>>()
-        //     }
-        // };
         // if new_hashes.is_empty() { return Ok(true);  }
         // let plant_mesh = query_pdms_mesh_aql(&self.get_arango_db().await?, &new_hashes).await?;
         // let mut cache_mesh_mgr = self.cached_mesh_mgr.write().await;
         // for (k, v) in plant_mesh.meshes {
         //     cache_mesh_mgr.insert(k, v);
-        // }
         Ok(true)
     }
 
@@ -38,13 +29,9 @@ impl AiosDBManager {
     pub async fn get_plant_mesh(&self, geo_hash: u64) -> anyhow::Result<Option<PlantMesh>> {
         // {
         //     self.cache_plant_meshes(&[geo_hash], false).await?;
-        // }
-        // {
         //     let m = self.cached_mesh_mgr.read().await;
         //     if m.contains_key(&geo_hash) {
         //         return Ok(m.get(&geo_hash).map(|x| x.mesh.clone()).unwrap());
-        //     }
-        // };
         Ok(None)
     }
 
@@ -56,7 +43,7 @@ impl AiosDBManager {
     ) -> anyhow::Result<Option<PlantMesh>> {
         self.get_plant_mesh(geo_hash)
             .await
-            .map(|x| x.map(|x| x.transform_by(&t.compute_matrix().as_dmat4())))
+            .map(|x| x.map(|x| x.transform_by(&t.to_matrix().as_dmat4())))
     }
 
     ///获得变换后的mesh的标高

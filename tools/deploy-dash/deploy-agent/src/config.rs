@@ -1,4 +1,4 @@
-//! 代理配置：`<根>\run\gui\agent.toml`（设计第 6 节、R1）。缺省只听 `127.0.0.1:8600`，要远程必须显式改。
+//! 代理配置：`<根>\run\gui\agent.toml`（设计第 6 节、R1）。缺省监听 `0.0.0.0:8600`（允许局域网/外网通过本机 IP 访问）。
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use crate::watchdog::WatchdogConfig;
 pub struct AgentConfig {
     /// 安装根（`stack.ps1`、`stack.toml` 所在的目录）。
     pub root: PathBuf,
-    /// 监听地址；缺省 `127.0.0.1:8600`。
+    /// 监听地址；缺省 `0.0.0.0:8600`。
     pub listen: SocketAddr,
     /// 对外地址（可空）。配了就用它的主机名拼快照里的 `urls`，不看请求的 `Host` 头。
     pub public_url: String,
@@ -60,8 +60,32 @@ pub struct AgentConfig {
     pub no_auth: bool,
     /// 跨源（CORS）放行的来源，只在令牌模式下给；空 = 任何来源（请求照样要带令牌）。
     pub cors_origins: Vec<String>,
+    /// 数据管理页（ADR-109）的写模式：`POST /v1/db/write` 用站点库的 root 账号执行。缺省开；
+    /// 关了不报 `db.write.v1`，写接口回 403，只读的浏览和查询照旧。
+    pub db_write: bool,
     /// 服务守护（规范 045）：没点过开关的站点开不开、连续几次才动手、限流和退避。
     pub watchdog: WatchdogConfig,
+    /// 登录账号配置（未配置时默认 admin / admin）。
+    pub auth: AuthConfig,
+}
+
+/// 管理员登录账号配置。
+#[derive(Clone)]
+pub struct AuthConfig {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig").field("username", &self.username).field("password", &"••••").finish()
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self { username: proto::DEFAULT_ADMIN_USERNAME.to_string(), password: proto::DEFAULT_ADMIN_PASSWORD.to_string() }
+    }
 }
 
 /// `agent.toml` 的 `[upgrade]` 一节（设计 5.9），都可以不写。
@@ -86,9 +110,22 @@ impl Default for UpgradeConfig {
     }
 }
 
-/// 缺省要隐去的字样：口令、令牌一类。
-pub const DEFAULT_REDACT_KEYWORDS: [&str; 10] =
-    ["password", "passwd", "pwd=", "secret", "token", "authorization", "bearer ", "v_password", "口令", "密码"];
+/// 缺省要隐去的字样：口令、令牌与 E3D 用户表口令属性（`PASS` / `PASEXT` / `LCKPSW`，#403）。
+pub const DEFAULT_REDACT_KEYWORDS: [&str; 13] = [
+    "password",
+    "passwd",
+    "pwd=",
+    "pass",
+    "pasext",
+    "psw",
+    "secret",
+    "token",
+    "authorization",
+    "bearer ",
+    "v_password",
+    "口令",
+    "密码",
+];
 
 /// 本机已知别人在用的端口（设计第 6 节、派工单）：代理不许听在这些端口上。
 pub const RESERVED_PORTS: [u16; 20] =
@@ -108,8 +145,18 @@ struct AgentToml {
     mock_upgrade_busy_secs: Option<u32>,
     no_auth: Option<bool>,
     cors_origins: Option<Vec<String>>,
+    db_write: Option<bool>,
     upgrade: UpgradeToml,
     watchdog: WatchdogToml,
+    auth: AuthToml,
+}
+
+/// `[auth]` 一节。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct AuthToml {
+    username: Option<String>,
+    password: Option<String>,
 }
 
 /// `[upgrade]` 一节。
@@ -167,9 +214,9 @@ fn watchdog_from_toml(w: WatchdogToml) -> WatchdogConfig {
 }
 
 const DEFAULT_TOML: &str = "# 部署面板 stack 代理的配置（第一次起来时自动写的，可以改，改完重启代理）。\r\n\
-# 缺省只听本机：面板装在这台服务器上时够用。要让局域网里别的电脑连，改成 \"0.0.0.0:8600\" 或某块网卡的地址，\r\n\
-# 再用 open-firewall 子命令打出放行这个端口的命令（只放 Domain、Private 和本网段，不放 Public；加 --apply 才真建）。\r\n\
-listen = \"127.0.0.1:8600\"\r\n\
+# 缺省监听所有网卡（0.0.0.0:8600），允许局域网/外网通过本机 IP 访问；如仅限本机访问可改为 \"127.0.0.1:8600\"。\r\n\
+# 如需在防火墙放行端口，可用 open-firewall 子命令打出放行命令（加 --apply 才真建）。\r\n\
+listen = \"0.0.0.0:8600\"\r\n\
 \r\n\
 # 对外地址（可空）。经过端口映射、或者有域名时填，例如 \"http://<服务器地址>\"；\r\n\
 # 配了就用它的主机名拼面板上「打开网页」的地址，不看请求里的 Host。\r\n\
@@ -181,6 +228,10 @@ browse_roots = []\r\n\
 # 别的网页（跨源）用浏览器连这台时放不放行：只在令牌模式下放行，请求照样要带令牌；免令牌模式下一律不放行。\r\n\
 # 空 = 任何来源；要收紧就写全来源，例如 [\"http://<面板所在机器>:8600\"]。\r\n\
 cors_origins = []\r\n\
+\r\n\
+# 数据管理页的写模式：在面板里用站点数据库的 root 账号改数据（每次都要确认、进审计）。\r\n\
+# 不想让这台服务器上的库被面板改动就写 false；只读的浏览和查询不受影响。\r\n\
+db_write = true\r\n\
 \r\n\
 # 自动升级（设计 5.9）。缺省不要求升级密钥：有令牌、来源包比装的新的就能推。\r\n\
 # 要恢复「必须签名」（正式服务器建议）：把下面 require_key 改成 true，再在服务器上跑 upgrade-key 生成密钥。\r\n\
@@ -214,7 +265,7 @@ impl AgentConfig {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            listen: SocketAddr::from(([127, 0, 0, 1], proto::DEFAULT_PORT)),
+            listen: SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT)),
             public_url: String::new(),
             log_ring_lines: proto::LOG_RING_LINES,
             audit_rotate_bytes: 10 * 1024 * 1024,
@@ -235,7 +286,9 @@ impl AgentConfig {
             headless: false,
             no_auth: false,
             cors_origins: Vec::new(),
+            db_write: true,
             watchdog: WatchdogConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 
@@ -260,6 +313,7 @@ impl AgentConfig {
                 cfg.mock_ping_schema = t.mock_ping_schema;
                 cfg.no_auth = t.no_auth.unwrap_or(false);
                 cfg.cors_origins = t.cors_origins.unwrap_or_default().into_iter().map(|o| o.trim().trim_end_matches('/').to_string()).filter(|o| !o.is_empty()).collect();
+                cfg.db_write = t.db_write.unwrap_or(true);
                 let u = t.upgrade;
                 if let Some(ch) = u.accept_channels {
                     cfg.upgrade.accept_channels = ch.into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
@@ -277,6 +331,12 @@ impl AgentConfig {
                     cfg.upgrade.require_key = b;
                 }
                 cfg.watchdog = watchdog_from_toml(t.watchdog);
+                if let Some(u) = t.auth.username.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    cfg.auth.username = u;
+                }
+                if let Some(p) = t.auth.password.filter(|s| !s.is_empty()) {
+                    cfg.auth.password = p;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(dir) = path.parent() {
@@ -315,6 +375,10 @@ impl AgentConfig {
 
     pub fn token_path(&self) -> PathBuf {
         self.run_dir().join("agent.token")
+    }
+
+    pub fn auth_path(&self) -> PathBuf {
+        self.run_dir().join("agent.auth.json")
     }
 
     /// 安装根这个站点的任务目录：任务输出 `<编号>.log` 和结果 `<编号>.result.json`。
@@ -373,6 +437,16 @@ pub mod site_paths {
     pub fn watchdog_json(root: &Path) -> PathBuf {
         root.join("run").join("gui").join("watchdog.json")
     }
+
+    /// `<站点根>\run\gui\collab.json`：这个站点上的协同组定义（规范 046）。不存密钥。
+    pub fn collab_json(root: &Path) -> PathBuf {
+        root.join("run").join("gui").join("collab.json")
+    }
+
+    /// `<站点根>\run\gui\db_viewer.json`：数据管理页在这个站点的库里建的只读账号和口令（ADR-109）。口令不出代理。
+    pub fn db_viewer_json(root: &Path) -> PathBuf {
+        root.join("run").join("gui").join("db_viewer.json")
+    }
 }
 
 /// 从 `agent.toml` 现读模拟升级测试开关（只在 mock 下有效，运行中改了下一个任务就生效）。
@@ -408,7 +482,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("deploy-agent-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cfg = AgentConfig::load(&root, None).unwrap();
-        assert_eq!((cfg.listen.to_string().as_str(), cfg.mock_ping_schema), ("127.0.0.1:8600", None));
+        assert_eq!((cfg.listen.to_string().as_str(), cfg.mock_ping_schema), ("0.0.0.0:8600", None));
         let default_text = std::fs::read_to_string(cfg.toml_path()).unwrap();
         assert!(default_text.contains("--apply"), "缺省文件写了说明");
         assert!(!default_text.contains("mock_ping_schema"), "自检用的开关不写进缺省文件");
@@ -434,6 +508,20 @@ mod tests {
         let cfg = AgentConfig::load(&root, None).unwrap();
         assert!(cfg.no_auth);
         assert_eq!(cfg.cors_origins, vec!["http://panel.example:8600".to_string(), "https://ops.example".to_string()], "去掉空白、末尾斜杠和空项");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_data_page_write_mode_is_on_unless_the_file_turns_it_off() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-config-dbwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = AgentConfig::load(&root, None).unwrap();
+        assert!(cfg.db_write, "缺省开");
+        assert!(std::fs::read_to_string(cfg.toml_path()).unwrap().contains("db_write = true"), "缺省文件写了开关和说明");
+        std::fs::write(cfg.toml_path(), "db_write = false\n").unwrap();
+        assert!(!AgentConfig::load(&root, None).unwrap().db_write);
+        std::fs::write(cfg.toml_path(), "listen = \"0.0.0.0:8600\"\n").unwrap();
+        assert!(AgentConfig::load(&root, None).unwrap().db_write, "老文件没写这一项：开");
         let _ = std::fs::remove_dir_all(&root);
     }
 

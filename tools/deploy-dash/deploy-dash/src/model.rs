@@ -2,6 +2,61 @@
 //! DASHBOARD-DESIGN 第 14 节取名；真实现解析 JSON 时填同样的结构。
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "../../deploy-dash-proto/src/rs_forward_url.rs"]
+mod rs_forward_url;
+
+#[cfg_attr(not(feature = "gui"), allow(unused_imports))]
+pub use rs_forward_url::{RS_FORWARD_MAJORS, RS_FORWARD_ROLES, build_rs_forward_url_parts};
+
+/// `rs-server` `/forward` 测试人员条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RsForwardUser {
+    pub code: String,
+    pub name: String,
+    pub forward_key: String,
+}
+
+impl RsForwardUser {
+    pub fn display_label(&self) -> String {
+        let name = self.name.trim();
+        if !name.is_empty() && name != self.code {
+            format!("{name} ({})", self.code)
+        } else {
+            self.code.clone()
+        }
+    }
+}
+
+/// 读取 `/forward` 测试人员清单的结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RsForwardUsersRead {
+    /// `"idle"` | `"ok"` | `"unsupported"` | `"error"`
+    pub state: String,
+    pub source: String,
+    pub users: Vec<RsForwardUser>,
+    pub reason: String,
+}
+
+impl RsForwardUsersRead {
+    pub fn ok(source: impl Into<String>, users: Vec<RsForwardUser>, reason: impl Into<String>) -> Self {
+        Self { state: "ok".into(), source: source.into(), users, reason: reason.into() }
+    }
+
+    pub fn unavailable(state: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self { state: state.into(), source: String::new(), users: Vec::new(), reason: reason.into() }
+    }
+}
+
+/// 将 `rs-server` 地址改写为 `/forward?token=...`；未选人员或人员无效时原样返回。
+pub fn build_rs_forward_url(base_url: &str, user: Option<&RsForwardUser>, major: &str, role: &str) -> String {
+    build_rs_forward_url_parts(
+        base_url,
+        user.map(|u| (u.code.as_str(), u.forward_key.as_str())),
+        major,
+        role,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Svc {
     Database,
@@ -172,6 +227,22 @@ pub struct BackendHealth {
     pub room_rule: Option<RoomRule>,
     /// 最近一次「重新初始化房间模型」的回执摘要；没做过、或老后端不报。
     pub room_reinit: Option<RoomReinit>,
+    /// 必备数据（SYST 等）启动入库的结论（健康接口 `essential_data.verdict`）：`ready` / `loading` / `failed` / `off`；
+    /// 空串 = 老后端没有这一格。取值同代理协议的 `essential_verdict`。
+    pub essential_verdict: String,
+    /// 后端给的那句原因（最多 600 字）。
+    pub essential_reason: String,
+    /// 逐库的计数；后端没报是 `None`。
+    pub essential_counts: Option<EssentialCounts>,
+}
+
+/// 必备数据逐库的计数（健康接口 `essential_data` 的 `total` / `reached` / `failed` / `behind`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EssentialCounts {
+    pub total: u32,
+    pub reached: u32,
+    pub failed: u32,
+    pub behind: u32,
 }
 
 impl BackendHealth {
@@ -203,6 +274,10 @@ pub struct RoomRule {
     pub panel_depth: u32,
     /// 名称里要带的关键字（带任何一个就算），如 `-RM`。
     pub key_words: Vec<String>,
+    /// 房间号提取正则；`None` = 默认按 `-` 分割取最后一段。
+    pub extract_rule: Option<String>,
+    /// 房间号命名规则的正则原文；`None` = 不校验房间号。
+    pub name_rule: Option<String>,
     /// 房间号命名规则的说明。
     pub name_rule_text: String,
 }
@@ -793,8 +868,10 @@ pub struct QueueRowExtra {
     /// `node_generate` / `manual` / `rollback` / `rescan` / `trigger`。
     pub source: String,
     pub waiting_on: Vec<u32>,
+    /// `waiting_on` 里已经失败或停跑（出现在队列顶层 `blockers` 里）的库号。
+    pub waiting_on_blocked: Vec<u32>,
     pub origin_refno: String,
-    /// `node_generate` / `prerequisite`：队列暂停时照样出队。
+    /// `node_generate` / `essential`（Meta 库首载）/ `prerequisite`：队列暂停时照样出队。
     pub pause_release: String,
     pub prerequisites: Option<PrereqProgress>,
     pub progress: Option<RowProgress>,
@@ -838,6 +915,40 @@ pub struct PrereqProgress {
     pub running_dbnum: Option<u32>,
 }
 
+/// 后端 `DataPhase`：库的数据阶段，不是任务步骤名。桌面任务行不拿它当步骤展示。
+pub fn is_data_phase(s: &str) -> bool {
+    matches!(s, "system" | "catalog" | "design")
+}
+
+/// 后端步骤名 → 中文，对齐网页 `qStageWord`。认不出的原样返回。
+pub fn stage_word(stage: &str) -> &str {
+    match stage {
+        "data_parse" | "write_marker" => "开始",
+        "model_plan" => "排模型",
+        "identity_check" => "复核",
+        "wipe_reinit" => "清库",
+        "initial_load" | "ingest_and_generate" => "解析保存与模型生成",
+        "dependency_index" | "dependency_closure" | "dependency_write" => "目录依赖",
+        "drain_lanes" | "durable_pending" => "等待写入完成",
+        "verify" => "核对",
+        "task_end" => "收尾提交",
+        "rooms" | "rooms_after" | "room_reference" | "room_calculator" | "room_alignment" => "算房间",
+        "resolve_window" => "定会话窗口",
+        "collect_window" => "收集变更",
+        "stage_apply" => "暂存应用",
+        "commit_reconcile" => "提交对账",
+        "model_increment" => "模型增量",
+        "model_generate" | "units" | "generation" => "生成模型",
+        "side_actions" => "位姿 / 删除 / 级联",
+        "pre_generation" => "准备生成模型",
+        "post_generation_aabb" => "更新包围盒",
+        "equip_derived" => "算设备派生量",
+        "mdb_reload" => "重读 MDB 声明",
+        "commit" => "写回",
+        other => other,
+    }
+}
+
 impl QueueState {
     /// 桌面版任务行上的状态字（挂起的在桌面版叫「积压」，与磁贴、任务单的口径一致）。
     pub fn label(self) -> &'static str {
@@ -850,17 +961,33 @@ impl QueueState {
 }
 
 impl QueueRow {
-    /// 桌面版任务行在阶段名那一格写什么：在等库连接就是 [`LinkWaitRow::text`]，有进度就是
-    /// [`RowProgress::brief`]，否则后端报的阶段名。
+    /// 桌面版任务行在阶段名那一格写什么。
+    ///
+    /// 前置库已经失败停跑优先；其次是等库连接、进度摘要、非数据阶段的阶段名（模拟数据里的
+    /// 「解析」「生成模型」仍原样）、等着的系统库；都没有就写状态字。`system` / `catalog` / `design`
+    /// 是数据阶段，不当步骤名。
     pub fn status_text(&self) -> String {
+        if !self.extra.waiting_on_blocked.is_empty() {
+            return format!("前置库 {} 失败停跑", join_dbnums(&self.extra.waiting_on_blocked));
+        }
         if let Some(wait) = &self.extra.waiting_on_link {
             return wait.text();
         }
-        match self.extra.progress.as_ref().map(RowProgress::brief) {
-            Some(s) if !s.is_empty() => s,
-            _ => self.phase.clone(),
+        if let Some(s) = self.extra.progress.as_ref().map(RowProgress::brief).filter(|s| !s.is_empty()) {
+            return s;
         }
+        if !self.phase.is_empty() && !is_data_phase(&self.phase) {
+            return self.phase.clone();
+        }
+        if !self.extra.waiting_on.is_empty() {
+            return format!("等系统库 {}", join_dbnums(&self.extra.waiting_on));
+        }
+        self.state.label().to_string()
     }
+}
+
+fn join_dbnums(ids: &[u32]) -> String {
+    ids.iter().map(|n| n.to_string()).collect::<Vec<_>>().join("、")
 }
 
 impl LinkWaitRow {
@@ -885,7 +1012,7 @@ impl LinkWaitRow {
 impl RowProgress {
     /// 一句话的进度：「解析保存 75% · 目录依赖 3 / 68 笔 · 模型 61% · 失败 2」。没有总数的只写已完成的数
     /// （「已存 12,000」），数据还是 0 而步骤在解析保存时写「解析中」；目录依赖没有总数就不写；百分比向下取整、
-    /// 不超过 100%。什么数都没有是空串。
+    /// 不超过 100%。什么数都没有、但有步骤名时写中文步骤（「收集变更」）；步骤名也空才是空串。
     pub fn brief(&self) -> String {
         use crate::ui::format::thousands;
         let pct = |done: u64, total: u64| format!("{}%", done.min(total) * 100 / total);
@@ -907,7 +1034,8 @@ impl RowProgress {
         if let Some(n) = self.units_failed.filter(|n| *n > 0) {
             parts.push(format!("失败 {n}"));
         }
-        parts.join(" · ")
+        let text = parts.join(" · ");
+        if text.is_empty() && !self.stage.is_empty() { stage_word(&self.stage).to_string() } else { text }
     }
 }
 
@@ -929,6 +1057,8 @@ pub struct FailureRow {
     pub at: SystemTime,
     pub dbnum: u32,
     pub message: String,
+    /// 后端失败记录的 `id`，二进制 Hex 排查按它打开那一条；老记录和队列停滞没有。
+    pub id: Option<String>,
 }
 
 /// 后端任务的摘要（真实现：/api/v1/queue、/api/v1/tasks、/api/v1/batch-failures、/api/v1/health）。
@@ -954,6 +1084,12 @@ impl BackendJobs {
     }
     pub fn queued(&self) -> usize {
         self.rows.iter().filter(|r| r.state == QueueState::Queued).count()
+    }
+
+    /// 近 24 小时失败条数：落盘失败账和任务列表里的失败数取较大的那个。
+    /// 后端重启后 `done_24h` 的失败数会变小，落盘账还在，两边用同一个数才不会打架。
+    pub fn failure_count_24h(&self) -> usize {
+        self.failures_24h.len().max(self.done_24h.map_or(0, |(_, f)| f as usize))
     }
 }
 
@@ -1019,6 +1155,8 @@ pub enum JobKind {
     UpgradeAgent,
     /// 重新初始化房间参照模型。
     RebuildRooms,
+    /// 重新初始化必备数据（Meta 库，ADR-108）。
+    ReinitMeta,
 }
 
 impl JobKind {
@@ -1037,6 +1175,7 @@ impl JobKind {
             JobKind::Rollback => "回到上一版".into(),
             JobKind::UpgradeAgent => "升级代理".into(),
             JobKind::RebuildRooms => "重新初始化房间模型".into(),
+            JobKind::ReinitMeta => "重新初始化必备数据".into(),
         }
     }
 
@@ -1213,7 +1352,7 @@ mod room_tests {
     fn zero_rooms_are_explained_and_old_backends_look_as_before() {
         let mut b = ready(0, 0);
         b.room_funnel = Some(RoomFunnel { candidates: 7339, keyword_hits: 0, compliant: 0 });
-        b.room_rule = Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-ZZ".into()], name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() });
+        b.room_rule = Some(RoomRule { room_noun: "FRMW".into(), panel_depth: 2, key_words: vec!["-ZZ".into()], extract_rule: None, name_rule: Some(r"^[A-Z]\d{3}$".into()), name_rule_text: "房间号须为 1 位大写字母加 3 位数字，如 R972".into() });
         let v = room_view(&b);
         assert_eq!((v.tone, v.badge, v.headline.as_str()), ("off", "无房间", "没有符合规则的房间"));
         assert_eq!(
@@ -1312,8 +1451,24 @@ mod queue_tests {
         assert_eq!(parsing.brief(), "解析中 · 模型 13% · 失败 2");
         let over = RowProgress { data_done: Some(171_000), units_done: Some(7_000), units_failed: None, ..both };
         assert_eq!(over.brief(), "解析保存 100% · 模型 100%");
-        assert_eq!(row(None).status_text(), "design", "没有进度格子：照旧写阶段名");
-        assert_eq!(row(Some(RowProgress::default())).status_text(), "design");
+        assert_eq!(row(None).status_text(), "在跑", "design 是数据阶段，不当步骤名");
+        assert_eq!(row(Some(RowProgress::default())).status_text(), "在跑");
+        assert_eq!(RowProgress { stage: "collect_window".into(), ..Default::default() }.brief(), "收集变更");
+        assert_eq!(RowProgress { stage: "stage_apply".into(), ..Default::default() }.brief(), "暂存应用");
+        assert_eq!(RowProgress { stage: "commit_reconcile".into(), ..Default::default() }.brief(), "提交对账");
+        assert_eq!(stage_word("not_a_stage"), "not_a_stage");
+        let mut named = row(None);
+        named.phase = "解析".into();
+        assert_eq!(named.status_text(), "解析", "模拟数据里的中文阶段名照旧");
+        named.phase = "生成模型".into();
+        assert_eq!(named.status_text(), "生成模型");
+        let mut blocked = row(None);
+        blocked.extra.waiting_on_blocked = vec![1112, 8000];
+        assert_eq!(blocked.status_text(), "前置库 1112、8000 失败停跑");
+        let mut waiting = row(None);
+        waiting.phase = "catalog".into();
+        waiting.extra.waiting_on = vec![24381];
+        assert_eq!(waiting.status_text(), "等系统库 24381");
         assert_eq!([QueueState::Running, QueueState::Queued, QueueState::Held].map(QueueState::label), ["在跑", "排队", "积压"]);
     }
 

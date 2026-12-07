@@ -1,14 +1,9 @@
 //! 一批（一窗）的元素级变化清单：增量记录页「变化清单」，`GET /api/v1/tasks/{id}/changes`（计划 2026-10-24 W3）。
-//!
 //! 来源是 e3d-model 的 L3 账本（`UpdatePlan::ledger`）——窗口规划器在 `WindowRootSources::collect` 里按 refno 折成
 //! [`ChangeCandidate`]（一个元素一条：主操作、动了哪些属性、去向、两端属主链），`build_model_update_plan_from_window` 选完根之后
 //! 折成 [`ElementChange`]（带上它折进了哪个生成根）按窗口 `(dbnum, S, T)` 寄存；批次执行体在窗口落地、知道任务号之后
 //! 认领（[`attach_to_task`]），挂到任务上：进程内有界缓存 + `logs/task-changes-YYYY-MM-DD.jsonl` 一任务一行（与
 //! [`super::task_history_log`] 同目录同形制，重启后照样翻得到）。任务行上只多一格 `changes_total`；清单不内联进
-//! `/tasks`（一窗几十件乘上一页 160 条会把列表撑到几 MB，计划 D5）。
-//!
-//! 清单封顶 [`MAX_ITEMS`] 条，超出记 `truncated`；`total` 永远是账本上的不同 refno 数。服务端只给事实不做推断：
-//! 折不到根的就没有 `root_refno`，没过元数据门的就没有 `no_model_reason`。崩溃回放的窗口（不重新规划）没有清单。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -81,9 +76,7 @@ impl ChangeOp {
     }
 
     /// 旧根只有 S 端说得出的那几种（与 `collect_rigid_motion_sources` 同一条规则）。
-    fn needs_base_chain(self) -> bool {
-        matches!(self, Self::Deleted | Self::Reparented | Self::TypeChanged)
-    }
+    fn needs_base_chain(self) -> bool { matches!(self, Self::Deleted | Self::Reparented | Self::TypeChanged) }
 }
 
 /// 账本给的去向（e3d-model `Disposition`，原词）。
@@ -133,7 +126,6 @@ pub struct ElementChange {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attrs: Vec<String>,
     /// 这条改动折进了哪个生成根（`a/b`）：自身或 T 端属主链上第一个进 `regen` 的；删除 / 改挂 / 换类型的再沿 S 端链找
-    /// 进 `delete` / `regen` 的旧根。折不到（去向 `no_model`、根没进计划、链读不动）就缺席。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_refno: Option<String>,
     /// 账本的去向；账本没登记（不该发生）就缺席。
@@ -185,10 +177,7 @@ pub(crate) struct ChangeCandidate {
 
 /// 规划器折出来的一窗候选表 + 账上的不同 refno 总数（候选表按 refno 序截到 [`MAX_ITEMS`]）。
 #[derive(Debug, Clone, Default)]
-pub(crate) struct WindowChanges {
-    pub total: u32,
-    pub candidates: Vec<ChangeCandidate>,
-}
+pub(crate) struct WindowChanges { pub total: u32, pub candidates: Vec<ChangeCandidate>, }
 
 /// `AttributesModified` 那条的 `detail` 是 e3d-model 按 `"{attrs.join(" / ")} 变了"` 渲的（`ledger.rs::record`），
 /// 这里反解出属性名；形状不对就空——宁可少说。
@@ -205,7 +194,6 @@ fn attrs_from_detail(detail: &str) -> Vec<String> {
 }
 
 /// 把一窗的账本折成候选表。`owners` 是 T 端索引的属主表；`base_chain` 读 S 端属主链（不含自身）；`tiers` 是元数据门
-/// 对每个候选的判词（门关着就是空表）。纯函数，不碰库。
 pub(crate) fn collect_candidates(
     plan: &UpdatePlan,
     owners: &BTreeMap<(u32, u32), RefNo>,
@@ -246,8 +234,7 @@ pub(crate) fn collect_candidates(
                 }
             }
         }
-        slot.details
-            .push(format!("{}: {}", entry.kind.label(), entry.detail));
+        slot.details.push(format!("{}: {}", entry.kind.label(), entry.detail));
     }
     let total = grouped.len() as u32;
     let mut base_lookups = 0usize;
@@ -315,13 +302,7 @@ fn pending()
 }
 
 /// 规划器寄存一窗的清单。同一窗重新规划（扩窗重来）就覆盖。
-pub(crate) fn deposit(
-    dbnum: u32,
-    base_sesno: u32,
-    target_sesno: u32,
-    total: u32,
-    items: Vec<ElementChange>,
-) {
+pub(crate) fn deposit(dbnum: u32, base_sesno: u32, target_sesno: u32, total: u32, items: Vec<ElementChange>) {
     let key = (dbnum, base_sesno, target_sesno);
     let mut pending = pending();
     pending.retain(|(existing, _)| *existing != key);
@@ -332,11 +313,7 @@ pub(crate) fn deposit(
 }
 
 /// 执行体认领：先按精确窗口，其次同库同右端（左端被水位挖过的窗）。认领即移除。
-pub(crate) fn claim(
-    dbnum: u32,
-    base_sesno: u32,
-    target_sesno: u32,
-) -> Option<(u32, Vec<ElementChange>)> {
+pub(crate) fn claim(dbnum: u32, base_sesno: u32, target_sesno: u32) -> Option<(u32, Vec<ElementChange>)> {
     let mut pending = pending();
     let position = pending
         .iter()
@@ -350,13 +327,7 @@ pub(crate) fn claim(
 }
 
 /// 批次执行体在窗口落地后调：认领这一窗的清单、挂到任务上、落盘。没有清单（非 DESI / 回放 / 老计划）就什么都不做。
-pub(crate) fn attach_to_task(
-    registry: &TaskRegistry,
-    task_id: &str,
-    dbnum: u32,
-    start_sesno: i32,
-    end_sesno: i32,
-) {
+pub(crate) fn attach_to_task(registry: &TaskRegistry, task_id: &str, dbnum: u32, start_sesno: i32, end_sesno: i32) {
     let base_sesno = u32::try_from(start_sesno.saturating_sub(1)).unwrap_or(0);
     let Ok(target_sesno) = u32::try_from(end_sesno) else {
         return;
@@ -386,20 +357,13 @@ pub struct ChangeStore {
 static STORE: OnceLock<ChangeStore> = OnceLock::new();
 
 impl ChangeStore {
-    pub fn global() -> &'static ChangeStore {
-        STORE.get_or_init(|| ChangeStore::open(Path::new(DIRECTORY)))
-    }
+    pub fn global() -> &'static ChangeStore { STORE.get_or_init(|| ChangeStore::open(Path::new(DIRECTORY))) }
 
     pub fn open(directory: &Path) -> Self {
-        Self {
-            directory: directory.to_path_buf(),
-            cache: Mutex::new((VecDeque::new(), HashMap::new())),
-        }
+        Self { directory: directory.to_path_buf(), cache: Mutex::new((VecDeque::new(), HashMap::new())), }
     }
 
-    fn cache(
-        &self,
-    ) -> std::sync::MutexGuard<'_, (VecDeque<String>, HashMap<String, Arc<TaskChanges>>)> {
+    fn cache(&self) -> std::sync::MutexGuard<'_, (VecDeque<String>, HashMap<String, Arc<TaskChanges>>)> {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -410,11 +374,7 @@ impl ChangeStore {
         if !cfg!(test) {
             let path = daily_path(&self.directory, Local::now());
             if let Err(error) = append_json_line(&path, &changes) {
-                eprintln!(
-                    "[变化清单] {} 落盘失败 {}: {error}——这份只活在进程内",
-                    changes.task_id,
-                    path.display()
-                );
+                eprintln!("[变化清单] {} 落盘失败 {}: {error}——这份只活在进程内", changes.task_id, path.display());
             }
         }
         self.insert(changes);
@@ -434,7 +394,6 @@ impl ChangeStore {
     }
 
     /// 取一任务的清单：先缓存，再按任务入队那天的文件找（`created_at` 前 10 位是日期）。这一天没有就翻前一天——
-    /// 落盘按认领那一刻的日期切文件，跨午夜排队的任务在后一天。
     pub fn get(&self, task_id: &str, created_at: &str) -> Option<Arc<TaskChanges>> {
         if let Some(found) = self.cache().1.get(task_id).cloned() {
             return Some(found);
@@ -457,14 +416,10 @@ impl ChangeStore {
 }
 
 fn daily_path(directory: &Path, now: chrono::DateTime<Local>) -> PathBuf {
-    directory.join(format!(
-        "{FILE_PREFIX}{}{FILE_SUFFIX}",
-        now.format("%Y-%m-%d")
-    ))
+    directory.join(format!("{FILE_PREFIX}{}{FILE_SUFFIX}", now.format("%Y-%m-%d")))
 }
 
 /// 几个任务可能同一时刻认领清单、从不同线程追加。行与换行分两次写时，两行会拼成一行、谁也读不回来，
-/// 所以整行连换行先拼好，在锁里一次写完。
 fn append_json_line(path: &Path, record: &TaskChanges) -> std::io::Result<()> {
     static ONE_WRITER: Mutex<()> = Mutex::new(());
     if let Some(parent) = path.parent() {
@@ -472,9 +427,7 @@ fn append_json_line(path: &Path, record: &TaskChanges) -> std::io::Result<()> {
     }
     let mut line = serde_json::to_string(record)?;
     line.push('\n');
-    let _one_writer = ONE_WRITER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one_writer = ONE_WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(line.as_bytes())?;
     file.flush()
@@ -522,25 +475,23 @@ mod tests {
             remove: BTreeSet::new(),
             regenerate_derived: BTreeSet::new(),
             derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
             ledger,
             full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
             report: Default::default(),
         }
     }
 
-    fn r(word1: u32) -> RefnoEnum {
-        refno_from_e3d(RefNo::new(24384, word1))
-    }
+    fn r(word1: u32) -> RefnoEnum { refno_from_e3d(RefNo::new(24384, word1)) }
 
-    /// 账本里一个元素几条账折成一条：主操作取最重的、属性名从散文里反解、去向 / 门档 / 只动摆放都带上；
-    /// 根按属主链折：改了的折到 T 端链上进 regen 的根，删了的折到 S 端链上进 delete 的根，no_model 的没有根。
     #[test]
     fn a_window_ledger_folds_into_one_change_per_element_with_its_root() {
         let mut ledger = ChangeLedger::new();
-        // FTUBE 动了 POS（只动摆放），属 BRAN 23257。
         ledger.record(RefNo::new(24384, 23262), &diff("FTUB", &["POS"]));
         ledger.dispose(RefNo::new(24384, 23262), Disposition::RolledUp);
-        // 一个元素两条账：改挂 + 属性变——主操作是改挂。
         ledger.record(
             RefNo::new(24384, 30),
             &ElementDiff {
@@ -549,30 +500,20 @@ mod tests {
             },
         );
         ledger.dispose(RefNo::new(24384, 30), Disposition::RolledUp);
-        // 删了的：只有 S 端链说得出旧根 40。
-        ledger.deleted(
-            RefNo::new(24384, 41),
-            "BOX".into(),
-            Some(RefNo::new(24384, 40)),
-        );
+        ledger.deleted(RefNo::new(24384, 41), "BOX".into(), Some(RefNo::new(24384, 40)));
         ledger.dispose(RefNo::new(24384, 41), Disposition::RolledUp);
-        // 只改了名字的：元数据门放行，没有根。
         ledger.record(RefNo::new(24384, 50), &diff("ZONE", &["NAME"]));
         ledger.dispose(RefNo::new(24384, 50), Disposition::NoModel);
         ledger.finish();
         let plan = plan_with(ledger);
-
         let owners: BTreeMap<(u32, u32), RefNo> = [
             ((24384, 23262), RefNo::new(24384, 23257)),
             ((24384, 23257), RefNo::new(24384, 22400)),
             ((24384, 30), RefNo::new(24384, 23257)),
             ((24384, 50), RefNo::new(24384, 22400)),
         ]
-        .into_iter()
-        .collect();
-        let tiers: BTreeMap<(u32, u32), NoModelTier> = [((24384, 50), NoModelTier::MetadataOnly)]
-            .into_iter()
-            .collect();
+        .into_iter().collect();
+        let tiers: BTreeMap<(u32, u32), NoModelTier> = [((24384, 50), NoModelTier::MetadataOnly)].into_iter().collect();
         let window = collect_candidates(
             &plan,
             &owners,
@@ -593,7 +534,6 @@ mod tests {
             .iter()
             .map(|change| (change.refno.as_str(), change))
             .collect();
-
         let ftube = by_refno["24384/23262"];
         assert_eq!(ftube.op, ChangeOp::Modified);
         assert_eq!(ftube.attrs, vec!["POS"]);
@@ -601,21 +541,14 @@ mod tests {
         assert_eq!(ftube.disposition, Some(ChangeDisposition::RolledUp));
         assert!(ftube.placement_only);
         assert_eq!(ftube.no_model_reason, None);
-
         let valve = by_refno["24384/30"];
         assert_eq!(valve.op, ChangeOp::Reparented, "改挂比属性变重");
         assert_eq!(valve.attrs, vec!["DESC", "NAME"]);
         assert_eq!(valve.details.len(), 2);
         assert_eq!(valve.root_refno.as_deref(), Some("24384/23257"));
-
         let gone = by_refno["24384/41"];
         assert_eq!(gone.op, ChangeOp::Deleted);
-        assert_eq!(
-            gone.root_refno.as_deref(),
-            Some("24384/40"),
-            "旧根沿 S 端链找"
-        );
-
+        assert_eq!(gone.root_refno.as_deref(), Some("24384/40"), "旧根沿 S 端链找");
         let renamed = by_refno["24384/50"];
         assert_eq!(renamed.disposition, Some(ChangeDisposition::NoModel));
         assert_eq!(renamed.no_model_reason.as_deref(), Some("metadata_only"));
@@ -630,7 +563,6 @@ mod tests {
         assert_eq!(parse_refno_key("junk"), None);
     }
 
-    /// 寄存 / 认领：精确窗口优先，其次同库同右端；认领即移除；超过上限挤掉最早的。
     #[test]
     fn deposited_windows_are_claimed_once_by_window_or_right_edge() {
         let item = |refno: &str| ElementChange {
@@ -651,7 +583,6 @@ mod tests {
             Some("1/1".into())
         );
         assert!(claim(9001, 10, 11).is_none(), "认领即移除");
-        // 左端被挖过的窗：按右端认。
         assert_eq!(
             claim(9001, 9, 12).map(|(_, items)| items[0].refno.clone()),
             Some("1/2".into())
@@ -663,7 +594,6 @@ mod tests {
         assert!(claim(9002, 10, 11).is_some());
     }
 
-    /// 落盘一任务一行，重开按天找得回来；残行跳过；缓存有界。
     #[test]
     fn a_recorded_change_list_is_found_again_by_task_and_day() {
         let dir = std::env::temp_dir().join(format!("task-changes-{}", std::process::id()));
@@ -694,32 +624,13 @@ mod tests {
             writeln!(file, "{{\"task_id\":\"db-20261024-000001\",\"torn").unwrap();
         }
         let store = ChangeStore::open(&dir);
-        let found = store
-            .get("db-20261024-000001", "2026-10-24T03:54:45+08:00")
-            .expect("found in that day's file");
+        let found = store.get("db-20261024-000001", "2026-10-24T03:54:45+08:00").expect("found in that day's file");
         assert_eq!(*found, changes);
-        assert!(
-            store
-                .get("db-20261024-000009", "2026-10-24T03:54:45+08:00")
-                .is_none()
-        );
-        assert!(
-            ChangeStore::open(&dir)
-                .get("db-20261024-000001", "2026-10-01T03:54:45+08:00")
-                .is_none(),
-            "别的天没有（冷缓存）"
-        );
-        assert!(
-            store
-                .get("db-20261024-000001", "2026-10-01T03:54:45+08:00")
-                .is_some(),
-            "缓存里有就不再翻文件"
-        );
+        assert!(store.get("db-20261024-000009", "2026-10-24T03:54:45+08:00").is_none());
+        assert!(ChangeStore::open(&dir).get("db-20261024-000001", "2026-10-01T03:54:45+08:00").is_none(), "别的天没有（冷缓存）");
+        assert!(store.get("db-20261024-000001", "2026-10-01T03:54:45+08:00").is_some(), "缓存里有就不再翻文件");
         for n in 0..(CACHE_TASKS + 3) {
-            store.insert(TaskChanges {
-                task_id: format!("t{n}"),
-                ..changes.clone()
-            });
+            store.insert(TaskChanges { task_id: format!("t{n}"),..changes.clone() });
         }
         assert_eq!(store.cache().0.len(), CACHE_TASKS);
         let _ = fs::remove_dir_all(&dir);

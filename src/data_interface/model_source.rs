@@ -1,22 +1,12 @@
 //! 生成源版本（ADR-054）：一个库在当前投影下按**哪一版数据**生成模型。
-//!
 //! 时点只有两种来源——调用方显式指定（历史投影的 `SessionSelector::Sesno / At`、增量窗口的
 //! 右端），或**文件此刻自报的最新会话**。`dbnum_watermark.applied_sesno` 是摄入水位（ADR-001），
 //! 不是第三种时点来源；`dbnum_watermark.file_path` 也不是库文件的权威——MDB 成员才是。
-//! 否则从没解析过的项目看得见树、点不出模型，而文件比库新的那段时间模型停在旧数据上。
-//!
-//! 三件事各有一处权威，别处不得再有第二份：
-//!
 //! * **库文件在哪**——[`source_file_of`]，读 MDB 成员（`current_mdb_sources`）。
-//! * **「最新」怎么解**——[`latest_source_version`]，复用历史投影那把尺子
 //!   `historical_model::resolve_session(path, Latest)`；按文件身份（长度 + 修改时刻）缓存，
-//!   文件没动就不重开。E3D 的保存是追加写，长度一变就重解。
 //! * **生成根归哪个库**——[`dbnum_of_root`]，从 refno 自身**位解码**（`RefNo::dbno()`，与 core.dll
 //!   `DB_Element::dbno` 同式），再核它在 MDB 成员清单里且是 DESI / ISOD（[`is_element_db`]），
 //!   最后只在**那一个库**做一次 `element_exists` 索引点查确认元素存在。不再逐个打开全部 DESI
-//!   试查，也没有按 word0 建的归属缓存——同一个库每个 extent 一个 word0，那张表是为一个不存在的
-//!   歧义建的（切片计划 `2026-09-12-cross-db-attribute-refno-routing-dev-plan.md` §0.2 / §3.4 / W4）。
-//!   失败按步骤分开说（[`RootDbError`]），调用方要分辨就 `downcast_ref`。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -71,9 +61,6 @@ pub fn source_file_of(dbnum: u32) -> anyhow::Result<(String, PathBuf)> {
 
 /// 同上，但把「不在当前 MDB」与「成员名单读不到」分成两个答案：`Ok(None)` 是前者
 /// （多半是换过 MDB 之后留下的历史水位行），`Err` 是后者。
-///
-/// 启动复核（09-04 审核 #7）要把这两栏分开陈述——把「不在 MDB」记进 `unreadable`，
-/// 水位表里只要留着一行历史库，`/health.startup.reconcile.result` 就一辈子出不来 `ok`。
 pub fn source_file_lookup(dbnum: u32) -> anyhow::Result<Option<(String, PathBuf)>> {
     let pins = cached_mdb_pins()?;
     Ok(pins
@@ -86,7 +73,6 @@ pub fn source_file_lookup(dbnum: u32) -> anyhow::Result<Option<(String, PathBuf)
 /// 登记表里显式绑定了该 `(project, mdb)`、且 `Arc` 实例未换时，针脚列表才不会变；
 /// 当 `mdb_membership::get` 返回 `None`（未绑定 / 测试 / 启动前）时，每次现算不缓存，
 /// 防止跨配置、跨测试或盘上文件增减时错命中旧列表。持有 `Arc<MdbMembership>` 并用
-/// `Arc::ptr_eq` 判等也能避免旧 `Arc` 释放后地址复用造成的 ABA 错命中。
 /// 类型过滤仍留在 [`mdb_design_dbnums`]，与 `dbnum_of_root` 共用 [`is_element_db`]。
 fn cached_mdb_pins() -> anyhow::Result<std::sync::Arc<Vec<DbPin>>> {
     let option = aios_core::get_db_option();
@@ -148,13 +134,10 @@ static MDB_PINS: std::sync::OnceLock<std::sync::Mutex<Option<MdbPinCache>>> =
     std::sync::OnceLock::new();
 
 /// 当前 MDB 声明的元素库（DESI / ISOD）库号（升序、去重）。
-///
 /// 启动复核「哪些库还没有凭证记录」那一栏的**唯一**来源（09-04 审核 #6）：模型面只认 MDB
 /// 成员（本模块头），`DbnumState::list_registered()` 是数据面的登记表——它里面有 SYST /
 /// DICT / CATA，也有换过 MDB 之后留下的历史行，拿它当分母会把没有模型面的库报成「无凭证」。
-///
 /// 类型集与 [`dbnum_of_root`] 同一把尺子（[`is_element_db`]，切片 W4 / §9 Q5）：分母与「根归哪个库」
-/// 不能各认一套类型，否则 ISOD 的根定得出库、却永远不在「该有凭证」的名单里。
 pub fn mdb_design_dbnums() -> anyhow::Result<Vec<u32>> {
     let pins = cached_mdb_pins()?;
     let mut dbnums: Vec<u32> = pins
@@ -167,11 +150,7 @@ pub fn mdb_design_dbnums() -> anyhow::Result<Vec<u32>> {
     Ok(dbnums)
 }
 
-/// 生成根只能来自元素库：DESI 与 ISOD——与 baseline 的 417 库口径、`update_scope` 的准入、
-/// `MdbRouteDirectory::element_databases()` 同一个集合。
-pub fn is_element_db(db_type: &str) -> bool {
-    db_type.eq_ignore_ascii_case("DESI") || db_type.eq_ignore_ascii_case("ISOD")
-}
+pub use aios_increment::reconcile::is_element_db;
 
 /// 未指定时点 → 文件最新（ADR-054 Q1）。
 pub fn latest_source_version(dbnum: u32) -> anyhow::Result<SourceVersion> {
@@ -206,10 +185,7 @@ pub fn latest_source_version_of_file(
 }
 
 /// 生成根定库的失败，按发生在哪一步分开说（切片 §3.4 / §9 Q5 的三类
-/// `InvalidRefNo` / `DbNotInMdb` / `ElementMissing`，外加开库自身的两种失败与类型不符）。
-///
 /// [`dbnum_of_root`] 交出去的是 `anyhow::Error`；要按类别分流就 `downcast_ref::<RootDbError>()`，
-/// 别匹配文案。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootDbError {
     /// `word1` 为负或解出 dbnum 0：这串数字不指向任何库。这一步**不读** MDB 成员清单。
@@ -231,14 +207,12 @@ pub enum RootDbError {
     },
     /// 文件自报的库号与要开的不一致（不变量 3「开文件必核头」）：路径上的文件被换成了别的库，
     /// 或成员清单把 dbnum 绑到了错的文件。与 `DirectStore::open_session` / e3d-io `DbSet::db_slot`
-    /// 同一条门。
     DbNumberMismatch {
         dbnum: u32,
         actual: u32,
         file: PathBuf,
     },
     /// 库、会话都对，索引里就是没有它：元素删了，或 refno 写错——典型是换过库之后客户端
-    /// 还拿着旧的根 refno。`sesno` 是查的那个会话，排障时对表用。
     ElementMissing {
         root: RefNo,
         dbnum: u32,
@@ -306,19 +280,14 @@ impl fmt::Display for RootDbError {
 impl std::error::Error for RootDbError {}
 
 /// 生成根所在的 DESI / ISOD 库。
-///
 /// 三步，每一步失败都说清是哪一步（[`RootDbError`]）：
-/// 1. `RefNo::dbno()` 位解码——编号内生，不查表、不开库；非法引用在这里就停，连成员清单都不读；
 /// 2. 解出的 dbnum 必须是当前 MDB 声明的 DESI / ISOD 成员——范围封闭，不在就是「不在这个 MDB」；
-/// 3. 只在**那一个库**的最新会话索引里点查一次（[`element_exists`]）——区分「编号合法但元素
 ///    不存在」（删了、或 refno 写错）与「库不在」。开的是目标库那一个文件，不是全部 DESI；
-///    查的是索引 B+tree，不读记录页。
 pub fn dbnum_of_root(root: RefNo) -> anyhow::Result<u32> {
     dbnum_of_root_in(root, || Ok(current_mdb_sources()?.0))
 }
 
 /// 同 [`dbnum_of_root`]，MDB 成员清单由调用方给，且**惰性**取——非法 refno 不读清单。
-///
 /// 生产只有 [`dbnum_of_root`] 一个入口。这一层是为了拿合成库文件配 `e3d_io::read_stats`
 /// 计数器验「只开目标库一次、零扫描」（`tests/refno_native_guards.rs`）：
 /// `current_mdb_sources()` 要 DbOption 与 SYS 文件，单测里给不出。
@@ -360,7 +329,6 @@ struct IndexProbe {
 }
 
 /// 在 `pin` 指的那一个文件里点查 `root`：开一次库（最新会话）、核一次头、查一次索引 B+tree。
-///
 /// 与 e3d-io `DbSet::element_exists` 同一口径（`search_index`，命中与否都不读记录页）。这里不经
 /// `DbSet` 是因为它要一个 resolver，而 W4 的成员清单仍是 `current_mdb_sources()` 那份 pins
 /// （切片 §4：目录派生留到收敛 `current_mdb_source_inventory()` 时一起换）。本模块只有这一处开库。
@@ -396,11 +364,6 @@ pub fn root_source_version(root: RefNo) -> anyhow::Result<SourceVersion> {
 }
 
 /// 凭证是否覆盖要求的时点（ADR-054 实施约束 4）。
-///
-/// 判**单调**不判等值：凭证记的是「模型按哪一版数据生成」，比要求的新就是够新。等值判据
-/// 会让 ensure 按最新 N+1 生成之后、增量管线按窗口右端 N 复核时把它判成过期——重排、再撞
-/// 「不得回退」守卫，一条正确的新模型被报成批次失败。`0` 是「未认领会话号」（人工强制
-/// 重试行），永不算覆盖。
 pub fn credential_covers(credential_sesno: Option<i32>, required_sesno: i32) -> bool {
     credential_sesno.is_some_and(|sesno| sesno > 0 && sesno >= required_sesno)
 }
@@ -416,7 +379,6 @@ mod tests {
         assert!(!credential_covers(Some(105), 106));
     }
 
-    /// 人工强制重试行写的 `source_end_sesno = 0` 不是「按第 0 版数据生成」，是「没认领」。
     #[test]
     fn an_unclaimed_or_missing_credential_never_covers() {
         assert!(!credential_covers(Some(0), 0));
@@ -424,7 +386,6 @@ mod tests {
         assert!(!credential_covers(None, 1));
     }
 
-    /// `RefNo::dbno` 的逆：低 13 位原位，高位段左移 13，中间放 extent。
     fn word0_for(dbno: u32, extent: u32) -> u32 {
         (dbno & 0x1FFF) | ((dbno & 0x3E000) << 13) | (extent << 13)
     }
@@ -467,7 +428,6 @@ mod tests {
     }
 
     /// 解出的库不在成员清单里 → `DbNotInMdb`，文案带 dbnum；不回退去开任何文件
-    /// （清单里那个文件的路径根本不存在，开了就是 `Open`）。
     #[test]
     fn a_root_outside_the_mdb_is_refused_without_opening_anything() {
         let members = || Ok(vec![pin(1_000, "DESI", "T:/never/opened/tst1000_0001")]);
@@ -536,15 +496,13 @@ mod tests {
         }
         let source = include_str!("model_source.rs")
             .split("#[cfg(test)]")
-            .next()
-            .expect("production part");
+            .next().expect("production part");
         let body = source
             .split_once("pub fn mdb_design_dbnums(")
             .expect("mdb_design_dbnums exists")
             .1
             .split_once("\n}\n")
-            .expect("function end")
-            .0;
+            .expect("function end").0;
         assert!(
             body.contains("is_element_db(&pin.db_type)"),
             "分母的类型集必须与 dbnum_of_root 共用 is_element_db"
@@ -552,14 +510,11 @@ mod tests {
     }
 
     /// 切片 §5.2 源码护栏：定库只靠位解码，不遍历 MDB 的全部 DESI，也没有按 word0 建的缓存；
-    /// 开库与点查只在 `element_exists` 那一处，且恰好一次。
     #[test]
     fn dbnum_of_root_decodes_instead_of_probing_every_desi() {
-        // 只看生产代码：测试模块自己就写着那个名字。
         let source = include_str!("model_source.rs")
             .split("#[cfg(test)]")
-            .next()
-            .expect("production part");
+            .next().expect("production part");
         assert!(
             !source.contains("DBNUM_BY_REF0"),
             "按 word0 键的归属缓存必须删干净"
@@ -569,18 +524,14 @@ mod tests {
             .expect("dbnum_of_root_in exists")
             .1
             .split_once("\n}\n")
-            .expect("function end")
-            .0;
+            .expect("function end").0;
         assert!(
             body.contains("refno_dbnum_of(root)"),
             "定库必须走位解码 helper"
         );
         assert!(!body.contains("for pin in"), "不得遍历 MDB 成员逐库试查");
         for needle in ["ReadOnlyEngine::open(", "find_element(", "scan_elements("] {
-            assert!(
-                !body.contains(needle),
-                "定库函数体不得含 `{needle}`：开库与点查只在 element_exists 里"
-            );
+            assert!(!body.contains(needle), "定库函数体不得含 `{needle}`：开库与点查只在 element_exists 里");
         }
         assert_eq!(
             body.matches("element_exists(").count(),
@@ -654,7 +605,6 @@ mod tests {
         let first_again = cached_mdb_pins().expect("cached bound lookup");
         assert!(std::sync::Arc::ptr_eq(&first, &first_again));
 
-        // 重新绑定后 Arc 实例改变，缓存必须失效并返回新清单
         mdb_membership::install(MdbMembership::test_with_databases(
             &project,
             &normalized_mdb,

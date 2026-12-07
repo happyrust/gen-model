@@ -1,0 +1,26 @@
+[package]
+name = "aios-surface-clearance"
+version = "0.1.0"
+edition = "2024"
+description = "Exact TriMesh surface-to-surface clearance and perpendicular distance query"
+
+[features]
+default = []
+kv_mem = ["surrealdb/kv-mem"]
+
+[dependencies]
+aios_core = { workspace = true }
+anyhow = { workspace = true }
+dashmap = { workspace = true }
+glam = { workspace = true }
+once_cell = { workspace = true }
+parry3d = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+surrealdb = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
+aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
+surrealdb = { workspace = true, features = ["kv-mem"] }

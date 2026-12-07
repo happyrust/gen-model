@@ -97,7 +97,7 @@ mod shared_str {
 pub use shared_str::SharedString;
 
 use crate::model::{
-    BackendJobs, DbnumRow, DoctorReport, HistorySeed, JobKind, MetricSample, StackSnapshot, Svc,
+    BackendJobs, DbnumRow, DoctorReport, HistorySeed, JobKind, MetricSample, RsForwardUsersRead, StackSnapshot, Svc,
 };
 use crate::room_list::RoomsRead;
 
@@ -179,6 +179,8 @@ pub enum UiEvent {
     Dbnums(Vec<DbnumRow>),
     /// 读了一次房间清单的结果（每个 `Command::ListRooms` 必有一个）。只给网页的「房间」页用，桌面窗口版不处理。
     Rooms(Box<RoomsRead>),
+    /// 读了一次 `rs-server` 测试人员清单的结果。
+    RsForwardUsers(RsForwardUsersRead),
     UpdatePreview(Vec<(u32, u32)>),
     HistorySeed(Box<HistorySeed>),
 }

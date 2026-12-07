@@ -15,8 +15,8 @@ use deploy_dash_proto as proto;
 use proto::error_code as code;
 use proto::{
     AgentInfo, ConfigureRequest, DbnumList, DebugFault, DebugFixture, DebugResponse, E3dMdbList, E3dProjectList, ErrorBody, FaultName,
-    FixtureName, FsProbe, JobAccepted, JobArgs, JobDetail, JobKindName, JobList, JobOutput, JobRequest, LogLevel, LogLine, LogSourceName, LogsResponse, Notice, NoticeKind,
-    NoticesResponse, OkResponse, Ping, QueueSwitch, SvcName,
+    FixtureName, FsProbe, JobAccepted, JobArgs, JobDetail, JobKindName, JobList, JobOutput, JobRequest, LogLevel, LogLine, LogSourceName, LogsResponse, MetaElementPage, Notice,
+    NoticeKind, NoticesResponse, OkResponse, Ping, ProjectMeta, QueueSwitch, SvcName, project_state,
 };
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
@@ -36,7 +36,7 @@ use crate::upgrade_http::{self as upgrade, UpgradeHub, UpgradeRoute};
 use crate::upgrade_key::{self, SignHeaders};
 use crate::upgrade_store as store;
 use crate::watchdog::{self, Watchdog};
-use crate::{AGENT_VERSION, e3d_list, fsx, room_list, sites, stackcfg, svc_upgrade, sys, timefmt};
+use crate::{AGENT_VERSION, e3d_list, fsx, project_meta, room_list, sites, stackcfg, svc_upgrade, sys, timefmt};
 
 const MAX_CONNECTIONS: usize = 128;
 const NOTICE_RING: usize = 200;
@@ -93,9 +93,23 @@ impl Logs {
 }
 
 /// 日志行里含口令一类字样就整行隐去（设计 4.3：隐去在代理端做，账号信息不过网）。
+///
+/// `"密码本"`（如 `rs-server` 的布置密码本映射日志）不是凭证，不触发 `"密码"` 关键字的整行隐去；
+/// 若同一行里除 `"密码本"` 外仍出现 `"密码"` 或其他敏感词，照旧整行隐去。
 pub fn redact(text: String, keywords: &[String]) -> String {
     let lower = text.to_lowercase();
-    if keywords.iter().any(|k| !k.is_empty() && lower.contains(&k.to_lowercase())) {
+    let hit = keywords.iter().any(|k| {
+        if k.is_empty() {
+            return false;
+        }
+        let needle = k.to_lowercase();
+        if needle == "密码" {
+            lower.replace("密码本", "").contains("密码")
+        } else {
+            lower.contains(&needle)
+        }
+    });
+    if hit {
         "（这一行可能含账号信息，已隐去）".to_string()
     } else {
         text
@@ -110,20 +124,64 @@ struct AuthBucket {
     recent: VecDeque<Instant>,
 }
 
+const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedAuth {
+    username: String,
+    password: String,
+}
+
 struct AuthState {
     path: std::path::PathBuf,
+    auth_path: std::path::PathBuf,
     hash: Option<TokenHash>,
     mtime: Option<SystemTime>,
+    auth_mtime: Option<SystemTime>,
+    username: String,
+    password: String,
+    revoked_sessions: VecDeque<TokenHash>,
     failures: HashMap<IpAddr, AuthBucket>,
 }
 
 impl AuthState {
-    /// 令牌文件变了（`rotate-token`）就重读。
+    /// 令牌文件或账号文件变了就重读。
     fn refresh(&mut self) {
         let m = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         if m != self.mtime || self.hash.is_none() {
             self.mtime = m;
             self.hash = token::read(&self.path).ok().map(|t| t.hash());
+        }
+        let am = std::fs::metadata(&self.auth_path).and_then(|m| m.modified()).ok();
+        if am.is_some() && am != self.auth_mtime {
+            self.auth_mtime = am;
+            if let Ok(text) = std::fs::read_to_string(&self.auth_path) {
+                if let Ok(p) = serde_json::from_str::<PersistedAuth>(&text) {
+                    if !p.username.trim().is_empty() && !p.password.is_empty() {
+                        self.username = p.username.trim().to_string();
+                        self.password = p.password;
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_revoked(&self, presented: &str) -> bool {
+        let h = TokenHash::of(presented);
+        self.revoked_sessions.iter().any(|x| x == &h)
+    }
+
+    fn revoke(&mut self, presented: &str) {
+        let h = TokenHash::of(presented);
+        if !self.revoked_sessions.contains(&h) {
+            if self.revoked_sessions.len() >= 1024 {
+                self.revoked_sessions.pop_front();
+            }
+            self.revoked_sessions.push_back(h);
         }
     }
 
@@ -171,6 +229,8 @@ pub(crate) struct Site {
     /// 登记的名字（= 建站点时的工程名），带站点的路径认的就是它。安装根这个站点不登记，是 `None`：它的名字随它自己的工程名。
     name: Option<String>,
     pub(crate) mock: bool,
+    /// 只看驱动：不起停、不改配置、不生成模型、不开关增量同步。
+    pub(crate) read_only: bool,
     can_stop_single: bool,
     label: &'static str,
     backend: Mutex<Box<dyn AgentBackend>>,
@@ -188,6 +248,14 @@ pub(crate) struct Site {
     watchdog: Mutex<Watchdog>,
     /// 存 `watchdog.json` 一次一个：执行任务和开关、恢复的接口都会存，后存的那份不能被先存的盖掉。
     watchdog_save: tokio::sync::Mutex<()>,
+    /// 模拟站点的协同状态（规范 046）。真站点的协同走后端，不用这份。
+    pub(crate) collab_mock: Mutex<crate::collab::MockState>,
+    /// 模拟站点的样例库（数据管理页，ADR-109），第一次用到时建。真站点连自己的库，不用这份。
+    pub(crate) db_mock: Mutex<Option<crate::db_mock::MockDb>>,
+    /// 模拟站点的元数据规则库状态，第一次用到时建。
+    pub(crate) meta_rules_mock: Mutex<Option<crate::meta_rules::MockMetaRulesState>>,
+    /// 模拟站点的项目级规范校验规则包状态（#513 M2-3）。
+    pub(crate) rule_pack_mock: Mutex<Option<crate::rule_check::MockRulePackState>>,
 }
 
 impl Site {
@@ -197,6 +265,7 @@ impl Site {
         Site {
             name,
             mock: backend.is_mock(),
+            read_only: backend.is_read_only(),
             can_stop_single: backend.can_stop_single_service(),
             label: backend.label(),
             backend: Mutex::new(backend),
@@ -211,6 +280,10 @@ impl Site {
             stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
             watchdog: Mutex::new(watchdog),
             watchdog_save: tokio::sync::Mutex::new(()),
+            collab_mock: Mutex::new(crate::collab::MockState::default()),
+            db_mock: Mutex::new(None),
+            meta_rules_mock: Mutex::new(None),
+            rule_pack_mock: Mutex::new(None),
             root,
         }
     }
@@ -220,9 +293,13 @@ impl Site {
         self.name.is_none()
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// 代理自己的日志里提到这个站点的事（任务开始、结束之类）时放在最前面的一段：任务号各站点各编各的，不写明分不清。
     /// 安装根这个站点是空的，写出来和只有一个站点时一个样。
-    fn tag(&self) -> String {
+    pub(crate) fn tag(&self) -> String {
         self.name.as_ref().map(|n| format!("站点「{n}」：")).unwrap_or_default()
     }
 
@@ -430,7 +507,7 @@ impl Shared {
         lock(&site.logs).push(src, t, level, text)
     }
 
-    fn audit(&self, req: &Request, action: &str, args: serde_json::Value, job_id: Option<u64>, confirm: Option<bool>, result: &str) {
+    pub(crate) fn audit(&self, req: &Request, action: &str, args: serde_json::Value, job_id: Option<u64>, confirm: Option<bool>, result: &str) {
         let entry = AuditEntry {
             t: timefmt::now_iso(),
             from_ip: req.peer.ip().to_string(),
@@ -801,7 +878,17 @@ pub(crate) async fn start_agent_with_guard(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (listen_ctrl_tx, listen_ctrl_rx) = tokio_mpsc::unbounded_channel();
     let instance = format!("{}-{}", timefmt::stamp(SystemTime::now()), std::process::id());
-    let auth = AuthState { path: config.token_path(), hash: None, mtime: None, failures: HashMap::new() };
+    let auth = AuthState {
+        path: config.token_path(),
+        auth_path: config.auth_path(),
+        hash: None,
+        mtime: None,
+        auth_mtime: None,
+        username: config.auth.username.clone(),
+        password: config.auth.password.clone(),
+        revoked_sessions: VecDeque::new(),
+        failures: HashMap::new(),
+    };
     let startup_exe_path = std::env::current_exe().ok();
     let (startup_exe_sha256, startup_exe_bytes) = startup_exe_path
         .as_ref()
@@ -937,8 +1024,42 @@ pub(crate) async fn start_agent_with_guard(
         shared.agent_log(LogLevel::Error, format!("照登记表建站点时出了异常（{e}）：没建起来的站点这次用不了，登记表没有动"));
     }
 
+    let boot = shared.clone();
+    match tokio::task::spawn_blocking(move || crate::broker::ensure_desired(&boot.cfg.root)).await {
+        Ok(Some(e)) => shared.agent_log(LogLevel::Warn, format!("协同 broker 没有起来：{e}（每 60 秒再试一次）")),
+        Ok(None) => {}
+        Err(e) => shared.agent_log(LogLevel::Error, format!("协同 broker 恢复任务异常：{e}")),
+    }
+    let broker_task = tokio::spawn(broker_retry_loop(shared.clone(), shutdown_rx.clone()));
     let accept = tokio::spawn(accept_loop(shared.clone(), listener, listen_ctrl_rx, shutdown_rx));
-    Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept] })
+    Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept, broker_task] })
+}
+
+/// `desired = running` 但进程不在时，每 60 秒再拉一次。同一种失败只记一次日志，免得刷屏。
+async fn broker_retry_loop(sh: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+    let mut logged = String::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+        let root = sh.cfg.root.clone();
+        match tokio::task::spawn_blocking(move || crate::broker::ensure_desired(&root)).await {
+            Ok(Some(e)) if e != logged => {
+                sh.agent_log(LogLevel::Warn, format!("协同 broker 没有起来：{e}"));
+                logged = e;
+            }
+            Ok(None) if !logged.is_empty() => {
+                sh.agent_log(LogLevel::Info, "协同 broker 起来了");
+                logged.clear();
+            }
+            Err(e) => sh.agent_log(LogLevel::Error, format!("协同 broker 恢复任务异常：{e}")),
+            _ => {}
+        }
+    }
 }
 
 /// 照登记表把安装根以外的站点建起来。起代理时没给后端工厂的不建：那样的代理只有安装根这一个站点。
@@ -1346,11 +1467,17 @@ fn is_public_head(req: &Request) -> bool {
     if req.method == "OPTIONS" {
         return true;
     }
-    // 带站点的写法没有不要令牌的：一律先过鉴权，再认站点名字（不然不带令牌就能试出站点叫什么）
-    if req.method != "GET" || req.site.is_some() {
+    if req.site.is_some() {
         return false;
     }
     let clean = req.path.trim_end_matches('/');
+    if req.method == "POST" && clean == proto::paths::AUTH_LOGIN {
+        return true;
+    }
+    // 带站点的写法没有不要令牌的：一律先过鉴权，再认站点名字（不然不带令牌就能试出站点叫什么）
+    if req.method != "GET" {
+        return false;
+    }
     matches!(clean, "" | "/index.html" | "/dashboard" | "/v1/ping")
 }
 
@@ -1436,9 +1563,30 @@ fn parse_body<T: serde::de::DeserializeOwned>(req: &Request) -> Result<T, Respon
 
 /// 每个路径允许的方法（给 405 用）。
 fn allowed(segs: &[&str]) -> Option<&'static str> {
+    if let Some(allow) = crate::collab::method_allow(segs) {
+        return Some(allow);
+    }
+    if let Some(allow) = crate::broker::method_allow(segs) {
+        return Some(allow);
+    }
+    if let Some(allow) = crate::db_admin::method_allow(segs) {
+        return Some(allow);
+    }
+    if let Some(allow) = crate::meta_rules::method_allow(segs) {
+        return Some(allow);
+    }
+    if let Some(allow) = crate::rs_forward::method_allow(segs) {
+        return Some(allow);
+    }
+    if let Some(allow) = crate::rule_check::method_allow(segs) {
+        return Some(allow);
+    }
     Some(match segs {
         [] | ["index.html"] | ["dashboard"] => "GET",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "rooms"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
+        ["v1", "auth", "me"] => "GET",
+        ["v1", "auth", "password"] => "PUT",
+        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "db-hex"] | ["v1", "rooms"] | ["v1", "project"] | ["v1", "project", "elements"] | ["v1", "name-diff"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
@@ -1453,7 +1601,8 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         | ["v1", "debug", "fault"]
         | ["v1", "debug", "fixture"] => "POST",
         ["v1", "services", "upload"] => "PUT",
-        ["v1", "config", "project"] | ["v1", "config", "services"] => "PUT",
+        ["v1", "config", "project"] | ["v1", "config", "services"] | ["v1", "config", "rooms"] => "PUT",
+        ["v1", "config", "rooms", "preview"] => "POST",
         // 服务守护（规范 045）
         ["v1", "watchdog"] => "GET, PUT",
         ["v1", "watchdog", "resume"] => "POST",
@@ -1476,8 +1625,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     // 带站点的写法（`req.path` 已经去掉了站点那一段）：先认出是哪个站点，往下和不带站点走同一张路由表。
     let site = match req.site.as_deref() {
         None => sh.default_site.clone(),
-        // `/v1/ping`、`/v1/sites…` 答的是代理自己，没有带站点的写法
-        Some(_) if matches!(segs.as_slice(), ["v1", "ping"] | ["v1", "sites", ..]) => return err(404, code::NOT_FOUND, "没有这个端点"),
+        // `/v1/ping`、`/v1/sites…`、`/v1/auth…`、`/v1/broker…` 答的是代理自己，没有带站点的写法
+        Some(_) if matches!(segs.as_slice(), ["v1", "ping"] | ["v1", "sites", ..] | ["v1", "auth", ..] | ["v1", "broker", ..]) => return err(404, code::NOT_FOUND, "没有这个端点"),
         Some(seg) => match site_by_segment(sh, seg).await {
             Ok(site) => site,
             Err(resp) => return resp,
@@ -1505,6 +1654,10 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
     }
     let mock = site.mock;
     match (m, segs.as_slice()) {
+        ("POST", ["v1", "auth", "login"]) => h_auth_login(sh, &req).await,
+        ("POST", ["v1", "auth", "logout"]) => h_auth_logout(sh, &req),
+        ("GET", ["v1", "auth", "me"]) => h_auth_me(sh, &req),
+        ("PUT", ["v1", "auth", "password"]) => h_auth_password(sh, &req).await,
         ("GET", ["v1", "info"]) => h_info(sh, site),
         ("GET", ["v1", "sites"]) => h_sites(sh).await,
         ("POST", ["v1", "sites"]) => h_create_site(sh, &req).await,
@@ -1528,6 +1681,10 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("POST", ["v1", "watchdog", "resume"]) => h_watchdog_resume(sh, site, &req).await,
         ("GET", ["v1", "dbnums"]) => h_dbnums(site).await,
         ("GET", ["v1", "rooms"]) => h_rooms(sh, site, &req).await,
+        ("GET", ["v1", "project"]) => h_project(site).await,
+        ("GET", ["v1", "project", "elements"]) => h_project_elements(site, &req).await,
+        ("GET", ["v1", "db-hex"]) => h_db_hex(site, &req).await,
+        ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req).await,
         ("GET", ["v1", "config"]) => h_config(sh, site).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
@@ -1537,6 +1694,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
             Err(r) => r,
         },
         ("PUT", ["v1", "config", "services"]) => h_config_services(sh, site, &req).await,
+        ("PUT", ["v1", "config", "rooms"]) => h_config_rooms(sh, site, &req).await,
+        ("POST", ["v1", "config", "rooms", "preview"]) => h_config_rooms_preview(sh, site, &req).await,
         ("GET", ["v1", "services", "versions"]) => h_services_versions(sh).await,
         ("PUT", ["v1", "services", "upload"]) => h_services_upload(sh, &mut req).await,
         ("POST", ["v1", "services", "compare-path"]) => h_services_compare_path(sh, &req).await,
@@ -1561,6 +1720,19 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
             Err(r) => r,
         },
         (_, ["v1", "debug", ..]) if !mock => err(404, code::NOT_FOUND, "没有这个端点"),
+        (_, ["v1", "collab", ..]) => {
+            let label = if let Some(n) = &site.name { n.clone() } else { site_name(site).await };
+            crate::collab::handle(sh, site, &req, &label).await
+        }
+        (_, ["v1", "broker", ..]) => crate::broker::handle(sh, &req).await,
+        // 数据管理（ADR-109）：每个站点连自己的库
+        (_, ["v1", "db", ..]) => crate::db_admin::handle(sh, site, &req).await,
+        // 元数据规则库：每个站点转给自己的 rs-server
+        (_, ["v1", "meta-rules", ..]) => crate::meta_rules::handle(sh, site, &req).await,
+        // rs-server 测试人员列表：每个站点转给自己的 rs-server
+        (_, ["v1", "rs-server", ..]) => crate::rs_forward::handle(sh, site, &req).await,
+        // 规范校验目录与 rule_check.toml 只读监控
+        (_, ["v1", "rule-check", ..]) => crate::rule_check::handle(sh, site, &req).await,
         // 自动升级（设计第 4 节）：现状、随机数、会话与清单、传内容、历史
         (_, ["v1", "upgrade", ..]) => {
             let route_res = upgrade::parse_route(m, &segs, |k| req.query(k).map(|s| s.to_string()));
@@ -1619,6 +1791,8 @@ async fn site_by_segment(sh: &Arc<Shared>, seg: &str) -> Result<Arc<Site>, Respo
 struct SiteSeen {
     /// 站点名字（= 工程名）：状态说还没配置是空串；状态里没带工程名是 `None`。
     name: Option<String>,
+    /// 工程代号。`Some` 是快照已经能确定的（没配置时是空串）；`None` 表示快照没带工程，改读配置文件。
+    code: Option<String>,
     /// 四个服务的端口，顺序同 `SvcName::ALL`；状态里没有的是 0。
     ports: [u16; 4],
     services: proto::SiteServiceCount,
@@ -1628,10 +1802,18 @@ struct SiteSeen {
 fn site_seen(site: &Site) -> Option<SiteSeen> {
     let snap = read(&site.snap);
     let st = snap.stack.as_ref()?;
-    let name = if st.first_run { Some(String::new()) } else { st.project.as_ref().map(|p| p.name.trim().to_string()).filter(|n| !n.is_empty()) };
+    let (name, code) = if st.first_run {
+        (Some(String::new()), Some(String::new()))
+    } else if let Some(p) = st.project.as_ref() {
+        let trimmed = p.name.trim();
+        let name = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        (name, Some(p.code.trim().to_string()))
+    } else {
+        (None, None)
+    };
     let ports = SvcName::ALL.map(|svc| st.service(svc).map_or(0, |s| s.port));
     let count = |ok_only: bool| st.services.iter().filter(|s| s.enabled && (!ok_only || s.state == proto::SvcState::Ok)).count() as u32;
-    Some(SiteSeen { name, ports, services: proto::SiteServiceCount { enabled: count(false), ok: count(true) } })
+    Some(SiteSeen { name, code, ports, services: proto::SiteServiceCount { enabled: count(false), ok: count(true) } })
 }
 
 /// 一个站点现在的名字（= 它的工程名）；还没配置是空串。
@@ -1653,9 +1835,10 @@ fn site_summary(site: &Site, dir: &str) -> proto::SiteSummary {
     let is_default = site.is_default();
     let seen = site_seen(site);
     let mut name = seen.as_ref().and_then(|s| s.name.clone());
+    let mut code = seen.as_ref().and_then(|s| s.code.clone());
     let mut ports = seen.as_ref().map_or([0; 4], |s| s.ports);
-    if name.is_none() || ports.contains(&0) {
-        // 状态里没有的（还没采到；没带工程名；哪个服务没带端口）读它自己的配置
+    if name.is_none() || code.is_none() || ports.contains(&0) {
+        // 状态里没有的（还没采到；没带工程名或工程代号；哪个服务没带端口）读它自己的配置
         let claim = sites::read_claim(&site.root, is_default);
         for (port, from_config) in ports.iter_mut().zip(claim.ports) {
             if *port == 0 {
@@ -1664,6 +1847,9 @@ fn site_summary(site: &Site, dir: &str) -> proto::SiteSummary {
         }
         if name.is_none() {
             name = Some(claim.name);
+        }
+        if code.is_none() {
+            code = Some(claim.code);
         }
     }
     let project = name.unwrap_or_default();
@@ -1675,6 +1861,7 @@ fn site_summary(site: &Site, dir: &str) -> proto::SiteSummary {
         ports: Some(proto::SitePorts { database: ports[0], backend: ports[1], rs_server: ports[2], frontend: ports[3] }),
         version: sites::installed_version(&site.root),
         services: seen.map(|s| s.services),
+        code: code.unwrap_or_default(),
     }
 }
 
@@ -1688,7 +1875,7 @@ async fn h_sites(sh: &Arc<Shared>) -> Response {
         for (name, dir, site) in others {
             list.push(match site {
                 Some(site) => site_summary(&site, &dir),
-                None => proto::SiteSummary { name, is_default: false, state: proto::SiteState::Missing, dir, ports: None, version: String::new(), services: None },
+                None => proto::SiteSummary { name, is_default: false, state: proto::SiteState::Missing, dir, ports: None, version: String::new(), services: None, code: String::new() },
             });
         }
         list
@@ -1981,6 +2168,11 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
         database_password: body.services.database_password.clone(),
         room_enabled: body.services.room_enabled,
         room_key_words: body.services.room_key_words.clone(),
+        room_noun: body.services.room_noun.clone(),
+        room_panel_depth: body.services.room_panel_depth,
+        room_extract_rule: body.services.room_extract_rule.clone(),
+        room_name_rule: body.services.room_name_rule.clone(),
+        ..Default::default()
     };
     // 不读盘就能查的：端口不是 0、四个不重复，主机、用户、房间关键字合规矩。
     // 和代理的端口撞不撞留给下面的占用表查（那边报的是「冲突」，和撞了别的站点一个说法）
@@ -1990,8 +2182,10 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
     // 所填的 MDB 这个工程里有没有：读得出清单、里面没有才拦。读不出来的（没有这个工程、系统库解不开、60 秒没读完）
     // 和不许探测的目录（`browse_roots`）不在这里拦。放在拿锁之前：头一次解一个大工程的系统库要些时间，
     // 页面的下拉框读过的话，这里用的是留着的那一份
-    if fsx::check_path(&project.e3d_root).is_ok() && browse_allowed(sh, &project.e3d_root) {
-        let (e3d_root, mdb) = (project.e3d_root.clone(), stackcfg::mdb_of(&project).to_string());
+    if let Ok(e3d_root) = fsx::check_and_normalize_path(&project.e3d_root)
+        && browse_allowed(sh, &e3d_root)
+    {
+        let mdb = stackcfg::mdb_of(&project).to_string();
         let folder = if project.dir.is_empty() { project.name.clone() } else { project.dir.clone() };
         let missing = tokio::time::timeout(Duration::from_secs(60), tokio::task::spawn_blocking(move || e3d_list::mdb_missing(Path::new(&e3d_root), &folder, &mdb))).await;
         if let Ok(Ok(Some(msg))) = missing {
@@ -2197,8 +2391,18 @@ fn finish_create_site(sh: &Arc<Shared>, id: u64, end: CreateEnd) {
 /// 生成配置时的出错信息里万一带着配置文件的内容（解析器会把出错的那一行原样引出来，占好几行），整句换掉：
 /// 这句话会进任务结果和通知，那两处不经过日志的隐去规则，而配置里有数据库的登录信息。
 fn hide_config_text(message: String, services: &stackcfg::ServicesPortUpdate) -> String {
-    let given = services.database_password.as_deref().filter(|p| !p.is_empty());
-    if message.contains('\n') || message.to_ascii_lowercase().contains("password") || given.is_some_and(|p| message.contains(p)) {
+    let lower = message.to_ascii_lowercase();
+    let secrets = [
+        services.database_password.as_deref(),
+        services.rs_plat_ukey.as_deref(),
+        services.rs_puhua_database_password.as_deref(),
+        services.rs_mysql_password.as_deref(),
+    ];
+    if message.contains('\n')
+        || lower.contains("password")
+        || lower.contains("ukey")
+        || secrets.into_iter().flatten().filter(|p| !p.is_empty()).any(|p| message.contains(p))
+    {
         return "详情里带着配置文件的内容，这里不显示".to_string();
     }
     message
@@ -2417,18 +2621,28 @@ async fn handle_upgrade(sh: &Arc<Shared>, req: &mut Request, r: OwnedUpgradeRout
     .unwrap_or_else(|e| err(500, code::INTERNAL, format!("升级处理异常：{e}")))
 }
 
-/// 会去读服务器磁盘的只读接口（`/v1/fs/…`、`/v1/e3d/…`）：免令牌模式下它们照旧要令牌。
+/// 免令牌模式下照旧要令牌的只读接口：读服务器磁盘的（`/v1/fs/…`、`/v1/e3d/…`）、读站点数据库的（`/v1/db/…`，ADR-109）
+/// 和必备数据库的元素明细（`/v1/project/elements`，SYST 里有 USER 一类账户信息，ADR-108）。
 ///
 /// 按路由的切法分段判断（空段不算），不拿整串去比：不然 `//v1/fs/probe` 这种多写斜杠的写法路由认、这里不认，
-/// 免令牌模式下不带令牌就能读到。
-fn reads_disk(path: &str) -> bool {
-    let mut segs = path.split('/').filter(|s| !s.is_empty());
-    matches!((segs.next(), segs.next()), (Some("v1"), Some("fs" | "e3d")))
+/// 免令牌模式下不带令牌就能读到。查询串不算在段里；元素明细带站点的写法（`/v1/sites/{站点}/project/elements`）也认。
+fn token_even_when_open(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('?').next().unwrap_or_default().split('/').filter(|s| !s.is_empty()).collect();
+    matches!(
+        segs.as_slice(),
+        ["v1", "fs" | "e3d" | "db" | "meta-rules" | "rs-server", ..]
+            | ["v1", "db-hex"]
+            | ["v1", "project", "elements"]
+            | ["v1", "sites", _, "db-hex"]
+            | ["v1", "sites", _, "project", "elements"]
+            | ["v1", "sites", _, "meta-rules" | "rs-server", ..]
+    )
 }
 
 async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
-    // 免令牌模式只放行状态/日志等只读查看接口；磁盘探测（/v1/fs/probe、/v1/e3d/*）与写接口照旧要令牌。
-    if sh.cfg.no_auth && req.method == "GET" && !reads_disk(&req.path) {
+    // 免令牌模式只放行状态/日志等只读查看接口；磁盘探测（/v1/fs/probe、/v1/e3d/*）、站点数据库（/v1/db/*）、
+    // 必备数据库的元素明细（/v1/project/elements）与写接口照旧要令牌。
+    if sh.cfg.no_auth && req.method == "GET" && !token_even_when_open(&req.path) {
         return true;
     }
     let auth_hdr = req.header("authorization").map(str::to_string);
@@ -2440,9 +2654,18 @@ async fn authorized_async(sh: &Arc<Shared>, req: &Request) -> bool {
         });
         let mut a = lock(&s.auth);
         a.refresh();
-        match a.hash {
+        let Some(p) = presented.filter(|p| !p.is_empty()) else {
             // 没带也照样算一次哈希、比一次，耗时和带了错的一样
-            Some(h) => h.matches(presented.unwrap_or("")) && presented.is_some_and(|p| !p.is_empty()),
+            if let Some(h) = a.hash {
+                let _ = h.matches("");
+            }
+            return false;
+        };
+        if a.is_revoked(p) {
+            return false;
+        }
+        match a.hash {
+            Some(h) => token::verify_session_token(&h, p, now_unix_secs()).is_some() || h.matches(p),
             None => false,
         }
     })
@@ -2511,7 +2734,7 @@ fn cors_with_origin(sh: &Shared, origin: Option<&str>, resp: Response) -> Respon
     };
     let resp = resp
         .with_header("Access-Control-Allow-Origin", allow)
-        .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
         .with_header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
     if allow == "*" { resp } else { resp.with_header("Vary", "Origin") }
 }
@@ -2623,6 +2846,12 @@ pub fn detect_local_lan_ipv4s(listen: std::net::SocketAddr) -> Vec<String> {
     out
 }
 
+/// 返回本机首选局域网 IPv4；仅在无可用局域网网卡时回退到 `127.0.0.1`。
+pub fn default_local_ip() -> String {
+    let any = std::net::SocketAddr::from(([0, 0, 0, 0], 0));
+    detect_local_lan_ipv4s(any).into_iter().next().unwrap_or_else(|| "127.0.0.1".into())
+}
+
 /// `GET /v1/info`。带着站点来的：`name`、`root`、`stack_version`、`backend`、`mock` 说的是那个站点，`caps` 是带着这个站点的路径能用的那些
 /// （随后端变的几项看它的后端；升级那一组只对默认站点做，别的站点不报）；其余说的是代理自己，哪个站点都一样。
 fn h_info(sh: &Shared, site: &Site) -> Response {
@@ -2641,6 +2870,15 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "dbnums",
         // 有这一项 = 代理有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`。
         "rooms",
+        // 有这一项 = 代理有 `GET /v1/project`、`GET /v1/project/elements` 与 `reinit_meta` 任务（ADR-108）；
+        // 后端给不给得出看答复里的 `state`。
+        "project",
+        // 有这一项 = 代理有 `GET /v1/db-hex` 二进制排查入口（免令牌模式下照旧要令牌）。
+        "db_hex",
+        // 有这一项 = 代理有 `GET /v1/name-diff`（名称口径，gen-model ADR-098）；后端给不给得出看答复里的 `state`。
+        "name_diff",
+        // 有这一项 = 代理有 `GET /v1/rule-check/overview`（只读规范校验目录与 rule_check.toml 状态）。
+        proto::CAP_RULE_CHECK,
         "config",
         "config.project",
         "config.services",
@@ -2650,16 +2888,30 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "refresh",
         // 服务守护（规范 045）：快照里有 `watchdog` 一节，有开关和恢复的接口。守护每个站点各有一份，哪个站点都报。
         proto::CAP_WATCHDOG,
+        // 异地协同（规范 046）：每个站点都能转发 `/v1/collab/*`。后端支不支持看那个接口的结果，不看这项。
+        proto::CAP_COLLAB,
+        // 协同实况（规范 047）：`GET /v1/collab/activity`。每个站点都报，不进下面的 `default_only`。
+        proto::CAP_COLLAB_ACTIVITY,
+        // 同步记录（中继事件）：`GET /v1/collab/events`。每个站点都报，不进下面的 `default_only`。
+        proto::CAP_COLLAB_EVENTS,
+        // 机器级 broker。只对默认站点报，带着别的站点来问时下面会拿掉。
+        proto::CAP_BROKER,
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。
         proto::CAP_UPGRADE,
         // 交清单时只要「这次真要换、盘上又没有」的内容（设计 4.4）。面板看到它才敢直接交整份清单。
         proto::CAP_UPGRADE_SKIP_INSTALLED,
+        "auth.v1",
+        // 数据管理（ADR-109）：每个站点都报；库连不连得上看 `/v1/db/info` 的 `state`。
+        proto::CAP_DB,
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     if site.can_stop_single {
         caps.push("jobs.stop_single".to_string());
+    }
+    if sh.cfg.db_write {
+        caps.push(proto::CAP_DB_WRITE.to_string());
     }
     if site.mock {
         caps.extend(["debug.fault".to_string(), "debug.fixture".to_string()]);
@@ -2670,11 +2922,16 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
     }
     if !site.is_default() {
         // 这几项带着别的站点来一律被拒绝（[`default_site_only`]），就不报
-        let default_only = ["services.versions", "services.push", proto::CAP_UPGRADE, proto::CAP_UPGRADE_SKIP_INSTALLED];
+        let default_only = ["services.versions", "services.push", proto::CAP_UPGRADE, proto::CAP_UPGRADE_SKIP_INSTALLED, proto::CAP_BROKER];
         caps.retain(|c| !default_only.contains(&c.as_str()));
     }
     let listen_addr = sh.listen_addr();
-    let lan_ips = detect_local_lan_ipv4s(listen_addr);
+    // 模拟代理在 `/v1/info` 报固定的文档专用地址（RFC 5737 TEST-NET-1），避免走查基线录进运行机器的真实网卡地址（#404）。
+    let lan_ips = if site.mock {
+        vec!["192.0.2.10".into()]
+    } else {
+        detect_local_lan_ipv4s(listen_addr)
+    };
     json(
         200,
         &AgentInfo {
@@ -2693,6 +2950,112 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
             lan_ips,
         },
     )
+}
+
+async fn h_auth_login(sh: &Arc<Shared>, req: &Request) -> Response {
+    let body: proto::LoginRequest = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let username = body.username.trim().to_string();
+    let password = body.password;
+    if username.is_empty() || password.is_empty() {
+        return err(400, code::BAD_REQUEST, "用户名和密码不能为空");
+    }
+    let s = sh.clone();
+    let u = username.clone();
+    let issued = tokio::task::spawn_blocking(move || {
+        let mut a = lock(&s.auth);
+        a.refresh();
+        let ok = token::verify_credentials(&a.username, &a.password, &u, &password);
+        if !ok {
+            return None;
+        }
+        let secret = a.hash?;
+        let tok = token::issue_session_token(&secret, &a.username, now_unix_secs(), SESSION_TTL_SECS);
+        Some((a.username.clone(), tok))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((authed_user, tok)) = issued else {
+        let (count, should_delay) = lock(&sh.auth).record_failure(req.peer.ip(), sh.cfg.unauthorized_burst);
+        if count <= sh.cfg.unauthorized_burst as usize || count % 20 == 0 {
+            sh.audit(req, "auth.login_failed", serde_json::json!({ "username": username, "count_1min": count }), None, None, "unauthorized");
+        }
+        if should_delay && !sh.cfg.unauthorized_delay.is_zero() {
+            tokio::time::sleep(sh.cfg.unauthorized_delay.min(Duration::from_millis(300))).await;
+        }
+        return err(401, code::UNAUTHORIZED, "账号或密码不对");
+    };
+    sh.audit(req, "auth.login", serde_json::json!({ "username": authed_user }), None, None, "ok");
+    json(
+        200,
+        &proto::LoginResponse {
+            schema: proto::SCHEMA,
+            agent_version: AGENT_VERSION.into(),
+            username: authed_user,
+            token: tok,
+            expires_in_secs: SESSION_TTL_SECS,
+        },
+    )
+}
+
+fn h_auth_logout(sh: &Arc<Shared>, req: &Request) -> Response {
+    if let Some(presented) = req.header("authorization").and_then(|v| {
+        let (scheme, rest) = v.trim().split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+    }) {
+        lock(&sh.auth).revoke(presented);
+    }
+    sh.audit(req, "auth.logout", serde_json::json!({}), None, None, "ok");
+    json(200, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
+}
+
+fn h_auth_me(sh: &Arc<Shared>, req: &Request) -> Response {
+    let presented = req.header("authorization").and_then(|v| {
+        let (scheme, rest) = v.trim().split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+    });
+    let mut a = lock(&sh.auth);
+    a.refresh();
+    let username = presented
+        .and_then(|p| a.hash.and_then(|h| token::verify_session_token(&h, p, now_unix_secs())))
+        .unwrap_or_else(|| a.username.clone());
+    json(200, &proto::AuthMeResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), username })
+}
+
+async fn h_auth_password(sh: &Arc<Shared>, req: &Request) -> Response {
+    let body: proto::ChangePasswordRequest = match parse_body(req) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if body.new_password.is_empty() || body.new_password.len() > 256 {
+        return err(400, code::BAD_REQUEST, "新密码不能为空且不能超过 256 个字符");
+    }
+    let s = sh.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
+        let mut a = lock(&s.auth);
+        a.refresh();
+        if !token::verify_credentials(&a.username, &a.password, &a.username, &body.current_password) {
+            return Err("当前密码不对");
+        }
+        let persisted = PersistedAuth { username: a.username.clone(), password: body.new_password.clone() };
+        let bytes = serde_json::to_vec_pretty(&persisted).map_err(|_| "序列化账号配置失败")?;
+        token::write_protected_bytes(&a.auth_path, &bytes, s.cfg.protect_token_file).map_err(|_| "保存新密码失败")?;
+        a.password = body.new_password;
+        a.auth_mtime = std::fs::metadata(&a.auth_path).and_then(|m| m.modified()).ok();
+        Ok(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {
+            sh.audit(req, "auth.password_change", serde_json::json!({}), None, None, "ok");
+            json(200, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
+        }
+        Ok(Err(msg)) => err(401, code::UNAUTHORIZED, msg),
+        Err(_) => err(500, code::INTERNAL, "修改密码任务失败"),
+    }
 }
 
 /// `GET /v1/status?since=<seq>&summary=0|1`：`since` 等于当前 `seq` 时挂着，`seq` 一变马上回；25 秒还没变回 304。
@@ -2901,7 +3264,7 @@ fn h_job_cancel(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
 /// 哪些任务算危险操作（设计第 10 节第 9 条）：`down`（含 `-Force`）、`stop`、运行中的 `restart`、`init`、`configure`。
 fn needs_confirm(jr: &JobRequest, stack: Option<&crate::backend::StackState>) -> bool {
     match jr.kind {
-        JobKindName::Down | JobKindName::Stop | JobKindName::Init | JobKindName::RebuildRooms | JobKindName::Configure => true,
+        JobKindName::Down | JobKindName::Stop | JobKindName::Init | JobKindName::RebuildRooms | JobKindName::ReinitMeta | JobKindName::Configure => true,
         // 升级类都算危险操作（设计 4.6）。
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => true,
         JobKindName::Restart => match (stack, jr.args.service) {
@@ -2919,9 +3282,9 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         _ => Err("要给 args.service：database、backend、rs_server、frontend 之一".to_string()),
     };
     let dbnums = || match &jr.args.dbnums {
-        Some(d) if !d.is_empty() && d.len() <= 200 && d.iter().all(|x| *x > 0) => Ok(d.clone()),
+        Some(d) if !d.is_empty() && d.len() <= 2000 && d.iter().all(|x| *x > 0) => Ok(d.clone()),
         Some(d) if d.is_empty() => Err("没有勾选库：args.dbnums 是空的".to_string()),
-        Some(_) => Err("args.dbnums 要是 1–200 个正整数".to_string()),
+        Some(_) => Err("args.dbnums 要是 1–2000 个正整数".to_string()),
         None => Err("要给 args.dbnums（库号列表）".to_string()),
     };
     let force = jr.args.force.unwrap_or(false);
@@ -2937,6 +3300,14 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
             vec![BackendCommand::Init { dbnums: dbnums()?, allow_degraded_rooms: allow }]
         }
         JobKindName::RebuildRooms => vec![BackendCommand::RebuildRooms],
+        // 不给 dbnums = 本项目全部必备数据库；给了就照 init 的规矩校验，是不是 Meta 库由后端判。
+        JobKindName::ReinitMeta => {
+            let dbnums = match jr.args.dbnums {
+                None => None,
+                Some(_) => Some(dbnums()?),
+            };
+            vec![BackendCommand::ReinitMeta { dbnums }]
+        }
         JobKindName::Doctor => vec![BackendCommand::Doctor],
         JobKindName::Configure => {
             let p = jr.args.project.clone().ok_or("要给 args.project（[project] 那几项）")?;
@@ -2949,7 +3320,7 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => Vec::new(),
         // 新建站点要的不只是任务参数（还有四个端口等服务设置），有它自己的入口，不从这里收
         JobKindName::CreateSite => return Err("新建站点要走 POST /v1/sites，不经 /v1/jobs".into()),
-        JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、rebuild_rooms、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
+        JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、rebuild_rooms、reinit_meta、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
     };
     Ok((label, chain))
 }
@@ -2963,6 +3334,16 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
     if jr.kind.is_upgrade() && !site.is_default() {
         sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
         return default_site_only(site);
+    }
+    // 只看、以及真实模式下的按库预览/单次增量：在建任务之前拒掉。
+    // 否则会占住唯一的 active 槽位，驱动只回一条不命中拒单关键字的提示，任务干等 120 秒后被标成 lost。
+    if site.read_only {
+        sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
+        return err(501, code::NOT_SUPPORTED, "这套是只看的部署：代理不起停、不改配置、不生成模型");
+    }
+    if !site.mock && matches!(jr.kind, JobKindName::PreviewUpdate | JobKindName::IncrementalUpdate) {
+        sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
+        return err(501, code::NOT_SUPPORTED, "真实模式下不支持按库预览或单次增量更新任务，请使用「增量同步」开关（/v1/queue/pause|resume）");
     }
     let (label, chain) = match plan(&jr) {
         Ok(p) => p,
@@ -3014,9 +3395,13 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
             );
         }
     }
-    if matches!(jr.kind, JobKindName::Init | JobKindName::RebuildRooms) && !site.mock && !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+    if matches!(jr.kind, JobKindName::Init | JobKindName::RebuildRooms | JobKindName::ReinitMeta) && !site.mock && !stack.as_ref().is_some_and(|s| s.backend_ok()) {
         sh.audit(req, &action, args, None, Some(jr.confirm), "backend_down");
-        let message = if jr.kind == JobKindName::RebuildRooms { "后端没在跑：先一键启动，再重新初始化房间模型" } else { "后端没在跑：先一键启动，再生成模型" };
+        let message = match jr.kind {
+            JobKindName::RebuildRooms => "后端没在跑：先一键启动，再重新初始化房间模型",
+            JobKindName::ReinitMeta => "后端没在跑：先一键启动，再重新初始化必备数据",
+            _ => "后端没在跑：先一键启动，再生成模型",
+        };
         return err(409, code::BACKEND_DOWN, message);
     }
     if jr.kind == JobKindName::Init {
@@ -3231,6 +3616,10 @@ fn spawn_upgrade_job(sh: Arc<Shared>, site: Arc<Site>, id: u64, jr: JobRequest) 
 /// `POST /v1/queue/pause|resume`：等后端确认（快照里的 `queue_paused` 变过来）最多 20 秒；仅严重错误/队列拒绝通知才判 `rejected`。
 async fn h_queue(sh: &Arc<Shared>, site: &Site, req: &Request, on: bool) -> Response {
     let action = if on { "queue.resume" } else { "queue.pause" };
+    if site.read_only {
+        sh.audit(req, action, serde_json::json!({}), None, None, "not_supported");
+        return err(501, code::NOT_SUPPORTED, "这套是只看的部署，不支持开关增量同步");
+    }
     let stack = site.stack();
     if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
         sh.audit(req, action, serde_json::json!({}), None, None, "backend_down");
@@ -3261,9 +3650,13 @@ async fn h_queue(sh: &Arc<Shared>, site: &Site, req: &Request, on: bool) -> Resp
             .into_iter()
             .map(|(_, n)| n)
             .find(|n| {
-                n.kind == NoticeKind::Error
-                    || (n.kind == NoticeKind::Warning
-                        && (n.title.contains("增量同步") || n.title.contains("队列") || n.message.contains("拒绝")))
+                let queue_related = n.title.contains("增量同步")
+                    || n.title.contains("队列")
+                    || n.title.contains("只看")
+                    || n.message.contains("拒绝")
+                    || n.message.contains("不开关队列")
+                    || n.message.contains("/api/v1/queue/");
+                matches!(n.kind, NoticeKind::Error | NoticeKind::Warning) && queue_related
             });
         if let Some(n) = refused {
             sh.audit(req, action, serde_json::json!({}), None, None, "rejected");
@@ -3353,6 +3746,317 @@ async fn h_rooms(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
     }
 }
 
+/// 后端的端口：快照里后端那一行的端口，没有就按缺省 8022。
+fn backend_port_of(stack: Option<&crate::backend::StackState>) -> u16 {
+    stack
+        .and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+        .filter(|&p| p > 0)
+        .unwrap_or(8022)
+}
+
+/// `GET /v1/project`：必备数据库（Meta 库）的状态表（ADR-108）。进页才读：代理直接问后端
+/// `GET /api/v1/project/meta`，不缓存、不进状态轮询；HTTP 一律 200，读不到时看 `state` 与 `reason`。
+async fn h_project(site: &Site) -> Response {
+    if site.mock {
+        return json(200, &project_meta::mock_meta());
+    }
+    let unavailable = |state: &str, reason: String| ProjectMeta {
+        schema: proto::SCHEMA,
+        agent_version: AGENT_VERSION.into(),
+        state: state.into(),
+        reason,
+        ..ProjectMeta::default()
+    };
+    if site.read_only {
+        return json(200, &unavailable(project_state::NOT_PROVIDED, "这套是只看的部署，不提供项目管理".into()));
+    }
+    let stack = site.stack();
+    if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+        return json(200, &unavailable(project_state::BACKEND_DOWN, "后端没在跑：先一键启动".into()));
+    }
+    match send_backend_json("GET", backend_port_of(stack.as_ref()), "/api/v1/project/meta", "", Duration::from_secs(30)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<ProjectMeta>(&body) {
+            Ok(meta) => json(
+                200,
+                &ProjectMeta { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), state: project_state::OK.into(), reason: String::new(), ..meta },
+            ),
+            Err(e) => json(200, &unavailable(project_state::ERROR, format!("后端回的必备数据状态解不开：{e}"))),
+        },
+        Ok((404, body)) if project_meta::backend_message(&body).is_none() => {
+            json(200, &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有项目管理接口（/api/v1/project/meta），先升级后端".into()))
+        }
+        Ok((status, body)) => json(
+            200,
+            &unavailable(project_state::ERROR, project_meta::backend_message(&body).unwrap_or_else(|| format!("后端回了 HTTP {status}"))),
+        ),
+        Err(e) => json(200, &unavailable(project_state::ERROR, format!("问后端失败：{e}"))),
+    }
+}
+
+/// `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=`：一个必备数据库在库里的元素一页（ADR-108）。
+/// 免令牌模式也要令牌（[`token_even_when_open`]）。HTTP 一律 200，读不到时看 `state` 与 `reason`。
+async fn h_project_elements(site: &Site, req: &Request) -> Response {
+    let dbnum = match req.query("dbnum").map(str::trim).filter(|v| !v.is_empty()).map(str::parse::<u32>) {
+        Some(Ok(dbnum)) if dbnum > 0 => dbnum,
+        _ => return err(400, code::BAD_REQUEST, "要给 dbnum（正整数）"),
+    };
+    let start = match parse_u64(req, "start") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let limit = match parse_u64(req, "limit") {
+        Ok(v) => v.map(|l| l.clamp(1, project_meta::MAX_PAGE)),
+        Err(r) => return r,
+    };
+    let text = |key: &str| req.query(key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let (noun, q) = (text("noun"), text("q"));
+    if site.mock {
+        let page = project_meta::mock_elements(dbnum, noun.as_deref(), q.as_deref(), start.unwrap_or(0), limit.unwrap_or(project_meta::DEFAULT_PAGE));
+        return json(200, &page);
+    }
+    let unavailable = |state: &str, reason: String| MetaElementPage {
+        schema: proto::SCHEMA,
+        agent_version: AGENT_VERSION.into(),
+        state: state.into(),
+        reason,
+        dbnum,
+        ..MetaElementPage::default()
+    };
+    if site.read_only {
+        return json(200, &unavailable(project_state::NOT_PROVIDED, "这套是只看的部署，不提供项目管理".into()));
+    }
+    let stack = site.stack();
+    if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+        return json(200, &unavailable(project_state::BACKEND_DOWN, "后端没在跑：先一键启动".into()));
+    }
+    let path = project_meta::elements_path(dbnum, noun.as_deref(), q.as_deref(), start, limit);
+    match send_backend_json("GET", backend_port_of(stack.as_ref()), &path, "", Duration::from_secs(30)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<MetaElementPage>(&body) {
+            Ok(page) => json(
+                200,
+                &MetaElementPage { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), state: project_state::OK.into(), reason: String::new(), ..page },
+            ),
+            Err(e) => json(200, &unavailable(project_state::ERROR, format!("后端回的元素页解不开：{e}"))),
+        },
+        Ok((404, body)) if project_meta::backend_message(&body).is_none() => {
+            json(200, &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有项目管理接口（/api/v1/project/meta），先升级后端".into()))
+        }
+        Ok((status, body)) => json(
+            200,
+            &unavailable(project_state::ERROR, project_meta::backend_message(&body).unwrap_or_else(|| format!("后端回了 HTTP {status}"))),
+        ),
+        Err(e) => json(200, &unavailable(project_state::ERROR, format!("问后端失败：{e}"))),
+    }
+}
+
+/// `GET /v1/db-hex?dbnum=&extent=&page=&offset=&length=&reason=&failure_id=&view=`：失败/异常数据库二进制 Hex 排查。
+/// 带 `failure_id` 时后端打开那条失败记录：`view` 缺省或 `captured` 给失败时保存的字节，`current` 读那条记录对应的当前文件。
+/// 免令牌模式下照旧要令牌（[`token_even_when_open`]）；HTTP 正常包返回 200，读不到看 `state` 与 `reason`。
+async fn h_db_hex(site: &Site, req: &Request) -> Response {
+    let dbnum = match req.query("dbnum").map(str::trim).filter(|v| !v.is_empty()).map(str::parse::<u32>) {
+        Some(Ok(dbnum)) if dbnum > 0 => dbnum,
+        _ => return err(400, code::BAD_REQUEST, "要给 dbnum（正整数）"),
+    };
+    let extent = match parse_u64(req, "extent") {
+        Ok(Some(ext)) if ext >= 1 && ext <= u64::from(u16::MAX) => Some(ext as u16),
+        Ok(Some(_)) => return err(400, code::BAD_REQUEST, "extent 必须是 1..=65535 的正整数"),
+        Ok(None) => None,
+        Err(r) => return r,
+    };
+    let page = match parse_u64(req, "page") {
+        Ok(Some(p)) if p <= u64::from(u32::MAX) => Some(p as u32),
+        Ok(Some(_)) => return err(400, code::BAD_REQUEST, "page 超出 u32 范围"),
+        Ok(None) => None,
+        Err(r) => return r,
+    };
+    let offset = req.query("offset").map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    if let Some(ref raw_off) = offset {
+        let valid = if let Some(hex) = raw_off.strip_prefix("0x").or_else(|| raw_off.strip_prefix("0X")) {
+            !hex.is_empty() && u64::from_str_radix(hex, 16).is_ok()
+        } else {
+            raw_off.parse::<u64>().is_ok()
+        };
+        if !valid {
+            return err(400, code::BAD_REQUEST, "offset 格式非法（支持十进制或 0x 十六进制）");
+        }
+    }
+    let length = match parse_u64(req, "length") {
+        Ok(Some(l)) => Some(l.clamp(16, 4096)),
+        Ok(None) => None,
+        Err(r) => return r,
+    };
+    let reason: Option<String> = req
+        .query("reason")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|s| s.chars().take(512).collect());
+    let failure_id = match req.query("failure_id").map(str::trim).filter(|v| !v.is_empty()) {
+        Some(id) if id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) => Some(id),
+        Some(_) => return err(400, code::BAD_REQUEST, "failure_id 只能是 1..=64 个字母、数字或 . _ -"),
+        None => None,
+    };
+    let view = match req.query("view").map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v @ ("captured" | "current")) => Some(v),
+        Some(_) => return err(400, code::BAD_REQUEST, "view 只能是 captured 或 current"),
+        None => None,
+    };
+
+    if site.mock {
+        let p = page.unwrap_or(47);
+        let off = u64::from(p) * 2048;
+        let off_hex = format!("0x{off:08x}");
+        let mut lines = Vec::new();
+        for row in 0..8u64 {
+            let line_off = off + row * 16;
+            lines.push(serde_json::json!({
+                "offset": line_off,
+                "offset_hex": format!("{line_off:08x}"),
+                "hex": if row == 0 { "ff ff ff ff  ff ff ff ff  ff ff ff ff  ff ff ff ff" } else { "00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00" },
+                "ascii": "................",
+            }));
+        }
+        let mut dump = serde_json::json!({
+            "schema": proto::SCHEMA,
+            "agent_version": AGENT_VERSION,
+            "state": project_state::OK,
+            "reason": "",
+            "dbnum": dbnum,
+            "file_name": format!("ams{dbnum}_0001"),
+            "file_path": format!("mock://ams{dbnum}_0001"),
+            "file_size": 172032u64,
+            "extent": extent.unwrap_or(1),
+            "page": p,
+            "page_count": 84u64,
+            "page_size_words": 512u32,
+            "page_size_bytes": 2048u32,
+            "page_size_assumed": false,
+            "offset": off,
+            "offset_hex": off_hex,
+            "requested_length": length.unwrap_or(512),
+            "actual_length": 128usize,
+            "truncated": true,
+            "page_type_be": 0xffffffffu32,
+            "page_type_hex": "0xffffffff",
+            "first_words_be": ["0xffffffff", "0xffffffff", "0xffffffff", "0xffffffff"],
+            "slice_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "auto_located_from": format!("extent {} page {p}", extent.unwrap_or(1)),
+            "error_reason": reason.clone().unwrap_or_else(|| format!("extent {} page {p} is page type 4294967295", extent.unwrap_or(1))),
+            "lines": lines,
+            "text": format!("=== E3D Binary Hex Diagnostic (mock) ===\ndbnum: {dbnum} | extent: {} | page: {p}\n{off_hex}  ff ff ff ff  ...", extent.unwrap_or(1)),
+        });
+        let captured = failure_id.is_some() && view != Some("current");
+        dump["source"] = serde_json::json!(if captured { "captured" } else { "current" });
+        if let Some(id) = failure_id {
+            dump["failure_id"] = serde_json::json!(id);
+        }
+        if captured {
+            dump["captured_at"] = serde_json::json!(timefmt::now_iso());
+            dump["truncated"] = serde_json::json!(false);
+        }
+        return json(200, &dump);
+    }
+
+    let unavailable = |state_str: &str, msg: String| {
+        serde_json::json!({
+            "schema": proto::SCHEMA,
+            "agent_version": AGENT_VERSION,
+            "state": state_str,
+            "reason": msg,
+            "dbnum": dbnum,
+        })
+    };
+    if site.read_only {
+        return json(200, &unavailable(project_state::NOT_PROVIDED, "这套是只看的部署，不提供二进制排查".into()));
+    }
+    let stack = site.stack();
+    if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+        return json(200, &unavailable(project_state::BACKEND_DOWN, "后端没在跑：先一键启动".into()));
+    }
+
+    let mut pairs = vec![format!("dbnum={dbnum}")];
+    if let Some(ext) = extent {
+        pairs.push(format!("extent={ext}"));
+    }
+    if let Some(p) = page {
+        pairs.push(format!("page={p}"));
+    }
+    if let Some(ref off) = offset {
+        pairs.push(format!("offset={}", project_meta::encode_query_value(off)));
+    }
+    if let Some(l) = length {
+        pairs.push(format!("length={l}"));
+    }
+    if let Some(ref r) = reason {
+        pairs.push(format!("reason={}", project_meta::encode_query_value(r)));
+    }
+    if let Some(id) = failure_id {
+        pairs.push(format!("failure_id={id}"));
+    }
+    if let Some(v) = view {
+        pairs.push(format!("view={v}"));
+    }
+    let path = format!("/api/v1/db-hex?{}", pairs.join("&"));
+    match send_backend_json("GET", backend_port_of(stack.as_ref()), &path, "", Duration::from_secs(15)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(serde_json::Value::Object(mut obj)) => {
+                obj.insert("schema".into(), serde_json::json!(proto::SCHEMA));
+                obj.insert("agent_version".into(), serde_json::json!(AGENT_VERSION));
+                obj.insert("state".into(), serde_json::json!(project_state::OK));
+                obj.insert("reason".into(), serde_json::json!(""));
+                json(200, &serde_json::Value::Object(obj))
+            }
+            _ => json(200, &unavailable(project_state::ERROR, "后端返回的二进制排查结果格式无法解析".into())),
+        },
+        Ok((404, body)) if project_meta::backend_message(&body).is_none() => {
+            json(200, &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有二进制 Hex 排查接口（/api/v1/db-hex），先升级后端".into()))
+        }
+        Ok((status, body)) => json(
+            200,
+            &unavailable(project_state::ERROR, project_meta::backend_message(&body).unwrap_or_else(|| format!("后端回了 HTTP {status}"))),
+        ),
+        Err(e) => json(200, &unavailable(project_state::ERROR, format!("问后端失败：{e}"))),
+    }
+}
+
+/// `GET /v1/name-diff?dbnum=&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=`：名称口径的结果
+/// （gen-model ADR-098，网页「增量任务」页的「按名称」一档）。只读、进页才读：查询串校验后转给后端
+/// `GET /api/v1/name-diff`，应答原样放进 `report`，不缓存、不进状态轮询。参数不对回 400；其余 HTTP 一律 200，
+/// 读不到时看 `state` 与 `reason`（后端给了错误码的另带在 `code` 里）。
+async fn h_name_diff(site: &Site, req: &Request) -> Response {
+    use crate::name_diff;
+    let path = match name_diff::backend_path(|key| req.query(key)) {
+        Ok(path) => path,
+        Err(why) => return err(400, code::BAD_REQUEST, why),
+    };
+    if site.mock {
+        return json(200, &name_diff::mock_view(AGENT_VERSION));
+    }
+    let unavailable = |state: &str, reason: String, code: String| name_diff::unavailable(AGENT_VERSION, state, reason, code);
+    let stack = site.stack();
+    if !stack.as_ref().is_some_and(|s| s.backend_ok()) {
+        return json(200, &unavailable(project_state::BACKEND_DOWN, "后端没在跑：先一键启动".into(), String::new()));
+    }
+    match send_backend_json("GET", backend_port_of(stack.as_ref()), &path, "", Duration::from_secs(name_diff::BACKEND_TIMEOUT_SECS)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(report) => json(200, &name_diff::ok(AGENT_VERSION, report)),
+            Err(e) => json(200, &unavailable(project_state::ERROR, format!("后端回的名称口径结果解不开：{e}"), String::new())),
+        },
+        Ok((404, body)) if project_meta::backend_message(&body).is_none() => json(
+            200,
+            &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有名称口径接口（/api/v1/name-diff），先升级后端".into(), String::new()),
+        ),
+        Ok((status, body)) => json(
+            200,
+            &unavailable(
+                project_state::ERROR,
+                project_meta::backend_message(&body).unwrap_or_else(|| format!("后端回了 HTTP {status}")),
+                name_diff::backend_code(&body),
+            ),
+        ),
+        Err(e) => json(200, &unavailable(project_state::ERROR, format!("问后端失败：{e}"), String::new())),
+    }
+}
+
 async fn h_config(sh: &Arc<Shared>, site: &Arc<Site>) -> Response {
     let s = sh.clone();
     let st = site.clone();
@@ -3429,6 +4133,15 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
                     "database_host": u.database_host,
                     "database_user": u.database_user,
                     "database_password_updated": u.database_password.as_deref().is_some_and(|p| !p.is_empty()),
+                    "rs_plat_url": u.rs_plat_url,
+                    "rs_plat_ukey_updated": u.rs_plat_ukey.as_deref().is_some_and(|p| !p.is_empty()),
+                    "rs_puhua_database_ip": u.rs_puhua_database_ip,
+                    "rs_puhua_database_user": u.rs_puhua_database_user,
+                    "rs_puhua_database_password_updated": u.rs_puhua_database_password.as_deref().is_some_and(|p| !p.is_empty()),
+                    "rs_mysql_ip": u.rs_mysql_ip,
+                    "rs_mysql_port": u.rs_mysql_port,
+                    "rs_mysql_user": u.rs_mysql_user,
+                    "rs_mysql_password_updated": u.rs_mysql_password.as_deref().is_some_and(|p| !p.is_empty()),
                     "room_enabled": u.room_enabled,
                     "room_key_words": u.room_key_words,
                 }),
@@ -3447,6 +4160,227 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
     }
 }
 
+/// `PUT /v1/config/rooms`：单独修改房间开关与认定规则，**不要求停止服务或重新部署**。
+/// 1) 校验输入；2) 若后端正在运行，先热推送到 `PUT /api/v1/rooms/rule`（校验正则并即时更新内存规则）；
+/// 3) 写入 `stack.toml`（`[backend.config_set]`）与 `work/backend/DbOption.toml`；
+/// 4) 刷新状态快照。改完后用户在面板点「重新初始化房间模型」即可按新规则重建。
+async fn h_config_rooms(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    let u: stackcfg::RoomsRuleUpdate = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let checked = match stackcfg::check_rooms_rule_update(&u) {
+        Ok(c) => c,
+        Err(msg) => {
+            sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "bad_request");
+            return err(400, code::BAD_REQUEST, msg);
+        }
+    };
+    let _g = site.submit.lock().await;
+    if let Some(id) = site.active_job_id() {
+        sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "busy");
+        return busy(id);
+    }
+
+    let mut applied_live = false;
+    let note: String;
+    let stack = site.stack();
+    let backend_running = stack.as_ref().is_some_and(|s| s.backend_ok());
+    let backend_port = stack
+        .as_ref()
+        .and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+        .filter(|&p| p > 0)
+        .unwrap_or(8022);
+
+    if site.mock {
+        applied_live = backend_running;
+        note = if applied_live {
+            "房间规则已保存并同步到运行中的后端；点击「重新初始化房间模型」使其生效".into()
+        } else {
+            "房间规则已保存；后端启动后生效".into()
+        };
+    } else {
+        if backend_running {
+            let mut payload = serde_json::Map::new();
+            if let Some(on) = checked.enabled {
+                payload.insert("enabled".into(), serde_json::Value::Bool(on));
+            }
+            if let Some(words) = &checked.key_words {
+                payload.insert("key_words".into(), serde_json::json!(words));
+            }
+            if let Some(noun) = &checked.room_noun {
+                payload.insert("room_noun".into(), serde_json::Value::String(noun.clone()));
+            }
+            if let Some(depth) = checked.panel_depth {
+                payload.insert("panel_depth".into(), serde_json::json!(depth));
+            }
+            if let Some(extract) = &checked.extract_rule {
+                payload.insert("extract_rule".into(), serde_json::Value::String(extract.clone()));
+            }
+            if let Some(rule) = &checked.name_rule {
+                payload.insert("name_rule".into(), serde_json::Value::String(rule.clone()));
+            }
+            let body_str = serde_json::Value::Object(payload).to_string();
+            match send_backend_json("PUT", backend_port, "/api/v1/rooms/rule", &body_str, Duration::from_secs(10)).await {
+                Ok((status, _)) if (200..300).contains(&status) => {
+                    applied_live = true;
+                    note = "房间规则已保存并热更新到后端；点击「重新初始化房间模型」按新规则重建".into();
+                }
+                Ok((404, _)) => {
+                    applied_live = false;
+                    note = "房间规则已写入配置；当前后端版本较旧，不支持热更新，需重启后端后生效".into();
+                }
+                Ok((status, body)) => {
+                    let msg = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("message").or_else(|| v.get("error")).and_then(|x| x.as_str()).map(str::to_string))
+                        .unwrap_or_else(|| format!("后端拒绝了房间规则更新（HTTP {status}）"));
+                    sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "backend_rejected");
+                    let out_status = if status == 400 { 400 } else { 409 };
+                    let c = if status == 400 { code::BAD_REQUEST } else { code::REJECTED };
+                    return err(out_status, c, msg);
+                }
+                Err(e) => {
+                    sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "backend_error");
+                    return err(502, code::INTERNAL, format!("通知运行中后端更新房间规则失败：{e}"));
+                }
+            }
+        } else {
+            note = "房间规则已保存并同步到后端配置；后端下次启动时生效".into();
+        }
+
+        let toml_path = site_paths::stack_toml(&site.root);
+        let checked_c = checked.clone();
+        match tokio::task::spawn_blocking(move || stackcfg::update_rooms_toml(&toml_path, &checked_c)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "bad_request");
+                return err(400, code::BAD_REQUEST, msg);
+            }
+            Err(e) => return err(500, code::INTERNAL, format!("保存房间规则失败：{e}")),
+        }
+    }
+
+    sh.audit(
+        req,
+        "config.rooms",
+        serde_json::json!({
+            "enabled": checked.enabled,
+            "key_words": checked.key_words,
+            "room_noun": checked.room_noun,
+            "panel_depth": checked.panel_depth,
+            "extract_rule": checked.extract_rule,
+            "name_rule": checked.name_rule,
+            "applied_live": applied_live,
+        }),
+        None,
+        None,
+        "ok",
+    );
+    site.backend_send(BackendCommand::RefreshNow);
+    json(
+        200,
+        &serde_json::json!({
+            "schema": proto::SCHEMA,
+            "agent_version": AGENT_VERSION,
+            "ok": true,
+            "applied_live": applied_live,
+            "message": note,
+        }),
+    )
+}
+
+/// `POST /v1/config/rooms/preview`：只读预览当前表单里的房间筛选与房间号提取规则，不写盘、不改现行规则。
+async fn h_config_rooms_preview(_sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    let u: stackcfg::RoomsRuleUpdate = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let checked = match stackcfg::check_rooms_rule_update(&u) {
+        Ok(c) => c,
+        Err(msg) => return err(400, code::BAD_REQUEST, msg),
+    };
+    let stack = site.stack();
+    let backend_running = stack.as_ref().is_some_and(|s| s.backend_ok());
+    let backend_port = stack
+        .as_ref()
+        .and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+        .filter(|&p| p > 0)
+        .unwrap_or(8022);
+
+    if site.mock {
+        let noun = checked.room_noun.unwrap_or_else(|| "FRMW".into());
+        let depth = checked.panel_depth.unwrap_or(2);
+        let kws = checked.key_words.unwrap_or_else(|| vec!["-R-".into()]);
+        let mock_names = [
+            ("24381_5062", "/03UJA12-ARCH-30-R-UJA10·30001", 1usize),
+            ("24381_5080", "/03UJA12-ARCH-30-R-UJA10·30002", 1),
+            ("24381_5088", "/03UJA12-ARCH-30-R-UJA12·30101-1", 1),
+            ("24381_5104", "/03UJA12-ARCH-30-R-UJA12·30101-2", 1),
+            ("24381_1164", "/1RX-RM01-R972", 3),
+        ];
+        let mut samples = Vec::new();
+        for (refno, name, panels) in mock_names {
+            if kws.iter().any(|kw| !kw.is_empty() && name.contains(kw.as_str())) {
+                let room_num = name.rsplit('-').next().unwrap_or_default().to_string();
+                samples.push(serde_json::json!({ "refno": refno, "name": name, "room_num": room_num, "panels": panels }));
+            }
+        }
+        let n = samples.len();
+        return json(
+            200,
+            &serde_json::json!({
+                "schema": proto::SCHEMA,
+                "agent_version": AGENT_VERSION,
+                "rule": { "room_noun": noun, "panel_depth": depth, "key_words": kws, "extract_rule": checked.extract_rule, "name_rule": checked.name_rule },
+                "funnel": { "candidates": mock_names.len(), "keyword_hits": n, "compliant": n },
+                "total_matched": n,
+                "samples": samples,
+                "rejected": [],
+            }),
+        );
+    }
+
+    if !backend_running {
+        return err(409, code::BACKEND_DOWN, "后端未运行，无法扫描模型预览；请先启动后端");
+    }
+
+    let mut payload = serde_json::Map::new();
+    if let Some(words) = &checked.key_words {
+        payload.insert("key_words".into(), serde_json::json!(words));
+    }
+    if let Some(noun) = &checked.room_noun {
+        payload.insert("room_noun".into(), serde_json::Value::String(noun.clone()));
+    }
+    if let Some(depth) = checked.panel_depth {
+        payload.insert("panel_depth".into(), serde_json::json!(depth));
+    }
+    if let Some(extract) = &checked.extract_rule {
+        payload.insert("extract_rule".into(), serde_json::Value::String(extract.clone()));
+    }
+    if let Some(rule) = &checked.name_rule {
+        payload.insert("name_rule".into(), serde_json::Value::String(rule.clone()));
+    }
+    let body_str = serde_json::Value::Object(payload).to_string();
+    match send_backend_json("POST", backend_port, "/api/v1/rooms/rule/preview", &body_str, Duration::from_secs(30)).await {
+        Ok((status, body)) if (200..300).contains(&status) => match serde_json::from_str::<serde_json::Value>(&body) {
+            Ok(v) => json(200, &v),
+            Err(e) => err(502, code::INTERNAL, format!("后端返回的预览结果无法解析：{e}")),
+        },
+        Ok((404, _)) => err(409, code::REJECTED, "当前后端版本较旧，不支持房间号规则预览，请先升级后端"),
+        Ok((status, body)) => {
+            let msg = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("message").or_else(|| v.get("error")).and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_else(|| format!("预览失败（HTTP {status}）"));
+            let out_status = if status == 400 { 400 } else { 409 };
+            let c = if status == 400 { code::BAD_REQUEST } else { code::REJECTED };
+            err(out_status, c, msg)
+        }
+        Err(e) => err(502, code::INTERNAL, format!("请求后端预览房间规则失败：{e}")),
+    }
+}
+
 /// 配了 `browse_roots` 时，`path` 在不在它们（和安装根）之下；没配就哪里都行。
 fn browse_allowed(sh: &Shared, path: &str) -> bool {
     if sh.cfg.browse_roots.is_empty() {
@@ -3454,18 +4388,19 @@ fn browse_allowed(sh: &Shared, path: &str) -> bool {
     }
     let mut allowed: Vec<PathBuf> = sh.cfg.browse_roots.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).map(PathBuf::from).collect();
     allowed.push(sh.cfg.root.clone());
-    let t_norm = path.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let t_norm = fsx::normalize_path(path).replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     allowed.iter().any(|base| {
-        let b_norm = base.display().to_string().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        let b_norm = fsx::normalize_path(&base.display().to_string()).replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
         !b_norm.is_empty() && (t_norm == b_norm || t_norm.starts_with(&format!("{b_norm}\\")))
     })
 }
 
 async fn h_probe(sh: &Arc<Shared>, req: &Request) -> Response {
-    let path = req.query("path").unwrap_or("").to_string();
-    if let Err(msg) = fsx::check_path(&path) {
-        return err(400, code::BAD_REQUEST, msg);
-    }
+    let raw_path = req.query("path").unwrap_or("").to_string();
+    let path = match fsx::check_and_normalize_path(&raw_path) {
+        Ok(p) => p,
+        Err(msg) => return err(400, code::BAD_REQUEST, msg),
+    };
     if !browse_allowed(sh, &path) {
         return err(403, code::BAD_REQUEST, "该路径不在允许探测的 browse_roots 范围内");
     }
@@ -3480,10 +4415,10 @@ async fn h_probe(sh: &Arc<Shared>, req: &Request) -> Response {
     }
 }
 
-/// `root` 参数：完整路径、不收 UNC，配了 `browse_roots` 时要在里面。
+/// `root` 参数：完整本地路径或网络共享 UNC 路径，不收设备路径；配了 `browse_roots` 时要在里面。
 fn e3d_root_param(sh: &Shared, req: &Request) -> Result<String, Response> {
     let root = req.query("root").unwrap_or("").trim().to_string();
-    fsx::check_path(&root).map_err(|msg| err(400, code::BAD_REQUEST, msg))?;
+    let root = fsx::check_and_normalize_path(&root).map_err(|msg| err(400, code::BAD_REQUEST, msg))?;
     if !browse_allowed(sh, &root) {
         return Err(err(403, code::BAD_REQUEST, "该路径不在允许探测的 browse_roots 范围内"));
     }
@@ -3675,13 +4610,13 @@ async fn h_services_compare_path(sh: &Arc<Shared>, req: &Request) -> Response {
         Ok(b) => b,
         Err(r) => return r,
     };
-    if let Err(msg) = fsx::check_path(&body.path) {
-        return err(400, code::BAD_REQUEST, msg);
-    }
+    let path = match fsx::check_and_normalize_path(&body.path) {
+        Ok(p) => p,
+        Err(msg) => return err(400, code::BAD_REQUEST, msg),
+    };
     let mgr = sh.svc_upgrade.clone();
     let s = sh.clone();
     let svc_opt = body.service.clone();
-    let path = body.path.clone();
     let stage = body.stage;
     let out = tokio::task::spawn_blocking(move || {
         let extra = allowed_compare_roots(&s);
@@ -3910,16 +4845,65 @@ mod lan_ip_tests {
 
 #[cfg(test)]
 mod auth_path_tests {
-    use super::reads_disk;
+    use super::token_even_when_open;
 
-    /// 免令牌模式下「读盘的接口照旧要令牌」：路径按路由的切法认，多写斜杠的写法路由认，这里也得认。
+    /// 免令牌模式下「读盘、读库的接口照旧要令牌」：路径按路由的切法认，多写斜杠的写法路由认，这里也得认。
     #[test]
-    fn reads_disk_splits_the_path_the_way_the_router_does() {
-        for p in ["/v1/fs/probe", "/v1/fs/probe/", "//v1/fs/probe", "/v1//fs/probe", "/v1/fs//probe", "/v1/e3d/projects", "/v1/e3d/mdbs", "//v1//e3d//projects/", "/v1/e3d", "/v1/fs"] {
-            assert!(reads_disk(p), "{p} 要令牌");
+    fn the_token_check_splits_the_path_the_way_the_router_does() {
+        for p in [
+            "/v1/fs/probe",
+            "/v1/fs/probe/",
+            "//v1/fs/probe",
+            "/v1//fs/probe",
+            "/v1/fs//probe",
+            "/v1/e3d/projects",
+            "/v1/e3d/mdbs",
+            "//v1//e3d//projects/",
+            "/v1/e3d",
+            "/v1/fs",
+            "/v1/db/tables",
+            "//v1//db//records",
+            "/v1/db",
+        ] {
+            assert!(token_even_when_open(p), "{p} 要令牌");
         }
-        for p in ["", "/", "/v1", "/v1/status", "/v1/info", "/v1/logs/fs", "/v1/config", "/fs/probe", "/v2/fs/probe", "/v1/e3dx/projects"] {
-            assert!(!reads_disk(p), "{p} 不算读盘");
+        for p in ["", "/", "/v1", "/v1/status", "/v1/info", "/v1/logs/fs", "/v1/config", "/fs/probe", "/v2/fs/probe", "/v1/e3dx/projects", "/v1/dbnums"] {
+            assert!(!token_even_when_open(p), "{p} 免令牌模式下不要令牌");
+        }
+    }
+
+    #[test]
+    fn project_elements_need_a_token_even_when_reads_are_open() {
+        for p in ["/v1/project/elements", "/v1/project/elements/", "//v1//project/elements", "/v1/sites/b/project/elements", "/v1/project/elements?dbnum=8191"] {
+            assert!(token_even_when_open(p), "{p} 要令牌");
+        }
+        for p in ["/v1/project", "/v1/status", "/v1/rooms", "/v1/sites/b/project", "/v1/project/elementsx"] {
+            assert!(!token_even_when_open(p), "{p} 不算账户明细");
+        }
+    }
+    #[test]
+    fn meta_rules_need_a_token_even_when_reads_are_open() {
+        for p in [
+            "/v1/meta-rules/state",
+            "/v1/meta-rules/sets/default/classes",
+            "//v1//meta-rules/state",
+            "/v1/sites/alpha/meta-rules/state",
+            "/v1/rs-server/users",
+            "//v1//rs-server/users",
+            "/v1/sites/alpha/rs-server/users",
+            "/v1/db-hex",
+            "/v1/db-hex?dbnum=5100",
+            "//v1//db-hex",
+            "/v1/sites/alpha/db-hex",
+        ] {
+            assert!(token_even_when_open(p), "{p} 要令牌");
+        }
+    }
+
+    #[test]
+    fn rule_check_follows_normal_get_no_auth_policy() {
+        for p in ["/v1/rule-check/overview", "/v1/sites/b/rule-check/overview", "//v1//rule-check//overview/"] {
+            assert!(!token_even_when_open(p), "{p} 免令牌模式下与 /v1/config 同口径放行 GET");
         }
     }
 }
@@ -4257,6 +5241,16 @@ mod create_site_tests {
         }
         // 带着这次给的那一串的
         assert_eq!(hide_config_text("写不进去：s3-样例".into(), &given(Some("s3-样例"))), hidden);
+        let rs_given = stackcfg::ServicesPortUpdate {
+            rs_plat_ukey: Some("ukey-secret-val".into()),
+            rs_puhua_database_password: Some("ph-secret-val".into()),
+            rs_mysql_password: Some("my-secret-val".into()),
+            ..Default::default()
+        };
+        assert_eq!(hide_config_text("plat_ukey 写错了".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("令牌是 ukey-secret-val".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("普华密码是 ph-secret-val".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("MySQL 密码是 my-secret-val".into(), &rs_given), hidden);
     }
 
     #[test]
@@ -4293,6 +5287,107 @@ mod create_site_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn db_hex_mock_returns_formatted_hex_and_validates_params() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-db-hex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions::default());
+            let agent = start_agent(cfg, Box::new(backend)).await.unwrap();
+            let site = agent.shared.default_site.clone();
+
+            let bad_req = Request {
+                method: "GET".into(),
+                path: proto::paths::DB_HEX.into(),
+                raw_path: proto::paths::DB_HEX.into(),
+                site: None,
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                peer: "127.0.0.1:50000".parse().unwrap(),
+                local: agent.local_addr(),
+            };
+            let bad_resp = h_db_hex(&site, &bad_req).await;
+            assert_eq!(bad_resp.status, 400);
+
+            let ok_req = Request {
+                query: vec![("dbnum".into(), "5100".into()), ("page".into(), "47".into())],
+                ..bad_req
+            };
+            let ok_resp = h_db_hex(&site, &ok_req).await;
+            assert_eq!(ok_resp.status, 200);
+            let parsed: serde_json::Value = serde_json::from_slice(&ok_resp.body).expect("json");
+            assert_eq!(parsed["state"], "ok");
+            assert_eq!(parsed["dbnum"], 5100);
+            assert_eq!(parsed["offset_hex"], "0x00017800");
+            assert!(parsed["lines"][0]["hex"].as_str().unwrap_or("").starts_with("ff ff ff ff"));
+            assert_eq!(allowed(&["v1", "db-hex"]), Some("GET"));
+
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn db_hex_checks_failure_id_and_view_and_the_mock_tells_captured_from_current() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-db-hex-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions::default());
+            let agent = start_agent(cfg, Box::new(backend)).await.unwrap();
+            let site = agent.shared.default_site.clone();
+            let req = |query: &[(&str, &str)]| Request {
+                method: "GET".into(),
+                path: proto::paths::DB_HEX.into(),
+                raw_path: proto::paths::DB_HEX.into(),
+                site: None,
+                query: query.iter().map(|&(k, v)| (k.to_string(), v.to_string())).collect(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                peer: "127.0.0.1:50000".parse().unwrap(),
+                local: agent.local_addr(),
+            };
+            let body = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).expect("json");
+            let id = "bf-20261203T130914.123-5100-1";
+            let too_long = "a".repeat(65);
+            for bad in [
+                vec![("dbnum", "5100"), ("failure_id", "bf 1")],
+                vec![("dbnum", "5100"), ("failure_id", too_long.as_str())],
+                vec![("dbnum", "5100"), ("failure_id", id), ("view", "later")],
+            ] {
+                assert_eq!(h_db_hex(&site, &req(&bad)).await.status, 400, "{bad:?}");
+            }
+
+            let captured = body(&h_db_hex(&site, &req(&[("dbnum", "5100"), ("failure_id", id)])).await.body);
+            assert_eq!((captured["state"].as_str(), captured["source"].as_str(), captured["failure_id"].as_str()), (Some("ok"), Some("captured"), Some(id)));
+            assert!(captured["captured_at"].as_str().is_some_and(|t| !t.is_empty()));
+            assert_eq!(captured["truncated"], false);
+            let asked = body(&h_db_hex(&site, &req(&[("dbnum", "5100"), ("failure_id", id), ("view", "captured")])).await.body);
+            assert_eq!(asked["source"], "captured");
+
+            let current = body(&h_db_hex(&site, &req(&[("dbnum", "5100"), ("failure_id", id), ("view", "current"), ("page", "3")])).await.body);
+            assert_eq!((current["source"].as_str(), current["failure_id"].as_str(), current["page"].as_u64()), (Some("current"), Some(id), Some(3)));
+            assert!(current.get("captured_at").is_none());
+
+            let plain = body(&h_db_hex(&site, &req(&[("dbnum", "5100"), ("view", "captured")])).await.body);
+            assert_eq!(plain["source"], "current", "没有记录号就没有失败时的字节");
+            assert!(plain.get("failure_id").is_none());
+
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 守护交的任务怎么算起好了：只有做完、退出码 0；别的都算没起来，带上任务自己的那句话。
     #[test]
     fn a_watchdog_job_counts_as_started_only_when_done_with_exit_code_zero() {
@@ -4306,4 +5401,71 @@ mod create_site_tests {
         assert!(!ok);
         assert_eq!(text.chars().count(), 200, "太长的截掉");
     }
+
+    #[test]
+    fn redact_keeps_codebook_logs_while_hiding_real_passwords() {
+        let kws: Vec<String> = crate::config::DEFAULT_REDACT_KEYWORDS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let codebook_ok = "[2026-11-27 16:00:00] INFO [startup] 成功加载布置密码本映射表".to_string();
+        assert_eq!(redact(codebook_ok.clone(), &kws), codebook_ok);
+        let codebook_warn = "[2026-11-27 16:00:00] WARN [preview] assemble_bran: 密码本为空".to_string();
+        assert_eq!(redact(codebook_warn.clone(), &kws), codebook_warn);
+
+        let real_pwd = "密码本失败，数据库密码=123456".to_string();
+        assert_eq!(redact(real_pwd, &kws), "（这一行可能含账号信息，已隐去）");
+        let v_pwd = "v_password=secret".to_string();
+        assert_eq!(redact(v_pwd, &kws), "（这一行可能含账号信息，已隐去）");
+    }
+
+    #[test]
+    fn redact_does_not_hide_codebook_word_but_hides_real_password() {
+        let keywords: Vec<String> = crate::config::DEFAULT_REDACT_KEYWORDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let codebook_ok = "已加载电缆密码本 (2 条)".to_string();
+        assert_eq!(redact(codebook_ok.clone(), &keywords), codebook_ok);
+        let codebook_warn = "[2026-11-27 12:00:00] WARN [startup] 密码本未加载".to_string();
+        assert_eq!(redact(codebook_warn.clone(), &keywords), codebook_warn);
+
+        assert_eq!(redact("连接密码=secret".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+        assert_eq!(redact("已加载密码本，连接密码=secret".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+        assert_eq!(redact("UPDATE USER:1 SET PASS='x'".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+        assert_eq!(redact("v_password = root".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+    }
+}
+
+/// 向本机后端发一个短 HTTP/1.1 请求（JSON 请求体），返回 `(HTTP 状态码, 响应正文)`。
+/// `path` 可以带查询串。只连 `127.0.0.1`。
+pub(crate) async fn send_backend_json(method: &str, port: u16, path: &str, body: &str, read_timeout: Duration) -> Result<(u16, String), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("连接后端 {addr} 超时"))?
+        .map_err(|e| format!("连接后端 {addr} 失败：{e}"))?;
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| "向后端发送请求超时".to_string())?
+        .map_err(|e| format!("向后端发送请求失败：{e}"))?;
+    let mut buf = Vec::with_capacity(4096);
+    tokio::time::timeout(read_timeout, stream.read_to_end(&mut buf))
+        .await
+        .map_err(|_| "等待后端响应超时".to_string())?
+        .map_err(|e| format!("读取后端响应失败：{e}"))?;
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut resp = httparse::Response::new(&mut headers);
+    let body_start = match resp.parse(&buf) {
+        Ok(httparse::Status::Complete(n)) => n,
+        _ => return Err("后端返回了无法解析的 HTTP 响应".to_string()),
+    };
+    let status = resp.code.unwrap_or(500);
+    let text = String::from_utf8_lossy(&buf[body_start..]).to_string();
+    Ok((status, text))
 }

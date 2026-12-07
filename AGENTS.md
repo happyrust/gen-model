@@ -1,16 +1,13 @@
-# 多 Agent 协作入口
+# gen-model 运维与领域指针
 
-> 当前状态：协作暂停，仅保留记录（2026-10-16，用户决定）。下列登记、分配、业务冻结与命令预约规则仅留档，恢复协作后才启用。不得按旧表启动任务或等待其他会话接单。后续单会话工作以用户明确任务为准，仍须保护既有改动与秘密。
+## 环境与安全红线（源码不可推导）
 
-本工作区正在建立 Arena 多会话协作。房间初始化与增量更新任务开始前，必须依次读取：
+- **发布与并发工作区**：日常主线为 `refactor`，合入常驻分支 `publish` 即触发 Linux 发布构建；主工作区有并发修改时须在独立 `git worktree` 开发，并保持同级 `vendor/` 软链使 `../vendor/*` 与 `../../../vendor/*` 正常解析。
+- **持久层与校审闸**：持久层仅有外部 `rocksdb` 与进程内 `mem` 两档；`mem` 档默认由持久化闸整域拒绝三维校审路由（返回 `503`），联调校审须使用持久 `rocksdb`。
+- **凭据红线**：禁止将端点地址、密码、私钥或 `agent.token`/`relay.toml` 写入任何仓库文件或提交记录，仅通过环境变量或本地运行目录注入。
+- **测试编译与共享缓存**：增删 workspace 成员、修改 `Cargo.toml` 依赖/特性或更新 `Cargo.lock` 后，须运行 `python3 scripts/sync_workspace_hack.py --generate --include-host` 与 `--check`（仅挂载 `[dev-dependencies]`）；新增成员包须挂载 `aios-workspace-hack` 并按需在 `[dev-dependencies]` 对齐 `aios_core`（`["gen_model", "project_hd"]`）与 `surrealdb`（`["kv-mem"]`）；日常测试保持默认特性与各 worktree 默认 `./target`（不随意加 `--no-default-features` 或覆写 `CARGO_TARGET_DIR`），禁止在 `[profile.dev]` 配置 `line-tables-only` 或 `split-debuginfo = "unpacked"`。
 
-1. `docs/agent-handoff/README.md`（协议）
-2. `docs/agent-handoff/REGISTRY.md`（身份和协调者）
-3. `docs/agent-handoff/BOARD.md`（任务、依赖与文件归属）
-4. `docs/agent-handoff/BASELINE.md`（历史证据和当前基线）
-5. 成员表指定的个人交接文件（若已登记）
+## 上下文指针（按需读取）
 
-未登记或任务未获分配时仅做只读了解，不自行占用身份、修改业务代码或运行构建。
-本轮业务代码默认冻结；修改必须先由协调者登记明确文件范围，既有其他工作线的改动不得覆盖。
-涉及其他领域的任务不因本任务板而自动获得修改权限；如与本轮文件范围冲突，先协调。
-详细并发、命令预约和交接要求以 README 为准。任何文档不得写入访问端点、令牌或其他秘密。
+- **核心领域词汇与契约不变量**：涉及 RefNo 路由与生成根口径、三维校审持久化闸、分组二级层级（`GPITEM`/`SCOSEL`/解析视图 `resolved`）、或异地协同 `relay` 自有库与对账清单规则前，先阅读 [`CONTEXT.md`](CONTEXT.md)。
+- **仓库守卫与测试特征同步**：修改依赖、特性或提交前运行 [`scripts/check_repo_invariants.py`](scripts/check_repo_invariants.py)（加 `--check-features` 可联动校验 [`scripts/sync_workspace_hack.py`](scripts/sync_workspace_hack.py)）。

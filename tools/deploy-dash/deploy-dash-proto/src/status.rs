@@ -208,6 +208,31 @@ pub struct BackendHealth {
     /// 最近一次「重新初始化房间模型」的回执摘要（`room_build.reinit`）；没做过、或老后端不报。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_reinit: Option<RoomReinit>,
+    /// 必备数据（SYST / DICT / COMM / MISC 等）启动入库的结论（`/api/v1/health` 的 `essential_data.verdict`，ADR-110）：
+    /// `ready` 全部入库 / `loading` 还在入库 / `failed` 没有全部入库 / `off` 这种形态不入库。
+    /// 空串 = 老后端没有这一格，或老代理没带。缺省不写出：老快照往返仍和原文一致。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub essential_verdict: String,
+    /// 后端给的那句原因（`essential_data.reason`）：还在入库时说在等谁，没全部入库时说卡在哪个库、为什么。最多 600 字。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub essential_reason: String,
+    /// 逐库的计数（`essential_data` 的 `total` / `reached` / `failed` / `behind`）；后端没报这一格、或这种形态不入库时没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub essential_counts: Option<EssentialCounts>,
+}
+
+/// 必备数据逐库的计数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EssentialCounts {
+    /// 账上一共几个必备数据库。
+    pub total: u32,
+    /// 入到了启动时文件的最新会话的。
+    pub reached: u32,
+    /// 入库失败（已停止自动重试）或文件读不出的。
+    pub failed: u32,
+    /// 启动之后文件又有新会话、还没跟上的（增量同步关着就停在这，不算没入库）。
+    pub behind: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -237,6 +262,12 @@ pub struct RoomRule {
     pub panel_depth: u32,
     /// 名称里要含的关键字（含任一个即可）。
     pub key_words: Vec<String>,
+    /// 房间号提取正则；`None` = 默认按 `-` 分割取最后一段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_rule: Option<String>,
+    /// 房间号命名规则的正则原文；`None` = 不校验房间号（老后端也不报）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_rule: Option<String>,
     /// 房间号规则的中文说明。
     pub name_rule_text: String,
 }
@@ -312,6 +343,17 @@ impl BackendHealth {
     pub fn room_init_block(&self, allow_degraded: bool) -> Option<&'static str> {
         room_init_block(&self.room_status, self.room_busy(), allow_degraded)
     }
+
+    /// 必备数据还在入库：后端报了这一格，结论还没出。这时候判「站点起没起好」为时过早（升级自检会接着等）。
+    /// 老后端不报（空串）不算。
+    pub fn essential_loading(&self) -> bool {
+        self.essential_verdict == "loading"
+    }
+
+    /// 必备数据没有全部入库（后端的结论是 `failed`）：站点不算起好。老后端不报（空串）不算。
+    pub fn essential_failed(&self) -> bool {
+        self.essential_verdict == "failed"
+    }
 }
 
 /// 同 [`BackendHealth::room_init_block`]。`edge` 为真时按「正在初始化」挡，不论 `status` 写的是什么；
@@ -385,6 +427,9 @@ pub struct QueueRowExtra {
     /// 挡着它的更早阶段的库号。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<u32>,
+    /// `waiting_on` 里已经失败或停跑（出现在队列顶层 `blockers` 里）的库号。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on_blocked: Vec<u32>,
     /// 节点带出时点的节点号（`24381/535`）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin_refno: String,
@@ -487,6 +532,9 @@ pub struct FailureRow {
     pub at: Option<String>,
     pub dbnum: u32,
     pub message: String,
+    /// 后端失败记录的 `id`，`GET /v1/db-hex?failure_id=` 按它打开那一条。老后端的记录和队列停滞没有，不发。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

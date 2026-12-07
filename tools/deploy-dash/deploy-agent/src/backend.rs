@@ -38,6 +38,10 @@ pub trait AgentBackend: Send + 'static {
     fn is_mock(&self) -> bool {
         false
     }
+    /// 只看、不改（`--watch`）。为真时代理直接拒起停、改配置、生成模型和开关增量同步，不建任务、也不干等。
+    fn is_read_only(&self) -> bool {
+        false
+    }
     /// 能不能单独停一个服务（`stop`、运行中的 `restart`）。
     /// 模拟后端与受控 `dependents` 检查下的真实驱动适配器都可返回 true；返回 false 时代理对单服务停/重启回 501。
     fn can_stop_single_service(&self) -> bool {
@@ -137,6 +141,8 @@ pub enum BackendCommand {
     Init { dbnums: Vec<u32>, allow_degraded_rooms: bool },
     /// 重新初始化房间参照模型（`POST /api/v1/rooms/rebuild`）。
     RebuildRooms,
+    /// 重新初始化必备数据（Meta 库，`POST /api/v1/project/meta/reinitialize`）：`None` = 全部。
+    ReinitMeta { dbnums: Option<Vec<u32>> },
     Doctor,
     Configure(ProjectForm),
     ListDbnums,
@@ -171,6 +177,8 @@ pub enum JobKind {
     UpgradeAgent,
     /// 重新初始化房间参照模型。
     RebuildRooms,
+    /// 重新初始化必备数据（Meta 库）。
+    ReinitMeta,
 }
 
 impl JobKind {
@@ -190,6 +198,7 @@ impl JobKind {
             JobKind::Rollback => "回到上一版".into(),
             JobKind::UpgradeAgent => "升级代理".into(),
             JobKind::RebuildRooms => "重新初始化房间模型".into(),
+            JobKind::ReinitMeta => "重新初始化必备数据".into(),
         }
     }
 
@@ -222,6 +231,7 @@ impl JobKind {
             JobKind::Rollback => proto::JobKindName::Rollback,
             JobKind::UpgradeAgent => proto::JobKindName::UpgradeAgent,
             JobKind::RebuildRooms => proto::JobKindName::RebuildRooms,
+            JobKind::ReinitMeta => proto::JobKindName::ReinitMeta,
         }
     }
 
@@ -328,6 +338,8 @@ pub struct FailureState {
     pub at: SystemTime,
     pub dbnum: u32,
     pub message: String,
+    /// 后端失败记录的 `id`（`proto::FailureRow.id`）。
+    pub id: Option<String>,
 }
 
 /// 面板 `model::BackendJobs`（去掉 `at: Instant`）。

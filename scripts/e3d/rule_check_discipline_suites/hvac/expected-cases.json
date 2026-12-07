@@ -1,0 +1,501 @@
+{
+  "schema_version": 1,
+  "fixture_status": "manifest_contract",
+  "suite": "rule_check_hvac_suite",
+  "discipline": "通风",
+  "discipline_code": "hvac",
+  "epic_range": "#287-#306",
+  "scope_sites": [
+    "/RC-HVAC-SUITE"
+  ],
+  "rules": [
+    {
+      "rule_id": "hvac-005",
+      "issue": 291,
+      "engine": "spatial",
+      "title": "蓄电池间排风口（字符 E）上边缘与上层楼板距离",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "HVAC-01-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-005-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-005-TGT-FAIL",
+          "note": "蓄电池间排风口（字符 E）上边缘与上层楼板距离 (violation case)"
+        },
+        {
+          "case_id": "HVAC-01-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-005-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-005-TGT-PASS",
+          "note": "蓄电池间排风口（字符 E）上边缘与上层楼板距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-007",
+      "issue": 293,
+      "engine": "spatial",
+      "title": "防火阀入墙距离",
+      "threshold_mm": 175.0,
+      "cases": [
+        {
+          "case_id": "HVAC-02-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-007-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-007-TGT-FAIL",
+          "note": "防火阀入墙距离 (violation case)"
+        },
+        {
+          "case_id": "HVAC-02-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-007-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-007-TGT-PASS",
+          "note": "防火阀入墙距离 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-009",
+      "issue": 295,
+      "engine": "spatial",
+      "title": "防火阀与孔洞四周净距",
+      "threshold_mm": 150.0,
+      "cases": [
+        {
+          "case_id": "HVAC-03-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-009-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-009-TGT-FAIL",
+          "note": "防火阀与孔洞四周净距 (violation case)",
+          "measured_min_mm": 60.0,
+          "measured_max_mm": 105.0
+        },
+        {
+          "case_id": "HVAC-03-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-009-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-009-TGT-PASS",
+          "note": "防火阀与孔洞四周净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-010",
+      "issue": 296,
+      "engine": "spatial",
+      "title": "管道与孔洞四周净距",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "HVAC-04-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-010-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-010-TGT-FAIL",
+          "note": "管道与孔洞四周净距 (violation case)",
+          "measured_min_mm": 40.0,
+          "measured_max_mm": 70.0
+        },
+        {
+          "case_id": "HVAC-04-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-010-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-010-TGT-PASS",
+          "note": "管道与孔洞四周净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-012",
+      "issue": 298,
+      "engine": "spatial",
+      "title": "风机与其他物项净距",
+      "threshold_mm": 800.0,
+      "cases": [
+        {
+          "case_id": "HVAC-05-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-012-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-012-TGT-FAIL",
+          "note": "风机与其他物项净距 (violation case)",
+          "measured_min_mm": 320.0,
+          "measured_max_mm": 560.0
+        },
+        {
+          "case_id": "HVAC-05-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-012-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-012-TGT-PASS",
+          "note": "风机与其他物项净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-014",
+      "issue": 299,
+      "engine": "spatial",
+      "title": "防火阀（VAF）执行机构侧与其他物项净距",
+      "threshold_mm": 350.0,
+      "cases": [
+        {
+          "case_id": "HVAC-06-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-014-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-014-TGT-FAIL",
+          "note": "防火阀（VAF）执行机构侧与其他物项净距 (violation case)",
+          "measured_min_mm": 140.0,
+          "measured_max_mm": 245.0
+        },
+        {
+          "case_id": "HVAC-06-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-014-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-014-TGT-PASS",
+          "note": "防火阀（VAF）执行机构侧与其他物项净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-015",
+      "issue": 300,
+      "engine": "spatial",
+      "title": "电动隔离阀（VAI）执行机构侧与其他物项净距",
+      "threshold_mm": 700.0,
+      "cases": [
+        {
+          "case_id": "HVAC-07-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-015-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-015-TGT-FAIL",
+          "note": "电动隔离阀（VAI）执行机构侧与其他物项净距 (violation case)",
+          "measured_min_mm": 280.0,
+          "measured_max_mm": 490.0
+        },
+        {
+          "case_id": "HVAC-07-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-015-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-015-TGT-PASS",
+          "note": "电动隔离阀（VAI）执行机构侧与其他物项净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-001",
+      "issue": 287,
+      "engine": "spatial",
+      "title": "两风管净距",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "HVAC-08-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-001-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-001-TGT-FAIL",
+          "note": "两风管净距 (violation case)",
+          "measured_min_mm": 40.0,
+          "measured_max_mm": 70.0
+        },
+        {
+          "case_id": "HVAC-08-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-001-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-001-TGT-PASS",
+          "note": "两风管净距 (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "hvac-002",
+      "issue": 288,
+      "engine": "spatial",
+      "title": "法兰管件外缘与墙、柱、梁、板净距",
+      "threshold_mm": 50.0,
+      "cases": [
+        {
+          "case_id": "HVAC-09-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-002-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-002-TGT-FAIL",
+          "note": "法兰管件外缘与墙、柱、梁、板净距 (violation case)",
+          "measured_min_mm": 20.0,
+          "measured_max_mm": 35.0
+        },
+        {
+          "case_id": "HVAC-09-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-002-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-002-TGT-PASS",
+          "note": "法兰管件外缘与墙、柱、梁、板净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-003",
+      "issue": 289,
+      "engine": "spatial",
+      "title": "两法兰突出外缘净距（平行布置时）",
+      "threshold_mm": 25.0,
+      "cases": [
+        {
+          "case_id": "HVAC-10-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-003-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-003-TGT-FAIL",
+          "note": "两法兰突出外缘净距（平行布置时） (violation case)",
+          "measured_min_mm": 10.0,
+          "measured_max_mm": 17.5
+        },
+        {
+          "case_id": "HVAC-10-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-003-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-003-TGT-PASS",
+          "note": "两法兰突出外缘净距（平行布置时） (compliant case)"
+        }
+      ],
+      "symmetric_pair": true
+    },
+    {
+      "rule_id": "hvac-004",
+      "issue": 290,
+      "engine": "spatial",
+      "title": "风阀（TYPE:DAMP）执行机构净空净距",
+      "threshold_mm": 100.0,
+      "cases": [
+        {
+          "case_id": "HVAC-11-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-004-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-004-TGT-FAIL",
+          "note": "风阀（TYPE:DAMP）执行机构净空净距 (violation case)",
+          "measured_min_mm": 40.0,
+          "measured_max_mm": 70.0
+        },
+        {
+          "case_id": "HVAC-11-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-004-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-004-TGT-PASS",
+          "note": "风阀（TYPE:DAMP）执行机构净空净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-011",
+      "issue": 297,
+      "engine": "spatial",
+      "title": "空调机组操作面与其他物项净距",
+      "threshold_mm": 2000.0,
+      "cases": [
+        {
+          "case_id": "HVAC-12-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-011-SRC-FAIL",
+          "target": "/RC-HVAC-HVAC-011-TGT-FAIL",
+          "note": "空调机组操作面与其他物项净距 (violation case)",
+          "measured_min_mm": 800.0,
+          "measured_max_mm": 1400.0
+        },
+        {
+          "case_id": "HVAC-12-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-011-SRC-PASS",
+          "target": "/RC-HVAC-HVAC-011-TGT-PASS",
+          "note": "空调机组操作面与其他物项净距 (compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-017",
+      "issue": 301,
+      "engine": "bran",
+      "title": "风管连接位置前后尺寸、中心点一致",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "HVAC-13-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-HVAC-HVAC-017-BRAN-FAIL",
+          "source": "/RC-HVAC-HVAC-017-MEM-FAIL",
+          "note": "风管连接位置前后尺寸、中心点一致 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "HVAC-13-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-HVAC-HVAC-017-BRAN-PASS",
+          "source": "/RC-HVAC-HVAC-017-MEM-PASS",
+          "note": "风管连接位置前后尺寸、中心点一致 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-018",
+      "issue": 302,
+      "engine": "bran",
+      "title": "风管尾端应有盲板或 MESH 风口",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "HVAC-14-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-HVAC-HVAC-018-BRAN-FAIL",
+          "source": "/RC-HVAC-HVAC-018-MEM-FAIL",
+          "note": "风管尾端应有盲板或 MESH 风口 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "HVAC-14-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-HVAC-HVAC-018-BRAN-PASS",
+          "source": "/RC-HVAC-HVAC-018-MEM-PASS",
+          "note": "风管尾端应有盲板或 MESH 风口 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-020",
+      "issue": 303,
+      "engine": "bran",
+      "title": "风管分支处顺气流方向 100mm 导角",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "HVAC-15-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-HVAC-HVAC-020-BRAN-FAIL",
+          "source": "/RC-HVAC-HVAC-020-MEM-FAIL",
+          "note": "风管分支处顺气流方向 100mm 导角 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "HVAC-15-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-HVAC-HVAC-020-BRAN-PASS",
+          "source": "/RC-HVAC-HVAC-020-MEM-PASS",
+          "note": "风管分支处顺气流方向 100mm 导角 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-021",
+      "issue": 304,
+      "engine": "bran",
+      "title": "矩形风管弯头内径",
+      "threshold_mm": null,
+      "cases": [
+        {
+          "case_id": "HVAC-16-FAIL",
+          "expect": "must_trigger",
+          "branch": "/RC-HVAC-HVAC-021-BRAN-FAIL",
+          "source": "/RC-HVAC-HVAC-021-MEM-FAIL",
+          "note": "矩形风管弯头内径 (BRAN topology violation case)"
+        },
+        {
+          "case_id": "HVAC-16-PASS",
+          "expect": "must_pass",
+          "branch": "/RC-HVAC-HVAC-021-BRAN-PASS",
+          "source": "/RC-HVAC-HVAC-021-MEM-PASS",
+          "note": "矩形风管弯头内径 (BRAN topology compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-006",
+      "issue": 292,
+      "engine": "attrs",
+      "title": "支吊架间距检测（手动按序点选工具）",
+      "threshold_mm": null,
+      "attrs_scope_mode": "explicit_refnos",
+      "cases": [
+        {
+          "case_id": "HVAC-17-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-006-SUPP-FAIL-1",
+          "target": "/RC-HVAC-HVAC-006-SUPP-FAIL-2",
+          "scope_refnos": [
+            "/RC-HVAC-HVAC-006-SUPP-FAIL-1",
+            "/RC-HVAC-HVAC-006-SUPP-FAIL-2"
+          ],
+          "note": "支吊架间距检测（手动按序点选工具） (ordered support spacing violation)"
+        },
+        {
+          "case_id": "HVAC-17-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-006-SUPP-PASS-1",
+          "target": "/RC-HVAC-HVAC-006-SUPP-PASS-2",
+          "scope_refnos": [
+            "/RC-HVAC-HVAC-006-SUPP-PASS-1",
+            "/RC-HVAC-HVAC-006-SUPP-PASS-2"
+          ],
+          "note": "支吊架间距检测（手动按序点选工具） (ordered support spacing compliant)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-008",
+      "issue": 294,
+      "engine": "attrs",
+      "title": "编号 VV 且孔洞内无物项的结构孔洞距地面高度",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "HVAC-18-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-008-ATTR-FAIL",
+          "note": "编号 VV 且孔洞内无物项的结构孔洞距地面高度 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "HVAC-18-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-008-ATTR-PASS",
+          "note": "编号 VV 且孔洞内无物项的结构孔洞距地面高度 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-022",
+      "issue": 305,
+      "engine": "attrs",
+      "title": "转送风口（VV 编号且无物项孔洞）应设置 MESH 风口",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "HVAC-19-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-022-ATTR-FAIL",
+          "note": "转送风口（VV 编号且无物项孔洞）应设置 MESH 风口 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "HVAC-19-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-022-ATTR-PASS",
+          "note": "转送风口（VV 编号且无物项孔洞）应设置 MESH 风口 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    },
+    {
+      "rule_id": "hvac-028",
+      "issue": 306,
+      "engine": "attrs",
+      "title": "防火阀 VAF、隔离阀 VAI、止回阀 VAN 设置单独支架",
+      "threshold_mm": null,
+      "attrs_scope_mode": "none",
+      "cases": [
+        {
+          "case_id": "HVAC-20-FAIL",
+          "expect": "must_trigger",
+          "source": "/RC-HVAC-HVAC-028-ATTR-FAIL",
+          "note": "防火阀 VAF、隔离阀 VAI、止回阀 VAN 设置单独支架 (attribute/naming/firezone violation case)"
+        },
+        {
+          "case_id": "HVAC-20-PASS",
+          "expect": "must_pass",
+          "source": "/RC-HVAC-HVAC-028-ATTR-PASS",
+          "note": "防火阀 VAF、隔离阀 VAI、止回阀 VAN 设置单独支架 (attribute/naming/firezone compliant case)"
+        }
+      ]
+    }
+  ]
+}

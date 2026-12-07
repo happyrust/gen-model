@@ -1,0 +1,35 @@
+-- 登记: D5-stru-move-cross-frmw（CT-D5 / CT-D10 / CT-A3；GitHub #329；Core3D.dll ADSTCH 0x1022D774 XTREE）
+-- 语义: 只移动容器 STRU {{RUN_PREFIX}}-T5-SJ-A（BY E 500 WRT /*），其子孙 SC2->SN1->SJ1 自身记录不重写；
+--   验证跨根经 SJOI.CREF <-> SCTN.JOIS 挂在独立 STRU {{RUN_PREFIX}}-T5-SJ-B 下的横杆 SC1 是否跟着级联重算。
+-- expected_net: modified | restore 搭档: ida_gaps/stru_move_cross_frmw_restore.mac | 前置: ida_gaps/setup.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-STRU-MOVE-CROSS-FRMW-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-SJ-A
+Q REF
+Q NAME
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-SJ-A-FR1-SC2-SN1-SJ1
+Q REF
+Q NAME
+Q CREF
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-SJ-A-FR1-SC1
+Q REF
+Q NAME
+Q OWNER
+Q JOIS
+Q POSS WRT /*
+Q POSE WRT /*
+Q CUTL
+{{RUN_PREFIX}}-T5-SJ-A
+BY E 500 WRT /*
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-SJ-A-FR1-SC2-SN1-SJ1
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-SJ-A-FR1-SC1
+Q POSS WRT /*
+Q POSE WRT /*
+Q CUTL
+SAVEWORK 'AIOS suite T5 ida_gaps/stru_move_cross_frmw apply: STRU SJ-A BY E 500'
+$P PORTABLE-CASE-T5-STRU-MOVE-CROSS-FRMW-APPLY-DONE
+ALPHA LOG END

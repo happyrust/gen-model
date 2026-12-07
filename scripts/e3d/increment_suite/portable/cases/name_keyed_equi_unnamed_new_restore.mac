@@ -1,0 +1,17 @@
+-- 登记: 名称口径用例 7b 的 restore | 语义: 按 DESC 标记删掉 apply 建的无名设备
+-- expected_net: cancelled | apply 搭档: name_keyed/equi_unnamed_new_apply.mac
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-NK-EQUI-UNNAMED-NEW-RESTORE-ALIVE
+{{RUN_PREFIX}}-8000-Z
+Q REF
+Q NAME
+VAR !t COLLECT ALL EQUIPMENT WITH (DESC EQ 'AIOS name-keyed 7b') FOR CE
+DO !e VALUES !t
+  !!CE = !e.dbref()
+  Q REF
+  Q NAME
+  DELETE EQUI
+ENDDO
+SAVEWORK 'AIOS suite name_keyed/equi_unnamed_new restore: unnamed EQUI deleted'
+$P PORTABLE-CASE-NK-EQUI-UNNAMED-NEW-RESTORE-DONE
+ALPHA LOG END

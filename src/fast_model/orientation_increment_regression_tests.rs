@@ -3,29 +3,18 @@
 //! planning, baking, rotated bounds, memory commits and room predicates are real.
 use super::*;
 use crate::data_interface::generation_root::{GenerationRoot, GenerationRootKind, refno_from_e3d};
-use crate::data_interface::rigid_motion::{
-    CandidateKind, WindowCandidate, classify_transform_roots,
-};
+use crate::data_interface::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
 use crate::data_interface::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
-use crate::fast_model::room_model::{
-    MemoryRoomCalculator, RoomPanelMap, RoomPanels, box_mesh_for_test,
-};
-use crate::fast_model::room_resident::{
-    MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel,
-};
-use ::manifold_csg;
+use crate::fast_model::room_model::{ MemoryRoomCalculator, RoomPanelMap, RoomPanels, box_mesh_for_test, };
+use crate::fast_model::room_resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
 use e3d_model::element_diff::ElementDiff;
 use glam::DVec3;
 
 const DB: u32 = 8000;
 const S: u32 = 41;
 const T: u32 = 42;
-fn rf(n: u32) -> RefNo {
-    RefNo::new(DB, n)
-}
-fn rr(n: u32) -> RefnoEnum {
-    refno_from_e3d(rf(n))
-}
+fn rf(n: u32) -> RefNo { RefNo::new(DB, n) }
+fn rr(n: u32) -> RefnoEnum { refno_from_e3d(rf(n)) }
 
 #[derive(Clone, Copy)]
 struct State {
@@ -34,21 +23,15 @@ struct State {
 }
 impl State {
     fn at(degrees: f64) -> Self {
-        Self {
-            degrees,
-            size: DVec3::new(40., 20., 10.),
-        }
+        Self { degrees, size: DVec3::new(40., 20., 10.), }
     }
     fn anchor_world(self) -> DMat4 {
         DMat4::from_translation(DVec3::splat(100.))
             * DMat4::from_rotation_z(self.degrees.to_radians())
     }
-    fn child_world(self) -> DMat4 {
-        self.anchor_world() * DMat4::from_translation(DVec3::new(20., 0., 0.))
-    }
+    fn child_world(self) -> DMat4 { self.anchor_world() * DMat4::from_translation(DVec3::new(20., 0., 0.)) }
 }
 
-// Explicit fixture-only diff adapter; it does not pretend to parse E3D files.
 fn diff(before: State, after: State) -> ElementDiff {
     let mut attributes = Vec::new();
     if before.degrees != after.degrees {
@@ -105,17 +88,10 @@ fn plan(before: State, after: State) -> Vec<TransformAnchor> {
         selected.regen.iter().map(|r| r.root).collect::<Vec<_>>(),
         vec![rr(10)]
     );
-    assert_eq!(
-        selected.advance,
-        vec![rr(20)],
-        "unaffected sibling stays untouched"
-    );
+    assert_eq!(selected.advance, vec![rr(20)], "unaffected sibling stays untouched");
     let candidates = [WindowCandidate {
         refno: rr(10),
-        kind: CandidateKind::Anchor {
-            delta: after.anchor_world() * before.anchor_world().inverse(),
-            rigid: Ok(()),
-        },
+        kind: CandidateKind::Anchor { delta: after.anchor_world() * before.anchor_world().inverse(), rigid: Ok(()), },
         chain_t: vec![],
         chain_s: vec![],
     }];
@@ -136,12 +112,10 @@ fn plan(before: State, after: State) -> Vec<TransformAnchor> {
 
 fn generated(state: State) -> GeneratedElement {
     let world = state.child_world();
-    let solid = manifold_csg::Manifold::cube(state.size.x, state.size.y, state.size.z, true)
+    let solid = e3d_model::csg::Manifold::cube(state.size.x, state.size.y, state.size.z, true)
         .transform(&dmat4_to_affine4x3(world));
     GeneratedElement {
-        geometry_id: GeometryId::Element {
-            refno: rf(11).to_string(),
-        },
+        geometry_id: GeometryId::Element { refno: rf(11).to_string(), },
         refno: rf(11),
         noun: "BOX".into(),
         is_invalid_tubi: false,
@@ -159,10 +133,10 @@ fn generated(state: State) -> GeneratedElement {
         negatives_skipped: vec![],
         joint_cuts_explained: vec![],
         notes: vec![],
+        backend: e3d_model::ModelingBackend::default(),
     }
 }
 
-// Regenerate the entire synthetic solid independently at T, then use the real
 // bake/project code; no incremental delta, old record or cached bounds is reused.
 fn full(state: State, sesno: u32, dir: &Path) -> ProjectedGeometry {
     let baked = bake_element(generated(state), dir, None).expect("bake full synthetic solid");
@@ -187,6 +161,7 @@ fn publish(store: &ModelMemoryStore, records: Vec<ProjectedGeometry>, sesno: u32
                     model_target: None,
                     manifest_hash: digest,
                     geometry_count: count,
+                    published_line_count: 0,
                     published_via: via.into(),
                     room: None,
                 },
@@ -215,12 +190,7 @@ pub(super) fn close(actual: &ProjectedGeometry, expected: &ProjectedGeometry) {
         .flatten()
         .zip(expected.world_bounds.iter().flatten())
     {
-        assert!(
-            (a - b).abs() < 2e-4,
-            "bounds differ: {:?} vs {:?}",
-            actual.world_bounds,
-            expected.world_bounds
-        );
+        assert!((a - b).abs() < 2e-4, "bounds differ: {:?} vs {:?}", actual.world_bounds, expected.world_bounds);
     }
 }
 
@@ -244,16 +214,12 @@ fn move_records(
 pub(super) fn rooms(dir: &Path) -> MemoryRoomCalculator {
     let min = glam::Vec3::new(115., 80., 80.);
     let max = glam::Vec3::new(145., 120., 120.);
-    box_mesh_for_test(min, max)
-        .ser_to_file(&dir.join("orientation_room.mesh"))
-        .unwrap();
+    box_mesh_for_test(min, max).ser_to_file(&dir.join("orientation_room.mesh")).unwrap();
     let panel_ref = RefNo::new(7000, 1);
     let panel = refno_from_e3d(panel_ref);
     let panel_record = ProjectedGeometry {
         record_id: "7000_1".into(),
-        geometry_id: GeometryId::Element {
-            refno: panel_ref.to_string(),
-        },
+        geometry_id: GeometryId::Element { refno: panel_ref.to_string(), },
         source_refno: panel_ref,
         dbnum: 7000,
         source_sesno: 1,
@@ -266,17 +232,10 @@ pub(super) fn rooms(dir: &Path) -> MemoryRoomCalculator {
         tube: None,
     };
     let model = Arc::new(ResidentRoomModel::from_projection(
-        ResidentManifest {
-            form: ResidentForm::Latest,
-            key: "isolated-orientation-room".into(),
-        },
+        ResidentManifest { form: ResidentForm::Latest, key: "isolated-orientation-room".into(), },
         vec![],
         RoomPanelMap {
-            rooms: vec![RoomPanels {
-                room: "7000_2".into(),
-                room_num: "R-orientation".into(),
-                panels: vec![panel],
-            }],
+            rooms: vec![RoomPanels { room: "7000_2".into(), room_num: "R-orientation".into(), panels: vec![panel], }],
             all_panels: std::collections::HashSet::from([panel]),
         },
         &[panel_record],
@@ -294,21 +253,10 @@ fn synthetic_orientation_90_degrees_matches_full_bake_and_keeps_mesh_bytes() {
     let bytes = std::fs::read(&mesh_path).unwrap();
     let store = ModelMemoryStore::default();
     publish(&store, vec![initial.clone()], S, "regen");
-    let moved = move_records(
-        store.records_of_root(ProjectionScope::Current, rf(10)),
-        before,
-        after,
-        S,
-        T,
-        dir.path(),
-    )
+    let moved = move_records(store.records_of_root(ProjectionScope::Current, rf(10)), before, after, S, T, dir.path())
     .unwrap();
     assert_eq!(moved[0].mesh_id, initial.mesh_id);
-    assert_eq!(
-        std::fs::read(&mesh_path).unwrap(),
-        bytes,
-        "rotation must not rewrite the source mesh"
-    );
+    assert_eq!(std::fs::read(&mesh_path).unwrap(), bytes, "rotation must not rewrite the source mesh");
     let oracle = full(after, T, dir.path());
     close(&moved[0], &oracle);
     assert_eq!(
@@ -322,10 +270,7 @@ fn synthetic_orientation_90_degrees_matches_full_bake_and_keeps_mesh_bytes() {
     assert_eq!(receipt.published_via, "transform");
     assert_eq!(receipt.geometry_count, 1);
     assert!(store.root_projection_complete(ProjectionScope::Current, rf(10), dir.path()));
-    close(
-        &store.records_of_root(ProjectionScope::Current, rf(10))[0],
-        &oracle,
-    );
+    close(&store.records_of_root(ProjectionScope::Current, rf(10))[0], &oracle);
 }
 
 #[test]
@@ -335,8 +280,6 @@ fn synthetic_orientation_oblique_delta_uses_tight_vertex_bounds_not_old_aabb() {
     let initial = full(before, S, dir.path());
     let moved = move_records(vec![initial.clone()], before, after, S, T, dir.path()).unwrap();
     close(&moved[0], &full(after, T, dir.path()));
-    // Rotating the OLD world AABB corners is generally too loose; ensure the
-    // fixture distinguishes that shortcut from the real mesh-vertex callback.
     let delta = after.anchor_world() * before.anchor_world().inverse();
     let old = initial.world_bounds;
     let mut corners = Vec::new();
@@ -381,10 +324,7 @@ fn synthetic_orientation_replay_does_not_double_rotate_and_restore_is_a_new_wind
 #[test]
 fn synthetic_orientation_mixed_dimension_change_rejects_transform() {
     let before = State::at(0.);
-    let after = State {
-        degrees: 90.,
-        size: DVec3::new(60., 20., 10.),
-    };
+    let after = State { degrees: 90., size: DVec3::new(60., 20., 10.), };
     let changed = diff(before, after);
     assert_eq!(changed.attributes, vec!["ORI", "XLEN"]);
     assert!(!changed.is_placement_only());
@@ -411,13 +351,7 @@ fn synthetic_orientation_mixed_dimension_change_rejects_transform() {
     let selected = plan_window_roots(
         &roots,
         &[PersistedRoot::from(&roots[0])],
-        &WindowImpact {
-            touched,
-            closure_complete: true,
-            candidates: 1,
-            index_keys: 5,
-            ..Default::default()
-        },
+        &WindowImpact { touched, closure_complete: true, candidates: 1, index_keys: 5,..Default::default() },
     );
     assert_eq!(selected.regen[0].root, rr(10));
     let dir = tempfile::tempdir().unwrap();
@@ -433,29 +367,15 @@ fn synthetic_orientation_missing_mesh_and_stale_baseline_do_not_publish() {
     let store = ModelMemoryStore::default();
     publish(&store, vec![initial.clone()], S, "regen");
     let old_receipt = store.receipt(ProjectionScope::Current, rf(10)).unwrap();
-    assert_eq!(
-        republish_gate(S + 7, S, T),
-        RepublishGate::FallbackBaselineMismatch
-    );
+    assert_eq!(republish_gate(S + 7, S, T), RepublishGate::FallbackBaselineMismatch);
     let mut newer = initial.clone();
     newer.source_sesno = S + 7;
     assert!(move_records(vec![newer], before, after, S, T, dir.path()).is_err());
     std::fs::remove_file(dir.path().join(format!("{}.mesh", initial.mesh_id))).unwrap();
     let result = move_records(vec![initial.clone()], before, after, S, T, dir.path());
-    assert!(
-        result.is_err(),
-        "missing rotated mesh is not a successful increment"
-    );
-    // The harness commits only a successful result, matching production's
-    // all-records-before-publish boundary; this is not a durable worker test.
-    assert_eq!(
-        store.records_of_root(ProjectionScope::Current, rf(10)),
-        vec![initial]
-    );
-    assert_eq!(
-        store.receipt(ProjectionScope::Current, rf(10)).unwrap(),
-        old_receipt
-    );
+    assert!(result.is_err(), "missing rotated mesh is not a successful increment");
+    assert_eq!(store.records_of_root(ProjectionScope::Current, rf(10)), vec![initial]);
+    assert_eq!(store.receipt(ProjectionScope::Current, rf(10)).unwrap(), old_receipt);
 }
 
 #[test]
@@ -464,22 +384,14 @@ fn synthetic_orientation_room_membership_changes_and_matches_full_geometry() {
     let calculator = rooms(dir.path());
     let (before, after) = (State::at(0.), State::at(90.));
     let initial = full(before, S, dir.path());
-    let old_edges = calculator
-        .calculate_for_root(std::slice::from_ref(&initial))
-        .unwrap();
-    assert!(
-        !old_edges.is_empty(),
-        "the original child overlaps the room"
-    );
+    let old_edges = calculator.calculate_for_root(std::slice::from_ref(&initial)).unwrap();
+    assert!(!old_edges.is_empty(), "the original child overlaps the room");
     let moved = move_records(vec![initial], before, after, S, T, dir.path()).unwrap();
     let new_edges = calculator.calculate_for_root(&moved).unwrap();
     let oracle = full(after, T, dir.path());
     let expected = calculator.calculate_for_root(&[oracle]).unwrap();
     assert_eq!(new_edges, expected);
-    assert!(
-        new_edges.is_empty(),
-        "rotation moves the child wholly outside the room"
-    );
+    assert!(new_edges.is_empty(), "rotation moves the child wholly outside the room");
     let restored = move_records(moved, after, before, T, T + 1, dir.path()).unwrap();
     assert_eq!(
         calculator.calculate_for_root(&restored).unwrap(),

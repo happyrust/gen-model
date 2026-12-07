@@ -6,17 +6,13 @@ use aios_core::shape::pdms_shape::PlantMesh;
 use aios_core::{RefnoEnum, get_inst_relate_keys, init_test_surreal};
 use anyhow::anyhow;
 use bevy_transform::prelude::Transform;
-use glam::DMat4;
-use manifold_csg::Manifold;
-use nalgebra::Isometry;
-use parry3d::bounding_volume::Aabb;
+use e3d_model::csg::Manifold;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 /// 与生产 `query_valid_insts` 同一口径：切洞网格 id 是 `{refno.latest()}_{sesno}`。
-/// OCC / manifold 都必须写这个 id，比较与渲染才读得到切洞结果。
 pub(crate) fn design_boolean_mesh_id(refno: &RefnoEnum, sesno: u32) -> String {
     format!("{}_{}", refno.latest(), sesno)
 }
@@ -37,12 +33,6 @@ fn render_catalogue_manifold_result_write(
 }
 
 /// 处理元件库有负实体的布尔运算
-///
-/// # 参数
-///
-/// * `refnos` - 参考号数组
-/// * `replace_exist` - 是否替换已存在的布尔运算结果
-/// * `dir` - 模型文件目录路径
 pub async fn apply_cata_neg_boolean_manifold(
     refnos: &[RefnoEnum],
     replace_exist: bool,
@@ -62,7 +52,7 @@ pub async fn apply_cata_neg_boolean_manifold(
     }
 
     // println!("sql is {}", &sql);
-    let mut response = crate::data_interface::staging::active_data_db()
+    let mut response = aios_core::SUL_DB
         .query(sql)
         .await?
         .check()?;
@@ -99,7 +89,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                     pes
                 );
                 // println!("geom sql is {}", &sql);
-                let mut resp = crate::data_interface::staging::active_data_db()
+                let mut resp = aios_core::SUL_DB
                     .query(&sql)
                     .await?
                     .check()?;
@@ -125,17 +115,14 @@ pub async fn apply_cata_neg_boolean_manifold(
                         continue;
                     };
 
-                    #[cfg(any(feature = "debug_model", feature = "debug_model_no_obj"))]
+                    #[cfg(feature = "debug_model")]
                     println!("正在负实体计算的mesh hash: {}", &pos.id);
 
                     // 网格进不了 manifold（不闭合 / 退化 / 自交）是这块几何自身的
-                    // 确定性毛病，重试多少次都是同一句 NotManifold。抛出去会让整个
-                    // 生成根连撞 MAX_ATTEMPTS 判死，同批其它元素跟着没模型、模型
-                    // 阶段永远不就绪，所以这里只跳过这一件、标 bad_bool 并出声。
                     let pos_manifold = match load_manifold(
                         &dir_clone,
                         &pos.id,
-                        pos.trans.compute_matrix().as_dmat4(),
+                        pos.trans.to_matrix().as_dmat4(),
                         false,
                     ) {
                         Ok(manifold) => manifold,
@@ -179,11 +166,10 @@ pub async fn apply_cata_neg_boolean_manifold(
                             }
                             continue;
                         };
-                        let m = neg_geo.trans.compute_matrix().as_dmat4();
+                        let m = neg_geo.trans.to_matrix().as_dmat4();
                         match load_manifold(&dir_clone, &neg_geo.id, m, true) {
                             Ok(manifold) => neg_manifolds.push(manifold),
                             // 少减一个负实体就是悄悄发一件少切了洞的几何，比整件
-                            // 不切更难发现——所以坏一个负实体就整件跳过。
                             Err(error) => {
                                 println!(
                                     "目录布尔运算跳过: 负实体载入失败（{error:#}），refno: {} geom: {neg}",
@@ -216,7 +202,9 @@ pub async fn apply_cata_neg_boolean_manifold(
                     {
                         let new_id = g.refno.hash_with_another_refno(bg[0]);
                         let final_manifold = subtract_negatives(pos_manifold, &neg_manifolds);
-                        let mesh = manifold_to_plant_mesh(&final_manifold);
+                        let mesh = crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
+                            manifold_to_plant_mesh(&final_manifold),
+                        );
                         // 与设计路径同一条 T025 门：差集为空不落盘、不写 inst_geo，
                         // 标记 bad_bool 出声，禁止空网格顶掉可见几何。
                         if mesh.indices.len() < 3 || mesh.vertices.len() < 3 {
@@ -251,7 +239,6 @@ pub async fn apply_cata_neg_boolean_manifold(
                             // `new_id` is deterministic. A previous attempt may have committed
                             // this statement before a later statement in the batch failed, so a
                             // durable pending retry must update the same row instead of failing
-                            // forever with "record already exists".
                             update_sql.push_str(&render_catalogue_manifold_result_write(
                                 new_id,
                                 &pos.aabb_id,
@@ -259,7 +246,6 @@ pub async fn apply_cata_neg_boolean_manifold(
                                 format!("{}_b", bg[0]),
                             ));
                             // 做成了就把这一件的降级记录销掉：几何换过、目录修过
-                            // 之后清单还挂着旧行，比没有清单更误导人。
                             geom_error::note_success(&g.refno.to_pdms_str()).await;
                             // dbg!(&update_sql);
                         }
@@ -284,21 +270,12 @@ pub async fn apply_cata_neg_boolean_manifold(
             result.map_err(|error| anyhow!("catalogue manifold worker join failed: {error}"))?;
         result?;
     }
-    #[cfg(any(feature = "debug_model", feature = "debug_model_no_obj"))]
+    #[cfg(feature = "debug_model")]
     println!("元件库的负实体计算{:?}完成", refnos);
     Ok(())
 }
 
 /// 对多个实例进行布尔运算
-///
-/// # 参数
-///
-/// * `refnos` - 参考号数组
-/// * `replace_exist` - 是否替换已存在的布尔运算结果
-/// * `dir` - 模型文件目录路径
-///
-/// # 返回值
-///
 /// 返回 `anyhow::Result<()>` 表示布尔运算是否成功
 pub async fn apply_insts_boolean_manifold(
     refnos: &[RefnoEnum],
@@ -314,15 +291,6 @@ pub async fn apply_insts_boolean_manifold(
 }
 
 /// 对实例进行布尔运算
-///
-/// # 参数
-///
-/// * `refnos` - 参考号数组
-/// * `replace_exist` - 是否替换已存在的布尔运算结果
-/// * `dir` - 模型文件目录路径
-///
-/// # 返回值
-///
 /// 返回 `anyhow::Result<()>` 表示布尔运算是否成功
 pub async fn apply_insts_boolean_manifold_single(
     refno: RefnoEnum,
@@ -331,8 +299,6 @@ pub async fn apply_insts_boolean_manifold_single(
     failure_policy: geom_error::GeometryFailurePolicy,
 ) -> anyhow::Result<()> {
     //筛选出来 "Neg", "CataCrossNeg" 的关联
-    //排除不在这个范围内的ngrm geom refno
-    //这里需要截断传进来的参考号数量
     let mut sql = format!(
         r#"
         select
@@ -354,7 +320,7 @@ pub async fn apply_insts_boolean_manifold_single(
     // if !replace_exist {
     //     sql.push_str(" and booled_id != none");
     // }
-    match crate::data_interface::staging::active_data_db()
+    match aios_core::SUL_DB
         .query(&sql)
         .await
     {
@@ -363,8 +329,6 @@ pub async fn apply_insts_boolean_manifold_single(
             match response.take::<Vec<ManiGeoTransQuery>>(0) {
                 Ok(boolean_query) => {
                     // dbg!(&boolean_query);
-                    // 顺序循环里的写回攒批：宽度同样从闸派生（消灭写死的 16），
-                    // 但**不拿许可**——这里没有并发，调用方可能已是持许可的叶子。
                     let chunk = crate::fast_model::concurrency::geometry_gate()
                         .chunk_size(boolean_query.len());
                     //排除有NREV的情况，因为NREV的布尔计算不是很准，还要判断这个NREV的包围盒和实体的包围盒是否差不多大
@@ -377,17 +341,13 @@ pub async fn apply_insts_boolean_manifold_single(
                                 let inst_relate_id = b.refno.to_table_key("inst_relate");
                                 let mut pos_manifolds = vec![];
                                 for (pos_id, pos_t) in b.ts.iter() {
-                                    #[cfg(any(
-                                        feature = "debug_model",
-                                        feature = "debug_model_no_obj"
-                                    ))]
+                                    #[cfg(feature = "debug_model")]
                                     println!("正在负实体计算的mesh hash: {}", &pos_id);
                                     // 与目录路径同一条门：载不进 manifold 的网格是确定性
-                                    // 坏件，抛出去只会把整个生成根拖成死信。
                                     match load_manifold(
                                         &dir_clone,
                                         pos_id,
-                                        pos_t.compute_matrix().as_dmat4(),
+                                        pos_t.to_matrix().as_dmat4(),
                                         false,
                                     ) {
                                         Ok(manifold) => pos_manifolds.push(manifold),
@@ -438,7 +398,7 @@ pub async fn apply_insts_boolean_manifold_single(
                                     ));
                                     continue;
                                 };
-                                let inverse_mat = b.wt.compute_matrix().as_dmat4().inverse();
+                                let inverse_mat = b.wt.to_matrix().as_dmat4().inverse();
                                 let pos_manifold = if pos_manifolds.len() == 1 {
                                     pos_manifolds.pop().expect("len==1")
                                 } else {
@@ -478,13 +438,12 @@ pub async fn apply_insts_boolean_manifold_single(
                                             continue;
                                         };
                                         let m = inverse_mat
-                                            * neg_t.compute_matrix().as_dmat4()
-                                            * trans.compute_matrix().as_dmat4();
+                                            * neg_t.to_matrix().as_dmat4()
+                                            * trans.to_matrix().as_dmat4();
                                         let manifold = match load_manifold(&dir_clone, &id, m, true)
                                         {
                                             Ok(manifold) => manifold,
                                             // 少减一个负实体等于悄悄发一件少切了洞的
-                                            // 几何，比整件不切更难发现——整件跳过。
                                             Err(error) => {
                                                 println!(
                                                     "布尔运算跳过: 负实体载入失败（{error:#}），refno: {} 来自: {neg_refno} geom: {id}",
@@ -527,7 +486,9 @@ pub async fn apply_insts_boolean_manifold_single(
                                         subtract_negatives(pos_manifold, &neg_manifolds);
                                     #[cfg(feature = "debug_model")]
                                     dbg!(final_manifold.num_tri());
-                                    let mesh = manifold_to_plant_mesh(&final_manifold);
+                                    let mesh = crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
+                                        manifold_to_plant_mesh(&final_manifold),
+                                    );
                                     // T025 / ADR-029 决策 3：空差集是失败不是结果——不写盘、
                                     // 不覆盖 booled_id，标记 bad_bool 出声，禁止渲染端悄悄少件。
                                     if mesh.indices.len() < 3 || mesh.vertices.len() < 3 {
@@ -566,8 +527,8 @@ pub async fn apply_insts_boolean_manifold_single(
                                         crate::data_interface::dbnum_state::escape_surql_str(
                                             &mesh_id,
                                         );
-                                    // booled=true 与 OCC 路同形（Spec 019 FR-005）：
-                                    // 两引擎产出的行按 booled 过滤时不得分叉。
+                                    // 写 booled=true（Spec 019 FR-005）：
+                                    // 按 booled 过滤的读方才能取到这一行。
                                     update_sql.push_str(&format!(
                                         "update {} set booled_id='{}', booled=true, insts_flat=[{{geo_hash:'{}'}}];",
                                         &inst_relate_id, mesh_id_literal, mesh_id_literal
@@ -603,7 +564,7 @@ pub async fn apply_insts_boolean_manifold_single(
             return Err(anyhow!(e.to_string()));
         }
     }
-    #[cfg(any(feature = "debug_model", feature = "debug_model_no_obj"))]
+    #[cfg(feature = "debug_model")]
     println!("design的负实体计算{}完成", refno);
     Ok(())
 }
@@ -690,7 +651,7 @@ fn design_boolean_mesh_id_matches_query_valid_insts() {
 
 #[test]
 fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
-    crate::data_interface::staging::replay_safe::validate_statement(
+    crate::data_interface::statement_check::validate_statement(
         "INSERT RELATION INTO geo_relate [{ id: geo_relate:[inst_info:a, inst_geo:b], \
          in: inst_info:a, out: inst_geo:b, geom_refno: pe:c, geo_type: 'Pos' }];",
     )
@@ -704,7 +665,7 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
         .split_once("pub async fn apply_insts_boolean_manifold(")
         .expect("catalogue manifold boundary")
         .0;
-    assert!(catalogue.contains("active_data_db()"), "{catalogue}");
+    assert!(catalogue.contains("SUL_DB"), "{catalogue}");
     assert!(catalogue.contains("execute_model_write("), "{catalogue}");
     assert!(catalogue.contains("join_all(tasks).await"), "{catalogue}");
     assert!(!catalogue.contains("try_join_all(tasks)"), "{catalogue}");
@@ -712,7 +673,7 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
         catalogue.contains("for result in task_results"),
         "{catalogue}"
     );
-    assert!(!catalogue.contains("SUL_DB"), "{catalogue}");
+    assert!(!catalogue.contains("staging::"), "{catalogue}");
     // specs/023：fan-out 宽度与在飞数都来自几何并发闸，写死的 16 不得回流。
     assert!(
         catalogue.contains("concurrency::spawn_gated_leaf(")
@@ -728,9 +689,9 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
         .split_once("fn manifold_io_uses_the_staged_router")
         .expect("design manifold boundary")
         .0;
-    assert!(design.contains("active_data_db()"), "{design}");
+    assert!(design.contains("SUL_DB"), "{design}");
     assert!(design.contains("execute_model_write("), "{design}");
-    assert!(!design.contains("SUL_DB"), "{design}");
+    assert!(!design.contains("staging::"), "{design}");
     // 设计路径的攒批宽度同样从闸派生；它是顺序循环，不得拿许可（防重入死锁）。
     assert!(
         design.contains(".chunk_size(boolean_query.len())"),
@@ -743,7 +704,7 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
     );
     assert!(
         design.contains("subtract_negatives"),
-        "设计布尔必须走 manifold-csg 适配层"
+        "设计布尔必须走 `fast_model::manifold_csg` 适配层"
     );
     assert!(
         !design.contains("ManifoldRust") && !catalogue.contains("ManifoldRust"),
@@ -753,9 +714,6 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
 
 /// T025 / ADR-029 决策 3：空差集是失败不是结果。设计与目录两条生产路径都必须
 /// 在写盘/写库前拦下空网格并标记 `bad_bool`，不得覆盖已有 `booled_id`。
-///
-/// 本测试必须放在 `manifold_io_uses_the_staged_router…` 之后：上面几个源码切片
-/// 断言按「首次出现」切函数体，本测试体里的字面量不能落进它们的切片范围。
 #[test]
 fn empty_difference_is_bad_bool_not_a_silent_swallow() {
     let source = include_str!("manifold_bool.rs");
@@ -775,7 +733,7 @@ fn empty_difference_is_bad_bool_not_a_silent_swallow() {
         "{design}"
     );
     assert!(
-        !design.contains("found_need_occ") && !design.contains("if !success"),
+        !design.contains("if !success"),
         "死代码不得回流"
     );
 
@@ -800,13 +758,7 @@ fn empty_difference_is_bad_bool_not_a_silent_swallow() {
 }
 
 /// 载不进 manifold 的网格必须服从调用入口显式选择的失败策略。
-///
-/// 2026-08-19 现场：BEND `24384/23259` 的正实体报 `manifold3d status: NotManifold`，
 /// 这一句 `?` 出去之后 BRAN `/C-OR-1R345-C` 的 `regen_root` 连撞 5 次到死信，同一
-/// 批里另外 9 个根做完了也没用——`model_ready` 就此永远停在 false。坏几何是确定性
-/// 的，窗口外只跳过这一件并记账；暂存窗口则必须把错误上浮，阻断水位。
-///
-/// 与上面几个切片断言同理，本测试必须放在切片边界之后。
 #[test]
 fn manifold_ingest_failure_has_required_and_best_effort_paths() {
     let source = include_str!("manifold_bool.rs");
@@ -838,7 +790,6 @@ fn manifold_ingest_failure_has_required_and_best_effort_paths() {
             "必需策略错误要保留路径语义: {body}"
         );
         // 控制台那句会滚走。跳过必须同时落一行可查的账，否则「这个件的洞没切」
-        // 事后没有任何查询能说得出来。
         assert!(body.contains("geom_error::note_skip("), "{body}");
         assert!(
             body.contains("BOOL_POS") && body.contains("BOOL_NEG"),
@@ -854,9 +805,6 @@ fn test_json_refno_parse_error() {
     pub(crate) struct TestJson {
         pub refno: RefnoEnum,
         // pub noun: String,
-        // pub wt: Transform,
-        // pub aabb: Aabb,
-        // pub ts: Vec<(String, Transform)>,
         pub neg_ts: Vec<(Transform, Vec<NegInfo>)>,
     }
 
@@ -924,19 +872,3 @@ fn test_json_refno_parse_error() {
     // apply_insts_boolean_manifold_single(refno, false, path).await.unwrap();
 }
 
-#[tokio::test]
-#[ignore = "manual integration: requires the configured Surreal project and mesh files"]
-async fn test_boolean_refno_parse_error() {
-    init_test_surreal().await;
-
-    let refno: RefnoEnum = "17496_172792".into();
-    let path: PathBuf = "assets/meshes".into();
-    apply_insts_boolean_manifold_single(
-        refno,
-        false,
-        path,
-        geom_error::GeometryFailurePolicy::BestEffortFallback,
-    )
-    .await
-    .unwrap();
-}

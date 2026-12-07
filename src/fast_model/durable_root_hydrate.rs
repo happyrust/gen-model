@@ -1,8 +1,6 @@
 //! 把一根已经落在 RocksDB 里的投影按需装回 [`ModelMemoryStore`]。
-//!
 //! 整库初始化与 `/model/generate` 的持久缓存命中都不把根留在内存里（ADR-077 / #146）。
 //! 刚体前移和单元增量只对「本窗口要点名的那几根」回读，读穿（mem）不走这里。
-//! 回读失败或回执对不上本窗基线时，调用方照旧退回整根 regen。
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -37,11 +35,7 @@ const MAX_PAGES: usize = 64;
 
 /// 本窗口要尝试装回的一根，以及它这一窗的基线 S / 目标 T。
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RepublishRoot {
-    pub root: RefNo,
-    pub baseline_sesno: u32,
-    pub target_sesno: u32,
-}
+pub(crate) struct RepublishRoot { pub root: RefNo, pub baseline_sesno: u32, pub target_sesno: u32, }
 
 /// 从库上读回来、还没装进内存的一根。
 #[derive(Debug, Clone)]
@@ -57,9 +51,7 @@ struct Slot {
     outcomes: HashMap<RefNo, Result<(), String>>,
 }
 
-thread_local! {
-    static SLOT: RefCell<Option<Slot>> = const { RefCell::new(None) };
-}
+thread_local! { static SLOT: RefCell<Option<Slot>> = const { RefCell::new(None) }; }
 
 /// 把本窗口已经读好的根挂到当前线程。执行体在同一线程里装入内存。
 pub(crate) struct HydrateGuard;
@@ -67,10 +59,7 @@ pub(crate) struct HydrateGuard;
 impl HydrateGuard {
     pub(crate) fn arm(images: HashMap<RefNo, Result<DurableRootImage, String>>) -> Self {
         SLOT.with(|slot| {
-            *slot.borrow_mut() = Some(Slot {
-                images,
-                outcomes: HashMap::new(),
-            });
+            *slot.borrow_mut() = Some(Slot { images, outcomes: HashMap::new(), });
         });
         Self
     }
@@ -90,9 +79,7 @@ pub(crate) fn enabled() -> bool {
     )
 }
 
-pub(crate) fn enabled_for(durable: bool, read_through: bool) -> bool {
-    durable && !read_through
-}
+pub(crate) fn enabled_for(durable: bool, read_through: bool) -> bool { durable && !read_through }
 
 /// 投影仍不完整时，执行体要用的那句回退原因。没武装（读穿 / mem / 测试直接调执行体）保持原句。
 pub(crate) fn incomplete_reason(root: RefNo) -> String {
@@ -115,15 +102,14 @@ pub(crate) fn incomplete_reason(root: RefNo) -> String {
 }
 
 /// 把武装好的根装进 `store`。没武装则什么都不做（读穿路径）。
-pub(crate) fn install_armed(
-    store: &ModelMemoryStore,
-    mesh_dir: &Path,
-    specs: &[RepublishRoot],
-) {
+pub(crate) fn install_armed(store: &ModelMemoryStore, mesh_dir: &Path, specs: &[RepublishRoot]) {
     let armed = SLOT.with(|slot| slot.borrow().is_some());
     if !armed {
         return;
     }
+    // 同库批量预热在读库前拍下的是同一个 `observed_epoch`；前一根 `restore_root` 自己经
+    // `state.insert` 推进了该库的 `commit_epochs`，这里按库记住 `(起点纪元, 本批推进后的当前纪元)`，
+    let mut self_advanced: HashMap<u32, (u64, u64)> = HashMap::new();
     for spec in specs {
         let image = SLOT.with(|slot| {
             slot.borrow_mut()
@@ -135,7 +121,7 @@ pub(crate) fn install_armed(
         };
         let outcome = match image {
             Err(error) => Err(error),
-            Ok(image) => install_one(store, mesh_dir, spec, image),
+            Ok(image) => install_one(store, mesh_dir, spec, image, &mut self_advanced),
         };
         SLOT.with(|slot| {
             if let Some(slot) = slot.borrow_mut().as_mut() {
@@ -150,24 +136,29 @@ fn install_one(
     mesh_dir: &Path,
     spec: &RepublishRoot,
     image: DurableRootImage,
+    self_advanced: &mut HashMap<u32, (u64, u64)>,
 ) -> Result<(), String> {
     if let Some(reason) = rejection(&image, spec.root, mesh_dir, spec.baseline_sesno, spec.target_sesno)
     {
         return Err(reason);
     }
     let dbnum = spec.root.dbno();
-    let installed = store.restore_root(
+    let expected_epoch = match self_advanced.get(&dbnum).copied() {
+        Some((base_epoch, current_epoch)) if base_epoch == image.observed_epoch => current_epoch,
+        _ => image.observed_epoch,
+    };
+    let Some(new_epoch) = store.restore_root(
         spec.root,
         image.records,
         image.receipt,
-        image.observed_epoch,
-    );
-    if !installed {
+        expected_epoch,
+    ) else {
         return Err(format!(
             "durable hydrate failed: projection epoch changed while reading root {} (dbnum {dbnum})",
             spec.root
         ));
-    }
+    };
+    self_advanced.insert(dbnum, (image.observed_epoch, new_epoch));
     Ok(())
 }
 
@@ -180,9 +171,7 @@ pub(crate) fn rejection(
     target_sesno: u32,
 ) -> Option<String> {
     if image.records.is_empty() {
-        return Some(format!(
-            "durable hydrate failed: no durable geometry rows for root {root}"
-        ));
+        return Some(format!("durable hydrate failed: no durable geometry rows for root {root}"));
     }
     if image.receipt.geometry_count != image.records.len() {
         return Some(format!(
@@ -205,10 +194,7 @@ pub(crate) fn rejection(
         .iter()
         .find(|record| !record.ancestors.contains(&packed))
     {
-        return Some(format!(
-            "durable hydrate failed: record {} is not under root {root}",
-            record.record_id
-        ));
+        return Some(format!("durable hydrate failed: record {} is not under root {root}", record.record_id));
     }
     if let Some(record) = image
         .records
@@ -254,8 +240,7 @@ pub(crate) fn image_from_records(
     let source_sesno = records
         .iter()
         .map(|record| record.source_sesno)
-        .max()
-        .unwrap_or(0);
+        .max().unwrap_or(0);
     if source_sesno == 0 {
         return Err("durable hydrate failed: durable rows have no model_sesno".to_string());
     }
@@ -267,6 +252,7 @@ pub(crate) fn image_from_records(
             model_target: None,
             manifest_hash,
             geometry_count: records.len(),
+            published_line_count: 0,
             published_via: HYDRATED_VIA.to_string(),
             room: None,
         },
@@ -276,9 +262,7 @@ pub(crate) fn image_from_records(
 }
 
 /// 生产入口：只读这几根。整库失败时每根都带同一句可区分的原因，不把连接串写进回退理由。
-pub(crate) async fn load_for_republish(
-    roots: &[RefNo],
-) -> HashMap<RefNo, Result<DurableRootImage, String>> {
+pub(crate) async fn load_for_republish(roots: &[RefNo]) -> HashMap<RefNo, Result<DurableRootImage, String>> {
     if roots.is_empty() {
         return HashMap::new();
     }
@@ -320,11 +304,7 @@ pub(crate) async fn load_on(
     Ok(out)
 }
 
-async fn load_root(
-    db: &Surreal<Any>,
-    root: RefNo,
-    observed_epoch: u64,
-) -> Result<DurableRootImage, String> {
+async fn load_root(db: &Surreal<Any>, root: RefNo, observed_epoch: u64) -> Result<DurableRootImage, String> {
     let root_enum = refno_from_e3d(root);
     let insts = read_table(db, root_enum, Table::Inst)
         .await
@@ -352,10 +332,7 @@ async fn load_root(
         } = &mut record.shape
         {
             let Some(found) = bounds.get(&record.mesh_id).copied() else {
-                return Err(format!(
-                    "durable hydrate failed: canonical mesh {} has no local bounds",
-                    record.mesh_id
-                ));
+                return Err(format!("durable hydrate failed: canonical mesh {} has no local bounds", record.mesh_id));
             };
             *local_bounds = found;
         }
@@ -363,8 +340,13 @@ async fn load_root(
     for row in tubes {
         records.push(decode_tube(&row).map_err(|error| format!("durable hydrate failed: {error}"))?);
     }
+    let line_count = super::line_rows::durable_scope_line_count(db, root)
+        .await
+        .map_err(|error| format!("durable hydrate failed: {}", public_db_error(&error)))?;
     dedupe_records(&mut records);
-    image_from_records(records, observed_epoch)
+    let mut image = image_from_records(records, observed_epoch)?;
+    image.receipt.published_line_count = line_count;
+    Ok(image)
 }
 
 fn dedupe_records(records: &mut Vec<ProjectedGeometry>) {
@@ -398,11 +380,7 @@ impl Table {
     }
 }
 
-async fn read_table(
-    db: &Surreal<Any>,
-    root: RefnoEnum,
-    table: Table,
-) -> anyhow::Result<Vec<Value>> {
+async fn read_table(db: &Surreal<Any>, root: RefnoEnum, table: Table) -> anyhow::Result<Vec<Value>> {
     let packed = root.refno().0;
     let owner = root.to_pe_key();
     let mut cursor: Option<Thing> = None;
@@ -413,11 +391,7 @@ async fn read_table(
             .first()
             .map(|row| &row.rid);
         if let (Some(cursor), Some(first)) = (cursor.as_ref(), advanced) {
-            anyhow::ensure!(
-                first > cursor,
-                "durable {} page of {root} did not move past its cursor",
-                table.name()
-            );
+            anyhow::ensure!(first > cursor, "durable {} page of {root} did not move past its cursor", table.name());
         }
         let full = page.len() == PAGE_ROWS;
         if let Some(last) = page.last() {
@@ -495,9 +469,7 @@ fn page_sql(table: Table, packed: u64, owner: &str, cursor: Option<&str>) -> Str
     let by_anc = format!(
         "SELECT {projection} FROM {name} WHERE anc CONTAINS {packed}{cursor} AND {geometry}"
     );
-    let by_owner = format!(
-        "SELECT {projection} FROM {name} WHERE in = {owner}{cursor} AND {geometry}"
-    );
+    let by_owner = format!("SELECT {projection} FROM {name} WHERE in = {owner}{cursor} AND {geometry}");
     format!(
         "SELECT record_order AS rid, {{ {object} }} AS row \
          FROM array::union(({by_anc} LIMIT {PAGE_ROWS}), ({by_owner} LIMIT {PAGE_ROWS})) \
@@ -539,13 +511,10 @@ fn decode_inst(row: &Value) -> anyhow::Result<(ProjectedGeometry, Option<String>
         let local = insts
             .first()
             .and_then(|inst| inst.get("transform"))
-            .map(matrix_from_value)
-            .transpose()?
-            .unwrap_or(DMat4::IDENTITY);
+            .map(matrix_from_value).transpose()?.unwrap_or(DMat4::IDENTITY);
         (
             ProjectedShape::Canonical {
                 // 库上不存图元键。刚体前移与 `/model/records` 只用本地变换和网格文件；
-                // 键只进内存清单，下一次整根 regen 会换上真键。
                 key: PrimitiveMeshKey::CylinderV3 { segments: 32 },
                 local_transform: local,
                 local_bounds: [[0.0; 3], [0.0; 3]],
@@ -557,9 +526,7 @@ fn decode_inst(row: &Value) -> anyhow::Result<(ProjectedGeometry, Option<String>
     Ok((
         ProjectedGeometry {
             record_id,
-            geometry_id: GeometryId::Element {
-                refno: source.to_string(),
-            },
+            geometry_id: GeometryId::Element { refno: source.to_string(), },
             source_refno: source,
             dbnum,
             source_sesno,
@@ -579,14 +546,8 @@ fn decode_tube(row: &Value) -> anyhow::Result<ProjectedGeometry> {
     let source = parse_refno(&field_id(row, "source")?)?;
     let from = parse_refno(&field_id(row, "tube_from")?)?;
     let to = parse_refno(&field_id(row, "tube_to")?)?;
-    let route_ordinal = row
-        .get("tube_ordinal")
-        .and_then(json_u32)
-        .unwrap_or(0);
-    let invalid = row
-        .get("tube_invalid")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let route_ordinal = row.get("tube_ordinal").and_then(json_u32).unwrap_or(0);
+    let invalid = row.get("tube_invalid").and_then(Value::as_bool).unwrap_or(false);
     let geometry_id = GeometryId::ImpliedTube {
         container_refno: source.to_string(),
         route_ordinal,
@@ -607,19 +568,11 @@ fn decode_tube(row: &Value) -> anyhow::Result<ProjectedGeometry> {
         world_bounds: field_bounds(row, "aabb_d")?,
         ancestors: field_anc(row)?,
         shape: ProjectedShape::Baked,
-        tube: Some(ProjectedTube {
-            route_ordinal,
-            from,
-            to,
-            invalid,
-        }),
+        tube: Some(ProjectedTube { route_ordinal, from, to, invalid, }),
     })
 }
 
-async fn local_bounds_of(
-    db: &Surreal<Any>,
-    mesh_ids: &[String],
-) -> anyhow::Result<HashMap<String, [[f32; 3]; 2]>> {
+async fn local_bounds_of(db: &Surreal<Any>, mesh_ids: &[String]) -> anyhow::Result<HashMap<String, [[f32; 3]; 2]>> {
     let mut out = HashMap::new();
     let mut unique = Vec::new();
     for mesh_id in mesh_ids {
@@ -706,25 +659,15 @@ fn vec3(value: &Value) -> Option<[f32; 3]> {
     if values.len() < 3 {
         return None;
     }
-    Some([
-        values[0].as_f64()? as f32,
-        values[1].as_f64()? as f32,
-        values[2].as_f64()? as f32,
-    ])
+    Some([values[0].as_f64()? as f32, values[1].as_f64()? as f32, values[2].as_f64()? as f32,])
 }
 
 fn matrix_from_value(value: &Value) -> anyhow::Result<DMat4> {
     let translation = vec3(value.get("translation").context("transform has no translation")?)
         .context("transform translation")?;
-    let rotation = value
-        .get("rotation")
-        .and_then(Value::as_array)
-        .context("transform has no rotation")?;
+    let rotation = value.get("rotation").and_then(Value::as_array).context("transform has no rotation")?;
     anyhow::ensure!(rotation.len() >= 4, "transform rotation is short");
-    let scale = value
-        .get("scale")
-        .and_then(vec3)
-        .unwrap_or([1.0, 1.0, 1.0]);
+    let scale = value.get("scale").and_then(vec3).unwrap_or([1.0, 1.0, 1.0]);
     let scale = if scale == [0.0, 0.0, 0.0] {
         [1.0, 1.0, 1.0]
     } else {
@@ -740,11 +683,7 @@ fn matrix_from_value(value: &Value) -> anyhow::Result<DMat4> {
     Ok(DMat4::from_scale_rotation_translation(
         DVec3::new(scale[0] as f64, scale[1] as f64, scale[2] as f64),
         rotation,
-        DVec3::new(
-            translation[0] as f64,
-            translation[1] as f64,
-            translation[2] as f64,
-        ),
+        DVec3::new(translation[0] as f64, translation[1] as f64, translation[2] as f64),
     ))
 }
 
@@ -799,17 +738,13 @@ mod tests {
     use glam::DMat4;
     use std::path::PathBuf;
 
-    fn root() -> RefNo {
-        RefNo::new(24384, 10)
-    }
+    fn root() -> RefNo { RefNo::new(24384, 10) }
 
     fn record(mesh: &str, sesno: u32) -> ProjectedGeometry {
         let source = RefNo::new(24384, 11);
         ProjectedGeometry {
             record_id: "24384_11".into(),
-            geometry_id: GeometryId::Element {
-                refno: source.to_string(),
-            },
+            geometry_id: GeometryId::Element { refno: source.to_string(), },
             source_refno: source,
             dbnum: 8000,
             source_sesno: sesno,
@@ -830,6 +765,7 @@ mod tests {
                 model_target: None,
                 manifest_hash: "test".into(),
                 geometry_count: count,
+                published_line_count: 0,
                 published_via: HYDRATED_VIA.into(),
                 room: None,
             },
@@ -866,11 +802,7 @@ mod tests {
         install_armed(
             &store,
             &dir,
-            &[RepublishRoot {
-                root: root(),
-                baseline_sesno: 41,
-                target_sesno: 42,
-            }],
+            &[RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, }],
         );
         assert_eq!(incomplete_reason(root()), "projection incomplete");
         assert!(store.receipt(super::super::model_memory_store::ProjectionScope::Current, root()).is_none());
@@ -880,37 +812,19 @@ mod tests {
     fn a_failed_read_and_a_receipt_mismatch_are_distinct_fallbacks() {
         let store = ModelMemoryStore::default();
         let dir = mesh_dir();
-        let spec = RepublishRoot {
-            root: root(),
-            baseline_sesno: 41,
-            target_sesno: 42,
-        };
-        let _guard = HydrateGuard::arm(HashMap::from([(
-            root(),
-            Err("durable hydrate failed: boom".into()),
-        )]));
+        let spec = RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, };
+        let _guard = HydrateGuard::arm(HashMap::from([(root(), Err("durable hydrate failed: boom".into()))]));
         install_armed(&store, &dir, &[spec]);
-        assert_eq!(
-            incomplete_reason(root()),
-            "durable hydrate failed: boom"
-        );
+        assert_eq!(incomplete_reason(root()), "durable hydrate failed: boom");
         drop(_guard);
-
         let mismatched = image(vec![record("mesh_a", 50)], 50, 1, 0);
         let reason = rejection(&mismatched, root(), &dir, 41, 42).unwrap();
-        assert!(
-            reason.starts_with("durable receipt mismatch:"),
-            "{reason}"
-        );
+        assert!(reason.starts_with("durable receipt mismatch:"), "{reason}");
         assert!(reason.contains("sesno 50"));
         assert!(reason.contains("baseline 41"));
-
         let counted = image(vec![record("mesh_a", 41)], 41, 9, 0);
         let reason = rejection(&counted, root(), &dir, 41, 42).unwrap();
-        assert!(
-            reason.contains("durable receipt mismatch:") && reason.contains("expects 9"),
-            "{reason}"
-        );
+        assert!(reason.contains("durable receipt mismatch:") && reason.contains("expects 9"), "{reason}");
     }
 
     #[test]
@@ -924,47 +838,131 @@ mod tests {
         install_armed(
             &store,
             &dir,
-            &[RepublishRoot {
-                root: root(),
-                baseline_sesno: 41,
-                target_sesno: 42,
-            }],
+            &[RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, }],
         );
         assert!(
-            store.root_projection_complete(
-                super::super::model_memory_store::ProjectionScope::Current,
-                root(),
-                &dir
-            ),
+            store.root_projection_complete(super::super::model_memory_store::ProjectionScope::Current, root(), &dir),
             "installed root must satisfy the cheap-path precondition"
         );
         drop(_guard);
-
         let store = ModelMemoryStore::default();
         let missing = image(vec![record("mesh_missing", 41)], 41, 1, 0);
         let reason = rejection(&missing, root(), &dir, 41, 42).unwrap();
-        assert!(
-            reason.contains("durable hydrate failed:") && reason.contains("mesh mesh_missing missing"),
-            "{reason}"
-        );
-
+        assert!(reason.contains("durable hydrate failed:") && reason.contains("mesh mesh_missing missing"), "{reason}");
         let stale = image(vec![record("mesh_a", 41)], 41, 1, 9);
         let _guard = HydrateGuard::arm(HashMap::from([(root(), Ok(stale))]));
         install_armed(
             &store,
             &dir,
-            &[RepublishRoot {
-                root: root(),
-                baseline_sesno: 41,
-                target_sesno: 42,
-            }],
+            &[RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, }],
         );
         let reason = incomplete_reason(root());
-        assert!(
-            reason.contains("durable hydrate failed:") && reason.contains("projection epoch"),
-            "{reason}"
-        );
+        assert!(reason.contains("durable hydrate failed:") && reason.contains("projection epoch"), "{reason}");
         assert!(store.receipt(super::super::model_memory_store::ProjectionScope::Current, root()).is_none());
+    }
+
+    #[test]
+    fn multiple_roots_in_same_dbnum_install_together_without_self_invalidating_epoch() {
+        let store = ModelMemoryStore::default();
+        let dir = mesh_dir();
+        std::fs::write(dir.join("mesh_a.mesh"), b"mesh").unwrap();
+        let outer = RefNo::new(24384, 100);
+        let inner = RefNo::new(24384, 101);
+        let peer = RefNo::new(24384, 102);
+        let outer_only = ProjectedGeometry {
+            record_id: "24384_200".into(),
+            geometry_id: GeometryId::Element { refno: "24384/200".into(), },
+            source_refno: RefNo::new(24384, 200),
+            ancestors: vec![packed_refno(RefNo::new(24384, 200)), packed_refno(outer)],
+            ..record("mesh_a", 1923)
+        };
+        let shared_pane = ProjectedGeometry {
+            record_id: "24384_201".into(),
+            geometry_id: GeometryId::Element { refno: "24384/201".into(), },
+            source_refno: RefNo::new(24384, 201),
+            ancestors: vec![packed_refno(RefNo::new(24384, 201)), packed_refno(inner), packed_refno(outer),],
+            ..record("mesh_a", 1923)
+        };
+        let peer_box = ProjectedGeometry {
+            record_id: "24384_202".into(),
+            geometry_id: GeometryId::Element { refno: "24384/202".into(), },
+            source_refno: RefNo::new(24384, 202),
+            ancestors: vec![packed_refno(RefNo::new(24384, 202)), packed_refno(peer)],
+            ..record("mesh_a", 1923)
+        };
+        let observed = store.commit_epoch(8000);
+        let images = HashMap::from([
+            (outer, Ok(image(vec![outer_only, shared_pane.clone()], 1923, 2, observed))),
+            (inner, Ok(image(vec![shared_pane], 1923, 1, observed))),
+            (peer, Ok(image(vec![peer_box], 1923, 1, observed))),
+        ]);
+        let specs = [
+            RepublishRoot { root: outer, baseline_sesno: 1923, target_sesno: 1925 },
+            RepublishRoot { root: inner, baseline_sesno: 1923, target_sesno: 1925 },
+            RepublishRoot { root: peer, baseline_sesno: 1923, target_sesno: 1925 },
+        ];
+        let _guard = HydrateGuard::arm(images);
+        install_armed(&store, &dir, &specs);
+        for r in [outer, inner, peer] {
+            assert!(
+                store.root_projection_complete(super::super::model_memory_store::ProjectionScope::Current, r, &dir),
+                "同库批量装回的根 {r} 必须全部装进内存投影，不能被前一根自己的装入抬纪元挡掉"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_commit_still_rejects_stale_batch_images() {
+        let store = ModelMemoryStore::default();
+        let dir = mesh_dir();
+        std::fs::write(dir.join("mesh_a.mesh"), b"mesh").unwrap();
+        let root_a = RefNo::new(24384, 300);
+        let root_b = RefNo::new(24384, 301);
+        let rec_a = ProjectedGeometry {
+            record_id: "24384_310".into(),
+            geometry_id: GeometryId::Element { refno: "24384/310".into() },
+            source_refno: RefNo::new(24384, 310),
+            ancestors: vec![packed_refno(RefNo::new(24384, 310)), packed_refno(root_a)],
+            ..record("mesh_a", 41)
+        };
+        let rec_b = ProjectedGeometry {
+            record_id: "24384_311".into(),
+            geometry_id: GeometryId::Element { refno: "24384/311".into() },
+            source_refno: RefNo::new(24384, 311),
+            ancestors: vec![packed_refno(RefNo::new(24384, 311)), packed_refno(root_b)],
+            ..record("mesh_a", 41)
+        };
+        let stale_epoch = store.commit_epoch(8000);
+        let external = ProjectedGeometry {
+            record_id: "24384_399".into(),
+            geometry_id: GeometryId::Element { refno: "24384/399".into() },
+            source_refno: RefNo::new(24384, 399),
+            ancestors: vec![packed_refno(RefNo::new(24384, 399))],
+            ..record("mesh_a", 42)
+        };
+        store.commit(
+            super::super::model_memory_store::ProjectionScope::Current,
+            vec![super::super::model_memory_store::ProjectionCommit { upserts: vec![external],..Default::default() }],
+        );
+        let fresh_epoch = store.commit_epoch(8000);
+        assert_ne!(stale_epoch, fresh_epoch);
+        let _guard = HydrateGuard::arm(HashMap::from([
+            (root_a, Ok(image(vec![rec_a], 41, 1, stale_epoch))),
+            (root_b, Ok(image(vec![rec_b], 41, 1, fresh_epoch))),
+        ]));
+        install_armed(
+            &store,
+            &dir,
+            &[
+                RepublishRoot { root: root_a, baseline_sesno: 41, target_sesno: 42 },
+                RepublishRoot { root: root_b, baseline_sesno: 41, target_sesno: 42 },
+            ],
+        );
+        assert!(incomplete_reason(root_a).contains("projection epoch"), "外部真实提交之前读出的陈旧镜像仍必须被拒绝");
+        assert!(
+            store.root_projection_complete(super::super::model_memory_store::ProjectionScope::Current, root_b, &dir),
+            "外部提交之后读出的新镜像照常装入"
+        );
     }
 
     #[test]
@@ -979,19 +977,15 @@ mod tests {
     async fn durable_rows_round_trip_into_a_projection_image() {
         use super::super::e3d_model_service::transform_value;
         use super::super::model_db_adapter::{render_records, WriteMode};
-
         let db = surrealdb::engine::any::connect("mem://")
-            .await
-            .expect("mem");
+            .await.expect("mem");
         db.use_ns("hydrate").use_db("hydrate").await.expect("ns");
         let root = RefNo::new(24384, 100);
         let baked_source = RefNo::new(24384, 101);
         let canonical_source = RefNo::new(24384, 102);
         let baked = ProjectedGeometry {
             record_id: "24384_101".into(),
-            geometry_id: GeometryId::Element {
-                refno: baked_source.to_string(),
-            },
+            geometry_id: GeometryId::Element { refno: baked_source.to_string(), },
             source_refno: baked_source,
             dbnum: 8000,
             source_sesno: 40,
@@ -1005,9 +999,7 @@ mod tests {
         };
         let canonical = ProjectedGeometry {
             record_id: "24384_102".into(),
-            geometry_id: GeometryId::Element {
-                refno: canonical_source.to_string(),
-            },
+            geometry_id: GeometryId::Element { refno: canonical_source.to_string(), },
             source_refno: canonical_source,
             dbnum: 8000,
             source_sesno: 42,
@@ -1023,13 +1015,12 @@ mod tests {
             },
             tube: None,
         };
-        let sql = render_records(&[baked.clone(), canonical.clone()], WriteMode::Initial)
-            .expect("render");
+        let sql = render_records(&[baked.clone(), canonical.clone()], WriteMode::Initial).expect("render");
         db.query(&sql).await.expect("write").check().expect("write ok");
-
         let loaded = load_root(&db, root, 0).await.expect("load");
         assert_eq!(loaded.receipt.source_sesno, 42);
         assert_eq!(loaded.receipt.geometry_count, 2);
+        assert_eq!(loaded.receipt.published_line_count, 0);
         assert_eq!(loaded.receipt.published_via, HYDRATED_VIA);
         assert!(loaded.receipt.model_target.is_none());
         let mut by_id = loaded
@@ -1044,10 +1035,7 @@ mod tests {
         assert_eq!(baked_back.world_bounds, baked.world_bounds);
         assert_eq!(baked_back.ancestors, baked.ancestors);
         assert!(matches!(baked_back.shape, ProjectedShape::Baked));
-        assert_eq!(
-            transform_value(baked_back.world_transform),
-            transform_value(baked.world_transform)
-        );
+        assert_eq!(transform_value(baked_back.world_transform), transform_value(baked.world_transform));
         let canonical_back = by_id.remove("24384_102").expect("canonical");
         assert_eq!(canonical_back.noun, "BOX");
         assert_eq!(canonical_back.mesh_id, "123456789");
@@ -1066,5 +1054,25 @@ mod tests {
             }
             ProjectedShape::Baked => panic!("canonical row came back baked"),
         }
+
+        let line = super::super::model_memory_store::ProjectedLine {
+            record_id: "mark_24384_100".into(),
+            root,
+            source_refno: root,
+            dbnum: 8000,
+            source_sesno: 42,
+            noun: "AIDLIN".into(),
+            name: None,
+            kind: super::super::e3d_mesh_store::LineKind::DraftingAid,
+            line_id: "line_durable_fixture".into(),
+            segment_offset: 0,
+            segment_count: 1,
+            world_bounds: [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            ancestors: vec![packed_refno(root)],
+        };
+        let line_sql = super::super::line_rows::render_rows(root, 42, &[line]);
+        db.query(&line_sql).await.expect("write model_line").check().expect("write model_line ok");
+        let loaded_with_line = load_root(&db, root, 0).await.expect("load with line");
+        assert_eq!(loaded_with_line.receipt.published_line_count, 1);
     }
 }

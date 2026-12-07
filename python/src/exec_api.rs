@@ -68,10 +68,14 @@ const MAX_MODEL_RECORDS_ROOTS: usize = 64;
 
 /// 复刻 `on_demand_model::root_failure_is_retryable`（原函数与 `RESIDENT_MODEL_UPDATING` 为 `pub(crate)`）：
 /// 按领域错误类型判断根失败是否适合重试。
-fn root_failure_is_retryable(error: &anyhow::Error) -> bool {
-    use aios_database::data_interface::batch_scheduler::{DbnumIngestState, dbnum_ingest_state};
+fn root_failure_is_retryable(
+    increment: &aios_database::data_interface::increment_host::IncrementHost,
+    error: &anyhow::Error,
+) -> bool {
     use aios_database::data_interface::direct_store::DirectStoreError;
-    use aios_database::data_interface::initialization_phase::InitializationNotReady;
+    use aios_database::data_interface::increment_host::{
+        DbnumIngestState, InitializationNotReady,
+    };
     use aios_database::data_interface::on_demand_model::{
         ModelGenerationInProgress, ModelStaleAfterGeneration,
     };
@@ -93,9 +97,10 @@ fn root_failure_is_retryable(error: &anyhow::Error) -> bool {
             text.starts_with("RESIDENT_MODEL_UPDATING")
                 || match cause.downcast_ref::<DirectStoreError>() {
                     Some(DirectStoreError::Session { .. }) => true,
-                    Some(DirectStoreError::NoFileForDbnum { dbnum }) => {
-                        !matches!(dbnum_ingest_state(*dbnum as u32), DbnumIngestState::Settled)
-                    }
+                    Some(DirectStoreError::NoFileForDbnum { dbnum }) => !matches!(
+                        increment.dbnum_ingest_state(*dbnum as u32),
+                        DbnumIngestState::Settled
+                    ),
                     _ => false,
                 }
                 // `e3d_io::DbElementError::Open { .. }` 在 Display 中固定格式化为 `open <path>: <detail>`
@@ -389,7 +394,11 @@ pub fn full_init(
             }
             // 同上：配置里的 `watch_dbnums` 在这条路上一样生效，testbed / live A/B
             // 走的正是它，不能只让二进制路径听见这句。
-            if let Some(notice) = aios_database::data_interface::watch_scope::mode_notice() {
+            if let Some(notice) = aios_database::data_interface::increment_host::WatchPolicy::from_config(
+                aios_database::options::watch_dbnums(),
+            )
+            .mode_notice()
+            {
                 eprintln!("*** {notice} ***");
             }
             // 同上：`model_incremental_types` 把模型增量圈到指定类型的生成根，名单外的
@@ -446,13 +455,15 @@ pub fn full_init(
             aios_database::data_interface::increment_pipeline::selfcheck_surreal_functions()
                 .await
                 .context("SurrealDB 自定义函数自检失败")?;
-            let migrated = aios_database::data_interface::dbnum_state::DbnumState::
-                ensure_increment_state_storage()
+            let migrated = aios_database::data_interface::dbnum_state::ensure_increment_state_storage(&[])
             .await?;
             println!("增量状态表检查完成（兼容检查 {migrated} 个旧 DBNUM 水位）");
             aios_database::versioned_db::database::retire_dbnum_event()
                 .await
                 .context("移除废弃 update_dbnum_event 失败")?;
+
+            // 先构建进程级 manager（监控目录解析 + IncrementHost，与房间模型无关）。
+            let mgr = crate::db_api::manager().await?;
 
             // 4. inst_relate 索引 + 自愈回填/清扫（run_cli 同款：失败不阻断，出声）。
             if let Err(error) =
@@ -465,16 +476,14 @@ pub fn full_init(
             {
                 eprintln!("inst_relate anc/dbnum 回填失败: {error}");
             }
-            if let Err(error) = aios_database::fast_model::pdms_inst::sweep_inst_relate_flat().await
+            if let Err(error) =
+                aios_database::fast_model::pdms_inst::sweep_inst_relate_flat(&mgr.increment).await
             {
                 eprintln!("inst_relate 平表副本清扫失败: {error}");
             }
 
             // 4b. 恢复持久化队列暂停标志（与 run_cli 1220 行同口径：失败只告警不阻断）。
-            match aios_database::data_interface::batch_scheduler::BatchScheduler::global()
-                .restore_persisted_pause()
-                .await
-            {
+            match mgr.increment.restore_persisted_pause().await {
                 Ok(true) => println!("队列处于暂停状态（重启前设置），已同步到本进程调度器"),
                 Ok(false) => {}
                 Err(error) => {
@@ -506,13 +515,9 @@ pub fn full_init(
                 }
             }
 
-            // 5. manager（监控目录解析；后续 enqueue / drain / 生成都用它）。与 run_cli 同序排在房间之前：
-            //    它不依赖房间模型，失败重试时不必把房间模型再建一遍。
-            crate::db_api::manager().await?;
-
             // 6. 空间树 + 常驻房间参照模型（与 run_cli 1282 行同序：内部含 load_project_tree_verified +
             //    spawn_spatial_revalidator + initialize_resident_rooms_at_startup，后者可能按需重算房间边、写库）。
-            aios_database::attach_room_resident_prepared().await;
+            aios_database::attach_room_resident_prepared(&mgr.increment).await;
             anyhow::Ok(())
         })
     })
@@ -633,19 +638,19 @@ pub fn execute_manual(
                 use aios_database::data_interface::batch_worker::drain_queue_until_empty;
 
                 let mgr = crate::db_api::manager().await?;
-                let scheduler =
-                    aios_database::data_interface::batch_scheduler::BatchScheduler::global();
-                scheduler.restore_persisted_pause().await?;
-                if scheduler.is_paused() {
+                mgr.increment.restore_persisted_pause().await?;
+                if mgr.increment.is_paused() {
                     anyhow::bail!(
                         "队列处于持久化暂停状态，先调用 aios_db.incr.queue_resume() 解除"
                     );
                 }
                 if aios_database::options::data_face().is_read_through() {
                     // 读透形态绝不制造数据批次、不推 applied_sesno（同 `sweep_watch_dirs` 的形态门）。
-                    scheduler.arm_auto_work();
-                    aios_database::data_interface::startup_reconcile::reconcile_model_coverage_at_startup()
-                        .await;
+                    mgr.increment.arm_auto_work();
+                    aios_database::data_interface::startup_reconcile::reconcile_model_coverage_at_startup(
+                        &mgr.increment,
+                    )
+                    .await;
                     let attribute_cache =
                         match crate::db_api::refresh_element_attributes_if_open().await {
                             None => Value::Null,
@@ -654,10 +659,7 @@ pub fn execute_manual(
                         };
                     let drained = drain_queue_until_empty(mgr).await;
                     let (default_project, default_mdb) = crate::db_api::current_identity();
-                    let coverage = aios_database::data_interface::initialization_phase::
-                        InitializationCoordinator::global()
-                        .snapshot()
-                        .startup;
+                    let coverage = mgr.increment.initialization_snapshot().startup;
                     return anyhow::Ok(json!({
                         "receipt": {
                             "project": project.unwrap_or(default_project),
@@ -677,18 +679,20 @@ pub fn execute_manual(
                 let mut receipt = mgr
                     .enqueue_manual_update(&project, mdb.as_deref(), dbnums.as_deref())
                     .await;
-                scheduler.arm_auto_work();
+                mgr.increment.arm_auto_work();
                 receipt
                     .warnings
                     .extend(model_retry_requeue_notice(&receipt.model_retry_released));
                 let (catalogue_reconcile, generator_reconcile) = if reconcile {
                     let catalogue =
                         aios_database::data_interface::model_coverage::reconcile_catalogue_versions_now(
+                            &mgr.increment,
                             EXECUTE_MANUAL_ORIGIN,
                         )
                         .await;
                     let generator =
                         aios_database::data_interface::generator_reconcile::reconcile_generator_now(
+                            &mgr.increment,
                             EXECUTE_MANUAL_ORIGIN,
                         )
                         .await;
@@ -716,7 +720,7 @@ const EXECUTE_MANUAL_ORIGIN: &str = "incr.execute_manual";
 /// 重排；那个入口（`manual_update::requeue_released_model_catch_up`）在 src 里是 crate 内可见，绑定
 /// 调不到，只能在回执里点名。
 fn model_retry_requeue_notice(
-    released: &[aios_database::data_interface::batch_scheduler::ModelRetryReleased],
+    released: &[aios_database::data_interface::increment_host::ModelRetryReleased],
 ) -> Option<String> {
     if released.is_empty() {
         return None;
@@ -800,14 +804,11 @@ pub fn queue_status(py: Python<'_>) -> PyResult<Py<PyAny>> {
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                let scheduler =
-                    aios_database::data_interface::batch_scheduler::BatchScheduler::global();
-                scheduler.restore_persisted_pause().await?;
-                let initialization = aios_database::data_interface::initialization_phase::
-                    InitializationCoordinator::global()
-                    .snapshot();
+                let mgr = crate::db_api::manager().await?;
+                mgr.increment.restore_persisted_pause().await?;
+                let initialization = mgr.increment.initialization_snapshot();
                 anyhow::Ok(json!({
-                    "paused": scheduler.is_paused(),
+                    "paused": mgr.increment.is_paused(),
                     "epoch_id": initialization.epoch_id,
                     "blocked_by_phase": if initialization.data_ready {
                         None
@@ -816,7 +817,7 @@ pub fn queue_status(py: Python<'_>) -> PyResult<Py<PyAny>> {
                     },
                     "blockers": initialization.blocked_by,
                     "shadowed": initialization.shadowed,
-                    "rows": serde_json::to_value(scheduler.snapshot())?,
+                    "rows": serde_json::to_value(mgr.increment.snapshot())?,
                 }))
             })
         })
@@ -862,9 +863,8 @@ pub fn queue_resume(py: Python<'_>) -> PyResult<bool> {
     ensure_full()?;
     py.detach(|| {
         runtime().block_on(async {
-            aios_database::data_interface::batch_scheduler::BatchScheduler::global()
-                .set_paused_persistent(false)
-                .await
+            let mgr = crate::db_api::manager().await?;
+            mgr.increment.set_paused_persistent(false).await
         })
     })
     .map_err(anyhow_to_py)?;
@@ -877,9 +877,8 @@ pub fn queue_pause(py: Python<'_>) -> PyResult<bool> {
     ensure_full()?;
     py.detach(|| {
         runtime().block_on(async {
-            aios_database::data_interface::batch_scheduler::BatchScheduler::global()
-                .set_paused_persistent(true)
-                .await
+            let mgr = crate::db_api::manager().await?;
+            mgr.increment.set_paused_persistent(true).await
         })
     })
     .map_err(anyhow_to_py)?;
@@ -959,11 +958,13 @@ fn classify_scope_root_outcomes(
     after: &HashMap<String, Option<ReceiptStamp>>,
     forced: bool,
 ) -> Vec<(String, AggRootOutcome)> {
-    let failed_map: HashMap<&str, &aios_database::data_interface::on_demand_model::ScopeRootFailure> =
-        failed_roots
-            .iter()
-            .map(|f| (f.generation_root.as_str(), f))
-            .collect();
+    let failed_map: HashMap<
+        &str,
+        &aios_database::data_interface::on_demand_model::ScopeRootFailure,
+    > = failed_roots
+        .iter()
+        .map(|f| (f.generation_root.as_str(), f))
+        .collect();
 
     let mut non_failed = Vec::new();
     for root in roots {
@@ -1105,7 +1106,10 @@ async fn count_unique_instances_across_roots(roots: &[String]) -> anyhow::Result
         let Ok(parsed_e3d) = parse_e3d_refno(&clean_refno_text(root)) else {
             continue;
         };
-        if store.receipt(ProjectionScope::Current, parsed_e3d).is_some() {
+        if store
+            .receipt(ProjectionScope::Current, parsed_e3d)
+            .is_some()
+        {
             for record in store.records_of_root(ProjectionScope::Current, parsed_e3d) {
                 let key = match &record.tube {
                     Some(tube) => format!(
@@ -1157,7 +1161,6 @@ async fn execute_group_scope(
     use aios_database::data_interface::on_demand_model::{
         OnDemandModelResult, OnDemandModelStatus, ScopeRootFailure,
     };
-    use aios_database::data_interface::task_registry::TaskRegistry;
 
     let requested = refno.to_pdms_str();
     if force {
@@ -1167,28 +1170,29 @@ async fn execute_group_scope(
     }
     let group = refno.refno();
     let tree_for_scope = tree.clone();
-    let (noun, scope, batches, unrouted) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let unit_types = configured_delivery_unit_types();
-        let noun = tree_for_scope.noun_of(group)?;
-        let scope = tree_for_scope
-            .group_generation_scope(group, &unit_types)?
-            .context("请求的分组展开前已不再是分组")?;
-        let mut batches: Vec<(u32, Vec<GenerationRoot>)> = Vec::new();
-        let mut unrouted = Vec::new();
-        for generation_root in &scope.roots {
-            let Some(dbnum) = tree_for_scope.dbnum_of(generation_root.root.refno()) else {
-                unrouted.push(generation_root.root.to_pdms_str());
-                continue;
-            };
-            match batches.iter_mut().find(|(batch, _)| *batch == dbnum) {
-                Some((_, roots)) => roots.push(generation_root.clone()),
-                None => batches.push((dbnum, vec![generation_root.clone()])),
+    let (noun, scope, batches, unrouted) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let unit_types = configured_delivery_unit_types();
+            let noun = tree_for_scope.noun_of(group)?;
+            let scope = tree_for_scope
+                .group_generation_scope(group, &unit_types)?
+                .context("请求的分组展开前已不再是分组")?;
+            let mut batches: Vec<(u32, Vec<GenerationRoot>)> = Vec::new();
+            let mut unrouted = Vec::new();
+            for generation_root in &scope.roots {
+                let Some(dbnum) = tree_for_scope.dbnum_of(generation_root.root.refno()) else {
+                    unrouted.push(generation_root.root.to_pdms_str());
+                    continue;
+                };
+                match batches.iter_mut().find(|(batch, _)| *batch == dbnum) {
+                    Some((_, roots)) => roots.push(generation_root.clone()),
+                    None => batches.push((dbnum, vec![generation_root.clone()])),
+                }
             }
-        }
-        Ok((noun, scope, batches, unrouted))
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("group generation-scope task failed: {error}"))??;
+            Ok((noun, scope, batches, unrouted))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("group generation-scope task failed: {error}"))??;
 
     let mut failed_roots: Vec<ScopeRootFailure> = unrouted
         .into_iter()
@@ -1204,16 +1208,15 @@ async fn execute_group_scope(
         .collect();
 
     if !batches.is_empty() {
-        aios_database::fast_model::model_db_adapter::required_room_generation().context(
-            "常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成",
-        )?;
+        aios_database::fast_model::room_edge_recompute::required_room_generation()
+            .context("常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成")?;
     }
 
     let mut routed = Vec::with_capacity(batches.len());
     for (dbnum, batch_roots) in batches {
         let route = route_for(dbnum).await?;
         if !route.is_database()
-            && let Some(task) = TaskRegistry::global().active_dbnum_model_ensure(dbnum)
+            && let Some(task) = mgr.increment.tasks().active_dbnum_model_ensure(dbnum)
         {
             anyhow::bail!(
                 "dbnum={dbnum} 已有整库模型任务 {} 在运行；分组 generate 不与它并发写同一库",
@@ -1227,6 +1230,7 @@ async fn execute_group_scope(
     let mut generated_instance_count = 0usize;
     let mut cached_root_count = 0usize;
     let mut generated_root_count = 0usize;
+    let mut generated_root_refnos: Vec<String> = Vec::new();
     let mut succeeded = false;
     let mut first_error = None;
     let mut routes = Vec::with_capacity(routed.len());
@@ -1264,11 +1268,12 @@ async fn execute_group_scope(
                 generated_instance_count += result.generated_instance_count;
                 cached_root_count += result.cached_root_count;
                 generated_root_count += result.generated_root_count;
+                generated_root_refnos.extend(result.generated_root_refnos);
                 failed_roots.extend(result.failed_roots);
             }
             Err(error) => {
                 let summary = format!("{error:#}");
-                let retryable = root_failure_is_retryable(&error);
+                let retryable = root_failure_is_retryable(&mgr.increment, &error);
                 for root in batch_roots {
                     let failure = ScopeRootFailure {
                         generation_root: root.root.to_pdms_str(),
@@ -1324,6 +1329,7 @@ async fn execute_group_scope(
         generation_roots: generation_roots.clone(),
         cached_root_count,
         generated_root_count,
+        generated_root_refnos,
         failed_root_count: failed_roots.len(),
         failed_roots,
     };
@@ -1401,7 +1407,6 @@ async fn execute_single_scope(
     use aios_database::data_interface::generation_root::configured_delivery_unit_types;
     use aios_database::data_interface::group_membership::is_group_noun;
     use aios_database::data_interface::model_read_route::{route_for, scope_memory_only};
-    use aios_database::data_interface::task_registry::TaskRegistry;
     use aios_database::fast_model::e3d_model_service::E3dModelService;
 
     let refno = parse_refno_enum(raw)?;
@@ -1424,14 +1429,13 @@ async fn execute_single_scope(
         Ok(dbnum) => Some(route_for(dbnum).await?),
         Err(_) => None,
     };
-    aios_database::fast_model::model_db_adapter::required_room_generation().context(
-        "常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成",
-    )?;
+    aios_database::fast_model::room_edge_recompute::required_room_generation()
+        .context("常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成")?;
     let memory_only_dbnum = route
         .filter(|route| !route.is_database())
         .map(|route| route.dbnum);
     if let Some(dbnum) = memory_only_dbnum
-        && let Some(task) = TaskRegistry::global().active_dbnum_model_ensure(dbnum)
+        && let Some(task) = mgr.increment.tasks().active_dbnum_model_ensure(dbnum)
     {
         anyhow::bail!(
             "dbnum={dbnum} 已有整库模型任务 {} 在运行；单根 generate 不与它并发写同一库",
@@ -1451,8 +1455,9 @@ async fn execute_single_scope(
         roots.iter().map(|root| root.root.to_pdms_str()).collect();
     // 同一批 generate(refnos, force=True) 内若后一个作用域的所有根已在前一个作用域里生成过，
     // 则复用当轮产物不再二次清空重算。
-    let effective_force =
-        force && (resolved_root_strs.is_empty() || !resolved_root_strs.iter().all(|r| settled_roots.contains(r)));
+    let effective_force = force
+        && (resolved_root_strs.is_empty()
+            || !resolved_root_strs.iter().all(|r| settled_roots.contains(r)));
     let before_receipts = snapshot_root_receipts(&resolved_root_strs);
 
     let mgr_clone = mgr.clone();
@@ -1502,7 +1507,11 @@ async fn execute_single_scope(
         object.insert("snapshot_epoch".into(), json!(snapshot_epoch));
         object.insert(
             "publication_status".into(),
-            json!(if result.model_available { "ready" } else { "empty" }),
+            json!(if result.model_available {
+                "ready"
+            } else {
+                "empty"
+            }),
         );
         object.insert(
             "mirror".into(),
@@ -1515,7 +1524,11 @@ async fn execute_single_scope(
         object.insert("generation_roots".into(), json!(result.generation_roots));
         object.insert(
             "publication_status".into(),
-            json!(if result.model_available { "ready" } else { "empty" }),
+            json!(if result.model_available {
+                "ready"
+            } else {
+                "empty"
+            }),
         );
     } else {
         append_publication_state(&mut payload, &result.generation_root)?;
@@ -1534,11 +1547,15 @@ fn requested_refno_text(raw: &str) -> String {
     parse_refno_enum(raw).map_or_else(|_| raw.to_owned(), |refno| refno.to_pdms_str())
 }
 
-fn failed_scope_json(raw: &str, error: &anyhow::Error) -> Value {
+fn failed_scope_json(
+    increment: &aios_database::data_interface::increment_host::IncrementHost,
+    raw: &str,
+    error: &anyhow::Error,
+) -> Value {
     json!({
         "requested_refno": requested_refno_text(raw),
         "error": format!("{error:#}"),
-        "retryable": root_failure_is_retryable(error),
+        "retryable": root_failure_is_retryable(increment, error),
     })
 }
 
@@ -1595,10 +1612,7 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
                             }
                         };
                     for (root, outcome) in &scope.root_outcomes {
-                        if matches!(
-                            outcome,
-                            AggRootOutcome::Generated | AggRootOutcome::Cached
-                        ) {
+                        if matches!(outcome, AggRootOutcome::Generated | AggRootOutcome::Cached) {
                             settled_roots.insert(root.clone());
                         } else if !scope.is_group {
                             settled_roots.remove(root);
@@ -1619,7 +1633,7 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
                 }
                 let failed_scopes: Vec<Value> = failures
                     .iter()
-                    .map(|(raw, error)| failed_scope_json(raw, error))
+                    .map(|(raw, error)| failed_scope_json(&mgr.increment, raw, error))
                     .collect();
 
                 let outcome_refs: Vec<(&[String], &[(String, AggRootOutcome)])> = executed
@@ -1658,7 +1672,8 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
                     (model_count, gen_count)
                 } else {
                     // 若存在某个作用域正好覆盖全部去重根且无未更新项，可优先复用；否则按去重根实盘/投影数。
-                    let unique_count = count_unique_instances_across_roots(&generation_roots).await?;
+                    let unique_count =
+                        count_unique_instances_across_roots(&generation_roots).await?;
                     (unique_count, unique_count)
                 };
 
@@ -1690,7 +1705,7 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
 /// 别的 dbnum 的排队行会被顺带执行；运行中的行说明另有一路排空在进行，两路各算各的独占位。
 /// `held` 行不会被派发，同库排队行由调度器并进这次重建任务（`admission_state = "merged"`）。
 fn rows_drained_beyond_rebuild(
-    rows: &[aios_database::data_interface::batch_scheduler::QueueRow],
+    rows: &[aios_database::data_interface::increment_host::QueueRow],
     dbnum: u32,
 ) -> Vec<String> {
     rows.iter()
@@ -1722,12 +1737,11 @@ pub fn ensure_dbnum(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::data_interface::batch_scheduler::BatchScheduler;
                 use aios_database::data_interface::batch_worker::drain_queue_until_empty;
                 use aios_database::data_interface::model_dbnum_ensure;
                 use aios_database::data_interface::model_read_route::route_for;
                 use aios_database::data_interface::model_rebuild;
-                use aios_database::data_interface::task_registry::{TaskRegistry, TaskState};
+                use aios_database::data_interface::task_registry::TaskState;
 
                 let route = route_for(dbnum).await?;
                 let mgr = crate::db_api::manager().await?.clone();
@@ -1737,16 +1751,15 @@ pub fn ensure_dbnum(
                             "dbnum={dbnum} 当前以 database 模型为准；整库即时 ensure 只服务 memory-routed 投影，需要持久全库重建时请传 force=True"
                         );
                     }
-                    aios_database::data_interface::initialization_phase::require_model_generation()?;
-                    let scheduler = BatchScheduler::global();
-                    scheduler.restore_persisted_pause().await?;
-                    if wait && scheduler.is_paused() {
+                    mgr.increment.require_model_generation()?;
+                    mgr.increment.restore_persisted_pause().await?;
+                    if wait && mgr.increment.is_paused() {
                         anyhow::bail!(
                             "队列处于持久化暂停状态，先调用 aios_db.incr.queue_resume() 解除（或传 wait=False 仅入队）"
                         );
                     }
                     if wait {
-                        let blockers = rows_drained_beyond_rebuild(&scheduler.snapshot(), dbnum);
+                        let blockers = rows_drained_beyond_rebuild(&mgr.increment.snapshot(), dbnum);
                         if !blockers.is_empty() {
                             anyhow::bail!(
                                 "dbnum={dbnum} 整库重建的 wait=True 要当场排空整个共享队列，而队列里还有别的任务：{}；等待会顺带执行它们。先用 aios_db.incr.queue_status() 查看，确需执行就先调 aios_db.incr.execute_manual() 消化完再重试，或传 wait=False 只入队",
@@ -1756,7 +1769,9 @@ pub fn ensure_dbnum(
                     }
                     let receipt = model_rebuild::start(&mgr, dbnum).await?;
                     if !wait {
-                        let task_state = TaskRegistry::global()
+                        let task_state = mgr
+                            .increment
+                            .tasks()
                             .get(&receipt.task_id)
                             .map(|entry| entry.state.as_str())
                             .unwrap_or("queued");
@@ -1773,14 +1788,16 @@ pub fn ensure_dbnum(
                         }));
                     }
                     let drained = drain_queue_until_empty(&mgr).await;
-                    let entry = TaskRegistry::global().get(&receipt.task_id).with_context(
-                        || {
+                    let entry = mgr
+                        .increment
+                        .tasks()
+                        .get(&receipt.task_id)
+                        .with_context(|| {
                             format!(
                                 "dbnum={dbnum} 整库模型重建任务 {} 未出现在任务注册表中",
                                 receipt.task_id
                             )
-                        },
-                    )?;
+                        })?;
                     if entry.state == TaskState::Failed {
                         let error = entry
                             .result
@@ -1823,9 +1840,9 @@ pub fn ensure_dbnum(
 
                 let project = mgr.db_option.project_name.clone();
                 let receipt = if force {
-                    model_dbnum_ensure::start_forced(mgr, &project, dbnum).await?
+                    model_dbnum_ensure::start_forced(mgr.clone(), &project, dbnum).await?
                 } else {
-                    model_dbnum_ensure::start(mgr, &project, dbnum).await?
+                    model_dbnum_ensure::start(mgr.clone(), &project, dbnum).await?
                 };
                 if !wait {
                     return anyhow::Ok(json!({
@@ -1844,7 +1861,7 @@ pub fn ensure_dbnum(
 
                 let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
                 let entry = loop {
-                    let Some(entry) = TaskRegistry::global().get(&receipt.task_id) else {
+                    let Some(entry) = mgr.increment.tasks().get(&receipt.task_id) else {
                         anyhow::bail!("整库即时任务 {} 在结束前从任务表消失", receipt.task_id);
                     };
                     if entry.state.is_terminal() {
@@ -1901,7 +1918,9 @@ pub fn dbnum_roots(
         .detach(|| {
             runtime().block_on(async {
                 use aios_database::data_interface::model_coverage::generation_roots_cache_current;
-                use aios_database::data_interface::model_dbnum_ensure::{current_roots, task_roots};
+                use aios_database::data_interface::model_dbnum_ensure::{
+                    current_roots, task_roots,
+                };
 
                 let view = match task_id.as_deref() {
                     Some(task_id) => task_roots(task_id, dbnum).with_context(|| {
@@ -1970,8 +1989,7 @@ pub fn backfill_lod1(py: Python<'_>, dbnums: Vec<u32>) -> PyResult<Py<PyAny>> {
                 let service =
                     aios_database::fast_model::e3d_model_service::E3dModelService::from_current()
                         .await?;
-                let mut total =
-                    aios_database::fast_model::mesh_lod1::Lod1BackfillReport::default();
+                let mut total = aios_database::fast_model::mesh_lod1::Lod1BackfillReport::default();
                 for dbnum in dbnums {
                     match service.backfill_lod1(dbnum, &|_, _| {}).await {
                         Ok(report) => total.absorb(report),
@@ -2030,9 +2048,13 @@ pub fn node_status(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
                     &refno_enum.to_pdms_str(),
                 )?;
                 let tree = crate::db_api::direct_tree().await?;
-                aios_database::fast_model::node_model_status::node_model_status(tree, node)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("{error}"))
+                let mgr = crate::db_api::manager().await?;
+                let (project, mdb) = crate::db_api::current_identity();
+                aios_server::node_model_status_for_manager(
+                    mgr, tree, node, &project, &mdb,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))
             })
         })
         .map_err(anyhow_to_py)?;
@@ -2069,9 +2091,8 @@ fn slice_model_records_window(
     usize,
     bool,
 ) {
-    let window = aios_database::fast_model::model_record_reader::slice_model_records(
-        records, skip, limit,
-    );
+    let window =
+        aios_database::fast_model::model_record_reader::slice_model_records(records, skip, limit);
     (window.rows, window.skip_consumed, window.more)
 }
 
@@ -2096,11 +2117,9 @@ async fn collect_records_for_route(
 )> {
     use aios_database::data_interface::model_read_route::publication_policy;
     use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
-    use aios_database::fast_model::model_db_adapter::required_room_generation;
+    use aios_database::fast_model::room_edge_recompute::required_room_generation;
     use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-    use aios_database::fast_model::model_read_pool::{
-        model_records_of_root, model_records_window,
-    };
+    use aios_database::fast_model::model_read_pool::{model_records_of_root, model_records_window};
     use aios_database::fast_model::model_record_reader::overlay_records_under_node;
 
     let dbnum = route.dbnum;
@@ -2164,10 +2183,8 @@ async fn collect_records_for_route(
                         page_room,
                     ),
                     None => {
-                        let refno =
-                            RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-                        let (window, _) =
-                            model_records_window(refno, page_skip, page_room).await?;
+                        let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
+                        let (window, _) = model_records_window(refno, page_skip, page_room).await?;
                         (window.rows, window.skip_consumed, window.more)
                     }
                 };
@@ -2215,29 +2232,29 @@ async fn collect_records_for_route(
         route.source.records_source_label()
     };
 
-    let incomplete_roots =
-        if route.is_database() || !publication_policy(true).uses_process_store() {
-            Vec::new()
-        } else {
-            let room_required = aios_database::options::room_membership();
-            let room_generation = required_room_generation().ok().flatten();
-            expanded_roots
-                .iter()
-                .flat_map(|(_, under)| under.iter().map(|(root, _)| *root))
-                .filter_map(|root| {
-                    let receipt = store.receipt(scope, root)?;
-                    let complete = (!room_required || room_generation.is_some())
-                        && store.publication_ack(scope, root).is_some_and(|ack| {
-                            ack.dbnum == dbnum
-                                && ack.source_sesno >= receipt.source_sesno
-                                && ack.geometry_count == receipt.geometry_count
-                                && ack.room_membership == room_required
-                                && ack.room_generation.as_deref() == room_generation.as_deref()
-                        });
-                    (!complete).then(|| format!("{}/{}", root.word0, root.word1))
-                })
-                .collect()
-        };
+    let incomplete_roots = if route.is_database() || !publication_policy(true).uses_process_store()
+    {
+        Vec::new()
+    } else {
+        let room_required = aios_database::options::room_membership();
+        let room_generation = required_room_generation().ok().flatten();
+        expanded_roots
+            .iter()
+            .flat_map(|(_, under)| under.iter().map(|(root, _)| *root))
+            .filter_map(|root| {
+                let receipt = store.receipt(scope, root)?;
+                let complete = (!room_required || room_generation.is_some())
+                    && store.publication_ack(scope, root).is_some_and(|ack| {
+                        ack.dbnum == dbnum
+                            && ack.source_sesno >= receipt.source_sesno
+                            && ack.geometry_count == receipt.geometry_count
+                            && ack.room_membership == room_required
+                            && ack.room_generation.as_deref() == room_generation.as_deref()
+                    });
+                (!complete).then(|| format!("{}/{}", root.word0, root.word1))
+            })
+            .collect()
+    };
 
     Ok((
         per_root,
@@ -2530,8 +2547,9 @@ pub fn gen_history(
     let selector =
         aios_database::fast_model::historical_model::parse_selector(sesno, time.as_deref())
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&clean_refno_text(&refno))
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let refno =
+        aios_database::fast_model::e3d_model_service::parse_refno(&clean_refno_text(&refno))
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let result = py
         .detach(|| {
             runtime().block_on(aios_database::fast_model::historical_model::generate_historical(
@@ -2580,7 +2598,9 @@ pub fn query_history(
                         .and_then(Value::as_str)
                         .map(clean_refno_text)
                         .filter(|value| !value.is_empty())
-                        .context("tool='attributes' 需要非空的 arguments['refno']（如 '24384/23262'）")?;
+                        .context(
+                            "tool='attributes' 需要非空的 arguments['refno']（如 '24384/23262'）",
+                        )?;
                     let service = crate::db_api::element_attributes().await?;
                     return store
                         .attributes_at(&snapshot_key, &raw_refno, service)
@@ -2627,7 +2647,8 @@ pub fn update_aabbs(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                aios_database::data_interface::initialization_phase::require_model_generation()?;
+                let mgr = crate::db_api::manager().await?;
+                mgr.increment.require_model_generation()?;
                 let refnos = parse_refnos(refnos);
                 let changes = if durable {
                     aios_database::fast_model::aabb_refresh::
@@ -2721,10 +2742,10 @@ pub fn delete_subtree(
                     ModelReadRoute, route_for, scope_memory_only,
                 };
                 use aios_database::data_interface::model_scope_regen::discard_covered_by;
-                use aios_database::data_interface::task_registry::TaskRegistry;
                 use aios_database::fast_model::e3d_model_service::E3dModelService;
 
-                aios_database::data_interface::initialization_phase::require_model_generation()?;
+                let mgr = crate::db_api::manager().await?.clone();
+                mgr.increment.require_model_generation()?;
                 anyhow::ensure!(!refnos.is_empty(), "refnos 不能为空");
                 anyhow::ensure!(chunk_size > 0, "delete chunk_size must be greater than zero");
 
@@ -2732,7 +2753,6 @@ pub fn delete_subtree(
                     .iter()
                     .map(|raw| parse_refno_enum(raw))
                     .collect::<anyhow::Result<_>>()?;
-                let mgr = crate::db_api::manager().await?.clone();
                 let tree = crate::db_api::direct_tree().await?;
                 let geometry = if purge_meshes {
                     ClearGeometry::Purge
@@ -2740,7 +2760,7 @@ pub fn delete_subtree(
                     ClearGeometry::Keep
                 };
                 let reject_concurrent_dbnum_task = |dbnum: u32| -> anyhow::Result<()> {
-                    if let Some(task) = TaskRegistry::global().active_dbnum_model_ensure(dbnum) {
+                    if let Some(task) = mgr.increment.tasks().active_dbnum_model_ensure(dbnum) {
                         anyhow::bail!(
                             "dbnum={dbnum} 已有整库模型任务 {} 在运行；范围清理不与它并发写同一库",
                             task.task_id
@@ -2910,21 +2930,20 @@ pub fn delete_dbnum(py: Python<'_>, dbnum: u32, purge_meshes: bool) -> PyResult<
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::data_interface::batch_scheduler::BatchScheduler;
                 use aios_database::data_interface::fast_delete::{
                     ModelFaceGenerationBusy, wipe_dbnum_model_face,
                 };
                 use aios_database::data_interface::mesh_purge::ClearGeometry;
                 use aios_database::data_interface::model_rebuild;
-                use aios_database::data_interface::task_registry::TaskRegistry;
-                use aios_database::data_interface::watch_scope;
 
-                aios_database::data_interface::initialization_phase::require_model_generation()?;
+                let mgr = crate::db_api::manager().await?;
+                mgr.increment.require_model_generation()?;
                 anyhow::ensure!(dbnum > 0, "dbnum must be greater than zero");
-                if !watch_scope::admits(dbnum) {
-                    anyhow::bail!("{}", watch_scope::excluded_reason(dbnum));
+                if !mgr.increment.watch_admits(dbnum) {
+                    anyhow::bail!("{}", mgr.increment.watch_excluded_reason(dbnum));
                 }
-                if let Some(row) = BatchScheduler::global()
+                if let Some(row) = mgr
+                    .increment
                     .snapshot()
                     .into_iter()
                     .find(|row| row.dbnum == dbnum)
@@ -2941,7 +2960,7 @@ pub fn delete_dbnum(py: Python<'_>, dbnum: u32, purge_meshes: bool) -> PyResult<
                         receipt.task_id
                     );
                 }
-                if let Some(entry) = TaskRegistry::global().active_dbnum_model_ensure(dbnum) {
+                if let Some(entry) = mgr.increment.tasks().active_dbnum_model_ensure(dbnum) {
                     anyhow::bail!(
                         "dbnum {dbnum} 有整库即时生成在飞（task_id={}），稍后再清理模型",
                         entry.task_id
@@ -2956,9 +2975,9 @@ pub fn delete_dbnum(py: Python<'_>, dbnum: u32, purge_meshes: bool) -> PyResult<
                 let result = wipe_dbnum_model_face(dbnum, geometry)
                     .await
                     .map_err(|error| {
-                        let busy = error.chain().any(|cause| {
-                            cause.downcast_ref::<ModelFaceGenerationBusy>().is_some()
-                        });
+                        let busy = error
+                            .chain()
+                            .any(|cause| cause.downcast_ref::<ModelFaceGenerationBusy>().is_some());
                         if busy {
                             error.context("model_face_generation_busy")
                         } else {
@@ -3006,7 +3025,7 @@ pub fn export_glb(
     let bytes = py
         .detach(|| -> anyhow::Result<Vec<u8>> {
             anyhow::ensure!(
-                aios_database::web_service::mesh_glb::is_valid_geo_hash(&geo_hash),
+                aios_server::mesh_glb::is_valid_geo_hash(&geo_hash),
                 "geo_hash 只允许字母、数字与下划线: {geo_hash}"
             );
             let base = aios_database::options::meshes_dir();
@@ -3028,14 +3047,13 @@ pub fn export_glb(
             }))
             .map_err(|_| anyhow::anyhow!("网格 {geo_hash} 的 .mesh 归档已损坏"))?
             .with_context(|| format!("网格 {geo_hash} 不是合法的 .mesh 归档"))?;
-            let glb = aios_database::web_service::mesh_glb::plant_mesh_to_glb(&mesh)?;
+            let glb = aios_server::mesh_glb::plant_mesh_to_glb(&mesh)?;
             if let Some(out_path) = out_path {
                 if let Some(parent) = out_path.parent()
                     && !parent.as_os_str().is_empty()
                 {
-                    std::fs::create_dir_all(parent).with_context(|| {
-                        format!("创建输出目录 {} 失败", parent.display())
-                    })?;
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("创建输出目录 {} 失败", parent.display()))?;
                 }
                 std::fs::write(&out_path, &glb)
                     .with_context(|| format!("写 GLB 文件 {} 失败", out_path.display()))?;
@@ -3155,7 +3173,7 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                     );
                 }
                 let insts =
-                    aios_database::data_interface::staging::query_valid_insts(&inst_refnos).await?;
+                    aios_database::data_interface::helper::query_valid_insts(&inst_refnos).await?;
                 if insts.is_empty() {
                     anyhow::bail!(
                         "元素 {refno} 有 {} 个实例但全部缺 aabb/world_trans（生成没收口？\
@@ -3185,7 +3203,7 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                             missing.push(inst.geo_hash.clone());
                             continue;
                         };
-                        let matrix = (geom_inst.world_trans * inst.transform).compute_matrix();
+                        let matrix = (geom_inst.world_trans * inst.transform).to_matrix();
                         let columns = matrix.to_cols_array_2d();
                         let (normal_basis, mirrored) = obj_normal_basis(std::array::from_fn(|i| {
                             [columns[i][0], columns[i][1], columns[i][2]]
@@ -3306,11 +3324,10 @@ pub fn baseline(
                 use aios_database::data_interface::dbnum_initialize::ModelHalf;
                 use aios_database::data_interface::manual_update::UnitGenStatus;
 
-                if with_model {
-                    aios_database::data_interface::initialization_phase::require_model_generation(
-                    )?;
-                }
                 let mgr = crate::db_api::manager().await?;
+                if with_model {
+                    mgr.increment.require_model_generation()?;
+                }
                 let project = project.unwrap_or_else(|| mgr.db_option.project_name.clone());
                 let model_half = if with_model {
                     ModelHalf::Generate
@@ -3331,10 +3348,9 @@ pub fn baseline(
                     .iter()
                     .filter(|unit| unit.status == UnitGenStatus::Generated)
                     .count();
-                let model_summary = outcome
-                    .model
-                    .as_ref()
-                    .map(|model| model_outcome_json(model, units_total, units_succeeded, units_failed));
+                let model_summary = outcome.model.as_ref().map(|model| {
+                    model_outcome_json(model, units_total, units_succeeded, units_failed)
+                });
                 anyhow::Ok(json!({
                     "dbnum": dbnum,
                     // 保留旧键名兼容既有脚本；真实口径为该 dbnum 的 pe 行数（与 elements 同值）。
@@ -3590,10 +3606,9 @@ mod tests {
         normalize_endpoint, obj_normal, obj_normal_basis, page_records_across_roots,
         parse_refno_enum, root_failure_is_retryable, rows_drained_beyond_rebuild,
     };
-    use aios_database::data_interface::batch_scheduler::QueueRow;
     use aios_database::data_interface::direct_store::DirectStoreError;
-    use aios_database::data_interface::initialization_phase::{
-        InitializationCoordinator, InitializationNotReady,
+    use aios_database::data_interface::increment_host::{
+        IncrementHost, InitializationNotReady, QueueRow,
     };
     use aios_database::data_interface::on_demand_model::{
         ModelGenerationInProgress, ModelStaleAfterGeneration, ScopeRootFailure,
@@ -3670,7 +3685,7 @@ mod tests {
         let delete_dbnum_body = py_function_body(source, "pub fn delete_dbnum(");
         for required in [
             "wipe_dbnum_model_face(",
-            "watch_scope::admits(",
+            ".watch_admits(",
             "ClearGeometry::Purge",
             "ClearGeometry::Keep",
         ] {
@@ -3689,7 +3704,7 @@ mod tests {
 
         let full_init_body = py_function_body(source, "pub fn full_init(");
         assert!(
-            full_init_body.contains("attach_room_resident_prepared().await"),
+            full_init_body.contains("attach_room_resident_prepared(&mgr.increment).await"),
             "full_init 必须初始化常驻房间参照模型: {full_init_body}"
         );
         assert!(
@@ -3700,7 +3715,7 @@ mod tests {
             .find("crate::db_api::manager().await?")
             .expect("full_init 初始化 manager");
         let rooms_at = full_init_body
-            .find("attach_room_resident_prepared().await")
+            .find("attach_room_resident_prepared(&mgr.increment).await")
             .expect("full_init 预建房间");
         assert!(
             manager_at < rooms_at,
@@ -3710,7 +3725,10 @@ mod tests {
             .find("load_all_on(&aios_core::SUL_DB)")
             .expect("full_init 必须把库里的范围重生成留痕装进登记表");
         assert!(
-            load_at < full_init_body.find("install_loaded(rows)").expect("装进登记表"),
+            load_at
+                < full_init_body
+                    .find("install_loaded(rows)")
+                    .expect("装进登记表"),
             "{full_init_body}"
         );
         assert!(
@@ -3815,7 +3833,7 @@ mod tests {
 
     #[test]
     fn model_retry_requeue_notice_names_released_dbnums() {
-        use aios_database::data_interface::batch_scheduler::ModelRetryReleased;
+        use aios_database::data_interface::increment_host::ModelRetryReleased;
         assert_eq!(model_retry_requeue_notice(&[]), None);
         let notice = model_retry_requeue_notice(&[
             ModelRetryReleased {
@@ -3910,6 +3928,7 @@ mod tests {
 
     #[test]
     fn root_failure_retryable_matches_domain_classes() {
+        let increment = IncrementHost::for_tests();
         let retryables = [
             anyhow::Error::new(ModelGenerationInProgress {
                 root_refno: "24381/1".into(),
@@ -3919,7 +3938,7 @@ mod tests {
                 reason: "stale",
             }),
             anyhow::Error::new(InitializationNotReady {
-                snapshot: InitializationCoordinator::global().snapshot(),
+                snapshot: increment.initialization_snapshot(),
             }),
             anyhow::Error::new(OverlayRejected),
             anyhow::Error::new(DirectStoreError::Session {
@@ -3930,9 +3949,15 @@ mod tests {
             anyhow::anyhow!("open \\\\share\\ams8000_0001: source changed"),
         ];
         for err in &retryables {
-            assert!(root_failure_is_retryable(err), "should be retryable: {err:#}");
+            assert!(
+                root_failure_is_retryable(&increment, err),
+                "should be retryable: {err:#}"
+            );
         }
-        assert!(!root_failure_is_retryable(&anyhow::anyhow!("几何坏了")));
+        assert!(!root_failure_is_retryable(
+            &increment,
+            &anyhow::anyhow!("几何坏了")
+        ));
     }
 
     fn item_body(body: &str) -> &str {
@@ -4002,7 +4027,9 @@ mod tests {
 
     #[test]
     fn failed_scope_entries_carry_retryability() {
+        let increment = IncrementHost::for_tests();
         let busy = failed_scope_json(
+            &increment,
             "pe:24381_2",
             &anyhow::Error::new(ModelGenerationInProgress {
                 root_refno: "24381/2".into(),
@@ -4010,7 +4037,7 @@ mod tests {
         );
         assert_eq!(busy["requested_refno"], "24381/2");
         assert_eq!(busy["retryable"], true);
-        let broken = failed_scope_json("not-a-refno", &anyhow::anyhow!("几何坏了"));
+        let broken = failed_scope_json(&increment, "not-a-refno", &anyhow::anyhow!("几何坏了"));
         assert_eq!(broken["requested_refno"], "not-a-refno");
         assert_eq!(broken["retryable"], false);
         assert_eq!(broken["error"], "几何坏了");
@@ -4082,8 +4109,7 @@ mod tests {
         assert!(close(normal, [-1.0, 0.0, 0.0]), "{normal:?}");
 
         // 整体很小的缩放不能被当成奇异矩阵。
-        let (tiny, _) =
-            obj_normal_basis([[1e-3, 0.0, 0.0], [0.0, 2e-3, 0.0], [0.0, 0.0, 1e-3]]);
+        let (tiny, _) = obj_normal_basis([[1e-3, 0.0, 0.0], [0.0, 2e-3, 0.0], [0.0, 0.0, 1e-3]]);
         let normal = obj_normal(&tiny, [1.0, 1.0, 0.0]);
         assert!(close(normal, [2.0 / s, 1.0 / s, 0.0]), "{normal:?}");
 
@@ -4094,8 +4120,14 @@ mod tests {
 
         let source = include_str!("exec_api.rs");
         let body = py_function_body(source, "pub fn export_obj(");
-        assert!(body.contains("obj_normal(&normal_basis"), "export_obj 的法线要走逆转置");
-        assert!(body.contains("std::mem::swap(&mut b, &mut c)"), "镜像实例要翻绕向");
+        assert!(
+            body.contains("obj_normal(&normal_basis"),
+            "export_obj 的法线要走逆转置"
+        );
+        assert!(
+            body.contains("std::mem::swap(&mut b, &mut c)"),
+            "镜像实例要翻绕向"
+        );
     }
 
     #[test]
@@ -4137,6 +4169,8 @@ mod tests {
             shared_unit_skipped: 1,
             in_use_kept: 4,
             lod1_removed: 2,
+            lines_removed: 0,
+            lines_in_use_kept: 0,
         };
         let mut obj = serde_json::Map::new();
         insert_mesh_purge_fields(&mut obj, &report);

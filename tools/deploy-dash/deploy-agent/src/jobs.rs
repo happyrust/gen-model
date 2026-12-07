@@ -397,7 +397,9 @@ impl JobTable {
         let is_refusal = match kind {
             NoticeKind::Error => true,
             NoticeKind::Warning => is_job_rejection_warning(&rec.info, title, message),
-            NoticeKind::Success | NoticeKind::Info | NoticeKind::Unknown => false,
+            // 真实驱动对按库预览 / 单次增量只发一条 Info「增量更新」，不含拒单关键字。不等 120 秒。
+            NoticeKind::Info => title == "增量更新" && matches!(rec.info.kind, JobKindName::PreviewUpdate | JobKindName::IncrementalUpdate),
+            NoticeKind::Success | NoticeKind::Unknown => false,
         };
         if !is_refusal {
             return None;
@@ -587,7 +589,7 @@ fn is_job_rejection_warning(job: &JobInfo, title: &str, message: &str) -> bool {
         return true;
     }
     let combined = format!("{title} {message}");
-    ["不能", "另一个任务", "没在跑", "没有勾选", "不支持", "拒绝", "失败"]
+    ["不能", "另一个任务", "没在跑", "没有勾选", "不支持", "拒绝", "失败", "只看", "不做"]
         .iter()
         .any(|kw| combined.contains(kw))
 }
@@ -679,6 +681,7 @@ pub fn label_for(kind: JobKindName, service: Option<SvcName>) -> String {
         JobKindName::Rollback => "回到上一版".into(),
         JobKindName::UpgradeAgent => "升级代理".into(),
         JobKindName::RebuildRooms => "重新初始化房间模型".into(),
+        JobKindName::ReinitMeta => "重新初始化必备数据".into(),
         JobKindName::CreateSite => "新建站点".into(),
         JobKindName::Unknown => "未知任务".into(),
     }
@@ -894,6 +897,28 @@ mod tests {
         assert_eq!(t.on_notice(NoticeKind::Warning, "磁盘告警", "D 盘剩余偏低"), None);
         assert_eq!(t.get(id).unwrap().state, JobState::Queued);
         assert_eq!(t.on_notice(NoticeKind::Error, "队列错误", "启动被拒"), Some(id));
+        assert_eq!(t.get(id).unwrap().state, JobState::Rejected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 真实驱动对按库预览 / 单次增量只发 Info「增量更新」；只看驱动的 Warning 带「只看」「不做」。都要立刻拒单。
+    #[test]
+    fn incremental_info_and_watch_only_warnings_reject_without_waiting() {
+        let dir = temp_dir("incr-refuse");
+        let (mut t, _) = JobTable::load(dir.clone());
+        let (id, _) = t.create(new_job(JobKindName::PreviewUpdate, vec![BackendCommand::PreviewUpdate(vec![1])]));
+        assert_eq!(t.on_notice(NoticeKind::Info, "增量更新", "真实模式下用「增量同步」开关"), Some(id));
+        assert_eq!(t.get(id).unwrap().state, JobState::Rejected);
+        assert!(t.active_id().is_none());
+
+        let (id, _) = t.create(new_job(JobKindName::IncrementalUpdate, vec![BackendCommand::IncrementalUpdate(vec![1])]));
+        assert_eq!(t.on_notice(NoticeKind::Info, "别的提示", "普通信息"), None, "标题不是「增量更新」的 Info 不拒");
+        assert_eq!(t.on_notice(NoticeKind::Warning, "提示", "这个不做"), Some(id));
+        assert_eq!(t.get(id).unwrap().state, JobState::Rejected);
+
+        let (id, _) = t.create(new_job(JobKindName::Doctor, vec![BackendCommand::Doctor]));
+        assert_eq!(t.on_notice(NoticeKind::Info, "增量更新", "不该误伤自检"), None);
+        assert_eq!(t.on_notice(NoticeKind::Warning, "这套只看", "只看的部署"), Some(id));
         assert_eq!(t.get(id).unwrap().state, JobState::Rejected);
         let _ = std::fs::remove_dir_all(&dir);
     }

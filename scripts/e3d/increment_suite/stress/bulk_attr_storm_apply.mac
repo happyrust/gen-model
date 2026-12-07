@@ -1,0 +1,28 @@
+-- 登记: A1-stress-bulk-attr-storm（CT-A1；attr_only 预言机）
+-- 语义: 不改动任何几何与位姿，一次 SAVEWORK 批量改写 320 台 EQUI 的 DESC 与 FUNC（超出 mirror spool 256 容量），压测纯元数据快路吞吐与属性双侧核对。
+-- expected_net: modified | restore 搭档: stress/bulk_attr_storm_restore.mac | 前置: stress/setup_rigid_attr.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T7-STRESS-ATTR-STORM-APPLY-ALIVE
+DO !i FROM 1 TO 320
+  /AIOS-SUITE-T7-RG-EQ$!i
+  DESC 'AIOS stress attr mutated $!i'
+  FUNC 'STRESS-MUT'
+ENDDO
+/AIOS-SUITE-T7-RG-EQ1
+Q REF
+Q NAME
+Q DESC
+Q FUNC
+/AIOS-SUITE-T7-RG-EQ160
+Q REF
+Q NAME
+Q DESC
+Q FUNC
+/AIOS-SUITE-T7-RG-EQ320
+Q REF
+Q NAME
+Q DESC
+Q FUNC
+SAVEWORK 'AIOS suite T7 stress/bulk_attr_storm apply: 320 EQUI DESC+FUNC mutated'
+$P SUITE-T7-STRESS-ATTR-STORM-APPLY-DONE
+ALPHA LOG END

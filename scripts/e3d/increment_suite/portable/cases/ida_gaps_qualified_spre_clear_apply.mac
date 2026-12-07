@@ -1,0 +1,16 @@
+-- 登记: A8-qualified-spre-clear（CT-A8 / CT-A6 / CT-C2；补齐 manifest.d 0 用例的带限定词属性写分类）
+-- 语义: 在 run-owned 副本 {{RUN_PREFIX}}-T5-P3-BRAN-B1（COPY <portable-specimen> 之 BEND 1）上把带限定词 SPRE 清空为 =0/0（Nulref），
+--   restore 再写回原规格 <portable-specimen><portable-specimen>；同步校验 BRAN 几何与三态 RVM。
+-- expected_net: modified | restore 搭档: ida_gaps/qualified_spre_clear_restore.mac | 前置: ida_gaps/setup_p3.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-QUAL-SPRE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P3-BRAN-B1
+Q REF
+Q NAME
+Q TYPE
+Q SPRE
+SPRE =0/0
+Q SPRE
+SAVEWORK 'AIOS suite T5 ida_gaps/qualified_spre_clear apply: BEND1 SPRE -> Nulref'
+$P PORTABLE-CASE-T5-QUAL-SPRE-APPLY-DONE
+ALPHA LOG END

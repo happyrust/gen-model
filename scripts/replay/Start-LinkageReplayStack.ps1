@@ -118,9 +118,22 @@ if (-not $Live) {
     $watch = if ($spec.watch_dbnums) { @($spec.watch_dbnums | ForEach-Object { [int]$_ }) } else { @($Dbnum) }
     $baseSesno = [int]$spec.init.to
     $primeRoots = @($spec.init.generate_prime | Where-Object { $_ })
+    if ($spec.companions -and $spec.companions.Count -gt 0) {
+        throw "Start-LinkageReplayStack.ps1 尚不支持多库 companions 回放（用例 $($spec.name) 含 $($spec.companions.Count) 个 companion）；请先为其补齐 companion replay-init，或改走 cargo test --test increment_replay"
+    }
     $dbFile = $spec.db_file -replace '/', '\'
+    $replayed = [System.Collections.Generic.List[string]]::new()
+    if ($dbFile) { $replayed.Add($dbFile) }
+    if ($spec.companions) {
+        foreach ($companion in $spec.companions) {
+            if ($companion.db_file) {
+                $rel = $companion.db_file -replace '/', '\'
+                if (-not ($replayed -contains $rel)) { $replayed.Add($rel) }
+            }
+        }
+    }
     $shadow = Join-Path $RunRoot 'E3D3.1'
-    & (Join-Path $repo 'scripts\replay\New-ShadowProjectRoot.ps1') -Source $Source -Target $shadow -Replayed $dbFile | Out-Null
+    & (Join-Path $repo 'scripts\replay\New-ShadowProjectRoot.ps1') -Source $Source -Target $shadow -Replayed $replayed.ToArray() | Out-Null
     $workFile = Join-Path $shadow $dbFile
     $replaySource = Get-ReplaySource $spec $repo $runDir
     $fixtureArgs = @($replaySource.Args)
@@ -165,6 +178,11 @@ Write-Utf8NoBom (Join-Path $runDir 'DbOption.toml') (($derived -join "`n") + "`n
 
 # 一次性 rocksdb surreal：库目录在运行目录里，跑完就是废纸。
 $store = Join-Path $runDir 'store'
+# 关掉 WebSocket 响应的定时缓冲（显式已有值优先）。不关的话每次问库多等一个定时器周期，
+# Windows 上约 15.6 ms（docs/model-publish-queue.md「数据库响应延迟」）。
+if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) {
+    $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0'
+}
 $surreal = Start-Process -FilePath $surrealExe -PassThru -WindowStyle Hidden `
     -ArgumentList @('start', '--user', 'root', '--pass', 'root', '--bind', "127.0.0.1:$SurrealPort", (Quote-Arg "rocksdb:$store")) `
     -RedirectStandardOutput (Join-Path $runDir 'surreal.log') -RedirectStandardError (Join-Path $runDir 'surreal.err')

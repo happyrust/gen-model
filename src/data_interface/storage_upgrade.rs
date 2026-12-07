@@ -1,32 +1,11 @@
 //! 数据库架构版本一键升级（`POST /api/v1/storage-version/upgrade`）。
-//!
 //! # 升级是什么
-//!
 //! `storage_version:current` 回答的是「**整个数据库**的架构是哪一版」，不是某张表、
 //! 某个 dbnum 的属性。版本对不上时本进程读不懂库里的模型行，出路只有一条：
 //! 清掉旧数据，重新解析，再重新生成模型。
-//!
-//! 这里把那条出路做成一次可记账的批处理：
-//!
-//! 1. 名单缺省 = 当前 MDB 声明的全部设计库 ∩ 监听范围；显式名单必须是这个范围的子集；
-//!    整库（`full_scope`）时先清目录库解析行、`cata_dependency_state` 和 `parse_error`；
-//!    部分名单不清这些共享行，因为别的设计库还在用；
 //! 2. 每个库排一条 `intent=reinitialize` 的既有批次（`manual_update` 的逐库入口，
-//!    不在本模块重写清库 / 解析 / 生成）。升级进行中的库，worker 会连网格几何一起清；
 //! 3. 进度写在 `storage_upgrade:current`（目标版本、请求名单、完成名单、失败名单、起止时刻）；
-//! 4. 只有**全部请求的库都 `Succeeded` 且请求集就是全范围**时才写
 //!    `storage_version:current`。部分库升级不写——那会把一份仍然老形状的库冒充成新版。
-//!
-//! # 判定放在空闲轮
-//!
-//! 完成后要写库，不能在 handler 里等：一次升级是几分钟到几小时。判定点放在数据批次
-//! worker 的空闲轮（`batch_worker::idle_round`）与 `/health` 的按需刷新里，两处都调用
-//! [`reconcile_progress`]。任务终态从 `TaskRegistry` 读；进度记录持久在库里，进程重启
-//! 后还能接着看。
-//!
-//! # 与 `generator_reconcile` 的区别
-//!
-//! 生成器变了可以自动整库重排；架构版本变了不行——升级会清空旧数据，必须由人按下按钮。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
@@ -55,9 +34,7 @@ pub struct UpgradeFailure {
 }
 
 /// `storage_upgrade:current` 的形状。
-///
 /// 字段与计划 §4 C7 对齐；`tasks` / `full_scope` 是实现完成判定所需的账：
-/// 没有任务号就只能靠「同库最近一条任务」猜，那在重复触发时必然猜错。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageUpgradeProgress {
     /// 本进程期望的架构版本。
@@ -144,6 +121,8 @@ static LOADED: AtomicBool = AtomicBool::new(false);
 /// 进程启动时是否「整库为空」：没有 `storage_version:current`，也没有任何 `pe` 行。
 /// D-7：这种库从零初始化完成时自动写版本记录，不需要人工点升级。
 static FRESH_DATABASE: AtomicBool = AtomicBool::new(false);
+/// 是否已在启动早期（`essential-data` 与模型/房间写库之前）做过一次空库探测。
+static PRE_STARTUP_PROBED: AtomicBool = AtomicBool::new(false);
 
 fn progress_lock() -> std::sync::RwLockReadGuard<'static, Option<StorageUpgradeProgress>> {
     LAST_PROGRESS
@@ -164,7 +143,6 @@ fn publish_progress(progress: &StorageUpgradeProgress) {
 }
 
 /// 这个库是不是正在进行的升级名单里。是的话清库要连网格几何一起删。
-///
 /// 进度先写在进程内，收尾再落库；进程重启后从 `storage_upgrade:current` 接着看。
 pub async fn purges_geometry(dbnum: u32) -> bool {
     ensure_loaded().await;
@@ -197,9 +175,7 @@ pub(crate) fn purges_geometry_of(progress: Option<&StorageUpgradeProgress>, dbnu
 }
 
 /// 是否该写 `storage_version:current`：全部请求库成功，且请求集就是全范围。
-///
 /// 部分名单即使全部成功也不写——那会把一份仍有老形状库的数据库冒充成新版；
-/// 有失败更不写。判定单独成一个纯函数，好让三条边界各自有断言。
 fn should_write_version_record(progress: &StorageUpgradeProgress) -> bool {
     progress.all_settled() && progress.failed.is_empty() && progress.full_scope
 }
@@ -251,15 +227,44 @@ async fn write_progress(progress: &StorageUpgradeProgress) -> anyhow::Result<()>
 }
 
 /// 本次启动观察到的「全库为空」状态：版本记录缺失且一条 `pe` 行都没有。
-///
-/// 只读一条 `LIMIT 1`：大库上不必数全表；空库上也不会误把「老库但没模型行」当成新库——
 /// 版本记录缺失时，老库同样可能没有 `pe` 行，但那种库确实需要重新初始化，自动写版本
-/// 与人工升级的差别只是少一次点击。判据写进 D-7 的落定说明。
+pub(crate) fn is_fresh_database() -> bool {
+    FRESH_DATABASE.load(Ordering::SeqCst)
+}
+
+/// 在启动阶段尚未向 `pe` 写入任何必备库/房间数据前，锁存一次「库里既没有版本记录、也没有 `pe` 行」的结论。
+pub(crate) async fn probe_fresh_database_before_startup_writes() {
+    let is_fresh = match crate::data_interface::storage_version_reconcile::stored_version().await {
+        Ok(None) => match aios_core::SUL_DB
+            .query("SELECT VALUE id FROM pe LIMIT 1;")
+            .await
+        {
+            Ok(mut response) => match response.take::<Vec<surrealdb::sql::Thing>>(0) {
+                Ok(rows) => rows.is_empty(),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        },
+        Ok(Some(_)) | Err(_) => false,
+    };
+    FRESH_DATABASE.store(is_fresh, Ordering::SeqCst);
+    PRE_STARTUP_PROBED.store(true, Ordering::SeqCst);
+    if is_fresh {
+        println!(
+            "存储架构版本：库里没有版本记录，也没有任何模型行——按全新空库处理，首次初始化完成时自动写版本 {}",
+            aios_core::model_storage::MODEL_STORAGE_VERSION
+        );
+    }
+}
+
 pub(crate) async fn observe_startup(
     report: &crate::data_interface::storage_version_reconcile::StorageVersionReport,
 ) {
     if report.stored.is_some() {
         FRESH_DATABASE.store(false, Ordering::SeqCst);
+        return;
+    }
+    if PRE_STARTUP_PROBED.load(Ordering::SeqCst) {
         return;
     }
     let has_pe = match aios_core::SUL_DB
@@ -282,8 +287,6 @@ pub(crate) async fn observe_startup(
 }
 
 /// 全新空库初始化完成时写版本记录（D-7）。
-///
-/// 只由数据批次 worker 在 `model_ready` 第一次翻真时调用；已经写过的库不会重复写。
 pub async fn write_version_if_fresh_database() -> bool {
     if !FRESH_DATABASE.load(Ordering::SeqCst) {
         return false;
@@ -308,11 +311,9 @@ pub async fn write_version_if_fresh_database() -> bool {
 }
 
 /// MDB 声明、且文件出自本库主项目的元素库，升序去重。
-///
 /// 这是「整库版本记录」唯一的分母：`watch_dbnums` 只是本进程的监听子集，
 /// 不能拿它替整库作证。同号的外部项目设计库（SCB / ACP / APS …）也不进来：
 /// 持久层按裸 dbnum 建键，一份 Surreal 库只服务一个主项目
-/// （`increment_manager::is_foreign_design_data`），它们的行不在本库，
 /// 不能由本库的版本记录作证。`project = None`（声明了却没文件）同样不写进分母。
 fn owned_design_dbnums(
     membership: &crate::data_interface::mdb_membership::MdbMembership,
@@ -357,19 +358,18 @@ pub async fn declared_dbnums() -> anyhow::Result<Vec<u32>> {
 }
 
 /// 当前 MDB 声明的设计库 ∩ 监听范围，升序去重。升级端点接受的请求范围。
-pub async fn scope_dbnums() -> anyhow::Result<Vec<u32>> {
+pub async fn scope_dbnums(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> anyhow::Result<Vec<u32>> {
     Ok(declared_dbnums()
         .await?
         .into_iter()
-        .filter(|dbnum| crate::data_interface::watch_scope::admits(*dbnum))
+        .filter(|dbnum| increment.watch_admits(*dbnum))
         .collect())
 }
 
 /// 请求集是否覆盖了 MDB 声明的全部设计库。
-///
 /// **不能用监听范围当分母**：`watch_dbnums=[8000]` 的进程只升级 8000 时，
-/// 请求集等于监听范围，却远不等于整库；那种情况写版本记录会把其余仍为旧形状的
-/// 库一块冒充成新版（2026-10-29 用旧库演练时确认）。
 pub fn covers_whole_database(requested: &[u32], declared: &[u32]) -> bool {
     let mut requested = requested.to_vec();
     requested.sort_unstable();
@@ -378,7 +378,6 @@ pub fn covers_whole_database(requested: &[u32], declared: &[u32]) -> bool {
 }
 
 /// 名单解析：`None` = 全范围；显式名单去重排序后必须是范围的子集。
-///
 /// 返回 `(requested, full_scope)`。越界不在这里决定 HTTP 码——调用方按 400 处理。
 pub fn resolve_requested(
     scope: &[u32],
@@ -412,7 +411,7 @@ pub async fn start(
     full_scope: bool,
 ) -> anyhow::Result<(
     StorageUpgradeProgress,
-    crate::data_interface::batch_scheduler::ManualEnqueueReceipt,
+    crate::data_interface::increment_host::ManualEnqueueReceipt,
 )> {
     // 上一次升级还在跑时不允许再排一批：两批 reinitialize 叠在同一个库上会把进度账
     // 记到对方头上，而且第二次清库会打断正在解析的那一次。
@@ -454,7 +453,6 @@ pub async fn start(
         None
     };
     // 先让本进程看见「升级进行中」，再入队。worker 可能在回执落库之前就开始清库，
-    // `purges_geometry` 靠这份未结束的进度决定要不要连网格一起删。
     let mut progress = StorageUpgradeProgress {
         target_version: aios_core::model_storage::MODEL_STORAGE_VERSION,
         requested: requested.to_vec(),
@@ -474,7 +472,7 @@ pub async fn start(
             project,
             mdb,
             Some(requested),
-            crate::data_interface::batch_scheduler::ManualEnqueueOptions { reinitialize: true },
+            crate::data_interface::increment_host::ManualEnqueueOptions { reinitialize: true },
         )
         .await;
 
@@ -489,11 +487,11 @@ pub async fn start(
     }
     // `AlreadyCovered` 不在回执里带任务号：从队列快照按「同库 + 重新解析」补。
     if tasks.len() < requested.len() {
-        for row in crate::data_interface::batch_scheduler::BatchScheduler::global().snapshot() {
+        for row in mgr.increment.snapshot() {
             if requested.contains(&row.dbnum)
                 && !row.task_id.is_empty()
                 && row.intent
-                    == crate::data_interface::batch_queue::BatchIntent::Reinitialize.as_str()
+                    == crate::data_interface::increment_host::BatchIntent::Reinitialize.as_str()
                 && !tasks.iter().any(|task| task.dbnum == row.dbnum)
             {
                 tasks.push(UpgradeTaskRef {
@@ -534,7 +532,9 @@ pub async fn start(
 }
 
 /// 空闲轮 / `/health` 的完成判定。返回进度（没有记录时为 `None`）。
-pub async fn reconcile_progress() -> Option<StorageUpgradeProgress> {
+pub async fn reconcile_progress(
+    increment: &crate::data_interface::increment_host::IncrementHost,
+) -> Option<StorageUpgradeProgress> {
     ensure_loaded().await;
     let Some(mut progress) = last_progress() else {
         return None;
@@ -544,7 +544,7 @@ pub async fn reconcile_progress() -> Option<StorageUpgradeProgress> {
     }
 
     // 队列快照只在本轮有缺口时才取；正常路径全在进度记录的 tasks 里。
-    let mut queue_rows: Option<Vec<crate::data_interface::batch_scheduler::QueueRow>> = None;
+    let mut queue_rows: Option<Vec<crate::data_interface::increment_host::QueueRow>> = None;
     let mut changed = false;
     for dbnum in progress.requested.clone() {
         if progress.done.contains(&dbnum)
@@ -554,16 +554,14 @@ pub async fn reconcile_progress() -> Option<StorageUpgradeProgress> {
         }
         let mut task_id = progress.task_for(dbnum).map(str::to_owned);
         if task_id.is_none() {
-            let rows = queue_rows.get_or_insert_with(|| {
-                crate::data_interface::batch_scheduler::BatchScheduler::global().snapshot()
-            });
+            let rows = queue_rows.get_or_insert_with(|| increment.snapshot());
             task_id = rows
                 .iter()
                 .find(|row| {
                     row.dbnum == dbnum
                         && !row.task_id.is_empty()
                         && row.intent
-                            == crate::data_interface::batch_queue::BatchIntent::Reinitialize
+                            == crate::data_interface::increment_host::BatchIntent::Reinitialize
                                 .as_str()
                 })
                 .map(|row| row.task_id.clone());
@@ -642,10 +640,18 @@ pub async fn reconcile_progress() -> Option<StorageUpgradeProgress> {
     Some(progress)
 }
 
-/// 写 `storage_version:current`。整库一条，三格一起替换。
+/// 写 `storage_version:current` 的存储形状字段。整库一条，使用 `MERGE` 与 SurrealQL 架构字段共存。
 pub async fn write_storage_version_record() -> anyhow::Result<()> {
+    write_storage_version_record_on(&aios_core::SUL_DB).await
+}
+
+/// [`write_storage_version_record`] 的指定库版本，供内存库用例验证与 SurrealQL 架构字段互不覆盖。
+pub(crate) async fn write_storage_version_record_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+) -> anyhow::Result<()> {
     use aios_core::model_storage::{
-        REBUILD_COLUMN, SHAPE_COLUMN, StorageVersionRecord, VERSION_COLUMN,
+        REBUILD_COLUMN, SHAPE_COLUMN, STORAGE_VERSION_RECORD, STORAGE_VERSION_TABLE,
+        StorageVersionRecord, VERSION_COLUMN,
     };
 
     let record = StorageVersionRecord::current();
@@ -653,14 +659,16 @@ pub async fn write_storage_version_record() -> anyhow::Result<()> {
     row.insert(VERSION_COLUMN.to_owned(), serde_json::json!(record.version));
     row.insert(SHAPE_COLUMN.to_owned(), serde_json::json!(record.shape));
     row.insert(REBUILD_COLUMN.to_owned(), serde_json::json!(record.rebuild));
-    aios_core::SUL_DB
-        .query(format!(
-            "UPSERT {} CONTENT $record;",
-            aios_core::model_storage::STORAGE_VERSION_RECORD
-        ))
-        .bind(("record", serde_json::Value::Object(row)))
-        .await?
-        .check()?;
+    db.query(format!(
+        "BEGIN TRANSACTION;\n\
+         DEFINE TABLE IF NOT EXISTS {STORAGE_VERSION_TABLE} SCHEMALESS;\n\
+         UPSERT {STORAGE_VERSION_RECORD} MERGE $record;\n\
+         UPDATE {STORAGE_VERSION_RECORD} SET storage_updated_at = time::now();\n\
+         COMMIT TRANSACTION;"
+    ))
+    .bind(("record", serde_json::Value::Object(row)))
+    .await?
+    .check()?;
     Ok(())
 }
 
@@ -685,7 +693,6 @@ mod tests {
     }
 
     /// 同号的外部项目设计库不能进整库分母：持久层按裸 dbnum 建键，它们的行
-    /// 不在本库；声明了却没文件的库同样不能替整库作证。
     #[test]
     fn only_design_databases_owned_by_this_project_count_as_the_whole_database() {
         let membership = crate::data_interface::mdb_membership::MdbMembership::test_with_databases(
@@ -723,8 +730,6 @@ mod tests {
         }
     }
 
-    /// Q5：`purges_geometry_on` 读的是传进来的那个库里的升级进度，不经本进程的进度缓存。没有记录、
-    /// 不在名单里、已收尾都不清几何。
     #[tokio::test]
     async fn purges_geometry_on_reads_the_progress_recorded_in_that_library() {
         async fn record(
@@ -745,7 +750,6 @@ mod tests {
             !purges_geometry_on(&db, 100).await,
             "没有进度记录就没有升级在跑"
         );
-
         let mut upgrade = progress();
         record(&db, &upgrade).await;
         assert!(purges_geometry_on(&db, 100).await, "升级在跑、名单里有它");
@@ -816,17 +820,12 @@ mod tests {
 
         progress.mark_done(100);
         assert!(!should_write_version_record(&progress), "部分完成");
-
         progress.mark_done(200);
-        assert!(
-            should_write_version_record(&progress),
-            "全部成功且全范围才写"
-        );
+        assert!(should_write_version_record(&progress), "全部成功且全范围才写");
     }
 
     #[test]
     fn a_full_partial_list_never_writes_the_version_record() {
-        // 全范围之外的部分名单：库都升级成功了，但数据库整体仍是混合状态。
         let mut progress = StorageUpgradeProgress {
             requested: vec![100, 200],
             full_scope: false,
@@ -839,7 +838,6 @@ mod tests {
     }
 
     /// 监听限定模式：请求集等于监听范围（[8000]），但 MDB 声明的是 [8000, 8001]。
-    /// 这种「本地全范围」绝不能当成整库已完成。
     #[test]
     fn a_limited_watch_scope_is_never_the_whole_database() {
         assert!(!covers_whole_database(&[8000], &[8000, 8001]));
@@ -859,7 +857,6 @@ mod tests {
         assert!(!purges_geometry_of(None, 100));
     }
 
-    /// 部分名单不清共享解析数据。目录行被别的设计库用着，而且部分升级本来就不写版本记录。
     #[test]
     fn a_partial_upgrade_does_not_wipe_shared_parse_rows() {
         let body = include_str!("storage_upgrade.rs")
@@ -867,8 +864,7 @@ mod tests {
             .expect("start")
             .1
             .split_once("pub async fn reconcile_progress(")
-            .expect("reconcile follows start")
-            .0;
+            .expect("reconcile follows start").0;
         let gate = body.find("if full_scope").expect("full_scope 分支");
         let wipe = body
             .find("wipe_shared_parse_rows_for_upgrade()")
@@ -877,17 +873,10 @@ mod tests {
             .find("不清目录库解析行")
             .expect("部分范围要说明为什么不清");
         let enqueue = body.find("enqueue_manual_update_with(").expect("入队");
-        assert!(
-            gate < wipe && wipe < enqueue,
-            "共享清理必须在 full_scope 分支里，并且发生在入队之前: {body}"
-        );
-        assert!(
-            gate < warn && warn < enqueue,
-            "部分范围只打印说明，不清共享数据: {body}"
-        );
+        assert!(gate < wipe && wipe < enqueue, "共享清理必须在 full_scope 分支里，并且发生在入队之前: {body}");
+        assert!(gate < warn && warn < enqueue, "部分范围只打印说明，不清共享数据: {body}");
     }
 
-    /// 入队还没写上任务号时，缺任务号不能判失败，否则 `finished_at` 一填上就不再清网格。
     #[test]
     fn a_batch_still_being_scheduled_is_not_marked_failed_for_a_missing_task() {
         let body = include_str!("storage_upgrade.rs")
@@ -895,16 +884,13 @@ mod tests {
             .expect("reconcile")
             .1
             .split_once("没有找到重新解析任务")
-            .expect("missing-task failure")
-            .0;
+            .expect("missing-task failure").0;
         assert!(
             body.contains("if progress.scheduling"),
             "缺任务号时要先看是不是还在入队: {body}"
         );
     }
 
-    /// 升级只走既有逐库重新解析入口，不另写清库 / 解析 / 生成路径；这两个字串少了
-    /// 任何一个，升级都会退化成「只重算模型」——版本记录写得再对，旧数据也没清。
     #[test]
     fn the_upgrade_reuses_the_reinitialize_enqueue_path() {
         let source = include_str!("storage_upgrade.rs");
@@ -926,5 +912,69 @@ mod tests {
         assert!(!progress.mark_failed(100, "late failure"));
         assert_eq!(progress.done, vec![100]);
         assert!(progress.failed.is_empty());
+    }
+
+    /// 融合表 `storage_version:current` 的存储形状字段与 SurrealQL 架构字段双向互不覆盖。
+    #[tokio::test]
+    async fn unified_storage_version_partitions_do_not_clobber_each_other() {
+        use aios_core::function::{
+            CURRENT_SCHEMA_VERSION, RoomCodeVariant, SchemaCheckStatus, SchemaInitOptions,
+            check_surreal_schema_on, init_surreal_schema_on, read_schema_changelog_on,
+        };
+        use aios_core::model_storage::{MODEL_STORAGE_VERSION, REBUILD_NOTE, SHAPE_NOTE};
+        use surrealdb::engine::any::connect;
+
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("test")
+            .use_db("storage_version_unified")
+            .await
+            .expect("select fixture db");
+        let variant = RoomCodeVariant::default_for_build();
+        init_surreal_schema_on(&db, &SchemaInitOptions::embedded_only(variant))
+            .await
+            .expect("init surql schema");
+
+        assert_eq!(
+            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+                .await
+                .expect("read storage version before upgrade"),
+            None
+        );
+
+        write_storage_version_record_on(&db)
+            .await
+            .expect("write storage version");
+        assert_eq!(
+            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+                .await
+                .expect("read storage version after write"),
+            Some((MODEL_STORAGE_VERSION, Some(SHAPE_NOTE.to_owned()), Some(REBUILD_NOTE.to_owned())))
+        );
+        let report = check_surreal_schema_on(&db, variant)
+            .await
+            .expect("check surql after storage write");
+        assert_eq!(report.status, SchemaCheckStatus::Ready);
+        assert_eq!(
+            report.db_meta.as_ref().map(|m| m.version),
+            Some(CURRENT_SCHEMA_VERSION)
+        );
+        let changelog = read_schema_changelog_on(&db)
+            .await
+            .expect("read changelog after storage write");
+        assert_eq!(
+            changelog.last().map(|c| c.version),
+            Some(CURRENT_SCHEMA_VERSION)
+        );
+
+        // 3. 再次重跑 init_surreal_schema_on 后，既有存储形状字段必须原样保留。
+        init_surreal_schema_on(&db, &SchemaInitOptions::embedded_only(variant))
+            .await
+            .expect("re-init surql schema");
+        assert_eq!(
+            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+                .await
+                .expect("read storage version after schema re-init"),
+            Some((MODEL_STORAGE_VERSION, Some(SHAPE_NOTE.to_owned()), Some(REBUILD_NOTE.to_owned())))
+        );
     }
 }

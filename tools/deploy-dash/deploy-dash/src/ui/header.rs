@@ -163,6 +163,16 @@ impl DashApp {
                     .when(self.hover_ui(), |b| b.tooltip(stop_tip))
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_stop_all(window, cx))),
             )
+            .child(
+                Button::new("changelog")
+                    .ghost()
+                    .small()
+                    .icon(IconName::FileText)
+                    .label("更新说明")
+                    .accessibility_label("查看更新说明")
+                    .when(self.hover_ui(), |b| b.tooltip("查看监控部署面板与各服务的版本及更新说明"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_changelog_dialog(window, cx))),
+            )
             .child(self.render_more_menu(cx))
             .into_any_element()
     }
@@ -316,7 +326,8 @@ impl DashApp {
                     .item(PopupMenuItem::new("改配置…").on_click(act(|a, w, c| {
                         a.config_step = 0;
                         a.open_config_sheet(w, c);
-                    })));
+                    })))
+                    .item(PopupMenuItem::new("查看更新说明…").on_click(act(|a, w, c| a.open_changelog_dialog(w, c))));
                 #[cfg(feature = "remote")]
                 let menu = menu.item(PopupMenuItem::new("升级…").on_click(act(|a, w, c| a.open_upgrade_sheet(w, c))));
                 let menu = menu

@@ -106,7 +106,7 @@
 - `cargo check --lib --features http_api`：**通过**（`nightly-2026-07-21`，7m03s）。
   注意：本机默认 `nightly` 工具链的 rustc 组件当前损坏（`rustup` 报
   "the 'rustc' binary ... is not applicable"），与仓库无关；日期版工具链正常。
-  另外 occ/manifold 侧 bindgen 需要 `LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib`。
+  另外 manifold 侧 bindgen 需要 `LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib`。
 - `cargo test --lib --features http_api -- room`：见文末补记。
 
 ## 6. 与 kv-mem 暂存方案的交点（为后续方案预留的事实）

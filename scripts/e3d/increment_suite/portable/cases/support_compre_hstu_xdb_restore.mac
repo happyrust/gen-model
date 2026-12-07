@@ -1,0 +1,23 @@
+-- 登记: gen-model #143 | 语义: 把 /300-A-42/B1 的 HSTU 写回 /A3B/PA300（<portable-ref>）。预期：同一条级联再走一遍，
+-- 两只支撑件回到改之前的位置。
+-- expected_net: cancelled | restore 搭档: 本文件是 support/compre_hstu_xdb_apply.mac 的 restore
+--
+-- 工程: APS（MDB /ALL），只在私有副本上跑。写绝对值，重跑幂等。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-SUPPORT-COMPRE-HSTU-XDB-RESTORE-ALIVE
+{{RUN_PREFIX}}-W4-SP-B1
+Q REF
+Q NAME
+Q HSTU
+HSTU {{CATA_HSTU}}
+Q HSTU
+Q HBOR
+{{RUN_PREFIX}}-W4-SP-S1-A1
+Q REF
+Q NAME
+Q COMPRE
+Q POS WRT /*
+{{RUN_PREFIX}}-W4-SP-B1
+SAVEWORK 'AIOS suite support/compre_hstu_xdb restore: {{RUN_PREFIX}}-W4-SP-B1 HSTU -> PA300'
+$P PORTABLE-CASE-SUPPORT-COMPRE-HSTU-XDB-RESTORE-DONE
+ALPHA LOG END

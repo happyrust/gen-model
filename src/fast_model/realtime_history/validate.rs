@@ -1,15 +1,7 @@
 //! 实时历史几何查询的入参校验（design §1.2 第 1、2 步）。
-//!
 //! handler 以 `Option<String>` 接全部参数、交给 [`validate_request`] 裁决，避免 axum `Query`
-//! 反序列化失败时回 axum 自带的 400 体。一个请求同时有多处错时只报优先级最高的一条
-//! （Requirement 6.16）：
-//!
 //! 1. 字段（Requirement 6.6）：缺 / 非法 `dbnum` → 缺 `unit_refno` → refno 格式错 → refno 所属库 ≠ `dbnum`。
-//!    前两者是 400 `INVALID_FIELD`，后两者是 400 `INVALID_REFNO`，`detail.field` 写参数名。
-//! 2. 选择器（Requirement 6.2）：`sesno` 与 `time` 恰好一个；`sesno` ∈ [1, 2³¹−1]；`time` 合
 //!    [`parse_instant_text`] 的语法。否则 400 `INVALID_SELECTOR`，`detail.params` 列出无效参数名
-//!    （都带或都不带时为 `["sesno", "time"]`）。
-//!
 //! 空串与只含空白的值：`dbnum` / `unit_refno` 按缺字段处理；`sesno` / `time` 按「带了但无效」处理。
 
 use e3d_io::refno::RefNo;
@@ -35,7 +27,6 @@ pub struct RealtimeQueryParams {
 pub enum RealtimeSelector {
     Sesno(u32),
     /// 时间点；不带偏移时为 [`ParsedInstant::Floating`]，解析会话时按版本表链序中
-    /// 第一条带时间行的偏移解释（design §1.5 第 4 点）。
     At(ParsedInstant),
 }
 
@@ -51,20 +42,11 @@ pub struct ValidatedRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestError {
     /// 缺字段或字段值非法（`dbnum` / `unit_refno`）。
-    InvalidField {
-        field: &'static str,
-        message: String,
-    },
+    InvalidField { field: &'static str, message: String, },
     /// refno 格式错，或所属库与 `dbnum` 不一致。
-    InvalidRefno {
-        field: &'static str,
-        message: String,
-    },
+    InvalidRefno { field: &'static str, message: String, },
     /// 选择器无效；`params` 按 `sesno`、`time` 的顺序列出。
-    InvalidSelector {
-        params: Vec<&'static str>,
-        message: String,
-    },
+    InvalidSelector { params: Vec<&'static str>, message: String, },
 }
 
 impl RequestError {
@@ -76,9 +58,7 @@ impl RequestError {
         }
     }
 
-    pub fn status(&self) -> u16 {
-        400
-    }
+    pub fn status(&self) -> u16 { 400 }
 
     pub fn message(&self) -> &str {
         match self {
@@ -111,11 +91,7 @@ impl std::error::Error for RequestError {}
 pub fn validate_request(params: &RealtimeQueryParams) -> Result<ValidatedRequest, RequestError> {
     let (dbnum, unit) = validate_fields(params)?;
     let selector = validate_selector(params.sesno.as_deref(), params.time.as_deref())?;
-    Ok(ValidatedRequest {
-        dbnum,
-        unit,
-        selector,
-    })
+    Ok(ValidatedRequest { dbnum, unit, selector, })
 }
 
 fn validate_fields(params: &RealtimeQueryParams) -> Result<(u32, RefNo), RequestError> {
@@ -135,26 +111,18 @@ fn validate_fields(params: &RealtimeQueryParams) -> Result<(u32, RefNo), Request
         })?;
     let unit = parse_refno(refno_text).ok_or_else(|| RequestError::InvalidRefno {
         field: "unit_refno",
-        message: format!(
-            "unit_refno must be two positive integers joined by '_' or '/', got {refno_text:?}"
-        ),
+        message: format!("unit_refno must be two positive integers joined by '_' or '/', got {refno_text:?}"),
     })?;
     if unit.dbno() != dbnum {
         return Err(RequestError::InvalidRefno {
             field: "unit_refno",
-            message: format!(
-                "unit_refno {refno_text} belongs to dbnum {}, not requested dbnum {dbnum}",
-                unit.dbno()
-            ),
+            message: format!("unit_refno {refno_text} belongs to dbnum {}, not requested dbnum {dbnum}", unit.dbno()),
         });
     }
     Ok((dbnum, unit))
 }
 
-fn validate_selector(
-    sesno: Option<&str>,
-    time: Option<&str>,
-) -> Result<RealtimeSelector, RequestError> {
+fn validate_selector(sesno: Option<&str>, time: Option<&str>) -> Result<RealtimeSelector, RequestError> {
     match (sesno, time) {
         (Some(_), Some(_)) => Err(RequestError::InvalidSelector {
             params: vec!["sesno", "time"],
@@ -175,17 +143,13 @@ fn validate_selector(
             .map(RealtimeSelector::At)
             .ok_or_else(|| RequestError::InvalidSelector {
                 params: vec!["time"],
-                message: format!(
-                    "time must match YYYY-MM-DD[T| ]HH:mm[:ss[.fff]][Z|±HH:MM], got {text:?}"
-                ),
+                message: format!("time must match YYYY-MM-DD[T| ]HH:mm[:ss[.fff]][Z|±HH:MM], got {text:?}"),
             }),
     }
 }
 
 /// 非空白值；空串或只含空白视为没带。
-fn present(value: Option<&str>) -> Option<&str> {
-    value.filter(|text| !text.trim().is_empty())
-}
+fn present(value: Option<&str>) -> Option<&str> { value.filter(|text| !text.trim().is_empty()) }
 
 /// 十进制正整数（只认 ASCII 数字，可带前导零），落在 `u32` 内且 > 0。
 fn parse_positive(text: &str) -> Option<u32> {
@@ -230,8 +194,7 @@ mod tests {
     #[test]
     fn accepts_sesno_selector_with_either_separator() {
         for refno in ["24384_23257", "24384/23257"] {
-            let ok = validate_request(&params(Some(DBNUM), Some(refno), Some("42"), None))
-                .expect("valid request");
+            let ok = validate_request(&params(Some(DBNUM), Some(refno), Some("42"), None)).expect("valid request");
             assert_eq!(ok.dbnum, 8000);
             assert_eq!(ok.unit, RefNo::new(24384, 23257));
             assert_eq!(ok.selector, RealtimeSelector::Sesno(42));
@@ -248,28 +211,10 @@ mod tests {
 
     #[test]
     fn accepts_time_selector_keeping_missing_offset_floating() {
-        let ok = validate_request(&params(
-            Some(DBNUM),
-            Some(UNIT),
-            None,
-            Some("2026-06-01 09:30"),
-        ))
-        .unwrap();
-        assert!(matches!(
-            ok.selector,
-            RealtimeSelector::At(ParsedInstant::Floating(_))
-        ));
-        let ok = validate_request(&params(
-            Some(DBNUM),
-            Some(UNIT),
-            None,
-            Some("2026-06-01T09:30:00+08:00"),
-        ))
-        .unwrap();
-        assert!(matches!(
-            ok.selector,
-            RealtimeSelector::At(ParsedInstant::Offset(_))
-        ));
+        let ok = validate_request(&params(Some(DBNUM), Some(UNIT), None, Some("2026-06-01 09:30"))).unwrap();
+        assert!(matches!(ok.selector, RealtimeSelector::At(ParsedInstant::Floating(_))));
+        let ok = validate_request(&params(Some(DBNUM), Some(UNIT), None, Some("2026-06-01T09:30:00+08:00"))).unwrap();
+        assert!(matches!(ok.selector, RealtimeSelector::At(ParsedInstant::Offset(_))));
     }
 
     #[test]
@@ -338,11 +283,7 @@ mod tests {
             (Some(""), Some("")),
         ] {
             let e = error_of(params(Some(DBNUM), Some(UNIT), sesno, time));
-            assert_eq!(
-                e.code(),
-                "INVALID_SELECTOR",
-                "sesno={sesno:?} time={time:?}"
-            );
+            assert_eq!(e.code(), "INVALID_SELECTOR", "sesno={sesno:?} time={time:?}");
             assert_eq!(e.status(), 400);
             assert_eq!(e.detail(), json!({ "params": ["sesno", "time"] }));
         }
@@ -397,18 +338,10 @@ mod tests {
             (e.code(), e.detail()),
             ("INVALID_FIELD", json!({ "field": "unit_refno" }))
         );
-        // refno 格式错、选择器错 → INVALID_REFNO。
         let e = error_of(params(Some(DBNUM), Some("garbage"), Some("0"), None));
         assert_eq!(e.code(), "INVALID_REFNO");
-        // 库不一致、选择器两个都带 → INVALID_REFNO。
-        let e = error_of(params(
-            Some("8001"),
-            Some(UNIT),
-            Some("1"),
-            Some("2026-01-01T00:00:00Z"),
-        ));
+        let e = error_of(params(Some("8001"), Some(UNIT), Some("1"), Some("2026-01-01T00:00:00Z")));
         assert_eq!(e.code(), "INVALID_REFNO");
-        // 字段全对 → 才轮到选择器。
         let e = error_of(params(Some(DBNUM), Some(UNIT), Some("0"), None));
         assert_eq!(e.code(), "INVALID_SELECTOR");
     }
@@ -428,30 +361,16 @@ mod tests {
         assert_eq!(p.time, None);
     }
 
-    // Feature: model-version-timeline-scrub, Property 33: 请求校验与错误优先级（后端）
-    // **Validates: Requirements 6.2, 6.6, 6.16**
-    //
-    // 生成器给每个参数带上「缺失 / 合法 / 非法」标签，参考判定只看标签与
-    // `RefNo::new(..).dbno()`，不复用被测的解析函数。
     mod prop_request_validation {
         use proptest::prelude::*;
-
         use super::*;
 
-        /// 生成器给出的参数分类。
         #[derive(Debug, Clone)]
         enum DbnumCase {
             Missing(Option<String>),
             Invalid(String),
-            /// 合法，取值等于 refno 的库号（refno 不合法时取 `fallback`）；`zeros` 为前导零个数。
-            MatchRefno {
-                zeros: usize,
-                fallback: u32,
-            },
-            Other {
-                text: String,
-                value: u32,
-            },
+            MatchRefno { zeros: usize, fallback: u32, },
+            Other { text: String, value: u32, },
         }
 
         #[derive(Debug, Clone)]
@@ -482,7 +401,6 @@ mod tests {
             sesno: SesnoCase,
             time: TimeCase,
         }
-
         impl Case {
             fn dbnum_value(&self) -> Option<u32> {
                 match &self.dbnum {
@@ -494,7 +412,6 @@ mod tests {
                     DbnumCase::Other { value, .. } => Some(*value),
                 }
             }
-
             fn to_params(&self) -> RealtimeQueryParams {
                 let dbnum = match &self.dbnum {
                     DbnumCase::Missing(text) => text.clone(),
@@ -520,12 +437,7 @@ mod tests {
                     TimeCase::Absent => None,
                     TimeCase::Invalid(text) | TimeCase::Valid { text, .. } => Some(text.clone()),
                 };
-                RealtimeQueryParams {
-                    dbnum,
-                    unit_refno,
-                    sesno,
-                    time,
-                }
+                RealtimeQueryParams { dbnum, unit_refno, sesno, time, }
             }
         }
 
@@ -574,7 +486,6 @@ mod tests {
                 }
             }
         }
-
         fn actual(params: &RealtimeQueryParams) -> Expected {
             match validate_request(params) {
                 Err(e) => {
@@ -589,9 +500,6 @@ mod tests {
                 },
             }
         }
-
-        // ---- 文本生成 ----
-
         fn missing_text() -> impl Strategy<Value = Option<String>> {
             prop_oneof![
                 Just(None),
@@ -599,15 +507,9 @@ mod tests {
                 "[ \t]{1,3}".prop_map(Some),
             ]
         }
-
-        /// 十进制正整数文本，可带前导零。
-        fn positive_text(
-            range: std::ops::RangeInclusive<u32>,
-        ) -> impl Strategy<Value = (String, u32)> {
+        fn positive_text(range: std::ops::RangeInclusive<u32>) -> impl Strategy<Value = (String, u32)> {
             (range, 0usize..3).prop_map(|(n, zeros)| (format!("{}{}", "0".repeat(zeros), n), n))
         }
-
-        /// 非空白、但不是 u32 内正整数的文本；不含 `_` 与 `/`。
         fn non_positive_text() -> impl Strategy<Value = String> {
             prop_oneof![
                 "0{1,4}",
@@ -619,7 +521,6 @@ mod tests {
                 "[0-9]{1,4}[.a-z+ ][0-9]{0,3}",
             ]
         }
-
         fn dbnum_case() -> impl Strategy<Value = DbnumCase> {
             prop_oneof![
                 1 => missing_text().prop_map(DbnumCase::Missing),
@@ -630,15 +531,10 @@ mod tests {
                     .prop_map(|(text, value)| DbnumCase::Other { text, value }),
             ]
         }
-
         fn refno_case() -> impl Strategy<Value = RefnoCase> {
             let word0 = prop_oneof![1u32..=100_000, 1u32..=u32::MAX]
                 .prop_filter("refno 库号须为正", |w0| RefNo::new(*w0, 1).dbno() != 0);
-            let valid = (
-                word0,
-                positive_text(1..=u32::MAX),
-                prop_oneof![Just('_'), Just('/')],
-            )
+            let valid = (word0, positive_text(1..=u32::MAX), prop_oneof![Just('_'), Just('/')])
                 .prop_map(|(w0, (w1_text, w1), sep)| RefnoCase::Valid {
                     text: format!("{w0}{sep}{w1_text}"),
                     refno: RefNo::new(w0, w1),
@@ -664,7 +560,6 @@ mod tests {
                 5 => valid,
             ]
         }
-
         fn sesno_case() -> impl Strategy<Value = SesnoCase> {
             prop_oneof![
                 2 => Just(SesnoCase::Absent),
@@ -679,8 +574,6 @@ mod tests {
                     .prop_map(|(text, value)| SesnoCase::Valid { text, value }),
             ]
         }
-
-        /// 合法时间点：`YYYY-MM-DD[T| ]HH:mm[:ss[.f{1,3}]][Z|±HH:MM]`，日 ≤ 28 保证日历有效。
         fn valid_time() -> impl Strategy<Value = (String, bool)> {
             let date = (1970u32..=2099, 1u32..=12, 1u32..=28);
             let clock = (0u32..=23, 0u32..=59);
@@ -691,13 +584,7 @@ mod tests {
                 (prop_oneof![Just('+'), Just('-')], 0u32..=23, 0u32..=59)
                     .prop_map(|(s, h, m)| Some(format!("{s}{h:02}:{m:02}"))),
             ];
-            (
-                date,
-                prop_oneof![Just('T'), Just(' ')],
-                clock,
-                seconds,
-                offset,
-            )
+            (date, prop_oneof![Just('T'), Just(' ')], clock, seconds, offset)
                 .prop_map(|((y, mo, d), sep, (h, mi), seconds, offset)| {
                     let mut text = format!("{y:04}-{mo:02}-{d:02}{sep}{h:02}:{mi:02}");
                     if let Some((s, frac)) = seconds {
@@ -714,7 +601,6 @@ mod tests {
                     (text, has_offset)
                 })
         }
-
         fn invalid_time() -> impl Strategy<Value = String> {
             let y = 1970u32..=2099;
             prop_oneof![
@@ -737,7 +623,6 @@ mod tests {
                 valid_time().prop_map(|(t, _)| format!(" {t}")),
             ]
         }
-
         fn time_case() -> impl Strategy<Value = TimeCase> {
             prop_oneof![
                 2 => Just(TimeCase::Absent),
@@ -745,7 +630,6 @@ mod tests {
                 3 => valid_time().prop_map(|(text, has_offset)| TimeCase::Valid { text, has_offset }),
             ]
         }
-
         fn case() -> impl Strategy<Value = Case> {
             (dbnum_case(), refno_case(), sesno_case(), time_case()).prop_map(
                 |(dbnum, refno, sesno, time)| Case {
@@ -756,7 +640,6 @@ mod tests {
                 },
             )
         }
-
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(100))]
 

@@ -623,12 +623,9 @@ persist 从 ~20 s 降到 ~2.6 s；但设计库几乎全是新建，收益 <stron
 
 <div class="callout tip"><span class="tag">先决条件</span>
 性能相关的一切都<strong>必须 <code>--release</code></strong>：同一份 <code>collect_changes</code>，
-debug 150 s、release 1.6 s，<strong>差 93 倍</strong>。用默认 debug 跑埋点会得出「解析才是瓶颈」的错误结论。<br>
-release 可执行文件还需要 <code>D:\Rust\target\debug</code> 里那 104 个 DLL（OpenCASCADE 等），
-release 目录下一个都没有，不加进 PATH 会直接 <code>STATUS_DLL_NOT_FOUND</code> 退出。</div>
+debug 150 s、release 1.6 s，<strong>差 93 倍</strong>。用默认 debug 跑埋点会得出「解析才是瓶颈」的错误结论。</div>
 
 <pre><code><span class="tok-c"># 环境</span>
-$env:PATH = <span class="tok-s">"D:\Rust\target\debug;$env:PATH"</span>
 $env:AIOS_FOLD_TEST_FILE = <span class="tok-s">"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\amssys"</span>
 
 <span class="tok-c"># 窗口成分 / 重复度分布 / 折叠收益估算（只读，不连库）</span>

@@ -70,7 +70,7 @@
 - [ ] T018 `cargo fmt`；定向 `cargo test --lib data_interface::update_scope` 与
       `data_interface::increment_manager`；CI 口径全量单测
       （`--no-default-features --features ws,gen_model,manifold,project_hd`）；
-      `cargo check`（release 口径带 `occ,http_api`）。
+      `cargo check`（release 口径带 `http_api`）。
 
 ## Dependencies
 

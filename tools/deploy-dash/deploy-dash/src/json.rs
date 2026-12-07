@@ -256,6 +256,44 @@ impl Parser<'_> {
     }
 }
 
+/// `/api/v1/health` 里必备数据那一格（`essential_data`，ADR-110）：后端每次启动都要把 SYST 等库入到文件的最新会话，
+/// 这一格说入完了没有。老后端没有这一格：三样都是空的。面板和只看驱动共用这一份解析。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EssentialSnap {
+    /// `ready` / `loading` / `failed` / `off`；空串 = 后端没报。
+    pub verdict: String,
+    /// 后端给的那句原因，最多留 600 字。
+    pub reason: String,
+    /// 逐库的计数；这种形态不入库（`off`）时后端不报数。
+    pub counts: Option<crate::model::EssentialCounts>,
+}
+
+impl EssentialSnap {
+    /// 原因最多留多少字：后端会把十几个库逐个点名，全留着状态快照太胖。
+    pub const REASON_MAX_CHARS: usize = 600;
+
+    pub fn from_health(j: &Json) -> Self {
+        let ed = j.get("essential_data");
+        if ed.is_null() {
+            return Self::default();
+        }
+        let num = |key: &str| ed.get(key).u64().map(|n| n as u32);
+        let counts = num("total").map(|total| crate::model::EssentialCounts {
+            total,
+            reached: num("reached").unwrap_or(0),
+            failed: num("failed").unwrap_or(0),
+            behind: num("behind").unwrap_or(0),
+        });
+        Self { verdict: ed.get("verdict").text(), reason: ed.get("reason").text().chars().take(Self::REASON_MAX_CHARS).collect(), counts }
+    }
+
+    pub fn apply(&self, h: &mut crate::model::BackendHealth) {
+        h.essential_verdict = self.verdict.clone();
+        h.essential_reason = self.reason.clone();
+        h.essential_counts = self.counts;
+    }
+}
+
 /// `/api/v1/health` 里房间参照模型那一节。面板和只看驱动共用这一份解析。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoomSnap {
@@ -456,6 +494,11 @@ pub fn intent_label(intent: &str) -> String {
 /// `/api/v1/queue` 一行里 Spec 041 / 043 加的格子与任务号 → 面板模型。节点带出的库的系统库进度在顶层
 /// `node_generate_ingest.active[]`，按任务号（行上没有就按库号）对上。老后端没有这些格子，读出来全是空的。
 pub fn queue_row_extra(r: &Json, active: &[Json]) -> crate::model::QueueRowExtra {
+    queue_row_extra_with_blockers(r, active, &[])
+}
+
+/// 同 [`queue_row_extra`]，另外用队列顶层 `blockers` 标出 `waiting_on` 里已经失败或停跑的库号。
+pub fn queue_row_extra_with_blockers(r: &Json, active: &[Json], blockers: &[Json]) -> crate::model::QueueRowExtra {
     use crate::model::{LinkWaitRow, PrereqProgress, QueueRowExtra, RowProgress};
     let task_id = r.get("task_id").text();
     let dbnum = r.get("dbnum").u64();
@@ -491,6 +534,9 @@ pub fn queue_row_extra(r: &Json, active: &[Json]) -> crate::model::QueueRowExtra
         since: link.get("since").str().map(str::to_owned),
         until: link.get("until").str().map(str::to_owned),
     });
+    let waiting_on: Vec<u32> = r.get("waiting_on").arr().iter().filter_map(Json::u64).map(|v| v as u32).collect();
+    let blocked: Vec<u32> = blockers.iter().filter_map(|b| b.get("dbnum").u64().map(|v| v as u32)).collect();
+    let waiting_on_blocked: Vec<u32> = waiting_on.iter().copied().filter(|d| blocked.contains(d)).collect();
     QueueRowExtra {
         task_id,
         db_type: r.get("db_type").text(),
@@ -498,7 +544,8 @@ pub fn queue_row_extra(r: &Json, active: &[Json]) -> crate::model::QueueRowExtra
         end_sesno: sesno("end_sesno"),
         model_start_sesno: sesno("model_start_sesno"),
         source: r.get("source").text(),
-        waiting_on: r.get("waiting_on").arr().iter().filter_map(Json::u64).map(|v| v as u32).collect(),
+        waiting_on: waiting_on.clone(),
+        waiting_on_blocked,
         origin_refno: r.get("origin_refno").text(),
         pause_release: r.get("pause_release").text(),
         prerequisites,
@@ -508,8 +555,8 @@ pub fn queue_row_extra(r: &Json, active: &[Json]) -> crate::model::QueueRowExtra
 }
 
 /// `/api/v1/tasks?kind=data_batch`（一页或几页拼起来）→ 近 24 小时做完的数据任务（按完成时刻新的在前，
-/// 至多 [`RECENT_MAX`] 条）与（没失败的, 失败的）件数。`partial`（模型有失败的根）算没失败；`yielded`
-/// （初始化门中途关了，没跑的行原样留着）不算做完。同一任务号只算一次。
+/// 至多 [`RECENT_MAX`] 条）与（没失败的, 失败的）件数。`partial`（部分模型根生成失败）算失败，
+/// 和落盘失败账同一口径；`yielded`（初始化门中途关了，没跑的行原样留着）不算做完。同一任务号只算一次。
 pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::model::DoneRow>, (u32, u32)) {
     let day = std::time::Duration::from_secs(24 * 3600);
     let mut seen = std::collections::HashSet::new();
@@ -517,14 +564,17 @@ pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::mo
         .iter()
         .filter(|t| matches!(t.get("kind").str(), None | Some("data_batch")))
         .filter(|t| matches!(t.get("state").str(), Some("succeeded" | "partial" | "failed")))
-        .filter(|t| seen.insert(t.get("task_id").text()))
+        .filter(|t| {
+            let id = t.get("task_id").text();
+            id.is_empty() || seen.insert(id)
+        })
         .filter_map(|t| {
             let at = t.get("finished_at").str().and_then(crate::data::parse_iso)?;
             if now.duration_since(at).unwrap_or_default() >= day {
                 return None;
             }
             let started = t.get("started_at").str().and_then(crate::data::parse_iso);
-            let ok = t.get("state").str() != Some("failed");
+            let ok = t.get("state").str() == Some("succeeded");
             let sesno = |key: &str| t.get(key).f64().map(|v| v as i64);
             Some(crate::model::DoneRow {
                 dbnum: t.get("dbnum").u64().unwrap_or(0) as u32,
@@ -534,7 +584,7 @@ pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::mo
                 end_sesno: sesno("end_sesno"),
                 at: Some(at),
                 ms: started.and_then(|s| at.duration_since(s).ok()).map(|d| d.as_millis() as u64),
-                note: if ok { done_note(t) } else { failure_note(t) },
+                note: finish_note(t, ok),
             })
         })
         .collect();
@@ -543,6 +593,22 @@ pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::mo
     let counts = (done.len() as u32 - failed, failed);
     done.truncate(RECENT_MAX);
     (done, counts)
+}
+
+/// 失败走 [`failure_note`]。`partial` 常常没有 `result` 里的失败句，但进度上有「失败 N 根」：
+/// 给不出原因时留这句，避免和落盘失败账对得上、备注却是空的。
+fn finish_note(t: &Json, ok: bool) -> String {
+    if ok {
+        return done_note(t);
+    }
+    let reason = failure_note(t);
+    if t.get("state").str() == Some("partial") && reason == "后端没有给出原因" {
+        let progress = done_note(t);
+        if progress != "没有变化" {
+            return progress;
+        }
+    }
+    reason
 }
 
 /// 做完的那条一句话：数据改了几条（初始化没有分项就写存了几个元素）、模型几根，0 的不写；都没有是「没有变化」。
@@ -614,10 +680,20 @@ fn parse_room_rule(r: &Json) -> Option<crate::model::RoomRule> {
     if r.is_null() {
         return None;
     }
+    let extract_rule = {
+        let s = r.get("extract_rule").text();
+        if s.is_empty() { None } else { Some(s) }
+    };
+    let name_rule = {
+        let s = r.get("name_rule").text();
+        if s.is_empty() { None } else { Some(s) }
+    };
     Some(crate::model::RoomRule {
         room_noun: r.get("room_noun").text(),
         panel_depth: r.get("panel_depth").u64().unwrap_or(0) as u32,
-        key_words: r.get("key_words").arr().iter().map(|v| v.text()).filter(|s| !s.is_empty()).take(8).collect(),
+        key_words: r.get("key_words").arr().iter().map(|v| v.text()).filter(|s| !s.is_empty()).take(16).collect(),
+        extract_rule,
+        name_rule,
         name_rule_text: r.get("name_rule_text").text(),
     })
 }
@@ -1032,6 +1108,17 @@ mod tests {
         assert_eq!(queue_row_extra(&rows[2], active), crate::model::QueueRowExtra::default(), "老后端的行：新格子全空");
     }
 
+    /// `waiting_on` 里已经出现在队列顶层 `blockers` 的库号记入 `waiting_on_blocked`；不传 blockers 时为空。
+    #[test]
+    fn waiting_on_blocked_marks_dbnums_that_already_failed() {
+        let row = Json::parse(r#"{"dbnum":8000,"waiting_on":[1112,24381,7997]}"#).unwrap();
+        let blockers = Json::parse(r#"[{"dbnum":1112},{"dbnum":7997,"state":"failed"}]"#).unwrap();
+        let extra = queue_row_extra_with_blockers(&row, &[], blockers.arr());
+        assert_eq!(extra.waiting_on, vec![1112, 24381, 7997]);
+        assert_eq!(extra.waiting_on_blocked, vec![1112, 7997]);
+        assert!(queue_row_extra(&row, &[]).waiting_on_blocked.is_empty());
+    }
+
     /// Spec 043 的队列行：派发门关着时排着的行带 `waiting_on_link`，三种原因原样读进来；没有这格的行是 `None`。
     #[test]
     fn queue_rows_read_the_spec_043_link_wait() {
@@ -1100,7 +1187,7 @@ mod tests {
         )
         .unwrap();
         let (rows, counts) = recent_tasks(t.get("tasks").arr(), now);
-        assert_eq!(counts, (3, 1));
+        assert_eq!(counts, (2, 2), "partial 计入失败");
         let brief: Vec<(&str, u32, bool, &str)> = rows.iter().map(|r| (r.note.as_str(), r.dbnum, r.ok, r.intent.as_str())).collect();
         assert_eq!(
             brief,
@@ -1108,11 +1195,37 @@ mod tests {
                 ("新增 1 · 修改 1 · 模型 2 根", 7997, true, "增量"),
                 ("2 根元素生成失败", 8000, false, "补模型"),
                 ("没有变化", 7352, true, ""),
-                ("保存 170,086 个元素 · 模型 6,772 根 · 失败 3 根", 1112, true, "初始化"),
+                ("保存 170,086 个元素 · 模型 6,772 根 · 失败 3 根", 1112, false, "初始化"),
             ]
         );
+        assert!(!rows.iter().find(|r| r.dbnum == 1112).unwrap().ok, "partial 计入失败");
         assert_eq!((rows[0].ms, rows[0].start_sesno, rows[0].end_sesno), (Some(12_600), Some(447), Some(448)));
         assert_eq!(rows[2].ms, None, "没有开跑时刻就不写用时");
+
+        let rooted = Json::parse(
+            r#"{"tasks":[
+            {"task_id":"p","kind":"data_batch","state":"partial","dbnum":9001,
+             "finished_at":"2026-11-19T11:00:00+08:00","units_failed":1,
+             "result":{"units":[{"root_refno":"24381/9","noun":"EQUI","status":"failed","message":"网格为空"}]}}
+        ]}"#,
+        )
+        .unwrap();
+        let (rows, counts) = recent_tasks(rooted.get("tasks").arr(), now);
+        assert_eq!(counts, (0, 1));
+        assert!(!rows[0].ok);
+        assert_eq!(rows[0].note, "1 根没生成成：24381/9（EQUI）：网格为空");
+
+        // 缺少 task_id 的老记录不会被误去重折叠成一条
+        let no_id = Json::parse(
+            r#"{"tasks":[
+            {"kind":"data_batch","state":"succeeded","dbnum":7997,"finished_at":"2026-11-19T15:00:00+08:00"},
+            {"kind":"data_batch","state":"succeeded","dbnum":8000,"finished_at":"2026-11-19T14:00:00+08:00"}
+        ]}"#,
+        )
+        .unwrap();
+        let (rows, counts) = recent_tasks(no_id.get("tasks").arr(), now);
+        assert_eq!(counts, (2, 0));
+        assert_eq!(rows.iter().map(|r| r.dbnum).collect::<Vec<_>>(), vec![7997, 8000]);
     }
 
     /// 失败原因的取法与后端一致：没有批次消息时先看没生成成的根，再看告警的最后一条。
@@ -1126,6 +1239,44 @@ mod tests {
         );
         assert_eq!(note(r#"{"batch":{"message":"收集失败"},"warnings":["w"]}"#), "收集失败");
         assert_eq!(note(r#"{"batch":null,"warnings":[]}"#), "后端没有给出原因");
+    }
+
+    /// 必备数据那一格（ADR-110）：结论、原因、计数三样都读得出来；老后端没有这一格时三样都是空的；这种形态不入库（off）时
+    /// 后端不报数；太长的原因只留前 600 字；后端多给的格子（逐库清单、读不出头的文件）不碍事。
+    #[test]
+    fn parses_essential_data_and_tolerates_backends_without_it() {
+        let failed = r#"{"status":"degraded","blocking_conditions":["essential_data"],"essential_data":{
+            "verdict":"failed","reason":"DICT 5100：入库失败 3 次，已停止自动重试：文件被占用",
+            "settled_at":"2026-11-26T21:30:00+08:00","waited_ms":70635,
+            "total":17,"reached":16,"failed":1,"behind":0,
+            "libraries":[{"dbnum":5100,"db_type":"DICT","state":"failed","attempts":3}],"unreadable_files":[]}}"#;
+        let snap = EssentialSnap::from_health(&Json::parse(failed).unwrap());
+        assert_eq!(snap.verdict, "failed");
+        assert!(snap.reason.contains("DICT 5100") && snap.reason.contains("已停止自动重试"));
+        assert_eq!(snap.counts, Some(crate::model::EssentialCounts { total: 17, reached: 16, failed: 1, behind: 0 }));
+        let mut health = crate::model::BackendHealth::default();
+        snap.apply(&mut health);
+        assert_eq!((health.essential_verdict.as_str(), health.essential_counts.map(|c| c.reached)), ("failed", Some(16)));
+        assert_eq!(health.essential_reason, snap.reason);
+
+        let loading = r#"{"essential_data":{"verdict":"loading","reason":"还在入库：SYST 8191（running）","settled_at":null,"waited_ms":null,"total":17,"reached":3,"failed":0,"behind":0,"libraries":[]}}"#;
+        let snap = EssentialSnap::from_health(&Json::parse(loading).unwrap());
+        assert_eq!((snap.verdict.as_str(), snap.counts.map(|c| (c.total, c.reached))), ("loading", Some((17, 3))));
+
+        // 老后端：健康接口里没有这一格。
+        let old = EssentialSnap::from_health(&Json::parse(r#"{"status":"ok","queue_paused":false}"#).unwrap());
+        assert_eq!(old, EssentialSnap::default());
+        assert!(old.verdict.is_empty() && old.reason.is_empty() && old.counts.is_none());
+
+        // 读透形态不入库：只有结论和一句缘由，没有数。
+        let off = EssentialSnap::from_health(&Json::parse(r#"{"essential_data":{"verdict":"off","reason":"读透形态不入库，必备数据直接读库文件"}}"#).unwrap());
+        assert_eq!((off.verdict.as_str(), off.counts), ("off", None));
+
+        // 原因太长：只留前 600 字（按字数，不按字节）。
+        let long = format!(r#"{{"essential_data":{{"verdict":"failed","reason":"{}","total":1,"reached":0}}}}"#, "库".repeat(900));
+        let snap = EssentialSnap::from_health(&Json::parse(&long).unwrap());
+        assert_eq!(snap.reason.chars().count(), EssentialSnap::REASON_MAX_CHARS);
+        assert_eq!(snap.counts, Some(crate::model::EssentialCounts { total: 1, reached: 0, failed: 0, behind: 0 }));
     }
 
     #[test]
@@ -1679,5 +1830,55 @@ mod tests {
         for _ in 0..8 {
             assert_eq!(w.step(&snap("ready", "g1", false, None)), RoomWatch::Wait);
         }
+    }
+}
+
+/// 「重新初始化必备数据」的回执（`POST /api/v1/project/meta/reinitialize`，与 `/update/execute` 同形）说成一句：
+/// 排上了哪几个库、被阻断的库与原因。排上的行在「增量任务」页看进度。
+pub fn reinit_meta_message(body: &str) -> String {
+    let Ok(j) = Json::parse(body) else {
+        return "已交给后端重新初始化必备数据".to_string();
+    };
+    let mut queued: Vec<u64> = ["enqueued", "merged", "already_covered"]
+        .iter()
+        .flat_map(|key| j.get(key).arr().iter().filter_map(|row| row.get("dbnum").u64()))
+        .collect();
+    queued.sort_unstable();
+    queued.dedup();
+    let blocked: Vec<String> = j
+        .get("blocked")
+        .arr()
+        .iter()
+        .map(|row| {
+            let dbnum = row.get("dbnum").u64().map_or_else(|| "?".to_string(), |d| d.to_string());
+            format!("库 {dbnum}：{}", row.get("reason").text())
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if queued.is_empty() {
+        parts.push("没有排上任何库".to_string());
+    } else {
+        let list = queued.iter().map(u64::to_string).collect::<Vec<_>>().join("、");
+        parts.push(format!("已排进数据队列：库 {list}，进度看「增量任务」"));
+    }
+    if !blocked.is_empty() {
+        parts.push(format!("被阻断：{}", blocked.join("；")));
+    }
+    parts.join("；")
+}
+
+#[cfg(test)]
+mod reinit_meta_tests {
+    use super::reinit_meta_message;
+
+    #[test]
+    fn a_reinit_meta_receipt_reads_as_one_sentence() {
+        let body = r#"{"enqueued":[{"dbnum":8191},{"dbnum":8190}],"merged":[{"dbnum":8001}],"already_covered":[],"blocked":[{"dbnum":8002,"reason":"库类型变更"}],"warnings":[]}"#;
+        assert_eq!(
+            reinit_meta_message(body),
+            "已排进数据队列：库 8001、8190、8191，进度看「增量任务」；被阻断：库 8002：库类型变更"
+        );
+        assert_eq!(reinit_meta_message(r#"{"enqueued":[]}"#), "没有排上任何库");
+        assert_eq!(reinit_meta_message("not json"), "已交给后端重新初始化必备数据");
     }
 }

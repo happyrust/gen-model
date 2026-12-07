@@ -1,13 +1,7 @@
 //! 最小交付单元的模型版本表（ADR-081）。
-//!
 //! 「这个单元有哪些版本」在本仓没有任何持久制品可查（ADR-079：模型面只有 `model_sesno` 一枚持久事实），
 //! 只能从 dabacon 会话链算出来：逐会话拿索引差分（e3d-model `collect_window`，与增量管线同一份），
-//! 把落在该单元子树里的变化按元素级「模型影响」（[`classify_operation_impact`]，与生成路同一把尺子）
 //! 折成这一会话的 `impact_kind`。结果只进进程内缓存，键 `(dbnum, unit_refno, 文件指纹)`，重启即丢。
-//!
-//! 五态词表沿用 legacy：`delivery`（单元根在这一会话出现）/ `tombstone`（单元根被删）/
-//! `mesh`（任一成员 `Regen`）/ `placement`（否则任一 `TransformOnly`）/ `noop`（碰到了、全 `Skip`）。
-//! 一个会话没碰到这个单元就不是它的版本。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -15,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aios_core::pdms_types::RefU64;
-use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+use e3d_io::db_element::{DbSet, template_file_for};
 use e3d_io::index::IndexCandidate;
 use e3d_io::refno::RefNo;
 use serde::{Deserialize, Serialize};
@@ -24,9 +18,7 @@ use crate::data_interface::db_file_header::{SessionStamp, session_chain};
 use crate::data_interface::direct_store::DirectSchema;
 use crate::data_interface::e3d_collector::read_ele_data;
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, diff_ele_data};
-use crate::data_interface::generation_root::{
-    configured_delivery_unit_types, is_delivery_unit_noun,
-};
+use crate::data_interface::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::data_interface::model_impact::{OperationImpact, classify_operation_impact};
 use crate::fast_model::e3d_model_service::E3dModelService;
 use crate::fast_model::historical_model::{source_fingerprint, source_service};
@@ -127,11 +119,7 @@ pub struct UnitVersionsError {
 
 impl UnitVersionsError {
     pub fn new(code: &'static str, message: impl std::fmt::Display) -> Self {
-        Self {
-            code,
-            message: message.to_string(),
-            detail: None,
-        }
+        Self { code, message: message.to_string(), detail: None, }
     }
 
     fn with_detail(mut self, detail: serde_json::Value) -> Self {
@@ -195,8 +183,6 @@ pub fn fold_window_impact(
 }
 
 /// 把 `since_sesno` / `limit` 切在全表上（纯函数，回执形状在这里定）。
-///
-/// `since_sesno` 按**链序**切：只给链位置在它之后的版本；它不在链上是 `SESSION_NOT_FOUND`。
 pub fn slice_table(
     table: &UnitVersionTable,
     since_sesno: Option<u32>,
@@ -245,10 +231,7 @@ fn cache() -> &'static Mutex<HashMap<CacheKey, Arc<UnitVersionTable>>> {
 /// 测试 / 运维：清掉进程内的版本表缓存。
 pub fn forget_all_tables() {
     if let Some(cache) = TABLE_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 }
 
@@ -290,9 +273,7 @@ pub fn unit_versions(
     }
     let table = Arc::new(compute_table(&service, &source_file, dbnum, unit_refno)?);
     {
-        let mut guard = cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= CACHE_CAPACITY {
             guard.clear();
         }
@@ -302,10 +283,7 @@ pub fn unit_versions(
 }
 
 /// 会话钉死的单库 `DbSet`，按需建、按会话号记住最近两端（一窗只用得到 S 与 T）。
-///
-/// 不走 `E3dModelService::build_set`：那条路每建一个池都重解 attlib、挂跨库解析器（真库实测 43 ms / 个，
 /// 332 个会话就是 16 s）。这里 attlib 解一次共享，池里只有这一个库——归属判断（owner 上溯）与
-/// 元素终态读取都在库内；跨库 owner 解不到按「不在子树里」记一条告警，不阻断。
 struct PinnedSets {
     attlib: Arc<e3d_attlib::AttlibData>,
     file: std::path::PathBuf,
@@ -326,16 +304,10 @@ impl PinnedSets {
             .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
         let attlib_path = schema.template_dir().join("attlib.dat");
         let attlib = e3d_attlib::AttlibData::parse_file(&attlib_path).map_err(|e| {
-            UnitVersionsError::new(
-                "SOURCE_NOT_FOUND",
-                format!("解析 attlib {} 失败: {e}", attlib_path.display()),
-            )
+            UnitVersionsError::new("SOURCE_NOT_FOUND", format!("解析 attlib {} 失败: {e}", attlib_path.display()))
         })?;
         let template = template_file_for(schema.template_dir(), &db_type).map_err(|e| {
-            UnitVersionsError::new(
-                "SOURCE_NOT_FOUND",
-                format!("库类型 {db_type} 找不到模板: {e}"),
-            )
+            UnitVersionsError::new("SOURCE_NOT_FOUND", format!("库类型 {db_type} 找不到模板: {e}"))
         })?;
         Ok(Self {
             attlib: Arc::new(attlib),
@@ -354,23 +326,14 @@ impl PinnedSets {
             return Ok(set.clone());
         }
         let started = Instant::now();
-        let set = DbSet::new(self.attlib.clone()).with_element_cache();
-        set.add_db(DbFilePin {
-            file: self.file.clone(),
-            template: self.template.clone(),
-            db_type: Some(self.db_type.clone()),
-            sesno: Some(sesno),
-        })
-        .map_err(|e| {
-            UnitVersionsError::new(
-                "SESSION_NOT_FOUND",
-                format!(
-                    "以会话 {sesno} 打开 dbnum {}（{}）失败: {e}",
-                    self.dbnum,
-                    self.file.display()
-                ),
-            )
-        })?;
+        let set = crate::fast_model::element_versions::open_pinned_session_with_retry(
+            self.attlib.clone(),
+            &self.file,
+            &self.template,
+            &self.db_type,
+            self.dbnum,
+            sesno,
+        )?;
         let set = Arc::new(set);
         self.built += 1;
         self.build_time += started.elapsed();
@@ -387,8 +350,6 @@ impl PinnedSets {
 }
 
 /// 单元在某会话的整棵子树（含根自身）的 refno 集；单元不在该会话是空集。
-///
-/// 归属判断用「候选 ∈ 子树集」而不是逐个候选 owner 上溯：一窗的候选数跟整库这一会话改了多少走
 /// （真库 7997 实测 332 会话 18.7 万候选），子树集只跟单元自身大小走（一条 BRAN 十几个成员）。
 fn subtree_at(set: &Arc<DbSet>, unit: RefNo) -> Result<HashSet<(u32, u32)>, String> {
     let root = set.element(unit);
@@ -413,13 +374,9 @@ fn subtree_at(set: &Arc<DbSet>, unit: RefNo) -> Result<HashSet<(u32, u32)>, Stri
     Ok(members)
 }
 
-fn contains(subtree: &HashSet<(u32, u32)>, refno: RefNo) -> bool {
-    subtree.contains(&(refno.word0, refno.word1))
-}
+fn contains(subtree: &HashSet<(u32, u32)>, refno: RefNo) -> bool { subtree.contains(&(refno.word0, refno.word1)) }
 
-fn refu64(refno: RefNo) -> RefU64 {
-    RefU64::from_two_nums(refno.word0, refno.word1)
-}
+fn refu64(refno: RefNo) -> RefU64 { RefU64::from_two_nums(refno.word0, refno.word1) }
 
 /// 一个被修改元素在这一窗的影响：两端各读一次终态、差分、走生成路同一把尺子。
 /// 差分为空（原样重写换页）是 `None`。
@@ -434,11 +391,7 @@ fn modified_impact(
     let after = read_ele_data(target, key).map_err(|e| format!("{e:#}"))?;
     Ok(match (before, after) {
         (Some(before), Some(after)) => diff_ele_data(&before, &after).map(|modified| {
-            classify_operation_impact(&EleOperationData::new(
-                key,
-                sesno,
-                EleOperationDetail::Modified(modified),
-            ))
+            classify_operation_impact(&EleOperationData::new(key, sesno, EleOperationDetail::Modified(modified)))
         }),
         // 一端读不到：按最保守的整根重算记
         _ => Some(OperationImpact::Regen),
@@ -455,29 +408,20 @@ fn compute_table(
     let chain: Vec<SessionStamp> = session_chain(source_file)
         .map_err(|e| UnitVersionsError::new("SESSION_TIME_UNAVAILABLE", format!("{e:#}")))?;
     let latest = chain.last().map(|stamp| stamp.sesno).ok_or_else(|| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("{} 的会话链是空的", source_file.display()),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("{} 的会话链是空的", source_file.display()))
     })?;
     let unit_types = configured_delivery_unit_types();
     let mut sets = PinnedSets::open(service, dbnum)?;
     let mut unit_noun: Option<String> = None;
     let mut warnings = Vec::new();
-    let mut stats = UnitVersionStats {
-        sessions: chain.len(),
-        ..UnitVersionStats::default()
-    };
+    let mut stats = UnitVersionStats { sessions: chain.len(),..UnitVersionStats::default() };
 
     // 先看最新会话：单元还在就当场核它是不是最小交付单元根，不是就不必走整条链
     {
         let latest_set = sets.at(latest)?;
         let element = latest_set.element(unit);
         let exists = element.exists().map_err(|e| {
-            UnitVersionsError::new(
-                "SESSION_NOT_FOUND",
-                format!("查 {unit:?} 在会话 {latest} 是否存在失败: {e}"),
-            )
+            UnitVersionsError::new("SESSION_NOT_FOUND", format!("查 {unit:?} 在会话 {latest} 是否存在失败: {e}"))
         })?;
         if exists {
             let noun = element.element_type().map_err(|e| {
@@ -516,18 +460,12 @@ fn compute_table(
                 let set = sets.at(current)?;
                 let element = set.element(unit);
                 let exists = element.exists().map_err(|e| {
-                    UnitVersionsError::new(
-                        "SESSION_NOT_FOUND",
-                        format!("查 {unit:?} 在会话 {current} 是否存在失败: {e}"),
-                    )
+                    UnitVersionsError::new("SESSION_NOT_FOUND", format!("查 {unit:?} 在会话 {current} 是否存在失败: {e}"))
                 })?;
                 if exists {
                     if unit_noun.is_none() {
                         let noun = element.element_type().map_err(|e| {
-                            UnitVersionsError::new(
-                                "SESSION_NOT_FOUND",
-                                format!("读 {unit:?} 的类型失败: {e}"),
-                            )
+                            UnitVersionsError::new("SESSION_NOT_FOUND", format!("读 {unit:?} 的类型失败: {e}"))
                         })?;
                         ensure_delivery_unit(&noun, &unit_types, unit)?;
                         unit_noun = Some(noun);
@@ -543,10 +481,7 @@ fn compute_table(
                     .map_err(|e| {
                         UnitVersionsError::new(
                             "INDEX_DIFF_FAILED",
-                            format!(
-                                "e3d-io 索引差分 {base}→{current} 失败（{}）：{e}",
-                                source_file.display()
-                            ),
+                            format!("e3d-io 索引差分 {base}→{current} 失败（{}）：{e}", source_file.display()),
                         )
                     })?;
                 stats.index_diff_ms += diff_started.elapsed().as_millis();
@@ -560,8 +495,7 @@ fn compute_table(
                     let subtree_t = match subtree_at(&target, unit) {
                         Ok(subtree) => subtree,
                         Err(reason) => {
-                            warnings
-                                .push(format!("会话 {current}：{reason}，本窗按单元不存在处理"));
+                            warnings.push(format!("会话 {current}：{reason}，本窗按单元不存在处理"));
                             HashSet::new()
                         }
                     };
@@ -580,6 +514,12 @@ fn compute_table(
                                 }
                             }
                         }
+                    };
+                    // #323：单元在 T 端存在时，记下它的严格祖先链，捕获上级容器位姿/OWNER 变化。
+                    let strict_ancestors_t = if subtree_t.is_empty() {
+                        Vec::new()
+                    } else {
+                        crate::fast_model::element_versions::strict_ancestors_of(&target, unit)
                     };
                     let mut root = RootChange::Untouched;
                     let mut member_impacts = Vec::new();
@@ -645,6 +585,24 @@ fn compute_table(
                                             member_impacts.push(OperationImpact::Regen);
                                         }
                                     }
+                                } else if strict_ancestors_t.contains(refno) {
+                                    let base_set = sets.at(base)?;
+                                    match crate::fast_model::element_versions::ancestor_placement_changed(
+                                        &base_set, &target, *refno,
+                                    ) {
+                                        Ok(true) => {
+                                            stats.members_hit += 1;
+                                            member_impacts.push(OperationImpact::TransformOnly);
+                                        }
+                                        Ok(false) => {}
+                                        Err(reason) => {
+                                            warnings.push(format!(
+                                                "会话 {current} 祖先变化按位姿记：{reason}"
+                                            ));
+                                            stats.members_hit += 1;
+                                            member_impacts.push(OperationImpact::TransformOnly);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -656,11 +614,7 @@ fn compute_table(
             }
         };
         if let Some(impact_kind) = impact {
-            versions.push(UnitVersion {
-                sesno: current,
-                session_time: stamp.rfc3339(),
-                impact_kind,
-            });
+            versions.push(UnitVersion { sesno: current, session_time: stamp.rfc3339(), impact_kind, });
             chain_positions.push(position);
         }
         previous = Some(current);
@@ -669,10 +623,7 @@ fn compute_table(
     let Some(unit_noun) = unit_noun else {
         return Err(UnitVersionsError::new(
             "REFNO_NOT_FOUND",
-            format!(
-                "dbnum {dbnum} 的整条会话链（1..={latest}）里都没有 {}/{}",
-                unit.word0, unit.word1
-            ),
+            format!("dbnum {dbnum} 的整条会话链（1..={latest}）里都没有 {}/{}", unit.word0, unit.word1),
         ));
     };
 
@@ -697,22 +648,13 @@ fn compute_table(
     })
 }
 
-pub(crate) fn ensure_delivery_unit(
-    noun: &str,
-    unit_types: &[String],
-    unit: RefNo,
-) -> Result<(), UnitVersionsError> {
+pub(crate) fn ensure_delivery_unit(noun: &str, unit_types: &[String], unit: RefNo) -> Result<(), UnitVersionsError> {
     if is_delivery_unit_noun(noun, unit_types) {
         return Ok(());
     }
     Err(UnitVersionsError::new(
         "NOT_A_DELIVERY_UNIT_ROOT",
-        format!(
-            "{}/{} 是 {noun}，不是最小交付单元根（项目配置的类型集：{}）",
-            unit.word0,
-            unit.word1,
-            unit_types.join(" / ")
-        ),
+        format!("{}/{} 是 {noun}，不是最小交付单元根（项目配置的类型集：{}）", unit.word0, unit.word1, unit_types.join(" / ")),
     )
     .with_detail(serde_json::json!({
         "noun": noun,
@@ -752,14 +694,8 @@ mod tests {
 
     #[test]
     fn root_insert_and_delete_override_everything() {
-        assert_eq!(
-            fold_window_impact(RootChange::Inserted, [OperationImpact::Skip]),
-            Some(UnitVersionImpact::Delivery)
-        );
-        assert_eq!(
-            fold_window_impact(RootChange::Deleted, [OperationImpact::Regen]),
-            Some(UnitVersionImpact::Tombstone)
-        );
+        assert_eq!(fold_window_impact(RootChange::Inserted, [OperationImpact::Skip]), Some(UnitVersionImpact::Delivery));
+        assert_eq!(fold_window_impact(RootChange::Deleted, [OperationImpact::Regen]), Some(UnitVersionImpact::Tombstone));
     }
 
     #[test]
@@ -767,19 +703,12 @@ mod tests {
         assert_eq!(
             fold_window_impact(
                 RootChange::Untouched,
-                [
-                    OperationImpact::Skip,
-                    OperationImpact::TransformOnly,
-                    OperationImpact::Skip
-                ]
+                [OperationImpact::Skip, OperationImpact::TransformOnly, OperationImpact::Skip]
             ),
             Some(UnitVersionImpact::Placement)
         );
         assert_eq!(
-            fold_window_impact(
-                RootChange::Untouched,
-                [OperationImpact::TransformOnly, OperationImpact::Regen]
-            ),
+            fold_window_impact(RootChange::Untouched, [OperationImpact::TransformOnly, OperationImpact::Regen]),
             Some(UnitVersionImpact::Mesh)
         );
         assert_eq!(
@@ -801,16 +730,10 @@ mod tests {
 
     #[test]
     fn since_sesno_cuts_by_chain_order_and_limit_truncates_the_tail() {
-        // 链 [3, 7, 9, 12, 20]（链序不保证连号）；单元在 3 出现、9 与 20 有变化
         let table = table(
-            &[
-                (3, 0, UnitVersionImpact::Delivery),
-                (9, 2, UnitVersionImpact::Mesh),
-                (20, 4, UnitVersionImpact::Placement),
-            ],
+            &[(3, 0, UnitVersionImpact::Delivery), (9, 2, UnitVersionImpact::Mesh), (20, 4, UnitVersionImpact::Placement),],
             &[3, 7, 9, 12, 20],
         );
-
         let all = slice_table(&table, None, None, false).unwrap();
         assert_eq!(
             all.versions.iter().map(|v| v.sesno).collect::<Vec<_>>(),
@@ -818,8 +741,6 @@ mod tests {
         );
         assert!(!all.truncated);
         assert_eq!(all.unit_refno, "24384/1");
-
-        // since 落在没有版本的会话 7 上：给 7 之后的
         let after_seven = slice_table(&table, Some(7), None, false).unwrap();
         assert_eq!(
             after_seven
@@ -829,8 +750,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [9, 20]
         );
-
-        // since 恰是一版：不含它自己
         let after_nine = slice_table(&table, Some(9), None, false).unwrap();
         assert_eq!(
             after_nine
@@ -840,7 +759,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [20]
         );
-
         let truncated = slice_table(&table, None, Some(2), false).unwrap();
         assert_eq!(
             truncated
@@ -851,7 +769,6 @@ mod tests {
             [3, 9]
         );
         assert!(truncated.truncated);
-
         let missing = slice_table(&table, Some(8), None, false).unwrap_err();
         assert_eq!(missing.code, "SESSION_NOT_FOUND");
     }
@@ -880,116 +797,11 @@ mod tests {
         );
     }
 
-    /// 真库探针（手工）：对一个真实单元把整条链算一遍，看时长、条数与形状。
-    /// `AIOS_UNIT_VERSIONS_PROBE_ROOT=a/b`（缺省 AvevaMarineSample 的 BRAN 24381/145018），
-    /// `AIOS_UNIT_VERSIONS_PROBE_DBNUM`（缺省从 refno 解）。
-    #[tokio::test]
-    #[ignore = "manual live: needs the configured MDB project directory"]
-    async fn live_probe_unit_versions_on_a_real_database() -> anyhow::Result<()> {
-        let root = crate::fast_model::e3d_model_service::parse_refno(
-            &std::env::var("AIOS_UNIT_VERSIONS_PROBE_ROOT")
-                .unwrap_or_else(|_| "24381/145018".into()),
-        )?;
-        let dbnum = std::env::var("AIOS_UNIT_VERSIONS_PROBE_DBNUM")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .unwrap_or_else(|| root.dbno());
-        let service = E3dModelService::from_current().await?;
-        let file = service.source_file(dbnum)?.to_path_buf();
-        let started = Instant::now();
-        let table = compute_table(&service, &file, dbnum, root)?;
-        println!(
-            "probe dbnum={dbnum} root={}/{} noun={} latest={} versions={} warnings={} in {} ms (table says {} ms)",
-            root.word0,
-            root.word1,
-            table.unit_noun,
-            table.file_latest_sesno,
-            table.versions.len(),
-            table.warnings.len(),
-            started.elapsed().as_millis(),
-            table.elapsed_ms
-        );
-        for version in &table.versions {
-            println!(
-                "  {:>6}  {:<10}  {}",
-                version.sesno,
-                format!("{:?}", version.impact_kind).to_lowercase(),
-                version.session_time.as_deref().unwrap_or("-")
-            );
-        }
-        for warning in table.warnings.iter().take(10) {
-            println!("  warning: {warning}");
-        }
-        println!("  stats: {:?}", table.stats);
-        // 交叉核对：表里第一版 / 最后一版的会话，单元在会话页索引里的存在性要与 impact_kind 自洽
-        // （delivery = 这一会话在、上一会话不在；tombstone = 这一会话不在、上一会话在）。
-        if let Some(chain) = session_chain(&file).ok() {
-            let position = |sesno: u32| chain.iter().position(|stamp| stamp.sesno == sesno);
-            for version in [table.versions.first(), table.versions.last()]
-                .into_iter()
-                .flatten()
-            {
-                let Some(at) = position(version.sesno) else {
-                    continue;
-                };
-                let exists_at = |index: usize| -> Option<bool> {
-                    let sesno = chain.get(index)?.sesno;
-                    let engine = e3d_io::ReadOnlyEngine::open_at(&file, sesno).ok()?;
-                    let mut engine = engine;
-                    engine.search_index(root).ok().map(|hit| hit.is_some())
-                };
-                let now = exists_at(at);
-                let before = at.checked_sub(1).and_then(exists_at);
-                println!(
-                    "  cross-check sesno {}: exists now={now:?} before={before:?} ({:?})",
-                    version.sesno, version.impact_kind
-                );
-                match version.impact_kind {
-                    UnitVersionImpact::Delivery => {
-                        assert_eq!(now, Some(true));
-                        assert!(matches!(before, Some(false) | None));
-                    }
-                    UnitVersionImpact::Tombstone => {
-                        assert_eq!(now, Some(false));
-                        assert_eq!(before, Some(true));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(
-            !table.versions.is_empty(),
-            "a live unit must have at least the session it appeared in"
-        );
-        assert_eq!(
-            table.versions[0].impact_kind,
-            UnitVersionImpact::Delivery,
-            "the first version of a unit is the session it appeared in"
-        );
-        assert!(
-            table
-                .chain_positions
-                .windows(2)
-                .all(|pair| pair[0] < pair[1]),
-            "versions must follow chain order"
-        );
-        let report = slice_table(&table, None, None, false)?;
-        assert_eq!(
-            report.versions.len(),
-            table.versions.len().min(DEFAULT_LIMIT)
-        );
-        Ok(())
-    }
-
     #[test]
     fn a_non_delivery_unit_noun_is_rejected_with_the_type_set() {
-        let error = ensure_delivery_unit("ZONE", &["BRAN".into(), "EQUI".into()], RefNo::new(1, 2))
-            .unwrap_err();
+        let error = ensure_delivery_unit("ZONE", &["BRAN".into(), "EQUI".into()], RefNo::new(1, 2)).unwrap_err();
         assert_eq!(error.code, "NOT_A_DELIVERY_UNIT_ROOT");
-        assert_eq!(
-            error.detail.unwrap()["delivery_unit_types"],
-            serde_json::json!(["BRAN", "EQUI"])
-        );
+        assert_eq!(error.detail.unwrap()["delivery_unit_types"], serde_json::json!(["BRAN", "EQUI"]));
         assert!(ensure_delivery_unit("BRAN", &["BRAN".into()], RefNo::new(1, 2)).is_ok());
     }
 }

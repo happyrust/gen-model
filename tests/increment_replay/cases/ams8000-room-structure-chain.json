@@ -1,0 +1,166 @@
+{
+ "name": "ams8000-room-structure-chain",
+ "registry": [
+  "INC-G03"
+ ],
+ "budget_gate": true,
+ "_doc": "INC-G03 回放链：2026-11-04 隔离副本（E:/reverse/e3d/replay-src）ams8000_0001 首跑 suite 的房定义变更三连窗。1923 基线（suite 搭建在 1689-1691，FRMW /AIOS-SUITE-RM-R201=24384/103787、PANE R201-P1=24384/103789、PAVERT V2/V3=24384/103792-3）→ 1925 pane_move apply（PANE BY D 200，房定义元素整块位移）→ 1929 pane restore → 1933 pave_move apply（PAVE V2/V3 局部 W 各外扩 200）→ 1937 pave restore → 1941 frmw_rename apply（FRMW 改名 /AIOS-SUITE-NOT-A-ROOM，房关键字消失）→ 1945 frmw restore。三步 apply 各钉 rooms_equal_fresh_init（房表与全新初始化逐行相等 = 边数与全量相同）。夹具无逐会话快照（录制产物散失），cut 台账照常。 2026-11-17 首跑全绿（650s）：当时 31acdabc2 修复多根批量回读纪元前 103787 因第 2 根冷根误回退而记成 regen；31acdabc2 合入后 1925 两个根（103786 与 103787）均经 durable hydrate 走成 transform，样本 PANE 103789；1933 pave 外扩两单元 regen；1941 frmw 改名 metadata_only=1、零模型单元，房表 234→232/4567→4566（R201 消失）经房间管线收敛；三处 apply 步的房表与全新初始化逐行相等。 预算门实跑 ok 3 / warn 0 / fail 0 / 只记 4（1933/1937 两窗候选 >2 元素按 I02 规约只记不判）。",
+ "dbnum": 8000,
+ "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+ "fixture_dir": "tests/fixtures/sessions/ams8000-room-structure-chain",
+ "start": 1923,
+ "init": {
+  "to": 1923,
+  "records_present": [
+   "24384/103789",
+   "24384/103787"
+  ]
+ },
+ "steps": [
+  {
+   "to": 1925,
+   "task_state": "succeeded",
+   "unit_count": 2,
+   "unit_kinds": {
+    "24384/103786": "transform",
+    "24384/103787": "transform"
+   },
+   "geometry_moved": {
+    "24384/103786": 1,
+    "24384/103787": 1
+   },
+   "plan_totals": {
+    "candidates": 2,
+    "modified": 2,
+    "rolled_up": 1,
+    "no_model": 1,
+    "cascades": 1,
+    "regen": 1
+   },
+   "rooms_equal_fresh_init": true,
+   "geometry_sample": {
+    "24384/103786": [
+     "24384_103789"
+    ],
+    "24384/103787": [
+     "24384_103789"
+    ]
+   }
+  },
+  {
+   "to": 1929,
+   "task_state": "succeeded",
+   "unit_count": 2,
+   "unit_kinds": {
+    "24384/103786": "transform",
+    "24384/103787": "transform"
+   },
+   "geometry_moved": {
+    "24384/103786": 1,
+    "24384/103787": 1
+   },
+   "plan_totals": {
+    "candidates": 2,
+    "modified": 2,
+    "rolled_up": 1,
+    "no_model": 1,
+    "cascades": 1,
+    "regen": 1
+   },
+   "geometry_sample": {
+    "24384/103786": [
+     "24384_103789"
+    ],
+    "24384/103787": [
+     "24384_103789"
+    ]
+   }
+  },
+  {
+   "to": 1933,
+   "task_state": "succeeded",
+   "unit_count": 2,
+   "unit_kinds": {
+    "24384/103786": "regen",
+    "24384/103787": "regen"
+   },
+   "geometry_moved": {
+    "24384/103786": 1,
+    "24384/103787": 1
+   },
+   "plan_totals": {
+    "candidates": 4,
+    "modified": 4,
+    "rolled_up": 2,
+    "no_model": 2,
+    "cache_stamp": 1,
+    "cascades": 2,
+    "regen": 1
+   },
+   "rooms_equal_fresh_init": true,
+   "geometry_sample": {
+    "24384/103786": [
+     "24384_103789"
+    ],
+    "24384/103787": [
+     "24384_103789"
+    ]
+   }
+  },
+  {
+   "to": 1937,
+   "task_state": "succeeded",
+   "unit_count": 2,
+   "unit_kinds": {
+    "24384/103786": "regen",
+    "24384/103787": "regen"
+   },
+   "geometry_moved": {
+    "24384/103786": 1,
+    "24384/103787": 1
+   },
+   "plan_totals": {
+    "candidates": 4,
+    "modified": 4,
+    "rolled_up": 2,
+    "no_model": 2,
+    "cache_stamp": 1,
+    "cascades": 2,
+    "regen": 1
+   },
+   "geometry_sample": {
+    "24384/103786": [
+     "24384_103789"
+    ],
+    "24384/103787": [
+     "24384_103789"
+    ]
+   }
+  },
+  {
+   "to": 1941,
+   "task_state": "succeeded",
+   "unit_count": 0,
+   "plan_totals": {
+    "candidates": 2,
+    "modified": 2,
+    "no_model": 2,
+    "metadata_only": 1,
+    "regen": 0
+   },
+   "rooms_equal_fresh_init": true
+  },
+  {
+   "to": 1945,
+   "task_state": "succeeded",
+   "unit_count": 0,
+   "plan_totals": {
+    "candidates": 2,
+    "modified": 2,
+    "no_model": 2,
+    "metadata_only": 1,
+    "regen": 0
+   }
+  }
+ ]
+}

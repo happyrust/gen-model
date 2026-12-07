@@ -1,0 +1,31 @@
+# #site-import-modal .modal
+<div class="modal modal-lg">
+  <div class="modal-head">
+    <h2 id="site-import-title">
+      "快速同步 / 导入服务器站点"
+    <div class="modal-head-tools">
+      <button class="btn-sm" type="button">
+        <svg aria-hidden="true" class="ico sm">
+          <use href="#i-plus">
+        "手动填单台 IP…"
+      <button aria-label="关闭" class="icon-btn">
+        <svg aria-hidden="true" class="ico">
+          <use href="#i-x">
+  <div class="modal-body">
+    <div class="share-top-bar">
+      <span class="modal-desc">
+        "粘贴同事发来的分享链接、口令或带令牌地址，自动解析并检测连通性后一键加入左侧站点列表。"
+    <textarea aria-label="分享链接或站点配置输入" class="share-textarea" id="site-import-input" placeholder="支持粘贴：\n#) 面板分享链接 http://#/#import=… 或口令 aios-site://…\n#) 单台服务器链接 http://#/#token=… 或每行一条 IP:端口" rows="#" .value="">
+    <div id="site-import-msg" class="field-msg">  （藏着，里面不记）
+    <div id="site-import-preview" class="hidden share-list">  （藏着，里面不记）
+  <div class="modal-foot">
+    <div class="grow">
+      <label class="check">
+        <input checked="" id="site-import-switch" type="checkbox" .value="on" .checked=true>
+        <span>
+          "导入后立即切换到目标站点"
+    <button id="btn-import-reprobe" class="hidden">  （藏着，里面不记）
+    <button type="button">
+      "取消"
+    <button class="primary" disabled="" id="btn-site-import-confirm" type="button">
+      "导入选中站点"

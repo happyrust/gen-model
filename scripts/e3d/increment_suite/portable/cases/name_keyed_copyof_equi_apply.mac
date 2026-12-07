@@ -1,0 +1,27 @@
+-- 登记: 名称口径用例 8b（变更类型 CT-S1；方案 §9.1） | 语义: 在 ZONE 下新建一台名叫 /Copy-of-{{RUN_PREFIX_STEM}}-EQ-B 的设备（带一个无名 BOX）
+-- expected_net: cancelled（由 restore 删掉） | restore 搭档: name_keyed/copyof_equi_restore.mac
+-- 预期名称口径: 结果里完全没有这台设备（自动命名的交付单元），计入 skipped.auto_named 与 skipped.unnamed_units；
+--   rs-server 对它的做法与改动前相同（设备名字含 Copy-of，不发）。
+-- 幂等：先删掉上一次没还原留下的同名设备（COLLECT，不按名导航）。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-NK-COPYOF-EQUI-APPLY-ALIVE
+{{RUN_PREFIX}}-8000-Z
+Q REF
+Q NAME
+VAR !left COLLECT ALL EQUIPMENT WITH (NAME EQ '/Copy-of-{{RUN_PREFIX_STEM}}-EQ-B') FOR CE
+DO !e VALUES !left
+  !!CE = !e.dbref()
+  DELETE EQUI
+ENDDO
+{{RUN_PREFIX}}-8000-Z
+NEW EQUIPMENT /Copy-of-{{RUN_PREFIX_STEM}}-EQ-B
+POS E 104000 N 20000 U 0
+Q REF
+Q NAME
+NEW BOX XLEN 400 YLEN 400 ZLEN 400
+Q REF
+Q NAME
+Q OWNE
+SAVEWORK 'AIOS suite name_keyed/copyof_equi apply: EQUI named Copy-of created'
+$P PORTABLE-CASE-NK-COPYOF-EQUI-APPLY-DONE
+ALPHA LOG END

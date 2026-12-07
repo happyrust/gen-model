@@ -202,11 +202,13 @@ pub fn place_blob(root: &Path, sha: &str, rel: &str, last_use: bool) -> Result<(
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("建目录 {} 失败：{e}", dir.display()))?;
     }
-    if last_use {
+    let res = if last_use {
         move_to(&blob, &dst).map_err(|e| format!("把内容放到 {} 失败：{e}", dst.display()))
     } else {
         std::fs::copy(&blob, &dst).map(|_| ()).map_err(|e| format!("复制内容到 {} 失败：{e}", dst.display()))
-    }
+    };
+    res?;
+    store::sync_executable_permission(rel, None, &dst).map_err(|e| format!("设置 {} 可执行权限失败：{e}", dst.display()))
 }
 
 /// 换一个文件：`backup`（旧的挪进备份）+ `place`（新的放上去）。先写日志再动手。
@@ -372,7 +374,10 @@ pub fn rollback(root: &Path, applied: &Applied) -> (u32, Vec<String>) {
                     }
                 }
                 match move_to(&bak, &target) {
-                    Ok(()) => restored += 1,
+                    Ok(()) => {
+                        let _ = store::sync_executable_permission(&line.path, Some(&bak), &target);
+                        restored += 1;
+                    }
                     Err(e) => errors.push(format!("{}：换回失败（{e}）", line.path)),
                 }
             }

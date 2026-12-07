@@ -43,6 +43,9 @@ function New-FakeRelease([string]$Template = $script:RelTemplate, [bool]$Templat
     if ($TemplateBom) { [System.IO.File]::WriteAllText($templatePath, $text, $script:RelBom) } else { [System.IO.File]::WriteAllText($templatePath, $text, $script:TestUtf8) }
     Write-TestFile (Join-Path $src 'resource\surreal\a.surql' ) 'DEFINE FUNCTION fn::a() { RETURN 1; };'
     Write-TestFile (Join-Path $src 'resource\surreal\b.surql') 'DEFINE FUNCTION fn::b() { RETURN 2; };'
+    Write-TestFile (Join-Path $src 'resource\ssc_level.xlsx') 'fake ssc_level table'
+    Write-TestFile (Join-Path $src 'resource\专业分类.xlsx') 'fake major table'
+    Write-TestFile (Join-Path $src 'resource\ssc_room.xlsx') 'fake table that PBS does not read'
     Write-TestFile (Join-Path $src 'schema\e3d31\nouns.json') '{"nouns":[]}'
     Write-TestFile (Join-Path $src 'schema\README.md') 'schema readme'
     Write-TestFile (Join-Path $src 'web\index.html') '<html>plant-ui</html>'
@@ -61,10 +64,16 @@ function New-FakeRelease([string]$Template = $script:RelTemplate, [bool]$Templat
         Write-TestFile (Join-Path $src "www\$demo") 'demo'
     }
     Write-TestFile (Join-Path $src 'rs\resource\surreal\a.surql') 'DEFINE FUNCTION fn::a() { RETURN 1; };'
+    Write-TestFile (Join-Path $src 'rs\resource\布置密码本-新元数据标准映射.xlsx') 'fake codebook xlsx'
+    Write-TestFile (Join-Path $src 'rs\resource\公称直径对照表.txt') '15 1/2'
     Write-TestFile (Join-Path $src 'rs\resource\keep.txt') 'keep'
     Write-TestFile (Join-Path $src 'rs\resource\HOLE_RECORD\x.json') '{}'
     Write-TestFile (Join-Path $src 'rs\resource\metadata_archive\y.txt') 'y'
     Write-TestFile (Join-Path $src 'rs\resource\threed_blueprint\z.txt') 'z'
+    Write-TestFile (Join-Path $src 'rs\resource\【元数据】计划安排.xlsx') 'draft plan'
+    Write-TestFile (Join-Path $src 'rs\resource\【元数据】计划安排 - 副本.xlsx') 'draft plan copy'
+    Write-TestFile (Join-Path $src 'rs\resource\20220614-SSC房间下组织结构.pdf') 'pdf ref'
+    Write-TestFile (Join-Path $src 'rs\resource\化工元数据导入测试.xlsx') 'dev sample'
     Write-TestFile (Join-Path $src 'rs\assets\logo.txt') 'logo'
     $spec = [ordered]@{
         package_name = 'fake-package-test'
@@ -162,7 +171,7 @@ Test '清单：列出来的每个文件都在、大小和校验值都对；目�
     $sum = [int64]0
     foreach ($f in $m.files) { $sum += [int64]$f.bytes }
     Assert-Equal $sum ([int64]$m.totals.bytes_without_manifest) '总字节数'
-    foreach ($must in 'stack.ps1', 'stack.cmd', 'start.cmd', '开始.cmd', 'stop.cmd', '停止.cmd', 'status.cmd', '状态.cmd', 'stack.default.toml', 'stack.example.toml', 'README.txt', '安装和测试说明.md', 'bin/surreal.exe', 'bin/aios-database.exe', 'bin/rs-server.exe', 'bin/nginx/nginx.exe', 'bin/nginx/conf/mime.types', 'bin/vcruntime140.dll', 'config/DbOption.factory.toml', 'resource/surreal/a.surql', 'schema/e3d31/nouns.json', 'web/index.html', 'www/index.html', 'rs-server/resource/surreal/a.surql', 'rs-server/assets/logo.txt') {
+    foreach ($must in 'stack.ps1', 'stack.cmd', 'start.cmd', '开始.cmd', 'stop.cmd', '停止.cmd', 'status.cmd', '状态.cmd', 'stack.default.toml', 'stack.example.toml', 'README.txt', '安装和测试说明.md', 'bin/surreal.exe', 'bin/aios-database.exe', 'bin/rs-server.exe', 'bin/nginx/nginx.exe', 'bin/nginx/conf/mime.types', 'bin/vcruntime140.dll', 'config/DbOption.factory.toml', 'resource/surreal/a.surql', 'schema/e3d31/nouns.json', 'web/index.html', 'www/index.html', 'rs-server/resource/surreal/a.surql', 'rs-server/resource/布置密码本-新元数据标准映射.xlsx', 'rs-server/resource/公称直径对照表.txt', 'rs-server/assets/logo.txt') {
         Assert-True ($listed -contains $must) "清单里有 $must"
     }
     Assert-True ($listed -notcontains 'stack.toml') '包里没有 stack.toml（那是用户自己的）'
@@ -186,7 +195,7 @@ Test '排除规则：前端的演示页、plant-ui 的本地配置、rs-server �
     $r = Invoke-Release $fake
     Assert-Equal 0 $r.Code "退出码（$($r.Text)）"
     $files = Get-StageFiles $r.Stage
-    foreach ($gone in 'www/incremental-demo/a.json', 'www/incremental-demo/sub/b.json', 'www/dimension-kernel-demo.html', 'www/dimension-perf.html', 'www/pms-review-simulator.html', 'www/test-parquet-7997.html', 'web/config.json', 'web/config.example.json', 'web/assets/config/project.json', 'rs-server/resource/HOLE_RECORD/x.json', 'rs-server/resource/metadata_archive/y.txt', 'rs-server/resource/threed_blueprint/z.txt') {
+    foreach ($gone in 'www/incremental-demo/a.json', 'www/incremental-demo/sub/b.json', 'www/dimension-kernel-demo.html', 'www/dimension-perf.html', 'www/pms-review-simulator.html', 'www/test-parquet-7997.html', 'web/config.json', 'web/config.example.json', 'web/assets/config/project.json', 'rs-server/resource/HOLE_RECORD/x.json', 'rs-server/resource/metadata_archive/y.txt', 'rs-server/resource/threed_blueprint/z.txt', 'rs-server/resource/【元数据】计划安排.xlsx', 'rs-server/resource/【元数据】计划安排 - 副本.xlsx', 'rs-server/resource/20220614-SSC房间下组织结构.pdf', 'rs-server/resource/化工元数据导入测试.xlsx') {
         Assert-True ($files -notcontains $gone) "$gone 没有带"
     }
     foreach ($kept in 'www/keep.html', 'www/assets/index-1.js', 'web/assets/app.js', 'rs-server/resource/keep.txt', 'schema/README.md') {
@@ -210,6 +219,48 @@ Test '排除规则：前端的演示页、plant-ui 的本地配置、rs-server �
     Assert-True ($files2 -notcontains 'rs-server/resource/metadata_archive/y.txt') '新名单里的没带'
     # plant-ui 那三样是写死的，不看名单
     Assert-True ($files2 -notcontains 'web/config.json') 'plant-ui 的 config.json 任何时候都不带'
+}
+
+Test 'rs-server 必需运行文件校验：缺少布置密码本-新元数据标准映射.xlsx 时拒绝出包' {
+    $fake = New-FakeRelease
+    Remove-Item -LiteralPath (Join-Path $fake.Src 'rs\resource\布置密码本-新元数据标准映射.xlsx') -Force
+    $r = Invoke-Release $fake
+    Assert-True ($r.Code -ne 0) "缺少密码本应拒绝出包（实际退出码 $($r.Code)）"
+    Assert-Match $r.Text '布置密码本-新元数据标准映射\.xlsx' '报错指明缺失的文件名'
+}
+
+Test 'PBS 的两张配置表：缺省把 resource 根下的 ssc_level.xlsx、专业分类.xlsx 带进包，别的表不带；缺一张不出包；名单可以换' {
+    $fake = New-FakeRelease
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "退出码（$($r.Text)）"
+    $files = Get-StageFiles $r.Stage
+    $listed = @($r.Manifest.files | ForEach-Object { $_.path })
+    foreach ($name in 'ssc_level.xlsx', '专业分类.xlsx') {
+        Assert-True ($files -contains "resource/$name") "resource/$name 带了"
+        Assert-True ($listed -contains "resource/$name") "清单里有 resource/$name"
+        Assert-Equal (Get-RelHash (Join-Path $fake.Src "resource\$name")) (Get-RelHash (Join-Path $r.Stage "resource\$name")) "resource/$name 和来源逐字节相同"
+    }
+    Assert-True ($files -notcontains 'resource/ssc_room.xlsx') 'PBS 不读的表不带'
+
+    $short = New-FakeRelease
+    Remove-Item -LiteralPath (Join-Path $short.Src 'resource\专业分类.xlsx')
+    $r2 = Invoke-Release $short
+    Assert-Equal 2 $r2.Code '缺一张：不出包'
+    Assert-Match $r2.Text '专业分类\.xlsx' '说出了缺的是哪一张'
+
+    $named = New-FakeRelease
+    $named.Spec['backend_resource_files'] = @('ssc_room.xlsx')
+    $r3 = Invoke-Release $named
+    Assert-Equal 0 $r3.Code "按名单出包（$($r3.Text)）"
+    $files3 = Get-StageFiles $r3.Stage
+    Assert-True ($files3 -contains 'resource/ssc_room.xlsx') '名单里的带了'
+    Assert-True ($files3 -notcontains 'resource/ssc_level.xlsx') '名单外的没带'
+
+    $none = New-FakeRelease
+    $none.Spec['backend_resource_files'] = @()
+    $r4 = Invoke-Release $none
+    Assert-Equal 0 $r4.Code "名单写成空的（$($r4.Text)）"
+    Assert-Equal 0 @(Get-StageFiles $r4.Stage | Where-Object { $_ -like 'resource/*.xlsx' }).Count '名单写成空的：一张都不带'
 }
 
 Test 'rs-server 的 plant-ui 网页包：rs-server\web\ 里只有 pkg\ 和 virtual-hole\；写 rs_server_plant_ui: false 就不带；没有 wasm 包不出包' {
@@ -482,6 +533,11 @@ Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_das
     }
     Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage 'deploy-dash.real.toml') -Raw) -match 'stack_root\s*=\s*"\."') 'deploy-dash.real.toml 指向包根目录'
     Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage '开始.cmd') -Raw) -match 'stack-dashboard\.ps1') '带部署工具时 开始.cmd 拉起控制面板'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage '停止.cmd') -Raw) -match '-AllSites') '停止.cmd 默认带 -AllSites 停全部本地站点'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage 'stop.cmd') -Raw) -match '-AllSites') 'stop.cmd 默认带 -AllSites 停全部本地站点'
+    $dashPs1 = Get-Content -LiteralPath (Join-Path $r.Stage 'stack-dashboard.ps1') -Raw
+    Assert-True ($dashPs1 -match '\$bindHost\s*=\s*''0\.0\.0\.0''') 'stack-dashboard.ps1 默认监听 0.0.0.0'
+    Assert-True ($dashPs1 -match "return\s+'rebind'") 'stack-dashboard.ps1 对仅绑定回环的旧代理自动重绑到 0.0.0.0'
     $m = $r.Manifest
     Assert-True ($null -ne $m.agent) '清单包含 agent 对象'
     Assert-Equal 'headless' $m.agent.kind 'agent.kind 为 headless'

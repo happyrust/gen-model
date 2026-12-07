@@ -1,11 +1,6 @@
 //! Process-local model write-behind state machine.
-//!
 //! The durable store is never read into this module. Root identities and rows
 //! come only from [`ModelMemoryStore`]; RocksDB is an output and cold-read
-//! baseline, never a cache-fill source.
-//!
-//! 这里只刷**根**，不盖水位（ADR-076 D5 / 增量路计划 D5）：`model_sesno` 由任务自己在收尾那一笔
-//! 里盖，任务用 [`await_roots_durable`] 等本批根的 ACK。曾经排在全部根后面、由 worker 代盖水位的
 //! `settle` 那条路已退役——两个写者写同一格水位，任务说完了库里还没有，正是它造出来的形状。
 
 use std::collections::BTreeMap;
@@ -21,8 +16,9 @@ use tokio::time::Instant;
 use super::e3d_model_service::ModelTarget;
 use super::model_db_adapter::{
     ExactAckCandidate, PersistFailureKind, PersistTarget, PersistedRows, RootPersistFailure,
-    frozen_room_calculator, persist_roots_batched_unacked,
+    persist_roots_batched_unacked,
 };
+use super::room_edge_recompute::frozen_room_calculator;
 use super::model_memory_store::{
     ModelMemoryStore, OverlayRejected, ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };
@@ -32,14 +28,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const BLOCKED_SAMPLE_LIMIT: usize = 8;
 
 /// 判定为 `Blocked` 的根多久再试一次。
-///
 /// 它曾经是一年，且 [`take_due_roots`] 还按 `status` 把 `Blocked` 整个滤掉——两者
 /// 合起来等于**永不再试**。而一个不再试的根同时也**永不可淘汰**（按根数限额的逐出只挑
-/// 已 durable ACK 的根，ADR-082 D1），于是它占的内存留到进程退出为止——上限收不下去时
-/// `OverlayEviction::still_over_limit` 只把数字报出来，不拒写（当年设想过的「撞硬上限回 503」
 /// 从来没有过，ADR-082 §背景）。房间定义一时取不到这类整批 `Blocked` 的成因本来会自愈，
-/// 代价却是把一大片内存钉死。所以这里是「很慢地重试」，不是终态：确定性失败每 10 分钟
-/// 白试一次不值几个钱，而可恢复的那些从此自己走得出来。
 const BLOCKED_RETRY: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +88,6 @@ struct State {
     ack_mismatches: u64,
     last_attempt_at: Option<String>,
     /// 本进程起以来 durable 档真写进介质的行账，逐批累加（[`DurableBatchResult::rows`]）。
-    /// 换装复验读 `/health` 前后各一次、取差，就知道这一轮到底写了多少行、发了几笔事务。
     rows_upserted: u64,
     rows_removed: u64,
     receipts_written: u64,
@@ -150,10 +140,6 @@ struct DurableBatchResult {
     failures: Vec<RootPersistFailure>,
     /// 这一批真写进介质的行账。`None` = 没走到写库那一步（根都被剔出去了 / 房间算不出来），
     /// 与「写了 0 行」不是一回事。
-    ///
-    /// durable 这一档的行账原先只活在这个函数里：`model_refresh` 那一支打的是 `durable=pending`，
-    /// `rows` / `commits` 两个计数只在非 durable 分支填，于是换装复验只数得出根、数不出行
-    /// （`ledger-seg15-frameall.md` §20.5）。这里带出来，进 [`State`] 累计、上 `/health`。
     rows: Option<PersistedRows>,
     room_edges: usize,
     max_transaction_bytes: usize,
@@ -213,14 +199,10 @@ impl PersistencePort for ProcessPersistence {
             {
                 Ok(report) => {
                     // 房间边是 bake 时带来的还是这里现算的（B/T4）：稳态下 recomputed 应为 0，
-                    // 非 0 就是回执没带 / 代号不等 / 构件集不等，值得看一眼。
-                    //
                     // 这行原先是 `log::info!` 且只在 `room_carried + room_recomputed > 0` 时打。
                     // 终端日志器只收 Warn 以上（`lib.rs` 的 `CombinedLogger`），info 只进另一个
-                    // `*_dblog.txt`——于是现场那份 stdout 日志上它一次都没出现过，durable 档写了
                     // 多少行无处可查。改成 `println!`、且只要走到写库就打，与兄弟两行
                     // （`[model-write-behind] … memory=ready durable=pending` 与 `[model-persist]`）
-                    // 同一个口子。
                     let rows = report.rows.as_ref();
                     println!(
                         "[model-write-behind] dbnum={dbnum} flushed roots={} rows={} removed={} receipts={} commits={} room_edges={} room_carried={} room_recomputed={} max_transaction_bytes={}",
@@ -268,7 +250,6 @@ struct ModelWriteBehind {
     notify: tokio::sync::Notify,
     /// 叫醒等刷盘的任务的：`notify_waiters`，每次根的状态迁移（ACK / Retryable / Blocked /
     /// 放弃）之后广播一次。跟 `notify` 分开——`notify_one` 只叫一个，混在一起会把 worker 的
-    /// 那一下叫到任务头上。
     durable: tokio::sync::Notify,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     store: &'static ModelMemoryStore,
@@ -330,12 +311,12 @@ impl ModelWriteBehind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MemoryReady {
+pub struct MemoryReady {
     pub roots: Vec<RefNo>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(crate) struct BlockedRootSample {
+pub struct BlockedRootSample {
     pub root: String,
     pub error: String,
 }
@@ -344,7 +325,7 @@ pub(crate) struct BlockedRootSample {
 /// `/dbnums` 读镜像），原先的 `settlements` / `durable_target_by_dbnum` /
 /// `settlement_state_by_dbnum` / `memory_target_by_dbnum` 四格随 `settle` 退役。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(crate) struct WriteBehindSnapshot {
+pub struct WriteBehindSnapshot {
     pub accepting: bool,
     pub worker_alive: bool,
     pub worker_restarts: u64,
@@ -364,15 +345,11 @@ pub(crate) struct WriteBehindSnapshot {
     pub last_error: Option<String>,
     pub blocked_samples: Vec<BlockedRootSample>,
     /// d-149 按根数的 overlay 闸：上限（0 = 不限）、进程起来以来累计逐出的根数。现值用同一节点上的
-    /// `model_cache.resident_roots` 对着看；「设了上限却一直不逐」= 常驻的全是还没落盘的根。
     pub overlay_root_limit: usize,
     pub overlay_evicted_total: u64,
     /// d-149 元素缓存的元素数上限（0 = 不限；`model_element_cache=false` 时无意义）。
     pub element_cache_max_entries: usize,
     /// durable 档写进介质的行账，本进程起累计。前面那几格数的都是**根**；换装复验要的是
-    /// **行**——`model_refresh` 那一支只打 `durable=pending`，`rows` / `commits` 只在非 durable
-    /// 分支填，行账过去在这一档无处可查（`ledger-seg15-frameall.md` §20.5）。
-    /// 复验读前后两次取差即可。
     pub rows_upserted: u64,
     pub rows_removed: u64,
     pub receipts_written: u64,
@@ -381,7 +358,7 @@ pub(crate) struct WriteBehindSnapshot {
     pub max_transaction_bytes: usize,
 }
 
-pub(crate) fn snapshot() -> WriteBehindSnapshot {
+pub fn snapshot() -> WriteBehindSnapshot {
     let controller = ModelWriteBehind::global();
     snapshot_for(controller)
 }
@@ -458,8 +435,6 @@ fn snapshot_for(controller: &ModelWriteBehind) -> WriteBehindSnapshot {
 }
 
 /// 一个库此刻还压在队列里的根（在飞的、待重试的、被判死的都算）。给一次性工具用
-/// （[`super::model_db_adapter::wait_until_model_rows_are_durable`] 拿它当 [`await_roots_durable`]
-/// 的点名清单）；生产任务等的是自己单元清单里的根，不看它。
 pub(crate) fn pending_roots(dbnum: u32) -> Vec<RefNo> {
     ModelWriteBehind::global()
         .state()
@@ -472,7 +447,7 @@ pub(crate) fn pending_roots(dbnum: u32) -> Vec<RefNo> {
 
 /// 任务等本批根刷盘的预算（ADR-076 增量路计划 D2）。两项都是常量，不进配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FlushBudget {
+pub struct FlushBudget {
     /// 一根最多试几次：`attempts` 到这个数就归 `exhausted`，不再等它的下一次退避。
     pub max_attempts_per_root: u32,
     /// 整批的期限：到点把还在 pending 的全部归 `exhausted`——worker 卡死时别让任务永远挂着。
@@ -481,7 +456,7 @@ pub(crate) struct FlushBudget {
 
 /// [`await_roots_durable`] 的判决：点名的每一根恰好落在三格之一。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RootsFlushOutcome {
+pub struct RootsFlushOutcome {
     /// 拿到 durable ACK 的——或本来就不在队列里的（非持久档从不登记）。
     pub acked: Vec<RefNo>,
     /// 判死的：确定性失败，等下去也不会好。
@@ -492,8 +467,6 @@ pub(crate) struct RootsFlushOutcome {
 
 impl RootsFlushOutcome {
     /// 一根都没放弃：收尾那一笔可以盖 `model_sesno`。
-    ///
-    /// 三格全空（本任务一根都没点名）时同样为真，且是刻意的：零模型工作量的窗口也要盖水位，
     /// 理由见 `batch_worker::batch_round_complete` 的空集真那一段。
     pub(crate) fn all_acked(&self) -> bool {
         self.blocked.is_empty() && self.exhausted.is_empty()
@@ -510,12 +483,7 @@ impl RootsFlushOutcome {
 }
 
 /// 等**点名的这批根**拿到 durable ACK（ADR-076 增量路计划 D1）。
-///
-/// 只看 `roots`：同库别的根（`/model/ensure` 按需生成登记进来的）不是本任务的账，在飞也不等。
-/// 不在队列里 = 已 ACK——非持久档的 [`publish`] 从不登记，于是立刻全 `acked`，两档走同一段代码。
 /// `Blocked` 立刻归 `blocked`，不等期限；`attempts >= max_attempts_per_root` 归 `exhausted`；
-/// 到 `deadline` 把还在 pending 的全部归 `exhausted`。醒来靠 worker 每次状态迁移后的广播，不轮询。
-///
 /// 回执只是判决，不改队列：把 `blocked ∪ exhausted` 摘掉是调用方的事（[`abandon_roots`]）。
 pub(crate) async fn await_roots_durable(
     dbnum: u32,
@@ -527,7 +495,7 @@ pub(crate) async fn await_roots_durable(
 
 /// 按库分组等待按需生成的根（连同其 `room_relate` 边）在持久层落定，供 `POST /api/v1/model/generate`
 /// 在返回 200 前完成房间边落库。预算超时不放弃根，后台 worker 继续按原有节奏重试。
-pub(crate) async fn flush_roots(
+pub async fn flush_roots(
     roots: &[RefNo],
     budget: FlushBudget,
 ) -> BTreeMap<u32, RootsFlushOutcome> {
@@ -548,7 +516,6 @@ pub(crate) async fn flush_roots(
 }
 
 /// 同 [`await_roots_durable`]，每次醒来多喊一声 `on_progress(已 ACK, 共几根)`——给任务登记表
-/// 打「刷盘 n / N」用（增量路计划 D6）。喊的是判决那一刻的数，不是承诺。
 pub(crate) async fn await_roots_durable_with_progress(
     dbnum: u32,
     roots: &[RefNo],
@@ -562,19 +529,11 @@ pub(crate) async fn await_roots_durable_with_progress(
 }
 
 /// 把这批根从队列摘掉、不再重试：预算用尽 / 判死后的处置（D3）。
-///
-/// 只摘队列条目，不碰投影：投影里那份没落成的几何、进程内账本上的失败记录都归调用方。在飞的那一次
-/// 之后回来时条目已不在，ACK 被丢弃——durable 与否以本模块的账为准，`root_needs_persist` 照旧为真。
 pub(crate) fn abandon_roots(dbnum: u32, roots: &[RefNo]) {
     ModelWriteBehind::global().abandon(dbnum, roots)
 }
 
 /// 整库清理的写后台那一关：调用方已经攥着这个库的生成锁。
-///
-/// 同一把状态锁里先看这个库有没有正在写的根（`Persisting`、投影里回执还在——读得出行，写下去就是
-/// 清理之后的补写）：有就回绝，一根不摘。没有就把这个库的条目整个摘掉，顺带摘掉各库的过期条目（回执
-/// 没了或换了一份：worker 取出来只会判过期丢弃，条目却还留在队列里，下一轮又被取出来）。摘掉的根对
-/// 等待方等同确认，与 [`abandon_roots`] 同口径；已经在等的叫醒。
 pub(crate) fn quiesce_dbnum_for_wipe(dbnum: u32) -> Result<QuiescedQueue, WriteBehindInFlight> {
     ModelWriteBehind::global().quiesce_dbnum(dbnum)
 }
@@ -861,8 +820,6 @@ impl ModelWriteBehind {
             return Err(OverlayRejected);
         }
         // 登记的 durable 身份必须是存储**实际盖下**的那份回执：`Partial` 提交的
-        // `manifest_hash` / `geometry_count` 是存储在写锁里、delta 落完之后重算的（ADR-080 D5），
-        // 提交前从 `commits` 里抄走的是占位值——拿它登记，这根的 ACK 永远对不上、永远 pending。
         let receipts = self
             .store
             .try_commit_current(commits)
@@ -894,15 +851,12 @@ impl ModelWriteBehind {
 
 /// 按根数上限收 overlay（d-149，`model_overlay_max_roots`）。只在 durable 介质下、上限 > 0 时动：
 /// 嵌入 kv-mem 时 overlay 就是唯一一份，没有可回退的冷读。两处调：发布之后（挤出更早落盘的根）、
-/// 一批 durable ACK 记下之后（刚落盘的根成为候选）。逐了就按批打一行；收不下去（剩下的全是
-/// 没落盘的）不吵，`/health.model_cache` 上看得见。
 fn enforce_overlay_root_limit(store: &ModelMemoryStore, moment: &str) {
     let limit = crate::options::model_overlay_max_roots();
     if limit == 0 || !crate::options::store_mode().is_durable() {
         return;
     }
     // 房间开关从 options 读、传进去（store 对配置无知）：开着时 ACK 没带房间代号的根不逐（d-149 补丁 D7）。
-    // 耗时是这一批逐出占住 `ModelMemoryStore` 写锁的时间（逐出全在写锁里做），真机对着看的唯一哨兵。
     let started_at = std::time::Instant::now();
     let outcome = store.enforce_root_limit(limit, crate::options::room_membership());
     if outcome.evicted > 0 {
@@ -920,11 +874,6 @@ fn enforce_overlay_root_limit(store: &ModelMemoryStore, moment: &str) {
             }
         );
     }
-}
-
-pub(crate) fn shutdown_now() {
-    let controller = ModelWriteBehind::global();
-    controller.stop_now();
 }
 
 impl ModelWriteBehind {
@@ -1048,7 +997,6 @@ async fn persist_batch(controller: &ModelWriteBehind, dbnum: u32, jobs: Vec<Pers
         }
         if current.as_ref() != Some(&job.identity) {
             // 条目还是这一批取走的那份，回执却退役了或换了（按需删除不碰写后台队列）：没有能写的了，出队。
-            // 留着它一直到点，`take_due_roots` 每轮都会再把它取出来，worker 就在它身上空转。
             state.stale_jobs_dropped += 1;
             state.pending.remove(&key);
             continue;
@@ -1201,10 +1149,7 @@ mod tests {
                 if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     panic!("scripted persistence panic");
                 }
-                DurableBatchResult {
-                    acknowledged: vec![ack(self.root, "panic")],
-                    ..Default::default()
-                }
+                DurableBatchResult { acknowledged: vec![ack(self.root, "panic")],..Default::default() }
             })
         }
     }
@@ -1250,6 +1195,7 @@ mod tests {
             source_sesno: 42,
             manifest_hash: manifest.into(),
             geometry_count: 0,
+            published_line_count: 0,
             model_target: None,
             published_via: "regen".into(),
             room: None,
@@ -1257,10 +1203,7 @@ mod tests {
     }
 
     fn commit(root: RefNo, manifest: &str) -> ProjectionCommit {
-        ProjectionCommit {
-            receipt: Some((root, receipt(manifest))),
-            ..Default::default()
-        }
+        ProjectionCommit { receipt: Some((root, receipt(manifest))),..Default::default() }
     }
 
     fn ack(root: RefNo, manifest: &str) -> ExactAckCandidate {
@@ -1280,10 +1223,7 @@ mod tests {
     }
 
     fn acked(root: RefNo, manifest: &str) -> DurableBatchResult {
-        DurableBatchResult {
-            acknowledged: vec![ack(root, manifest)],
-            ..Default::default()
-        }
+        DurableBatchResult { acknowledged: vec![ack(root, manifest)],..Default::default() }
     }
 
     fn failed(root: RefNo, kind: PersistFailureKind, error: &str) -> DurableBatchResult {
@@ -1298,10 +1238,7 @@ mod tests {
     }
 
     fn budget(max_attempts_per_root: u32, deadline_secs: u64) -> FlushBudget {
-        FlushBudget {
-            max_attempts_per_root,
-            deadline: Duration::from_secs(deadline_secs),
-        }
+        FlushBudget { max_attempts_per_root, deadline: Duration::from_secs(deadline_secs), }
     }
 
     fn blocking_persistence(outcomes: Vec<DurableBatchResult>) -> Arc<BlockingFirstPersistence> {
@@ -1377,10 +1314,6 @@ mod tests {
     }
 
     /// `Blocked` 是「很慢地重试」，不是终态。
-    ///
-    /// 从前它两头都被钉死：退避一年，而 [`take_due_roots`] 还按 `status` 把它整个
-    /// 滤掉。房间定义一时取不到这类成因本来会自愈，钉死之后那一根却再也回不到队
-    /// 列里，只能等重启。
     #[test]
     fn a_blocked_root_becomes_due_again_after_the_blocked_backoff() {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
@@ -1396,26 +1329,14 @@ mod tests {
             entry.next_retry_at = now + BLOCKED_RETRY;
         }
         assert!(take_due_roots(controller).is_none(), "退避没走完之前不重试");
-
-        controller
-            .state()
-            .pending
-            .values_mut()
-            .next()
-            .unwrap()
-            .next_retry_at = Instant::now();
+        controller.state().pending.values_mut().next().unwrap().next_retry_at = Instant::now();
         let (dbnum, jobs) = take_due_roots(controller).expect("到点的 Blocked 根要重新进批");
         assert_eq!(dbnum, 7997);
         assert_eq!(jobs.len(), 1);
-        assert!(
-            BLOCKED_RETRY <= Duration::from_secs(3600),
-            "退避必须是个人等得起的数，否则与永不重试无异"
-        );
+        assert!(BLOCKED_RETRY <= Duration::from_secs(3600), "退避必须是个人等得起的数，否则与永不重试无异");
     }
 
-    /// ADR-080 D5：`Partial` 回执的 `manifest_hash` / `geometry_count` 是存储在写锁里盖的。
     /// write-behind 登记的 durable 身份必须是**盖完的那份**——从 `commits` 里提前抄走占位值，
-    /// 这根的 ACK 就永远对不上、永远 pending，而且不报错。
     #[tokio::test(start_paused = true)]
     async fn a_partial_publish_registers_the_receipt_the_store_actually_stamped() {
         use super::super::model_memory_store::{CommitScope, ProjectedGeometry, ProjectedShape};
@@ -1430,6 +1351,7 @@ mod tests {
             model_target: None,
             manifest_hash: "placeholder".into(),
             geometry_count: 99,
+            published_line_count: 0,
             published_via: "unit".into(),
             room: None,
         };
@@ -1437,9 +1359,7 @@ mod tests {
             .publish_commits(vec![ProjectionCommit {
                 upserts: vec![ProjectedGeometry {
                     record_id: "unit-record".into(),
-                    geometry_id: e3d_model::elmodl::GeometryId::Element {
-                        refno: source.to_string(),
-                    },
+                    geometry_id: e3d_model::elmodl::GeometryId::Element { refno: source.to_string(), },
                     source_refno: source,
                     dbnum: 7997,
                     source_sesno: 43,
@@ -1456,7 +1376,6 @@ mod tests {
                 ..Default::default()
             }])
             .unwrap();
-
         let stamped = store
             .receipt(ProjectionScope::Current, root)
             .expect("局部提交也盖章");
@@ -1466,14 +1385,8 @@ mod tests {
             .state()
             .pending
             .get(&(7997, packed_refno(root)))
-            .expect("发布即登记")
-            .identity
-            .clone();
-        assert_eq!(
-            registered,
-            RootIdentity::from(&stamped),
-            "登记的身份必须是存储盖完的那份，不是调用方递进来的占位"
-        );
+            .expect("发布即登记").identity.clone();
+        assert_eq!(registered, RootIdentity::from(&stamped), "登记的身份必须是存储盖完的那份，不是调用方递进来的占位");
         controller.stop_now();
     }
 
@@ -1489,23 +1402,15 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            DurableBatchResult {
-                acknowledged: vec![ack(root, "same")],
-                ..Default::default()
-            },
+            DurableBatchResult { acknowledged: vec![ack(root, "same")],..Default::default() },
         ]));
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(root, "same")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "same")]).unwrap();
         wait_until(|| snapshot_for(controller).blocked_roots == 1).await;
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
-
-        controller
-            .publish_commits(vec![commit(root, "same")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "same")]).unwrap();
         wait_until(|| snapshot_for(controller).pending_unique_roots == 0).await;
         assert!(!store.root_needs_persist(root));
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
@@ -1525,17 +1430,12 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            DurableBatchResult {
-                acknowledged: vec![ack(root, "retry")],
-                ..Default::default()
-            },
+            DurableBatchResult { acknowledged: vec![ack(root, "retry")],..Default::default() },
         ]));
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(root, "retry")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "retry")]).unwrap();
         wait_until(|| snapshot_for(controller).retrying_roots == 1).await;
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
@@ -1548,15 +1448,7 @@ mod tests {
         controller.notify.notify_waiters();
     }
 
-    /// durable 档写了多少**行**要能在 `/health` 上数出来——前面那些格数的都是**根**。
-    ///
-    /// 由来：2026-09-18 23:18 换装到 `7bde2aeea` 之后的复验只数得出 229 根重算、数不出写了多少行
-    /// （`ledger-seg15-frameall.md` §20.5）：`model_refresh` 的 durable 那一支只打
-    /// `durable=pending`，`rows` / `commits` 只在非 durable 分支填。行账其实一直在
-    /// `persist_roots_batched_unacked` 的回执里，只是走到这儿就被丢了。
-    ///
     /// 连 `None` 那一档一起钉：没走到写库那一步（根被剔出去 / 房间算不出来）**一格都不许动**，
-    /// 那与「写了 0 行」不是一回事。
     #[tokio::test(start_paused = true)]
     async fn the_durable_row_account_reaches_health_so_a_swap_recheck_can_count_rows() {
         fn rows(upserted: usize, removed: usize, receipts: usize, commits: usize) -> PersistedRows {
@@ -1584,7 +1476,6 @@ mod tests {
                 acknowledged: vec![ack(second, "rows")],
                 rows: Some(rows(16, 0, 1, 2)),
                 room_edges: 0,
-                // 比上一笔小：这一格取最大值，不累加。
                 max_transaction_bytes: 1024,
                 ..Default::default()
             },
@@ -1601,9 +1492,7 @@ mod tests {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(first, "rows")])
-            .unwrap();
+        controller.publish_commits(vec![commit(first, "rows")]).unwrap();
         wait_until(|| snapshot_for(controller).pending_unique_roots == 0).await;
         let after_first = snapshot_for(controller);
         assert_eq!(
@@ -1617,10 +1506,7 @@ mod tests {
             ),
             (103, 2, 1, 1, 7, 4096)
         );
-
-        controller
-            .publish_commits(vec![commit(second, "rows")])
-            .unwrap();
+        controller.publish_commits(vec![commit(second, "rows")]).unwrap();
         wait_until(|| snapshot_for(controller).pending_unique_roots == 0).await;
         let after_second = snapshot_for(controller);
         assert_eq!(
@@ -1634,14 +1520,8 @@ mod tests {
             (119, 2, 2, 3, 7),
             "逐批累加：复验读前后两次取差就是这一轮写的行数"
         );
-        assert_eq!(
-            after_second.max_transaction_bytes, 4096,
-            "最大一笔取最大值，不被后面较小的那笔改小"
-        );
-
-        controller
-            .publish_commits(vec![commit(third, "rows")])
-            .unwrap();
+        assert_eq!(after_second.max_transaction_bytes, 4096, "最大一笔取最大值，不被后面较小的那笔改小");
+        controller.publish_commits(vec![commit(third, "rows")]).unwrap();
         wait_until(|| snapshot_for(controller).blocked_roots == 1).await;
         let after_blocked = snapshot_for(controller);
         assert_eq!(
@@ -1675,9 +1555,7 @@ mod tests {
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter)));
 
         for _ in 0..10_000 {
-            controller
-                .publish_commits(vec![commit(root, "coalesced")])
-                .unwrap();
+            controller.publish_commits(vec![commit(root, "coalesced")]).unwrap();
         }
         assert_eq!(snapshot_for(controller).pending_unique_roots, 1);
         assert_eq!(store.current_counts(), (0, 1));
@@ -1706,10 +1584,7 @@ mod tests {
                 ],
                 ..Default::default()
             },
-            DurableBatchResult {
-                acknowledged: vec![ack(retrying, "retrying")],
-                ..Default::default()
-            },
+            DurableBatchResult { acknowledged: vec![ack(retrying, "retrying")],..Default::default() },
         ]));
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter)));
@@ -1744,14 +1619,8 @@ mod tests {
         let adapter = Arc::new(BlockingFirstPersistence {
             outcomes: Mutex::new(
                 vec![
-                    DurableBatchResult {
-                        acknowledged: vec![ack(root, "old")],
-                        ..Default::default()
-                    },
-                    DurableBatchResult {
-                        acknowledged: vec![ack(root, "new")],
-                        ..Default::default()
-                    },
+                    DurableBatchResult { acknowledged: vec![ack(root, "old")],..Default::default() },
+                    DurableBatchResult { acknowledged: vec![ack(root, "new")],..Default::default() },
                 ]
                 .into(),
             ),
@@ -1762,13 +1631,9 @@ mod tests {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(root, "old")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "old")]).unwrap();
         wait_until(|| adapter.calls.load(Ordering::SeqCst) == 1).await;
-        controller
-            .publish_commits(vec![commit(root, "new")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "new")]).unwrap();
         adapter.release.notify_one();
         wait_until(|| snapshot_for(controller).pending_unique_roots == 0).await;
 
@@ -1782,16 +1647,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_finished_worker_is_restarted_and_recovers_its_root() {
         let root = RefNo::new(7997, 106);
-        let adapter = Arc::new(PanickingPersistence {
-            calls: AtomicUsize::new(0),
-            root,
-        });
+        let adapter = Arc::new(PanickingPersistence { calls: AtomicUsize::new(0), root, });
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(root, "panic")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "panic")]).unwrap();
         wait_until(|| {
             controller
                 .worker
@@ -1802,9 +1662,7 @@ mod tests {
         })
         .await;
 
-        controller
-            .publish_commits(vec![commit(root, "panic")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "panic")]).unwrap();
         wait_until(|| snapshot_for(controller).pending_unique_roots == 0).await;
         assert_eq!(snapshot_for(controller).worker_restarts, 1);
         assert!(!store.root_needs_persist(root));
@@ -1812,13 +1670,11 @@ mod tests {
         controller.notify.notify_waiters();
     }
 
-    /// ADR-076 D5：这个模块只刷根，不盖水位——`model_sesno` 全库只有任务收尾那一笔写。
     #[test]
     fn the_write_behind_never_touches_the_model_watermark() {
         let production = include_str!("model_write_behind.rs")
             .split_once("#[cfg(test)]")
-            .expect("tests follow")
-            .0;
+            .expect("tests follow").0;
         for forbidden in [
             "commit_task_end_on",
             "TaskModelOutcome",
@@ -1839,10 +1695,7 @@ mod tests {
         let root = RefNo::new(7997, 108);
         let adapter = Arc::new(BlockingFirstPersistence {
             outcomes: Mutex::new(
-                vec![DurableBatchResult {
-                    acknowledged: vec![ack(root, "shutdown")],
-                    ..Default::default()
-                }]
+                vec![DurableBatchResult { acknowledged: vec![ack(root, "shutdown")],..Default::default() }]
                 .into(),
             ),
             calls: AtomicUsize::new(0),
@@ -1852,9 +1705,7 @@ mod tests {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(root, "shutdown")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "shutdown")]).unwrap();
         wait_until(|| adapter.calls.load(Ordering::SeqCst) == 1).await;
         controller.stop_now();
         tokio::task::yield_now().await;
@@ -1869,13 +1720,10 @@ mod tests {
         assert_eq!(
             store
                 .receipt(ProjectionScope::Current, root)
-                .unwrap()
-                .manifest_hash,
+                .unwrap().manifest_hash,
             "shutdown"
         );
     }
-
-    // ---- ADR-076 增量路 S1：任务等本批根刷盘的栅栏 ----
 
     #[tokio::test(start_paused = true)]
     async fn awaiting_roots_returns_when_every_named_root_is_acked() {
@@ -1889,9 +1737,7 @@ mod tests {
         let controller: &'static ModelWriteBehind =
             Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(first, "both"), commit(second, "both")])
-            .unwrap();
+        controller.publish_commits(vec![commit(first, "both"), commit(second, "both")]).unwrap();
         wait_until(|| adapter.calls.load(Ordering::SeqCst) == 1).await;
         let waiter = tokio::spawn(async move {
             controller
@@ -1901,11 +1747,7 @@ mod tests {
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
-        assert!(
-            !waiter.is_finished(),
-            "the task must sit in the barrier while the batch is still in flight"
-        );
-
+        assert!(!waiter.is_finished(), "the task must sit in the barrier while the batch is still in flight");
         adapter.release.notify_one();
         let outcome = waiter.await.unwrap();
         assert_eq!(outcome.acked, vec![first, second]);
@@ -1917,8 +1759,6 @@ mod tests {
     }
 
     /// GitHub #88：ACK 全到齐时栅栏立刻返回，最后一声进度就是满格 `(N, N)`。7997 那次面板停在
-    /// 「刷盘 6772/6772」却不收尾，卡的是栅栏之后的设备派生量，不是这里。时间是暂停的：要是栅栏等到了
-    /// 期限，虚拟时钟会直接跳过 600 s。
     #[tokio::test(start_paused = true)]
     async fn the_fence_returns_at_once_with_a_full_progress_report_when_every_root_is_acked() {
         let roots = (130..136).map(|n| RefNo::new(7997, n)).collect::<Vec<_>>();
@@ -1942,11 +1782,7 @@ mod tests {
         assert!(outcome.all_acked());
         assert_eq!(outcome.acked.len(), roots.len());
         assert_eq!(reports.last(), Some(&(roots.len(), roots.len())));
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "ACK 齐了就返回，不等期限：{:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < Duration::from_secs(1), "ACK 齐了就返回，不等期限：{:?}", started.elapsed());
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 1, "一批刷完");
         controller.stop_now();
     }
@@ -1962,9 +1798,7 @@ mod tests {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(root, "dead")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "dead")]).unwrap();
         let started = Instant::now();
         let outcome = controller.await_roots(7997, &[root], budget(5, 600)).await;
         assert_eq!(
@@ -1974,10 +1808,7 @@ mod tests {
         assert!(outcome.acked.is_empty());
         assert!(outcome.exhausted.is_empty());
         assert_eq!(outcome.abandoned(), vec![root]);
-        assert!(
-            started.elapsed() < Duration::from_secs(600),
-            "a deterministic failure must not wait for the deadline"
-        );
+        assert!(started.elapsed() < Duration::from_secs(600), "a deterministic failure must not wait for the deadline");
         assert_eq!(
             snapshot_for(controller).blocked_roots,
             1,
@@ -2003,9 +1834,7 @@ mod tests {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(root, "late")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "late")]).unwrap();
         let outcome = controller.await_roots(7997, &[root], budget(5, 600)).await;
         assert_eq!(outcome.exhausted.len(), 1, "{outcome:?}");
         let (exhausted, reason) = &outcome.exhausted[0];
@@ -2016,11 +1845,7 @@ mod tests {
         );
         assert!(outcome.acked.is_empty());
         assert!(outcome.blocked.is_empty());
-        assert_eq!(
-            adapter.calls.load(Ordering::SeqCst),
-            5,
-            "the sixth, late ACK was never asked for before the verdict"
-        );
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 5, "the sixth, late ACK was never asked for before the verdict");
         assert!(store.root_needs_persist(root));
         controller.stop_now();
     }
@@ -2032,9 +1857,7 @@ mod tests {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(root, "stuck")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "stuck")]).unwrap();
         wait_until(|| adapter.calls.load(Ordering::SeqCst) == 1).await;
         let started = Instant::now();
         let outcome = controller.await_roots(7997, &[root], budget(5, 3)).await;
@@ -2070,9 +1893,7 @@ mod tests {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter)));
 
-        controller
-            .publish_commits(vec![commit(named, "named"), commit(other, "other")])
-            .unwrap();
+        controller.publish_commits(vec![commit(named, "named"), commit(other, "other")]).unwrap();
         let outcome = controller.await_roots(7997, &[named], budget(5, 600)).await;
         assert_eq!(outcome.acked, vec![named]);
         assert!(outcome.all_acked());
@@ -2092,9 +1913,7 @@ mod tests {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(root, "abandoned")])
-            .unwrap();
+        controller.publish_commits(vec![commit(root, "abandoned")]).unwrap();
         wait_until(|| snapshot_for(controller).retrying_roots == 1).await;
         controller.abandon(7997, &[root]);
         assert_eq!(snapshot_for(controller).pending_unique_roots, 0);
@@ -2148,12 +1967,8 @@ mod tests {
         let controller: &'static ModelWriteBehind =
             Box::leak(Box::new(ModelWriteBehind::new(store, adapter)));
 
-        controller
-            .publish_commits(vec![commit(slow, "slow")])
-            .unwrap();
-        controller
-            .publish_commits(vec![commit(quick, "quick")])
-            .unwrap();
+        controller.publish_commits(vec![commit(slow, "slow")]).unwrap();
+        controller.publish_commits(vec![commit(quick, "quick")]).unwrap();
         let slow_waiter =
             tokio::spawn(
                 async move { controller.await_roots(7996, &[slow], budget(5, 600)).await },
@@ -2175,7 +1990,13 @@ mod tests {
 
     #[test]
     fn production_current_projection_writes_use_admission_and_generation_fence() {
-        let generation = include_str!("e3d_model_service.rs");
+        let generation = concat!(
+            include_str!("e3d_model_service.rs"),
+            "\n",
+            include_str!("e3d_model_service/input_cache.rs"),
+            "\n",
+            include_str!("e3d_model_service/delta_publish.rs"),
+        );
         assert!(generation.contains("db_generation_lock(dbnum).lock_owned()"));
         assert!(generation.contains("model_write_behind::publish(commits)?"));
         assert!(generation.contains("model_write_behind::publish(vec![commit])?"));
@@ -2197,7 +2018,6 @@ mod tests {
         let controller: &'static ModelWriteBehind =
             Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        // 1) acked_root 正常发布并落盘 ACK。
         controller
             .publish_commits(vec![commit(acked_root, "already-acked")])
             .unwrap();
@@ -2205,15 +2025,10 @@ mod tests {
         assert!(!store.root_needs_persist(acked_root));
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
 
-        // 2) unacked_replayed 模拟「内存回执已在 T、被重放闸 SkipAlreadyAtTarget 跳过了 publish，
-        //    但尚未拿到 durable ACK 且不在 pending 队列里」的形状。
         store.try_commit_current(vec![commit(unacked_replayed, "replayed-at-t")]);
         assert!(store.root_needs_persist(unacked_replayed));
         assert_eq!(snapshot_for(controller).pending_unique_roots, 0);
-
-        controller
-            .reconcile_roots_if_unacked(&[acked_root, unacked_replayed])
-            .unwrap();
+        controller.reconcile_roots_if_unacked(&[acked_root, unacked_replayed]).unwrap();
         let outcome = controller
             .await_roots(7997, &[acked_root, unacked_replayed], budget(5, 600))
             .await;
@@ -2259,8 +2074,6 @@ mod tests {
         controller.stop_now();
     }
 
-    // 补登记被拒（写后台已停止接收）时，没进队列、又确实没落盘的重放根不许判成 `acked`；
-    // 已经拿到 durable ACK 的根照旧算 `acked`。
     #[tokio::test(start_paused = true)]
     async fn a_rejected_replay_registration_is_not_reported_as_durable() {
         let acked_root = RefNo::new(7997, 143);
@@ -2300,7 +2113,6 @@ mod tests {
         controller.stop_now();
     }
 
-    /// 记下每一次落盘调用写的是哪个库、哪几根；结果按脚本逐次给。
     struct RecordingPersistence {
         outcomes: Mutex<VecDeque<DurableBatchResult>>,
         calls: Mutex<Vec<(u32, Vec<RefNo>)>>,
@@ -2345,8 +2157,6 @@ mod tests {
         }
     }
 
-    /// 写后台正有一批在写这个库：整库清理在写后台这一关回 busy，条目一根不摘；这批写完确认之后再清
-    /// 就放行。别的库不受这一批牵连。
     #[tokio::test(start_paused = true)]
     async fn a_wipe_is_refused_while_a_batch_of_the_dbnum_is_being_written() {
         let root = RefNo::new(7985, 1);
@@ -2371,11 +2181,7 @@ mod tests {
                 roots: 1
             })
         );
-        assert_eq!(
-            snapshot_for(controller).in_flight_roots,
-            1,
-            "回 busy 时一根不摘"
-        );
+        assert_eq!(snapshot_for(controller).in_flight_roots, 1, "回 busy 时一根不摘");
         assert_eq!(controller.quiesce_dbnum(7984), Ok(QuiescedQueue::default()));
 
         adapter.release.notify_one();
@@ -2385,8 +2191,6 @@ mod tests {
         controller.stop_now();
     }
 
-    /// 整库清理摘掉的排队根，清理之后 worker 再也不碰：重试时间过了也不写。别的库的重试照常，说明
-    /// worker 一直活着、没写只是因为根已经不在队列里。
     #[tokio::test(start_paused = true)]
     async fn roots_purged_by_a_wipe_are_never_written_afterwards() {
         let wiped = RefNo::new(7983, 1);
@@ -2399,13 +2203,9 @@ mod tests {
         let store = Box::leak(Box::new(ModelMemoryStore::default()));
         let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
 
-        controller
-            .publish_commits(vec![commit(wiped, "wiped")])
-            .unwrap();
+        controller.publish_commits(vec![commit(wiped, "wiped")]).unwrap();
         wait_until(|| snapshot_for(controller).retrying_roots == 1).await;
-        controller
-            .publish_commits(vec![commit(other, "other")])
-            .unwrap();
+        controller.publish_commits(vec![commit(other, "other")]).unwrap();
         wait_until(|| snapshot_for(controller).retrying_roots == 2).await;
 
         assert_eq!(
@@ -2424,9 +2224,6 @@ mod tests {
         controller.stop_now();
     }
 
-    /// 摘队列顺带摘过期条目：回执已经退役（按需删除删掉的根）或换了一份的条目，worker 取出来只会判过期
-    /// 丢弃，留在队列里就被一轮轮取出来。回执没了的根写不出行，停在 `Persisting` 也不算在飞，不让它的
-    /// 库回 busy。
     #[test]
     fn the_wipe_also_purges_stale_entries_of_every_dbnum() {
         let wiped = RefNo::new(7981, 1);
@@ -2439,11 +2236,7 @@ mod tests {
             store,
             Arc::new(ScriptedPersistence::new(Vec::new())),
         )));
-        store.try_commit_current(vec![
-            commit(wiped, "wiped"),
-            commit(replaced, "new"),
-            commit(live, "live"),
-        ]);
+        store.try_commit_current(vec![commit(wiped, "wiped"), commit(replaced, "new"), commit(live, "live"),]);
         let now = Instant::now();
         {
             let mut state = controller.state();
@@ -2463,7 +2256,6 @@ mod tests {
                 }
             }
         }
-
         assert_eq!(
             controller.quiesce_dbnum(7981),
             Ok(QuiescedQueue {
@@ -2480,9 +2272,6 @@ mod tests {
         assert_eq!(left, vec![live]);
     }
 
-    /// 两种整库清理都真的过写后台这一关：全局写后台里这个库有一根正在写（回执还在），模型面清理与
-    /// 升级清库都回 busy，条目原样留着。库号没有别的用例碰；条目的重试时间放到一小时后，别的用例拉起的
-    /// 全局 worker 取不到它。
     #[tokio::test]
     async fn both_whole_dbnum_wipes_are_refused_while_the_write_behind_writes_the_dbnum() {
         let dbnum = 6912;
@@ -2520,20 +2309,13 @@ mod tests {
             upgrade.to_string().contains("有写后台批次在飞"),
             "{upgrade:#}"
         );
-        assert!(
-            controller.state().pending.contains_key(&key),
-            "回 busy 时条目原样留着"
-        );
-
+        assert!(controller.state().pending.contains_key(&key), "回 busy 时条目原样留着");
         controller.state().pending.remove(&key);
         controller
             .store
             .retire_deleted_root(ProjectionScope::Current, root);
     }
 
-    /// 按需删除在写后台写一批的半途摘了其中一根的回执：这批判过期之后，那一根要出队。留着它就一直到点，
-    /// `take_due_roots` 一轮轮把它取出来、每轮都调一次写库口，worker 在它身上空转。同一批里被新一次发布
-    /// 换了身份的那根不同：丢的只是这一批的旧结果，条目照旧排着，等新身份去写。
     #[tokio::test]
     async fn a_root_whose_receipt_is_retired_mid_batch_leaves_the_queue() {
         let retired = RefNo::new(7979, 1);
@@ -2576,11 +2358,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             left,
-            vec![(
-                superseded,
-                RootIdentity::from(&receipt("new")),
-                PendingStatus::Pending
-            )],
+            vec![(superseded, RootIdentity::from(&receipt("new")), PendingStatus::Pending)],
             "回执没了的那根出队；换了身份的那根照旧排着"
         );
         let (_, again) = take_due_roots(controller).expect("新身份照常到点");

@@ -1,16 +1,5 @@
 //! 一个**节点**的模型版本表——按对比范围折叠（plant3d-web ADR 0066 / 词条「对比范围」「属性变化时间线」）。
-//!
 //! 三张表的分工：
-//! - [`crate::fast_model::unit_versions`]：一个**最小交付单元**有哪些版本（整棵单元子树折成一条，非单元根 422）；
-//! - [`crate::fast_model::element_versions`]：一个**构件自己**有哪些版本，并排所属单元那一列；
-//! - 这张表：**任意节点**（构件、单元根、SITE / ZONE 容器）有哪些版本——`scope=self` 只认它自己那一条记录，
-//!   `scope=subtree` 认节点自身 + 其下整棵子树，每一版并给「这一会话动了几个最小交付单元」。容器没有单元表可查
-//!   （它不是单元），前端「所有子节点」下要列时间线只能靠这条；前一版面板在这儿让人手填会话号，就是它缺席的痕迹。
-//!
-//! 归属判断不像单元表那样按会话建子树集——容器子树几万个元素 × 六百个窗口建不起；改为每个候选沿 owner 链**上溯一趟**，
-//! 一趟同时回答「在不在节点子树里」与「所属单元根是谁」（候选数只跟整库这一会话改了多少走，链深就是几层）。
-//! 影响词表沿用五态：节点自身出现 / 被删压过一切（`delivery` / `tombstone`），否则取子树里最重的那一档
-//! （成员的新增 / 删除按重生成记，与单元表同一把尺子 [`fold_window_impact`]）。结果只进进程内缓存，
 //! 键 `(dbnum, refno, scope, 文件指纹)`，重启即丢（ADR-081，d-179）。
 
 use std::collections::{BTreeMap, HashMap};
@@ -24,13 +13,12 @@ use e3d_io::refno::RefNo;
 use serde::Serialize;
 
 use crate::data_interface::db_file_header::session_chain;
-use crate::data_interface::generation_root::{
-    configured_delivery_unit_types, is_delivery_unit_noun,
-};
+use crate::data_interface::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::data_interface::model_impact::OperationImpact;
 use crate::fast_model::e3d_model_service::E3dModelService;
 use crate::fast_model::element_versions::{
-    SessionSets, impact_of, modified_impact, resolve_unit_root,
+    SessionSets, ancestor_placement_changed, impact_of, modified_impact, resolve_unit_root,
+    strict_ancestors_of,
 };
 use crate::fast_model::historical_model::{source_fingerprint, source_service};
 use crate::fast_model::node_diff_summary::{DiffScope, count_units_in_subtree};
@@ -39,12 +27,21 @@ use crate::fast_model::unit_versions::{
     fold_window_impact,
 };
 
+/// #323：`scope=subtree` 下严格祖先位姿（DCHC=3：`POS`/`ORI`/`BFORI`）与 `OWNER` 变化会向下级传播
+pub const ANCESTOR_PLACEMENT_PROPAGATED: bool = true;
+
 /// 进程内缓存最多留几张表；满了整体清空。
 const CACHE_CAPACITY: usize = 64;
 /// owner 链上溯的层数上限：库里 owner 成环（历史脏数据）时不至于在这儿转不出来。
 const MAX_OWNER_DEPTH: usize = 64;
 /// 回执里最多带几条告警，其余折成一句计数。
 const MAX_WARNINGS: usize = 20;
+/// #325：`since_sesno` 查询只计算尾段窗口并复用进程内窗口差分与尾段缓存。
+pub const SINCE_FASTPATH_ENABLED: bool = true;
+/// 进程内尾段版本表缓存上限（`(dbnum, refno, scope, since_sesno, 指纹)`）；满了整体清空。
+const TAIL_CACHE_CAPACITY: usize = 128;
+/// 进程内跨节点共享的窗口索引差分缓存上限（`(dbnum, base, target, 指纹)`）；满了整体清空。
+const WINDOW_DIFF_CACHE_CAPACITY: usize = 512;
 
 /// 节点版本表的一行：同一个会话上，范围内折出来的一档影响 + 动了几个单元 + 节点自身那一格。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -128,30 +125,117 @@ pub struct NodeVersionsReport {
 }
 
 type CacheKey = (u32, (u32, u32), DiffScope, String);
+type TailCacheKey = (u32, (u32, u32), DiffScope, u32, String);
+type WindowDiffCacheKey = (u32, u32, u32, String);
 
 static TABLE_CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<NodeVersionTable>>>> = OnceLock::new();
+static TAIL_CACHE: OnceLock<Mutex<HashMap<TailCacheKey, Arc<NodeVersionTable>>>> = OnceLock::new();
+static WINDOW_DIFF_CACHE: OnceLock<Mutex<HashMap<WindowDiffCacheKey, Arc<Vec<IndexCandidate>>>>> =
+    OnceLock::new();
 
 fn cache() -> &'static Mutex<HashMap<CacheKey, Arc<NodeVersionTable>>> {
     TABLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 测试 / 运维：清掉进程内的节点版本表缓存。
-pub fn forget_all_tables() {
-    if let Some(cache) = TABLE_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+fn tail_cache() -> &'static Mutex<HashMap<TailCacheKey, Arc<NodeVersionTable>>> {
+    TAIL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn window_diff_cache() -> &'static Mutex<HashMap<WindowDiffCacheKey, Arc<Vec<IndexCandidate>>>> {
+    WINDOW_DIFF_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct CachedChanges(Arc<Vec<IndexCandidate>>);
+
+impl std::ops::Deref for CachedChanges {
+    type Target = [IndexCandidate];
+
+    fn deref(&self) -> &[IndexCandidate] { &self.0 }
+}
+
+impl<'a> IntoIterator for &'a CachedChanges {
+    type Item = &'a IndexCandidate;
+    type IntoIter = std::slice::Iter<'a, IndexCandidate>;
+
+    fn into_iter(self) -> Self::IntoIter { self.0.iter() }
+}
+
+struct CachedWindowDiff {
+    changes: CachedChanges,
+}
+
+struct CachedWindow {
+    diff: CachedWindowDiff,
+}
+
+fn cached_window(
+    dbnum: u32,
+    fingerprint: &str,
+    source_file: &Path,
+    base: u32,
+    current: u32,
+) -> Result<CachedWindow, UnitVersionsError> {
+    let key: WindowDiffCacheKey = (dbnum, base, current, fingerprint.to_owned());
+    if let Some(changes) = window_diff_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(CachedWindow { diff: CachedWindowDiff { changes: CachedChanges(changes), }, });
+    }
+    let window = e3d_model::increment::collect_window(source_file, base, current).map_err(|e| {
+        UnitVersionsError::new(
+            "INDEX_DIFF_FAILED",
+            format!("e3d-io 索引差分 {base}→{current} 失败（{}）：{e}", source_file.display()),
+        )
+    })?;
+    let changes = Arc::new(window.diff.changes);
+    {
+        let mut guard = window_diff_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= WINDOW_DIFF_CACHE_CAPACITY {
+            guard.clear();
+        }
+        guard.insert(key, changes.clone());
+    }
+    Ok(CachedWindow { diff: CachedWindowDiff { changes: CachedChanges(changes), }, })
+}
+
+/// 按可选 `since_sesno` 决定窗口扫描的起始位置与初始基会话（纯函数）：
+/// - `None`：从链头（位置 0、无基会话）全链扫描；
+pub(crate) fn resolve_tail_start(
+    chain_index: &HashMap<u32, usize>,
+    since_sesno: Option<u32>,
+    dbnum: u32,
+) -> Result<(usize, Option<u32>), UnitVersionsError> {
+    match since_sesno {
+        None => Ok((0, None)),
+        Some(since) => {
+            let position = *chain_index.get(&since).ok_or_else(|| {
+                UnitVersionsError::new("SESSION_NOT_FOUND", format!("since_sesno {since} 不在 dbnum {dbnum} 的会话链上"))
+            })?;
+            Ok((position + 1, Some(since)))
+        }
     }
 }
 
-fn refno_text(refno: RefNo) -> String {
-    format!("{}/{}", refno.word0, refno.word1)
+/// 测试 / 运维：清掉进程内的节点版本表、尾段表与窗口差分缓存。
+pub fn forget_all_tables() {
+    if let Some(cache) = TABLE_CACHE.get() {
+        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+    if let Some(cache) = TAIL_CACHE.get() {
+        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+    if let Some(cache) = WINDOW_DIFF_CACHE.get() {
+        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
 }
 
+fn refno_text(refno: RefNo) -> String { format!("{}/{}", refno.word0, refno.word1) }
+
 /// 入口：算（或从缓存取）某节点在某范围下的版本表并按 `since_sesno` / `limit` 切成回执。
-///
-/// 同步、重 I/O（整条链的索引差分 + 逐候选 owner 上溯），调用方负责 `spawn_blocking`。
+/// 同步、重 I/O（调用方负责 `spawn_blocking`）。带 `since_sesno` 时走尾段快算（#325）：
 pub fn node_versions(
     dbnum: u32,
     refno: RefNo,
@@ -162,11 +246,7 @@ pub fn node_versions(
     if refno.dbno() != dbnum {
         return Err(UnitVersionsError::new(
             "INVALID_REFNO",
-            format!(
-                "refno {} 属于 dbnum {}，不是请求的 dbnum {dbnum}",
-                refno_text(refno),
-                refno.dbno()
-            ),
+            format!("refno {} 属于 dbnum {}，不是请求的 dbnum {dbnum}", refno_text(refno), refno.dbno()),
         ));
     }
     let service = source_service()
@@ -177,7 +257,7 @@ pub fn node_versions(
         .to_path_buf();
     let fingerprint = source_fingerprint(&source_file)
         .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
-    let key: CacheKey = (dbnum, (refno.word0, refno.word1), scope, fingerprint);
+    let key: CacheKey = (dbnum, (refno.word0, refno.word1), scope, fingerprint.clone());
     if let Some(table) = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -186,17 +266,35 @@ pub fn node_versions(
     {
         return slice_table(&table, since_sesno, limit, true);
     }
-    let table = Arc::new(compute_table(&service, &source_file, dbnum, refno, scope)?);
-    {
-        let mut guard = cache()
+    if let Some(since) = since_sesno {
+        let tail_key: TailCacheKey = (dbnum, (refno.word0, refno.word1), scope, since, fingerprint.clone());
+        if let Some(table) = tail_cache()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&tail_key)
+            .cloned()
+        {
+            return slice_table(&table, Some(since), limit, true);
+        }
+        let table = Arc::new(compute_table(&service, &source_file, &fingerprint, dbnum, refno, scope, Some(since))?);
+        {
+            let mut guard = tail_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= TAIL_CACHE_CAPACITY {
+                guard.clear();
+            }
+            guard.insert(tail_key, table.clone());
+        }
+        return slice_table(&table, Some(since), limit, false);
+    }
+    let table = Arc::new(compute_table(&service, &source_file, &fingerprint, dbnum, refno, scope, None)?);
+    {
+        let mut guard = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= CACHE_CAPACITY {
             guard.clear();
         }
         guard.insert(key, table.clone());
     }
-    slice_table(&table, since_sesno, limit, false)
+    slice_table(&table, None, limit, false)
 }
 
 /// 把 `since_sesno` / `limit` 切在全表上（纯函数，回执形状在这里定）。口径与单元表 / 构件表一致：
@@ -252,17 +350,13 @@ pub struct WindowChanges {
 
 impl WindowChanges {
     pub fn new() -> Self {
-        Self {
-            node: RootChange::Untouched,
-            by_unit: BTreeMap::new(),
-        }
+        Self { node: RootChange::Untouched, by_unit: BTreeMap::new(), }
     }
 
     pub fn push(&mut self, unit: Option<RefNo>, impact: OperationImpact) {
         self.by_unit
             .entry(unit.map(|root| (root.word0, root.word1)))
-            .or_default()
-            .push(impact);
+            .or_default().push(impact);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -272,9 +366,7 @@ impl WindowChanges {
 
 /// 把一窗归好堆的变化折成一版（纯函数）：范围影响走单元表同一把尺子，单元数按「折叠影响是不是 noop」分两格。
 /// 一个都没碰到 → `None`（这一会话不是这个节点的版本）。
-pub fn fold_window(
-    changes: &WindowChanges,
-) -> Option<(UnitVersionImpact, Option<UnitVersionImpact>, usize, usize)> {
+pub fn fold_window(changes: &WindowChanges) -> Option<(UnitVersionImpact, Option<UnitVersionImpact>, usize, usize)> {
     let members = changes.by_unit.values().flatten().copied();
     let impact = fold_window_impact(changes.node, members)?;
     let self_impact = match changes.node {
@@ -301,8 +393,6 @@ pub fn fold_window(
 }
 
 /// 从候选沿 owner 链上溯一趟，同时回答「在不在节点子树里（含节点自身）」与「所属最小交付单元根」。
-///
-/// 单元取最近的那个祖先（嵌套时与生成根口径一致）；两件事都问到就停，否则走到 WORLD。
 fn ascend(
     side: &Arc<DbSet>,
     start: RefNo,
@@ -336,18 +426,17 @@ fn ascend(
         };
         current = owner;
     }
-    Err(format!(
-        "从 {} 上溯 {MAX_OWNER_DEPTH} 层还没到 WORLD，按不在子树、解不到单元处理",
-        refno_text(start)
-    ))
+    Err(format!("从 {} 上溯 {MAX_OWNER_DEPTH} 层还没到 WORLD，按不在子树、解不到单元处理", refno_text(start)))
 }
 
 fn compute_table(
     service: &E3dModelService,
     source_file: &Path,
+    fingerprint: &str,
     dbnum: u32,
     node: RefNo,
     scope: DiffScope,
+    since_sesno: Option<u32>,
 ) -> Result<NodeVersionTable, UnitVersionsError> {
     let started = Instant::now();
     let chain: Vec<(u32, Option<String>)> = session_chain(source_file)
@@ -356,35 +445,31 @@ fn compute_table(
         .map(|stamp| (stamp.sesno, stamp.rfc3339()))
         .collect();
     let latest = chain.last().map(|(sesno, _)| *sesno).ok_or_else(|| {
-        UnitVersionsError::new(
-            "SESSION_NOT_FOUND",
-            format!("{} 的会话链是空的", source_file.display()),
-        )
+        UnitVersionsError::new("SESSION_NOT_FOUND", format!("{} 的会话链是空的", source_file.display()))
     })?;
+    let chain_index: HashMap<u32, usize> = chain
+        .iter()
+        .enumerate()
+        .map(|(position, (sesno, _))| (*sesno, position))
+        .collect();
+    let (start_position, mut previous) = resolve_tail_start(&chain_index, since_sesno, dbnum)?;
     let unit_types = configured_delivery_unit_types();
     let mut sets = SessionSets::open(service, dbnum)?;
     let mut warnings: Vec<String> = Vec::new();
-    let mut stats = NodeVersionStats {
-        sessions: chain.len(),
-        ..NodeVersionStats::default()
-    };
+    let mut stats = NodeVersionStats { sessions: chain.len(),..NodeVersionStats::default() };
     let mut noun: Option<String> = None;
     // 最后一个「节点还在」的会话：解它自己的所属单元在那一会话上做（节点已被删也解得出）
     let mut last_alive: Option<u32> = None;
     let mut versions: Vec<NodeVersion> = Vec::new();
     let mut chain_positions: Vec<usize> = Vec::new();
-    let mut previous: Option<u32> = None;
 
     let read_noun = |set: &Arc<DbSet>| -> Result<String, UnitVersionsError> {
         set.element(node).element_type().map_err(|e| {
-            UnitVersionsError::new(
-                "SESSION_NOT_FOUND",
-                format!("读 {} 的类型失败: {e}", refno_text(node)),
-            )
+            UnitVersionsError::new("SESSION_NOT_FOUND", format!("读 {} 的类型失败: {e}", refno_text(node)))
         })
     };
 
-    for (position, (sesno, session_time)) in chain.iter().enumerate() {
+    for (position, (sesno, session_time)) in chain.iter().enumerate().skip(start_position) {
         let current = *sesno;
         if started.elapsed() > COMPUTE_BUDGET {
             return Err(UnitVersionsError::new(
@@ -411,17 +496,11 @@ fn compute_table(
                     last_alive = Some(current);
                     let (units, walked) = match scope {
                         DiffScope::SelfOnly => (
-                            usize::from(
-                                resolve_unit_root(&set, node, &unit_types)
-                                    .ok()
-                                    .flatten()
-                                    .is_some(),
-                            ),
+                            usize::from(resolve_unit_root(&set, node, &unit_types).ok().flatten().is_some()),
                             0,
                         ),
                         DiffScope::Subtree => {
-                            let (units, walked, complete) =
-                                count_units_in_subtree(&set, node, &unit_types);
+                            let (units, walked, complete) = count_units_in_subtree(&set, node, &unit_types);
                             if !complete {
                                 warnings.push(format!(
                                     "链头会话 {current}：子树太大没数完，单元数只算到已枚举的部分"
@@ -429,12 +508,7 @@ fn compute_table(
                             }
                             // 节点自己在单元里但不是单元根时，「出现」的单元是它所属的那一个
                             let units = if units == 0 {
-                                usize::from(
-                                    resolve_unit_root(&set, node, &unit_types)
-                                        .ok()
-                                        .flatten()
-                                        .is_some(),
-                                )
+                                usize::from(resolve_unit_root(&set, node, &unit_types).ok().flatten().is_some())
                             } else {
                                 units
                             };
@@ -442,28 +516,14 @@ fn compute_table(
                         }
                     };
                     stats.head_subtree_elements = walked;
-                    Some((
-                        UnitVersionImpact::Delivery,
-                        Some(UnitVersionImpact::Delivery),
-                        units,
-                        units,
-                    ))
+                    Some((UnitVersionImpact::Delivery, Some(UnitVersionImpact::Delivery), units, units))
                 } else {
                     None
                 }
             }
             Some(base) => {
                 let diff_started = Instant::now();
-                let window = e3d_model::increment::collect_window(source_file, base, current)
-                    .map_err(|e| {
-                        UnitVersionsError::new(
-                            "INDEX_DIFF_FAILED",
-                            format!(
-                                "e3d-io 索引差分 {base}→{current} 失败（{}）：{e}",
-                                source_file.display()
-                            ),
-                        )
-                    })?;
+                let window = cached_window(dbnum, fingerprint, source_file, base, current)?;
                 stats.index_diff_ms += diff_started.elapsed().as_millis();
                 if window.diff.changes.is_empty() {
                     previous = Some(current);
@@ -484,6 +544,13 @@ fn compute_table(
                 }
                 let target = sets.at(current)?;
                 let base_set = sets.at(base)?;
+                // #323：`scope=subtree` 下若严格祖先（如 ZONE / STRU / FRMW / SITE）改了位姿或 OWNER，
+                let strict_ancestors = if matches!(scope, DiffScope::Subtree) {
+                    strict_ancestors_of(&target, node)
+                } else {
+                    Vec::new()
+                };
+                let mut node_unit_root_cached: Option<Option<RefNo>> = None;
                 let mut changes = WindowChanges::new();
                 for candidate in &window.diff.changes {
                     let other = candidate.refno();
@@ -519,6 +586,43 @@ fn compute_table(
                     };
                     stats.scope_ms += scope_started.elapsed().as_millis();
                     if !in_scope {
+                        if matches!(scope, DiffScope::Subtree)
+                            && matches!(candidate, IndexCandidate::Modified { .. })
+                            && strict_ancestors.contains(&other)
+                        {
+                            let classify_started = Instant::now();
+                            let ancestor_moved =
+                                match ancestor_placement_changed(&base_set, &target, other) {
+                                    Ok(moved) => moved,
+                                    Err(reason) => {
+                                        warnings.push(format!(
+                                            "会话 {current} 祖先 {}：{reason}，按影响位姿记",
+                                            refno_text(other)
+                                        ));
+                                        true
+                                    }
+                                };
+                            stats.classify_ms += classify_started.elapsed().as_millis();
+                            if ancestor_moved {
+                                stats.in_scope += 1;
+                                if noun.is_none() {
+                                    noun = read_noun(&target).ok();
+                                }
+                                last_alive = Some(current);
+                                let unit_root = *node_unit_root_cached.get_or_insert_with(|| {
+                                    match resolve_unit_root(&target, node, &unit_types) {
+                                        Ok(found) => found.map(|(root, _)| root),
+                                        Err(reason) => {
+                                            warnings.push(format!(
+                                                "会话 {current}：解节点所属单元失败：{reason}"
+                                            ));
+                                            None
+                                        }
+                                    }
+                                });
+                                changes.push(unit_root, OperationImpact::TransformOnly);
+                            }
+                        }
                         continue;
                     }
                     stats.in_scope += 1;
@@ -540,6 +644,9 @@ fn compute_table(
                                 changes.node = RootChange::Deleted;
                                 if noun.is_none() {
                                     noun = read_noun(&base_set).ok();
+                                }
+                                if last_alive.is_none() {
+                                    last_alive = Some(base);
                                 }
                             }
                             changes.push(unit_root, OperationImpact::Regen);
@@ -607,6 +714,10 @@ fn compute_table(
                 )
             })?;
             if !exists {
+                // 尾段里没见到这个节点且最新会话也不存在：可能是 since_sesno 之前已删的历史节点，退回全链核实保持 100% 同口径
+                if since_sesno.is_some() {
+                    return compute_table(service, source_file, fingerprint, dbnum, node, scope, None);
+                }
                 return Err(UnitVersionsError::new(
                     "REFNO_NOT_FOUND",
                     format!("dbnum {dbnum} 的整条会话链上都没有 {}", refno_text(node)),
@@ -632,11 +743,6 @@ fn compute_table(
         }
     }
 
-    let chain_index = chain
-        .iter()
-        .enumerate()
-        .map(|(position, (sesno, _))| (*sesno, position))
-        .collect();
     stats.sets_built = sets.built;
     stats.set_build_ms = sets.build_time.as_millis();
     let total = warnings.len();
@@ -666,9 +772,7 @@ fn compute_table(
 mod tests {
     use super::*;
 
-    fn unit(a: u32) -> Option<RefNo> {
-        Some(RefNo::new(24384, a))
-    }
+    fn unit(a: u32) -> Option<RefNo> { Some(RefNo::new(24384, a)) }
 
     #[test]
     fn untouched_window_is_not_a_version() {
@@ -680,11 +784,9 @@ mod tests {
     #[test]
     fn subtree_fold_takes_the_heaviest_impact_and_counts_units_two_ways() {
         let mut changes = WindowChanges::new();
-        // 单元 A：只改元数据；单元 B：一个成员挪了位置；单元 C：新增了一个成员
         changes.push(unit(1), OperationImpact::Skip);
         changes.push(unit(2), OperationImpact::TransformOnly);
         changes.push(unit(3), OperationImpact::Regen);
-        // 不在任何单元下的元素（ZONE 自己的属性）不算单元
         changes.push(None, OperationImpact::Skip);
         let (impact, self_impact, changed, touched) = fold_window(&changes).expect("a version");
         assert_eq!(impact, UnitVersionImpact::Mesh);
@@ -703,7 +805,6 @@ mod tests {
         assert_eq!(impact, UnitVersionImpact::Delivery);
         assert_eq!(self_impact, Some(UnitVersionImpact::Delivery));
         assert_eq!((changed, touched), (1, 2));
-
         let mut deleted = WindowChanges::new();
         deleted.node = RootChange::Deleted;
         let (impact, self_impact, changed, touched) = fold_window(&deleted).expect("a version");
@@ -771,28 +872,66 @@ mod tests {
             ],
             &chain,
         );
-
         let all = slice_table(&table, None, None, false).expect("full table");
         assert_eq!(all.refno, "24384/22399");
         assert_eq!(all.scope, DiffScope::Subtree);
         assert_eq!(all.unit_root, None);
         assert_eq!(all.versions.len(), 3);
         assert!(!all.truncated);
-
-        // 5 在链上但没有版本：切完只剩它之后的 7 / 12
         let tail = slice_table(&table, Some(5), None, false).expect("sliced table");
         assert_eq!(
             tail.versions.iter().map(|v| v.sesno).collect::<Vec<_>>(),
             vec![7, 12]
         );
-
         let limited = slice_table(&table, None, Some(1), true).expect("limited table");
         assert!(limited.truncated);
         assert!(limited.cached);
         assert_eq!(limited.versions[0].units_changed, 3);
-
         let missing = slice_table(&table, Some(6), None, false).expect_err("6 不在链上");
         assert_eq!(missing.code, "SESSION_NOT_FOUND");
+    }
+
+    #[test]
+    fn resolve_tail_start_skips_prefix_and_rejects_unknown_session() {
+        let chain_index: HashMap<u32, usize> = [(1, 0), (5, 1), (7, 2), (12, 3)].into_iter().collect();
+        assert_eq!(resolve_tail_start(&chain_index, None, 8000).unwrap(), (0, None));
+        assert_eq!(resolve_tail_start(&chain_index, Some(1), 8000).unwrap(), (1, Some(1)));
+        assert_eq!(resolve_tail_start(&chain_index, Some(7), 8000).unwrap(), (3, Some(7)));
+        assert_eq!(resolve_tail_start(&chain_index, Some(12), 8000).unwrap(), (4, Some(12)));
+        let err = resolve_tail_start(&chain_index, Some(6), 8000).expect_err("不在链上");
+        assert_eq!(err.code, "SESSION_NOT_FOUND");
+    }
+
+    #[test]
+    fn tail_only_table_slices_identically_to_full_table_for_since_sesno() {
+        let chain = [1, 5, 7, 9, 12];
+        let full = table(
+            vec![
+                (1, UnitVersionImpact::Delivery, 3),
+                (7, UnitVersionImpact::Mesh, 1),
+                (12, UnitVersionImpact::Placement, 2),
+            ],
+            &chain,
+        );
+        let tail_only = table(vec![(7, UnitVersionImpact::Mesh, 1), (12, UnitVersionImpact::Placement, 2),], &chain);
+        let from_full = slice_table(&full, Some(5), None, false).expect("full slice");
+        let from_tail = slice_table(&tail_only, Some(5), None, false).expect("tail slice");
+        assert_eq!(from_tail.versions, from_full.versions);
+        assert_eq!(from_tail.truncated, from_full.truncated);
+        assert_eq!(from_tail.file_latest_sesno, from_full.file_latest_sesno);
+        assert!(SINCE_FASTPATH_ENABLED);
+    }
+
+    #[test]
+    fn forget_all_tables_clears_full_tail_and_window_diff_caches() {
+        let sample = Arc::new(table(vec![(7, UnitVersionImpact::Mesh, 1)], &[1, 7]));
+        cache().lock().unwrap().insert((8000, (24384, 1), DiffScope::Subtree, "fp".to_owned()), sample.clone());
+        tail_cache().lock().unwrap().insert((8000, (24384, 1), DiffScope::Subtree, 1, "fp".to_owned()), sample);
+        window_diff_cache().lock().unwrap().insert((8000, 1, 7, "fp".to_owned()), Arc::new(Vec::new()));
+        forget_all_tables();
+        assert!(cache().lock().unwrap().is_empty());
+        assert!(tail_cache().lock().unwrap().is_empty());
+        assert!(window_diff_cache().lock().unwrap().is_empty());
     }
 
     #[test]
@@ -805,5 +944,36 @@ mod tests {
         assert_eq!(json["versions"][0]["self_impact"], serde_json::Value::Null);
         assert_eq!(json["versions"][0]["units_changed"], 1);
         assert!(json.get("warnings").is_none(), "空告警不进回执");
+    }
+
+    /// #323（K32 场景）：上级 ZONE 移动时，页面仅装载下级 EQUI 或子图元 BOX——
+    #[test]
+    fn ancestor_placement_lifts_noop_or_untouched_descendant_to_placement() {
+        let mut eq_with_stamp = WindowChanges::new();
+        eq_with_stamp.node = RootChange::Modified(OperationImpact::Skip);
+        eq_with_stamp.push(unit(33545), OperationImpact::Skip);
+        eq_with_stamp.push(unit(33545), OperationImpact::TransformOnly);
+        let (impact, self_impact, changed, touched) =
+            fold_window(&eq_with_stamp).expect("ancestor move produces a placement version");
+        assert_eq!(impact, UnitVersionImpact::Placement);
+        assert_eq!(self_impact, Some(UnitVersionImpact::Noop));
+        assert_eq!((changed, touched), (1, 1));
+
+        // K32 子件 BOX 自身完全未变，上级 ZONE 挪了 POS → 折为 placement，self 为 None
+        let mut untouched_box = WindowChanges::new();
+        untouched_box.push(unit(33545), OperationImpact::TransformOnly);
+        let (impact, self_impact, changed, touched) =
+            fold_window(&untouched_box).expect("ancestor move surfaces on untouched descendant");
+        assert_eq!(impact, UnitVersionImpact::Placement);
+        assert_eq!(self_impact, None);
+        assert_eq!((changed, touched), (1, 1));
+        let mut eq_with_mesh = WindowChanges::new();
+        eq_with_mesh.node = RootChange::Modified(OperationImpact::Regen);
+        eq_with_mesh.push(unit(33545), OperationImpact::Regen);
+        eq_with_mesh.push(unit(33545), OperationImpact::TransformOnly);
+        let (impact, self_impact, changed, touched) = fold_window(&eq_with_mesh).expect("heavier regen still wins");
+        assert_eq!(impact, UnitVersionImpact::Mesh);
+        assert_eq!(self_impact, Some(UnitVersionImpact::Mesh));
+        assert_eq!((changed, touched), (1, 1));
     }
 }

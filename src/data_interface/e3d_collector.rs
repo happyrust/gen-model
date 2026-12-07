@@ -1,31 +1,10 @@
 //! e3d-io 净窗口收集器：数据面增量窗口的默认底座（替代 old-pdms-io `net_window::collect_net_window`）。
-//!
 //! 出处：`docs/plans/2026-09-03-old-pdms-io-retirement-inventory.md` §A / §8（阶段 4–5，T401→T403→T406）。
-//!
 //! 口径与旧收集器相同——**净窗口**：`IndexDiff(base@S, target@T)` 给出每个 refno 的净三态，
 //! 再按两端记录版本合成与旧路径**同形状**的操作流 `BTreeMap<sesno, Vec<EleOperationData>>`，
-//! 每 refno 恰一条：
-//!
-//! * `Inserted` → `Add(终稿 EleData)`，挂终稿记录所在页反查出的 last-touch 会话；
-//! * `Deleted` → `Deleted`，挂窗口终点会话（净差分判不出删除发生在哪个会话）；
-//! * `Modified` → 两端各解析一次、[`diff_ele_data`] 一次合成 `Modified`；两端逐字段相同
-//!   （记录被原样重写换页）不发操作，计入 `unchanged_rewrites`；
-//! * 两端 noun 不同（refno 复用，issue #27）→ `Add(终稿)` + 一条 [`RetiredTypeRow`]：
-//!   旧 noun 的 `ATT_<old>:{id}` 行要显式删掉，不然永久残留（清单 §8 第 2 条）。
-//!
-//! 与旧收集器**不同**的地方，都是有意的：
-//!
-//! * 不再做 ADR-036 的「成员关系仲裁补删」——两根索引差分本身就是终态，成员表净减少的
-//!   子树在索引里就是 `Deleted`。evidence `2026-09-02-planner-parity.md` §3 坐实那套仲裁在
 //!   ams7999 45→46 上幻删两个活元素、漏掉 22 个新建元素；这里不复刻它。
 //! * 元素属性经 [`direct_attmap::to_named_attmap`] 转成生成链形状。e3d-io 的物理
-//!   描述符与库记录是值级权威；应用 schema 投影对不上时保留自然值，
-//!   并由 E3D TTY 对拍裁决，不与旧 parser 互相证明。
-//! * 终稿解析失败只有一种容忍：attlib 反不出这个 noun 的名字（AVEVA 自己也认不出的
-//!   `DBMETA` / `DBMDAT` 一类）或 [`LEGACY_UNEXPORTED_SCHEMA_NOUNS`]；其它失败整窗作废
 //!   ——与旧 `allowed_ignored_final` 同一条闸。
-//!
-//! 与索引差分同一条**纯文件纪律**：不查库、不读水位，窗口由调用方显式给定。
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
@@ -61,7 +40,6 @@ pub struct IgnoredFinalRecord {
 }
 
 /// refno 复用：同一 refno 在 base 是一种 noun、在 target 是另一种。终稿按 `Add` 写新 noun 行，
-/// 旧 noun 的 `ATT_<old>:{id}` 行要显式删掉。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetiredTypeRow {
     pub refno: RefU64,
@@ -106,15 +84,11 @@ pub struct NetWindowOutcome {
     /// refno 复用条目：终稿已按 `Add` 进 `window`，旧 noun 行由调用方按此删除。
     pub retired_type_rows: Vec<RetiredTypeRow>,
     /// 被删元素在窗口基侧（`DbSet@S`）的完整状态：墓碑 `pe` 行从它渲染、旧 noun 行按它的 noun
-    /// 删（plan 2026-09-06 §3 D2）。基侧读不到的 refno 不在表里，落库时退化成最小墓碑并出声。
     pub tombstones: HashMap<RefU64, EleData>,
     pub stats: WindowStats,
 }
 
 /// 窗口两端锚点（纯函数）：base = 起点前最近会话，target = ≤ 终点的最近会话。
-///
-/// `end` 超出文件最新会话是**错误**而不是夹逼——窗口来自调用方，超界说明窗口与文件对不上。
-/// 与 old-pdms-io `resolve_window_anchors` 同判据。
 pub fn resolve_window_anchors(
     chain: &[SessionStamp],
     start: i32,
@@ -145,10 +119,18 @@ pub fn resolve_window_anchors(
     Ok((base_sesno, target_sesno))
 }
 
+/// 水位会话可能已被 MERGE CHANGES 并入邻会话而不再留存（CT-W6）：返回链上
+/// 「不晚于 `sesno` 的最近留存会话」。`sesno` 本身留存时返回自身；它比最早留存
+/// 会话还旧时 `None`——退化形状由调用方决定，这里不猜。
+pub fn retained_sesno_at_or_before(chain: &[SessionStamp], sesno: u32) -> Option<u32> {
+    chain
+        .iter()
+        .map(|stamp| stamp.sesno)
+        .filter(|n| *n <= sesno)
+        .max()
+}
+
 /// 页号 → 写下它的会话（old-pdms-io `PdmsIO::get_sesno(pgno)` 的替身）。
-///
-/// dabacon 是追加模型：会话 n 写的页都落在 `(end(n-1), end(n)]`。链按 `end_pgno` 升序，
-/// 第一个 `end_pgno >= pgno` 的会话就是它。
 pub struct PageSessions {
     ends: Vec<(u32, u32)>,
 }
@@ -235,14 +217,8 @@ impl std::fmt::Display for ElementReadError {
 }
 
 /// 把一端 `DbSet` 上的一个元素读成数据面消费的 `EleData`。
-///
 /// 隐式 / 显式 / UDA 三个命名空间按 e3d-io 描述符的状态分拣（`DecodedExplicit` → 显式；
-/// 名字以 `:` 开头的 UDA → `uda_atts`，`hash_val` 是 UDA 键），与 `parse_pdms_db` 解出来
-/// 的 `WholeAttMap` 同一分法——`to_modify_surql` 对 `NAME` 只在显式命名空间里认。
-///
 /// **只带文件里真存了的属性**（[`is_persisted`]）：e3d-io 会替没存过值的显式属性补模板 /
-/// 字典默认值（`TemplateDefault` / `CatalogDefault` / `RuntimeDerived`），那是模型面读侧要的
-/// 「完整视图」；数据面的 `ATT_*` 行历来只有持久属性，而且一个属性在 base 端是默认值、
 /// 在 target 端被显式设置时，会被差分成「隐式删一个 + 显式加一个」——同一列在一条 MERGE
 /// 里既置空又赋值。db8000 24→25 的 EQUI `24384/24778`（`CACHID` "" → "1"）就是这个现场。
 fn read_element(set: &Arc<DbSet>, refno: RefNo) -> Result<EleData, ElementReadError> {
@@ -300,18 +276,13 @@ fn read_element_with_catalog(
 }
 
 /// 在冻结源钉住的会话上直读一个元素——与生产收集器同一条读法（`open_pinned_set` → [`read_element`]），
-/// 不查库、不动水位。
-///
-/// 给取证 / TTY 往返脚本用（`aios_db.parse.element`、`scripts/e3d/Test-TtyNetWindow.ps1`）：
-/// old-pdms-io 的 `PdmsIO::parse_raw_element` 2026-09-04 删除后，「某会话时点某元素的持久属性」
-/// 只剩这一条读法。元素在该会话的索引里不存在时报错（读历史版本要 `FrozenSource::capture_at`）。
 pub fn read_element_at(frozen: &FrozenSource, refno: RefU64) -> anyhow::Result<EleData> {
     frozen
         .verify_path_identity()
         .map_err(|error| anyhow::anyhow!("冻结文件身份校验失败: {error:#}"))?;
-    let schema = DirectSchema::open_from_env()?;
+    let schema = DirectSchema::shared()?;
     let set = open_pinned_set(
-        &schema,
+        schema.as_ref(),
         frozen.path(),
         frozen.db_type(),
         frozen.target_sesno(),
@@ -326,11 +297,7 @@ pub fn read_element_at(frozen: &FrozenSource, refno: RefU64) -> anyhow::Result<E
 }
 
 /// 在一个钉住会话的 `DbSet` 上读一个元素的数据面终态。生产窗口走 [`collect_net_window`]，
-/// 不经这里；经这里的是对拍夹具 / 探针，以及 2026-09-05 起的**读透**
-/// （`data_interface::read_through`：生成一根顺手把子树元素写进库、`element/ensure` 按需读）——
-/// 读透与基线必须渲出逐字段相同的行，靠的就是两边共用 [`read_element`] 这一条读法。
 /// 元素在该会话不存在给 `Ok(None)`；解得出记录但数据面拒收（attlib 反不出 noun、noun 不在
-/// schema、存储形状与 schema 冲突）是 `Err`——与生产路径同一套判定，看到的就是持久层会写出去的那份。
 pub fn read_ele_data(set: &Arc<DbSet>, refno: RefU64) -> anyhow::Result<Option<EleData>> {
     let target = refno_of(refno);
     let exists = set
@@ -346,9 +313,6 @@ pub fn read_ele_data(set: &Arc<DbSet>, refno: RefU64) -> anyhow::Result<Option<E
 }
 
 /// Read the same terminal data row while resolving actual UDA values through
-/// the file-side DICT catalog.  Defaults materialized by the catalog remain
-/// non-persisted because [`assemble_ele_data`] only accepts decoded stored
-/// attributes into `uda_atts`.
 pub fn read_ele_data_with_uda_catalog(
     set: &Arc<DbSet>,
     refno: RefU64,
@@ -486,9 +450,9 @@ fn open_frozen_target(
     frozen: &FrozenSource,
     db_type: &str,
     sesno: u32,
-) -> anyhow::Result<(DirectSchema, Arc<DbSet>)> {
-    let schema = DirectSchema::open_from_env()?;
-    let set = open_pinned_set(&schema, frozen.path(), db_type, sesno)?;
+) -> anyhow::Result<(Arc<DirectSchema>, Arc<DbSet>)> {
+    let schema = DirectSchema::shared()?;
+    let set = open_pinned_set(schema.as_ref(), frozen.path(), db_type, sesno)?;
     Ok((schema, set))
 }
 
@@ -500,10 +464,6 @@ struct TargetIndex {
 }
 
 /// 枚举 `path` 在 `target_sesno` 上的整棵 refno 索引。
-///
-/// 这是 [`collect_net_window`] 没有基会话时（窗口从文件第一个会话起）的候选来源，也是
-/// [`stream_baseline`] 的全部候选：基线就是每个元素都是 `Add` 的退化窗口（ADR-058 D3 / D4），
-/// 两条路必须从同一次枚举出发，源码钉见 `the_baseline_and_the_net_window_share_one_enumeration`。
 fn enumerate_target_index(path: &Path, target_sesno: u32) -> anyhow::Result<TargetIndex> {
     let mut view =
         DbView::open_at(path, SessionSelector::Exact(target_sesno)).map_err(|error| {
@@ -542,7 +502,6 @@ pub struct BaselineStats {
     /// 目标索引里的条目数（含 WORL、含被跳过的）。
     pub indexed: usize,
     /// 交给 sink 的元素数，**不含 WORL**：`manual_update::baseline_parse_matches` 拿它对
-    /// `pe 行数 − WORL 行数`，legacy 基线的返回值口径就是「除世界外解析成功的元素数」。
     pub elements: usize,
     /// 交给 sink 的 WORL 数（0 或 1）。WORL 作为普通 `Add` 写 `pe` / `ATT_WORL` / `pe_owner`——
     /// legacy 基线不写它的行，树的根层查询为此绕过一跳（plant-ui `ui-rearchitecture` 表 3）。
@@ -554,13 +513,9 @@ pub struct BaselineStats {
 }
 
 /// 库首次纳入的全量解析：以 e3d-io 底座按块流出冻结目标会话上的每一个元素。
-///
 /// * 与 [`collect_net_window`] 共用 [`open_frozen_target`] / [`enumerate_target_index`] /
 ///   [`read_element`] / [`allowed_ignored_final`]——同一份收集、同一份 `EleData`、同一条失败闸
-///   （白名单外的解码失败 → 整个基线 `Err`，错误文本带 refno / noun / 原因；退役收口方案 Q3 甲）。
 /// * 每 `chunk_size` 个元素调一次 `sink`，块交出去就释放，峰值内存随块不随库；
-///   `sink` 报错即中止。
-/// * 纯文件纪律：不查库、不动水位。
 pub fn stream_baseline(
     frozen: &FrozenSource,
     db_type: &str,
@@ -645,7 +600,6 @@ pub fn stream_baseline_with_progress(
 }
 
 /// 对一个冻结源做净窗口收集。
-///
 /// * `frozen` 的目标会话必须等于 `sesno_range.end()`；
 /// * `db_type` 决定用哪份模板抽属性（`DESI` → `desvir.dat`）。
 pub fn collect_net_window(
@@ -689,7 +643,6 @@ pub fn collect_net_window(
     let (schema, target_set) = open_frozen_target(frozen, db_type, target_sesno)?;
 
     // 候选：有基会话就两根差分；没有（窗口从文件第一个会话起）就整棵目标索引都是新增
-    // ——与基线 [`stream_baseline`] 同一次枚举（[`enumerate_target_index`]）。
     let (candidates, pages_read) = match base_sesno {
         Some(base) => {
             let window = e3d_model::increment::collect_window(frozen.path(), base, target_sesno)
@@ -722,7 +675,12 @@ pub fn collect_net_window(
                 )
             }) =>
         {
-            Some(open_pinned_set(&schema, frozen.path(), db_type, base)?)
+            Some(open_pinned_set(
+                schema.as_ref(),
+                frozen.path(),
+                db_type,
+                base,
+            )?)
         }
         _ => None,
     };
@@ -761,7 +719,6 @@ pub fn collect_net_window(
                 outcome.stats.deleted += 1;
                 let refno64 = refu64(refno);
                 // 墓碑的基侧状态：读不到不拦窗口（落库退化成最小墓碑并在回执出声），
-                // 但要在这里点名——它是「被删元素的 noun / owner 从此不可考」的唯一现场。
                 match base_set.as_ref().map(|base| read_element(base, refno)) {
                     Some(Ok(base)) => {
                         outcome.tombstones.insert(refno64, base);
@@ -881,7 +838,6 @@ pub fn collect_net_window(
 }
 
 /// 点查：元素在冻结目标会话是否仍在索引里（`DabaconSnapshot::contains_refnos_at` 的替身；
-/// 只给老规划器的 T 端存活复核用）。
 pub fn contains_refnos_at(
     frozen: &FrozenSource,
     candidates: &std::collections::BTreeSet<RefU64>,
@@ -905,15 +861,9 @@ mod tests {
     use super::*;
 
     fn stamp(sesno: u32, end_pgno: u32) -> SessionStamp {
-        SessionStamp {
-            sesno,
-            end_pgno,
-            ..SessionStamp::default()
-        }
+        SessionStamp { sesno, end_pgno,..SessionStamp::default() }
     }
 
-    /// 锚点与 old-pdms-io `resolve_window_anchors` 同判据：base 是起点前最近会话，
-    /// target 是 ≤ 终点的最近会话；终点越界是错误。
     #[test]
     fn anchors_follow_the_legacy_rule() {
         let chain = [stamp(1, 10), stamp(2, 20), stamp(4, 40), stamp(7, 70)];
@@ -925,7 +875,33 @@ mod tests {
         assert!(resolve_window_anchors(&chain, 5, 4).is_err());
     }
 
-    /// 页号反查 last-touch 会话：会话 n 的页落在 `(end(n-1), end(n)]`。
+    /// CT-W6（MERGE CHANGES 并掉窗口 S 端）：差分这半边不报错，窗口向后变宽——
+    /// `ams7000_0001` 的真实形状（`SessionSelector::AtOrBefore` 文档，MERGE 后链上只剩
+    /// 201..236 被并进去的变化随窗口重新报出，不丢。起点前一无所有时 `None`，
+    /// 上游整棵目标索引按新增收（`collect_net_window` 的 `base_sesno: None` 分支）。
+    #[test]
+    fn a_merged_base_session_slides_the_window_open() {
+        let chain = [stamp(1, 10), stamp(237, 2370), stamp(238, 2380), stamp(262, 2620), stamp(263, 2630),];
+        assert_eq!(resolve_window_anchors(&chain, 200, 263).unwrap(), (Some(1), 263));
+        assert_eq!(resolve_window_anchors(&chain, 1, 263).unwrap(), (None, 263));
+        assert_eq!(resolve_window_anchors(&chain, 200, 250).unwrap(), (Some(1), 238));
+        assert_eq!(
+            crate::data_interface::db_file_header::session_sesnos_in_range(&chain, &(200..=263)),
+            vec![237, 238, 262, 263]
+        );
+    }
+
+    /// MERGE 并掉——水位 75 不在链上时基锚滑到不晚于它的最近留存会话 2，被并区间的
+    /// 变化随 S→T 差分照旧重报；水位本身留存时原地不动；比最早留存会话还旧时 `None`
+    #[test]
+    fn a_merged_model_floor_slides_to_the_retained_anchor() {
+        let chain = [stamp(1, 10), stamp(2, 20), stamp(76, 760), stamp(77, 770)];
+        assert_eq!(retained_sesno_at_or_before(&chain, 75), Some(2));
+        assert_eq!(retained_sesno_at_or_before(&chain, 76), Some(76));
+        assert_eq!(retained_sesno_at_or_before(&chain, 2), Some(2));
+        assert_eq!(retained_sesno_at_or_before(&chain, 0), None);
+    }
+
     #[test]
     fn a_page_belongs_to_the_session_that_wrote_it() {
         let pages = PageSessions::from_chain(&[stamp(1, 10), stamp(2, 20), stamp(4, 40)]);
@@ -950,11 +926,7 @@ mod tests {
             semantic_type_code: None,
             semantic_size: None,
             layout: StorageLayout::Compact,
-            storage: StorageDescriptor {
-                storage_words: 0,
-                location: EncodedLocation { raw: 0 },
-                flags: 0,
-            },
+            storage: StorageDescriptor { storage_words: 0, location: EncodedLocation { raw: 0 }, flags: 0, },
             status,
             value: Some(DescriptorValue::Text(value.to_string())),
         }
@@ -962,33 +934,74 @@ mod tests {
 
     /// 数据面只带文件里真存了的属性：e3d-io 补的模板 / 字典默认值不进 `EleData`，
     /// 显式流条目进显式命名空间，隐式槽位进隐式命名空间。db8000 24→25 的
-    /// `24384/24778`：base 端 `CACHID` 是模板默认 ""、target 端显式 "1"，带上默认值会被
-    /// 差分成「隐式删 + 显式加」同一列。
     #[test]
     fn only_persisted_attributes_enter_the_data_face_element() {
         use aios_core::NamedAttrValue;
-        let extraction = ElementExtraction {
-            refno: RefNo::new(24384, 24778),
-            owner: RefNo::new(24384, 24775),
-            noun_hash: 0,
-            noun_name: Some("EQUI".into()),
-            implicit_word_count: 0,
-            format_word_10: 0,
-            layout: e3d_io::record::template::StorageLayout::Compact,
-            attributes: vec![
-                attribute("DESC", AttributeExtractionStatus::Decoded, "pump"),
-                attribute("NAME", AttributeExtractionStatus::DecodedExplicit, "/P1"),
-                attribute("CACHID", AttributeExtractionStatus::TemplateDefault, ""),
-                attribute("PURP", AttributeExtractionStatus::CatalogDefault, ""),
-                attribute(
-                    "FUNC",
-                    AttributeExtractionStatus::RuntimeDerived {
-                        evaluator: "x".into(),
-                    },
-                    "",
-                ),
-            ],
+        let refno = RefNo::new(24384, 24778);
+        let owner = RefNo::new(24384, 24775);
+        let noun_hash = e3d_attlib::db1_hash("EQUI");
+        let attributes = vec![
+            attribute("DESC", AttributeExtractionStatus::Decoded, "pump"),
+            attribute("NAME", AttributeExtractionStatus::DecodedExplicit, "/P1"),
+            attribute("CACHID", AttributeExtractionStatus::TemplateDefault, ""),
+            attribute("PURP", AttributeExtractionStatus::CatalogDefault, ""),
+            attribute(
+                "FUNC",
+                AttributeExtractionStatus::RuntimeDerived {
+                    evaluator: "x".into(),
+                },
+                "",
+            ),
+        ];
+        let zero_loc = e3d_io::record::template::StorageDescriptor {
+            storage_words: 0,
+            location: e3d_io::record::template::EncodedLocation { raw: 0 },
+            flags: 0,
         };
+        let mut template = e3d_io::record::template::NounTemplate::new(noun_hash);
+        template.attrs = attributes
+            .iter()
+            .map(|attr| e3d_io::record::template::TemplateAttr {
+                hash: e3d_attlib::db1_hash(&attr.name),
+                stride: 0,
+                aux: 0,
+                storage_type_code: 0,
+                logical_count: 1,
+                compact: zero_loc,
+                wide: zero_loc,
+                tail: Vec::new(),
+                authoritative: true,
+            })
+            .collect();
+        let parsed = e3d_io::record::element::ParsedElement {
+            impl_len_words: 0,
+            refno,
+            noun_hash,
+            owner,
+            prefix_offset: 0,
+            implicit_data: Vec::new(),
+            members: Vec::new(),
+            explicit_attributes: Vec::new(),
+            record_end: 0,
+            total_size: 0,
+            text_format: e3d_io::record::text::TextFormat::Utf8,
+        };
+        let attlib = e3d_attlib::AttlibData {
+            attributes: Vec::new(),
+            atgtix_entries: Vec::new(),
+            name_map: Default::default(),
+            noun_attr_map: Default::default(),
+            noun_attr_entries: Vec::new(),
+            attr_defs: Vec::new(),
+            attr_def_map: Default::default(),
+            catalogue_value_lists: Vec::new(),
+        };
+        let mut extraction = e3d_io::engine::extract_parsed_element_with_descriptors(refno, &parsed, &attlib, &template)
+        .unwrap();
+        extraction.owner = owner;
+        extraction.noun_hash = 0;
+        extraction.noun_name = Some("EQUI".into());
+        extraction.attributes = attributes;
         let mut merged = NamedAttrMap::default();
         for (name, value) in [
             ("REFNO", "24384_24778"),
@@ -1023,7 +1036,6 @@ mod tests {
         assert_eq!(data.name, "/P1");
     }
 
-    /// refno 复用的收口语句：删旧 noun 行，id 形制与 `to_surql` 相同。
     #[test]
     fn a_retired_type_row_deletes_the_old_noun_record() {
         let row = RetiredTypeRow {
@@ -1034,8 +1046,6 @@ mod tests {
         assert_eq!(row.delete_statement("24383_10"), "DELETE BOX:24383_10;");
     }
 
-    /// 基线 = 每个元素都是 `Add` 的退化窗口：`stream_baseline` 与 `collect_net_window` 的
-    /// 无基会话分支必须从同一次索引枚举、同一条读元素路出发（退役收口方案 B8.2 第 6 条）。
     /// 整棵索引的 `IndexCursor::at_root(..).walk()` 只许出现在 `enumerate_target_index` 一处。
     #[test]
     fn the_baseline_and_the_net_window_share_one_enumeration() {
@@ -1063,10 +1073,7 @@ mod tests {
             "allowed_ignored_final(",
         ] {
             assert!(baseline.contains(shared), "stream_baseline 必须走 {shared}");
-            assert!(
-                net_window.contains(shared),
-                "collect_net_window 必须走 {shared}"
-            );
+            assert!(net_window.contains(shared), "collect_net_window 必须走 {shared}");
         }
         assert!(
             !baseline.contains("DbView::open_at(")
@@ -1079,63 +1086,6 @@ mod tests {
         );
     }
 
-    /// issue #10 的现场定靶，跑在真实工程文件上（自 `member_prune` 搬来）。
-    ///
-    /// AMS 的 dbnum 7999 里 `/1WCC-PIPEBJ` 有两棵结构完全相同的子树：旧的 `24383_2`
-    /// （sesno 3 建、21/26/29 删）与新的 `24383_66456`（sesno 30 重建）。legacy 基线的补链轮
-    /// 会把已删的那棵复活；e3d-io 的目标索引在 T 上没有它，`stream_baseline` 流出来的元素里
-    /// 就不该有幽灵——这里钉的是「不裁也没有幽灵」，以及 chunk 上限确实生效。
-    ///
-    /// 默认忽略（要一份真实工程文件 + 模板目录）。跑法：
-    /// `$env:GEN_MODEL_PRUNE_FIXTURE` 指向 `ams000/ams7999_0001`，再
-    /// `cargo test --lib the_deleted_site_never_enters_the_baseline_stream -- --ignored --nocapture`
-    #[test]
-    #[ignore = "manual live: requires a real E3D database file"]
-    fn the_deleted_site_never_enters_the_baseline_stream() {
-        use std::str::FromStr;
-
-        let path = std::env::var("GEN_MODEL_PRUNE_FIXTURE")
-            .expect("GEN_MODEL_PRUNE_FIXTURE 指向 ams7999_0001");
-        let frozen = FrozenSource::capture(&path).expect("freeze fixture");
-        let ghost = RefU64::from_str("24383_2").expect("ghost refno");
-        let ghost_pipe = RefU64::from_str("24383_4").expect("ghost pipe refno");
-        let live = RefU64::from_str("24383_66456").expect("live refno");
-        let live_pipe = RefU64::from_str("24383_66458").expect("live pipe refno");
-
-        let chunk_size = 1000;
-        let mut seen = std::collections::BTreeSet::new();
-        let mut worlds = Vec::new();
-        let stats = stream_baseline(&frozen, frozen.db_type(), chunk_size, |chunk| {
-            assert!(chunk.elements.len() <= chunk_size, "块上限必须生效");
-            for (_, element) in chunk.elements {
-                if element.whole_attmap.att_map().get_type() == "WORL" {
-                    worlds.push(element.children.0.clone());
-                }
-                seen.insert(element.refno);
-            }
-            Ok(())
-        })
-        .expect("stream baseline");
-        println!("{stats:?}");
-
-        assert!(
-            !seen.contains(&ghost),
-            "已删的 /1WCC-PIPEBJ 不该出现在基线流里"
-        );
-        assert!(
-            !seen.contains(&ghost_pipe),
-            "幽灵子树内部的 /1WCC1135 同样不该出现"
-        );
-        assert!(seen.contains(&live), "重建出来的 /1WCC-PIPEBJ 必须在");
-        assert!(seen.contains(&live_pipe), "真身 /1WCC1135 必须在");
-        assert_eq!(worlds.len(), 1, "恰一个 WORL");
-        assert!(!worlds[0].contains(&ghost), "WORLD 名下不得挂着已删的 SITE");
-        assert!(worlds[0].contains(&live));
-        assert_eq!(stats.worlds, 1);
-        assert_eq!(stats.elements + stats.worlds + stats.ignored, stats.indexed);
-    }
-
-    /// 本模块与索引差分同一条纯文件纪律：不查库、不动水位。
     #[test]
     fn the_collector_never_touches_the_store() {
         let source = include_str!("e3d_collector.rs");
@@ -1147,10 +1097,7 @@ mod tests {
             "applied_sesno",
             "pdms_io::",
         ] {
-            assert!(
-                !body.contains(forbidden),
-                "e3d 收集器不许出现 {forbidden:?}——它只读文件"
-            );
+            assert!(!body.contains(forbidden), "e3d 收集器不许出现 {forbidden:?}——它只读文件");
         }
     }
 }

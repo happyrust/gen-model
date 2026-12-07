@@ -1,35 +1,64 @@
 //! 数据窗口结构行的**同步**落库入口（ADR-071 D1 / D11）：`IncrementPipeline::apply_one` 把本窗
-//! 的 pe / ATT_ / CATA 依赖行 / `ref_rev` / 随窗语句装成内存里的 [`IncrementWindowArtifact`]，
+//! 的 pe / ATT_ / CATA 依赖行 / `ref_rev` / 随窗语句以零拷贝 [`WindowLanding`] 借用视图传入，
 //! 随即在这里落成 SurrealDB 里的结构行，然后才走尾事务前移水位——行先落、水位最后。
-//!
 //! 写的是 Plant UI 与料表读的那几张表：`pe` / `<NOUN>` / `ATT_*` / `pe_owner`、CATA 依赖行、
 //! `ref_rev`、`datacenter_version` 状态。渲染器与基线 / 老直写路**同一份**
-//! （`IncrementPipeline::terminal_persist_batches` / `cata_dependency::persist_resolved_rows_on`）。
-//! 水位与凭证不在这里——它们由任务的尾事务写（ADR-071 D4），这里一行水位都不碰。
-//!
 //! 顺序：CATA 依赖 → pe / ATT_（Replace，先删后插）→ `ref_rev` → 随窗语句 → 按产物名单失效缓存。
-//! 每一步都是幂等的固定目标写：中途失败时任务返回错误、水位不动、attempt 记录保留，下一次
-//! 同一固定区间整窗重放即收敛（`landing_the_same_window_twice_converges`）。任务与库之间没有
-//! journal、lane 或 ACK（共识 d-285 / d-288 作废了 (a) 的异步账本）。
-//!
 //! 回执 warnings（UDA 键缺失、墓碑退化、CATA 闭包缺失）随 [`LandingReport`] 回给任务，进任务回执。
-//!
-//! 住址：2026-09-10（ADR-071 S7）从 `model_publish_queue/{structured_data_sink,increment_window_artifact}.rs`
-//! 搬到这里——它们是去账本之后的**生产路**，只是还住在叫「发布队列 / sink / artifact」的目录里；
-//! 名字与行为不变，产物在 [`artifact`]，落库口在本文件。
 
-pub mod artifact;
+use std::collections::{BTreeSet, HashSet};
 
+use aios_core::RefnoEnum;
 use aios_core::options::DbOption;
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::ele_ops::UdaKeyMap;
+use crate::data_interface::cata_dependency::CataDependencyRows;
+use crate::data_interface::e3d_collector::RetiredTypeRow;
+use crate::data_interface::ele_ops::{PersistElementChange, PersistElementState, UdaKeyMap};
 use crate::data_interface::increment_pipeline::{
     IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches,
 };
-pub use artifact::IncrementWindowArtifact;
+
+#[derive(Clone, Copy)]
+pub struct WindowLanding<'a> {
+    pub project: &'a str,
+    pub dbnum: u32,
+    pub db_type: &'a str,
+    pub from_sesno: u32,
+    pub target_sesno: u32,
+    pub changes: &'a [PersistElementChange],
+    pub retired: &'a [RetiredTypeRow],
+    pub cata: Option<&'a CataDependencyRows>,
+    pub reverse_index_statements: &'a [String],
+    pub window_statements: &'a [String],
+    pub cache_targets: &'a HashSet<RefnoEnum>,
+}
+
+impl<'a> WindowLanding<'a> {
+    pub fn cata_rows(&self) -> Option<&'a CataDependencyRows> {
+        self.cata
+            .filter(|rows| rows.elements() > 0 || rows.manifest.missing > 0)
+    }
+
+    pub fn cache_refnos(&self) -> BTreeSet<RefnoEnum> {
+        let mut refnos: BTreeSet<RefnoEnum> = self.cache_targets.iter().copied().collect();
+        for change in self.changes {
+            refnos.insert(RefnoEnum::from(change.refno));
+            let element = match &change.state {
+                PersistElementState::Add(element) | PersistElementState::Modified(element) => {
+                    Some(element)
+                }
+                PersistElementState::Deleted { base } => base.as_ref(),
+            };
+            if let Some(element) = element.filter(|element| element.owner.0 != 0) {
+                refnos.insert(RefnoEnum::from(element.owner));
+            }
+        }
+        refnos
+    }
+}
 
 /// 一条数据窗口落库的账（任务回执 / 日志）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -46,17 +75,20 @@ pub struct LandingReport {
     pub window_statements: usize,
     /// 落库后失效的进程内缓存键数（Task 名单 ∪ 本窗元素与属主）。
     pub cache_invalidations: usize,
+    /// 层级索引随这一窗维护好了（ADR-114 D9）：尾事务凭它把索引的状态行写回到新水位。`None` = 这一窗没有随手维护
+    /// （开工时索引没对齐、不是设计库、遇到维护不了的情形），索引留给任务收尾后的后台对账。
+    pub tree_idx: Option<crate::data_interface::tree_idx::UpkeepReport>,
     pub warnings: Vec<String>,
 }
 
 /// 把一个数据窗口的内存产物落进 `db`。幂等：同一份产物重放收敛到同一终态。
 /// `sequence` 只进回执（任务用目标会话号填），不参与任何判定。`option` 只在 CATA 依赖行触发前移
-/// 刷新时用来解析目录根。
 pub async fn land_increment_window(
     db: &Surreal<Any>,
     option: &DbOption,
     sequence: u64,
-    window: &IncrementWindowArtifact,
+    window: &WindowLanding<'_>,
+    watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<LandingReport> {
     let mut report = LandingReport {
         sequence,
@@ -71,8 +103,9 @@ pub async fn land_increment_window(
         let cata = crate::data_interface::cata_dependency::persist_resolved_rows_on(
             db,
             option,
-            &window.project,
-            &rows,
+            window.project,
+            rows,
+            watch_policy,
         )
         .await
         .with_context(|| format!("land CATA dependency rows of dbnum {}", window.dbnum))?;
@@ -82,13 +115,20 @@ pub async fn land_increment_window(
     }
 
     // 2. pe / ATT_ 主数据：与 `IncrementPipeline::persist_latest_main_data` 同一份渲染、同一个执行口。
-    let changes = window.persist_changes();
-    let retired = window.retired_rows();
+    let changes = window.changes;
+    let retired = window.retired;
+    // 层级索引随窗口维护：第一笔 pe 落库之前记下变更元素此刻的行。开工时索引没对齐的窗口这里拿到 `None`。
+    let index_upkeep = crate::data_interface::tree_idx::begin_window_on(
+        db,
+        window.dbnum,
+        changes.iter().map(|change| change.refno),
+    )
+    .await;
     if !changes.is_empty() || !retired.is_empty() {
         let uda_keys = UdaKeyMap::load_on(db).await?;
         let (batches, elements) = IncrementPipeline::terminal_persist_batches(
-            &changes,
-            &retired,
+            changes,
+            retired,
             window.dbnum as i32,
             &uda_keys,
         )?;
@@ -106,6 +146,10 @@ pub async fn land_increment_window(
             .warnings
             .extend(uda_keys.misses_warning(window.dbnum));
         report.warnings.extend(elements.warning(window.dbnum));
+    }
+    // pe 行落定：按窗口前后的差别只改受影响的索引行。不成就不带回执，尾事务不写回索引的状态行。
+    if let Some(upkeep) = index_upkeep {
+        report.tree_idx = upkeep.finish_on(db).await;
     }
 
     // 3. `ref_rev`：与 `maintain_reverse_index` 同一个分块口径。
@@ -156,8 +200,6 @@ pub async fn land_increment_window(
     report.window_statements = window.window_statements.len();
 
     // 5. 结构行落定之后再失效一遍进程内缓存。Task 在装产物之前已经失效过一次；落库期间读者
-    //    拿到的是库里的旧行，会把缓存填回 S⁻；此刻不清，那一格就永久陈旧（直到下一窗又碰同一
-    //    元素）。名单随产物来，见 `IncrementWindowArtifact::cache_refnos`。
     report.cache_invalidations = IncrementPipeline::invalidate_caches(&window.cache_refnos()).await;
     Ok(report)
 }
@@ -248,11 +290,7 @@ mod tests {
                 sesno: 42,
                 state: PersistElementState::Add(element(new_box, equi, "BOX", "/SD-NEW-BOX")),
             },
-            PersistElementChange {
-                refno: equi,
-                sesno: END_SESNO,
-                state: PersistElementState::Modified(equi_now),
-            },
+            PersistElementChange { refno: equi, sesno: END_SESNO, state: PersistElementState::Modified(equi_now), },
             PersistElementChange {
                 refno: gone,
                 sesno: END_SESNO,
@@ -282,7 +320,6 @@ mod tests {
                 pe(new_box),
                 pe(equi)
             )],
-            // 随窗语句照生产形态不带分号：`wrap_in_transaction` 会补。
             vec![
                 format!(
                     "UPSERT datacenter_probe:⟨{equi}⟩ SET status = 'Modify', sesno = {END_SESNO}"
@@ -292,22 +329,53 @@ mod tests {
         )
     }
 
-    fn artifact() -> IncrementWindowArtifact {
+    #[derive(Clone)]
+    struct OwnedWindow {
+        project: String,
+        dbnum: u32,
+        db_type: String,
+        from_sesno: u32,
+        target_sesno: u32,
+        changes: Vec<PersistElementChange>,
+        retired: Vec<RetiredTypeRow>,
+        reverse_index_statements: Vec<String>,
+        window_statements: Vec<String>,
+        cache_targets: HashSet<RefnoEnum>,
+    }
+
+    impl OwnedWindow {
+        fn as_landing(&self) -> WindowLanding<'_> {
+            WindowLanding {
+                project: &self.project,
+                dbnum: self.dbnum,
+                db_type: &self.db_type,
+                from_sesno: self.from_sesno,
+                target_sesno: self.target_sesno,
+                changes: &self.changes,
+                retired: &self.retired,
+                cata: None,
+                reverse_index_statements: &self.reverse_index_statements,
+                window_statements: &self.window_statements,
+                cache_targets: &self.cache_targets,
+            }
+        }
+    }
+
+    fn artifact() -> OwnedWindow {
         let (changes, retired) = window_changes();
-        let (reverse_index, window_statements) = side_statements();
-        IncrementWindowArtifact::from_window(
-            "SD",
-            DBNUM,
-            "DESI",
-            BASE_SESNO,
-            END_SESNO,
-            &changes,
-            &retired,
-            None,
-            reverse_index,
+        let (reverse_index_statements, window_statements) = side_statements();
+        OwnedWindow {
+            project: "SD".into(),
+            dbnum: DBNUM,
+            db_type: "DESI".into(),
+            from_sesno: BASE_SESNO,
+            target_sesno: END_SESNO,
+            changes,
+            retired,
+            reverse_index_statements,
             window_statements,
-            [],
-        )
+            cache_targets: HashSet::new(),
+        }
     }
 
     async fn prepared_db(name: &str) -> Surreal<Any> {
@@ -319,19 +387,11 @@ mod tests {
         db
     }
 
-    /// 逐段直写（`terminal_persist_batches` + ref_rev + 随窗语句，基线与老 Task 路的写法）与
-    /// 窗口产物一次落库（`land_increment_window`）落出来的数据面逐表相等——渲染器是同一份，
-    /// 落库入口换了形状不能换结果。
     #[tokio::test]
     async fn landing_the_window_product_equals_the_segment_by_segment_direct_write() {
         let direct = prepared_db("direct").await;
         let (changes, retired) = window_changes();
-        let (batches, _) = IncrementPipeline::terminal_persist_batches(
-            &changes,
-            &retired,
-            DBNUM as i32,
-            &UdaKeyMap::empty(),
-        )
+        let (batches, _) = IncrementPipeline::terminal_persist_batches(&changes, &retired, DBNUM as i32, &UdaKeyMap::empty())
         .expect("render");
         for sql in &batches {
             crate::data_interface::pe_batch::execute_on(&direct, sql)
@@ -348,18 +408,21 @@ mod tests {
 
         let via_landing = prepared_db("landing").await;
         let option = DbOption::default();
-        let landing =
-            land_increment_window(&via_landing, &option, u64::from(END_SESNO), &artifact())
-                .await
-                .expect("landing");
+        let window = artifact();
+        let landing = land_increment_window(
+            &via_landing,
+            &option,
+            u64::from(END_SESNO),
+            &window.as_landing(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("landing");
         assert_eq!(
             (landing.sequence, landing.dbnum),
             (u64::from(END_SESNO), DBNUM)
         );
-        assert_eq!(
-            (landing.from_sesno, landing.target_sesno),
-            (BASE_SESNO, END_SESNO)
-        );
+        assert_eq!((landing.from_sesno, landing.target_sesno), (BASE_SESNO, END_SESNO));
         assert_eq!(landing.elements, 4, "四条终态");
         assert_eq!(landing.reverse_index_statements, 1);
         assert_eq!(landing.window_statements, 2);
@@ -370,38 +433,42 @@ mod tests {
         let actual = snapshot_data_tables(&via_landing)
             .await
             .expect("landing snapshot");
-        assert_eq!(
-            actual, expected,
-            "窗口产物落出来的数据面必须与逐段直写逐表相等"
-        );
+        assert_eq!(actual, expected, "窗口产物落出来的数据面必须与逐段直写逐表相等");
     }
 
-    /// 同一份工件再落一遍，终态不变：这是「中途失败 → 整条重放」能收敛的前提。
     #[tokio::test]
     async fn landing_the_same_window_twice_converges() {
         let db = prepared_db("twice").await;
         let option = DbOption::default();
         let window = artifact();
-        land_increment_window(&db, &option, 1, &window)
-            .await
-            .expect("first");
+        land_increment_window(
+            &db,
+            &option,
+            1,
+            &window.as_landing(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("first");
         let once = snapshot_data_tables(&db).await.expect("snapshot");
-        land_increment_window(&db, &option, 1, &window)
-            .await
-            .expect("second");
+        land_increment_window(
+            &db,
+            &option,
+            1,
+            &window.as_landing(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("second");
         let twice = snapshot_data_tables(&db).await.expect("snapshot");
         assert_eq!(twice, once);
     }
 
-    /// 随窗语句里有一句坏的：落库返回错误（任务据此不走尾事务、水位不动），pe 那一段已经落了
-    /// 也没关系——同一固定区间重放一次，Replace 收敛到与一次成功相同的终态。
     #[tokio::test]
     async fn a_failing_statement_errors_out_and_a_replay_converges() {
         let db = prepared_db("failing").await;
         let option = DbOption::default();
         // 随窗语句的目标表在生产里都是启动时 DEFINE 好的；`mem://` 上让一张**在被回滚的事务里
-        // 首次隐式定义**的表再被写，写会静默落空（fork 2.1 的怪癖，与本模块无关），所以两边都
-        // 先把探针表定义出来，让比对只看落库逻辑。
         let probe_tables =
             "DEFINE TABLE datacenter_probe SCHEMALESS; DEFINE TABLE anc_probe SCHEMALESS;";
         db.query(probe_tables)
@@ -410,21 +477,33 @@ mod tests {
             .check()
             .expect("define probe tables");
         let mut broken = artifact();
-        // 注意 `THIS IS NOT SURQL` 反而是合法的 SurrealQL（裸表达式语句），要用 THROW 才真失败。
         broken
             .window_statements
             .push("THROW 'landing test: forced failure'".into());
-        let error = land_increment_window(&db, &option, u64::from(END_SESNO), &broken)
-            .await
-            .expect_err("must fail");
+        let error = land_increment_window(
+            &db,
+            &option,
+            u64::from(END_SESNO),
+            &broken.as_landing(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect_err("must fail");
         assert!(
             format!("{error:#}").contains("forced failure"),
             "错误要带出 THROW 原话: {error:#}"
         );
 
-        land_increment_window(&db, &option, u64::from(END_SESNO), &artifact())
-            .await
-            .expect("replay of the good window");
+        let good = artifact();
+        land_increment_window(
+            &db,
+            &option,
+            u64::from(END_SESNO),
+            &good.as_landing(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("replay of the good window");
         let replayed = snapshot_data_tables(&db).await.expect("snapshot");
         let clean = prepared_db("failing_clean").await;
         clean
@@ -433,9 +512,15 @@ mod tests {
             .expect("define")
             .check()
             .expect("define probe tables");
-        land_increment_window(&clean, &option, u64::from(END_SESNO), &artifact())
-            .await
-            .expect("clean landing");
+        land_increment_window(
+            &clean,
+            &option,
+            u64::from(END_SESNO),
+            &good.as_landing(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("clean landing");
         let once = snapshot_data_tables(&clean).await.expect("snapshot");
         let changed = changed_data_tables(&once, &replayed);
         assert!(
@@ -450,5 +535,435 @@ mod tests {
                 .map(|table| replayed.get(table))
                 .collect::<Vec<_>>()
         );
+    }
+    const DESIGN: u32 = 7997;
+
+    /// 7997 第一个 extent 上的元素：库号由 refno 按位解得出来，层级索引只认这样的。
+    fn design_refno(ref1: u32) -> RefU64 {
+        RefU64::from_two_nums(DESIGN | (1 << 13), ref1)
+    }
+
+    /// 层级索引那两条测试共用的库和窗口。窗口前：WORL → SITE → EQUI → { BOX, PIPE → BRAN }，索引建好了、对齐着，
+    /// 任务已经开工（索引对到的水位抄在标记行上，状态行作废）。窗口里：EQUI 底下新增一个 BOX、EQUI 改名、
+    /// 原来的 BOX 删掉、PIPE 连同底下没变的 BRAN 从 EQUI 底下挪到 SITE 底下。
+    async fn design_window(label: &str) -> (Surreal<Any>, OwnedWindow) {
+        use crate::data_interface::tree_idx::{self, Reconciled};
+        use crate::data_interface::write_state::{self, WriteIntent};
+
+        let (world, site, equi) = (design_refno(0), design_refno(1), design_refno(2));
+        let (gone, pipe, bran, new_box) = (design_refno(3), design_refno(4), design_refno(5), design_refno(6));
+        let design = |refno: RefU64, owner: RefU64, noun: &str, name: &str| {
+            let mut ele = element(refno, owner, noun, name);
+            ele.whole_attmap
+                .attmap
+                .map
+                .insert("DBNUM".into(), NamedAttrValue::IntegerType(DESIGN as i32));
+            ele
+        };
+        let before = |refno: RefU64, owner: Option<RefU64>, noun: &str| {
+            format!(
+                "UPSERT {} CONTENT {{ noun: '{noun}', deleted: false, owner: {}, \
+                 refno: {noun}:⟨{refno}⟩, dbnum: {DESIGN}, sesno: {BASE_SESNO} }};",
+                pe(refno),
+                owner.map_or_else(|| "NONE".to_owned(), pe),
+            )
+        };
+
+        let db = fresh_mem_db("sink_parity", label).await.expect("mem db");
+        init_schema_on(&db).await.expect("schema");
+        apply_all(
+            &db,
+            &[
+                before(world, None, "WORL"),
+                before(site, Some(world), "SITE"),
+                before(equi, Some(site), "EQUI"),
+                before(gone, Some(equi), "BOX"),
+                before(pipe, Some(equi), "PIPE"),
+                before(bran, Some(pipe), "BRAN"),
+                format!(
+                    "UPSERT dbnum_watermark:{DESIGN} SET dbnum = {DESIGN}, db_type = 'DESI', \
+                     applied_sesno = {BASE_SESNO}, sesno = {BASE_SESNO};"
+                ),
+            ],
+        )
+        .await
+        .expect("base world");
+        assert!(matches!(
+            tree_idx::reconcile_dbnum_on(&db, DESIGN).await.unwrap(),
+            Reconciled::Done(_)
+        ));
+        assert!(tree_idx::ready_on(&db, DESIGN).await.unwrap());
+        apply_all(
+            &db,
+            &[write_state::render_mark_writing(
+                DESIGN,
+                BASE_SESNO as i32,
+                END_SESNO as i32,
+                WriteIntent::ApplyWindow,
+            )],
+        )
+        .await
+        .expect("mark writing");
+        assert!(
+            !tree_idx::ready_on(&db, DESIGN).await.unwrap(),
+            "任务开工，索引的状态行作废"
+        );
+        let mut site_now = design(site, world, "SITE", "/TI-SITE");
+        site_now.children = RefU64Vec(vec![equi, pipe]);
+        let mut equi_now = design(equi, site, "EQUI", "/TI-EQUI-2");
+        equi_now.children = RefU64Vec(vec![new_box]);
+        let mut pipe_now = design(pipe, site, "PIPE", "/TI-PIPE");
+        pipe_now.children = RefU64Vec(vec![bran]);
+        let changes = vec![
+            PersistElementChange {
+                refno: new_box,
+                sesno: 42,
+                state: PersistElementState::Add(design(new_box, equi, "BOX", "/TI-NEW-BOX")),
+            },
+            PersistElementChange { refno: site, sesno: END_SESNO, state: PersistElementState::Modified(site_now), },
+            PersistElementChange { refno: equi, sesno: END_SESNO, state: PersistElementState::Modified(equi_now), },
+            PersistElementChange {
+                refno: gone,
+                sesno: END_SESNO,
+                state: PersistElementState::Deleted {
+                    base: Some(design(gone, equi, "BOX", "/TI-GONE")),
+                },
+            },
+            PersistElementChange { refno: pipe, sesno: END_SESNO, state: PersistElementState::Modified(pipe_now), },
+        ];
+        let window = OwnedWindow {
+            project: "SD".into(),
+            dbnum: DESIGN,
+            db_type: "DESI".into(),
+            from_sesno: BASE_SESNO,
+            target_sesno: END_SESNO,
+            changes,
+            retired: Vec::new(),
+            reverse_index_statements: Vec::new(),
+            window_statements: Vec::new(),
+            cache_targets: HashSet::new(),
+        };
+        (db, window)
+    }
+
+    async fn design_tail(db: &Surreal<Any>, tree_index_rows: Option<u64>) {
+        crate::data_interface::increment_tail::finalize_attempt(
+            db,
+            DESIGN,
+            END_SESNO as i32,
+            None,
+            &crate::data_interface::model_update_plan::ModelUpdatePlan::default(),
+            &[],
+            tree_index_rows,
+        )
+        .await
+        .expect("tail");
+    }
+
+    async fn design_task_end(db: &Surreal<Any>) {
+        apply_all(
+            db,
+            &[crate::data_interface::write_state::render_mark_finished(
+                DESIGN,
+            )],
+        )
+        .await
+        .expect("task end");
+    }
+
+    async fn close_design_task(db: &Surreal<Any>, tree_index_rows: Option<u64>) {
+        design_tail(db, tree_index_rows).await;
+        design_task_end(db).await;
+    }
+
+    async fn assert_design_index_in_step(db: &Surreal<Any>) {
+        use crate::data_interface::tree_idx;
+        assert!(tree_idx::ready_on(db, DESIGN).await.unwrap());
+        let parity = tree_idx::check_dbnum_on(db, DESIGN).await.unwrap();
+        assert_eq!(
+            (parity.expected_rows, parity.missing, parity.extra),
+            (6, 0, 0),
+            "缺 {:?}，多 {:?}",
+            parity.missing_sample,
+            parity.extra_sample
+        );
+        assert_eq!(
+            parity.state,
+            Some(tree_idx::IndexState { sesno: END_SESNO as i32, rows: 6 })
+        );
+        let under_site = tree_idx::subtree_on(db, design_refno(1))
+            .await
+            .unwrap().expect("走索引").into_iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(under_site, [1, 2, 6, 4, 5].into_iter().map(design_refno).collect::<std::collections::BTreeSet<_>>());
+    }
+
+    #[tokio::test]
+    async fn landing_a_window_keeps_the_tree_index_in_step() {
+        use crate::data_interface::tree_idx;
+        let (db, window) = design_window("tree_index").await;
+        let landing = land_increment_window(
+            &db,
+            &DbOption::default(),
+            u64::from(END_SESNO),
+            &window.as_landing(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("landing");
+        let kept = landing.tree_idx.expect("开工时索引对齐着，随窗口维护");
+        assert_eq!(
+            (kept.changed, kept.written, kept.removed, kept.moved, kept.rows),
+            (5, 3, 3, 1, 6),
+            "写：新增的 BOX、新位置上的 PIPE 和 BRAN；删：删掉的 BOX、旧位置上的 PIPE 和 BRAN"
+        );
+        assert!(
+            !tree_idx::ready_on(&db, DESIGN).await.unwrap(),
+            "水位还没推进，状态行还没写回"
+        );
+        close_design_task(&db, Some(kept.rows)).await;
+        assert_design_index_in_step(&db).await;
+    }
+
+    #[tokio::test]
+    async fn a_window_that_fails_half_way_leaves_the_tree_index_to_the_full_reconcile() {
+        use crate::data_interface::tree_idx::{self, Reconciled};
+        use crate::data_interface::write_state::{self, WriteIntent};
+        let (db, window) = design_window("tree_index_failing").await;
+        let mut broken = window.clone();
+        broken
+            .window_statements
+            .push("THROW 'landing test: forced failure'".into());
+        land_increment_window(
+            &db,
+            &DbOption::default(),
+            u64::from(END_SESNO),
+            &broken.as_landing(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect_err("must fail");
+        apply_all(
+            &db,
+            &[
+                write_state::render_mark_finished(DESIGN),
+                write_state::render_mark_writing(
+                    DESIGN,
+                    BASE_SESNO as i32,
+                    END_SESNO as i32,
+                    WriteIntent::ApplyWindow,
+                ),
+            ],
+        )
+        .await
+        .expect("retry opens");
+        let landing = land_increment_window(
+            &db,
+            &DbOption::default(),
+            u64::from(END_SESNO),
+            &window.as_landing(),
+            &aios_increment::WatchPolicy::unrestricted(),
+        )
+        .await
+        .expect("replay");
+        assert_eq!(landing.tree_idx, None, "重来的那一次不随手维护");
+        close_design_task(&db, None).await;
+        assert!(
+            !tree_idx::ready_on(&db, DESIGN).await.unwrap(),
+            "状态行没有写回，索引不能用"
+        );
+        assert!(matches!(
+            tree_idx::reconcile_dbnum_on(&db, DESIGN).await.unwrap(),
+            Reconciled::Done(_)
+        ));
+        assert_design_index_in_step(&db).await;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stop {
+        Opened,
+        Noted,
+        HalfLanded,
+        Landed,
+        Indexed,
+        Tailed,
+    }
+
+    async fn run_design_window_until(
+        db: &Surreal<Any>,
+        window: &WindowLanding<'_>,
+        stop: Stop,
+    ) {
+        use crate::data_interface::tree_idx;
+        if stop == Stop::Opened {
+            return;
+        }
+        if stop == Stop::Tailed {
+            let landing = land_increment_window(
+                db,
+                &DbOption::default(),
+                u64::from(END_SESNO),
+                window,
+                &aios_increment::WatchPolicy::unrestricted(),
+            )
+            .await
+            .expect("landing");
+            let kept = landing.tree_idx.expect("开工时索引对齐着，随窗口维护");
+            design_tail(db, Some(kept.rows)).await;
+            return;
+        }
+        let changes = window.changes;
+        let upkeep =
+            tree_idx::begin_window_on(db, DESIGN, changes.iter().map(|change| change.refno))
+                .await
+                .expect("开工时索引对齐着，随窗口维护");
+        if stop == Stop::Noted {
+            return;
+        }
+        let uda_keys = UdaKeyMap::load_on(db).await.expect("uda keys");
+        let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
+            changes,
+            window.retired,
+            DESIGN as i32,
+            &uda_keys,
+            crate::data_interface::element_batch::WriteMode::Replace,
+            crate::data_interface::tx_limits::DataTxLimits { elements: 1,..Default::default() },
+        )
+        .expect("batches");
+        assert!(batches.len() >= 1 + changes.len(), "前置块之外每个元素自成一笔：{}", batches.len());
+        let landed = if stop == Stop::HalfLanded {
+            batches.len() / 2
+        } else {
+            batches.len()
+        };
+        for sql in &batches[..landed] {
+            crate::data_interface::pe_batch::execute_on(db, sql)
+                .await
+                .expect("pe batch");
+        }
+        if stop == Stop::Indexed {
+            upkeep.finish_on(db).await.expect("索引随窗口改好");
+        }
+    }
+
+    /// 那组现成的崩溃点对拍（`direct_window_replay_parity`）直接执行渲染好的事务，不经过窗口落库口，
+    #[tokio::test]
+    async fn a_window_stopped_anywhere_never_leaves_a_stale_index_in_use() {
+        use crate::data_interface::fast_delete::rollback_to_watermark_on;
+        use crate::data_interface::tree_idx::{self, Reconciled};
+        use crate::data_interface::write_state::{self, WriteIntent};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Retry {
+            AsIs,
+            RolledBack,
+            RolledBackAndReconciled,
+        }
+
+        async fn never_stale(db: &Surreal<Any>, context: &str) {
+            if !tree_idx::ready_on(db, DESIGN).await.unwrap() {
+                return;
+            }
+            let parity = tree_idx::check_dbnum_on(db, DESIGN).await.unwrap();
+            assert_eq!(
+                (parity.missing, parity.extra),
+                (0, 0),
+                "{context}：索引标着能用，却和 pe 行对不上。缺 {:?}，多 {:?}",
+                parity.missing_sample,
+                parity.extra_sample
+            );
+        }
+        for stop in [
+            Stop::Opened,
+            Stop::Noted,
+            Stop::HalfLanded,
+            Stop::Landed,
+            Stop::Indexed,
+            Stop::Tailed,
+        ] {
+            for retry in [
+                Retry::AsIs,
+                Retry::RolledBack,
+                Retry::RolledBackAndReconciled,
+            ] {
+                if stop == Stop::Tailed && retry == Retry::AsIs {
+                    continue;
+                }
+                let context = format!("{stop:?} / {retry:?}");
+                let (db, window) =
+                    design_window(&format!("tree_index_stop_{stop:?}_{retry:?}")).await;
+                run_design_window_until(&db, &window.as_landing(), stop).await;
+                never_stale(&db, &format!("{context}：停下之后")).await;
+
+                if retry != Retry::AsIs {
+                    let report = rollback_to_watermark_on(
+                        &db,
+                        DESIGN,
+                        BASE_SESNO as i32,
+                        WriteIntent::ApplyWindow,
+                    )
+                    .await
+                    .expect("rollback to watermark");
+                    assert!(!report.wiped, "{context}");
+                    never_stale(&db, &format!("{context}：退回之后")).await;
+                    if retry == Retry::RolledBackAndReconciled {
+                        assert!(
+                            matches!(
+                                tree_idx::reconcile_dbnum_on(&db, DESIGN).await.unwrap(),
+                                Reconciled::Done(_)
+                            ),
+                            "{context}：退回之后后台对账"
+                        );
+                        never_stale(&db, &format!("{context}：退回、对账之后")).await;
+                    }
+                    apply_all(
+                        &db,
+                        &[write_state::render_mark_writing(
+                            DESIGN,
+                            BASE_SESNO as i32,
+                            END_SESNO as i32,
+                            WriteIntent::ApplyWindow,
+                        )],
+                    )
+                    .await
+                    .expect("reopen");
+                }
+                let landing = land_increment_window(
+                    &db,
+                    &DbOption::default(),
+                    u64::from(END_SESNO),
+                    &window.as_landing(),
+                    &aios_increment::WatchPolicy::unrestricted(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{context}：重来的落库失败 {error:#}"));
+                never_stale(&db, &format!("{context}：重来的落库之后")).await;
+                design_tail(&db, landing.tree_idx.as_ref().map(|kept| kept.rows)).await;
+                never_stale(&db, &format!("{context}：尾事务之后")).await;
+                design_task_end(&db).await;
+                never_stale(&db, &format!("{context}：任务收尾之后")).await;
+
+                let kept = match (stop, retry) {
+                    (Stop::Opened, Retry::AsIs) => true,
+                    (_, Retry::AsIs | Retry::RolledBack) => false,
+                    (_, Retry::RolledBackAndReconciled) => true,
+                };
+                assert_eq!(landing.tree_idx.is_some(), kept, "{context}");
+                assert_eq!(
+                    tree_idx::ready_on(&db, DESIGN).await.unwrap(),
+                    kept,
+                    "{context}：随手维护了的任务一收尾就能用，没有的要等对账"
+                );
+                if !kept {
+                    assert!(
+                        matches!(
+                            tree_idx::reconcile_dbnum_on(&db, DESIGN).await.unwrap(),
+                            Reconciled::Done(_)
+                        ),
+                        "{context}：收尾之后后台对账"
+                    );
+                }
+                assert_design_index_in_step(&db).await;
+            }
+        }
     }
 }

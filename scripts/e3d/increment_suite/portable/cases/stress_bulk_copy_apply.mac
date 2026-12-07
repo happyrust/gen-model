@@ -1,0 +1,32 @@
+-- 登记: S2-stress-bulk-copy-delete（CT-S2 / CT-S3 / CT-W10）
+-- 语义: 单次 SAVEWORK 复制 10 份 50-EQUIx(BOX+CYLI) 模板区 = 1500 个无名/半命名复制元素（500 根 + 1000 图元），压测大窗 COPY 吞吐与退化阈值。
+-- expected_net: cancelled | restore 搭档: stress/bulk_copy_restore.mac | 前置: stress/setup_bulk.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T7-STRESS-BULK-COPY-APPLY-ALIVE
+{{RUN_PREFIX}}-T7-BULK
+!site = !!CE
+DO !k FROM 1 TO 10
+  !off = 20000 + !k * 12000
+  !!CE = !site
+  NEW ZONE {{RUN_PREFIX}}-T7-CP-Z$!k
+  !cpz = !!CE
+  COPY {{RUN_PREFIX}}-T7-TPL-Z
+  !!CE = !cpz
+  BY N $!off WRT /*
+  IF (!k EQ 1 OR !k EQ 10) THEN
+    !mems = !!CE.MEMBERS
+    !done = FALSE
+    DO !m VALUES !mems
+      IF (NOT !done) THEN
+        !!CE = !m
+        NAME {{RUN_PREFIX}}-T7-CP-S$!k
+        Q REF
+        Q NAME
+        !done = TRUE
+      ENDIF
+    ENDDO
+  ENDIF
+ENDDO
+SAVEWORK 'AIOS suite T7 stress/bulk_copy apply: 10 copied ZONEs (1500 elements)'
+$P PORTABLE-CASE-T7-STRESS-BULK-COPY-APPLY-DONE
+ALPHA LOG END

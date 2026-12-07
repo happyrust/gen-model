@@ -113,11 +113,11 @@ refno 锚点，任务成功 ⇒ 可达 geo 全 meshed|bad」。`reset_bad` 这�
 ### 4. 失效集在**生成任务终态之后**消费，不在 save plan 写完之后
 
 现在 `mark_insts_flat_dirty()` 就写在 `save_instance_data` 的 packets 执行完之后。
-那一刻只能证明 save plan 完成，证明不了 mesh / OCC / manifold / AABB 已经跑完，
+那一刻只能证明 save plan 完成，证明不了 mesh / manifold / AABB 已经跑完，
 而 P4 的正确性论证恰恰依赖「任务成功 ⇒ 可达 geo 全 meshed|bad」。让代码结构表达这个
 事实：收集 → 生成任务成功 → 才入刷新队列。
 
-推论：**不得在建行时就把正体实例写进 `insts_flat`**。带负实体的构件在 OCC 跑完之前
+推论：**不得在建行时就把正体实例写进 `insts_flat`**。带负实体的构件在布尔跑完之前
 写正体，读侧会因为「三副本齐活」而不落兜底，当场画出未做布尔的正体——把 RM13 从
 「历史存量」变成「每次生成都有的窗口」。
 
@@ -132,7 +132,7 @@ refno 锚点，任务成功 ⇒ 可达 geo 全 meshed|bad」。`reset_bad` 这�
 没有这条，一个纯内存的失效集在崩溃时就是真正的正确性丢失——读者继续采信旧的非
 NONE 缓存，而且没有任何路径会再碰它。
 
-今天 `inst_relate` 的替换写（`DELETE` + `INSERT`，新行不带 `insts_flat`）与 OCC 成功
+今天 `inst_relate` 的替换写（`DELETE` + `INSERT`，新行不带 `insts_flat`）与布尔成功
 路径（`booled_id` 与 `insts_flat` 同语句）天然满足这条；共享 geo 的 `bad → meshed`
 不满足，是本轮要补的缺口。
 

@@ -1,4 +1,5 @@
 //! 跑 `stack.ps1`（设计 5.4 的第 4、6 步：`down` / `up`）。
+//! 别的系统上入口是 `stack.sh`，用 bash 跑；子命令、参数、退出码和 Windows 的一样。
 //!
 //! 为什么代理要自己起进程：升级要「停 → 换文件 → 起 → 检查」，其中「换文件」只有代理能写
 //! （它管着 `<根>` 下的 journal 和备份），而真正起停服务的入口是包里的 `stack.ps1`。
@@ -25,10 +26,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 代理若在某个 Job 里，stack 起的服务默认也会在里面；申请脱离（不许就照常起）。
 #[cfg(windows)]
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+/// 别的系统上没有 Job，这个标志不起作用。
+#[cfg(not(windows))]
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0;
 
-/// `stack.ps1` 在包里的位置。
+/// 入口脚本的文件名：Windows 上是 `stack.ps1`，别的系统上是 `stack.sh`。
+pub const ENTRY_SCRIPT: &str = if cfg!(windows) { "stack.ps1" } else { "stack.sh" };
+
+/// 入口脚本在包里的位置。
 pub fn script_of(root: &Path) -> PathBuf {
-    root.join("stack.ps1")
+    root.join(ENTRY_SCRIPT)
 }
 
 /// 配置在包里的位置（`stack.toml` 是用户自己的，升级永远不碰它）。
@@ -36,9 +43,21 @@ pub fn config_of(root: &Path) -> PathBuf {
     root.join("stack.toml")
 }
 
-fn powershell() -> PathBuf {
-    std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+/// 跑入口脚本的程序，和它后面、脚本路径前面的固定参数。Windows 上是系统自带的 PowerShell 5.1。
+#[cfg(windows)]
+fn runner() -> (PathBuf, &'static [&'static str]) {
+    let ps = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    (ps, &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
 }
+
+/// 别的系统上是 bash（按名字从 PATH 里找），脚本路径直接跟在后面。
+#[cfg(not(windows))]
+fn runner() -> (PathBuf, &'static [&'static str]) {
+    (PathBuf::from("bash"), &[])
+}
+
+/// 起不了的时候怎么称呼它。
+const RUNNER_NAME: &str = if cfg!(windows) { "PowerShell" } else { "bash" };
 
 /// 一次 `stack.ps1` 调用的结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -104,13 +123,13 @@ pub fn run(root: &Path, args: &[&str], on_line: impl FnMut(&str)) -> anyhow::Res
 pub fn run_with_timeout(root: &Path, args: &[&str], timeout: Duration, mut on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
     let script = script_of(root);
     if !script.is_file() {
-        anyhow::bail!("包里没有 stack.ps1（{}）", script.display());
+        anyhow::bail!("包里没有 {ENTRY_SCRIPT}（{}）", script.display());
     }
     let cfg = config_of(root);
-    let ps = powershell();
+    let (ps, before_script) = runner();
     let build = |flags: u32| {
         let mut c = Command::new(&ps);
-        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        c.args(before_script)
             .arg(&script)
             .args(args)
             .arg("-Config")
@@ -130,7 +149,7 @@ pub fn run_with_timeout(root: &Path, args: &[&str], timeout: Duration, mut on_li
     let mut child = build(CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
         .or_else(|_| build(0).spawn())
-        .map_err(|e| anyhow::anyhow!("起不了 PowerShell（{}）：{e}", ps.display()))?;
+        .map_err(|e| anyhow::anyhow!("起不了 {RUNNER_NAME}（{}）：{e}", ps.display()))?;
 
     // 输出：stdout 和 stderr 各一个读线程，经 mpsc 实时投递并在互斥保护下同步回调 `on_line`。
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -231,8 +250,8 @@ mod tests {
     #[test]
     fn paths_are_under_the_root() {
         let root = Path::new("C:\\stack");
-        assert_eq!(script_of(root), PathBuf::from("C:\\stack\\stack.ps1"));
-        assert_eq!(config_of(root), PathBuf::from("C:\\stack\\stack.toml"));
+        assert_eq!(script_of(root), root.join(ENTRY_SCRIPT));
+        assert_eq!(config_of(root), root.join("stack.toml"));
     }
 
     #[test]
@@ -278,7 +297,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let e = run(&dir, &["up"], |_| {}).unwrap_err().to_string();
-        assert!(e.contains("stack.ps1"), "{e}");
+        assert!(e.contains(ENTRY_SCRIPT), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -287,12 +306,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stack-cli-run-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // 一个假 stack.ps1：回两行、按参数决定退出码。要认 -Config，真的 stack.ps1 也认。
-        std::fs::write(
-            dir.join("stack.ps1"),
-            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output \"fake stack: $Command\"\r\nWrite-Output \"config: $Config\"\r\nif ($Command -eq 'down') { exit 6 }\r\nexit 0\r\n",
-        )
-        .unwrap();
+        #[cfg(windows)]
+        let body = "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output \"fake stack: $Command\"\r\nWrite-Output \"config: $Config\"\r\nif ($Command -eq 'down') { exit 6 }\r\nexit 0\r\n";
+        #[cfg(not(windows))]
+        let body = "#!/usr/bin/env bash\ncmd=\"${1:-help}\"; shift || true\ncfg=''\nwhile (( $# > 0 )); do if [[ \"$1\" == '-Config' ]]; then cfg=\"$2\"; shift 2; else shift; fi; done\necho \"fake stack: $cmd\"\necho \"config: $cfg\"\n[[ \"$cmd\" == 'down' ]] && exit 6\nexit 0\n";
+        std::fs::write(dir.join(ENTRY_SCRIPT), body).unwrap();
         let mut seen = Vec::new();
         let r = run(&dir, &["up"], |l| seen.push(l.to_string())).unwrap();
         assert_eq!(r.code, 0, "{:?}", r.lines);
@@ -312,11 +330,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // 先输出第一行，然后睡 1.2 秒再输出第二行，验证第一行在子进程结束前就已回调
-        std::fs::write(
-            dir.join("stack.ps1"),
-            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'line-first'\r\nStart-Sleep -Milliseconds 1200\r\nWrite-Output 'line-second'\r\n",
-        )
-        .unwrap();
+        #[cfg(windows)]
+        let stream_body = "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'line-first'\r\nStart-Sleep -Milliseconds 1200\r\nWrite-Output 'line-second'\r\n";
+        #[cfg(not(windows))]
+        let stream_body = "#!/usr/bin/env bash\necho 'line-first'\nsleep 1.2\necho 'line-second'\n";
+        std::fs::write(dir.join(ENTRY_SCRIPT), stream_body).unwrap();
         let mut first_seen_at = None;
         let t0 = Instant::now();
         let r = run_with_timeout(&dir, &["up"], Duration::from_secs(10), |line| {
@@ -331,11 +349,11 @@ mod tests {
         assert!(first_seen_at.unwrap() + Duration::from_millis(400) < total, "第一行应在子进程睡完前实时回调：first={:?}, total={total:?}", first_seen_at);
 
         // 超时强杀
-        std::fs::write(
-            dir.join("stack.ps1"),
-            "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'stuck'\r\nStart-Sleep -Seconds 30\r\n",
-        )
-        .unwrap();
+        #[cfg(windows)]
+        let stuck_body = "param([Parameter(Position=0)][string]$Command = 'help', [string]$Config = '')\r\nWrite-Output 'stuck'\r\nStart-Sleep -Seconds 30\r\n";
+        #[cfg(not(windows))]
+        let stuck_body = "#!/usr/bin/env bash\necho 'stuck'\nsleep 30\n";
+        std::fs::write(dir.join(ENTRY_SCRIPT), stuck_body).unwrap();
         let t1 = Instant::now();
         let err = run_with_timeout(&dir, &["up"], Duration::from_millis(500), |_| {}).unwrap_err().to_string();
         assert!(err.contains("超时"), "{err}");

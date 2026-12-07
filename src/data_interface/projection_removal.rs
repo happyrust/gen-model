@@ -1,14 +1,9 @@
 //! 投影删除的入口（`.planning/2026-11-08-projection-store-root-only`）。按子树删走 [`remove_subtree`]：
 //! 「只写内存」与读透删请求的子树、墓碑进 spool 或不留；摄入形态按覆盖请求的生成根整根删、墓碑
 //! 直接写库。整库清理（`fast_delete`）的投影那一半走 [`clear_dbnum`]。
-//!
 //! [`remove_subtree`] 的锁序在这里定死：先对覆盖范围的生成根逐个 try-lock（排序去重；被占回「正在后台
 //! 生成」、一行不删），再按库号升序拿生成锁，拿齐之后才结算受影响的根、落墓碑、发删除。根锁必须
-//! 先拿：同库每一次生成全程都攥着库级锁，反过来会排队等完同库在飞的生成，再把别人刚发布的根清掉。
 //! [`clear_dbnum`] 不拿锁：整库清理各入口的锁序与「收键 → 删库行 → 删几何」都在 `fast_delete` 里。
-//!
-//! 墓碑先落、投影后改：墓碑落不下就整趟中止，投影一条没动；落下之后进程死了，重启后库里也没有这片产物。
-//! 反过来先改投影，墓碑失败时投影说删了、库里还在，重启又回来。
 
 use aios_core::RefnoEnum;
 use e3d_io::RefNo;
@@ -20,7 +15,7 @@ use crate::fast_model::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectionCommit, ProjectionScope, packed_refno,
 };
 
-/// 删掉的投影要不要、往哪里留墓碑。留的都是同一份渲染（`render_spooled_scope_deletion`，每个子树根一笔事务）。
+/// 删掉的投影要不要、往哪里留墓碑。留的都是同一份正文（`render_spooled_scope_deletion`，每个子树根一笔事务）；
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TombstoneSink {
     /// 进 mirror spool，由 durable 镜像那条线落到库里（读透形态的持久面）。
@@ -72,7 +67,6 @@ impl RemovalAuthority {
 }
 
 /// 删掉 `subtrees` 子树下已发布的产物：记录按祖先链取、隐式管身所在的分支一并重置；整根落在里面的根退役，
-/// 头上与之共有记录的根回执作废，让下一次生成必须整根重新发布。
 pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Removal> {
     let mut lock_roots = request.lock_roots;
     if lock_roots.is_empty() {
@@ -80,10 +74,12 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     }
     lock_roots.sort_unstable();
     lock_roots.dedup();
+    let locks_probe = crate::bench_probe::stage("remove.root_locks");
     let root_guards = lock_roots
         .iter()
         .map(|root| try_generation_root(root))
         .collect::<Result<Vec<_>, _>>()?;
+    drop(locks_probe);
 
     let mut nodes = request
         .subtrees
@@ -96,16 +92,30 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     dbnums.sort_unstable();
     dbnums.dedup();
     let mut generation_guards = Vec::with_capacity(dbnums.len());
+    let generation_probe = crate::bench_probe::stage("remove.db_generation_lock");
     for dbnum in dbnums {
         generation_guards
             .push(crate::fast_model::e3d_model_service::lock_db_generation(dbnum).await);
     }
+    drop(generation_probe);
 
     let store = ModelMemoryStore::global();
     let scope = ProjectionScope::Current;
+    let closure_probe = crate::bench_probe::stage("remove.subtree_closure");
     let closure = store.subtree_closure(scope, &nodes);
+    drop(closure_probe);
     let mut affected_roots = closure.removed_roots.clone();
     affected_roots.extend(closure.outer_roots.iter().copied());
+    crate::bench_probe::note(|| {
+        format!(
+            "remove_subtree nodes={} records={} removed_roots={} outer_roots={}",
+            nodes.len(),
+            closure.records.len(),
+            closure.removed_roots.len(),
+            closure.outer_roots.len()
+        )
+    });
+    let tombstone_probe = crate::bench_probe::stage("remove.tombstone");
     match request.tombstone {
         TombstoneSink::Spool => {
             for node in &nodes {
@@ -118,6 +128,7 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
         }
         TombstoneSink::None => {}
     }
+    drop(tombstone_probe);
 
     let commit = ProjectionCommit {
         tube_branch_resets: tube_branches(closure.records.iter()),
@@ -129,15 +140,19 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
         ..Default::default()
     };
     // 投影里本来就没有这片就不发：写后台停收之后连空提交也回绝。
+    let publish_probe = crate::bench_probe::stage("remove.publish");
     if !commit.is_empty() {
         crate::fast_model::model_write_behind::publish(vec![commit])?;
     }
+    drop(publish_probe);
+    let retire_probe = crate::bench_probe::stage("remove.retire_roots");
     store.retire_roots(
         &RemovalAuthority(()),
         scope,
         &closure.removed_roots,
         &closure.outer_roots,
     );
+    drop(retire_probe);
     Ok(Removal {
         report: RemovalReport {
             removed_records: closure.records.len(),
@@ -150,7 +165,6 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
 }
 
 /// 整库清理的投影那一半：`spool_tombstones`（读透形态）时先把这个库在投影里的每个根渲成 spool 墓碑，
-/// 落不下就整趟中止、投影不动；再把这个库从投影里整个摘掉。库行、几何和锁都归调用方。
 pub(crate) fn clear_dbnum(dbnum: u32, spool_tombstones: bool) -> anyhow::Result<()> {
     let store = ModelMemoryStore::global();
     if spool_tombstones {
@@ -232,21 +246,392 @@ fn persist_spooled_tombstone(
     Ok(())
 }
 
-/// 摄入形态的墓碑：与 spool 同一份渲染，逐个子树根直接写进权威库。整个入口只有这里碰权威库。
+/// 摄入形态的墓碑：与 spool 同一份正文，一个子树根一笔事务，直接写进权威库。整个入口只有这里碰权威库。
 async fn write_database_tombstone(
     nodes: &[RefNo],
     records: &[ProjectedGeometry],
     affected_roots: &[RefNo],
 ) -> anyhow::Result<()> {
-    for node in nodes {
+    if nodes.len() >= TOMBSTONE_LANES_AT
+        && let Some(lanes) = crate::fast_model::model_write_lanes::lanes().await
+    {
+        // 节点自己的祖先链，分层用（[`tombstone_levels`]）。读不到就只凭投影里的记录分层：分层只是排次序，
+        let chains_probe = crate::bench_probe::span("remove.tombstone.chains");
+        let chains = node_ancestor_chains(crate::data_interface::helper::ReadVia::Durable, nodes)
+            .await
+            .unwrap_or_else(|error| {
+                log::debug!("[模型墓碑] 节点的祖先链没读到，只凭投影里的记录分层: {error:#}");
+                Vec::new()
+            });
+        drop(chains_probe);
+        let landed =
+            write_tombstones_bracketed(nodes, records, &chains, affected_roots, |statements| {
+                lanes.run_all(statements, "model tombstone")
+            })
+            .await;
+        match landed {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                crate::fast_model::model_write_lanes::retire(&lanes, &error);
+                log::warn!("[模型墓碑] 写道上没落完，改在共享连接上逐根写: {error:#}");
+            }
+        }
+    }
+    let started = std::time::Instant::now();
+    for (done, node) in nodes.iter().enumerate() {
+        let render_probe = crate::bench_probe::span("remove.tombstone.render");
         let tombstone = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
             *node,
             affected_roots,
             &tube_branches(records_under(records, *node)),
         );
+        drop(render_probe);
+        let query_probe = crate::bench_probe::span("remove.tombstone.query");
         aios_core::SUL_DB.query(tombstone).await?.check()?;
+        drop(query_probe);
+        // 每 50 笔报一次进度：卡住时看得出跑到第几个根。
+        if (done + 1) % 50 == 0 {
+            crate::bench_probe::note(|| {
+                format!(
+                    "tombstone progress {}/{} elapsed_ms={}",
+                    done + 1,
+                    nodes.len(),
+                    started.elapsed().as_millis()
+                )
+            });
+        }
     }
     Ok(())
+}
+
+/// 一次要落的墓碑到这个数才走写道。增量窗口的删除清理一次只有一两个根，照旧逐根写：那条路不值得为省几毫秒
+const TOMBSTONE_LANES_AT: usize = 8;
+
+/// 写道上落墓碑时一片最多多少个根。同层合并小根后每笔事务约 8–16 个根，128 根约 8–16 笔（1–2 轮），
+const TOMBSTONE_SLICE_ROOTS: usize = 128;
+
+/// 热路径（投影里能看到每个根下的记录数）：单个小根事务最多合几个根、最多覆盖多少条投影记录。
+const TOMBSTONE_TX_ROOTS: usize = 16;
+/// 冷启动（投影里尚无记录）：保守合批上限，避免把未知大根挤进同一笔大事务。
+const TOMBSTONE_COLD_TX_ROOTS: usize = 8;
+/// 超过该记录数的重根单独成笔并发，避免拖累同批小根或形成长尾。
+const TOMBSTONE_BIG_ROOT_RECORDS: usize = 150;
+const TOMBSTONE_TX_MAX_RECORDS: usize = 200;
+
+/// 一片一片并发落墓碑（ADR-111）：片内每个根一笔事务，由 `run_slice` 分到各条写道上同时跑。
+/// **事务里不带空间版本号递增**。每笔都带，几笔同时在飞就必然撞在 `spatial_epoch:current` 那一行上
+async fn write_tombstones_bracketed<F, Fut>(
+    nodes: &[RefNo],
+    records: &[ProjectedGeometry],
+    node_chains: &[Vec<i64>],
+    affected_roots: &[RefNo],
+    run_slice: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    // 分层的依据有两份：投影里这批记录的祖先链，和库里读来的节点自己的祖先链（`node_chains`）。
+    let mut levels = tombstone_levels(
+        nodes,
+        records
+            .iter()
+            .map(|record| record.ancestors.as_slice())
+            .chain(node_chains.iter().map(Vec::as_slice)),
+    );
+    let tubes = tube_branches_by_node(
+        nodes,
+        records
+            .iter()
+            .filter(|record| record.tube.is_some())
+            .map(|record| (record.ancestors.as_slice(), record.source_refno)),
+    );
+    let has_projection_counts = !records.is_empty();
+    let record_counts = if has_projection_counts {
+        let node_set: std::collections::HashSet<i64> =
+            nodes.iter().map(|node| packed_refno(*node)).collect();
+        let mut counts = std::collections::HashMap::<i64, usize>::with_capacity(nodes.len());
+        for record in records {
+            for &anc in &record.ancestors {
+                if node_set.contains(&anc) {
+                    *counts.entry(anc).or_default() += 1;
+                }
+            }
+        }
+        // LPT：同层按投影记录数降序排，避免多个重根扎堆在末尾切片拖长尾。
+        for level in &mut levels {
+            level.sort_by(|a, b| {
+                let ca = counts.get(&packed_refno(*a)).copied().unwrap_or(0);
+                let cb = counts.get(&packed_refno(*b)).copied().unwrap_or(0);
+                cb.cmp(&ca)
+            });
+        }
+        counts
+    } else {
+        std::collections::HashMap::new()
+    };
+    write_tombstone_levels(
+        &levels,
+        &tubes,
+        &record_counts,
+        has_projection_counts,
+        affected_roots,
+        run_slice,
+    )
+    .await
+}
+
+/// 按片内根大小打包成写事务批次：冷启动均分小批；有投影记录数时 LPT 降序、重根独跑、小根装箱合批。
+fn pack_tombstone_tx_batches(
+    slice: &[RefNo],
+    record_counts: &std::collections::HashMap<i64, usize>,
+    has_projection_counts: bool,
+) -> Vec<Vec<RefNo>> {
+    if slice.is_empty() {
+        return Vec::new();
+    }
+    if !has_projection_counts {
+        return slice
+            .chunks(TOMBSTONE_COLD_TX_ROOTS)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+    }
+    let mut ordered = slice.to_vec();
+    ordered.sort_by(|a, b| {
+        let ca = record_counts.get(&packed_refno(*a)).copied().unwrap_or(0);
+        let cb = record_counts.get(&packed_refno(*b)).copied().unwrap_or(0);
+        cb.cmp(&ca)
+    });
+    let mut batches = Vec::new();
+    let mut cur = Vec::with_capacity(TOMBSTONE_TX_ROOTS);
+    let mut cur_records = 0usize;
+    for node in ordered {
+        let count = record_counts.get(&packed_refno(node)).copied().unwrap_or(0);
+        if count >= TOMBSTONE_BIG_ROOT_RECORDS {
+            batches.push(vec![node]);
+            continue;
+        }
+        if !cur.is_empty()
+            && (cur.len() >= TOMBSTONE_TX_ROOTS || cur_records + count > TOMBSTONE_TX_MAX_RECORDS)
+        {
+            batches.push(std::mem::take(&mut cur));
+            cur_records = 0;
+        }
+        cur.push(node);
+        cur_records += count;
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    batches
+}
+
+/// [`write_tombstones_bracketed`] 的本体：一层一层落，层内 [`TOMBSTONE_SLICE_ROOTS`] 个节点一片，片不跨层。
+async fn write_tombstone_levels<F, Fut>(
+    levels: &[Vec<RefNo>],
+    tubes: &std::collections::HashMap<i64, Vec<RefNo>>,
+    record_counts: &std::collections::HashMap<i64, usize>,
+    has_projection_counts: bool,
+    affected_roots: &[RefNo],
+    run_slice: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let bump = crate::fast_model::aabb_tree::render_spatial_epoch_bump();
+    let started = std::time::Instant::now();
+    let total = levels.iter().map(Vec::len).sum::<usize>();
+    let mut done = 0;
+    for level in levels {
+        for slice in level.chunks(TOMBSTONE_SLICE_ROOTS) {
+            // 锁序：根锁 → 库级生成锁（`remove_subtree` 里已经拿了）→ 空间串行锁，
+            // 与随后清房间归属（`helper::delete_room_membership`）取这把锁的位置同序。
+            let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+            let _probe = crate::bench_probe::span("remove.tombstone.slice");
+            run_slice(vec![bump.clone()]).await?;
+            let tx_batches = pack_tombstone_tx_batches(slice, record_counts, has_projection_counts);
+            let tombstones = tx_batches
+                .into_iter()
+                .map(|batch_roots| {
+                    let mut batch_tubes = Vec::new();
+                    let mut seen_tubes = std::collections::HashSet::new();
+                    for node in &batch_roots {
+                        if let Some(list) = tubes.get(&packed_refno(*node)) {
+                            for &branch in list {
+                                if seen_tubes.insert(branch) {
+                                    batch_tubes.push(branch);
+                                }
+                            }
+                        }
+                    }
+                    crate::fast_model::model_db_adapter::render_bracketed_roots_deletion(
+                        &batch_roots,
+                        affected_roots,
+                        &batch_tubes,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let landed = run_slice(tombstones).await;
+            let closed = run_slice(vec![bump.clone()]).await;
+            landed?;
+            closed?;
+            done += slice.len();
+            // 每片报一次进度：卡住时看得出跑到第几个根。
+            crate::bench_probe::note(|| {
+                format!(
+                    "tombstone progress {done}/{total} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 往上读属主时一句问几个节点。
+const OWNER_QUERY_NODES: usize = 256;
+
+/// 属主链最多往上读几层。真实的层级是十层上下，读到这个数还没到顶就当链坏了，不再往上。
+const OWNER_CHAIN_MAX_DEPTH: usize = 64;
+
+#[derive(serde::Deserialize)]
+struct OwnerRow {
+    id: surrealdb::sql::Thing,
+    #[serde(default)]
+    owner: Option<surrealdb::sql::Thing>,
+}
+
+/// `pe` 记录号的打包编号；不是合法的元素号（比如空哨兵 `pe:0_0`）回 `None`。
+fn pe_packed(thing: surrealdb::sql::Thing) -> Option<i64> {
+    let refno = RefnoEnum::from(thing);
+    refno.is_valid().then(|| refno.refno().0 as i64)
+}
+
+/// 要落墓碑的节点各自的祖先链（「自身 → 顶层」的打包编号），按 `nodes` 的顺序。库里没有的节点，链上只有它自己。
+/// 逐个节点调 `fn::anc_u64` 是每个节点十几次记录解引用，1849 个节点要 0.7 s（2026-12-01 实测）。
+/// 进程刚起来、投影里还没有这片范围的记录时，[`tombstone_levels`] 只能靠它分层：7997 最大的 SITE 启动后
+async fn node_ancestor_chains(
+    via: crate::data_interface::helper::ReadVia<'_>,
+    nodes: &[RefNo],
+) -> anyhow::Result<Vec<Vec<i64>>> {
+    // 问过的节点 → 它的属主；`None` = 库里没有这一行，或者它没有属主。
+    let mut owner_of = std::collections::HashMap::<i64, Option<i64>>::new();
+    let mut frontier = Vec::new();
+    for node in nodes {
+        let packed = packed_refno(*node);
+        if owner_of.insert(packed, None).is_none() {
+            frontier.push(packed);
+        }
+    }
+    for _ in 0..OWNER_CHAIN_MAX_DEPTH {
+        if frontier.is_empty() {
+            break;
+        }
+        let statements = frontier
+            .chunks(OWNER_QUERY_NODES)
+            .map(|chunk| {
+                let keys = chunk
+                    .iter()
+                    .map(|packed| format!("pe:{}_{}", packed >> 32, packed & 0xFFFF_FFFF))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("SELECT id, owner FROM [{keys}];")
+            })
+            .collect::<Vec<_>>();
+        let mut next = Vec::new();
+        crate::data_interface::helper::read_in_order(via, statements, |_, response| {
+            let mut response = response?.check()?;
+            for row in response.take::<Vec<OwnerRow>>(0)? {
+                let (Some(node), Some(owner)) = (pe_packed(row.id), row.owner.and_then(pe_packed))
+                else {
+                    continue;
+                };
+                if owner == node {
+                    continue;
+                }
+                owner_of.insert(node, Some(owner));
+                if let std::collections::hash_map::Entry::Vacant(unasked) = owner_of.entry(owner) {
+                    unasked.insert(None);
+                    next.push(owner);
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        frontier = next;
+    }
+    Ok(nodes
+        .iter()
+        .map(|node| {
+            let mut chain = vec![packed_refno(*node)];
+            loop {
+                let last = chain[chain.len() - 1];
+                match owner_of.get(&last) {
+                    Some(Some(owner))
+                        if chain.len() < OWNER_CHAIN_MAX_DEPTH && !chain.contains(owner) =>
+                    {
+                        chain.push(*owner)
+                    }
+                    _ => break,
+                }
+            }
+            chain
+        })
+        .collect())
+}
+
+/// 把要落墓碑的节点按「头上还有几个要落墓碑的节点」分层，里层在前；层内保持传进来的顺序。
+/// 一笔墓碑按 `anc CONTAINS 节点` 删行，而 `anc` 是整条祖先链：节点 A 底下还有节点 B 时，A 的墓碑把 B 名下的行
+/// 也删了。两笔同时在飞就撞在同一批行上，后提交的那笔退避 50 ms 重发，前一遍白删。7997 最大的 SITE 一次落
+fn tombstone_levels<'a>(
+    nodes: &[RefNo],
+    chains: impl Iterator<Item = &'a [i64]>,
+) -> Vec<Vec<RefNo>> {
+    let index = nodes
+        .iter()
+        .enumerate()
+        .map(|(at, node)| (packed_refno(*node), at))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut depth = vec![0usize; nodes.len()];
+    for chain in chains {
+        // 链是「自身 → 顶层」：从顶层往下数，先数到的节点在外。
+        let mut above = 0;
+        for packed in chain.iter().rev() {
+            if let Some(&at) = index.get(packed) {
+                depth[at] = depth[at].max(above);
+                above += 1;
+            }
+        }
+    }
+    let deepest = depth.iter().copied().max().unwrap_or(0);
+    let mut levels = vec![Vec::new(); deepest + 1];
+    for (node, depth) in nodes.iter().zip(depth) {
+        levels[depth].push(*node);
+    }
+    levels.retain(|level| !level.is_empty());
+    levels.reverse();
+    levels
+}
+
+/// 每个节点（按打包编号）底下隐式管身所在的分支，与逐个节点 `tube_branches(records_under(..))` 同一份、同一个次序。
+fn tube_branches_by_node<'a>(
+    nodes: &[RefNo],
+    tubes: impl Iterator<Item = (&'a [i64], RefNo)>,
+) -> std::collections::HashMap<i64, Vec<RefNo>> {
+    let wanted = nodes
+        .iter()
+        .map(|node| packed_refno(*node))
+        .collect::<std::collections::HashSet<_>>();
+    let mut branches = std::collections::HashMap::<i64, Vec<RefNo>>::new();
+    for (chain, branch) in tubes {
+        for packed in chain {
+            if wanted.contains(packed) {
+                branches.entry(*packed).or_default().push(branch);
+            }
+        }
+    }
+    branches
 }
 
 /// 投影里属于 `dbnum` 的根：回执的模型目标是这个库，或名下有这个库的记录。
@@ -313,4 +698,344 @@ fn spool_dbnum_tombstones(store: &ModelMemoryStore, dbnum: u32) -> anyhow::Resul
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn mem_db() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem:// 需要 kv-mem feature");
+        db.use_ns("projection_removal")
+            .use_db("tombstone")
+            .await
+            .unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn bracketed_tombstones_delete_every_named_root_and_bump_the_epoch_around_each_slice() {
+        let db = mem_db().await;
+        let roots = (1..=TOMBSTONE_SLICE_ROOTS as u32 + 3)
+            .map(|index| RefNo::new(7997, index * 10))
+            .collect::<Vec<_>>();
+        let neighbour = RefNo::new(7997, 5);
+        let mut setup = String::new();
+        for root in roots.iter().chain([&neighbour]) {
+            let packed = packed_refno(*root);
+            for part in 1..=2 {
+                let key = format!("r{}_{}_{part}", root.word0, root.word1);
+                setup.push_str(&format!(
+                    "CREATE inst_info:{key} SET model_sesno = 5;\n\
+                     CREATE aabb:{key} SET d = 1;\n\
+                     CREATE trans:{key} SET d = 1;\n\
+                     CREATE inst_relate:{key} SET in = pe:{key}, out = inst_info:{key}, \
+                     anc = [{packed}], aabb = aabb:{key}, world_trans = trans:{key}, model_sesno = 5;\n"
+                ));
+            }
+        }
+        db.query(setup).await.unwrap().check().unwrap();
+
+        let lanes = [db.clone(), db.clone(), db.clone()];
+        let slices = std::sync::atomic::AtomicUsize::new(0);
+        write_tombstones_bracketed(&roots, &[], &[], &roots, |statements| {
+            if statements[0].starts_with("BEGIN TRANSACTION;") {
+                slices.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert!(
+                    statements.iter().all(|sql| !sql.contains("spatial_epoch")),
+                    "片内的事务不带递增，否则几笔同时在飞必然互撞"
+                );
+            } else {
+                assert_eq!(statements.len(), 1, "递增单独一句");
+                assert!(statements[0].contains("spatial_epoch:current"));
+            }
+            crate::fast_model::model_write_lanes::run_on(&lanes, statements, "tombstone test")
+        })
+        .await
+        .unwrap();
+        assert_eq!(slices.into_inner(), 2, "67 个根，64 根一片");
+
+        let mut response = db
+            .query(
+                "RETURN array::len((SELECT VALUE id FROM inst_relate));\n\
+                 RETURN array::len((SELECT VALUE id FROM inst_info));\n\
+                 RETURN array::len((SELECT VALUE id FROM aabb));\n\
+                 RETURN array::len((SELECT VALUE id FROM trans));\n\
+                 SELECT VALUE record::id(id) FROM inst_relate;\n\
+                 SELECT VALUE `value` FROM ONLY spatial_epoch:current;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        for index in 0..4 {
+            assert_eq!(response.take::<Option<i64>>(index).unwrap(), Some(2), "只剩邻根的两条（第 {index} 张表）");
+        }
+        let mut left = response.take::<Vec<String>>(4).unwrap();
+        left.sort();
+        assert_eq!(left, vec!["r7997_5_1".to_owned(), "r7997_5_2".to_owned()]);
+        assert_eq!(response.take::<Option<i64>>(5).unwrap(), Some(4), "两片，每片前后各递增一次");
+    }
+
+    #[test]
+    fn tombstone_nodes_are_levelled_by_how_many_other_nodes_sit_above_them() {
+        let node = |index: u32| RefNo::new(7997, index);
+        let packed = |index: u32| packed_refno(node(index));
+        let nodes = [node(40), node(10), node(20), node(30), node(50), node(60)];
+        let chains: Vec<Vec<i64>> = vec![
+            vec![packed(1), packed(20), packed(10), packed(900)],
+            vec![packed(2), packed(901), packed(30), packed(10), packed(900)],
+            vec![packed(3), packed(40), packed(20), packed(10), packed(900)],
+            vec![packed(4), packed(50)],
+            vec![packed(10), packed(900)],
+        ];
+        let levels = tombstone_levels(&nodes, chains.iter().map(Vec::as_slice));
+        assert_eq!(levels, vec![vec![node(40)], vec![node(20), node(30)], vec![node(10), node(50), node(60)],]);
+        assert_eq!(tombstone_levels(&nodes, std::iter::empty::<&[i64]>()), vec![nodes.to_vec()]);
+        assert!(tombstone_levels(&[], chains.iter().map(Vec::as_slice)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn node_chains_are_read_in_node_order_and_level_the_tombstones() {
+        let db = mem_db().await;
+        let node = |index: u32| RefNo::new(7997, index);
+        let packed = |index: u32| packed_refno(node(index));
+        db.query(
+            "CREATE pe:7997_900 SET owner = pe:7997_901;\n\
+             CREATE pe:7997_10 SET owner = pe:7997_900;\n\
+             CREATE pe:7997_20 SET owner = pe:7997_10;\n\
+             CREATE pe:7997_25 SET owner = pe:7997_20;\n\
+             CREATE pe:7997_40 SET owner = pe:0_0;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        let via = crate::data_interface::helper::ReadVia::Connection(&db);
+        let nodes = [node(25), node(10), node(30), node(40), node(20)];
+        let chains = node_ancestor_chains(via, &nodes).await.unwrap();
+        assert_eq!(
+            chains,
+            vec![
+                vec![packed(25), packed(20), packed(10), packed(900), packed(901)],
+                vec![packed(10), packed(900), packed(901)],
+                vec![packed(30)],
+                vec![packed(40)],
+                vec![packed(20), packed(10), packed(900), packed(901)],
+            ]
+        );
+        assert_eq!(
+            tombstone_levels(&nodes, chains.iter().map(Vec::as_slice)),
+            vec![vec![node(25)], vec![node(20)], vec![node(10), node(30), node(40)]]
+        );
+        let mut many = (0..OWNER_QUERY_NODES as u32 + 3)
+            .map(|index| node(1000 + index))
+            .collect::<Vec<_>>();
+        many.push(node(20));
+        let chains = node_ancestor_chains(via, &many).await.unwrap();
+        assert_eq!(chains.len(), many.len());
+        assert!(
+            chains[..many.len() - 1]
+                .iter()
+                .all(|chain| chain.len() == 1)
+        );
+        assert_eq!(chains[many.len() - 1].len(), 4);
+    }
+
+    #[test]
+    fn tube_branches_are_grouped_under_every_node_on_their_chain() {
+        let node = |index: u32| RefNo::new(7997, index);
+        let packed = |index: u32| packed_refno(node(index));
+        let nodes = [node(10), node(20), node(50)];
+        let chains: Vec<(Vec<i64>, RefNo)> = vec![
+            (vec![packed(71), packed(20), packed(10)], node(71)),
+            (vec![packed(72), packed(10)], node(72)),
+            (vec![packed(73), packed(900)], node(73)),
+            (vec![packed(74), packed(20), packed(10)], node(74)),
+        ];
+        let branches = tube_branches_by_node(
+            &nodes,
+            chains
+                .iter()
+                .map(|(chain, branch)| (chain.as_slice(), *branch)),
+        );
+        assert_eq!(branches.len(), 2, "50 底下没有管身，900 不是要落的节点");
+        assert_eq!(branches[&packed(10)], vec![node(71), node(72), node(74)]);
+        assert_eq!(branches[&packed(20)], vec![node(71), node(74)]);
+    }
+
+    /// 一层落完再落下一层，片不跨层：先落的一层 2 个节点、后落的一层 `TOMBSTONE_SLICE_ROOTS + 2` 个，
+    #[tokio::test]
+    async fn tombstone_slices_follow_the_levels_and_never_span_two() {
+        let db = mem_db().await;
+        let outer = vec![RefNo::new(7997, 1), RefNo::new(7997, 2)];
+        let inner = (0..TOMBSTONE_SLICE_ROOTS as u32 + 2)
+            .map(|index| RefNo::new(7997, 100 + index))
+            .collect::<Vec<_>>();
+        let lanes = [db.clone(), db.clone()];
+        let batches = std::sync::Mutex::new(Vec::new());
+        write_tombstone_levels(
+            &[outer.clone(), inner.clone()],
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            false,
+            &[],
+            |statements| {
+                if statements[0].starts_with("BEGIN TRANSACTION;") {
+                    batches.lock().unwrap().push(statements.clone());
+                }
+                crate::fast_model::model_write_lanes::run_on(&lanes, statements, "tombstone test")
+            },
+        )
+        .await
+        .unwrap();
+        let batches = batches.into_inner().unwrap();
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![1, TOMBSTONE_SLICE_ROOTS.div_ceil(TOMBSTONE_COLD_TX_ROOTS), 1]
+        );
+        let owner = |node: &RefNo| format!("'{}_{}'", node.word0, node.word1);
+        assert!(
+            outer.iter().all(|node| batches[0][0].contains(&owner(node))),
+            "第一片合并了外层两个节点"
+        );
+        assert!(batches[1][0].contains(&owner(&inner[0])));
+        assert!(batches[2][0].contains(&owner(inner.last().unwrap())));
+        let mut response = db
+            .query("SELECT VALUE `value` FROM ONLY spatial_epoch:current;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(response.take::<Option<i64>>(0).unwrap(), Some(6), "三片，每片前后各递增一次");
+    }
+
+    #[test]
+    fn pack_tombstone_tx_batches_isolates_large_roots_orders_lpt_and_packs_small_roots() {
+        let n = |id: u32| RefNo::new(7997, id);
+        let cold: Vec<RefNo> = (1..=10).map(n).collect();
+        let cold_batches = pack_tombstone_tx_batches(&cold, &std::collections::HashMap::new(), false);
+        assert_eq!(cold_batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![TOMBSTONE_COLD_TX_ROOTS, 2]);
+        let r_small_a = n(1);
+        let r_mid = n(2);
+        let r_big = n(3);
+        let r_small_b = n(4);
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(packed_refno(r_small_a), 20);
+        counts.insert(packed_refno(r_mid), 110);
+        counts.insert(packed_refno(r_big), TOMBSTONE_BIG_ROOT_RECORDS + 50);
+        counts.insert(packed_refno(r_small_b), 100);
+        let warm = pack_tombstone_tx_batches(&[r_small_a, r_mid, r_big, r_small_b], &counts, true);
+        assert_eq!(warm[0], vec![r_big], "重根须排最前并独跑");
+        assert_eq!(warm[1], vec![r_mid], "110 + 100 超过软上限 200 时拆开");
+        assert_eq!(warm[2], vec![r_small_b, r_small_a], "降序装箱合并小根");
+    }
+
+    #[tokio::test]
+    async fn a_failed_slice_still_closes_its_bracket_before_the_error_surfaces() {
+        let db = mem_db().await;
+        let roots = [RefNo::new(7997, 10), RefNo::new(7997, 20)];
+        let lanes = [db.clone()];
+        let error = write_tombstones_bracketed(&roots, &[], &[], &roots, |statements| {
+            let lanes = &lanes;
+            async move {
+                if statements[0].starts_with("BEGIN TRANSACTION;") {
+                    anyhow::bail!("lane down");
+                }
+                crate::fast_model::model_write_lanes::run_on(lanes, statements, "tombstone test")
+                    .await
+            }
+        })
+        .await
+        .expect_err("片内失败要上抛");
+        assert!(format!("{error:#}").contains("lane down"), "{error:#}");
+        let mut response = db
+            .query("SELECT VALUE `value` FROM ONLY spatial_epoch:current;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(response.take::<Option<i64>>(0).unwrap(), Some(2), "先递增与后递增都提交了");
+    }
+
+    #[test]
+    fn database_tombstones_are_bracketed_by_epoch_bumps_under_the_spatial_serial_lock() {
+        let source = include_str!("projection_removal.rs");
+        let bracketed = source
+            .split_once("async fn write_tombstones_bracketed<")
+            .expect("write_tombstones_bracketed exists")
+            .1
+            .split_once("\n}")
+            .expect("write_tombstones_bracketed ends").0;
+        let levels_at = bracketed
+            .find("let mut levels = tombstone_levels(")
+            .expect("先分层");
+        let write_at = bracketed
+            .find("write_tombstone_levels(")
+            .expect("再一层一层落");
+        assert!(levels_at < write_at, "{bracketed}");
+        let body = source
+            .split_once("async fn write_tombstone_levels<")
+            .expect("write_tombstone_levels exists")
+            .1
+            .split_once("\n}")
+            .expect("write_tombstone_levels ends").0;
+        assert!(
+            body.contains("for level in levels {")
+                && body.contains("for slice in level.chunks(TOMBSTONE_SLICE_ROOTS) {"),
+            "片不跨层: {body}"
+        );
+        let lock_at = body
+            .find("lock_spatial_serial().await")
+            .expect("整片在空间串行锁下");
+        let before_at = body
+            .find("run_slice(vec![bump.clone()]).await?;")
+            .expect("先递增，提交不了就不开这一片");
+        let render_at = body
+            .find("render_bracketed_roots_deletion(")
+            .expect("片内的事务不带递增");
+        let lanes_at = body.find("run_slice(tombstones).await").expect("片内并发");
+        let after_at = body
+            .find("let closed = run_slice(vec![bump.clone()]).await;")
+            .expect("后递增");
+        let landed_at = body.find("landed?;").expect("片内失败在后递增之后上抛");
+        assert!(
+            lock_at < before_at
+                && before_at < render_at
+                && render_at < lanes_at
+                && lanes_at < after_at
+                && after_at < landed_at,
+            "{body}"
+        );
+        assert_eq!(
+            body.matches("lock_spatial_serial().await").count(),
+            1,
+            "{body}"
+        );
+        assert!(
+            !body.contains("render_spooled_scope_deletion("),
+            "自带递增的那一份不进写道: {body}"
+        );
+        let entry = source
+            .split_once("async fn write_database_tombstone(")
+            .expect("write_database_tombstone exists")
+            .1
+            .split_once("\n}")
+            .expect("write_database_tombstone ends").0;
+        let few_at = entry
+            .find("nodes.len() >= TOMBSTONE_LANES_AT")
+            .expect("根少不走写道");
+        let lanes_at = entry
+            .find("model_write_lanes::lanes().await")
+            .expect("再问有没有写道");
+        let retire_at = entry
+            .find("model_write_lanes::retire(&lanes, &error)")
+            .expect("写道上出错就收掉");
+        let fallback_at = entry
+            .find("render_spooled_scope_deletion(")
+            .expect("退回共享连接逐根写，每笔自带递增");
+        assert!(few_at < lanes_at && lanes_at < retire_at && retire_at < fallback_at, "{entry}");
+    }
 }

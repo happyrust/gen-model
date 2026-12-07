@@ -24,12 +24,6 @@ env:
   RUST_TOOLCHAIN: nightly-2026-08-02
   PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip
   PROTOC_ARCHIVE_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
-  # manifold-sys 的 bindgen 要 libclang。不显式给，.cargo/config.toml 会填进
-  # runner 上不存在的 D:\LLVM\bin，clang-sys 见到无效路径直接报错不再探测。
-  LIBCLANG_PATH: C:\Program Files\LLVM\bin
-  # 树里现在唯一的 C++ 是 manifold-csg-sys 的 cmake 构建；MSVC 在 hosted runner 上
-  # 的默认语言模式偏旧，显式钉住。windows-tests.yml 同款。
-  CXXFLAGS: /std:c++17
 
 jobs:
   build:
@@ -75,9 +69,9 @@ jobs:
 
       - name: Build release binary
         run: >-
-          cargo build --release --locked --bin aios-database
+          cargo build --release --locked -p aios-server --bin aios-database
           --no-default-features
-          --features ws,gen_model,manifold,project_hd,http_api
+          --features project_hd,http_api
 
       # 只在没命中同一 key 时保存，避免每次运行都重写同一份大缓存。
       - name: Save cargo cache

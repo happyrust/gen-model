@@ -1,0 +1,115 @@
+eval> 走查自己用的小工具；密钥用的随机数换成固定种子；中继的三个接口在这里作答（模拟根目录里没有 mosquitto.exe）；页面发的请求顺手记下来: ok
+OK   登录以后「异地协同」页签出现（代理报了 collab.v1）  ({"tab":"异地协同"})
+OK   只有本页这一台：工程 1516 只有 1 个站点，「组网」灰着；还没有组，教学向导自己展开在第 1 步  ({"summary":"按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。","guide":"1• 连接异地站点","kpis":["协同组=0个","可组网工程=0个","broker 主机=0台在跑","工程总数=1个"],"project":"15161plant-stack / AvevaMarineSample只有 1 个站点，至少要 2 个组网","wizard":true,"heads":["快速组网教学向导（5 步上手异地协同）","组网前提检查清单","可组网的工程","broker 主机","怎么同步"],"acts":["toggle-guide「收起组网教程」","refresh(灰)「刷新」","toggle-guide「收起教程」","guide-step「1• 连接异地站点」","guide-step「2• 选成员与 Broker」","guide-step「3✓ 划分自有库与地址」","guide-step「4✓ 预检与一键激活」","guide-step「5看拓扑实况与排障」","guide-next「下一步：选成员与 Broker →」","guide-import「打开「连接 / 导入站点…」」","open-wizard(灰)「组网」","copy-fw「复制命令」"]})
+shot> c01-list-one.png
+dom> c01-list-one.txt
+OK   教学向导点「下一步」：到第 2 步「选成员与 Broker」  ({"guide":"2• 选成员与 Broker","acts":["toggle-guide「收起组网教程」","refresh「刷新」","toggle-guide「收起教程」","guide-step「1• 连接异地站点」","guide-step「2• 选成员与 Broker」","guide-step「3✓ 划分自有库与地址」","guide-step「4✓ 预检与一键激活」","guide-step「5看拓扑实况与排障」","guide-prev「← 上一步」","guide-next「下一步：划分自有库与地址 →」","open-wizard(灰)「组网」","copy-fw「复制命令」"]})
+OK   直接点第 5 步：「看拓扑实况与排障」  ({"guide":"5看拓扑实况与排障","acts":["toggle-guide「收起组网教程」","refresh「刷新」","toggle-guide「收起教程」","guide-step「1• 连接异地站点」","guide-step「2• 选成员与 Broker」","guide-step「3✓ 划分自有库与地址」","guide-step「4✓ 预检与一键激活」","guide-step「5看拓扑实况与排障」","guide-prev「← 上一步」","open-wizard(灰)「组网」","copy-fw「复制命令」"]})
+shot> c02-guide-step5.png
+OK   点「上一步」：回到第 4 步「预检与一键激活」  ({"guide":"4✓ 预检与一键激活"})
+OK   卡片里的「收起教程」：教学向导收起  ({"guide":null,"acts":["toggle-guide「组网教程…」","refresh「刷新」","open-wizard(灰)「组网」","copy-fw「复制命令」"],"tools":"组网教程…刷新"})
+OK   工具栏的「组网教程」：又展开，还在第 4 步  ({"guide":"4✓ 预检与一键激活","tools":"收起组网教程刷新"})
+OK   第 1 步的「打开「连接 / 导入站点…」」：打开导入框  ({"guide":"1• 连接异地站点"})
+eval> 填协同二号机的地址、备注名、密码: ok
+OK   连上 B 台、切回本页这台：工程 1516 两个站点都能用，「组网」可点  ({"project":"15162plant-stack / AvevaMarineSample、协同二号机 / AvevaMarineSample可以组网（2 个站点可用）组网","kpis":["协同组=0个","可组网工程=1个","broker 主机=0台在跑","工程总数=1个"],"guide":"1✓ 连接异地站点","summary":"按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。"})
+shot> c03-list-two.png
+OK   「组网」：向导第 1 步选成员和 broker；两个成员缺省不勾，缺省选本页这台当 broker，组标识 1516，端口 1883  ({"summary":"勾选要进组的站点（至少两个），并选一台装了中继程序的服务器作为 broker。","heads":["选成员","broker 主机与组标识"],"fields":["pick@A[ ]=on","pick@B[ ]=on","broker[x]=A","broker[ ]=B","group-id=1516","port=1883"],"acts":["back「返回」","next「下一步：分库与地址」","open-guide-step「看完整图文教程 →」","copy-fw「复制命令」"]})
+OK   一个都没勾就点「下一步」：提示至少勾 2 个，还在第 1 步  ({"toasts":["至少勾选 2 个成员"],"heads":["选成员","broker 主机与组标识"]})
+OK   勾上两台  (["pick@A[x]=on","pick@B[x]=on","broker[x]=A","broker[ ]=B","group-id=1516","port=1883"])
+shot> c04-members.png
+dom> c04-members.txt
+OK   「下一步：分库与地址」：每台一栏，location、连中继的主机、对外地址照缺省填好，库一个都没勾，「下一步：预检」灰着  ({"heads":["plant-stack · AvevaMarineSample","协同二号机 · AvevaMarineSample","前置校验","将组成的网"],"fields":["location@A=plant-stack-AvevaMarineSample","broker-host@A=127.0.0.1","advertise@A=http://127.0.0.1:5392","location@B=AvevaMarineSample","broker-host@B=127.0.0.1","advertise@B=http://127.0.0.1:5392"],"dbs":["A:7352[ ]","A:7997[ ]","A:8000[ ]","A:8012[ ]","A:1112[ ]","B:7352[ ]","B:7997[ ]","B:8000[ ]","B:8012[ ]","B:1112[ ]"],"acts":["back「上一步」","next(灰)「下一步：预检」","open-guide-step「看完整图文教程 →」","topo-edge「127.0.0.1:1883」","topo-edge「127.0.0.1:1883」","topo-node「broker127.0.0.1:1883collab-1516」","topo-node「AvevaMarineSampleplant-stack-AvevaMarineSample只收不发http://127.0.0.1:5392」","topo-node「AvevaMarineSampleAvevaMarineSample只收不发http://127.0.0.1:5392」"],"check":"前置校验1 项没过通过 组标识与成员人数通过 成员 location 唯一且合法通过 自有库两两不重叠不过 至少一个成员有自有库：至少一个成员要有自有库，不能全组只收不发通过 成员工程代号一致通过 中继与对外下载地址合法"})
+OK   分好库：本页这台 7352、7997，B 台 8000、8012；前置校验没有问题，「下一步：预检」可点  ({"dbs":["A:7352[x]","A:7997[x]","A:8000[ ]","A:8012[ ]","A:1112[ ]","B:7352[ ]","B:7997[ ]","B:8000[x]","B:8012[x]","B:1112[ ]"],"acts":["back「上一步」","next「下一步：预检」","open-guide-step「看完整图文教程 →」","topo-edge「127.0.0.1:1883」","topo-edge「127.0.0.1:1883」","topo-edge「7352 7997」","topo-edge「8000 8012」","topo-node「broker127.0.0.1:1883collab-1516」","topo-node「AvevaMarineSampleplant-stack-AvevaMarineSample7352 7997http://127.0.0.1:5392」","topo-node「AvevaMarineSampleAvevaMarineSample8000 8012http://127.0.0.1:5392」"],"check":"前置校验全部通过通过 组标识与成员人数通过 成员 location 唯一且合法通过 自有库两两不重叠通过 至少一个成员有自有库通过 成员工程代号一致通过 中继与对外下载地址合法"})
+shot> c05-assign.png
+dom> c05-assign.txt
+eval> 从这里起记写请求: 146
+OK   「下一步：预检」：本页内存里生成了密钥；逐台预检都通过，中继可用；预检向两台各发一次只校验的协同配置  ({"heads":["密钥","逐台预检","下发步骤","需放行的端口"],"acts":["back「上一步」","deploy「下发并激活」","open-guide-step「看完整图文教程 →」","copy-fw「复制命令」"],"writes":["PUT A /v1/collab/config","PUT B /v1/collab/config"],"text":"1成员与 broker2分库与地址3预检4下发并激活第 3 步做什么：面板已在当前浏览器内存中自动生成共享密钥与 Broker 口令，并向各台发起了只读试写预检。确认「逐台预检」全部通过后，点右上角「下发并激活」。看完整图文教程 →密钥已生成共享密钥（64 位十六进制）••••••••••••••••broker 口令（48 位 · 账号 collab-1516）••••••••••••口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。逐台预检3 / 3 通过对象结果说明中继通过中继可用plant-stack / plant-stack-AvevaMarineSample通过预检通过协同二号机 / AvevaMarineSample通过预检通过下发步骤在 broker 创建或更新账号 collab-1516 并启动并发向各成员写配置、写组定义、测 broker、激活轮询等待全组连通与对端收敛（最多 120 秒）需放行的端口复制命令netsh advfirewall firewall add rule name=\"AiosCollabBroker-1883\" dir=in action=allow protocol=TCP localport=1883"})
+shot> c06-precheck.png
+OK   「下发并激活」：先问一句，写明向 2 个成员写入并激活  ({"open":true,"text":"下发并激活？ 将向 2 个成员写入协同配置并激活。口令和共享密钥只在这次下发里使用，不写进组定义。 取消 下发并激活","focus":"confirm-ok"})
+shot> c07-confirm.png
+eval> 从这里起记写请求: 155
+OK   确定以后下发：做完了，没有要重试的；中继建了账号、在 1883 端口启动；两台各写一次协同配置和组定义、试连中继、激活  ({"summary":"下发做完了","acts":["back-list「返回工程列表」","open-guide-step「看完整图文教程 →」"],"broker":["accounts@A 1516","start@A 1883 0.0.0.0"],"writes":["PUT A /v1/broker/accounts","POST A /v1/broker/start","PUT A /v1/collab/config","PUT B /v1/collab/config","PUT A /v1/collab/group","PUT B /v1/collab/group","POST A /v1/collab/test-broker","POST B /v1/collab/test-broker","POST A /v1/collab/activate","POST B /v1/collab/activate"],"text":"1成员与 broker2分库与地址3预检4下发并激活第 4 步说明：正在按顺序自动配置 Broker 并激活各成员中继。若某个成员因网络/防火墙超时失败，排障后直接点该行的「重试这一台」，已成功的成员不会重复执行。看完整图文教程 →各成员的两条连接都已连上，对端也齐了。逐个进度成员结果步骤说明中继完成启动中继账号与进程已就绪plant-stack-AvevaMarineSample完成激活下发成员配置写入组定义探测中继激活正常AvevaMarineSample完成激活下发成员配置写入组定义探测中继激活正常收敛与证据plant-stack-AvevaMarineSample已连上 · 对端 1AvevaMarineSample已连上 · 对端 1刷新页面会丢失本页内存里的临时密钥，之后重试需走全组轮换。"})
+shot> c08-deployed.png
+dom> c08-deployed.txt
+eval> 从这里起记写请求: 178
+OK   「返回工程列表」再点「刷新」：列表读回协同组 1516，工程那一行换成「查看」「改分库」「加成员」  ({"project":"15162plant-stack / AvevaMarineSample、协同二号机 / AvevaMarineSample1516 · 2 个成员查看改分库加成员","kpis":["协同组=1个","可组网工程=0个","broker 主机=2台在跑","工程总数=1个"],"acts":["toggle-guide「收起组网教程」","refresh(灰)「刷新」","toggle-guide「收起教程」","guide-step「1✓ 连接异地站点」","guide-step「2✓ 选成员与 Broker」","guide-step「3✓ 划分自有库与地址」","guide-step「4✓ 预检与一键激活」","guide-step「5✓ 看拓扑实况与排障」","guide-next「下一步：选成员与 Broker →」","guide-import「打开「连接 / 导入站点…」」","open-status「查看」","open-edit「改分库 / 地址」","open-add「加成员」","open-status「查看」","open-edit「改分库」","open-add「加成员」","copy-fw「复制命令」"],"guide":"1✓ 连接异地站点"})
+shot> c09-list-group.png
+OK   「查看」：组状态——两个成员全部连通，组定义 rev 1 一致，本页没有上次的密钥  ({"heads":["成员","最近同步","组定义"],"acts":["back-list「返回」","push「推送」","pull「拉齐」","stop「停止全组」","add「加成员…」","edit「改分库 / 地址…」","rotate「轮换密钥…」","dissolve「解散组…」","view-list「列表」","view-topo「拓扑」","member-open「plant-stack · AvevaMarineSampleplant-stack-AvevaMarineSample7352 7997在跑发 已连接 · 订 已连接0 / 00在跑」","member-open「」","member-open「协同二号机 · AvevaMarineSampleAvevaMarineSample8000 8012在跑发 已连接 · 订 已连接0 / 00在跑」","member-open「」","edit「改分库 / 地址…」","rotate「轮换密钥…」","dissolve「解散组…」"],"top":"返回1516工程 15162 个成员全部连通更新于 23:15:16 · 每 10 秒推送拉齐停止全组加成员…改分库 / 地址…轮换密钥…解散组…","kpis":["连通=2 / 2个成员","对端滞后=0个库","收件箱=0待处理","broker=在跑"],"members":["A plant-stack · AvevaMarineSampleplant-stack-AvevaMarineSample7352 7997在跑发 已连接 · 订 已连接0 / 00在跑","B 协同二号机 · AvevaMarineSampleAvevaMarineSample8000 8012在跑发 已连接 · 订 已连接0 / 00在跑"],"define":"组定义rev 1一致brokerplant-stack · 127.0.0.1:1883 · collab-1516密钥本页没有上次的密钥。轮换会重新生成，只写不回显最近修改2026-11-25 23:15:14 · web-dashboard改分库 / 地址…轮换密钥…解散组…"})
+shot> c10-status-top.png
+shot> c10b-status-members.png
+dom> c10-status.txt
+OK   展开本页这台的成员行：「重试死信」灰着、「重新预检」、「移出这个成员…」  ({"acts":["back-list「返回」","push「推送」","pull「拉齐」","stop「停止全组」","add「加成员…」","edit「改分库 / 地址…」","rotate「轮换密钥…」","dissolve「解散组…」","view-list「列表」","view-topo「拓扑」","member-open「plant-stack · AvevaMarineSampleplant-stack-AvevaMarineSample7352 7997在跑发 已连接 · 订 已连接0 / 00在跑」","member-open「」","retry-member-dead(灰)「重试死信」","doctor「重新预检」","remove「移出这个成员…」","member-open「协同二号机 · AvevaMarineSampleAvevaMarineSample8000 8012在跑发 已连接 · 订 已连接0 / 00在跑」","member-open「」","edit「改分库 / 地址…」","rotate「轮换密钥…」","dissolve「解散组…」"],"list":"站点 / location自有库中继 / 连接对端滞后死信预检plant-stack · AvevaMarineSampleplant-stack-AvevaMarineSample7352 7997在跑发 已连接 · 订 已连接0 / 00在跑点「重新预检」看这一台的检查项。重试死信重新预检移出这个成员…协同二号机 · AvevaMarineSampleAvevaMarineSample8000 8012在跑发 已连接 · 订 已连接0 / 00在跑滞后是我的自有库水位减去对方已收到的水位。只收不发的成员没有出站下载。"})
+OK   「重新预检」：全部预检项通过  (站点 / location自有库中继 / 连接对端滞后死信预检plant-stack · AvevaMarineSampleplant-stack-AvevaMarineSample7352 7997在跑发 已连接 · 订 已连接0 / 0019 项通过全部 19 项预检通过，耗时 1 ms重试死信重新预检移出这个成员…协同二号机 · AvevaMarineSampleAvevaMarineSample8000 8012在跑发 已连接 · 订 已连接0 / 00在跑滞后是我的自有库水位减去对方已收到的水位。只收不发的成员没有出站下载。)
+OK   「移出这个成员…」：弹窗问是否移出，只显示移出那一块，写明三步，缺省勾着移出后轮换密钥  ({"open":true,"title":"移出成员 plant-stack-AvevaMarineSample？","blocks":["collab-op-remove"],"ok":"移出","steps":["先停止它的中继","删除它的协同配置和组定义","其余 1 个成员改写组定义，不再包含它"],"rotate":true})
+shot> c11-remove.png
+dom> c11-remove.txt
+eval> 从这里起记写请求: 225
+OK   「取消」：弹窗关掉，什么都没发  ({"open":false,"writes":[]})
+OK   「轮换密钥…」：弹窗写明重新生成密钥、更新 broker 账号、两个成员重写配置  ({"open":true,"title":"轮换全组密钥？","blocks":["collab-op-rotate"],"ok":"开始轮换","steps":["重新生成共享密钥和 broker 口令（只在本页内存）","broker plant-stack：更新账号的口令并重启","2 个成员逐个写新配置并重新激活"]})
+OK   按 Esc：轮换弹窗关掉  ({"open":false,"focus":"rotate"})
+OK   「解散组…」：弹窗要输入组标识，「解散组」先灰着  ({"open":true,"title":"解散协同组 1516？","blocks":["collab-op-dissolve"],"ok":"解散组(灰)","steps":["2 个成员依次：停止中继 → 删除协同配置 → 删除组定义","broker plant-stack：删除账号 collab-1516（broker 本身继续跑，其他组不受影响）","保留：各站的台账和压缩包，再加入时接着用"],"focus":"collab-dissolve-input"})
+OK   组标识没填完：「解散组」还灰着  ({"open":true,"title":"解散协同组 1516？","blocks":["collab-op-dissolve"],"ok":"解散组(灰)"})
+OK   填对组标识 1516：「解散组」可点  ({"open":true,"title":"解散协同组 1516？","blocks":["collab-op-dissolve"],"ok":"解散组"})
+shot> c12-dissolve.png
+eval> 从这里起记写请求: 250
+OK   「取消」：解散弹窗关掉，组还在，什么都没发  ({"open":false,"writes":[],"members":2})
+OK   切到「拓扑」：两台服务器、broker、两个 location 五个节点，两条 MQTT 连线、两条下载连线；实况可以暂停、可以只看进行中  ({"nodes":["A","B","broker","plant-stack-AvevaMarineSample","AvevaMarineSample"],"edges":["mqtt:plant-stack-AvevaMarineSample","mqtt:AvevaMarineSample","dl:plant-stack-AvevaMarineSample->AvevaMarineSample","dl:AvevaMarineSample->plant-stack-AvevaMarineSample"],"acts":["back-list「返回」","push「推送」","pull「拉齐」","stop「停止全组」","add「加成员…」","edit「改分库 / 地址…」","rotate「轮换密钥…」","dissolve「解散组…」","view-list「列表」","view-topo「拓扑」","topo-edge「广播 6000·s149635089」","topo-edge「广播 6000·s149635089」","topo-edge「6000·s149635089 等 3 项」","topo-edge「6000·s149635089 等 3 项」","topo-node「broker在跑 · 2 个连接plant-stack · 127.0.0.1:1883」","topo-node「plant-stack · AvevaMarineSampleplant-stack-AvevaMarineSample7352 7997在跑下载 6000·s149635089」","topo-node「协同二号机 · AvevaMarineSampleAvevaMarineSample8000 8012在跑下载 6000·s149635089」","live-pause「暂停实况」","live-filter「只看进行中」","go-task「增量任务 →」","go-task「增量任务 →」","go-task「增量任务 →」","go-task「增量任务 →」","edit「改分库 / 地址…」","rotate「轮换密钥…」","dissolve「解散组…」"]})
+eval> 给拓扑的节点和连线打上记号: 9
+OK   实况每 2 秒读一次：5 秒里又读了实况，节点和连线还是原来那些元素（原地更新，没有重建）  ({"total":9,"kept":9,"reads":6})
+OK   点 broker 节点：详情写 broker 在跑、几个连接、账号  (broker 在跑 · 2 个连接 · plant-stack · 127.0.0.1:1883 · 账号 collab-1516)
+OK   点本页这台到 broker 的 MQTT 连线：详情写这条 MQTT 连线和下载地址  (plant-stack-AvevaMarineSample → broker MQTT 连线 · 下载地址 http://127.0.0.1:5392重新预检)
+OK   「暂停实况」：按钮变成「继续实况」、按下  ({"text":"继续实况","pressed":"true"})
+shot> c13-topo.png
+OK   「继续实况」：按钮变回「暂停实况」  ({"text":"暂停实况","pressed":"false"})
+OK   「只看进行中」：按下  ({"text":"只看进行中","pressed":"true"})
+OK   切回「列表」：成员表两行  ({"members":["A plant-stack · AvevaMarineSampleplant-stack-AvevaMarineSample7352 7997在跑发 已连接 · 订 已连接0 / 0019 项通过","B 协同二号机 · AvevaMarineSampleAvevaMarineSample8000 8012在跑发 已连接 · 订 已连接0 / 00在跑"],"heads":["成员","最近同步","组定义"]})
+OK   「改分库 / 地址…」：直接到分库与地址，按组定义填好（本页这台 7352、7997，B 台 8000、8012），「下一步：预检」可点  ({"heads":["plant-stack · AvevaMarineSample","协同二号机 · AvevaMarineSample","前置校验","将组成的网"],"dbs":["A:7352[x]","A:7997[x]","A:8000[ ]","A:8012[ ]","A:1112[ ]","B:7352[ ]","B:7997[ ]","B:8000[x]","B:8012[x]","B:1112[ ]"],"fields":["location@A=plant-stack-AvevaMarineSample","broker-host@A=127.0.0.1","advertise@A=http://127.0.0.1:5392","location@B=AvevaMarineSample","broker-host@B=127.0.0.1","advertise@B=http://127.0.0.1:5392"],"acts":["back「上一步」","next「下一步：预检」","open-guide-step「看完整图文教程 →」","topo-edge「127.0.0.1:1883」","topo-edge「127.0.0.1:1883」","topo-edge「7352 7997」","topo-edge「8000 8012」","topo-node「broker127.0.0.1:1883collab-1516」","topo-node「AvevaMarineSampleplant-stack-AvevaMarineSample7352 7997http://127.0.0.1:5392」","topo-node「AvevaMarineSampleAvevaMarineSample8000 8012http://127.0.0.1:5392」"]})
+OK   本页这台去掉 7997  ({"dbs":["A:7352[x]","A:7997[ ]","A:8000[ ]","A:8012[ ]","A:1112[ ]","B:7352[ ]","B:7997[ ]","B:8000[x]","B:8012[x]","B:1112[ ]"],"check":"前置校验全部通过通过 组标识与成员人数通过 成员 location 唯一且合法通过 自有库两两不重叠通过 至少一个成员有自有库通过 成员工程代号一致通过 中继与对外下载地址合法"})
+shot> c14-edit-assign.png
+eval> 从这里起记写请求: 328
+OK   「下一步：预检」：本页没有上次的密钥，提示这次下发一并轮换全组密钥；预检通过  ({"toasts":["本页没有上次的密钥，本次下发会一并轮换全组密钥"],"heads":["密钥","逐台预检","下发步骤","需放行的端口"],"writes":["PUT A /v1/collab/config","PUT B /v1/collab/config"],"text":"1成员与 broker2分库与地址3预检4下发并激活第 3 步做什么：面板已在当前浏览器内存中自动生成共享密钥与 Broker 口令，并向各台发起了只读试写预检。确认「逐台预检」全部通过后，点右上角「下发并激活」。看完整图文教程 →密钥已生成共享密钥（64 位十六进制）••••••••••••••••broker 口令（48 位 · 账号 collab-1516）••••••••••••口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。逐台预检3 / 3 通过对象结果说明中继通过中继可用plant-stack / plant-stack-AvevaMarineSample通过预检通过协同二号机 / AvevaMarineSample通过预检通过下发步骤在 broker 创建或更新账号 collab-1516 并启动并发向各成员写配置、写组定义、测 broker、激活轮询等待全组连通与对端收敛（最多 120 秒）需放行的端口复制命令netsh advfirewall firewall add rule name=\"AiosCollabBroker-1883\" dir=in action=allow protocol=TCP localport=1883"})
+OK   「下发并激活」：先问一句，2 个成员  ({"open":true,"text":"下发并激活？ 将向 2 个成员写入协同配置并激活。口令和共享密钥只在这次下发里使用，不写进组定义。 取消 下发并激活"})
+eval> 从这里起记写请求: 337
+OK   下发做完了：中继换了账号口令（轮换），两台重写配置和组定义并重新激活  ({"summary":"下发做完了","acts":["back-list「返回工程列表」","open-guide-step「看完整图文教程 →」"],"broker":["accounts@A 1516"],"writes":["PUT A /v1/broker/accounts","PUT A /v1/collab/config","PUT B /v1/collab/config","PUT B /v1/collab/group","PUT A /v1/collab/group","POST A /v1/collab/activate","POST B /v1/collab/activate"]})
+eval> 从这里起记写请求: 355
+OK   回到列表再点「刷新」：组 1516 还在，两个成员  ({"project":"15162plant-stack / AvevaMarineSample、协同二号机 / AvevaMarineSample1516 · 2 个成员查看改分库加成员","kpis":["协同组=1个","可组网工程=0个","broker 主机=2台在跑","工程总数=1个"]})
+OK   组状态：组定义 rev 2，本页这台的自有库只剩 7352  ({"members":["A plant-stack · AvevaMarineSampleplant-stack-AvevaMarineSample7352在跑发 已连接 · 订 已连接0 / 00在跑","B 协同二号机 · AvevaMarineSampleAvevaMarineSample8000 8012在跑发 已连接 · 订 已连接0 / 00在跑"],"define":"组定义rev 2一致brokerplant-stack · 127.0.0.1:1883 · collab-1516密钥本页没有上次的密钥。轮换会重新生成，只写不回显最近修改2026-11-25 23:15:43 · web-dashboard改分库 / 地址…轮换密钥…解散组…"})
+eval> 从这里起记写请求: 398
+eval> 填协同三号机的地址、备注名、密码: ok
+skip> #view-collab [data-collab-act=back-list] 不在
+OK   连上 C 台、切回本页这台、回到协同页：列表读回三台，工程 1516 三个站点，组里还是两个  ({"project":"15163plant-stack / AvevaMarineSample、协同二号机 / AvevaMarineSample、协同三号机 / AvevaMarineSample1516 · 2 个成员查看改分库加成员","kpis":["协同组=1个","可组网工程=0个","broker 主机=3台在跑","工程总数=1个"],"acts":["toggle-guide「收起组网教程」","refresh(灰)「刷新」","toggle-guide「收起教程」","guide-step「1✓ 连接异地站点」","guide-step「2✓ 选成员与 Broker」","guide-step「3✓ 划分自有库与地址」","guide-step「4✓ 预检与一键激活」","guide-step「5✓ 看拓扑实况与排障」","guide-next「下一步：选成员与 Broker →」","guide-import「打开「连接 / 导入站点…」」","open-status「查看」","open-edit「改分库 / 地址」","open-add「加成员」","open-status「查看」","open-edit「改分库」","open-add「加成员」","copy-fw「复制命令」"]})
+OK   「加成员」：向导第 1 步，组里的两台勾着并锁住，C 台没勾；组标识 1516 只读  ({"summary":"勾选要进组的站点（至少两个），并选一台装了中继程序的服务器作为 broker。","heads":["选成员","broker 主机与组标识"],"fields":["pick@A[x](灰)=on","pick@B[x](灰)=on","pick@C[ ]=on","broker[x]=A","broker[ ]=B","broker[ ]=C","group-id(只读)=1516","port=1883"],"acts":["back「返回」","next「下一步：分库与地址」","open-guide-step「看完整图文教程 →」","copy-fw「复制命令」"]})
+OK   没勾新成员就点「下一步」：提示先勾一个还没进组的站点  (["先勾一个还没进组的站点"])
+shot> c15-add-members.png
+OK   「下一步：分库与地址」：三台各一栏，组里两台按组定义填好，C 台的库都没勾  ({"heads":["plant-stack · AvevaMarineSample","协同二号机 · AvevaMarineSample","协同三号机 · AvevaMarineSample","前置校验","将组成的网"],"fields":["location@A=plant-stack-AvevaMarineSample","broker-host@A=127.0.0.1","advertise@A=http://127.0.0.1:5392","location@B=AvevaMarineSample","broker-host@B=127.0.0.1","advertise@B=http://127.0.0.1:5392","location@C=AvevaMarineSample","broker-host@C=127.0.0.1","advertise@C=http://127.0.0.1:5392"],"dbs":["A:7352[x]","A:7997[ ]","A:8000[ ]","A:8012[ ]","A:1112[ ]","B:7352[ ]","B:7997[ ]","B:8000[x]","B:8012[x]","B:1112[ ]","C:7352[ ]","C:7997[ ]","C:8000[ ]","C:8012[ ]","C:1112[ ]"],"check":"前置校验1 项没过通过 组标识与成员人数不过 成员 location 唯一且合法：「AvevaMarineSample」和「AvevaMarineSample」的 location 相同（不分大小写）通过 自有库两两不重叠通过 至少一个成员有自有库通过 成员工程代号一致通过 中继与对外下载地址合法","acts":["back「上一步」","next(灰)「下一步：预检」","open-guide-step「看完整图文教程 →」","topo-edge「127.0.0.1:1883」","topo-edge「127.0.0.1:1883」","topo-edge「7352」","topo-edge「8000 8012」","topo-node「broker127.0.0.1:1883collab-1516」","topo-node「AvevaMarineSampleplant-stack-AvevaMarineSample7352http://127.0.0.1:5392」","topo-node「AvevaMarineSampleAvevaMarineSample只收不发http://127.0.0.1:5392」"]})
+OK   C 台分 7997、1112；前置校验的结果  ({"dbs":["A:7352[x]","B:8000[x]","B:8012[x]","C:7997[x]","C:1112[x]"],"fields":["location@A=plant-stack-AvevaMarineSample","location@B=AvevaMarineSample","location@C=AvevaMarineSample"],"check":"前置校验1 项没过通过 组标识与成员人数不过 成员 location 唯一且合法：「AvevaMarineSample」和「AvevaMarineSample」的 location 相同（不分大小写）通过 自有库两两不重叠通过 至少一个成员有自有库通过 成员工程代号一致通过 中继与对外下载地址合法","next":false})
+shot> c16-add-assign.png
+eval> C 台的 location 改成 site-c: site-c
+OK   C 台的 location 改好以后：前置校验没有问题，「下一步：预检」可点  ({"fields":["location@A=plant-stack-AvevaMarineSample","location@B=AvevaMarineSample","location@C=site-c"],"check":"前置校验全部通过通过 组标识与成员人数通过 成员 location 唯一且合法通过 自有库两两不重叠通过 至少一个成员有自有库通过 成员工程代号一致通过 中继与对外下载地址合法","next":true})
+eval> 从这里起记写请求: 518
+OK   「下一步：预检」：本页没有密钥，这次下发一并轮换；三台预检都通过  ({"toasts":["本页没有上次的密钥，本次下发会一并轮换全组密钥"],"heads":["密钥","逐台预检","下发步骤","需放行的端口"],"writes":["PUT A /v1/collab/config","PUT B /v1/collab/config","PUT C /v1/collab/config"],"text":"1成员与 broker2分库与地址3预检4下发并激活第 3 步做什么：面板已在当前浏览器内存中自动生成共享密钥与 Broker 口令，并向各台发起了只读试写预检。确认「逐台预检」全部通过后，点右上角「下发并激活」。看完整图文教程 →密钥已生成共享密钥（64 位十六进制）••••••••••••••••broker 口令（48 位 · 账号 collab-1516）••••••••••••口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。逐台预检4 / 4 通过对象结果说明中继通过中继可用plant-stack / plant-stack-AvevaMarineSample通过预检通过协同二号机 / AvevaMarineSample通过预检通过协同三号机 / site-c通过预检通过下发步骤在 broker 创建或更新账号 collab-1516 并启动并发向各成员写配置、写组定义、测 broker、激活轮询等待全组连通与对端收敛（最多 120 秒）需放行的端口复制命令netsh advfirewall firewall add rule name=\"AiosCollabBroker-1883\" dir=in action=allow protocol=TCP localport=1883"})
+shot> c17-add-precheck.png
+OK   「下发并激活」：先问一句，3 个成员  ({"open":true,"text":"下发并激活？ 将向 3 个成员写入协同配置并激活。口令和共享密钥只在这次下发里使用，不写进组定义。 取消 下发并激活"})
+eval> 从这里起记写请求: 528
+OK   下发做完了：中继轮换口令，组里两台重写配置和组定义、重新激活，C 台走完整的入组  ({"summary":"下发做完了","acts":["back-list「返回工程列表」","open-guide-step「看完整图文教程 →」"],"broker":["accounts@A 1516"],"writes":["PUT A /v1/broker/accounts","PUT A /v1/collab/config","PUT B /v1/collab/config","PUT C /v1/collab/config","PUT A /v1/collab/group","PUT B /v1/collab/group","PUT C /v1/collab/group","POST A /v1/collab/activate","POST B /v1/collab/activate","POST C /v1/collab/test-broker","POST C /v1/collab/activate"]})
+shot> c18-add-deployed.png
+eval> 从这里起记写请求: 554
+OK   回到列表再点「刷新」：组 1516 三个成员  ({"project":"15163plant-stack / AvevaMarineSample、协同二号机 / AvevaMarineSample、协同三号机 / AvevaMarineSample1516 · 3 个成员查看改分库加成员","kpis":["协同组=1个","可组网工程=0个","broker 主机=3台在跑","工程总数=1个"]})
+OK   组状态：3 个成员全部连通，组定义 rev 3，C 台（site-c）的自有库 7997、1112  ({"top":"返回1516工程 15163 个成员全部连通更新于 23:16:15 · 每 10 秒推送拉齐停止全组加成员…改分库 / 地址…轮换密钥…解散组…","kpis":["连通=3 / 3个成员","对端滞后=0个库","收件箱=0待处理","broker=在跑"],"members":["A plant-stack · AvevaMarineSampleplant-stack-AvevaMarineSample7352在跑发 已连接 · 订 已连接0 / 00在跑","B 协同二号机 · AvevaMarineSampleAvevaMarineSample8000 8012在跑发 已连接 · 订 已连接0 / 00在跑","C 协同三号机 · AvevaMarineSamplesite-c7997 1112在跑发 已连接 · 订 已连接0 / 00在跑"],"define":"组定义rev 3一致brokerplant-stack · 127.0.0.1:1883 · collab-1516密钥本页没有上次的密钥。轮换会重新生成，只写不回显最近修改2026-11-25 23:16:11 · web-dashboard改分库 / 地址…轮换密钥…解散组…"})
+shot> c19-status-three.png
+dom> c19-status-three.txt
+OK   整段走查没有未捕获的脚本异常  (0 个未捕获异常)
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.verbose] [DOM] Password field is not contained in a form: (More info: https://goo.gl/9p2vKq) %o http://127.0.0.1:18691/
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/services/versions
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/logs?source=backend&after=0&max=1&wait=0
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/status?summary=1
+[log.error] Failed to load resource: the server responded with a status of 401 (Unauthorized) http://127.0.0.1:18691/v1/info
+reqlog> 776 个请求记在 D:\work\plant-code\old\wt92-dash-vue\gen-model\tools\deploy-dash\target\test-run\legacy-collab-a\walk-collab.reqlog.jsonl
+== 56/56 通过

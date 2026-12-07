@@ -225,21 +225,21 @@ let tree = TestTree::build(&[
 
 ## 4. L2 —— 计划层用例（内存 DB + 窗口）
 
-### C2-1 XGEOMETRY 子树的变更不产生任何工作项 · 覆盖 R2
+### C2-1 XGEOMETRY 子树的变更不产生任何工作项 · 覆盖 R2 ✅ 已落（2026-11-16）
 
 - **输入**：一个窗口，改动 `XGEOMETRY` 下的一个元素
 - **期望**：`work_items` 为空
 - **对照组**：同一个元素挪到 XGEOMETRY 之外，必须产生一条 `RegenRoot`——
   否则测试可能因为别的原因空过
-- **落点**：`model_update_plan.rs` → `xgeometry_subtree_changes_produce_no_work_items`
+- **落点**：✅ `model_update_plan.rs` tests → `xgeometry_subtree_changes_produce_no_work_items`（门开/关两侧 + 门外对照组；重建腿不在门内钉成明账）
 
-### C2-2 祖先抢占去重把 N 条压成 1 条 · 覆盖 R17–R20
+### C2-2 祖先抢占去重把 N 条压成 1 条 · 覆盖 R17–R20 ✅ 已落（2026-11-16）
 
 - **输入**：一个窗口里同时改动 EQUI 与其下 1000 个 NOZZ
 - **期望**：`work_items` 里只有一条 `RegenRoot`，目标是 EQUI
 - **性能基准**：同时记录耗时。这一项是**省时间**不是**修正确性**，
   没有量化收益就不该做（计划把它排在最后就是这个理由）
-- **落点**：同上 → `ancestor_regen_absorbs_descendant_work_items`
+- **落点**：✅ `model_update_plan.rs` tests → `ancestor_regen_absorbs_descendant_work_items`
 
 ### C2-3 删除路径**不做**祖先吸收；验的是删行效果等价 · 覆盖 R19 + R24 ★2026-09-06 改写
 
@@ -255,10 +255,10 @@ let tree = TestTree::build(&[
 - **不断言**：工作项条数。祖先抢占去重（T3.3 / 开发计划 W3.2）若立项，只对 `RegenRoot` 类做吸收，
   删除路径按 core 口径**不吸收**
 - **依赖**：C1-7 / C1-9 已落；不再依赖「祖先标记打满」
-- **落点**：同上 → `delete_cleanup_rows_are_equivalent_with_or_without_the_descendant_item`
+- **落点**：✅ `helper.rs` tests → `delete_cleanup_rows_are_equivalent_with_or_without_the_descendant_item`（两台 mem 库对拍 [equi] vs [equi,nozz] 六表终态行集合，2026-11-16）
   （原名 `delete_dedup_depends_on_ancestor_marks` 作废，它断言的是一条不存在的规则）
 
-### C2-4 全量重建清空待办队列 · 覆盖 R6 ✅ 已落
+### C2-4 全量重建清空待办队列 · 覆盖 R6 ◐ 语义迁移（2026-11-16 改口）
 
 - **前置**：内存 DB，不用窗口——判的是"清哪些行"，不是"怎么排的这些行"
 - **输入**：一张表里九条，覆盖三种去留理由
@@ -270,40 +270,43 @@ let tree = TestTree::build(&[
   - `dbnum = 0`：按需生成当场落的行，认领不了来源库，不是任何窗口的陈旧结论
 - **理由**：R6 是本轮新发现的缺口，且是"做无用功 + 可能用旧结果覆盖新结果"，
   比 C2-2 那种纯浪费严重
-- **落点**：✅ `model_update_pending.rs` → `full_rebuild_drops_pending_incremental_work`
-- **配套**：`model_rebuild.rs` →
-  `stale_queue_is_discarded_before_the_rebuild_seeds_its_own_work`。
-  顺序也得钉：作废排在回填**之后**，会把重建自己刚排下的那批 regen 一起删掉
+- **落点**：~~✅ `model_update_pending.rs` → `full_rebuild_drops_pending_incremental_work`~~
+  **落点文件已退役**（队列表随 ADR-071/072 退役，`model_rebuild.rs` 自述旧流程已改）。
+  新架构等价语义（入队侧 intent 吞并，按 dbnum 限定）已落 `batch_queue.rs`：
+  `reinitialize_dominates_model_only_and_resets_the_model_floor`、
+  `reinitialize_reaches_zero_promotes_queued_and_survives_running_coverage`、
+  `reinitialize_only_absorbs_its_own_dbnums_queued_work`（2026-11-16）。
+  「room_recalc / dbnum=0 活下来」两条旧粒度在新队列模型里无对应物
 
-### C2-5 目标在窗口内消失 → 不跑空生成 · 覆盖 R28
+### C2-5 目标在窗口内消失 → 不跑空生成 · 覆盖 R28 ✅ 已落（2026-11-16）
 
 - **输入**：排了 `RegenRoot(X)`，随后同一窗口里 X 被删除
 - **期望**：执行阶段跳过这一条，不产生一次空生成
-- **落点**：`model_update_plan.rs` → `regen_root_is_dropped_when_the_target_disappears`
+- **落点**：✅ `increment_pipeline.rs` fold_tests → `regen_root_is_dropped_when_the_target_disappears`（`reconcile_plan_with_live_set` 三处全管；`DeleteCleanup` 幂等不受复核）
 
 ## 5. L3 —— live / E2E 用例
 
-### C3-1 缺失图元回收 · 覆盖 R22 ★最高优先
+### C3-1 缺失图元回收 · 覆盖 R22 ★最高优先 ◐ lib 已落（2026-11-16）
 
 - **输入**：一个窗口——在某个生成根下**删掉一个 primitive**，
   同时**改动该根上的另一个属性**（保证根会被重画）
 - **期望**：重画后模型表里**不得残留**被删 primitive 的行
 - **反向对照**：不做这个改动时，同样的删除会留下孤儿行（记录当前行为，作为回归基线）
-- **落点**：`tests/staged_regen_e2e.rs` → `absent_primitives_are_reclaimed_before_redraw`
+- **落点**：~~`tests/staged_regen_e2e.rs`~~（从未建立）→ ✅ lib：`model_db_adapter.rs` tests `absent_primitives_are_reclaimed_before_redraw`；反向对照由既有 `an_unreceipted_partial_projection_does_not_delete_nested_root_rows` 钉住。走完生成器再证孤儿行的 e2e 仍欠
 
-### C3-2 块内成员清理 · 覆盖 R10
+### C3-2 块内成员清理 · 覆盖 R10 ◐ lib 已落（2026-11-16）
 
 - **输入**：先单独重画后代根（它自己也是一个 significant 块），再重画祖先根
 - **期望**：模型表里该后代**只剩一份行**
-- **落点**：同上 → `member_of_changed_significant_leaves_exactly_one_row`
+- **落点**：~~`tests/staged_regen_e2e.rs`~~ → ✅ lib：`model_db_adapter.rs` tests `member_of_changed_significant_leaves_exactly_one_row`；e2e 同欠
 
-### C3-3 擦除分两条路径 · 覆盖 R25
+### C3-3 擦除分两条路径 · 覆盖 R25 ◐ lib 已落（2026-11-16）
 
 - **输入**：一次同时含"块级变化"和"图元级变化"的窗口
 - **期望**：块的行与图元的行分别被清理，互不误删
 - **理由**：core 用两个 `EraseModel` 重载分派（significant 位）。
   我们如果只有一条删除路径，C3-1 和 C3-2 有可能互相打架
-- **落点**：同上 → `block_rows_and_primitive_rows_are_erased_independently`
+- **落点**：~~`tests/staged_regen_e2e.rs`~~ → ✅ lib：`model_db_adapter.rs` tests `block_rows_and_primitive_rows_are_erased_independently`；e2e 同欠
 
 ### C3-4 `idlist.active == false` 的实际取值 · 覆盖 R23 ⚠ 不是断言，是取证
 
@@ -313,23 +316,24 @@ let tree = TestTree::build(&[
 - **期望**：**先不写期望。** 把观察结果写进证据文档，再决定 R22 移植时怎么处理这个分支
 - **理由**：R23 现在的读法是"清单不活跃 → 整棵子树的 primitive 全部擦掉"，
   而 pass 2 刚把这个块画完。照抄有风险，先看清楚
-- **落点**：`docs/evidence/` 新开一篇
+- **落点**：✅ `verification/2026-11-16-c3-4-idlist-active-static-verdict.md`（注：conformance §R23 引用的 `2026-09-04-ida-core3d-partial-update-recheck.md` 仓里不存在，取证篇如实注明转引）
 - **已有的半条**：`core3d_reference.rs` →
   `c3_4_inactive_id_list_marks_every_primitive_absent` 已经把这条边界钉成了
   参考模型里一条**有名有姓**的行为。它断言的是"core 就是这么干的"，
-  **不是**"我们也该这么干"——live 取证仍然欠着，T3.1 开工前必须先补上
+  **不是**"我们也该这么干"——取证篇 2026-11-16 已落：静态判死、移植纪律为
+  「清单不可用=前置条件失败」，live 抓取只在决定复现该分支时才需要
 
-### C3-5 DCHC 码不参与重生成范围 · 覆盖 R5
+### C3-5 DCHC 码不参与重生成范围 · 覆盖 R5 ◐ lib 已落（2026-11-16）
 
 - **输入**：同一个元素分别产生不同 DCHC 码的变化
 - **期望**：重生成的**范围**（哪些根被重画）与 DCHC 码无关
 - **注意**：`TransformOnly` 是我们**有意保留**的便宜路径，不在这条的检查范围内。
   这条只断言"进了增量之后，范围由 noun 位决定"
-- **落点**：`tests/issue7_e2e_increment.rs` → `dchc_code_does_not_scope_the_regeneration`
+- **落点**：~~`tests/issue7_e2e_increment.rs`~~（从未建立）→ ✅ lib：`model_update_plan.rs` tests `dchc_code_does_not_scope_the_regeneration`
 
 ## 6. L4 —— 对账报告（P1，不是断言型）
 
-### C4-1 三向对账：`significant` 位 vs 我们的名单 · 覆盖 R9
+### C4-1 三向对账：`significant` 位 vs 我们的名单 · 覆盖 R9 ✅ 已落（2026-11-16）
 
 - **形式**：`#[ignore]` 的报告型测试，`--nocapture` 打印，产出 Markdown
 - **三方**：core `significant` 为真的 noun 集合 ⟷ `DEFAULT_DELIVERY_UNIT_TYPES` ⟷
@@ -340,13 +344,13 @@ let tree = TestTree::build(&[
   3. **core unknown 的**——保守取真
   4. **双方一致的**——只报数量
 - **验收**：第 2 类逐条给出「是真缺口 / 是我们有意为之」的判词
-- **落点**：`model_impact.rs` → `report_noun_significance_reconciliation`（`#[ignore]`）
+- **落点**：✅ `model_impact.rs` tests → `report_noun_significance_reconciliation`（`#[ignore]`）。首跑：少算仅 `AIDTEX` 一条，判词=有意为之（`significant_over_point` 开关，C1-3b 已盖）
 
-### C4-2 同法对 `primitive` · 覆盖 R9
+### C4-2 同法对 `primitive` · 覆盖 R9 ✅ 已落（2026-11-16）
 
 - **三方**：core 判 primitive 的集合 ⟷ `parse_pdms_db::dict::default_noun_classifier()`
   的 `primitive_nouns()`
-- **落点**：同上 → `report_noun_primitive_reconciliation`（`#[ignore]`）
+- **落点**：✅ `model_impact.rs` tests → `report_noun_primitive_reconciliation`（`#[ignore]`）。首跑：少算 27 条全为 `primitive_b` 专属位——字典旗标按定义只映射位 A，生产判定 `noun_is_primitive`=a∨b 已全盖，判词=口径差非缺口（详 `incr-gen-audit-aux/test-coverage.md` §5）
 
 ### C4-3 差异规模决定 P2 的形状 · 分叉点
 
@@ -361,31 +365,31 @@ let tree = TestTree::build(&[
 | R0-1 取出参不取返回值 | C0-1、C0-2 | ✅ 已落 |
 | R0-2 primitive 不合成 | C0-3 | ✅ 已落 |
 | R1 DESI 库门 | —（`UpdateScope::admits` 已有测试） | ✅ 已覆盖 |
-| R2 XGEOMETRY 门 | C2-1 | ◐ 旧路径执行门已有；文件窗口双端观察已落，执行过滤待正样本 |
+| R2 XGEOMETRY 门 | C2-1 | ✅ 2026-11-16：门开/关两侧断言已落 `model_update_plan.rs`（重建腿不在门内钉明账）；文件窗口双端观察 `window_root_plan.rs` 已落 |
 | R3 `isValid` | —（形状等价，不单独立用例） | ◐ |
 | R4 门顺序 | —（无副作用，不可观测） | ⚪ |
-| R5 丢弃 DCHC 码 | C3-5 | 待写 |
-| R6 `Refresh` 清队列 | C2-4 | ✅ 已落（T3.4） |
+| R5 丢弃 DCHC 码 | C3-5 | ✅ 2026-11-16 lib 已落 `model_update_plan.rs`（HPOS/TPOS/BORE 三档码先钉不同再钉范围相同）；e2e 落点仍欠 |
+| R6 `Refresh` 清队列 | C2-4 | ◐ 旧落点 `model_update_pending.rs` 已退役；新架构等价语义（intent 吞并、dbnum 限定）已落 `batch_queue.rs` 三条（2026-11-16） |
 | R7 新建并进 ID 清单 | —（不可比） | ⚪ |
 | R8 重入保护 | —（不可比） | ⚪ |
-| R9 位表判据 | C1-1、C1-2、C1-3、C1-3b、C4-1、C4-2 | ◐ direct 枚举与旧路径 `significant_over_point` 已接；C1-1/2/3/3b ✅（2026-09-06）；开关默认关，默认开的前置就是这四条绿 |
-| R10 块内成员清理 | C3-2 | ◐ 参考模型侧两条已落，我方侧待 live |
+| R9 位表判据 | C1-1、C1-2、C1-3、C1-3b、C4-1、C4-2 | ✅ C1-1/2/3/3b（2026-09-06）+ C4-1/C4-2 对账报告（2026-11-16，少算落判见 `test-coverage.md` §5）；开关默认关，默认开的前置就是这四条绿 |
+| R10 块内成员清理 | C3-2 | ◐ 参考模型侧两条已落；我方侧 lib 已落 `model_db_adapter.rs`（2026-11-16），live/e2e 仍欠 |
 | R11 三个 SearchMode | C1-4、C1-5 | ✅ 已落 |
 | R12 primitive 上卷 | C1-1 | ◐ 参考模型侧已落，我方侧待 P0 |
 | R13 双假丢弃 | C1-6 | ◐ core 侧全量已落；我方 1272 项第一批门与真实窗口基准已落，223 项待评审 |
 | R14 含自身无深度限 | C1-1 | ◐ 同 R12 |
-| R15 删除不上卷 | C2-3（★0906 改写为「删行效果等价」，同时覆盖 R19 / R24 的「删除不吸收」） | ◐ 同 R12 |
+| R15 删除不上卷 | C2-3（★0906 改写为「删行效果等价」，同时覆盖 R19 / R24 的「删除不吸收」） | ✅ lib 已落 `helper.rs`（2026-11-16，双库终态行集合对拍） |
 | R16 死代码 | —（不实现） | ⚪ |
-| R17–R20 去重 | C1-9、C1-10、C2-2 | ✅ C1-9 / C1-10 已落；C2-2 随 T3.3 |
+| R17–R20 去重 | C1-9、C1-10、C2-2 | ✅ C1-9 / C1-10 已落；C2-2 lib 已落 `model_update_plan.rs`（2026-11-16，1×EQUI+1000×NOZZ→1×RegenRoot） |
 | R21 祖先标记 | C1-7、C1-8 | ✅ 已落 · **本轮最值钱的一条** |
-| R22 缺失图元回收 | C3-1 | ✅ 按根对账、回执完整性、完整空投影、嵌套根及 RocksDB testbed 真库删除均已验证 |
-| R23 清单不活跃 | C3-4 | ✅ 静态构造函数取证已结案；我方按前置条件失败处理，不移植全删除语义 |
-| R24 state 2 双消费者 | C1-8、C3-3 | ◐ C1-8 已落，R24 第二个消费者待 T3.1 |
-| R25 擦除双路径 | C3-3 | 待写 |
+| R22 缺失图元回收 | C3-1 | ✅ 按根对账、回执完整性、完整空投影、嵌套根及 RocksDB testbed 真库删除均已验证；C3-1 同名 lib 落点 2026-11-16 补于 `model_db_adapter.rs`，e2e 仍欠 |
+| R23 清单不活跃 | C3-4 | ✅ 静态构造函数取证已结案（取证篇 2026-11-16 落 `docs/evidence/`，原 09-04 引文仓里不存在、已转引整理）；我方按前置条件失败处理，不移植全删除语义 |
+| R24 state 2 双消费者 | C1-8、C3-3 | ◐ C1-8 已落；C3-3 双路径擦除 lib 已落 `model_db_adapter.rs`（2026-11-16） |
+| R25 擦除双路径 | C3-3 | ✅ lib 已落 `model_db_adapter.rs`（2026-11-16，记录级擦除不动 inst_geo/tubi_relate） |
 | R26 `Exists` 递归 | —（core 内部存储，不移植） | ⚪ |
 | R27 三遍顺序 | —（不可比） | ⚪ |
-| R28 目标消失不空跑 | C2-5 | ✅ direct 根来自 target 枚举；兼容路径保留终态存活复核 |
-| R29 `Finish` 清队列 | C2-4 | ◐ 与 R6 同一条实现；`Update` 收尾侧未单独立用例 |
+| R28 目标消失不空跑 | C2-5 | ✅ direct 根来自 target 枚举；兼容路径保留终态存活复核；`reconcile_plan_with_live_set` 三处断言已落 `increment_pipeline.rs`（2026-11-16） |
+| R29 `Finish` 清队列 | C2-4 | ◐ 与 R6 同一条实现；`Update` 收尾侧未单独立用例（旧落点退役情况同 R6） |
 
 > **◐ 的统一含义**：core 侧的规则已经在 `core3d_reference.rs` 里钉住了，
 > 缺的是**我方生产路径**那一半——它要么等 P0 的位表，要么等 live 机器。
@@ -405,11 +409,13 @@ let tree = TestTree::build(&[
 
 1. ~~**C1-1、C1-2、C1-3**~~ ✅ **已完成（2026-09-06 晚，W1.2）**，连同 C1-3b「恰好只差 AIDTEX」。
    T2b 判据已换成 `core_significant_bit == Some(true)`；开关仍默认关。
-2. **C2-1**（R2 XGEOMETRY 门）——双端观察已经进入文件窗口规划器；取得稳定正样本后再灰度开启
-   工作项过滤与凭证推进。
-3. **C4-1 / C4-2 对账**——补齐 direct 与兼容路径的 live 输出对账。
-4. **C3-1 / C3-2 / C3-3**——需要 live；优先验证真库孤儿行删除和图元替换顺序。
-   C3-1 开工前先补 C3-4 的 live 取证。
+2. ~~**C2-1**（R2 XGEOMETRY 门）~~ ✅ **2026-11-16 lib 已落**：门开/关两侧断言；
+   重建腿不在门内钉成明账，升级时把该断言翻成「不排」即可。
+3. ~~**C4-1 / C4-2 对账**~~ ✅ **2026-11-16 lib 已落**：两条 `#[ignore]` 报告，首跑落判
+   见 `docs/specs/incr-gen-audit-aux/test-coverage.md` §5（0 真缺口 + 1 有意豁免 + 27 口径差）。
+4. **C3-1 / C3-2 / C3-3**——lib 语义层已落 `model_db_adapter.rs`（2026-11-16）；
+   走完生成器再证孤儿行的 live/e2e 仍欠，优先验证真库孤儿行删除和图元替换顺序。
+   ~~C3-1 开工前先补 C3-4 的 live 取证~~ C3-4 取证篇已落（静态判死，无需 live）。
 
 ### 2026-09-06 新增自动验收
 

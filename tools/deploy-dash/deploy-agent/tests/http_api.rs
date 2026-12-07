@@ -421,12 +421,42 @@ async fn logs_after_next_reset_wait_and_redaction() {
     assert_eq!((r.from, r.next), (11, 11));
     assert_eq!(r.lines[0].level, LogLevel::Warn);
 
-    // 隐去：含口令字样的整行换掉，原文不过网
+    // 隐去：含口令字样的整行换掉，原文不过网；但「密码本」日志不能被误伤
+    script.push(lines(
+        LogSourceName::RsServer,
+        [
+            "[2026-11-27 16:00:00] WARN [startup] 加载布置密码本映射表失败".to_string(),
+            "连接参数 v_password = fake-secret-value".to_string(),
+        ],
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let r = get(addr, "/v1/logs?source=rs_server&after=0").await;
+    assert!(!r.body.contains("fake-secret-value"));
+    let rs_lines = r.json::<proto::LogsResponse>().lines;
+    assert!(rs_lines[0].text.contains("密码本"), "密码本日志不应被误隐去: {:?}", rs_lines[0].text);
+    assert!(rs_lines[1].text.contains("已隐去"));
+
     script.push(lines(LogSourceName::Backend, ["连接参数 v_password = fake-secret-value".to_string()]));
     tokio::time::sleep(Duration::from_millis(150)).await;
     let r = get(addr, "/v1/logs?source=backend&after=11").await;
     assert!(!r.body.contains("fake-secret-value"));
     assert!(r.json::<proto::LogsResponse>().lines[0].text.contains("已隐去"));
+
+    // 「密码本」不能被当成「密码」误脱敏；但同一行含真实口令关键字仍必须整行隐去
+    script.push(lines(
+        LogSourceName::RsServer,
+        [
+            "已加载电缆密码本 (2 条)".to_string(),
+            "已加载密码本，连接参数 v_password = fake-secret".to_string(),
+        ],
+    ));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let rs_logs = get(addr, "/v1/logs?source=rs_server&after=2").await;
+    let rs_parsed: proto::LogsResponse = rs_logs.json();
+    assert_eq!(rs_parsed.lines.len(), 2);
+    assert_eq!(rs_parsed.lines[0].text, "已加载电缆密码本 (2 条)");
+    assert!(!rs_logs.body.contains("fake-secret"));
+    assert!(rs_parsed.lines[1].text.contains("已隐去"));
 
     // 环满 5,000 行：老游标 → reset，从最老的给起，报告丢了几行
     script.push(lines(LogSourceName::Database, (1..=5010).map(|i| format!("db {i}"))));
@@ -602,6 +632,25 @@ async fn rejected_job_notices_and_refresh() {
 /// 包真实驱动的适配器：不能单独停一个服务。
 struct NoStopBackend(Script);
 
+/// `--watch` 只看驱动：不起停、不改配置、不开关队列。
+struct ReadOnlyBackend(Script);
+
+impl AgentBackend for ReadOnlyBackend {
+    fn start(&mut self, sink: EventSink) {
+        *self.0.sink.lock().unwrap() = Some(sink);
+    }
+    fn send(&self, cmd: BackendCommand) {
+        self.0.sent.lock().unwrap().push(cmd);
+    }
+    fn shutdown(&mut self) {}
+    fn label(&self) -> &'static str {
+        "单测脚本（只看）"
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+}
+
 impl AgentBackend for NoStopBackend {
     fn start(&mut self, sink: EventSink) {
         *self.0.sink.lock().unwrap() = Some(sink);
@@ -720,7 +769,9 @@ async fn config_configure_and_fs_probe() {
     let f: proto::FsProbe = probe(root.join("没有这个目录").display().to_string()).await.json();
     assert!(!f.exists);
     assert_eq!(probe("relative\\dir".into()).await.status, 400);
-    assert_eq!(probe("\\\\server\\share".into()).await.status, 400);
+    assert_eq!(probe("\\\\server".into()).await.status, 400);
+    assert_eq!(probe("\\\\?\\C:\\x".into()).await.status, 400);
+    assert_eq!(probe("\\\\.\\COM1".into()).await.status, 400);
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1254,6 +1305,83 @@ async fn mock_rebuild_rooms_reports_stages_and_ready_counts() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// ADR-108：`reinit_meta` 要确认、`dbnums` 可不给；`GET /v1/project` 与元素页在模拟站点上走得通；
+/// 免令牌模式下状态表能看、元素明细要令牌。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_meta_is_a_confirmed_job_and_project_elements_need_a_token() {
+    let root = temp_root("project-meta");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"reinit_meta"}"#).await;
+    assert_eq!((r.status, r.error()), (409, "confirm_required".to_string()));
+    assert!(script.sent().is_empty(), "没确认就不交给后端");
+    let r = post(addr, "/v1/jobs", r#"{"kind":"reinit_meta","args":{"dbnums":[]},"confirm":true}"#).await;
+    assert_eq!((r.status, r.error()), (400, "bad_request".to_string()), "{}", r.body);
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"reinit_meta","confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    assert_eq!(script.sent(), vec![BackendCommand::ReinitMeta { dbnums: None }], "不给 dbnums = 全部");
+    finish_script(&script, deploy_agent::JobKind::ReinitMeta);
+    assert_eq!(wait_job(addr, id, 5).await.job.exit_code, Some(0));
+
+    let r = post(addr, "/v1/jobs", r#"{"kind":"reinit_meta","args":{"dbnums":[8191]},"confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    assert_eq!(script.sent().last().cloned(), Some(BackendCommand::ReinitMeta { dbnums: Some(vec![8191]) }));
+    finish_script(&script, deploy_agent::JobKind::ReinitMeta);
+    assert_eq!(wait_job(addr, id, 5).await.job.exit_code, Some(0));
+    h.shutdown().await;
+
+    let mut cfg = test_config(&root);
+    cfg.no_auth = true;
+    let h = start_mock_with(cfg, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+    let meta = call(addr, "GET", "/v1/project", None, None, None).await;
+    assert_eq!(meta.status, 200, "免令牌模式下状态表能看：{}", meta.body);
+    let meta: proto::ProjectMeta = meta.json();
+    assert_eq!(meta.state, proto::project_state::OK);
+    assert!(meta.libraries.iter().any(|l| l.db_type == "SYST"));
+    assert_eq!(call(addr, "GET", "/v1/project/elements?dbnum=8191&noun=USER", None, None, None).await.status, 401, "元素明细免令牌也要令牌");
+    let page: proto::MetaElementPage = get(addr, "/v1/project/elements?dbnum=8191&noun=USER&limit=2").await.json();
+    assert_eq!((page.state.as_str(), page.total, page.items.len()), ("ok", 4, 2));
+    assert_eq!(page.redacted, ["PASEXT", "PASS"]);
+    assert_eq!(get(addr, "/v1/project/elements").await.status, 400, "要给 dbnum");
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 名称口径（`GET /v1/name-diff`，gen-model ADR-098）：`caps` 里有 `name_diff`；模拟站点给协议样例；
+/// 参数不对回 400（不去问后端）；只认 GET。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn name_diff_is_a_read_only_forward_that_validates_its_query() {
+    let root = temp_root("name-diff");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+
+    let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    assert!(info.caps.iter().any(|c| c == "name_diff"), "{:?}", info.caps);
+
+    for path in ["/v1/name-diff?dbnum=8000&from=788&b=788", "/v1/name-diff?dbnum=8000&a=787&b=788&category=modified", "/v1/name-diff?dbnum=8000"] {
+        let r = get(addr, path).await;
+        assert_eq!(r.status, 200, "{path}：{}", r.body);
+        let view: proto::NameDiffView = r.json();
+        assert_eq!(view.state, proto::project_state::OK, "{path}");
+        let report = view.report.expect("模拟站点带样例");
+        assert_eq!(report["dbnum"], 8000);
+        assert!(report["rows"].as_array().is_some_and(|rows| !rows.is_empty()), "{path}");
+    }
+    for bad in ["/v1/name-diff", "/v1/name-diff?dbnum=0", "/v1/name-diff?dbnum=8000&a=1", "/v1/name-diff?dbnum=8000&from=1", "/v1/name-diff?dbnum=8000&a=1&from=2&b=3"] {
+        let r = get(addr, bad).await;
+        assert_eq!((r.status, r.error()), (400, "bad_request".to_string()), "{bad}：{}", r.body);
+    }
+    assert_eq!(post(addr, "/v1/name-diff?dbnum=8000", "{}").await.status, 405, "只认 GET");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 1. 未授权的大请求体在读完请求头后立刻回 401（不等对方发完 8 MiB 体）；
 /// 2. 免令牌模式下 `/v1/fs/probe` 仍要求令牌，且配置了 `browse_roots` 时越界路径回 403；
 /// 3. 单服务热升级/回滚纳入全局 `JobTable` 互斥，另一个任务在跑时回 409 `busy`。
@@ -1721,6 +1849,368 @@ async fn rooms_11_every_kind_of_result_arrives_unchanged() {
     let down = read_rooms(addr, &script, "/v1/rooms?fresh=1", cases[0].clone()).await;
     assert_eq!(down.read.owed_dbnums, None);
 
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 账号密码登录（默认 admin / admin）、会话令牌、退出注销与修改密码。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_login_logout_and_password_change_work() {
+    let root = temp_root("auth-login");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+
+    // 1. 错密码登录 -> 401
+    let bad = call(addr, "POST", "/v1/auth/login", None, Some(r#"{"username":"admin","password":"wrong"}"#), None).await;
+    assert_eq!(bad.status, 401);
+
+    // 2. 默认 admin / admin 登录 -> 200 并拿到会话令牌
+    let ok = call(addr, "POST", "/v1/auth/login", None, Some(r#"{"username":"admin","password":"admin"}"#), None).await;
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    let login_res: proto::LoginResponse = ok.json();
+    assert_eq!(login_res.username, "admin");
+    assert!(login_res.token.starts_with("sess1."));
+
+    // 3. 用拿到的会话令牌访问 /v1/auth/me 和 /v1/info
+    let me = call(addr, "GET", "/v1/auth/me", Some(&login_res.token), None, None).await;
+    assert_eq!(me.status, 200, "{}", me.body);
+    assert_eq!(me.json::<proto::AuthMeResponse>().username, "admin");
+    let info = call(addr, "GET", "/v1/info", Some(&login_res.token), None, None).await;
+    assert_eq!(info.status, 200, "{}", info.body);
+
+    // 4. 修改密码 -> 旧密码失效，新密码可登录
+    let chg = call(addr, "PUT", "/v1/auth/password", Some(&login_res.token), Some(r#"{"current_password":"admin","new_password":"newpass123"}"#), None).await;
+    assert_eq!(chg.status, 200, "{}", chg.body);
+    let old_try = call(addr, "POST", "/v1/auth/login", None, Some(r#"{"username":"admin","password":"admin"}"#), None).await;
+    assert_eq!(old_try.status, 401);
+    let new_try = call(addr, "POST", "/v1/auth/login", None, Some(r#"{"username":"admin","password":"newpass123"}"#), None).await;
+    assert_eq!(new_try.status, 200, "{}", new_try.body);
+
+    // 5. 退出登录后该会话令牌立即失效
+    let out = call(addr, "POST", "/v1/auth/logout", Some(&login_res.token), Some("{}"), None).await;
+    assert_eq!(out.status, 200);
+    let after_logout = call(addr, "GET", "/v1/info", Some(&login_res.token), None, None).await;
+    assert_eq!(after_logout.status, 401);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 真实模式不收按库预览 / 单次增量：立刻 501，不占任务槽，随后的 doctor 不会 409。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_backend_rejects_preview_and_incremental_without_occupying_the_slot() {
+    let root = temp_root("no-preview");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+    for kind in ["preview_update", "incremental_update"] {
+        let t0 = Instant::now();
+        let body = format!(r#"{{"kind":"{kind}","args":{{"dbnums":[7997]}}}}"#);
+        let r = post(addr, "/v1/jobs", &body).await;
+        assert!(t0.elapsed() < Duration::from_secs(3), "{kind} 不应干等：{:?}", t0.elapsed());
+        assert_eq!(r.status, 501, "{kind}: {}", r.body);
+        let e: proto::ErrorBody = r.json();
+        assert_eq!(e.error, "not_supported");
+        assert!(e.message.contains("真实模式下不支持"), "{}", e.message);
+    }
+    assert!(script.sent().is_empty(), "拒单不能交给后端：{:?}", script.sent());
+    let r = post(addr, "/v1/jobs", r#"{"kind":"doctor"}"#).await;
+    assert_eq!(r.status, 202, "预览任务不应占住唯一槽位：{}", r.body);
+    assert_eq!(script.sent(), vec![BackendCommand::Doctor]);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 只看驱动：提交任务和开关增量同步都立刻 501，不挂 20 秒或 120 秒，也不建任务。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_backend_rejects_jobs_and_queue_switch_immediately() {
+    let root = temp_root("readonly");
+    let script = Script::default();
+    let h = start_agent(test_config(&root), Box::new(ReadOnlyBackend(script.clone()))).await.unwrap();
+    script.push(BackendEvent::Snapshot(Box::new(stack_state(true))));
+    wait_ready(h.local_addr()).await;
+    let addr = h.local_addr();
+
+    let t0 = Instant::now();
+    let r = post(addr, "/v1/jobs", r#"{"kind":"up","confirm":true}"#).await;
+    assert!(t0.elapsed() < Duration::from_secs(3), "只看拒单不应干等 120 秒：{:?}", t0.elapsed());
+    assert_eq!(r.status, 501, "{}", r.body);
+    let e: proto::ErrorBody = r.json();
+    assert_eq!(e.error, "not_supported");
+    assert!(e.message.contains("只看"), "{}", e.message);
+
+    let t0 = Instant::now();
+    let r = post(addr, "/v1/queue/pause", "").await;
+    assert!(t0.elapsed() < Duration::from_secs(3), "只看开关队列不应干等 20 秒：{:?}", t0.elapsed());
+    assert_eq!(r.status, 501, "{}", r.body);
+    let e: proto::ErrorBody = r.json();
+    assert_eq!(e.error, "not_supported");
+    assert!(e.message.contains("不支持开关增量同步"), "{}", e.message);
+    assert!(script.sent().is_empty(), "只看模式不应把命令交给驱动：{:?}", script.sent());
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let s: proto::StatusSnapshot = get(addr, "/v1/status").await.json();
+    assert!(s.job.is_none(), "只看拒单不应建任务");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ───────────────────────── 数据管理（ADR-109） ─────────────────────────
+
+fn db_count(body: &str) -> u64 {
+    serde_json::from_str::<proto::DbCount>(body).unwrap().count.unwrap()
+}
+
+/// 模拟站点的样例库：表清单、过滤排序分页、单条、只读查询（写语句不生效）、语法错误的位置、写要 confirm、写真改、都进审计。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_endpoints_browse_query_and_write_on_a_mock_site() {
+    let root = temp_root("db-mock");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+
+    let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    assert_eq!(info.lan_ips, ["192.0.2.10"], "模拟站点 /v1/info 报固定文档地址 (#404)");
+    assert!(info.caps.iter().any(|c| c == proto::CAP_DB) && info.caps.iter().any(|c| c == proto::CAP_DB_WRITE), "{:?}", info.caps);
+    let db: proto::DbInfo = get(addr, "/v1/db/info").await.json();
+    assert_eq!((db.state.as_str(), db.tables, db.viewer_ready, db.write_allowed), (proto::db_state::OK, 5, true, true));
+
+    let tables: proto::DbTables = get(addr, "/v1/db/tables").await.json();
+    let names: Vec<&str> = tables.tables.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["pe", "pe_owner", "pe_stats", "TEAM", "USER"]);
+    let table: proto::DbTableInfo = get(addr, "/v1/db/table?name=pe").await.json();
+    assert_eq!((table.fields.len(), table.indexes.len()), (2, 1));
+
+    let page: proto::DbRecordsPage = get(addr, "/v1/db/records?table=pe&limit=10&order=dbnum&dir=desc&filter=noun%20%3D%20%22SITE%22").await.json();
+    assert_eq!((page.rows.len(), page.has_more, page.sorted), (8, false, true));
+    assert!(page.rows.iter().all(|r| r["noun"] == "SITE"));
+    assert_eq!(page.rows[0]["dbnum"], 8000, "按 dbnum 降序");
+    let first: proto::DbRecordsPage = get(addr, "/v1/db/records?table=pe&limit=2").await.json();
+    assert!(first.has_more);
+    assert_eq!(first.rows[0]["id"]["q"], "pe:13292_0");
+    assert_eq!(db_count(&get(addr, "/v1/db/count?table=pe").await.body), 37);
+
+    let rec: proto::DbRecord = get(addr, "/v1/db/record?id=pe:13292_1").await.json();
+    assert_eq!(rec.record.unwrap()["owner"]["q"], "pe:13292_0");
+    let missing: proto::DbRecord = get(addr, "/v1/db/record?id=pe:nothing").await.json();
+    assert_eq!((missing.state.as_str(), missing.record), (proto::db_state::OK, None));
+    let bad: proto::DbRecord = get(addr, "/v1/db/record?id=nope").await.json();
+    assert_eq!(bad.state, proto::db_state::ERROR);
+
+    let parse: proto::DbQueryResult = post(addr, "/v1/db/query", r#"{"sql":"RETURN 1;\nSELEC nope;"}"#).await.json();
+    assert_eq!((parse.state.as_str(), parse.error_line, parse.error_column), (proto::db_state::PARSE_ERROR, Some(2), Some(1)));
+    let read: proto::DbQueryResult = post(addr, "/v1/db/query", r#"{"sql":"DELETE pe:13292_0; DEFINE TABLE sneaky; INFO FOR DB"}"#).await.json();
+    assert_eq!((read.state.as_str(), read.mode.as_str(), read.statements.len()), (proto::db_state::OK, proto::db_mode::READ, 3));
+    assert_eq!((read.statements[0].status.as_str(), read.statements[0].rows), ("OK", Some(0)));
+    assert_eq!(read.statements[1].status, "ERR", "只读账号下定义类报权限错");
+    assert_eq!(db_count(&get(addr, "/v1/db/count?table=pe").await.body), 37, "只读下写语句不生效");
+
+    let r = post(addr, "/v1/db/write", r#"{"sql":"DELETE pe:13292_0;"}"#).await;
+    assert_eq!((r.status, r.error()), (409, "confirm_required".to_string()));
+    let w: proto::DbQueryResult = post(addr, "/v1/db/write", r#"{"sql":"DELETE pe:13292_0;","confirm":true}"#).await.json();
+    assert_eq!((w.state.as_str(), w.mode.as_str()), (proto::db_state::OK, proto::db_mode::WRITE));
+    assert_eq!(db_count(&get(addr, "/v1/db/count?table=pe").await.body), 36, "写模式真改了");
+
+    let audit = std::fs::read_to_string(root.join("logs").join("gui").join("agent-audit.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = audit.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let actions: Vec<(&str, &str)> = rows.iter().filter(|r| r["action"].as_str().is_some_and(|a| a.starts_with("db."))).map(|r| (r["action"].as_str().unwrap(), r["result"].as_str().unwrap())).collect();
+    assert_eq!(actions, [("db.query", "parse_error"), ("db.query", "ok"), ("db.write", "confirm_required"), ("db.write", "ok")]);
+    let last = rows.iter().rev().find(|r| r["action"] == "db.write").unwrap();
+    assert_eq!((last["args"]["sql"].as_str(), last["confirm"].as_bool()), (Some("DELETE pe:13292_0;"), Some(true)));
+
+    // E3D 口令属性（PASS / PASEXT / LCKPSW）写模式审计必须整行隐去（#403）
+    for sql in [
+        "UPDATE USER:1 SET PASS = 'raw-pass-secret-1';",
+        "UPDATE USER:1 SET PASEXT = 'raw-pasext-secret-2';",
+        "UPDATE USWL:1 SET LCKPSW = 'raw-lckpsw-secret-3';",
+    ] {
+        let _ = post(addr, "/v1/db/write", &serde_json::json!({ "sql": sql, "confirm": true }).to_string()).await;
+    }
+    let audit_after = std::fs::read_to_string(root.join("logs").join("gui").join("agent-audit.jsonl")).unwrap();
+    for secret in ["raw-pass-secret-1", "raw-pasext-secret-2", "raw-lckpsw-secret-3"] {
+        assert!(!audit_after.contains(secret), "审计不应泄露口令原文 {secret}：{audit_after}");
+    }
+    let rows_after: Vec<serde_json::Value> = audit_after.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let tail_writes: Vec<&str> = rows_after
+        .iter()
+        .rev()
+        .filter(|r| r["action"] == "db.write")
+        .take(3)
+        .filter_map(|r| r["args"]["sql"].as_str())
+        .collect();
+    assert_eq!(tail_writes.len(), 3);
+    assert!(tail_writes.iter().all(|s| *s == "（这一行可能含账号信息，已隐去）"), "{tail_writes:?}");
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 免令牌模式下 `/v1/db/*` 照旧要令牌；`db_write = false` 时不报写的能力、写接口 403；参数与方法不对的回 4xx。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_endpoints_need_a_token_even_when_open_and_write_can_be_turned_off() {
+    let root = temp_root("db-noauth");
+    let mut cfg = test_config(&root);
+    cfg.no_auth = true;
+    cfg.db_write = false;
+    let h = start_mock_with(cfg, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+
+    for path in ["/v1/db/info", "/v1/db/tables", "/v1/db/records?table=pe", "//v1//db//count?table=pe"] {
+        assert_eq!(call(addr, "GET", path, None, None, None).await.status, 401, "{path} 不带令牌");
+    }
+    let info: proto::AgentInfo = call(addr, "GET", "/v1/info", None, None, None).await.json();
+    assert!(info.caps.iter().any(|c| c == proto::CAP_DB) && !info.caps.iter().any(|c| c == proto::CAP_DB_WRITE), "{:?}", info.caps);
+    let db: proto::DbInfo = get(addr, "/v1/db/info").await.json();
+    assert!(!db.write_allowed);
+
+    let r = post(addr, "/v1/db/write", r#"{"sql":"DELETE pe:13292_0;","confirm":true}"#).await;
+    assert_eq!((r.status, r.error()), (403, "db_write_disabled".to_string()));
+    assert_eq!(db_count(&get(addr, "/v1/db/count?table=pe").await.body), 37);
+
+    assert_eq!(get(addr, "/v1/db/records").await.status, 400, "没给表名");
+    assert_eq!(get(addr, "/v1/db/records?table=pe&dir=sideways").await.status, 400);
+    assert_eq!(post(addr, "/v1/db/query", r#"{"sql":"   "}"#).await.status, 400, "空语句");
+    let r = call(addr, "PUT", "/v1/db/query", Some(TOKEN), Some("{}"), None).await;
+    assert_eq!((r.status, r.header("Allow")), (405, Some("POST")));
+    assert_eq!(get(addr, "/v1/db/nothing").await.status, 404);
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 真站点：没配置好、库没在跑都以 HTTP 200 + state 说清，不当成代理的错误。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn db_endpoints_on_a_real_site_say_not_configured_and_db_down() {
+    let root = temp_root("db-real");
+    let (h, _script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+    let db: proto::DbInfo = get(addr, "/v1/db/info").await.json();
+    assert_eq!(db.state, proto::db_state::NOT_CONFIGURED, "{}", db.reason);
+
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    std::fs::write(root.join("stack.toml"), format!("[database]\nport = {free}\n")).unwrap();
+    std::fs::create_dir_all(root.join("work").join("backend")).unwrap();
+    std::fs::write(root.join("work").join("backend").join("DbOption.toml"), "surreal_ns = 1516\nproject_name = \"AMS\"\nv_user = \"root\"\nv_password = \"pw-in-test\"\n").unwrap();
+    let r = get(addr, "/v1/db/info").await;
+    let db: proto::DbInfo = r.json();
+    assert_eq!((db.state.as_str(), db.ns.as_str(), db.db.as_str()), (proto::db_state::DB_DOWN, "1516", "AMS"), "{}", db.reason);
+    assert!(!r.body.contains("pw-in-test"), "口令不进答复");
+    let q: proto::DbQueryResult = post(addr, "/v1/db/query", r#"{"sql":"INFO FOR DB;"}"#).await.json();
+    assert_eq!(q.state, proto::db_state::DB_DOWN);
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_check_overview_serves_mock_get_and_rejects_bad_methods_or_paths() {
+    let root = temp_root("rule-check-http");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+
+    let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    assert!(info.caps.iter().any(|c| c == proto::CAP_RULE_CHECK), "{:?}", info.caps);
+
+    let r = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let reply: proto::RuleCheckOverviewReply = r.json();
+    assert_eq!((reply.ready_engines, reply.total_engines, reply.total_rules), (4, 4, 8));
+    assert!(!reply.rules.is_empty());
+    assert_eq!(reply.config.state, proto::RuleCheckConfigState::Loaded);
+
+    let r_site = get(addr, "/v1/sites/AvevaMarineSample/rule-check/overview").await;
+    assert_eq!(r_site.status, 200, "{}", r_site.body);
+
+    let r405 = post(addr, proto::paths::RULE_CHECK_OVERVIEW, "{}").await;
+    assert_eq!((r405.status, r405.header("Allow")), (405, Some("GET")));
+
+    let r404 = get(addr, "/v1/rule-check/unknown").await;
+    assert_eq!(r404.status, 404);
+
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_check_overview_real_site_respects_first_run_offline_and_live_backend() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+
+    let root = temp_root("rule-check-real");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+
+    // 1) 未配置（first_run=true，即使带默认 8022 端口行）：Disabled，不盲探端口
+    let mut snap = stack_state(false);
+    snap.first_run = true;
+    script.push(BackendEvent::Snapshot(Box::new(snap)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let r1: proto::RuleCheckOverviewReply = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await.json();
+    assert!(!r1.backend_enabled);
+    assert!(!r1.backend_reachable);
+    assert!(r1.engines.iter().all(|e| e.state == proto::RuleCheckEngineState::Disabled));
+    assert_eq!(r1.config.backend_supports_config, None);
+
+    // 2) 已配置但后端 Stopped（端口被外来监听器占着时也绝不探测）
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let be_port = listener.local_addr().unwrap().port();
+    let touched = Arc::new(AtomicBool::new(false));
+    let mode_closure = Arc::new(AtomicBool::new(false));
+    let touched_srv = touched.clone();
+    let mode_srv = mode_closure.clone();
+    let srv_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            touched_srv.store(true, Ordering::SeqCst);
+            let closure = mode_srv.load(Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let body = match (closure, path) {
+                    (false, "/api/v1/rule-check/rules") => r#"[{"id":"layout-001","issue":178,"discipline":"布置","title":"净距","requirement":">=100","threshold_mm":100.0,"unit":"mm"}]"#,
+                    (true, "/api/v1/rule-check/rules") => r#"[{"id":"layout-001","issue":178,"discipline":"布置","title":"净距","requirement":">=100","threshold_mm":100.0,"unit":"mm","precise_refinable":true}]"#,
+                    _ => "[]",
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    std::fs::write(root.join("stack.toml"), format!("[backend]\nport = {be_port}\n")).unwrap();
+    std::fs::create_dir_all(root.join("work").join("backend")).unwrap();
+    std::fs::write(root.join("work").join("backend").join("rule_check.toml"), "[rooms]\ndoor_search_margin_mm = 550\n").unwrap();
+    let mut down_snap = stack_state(false);
+    down_snap.services[1].port = be_port;
+    script.push(BackendEvent::Snapshot(Box::new(down_snap)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let r2: proto::RuleCheckOverviewReply = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await.json();
+    assert!(r2.backend_enabled);
+    assert!(!r2.backend_reachable);
+    assert!(!touched.load(Ordering::SeqCst), "后端未 Ok 时不得打开测试监听端口");
+    assert!(r2.engines.iter().all(|e| e.state == proto::RuleCheckEngineState::Offline));
+    assert_eq!(r2.config.state, proto::RuleCheckConfigState::Loaded);
+    assert_eq!(r2.config.backend_supports_config, None);
+    assert_eq!(r2.config.rooms_summary.as_ref().and_then(|r| r.door_search_margin_mm), Some(550.0));
+
+    // 3) 后端 Ok：先模拟旧版目录（无 precise_refinable/relation）→ false，再切到 closure 版 → true
+    let mut ok_snap = stack_state(true);
+    ok_snap.services[1].port = be_port;
+    script.push(BackendEvent::Snapshot(Box::new(ok_snap)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let r3: proto::RuleCheckOverviewReply = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await.json();
+    assert!(r3.backend_reachable);
+    assert_eq!(r3.ready_engines, 4);
+    assert_eq!(r3.config.backend_supports_config, Some(false));
+
+    mode_closure.store(true, Ordering::SeqCst);
+    let r4: proto::RuleCheckOverviewReply = get(addr, proto::paths::RULE_CHECK_OVERVIEW).await.json();
+    assert_eq!(r4.config.backend_supports_config, Some(true));
+
+    srv_handle.abort();
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

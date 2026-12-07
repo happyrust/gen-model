@@ -161,7 +161,7 @@ impl DashApp {
                             .w_full()
                             .gap_2()
                             .items_start()
-                            .child(div().flex_1().child(self.field(t, "db_host", "数据库地址", Some("本机填 127.0.0.1；远程库填目标 IP"), Input::new(&self.form.db_host).disabled(locked).into_any_element())))
+                            .child(div().flex_1().child(self.field(t, "db_host", "数据库地址", Some("默认本机 IP；远程库填目标 IP"), Input::new(&self.form.db_host).disabled(locked).into_any_element())))
                             .child(div().w(px(120.)).child(self.field(t, "port_db", "数据库端口", None, Input::new(&self.form.port_db).disabled(locked).into_any_element()))),
                     )
                     .child(
@@ -504,7 +504,7 @@ impl DashApp {
         let links: Vec<(String, String)> = match svc {
             Svc::Frontend => vec![("打开前端网页".into(), urls.frontend.clone())],
             Svc::Backend => vec![("打开后端界面".into(), urls.backend.clone())],
-            Svc::RsServer => vec![("打开 plant-ui 网页版".into(), urls.rs_server.clone())],
+            Svc::RsServer => vec![("打开 plant-ui 网页版".into(), self.rs_server_open_url(&urls.rs_server))],
             _ => Vec::new(),
         }
         .into_iter()
@@ -545,12 +545,18 @@ impl DashApp {
     }
 
     pub(crate) fn jobs_sheet(&self, t: &Tokens, _weak: WeakEntity<DashApp>, _cx: &App) -> AnyElement {
-        let up = self.st.backend_up();
-        let jobs = self.st.backend_jobs.as_ref().filter(|_| up);
+        let jobs = self.st.backend_jobs.as_ref().filter(|_| self.st.backend_jobs_visible());
         let urls = self.st.snapshot.as_ref().map(|s| s.urls.clone()).unwrap_or_default();
         let now_server = self.st.server_now();
         let Some(j) = jobs else {
-            return v_flex().py_6().items_center().child(div().text_sm().text_color(t.muted).child("后端没在跑，没有任务可看。")).into_any_element();
+            let msg = if self.st.backend_no_db() {
+                "后端连不上数据库，暂时读不到队列。"
+            } else if self.st.backend_health_failed() {
+                "后端健康检查未响应，暂时读不到队列。"
+            } else {
+                "后端没在跑，没有任务可看。"
+            };
+            return v_flex().py_6().items_center().child(div().text_sm().text_color(t.muted).child(msg)).into_any_element();
         };
         let rows = v_flex().w_full().children(j.rows.iter().map(|r| {
             let since = now_server.duration_since(r.since).map(format::duration).unwrap_or_default();
@@ -576,6 +582,43 @@ impl DashApp {
                 .child(h_flex().gap_2().text_sm().child(div().font_features(tnum()).child(format!("库 {}", f.dbnum))).child(div().text_xs().text_color(t.muted).font_features(tnum()).child(format::date_clock(f.at))))
                 .child(div().text_sm().text_color(t.bad_text).child(f.message.clone()))
         }));
+        let recent_section = (j.done_24h.is_some() || !j.recent.is_empty()).then(|| {
+            let title = match j.done_24h {
+                Some((ok, _)) => format!("最近完成 · 近 24 小时 {ok} 完成 / {} 失败", j.failure_count_24h()),
+                None => "最近完成".to_string(),
+            };
+            let body = if j.recent.is_empty() {
+                v_flex().py_2().child(div().text_sm().text_color(t.muted).child("近 24 小时没有做完的任务"))
+            } else {
+                v_flex().w_full().children(j.recent.iter().map(|d| {
+                    let meta = match (d.ok, d.ms, d.at) {
+                        (true, Some(ms), Some(at)) => format!("{:.1} s · {}", ms as f64 / 1000.0, format::date_clock(at)),
+                        (true, _, Some(at)) => format::date_clock(at),
+                        (false, _, Some(at)) => format!("失败 · {}", format::date_clock(at)),
+                        (false, _, None) => "失败".to_string(),
+                        _ => String::new(),
+                    };
+                    v_flex()
+                        .py_2()
+                        .gap_0p5()
+                        .border_b_1()
+                        .border_color(t.line)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .text_sm()
+                                .child(div().font_features(tnum()).child(format!("库 {}", d.dbnum)))
+                                .when(!d.intent.is_empty(), |this| this.child(div().text_xs().text_color(t.ink2).child(d.intent.clone())))
+                                .child(div().flex_1())
+                                .child(div().text_xs().text_color(if d.ok { t.muted } else { t.bad_text }).font_features(tnum()).child(meta)),
+                        )
+                        .when(!d.note.is_empty(), |this| {
+                            this.child(div().text_xs().text_color(if d.ok { t.ink2 } else { t.bad_text }).child(d.note.clone()))
+                        })
+                }))
+            };
+            section(t, &title, body)
+        });
         v_flex()
             .id("jobs-sheet-body")
             .size_full()
@@ -583,7 +626,8 @@ impl DashApp {
             .gap_5()
             .pb_6()
             .child(section(t, &format!("在跑 {} · 排队 {} · 积压 {}", j.running(), j.queued(), j.held), rows))
-            .child(section(t, &format!("失败 {} · 近 24 小时", j.failures_24h.len()), failures))
+            .child(section(t, &format!("失败 {} · 近 24 小时", j.failure_count_24h()), failures))
+            .when_some(recent_section, |this, s| this.child(s))
             .when(!urls.ops.trim().is_empty(), |this| {
                 this.child(
                     Link::new("jobs-ops")
@@ -658,7 +702,49 @@ impl DashApp {
         }
 
         let mut rows: Vec<&crate::model::DbnumRow> = self.dbnums.iter().filter(|r| r.db_type.is_empty() || r.db_type == "DESI" || r.db_type == "ISOD").collect();
-        rows.sort_by_key(|r| r.dbnum);
+        let (sort_key, sort_desc) = self.dbnum_sort;
+        rows.sort_by(|a, b| {
+            use crate::app::DbnumSortKey;
+            let ord = match sort_key {
+                DbnumSortKey::Dbnum => a.dbnum.cmp(&b.dbnum),
+                DbnumSortKey::DbType => a.db_type.to_lowercase().cmp(&b.db_type.to_lowercase()),
+                DbnumSortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                DbnumSortKey::Size => a.file_size.cmp(&b.file_size),
+                DbnumSortKey::Model => {
+                    let rank = |r: &crate::model::DbnumRow| -> i64 {
+                        if r.initialized { r.pieces.unwrap_or(0) as i64 } else { -1 }
+                    };
+                    rank(a).cmp(&rank(b))
+                }
+            };
+            let ord = if sort_desc { ord.reverse() } else { ord };
+            ord.then_with(|| a.dbnum.cmp(&b.dbnum))
+        });
+        let sort_hdr = |id: &'static str, label: &'static str, key: crate::app::DbnumSortKey, align_right: bool| {
+            let active = sort_key == key;
+            let text = if active { format!("{label}{}", if sort_desc { " ↓" } else { " ↑" }) } else { label.to_string() };
+            let w = weak.clone();
+            let mut el = div()
+                .id(id)
+                .cursor_pointer()
+                .text_color(if active { t.accent } else { t.muted })
+                .hover(|s| s.text_color(t.ink))
+                .on_click(move |_, _, cx| {
+                    let _ = w.update(cx, |app, cx| {
+                        if app.dbnum_sort.0 == key {
+                            app.dbnum_sort.1 = !app.dbnum_sort.1;
+                        } else {
+                            app.dbnum_sort = (key, false);
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(text);
+            if align_right {
+                el = el.text_right();
+            }
+            el
+        };
         let mut list = v_flex().id("gen-list").w_full().max_h(px(470.)).overflow_y_scroll().border_1().border_color(t.line).rounded(t.radius);
         list = list.child(
             h_flex()
@@ -668,12 +754,11 @@ impl DashApp {
                 .items_center()
                 .bg(t.soft)
                 .text_xs()
-                .text_color(t.muted)
-                .child(div().w(px(104.)).child("库号"))
-                .child(div().w(px(44.)).child("类型"))
-                .child(div().flex_1().child("名字（WORLD 下的根）"))
-                .child(div().w(px(64.)).text_right().child("大小"))
-                .child(div().w(px(96.)).text_right().child("模型")),
+                .child(sort_hdr("gen-sort-dbnum", "库号", crate::app::DbnumSortKey::Dbnum, false).w(px(104.)))
+                .child(sort_hdr("gen-sort-type", "类型", crate::app::DbnumSortKey::DbType, false).w(px(44.)))
+                .child(sort_hdr("gen-sort-name", "名字（WORLD 下的根）", crate::app::DbnumSortKey::Name, false).flex_1())
+                .child(sort_hdr("gen-sort-size", "大小", crate::app::DbnumSortKey::Size, true).w(px(64.)))
+                .child(sort_hdr("gen-sort-model", "模型", crate::app::DbnumSortKey::Model, true).w(px(96.))),
         );
         if rows.is_empty() {
             let msg = if backend_up { "正在读库列表…（后端读完工程才有）" } else { "后端没在跑：先一键启动，起好后这里列出 APS 的库" };
@@ -768,8 +853,11 @@ impl DashApp {
         });
 
         let n = self.picked.len();
+        let uninit_n = self.dbnums.iter().filter(|r| !r.initialized && (r.db_type.is_empty() || r.db_type == "DESI" || r.db_type == "ISOD")).count();
         let w1 = weak.clone();
         let w2 = weak.clone();
+        let w3 = weak.clone();
+        let gate_blocked = hard || (degraded && !self.allow_degraded_rooms);
         let footer = h_flex()
             .w_full()
             .justify_end()
@@ -778,12 +866,23 @@ impl DashApp {
                 let _ = w1.update(cx, |app, cx| app.toggle_generate(false, window, cx));
             }))
             .child(
+                Button::new("gen-start-all")
+                    .outline()
+                    .icon(IconName::Play)
+                    .label(format!("一键初始化全部 ({uninit_n})"))
+                    .accessibility_label(format!("一键初始化全部 {uninit_n} 个设计库"))
+                    .disabled(!enabled || uninit_n == 0 || busy || !backend_up || gate_blocked)
+                    .on_click(move |_, _, cx| {
+                        let _ = w3.update(cx, |app, cx| app.start_generate_all(cx));
+                    }),
+            )
+            .child(
                 Button::new("gen-start")
                     .primary()
                     .icon(IconName::Play)
                     .label(format!("生成 {n} 个库的模型"))
                     .accessibility_label(format!("生成 {n} 个库的模型"))
-                    .disabled(!enabled || n == 0 || busy || !backend_up || hard || (degraded && !self.allow_degraded_rooms))
+                    .disabled(!enabled || n == 0 || busy || !backend_up || gate_blocked)
                     .on_click(move |_, _, cx| {
                         let _ = w2.update(cx, |app, cx| app.start_generate(cx));
                     }),

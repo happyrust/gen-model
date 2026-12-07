@@ -57,7 +57,7 @@ index 7a4b6553..9e11e04d 100644
  dpcsync = { git = "https://gitee.com/happydpc/dpc-sync.git" }
  
  clap = { version = "4.3.5", features = ["derive"] }
-@@ -151,13 +154,15 @@ kicad-parser = { git = "https://github.com/happyrust/occt-rs.git", rev = "1c44c6
+@@ -151,13 +154,15 @@
  #
  # 前提：下面三个目录必须存在，且停在与上面 rev 对应的分支上。
  #
@@ -79,7 +79,7 @@ index 7a4b6553..9e11e04d 100644
  #
  # 打开状态下 Cargo.lock 里这三个包的 `source` 行会消失，所以**不能带着它推 main**。
  # pre-push 守卫（.githooks/pre-push）会挡住，不必靠记性。
-@@ -167,10 +172,10 @@ kicad-parser = { git = "https://github.com/happyrust/occt-rs.git", rev = "1c44c6
+@@ -167,10 +172,10 @@
  # aios_core = { path = "../rs-core-adr017" }
  #
  # [patch."https://github.com/happyrust/old-parse-pdms-db.git"]

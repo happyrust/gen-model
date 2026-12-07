@@ -1,16 +1,9 @@
 //! `/api/v1/spatial/*` 的查询流水线（spec §4.13；计划
 //! `plant3d-web/docs/plans/2026-09-13-spatial-range-query-gen-model-v1-memory-tree-plan.md` §3.2）。
-//!
 //! 候选只来自进程内的 `GLOBAL_AABB_TREE`：拿**读锁**、在锁内只把候选 `collect()` 成一个 `Vec`，
 //! 随即放锁；不取空间串行锁、不写树（写点白名单测试 `tree_write_sites_stay_on_the_audited_whitelist`
 //! 只认三个文件，本文件不在其中）。dbnum / name 这些属性都在锁外补——补属性要回元素记录读盘，
-//! 不该压在树的读锁下拖慢写侧收敛。
-//!
-//! 与 HTTP 解耦：入参是已经拆成字串的 [`RawSpatialQuery`]（解析在 [`SpatialQueryParams::parse`]，
 //! 不依赖 axum 的类型推断，所以 `radius=5000` 这类数字在 `serde(flatten)` 下也不会被 urlencoded 解成
-//! 字串再报错），出参是 serde 结构体，错误是 [`SpatialQueryError`]；`web_service::handlers` 只负责
-//! 身份校验、拿 `DirectTreeService` 与状态码映射。
-//!
 //! 覆盖面（`coverage = "global-tree"`，§5-5 按 (a)）：只有进过全局树的盒——也就是「已经生成过模型」
 //! 的构件——才会成为候选；`ModelMemoryStore`-only（`ProjectionOnly` / memory-only 库）的盒第一版不扫。
 
@@ -90,7 +83,6 @@ impl Shape {
 }
 
 /// 源的取法：缺省拿目标的并集盒（或点），`bran_centerline` 拿 BRAN 的真实中心线走廊
-/// （计划 §3.1）。走廊本身要读 E3D 库，由调用方在树的读锁之外预取，见 [`scan_tree`]。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceMode {
     #[default]
@@ -152,27 +144,7 @@ pub struct SpatialQueryParams {
     pub per_page: usize,
 }
 
-pub(crate) fn parse_flag(name: &str, raw: Option<&str>, default: bool) -> Result<bool, String> {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(default);
-    };
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        other => Err(format!("{name} 只接受 true/false（收到 {other}）")),
-    }
-}
-
-pub(crate) fn parse_f32(name: &str, raw: &str) -> Result<f32, String> {
-    let value: f32 = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("{name} 必须是数字（收到 {raw}）"))?;
-    if !value.is_finite() {
-        return Err(format!("{name} 必须是有限数（收到 {raw}）"));
-    }
-    Ok(value)
-}
+pub(crate) use aios_surface_clearance::{parse_f32, parse_flag};
 
 pub(crate) fn split_csv(raw: Option<&str>) -> impl Iterator<Item = &str> {
     raw.unwrap_or_default()
@@ -402,52 +374,10 @@ impl std::fmt::Display for SpatialQueryError {
     }
 }
 
-/// 候选补属性的来源：生产是 [`DirectTreeService`]，单测用查表实现。`Send + Sync`：`nearby` / `nearby_refnos`
-/// 把它装进 `Arc` 带到阻塞线程上跑后半程（[`assemble_off_runtime`]）。
-pub trait ElementAttributes: Send + Sync {
-    /// Nearest BRAN, independent of configurable delivery unit types.
-    fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
-        self.unit_root_of(refno)
-            .filter(|unit| unit.noun == "BRAN")
-            .map(|unit| unit.refno)
-    }
-    /// 库号：答不出为 `None`（Ref0 非法、或其库不在本 MDB 路由目录）。
-    fn dbnum_of(&self, refno: RefU64) -> Option<u32>;
-    /// `NAME`：没有名字或读不出记录为 `None`。只对本页调（§5-2 按 (a)）。
-    fn name_of(&self, refno: RefU64) -> Option<String>;
-    /// 所属专业（`spec_value`，ADR 0067）：属主链上 SITE 名按规则派生，答不出为 0「其他」。
-    /// 对**全部**候选调（过滤与 facet 计数都要它），生产实现带逐级记忆（`spatial_discipline`）。
-    fn spec_value_of(&self, _refno: RefU64) -> i64 {
-        crate::fast_model::spatial_discipline::SPEC_VALUE_OTHER
-    }
-    /// 所属的最小交付单元（ADR 0068）：属主链上首个 noun 在 `delivery_unit_types` 里的元素；不属任何单元为 `None`。
-    /// 只有树路由对命中调，生产实现带逐级记忆（`spatial_tree_view`）。
-    fn unit_root_of(
-        &self,
-        _refno: RefU64,
-    ) -> Option<crate::fast_model::spatial_tree_view::UnitRoot> {
-        None
-    }
-    /// 这个元素的 noun（`TYPE`，大写）；读不出记录为 `None`。只有树路由 `tubes=1` 对**不在命中里**的直段两端调
-    /// （`spatial_tree_view`，两端多半就是命中、免读），一次记录读。
-    fn noun_of(&self, _refno: RefU64) -> Option<String> {
-        None
-    }
-    /// 任意属性原文（UDA 与普通属性同口：`:Firezone`、`YKSX`、`ZD_FLUID`、`INSU`、`TEMP`、
-    /// `press`、`FUNCTION`、`:NPHSASR`…；规则识别谓词的统一属性口，GitHub #177）。
-    /// 生产实现走 `MdbReadStore::named_attmap`；读不出记录或属性不存在为 `None`。
-    fn attr_string_of(&self, _refno: RefU64, _key: &str) -> Option<String> {
-        None
-    }
-    /// 属主链上首个指定 `noun`（如 `"SITE"` / `"ZONE"` / `"PIPE"`）祖先的 `(refno, name)`；
-    /// 用于规则校验识别 `INSTHB` 站点、`ITUB` 仪表管区、`PIPE` 名称安全列后缀等层级谓词。
-    fn ancestor_of_noun(&self, _refno: RefU64, _noun: &str) -> Option<(RefU64, String)> {
-        None
-    }
-}
+pub use aios_rule_check::{ElementAttributes, aabb_min_distance, walk_ispe_spec_tree};
 
-/// `NamedAttrValue` → 属性原文。标量类给字符串，复合类型（数组/向量）与 `Invalid` 给 `None`——
-/// 调用方把「不是标量」当「读不出」，与属性不存在同一口径。
+/// `NamedAttrValue` → 属性原文。标量类与三维坐标/浮点参数向量格式化为字符串（`POSS`/`POSE`/`ORI`/`PARA` 等），
+/// 其余复合类型与 `Invalid` 给 `None`。
 pub fn named_attr_to_string(value: &aios_core::types::NamedAttrValue) -> Option<String> {
     use aios_core::types::NamedAttrValue::*;
     match value {
@@ -458,28 +388,106 @@ pub fn named_attr_to_string(value: &aios_core::types::NamedAttrValue) -> Option<
         IntegerType(i) => Some(i.to_string()),
         LongType(i) => Some(i.to_string()),
         F32Type(f) if f.is_finite() => Some(f.to_string()),
+        Vec3Type(v) if v.is_finite() => Some(format!("{},{},{}", v.x, v.y, v.z)),
+        F32VecType(xs) if !xs.is_empty() && xs.iter().all(|f| f.is_finite()) => Some(
+            xs.iter()
+                .map(f32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
         BoolType(b) => Some(b.to_string()),
-        RefU64Type(r) => Some(r.to_pdms_str()),
-        RefnoEnumType(r) => Some(r.refno().to_pdms_str()),
+        RefU64Type(r) => {
+            (*r != RefU64(0)).then(|| r.to_pdms_str())
+        }
+        RefnoEnumType(r) => {
+            (r.refno() != RefU64(0)).then(|| r.refno().to_pdms_str())
+        }
         _ => None,
     }
 }
 
+impl DirectTreeService {
+    /// 同一会话指纹（`lineage_epoch > 0`）下按线程缓存最近 512 个元素的 `NamedAttrMap`，
+    /// 避免规则校验对同一构件或父 `BRAN` 连续读取多个属性键（`INSU`/`ISPE`/`TEMP`/`HBOR`/`SPREF`）时重复解码记录。
+    fn cached_named_attmap(&self, refno: RefU64) -> Option<aios_core::NamedAttrMap> {
+        const SLOTS: usize = 512;
+        type SlotEntry = ((usize, u64, RefU64), Option<aios_core::NamedAttrMap>);
+        thread_local! {
+            static TL_ATTMAP: std::cell::RefCell<Vec<Option<SlotEntry>>> =
+                std::cell::RefCell::new(vec![None; SLOTS]);
+        }
+        let epoch = self.lineage_epoch();
+        if epoch == 0 {
+            return self.tree_store().named_attmap(refno).ok();
+        }
+        let svc_id = std::ptr::from_ref(self) as usize;
+        let idx = ((refno.0 as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15)) & (SLOTS - 1);
+        let key = (svc_id, epoch, refno);
+        let cached = TL_ATTMAP.with(|cell| {
+            let slots = cell.borrow();
+            slots[idx].as_ref().and_then(|(k, v)| (*k == key).then(|| v.clone()))
+        });
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let fetched = self.tree_store().named_attmap(refno).ok();
+        TL_ATTMAP.with(|cell| {
+            cell.borrow_mut()[idx] = Some((key, fetched.clone()));
+        });
+        fetched
+    }
+
+    /// 同一非零会话指纹下共享的 `LineageStep`（`TYPE` / `NAME` / `OWNER`）记忆表；会话前进时整表自动换代。
+    fn shared_lineage_step(
+        &self,
+        epoch: u64,
+        refno: RefU64,
+    ) -> Option<crate::fast_model::spatial_discipline::LineageStep> {
+        use crate::fast_model::spatial_discipline::LineageStep;
+        type StepMap = dashmap::DashMap<RefU64, Option<LineageStep>>;
+        static STEP_MEMO: std::sync::OnceLock<std::sync::RwLock<(u64, Arc<StepMap>)>> =
+            std::sync::OnceLock::new();
+
+        let lock = STEP_MEMO.get_or_init(|| std::sync::RwLock::new((0, Arc::new(dashmap::DashMap::new()))));
+        let map = {
+            let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+            if guard.0 == epoch {
+                Arc::clone(&guard.1)
+            } else {
+                drop(guard);
+                let mut w = lock.write().unwrap_or_else(|e| e.into_inner());
+                if w.0 != epoch {
+                    *w = (epoch, Arc::new(dashmap::DashMap::new()));
+                }
+                Arc::clone(&w.1)
+            }
+        };
+        if let Some(hit) = map.get(&refno) {
+            return hit.clone();
+        }
+        let step = DirectTreeService::lineage_step(self, refno);
+        map.insert(refno, step.clone());
+        step
+    }
+}
+
 impl ElementAttributes for DirectTreeService {
+    fn lineage_epoch(&self) -> u64 {
+        DirectTreeService::lineage_epoch(self)
+    }
     fn branch_root_of(&self, refno: RefU64) -> Option<RefU64> {
-        self.ancestors(refno)
-            .ok()?
-            .into_iter()
-            .find_map(|ancestor| {
-                let root = ancestor.refno();
-                (ElementAttributes::noun_of(self, root).as_deref() == Some("BRAN")).then_some(root)
-            })
+        self.ancestor_of_noun(refno, "BRAN").map(|(r, _)| r)
     }
     fn dbnum_of(&self, refno: RefU64) -> Option<u32> {
         DirectTreeService::dbnum_of(self, refno)
     }
 
     fn name_of(&self, refno: RefU64) -> Option<String> {
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            let step = self.shared_lineage_step(epoch, refno)?;
+            return (!step.name.is_empty()).then_some(step.name);
+        }
         DirectTreeService::name_of(self, refno)
     }
 
@@ -499,6 +507,12 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn noun_of(&self, refno: RefU64) -> Option<String> {
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            let step = self.shared_lineage_step(epoch, refno)?;
+            let upper = step.noun.trim().to_ascii_uppercase();
+            return (!upper.is_empty()).then_some(upper);
+        }
         DirectTreeService::noun_of(self, refno)
             .ok()
             .map(|noun| noun.trim().to_ascii_uppercase())
@@ -506,12 +520,46 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn attr_string_of(&self, refno: RefU64, key: &str) -> Option<String> {
-        let map = self.tree_store().named_attmap(refno).ok()?;
-        named_attr_to_string(map.get(key)?)
+        let trimmed = key.trim();
+        if let Some(bare) = trimmed.strip_prefix(':') {
+            return self
+                .uda_attr_value(refno, bare)
+                .and_then(|v| named_attr_to_string(&v));
+        }
+        if let Some(map) = self.cached_named_attmap(refno)
+            && let Some(val) = map.get(trimmed)
+        {
+            return named_attr_to_string(val);
+        }
+        self.uda_attr_value(refno, trimmed)
+            .and_then(|v| named_attr_to_string(&v))
     }
 
     fn ancestor_of_noun(&self, refno: RefU64, noun: &str) -> Option<(RefU64, String)> {
         let target = noun.trim().to_ascii_uppercase();
+        if target.is_empty() {
+            return None;
+        }
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            let mut seen = HashSet::new();
+            let mut current = refno;
+            let mut found: Option<(RefU64, String)> = None;
+            while current.0 != 0 {
+                if !seen.insert(current) || seen.len() > 4096 {
+                    return None;
+                }
+                let step = self.shared_lineage_step(epoch, current)?;
+                if found.is_none() && step.noun.trim().eq_ignore_ascii_case(&target) {
+                    found = Some((current, step.name));
+                }
+                match step.owner {
+                    Some(owner) if owner.0 != 0 => current = owner,
+                    _ => break,
+                }
+            }
+            return found;
+        }
         self.ancestors(refno)
             .ok()?
             .into_iter()
@@ -526,6 +574,48 @@ impl ElementAttributes for DirectTreeService {
                     },
                 )
             })
+    }
+
+    fn owner_of(&self, refno: RefU64) -> Option<RefU64> {
+        let epoch = self.lineage_epoch();
+        if epoch > 0 {
+            return self.shared_lineage_step(epoch, refno)?.owner;
+        }
+        let map = self.cached_named_attmap(refno)?;
+        map.get_refu64("OWNER")
+            .filter(|owner| owner.0 != 0 && *owner != refno)
+    }
+
+    fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+        DirectTreeService::children(self, parent)
+            .map(|nodes| {
+                nodes
+                    .into_iter()
+                    .map(|n| (n.refno.refno(), n.noun.trim().to_ascii_uppercase()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn resolve_ispe_mm(
+        &self,
+        ispe: RefU64,
+        temp_c: Option<f64>,
+        bore_mm: Option<f64>,
+    ) -> Option<f32> {
+        let epoch = self.lineage_epoch();
+        if epoch == 0 {
+            return walk_ispe_spec_tree(self, ispe, temp_c, bore_mm, 0);
+        }
+        let t_key = temp_c.map(|t| (t * 10.0).round() as i32).unwrap_or(i32::MIN);
+        let b_key = bore_mm.map(|b| (b * 10.0).round() as i32).unwrap_or(0);
+        let key = (ispe, t_key, b_key);
+        if let Some(hit) = self.cached_ispe_mm(&key) {
+            return hit;
+        }
+        let val = walk_ispe_spec_tree(self, ispe, temp_c, bore_mm, 0);
+        self.store_cached_ispe_mm(key, val);
+        val
     }
 }
 
@@ -544,24 +634,8 @@ impl DbnumMemo<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 距离
-// ---------------------------------------------------------------------------
 
-/// AABB 到 AABB 的最小表面距离：逐轴 `max(0, a.min - b.max, b.min - a.max)` 的欧氏范数；相交为 0。
-pub fn aabb_min_distance(a: &Aabb, b: &Aabb) -> f32 {
-    let mut sum = 0.0f32;
-    for axis in 0..3 {
-        let gap = (a.mins[axis] - b.maxs[axis])
-            .max(b.mins[axis] - a.maxs[axis])
-            .max(0.0);
-        sum += gap * gap;
-    }
-    sum.sqrt()
-}
-
-/// AABB 到点的最小表面距离，点在盒内为 0。与 rstar `PointDistance::distance_2`（`locate_within_distance`
-/// 的判据）是同一个量的平方根，也与前端本地扫描的 `aabbMinDistanceToPoint` 同口径。
 pub fn aabb_point_distance(a: &Aabb, p: &Point<f32>) -> f32 {
     let mut sum = 0.0f32;
     for axis in 0..3 {
@@ -595,9 +669,7 @@ fn merge(union: Option<Aabb>, aabb: Aabb) -> Aabb {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 中心与候选（读锁内）
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CenterSource {
@@ -625,7 +697,6 @@ pub struct Center {
     /// 它只用来划候选的粗筛范围与开关自身剔除——中心线模式的距离不走它，见 [`collect_candidates`]。
     pub target_box: Option<Aabb>,
     /// refno 模式下目标各条有效几何（管件、直管段或树条目）的叶子盒。`nearby/branches` 用它按件探针、
-    /// 按件量最小距离，避免长折管用整根并集盒把折弯内侧空白处的远管算成 0 距候选（N3）。
     pub leaf_boxes: Vec<Aabb>,
     /// refno 模式下 `include_self=false` 要剔除的来源：目标自身 + 投影里祖先链含目标的记录的来源；
     /// 中心线模式再并上 `branch_query` 给的成员（管子、弯头、焊缝这些在投影里未必挂得上 BRAN）。
@@ -654,12 +725,7 @@ pub fn aabb_slice_min_distance(boxes: &[Aabb], target: &Aabb) -> f32 {
 }
 
 /// 解中心（计划 §3.2 步骤 3）。refno 模式先看内存投影（与 `query_service::spatial_bounds` 的 subtree
-/// 口径逐字相同：来源是目标或祖先链含目标、`mesh_id` 非空、盒可用），投影里没有再看树上该 refno 自己的
-/// 条目（[`AccelerationTree::entries_of`]，P0），两处都没有 → `NotFound`。
-///
 /// `centerline` 是预取好的走廊（`source_mode=bran_centerline`）：给了就用它当源，**不再**要求目标
-/// 自己在投影 / 树上有盒——中心线来自 E3D 库，没生成过模型的 BRAN 也答得出；投影子树这一遍仍然跑，
-/// 但只贡献自身剔除集。
 pub fn resolve_center(
     params: &SpatialQueryParams,
     centerline: Option<&BranCenterline>,
@@ -785,8 +851,6 @@ fn take_capped<'a>(
 }
 
 /// 同一个盒在多段走廊的探针里会被反复捞到，按「refno + 盒的六个坐标位」去重。
-/// 不按 refno 去重：一个构件在树上可以有多个盒（`entries_of` 返回 Vec），别的模式也是每盒一条候选，
-/// 走廊模式跟着一样，距离才不会取决于先撞上哪一段。
 type EntryKey = (RefU64, [u32; 6]);
 
 fn entry_key(entry: &RStarBoundingBox) -> EntryKey {
@@ -806,7 +870,6 @@ fn entry_key(entry: &RStarBoundingBox) -> EntryKey {
 }
 
 /// 走廊候选：逐段用「段盒外扩 r」当探针取盒，距离是整条走廊到该盒的最小距离
-/// （[`centerline_aabb_distance`]，不是到段盒的）；sphere 再按 ≤ r 过滤，cube 保留探针命中的全部。
 fn collect_corridor_candidates(
     tree: &AccelerationTree,
     segments: &[CenterlineSegment],
@@ -842,11 +905,6 @@ fn collect_corridor_candidates(
 }
 
 /// 候选（计划 §3.2 步骤 4）。只读树、只 `collect()`；返回 `(候选, 是否截断)`。
-///
-/// - 点 + sphere：rstar `locate_within_distance(p, r²)`，判据是盒到点的最小距离 ≤ r；
-/// - 点 + cube：与 `center ± r` 的盒相交；
-/// - refno 目标：与目标盒外扩 r 相交，sphere 再按盒到盒最小距离 ≤ r 过滤；
-/// - 中心线走廊：逐段探针 + 段到盒的最小距离，见 [`collect_corridor_candidates`]。
 pub fn collect_candidates(
     tree: &AccelerationTree,
     center: &Center,
@@ -887,14 +945,8 @@ pub fn collect_candidates(
 }
 
 /// 一个**不在树上**的盒按与 [`collect_candidates`] 逐分支同一判据量到中心的距离；不在范围内回 `None`。
-///
 /// 隐式管身不进空间树（ADR-072 D4），房间层级树的 `tubes=1`（`spatial_tree_view`，计划
 /// `docs/plans/2026-09-22-room-tree-tube-segments-backend-dev-plan.md` §2.3）要把直段按与管件**同一把尺**过范围，
-/// 就对单个盒复算树上取候选那件事：点 + sphere：盒到点最小距离 ≤ r（rstar `locate_within_distance` 的判据）；
-/// 点 + cube：与 `center ± r` 相交；refno 目标：与 `target ± r` 相交、sphere 再按盒到盒最小距离 ≤ r；中心线走廊：
-/// 任一段的探针（段盒外扩 r）相交、距离是整条走廊到盒的最小距离、sphere 再 ≤ r。相交判定两边都是闭区间
-/// （rstar `AABB::intersects` 与 parry `Aabb::intersects` 同为 `<=`）。单测 `a_box_off_the_tree_is_measured_like_a_tree_entry`
-/// 对着同一夹具钉「树上取到 ⇔ 这里 `Some`，且距离相等」。
 pub fn measure_box_in_range(
     center: &Center,
     params: &SpatialQueryParams,
@@ -954,10 +1006,7 @@ pub struct Scan {
 }
 
 /// 门禁 + 解中心 + 取候选（计划 §3.2 步骤 2-4）。`state` 由调用方传入：生产传
-/// `spatial_state::current_state()`，单测可以直接给 `Rebuilding` / `ReadyEmpty`。
-///
 /// `centerline` 只有 `source_mode=bran_centerline` 时非空，且**必须在进这里之前取好**：它要读
-/// E3D 库（`branch_query`），而这个函数整段都在树的读锁里跑。
 pub fn scan_tree(
     tree: &AccelerationTree,
     state: SpatialTreeState,
@@ -973,7 +1022,6 @@ pub fn scan_tree(
 }
 
 /// 按源构件的各个叶子盒逐个探针取树上候选（同 [`collect_corridor_candidates`] 的逐段探针加去重），
-/// 候选距离取「源各叶子盒到候选盒的最小距离」（N3）。
 pub fn collect_leaf_box_candidates(
     tree: &AccelerationTree,
     boxes: &[Aabb],
@@ -1067,9 +1115,7 @@ pub fn scan_tree_for_branches_with_center(
     })
 }
 
-// ---------------------------------------------------------------------------
 // 过滤 / 排序 / 分组 / 分页（读锁外）
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
@@ -1117,7 +1163,6 @@ pub fn is_negative_noun(noun: &str) -> bool {
 }
 
 /// `GET /spatial/negative-nouns` 的清单：`TOTAL_NEG_NOUN_NAMES` 去重、保持原序（原表里
-/// `NSBO` / `NLCY` / `NSCY` 各出现两次）。
 pub fn negative_nouns() -> Vec<&'static str> {
     let mut seen = HashSet::new();
     TOTAL_NEG_NOUN_NAMES
@@ -1128,7 +1173,6 @@ pub fn negative_nouns() -> Vec<&'static str> {
 }
 
 /// `keyword=` 的谓词：noun 含 / `a_b` 含 / `a/b` 含（都按大写比）。树路由的直段没有 refno，用容器 BRAN + `TUBI` 走同一个谓词
-/// （`spatial_tree_view`）。
 pub(crate) fn keyword_matches(keyword_upper: &str, refno: RefU64, noun_upper: &str) -> bool {
     noun_upper.contains(keyword_upper)
         || refno.to_string().contains(keyword_upper)
@@ -1266,7 +1310,6 @@ pub fn group_by_dbnum(hits: &[Hit]) -> Vec<DbnumGroup> {
 }
 
 /// 全集按专业分组计数（ADR 0067；与 legacy `/api/sqlite-spatial/nearby` 的 `groups[].spec_value` 同形）。
-/// 0「其他」也成一组——它是一个真实的档，不是「答不出」。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpecGroup {
     pub spec_value: i64,
@@ -1293,9 +1336,7 @@ pub fn paginate<T>(items: Vec<T>, page: usize, per_page: usize) -> (Vec<T>, bool
     (page_items, end < total)
 }
 
-// ---------------------------------------------------------------------------
 // 响应
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BoxJson {
@@ -1357,7 +1398,6 @@ fn source_json(center: &Center) -> Option<SourceJson> {
 }
 
 /// 预取走廊时的非致命问题（有成员没成段、refno 解不出）+ 房间过滤的缺口（判不出归属的候选数、边不是当前代）。
-/// 没有就不出现，老响应一字不变。
 pub(crate) fn response_warnings(
     center: &Center,
     room_scope: Option<&crate::fast_model::spatial_rooms::RoomScope>,
@@ -1573,9 +1613,7 @@ async fn resolve_rooms_for_scan(
         .map(Some)
 }
 
-// ---------------------------------------------------------------------------
 // 入口（全局树 + 进程状态）
-// ---------------------------------------------------------------------------
 
 /// 全局树上的那一段（`nearest-clearance` 也走这里：读锁只在本文件拿，别处不碰 `GLOBAL_AABB_TREE`）。
 pub(crate) async fn scan_global_tree(
@@ -1586,14 +1624,6 @@ pub(crate) async fn scan_global_tree(
         scan_tree(tree, state, params, centerline, ModelMemoryStore::global())
     })
     .await
-}
-
-/// [`scan_tree_with_center`] 的全局树版。
-pub(crate) async fn scan_global_tree_with_center(
-    params: &SpatialQueryParams,
-    center: Center,
-) -> Result<Scan, SpatialQueryError> {
-    with_global_tree(|tree, state| scan_tree_with_center(tree, state, params, center)).await
 }
 
 /// [`scan_tree_for_branches`] 的全局树版。
@@ -1669,7 +1699,6 @@ pub async fn nearby_refnos(
 
 /// `GET /api/v1/spatial/nearby/tree`（plant3d-web ADR 0068）：同参的一次查询折成房间层级树。`rooms=` 必填——
 /// 树以所选房间为根，没选房间的命中没有根可挂（要对全部候选反查归属，另一笔账），400。
-/// `unit_types` 是本项目的最小交付单元类型表（`configured_delivery_unit_types()`），由 handler 传入，单测可以给自己的。
 pub async fn nearby_tree(
     params: &SpatialQueryParams,
     centerline: Option<&BranCenterline>,
@@ -1698,7 +1727,6 @@ pub async fn nearby_tree(
     );
     // 折树分两段（`spatial_tree_view::TreeDraft`，计划 `2026-09-22-room-tree-tube-segments-backend-dev-plan.md` §2.2）：
     // 第一段过滤 / 排 / 去重 / 单元；`tubes=1` 时中间按树里出现的 BRAN 单元读直段（投影有回执取投影，否则冷读要 await，
-    // 所以不能塞在阻塞线程里）；第二段出响应。`tubes` 关着时中间那步是空操作，响应与拆分前逐字节相同。
     let tubes_on = options.tubes;
     let draft = {
         let params = params.clone();
@@ -1752,11 +1780,7 @@ mod tests {
     }
 
     fn entry(seq: u32, noun: &str, min: [f32; 3], max: [f32; 3]) -> RStarBoundingBox {
-        RStarBoundingBox::new(
-            cube(min, max),
-            RefnoEnum::from(refno(seq)),
-            noun.to_string(),
-        )
+        RStarBoundingBox::new(cube(min, max), RefnoEnum::from(refno(seq)), noun.to_string())
     }
 
     fn raw(pairs: &[(&str, &str)]) -> RawSpatialQuery {
@@ -1795,7 +1819,6 @@ mod tests {
     struct TableAttrs {
         dbnums: HashMap<RefU64, u32>,
         names: HashMap<RefU64, String>,
-        /// 查表专业；不在表里的按缺省 0「其他」。
         specs: HashMap<RefU64, i64>,
     }
 
@@ -1848,26 +1871,12 @@ mod tests {
         items.iter().map(|item| item.refno.clone()).collect()
     }
 
-    // ---- 距离 ----
-
     #[test]
     fn aabb_min_distance_is_zero_when_intersecting_and_euclidean_otherwise() {
         let a = cube([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
-        assert_eq!(
-            aabb_min_distance(&a, &cube([5.0, 5.0, 5.0], [20.0, 20.0, 20.0])),
-            0.0
-        );
-        assert_eq!(
-            aabb_min_distance(&a, &cube([10.0, 0.0, 0.0], [12.0, 1.0, 1.0])),
-            0.0,
-            "贴面算相交"
-        );
-        // 只在 x 轴分离 3。
-        assert_eq!(
-            aabb_min_distance(&a, &cube([13.0, 2.0, 2.0], [14.0, 3.0, 3.0])),
-            3.0
-        );
-        // 三轴各分离 3 / 4 / 12 → 13。
+        assert_eq!(aabb_min_distance(&a, &cube([5.0, 5.0, 5.0], [20.0, 20.0, 20.0])), 0.0);
+        assert_eq!(aabb_min_distance(&a, &cube([10.0, 0.0, 0.0], [12.0, 1.0, 1.0])), 0.0, "贴面算相交");
+        assert_eq!(aabb_min_distance(&a, &cube([13.0, 2.0, 2.0], [14.0, 3.0, 3.0])), 3.0);
         let b = cube([13.0, 14.0, 22.0], [20.0, 20.0, 30.0]);
         assert!((aabb_min_distance(&a, &b) - 13.0).abs() < 1e-5);
         assert_eq!(aabb_min_distance(&a, &b), aabb_min_distance(&b, &a), "对称");
@@ -1877,25 +1886,15 @@ mod tests {
     fn aabb_point_distance_is_zero_inside_and_surface_distance_outside() {
         let a = cube([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
         assert_eq!(aabb_point_distance(&a, &Point::new(5.0, 5.0, 5.0)), 0.0);
-        assert_eq!(
-            aabb_point_distance(&a, &Point::new(10.0, 10.0, 10.0)),
-            0.0,
-            "面上为 0"
-        );
+        assert_eq!(aabb_point_distance(&a, &Point::new(10.0, 10.0, 10.0)), 0.0, "面上为 0");
         assert_eq!(aabb_point_distance(&a, &Point::new(-4.0, 5.0, 5.0)), 4.0);
-        // 角外 (3, 4, 12) → 13。
         assert!((aabb_point_distance(&a, &Point::new(13.0, 14.0, 22.0)) - 13.0).abs() < 1e-5);
     }
-
-    // ---- 参数 ----
 
     #[test]
     fn params_take_defaults_and_accept_both_refno_spellings() {
         let by_refno = params(&[("refno", "24383/71586"), ("radius", "5000")]);
-        assert_eq!(
-            by_refno.target,
-            Target::Refno(RefU64::from_two_nums(24383, 71586))
-        );
+        assert_eq!(by_refno.target, Target::Refno(RefU64::from_two_nums(24383, 71586)));
         assert_eq!(by_refno.radius, 5000.0);
         assert_eq!(by_refno.shape, Shape::Sphere);
         assert_eq!(by_refno.sort, SortBy::Distance);
@@ -1908,7 +1907,6 @@ mod tests {
 
         let underscore = params(&[("refno", "24383_71586"), ("radius", "1")]);
         assert_eq!(underscore.target, by_refno.target);
-
         let by_point = params(&[
             ("x", "1.5"),
             ("y", "-2"),
@@ -1924,16 +1922,10 @@ mod tests {
             ("page", "3"),
             ("per_page", "5000"),
         ]);
-        assert_eq!(
-            by_point.target,
-            Target::Position(Point::new(1.5, -2.0, 300.0))
-        );
+        assert_eq!(by_point.target, Target::Position(Point::new(1.5, -2.0, 300.0)));
         assert_eq!(by_point.shape, Shape::Cube);
         assert_eq!(by_point.sort, SortBy::Name);
-        assert_eq!(
-            by_point.nouns,
-            BTreeSet::from(["PIPE".to_string(), "BRAN".to_string()])
-        );
+        assert_eq!(by_point.nouns, BTreeSet::from(["PIPE".to_string(), "BRAN".to_string()]));
         assert_eq!(by_point.keyword.as_deref(), Some("VAL"));
         assert!(by_point.include_self && by_point.include_negative);
         assert_eq!(by_point.dbnums, Some(BTreeSet::from([24381, 24383])));
@@ -1980,8 +1972,6 @@ mod tests {
         );
     }
 
-    // ---- 门禁 ----
-
     #[test]
     fn scan_is_gated_by_the_spatial_state() {
         let tree = AccelerationTree::load(vec![entry(1, "BOX", [0.0; 3], [1.0; 3])]);
@@ -2013,17 +2003,11 @@ mod tests {
         assert_eq!(ready.candidates.len(), 1);
     }
 
-    // ---- 候选 ----
-
     fn sphere_vs_cube_tree() -> AccelerationTree {
         AccelerationTree::load(vec![
-            // 盒到原点最小距离 sqrt(3·25) ≈ 8.66 < 10：球与方都命中。
             entry(1, "BOX", [5.0, 5.0, 5.0], [6.0, 6.0, 6.0]),
-            // 盒到原点最小距离 sqrt(3·64) ≈ 13.9 > 10，但与 [-10,10]³ 相交：只有方命中。
             entry(2, "BOX", [8.0, 8.0, 8.0], [9.0, 9.0, 9.0]),
-            // 贴在球面上：距离恰好 10（只在 x 轴分离）。
             entry(3, "PIPE", [10.0, -1.0, -1.0], [11.0, 1.0, 1.0]),
-            // 远处：都不命中。
             entry(4, "BOX", [50.0, 50.0, 50.0], [60.0, 60.0, 60.0]),
         ])
     }
@@ -2043,10 +2027,7 @@ mod tests {
         sphere_hits.sort();
         assert_eq!(sphere_hits, vec![refno(1), refno(3)]);
         for candidate in &sphere.candidates {
-            assert!(
-                candidate.distance <= 10.0,
-                "球模式的候选距离都 ≤ r: {candidate:?}"
-            );
+            assert!(candidate.distance <= 10.0, "球模式的候选距离都 ≤ r: {candidate:?}");
         }
         assert_eq!(sphere.center.source, CenterSource::Position);
         assert_eq!(sphere.center.target_box, None);
@@ -2081,7 +2062,6 @@ mod tests {
         let target = entry(10, "EQUI", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
         let tree = AccelerationTree::load(vec![
             target.clone(),
-            // 与目标盒相距 5（x 轴）。
             entry(11, "PIPE", [15.0, 0.0, 0.0], [16.0, 1.0, 1.0]),
             // 与目标盒相距 sqrt(3·100) ≈ 17.3 > 12，但与目标盒外扩 12 相交：只有 cube 命中。
             entry(12, "PIPE", [20.0, 20.0, 20.0], [21.0, 21.0, 21.0]),
@@ -2095,23 +2075,14 @@ mod tests {
         assert_eq!(scan.center.source, CenterSource::RefnoAabbCenter);
         assert_eq!(scan.center.point, Point::new(5.0, 5.0, 5.0));
         assert_eq!(scan.center.target_box, Some(target.aabb));
-        assert_eq!(
-            scan.center.subtree,
-            HashSet::from([refno(10)]),
-            "投影里没有记录时子树只有自己"
-        );
+        assert_eq!(scan.center.subtree, HashSet::from([refno(10)]), "投影里没有记录时子树只有自己");
         let mut hits = scan
             .candidates
             .iter()
             .map(|c| c.entry.refno)
             .collect::<Vec<_>>();
         hits.sort();
-        assert_eq!(
-            hits,
-            vec![refno(10), refno(11)],
-            "候选阶段自身还在，剔除在过滤阶段"
-        );
-
+        assert_eq!(hits, vec![refno(10), refno(11)], "候选阶段自身还在，剔除在过滤阶段");
         let filtered = filter_candidates(
             scan.candidates.clone(),
             &query,
@@ -2124,7 +2095,6 @@ mod tests {
             vec![refno(11)]
         );
         assert_eq!(filtered.hits[0].distance, 5.0, "盒到盒的最小表面距离");
-
         let with_self = params(&[
             ("refno", &RefnoEnum::from(refno(10)).to_pdms_str()),
             ("radius", "12"),
@@ -2142,11 +2112,9 @@ mod tests {
             kept.hits
                 .iter()
                 .find(|h| h.refno == refno(10))
-                .unwrap()
-                .distance,
+                .unwrap().distance,
             0.0
         );
-
         let cube = scan_local(
             &tree,
             &params(&[
@@ -2196,9 +2164,7 @@ mod tests {
         let source = refno_to_e3d(RefnoEnum::from(refno(seq)));
         ProjectedGeometry {
             record_id: format!("spatial-query-test-{seq}"),
-            geometry_id: GeometryId::Element {
-                refno: RefnoEnum::from(refno(seq)).to_pdms_str(),
-            },
+            geometry_id: GeometryId::Element { refno: RefnoEnum::from(refno(seq)).to_pdms_str(), },
             source_refno: source,
             dbnum,
             source_sesno: 1,
@@ -2226,13 +2192,11 @@ mod tests {
                 upserts: vec![
                     projected(21, &[20], 7997, [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
                     projected(22, &[20], 7997, [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),
-                    // 无 mesh 的记录不参与中心。
                     {
                         let mut ghost = projected(23, &[20], 7997, [500.0; 3], [600.0; 3]);
                         ghost.mesh_id.clear();
                         ghost
                     },
-                    // 别的根名下的记录不算子树。
                     projected(31, &[30], 7997, [-1000.0; 3], [-900.0; 3]),
                 ],
                 ..Default::default()
@@ -2241,7 +2205,6 @@ mod tests {
         let tree = AccelerationTree::load(vec![
             entry(21, "BOX", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
             entry(22, "BOX", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),
-            // 与并集盒 [0,30]×[0,10]² 相距 5。
             entry(41, "PIPE", [0.0, 15.0, 0.0], [5.0, 16.0, 1.0]),
         ]);
         let query = params(&[
@@ -2249,16 +2212,9 @@ mod tests {
             ("radius", "8"),
         ]);
         let scan = scan_tree(&tree, SpatialTreeState::Ready, &query, None, &memory).expect("scan");
-        assert_eq!(
-            scan.center.target_box,
-            Some(cube([0.0, 0.0, 0.0], [30.0, 10.0, 10.0])),
-            "中心盒是子树可用盒的并集（无 mesh 的 23 不算）"
-        );
+        assert_eq!(scan.center.target_box, Some(cube([0.0, 0.0, 0.0], [30.0, 10.0, 10.0])), "中心盒是子树可用盒的并集（无 mesh 的 23 不算）");
         assert_eq!(scan.center.point, Point::new(15.0, 5.0, 5.0));
-        assert_eq!(
-            scan.center.subtree,
-            HashSet::from([refno(20), refno(21), refno(22)])
-        );
+        assert_eq!(scan.center.subtree, HashSet::from([refno(20), refno(21), refno(22)]));
 
         let filtered = filter_candidates(scan.candidates, &query, &scan.center, &attrs(&[]), None);
         assert_eq!(
@@ -2268,8 +2224,6 @@ mod tests {
         assert_eq!(filtered.hits[0].distance, 5.0);
     }
 
-    // ---- 中心线走廊 ----
-
     /// L 形走廊：`(0,0,0) → (1000,0,0) → (1000,1000,0)`；成员集里放一个 ELBO（树上另有条目）。
     fn corridor(branch: u32) -> BranCenterline {
         let leg = |order: u32, start: [f32; 3], end: [f32; 3]| CenterlineSegment {
@@ -2277,6 +2231,7 @@ mod tests {
             order,
             start: start.into(),
             end: end.into(),
+            outside_diameter_mm: None,
         };
         BranCenterline {
             branch_refno: refno(branch),
@@ -2292,17 +2247,11 @@ mod tests {
 
     fn corridor_tree() -> AccelerationTree {
         AccelerationTree::load(vec![
-            // BRAN 自己在树上的盒：整条管线的包围盒。
             entry(100, "BRAN", [0.0, 0.0, 0.0], [1000.0, 1000.0, 0.0]),
-            // 贴着立段，离走廊 50。
             entry(51, "WALL", [1050.0, 400.0, -50.0], [1150.0, 600.0, 50.0]),
-            // 拐角内侧：在整盒里（整盒模式距离 0），离走廊 400——走廊模式连探针都进不去。
             entry(52, "COLU", [400.0, 400.0, -50.0], [600.0, 600.0, 50.0]),
-            // BRAN 自己的成员，压在拐角上。
             entry(53, "ELBO", [950.0, -50.0, -50.0], [1050.0, 50.0, 50.0]),
-            // 同时落在两段的探针里：去重后只该出现一次。
             entry(55, "WALL", [900.0, -50.0, -50.0], [1100.0, 150.0, 50.0]),
-            // 离走廊 113 > r：球模式剔、方模式留。
             entry(56, "WALL", [1080.0, 1080.0, -50.0], [1200.0, 1200.0, 50.0]),
             entry(54, "PIPE", [5000.0, 5000.0, 0.0], [5100.0, 5100.0, 10.0]),
         ])
@@ -2331,19 +2280,10 @@ mod tests {
         line: &BranCenterline,
         params: &SpatialQueryParams,
     ) -> Scan {
-        scan_tree(
-            tree,
-            SpatialTreeState::Ready,
-            params,
-            Some(line),
-            &ModelMemoryStore::default(),
-        )
+        scan_tree(tree, SpatialTreeState::Ready, params, Some(line), &ModelMemoryStore::default())
         .expect("scan")
     }
 
-    /// 直段不进树（ADR-072 D4），房间层级树 `tubes=1` 用 [`measure_box_in_range`] 对单个盒复算树上取候选那件事——
-    /// 五档（点 + sphere / 点 + cube / refno + sphere / refno + cube / 走廊 sphere + cube）逐盒钉：树上取到 ⇔ 这里 `Some`，且距离相等。
-    /// 夹具故意放了「探针里、球外」（56：走廊 113 > r）与「整盒里、走廊外」（52）这两类边界盒。
     #[test]
     fn a_box_off_the_tree_is_measured_like_a_tree_entry() {
         let tree = corridor_tree();
@@ -2358,11 +2298,7 @@ mod tests {
                     .find(|candidate| candidate.entry == *entry)
                     .map(|candidate| candidate.distance);
                 let measured = measure_box_in_range(&scan.center, query, &entry.aabb);
-                assert_eq!(
-                    on_tree, measured,
-                    "{what}: {} {:?} 树上 {on_tree:?} vs 单盒 {measured:?}",
-                    entry.refno, entry.noun
-                );
+                assert_eq!(on_tree, measured, "{what}: {} {:?} 树上 {on_tree:?} vs 单盒 {measured:?}", entry.refno, entry.noun);
             }
         };
         let scan_plain = |query: &SpatialQueryParams| {
@@ -2408,10 +2344,7 @@ mod tests {
         ] {
             let scan = scan_plain(&query);
             assert!(!scan.candidates.is_empty(), "{what}: 夹具该有命中");
-            assert!(
-                scan.candidates.len() < entries.len(),
-                "{what}: 夹具该有落在范围外的盒"
-            );
+            assert!(scan.candidates.len() < entries.len(), "{what}: 夹具该有落在范围外的盒");
             compare(what, &scan, &query);
         }
         for (what, query) in [
@@ -2483,7 +2416,6 @@ mod tests {
         );
     }
 
-    /// 走廊按管子走，不按整盒：拐角内侧那根柱子在整盒里距离 0，沿中心线是 400，出圈。
     #[test]
     fn centerline_corridor_follows_the_pipe_instead_of_its_bounding_box() {
         let tree = corridor_tree();
@@ -2513,12 +2445,7 @@ mod tests {
             .map(|hit| (hit.refno, hit.distance))
             .collect::<Vec<_>>();
         hits.sort_by_key(|(refno, _)| *refno);
-        assert_eq!(
-            hits,
-            vec![(refno(51), 50.0), (refno(55), 0.0)],
-            "拐角内侧的柱子出圈；BRAN 自己与成员 ELBO 都剔了"
-        );
-
+        assert_eq!(hits, vec![(refno(51), 50.0), (refno(55), 0.0)], "拐角内侧的柱子出圈；BRAN 自己与成员 ELBO 都剔了");
         let by_box = params(&[
             ("refno", &RefnoEnum::from(refno(100)).to_pdms_str()),
             ("radius", "100"),
@@ -2564,8 +2491,7 @@ mod tests {
             kept.hits
                 .iter()
                 .find(|hit| hit.refno == refno(53))
-                .unwrap()
-                .distance,
+                .unwrap().distance,
             0.0
         );
     }
@@ -2603,7 +2529,6 @@ mod tests {
         );
     }
 
-    /// 中心线来自 E3D 库，不靠投影 / 树上的盒：没生成过模型的 BRAN 照样答得出（不是 404）。
     #[test]
     fn centerline_answers_even_when_the_branch_has_no_box_anywhere() {
         let tree = corridor_tree();
@@ -2639,10 +2564,7 @@ mod tests {
                 outside_diameter_mm: Some(219.1),
             })
         );
-        assert_eq!(
-            response.warnings,
-            Some(vec!["1 个成员没有长度（穿过件），不参与走廊".to_string()])
-        );
+        assert_eq!(response.warnings, Some(vec!["1 个成员没有长度（穿过件），不参与走廊".to_string()]));
 
         let refnos = assemble_nearby_refnos(
             scan_corridor(&tree, &line, &query),
@@ -2652,8 +2574,6 @@ mod tests {
         );
         assert_eq!(refnos.source, response.source);
         assert_eq!(refnos.warnings, response.warnings);
-
-        // 其它模式一字不变：两个字段都不序列化。
         let plain = origin_query(&[]);
         let plain_response = assemble_nearby(scan_local(&tree, &plain), &plain, &attrs(&[]), None);
         assert_eq!(
@@ -2675,8 +2595,6 @@ mod tests {
         );
     }
 
-    // ---- 过滤 / 排序 / 分页 ----
-
     fn filter_tree() -> AccelerationTree {
         AccelerationTree::load(vec![
             entry(1, "PIPE", [1.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
@@ -2697,7 +2615,6 @@ mod tests {
     fn negative_nouns_are_dropped_unless_asked_for_and_counts_precede_noun_filters() {
         let tree = filter_tree();
         let table = attrs(&[(1, 24381), (2, 24381), (3, 24383), (4, 24383), (5, 24383)]);
-
         let default = origin_query(&[]);
         let scan = scan_local(&tree, &default);
         let filtered = filter_candidates(
@@ -2737,7 +2654,6 @@ mod tests {
             ],
             "noun 清单大写、按计数降序再按名字"
         );
-
         let with_negative = origin_query(&[("include_negative", "true"), ("nouns", "nbox")]);
         let kept = filter_candidates(
             scan.candidates.clone(),
@@ -2764,7 +2680,6 @@ mod tests {
             ],
             "nouns 筛选不影响清单计数"
         );
-
         let by_keyword = origin_query(&[("keyword", "_4")]);
         let hits = filter_candidates(
             scan.candidates.clone(),
@@ -2826,7 +2741,6 @@ mod tests {
             vec![("BRAN", 1), ("PIPE", 1), ("VALV", 1)],
             "dbnums 在 noun 计数之前生效"
         );
-        // 答不出库号的条目在限定库时一律剔除。
         let hits = filter_candidates(
             scan.candidates.clone(),
             &by_dbnum,
@@ -2848,20 +2762,14 @@ mod tests {
 
         let query = origin_query(&[("per_page", "2")]);
         let first = assemble_nearby(scan_local(&tree, &query), &query, &table, None);
-        assert_eq!(
-            refnos_of(&first.results),
-            vec![refno(1).to_string(), refno(3).to_string()]
-        );
+        assert_eq!(refnos_of(&first.results), vec![refno(1).to_string(), refno(3).to_string()]);
         assert_eq!(first.results[0].refno, "4000000011_1", "refno 用 a_b 形式");
         assert_eq!(first.results[0].name.as_deref(), Some("/P-1"));
         assert_eq!(first.results[0].dbnum, Some(24381));
         assert_eq!(first.results[0].noun, "PIPE");
         assert_eq!(
             first.results[0].aabb,
-            BoxJson {
-                min: [1.0, 0.0, 0.0],
-                max: [2.0, 1.0, 1.0]
-            }
+            BoxJson { min: [1.0, 0.0, 0.0], max: [2.0, 1.0, 1.0] }
         );
         assert_eq!(first.results[0].distance, 1.0);
         assert!(first.results[0].within_radius);
@@ -2886,22 +2794,14 @@ mod tests {
         );
         assert_eq!(
             first.center,
-            CenterJson {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-                source: "position"
-            }
+            CenterJson { x: 0.0, y: 0.0, z: 0.0, source: "position" }
         );
         assert_eq!((first.radius, first.shape), (100.0, "sphere"));
         assert_eq!((first.spatial_state, first.coverage), ("ready", COVERAGE));
 
         let last = origin_query(&[("per_page", "2"), ("page", "2")]);
         let second = assemble_nearby(scan_local(&tree, &last), &last, &table, None);
-        assert_eq!(
-            refnos_of(&second.results),
-            vec![refno(4).to_string(), refno(5).to_string()]
-        );
+        assert_eq!(refnos_of(&second.results), vec![refno(4).to_string(), refno(5).to_string()]);
         assert!(!second.has_more);
         let beyond = origin_query(&[("per_page", "2"), ("page", "9")]);
         let empty = assemble_nearby(scan_local(&tree, &beyond), &beyond, &table, None);
@@ -2914,10 +2814,7 @@ mod tests {
         let named = assemble_nearby(scan_local(&tree, &by_name), &by_name, &table, None);
         assert_eq!(
             refnos_of(&named.results),
-            vec![refno(3), refno(1), refno(4), refno(5)]
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
+            vec![refno(3), refno(1), refno(4), refno(5)].iter().map(ToString::to_string).collect::<Vec<_>>(),
             "BRAN < PIPE < VALV，同 noun 按 refno"
         );
     }
@@ -2953,20 +2850,14 @@ mod tests {
         let response = assemble_nearby_refnos(scan_local(&tree, &query), &query, &table, None);
         assert_eq!(
             response.refnos,
-            vec![refno(1), refno(3), refno(4), refno(5)]
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
+            vec![refno(1), refno(3), refno(4), refno(5)].iter().map(ToString::to_string).collect::<Vec<_>>(),
             "忽略分页、按距离序"
         );
         assert_eq!(
             response.by_dbnum,
             BTreeMap::from([
                 ("24381".to_string(), vec![refno(1).to_string()]),
-                (
-                    "24383".to_string(),
-                    vec![refno(3).to_string(), refno(4).to_string()]
-                ),
+                ("24383".to_string(), vec![refno(3).to_string(), refno(4).to_string()]),
             ]),
             "答不出库号的 5 不进 by_dbnum，但在 refnos 里"
         );
@@ -2974,10 +2865,7 @@ mod tests {
         assert!(!response.truncated_results);
         assert_eq!(response.result_cap, RESULT_CAP);
         assert_eq!(response.center.source, "position");
-        assert_eq!(
-            (response.spatial_state, response.coverage),
-            ("ready", COVERAGE)
-        );
+        assert_eq!((response.spatial_state, response.coverage), ("ready", COVERAGE));
     }
 
     #[test]
@@ -2991,7 +2879,6 @@ mod tests {
         let (candidates, truncated) = collect_candidates(&tree, &center, &query);
         assert_eq!(candidates.len(), 2);
         assert!(!truncated);
-        // 用 take_capped 直接验证截断判定（CANDIDATE_CAP 太大，不值得真造 20 万个盒）。
         let boxes = (0..3)
             .map(|seq| entry(seq, "BOX", [0.0; 3], [1.0; 3]))
             .collect::<Vec<_>>();
@@ -3018,14 +2905,12 @@ mod tests {
         assert_eq!(list[0], "NBOX", "保持原序");
     }
 
-    /// 源码钉：本模块对树只读——不写树、不取空间串行锁（计划 P1 验收）。
     #[test]
     fn spatial_query_never_writes_the_tree_or_takes_the_serial_lock() {
         let source = include_str!("spatial_query.rs");
         let body = source
             .split_once("#[cfg(test)]")
-            .expect("tests module follows the implementation")
-            .0;
+            .expect("tests module follows the implementation").0;
         for forbidden in [
             concat!("GLOBAL_AABB_TREE", ".write()"),
             concat!("lock_spatial", "_serial"),
@@ -3052,8 +2937,6 @@ mod tests {
         assert!(!guarded.contains(".await"), "读锁期间不得 await: {guarded}");
     }
 
-    // ---- 房间 / 专业（ADR 0067，计划 2026-09-20）----
-
     #[test]
     fn params_parse_rooms_and_spec_values_and_reject_bad_values() {
         let query = params(&[
@@ -3077,7 +2960,6 @@ mod tests {
             None,
             "空串 = 不给"
         );
-
         let bad_room = SpatialQueryParams::parse(&raw(&[
             ("x", "0"),
             ("y", "0"),
@@ -3101,11 +2983,7 @@ mod tests {
     #[test]
     fn spec_values_filter_after_counting_and_items_carry_their_spec_value() {
         let tree = filter_tree();
-        // 1 / 4 管道，3 结构，5 没配 → 0 其他。
-        let table = attrs_with_specs(
-            &[(1, 24381), (3, 24383), (4, 24383), (5, 24383)],
-            &[(1, 1), (4, 1), (3, 6)],
-        );
+        let table = attrs_with_specs(&[(1, 24381), (3, 24383), (4, 24383), (5, 24383)], &[(1, 1), (4, 1), (3, 6)]);
         let default = origin_query(&[]);
         let scan = scan_local(&tree, &default);
         let all = filter_candidates(
@@ -3171,18 +3049,9 @@ mod tests {
         assert_eq!(
             response.spec_groups,
             vec![
-                SpecGroup {
-                    spec_value: 0,
-                    count: 1
-                },
-                SpecGroup {
-                    spec_value: 1,
-                    count: 2
-                },
-                SpecGroup {
-                    spec_value: 6,
-                    count: 1
-                },
+                SpecGroup { spec_value: 0, count: 1 },
+                SpecGroup { spec_value: 1, count: 2 },
+                SpecGroup { spec_value: 6, count: 1 },
             ],
             "全集按专业分组，按专业值升序"
         );
@@ -3210,10 +3079,7 @@ mod tests {
             refnos.by_spec_value,
             BTreeMap::from([
                 ("0".to_string(), vec![refno(5).to_string()]),
-                (
-                    "1".to_string(),
-                    vec![refno(1).to_string(), refno(4).to_string()]
-                ),
+                ("1".to_string(), vec![refno(1).to_string(), refno(4).to_string()]),
                 ("6".to_string(), vec![refno(3).to_string()]),
             ])
         );
@@ -3223,13 +3089,9 @@ mod tests {
     fn room_scope_keeps_only_members_and_room_status_reports_the_gap() {
         use crate::fast_model::spatial_rooms::{RoomRef, room_scope_from_members};
         let tree = filter_tree();
-        let table = attrs_with_specs(
-            &[(1, 24381), (3, 24383), (4, 24383), (5, 24383)],
-            &[(1, 1), (4, 1)],
-        );
+        let table = attrs_with_specs(&[(1, 24381), (3, 24383), (4, 24383), (5, 24383)], &[(1, 1), (4, 1)]);
         let query = origin_query(&[("rooms", "4000000011/900")]);
         let scan = scan_local(&tree, &query);
-        // 房间 900 的成员：3 与 4（5 不在，1 不在）。
         let scope = room_scope_from_members(
             vec![RoomRef {
                 refno: refno(900).to_string(),
@@ -3238,13 +3100,7 @@ mod tests {
             [refno(3), refno(4)],
             2,
         );
-        let kept = filter_candidates(
-            scan.candidates.clone(),
-            &query,
-            &scan.center,
-            &table,
-            Some(&scope),
-        );
+        let kept = filter_candidates(scan.candidates.clone(), &query, &scan.center, &table, Some(&scope));
         assert_eq!(
             kept.hits.iter().map(|h| h.refno).collect::<BTreeSet<_>>(),
             BTreeSet::from([refno(3), refno(4)])
@@ -3287,13 +3143,9 @@ mod tests {
             "无房间归属不该产警告：{:?}",
             response.warnings
         );
-
         let refnos =
             assemble_nearby_refnos(scan_local(&tree, &query), &query, &table, Some(&scope));
-        assert_eq!(
-            refnos.refnos,
-            vec![refno(3).to_string(), refno(4).to_string()]
-        );
+        assert_eq!(refnos.refnos, vec![refno(3).to_string(), refno(4).to_string()]);
         assert!(refnos.room_status.is_some());
         let json = serde_json::to_value(&refnos).expect("json");
         assert_eq!(json["room_status"]["source"], "memory");
@@ -3304,7 +3156,6 @@ mod tests {
     }
 
     /// `sort=spec_distance`（抽屉「按专业」）：全集先按 `spec_value` 升序、同专业再按距离，**跨页**成立；
-    /// 分组计数不随页变；未知排序名 400 且提示里列出这一档。
     #[test]
     fn spec_distance_sort_orders_by_spec_value_then_distance_across_pages() {
         let hit = |seq: u32, distance: f32, spec_value: i64| Hit {
@@ -3315,32 +3166,19 @@ mod tests {
             dbnum: Some(24383),
             spec_value,
         };
-        let mut hits = vec![
-            hit(3, 1.0, 6),
-            hit(2, 1.0, 1),
-            hit(1, 0.5, 1),
-            hit(9, 9.0, 0),
-        ];
+        let mut hits = vec![hit(3, 1.0, 6), hit(2, 1.0, 1), hit(1, 0.5, 1), hit(9, 9.0, 0),];
         sort_hits(&mut hits, SortBy::SpecDistance);
         assert_eq!(
             hits.iter().map(|h| h.refno).collect::<Vec<_>>(),
             vec![refno(9), refno(1), refno(2), refno(3)],
             "0「其他」在前；同专业按距离，同距按 refno"
         );
-
         let tree = filter_tree();
-        // 距离序是 1 / 3 / 4 / 5，专业 1 / 6 / 1 / 0 → 专业序应为 5（0）、1、4（1）、3（6）。
-        let table = attrs_with_specs(
-            &[(1, 24381), (3, 24383), (4, 24383), (5, 24383)],
-            &[(1, 1), (4, 1), (3, 6)],
-        );
+        let table = attrs_with_specs(&[(1, 24381), (3, 24383), (4, 24383), (5, 24383)], &[(1, 1), (4, 1), (3, 6)]);
         let first_query = origin_query(&[("sort", "SPEC_DISTANCE"), ("per_page", "2")]);
         assert_eq!(first_query.sort, SortBy::SpecDistance, "大小写不敏感");
         let first = assemble_nearby(scan_local(&tree, &first_query), &first_query, &table, None);
-        assert_eq!(
-            refnos_of(&first.results),
-            vec![refno(5).to_string(), refno(1).to_string()]
-        );
+        assert_eq!(refnos_of(&first.results), vec![refno(5).to_string(), refno(1).to_string()]);
         assert!(first.has_more);
         let second_query =
             origin_query(&[("sort", "spec_distance"), ("per_page", "2"), ("page", "2")]);
@@ -3350,11 +3188,7 @@ mod tests {
             &table,
             None,
         );
-        assert_eq!(
-            refnos_of(&second.results),
-            vec![refno(4).to_string(), refno(3).to_string()],
-            "第 2 页接着专业序走，不是按距离重排"
-        );
+        assert_eq!(refnos_of(&second.results), vec![refno(4).to_string(), refno(3).to_string()], "第 2 页接着专业序走，不是按距离重排");
         assert!(!second.has_more);
         assert_eq!(first.spec_groups, second.spec_groups, "全集分组不随页变");
         assert_eq!(first.total_count, 4);
@@ -3366,7 +3200,6 @@ mod tests {
             refnos.refnos,
             [1, 3, 4, 5].map(|seq| refno(seq).to_string()).to_vec()
         );
-
         let bad = SpatialQueryParams::parse(&raw(&[
             ("x", "0"),
             ("y", "0"),

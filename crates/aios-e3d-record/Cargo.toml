@@ -1,0 +1,23 @@
+[package]
+name = "aios-e3d-record"
+version = "0.1.0"
+edition = "2024"
+description = "Pure synchronous E3D binary header, frozen source, direct index/attmap, noun dictionary/layout, and UDA defaults"
+
+[dependencies]
+aios_core = { workspace = true }
+anyhow = { workspace = true }
+bincode = { workspace = true }
+chrono = { workspace = true }
+e3d-attlib = { path = "../../../vendor/e3d-attlib" }
+e3d-io = { path = "../../../vendor/e3d-io" }
+glam = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
+aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
+surrealdb = { workspace = true, features = ["kv-mem"] } # forge-unused: ignore

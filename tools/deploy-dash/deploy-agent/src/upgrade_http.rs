@@ -1030,6 +1030,20 @@ impl crate::upgrade_run::Env for SharedEnv {
     fn mock_fail_step(&self) -> Option<&str> {
         self.mock_fail.as_deref()
     }
+
+    fn quiesce_broker(&self) {
+        if crate::broker::quiesce(&self.sh.cfg.root) {
+            self.line("换文件前停了协同 broker");
+        }
+    }
+
+    fn resume_broker(&self) {
+        match crate::broker::resume(&self.sh.cfg.root) {
+            Ok(true) => self.line("按上次的打算把协同 broker 拉起来了"),
+            Ok(false) => {}
+            Err(e) => self.line(&format!("协同 broker 没有拉起来：{e}")),
+        }
+    }
 }
 
 /// 跑一个升级类任务（`upgrade` / `rollback` / `upgrade_agent`）。**同步阻塞**，由后台线程调。
@@ -1211,6 +1225,11 @@ pub(crate) fn perform_agent_self_update(
         let rep = make_report(proto::UpgradeOutcome::Failed, proto::failed_step::AGENT_TRIAL, msg.clone(), None);
         let _ = crate::upgrade_apply::append_history(root, &rep);
         return JobOutcome { exit_code: 2, message: msg, report: Some(rep), cancelled: false, handed_over: false };
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755));
     }
     if store::file_sha256(&new_exe).ok().as_deref() != Some(agent.sha256.as_str()) {
         let _ = std::fs::remove_file(&new_exe);

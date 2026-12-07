@@ -39,6 +39,8 @@ pub struct InstanceGuard {
     /// Global、Local 两个；建不了 Global 时只有 Local；会话 0 里只有 Global。
     #[cfg(windows)]
     handles: Vec<*mut std::ffi::c_void>,
+    #[cfg(not(windows))]
+    _files: Vec<std::fs::File>,
     note: Option<String>,
 }
 
@@ -65,6 +67,8 @@ pub fn acquire_single_instance(names: &InstanceNames) -> std::io::Result<Option<
 /// `Ok(false)`，被占着是 `Ok(true)`，因为别的原因打不开是 `Err`（调用方写日志，照占着算）。
 /// 打开的那一瞬间正好有 stack 命令来拿锁，那个命令会报「另一个 stack 命令在跑」（它只试一次）：只在守护要交任务之前探，
 /// 窗口很短，交上的任务自己也要拿这把锁。
+///
+/// 别的系统上 `stack.sh` 拿的是这个文件上的 flock，探法是试着拿同一把锁，回答的含义一样。
 pub fn stack_lock_busy(root: &Path) -> Result<bool, String> {
     let path = crate::config::site_paths::stack_lock(root);
     match imp::open_exclusive(&path) {
@@ -226,24 +230,46 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use std::path::Path;
+    use std::fs::{File, OpenOptions, TryLockError};
+    use std::path::{Path, PathBuf};
 
     use super::{InstanceGuard, InstanceNames};
 
-    pub fn acquire(_names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
-        Ok(Some(InstanceGuard { note: None }))
+    fn lock_path(dir: &Path, name: &str) -> PathBuf {
+        let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        dir.join(format!("{clean}.lock"))
     }
 
+    pub fn acquire(names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
+        let dir = std::env::temp_dir().join("aios-deploy-dash-locks");
+        std::fs::create_dir_all(&dir)?;
+        let mut files = Vec::with_capacity(2);
+        for name in [&names.global, &names.local] {
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(&dir, name))?;
+            match file.try_lock() {
+                Ok(()) => files.push(file),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Ok(Some(InstanceGuard { _files: files, note: None }))
+    }
+
+    /// `stack.sh` 起停时在这个文件上拿着一把独占的 flock。这里只读打开、试着拿同一把锁，拿到马上放掉；
+    /// 别人拿着的时候回 WouldBlock。
     pub fn open_exclusive(path: &Path) -> std::io::Result<()> {
-        std::fs::File::open(path).map(drop)
+        let file = File::open(path)?;
+        file.try_lock().map_err(std::io::Error::from)?;
+        let _ = file.unlock();
+        Ok(())
     }
 
-    pub fn is_sharing_violation(_e: &std::io::Error) -> bool {
-        false
+    pub fn is_sharing_violation(e: &std::io::Error) -> bool {
+        e.kind() == std::io::ErrorKind::WouldBlock
     }
 
     pub fn current_user() -> Option<String> {
-        None
+        std::env::var("USER").ok().or_else(|| std::env::var("LOGNAME").ok()).filter(|s| !s.is_empty())
     }
 
     pub fn is_network_drive(_letter: char) -> bool {
@@ -329,6 +355,14 @@ mod tests {
             std::fs::create_dir_all(crate::config::site_paths::stack_lock(&odd)).unwrap();
             let err = stack_lock_busy(&odd).unwrap_err();
             assert!(err.contains("stack.lock"), "打不开又不是被占：原因带回去，照占着算：{err}");
+        }
+        #[cfg(not(windows))]
+        {
+            let held = std::fs::File::open(&lock).unwrap();
+            held.lock().unwrap();
+            assert_eq!(stack_lock_busy(&root), Ok(true), "像 stack.sh 那样拿着 flock：占着");
+            drop(held);
+            assert_eq!(stack_lock_busy(&root), Ok(false), "放开以后：没占");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

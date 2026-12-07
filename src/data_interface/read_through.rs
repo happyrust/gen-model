@@ -1,27 +1,13 @@
 //! 数据面读透（Read-through）：把一批元素在**钉住会话**上的数据面终态写进库。
-//!
 //! 出处：`docs/plans/2026-09-05-kv-mem-zero-ingest-read-through-plan.md` §3.2 / §3.3。
 //! 读透形态（`options::data_face() == ReadThrough`）下不做基线、不开数据窗口，`pe` /
 //! `ATT_<noun>` / `ATT_UDA` / `pe_owner` 行有两个来源，都走这里：
-//!
 //! * **写透**：e3d-model 生成一根时 DFS 已经把子树每个元素读过一遍
-//!   （`GenerationOutcome::visited`），生成端把这份名单 ∪ 根的祖先链交进来；
 //! * **按需**：`POST /api/v1/element/ensure` 把一个元素 ∪ 祖先链 ∪ 若干层后代交进来。
-//!
-//! 三条纪律：
-//!
-//! 1. **行形状只有一份**（宪法 II，计划不变量 R2）：渲染走 [`ElementRows::render`]，与
-//!    基线（`versioned_db::baseline`）、增量（`increment_pipeline`）同一个渲染器；读取走
-//!    [`read_ele_data`]，与生产收集器同一条读法。`pe.sesno` 仍是元素 **last-touch** 会话
-//!    （终稿记录所在页反查，[`PageSessions`]），不许拿生成时点顶替——那会让同一张表里
-//!    出现两种 `sesno` 含义。
 //! 2. **动词 `UPSERT`**：缓存刷新是幂等的，同一元素再读一次就是刷新；元素**没了**由窗口
 //!    软删（`pe.deleted = true`），不在这里做根范围先删后插。
 //! 3. **只写本库**（ADR-058 S3，不变量 R4）：`RefNo::dbno()` 不等于 `source.dbnum` 的一律
 //!    不写、计入 `foreign`——CATA 元素永不进 `pe` / `ATT_*`，别的 DESI 库的元素归它自己的
-//!    那次写透。
-//!
-//! 它是缓存，不是前置（不变量 R3）：调用方拿到 `Err` 只许记警告，不许拦模型发布。
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -44,9 +30,7 @@ use super::ele_ops::{ElementRows, UdaKeyMap, UdaRowPolicy};
 use super::pe_batch;
 
 /// 一次读透读的是哪个 DESI 库的哪一版文件。
-///
 /// `set` 里那个库钉在 `sesno` 上；`file` 是同一个文件——last-touch 会话要从它的会话链
-/// 与目标会话索引反查，`DbSet` 不露这两样。
 #[derive(Debug, Clone)]
 pub struct ReadThroughSource {
     pub dbnum: u32,
@@ -68,7 +52,6 @@ pub struct ReadThroughReceipt {
     /// 不属于 `dbnum` 的 refno（CATA / 别的 DESI），一律不写。
     pub foreign: usize,
     /// 目标会话索引里没有的 refno（PDMS 记法）。名单来自 DFS 或树，索引里却没有，
-    /// 多半是文件在生成与写透之间前进了——不静默。
     pub missing: Vec<String>,
     /// 提交的语句块数（一个元素一块）。
     pub statements: usize,
@@ -94,8 +77,6 @@ pub struct RenderedElements {
 }
 
 /// Serialises data-plane commits per database while leaving file parsing free
-/// to run in parallel.  The SQL emitted below supplies the second line of
-/// defence: a transactional element-session guard.
 pub struct ReadThroughCommitCoordinator {
     lanes: DashMap<u32, Arc<tokio::sync::Mutex<()>>>,
 }
@@ -242,9 +223,7 @@ const MAX_ANCESTOR_DEPTH: usize = 128;
 
 /// `root` 的祖先链，自下而上直到 WORL（WORL 的 owner 无效，链在那儿停）。走的是 `set` 上的
 /// owner 导航（e3d-io `DbElement::owner`，池级缓存命中），不另建一份 owner 表。
-///
 /// 祖先链是 plant-ui `nouns_of(anc)`、房间的 `pe_owner` 上溯与隐式直管的 `in.owner` 都要的；
-/// 一条链几层，便宜。
 pub fn ancestors_of(set: &Arc<DbSet>, root: RefNo) -> anyhow::Result<Vec<RefNo>> {
     let mut seen: BTreeSet<(u32, u32)> = BTreeSet::from([(root.word0, root.word1)]);
     let mut out = Vec::new();
@@ -296,9 +275,6 @@ fn pdms_str(refno: RefNo) -> String {
 }
 
 /// 渲染半边（同步、只读文件、不碰库）：每个元素 → 终态行 + last-touch 会话。
-///
-/// 与 `stream_baseline` 对同一元素渲出的行必须逐字段相同——它是这条路唯一的验收
-/// （`tests/read_through_rows_parity.rs`）。
 pub fn render_rows(
     set: &Arc<DbSet>,
     source: &ReadThroughSource,
@@ -400,7 +376,6 @@ pub(crate) fn render_rows_with_catalog(
 }
 
 /// Convert a frozen render into the exact idempotent transactions stored in
-/// the local mirror spool.  This deliberately performs no database reads.
 pub(crate) fn rendered_transaction_batches(
     rendered: &RenderedElements,
     source: &ReadThroughSource,
@@ -466,7 +441,6 @@ fn mirror_epoch_guard(dbnum: u32, sesno: u32, commit_id: &str) -> String {
 }
 
 /// Render a complete frozen source job and durably enqueue it without touching
-/// SurrealDB.  Model publication uses this as its fail-closed hand-off.
 pub(crate) fn spool_write_through(
     set: &Arc<DbSet>,
     source: &ReadThroughSource,
@@ -480,7 +454,7 @@ pub(crate) fn spool_write_through(
             super::mdb_membership::resolve(option, &option.project_name, &option.mdb_name)
                 .map(Arc::new)
         })?;
-    let schema = Arc::new(super::direct_store::DirectSchema::open_from_env()?);
+    let schema = super::direct_store::DirectSchema::shared()?;
     let provider = super::uda_catalog_provider::UdaCatalogProvider::shared(&membership, schema);
     // Dictionary epoch and the source (dbnum, sesno) below describe this job;
     // rendering its UDA definitions does not require an MDB element snapshot.
@@ -548,8 +522,6 @@ async fn execute_serial(
     let mut transaction_statements = Vec::with_capacity(statements.len() + 1);
     if let Some(epoch_statement) = epoch_statement {
         // Keep the epoch change in the first successful data transaction.  A
-        // process crash can therefore never expose changed cache rows under
-        // the old version stamp.
         transaction_statements.push((None, epoch_statement));
     }
     transaction_statements.extend(
@@ -758,7 +730,6 @@ mod tests {
         assert_eq!(epoch, Some(2), "new content advances the persistent epoch");
     }
 
-    /// 本模块与基线 / 增量共用同一个渲染器与同一条读法，自己不拼 `pe` 行、不另开一条读元素
     /// 的路（不变量 R2）；写语句只有 `UPSERT`（幂等刷新），没有 `INSERT` / `CREATE` / 根范围
     /// `DELETE`（Q2）。
     #[test]
@@ -787,10 +758,7 @@ mod tests {
             "applied_sesno",
             "stream_baseline(",
         ] {
-            assert!(
-                !body.contains(forbidden),
-                "read_through 不许出现 {forbidden}"
-            );
+            assert!(!body.contains(forbidden), "read_through 不许出现 {forbidden}");
         }
     }
 }

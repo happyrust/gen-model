@@ -230,6 +230,7 @@ fn check_candidates() -> anyhow::Result<()> {
                     model_target: None,
                     manifest_hash: "probe".into(),
                     geometry_count: 1,
+                    published_line_count: 0,
                     published_via: "regen".into(),
                     room: None,
                 },

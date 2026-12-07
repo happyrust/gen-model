@@ -42,7 +42,7 @@ logs_*.txt
 DbOption.toml.*
 rustc-ice-*.txt
 
-# 本地 vendor 克隆：Cargo.toml 已按 git URL + rev 拉取 aios-parse-pdms / occt-rs，
+# 本地 vendor 克隆：Cargo.toml 已按 git URL + rev 拉取 aios-parse-pdms 等依赖，
 # 这里的副本自带 .git，入库会变成拉不出来的 gitlink
 /vendor/
 

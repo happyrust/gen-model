@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.6",
+  "site": "SCB",
+  "data": {
+    "generated_at": "2026-11-24T07:52:08Z",
+    "location": "ding-scb",
+    "queued": 0,
+    "in_flight": {
+      "inbox_id": "uuid",
+      "from": "yi-scb",
+      "file_name": "scb6000_0001",
+      "dbnum": 6000,
+      "sesno": 113,
+      "stage": "download",
+      "started_at": "2026-11-24T07:52:05Z",
+      "attempt": 1,
+      "bytes_done": 2604000,
+      "bytes_total": 4200000
+    },
+    "published": [
+      {
+        "at": "2026-11-24T07:52:05Z",
+        "file_name": "scb6000_0001",
+        "dbnum": 6000,
+        "sesno_from": 112,
+        "sesno_to": 113,
+        "cba_bytes": 4200000,
+        "diff": { "inserted": 3, "deleted": 0, "modified": 12 },
+        "status": "ok"
+      }
+    ],
+    "landed": [
+      {
+        "inbox_id": "uuid",
+        "from": "yi-scb",
+        "file_name": "scb6000_0001",
+        "dbnum": 6000,
+        "sesno": 113,
+        "received_at": "2026-11-24T07:52:05Z",
+        "finished_at": "2026-11-24T07:52:08Z",
+        "outcome": "landed",
+        "error": null,
+        "next_retry_at": null,
+        "increment": { "state": "queued", "task_id": "t-123" }
+      }
+    ]
+  }
+}

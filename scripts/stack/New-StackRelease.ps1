@@ -19,8 +19,9 @@
   （可选，配了 sources.deploy_dash_exe / deploy_agent_exe 时）：
     deploy-dash.exe  deploy-dash-agent.exe  VC++ 运行时的 DLL（随工具目录提供；缺省在包根目录，可用 deploy_tools_dir 调整）
   bin\        surreal.exe  aios-database.exe  rs-server.exe  VC++ 运行时的 DLL   nginx\nginx.exe  nginx\conf\mime.types
+              mosquitto\   （可选）异地协同的 broker：mosquitto.exe、mosquitto_passwd.exe、配套 DLL 和许可证
   config\     DbOption.factory.toml（后端配置的模板）
-  resource\   后端的 resource     schema\   E3D 库结构定义     web\   plant-ui 网页版     www\   plant3d-web 的构建产物
+  resource\   后端的 resource（surreal\*.surql 与 PBS 的两张配置表）     schema\   E3D 库结构定义     web\   plant-ui 网页版     www\   plant3d-web 的构建产物
   rs-server\  resource\  assets\（rs-server 的运行文件；入口起它之前拷进它的运行目录）
               web\pkg\  web\virtual-hole\（它在根路径上提供的 plant-ui 网页包；rs_server_plant_ui: false 时不带）
   redist\     VC++ 运行时的安装程序（备用）
@@ -154,6 +155,41 @@ if ($rsExe) { Copy-One $rsExe 'bin\rs-server.exe' }
 Copy-One (Get-Source 'nginx_exe') 'bin\nginx\nginx.exe'
 Copy-One (Get-Source 'nginx_mime_types') 'bin\nginx\conf\mime.types'
 
+# 异地协同的 broker（可选）。sources.mosquitto_dir 没写、或目录不在、或里面没有 mosquitto.exe：只警告，包里不带，出包不失败。
+$mosquittoCopied = $false
+$mosquittoExe = ''
+$mosquittoVersion = ''
+$mosqSrc = [string](Opt $src 'mosquitto_dir' '')
+if (-not $mosqSrc) {
+    Write-Warning 'sources.mosquitto_dir 没写：包里不带 bin\mosquitto（这台机器就不能当异地协同的 broker）'
+} elseif (-not (Test-Path -LiteralPath $mosqSrc -PathType Container)) {
+    Write-Warning "sources.mosquitto_dir 指的目录不在，跳过 bin\mosquitto：$mosqSrc"
+} else {
+    $mosqSrc = (Resolve-Path -LiteralPath $mosqSrc).Path
+    $mosquittoExe = Join-Path $mosqSrc 'mosquitto.exe'
+    if (-not (Test-Path -LiteralPath $mosquittoExe -PathType Leaf)) {
+        Write-Warning "sources.mosquitto_dir 里没有 mosquitto.exe，跳过 bin\mosquitto：$mosqSrc"
+        $mosquittoExe = ''
+    } else {
+        $dst = Join-Path $stage 'bin\mosquitto'
+        New-Folder $dst
+        $n = 0
+        foreach ($file in @(Get-ChildItem -LiteralPath $mosqSrc -File -Force)) {
+            if ($file.Name -ieq 'Uninstall.exe') { continue }
+            $keep = $file.Extension -in @('.exe', '.dll') -or $file.Name -in @('epl-v20', 'edl-v10', 'NOTICE.md', 'LICENSE', 'LICENSE.txt', 'README.md', 'ChangeLog.txt', 'SECURITY.md')
+            if (-not $keep) { continue }
+            [System.IO.File]::Copy($file.FullName, (Join-Path $dst $file.Name), $true)
+            $n += 1
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $dst 'mosquitto_passwd.exe') -PathType Leaf)) {
+            Write-Warning 'bin\mosquitto 里没有 mosquitto_passwd.exe：代理建不了账号'
+        }
+        $mosquittoCopied = $true
+        $mosquittoVersion = Get-ExeVersionString (Join-Path $dst 'mosquitto.exe') '2.1.2'
+        Step "  mosquitto $mosquittoVersion ：$n 个文件 → bin\mosquitto（EPL-2.0 / BSD-3）"
+    }
+}
+
 # 部署工具（可选，向后兼容）：deploy-dash.exe 与 deploy-dash-agent.exe
 $deployDashExe = Get-Source 'deploy_dash_exe' -Optional
 $deployAgentExe = Get-Source 'deploy_agent_exe' -Optional
@@ -284,11 +320,29 @@ $blankedNames = @($blankLog | Where-Object { $_.lines -gt 0 } | ForEach-Object {
 $absentNames = @($blankLog | Where-Object { $_.lines -eq 0 } | ForEach-Object { $_.key })
 Step "  后端配置模板：清空了 $($blankedNames.Count) 个键的值（$($blankedNames -join '、')）$(if ($absentNames.Count -gt 0) { '；模板里没有的：' + ($absentNames -join '、') })；留着的账号口令键：$(if ($keptLog.Count -gt 0) { $keptLog -join '、' } else { '没有' })"
 # 后端的 resource 里只带数据库函数脚本（和以前的发布包一样）；入口起后端之前把它们拷进后端的工作目录。
-$surrealSource = Join-Path (Get-Source 'backend_resource') 'surreal'
+# SurrealQL 权威脚本已统一收口至 vendor\old-aios-core\resource\surreal；优先读 backend_resource\surreal，缺失时回退到兄弟 vendor\old-aios-core。
+$backendRes = Get-Source 'backend_resource'
+$surrealSource = Join-Path $backendRes 'surreal'
+if (@(Get-ChildItem -LiteralPath $surrealSource -Filter '*.surql' -File -ErrorAction SilentlyContinue).Count -eq 0) {
+    $coreSurrealCandidate = Join-Path (Split-Path -Parent (Split-Path -Parent $backendRes)) 'vendor\old-aios-core\resource\surreal'
+    if (Test-Path -LiteralPath $coreSurrealCandidate -PathType Container) {
+        $surrealSource = $coreSurrealCandidate
+    }
+}
 $n = 0
 foreach ($file in @(Get-ChildItem -LiteralPath $surrealSource -Filter '*.surql' -File -ErrorAction SilentlyContinue)) { Copy-One $file.FullName "resource\surreal\$($file.Name)"; $n += 1 }
-if ($n -eq 0) { Fail "sources.backend_resource 下面没有 surreal\*.surql：$surrealSource" }
+if ($n -eq 0) { Fail "sources.backend_resource 下面和 vendor\old-aios-core\resource\surreal 都没有 *.surql：$surrealSource" }
 Step "  resource\surreal\：$n 个文件"
+# 配置表：后端也按「当前目录\resource」读，PBS 重建要的 ssc_level.xlsx、专业分类.xlsx 缺一张就拒绝重建。
+# 缺省带这两张，放在 resource\ 根下（入口起后端之前拷进后端的工作目录）；说明文件里的 backend_resource_files 可以换名单（写成空数组 = 一张不带）。
+$resourceFiles = @(Opt $s 'backend_resource_files' @('ssc_level.xlsx', '专业分类.xlsx'))
+foreach ($fileName in $resourceFiles) {
+    if ("$fileName" -notmatch '^[^\\/:*?"<>|]+$') { Fail "backend_resource_files 里只能写 resource 根下的文件名，现在有一个「$fileName」" }
+    $from = Join-Path (Get-Source 'backend_resource') $fileName
+    if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { Fail "sources.backend_resource 下面没有 $fileName（后端按「当前目录\resource」读它；确实不带，就把它从说明文件的 backend_resource_files 里去掉）：$from" }
+    Copy-One $from "resource\$fileName"
+}
+if ($resourceFiles.Count -gt 0) { Step "  resource\：$($resourceFiles -join '、')" }
 # 库结构定义：缺省整个带；说明文件里的 e3d_schema_exclude 可以点名不带的（比如里面的 README.md）。
 $n = Copy-Tree (Get-Source 'e3d_schema') 'schema' @(Opt $s 'e3d_schema_exclude' @())
 Step "  schema\：$n 个文件"
@@ -324,9 +378,24 @@ if ($null -ne $fv) {
 $surqlCheck = $null
 $plantUiCheck = $null
 if ($rsExe) {
-    $rsExclude = @(Opt $s 'rs_server_resource_exclude' @('HOLE_RECORD\*.json', 'metadata_archive\*', 'threed_blueprint\*'))
+    $rsExclude = @(Opt $s 'rs_server_resource_exclude' @(
+        'HOLE_RECORD\*.json',
+        'metadata_archive\*',
+        'threed_blueprint\*',
+        '【元数据】计划安排*.xlsx',
+        '20220614-SSC房间下组织结构.pdf',
+        '化工元数据导入测试.xlsx'
+    ))
     $n = Copy-Tree (Get-Source 'rs_server_resource') 'rs-server\resource' $rsExclude
     Step "  rs-server\resource\：$n 个文件"
+    $rsRequiredFiles = @(Opt $s 'rs_server_resource_required' @('布置密码本-新元数据标准映射.xlsx', '公称直径对照表.txt'))
+    foreach ($reqFile in $rsRequiredFiles) {
+        if ("$reqFile" -notmatch '^[^\\/:*?"<>|]+$') { Fail "rs_server_resource_required 里只能写 rs-server\\resource 根下的文件名，现在有一个「$reqFile」" }
+        $reqPath = Join-Path (Join-Path $stage 'rs-server\resource') $reqFile
+        if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf)) {
+            Fail "rs-server 的 resource 下缺少必需运行文件 $reqFile（缺它会导致元数据映射或公称直径转换失效；确实不要可在说明文件里设 rs_server_resource_required）：$reqPath"
+        }
+    }
     $rsAssets = Get-Source 'rs_server_assets' -Optional
     if ($rsAssets) { $n = Copy-Tree $rsAssets 'rs-server\assets'; Step "  rs-server\assets\：$n 个文件" }
     if (@(Get-ChildItem -LiteralPath (Join-Path $stage 'rs-server\resource\surreal') -Filter '*.surql' -ErrorAction SilentlyContinue).Count -eq 0) { Fail 'rs-server 的 resource\surreal\ 里没有 .surql，它起不来' }
@@ -450,6 +519,23 @@ function Ensure-ToolComponent([string[]]$Ids, [string]$DefaultId, [string]$Defau
 
 Ensure-ToolComponent @('deploy-dash', 'deploy_dash', 'panel') 'deploy-dash' '部署面板 deploy-dash' $deployDashRel $deployDashExe ([string](Opt $s 'deploy_dash_version' ''))
 Ensure-ToolComponent @('deploy-agent', 'deploy_agent', 'deploy-dash-agent', 'deploy_dash_agent', 'agent') 'deploy-agent' '无界面代理 deploy-dash-agent' $deployAgentRel $deployAgentExe ([string](Opt $s 'deploy_agent_version' ''))
+if ($mosquittoCopied) {
+    $haveMosq = $false
+    foreach ($c in $componentsList) {
+        if ([string](Opt $c 'id' '') -eq 'mosquitto') { $haveMosq = $true; break }
+    }
+    if (-not $haveMosq) {
+        [void]$componentsList.Add([pscustomobject][ordered]@{
+            id      = 'mosquitto'
+            title   = '协同 broker Eclipse Mosquitto'
+            version = $(if ($mosquittoVersion) { $mosquittoVersion } else { '2.1.2' })
+            path    = 'bin/mosquitto/mosquitto.exe'
+            source  = 'Eclipse Mosquitto（EPL-2.0 / BSD-3，许可证原文在 bin/mosquitto）'
+            dirty   = $false
+            note    = '由部署代理托管；配置和数据在 run\broker，升级不覆盖'
+        })
+    }
+}
 $components = $componentsList.ToArray()
 
 $notIncluded = @(Opt $s 'not_included_fixes' @())

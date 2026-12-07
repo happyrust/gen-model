@@ -4,7 +4,7 @@ name: Linux binary
 # 与 windows-binary.yml 的差别有三处：一是 path 依赖的五个 vendor 仓要自己克隆到 ../vendor
 # （另把 gen-model/vendor/shared 软链过去：运行期/编译期路径——include_str!、fixture——走它）
 # （windows 那条从 2026-09-11 起就是因为少了这一步在 34 秒里挂掉的），二是 plant-ui 的
-# web/public 要落在同级目录（web_service 用 include_bytes! 嵌它），三是 protoc / libclang
+# web/public 要落在同级目录（web_service 用 include_bytes! 嵌它），三是 protoc
 # 换成 linux 版。工具链版本、feature 组合与 windows 那条保持一致。
 
 on:
@@ -69,7 +69,7 @@ jobs:
             exit 1
           fi
           mkdir -p vendor
-          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core; do
+          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core e3d-draft; do
             git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
               "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
             echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short HEAD)"
@@ -107,12 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev unzip
-          # manifold-sys 的 bindgen 要 libclang；.cargo/config.toml 里填的是 runner 上不存在的
-          # D:\LLVM\bin，force = false 所以这里给的环境变量说了算。
-          libclang_dir="$(dirname "$(find /usr/lib/llvm-* -name 'libclang.so*' -print -quit)")"
-          echo "LIBCLANG_PATH=${libclang_dir}" >> "$GITHUB_ENV"
-          echo "libclang: ${libclang_dir}"
+          sudo apt-get install -y pkg-config libssl-dev unzip
 
       - name: Install protoc
         run: |
@@ -160,9 +155,9 @@ jobs:
           if [[ "$cached_version" == *"g86f8c7a1b"* || "$cached_version" == *"ge4ca50df0"* ]]; then
             echo "复用上一轮已成功构建并保存的 refactor 二进制：$cached_version"
           else
-            cargo build --release --bin aios-database \
+            cargo build --release -p aios-server --bin aios-database \
               --no-default-features \
-              --features ws,gen_model,manifold,project_hd,http_api
+              --features project_hd,http_api
           fi
 
       # 只在没命中同一 key 时保存，避免每次运行都重写同一份大缓存（写也算额度与时长）。
@@ -206,7 +201,11 @@ jobs:
           cp deploysrc/bundle/DbOption.toml dist/aios-database-linux-x64/DbOption.toml
           chmod +x dist/aios-database-linux-x64/install_backend.sh
           mkdir -p dist/aios-database-linux-x64/resource
-          cp -r gen-model/resource/surreal dist/aios-database-linux-x64/resource/
+          if [ -d vendor/old-aios-core/resource/surreal ]; then
+            cp -r vendor/old-aios-core/resource/surreal dist/aios-database-linux-x64/resource/
+          else
+            cp -r gen-model/resource/surreal dist/aios-database-linux-x64/resource/
+          fi
           # 目标机已经运行 install_backend.sh 校验过的 fork 版 SurrealDB。安装脚本会先核版本；
           # 不符合 rev 45013fc9 就拒绝部署，不能再从受限 GITHUB_TOKEN 下载历史 artifact。
 

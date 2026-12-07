@@ -2,7 +2,7 @@
 
 **ADR**：`docs/adr/ADR-047-hard-edges-come-from-the-profile.md`
 **证据**：`docs/evidence/2026-08-24-ida-gm-collar-ruled-solid.md` §六
-**前身**：specs/009 的 T040b（记了一年、一直「本期不实现」）；`d0088e93` 引入的 10° 阈值
+**前身**：`d0088e93` 引入的 10° 阈值
 
 ## 问题
 

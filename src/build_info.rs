@@ -1,9 +1,5 @@
 //! Build identity embedded into every `aios-database` executable.
-//!
 //! `CARGO_PKG_VERSION` is the release line. `BUILD_ID` identifies one concrete
-//! build inside that line and is what binary patch manifests record. Exact
-//! patch eligibility is still decided by SHA-256; a human-readable version is
-//! never trusted as a substitute for the source hash.
 
 use serde::Serialize;
 
@@ -33,9 +29,7 @@ pub const E3D_ATTLIB_BUILD_ID: &str = env!("E3D_ATTLIB_BUILD_ID");
 pub fn vendor_build_ids() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
-        format!(
-            "e3d-model {E3D_MODEL_BUILD_ID}、e3d-io {E3D_IO_BUILD_ID}、e3d-attlib {E3D_ATTLIB_BUILD_ID}"
-        )
+        format!("e3d-model {E3D_MODEL_BUILD_ID}、e3d-io {E3D_IO_BUILD_ID}、e3d-attlib {E3D_ATTLIB_BUILD_ID}")
     })
 }
 
@@ -43,9 +37,7 @@ pub fn vendor_build_ids() -> &'static str {
 pub fn build_time() -> &'static str {
     static TIME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TIME.get_or_init(|| {
-        let epoch = BUILD_EPOCH
-            .parse::<i64>()
-            .expect("valid embedded build epoch");
+        let epoch = BUILD_EPOCH.parse::<i64>().expect("valid embedded build epoch");
         let utc = chrono::DateTime::from_timestamp(epoch, 0).expect("valid build timestamp");
         utc.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
             .format("%Y-%m-%d %H:%M:%S %:z")
@@ -106,8 +98,7 @@ mod tests {
         assert!(info.build_id.starts_with(info.version));
         assert!(!info.git_commit.is_empty());
         assert!(!info.target.is_empty());
-        let parsed =
-            chrono::DateTime::parse_from_str(info.build_time, "%Y-%m-%d %H:%M:%S %:z").unwrap();
+        let parsed = chrono::DateTime::parse_from_str(info.build_time, "%Y-%m-%d %H:%M:%S %:z").unwrap();
         assert_eq!(parsed.timestamp().to_string(), BUILD_EPOCH);
         assert!(display_version().starts_with(&format!("{VERSION} (built ")));
         assert_eq!(info.e3d_model_build_id, E3D_MODEL_BUILD_ID);

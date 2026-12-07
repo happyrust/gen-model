@@ -413,7 +413,7 @@ else {
         # 符号。RUSTFLAGS 一给就整体顶掉配置里的 rustflags，这里只把 -Z threads=8 带回来；行表级调试信息够把偏移解到函数与行号。
         $env:RUSTFLAGS = '-Z threads=8'
         $env:CARGO_PROFILE_RELEASE_DEBUG = 'line-tables-only'
-        cargo build --release --features http_api --bin aios-database
+        cargo build --release -p aios-server --features http_api --bin aios-database
         if ($LASTEXITCODE) { throw "cargo build 失败（exit $LASTEXITCODE）" }
     }
     finally {
@@ -492,10 +492,14 @@ if (Test-Path -LiteralPath $browserConfigPath) {
     Write-Step "剔除 web\config.json（由服务按 DbOption.toml 动态提供）"
 }
 
-# aios_core 的连接入口仍会从进程 CWD 读取 resource/surreal；即使后端另有内置快照，
-# 目录缺失也会在内置兜底执行前以 os error 3 退出。所有发布档位都把本仓同版脚本
-# 放进包根，不能依赖打包机或外部 workspace 恰好带着一份。
-$repoSurrealDir = Join-Path $RepoRoot 'resource\surreal'
+# SurrealQL 权威脚本已统一收口至 vendor\old-aios-core\resource\surreal；
+# 仍随包放入 resource\surreal 以兼容旧版外部进程，优先取 aios-core 权威目录。
+$coreSurrealDir = Join-Path (Split-Path -Parent $RepoRoot) 'vendor\old-aios-core\resource\surreal'
+$repoSurrealDir = if (Test-Path -LiteralPath $coreSurrealDir -PathType Container) {
+    $coreSurrealDir
+} else {
+    Join-Path $RepoRoot 'resource\surreal'
+}
 if (-not (Test-Path -LiteralPath $repoSurrealDir -PathType Container)) {
     throw "缺后端 SurrealQL 资源目录：$repoSurrealDir"
 }

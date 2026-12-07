@@ -75,11 +75,7 @@ drain 带 `attempts < 5` 门槛做死信，`attempts > 0` 的根不进批量、�
 
 ## 可复现命令
 
-release 可执行文件需要 `D:\Rust\target\debug` 里那 104 个 DLL（OpenCASCADE 等），
-release 目录下一个都没有，不加进 PATH 会直接 `STATUS_DLL_NOT_FOUND` 退出。
-
 ```powershell
-$env:PATH = "D:\Rust\target\debug;$env:PATH"
 $env:AIOS_FOLD_TEST_FILE = "D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\amssys"
 
 # 窗口规模 / 重复度分布 / 收益估算（只读，不连库）

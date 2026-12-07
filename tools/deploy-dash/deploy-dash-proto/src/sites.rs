@@ -65,6 +65,10 @@ pub struct SiteSummary {
     pub version: String,
     /// 启用了几个服务、几个正常；还没采到这个站点的状态（代理刚起，或者文件夹不在了）是 `null`。
     pub services: Option<SiteServiceCount>,
+    /// 工程参数里的工程代号，原样（不改大小写）。读不到或没填是空串。
+    /// 空串不写出这个键：老的站点清单夹具往返不变，新客户端按缺省读成空串。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
 }
 
 /// `GET /v1/sites`：这台机器上的站点。默认站点排第一条，其余按登记的先后。
@@ -119,6 +123,18 @@ pub struct NewSiteServices {
     /// 房间名称关键字（含任一个即可）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_key_words: Option<Vec<String>>,
+    /// 房间节点类型（如 `FRMW`、`SBFR`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_noun: Option<String>,
+    /// 面板搜索层数（1..=8）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_panel_depth: Option<u32>,
+    /// 房间号提取正则（空串 = 默认按 `-` 分割取最后一段）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_extract_rule: Option<String>,
+    /// 房间号命名正则（空串 = 不校验）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_name_rule: Option<String>,
 }
 
 /// 口令不进调试输出：只写有没有给。

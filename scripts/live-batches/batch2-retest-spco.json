@@ -5,7 +5,7 @@
     "expands/cascade 自足重建 ref_rev。本店切面（出清+bran 重生成后）消费者=75。"
   ],
   "config": "python/testbed/DbOption-pytest",
-  "features": "http_api",
+  "features": "project_hd",
   "default_timeout_secs": 1200,
   "tests": [
     { "name": "live_rebuild_ref_rev_covers_shared_spco_consumers",

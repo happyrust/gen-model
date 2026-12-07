@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "agent_version": "0.1.6",
+  "installed": true,
+  "version": "2.1.2",
+  "running": true,
+  "pid": 1234,
+  "started_at": "2026-11-23T09:00:00Z",
+  "desired": "running",
+  "bind": "0.0.0.0",
+  "port": 1883,
+  "port_owner": null,
+  "accounts": [
+    { "username": "collab-scb-main", "group_id": "scb-main", "created_at": "2026-11-23T09:00:00Z" }
+  ],
+  "last_error": null,
+  "firewall": {
+    "rule_name": "AiosCollabBroker-1883",
+    "command": "netsh advfirewall firewall add rule name=\"AiosCollabBroker-1883\" dir=in action=allow protocol=TCP localport=1883"
+  }
+}

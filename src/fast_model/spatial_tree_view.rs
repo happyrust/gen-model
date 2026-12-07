@@ -1,25 +1,12 @@
 //! 房间层级树（plant3d-web ADR 0068；计划
 //! `plant3d-web/docs/plans/2026-09-20-spatial-room-hierarchy-tree-plan.md` §4.1 / §4.2）：
-//!
 //! - `GET /api/v1/spatial/nearby/tree`（[`crate::fast_model::spatial_query::nearby_tree`]）：同 `nearby` 的一次查询，
 //!   `rooms=` 必填，命中不分页、按 refno 去重后折成 **房间 → 专业 → 最小交付单元类型 → 单元 → 构件**，
 //!   不属于任何单元的构件归专业下的「其他构件」按 noun 分；
 //! - `GET /api/v1/spatial/rooms/{refno}/tree`（[`room_tree_params`]）：以房间自身的包围盒为范围、`rooms=` 它自己的同一棵树，
-//!   给模型树 ROOM 标签页浏览一间房。
-//!
 //! 两层新信息都在服务端补：**构件属于哪几间所选房间**来自 `rooms=` 解算时顺手保留的 `RoomScope::member_rooms`
-//! （ADR 0067 的边本来就有 `面板`，只是此前没留）；**构件属于哪个最小交付单元**沿属主链找首个
-//! `delivery_unit_types` 里的 noun（[`unit_root_of_shared`]），逐级记忆同 `spatial_discipline`——链上每个走过的元素都记下答案，
-//! 换代（会话指纹变了）整体清空，锁只罩查表 / 写回、不罩记录读。
-//!
-//! 计数按 refno 去重：一个构件在一间房下只出现一次；横跨多间所选房间的构件在每间房下都出现（Q3，任一归属），
 //! `total_count` 只算一次，叶子上带 `shared_rooms`。叶子随树内联（refno / noun / 距离，不带名字），叶子放置数超过
-//! [`DEFAULT_LEAF_CAP`] 时整体省略、客户端按 `unit=` / `other_noun=` 只取一组（[`LeafSelector`]）。
-//!
 //! **直段**（`tubes=1`，plant3d-web 方案 B，2026-09-22；计划 `docs/plans/2026-09-22-room-tree-tube-segments-backend-dev-plan.md`）：
-//! 隐式管身不进空间树（ADR-072 D4），所以折树拆成两段（[`draft_tree`] → [`TreeDraft::tube_roots`] → [`TreeDraft::finish`]），中间按树里出现的
-//! BRAN 单元读根名下的管身记录（`spatial_tree_tubes`），直段按与管件同一把尺过范围（`measure_box_in_range`）、按两端管件的房归房、挂到单元下
-//! （[`TreeTube`]），独立 `tube_count` / `total_tube_count`、放置数计入 `leaf_count`；缺省关，关着时响应与旧版逐字节相同。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
@@ -45,19 +32,9 @@ pub const DEFAULT_LEAF_CAP: usize = 5000;
 /// 属主链最多爬多少级（与 `spatial_discipline` 同）。
 const MAX_DEPTH: usize = 4096;
 
-// ---------------------------------------------------------------------------
 // 最小交付单元根
-// ---------------------------------------------------------------------------
 
-/// 一个构件所属的最小交付单元：属主链上（含自身）首个 noun 在 `delivery_unit_types` 里的元素。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnitRoot {
-    pub refno: RefU64,
-    /// 大写。
-    pub noun: String,
-    /// 单元的 `NAME`，没有为空串。
-    pub name: String,
-}
+pub use aios_rule_check::UnitRoot;
 
 /// 沿 OWNER 往上找单元（或到顶 / 到 SITE·ZONE·WORL / 读不出 / 成环 / 超深）。`memoised` 是「这一级有没有现成答案」的查表，
 /// 命中就截断；回 `(这次走过、还没有答案的路径, 单元)`，路径上的元素都该记成这个答案。
@@ -81,11 +58,7 @@ fn walk_to_unit(
             break None;
         };
         if is_delivery_unit_noun(&step.noun, unit_types) {
-            break Some(UnitRoot {
-                refno: current,
-                noun: step.noun.trim().to_ascii_uppercase(),
-                name: step.name,
-            });
+            break Some(UnitRoot { refno: current, noun: step.noun.trim().to_ascii_uppercase(), name: step.name, });
         }
         if is_coarse_hierarchy_noun(&step.noun) {
             break None;
@@ -105,25 +78,14 @@ pub struct UnitMemo {
 }
 
 impl UnitMemo {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     /// 已经记过多少个元素（单测钉「只读一次」用）。
-    pub fn len(&self) -> usize {
-        self.values.len()
-    }
+    pub fn len(&self) -> usize { self.values.len() }
 
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
+    pub fn is_empty(&self) -> bool { self.values.is_empty() }
 
-    pub fn unit_root_of(
-        &mut self,
-        lineage: &dyn Lineage,
-        unit_types: &[String],
-        refno: RefU64,
-    ) -> Option<UnitRoot> {
+    pub fn unit_root_of(&mut self, lineage: &dyn Lineage, unit_types: &[String], refno: RefU64) -> Option<UnitRoot> {
         let (path, answer) = walk_to_unit(lineage, unit_types, refno, |current| {
             self.values.get(&current).cloned()
         });
@@ -158,11 +120,7 @@ fn with_shared<R>(
     let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
     let stale = guard.as_ref().is_none_or(|shared| shared.epoch != epoch);
     if stale {
-        *guard = Some(SharedUnitMemo {
-            epoch,
-            unit_types: load_types().into(),
-            values: HashMap::new(),
-        });
+        *guard = Some(SharedUnitMemo { epoch, unit_types: load_types().into(), values: HashMap::new(), });
     }
     f(guard
         .as_mut()
@@ -193,7 +151,6 @@ fn unit_root_of_in(
 }
 
 /// 生产入口：按 `epoch`（`DirectTreeService` 的会话指纹）取共享记忆答某元素所属的最小交付单元。
-/// 类型表 = `configured_delivery_unit_types()`（`/health.delivery_unit_types` 那张）。
 pub fn unit_root_of_shared(lineage: &dyn Lineage, epoch: u64, refno: RefU64) -> Option<UnitRoot> {
     unit_root_of_in(
         shared_slot(),
@@ -204,9 +161,7 @@ pub fn unit_root_of_shared(lineage: &dyn Lineage, epoch: u64, refno: RefU64) -> 
     )
 }
 
-// ---------------------------------------------------------------------------
 // 参数
-// ---------------------------------------------------------------------------
 
 /// 叶子超上限之后「只取这一组」的选择器：`unit=<单元 refno>` 或 `other_noun=<NOUN>`。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,7 +209,6 @@ pub struct TreeOptions {
     pub leaf_cap: usize,
     pub only: Option<LeafSelector>,
     /// `tubes=1`（计划 §2.1；D6 缺省**关**）：BRAN 单元下补直段行（[`TreeTube`]）与各层 `tube_count`。关着时响应与不认识
-    /// 这个参数的旧版**逐字节相同**——新键全是 `Option` + `skip_serializing_if`。
     pub tubes: bool,
     /// 见 [`DEFAULT_TUBE_ROOT_CAP`]。
     pub tube_root_cap: usize,
@@ -262,12 +216,7 @@ pub struct TreeOptions {
 
 impl Default for TreeOptions {
     fn default() -> Self {
-        Self {
-            leaf_cap: DEFAULT_LEAF_CAP,
-            only: None,
-            tubes: false,
-            tube_root_cap: DEFAULT_TUBE_ROOT_CAP,
-        }
+        Self { leaf_cap: DEFAULT_LEAF_CAP, only: None, tubes: false, tube_root_cap: DEFAULT_TUBE_ROOT_CAP, }
     }
 }
 
@@ -295,9 +244,7 @@ pub fn room_tree_params(room: RefU64, raw: &RawSpatialQuery) -> Result<SpatialQu
         Some(text) => {
             let value = parse_f32("radius", text)?;
             if !(0.0..=MAX_RADIUS_MM).contains(&value) {
-                return Err(format!(
-                    "radius（房间盒外扩量）必须在 [0, {MAX_RADIUS_MM}] mm 之内（收到 {text}）"
-                ));
+                return Err(format!("radius（房间盒外扩量）必须在 [0, {MAX_RADIUS_MM}] mm 之内（收到 {text}）"));
             }
             value
         }
@@ -318,9 +265,7 @@ pub fn room_tree_params(room: RefU64, raw: &RawSpatialQuery) -> Result<SpatialQu
     Ok(params)
 }
 
-// ---------------------------------------------------------------------------
 // 响应
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TreeLeaf {
@@ -336,7 +281,6 @@ pub struct TreeLeaf {
 }
 
 /// 一段直管（`tubes=1`；计划 §2.1）。身份是 `(所属单元 refno, from, to, ordinal)` 四元组（D3）；`from` / `to` 是两端管件的 `a_b`
-/// ——容器头 / 尾那一段的一端是 BRAN 自己。直段没有 refno，不计入任何 `count`。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TreeTube {
     /// 同 `(from, to)` 内的序号（`route_ordinal`），无关两段常为 0。
@@ -479,7 +423,6 @@ struct SpecAcc {
 }
 
 /// 折树的第一段产物（计划 §2.2）：过滤 / 排 / 去重 / 单元 / 折入 `per_room` 都做完了，只差直段与出响应。
-/// 中间那一步（读直段）可能要 `await`（冷读库），所以拆开：`draft_tree` 与 [`TreeDraft::finish`] 各在一段阻塞线程上跑，
 /// [`TreeDraft::tube_roots`] 说要读哪些根。`tubes` 关着时 [`assemble_tree`] 直接 `finish(None)`，行为与拆分前逐字节相同。
 pub struct TreeDraft {
     state: SpatialTreeState,
@@ -491,7 +434,6 @@ pub struct TreeDraft {
     /// 过滤、按距离排、按 refno 去重后的命中。
     hits: Vec<Hit>,
     /// 过滤前树上取到的全部候选 refno：直段归房时区分「两端在范围里却不是任一所选房间的成员 = 属于别处」与
-    /// 「两端根本不在范围里 = 解不出」（[`TreeDraft::place_tubes`]）。
     candidate_refnos: HashSet<RefU64>,
     /// 每条命中放到了几间房。
     shared: Vec<usize>,
@@ -510,7 +452,6 @@ pub struct TubeRoots {
 }
 
 /// 读回来的直段（[`TreeDraft::finish`] 的入参）：`by_root` 是 [`TubeRoots::roots`] 里每根名下的直段（没有就是空表），
-/// `truncated` / `roots_total` 原样来自 [`TubeRoots`]，出响应时进 `tubes_truncated` 与 warning。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TubeSupplement {
     pub by_root: HashMap<RefU64, Vec<TubeRecord>>,
@@ -558,8 +499,7 @@ pub fn draft_tree(
 
     let room_count = scope.rooms.len();
     let all_rooms: Vec<usize> = (0..room_count).collect();
-    let mut per_room: Vec<BTreeMap<i64, SpecAcc>> =
-        (0..room_count).map(|_| BTreeMap::new()).collect();
+    let mut per_room: Vec<BTreeMap<i64, SpecAcc>> = (0..room_count).map(|_| BTreeMap::new()).collect();
     let mut shared = vec![1usize; hits.len()];
     let mut leaf_count = 0usize;
     for (index, hit) in hits.iter().enumerate() {
@@ -578,22 +518,14 @@ pub fn draft_tree(
             let spec = specs.entry(hit.spec_value).or_default();
             match &unit {
                 Some(root) => {
-                    let acc = spec
-                        .units
-                        .entry(root.noun.clone())
-                        .or_default()
-                        .entry(root.refno)
-                        .or_default();
+                    let acc = spec.units.entry(root.noun.clone()).or_default().entry(root.refno).or_default();
                     if acc.root.is_none() {
                         acc.root = Some(root.clone());
                     }
                     acc.members.push(index);
                 }
                 None => spec
-                    .others
-                    .entry(hit.noun.trim().to_ascii_uppercase())
-                    .or_default()
-                    .push(index),
+                    .others.entry(hit.noun.trim().to_ascii_uppercase()).or_default().push(index),
             }
             leaf_count += 1;
         }
@@ -649,7 +581,6 @@ impl TreeDraft {
     }
 
     /// `tubes=1` 时要读直段的根（计划 §2.2 / §2.6）：树里出现的 BRAN 单元，去重、按最近成员距离（再 refno）排，
-    /// 截到 `tube_root_cap`。关着时为空。
     pub fn tube_roots(&self) -> TubeRoots {
         if !self.options.tubes {
             return TubeRoots::default();
@@ -713,7 +644,6 @@ impl TreeDraft {
                 .or_insert_with(|| attrs.noun_of(refno).unwrap_or_default())
                 .clone()
         };
-
         let mut tube_hits: Vec<TubeHit> = Vec::new();
         if !nouns_allow_tubes {
             return tube_hits;
@@ -846,7 +776,6 @@ impl TreeDraft {
         } = self;
         let total_count = hits.len();
         let room_count = scope.rooms.len();
-
         let inline_all = options.only.is_none() && leaf_count <= options.leaf_cap;
         let inline_for = |selected: bool| inline_all || (options.only.is_some() && selected);
         let leaf = |index: usize| TreeLeaf {
@@ -876,7 +805,6 @@ impl TreeDraft {
                 .position(|candidate| candidate == noun)
                 .unwrap_or(unit_types.len())
         };
-
         let mut order: Vec<usize> = (0..room_count).collect();
         order.sort_by(|a, b| {
             scope.rooms[*a]
@@ -978,10 +906,7 @@ impl TreeDraft {
                     count: spec_count,
                     tube_count: tubes_on.then_some(spec_tubes),
                     unit_types: unit_types_out,
-                    others: TreeOthers {
-                        count: others_count,
-                        by_noun,
-                    },
+                    others: TreeOthers { count: others_count, by_noun, },
                 });
             }
             if params.rooms.is_none() && room_total == 0 && room_tubes == 0 {
@@ -998,12 +923,10 @@ impl TreeDraft {
                 specs: specs_out,
             });
         }
-
         let mut warnings =
             response_warnings(&center, params.rooms.as_ref().map(|_| scope)).unwrap_or_default();
         if params.rooms.is_none() {
             // 「未归属房间」这一组本身就是正常归宿：房间模型只覆盖有面板的房间，
-            // 场地、支架、跨房间的管道都不属于任何一间房。这类构件照旧挂进
             // 「未归属房间」，但不再产出警告——条数在 `room_status.unresolved` 里。
             if scope.source == "unavailable" {
                 warnings.push("房间归属服务暂不可用，命中构件保留在「未归属房间」中".to_string());
@@ -1020,7 +943,6 @@ impl TreeDraft {
                 supplement.by_root.len()
             ));
         }
-
         let mut room_status = scope.status_json();
         if params.rooms.is_none() {
             room_status.rooms = rooms_out
@@ -1064,15 +986,10 @@ mod tests {
     use std::cell::Cell;
 
     /// 本文件的用例独占 `4000000015/*` 这一组 refno。
-    fn refno(seq: u32) -> RefU64 {
-        RefU64::from_two_nums(4_000_000_015, seq)
-    }
+    fn refno(seq: u32) -> RefU64 { RefU64::from_two_nums(4_000_000_015, seq) }
 
-    fn types() -> Vec<String> {
-        ["BRAN", "HANG", "SUPPO", "EQUI"].map(String::from).to_vec()
-    }
+    fn types() -> Vec<String> { ["BRAN", "HANG", "SUPPO", "EQUI"].map(String::from).to_vec() }
 
-    /// 查表属主链：`(refno, noun, name, owner)`，读一次记一次数。
     struct TableLineage {
         steps: HashMap<RefU64, LineageStep>,
         reads: Cell<usize>,
@@ -1086,11 +1003,7 @@ mod tests {
                     .map(|(seq, noun, name, owner)| {
                         (
                             refno(*seq),
-                            LineageStep {
-                                noun: noun.to_string(),
-                                name: name.to_string(),
-                                owner: owner.map(refno),
-                            },
+                            LineageStep { noun: noun.to_string(), name: name.to_string(), owner: owner.map(refno), },
                         )
                     })
                     .collect(),
@@ -1126,34 +1039,13 @@ mod tests {
     fn unit_root_is_the_nearest_delivery_unit_up_the_owner_chain_or_none() {
         let lineage = lineage();
         let mut memo = UnitMemo::new();
-        let unit = memo
-            .unit_root_of(&lineage, &types(), refno(100))
-            .expect("TUBI sits under a BRAN");
-        assert_eq!(
-            (unit.refno, unit.noun.as_str(), unit.name.as_str()),
-            (refno(10), "BRAN", "/P-B1")
-        );
+        let unit = memo.unit_root_of(&lineage, &types(), refno(100)).expect("TUBI sits under a BRAN");
+        assert_eq!((unit.refno, unit.noun.as_str(), unit.name.as_str()), (refno(10), "BRAN", "/P-B1"));
         assert_eq!(lineage.reads.get(), 2, "TUBI + BRAN 两次读，PIPE 不用再爬");
-
-        assert_eq!(
-            memo.unit_root_of(&lineage, &types(), refno(200)),
-            None,
-            "PANE 一路到 ZONE 都不是单元"
-        );
-        assert_eq!(
-            lineage.reads.get(),
-            2 + 4,
-            "PANE / FRMW / STRU / ZONE 各读一次"
-        );
-        assert_eq!(
-            memo.unit_root_of(&lineage, &types(), refno(201)),
-            None,
-            "读不出记录 = 无单元"
-        );
-
-        let equi = memo
-            .unit_root_of(&lineage, &types(), refno(300))
-            .expect("EQUI is its own unit");
+        assert_eq!(memo.unit_root_of(&lineage, &types(), refno(200)), None, "PANE 一路到 ZONE 都不是单元");
+        assert_eq!(lineage.reads.get(), 2 + 4, "PANE / FRMW / STRU / ZONE 各读一次");
+        assert_eq!(memo.unit_root_of(&lineage, &types(), refno(201)), None, "读不出记录 = 无单元");
+        let equi = memo.unit_root_of(&lineage, &types(), refno(300)).expect("EQUI is its own unit");
         assert_eq!(equi.refno, refno(300));
         assert_eq!(equi.name, "/E1");
     }
@@ -1164,13 +1056,10 @@ mod tests {
         let mut memo = UnitMemo::new();
         memo.unit_root_of(&lineage, &types(), refno(100));
         let before = lineage.reads.get();
-        let sibling = memo
-            .unit_root_of(&lineage, &types(), refno(101))
-            .expect("ELBO under the same BRAN");
+        let sibling = memo.unit_root_of(&lineage, &types(), refno(101)).expect("ELBO under the same BRAN");
         assert_eq!(sibling.refno, refno(10));
         assert_eq!(lineage.reads.get(), before + 1, "只读 ELBO 自己，BRAN 已记");
         assert_eq!(memo.len(), 3, "TUBI / BRAN / ELBO 都记了");
-
         memo.unit_root_of(&lineage, &types(), refno(200));
         let before = lineage.reads.get();
         assert_eq!(memo.unit_root_of(&lineage, &types(), refno(20)), None);
@@ -1190,39 +1079,23 @@ mod tests {
         );
         assert_eq!(lineage.reads.get(), reads + 1, "同代：兄弟只读自己");
         assert!(slot.try_lock().is_ok(), "调用结束时锁不在手上");
-
         let reads = lineage.reads.get();
         assert_eq!(
             unit_root_of_in(&slot, types, &lineage, 2, refno(101)).map(|u| u.refno),
             Some(refno(10))
         );
-        assert_eq!(
-            lineage.reads.get(),
-            reads + 2,
-            "换代整体清空：ELBO + BRAN 重读"
-        );
+        assert_eq!(lineage.reads.get(), reads + 2, "换代整体清空：ELBO + BRAN 重读");
     }
 
     #[test]
     fn leaf_selector_parses_unit_or_other_noun_but_not_both() {
         assert_eq!(LeafSelector::parse(None, None), Ok(None));
-        assert_eq!(
-            LeafSelector::parse(Some(" 4000000015/10 "), None),
-            Ok(Some(LeafSelector::Unit(refno(10))))
-        );
-        assert_eq!(
-            LeafSelector::parse(None, Some("pane")),
-            Ok(Some(LeafSelector::OtherNoun("PANE".into())))
-        );
+        assert_eq!(LeafSelector::parse(Some(" 4000000015/10 "), None), Ok(Some(LeafSelector::Unit(refno(10)))));
+        assert_eq!(LeafSelector::parse(None, Some("pane")), Ok(Some(LeafSelector::OtherNoun("PANE".into()))));
         assert!(LeafSelector::parse(Some("abc"), None).is_err());
         assert!(LeafSelector::parse(Some("1_1"), Some("PANE")).is_err());
-        assert_eq!(
-            LeafSelector::Unit(refno(10)).label(),
-            format!("unit:{}", refno(10))
-        );
+        assert_eq!(LeafSelector::Unit(refno(10)).label(), format!("unit:{}", refno(10)));
     }
-
-    // ---- 折树 ----
 
     use crate::fast_model::model_memory_store::ModelMemoryStore;
     use crate::fast_model::spatial_query::scan_tree;
@@ -1233,14 +1106,9 @@ mod tests {
     use parry3d::bounding_volume::Aabb;
 
     fn entry(seq: u32, noun: &str, min: [f32; 3], max: [f32; 3]) -> RStarBoundingBox {
-        RStarBoundingBox::new(
-            Aabb::new(min.into(), max.into()),
-            RefnoEnum::from(refno(seq)),
-            noun.to_string(),
-        )
+        RStarBoundingBox::new(Aabb::new(min.into(), max.into()), RefnoEnum::from(refno(seq)), noun.to_string())
     }
 
-    /// 查表属性：专业、单元、名字、noun（只给不在命中里的直段两端用，读一次记一次数）。
     #[derive(Default)]
     struct TableAttrs {
         specs: HashMap<RefU64, i64>,
@@ -1251,36 +1119,22 @@ mod tests {
     }
 
     impl ElementAttributes for TableAttrs {
-        fn dbnum_of(&self, _refno: RefU64) -> Option<u32> {
-            Some(4_000_000_015)
-        }
-        fn name_of(&self, refno: RefU64) -> Option<String> {
-            self.names.get(&refno).cloned()
-        }
-        fn spec_value_of(&self, refno: RefU64) -> i64 {
-            self.specs.get(&refno).copied().unwrap_or(0)
-        }
-        fn unit_root_of(&self, refno: RefU64) -> Option<UnitRoot> {
-            self.units.get(&refno).cloned()
-        }
+        fn dbnum_of(&self, _refno: RefU64) -> Option<u32> { Some(4_000_000_015) }
+        fn name_of(&self, refno: RefU64) -> Option<String> { self.names.get(&refno).cloned() }
+        fn spec_value_of(&self, refno: RefU64) -> i64 { self.specs.get(&refno).copied().unwrap_or(0) }
+        fn unit_root_of(&self, refno: RefU64) -> Option<UnitRoot> { self.units.get(&refno).cloned() }
         fn noun_of(&self, refno: RefU64) -> Option<String> {
-            self.noun_reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.noun_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.nouns.get(&refno).cloned()
         }
     }
 
     fn unit(seq: u32, noun: &str, name: &str) -> UnitRoot {
-        UnitRoot {
-            refno: refno(seq),
-            noun: noun.into(),
-            name: name.into(),
-        }
+        UnitRoot { refno: refno(seq), noun: noun.into(), name: name.into(), }
     }
 
     /// 1 TUBI / 2 ELBO 挂 BRAN 10，3 NOZZ 挂 EQUI 20，4 PANE 无单元（树上两条条目），6 TUBI 挂 BRAN 11 且跨两间房，
     /// 7 FLOOR 无单元、只在第二间房；5 GWALL 在范围里却不是任一所选房间的成员（被 `rooms=` 滤掉的那一类）。
-    /// 房间 51「R2」在前（下标 0）、52「R1」在后（下标 1）——输出按房间号排要反过来。
     fn fixture() -> (AccelerationTree, TableAttrs, RoomScope) {
         let tree = AccelerationTree::load(vec![
             entry(1, "TUBI", [1.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
@@ -1309,14 +1163,8 @@ mod tests {
         };
         let scope = room_scope_with_member_rooms(
             vec![
-                RoomRef {
-                    refno: refno(51).to_string(),
-                    room_num: "R2".into(),
-                },
-                RoomRef {
-                    refno: refno(52).to_string(),
-                    room_num: "R1".into(),
-                },
+                RoomRef { refno: refno(51).to_string(), room_num: "R2".into(), },
+                RoomRef { refno: refno(52).to_string(), room_num: "R1".into(), },
             ],
             [
                 (refno(1), vec![0]),
@@ -1346,14 +1194,7 @@ mod tests {
     fn tree_of(options: &TreeOptions) -> TreeResponse {
         let (tree, attrs, scope) = fixture();
         let params = origin_params(&format!("{},{}", refno(51), refno(52)));
-        let scan = scan_tree(
-            &tree,
-            SpatialTreeState::Ready,
-            &params,
-            None,
-            &ModelMemoryStore::default(),
-        )
-        .expect("scan");
+        let scan = scan_tree(&tree, SpatialTreeState::Ready, &params, None, &ModelMemoryStore::default()).expect("scan");
         assemble_tree(scan, &params, &attrs, &scope, &types(), options)
     }
 
@@ -1367,17 +1208,13 @@ mod tests {
     #[test]
     fn tree_folds_hits_into_room_spec_unit_type_unit_and_others_with_dedup_and_shared_rooms() {
         let tree = tree_of(&TreeOptions::default());
-        assert_eq!(
-            tree.total_count, 6,
-            "refno 4 的两条条目只算一条；5 不是房间成员"
-        );
+        assert_eq!(tree.total_count, 6, "refno 4 的两条条目只算一条；5 不是房间成员");
         assert_eq!(tree.candidate_count, 8);
         assert_eq!(tree.leaf_count, 7, "6 跨两房、各算一次放置");
         assert!(tree.leaves_inline);
         assert_eq!(tree.inlined, None);
         assert_eq!(tree.delivery_unit_types, types());
         assert_eq!(tree.room_status.matched, 6);
-
         assert_eq!(
             tree.rooms
                 .iter()
@@ -1397,23 +1234,11 @@ mod tests {
             [(0, 1), (1, 1)]
         );
         assert_eq!(r1.specs[0].others.by_noun[0].noun, "FLOOR");
-        assert_eq!(
-            leaf_refnos(&r1.specs[0].others.by_noun[0].elements),
-            [refno(7).to_string()]
-        );
+        assert_eq!(leaf_refnos(&r1.specs[0].others.by_noun[0].elements), [refno(7).to_string()]);
         let shared = &r1.specs[1].unit_types[0].units[0];
         assert_eq!(shared.refno, refno(11).to_string());
-        assert_eq!(
-            (shared.noun.as_str(), shared.name.as_deref()),
-            ("BRAN", None),
-            "空名字给 null"
-        );
-        assert_eq!(
-            shared.elements.as_ref().unwrap()[0].shared_rooms,
-            Some(2),
-            "跨两房的构件带 shared_rooms"
-        );
-
+        assert_eq!((shared.noun.as_str(), shared.name.as_deref()), ("BRAN", None), "空名字给 null");
+        assert_eq!(shared.elements.as_ref().unwrap()[0].shared_rooms, Some(2), "跨两房的构件带 shared_rooms");
         let r2 = &tree.rooms[1];
         assert_eq!((r2.name.as_deref(), r2.count), (Some("/R2-RM"), 5));
         assert_eq!(
@@ -1425,20 +1250,9 @@ mod tests {
             "0「其他」在前"
         );
         let others = &r2.specs[0].others;
-        assert_eq!(
-            (
-                others.count,
-                others.by_noun[0].noun.as_str(),
-                others.by_noun[0].count
-            ),
-            (1, "PANE", 1)
-        );
+        assert_eq!((others.count, others.by_noun[0].noun.as_str(), others.by_noun[0].count), (1, "PANE", 1));
         let pane = &others.by_noun[0].elements.as_ref().unwrap()[0];
-        assert_eq!(
-            (pane.distance, pane.shared_rooms),
-            (4.0, None),
-            "去重保留距离最近的那条"
-        );
+        assert_eq!((pane.distance, pane.shared_rooms), (4.0, None), "去重保留距离最近的那条");
         let spec1 = &r2.specs[1];
         assert_eq!(
             spec1
@@ -1455,18 +1269,11 @@ mod tests {
                 .iter()
                 .map(|u| (u.refno.clone(), u.count, u.min_distance))
                 .collect::<Vec<_>>(),
-            [
-                (refno(10).to_string(), 2, 1.0),
-                (refno(11).to_string(), 1, 5.0)
-            ],
+            [(refno(10).to_string(), 2, 1.0), (refno(11).to_string(), 1, 5.0)],
             "单元按最近成员距离"
         );
         assert_eq!(bran_units[0].name.as_deref(), Some("/B10"));
-        assert_eq!(
-            leaf_refnos(&bran_units[0].elements),
-            [refno(1).to_string(), refno(2).to_string()],
-            "构件按距离"
-        );
+        assert_eq!(leaf_refnos(&bran_units[0].elements), [refno(1).to_string(), refno(2).to_string()], "构件按距离");
         assert_eq!(spec1.unit_types[1].units[0].name.as_deref(), Some("/E20"));
         assert_eq!(spec1.others.count, 0);
         assert!(spec1.others.by_noun.is_empty());
@@ -1474,11 +1281,7 @@ mod tests {
 
     #[test]
     fn leaf_cap_omits_every_element_and_a_selector_inlines_just_one_group() {
-        let capped = tree_of(&TreeOptions {
-            leaf_cap: 3,
-            only: None,
-            ..TreeOptions::default()
-        });
+        let capped = tree_of(&TreeOptions { leaf_cap: 3, only: None,..TreeOptions::default() });
         assert!(!capped.leaves_inline);
         assert_eq!((capped.leaf_count, capped.leaf_cap), (7, 3));
         for room in &capped.rooms {
@@ -1497,64 +1300,33 @@ mod tests {
             }
         }
         assert_eq!(capped.total_count, 6, "计数不受省略影响");
-
         let one_unit = tree_of(&TreeOptions {
             leaf_cap: 3,
             only: Some(LeafSelector::Unit(refno(10))),
             ..TreeOptions::default()
         });
         assert!(!one_unit.leaves_inline);
-        assert_eq!(
-            one_unit.inlined.as_deref(),
-            Some(format!("unit:{}", refno(10)).as_str())
-        );
+        assert_eq!(one_unit.inlined.as_deref(), Some(format!("unit:{}", refno(10)).as_str()));
         let r2 = &one_unit.rooms[1];
         let bran_units = &r2.specs[1].unit_types[0].units;
-        assert_eq!(
-            leaf_refnos(&bran_units[0].elements).len(),
-            2,
-            "点到的单元带叶子"
-        );
+        assert_eq!(leaf_refnos(&bran_units[0].elements).len(), 2, "点到的单元带叶子");
         assert!(bran_units[1].elements.is_none(), "别的单元不带");
         assert!(r2.specs[0].others.by_noun[0].elements.is_none());
-
         let one_noun = tree_of(&TreeOptions {
             leaf_cap: 3,
             only: Some(LeafSelector::OtherNoun("PANE".into())),
             ..TreeOptions::default()
         });
-        assert_eq!(
-            leaf_refnos(&one_noun.rooms[1].specs[0].others.by_noun[0].elements),
-            [refno(4).to_string()]
-        );
-        assert!(
-            one_noun.rooms[0].specs[0].others.by_noun[0]
-                .elements
-                .is_none(),
-            "FLOOR 组不带"
-        );
-        assert!(
-            one_noun.rooms[1].specs[1].unit_types[0].units[0]
-                .elements
-                .is_none()
-        );
-
+        assert_eq!(leaf_refnos(&one_noun.rooms[1].specs[0].others.by_noun[0].elements), [refno(4).to_string()]);
+        assert!(one_noun.rooms[0].specs[0].others.by_noun[0].elements.is_none(), "FLOOR 组不带");
+        assert!(one_noun.rooms[1].specs[1].unit_types[0].units[0].elements.is_none());
         let serialised = serde_json::to_value(&capped).expect("json");
         let first_unit = &serialised["rooms"][1]["specs"][1]["unit_types"][0]["units"][0];
         assert!(first_unit.get("elements").is_none(), "省略的叶子键不出现");
         assert!(serialised.get("inlined").is_none());
     }
 
-    // ---- 直段（tubes=1，方案 B）----
-
-    fn tube_record(
-        bran: u32,
-        from: u32,
-        to: u32,
-        ordinal: u32,
-        min: [f32; 3],
-        max: [f32; 3],
-    ) -> TubeRecord {
+    fn tube_record(bran: u32, from: u32, to: u32, ordinal: u32, min: [f32; 3], max: [f32; 3]) -> TubeRecord {
         TubeRecord {
             bran: refno(bran),
             ordinal,
@@ -1566,9 +1338,6 @@ mod tests {
         }
     }
 
-    /// BRAN 10 的六段（a 两端都是房 0 的成员；b 在范围外；c 从容器头到 1；d 到一个不在命中里的 8；e 两端都不在范围里、解不出；
-    /// h 一端是 5——在范围里却不是任一所选房间的成员 = 属于别处）、BRAN 11 的两段（f 一端是跨两房的 6；g 一端是只在房 1 的 7）、
-    /// BRAN 12（不在树上）的一段。
     fn supplement() -> TubeSupplement {
         TubeSupplement {
             by_root: HashMap::from([
@@ -1590,10 +1359,7 @@ mod tests {
                         tube_record(11, 7, 13, 0, [6.0, 0.0, 0.0], [6.5, 1.0, 1.0]),
                     ],
                 ),
-                (
-                    refno(12),
-                    vec![tube_record(12, 1, 2, 0, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])],
-                ),
+                (refno(12), vec![tube_record(12, 1, 2, 0, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])]),
             ]),
             roots_total: 2,
             truncated: false,
@@ -1601,10 +1367,7 @@ mod tests {
     }
 
     fn tubes_on(options: TreeOptions) -> TreeOptions {
-        TreeOptions {
-            tubes: true,
-            ..options
-        }
+        TreeOptions { tubes: true,..options }
     }
 
     fn tube_tree_with(
@@ -1613,14 +1376,7 @@ mod tests {
         supplement: TubeSupplement,
     ) -> (TreeResponse, TableAttrs) {
         let (tree, attrs, scope) = fixture();
-        let scan = scan_tree(
-            &tree,
-            SpatialTreeState::Ready,
-            params,
-            None,
-            &ModelMemoryStore::default(),
-        )
-        .expect("scan");
+        let scan = scan_tree(&tree, SpatialTreeState::Ready, params, None, &ModelMemoryStore::default()).expect("scan");
         let draft = draft_tree(scan, params, &attrs, &scope, options);
         let response = draft.finish(&attrs, &scope, &types(), Some(supplement));
         (response, attrs)
@@ -1656,21 +1412,13 @@ mod tests {
         }
     }
 
-    /// D6：`tubes` 关着时（缺省）响应里**不出现**任何直段键——旧客户端 / 金样看到的字节与拆分前相同；
     /// 拆成两段的 `draft_tree` + `finish(None)` 与一段式 `assemble_tree` 同一个答案。
     #[test]
     fn tubes_off_keeps_the_response_free_of_every_tube_key() {
         let (tree, attrs, scope) = fixture();
         let params = origin_params(&format!("{},{}", refno(51), refno(52)));
         let one_shot = assemble_tree(
-            scan_tree(
-                &tree,
-                SpatialTreeState::Ready,
-                &params,
-                None,
-                &ModelMemoryStore::default(),
-            )
-            .expect("scan"),
+            scan_tree(&tree, SpatialTreeState::Ready, &params, None, &ModelMemoryStore::default()).expect("scan"),
             &params,
             &attrs,
             &scope,
@@ -1678,14 +1426,7 @@ mod tests {
             &TreeOptions::default(),
         );
         let two_step = draft_tree(
-            scan_tree(
-                &tree,
-                SpatialTreeState::Ready,
-                &params,
-                None,
-                &ModelMemoryStore::default(),
-            )
-            .expect("scan"),
+            scan_tree(&tree, SpatialTreeState::Ready, &params, None, &ModelMemoryStore::default()).expect("scan"),
             &params,
             &attrs,
             &scope,
@@ -1709,70 +1450,38 @@ mod tests {
         assert_eq!(one_shot.leaf_count, 7, "直段不算进 leaf_count");
     }
 
-    /// `tubes=1`：范围内的直段按两端管件的房挂到 BRAN 单元下（D4 (i)；两端都解不出的按单元所在的房兜底），
-    /// 逐层 `tube_count`、跨房只算一次的 `total_tube_count`、直段放置数计入 `leaf_count`（D7）；`count` 一个不变。
     #[test]
     fn tubes_on_hangs_segments_under_bran_units_by_their_end_rooms_and_counts_them_apart() {
         let (tree, attrs) = tube_tree_of(&tubes_on(TreeOptions::default()));
         assert_eq!(tree.total_count, 6, "构件计数不变");
-        assert_eq!(
-            tree.total_tube_count,
-            Some(6),
-            "b 在范围外、h 一端是范围里的非成员（属于别处）、BRAN 12 不在树上；f 跨两房只算一次"
-        );
+        assert_eq!(tree.total_tube_count, Some(6), "b 在范围外、h 一端是范围里的非成员（属于别处）、BRAN 12 不在树上；f 跨两房只算一次");
         assert_eq!(tree.tubes_truncated, Some(false));
-        assert_eq!(
-            tree.leaf_count,
-            7 + 7,
-            "7 个构件放置 + 7 个直段放置（f 两间房各一次）"
-        );
+        assert_eq!(tree.leaf_count, 7 + 7, "7 个构件放置 + 7 个直段放置（f 两间房各一次）");
         assert!(tree.leaves_inline);
         assert!(tree.warnings.is_none());
-
         let r1 = &tree.rooms[0];
-        assert_eq!(
-            (r1.room_num.as_str(), r1.count, r1.tube_count),
-            ("R1", 2, Some(2))
-        );
+        assert_eq!((r1.room_num.as_str(), r1.count, r1.tube_count), ("R1", 2, Some(2)));
         assert_eq!(r1.specs[0].tube_count, Some(0), "「其他」专业没有直段");
         assert_eq!(r1.specs[1].tube_count, Some(2));
         let bran11_in_r1 = &r1.specs[1].unit_types[0].units[0];
         assert_eq!(
-            (
-                bran11_in_r1.refno.as_str(),
-                bran11_in_r1.count,
-                bran11_in_r1.tube_count
-            ),
+            (bran11_in_r1.refno.as_str(), bran11_in_r1.count, bran11_in_r1.tube_count),
             (refno(11).to_string().as_str(), 1, Some(2))
         );
         assert_eq!(
             tube_ends(&bran11_in_r1.tubes),
-            [
-                (refno(6).to_string(), refno(11).to_string(), 0),
-                (refno(7).to_string(), refno(13).to_string(), 0),
-            ],
+            [(refno(6).to_string(), refno(11).to_string(), 0), (refno(7).to_string(), refno(13).to_string(), 0),],
             "f 经 6 跨两房、g 经 7 只在房 1"
         );
         let f = &bran11_in_r1.tubes.as_ref().unwrap()[0];
-        assert_eq!(
-            (f.shared_rooms, f.to_noun.as_str()),
-            (Some(2), "BRAN"),
-            "到容器尾那一端的 noun 是 BRAN 自己"
-        );
+        assert_eq!((f.shared_rooms, f.to_noun.as_str()), (Some(2), "BRAN"), "到容器尾那一端的 noun 是 BRAN 自己");
         assert_eq!(f.distance, 5.5);
         assert_eq!(f.length, 500.0);
         assert_eq!(f.aabb.min, [5.5, 0.0, 0.0]);
         let g = &bran11_in_r1.tubes.as_ref().unwrap()[1];
-        assert_eq!(
-            (g.shared_rooms, g.from_noun.as_str(), g.to_noun.as_str()),
-            (None, "FLOOR", "")
-        );
-
+        assert_eq!((g.shared_rooms, g.from_noun.as_str(), g.to_noun.as_str()), (None, "FLOOR", ""));
         let r2 = &tree.rooms[1];
-        assert_eq!(
-            (r2.room_num.as_str(), r2.count, r2.tube_count),
-            ("R2", 5, Some(5))
-        );
+        assert_eq!((r2.room_num.as_str(), r2.count, r2.tube_count), ("R2", 5, Some(5)));
         let spec1 = &r2.specs[1];
         assert_eq!(spec1.tube_count, Some(5));
         assert_eq!(
@@ -1785,12 +1494,7 @@ mod tests {
         );
         let bran10 = &spec1.unit_types[0].units[0];
         assert_eq!(
-            (
-                bran10.refno.as_str(),
-                bran10.count,
-                bran10.tube_count,
-                bran10.min_distance
-            ),
+            (bran10.refno.as_str(), bran10.count, bran10.tube_count, bran10.min_distance),
             (refno(10).to_string().as_str(), 2, Some(4), 1.0)
         );
         assert_eq!(
@@ -1809,30 +1513,13 @@ mod tests {
                 .iter()
                 .map(|t| (t.from_noun.as_str(), t.to_noun.as_str(), t.invalid))
                 .collect::<Vec<_>>(),
-            [
-                ("BRAN", "TUBI", false),
-                ("TUBI", "ELBO", false),
-                ("ELBO", "VALV", true),
-                ("VALV", "", false)
-            ],
+            [("BRAN", "TUBI", false), ("TUBI", "ELBO", false), ("ELBO", "VALV", true), ("VALV", "", false)],
             "两端 noun：容器 = BRAN、命中里的用命中、不在命中里的读一次、读不出为空"
         );
-        assert_eq!(
-            attrs.noun_reads.load(std::sync::atomic::Ordering::Relaxed),
-            3,
-            "8 读一次记住、9 / 13 各一次"
-        );
+        assert_eq!(attrs.noun_reads.load(std::sync::atomic::Ordering::Relaxed), 3, "8 读一次记住、9 / 13 各一次");
         assert!(tubes.iter().all(|t| t.shared_rooms.is_none()));
         let bran11_in_r2 = &spec1.unit_types[0].units[1];
-        assert_eq!(
-            (
-                bran11_in_r2.tube_count,
-                tube_ends(&bran11_in_r2.tubes).len()
-            ),
-            (Some(1), 1),
-            "g 不在房 0"
-        );
-
+        assert_eq!((bran11_in_r2.tube_count, tube_ends(&bran11_in_r2.tubes).len()), (Some(1), 1), "g 不在房 0");
         let json = serde_json::to_value(&tree).expect("json");
         let mut keys = HashSet::new();
         walk_json(&json, &mut |key| {
@@ -1849,25 +1536,14 @@ mod tests {
         ] {
             assert!(keys.contains(key), "{key} 该出现");
         }
-        assert_eq!(
-            json["rooms"][1]["specs"][1]["unit_types"][1]["units"][0]["tube_count"], 0,
-            "EQUI 单元也带 tube_count=0"
-        );
+        assert_eq!(json["rooms"][1]["specs"][1]["unit_types"][1]["units"][0]["tube_count"], 0, "EQUI 单元也带 tube_count=0");
     }
 
-    /// D7：直段放置数与叶子共用 `leaf_cap`——超了就连 `tubes` 一起省略；`unit=` 点到的单元连直段一起内联。
     #[test]
     fn tube_rows_share_the_leaf_cap_and_the_unit_selector() {
-        let (capped, _) = tube_tree_of(&tubes_on(TreeOptions {
-            leaf_cap: 10,
-            ..TreeOptions::default()
-        }));
+        let (capped, _) = tube_tree_of(&tubes_on(TreeOptions { leaf_cap: 10,..TreeOptions::default() }));
         assert!(!capped.leaves_inline, "7 + 7 > 10");
-        assert_eq!(
-            (capped.leaf_count, capped.total_tube_count),
-            (14, Some(6)),
-            "计数不受省略影响"
-        );
+        assert_eq!((capped.leaf_count, capped.total_tube_count), (14, Some(6)), "计数不受省略影响");
         for room in &capped.rooms {
             for spec in &room.specs {
                 for group in &spec.unit_types {
@@ -1891,24 +1567,12 @@ mod tests {
         }));
         let bran_units = &one_unit.rooms[1].specs[1].unit_types[0].units;
         assert_eq!(leaf_refnos(&bran_units[0].elements).len(), 2);
-        assert_eq!(
-            tube_ends(&bran_units[0].tubes).len(),
-            4,
-            "点到的单元连直段一起带"
-        );
-        assert!(
-            bran_units[1].elements.is_none() && bran_units[1].tubes.is_none(),
-            "别的单元不带"
-        );
-
-        let (loose, _) = tube_tree_of(&tubes_on(TreeOptions {
-            leaf_cap: 14,
-            ..TreeOptions::default()
-        }));
+        assert_eq!(tube_ends(&bran_units[0].tubes).len(), 4, "点到的单元连直段一起带");
+        assert!(bran_units[1].elements.is_none() && bran_units[1].tubes.is_none(), "别的单元不带");
+        let (loose, _) = tube_tree_of(&tubes_on(TreeOptions { leaf_cap: 14,..TreeOptions::default() }));
         assert!(loose.leaves_inline, "恰好到上限仍内联");
     }
 
-    /// 过滤链里直段能走的几格：`nouns=` 点名了类型却没点 TUBI → 直段不出；点了 TUBI 照出；`keyword=` 用容器 BRAN + TUBI 走同一个谓词。
     #[test]
     fn tubes_follow_the_nouns_and_keyword_filters_like_elements() {
         let rooms = format!("{},{}", refno(51), refno(52));
@@ -1932,49 +1596,24 @@ mod tests {
             tube_tree_with(&tubes_on(TreeOptions::default()), &params, supplement()).0
         };
         let elbo_only = with(&[("nouns", "elbo")]);
-        assert_eq!(
-            (elbo_only.total_count, elbo_only.total_tube_count),
-            (1, Some(0)),
-            "BRAN 10 在树上（经 ELBO 2），直段不出"
-        );
+        assert_eq!((elbo_only.total_count, elbo_only.total_tube_count), (1, Some(0)), "BRAN 10 在树上（经 ELBO 2），直段不出");
         let elbo_and_tubi = with(&[("nouns", "elbo,tubi")]);
-        assert_eq!(
-            (elbo_and_tubi.total_count, elbo_and_tubi.total_tube_count),
-            (3, Some(6))
-        );
+        assert_eq!((elbo_and_tubi.total_count, elbo_and_tubi.total_tube_count), (3, Some(6)));
         let keyword_elbo = with(&[("keyword", "elbo")]);
-        assert_eq!(
-            (keyword_elbo.total_count, keyword_elbo.total_tube_count),
-            (1, Some(0)),
-            "TUBI / BRAN refno 都不含 ELBO"
-        );
+        assert_eq!((keyword_elbo.total_count, keyword_elbo.total_tube_count), (1, Some(0)), "TUBI / BRAN refno 都不含 ELBO");
         let keyword_tubi = with(&[("keyword", "tubi")]);
-        assert_eq!(
-            (keyword_tubi.total_count, keyword_tubi.total_tube_count),
-            (2, Some(6))
-        );
+        assert_eq!((keyword_tubi.total_count, keyword_tubi.total_tube_count), (2, Some(6)));
         let keyword_bran11 = with(&[("keyword", &refno(11).to_string())]);
-        assert_eq!(
-            keyword_bran11.total_count, 0,
-            "命中里没有含 BRAN 11 refno 的，树是空的，直段没地方挂"
-        );
+        assert_eq!(keyword_bran11.total_count, 0, "命中里没有含 BRAN 11 refno 的，树是空的，直段没地方挂");
         assert_eq!(keyword_bran11.total_tube_count, Some(0));
     }
 
-    /// D1 (b) 的预算：`tube_roots()` 按最近成员距离排、截到 `tube_root_cap`，超了 `tubes_truncated=true` + warning；
-    /// 没读的根 `tube_count = 0`。关着时不要任何根。
     #[test]
     fn tube_roots_are_the_nearest_bran_units_up_to_the_budget() {
         let (tree, attrs, scope) = fixture();
         let params = origin_params(&format!("{},{}", refno(51), refno(52)));
         let scan = || {
-            scan_tree(
-                &tree,
-                SpatialTreeState::Ready,
-                &params,
-                None,
-                &ModelMemoryStore::default(),
-            )
+            scan_tree(&tree, SpatialTreeState::Ready, &params, None, &ModelMemoryStore::default())
             .expect("scan")
         };
         assert_eq!(
@@ -1982,33 +1621,16 @@ mod tests {
             TubeRoots::default(),
             "关着不读"
         );
-        let all = draft_tree(
-            scan(),
-            &params,
-            &attrs,
-            &scope,
-            &tubes_on(TreeOptions::default()),
-        )
-        .tube_roots();
+        let all = draft_tree(scan(), &params, &attrs, &scope, &tubes_on(TreeOptions::default())).tube_roots();
         assert_eq!(
             all,
-            TubeRoots {
-                roots: vec![refno(10), refno(11)],
-                total: 2,
-                truncated: false
-            },
+            TubeRoots { roots: vec![refno(10), refno(11)], total: 2, truncated: false },
             "BRAN 10 最近成员 1.0、BRAN 11 是 5.0；EQUI 20 不读"
         );
-        let budget = tubes_on(TreeOptions {
-            tube_root_cap: 1,
-            ..TreeOptions::default()
-        });
+        let budget = tubes_on(TreeOptions { tube_root_cap: 1,..TreeOptions::default() });
         let draft = draft_tree(scan(), &params, &attrs, &scope, &budget);
         let roots = draft.tube_roots();
-        assert_eq!(
-            (roots.roots.clone(), roots.total, roots.truncated),
-            (vec![refno(10)], 2, true)
-        );
+        assert_eq!((roots.roots.clone(), roots.total, roots.truncated), (vec![refno(10)], 2, true));
         let mut only_read = supplement();
         only_read
             .by_root
@@ -2026,15 +1648,10 @@ mod tests {
             response.warnings
         );
         let bran11 = &response.rooms[0].specs[1].unit_types[0].units[0];
-        assert_eq!(
-            (bran11.refno.as_str(), bran11.tube_count),
-            (refno(11).to_string().as_str(), Some(0)),
-            "没读的根计 0"
-        );
+        assert_eq!((bran11.refno.as_str(), bran11.tube_count), (refno(11).to_string().as_str(), Some(0)), "没读的根计 0");
     }
 
     /// `include_self=false` 的 refno 目标：目标子树里的 BRAN 是「自己」，它的直段不列（成员被剔、单元也不在树上是常态；
-    /// 这里目标就是 BRAN 自己在树上的盒、成员不在投影里，单元仍出现——直段照样按容器剔）。
     #[test]
     fn a_target_brans_own_tubes_are_dropped_with_include_self_false() {
         let (mut tree_entries, attrs, scope) = fixture();
@@ -2052,21 +1669,9 @@ mod tests {
             .expect("params")
         };
         let run = |params: &SpatialQueryParams| {
-            let scan = scan_tree(
-                &tree_entries,
-                SpatialTreeState::Ready,
-                params,
-                None,
-                &ModelMemoryStore::default(),
-            )
+            let scan = scan_tree(&tree_entries, SpatialTreeState::Ready, params, None, &ModelMemoryStore::default())
             .expect("scan");
-            draft_tree(
-                scan,
-                params,
-                &attrs,
-                &scope,
-                &tubes_on(TreeOptions::default()),
-            )
+            draft_tree(scan, params, &attrs, &scope, &tubes_on(TreeOptions::default()))
             .finish(&attrs, &scope, &types(), Some(supplement()))
         };
         let excluded = run(&query("false"));
@@ -2078,26 +1683,18 @@ mod tests {
         );
         assert_eq!(excluded.total_tube_count, Some(2), "BRAN 11 的 f / g 照列");
         let included = run(&query("true"));
-        assert_eq!(
-            included.total_tube_count,
-            Some(2 + 4),
-            "include_self=true 才连它自己的直段一起列"
-        );
+        assert_eq!(included.total_tube_count, Some(2 + 4), "include_self=true 才连它自己的直段一起列");
     }
 
     #[test]
     fn room_tree_params_take_the_room_as_target_scope_and_cube_with_zero_margin() {
         let room = refno(5);
         let params = room_tree_params(room, &RawSpatialQuery::default()).expect("defaults");
-        assert_eq!(
-            params.target,
-            crate::fast_model::spatial_query::Target::Refno(room)
-        );
+        assert_eq!(params.target, crate::fast_model::spatial_query::Target::Refno(room));
         assert_eq!(params.shape, crate::fast_model::spatial_query::Shape::Cube);
         assert_eq!(params.radius, 0.0, "缺省不外扩");
         assert!(!params.include_self, "房间自己的面板不算成员");
         assert_eq!(params.rooms, Some(std::collections::BTreeSet::from([room])));
-
         let raw = RawSpatialQuery {
             radius: Some("250".into()),
             nouns: Some("pane,tubi".into()),
@@ -2106,50 +1703,28 @@ mod tests {
         };
         let params = room_tree_params(room, &raw).expect("margin + filters");
         assert_eq!(params.radius, 250.0);
-        assert_eq!(
-            params.nouns,
-            std::collections::BTreeSet::from(["PANE".to_string(), "TUBI".to_string()])
-        );
-        assert_eq!(
-            params.spec_values,
-            Some(std::collections::BTreeSet::from([3]))
-        );
-
+        assert_eq!(params.nouns, std::collections::BTreeSet::from(["PANE".to_string(), "TUBI".to_string()]));
+        assert_eq!(params.spec_values, Some(std::collections::BTreeSet::from([3])));
         for (key, raw) in [
             (
                 "x",
-                RawSpatialQuery {
-                    x: Some("1".into()),
-                    ..RawSpatialQuery::default()
-                },
+                RawSpatialQuery { x: Some("1".into()),..RawSpatialQuery::default() },
             ),
             (
                 "refno",
-                RawSpatialQuery {
-                    refno: Some("1_1".into()),
-                    ..RawSpatialQuery::default()
-                },
+                RawSpatialQuery { refno: Some("1_1".into()),..RawSpatialQuery::default() },
             ),
             (
                 "rooms",
-                RawSpatialQuery {
-                    rooms: Some("1_1".into()),
-                    ..RawSpatialQuery::default()
-                },
+                RawSpatialQuery { rooms: Some("1_1".into()),..RawSpatialQuery::default() },
             ),
             (
                 "source_mode",
-                RawSpatialQuery {
-                    source_mode: Some("aabb".into()),
-                    ..RawSpatialQuery::default()
-                },
+                RawSpatialQuery { source_mode: Some("aabb".into()),..RawSpatialQuery::default() },
             ),
             (
                 "radius",
-                RawSpatialQuery {
-                    radius: Some("-1".into()),
-                    ..RawSpatialQuery::default()
-                },
+                RawSpatialQuery { radius: Some("-1".into()),..RawSpatialQuery::default() },
             ),
         ] {
             assert!(room_tree_params(room, &raw).is_err(), "{key} 应被拒");

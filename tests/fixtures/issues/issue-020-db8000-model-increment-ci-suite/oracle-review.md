@@ -353,7 +353,7 @@ and does not execute tests.
 It already has the correct build feature set:
 
 ```yaml
---features ws,gen_model,manifold,occ,project_hd,http_api
+--features ws,gen_model,manifold,project_hd,http_api
 ```
 
 

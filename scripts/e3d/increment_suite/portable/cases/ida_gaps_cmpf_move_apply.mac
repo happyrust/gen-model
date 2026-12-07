@@ -1,0 +1,30 @@
+-- 登记: D3-cmpf-sbfi-move（CT-D3 / CT-A3；宿主向名下 CMPF->SBFI 取刀级联，关联 #150 / e3d-model#63）
+-- 语义: 只沿竖向移动 GWALL 宿主下的组合开孔件 CMPF {{RUN_PREFIX}}-T5-CMPF-C1（BY U 300 WRT /*，仍在 3600mm 墙面内），不动宿主 GWALL 自身属性；
+--   验证宿主 GWALL（开孔布尔位置）与名下 SBFI 几何同步变化。
+-- expected_net: modified | restore 搭档: ida_gaps/cmpf_move_restore.mac | 前置: ida_gaps/setup_p2.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-CMPF-MOVE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-CMPF-GW1
+Q REF
+Q NAME
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-CMPF-C1
+Q REF
+Q NAME
+Q POS
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-CMPF-C1-SB1
+Q REF
+Q NAME
+Q SPRE
+Q DESP
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-CMPF-C1
+BY U 300 WRT /*
+Q POS
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-CMPF-C1-SB1
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/cmpf_move apply: CMPF-C1 BY U 300'
+$P PORTABLE-CASE-T5-CMPF-MOVE-APPLY-DONE
+ALPHA LOG END

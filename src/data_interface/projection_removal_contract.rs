@@ -37,9 +37,7 @@ impl Drop for RetireOnDrop {
 
 /// 一条元素记录，祖先链 = 自己 + `ancestors`（由近到远）。
 fn record(source: RefNo, ancestors: &[RefNo]) -> ProjectedGeometry {
-    let geometry_id = GeometryId::Element {
-        refno: format!("{}/{}", source.word0, source.word1),
-    };
+    let geometry_id = GeometryId::Element { refno: format!("{}/{}", source.word0, source.word1), };
     ProjectedGeometry {
         record_id: geometry_record_id(&geometry_id, source),
         geometry_id,
@@ -50,10 +48,7 @@ fn record(source: RefNo, ancestors: &[RefNo]) -> ProjectedGeometry {
         mesh_id: format!("mesh-{}", source.word1),
         world_transform: DMat4::IDENTITY,
         world_bounds: [[0.0; 3], [1.0; 3]],
-        ancestors: std::iter::once(source)
-            .chain(ancestors.iter().copied())
-            .map(packed_refno)
-            .collect(),
+        ancestors: std::iter::once(source).chain(ancestors.iter().copied()).map(packed_refno).collect(),
         shape: ProjectedShape::Baked,
         tube: None,
     }
@@ -65,6 +60,7 @@ fn receipt(geometry_count: usize, manifest_hash: &str) -> RootReceipt {
         model_target: None,
         manifest_hash: manifest_hash.into(),
         geometry_count,
+        published_line_count: 0,
         published_via: "regen".into(),
         room: None,
     }
@@ -83,9 +79,7 @@ fn commit_root(store: &ModelMemoryStore, root: RefNo, sources: &[RefNo]) {
     }]);
 }
 
-fn refno_enum(refno: RefNo) -> RefnoEnum {
-    RefnoEnum::from(format!("{}/{}", refno.word0, refno.word1).as_str())
-}
+fn refno_enum(refno: RefNo) -> RefnoEnum { RefnoEnum::from(format!("{}/{}", refno.word0, refno.word1).as_str()) }
 
 /// 摄入形态的请求：按生成根整根删，根锁就是这几根。
 fn whole_roots(roots: &[RefNo]) -> RemovalRequest {
@@ -97,8 +91,6 @@ fn whole_roots(roots: &[RefNo]) -> RemovalRequest {
 }
 
 /// S1：嵌套根靠祖先链共享记录，外层根的回执把内层根的记录也数了进去。删内层根时共享记录的外层根要一起
-/// 结算：内层根退役，外层根回执作废、自己那几条照旧可显示。修前摄入那条路（`delete_persisted_geometry_root`）
-/// 只退役被删的根，外层根的回执还按删前的条数记着，`/model/records` 读外层根就报 incomplete。
 #[tokio::test]
 async fn deleting_an_inner_root_keeps_the_outer_root_readable() {
     let outer = RefNo::new(24384, 30500);
@@ -130,28 +122,19 @@ async fn deleting_an_inner_root_keeps_the_outer_root_readable() {
     ]);
     assert_eq!(
         overlay_records_under_node(store, outer, outer)
-            .expect("outer root before the delete")
-            .len(),
+            .expect("outer root before the delete").len(),
         7
     );
     assert_eq!(
         overlay_records_under_node(store, inner, inner)
-            .expect("inner root before the delete")
-            .len(),
+            .expect("inner root before the delete").len(),
         4
     );
 
-    let report = remove_subtree(whole_roots(&[inner]))
-        .await
-        .expect("ingest delete of the inner root")
-        .report;
+    let report = remove_subtree(whole_roots(&[inner])).await.expect("ingest delete of the inner root").report;
     assert_eq!(
         report,
-        RemovalReport {
-            removed_records: 4,
-            retired_roots: vec![inner],
-            invalidated_roots: vec![outer],
-        }
+        RemovalReport { removed_records: 4, retired_roots: vec![inner], invalidated_roots: vec![outer], }
     );
 
     assert!(
@@ -162,10 +145,7 @@ async fn deleting_an_inner_root_keeps_the_outer_root_readable() {
     if let Err(error) = overlay_records_under_node(store, outer, outer) {
         panic!("删完内层根，外层根读不了：{error:#}");
     }
-    assert!(
-        store.receipt(scope, outer).is_none(),
-        "外层根回执作废，等下一次整根重新发布"
-    );
+    assert!(store.receipt(scope, outer).is_none(), "外层根回执作废，等下一次整根重新发布");
     assert_eq!(
         store.records_of_root(scope, outer).len(),
         3,
@@ -174,7 +154,6 @@ async fn deleting_an_inner_root_keeps_the_outer_root_readable() {
 }
 
 /// 8022 `/test`（24384/26312）：生成后的 overlay 回执还在、记录已被删光时，`/model/records` 报 incomplete；
-/// 再删一次必须把这张回执摘掉，而不是回「删了」却把残缺回执留着。删一个完整的根、再删一次，都不留回执。
 #[tokio::test]
 async fn deleting_a_root_whose_records_are_already_gone_drops_its_receipt() {
     let root = RefNo::new(24384, 26312);
@@ -189,8 +168,7 @@ async fn deleting_a_root_whose_records_are_already_gone_drops_its_receipt() {
     commit_root(store, root, &sources);
     assert_eq!(
         overlay_records_under_node(store, root, root)
-            .expect("complete overlay")
-            .len(),
+            .expect("complete overlay").len(),
         9
     );
     store.try_commit_current(vec![ProjectionCommit {
@@ -202,26 +180,13 @@ async fn deleting_a_root_whose_records_are_already_gone_drops_its_receipt() {
         ..Default::default()
     }]);
     let torn = overlay_records_under_node(store, root, root)
-        .expect_err("torn overlay must still be rejected")
-        .to_string();
-    assert!(
-        torn.contains("is incomplete")
-            && torn.contains("expects 9")
-            && torn.contains("store has 0"),
-        "{torn}"
-    );
+        .expect_err("torn overlay must still be rejected").to_string();
+    assert!(torn.contains("is incomplete") && torn.contains("expects 9") && torn.contains("store has 0"), "{torn}");
 
-    let report = remove_subtree(whole_roots(&[root]))
-        .await
-        .expect("delete of the torn root")
-        .report;
+    let report = remove_subtree(whole_roots(&[root])).await.expect("delete of the torn root").report;
     assert_eq!(
         report,
-        RemovalReport {
-            removed_records: 0,
-            retired_roots: vec![root],
-            invalidated_roots: Vec::new(),
-        }
+        RemovalReport { removed_records: 0, retired_roots: vec![root], invalidated_roots: Vec::new(), }
     );
     assert!(store.receipt(scope, root).is_none(), "残缺回执要摘掉");
     assert!(
@@ -250,8 +215,7 @@ async fn a_model_face_wipe_is_refused_while_the_dbnum_is_generating() {
     let dbnum = 6917;
     let _generation = lock_db_generation(dbnum).await;
     let error = wipe_dbnum_model_face(dbnum, ClearGeometry::Keep)
-        .await
-        .expect_err("a generation holds the dbnum");
+        .await.expect_err("a generation holds the dbnum");
     assert_eq!(
         error
             .downcast_ref::<ModelFaceGenerationBusy>()
@@ -266,9 +230,7 @@ async fn a_model_face_wipe_is_refused_while_the_dbnum_is_generating() {
 async fn an_upgrade_wipe_is_refused_while_the_dbnum_is_generating() {
     let dbnum = 6916;
     let _generation = lock_db_generation(dbnum).await;
-    let error = wipe_dbnum_for_upgrade(dbnum)
-        .await
-        .expect_err("a generation holds the dbnum");
+    let error = wipe_dbnum_for_upgrade(dbnum).await.expect_err("a generation holds the dbnum");
     assert!(error.to_string().contains("有生成在飞"), "{error:#}");
 }
 
@@ -279,8 +241,7 @@ async fn a_model_face_wipe_is_refused_while_a_task_holds_the_dbnum() {
     let dbnum = 6915;
     let _task = lock_dbnum_task(dbnum).await;
     let error = wipe_dbnum_model_face(dbnum, ClearGeometry::Keep)
-        .await
-        .expect_err("a task holds the dbnum");
+        .await.expect_err("a task holds the dbnum");
     assert_eq!(
         error
             .downcast_ref::<ModelFaceGenerationBusy>()
@@ -295,7 +256,6 @@ async fn a_model_face_wipe_is_refused_while_a_task_holds_the_dbnum() {
 }
 
 /// 按需删除只按单次发布调用排队（生成锁），不等整个任务：任务在飞锁被占着时照常删完；生成锁被占着
-/// 时照旧等它放开再删。整库清理多了任务锁，按需删除的等待不能跟着变长。
 #[tokio::test]
 async fn an_on_demand_removal_waits_for_the_generation_lock_but_not_for_a_task() {
     let root = RefNo::new(6914, 300);
@@ -307,37 +267,27 @@ async fn an_on_demand_removal_waits_for_the_generation_lock_but_not_for_a_task()
 
     commit_root(store, root, &sources);
     tokio::time::timeout(Duration::from_secs(5), remove_subtree(whole_roots(&[root])))
-        .await
-        .expect("a task in flight does not hold the removal up")
-        .expect("removal");
+        .await.expect("a task in flight does not hold the removal up").expect("removal");
     assert!(store.receipt(scope, root).is_none());
 
     commit_root(store, root, &sources);
     let generation = lock_db_generation(root.dbno()).await;
     let removal = tokio::spawn(remove_subtree(whole_roots(&[root])));
     // 生成锁被占着时，删除要排在它后面。以前这里睡 200 ms 再看任务完没完——机器一忙，
-    // 这个窗口本身就不稳（GitHub #152）。改成断言**语义事实**：给删除足够多的让出机会之后，
-    // 投影里的回执与记录都还没动。锁没放，删除就不该产生任何副作用；这跟它跑得多快无关。
     for _ in 0..64 {
         tokio::task::yield_now().await;
     }
-    assert!(
-        !removal.is_finished(),
-        "a publish call holding the generation lock still holds the removal up"
-    );
+    assert!(!removal.is_finished(), "a publish call holding the generation lock still holds the removal up");
     assert!(store.receipt(scope, root).is_some());
     drop(generation);
     tokio::time::timeout(Duration::from_secs(5), removal)
         .await
-        .expect("the removal goes ahead once the generation lock is free")
-        .expect("removal task")
-        .expect("removal");
+        .expect("the removal goes ahead once the generation lock is free").expect("removal task").expect("removal");
     assert!(store.receipt(scope, root).is_none());
 }
 
 /// 覆盖范围的根正在后台生成（根锁被占），删除入口立刻回「正在生成」、一行不删：删根里的一件、锁它头上的根
 /// （投影两路），和按根整根删（摄入形态），都一样。同库的生成锁这时也被占着：入口要是先排队等它，就会卡住
-/// 而不是回绝，等完再删会把别人刚发布的根清掉。
 #[tokio::test]
 async fn a_removal_is_refused_while_a_covered_root_is_generating() {
     let root = RefNo::new(6918, 200);
@@ -358,9 +308,7 @@ async fn a_removal_is_refused_while_a_covered_root_is_generating() {
         whole_roots(&[root]),
     ] {
         let error = tokio::time::timeout(Duration::from_secs(5), remove_subtree(request.clone()))
-            .await
-            .expect("根锁被占要立刻回绝，不排队等库级生成锁")
-            .expect_err("the covered root is generating");
+            .await.expect("根锁被占要立刻回绝，不排队等库级生成锁").expect_err("the covered root is generating");
         assert!(
             error.downcast_ref::<ModelGenerationInProgress>().is_some(),
             "{request:?}: {error:#}"
@@ -374,8 +322,6 @@ async fn a_removal_is_refused_while_a_covered_root_is_generating() {
 }
 
 /// 同库有生成在飞（攥着库级生成锁），删除入口排队等它放手再删，不绕过；等的时候投影一条没动。删完按位置
-/// 结算：删根里的一件（投影两路的形状），头上的根只少这一件、回执作废；整根删（摄入形态的形状，也是投影两路
-/// 删一个根），这根退役，作废标记、点集都不留。
 #[tokio::test]
 async fn a_removal_waits_for_a_generation_on_the_same_dbnum() {
     let root = RefNo::new(6919, 300);
@@ -385,11 +331,7 @@ async fn a_removal_waits_for_a_generation_on_the_same_dbnum() {
     let scope = ProjectionScope::Current;
     let _cleanup = RetireOnDrop(vec![root, whole]);
     commit_root(store, root, &[piece, RefNo::new(6919, 302)]);
-    commit_root(
-        store,
-        whole,
-        &[RefNo::new(6919, 311), RefNo::new(6919, 312)],
-    );
+    commit_root(store, whole, &[RefNo::new(6919, 311), RefNo::new(6919, 312)]);
     let resident =
         || store.records_of_root(scope, root).len() + store.records_of_root(scope, whole).len();
 
@@ -400,38 +342,24 @@ async fn a_removal_waits_for_a_generation_on_the_same_dbnum() {
                 lock_roots: vec![refno_enum(root).to_pdms_str()],
                 tombstone: TombstoneSink::None,
             },
-            RemovalReport {
-                removed_records: 1,
-                retired_roots: Vec::new(),
-                invalidated_roots: vec![root],
-            },
+            RemovalReport { removed_records: 1, retired_roots: Vec::new(), invalidated_roots: vec![root], },
         ),
         (
             whole_roots(&[whole]),
-            RemovalReport {
-                removed_records: 2,
-                retired_roots: vec![whole],
-                invalidated_roots: Vec::new(),
-            },
+            RemovalReport { removed_records: 2, retired_roots: vec![whole], invalidated_roots: Vec::new(), },
         ),
     ] {
         let generation = lock_db_generation(root.dbno()).await;
         let before = resident();
         let removal = tokio::spawn(remove_subtree(request));
         // 同库生成在飞时删除要排队。以前睡 200 ms 再断言任务没完（GitHub #152：机器忙时
-        // 这个窗口不稳）。改成让出足够多轮之后断言**投影一条没动**——锁还在，删除就不该有副作用。
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
         assert!(!removal.is_finished(), "同库在生成，删除要排队等");
         assert_eq!(resident(), before);
-
         drop(generation);
-        let report = removal
-            .await
-            .expect("removal task")
-            .expect("removal after the generation")
-            .report;
+        let report = removal.await.expect("removal task").expect("removal after the generation").report;
         assert_eq!(report, expected);
     }
     assert_eq!(
@@ -440,21 +368,13 @@ async fn a_removal_waits_for_a_generation_on_the_same_dbnum() {
         "头上的根只少了那一件"
     );
     assert!(store.receipt(scope, root).is_none());
-    assert!(
-        store.roots(scope).contains(&root),
-        "作废的根还在投影里，等下一次整根重新发布"
-    );
+    assert!(store.roots(scope).contains(&root), "作废的根还在投影里，等下一次整根重新发布");
     assert!(store.records_of_root(scope, whole).is_empty());
-    assert!(
-        !store.roots(scope).contains(&whole),
-        "整根删掉的根退役，连作废标记都不留"
-    );
+    assert!(!store.roots(scope).contains(&whole), "整根删掉的根退役，连作废标记都不留");
     assert!(store.point_sets_of_root(scope, whole).is_none());
 }
 
 /// 删一棵子树要结算的根，按祖先链上的位置分两类：整根落在子树里的（子树根自己常驻时、子树里的嵌套根、
-/// 已作废的根）退役，头上的外层根作废；只挂在旁支上的根和别处的空根都不在。存储在一把读锁里按祖先链
-/// 反查，两类合起来必须与逐根扫记录一致；几棵子树一起删时记录去重，已经整根落在某棵子树里的根不再算外层。
 #[test]
 fn the_subtree_closure_matches_the_per_root_scan() {
     let store = ModelMemoryStore::default();
@@ -485,10 +405,7 @@ fn the_subtree_closure_matches_the_per_root_scan() {
             receipt: Some((stale, receipt(1, "stale"))),
             ..Default::default()
         },
-        ProjectionCommit {
-            receipt: Some((empty, receipt(0, "empty"))),
-            ..Default::default()
-        },
+        ProjectionCommit { receipt: Some((empty, receipt(0, "empty"))),..Default::default() },
         ProjectionCommit {
             upserts: vec![in_zone, in_inner, in_sibling, in_stale],
             receipt: Some((site, receipt(4, "site"))),
@@ -526,29 +443,14 @@ fn the_subtree_closure_matches_the_per_root_scan() {
 
     let classified = |nodes: &[RefNo]| {
         let closure = store.subtree_closure(scope, nodes);
-        (
-            closure.records.len(),
-            closure.removed_roots,
-            closure.outer_roots,
-        )
+        (closure.records.len(), closure.removed_roots, closure.outer_roots)
     };
     assert_eq!(classified(&[zone]), (3, vec![inner, stale], vec![site]));
-    assert_eq!(
-        classified(&[site]),
-        (4, vec![site, inner, sibling, stale], vec![])
-    );
+    assert_eq!(classified(&[site]), (4, vec![site, inner, sibling, stale], vec![]));
     assert_eq!(classified(&[inner]), (1, vec![inner], vec![site]));
     assert_eq!(classified(&[empty]), (0, vec![empty], vec![]));
-    assert_eq!(
-        classified(&[zone, inner]),
-        (3, vec![inner, stale], vec![site]),
-        "记录去重"
-    );
-    assert_eq!(
-        classified(&[inner, site]),
-        (4, vec![site, inner, sibling, stale], vec![]),
-        "整根落在里面的不再算外层"
-    );
+    assert_eq!(classified(&[zone, inner]), (3, vec![inner, stale], vec![site]), "记录去重");
+    assert_eq!(classified(&[inner, site]), (4, vec![site, inner, sibling, stale], vec![]), "整根落在里面的不再算外层");
 }
 
 /// 入口接手之前投影删法的算法：逐个常驻根取记录，看有没有和子树共有的。

@@ -1,0 +1,23 @@
+[package]
+name = "aios-increment"
+version = "0.1.0"
+edition = "2024"
+description = "Pure in-process incremental control plane and explicit-handle persistence state machine"
+
+[features]
+default = []
+kv_mem = ["surrealdb/kv-mem"]
+
+[dependencies]
+anyhow = { workspace = true }
+hex = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+surrealdb = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
+surrealdb = { workspace = true, features = ["kv-mem"] }

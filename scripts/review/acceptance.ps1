@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     校审移植验收 runner：起真服务，把计划 §6 里不依赖浏览器的判据实跑一遍并留痕。
 
@@ -197,7 +197,7 @@ try {
     Write-Step "准备（run $script:RunId）"
     foreach ($pair in @(@{n = 'gen-model 二进制'; p = $Exe }, @{n = 'surreal'; p = $SurrealExe }, @{n = 'Git Bash'; p = $BashExe })) {
         if (-not (Test-Path $pair.p)) {
-            throw "$($pair.n) 不在：$($pair.p)。gen-model 的 debug 二进制先跑：. .\scripts\review\env.ps1; cargo build --features http_api --bin aios-database"
+            throw "$($pair.n) 不在：$($pair.p)。gen-model 的 debug 二进制先跑：. .\scripts\review\env.ps1; cargo build -p aios-server --features http_api --bin aios-database"
         }
     }
     $head = (& git rev-parse --short HEAD).Trim()
@@ -234,6 +234,11 @@ try {
 
     # ── 起 SurrealDB ──────────────────────────────────────────────────────
     Write-Step '起 SurrealDB'
+    # 关掉 WebSocket 响应的定时缓冲（显式已有值优先）。不关的话每次问库多等一个定时器周期，
+    # Windows 上约 15.6 ms，量出来的时间不代表产品（docs/model-publish-queue.md「数据库响应延迟」）。
+    if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) {
+        $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0'
+    }
     $surreal = Start-Tracked -FilePath $SurrealExe `
         -ArgumentList @('start', '--user', 'root', '--pass', 'root', '--bind', "127.0.0.1:$DbPort", "rocksdb:$dataDir") `
         -WorkingDirectory $script:WorkDir `
@@ -465,8 +470,8 @@ try {
         ($a9Results | ConvertTo-Json -Depth 6) 'ADR-074 收敛后的唯一内存介质；前置配置失败不得记为通过'
 
     # ── A1 / A7：cargo 计数（本 runner 只记指引，不在这里跑）──────────────
-    Set-Result 'A1' 'NOT RUN' 'cargo check --features http_api' '' '本 runner 只做实跑探测；cargo 计数由交付方单独跑并附尾行 + 耗时 + HEAD'
-    Set-Result 'A7' 'NOT RUN' 'cargo test --features http_api --lib web_service::review' '' '同上'
+    Set-Result 'A1' 'NOT RUN' 'cargo check -p aios-server --features http_api' '' '本 runner 只做实跑探测；cargo 计数由交付方单独跑并附尾行 + 耗时 + HEAD'
+    Set-Result 'A7' 'NOT RUN' 'cargo test -p aios-review --lib' '' '同上'
 
 } catch {
     Write-Host "`n[runner] 中断：$($_.Exception.Message)" -ForegroundColor Red

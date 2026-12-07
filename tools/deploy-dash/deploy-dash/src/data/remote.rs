@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -28,15 +29,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deploy_dash_proto as proto;
 use proto::{JobKindName, JobState, LogSourceName};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+
+#[cfg(not(windows))]
+use crate::winsys::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CommandExt};
 
 use crate::data::{Command, Fault, Fixture, StackDriver};
 use crate::events::{LogLevel, LogLine, LogSource, NoticeKind, UiEvent, guess_level};
 use crate::http;
 use crate::model::{
     BackendHealth, BackendJobs, DbnumRow, DiskInfo, DoctorProblem, DoctorReport, DriftItem, FailureRow, Guard, HistorySeed, JobKind,
-    LockInfo, MetricSample, ProcMetric, ProjectForm, ProjectInfo, QueueRow, QueueState, ReasonCode, ServiceSnap, StackSnapshot, Svc,
-    SvcState, SvcWatch, Urls, WatchRestart, WatchResult, WatchState, Watchdog,
+    LockInfo, MetricSample, ProcMetric, ProjectForm, ProjectInfo, QueueRow, QueueState, ReasonCode, RsForwardUser, RsForwardUsersRead,
+    ServiceSnap, StackSnapshot, Svc, SvcState, SvcWatch, Urls, WatchRestart, WatchResult, WatchState, Watchdog,
 };
 
 /// 缺省退避（秒，设计 3.4）：第 1 次、第 2 次失败之后，以后都按最后一格。
@@ -111,6 +116,9 @@ pub struct AgentClientOptions {
     pub host: String,
     pub port: u16,
     pub token: Token,
+    /// 可选账号密码：有且 token 为空（或遇到 401）时自动调 `POST /v1/auth/login` 换取会话令牌。
+    pub username: Option<String>,
+    pub password: Option<Token>,
     /// 要拉哪些日志来源。缺省四个服务 + `job`（stack 命令的输出和代理里业务流程的说明）；
     /// `stack` 的内容和 `job` 重复，`agent` 是代理自己的日志，都不默认拉。
     pub log_sources: Vec<LogSourceName>,
@@ -124,6 +132,8 @@ impl AgentClientOptions {
             host: host.into(),
             port,
             token,
+            username: None,
+            password: None,
             log_sources: vec![
                 LogSourceName::Database,
                 LogSourceName::Backend,
@@ -138,6 +148,15 @@ impl AgentClientOptions {
     /// 本机模式（R5）：127.0.0.1 上的代理，端口和令牌来自 [`ensure_local_agent`]。
     pub fn local(agent: &LocalAgent) -> Self {
         Self::new("本机", "127.0.0.1", agent.port, agent.token.clone())
+    }
+
+    pub fn with_credentials(mut self, username: impl Into<String>, password: Token) -> Self {
+        let u = username.into().trim().to_string();
+        if !u.is_empty() && !password.0.is_empty() {
+            self.username = Some(u);
+            self.password = Some(password);
+        }
+        self
     }
 }
 
@@ -292,7 +311,15 @@ pub struct AgentClient {
 impl AgentClient {
     pub fn new(opts: AgentClientOptions) -> Self {
         let display_name = opts.name.clone();
-        let link = Link { name: opts.name, host: opts.host, port: opts.port, token: opts.token, client: client_id() };
+        let link = Link {
+            name: opts.name,
+            host: opts.host,
+            port: opts.port,
+            token: Mutex::new(opts.token),
+            username: opts.username,
+            password: opts.password,
+            client: client_id(),
+        };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let shared = Arc::new(Shared::new(display_name, opts.log_sources));
         Self {
@@ -384,10 +411,54 @@ impl Drop for AgentClient {
     }
 }
 
+/// 使用账号密码登录代理（`POST /v1/auth/login`），返回会话令牌。
+pub fn login(host: &str, port: u16, username: &str, password: &str) -> Result<Token, ConnState> {
+    let link = Link {
+        name: String::new(),
+        host: host.to_string(),
+        port,
+        token: Mutex::new(Token::new("")),
+        username: None,
+        password: None,
+        client: client_id(),
+    };
+    let target = link.target().map_err(|reason| ConnState::Unreachable { reason })?;
+    let body = proto::encode(&proto::LoginRequest { username: username.trim().to_string(), password: password.to_string() });
+    let headers = [(proto::HEADER_CLIENT, link.client.clone())];
+    match http::request_to("POST", target, port, proto::paths::AUTH_LOGIN, Some(&body), &headers, SHORT) {
+        Ok(r) if r.ok() => {
+            let res: proto::LoginResponse = proto::decode(&r.body).map_err(|why| ConnState::Unreachable { reason: why })?;
+            Ok(Token::new(res.token))
+        }
+        Ok(r) if r.status == 401 => Err(ConnState::Unauthorized),
+        Ok(r) => Err(ConnState::Unreachable { reason: format!("/v1/auth/login 回 HTTP {}", r.status) }),
+        Err(e) => Err(ConnState::Unreachable { reason: format!("{e:#}") }),
+    }
+}
+
+/// 先尝试账号密码登录（若给了密码），再探测 `/v1/ping` + `/v1/info`。
+pub fn test_connection_with_login(host: &str, port: u16, username: &str, password: &str, saved_token: &Token) -> Result<(AgentProbe, Option<Token>), ConnState> {
+    if !password.is_empty() {
+        let tok = login(host, port, username, password)?;
+        let probe = test_connection(host, port, &tok)?;
+        return Ok((probe, Some(tok)));
+    }
+    let probe = test_connection(host, port, saved_token)?;
+    Ok((probe, None))
+}
+
 /// 「测试连接」（服务器抽屉）：不建 `AgentClient`，问一次 `/v1/ping` 和 `/v1/info`。
 /// 失败时用 `ConnState` 说清是哪一种：连不上、令牌不对、不是部署代理或版本对不上。
 pub fn test_connection(host: &str, port: u16, token: &Token) -> Result<AgentProbe, ConnState> {
-    let link = Link { name: String::new(), host: host.to_string(), port, token: token.clone(), client: client_id() };
+    let link = Link {
+        name: String::new(),
+        host: host.to_string(),
+        port,
+        token: Mutex::new(token.clone()),
+        username: None,
+        password: None,
+        client: client_id(),
+    };
     greet(&link).map_err(|f| match f {
         Fail::Denied => ConnState::Unauthorized,
         Fail::Mismatch { agent_version, schema } => ConnState::Incompatible { agent_version, schema },
@@ -539,7 +610,9 @@ struct Link {
     name: String,
     host: String,
     port: u16,
-    token: Token,
+    token: Mutex<Token>,
+    username: Option<String>,
+    password: Option<Token>,
     /// `X-Client`：`<计算机名>\<用户名>`，给代理的审计用。
     client: String,
 }
@@ -595,7 +668,8 @@ impl Link {
         };
         let mut headers: Vec<(&str, String)> = vec![(proto::HEADER_CLIENT, self.client.clone())];
         if auth {
-            headers.push(("Authorization", self.token.bearer()));
+            let bearer = lock(&self.token).bearer();
+            headers.push(("Authorization", bearer));
         }
         match http::request_to(method, host, self.port, path, body, &headers, timeout) {
             Ok(r) if r.status == 401 => Reply::Denied,
@@ -630,6 +704,12 @@ enum Fail {
 
 /// 握手：`/v1/ping`（不要令牌）认对方是不是部署代理、协议版本对不对；`/v1/info` 问代理是谁、是不是模拟数据。
 fn greet(link: &Link) -> Result<AgentProbe, Fail> {
+    if lock(&link.token).0.is_empty()
+        && let (Some(u), Some(p)) = (&link.username, &link.password)
+        && let Ok(tok) = login(&link.host, link.port, u, &p.0)
+    {
+        *lock(&link.token) = tok;
+    }
     let port = link.port;
     let t0 = Instant::now();
     let ping = match link.call("GET", proto::paths::PING, None, false, SHORT) {
@@ -644,7 +724,17 @@ fn greet(link: &Link) -> Result<AgentProbe, Fail> {
     }
     match link.fetch::<proto::AgentInfo>(proto::paths::INFO, SHORT) {
         Ok(info) => Ok(AgentProbe { info, rtt_ms }),
-        Err(Reply::Denied) => Err(Fail::Denied),
+        Err(Reply::Denied) => {
+            if let (Some(u), Some(p)) = (&link.username, &link.password)
+                && let Ok(tok) = login(&link.host, link.port, u, &p.0)
+            {
+                *lock(&link.token) = tok;
+                if let Ok(info) = link.fetch::<proto::AgentInfo>(proto::paths::INFO, SHORT) {
+                    return Ok(AgentProbe { info, rtt_ms });
+                }
+            }
+            Err(Fail::Denied)
+        }
         Err(Reply::Refused(r)) => Err(Fail::Down(format!("/v1/info 回 {}", r.text()))),
         Err(Reply::Down(why)) => Err(Fail::Down(why)),
         Err(Reply::Ok(_)) => Err(Fail::Down("/v1/info 的应答认不出来".into())),
@@ -924,6 +1014,30 @@ impl Out {
         list.at.as_ref()?;
         self.send(UiEvent::Dbnums(list.dbnums.iter().map(dbnum_of).collect()));
         Some(list.seq)
+    }
+
+    /// 取 `rs-server` `/forward` 测试人员清单。
+    fn fetch_rs_forward_users(&self) {
+        let read = match self.link.fetch::<proto::RsForwardUsersReply>(proto::paths::RS_SERVER_USERS, SHORT) {
+            Ok(reply) => RsForwardUsersRead::ok(
+                reply.source,
+                reply
+                    .users
+                    .into_iter()
+                    .map(|u| RsForwardUser { code: u.code, name: u.name, forward_key: u.forward_key })
+                    .collect(),
+                reply.fallback_reason.unwrap_or_default(),
+            ),
+            Err(Reply::Refused(r)) if r.status == 404 || r.status == 501 => RsForwardUsersRead::unavailable(
+                "unsupported",
+                if r.message.is_empty() { "当前站点代理或 rs-server 尚未升级，暂不支持测试人员清单".into() } else { r.message },
+            ),
+            Err(Reply::Refused(r)) => RsForwardUsersRead::unavailable("error", if r.message.is_empty() { format!("代理回 {}", r.text()) } else { r.message }),
+            Err(Reply::Denied) => RsForwardUsersRead::unavailable("error", format!("{} 拒绝了令牌", self.link.name)),
+            Err(Reply::Down(why)) => RsForwardUsersRead::unavailable("error", format!("连不上 {}：{why}", self.link.name)),
+            Err(Reply::Ok(_)) => RsForwardUsersRead::unavailable("error", "/v1/rs-server/users 的应答认不出来"),
+        };
+        self.send(UiEvent::RsForwardUsers(read));
     }
 
     /// 按快照里每个来源的最新行号补日志；第一次选中、或者从后台切回来落下太多时只要最后 800 行
@@ -1305,6 +1419,7 @@ impl Commander {
                 self.job(JobKind::Init, JobKindName::Init, proto::JobArgs { dbnums: Some(dbnums), allow_degraded_rooms: allow, ..args() }, true)
             }
             Command::RebuildRooms => self.job(JobKind::RebuildRooms, JobKindName::RebuildRooms, args(), true),
+            Command::ReinitMeta { dbnums } => self.job(JobKind::ReinitMeta, JobKindName::ReinitMeta, proto::JobArgs { dbnums, ..args() }, true),
             Command::Doctor => self.job(JobKind::Doctor, JobKindName::Doctor, args(), false),
             Command::Configure(form) => {
                 let req = proto::ConfigureRequest { project: wire_project(&form), confirm: true, note: String::new() };
@@ -1322,6 +1437,7 @@ impl Commander {
                 let read = crate::room_list::RoomsRead::unavailable(crate::room_list::state::NOT_PROVIDED, "远程连接不提供房间清单");
                 self.out.send(UiEvent::Rooms(Box::new(read)));
             }
+            Command::ListRsForwardUsers => self.out.fetch_rs_forward_users(),
             Command::SetIncrements(on) => self.queue(on),
             Command::SetWatchdog(on) => self.watchdog_set(on),
             Command::ResumeWatchdog(svc) => self.watchdog_resume(svc),
@@ -1594,6 +1710,7 @@ fn job_kind_of(kind: JobKindName, svc: Option<proto::SvcName>) -> Option<JobKind
         JobKindName::Rollback => JobKind::Rollback,
         JobKindName::UpgradeAgent => JobKind::UpgradeAgent,
         JobKindName::RebuildRooms => JobKind::RebuildRooms,
+        JobKindName::ReinitMeta => JobKind::ReinitMeta,
         // 新建站点（规范 042）：桌面端这一版还不管多站点，和不认识的任务一样对待
         JobKindName::CreateSite | JobKindName::Unknown => return None,
     })
@@ -1644,6 +1761,8 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
                 room_noun: r.room_noun.clone(),
                 panel_depth: r.panel_depth,
                 key_words: r.key_words.clone(),
+                extract_rule: r.extract_rule.clone(),
+                name_rule: r.name_rule.clone(),
                 name_rule_text: r.name_rule_text.clone(),
             }),
             room_reinit: b.room_reinit.as_ref().map(|r| crate::model::RoomReinit {
@@ -1665,6 +1784,9 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
                 startup_duration_ms: r.startup_duration_ms,
                 startup_error: r.startup_error.clone(),
             }),
+            essential_verdict: b.essential_verdict.clone(),
+            essential_reason: b.essential_reason.clone(),
+            essential_counts: b.essential_counts.map(|c| crate::model::EssentialCounts { total: c.total, reached: c.reached, failed: c.failed, behind: c.behind }),
         }),
         backend_config_generated: s.backend_config_generated,
         drift: s.drift.iter().map(|d| DriftItem { key: d.key.clone(), want: d.want.clone(), have: d.have.clone() }).collect(),
@@ -1754,7 +1876,7 @@ fn backend_jobs_of(s: &proto::StatusSnapshot) -> Option<BackendJobs> {
         failures_24h: j
             .failures_24h
             .iter()
-            .map(|f| FailureRow { at: f.at.as_deref().and_then(parse_time).unwrap_or(now), dbnum: f.dbnum, message: f.message.clone() })
+            .map(|f| FailureRow { at: f.at.as_deref().and_then(parse_time).unwrap_or(now), dbnum: f.dbnum, message: f.message.clone(), id: f.id.clone() })
             .collect(),
         upgrade: j.upgrade.map(|u| (u.done, u.total)),
         recent: j
@@ -1784,6 +1906,7 @@ fn row_extra_of(task_id: &str, x: &proto::QueueRowExtra) -> crate::model::QueueR
         model_start_sesno: x.model_start_sesno,
         source: x.source.clone(),
         waiting_on: x.waiting_on.clone(),
+        waiting_on_blocked: x.waiting_on_blocked.clone(),
         origin_refno: x.origin_refno.clone(),
         pause_release: x.pause_release.clone(),
         prerequisites: x
@@ -2173,7 +2296,7 @@ mod tests {
                     proto::QueueRow { dbnum: 7997, state: proto::QueueState::Running, intent: "初始化".into(), phase: "解析".into(), since: Some("2026-11-12T19:18:00+08:00".into()), task_id: String::new(), extra: Default::default() },
                     proto::QueueRow { dbnum: 8000, state: proto::QueueState::Queued, intent: "增量".into(), phase: "排队".into(), since: None, task_id: String::new(), extra: Default::default() },
                 ],
-                failures_24h: vec![proto::FailureRow { at: Some("2026-11-12T18:40:00+08:00".into()), dbnum: 8000, message: "解析失败：元件 0042 的属性表读不到".into() }],
+                failures_24h: vec![proto::FailureRow { at: Some("2026-11-12T18:40:00+08:00".into()), dbnum: 8000, message: "解析失败：元件 0042 的属性表读不到".into(), id: None }],
                 upgrade: None,
                 recent: Vec::new(),
                 done_24h: None,
@@ -3002,7 +3125,7 @@ mod tests {
 
         // 任务结果：down 退出码 6 → JobFinished + DownBusy；configure 带 doctor 时一并推 UiEvent::Doctor；preview 带预览；被拒的 stop 不出事件
         let (tx, rx) = async_channel::bounded(100);
-        let link = Link { name: "夹具".into(), host: "127.0.0.1".into(), port: 1, token: Token::new(TEST_TOKEN), client: client_id() };
+        let link = Link { name: "夹具".into(), host: "127.0.0.1".into(), port: 1, token: Mutex::new(Token::new(TEST_TOKEN)), username: None, password: None, client: client_id() };
         let out = Out { ui: tx, link: Arc::new(link), sh: Arc::new(Shared::default()) };
         let job: proto::JobDetail = proto::decode(fx::JOB).unwrap();
         let jobs: proto::JobList = proto::decode(fx::JOBS).unwrap();
@@ -3119,7 +3242,7 @@ mod tests {
 
     #[test]
     fn https_hosts_fail_clearly_and_backoff_follows_the_design() {
-        let link = Link { name: "服务器乙".into(), host: "HTTPS://<服务器地址>".into(), port: 8600, token: Token::new(TEST_TOKEN), client: client_id() };
+        let link = Link { name: "服务器乙".into(), host: "HTTPS://<服务器地址>".into(), port: 8600, token: Mutex::new(Token::new(TEST_TOKEN)), username: None, password: None, client: client_id() };
         let Reply::Down(why) = link.call("GET", proto::paths::PING, None, false, SHORT) else { panic!("https 这一版应当直接失败") };
         assert!(why.contains("https") && why.contains("第二版") && !why.contains(TEST_TOKEN), "{why}");
         let err = test_connection("https://<服务器地址>", 8600, &Token::new(TEST_TOKEN)).unwrap_err();
@@ -3155,5 +3278,34 @@ mod tests {
         assert_eq!((read.state.as_str(), read.counts.as_str(), read.rooms.len()), ("not_provided", "unknown", 0));
         assert!(!read.reason.is_empty());
         assert_eq!(agent.count("/v1/rooms"), 0);
+    }
+
+    #[test]
+    fn list_rs_forward_users_fetches_and_maps_reply() {
+        let agent = FakeAgent::start(|req| match req.route() {
+            "/v1/ping" => ping_ok(),
+            "/v1/info" => info(false),
+            "/v1/rs-server/users" => (
+                200,
+                proto::encode(&proto::RsForwardUsersReply {
+                    schema: proto::SCHEMA,
+                    source: "puhua".into(),
+                    users: vec![proto::RsForwardUser {
+                        code: "KANGWP".into(),
+                        name: "康文平".into(),
+                        forward_key: "87825147060BDAA6E940623D3EDFA2ED".into(),
+                    }],
+                    fallback_reason: None,
+                }),
+            ),
+            _ => not_modified(),
+        });
+        let (c, rx) = client(agent.port);
+        c.send(Command::ListRsForwardUsers);
+        let got = collect(&rx, 5.0, |e| matches!(e, UiEvent::RsForwardUsers(_)));
+        let Some(UiEvent::RsForwardUsers(read)) = got.last() else { panic!("没有收到测试人员列表") };
+        assert_eq!(read.state, "ok");
+        assert_eq!(read.users.len(), 1);
+        assert_eq!(read.users[0].code, "KANGWP");
     }
 }

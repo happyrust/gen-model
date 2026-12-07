@@ -1,15 +1,8 @@
 //! UKEY → UDA 定义 refno 的解析：`ATT_UDA` 行里 `u` 记录链接的唯一来源。
-//!
 //! 设计元素把 UDA 值存在以 `UKEY`（哈希）为键的显式属性区；消费者（rs-core
 //! `query.rs`、`common.surql`、料表 surql）读的却是 `(ATT_UDA:{id}).udas` 里的
 //! `u.UDNA / u.DYUDNA / u.UTYP`——`u` 必须是指向 `UDA:<refno>` 名词表行的记录链接，
-//! 而那张 `UDA` 表来自 DICT 库的同步。所以写 `ATT_UDA` 之前要把每个 `hash_val`
-//! 换成 `UDA` 表里对应定义的 refno；legacy 基线靠 `aios_core::get_uda_refno` 逐个
-//! 异步点查（`UKEY = hash`，查不到再按 dehash 出的四字名 + 序号回退），本模块把
 //! 同一套判据搬到内存：一次 `SELECT id, UKEY, UDNA FROM UDA` 建表，之后渲染器同步查。
-//!
-//! 查不到的键**不静默丢**（宪法 III）：记进 [`UdaKeyMap::take_misses`]，由调用方写进
-//! 回执 `warnings`；那一个 UDA 值不写，元素的其它属性照常落库。legacy 路径是直接丢。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -43,7 +36,6 @@ impl Clone for UdaKeyMap {
             by_key: self.by_key.clone(),
             ordered: self.ordered.clone(),
             // Misses are per render attempt; copying old diagnostics would
-            // report keys that the cloned operation never touched.
             misses: Mutex::default(),
         }
     }
@@ -51,9 +43,7 @@ impl Clone for UdaKeyMap {
 
 impl UdaKeyMap {
     /// 空表：每个 UDA 键都会记成 miss。测试与「没有 DICT 库」的库用。
-    pub fn empty() -> Self {
-        Self::default()
-    }
+    pub fn empty() -> Self { Self::default() }
 
     pub fn from_rows(rows: impl IntoIterator<Item = UdaDefinitionRow>) -> Self {
         let mut by_key = HashMap::new();
@@ -69,11 +59,7 @@ impl UdaKeyMap {
             ordered.push((ukey, row.udna.unwrap_or_default(), row.id));
         }
         ordered.sort_by(|a, b| a.0.cmp(&b.0));
-        Self {
-            by_key,
-            ordered,
-            misses: Mutex::default(),
-        }
+        Self { by_key, ordered, misses: Mutex::default(), }
     }
 
     /// Build the compatibility record-link map directly from e3d-io's ordered
@@ -97,9 +83,7 @@ impl UdaKeyMap {
     }
 
     /// 同 [`UdaKeyMap::load`]，目标库由调用方给（结构化 sink 在 backup lane 上渲 `ATT_UDA` 时用）。
-    pub async fn load_on(
-        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-    ) -> anyhow::Result<Self> {
+    pub async fn load_on(db: &surrealdb::Surreal<surrealdb::engine::any::Any>) -> anyhow::Result<Self> {
         let mut response = db
             .query("SELECT id, UKEY, UDNA FROM UDA;")
             .await
@@ -110,16 +94,11 @@ impl UdaKeyMap {
         Ok(Self::from_rows(rows))
     }
 
-    pub fn len(&self) -> usize {
-        self.by_key.len()
-    }
+    pub fn len(&self) -> usize { self.by_key.len() }
 
-    pub fn is_empty(&self) -> bool {
-        self.by_key.is_empty()
-    }
+    pub fn is_empty(&self) -> bool { self.by_key.is_empty() }
 
     /// 与 `aios_core::get_uda_refno` 同一判据：先 `UKEY == hash`，再按 dehash 出的
-    /// 四字名在 `UDNA` 里做子串匹配、按 `UKEY` 升序取第 `index` 条。
     pub fn resolve(&self, hash: i32) -> Option<RefU64> {
         if !is_uda(hash) {
             return None;
@@ -174,18 +153,10 @@ impl UdaKeyMap {
                     .iter()
                     .take(3)
                     .map(|r| r.to_string())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                format!(
-                    "{}(0x{:x})×{}[{}]",
-                    db1_dehash(*hash as u32),
-                    *hash as u32,
-                    elements.len(),
-                    sample
-                )
+                    .collect::<Vec<_>>().join("/");
+                format!("{}(0x{:x})×{}[{}]", db1_dehash(*hash as u32), *hash as u32, elements.len(), sample)
             })
-            .collect::<Vec<_>>()
-            .join("、");
+            .collect::<Vec<_>>().join("、");
         Some(format!(
             "dbnum={dbnum}: {} 个 UDA 键在 UDA 表里没有定义，{affected} 个元素的这些 UDA 值未写入 ATT_UDA：{detail}",
             misses.len()
@@ -198,14 +169,9 @@ mod tests {
     use super::*;
 
     fn row(id: u64, ukey: i64, udna: &str) -> UdaDefinitionRow {
-        UdaDefinitionRow {
-            id: RefU64(id),
-            ukey: Some(ukey),
-            udna: Some(udna.to_string()),
-        }
+        UdaDefinitionRow { id: RefU64(id), ukey: Some(ukey), udna: Some(udna.to_string()), }
     }
 
-    /// 真实形状的 UDA 键：`0x171FAD39 + 名字编码 + (序号 << 24)`。
     fn uda_hash(name4: &str, index: u32) -> i32 {
         let mut k: u32 = 0;
         for (i, ch) in name4.bytes().enumerate() {
@@ -220,21 +186,13 @@ mod tests {
         let map = UdaKeyMap::from_rows([row(1, hash as i64, ":ROOM")]);
         assert_eq!(map.resolve(hash), Some(RefU64(1)));
         assert_eq!(map.resolve(0x0008_1F4B), None, "普通属性哈希不是 UDA 键");
-        assert!(
-            map.take_misses().is_empty(),
-            "resolve 不记账，resolve_for 才记"
-        );
+        assert!(map.take_misses().is_empty(), "resolve 不记账，resolve_for 才记");
     }
 
     #[test]
     fn fallback_matches_dehashed_name_by_ukey_order_and_index() {
-        // 库里的 UKEY 与元素存的键不同（重新分配过），只能靠四字名 + 序号回退。
         let stored = uda_hash("SECT", 1);
-        let map = UdaKeyMap::from_rows([
-            row(30, 300, ":H-SECTCODE"),
-            row(10, 100, ":SECTA"),
-            row(20, 200, ":OTHER"),
-        ]);
+        let map = UdaKeyMap::from_rows([row(30, 300, ":H-SECTCODE"), row(10, 100, ":SECTA"), row(20, 200, ":OTHER"),]);
         // 含 "SECT" 的按 UKEY 升序是 [":SECTA"(100), ":H-SECTCODE"(300)]，序号 1 → 300。
         assert_eq!(map.resolve(stored), Some(RefU64(30)));
         assert_eq!(map.resolve(uda_hash("SECT", 0)), Some(RefU64(10)));

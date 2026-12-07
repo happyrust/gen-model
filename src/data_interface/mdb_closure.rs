@@ -1,21 +1,16 @@
 //! MDB 闭包（ADR-078 D1）：这个服务要开哪些项目，由 MDB 说了算。
-//!
 //! 主项目 SYS 里该 MDB 的 CURD 声明每条自带项目码（`PROJ` 字符向量，空 = 主项目），按码分组就是
 //! 「项目闭包」；每个外部项目码交给 [`super::project_locator`]，只在人指定的搜索根里按
 //! `<code>000` 找目录。core.dll 从头到尾就是这么做的（`DB_DB::makeDirectoryName` 拼
 //! `/%<PROJ>000%`），没有「项目名单」这回事；仓里过去用人手勾的 `included_projects` 替它，
 //! 少勾一个就成批落空（2026-09-15 部署事故：AMS `/ALL` 41 条声明落空，ACP 34 / SCB 4 / APS 2 / ZDJ 1）。
-//!
 //! 两层缓存，都只活在进程内、配置文件里不写第二份真值：
-//!
 //! - **声明**（[`declaration`]）：SYS 读一次，按 `(project, mdb)` 缓存。它只要项目码，不绑定文件——
 //!   绑定是 [`super::mdb_membership::resolve`] 的事，那边拿同一份声明加上这里定位出来的目录去绑。
 //! - **闭包计划**（[`latest`]）：每次 [`resolve_for`] 现算（搜索根要重扫，掉线的共享盘回来了
 //!   要能看见）并留下最近一份，给 `/health.mdb_closure`、启动横幅与
 //!   [`super::project_paths::resolve_project_root`] 这类不该自己再去扫盘的读者。
-//!
 //! 缺口不拒绝启动（d-682 第 5 条）：`unresolved` 非空或有根不可达只进 `degraded_sections`，
-//! 已定位项目的数据面照常。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,9 +25,7 @@ use super::project_locator::{
     DEFAULT_ROOT_SCAN_TIMEOUT, LocateFailure, ProjectLocation, RootScan, locate_code,
     locate_project_folder, scan_roots,
 };
-use super::project_paths::{
-    ProjectWatchDirs, WatchDirPlan, normalize_path_input, path_identity, path_key,
-};
+use super::project_paths::{ProjectWatchDirs, WatchDirPlan, normalize_path_input, path_identity, path_key};
 
 /// 主项目 SYS 里一个 MDB 的声明，**未绑定文件**：每条 `MdbDatabase` 的 `path` / `project` /
 /// `shadowed` 都是空的，只有 dbnum / 名字 / STYP / 项目码。
@@ -53,6 +46,8 @@ pub struct MdbDeclaration {
     /// CURD 里没能落成成员的声明数（`UnboundDeclaration::undecoded`）。非零 = `databases` 不是 MDB 的
     /// 全部成员，见 `MdbMembership::declaration_complete`。
     pub undecoded: usize,
+    /// 文件号与库号不同的库：库号 → 文件号（`FINO`）。库文件名里的数是文件号，绑定用它。
+    pub file_numbers: std::collections::BTreeMap<u32, u32>,
 }
 
 impl MdbDeclaration {
@@ -89,9 +84,7 @@ impl MdbDeclaration {
     }
 }
 
-fn normalize_mdb(mdb: &str) -> String {
-    format!("/{}", mdb.trim().trim_start_matches('/'))
-}
+fn normalize_mdb(mdb: &str) -> String { format!("/{}", mdb.trim().trim_start_matches('/')) }
 
 type DeclarationCache = Vec<(String, String, Arc<MdbDeclaration>)>;
 
@@ -122,14 +115,9 @@ pub fn install_declaration(declaration: MdbDeclaration) -> Arc<MdbDeclaration> {
 }
 
 /// 主项目 `project` 的 SYS 里 `mdb` 的声明：有缓存用缓存，没有就在 `main_db_dirs` 里找 SYS 读一次。
-///
 /// 读不到（目录里没有 SYS、SYS 里没有这个 MDB、解析失败）原样把 [`super::mdb_membership`]
 /// 那句带候选名单的错误抛出来，不缓存失败——重挂轮下一次还会再试。
-pub fn declaration(
-    main_db_dirs: &[PathBuf],
-    project: &str,
-    mdb: &str,
-) -> anyhow::Result<Arc<MdbDeclaration>> {
+pub fn declaration(main_db_dirs: &[PathBuf], project: &str, mdb: &str) -> anyhow::Result<Arc<MdbDeclaration>> {
     if let Some(cached) = cached_declaration(project, mdb) {
         return Ok(cached);
     }
@@ -137,18 +125,9 @@ pub fn declaration(
 }
 
 /// 从 `main_db_dirs` 里的 SYS 重读 `mdb` 的声明，**读成功才替换**缓存（ADR-085 D2：先读后换）。
-///
 /// 读失败原样返回、缓存不动：SYST 刚落库时读不动 SYS（被 E3D 占着、共享盘抖一下）不该让进程
-/// 丢掉手里那份还能用的声明——先清后读的话，在下一次读成功之前，闭包、路由目录与本期执行范围
-/// 全都会退化成「主项目 SYS 未读到」。
-pub fn reload_declaration(
-    main_db_dirs: &[PathBuf],
-    project: &str,
-    mdb: &str,
-) -> anyhow::Result<Arc<MdbDeclaration>> {
+pub fn reload_declaration(main_db_dirs: &[PathBuf], project: &str, mdb: &str) -> anyhow::Result<Arc<MdbDeclaration>> {
     // 远程盘上这是绑定链里最重的一段读：列 SYS 候选（read_dir）+ SysDb 建索引 +
-    // 逐 DB 属性读，全无超时。打一对边界，卡住时知道停在「读 SYS」而不是目录枚举
-    // （2026-10-15 JEU 现场排查缺的就是这一句）。
     let started = Instant::now();
     println!("[mdb-bind] 声明解析开始: project={project} mdb={mdb} dirs={main_db_dirs:?}");
     let read = super::mdb_membership::read_unbound_declaration(main_db_dirs, project, mdb)?;
@@ -167,6 +146,7 @@ pub fn reload_declaration(
         access: read.access,
         problems: read.problems,
         undecoded: read.undecoded,
+        file_numbers: read.file_numbers,
     }))
 }
 
@@ -194,6 +174,7 @@ pub fn seed_declaration(project: &str, mdb: &str, entries: &[(Option<&str>, u32,
         access: Default::default(),
         problems: Vec::new(),
         undecoded: 0,
+        file_numbers: Default::default(),
     });
 }
 
@@ -238,7 +219,6 @@ pub struct ClosureProject {
 }
 
 /// 搜索根里见到的一个项目目录，不论 MDB 有没有声明它：向导挑主项目的候选、`/health` 里
-/// 「盘上有什么」那一栏。
 #[derive(Debug, Clone)]
 pub struct SeenProject {
     /// 项目目录的文件夹名。
@@ -338,7 +318,6 @@ impl ClosurePlan {
             declaration_error: None,
             computed_at: SystemTime::now(),
         };
-
         match main {
             Ok(location) => {
                 plan.problems.extend(location.problems.iter().cloned());
@@ -359,7 +338,6 @@ impl ClosurePlan {
                  要么是项目码本身"
             )),
         }
-
         match declaration {
             Ok(declaration) => {
                 if let Some(main) = plan.main {
@@ -373,10 +351,7 @@ impl ClosurePlan {
                             code: code.clone(),
                             dbnums,
                             names: dbs.iter().map(|db| db.name.clone()).collect(),
-                            reason: format!(
-                                "搜索根里没有 {}000 库目录：{failure}",
-                                code.to_ascii_lowercase()
-                            ),
+                            reason: format!("搜索根里没有 {}000 库目录：{failure}", code.to_ascii_lowercase()),
                         }),
                     }
                 }
@@ -388,7 +363,6 @@ impl ClosurePlan {
     }
 
     /// 把定位到的一个外部项目码并进闭包：与已有项目同目录的合并（主项目自己的码被显式声明、
-    /// 一个项目目录下多个码），否则新开一条；文件夹名与已有项目撞车时改名并记问题。
     fn admit(&mut self, code: String, location: ProjectLocation, dbnums: Vec<u32>) {
         self.problems.extend(location.problems.iter().cloned());
         let identity = path_identity(&location.project_dir);
@@ -478,7 +452,6 @@ impl ClosurePlan {
 
     /// 监控目录计划：主项目、闭包里的每个项目各一条；没定位到的项目码与读不到的声明也各占一条
     /// （`root: None` + `problem`），启动日志「监控目录解析」一段照旧逐条打出来。
-    ///
     /// 两个项目指到同一个库目录时只列一次：`duplicate_dbnums_across_watch_dirs` 会把重复目录里的
     /// 同一个库看成「同 dbnum 两个文件」而整库阻断。
     pub fn watch_dir_plan(&self) -> WatchDirPlan {
@@ -489,8 +462,7 @@ impl ClosurePlan {
                 .db_dirs
                 .iter()
                 .filter(|dir| seen.insert(path_identity(dir)))
-                .cloned()
-                .collect();
+                .cloned().collect();
             let problem = if project.db_dirs.is_empty() {
                 Some("目录可读但下面没有 *000 库目录".to_string())
             } else {
@@ -544,12 +516,7 @@ impl ClosurePlan {
 
     /// 这份闭包在监控口径上有没有缺口：有搜索根不可达，或 [`Self::watch_dir_plan`] 里有
     /// problem 条目（主项目没定位到 / 声明的项目码没目录 / 项目目录下没有 `*000` / 声明读不到）。
-    ///
-    /// 重挂轮的健康闸用它决定要不要重扫搜索根：缺口存在 = 盘上可能有没见过面的目录
     /// （启动时掉线的盘连它的 `*000` 都列不出来），值得重解析；全健康 = 重扫不会发现
-    /// 任何新东西，整轮跳过。`roots` 可达性单查是因为「根掉了但它下面没有声明项目」
-    /// 折不出 problem 条目，可那根恢复后正要靠重解析发现新目录，不能漏。
-    /// 纯内存判定，不碰盘。
     pub fn has_watch_gaps(&self) -> bool {
         self.roots.iter().any(|root| !root.reachable)
             || !self.watch_dir_plan().problems().is_empty()
@@ -562,22 +529,13 @@ impl ClosurePlan {
             .iter()
             .filter(|root| !root.reachable)
             .map(|root| {
-                format!(
-                    "{} {}",
-                    root.path.display(),
-                    root.problem.as_deref().unwrap_or("不可达")
-                )
+                format!("{} {}", root.path.display(), root.problem.as_deref().unwrap_or("不可达"))
             })
             .collect();
         let roots = if unreachable.is_empty() {
             format!("搜索根 {}", self.roots.len())
         } else {
-            format!(
-                "搜索根 {}（{} 不可达：{}）",
-                self.roots.len(),
-                unreachable.len(),
-                unreachable.join("；")
-            )
+            format!("搜索根 {}（{} 不可达：{}）", self.roots.len(), unreachable.len(), unreachable.join("；"))
         };
         let projects = self
             .projects
@@ -590,8 +548,7 @@ impl ClosurePlan {
                     format!("{codes}→{}@根#{}", project.name, project.root_index + 1)
                 }
             })
-            .collect::<Vec<_>>()
-            .join(" / ");
+            .collect::<Vec<_>>().join(" / ");
         let external_declared: usize = self
             .projects
             .iter()
@@ -699,8 +656,7 @@ pub fn summarize_dbnums(dbnums: &[u32]) -> String {
         .iter()
         .take(SHOWN)
         .map(|dbnum| dbnum.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>().join(", ");
     if dbnums.len() > SHOWN {
         format!("{shown} … 共 {} 个", dbnums.len())
     } else {
@@ -717,16 +673,6 @@ pub fn search_roots(db_option: &DbOption) -> Vec<PathBuf> {
 }
 
 /// 把配置 / 向导页面上写的几个根整理成扫描用的列表：逐项 [`normalize_path_input`]，空项跳过，
-/// 写法不同但字面上是同一处的（斜杠方向、大小写、末尾分隔符）按 [`path_key`] 去重，
-/// 先写的在前——顺序即优先级。
-///
-/// 这里**只看字面、不碰文件系统**。根可能是掉线的 UNC：`path_identity` 走 `canonicalize`，
-/// 会在调用方线程上阻塞到 OS 自己放弃（2026-09-16 用现场服务器 `\\<文件服务器>\<共享>` 实测 21 s），
-/// 把 [`scan_roots`] 每根独立线程 + 15 s 的上限整个绕过——启动、重扫、向导「看闭包」每个掉线根
-/// 都要多等一个 OS 超时，而且报出来的是 OS 的 error 53 而不是「扫描 15 s 未答」。
-/// 代价是联接 / 符号链接与它的目标、8.3 短名这类「字面不同、实为一处」的写法不再合并：
-/// 它们会被当成两个根各扫一遍，后到的那份在闭包里列为 `shadowed`，不阻断也不算冲突
-/// （UNC 与本地同一目录本来 `canonicalize` 也认不成一处，一直就是这么报的）。
 pub fn collect_search_roots<I>(candidates: I) -> Vec<PathBuf>
 where
     I: IntoIterator,
@@ -780,9 +726,7 @@ fn latest_slot() -> &'static RwLock<LatestPlan> {
 }
 
 /// 最近一份闭包的 key。根用字面 [`path_key`]，不用 `path_identity`：后者走 `canonicalize`，
-/// 掉线的根会让每次 [`latest_for`] 都在调用方线程上等一个 OS 超时，而且同一个根在线 / 掉线
 /// 两个时刻算出的值不同（见 [`super::project_paths::MountState`]），共享盘每抖一次缓存就
-/// 白失效一次、多重扫一遍。
 fn plan_key(roots: &[PathBuf], project_name: &str, mdb: &str) -> Vec<String> {
     let mut key: Vec<String> = roots.iter().map(|root| path_key(root)).collect();
     key.push(project_name.trim().to_ascii_lowercase());
@@ -793,17 +737,9 @@ fn plan_key(roots: &[PathBuf], project_name: &str, mdb: &str) -> Vec<String> {
 /// 按配置现算闭包并留作最近一份。
 pub fn resolve_for(db_option: &DbOption) -> Arc<ClosurePlan> {
     let roots = search_roots(db_option);
-    let plan = Arc::new(resolve(
-        &roots,
-        &db_option.project_name,
-        &db_option.mdb_name,
-        DEFAULT_ROOT_SCAN_TIMEOUT,
-    ));
+    let plan = Arc::new(resolve(&roots, &db_option.project_name, &db_option.mdb_name, DEFAULT_ROOT_SCAN_TIMEOUT));
     if let Ok(mut slot) = latest_slot().write() {
-        *slot = Some((
-            plan_key(&roots, &db_option.project_name, &db_option.mdb_name),
-            plan.clone(),
-        ));
+        *slot = Some((plan_key(&roots, &db_option.project_name, &db_option.mdb_name), plan.clone()));
     }
     plan
 }
@@ -831,11 +767,7 @@ pub fn latest_for(db_option: &DbOption) -> Arc<ClosurePlan> {
 }
 
 /// 这份配置的最近闭包，**只查缓存、不现算**：没有或 key 不符返回 `None`。
-///
 /// 给「要不要重新解析」的判定口用（重挂轮的健康闸）——它问的是盘上有没有可能藏着
-/// 没见过面的目录，查不到缓存本身就算一种缺口，该交给 [`resolve_for`] 去现算；
-/// 这里绝不能为了回答这个问题自己去碰盘（调用方是每 `AIOS_WATCH_REMOUNT_SECS`
-/// 一拍的事件循环）。
 pub fn cached_plan_for(db_option: &DbOption) -> Option<Arc<ClosurePlan>> {
     let roots = search_roots(db_option);
     let key = plan_key(&roots, &db_option.project_name, &db_option.mdb_name);
@@ -861,8 +793,7 @@ pub fn included_projects_notice(db_option: &DbOption, plan: &ClosurePlan) -> Opt
                 format!("{}→{}", project.codes.join("+"), project.name)
             }
         })
-        .collect::<Vec<_>>()
-        .join(" / ");
+        .collect::<Vec<_>>().join(" / ");
     Some(format!(
         "included_projects = {:?} 已不再参与项目解析（ADR-078）：项目集合由 MDB {} 派生，\
          本次得到 {derived}{}；这一项可以从 DbOption.toml 删掉，远程项目改填 project_search_paths",
@@ -884,9 +815,7 @@ pub fn included_projects_notice(db_option: &DbOption, plan: &ClosurePlan) -> Opt
 }
 
 /// 一个路径是不是像搜索根（存在且是目录）。向导探测用，不走超时线程。
-pub fn looks_like_root(path: &Path) -> bool {
-    path.is_dir()
-}
+pub fn looks_like_root(path: &Path) -> bool { path.is_dir() }
 
 #[cfg(test)]
 mod tests {
@@ -909,7 +838,6 @@ mod tests {
             std::fs::create_dir_all(&root).expect("create fixture root");
             Self { root }
         }
-
         fn dir(&self, relative: &str) -> PathBuf {
             let path = self.root.join(relative);
             std::fs::create_dir_all(&path).expect("create fixture dir");
@@ -955,13 +883,11 @@ mod tests {
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = locate_project_folder(&scans, "Marine");
         let plan = ClosurePlan::build("Marine", "ALL", scans, main, Ok(declaration));
-
         assert_eq!(plan.projects.len(), 3, "{:?}", plan.projects);
         let main = &plan.projects[plan.main.expect("主项目定位到")];
         assert!(main.is_main);
         assert_eq!(main.dbnums, vec![8000, 7999]);
         assert_eq!(identities(&main.db_dirs), identities(&[ams]));
-
         let acp_project = plan
             .projects
             .iter()
@@ -970,7 +896,6 @@ mod tests {
         assert_eq!(acp_project.name, "AvevaCatalogue");
         assert_eq!(acp_project.dbnums, vec![7001, 7009, 7015]);
         assert_eq!(identities(&acp_project.db_dirs), identities(&[acp]));
-
         let scb_project = plan
             .projects
             .iter()
@@ -980,10 +905,7 @@ mod tests {
         assert_eq!(identities(&scb_project.db_dirs), identities(&[scb]));
         assert!(plan.unresolved.is_empty());
         assert!(!plan.is_degraded());
-        assert_eq!(
-            plan.project_names(),
-            vec!["Marine", "AvevaCatalogue", "SCB"]
-        );
+        assert_eq!(plan.project_names(), vec!["Marine", "AvevaCatalogue", "SCB"]);
     }
 
     /// 定位器全空 → `unresolved = [{code: "ACP", dbnums: [...]}]`，原因点名找过的根，且不拒绝。
@@ -993,31 +915,18 @@ mod tests {
         fixture.dir("Main/mai000");
         let declaration = declaration(
             "unresolved-Main",
-            &[
-                (Some("ACP"), 7001, "/A"),
-                (Some("ACP"), 7002, "/B"),
-                (Some("ZDJ"), 7600, "/Z"),
-            ],
+            &[(Some("ACP"), 7001, "/A"), (Some("ACP"), 7002, "/B"), (Some("ZDJ"), 7600, "/Z"),],
         );
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = locate_project_folder(&scans, "Main");
         let plan = ClosurePlan::build("Main", "ALL", scans, main, Ok(declaration));
-
         assert_eq!(plan.projects.len(), 1);
         assert_eq!(plan.unresolved.len(), 2);
         assert_eq!(plan.unresolved[0].code, "ACP");
         assert_eq!(plan.unresolved[0].dbnums, vec![7001, 7002]);
         assert_eq!(plan.unresolved[0].names, vec!["/A", "/B"]);
-        assert!(
-            plan.unresolved[0].reason.contains("acp000"),
-            "{}",
-            plan.unresolved[0].reason
-        );
-        assert!(
-            plan.unresolved[0]
-                .reason
-                .contains(&fixture.root.display().to_string())
-        );
+        assert!(plan.unresolved[0].reason.contains("acp000"), "{}", plan.unresolved[0].reason);
+        assert!(plan.unresolved[0].reason.contains(&fixture.root.display().to_string()));
         assert!(plan.is_degraded());
         let watch = plan.watch_dir_plan();
         assert_eq!(watch.problems().len(), 2, "{:?}", watch.problems());
@@ -1027,7 +936,6 @@ mod tests {
         assert_eq!(health["unresolved"][1]["code"], "ZDJ");
     }
 
-    /// 主项目自己的码被显式声明、或一个目录下两个码，都并进同一条，不重复列目录。
     #[test]
     fn codes_that_land_in_a_known_project_dir_are_merged() {
         let fixture = Fixture::new("merge");
@@ -1035,21 +943,14 @@ mod tests {
         let amx = fixture.dir("Marine/amx000");
         let declaration = declaration(
             "merge-Marine",
-            &[
-                (None, 8000, "/D"),
-                (Some("AMS"), 8001, "/E"),
-                (Some("AMX"), 8002, "/F"),
-            ],
+            &[(None, 8000, "/D"), (Some("AMS"), 8001, "/E"), (Some("AMX"), 8002, "/F"),],
         );
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = locate_project_folder(&scans, "Marine");
         let plan = ClosurePlan::build("Marine", "ALL", scans, main, Ok(declaration));
         assert_eq!(plan.projects.len(), 1, "{:?}", plan.projects);
         assert_eq!(plan.projects[0].dbnums, vec![8000, 8001, 8002]);
-        assert_eq!(
-            identities(&plan.projects[0].db_dirs),
-            identities(&[ams, amx])
-        );
+        assert_eq!(identities(&plan.projects[0].db_dirs), identities(&[ams, amx]));
         assert_eq!(plan.watch_dir_plan().dirs().len(), 2);
     }
 
@@ -1059,12 +960,7 @@ mod tests {
         let fixture = Fixture::new("no-main");
         fixture.dir("AvevaCatalogue/acp000");
         seed_declaration("Ghost-no-main", "ALL", &[(Some("ACP"), 7001, "/A")]);
-        let plan = resolve(
-            &[fixture.root.clone()],
-            "Ghost-no-main",
-            "ALL",
-            DEFAULT_ROOT_SCAN_TIMEOUT,
-        );
+        let plan = resolve(&[fixture.root.clone()], "Ghost-no-main", "ALL", DEFAULT_ROOT_SCAN_TIMEOUT);
         assert!(plan.main.is_none());
         assert!(
             plan.problems
@@ -1085,21 +981,14 @@ mod tests {
     }
 
     /// ADR-085 D2：先读后换。SYST 落库后重读 SYS 失败（目录里压根没有 SYS）时，手里那份声明原样留着；
-    /// 改成「先清后读」，这一条就红——闭包、路由目录与本期执行范围会一起退化成「SYS 未读到」。
     #[test]
     fn a_failed_declaration_reload_keeps_the_previous_declaration() {
         let project = "Reload-keeps-previous";
         seed_declaration(project, "ALL", &[(None, 8000, "/D")]);
         let fixture = Fixture::new("reload-no-sys");
         let empty = fixture.dir("Marine/ams000");
-
-        let error =
-            reload_declaration(&[empty], project, "ALL").expect_err("目录里没有 SYS，必须报错");
-        assert!(
-            error.to_string().contains("/ALL"),
-            "错误要点名是哪个 MDB：{error:#}"
-        );
-
+        let error = reload_declaration(&[empty], project, "ALL").expect_err("目录里没有 SYS，必须报错");
+        assert!(error.to_string().contains("/ALL"), "错误要点名是哪个 MDB：{error:#}");
         let kept = cached_declaration(project, "ALL").expect("旧声明必须还在");
         assert_eq!(
             kept.databases.iter().map(|db| db.dbnum).collect::<Vec<_>>(),
@@ -1114,12 +1003,7 @@ mod tests {
         let fixture = Fixture::new("main-by-code");
         let dir = fixture.dir("SomeFolder/qzx000");
         seed_declaration("qzx", "ALL", &[(None, 8000, "/D")]);
-        let plan = resolve(
-            &[fixture.root.clone()],
-            "qzx",
-            "ALL",
-            DEFAULT_ROOT_SCAN_TIMEOUT,
-        );
+        let plan = resolve(&[fixture.root.clone()], "qzx", "ALL", DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = &plan.projects[plan.main.expect("按码定位到")];
         assert_eq!(identities(&main.db_dirs), identities(&[dir]));
         assert_eq!(main.name, "qzx");
@@ -1134,11 +1018,7 @@ mod tests {
         fixture.dir("Cat/acp000");
         let declaration = declaration(
             "banner-Marine",
-            &[
-                (None, 8000, "/D"),
-                (Some("ACP"), 7001, "/A"),
-                (Some("SCB"), 6003, "/S"),
-            ],
+            &[(None, 8000, "/D"), (Some("ACP"), 7001, "/A"), (Some("SCB"), 6003, "/S"),],
         );
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = locate_project_folder(&scans, "Marine");
@@ -1148,7 +1028,6 @@ mod tests {
         assert!(banner.contains("ACP→Cat@根#1"), "{banner}");
         assert!(banner.contains("外部库 1/2 已定位"), "{banner}");
         assert!(banner.contains("未定位项目 1：SCB(1 库)"), "{banner}");
-
         let mut option = aios_core::get_db_option().clone();
         option.included_projects = vec!["Marine".into(), "Cat".into()];
         let notice = included_projects_notice(&option, &plan).expect("非空名单要提示");
@@ -1159,8 +1038,6 @@ mod tests {
         assert!(included_projects_notice(&option, &plan).is_none());
     }
 
-    /// 搜索根按字面去重：斜杠方向、大小写、末尾分隔符、两侧引号都不算差异；空项跳过；
-    /// 先写的在前、保留第一种写法。不存在的根照样收下——存在与否是扫描线程的事。
     #[cfg(windows)]
     #[test]
     fn search_roots_are_deduplicated_literally_and_in_order() {
@@ -1183,9 +1060,6 @@ mod tests {
         );
     }
 
-    /// 最近闭包的 key 不随根的可达性变：同一个根在线时与掉线后算出的 key 必须一样，
-    /// 否则共享盘每抖一次 `latest_for` 就白重扫一遍；而且算 key 不能去碰文件系统
-    /// （掉线 UNC 上 `canonicalize` 会把调用方阻塞到 OS 超时）。
     #[test]
     fn plan_key_does_not_depend_on_whether_the_root_is_reachable() {
         let fixture = Fixture::new("plan-key");
@@ -1193,40 +1067,25 @@ mod tests {
         let roots = collect_search_roots([literal.as_str()]);
         assert_eq!(roots, vec![fixture.root.clone()]);
         let online = plan_key(&roots, "Main", "ALL");
-
         std::fs::remove_dir_all(&fixture.root).expect("模拟根掉线");
         assert!(!fixture.root.exists());
         let offline = plan_key(&roots, "Main", "ALL");
-
         assert_eq!(online, offline, "根掉线不该换 key");
         assert_eq!(online.len(), 3, "根 + 主项目 + MDB");
         assert_eq!(online[1], "main");
         assert_eq!(online[2], "/ALL");
     }
 
-    /// 监控口径的缺口判定真值表（重挂轮健康闸的判据）：干净闭包 false；根不可达、
-    /// 声明的码定位不到、主项目没定位到、声明读不到，各是一格 true。
     #[test]
     fn watch_gaps_cover_every_way_a_plan_can_be_incomplete() {
-        // 干净：主项目 + 外部项目都定位到，唯一的根可达。
         let fixture = Fixture::new("gaps-clean");
         fixture.dir("Marine/ams000");
         fixture.dir("Cat/acp000");
-        let decl = declaration(
-            "gaps-clean-Marine",
-            &[(None, 8000, "/D"), (Some("ACP"), 7001, "/A")],
-        );
+        let decl = declaration("gaps-clean-Marine", &[(None, 8000, "/D"), (Some("ACP"), 7001, "/A")]);
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = locate_project_folder(&scans, "Marine");
         let clean = ClosurePlan::build("Marine", "ALL", scans, main, Ok(decl));
-        assert!(
-            !clean.has_watch_gaps(),
-            "{:?}",
-            clean.watch_dir_plan().problems()
-        );
-
-        // 根不可达但项目侧没有问题条目（那根下没有声明项目）也要算缺口——
-        // 它恢复之后，重解析是发现它下面目录的唯一机会。
+        assert!(!clean.has_watch_gaps(), "{:?}", clean.watch_dir_plan().problems());
         let fixture = Fixture::new("gaps-dead-root");
         fixture.dir("Main/mai000");
         let decl = declaration("gaps-dead-root-Main", &[(None, 8000, "/D")]);
@@ -1235,27 +1094,16 @@ mod tests {
         let dead = fixture.root.join("dead-share"); // 不存在 → 扫描按不可达记
         scans.extend(scan_roots(&[dead], DEFAULT_ROOT_SCAN_TIMEOUT));
         let plan = ClosurePlan::build("Main", "ALL", scans, main, Ok(decl));
-        assert!(
-            plan.watch_dir_plan().problems().is_empty(),
-            "{:?}",
-            plan.watch_dir_plan().problems()
-        );
+        assert!(plan.watch_dir_plan().problems().is_empty(), "{:?}", plan.watch_dir_plan().problems());
         assert!(plan.has_watch_gaps(), "不可达的根单靠自己就算缺口");
-
-        // 声明的码定位不到 → unresolved → problem 条目。
         let fixture = Fixture::new("gaps-unresolved");
         fixture.dir("Main/mai000");
-        let decl = declaration(
-            "gaps-unresolved-Main",
-            &[(None, 8000, "/D"), (Some("ACP"), 7001, "/A")],
-        );
+        let decl = declaration("gaps-unresolved-Main", &[(None, 8000, "/D"), (Some("ACP"), 7001, "/A")]);
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
         let main = locate_project_folder(&scans, "Main");
         let plan = ClosurePlan::build("Main", "ALL", scans, main, Ok(decl));
         assert!(!plan.unresolved.is_empty());
         assert!(plan.has_watch_gaps());
-
-        // 主项目没定位到。
         let fixture = Fixture::new("gaps-no-main");
         fixture.dir("Main/mai000");
         let decl = declaration("gaps-no-main-Ghost", &[(None, 8000, "/D")]);
@@ -1264,8 +1112,6 @@ mod tests {
         let plan = ClosurePlan::build("Ghost", "ALL", scans, main, Ok(decl));
         assert!(plan.main.is_none());
         assert!(plan.has_watch_gaps());
-
-        // 声明读不到。
         let fixture = Fixture::new("gaps-no-decl");
         fixture.dir("Main/mai000");
         let scans = scan_roots(&[fixture.root.clone()], DEFAULT_ROOT_SCAN_TIMEOUT);
@@ -1289,15 +1135,10 @@ mod tests {
         // 这个 key 没人算过：None——它不会去扫 fixture.root（有别的测试写过 latest
         // 也一样，key 不符就是 None）。
         assert!(cached_plan_for(&option).is_none());
-
         let plan = resolve_for(&option);
         let cached = cached_plan_for(&option).expect("resolve_for 之后必须命中");
         assert!(Arc::ptr_eq(&plan, &cached), "命中的必须就是写进去的那份");
-
         option.project_name = "Other".to_string();
-        assert!(
-            cached_plan_for(&option).is_none(),
-            "key 不符不命中、也不现算"
-        );
+        assert!(cached_plan_for(&option).is_none(), "key 不符不命中、也不现算");
     }
 }

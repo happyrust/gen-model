@@ -1,0 +1,67 @@
+-- 登记: A01（变更类型 CT-S4、CT-A6；按名称案例 E-01、A-02） | 语义: 管口 NOZZ-1 接着支管 BRAN-R。同一次保存里把支管整条删掉、按原样同名重建、再接回管口——管口的 CREF 跟着换成新支管的参考号
+-- expected_net: deleted（按 refno：旧支管删除、新支管新建、管口的 CREF 换了值；按名：终态与跑之前相同） | restore 搭档: 无（终态按名即跑之前，重跑幂等）
+-- 预期 gen-model（按 refno）: 旧支管的管件行、管身行清掉，新支管重建一次；管口的 CREF 变了，所在的设备 EQ-NZ 重建一次（CREF 在生成的读取集合里）；
+--   旧支管记一条 datacenter_delete reason=deleted（已发布时）；别的设备不动。
+-- 前置: refs/href_connect.mac 已跑（支管头接着管口）。重建的句式与 ident/setup_t3.mac 里 BRAN-R 那一段逐句相同。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T3-REFS-TARGET-RECREATE-ALIVE
+{{RUN_PREFIX}}-T3-EQ-NZ
+Q REF
+Q NAME
+{{RUN_PREFIX}}-T3-NOZZ-1
+Q REF
+Q NAME
+Q CREF
+{{RUN_PREFIX}}-T3-PIPE
+Q REF
+Q NAME
+VAR !old COLLECT ALL BRAN WITH (NAME EQ '{{RUN_PREFIX}}-T3-BRAN-R') FOR CE
+DO !b VALUES !old
+  !!CE = !b.dbref()
+  Q REF
+  Q NAME
+  Q HREF
+  DELETE BRAN
+ENDDO
+{{RUN_PREFIX}}-T3-NOZZ-1
+Q CREF
+{{RUN_PREFIX}}-T3-PIPE
+NEW BRAN {{RUN_PREFIX}}-T3-BRAN-R
+PSPE {{CATA_PSPE}}
+HSTU {{CATA_HSTU}}
+HPOS E 100000 N 40000 U 6000
+TPOS E 110000 N 40000 U 6000
+HBOR 100
+TBOR 100
+HDIR E
+TDIR W
+HCON OPEN
+TCON OPEN
+NEW FTUB {{RUN_PREFIX}}-T3-BRAN-R-M1
+POS E 1000 N 0 U 0
+NEW BEND {{RUN_PREFIX}}-T3-BRAN-R-M2
+SPRE {{CATA_ELBO_SPRE}}
+POS E 2000 N 0 U 0
+NEW FTUB {{RUN_PREFIX}}-T3-BRAN-R-M3
+POS E 3000 N 0 U 0
+NEW FTUB {{RUN_PREFIX}}-T3-BRAN-R-M4
+POS E 4000 N 0 U 0
+NEW FTUB {{RUN_PREFIX}}-T3-BRAN-R-M5
+POS E 5000 N 0 U 0
+NEW FTUB {{RUN_PREFIX}}-T3-BRAN-R-M6
+POS E 6000 N 0 U 0
+NEW FTUB {{RUN_PREFIX}}-T3-BRAN-R-M7
+POS E 7000 N 0 U 0
+NEW FTUB {{RUN_PREFIX}}-T3-BRAN-R-M8
+POS E 8000 N 0 U 0
+NEW FTUB {{RUN_PREFIX}}-T3-BRAN-R-M9
+POS E 9000 N 0 U 0
+{{RUN_PREFIX}}-T3-BRAN-R
+HREF {{RUN_PREFIX}}-T3-NOZZ-1
+Q HREF
+Q MEMB
+{{RUN_PREFIX}}-T3-NOZZ-1
+Q CREF
+SAVEWORK 'AIOS suite T3 refs/target_recreate: BRAN-R deleted, recopied identical and reconnected to NOZZ-1'
+$P PORTABLE-CASE-T3-REFS-TARGET-RECREATE-DONE
+ALPHA LOG END

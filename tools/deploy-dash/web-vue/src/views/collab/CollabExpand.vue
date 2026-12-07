@@ -1,0 +1,47 @@
+<script setup lang="ts">
+// 成员行展开以后（旧的 collabExpandHtml）：有死信时列出来并给出「让 X 推送」（最多 3 个来源），再是这一台的预检和三个操作。
+import { computed } from 'vue';
+import { collabDeadCount, collabDeadItems } from '../../domain/collabPlan.js';
+import { useCollabStore, type CollabData } from '../../stores/collabStore';
+import CollabDoctor from './CollabDoctor.vue';
+
+type Loose = CollabData;
+const props = defineProps<{ entry: Loose }>();
+const collab = useCollabStore();
+
+const x = computed(() => {
+  void collab.paint;
+  const entry = props.entry;
+  const dead = collabDeadItems(entry.snap);
+  const deadN = collabDeadCount(entry);
+  let deadText = '';
+  const froms: string[] = [];
+  if (deadN) {
+    const errs: string[] = [];
+    for (let i = 0; i < dead.length; i++) {
+      const it = dead[i];
+      const src = it.location || it.from || '';
+      if (src && froms.indexOf(src) < 0) froms.push(src);
+      const db = it.dbnum != null ? ('库 ' + it.dbnum) : (it.file_name || '一条');
+      errs.push(db + '：' + (it.last_error || '死信') + (it.declared_sesno != null ? ('，会话 ' + it.declared_sesno) : ''));
+    }
+    const more = deadN > dead.length ? (' 还有 ' + (deadN - dead.length) + ' 条没出现在最近 15 条里。') : '';
+    deadText = '收件箱有 ' + deadN + ' 条死信。' + errs.join('；') + more;
+  }
+  return {
+    key: entry.key as string,
+    deadN,
+    deadText,
+    froms: froms.slice(0, 3),
+    doctorHere: !!(collab.s.doctor && collab.s.doctor.key === entry.key),
+    retryOff: !dead.length
+  };
+});
+</script>
+
+<template>
+  <div v-if="x.deadN" class="ct-dead"><div class="ct-dead-text">{{ x.deadText }}</div><button v-for="f in x.froms" :key="f" type="button" class="btn-sm" data-collab-act="push-loc" :data-loc="f">让 {{ f }} 推送</button></div>
+  <CollabDoctor v-if="x.doctorHere" />
+  <p v-else class="card-note">点「重新预检」看这一台的检查项。</p>
+  <div class="ct-detail-acts"><button type="button" class="primary btn-sm" data-collab-act="retry-member-dead" :data-member="x.key" :aria-disabled="x.retryOff ? 'true' : undefined">重试死信</button><button type="button" class="btn-sm" data-collab-act="doctor" :data-member="x.key">重新预检</button><button type="button" class="btn-sm" data-collab-act="history" :data-member="x.key">查看同步记录</button><button type="button" class="danger btn-sm" data-collab-act="remove" :data-member="x.key">移出这个成员…</button></div>
+</template>

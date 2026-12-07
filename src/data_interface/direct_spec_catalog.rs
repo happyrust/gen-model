@@ -1,31 +1,10 @@
 //! `pipe_model::SpecCatalog` 的生产实现：架在 [`DirectStore`]（e3d-io 文件直读面）上，
 //! 读 CATA 库里的 `SPEC → SELE → SPCO → CATR` 选择树。
-//!
 //! 落库形态由 `tests/pipe_spec_forensics.rs` 对真实样本库
 //! `AvevaCatalogue/acp000/acp7000_0001`（dbnum=7000，SPEC=55 / SELE=25978 / SPCO=18439）
 //! 取证确认，与功能文档 §18.6/§18.8 的 PML 语义逐字段对上：
-//!
-//! ```text
-//! SPWL (spec world)
 //! └─ SPEC  /A150        QUES="TYPE" QUAL=0            ← 根问题节点：元件 noun
-//!    └─ SELE            TANS="TUBE"（自身答案）; QUES="PBOR" QUAL=0（子问题）
-//!       └─ SELE         ANSW=0   （自身答案）; QUES="STYP" QUAL=0
-//!          └─ SELE      ANSW=15  （自身答案）; QUES="SHOP" QUAL=0
-//!             └─ SPCO   TANS="TRUE"（自身答案）; CATR→目录元件
-//! ```
-//!
-//! 语义规则（全部有取证锚点）：
-//! - 每个节点同时携带**自身问题**（`QUES`+`QUAL`，其成员来回答）与**自身答案**
-//!   （`TANS` 文本 / `ANSW`+`MAXA` 数值区间，回答父节点的问题）；
-//! - 问键编码 `question & qualifier`：`QUAL>0` → `QUES&QUAL`；`QUAL=0` → 裸 `QUES`，
-//!   但索引族问题（`PBOR`/`PSHA`/`PWID`/`PHEI`）恒带序号后缀（§18.8：`PBOR→PBOR0`）；
-//! - `TANS="ANY"` 是通配行；数值答案按 `ANSW-0.001 ≤ v ≤ MAXA+0.001` 区间匹配；
-//! - 答卷缺该键时：`table_lookup`（严格全答）不命中；`sele_descend` 走选择器
 //!   的 `DEFA`/`TDEF` 默认子项，`TDEF="EQUA"` 时走 member[1] 等值链（§18.8）。
-//!
-//! `table_lookup` 与 `sele_descend` 的差异即 E3D 的档间差异：直查要求**每个问题
-//! 都有答卷**（不带默认），SELE 回落允许默认子项补位——`spec_resolver::resolve`
-//! 的三级回落靠这个区分出 `Direct`/`SelectorFallback` 两档结果。
 
 use crate::data_interface::direct_store::DirectStore;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefU64};
@@ -39,7 +18,6 @@ const RANGE_TOL: f64 = 0.001;
 const INDEXED_QUESTIONS: &[&str] = &["PBOR", "PSHA", "PWID", "PHEI"];
 
 /// `TYPE` 问题的别名：设计侧 noun 与规格树答案名词不一致时的显式映射
-/// （取证值：`TANS="TUBE"` 对应 TUBI 管片）。
 fn type_aliases(answer: &str) -> &[&str] {
     match answer {
         "TUBI" => &["TUBE"],
@@ -58,9 +36,7 @@ impl DirectSpecCatalog {
         Self { store }
     }
 
-    fn attmap(&self, refno: RefU64) -> Option<NamedAttrMap> {
-        self.store.named_attmap(refno).ok()
-    }
+    fn attmap(&self, refno: RefU64) -> Option<NamedAttrMap> { self.store.named_attmap(refno).ok() }
 
     /// owner：identity 键 `OWNER` 快路 → descriptor 抽取面兜底（与
     /// `direct_pipe_catalog`/`assemble_ele_data` 同一出处）。
@@ -77,7 +53,6 @@ impl DirectSpecCatalog {
     }
 
     /// 按 `answer` 严格下钻一层：成员序首匹配（`ANY` 通配按序参与）。
-    /// `answer` 为空 = 严格模式不命中；`use_default` 允许走 `DEFA`/`TDEF`/`EQUA`。
     fn descend(&self, selector: RefU64, qa: &QuestionAnswers, use_default: bool) -> Option<RefU64> {
         let map = self.attmap(selector)?;
         let ques = text_attr(&map, "QUES")?;
@@ -138,8 +113,6 @@ impl SpecCatalog for DirectSpecCatalog {
 
     /// 严格表直查：注入 `TYPE=comp_type` 答卷后从 SPEC 逐层下钻，**每个问题都必须
     /// 有答卷**（不走默认）。全链走到 SPCO 叶子才算命中。
-    /// TEE 老规格兜底：查空且答卷 ≥3 对时，以 `answers[2]="BORE(1)"` 重查一次
-    /// （§18.6 决策 6 的第三槽改写语义）。
     fn table_lookup(&self, spref: RefU64, comp_type: &str, qa: &QuestionAnswers) -> Option<RefU64> {
         let mut qa = qa.clone();
         if !qa.iter().any(|(k, _)| k == "TYPE") {
@@ -168,8 +141,6 @@ impl SpecCatalog for DirectSpecCatalog {
     }
 
     /// 沿 SPCO 祖先链反推答卷（§18.8 `questionIndex`）：每个节点的答案对应**父节点**
-    /// 的问题；返回 `root→leaf` 序（祖先链是 leaf→root，反转）。SPCO 自身答案 = 最深
-    /// 问题的回答（取证：SPCO `TANS="TRUE"` 对应父 SELE `QUES="SHOP"`）。
     fn derive_answers(&self, spco: RefU64) -> Option<QuestionAnswers> {
         let mut pairs = Vec::new();
         let mut cur = spco;
@@ -223,8 +194,6 @@ fn question_key(ques: &str, qual: i64) -> String {
 }
 
 /// 在答卷里查某问题的答案：先精确键（`PBOR0`），再裸键（`PBOR`）——
-/// CHOICE 解码产出 `PBOR0`/`PBOR1`，`derive_answers` 亦按 `question_key` 产出，
-/// 两侧在精确键上汇合；裸键兜底外部手构的答卷。
 fn lookup_answer<'a>(qa: &'a QuestionAnswers, key: &str, bare: &str) -> Option<&'a str> {
     qa.iter()
         .find(|(k, _)| k == key)
@@ -243,15 +212,12 @@ fn own_answer(map: &NamedAttrMap) -> Option<String> {
 }
 
 /// 成员是否匹配给定答案：通配 `ANY` → `TANS` 文本相等 → `ANSW..MAXA` 区间。
-/// 答案串先按别名展开（`TUBI`→`TUBE` 等显式映射），再逐个试。
 fn member_matches(map: &NamedAttrMap, answer: &str) -> bool {
     let tans = text_attr(map, "TANS");
     if tans.as_deref() == Some("ANY") {
         return true;
     }
-    let candidates: Vec<&str> = std::iter::once(answer)
-        .chain(type_aliases(answer).iter().copied())
-        .collect();
+    let candidates: Vec<&str> = std::iter::once(answer).chain(type_aliases(answer).iter().copied()).collect();
     for ans in candidates {
         if let Some(t) = &tans {
             if t == ans {
@@ -346,24 +312,15 @@ mod tests {
     fn member_match_text_any_and_range() {
         let any = map(&[("TANS", NamedAttrValue::StringType("ANY".into()))]);
         assert!(member_matches(&any, "whatever"));
-
         let text = map(&[("TANS", NamedAttrValue::StringType("BW".into()))]);
         assert!(member_matches(&text, "BW"));
         assert!(!member_matches(&text, "SW"));
-
-        let range = map(&[
-            ("ANSW", NamedAttrValue::F32Type(100.0)),
-            ("MAXA", NamedAttrValue::F32Type(150.0)),
-        ]);
+        let range = map(&[("ANSW", NamedAttrValue::F32Type(100.0)), ("MAXA", NamedAttrValue::F32Type(150.0)),]);
         assert!(member_matches(&range, "100"));
         assert!(member_matches(&range, "150"));
         assert!(member_matches(&range, "125"));
         assert!(!member_matches(&range, "200"));
-        // 带 TANS 的节点不走数值面
-        let both = map(&[
-            ("TANS", NamedAttrValue::StringType("TUBE".into())),
-            ("ANSW", NamedAttrValue::F32Type(0.0)),
-        ]);
+        let both = map(&[("TANS", NamedAttrValue::StringType("TUBE".into())), ("ANSW", NamedAttrValue::F32Type(0.0)),]);
         assert!(member_matches(&both, "TUBI")); // 别名命中
         assert!(!member_matches(&both, "0"));
     }
