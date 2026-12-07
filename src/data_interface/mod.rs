@@ -314,7 +314,7 @@ mod direct_window_replay_parity;
 mod projection_removal_contract;
 
 /// 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬出来。
-pub mod statement_check;
+pub use aios_increment::statement_check;
 
 /// old-pdms-io 退出护栏（`docs/plans/2026-09-03-old-pdms-io-retirement-inventory.md` §0；
 /// 1. 根 `Cargo.toml` 与 `python/Cargo.toml` 不得声明 `pdms_io` 依赖、`[patch]` 或任何

@@ -264,6 +264,7 @@ pub struct TaskRowCells {
     pub units_failed: Option<u32>,
 }
 
+#[must_use]
 #[derive(Debug, Clone)]
 pub enum ControlEffect {
     InsertQueuedTask {

@@ -298,14 +298,6 @@ impl IncrementHost {
         marked
     }
 
-    pub fn has_queued_startup_room(&self) -> bool {
-        self.plane.has_queued_startup_room()
-    }
-
-    pub fn is_queued_startup_room(&self, dbnum: u32) -> bool {
-        self.plane.is_queued_startup_room(dbnum)
-    }
-
     pub fn freeze_next(&self) -> Option<FrozenBatch> {
         match self.next_dispatch(true, |_| false) {
             DispatchOutcome::Frozen { job, .. } => Some(job),
@@ -332,17 +324,9 @@ impl IncrementHost {
         retired
     }
 
-    pub fn finish(&self, dbnum: u32) {
-        self.plane.finish(dbnum);
-    }
-
     pub fn record_frozen_end(&self, dbnum: u32, end_sesno: i32, end_sesno_time: Option<String>) {
         let effects = self.plane.record_frozen_end(dbnum, end_sesno, end_sesno_time);
         self.apply_effects(effects);
-    }
-
-    pub fn record_frozen_source(&self, dbnum: u32, running: bool, token: String) {
-        self.plane.record_frozen_source(dbnum, running, token);
     }
 
     pub fn tag_node_origin(&self, dbnum: u32, origin: NodeOrigin) -> Option<String> {
@@ -356,18 +340,6 @@ impl IncrementHost {
         self.apply_effects(effects);
     }
 
-    pub fn node_origin_of(&self, dbnum: u32, running: bool) -> Option<NodeOrigin> {
-        self.plane.node_origin_of(dbnum, running)
-    }
-
-    pub fn node_rows_wait_under_pause(&self) -> bool {
-        self.plane.node_rows_wait_under_pause()
-    }
-
-    pub fn pause(&self) {
-        self.plane.pause();
-    }
-
     pub fn resume(&self) {
         let effects = self.plane.resume();
         self.apply_effects(effects);
@@ -378,65 +350,37 @@ impl IncrementHost {
         self.apply_effects(effects);
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.plane.is_paused()
-    }
-
-    pub async fn set_paused_persistent(&self, paused: bool) -> anyhow::Result<()> {
-        aios_core::SUL_DB
-            .query(format!(
-                "UPSERT queue_control:main SET paused = {paused}, updated_at = time::now();"
-            ))
-            .await
-            .map_err(|e| anyhow::anyhow!("持久化队列暂停标志失败: {e}"))?
-            .check()
-            .map_err(|e| anyhow::anyhow!("持久化队列暂停标志语句失败: {e}"))?;
+    pub async fn set_paused_persistent_on(
+        &self,
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        paused: bool,
+    ) -> anyhow::Result<()> {
+        aios_increment::dbnum_state::set_paused_persistent_on(db, paused).await?;
         self.set_paused_in_memory(paused);
         Ok(())
     }
 
-    pub async fn restore_persisted_pause(&self) -> anyhow::Result<bool> {
-        let mut response = aios_core::SUL_DB
-            .query("SELECT VALUE paused FROM queue_control:main;")
-            .await
-            .map_err(|e| anyhow::anyhow!("读取队列暂停标志失败: {e}"))?
-            .check()
-            .map_err(|e| anyhow::anyhow!("读取队列暂停标志语句失败: {e}"))?;
-        let stored: Vec<bool> = response
-            .take(0)
-            .map_err(|e| anyhow::anyhow!("解码队列暂停标志失败: {e}"))?;
-        let paused = stored.first().copied().unwrap_or(false);
+    pub async fn restore_persisted_pause_on(
+        &self,
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    ) -> anyhow::Result<bool> {
+        let paused = aios_increment::dbnum_state::restore_persisted_pause_on(db).await?;
         self.plane.set_paused_in_memory(paused);
         Ok(paused)
     }
 
-    pub fn is_auto_work_armed(&self) -> bool {
-        self.plane.is_auto_work_armed()
+    pub async fn set_paused_persistent(&self, paused: bool) -> anyhow::Result<()> {
+        self.set_paused_persistent_on(&aios_core::SUL_DB, paused)
+            .await
     }
 
-    pub fn set_auto_work_armed(&self, armed: bool) {
-        self.plane.set_auto_work_armed(armed);
+    pub async fn restore_persisted_pause(&self) -> anyhow::Result<bool> {
+        self.restore_persisted_pause_on(&aios_core::SUL_DB).await
     }
 
     pub fn arm_auto_work(&self) {
         let effects = self.plane.arm_auto_work();
         self.apply_effects(effects);
-    }
-
-    pub fn begin_data_write(&self, dbnum: u32) -> DataWriteGuard<'_> {
-        self.plane.begin_data_write(dbnum)
-    }
-
-    pub fn data_writing_dbnums(&self) -> Vec<u32> {
-        self.plane.data_writing_dbnums()
-    }
-
-    pub fn running_data_dbnums(&self) -> BTreeSet<u32> {
-        self.plane.running_data_dbnums()
-    }
-
-    pub fn snapshot(&self) -> Vec<QueueRow> {
-        self.plane.snapshot()
     }
 
     pub fn panel_rows(&self) -> Vec<Value> {
@@ -466,14 +410,6 @@ impl IncrementHost {
             }
         }
         self.plane.panel_rows(&task_cells, &self.link_gate_state())
-    }
-
-    pub fn dbnum_ingest_state(&self, dbnum: u32) -> DbnumIngestState {
-        self.plane.dbnum_ingest_state(dbnum)
-    }
-
-    pub fn adopt_stale_rows(&self, epoch_id: u64) -> (Vec<AdoptedRow>, usize) {
-        self.plane.adopt_stale_rows(epoch_id)
     }
 
     pub fn adopt_rows(
@@ -510,96 +446,6 @@ impl IncrementHost {
         adopted.len()
     }
 
-    pub fn begin_discovery(&self) -> u64 {
-        self.plane.begin_discovery()
-    }
-
-    pub fn install_manifest(
-        &self,
-        epoch_id: u64,
-        phases: impl IntoIterator<Item = DataPhase>,
-        held: bool,
-        blockers: impl IntoIterator<Item = PhaseBlocker>,
-    ) -> bool {
-        self.plane.install_manifest(epoch_id, phases, held, blockers)
-    }
-
-    pub fn arm_phase(&self) {
-        self.plane.arm_phase();
-    }
-
-    pub fn allows_phase(&self, phase: DataPhase, epoch_id: u64) -> bool {
-        self.plane.allows_phase(phase, epoch_id)
-    }
-
-    pub fn allows_dbnum(&self, phase: DataPhase, epoch_id: u64, dbnum: Option<u32>) -> bool {
-        self.plane.allows_dbnum(phase, epoch_id, dbnum)
-    }
-
-    pub fn reconcile_pending(
-        &self,
-        epoch_id: u64,
-        pending: impl IntoIterator<Item = (DataPhase, bool)>,
-    ) {
-        self.plane.reconcile_pending(epoch_id, pending);
-    }
-
-    pub fn take_rescan_requested(&self) -> bool {
-        self.plane.take_rescan_requested()
-    }
-
-    pub fn rescan_requested(&self) -> bool {
-        self.plane.rescan_requested()
-    }
-
-    pub fn mark_phase_failed(&self, epoch_id: u64, blocker: PhaseBlocker) {
-        self.plane.mark_phase_failed(epoch_id, blocker);
-    }
-
-    pub fn set_shadowed(&self, epoch_id: u64, shadowed: Vec<String>) {
-        self.plane.set_shadowed(epoch_id, shadowed);
-    }
-
-    pub fn merge_blockers(
-        &self,
-        epoch_id: u64,
-        blockers: impl IntoIterator<Item = PhaseBlocker>,
-    ) -> usize {
-        self.plane.merge_blockers(epoch_id, blockers)
-    }
-
-    pub fn merge_shadowed(
-        &self,
-        epoch_id: u64,
-        shadowed: impl IntoIterator<Item = String>,
-    ) -> usize {
-        self.plane.merge_shadowed(epoch_id, shadowed)
-    }
-
-    pub fn set_phase_totals(&self, epoch_id: u64, phases: impl IntoIterator<Item = DataPhase>) {
-        self.plane.set_phase_totals(epoch_id, phases);
-    }
-
-    pub fn lift_scoped_blockers(&self, epoch_id: u64, dbnum: u32) -> usize {
-        self.plane.lift_scoped_blockers(epoch_id, dbnum)
-    }
-
-    pub fn data_ready(&self) -> bool {
-        self.plane.data_ready()
-    }
-
-    pub fn model_ready(&self) -> bool {
-        self.plane.model_ready()
-    }
-
-    pub fn configure_model_bootstrap(&self, required: bool) {
-        self.plane.configure_model_bootstrap(required);
-    }
-
-    pub fn mark_data_ready_without_manifest(&self) {
-        self.plane.mark_data_ready_without_manifest();
-    }
-
     pub async fn wait_for_data_ready(&self) {
         loop {
             if self.plane.data_ready() {
@@ -616,66 +462,6 @@ impl IncrementHost {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    }
-
-    pub fn open_model_phase(&self) -> bool {
-        self.plane.open_model_phase()
-    }
-
-    pub fn begin_full_model(&self) -> bool {
-        self.plane.begin_full_model()
-    }
-
-    pub fn end_full_model(&self) {
-        self.plane.end_full_model();
-    }
-
-    pub fn model_generation_allowed(&self) -> bool {
-        self.plane.model_generation_allowed()
-    }
-
-    pub fn postprocess_allowed(&self) -> bool {
-        self.plane.postprocess_allowed()
-    }
-
-    pub fn require_model_generation(&self) -> Result<(), InitializationNotReady> {
-        self.plane.require_model_generation()
-    }
-
-    pub fn require_postprocess(&self) -> Result<(), InitializationNotReady> {
-        self.plane.require_postprocess()
-    }
-
-    pub fn mark_model_running(&self) -> bool {
-        self.plane.mark_model_running()
-    }
-
-    pub fn mark_model_ready(&self) -> bool {
-        self.plane.mark_model_ready()
-    }
-
-    pub fn begin_startup_reconcile(&self) {
-        self.plane.begin_startup_reconcile();
-    }
-
-    pub fn record_startup_coverage(&self, coverage: StartupCoverage) {
-        self.plane.record_startup_coverage(coverage);
-    }
-
-    pub fn settle_startup_reconcile(&self) {
-        self.plane.settle_startup_reconcile();
-    }
-
-    pub fn startup_reconcile_pending(&self) -> bool {
-        self.plane.startup_reconcile_pending()
-    }
-
-    pub fn begin_startup_rooms(&self) {
-        self.plane.begin_startup_rooms();
-    }
-
-    pub fn set_startup_room_totals(&self, dbnums_total: usize, roots_total: usize) {
-        self.plane.set_startup_room_totals(dbnums_total, roots_total);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -708,53 +494,13 @@ impl IncrementHost {
         self.plane.fail_startup_rooms(status, reason.into());
     }
 
-    pub fn observe_startup_room_transaction_bytes(&self, bytes: usize) {
-        self.plane.observe_startup_room_transaction_bytes(bytes);
-    }
-
-    pub fn settle_startup_rooms(&self) {
-        self.plane.settle_startup_rooms();
-    }
-
-    pub fn begin_room_resident_gate(&self) {
-        self.plane.begin_room_resident_gate();
-    }
-
-    pub fn release_room_resident_gate(&self) {
-        self.plane.release_room_resident_gate();
-    }
-
-    pub fn startup_rooms_pending(&self) -> bool {
-        self.plane.startup_rooms_pending()
-    }
-
     pub fn mark_startup_data_wait_degraded(&self, reason: impl Into<String>) {
         self.plane.mark_startup_data_wait_degraded(reason.into());
-    }
-
-    pub fn initialization_snapshot(&self) -> InitializationSnapshot {
-        self.plane.initialization_snapshot()
     }
 
     pub fn record_idle_panic(&self, reason: &str) -> u32 {
         self.plane
             .record_idle_panic(reason, &Local::now().to_rfc3339())
-    }
-
-    pub fn clear_idle_panic_streak(&self) {
-        self.plane.clear_idle_panic_streak();
-    }
-
-    pub fn idle_panic_parked(&self) -> bool {
-        self.plane.idle_panic_parked()
-    }
-
-    pub fn idle_round_panic_snapshot(&self) -> Option<Value> {
-        self.plane.idle_round_panic_snapshot()
-    }
-
-    pub fn batch_failure_parked(&self, dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict> {
-        self.plane.batch_failure_parked(dbnum, file_latest_sesno)
     }
 
     pub fn batch_failure_backoff(
@@ -771,22 +517,6 @@ impl IncrementHost {
             .is_batch_failure_blocked_for_end(dbnum, file_latest_sesno, Instant::now())
     }
 
-    pub fn peek_batch_failure(
-        &self,
-        dbnum: u32,
-        file_latest_sesno: i32,
-    ) -> Option<BatchFailurePeek> {
-        self.plane.peek_batch_failure(dbnum, file_latest_sesno)
-    }
-
-    pub fn reset_batch_failure(&self, dbnum: u32) {
-        self.plane.reset_batch_failure(dbnum);
-    }
-
-    pub fn release_batch_failure(&self, dbnum: u32) -> Option<ReleasedBatchFailure> {
-        self.plane.release_batch_failure(dbnum)
-    }
-
     pub fn note_completed_apply_window(
         &self,
         dbnum: u32,
@@ -795,10 +525,6 @@ impl IncrementHost {
     ) {
         self.plane
             .note_completed_apply_window(dbnum, applied_before, applied_after, Instant::now());
-    }
-
-    pub fn clear_completed_apply_window(&self, dbnum: u32) {
-        self.plane.clear_completed_apply_window(dbnum);
     }
 
     pub fn apply_window_already_completed(
@@ -885,22 +611,6 @@ impl IncrementHost {
         self.plane.batch_failure_snapshot(Instant::now())
     }
 
-    pub fn whole_library_retry_snapshot(&self) -> Option<Value> {
-        self.plane.whole_library_retry_snapshot()
-    }
-
-    pub fn begin_essential_startup(&self) {
-        self.plane.begin_essential_startup();
-    }
-
-    pub fn mark_essential_not_applicable(&self, reason: &str) {
-        self.plane.mark_essential_not_applicable(reason);
-    }
-
-    pub fn essential_startup_pending(&self) -> bool {
-        self.plane.essential_startup_pending()
-    }
-
     pub fn record_essential_sweep(
         &self,
         full: bool,
@@ -917,18 +627,6 @@ impl IncrementHost {
         )
     }
 
-    pub fn record_essential_sweep_failure(&self, reason: String) {
-        self.plane.record_essential_sweep_failure(reason);
-    }
-
-    pub fn seed_essential_known(&self, known: impl IntoIterator<Item = (String, KnownLibrary)>) {
-        self.plane.seed_essential_known(known);
-    }
-
-    pub fn essential_known_at(&self, path: &Path) -> Option<KnownLibrary> {
-        self.plane.essential_known_at(path)
-    }
-
     pub fn note_essential_failed(&self, dbnum: u32, streak: u32) {
         self.plane
             .note_essential_failed(dbnum, streak, Instant::now());
@@ -938,16 +636,8 @@ impl IncrementHost {
         self.plane.take_essential_due_retry(Instant::now())
     }
 
-    pub fn essential_retry_lap_done(&self) {
-        self.plane.essential_retry_lap_done();
-    }
-
     pub fn essential_retry_wait(&self) -> Option<Duration> {
         self.plane.essential_retry_wait(Instant::now())
-    }
-
-    pub fn note_essential_applied(&self, dbnum: u32, applied_sesno: i32) {
-        self.plane.note_essential_applied(dbnum, applied_sesno);
     }
 
     pub fn poll_essential_startup(&self) -> StartupPoll {
@@ -959,68 +649,8 @@ impl IncrementHost {
             .poll_essential_startup(cap, Instant::now(), &Local::now().to_rfc3339())
     }
 
-    pub fn essential_health(&self) -> Value {
-        self.plane.essential_health()
-    }
-
-    pub fn set_watch_cli_dbnums(&self, dbnums: Vec<u32>) {
-        self.plane.set_watch_cli_dbnums(dbnums);
-    }
-
-    pub fn set_watch_policy(&self, dbnums: Vec<u32>, origin: Origin) {
-        self.plane.set_watch_policy(dbnums, origin);
-    }
-
-    pub fn watch_resolved(&self) -> (Vec<u32>, Origin) {
-        self.plane.watch_resolved()
-    }
-
-    pub fn watch_dbnums(&self) -> Vec<u32> {
-        self.plane.watch_dbnums()
-    }
-
-    pub fn watch_active(&self) -> bool {
-        self.plane.watch_active()
-    }
-
-    pub fn watch_admits(&self, dbnum: u32) -> bool {
-        self.plane.watch_admits(dbnum)
-    }
-
-    pub fn watch_excluded_reason(&self, dbnum: u32) -> String {
-        self.plane.watch_excluded_reason(dbnum)
-    }
-
-    pub fn watch_mode_notice(&self) -> Option<String> {
-        self.plane.watch_mode_notice()
-    }
-
     pub fn watch_policy(&self) -> WatchPolicy {
         self.plane.watch_policy_snapshot()
-    }
-
-    pub fn set_debug_dbnums(&self, dbnums: Vec<u32>) {
-        self.plane.set_debug_dbnums(dbnums);
-    }
-
-    pub fn debug_dbnums(&self) -> Vec<u32> {
-        self.plane.debug_dbnums()
-    }
-
-    pub fn debug_active(&self) -> bool {
-        self.plane.debug_active()
-    }
-
-    pub fn debug_admits(&self, dbnum: u32) -> bool {
-        self.plane.debug_admits(dbnum)
-    }
-
-    pub fn debug_excluded_reason(&self, dbnum: u32) -> String {
-        self.plane.debug_excluded_reason(dbnum)
-    }
-
-    pub fn debug_mode_notice(&self) -> Option<String> {
-        self.plane.debug_mode_notice()
     }
 
     pub fn debug_trace(&self, point: TracePoint, dbnum: u32, fields: impl FnOnce() -> Value) {
@@ -1030,10 +660,6 @@ impl IncrementHost {
         {
             eprintln!("{line}");
         }
-    }
-
-    pub fn debug_snapshot(&self, dbnum: Option<u32>, limit: usize) -> Value {
-        self.plane.debug_snapshot(dbnum, limit)
     }
 
     pub fn inspect_and_record_stalls(&self, directory: &Path) {
@@ -1073,6 +699,14 @@ impl IncrementHost {
         for record in &records {
             emit_stall_record(directory, now, record);
         }
+    }
+}
+
+impl std::ops::Deref for IncrementHost {
+    type Target = BatchControlPlane;
+
+    fn deref(&self) -> &Self::Target {
+        &self.plane
     }
 }
 

@@ -9,13 +9,7 @@ fn active_source_token(end: &TaskEnd) -> Option<String> {
     if end.data.is_none() {
         return None;
     }
-    crate::data_interface::batch_worker::active_frozen_source()
-        .ok()
-        .flatten()
-        .filter(|source| {
-            source.dbnum() as u32 == end.dbnum && source.target_sesno() as i32 == end.target_sesno
-        })
-        .and_then(|source| source.commit_token_json().ok())
+    super::increment_tail::active_source_token(end.dbnum, end.target_sesno)
 }
 
 pub(crate) fn render_task_end_tail(end: &TaskEnd) -> String {

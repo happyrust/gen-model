@@ -1089,6 +1089,32 @@ pub async fn advance_applied_on(
     Ok(())
 }
 
+/// 在指定数据库持久化全局暂停标志。
+pub async fn set_paused_persistent_on(db: &Surreal<Any>, paused: bool) -> anyhow::Result<()> {
+    db.query(format!(
+        "UPSERT queue_control:main SET paused = {paused}, updated_at = time::now();"
+    ))
+    .await
+    .map_err(|e| anyhow::anyhow!("持久化队列暂停标志失败: {e}"))?
+    .check()
+    .map_err(|e| anyhow::anyhow!("持久化队列暂停标志语句失败: {e}"))?;
+    Ok(())
+}
+
+/// 从指定数据库读取持久化的全局暂停标志（未记录时返回 `false`）。
+pub async fn restore_persisted_pause_on(db: &Surreal<Any>) -> anyhow::Result<bool> {
+    let mut response = db
+        .query("SELECT VALUE paused FROM queue_control:main;")
+        .await
+        .map_err(|e| anyhow::anyhow!("读取队列暂停标志失败: {e}"))?
+        .check()
+        .map_err(|e| anyhow::anyhow!("读取队列暂停标志语句失败: {e}"))?;
+    let stored: Vec<bool> = response
+        .take(0)
+        .map_err(|e| anyhow::anyhow!("解码队列暂停标志失败: {e}"))?;
+    Ok(stored.first().copied().unwrap_or(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1887,5 +1913,16 @@ mod tests {
             "剥离 \\\\?\\ 后后续普通路径不应触发 PathMigrated: {:?}",
             v2.anomaly
         );
+    }
+
+    #[tokio::test]
+    async fn paused_flag_persists_and_restores_across_cycles_on_mem_db() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("paused_persist").await.unwrap();
+        assert!(!restore_persisted_pause_on(&db).await.unwrap());
+        set_paused_persistent_on(&db, true).await.unwrap();
+        assert!(restore_persisted_pause_on(&db).await.unwrap());
+        set_paused_persistent_on(&db, false).await.unwrap();
+        assert!(!restore_persisted_pause_on(&db).await.unwrap());
     }
 }

@@ -11,7 +11,7 @@ build = "build.rs"
 # 行为不变；绑定构建走 python/ 目录的 maturin（docs/plans/2026-08-11-python-binding-api-plan.md）。
 [workspace]
 members = [".", "python", "tools/aios-patch", "tools/aios-probes", "pipe-model", "crates/aios-relay", "crates/aios-mbd", "crates/aios-review", "crates/aios-rule-check", "crates/aios-rvm-check", "crates/aios-mesh-tessellate", "crates/aios-surface-clearance", "crates/aios-scosel", "crates/aios-db-hex", "crates/aios-e3d-record", "crates/aios-increment", "crates/aios-server"]
-default-members = [".", "crates/aios-server"]
+default-members = [".", "crates/aios-increment", "crates/aios-server"]
 resolver = "3"
 
 [lib]
