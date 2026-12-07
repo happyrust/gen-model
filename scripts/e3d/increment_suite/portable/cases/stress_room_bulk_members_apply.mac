@@ -1,0 +1,15 @@
+-- 登记: D8-stress-room-bulk-members（CT-D8 / CT-A3；rvm_attr_room 预言机）
+-- 语义: 将容纳 200 台设备的房间定义 PANE {{RUN_PREFIX}}-T7-RM-R951-P1 整体平移 BY E 50000 WRT /*，触发 200 条 room_relate 边一次性撤除并保留 R952 对照 10 条边。
+-- expected_net: modified | restore 搭档: stress/room_bulk_members_restore.mac | 前置: stress/setup_room.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T7-STRESS-ROOM-BULK-APPLY-ALIVE
+{{RUN_PREFIX}}-T7-RM-R951-P1
+Q TYPE
+Q REF
+Q NAME
+Q POS
+BY E 50000 WRT /*
+Q POS
+SAVEWORK 'AIOS suite T7 stress/room_bulk_members apply: R951-P1 moved BY E 50000 (200 room edges)'
+$P PORTABLE-CASE-T7-STRESS-ROOM-BULK-APPLY-DONE
+ALPHA LOG END

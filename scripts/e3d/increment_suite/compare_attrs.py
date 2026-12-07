@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import Counter
 import copy
 import json
 import math
@@ -43,7 +44,18 @@ COMMON_ATTR_RULES: dict[str, str] = {
     "CREF": "ref",
     "LSTU": "ref",
     "HSTU": "ref",
-    "COMP": "ref",
+    "COMPRE": "ref",
+    "POSS": "mm_tol",
+    "POSE": "mm_tol",
+    "JOIS": "ref",
+    "JOIE": "ref",
+    "STAREF": "ref",
+    "ENDREF": "ref",
+    "CFRA": "ref_array",
+    "PFRE": "ref",
+    "BFORI": "ori_matrix",
+    "POSREF": "ref",
+    "DESP": "float_tol",
 }
 
 
@@ -207,6 +219,12 @@ def compare_single_attr(
         if e_str == b_str:
             return True, "exact"
         return False, f"exact mismatch: e3d={e_str!r} vs backend={b_str!r}"
+
+    if rule == "ref_array" or (
+        rule == "ref"
+        and (isinstance(e3d_val, (list, tuple)) or isinstance(backend_val, (list, tuple)))
+    ):
+        return _compare_by_value_type("ref-array", e3d_val, backend_val, tolerances)
 
     if rule == "ref":
         e_ref = normalize_refno(e3d_val)
@@ -424,7 +442,7 @@ def _compare_by_value_type(
     if vtype == "ref":
         return compare_single_attr("ref", expected_val, got_val, tolerances)
     if vtype == "ref-array":
-        if not isinstance(expected_val, list) or not isinstance(got_val, list):
+        if not isinstance(expected_val, (list, tuple)) or not isinstance(got_val, (list, tuple)):
             return False, f"ref-array shape mismatch: expected={expected_val!r} got={got_val!r}"
         if len(expected_val) != len(got_val):
             return False, f"ref-array length mismatch: expected={len(expected_val)} got={len(got_val)}"
@@ -470,6 +488,7 @@ def verify_surreal_ingest_parity(
     expected_udas: dict[str, Any] | None = None,
     min_sesno: int | None = None,
     max_sesno: int | None = None,
+    check_deleted_inst_relate: bool = False,
 ) -> dict[str, Any]:
     """Mandatory rocksdb companion check: point-lookup pe:{id} + <NOUN>:{id} (+ ATT_UDA:{id} if UDAs present)."""
     rid = normalize_refno(refno).replace("/", "_")
@@ -485,6 +504,7 @@ def verify_surreal_ingest_parity(
     stmt_labels: list[tuple[int, str]] = [(0, "pe")]
     noun_stmt_idx: int | None = None
     uda_stmt_idx: int | None = None
+    del_inst_stmt_idx: int | None = None
     if has_noun_table and (expected_exists or expected_persisted):
         noun_stmt_idx = len(stmt_labels)
         stmt_labels.append((noun_stmt_idx, noun_u))
@@ -493,10 +513,16 @@ def verify_surreal_ingest_parity(
         uda_stmt_idx = len(stmt_labels)
         stmt_labels.append((uda_stmt_idx, "ATT_UDA"))
         sql += f" SELECT * FROM ATT_UDA:{rid};"
+    if not expected_exists and check_deleted_inst_relate:
+        del_inst_stmt_idx = len(stmt_labels)
+        stmt_labels.append((del_inst_stmt_idx, "inst_relate"))
+        sql += f" SELECT id FROM inst_relate WHERE in = pe:{rid} OR out = pe:{rid};"
 
     token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
     headers = {
         "Accept": "application/json",
+        "surreal-ns": ns,
+        "surreal-db": db,
         "NS": ns,
         "DB": db,
         "Authorization": f"Basic {token}",
@@ -522,6 +548,10 @@ def verify_surreal_ingest_parity(
     if not expected_exists:
         if pe and not bool(pe.get("deleted", False)):
             issues.append(f"pe:{rid} still active in SurrealDB after delete")
+        if del_inst_stmt_idx is not None:
+            inst_rows = resp[del_inst_stmt_idx]["result"]
+            if inst_rows:
+                issues.append(f"inst_relate still has {len(inst_rows)} lingering row(s) for deleted pe:{rid}")
         return {"verdict": "pass" if not issues else "fail", "issues": issues}
 
     if pe is None:
@@ -616,11 +646,11 @@ def verify_surreal_ingest_parity(
 
 
 def compare_room_edges(incremental_edges: list[tuple[str, str]], rebuild_edges: list[tuple[str, str]]) -> dict[str, Any]:
-    """M16 room companion check: exact set equality between incremental room_relate and rooms/rebuild."""
-    inc_set = set(incremental_edges)
-    reb_set = set(rebuild_edges)
-    extra = sorted(inc_set - reb_set)
-    missing = sorted(reb_set - inc_set)
+    """M16 room companion check: exact multiset equality between incremental room_relate and rooms/rebuild."""
+    inc_counts = Counter(incremental_edges)
+    reb_counts = Counter(rebuild_edges)
+    extra = sorted((inc_counts - reb_counts).elements())
+    missing = sorted((reb_counts - inc_counts).elements())
     diff_count = len(extra) + len(missing)
     return {
         "verdict": "pass" if diff_count == 0 else "fail",

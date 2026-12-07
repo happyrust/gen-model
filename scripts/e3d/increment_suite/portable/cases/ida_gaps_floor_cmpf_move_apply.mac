@@ -1,0 +1,18 @@
+-- 登记: D3-floor-cmpf-move（CT-D3 / CT-A3；Wave 1 FITTING_HOST_CUTTERS (CMPF, FLOOR)）
+-- 语义: 仅平移 FLOOR 名下挂有 TMPL->NBOX 设计负体的成员组合配件 FCMP1（BY E 400 WRT /*），不动宿主 FLOOR；验证宿主开孔重算与刚体排除。
+-- expected_net: modified | restore 搭档: ida_gaps/floor_cmpf_move_restore.mac | 前置: ida_gaps/setup_p6.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-FLOOR-CMPF-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P6-FCMP1
+Q REF
+Q NAME
+Q TYPE
+Q POS WRT /*
+BY E 400 WRT /*
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-P6-FLR1
+Q REF
+Q NAME
+SAVEWORK 'AIOS suite T5 ida_gaps/floor_cmpf_move apply: FCMP1 BY E 400'
+$P PORTABLE-CASE-T5-FLOOR-CMPF-APPLY-DONE
+ALPHA LOG END

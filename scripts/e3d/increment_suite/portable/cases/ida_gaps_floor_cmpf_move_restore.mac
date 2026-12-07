@@ -1,0 +1,12 @@
+-- restore 搭档: ida_gaps/floor_cmpf_move_apply.mac | 西移 400 mm 复原 FLOOR 名下 FCMP1
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-FLOOR-CMPF-RESTORE-ALIVE
+{{RUN_PREFIX}}-T5-P6-FCMP1
+Q REF
+Q NAME
+Q POS WRT /*
+BY W 400 WRT /*
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/floor_cmpf_move restore: FCMP1 BY W 400'
+$P PORTABLE-CASE-T5-FLOOR-CMPF-RESTORE-DONE
+ALPHA LOG END

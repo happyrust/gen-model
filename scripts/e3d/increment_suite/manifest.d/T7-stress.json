@@ -1,0 +1,368 @@
+{
+  "version": 1,
+  "owner": "T7",
+  "topic": "stress",
+  "copy": "ams",
+  "mdb": "/ALL",
+  "sites": [
+    "/AIOS-SUITE-T7-BULK",
+    "/AIOS-SUITE-T7-RIGID",
+    "/AIOS-SUITE-T7-CSG",
+    "/AIOS-SUITE-T7-RM",
+    "/AIOS-SUITE-T7-MIX"
+  ],
+  "setup": [
+    "stress/setup_bulk.mac",
+    "stress/setup_rigid_attr.mac",
+    "stress/setup_csg.mac",
+    "stress/setup_room.mac",
+    "stress/setup_mix_burst.mac"
+  ],
+  "teardown": [
+    "stress/teardown_all.mac"
+  ],
+  "description": "大规模增量更新专项压测集（T7，8 例 + 2 组 CT-W2 并窗，全部零外部目录 requires=[]）：覆盖单窗 500 EQUI + 500 BOX 批量创建/删除、10 ZONE x 150 元素批量 COPY（1500 元素）、320 根 640 图元刚体平移、320 EQUI 纯属性元数据风暴（超 256 backup queue）、200 根 BOX->NBOX 布尔重建与分批发布、200 节点房间大扇出重算、300 根混合增删改尺寸搅动、以及连续 5 会话 x 100 根快速提交爆发链。",
+  "cases": [
+    {
+      "id": "S1-stress-bulk-create-delete",
+      "situation": "用户在空 ZONE /AIOS-SUITE-T7-BULK-Z 下单次 SAVEWORK 批量新建 500 台带 BOX 的设备（1000 个元素）；随后单次 SAVEWORK 全量删除恢复。",
+      "change_types": [
+        "CT-S1",
+        "CT-S3",
+        "CT-W10"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "stress/bulk_create_apply.mac",
+      "restore": "stress/bulk_create_restore.mac",
+      "db": 8000,
+      "expected_net": "cancelled",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T7-BULK-Z 下新增 500 EQUI + 500 BOX（共 1000 元素）"
+        ],
+        "rebuild": [
+          "500 个 /AIOS-SUITE-T7-BK-EQ* 新建根"
+        ],
+        "remove": [
+          "restore 后全部 500 个根及 inst_relate/mesh 记录清空"
+        ],
+        "untouched": [
+          "/AIOS-SUITE-T7-BK-CTRL-EQ"
+        ],
+        "geometry": "apply 导出应包含全部 500 台新建设备盒子且 RVM 非零增量，restore 回到基线 0.00 mm 差异。",
+        "why": "压测大窗超 CREDENTIAL_ADVANCE_CANDIDATE_RATIO 索引退化、SurrealDB 大事务入库与 RVM 导出吞吐。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "压测宏对与 portable w5-stress 已就绪待真机跑"
+    },
+    {
+      "id": "S2-stress-bulk-copy-delete",
+      "situation": "用户在 SITE /AIOS-SUITE-T7-BULK 下单次 SAVEWORK 新建 10 个 ZONE 并分别 COPY 50-EQUIx(BOX+CYLI) 模板（共 1500 个复制元素：500 根 + 1000 无名图元）；随后整批删除 10 个复制 ZONE。",
+      "change_types": [
+        "CT-S2",
+        "CT-S3",
+        "CT-W10"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "stress/bulk_copy_apply.mac",
+      "restore": "stress/bulk_copy_restore.mac",
+      "db": 8000,
+      "expected_net": "cancelled",
+      "expect": {
+        "changed": [
+          "新增 10 个复制 ZONE（/AIOS-SUITE-T7-CP-Z1..10），含 500 台复制设备与 1000 个基本体（含 498 台无名设备与 1000 个无名基本体）"
+        ],
+        "rebuild": [
+          "500 个复制 EQUI 根全量新建"
+        ],
+        "remove": [
+          "restore 删除 10 个 CP-Z* 后 1500 个复制元素全清"
+        ],
+        "untouched": [
+          "/AIOS-SUITE-T7-BK-CTRL-EQ",
+          "/AIOS-SUITE-T7-TPL-Z"
+        ],
+        "geometry": "apply 新增 10 组网格阵列 RVM，restore 后无名图元零残留并与基线 0.00 mm 一致。",
+        "why": "压测大批量 E3D COPY（CT-S2 无名子树批复制）在超退化阈值下的规划与删除性能。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "压测宏对与 portable w5-stress 已就绪待真机跑"
+    },
+    {
+      "id": "D10-stress-rigid-zone-move",
+      "situation": "用户仅平移包含 320 台 EQUI x (BOX + CYLI)（960 个元素）的顶层容器 ZONE /AIOS-SUITE-T7-RIGID-Z（BY E 2000 WRT /*），不动内部成员；随后 BY W 2000 WRT /* 还原。",
+      "change_types": [
+        "CT-D10",
+        "CT-A3"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "stress/rigid_zone_move_apply.mac",
+      "restore": "stress/rigid_zone_move_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T7-RIGID-Z POS BY E 2000"
+        ],
+        "rebuild": [
+          "320 个 EQUI 根（640 图元）走刚体前移快路径，免去 CSG/网格重生成"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T7-RG-CTRL-EQ"
+        ],
+        "geometry": "预期 640 个图元整体东移 2000 mm（RVM AABB 与真值偏差 <= 1 mm），restore 回到基线 0.00 mm 差异。",
+        "why": "压测刚体前移路径在 320 根 / 640 图元大扇出下的位姿更新速度与矩阵传播正确性。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "压测宏对与 portable w5-stress 已就绪待真机跑"
+    },
+    {
+      "id": "A1-stress-bulk-attr-storm",
+      "situation": "用户一次 SAVEWORK 连续改写 320 台 EQUI 的 DESC 与 FUNC 属性（不触碰任何 POS/ORI/尺寸）；随后一次 SAVEWORK 恢复原始属性。",
+      "change_types": [
+        "CT-A1"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "stress/bulk_attr_storm_apply.mac",
+      "restore": "stress/bulk_attr_storm_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T7-RG-EQ1..320 的 DESC 与 FUNC 批量改写再复原"
+        ],
+        "rebuild": [],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T7-RG-CTRL-EQ"
+        ],
+        "geometry": "纯元数据变更，预期零几何重建与零 RVM 变更（portable 使用 attr_only 预言机校验 attributes-at 与 sesno）。",
+        "why": "压测 metadata_only 门控与 element_attributes mirror spool 超 BACKUP_QUEUE_CAPACITY=256 后的高并发属性刷新。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "压测宏对与 portable w5-stress 已就绪待真机跑"
+    },
+    {
+      "id": "A4-stress-bulk-csg-regen",
+      "situation": "用户在 200 台 EQUI -> BOX -> NBOX 下一次 SAVEWORK 同时改变 200 个 BOX.XLEN（1000 -> 1400）与 200 个子负体 NBOX 的局部偏移（BY E 150 WRT /*）；随后还原。",
+      "change_types": [
+        "CT-A4",
+        "CT-D3",
+        "CT-A3"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "stress/bulk_csg_regen_apply.mac",
+      "restore": "stress/bulk_csg_regen_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "200 个 CG-BX1..200 XLEN=1400 与 200 个 CG-NB1..200 BY E 150"
+        ],
+        "rebuild": [
+          "200 个 EQUI 根全部触发 Manifold 布尔扣减重算、三角化网格生成与 SurrealDB 分批发布"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T7-CG-CTRL-EQ"
+        ],
+        "geometry": "预期 200 个开孔方盒同时拉长且中心通孔偏移，restore 后与基线 RVM 0.00 mm 差异。",
+        "why": "压测大量带负体根并发 CSG 布尔与 PUBLICATION_STATEMENT_HARD_CAP 分批事务提交上限。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "压测宏对与 portable w5-stress 已就绪待真机跑"
+    },
+    {
+      "id": "D8-stress-room-bulk-members",
+      "situation": "用户将容纳 200 台 EQUI+BOX 的房间定义 PANE /AIOS-SUITE-T7-RM-R951-P1 整体平移 BY E 50000 WRT /*（不动对照房 R952 与 210 台设备）；随后 BY W 50000 WRT /* 复原。",
+      "change_types": [
+        "CT-D8",
+        "CT-A3"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "stress/room_bulk_members_apply.mac",
+      "restore": "stress/room_bulk_members_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "/AIOS-SUITE-T7-RM-R951-P1 POS BY E 50000"
+        ],
+        "rebuild": [
+          "/AIOS-SUITE-T7-RM-R951（重算整间房间并批量清理 200 条 room_relate 边）"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T7-RM-CTRL-EQ",
+          "/AIOS-SUITE-T7-RM-R952-P1",
+          "/AIOS-SUITE-T7-RC-EQ1..10"
+        ],
+        "geometry": "apply 后 R951 名下 200 条 room_relate 清零且 R952 10 条对照边稳留，restore 后 200 条边恢复且与 POST /api/v1/rooms/rebuild 逐边相等。",
+        "why": "压测单间大扇出（200 构件）房间增量重算与 rooms/rebuild 全量对拍性能。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "压测宏对与 portable w5-stress 已就绪待真机跑"
+    },
+    {
+      "id": "W10-stress-mixed-churn",
+      "situation": "用户在同一 SAVEWORK 内混合执行 4 桶操作：修改 100 个 BOX 尺寸（XLEN 900）、平移 50 台 EQUI（BY N 500）、删除 50 台 EQUI+BOX、新建 100 台 EQUI+BOX（总计 300 根 / 600 元素）；随后单次 SAVEWORK 完整回滚。",
+      "change_types": [
+        "CT-W10",
+        "CT-S1",
+        "CT-S3",
+        "CT-A3",
+        "CT-A4"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "apply": "stress/mixed_churn_apply.mac",
+      "restore": "stress/mixed_churn_restore.mac",
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "100 BX XLEN=900 + 50 EQ BY N 500 + 50 EQ/BX 删除 + 100 EQ/BX 新建"
+        ],
+        "rebuild": [
+          "MX-BX1..100、MX-EQ101..150、新建 MX-EQ201..300"
+        ],
+        "remove": [
+          "apply 删除 MX-EQ151..200；restore 删除 MX-EQ201..300"
+        ],
+        "untouched": [
+          "/AIOS-SUITE-T7-MX-CTRL-EQ"
+        ],
+        "geometry": "压测增删改尺寸在同一大窗并存时的规划分类与超退化比例阈值兜底。",
+        "why": "验证混合 churn（创建/删除/位移/尺寸重生成）在单一高负荷事务中的规划与清理正确性。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "压测宏对与 portable w5-stress 已就绪待真机跑"
+    },
+    {
+      "id": "W2-stress-rapid-save-chain",
+      "situation": "用户在 5 个连续快速 SAVEWORK 会话中每次将 100 台 BURST-Z 设备统一东移 200 mm（5 跳累计 500 根次位移 +1000 E）；第 6 跳一次西移 1000 mm 回到基线。",
+      "change_types": [
+        "CT-W2",
+        "CT-W1",
+        "CT-A3"
+      ],
+      "tickets": [
+        "gen-model#328"
+      ],
+      "chain": [
+        "stress/rapid_burst_1_apply.mac",
+        "stress/rapid_burst_2_apply.mac",
+        "stress/rapid_burst_3_apply.mac",
+        "stress/rapid_burst_4_apply.mac",
+        "stress/rapid_burst_5_apply.mac",
+        "stress/rapid_burst_restore.mac"
+      ],
+      "db": 8000,
+      "expected_net": "modified",
+      "expect": {
+        "changed": [
+          "100 台 BS-EQ1..100 经 5 次连续 SAVEWORK 各 +200 E，共 +1000 E"
+        ],
+        "rebuild": [
+          "每次 SAVEWORK 触发 100 根位移更新；连续多会话合并窗口净位移 +1000 E"
+        ],
+        "remove": [],
+        "untouched": [
+          "/AIOS-SUITE-T7-MX-CTRL-EQ"
+        ],
+        "geometry": "预期每跳合法推进、第 5 跳与基线差 +1000 E，restore 后与基线 RVM 0.00 mm 一致。",
+        "why": "压测连续高频会话写入下的 task 排队消化、多窗合并去重与凭据追赶稳定性。"
+      },
+      "status": "draft",
+      "known_gap": null,
+      "evidence": "压测宏对与 portable w5-stress 已就绪待真机跑"
+    }
+  ],
+  "replay_windows": {
+    "note": "复用 T7 大规模压测会话窗口链直接验证跨批大窗并窗净抵消（CT-W2 / CT-W10）。",
+    "windows": [
+      {
+        "id": "W2-t7-bulk-roundtrip-merged",
+        "shape": "S1(500建/删) + S2(1500复制/删) 两大窗 apply+restore 并窗净抵消",
+        "from": "stress/bulk_create_apply.mac",
+        "to": "stress/bulk_copy_restore.mac",
+        "change_types": [
+          "CT-W2",
+          "CT-W1",
+          "CT-W10",
+          "CT-S1",
+          "CT-S2",
+          "CT-S3"
+        ],
+        "tickets": [
+          "gen-model#328"
+        ],
+        "expect": {
+          "sessions": {
+            "8000": "跨 2500 元素新建复制与删除并窗净值为零"
+          },
+          "rebuild": [],
+          "remove": [],
+          "untouched": [
+            "/AIOS-SUITE-T7-BK-CTRL-EQ",
+            "/AIOS-SUITE-T7-BULK-Z",
+            "/AIOS-SUITE-T7-TPL-Z"
+          ],
+          "why": "验证大窗创建/复制后整批删除在并窗下的终态零残留与凭据前进。"
+        },
+        "status": "draft"
+      },
+      {
+        "id": "W2-t7-mix-burst-roundtrip-merged",
+        "shape": "W10 300根混合搅动 + W2 连续 5x100 快速提交爆发链并窗净抵消",
+        "from": "stress/mixed_churn_apply.mac",
+        "to": "stress/rapid_burst_restore.mac",
+        "change_types": [
+          "CT-W2",
+          "CT-W1",
+          "CT-W10",
+          "CT-A3",
+          "CT-A4"
+        ],
+        "tickets": [
+          "gen-model#328"
+        ],
+        "expect": {
+          "sessions": {
+            "8000": "跨混合搅动与 5 跳突发链并窗净值为零"
+          },
+          "rebuild": [],
+          "remove": [],
+          "untouched": [
+            "/AIOS-SUITE-T7-MX-CTRL-EQ",
+            "/AIOS-SUITE-T7-MIX-Z",
+            "/AIOS-SUITE-T7-BURST-Z"
+          ],
+          "why": "验证多跳大流量混合增删改与连续位移提交在 CT-W2 并窗下全部对消。"
+        },
+        "status": "draft"
+      }
+    ]
+  }
+}

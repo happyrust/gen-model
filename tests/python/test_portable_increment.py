@@ -38,7 +38,13 @@ class TestCompareAttrs(unittest.TestCase):
 
     def test_whitelist_structure_and_risky_isolation(self) -> None:
         nouns = self.whitelist["nouns"]
-        self.assertEqual(len(nouns), 17)
+        self.assertEqual(len(nouns), 32)
+        for added in (
+            "SCTN", "GENSEC", "SJOI", "PJOI", "FIXING",
+            "SUPPO", "HANG", "CWBRAN", "CTRAY", "CABLE",
+            "STWALL", "FLOOR", "CMPF", "COFI", "GPSET",
+        ):
+            self.assertIn(added, nouns)
         # BRAN has HPOS/TPOS/PSPE/HSTU, not POS/ORI/SPRE
         bran_attrs = nouns["BRAN"]["attributes"]
         self.assertIn("HPOS", bran_attrs)
@@ -368,7 +374,7 @@ PORTABLE-PROBE-LOCAL-ATTRS-DONE
         self.assertEqual(payload["summary"]["batch_3a_nk"], 8)
         self.assertEqual(payload["summary"]["batch_w1_t3_core"], 23)
         self.assertEqual(payload["summary"]["batch_w1_t3_uda"], 3)
-        self.assertEqual(payload["summary"]["batch_w1_t4_t5"], 15)
+        self.assertEqual(payload["summary"]["batch_w1_t4_t5"], 19)
         self.assertEqual(payload["summary"]["batch_w1_t5_core"], 9)
         self.assertEqual(payload["summary"]["batch_w2_pipe_core"], 10)
         self.assertEqual(payload["summary"]["batch_w2_t3_pipe"], 14)
@@ -377,12 +383,13 @@ PORTABLE-PROBE-LOCAL-ATTRS-DONE
         self.assertEqual(payload["summary"]["batch_w3_cable"], 2)
         self.assertEqual(payload["summary"]["batch_w3_support"], 16)
         self.assertEqual(payload["summary"]["batch_w3_pjoi"], 9)
-        self.assertEqual(payload["summary"]["batch_w3_t5_stru"], 4)
-        self.assertEqual(payload["summary"]["batch_w3_t5_cmpf"], 4)
+        self.assertEqual(payload["summary"]["batch_w3_t5_stru"], 5)
+        self.assertEqual(payload["summary"]["batch_w3_t5_cmpf"], 6)
         self.assertEqual(payload["summary"]["batch_w3_joint2"], 16)
         self.assertEqual(payload["summary"]["batch_w4_dual_db"], 7)
+        self.assertEqual(payload["summary"]["batch_w5_stress"], 8)
         self.assertEqual(payload["summary"]["batch_4a_proto"], 2)
-        self.assertEqual(payload["summary"]["total_cases"], 185)
+        self.assertEqual(payload["summary"]["total_cases"], 200)
 
         manifest = json.loads((SUITE_DIR / "portable" / "portable-manifest.json").read_text(encoding="utf-8"))
         noop_ids = {c["id"] for c in manifest["cases"] if c.get("allow_noop_savework") is True}
@@ -435,7 +442,7 @@ PORTABLE-PROBE-LOCAL-ATTRS-DONE
             self.assertIn("DO !i FROM 1 TO 400", (SUITE_DIR / "portable" / "cases" / ballast_file).read_text(encoding="utf-8"))
 
         w3_s2_cases = [c for c in manifest["cases"] if c.get("batch") in ("w3-pjoi", "w3-t5-stru", "w3-t5-cmpf")]
-        self.assertEqual(len(w3_s2_cases), 17)
+        self.assertEqual(len(w3_s2_cases), 20)
         for c in w3_s2_cases:
             if c["id"] == "D5-pjoi-spre":
                 self.assertEqual(c["requires"], ["stru_spec", "stru_pjoi", "stru_pjoi_swap"])
@@ -447,6 +454,8 @@ PORTABLE-PROBE-LOCAL-ATTRS-DONE
                 self.assertEqual(c["requires"], ["stru_spec", "stru_pjoi"])
             elif c["id"] == "D5-stru-move-cross-frmw":
                 self.assertEqual(c["requires"], ["stru_spec", "stru_joint_cut"])
+            elif c["id"] == "D3-stwall-fitt-zdis":
+                self.assertEqual(c["requires"], ["stru_spec"])
             elif c["batch"] == "w3-t5-stru":
                 self.assertEqual(c["requires"], ["stru_spec", "stru_joint", "stru_fixing"])
             else:
@@ -489,6 +498,114 @@ PORTABLE-PROBE-LOCAL-ATTRS-DONE
         t3_core_code = "\n".join(ln for ln in t3_core_setup.splitlines() if not ln.lstrip().startswith("--"))
         for forbidden in (":EQNA", ":WEIGHT", "C-OR-1R345-C", "T3-PIPE", "BRAN-R"):
             self.assertNotIn(forbidden, t3_core_code)
+
+        p6_specs = {
+            "S6-flrcov-reorder": (
+                "w1-t4-t5",
+                [],
+                "rvm_and_attr",
+                "{{RUN_PREFIX}}-T5-P6-BB1",
+                "modified",
+                "portable/cases/ida_gaps_setup_w1_p6.mac",
+            ),
+            "D2-aidarc-aidcir-move": (
+                "w1-t4-t5",
+                [],
+                "rvm_and_attr",
+                "{{RUN_PREFIX}}-T5-P6",
+                "modified",
+                "portable/cases/ida_gaps_setup_w1_p6.mac",
+            ),
+            "D3-floor-cmpf-move": (
+                "w1-t4-t5",
+                [],
+                "rvm_and_attr",
+                "{{RUN_PREFIX}}-T5-P6",
+                "modified",
+                "portable/cases/ida_gaps_setup_w1_p6.mac",
+            ),
+            "D7-fixing-child-auto-prune": (
+                "w1-t4-t5",
+                [],
+                "attr_only",
+                "{{RUN_PREFIX}}-T5-P6",
+                "deleted",
+                "portable/cases/ida_gaps_setup_w1_p6.mac",
+            ),
+            "D3-stwall-fitt-zdis": (
+                "w3-t5-stru",
+                ["stru_spec"],
+                "rvm_and_attr",
+                "{{RUN_PREFIX}}-T5-P6",
+                "modified",
+                ["portable/cases/ida_gaps_setup_w1_p6.mac", "portable/cases/ida_gaps_setup_w3_p6_stwall.mac"],
+            ),
+            "D5-cmpf-cofi-cfra-pfre-move": (
+                "w3-t5-cmpf",
+                ["stru_sbfi"],
+                "rvm_and_attr",
+                "{{RUN_PREFIX}}-T5-P6",
+                "modified",
+                ["portable/cases/ida_gaps_setup_w1_p6.mac", "portable/cases/ida_gaps_setup_w3_p6_cofi.mac"],
+            ),
+            "D5-cofi-pfre-clear": (
+                "w3-t5-cmpf",
+                ["stru_sbfi"],
+                "rvm_and_attr",
+                "{{RUN_PREFIX}}-T5-P6",
+                "modified",
+                ["portable/cases/ida_gaps_setup_w1_p6.mac", "portable/cases/ida_gaps_setup_w3_p6_cofi.mac"],
+            ),
+        }
+        p6_by_id = {c["id"]: c for c in manifest["cases"] if c["id"] in p6_specs}
+        self.assertEqual(set(p6_by_id.keys()), set(p6_specs.keys()))
+        for cid, (exp_batch, exp_req, exp_oracle, exp_root, exp_net, exp_setup) in p6_specs.items():
+            c_obj = p6_by_id[cid]
+            self.assertEqual(c_obj["batch"], exp_batch)
+            self.assertEqual(c_obj["requires"], exp_req)
+            self.assertEqual(c_obj["oracle"], exp_oracle)
+            self.assertEqual(c_obj["export_root"], exp_root)
+            self.assertEqual(c_obj["expected_net"], exp_net)
+            self.assertEqual(c_obj["setup"], exp_setup)
+            setups = c_obj["setup"] if isinstance(c_obj["setup"], list) else [c_obj["setup"]]
+            for rel in [*setups, *c_obj["legs"]]:
+                code = "\n".join(
+                    ln for ln in (SUITE_DIR / rel).read_text(encoding="utf-8").splitlines()
+                    if not ln.lstrip().startswith("--")
+                )
+                self.assertNotIn("/AIOS-SUITE-", code)
+                self.assertNotIn("{{WORLD_ANCHOR}}", code)
+                self.assertNotRegex(code, r"NEW DPSE[^\n]*\nPOS ")
+        w1_p6_text = (SUITE_DIR / "portable" / "cases" / "ida_gaps_setup_w1_p6.mac").read_text(encoding="utf-8")
+        self.assertIn("NEW CMPF {{RUN_PREFIX}}-T5-P6-FCMP1", w1_p6_text)
+        self.assertIn("NEW TMPL {{RUN_PREFIX}}-T5-P6-FCMP1-TM", w1_p6_text)
+        self.assertIn("NEW NBOX {{RUN_PREFIX}}-T5-P6-FCMP1-NB", w1_p6_text)
+        self.assertNotRegex(w1_p6_text, r"NEW PFIT[^\n]*\n(?:[^\n]*\n)*?NEW TMPL")
+        w3_stwall_text = (SUITE_DIR / "portable" / "cases" / "ida_gaps_setup_w3_p6_stwall.mac").read_text(encoding="utf-8")
+        self.assertIn("SPRE {{CATA_STRU_PROF_SPRE}}", w3_stwall_text)
+        self.assertIn("DELP E 0 N 0 U 0", w3_stwall_text)
+        w3_cofi_text = (SUITE_DIR / "portable" / "cases" / "ida_gaps_setup_w3_p6_cofi.mac").read_text(encoding="utf-8")
+        self.assertIn("SPRE {{CATA_STRU_SBFI_SPRE}}", w3_cofi_text)
+        self.assertIn("NEW PANE {{RUN_PREFIX}}-T5-P6-PANE2", w3_cofi_text)
+        self.assertIn("NEW PANE {{RUN_PREFIX}}-T5-P6-PANE3", w3_cofi_text)
+        legacy_p6_text = (SUITE_DIR / "ida_gaps" / "setup_p6.mac").read_text(encoding="utf-8")
+        self.assertIn("SPRE $!p6SbfiSpre", legacy_p6_text)
+        self.assertIn("SPRE $!p6ProfSpre", legacy_p6_text)
+        self.assertNotRegex(legacy_p6_text, r"(?:^|[\s(,'])=([1-9]\d*)/(\d+)")
+        for sbfi_label, sbfi_src in (("portable w3_p6_cofi", w3_cofi_text), ("legacy setup_p6", legacy_p6_text)):
+            m_desp = re.search(r"NEW SBFI [^\n]+\n(?:[^\n]+\n)*?DESP ([^\n]+)", sbfi_src)
+            self.assertIsNotNone(m_desp, f"{sbfi_label}: missing SBFI DESP")
+            vals = [float(tok) for tok in m_desp.group(1).split()]
+            self.assertGreaterEqual(len(vals), 10, sbfi_label)
+            inner_d, outer_d, thk, length, _ext_d, _ext_f, bore_len, dx, dy, dz = vals[:10]
+            self.assertAlmostEqual((outer_d - inner_d) * 0.5, thk, places=3, msg=sbfi_label)
+            self.assertEqual(dx, 0.0, sbfi_label)
+            self.assertEqual(dy, 0.0, sbfi_label)
+            z_bot = dz - 0.5 * (length + bore_len)
+            z_top = z_bot + bore_len
+            for surf_z in (0.0, 100.0, 200.0):
+                self.assertLess(surf_z + z_bot, -450.0, f"{sbfi_label} surf_z={surf_z} misses PANE3 bottom")
+                self.assertGreater(surf_z + z_top, -50.0, f"{sbfi_label} surf_z={surf_z} misses PANE2 top")
 
     def test_oracle_rules_schema_and_no_blanket_ignore(self) -> None:
         rules_path = SUITE_DIR / "portable" / "oracle-rules.json"
@@ -795,6 +912,66 @@ class TestPR16SemanticAndContractGuards(unittest.TestCase):
         import tempfile
 
         manifest = json.loads((SUITE_DIR / "portable" / "portable-manifest.json").read_text(encoding="utf-8"))
+        w5_specs = {
+            "S1-stress-bulk-create-delete": ("cancelled", "rvm_and_attr", "portable/cases/stress_setup_bulk.mac", "{{RUN_PREFIX}}-T7-BULK", 2),
+            "S2-stress-bulk-copy-delete": ("cancelled", "rvm_and_attr", "portable/cases/stress_setup_bulk.mac", "{{RUN_PREFIX}}-T7-BULK", 2),
+            "D10-stress-rigid-zone-move": ("modified", "rvm_and_attr", "portable/cases/stress_setup_rigid_attr.mac", "{{RUN_PREFIX}}-T7-RIGID", 2),
+            "A1-stress-bulk-attr-storm": ("modified", "attr_only", "portable/cases/stress_setup_rigid_attr.mac", "{{RUN_PREFIX}}-T7-RIGID", 2),
+            "A4-stress-bulk-csg-regen": ("modified", "rvm_and_attr", "portable/cases/stress_setup_csg.mac", "{{RUN_PREFIX}}-T7-CSG", 2),
+            "D8-stress-room-bulk-members": ("modified", "rvm_attr_room", "portable/cases/stress_setup_room.mac", "{{RUN_PREFIX}}-T7-RM", 2),
+            "W10-stress-mixed-churn": ("modified", "rvm_and_attr", "portable/cases/stress_setup_mix_burst.mac", "{{RUN_PREFIX}}-T7-MIX", 2),
+            "W2-stress-rapid-save-chain": ("modified", "rvm_and_attr", "portable/cases/stress_setup_mix_burst.mac", "{{RUN_PREFIX}}-T7-MIX", 6),
+        }
+        w5_cases = {c["id"]: c for c in manifest["cases"] if c.get("batch") == "w5-stress"}
+        self.assertEqual(set(w5_cases.keys()), set(w5_specs.keys()))
+        for cid, (exp_net, exp_oracle, exp_setup, exp_root, exp_leg_count) in w5_specs.items():
+            c_obj = w5_cases[cid]
+            self.assertEqual(c_obj["requires"], [])
+            self.assertEqual(c_obj["expected_net"], exp_net)
+            self.assertEqual(c_obj["oracle"], exp_oracle)
+            self.assertEqual(c_obj["setup"], exp_setup)
+            self.assertEqual(c_obj["export_root"], exp_root)
+            self.assertEqual(len(c_obj["legs"]), exp_leg_count)
+            for rel in [c_obj["setup"], *c_obj["legs"]]:
+                raw_text = (SUITE_DIR / rel).read_text(encoding="utf-8")
+                rendered = raw_text.replace("{{RUN_PREFIX}}", "/AIOS-PT-20261205123456").replace("{{RUN_PREFIX_STEM}}", "AIOS-PT-20261205123456")
+                for nm in re.findall(r"/AIOS-PT-[A-Za-z0-9_./:-]+", rendered):
+                    self.assertLessEqual(len(nm), 50, f"{rel}: {nm}")
+                code = "\n".join(ln for ln in raw_text.splitlines() if not ln.lstrip().startswith("--"))
+                self.assertNotIn("/AIOS-SUITE-", code)
+                self.assertNotIn("{{WORLD_ANCHOR}}", code)
+                if rel in c_obj["legs"]:
+                    self.assertRegex(code, r"\bQ REF\b\s*\n\s*Q NAME\b")
+        csg_setup_text = (SUITE_DIR / "portable" / "cases" / "stress_setup_csg.mac").read_text(encoding="utf-8")
+        self.assertRegex(csg_setup_text, r"NEW BOX [^\n]+\n[^\n]*\n[^\n]*\n\s*NEW NBOX\b")
+        expected_setup_offsets = {
+            "portable/cases/stress_setup_bulk.mac": "200000",
+            "portable/cases/stress_setup_rigid_attr.mac": "400000",
+            "portable/cases/stress_setup_csg.mac": "500000",
+            "portable/cases/stress_setup_room.mac": "600000",
+            "portable/cases/stress_setup_mix_burst.mac": "700000",
+        }
+        for s_rel, offset_n in expected_setup_offsets.items():
+            s_code = "\n".join(
+                ln for ln in (SUITE_DIR / s_rel).read_text(encoding="utf-8").splitlines()
+                if not ln.lstrip().startswith("--")
+            )
+            self.assertIn("NAME EQ '{{RUN_PREFIX}}-T7-", s_code)
+            self.assertIn(f"POS {{{{SITE_ORIGIN}}}}\nBY N {offset_n}", s_code)
+            self.assertNotIn("MATCHWILD", s_code)
+        for no_zone_qref_rel in (
+            "portable/cases/stress_bulk_create_apply.mac",
+            "portable/cases/stress_bulk_create_restore.mac",
+            "portable/cases/stress_bulk_copy_apply.mac",
+            "portable/cases/stress_bulk_copy_restore.mac",
+        ):
+            nz_code = "\n".join(
+                ln for ln in (SUITE_DIR / no_zone_qref_rel).read_text(encoding="utf-8").splitlines()
+                if not ln.lstrip().startswith("--")
+            )
+            self.assertNotIn("NAME {{RUN_PREFIX}}-T7-BULK", nz_code)
+            self.assertNotRegex(nz_code, r"T7-(?:BULK|BULK-Z|CP-Z[^\n]*)\n(?:[^\n]*\n){0,3}Q REF\b")
+
         w4_cases = [c for c in manifest["cases"] if c.get("batch") == "w4-dual-db"]
         expected_ids = {
             "F03-cross-db-copy",
@@ -1442,6 +1619,632 @@ class TestWaveCHardeningAndBackend(unittest.TestCase):
                     min_sesno=11, max_sesno=12,
                 )
             self.assertEqual(s_ref_uda["verdict"], "pass", s_ref_uda)
+
+    def test_wave3_verifier_hardening_gates(self) -> None:
+        import os
+        import tempfile
+        from unittest import mock
+
+        # 1. COMMON_ATTR_RULES + check_deleted_inst_relate=True catches leftover inst_relate rows
+        self.assertNotIn("COMP", compare_attrs.COMMON_ATTR_RULES)
+        for k, rule in (
+            ("COMPRE", "ref"),
+            ("POSS", "mm_tol"),
+            ("POSE", "mm_tol"),
+            ("JOIS", "ref"),
+            ("JOIE", "ref"),
+            ("STAREF", "ref"),
+            ("ENDREF", "ref"),
+            ("CFRA", "ref_array"),
+            ("BFORI", "ori_matrix"),
+        ):
+            self.assertEqual(compare_attrs.COMMON_ATTR_RULES.get(k), rule)
+
+        # CFRA (DbRefArray) passes cross-format ref arrays and catches element mismatch
+        ok_cfra, _ = compare_attrs.compare_single_attr("ref_array", ["=24384/10", "24384/11"], ["pe:24384_10", "24384/11"], {})
+        self.assertTrue(ok_cfra)
+        ok_ref_list, _ = compare_attrs.compare_single_attr("ref", ["=24384/10"], ["pe:24384_10"], {})
+        self.assertTrue(ok_ref_list)
+        wl_full = json.loads((SUITE_DIR / "attr-whitelist.json").read_text(encoding="utf-8"))
+        cmpf_res = compare_attrs.compare_attribute_snapshots(
+            {"elements": {"8000/20": {"exists": True, "noun": "CMPF", "attrs": {"CFRA": ["=24384/10"], "NAME": "/CMP1"}}}},
+            {"elements": {"8000/20": {"exists": True, "noun": "CMPF", "attrs": {"CFRA": ["pe:24384_10"], "NAME": "/CMP1"}}}},
+            wl_full,
+        )
+        self.assertEqual(cmpf_res["verdict"], "pass", cmpf_res)
+        cmpf_bad = compare_attrs.compare_attribute_snapshots(
+            {"elements": {"8000/20": {"exists": True, "noun": "CMPF", "attrs": {"CFRA": ["=24384/10"], "NAME": "/CMP1"}}}},
+            {"elements": {"8000/20": {"exists": True, "noun": "CMPF", "attrs": {"CFRA": ["pe:24384_99"], "NAME": "/CMP1"}}}},
+            wl_full,
+        )
+        self.assertEqual(cmpf_bad["verdict"], "fail")
+
+        with mock.patch.object(
+            compare_attrs,
+            "_http_json",
+            return_value=[
+                {"status": "OK", "result": [{"id": "pe:8000_11", "deleted": True}]},
+                {"status": "OK", "result": [{"id": "inst_relate:8000_11"}]},
+            ],
+        ):
+            del_leak = compare_attrs.verify_surreal_ingest_parity(
+                "http://127.0.0.1:8000", "ns", "db", "u", "p",
+                "8000/11", "", {}, 14, False, self.whitelist if hasattr(self, "whitelist") else {},
+                check_deleted_inst_relate=True,
+            )
+        self.assertEqual(del_leak["verdict"], "fail")
+        self.assertIn("lingering row(s)", "\n".join(del_leak["issues"]))
+
+        # 2. compare_room_edges rejects duplicate rows via Counter multiset equality
+        dup_res = compare_attrs.compare_room_edges(
+            [("pe:R1->pe:M1", "R1"), ("pe:R1->pe:M1", "R1")],
+            [("pe:R1->pe:M1", "R1")],
+        )
+        self.assertEqual(dup_res["verdict"], "fail")
+        self.assertEqual(dup_res["room_edges_diff_count"], 1)
+
+        # 3. fetch_all_tasks pagination + model_only task lookup
+        pages = [
+            {
+                "tasks": [
+                    {"task_id": "t-1", "kind": "model_only", "state": "succeeded", "dbnum": 7999, "sesno": 12, "created_at": "2026-12-07T01:00:00Z"}
+                ],
+                "has_more": True,
+            },
+            {
+                "tasks": [
+                    {"task_id": "t-2", "kind": "data_batch", "state": "succeeded", "dbnum": 8000, "start_sesno": 11, "end_sesno": 11, "created_at": "2026-12-07T00:59:00Z"}
+                ],
+                "has_more": False,
+            },
+        ]
+        seen_urls: list[str] = []
+        def paged_http(url: str, **_kw: object) -> object:
+            seen_urls.append(url)
+            return pages[0] if "before=" not in url else pages[1]
+
+        fetched_tasks = verify_portable_backend.fetch_all_tasks("http://127.0.0.1:9999", http_fn=paged_http)
+        self.assertEqual([t["task_id"] for t in fetched_tasks], ["t-1", "t-2"])
+        self.assertEqual(len(seen_urls), 2)
+        self.assertEqual(len(verify_portable_backend.find_matching_data_batch_tasks(fetched_tasks, 7999, 10, 12)), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            rvm1 = root / "s1.rvm"
+            rvm2 = root / "s2.rvm"
+            rvm_res = root / "s1_rest.rvm"
+            rvm_empty = root / "s1_empty.rvm"
+            snap = root / "s1.snapshot.json"
+            snap_members = root / "s1_members.snapshot.json"
+            for f in (rvm1, rvm2, rvm_res, rvm_empty):
+                f.write_bytes(b"RVM")
+            snap.write_text("{}", encoding="utf-8")
+            snap_members.write_text(
+                json.dumps({
+                    "meta": {"schema": 1},
+                    "members": [
+                        {"refno": "8000/5", "noun": "EQUI", "attrs": {"NAME": "=8000/5", "TYPE": "EQUIPMENT"}},
+                        {"refno": "8000/99", "noun": "BOX", "attrs": {"NAME": "=8000/99", "TYPE": "BOX"}},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            mp = root / "manifest.json"
+            mp.write_text(json.dumps({
+                "version": 1,
+                "cases": [
+                    {
+                        "id": "A02-empty-equi",
+                        "oracle": "rvm_and_attr",
+                        "expected_net": "modified",
+                        "blind_delegated": True,
+                        "legs": ["portable/cases/a02_apply.mac", "portable/cases/a02_rest.mac"],
+                        "restore": "portable/cases/a02_rest.mac",
+                    },
+                    {
+                        "id": "A03-empty-equi",
+                        "oracle": "rvm_and_attr",
+                        "expected_net": "modified",
+                        "legs": ["portable/cases/a03_apply.mac"],
+                    },
+                    {
+                        "id": "B02-nbox-add",
+                        "oracle": "rvm_and_attr",
+                        "expected_net": "modified",
+                        "host_refno": "8000/1",
+                        "legs": ["portable/cases/b02_apply.mac"],
+                    },
+                    {
+                        "id": "R01-room",
+                        "oracle": "rvm_attr_room",
+                        "expected_net": "modified",
+                        "legs": ["portable/cases/r01_apply.mac"],
+                    },
+                ],
+            }), encoding="utf-8")
+            (root / "result.json").write_text(json.dumps({
+                "verdict": "pass",
+                "steps": [
+                    {"index": 1, "phase": "apply", "kind": "write", "spec": "portable/cases/a02_apply.mac@8000", "dbs": ["8000"], "sesno_before": {"8000": 10}, "sesno_after": {"8000": 11}, "refs": {"/E": "8000/2"}},
+                    {"index": 2, "phase": "apply", "kind": "export", "element": "/S1", "rvm": str(rvm1), "snapshot": {"file": str(snap)}},
+                    {"index": 3, "phase": "apply", "kind": "export", "element": "/S2", "rvm": str(rvm2), "snapshot": {"file": str(snap)}},
+                    {"index": 4, "phase": "restore", "kind": "write", "spec": "portable/cases/a02_rest.mac@8000", "dbs": ["8000"], "sesno_before": {"8000": 11}, "sesno_after": {"8000": 12}, "refs": {"/E": "8000/2"}},
+                    {"index": 5, "phase": "restore", "kind": "export", "element": "/S1", "rvm": str(rvm_res), "snapshot": {"file": str(snap)}},
+                    {"index": 6, "phase": "apply", "kind": "write", "spec": "portable/cases/a03_apply.mac@8000", "dbs": ["8000"], "sesno_before": {"8000": 12}, "sesno_after": {"8000": 13}, "refs": {"/EA": "8000/5"}},
+                    {"index": 7, "phase": "apply", "kind": "export", "element": "/EA", "rvm": str(rvm_empty), "snapshot": {"file": str(snap_members)}},
+                    {"index": 8, "phase": "apply", "kind": "write", "spec": "portable/cases/b02_apply.mac@8000", "dbs": ["8000"], "sesno_before": {"8000": 13}, "sesno_after": {"8000": 14}, "refs": {"/NB": "8000/3"}},
+                    {"index": 9, "phase": "apply", "kind": "export", "element": "/NB1", "rvm": str(rvm1), "snapshot": {"file": str(snap)}},
+                    {"index": 10, "phase": "apply", "kind": "export", "element": "/NB2", "rvm": str(rvm2), "snapshot": {"file": str(snap)}},
+                    {"index": 11, "phase": "apply", "kind": "write", "spec": "portable/cases/r01_apply.mac@8000", "dbs": ["8000"], "sesno_before": {"8000": 14}, "sesno_after": {"8000": 15}, "refs": {"/RM": "8000/4"}},
+                ],
+            }), encoding="utf-8")
+
+            health_polls = {"n": 0}
+            def suite_http(url: str, **_kw: object) -> object:
+                if "/api/v1/dbnums" in url:
+                    return {"data_face": "ingest", "dbnums": [{"dbnum": 8000, "applied_sesno": 15, "model_sesno": 15, "file_latest_sesno": 15}]}
+                if "/api/v1/tasks?limit=160" in url:
+                    return {"tasks": [
+                        {"task_id": "t11", "kind": "data_batch", "state": "succeeded", "dbnum": 8000, "start_sesno": 11, "end_sesno": 11, "changes_total": 1, "result": {"units": [{"root_refno": "8000/2"}]}},
+                        {"task_id": "t12", "kind": "data_batch", "state": "succeeded", "dbnum": 8000, "start_sesno": 12, "end_sesno": 12, "changes_total": 1, "result": {"units": [{"root_refno": "8000/2"}]}},
+                        {"task_id": "t13", "kind": "data_batch", "state": "succeeded", "dbnum": 8000, "start_sesno": 13, "end_sesno": 13, "changes_total": 1, "result": {"units": [{"root_refno": "8000/5"}]}},
+                        {"task_id": "t14", "kind": "data_batch", "state": "succeeded", "dbnum": 8000, "start_sesno": 14, "end_sesno": 14, "changes_total": 1, "result": {"units": [{"root_refno": "8000/3"}]}},
+                        {"task_id": "t15", "kind": "data_batch", "state": "succeeded", "dbnum": 8000, "start_sesno": 15, "end_sesno": 15, "changes_total": 1, "result": {"units": [{"root_refno": "8000/4"}]}},
+                    ]}
+                if "/tasks/t11/changes" in url or "/tasks/t12/changes" in url:
+                    return {"items": [{"refno": "8000/2", "op": "modified", "disposition": "rolled_up", "root_refno": "8000/2"}], "next_cursor": None}
+                if "/tasks/t13/changes" in url:
+                    return {"items": [{"refno": "8000/5", "op": "modified", "disposition": "rolled_up", "root_refno": "8000/5"}], "next_cursor": None}
+                if "/tasks/t14/changes" in url:
+                    return {"items": [{"refno": "8000/3", "op": "modified", "disposition": "rolled_up", "root_refno": "8000/3"}], "next_cursor": None}
+                if "/tasks/t15/changes" in url:
+                    return {"items": [{"refno": "8000/4", "op": "modified", "disposition": "rolled_up", "root_refno": "8000/4"}], "next_cursor": None}
+                if url.endswith("/api/v1/health"):
+                    health_polls["n"] += 1
+                    return {"room_build": {"reinit": {"state": "succeeded", "stamp": health_polls["n"]}}}
+                if url.endswith("/api/v1/rooms/rebuild"):
+                    return {"status": "accepted"}
+                raise AssertionError(url)
+
+            def suite_attr(_u: str, _d: int, ref: str, ses: int) -> dict[str, object]:
+                noun = {"8000/2": "EQUI", "8000/3": "NBOX", "8000/4": "PANE", "8000/5": "EQUI"}[ref]
+                return {"exists": True, "noun": noun, "refno": ref, "sesno": ses, "attrs": {"OWNER": "8000/1"}, "value_types": {}, "persisted_attrs": {}, "persisted_udas": {}}
+
+            # Inject: bad empty_equi (on A03 apply-only), bad nbox host (booled=False), empty room graph ([] == []) & RvmSnapshot members fallback
+            rvm_seen: list[tuple[str, bool, bool]] = []
+            def fake_rvm(**kw: object) -> dict[str, object]:
+                rvm_seen.append((pathlib.Path(str(kw["rvm"])).name, bool(kw["allow_zero_compared"]), bool(kw["blind_delegated"])))
+                return {"exit_code": 0, "report": {"verdict": "pass"}}
+
+            def bad_surreal_sql(_u: str, _n: str, _db: str, _usr: str, _pw: str, sql: str) -> list[dict[str, object]]:
+                if "inst_relate" in sql and "pe:8000_5" in sql:
+                    return [{"status": "OK", "result": [{"id": "inst_relate:8000_5"}]}]
+                if "pe:8000_3" in sql:
+                    return [
+                        {"status": "OK", "result": []},
+                        {"status": "OK", "result": [{"id": "inst_relate:8000_1", "booled": False}]},
+                    ]
+                if "room_panel_relate" in sql:
+                    return [{"status": "OK", "result": []}, {"status": "OK", "result": []}]
+                raise AssertionError(sql)
+
+            old_u, old_p = os.environ.get("SURREAL_USER"), os.environ.get("SURREAL_PASS")
+            os.environ["SURREAL_USER"] = "root"
+            os.environ["SURREAL_PASS"] = "pw"
+            try:
+                bad_rep = verify_portable_backend.verify_backend_run(
+                    root, mp, "http://127.0.0.1:9999",
+                    surreal_url="http://127.0.0.1:8000", surreal_ns="ns", surreal_db="db",
+                    rvm_verify_exe="C:/fake/rvm_verify.exe",
+                    require_rvm=True,
+                    http_fn=suite_http,
+                    attr_fn=suite_attr,
+                    surreal_ingest_fn=lambda *a, **kw: {"verdict": "pass", "issues": []},
+                    surreal_sql_fn=bad_surreal_sql,
+                    rvm_fn=fake_rvm,
+                    sleep_fn=lambda _s: None,
+                )
+            finally:
+                for k, prev in (("SURREAL_USER", old_u), ("SURREAL_PASS", old_p)):
+                    if prev is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = prev
+
+            self.assertEqual(bad_rep["status"], "fail")
+            joined = "\n".join(bad_rep["failures"])
+            self.assertIn("oracle_rule=empty_equi", joined)
+            self.assertIn("has no booled inst_relate row", joined)
+            self.assertIn("require_rvm set, but 0 RVM exports were verified", joined)
+            self.assertIn("M16 empty room graph", joined)
+            self.assertEqual(bad_rep["room_parity"]["verdict"], "fail")
+            # Reversible A02 skips apply exports (superseded_by_post_restore_state) and checks restore export;
+            # apply-only A03 & B02 execute all post_apply exports against final SurrealDB state.
+            self.assertEqual(
+                rvm_seen,
+                [
+                    ("s1_rest.rvm", True, True),
+                    ("s1_empty.rvm", True, False),
+                    ("s1.rvm", False, False),
+                    ("s2.rvm", False, False),
+                ],
+            )
+            a02_case = bad_rep["cases"][0]
+            self.assertEqual(len(a02_case["rvm_runs"]), 1)
+            self.assertIn("rvm_verify:apply[0]:superseded_by_post_restore_state", a02_case["checks_skipped"])
+            self.assertIn("oracle_rule:empty_equi:superseded_by_post_restore_state", a02_case["checks_skipped"])
+            self.assertEqual(a02_case["tri_party"][0]["verdict"], "ok")
+            a03_case = bad_rep["cases"][1]
+            self.assertIn("apply[0]:e3d_attr_snapshot:rvm_snapshot_not_attr_dump", a03_case["checks_skipped"])
+            self.assertNotIn("apply[0]:e3d_attr_snapshot", a03_case["checks_executed"])
+            self.assertNotIn("E3D vs backend attribute mismatch", joined)
+            self.assertEqual(a03_case["tri_party"][0]["verdict"], "gen_or_ingest_bug")
+            b02_case = bad_rep["cases"][2]
+            self.assertEqual(len(b02_case["rvm_runs"]), 2)
+
+            # Verify _verify_oracle_rule_in_surreal rejects malformed refnos before SQL interpolation
+            called_sql: list[str] = []
+            bad_rule_issues = verify_portable_backend._verify_oracle_rule_in_surreal(
+                rule_name="nbox",
+                cid="C-INJ",
+                case_meta={"host_refno": "bad; DROP TABLE inst_relate;"},
+                be_elements={"8000/3": {"noun": "NBOX", "attrs": {"OWNER": "8000/1"}}},
+                surreal_url="http://127.0.0.1:8000",
+                surreal_ns="ns",
+                surreal_db="db",
+                surreal_user="u",
+                surreal_pass="p",
+                surreal_fn=lambda _u, _n, _d, _usr, _pw, sql: called_sql.append(sql) or [{"status": "OK", "result": []}],
+            )
+            self.assertTrue(any("invalid host_refno" in x for x in bad_rule_issues), bad_rule_issues)
+            self.assertEqual(len(called_sql), 1)
+            self.assertNotIn("DROP TABLE", called_sql[0])
+
+            # Verify restore[0] RVM failure only downgrades restore tri_party verdict (not apply[0])
+            def restore_fail_rvm(**kw: object) -> dict[str, object]:
+                name = pathlib.Path(str(kw["rvm"])).name
+                if name == "s1_rest.rvm":
+                    return {"exit_code": 1, "report": {"verdict": "fail", "missing_in_gen": 1}}
+                return {"exit_code": 0, "report": {"verdict": "pass"}}
+
+            def ok_surreal_sql(_u: str, _n: str, _db: str, _usr: str, _pw: str, sql: str) -> list[dict[str, object]]:
+                if "room_panel_relate" in sql:
+                    return [{"status": "OK", "result": [{"panel": "pe:P1", "member": "pe:M1", "room_num": "R1"}]}, {"status": "OK", "result": []}]
+                return [{"status": "OK", "result": []}, {"status": "OK", "result": [{"id": "inst_relate:8000_1", "booled": True}]}]
+
+            health_polls["n"] = 0
+            os.environ["SURREAL_USER"] = "root"
+            os.environ["SURREAL_PASS"] = "pw"
+            try:
+                rest_rep = verify_portable_backend.verify_backend_run(
+                    root, mp, "http://127.0.0.1:9999",
+                    surreal_url="http://127.0.0.1:8000", surreal_ns="ns", surreal_db="db",
+                    rvm_verify_exe="C:/fake/rvm_verify.exe",
+                    http_fn=suite_http,
+                    attr_fn=suite_attr,
+                    surreal_ingest_fn=lambda *a, **kw: {"verdict": "pass", "issues": []},
+                    surreal_sql_fn=ok_surreal_sql,
+                    rvm_fn=restore_fail_rvm,
+                    sleep_fn=lambda _s: None,
+                )
+            finally:
+                for k, prev in (("SURREAL_USER", old_u), ("SURREAL_PASS", old_p)):
+                    if prev is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = prev
+
+            rest_a02_legs = {tv["leg"]: tv["verdict"] for tv in rest_rep["cases"][0]["tri_party"]}
+            self.assertEqual(rest_a02_legs["apply[0]"], "ok")
+            self.assertEqual(rest_a02_legs["restore"], "gen_or_ingest_bug")
+
+            # Also verify room_panel_relate mismatch detection with non-empty room_relate
+            health_polls["n"] = 0
+            sql_calls = {"n": 0}
+            def panel_mismatch_sql(_u: str, _n: str, _db: str, _usr: str, _pw: str, sql: str) -> list[dict[str, object]]:
+                if "room_panel_relate" in sql:
+                    sql_calls["n"] += 1
+                    panel_rows = [{"room": "pe:R1", "panel": "pe:P1", "room_num": "R1"}] if sql_calls["n"] == 1 else []
+                    return [
+                        {"status": "OK", "result": [{"panel": "pe:P1", "member": "pe:M1", "room_num": "R1"}]},
+                        {"status": "OK", "result": panel_rows},
+                    ]
+                return [{"status": "OK", "result": []}, {"status": "OK", "result": [{"id": "inst_relate:8000_1", "booled": True}]}]
+
+            os.environ["SURREAL_USER"] = "root"
+            os.environ["SURREAL_PASS"] = "pw"
+            try:
+                panel_rep = verify_portable_backend.verify_backend_run(
+                    root, mp, "http://127.0.0.1:9999",
+                    surreal_url="http://127.0.0.1:8000", surreal_ns="ns", surreal_db="db",
+                    http_fn=suite_http,
+                    attr_fn=suite_attr,
+                    surreal_ingest_fn=lambda *a, **kw: {"verdict": "pass", "issues": []},
+                    surreal_sql_fn=panel_mismatch_sql,
+                    sleep_fn=lambda _s: None,
+                )
+            finally:
+                for k, prev in (("SURREAL_USER", old_u), ("SURREAL_PASS", old_p)):
+                    if prev is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = prev
+
+            self.assertEqual(panel_rep["status"], "fail")
+            self.assertIn("M16 room_panel_relate mismatch vs rebuild", "\n".join(panel_rep["failures"]))
+
+    def test_container_anchor_rolled_up_tri_party_fail_closed(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            mp = root / "manifest.json"
+            mp.write_text(json.dumps({
+                "version": 1,
+                "cases": [{
+                    "id": "D10-stress-rigid-zone-move",
+                    "expected_net": "modified",
+                    "oracle": "rvm_and_attr",
+                    "export_root": "{{RUN_PREFIX}}-T7-RIGID",
+                    "apply": "portable/cases/stress_rigid_zone_move_apply.mac",
+                    "restore": "portable/cases/stress_rigid_zone_move_restore.mac",
+                    "legs": [
+                        "portable/cases/stress_rigid_zone_move_apply.mac",
+                        "portable/cases/stress_rigid_zone_move_restore.mac",
+                    ],
+                }],
+            }), encoding="utf-8")
+            (root / "result.json").write_text(json.dumps({
+                "verdict": "pass",
+                "steps": [
+                    {"index": 1, "phase": "init", "kind": "write", "spec": "portable/cases/stress_setup_rigid_attr.mac@8000", "sesno_after": {"8000": 10}},
+                    {"index": 2, "phase": "baseline", "kind": "export", "element": "/P-T7-RIGID", "rvm": str(root / "base.rvm")},
+                    {
+                        "index": 3, "phase": "apply", "kind": "write",
+                        "spec": "portable/cases/stress_rigid_zone_move_apply.mac@8000",
+                        "dbs": [8000],
+                        "sesno_before": {"8000": 10},
+                        "sesno_after": {"8000": 11},
+                        "refs": {"/P-T7-RIGID-Z": "8000/1"},
+                    },
+                    {"index": 4, "phase": "apply", "kind": "export", "element": "/P-T7-RIGID", "rvm": str(root / "apply.rvm")},
+                    {
+                        "index": 5, "phase": "restore", "kind": "write",
+                        "spec": "portable/cases/stress_rigid_zone_move_restore.mac@8000",
+                        "dbs": [8000],
+                        "sesno_before": {"8000": 11},
+                        "sesno_after": {"8000": 12},
+                        "refs": {"/P-T7-RIGID-Z": "8000/1"},
+                    },
+                    {"index": 6, "phase": "restore", "kind": "export", "element": "/P-T7-RIGID", "rvm": str(root / "rest.rvm")},
+                ],
+            }), encoding="utf-8")
+
+            def make_http(with_planned_units: bool):
+                def _http(url: str, **_kw: object) -> object:
+                    if "/api/v1/dbnums" in url:
+                        return {"data_face": "ingest", "dbnums": [{"dbnum": 8000, "applied_sesno": 12, "model_sesno": 12, "file_latest_sesno": 12}]}
+                    if "/api/v1/tasks/" in url and "/changes" in url:
+                        return {
+                            "items": [
+                                {"refno": "8000/1", "noun": "ZONE", "op": "modified", "disposition": "rolled_up", "root_refno": None},
+                                {"refno": "8000/2", "noun": "EQUI", "op": "modified", "disposition": "unit", "root_refno": "8000/2"},
+                            ]
+                        }
+                    if "/api/v1/tasks" in url:
+                        units = [{"root_refno": "8000/2"}] if with_planned_units else []
+                        return {
+                            "tasks": [
+                                {"task_id": "t1", "kind": "data_batch", "state": "succeeded", "dbnum": 8000, "start_sesno": 11, "end_sesno": 11, "changes_total": 2, "result": {"units": units}},
+                                {"task_id": "t2", "kind": "data_batch", "state": "succeeded", "dbnum": 8000, "start_sesno": 12, "end_sesno": 12, "changes_total": 2, "result": {"units": units}},
+                            ]
+                        }
+                    raise AssertionError(url)
+                return _http
+
+            def _attr(_base: str, _db: int, refno: str, _sesno: int) -> dict[str, object]:
+                return {"exists": True, "refno": refno, "noun": "ZONE", "attrs": {"NAME": "/P-T7-RIGID-Z"}}
+
+            rep_ok = verify_portable_backend.verify_backend_run(
+                root, mp, "http://127.0.0.1:9999",
+                http_fn=make_http(True),
+                attr_fn=_attr,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rep_ok["status"], "pass", rep_ok["failures"])
+            self.assertEqual([tv["verdict"] for tv in rep_ok["cases"][0]["tri_party"]], ["ok", "ok"])
+
+            rep_empty_units = verify_portable_backend.verify_backend_run(
+                root, mp, "http://127.0.0.1:9999",
+                http_fn=make_http(False),
+                attr_fn=_attr,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rep_empty_units["status"], "fail")
+            self.assertEqual([tv["verdict"] for tv in rep_empty_units["cases"][0]["tri_party"]], ["planner_bug", "planner_bug"])
+
+    def test_e3d_attr_snapshot_fallback_skips_rvm_snapshot_merges_elements_and_records_parse_error(self) -> None:
+        import tempfile
+
+        def make_http(refs_items: list[dict[str, object]], units: list[dict[str, object]]):
+            def _http(url: str, **_kw: object) -> object:
+                if "/api/v1/dbnums" in url:
+                    return {"data_face": "ingest", "dbnums": [{"dbnum": 8000, "applied_sesno": 11, "model_sesno": 11, "file_latest_sesno": 11}]}
+                if "/api/v1/tasks/" in url and "/changes" in url:
+                    return {"items": refs_items, "next_cursor": None}
+                if "/api/v1/tasks" in url:
+                    return {"tasks": [{"task_id": "t11", "kind": "data_batch", "state": "succeeded", "dbnum": 8000, "start_sesno": 11, "end_sesno": 11, "changes_total": len(refs_items), "result": {"units": units}}]}
+                raise AssertionError(url)
+            return _http
+
+        # (a) Realistic RvmSnapshot (meta + subtree members + NAME="=<refno>") is skipped without false failure
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            rvm = root / "s.rvm"
+            rvm.write_bytes(b"RVM")
+            rvm_snap = root / "export.snapshot.json"
+            rvm_snap.write_text(
+                json.dumps({
+                    "meta": {"schema": 1},
+                    "members": [
+                        {"refno": "8000/5", "noun": "EQUI", "attrs": {"NAME": "=8000/5", "TYPE": "EQUIPMENT"}},
+                        {"refno": "8000/99", "noun": "BOX", "attrs": {"NAME": "=8000/99", "TYPE": "BOX"}},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            mp = root / "manifest.json"
+            mp.write_text(json.dumps({
+                "version": 1,
+                "cases": [{"id": "C-RVM", "oracle": "attr", "expected_net": "modified", "legs": ["portable/cases/c_rvm.mac"]}],
+            }), encoding="utf-8")
+            (root / "result.json").write_text(json.dumps({
+                "verdict": "pass",
+                "steps": [
+                    {"index": 1, "phase": "apply", "kind": "write", "spec": "portable/cases/c_rvm.mac@8000", "dbs": ["8000"], "sesno_before": {"8000": 10}, "sesno_after": {"8000": 11}, "refs": {"/E": "8000/5"}},
+                    {"index": 2, "phase": "apply", "kind": "export", "element": "/E", "rvm": str(rvm), "snapshot": {"file": str(rvm_snap)}},
+                ],
+            }), encoding="utf-8")
+
+            rep_rvm = verify_portable_backend.verify_backend_run(
+                root,
+                mp,
+                "http://127.0.0.1:9999",
+                http_fn=make_http(
+                    [{"refno": "8000/5", "op": "modified", "disposition": "rolled_up", "root_refno": "8000/5"}],
+                    [{"root_refno": "8000/5"}],
+                ),
+                attr_fn=lambda _u, _d, ref, ses: {"exists": True, "noun": "EQUI", "refno": ref, "sesno": ses, "attrs": {"OWNER": "8000/1"}},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rep_rvm["status"], "pass", rep_rvm["failures"])
+            self.assertIn("apply[0]:e3d_attr_snapshot:rvm_snapshot_not_attr_dump", rep_rvm["cases"][0]["checks_skipped"])
+            self.assertNotIn("apply[0]:e3d_attr_snapshot", rep_rvm["cases"][0]["checks_executed"])
+
+        # (b) Two exports in same leg with {"elements": ...} merge cleanly; set diff surfaces missing_in_backend & extra_in_backend
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            rvm1 = root / "s1.rvm"
+            rvm2 = root / "s2.rvm"
+            rvm1.write_bytes(b"RVM")
+            rvm2.write_bytes(b"RVM")
+            snap1 = root / "s1.snapshot.json"
+            snap2 = root / "s2.snapshot.json"
+            snap1.write_text(json.dumps({"elements": {"8000/2": {"exists": True, "noun": "EQUI", "attrs": {"OWNER": "8000/1"}}}}), encoding="utf-8")
+            snap2.write_text(json.dumps({"elements": {"8000/3": {"exists": True, "noun": "BOX", "attrs": {"OWNER": "8000/2"}}}}), encoding="utf-8")
+            mp = root / "manifest.json"
+            mp.write_text(json.dumps({
+                "version": 1,
+                "cases": [{"id": "C-MERGE", "oracle": "attr", "expected_net": "modified", "legs": ["portable/cases/c_merge.mac"]}],
+            }), encoding="utf-8")
+            (root / "result.json").write_text(json.dumps({
+                "verdict": "pass",
+                "steps": [
+                    {"index": 1, "phase": "apply", "kind": "write", "spec": "portable/cases/c_merge.mac@8000", "dbs": ["8000"], "sesno_before": {"8000": 10}, "sesno_after": {"8000": 11}, "refs": {"/E1": "8000/2", "/E2": "8000/3"}},
+                    {"index": 2, "phase": "apply", "kind": "export", "element": "/E1", "rvm": str(rvm1), "snapshot": {"file": str(snap1)}},
+                    {"index": 3, "phase": "apply", "kind": "export", "element": "/E2", "rvm": str(rvm2), "snapshot": {"file": str(snap2)}},
+                ],
+            }), encoding="utf-8")
+
+            http_merge = make_http(
+                [
+                    {"refno": "8000/2", "op": "modified", "disposition": "rolled_up", "root_refno": "8000/2"},
+                    {"refno": "8000/3", "op": "modified", "disposition": "rolled_up", "root_refno": "8000/3"},
+                ],
+                [{"root_refno": "8000/2"}, {"root_refno": "8000/3"}],
+            )
+            def attr_merge(_u: str, _d: int, ref: str, ses: int) -> dict[str, object]:
+                data = {
+                    "8000/2": {"exists": True, "noun": "EQUI", "refno": ref, "sesno": ses, "attrs": {"OWNER": "8000/1"}},
+                    "8000/3": {"exists": True, "noun": "BOX", "refno": ref, "sesno": ses, "attrs": {"OWNER": "8000/2"}},
+                }
+                return data[ref]
+
+            rep_merge_ok = verify_portable_backend.verify_backend_run(
+                root, mp, "http://127.0.0.1:9999", http_fn=http_merge, attr_fn=attr_merge, sleep_fn=lambda _s: None
+            )
+            self.assertEqual(rep_merge_ok["status"], "pass", rep_merge_ok["failures"])
+            self.assertIn("apply[0]:e3d_attr_snapshot", rep_merge_ok["cases"][0]["checks_executed"])
+
+            # Mutate s2 to trigger missing_in_backend (8000/4 missing in be) & keep 8000/3 in be -> extra_in_backend (8000/3)
+            snap2.write_text(json.dumps({"elements": {"8000/4": {"exists": True, "noun": "BOX", "attrs": {"OWNER": "8000/2"}}}}), encoding="utf-8")
+            rep_merge_diff = verify_portable_backend.verify_backend_run(
+                root, mp, "http://127.0.0.1:9999", http_fn=http_merge, attr_fn=attr_merge, sleep_fn=lambda _s: None
+            )
+            self.assertEqual(rep_merge_diff["status"], "fail")
+            joined_diff = "\n".join(rep_merge_diff["failures"])
+            self.assertIn("missing_in_backend=['8000/4']", joined_diff)
+            self.assertIn("extra_in_backend=['8000/3']", joined_diff)
+
+        # (c) Corrupted JSON snapshot records snapshot_parse_error in checks_skipped rather than crashing or swallowing silently
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            rvm = root / "bad.rvm"
+            rvm.write_bytes(b"RVM")
+            bad_snap = root / "bad.snapshot.json"
+            bad_snap.write_text("{broken", encoding="utf-8")
+            mp = root / "manifest.json"
+            mp.write_text(json.dumps({
+                "version": 1,
+                "cases": [{"id": "C-BADJSON", "oracle": "attr", "expected_net": "modified", "legs": ["portable/cases/c_bad.mac"]}],
+            }), encoding="utf-8")
+            (root / "result.json").write_text(json.dumps({
+                "verdict": "pass",
+                "steps": [
+                    {"index": 1, "phase": "apply", "kind": "write", "spec": "portable/cases/c_bad.mac@8000", "dbs": ["8000"], "sesno_before": {"8000": 10}, "sesno_after": {"8000": 11}, "refs": {"/E": "8000/2"}},
+                    {"index": 2, "phase": "apply", "kind": "export", "element": "/E", "rvm": str(rvm), "snapshot": {"file": str(bad_snap)}},
+                ],
+            }), encoding="utf-8")
+
+            rep_bad = verify_portable_backend.verify_backend_run(
+                root,
+                mp,
+                "http://127.0.0.1:9999",
+                http_fn=make_http(
+                    [{"refno": "8000/2", "op": "modified", "disposition": "rolled_up", "root_refno": "8000/2"}],
+                    [{"root_refno": "8000/2"}],
+                ),
+                attr_fn=lambda _u, _d, ref, ses: {"exists": True, "noun": "EQUI", "refno": ref, "sesno": ses, "attrs": {"OWNER": "8000/1"}},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rep_bad["status"], "pass", rep_bad["failures"])
+            self.assertIn("apply[0]:snapshot_parse_error:bad.snapshot.json:JSONDecodeError", rep_bad["cases"][0]["checks_skipped"])
+
+    def test_surreal_sql_sends_v2_namespace_and_database_headers(self) -> None:
+        from unittest import mock
+
+        seen_headers: list[dict[str, str]] = []
+
+        def fake_http(url: str, method: str = "GET", body: bytes | None = None, headers: dict[str, str] | None = None, timeout: float = 30.0):
+            seen_headers.append(dict(headers or {}))
+            if "SELECT" in (body or b"").decode("utf-8"):
+                return [
+                    {"status": "OK", "result": [{"id": "pe:8000_1", "deleted": True}]},
+                    {"status": "OK", "result": []},
+                ]
+            return [{"status": "OK", "result": []}]
+
+        with mock.patch.object(compare_attrs, "_http_json", side_effect=fake_http):
+            verify_portable_backend._default_surreal_sql("http://127.0.0.1:18480", "1516", "PortableBlank", "root", "root", "RETURN 1;")
+            res = compare_attrs.verify_surreal_ingest_parity(
+                "http://127.0.0.1:18480",
+                "1516",
+                "PortableBlank",
+                "root",
+                "root",
+                "8000/1",
+                "BOX",
+                {},
+                4,
+                False,
+                {},
+            )
+        self.assertEqual(res["verdict"], "pass", res)
+        self.assertEqual(len(seen_headers), 2)
+        for hdrs in seen_headers:
+            self.assertEqual(hdrs.get("surreal-ns"), "1516")
+            self.assertEqual(hdrs.get("surreal-db"), "PortableBlank")
 
 
 if __name__ == "__main__":

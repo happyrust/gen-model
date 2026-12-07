@@ -485,7 +485,7 @@ if (-not $CheckOnly -and -not $DryRun -and $rc -eq 0) {
                 '--run-dir', $latestRunDir.FullName,
                 '--manifest', $manifestFile,
                 '--backend-url', $ctx.backend_url,
-                '--project', $ctx.project_code,
+                '--project', $ctx.project_name,
                 '--mdb', $ctx.mdb,
                 '--timeout-sec', ([string]$BackendTimeoutSec),
                 '--report', $beReport

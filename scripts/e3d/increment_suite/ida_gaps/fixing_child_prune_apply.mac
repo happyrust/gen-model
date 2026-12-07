@@ -1,0 +1,25 @@
+-- 登记: D7-fixing-child-auto-prune（CT-D7 / CT-S3 / CT-D5；Core3D.dll descases/VDESDL 0x101F1B24）
+-- 语义: 当 FIXING 的 CREF 与 SPRE 均为空（=0/0）且删除其最后一个子件 DPSE（MCOU -> 0）时，
+--   E3D 同会话自动 ELDEL 删除空的 FIXING 宿主本身，验证删空自动删宿主的库行清理与不残留。
+-- expected_net: deleted | restore 搭档: ida_gaps/fixing_child_prune_restore.mac | 前置: ida_gaps/setup_p6.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T5-FIXING-CHILD-PRUNE-APPLY-ALIVE
+/AIOS-SUITE-T5-P6-FX1
+Q REF
+Q NAME
+Q TYPE
+Q CREF
+Q SPRE
+Q MEMB
+/AIOS-SUITE-T5-P6-FX1-DP1
+Q REF
+Q NAME
+Q TYPE
+DELETE DPSE
+/AIOS-SUITE-T5-P6-FX-FR
+Q REF
+Q NAME
+Q MEMB
+SAVEWORK 'AIOS suite T5 ida_gaps/fixing_child_prune apply: delete last child triggering VDESDL auto-ELDEL of FIXING'
+$P SUITE-T5-FIXING-CHILD-PRUNE-APPLY-DONE
+ALPHA LOG END

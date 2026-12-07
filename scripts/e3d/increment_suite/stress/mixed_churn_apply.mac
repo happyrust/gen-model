@@ -1,0 +1,57 @@
+-- 登记: W10-stress-mixed-churn（CT-W10 / CT-S1 / CT-S3 / CT-A3 / CT-A4）
+-- 语义: 同一个 SAVEWORK 混合搅动 300 根 / 600 元素（100 BX 改尺寸 + 50 EQ 平移 + 50 EQ 删除 + 100 EQ+BX 新建），压测超退化比例阈值下的混合增删改与全量一致性。
+-- expected_net: modified | restore 搭档: stress/mixed_churn_restore.mac | 前置: stress/setup_mix_burst.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T7-STRESS-MIXED-CHURN-APPLY-ALIVE
+DO !i FROM 1 TO 100
+  /AIOS-SUITE-T7-MX-BX$!i
+  XLEN 900
+ENDDO
+DO !i FROM 101 TO 150
+  /AIOS-SUITE-T7-MX-EQ$!i
+  BY N 500 WRT /*
+ENDDO
+/AIOS-SUITE-T7-MX-EQ151
+Q REF
+Q NAME
+/AIOS-SUITE-T7-MX-EQ200
+Q REF
+Q NAME
+DO !i FROM 151 TO 200
+  /AIOS-SUITE-T7-MX-EQ$!i
+  DELETE EQUI
+ENDDO
+/AIOS-SUITE-T7-MIX-Z
+!mz = !!CE
+!idx = 200
+DO !r FROM 21 TO 30
+  !y = (!r - 1) * 1500
+  DO !c FROM 1 TO 10
+    !idx = !idx + 1
+    !x = (!c - 1) * 1500
+    !!CE = !mz
+    NEW EQUI /AIOS-SUITE-T7-MX-EQ$!idx
+    POS E $!x N $!y U 0
+    NEW BOX /AIOS-SUITE-T7-MX-BX$!idx
+    XLEN 600 YLEN 600 ZLEN 600
+    POS E 0 N 0 U 0
+  ENDDO
+ENDDO
+/AIOS-SUITE-T7-MX-BX1
+Q REF
+Q NAME
+/AIOS-SUITE-T7-MX-BX100
+Q REF
+Q NAME
+/AIOS-SUITE-T7-MX-EQ101
+Q REF
+Q NAME
+/AIOS-SUITE-T7-MX-EQ201
+Q REF
+Q NAME
+/AIOS-SUITE-T7-MX-EQ300
+Q REF
+Q NAME
+SAVEWORK 'AIOS suite T7 stress/mixed_churn apply: 100 resize + 50 move + 50 delete + 100 create'
+$P SUITE-T7-STRESS-MIXED-CHURN-APPLY-DONE
+ALPHA LOG END

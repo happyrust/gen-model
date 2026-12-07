@@ -1,0 +1,22 @@
+-- 登记: D2-aidarc-aidcir-move（CT-D2 / CT-A3 / CT-A4；Core3D.dll EVALAT 0x1022C679 + Wave 1 baked 3D line 退 regen）
+-- 语义: 平移 AIDARC（BY E 500 WRT /*）并调整 AIDCIR 半径（RADI 400 -> 600），验证 P23 与含 3D 线根拒绝刚体。
+-- expected_net: modified | restore 搭档: ida_gaps/aidarc_aidcir_move_restore.mac | 前置: ida_gaps/setup_p6.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-AIDARC-MOVE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P6-AIDARC1
+Q REF
+Q NAME
+Q TYPE
+Q POS WRT /*
+BY E 500 WRT /*
+Q POS WRT /*
+{{RUN_PREFIX}}-T5-P6-AIDCIR1
+Q REF
+Q NAME
+Q TYPE
+Q RADI
+RADI 600
+Q RADI
+SAVEWORK 'AIOS suite T5 ida_gaps/aidarc_aidcir_move apply: AIDARC +500E and AIDCIR RADI 600'
+$P PORTABLE-CASE-T5-AIDARC-MOVE-APPLY-DONE
+ALPHA LOG END

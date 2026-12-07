@@ -12,13 +12,13 @@
     "local_attrs": "portable/probe_local_attrs.mac"
   },
   "summary": {
-    "total_cases": 185,
+    "total_cases": 200,
     "batch_2a": 31,
     "batch_2b": 7,
     "batch_3a_nk": 8,
     "batch_w1_t3_core": 23,
     "batch_w1_t3_uda": 3,
-    "batch_w1_t4_t5": 15,
+    "batch_w1_t4_t5": 19,
     "batch_w1_t5_core": 9,
     "batch_w2_pipe_core": 10,
     "batch_w2_t3_pipe": 14,
@@ -27,14 +27,15 @@
     "batch_w3_cable": 2,
     "batch_w3_support": 16,
     "batch_w3_pjoi": 9,
-    "batch_w3_t5_stru": 4,
-    "batch_w3_t5_cmpf": 4,
+    "batch_w3_t5_stru": 5,
+    "batch_w3_t5_cmpf": 6,
     "batch_w3_joint2": 16,
     "batch_w4_dual_db": 7,
+    "batch_w5_stress": 8,
     "batch_4a_proto": 2,
     "tier_a": 23,
     "tier_b": 2,
-    "tier_c": 160
+    "tier_c": 175
   },
   "cases": [
     {
@@ -4243,6 +4244,386 @@
       ],
       "setup": "portable/cases/ida_gaps_setup_p5.mac",
       "export_root": "{{RUN_PREFIX}}-T5-P5"
+    },
+    {
+      "id": "S6-flrcov-reorder",
+      "legacy_id": "S6-flrcov-reorder",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_flrcov_reorder_apply.mac",
+      "restore": "portable/cases/ida_gaps_flrcov_reorder_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_flrcov_reorder_apply.mac",
+        "portable/cases/ida_gaps_flrcov_reorder_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P6-FC1",
+        "{{RUN_PREFIX}}-T5-P6-FL1",
+        "{{RUN_PREFIX}}-T5-P6-FL2"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p6.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P6-BB1"
+    },
+    {
+      "id": "D2-aidarc-aidcir-move",
+      "legacy_id": "D2-aidarc-aidcir-move",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_aidarc_aidcir_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_aidarc_aidcir_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_aidarc_aidcir_move_apply.mac",
+        "portable/cases/ida_gaps_aidarc_aidcir_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P6-AIDARC1",
+        "{{RUN_PREFIX}}-T5-P6-AIDCIR1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p6.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P6"
+    },
+    {
+      "id": "D3-floor-cmpf-move",
+      "legacy_id": "D3-floor-cmpf-move",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_floor_cmpf_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_floor_cmpf_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_floor_cmpf_move_apply.mac",
+        "portable/cases/ida_gaps_floor_cmpf_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P6-FCMP1",
+        "{{RUN_PREFIX}}-T5-P6-FLR1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p6.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P6"
+    },
+    {
+      "id": "D3-stwall-fitt-zdis",
+      "legacy_id": "D3-stwall-fitt-zdis",
+      "batch": "w3-t5-stru",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec"
+      ],
+      "apply": "portable/cases/ida_gaps_stwall_fitt_zdis_apply.mac",
+      "restore": "portable/cases/ida_gaps_stwall_fitt_zdis_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_stwall_fitt_zdis_apply.mac",
+        "portable/cases/ida_gaps_stwall_fitt_zdis_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P6-FITT1",
+        "{{RUN_PREFIX}}-T5-P6-STW1"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p6.mac",
+        "portable/cases/ida_gaps_setup_w3_p6_stwall.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-P6"
+    },
+    {
+      "id": "D5-cmpf-cofi-cfra-pfre-move",
+      "legacy_id": "D5-cmpf-cofi-cfra-pfre-move",
+      "batch": "w3-t5-cmpf",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_sbfi"
+      ],
+      "apply": "portable/cases/ida_gaps_cmpf_cofi_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_cmpf_cofi_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_cmpf_cofi_move_apply.mac",
+        "portable/cases/ida_gaps_cmpf_cofi_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P6-CMPF1",
+        "{{RUN_PREFIX}}-T5-P6-COFI1",
+        "{{RUN_PREFIX}}-T5-P6-COFI2",
+        "{{RUN_PREFIX}}-T5-P6-FLR-ST"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p6.mac",
+        "portable/cases/ida_gaps_setup_w3_p6_cofi.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-P6"
+    },
+    {
+      "id": "D5-cofi-pfre-clear",
+      "legacy_id": "D5-cofi-pfre-clear",
+      "batch": "w3-t5-cmpf",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_sbfi"
+      ],
+      "apply": "portable/cases/ida_gaps_cofi_pfre_clear_apply.mac",
+      "restore": "portable/cases/ida_gaps_cofi_pfre_clear_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_cofi_pfre_clear_apply.mac",
+        "portable/cases/ida_gaps_cofi_pfre_clear_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P6-CMPF1",
+        "{{RUN_PREFIX}}-T5-P6-COFI1",
+        "{{RUN_PREFIX}}-T5-P6-COFI2"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p6.mac",
+        "portable/cases/ida_gaps_setup_w3_p6_cofi.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-P6"
+    },
+    {
+      "id": "D7-fixing-child-auto-prune",
+      "legacy_id": "D7-fixing-child-auto-prune",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_fixing_child_prune_apply.mac",
+      "restore": "portable/cases/ida_gaps_fixing_child_prune_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_fixing_child_prune_apply.mac",
+        "portable/cases/ida_gaps_fixing_child_prune_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P6-FX-FR",
+        "{{RUN_PREFIX}}-T5-P6-FX1",
+        "{{RUN_PREFIX}}-T5-P6-FX1-DP1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p6.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P6"
+    },
+    {
+      "id": "S1-stress-bulk-create-delete",
+      "legacy_id": "S1-stress-bulk-create-delete",
+      "batch": "w5-stress",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/stress_bulk_create_apply.mac",
+      "restore": "portable/cases/stress_bulk_create_restore.mac",
+      "legs": [
+        "portable/cases/stress_bulk_create_apply.mac",
+        "portable/cases/stress_bulk_create_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T7-BK-BX",
+        "{{RUN_PREFIX}}-T7-BK-BX1",
+        "{{RUN_PREFIX}}-T7-BK-BX500",
+        "{{RUN_PREFIX}}-T7-BK-EQ",
+        "{{RUN_PREFIX}}-T7-BK-EQ1",
+        "{{RUN_PREFIX}}-T7-BK-EQ250",
+        "{{RUN_PREFIX}}-T7-BK-EQ500",
+        "{{RUN_PREFIX}}-T7-BULK-Z"
+      ],
+      "setup": "portable/cases/stress_setup_bulk.mac",
+      "export_root": "{{RUN_PREFIX}}-T7-BULK"
+    },
+    {
+      "id": "S2-stress-bulk-copy-delete",
+      "legacy_id": "S2-stress-bulk-copy-delete",
+      "batch": "w5-stress",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/stress_bulk_copy_apply.mac",
+      "restore": "portable/cases/stress_bulk_copy_restore.mac",
+      "legs": [
+        "portable/cases/stress_bulk_copy_apply.mac",
+        "portable/cases/stress_bulk_copy_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T7-BULK",
+        "{{RUN_PREFIX}}-T7-CP-S",
+        "{{RUN_PREFIX}}-T7-CP-S1",
+        "{{RUN_PREFIX}}-T7-CP-S10",
+        "{{RUN_PREFIX}}-T7-CP-Z",
+        "{{RUN_PREFIX}}-T7-CP-Z1",
+        "{{RUN_PREFIX}}-T7-TPL-Z"
+      ],
+      "setup": "portable/cases/stress_setup_bulk.mac",
+      "export_root": "{{RUN_PREFIX}}-T7-BULK"
+    },
+    {
+      "id": "D10-stress-rigid-zone-move",
+      "legacy_id": "D10-stress-rigid-zone-move",
+      "batch": "w5-stress",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/stress_rigid_zone_move_apply.mac",
+      "restore": "portable/cases/stress_rigid_zone_move_restore.mac",
+      "legs": [
+        "portable/cases/stress_rigid_zone_move_apply.mac",
+        "portable/cases/stress_rigid_zone_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T7-RG-BX1",
+        "{{RUN_PREFIX}}-T7-RG-BX320",
+        "{{RUN_PREFIX}}-T7-RIGID-Z"
+      ],
+      "setup": "portable/cases/stress_setup_rigid_attr.mac",
+      "export_root": "{{RUN_PREFIX}}-T7-RIGID"
+    },
+    {
+      "id": "A1-stress-bulk-attr-storm",
+      "legacy_id": "A1-stress-bulk-attr-storm",
+      "batch": "w5-stress",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/stress_bulk_attr_storm_apply.mac",
+      "restore": "portable/cases/stress_bulk_attr_storm_restore.mac",
+      "legs": [
+        "portable/cases/stress_bulk_attr_storm_apply.mac",
+        "portable/cases/stress_bulk_attr_storm_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T7-RG-EQ",
+        "{{RUN_PREFIX}}-T7-RG-EQ1",
+        "{{RUN_PREFIX}}-T7-RG-EQ160",
+        "{{RUN_PREFIX}}-T7-RG-EQ320"
+      ],
+      "setup": "portable/cases/stress_setup_rigid_attr.mac",
+      "export_root": "{{RUN_PREFIX}}-T7-RIGID"
+    },
+    {
+      "id": "A4-stress-bulk-csg-regen",
+      "legacy_id": "A4-stress-bulk-csg-regen",
+      "batch": "w5-stress",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/stress_bulk_csg_regen_apply.mac",
+      "restore": "portable/cases/stress_bulk_csg_regen_restore.mac",
+      "legs": [
+        "portable/cases/stress_bulk_csg_regen_apply.mac",
+        "portable/cases/stress_bulk_csg_regen_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T7-CG-BX",
+        "{{RUN_PREFIX}}-T7-CG-BX1",
+        "{{RUN_PREFIX}}-T7-CG-BX100",
+        "{{RUN_PREFIX}}-T7-CG-BX200",
+        "{{RUN_PREFIX}}-T7-CG-NB"
+      ],
+      "setup": "portable/cases/stress_setup_csg.mac",
+      "export_root": "{{RUN_PREFIX}}-T7-CSG"
+    },
+    {
+      "id": "D8-stress-room-bulk-members",
+      "legacy_id": "D8-stress-room-bulk-members",
+      "batch": "w5-stress",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_attr_room",
+      "requires": [],
+      "apply": "portable/cases/stress_room_bulk_members_apply.mac",
+      "restore": "portable/cases/stress_room_bulk_members_restore.mac",
+      "legs": [
+        "portable/cases/stress_room_bulk_members_apply.mac",
+        "portable/cases/stress_room_bulk_members_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T7-RM-R951-P1"
+      ],
+      "setup": "portable/cases/stress_setup_room.mac",
+      "export_root": "{{RUN_PREFIX}}-T7-RM"
+    },
+    {
+      "id": "W10-stress-mixed-churn",
+      "legacy_id": "W10-stress-mixed-churn",
+      "batch": "w5-stress",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/stress_mixed_churn_apply.mac",
+      "restore": "portable/cases/stress_mixed_churn_restore.mac",
+      "legs": [
+        "portable/cases/stress_mixed_churn_apply.mac",
+        "portable/cases/stress_mixed_churn_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T7-MIX-Z",
+        "{{RUN_PREFIX}}-T7-MX-BX",
+        "{{RUN_PREFIX}}-T7-MX-BX1",
+        "{{RUN_PREFIX}}-T7-MX-BX100",
+        "{{RUN_PREFIX}}-T7-MX-EQ",
+        "{{RUN_PREFIX}}-T7-MX-EQ101",
+        "{{RUN_PREFIX}}-T7-MX-EQ151",
+        "{{RUN_PREFIX}}-T7-MX-EQ200",
+        "{{RUN_PREFIX}}-T7-MX-EQ201",
+        "{{RUN_PREFIX}}-T7-MX-EQ300"
+      ],
+      "setup": "portable/cases/stress_setup_mix_burst.mac",
+      "export_root": "{{RUN_PREFIX}}-T7-MIX"
+    },
+    {
+      "id": "W2-stress-rapid-save-chain",
+      "legacy_id": "W2-stress-rapid-save-chain",
+      "batch": "w5-stress",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/stress_rapid_burst_1_apply.mac",
+      "restore": "portable/cases/stress_rapid_burst_restore.mac",
+      "legs": [
+        "portable/cases/stress_rapid_burst_1_apply.mac",
+        "portable/cases/stress_rapid_burst_2_apply.mac",
+        "portable/cases/stress_rapid_burst_3_apply.mac",
+        "portable/cases/stress_rapid_burst_4_apply.mac",
+        "portable/cases/stress_rapid_burst_5_apply.mac",
+        "portable/cases/stress_rapid_burst_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T7-BS-EQ",
+        "{{RUN_PREFIX}}-T7-BS-EQ1",
+        "{{RUN_PREFIX}}-T7-BS-EQ100",
+        "{{RUN_PREFIX}}-T7-BS-EQ50"
+      ],
+      "setup": "portable/cases/stress_setup_mix_burst.mac",
+      "export_root": "{{RUN_PREFIX}}-T7-MIX"
     },
     {
       "id": "S6-bran-reorder",

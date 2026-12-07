@@ -65,6 +65,8 @@ def _default_surreal_sql(
     token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
     headers = {
         "Accept": "application/json",
+        "surreal-ns": ns,
+        "surreal-db": db,
         "NS": ns,
         "DB": db,
         "Authorization": f"Basic {token}",
@@ -186,22 +188,64 @@ def find_matching_data_batch_tasks(
     ses_before: int,
     ses_after: int,
 ) -> list[dict[str, Any]]:
-    """Return succeeded data_batch tasks overlapping [ses_before + 1, ses_after]."""
+    """Return succeeded data_batch or cross-DB model_only tasks overlapping [ses_before + 1, ses_after]."""
     matched: list[dict[str, Any]] = []
     win_lo = int(ses_before) + 1
     win_hi = int(ses_after)
     for task in tasks:
         if not isinstance(task, dict):
             continue
-        if task.get("kind") != "data_batch" or task.get("state") != "succeeded":
+        if task.get("kind") not in ("data_batch", "model_only") or task.get("state") != "succeeded":
             continue
         if int(task.get("dbnum") or -1) != int(dbnum):
             continue
-        start_s = int(task.get("start_sesno") or 0)
-        end_s = int(task.get("end_sesno") or 0)
+        raw_start = task.get("start_sesno")
+        raw_end = task.get("end_sesno")
+        fallback_ses = task.get("sesno")
+        start_s = int(raw_start if raw_start is not None else (fallback_ses or 0))
+        end_s = int(raw_end if raw_end is not None else (fallback_ses or 0))
         if end_s >= win_lo and start_s <= win_hi:
             matched.append(task)
     return matched
+
+
+def fetch_all_tasks(
+    backend_url: str,
+    *,
+    http_fn: HttpFn | None = None,
+    max_pages: int = 50,
+) -> list[dict[str, Any]]:
+    """Fetch paginated GET /api/v1/tasks?limit=160 pages without dropping tasks beyond 160."""
+    fetch = http_fn or _default_http_json
+    base = f"{backend_url.rstrip('/')}/api/v1/tasks?limit=160"
+    all_tasks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    cursor: str | None = None
+    for page_idx in range(max_pages):
+        url = base if cursor is None else f"{base}&before={urllib.parse.quote(cursor, safe='')}"
+        payload = fetch(url)
+        batch = payload.get("tasks") if isinstance(payload, dict) else []
+        if not isinstance(batch, list) or not batch:
+            break
+        for idx, t in enumerate(batch):
+            if not isinstance(t, dict):
+                continue
+            tid = str(t.get("task_id") or "")
+            dedup_key = tid or f"__page{page_idx}_{idx}"
+            if dedup_key not in seen_ids:
+                seen_ids.add(dedup_key)
+                all_tasks.append(t)
+        has_more = bool(payload.get("has_more")) if isinstance(payload, dict) else False
+        if not has_more:
+            break
+        nxt = next(
+            (str(t.get("created_at") or "").strip() for t in reversed(batch) if isinstance(t, dict) and t.get("created_at")),
+            "",
+        )
+        if not nxt or nxt == cursor:
+            break
+        cursor = nxt
+    return all_tasks
 
 
 def extract_backend_planned_roots(
@@ -244,6 +288,54 @@ def fetch_task_changes(
     return items
 
 
+def query_room_edges(
+    surreal_url: str,
+    ns: str,
+    db: str,
+    user: str,
+    password: str,
+    *,
+    surreal_fn: SurrealFn | None = None,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]] | None]:
+    """Query room_relate (and room_panel_relate when available) preserving duplicates."""
+    exec_sql = surreal_fn or _default_surreal_sql
+    sql = (
+        "SELECT <string>in AS panel, <string>out AS member, room_num FROM room_relate; "
+        "SELECT <string>in AS room, <string>out AS panel, room_num FROM room_panel_relate;"
+    )
+    resp = exec_sql(surreal_url, ns, db, user, password, sql)
+    if not isinstance(resp, list) or not resp:
+        raise RuntimeError(f"unexpected room_relate /sql response shape: {type(resp).__name__}")
+    entry = resp[0]
+    if not isinstance(entry, dict) or entry.get("status") != "OK":
+        raise RuntimeError(f"room_relate query failed: {entry!r}")
+    relate_edges: list[tuple[str, str]] = []
+    for row in entry.get("result") or []:
+        if not isinstance(row, dict):
+            continue
+        panel = str(row.get("panel") or "")
+        member = str(row.get("member") or "")
+        room_num = str(row.get("room_num") or "")
+        relate_edges.append((f"{panel}->{member}", room_num))
+
+    panel_edges: list[tuple[str, str]] | None = None
+    if len(resp) >= 2:
+        p_entry = resp[1]
+        if not isinstance(p_entry, dict) or p_entry.get("status") != "OK":
+            raise RuntimeError(f"room_panel_relate query failed: {p_entry!r}")
+        panel_edges = []
+        for row in p_entry.get("result") or []:
+            if not isinstance(row, dict):
+                continue
+            room = str(row.get("room") or "")
+            panel = str(row.get("panel") or "")
+            room_num = str(row.get("room_num") or "")
+            panel_edges.append((f"{room}->{panel}", room_num))
+        panel_edges.sort()
+
+    return sorted(relate_edges), panel_edges
+
+
 def query_room_relate_edges(
     surreal_url: str,
     ns: str,
@@ -253,23 +345,15 @@ def query_room_relate_edges(
     *,
     surreal_fn: SurrealFn | None = None,
 ) -> list[tuple[str, str]]:
-    exec_sql = surreal_fn or _default_surreal_sql
-    sql = "SELECT <string>in AS panel, <string>out AS member, room_num FROM room_relate;"
-    resp = exec_sql(surreal_url, ns, db, user, password, sql)
-    if not isinstance(resp, list) or not resp:
-        raise RuntimeError(f"unexpected room_relate /sql response shape: {type(resp).__name__}")
-    entry = resp[0]
-    if not isinstance(entry, dict) or entry.get("status") != "OK":
-        raise RuntimeError(f"room_relate query failed: {entry!r}")
-    edges: list[tuple[str, str]] = []
-    for row in entry.get("result") or []:
-        if not isinstance(row, dict):
-            continue
-        panel = str(row.get("panel") or "")
-        member = str(row.get("member") or "")
-        room_num = str(row.get("room_num") or "")
-        edges.append((f"{panel}->{member}", room_num))
-    return sorted(set(edges))
+    relate_edges, _ = query_room_edges(
+        surreal_url,
+        ns,
+        db,
+        user,
+        password,
+        surreal_fn=surreal_fn,
+    )
+    return relate_edges
 
 
 def trigger_rooms_rebuild(backend_url: str, *, http_fn: HttpFn | None = None) -> Any:
@@ -393,6 +477,100 @@ def _collect_required_sesnos(segments: list[dict[str, Any]]) -> dict[int, int]:
     return req
 
 
+def _resolve_case_oracle_rule(case_meta: dict[str, Any], oracle_rules: dict[str, Any]) -> str | None:
+    rules = oracle_rules.get("rules") or {}
+    if not isinstance(rules, dict) or not rules:
+        return None
+    explicit = str(case_meta.get("oracle_rule") or "").strip()
+    if explicit and explicit in rules:
+        return explicit
+    cid = str(case_meta.get("id") or "").lower()
+    if "empty_equi" in rules and ("empty-equi" in cid or "empty_equi" in cid):
+        return "empty_equi"
+    if "nbox" in rules and "nbox" in cid:
+        return "nbox"
+    return None
+
+
+def _verify_oracle_rule_in_surreal(
+    *,
+    rule_name: str,
+    cid: str,
+    case_meta: dict[str, Any],
+    be_elements: dict[str, dict[str, Any]],
+    surreal_url: str,
+    surreal_ns: str,
+    surreal_db: str,
+    surreal_user: str,
+    surreal_pass: str,
+    surreal_fn: SurrealFn | None,
+) -> list[str]:
+    issues: list[str] = []
+    exec_sql = surreal_fn or _default_surreal_sql
+    if not be_elements:
+        return [f"{cid} oracle_rule={rule_name}: no backend attributes recorded to locate target pe:{{id}}"]
+
+    if rule_name == "empty_equi":
+        equi_refs = [ref for ref, rec in be_elements.items() if str(rec.get("noun") or "").upper() == "EQUI"]
+        targets = equi_refs or sorted(be_elements.keys())[:1]
+        for ref in targets:
+            rid = compare_attrs.normalize_refno(ref).replace("/", "_")
+            if not re.fullmatch(r"\d+_\d+", rid):
+                issues.append(f"{cid} oracle_rule=empty_equi: invalid target refno {ref!r}")
+                continue
+            sql = f"SELECT id FROM inst_relate WHERE in = pe:{rid} OR out = pe:{rid};"
+            resp = exec_sql(surreal_url, surreal_ns, surreal_db, surreal_user, surreal_pass, sql)
+            if not isinstance(resp, list) or not resp or resp[0].get("status") != "OK":
+                issues.append(f"{cid} oracle_rule=empty_equi: inst_relate query failed for pe:{rid}: {resp!r}")
+                continue
+            rows = resp[0].get("result") or []
+            if rows:
+                issues.append(f"{cid} oracle_rule=empty_equi: empty EQUI pe:{rid} unexpectedly wrote {len(rows)} inst_relate row(s)")
+    elif rule_name == "nbox":
+        nbox_items = [(ref, rec) for ref, rec in be_elements.items() if str(rec.get("noun") or "").upper() == "NBOX"]
+        if not nbox_items:
+            nbox_items = sorted(be_elements.items())[:1]
+        for ref, rec in nbox_items:
+            rid = compare_attrs.normalize_refno(ref).replace("/", "_")
+            if not re.fullmatch(r"\d+_\d+", rid):
+                issues.append(f"{cid} oracle_rule=nbox: invalid target refno {ref!r}")
+                continue
+            host_raw = case_meta.get("host_refno") or (rec.get("attrs") or {}).get("OWNER")
+            host_rid = compare_attrs.normalize_refno(host_raw).replace("/", "_") if host_raw else ""
+            sql = f"SELECT id FROM inst_relate WHERE in = pe:{rid} OR out = pe:{rid};"
+            if host_rid and host_rid != "0_0":
+                if not re.fullmatch(r"\d+_\d+", host_rid):
+                    issues.append(f"{cid} oracle_rule=nbox: invalid host_refno {host_raw!r}")
+                    host_rid = ""
+                else:
+                    sql += f" SELECT id, booled FROM inst_relate WHERE in = pe:{host_rid} OR out = pe:{host_rid};"
+            resp = exec_sql(surreal_url, surreal_ns, surreal_db, surreal_user, surreal_pass, sql)
+            if not isinstance(resp, list) or not resp or resp[0].get("status") != "OK":
+                issues.append(f"{cid} oracle_rule=nbox: inst_relate query failed for pe:{rid}: {resp!r}")
+                continue
+            nbox_rows = resp[0].get("result") or []
+            if nbox_rows:
+                issues.append(f"{cid} oracle_rule=nbox: NBOX pe:{rid} unexpectedly wrote {len(nbox_rows)} inst_relate row(s)")
+            if host_rid and host_rid != "0_0":
+                if len(resp) < 2 or resp[1].get("status") != "OK":
+                    issues.append(f"{cid} oracle_rule=nbox: host inst_relate query failed for pe:{host_rid}")
+                else:
+                    host_rows = resp[1].get("result") or []
+                    if not host_rows or not any(bool(r.get("booled")) for r in host_rows if isinstance(r, dict)):
+                        issues.append(f"{cid} oracle_rule=nbox: host pe:{host_rid} has no booled inst_relate row")
+    return issues
+
+
+def _collect_exports(seg: dict[str, Any], multi_key: str, single_key: str) -> list[dict[str, Any]]:
+    raw = seg.get(multi_key)
+    if isinstance(raw, list) and raw:
+        return [e for e in raw if isinstance(e, dict)]
+    single = seg.get(single_key)
+    if isinstance(single, dict):
+        return [single]
+    return []
+
+
 def verify_backend_run(
     run_dir: Path,
     manifest_path: Path,
@@ -409,6 +587,7 @@ def verify_backend_run(
     rvm_verify_exe: str = "",
     timeout_sec: float = 120.0,
     allow_zero_cases: bool = False,
+    allow_empty_room_graph: bool = False,
     require_surreal: bool = False,
     require_rvm: bool = False,
     http_fn: HttpFn | None = None,
@@ -434,8 +613,7 @@ def verify_backend_run(
         wl_file = whitelist_path or (_SUITE_DIR / "attr-whitelist.json")
         whitelist = json.loads(wl_file.read_text(encoding="utf-8"))
         rules_file = oracle_rules_path or (_SUITE_DIR / "portable" / "oracle-rules.json")
-        if rules_file.is_file():
-            _load_oracle_rules(rules_file)
+        oracle_rules = _load_oracle_rules(rules_file) if rules_file.is_file() else {}
 
         eff_project = project or str(result.get("project") or "")
         eff_mdb = mdb or str(result.get("mdb") or "")
@@ -483,12 +661,11 @@ def verify_backend_run(
             sleep_fn=sleep_fn,
         )
 
-        tasks_payload = fetch(f"{backend_url.rstrip('/')}/api/v1/tasks?limit=160")
-        tasks = tasks_payload.get("tasks") if isinstance(tasks_payload, dict) else []
-        tasks = tasks if isinstance(tasks, list) else []
+        tasks = fetch_all_tasks(backend_url, http_fn=fetch)
 
         case_reports: list[dict[str, Any]] = []
         has_room_case = False
+        has_nondeleted_room_case = False
 
         for seg in segments:
             c = seg["case"]
@@ -496,23 +673,36 @@ def verify_backend_run(
             oracle = str(c.get("oracle") or "rvm_and_attr")
             expected_net = str(c.get("expected_net") or "")
             allow_noop = bool(c.get("allow_noop_savework")) or expected_net == "unchanged"
+            blind_delegated = bool(c.get("blind_delegated") or c.get("aabb_blind"))
+            rule_name = _resolve_case_oracle_rule(c, oracle_rules)
             if oracle == "rvm_attr_room":
                 has_room_case = True
+                if expected_net != "deleted":
+                    has_nondeleted_room_case = True
 
-            legs_to_verify: list[tuple[str, dict[str, Any], bool]] = []
+            legs_to_verify: list[tuple[str, dict[str, Any], bool, list[dict[str, Any]]]] = []
             apply_steps = list(seg.get("apply_steps") or ([seg["apply_step"]] if seg.get("apply_step") else []))
+            apply_exports_by_leg: list[list[dict[str, Any]]] = list(seg.get("apply_exports") or [])
+            post_apply_exports = _collect_exports(seg, "post_apply_exports", "post_apply_export")
+            post_restore_exports = _collect_exports(seg, "post_restore_exports", "post_restore_export")
             for idx_leg, a_st in enumerate(apply_steps):
                 is_final_apply = (idx_leg == len(apply_steps) - 1)
-                legs_to_verify.append((f"apply[{idx_leg}]", a_st, is_final_apply))
+                leg_exps = (
+                    apply_exports_by_leg[idx_leg]
+                    if idx_leg < len(apply_exports_by_leg)
+                    else (post_apply_exports if is_final_apply else [])
+                )
+                legs_to_verify.append((f"apply[{idx_leg}]", a_st, is_final_apply, leg_exps))
             if isinstance(seg.get("restore_step"), dict):
-                legs_to_verify.append(("restore", seg["restore_step"], False))
+                legs_to_verify.append(("restore", seg["restore_step"], False, post_restore_exports))
 
             tri_verdicts: list[dict[str, Any]] = []
             attr_checked = 0
             checks_executed: list[str] = []
             checks_skipped: list[str] = []
+            last_apply_be_elements: dict[str, dict[str, Any]] = {}
 
-            for leg_label, leg_step, is_final_apply in legs_to_verify:
+            for leg_label, leg_step, is_final_apply, leg_exports in legs_to_verify:
                 sa = leg_step.get("sesno_after") or {}
                 sb = leg_step.get("sesno_before") or {}
                 refs_map: dict[str, str] = leg_step.get("refs") or {}
@@ -541,6 +731,7 @@ def verify_backend_run(
                 deleted_refnos: set[str] = set()
                 mutated_refnos: set[str] = set()
                 step_changes_by_db: dict[int, dict[str, Any]] = {}
+                pending_tri_inputs: list[dict[str, Any]] = []
 
                 for db_i in target_dbs:
                     db_key = str(db_i)
@@ -558,6 +749,7 @@ def verify_backend_run(
                     db_deleted: set[str] = set()
                     db_mutated: set[str] = set()
                     rolled_up_root: dict[str, str] = {}
+                    rolled_up_containers: set[str] = set()
                     no_model_refs: set[str] = set()
                     planned_roots: set[str] = set()
 
@@ -579,8 +771,11 @@ def verify_backend_run(
                                     db_deleted.add(n_ref)
                                 if op != "opaque":
                                     db_mutated.add(n_ref)
-                                if disp == "rolled_up" and ch.get("root_refno"):
-                                    rolled_up_root[n_ref] = compare_attrs.normalize_refno(str(ch["root_refno"]))
+                                if disp == "rolled_up":
+                                    if ch.get("root_refno"):
+                                        rolled_up_root[n_ref] = compare_attrs.normalize_refno(str(ch["root_refno"]))
+                                    else:
+                                        rolled_up_containers.add(n_ref)
                                 elif disp == "no_model":
                                     no_model_refs.add(n_ref)
 
@@ -591,6 +786,7 @@ def verify_backend_run(
                         "ses_a": ses_a,
                         "actual_refnos": actual_refnos,
                         "rolled_up_root": rolled_up_root,
+                        "rolled_up_containers": rolled_up_containers,
                         "no_model_refs": no_model_refs,
                     }
 
@@ -604,34 +800,20 @@ def verify_backend_run(
                         rolled_up_root.get(r, r)
                         for r in db_intent_refnos
                         if not (allow_no_model and r in no_model_refs)
+                        and not (r in rolled_up_containers and planned_roots)
                     })
                     expect_no_change_flag = (expected_net == "unchanged" or (allow_noop and ses_a == ses_b))
-                    tri = verify_tri_party.reconcile_window(
-                        sesno_before=ses_b,
-                        sesno_after=ses_a,
-                        pml_intent_refnos=db_intent_refnos,
-                        db_actual_refnos=sorted(actual_refnos),
-                        backend_planned_refnos=sorted(planned_roots),
-                        oracle_passed=True,
-                        expect_no_change=expect_no_change_flag,
-                    )
-                    # Note: if leaf Q REF rolled up to an ancestor unit root in task.result.units,
-                    # accept planner coverage when every non-exempt expected root is in planned_roots.
-                    if tri["verdict"] == "planner_bug" and set(expected_planned).issubset(planned_roots):
-                        tri = {
-                            "verdict": "ok",
-                            "sesno_delta": ses_a - ses_b,
-                            "reason": "tri-party aligned (leaf refs rolled up to delivery unit roots)",
-                        }
-                    tri_verdicts.append({"leg": leg_label, "dbnum": db_i, **tri})
-                    if tri["verdict"] != "ok":
-                        failures.append(f"{cid} {leg_label} db={db_i}: tri-party failed ({tri['verdict']}: {tri['reason']})")
-
-                    if is_final_apply and expected_net == "deleted" and db_intent_refnos:
-                        if not any(r in db_deleted for r in db_intent_refnos):
-                            failures.append(f"{cid} {leg_label} db={db_i}: expected_net='deleted' but no ref in {sorted(db_intent_refnos)} has op='deleted' in task changes ({sorted(db_deleted)})")
-
-                checks_executed.append(f"{leg_label}:tri_party")
+                    pending_tri_inputs.append({
+                        "db_i": db_i,
+                        "ses_b": ses_b,
+                        "ses_a": ses_a,
+                        "db_intent_refnos": db_intent_refnos,
+                        "db_deleted": db_deleted,
+                        "actual_refnos": actual_refnos,
+                        "planned_roots": planned_roots,
+                        "expected_planned": expected_planned,
+                        "expect_no_change_flag": expect_no_change_flag,
+                    })
 
                 e3d_snap_file = run_dir / f"attrs-e3d-step{leg_step.get('index', 0)}.json"
                 e3d_snap_data = (
@@ -639,7 +821,30 @@ def verify_backend_run(
                     if e3d_snap_file.is_file()
                     else None
                 )
+                if e3d_snap_data is None and leg_exports:
+                    merged_elements: dict[str, Any] = {}
+                    saw_snapshot = False
+                    saw_rvm_snapshot = False
+                    for exp in leg_exports:
+                        snap_path = (exp.get("snapshot") or {}).get("file") if isinstance(exp.get("snapshot"), dict) else None
+                        if snap_path and Path(str(snap_path)).is_file():
+                            try:
+                                cand = json.loads(Path(str(snap_path)).read_text(encoding="utf-8"))
+                            except (OSError, json.JSONDecodeError) as exc:
+                                checks_skipped.append(f"{leg_label}:snapshot_parse_error:{Path(str(snap_path)).name}:{exc.__class__.__name__}")
+                                continue
+                            if isinstance(cand, dict) and isinstance(cand.get("elements"), dict):
+                                merged_elements.update(cand["elements"])
+                                saw_snapshot = True
+                            elif isinstance(cand, dict) and isinstance(cand.get("members"), list):
+                                saw_rvm_snapshot = True
+                    if saw_snapshot:
+                        e3d_snap_data = {"elements": merged_elements}
+                    elif saw_rvm_snapshot:
+                        checks_skipped.append(f"{leg_label}:e3d_attr_snapshot:rvm_snapshot_not_attr_dump")
+
                 be_snap_elements: dict[str, Any] = {}
+                leg_oracle_ok = True
 
                 for elem_name, raw_refno in sorted(refs_map.items()):
                     norm_ref = compare_attrs.normalize_refno(str(raw_refno))
@@ -654,11 +859,14 @@ def verify_backend_run(
                     is_deleted = norm_ref in deleted_refnos
                     if is_deleted:
                         if bool(be_rec.get("exists", True)):
+                            leg_oracle_ok = False
                             failures.append(f"{cid} {leg_label}: backend attributes-at still returns exists=true for deleted {elem_name} ({norm_ref}@{ses_target})")
                     else:
                         if not bool(be_rec.get("exists", True)):
+                            leg_oracle_ok = False
                             failures.append(f"{cid} {leg_label}: backend attributes-at reports deleted/missing for {elem_name} ({norm_ref}@{ses_target})")
                         elif not be_rec.get("attrs"):
+                            leg_oracle_ok = False
                             failures.append(f"{cid} {leg_label}: backend attributes-at returned empty attrs for {elem_name} ({norm_ref}@{ses_target})")
 
                     if has_surreal and (be_rec.get("noun") or is_deleted):
@@ -682,12 +890,17 @@ def verify_backend_run(
                             expected_udas=be_rec.get("persisted_udas") or {},
                             min_sesno=eff_min_ses,
                             max_sesno=ses_target,
+                            check_deleted_inst_relate=is_deleted,
                         )
                         if s_res.get("verdict") != "pass":
+                            leg_oracle_ok = False
                             for issue in s_res.get("issues") or []:
                                 failures.append(_redact_text(f"{cid} {leg_label}: surreal parity {elem_name}: {issue}", surreal_pass))
                     elif not has_surreal:
                         checks_skipped.append(f"{leg_label}:surreal_ingest({elem_name}):no_surreal_config")
+
+                if is_final_apply and be_snap_elements:
+                    last_apply_be_elements = be_snap_elements
 
                 if e3d_snap_data is not None and be_snap_elements:
                     cmp_res = compare_attrs.compare_attribute_snapshots(
@@ -696,39 +909,140 @@ def verify_backend_run(
                         whitelist,
                     )
                     if cmp_res.get("verdict") != "pass":
-                        failures.append(f"{cid} {leg_label}: E3D vs backend attribute mismatch: {cmp_res.get('mismatches')}")
+                        leg_oracle_ok = False
+                        failures.append(
+                            f"{cid} {leg_label}: E3D vs backend attribute mismatch: "
+                            f"mismatches={cmp_res.get('mismatches')}, "
+                            f"missing_in_backend={cmp_res.get('missing_in_backend')}, "
+                            f"extra_in_backend={cmp_res.get('extra_in_backend')}"
+                        )
                     checks_executed.append(f"{leg_label}:e3d_attr_snapshot")
 
-            # Optional RVM comparison on apply + restore when rvm_verify_exe + SurrealDB + snapshot + RVM exist
-            rvm_res_summary: dict[str, Any] | None = None
-            post_exp = seg.get("post_apply_export")
-            snap_info = (post_exp or {}).get("snapshot") if isinstance(post_exp, dict) else None
-            rvm_file = (post_exp or {}).get("rvm") if isinstance(post_exp, dict) else None
-            if oracle in ("rvm_and_attr", "rvm_attr_room"):
-                if rvm_verify_exe and has_surreal and isinstance(snap_info, dict) and snap_info.get("file") and rvm_file:
-                    rep_file = run_dir / f"rvm-verify-{cid}.json"
-                    log_file = run_dir / f"rvm-verify-{cid}.log"
-                    r_out = run_rvm(
-                        rvm_verify_exe=rvm_verify_exe,
-                        snapshot=str(snap_info["file"]),
-                        rvm=str(rvm_file),
-                        url=surreal_url,
-                        ns=surreal_ns,
-                        db=surreal_db,
-                        user=surreal_user,
-                        password=surreal_pass,
-                        report_path=rep_file,
-                        log_path=log_file,
-                        allow_zero_compared=(expected_net == "deleted"),
-                        blind_delegated=False,
+                for t_in in pending_tri_inputs:
+                    db_i = t_in["db_i"]
+                    tri = verify_tri_party.reconcile_window(
+                        sesno_before=t_in["ses_b"],
+                        sesno_after=t_in["ses_a"],
+                        pml_intent_refnos=t_in["db_intent_refnos"],
+                        db_actual_refnos=sorted(t_in["actual_refnos"]),
+                        backend_planned_refnos=sorted(t_in["planned_roots"]),
+                        oracle_passed=leg_oracle_ok,
+                        expect_no_change=t_in["expect_no_change_flag"],
                     )
-                    redacted_rep = json.loads(_redact_text(json.dumps(r_out.get("report") or {}), surreal_pass))
-                    rvm_res_summary = {"exit_code": r_out.get("exit_code"), "report": redacted_rep}
-                    checks_executed.append("rvm_verify")
-                    if int(r_out.get("exit_code", 2)) != 0:
-                        failures.append(_redact_text(f"{cid}: RVM verify failed (exit={r_out.get('exit_code')}): {redacted_rep}", surreal_pass))
+                    if tri["verdict"] == "planner_bug" and set(t_in["expected_planned"]).issubset(t_in["planned_roots"]):
+                        tri = (
+                            {
+                                "verdict": "ok",
+                                "sesno_delta": t_in["ses_a"] - t_in["ses_b"],
+                                "reason": "tri-party aligned (leaf refs rolled up to delivery unit roots)",
+                            }
+                            if leg_oracle_ok
+                            else {
+                                "verdict": "gen_or_ingest_bug",
+                                "sesno_delta": t_in["ses_a"] - t_in["ses_b"],
+                                "reason": "PML intent, DB session, and backend plan aligned, but attribute/ingest oracle failed",
+                            }
+                        )
+                    tri_verdicts.append({"leg": leg_label, "dbnum": db_i, **tri})
+                    if tri["verdict"] != "ok":
+                        failures.append(f"{cid} {leg_label} db={db_i}: tri-party failed ({tri['verdict']}: {tri['reason']})")
+
+                    if is_final_apply and expected_net == "deleted" and t_in["db_intent_refnos"]:
+                        if not any(r in t_in["db_deleted"] for r in t_in["db_intent_refnos"]):
+                            failures.append(f"{cid} {leg_label} db={db_i}: expected_net='deleted' but no ref in {sorted(t_in['db_intent_refnos'])} has op='deleted' in task changes ({sorted(t_in['db_deleted'])})")
+
+                checks_executed.append(f"{leg_label}:tri_party")
+
+            has_restore_step = isinstance(seg.get("restore_step"), dict)
+            if rule_name and has_surreal and expected_net != "deleted" and not has_restore_step:
+                rule_issues = _verify_oracle_rule_in_surreal(
+                    rule_name=rule_name,
+                    cid=cid,
+                    case_meta=c,
+                    be_elements=last_apply_be_elements,
+                    surreal_url=surreal_url,
+                    surreal_ns=surreal_ns,
+                    surreal_db=surreal_db,
+                    surreal_user=surreal_user,
+                    surreal_pass=surreal_pass,
+                    surreal_fn=surreal_sql_fn,
+                )
+                checks_executed.append(f"oracle_rule:{rule_name}")
+                if rule_issues:
+                    for issue in rule_issues:
+                        failures.append(_redact_text(issue, surreal_pass))
+                    for tv in tri_verdicts:
+                        if str(tv.get("leg") or "").startswith("apply") and tv.get("verdict") == "ok":
+                            tv["verdict"] = "gen_or_ingest_bug"
+                            tv["reason"] = f"oracle-rules.json check failed ({rule_name})"
+            elif rule_name and has_surreal and has_restore_step:
+                checks_skipped.append(f"oracle_rule:{rule_name}:superseded_by_post_restore_state")
+            elif rule_name and not has_surreal:
+                checks_skipped.append(f"oracle_rule:{rule_name}:no_surreal_config")
+
+            if blind_delegated and attr_checked == 0:
+                failures.append(f"{cid}: blind_delegated case requires attribute parity (attr_checked=0)")
+
+            # Verify only the exports aligned with the final SurrealDB state after all legs complete.
+            rvm_runs: list[dict[str, Any]] = []
+            if oracle in ("rvm_and_attr", "rvm_attr_room"):
+                export_jobs: list[tuple[str, dict[str, Any], bool]] = []
+                if post_restore_exports or has_restore_step:
+                    for idx, _exp in enumerate(post_apply_exports):
+                        checks_skipped.append(f"rvm_verify:apply[{idx}]:superseded_by_post_restore_state")
+                    restore_allow_zero = (expected_net == "cancelled" or rule_name == "empty_equi")
+                    export_jobs = [
+                        (f"restore[{idx}]", exp, restore_allow_zero)
+                        for idx, exp in enumerate(post_restore_exports)
+                    ]
                 else:
-                    checks_skipped.append(f"rvm_verify:missing_inputs(exe={bool(rvm_verify_exe)},surreal={has_surreal},snap={bool(snap_info)},rvm={bool(rvm_file)})")
+                    apply_allow_zero = (expected_net == "deleted" or rule_name == "empty_equi")
+                    export_jobs = [
+                        (f"apply[{idx}]", exp, apply_allow_zero)
+                        for idx, exp in enumerate(post_apply_exports)
+                    ]
+                for exp_label, exp_obj, allow_zero in export_jobs:
+                    snap_info = exp_obj.get("snapshot") if isinstance(exp_obj, dict) else None
+                    rvm_file = exp_obj.get("rvm") if isinstance(exp_obj, dict) else None
+                    if rvm_verify_exe and has_surreal and isinstance(snap_info, dict) and snap_info.get("file") and rvm_file:
+                        tag = f"{cid}-{exp_label.replace('[', '-').replace(']', '')}"
+                        rep_file = run_dir / f"rvm-verify-{tag}.json"
+                        log_file = run_dir / f"rvm-verify-{tag}.log"
+                        r_out = run_rvm(
+                            rvm_verify_exe=rvm_verify_exe,
+                            snapshot=str(snap_info["file"]),
+                            rvm=str(rvm_file),
+                            url=surreal_url,
+                            ns=surreal_ns,
+                            db=surreal_db,
+                            user=surreal_user,
+                            password=surreal_pass,
+                            report_path=rep_file,
+                            log_path=log_file,
+                            allow_zero_compared=allow_zero,
+                            blind_delegated=blind_delegated,
+                        )
+                        redacted_rep = json.loads(_redact_text(json.dumps(r_out.get("report") or {}), surreal_pass))
+                        rvm_runs.append({
+                            "leg": exp_label,
+                            "element": exp_obj.get("element"),
+                            "exit_code": r_out.get("exit_code"),
+                            "report": redacted_rep,
+                        })
+                        checks_executed.append(f"rvm_verify:{exp_label}")
+                        if int(r_out.get("exit_code", 2)) != 0:
+                            failures.append(_redact_text(f"{cid} {exp_label}: RVM verify failed (exit={r_out.get('exit_code')}): {redacted_rep}", surreal_pass))
+                            leg_prefix = "restore" if exp_label.startswith("restore") else "apply"
+                            for tv in tri_verdicts:
+                                if str(tv.get("leg") or "").startswith(leg_prefix) and tv.get("verdict") == "ok":
+                                    tv["verdict"] = "gen_or_ingest_bug"
+                                    tv["reason"] = f"RVM verification failed on {exp_label}"
+                    else:
+                        checks_skipped.append(f"rvm_verify:{exp_label}:missing_inputs(exe={bool(rvm_verify_exe)},surreal={has_surreal},snap={bool(snap_info)},rvm={bool(rvm_file)})")
+                if require_rvm and not rvm_runs:
+                    failures.append(f"{cid}: require_rvm set, but 0 RVM exports were verified (checks_skipped={[s for s in checks_skipped if s.startswith('rvm_verify')]})")
+
+            rvm_res_summary = rvm_runs[0] if rvm_runs else None
 
             case_reports.append({
                 "id": cid,
@@ -738,15 +1052,16 @@ def verify_backend_run(
                 "checks_executed": checks_executed,
                 "checks_skipped": sorted(set(checks_skipped)),
                 "rvm": rvm_res_summary,
+                "rvm_runs": rvm_runs,
             })
 
-        # M16 room edge set equality check across incremental room_relate vs async POST /api/v1/rooms/rebuild
+        # M16 room edge multiset equality check across room_relate + room_panel_relate vs rooms/rebuild
         room_report: dict[str, Any] | None = None
         if has_room_case:
             if not has_surreal:
                 failures.append("M16 room_relate verification requires SurrealDB connection/credentials, refusing silent skip")
             else:
-                inc_edges = query_room_relate_edges(
+                inc_relate, inc_panel = query_room_edges(
                     surreal_url,
                     surreal_ns,
                     surreal_db,
@@ -764,7 +1079,7 @@ def verify_backend_run(
                     http_fn=fetch,
                     sleep_fn=sleep_fn,
                 )
-                reb_edges = query_room_relate_edges(
+                reb_relate, reb_panel = query_room_edges(
                     surreal_url,
                     surreal_ns,
                     surreal_db,
@@ -772,11 +1087,40 @@ def verify_backend_run(
                     surreal_pass,
                     surreal_fn=surreal_sql_fn,
                 )
-                room_report = compare_attrs.compare_room_edges(inc_edges, reb_edges)
-                if room_report.get("verdict") != "pass":
+                relate_rep = compare_attrs.compare_room_edges(inc_relate, reb_relate)
+                panel_rep = (
+                    compare_attrs.compare_room_edges(inc_panel, reb_panel)
+                    if (inc_panel is not None and reb_panel is not None)
+                    else None
+                )
+                if relate_rep.get("verdict") != "pass":
                     failures.append(
-                        f"M16 room_relate mismatch vs rebuild: extra={room_report.get('extra_in_incremental')} missing={room_report.get('missing_in_incremental')}"
+                        f"M16 room_relate mismatch vs rebuild: extra={relate_rep.get('extra_in_incremental')} missing={relate_rep.get('missing_in_incremental')}"
                     )
+                if panel_rep is not None and panel_rep.get("verdict") != "pass":
+                    failures.append(
+                        f"M16 room_panel_relate mismatch vs rebuild: extra={panel_rep.get('extra_in_incremental')} missing={panel_rep.get('missing_in_incremental')}"
+                    )
+                empty_room_graph = bool(
+                    has_nondeleted_room_case
+                    and not allow_empty_room_graph
+                    and not inc_relate
+                    and not reb_relate
+                    and not (inc_panel or reb_panel)
+                )
+                if empty_room_graph:
+                    failures.append("M16 empty room graph (refusing [] == [] false green; check if teardown/restore cleared the scene)")
+                room_report = {
+                    **relate_rep,
+                    "room_panel_relate": panel_rep,
+                    "verdict": "pass"
+                    if (
+                        not empty_room_graph
+                        and relate_rep.get("verdict") == "pass"
+                        and (panel_rep is None or panel_rep.get("verdict") == "pass")
+                    )
+                    else "fail",
+                }
 
         return {
             "status": "pass" if not failures else "fail",
@@ -820,6 +1164,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rvm-verify-exe", default="")
     ap.add_argument("--timeout-sec", type=float, default=120.0)
     ap.add_argument("--allow-zero-cases", action="store_true")
+    ap.add_argument("--allow-empty-room-graph", action="store_true")
     ap.add_argument("--require-surreal", action="store_true")
     ap.add_argument("--require-rvm", action="store_true")
     ap.add_argument("--report", type=Path, default=None)
@@ -838,6 +1183,7 @@ def main(argv: list[str] | None = None) -> int:
         rvm_verify_exe=args.rvm_verify_exe,
         timeout_sec=args.timeout_sec,
         allow_zero_cases=args.allow_zero_cases,
+        allow_empty_room_graph=args.allow_empty_room_graph,
         require_surreal=args.require_surreal,
         require_rvm=args.require_rvm,
     )

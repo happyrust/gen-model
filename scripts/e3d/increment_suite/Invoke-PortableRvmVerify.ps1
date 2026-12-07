@@ -122,11 +122,13 @@ $effectivePassword = if ($Password) {
     ''
 }
 
+$rvmUrl = $Url -replace '(?i)^http://', 'ws://' -replace '(?i)^https://', 'wss://'
+
 $cliArgs = @(
     'compare',
     '--snapshot', $Snapshot,
     '--rvm', $Rvm,
-    '--url', $Url,
+    '--url', $rvmUrl,
     '--ns', $Namespace,
     '--db', $Database,
     '--user', $User,

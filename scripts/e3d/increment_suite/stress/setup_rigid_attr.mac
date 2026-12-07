@@ -1,0 +1,54 @@
+-- T7 压测底座 2：大批量刚体子树平移（320 EQUI x (BOX + CYLI) = 960 元素）与高频属性风暴（超 256 backup queue）
+-- 仅清理并重建精确命名 SITE /AIOS-SUITE-T7-RIGID，可与 T7 其他 SITE 并存。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P SUITE-T7-STRESS-SETUP-RIGID-ALIVE
+{{WORLD_ANCHOR}}
+VAR !old COLLECT ALL SITE WITH (NAME EQ '/AIOS-SUITE-T7-RIGID') FOR CE
+DO !s VALUES !old
+  !!CE = !s.dbref()
+  DELETE SITE
+ENDDO
+{{WORLD_ANCHOR}}
+NEW SITE /AIOS-SUITE-T7-RIGID
+BY N 400000
+Q REF
+Q NAME
+!site = !!CE
+NEW ZONE /AIOS-SUITE-T7-RG-CTRL-Z
+NEW EQUI /AIOS-SUITE-T7-RG-CTRL-EQ
+POS E 0 N 0 U 0
+Q REF
+Q NAME
+NEW BOX /AIOS-SUITE-T7-RG-CTRL-BX
+XLEN 1000 YLEN 1000 ZLEN 1000
+Q REF
+Q NAME
+!!CE = !site
+NEW ZONE /AIOS-SUITE-T7-RIGID-Z
+Q REF
+Q NAME
+!rz = !!CE
+!idx = 0
+DO !r FROM 1 TO 16
+  !y = (!r - 1) * 1500
+  DO !c FROM 1 TO 20
+    !idx = !idx + 1
+    !x = 2000 + (!c - 1) * 1500
+    !!CE = !rz
+    NEW EQUI /AIOS-SUITE-T7-RG-EQ$!idx
+    POS E $!x N $!y U 0
+    DESC 'AIOS stress rigid baseline'
+    FUNC 'STRESS-BASE'
+    !curEq = !!CE
+    NEW BOX /AIOS-SUITE-T7-RG-BX$!idx
+    XLEN 600 YLEN 600 ZLEN 600
+    POS E 0 N 0 U 0
+    !!CE = !curEq
+    NEW CYLI /AIOS-SUITE-T7-RG-CY$!idx
+    DIAM 300 HEIG 800
+    POS E 0 N 0 U 700
+  ENDDO
+ENDDO
+SAVEWORK 'AIOS suite T7 stress setup_rigid_attr: SITE /AIOS-SUITE-T7-RIGID with 320 EQUI x (BOX+CYLI)'
+$P SUITE-T7-STRESS-SETUP-RIGID-DONE
+ALPHA LOG END
