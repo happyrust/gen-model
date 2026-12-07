@@ -64,15 +64,48 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.1.14"),
-    (CompFilter::Backend, "后端", "0.1.62"),
-    (CompFilter::Stack, "stack 入口", "0.5.5"),
+    (CompFilter::DeployDash, "监控面板", "0.1.15"),
+    (CompFilter::Backend, "后端", "0.1.63"),
+    (CompFilter::Stack, "stack 入口", "0.5.6"),
     (CompFilter::Frontend, "前端", "0.2.14"),
     (CompFilter::PlantUi, "plant-ui", "0.1.20"),
     (CompFilter::RsServer, "rs-server", "0.2.0"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-07-r23",
+        date: "2026-12-07",
+        headline: "同库增量排队合并、控制面形式化屏障与 T5/T7 便携及 L2 压测套件验收",
+        tag: "20261207-0.1.63-r23",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+                version: "0.1.15 (Web 0.3.7)",
+                items: &[
+                    "桌面端与网页端「帮助 / 更新日志」基线与变更明细同步升级至 20261207-0.1.63-r23。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "后端 (aios-database / gen-model)",
+                version: "0.1.63",
+                items: &[
+                    "实现同 dbnum 排队增量事件合并与控制面屏障加固（5/5 BMC、TLA+ 与 effect_order_lock），并修复 aios-py 签名对齐。",
+                    "完善窗口根规划与级联目标/模型发布，合入 workspace-hack 编译加速与 OCC 清理，新增 T5/T7 便携与 L2 真机压测套件。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+                version: "0.5.6",
+                items: &[
+                    "stack 入口版本号升至 0.5.6，对齐 aios-database 0.1.63 与 deploy-dash 0.1.15 基线。",
+                ],
+            },
+        ],
+    },
     ChangelogRelease {
         id: "2026-12-06-r22",
         date: "2026-12-06",
@@ -509,8 +542,8 @@ mod tests {
         assert_eq!(LATEST_TARGETS.len(), 6);
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.62"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.5"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.63"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.6"));
     }
 
     #[test]
@@ -535,8 +568,8 @@ mod tests {
             }
         };
         driver.shutdown(false);
-        snap.stack_version = "0.5.5".to_string();
-        snap.backend_exe_note = "aios-database 0.1.62".to_string();
+        snap.stack_version = "0.5.6".to_string();
+        snap.backend_exe_note = "aios-database 0.1.63".to_string();
         for sv in &mut snap.services {
             match sv.svc {
                 Svc::Backend => sv.version.clear(),
@@ -549,8 +582,8 @@ mod tests {
             }
         }
 
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.5");
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.62");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.6");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.63");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::Frontend), "0.2.14");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::RsServer), "未启用");
 

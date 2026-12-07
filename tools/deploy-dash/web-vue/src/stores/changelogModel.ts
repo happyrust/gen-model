@@ -47,16 +47,49 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: '20261206-r22' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.14' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.62' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.5' },
+  { id: 'all', label: '全部组件', latestVersion: '20261207-r23' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.15' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.63' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.6' },
   { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
   { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.20' },
   { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.0' }
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-07-r23',
+    date: '2026-12-07',
+    headline: '同库增量排队合并、控制面形式化屏障与 T5/T7 便携及 L2 压测套件验收',
+    tag: '20261207-0.1.63-r23',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.1.15 (Web 0.3.7)',
+        items: [
+          '顶栏与页脚「帮助 / 更新日志」基线与变更明细同步升级至 `20261207-0.1.63-r23`。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database / gen-model)',
+        version: '0.1.63',
+        items: [
+          '实现同 `dbnum` 排队增量事件合并与控制面屏障加固（5/5 BMC、TLA+ 与 `effect_order_lock`），并修复 `aios-py` 签名对齐。',
+          '完善窗口根规划与级联目标/模型发布，合入 `aios-workspace-hack` 编译加速与 OCC 清理，新增 T5/T7 便携与 L2 真机压测套件。'
+        ]
+      },
+      {
+        comp: 'stack',
+        compLabel: '一键部署入口与打包工具 (stack.ps1 / stack.sh)',
+        version: '0.5.6',
+        items: [
+          '`stack` 入口版本号升至 `0.5.6`，对齐 `aios-database 0.1.63` 与 `deploy-dash 0.1.15` 基线。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-06-r22',
     date: '2026-12-06',
@@ -393,9 +426,9 @@ export function extractLiveBadges(st: StatusSnapshotLike | null | undefined): Li
   const stackVer = cleanVer(st?.stack?.version);
 
   const rows: Array<{ comp: Exclude<ChangelogCompId, 'all'>; label: string; current: string; latest: string }> = [
-    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.14' },
-    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.62' },
-    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.5' },
+    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.15' },
+    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.63' },
+    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.6' },
     { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.14' },
     { comp: 'plant-ui', label: 'plant-ui', current: st ? '随包内嵌' : '', latest: '0.1.20' },
     { comp: 'rs-server', label: 'rs-server', current: rsVer, latest: '0.2.0' }

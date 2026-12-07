@@ -1,3 +1,16 @@
+## 2026-12-07
+
+### 后端升至 0.1.63、部署面板/代理升至 0.1.15 (Web 0.3.7)、stack 升至 0.5.6（`20261207-0.1.63-r23`）
+
+- **后端 (`aios-database` 0.1.63 / `aios-server` 0.1.63)**：
+  - 同 dbnum 排队增量事件自动合并与控制面形式化屏障加固（完成 5/5 BMC 模型检验、`IncrementControlPlane.tla` 对齐及 `effect_order_lock` 任务表串行化，修复 `aios-py` `exec_api` 签名漂移）。
+  - 完善窗口根规划、级联目标收敛与模型服务发布路径，合入工作区 `aios-workspace-hack` 编译加速与 OCC 残留清理。
+  - 新增 `T5-ida-gaps6` / `T7-stress` 便携与 L2 真机压测验收套件（`ams8000-same-dbnum-queue-merge` 与 3 组 `ams8000-stress-*`）并加固后端校验器。
+- **部署面板与代理 (`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 0.1.15，`web-vue` 0.3.7)**：
+  - 桌面端与内嵌 Web 控制台更新日志及实时版本对照基线同步升级至 `20261207-0.1.63-r23`。
+- **部署入口 (`stack` 0.5.6)**：
+  - 对齐 `aios-database 0.1.63` 与 `deploy-dash 0.1.15` 发布基线，更新版本号至 `0.5.6`。
+
 ## 2026-12-06
 
 ### 后端升至 0.1.62、部署面板/代理升至 0.1.14 (Web 0.3.6)、stack 升至 0.5.5（`20261206-0.1.62-r22`）

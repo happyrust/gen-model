@@ -1,6 +1,6 @@
 {
   "name": "deploy-dash-web-vue",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
   "type": "module",
   "description": "AIOS 部署面板内嵌网页（Vue 3 + Pinia + Vite，构建成单个 HTML）。方案见 specs/048-deploy-dash-vue/plan.md",
