@@ -168,13 +168,14 @@ fn main() {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=src");
     emit_git_rerun_hints(&manifest_dir);
     println!("cargo:rerun-if-env-changed=AIOS_BUILD_ID");
     println!("cargo:rerun-if-env-changed=AIOS_BUILD_EPOCH");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 
     let version = env::var("CARGO_PKG_VERSION").expect("Cargo sets CARGO_PKG_VERSION");
+    let target = env::var("TARGET").unwrap_or_else(|_| "unknown".into());
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "unknown".into());
     let git_commit = command_stdout("git", &["rev-parse", "--short=12", "HEAD"])
         .unwrap_or_else(|| "unknown".into());
     let git_dirty = command_stdout("git", &["status", "--porcelain", "--untracked-files=no"])
@@ -184,10 +185,16 @@ fn main() {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock is before Unix epoch")
-                .as_secs()
+            if profile == "release" {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("system clock is before Unix epoch")
+                    .as_secs()
+            } else {
+                command_stdout("git", &["log", "-1", "--format=%ct"])
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0)
+            }
         });
     let build_id = env::var("AIOS_BUILD_ID")
         .ok()
@@ -198,8 +205,6 @@ fn main() {
                 if git_dirty { ".dirty" } else { "" }
             )
         });
-    let target = env::var("TARGET").unwrap_or_else(|_| "unknown".into());
-    let profile = env::var("PROFILE").unwrap_or_else(|_| "unknown".into());
     let rustc = command_stdout("rustc", &["--version"]).unwrap_or_else(|| "unknown".into());
     let (e3d_model_version, e3d_model_build_id) =
         vendor_identity("e3d-model", "E3D_MODEL_VENDOR_DIR");
