@@ -408,6 +408,7 @@ impl IncrementHost {
         end_sesno: i32,
         end_sesno_time: Option<String>,
     ) -> AbsorbedQueuedMeta {
+        let _activation = self.epoch_activation_guard();
         self.run_ordered(|| self.plane.record_frozen_end(dbnum, end_sesno, end_sesno_time))
     }
 
