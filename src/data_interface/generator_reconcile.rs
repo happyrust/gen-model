@@ -27,24 +27,7 @@ pub fn current_generator() -> &'static str {
 /// 水位行上的库级生成器落款：`dbnum → model_generator`。只选两列、不经水位镜像（镜像行没有这一格，读一次表就够）；
 /// 盖过模型水位的库才有意义，没盖过的不收。
 pub(crate) async fn stamped_generators() -> anyhow::Result<BTreeMap<u32, Option<String>>> {
-    #[derive(serde::Deserialize)]
-    struct Row {
-        dbnum: u32,
-        #[serde(default)]
-        model_generator: Option<String>,
-    }
-    let mut response = aios_core::SUL_DB
-        .query(
-            "SELECT dbnum, model_generator FROM dbnum_watermark \
-             WHERE dbnum != NONE AND model_sesno != NONE AND model_sesno > 0;",
-        )
-        .await?
-        .check()?;
-    let rows: Vec<Row> = response.take(0)?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.dbnum, row.model_generator))
-        .collect())
+    aios_increment::dbnum_state::stamped_generators_on(&aios_core::SUL_DB).await
 }
 
 /// 一次运行期核对的回执（`/health.generator_reconcile`，与 `catalogue_reconcile` 同款）。
@@ -221,8 +204,8 @@ mod tests {
             assert!(!production.contains(forbidden), "{forbidden}");
         }
         assert!(
-            production.contains("SELECT dbnum, model_generator FROM dbnum_watermark"),
-            "落款只读两列"
+            production.contains("stamped_generators_on("),
+            "落款读取委派给 dbnum_state"
         );
     }
 }

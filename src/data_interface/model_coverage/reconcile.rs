@@ -13,7 +13,7 @@ use crate::data_interface::increment_host::{
 use crate::data_interface::reverse_reference::CatalogueCascadeReportExt;
 use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
 /// 每个设计库的库级目录落款（`dbnum_watermark.model_catalogue_sessions`，ADR-079）：
@@ -22,37 +22,10 @@ use surrealdb::{Surreal, engine::any::Any};
 pub(crate) async fn library_catalogue_stamps_on(
     db: &Surreal<Any>,
 ) -> anyhow::Result<BTreeMap<u32, BTreeMap<u32, u32>>> {
-    #[derive(Debug, Deserialize)]
-    struct Row {
-        dbnum: u32,
-        #[serde(default)]
-        model_catalogue_sessions:
-            Option<Vec<crate::data_interface::dbnum_state::CatalogueStampRow>>,
-    }
     let started = Instant::now();
-    let mut response = db
-        .query(
-            "SELECT dbnum, model_catalogue_sessions FROM dbnum_watermark \
-             WHERE model_catalogue_sessions != NONE AND array::len(model_catalogue_sessions) > 0;",
-        )
-        .await?
-        .check()?;
+    let result = aios_increment::dbnum_state::library_catalogue_stamps_on(db).await;
     crate::data_interface::model_concurrency::record_surreal_read(started.elapsed());
-    let mut out: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
-    for row in response.take::<Vec<Row>>(0)? {
-        let stamps = row.model_catalogue_sessions.unwrap_or_default();
-        if stamps.is_empty() {
-            continue;
-        }
-        let entry = out.entry(row.dbnum).or_default();
-        for stamp in stamps {
-            entry
-                .entry(stamp.dbnum)
-                .and_modify(|kept| *kept = (*kept).min(stamp.session))
-                .or_insert(stamp.session);
-        }
-    }
-    Ok(out)
+    result
 }
 
 /// 已发布的模型落在哪一版目录上：`CATA dbnum → 记在案的最旧会话`（纯函数，输入是各库的落款）。
