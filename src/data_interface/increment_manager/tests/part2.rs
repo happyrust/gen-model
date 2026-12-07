@@ -125,7 +125,7 @@ fn prefetch_changed_file_reuses_stamp_cached_basic_info_without_reopening_unchan
     .expect("zero-length file still yields FetchedChangedFile");
     assert_eq!(parse_calls.get(), 4);
     assert!(zeroed.info.is_none());
-    assert!(!super::super::CANDIDATE_BASIC_INFO_CACHE.contains_key(&crate::data_interface::project_paths::path_key(&path)));
+    assert!(!crate::data_interface::candidate_probe::has_cached_header(&path));
 }
 
 #[tokio::test]
@@ -178,9 +178,7 @@ async fn resolve_changed_file_and_dir_sweep_never_skip_disk_open_for_in_scope_or
     );
     assert!(truncated.info.is_none());
     assert!(truncated.sesno.is_err());
-    assert!(!super::super::CANDIDATE_BASIC_INFO_CACHE.contains_key(
-        &crate::data_interface::project_paths::path_key(&desi_path)
-    ));
+    assert!(!crate::data_interface::candidate_probe::has_cached_header(&desi_path));
 }
 
 #[test]

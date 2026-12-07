@@ -27,7 +27,6 @@ use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, Modif
 
 // 其他依赖导入
 use tokio::fs::create_dir_all;
-use walkdir::WalkDir;
 
 // 本地模块导入
 use crate::data_interface::increment_host::{
@@ -766,14 +765,8 @@ pub(crate) fn try_parse_db_basic_info(path: &std::path::Path) -> Option<DbBasicI
     DbBasicInfo::read(path)
 }
 
-pub(crate) const MAX_CANDIDATE_BASIC_INFO_CACHE_ENTRIES: usize = 8192;
-
-pub(crate) static CANDIDATE_BASIC_INFO_CACHE: std::sync::LazyLock<
-    dashmap::DashMap<String, (u64, std::time::SystemTime, DbBasicInfo)>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
 pub(crate) fn clear_candidate_basic_info_cache() {
-    CANDIDATE_BASIC_INFO_CACHE.clear();
+    crate::data_interface::candidate_probe::clear();
 }
 
 pub(crate) fn record_candidate_basic_info(
@@ -782,18 +775,7 @@ pub(crate) fn record_candidate_basic_info(
     modified: Option<std::time::SystemTime>,
     info: Option<&DbBasicInfo>,
 ) {
-    let key = crate::data_interface::project_paths::path_key(path);
-    if file_size > 0
-        && let Some(modified) = modified
-        && let Some(info) = info
-    {
-        if CANDIDATE_BASIC_INFO_CACHE.len() >= MAX_CANDIDATE_BASIC_INFO_CACHE_ENTRIES {
-            CANDIDATE_BASIC_INFO_CACHE.clear();
-        }
-        CANDIDATE_BASIC_INFO_CACHE.insert(key, (file_size, modified, info.clone()));
-    } else {
-        CANDIDATE_BASIC_INFO_CACHE.remove(&key);
-    }
+    crate::data_interface::candidate_probe::record_basic_info(path, file_size, modified, info);
 }
 
 pub(crate) fn cached_db_basic_info_with<F>(
@@ -805,22 +787,12 @@ pub(crate) fn cached_db_basic_info_with<F>(
 where
     F: FnOnce(&Path) -> Option<DbBasicInfo>,
 {
-    let key = crate::data_interface::project_paths::path_key(path);
-    if file_size > 0
-        && let Some(modified) = modified
-    {
-        if let Some(hit) = CANDIDATE_BASIC_INFO_CACHE.get(&key)
-            && hit.0 == file_size
-            && hit.1 == modified
-        {
-            return Some(hit.2.clone());
-        }
-        let parsed = parse_header(path);
-        record_candidate_basic_info(path, file_size, Some(modified), parsed.as_ref());
-        return parsed;
-    }
-    CANDIDATE_BASIC_INFO_CACHE.remove(&key);
-    parse_header(path)
+    crate::data_interface::candidate_probe::cached_basic_info_with(
+        path,
+        file_size,
+        modified,
+        parse_header,
+    )
 }
 
 #[derive(Debug)]
@@ -864,8 +836,7 @@ where
         Err(err) => {
             let fresh_info = parse_basic_info(path);
             if fresh_info.is_none() {
-                CANDIDATE_BASIC_INFO_CACHE
-                    .remove(&crate::data_interface::project_paths::path_key(path));
+                crate::data_interface::candidate_probe::invalidate(path);
             }
             RefreshedHeaderAndSesno {
                 info: fresh_info,
@@ -933,7 +904,7 @@ where
     F: FnOnce(&Path) -> Option<DbBasicInfo>,
 {
     let Ok(meta) = fs::metadata(&path) else {
-        CANDIDATE_BASIC_INFO_CACHE.remove(&crate::data_interface::project_paths::path_key(&path));
+        crate::data_interface::candidate_probe::invalidate(&path);
         return Some(FetchedChangedFile {
             path,
             file_size: 0,
@@ -1283,26 +1254,15 @@ pub(crate) async fn collect_dir_sweep_facts(
         if take_test_dir_sweep_panic(&dirs) {
             panic!("injected blocking dir enumeration panic for test");
         }
-        dirs.into_iter()
-            .map(|watch_dir| {
+        crate::data_interface::candidate_probe::enumerate_candidate_dirs_with(
+            &dirs,
+            INGEST_MAX_DEPTH,
+            |path| is_candidate_db_file(path),
+        )
+            .into_iter()
+            .map(|enum_dir| {
                 let mut candidates = Vec::new();
-                let mut walk_errors = Vec::new();
-                for entry in WalkDir::new(&watch_dir).max_depth(INGEST_MAX_DEPTH) {
-                    let dir_entry = match entry {
-                        Ok(entry) => entry,
-                        Err(error) => {
-                            walk_errors.push(format!("{error}"));
-                            continue;
-                        }
-                    };
-                    let file_type = dir_entry.file_type();
-                    let path = dir_entry.path();
-                    if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
-                        continue;
-                    }
-                    if !is_candidate_db_file(path) {
-                        continue;
-                    }
+                for path in enum_dir.paths {
                     let Some(file_name) = path
                         .file_stem()
                         .and_then(|stem| stem.to_str())
@@ -1315,7 +1275,7 @@ pub(crate) async fn collect_dir_sweep_facts(
                         continue;
                     };
                     candidates.push(SweepCandidate {
-                        path: path.to_path_buf(),
+                        path,
                         file_name,
                         file_size: 0,
                         modified_ms: None,
@@ -1323,9 +1283,9 @@ pub(crate) async fn collect_dir_sweep_facts(
                     });
                 }
                 DirSweepFacts {
-                    watch_dir,
+                    watch_dir: enum_dir.dir,
                     candidates,
-                    walk_errors,
+                    walk_errors: enum_dir.walk_errors,
                 }
             })
             .collect::<Vec<_>>()

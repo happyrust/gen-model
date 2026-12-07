@@ -7,16 +7,13 @@
 //! 在冻结点重扫、按 `dbnum` 复用 [`IncrementPipeline`]（水位只在其成功路径上
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use indexmap::IndexMap;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
-use walkdir::WalkDir;
 
 use aios_core::pdms_types::RefU64;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefnoEnum, SUL_DB};
@@ -476,13 +473,6 @@ pub(crate) struct BaselineNodeRow {
     pub(crate) name: String,
 }
 
-pub(crate) fn file_modified_rfc3339(meta: &std::fs::Metadata) -> Option<String> {
-    meta.modified().ok().map(|t| {
-        let dt: chrono::DateTime<chrono::Utc> = t.into();
-        dt.to_rfc3339()
-    })
-}
-
 pub(crate) use aios_increment::discovery::subset_selects;
 
 /// 一个会话在 E3D 里被写入的时刻（RFC3339，与 old-pdms-io `SessionPageData::get_dt`
@@ -599,154 +589,10 @@ pub(crate) fn sys_metadata_candidates<'a>(
     ordered.into_iter().map(|(_, cand)| cand).collect()
 }
 
-pub(crate) static CANDIDATE_HEADER_CACHE: Lazy<
-    DashMap<PathBuf, (u64, Option<std::time::SystemTime>, Option<DbBasicInfo>)>,
-> = Lazy::new(DashMap::new);
-
-pub(crate) static CANDIDATE_SESNO_CACHE: Lazy<DashMap<PathBuf, (u64, Option<std::time::SystemTime>, u32)>> =
-    Lazy::new(DashMap::new);
-
-pub(crate) struct CandidateHeaderProbe {
-    pub(crate) file_size: u64,
-    pub(crate) stamp: Option<(u64, Option<std::time::SystemTime>)>,
-    pub(crate) file_modified_at: Option<String>,
-    pub(crate) info: Option<DbBasicInfo>,
-    pub(crate) warning: Option<String>,
-    pub(crate) cache_hit: bool,
-}
-
-pub(crate) fn read_candidate_header_cached(path: &std::path::Path) -> CandidateHeaderProbe {
-    let metadata = path.metadata().ok();
-    if metadata.as_ref().is_some_and(|meta| meta.len() < 60) {
-        CANDIDATE_HEADER_CACHE.remove(path);
-        return CandidateHeaderProbe {
-            file_size: 0,
-            stamp: None,
-            file_modified_at: None,
-            info: None,
-            warning: None,
-            cache_hit: false,
-        };
-    }
-    let stamp = metadata
-        .as_ref()
-        .map(|meta| (meta.len(), meta.modified().ok()));
-    if let Some((len, modified)) = stamp
-        && let Some(hit) = CANDIDATE_HEADER_CACHE.get(path)
-        && hit.0 == len
-        && hit.1 == modified
-    {
-        let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
-        return match &hit.2 {
-            Some(info) => CandidateHeaderProbe {
-                file_size: len,
-                stamp,
-                file_modified_at,
-                info: Some(info.clone()),
-                warning: None,
-                cache_hit: true,
-            },
-            None => CandidateHeaderProbe {
-                file_size: 0,
-                stamp: None,
-                file_modified_at: None,
-                info: None,
-                warning: Some(format!(
-                    "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
-                    path.display()
-                )),
-                cache_hit: true,
-            },
-        };
-    }
-
-    let mut header = [0u8; 60];
-    let header_result = std::fs::File::open(path).and_then(|mut file| {
-        file.read_exact(&mut header)?;
-        Ok(())
-    });
-    if let Err(error) = header_result {
-        CANDIDATE_HEADER_CACHE.remove(path);
-        return CandidateHeaderProbe {
-            file_size: 0,
-            stamp: None,
-            file_modified_at: None,
-            info: None,
-            warning: Some(format!(
-                "跳过无法读取数据库头的文件 {}: {error}",
-                path.display()
-            )),
-            cache_hit: false,
-        };
-    }
-    let Some(info) = DbBasicInfo::from_header_bytes(&header) else {
-        if let Some((len, modified)) = stamp {
-            CANDIDATE_HEADER_CACHE.insert(path.to_path_buf(), (len, modified, None));
-        } else {
-            CANDIDATE_HEADER_CACHE.remove(path);
-        }
-        return CandidateHeaderProbe {
-            file_size: 0,
-            stamp: None,
-            file_modified_at: None,
-            info: None,
-            warning: Some(format!(
-                "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
-                path.display()
-            )),
-            cache_hit: false,
-        };
-    };
-    let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or_default();
-    let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
-    if let Some((len, modified)) = stamp {
-        CANDIDATE_HEADER_CACHE.insert(path.to_path_buf(), (len, modified, Some(info.clone())));
-    }
-    CandidateHeaderProbe {
-        file_size,
-        stamp,
-        file_modified_at,
-        info: Some(info),
-        warning: None,
-        cache_hit: false,
-    }
-}
-
-pub(crate) fn read_candidate_sesno_cached(
-    path: &std::path::Path,
-    hint_stamp: Option<(u64, Option<std::time::SystemTime>)>,
-) -> Result<(u32, bool), String> {
-    let stamp = hint_stamp.or_else(|| {
-        path.metadata()
-            .ok()
-            .map(|meta| (meta.len(), meta.modified().ok()))
-    });
-    if let Some((len, modified)) = stamp
-        && let Some(hit) = CANDIDATE_SESNO_CACHE.get(path)
-        && hit.0 == len
-        && hit.1 == modified
-    {
-        return Ok((hit.2, true));
-    }
-    let fresh_stamp = path
-        .metadata()
-        .ok()
-        .map(|meta| (meta.len(), meta.modified().ok()))
-        .or(stamp);
-    let sesno = match crate::data_interface::db_file_header::latest_sesno(path) {
-        Ok(sesno) => sesno,
-        Err(error) => {
-            CANDIDATE_SESNO_CACHE.remove(path);
-            return Err(format!("{error}"));
-        }
-    };
-    if let Some((len, modified)) = fresh_stamp {
-        CANDIDATE_SESNO_CACHE.insert(path.to_path_buf(), (len, modified, sesno));
-    } else {
-        CANDIDATE_SESNO_CACHE.remove(path);
-    }
-    Ok((sesno, false))
-}
+pub(crate) use crate::data_interface::candidate_probe::{
+    CandidateHeaderProbe, probe_header_cached as read_candidate_header_cached,
+    probe_sesno_cached as read_candidate_sesno_cached,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StartupRoomQueued {
@@ -1834,30 +1680,22 @@ impl AiosDBManager {
         let (walk_warnings, candidate_entries) = match tokio::task::spawn_blocking(move || {
             let mut walk_warnings = Vec::new();
             let mut entries = Vec::new();
-            for entry in dirs
-                .iter()
-                .flat_map(|dir| WalkDir::new(dir).max_depth(INGEST_MAX_DEPTH))
-            {
-                let dir_entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        walk_warnings.push(format!("遍历目录失败: {e}"));
+            for enum_dir in crate::data_interface::candidate_probe::enumerate_candidate_dirs_with(
+                &dirs,
+                INGEST_MAX_DEPTH,
+                |path| is_candidate_db_file(path),
+            ) {
+                for err in enum_dir.walk_errors {
+                    walk_warnings.push(format!("遍历目录失败: {err}"));
+                }
+                for path in enum_dir.paths {
+                    let Some(file_name) =
+                        path.file_name().and_then(|s| s.to_str()).map(str::to_owned)
+                    else {
                         continue;
-                    }
-                };
-                let file_type = dir_entry.file_type();
-                let path = dir_entry.path();
-                if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
-                    continue;
+                    };
+                    entries.push((path, file_name));
                 }
-                if !is_candidate_db_file(path) {
-                    continue;
-                }
-                let Some(file_name) = path.file_name().and_then(|s| s.to_str()).map(str::to_owned)
-                else {
-                    continue;
-                };
-                entries.push((path.to_path_buf(), file_name));
             }
             (walk_warnings, entries)
         })

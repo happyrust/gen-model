@@ -1486,9 +1486,8 @@ fn candidate_header_and_sesno_caches_hit_preserve_warnings_and_invalidate_on_sta
         bad.set_modified(clock).unwrap();
     }
     assert!(read_candidate_sesno_cached(&db_path, None).is_err());
-    assert!(CANDIDATE_SESNO_CACHE.get(&db_path).is_none());
+    assert!(!crate::data_interface::candidate_probe::has_cached_sesno(&db_path));
     for path in [&db_path, &bad60_path, &short_path, &missing_path] {
-        CANDIDATE_HEADER_CACHE.remove(path);
-        CANDIDATE_SESNO_CACHE.remove(path);
+        crate::data_interface::candidate_probe::invalidate(path);
     }
 }
