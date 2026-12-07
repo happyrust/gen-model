@@ -476,6 +476,7 @@ impl ModelRefreshPolicy {
                     set,
                     &visited_lists,
                     &watch_policy,
+                    crate::data_interface::batch_worker::active_data_window(),
                 )
                 .await
                 {
@@ -506,7 +507,12 @@ impl ModelRefreshPolicy {
                     let watch_policy = mgr.increment.watch_policy();
                     let _probe = crate::bench_probe::span("gen.cata_dependency_per_root");
                     match crate::model_domain::cata_dependency::persist_for_design_subtree(
-                        &project, dbnum, set, visited, &watch_policy,
+                        &project,
+                        dbnum,
+                        set,
+                        visited,
+                        &watch_policy,
+                        crate::data_interface::batch_worker::active_data_window(),
                     )
                     .await
                     {

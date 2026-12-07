@@ -984,6 +984,7 @@ fn remember_seeds(window: Option<(u32, i32)>, seeds: &BTreeSet<RefU64>) {
 
 /// 模型根发布前的入口：根的子树名单（e3d-model DFS `visited`）→ 从文件读属性 → seed → 入库。
 /// 只 warning 不拦发布（ADR-056 D1 的对偶：依赖块也不拦模型）。
+/// `window` 是调用方所在的数据窗口（dbnum、会话），不在窗口里就传 `None`。
 /// 本窗已经落过的 seed 不再解第二遍闭包（见 [`CataSeedMemo`]）：整根的 seed 都是老面孔时
 pub async fn persist_for_design_subtree(
     project: &str,
@@ -991,6 +992,7 @@ pub async fn persist_for_design_subtree(
     set: &std::sync::Arc<e3d_io::db_element::DbSet>,
     visited: &[e3d_io::refno::RefNo],
     watch_policy: &aios_increment::WatchPolicy,
+    window: Option<(u32, i32)>,
 ) -> anyhow::Result<CataDependencyReport> {
     let mut seeds = BTreeSet::new();
     for refno in visited {
@@ -999,7 +1001,6 @@ pub async fn persist_for_design_subtree(
             seeds.extend(seeds_from_attmap(element.att_map()));
         }
     }
-    let window = crate::data_interface::batch_worker::active_data_window();
     let fresh = unseen_seeds(window, &seeds);
     if fresh.is_empty() {
         return Ok(CataDependencyReport {
@@ -1020,6 +1021,7 @@ pub async fn persist_for_design_subtrees(
     set: &std::sync::Arc<e3d_io::db_element::DbSet>,
     visited_by_root: &[&[e3d_io::refno::RefNo]],
     watch_policy: &aios_increment::WatchPolicy,
+    window: Option<(u32, i32)>,
 ) -> anyhow::Result<CataDependencyReport> {
     let mut seeds = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -1036,7 +1038,6 @@ pub async fn persist_for_design_subtrees(
             }
         }
     }
-    let window = crate::data_interface::batch_worker::active_data_window();
     let batch_fresh = unseen_seeds(window, &seeds);
     if batch_fresh.is_empty() {
         return Ok(CataDependencyReport {
