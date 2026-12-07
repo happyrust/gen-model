@@ -337,6 +337,27 @@ pub(crate) struct FileCandidate {
     pub(crate) extract_parent: Option<PathBuf>,
 }
 
+/// 单库冻结批次执行输入请求。
+pub(crate) struct DbnumExecRequest<'a> {
+    pub(crate) env: TaskEnv<'a>,
+    pub(crate) project: &'a str,
+    pub(crate) cand: &'a FileCandidate,
+    pub(crate) previous_observed_sesno: i32,
+    pub(crate) session_budget: Option<usize>,
+    pub(crate) reinit_requested: bool,
+    pub(crate) progress: &'a Option<ManualUpdateProgress>,
+}
+
+/// 单库冻结批次执行结果汇总。
+pub(crate) struct DbnumExecOutcome {
+    pub(crate) batch: Option<DataBatchResult>,
+    pub(crate) unit_tasks: Vec<UnitTask>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) side_actions: Vec<ModelWorkItem>,
+    pub(crate) initialization:
+        Option<crate::data_interface::dbnum_initialize::InitializationOutcome>,
+}
+
 /// 对扫描所得的全部身份候选运行 watcher 的同一判重权威，并保留稳定路径清单。
 /// scope 分流只决定执行资格，不能把范围外 CATA 从身份冲突全集里删掉。
 pub(crate) fn duplicate_candidate_groups(
@@ -2891,20 +2912,35 @@ impl AiosDBManager {
         println!("dbnum={dbnum} 执行阶段: {line}");
     }
 
-    pub(crate) async fn execute_one_dbnum(
-        &self,
-        env: TaskEnv<'_>,
-        project: &str,
-        cand: &FileCandidate,
-        previous_observed_sesno: i32,
-        session_budget: Option<usize>,
-        reinit_requested: bool,
-        progress: &Option<ManualUpdateProgress>,
-        warnings: &mut Vec<String>,
-        side_actions: &mut Vec<ModelWorkItem>,
-        initialization: &mut Option<crate::data_interface::dbnum_initialize::InitializationOutcome>,
-    ) -> (Option<DataBatchResult>, Vec<UnitTask>) {
+    pub(crate) async fn execute_one_dbnum(&self, request: DbnumExecRequest<'_>) -> DbnumExecOutcome {
+        let DbnumExecRequest {
+            env,
+            project,
+            cand,
+            previous_observed_sesno,
+            session_budget,
+            reinit_requested,
+            progress,
+        } = request;
         let dbnum = cand.db_num;
+        let mut warnings: Vec<String> = Vec::new();
+        let mut side_actions: Vec<ModelWorkItem> = Vec::new();
+        let mut initialization: Option<
+            crate::data_interface::dbnum_initialize::InitializationOutcome,
+        > = None;
+        let finish = |batch: Option<DataBatchResult>,
+                      unit_tasks: Vec<UnitTask>,
+                      warnings: Vec<String>,
+                      side_actions: Vec<ModelWorkItem>,
+                      initialization: Option<
+            crate::data_interface::dbnum_initialize::InitializationOutcome,
+        >| DbnumExecOutcome {
+            batch,
+            unit_tasks,
+            warnings,
+            side_actions,
+            initialization,
+        };
         let obs = FileObservation {
             dbnum,
             project: project.to_string(),
@@ -2915,9 +2951,9 @@ impl AiosDBManager {
             file_latest_sesno: cand.file_latest_sesno,
             file_modified_at: cand.file_modified_at.clone(),
         };
-        let skipped = |message: String| -> (Option<DataBatchResult>, Vec<UnitTask>) {
-            (
-                Some(DataBatchResult {
+        let skipped = |message: String| -> DbnumExecOutcome {
+            DbnumExecOutcome {
+                batch: Some(DataBatchResult {
                     dbnum,
                     db_type: cand.db_type.clone(),
                     file_path: cand.path.display().to_string(),
@@ -2936,8 +2972,11 @@ impl AiosDBManager {
                     credential_advance: None,
                     model_base_sesno: None,
                 }),
-                Vec::new(),
-            )
+                unit_tasks: Vec::new(),
+                warnings: Vec::new(),
+                side_actions: Vec::new(),
+                initialization: None,
+            }
         };
 
         // 执行侧的复核：入队与执行之间隔着一整个队列，期间文件可能被换掉。判据与
@@ -2945,7 +2984,7 @@ impl AiosDBManager {
         let verdict = match dbnum_state::classify_scan_on(env.db, &obs).await {
             Ok(verdict) => verdict,
             Err(error) => {
-                return (
+                return finish(
                     Some(DataBatchResult {
                         dbnum,
                         db_type: cand.db_type.clone(),
@@ -2966,6 +3005,9 @@ impl AiosDBManager {
                         model_base_sesno: None,
                     }),
                     Vec::new(),
+                    warnings,
+                    side_actions,
+                    initialization,
                 );
             }
         };
@@ -3047,7 +3089,7 @@ impl AiosDBManager {
                     reinitialized = true;
                 }
                 Err(error) => {
-                    return (
+                    return finish(
                         Some(DataBatchResult {
                             dbnum,
                             db_type: cand.db_type.clone(),
@@ -3074,13 +3116,16 @@ impl AiosDBManager {
                             model_base_sesno: None,
                         }),
                         Vec::new(),
+                        warnings,
+                        side_actions,
+                        initialization,
                     );
                 }
             }
         }
         // 回退到一份没有任何会话的文件仍然需要完成清库，但清完没有基线或增量可收集。
         if reinitialized && cand.file_latest_sesno == 0 {
-            return (
+            return finish(
                 Some(DataBatchResult {
                     dbnum,
                     db_type: cand.db_type.clone(),
@@ -3103,6 +3148,9 @@ impl AiosDBManager {
                     model_base_sesno: None,
                 }),
                 Vec::new(),
+                warnings,
+                side_actions,
+                initialization,
             );
         }
 
@@ -3112,7 +3160,7 @@ impl AiosDBManager {
             match dbnum_has_any_pe_row_on(env.db, dbnum).await {
                 Ok(has_any_data) => has_any_data,
                 Err(error) => {
-                    return (
+                    return finish(
                         Some(DataBatchResult {
                             dbnum,
                             db_type: cand.db_type.clone(),
@@ -3133,6 +3181,9 @@ impl AiosDBManager {
                             model_base_sesno: None,
                         }),
                         Vec::new(),
+                        warnings,
+                        side_actions,
+                        initialization,
                     );
                 }
             }
@@ -3204,8 +3255,8 @@ impl AiosDBManager {
                         ),
                     };
                     warnings.extend(outcome.warnings.iter().cloned());
-                    *initialization = Some(outcome);
-                    (
+                    initialization = Some(outcome);
+                    finish(
                         Some(DataBatchResult {
                             dbnum,
                             db_type: cand.db_type.clone(),
@@ -3227,9 +3278,12 @@ impl AiosDBManager {
                             model_base_sesno: None,
                         }),
                         Vec::new(),
+                        warnings,
+                        side_actions,
+                        initialization,
                     )
                 }
-                Err(error) => (
+                Err(error) => finish(
                     Some(DataBatchResult {
                         dbnum,
                         db_type: cand.db_type.clone(),
@@ -3250,6 +3304,9 @@ impl AiosDBManager {
                         model_base_sesno: None,
                     }),
                     Vec::new(),
+                    warnings,
+                    side_actions,
+                    initialization,
                 ),
             };
         }
@@ -3270,9 +3327,11 @@ impl AiosDBManager {
             .await
         {
             Ok(Some(plan)) => plan,
-            Ok(None) => return (None, Vec::new()),
+            Ok(None) => {
+                return finish(None, Vec::new(), warnings, side_actions, initialization);
+            }
             Err(e) => {
-                return (
+                return finish(
                     Some(DataBatchResult {
                         dbnum,
                         db_type: cand.db_type.clone(),
@@ -3293,6 +3352,9 @@ impl AiosDBManager {
                         model_base_sesno: None,
                     }),
                     Vec::new(),
+                    warnings,
+                    side_actions,
+                    initialization,
                 );
             }
         };
@@ -3377,7 +3439,13 @@ impl AiosDBManager {
                         message: batch.message.clone(),
                     },
                 );
-                return (Some(batch), Vec::new());
+                return finish(
+                    Some(batch),
+                    Vec::new(),
+                    warnings,
+                    side_actions,
+                    initialization,
+                );
             }
         };
 
@@ -3509,7 +3577,7 @@ impl AiosDBManager {
                 message: batch.message.clone(),
             },
         );
-        (Some(batch), units)
+        finish(Some(batch), units, warnings, side_actions, initialization)
     }
 }
 

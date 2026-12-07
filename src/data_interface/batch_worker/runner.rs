@@ -29,7 +29,8 @@ use super::{
     SCOPE_DIRTY, WORKER_BEAT, WORKER_LIVE, beat, execute_frozen_batch, failure_reason, idle_round,
     ledger_failure_sentence, progress_sink, refresh_candidate, render_batch_finished_line,
     render_batch_steps_line, render_failure_reason_lines, rescan_for_phase_or_scope,
-    schedule_frozen_source_replacement, set_active_task_stage, whole_library_model_only,
+    schedule_frozen_source_replacement, set_active_task_stage, update_active_end_sesno,
+    update_active_frozen_source_token, whole_library_model_only,
 };
 
 pub(crate) struct WorkerLiveGuard;
@@ -471,13 +472,13 @@ pub(crate) async fn run_one_batch(
 
     let progress = progress_sink(registry, &task_id);
     let mut warnings = Vec::new();
-    let active_context = ActiveDataTaskContext {
-        task_id: task_id.clone(),
-        dbnum: job.dbnum,
-        start_sesno: job.start_sesno,
-        end_sesno: Arc::new(AtomicI64::new(job.end_sesno as i64)),
-        frozen_source_token: Arc::new(std::sync::Mutex::new(job.frozen_source_token.clone())),
-    };
+    let active_context = ActiveDataTaskContext::new(
+        task_id.clone(),
+        job.dbnum,
+        job.start_sesno,
+        job.end_sesno,
+        job.frozen_source_token.clone(),
+    );
 
     // 冻结点重扫：排队行上那个右端只是入队时观察到的预期上界，真正要应用的窗口
     let mut observed_end_sesno = job.end_sesno;
@@ -511,13 +512,7 @@ pub(crate) async fn run_one_batch(
                         match frozen.commit_token_json() {
                             Ok(token) => {
                                 mgr.increment.record_frozen_source(job.dbnum, true, token.clone());
-                                let _ = ACTIVE_DATA_TASK.try_with(|context| {
-                                    *context
-                                        .frozen_source_token
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                        Some(token);
-                                });
+                                update_active_frozen_source_token(Some(token));
                             }
                             Err(error) => {
                                 return DataBatchTaskResult {
@@ -540,11 +535,7 @@ pub(crate) async fn run_one_batch(
                         }
                     }
                     observed_end_sesno = cand.file_latest_sesno;
-                    let _ = ACTIVE_DATA_TASK.try_with(|context| {
-                        context
-                            .end_sesno
-                            .store(cand.file_latest_sesno as i64, Ordering::Relaxed);
-                    });
+                    update_active_end_sesno(cand.file_latest_sesno);
                     // 序号与时刻一起回写：冻结改了右端，入队时那个时刻立刻就是错的
                     // （plant-ui ADR-0019）。读一页会话页，读不到就让那一格空着。
                     let end_sesno_time = crate::data_interface::manual_update::session_time_rfc3339(

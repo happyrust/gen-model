@@ -2008,28 +2008,26 @@ pub(crate) async fn execute_frozen_batch_body(
     progress: &Option<ManualUpdateProgress>,
     warnings: &mut Vec<String>,
 ) -> DataBatchTaskResult {
-    let mut side_actions: Vec<ModelWorkItem> = Vec::new();
-    // 初始化双 lane 编排（ADR-077）的回执：模型已在 `execute_one_dbnum` 里随属性面一起直写，
-    // 收尾一笔已盖两枚水位、收了写入标记。`Some` 时本函数把它的逐根回执并进 `units`，
-    // 收尾段（`execute_frozen_batch`）按 `initialization_closed_task` 跳过自己那一笔。
-    let mut initialization: Option<crate::data_interface::dbnum_initialize::InitializationOutcome> =
-        None;
-    let (batch, mut new_units) = {
+    let crate::data_interface::manual_update::DbnumExecOutcome {
+        batch,
+        unit_tasks: mut new_units,
+        warnings: exec_warnings,
+        side_actions,
+        mut initialization,
+    } = {
         let _data_write = mgr.increment.begin_data_write(job.dbnum);
-        mgr.execute_one_dbnum(
+        mgr.execute_one_dbnum(crate::data_interface::manual_update::DbnumExecRequest {
             env,
-            &job.project,
-            &cand,
-            job.previous_observed_sesno,
-            effective_window_session_budget(job.dbnum, job.epoch_id),
-            job.reinit_requested || job.intent == BatchIntent::Reinitialize,
+            project: &job.project,
+            cand: &cand,
+            previous_observed_sesno: job.previous_observed_sesno,
+            session_budget: effective_window_session_budget(job.dbnum, job.epoch_id),
+            reinit_requested: job.reinit_requested || job.intent == BatchIntent::Reinitialize,
             progress,
-            warnings,
-            &mut side_actions,
-            &mut initialization,
-        )
+        })
         .await
     };
+    warnings.extend(exec_warnings);
     let applied = batch
         .as_ref()
         .is_some_and(|b| b.status == BatchStatus::Applied);

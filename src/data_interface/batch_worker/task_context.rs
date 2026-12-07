@@ -32,11 +32,46 @@ pub(crate) const DEPENDENCY_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 pub(crate) struct ActiveDataTaskContext {
-    pub(crate) task_id: String,
-    pub(crate) dbnum: u32,
-    pub(crate) start_sesno: i32,
-    pub(crate) end_sesno: Arc<AtomicI64>,
-    pub(crate) frozen_source_token: Arc<std::sync::Mutex<Option<String>>>,
+    task_id: String,
+    dbnum: u32,
+    start_sesno: i32,
+    end_sesno: Arc<AtomicI64>,
+    frozen_source_token: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl ActiveDataTaskContext {
+    pub(crate) fn new(
+        task_id: String,
+        dbnum: u32,
+        start_sesno: i32,
+        end_sesno: i32,
+        frozen_source_token: Option<String>,
+    ) -> Self {
+        Self {
+            task_id,
+            dbnum,
+            start_sesno,
+            end_sesno: Arc::new(AtomicI64::new(end_sesno as i64)),
+            frozen_source_token: Arc::new(std::sync::Mutex::new(frozen_source_token)),
+        }
+    }
+}
+
+pub(crate) fn update_active_frozen_source_token(token: Option<String>) {
+    let _ = ACTIVE_DATA_TASK.try_with(|context| {
+        *context
+            .frozen_source_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = token;
+    });
+}
+
+pub(crate) fn update_active_end_sesno(end_sesno: i32) {
+    let _ = ACTIVE_DATA_TASK.try_with(|context| {
+        context
+            .end_sesno
+            .store(end_sesno as i64, Ordering::Relaxed);
+    });
 }
 
 tokio::task_local! {
