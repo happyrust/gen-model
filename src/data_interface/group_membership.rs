@@ -183,12 +183,21 @@ pub fn resolved_members_with_rules(
     parent: RefU64,
     scope: Option<&dyn ScoselScope>,
 ) -> anyhow::Result<GroupMembers> {
+    resolved_members_with_policy(store, parent, scope, crate::options::group_scosel())
+}
+
+pub(crate) fn resolved_members_with_policy(
+    store: &dyn TreeStore,
+    parent: RefU64,
+    scope: Option<&dyn ScoselScope>,
+    scosel_enabled: bool,
+) -> anyhow::Result<GroupMembers> {
     let mut out = resolved_members_on(store, parent)?;
     // 判据 1 / 2：没有求值域、或开关关着，一个字节都不多读。
     let Some(scope) = scope else {
         return Ok(out);
     };
-    if !crate::options::group_scosel() {
+    if !scosel_enabled {
         return Ok(out);
     }
     // 判据 3：没有 SCOSEL 就不是规则组。空数组（len=0 的 hunk）同样是「没有规则」——
@@ -328,6 +337,15 @@ impl GroupIndex {
         worlds: &[RefU64],
         scope: Option<&dyn ScoselScope>,
     ) -> anyhow::Result<Self> {
+        Self::build_with_policy(store, worlds, scope, crate::options::group_scosel())
+    }
+
+    pub(crate) fn build_with_policy(
+        store: &dyn TreeStore,
+        worlds: &[RefU64],
+        scope: Option<&dyn ScoselScope>,
+        scosel_enabled: bool,
+    ) -> anyhow::Result<Self> {
         let mut index = Self::default();
         let mut stack = Vec::new();
         for &world in worlds {
@@ -343,7 +361,7 @@ impl GroupIndex {
             if !visited.insert(group) {
                 continue;
             }
-            for member in resolved_members_with_rules(store, group, scope)?.members {
+            for member in resolved_members_with_policy(store, group, scope, scosel_enabled)?.members {
                 let element = member.element();
                 if member.is_rule() {
                     // 规则行没有 GPITEM。`via` 留空，靠 `rule` 与「没被收录」区分。
@@ -405,10 +423,19 @@ pub fn expand_group_with_rules_on(
     group: RefU64,
     scope: Option<&dyn ScoselScope>,
 ) -> anyhow::Result<GroupScope> {
+    expand_group_with_policy(store, group, scope, crate::options::group_scosel())
+}
+
+pub(crate) fn expand_group_with_policy(
+    store: &dyn TreeStore,
+    group: RefU64,
+    scope: Option<&dyn ScoselScope>,
+    scosel_enabled: bool,
+) -> anyhow::Result<GroupScope> {
     let mut scope_out = GroupScope::default();
     let mut expanded = HashSet::from([group]);
     let mut seen = HashSet::new();
-    let top = resolved_members_with_rules(store, group, scope)?;
+    let top = resolved_members_with_policy(store, group, scope, scosel_enabled)?;
     scope_out.unresolved.extend(top.unresolved);
     let mut stack = vec![top.members.into_iter()];
     while let Some(level) = stack.last_mut() {
@@ -419,7 +446,7 @@ pub fn expand_group_with_rules_on(
         let element = member.element();
         if is_group_noun(&noun_of(store, element)?) {
             if expanded.insert(element) {
-                let nested = resolved_members_with_rules(store, element, scope)?;
+                let nested = resolved_members_with_policy(store, element, scope, scosel_enabled)?;
                 scope_out.unresolved.extend(nested.unresolved);
                 stack.push(nested.members.into_iter());
             }
@@ -832,10 +859,9 @@ mod tests {
         let mut store = sample();
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
-        let _off = crate::options::GroupScoselOverride::set(false);
         assert_eq!(
-            resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap(),
-            resolved_members_with_rules(&store, r(2, 11), None).unwrap(),
+            resolved_members_with_policy(&store, r(2, 11), Some(&scope), false).unwrap(),
+            resolved_members_with_policy(&store, r(2, 11), None, false).unwrap(),
             "开关关着时结果必须与 scope=None 相同"
         );
     }
@@ -844,9 +870,8 @@ mod tests {
     fn a_set_without_scosel_gets_no_rule_member_even_with_the_switch_on() {
         let store = sample();
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
-        let _on = crate::options::GroupScoselOverride::set(true);
         assert_eq!(
-            resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap(),
+            resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap(),
             resolved_members_on(&store, r(2, 11)).unwrap(),
             "没有 SCOSEL 的分组不该凭空多出规则成员"
         );
@@ -857,8 +882,7 @@ mod tests {
         let mut store = sample();
         store.scosel(r(2, 11), &[]);
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]);
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(resolved, resolved_members_on(&store, r(2, 11)).unwrap());
         assert!(resolved.unresolved.is_empty(), "空规则组不该产生坏槽");
     }
@@ -870,8 +894,7 @@ mod tests {
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
         let scope = RuleScope::default()
             .with_text("AREA01PIPE", &[r(1, 3), r(1, 4)]).with_noun(ZONE_HASH, &[r(1, 3), r(1, 4)]);
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(
             resolved.members,
             vec![
@@ -889,8 +912,7 @@ mod tests {
         let mut store = sample();
         store.scosel(r(2, 11), &[9, 9, 9]);
         let scope = RuleScope::default();
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(resolved.members, resolved_members_on(&store, r(2, 11)).unwrap().members);
         assert_eq!(
             resolved
@@ -923,8 +945,7 @@ mod tests {
         words[0] = words.len() as i32;
         store.scosel(r(2, 11), &words);
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert!(
             resolved
                 .members
@@ -951,8 +972,7 @@ mod tests {
         store.add(r(2, 11), "GPSET", &[]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01HVAC"));
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert!(resolved.members.is_empty(), "{:?}", resolved.members);
         assert_eq!(
             resolved
@@ -964,7 +984,7 @@ mod tests {
             "规则没坏、只是没命中：必须出 scosel_no_match，不能静默"
         );
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(resolved.members.len(), 1, "{:?}", resolved.members);
         assert!(resolved.unresolved.is_empty(), "{:?}", resolved.unresolved);
 
@@ -976,7 +996,7 @@ mod tests {
             .expect("夹具里应有 DESC hash");
         bad[desc_at] = e3d_attlib::db1_hash("NAME") as i32;
         store.scosel(r(2, 11), &bad);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(
             resolved
                 .unresolved
@@ -993,8 +1013,7 @@ mod tests {
         let mut store = sample();
         store.add(r(2, 11), "GPSET", &[]);
         let scope = RuleScope::default();
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert!(resolved.members.is_empty());
         assert_eq!(
             resolved
@@ -1006,7 +1025,7 @@ mod tests {
             "空分组必须出 group_empty，不能 0 节点 + 0 槽"
         );
         store.scosel(r(2, 11), &[]);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(
             resolved
                 .unresolved
@@ -1018,7 +1037,7 @@ mod tests {
         let mut bad = sample();
         bad.add(r(2, 11), "GPSET", &[r(2, 20)]);
         bad.item(r(2, 20), None);
-        let resolved = resolved_members_with_rules(&bad, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&bad, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(
             resolved
                 .unresolved
@@ -1028,9 +1047,7 @@ mod tests {
             vec!["gpref_missing"],
             "坏 GPREF 槽本身就是「为什么没有成员」，不再叠 group_empty"
         );
-        drop(_on);
-        let _off = crate::options::GroupScoselOverride::set(false);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), false).unwrap();
         assert!(resolved.unresolved.is_empty(), "{:?}", resolved.unresolved);
     }
 
@@ -1048,8 +1065,7 @@ mod tests {
         store.item(r(2, 21), Some(r(9, 5)));
         store.item(r(2, 22), Some(r(1, 999)));
         let scope = RuleScope::default();
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(
             resolved
                 .unresolved
@@ -1074,8 +1090,7 @@ mod tests {
         store.add(r(2, 11), "GPSET", &[]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let expanded = expand_group_with_rules_on(&store, r(2, 10), Some(&scope)).unwrap();
+        let expanded = expand_group_with_policy(&store, r(2, 10), Some(&scope), true).unwrap();
         assert_eq!(expanded.members, vec![r(1, 3)], "规则命中的 ZONE 必须进 GroupScope.members，生成与记录才有范围");
         assert!(expanded.unresolved.is_empty());
     }
@@ -1087,9 +1102,8 @@ mod tests {
         store.add(r(2, 11), "GPSET", &[]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
-        let _off = crate::options::GroupScoselOverride::set(false);
         assert_eq!(
-            expand_group_with_rules_on(&store, r(2, 10), Some(&scope)).unwrap(),
+            expand_group_with_policy(&store, r(2, 10), Some(&scope), false).unwrap(),
             expand_group_on(&store, r(2, 10)).unwrap(),
             "开关关着时展开必须与存储视图逐字相同"
         );
@@ -1114,8 +1128,7 @@ mod tests {
         store.add(r(2, 11), "GPSET", &[r(2, 13)]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let index = GroupIndex::build_with_scope(&store, &[r(1, 1), r(2, 1)], Some(&scope)).unwrap();
+        let index = GroupIndex::build_with_policy(&store, &[r(1, 1), r(2, 1)], Some(&scope), true).unwrap();
         assert_eq!(
             index.parents_of(r(1, 4)),
             &[SecondaryParent { group: r(2, 11), group_noun: GROUP_SET_NOUN.to_string(), via: Some(r(2, 13)), rule: false, }],
@@ -1133,8 +1146,7 @@ mod tests {
         store.add(r(2, 11), "GPSET", &[r(2, 13)]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
-        let _off = crate::options::GroupScoselOverride::set(false);
-        let index = GroupIndex::build_with_scope(&store, &[r(1, 1), r(2, 1)], Some(&scope)).unwrap();
+        let index = GroupIndex::build_with_policy(&store, &[r(1, 1), r(2, 1)], Some(&scope), false).unwrap();
         assert!(index.parents_of(r(1, 3)).is_empty(), "开关关着时规则命中不进反查表");
         assert_eq!(
             index.parents_of(r(1, 4)),
@@ -1149,8 +1161,7 @@ mod tests {
         store.add(r(2, 11), "GPSET", &[]);
         store.scosel_non_array(r(2, 11));
         let scope = RuleScope::default();
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert!(resolved.members.is_empty());
         assert_eq!(
             resolved
@@ -1170,8 +1181,7 @@ mod tests {
         store.add(r(2, 11), "GPSET", &[r(2, 12)]);
         store.scosel(r(2, 11), &zone_rule_words("AREA01PIPE"));
         let scope = RuleScope::default().with_text("AREA01PIPE", &[r(1, 3)]).with_noun(ZONE_HASH, &[r(1, 3)]);
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(
             resolved.members,
             vec![ResolvedMember::Reference { via: r(2, 12), target: r(1, 3), noun: 0, }],
@@ -1188,8 +1198,7 @@ mod tests {
         store.add(r(2, 11), "GPSET", &[]);
         store.scosel(r(2, 11), &empty_rules_words);
         let scope = RuleScope::default();
-        let _on = crate::options::GroupScoselOverride::set(true);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert!(resolved.members.is_empty());
         assert_eq!(
             resolved
@@ -1203,7 +1212,7 @@ mod tests {
 
         // 有存储成员时，decoded.rules 为空既不报 group_empty 也不报 scosel_no_match。
         store.add(r(2, 11), "GPSET", &[r(2, 12)]);
-        let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&store, r(2, 11), Some(&scope), true).unwrap();
         assert_eq!(resolved.members.len(), 1);
         assert!(resolved.unresolved.is_empty(), "有存储成员且 decoded.rules 为空不应出任何坏槽：{:?}", resolved.unresolved);
     }

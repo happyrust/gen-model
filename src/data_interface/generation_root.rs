@@ -178,11 +178,23 @@ fn normal_root(root: RefnoEnum, node: &GenerationNode) -> GenerationRoot {
     }
 }
 
-/// T2b / Core3D R9：字典判 point 容器、core 位表却**明确**判显著的 noun，开关
-fn significant_point_container_is_its_own_root(noun: &str, significant_bit: impl Fn(&str) -> Option<bool>) -> bool {
-    crate::options::model_significant_over_point()
+fn significant_point_container_is_its_own_root_with(
+    noun: &str,
+    significant_over_point: bool,
+    significant_bit: impl Fn(&str) -> Option<bool>,
+) -> bool {
+    significant_over_point
         && is_loop_container_noun(noun)
         && significant_bit(noun) == Some(true)
+}
+
+/// T2b / Core3D R9：字典判 point 容器、core 位表却**明确**判显著的 noun，开关
+fn significant_point_container_is_its_own_root(noun: &str, significant_bit: impl Fn(&str) -> Option<bool>) -> bool {
+    significant_point_container_is_its_own_root_with(
+        noun,
+        crate::options::model_significant_over_point(),
+        significant_bit,
+    )
 }
 
 /// Resolve a changed element:
@@ -192,13 +204,31 @@ pub fn resolve_element_generation_root(
     unit_types: &[String],
     lookup: impl FnMut(RefnoEnum) -> Option<GenerationNode>,
 ) -> Option<GenerationRoot> {
+    resolve_element_generation_root_with_significant_over_point(
+        refno,
+        unit_types,
+        crate::options::model_significant_over_point(),
+        lookup,
+    )
+}
+
+pub(crate) fn resolve_element_generation_root_with_significant_over_point(
+    refno: RefnoEnum,
+    unit_types: &[String],
+    significant_over_point: bool,
+    lookup: impl FnMut(RefnoEnum) -> Option<GenerationNode>,
+) -> Option<GenerationRoot> {
     let chain = collect_chain(refno, lookup)?;
     if let Some(root) = delivery_root(&chain, unit_types) {
         return Some(root);
     }
 
     let (self_refno, self_node) = chain.first()?;
-    if significant_point_container_is_its_own_root(&self_node.noun, core_significant_bit) {
+    if significant_point_container_is_its_own_root_with(
+        &self_node.noun,
+        significant_over_point,
+        core_significant_bit,
+    ) {
         return Some(normal_root(*self_refno, self_node));
     }
     if is_coarse_hierarchy_noun(&self_node.noun) {
@@ -1294,19 +1324,24 @@ mod tests {
                 },
             ),
         ]);
-        {
-            let _override = crate::options::SignificantOverPointOverride::set(false);
-            assert!(
-                resolve_element_generation_root(r(1), &[], |id| nodes.get(&id).cloned()).is_none(),
-                "the compatibility-off path keeps point containers out of the root set"
-            );
-        }
-        {
-            let _override = crate::options::SignificantOverPointOverride::set(true);
-            let root = resolve_element_generation_root(r(1), &[], |id| nodes.get(&id).cloned())
-                .expect("the significant bit promotes AIDTEX");
-            assert_eq!((root.root, root.noun.as_str()), (r(1), "AIDTEX"));
-        }
+        assert!(
+            resolve_element_generation_root_with_significant_over_point(
+                r(1),
+                &[],
+                false,
+                |id| nodes.get(&id).cloned()
+            )
+            .is_none(),
+            "the compatibility-off path keeps point containers out of the root set"
+        );
+        let root = resolve_element_generation_root_with_significant_over_point(
+            r(1),
+            &[],
+            true,
+            |id| nodes.get(&id).cloned(),
+        )
+        .expect("the significant bit promotes AIDTEX");
+        assert_eq!((root.root, root.noun.as_str()), (r(1), "AIDTEX"));
     }
 
     fn owner_chain(nodes: &[(u32, Option<u32>, &str)]) -> HashMap<RefnoEnum, GenerationNode> {
@@ -1325,9 +1360,15 @@ mod tests {
         nodes: &HashMap<RefnoEnum, GenerationNode>,
         refno: RefnoEnum,
         unit_types: &[String],
+        significant_over_point: bool,
     ) -> Option<(RefnoEnum, String, GenerationRootKind)> {
-        resolve_element_generation_root(refno, unit_types, |id| nodes.get(&id).cloned())
-            .map(|root| (root.root, root.noun, root.kind))
+        resolve_element_generation_root_with_significant_over_point(
+            refno,
+            unit_types,
+            significant_over_point,
+            |id| nodes.get(&id).cloned(),
+        )
+        .map(|root| (root.root, root.noun, root.kind))
     }
 
     fn resolve_both_states(
@@ -1337,24 +1378,18 @@ mod tests {
         Option<(RefnoEnum, String, GenerationRootKind)>,
         Option<(RefnoEnum, String, GenerationRootKind)>,
     ) {
-        let off = {
-            let _off = crate::options::SignificantOverPointOverride::set(false);
-            resolve_in(nodes, refno, &[])
-        };
-        let on = {
-            let _on = crate::options::SignificantOverPointOverride::set(true);
-            resolve_in(nodes, refno, &[])
-        };
-        (off, on)
+        (
+            resolve_in(nodes, refno, &[], false),
+            resolve_in(nodes, refno, &[], true),
+        )
     }
 
     #[test]
     fn significant_bit_resolves_to_itself_and_to_nearest_significant_owner() {
-        let _on = crate::options::SignificantOverPointOverride::set(true);
         let aid = owner_chain(&[(1, Some(2), "AIDTEX"), (2, Some(3), "ZONE"), (3, None, "WORL"),]);
         assert_eq!(core_significant_bit("AIDTEX"), Some(true));
         assert_eq!(
-            resolve_in(&aid, r(1), &[]),
+            resolve_in(&aid, r(1), &[], true),
             Some((r(1), "AIDTEX".into(), GenerationRootKind::Normal)),
             "a core-significant point container is its own root"
         );
@@ -1362,12 +1397,12 @@ mod tests {
         assert_eq!(core_significant_bit("BOX"), Some(false));
         assert_eq!(core_significant_bit("EQUI"), Some(true));
         assert_eq!(
-            resolve_in(&equi, r(9), &[]),
+            resolve_in(&equi, r(9), &[], true),
             Some((r(8), "EQUI".into(), GenerationRootKind::Normal)),
             "a primitive rolls up to its nearest significant owner"
         );
         assert_eq!(
-            resolve_in(&equi, r(8), &[]),
+            resolve_in(&equi, r(8), &[], true),
             Some((r(8), "EQUI".into(), GenerationRootKind::Normal)),
             "SignificantOwner includes the element itself (R14)"
         );
@@ -1375,13 +1410,12 @@ mod tests {
 
     #[test]
     fn delivery_unit_outranks_the_significant_bit() {
-        let _on = crate::options::SignificantOverPointOverride::set(true);
         let nodes = owner_chain(&[(1, Some(8), "AIDTEX"), (9, Some(8), "NOZZ"), (8, Some(3), "EQUI"), (3, None, "ZONE"),]);
         let units = owned(&["EQUI"]);
-        assert_eq!(resolve_in(&nodes, r(1), &units), Some((r(8), "EQUI".into(), GenerationRootKind::DeliveryUnit)));
-        assert_eq!(resolve_in(&nodes, r(9), &units), Some((r(8), "EQUI".into(), GenerationRootKind::DeliveryUnit)));
+        assert_eq!(resolve_in(&nodes, r(1), &units, true), Some((r(8), "EQUI".into(), GenerationRootKind::DeliveryUnit)));
+        assert_eq!(resolve_in(&nodes, r(9), &units, true), Some((r(8), "EQUI".into(), GenerationRootKind::DeliveryUnit)));
         assert_eq!(
-            resolve_in(&nodes, r(1), &[]),
+            resolve_in(&nodes, r(1), &[], true),
             Some((r(1), "AIDTEX".into(), GenerationRootKind::Normal)),
             "without an MDU the significant bit decides"
         );
@@ -1404,19 +1438,19 @@ mod tests {
             assert_eq!(off, on, "an unknown noun must resolve identically in both states");
             assert!(off.is_some(), "the hand-written list still gives it a root");
         }
-        let _on = crate::options::SignificantOverPointOverride::set(true);
         assert!(is_loop_container_noun("AIDTEX"));
-        assert!(significant_point_container_is_its_own_root("AIDTEX", core_significant_bit));
+        assert!(significant_point_container_is_its_own_root_with("AIDTEX", true, core_significant_bit));
         assert!(
-            !significant_point_container_is_its_own_root("AIDTEX", |_| None),
+            !significant_point_container_is_its_own_root_with("AIDTEX", true, |_| None),
             "outside the snapshot: never promoted, even with the switch on"
         );
-        assert!(!significant_point_container_is_its_own_root(
+        assert!(!significant_point_container_is_its_own_root_with(
             "AIDTEX",
+            true,
             |_| Some(false)
         ));
         assert!(
-            !significant_point_container_is_its_own_root("BOX", |_| Some(true)),
+            !significant_point_container_is_its_own_root_with("BOX", true, |_| Some(true)),
             "the override only touches point containers"
         );
     }
@@ -1460,15 +1494,12 @@ mod tests {
             (3, "AIDTEX", "/AID-TEXT", &[]),
             (4, "PTSE", "/PTSE", &[]),
         ]);
-        for on in [false, true] {
-            let _guard = crate::options::SignificantOverPointOverride::set(on);
-            let roots = enumerate_generation_roots_in_subtree(r(1), &[], lookup_in(&nodes)).expect("enumerate");
-            assert_eq!(
-                keys(&roots),
-                vec![(r(3), "AIDTEX".to_string(), GenerationRootKind::Normal)],
-                "switch={on}: AIDTEX is a root, the non-significant point container PTSE is not"
-            );
-        }
+        let roots = enumerate_generation_roots_in_subtree(r(1), &[], lookup_in(&nodes)).expect("enumerate");
+        assert_eq!(
+            keys(&roots),
+            vec![(r(3), "AIDTEX".to_string(), GenerationRootKind::Normal)],
+            "AIDTEX is a root, the non-significant point container PTSE is not"
+        );
     }
 
     // ---- 子树枚举（P2-1 / N7：文件枚举根集，不经 `fn::sync_gen_roots`） ----
