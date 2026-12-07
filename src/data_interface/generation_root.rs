@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::read_via::{ReadVia, read_in_order};
+use crate::store_ops::read_via::{ReadVia, read_in_order};
 use crate::e3d_direct::primitives::is_loop_container_noun;
 
 #[cfg(test)]
@@ -530,7 +530,7 @@ async fn resolve_generation_roots_from_tree_idx(
     unit_types: &[String],
 ) -> anyhow::Result<Option<Vec<(RefnoEnum, GenerationRoot)>>> {
     let Some(index_nodes) =
-        super::tree_idx::resolve_nodes_for_generation_roots_on(via.connection(), refnos).await?
+        crate::store_ops::tree_idx::resolve_nodes_for_generation_roots_on(via.connection(), refnos).await?
     else {
         return Ok(None);
     };
@@ -1816,12 +1816,12 @@ mod tests {
         db.query("UPSERT dbnum_watermark:7997 SET dbnum = 7997, db_type = 'DESI', applied_sesno = 5, sesno = 5;")
         .await.unwrap().check().unwrap();
         assert!(matches!(
-            crate::data_interface::tree_idx::reconcile_dbnum_on(&db, 7997).await.unwrap(),
-            crate::data_interface::tree_idx::Reconciled::Done(_)
+            crate::store_ops::tree_idx::reconcile_dbnum_on(&db, 7997).await.unwrap(),
+            crate::store_ops::tree_idx::Reconciled::Done(_)
         ));
-        assert!(crate::data_interface::tree_idx::ready_on(&db, 7997).await.unwrap());
+        assert!(crate::store_ops::tree_idx::ready_on(&db, 7997).await.unwrap());
         assert!(
-            crate::data_interface::tree_idx::resolve_nodes_for_generation_roots_on(&db, &refnos)
+            crate::store_ops::tree_idx::resolve_nodes_for_generation_roots_on(&db, &refnos)
                 .await
                 .unwrap()
                 .is_some()
@@ -1878,10 +1878,10 @@ mod tests {
         db.query("UPSERT dbnum_watermark:7997 SET dbnum = 7997, db_type = 'DESI', applied_sesno = 5, sesno = 5;")
         .await.unwrap().check().unwrap();
         assert!(matches!(
-            crate::data_interface::tree_idx::reconcile_dbnum_on(&db, 7997).await.unwrap(),
-            crate::data_interface::tree_idx::Reconciled::Done(_)
+            crate::store_ops::tree_idx::reconcile_dbnum_on(&db, 7997).await.unwrap(),
+            crate::store_ops::tree_idx::Reconciled::Done(_)
         ));
-        let ctx = crate::data_interface::tree_idx::subtree_with_generation_context_on(&db, site.refno())
+        let ctx = crate::store_ops::tree_idx::subtree_with_generation_context_on(&db, site.refno())
             .await.unwrap().expect("site tree_idx context");
         let mut refnos: Vec<RefnoEnum> = ctx.subtree.iter().copied().map(RefnoEnum::from).collect();
         refnos.sort_by_cached_key(RefnoEnum::to_string);

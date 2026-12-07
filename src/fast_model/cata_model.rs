@@ -1,6 +1,6 @@
 use crate::consts::*;
 use crate::data_interface::db_model::{TUBI_CONNECT_TOL, TUBI_TOL};
-use crate::data_interface::structs::PlantAxisMap;
+use crate::store_ops::structs::PlantAxisMap;
 use crate::fast_model;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, resolve_desi_comp, shared};
 use aios_core::consts::{CIVIL_TYPES, NGMR_OWN_TYPES};
@@ -1554,7 +1554,7 @@ pub async fn query_ngmr_owner(
     let att = aios_core::get_named_attmap(refno).await.unwrap_or_default();
     let owner = att.get_owner();
     let c_ref = att.get_foreign_refno("CREF");
-    let ance_result = crate::data_interface::pe_hierarchy::filter_ancestors_by_type(refno, &NGMR_OWN_TYPES).await?;
+    let ance_result = crate::store_ops::pe_hierarchy::filter_ancestors_by_type(refno, &NGMR_OWN_TYPES).await?;
     let o_ref = ance_result.into_iter().next();
     let geo_att = aios_core::get_named_attmap(ngmr_geo_refno)
         .await
@@ -1939,7 +1939,7 @@ mod tests {
             .use_db("ngmr_owner")
             .await
             .expect("use ns/db");
-        crate::data_interface::embedded_surql::define_embedded_functions_on(&db)
+        crate::store_ops::embedded_surql::define_embedded_functions_on(&db)
             .await
             .expect("define embedded functions");
 
@@ -1992,7 +1992,7 @@ mod tests {
             .expect("seed check");
         let pane_refno = RefnoEnum::from(pane);
         assert_eq!(
-            crate::data_interface::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
+            crate::store_ops::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
                 .await
                 .expect("before reconcile"),
             None
@@ -2015,10 +2015,10 @@ mod tests {
             .expect("fallback query check");
         let fallback: Vec<RefnoEnum> = fb_resp.take(0).expect("take fallback");
 
-        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
+        crate::store_ops::tree_idx::reconcile_dbnum_on(&db, dbnum)
             .await
             .expect("reconcile");
-        let indexed = crate::data_interface::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
+        let indexed = crate::store_ops::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
             .await
             .expect("indexed query").expect("indexed should be Some");
         assert_eq!(indexed, fallback);

@@ -431,7 +431,7 @@ pub(crate) async fn run_booled_flat_repair_migration_on(
     }
 
     // 4) 落标记（复核干净才写；spec 名过 escape 是纪律，不是这里真有特殊字符）。
-    let spec_name = crate::data_interface::dbnum_state::escape_surql_str(
+    let spec_name = crate::store_ops::dbnum_state::escape_surql_str(
         "specs/019-booled-flat-backfill-closure + specs/025 FR-9",
     );
     db.query(format!(

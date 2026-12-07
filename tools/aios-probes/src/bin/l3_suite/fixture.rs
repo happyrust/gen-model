@@ -1467,7 +1467,7 @@ fn fixture_ui_refno(
     } else {
         format!("/{raw_name}")
     };
-    let escaped = aios_database::data_interface::dbnum_state::escape_surql_str(&name);
+    let escaped = aios_database::store_ops::dbnum_state::escape_surql_str(&name);
     let response = fixture_surreal_sql(
         ns,
         project,

@@ -166,7 +166,7 @@ impl RealtimeCalculator for ServiceCalculator {
             dbnum,
             unit,
             sesno,
-            crate::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback,
+            crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback,
             &hooks,
         ) {
             Ok(snapshot) => snapshot,

@@ -14,7 +14,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use crate::data_interface::increment_pipeline::{ IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches, };
-use crate::data_interface::increment_tail::render_finalize_tail;
+use crate::store_ops::increment_tail::render_finalize_tail;
 use crate::data_interface::model_update_plan::ModelUpdatePlan;
 use crate::data_interface::table_parity::{
     apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
@@ -485,12 +485,12 @@ fn production_batches(f: &Fixture) -> Vec<String> {
 /// 同一渲染器、元素上限压到 `elements`：让每 N 个元素自成一块，把块边界（= 崩溃点）全部暴露出来。
 fn production_batches_with_elements(f: &Fixture, elements: usize) -> Vec<String> {
     let limits = aios_increment::tx_limits::DataTxLimits { elements,..Default::default() };
-    let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
+    let (batches, _) = crate::store_ops::element_batch::render_transactions_with_limits(
         &production_changes(f),
         &retired_rows(f),
         DBNUM as i32,
         &crate::e3d_direct::uda_keys::UdaKeyMap::empty(),
-        crate::data_interface::element_batch::WriteMode::Replace,
+        crate::store_ops::element_batch::WriteMode::Replace,
         limits,
     )
     .unwrap();
@@ -540,7 +540,7 @@ async fn production_window_replay_converges_from_every_crash_point() {
 /// 的库直接被当成重放的起点），现在先 `rollback_to_watermark(dbnum, S, intent)` 把
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rolled_back_window_reruns_into_the_same_state_as_one_clean_pass() {
-    use crate::data_interface::fast_delete::rollback_to_watermark_on;
+    use crate::store_ops::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     for elements in [1usize, 2, 1000] {
@@ -607,7 +607,7 @@ async fn a_rolled_back_window_reruns_into_the_same_state_as_one_clean_pass() {
 /// 夹具刻意补上 `site → equi` 那条边：原来的 `base_statements` 里 EQUI 没有入边，
 #[tokio::test(flavor = "multi_thread")]
 async fn a_modified_element_keeps_the_membership_edge_its_unchanged_owner_owns() {
-    use crate::data_interface::fast_delete::rollback_to_watermark_on;
+    use crate::store_ops::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     let db = seeded_db("membership_edge").await;
@@ -664,7 +664,7 @@ async fn a_modified_element_keeps_the_membership_edge_its_unchanged_owner_owns()
 /// 回退把三枚水位一起退回 S（ADR-072 D3「崩溃不分面」），模型面 / 房间面的行按谓词一起走，
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rollback_takes_every_face_back_to_s_and_leaves_the_older_rows_alone() {
-    use crate::data_interface::fast_delete::rollback_to_watermark_on;
+    use crate::store_ops::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     let db = seeded_db("rollback_faces").await;
@@ -1021,12 +1021,12 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
 
         // 每个事务边界崩一次 → 整窗口重放：终态与一次成功逐表相等。
         let limits = aios_increment::tx_limits::DataTxLimits { elements: 1,..Default::default() };
-        let (small, _) = crate::data_interface::element_batch::render_transactions_with_limits(
+        let (small, _) = crate::store_ops::element_batch::render_transactions_with_limits(
             &changes,
             &[],
             DBNUM as i32,
             &crate::e3d_direct::uda_keys::UdaKeyMap::empty(),
-            crate::data_interface::element_batch::WriteMode::Replace,
+            crate::store_ops::element_batch::WriteMode::Replace,
             limits,
         )
         .unwrap();
@@ -1057,7 +1057,7 @@ async fn terminal_production_batches_replay_statistics_before_watermark() {
     let batches = production_batches(&f);
     for _ in 0..2 {
         for sql in &batches {
-            crate::data_interface::pe_batch::execute_on(&db, sql).await.unwrap();
+            crate::store_ops::pe_batch::execute_on(&db, sql).await.unwrap();
         }
         assert_eq!(watermark(&db).await, Some(BASE_SESNO));
         assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"));
@@ -1121,7 +1121,7 @@ async fn run_step(db: &Surreal<Any>, step: &Step) {
                 db,
                 &[format!(
                     "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
-                    crate::data_interface::increment_tail::render_watermark_advance(DBNUM, END_SESNO, None)
+                    crate::store_ops::increment_tail::render_watermark_advance(DBNUM, END_SESNO, None)
                 )],
             )
             .await.expect("baseline tail");
@@ -1261,7 +1261,7 @@ async fn assert_converged(
 /// → 重启见 `writing` → `rollback_to_watermark(S, ApplyWindow)` → 重跑 → 逐表与一次成功相等。
 #[tokio::test(flavor = "multi_thread")]
 async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_the_clean_state() {
-    use crate::data_interface::fast_delete::rollback_to_watermark_on;
+    use crate::store_ops::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     let steps = apply_window_steps(&f);
@@ -1332,7 +1332,7 @@ async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_t
 /// 整库房间边，`model_sesno` 退到 S、`applied_sesno` 原地不动；重跑就是同意图的
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_watermark_and_reruns() {
-    use crate::data_interface::fast_delete::rollback_to_watermark_on;
+    use crate::store_ops::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     // 数据面已到 T、模型 / 房间面停在 S 的库：数据块 + 尾事务，再把模型 / 房间水位摆在 S。
@@ -1408,7 +1408,7 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
 /// 数据块用基线的 `Fresh` 写法（只插不删），尾事务是基线那一句水位推进；模型 / 房间 / 收尾同上。
 #[tokio::test(flavor = "multi_thread")]
 async fn an_initialization_killed_at_any_step_wipes_and_reruns_from_scratch() {
-    use crate::data_interface::fast_delete::rollback_to_watermark_on;
+    use crate::store_ops::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     let steps = initialization_steps(&f);
@@ -1505,12 +1505,12 @@ fn initialization_steps(f: &Fixture) -> Vec<Step> {
     )]);
     let changes = crate::e3d_direct::ele_ops::terminal_persist_changes(&window, &HashMap::new());
     let limits = aios_increment::tx_limits::DataTxLimits { elements: 1,..Default::default() };
-    let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
+    let (batches, _) = crate::store_ops::element_batch::render_transactions_with_limits(
         &changes,
         &[],
         DBNUM as i32,
         &crate::e3d_direct::uda_keys::UdaKeyMap::empty(),
-        crate::data_interface::element_batch::WriteMode::Fresh,
+        crate::store_ops::element_batch::WriteMode::Fresh,
         limits,
     )
     .unwrap();
@@ -1527,7 +1527,7 @@ fn initialization_steps(f: &Fixture) -> Vec<Step> {
 /// 数据尾事务**不写** `finished`、也不再删旧恢复记录 `increment_update_attempt`；`finished`
 #[test]
 fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once() {
-    let render = crate::data_interface::increment_tail::render_finalize_tail(
+    let render = crate::store_ops::increment_tail::render_finalize_tail(
         DBNUM,
         END_SESNO,
         None,
@@ -1552,7 +1552,7 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
     }
     // 源码本身也钉一遍：渲染器改了形状、测试没跟上时，这一句先红。
     let production = [
-        include_str!("increment_tail.rs"),
+        include_str!("../store_ops/increment_tail.rs"),
         include_str!("../../crates/aios-increment/src/increment_tail.rs"),
     ]
     .into_iter()

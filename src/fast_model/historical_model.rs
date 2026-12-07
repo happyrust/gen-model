@@ -20,7 +20,7 @@ use tokio::sync::OnceCell;
 
 use aios_e3d_record::db_file_header::DbFileHeader;
 use crate::e3d_direct::element_attributes::{ElementAttributeService, PinnedRead};
-use crate::data_interface::geom_error::GeometryFailurePolicy;
+use crate::store_ops::geom_error::GeometryFailurePolicy;
 use crate::fast_model::e3d_model_service::{
     E3dModelService, SnapshotSourceError, apply_geometry_delta_on, current_mdb_sources,
 };

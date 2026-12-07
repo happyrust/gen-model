@@ -409,7 +409,7 @@ async fn derived_geometry_units_under(
     targets: &[RefnoEnum],
 ) -> anyhow::Result<BTreeMap<String, String>> {
     use crate::e3d_direct::primitives::pe_thing_to_refno;
-use crate::data_interface::pe_hierarchy::{subtree_refnos_from};
+use crate::store_ops::pe_hierarchy::{subtree_refnos_from};
     use surrealdb::sql::Thing;
 
     #[derive(serde::Deserialize)]
@@ -717,7 +717,7 @@ async fn panels_under_rooms(
     let mut panels = Vec::new();
     let mut by_scan = Vec::new();
     for chunk in rooms.chunks(INDEX_PANEL_ROOMS) {
-        match crate::data_interface::tree_idx::subtree_depth_nouns_batch_on(
+        match crate::store_ops::tree_idx::subtree_depth_nouns_batch_on(
             db,
             chunk,
             1,
@@ -2301,11 +2301,11 @@ mod tests {
             .collect();
         assert_eq!(fallback, HashSet::from([pane_d1, pane_d2]));
 
-        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
+        crate::store_ops::tree_idx::reconcile_dbnum_on(&db, dbnum)
             .await
             .expect("reconcile");
         assert!(
-            crate::data_interface::tree_idx::ready_on(&db, dbnum)
+            crate::store_ops::tree_idx::ready_on(&db, dbnum)
                 .await
                 .expect("ready")
         );

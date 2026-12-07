@@ -25,7 +25,7 @@ async fn main() -> anyhow::Result<()> {
 
     // 两条 lane 排空时各打一行账（`persist lane drained: …`）；初始化编排的收尾一行走 println。
     let log_config = simplelog::ConfigBuilder::new()
-        .add_filter_allow_str("aios_database::data_interface::persist_writer")
+        .add_filter_allow_str("aios_database::store_ops::persist_writer")
         .add_filter_allow_str("aios_database::data_interface::dbnum_initialize").set_time_format_rfc3339().build();
     let _ = simplelog::TermLogger::init(
         simplelog::LevelFilter::Info,

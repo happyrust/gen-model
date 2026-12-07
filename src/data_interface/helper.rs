@@ -9,10 +9,10 @@ use surrealdb::sql::Thing;
 
 use crate::surreal_retry::{execute_model_write, execute_surreal_checked};
 
-pub(crate) use super::read_via::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
+pub(crate) use crate::store_ops::read_via::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
 
 use crate::e3d_direct::primitives::pe_thing_to_refno;
-use super::pe_hierarchy::{subtree_refnos};
+use crate::store_ops::pe_hierarchy::{subtree_refnos};
 
 /// 渲染单个 refno 的级联删除，模型关系与该 refno 的直管出边共一个事务。
 /// 读的正是刚被删掉的那条 `inst_relate`。若边已删而 `if` 块没跑（语句报错、连接
@@ -265,7 +265,7 @@ pub async fn prune_roots_stale_model_rows(
 ) -> anyhow::Result<usize> {
     let mut candidates: HashSet<RefnoEnum> = HashSet::new();
     for &root in roots {
-        let subtree = match super::tree_idx::visible_inst_refnos_on(&SUL_DB, root).await {
+        let subtree = match crate::store_ops::tree_idx::visible_inst_refnos_on(&SUL_DB, root).await {
             Ok(Some(items)) => items,
             Ok(None) => aios_core::query_deep_visible_inst_refnos(root)
                 .await
@@ -674,10 +674,10 @@ mod tests {
             Some("on"),
             Some("yes"),
         ] {
-            assert!(crate::data_interface::tree_idx::index_reads_enabled_from(raw), "{raw:?}");
+            assert!(crate::store_ops::tree_idx::index_reads_enabled_from(raw), "{raw:?}");
         }
         for raw in ["0", "false", "OFF", " no "] {
-            assert!(!crate::data_interface::tree_idx::index_reads_enabled_from(Some(raw)), "{raw:?}");
+            assert!(!crate::store_ops::tree_idx::index_reads_enabled_from(Some(raw)), "{raw:?}");
         }
     }
 
@@ -960,10 +960,10 @@ mod tests {
         let db_single = seed_model_db(&pairs).await;
         let db_double = seed_model_db(&pairs).await;
 
-        let single = crate::data_interface::pe_hierarchy::subtree_refnos_from(&db_single, &[equi])
+        let single = crate::store_ops::pe_hierarchy::subtree_refnos_from(&db_single, &[equi])
             .await
             .expect("collect single");
-        let double = crate::data_interface::pe_hierarchy::subtree_refnos_from(&db_double, &[equi, nozz])
+        let double = crate::store_ops::pe_hierarchy::subtree_refnos_from(&db_double, &[equi, nozz])
             .await
             .expect("collect double");
         assert_eq!(single, HashSet::from([equi, nozz]), "父项一条要覆盖整棵被删子树");

@@ -233,7 +233,7 @@ fn sibling_extracts_are_still_duplicates() {
 
 #[test]
 fn the_scan_gate_maps_every_verdict_shape() {
-    use crate::data_interface::dbnum_state::{FileAnomaly, ScanVerdict};
+    use crate::store_ops::dbnum_state::{FileAnomaly, ScanVerdict};
     let gate = |anomaly: Option<FileAnomaly>| {
         scan_gate_for(&ScanVerdict { prior: None, anomaly, })
     };
@@ -795,7 +795,7 @@ fn changed_file_disposition_skips_out_of_scope_and_foreign_dbs_without_escalatio
 
 #[test]
 fn unchanged_state_predicates_detect_mtime_only_touches() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::store_ops::dbnum_state::DbnumState;
     let path = PathBuf::from(r"D:\share\AvevaMarineSample\ams000\amssys");
     let sys_state = DbnumState {
         dbnum: 8191,
@@ -944,7 +944,7 @@ async fn collect_dir_sweep_facts_derives_manifest_and_extract_families_in_one_pa
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
-    use crate::data_interface::dbnum_state;
+    use crate::store_ops::dbnum_state;
     use crate::data_interface::increment_host::Origin;
 
     let mut mgr = super::super::offline_manager_for_tests();
@@ -975,8 +975,8 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
     db.query(format!(
         "UPDATE dbnum_watermark:8000 SET file_path = '{}', file_size = {desi_size};\
          UPDATE dbnum_watermark:996502 SET file_path = '{}', file_size = {sys_size};",
-        crate::data_interface::dbnum_state::escape_surql_str(&main_desi.display().to_string()),
-        crate::data_interface::dbnum_state::escape_surql_str(&main_sys.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&main_desi.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&main_sys.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
@@ -1103,7 +1103,7 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_later_file_escalates() {
-    use crate::data_interface::dbnum_state;
+    use crate::store_ops::dbnum_state;
     use crate::data_interface::increment_host::Origin;
     use crate::data_interface::manual_update::sessions_merged_after;
 
@@ -1124,7 +1124,7 @@ async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_lat
          db_type = 'COMM', file_name = 'amscom', \
          file_path = '\\\\\\\\192.168.1.5\\\\e3dproj\\\\AvevaMarineSample\\\\ams000\\\\amscom', \
          file_size = {comm_size}, file_latest_sesno = 1, applied_sesno = 1, state_revision = 1;",
-        crate::data_interface::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
     crate::e3d_direct::project_paths::record_watch_dir_owners(
@@ -1203,7 +1203,7 @@ async fn prefetch_changed_file_skips_directories_and_preserves_deleted_file_esca
          db_type = 'DESI', file_name = 'ams7998_0001', file_path = '{}', file_size = {desi_size}, \
          file_latest_sesno = 134, applied_sesno = 134, initialized = true, \
          confirmed_empty_baseline_sesno = 134, state_revision = 1;",
-        crate::data_interface::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
     crate::e3d_direct::project_paths::record_watch_dir_owners(
@@ -1261,7 +1261,7 @@ async fn prefetch_changed_file_skips_directories_and_preserves_deleted_file_esca
 /// GitHub #167：文件事件快道只核对本轮变了的那几份文件，它的 blockers / shadowed
 #[tokio::test]
 async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_manifest() {
-    use crate::data_interface::dbnum_state;
+    use crate::store_ops::dbnum_state;
     use crate::data_interface::increment_host::{DataPhase, Origin, PhaseBlocker};
 
     let mut mgr = super::super::offline_manager_for_tests();
@@ -1278,7 +1278,7 @@ async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_man
          db_type = 'DESI', file_name = 'ams7998_0001', file_path = '{}', file_size = {desi_size}, \
          file_latest_sesno = 1, applied_sesno = 1, initialized = true, \
          confirmed_empty_baseline_sesno = 1, state_revision = 1;",
-        crate::data_interface::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
     crate::e3d_direct::project_paths::record_watch_dir_owners(
@@ -1370,7 +1370,7 @@ fn a_failed_directory_enumeration_never_installs_an_empty_manifest() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
-    use crate::data_interface::dbnum_state;
+    use crate::store_ops::dbnum_state;
     use crate::data_interface::increment_host::{
         AppliedWatermark, DataPhase, Origin, PhaseBlocker,
     };
@@ -1396,7 +1396,7 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
          db_type = 'DESI', file_name = 'ams7811_0001', file_path = '{}', file_size = {ok_size}, \
          file_latest_sesno = 1, applied_sesno = 1, initialized = true, \
          confirmed_empty_baseline_sesno = 1, state_revision = 1;",
-        crate::data_interface::dbnum_state::escape_surql_str(&desi_ok.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&desi_ok.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
     crate::e3d_direct::project_paths::record_watch_dir_owners(
@@ -1546,7 +1546,7 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
 /// 产出的待入队批次 `previous_observed_sesno` 精确等于事件前观察值。
 #[tokio::test]
 async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches() {
-    use crate::data_interface::dbnum_state;
+    use crate::store_ops::dbnum_state;
     use crate::data_interface::increment_host::Origin;
     use crate::data_interface::manual_update::sessions_merged_after;
 
@@ -1576,9 +1576,9 @@ async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches()
          CREATE dbnum_watermark:7823 SET dbnum = 7823, owner_project = 'AvevaMarineSample', \
          db_type = 'DESI', file_name = 'ams7823_0001', file_path = '{}', file_size = {size_c_old}, \
          file_latest_sesno = 10, applied_sesno = 10, initialized = true, state_revision = 1;",
-        crate::data_interface::dbnum_state::escape_surql_str(&desi_a.display().to_string()),
-        crate::data_interface::dbnum_state::escape_surql_str(&desi_b.display().to_string()),
-        crate::data_interface::dbnum_state::escape_surql_str(&desi_c_old.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&desi_a.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&desi_b.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&desi_c_old.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
     crate::e3d_direct::project_paths::record_watch_dir_owners(

@@ -424,12 +424,12 @@ pub(crate) async fn execute_frozen_batch(
         match crate::sul_db_link::on_link(
             &link,
             &format!("dbnum={} 双水位判决读", job.dbnum),
-            crate::data_interface::dbnum_state::read_on(env.db, job.dbnum),
+            crate::store_ops::dbnum_state::read_on(env.db, job.dbnum),
         )
         .await
         {
             Ok(Some(state)) => {
-                let verdict = crate::data_interface::dbnum_consistency::task_verdict(
+                let verdict = crate::store_ops::dbnum_consistency::task_verdict(
                     &state,
                     &result.units,
                     env.data_face,
@@ -3620,11 +3620,11 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
         && mgr.increment.mark_model_ready();
     // D-7：全新空库从零初始化完成时自动写架构版本记录（只写一次；老库不碰）。
     if model_became_ready {
-        let _ = crate::data_interface::storage_upgrade::write_version_if_fresh_database().await;
+        let _ = crate::store_ops::storage_upgrade::write_version_if_fresh_database().await;
     }
     // 升级完成判定：全部请求库落终态才写 `storage_version:current`。没有升级记录时
     // `ensure_loaded` 只读一次库，空闲轮不会反复付这次往返。
-    let _ = crate::data_interface::storage_upgrade::reconcile_progress(&mgr.increment).await;
+    let _ = crate::store_ops::storage_upgrade::reconcile_progress(&mgr.increment).await;
     let outcome = if model_became_ready && outcome == IdleOutcome::Settled {
         IdleOutcome::MoreWork
     } else {

@@ -347,7 +347,7 @@ pub(crate) async fn read_db_spatial_epoch_stamp() -> anyhow::Result<(u64, String
 /// （`initialized`）：只被扫到、还没初始化的登记行没有模型行，也就不在树上。
 pub(crate) async fn current_watermark_pairs() -> anyhow::Result<WatermarkPairs> {
     Ok(
-        crate::data_interface::dbnum_state::list_registered()
+        crate::store_ops::dbnum_state::list_registered()
             .await
             .map_err(|e| anyhow::anyhow!("读取各库水位数对失败: {e}"))?
             .into_iter()

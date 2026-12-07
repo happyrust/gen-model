@@ -13,7 +13,7 @@ use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
 use serde::Serialize;
 
-use super::dbnum_state;
+use crate::store_ops::dbnum_state;
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
 use super::increment_pipeline::IncrementPipeline;
 
@@ -202,12 +202,12 @@ pub async fn repair_committed_window(
     }
     // 这里改 `pe` 行而水位不动，层级索引（`tree_idx`）靠水位看不出库变过：第一笔写之前先作废它的状态行，
     crate::surreal_retry::execute_surreal_checked(
-        &super::tree_idx::render_retire_state(dbnum),
+        &crate::store_ops::tree_idx::render_retire_state(dbnum),
         "纠正窗口作废层级索引状态",
     )
     .await.context("纠正窗口作废层级索引状态失败")?;
     for sql in &batches {
-        super::pe_batch::execute_on(&aios_core::SUL_DB, sql).await?;
+        crate::store_ops::pe_batch::execute_on(&aios_core::SUL_DB, sql).await?;
     }
     let statements = super::manual_update::build_reverse_index_statements(&collected.range_eles);
     for sql in &statements {
@@ -221,7 +221,7 @@ pub async fn repair_committed_window(
         // 复合 id 前缀范围。谓词形式的 `WHERE in = {pe}` 在 SurrealDB 2.1 的
         // DELETE 里拿不到 `unique_pe_owner`，退化成边表全扫
         // （`increment_pipeline::render_persist_statements` 同一对语句）。
-        let sql = super::pe_batch::transaction(
+        let sql = crate::store_ops::pe_batch::transaction(
             dbnum,
             &[refno.refno().to_string()],
             &format!(
@@ -232,7 +232,7 @@ pub async fn repair_committed_window(
                 refno.refno()
             ),
         )?;
-        super::pe_batch::execute_on(&aios_core::SUL_DB, &sql)
+        crate::store_ops::pe_batch::execute_on(&aios_core::SUL_DB, &sql)
             .await.context("纠正窗口主数据硬删除失败")?;
     }
 

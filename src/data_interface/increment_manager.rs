@@ -35,7 +35,7 @@ use crate::data_interface::increment_host::{
     TracePoint, WATCH_CONFIG_KEY, is_system_file_name, select_catalogue_candidates,
 };
 use crate::e3d_direct::project_paths::{MountState, path_starts_with};
-use crate::data_interface::sesno_range::COLD_START_DB_TYPES;
+use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 use crate::data_interface::sweep_log;
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
@@ -394,7 +394,7 @@ impl AiosDBManager {
     }
 
     /// F6：自动 watcher 的「文件观察落库 + 异常检测」。
-    /// 分类与落库都交给 [`crate::data_interface::dbnum_state::classify_scan`] / [`crate::data_interface::dbnum_state::record_observation`]
+    /// 分类与落库都交给 [`crate::store_ops::dbnum_state::classify_scan`] / [`crate::store_ops::dbnum_state::record_observation`]
     /// ——手动预览、手动入队、worker 执行体走的是同两个函数，四条路径不可能再分叉。
     /// 返回 [`ScanGate::Reinit`]，调用方按首次导入形状入队重建批次（ADR-021，
     /// 异常返回 [`ScanGate::Blocked`]，调用方跳过（水位不回退）。
@@ -431,7 +431,7 @@ impl AiosDBManager {
         db_num: u32,
         file_latest_sesno: i32,
     ) -> ScanCheck {
-        use crate::data_interface::dbnum_state::{self, FileAnomaly, FileObservation};
+        use crate::store_ops::dbnum_state::{self, FileAnomaly, FileObservation};
 
         // 远端 stat 也走闸：挂在死 SMB 句柄上的 metadata 不占 worker。
         let file_size = {
@@ -444,7 +444,7 @@ impl AiosDBManager {
             project: project.to_string(),
             db_type: db_type.to_string(),
             file_name: file_name.to_string(),
-            file_path: crate::data_interface::dbnum_state::normalize_stored_file_path(
+            file_path: crate::store_ops::dbnum_state::normalize_stored_file_path(
                 &path.display().to_string(),
             ),
             file_size,
@@ -1754,7 +1754,7 @@ impl AiosDBManager {
         changed_len: usize,
         fetched: Vec<FetchedChangedFile>,
     ) -> anyhow::Result<DirtySweepVerdict> {
-        use crate::data_interface::dbnum_state;
+        use crate::store_ops::dbnum_state;
         use crate::data_interface::increment_host::{DataPhase, DiscoveredBatch, PhaseBlocker};
 
         let block_file_identity_conflicts = crate::options::block_file_identity_conflicts();
@@ -2585,7 +2585,7 @@ impl AiosDBManager {
         file_latest_sesno: i32,
         previous_observed_sesno: i32,
     ) -> anyhow::Result<DiscoveryOutcome> {
-        use crate::data_interface::dbnum_state;
+        use crate::store_ops::dbnum_state;
 
         let file_name = path
             .file_name()
@@ -3066,7 +3066,7 @@ impl AiosDBManager {
         previous_observed_sesno: i32,
         auto_initialize_new_dbnums: bool,
     ) -> anyhow::Result<DiscoveryOutcome> {
-        use crate::data_interface::dbnum_state;
+        use crate::store_ops::dbnum_state;
 
         let file_name = path
             .file_name()
@@ -3841,7 +3841,7 @@ impl AiosDBManager {
     ) -> anyhow::Result<HashSet<RefnoEnum>> {
         use aios_core::SUL_DB;
         use crate::e3d_direct::primitives::pe_thing_to_refno;
-use crate::data_interface::pe_hierarchy::{subtree_refnos};
+use crate::store_ops::pe_hierarchy::{subtree_refnos};
         use surrealdb::sql::Thing;
 
         if refnos.is_empty() {

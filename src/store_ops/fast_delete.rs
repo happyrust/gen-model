@@ -469,17 +469,17 @@ pub async fn rollback_to_watermark(
         });
     }
 
-    let _commit_guard = crate::data_interface::batch_worker::DATA_COMMIT_SERIAL
+    let _commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
-    let _state_guard = crate::data_interface::dbnum_state::DBNUM_STATE_WRITE_GATE
+    let _state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
         .write()
         .await;
 
     let report = rollback_to_watermark_on(db, dbnum, target_watermark, intent).await?;
 
     // 进程内那一半（§4.3-7）：镜像格作废（下一次读回填）、空间树置脏，启动判据落到指针重建；
-    crate::data_interface::dbnum_state::invalidate_mirrored(dbnum);
+    crate::store_ops::dbnum_state::invalidate_mirrored(dbnum);
     crate::data_interface::model_root_ledger::forget_dbnum(dbnum);
     crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
 
@@ -875,10 +875,10 @@ pub(crate) async fn wipe_dbnum_for_upgrade_on(
     }
     aios_increment::pe_batch::require_no_event_on(db).await?;
     let started = Instant::now();
-    let commit_guard = crate::data_interface::batch_worker::DATA_COMMIT_SERIAL
+    let commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
-    let state_guard = crate::data_interface::dbnum_state::DBNUM_STATE_WRITE_GATE
+    let state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
         .write()
         .await;
     // 升级清的是库上这一代。读路由这时常常已经是内存（模型水位落后，或重新解析任务在飞），
@@ -929,10 +929,10 @@ pub(crate) fn union_catalogue_dbnums(
 /// 锁序与 [`wipe_dbnum_rows`] 相同。
 pub async fn wipe_shared_parse_rows_for_upgrade() -> anyhow::Result<SharedParseWipeReport> {
     aios_increment::pe_batch::require_no_event_on(&SUL_DB).await?;
-    let _commit_guard = crate::data_interface::batch_worker::DATA_COMMIT_SERIAL
+    let _commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
-    let _state_guard = crate::data_interface::dbnum_state::DBNUM_STATE_WRITE_GATE
+    let _state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
         .write()
         .await;
     let dbnums = catalogue_dbnums_for_upgrade().await?;
@@ -976,7 +976,7 @@ pub(crate) async fn wipe_shared_parse_rows_on(
     .await?;
     for (dbnum, ref0s, _, _) in &planned {
         assert_parse_face_gone(db, *dbnum, ref0s).await?;
-        crate::data_interface::dbnum_state::invalidate_mirrored_on(db, *dbnum);
+        crate::store_ops::dbnum_state::invalidate_mirrored_on(db, *dbnum);
     }
     Ok(SharedParseWipeReport {
         catalogues: dbnums.len(),
@@ -1207,7 +1207,7 @@ pub async fn wipe_dbnum_model_face(
     let busy = |holder| ModelFaceGenerationBusy { dbnum, holder };
     let _generation = crate::fast_model::e3d_model_service::try_lock_db_generation(dbnum)
         .map_err(|_| busy("生成"))?;
-    let _task = crate::data_interface::batch_worker::try_lock_dbnum_task(dbnum)
+    let _task = super::commit_locks::try_lock_dbnum_task(dbnum)
         .map_err(|_| busy("任务"))?;
     let queued = crate::fast_model::model_write_behind::quiesce_dbnum_for_wipe(dbnum)
         .map_err(|_| busy("写后台批次"))?;
@@ -1217,10 +1217,10 @@ pub async fn wipe_dbnum_model_face(
             queued.purged, queued.stale
         );
     }
-    let _commit_guard = crate::data_interface::batch_worker::DATA_COMMIT_SERIAL
+    let _commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
-    let _state_guard = crate::data_interface::dbnum_state::DBNUM_STATE_WRITE_GATE
+    let _state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
         .write()
         .await;
     let started = Instant::now();
@@ -1338,7 +1338,7 @@ async fn wipe_model_face_ranges_on(
     execute_transactional_phase(db, "reset model watermark", &rendered.metadata).await?;
 
     verify_model_face_gone_on(db, dbnum, &ref0s).await?;
-    crate::data_interface::dbnum_state::invalidate_mirrored_on(db, dbnum);
+    crate::store_ops::dbnum_state::invalidate_mirrored_on(db, dbnum);
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
         crate::fast_model::room_anchor_sync::invalidate_synced_generation();
     }
@@ -1435,10 +1435,10 @@ async fn wipe_dbnum_rows_guarded_on(
     }
     aios_increment::pe_batch::require_no_event_on(db).await?;
     let started = Instant::now();
-    let _commit_guard = crate::data_interface::batch_worker::DATA_COMMIT_SERIAL
+    let _commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
-    let _state_guard = crate::data_interface::dbnum_state::DBNUM_STATE_WRITE_GATE
+    let _state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
         .write()
         .await;
 
@@ -1697,7 +1697,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
     execute_phase(
         db,
         "retire tree index",
-        &crate::data_interface::tree_idx::render_wipe(dbnum),
+        &crate::store_ops::tree_idx::render_wipe(dbnum),
     )
     .await?;
     execute_phase(db, "delete composite-keyed model edges", &composite).await?;
@@ -1738,7 +1738,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
         );
     }
 
-    crate::data_interface::dbnum_state::invalidate_mirrored_on(db, dbnum);
+    crate::store_ops::dbnum_state::invalidate_mirrored_on(db, dbnum);
 
     Ok(FastDeleteDbnumResult {
         dbnum,

@@ -77,7 +77,7 @@ pub struct LandingReport {
     pub cache_invalidations: usize,
     /// 层级索引随这一窗维护好了（ADR-114 D9）：尾事务凭它把索引的状态行写回到新水位。`None` = 这一窗没有随手维护
     /// （开工时索引没对齐、不是设计库、遇到维护不了的情形），索引留给任务收尾后的后台对账。
-    pub tree_idx: Option<crate::data_interface::tree_idx::UpkeepReport>,
+    pub tree_idx: Option<crate::store_ops::tree_idx::UpkeepReport>,
     pub warnings: Vec<String>,
 }
 
@@ -118,7 +118,7 @@ pub async fn land_increment_window(
     let changes = window.changes;
     let retired = window.retired;
     // 层级索引随窗口维护：第一笔 pe 落库之前记下变更元素此刻的行。开工时索引没对齐的窗口这里拿到 `None`。
-    let index_upkeep = crate::data_interface::tree_idx::begin_window_on(
+    let index_upkeep = crate::store_ops::tree_idx::begin_window_on(
         db,
         window.dbnum,
         changes.iter().map(|change| change.refno),
@@ -133,7 +133,7 @@ pub async fn land_increment_window(
             &uda_keys,
         )?;
         for sql in &batches {
-            crate::data_interface::pe_batch::execute_on(db, sql)
+            crate::store_ops::pe_batch::execute_on(db, sql)
                 .await
                 .with_context(|| format!("land pe batch of dbnum {}", window.dbnum))?;
         }
@@ -394,7 +394,7 @@ mod tests {
         let (batches, _) = IncrementPipeline::terminal_persist_batches(&changes, &retired, DBNUM as i32, &UdaKeyMap::empty())
         .expect("render");
         for sql in &batches {
-            crate::data_interface::pe_batch::execute_on(&direct, sql)
+            crate::store_ops::pe_batch::execute_on(&direct, sql)
                 .await
                 .expect("direct pe batch");
         }
@@ -547,8 +547,8 @@ mod tests {
     /// 任务已经开工（索引对到的水位抄在标记行上，状态行作废）。窗口里：EQUI 底下新增一个 BOX、EQUI 改名、
     /// 原来的 BOX 删掉、PIPE 连同底下没变的 BRAN 从 EQUI 底下挪到 SITE 底下。
     async fn design_window(label: &str) -> (Surreal<Any>, OwnedWindow) {
-        use crate::data_interface::tree_idx::{self, Reconciled};
-        use crate::data_interface::write_state;
+        use crate::store_ops::tree_idx::{self, Reconciled};
+        use crate::store_ops::write_state;
 use aios_increment::write_state::WriteIntent;
 
         let (world, site, equi) = (design_refno(0), design_refno(1), design_refno(2));
@@ -648,7 +648,7 @@ use aios_increment::write_state::WriteIntent;
     }
 
     async fn design_tail(db: &Surreal<Any>, tree_index_rows: Option<u64>) {
-        crate::data_interface::increment_tail::finalize_attempt(
+        crate::store_ops::increment_tail::finalize_attempt(
             db,
             DESIGN,
             END_SESNO as i32,
@@ -678,7 +678,7 @@ use aios_increment::write_state::WriteIntent;
     }
 
     async fn assert_design_index_in_step(db: &Surreal<Any>) {
-        use crate::data_interface::tree_idx;
+        use crate::store_ops::tree_idx;
         assert!(tree_idx::ready_on(db, DESIGN).await.unwrap());
         let parity = tree_idx::check_dbnum_on(db, DESIGN).await.unwrap();
         assert_eq!(
@@ -700,7 +700,7 @@ use aios_increment::write_state::WriteIntent;
 
     #[tokio::test]
     async fn landing_a_window_keeps_the_tree_index_in_step() {
-        use crate::data_interface::tree_idx;
+        use crate::store_ops::tree_idx;
         let (db, window) = design_window("tree_index").await;
         let landing = land_increment_window(
             &db,
@@ -727,8 +727,8 @@ use aios_increment::write_state::WriteIntent;
 
     #[tokio::test]
     async fn a_window_that_fails_half_way_leaves_the_tree_index_to_the_full_reconcile() {
-        use crate::data_interface::tree_idx::{self, Reconciled};
-        use crate::data_interface::write_state;
+        use crate::store_ops::tree_idx::{self, Reconciled};
+        use crate::store_ops::write_state;
 use aios_increment::write_state::WriteIntent;
         let (db, window) = design_window("tree_index_failing").await;
         let mut broken = window.clone();
@@ -795,7 +795,7 @@ use aios_increment::write_state::WriteIntent;
         window: &WindowLanding<'_>,
         stop: Stop,
     ) {
-        use crate::data_interface::tree_idx;
+        use crate::store_ops::tree_idx;
         if stop == Stop::Opened {
             return;
         }
@@ -822,12 +822,12 @@ use aios_increment::write_state::WriteIntent;
             return;
         }
         let uda_keys = UdaKeyMap::load_on(db).await.expect("uda keys");
-        let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
+        let (batches, _) = crate::store_ops::element_batch::render_transactions_with_limits(
             changes,
             window.retired,
             DESIGN as i32,
             &uda_keys,
-            crate::data_interface::element_batch::WriteMode::Replace,
+            crate::store_ops::element_batch::WriteMode::Replace,
             aios_increment::tx_limits::DataTxLimits { elements: 1,..Default::default() },
         )
         .expect("batches");
@@ -838,7 +838,7 @@ use aios_increment::write_state::WriteIntent;
             batches.len()
         };
         for sql in &batches[..landed] {
-            crate::data_interface::pe_batch::execute_on(db, sql)
+            crate::store_ops::pe_batch::execute_on(db, sql)
                 .await
                 .expect("pe batch");
         }
@@ -850,9 +850,9 @@ use aios_increment::write_state::WriteIntent;
     /// 那组现成的崩溃点对拍（`direct_window_replay_parity`）直接执行渲染好的事务，不经过窗口落库口，
     #[tokio::test]
     async fn a_window_stopped_anywhere_never_leaves_a_stale_index_in_use() {
-        use crate::data_interface::fast_delete::rollback_to_watermark_on;
-        use crate::data_interface::tree_idx::{self, Reconciled};
-        use crate::data_interface::write_state;
+        use crate::store_ops::fast_delete::rollback_to_watermark_on;
+        use crate::store_ops::tree_idx::{self, Reconciled};
+        use crate::store_ops::write_state;
 use aios_increment::write_state::WriteIntent;
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]

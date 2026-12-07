@@ -53,7 +53,7 @@ pub fn parent_gap_refno_count(leaf: &Path, parent: &Path) -> anyhow::Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::dbnum_state::{FileAnomaly, check_file_against_state};
+    use crate::store_ops::dbnum_state::{FileAnomaly, check_file_against_state};
 
     fn p(name: &str) -> PathBuf { PathBuf::from(name) }
 

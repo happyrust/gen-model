@@ -58,7 +58,7 @@ pub struct StorageUpgradeProgress {
     pub full_scope: bool,
     /// 整库升级开始前清掉的目录库解析数据。部分名单没有这一格。
     #[serde(default)]
-    pub shared_wipe: Option<crate::data_interface::fast_delete::SharedParseWipeReport>,
+    pub shared_wipe: Option<crate::store_ops::fast_delete::SharedParseWipeReport>,
     /// 批次还在入队。这段时间任务号还没写上，缺任务号不能判失败。
     #[serde(default)]
     pub scheduling: bool,
@@ -234,7 +234,7 @@ pub(crate) fn is_fresh_database() -> bool {
 
 /// 在启动阶段尚未向 `pe` 写入任何必备库/房间数据前，锁存一次「库里既没有版本记录、也没有 `pe` 行」的结论。
 pub(crate) async fn probe_fresh_database_before_startup_writes() {
-    let is_fresh = match crate::data_interface::storage_version_reconcile::stored_version().await {
+    let is_fresh = match crate::store_ops::storage_version_reconcile::stored_version().await {
         Ok(None) => match aios_core::SUL_DB
             .query("SELECT VALUE id FROM pe LIMIT 1;")
             .await
@@ -258,7 +258,7 @@ pub(crate) async fn probe_fresh_database_before_startup_writes() {
 }
 
 pub(crate) async fn observe_startup(
-    report: &crate::data_interface::storage_version_reconcile::StorageVersionReport,
+    report: &crate::store_ops::storage_version_reconcile::StorageVersionReport,
 ) {
     if report.stored.is_some() {
         FRESH_DATABASE.store(false, Ordering::SeqCst);
@@ -291,7 +291,7 @@ pub async fn write_version_if_fresh_database() -> bool {
     if !FRESH_DATABASE.load(Ordering::SeqCst) {
         return false;
     }
-    if crate::data_interface::storage_version_reconcile::last_report()
+    if crate::store_ops::storage_version_reconcile::last_report()
         .as_ref()
         .is_some_and(|report| report.is_caught_up())
     {
@@ -302,7 +302,7 @@ pub async fn write_version_if_fresh_database() -> bool {
         return false;
     }
     FRESH_DATABASE.store(false, Ordering::SeqCst);
-    let _ = crate::data_interface::storage_version_reconcile::refresh_if_stale().await;
+    let _ = crate::store_ops::storage_version_reconcile::refresh_if_stale().await;
     println!(
         "存储架构版本：全新空库初始化完成，已写入 storage_version:current（version={}）",
         aios_core::model_storage::MODEL_STORAGE_VERSION
@@ -440,7 +440,7 @@ pub async fn start(
             "存储架构升级：先清目录库解析行、cata_dependency_state 和 parse_error，再逐库重新解析"
         );
         Some(
-            crate::data_interface::fast_delete::wipe_shared_parse_rows_for_upgrade()
+            crate::store_ops::fast_delete::wipe_shared_parse_rows_for_upgrade()
                 .await
                 .map_err(|error| {
                     anyhow::anyhow!("升级前清理目录库解析数据失败，未排重新解析批次: {error:#}")
@@ -605,7 +605,7 @@ pub async fn reconcile_progress(
             match write_storage_version_record().await {
                 Ok(()) => {
                     let _ =
-                        crate::data_interface::storage_version_reconcile::refresh_if_stale().await;
+                        crate::store_ops::storage_version_reconcile::refresh_if_stale().await;
                     println!(
                         "存储架构升级完成：{} 个库全部重新解析，已写 storage_version:current（version={}）",
                         progress.requested.len(),
@@ -935,7 +935,7 @@ mod tests {
             .expect("init surql schema");
 
         assert_eq!(
-            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+            crate::store_ops::storage_version_reconcile::stored_version_on(&db)
                 .await
                 .expect("read storage version before upgrade"),
             None
@@ -945,7 +945,7 @@ mod tests {
             .await
             .expect("write storage version");
         assert_eq!(
-            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+            crate::store_ops::storage_version_reconcile::stored_version_on(&db)
                 .await
                 .expect("read storage version after write"),
             Some((MODEL_STORAGE_VERSION, Some(SHAPE_NOTE.to_owned()), Some(REBUILD_NOTE.to_owned())))
@@ -971,7 +971,7 @@ mod tests {
             .await
             .expect("re-init surql schema");
         assert_eq!(
-            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+            crate::store_ops::storage_version_reconcile::stored_version_on(&db)
                 .await
                 .expect("read storage version after schema re-init"),
             Some((MODEL_STORAGE_VERSION, Some(SHAPE_NOTE.to_owned()), Some(REBUILD_NOTE.to_owned())))

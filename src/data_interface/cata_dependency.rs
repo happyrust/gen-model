@@ -29,7 +29,7 @@ use crate::e3d_direct::cata_closure::{
 };
 use aios_e3d_record::ele_data::EleData;
 use crate::e3d_direct::ele_ops::{ElementRows, UdaKeyMap};
-use crate::data_interface::element_batch::{BatchItem, WriteMode, render_item_transactions};
+use crate::store_ops::element_batch::{BatchItem, WriteMode, render_item_transactions};
 
 /// e3d-model 几何管线实读的目录链引用属性（`vendor/e3d-model/tests/reference_reads_guard.rs`：
 /// 有反向表 12 个里指向 CATA 的那一族 + 无表跨单元的 `HSRO` / `LSRO`）。`POSREF` / `STAREF` / `ENDREF`
@@ -499,7 +499,7 @@ pub async fn refresh_moved_catalogues_on(
                 render_dependency_transactions(&rows, uda_keys, WriteMode::Replace)?
             {
                 for sql in sqls {
-                    crate::data_interface::pe_batch::execute_on(db, &sql)
+                    crate::store_ops::pe_batch::execute_on(db, &sql)
                         .await
                         .with_context(|| {
                             format!("refresh moved catalogue rows of dbnum {row_dbnum}")
@@ -520,7 +520,7 @@ pub async fn refresh_moved_catalogues_on(
                     },
                 )
                 .collect::<Vec<_>>();
-            let (sqls, _) = crate::data_interface::element_batch::render_transactions(
+            let (sqls, _) = crate::store_ops::element_batch::render_transactions(
                 &changes,
                 &[],
                 dbnum as i32,
@@ -528,7 +528,7 @@ pub async fn refresh_moved_catalogues_on(
                 WriteMode::Replace,
             )?;
             for sql in sqls {
-                crate::data_interface::pe_batch::execute_on(db, &sql)
+                crate::store_ops::pe_batch::execute_on(db, &sql)
                     .await
                     .with_context(|| {
                         format!("tombstone deleted catalogue rows of dbnum {dbnum}")
@@ -869,7 +869,7 @@ async fn land_dependency_rows_on(
     };
     for (dbnum, batch) in &batches.by_dbnum {
         for sql in &batch.transactions {
-            crate::data_interface::pe_batch::execute_on(db, sql)
+            crate::store_ops::pe_batch::execute_on(db, sql)
                 .await
                 .with_context(|| format!("persist CATA dependency rows for dbnum {dbnum}"))?;
             report.transactions += 1;
@@ -1268,7 +1268,7 @@ mod tests {
         for _ in 0..2 {
             for (dbnum, sqls) in &batches {
                 for sql in sqls {
-                    crate::data_interface::pe_batch::execute_on(&db, sql)
+                    crate::store_ops::pe_batch::execute_on(&db, sql)
                         .await
                         .unwrap();
                 }
@@ -1328,7 +1328,7 @@ mod tests {
             pipeline.contains("cata_dependency::resolve_dependency_rows_on("),
             "数据窗口 apply_one 必须在 Task 侧解 CATA 依赖闭包"
         );
-        let sink = include_str!("window_landing/mod.rs");
+        let sink = include_str!("../store_ops/window_landing/mod.rs");
         assert!(
             sink.contains("cata_dependency::persist_resolved_rows_on(")
                 && sink.contains("window.cata_rows()"),
@@ -1606,7 +1606,7 @@ mod tests {
             refresh.contains("forget_persisted_catalogue_rows(ForgetScope::Catalogue(dbnum))"),
             "Replace / 墓碑之后必须忘掉那一库"
         );
-        let wipe = include_str!("fast_delete.rs")
+        let wipe = include_str!("../store_ops/fast_delete.rs")
             .split_once("pub(crate) async fn wipe_dbnum_for_reinit(")
             .expect("wipe 入口还在").1;
         assert!(
@@ -1616,7 +1616,7 @@ mod tests {
         );
         // 运维口 `DELETE /dbnums/{dbnum}`：同样清行，同样得忘——删的若是目录库，别的任务会因
         // memo 跳过它的依赖行不发；投影里那个库的根也一并清掉。
-        let delete = include_str!("fast_delete.rs")
+        let delete = include_str!("../store_ops/fast_delete.rs")
             .split_once("pub async fn delete_dbnum_fast(")
             .expect("delete_dbnum_fast 还在")
             .1
@@ -1905,7 +1905,7 @@ mod tests {
     #[test]
     fn dependency_rows_resolve_against_the_given_database() {
         // 建 locator 的收尾会 flush_on 进程级解析失败账本，和 parse_error 的测试共用一把锁。
-        crate::data_interface::parse_error::with_ledger_locked(async {
+        crate::store_ops::parse_error::with_ledger_locked(async {
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("dep").use_db("rows_on").await.unwrap();
             let mut option = DbOption::default();
@@ -1934,7 +1934,7 @@ mod tests {
     fn refreshing_moved_catalogues_builds_its_locator_on_the_given_database() {
         use crate::e3d_direct::cata_closure;
         // 建 locator 要 flush 账本，和 parse_error 的测试共用一把锁。
-        crate::data_interface::parse_error::with_ledger_locked(async {
+        crate::store_ops::parse_error::with_ledger_locked(async {
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("dep").use_db("refresh_on").await.unwrap();
             let mut option = DbOption::default();
@@ -2192,7 +2192,7 @@ mod tests {
             return;
         };
         // 闭包解析会动进程级的解析失败账本：与 parse_error 的测试共用一把锁。
-        crate::data_interface::parse_error::with_ledger_locked(async {
+        crate::store_ops::parse_error::with_ledger_locked(async {
             let started = std::time::Instant::now();
             let (design_dbnum, seeds, read, unreadable) =
                 live_library_seeds(&resolver, &template_dir, &file).expect("读设计库");
@@ -2263,7 +2263,7 @@ mod tests {
             if land {
                 let land_started = std::time::Instant::now();
                 for sql in &transactions {
-                    crate::data_interface::pe_batch::execute_on(&db, sql)
+                    crate::store_ops::pe_batch::execute_on(&db, sql)
                         .await
                         .unwrap_or_else(|error| panic!("落库失败：{error:#}"));
                 }

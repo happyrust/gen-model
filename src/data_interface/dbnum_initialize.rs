@@ -23,7 +23,7 @@ use aios_e3d_record::frozen_source::FrozenSource;
 use crate::data_interface::generation_root::GenerationRoot;
 use crate::data_interface::ingest_progress;
 use crate::data_interface::manual_update::{ModelUnitResult, UnitGenStatus, UnitKind};
-use crate::data_interface::persist_writer::{
+use crate::store_ops::persist_writer::{
     Lane, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
 use aios_increment::task_end::{RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome};
@@ -196,7 +196,7 @@ struct DataHalfReport {
     /// 父层补缺摄入了母库（`Fresh`，已有行赢）；补过之后 `parsed_count` 不再能与 pe 行数对账。
     parent_filled: bool,
     /// 入库时已经送进属性 lane 的层级索引（[`send_tree_index`]）；状态行等收尾那一笔写。
-    tree_index: Option<crate::data_interface::tree_idx::IngestIndex>,
+    tree_index: Option<crate::store_ops::tree_idx::IngestIndex>,
 }
 
 /// 跑一次初始化。返回 `Err` = 库里已经清干净（或清不干净也已经报出来），下一轮从 0 重来。
@@ -279,7 +279,7 @@ pub(crate) async fn initialize(
         futures::future::join(attributes.drain(), model_lane.drain()).await;
     drop(progress);
     // 解析任务是 spawn 出去的，攒下的属性解析失败在这里落库；排在裁决之前——解析失败恰恰是最需要留痕的那一次。
-    if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
+    if let Err(error) = crate::store_ops::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
     }
 
@@ -631,8 +631,8 @@ async fn data_half(
 
 /// 同一个 refno 只留先流进来的那一个：叶子在前、母库在后，与 `Fresh`（`INSERT IGNORE`，已有行赢）落库的结果一致。
 fn first_wins(
-    elements: Vec<crate::data_interface::tree_idx::Element>,
-) -> Vec<crate::data_interface::tree_idx::Element> {
+    elements: Vec<crate::store_ops::tree_idx::Element>,
+) -> Vec<crate::store_ops::tree_idx::Element> {
     let mut seen = std::collections::HashSet::with_capacity(elements.len());
     elements
         .into_iter()
@@ -644,11 +644,11 @@ fn first_wins(
 /// 没走到收尾的任何情形都没有状态行，半套索引不会被当成可用。库不能建索引时只出声，留给收尾之后的后台对账。
 async fn send_tree_index(
     dbnum: u32,
-    elements: &[crate::data_interface::tree_idx::Element],
+    elements: &[crate::store_ops::tree_idx::Element],
     sender: &flume::Sender<WriteJob>,
-) -> anyhow::Result<Option<crate::data_interface::tree_idx::IngestIndex>> {
+) -> anyhow::Result<Option<crate::store_ops::tree_idx::IngestIndex>> {
     let render_started = Instant::now();
-    let (statements, index) = match crate::data_interface::tree_idx::render_ingest(dbnum, elements) {
+    let (statements, index) = match crate::store_ops::tree_idx::render_ingest(dbnum, elements) {
         Ok(rendered) => rendered,
         Err(reason) => {
             println!("[tree_idx] dbnum={dbnum} 入库时不写索引：{reason}；收尾之后由后台对账处理");
@@ -656,7 +656,7 @@ async fn send_tree_index(
         }
     };
     let render_ms = render_started.elapsed().as_millis();
-    crate::data_interface::tree_idx::wait_for_reconcile(dbnum).await;
+    crate::store_ops::tree_idx::wait_for_reconcile(dbnum).await;
     let enqueue_started = Instant::now();
     let transactions = statements.len();
     for (number, sql) in statements.into_iter().enumerate() {
@@ -783,7 +783,7 @@ async fn model_half_inner(
         root_strings.len()
     );
     let failure_policy =
-        crate::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback;
+        crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback;
     let cap = crate::fast_model::model_initial_persist::default_transaction_cap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let produce = async {
@@ -1007,7 +1007,7 @@ pub(crate) async fn clear_model_face_before_initial_on(
     }
     let mut cleared = 0usize;
     for pass in 1..=ENTRY_CLEAR_PASSES {
-        let scope = crate::data_interface::fast_delete::model_face_scope_on(db, dbnum)
+        let scope = crate::store_ops::fast_delete::model_face_scope_on(db, dbnum)
             .await
             .context("拒绝 Initial 直写（先人工核对这些行）")?;
         if scope.is_empty() {
@@ -1021,7 +1021,7 @@ pub(crate) async fn clear_model_face_before_initial_on(
             );
         }
         cleared += scope.residue_rows;
-        crate::data_interface::fast_delete::wipe_model_face_residue_on(db, dbnum, scope.ref0s)
+        crate::store_ops::fast_delete::wipe_model_face_residue_on(db, dbnum, scope.ref0s)
             .await?;
         #[cfg(test)]
         if let Ok(Some(landing)) =
@@ -1031,7 +1031,7 @@ pub(crate) async fn clear_model_face_before_initial_on(
         }
         // 区间之外、`dbnum` 列还点得到的残留 wipe 够不着——删完复查。
         let leftover =
-            crate::data_interface::fast_delete::model_face_residue_rows_on(db, dbnum).await?;
+            crate::store_ops::fast_delete::model_face_residue_rows_on(db, dbnum).await?;
         if leftover == 0 {
             return Ok(cleared);
         }
@@ -1285,7 +1285,7 @@ mod tests {
 
     #[test]
     fn the_leaf_wins_when_the_parent_fills_the_same_refno() {
-        use crate::data_interface::tree_idx::Element;
+        use crate::store_ops::tree_idx::Element;
         let refno = |n: u32| aios_core::RefU64::from_two_nums(7997 | (1 << 13), n);
         let element = |n: u32, noun: &str| Element {
             refno: refno(n),

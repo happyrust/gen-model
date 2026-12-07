@@ -23,8 +23,8 @@ use surrealdb::engine::any::Any;
 use super::handlers::{ProjectReq, resolve_identity};
 use super::{ApiError, AppState};
 use aios_database::data_interface::increment_host::{DataPhase, ManualEnqueueOptions};
-use aios_database::data_interface::dbnum_state::{self, DbnumState};
-use aios_database::data_interface::write_state;
+use aios_database::store_ops::dbnum_state::{self, DbnumState};
+use aios_database::store_ops::write_state;
 use aios_increment::write_state::WriteState;
 
 /// 一个读库分项的上限：库一断，SDK 会把查询挂在自动重连上永不返回（同 `/health` 的分项预算）。

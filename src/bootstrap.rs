@@ -231,7 +231,7 @@ fn acquire_process_file_lock(
 }
 
 static DATABASE_WRITER_LOCK: OnceLock<
-    Result<Option<crate::data_interface::database_writer_lock::DatabaseWriterLock>, String>,
+    Result<Option<crate::store_ops::database_writer_lock::DatabaseWriterLock>, String>,
 > = OnceLock::new();
 
 fn acquire_database_writer_lock(db_option: &DbOption) -> Result<(), String> {
@@ -242,7 +242,7 @@ fn acquire_database_writer_lock_with_handoff(
     db_option: &DbOption,
     deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
-    use crate::data_interface::database_writer_lock::{self as writer_lock, WriterLockError};
+    use crate::store_ops::database_writer_lock::{self as writer_lock, WriterLockError};
 
     let wanted =
         writer_lock::WriterIdentity::from_db_option(db_option, crate::options::store_mode());
@@ -507,7 +507,7 @@ pub fn init_host_bridges() {
     crate::mbd::ensure_host_configs();
     crate::fast_model::rule_check::ensure_host_registered();
     crate::rvm_check::ensure_host_registered();
-    crate::data_interface::dbnum_state::register_in_flight_probe(|dbnum| {
+    crate::store_ops::dbnum_state::register_in_flight_probe(|dbnum| {
         crate::data_interface::task_registry::TaskRegistry::global()
             .has_running_data_batch_for(dbnum)
     });
@@ -815,7 +815,7 @@ pub async fn prepare_host_runtime(base: ProcessBootstrap) -> anyhow::Result<Prep
         "data-face-claim",
         "数据面签名校验/认领（同一持久库不许多面孔）",
     );
-    crate::data_interface::data_face_signature::validate_or_claim(
+    crate::store_ops::data_face_signature::validate_or_claim(
         &base.db_option.project_name,
         &base.db_option.surreal_ns,
     )
@@ -902,7 +902,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
     let stage = startup_step_begin("increment-state", "检查增量状态表（dbnum 水位存储兼容）");
     let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
     let migrated =
-        crate::data_interface::dbnum_state::ensure_increment_state_storage(&protected).await?;
+        crate::store_ops::dbnum_state::ensure_increment_state_storage(&protected).await?;
     startup_step_done("increment-state", stage, &format!("migrated={migrated}"));
     let stage = startup_step_begin(
         "dbnum-event-retire",
@@ -926,10 +926,10 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         "模型/房间水位兼容播种（数据水位兜底两枚水位）",
     );
     let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
-    match crate::data_interface::dbnum_state::seed_legacy_model_watermarks(&protected).await {
+    match crate::store_ops::dbnum_state::seed_legacy_model_watermarks(&protected).await {
         Ok(seeds) => {
             for line in
-                crate::data_interface::dbnum_state::legacy_model_watermark_seed_lines(&seeds)
+                crate::store_ops::dbnum_state::legacy_model_watermark_seed_lines(&seeds)
             {
                 println!("{line}");
             }
@@ -958,8 +958,8 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
     );
 
     let stage = startup_step_begin("watermark-mirror", "水位内存镜像水化");
-    crate::data_interface::dbnum_state::enable_watermark_mirror();
-    let hydrated_states = crate::data_interface::dbnum_state::hydrate_watermark_mirror().await?;
+    crate::store_ops::dbnum_state::enable_watermark_mirror();
+    let hydrated_states = crate::store_ops::dbnum_state::hydrate_watermark_mirror().await?;
     increment.seed_essential_known(hydrated_states.iter().map(|state| {
         (
             state.file_path.clone(),
@@ -976,9 +976,9 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         &format!("dbnums={}", hydrated_states.len()),
     );
     if !crate::options::data_face().is_read_through() {
-        crate::data_interface::tree_idx::start(hydrated_states.iter().map(|state| state.dbnum));
+        crate::store_ops::tree_idx::start(hydrated_states.iter().map(|state| state.dbnum));
     }
-    crate::data_interface::storage_upgrade::probe_fresh_database_before_startup_writes().await;
+    crate::store_ops::storage_upgrade::probe_fresh_database_before_startup_writes().await;
     let stage = startup_step_begin("retired-tables", "确认退役表与函数不存在（一次性幂等迁移）");
     retire_publish_run_tables().await;
     startup_step_done("retired-tables", stage, "");
@@ -1630,7 +1630,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
     let mut ok_count = 0usize;
     let mut lag_list = Vec::new();
     for dbnum in &in_scope {
-        match crate::data_interface::dbnum_state::read(*dbnum).await {
+        match crate::store_ops::dbnum_state::read(*dbnum).await {
             Ok(Some(state))
                 if state.initialized
                     && (state.file_latest_sesno <= 0
@@ -2184,7 +2184,7 @@ async fn prepare_read_through_runtime(
     startup_step_done("store-connect", stage, "");
     let stage = startup_step_begin("surql-embedded", "灌入编译期内置 surql 函数快照");
     if !crate::options::store_mode().is_durable() {
-        crate::data_interface::embedded_surql::define_embedded_functions().await?;
+        crate::store_ops::embedded_surql::define_embedded_functions().await?;
     }
     startup_step_done("surql-embedded", stage, "");
     let stage = startup_step_begin("db-manager", "构造 AiosDBManager（读配置，不碰项目目录）");
@@ -2346,11 +2346,11 @@ async fn run_read_through_runtime(
             match ensure_store_connected(&mirror_option).await {
                 Ok(()) => {
                     if let Err(error) =
-                        crate::data_interface::embedded_surql::define_embedded_functions().await
+                        crate::store_ops::embedded_surql::define_embedded_functions().await
                     {
                         log::error!("mirror schema installation failed: {error:#}");
                     }
-                    match crate::data_interface::mirror_spool::MirrorSpool::for_process(
+                    match crate::store_ops::mirror_spool::MirrorSpool::for_process(
                         &mirror_option.surreal_ns,
                         &mirror_option.project_name,
                         &mirror_option.mdb_name,

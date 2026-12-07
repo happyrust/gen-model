@@ -105,7 +105,7 @@ pub async fn finalize_attempt(
         token.as_deref(),
     )
     .await?;
-    crate::data_interface::dbnum_state::invalidate_mirrored_on(db, dbnum);
+    crate::store_ops::dbnum_state::invalidate_mirrored_on(db, dbnum);
     Ok(())
 }
 

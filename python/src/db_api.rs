@@ -353,7 +353,7 @@ pub fn watermark(py: Python<'_>, dbnum: u32) -> PyResult<u32> {
     ensure_connected()?;
     py.detach(|| {
         runtime().block_on(
-            aios_database::data_interface::sesno_range::SesnoRangeResolver::query_watermark(dbnum),
+            aios_database::store_ops::sesno_range::SesnoRangeResolver::query_watermark(dbnum),
         )
     })
     .map_err(anyhow_to_py)

@@ -227,31 +227,7 @@ pub(crate) fn stage_label(stage: &str) -> &str {
 
 /// 数据提交与提交后收敛的全局串行段（ADR-011 2026-08-09 修订；ADR-056 改名，
 /// 稳态 DESI 直写并发（D10-B），`apply_one` 的 `finalize_attempt` 与提交后空间
-pub(crate) static DATA_COMMIT_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// 按库的「任务在飞」锁：`execute_frozen_batch` 从写入标记到收尾一直攥着它。
-/// 清理（`fast_delete::wipe_dbnum_model_face`）再试这一把，拿不到就回 busy，不切进任务中间。按需删除
-pub(crate) static DBNUM_TASK_LOCKS: std::sync::OnceLock<dashmap::DashMap<u32, Arc<tokio::sync::Mutex<()>>>> =
-    std::sync::OnceLock::new();
-
-pub(crate) fn dbnum_task_lock(dbnum: u32) -> Arc<tokio::sync::Mutex<()>> {
-    DBNUM_TASK_LOCKS
-        .get_or_init(dashmap::DashMap::new)
-        .entry(dbnum)
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
-}
-
-pub(crate) async fn lock_dbnum_task(dbnum: u32) -> tokio::sync::OwnedMutexGuard<()> {
-    dbnum_task_lock(dbnum).lock_owned().await
-}
-
-/// 拿不到就立刻返回，不等。整库模型清理用它：有任务在飞就 409，一行不删。
-pub(crate) fn try_lock_dbnum_task(
-    dbnum: u32,
-) -> Result<tokio::sync::OwnedMutexGuard<()>, tokio::sync::TryLockError> {
-    dbnum_task_lock(dbnum).try_lock_owned()
-}
+pub(crate) use crate::store_ops::commit_locks::{DATA_COMMIT_SERIAL, DBNUM_TASK_LOCKS, dbnum_task_lock, lock_dbnum_task, try_lock_dbnum_task};
 
 /// 配置的会话预算（`AIOS_INCREMENT_WINDOW_MAX_SESSIONS`，缺省 / 0 = 整段一次应用）。
 /// 旧名 `AIOS_STAGING_WINDOW_MAX_SESSIONS` 随 kv-mem 暂存退役（ADR-056）改名；部署里

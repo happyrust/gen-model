@@ -33,7 +33,7 @@ use crate::data_interface::increment_host::{
     CatalogueCandidate, DataPhase, IncrementHost, PhaseBlocker, select_catalogue_candidates,
 };
 use crate::e3d_direct::project_paths::{MountState, path_starts_with};
-use crate::data_interface::sesno_range::COLD_START_DB_TYPES;
+use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 use crate::data_interface::sweep_log;
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
@@ -848,7 +848,7 @@ where
 }
 
 pub(crate) fn sys_meta_escalation_detail(
-    state: Option<&crate::data_interface::dbnum_state::DbnumState>,
+    state: Option<&crate::store_ops::dbnum_state::DbnumState>,
     project: &str,
     path: &Path,
     db_type: &str,
@@ -1414,7 +1414,7 @@ pub(crate) fn classify_changed_file_disposition(
 pub(crate) use aios_increment::discovery::is_unchanged_caught_up_desi_state;
 
 pub(crate) fn is_unchanged_sys_meta_state(
-    state: &crate::data_interface::dbnum_state::DbnumState,
+    state: &crate::store_ops::dbnum_state::DbnumState,
     project: &str,
     path: &Path,
     db_type: &str,
@@ -1435,7 +1435,7 @@ pub(crate) fn is_unchanged_sys_meta_state(
 }
 
 pub(crate) fn is_runtime_sys_append_without_sesno_change(
-    state: &crate::data_interface::dbnum_state::DbnumState,
+    state: &crate::store_ops::dbnum_state::DbnumState,
     project: &str,
     path: &Path,
     db_type: &str,

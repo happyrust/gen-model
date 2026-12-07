@@ -678,14 +678,14 @@ fn chain_time(source_file: &Path, sesno: u32) -> Option<String> {
         .rfc3339()
 }
 
-/// 所属库此刻的事实。水位行走镜像（[`crate::data_interface::dbnum_state::read`]）；读透形态没有这张表，
+/// 所属库此刻的事实。水位行走镜像（[`crate::store_ops::dbnum_state::read`]）；读透形态没有这张表，
 /// 不白读（与 `/dbnums` 同一个做法）。库级判决与路由各用它们自己的那一个纯函数，不在这里重拼。
 pub async fn library_status(
     scope: &NodeScope,
     in_watch_scope: bool,
 ) -> anyhow::Result<LibraryStatus> {
-    use crate::data_interface::dbnum_consistency::{RootCensus, verdict};
-    use crate::data_interface::dbnum_state::{self, DbnumState};
+    use crate::store_ops::dbnum_consistency::{RootCensus, verdict};
+    use crate::store_ops::dbnum_state::{self, DbnumState};
     use crate::data_interface::task_registry::TaskRegistry;
 
     let dbnum = scope.dbnum;

@@ -1258,7 +1258,7 @@ async fn dual_pe_rows_replace_in_place_and_keep_their_edges() {
     let Some((mem, fork, _guard)) = dual_dbs("pe_replace").await else {
         return;
     };
-    let assignments = crate::data_interface::element_batch::PE_REPLACE_ASSIGNMENTS;
+    let assignments = crate::store_ops::element_batch::PE_REPLACE_ASSIGNMENTS;
     let seed = "INSERT IGNORE INTO pe [\
                   { id: pe:⟨8000_30⟩, name: '/OLD', noun: 'BRAN', dbnum: 8000, sesno: 1, deleted: false, owner: pe:⟨8000_31⟩ },\
                   { id: pe:⟨8000_31⟩, name: '/Z', noun: 'ZONE', dbnum: 8000, sesno: 1, deleted: false }];\n\

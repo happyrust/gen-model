@@ -32,7 +32,7 @@ use crate::e3d_direct::e3d_collector::RetiredTypeRow;
 use crate::e3d_direct::ele_ops::{
     ElementRows, PersistElementChange, PersistElementState, UdaKeyMap,
 };
-use crate::data_interface::pe_batch;
+use crate::store_ops::pe_batch;
 use aios_increment::tx_limits::DataTxLimits;
 
 /// `pe` 行原地替换时逐列覆盖的字段——与 `SPdmsElement::gen_sur_json` 写出的字段一一对应

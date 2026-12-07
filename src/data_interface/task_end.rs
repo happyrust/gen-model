@@ -1,6 +1,6 @@
 use surrealdb::{Surreal, engine::any::Any};
 
-use super::dbnum_state;
+use crate::store_ops::dbnum_state;
 use aios_increment::task_end::{
     RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskEndReceipt, TaskModelOutcome,
 };
@@ -9,7 +9,7 @@ fn active_source_token(end: &TaskEnd) -> Option<String> {
     if end.data.is_none() {
         return None;
     }
-    super::increment_tail::active_source_token(end.dbnum, end.target_sesno)
+    crate::store_ops::increment_tail::active_source_token(end.dbnum, end.target_sesno)
 }
 
 pub(crate) fn render_task_end_tail(end: &TaskEnd) -> String {

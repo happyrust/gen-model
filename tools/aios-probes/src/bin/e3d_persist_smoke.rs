@@ -146,7 +146,7 @@ async fn main() -> anyhow::Result<()> {
         .generate_and_persist_roots(
             dbnum,
             &roots,
-            aios_database::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback,
+            aios_database::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback,
             None,
         )
         .await
@@ -808,7 +808,7 @@ async fn directed(dbnum: u32, root: &str) -> anyhow::Result<()> {
         .generate_and_persist_roots(
             dbnum,
             &roots,
-            aios_database::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback,
+            aios_database::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback,
             None,
         )
         .await

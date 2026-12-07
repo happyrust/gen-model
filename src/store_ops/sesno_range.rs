@@ -38,7 +38,7 @@ impl SesnoRangeResolver {
     }
 
     pub async fn query_watermark(dbnum: u32) -> anyhow::Result<u32> {
-        let applied = crate::data_interface::dbnum_state::applied_sesno(dbnum).await?;
+        let applied = crate::store_ops::dbnum_state::applied_sesno(dbnum).await?;
         Ok(applied.max(0) as u32)
     }
 
@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn production_call_sites_pass_skip_cata_false() {
-        let source = include_str!("manual_update.rs");
+        let source = include_str!("../data_interface/manual_update.rs");
         let needle = concat!("SesnoRangeResolver::new()");
         let mut sites = 0;
         let mut cursor = 0;

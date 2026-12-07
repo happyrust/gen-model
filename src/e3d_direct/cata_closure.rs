@@ -427,7 +427,7 @@ impl InMemoryCataLocator {
         }
 
         // 扫库是同步的，攒下的扫描失败在这里落库（见 `scan_db_ref0s`）。
-        if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
+        if let Err(error) = crate::store_ops::parse_error::flush_on(db).await {
             log::warn!("{error:#}");
         }
 
@@ -731,7 +731,7 @@ fn scan_identity_ref0s(path: &Path, _db_type: &str, project: &str) -> anyhow::Re
 fn scan_db_ref0s(path: &Path, project: &str) -> anyhow::Result<Vec<u32>> {
     match crate::e3d_direct::on_demand_db::scan_ref0s(path, project) {
         Ok(ref0s) if !ref0s.is_empty() => {
-            crate::data_interface::parse_error::note_file_success(path);
+            crate::store_ops::parse_error::note_file_success(path);
             Ok(ref0s)
         }
         Ok(_) => {
@@ -739,7 +739,7 @@ fn scan_db_ref0s(path: &Path, project: &str) -> anyhow::Result<Vec<u32>> {
                 "CATA Ref0 权威扫描返回空集合，拒绝发布空缓存: {}",
                 path.display()
             );
-            crate::data_interface::parse_error::note_file_failure(path, &format!("{error:#}"));
+            crate::store_ops::parse_error::note_file_failure(path, &format!("{error:#}"));
             Err(error)
         }
         Err(error) => {
@@ -747,7 +747,7 @@ fn scan_db_ref0s(path: &Path, project: &str) -> anyhow::Result<Vec<u32>> {
                 "[paged_db] locator_scan_failed path={} error={error:#}",
                 path.display()
             );
-            crate::data_interface::parse_error::note_file_failure(path, &format!("{error:#}"));
+            crate::store_ops::parse_error::note_file_failure(path, &format!("{error:#}"));
             Err(error)
         }
     }
@@ -1080,7 +1080,7 @@ async fn parse_refnos_with_session(
                         children,
                     },
                 );
-                crate::data_interface::parse_error::note_element_success(&refno.to_pe_key());
+                crate::store_ops::parse_error::note_element_success(&refno.to_pe_key());
             }
             Ok(None) => {}
             Err(error) => {
@@ -1090,7 +1090,7 @@ async fn parse_refnos_with_session(
                 // 解析失败：跳过，由调用方按 cache-miss 处理。日志之外还要留痕——
                 let target = refno.to_pe_key();
                 log::warn!("[paged_db] element_parse_skipped refno={target} error={error:#}");
-                crate::data_interface::parse_error::note_element_failure(
+                crate::store_ops::parse_error::note_element_failure(
                     &target,
                     &format!("{error:#}"),
                 );
@@ -1099,7 +1099,7 @@ async fn parse_refnos_with_session(
     }
     // 攒在进程内的这一批在这里落库：本函数是逐元素循环最近的 async 收口点，
     // 循环里逐条 UPSERT 会把「一个坏文件」变成「解析卡死」。
-    if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
+    if let Err(error) = crate::store_ops::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
     }
     Ok(out)
@@ -2018,7 +2018,7 @@ mod tests {
     #[test]
     fn a_locator_built_on_another_database_is_not_cached() {
         // 建 locator 的收尾会 flush_on 进程级解析失败账本，和 parse_error 的测试共用一把锁。
-        crate::data_interface::parse_error::with_ledger_locked(async {
+        crate::store_ops::parse_error::with_ledger_locked(async {
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("cata").use_db("uncached").await.unwrap();
             let project = format!("Q5Uncached{}", std::process::id());

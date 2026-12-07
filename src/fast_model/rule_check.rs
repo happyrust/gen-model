@@ -81,8 +81,8 @@ impl RuleCheckHost for GenModelRuleCheckHost {
     fn list_dbnum_watermarks(&self) -> BoxFuture<'_, anyhow::Result<Vec<DbnumWatermarkSnapshot>>> {
         Box::pin(async {
             let (states, write_states) = tokio::try_join!(
-                crate::data_interface::dbnum_state::list_registered(),
-                crate::data_interface::write_state::load_all(),
+                crate::store_ops::dbnum_state::list_registered(),
+                crate::store_ops::write_state::load_all(),
             )?;
             let write_map: BTreeMap<u32, String> = write_states
                 .into_iter()

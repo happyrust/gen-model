@@ -1,4 +1,4 @@
-use crate::data_interface::geom_error::{self, BOOL_NEG, BOOL_POS};
+use crate::store_ops::geom_error::{self, BOOL_NEG, BOOL_POS};
 use crate::fast_model::manifold_csg::{load_manifold, manifold_to_plant_mesh, subtract_negatives};
 use crate::fast_model::manifold_types::{CataNegGroup, GmGeoData, ManiGeoTransQuery, NegInfo};
 use aios_core::error::{init_deserialize_error, init_query_error};
@@ -524,7 +524,7 @@ pub async fn apply_insts_boolean_manifold_single(
                                             )
                                         })?;
                                     let mesh_id_literal =
-                                        crate::data_interface::dbnum_state::escape_surql_str(
+                                        crate::store_ops::dbnum_state::escape_surql_str(
                                             &mesh_id,
                                         );
                                     // 写 booled=true（Spec 019 FR-005）：

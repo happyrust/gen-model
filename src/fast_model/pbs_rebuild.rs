@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::embedded_surql::replay_hd_room_code_on;
+use crate::store_ops::embedded_surql::replay_hd_room_code_on;
 
 /// 接口触发（`POST /api/v1/pbs/rebuild`）。
 pub const TRIGGER_API: &str = "api";

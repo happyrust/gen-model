@@ -21,7 +21,7 @@ use crate::e3d_direct::ele_ops::{
     terminal_persist_changes,
 };
 use aios_e3d_record::frozen_source::FrozenSource;
-use crate::data_interface::sesno_range::COLD_START_DB_TYPES;
+use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 
 const DATACENTER_VERSION: &str = "datacenter_version";
 /// 交付删除记录表（plan `docs/plans/2026-09-22-datacenter-delete-records-dev-plan.md` D1）：
@@ -674,7 +674,7 @@ pub(crate) struct DatacenterDeleteRecord<'a> {
 pub(crate) fn render_datacenter_delete_insert_ignore(
     record: &DatacenterDeleteRecord<'_>,
 ) -> String {
-    use crate::data_interface::dbnum_state::escape_surql_str;
+    use crate::store_ops::dbnum_state::escape_surql_str;
     let pe = record.refno.to_pe_key();
     let name = escape_surql_str(record.name);
     let zone = record
@@ -1232,7 +1232,7 @@ impl IncrementPipeline {
         let target_sesno = u32::try_from(end_sesno)?;
         // 本窗的结构行（pe / ATT_ / CATA 依赖 / `ref_rev` / 随窗语句）先在内存里装成一份窗口产物，
         // 再**同步**落库——内存 → 语句 → 库，一步到位（ADR-071 D1 / D11）：没有 journal、没有
-        let window = crate::data_interface::window_landing::WindowLanding {
+        let window = crate::store_ops::window_landing::WindowLanding {
             project: &project,
             dbnum,
             db_type,
@@ -1247,7 +1247,7 @@ impl IncrementPipeline {
         };
         let landing = StageTimings::measure(
             &mut timings.persist,
-            crate::data_interface::window_landing::land_increment_window(
+            crate::store_ops::window_landing::land_increment_window(
                 env.db,
                 env.db_option,
                 u64::from(target_sesno),
@@ -1283,7 +1283,7 @@ impl IncrementPipeline {
         // model phase runs after the watermark (ADR-025 §7 / ADR-056 D1), so
         StageTimings::measure(
             &mut timings.finalize,
-            crate::data_interface::increment_tail::finalize_attempt(
+            crate::store_ops::increment_tail::finalize_attempt(
                 env.db,
                 dbnum,
                 end_sesno,
@@ -1479,7 +1479,7 @@ impl IncrementPipeline {
         for tx_sql in &batches {
             // `.check()`：把事务内被取消/失败的语句错误上浮为 Err。原实现只 map_err
             // 传输错误、未 check 语句级错误，事务被取消时仍可能返回 Ok → 水位误推进。
-            crate::data_interface::pe_batch::execute_on(&SUL_DB, tx_sql).await?;
+            crate::store_ops::pe_batch::execute_on(&SUL_DB, tx_sql).await?;
         }
 
         println!(
@@ -1503,14 +1503,14 @@ impl IncrementPipeline {
         uda_keys: &UdaKeyMap,
     ) -> anyhow::Result<(
         Vec<String>,
-        crate::data_interface::element_batch::ElementBatchReport,
+        crate::store_ops::element_batch::ElementBatchReport,
     )> {
-        crate::data_interface::element_batch::render_transactions(
+        crate::store_ops::element_batch::render_transactions(
             changes,
             retired,
             dbnum,
             uda_keys,
-            crate::data_interface::element_batch::WriteMode::Replace,
+            crate::store_ops::element_batch::WriteMode::Replace,
         )
     }
 
@@ -2122,7 +2122,7 @@ mod cache_tests {
         let datacenter = at(
             "Self::datacenter_statements(env.db, &range_eles, db_type, dbnum, &session_time_of)",
         );
-        let artifact = at("crate::data_interface::window_landing::WindowLanding {");
+        let artifact = at("crate::store_ops::window_landing::WindowLanding {");
         let landed = at("land_increment_window(");
         let recheck = at("reopen_verified()");
         let finalize = at("increment_tail::finalize_attempt(");
@@ -2313,7 +2313,7 @@ mod cache_tests {
             .expect("渲染还在 Task");
         assert!(guarded < rendered, "读透形态必须在渲染之前就跳过");
         let artifact = body
-            .split_once("crate::data_interface::window_landing::WindowLanding {")
+            .split_once("crate::store_ops::window_landing::WindowLanding {")
             .expect("落库输入组装还在").1.split_once("};").expect("组装有结尾").0;
         assert!(
             artifact.contains("reverse_index_statements: &reverse_index_statements,"),
@@ -2563,7 +2563,7 @@ mod cache_tests {
         assert!(invalidate < listed && listed < landed, "Task 侧：失效 → 名单进窗口产物 → 才落库: {body}");
 
         // 那个文件是 CRLF，别拿 "\n}\n" 当函数结尾切；测试模块头是稳的。
-        let landing = include_str!("window_landing/mod.rs")
+        let landing = include_str!("../store_ops/window_landing/mod.rs")
             .split_once("pub async fn land_increment_window(")
             .expect("落库入口还在")
             .1

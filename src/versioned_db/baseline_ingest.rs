@@ -26,7 +26,7 @@ use crate::e3d_direct::e3d_collector::{
 };
 use crate::data_interface::ingest_progress::{self, IngestProgress};
 use aios_e3d_record::frozen_source::FrozenSource;
-use crate::data_interface::persist_writer::WriteSegment;
+use crate::store_ops::persist_writer::WriteSegment;
 use crate::e3d_direct::uda_keys::UdaKeyMap;
 use crate::sul_db_link::{LinkHandle, LinkKind, LinkLost};
 use crate::versioned_db::baseline::{
@@ -34,7 +34,7 @@ use crate::versioned_db::baseline::{
 };
 
 /// 队列、单写者与它们的纪律都在 [`persist_writer`] 里，模型 lane 用的是同一份。
-pub(crate) use crate::data_interface::persist_writer::{
+pub(crate) use crate::store_ops::persist_writer::{
     Lane, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
 /// `sync_chunk_size` 没写时一块的元素数（与 legacy 同值：对绝大多数库等于整文件一块）。
@@ -87,13 +87,13 @@ pub(crate) struct StreamedBaseline {
     uda_misses_warning: Option<String>,
     /// 这个文件流进 lane 的每个元素在层级里的位置，按流出的顺序（入库时直接写 `tree_idx` 用，ADR-114 D3）。
     /// 只有设计库、开关 `AIOS_TREE_IDX_INGEST` 开着、不是读透形态时才攒，否则为 `None`。
-    pub(crate) hierarchy: Option<Vec<crate::data_interface::tree_idx::Element>>,
+    pub(crate) hierarchy: Option<Vec<crate::store_ops::tree_idx::Element>>,
 }
 
 impl StreamedBaseline {
     /// 裁决通过之后的收尾：销掉旧进程可能留下的 ATTRS 账、打解析回执。
     pub(crate) fn acknowledge(&self, started: Instant) {
-        crate::data_interface::parse_error::note_attrs_success(&self.file_name);
+        crate::store_ops::parse_error::note_attrs_success(&self.file_name);
         if let Some(warning) = &self.uda_misses_warning {
             log::warn!("{}: {warning}", self.file_name);
             println!("{}: {warning}", self.file_name);
@@ -209,7 +209,7 @@ pub async fn ingest_file(
     drop(sender);
     let writer = lane.drain().await;
     // 解析任务是 spawn 出去的，攒下的属性解析失败在这里落库（见 `note_attrs_failure`）。
-    if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
+    if let Err(error) = crate::store_ops::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
     }
     let streamed = match judge_streamed(streamed, &writer) {
@@ -359,7 +359,7 @@ pub(crate) async fn stream_frozen_into_on(
     let dependency_seeds = Arc::new(Mutex::new(BTreeSet::<RefU64>::new()));
     // 层级位置：随渲染顺手攒下，整库流完后由编排层一次算出 tree_idx 的全部路径。流的顺序不是先父后子，
     let hierarchy = (is_design
-        && crate::data_interface::tree_idx::ingest_enabled()
+        && crate::store_ops::tree_idx::ingest_enabled()
         && !crate::options::data_face().is_read_through())
     .then(|| Arc::new(Mutex::new(Vec::new())));
     // 入库进度（spec 041）：只有初始化作用域里的第一条流计数。阻塞线程不继承 task-local，在这里先拿到。
@@ -475,12 +475,12 @@ fn dispatch_chunk(
     is_design: bool,
     uda_keys: &UdaKeyMap,
     dependency_seeds: &Mutex<BTreeSet<RefU64>>,
-    hierarchy: Option<&Mutex<Vec<crate::data_interface::tree_idx::Element>>>,
+    hierarchy: Option<&Mutex<Vec<crate::store_ops::tree_idx::Element>>>,
     sender: &flume::Sender<WriteJob>,
     progress: Option<&IngestProgress>,
 ) -> anyhow::Result<()> {
     for ignored in &chunk.ignored {
-        crate::data_interface::parse_error::note_element_failure(
+        crate::store_ops::parse_error::note_element_failure(
             &ignored.refno.to_string(),
             &ignored.reason,
         );
@@ -582,7 +582,7 @@ async fn persist_dependency_closure(
     let batches = cata_dependency::render_dependency_transactions_unpersisted(
         &rows,
         uda_keys,
-        crate::data_interface::element_batch::WriteMode::Fresh,
+        crate::store_ops::element_batch::WriteMode::Fresh,
     )?;
     let render_ms = render_started.elapsed().as_millis();
     let sql_bytes: usize = batches
@@ -688,7 +688,7 @@ pub(crate) async fn wipe_after_failure_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     dbnum: u32,
 ) -> anyhow::Result<()> {
-    crate::data_interface::fast_delete::wipe_dbnum_for_reinit_on(db, dbnum)
+    crate::store_ops::fast_delete::wipe_dbnum_for_reinit_on(db, dbnum)
         .await
         .map(|wiped| {
             println!("dbnum={dbnum} 基线失败清库完成：PE={}", wiped.pe_rows);

@@ -585,8 +585,8 @@ async fn fetch_nodes(sql: String) -> anyhow::Result<Vec<(RefnoEnum, Option<Strin
 
 async fn collect_live_targets(roots: &[RefnoEnum]) -> anyhow::Result<EquipScan> {
     let mut scan = EquipScan::default();
-    let fallback_roots: Vec<RefnoEnum> = if crate::data_interface::tree_idx::index_reads_enabled() {
-        match crate::data_interface::tree_idx::equip_targets_batch_on(
+    let fallback_roots: Vec<RefnoEnum> = if crate::store_ops::tree_idx::index_reads_enabled() {
+        match crate::store_ops::tree_idx::equip_targets_batch_on(
             &SUL_DB,
             roots,
             EQUIP_EXPAND_DEPTH,
@@ -677,12 +677,12 @@ async fn rewrite_world_trans(equip: RefnoEnum) -> anyhow::Result<()> {
 /// `SELECT * FROM geom_error WHERE kind = 'equip_floor_miss'` 就是完整清单。
 async fn note_floor_miss(target: &str, noun: &str, reason: &str) {
     println!("楼板未挂: {target} ({noun}) {reason}");
-    crate::data_interface::geom_error::note_equip_floor_miss(target, noun, reason).await;
+    crate::store_ops::geom_error::note_equip_floor_miss(target, noun, reason).await;
 }
 
 /// 这一轮重新挂上了楼板边：销掉 [`note_floor_miss`] 记下的那行。
 async fn clear_floor_miss(target: &str) {
-    if let Err(error) = crate::data_interface::geom_error::clear_equip_floor_miss(target).await {
+    if let Err(error) = crate::store_ops::geom_error::clear_equip_floor_miss(target).await {
         log::warn!("[geom_error] 楼板未挂销账失败 target={target}: {error}");
     }
 }
@@ -959,7 +959,7 @@ async fn child_aabbs_batch(
     let mut result = HashMap::new();
     let mut fallback_equips = Vec::new();
     for chunk in equips.chunks(CHILD_AABB_BATCH) {
-        match crate::data_interface::tree_idx::subtree_depth_nouns_batch_on(
+        match crate::store_ops::tree_idx::subtree_depth_nouns_batch_on(
             &SUL_DB,
             chunk,
             1,

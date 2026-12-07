@@ -442,7 +442,7 @@ pub fn full_init(
             if !CONNECTED.load(Ordering::SeqCst) {
                 // 只附着、不拉起，不管 `store_mode` 的默认这一版指向哪一档。
                 aios_database::attach_store_connected().await?;
-                aios_database::data_interface::embedded_surql::define_embedded_functions().await?;
+                aios_database::store_ops::embedded_surql::define_embedded_functions().await?;
                 CONNECTED.store(true, Ordering::SeqCst);
             }
 
@@ -455,7 +455,7 @@ pub fn full_init(
             aios_database::data_interface::increment_pipeline::selfcheck_surreal_functions()
                 .await
                 .context("SurrealDB 自定义函数自检失败")?;
-            let migrated = aios_database::data_interface::dbnum_state::ensure_increment_state_storage(&[])
+            let migrated = aios_database::store_ops::dbnum_state::ensure_increment_state_storage(&[])
             .await?;
             println!("增量状态表检查完成（兼容检查 {migrated} 个旧 DBNUM 水位）");
             aios_database::versioned_db::database::retire_dbnum_event()
@@ -552,7 +552,7 @@ pub fn apply_file(
                 let latest = info.latest_sesno() as i32;
 
                 let watermark =
-                    aios_database::data_interface::sesno_range::SesnoRangeResolver::query_watermark(
+                    aios_database::store_ops::sesno_range::SesnoRangeResolver::query_watermark(
                         dbnum,
                     )
                     .await? as i32;
@@ -763,7 +763,7 @@ pub fn resolve_window(py: Python<'_>, path: PathBuf, skip_cata: bool) -> PyResul
                 let project = mgr.db_option.project_name.clone();
                 // 头已经在手，走 `resolve_with_header`（`resolve` 会为同一个文件再开一次）；
                 // 预览侧本就不传会话预算，两者其余判定逐行相同。
-                let plan = aios_database::data_interface::sesno_range::SesnoRangeResolver::new()
+                let plan = aios_database::store_ops::sesno_range::SesnoRangeResolver::new()
                     .resolve_with_header(&path, &project, header, skip_cata, &db_type)
                     .await?;
                 anyhow::Ok(match plan {
@@ -2557,7 +2557,7 @@ pub fn gen_history(
                     dbnum,
                     refno,
                     selector,
-                    failure_policy: aios_database::data_interface::geom_error::GeometryFailurePolicy::Required,
+                    failure_policy: aios_database::store_ops::geom_error::GeometryFailurePolicy::Required,
                 },
             ))
         })
@@ -2930,7 +2930,7 @@ pub fn delete_dbnum(py: Python<'_>, dbnum: u32, purge_meshes: bool) -> PyResult<
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::data_interface::fast_delete::{
+                use aios_database::store_ops::fast_delete::{
                     ModelFaceGenerationBusy, wipe_dbnum_model_face,
                 };
                 use aios_database::data_interface::mesh_purge::ClearGeometry;

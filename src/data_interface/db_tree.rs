@@ -360,7 +360,7 @@ pub async fn db_tree_children_on(db: &Surreal<Any>, parent: RefU64) -> anyhow::R
 /// Returns `start` first, matching `/api/v1/tree/ancestors`.
 pub async fn db_tree_ancestors_on(db: &Surreal<Any>, start: RefU64) -> anyhow::Result<Vec<RefnoEnum>> {
     let indexed =
-        super::pe_hierarchy::indexed_ancestor_refnos_capped_on(db, start, MAX_ANCESTOR_DEPTH).await;
+        crate::store_ops::pe_hierarchy::indexed_ancestor_refnos_capped_on(db, start, MAX_ANCESTOR_DEPTH).await;
     let mut chain = Vec::new();
     let mut seen = HashSet::new();
     let mut cursor = Some(RefnoEnum::from(start));
@@ -718,8 +718,8 @@ mod tests {
             db_tree_ancestors_on(&db, missing).await.unwrap_err().downcast_ref::<DbTreeError>(),
             Some(DbTreeError::NotFound(_))
         ));
-        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum).await.expect("reconcile");
-        assert!(crate::data_interface::tree_idx::ready_on(&db, dbnum).await.expect("ready"));
+        crate::store_ops::tree_idx::reconcile_dbnum_on(&db, dbnum).await.expect("reconcile");
+        assert!(crate::store_ops::tree_idx::ready_on(&db, dbnum).await.expect("ready"));
         for (node, expected) in probe.iter().zip(fallback.iter()) {
             let indexed = db_tree_ancestors_on(&db, *node).await.expect("indexed ancestors");
             assert_eq!(&indexed, expected, "node {node} should match fallback");

@@ -14,7 +14,7 @@ use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
 
-use crate::data_interface::dbnum_state::{self, DbnumState};
+use crate::store_ops::dbnum_state::{self, DbnumState};
 use crate::data_interface::startup_reconcile::StartupModelRecoveryPlan;
 
 /// 本进程的生成器指纹（`fast_model::generator_identity`）。

@@ -428,7 +428,7 @@ async fn debt_sweep_recovers_after_single_tick_panic_and_resets_in_flight() {
 /// 顺手第 1 项与第 4 项：共用欠账评估纯函数行为一致，且整库重算入口统一串行拿 `lock_dbnum_task`。
 #[test]
 fn evaluate_alignment_debt_splits_scope_and_recompute_locks_dbnum_task() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::store_ops::dbnum_state::DbnumState;
     let snapshot = evaluate_alignment_debt(
         "gen-now",
         Some(BTreeSet::from([7001, 7002, 7003])),
@@ -466,7 +466,7 @@ fn evaluate_alignment_debt_splits_scope_and_recompute_locks_dbnum_task() {
 /// `owed_outside_scope` 被这些假欠账占满，真正欠账的设计库看不出来。
 #[test]
 fn evaluate_alignment_debt_never_owes_for_meta_libraries() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::store_ops::dbnum_state::DbnumState;
     let meta = |dbnum: u32, db_type: &str| DbnumState {
         dbnum,
         db_type: db_type.to_string(),
@@ -1691,7 +1691,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
 
 #[test]
 fn startup_room_check_plans_full_init_when_room_update_record_is_absent_or_empty() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::store_ops::dbnum_state::DbnumState;
     use crate::fast_model::room_resident::RoomUpdateRecord;
     let room_dbnums = BTreeSet::from([7001, 7002]);
     let states = vec![DbnumState {
@@ -1715,7 +1715,7 @@ fn startup_room_check_plans_full_init_when_room_update_record_is_absent_or_empty
 
 #[test]
 fn startup_room_check_only_compares_dbnums_that_have_rooms_and_detects_newer_timestamps() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::store_ops::dbnum_state::DbnumState;
     use crate::fast_model::room_resident::RoomUpdateRecord;
     use std::collections::BTreeMap;
 
@@ -1996,7 +1996,7 @@ fn custom_room_hierarchy_noun_and_pane_descendants_trigger_room_only() {
 
 #[test]
 fn startup_targeted_alignment_guard_rejects_unstamped_mismatched_and_stray_watermarks() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::store_ops::dbnum_state::DbnumState;
 
     assert!(!startup_targeted_dbnum_is_aligned(None, "gen-1"));
     assert!(!startup_targeted_dbnum_is_aligned(

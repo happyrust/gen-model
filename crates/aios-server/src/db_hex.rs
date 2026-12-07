@@ -18,7 +18,7 @@ use aios_db_hex::{
     inspect_file_hex, parse_error_location, parse_offset_param, pick_best_failure_reason, pick_primary_within_roots,
     resolve_extent_path, verify_path_within_roots,
 };
-use aios_database::data_interface::dbnum_state;
+use aios_database::store_ops::dbnum_state;
 use aios_database::data_interface::increment_host::IncrementHost;
 use aios_database::data_interface::{batch_failure_log};
 use aios_database::e3d_direct::{project_paths};

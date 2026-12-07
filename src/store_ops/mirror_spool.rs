@@ -299,10 +299,10 @@ mod tests {
         let spool = MirrorSpool::open(root.clone(), 1024 * 1024).unwrap();
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("stats").use_db("spool").await.unwrap();
-        let sql = crate::data_interface::pe_batch::transaction(7, &["40_1".into()], "UPSERT pe:40_1 SET dbnum=7, sesno=2")
+        let sql = crate::store_ops::pe_batch::transaction(7, &["40_1".into()], "UPSERT pe:40_1 SET dbnum=7, sesno=2")
         .unwrap();
         spool.persist(1, vec![(7, 2)], "element", vec![sql.clone()]).unwrap();
-        crate::data_interface::pe_batch::execute_on(&db, &sql).await.unwrap();
+        crate::store_ops::pe_batch::execute_on(&db, &sql).await.unwrap();
         assert_eq!(spool.replay(&db).await.unwrap(), 1);
         assert_eq!(spool.replay(&db).await.unwrap(), 0);
         // 重放收敛到同一行；Ref0 统计已退役（ADR-071 D6），统计表无行。

@@ -209,7 +209,7 @@ impl AiosDBManager {
         unit_types: &[String],
     ) -> anyhow::Result<(Vec<RefnoEnum>, Vec<RefnoEnum>)> {
         let subtree_probe = crate::bench_probe::stage("delete.collect_pe_subtree");
-        match crate::data_interface::pe_hierarchy::subtree_with_generation_context_on(
+        match crate::store_ops::pe_hierarchy::subtree_with_generation_context_on(
             &SUL_DB,
             requested_refno.refno(),
         )
@@ -246,7 +246,7 @@ impl AiosDBManager {
 
         let subtree_probe = crate::bench_probe::stage("delete.collect_pe_subtree");
         let mut subtree =
-            crate::data_interface::pe_hierarchy::subtree_refnos_durable(&[requested_refno])
+            crate::store_ops::pe_hierarchy::subtree_refnos_durable(&[requested_refno])
                 .await?
                 .into_iter()
                 .collect::<Vec<_>>();
@@ -295,7 +295,7 @@ impl AiosDBManager {
         // 墓碑按根、按同一个 `anc` 删几何行，删完就认不出这些已删构件了。
         let member_scope = [roots.as_slice(), &[requested_refno]].concat();
         let members_probe = crate::bench_probe::stage("delete.deleted_members");
-        let deleted_members = crate::data_interface::pe_hierarchy::deleted_geometry_members_under_via(
+        let deleted_members = crate::store_ops::pe_hierarchy::deleted_geometry_members_under_via(
             crate::data_interface::helper::ReadVia::Durable,
             &member_scope,
         )
@@ -328,7 +328,7 @@ impl AiosDBManager {
                 .copied()
                 .collect::<std::collections::HashSet<_>>();
             let mut under_members =
-                crate::data_interface::pe_hierarchy::subtree_refnos_durable(&deleted_members)
+                crate::store_ops::pe_hierarchy::subtree_refnos_durable(&deleted_members)
                     .await
                     .map_err(|e| anyhow::anyhow!("collect deleted PE subtree failed: {e}"))?
                     .into_iter()
@@ -551,7 +551,7 @@ impl AiosDBManager {
         requested_refno: RefnoEnum,
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
-        match crate::data_interface::pe_hierarchy::subtree_with_generation_context_on(
+        match crate::store_ops::pe_hierarchy::subtree_with_generation_context_on(
             &SUL_DB,
             requested_refno.refno(),
         )
@@ -586,7 +586,7 @@ impl AiosDBManager {
             }
         }
         let subtree =
-            crate::data_interface::pe_hierarchy::subtree_refnos_durable(&[requested_refno])
+            crate::store_ops::pe_hierarchy::subtree_refnos_durable(&[requested_refno])
                 .await?
                 .into_iter()
                 .collect::<Vec<_>>();
@@ -1396,7 +1396,7 @@ static COMMIT_TOKENS: std::sync::OnceLock<
 async fn cached_durable_renderable_count(root: RefnoEnum) -> anyhow::Result<usize> {
     let native = super::generation_root::refno_to_e3d(root);
     let dbnum = native.dbno();
-    let model_sesno = crate::data_interface::dbnum_state::read(dbnum)
+    let model_sesno = crate::store_ops::dbnum_state::read(dbnum)
         .await?
         .map(|state| state.model_sesno)
         .unwrap_or(0);

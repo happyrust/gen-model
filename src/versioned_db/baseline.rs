@@ -11,7 +11,7 @@ use aios_core::RefU64;
 
 use crate::e3d_direct::e3d_collector::BaselineChunk;
 use crate::e3d_direct::ele_ops::{ElementRows, UdaKeyMap};
-use crate::data_interface::element_batch::{
+use crate::store_ops::element_batch::{
     BatchItem, ElementBatchReport, WriteMode, render_item_transactions_with_limits,
 };
 use aios_increment::tx_limits::DataTxLimits;
@@ -63,7 +63,7 @@ pub(crate) fn render_baseline_batches_collecting(
     chunk: &BaselineChunk,
     dbnum: i32,
     uda_keys: &UdaKeyMap,
-    hierarchy: &mut Vec<crate::data_interface::tree_idx::Element>,
+    hierarchy: &mut Vec<crate::store_ops::tree_idx::Element>,
 ) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
     render_baseline_batches_into(chunk, dbnum, uda_keys, data_tx_limits(), Some(hierarchy))
 }
@@ -73,7 +73,7 @@ fn render_baseline_batches_into(
     dbnum: i32,
     uda_keys: &UdaKeyMap,
     limits: DataTxLimits,
-    mut hierarchy: Option<&mut Vec<crate::data_interface::tree_idx::Element>>,
+    mut hierarchy: Option<&mut Vec<crate::store_ops::tree_idx::Element>>,
 ) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
     let items = chunk
         .elements
@@ -124,7 +124,7 @@ mod tests {
                     !sql.contains("dbnum_info_table") && !sql.contains("$before_"),
                     "基线写块不带观测:\n{sql}"
                 );
-                crate::data_interface::pe_batch::execute_on(&db, &sql).await.unwrap();
+                crate::store_ops::pe_batch::execute_on(&db, &sql).await.unwrap();
             }
         }
         let mut result = db

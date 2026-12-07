@@ -262,7 +262,7 @@ pub(crate) async fn durable_alignment(
     resident: Option<&str>,
 ) -> Option<DurableAlignment> {
     let resident = resident?;
-    let (library, stray) = match crate::data_interface::dbnum_state::read(dbnum).await {
+    let (library, stray) = match crate::store_ops::dbnum_state::read(dbnum).await {
         Ok(state) => state
             .map(|state| {
                 (
@@ -315,7 +315,7 @@ struct OwedLibraryDebt {
 fn evaluate_alignment_debt(
     resident: &str,
     expected: Option<BTreeSet<u32>>,
-    states: Vec<crate::data_interface::dbnum_state::DbnumState>,
+    states: Vec<crate::store_ops::dbnum_state::DbnumState>,
     mut stray_written_here: impl FnMut(u32) -> Vec<String>,
 ) -> AlignmentDebtSnapshot {
     // 评估集 = 注册水位行 ∪ 期望集：触发侧 `durable_alignment(job.dbnum)` 对**水位行还没建**的库
@@ -393,7 +393,7 @@ async fn collect_alignment_debt() -> Option<AlignmentDebtSnapshot> {
     // 水位列表走 Surreal；共享盘或库抖动时这一读会挂住，把 /health 和欠账清扫一起拖死。
     let states = match tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        crate::data_interface::dbnum_state::list_registered(),
+        crate::store_ops::dbnum_state::list_registered(),
     )
     .await
     {
@@ -932,7 +932,7 @@ pub(crate) fn is_dbnum_timestamp_newer_than_room(
 /// 根据当前参照代号、含房库集合、水位与持久记录制定启动计划。
 pub fn plan_startup_room_check(
     room_dbnums: &BTreeSet<u32>,
-    states: &[crate::data_interface::dbnum_state::DbnumState],
+    states: &[crate::store_ops::dbnum_state::DbnumState],
     existing_record: Option<&crate::fast_model::room_resident::RoomUpdateRecord>,
     current_generation: &str,
 ) -> StartupRoomCheckPlan {
@@ -944,7 +944,7 @@ pub fn plan_startup_room_check(
     }
     let state_by_dbnum: std::collections::BTreeMap<
         u32,
-        &crate::data_interface::dbnum_state::DbnumState,
+        &crate::store_ops::dbnum_state::DbnumState,
     > = states.iter().map(|s| (s.dbnum, s)).collect();
     let mut outdated_dbnums = Vec::new();
     for &dbnum in room_dbnums {
@@ -984,13 +984,13 @@ pub fn plan_startup_room_check(
 /// 最新保存时刻的最大值作为 `room_updated_at`，确保更新后 `room_updated_at >= max(applied_sesno_time)`。
 pub(crate) fn build_latest_room_update_record(
     room_dbnums: &BTreeSet<u32>,
-    states: &[crate::data_interface::dbnum_state::DbnumState],
+    states: &[crate::store_ops::dbnum_state::DbnumState],
     generation: &str,
     now_rfc3339: &str,
 ) -> crate::fast_model::room_resident::RoomUpdateRecord {
     let state_by_dbnum: std::collections::BTreeMap<
         u32,
-        &crate::data_interface::dbnum_state::DbnumState,
+        &crate::store_ops::dbnum_state::DbnumState,
     > = states.iter().map(|s| (s.dbnum, s)).collect();
     let mut room_dbnum_sesnos = std::collections::BTreeMap::new();
     let mut latest_ts = now_rfc3339.to_string();
@@ -1281,7 +1281,7 @@ pub async fn refresh_room_update_record_with_model(
     unchecked: &BTreeSet<u32>,
     previous: Option<&crate::fast_model::room_resident::RoomUpdateRecord>,
 ) -> bool {
-    let states = match crate::data_interface::dbnum_state::list_registered().await {
+    let states = match crate::store_ops::dbnum_state::list_registered().await {
         Ok(states) => states,
         Err(error) => {
             eprintln!(
@@ -1421,7 +1421,7 @@ where
 /// 且没有 `model_room_stray_generations` 杂记时，局部面板增量才足以保持整库边与当前代对齐；
 /// 否则必须回退单库整库重算以补齐并盖章。
 pub(crate) fn startup_targeted_dbnum_is_aligned(
-    state: Option<&crate::data_interface::dbnum_state::DbnumState>,
+    state: Option<&crate::store_ops::dbnum_state::DbnumState>,
     resident_generation: &str,
 ) -> bool {
     state.is_some_and(|s| {
@@ -1454,7 +1454,7 @@ async fn apply_targeted_room_update_for_dbnum(
 
     if let Some(delta) = effective_delta {
         if let Ok(Some(rooms)) = frozen_room_calculator() {
-            let state = crate::data_interface::dbnum_state::read(dbnum)
+            let state = crate::store_ops::dbnum_state::read(dbnum)
                 .await
                 .ok()
                 .flatten();
@@ -1495,7 +1495,7 @@ async fn apply_targeted_room_update_for_dbnum(
                         || async {
                             let _task =
                                 crate::data_interface::batch_worker::lock_dbnum_task(dbnum).await;
-                            let current_state = crate::data_interface::dbnum_state::read(dbnum)
+                            let current_state = crate::store_ops::dbnum_state::read(dbnum)
                                 .await
                                 .ok()
                                 .flatten();
@@ -1614,7 +1614,7 @@ pub(crate) async fn check_and_init_rooms_at_startup(
             None
         }
     };
-    let states = match crate::data_interface::dbnum_state::list_registered().await {
+    let states = match crate::store_ops::dbnum_state::list_registered().await {
         Ok(states) => states,
         Err(error) => {
             eprintln!("[房间启动检查] 读取 dbnum_watermark 列表失败: {error:#}");
@@ -1986,13 +1986,13 @@ async fn stamp_dbnum_room_generation(dbnum: u32, generation: &str, scope_label: 
     match aios_core::SUL_DB
         .query(format!(
             "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, model_room_generation = '{}', model_room_stray_generations = [];",
-            crate::data_interface::dbnum_state::escape_surql_str(generation)
+            crate::store_ops::dbnum_state::escape_surql_str(generation)
         ))
         .await
         .and_then(|response| response.check())
     {
         Ok(_) => {
-            crate::data_interface::dbnum_state::invalidate_mirrored(dbnum);
+            crate::store_ops::dbnum_state::invalidate_mirrored(dbnum);
             crate::fast_model::model_memory_store::ModelMemoryStore::global()
                 .note_room_generation_stamped(dbnum, Some(generation));
             true
@@ -2504,7 +2504,7 @@ async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRec
             return LibraryRoomRecomputeOutcome::whole_library(false, detail);
         }
     };
-    let state = match crate::data_interface::dbnum_state::read(dbnum).await {
+    let state = match crate::store_ops::dbnum_state::read(dbnum).await {
         Ok(state) => state,
         Err(error) => {
             eprintln!("dbnum={dbnum} 读不出水位行，欠账清扫跳过（欠账仍在）: {error:#}");
@@ -2670,7 +2670,7 @@ async fn recompute_dbnum_room_edges_now_inner(
             return false;
         }
     };
-    let state = match crate::data_interface::dbnum_state::read(dbnum).await {
+    let state = match crate::store_ops::dbnum_state::read(dbnum).await {
         Ok(state) => state,
         Err(error) => {
             eprintln!("dbnum={dbnum} 读不出水位行，整库房间重算跳过（欠账仍在）: {error:#}");

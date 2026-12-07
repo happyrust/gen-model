@@ -19,7 +19,7 @@ use crate::data_interface::increment_host::{
     IncrementHost, ManualEnqueueOptions, ManualEnqueueReceipt, ShadowedCandidate,
 };
 use crate::data_interface::batch_worker::TaskEnv;
-use crate::data_interface::dbnum_state::{
+use crate::store_ops::dbnum_state::{
     DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
@@ -40,7 +40,7 @@ use crate::data_interface::node_generate_ingest::{
 };
 use crate::e3d_direct::project_paths::resolve_project_root;
 use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
-use crate::data_interface::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
+use crate::store_ops::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
 
@@ -639,7 +639,7 @@ pub struct DbnumStatus {
     pub not_in_project: bool,
     /// 数据水位与模型水位的统一判决。整体缺席 = 本次取数失败，见 `warnings`。
     #[serde(flatten)]
-    pub model: Option<crate::data_interface::dbnum_consistency::VerdictColumns>,
+    pub model: Option<crate::store_ops::dbnum_consistency::VerdictColumns>,
     /// 写入标记（ADR-072 D1，spec §4.7）：这个库有没有一次没写完的任务。它不回答「欠什么」
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_state: Option<WriteStateColumns>,

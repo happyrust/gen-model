@@ -1,4 +1,3 @@
-pub(crate) mod read_via;
 /// CATA 依赖闭包按需入库：每一批 DESI 写回都把它依赖的目录元素一起写进库（plan 2026-09-06 §3 D5–D7）。
 pub mod cata_dependency;
 pub mod db_model;
@@ -6,14 +5,10 @@ pub mod db_model;
 pub mod dbnum_initialize;
 /// 元素数据行的批量渲染器：先删后插、每表一条 `INSERT IGNORE`（plan 2026-09-06 §3 D1/D2）。
 /// rocksdb 形态下基线与增量唯一的写法出口。
-pub mod element_batch;
 /// PE 写事务的包装（`BEGIN / COMMIT`、上限、切块、执行；原 `dbnum_stats`，ADR-071 D6 / S7 搬出）。
-pub mod pe_batch;
 /// 落盘写者（ADR-077）：按 lane 的有界通道 + 后台单写者，属性 / 模型各一条 lane，不同 lane 并发、同 lane 串行。
-pub mod persist_writer;
 /// 数据面事务切块上限（plan 2026-09-06 §3 D3）：2 MiB / 5000 行 / 1000 元素，可配。
 // pub mod spatial_model;
-pub mod structs;
 pub mod tidb_manager;
 
 
@@ -48,7 +43,6 @@ pub mod model_dbnum_ensure;
 pub mod model_impact;
 pub mod datacenter_read_set;
 
-pub mod sesno_range;
 
 /// 数据面的元素记录 `EleData`（自 old-parse-pdms-db `parse::EleData` 原样搬入，e3d-io 收集器的产物）。
 
@@ -70,10 +64,8 @@ pub mod sesno_range;
 pub mod task_end;
 
 /// 层级索引表 `tree_idx`：主键是从顶到自己的整型路径，查一个节点的整棵子树走主键区间
-pub mod tree_idx;
 
 /// PE 层级读唯一权威入口：统一封装 `tree_idx` 索引优先与 `pe_owner` / `aios_core` 降级回退。
-pub mod pe_hierarchy;
 
 /// 一个 dbnum 任务这一版攒下的副作用集合（空间刷新 / 删除、房间清边）——内存里的那本，
 /// 替掉「文件轮次」那一行的写进去又读回来（ADR-071 D1）。
@@ -91,34 +83,27 @@ pub(crate) mod task_effects;
 
 // `file_sync`（`.cba` 压缩与远端 clone）2026-11-23 随 feature `mqtt` 退役。
 
-pub mod dbnum_state;
 
 /// 每库数据水位与模型水位的唯一三态判决（ADR-060 D9/M8）。
-pub mod dbnum_consistency;
 
 /// 每库模型取数源的唯一判据：rocksdb 还是进程内投影（plan 2026-09-06 §8 R1，共识 d-29）。
 pub mod model_read_route;
 
 /// Persistent project/namespace/data-face ownership marker for data-plane rows.
-pub mod data_face_signature;
 
 /// 机器级写者锁：按端点 + namespace + database 一台库只许一个写者（2026-09-10 数据窗口计划 §2）。
-pub mod database_writer_lock;
 
 /// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes{,/tree}` 的数据面
 /// （spec §4.14 / §4.14.1）。
 pub mod datacenter_delete_reader;
 pub mod name_keyed_ledger;
-pub mod fast_delete;
 
 pub mod manual_update;
 
 
 /// SHA-256 摘要（原 `model_publish_queue::digest`，ADR-071 S7 搬出）。
-pub mod digest;
 /// 本 MDB 的元素骨架（noun + owner + ref0 归属），进程级常驻，启动时从 e3d-io 预热。
 /// 属性不在里面——那一档实测 1.29 GiB，见模块头。
-pub mod mirror_spool;
 /// 模型覆盖的只读取数（模型门 / 目录落款核对与反向级联排工；原 `model_update_pending`，
 /// ADR-071 S7 搬出）。`gen_root` 表退役后（ADR-079）它只读水位行与进程内账本。
 pub mod model_coverage;
@@ -128,7 +113,6 @@ pub mod model_root_ledger;
 /// 强制范围重生成（先删后生成）的未完成留痕（issue #59）：水位不跟着那一删退，进程死在中途时
 pub mod model_scope_regen;
 /// 数据窗口的内存产物 + 同步落库口（原 `model_publish_queue/{structured_data_sink,
-pub mod window_landing;
 
 
 pub mod on_demand_model;
@@ -167,11 +151,8 @@ pub mod db_tree;
 
 /// ADR-053 D3：type / name / backref 三个派生索引，一次全树扫描预建，
 
-pub mod parse_error;
 
-pub mod geom_error;
 
-pub mod embedded_surql;
 
 pub mod generation_flight;
 pub mod generation_root;
@@ -218,11 +199,9 @@ pub mod reverse_reference;
 
 /// 数据窗口的收口尾事务（ADR-071 D4：数据行 + `applied_sesno` 那一笔原子提交）。崩溃恢复
 /// 记录 `increment_update_attempt` 随 ADR-072 D1 退役，位置让给 [`write_state`]。
-pub mod increment_tail;
 
 /// 写入标记 `dbnum_write_state:{dbnum}` 与「回退到水位」（ADR-072 D1 / D2 / D3）：任务第一笔
 /// 写库前置 `writing{S,T}`，收尾那一笔置 `finished`；见到 `writing` 就删掉 `sesno > S` 的痕迹、
-pub mod write_state;
 
 // `model_watermark`（ADR-060 D6 / D7 的启动对账：探针读 `gen_root` 凭证算「有证据支撑的模型水位」、
 // 比行上记的高就下调）随 `gen_root` 表退役（ADR-079）：库里没有逐根的证据可拿来对水位，
@@ -240,10 +219,8 @@ pub mod model_rebuild;
 
 /// 数据库架构版本核对：库里 `storage_version:current.version` 与本进程
 /// `aios_core::model_storage::MODEL_STORAGE_VERSION` 不一致时只点名、不自动升级。
-pub mod storage_version_reconcile;
 
 /// 数据库架构版本一键升级：逐库排 `reinitialize`，全部成功后写 `storage_version:current`。
-pub mod storage_upgrade;
 
 pub mod batch_worker;
 

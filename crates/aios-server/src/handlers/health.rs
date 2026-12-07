@@ -14,14 +14,14 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     // 这两个分项同样读库，也在预算内：库里正收大事务时一次无上限的 await 就能
     let mut degraded: Vec<&'static str> = Vec::new();
     // 存储架构版本未追平时先重读一次库里的记录：重建完成后那条记录才写进去，
-    if within_health_budget(aios_database::data_interface::storage_version_reconcile::refresh_if_stale())
+    if within_health_budget(aios_database::store_ops::storage_version_reconcile::refresh_if_stale())
         .await
         .is_none()
     {
         degraded.push("storage_version_refresh");
     }
     // 升级账：进程重启后第一次 `/health` 时装载；之后每轮顺手做一次完成判定，
-    if within_health_budget(aios_database::data_interface::storage_upgrade::reconcile_progress(
+    if within_health_budget(aios_database::store_ops::storage_upgrade::reconcile_progress(
         &state.increment,
     ))
     .await
@@ -137,10 +137,10 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "mirror": {
                 "status": "degraded",
                 "endpoint": sul_db.get("endpoint").cloned().unwrap_or(Value::Null),
-                "watermark_mirror_enabled": aios_database::data_interface::dbnum_state::watermark_mirror_enabled(),
-                "watermark_mirrored_dbnums": aios_database::data_interface::dbnum_state::mirrored_dbnums(),
+                "watermark_mirror_enabled": aios_database::store_ops::dbnum_state::watermark_mirror_enabled(),
+                "watermark_mirrored_dbnums": aios_database::store_ops::dbnum_state::mirrored_dbnums(),
                 // 层级索引（`tree_idx`）后台对账最近一次对各库的结果：进程内的记录，不问库。
-                "tree_idx": aios_database::data_interface::tree_idx::last_reconciles(),
+                "tree_idx": aios_database::store_ops::tree_idx::last_reconciles(),
                 "spool_depth": read_through.spool_depth,
                 "spool_bytes": read_through.spool_bytes,
                 "spool_oldest_age_ms": read_through.spool_oldest_age_ms,
@@ -240,13 +240,13 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     }
     let parse_errors = or_degraded(
         "parse_errors",
-        within_health_budget(aios_database::data_interface::parse_error::snapshot()).await,
+        within_health_budget(aios_database::store_ops::parse_error::snapshot()).await,
         &mut degraded,
         || None,
     );
     let geom_errors = or_degraded(
         "geom_errors",
-        within_health_budget(aios_database::data_interface::geom_error::snapshot()).await,
+        within_health_budget(aios_database::store_ops::geom_error::snapshot()).await,
         &mut degraded,
         || None,
     );
@@ -307,10 +307,10 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "mirror": {
             "status": "ready",
             "endpoint": sul_db.get("endpoint").cloned().unwrap_or(Value::Null),
-            "watermark_mirror_enabled": aios_database::data_interface::dbnum_state::watermark_mirror_enabled(),
-            "watermark_mirrored_dbnums": aios_database::data_interface::dbnum_state::mirrored_dbnums(),
+            "watermark_mirror_enabled": aios_database::store_ops::dbnum_state::watermark_mirror_enabled(),
+            "watermark_mirrored_dbnums": aios_database::store_ops::dbnum_state::mirrored_dbnums(),
             // 层级索引（`tree_idx`）后台对账最近一次对各库的结果：进程内的记录，不问库。
-            "tree_idx": aios_database::data_interface::tree_idx::last_reconciles(),
+            "tree_idx": aios_database::store_ops::tree_idx::last_reconciles(),
             "spool_depth": read_through.spool_depth,
             "spool_bytes": read_through.spool_bytes,
             "spool_oldest_age_ms": read_through.spool_oldest_age_ms,

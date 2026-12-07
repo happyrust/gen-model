@@ -709,7 +709,7 @@ mod terminal_render_guard_tests {
     }
 
     fn batch_sql(changes: &[PersistElementChange], keys: &UdaKeyMap) -> String {
-        use crate::data_interface::element_batch::{WriteMode, items_from_changes, render_items};
+        use crate::store_ops::element_batch::{WriteMode, items_from_changes, render_items};
         let items = items_from_changes(changes, &[], DBNUM, keys);
         render_items(&items, DBNUM, WriteMode::Replace).sql
     }
@@ -752,7 +752,7 @@ mod terminal_render_guard_tests {
         assert!(uda.contains("'v': pe:7997_300"), "引用型 UDA 值走 to_pe_key: {uda}");
         assert!(keys.take_misses().is_empty());
         // 批里它就是 ATT_UDA 那一条 INSERT 的内容，外加回退谓词要的 `dbnum` / `sesno`
-        let stamped = crate::data_interface::element_batch::stamp_owner_columns(&expected, DBNUM, 42);
+        let stamped = crate::store_ops::element_batch::stamp_owner_columns(&expected, DBNUM, 42);
         let sql = batch_sql(&[change(PersistElementState::Add(ele), refno)], &keys);
         assert!(sql.contains(&format!("INSERT IGNORE INTO ATT_UDA [{stamped}] RETURN NONE;")), "{sql}");
         assert!(
@@ -1215,11 +1215,11 @@ impl ElementRows {
     pub fn pe_key(&self) -> String { format!("pe:{}", self.id) }
 
     /// 历史版本的记录号、空哨兵 `pe:0_0` 当作没有。
-    pub(crate) fn hierarchy(&self) -> Option<crate::data_interface::tree_idx::Element> {
+    pub(crate) fn hierarchy(&self) -> Option<crate::store_ops::tree_idx::Element> {
         let latest = |refno: &aios_core::RefnoEnum| {
             (refno.is_valid() && refno.is_latest()).then(|| refno.refno())
         };
-        Some(crate::data_interface::tree_idx::Element {
+        Some(crate::store_ops::tree_idx::Element {
             refno: latest(&self.pe.refno)?,
             owner: latest(&self.pe.owner),
             noun: self.pe.noun.clone(),

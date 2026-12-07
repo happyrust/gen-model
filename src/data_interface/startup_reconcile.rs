@@ -38,9 +38,9 @@ pub async fn reconcile_model_coverage_at_startup(increment: &IncrementHost) {
 
 /// 启动水化段的**第一步**（ADR-073 D3）：把上一进程死在写库中途的库排成
 /// `Reinitialize`。这里只分类和排队；整库清空留在 worker 冻结点执行。
-/// [`hydrate_watermark_mirror`](crate::data_interface::dbnum_state::hydrate_watermark_mirror)
+/// [`hydrate_watermark_mirror`](crate::store_ops::dbnum_state::hydrate_watermark_mirror)
 pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHost) -> Vec<String> {
-    let states = match crate::data_interface::write_state::writing_states().await {
+    let states = match crate::store_ops::write_state::writing_states().await {
         Ok(states) => states,
         Err(error) => {
             return vec![format!(
@@ -52,7 +52,7 @@ pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHo
         return Vec::new();
     }
     // 排队要的是登记行里的项目 / 库类型 / 文件路径。读不到就只回退不排队——watcher 首扫
-    let registered = crate::data_interface::dbnum_state::list_registered()
+    let registered = crate::store_ops::dbnum_state::list_registered()
         .await
         .map(|rows| {
             rows.into_iter()
@@ -85,7 +85,7 @@ pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHo
 /// 任意同库批次到 worker 冻结点后也会被该标记就地转成 Reinitialize。
 fn schedule_reinitialize(
     increment: &IncrementHost,
-    state: Option<&crate::data_interface::dbnum_state::DbnumState>,
+    state: Option<&crate::store_ops::dbnum_state::DbnumState>,
     marker: &aios_increment::write_state::WriteState,
 ) -> String {
     let Some(state) = state else {
@@ -163,7 +163,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
         no_credential_dbnums: None,
         reconcile: StartupReconcile::default(),
     };
-    let registered = match crate::data_interface::dbnum_state::list_registered().await {
+    let registered = match crate::store_ops::dbnum_state::list_registered().await {
         Ok(rows) => rows,
         Err(error) => {
             println!("模型水位恢复扫描失败：读不到 DBNUM 注册表，本次按未确认处理: {error:#}");
@@ -251,7 +251,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
     }
     // 数据库架构版本：启动时全局核对一次，只点名、不排任务（与 generator 的自动重排刻意不同）。
     // 有 watch_dbnums 时那就是句假话（2026-10-29 演练发现：只放开 7352 却列了 29 个库）。
-    let reconcile_dbnums = match crate::data_interface::storage_upgrade::scope_dbnums(increment).await {
+    let reconcile_dbnums = match crate::store_ops::storage_upgrade::scope_dbnums(increment).await {
         Ok(dbnums) => dbnums,
         Err(error) => {
             log::warn!("数据库架构版本升级范围核对失败，按 MDB 候选 ∩ 监听范围退避: {error:#}");
@@ -262,12 +262,12 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
                 .collect()
         }
     };
-    match crate::data_interface::storage_version_reconcile::report_and_log(&reconcile_dbnums).await
+    match crate::store_ops::storage_version_reconcile::report_and_log(&reconcile_dbnums).await
     {
         Ok(report) => {
-            crate::data_interface::storage_upgrade::observe_startup(&report).await;
+            crate::store_ops::storage_upgrade::observe_startup(&report).await;
             if !report.is_caught_up()
-                && !crate::data_interface::storage_upgrade::is_fresh_database()
+                && !crate::store_ops::storage_upgrade::is_fresh_database()
             {
                 println!(
                     "数据库架构版本不匹配（库里 {} / 期望 {}）：请在运维面板或 POST /api/v1/storage-version/upgrade 升级，升级会清空并重新解析、生成以下库：{:?}",
@@ -580,7 +580,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
     if declared.is_empty() {
         return outcomes;
     }
-    let registered = match crate::data_interface::dbnum_state::list_registered().await {
+    let registered = match crate::store_ops::dbnum_state::list_registered().await {
         Ok(rows) => rows
             .into_iter()
             .map(|state| (state.dbnum, state))
@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn no_credential_dbnums_are_the_declared_design_dbnums_without_a_model_watermark() {
-        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::store_ops::dbnum_state::DbnumState;
         let state = |dbnum: u32, model: i32| DbnumState {
             dbnum,
             model_sesno: model,
@@ -772,7 +772,7 @@ mod tests {
     /// 声明着的、非元素库（CATA 由依赖状态表管）、从没盖过水位的历史行都不算。只点名，不清、不排工。
     #[test]
     fn retired_from_mdb_names_stamped_element_rows_the_current_mdb_no_longer_declares() {
-        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::store_ops::dbnum_state::DbnumState;
         let state = |dbnum: u32, db_type: &str, applied: i32, model: i32| DbnumState {
             dbnum,
             db_type: db_type.to_string(),

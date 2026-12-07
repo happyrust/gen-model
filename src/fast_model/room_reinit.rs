@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::dbnum_state::{self, escape_surql_str};
+use crate::store_ops::dbnum_state::{self, escape_surql_str};
 use crate::data_interface::room_recompute::{self, LibraryRoomRecompute};
 use crate::fast_model::room_load::RoomLoadSummary;
 use crate::fast_model::room_resident::{

@@ -11,7 +11,7 @@ use e3d_model::elmodl::GeometryId;
 use glam::DMat4;
 
 use super::batch_worker::lock_dbnum_task;
-use super::fast_delete::{ModelFaceGenerationBusy, wipe_dbnum_for_upgrade, wipe_dbnum_model_face};
+use crate::store_ops::fast_delete::{ModelFaceGenerationBusy, wipe_dbnum_for_upgrade, wipe_dbnum_model_face};
 use super::manual_update::generation_root_lock;
 use super::mesh_purge::ClearGeometry;
 use super::on_demand_model::ModelGenerationInProgress;

@@ -86,7 +86,7 @@ pub(crate) async fn registered_db_type(increment: &IncrementHost, dbnum: u32) ->
     if !increment.watch_active() {
         return None;
     }
-    aios_database::data_interface::dbnum_state::read(dbnum)
+    aios_database::store_ops::dbnum_state::read(dbnum)
         .await
         .ok()
         .flatten()
@@ -475,7 +475,7 @@ pub async fn name_diff(
     let published = match sessions.or(window) {
         Some(_) => None,
         None => {
-            let applied = aios_database::data_interface::dbnum_state::applied_sesno_on(
+            let applied = aios_database::store_ops::dbnum_state::applied_sesno_on(
                 &aios_core::SUL_DB,
                 dbnum,
             )
@@ -582,7 +582,7 @@ pub async fn dbnums(
         // 读透形态没有这张水位表可读（带身份的请求在读透下也只回冷骨架，见下一个分支）：不白读
         // `SUL_DB`，也不让每一拍多一条「读不到」的 warning；库行按钮按旧样判灰。
         if !aios_database::options::data_face().is_read_through() {
-            match aios_database::data_interface::dbnum_consistency::observations_for_all(
+            match aios_database::store_ops::dbnum_consistency::observations_for_all(
                 &aios_core::SUL_DB,
                 &dbnums
                     .iter()
@@ -791,13 +791,13 @@ pub(crate) fn append_cold_read_through_dbnums_with_sizes(
     let cold_rows: Vec<Value> = missing
         .par_iter()
         .map(|database| {
-            let cold_state = aios_database::data_interface::dbnum_state::DbnumState {
+            let cold_state = aios_database::store_ops::dbnum_state::DbnumState {
                 dbnum: database.dbnum,
                 ..Default::default()
             };
-            let model = aios_database::data_interface::dbnum_consistency::verdict(
+            let model = aios_database::store_ops::dbnum_consistency::verdict(
                 &cold_state,
-                &aios_database::data_interface::dbnum_consistency::RootCensus::default(),
+                &aios_database::store_ops::dbnum_consistency::RootCensus::default(),
                 aios_database::options::DataFace::ReadThrough,
             )
             .columns();
@@ -952,7 +952,7 @@ pub(crate) fn annotate_skeleton_status(
     rows: &mut [Value],
     observations: &std::collections::BTreeMap<
         u32,
-        aios_database::data_interface::dbnum_consistency::ConsistencyObservation,
+        aios_database::store_ops::dbnum_consistency::ConsistencyObservation,
     >,
 ) {
     for row in rows.iter_mut() {
@@ -1143,11 +1143,11 @@ pub async fn dbnum_model_delete(
     // 「一并删除网格文件」那一格只是一个开关：收键 / 删行 / 删几何的先后都在 `wipe_dbnum_model_face`
     // 里（生成锁之内收、行删完再清；spec §4.5.1D），handler 自己不收键、不删文件。
     let geometry = aios_database::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
-    let result = aios_database::data_interface::fast_delete::wipe_dbnum_model_face(dbnum, geometry)
+    let result = aios_database::store_ops::fast_delete::wipe_dbnum_model_face(dbnum, geometry)
         .await
         .map_err(|error| {
             if error
-                .downcast_ref::<aios_database::data_interface::fast_delete::ModelFaceGenerationBusy>()
+                .downcast_ref::<aios_database::store_ops::fast_delete::ModelFaceGenerationBusy>()
                 .is_some()
             {
                 ApiError::conflict(error.to_string())
@@ -1201,7 +1201,7 @@ pub async fn dbnum_fast_delete(
 
     ensure_dbnum_mutation_idle(&state.increment, dbnum)?;
 
-    let result = aios_database::data_interface::fast_delete::delete_dbnum_fast(dbnum)
+    let result = aios_database::store_ops::fast_delete::delete_dbnum_fast(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
     serde_json::to_value(&result)
@@ -1217,7 +1217,7 @@ pub async fn dbnum_prune_above_preview(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &query.identity)?;
     let preview =
-        aios_database::data_interface::fast_delete::preview_prune_above_watermark(dbnum, watermark)
+        aios_database::store_ops::fast_delete::preview_prune_above_watermark(dbnum, watermark)
             .await
             .map_err(ApiError::from_domain)?;
     serde_json::to_value(preview)

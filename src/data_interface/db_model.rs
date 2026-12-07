@@ -240,13 +240,13 @@ impl AiosDBManager {
         for project in &plan.projects {
             match project.problem.as_deref() {
                 Some(problem) => {
-                    crate::data_interface::parse_error::note_dir_failure(&project.project, problem)
+                    crate::store_ops::parse_error::note_dir_failure(&project.project, problem)
                 }
-                None => crate::data_interface::parse_error::note_dir_success(&project.project),
+                None => crate::store_ops::parse_error::note_dir_success(&project.project),
             }
         }
         // 这份名单来自配置、就是全集，所以不在名单里的在册项目一律销账：从配置里
-        crate::data_interface::parse_error::note_dir_scope(
+        crate::store_ops::parse_error::note_dir_scope(
             &plan
                 .projects
                 .iter()
@@ -255,7 +255,7 @@ impl AiosDBManager {
         )
         .await;
         // 启动入口：进程起来时还没有任务库，账本只能落本进程的库。
-        if let Err(error) = crate::data_interface::parse_error::flush().await {
+        if let Err(error) = crate::store_ops::parse_error::flush().await {
             log::warn!("{error:#}");
         }
         let watcher = DbFileRegistry::new(db_paths);

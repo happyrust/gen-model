@@ -358,7 +358,7 @@ fn room_startup_audit_regression_missing_watermark_is_not_up_to_date() {
         generation: "g1".into(),
     };
     let rooms = BTreeSet::from([7000]);
-    let control = aios_database::data_interface::dbnum_state::DbnumState {
+    let control = aios_database::store_ops::dbnum_state::DbnumState {
         dbnum: 7000,
         applied_sesno: 10,
         applied_sesno_time: Some("2026-10-16T09:00:00+08:00".into()),
@@ -385,7 +385,7 @@ fn room_startup_audit_regression_current_generation_is_checked_before_up_to_date
     use aios_database::fast_model::room_resident::RoomUpdateRecord;
     use std::collections::{BTreeMap, BTreeSet};
     let rooms = BTreeSet::from([7000]);
-    let states = vec![aios_database::data_interface::dbnum_state::DbnumState {
+    let states = vec![aios_database::store_ops::dbnum_state::DbnumState {
         dbnum: 7000,
         applied_sesno: 10,
         applied_sesno_time: Some("2026-10-16T09:00:00+08:00".into()),
@@ -424,7 +424,7 @@ fn room_startup_audit_regression_missing_watermark_vetoes_an_incremental_plan() 
         room_dbnum_sesnos: BTreeMap::from([(7000, 10), (7001, 20)]),
         generation: "g1".into(),
     };
-    let states = vec![aios_database::data_interface::dbnum_state::DbnumState {
+    let states = vec![aios_database::store_ops::dbnum_state::DbnumState {
         dbnum: 7000,
         applied_sesno: 11,
         applied_sesno_time: Some("2026-10-16T11:00:00+08:00".into()),

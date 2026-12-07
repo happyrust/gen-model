@@ -27,7 +27,7 @@ pub(crate) async fn library_catalogue_stamps_on(
         dbnum: u32,
         #[serde(default)]
         model_catalogue_sessions:
-            Option<Vec<crate::data_interface::dbnum_state::CatalogueStampRow>>,
+            Option<Vec<crate::store_ops::dbnum_state::CatalogueStampRow>>,
     }
     let started = Instant::now();
     let mut response = db

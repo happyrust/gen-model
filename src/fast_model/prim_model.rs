@@ -27,12 +27,12 @@ fn invalid_brep_message(
     format!("primitive {refno} ({noun}) produced an invalid BREP shape{dimensions}")
 }
 
-/// 坏基本体与坏布尔是同一件事：记进 [`geom_error`](crate::data_interface::geom_error)
+/// 坏基本体与坏布尔是同一件事：记进 [`geom_error`](crate::store_ops::geom_error)
 /// 控制台那行走 `println!` 而不是 `log::warn!`：`serve` 路径没有装 log 后端，
 /// `log` 宏的输出一个字也落不到日志文件里，布尔那条链同样是 `println!`。
 async fn skip_bad_primitive(target: &str, noun: &str, message: &str) {
     println!("基本体跳过: {message}");
-    crate::data_interface::geom_error::note_primitive_skip(target, noun, message).await;
+    crate::store_ops::geom_error::note_primitive_skip(target, noun, message).await;
 }
 
 /// 生成基本体的几何数据
@@ -238,7 +238,7 @@ pub async fn gen_prim_geos(
                     continue;
                 }
                 if let Err(error) =
-                    crate::data_interface::geom_error::clear_primitive_failure(&refno.to_pdms_str())
+                    crate::store_ops::geom_error::clear_primitive_failure(&refno.to_pdms_str())
                         .await
                 {
                     log::warn!(

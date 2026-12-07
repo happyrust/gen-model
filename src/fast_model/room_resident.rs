@@ -2055,8 +2055,8 @@ pub(crate) fn plan_startup(
 /// `room_panel_relate` 入边只改 `room_num`，边 id 不动、不重算。走图遍历取边
 /// （`{panel}->room_relate` / `{panel}<-room_panel_relate`），与删除侧同一条纪律。
 pub(crate) fn render_renumber_statements(renumber: &RoomRenumber) -> Vec<String> {
-    let old = crate::data_interface::dbnum_state::escape_surql_str(&renumber.old_num);
-    let new = crate::data_interface::dbnum_state::escape_surql_str(&renumber.new_num);
+    let old = crate::store_ops::dbnum_state::escape_surql_str(&renumber.old_num);
+    let new = crate::store_ops::dbnum_state::escape_surql_str(&renumber.new_num);
     let mut statements = Vec::with_capacity(renumber.panels.len() * 2);
     for panel in &renumber.panels {
         let key = panel.to_pe_key();

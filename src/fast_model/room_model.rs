@@ -19,7 +19,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use crate::data_interface::dbnum_state::escape_surql_str;
+use crate::store_ops::dbnum_state::escape_surql_str;
 
 fn render_room_edge_row(
     panel: RefnoEnum,

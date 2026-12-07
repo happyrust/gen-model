@@ -232,7 +232,7 @@ fn persist_spooled_tombstone(
         affected_roots,
         &tube_branches(records.iter().copied()),
     );
-    super::mirror_spool::MirrorSpool::for_process(
+    crate::store_ops::mirror_spool::MirrorSpool::for_process(
         &option.surreal_ns,
         &option.project_name,
         &option.mdb_name,
@@ -662,7 +662,7 @@ fn spool_dbnum_tombstones(store: &ModelMemoryStore, dbnum: u32) -> anyhow::Resul
         return Ok(());
     }
     let option = aios_core::get_db_option();
-    let spool = super::mirror_spool::MirrorSpool::for_process(
+    let spool = crate::store_ops::mirror_spool::MirrorSpool::for_process(
         &option.surreal_ns,
         &option.project_name,
         &option.mdb_name,

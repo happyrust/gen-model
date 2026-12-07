@@ -22,7 +22,7 @@ pub async fn route_for(dbnum: u32) -> anyhow::Result<ModelReadRoute> {
     if face.is_read_through() {
         return Ok(route(dbnum, face, 0, 0, false));
     }
-    let (applied, model) = crate::data_interface::dbnum_state::read(dbnum)
+    let (applied, model) = crate::store_ops::dbnum_state::read(dbnum)
         .await?
         .map(|state| (state.applied_sesno, state.model_sesno))
         .unwrap_or_default();
@@ -87,6 +87,6 @@ mod tests {
 pub async fn route_for_with(dbnum: u32, in_flight: bool) -> anyhow::Result<ModelReadRoute> {
     let face = crate::options::data_face();
     if face.is_read_through() { return Ok(route(dbnum, face, 0, 0, false)); }
-    let (applied, model) = crate::data_interface::dbnum_state::read(dbnum).await?.map(|s| (s.applied_sesno, s.model_sesno)).unwrap_or_default();
+    let (applied, model) = crate::store_ops::dbnum_state::read(dbnum).await?.map(|s| (s.applied_sesno, s.model_sesno)).unwrap_or_default();
     Ok(route(dbnum, face, applied, model, in_flight))
 }

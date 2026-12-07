@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use aios_core::SUL_DB;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::dbnum_state::escape_surql_str;
+use crate::store_ops::dbnum_state::escape_surql_str;
 
 pub const TABLE: &str = "parse_error";
 

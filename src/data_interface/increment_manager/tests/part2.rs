@@ -40,7 +40,7 @@ async fn fast_path_stored_is_file_runs_through_remote_io_gate() {
         "CREATE dbnum_watermark:7831 SET dbnum = 7831, owner_project = 'AvevaMarineSample', \
          db_type = 'DESI', file_name = 'ams7831_0001', file_path = '{}', file_size = {old_size}, \
          file_latest_sesno = 10, applied_sesno = 10, initialized = true, state_revision = 1;",
-        crate::data_interface::dbnum_state::escape_surql_str(&stored_old.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&stored_old.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
     crate::e3d_direct::project_paths::record_watch_dir_owners(
@@ -183,7 +183,7 @@ async fn resolve_changed_file_and_dir_sweep_never_skip_disk_open_for_in_scope_or
 
 #[test]
 fn sys_meta_escalation_detail_names_transient_sesno_err_and_watermark_diffs() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::store_ops::dbnum_state::DbnumState;
     let path = PathBuf::from(r"\\192.168.1.5\e3dproj\AvevaMarineSample\ams000\amscom");
     let state = DbnumState {
         dbnum: 8190,
@@ -227,7 +227,7 @@ fn sys_meta_escalation_detail_names_transient_sesno_err_and_watermark_diffs() {
 
 #[tokio::test]
 async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalating() {
-    use crate::data_interface::dbnum_state::{self, DbnumState};
+    use crate::store_ops::dbnum_state::{self, DbnumState};
     use crate::data_interface::increment_host::Origin;
 
     let mut mgr = super::super::offline_manager_for_tests();
@@ -246,7 +246,7 @@ async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalatin
         "CREATE dbnum_watermark:8190 SET dbnum = 8190, owner_project = 'AvevaMarineSample', \
          db_type = 'COMM', file_name = 'amscom', file_path = '{}', file_size = {initial_size}, \
          file_latest_sesno = 1, applied_sesno = 1, initialized = true, state_revision = 1;",
-        crate::data_interface::dbnum_state::escape_surql_str(&comm_grown.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&comm_grown.display().to_string()),
     ))
     .await.unwrap().check().unwrap();
     crate::e3d_direct::project_paths::record_watch_dir_owners(
@@ -693,7 +693,7 @@ async fn the_scan_verdict_and_observation_use_the_given_database() {
     let check = mgr.scan_and_check_file_on(&db, "AMS", std::path::Path::new("ams7997"), "ams7997", "DESI", 7997, 12).await;
     assert_eq!(check.gate, super::super::ScanGate::Proceed);
     assert_eq!(check.previous_observed_sesno, 0);
-    let state = crate::data_interface::dbnum_state::read_on(&db, 7997).await.unwrap().expect("首见的观察值必须登记在给定的库里");
+    let state = crate::store_ops::dbnum_state::read_on(&db, 7997).await.unwrap().expect("首见的观察值必须登记在给定的库里");
     assert_eq!((state.owner_project.as_str(), state.file_latest_sesno), ("AMS", 12));
 }
 
@@ -890,14 +890,14 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
          db_type = 'DESI', file_name = 'ams997801_0001', file_path = '{}', file_size = {desi_size}, \
          file_latest_sesno = 1, applied_sesno = 1, initialized = true, \
          confirmed_empty_baseline_sesno = 1, state_revision = 1;",
-        crate::data_interface::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
     ))
     .await
     .unwrap()
     .check()
     .unwrap();
 
-    let mut cleanup_state = crate::data_interface::dbnum_state::read_on(&db, 997_801)
+    let mut cleanup_state = crate::store_ops::dbnum_state::read_on(&db, 997_801)
         .await
         .unwrap()
         .expect("997801 watermark row seeded");
@@ -1060,7 +1060,7 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
 
 #[tokio::test]
 async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_before_lifting_scoped_blocker() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::store_ops::dbnum_state::DbnumState;
     use crate::data_interface::increment_host::{
         BatchIntent, DataPhase, DiscoveredBatch, Origin, PhaseBlocker,
     };
@@ -1085,7 +1085,7 @@ async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_bef
          db_type = 'DESI', file_name = 'ams997803_0001', file_path = '{}', file_size = {desi_size}, \
          file_latest_sesno = 1, applied_sesno = 1, initialized = true, \
          confirmed_empty_baseline_sesno = 1, state_revision = 1;",
-        crate::data_interface::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
+        crate::store_ops::dbnum_state::escape_surql_str(&desi_path.display().to_string()),
     ))
     .await
     .unwrap()

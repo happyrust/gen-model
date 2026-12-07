@@ -15,7 +15,7 @@ use e3d_io::refno::RefNo;
 use serde::{Deserialize, Serialize};
 use surrealdb::{Surreal, engine::any::Any};
 
-use super::dbnum_state::escape_surql_str;
+use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::e3d_direct::direct_store::DirectStoreError;
 use crate::e3d_direct::direct_tree::{DirectTreeProvider, DirectTreeService};
 use super::generation_root::GenerationRoot;

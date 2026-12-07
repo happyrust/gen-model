@@ -73,7 +73,7 @@ pub async fn model_history_generate(
             dbnum: req.dbnum,
             refno,
             selector,
-            failure_policy: aios_database::data_interface::geom_error::GeometryFailurePolicy::Required,
+            failure_policy: aios_database::store_ops::geom_error::GeometryFailurePolicy::Required,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(300),

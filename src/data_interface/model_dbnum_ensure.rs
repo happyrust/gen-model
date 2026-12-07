@@ -275,7 +275,7 @@ async fn capture_snapshot(
             task_id,
             dbnum,
             source,
-            source_token_sha256: crate::data_interface::digest::digest(token.as_bytes()),
+            source_token_sha256: crate::store_ops::digest::digest(token.as_bytes()),
             roots: roots.into(),
             purpose,
             publication_policy,

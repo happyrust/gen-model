@@ -39,7 +39,7 @@ use surrealdb::sql::{
     Value as SurValue,
 };
 
-use crate::data_interface::dbnum_state::escape_surql_str;
+use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::data_interface::generation_root::refno_from_e3d;
 use crate::fast_model::e3d_mesh_store::geometry_record_id;
 use crate::fast_model::e3d_model_service::{f32_values, geometry_source_refno, transform_value};
@@ -775,7 +775,7 @@ async fn room_alignment_row_on(
     dbnum: u32,
 ) -> anyhow::Result<Option<(Option<String>, Vec<String>)>> {
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
-        return Ok(crate::data_interface::dbnum_state::read(dbnum)
+        return Ok(crate::store_ops::dbnum_state::read(dbnum)
             .await?
             .map(|state| {
                 (
@@ -856,7 +856,7 @@ fn note_stray_generation_written(
     if stray_epilogue.is_empty() {
         return;
     }
-    crate::data_interface::dbnum_state::invalidate_mirrored_on(db, dbnum);
+    crate::store_ops::dbnum_state::invalidate_mirrored_on(db, dbnum);
     if let Some(rooms) = rooms {
         store.note_stray_generation_written(dbnum, rooms.resident_generation());
     }

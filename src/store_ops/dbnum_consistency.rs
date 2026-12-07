@@ -11,7 +11,7 @@ pub use aios_increment::consistency::{
     RootQuadrants, VerdictColumns, summarize, summarize_states, verdict,
 };
 
-use crate::data_interface::dbnum_state::DbnumState;
+use crate::store_ops::dbnum_state::DbnumState;
 use crate::data_interface::model_root_ledger::LedgerCensus;
 use crate::options::DataFace;
 

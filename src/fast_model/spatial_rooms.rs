@@ -525,7 +525,7 @@ async fn library_alignment_current(dbnums: &BTreeSet<u32>) -> Option<bool> {
     }
     let mut all_current = true;
     for dbnum in dbnums {
-        let generation = match crate::data_interface::dbnum_state::read(*dbnum).await {
+        let generation = match crate::store_ops::dbnum_state::read(*dbnum).await {
             // `model_room_generation` 只在整库重算全过后才回盖本代，自带证据——不叠加
             // `model_sesno > 0`（issue #56：不跑模型管线的节点该格恒 0，但房间边是真的算齐了）。
             Ok(Some(state)) => state.model_room_generation,

@@ -407,7 +407,7 @@ impl QueryService {
         let registry = crate::data_interface::task_registry::TaskRegistry::global();
         let (published_version, stale) = match dbnum {
             Some(dbnum) => {
-                let model_sesno = crate::data_interface::dbnum_state::read(dbnum)
+                let model_sesno = crate::store_ops::dbnum_state::read(dbnum)
                     .await
                     .map_err(db_error)?
                     .map(|state| state.model_sesno);
@@ -434,7 +434,7 @@ impl QueryService {
         if !crate::options::store_mode().is_durable() {
             return None;
         }
-        match crate::data_interface::dbnum_state::read(dbnum).await {
+        match crate::store_ops::dbnum_state::read(dbnum).await {
             Ok(Some(state)) => state.model_room_generation,
             Ok(_) => None,
             Err(error) => {

@@ -498,7 +498,7 @@ pub async fn advance_applied(
     end_sesno: i32,
     end_sesno_time: Option<&str>,
 ) -> anyhow::Result<()> {
-    let token = crate::data_interface::increment_tail::active_source_token(dbnum, end_sesno);
+    let token = crate::store_ops::increment_tail::active_source_token(dbnum, end_sesno);
     aios_increment::dbnum_state::advance_applied_on(
         &SUL_DB,
         dbnum,

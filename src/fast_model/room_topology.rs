@@ -700,7 +700,7 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
         .iter()
         .map(|source| source.commit_token_json())
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let composite = crate::data_interface::digest::digest(&serde_json::to_vec(&tokens)?);
+    let composite = crate::store_ops::digest::digest(&serde_json::to_vec(&tokens)?);
     Ok(FrozenDesignSources {
         composite,
         tokens,

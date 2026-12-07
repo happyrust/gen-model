@@ -139,7 +139,7 @@ impl ModelRefreshPolicy {
         let base_sesno = first_sesno.saturating_sub(1);
         // D1（ADR-056）：根级失败进 `model_update_pending` 重试账，不再有窗口级
         let failure_policy =
-            crate::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback;
+            crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback;
         crate::data_interface::batch_worker::set_active_task_stage("model_increment");
         let report = E3dModelService::from_current()
             .await?
@@ -266,7 +266,7 @@ impl ModelRefreshPolicy {
         // D1（ADR-056）：模型失败不阻断水位，根级失败进重试账；`Required` 只属于
         // 已退役的暂存窗口。
         let failure_policy =
-            crate::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback;
+            crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback;
         crate::data_interface::batch_worker::set_active_task_stage("model_generate");
         // ADR-071 D1：没有初始化 run、不等 ACK、不等别的写者——同一 dbnum 只有本任务一个写者，
         // 生成完就地把行写进库。冻结源在手（任务窗口内）就钉它那一版文件，否则取文件最新。
@@ -808,7 +808,7 @@ impl ModelRefreshPolicy {
             crate::fast_model::model_memory_store::ModelMemoryStore::global(),
             root,
         )?;
-        let spool = crate::data_interface::mirror_spool::MirrorSpool::for_process(
+        let spool = crate::store_ops::mirror_spool::MirrorSpool::for_process(
             &option.surreal_ns,
             &option.project_name,
             &option.mdb_name,

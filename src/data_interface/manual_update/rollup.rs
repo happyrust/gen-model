@@ -18,7 +18,7 @@ use aios_e3d_record::db_file_header::DbBasicInfo;
 
 use crate::data_interface::increment_host::{ManualEnqueueOptions, ManualEnqueueReceipt, ShadowedCandidate};
 use crate::data_interface::batch_worker::TaskEnv;
-use crate::data_interface::dbnum_state::{
+use crate::store_ops::dbnum_state::{
     DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
@@ -38,7 +38,7 @@ use crate::data_interface::node_generate_ingest::{
 };
 use crate::e3d_direct::project_paths::resolve_project_root;
 use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
-use crate::data_interface::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
+use crate::store_ops::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
 
@@ -1729,7 +1729,7 @@ pub(crate) async fn load_non_design_dbnums_on(
     struct Row {
         dbnum: Option<u32>,
     }
-    let table = crate::data_interface::dbnum_state::WATERMARK_TABLE;
+    let table = crate::store_ops::dbnum_state::WATERMARK_TABLE;
     let mut response = db
         .query(format!(
             "SELECT dbnum FROM {table} WHERE db_type != NONE AND db_type != '' \

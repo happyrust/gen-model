@@ -22,8 +22,8 @@ pub(crate) struct CatalogueStamp {
     pub session: Option<u32>,
 }
 
-impl From<crate::data_interface::dbnum_state::CatalogueStampRow> for CatalogueStamp {
-    fn from(row: crate::data_interface::dbnum_state::CatalogueStampRow) -> Self {
+impl From<crate::store_ops::dbnum_state::CatalogueStampRow> for CatalogueStamp {
+    fn from(row: crate::store_ops::dbnum_state::CatalogueStampRow) -> Self {
         Self {
             dbnum: Some(row.dbnum),
             session: Some(row.session),
@@ -321,10 +321,10 @@ async fn library_credential_on(
         model_sesno: Option<i32>,
         #[serde(default)]
         model_catalogue_sessions:
-            Option<Vec<crate::data_interface::dbnum_state::CatalogueStampRow>>,
+            Option<Vec<crate::store_ops::dbnum_state::CatalogueStampRow>>,
     }
     if std::ptr::eq(db, &*SUL_DB) {
-        return Ok(crate::data_interface::dbnum_state::read(dbnum)
+        return Ok(crate::store_ops::dbnum_state::read(dbnum)
             .await?
             .map(|state| LibraryCredential {
                 model_sesno: state.model_sesno,
@@ -368,7 +368,7 @@ pub async fn model_coverage_current(dbnum: u32) -> anyhow::Result<bool> {
     // Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边：`watch_dbnums` 收窄到
     // SYST 这类库时，MDB 成员表里没有它的库文件，`latest_source_version` 只会报
     // 「没有 dbnum N 的库文件」，空闲轮每轮刷错、模型就绪门永不过。库无模型可
-    if crate::data_interface::dbnum_state::read(dbnum)
+    if crate::store_ops::dbnum_state::read(dbnum)
         .await?
         .is_some_and(|state| meta_library_is_vacuously_current(&state.db_type))
     {

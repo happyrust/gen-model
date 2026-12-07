@@ -16,7 +16,7 @@ use anyhow::Context;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::dbnum_state::escape_surql_str;
+use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::fast_model::room_resident::ResidentRoomModel;
 use crate::fast_model::room_topology::RoomHierarchy;
 
@@ -749,7 +749,7 @@ mod tests {
                 .await
                 .expect("mem connect");
             db.use_ns(ns).use_db(name).await.expect("use ns/db");
-            crate::data_interface::embedded_surql::define_embedded_functions_on(&db)
+            crate::store_ops::embedded_surql::define_embedded_functions_on(&db)
                 .await
                 .expect("define embedded functions");
             db.query(

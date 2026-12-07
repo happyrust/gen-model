@@ -27,7 +27,7 @@ use crate::data_interface::increment_host::{
     ShadowedCandidate, TracePoint,
 };
 use crate::data_interface::batch_worker::TaskEnv;
-use crate::data_interface::dbnum_state::{
+use crate::store_ops::dbnum_state::{
     self, DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
@@ -47,7 +47,7 @@ use crate::data_interface::node_generate_ingest::{
 };
 use crate::e3d_direct::project_paths::resolve_project_root;
 use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
-use crate::data_interface::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
+use crate::store_ops::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
 
@@ -910,7 +910,7 @@ impl AiosDBManager {
         if baseline_has_uncommitted_rows(count, applied_sesno) {
             // 半截基线只有一种清法（ADR-071 S5，d-300）：没有「预备中的初始化 run」可认领它。
             let wiped =
-                crate::data_interface::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await?;
+                crate::store_ops::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await?;
             println!(
                 "dbnum={dbnum} 清理未提交基线残留 PE={}，从水位 0 重新解析",
                 wiped.pe_rows
@@ -950,7 +950,7 @@ impl AiosDBManager {
         }
         // 已有行、水位也在——只有规格工具重复点名一个已建基线的库才走到这里：不重解析、不动模型，
         // 只把这一版的水位与空基线凭据再收口一次（单调 `math::max`，幂等）。
-        crate::data_interface::increment_tail::finalize_baseline_on(
+        crate::store_ops::increment_tail::finalize_baseline_on(
             env.db,
             dbnum,
             file_latest_sesno,
@@ -1313,7 +1313,7 @@ impl AiosDBManager {
             .filter(|row| row.db_type.eq_ignore_ascii_case("DESI"))
             .map(|row| row.dbnum)
             .collect();
-        match crate::data_interface::dbnum_consistency::observations_for_all(&SUL_DB, &dbnums).await
+        match crate::store_ops::dbnum_consistency::observations_for_all(&SUL_DB, &dbnums).await
         {
             Ok(observations) => {
                 for row in &mut report.dbnums {
@@ -1355,7 +1355,7 @@ impl AiosDBManager {
 
         // 写入标记一趟整表读回（计划 §4.5 白名单里的 `dbnum_write_state` 控制面读），逐行贴上
         // （ADR-072 D1，spec §4.7）。读不到只记 warning、整格留空——这一格缺失客户端本来就要认，
-        match crate::data_interface::write_state::load_all().await {
+        match crate::store_ops::write_state::load_all().await {
             Ok(states) => {
                 let by_dbnum: HashMap<u32, WriteStateColumns> = states
                     .into_iter()
@@ -2124,7 +2124,7 @@ impl AiosDBManager {
             return Ok(None);
         }
         if cand.db_type.eq_ignore_ascii_case("DESI") {
-            match crate::data_interface::dbnum_consistency::verdict_for(&SUL_DB, cand.db_num).await
+            match crate::store_ops::dbnum_consistency::verdict_for(&SUL_DB, cand.db_num).await
             {
                 Ok(verdict) => {
                     preview.model_verdict = Some(verdict.as_str().to_owned());
@@ -2651,7 +2651,7 @@ impl AiosDBManager {
         only_dbnums: Option<&std::collections::BTreeSet<u32>>,
     ) -> anyhow::Result<Vec<StartupRoomQueued>> {
         use anyhow::Context as _;
-        use crate::data_interface::dbnum_state;
+        use crate::store_ops::dbnum_state;
         use aios_e3d_record::frozen_source::FrozenSource;
 
         let room_dbnums = model.room_dbnums();
@@ -3070,11 +3070,11 @@ impl AiosDBManager {
                 &format!("{reason}，按 ADR-021 整库清空重建"),
             );
             let purge_geometry =
-                crate::data_interface::storage_upgrade::purges_geometry_on(env.db, dbnum).await;
+                crate::store_ops::storage_upgrade::purges_geometry_on(env.db, dbnum).await;
             let wiped = if purge_geometry {
-                crate::data_interface::fast_delete::wipe_dbnum_for_upgrade_on(env.db, dbnum).await
+                crate::store_ops::fast_delete::wipe_dbnum_for_upgrade_on(env.db, dbnum).await
             } else {
-                crate::data_interface::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await
+                crate::store_ops::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await
             };
             match wiped {
                 Ok(report) => {

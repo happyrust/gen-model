@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::data_interface::write_state;
+use crate::store_ops::write_state;
 use aios_increment::write_state::WriteIntent;
 
 const DB: u32 = 7997;
@@ -652,7 +652,7 @@ fn owner_edge(owner: RefU64, slot: usize, child: RefU64) -> String {
 #[tokio::test]
 async fn the_database_functions_agree_with_the_backend() {
     let db = database().await;
-    crate::data_interface::embedded_surql::define_embedded_functions_on(&db).await.unwrap();
+    crate::store_ops::embedded_surql::define_embedded_functions_on(&db).await.unwrap();
     let (world, site, zone) = (at(1, 0), at(2, 10), at(2, 20));
     let (equi, pipe) = (at(3, 30), at(2, 40));
     let meta = at(1, 1);
@@ -1857,7 +1857,7 @@ async fn paths_on_batches_multi_hop_and_matches_deep_chain_edge_cases() {
 #[tokio::test]
 async fn ancestor_db_functions_prefer_tree_idx_and_fallback_only_when_needed() {
     let db = database().await;
-    crate::data_interface::embedded_surql::define_embedded_functions_on(&db).await.unwrap();
+    crate::store_ops::embedded_surql::define_embedded_functions_on(&db).await.unwrap();
     let (world, site, zone) = (at(1, 0), at(2, 10), at(2, 20));
     let mut stmts = vec![
         format!(

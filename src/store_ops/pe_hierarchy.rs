@@ -332,8 +332,8 @@ fn deleted_geometry_members_sql(nodes: &[RefnoEnum]) -> String {
 mod tests {
     use super::*;
     use crate::data_interface::helper::render_room_membership_delete;
-    use crate::data_interface::tree_idx::{self, Reconciled};
-    use crate::data_interface::write_state;
+    use crate::store_ops::tree_idx::{self, Reconciled};
+    use crate::store_ops::write_state;
 use aios_increment::write_state::WriteIntent;
     use surrealdb::engine::any::connect;
 
