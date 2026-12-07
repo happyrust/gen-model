@@ -1,42 +1,25 @@
-//! SesnoRangeResolver — deep module for incremental sesno range detection.
-//! One place for: watermark read semantics + nearest-session jump + range build.
-//! Callers (init_watcher / async_watch) only supply file identity + file latest sesno.
-//! (today both callers live in `manual_update.rs`: preview and execute; the
-//! Special case: when watermark is 0, DESI/CATA stay skipped (unsafe to guess
+//! SesnoRangeResolver — 宿主读取外壳（纯准入真值表、会话跳点与预算切窗算法已迁至 `aios_increment::sesno_plan`）。
 
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
+use aios_increment::sesno_plan::{self, Admission};
+
 use super::db_file_header::{DbFileHeader, SessionStamp, session_chain};
 
-/// Meta / config DB types eligible for watermark-0 cold start (aligned with
-/// [`crate::data_interface::increment_pipeline::SYS_META_DB_TYPES`]).
-pub const COLD_START_DB_TYPES: &[&str] = &["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB"];
+pub use aios_increment::sesno_plan::COLD_START_DB_TYPES;
 
-/// Resolved incremental window for one DB file.
 #[derive(Debug, Clone)]
 pub struct SesnoUpdatePlan {
     pub path: PathBuf,
     pub basic_info: DbFileHeader,
-    /// PDMS db type from file header (`SYST` / `DESI` / …).
     pub db_type: String,
     pub range: RangeInclusive<i32>,
     pub db_latest_sesno: u32,
     pub file_latest_sesno: i32,
-    /// `true` when watermark was 0 and this plan is a SYS-meta first-load window.
     pub cold_start: bool,
 }
 
-/// 准入裁决（纯函数 [`SesnoRangeResolver::admission`] 的输出）：这次要不要开文件。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Admission {
-    /// 无事可做：不开文件、不跳会话。
-    Skip,
-    /// 打开文件跳最近会话；`cold_start` 标记「水位 0 的 SYS-meta 首载」窗口。
-    Open { cold_start: bool },
-}
-
-/// Independent module: watermark (dbnum) + nearest sesno → optional update range.
 #[derive(Debug, Default, Clone)]
 pub struct SesnoRangeResolver;
 
@@ -45,93 +28,20 @@ impl SesnoRangeResolver {
         Self
     }
 
-    /// SYS meta DBs may cold-start when watermark is absent (never fully parsed).
-    #[inline]
-    fn allows_cold_start(db_type: &str) -> bool {
-        COLD_START_DB_TYPES.contains(&db_type)
-    }
-
-    /// 准入真值表（纯函数，两个 resolve 入口共用的唯一裁决）：
-    /// 1. `skip_cata` + CATA → Skip（调用方要求跳过目录库时优先于一切判定；
-    /// 2. 水位 0：DESI/CATA 一律 Skip（不猜历史），SYS meta
     fn admission(
         watermark: u32,
         file_latest_sesno: i32,
         db_type: &str,
         skip_cata: bool,
     ) -> Admission {
-        if skip_cata && db_type == "CATA" {
-            return Admission::Skip;
-        }
-        if watermark == 0 {
-            if !Self::allows_cold_start(db_type) || file_latest_sesno <= 0 {
-                return Admission::Skip;
-            }
-            return Admission::Open { cold_start: true };
-        }
-        if (file_latest_sesno as u32) <= watermark {
-            return Admission::Skip;
-        }
-        Admission::Open { cold_start: false }
+        sesno_plan::admission(watermark, file_latest_sesno, db_type, skip_cata)
     }
 
-    /// 跳会话的起点（纯函数）：冷启动从 1（取第一个可用会话），正常从水位 + 1。
-    fn seek_from(watermark: u32, cold_start: bool) -> i32 {
-        if cold_start { 1 } else { watermark as i32 + 1 }
-    }
-
-    /// 窗口算术（纯函数）：左端 = 跳出来的最近会话号，右端 = 文件最新会话。
-    fn window(nearest: i32, file_latest_sesno: i32) -> Option<RangeInclusive<i32>> {
-        (nearest <= file_latest_sesno).then(|| nearest..=file_latest_sesno)
-    }
-
-    /// 窗口内**真实存在**的会话号（升序）。最多取 `limit + 1` 个——多取一个只为
-    /// 走真实会话而不是按 sesno 号算术切分：会话号是稀疏的，`100..=100000` 里可能
-    fn sessions_in_window(chain: &[SessionStamp], start: i32, end: i32, limit: usize) -> Vec<i32> {
-        let mut sessions: Vec<i32> = chain
-            .iter()
-            .filter_map(|stamp| i32::try_from(stamp.sesno).ok())
-            .filter(|sesno| (start..=end).contains(sesno))
-            .collect();
-        sessions.sort_unstable();
-        sessions.dedup();
-        sessions.truncate(limit + 1);
-        sessions
-    }
-
-    /// 会话链上 `>= seek` 的最近会话号（old-pdms-io `PdmsIO::get_nearest_large_sesno` 的替身）。
-    fn nearest_large_sesno(chain: &[SessionStamp], seek: i32) -> Option<i32> {
-        chain
-            .iter()
-            .filter_map(|stamp| i32::try_from(stamp.sesno).ok())
-            .filter(|sesno| *sesno >= seek)
-            .min()
-    }
-
-    /// 会话预算收窄后的右端（纯函数）。`sessions` 是窗口内真实会话号（升序，
-    /// 切点必须落在**会话边界**：一个 sesno 就是 E3D 里的一次 SAVEWORK，切进它
-    fn budget_end(sessions: &[i32], full_end: i32, max_sessions: Option<usize>) -> i32 {
-        let Some(limit) = max_sessions.filter(|limit| *limit > 0) else {
-            return full_end;
-        };
-        if sessions.len() <= limit {
-            return full_end;
-        }
-        sessions[limit - 1]
-    }
-
-    /// Authoritative watermark for this dbnum.
-    /// Delegates to [`crate::data_interface::dbnum_state::applied_sesno`], which reads the single
-    /// authoritative `applied_sesno` (with a one-time migration from the legacy
-    /// `dbnum_watermark.sesno`; a `dbnum` without a dedicated row reads as 0). Per ADR-001 the running path no
-    /// longer takes a cross-table max: `applied_sesno` is the only source.
     pub async fn query_watermark(dbnum: u32) -> anyhow::Result<u32> {
         let applied = crate::data_interface::dbnum_state::applied_sesno(dbnum).await?;
         Ok(applied.max(0) as u32)
     }
 
-    /// Build an update plan when `file_latest_sesno > watermark`, or SYS-meta cold start.
-    /// `max_sessions`：会话预算（ADR-017 拆窗第一层）。**只有执行侧传 Some**——
     pub async fn resolve(
         &self,
         path: &Path,
@@ -142,7 +52,6 @@ impl SesnoRangeResolver {
         db_type: &str,
         max_sessions: Option<usize>,
     ) -> anyhow::Result<Option<SesnoUpdatePlan>> {
-        // 快速短路：被跳过的 CATA 连水位查询那趟 DB 都不打（语义由 admission 兜底）。
         if skip_cata && db_type == "CATA" {
             return Ok(None);
         }
@@ -180,7 +89,6 @@ impl SesnoRangeResolver {
     ) -> anyhow::Result<Option<SesnoUpdatePlan>> {
         let dbnum = basic_info.dbnum as u32;
         let file_latest_sesno = basic_info.latest_sesno() as i32;
-        // 快速短路：同 `resolve`，跳过件不打水位查询。
         if skip_cata && db_type == "CATA" {
             return Ok(None);
         }
@@ -201,13 +109,10 @@ impl SesnoRangeResolver {
             db_type,
             db_latest_sesno,
             cold_start,
-            // 看门狗只回答「有没有待应用窗口」，不做执行侧的预算收窄。
             None,
         ))
     }
 
-    /// 在**已读出的会话链**上跳最近会话号并组装计划。水位、CATA 门与冷启动资格
-    /// 都已由 [`Self::admission`] 判定；这里用 header 的 `file_latest_sesno`
     fn build_plan(
         chain: &[SessionStamp],
         path: &Path,
@@ -219,17 +124,21 @@ impl SesnoRangeResolver {
     ) -> Option<SesnoUpdatePlan> {
         let dbnum = basic_info.dbnum as u32;
         let file_latest_sesno = basic_info.latest_sesno() as i32;
+        let chain_sesnos: Vec<u32> = chain.iter().map(|stamp| stamp.sesno).collect();
 
-        let seek = Self::seek_from(db_latest_sesno, cold_start);
-        let nearest = Self::nearest_large_sesno(chain, seek).unwrap_or(seek);
-        let full_range = Self::window(nearest, file_latest_sesno)?;
+        let seek = sesno_plan::seek_from(db_latest_sesno, cold_start);
+        let nearest = sesno_plan::nearest_large_sesno(&chain_sesnos, seek).unwrap_or(seek);
+        let full_range = sesno_plan::window(nearest, file_latest_sesno)?;
 
-        // 会话预算收窄。`file_latest_sesno` 字段保持文件的真实值——它要进
         let range = match max_sessions.filter(|limit| *limit > 0) {
             Some(limit) => {
-                let sessions =
-                    Self::sessions_in_window(chain, *full_range.start(), *full_range.end(), limit);
-                let end = Self::budget_end(&sessions, *full_range.end(), Some(limit));
+                let sessions = sesno_plan::sessions_in_window(
+                    &chain_sesnos,
+                    *full_range.start(),
+                    *full_range.end(),
+                    limit,
+                );
+                let end = sesno_plan::budget_end(&sessions, *full_range.end(), Some(limit));
                 if end < *full_range.end() {
                     println!(
                         "SesnoRangeResolver: dbnum={dbnum} 按 {limit} 个会话的预算收窄窗口 {}..={} → {}..={end}",
@@ -267,25 +176,6 @@ impl SesnoRangeResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// 不变量：切进一个 sesno 内部 = 把一次 SAVEWORK 劈成两半，读者会看见源模型
-    #[test]
-    fn a_session_budget_cuts_only_on_real_session_boundaries() {
-        let budget_end = SesnoRangeResolver::budget_end;
-
-        assert_eq!(budget_end(&[10, 20, 30], 30, None), 30);
-        assert_eq!(budget_end(&[10, 20, 30], 30, Some(0)), 30);
-        assert_eq!(budget_end(&[10, 20], 20, Some(2)), 20);
-        assert_eq!(budget_end(&[10, 20], 20, Some(5)), 20);
-
-        assert_eq!(budget_end(&[10, 200, 3000], 3000, Some(1)), 10);
-        assert_eq!(budget_end(&[10, 200, 3000], 3000, Some(2)), 200);
-
-        assert_eq!(budget_end(&[7, 9], 9, Some(1)), 7);
-    }
-
-    /// `DbnumState::record_observation` 与身份异常分类；把它改小，水位表里
     #[test]
     fn the_budget_narrows_the_range_but_never_the_observed_file_latest() {
         let source = include_str!("sesno_range.rs");
@@ -294,7 +184,8 @@ mod tests {
             .expect("build_plan 必须存在")
             .1
             .split_once("#[cfg(test)]")
-            .expect("build_plan 之后是测试模块").0;
+            .expect("build_plan 之后是测试模块")
+            .0;
         assert!(
             build_plan.contains("let file_latest_sesno = basic_info.latest_sesno() as i32;"),
             "file_latest_sesno 必须直接取自文件 header"
@@ -314,7 +205,8 @@ mod tests {
             .expect("看门狗路径必须存在")
             .1
             .split_once("fn build_plan(")
-            .expect("看门狗路径边界").0;
+            .expect("看门狗路径边界")
+            .0;
         assert!(
             !watch.contains("max_sessions"),
             "看门狗路径不接预算参数——预览必须看见整段待应用窗口"
@@ -325,49 +217,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn admission_truth_table() {
-        use Admission::{Open, Skip};
-        let admit = SesnoRangeResolver::admission;
-
-        assert_eq!(admit(101, 101, "DESI", false), Skip);
-        assert_eq!(admit(101, 100, "DESI", false), Skip);
-        assert_eq!(admit(100, 101, "DESI", false), Open { cold_start: false });
-
-        // skip_cata 门：只拦 CATA、优先于一切判定；非 CATA 不受影响。
-        assert_eq!(admit(100, 101, "CATA", true), Skip);
-        assert_eq!(admit(100, 101, "CATA", false), Open { cold_start: false });
-        assert_eq!(admit(100, 101, "DESI", true), Open { cold_start: false });
-
-        // IU-S2-02：水位 0 时 DESI/CATA 一律 Skip——不猜历史，首载走基线不走增量。
-        for db_type in ["DESI", "CATA"] {
-            assert_eq!(admit(0, 50, db_type, false), Skip, "{db_type} 不许冷启动");
-        }
-        for db_type in COLD_START_DB_TYPES {
-            assert_eq!(
-                admit(0, 50, db_type, false),
-                Open { cold_start: true },
-                "{db_type} 应可冷启动"
-            );
-            assert_eq!(admit(0, 0, db_type, false), Skip, "{db_type} 空文件");
-            assert_eq!(admit(0, -1, db_type, false), Skip, "{db_type} 负号哨兵");
-        }
-        assert!(!COLD_START_DB_TYPES.is_empty());
-    }
-
-    #[test]
-    fn window_and_seek_arithmetic() {
-        assert_eq!(SesnoRangeResolver::seek_from(0, true), 1);
-        assert_eq!(SesnoRangeResolver::seek_from(100, false), 101);
-
-        assert_eq!(SesnoRangeResolver::window(101, 105), Some(101..=105));
-        assert_eq!(SesnoRangeResolver::window(105, 105), Some(105..=105));
-        assert_eq!(SesnoRangeResolver::window(106, 105), None);
-        assert_eq!(SesnoRangeResolver::window(2, 1), None);
-    }
-
-    /// 「CATA 快速短路 → 水位查询 → admission 裁决 → 才开文件读会话链」。裁决挪到
-    /// CATA 就白打一趟 DB。回退即红。
     #[test]
     fn admission_precedes_file_open_on_both_entry_points() {
         let source = include_str!("sesno_range.rs");
@@ -399,11 +248,13 @@ mod tests {
                 cata_at < watermark_at,
                 "{open_marker}: 跳过的 CATA 不得打水位查询: {body}"
             );
-            assert!(watermark_at < admission_at && admission_at < open_at, "{open_marker}: 裁决必须先于开文件: {body}");
+            assert!(
+                watermark_at < admission_at && admission_at < open_at,
+                "{open_marker}: 裁决必须先于开文件: {body}"
+            );
         }
     }
 
-    /// ——CATA 过滤归调用方的 scope 门（`in_scope_with`），不在窗口解析层分叉。
     #[test]
     fn production_call_sites_pass_skip_cata_false() {
         let source = include_str!("manual_update.rs");

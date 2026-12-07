@@ -60,168 +60,27 @@ pub struct IncrementInfo {
     pub operation: EleOperation,
 }
 
-/// 这个文件名是不是一个 AVEVA 库文件。三位项目前缀打头，后面只认两种形态：
-/// - `<前缀><库号>` 带或不带 `_<四位序号>`——`ams1112_0001`、`acp250705_0001`、
-///   `TES1000_0001`，以及没有序号的老形态 `ams3001`、`zdj7209`、`TES001`；
-/// - `<前缀>sys` / `com` / `mis` / `glb`——项目的系统、通信、杂项与 Global 库。
-///   **`amssys` 就是 SYST 库 8191**，MDB 与 CURD 都存在它里面，认不出它等于
-///   让本期执行范围再也刷新不了；Global Project 的 MDB 可从 `jeusys` 跨库引用
-/// 相反。黑名单只挡得住它列举过的东西，挡不住 `ams1112_0001 copy`、
-/// `ams1112_0001 copy 3`、`ams1112_0001_old` 这类人手复制的副本——它们没有扩展名、
-/// 头部与正本一字不差，于是 dbnum 1112 一口气拿到五个候选文件，整个库被判成
-/// `ams7997_0001.codex-before-d03-delete-20260727` 这种带日期后缀的备份。
-/// 规则拿真实项目校过：`D:/AVEVA/Projects/E3D3.1` 下 8 个项目的库目录，999 个
-/// 编号库 + 每项目的 sys/com/mis（Global Project 另有 glb）+ 一批无序号老库全部命中，
-pub fn is_project_runtime_db_file_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    bytes.len() > 3
-        && bytes[..3].iter().all(u8::is_ascii_alphabetic)
-        && matches!(
-            name[3..].to_ascii_lowercase().as_str(),
-            "sys" | "com" | "mis" | "glb"
-        )
-}
-
-pub fn is_pdms_db_file_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.len() <= 3 || !bytes[..3].iter().all(u8::is_ascii_alphabetic) {
-        return false;
-    }
-    let rest = &name[3..];
-    if is_project_runtime_db_file_name(name) {
-        return true;
-    }
-    // `<库号>` 或 `<库号>_<四位序号>`，别的一律不是。
-    let (dbnum, seq) = match rest.split_once('_') {
-        Some((dbnum, seq)) => (dbnum, Some(seq)),
-        None => (rest, None),
-    };
-    if dbnum.is_empty() || !dbnum.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    seq.is_none_or(|seq| seq.len() == 4 && seq.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// 这个文件该不该被排除在监控之外（扩展名 / 系统文件 / 隐藏文件黑名单）。
-/// 只挡它列举过的东西——挡不住 `ams1112_0001 copy` 这类没有扩展名的人手副本，
-pub(crate) fn should_exclude_file(file_path: &std::path::Path) -> bool {
-    // 获取文件扩展名
-    if let Some(extension) = file_path.extension() {
-        if let Some(ext_str) = extension.to_str() {
-            let ext_lower = ext_str.to_lowercase();
-
-            // 排除的文件扩展名列表
-            let excluded_extensions = [
-                "com",    // COM可执行文件
-                "exe",    // Windows可执行文件
-                "dll",    // 动态链接库
-                "sys",    // 系统文件
-                "tmp",    // 临时文件
-                "temp",   // 临时文件
-                "log",    // 日志文件
-                "bak",    // 备份文件
-                "backup", // 备份文件
-                "old",    // 旧文件
-                "cache",  // 缓存文件
-                "lock",   // 锁文件
-                "pid",    // 进程ID文件
-                "swp",    // Vim交换文件
-                "swo",    // Vim交换文件
-                "~",      // 临时备份文件
-            ];
-
-            if excluded_extensions.contains(&ext_lower.as_str()) {
-                log::debug!("排除文件（扩展名）: {:?}", file_path);
-                return true;
-            }
-        }
-    }
-
-    // 获取文件名
-    if let Some(file_name) = file_path.file_name() {
-        if let Some(name_str) = file_name.to_str() {
-            let name_lower = name_str.to_lowercase();
-
-            // 排除的文件名模式
-            let excluded_patterns = [
-                "thumbs.db",   // Windows缩略图缓存
-                "desktop.ini", // Windows桌面配置
-                ".ds_store",   // macOS文件夹配置
-                "~$",          // Office临时文件前缀
-            ];
-
-            // 检查是否匹配排除模式
-            for pattern in &excluded_patterns {
-                if pattern.starts_with("~$") && name_lower.starts_with("~$") {
-                    log::debug!("排除文件（临时文件）: {:?}", file_path);
-                    return true;
-                } else if name_lower == *pattern {
-                    log::debug!("排除文件（系统文件）: {:?}", file_path);
-                    return true;
-                }
-            }
-
-            // 中继落盘的临时文件：`.incoming` 与 `.bak.*`（`name.bak.s12` 的扩展名不是 bak，
-            if name_lower.ends_with(".incoming")
-                || name_lower.ends_with(".bak")
-                || name_lower.contains(".bak.")
-            {
-                log::debug!("排除文件（中继落盘临时文件）: {:?}", file_path);
-                return true;
-            }
-
-            // 排除以点开头的隐藏文件（Unix风格）
-            if name_str.starts_with('.') && name_str.len() > 1 {
-                log::debug!("排除文件（隐藏文件）: {:?}", file_path);
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-/// 这个路径是不是一个**候选库文件**：两道门都过才算。
-/// 三条自动路径（启动重扫 `sweep_watch_dirs`、文件事件 `async_watch`、重复 dbnum
-/// 复查 `duplicate_dbnums_across_watch_dirs`）与手动候选扫描
-/// (`manual_update::scan_project_candidates`) 必须共用这一个谓词。
-/// 而是**整个库停更**：`ams1112_0001 copy` 这类人手复制的副本没有扩展名、
-/// 头部与正本一字不差，黑名单挡不住，于是 dbnum 1112 拿到两个候选、被 F6 判成
-pub fn is_candidate_db_file(path: &std::path::Path) -> bool {
-    if should_exclude_file(path) {
-        return false;
-    }
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        log::debug!("跳过文件名无法解析为 UTF-8 的条目: {}", path.display());
-        return false;
-    };
-    if !is_pdms_db_file_name(name) {
-        log::debug!("跳过不合 AVEVA 库命名的文件（副本 / 备份 / 杂项）: {name}");
-        return false;
-    }
-    true
-}
-
-/// 「项目运行态」系统库：MDB / DB / CURD 这些**项目自身**的结构数据。
-/// 与 DICT 目录库的区别是数据域，不是类型高低：DICT 是被主项目依赖的数据，
-/// 对本库毫无意义。而且 dbnum 在 AVEVA 里只在**项目内**唯一 —— 三个项目的
-/// sys 库都是 8191，本库的状态层（`dbnum_watermark` 记录 id、`pe.dbnum` 聚合）却全部按裸
-/// dbnum 做键，放进来就是三份数据抢同一行。
-pub const PROJECT_RUNTIME_SYS_TYPES: [&str; 5] = ["SYST", "COMM", "MISC", "GLB", "GLOB"];
+pub use aios_increment::discovery::{
+    PROJECT_RUNTIME_SYS_TYPES, is_candidate_db_file, is_pdms_db_file_name,
+    is_project_runtime_db_file_name,
+};
+pub(crate) use aios_increment::discovery::should_exclude_file;
 
 /// 这个库是不是「别的项目的运行态系统库」。
 pub(crate) fn is_foreign_runtime_sys(db_option: &DbOption, project: &str, db_type: &str) -> bool {
-    PROJECT_RUNTIME_SYS_TYPES.contains(&db_type)
-        && !project
-            .trim()
-            .eq_ignore_ascii_case(db_option.project_name.trim())
+    aios_increment::discovery::is_foreign_runtime_sys_for(
+        &db_option.project_name,
+        project,
+        db_type,
+    )
 }
 
 pub(crate) fn is_foreign_design_data(db_option: &DbOption, project: &str, db_type: &str) -> bool {
-    (db_type.eq_ignore_ascii_case("DESI") || db_type.eq_ignore_ascii_case("ISOD"))
-        && !project
-            .trim()
-            .eq_ignore_ascii_case(db_option.project_name.trim())
+    aios_increment::discovery::is_foreign_design_data_for(
+        &db_option.project_name,
+        project,
+        db_type,
+    )
 }
 
 /// 启动诊断日志里的有效 `e3d_version`。
@@ -480,70 +339,22 @@ impl WatchSweepGate {
     }
 }
 
-/// 一次保存/burst 的默认落定窗口（毫秒），`AIOS_WATCH_SETTLE_MS` 覆盖（限幅 `0..=2000`）。
-/// E3D `SAVEWORK` 会在 ~200-500ms 内连续触碰二十多个库文件，落定后再从 `notes`
-/// 排空合并，避免后续几份文件被 `min_sweep_gap`（5s）挡到下一轮。
-pub(crate) const DEFAULT_WATCH_SETTLE_MS: u64 = 350;
-pub(crate) const MAX_WATCH_SETTLE_MS: u64 = 2000;
-
-/// 原生 OS 监控不可用且开启了 `watch_dbnums` 时，主动库头探测的默认间隔（秒）。
-pub(crate) const DEFAULT_WATCH_HEADER_PROBE_FALLBACK_SECS: u64 = 5;
+pub(crate) use aios_increment::discovery::{
+    DEFAULT_WATCH_HEADER_PROBE_FALLBACK_SECS, DEFAULT_WATCH_SETTLE_MS, MAX_WATCH_SETTLE_MS,
+    parse_header_probe_secs, parse_native_events_flag, parse_watch_settle_ms,
+};
 
 /// 主动库头探测单轮最多探测的文件数（按活跃度排序截断，避免无边界 SMB 读）。
 pub(crate) const MAX_HEADER_PROBE_PATHS: usize = 32;
 
-/// 缺省关闭。只有显式真值才挂 OS 原生监控；口径与 `options::parse_bool_flag` 相同
-pub(crate) fn parse_native_events_flag(raw: Option<&str>) -> bool {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    match trimmed.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => true,
-        "0" | "false" | "no" | "off" => false,
-        _ => {
-            log::warn!(
-                "[watch] 无法识别 AIOS_WATCH_NATIVE_EVENTS={trimmed:?}，保持默认关闭"
-            );
-            false
-        }
-    }
-}
-
 pub(crate) fn native_events_enabled() -> bool {
     parse_native_events_flag(std::env::var("AIOS_WATCH_NATIVE_EVENTS").ok().as_deref())
-}
-
-pub(crate) fn parse_watch_settle_ms(raw: Option<&str>) -> u64 {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|ms| ms.min(MAX_WATCH_SETTLE_MS))
-        .unwrap_or(DEFAULT_WATCH_SETTLE_MS)
 }
 
 pub(crate) fn watch_settle_duration() -> std::time::Duration {
     std::time::Duration::from_millis(parse_watch_settle_ms(
         std::env::var("AIOS_WATCH_SETTLE_MS").ok().as_deref(),
     ))
-}
-
-pub(crate) fn parse_header_probe_secs(
-    raw: Option<&str>,
-    native_failed: bool,
-    has_watch_dbnums: bool,
-) -> u64 {
-    if let Some(secs) = raw
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        return secs;
-    }
-    if native_failed && has_watch_dbnums {
-        DEFAULT_WATCH_HEADER_PROBE_FALLBACK_SECS
-    } else {
-        0
-    }
 }
 
 pub(crate) fn resolve_header_probe_secs(native_failed: bool, has_watch_dbnums: bool) -> u64 {
@@ -863,15 +674,7 @@ impl HeaderProbeState {
     }
 }
 
-/// 同一个**项目**里出现两次的 dbnum。
-/// 键必须带归属项目：不同项目各自的 sys 库（amssys / acpsys / zdjsys）天然共用
-/// dbnum=8191，只按 dbnum 判重会把三个正常的库一起阻断。防人手副本
-/// （`ams1112_0001 copy`）靠的是「同项目内同号」，不受影响。
-pub(crate) fn duplicate_dbnums(
-    entries: impl IntoIterator<Item = (String, u32, PathBuf)>,
-) -> HashSet<(String, u32)> {
-    crate::data_interface::extract_family::collapse_extract_families(entries).duplicate_keys
-}
+pub(crate) use aios_increment::discovery::duplicate_dbnums;
 
 /// 监控目录里落在 `project_dir` 下的那些。
 /// 比较走 [`path_starts_with`] 而不是 `Path::starts_with`：后者逐段区分大小写，
@@ -1660,64 +1463,9 @@ pub(crate) fn cached_extract_verdicts() -> Option<CachedExtractVerdicts> {
         .clone()
 }
 
-/// 一次 F6 扫描裁决在自动路径上的处置（ADR-021）。
-/// 由调用方按首次导入形状入队一条重建批次，清库归 worker 执行体的冻结点复核。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScanGate {
-    /// 无异常（或良性路径迁移）：照常走水位比对与增量发现。
-    Proceed,
-    /// 阻断类异常（类型变更 / 同号多文件 / 缺失 / 归属不符）或读状态失败：
-    Blocked,
-    /// 回退：按整库重建入队（applied=0 形状，窗口 1..file_latest），
-    Reinit,
-}
-
-/// [`AiosDBManager::scan_and_check_file`] 的完整回执：处置 + 本次观察登记之前的
-/// `record_observation`，调用方事后再读 `dbnum_watermark` 拿到的只会是刚被
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScanCheck {
-    pub gate: ScanGate,
-    /// `merged_sesnos` 的基线（`ScanVerdict::previous_file_latest_sesno`）。
-    /// 读状态失败的 `Blocked` 分支拿不到真值，按未登记口径填 0——阻断的库
-    pub previous_observed_sesno: i32,
-}
-
-/// 裁决 → 处置的唯一映射（纯函数，好测）。逐类点名、不留 `_ =>` 兜底：新增
-pub(crate) fn scan_gate_for(verdict: &crate::data_interface::dbnum_state::ScanVerdict) -> ScanGate {
-    use crate::data_interface::dbnum_state::FileAnomaly;
-
-    match &verdict.anomaly {
-        None | Some(FileAnomaly::PathMigrated { .. }) => ScanGate::Proceed,
-        Some(FileAnomaly::Rollback { .. }) => ScanGate::Reinit,
-        Some(
-            FileAnomaly::TypeChanged { .. }
-            | FileAnomaly::Duplicate { .. }
-            | FileAnomaly::Missing { .. }
-            | FileAnomaly::ForeignProject { .. }
-            | FileAnomaly::NameChanged { .. },
-        ) => ScanGate::Blocked,
-    }
-}
-
-/// 一轮 `sweep_dirs` 扫的是整个候选面，还是补挂后刚恢复的那几个目录。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SweepSurface {
-    /// 全部监控目录（`sweep_watch_dirs`：init / reconcile / scope-refresh）。
-    Full,
-    /// 共享盘重挂轮补挂成功的那几个目录（`share-remount`）。
-    RemountedSubset,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChangedFileDisposition {
-    DesignInScope,
-    CatalogueObserve,
-    SkipForeignOrOutOfScope,
-    WatchExcluded,
-    DebugExcluded,
-    OutOfScope,
-    InScopeSysMeta,
-}
+pub(crate) use aios_increment::discovery::{
+    ChangedFileDisposition, ScanCheck, ScanGate, SweepSurface, scan_gate_for,
+};
 
 pub(crate) fn classify_changed_file_disposition(
     increment: &IncrementHost,
@@ -1751,6 +1499,8 @@ pub(crate) fn classify_changed_file_disposition(
     ChangedFileDisposition::DesignInScope
 }
 
+pub(crate) use aios_increment::discovery::is_unchanged_caught_up_desi_state;
+
 pub(crate) fn is_unchanged_sys_meta_state(
     state: &crate::data_interface::dbnum_state::DbnumState,
     project: &str,
@@ -1762,20 +1512,16 @@ pub(crate) fn is_unchanged_sys_meta_state(
     let stored = PathBuf::from(&state.file_path);
     let same_path = crate::data_interface::project_paths::path_key(&stored)
         == crate::data_interface::project_paths::path_key(path);
-    let same_project = state.owner_project.trim().is_empty()
-        || state.owner_project.trim().eq_ignore_ascii_case(project.trim());
-    same_path
-        && same_project
-        && state.db_type.eq_ignore_ascii_case(db_type)
-        && state.file_size == file_size
-        && state.file_latest_sesno == file_latest_sesno as i32
-        && state.applied_sesno == file_latest_sesno as i32
+    aios_increment::discovery::is_unchanged_sys_meta_state_with(
+        state,
+        same_path,
+        project,
+        db_type,
+        file_size,
+        file_latest_sesno,
+    )
 }
 
-/// E3D 运行期每次登录/退出都会往 `COMM`（`amscom`）追加 ~60KB 非会话态通信页，
-/// 其 `file_latest_sesno` 始终停在已追平的 `applied_sesno`（如 1），且 `COMM`/`MISC`/
-/// `GLB`/`GLOB` 既不承载 MDB 声明（`SYST`），也不参与 `DICT/CATA` 选主清单。
-/// 路径/归属/类型不变、会话号未前进且文件只增不缩时，只在 Phase 2 刷入 `file_size`
 pub(crate) fn is_runtime_sys_append_without_sesno_change(
     state: &crate::data_interface::dbnum_state::DbnumState,
     project: &str,
@@ -1784,44 +1530,17 @@ pub(crate) fn is_runtime_sys_append_without_sesno_change(
     file_size: u64,
     file_latest_sesno: u32,
 ) -> bool {
-    if !matches!(
-        db_type.to_ascii_uppercase().as_str(),
-        "COMM" | "MISC" | "GLB" | "GLOB"
-    ) {
-        return false;
-    }
     let stored = PathBuf::from(&state.file_path);
     let same_path = crate::data_interface::project_paths::path_key(&stored)
         == crate::data_interface::project_paths::path_key(path);
-    let same_project = state.owner_project.trim().is_empty()
-        || state.owner_project.trim().eq_ignore_ascii_case(project.trim());
-    same_path
-        && same_project
-        && state.db_type.eq_ignore_ascii_case(db_type)
-        && file_size >= state.file_size
-        && state.applied_sesno > 0
-        && state.file_latest_sesno == file_latest_sesno as i32
-        && state.applied_sesno == file_latest_sesno as i32
-}
-
-pub(crate) fn is_unchanged_caught_up_desi_state(
-    state: &crate::data_interface::dbnum_state::DbnumState,
-    project: &str,
-    path: &Path,
-    db_type: &str,
-    file_size: u64,
-    file_latest_sesno: u32,
-) -> bool {
-    let same_path = state.file_path == path.display().to_string();
-    let same_project = !state.owner_project.trim().is_empty()
-        && state.owner_project.trim().eq_ignore_ascii_case(project.trim());
-    let same_type = state.db_type.eq_ignore_ascii_case(db_type);
-    let same_size = state.file_size == file_size;
-    let same_sesno = state.file_latest_sesno == file_latest_sesno as i32;
-    let caught_up = state.initialized
-        && state.applied_sesno > 0
-        && file_latest_sesno as i32 == state.applied_sesno;
-    same_path && same_project && same_type && same_size && same_sesno && caught_up
+    aios_increment::discovery::is_runtime_sys_append_without_sesno_change_with(
+        state,
+        same_path,
+        project,
+        db_type,
+        file_size,
+        file_latest_sesno,
+    )
 }
 
 pub(crate) struct FetchedChangedFile {

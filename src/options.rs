@@ -1349,32 +1349,7 @@ pub fn model_cache_mode() -> ModelCacheMode {
 /// 此前有四档，多出来的那两档（`spawned-mem` / `spawned-rocksdb`）不是第三第四种介质，
 /// 而是同样那两种介质外加「**本进程负责把那台 surreal 拉起来并收尸**」。为此背着
 /// 本进程不再拉起任何数据库。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreMode {
-    /// 进程内嵌 `mem://`：没有端口、活不过重启，只有本进程读得到。
-    /// 「读不到」是真的读不到：`/sql` 探针、`rvm_verify`、`Capture-*Evidence.ps1`
-    /// 与 plant-ui 的「库供数」读面在这一档全都够不着。plant-ui 的主启动序列不受影响
-    Mem,
-    /// 连配置里 `v_ip:v_port` 上那台 SurrealDB（rocksdb 后端）。
-    /// **本进程只连，不拉起。** 端口上没东西就是连不上，报错退出——而不是自己起一台
-    RocksDb,
-}
-
-impl StoreMode {
-    /// 配置与 `/health` 上的字面值。解析侧认的别名比这一份多，回话只用这两个。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Mem => "mem",
-            Self::RocksDb => "rocksdb",
-        }
-    }
-
-    /// 这一档的行能不能活过进程重启。
-    /// 既不持久也没有端口，配置指的那台既持久又连得上。原来的 `has_endpoint()`
-    pub fn is_durable(self) -> bool {
-        matches!(self, Self::RocksDb)
-    }
-}
+pub use aios_increment::data_face::{DataFace, StoreMode};
 
 /// 本进程生效的存储形态。**环境变量 [`STORE_MODE_ENV`] > 配置文件 `store_mode` > 默认 `rocksdb`**
 /// （ADR-083 分层修订，2026-10）。
@@ -1561,31 +1536,7 @@ fn store_mode_source_for(env_value: Option<&str>, file_value: Option<&str>) -> &
 /// [`store_mode`] 派生，这个变量只喂 [`data_face_notice`]，说的不是同一件事时报一行警。
 pub const DATA_FACE_ENV: &str = "AIOS_DATA_FACE";
 
-/// 数据面的形态（`docs/plans/2026-09-05-kv-mem-zero-ingest-read-through-plan.md` §3.1）。
-/// 由 [`StoreMode`] 决定：内存库只发布模型，属性从文件读取；RocksDB 通过基线和
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataFace {
-    /// 整库基线 + 稳态增量窗口，推进 `applied_sesno`——2026-09-05 之前唯一的形态。
-    Ingest,
-    /// 读透缓存：不做基线、不开数据窗口、水位不动；`pe` / `ATT_*` / `pe_owner` 行是
-    /// 模型生成的副产品（写透）与 `POST /api/v1/element/ensure` 的结果。缺行 = 还没读到，
-    /// 不 = 不存在。
-    ReadThrough,
-}
 
-impl DataFace {
-    /// 配置与 `/health` 上的字面值。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ingest => "ingest",
-            Self::ReadThrough => "read-through",
-        }
-    }
-
-    pub fn is_read_through(self) -> bool {
-        matches!(self, Self::ReadThrough)
-    }
-}
 
 /// 本进程生效的数据面形态。**由 [`store_mode`] 派生，不由配置直接说了算**：`DbOption.toml`
 /// 的 `data_face` 与环境变量 [`DATA_FACE_ENV`] 都只是「这份配置想要哪一档」的声明，与介质

@@ -12,6 +12,7 @@ use e3d_io::{RefNo, read_stats};
 
 const DIRECT_STORE: &str = include_str!("../src/data_interface/direct_store.rs");
 const MODEL_SOURCE: &str = include_str!("../src/data_interface/model_source.rs");
+const INCREMENT_RECONCILE: &str = include_str!("../crates/aios-increment/src/reconcile.rs");
 const ELEMENT_ATTRIBUTES: &str = include_str!("../src/data_interface/element_attributes.rs");
 const DIRECT_TREE: &str = include_str!("../src/data_interface/direct_tree.rs");
 const REFNO_ROUTE: &str = include_str!("../src/data_interface/refno_route.rs");
@@ -209,7 +210,12 @@ fn design_dbnums_and_root_resolution_share_one_element_db_predicate() {
     );
     let resolution = function_body(&code, "pub fn dbnum_of_root_in(");
     assert!(resolution.contains("is_element_db(&pin.db_type)"));
-    let predicate = function_body(&code, "pub fn is_element_db(db_type: &str)");
+    assert!(
+        code.contains("pub use aios_increment::reconcile::is_element_db;"),
+        "model_source.rs 必须重导出 aios_increment::reconcile::is_element_db"
+    );
+    let reconcile = production(INCREMENT_RECONCILE);
+    let predicate = function_body(&reconcile, "pub fn is_element_db(db_type: &str)");
     assert!(predicate.contains("\"DESI\"") && predicate.contains("\"ISOD\""));
 }
 
@@ -304,7 +310,7 @@ fn startup_chain_does_not_prewarm_the_element_skeleton() {
     // 收口调用可能被 rustfmt 拆行；去空白只忽略空白，参数与 `.await` 少一环仍然失败。
     let run_cli_flat = without_space(run_cli);
     let core_flat = without_space(core);
-    let settle_call = "prepare_and_settle_startup_rooms(&db_option,initialization,rooms_required).await";
+    let settle_call = "prepare_and_settle_startup_rooms(&db_option,&increment,rooms_required).await";
     assert!(
         run_cli_flat.contains(settle_call),
         "run_cli 必须调用 prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await"
@@ -314,8 +320,8 @@ fn startup_chain_does_not_prewarm_the_element_skeleton() {
         "run_read_through_core 必须调用 prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await"
     );
     assert!(
-        without_space(settle).contains("prepare_room_resident_at_startup(db_option).await"),
-        "prepare_and_settle_startup_rooms 必须调用 prepare_room_resident_at_startup(db_option).await"
+        without_space(settle).contains("prepare_room_resident_at_startup(db_option,increment).await"),
+        "prepare_and_settle_startup_rooms 必须调用 prepare_room_resident_at_startup(db_option, increment).await"
     );
     let directory = function_body(&code, "fn startup_route_directory(");
     assert!(directory.contains("MdbRouteDirectory::from_membership("));

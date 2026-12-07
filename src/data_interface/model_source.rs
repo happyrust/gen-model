@@ -150,11 +150,7 @@ pub fn mdb_design_dbnums() -> anyhow::Result<Vec<u32>> {
     Ok(dbnums)
 }
 
-/// 生成根只能来自元素库：DESI 与 ISOD——与 baseline 的 417 库口径、`update_scope` 的准入、
-/// `MdbRouteDirectory::element_databases()` 同一个集合。
-pub fn is_element_db(db_type: &str) -> bool {
-    db_type.eq_ignore_ascii_case("DESI") || db_type.eq_ignore_ascii_case("ISOD")
-}
+pub use aios_increment::reconcile::is_element_db;
 
 /// 未指定时点 → 文件最新（ADR-054 Q1）。
 pub fn latest_source_version(dbnum: u32) -> anyhow::Result<SourceVersion> {

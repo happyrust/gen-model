@@ -18,31 +18,9 @@ use crate::data_interface::increment_host::{
 };
 use crate::data_interface::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StartupModelRecoveryPlan {
-    /// ModelOnly 任务的左端：`model_sesno`（`0` = 整库重排）。
-    pub model_start_sesno: i32,
-    pub reason: &'static str,
-}
-
-/// 把两枚水位折成调度器要的那一个决定（ADR-079：两枚水位就是全部的持久证据）。
-/// - `model_sesno >= applied_sesno` → 追平（零根库的空清单收据也是这一格，ADR-072 D4），不排；
-pub(crate) fn startup_model_recovery_plan(
-    applied_sesno: i32,
-    model_sesno: i32,
-) -> Option<StartupModelRecoveryPlan> {
-    if applied_sesno <= 0 || model_sesno >= applied_sesno {
-        return None;
-    }
-    Some(StartupModelRecoveryPlan {
-        model_start_sesno: model_sesno.max(0),
-        reason: if model_sesno <= 0 {
-            "model_never_stamped"
-        } else {
-            "model_watermark_behind"
-        },
-    })
-}
+pub(crate) use aios_increment::reconcile::{
+    StartupModelRecoveryPlan, startup_model_recovery_plan,
+};
 
 /// 启动期把模型水位与数据水位对齐，落后的库排 ModelOnly（ADR-058 D4 / ADR-079）。
 /// 1. 每个当前 MDB 里的 DESI 库读一次水位镜像行（启动水化那一次已经整表读过，这里零 I/O），
@@ -151,68 +129,9 @@ fn schedule_reinitialize(
     )
 }
 
-/// 启动那一刻**当前 MDB 声明了、模型水位却从没盖过**（`model_sesno <= 0`）的 DESI 库
-/// （ADR-058 D6 / ADR-079）：它们的模型要么由下面的 ModelOnly 整库排，要么（数据水位也没建立时）
-/// 分母是 MDB 成员（`model_source::mdb_design_dbnums`，与右端「文件最新」同一份权威），
-/// **不是** `DbnumState::list_registered()`（09-04 审核 #6）：登记表是数据面的，里面有
-/// SYST / DICT / CATA 与换过 MDB 之后的历史行，拿它当分母会把没有模型面的库报成「无凭证」。
-/// 读不到成员名单时回 `None`：「没有无凭证的库」与「不知道有没有」在这一栏上长得一
-fn dbnums_without_model_watermark(
-    declared: &BTreeSet<u32>,
-    registered: &BTreeMap<u32, crate::data_interface::dbnum_state::DbnumState>,
-    admits: impl Fn(u32) -> bool,
-) -> Vec<u32> {
-    declared
-        .iter()
-        .copied()
-        .filter(|dbnum| {
-            admits(*dbnum)
-                && registered
-                    .get(dbnum)
-                    .is_none_or(|state| state.model_sesno <= 0)
-        })
-        .collect()
-}
-
-/// 登记表里还留着数据 / 模型面状态（`applied_sesno > 0` 或 `model_sesno > 0`）、当前 MDB 却不再声明的元素库
-/// （DESI / ISOD），升序（GitHub #41，ADR-078 追记 2026-09-30）。
-/// 这是「库被移出 MDB」的反方向账：[`dbnums_without_model_watermark`] 数的是声明了没盖水位的，这里数的是盖过水位
-/// 却不再声明的。它们的 `pe` / noun 行、模型行、房间边、空间树条目与水位行都还在库里，本期执行范围已经不管它们
-/// （ADR-085），也**不自动清**——点名之后由人决定：要清走 `DELETE /api/v1/dbnums/{dbnum}/data`（整库快删，先暂停队列）。
-/// 只看元素库：SYST / DICT / CATA 不产生根，依赖入库的 CATA 行由依赖状态表管（ADR-078 D6），不在这一栏。
-fn dbnums_retired_from_mdb(
-    declared: &BTreeSet<u32>,
-    registered: &BTreeMap<u32, crate::data_interface::dbnum_state::DbnumState>,
-) -> Vec<u32> {
-    registered
-        .values()
-        .filter(|state| {
-            crate::data_interface::model_source::is_element_db(&state.db_type)
-                && (state.applied_sesno > 0 || state.model_sesno > 0)
-                && !declared.contains(&state.dbnum)
-        })
-        .map(|state| state.dbnum)
-        .collect()
-}
-
-/// [`dbnums_retired_from_mdb`] 的启动横幅（空列表不出声）。
-fn retired_from_mdb_banner(retired: &[u32]) -> Option<String> {
-    if retired.is_empty() {
-        return None;
-    }
-    let sample = retired
-        .iter()
-        .take(12)
-        .map(|dbnum| dbnum.to_string())
-        .collect::<Vec<_>>()
-        .join("、");
-    Some(format!(
-        "MDB 退出核对：{} 个元素库已不在当前 MDB 的声明里，库里仍留着它们的数据 / 模型面状态与水位行：{sample}{}。\
-         不自动清（GitHub #41）；确认不再需要时先暂停队列，再逐库 DELETE /api/v1/dbnums/{{dbnum}}/data 整库快删",
-        retired.len(),
-        if retired.len() > 12 { " …" } else { "" }
-    ))
-}
+use aios_increment::reconcile::{
+    dbnums_retired_from_mdb, dbnums_without_model_watermark, retired_from_mdb_banner,
+};
 
 pub(crate) async fn current_mdb_design_dbnums() -> anyhow::Result<BTreeSet<u32>> {
     tokio::task::spawn_blocking(crate::data_interface::model_source::mdb_design_dbnums)
@@ -230,16 +149,7 @@ enum StartupTargetLookup {
     Unreadable(anyhow::Error),
 }
 
-/// `result` 那一格的取重：最重的说了算。`not_in_mdb` 刻意不在入参里——它不表示复核没跑成。
-pub(crate) fn startup_reconcile_result(window_failed: usize, unreadable: usize) -> &'static str {
-    if window_failed > 0 {
-        "window_failed"
-    } else if unreadable > 0 {
-        "unreadable"
-    } else {
-        "ok"
-    }
-}
+pub(crate) use aios_increment::reconcile::startup_reconcile_result;
 
 async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) -> StartupCoverage {
     let mut coverage = StartupCoverage {
@@ -601,57 +511,9 @@ pub fn model_catch_up_enqueued_total() -> u64 {
     MODEL_CATCH_UP_ENQUEUED_TOTAL.load(Ordering::Relaxed)
 }
 
-/// [`steady_catch_up_verdict`] 只问「排不排」的形态：真值表与跨模块的几条单测按它写。判据只有那一份——
 #[cfg(test)]
-pub(crate) fn steady_catch_up_plan(
-    applied_sesno: i32,
-    model_sesno: i32,
-    file_latest_sesno: i32,
-    queue_has_row: bool,
-    all_chasing_backing_off: bool,
-    parked: bool,
-) -> Option<StartupModelRecoveryPlan> {
-    steady_catch_up_verdict(
-        applied_sesno,
-        model_sesno,
-        file_latest_sesno,
-        queue_has_row,
-        all_chasing_backing_off,
-        parked,
-    )
-    .ok()
-}
-
-/// 稳态补偿的入队判定（WP-E / ADR-090 D1）：一库的水位三格 + 三条节流事实 → 这一拍排不排；
-/// - 「稳态」=`applied_sesno == file_latest_sesno`：没有新会话可追，落后不是「数据还没落」
-/// 原因那一句是给人工执行用的（`update/execute`，2026-11-12）：它放行一个库之后要把「排上了没有、
-pub(crate) fn steady_catch_up_verdict(
-    applied_sesno: i32,
-    model_sesno: i32,
-    file_latest_sesno: i32,
-    queue_has_row: bool,
-    all_chasing_backing_off: bool,
-    parked: bool,
-) -> Result<StartupModelRecoveryPlan, &'static str> {
-    if applied_sesno != file_latest_sesno {
-        return Err(
-            "数据水位与文件最新会话不一致（有窗口待应用，或文件回退过）：模型跟着数据批次走",
-        );
-    }
-    let Some(plan) = startup_model_recovery_plan(applied_sesno, model_sesno) else {
-        return Err("模型水位已追平数据水位（或数据水位还没建立），没有欠着的");
-    };
-    if queue_has_row {
-        return Err("队列里已经有这个库的任务");
-    }
-    if all_chasing_backing_off {
-        return Err("欠账的根全在退避期");
-    }
-    if parked {
-        return Err("失败账上还停着");
-    }
-    Ok(plan)
-}
+pub(crate) use aios_increment::reconcile::steady_catch_up_plan;
+pub(crate) use aios_increment::reconcile::steady_catch_up_verdict;
 
 /// 稳态补偿这一拍对一个库的去向（[`reconcile_model_catch_up_for`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]

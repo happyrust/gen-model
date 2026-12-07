@@ -398,15 +398,7 @@ pub fn merge_unit_worklist(units: Vec<UnitTask>) -> Vec<UnitTask> {
     merged.into_values().collect()
 }
 
-/// Sessions of this window that were merged AFTER the last preview scan
-/// observation (pure; spec §确认与合并).
-pub fn sessions_merged_after(range_sesnos: &[u32], previous_observed: i32) -> Vec<u32> {
-    range_sesnos
-        .iter()
-        .copied()
-        .filter(|&s| (s as i64) > previous_observed as i64)
-        .collect()
-}
+pub use aios_increment::discovery::sessions_merged_after;
 
 /// Aggregate the final run status (pure; spec §失败与重试 最终任务状态).
 pub fn aggregate_manual_status(
