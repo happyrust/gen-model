@@ -308,7 +308,7 @@ async fn collect_alignment_debt() -> Option<AlignmentDebtSnapshot> {
     if !crate::options::store_mode().is_durable() {
         return None;
     }
-    let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
+    let rooms = match crate::fast_model::room_edge_recompute::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) | Err(_) => return None,
     };
@@ -1366,8 +1366,9 @@ async fn apply_targeted_room_update_for_dbnum(
     window_delta: Option<&crate::fast_model::room_resident::PanelDelta>,
 ) -> bool {
     use crate::data_interface::room_reverse::ReverseLookup;
-    use crate::fast_model::model_db_adapter::{
-        PersistTarget, RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
+    use crate::fast_model::model_db_adapter::PersistTarget;
+    use crate::fast_model::room_edge_recompute::{
+        RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
         render_panel_delta_statements, render_recalc_panel_topology_statements,
     };
 
@@ -1780,7 +1781,7 @@ pub struct LibraryRecomputeNumbers {
 }
 
 impl LibraryRecomputeNumbers {
-    fn note_report(&mut self, report: &crate::fast_model::model_db_adapter::RoomEdgeRecompute) {
+    fn note_report(&mut self, report: &crate::fast_model::room_edge_recompute::RoomEdgeRecompute) {
         self.covered = report.covered_roots.len();
         self.relations = report.room_edges;
     }
@@ -2041,7 +2042,7 @@ pub(crate) async fn recompute_targeted_for_library(
     use crate::data_interface::room_reverse::{
         AffectedRoots, ReverseLookup, affected_roots, fold_parked, park_foreign_hits,
     };
-    use crate::fast_model::model_db_adapter::{
+    use crate::fast_model::room_edge_recompute::{
         RootScope, align_room_acks_along_chain, recompute_dbnum_room_edges,
         render_panel_delta_statements, render_recalc_panel_topology_statements,
     };
@@ -2412,7 +2413,7 @@ fn plan_debt_sweep_scope(
 /// 没有任何模型行的空库直接走整库 0ms 快速盖章。
 async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRecomputeOutcome {
     use crate::fast_model::model_db_adapter::PersistTarget;
-    let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
+    let rooms = match crate::fast_model::room_edge_recompute::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
             let detail = format!(
@@ -2575,11 +2576,12 @@ async fn recompute_dbnum_room_edges_now_inner(
     dbnum: u32,
     numbers: &mut LibraryRecomputeNumbers,
 ) -> bool {
-    use crate::fast_model::model_db_adapter::{
-        PersistTarget, RootScope, recompute_dbnum_room_edges,
+    use crate::fast_model::model_db_adapter::PersistTarget;
+    use crate::fast_model::room_edge_recompute::{
+        RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
     };
     let parked_before = crate::data_interface::room_reverse::pending(dbnum);
-    let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
+    let rooms = match frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
             println!(
@@ -2933,6 +2935,24 @@ async fn sweep_candidates_prioritized<F, Fut>(
     owed: Option<Vec<(u32, String)>>,
     limit: usize,
     has_parked: impl Fn(u32) -> bool,
+    recompute: F,
+) -> SweepOutcome
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = LibraryRoomRecomputeOutcome>,
+{
+    sweep_candidates_prioritized_until(state, registry, project, owed, limit, has_parked, || false, recompute).await
+}
+
+/// 可在库间早停的清扫调度（如整库重建在 tick 中途起步时，不再开下一间库，免得打进 `loading:clear` 写虚假失败）。
+async fn sweep_candidates_prioritized_until<F, Fut>(
+    state: &std::sync::Mutex<DebtSweepState>,
+    registry: &crate::data_interface::task_registry::TaskRegistry,
+    project: &str,
+    owed: Option<Vec<(u32, String)>>,
+    limit: usize,
+    has_parked: impl Fn(u32) -> bool,
+    should_stop: impl Fn() -> bool,
     mut recompute: F,
 ) -> SweepOutcome
 where
@@ -2981,8 +3001,13 @@ where
     let mut attempted = 0usize;
     let mut last_attempted_dbnum = None;
     let mut processed = 0usize;
+    let mut stopped_early = false;
 
     for &dbnum in &ordered {
+        if should_stop() {
+            stopped_early = true;
+            break;
+        }
         if attempted >= limit {
             break;
         }
@@ -3043,7 +3068,8 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_cursor_dbnum = Some(cursor);
     }
-    let continue_immediately = attempted > 0
+    let continue_immediately = !stopped_early
+        && attempted > 0
         && ordered[processed..]
             .iter()
             .any(|dbnum| !cooling.contains_key(dbnum));
@@ -3055,18 +3081,22 @@ where
     }
 }
 
-fn sweep_guard_skip_reason(paused: bool, edge_recompute_in_flight: bool) -> Option<&'static str> {
+fn sweep_guard_skip_reason(
+    paused: bool,
+    edge_recompute_in_flight: bool,
+    rebuild_in_progress: bool,
+) -> Option<&'static str> {
     if paused {
         return Some("队列处于暂停状态");
     }
-    if edge_recompute_in_flight {
+    if edge_recompute_in_flight || rebuild_in_progress {
         return Some("整库房间重建在飞");
     }
     None
 }
 
 /// 一个 tick 做的事：取欠账名单 → 逐个库补 → 记下这一 tick 的结果。
-/// * 队列暂停或整库重建 `edge_recompute_in_flight` 时让位跳过；
+/// * 队列暂停或整库重建 `edge_recompute_in_flight` / `rebuild_in_progress` 时让位跳过；
 /// * `collect_alignment_debt()` 回 `None` = 这一面不作数（开关关着 / 非落盘 / 常驻参照没装上），直接跳过；
 /// * 单库的 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它且不占每拍名额。
 /// 单库失败不中断整轮：记进 `note_recompute_attempt`，按指数退避 + 轮转推进，连续同因失败不刷任务表。
@@ -3077,6 +3107,7 @@ async fn sweep_once(
     if let Some(reason) = sweep_guard_skip_reason(
         increment.is_paused(),
         crate::fast_model::room_resident::progress().edge_recompute_in_flight,
+        crate::fast_model::room_resident::rebuild_in_progress(),
     ) {
         return SweepOutcome::skipped(reason);
     }
@@ -3089,13 +3120,17 @@ async fn sweep_once(
     });
     let limit = debt_sweep_dbnums_per_tick();
     let project = aios_core::get_db_option().project_name.clone();
-    sweep_candidates_prioritized(
+    sweep_candidates_prioritized_until(
         &DEBT_SWEEP_STATE,
         crate::data_interface::task_registry::TaskRegistry::global(),
         &project,
         owed,
         limit,
         |dbnum| !crate::data_interface::room_reverse::pending(dbnum).is_empty(),
+        || {
+            crate::fast_model::room_resident::rebuild_in_progress()
+                || crate::fast_model::room_resident::progress().edge_recompute_in_flight
+        },
         recompute_dbnum_room_edges_for_debt_sweep,
     )
     .await
@@ -3211,6 +3246,15 @@ async fn run_sweep_tick_in(
 static DEBT_SWEEP_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
+static DEBT_SWEEP_TICK_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// 等待正在执行的那一拍欠账清扫完全落定，避免与整库重建 `clear_room_rebuild_edges_on` 并发抢写 `room_relate` / 水位行。
+/// 不持 `refresh_lock`，而清扫单库侧用 `try_lock_dbnum_task`，因此与 `run_rooms_rebuild` 之间无死锁环。
+pub async fn wait_for_debt_sweep_idle() {
+    let _guard = DEBT_SWEEP_TICK_LOCK.lock().await;
+}
+
 /// `/health.room_build.debt_sweep` 那一格。
 pub fn debt_sweep_health() -> serde_json::Value {
     let failures = DEBT_SWEEP_STATE
@@ -3253,12 +3297,15 @@ pub fn ensure_debt_sweep_started(
                         _ = DEBT_SWEEP_NOTIFY.notified() => {}
                     }
                 }
-                immediate_followup = run_sweep_tick_in(
-                    &LAST_SWEEP,
-                    &DEBT_SWEEP_STATE,
-                    sweep_once(&increment),
-                )
-                .await;
+                immediate_followup = {
+                    let _tick_guard = DEBT_SWEEP_TICK_LOCK.lock().await;
+                    run_sweep_tick_in(
+                        &LAST_SWEEP,
+                        &DEBT_SWEEP_STATE,
+                        sweep_once(&increment),
+                    )
+                    .await
+                };
             }
         });
     });

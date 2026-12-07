@@ -118,9 +118,22 @@ if (-not $Live) {
     $watch = if ($spec.watch_dbnums) { @($spec.watch_dbnums | ForEach-Object { [int]$_ }) } else { @($Dbnum) }
     $baseSesno = [int]$spec.init.to
     $primeRoots = @($spec.init.generate_prime | Where-Object { $_ })
+    if ($spec.companions -and $spec.companions.Count -gt 0) {
+        throw "Start-LinkageReplayStack.ps1 尚不支持多库 companions 回放（用例 $($spec.name) 含 $($spec.companions.Count) 个 companion）；请先为其补齐 companion replay-init，或改走 cargo test --test increment_replay"
+    }
     $dbFile = $spec.db_file -replace '/', '\'
+    $replayed = [System.Collections.Generic.List[string]]::new()
+    if ($dbFile) { $replayed.Add($dbFile) }
+    if ($spec.companions) {
+        foreach ($companion in $spec.companions) {
+            if ($companion.db_file) {
+                $rel = $companion.db_file -replace '/', '\'
+                if (-not ($replayed -contains $rel)) { $replayed.Add($rel) }
+            }
+        }
+    }
     $shadow = Join-Path $RunRoot 'E3D3.1'
-    & (Join-Path $repo 'scripts\replay\New-ShadowProjectRoot.ps1') -Source $Source -Target $shadow -Replayed $dbFile | Out-Null
+    & (Join-Path $repo 'scripts\replay\New-ShadowProjectRoot.ps1') -Source $Source -Target $shadow -Replayed $replayed.ToArray() | Out-Null
     $workFile = Join-Path $shadow $dbFile
     $replaySource = Get-ReplaySource $spec $repo $runDir
     $fixtureArgs = @($replaySource.Args)

@@ -1,0 +1,33 @@
+-- 登记: 名称口径用例 5（变更类型 CT-S3 + CT-S1；方案 §9.1） | 语义: 同一 SAVEWORK 里删掉 EQ-B（空设备），在原位新建一台内容相同、名叫 EQ-B2 的设备。refno 和名称都变了
+-- expected_net: modified | restore 搭档: name_keyed/eqb_recreate_renamed_restore.mac
+-- 预期名称口径（#133）: {{RUN_PREFIX}}-EQ-B 一行删除，{{RUN_PREFIX}}-EQ-B2 一行新增，两行不互相指明（参考号也变了）；缺省入口下 EQ-B2 另标「从未提资」（#137）。
+-- 预期 gen-model（按 refno）: 旧根清掉、新根 regen 一次；EQ-B 已提资时旧 refno 记一条 datacenter_delete reason=deleted。
+-- 幂等：先清掉上一次没还原留下的 EQ-B2；两处都用 COLLECT，不按名导航。
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-NK-EQB-RECREATE-RENAMED-APPLY-ALIVE
+{{RUN_PREFIX}}-8000-Z
+Q REF
+Q NAME
+VAR !left COLLECT ALL EQUIPMENT WITH (NAME EQ '{{RUN_PREFIX}}-EQ-B2') FOR CE
+DO !e VALUES !left
+  !!CE = !e.dbref()
+  DELETE EQUI
+ENDDO
+{{RUN_PREFIX}}-8000-Z
+VAR !old COLLECT ALL EQUIPMENT WITH (NAME EQ '{{RUN_PREFIX}}-EQ-B') FOR CE
+DO !e VALUES !old
+  !!CE = !e.dbref()
+  Q REF
+  Q NAME
+  Q POS
+  DELETE EQUI
+ENDDO
+{{RUN_PREFIX}}-8000-Z
+NEW EQUIPMENT {{RUN_PREFIX}}-EQ-B2
+POS E 43000 N 5000 U 0
+Q REF
+Q NAME
+Q POS
+SAVEWORK 'AIOS suite name_keyed/eqb_recreate_renamed apply: EQ-B deleted, EQ-B2 created identical'
+$P PORTABLE-CASE-NK-EQB-RECREATE-RENAMED-APPLY-DONE
+ALPHA LOG END

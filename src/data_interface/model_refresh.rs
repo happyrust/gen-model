@@ -312,7 +312,7 @@ impl ModelRefreshPolicy {
             Some(rooms) => Some(rooms),
             None if crate::options::store_mode().is_durable() => {
                 let _probe = crate::bench_probe::span("gen.freeze_rooms");
-                crate::fast_model::model_db_adapter::TaskRoomCalculator::freeze()
+                crate::fast_model::room_edge_recompute::TaskRoomCalculator::freeze()
                     .frozen()
                     .cloned()
             }
@@ -429,7 +429,7 @@ impl ModelRefreshPolicy {
             {
                 match task_rooms.as_ref() {
                     Some(task) => Ok(Some(TaskOrGroupRooms::Task(Arc::clone(task)))),
-                    None => crate::fast_model::model_db_adapter::frozen_room_calculator()
+                    None => crate::fast_model::room_edge_recompute::frozen_room_calculator()
                         .and_then(|rooms| {
                             if let Some(expected) = expected_room_generation {
                                 let actual = rooms

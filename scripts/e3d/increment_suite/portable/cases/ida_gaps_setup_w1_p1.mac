@@ -1,0 +1,76 @@
+-- T5「IDA 逆向补齐」主题基线，落在 db8000：SITE {{RUN_PREFIX}}-T5-IDA 下一个 ZONE。幂等（先删自己的 SITE 再建）。
+-- teardown 搭档: ida_gaps/teardown.mac。所有元素均为 run-owned 自建/副本，不改任何生产元素。
+--
+-- 包含靶子：
+--   1. {{RUN_PREFIX}}-T5-CTRL-EQ (+ BOX)           ：对照组，整批所有用例都不动它
+--   2. {{RUN_PREFIX}}-T5-BRAN-R (-M1..-M9)         ：COPY <portable-specimen>，用于 S6-bran-reorder（支管成员纯重排）
+--   3. {{RUN_PREFIX}}-T5-SJ-A / -SJ-B              ：COPY <portable-specimen> 并把横杆 SC1 INCLUDE 到独立 STRU {{RUN_PREFIX}}-T5-SJ-B，
+--                                                 造出跨 STRU 根的 SJOI.CREF <-> SCTN.JOIS 边，用于 D5-stru-move-cross-frmw（#329）
+--   4. {{RUN_PREFIX}}-T5-JFRE                      ：COPY <portable-specimen>，用于 D5-sjoi-jfre-delp（SJOI.JFRE -> DELP 同窗写回）
+--   5. {{RUN_PREFIX}}-T5-GENSEC                    ：COPY <portable-specimen>，显式命名 GE2 下 SPINE 与 POINSP，用于 D7-gensec-spine-move
+--   6. {{RUN_PREFIX}}-T5-PRUNE                     ：COPY <portable-specimen>，用于 D7-fixing-delete-auto-prune（VDESDL 删空自动删宿主）
+--   7. {{RUN_PREFIX}}-T5-EQ-A2 (+ BOX / NOZZ)      ：用于 A2-gtyp-attr-change（CT-A2：DCHC=0 但生成器读的属性）
+--   8. {{RUN_PREFIX}}-T5-EQ-RULE (+ BOX-RULE)      ：用于 A12-attr-rule-set（CT-A12：属性挂规则不改值）
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-IDA-SETUP-ALIVE
+={{WORLD_REFNO}}
+VAR !old COLLECT ALL SITE WITH (NAME EQ '{{RUN_PREFIX}}-T5-IDA') FOR CE
+DO !s VALUES !old
+  !!CE = !s.dbref()
+  DELETE SITE
+ENDDO
+={{WORLD_REFNO}}
+NEW SITE {{RUN_PREFIX}}-T5-IDA
+POS {{SITE_ORIGIN}}
+Q REF
+Q NAME
+NEW ZONE {{RUN_PREFIX}}-T5-IDA-Z
+!zone = !!CE
+Q REF
+Q NAME
+-- 1. 对照设备
+NEW EQUIPMENT {{RUN_PREFIX}}-T5-CTRL-EQ
+POS E 140000 N 44000 U 0
+Q REF
+Q NAME
+NEW BOX XLEN 1000 YLEN 1000 ZLEN 1000
+NAME {{RUN_PREFIX}}-T5-CTRL-BOX
+Q REF
+Q NAME
+-- 7. CT-A2 属性测试靶子（PANE 拥有 DCHC=0 但生成器读取的 GTYP 属性）
+!!CE = !zone
+NEW STRU {{RUN_PREFIX}}-T5-A2-STRU
+POS E 160000 N 44000 U 0
+NEW FRMW {{RUN_PREFIX}}-T5-A2-FR1
+NEW PANE {{RUN_PREFIX}}-T5-A2-PANE
+GTYP PLAT
+NEW PLOO {{RUN_PREFIX}}-T5-A2-PLOO
+HEIG 200
+NEW PAVE {{RUN_PREFIX}}-T5-A2-V1
+POS E 0 N 0
+NEW PAVE {{RUN_PREFIX}}-T5-A2-V2
+POS E 2000 N 0
+NEW PAVE {{RUN_PREFIX}}-T5-A2-V3
+POS E 2000 N 1000
+NEW PAVE {{RUN_PREFIX}}-T5-A2-V4
+POS E 0 N 1000
+{{RUN_PREFIX}}-T5-A2-PANE
+Q REF
+Q NAME
+Q TYPE
+Q GTYP
+Q POS WRT /*
+-- 8. CT-A12 属性规则靶子
+!!CE = !zone
+NEW EQUIPMENT {{RUN_PREFIX}}-T5-EQ-RULE
+POS E 164000 N 44000 U 0
+Q REF
+Q NAME
+NEW BOX XLEN 2000 YLEN 1000 ZLEN 500
+NAME {{RUN_PREFIX}}-T5-BOX-RULE
+Q REF
+Q NAME
+Q XLEN
+SAVEWORK 'AIOS suite T5 ida_gaps setup: SITE {{RUN_PREFIX}}-T5-IDA created'
+$P PORTABLE-CASE-T5-IDA-SETUP-DONE
+ALPHA LOG END

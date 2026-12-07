@@ -1,0 +1,153 @@
+ONERROR CONTINUE
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-INIT-DEDICATED-ADMIN-DUAL-ALIVE
+!ptAdminOk = TRUE
+!ptDbs = DBS
+!ptDb1Exists = FALSE
+!ptDb2Exists = FALSE
+DO !ptI INDICES !ptDbs
+  !ptDb = !ptDbs[!ptI]
+  !ptName = ''
+  !ptName = !ptDb.name
+  HANDLE ANY
+    !ptName = ''
+  ENDHANDLE
+  IF (!ptName EQ '{{DB_TEAM}}/{{DB_NAME}}') THEN
+    !ptDb1Exists = TRUE
+  ENDIF
+  IF (!ptName EQ '{{DB_TEAM_2}}/{{DB_NAME_2}}') THEN
+    !ptDb2Exists = TRUE
+  ENDIF
+ENDDO
+IF (NOT !ptDb1Exists) THEN
+  CREATE TEAM {{DB_TEAM}}
+  HANDLE ANY
+    $P PORTABLE-ADMIN-TEAM1-INFO $!!ERROR.TEXT
+  ENDHANDLE
+  CREATE DB {{DB_TEAM}}/{{DB_NAME}} DESI ACCESS Multiwrite CLAIM IMPLICIT DBNO {{DB_NO}}
+  HANDLE ANY
+    !ptAdminOk = FALSE
+    $P PORTABLE-ADMIN-CREATE1-ERROR $!!ERROR.TEXT
+  ENDHANDLE
+ELSE
+  $P PORTABLE-ADMIN-DB1-ALREADY-EXISTS {{DB_TEAM}}/{{DB_NAME}}
+ENDIF
+IF (!ptAdminOk AND NOT !ptDb2Exists) THEN
+  CREATE TEAM {{DB_TEAM_2}}
+  HANDLE ANY
+    $P PORTABLE-ADMIN-TEAM2-INFO $!!ERROR.TEXT
+  ENDHANDLE
+  CREATE DB {{DB_TEAM_2}}/{{DB_NAME_2}} DESI ACCESS Multiwrite CLAIM IMPLICIT DBNO {{DB_NO_2}}
+  HANDLE ANY
+    !ptAdminOk = FALSE
+    $P PORTABLE-ADMIN-CREATE2-ERROR $!!ERROR.TEXT
+  ENDHANDLE
+ELSEIF (!ptAdminOk) THEN
+  $P PORTABLE-ADMIN-DB2-ALREADY-EXISTS {{DB_TEAM_2}}/{{DB_NAME_2}}
+ENDIF
+!ptMdbCreated = FALSE
+IF (!ptAdminOk) THEN
+  SET MDB {{MDB_NAME}}
+  HANDLE ANY
+    IF (MATCHWILD('{{MDB_NAME}}', '/AIOSPT*')) THEN
+      CREATE MDB {{MDB_NAME}} DESCRIPTION |AIOS portable isolated dual-DB test MDB|
+      HANDLE ANY
+        !ptAdminOk = FALSE
+        $P PORTABLE-ADMIN-CREATE-MDB-ERROR $!!ERROR.TEXT
+      ELSEHANDLE NONE
+        !ptMdbCreated = TRUE
+        SET MDB {{MDB_NAME}}
+        HANDLE ANY
+          !ptAdminOk = FALSE
+          $P PORTABLE-ADMIN-SET-MDB-ERROR $!!ERROR.TEXT
+        ENDHANDLE
+      ENDHANDLE
+    ELSE
+      !ptAdminOk = FALSE
+      $P PORTABLE-ADMIN-SET-MDB-ERROR $!!ERROR.TEXT
+    ENDIF
+  ENDHANDLE
+ENDIF
+IF (!ptAdminOk) THEN
+  ADD {{DB_TEAM}}/{{DB_NAME}}
+  HANDLE ANY
+    IF (NOT !ptDb1Exists) THEN
+      !ptAdminOk = FALSE
+      $P PORTABLE-ADMIN-ADD1-ERROR $!!ERROR.TEXT
+    ELSE
+      $P PORTABLE-ADMIN-ADD1-INFO $!!ERROR.TEXT
+    ENDIF
+  ENDHANDLE
+ENDIF
+IF (!ptAdminOk) THEN
+  CURRENT {{DB_TEAM}}/{{DB_NAME}} 1
+  HANDLE ANY
+    IF (NOT !ptDb1Exists) THEN
+      !ptAdminOk = FALSE
+      $P PORTABLE-ADMIN-CURRENT1-ERROR $!!ERROR.TEXT
+    ELSE
+      $P PORTABLE-ADMIN-CURRENT1-INFO $!!ERROR.TEXT
+    ENDIF
+  ELSEHANDLE NONE
+    $P PORTABLE-ADMIN-CURRENT1-OK {{DB_TEAM}}/{{DB_NAME}}
+  ENDHANDLE
+ENDIF
+IF (!ptAdminOk) THEN
+  ADD {{DB_TEAM_2}}/{{DB_NAME_2}}
+  HANDLE ANY
+    IF (NOT !ptDb2Exists) THEN
+      !ptAdminOk = FALSE
+      $P PORTABLE-ADMIN-ADD2-ERROR $!!ERROR.TEXT
+    ELSE
+      $P PORTABLE-ADMIN-ADD2-INFO $!!ERROR.TEXT
+    ENDIF
+  ENDHANDLE
+ENDIF
+IF (!ptAdminOk) THEN
+  CURRENT {{DB_TEAM_2}}/{{DB_NAME_2}} 2
+  HANDLE ANY
+    IF (NOT !ptDb2Exists) THEN
+      !ptAdminOk = FALSE
+      $P PORTABLE-ADMIN-CURRENT2-ERROR $!!ERROR.TEXT
+    ELSE
+      $P PORTABLE-ADMIN-CURRENT2-INFO $!!ERROR.TEXT
+    ENDIF
+  ELSEHANDLE NONE
+    $P PORTABLE-ADMIN-CURRENT2-OK {{DB_TEAM_2}}/{{DB_NAME_2}}
+  ENDHANDLE
+ENDIF
+IF (!ptAdminOk AND !ptMdbCreated) THEN
+  !ptCurPos = 2
+  DO !ptJ INDICES !ptDbs
+    !ptRefDb = !ptDbs[!ptJ]
+    !ptRefType = ''
+    !ptRefType = !ptRefDb.type
+    HANDLE ANY
+      !ptRefType = ''
+    ENDHANDLE
+    IF (!ptRefType EQ 'CATA' OR !ptRefType EQ 'DICT' OR !ptRefType EQ 'PROP') THEN
+      !ptRefName = ''
+      !ptRefName = !ptRefDb.name
+      HANDLE ANY
+        !ptRefName = ''
+      ENDHANDLE
+      IF (!ptRefName NEQ '') THEN
+        ADD $!ptRefName
+        HANDLE ANY
+          SKIP
+        ENDHANDLE
+        !ptCurPos = !ptCurPos + 1
+        CURRENT $!ptRefName $!ptCurPos
+        HANDLE ANY
+          SKIP
+        ENDHANDLE
+      ENDIF
+    ENDIF
+  ENDDO
+  !ptRefCount = !ptCurPos - 2
+  $P PORTABLE-ADMIN-ISOLATED-DUAL-MDB-READY {{MDB_NAME}} REF_DBS=$!ptRefCount
+ENDIF
+IF (!ptAdminOk) THEN
+  $P PORTABLE-INIT-DEDICATED-ADMIN-DUAL-DONE
+ENDIF
+ALPHA LOG END

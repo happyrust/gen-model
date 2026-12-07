@@ -21,6 +21,9 @@
     "expect_catalogue_stamp_only": [
       8000
     ],
+    "expect_catalogue_stamp_gt": {
+      "7000": 273
+    },
     "timeout_secs": 300
   },
   "steps": []

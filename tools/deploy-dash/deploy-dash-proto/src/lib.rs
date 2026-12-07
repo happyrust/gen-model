@@ -143,6 +143,8 @@ pub mod paths {
     pub const COLLAB_GROUP: &str = "/v1/collab/group";
     /// 协同实况（规范 047）。查询参数 `recent` 原样转发。与 [`crate::COLLAB_ACTIVITY`] 同一份。
     pub const COLLAB_ACTIVITY: &str = crate::COLLAB_ACTIVITY;
+    /// 同步记录（中继事件）。查询串原样转发。与 [`crate::COLLAB_EVENTS`] 同一份。
+    pub const COLLAB_EVENTS: &str = crate::COLLAB_EVENTS;
     /// 机器级 mosquitto。只认不带站点的路径。
     pub const BROKER_STATUS: &str = "/v1/broker/status";
     pub const BROKER_START: &str = "/v1/broker/start";

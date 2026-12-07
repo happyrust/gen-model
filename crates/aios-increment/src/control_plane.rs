@@ -663,6 +663,7 @@ impl BatchControlPlane {
 
     // ---- Scheduler & queue operations ----
 
+    #[must_use]
     pub fn enqueue(
         &self,
         found: &DiscoveredBatch,
@@ -955,6 +956,7 @@ impl BatchControlPlane {
         (outcome, effects)
     }
 
+    #[must_use]
     pub fn mark_startup_essential(&self, dbnum: u32) -> (bool, Vec<ControlEffect>) {
         let marked = batch_queue::mark_startup_essential(&mut self.lock().queue, dbnum);
         let effects = if marked {
@@ -965,6 +967,7 @@ impl BatchControlPlane {
         (marked, effects)
     }
 
+    #[must_use]
     pub fn mark_startup_room(&self, dbnum: u32) -> (bool, Vec<ControlEffect>) {
         let marked = batch_queue::mark_startup_room(&mut self.lock().queue, dbnum);
         let effects = if marked {
@@ -988,6 +991,7 @@ impl BatchControlPlane {
         })
     }
 
+    #[must_use]
     pub fn freeze_next(
         &self,
         link: &LinkGateState,
@@ -1000,6 +1004,7 @@ impl BatchControlPlane {
         (job, effects)
     }
 
+    #[must_use]
     pub fn next_dispatch(
         &self,
         in_flight_empty: bool,
@@ -1108,6 +1113,7 @@ impl BatchControlPlane {
         (outcome, effects)
     }
 
+    #[must_use]
     pub fn retire_covered_window(
         &self,
         task_id: &str,
@@ -1167,6 +1173,7 @@ impl BatchControlPlane {
         inner.phase.reconcile_pending(epoch_id, pending);
     }
 
+    #[must_use]
     pub fn record_frozen_end(
         &self,
         dbnum: u32,
@@ -1238,6 +1245,7 @@ impl BatchControlPlane {
         }
     }
 
+    #[must_use]
     pub fn tag_node_origin(
         &self,
         dbnum: u32,
@@ -1273,6 +1281,7 @@ impl BatchControlPlane {
         )
     }
 
+    #[must_use]
     pub fn inherit_node_origin(&self, dbnum: u32) -> Vec<ControlEffect> {
         let origin = self.node_origin_of(dbnum, true);
         if let Some(origin) = origin {
@@ -1307,11 +1316,13 @@ impl BatchControlPlane {
         self.lock().paused = true;
     }
 
+    #[must_use]
     pub fn resume(&self) -> Vec<ControlEffect> {
         self.lock().paused = false;
         vec![ControlEffect::WakeWorkers]
     }
 
+    #[must_use]
     pub fn set_paused_in_memory(&self, paused: bool) -> Vec<ControlEffect> {
         if paused {
             self.pause();
@@ -1333,6 +1344,7 @@ impl BatchControlPlane {
         self.lock().auto_work_armed = armed;
     }
 
+    #[must_use]
     pub fn arm_auto_work(&self) -> Vec<ControlEffect> {
         let mut inner = self.lock();
         if !inner.auto_work_armed {
@@ -1586,6 +1598,7 @@ impl BatchControlPlane {
             .record_whole_library_failure(dbnum, end_sesno, reason, now_rfc3339, limit)
     }
 
+    #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn record_batch_failure(
         &self,
@@ -1629,6 +1642,7 @@ impl BatchControlPlane {
         (streak, effects)
     }
 
+    #[must_use]
     pub fn record_failure_barrier(
         &self,
         epoch_id: u64,
@@ -1920,9 +1934,9 @@ mod tests {
     fn next_dispatch_checks_pause_then_link_gate_then_picks() {
         let cp = plane();
         let mut id = next_id();
-        cp.enqueue(&found(8000, 0, 40), false, "t1", &mut id);
-        cp.enqueue(&found(7997, 0, 92), false, "t2", &mut id);
-        cp.tag_node_origin(
+        let _ = cp.enqueue(&found(8000, 0, 40), false, "t1", &mut id);
+        let _ = cp.enqueue(&found(7997, 0, 92), false, "t2", &mut id);
+        let _ = cp.tag_node_origin(
             7997,
             NodeOrigin {
                 refno: "24381/535".into(),
@@ -1961,7 +1975,7 @@ mod tests {
         let e1 = cp.begin_discovery();
         let mut f1 = found(7997, 0, 10);
         f1.epoch_id = e1;
-        cp.enqueue(&f1, false, "t1", &mut id);
+        let _ = cp.enqueue(&f1, false, "t1", &mut id);
         cp.install_manifest(e1, [DataPhase::Design], false, []);
 
         let e2 = cp.begin_discovery();
@@ -1988,7 +2002,7 @@ mod tests {
             epoch_id: epoch,
             ..found(8191, 10, 20)
         };
-        cp.enqueue(&meta, false, "t1", &mut id);
+        let _ = cp.enqueue(&meta, false, "t1", &mut id);
         cp.install_manifest(epoch, [DataPhase::Meta], false, []);
         cp.record_essential_sweep(
             true,
@@ -2012,7 +2026,7 @@ mod tests {
         assert!(cp.batch_failure_parked(8191, 20).is_none());
 
         let (s3, _) = {
-            cp.record_batch_failure(8191, 20, "io err", ParkCause::DataBatch, DataPhase::Meta, t0, "t2");
+            let _ = cp.record_batch_failure(8191, 20, "io err", ParkCause::DataBatch, DataPhase::Meta, t0, "t2");
             cp.record_batch_failure(8191, 20, "io err", ParkCause::DataBatch, DataPhase::Meta, t0, "t3")
         };
         assert_eq!(s3, 3);
@@ -2024,7 +2038,7 @@ mod tests {
         let released = cp.release_batch_failure(8191).expect("released");
         assert!(released.parked);
         meta.file_latest_sesno = 21;
-        cp.enqueue(&meta, false, "t4", &mut id);
+        let _ = cp.enqueue(&meta, false, "t4", &mut id);
         assert!(cp.batch_failure_peek_is_clear(8191, 21));
     }
 
@@ -2060,7 +2074,7 @@ mod tests {
         let epoch = cp.begin_discovery();
         let mut f = found(7997, 0, 5);
         f.epoch_id = epoch;
-        cp.enqueue(&f, false, "t1", &mut id);
+        let _ = cp.enqueue(&f, false, "t1", &mut id);
         assert_eq!(cp.dbnum_ingest_state(7997), DbnumIngestState::Queued { state: "queued" });
         assert_eq!(
             cp.dbnum_ingest_state(6001),

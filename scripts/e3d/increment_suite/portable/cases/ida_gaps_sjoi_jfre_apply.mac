@@ -1,0 +1,31 @@
+-- 登记: D5-sjoi-jfre-delp（CT-D5 / CT-A9 / CT-A4；Core3D.dll VDESPT 0x101F33A9 规则 V）
+-- 语义: 将截面关节 SJOI 的 JFRE（自由节点）从 FALSE 翻为 TRUE，触发 E3D 钩子同窗自动计算并写回 DELP + PLCDEL()
+-- expected_net: modified | restore 搭档: ida_gaps/sjoi_jfre_restore.mac | 前置: ida_gaps/setup.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-SJOI-JFRE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-JFRE-FR1-SC2-SN1-SJ1
+Q REF
+Q NAME
+Q TYPE
+Q CREF
+Q JFRE
+Q DELP
+Q POS WRT /*
+Q ORI WRT /*
+{{RUN_PREFIX}}-T5-JFRE-FR1-SC1
+Q REF
+Q NAME
+Q JOIS
+Q CUTL
+{{RUN_PREFIX}}-T5-JFRE-FR1-SC2-SN1-SJ1
+JFRE TRUE
+Q JFRE
+Q DELP
+Q POS WRT /*
+Q ORI WRT /*
+{{RUN_PREFIX}}-T5-JFRE-FR1-SC1
+Q JOIS
+Q CUTL
+SAVEWORK 'AIOS suite T5 ida_gaps/sjoi_jfre apply: SJOI JFRE FALSE -> TRUE (rule V DELP writeback)'
+$P PORTABLE-CASE-T5-SJOI-JFRE-APPLY-DONE
+ALPHA LOG END

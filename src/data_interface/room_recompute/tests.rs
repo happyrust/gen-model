@@ -502,12 +502,63 @@ fn evaluate_alignment_debt_never_owes_for_meta_libraries() {
 
 #[test]
 fn debt_sweep_guards_skip_when_paused_or_edge_recompute_in_flight() {
-    assert_eq!(sweep_guard_skip_reason(false, false), None);
-    assert_eq!(sweep_guard_skip_reason(true, false), Some("队列处于暂停状态"));
-    assert_eq!(sweep_guard_skip_reason(false, true), Some("整库房间重建在飞"));
-    assert_eq!(sweep_guard_skip_reason(true, true), Some("队列处于暂停状态"));
+    assert_eq!(sweep_guard_skip_reason(false, false, false), None);
+    assert_eq!(sweep_guard_skip_reason(true, false, false), Some("队列处于暂停状态"));
+    assert_eq!(sweep_guard_skip_reason(false, true, false), Some("整库房间重建在飞"));
+    assert_eq!(sweep_guard_skip_reason(false, false, true), Some("整库房间重建在飞"));
+    assert_eq!(sweep_guard_skip_reason(true, true, true), Some("队列处于暂停状态"));
     trigger_immediate_debt_sweep();
     assert_eq!(debt_sweep_health()["skipped"], serde_json::json!("还没跑过"));
+}
+
+#[tokio::test]
+async fn sweep_candidates_stops_early_when_rebuild_starts_mid_tick() {
+    use crate::data_interface::task_registry::TaskRegistry;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let registry = TaskRegistry::default();
+    let owed = vec![
+        (8910, "欠重算".to_string()),
+        (8911, "欠重算".to_string()),
+    ];
+    let state = std::sync::Mutex::new(DebtSweepState::default());
+    let stop = AtomicBool::new(false);
+    let mut attempted_dbnums = Vec::new();
+    let tick = sweep_candidates_prioritized_until(
+        &state,
+        &registry,
+        "test",
+        Some(owed),
+        2,
+        |_| false,
+        || stop.load(Ordering::Acquire),
+        |dbnum| {
+            attempted_dbnums.push(dbnum);
+            stop.store(true, Ordering::Release);
+            async { LibraryRoomRecomputeOutcome::whole_library(true, "ok".into()) }
+        },
+    )
+    .await;
+    assert_eq!(attempted_dbnums, vec![8910]);
+    assert_eq!(tick.swept.len(), 1);
+    assert!(!tick.continue_immediately);
+    assert!(state.lock().unwrap().failures.is_empty());
+}
+
+#[tokio::test]
+async fn wait_for_debt_sweep_idle_waits_for_active_tick_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let guard = DEBT_SWEEP_TICK_LOCK.lock().await;
+    let entered = std::sync::Arc::new(AtomicBool::new(false));
+    let entered_flag = entered.clone();
+    let waiter = tokio::spawn(async move {
+        wait_for_debt_sweep_idle().await;
+        entered_flag.store(true, Ordering::Release);
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!entered.load(Ordering::Acquire), "清扫 tick 未结束前不得放行重建");
+    drop(guard);
+    waiter.await.expect("waiter task finishes");
+    assert!(entered.load(Ordering::Acquire));
 }
 
 #[tokio::test]
@@ -1545,7 +1596,7 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
         "链上每一块 recalc 面板自己的拓扑边随面板级语句一起写: {targeted}"
     );
     let adapter = function_body(
-        include_str!("../../fast_model/model_db_adapter.rs"),
+        include_str!("../../fast_model/room_edge_recompute.rs"),
         "pub async fn recompute_dbnum_room_edges(",
     );
     assert!(
@@ -1623,7 +1674,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
             && !production.contains("fn rearm_library("),
         "去重表已退役，本模块不该再定义它"
     );
-    let adapter = include_str!("../../fast_model/model_db_adapter.rs");
+    let adapter = include_str!("../../fast_model/room_edge_recompute.rs");
     let body = adapter.split_once("pub async fn recompute_dbnum_room_edges(").expect("recompute_dbnum_room_edges").1;
     let body = &body[..body
         .find("\n}\r\n")

@@ -1,0 +1,15 @@
+-- 登记: D2-handra-move（CT-D2 / CT-A3；GitHub #330；Core3D.dll P23 栏杆名词 HANDRA 移位）
+-- 语义: 仅平移 P23 栏杆名词 HANDRA {{RUN_PREFIX}}-T5-P4-HR1（BY E 500 WRT /*），验证 P23 刚体排除口径。
+-- expected_net: modified | restore 搭档: ida_gaps/handra_move_restore.mac | 前置: ida_gaps/setup_p4.mac | 库: db8000
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-HANDRA-MOVE-APPLY-ALIVE
+{{RUN_PREFIX}}-T5-P4-HR1
+Q REF
+Q NAME
+Q TYPE
+Q POS WRT /*
+BY E 500 WRT /*
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/handra_move apply: HANDRA HR1 BY E 500'
+$P PORTABLE-CASE-T5-HANDRA-MOVE-APPLY-DONE
+ALPHA LOG END

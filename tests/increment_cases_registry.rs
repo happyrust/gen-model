@@ -69,6 +69,28 @@ fn rust_sources_under(root: &Path) -> String {
     out
 }
 
+fn workspace_lib_sources(repo_root: &Path) -> String {
+    let mut out = rust_sources_under(&repo_root.join("src"));
+    if let Ok(entries) = fs::read_dir(repo_root.join("crates")) {
+        let mut crate_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        crate_dirs.sort();
+        for crate_dir in crate_dirs {
+            let src_dir = crate_dir.join("src");
+            if src_dir.is_dir() {
+                if !out.is_empty() {
+                    out.push_str("\n\x0c\n");
+                }
+                out.push_str(&rust_sources_under(&src_dir));
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TestFnInfo {
     ignored: bool,
@@ -420,7 +442,7 @@ fn resolve(reference: &str, lib_sources: &str, l3_suite: &str) -> Result<(), Str
     match kind {
         "lib" | "matrix" => has_fn(lib_sources, target)
             .then_some(())
-            .ok_or_else(|| format!("src/** 或 crates/aios-increment/src/** 里没有带 #[test] / #[tokio::test] 的 `fn {target}(`")),
+            .ok_or_else(|| format!("src/** 或 crates/*/src/** 里没有带 #[test] / #[tokio::test] 的 `fn {target}(`")),
         "test" => {
             let path = repo().join("tests").join(format!("{target}.rs"));
             path.is_file()
@@ -525,11 +547,7 @@ fn the_registry_is_well_formed() {
 #[test]
 fn every_registered_test_exists() {
     let registry = registry();
-    let lib_sources = format!(
-        "{}\n{}",
-        rust_sources_under(&repo().join("src")),
-        rust_sources_under(&repo().join("crates/aios-increment/src"))
-    );
+    let lib_sources = workspace_lib_sources(&repo());
     let l3_suite = fs::read_to_string(repo().join("tools/aios-probes/src/bin/l3_suite.rs"))
         .expect("tools/aios-probes/src/bin/l3_suite.rs")
         .replace("\r\n", "\n");
@@ -1106,5 +1124,18 @@ fn has_fn_rejects_comments_plain_functions_and_non_test_attributes() {
     assert_eq!(
         inspect_test_fn(shadowed, "shadowed_name"),
         Some(TestFnInfo { ignored: true })
+    );
+}
+
+#[test]
+fn workspace_lib_sources_includes_crates_src() {
+    let lib_sources = workspace_lib_sources(&repo());
+    assert!(
+        has_fn(&lib_sources, "health_handler_exposes_core_contract_fields"),
+        "workspace_lib_sources 必须覆盖 crates/aios-server/src"
+    );
+    assert!(
+        has_fn(&lib_sources, "stable_identity_accepts_append_to_the_same_file"),
+        "workspace_lib_sources 必须覆盖 crates/aios-e3d-record/src"
     );
 }

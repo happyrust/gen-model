@@ -58,6 +58,73 @@ pub struct Env {
     pub surreal_exe: PathBuf,
 }
 
+fn bin_file_name(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn find_bin_in_ancestors(current_exe: Option<&Path>, bin_name: &str) -> Option<PathBuf> {
+    current_exe.and_then(|exe| {
+        exe.ancestors()
+            .skip(1)
+            .take(5)
+            .map(|dir| dir.join(bin_name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn resolve_server_exe(
+    override_path: Option<std::ffi::OsString>,
+    current_exe: Option<&Path>,
+) -> Result<PathBuf, String> {
+    match override_path {
+        Some(path) if !path.is_empty() => {
+            let p = PathBuf::from(path);
+            if !p.is_file() {
+                return Err(format!("AIOS_REPLAY_SERVER_EXE 指向的后端程序不在：{}", p.display()));
+            }
+            Ok(p)
+        }
+        _ => {
+            let bin_name = bin_file_name("aios-database");
+            find_bin_in_ancestors(current_exe, &bin_name).ok_or_else(|| {
+                format!(
+                    "被测的后端程序不在：{}（aios-database 已迁入 crates/aios-server，请先执行 `cargo build -p aios-server --bin aios-database` 或设置 AIOS_REPLAY_SERVER_EXE）",
+                    bin_name
+                )
+            })
+        }
+    }
+}
+
+fn resolve_fixture_exe(
+    override_path: Option<std::ffi::OsString>,
+    server_exe: &Path,
+    current_exe: Option<&Path>,
+) -> Result<PathBuf, String> {
+    match override_path {
+        Some(path) if !path.is_empty() => {
+            let p = PathBuf::from(path);
+            if !p.is_file() {
+                return Err(format!("AIOS_REPLAY_FIXTURE_EXE 指向的夹具程序不在：{}", p.display()));
+            }
+            Ok(p)
+        }
+        _ => {
+            let bin_name = bin_file_name("db_session_fixture");
+            let sibling = server_exe.with_file_name(&bin_name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+            find_bin_in_ancestors(current_exe, &bin_name).ok_or_else(|| {
+                format!(
+                    "会话夹具程序不在：{}（db_session_fixture 已迁入 tools/aios-probes，请先执行 `cargo build -p aios-probes --bin db_session_fixture` 或设置 AIOS_REPLAY_FIXTURE_EXE）",
+                    bin_name
+                )
+            })
+        }
+    }
+}
+
 pub fn environment() -> Result<Env, String> {
     let project_root = std::env::var_os("AIOS_REPLAY_PROJECT_ROOT")
         .map(PathBuf::from)
@@ -74,29 +141,16 @@ pub fn environment() -> Result<Env, String> {
     if !surreal_exe.is_file() {
         return Err("仓内没有 bin/surreal.exe（一次性 rocksdb 库要它）".into());
     }
-    let server_exe = match std::env::var_os("AIOS_REPLAY_SERVER_EXE") {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => {
-            let bin_name = format!("aios-database{}", std::env::consts::EXE_SUFFIX);
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| {
-                    exe.ancestors()
-                        .skip(1)
-                        .take(5)
-                        .find(|dir| dir.join(&bin_name).is_file())
-                        .map(|dir| dir.join(&bin_name))
-                })
-                .unwrap_or_else(|| PathBuf::from(&bin_name))
-        }
-    };
-    if !server_exe.is_file() {
-        return Err(format!("被测的后端程序不在：{}", server_exe.display()));
-    }
-    let fixture_exe = match std::env::var_os("AIOS_REPLAY_FIXTURE_EXE") {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => server_exe.with_file_name(format!("db_session_fixture{}", std::env::consts::EXE_SUFFIX)),
-    };
+    let current_exe = std::env::current_exe().ok();
+    let server_exe = resolve_server_exe(
+        std::env::var_os("AIOS_REPLAY_SERVER_EXE"),
+        current_exe.as_deref(),
+    )?;
+    let fixture_exe = resolve_fixture_exe(
+        std::env::var_os("AIOS_REPLAY_FIXTURE_EXE"),
+        &server_exe,
+        current_exe.as_deref(),
+    )?;
     Ok(Env {
         project_root,
         base_config,
@@ -1078,33 +1132,36 @@ impl Service {
             .collect()
     }
 
-    /// 最近一条落在 `dbnum` 且右端 == `end` 的数据批次任务。
+    /// 最近一条落在 `dbnum` 且右端 == `end` 的数据批次任务；`intent` 为 `Some` 时仅匹配指定 `detail.intent`。
     pub fn latest_task(&self, dbnum: u32, end: u32) -> Option<Value> {
+        self.latest_task_for_intent(dbnum, end, None)
+    }
+
+    pub fn latest_task_for_intent(
+        &self,
+        dbnum: u32,
+        end: u32,
+        intent: Option<&str>,
+    ) -> Option<Value> {
         let list = self.get("tasks?limit=50&kind=data_batch")?;
         let tasks = list.get("tasks")?.as_array()?;
-        let entry = tasks.iter().find(|task| {
-            task.get("dbnum").and_then(Value::as_u64) == Some(dbnum as u64)
-                && task.get("end_sesno").and_then(Value::as_u64) == Some(end as u64)
-                && task.get("kind").and_then(Value::as_str) == Some("data_batch")
-        })?;
+        let entry = tasks
+            .iter()
+            .find(|task| data_batch_matches(task, dbnum, end, intent))?;
         let id = entry.get("task_id")?.as_str()?;
         self.get(&format!("tasks/{id}"))
     }
 
-    /// 最近一条**已落终态**的、落在 `dbnum` 且右端 == `end` 的数据批次任务。
-    pub fn latest_terminal_task(&self, dbnum: u32, end: u32) -> Option<Value> {
+    /// 最近一条**已落终态**的、落在 `dbnum` 且右端 == `end` 的数据批次任务；`intent` 为 `Some` 时仅匹配指定 `detail.intent`。
+    pub fn latest_terminal_task_for_intent(
+        &self,
+        dbnum: u32,
+        end: u32,
+        intent: Option<&str>,
+    ) -> Option<Value> {
         let list = self.get("tasks?limit=50&kind=data_batch")?;
         let tasks = list.get("tasks")?.as_array()?;
-        let entry = tasks.iter().find(|task| {
-            task.get("dbnum").and_then(Value::as_u64) == Some(dbnum as u64)
-                && task.get("end_sesno").and_then(Value::as_u64) == Some(end as u64)
-                && task.get("kind").and_then(Value::as_str) == Some("data_batch")
-                && matches!(
-                    task.get("state").and_then(Value::as_str),
-                    Some("succeeded" | "failed" | "partial")
-                )
-        })?;
-        let id = entry.get("task_id")?.as_str()?;
+        let id = latest_terminal_task_id_from_tasks(tasks, dbnum, end, intent)?;
         self.get(&format!("tasks/{id}"))
     }
 
@@ -1119,25 +1176,40 @@ impl Service {
         timeout: Duration,
         what: &str,
     ) -> Option<Value> {
+        self.wait_terminal_task_for_intent(dbnum, end, None, timeout, what)
+    }
+
+    pub fn wait_terminal_task_for_intent(
+        &mut self,
+        dbnum: u32,
+        end: u32,
+        intent: Option<&str>,
+        timeout: Duration,
+        what: &str,
+    ) -> Option<Value> {
         let started = Instant::now();
         loop {
             self.assert_alive(what);
-            let still_closing = self
+            let tasks = self
                 .get("tasks?limit=50&kind=data_batch")
-                .and_then(|list| list.get("tasks").and_then(Value::as_array).cloned())
-                .map_or(true, |tasks| {
-                    data_batch_still_closing_from_tasks(&tasks, dbnum, end)
-                });
-            if !still_closing {
-                if let Some(task) = self.latest_terminal_task(dbnum, end) {
-                    if let Some(task_id) = task.get("task_id").and_then(Value::as_str) {
-                        self.wait_task_finished_log_if_started(task_id, Duration::from_secs(3));
+                .and_then(|list| list.get("tasks").and_then(Value::as_array).cloned());
+            if let Some(tasks) = tasks.as_deref() {
+                if !data_batch_still_closing_for_intent(tasks, dbnum, end, intent) {
+                    if let Some(task_id) =
+                        latest_terminal_task_id_from_tasks(tasks, dbnum, end, intent)
+                    {
+                        if let Some(task) = self.get(&format!("tasks/{task_id}")) {
+                            self.wait_task_finished_log_if_started(
+                                &task_id,
+                                Duration::from_secs(3),
+                            );
+                            return Some(task);
+                        }
                     }
-                    return Some(task);
                 }
             }
             if started.elapsed() >= timeout {
-                return self.latest_terminal_task(dbnum, end);
+                return self.latest_terminal_task_for_intent(dbnum, end, intent);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1189,8 +1261,8 @@ impl Service {
         })
     }
 
-    /// 直查自己起的那台 surreal：这根名下还有几条 `inst_relate`（`anc` 是神先链的 RefU64 数组，含自身；
-    /// `anc CONTAINS <u64>` 走 `idx_inst_relate_anc`）。O2 的库上半边：ADR-088 那类「库上还留着老行」只有这里看得见。
+    /// 直查自己起的那台 surreal：这根名下还有几条 `inst_relate`（覆盖祖先链 `anc`、直接 `in` 与 `owner`）。
+    /// O2 的库上半边：ADR-088 那类「库上还留着老行」只有这里看得见。
     pub fn store_rows_under(&self, root: &str) -> u64 {
         let (word1, word2) = root
             .split_once('/')
@@ -1198,8 +1270,10 @@ impl Service {
             .unwrap_or_else(|| panic!("refno {root:?} 不是 a/b"));
         let refno_u64 = (word1.trim().parse::<u64>().expect("refno word1") << 32)
             | word2.trim().parse::<u64>().expect("refno word2");
+        let root_key = format!("{}_{}", word1.trim(), word2.trim());
         let sql = format!(
-            "SELECT count() AS n FROM inst_relate WHERE anc CONTAINS {refno_u64} GROUP ALL;"
+            "SELECT count() AS n FROM inst_relate WHERE anc CONTAINS {refno_u64} \
+             OR in = type::thing('pe', '{root_key}') OR owner = type::thing('pe', '{root_key}') GROUP ALL;"
         );
         let url = format!("http://127.0.0.1:{}/sql", self.surreal_port);
         self.runtime.block_on(async {
@@ -1589,6 +1663,8 @@ impl Service {
     /// 一个根名下**整棵子树**的构件（含根自身）。`inst_relate.anc` 只记直接祖先链，所以逐层下探——
     /// 不是一句 `anc CONTAINS` 就完事：2026-10-27 在 room-cross 的库里实测，EQUI `24384/24776` 的
     /// `anc CONTAINS` 只回直接子件 `24384_24777` 一个，而房间边正挂在那个子件上（R124 / R144 / R413），
+    /// 且 `inst_relate` 是 `in = pe:<refno>, out = inst_info:<id>`，孩子 `pe` 必须读 `in`；
+    /// 另同步走 `<-pe_owner`，确保被删构件即使 `inst_relate` 已清也能查到残留的子孙 `room_relate` 边。
     fn store_subtree_members(&self, root: &str) -> Vec<String> {
         const MAX_MEMBERS: usize = 2000;
         const MAX_DEPTH: usize = 8;
@@ -1600,18 +1676,12 @@ impl Service {
             if frontier.is_empty() {
                 break;
             }
-            let refnos: Vec<String> = frontier
-                .iter()
-                .map(|member| refno_u64(member).to_string())
-                .collect();
+            let sql = build_subtree_children_sql(&frontier);
             let children: Vec<String> = self
-                .store_rows(&format!(
-                    "SELECT VALUE record::id(out) FROM inst_relate WHERE anc CONTAINSANY [{}];",
-                    refnos.join(", ")
-                ))
+                .store_rows(&sql)
                 .iter()
                 .filter_map(Value::as_str)
-                .map(str::to_string)
+                .filter_map(normalize_pe_member_id)
                 .collect();
             frontier = Vec::new();
             for child in children {
@@ -1646,6 +1716,84 @@ impl Service {
         }
         edges
     }
+
+    pub fn batch_failure_ledger_has_park(&self, dbnum: u32, end_sesno: u32) -> bool {
+        let logs_dir = self.run_dir.join("logs");
+        let Ok(entries) = fs::read_dir(&logs_dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !(name.starts_with("batch-failures-") && name.ends_with(".jsonl")) {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                if jsonl_contains_batch_park(&text, dbnum, end_sesno) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn normalize_pe_member_id(raw: &str) -> Option<String> {
+    let stripped = raw.trim().trim_start_matches("pe:");
+    let (w1, w2) = stripped.split_once('_').or_else(|| stripped.split_once('/'))?;
+    w1.trim().parse::<u64>().ok()?;
+    w2.trim().parse::<u64>().ok()?;
+    Some(format!("{}_{}", w1.trim(), w2.trim()))
+}
+
+pub(crate) fn build_subtree_children_sql(frontier: &[String]) -> String {
+    let refnos: Vec<String> = frontier
+        .iter()
+        .map(|member| refno_u64(member).to_string())
+        .collect();
+    let pe_refs: Vec<String> = frontier
+        .iter()
+        .map(|member| format!("type::thing('pe', '{}')", member.replace('/', "_")))
+        .collect();
+    let mut statements = vec![format!(
+        "SELECT VALUE record::id(in) FROM inst_relate WHERE anc CONTAINSANY [{}] OR owner IN [{}];",
+        refnos.join(", "),
+        pe_refs.join(", ")
+    )];
+    for member in frontier {
+        let key = member.replace('/', "_");
+        statements.push(format!(
+            "SELECT VALUE record::id(in) FROM type::thing('pe', '{key}')<-pe_owner;"
+        ));
+    }
+    statements.join("\n")
+}
+
+pub(crate) fn jsonl_contains_batch_park(text: &str, dbnum: u32, end_sesno: u32) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+            return false;
+        };
+        if entry.get("dbnum").and_then(Value::as_u64) != Some(u64::from(dbnum))
+            || entry.get("end_sesno").and_then(Value::as_i64) != Some(i64::from(end_sesno))
+        {
+            return false;
+        }
+        match entry.get("event").and_then(Value::as_str) {
+            Some("batch_park") => entry.get("auto_retry").and_then(Value::as_bool) == Some(false),
+            Some("batch_failure") => {
+                entry.get("parked").and_then(Value::as_bool) == Some(true)
+                    && entry.get("auto_retry_left").and_then(Value::as_u64) == Some(0)
+            }
+            _ => false,
+        }
+    })
 }
 
 impl Drop for Service {
@@ -1664,6 +1812,19 @@ pub(crate) fn is_meta_db_type(db_type: &str) -> bool {
     )
 }
 
+fn task_intent(task: &Value) -> Option<&str> {
+    task.pointer("/detail/intent")
+        .or_else(|| task.get("intent"))
+        .and_then(Value::as_str)
+}
+
+fn data_batch_matches(task: &Value, dbnum: u32, sesno: u32, intent: Option<&str>) -> bool {
+    task.get("dbnum").and_then(Value::as_u64) == Some(dbnum as u64)
+        && task.get("end_sesno").and_then(Value::as_u64) == Some(sesno as u64)
+        && task.get("kind").and_then(Value::as_str) == Some("data_batch")
+        && intent.is_none_or(|want| task_intent(task) == Some(want))
+}
+
 /// 判断 `(dbnum, sesno)` 上是否有 `data_batch` 正处在「水位已落、任务收尾未完」的瞬时窗口：
 /// - 只要存在处于 `running`（或其它非终态非 `queued`）的 `data_batch`（即使历史里已有更早的
 /// - 若存在 `queued` 且尚无任何同 `(dbnum, sesno)` 的终态任务，返回 `true`；
@@ -1673,13 +1834,19 @@ pub(crate) fn data_batch_still_closing_from_tasks(
     dbnum: u32,
     sesno: u32,
 ) -> bool {
+    data_batch_still_closing_for_intent(tasks, dbnum, sesno, None)
+}
+
+pub(crate) fn data_batch_still_closing_for_intent(
+    tasks: &[Value],
+    dbnum: u32,
+    sesno: u32,
+    intent: Option<&str>,
+) -> bool {
     let mut has_terminal = false;
     let mut has_queued = false;
     for task in tasks {
-        if task.get("dbnum").and_then(Value::as_u64) != Some(dbnum as u64)
-            || task.get("end_sesno").and_then(Value::as_u64) != Some(sesno as u64)
-            || task.get("kind").and_then(Value::as_str) != Some("data_batch")
-        {
+        if !data_batch_matches(task, dbnum, sesno, intent) {
             continue;
         }
         match task.get("state").and_then(Value::as_str) {
@@ -1689,6 +1856,25 @@ pub(crate) fn data_batch_still_closing_from_tasks(
         }
     }
     has_queued && !has_terminal
+}
+
+pub(crate) fn latest_terminal_task_id_from_tasks(
+    tasks: &[Value],
+    dbnum: u32,
+    end: u32,
+    intent: Option<&str>,
+) -> Option<String> {
+    tasks
+        .iter()
+        .find(|task| {
+            data_batch_matches(task, dbnum, end, intent)
+                && matches!(
+                    task.get("state").and_then(Value::as_str),
+                    Some("succeeded" | "failed" | "partial")
+                )
+        })
+        .and_then(|task| task.get("task_id").and_then(Value::as_str))
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -1761,5 +1947,116 @@ mod tests {
         let product = effective_service_env(&race_or_budget, true, true);
         assert!(!product.contains_key("AIOS_WATCH_POLL_SECS"));
         assert!(!product.contains_key("AIOS_STARTUP_CAL_EQUIP"));
+    }
+}
+
+#[cfg(test)]
+mod binary_resolution_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "gen-model-replay-bin-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(path, b"").expect("write dummy file");
+    }
+
+    #[test]
+    fn resolve_fixture_exe_prefers_override_and_rejects_missing_override() {
+        let dir = TempDirGuard::new("override");
+        let server_exe = dir.0.join("release").join(bin_file_name("aios-database"));
+        let sibling_fixture = dir.0.join("release").join(bin_file_name("db_session_fixture"));
+        let override_fixture = dir.0.join("custom").join(bin_file_name("db_session_fixture"));
+        touch(&server_exe);
+        touch(&sibling_fixture);
+        touch(&override_fixture);
+
+        let resolved = resolve_fixture_exe(
+            Some(override_fixture.as_os_str().to_os_string()),
+            &server_exe,
+            None,
+        )
+        .expect("override fixture exists");
+        assert_eq!(resolved, override_fixture);
+
+        let missing = dir.0.join("missing").join(bin_file_name("db_session_fixture"));
+        let err = resolve_fixture_exe(
+            Some(missing.as_os_str().to_os_string()),
+            &server_exe,
+            None,
+        )
+        .expect_err("missing explicit override must fail closed");
+        assert!(err.contains("AIOS_REPLAY_FIXTURE_EXE"));
+    }
+
+    #[test]
+    fn resolve_fixture_exe_picks_sibling_next_to_server_exe() {
+        let dir = TempDirGuard::new("sibling");
+        let server_exe = dir.0.join("debug").join(bin_file_name("aios-database"));
+        let sibling_fixture = dir.0.join("debug").join(bin_file_name("db_session_fixture"));
+        touch(&server_exe);
+        touch(&sibling_fixture);
+
+        let resolved = resolve_fixture_exe(None, &server_exe, None).expect("sibling fixture");
+        assert_eq!(resolved, sibling_fixture);
+    }
+
+    #[test]
+    fn resolve_fixture_exe_falls_back_to_current_exe_ancestors_when_server_is_in_release_dir() {
+        let dir = TempDirGuard::new("ancestor");
+        let server_exe = dir.0.join("release").join(bin_file_name("aios-database"));
+        let debug_fixture = dir.0.join("debug").join(bin_file_name("db_session_fixture"));
+        let fake_current_exe = dir
+            .0
+            .join("debug")
+            .join("deps")
+            .join(bin_file_name("increment_replay"));
+        touch(&server_exe);
+        touch(&debug_fixture);
+        touch(&fake_current_exe);
+
+        let resolved =
+            resolve_fixture_exe(None, &server_exe, Some(&fake_current_exe)).expect("ancestor debug fixture");
+        assert_eq!(resolved, debug_fixture);
+    }
+
+    #[test]
+    fn resolve_fixture_exe_fails_closed_when_missing_everywhere() {
+        let dir = TempDirGuard::new("missing");
+        let server_exe = dir.0.join("release").join(bin_file_name("aios-database"));
+        let fake_current_exe = dir
+            .0
+            .join("debug")
+            .join("deps")
+            .join(bin_file_name("increment_replay"));
+        touch(&server_exe);
+        touch(&fake_current_exe);
+
+        let err = resolve_fixture_exe(None, &server_exe, Some(&fake_current_exe))
+            .expect_err("missing db_session_fixture must error instead of returning broken path");
+        assert!(err.contains("aios-probes"));
     }
 }

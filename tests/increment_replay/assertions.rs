@@ -32,6 +32,9 @@ pub fn record_identity(item: &Value) -> String {
     }
 }
 
+const ROTATION_TOLERANCE_CAP: f64 = 1e-2;
+const SCALE_TOLERANCE_CAP: f64 = 1e-2;
+
 fn json_differs(a: &Value, b: &Value, tolerance: f64, path: &str) -> Option<String> {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
@@ -55,7 +58,12 @@ fn json_differs(a: &Value, b: &Value, tolerance: f64, path: &str) -> Option<Stri
             xs.iter().find_map(|(k, x)| {
                 let path = format!("{path}.{k}");
                 match (k.as_str(), quaternion(x), quaternion(&ys[k])) {
-                    ("rotation", Some(p), Some(q)) => rotation_differs(p, q, tolerance, &path),
+                    ("rotation", Some(p), Some(q)) => {
+                        rotation_differs(p, q, tolerance.min(ROTATION_TOLERANCE_CAP), &path)
+                    }
+                    ("scale", _, _) => {
+                        json_differs(x, &ys[k], tolerance.min(SCALE_TOLERANCE_CAP), &path)
+                    }
                     _ => json_differs(x, &ys[k], tolerance, &path),
                 }
             })
@@ -335,6 +343,13 @@ pub fn assert_room_edges(service: &Service, step: &Step, what: &str) {
         for room in &expect.absent {
             if rooms.contains(room) {
                 problems.push(format!("还留着 {room}"));
+            }
+        }
+        if expect.exact {
+            let expected: BTreeSet<String> = expect.present.iter().cloned().collect();
+            let extra: Vec<&String> = rooms.difference(&expected).collect();
+            if !extra.is_empty() {
+                problems.push(format!("多了未预期房间 {extra:?}"));
             }
         }
         assert!(problems.is_empty(), "[{what}] 根 {root} 库上 room_relate 边对不上：{}（实读 {rooms:?}）", problems.join("、"));
@@ -1087,6 +1102,17 @@ pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str
                 !sessions.is_empty() && sessions.iter().all(|session| *session > 0),
                 "[{what}] dbnum {dbnum} 的空任务跑完该把落款盖成当前会话，现在读到的还是 {stamps:?}"
             );
+            for (&cata_dbnum, &min_sesno) in &step.expect_catalogue_stamp_gt {
+                let actual = stamps.iter().find_map(|stamp| {
+                    (stamp.get("dbnum").and_then(Value::as_u64) == Some(u64::from(cata_dbnum)))
+                        .then(|| stamp.get("session").and_then(Value::as_u64))
+                        .flatten()
+                });
+                assert!(
+                    actual.is_some_and(|ses| ses > min_sesno),
+                    "[{what}] dbnum {dbnum} 的目录 {cata_dbnum} 落款期望 > {min_sesno}，实际 {stamps:?}"
+                );
+            }
             eprintln!("  [{what}] dbnum {dbnum} 落款已盖上：{stamps:?}");
         }
         let at = snapshot.get("at").and_then(Value::as_str).unwrap_or("");
@@ -1179,13 +1205,23 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             // `queued`，断言读空（同一份代码连跑两次都红在同一行）。所以只要期望的是终态，就挑「最近一条
             let expected_state = step.task_state.as_deref().unwrap_or("succeeded");
             let want_terminal = matches!(expected_state, "succeeded" | "failed" | "partial");
+            let intent = step.expect_intent.as_deref();
             let task = if step.expect_model_sesno_stay.is_some() || want_terminal {
-                service.wait_terminal_task(case.dbnum, end, Duration::from_secs(15), what)
+                service.wait_terminal_task_for_intent(
+                    case.dbnum,
+                    end,
+                    intent,
+                    Duration::from_secs(15),
+                    what,
+                )
             } else {
-                service.latest_task(case.dbnum, end)
+                service.latest_task_for_intent(case.dbnum, end, intent)
             }
             .unwrap_or_else(|| {
-                panic!("[{what}] /tasks 里找不到 dbnum {} 右端 {} 的批次", case.dbnum, end)
+                panic!(
+                    "[{what}] /tasks 里找不到 dbnum {} 右端 {}（intent={intent:?}）的批次",
+                    case.dbnum, end
+                )
             });
             let state = task.get("state").and_then(Value::as_str).unwrap_or("");
             if state != expected_state {
@@ -1419,10 +1455,13 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             for root in &step.rooms_unchanged {
                 match unit_of(root) {
                     Some(unit) => {
-                        let before = unit.get("rooms_before");
-                        let after = unit.get("rooms_after");
-                        if before.is_none() || before != after {
-                            problems.push(format!("根 {root} 房间前后应相同：before={before:?} after={after:?}"));
+                        let before = room_nums(unit.get("rooms_before"));
+                        let after = room_nums(unit.get("rooms_after"));
+                        match (&before, &after) {
+                            (Some(b), Some(a)) if !b.is_empty() && b == a => {}
+                            _ => problems.push(format!(
+                                "根 {root} 房间前后应非空且相同：before={before:?} after={after:?}"
+                            )),
                         }
                     }
                     None => problems.push(format!("根 {root} 不在这一窗的单元里（房间）")),
@@ -1501,6 +1540,13 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             let rows = service.store_rows_under(root);
             if rows != 0 {
                 problems.push(format!("根 {root} 库上还留着 {rows} 条 inst_relate（ADR-088 那类老行）"));
+            }
+            let orphan_rooms = service.store_room_edges_under(root);
+            if !orphan_rooms.is_empty() {
+                problems.push(format!(
+                    "根 {root} 库上还留着 {} 条 room_relate 边：{orphan_rooms:?}",
+                    orphan_rooms.len()
+                ));
             }
         }
         for root in &step.generate_prime {

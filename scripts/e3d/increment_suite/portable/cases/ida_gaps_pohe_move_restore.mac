@@ -1,0 +1,10 @@
+-- restore 搭档: ida_gaps/pohe_move_apply.mac | 还原 POHE1 至本地原点 E 0 N 0 U 0
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-POHE-MOVE-RESTORE-ALIVE
+{{RUN_PREFIX}}-T5-POHE1
+POS E 0 N 0 U 0
+Q POS
+Q POS WRT /*
+SAVEWORK 'AIOS suite T5 ida_gaps/pohe_move restore: POHE1 POS E 0 N 0 U 0'
+$P PORTABLE-CASE-T5-POHE-MOVE-RESTORE-DONE
+ALPHA LOG END

@@ -746,3 +746,24 @@ pwsh -NoProfile -File scripts/e3d/increment_suite/Test-AmsIncrementCoverage.ps1 
   -Assets 'output/ams-increment-rvm-assets/<run-id>' `
   -ReportPath 'output/ams-increment-rvm-assets/<run-id>/coverage-report.json'
 ```
+
+---
+
+## 便携项目无关增量测试模式（M4 收口 + PR-10 扩展）
+
+`Run-PortableIncrement.ps1`、`Invoke-SuiteMacro.ps1 -Target` 与 `SuitePortable.ps1` 支持在不硬编码 `WORLD` refno、站点坐标、项目目录库、UDA 或固定 DB 号的前提下运行增量更新用例。
+
+- **空白基线工程**：归档于 `tests/fixtures/e3d-blank-project/PortableBlank.zip`（`408,023` B，SHA256 见 `SHA256SUMS`，零目录、零 UDA、`AIOSPT/PTDESI1 DBNO 101`）。用 `scripts/e3d/increment_suite/tools/New-PortableBlankProject.ps1 -UnpackTo <dir>` 校验 SHA256 并解压，同时输出 `blank_host` 目标配置示例。
+- **目标模式（`-Target`）**：本机配置通过 `-LocalConfig` 或 `INCR_SUITE_LOCAL_CONFIG` 提供 `targets.<name>`。`dedicated` 模式通过 ADMIN 1.8 创建并最终删除隔离专用测试库（`dbno` 限定 `1..7000`）与仅挂载专用库和只读 `CATA`/`DICT`/`PROP` 参考库的隔离 `/AIOSPT*` MDB；`host` 模式直接在指定宿主库（需 `-ConfirmHostMode` 或配置 `host_mode_confirmed: true`）执行前导初始化与 `teardown_host.mac` 清场（`probe_residue.mac` 确认零残留，含 WORLD 级 `SITE`、`GPWL` 与 `BBLOCK`）。
+- **多站点前置、`setup` 叠加数组、单步 `multisave:` 与只读 `inst_relate` 规则**：`Run-PortableIncrement.ps1` 支持 `setup` 为字符串或有序数组（按全局顺序去重，如 `w1-t3-uda` 的 `[ident_setup_t3_core.mac, ident_setup_t3_uda.mac]`）与 `export_root` 去重编排（覆盖 `w1-t3-*`、`w1-t4-t5` 等多根簇）；清单可声明 `multi_save_legs`（如 `W1-two-saves-one-session`），映射为单步 `multisave:` 修饰符并在静态校验后放行（仍需在 `pml_increment_contract/src/lib.rs` 显式登记）；`portable/oracle-rules.json` 固化了 `empty_equi` 与 `nbox` 写 `pe`/`<NOUN>` 而非独立 `inst_relate` 的实测规则（禁止 blanket-ignore）。
+- **无会话推进 `SAVEWORK`（`noop:` / `allow_noop_savework`）**：对 `W3-claim-unclaim-save`、`W3-claim-kept`、`W3-save-nochange`、`A11-same-value` 等合法零改动认领或同值写回存盘步，清单可声明 `allow_noop_savework: true`（映射为 `noop:` 修饰符）。运行器静态限制 `noop:` 仅允许用于单库 DESIGN `SAVEWORK` 写步（禁止与 `adm:`、`export:`、`revert:`、`multisave:`、多库 `@db1+db2` 或只读探针连用），执行时仍强制要求 E3D 零报错行、结束哨兵与 `check-driver-evidence.json` 严格证明 `outcome=completed`、`classification_error=null`、`after_sesno=before_sesno`、DB 身份一致与 `alive_seen`/`done_seen` 为真，仅放行单库会话号未推进。
+- **大小写前缀占位符（`{{RUN_PREFIX_LOWER}}`）**：`Invoke-SuiteMacro.ps1` 自动注入小写前缀 `RUN_PREFIX_LOWER` 并纳入 `-Var` 保留拦截列表，支撑 `ident_rename_case_apply.mac` 等纯大小写改名用例在任意项目前缀下保持大小写分化语义。
+- **运行时能力探针（`-RunProbes`）**：只读探针 `probe_catalogue.mac`、`probe_uda.mac` 与按需追加的 `probe_stru.mac`、`probe_supp.mac`、`probe_cable.mac`（禁止含 `!!CE =` 或 `SAVEWORK`）自动探测 `pipe_spec`、`pipe_hstu_swap`、`pipe_elbo`、`pipe_elbo_swap`、`pipe_tee`、`pipe_nozz_conn`、`uda`、`uda_text`、`uda_bend_text`、`uda_zone_text`、`uda_zone_text_2`、`stru_spec`、`stru_joint`、`stru_joint_swap`、`stru_joint_cut`、`stru_pjoi`、`stru_pjoi_swap`、`stru_pjoi_cut`、`stru_pjoi_free`、`stru_fixing`、`stru_fixing_swap`、`stru_fixing_end`、`stru_fixing_end_swap`、`stru_sbfi`、`supp_spec`、`supp_plat` 与 `cable_spec` 能力。`Parse-PortableProbeLog -RequireComplete` 严格校验哨兵闭合（含按需 `-RequireStru`/`-RequireSupp`/`-RequireCable`）与合法标识字符；缺少目标能力时，`Resolve-PortableCaseSelection` 干净跳过依赖案例（退出码 `0`）。同时 `Invoke-SuiteMacro -Target` 增加 `>50` 字符 `[name_too_long]` 静态拦截与 `Catalogue error` 报错行捕获，配套 `tools/verify_portable_run_semantics.py` 对每轮 RVM 增量与还原净度进行二进制块校验。
+- **便携用例清单（178 例，371 份迁移运行宏，另 4 份原型宏位于 `portable/` 根目录）**：由 `scripts/e3d/increment_suite/tools/migrate_portable_batch2.py` 确定性生成至 `portable/portable-manifest.json`（含 `31` 条 `2a`、`7` 条 `2b`、`8` 条 `3a-nk` 名称口径用例、`23` 条 `w1-t3-core`、`3` 条 `w1-t3-uda`、`15` 条 `w1-t4-t5`、`9` 条 `w1-t5-core`、`10` 条 `w2-pipe-core`、`14` 条 `w2-t3-pipe`、`2` 条 `w2-t3-uda`、`3` 条 `w2-pipeconn`、`2` 条 `w3-cable`、`16` 条 `w3-support`、`9` 条 `w3-pjoi`、`4` 条 `w3-t5-stru`、`4` 条 `w3-t5-cmpf`、`16` 条 `w3-joint2`，以及 `2` 条 `4a-proto` 原型；第 `1` 波 `50/50`、第 `2` 波 `29/29` 与第 `3` 波 `51/51` 均已闭环）。
+- **离线验证命令**：
+  - `python scripts/e3d/increment_suite/tools/migrate_portable_batch2.py --check`
+  - `cargo test --manifest-path pml_increment_contract/Cargo.toml`（含 `portable_contract` `6/6` 与 `pml_increment_contract` `17/17`，共 `23/23`）
+  - `python -m unittest -v tests/python/test_portable_increment.py`
+  - `pwsh -NoProfile -NonInteractive -File scripts/e3d/increment_suite/Test-PortableRunner.ps1`
+  - `pwsh -NoProfile -NonInteractive -File scripts/e3d/increment_suite/Test-PortableRvm.ps1`
+

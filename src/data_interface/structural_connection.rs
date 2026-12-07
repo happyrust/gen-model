@@ -912,8 +912,18 @@ mod tests {
                     })
                     .collect();
             let run = |on: bool| {
-                let _switch = crate::options::StructuralConnectionCascadeOverride::set(on);
-                let sources = WindowRootSources::collect(file, base_sesno, target_sesno, &base, &target, &unit_types, &[])
+                let policy = crate::data_interface::window_root_plan::WindowCollectPolicy::from_options()
+                    .with_structural(on);
+                let sources = WindowRootSources::collect_with_policy(
+                    file,
+                    base_sesno,
+                    target_sesno,
+                    &base,
+                    &target,
+                    &unit_types,
+                    &[],
+                    policy,
+                )
                 .expect("collect");
                 assert!(sources.closure.is_complete(), "{:?}", sources.closure.unreadable);
                 let impact = sources.impact(&roots_s);
@@ -1356,8 +1366,7 @@ mod tests {
             };
             let direct: BTreeSet<RefnoEnum> = root_chain(site, source).into_iter().collect();
             let run = |on: bool| {
-                let _switch = crate::options::StructuralConnectionCascadeOverride::set(on);
-                let cascade = if crate::options::model_structural_connection_cascade() {
+                let cascade = if on {
                     StructuralConnectionCascade::collect(&plan, &site.set, &site.set, &site.owners, &site.roots_t)
                 } else {
                     StructuralConnectionCascade::off()
@@ -1589,8 +1598,18 @@ mod tests {
                         noun: root.noun,
                     })
                     .collect();
-            let _switch = crate::options::StructuralConnectionCascadeOverride::set(false);
-            let sources = WindowRootSources::collect(file, base_sesno, target_sesno, &base, &target, &unit_types, &[])
+            let policy = crate::data_interface::window_root_plan::WindowCollectPolicy::from_options()
+                .with_structural(false);
+            let sources = WindowRootSources::collect_with_policy(
+                file,
+                base_sesno,
+                target_sesno,
+                &base,
+                &target,
+                &unit_types,
+                &[],
+                policy,
+            )
             .expect("collect");
             sources.impact(&roots_s).degraded_reason()
         }

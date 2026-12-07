@@ -1,0 +1,9 @@
+-- restore 搭档: ida_gaps/qualified_spre_clear_apply.mac | 还原 BEND1 SPRE 至 <portable-specimen><portable-specimen>
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T5-QUAL-SPRE-RESTORE-ALIVE
+{{RUN_PREFIX}}-T5-P3-BRAN-B1
+SPRE {{CATA_ELBO_SPRE}}
+Q SPRE
+SAVEWORK 'AIOS suite T5 ida_gaps/qualified_spre_clear restore: BEND1 SPRE -> TBR:50'
+$P PORTABLE-CASE-T5-QUAL-SPRE-RESTORE-DONE
+ALPHA LOG END

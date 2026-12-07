@@ -217,6 +217,7 @@ async fn info_reports_collab_and_sites_carry_the_project_code() {
     let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
     assert!(info.caps.iter().any(|c| c == proto::CAP_COLLAB), "{:?}", info.caps);
     assert!(info.caps.iter().any(|c| c == proto::CAP_COLLAB_ACTIVITY), "{:?}", info.caps);
+    assert!(info.caps.iter().any(|c| c == proto::CAP_COLLAB_EVENTS), "{:?}", info.caps);
     assert!(info.caps.iter().any(|c| c == proto::CAP_BROKER), "{:?}", info.caps);
     let list: proto::SiteList = get(addr, "/v1/sites").await.json();
     assert_eq!(list.sites[0].code, "1516");
@@ -488,6 +489,44 @@ async fn activity_forwards_recent_and_maps_a_missing_route_without_audit() {
 
     let after = std::fs::read_to_string(&audit_path).unwrap_or_default();
     assert_eq!(before, after, "GET /v1/collab/activity 不记审计");
+    h.shutdown().await;
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 面板的同步记录（collabHistory.ts）走 `GET /v1/collab/events?…`：查询串原样转给后端、只读不记审计；
+/// 老后端没有这个路由（404）→ 501 collab_unsupported。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_forward_the_query_and_map_a_missing_route_without_audit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = temp_root("events");
+    let (h, _) = start_scripted(&root, port, true).await;
+    let addr = h.local_addr();
+    let audit_path = root.join("logs").join("gui").join("agent-audit.jsonl");
+    let before = std::fs::read_to_string(&audit_path).unwrap_or_default();
+
+    let body = r#"{"events":[{"id":7,"ts":"2026-12-01T08:00:00Z","kind":"dead","peer":"site-b","dbnum":1112,"file_name":"scb1112_0001","sesno":3,"attempt":12,"message":"x","detail":null}],"oldest_id":1,"limit":100}"#;
+    let query = "/v1/collab/events?limit=100&kind=attempt_failed%2Cdead%2Csettle_failed&dbnum=1112&before=9";
+    let server = once(&listener, 200, body);
+    let client = get(addr, query);
+    let (req, resp) = tokio::join!(server, client);
+    assert!(
+        req.starts_with("GET /api/v1/collab/events?limit=100&kind=attempt_failed%2Cdead%2Csettle_failed&dbnum=1112&before=9 "),
+        "假后端看到：{req}"
+    );
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let env: proto::CollabForward<serde_json::Value> = resp.json();
+    assert_eq!(env.data["events"][0]["kind"], "dead", "{}", resp.body);
+    assert_eq!(env.data["oldest_id"], 1, "{}", resp.body);
+
+    let server = once(&listener, 404, r#"{"code":"not_found","message":"no"}"#);
+    let client = get(addr, "/v1/collab/events?limit=100");
+    let (_req, resp) = tokio::join!(server, client);
+    assert_eq!((resp.status, resp.error().as_str()), (501, proto::error_code::COLLAB_UNSUPPORTED), "{}", resp.body);
+
+    let after = std::fs::read_to_string(&audit_path).unwrap_or_default();
+    assert_eq!(before, after, "GET /v1/collab/events 不记审计");
     h.shutdown().await;
     drop(listener);
     let _ = std::fs::remove_dir_all(&root);

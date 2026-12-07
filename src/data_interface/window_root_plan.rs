@@ -1633,6 +1633,55 @@ fn observe_xgeometry_candidates(
     (observed, unreadable)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowCollectPolicy {
+    pub skip_metadata_only_changes: bool,
+    pub entry_drop_no_geometry: bool,
+    pub rigid_enabled: bool,
+    pub unit_level_enabled: bool,
+    pub structural_on: bool,
+    pub cable_on: bool,
+    pub design_on: bool,
+}
+
+impl WindowCollectPolicy {
+    pub(crate) fn from_options() -> Self {
+        let structural_on = crate::options::model_structural_connection_cascade();
+        let cable_on = crate::options::model_cable_endpoint_cascade();
+        let design_on = crate::options::model_design_reference_cascade();
+        Self {
+            skip_metadata_only_changes: crate::options::model_skip_metadata_only_changes(),
+            entry_drop_no_geometry: crate::options::model_entry_drop_no_geometry(),
+            rigid_enabled: crate::options::model_transform_cheap_path(),
+            unit_level_enabled: crate::options::model_unit_level_publish()
+                && structural_on
+                && cable_on
+                && design_on,
+            structural_on,
+            cable_on,
+            design_on,
+        }
+    }
+
+    pub(crate) fn with_structural(mut self, on: bool) -> Self {
+        self.structural_on = on;
+        self.unit_level_enabled = crate::options::model_unit_level_publish()
+            && self.structural_on
+            && self.cable_on
+            && self.design_on;
+        self
+    }
+
+    pub(crate) fn with_cable(mut self, on: bool) -> Self {
+        self.cable_on = on;
+        self.unit_level_enabled = crate::options::model_unit_level_publish()
+            && self.structural_on
+            && self.cable_on
+            && self.design_on;
+        self
+    }
+}
+
 impl WindowRootSources {
     /// 一次窗口的全部文件侧工作：索引差分 → `plan_update` → 祖先闭包 → `DbSet@T` 根枚举。
     /// 阻塞 I/O，异步上下文请放进 `spawn_blocking`。
@@ -1644,6 +1693,44 @@ impl WindowRootSources {
         target: &Arc<DbSet>,
         unit_types: &[String],
         design_dbs: &[crate::data_interface::reverse_reference::SourceDb],
+    ) -> anyhow::Result<Self> {
+        let structural_on = crate::options::model_structural_connection_cascade();
+        let cable_on = crate::options::model_cable_endpoint_cascade();
+        let design_on = crate::options::model_design_reference_cascade();
+        let unit_level_enabled = crate::options::model_unit_level_publish()
+            && structural_on
+            && cable_on
+            && design_on;
+        Self::collect_with_policy(
+            file,
+            base_sesno,
+            target_sesno,
+            base,
+            target,
+            unit_types,
+            design_dbs,
+            WindowCollectPolicy {
+                skip_metadata_only_changes: crate::options::model_skip_metadata_only_changes(),
+                entry_drop_no_geometry: crate::options::model_entry_drop_no_geometry(),
+                rigid_enabled: crate::options::model_transform_cheap_path(),
+                unit_level_enabled,
+                structural_on,
+                cable_on,
+                design_on,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collect_with_policy(
+        file: &Path,
+        base_sesno: u32,
+        target_sesno: u32,
+        base: &Arc<DbSet>,
+        target: &Arc<DbSet>,
+        unit_types: &[String],
+        design_dbs: &[crate::data_interface::reverse_reference::SourceDb],
+        policy: WindowCollectPolicy,
     ) -> anyhow::Result<Self> {
         let mut timings = WindowSourceTimings::default();
         let mut tick = Instant::now();
@@ -1660,7 +1747,7 @@ impl WindowRootSources {
         // GitHub #76：放行的候选里，变了的属性**不带戳**的那些不做祖先闭包的种子（`metadata_only_change_seeds_no_root`）
         let unseeded = std::cell::RefCell::new(BTreeSet::<(u32, u32)>::new());
         let uda_catalog = target.uda_catalog().map(Arc::as_ref);
-        let plan = if crate::options::model_skip_metadata_only_changes() {
+        let plan = if policy.skip_metadata_only_changes {
             plan_update_with(
                 base,
                 target,
@@ -1690,7 +1777,7 @@ impl WindowRootSources {
             .filter_map(|(&key, &tier)| (tier == NoModelTier::CacheStamp).then_some(key))
             .collect();
         timings.ledger = lap(&mut tick);
-        let drop_no_geometry = crate::options::model_entry_drop_no_geometry();
+        let drop_no_geometry = policy.entry_drop_no_geometry;
         let closure = if drop_no_geometry || !unseeded.is_empty() {
             plan.affected_closure_filtering_ledger(base, target, |entry| {
                 // 删除与类型变化可能需要清旧几何；即便账本有 noun 也保守保留。
@@ -1866,11 +1953,8 @@ impl WindowRootSources {
         );
         timings.changes = lap(&mut tick);
         // 按根归因的候选表（刚体前移 ADR-066 与单元级发布 D10 共用）：两个开关都关 = 候选表空，下游产物
-        let rigid_enabled = crate::options::model_transform_cheap_path();
-        let unit_level_enabled = crate::options::model_unit_level_publish()
-            && crate::options::model_structural_connection_cascade()
-            && crate::options::model_cable_endpoint_cascade()
-            && crate::options::model_design_reference_cascade();
+        let rigid_enabled = policy.rigid_enabled;
+        let unit_level_enabled = policy.unit_level_enabled;
         let rigid = if rigid_enabled || unit_level_enabled {
             collect_rigid_motion_sources(
                 &plan,
@@ -1885,9 +1969,9 @@ impl WindowRootSources {
         };
         timings.rigid = lap(&mut tick);
         // C2/C8/P4 三条级联互不依赖、只读同一份窗口现场：串行时每条都按 design_dbs
-        let structural_on = crate::options::model_structural_connection_cascade();
-        let cable_on = crate::options::model_cable_endpoint_cascade();
-        let design_on = crate::options::model_design_reference_cascade();
+        let structural_on = policy.structural_on;
+        let cable_on = policy.cable_on;
+        let design_on = policy.design_on;
         let (
             (structural_connection, structural_ms),
             (mut cable_endpoint, mut cable_ms),

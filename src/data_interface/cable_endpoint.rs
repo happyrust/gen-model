@@ -1736,8 +1736,9 @@ mod tests {
                         })
                         .collect();
                 let run = |on: bool| {
-                    let _switch = crate::options::CableEndpointCascadeOverride::set(on);
-                    let sources = WindowRootSources::collect(
+                    let policy = crate::data_interface::window_root_plan::WindowCollectPolicy::from_options()
+                        .with_cable(on);
+                    let sources = WindowRootSources::collect_with_policy(
                         &file,
                         base_sesno,
                         target_sesno,
@@ -1745,6 +1746,7 @@ mod tests {
                         &target,
                         &unit_types,
                         &[],
+                        policy,
                     )
                     .expect("collect");
                     let impact = sources.impact(&roots_s);
@@ -2105,8 +2107,9 @@ mod tests {
                         })
                         .collect();
                 let run = |on: bool| {
-                    let _switch = crate::options::CableEndpointCascadeOverride::set(on);
-                    let sources = WindowRootSources::collect(
+                    let policy = crate::data_interface::window_root_plan::WindowCollectPolicy::from_options()
+                        .with_cable(on);
+                    let sources = WindowRootSources::collect_with_policy(
                         &file,
                         base_sesno,
                         target_sesno,
@@ -2114,6 +2117,7 @@ mod tests {
                         &target,
                         &unit_types,
                         &[],
+                        policy,
                     )
                     .expect("collect");
                     let impact = sources.impact(&roots_s);

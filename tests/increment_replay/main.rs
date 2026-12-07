@@ -22,7 +22,8 @@ mod seed_cache;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -37,9 +38,10 @@ use crate::case::{
     known_red_allowed, load_cases, unknown_keys, watch_list,
 };
 use crate::harness::{
-    Env, RoomRow, RoomTables, Service, data_batch_still_closing_from_tasks,
-    default_poll_env_enabled, derive_config, effective_service_env, environment,
-    fast_poll_allowed_for_case, free_port, is_meta_db_type, record_step_applied, repo,
+    Env, RoomRow, RoomTables, Service, data_batch_still_closing_for_intent,
+    data_batch_still_closing_from_tasks, default_poll_env_enabled, derive_config,
+    effective_service_env, environment, fast_poll_allowed_for_case, free_port, is_meta_db_type,
+    jsonl_contains_batch_park, latest_terminal_task_id_from_tasks, record_step_applied, repo,
     run_fixture_tool, source_args,
 };
 
@@ -51,6 +53,251 @@ struct FreshRoomCheck {
 }
 
 const ROOM_TABLE_TOLERANCE: f64 = 0.05;
+
+static SHADOW_BACKUP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// 在回放用例修改影子根里的某个库文件前先备份既有原件（通常是到源工程的只读硬链接），
+/// 并在 `Drop`（含提前失败 / panic）时清理写出文件、恢复原件硬链接，避免污染后续用例或遗留缺文件状态。
+struct ShadowFileRestoreGuard {
+    original: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+impl ShadowFileRestoreGuard {
+    fn guard(project_root: &Path, relative: &str) -> Self {
+        assert_no_reparse_parent(project_root, relative);
+        let original = project_root.join(relative);
+        let backup = if original.is_file() {
+            let file_name = original
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("shadow db filename");
+            let seq = SHADOW_BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let backup_path = original.with_file_name(format!(
+                "{file_name}.replay-backup-{}-{seq}",
+                std::process::id()
+            ));
+            if backup_path.exists() {
+                let _ = fs::remove_file(&backup_path);
+            }
+            fs::rename(&original, &backup_path).unwrap_or_else(|e| {
+                panic!(
+                    "备份 {} 到 {} 失败：{e}",
+                    original.display(),
+                    backup_path.display()
+                )
+            });
+            Some(backup_path)
+        } else {
+            None
+        };
+        Self { original, backup }
+    }
+}
+
+impl Drop for ShadowFileRestoreGuard {
+    fn drop(&mut self) {
+        let mut errs = Vec::new();
+        if self.original.exists() {
+            if let Err(e) = fs::remove_file(&self.original) {
+                errs.push(format!("remove {}: {e}", self.original.display()));
+            }
+        }
+        if let Some(backup) = &self.backup {
+            if backup.exists() {
+                if let Err(e) = fs::rename(backup, &self.original) {
+                    errs.push(format!(
+                        "rename {} -> {}: {e}",
+                        backup.display(),
+                        self.original.display()
+                    ));
+                }
+            }
+        }
+        if !errs.is_empty() {
+            let msg = format!("ShadowFileRestoreGuard 清理/恢复失败：{}", errs.join("; "));
+            eprintln!("{msg}");
+            if !std::thread::panicking() {
+                panic!("{msg}");
+            }
+        }
+    }
+}
+
+fn early_return_step_problems(case: &Case) -> Vec<String> {
+    let mut problems = Vec::new();
+    for step in &case.steps {
+        let label = format!("用例 {} 步 → {}", case.name, step.to);
+        if !step.expect_catalogue_stamp_gt.is_empty() && step.expect_catalogue_stamp_only.is_empty()
+        {
+            problems.push(format!(
+                "{label}: expect_catalogue_stamp_gt 须搭配非空 expect_catalogue_stamp_only 才会执行"
+            ));
+        }
+        if step.no_wait {
+            for (present, name) in [
+                (!step.expect_in_sync.is_empty(), "expect_in_sync"),
+                (step.hold_primary, "hold_primary"),
+                (step.race.is_some(), "race"),
+                (step.expect_model_sesno_stay.is_some(), "expect_model_sesno_stay"),
+                (step.expect_batch_parked, "expect_batch_parked"),
+                (!step.records_present.is_empty(), "records_present"),
+                (!step.records_absent.is_empty(), "records_absent"),
+                (!step.room_edges.is_empty(), "room_edges"),
+                (!step.rooms_unchanged.is_empty(), "rooms_unchanged"),
+                (!step.rooms_changed.is_empty(), "rooms_changed"),
+                (!step.geometry_moved.is_empty(), "geometry_moved"),
+                (!step.geometry_counts.is_empty(), "geometry_counts"),
+                (!step.geometry_sample.is_empty(), "geometry_sample"),
+                (!step.aabb_shift.is_empty(), "aabb_shift"),
+                (step.unit_count.is_some(), "unit_count"),
+                (!step.unit_kinds.is_empty(), "unit_kinds"),
+                (!step.units_absent.is_empty(), "units_absent"),
+                (!step.generate_prime.is_empty(), "generate_prime"),
+                (!step.generate_already_available.is_empty(), "generate_already_available"),
+                (step.restart.is_some(), "restart"),
+                (step.history_root.is_some(), "history_root"),
+                (step.rooms_equal_fresh_init, "rooms_equal_fresh_init"),
+                (!step.companion_tasks.is_empty(), "companion_tasks"),
+                (step.records_equal_to_step.is_some(), "records_equal_to_step"),
+                (!step.stash_records.is_empty(), "stash_records"),
+                (step.rvm_compare.is_some(), "rvm_compare"),
+                (step.task_state.is_some(), "task_state"),
+                (!step.log_must_not_contain.is_empty(), "log_must_not_contain"),
+                (!step.datacenter_deletes.is_empty(), "datacenter_deletes"),
+                (step.expect_intent.is_some(), "expect_intent"),
+                (step.expect_reinit_trigger.is_some(), "expect_reinit_trigger"),
+                (!step.plan_totals.is_empty(), "plan_totals"),
+                (!step.warnings_contain.is_empty(), "warnings_contain"),
+                (!step.warnings_absent.is_empty(), "warnings_absent"),
+                (!step.expect_catalogue_out_of_scope_behind.is_empty(), "expect_catalogue_out_of_scope_behind"),
+                (!step.expect_catalogue_stamp_only.is_empty(), "expect_catalogue_stamp_only"),
+                (!step.expect_catalogue_stamp_gt.is_empty(), "expect_catalogue_stamp_gt"),
+                (step.expect_batch_failure_cleared, "expect_batch_failure_cleared"),
+            ] {
+                if present {
+                    problems.push(format!("{label}: no_wait 会早退，不会校验 {name}"));
+                }
+            }
+            continue;
+        }
+        if step.hold_primary && !step.expect_batch_parked {
+            for (present, name) in [
+                (step.race.is_some(), "race"),
+                (step.expect_model_sesno_stay.is_some(), "expect_model_sesno_stay"),
+                (!step.records_present.is_empty(), "records_present"),
+                (!step.records_absent.is_empty(), "records_absent"),
+                (!step.room_edges.is_empty(), "room_edges"),
+                (!step.rooms_unchanged.is_empty(), "rooms_unchanged"),
+                (!step.rooms_changed.is_empty(), "rooms_changed"),
+                (!step.geometry_moved.is_empty(), "geometry_moved"),
+                (!step.geometry_counts.is_empty(), "geometry_counts"),
+                (!step.geometry_sample.is_empty(), "geometry_sample"),
+                (!step.aabb_shift.is_empty(), "aabb_shift"),
+                (step.unit_count.is_some(), "unit_count"),
+                (!step.unit_kinds.is_empty(), "unit_kinds"),
+                (!step.units_absent.is_empty(), "units_absent"),
+                (!step.generate_prime.is_empty(), "generate_prime"),
+                (!step.generate_already_available.is_empty(), "generate_already_available"),
+                (step.restart.is_some(), "restart"),
+                (step.history_root.is_some(), "history_root"),
+                (step.rooms_equal_fresh_init, "rooms_equal_fresh_init"),
+                (step.expect_intent.is_some(), "expect_intent"),
+                (step.expect_reinit_trigger.is_some(), "expect_reinit_trigger"),
+                (!step.plan_totals.is_empty(), "plan_totals"),
+                (!step.warnings_contain.is_empty(), "warnings_contain"),
+                (!step.warnings_absent.is_empty(), "warnings_absent"),
+                (step.task_state.is_some(), "task_state"),
+                (!step.log_must_not_contain.is_empty(), "log_must_not_contain"),
+                (!step.datacenter_deletes.is_empty(), "datacenter_deletes"),
+                (step.expect_batch_failure_cleared, "expect_batch_failure_cleared"),
+            ] {
+                if present {
+                    problems.push(format!("{label}: hold_primary 会早退，不会校验 {name}"));
+                }
+            }
+            continue;
+        }
+        if step.race.is_some() {
+            for (present, name) in [
+                (step.expect_model_sesno_stay.is_some(), "expect_model_sesno_stay"),
+                (step.expect_batch_parked, "expect_batch_parked"),
+                (!step.companion_tasks.is_empty(), "companion_tasks"),
+                (!step.room_edges.is_empty(), "room_edges"),
+                (step.restart.is_some(), "restart"),
+                (step.history_root.is_some(), "history_root"),
+                (step.rooms_equal_fresh_init, "rooms_equal_fresh_init"),
+                (step.records_equal_to_step.is_some(), "records_equal_to_step"),
+                (step.expect_batch_failure_cleared, "expect_batch_failure_cleared"),
+            ] {
+                if present {
+                    problems.push(format!("{label}: race 会早退，不会校验 {name}"));
+                }
+            }
+            continue;
+        }
+        if step.expect_model_sesno_stay.is_some() {
+            for (present, name) in [
+                (step.expect_batch_parked, "expect_batch_parked"),
+                (!step.room_edges.is_empty(), "room_edges"),
+                (!step.companion_tasks.is_empty(), "companion_tasks"),
+                (step.records_equal_to_step.is_some(), "records_equal_to_step"),
+                (!step.stash_records.is_empty(), "stash_records"),
+                (step.restart.is_some(), "restart"),
+                (step.history_root.is_some(), "history_root"),
+                (step.rooms_equal_fresh_init, "rooms_equal_fresh_init"),
+                (step.expect_batch_failure_cleared, "expect_batch_failure_cleared"),
+            ] {
+                if present {
+                    problems.push(format!("{label}: expect_model_sesno_stay 会早退，不会校验 {name}"));
+                }
+            }
+            continue;
+        }
+        if step.expect_batch_parked {
+            for (present, name) in [
+                (!step.records_present.is_empty(), "records_present"),
+                (!step.records_absent.is_empty(), "records_absent"),
+                (!step.room_edges.is_empty(), "room_edges"),
+                (!step.rooms_unchanged.is_empty(), "rooms_unchanged"),
+                (!step.rooms_changed.is_empty(), "rooms_changed"),
+                (!step.geometry_moved.is_empty(), "geometry_moved"),
+                (!step.geometry_counts.is_empty(), "geometry_counts"),
+                (!step.geometry_sample.is_empty(), "geometry_sample"),
+                (!step.aabb_shift.is_empty(), "aabb_shift"),
+                (step.unit_count.is_some(), "unit_count"),
+                (!step.unit_kinds.is_empty(), "unit_kinds"),
+                (!step.units_absent.is_empty(), "units_absent"),
+                (!step.generate_prime.is_empty(), "generate_prime"),
+                (!step.generate_already_available.is_empty(), "generate_already_available"),
+                (step.restart.is_some(), "restart"),
+                (step.history_root.is_some(), "history_root"),
+                (step.rooms_equal_fresh_init, "rooms_equal_fresh_init"),
+                (!step.companion_tasks.is_empty(), "companion_tasks"),
+                (step.records_equal_to_step.is_some(), "records_equal_to_step"),
+                (!step.stash_records.is_empty(), "stash_records"),
+                (step.rvm_compare.is_some(), "rvm_compare"),
+                (step.task_state.is_some(), "task_state"),
+                (!step.log_must_not_contain.is_empty(), "log_must_not_contain"),
+                (!step.datacenter_deletes.is_empty(), "datacenter_deletes"),
+                (step.expect_intent.is_some(), "expect_intent"),
+                (step.expect_reinit_trigger.is_some(), "expect_reinit_trigger"),
+                (!step.plan_totals.is_empty(), "plan_totals"),
+                (!step.warnings_contain.is_empty(), "warnings_contain"),
+                (!step.warnings_absent.is_empty(), "warnings_absent"),
+                (!step.expect_catalogue_out_of_scope_behind.is_empty(), "expect_catalogue_out_of_scope_behind"),
+                (!step.expect_catalogue_stamp_only.is_empty(), "expect_catalogue_stamp_only"),
+                (!step.expect_catalogue_stamp_gt.is_empty(), "expect_catalogue_stamp_gt"),
+                (step.expect_batch_failure_cleared, "expect_batch_failure_cleared"),
+            ] {
+                if present {
+                    problems.push(format!("{label}: expect_batch_parked 会早退，不会校验 {name}"));
+                }
+            }
+        }
+    }
+    problems
+}
 
 fn run_case(env: &Env, case: &Case) {
     let run_dir = repo().join("output/increment-replay").join(format!(
@@ -68,15 +315,10 @@ fn run_case(env: &Env, case: &Case) {
 
     // 这条用例的工程目录要在影子工程根里（缺省 AMS；别的工程要用以它为主造出来的那一份影子根）。
     if !case.unknown_keys.is_empty() {
-        eprintln!(
-            "== 用例 {} 里有回放程序不认识的键，这些格**没有判**（拼错了？想当注释就以下划线开头）：{}",
-            case.name,
-            case.unknown_keys.join("、")
-        );
-        let strict = std::env::var("AIOS_REPLAY_STRICT_KEYS").unwrap_or_default();
+        let allow_unknown = std::env::var("AIOS_REPLAY_ALLOW_UNKNOWN_KEYS").unwrap_or_default();
         assert!(
-            matches!(strict.trim(), "" | "0" | "false"),
-            "AIOS_REPLAY_STRICT_KEYS 开着：用例 {} 有不认识的键 {:?}",
+            matches!(allow_unknown.trim(), "1" | "true" | "TRUE"),
+            "用例 {} 有回放程序不认识的键（想当注释就以下划线开头；调试临时放行设 AIOS_REPLAY_ALLOW_UNKNOWN_KEYS=1）：{:?}",
             case.name,
             case.unknown_keys
         );
@@ -92,7 +334,9 @@ fn run_case(env: &Env, case: &Case) {
         case.name
     );
 
-    // 1. 工作文件到会话 S。主库和伙伴库都先把影子根里那个路径上的东西删掉再 init（见 `clear_for_replay_init`）。
+    // 1. 工作文件到会话 S。主库与全部伙伴库写入前统一用 ShadowFileRestoreGuard 备份既有硬链接，并在 Drop 时复原。
+    let mut _shadow_guards: Vec<ShadowFileRestoreGuard> = Vec::with_capacity(1 + case.companions.len());
+    _shadow_guards.push(ShadowFileRestoreGuard::guard(&env.project_root, &case.db_file));
     let work = clear_for_replay_init(&env.project_root, &case.db_file);
     let source = source_args(case, &run_dir);
     let mut init = vec!["replay-init".to_string()];
@@ -108,6 +352,10 @@ fn run_case(env: &Env, case: &Case) {
     let mut companion_paths: Vec<(u32, String, u32, bool, PathBuf)> =
         Vec::with_capacity(case.companions.len());
     for companion in &case.companions {
+        _shadow_guards.push(ShadowFileRestoreGuard::guard(
+            &env.project_root,
+            &companion.db_file,
+        ));
         let path = clear_for_replay_init(&env.project_root, &companion.db_file);
         let mut args = vec!["replay-init".to_string()];
         args.extend(companion_args(companion));
@@ -449,21 +697,17 @@ fn run_case(env: &Env, case: &Case) {
         };
         let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
         if let Some(stay) = step.expect_model_sesno_stay {
-            let deadline = Instant::now() + timeout;
-            let task = loop {
-                service.assert_alive(&what);
-                if let Some(task) = service.latest_terminal_task(case.dbnum, step.to) {
-                    break task;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "[{what}] {timeout:?} 内 dbnum {} 右端 {} 的任务没有落终态；日志 {}",
-                    case.dbnum,
-                    step.to,
-                    service.stdout_path.display()
-                );
-                std::thread::sleep(Duration::from_millis(500));
-            };
+            let intent = step.expect_intent.as_deref();
+            let task = service
+                .wait_terminal_task_for_intent(case.dbnum, step.to, intent, timeout, &what)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "[{what}] {timeout:?} 内 dbnum {} 右端 {}（intent={intent:?}）的 data_batch 任务没有落终态；日志 {}",
+                        case.dbnum,
+                        step.to,
+                        service.stdout_path.display()
+                    )
+                });
             let task_id = task.get("task_id").and_then(Value::as_str).unwrap_or("");
             let task_state = task.get("state").and_then(Value::as_str).unwrap_or("");
             let row = service
@@ -476,11 +720,17 @@ fn run_case(env: &Env, case: &Case) {
                 get("model_sesno"),
             );
             assert!(
+                applied == Some(i64::from(step.to)) && latest == Some(i64::from(step.to)),
+                "[{what}] 数据半边应追平到 {}：applied={applied:?} file_latest={latest:?}（model={model:?}）；任务 {task_id}",
+                step.to,
+            );
+            assert!(
                 model == Some(stay as i64),
                 "[{what}] 生成失败不该推模型水位：model_sesno={model:?}，期望仍停在 {stay}（applied={applied:?} file_latest={latest:?}）；任务 {task_id}",
             );
             eprintln!(
-                "  [{what}] 任务 {task_id} 落终态 {task_state}，model_sesno 停在 {stay}（applied={applied:?} file_latest={latest:?}）"
+                "  [{what}] 任务 {task_id} 落终态 {task_state}，applied/file_latest={}、model_sesno 停在 {stay}",
+                step.to,
             );
             assert_step(&mut service, case, step, &what);
             continue;
@@ -488,10 +738,31 @@ fn run_case(env: &Env, case: &Case) {
         if step.expect_batch_parked {
             let entry = service.wait_batch_parked(case.dbnum, step.to, timeout, &what);
             let streak = entry.get("streak").and_then(Value::as_u64).unwrap_or(0);
-            let line = service.wait_for_log_line("本轮不自动重跑", timeout, &what);
+            let line = service
+                .wait_for_log_after_mark("本轮不自动重跑", timeout, &what)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "[{what}] {timeout:?} 内本步开始后的日志未出现「本轮不自动重跑」；日志 {}",
+                        service.stdout_path.display()
+                    )
+                });
             assert!(
                 line.contains(&format!("dbnum={}", case.dbnum)),
                 "[{what}] 停跑日志不是这个库的：{line}"
+            );
+            let problems = health_and_log_problems(&mut service, step, &what);
+            assert!(
+                problems.is_empty(),
+                "[{what}] 停跑步 /health 或日志断言不过：\n{}\n日志 {}",
+                problems.join("\n"),
+                service.stdout_path.display()
+            );
+            assert!(
+                service.batch_failure_ledger_has_park(case.dbnum, step.to),
+                "[{what}] logs/batch-failures-*.jsonl 缺少 dbnum={} end_sesno={} 的 batch_park 记录；目录 {}",
+                case.dbnum,
+                step.to,
+                run_dir.display()
             );
             let again = service
                 .batch_failure(case.dbnum)
@@ -510,7 +781,7 @@ fn run_case(env: &Env, case: &Case) {
                 "[{what}] 数据批次失败不该推进 applied_sesno：applied={applied:?}，窗口右端 {}",
                 step.to
             );
-            eprintln!("  [{what}] 重扫已跳过（{line}），streak 仍是 {streak}，applied={applied:?}");
+            eprintln!("  [{what}] 重扫已跳过（{line}），streak 仍是 {streak}，applied={applied:?}，park 账本已落盘");
             continue;
         }
         service.wait_in_sync(case.dbnum, step.to, timeout, &what);
@@ -658,6 +929,9 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
     service.wait_for_health(&what, "180 s 内 /health 没有起来");
     service.wait_in_sync(case.dbnum, check.to, Duration::from_secs(600), &what);
     for companion in &case.companions {
+        if companion.non_desi {
+            continue;
+        }
         service.wait_in_sync(
             companion.dbnum,
             check.companions[&companion.dbnum],
@@ -686,15 +960,12 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
     );
 }
 
-/// init 前把影子根里 `relative` 这个路径上的东西删掉（不碰原件），回完整路径。
-/// `replay-init` 对已有文件是就地覆写；影子根里凡是没列进 `-Replayed` 的库都是到真工程原件的硬链接，覆写会写穿过去。
-/// 先删掉这一个链接，让 `replay-init` 写出独立的新文件（服务此时还没起、surreal 每条用例新建，没有要保的 `StableFileId`）。
-fn clear_for_replay_init(project_root: &Path, relative: &str) -> PathBuf {
-    let path = project_root.join(relative);
+fn assert_no_reparse_parent(project_root: &Path, relative: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let path = project_root.join(relative);
         let mut dir = project_root.to_path_buf();
         let parents = Path::new(relative)
             .parent()
@@ -712,6 +983,18 @@ fn clear_for_replay_init(project_root: &Path, relative: &str) -> PathBuf {
             }
         }
     }
+    #[cfg(not(windows))]
+    {
+        let _ = (project_root, relative);
+    }
+}
+
+/// init 前把影子根里 `relative` 这个路径上的东西删掉（不碰原件），回完整路径。
+/// `replay-init` 对已有文件是就地覆写；影子根里凡是没列进 `-Replayed` 的库都是到真工程原件的硬链接，覆写会写穿过去。
+/// 先删掉这一个链接，让 `replay-init` 写出独立的新文件（服务此时还没起、surreal 每条用例新建，没有要保的 `StableFileId`）。
+fn clear_for_replay_init(project_root: &Path, relative: &str) -> PathBuf {
+    assert_no_reparse_parent(project_root, relative);
+    let path = project_root.join(relative);
     if path.exists() {
         fs::remove_file(&path).unwrap_or_else(|e| panic!("删 {}: {e}", path.display()));
     }
@@ -757,6 +1040,13 @@ fn load_named_case(file: &str) -> Case {
     let known = serde_json::to_value(&case).expect("用例结构能序列化");
     unknown_keys(&original, &known, "", &mut case.unknown_keys);
     case.unknown_keys.sort();
+    let early_problems = early_return_step_problems(&case);
+    assert!(
+        early_problems.is_empty(),
+        "用例 {} 存在会被早退分支跳过的断言格：\n{}",
+        case.name,
+        early_problems.join("\n")
+    );
     case
 }
 
@@ -840,6 +1130,11 @@ fn declared_replay_cases_match_cases_directory() {
                 .unwrap_or_else(|| panic!("非 UTF-8 文件名：{}", path.display()))
                 .to_string();
             let case = load_named_case(&file_name);
+            assert!(
+                case.unknown_keys.is_empty(),
+                "用例文件 {file_name} 含未识别键：{:?}",
+                case.unknown_keys
+            );
             let stem = file_name.strip_suffix(".json").unwrap_or(&file_name);
             assert_eq!(
                 case.name, stem,
@@ -1366,6 +1661,66 @@ fn data_batch_still_closing_handles_syst_window_rollback_and_reconcile_requeue()
     }
 }
 
+#[test]
+fn intent_filter_isolates_apply_window_from_followup_model_only_rebuild() {
+    let task = |task_id: &str, dbnum: u64, end_sesno: u64, state: &str, intent: &str| {
+        serde_json::json!({
+            "task_id": task_id,
+            "kind": "data_batch",
+            "dbnum": dbnum,
+            "end_sesno": end_sesno,
+            "state": state,
+            "detail": { "intent": intent },
+        })
+    };
+
+    let mixed_running = [
+        task("t-model", 8000, 726, "running", "model_only"),
+        task("t-apply", 8000, 726, "partial", "apply_window"),
+    ];
+    assert!(data_batch_still_closing_for_intent(&mixed_running, 8000, 726, None));
+    assert!(!data_batch_still_closing_for_intent(
+        &mixed_running,
+        8000,
+        726,
+        Some("apply_window")
+    ));
+    assert_eq!(
+        latest_terminal_task_id_from_tasks(&mixed_running, 8000, 726, Some("apply_window"))
+            .as_deref(),
+        Some("t-apply")
+    );
+
+    let mixed_finished = [
+        task("t-model", 8000, 726, "succeeded", "model_only"),
+        task("t-apply", 8000, 726, "partial", "apply_window"),
+    ];
+    assert_eq!(
+        latest_terminal_task_id_from_tasks(&mixed_finished, 8000, 726, Some("apply_window"))
+            .as_deref(),
+        Some("t-apply")
+    );
+
+    let apply_running = [task("t-apply", 8000, 726, "running", "apply_window")];
+    assert!(data_batch_still_closing_for_intent(
+        &apply_running,
+        8000,
+        726,
+        Some("apply_window")
+    ));
+
+    let rollback_running = [
+        task("t-reinit", 8000, 728, "running", "reinitialize"),
+        task("t-apply", 8000, 728, "succeeded", "apply_window"),
+    ];
+    assert!(data_batch_still_closing_for_intent(
+        &rollback_running,
+        8000,
+        728,
+        Some("reinitialize")
+    ));
+}
+
 /// `rooms_equal_fresh_init` 的比法：两台服务各自算出来的浮点尾数不算差别；多一行、少一行、数真的变了、一边有数一边空、
 #[test]
 fn room_tables_compare_by_identity_and_numbers_within_tolerance() {
@@ -1550,4 +1905,174 @@ fn t4_whole_library_retry_limit_step_726_updates_fail_roots_atomically_while_dow
         stop_at < set_at && set_at < replay_at && replay_at < start_at,
         "push_while_down 必须按 stop -> set_fail_roots -> replay_step -> start_again 执行:\n{branch}"
     );
+}
+
+#[test]
+fn records_differ_caps_rotation_and_scale_tolerance_independently_of_translation() {
+    let base = vec![serde_json::json!({
+        "refno": "24384/24776",
+        "translation": [100.0, 200.0, 300.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.0, 1.0, 1.0],
+    })];
+    let ok_shifted = vec![serde_json::json!({
+        "refno": "24384/24776",
+        "translation": [100.4, 200.0, 300.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.005, 1.0, 1.0],
+    })];
+    assert_eq!(records_differ(&base, &ok_shifted, 0.5), None);
+
+    let bad_rotation = vec![serde_json::json!({
+        "refno": "24384/24776",
+        "translation": [100.0, 200.0, 300.0],
+        "rotation": [0.0, 0.0, 0.2, 0.9798],
+        "scale": [1.0, 1.0, 1.0],
+    })];
+    assert!(
+        records_differ(&base, &bad_rotation, 0.5).is_some(),
+        "即使大容差为 0.5，rotation 也不得放行 0.2 分量偏差"
+    );
+
+    let bad_scale = vec![serde_json::json!({
+        "refno": "24384/24776",
+        "translation": [100.0, 200.0, 300.0],
+        "rotation": [0.0, 0.0, 0.0, 1.0],
+        "scale": [1.1, 1.0, 1.0],
+    })];
+    assert!(
+        records_differ(&base, &bad_scale, 0.5).is_some(),
+        "即使大容差为 0.5，scale 也不得放行 0.1 缩放偏差"
+    );
+}
+
+#[test]
+fn early_return_step_problems_flags_silently_ignored_fields() {
+    let make_case = |step: Value| -> Case {
+        serde_json::from_value(serde_json::json!({
+            "name": "dummy",
+            "dbnum": 8000,
+            "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+            "start": 1,
+            "steps": [step]
+        }))
+        .expect("dummy case")
+    };
+
+    let hold_bad = make_case(serde_json::json!({
+        "to": 2, "hold_primary": true, "records_present": ["1/1"]
+    }));
+    let hold_msgs = early_return_step_problems(&hold_bad);
+    assert!(hold_msgs.iter().any(|m| m.contains("records_present")), "{hold_msgs:?}");
+
+    let park_bad = make_case(serde_json::json!({
+        "to": 2, "expect_batch_parked": true, "task_state": "failed"
+    }));
+    let park_msgs = early_return_step_problems(&park_bad);
+    assert!(park_msgs.iter().any(|m| m.contains("task_state")), "{park_msgs:?}");
+
+    let stay_bad = make_case(serde_json::json!({
+        "to": 2, "expect_model_sesno_stay": 1, "room_edges": { "1/1": { "present": ["R1"] } }
+    }));
+    let stay_msgs = early_return_step_problems(&stay_bad);
+    assert!(stay_msgs.iter().any(|m| m.contains("room_edges")), "{stay_msgs:?}");
+
+    let race_bad = make_case(serde_json::json!({
+        "to": 2, "race": { "next": 3 }, "restart": { "records_equal": ["1/1"] }
+    }));
+    let race_msgs = early_return_step_problems(&race_bad);
+    assert!(race_msgs.iter().any(|m| m.contains("restart")), "{race_msgs:?}");
+
+    let no_wait_bad = make_case(serde_json::json!({
+        "to": 2, "no_wait": true, "task_state": "succeeded"
+    }));
+    let no_wait_msgs = early_return_step_problems(&no_wait_bad);
+    assert!(no_wait_msgs.iter().any(|m| m.contains("no_wait") && m.contains("task_state")), "{no_wait_msgs:?}");
+
+    let stamp_gt_bad = make_case(serde_json::json!({
+        "to": 2, "expect_catalogue_stamp_gt": { "7000": 273 }
+    }));
+    let stamp_gt_msgs = early_return_step_problems(&stamp_gt_bad);
+    assert!(stamp_gt_msgs.iter().any(|m| m.contains("expect_catalogue_stamp_gt")), "{stamp_gt_msgs:?}");
+}
+
+#[test]
+fn subtree_children_sql_uses_inst_relate_in_and_pe_owner() {
+    let sql = harness::build_subtree_children_sql(&["24384_24776".to_string()]);
+    assert!(sql.contains("SELECT VALUE record::id(in) FROM inst_relate WHERE anc CONTAINSANY"), "{sql}");
+    assert!(!sql.contains("record::id(out)"), "{sql}");
+    assert!(sql.contains("type::thing('pe', '24384_24776')<-pe_owner"), "{sql}");
+    assert_eq!(harness::normalize_pe_member_id("pe:24384/24777"), Some("24384_24777".to_string()));
+    assert_eq!(harness::normalize_pe_member_id("deadbeef_bad"), None);
+}
+
+#[test]
+#[should_panic(expected = "伙伴库文件")]
+fn check_companions_rejects_duplicate_db_file_paths() {
+    let dup: Case = serde_json::from_value(serde_json::json!({
+        "name": "dup-file",
+        "dbnum": 8000,
+        "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+        "companions": [
+            { "dbnum": 7997, "db_file": "AvevaMarineSample\\ams000\\ams8000_0001", "start": 1 }
+        ],
+        "start": 1,
+        "steps": []
+    }))
+    .expect("dup case");
+    case::check_companions(&dup);
+}
+
+#[test]
+fn shadow_file_restore_guard_restores_hardlink_and_cleans_new_file_on_drop_and_panic() {
+    let base = std::env::temp_dir().join(format!("gen-model-shadow-restore-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("shadow");
+    let src_dir = base.join("src");
+    fs::create_dir_all(root.join("AvevaMarineSample/ams000")).unwrap();
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let source_db = src_dir.join("ams7997_0001");
+    fs::write(&source_db, b"original-db-bytes").unwrap();
+    let shadow_db = root.join("AvevaMarineSample/ams000/ams7997_0001");
+    fs::hard_link(&source_db, &shadow_db).unwrap();
+
+    let result = std::panic::catch_unwind(|| {
+        let _guard = ShadowFileRestoreGuard::guard(&root, "AvevaMarineSample/ams000/ams7997_0001");
+        assert!(!shadow_db.exists());
+        fs::write(&shadow_db, b"mutated-standalone-db").unwrap();
+        panic!("simulated step assertion failure");
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(&shadow_db).unwrap(), b"original-db-bytes");
+    assert_eq!(fs::read(&source_db).unwrap(), b"original-db-bytes");
+
+    let ephemeral_rel = "AvevaMarineSample/ams000/ams8000_0001";
+    let ephemeral_path = root.join(ephemeral_rel);
+    {
+        let _guard = ShadowFileRestoreGuard::guard(&root, ephemeral_rel);
+        fs::write(&ephemeral_path, b"ephemeral-replay-file").unwrap();
+        assert!(ephemeral_path.exists());
+    }
+    assert!(!ephemeral_path.exists(), "原不存在的文件应在 Drop 时被清理");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn jsonl_contains_batch_park_matches_expected_record() {
+    let park_sample = concat!(
+        r#"{"event":"batch_failure","dbnum":8000,"end_sesno":726,"parked":false,"auto_retry_left":1}"#, "\n",
+        r#"{"event":"batch_park","dbnum":8000,"end_sesno":726,"auto_retry":false}"#, "\n",
+        r#"{"event":"batch_park","dbnum":7997,"end_sesno":444,"auto_retry":true}"#, "\n"
+    );
+    assert!(jsonl_contains_batch_park(park_sample, 8000, 726));
+    assert!(!jsonl_contains_batch_park(park_sample, 8000, 727));
+    assert!(!jsonl_contains_batch_park(park_sample, 7997, 444));
+
+    let failure_parked_sample = concat!(
+        r#"{"event":"batch_failure","dbnum":8000,"end_sesno":726,"parked":true,"auto_retry_left":0}"#, "\n",
+        r#"{"event":"batch_failure","dbnum":7997,"end_sesno":444,"parked":true,"auto_retry_left":1}"#, "\n"
+    );
+    assert!(jsonl_contains_batch_park(failure_parked_sample, 8000, 726));
+    assert!(!jsonl_contains_batch_park(failure_parked_sample, 7997, 444));
 }

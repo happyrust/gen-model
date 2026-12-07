@@ -1,6 +1,7 @@
-param(
-    [string]$DbFile = 'D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams8000_0001',
-    [string]$ProjectDir = 'D:\AVEVA\Projects\E3D3.1\AvevaMarineSample',
+﻿param(
+    [string]$DbFile = '',
+    [string]$ProjectDir = '',
+    [string]$ForbiddenSource = 'D:\AVEVA\Projects\E3D3.1',
     [string]$AiosProject = 'AvevaMarineSample',
     [string]$Refno = '24384_23262',
     [string]$ApplyMacro = 'scripts/e3d/db8000_bran_ftub_move_apply.mac',
@@ -17,6 +18,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+. (Join-Path $PSScriptRoot 'LinkageE3dCommon.ps1')
+$ProjectDir = Assert-IsolatedProjectDir -ProjectDir $ProjectDir -ForbiddenSource $ForbiddenSource -ScriptName 'Test-TtyNetWindow.ps1'
+$DbFile = Assert-IsolatedDbFile -DbFile $DbFile -ForbiddenSource $ForbiddenSource -ScriptName 'Test-TtyNetWindow.ps1'
 $python = if ($PythonExe) { $PythonExe } else { Join-Path $repo 'python\.venv\Scripts\python.exe' }
 $l3 = $L3Exe
 if (-not $l3) {

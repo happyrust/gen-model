@@ -2127,6 +2127,10 @@ fn test_app_state(dir: &std::path::Path) -> AppState {
                 "TestProject",
                 "/ALL",
             ),
+        draft_project: crate::draft::DraftProjectProvider::new(
+            "TestProject".to_string(),
+            "/ALL".to_string(),
+        ),
     }
 }
 

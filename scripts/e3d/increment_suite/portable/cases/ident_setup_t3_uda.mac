@@ -1,0 +1,12 @@
+-- T3 UDA 条件补丁（requires: uda_text）：在 ident_setup_t3_core.mac 之后执行
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-T3-SETUP-UDA-ALIVE
+{{RUN_PREFIX}}-T3-EQ-CP
+Q REF
+Q NAME
+{{UDA_EQUI_NAME}} 'AIOS T3 eqna base'
+Q {{UDA_EQUI_NAME}}
+Q UDASET
+SAVEWORK 'AIOS portable T3 setup UDA: EQ-CP {{UDA_EQUI_NAME}} baseline'
+$P PORTABLE-CASE-T3-SETUP-UDA-DONE
+ALPHA LOG END

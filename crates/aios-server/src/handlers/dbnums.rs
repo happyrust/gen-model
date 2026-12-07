@@ -1747,7 +1747,8 @@ pub(crate) async fn collect_model_records(
         Vec::new()
     } else {
         let room_required = aios_database::options::room_membership();
-        let room_generation = aios_database::fast_model::model_db_adapter::required_room_generation()
+        let room_generation =
+            aios_database::fast_model::room_edge_recompute::required_room_generation()
             .ok()
             .flatten();
         // 按展开后的生成根逐根对账：祖先 / 叶子请求下报的是**哪一根**没发布完，不是请求的节点本身。

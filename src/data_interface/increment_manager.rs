@@ -27,7 +27,6 @@ use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, Modif
 
 // 其他依赖导入
 use tokio::fs::create_dir_all;
-use walkdir::WalkDir;
 
 // 本地模块导入
 use crate::data_interface::increment_host::{
@@ -300,17 +299,21 @@ impl AiosDBManager {
     }
 
     fn duplicate_dbnums_across_watch_dirs(&self) -> HashSet<(String, u32)> {
-        duplicate_dbnums(self.watch_dirs().into_iter().flat_map(|watch_dir| {
-            let project = self.owning_project(&watch_dir);
-            WalkDir::new(watch_dir)
-                .max_depth(INGEST_MAX_DEPTH)
+        let watch_dirs = self.watch_dirs();
+        let enumerated = crate::data_interface::candidate_probe::enumerate_candidate_dirs_with(
+            &watch_dirs,
+            INGEST_MAX_DEPTH,
+            |path| is_candidate_db_file(path),
+        );
+        duplicate_dbnums(enumerated.into_iter().flat_map(|enum_dir| {
+            let project = self.owning_project(&enum_dir.dir);
+            enum_dir
+                .paths
                 .into_iter()
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().is_file())
-                .filter(|entry| is_candidate_db_file(entry.path()))
-                .filter_map(move |entry| {
-                    let info = try_parse_db_basic_info(entry.path())?;
-                    Some((project.clone(), info.db_no, entry.path().to_path_buf()))
+                .filter(|path| !path.is_symlink())
+                .filter_map(move |path| {
+                    let info = try_parse_db_basic_info(&path)?;
+                    Some((project.clone(), info.db_no, path))
                 })
         }))
     }

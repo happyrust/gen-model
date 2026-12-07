@@ -21,9 +21,11 @@ import {
   collabServerNameOf, collabSiteArg, collabStatusEntries, collabStatusPlan, collabSummaryText, collabUnwrap, collabUsername,
   collabWithoutMember, convergence, planSteps, validateCollabPlan
 } from '../domain/collabPlan.js';
+import { EVENTS_CAP, HISTORY_LIMIT, eventsMissing, eventsPath, inboxPath, mergeAfter, opOutcome } from '../domain/collabHistory';
 import { liveEvents, liveMerge, livePollMs } from '../domain/collabLive.js';
 import { api, type ApiData, type ApiOptions } from '../services/apiClient';
 import { useFleetStore } from './fleetStore';
+import { useLogStore } from './logStore';
 import { COLLAB_VIEW_KEY } from './storageKeys';
 import { useUiStore } from './uiStore';
 
@@ -92,6 +94,10 @@ export interface CollabState {
   /** 「选成员」那一栏被修补过几次（旧的 collabPatchMembersMeta）：视图拿它和外壳画出来时的值比，决定页脚还是不是画那一刻的样子 */
   membersMetaSeq: number;
   op: CollabOp;
+  /** 打开着的某一成员的同步记录（事件 / 收件箱）；没打开是 null */
+  history: Loose;
+  /** 组上操作没全做成时逐个成员的结果（opOutcome 加上 act）；没有是 null */
+  opResult: Loose;
 }
 
 /** 向导登记的读法：旧实现在这些地方直接读 #collab-body 里的输入框 */
@@ -149,7 +155,7 @@ export const useCollabStore = defineStore('collab', () => {
     precheckRows: null, result: null, live: '', groupKey: '', snap: null, doctor: null, viewMode: storedView(), memberOpen: '',
     topoSel: '', topoCache: null, opKind: '', opMember: '', opened: false, converge: null, booted: false, statusInFlight: false,
     refreshSeq: 0, livePaused: false, liveOnlyActive: false, liveState: null, liveEvents: [], guideOpen: null, guideStep: 0,
-    brokerMsg: '', membersMetaSeq: 0, op: emptyOp()
+    brokerMsg: '', membersMetaSeq: 0, op: emptyOp(), history: null, opResult: null
   });
   let secrets: Loose = null;
   let replayTimers: ReturnType<typeof setTimeout>[] = [];
@@ -809,6 +815,8 @@ export const useCollabStore = defineStore('collab', () => {
     s.memberOpen = '';
     s.topoSel = '';
     s.topoCache = null;
+    s.history = null;
+    s.opResult = null;
     s.epoch += 1;
     render();
     refreshStatus();
@@ -848,10 +856,21 @@ export const useCollabStore = defineStore('collab', () => {
     const epoch = ++s.epoch;
     s.busy = true;
     render();
-    const result = await collabRunSteps(steps, plan, io(epoch));
-    if (epoch !== s.epoch) return null;
-    s.busy = false;
-    return result;
+    try {
+      const result = await collabRunSteps(steps, plan, io(epoch));
+      if (epoch !== s.epoch) return null;
+      return result;
+    } catch (e) {
+      // 下发引擎自己出了错（不是哪个成员没做成）：说一声，「忙」照样放下
+      if (epoch === s.epoch) ui.toast('下发出错：' + collabErrMessage(e), 'bad');
+      return null;
+    } finally {
+      if (epoch === s.epoch) {
+        s.busy = false;
+        s.live = '';
+        render();
+      }
+    }
   }
   // 旧的 collabRotate(skipConfirm)
   async function rotate(skipConfirm?: boolean, overridePlan?: Loose): Promise<void> {
@@ -864,7 +883,8 @@ export const useCollabStore = defineStore('collab', () => {
     await startDeploy(nextPlan);
   }
   // 旧的 collabBroadcast(act)：启动全组、停止全组、推送、拉齐
-  async function broadcast(act: string): Promise<void> {
+  // only 给了就只发给这几个成员（「重试没做成的」）；没全做成时把逐个成员的结果记进 s.opResult
+  async function broadcast(act: string, only?: string[]): Promise<void> {
     const plan = statusPlan();
     if (!plan) return;
     const op = act === 'start' ? 'activate' : act;
@@ -872,9 +892,14 @@ export const useCollabStore = defineStore('collab', () => {
       const ok = await ui.askConfirm({ title: '停止全组？', body: '每个成员的中继都会停。组定义还在，可以再启动。', okLabel: '停止', danger: true });
       if (!ok) return;
     }
-    const result = await runOpList(collabBroadcastSteps(plan, op), plan);
+    let steps: Loose[] = collabBroadcastSteps(plan, op);
+    if (only) steps = steps.filter((x: Loose) => x && x.member && only.indexOf(x.member) >= 0);
+    const result = await runOpList(steps, plan);
     if (!result) return;
-    ui.toast(result.ok ? (collabOpLabel(op) + '已发给每个成员') : '有成员没做成', result.ok ? 'ok' : 'bad');
+    const label = collabOpLabel(op);
+    s.opResult = result.ok ? null : Object.assign(opOutcome(label + '：有成员没做成', result, plan, steps), { act });
+    ui.toast(result.ok ? (label + '已发给每个成员') : '有成员没做成', result.ok ? 'ok' : 'bad');
+    render();
     refreshStatus();
   }
   // 旧的 collabRemove(memberKey, rotateAfter)
@@ -922,7 +947,9 @@ export const useCollabStore = defineStore('collab', () => {
     const list = (ids || []).filter(Boolean);
     if (!m) { ui.toast('没有这个成员', 'warn'); return; }
     if (!list.length) { ui.toast('没有可重试的死信', 'warn'); return; }
+    // 多条时只给一句总结（逐条弹会刷屏），带上第一个原因
     let bad = 0;
+    let why = '';
     for (let i = 0; i < list.length; i++) {
       try {
         await send({
@@ -935,12 +962,114 @@ export const useCollabStore = defineStore('collab', () => {
         });
       } catch (e) {
         bad += 1;
-        ui.toast(collabErrMessage(e), 'bad');
+        if (!why) why = collabErrMessage(e);
       }
     }
     if (!bad) ui.toast('已把死信放回队列', 'ok');
-    else if (bad < list.length) ui.toast('还有死信没能重试', 'warn');
+    else if (list.length === 1) ui.toast(why, 'bad');
+    else if (bad === list.length) ui.toast(bad + ' 条死信都没能重试：' + why, 'bad');
+    else ui.toast('还有 ' + bad + ' 条死信没能重试：' + why, 'warn');
     refreshStatus();
+  }
+
+  // =========================================================================
+  // 某一成员的同步记录（GET /v1/collab/events，能力 collab.events.v1）和收件箱；老后端退到收件箱
+  // =========================================================================
+  async function historyGet(h: Loose, path: string): Promise<Loose> {
+    return collabUnwrap(await oldApi(path, { site: h.site, silentAuth: true }, h.base, fleet.getTokenForBase(h.base)));
+  }
+  function openHistory(memberKey: string): void {
+    const open = openBucket();
+    const plan = statusPlan();
+    const m = plan && collabMemberByKey(plan, memberKey);
+    if (!open || !m) return;
+    const caps = serverCapsOf(m);
+    const hasCap = !caps || caps.indexOf(EVENTS_CAP) >= 0;
+    const members: Loose[] = ((open.bucket.latest || {}).members) || [];
+    const dbs: string[] = [];
+    const peers: string[] = [];
+    members.forEach((x: Loose) => {
+      (x.location_dbs || []).forEach((n: Loose) => { if (dbs.indexOf(String(n)) < 0) dbs.push(String(n)); });
+      if (x.location && x.location !== m.location && peers.indexOf(x.location) < 0) peers.push(x.location);
+    });
+    s.history = {
+      key: memberKey, name: m.location || m.site || '', base: collabApiBase(m), site: collabSiteArg(m),
+      tab: hasCap ? 'events' : 'inbox', old: !hasCap, group: 'all', dbnum: '', peer: '', dbs, peers,
+      events: [], done: false, loading: false, following: false, error: '', seq: 0,
+      inboxState: '', inbox: [], inboxLoading: false, inboxErr: '', inboxSeq: 0
+    };
+    render();
+    if (hasCap) loadEvents(false);
+    else loadInbox();
+  }
+  async function loadEvents(more: boolean): Promise<void> {
+    const h = s.history;
+    if (!h || h.old) return;
+    const seq = ++h.seq;
+    const last = h.events.length ? h.events[h.events.length - 1].id : null;
+    h.loading = true;
+    render();
+    try {
+      const res = await historyGet(h, eventsPath(h, more && last != null ? { before: last } : {}));
+      if (s.history !== h || seq !== h.seq) return;
+      const list: Loose[] = (res && res.events) || [];
+      h.events = more ? h.events.concat(list) : list;
+      const tail = h.events.length ? h.events[h.events.length - 1].id : null;
+      h.done = list.length < HISTORY_LIMIT || (res.oldest_id != null && tail != null && tail <= res.oldest_id);
+      h.error = '';
+    } catch (e) {
+      if (s.history !== h || seq !== h.seq) return;
+      if (eventsMissing(e)) {
+        h.old = true;
+        h.tab = 'inbox';
+        h.loading = false;
+        loadInbox();
+        return;
+      }
+      h.error = '读不到同步记录：' + collabErrMessage(e);
+    } finally {
+      if (s.history === h && seq === h.seq) { h.loading = false; render(); }
+    }
+  }
+  // 开着时每次实况心跳追新的（after= 最新的那条），插到最上面
+  async function followEvents(): Promise<void> {
+    const h = s.history;
+    if (!h || h.old || h.tab !== 'events' || h.loading || h.following || h.error) return;
+    const seq = h.seq;
+    const after = h.events.length ? h.events[0].id : 0;
+    h.following = true;
+    try {
+      const res = await historyGet(h, eventsPath(h, { after }));
+      if (s.history !== h || seq !== h.seq) return;
+      const newer: Loose[] = (res && res.events) || [];
+      if (newer.length) { h.events = mergeAfter(h.events, newer); render(); }
+    } catch (_) { /* 追新失败等下一次心跳 */ }
+    finally { h.following = false; }
+  }
+  async function loadInbox(): Promise<void> {
+    const h = s.history;
+    if (!h) return;
+    const seq = ++h.inboxSeq;
+    h.inboxLoading = true;
+    render();
+    try {
+      const res = await historyGet(h, inboxPath(h.inboxState));
+      if (s.history !== h || seq !== h.inboxSeq) return;
+      h.inbox = (res && res.items) || [];
+      h.inboxErr = '';
+    } catch (e) {
+      if (s.history !== h || seq !== h.inboxSeq) return;
+      h.inboxErr = '读不到收件箱：' + collabErrMessage(e);
+    } finally {
+      if (s.history === h && seq === h.inboxSeq) { h.inboxLoading = false; render(); }
+    }
+  }
+  // 「看后端日志」：换到那一台、那个站点，切到概览页看后端日志
+  function historyLogs(): void {
+    const h = s.history;
+    if (!h) return;
+    fleet.switchTarget(h.base, undefined, h.site || '');
+    useLogStore().focusLog('backend');
   }
   // 旧的 collabRetryMemberDead(memberKey)
   function retryMemberDead(memberKey: string): void {
@@ -1122,7 +1251,8 @@ export const useCollabStore = defineStore('collab', () => {
   // =========================================================================
   // 旧的 collabOnAct(act, el)。带 aria-disabled="true" 的按钮点了不算，由视图先拦掉（和旧实现一样）
   async function onAct(act: string, ctx: CollabActCtx = {}): Promise<void> {
-    const viewOnly = act === 'back-list' || act === 'view-list' || act === 'view-topo' || act === 'member-open' || act === 'topo-edge' || act === 'topo-node';
+    const viewOnly = act === 'back-list' || act === 'view-list' || act === 'view-topo' || act === 'member-open' || act === 'topo-edge' || act === 'topo-node'
+      || act === 'op-result-close' || (act.indexOf('history') === 0 && act !== 'history-retry');
     if (s.busy && !viewOnly) return;
     const projectKey = ctx.project || '';
     const memberKey = ctx.member || '';
@@ -1154,6 +1284,8 @@ export const useCollabStore = defineStore('collab', () => {
       secrets = null;
       s.memberOpen = '';
       s.topoSel = '';
+      s.history = null;
+      s.opResult = null;
       render();
       return;
     }
@@ -1243,6 +1375,34 @@ export const useCollabStore = defineStore('collab', () => {
       render();
       return;
     }
+    if (act === 'history') { openHistory(memberKey); return; }
+    if (act === 'history-close') { s.history = null; render(); return; }
+    if (act === 'history-logs') { historyLogs(); return; }
+    if (s.history && act.indexOf('history-') === 0) {
+      const h = s.history;
+      if (act === 'history-tab') {
+        const tab = ctx.step === 'inbox' ? 'inbox' : 'events';
+        if (tab === 'events' && h.old) return;
+        h.tab = tab;
+        render();
+        if (tab === 'inbox') loadInbox(); else loadEvents(false);
+        return;
+      }
+      if (act === 'history-group') { h.group = ctx.step || 'all'; loadEvents(false); return; }
+      if (act === 'history-more') { loadEvents(true); return; }
+      if (act === 'history-state') { h.inboxState = ctx.step || ''; loadInbox(); return; }
+      if (act === 'history-retry') {
+        await retryInbox(h.key, [ctx.inboxId || '']);
+        if (s.history === h) loadInbox();
+        return;
+      }
+    }
+    if (act === 'op-result-close') { s.opResult = null; render(); return; }
+    if (act === 'op-retry-failed') {
+      const r = s.opResult;
+      if (r && r.failed && r.failed.length) broadcast(r.act, r.failed.slice());
+      return;
+    }
     if (act === 'retry-inbox') { retryInbox(memberKey, [ctx.inboxId || '']); return; }
     if (act === 'retry-member-dead') { retryMemberDead(memberKey); return; }
     if (act === 'retry-selected') { retrySelected(); return; }
@@ -1272,6 +1432,12 @@ export const useCollabStore = defineStore('collab', () => {
   function onField(el: { field: string; member?: string; value: string; checked?: boolean }): void {
     const field = el.field;
     if (field === 'dissolve') { opSync(); return; }
+    if (field === 'history-dbnum' || field === 'history-peer') {
+      if (!s.history) return;
+      if (field === 'history-dbnum') s.history.dbnum = el.value; else s.history.peer = el.value;
+      loadEvents(false);
+      return;
+    }
     if (!s.draft) return;
     if (field === 'group-id' || field === 'port') { patchBrokerMsg(); return; }
     if (field === 'broker') { s.draft.brokerOrigin = el.value; patchMembersMeta(); return; }
@@ -1316,6 +1482,8 @@ export const useCollabStore = defineStore('collab', () => {
     const hidden = typeof document !== 'undefined' && !!document.hidden;
     const ms = livePollMs({ hidden: hidden, viewMode: s.viewMode, stage: s.stage, paused: s.livePaused });
     if (ms === 2000 && !s.busy) refreshLiveOnly();
+    // 打开着某一成员的同步记录：页面看得见就追新的（列表、拓扑都追）
+    if (!hidden && s.stage === 'status' && s.history) followEvents();
   }
   // 旧的 collabTick()：每 10 秒一次
   function tick(): void {
@@ -1346,6 +1514,7 @@ export const useCollabStore = defineStore('collab', () => {
     hasSecrets, openBucket, planFromDraft, statusPlan, summaryText, statusEntries, firewallText, opOkOn, reducedMotion,
     boot, enter, tick, liveTick, refreshEntry, refreshFleet, refreshStatus, refreshLiveOnly,
     goWizard, goStatus, next, startPrecheck, confirmDeploy, startDeploy, retryFrom, setView, toggleDoctor,
+    openHistory, loadEvents, loadInbox,
     rotate, broadcast, remove, dissolve, retryInbox, retryMemberDead, retrySelected, pushLocations, cover, copyFw,
     opOpenDissolve, opOpenRemove, opOpenRotate, opSync, opCancel, opOk, onAct, onField, onDb,
     // 只给用例用：小文件四步合成重放平时由刷新组状态时顺手调，旧单测是直接调它的

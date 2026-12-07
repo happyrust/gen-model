@@ -272,17 +272,42 @@ pub(crate) struct OperationImpactPartition {
 }
 
 /// 按 [`classify_operation_impact`] 把窗口内操作分区，并剔除已取消的净变更。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ModelPlanPolicy {
+    pub entry_drop_no_geometry: bool,
+    pub xgeometry_gate: bool,
+}
+
+impl ModelPlanPolicy {
+    pub(crate) fn from_options() -> Self {
+        Self {
+            entry_drop_no_geometry: crate::options::model_entry_drop_no_geometry(),
+            xgeometry_gate: crate::options::model_xgeometry_gate(),
+        }
+    }
+}
+
 pub(crate) fn partition_operation_impacts(
     range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
     details: &[NetChangeDetail],
+) -> OperationImpactPartition {
+    partition_operation_impacts_with_policy(
+        range_eles,
+        details,
+        crate::options::model_entry_drop_no_geometry(),
+    )
+}
+
+pub(crate) fn partition_operation_impacts_with_policy(
+    range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
+    details: &[NetChangeDetail],
+    entry_drop_no_geometry: bool,
 ) -> OperationImpactPartition {
     let mut regen_refnos = HashSet::new();
     let mut transform_refnos = HashSet::new();
     for op in range_eles.values().flatten() {
         // T2c 只剪模型分区输入；`details` 与后续 `design_refnos` 仍保留完整数据窗口。
-        if crate::options::model_entry_drop_no_geometry()
-            && noun_is_no_geometry_model_entry(&op.get_noun_type())
-        {
+        if entry_drop_no_geometry && noun_is_no_geometry_model_entry(&op.get_noun_type()) {
             continue;
         }
         match classify_operation_impact(op) {
@@ -841,6 +866,30 @@ pub(crate) async fn build_model_update_plan(
     db_type: &str,
     range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
 ) -> anyhow::Result<ModelUpdatePlan> {
+    build_model_update_plan_with_policy(
+        db,
+        db_option,
+        data_face,
+        dbnum,
+        end_sesno,
+        db_type,
+        range_eles,
+        ModelPlanPolicy::from_options(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_model_update_plan_with_policy(
+    db: &Surreal<Any>,
+    db_option: &DbOption,
+    data_face: crate::options::DataFace,
+    dbnum: u32,
+    end_sesno: i32,
+    db_type: &str,
+    range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
+    policy: ModelPlanPolicy,
+) -> anyhow::Result<ModelUpdatePlan> {
     if db_type == "CATA" {
         return Ok(build_cata_cascade_plan(
             dbnum, end_sesno, db_type, range_eles,
@@ -877,7 +926,11 @@ pub(crate) async fn build_model_update_plan(
             "dbnum={dbnum}: {folded} 个变更的 owner 已在本窗口内被删除，随父改判为删除，不再排更新"
         ));
     }
-    let mut partition = partition_operation_impacts(range_eles, &details);
+    let mut partition = partition_operation_impacts_with_policy(
+        range_eles,
+        &details,
+        policy.entry_drop_no_geometry,
+    );
     // issue #5：生成根从成员位置派生几何（BRAN/HANG 的隐含直管段）时，纯位姿变更也得
     // 整根重生成——便宜路径结构上算不出管段。必须排在 `mask_details_to_regen` 之前，
     let reroute = reroute_derived_geometry_units(db, &mut partition).await;
@@ -912,7 +965,7 @@ pub(crate) async fn build_model_update_plan(
         &gate_candidates,
     )
     .await?;
-    let (transform_refnos, deleted_refnos) = if crate::options::model_xgeometry_gate() {
+    let (transform_refnos, deleted_refnos) = if policy.xgeometry_gate {
         let gated = &rollup.xgeometry_gated;
         if !gated.is_empty() {
             baseline_warnings.push(format!(
@@ -1161,7 +1214,6 @@ mod tests {
     /// `no_generation`「跳过模型生成」，执行计划却会为它建 `Transform` 工作项）。
     #[test]
     fn partition_splits_pose_from_regen_and_respects_cancellation() {
-        let _gate_off = crate::options::ModelEntryDropNoGeometryOverride::set(false);
         let pose = aios_core::RefU64((1u64 << 32) | 11);
         let geom = aios_core::RefU64((1u64 << 32) | 12);
         let both = aios_core::RefU64((1u64 << 32) | 13);
@@ -1186,7 +1238,7 @@ mod tests {
             NetChangeDetail { refno: RefnoEnum::from(both), net: NetOp::Modified, model_affecting: true, },
             NetChangeDetail { refno: RefnoEnum::from(gone), net: NetOp::Cancelled, model_affecting: true, },
         ];
-        let partition = partition_operation_impacts(&range_eles, &details);
+        let partition = partition_operation_impacts_with_policy(&range_eles, &details, false);
         assert_eq!(
             partition.transform_refnos,
             HashSet::from([RefnoEnum::from(pose)]),
@@ -1206,13 +1258,11 @@ mod tests {
         let range_eles = BTreeMap::from([(42, vec![op])]);
         let details = vec![NetChangeDetail { refno: RefnoEnum::from(refno), net: NetOp::Modified, model_affecting: true, }];
         {
-            let _off = crate::options::ModelEntryDropNoGeometryOverride::set(false);
-            let partition = partition_operation_impacts(&range_eles, &details);
+            let partition = partition_operation_impacts_with_policy(&range_eles, &details, false);
             assert_eq!(partition.regen_refnos, HashSet::from([RefnoEnum::from(refno)]));
         }
         {
-            let _on = crate::options::ModelEntryDropNoGeometryOverride::set(true);
-            let partition = partition_operation_impacts(&range_eles, &details);
+            let partition = partition_operation_impacts_with_policy(&range_eles, &details, true);
             assert!(partition.regen_refnos.is_empty());
             assert!(partition.transform_refnos.is_empty());
         }
@@ -1266,10 +1316,10 @@ mod tests {
     fn the_reroute_runs_before_the_rollup_mask() {
         let source = include_str!("model_update_plan.rs");
         let body = source
-            .split_once("pub(crate) async fn build_model_update_plan(")
-            .expect("build_model_update_plan 必须存在").1;
+            .split_once("pub(crate) async fn build_model_update_plan_with_policy(")
+            .expect("build_model_update_plan_with_policy 必须存在").1;
         let partition_at = body
-            .find("partition_operation_impacts(range_eles, &details)")
+            .find("partition_operation_impacts_with_policy(")
             .expect("先分区");
         let reroute_at = body
             .find("reroute_derived_geometry_units(db, &mut partition)")
@@ -2027,9 +2077,10 @@ mod tests {
     async fn matrix_plan(
         db: &Surreal<surrealdb::engine::any::Any>,
         ops: Vec<EleOperationData>,
+        xgeometry_gate: bool,
     ) -> ModelUpdatePlan {
         let range_eles = BTreeMap::from([(42u32, ops)]);
-        build_model_update_plan(
+        build_model_update_plan_with_policy(
             db,
             &DbOption::default(),
             crate::options::data_face(),
@@ -2037,6 +2088,10 @@ mod tests {
             42,
             "DESI",
             &range_eles,
+            ModelPlanPolicy {
+                entry_drop_no_geometry: false,
+                xgeometry_gate,
+            },
         )
         .await
         .expect("matrix plan")
@@ -2080,8 +2135,7 @@ mod tests {
             ]
         };
         {
-            let _gate = crate::options::XgeometryGateOverride::set(true);
-            let work = work_items_of(&matrix_plan(&db, ops()).await);
+            let work = work_items_of(&matrix_plan(&db, ops(), true).await);
             assert!(
                 !work.contains(&(ModelWorkAction::Transform, xg_pose.to_pdms_str()))
                     && !work.contains(&(ModelWorkAction::DeleteCleanup, xg_del.to_pdms_str())),
@@ -2100,8 +2154,7 @@ mod tests {
             );
         }
         {
-            let _gate = crate::options::XgeometryGateOverride::set(false);
-            let work = work_items_of(&matrix_plan(&db, ops()).await);
+            let work = work_items_of(&matrix_plan(&db, ops(), false).await);
             assert!(
                 work.contains(&(ModelWorkAction::Transform, xg_pose.to_pdms_str()))
                     && work.contains(&(ModelWorkAction::DeleteCleanup, xg_del.to_pdms_str())),
@@ -2127,7 +2180,7 @@ mod tests {
             ops.push(matrix_modified_op(child, "NOZZ", "PARA"));
         }
 
-        let plan = matrix_plan(&db, ops).await;
+        let plan = matrix_plan(&db, ops, false).await;
         let work = work_items_of(&plan);
         let regen_roots: Vec<&(ModelWorkAction, String)> = work
             .iter()
@@ -2160,7 +2213,7 @@ mod tests {
 
         let mut scopes = Vec::new();
         for attr in ["HPOS", "TPOS", "BORE"] {
-            let plan = matrix_plan(&db, vec![matrix_modified_op(el, "ELBO", attr)]).await;
+            let plan = matrix_plan(&db, vec![matrix_modified_op(el, "ELBO", attr)], false).await;
             let roots: BTreeSet<String> = plan
                 .work_items
                 .iter()

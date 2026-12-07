@@ -17,6 +17,7 @@ http_api = [
     "dep:tower-http",
     "dep:toml_edit",
     "dep:aios-review",
+    "dep:e3d-draft",
 ]
 kv_mem = [
     "aios-database/kv_mem",
@@ -37,6 +38,7 @@ anyhow = { workspace = true }
 axum = { version = "0.8.9", features = ["ws", "multipart"], optional = true }
 chrono = { workspace = true }
 clap = { workspace = true }
+e3d-draft = { path = "../../../vendor/e3d-draft", default-features = false, optional = true }
 e3d-io = { path = "../../../vendor/e3d-io" }
 e3d-model = { path = "../../../vendor/e3d-model" }
 futures = { workspace = true }

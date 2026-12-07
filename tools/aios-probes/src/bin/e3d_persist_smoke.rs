@@ -217,7 +217,7 @@ async fn batched_persist(dbnum: u32) -> anyhow::Result<()> {
         .into_iter()
         .filter(|root| root.dbno() == dbnum)
         .collect::<Vec<_>>();
-    let rooms = model_db_adapter::frozen_room_calculator()?;
+    let rooms = aios_database::fast_model::room_edge_recompute::frozen_room_calculator()?;
     let started = Instant::now();
     let result = model_db_adapter::persist_roots_batched(
         model_db_adapter::PersistTarget::process(),

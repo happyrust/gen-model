@@ -1,0 +1,4791 @@
+{
+  "version": 1,
+  "generator": "scripts/e3d/increment_suite/tools/migrate_portable_batch2.py",
+  "probes": {
+    "world": "portable/probe_world.mac",
+    "residue": "portable/probe_residue.mac",
+    "catalogue": "portable/probe_catalogue.mac",
+    "uda": "portable/probe_uda.mac",
+    "stru": "portable/probe_stru.mac",
+    "supp": "portable/probe_supp.mac",
+    "cable": "portable/probe_cable.mac",
+    "local_attrs": "portable/probe_local_attrs.mac"
+  },
+  "summary": {
+    "total_cases": 185,
+    "batch_2a": 31,
+    "batch_2b": 7,
+    "batch_3a_nk": 8,
+    "batch_w1_t3_core": 23,
+    "batch_w1_t3_uda": 3,
+    "batch_w1_t4_t5": 15,
+    "batch_w1_t5_core": 9,
+    "batch_w2_pipe_core": 10,
+    "batch_w2_t3_pipe": 14,
+    "batch_w2_t3_uda": 2,
+    "batch_w2_pipeconn": 3,
+    "batch_w3_cable": 2,
+    "batch_w3_support": 16,
+    "batch_w3_pjoi": 9,
+    "batch_w3_t5_stru": 4,
+    "batch_w3_t5_cmpf": 4,
+    "batch_w3_joint2": 16,
+    "batch_w4_dual_db": 7,
+    "batch_4a_proto": 2,
+    "tier_a": 23,
+    "tier_b": 2,
+    "tier_c": 160
+  },
+  "cases": [
+    {
+      "id": "A02-box-add",
+      "legacy_id": "A02-box-add",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/create_box_apply.mac",
+      "restore": "portable/cases/create_box_restore.mac",
+      "legs": [
+        "portable/cases/create_box_apply.mac",
+        "portable/cases/create_box_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-A2",
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "A02-subtree-add",
+      "legacy_id": "A02-subtree-add",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/create_subtree_apply.mac",
+      "restore": "portable/cases/create_subtree_restore.mac",
+      "legs": [
+        "portable/cases/create_subtree_apply.mac",
+        "portable/cases/create_subtree_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-8000-Z",
+        "{{RUN_PREFIX}}-BOX-NEW1",
+        "{{RUN_PREFIX}}-BOX-NEW2",
+        "{{RUN_PREFIX}}-EQ-NEW"
+      ]
+    },
+    {
+      "id": "A02-equi-copy",
+      "legacy_id": "A02-equi-copy",
+      "batch": "2b",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/create_equi_copy_apply.mac",
+      "restore": "portable/cases/create_equi_copy_restore.mac",
+      "legs": [
+        "portable/cases/create_equi_copy_apply.mac",
+        "portable/cases/create_equi_copy_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-8000-Z",
+        "{{RUN_PREFIX}}-EQ-COPY",
+        "{{RUN_PREFIX}}-EQ-NOZ"
+      ]
+    },
+    {
+      "id": "A01-bran-copy",
+      "legacy_id": "A01-bran-copy",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/create_bran_copy_apply.mac",
+      "restore": "portable/cases/create_bran_copy_restore.mac",
+      "legs": [
+        "portable/cases/create_bran_copy_apply.mac",
+        "portable/cases/connect_bran_reparent_apply.mac",
+        "portable/cases/connect_bran_reparent_restore.mac",
+        "portable/cases/create_bran_copy_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BRAN-NEW",
+        "{{RUN_PREFIX}}-BRAN-S",
+        "{{RUN_PREFIX}}-BRAN-S-M",
+        "{{RUN_PREFIX}}-BRAN-S-M1",
+        "{{RUN_PREFIX}}-BRAN-S-M2",
+        "{{RUN_PREFIX}}-BRAN-S-M3",
+        "{{RUN_PREFIX}}-BRAN-S-M4",
+        "{{RUN_PREFIX}}-BRAN-S-M5",
+        "{{RUN_PREFIX}}-BRAN-S-M6",
+        "{{RUN_PREFIX}}-BRAN-S-M7",
+        "{{RUN_PREFIX}}-BRAN-S-M8",
+        "{{RUN_PREFIX}}-BRAN-S-M9",
+        "{{RUN_PREFIX}}-PIPE-P"
+      ],
+      "setup": "portable/cases/pipe_setup_w2_8000.mac"
+    },
+    {
+      "id": "F03-cross-db-copy",
+      "legacy_id": "F03-cross-db-copy",
+      "batch": "w4-dual-db",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "dual_db"
+      ],
+      "apply": "portable/cases/create_cross_db_copy_apply.mac@both",
+      "restore": "portable/cases/create_cross_db_copy_restore.mac@both",
+      "legs": [
+        "portable/cases/create_cross_db_copy_apply.mac@both",
+        "portable/cases/create_cross_db_copy_restore.mac@both"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-7998",
+        "{{RUN_PREFIX}}-7998-EQ",
+        "{{RUN_PREFIX}}-7998-Z",
+        "{{RUN_PREFIX}}-W4-DB1-Z",
+        "{{RUN_PREFIX}}-W4-DB2",
+        "{{RUN_PREFIX}}-W4-DB2-Z",
+        "{{RUN_PREFIX}}-W4-EQ-A",
+        "{{RUN_PREFIX}}-W4-EQ-X"
+      ],
+      "setup": "portable/cases/w4_dual_db_setup_base.mac@both",
+      "export_root": [
+        "{{RUN_PREFIX}}-W4-DB1",
+        "{{RUN_PREFIX}}-W4-DB2"
+      ]
+    },
+    {
+      "id": "A01-delete-box",
+      "legacy_id": "A01-delete-box",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/delete_box_apply.mac",
+      "restore": "portable/cases/delete_box_restore.mac",
+      "legs": [
+        "portable/cases/delete_box_apply.mac",
+        "portable/cases/delete_box_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-A1",
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "A01-delete-keep",
+      "legacy_id": "A01-delete-keep",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/delete_container_keep_child_apply.mac",
+      "restore": "portable/cases/delete_container_keep_child_restore.mac",
+      "legs": [
+        "portable/cases/delete_container_keep_child_apply.mac",
+        "portable/cases/delete_container_keep_child_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-8000-Z",
+        "{{RUN_PREFIX}}-BOX-A1",
+        "{{RUN_PREFIX}}-EQ-A",
+        "{{RUN_PREFIX}}-EQ-B"
+      ]
+    },
+    {
+      "id": "A01-recreate-same",
+      "legacy_id": "A01-recreate-same",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/delete_recreate_same_name_apply.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/delete_recreate_same_name_apply.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-A1",
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "A01-child-parent",
+      "legacy_id": "A01-child-parent",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/delete_child_then_parent_1_apply.mac",
+      "restore": "portable/cases/delete_child_then_parent_restore.mac",
+      "legs": [
+        "portable/cases/delete_child_then_parent_1_apply.mac",
+        "portable/cases/delete_child_then_parent_2_apply.mac",
+        "portable/cases/delete_child_then_parent_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-8000-Z",
+        "{{RUN_PREFIX}}-BOX-A1",
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "A07-rename",
+      "legacy_id": "A07-rename",
+      "batch": "2a",
+      "tier": "B",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/attr_rename_apply.mac",
+      "restore": "portable/cases/attr_rename_restore.mac",
+      "legs": [
+        "portable/cases/attr_rename_apply.mac",
+        "portable/cases/attr_rename_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-B",
+        "{{RUN_PREFIX}}-EQ-B-RENAMED"
+      ]
+    },
+    {
+      "id": "A07-desc",
+      "legacy_id": "A07-desc",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/attr_desc_apply.mac",
+      "restore": "portable/cases/attr_desc_restore.mac",
+      "legs": [
+        "portable/cases/attr_desc_apply.mac",
+        "portable/cases/attr_desc_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "A07-owner",
+      "legacy_id": "A07-owner",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/attr_owner_apply.mac",
+      "restore": "portable/cases/attr_owner_restore.mac",
+      "legs": [
+        "portable/cases/attr_owner_apply.mac",
+        "portable/cases/attr_owner_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-A1",
+        "{{RUN_PREFIX}}-EQ-A",
+        "{{RUN_PREFIX}}-EQ-B"
+      ]
+    },
+    {
+      "id": "C01-move",
+      "legacy_id": "C01-move",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/xform_move_apply.mac",
+      "restore": "portable/cases/xform_move_restore.mac",
+      "legs": [
+        "portable/cases/xform_move_apply.mac",
+        "portable/cases/xform_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "C01-rot-u",
+      "legacy_id": "C01-rot-u",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/xform_rot_u_apply.mac",
+      "restore": "portable/cases/xform_rot_u_restore.mac",
+      "legs": [
+        "portable/cases/xform_rot_u_apply.mac",
+        "portable/cases/xform_rot_u_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "C01-rot-e",
+      "legacy_id": "C01-rot-e",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/xform_rot_e_apply.mac",
+      "restore": "portable/cases/xform_rot_e_restore.mac",
+      "legs": [
+        "portable/cases/xform_rot_e_apply.mac",
+        "portable/cases/xform_rot_e_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "C01-rot-n",
+      "legacy_id": "C01-rot-n",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/xform_rot_n_apply.mac",
+      "restore": "portable/cases/xform_rot_n_restore.mac",
+      "legs": [
+        "portable/cases/xform_rot_n_apply.mac",
+        "portable/cases/xform_rot_n_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "C01-compound",
+      "legacy_id": "C01-compound",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/xform_compound_apply.mac",
+      "restore": "portable/cases/xform_compound_restore.mac",
+      "legs": [
+        "portable/cases/xform_compound_apply.mac",
+        "portable/cases/xform_compound_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "C06-noz-move",
+      "legacy_id": "C06-noz-move",
+      "batch": "2b",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/xform_noz_move_apply.mac",
+      "restore": "portable/cases/xform_noz_move_restore.mac",
+      "legs": [
+        "portable/cases/xform_noz_move_apply.mac",
+        "portable/cases/xform_noz_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-NOZ"
+      ]
+    },
+    {
+      "id": "B01-resize",
+      "legacy_id": "B01-resize",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/geom_resize_apply.mac",
+      "restore": "portable/cases/geom_resize_restore.mac",
+      "legs": [
+        "portable/cases/geom_resize_apply.mac",
+        "portable/cases/geom_resize_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-A1"
+      ]
+    },
+    {
+      "id": "B01-cyli-size",
+      "legacy_id": "B01-cyli-size",
+      "batch": "2b",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/geom_cyli_size_apply.mac",
+      "restore": "portable/cases/geom_cyli_size_restore.mac",
+      "legs": [
+        "portable/cases/geom_cyli_size_apply.mac",
+        "portable/cases/geom_cyli_size_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-CYLI-1"
+      ]
+    },
+    {
+      "id": "B02-nbox-resize",
+      "legacy_id": "B02-nbox-resize",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/geom_nbox_resize_apply.mac",
+      "restore": "portable/cases/geom_nbox_resize_restore.mac",
+      "legs": [
+        "portable/cases/geom_nbox_resize_apply.mac",
+        "portable/cases/geom_nbox_resize_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-NBOX-N1"
+      ]
+    },
+    {
+      "id": "B02-nbox-add",
+      "legacy_id": "B02-nbox-add",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/geom_nbox_add_apply.mac",
+      "restore": "portable/cases/geom_nbox_add_restore.mac",
+      "legs": [
+        "portable/cases/geom_nbox_add_apply.mac",
+        "portable/cases/geom_nbox_add_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-N",
+        "{{RUN_PREFIX}}-NBOX-N2"
+      ]
+    },
+    {
+      "id": "B02-nbox-move",
+      "legacy_id": "B02-nbox-move",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/geom_nbox_move_apply.mac",
+      "restore": "portable/cases/geom_nbox_move_restore.mac",
+      "legs": [
+        "portable/cases/geom_nbox_move_apply.mac",
+        "portable/cases/geom_nbox_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-NBOX-N1"
+      ]
+    },
+    {
+      "id": "A01-bran-add-member",
+      "legacy_id": "A01-bran-add-member",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/connect_bran_add_member_apply.mac",
+      "restore": "portable/cases/connect_bran_add_member_restore.mac",
+      "legs": [
+        "portable/cases/connect_bran_add_member_apply.mac",
+        "portable/cases/connect_bran_add_member_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BRAN-S",
+        "{{RUN_PREFIX}}-FTUB-NEW"
+      ],
+      "setup": "portable/cases/pipe_setup_w2_8000.mac"
+    },
+    {
+      "id": "A01-bran-del-member",
+      "legacy_id": "A01-bran-del-member",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/connect_bran_del_member_apply.mac",
+      "restore": "portable/cases/connect_bran_del_member_restore.mac",
+      "legs": [
+        "portable/cases/connect_bran_del_member_apply.mac",
+        "portable/cases/connect_bran_del_member_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BRAN-S",
+        "{{RUN_PREFIX}}-BRAN-S-M1",
+        "{{RUN_PREFIX}}-BRAN-S-M2",
+        "{{RUN_PREFIX}}-BRAN-S-M3",
+        "{{RUN_PREFIX}}-BRAN-S-M4",
+        "{{RUN_PREFIX}}-BRAN-S-M5",
+        "{{RUN_PREFIX}}-BRAN-S-M6",
+        "{{RUN_PREFIX}}-BRAN-S-M7",
+        "{{RUN_PREFIX}}-BRAN-S-M8",
+        "{{RUN_PREFIX}}-BRAN-S-M9",
+        "{{RUN_PREFIX}}-PIPE-P"
+      ],
+      "setup": "portable/cases/pipe_setup_w2_8000.mac"
+    },
+    {
+      "id": "A01-bran-reparent",
+      "legacy_id": "A01-bran-reparent",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/connect_bran_reparent_apply.mac",
+      "restore": "portable/cases/connect_bran_reparent_restore.mac",
+      "legs": [
+        "portable/cases/create_bran_copy_apply.mac",
+        "portable/cases/connect_bran_reparent_apply.mac",
+        "portable/cases/connect_bran_reparent_restore.mac",
+        "portable/cases/create_bran_copy_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BRAN-NEW",
+        "{{RUN_PREFIX}}-BRAN-S",
+        "{{RUN_PREFIX}}-BRAN-S-M",
+        "{{RUN_PREFIX}}-BRAN-S-M1",
+        "{{RUN_PREFIX}}-BRAN-S-M2",
+        "{{RUN_PREFIX}}-BRAN-S-M3",
+        "{{RUN_PREFIX}}-BRAN-S-M4",
+        "{{RUN_PREFIX}}-BRAN-S-M5",
+        "{{RUN_PREFIX}}-BRAN-S-M6",
+        "{{RUN_PREFIX}}-BRAN-S-M7",
+        "{{RUN_PREFIX}}-BRAN-S-M8",
+        "{{RUN_PREFIX}}-BRAN-S-M9",
+        "{{RUN_PREFIX}}-PIPE-P"
+      ],
+      "setup": "portable/cases/pipe_setup_w2_8000.mac"
+    },
+    {
+      "id": "C06-nozz-move",
+      "legacy_id": "C06-nozz-move",
+      "batch": "2b",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/connect_nozz_move_apply.mac",
+      "restore": "portable/cases/connect_nozz_move_restore.mac",
+      "legs": [
+        "portable/cases/connect_nozz_move_apply.mac",
+        "portable/cases/connect_nozz_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-NOZ",
+        "{{RUN_PREFIX}}-NOZZ-1"
+      ]
+    },
+    {
+      "id": "C05-pipe-whole",
+      "legacy_id": "C05-pipe-whole",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/pipe_whole_move_apply.mac",
+      "restore": "portable/cases/pipe_whole_move_restore.mac",
+      "legs": [
+        "portable/cases/pipe_whole_move_apply.mac",
+        "portable/cases/pipe_whole_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-PIPE-P"
+      ],
+      "setup": "portable/cases/pipe_setup_w2_8000.mac"
+    },
+    {
+      "id": "A01-bran-hpos",
+      "legacy_id": "A01-bran-hpos",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/pipe_bran_hpos_apply.mac",
+      "restore": "portable/cases/pipe_bran_hpos_restore.mac",
+      "legs": [
+        "portable/cases/pipe_bran_hpos_apply.mac",
+        "portable/cases/pipe_bran_hpos_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BRAN-S"
+      ],
+      "setup": "portable/cases/pipe_setup_w2_8000.mac"
+    },
+    {
+      "id": "G01-room-member",
+      "legacy_id": "G01-room-member",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_attr_room",
+      "requires": [],
+      "apply": "portable/cases/room_member_move_apply.mac",
+      "restore": "portable/cases/room_member_move_restore.mac",
+      "legs": [
+        "portable/cases/room_member_move_apply.mac",
+        "portable/cases/room_member_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-RM"
+      ]
+    },
+    {
+      "id": "G02-pane-move",
+      "legacy_id": "G02-pane-move",
+      "batch": "2b",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_attr_room",
+      "requires": [],
+      "apply": "portable/cases/room_pane_move_apply.mac",
+      "restore": "portable/cases/room_pane_move_restore.mac",
+      "legs": [
+        "portable/cases/room_pane_move_apply.mac",
+        "portable/cases/room_pane_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-RM-R201-P1"
+      ]
+    },
+    {
+      "id": "G03-pave-move",
+      "legacy_id": "G03-pave-move",
+      "batch": "2b",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_attr_room",
+      "requires": [],
+      "apply": "portable/cases/room_pave_move_apply.mac",
+      "restore": "portable/cases/room_pave_move_restore.mac",
+      "legs": [
+        "portable/cases/room_pave_move_apply.mac",
+        "portable/cases/room_pave_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-RM-R201-P1",
+        "{{RUN_PREFIX}}-RM-R201-P1-V1",
+        "{{RUN_PREFIX}}-RM-R201-P1-V2",
+        "{{RUN_PREFIX}}-RM-R201-P1-V3",
+        "{{RUN_PREFIX}}-RM-R201-P1-V4"
+      ]
+    },
+    {
+      "id": "G04-frmw-rename",
+      "legacy_id": "G04-frmw-rename",
+      "batch": "2b",
+      "tier": "B",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_attr_room",
+      "requires": [],
+      "apply": "portable/cases/room_frmw_rename_apply.mac",
+      "restore": "portable/cases/room_frmw_rename_restore.mac",
+      "legs": [
+        "portable/cases/room_frmw_rename_apply.mac",
+        "portable/cases/room_frmw_rename_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-NOT-A-ROOM",
+        "{{RUN_PREFIX}}-RM-R201"
+      ]
+    },
+    {
+      "id": "G05-sibling-sube-delete",
+      "legacy_id": "G05-sibling-sube-delete",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_attr_room",
+      "requires": [],
+      "apply": "portable/cases/room_sibling_sube_apply.mac",
+      "restore": "portable/cases/room_sibling_sube_restore.mac",
+      "legs": [
+        "portable/cases/room_sibling_sube_apply.mac",
+        "portable/cases/room_sibling_sube_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-RM",
+        "{{RUN_PREFIX}}-RM-SBOX-A",
+        "{{RUN_PREFIX}}-RM-SBOX-B",
+        "{{RUN_PREFIX}}-RM-SUBE-A",
+        "{{RUN_PREFIX}}-RM-SUBE-B"
+      ]
+    },
+    {
+      "id": "G06-sibling-frmw-delete",
+      "legacy_id": "G06-sibling-frmw-delete",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_attr_room",
+      "requires": [],
+      "apply": "portable/cases/room_sibling_frmw_apply.mac",
+      "restore": "portable/cases/room_sibling_frmw_restore.mac",
+      "legs": [
+        "portable/cases/room_sibling_frmw_apply.mac",
+        "portable/cases/room_sibling_frmw_restore.mac",
+        "portable/cases/room_sibling_frmw_teardown.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-ROOM-STRU",
+        "{{RUN_PREFIX}}-SIB-FA",
+        "{{RUN_PREFIX}}-SIB-FB",
+        "{{RUN_PREFIX}}-SIB-PA",
+        "{{RUN_PREFIX}}-SIB-PA-PL",
+        "{{RUN_PREFIX}}-SIB-PA-V1",
+        "{{RUN_PREFIX}}-SIB-PA-V2",
+        "{{RUN_PREFIX}}-SIB-PA-V3",
+        "{{RUN_PREFIX}}-SIB-PA-V4",
+        "{{RUN_PREFIX}}-SIB-PB",
+        "{{RUN_PREFIX}}-SIB-PB-PL",
+        "{{RUN_PREFIX}}-SIB-PB-V1",
+        "{{RUN_PREFIX}}-SIB-PB-V2",
+        "{{RUN_PREFIX}}-SIB-PB-V3",
+        "{{RUN_PREFIX}}-SIB-PB-V4",
+        "{{RUN_PREFIX}}-SIB-STRU"
+      ]
+    },
+    {
+      "id": "A01-compound-rename",
+      "legacy_id": "A01-compound-rename",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/compound_rename_move_add_apply.mac",
+      "restore": "portable/cases/compound_rename_move_add_restore.mac",
+      "legs": [
+        "portable/cases/compound_rename_move_add_apply.mac",
+        "portable/cases/compound_rename_move_add_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-A3",
+        "{{RUN_PREFIX}}-EQ-A",
+        "{{RUN_PREFIX}}-EQ-A-V2"
+      ]
+    },
+    {
+      "id": "A01-two-roots",
+      "legacy_id": "A01-two-roots",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/compound_two_roots_apply.mac",
+      "restore": "portable/cases/compound_two_roots_restore.mac",
+      "legs": [
+        "portable/cases/compound_two_roots_apply.mac",
+        "portable/cases/compound_two_roots_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-A",
+        "{{RUN_PREFIX}}-EQ-NBX"
+      ]
+    },
+    {
+      "id": "H03-companion-move",
+      "legacy_id": "H03-companion-move",
+      "batch": "w4-dual-db",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "dual_db"
+      ],
+      "apply": "portable/cases/h03_move_apply.mac@secondary",
+      "restore": "portable/cases/h03_move_restore.mac@secondary",
+      "legs": [
+        "portable/cases/h03_move_apply.mac@secondary",
+        "portable/cases/h03_move_restore.mac@secondary"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W4-EQ-H03"
+      ],
+      "setup": "portable/cases/w4_dual_db_setup_base.mac@both",
+      "export_root": [
+        "{{RUN_PREFIX}}-W4-DB1",
+        "{{RUN_PREFIX}}-W4-DB2"
+      ]
+    },
+    {
+      "id": "E04-spre-swap",
+      "legacy_id": "E04-spre-swap",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo_swap"
+      ],
+      "apply": "portable/cases/pipe_spre_swap_apply.mac",
+      "restore": "portable/cases/pipe_spre_swap_restore.mac",
+      "legs": [
+        "portable/cases/pipe_spre_swap_apply.mac",
+        "portable/cases/pipe_spre_swap_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BRAN-S-M2"
+      ],
+      "setup": "portable/cases/pipe_setup_w2_8000.mac"
+    },
+    {
+      "id": "D06-zone-move",
+      "legacy_id": "D06-zone-move",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/xform_zone_move_apply.mac",
+      "restore": "portable/cases/xform_zone_move_restore.mac",
+      "legs": [
+        "portable/cases/xform_zone_move_apply.mac",
+        "portable/cases/xform_zone_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-MV1",
+        "{{RUN_PREFIX}}-BOX-MV2",
+        "{{RUN_PREFIX}}-ZONE-MV"
+      ]
+    },
+    {
+      "id": "A02-box-pos",
+      "legacy_id": "A02-box-pos",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/geom_box_pos_apply.mac",
+      "restore": "portable/cases/geom_box_pos_restore.mac",
+      "legs": [
+        "portable/cases/geom_box_pos_apply.mac",
+        "portable/cases/geom_box_pos_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-PRIM",
+        "{{RUN_PREFIX}}-EQ-PRIM"
+      ]
+    },
+    {
+      "id": "A09-pos-same",
+      "legacy_id": "A09-pos-same",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "unchanged",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/xform_pos_same_apply.mac",
+      "restore": "portable/cases/xform_pos_same_restore.mac",
+      "legs": [
+        "portable/cases/xform_pos_same_apply.mac",
+        "portable/cases/xform_pos_same_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-SAME"
+      ]
+    },
+    {
+      "id": "A09-xlen-same",
+      "legacy_id": "A09-xlen-same",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "unchanged",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/geom_xlen_same_apply.mac",
+      "restore": "portable/cases/geom_xlen_same_restore.mac",
+      "legs": [
+        "portable/cases/geom_xlen_same_apply.mac",
+        "portable/cases/geom_xlen_same_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-A1"
+      ]
+    },
+    {
+      "id": "A02-pose-reparent",
+      "legacy_id": "A02-pose-reparent",
+      "batch": "2a",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/attr_pose_reparent_apply.mac",
+      "restore": "portable/cases/attr_pose_reparent_restore.mac",
+      "legs": [
+        "portable/cases/attr_pose_reparent_apply.mac",
+        "portable/cases/attr_pose_reparent_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-POSE",
+        "{{RUN_PREFIX}}-EQ-PA",
+        "{{RUN_PREFIX}}-EQ-PB"
+      ]
+    },
+    {
+      "id": "A09-desc-same",
+      "legacy_id": "A09-desc-same",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "unchanged",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/attr_desc_same_apply.mac",
+      "restore": "portable/cases/attr_desc_same_restore.mac",
+      "legs": [
+        "portable/cases/attr_desc_same_apply.mac",
+        "portable/cases/attr_desc_same_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-DESC"
+      ]
+    },
+    {
+      "id": "A09-spre-same",
+      "legacy_id": "A09-spre-same",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "unchanged",
+      "oracle": "attr_only",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/pipe_spre_same_apply.mac",
+      "restore": "portable/cases/pipe_spre_same_restore.mac",
+      "legs": [
+        "portable/cases/pipe_spre_same_apply.mac",
+        "portable/cases/pipe_spre_same_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BRAN-S-M2"
+      ],
+      "setup": "portable/cases/pipe_setup_w2_8000.mac",
+      "allow_noop_savework": true
+    },
+    {
+      "id": "D06-zone-ori",
+      "legacy_id": "D06-zone-ori",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/xform_zone_ori_apply.mac",
+      "restore": "portable/cases/xform_zone_ori_restore.mac",
+      "legs": [
+        "portable/cases/xform_zone_ori_apply.mac",
+        "portable/cases/xform_zone_ori_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-MV1",
+        "{{RUN_PREFIX}}-BOX-MV2",
+        "{{RUN_PREFIX}}-ZONE-MV"
+      ]
+    },
+    {
+      "id": "A09-ori-same",
+      "legacy_id": "A09-ori-same",
+      "batch": "2a",
+      "tier": "A",
+      "auto_restore_eligible": true,
+      "expected_net": "unchanged",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/xform_ori_same_apply.mac",
+      "restore": "portable/cases/xform_ori_same_restore.mac",
+      "legs": [
+        "portable/cases/xform_ori_same_apply.mac",
+        "portable/cases/xform_ori_same_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-POSE",
+        "{{RUN_PREFIX}}-EQ-PA"
+      ]
+    },
+    {
+      "id": "S4-nk-box-recreate-resized",
+      "legacy_id": "S4-nk-box-recreate-resized",
+      "batch": "3a-nk",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/name_keyed_box_recreate_resized_apply.mac",
+      "restore": "portable/cases/name_keyed_box_recreate_resized_restore.mac",
+      "legs": [
+        "portable/cases/name_keyed_box_recreate_resized_apply.mac",
+        "portable/cases/name_keyed_box_recreate_resized_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-BOX-A1",
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "S3-nk-eqb-recreate-renamed",
+      "legacy_id": "S3-nk-eqb-recreate-renamed",
+      "batch": "3a-nk",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/name_keyed_eqb_recreate_renamed_apply.mac",
+      "restore": "portable/cases/name_keyed_eqb_recreate_renamed_restore.mac",
+      "legs": [
+        "portable/cases/name_keyed_eqb_recreate_renamed_apply.mac",
+        "portable/cases/name_keyed_eqb_recreate_renamed_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-8000-Z",
+        "{{RUN_PREFIX}}-EQ-B",
+        "{{RUN_PREFIX}}-EQ-B2"
+      ]
+    },
+    {
+      "id": "A1-nk-eqa-func",
+      "legacy_id": "A1-nk-eqa-func",
+      "batch": "3a-nk",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/name_keyed_eqa_func_apply.mac",
+      "restore": "portable/cases/name_keyed_eqa_func_restore.mac",
+      "legs": [
+        "portable/cases/name_keyed_eqa_func_apply.mac",
+        "portable/cases/name_keyed_eqa_func_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "A4-nk-eqcopy-unnamed-edit",
+      "legacy_id": "A4-nk-eqcopy-unnamed-edit",
+      "batch": "3a-nk",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/create_equi_copy_apply.mac",
+      "restore": "portable/cases/create_equi_copy_restore.mac",
+      "legs": [
+        "portable/cases/create_equi_copy_apply.mac",
+        "portable/cases/name_keyed_eqcopy_unnamed_edit_apply.mac",
+        "portable/cases/create_equi_copy_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-8000-Z",
+        "{{RUN_PREFIX}}-EQ-COPY",
+        "{{RUN_PREFIX}}-EQ-NOZ"
+      ]
+    },
+    {
+      "id": "S1-nk-equi-unnamed-new",
+      "legacy_id": "S1-nk-equi-unnamed-new",
+      "batch": "3a-nk",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/name_keyed_equi_unnamed_new_apply.mac",
+      "restore": "portable/cases/name_keyed_equi_unnamed_new_restore.mac",
+      "legs": [
+        "portable/cases/name_keyed_equi_unnamed_new_apply.mac",
+        "portable/cases/name_keyed_equi_unnamed_new_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-8000-Z"
+      ]
+    },
+    {
+      "id": "S1-nk-copyof-box",
+      "legacy_id": "S1-nk-copyof-box",
+      "batch": "3a-nk",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/name_keyed_copyof_box_1_apply.mac",
+      "restore": "portable/cases/name_keyed_copyof_box_restore.mac",
+      "legs": [
+        "portable/cases/name_keyed_copyof_box_1_apply.mac",
+        "portable/cases/name_keyed_copyof_box_2_apply.mac",
+        "portable/cases/name_keyed_copyof_box_restore.mac"
+      ],
+      "target_elements": [
+        "/Copy-of-{{RUN_PREFIX_STEM}}-BOX-A1",
+        "{{RUN_PREFIX}}-BOX-A1",
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    },
+    {
+      "id": "S1-nk-copyof-equi",
+      "legacy_id": "S1-nk-copyof-equi",
+      "batch": "3a-nk",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/name_keyed_copyof_equi_apply.mac",
+      "restore": "portable/cases/name_keyed_copyof_equi_restore.mac",
+      "legs": [
+        "portable/cases/name_keyed_copyof_equi_apply.mac",
+        "portable/cases/name_keyed_copyof_equi_restore.mac"
+      ],
+      "target_elements": [
+        "/Copy-of-{{RUN_PREFIX_STEM}}-EQ-B",
+        "{{RUN_PREFIX}}-8000-Z"
+      ]
+    },
+    {
+      "id": "S3-nk-eqb-recreate-moved",
+      "legacy_id": "S3-nk-eqb-recreate-moved",
+      "batch": "3a-nk",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/name_keyed_eqb_recreate_moved_apply.mac",
+      "restore": "portable/cases/name_keyed_eqb_recreate_moved_restore.mac",
+      "legs": [
+        "portable/cases/name_keyed_eqb_recreate_moved_apply.mac",
+        "portable/cases/name_keyed_eqb_recreate_moved_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-8000-Z",
+        "{{RUN_PREFIX}}-EQ-B"
+      ]
+    },
+    {
+      "id": "S4-unnamed-recreate",
+      "legacy_id": "S4-unnamed-recreate",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_unnamed_recreate.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/ident_unnamed_recreate.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-U0",
+        "{{RUN_PREFIX}}-T3-EQ-U"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A4-unnamed-attr",
+      "legacy_id": "A4-unnamed-attr",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_unnamed_attr_apply.mac",
+      "restore": "portable/cases/ident_unnamed_attr_restore.mac",
+      "legs": [
+        "portable/cases/ident_unnamed_attr_apply.mac",
+        "portable/cases/ident_unnamed_attr_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-U"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S6-unnamed-add",
+      "legacy_id": "S6-unnamed-add",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_unnamed_add_apply.mac",
+      "restore": "portable/cases/ident_unnamed_add_restore.mac",
+      "legs": [
+        "portable/cases/ident_unnamed_add_apply.mac",
+        "portable/cases/ident_unnamed_add_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-U"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A4-unnamed-unit",
+      "legacy_id": "A4-unnamed-unit",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_unnamed_unit_apply.mac",
+      "restore": "portable/cases/ident_unnamed_unit_restore.mac",
+      "legs": [
+        "portable/cases/ident_unnamed_unit_apply.mac",
+        "portable/cases/ident_unnamed_unit_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-NN"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S1-copyof-unit",
+      "legacy_id": "S1-copyof-unit",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_copyof_unit_1_apply.mac",
+      "restore": "portable/cases/ident_copyof_unit_restore.mac",
+      "legs": [
+        "portable/cases/ident_copyof_unit_1_apply.mac",
+        "portable/cases/ident_copyof_unit_2_apply.mac",
+        "portable/cases/ident_copyof_unit_restore.mac"
+      ],
+      "target_elements": [
+        "/Copy-of-{{RUN_PREFIX_STEM}}-T3-BOX-CP1",
+        "/Copy-of-{{RUN_PREFIX_STEM}}-T3-EQ-CP",
+        "{{RUN_PREFIX}}-T3-Copy-of-BOX",
+        "{{RUN_PREFIX}}-T3-Copy-of-EQ",
+        "{{RUN_PREFIX}}-T3-EQ-CP",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "W3-save-nochange",
+      "legacy_id": "W3-save-nochange",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "unchanged",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/window_save_nochange.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/window_save_nochange.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-M"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3",
+      "allow_noop_savework": true
+    },
+    {
+      "id": "A1-meta-only",
+      "legacy_id": "A1-meta-only",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/window_meta_only_apply.mac",
+      "restore": "portable/cases/window_meta_only_restore.mac",
+      "legs": [
+        "portable/cases/window_meta_only_apply.mac",
+        "portable/cases/window_meta_only_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-M"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A4-attr-roundtrip",
+      "legacy_id": "A4-attr-roundtrip",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/window_attr_roundtrip_apply.mac",
+      "restore": "portable/cases/window_attr_roundtrip_restore.mac",
+      "legs": [
+        "portable/cases/window_attr_roundtrip_apply.mac",
+        "portable/cases/window_attr_roundtrip_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-M1"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "W1-create-delete-unit",
+      "legacy_id": "W1-create-delete-unit",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "unchanged",
+      "oracle": "attr_only",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/window_create_delete_same_window.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/window_create_delete_same_window.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-TMP",
+        "{{RUN_PREFIX}}-T3-EQ-TMP",
+        "{{RUN_PREFIX}}-T3-PIPE",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3",
+      "allow_noop_savework": true
+    },
+    {
+      "id": "W1-two-saves-one-session",
+      "legacy_id": "W1-two-saves-one-session",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/window_two_saves_apply.mac",
+      "restore": "portable/cases/window_two_saves_restore.mac",
+      "legs": [
+        "portable/cases/window_two_saves_apply.mac",
+        "portable/cases/window_two_saves_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-SV1",
+        "{{RUN_PREFIX}}-T3-BOX-SV2",
+        "{{RUN_PREFIX}}-T3-EQ-SUB",
+        "{{RUN_PREFIX}}-T3-EQ-SV",
+        "{{RUN_PREFIX}}-T3-EQ-SV1",
+        "{{RUN_PREFIX}}-T3-EQ-SV2",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3",
+      "multi_save_legs": [
+        "portable/cases/window_two_saves_apply.mac"
+      ]
+    },
+    {
+      "id": "S4-unit-recreate-equi",
+      "legacy_id": "S4-unit-recreate-equi",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_unit_recreate_equi_apply.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/ident_unit_recreate_equi_apply.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-M1",
+        "{{RUN_PREFIX}}-T3-BOX-M2",
+        "{{RUN_PREFIX}}-T3-BOX-M3",
+        "{{RUN_PREFIX}}-T3-EQ-M",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S4-unit-recreate-bran",
+      "legacy_id": "S4-unit-recreate-bran",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/ident_unit_recreate_bran_apply.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/ident_unit_recreate_bran_apply.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M1",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M2",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M3",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M4",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M5",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M6",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M7",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M8",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M9",
+        "{{RUN_PREFIX}}-T3-PIPE"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S4-member-recreate-changed",
+      "legacy_id": "S4-member-recreate-changed",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_member_recreate_changed_apply.mac",
+      "restore": "portable/cases/ident_member_recreate_changed_restore.mac",
+      "legs": [
+        "portable/cases/ident_member_recreate_changed_apply.mac",
+        "portable/cases/ident_member_recreate_changed_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-M1",
+        "{{RUN_PREFIX}}-T3-BOX-M2",
+        "{{RUN_PREFIX}}-T3-EQ-M"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S4-unit-recreate-changed",
+      "legacy_id": "S4-unit-recreate-changed",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo_swap"
+      ],
+      "apply": "portable/cases/ident_unit_recreate_changed_apply.mac",
+      "restore": "portable/cases/ident_unit_recreate_changed_restore.mac",
+      "legs": [
+        "portable/cases/ident_unit_recreate_changed_apply.mac",
+        "portable/cases/ident_unit_recreate_changed_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M1",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M2",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M3",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M4",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M5",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M6",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M7",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M8",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M9",
+        "{{RUN_PREFIX}}-T3-PIPE"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S4-recreate-renamed",
+      "legacy_id": "S4-recreate-renamed",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_recreate_renamed_apply.mac",
+      "restore": "portable/cases/ident_recreate_renamed_restore.mac",
+      "legs": [
+        "portable/cases/ident_recreate_renamed_apply.mac",
+        "portable/cases/ident_recreate_renamed_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-M",
+        "{{RUN_PREFIX}}-T3-EQ-RN",
+        "{{RUN_PREFIX}}-T3-EQ-RN2",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A1-rename-case-only",
+      "legacy_id": "A1-rename-case-only",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/ident_rename_case_apply.mac",
+      "restore": "portable/cases/ident_rename_case_restore.mac",
+      "legs": [
+        "portable/cases/ident_rename_case_apply.mac",
+        "portable/cases/ident_rename_case_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX_LOWER}}-t3-eq-case",
+        "{{RUN_PREFIX}}-T3-BOX-CASE",
+        "{{RUN_PREFIX}}-T3-EQ-CASE"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S6-member-recreate-moved",
+      "legacy_id": "S6-member-recreate-moved",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_member_recreate_moved_apply.mac",
+      "restore": "portable/cases/ident_member_recreate_moved_restore.mac",
+      "legs": [
+        "portable/cases/ident_member_recreate_moved_apply.mac",
+        "portable/cases/ident_member_recreate_moved_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-M2",
+        "{{RUN_PREFIX}}-T3-BOX-M3",
+        "{{RUN_PREFIX}}-T3-EQ-M"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S1-copyof-member",
+      "legacy_id": "S1-copyof-member",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_copyof_member_1_apply.mac",
+      "restore": "portable/cases/ident_copyof_member_restore.mac",
+      "legs": [
+        "portable/cases/ident_copyof_member_1_apply.mac",
+        "portable/cases/ident_copyof_member_2_apply.mac",
+        "portable/cases/ident_copyof_member_restore.mac"
+      ],
+      "target_elements": [
+        "/Copy-of-{{RUN_PREFIX_STEM}}-T3-BOX-CP1",
+        "{{RUN_PREFIX}}-T3-BOX-CP1",
+        "{{RUN_PREFIX}}-T3-EQ-CP"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S6-member-reorder",
+      "legacy_id": "S6-member-reorder",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_member_reorder_apply.mac",
+      "restore": "portable/cases/ident_member_reorder_restore.mac",
+      "legs": [
+        "portable/cases/ident_member_reorder_apply.mac",
+        "portable/cases/ident_member_reorder_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-M1",
+        "{{RUN_PREFIX}}-T3-BOX-M2",
+        "{{RUN_PREFIX}}-T3-BOX-M3",
+        "{{RUN_PREFIX}}-T3-EQ-M"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S6-unnamed-reorder",
+      "legacy_id": "S6-unnamed-reorder",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_unnamed_reorder_apply.mac",
+      "restore": "portable/cases/ident_unnamed_reorder_restore.mac",
+      "legs": [
+        "portable/cases/ident_unnamed_reorder_apply.mac",
+        "portable/cases/ident_unnamed_reorder_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-U"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S2-succession",
+      "legacy_id": "S2-succession",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/ident_succession_1_rename.mac",
+      "restore": "portable/cases/ident_succession_3_delete.mac",
+      "legs": [
+        "portable/cases/ident_succession_1_rename.mac",
+        "portable/cases/ident_succession_2_copy.mac",
+        "portable/cases/ident_succession_3_delete.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-ROLD",
+        "{{RUN_PREFIX}}-T3-PIPE"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S2-succession-autonamed",
+      "legacy_id": "S2-succession-autonamed",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/ident_succession_auto_apply.mac",
+      "restore": "portable/cases/ident_succession_auto_restore.mac",
+      "legs": [
+        "portable/cases/ident_succession_auto_apply.mac",
+        "portable/cases/ident_succession_auto_restore.mac"
+      ],
+      "target_elements": [
+        "/Copy-of-{{RUN_PREFIX_STEM}}-T3-BRAN-R-M",
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M",
+        "{{RUN_PREFIX}}-T3-BRAN-ROLD",
+        "{{RUN_PREFIX}}-T3-PIPE"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S5-pipe-rezone",
+      "legacy_id": "S5-pipe-rezone",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/ident_pipe_rezone_apply.mac",
+      "restore": "portable/cases/ident_pipe_rezone_restore.mac",
+      "legs": [
+        "portable/cases/ident_pipe_rezone_apply.mac",
+        "portable/cases/ident_pipe_rezone_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-EQ-CP",
+        "{{RUN_PREFIX}}-T3-EQ-Z2",
+        "{{RUN_PREFIX}}-T3-PIPE",
+        "{{RUN_PREFIX}}-T3-Z",
+        "{{RUN_PREFIX}}-T3-Z2"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S5-equi-rezone",
+      "legacy_id": "S5-equi-rezone",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/ident_equi_rezone_apply.mac",
+      "restore": "portable/cases/ident_equi_rezone_restore.mac",
+      "legs": [
+        "portable/cases/ident_equi_rezone_apply.mac",
+        "portable/cases/ident_equi_rezone_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-CP1",
+        "{{RUN_PREFIX}}-T3-EQ-CP",
+        "{{RUN_PREFIX}}-T3-EQ-Z2",
+        "{{RUN_PREFIX}}-T3-PIPE",
+        "{{RUN_PREFIX}}-T3-Z",
+        "{{RUN_PREFIX}}-T3-Z2"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S5-box-rehome",
+      "legacy_id": "S5-box-rehome",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_box_rehome_apply.mac",
+      "restore": "portable/cases/ident_box_rehome_restore.mac",
+      "legs": [
+        "portable/cases/ident_box_rehome_apply.mac",
+        "portable/cases/ident_box_rehome_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-CASE",
+        "{{RUN_PREFIX}}-T3-EQ-CASE",
+        "{{RUN_PREFIX}}-T3-EQ-RN"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S5-zone-resite",
+      "legacy_id": "S5-zone-resite",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_zone_resite_apply.mac",
+      "restore": "portable/cases/ident_zone_resite_restore.mac",
+      "legs": [
+        "portable/cases/ident_zone_resite_apply.mac",
+        "portable/cases/ident_zone_resite_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3",
+        "{{RUN_PREFIX}}-T3-EQ-S2",
+        "{{RUN_PREFIX}}-T3-EQ-Z2",
+        "{{RUN_PREFIX}}-T3-S2",
+        "{{RUN_PREFIX}}-T3-Z",
+        "{{RUN_PREFIX}}-T3-Z2"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S5-named-between-unnamed",
+      "legacy_id": "S5-named-between-unnamed",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_named_between_unnamed_apply.mac",
+      "restore": "portable/cases/ident_named_between_unnamed_restore.mac",
+      "legs": [
+        "portable/cases/ident_named_between_unnamed_apply.mac",
+        "portable/cases/ident_named_between_unnamed_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-SUB",
+        "{{RUN_PREFIX}}-T3-EQ-SUB"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S7-changetype-inplace",
+      "legacy_id": "S7-changetype-inplace",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/ident_changetype_apply.mac",
+      "restore": "portable/cases/ident_changetype_restore.mac",
+      "legs": [
+        "portable/cases/ident_changetype_apply.mac",
+        "portable/cases/ident_changetype_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M2"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "S7-same-name-other-type",
+      "legacy_id": "S7-same-name-other-type",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ident_same_name_other_type_apply.mac",
+      "restore": "portable/cases/ident_same_name_other_type_restore.mac",
+      "legs": [
+        "portable/cases/ident_same_name_other_type_apply.mac",
+        "portable/cases/ident_same_name_other_type_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-M2",
+        "{{RUN_PREFIX}}-T3-BOX-M3",
+        "{{RUN_PREFIX}}-T3-EQ-M"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A10-uda-text",
+      "legacy_id": "A10-uda-text",
+      "batch": "w1-t3-uda",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [
+        "uda_text"
+      ],
+      "apply": "portable/cases/meta_uda_text_apply.mac",
+      "restore": "portable/cases/meta_uda_text_restore.mac",
+      "legs": [
+        "portable/cases/meta_uda_text_apply.mac",
+        "portable/cases/meta_uda_text_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-CP"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_uda.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A10-uda-unset",
+      "legacy_id": "A10-uda-unset",
+      "batch": "w1-t3-uda",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [
+        "uda_text"
+      ],
+      "apply": "portable/cases/meta_uda_unset_apply.mac",
+      "restore": "portable/cases/meta_uda_text_restore.mac",
+      "legs": [
+        "portable/cases/meta_uda_unset_apply.mac",
+        "portable/cases/meta_uda_text_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-CP"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_uda.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A10-uda-member",
+      "legacy_id": "A10-uda-member",
+      "batch": "w2-t3-uda",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo",
+        "uda_bend_text"
+      ],
+      "apply": "portable/cases/meta_uda_member_apply.mac",
+      "restore": "portable/cases/meta_uda_member_restore.mac",
+      "legs": [
+        "portable/cases/meta_uda_member_apply.mac",
+        "portable/cases/meta_uda_member_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M2"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A10-uda-zone-reset",
+      "legacy_id": "A10-uda-zone-reset",
+      "batch": "w2-t3-uda",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo",
+        "uda_zone_text_2"
+      ],
+      "apply": "portable/cases/meta_uda_zone_1_set.mac",
+      "restore": "portable/cases/meta_uda_zone_restore.mac",
+      "legs": [
+        "portable/cases/meta_uda_zone_1_set.mac",
+        "portable/cases/meta_uda_zone_2_unset.mac",
+        "portable/cases/meta_uda_zone_3_reset.mac",
+        "portable/cases/meta_uda_zone_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-EQ-M",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A1-func-purp",
+      "legacy_id": "A1-func-purp",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/meta_func_purp_apply.mac",
+      "restore": "portable/cases/meta_func_purp_restore.mac",
+      "legs": [
+        "portable/cases/meta_func_purp_apply.mac",
+        "portable/cases/meta_func_purp_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-CP"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A1-member-rename",
+      "legacy_id": "A1-member-rename",
+      "batch": "w1-t3-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [],
+      "apply": "portable/cases/meta_member_rename_apply.mac",
+      "restore": "portable/cases/meta_member_rename_restore.mac",
+      "legs": [
+        "portable/cases/meta_member_rename_apply.mac",
+        "portable/cases/meta_member_rename_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-CP1",
+        "{{RUN_PREFIX}}-T3-BOX-CP1X",
+        "{{RUN_PREFIX}}-T3-EQ-CP"
+      ],
+      "setup": "portable/cases/ident_setup_t3_core.mac",
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A1-container-rename",
+      "legacy_id": "A1-container-rename",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/meta_container_rename_apply.mac",
+      "restore": "portable/cases/meta_container_rename_restore.mac",
+      "legs": [
+        "portable/cases/meta_container_rename_apply.mac",
+        "portable/cases/meta_container_rename_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3",
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-EQ-Z2",
+        "{{RUN_PREFIX}}-T3-PIPE",
+        "{{RUN_PREFIX}}-T3-PIPE-X",
+        "{{RUN_PREFIX}}-T3-Z2",
+        "{{RUN_PREFIX}}-T3-Z2-X"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A11-same-value",
+      "legacy_id": "A11-same-value",
+      "batch": "w1-t3-uda",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "unchanged",
+      "oracle": "attr_only",
+      "requires": [
+        "uda_text"
+      ],
+      "apply": "portable/cases/meta_same_value.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/meta_same_value.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-EQ-CP"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_uda.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3",
+      "allow_noop_savework": true
+    },
+    {
+      "id": "A9-ref-backwrite",
+      "legacy_id": "A9-ref-backwrite",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/refs_href_connect.mac",
+      "restore": "portable/cases/refs_href_disconnect.mac",
+      "legs": [
+        "portable/cases/refs_href_connect.mac",
+        "portable/cases/refs_target_recreate.mac",
+        "portable/cases/refs_referrer_recreate.mac",
+        "portable/cases/refs_target_rename_apply.mac",
+        "portable/cases/refs_target_rename_restore.mac",
+        "portable/cases/refs_target_delete.mac",
+        "portable/cases/refs_target_rebuild_reconnect.mac",
+        "portable/cases/refs_href_disconnect.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-NZ",
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M1",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M2",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M3",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M4",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M5",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M6",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M7",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M8",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M9",
+        "{{RUN_PREFIX}}-T3-BRAN-RX",
+        "{{RUN_PREFIX}}-T3-EQ-NZ",
+        "{{RUN_PREFIX}}-T3-NOZZ-1",
+        "{{RUN_PREFIX}}-T3-PIPE",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A6-ref-target-recreate",
+      "legacy_id": "A6-ref-target-recreate",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/refs_target_recreate.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/refs_href_connect.mac",
+        "portable/cases/refs_target_recreate.mac",
+        "portable/cases/refs_referrer_recreate.mac",
+        "portable/cases/refs_target_rename_apply.mac",
+        "portable/cases/refs_target_rename_restore.mac",
+        "portable/cases/refs_target_delete.mac",
+        "portable/cases/refs_target_rebuild_reconnect.mac",
+        "portable/cases/refs_href_disconnect.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-NZ",
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M1",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M2",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M3",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M4",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M5",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M6",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M7",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M8",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M9",
+        "{{RUN_PREFIX}}-T3-BRAN-RX",
+        "{{RUN_PREFIX}}-T3-EQ-NZ",
+        "{{RUN_PREFIX}}-T3-NOZZ-1",
+        "{{RUN_PREFIX}}-T3-PIPE",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A6-ref-referrer-recreate",
+      "legacy_id": "A6-ref-referrer-recreate",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/refs_referrer_recreate.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/refs_href_connect.mac",
+        "portable/cases/refs_target_recreate.mac",
+        "portable/cases/refs_referrer_recreate.mac",
+        "portable/cases/refs_target_rename_apply.mac",
+        "portable/cases/refs_target_rename_restore.mac",
+        "portable/cases/refs_target_delete.mac",
+        "portable/cases/refs_target_rebuild_reconnect.mac",
+        "portable/cases/refs_href_disconnect.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-NZ",
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M1",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M2",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M3",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M4",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M5",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M6",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M7",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M8",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M9",
+        "{{RUN_PREFIX}}-T3-BRAN-RX",
+        "{{RUN_PREFIX}}-T3-EQ-NZ",
+        "{{RUN_PREFIX}}-T3-NOZZ-1",
+        "{{RUN_PREFIX}}-T3-PIPE",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A6-ref-target-rename",
+      "legacy_id": "A6-ref-target-rename",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/refs_target_rename_apply.mac",
+      "restore": "portable/cases/refs_target_rename_restore.mac",
+      "legs": [
+        "portable/cases/refs_href_connect.mac",
+        "portable/cases/refs_target_recreate.mac",
+        "portable/cases/refs_referrer_recreate.mac",
+        "portable/cases/refs_target_rename_apply.mac",
+        "portable/cases/refs_target_rename_restore.mac",
+        "portable/cases/refs_target_delete.mac",
+        "portable/cases/refs_target_rebuild_reconnect.mac",
+        "portable/cases/refs_href_disconnect.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-NZ",
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M1",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M2",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M3",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M4",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M5",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M6",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M7",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M8",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M9",
+        "{{RUN_PREFIX}}-T3-BRAN-RX",
+        "{{RUN_PREFIX}}-T3-EQ-NZ",
+        "{{RUN_PREFIX}}-T3-NOZZ-1",
+        "{{RUN_PREFIX}}-T3-PIPE",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A6-ref-target-delete",
+      "legacy_id": "A6-ref-target-delete",
+      "batch": "w2-t3-pipe",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/refs_target_delete.mac",
+      "restore": "portable/cases/refs_target_rebuild_reconnect.mac",
+      "legs": [
+        "portable/cases/refs_href_connect.mac",
+        "portable/cases/refs_target_recreate.mac",
+        "portable/cases/refs_referrer_recreate.mac",
+        "portable/cases/refs_target_rename_apply.mac",
+        "portable/cases/refs_target_rename_restore.mac",
+        "portable/cases/refs_target_delete.mac",
+        "portable/cases/refs_target_rebuild_reconnect.mac",
+        "portable/cases/refs_href_disconnect.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T3-BOX-NZ",
+        "{{RUN_PREFIX}}-T3-BRAN-R",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M1",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M2",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M3",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M4",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M5",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M6",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M7",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M8",
+        "{{RUN_PREFIX}}-T3-BRAN-R-M9",
+        "{{RUN_PREFIX}}-T3-BRAN-RX",
+        "{{RUN_PREFIX}}-T3-EQ-NZ",
+        "{{RUN_PREFIX}}-T3-NOZZ-1",
+        "{{RUN_PREFIX}}-T3-PIPE",
+        "{{RUN_PREFIX}}-T3-Z"
+      ],
+      "setup": [
+        "portable/cases/ident_setup_t3_core.mac",
+        "portable/cases/ident_setup_t3_pipe.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T3"
+    },
+    {
+      "id": "A5-bran-conn-nozz",
+      "legacy_id": "A5-bran-conn-nozz",
+      "batch": "w2-pipeconn",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_nozz_conn"
+      ],
+      "apply": "portable/cases/pipeconn_bran_conn_nozz_apply.mac",
+      "restore": "portable/cases/pipeconn_bran_conn_nozz_restore.mac",
+      "legs": [
+        "portable/cases/pipeconn_bran_conn_nozz_apply.mac",
+        "portable/cases/pipeconn_nozz_conn_move_apply.mac",
+        "portable/cases/pipeconn_bran_reconn_apply.mac",
+        "portable/cases/pipeconn_nozz_conn_move_restore.mac",
+        "portable/cases/pipeconn_bran_reconn_restore.mac",
+        "portable/cases/pipeconn_bran_conn_nozz_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T1-BRAN-C",
+        "{{RUN_PREFIX}}-T1-EQ-NZ",
+        "{{RUN_PREFIX}}-T1-NZ1"
+      ],
+      "setup": "portable/cases/pipeconn_setup_t1_8000.mac",
+      "export_root": "{{RUN_PREFIX}}-T1-8000"
+    },
+    {
+      "id": "A3-nozz-conn-move",
+      "legacy_id": "A3-nozz-conn-move",
+      "batch": "w2-pipeconn",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_nozz_conn"
+      ],
+      "apply": "portable/cases/pipeconn_nozz_conn_move_apply.mac",
+      "restore": "portable/cases/pipeconn_nozz_conn_move_restore.mac",
+      "legs": [
+        "portable/cases/pipeconn_bran_conn_nozz_apply.mac",
+        "portable/cases/pipeconn_nozz_conn_move_apply.mac",
+        "portable/cases/pipeconn_bran_reconn_apply.mac",
+        "portable/cases/pipeconn_nozz_conn_move_restore.mac",
+        "portable/cases/pipeconn_bran_reconn_restore.mac",
+        "portable/cases/pipeconn_bran_conn_nozz_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T1-BRAN-C",
+        "{{RUN_PREFIX}}-T1-EQ-NZ",
+        "{{RUN_PREFIX}}-T1-NZ1"
+      ],
+      "setup": "portable/cases/pipeconn_setup_t1_8000.mac",
+      "export_root": "{{RUN_PREFIX}}-T1-8000"
+    },
+    {
+      "id": "A5-bran-reconn",
+      "legacy_id": "A5-bran-reconn",
+      "batch": "w2-pipeconn",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_nozz_conn"
+      ],
+      "apply": "portable/cases/pipeconn_bran_reconn_apply.mac",
+      "restore": "portable/cases/pipeconn_bran_reconn_restore.mac",
+      "legs": [
+        "portable/cases/pipeconn_bran_conn_nozz_apply.mac",
+        "portable/cases/pipeconn_nozz_conn_move_apply.mac",
+        "portable/cases/pipeconn_bran_reconn_apply.mac",
+        "portable/cases/pipeconn_nozz_conn_move_restore.mac",
+        "portable/cases/pipeconn_bran_reconn_restore.mac",
+        "portable/cases/pipeconn_bran_conn_nozz_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T1-BRAN-C",
+        "{{RUN_PREFIX}}-T1-EQ-NZ",
+        "{{RUN_PREFIX}}-T1-NZ1"
+      ],
+      "setup": "portable/cases/pipeconn_setup_t1_8000.mac",
+      "export_root": "{{RUN_PREFIX}}-T1-8000"
+    },
+    {
+      "id": "D6-cable-rnode-move",
+      "legacy_id": "D6-cable-rnode-move",
+      "batch": "w3-cable",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "cable_spec"
+      ],
+      "apply": "portable/cases/cable_rnode_move_apply.mac",
+      "restore": "portable/cases/cable_rnode_move_restore.mac",
+      "legs": [
+        "portable/cases/cable_rnode_move_apply.mac",
+        "portable/cases/cable_rnode_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-CBL-1",
+        "{{RUN_PREFIX}}-W3-RNODE-1"
+      ],
+      "setup": "portable/cases/cable_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-CABLE"
+    },
+    {
+      "id": "D6-cable-rnode-offs",
+      "legacy_id": "D6-cable-rnode-offs",
+      "batch": "w3-cable",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "cable_spec"
+      ],
+      "apply": "portable/cases/cable_rnode_offs_apply.mac",
+      "restore": "portable/cases/cable_rnode_offs_restore.mac",
+      "legs": [
+        "portable/cases/cable_rnode_offs_apply.mac",
+        "portable/cases/cable_rnode_offs_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-CBL-1",
+        "{{RUN_PREFIX}}-W3-RNODE-1"
+      ],
+      "setup": "portable/cases/cable_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-CABLE"
+    },
+    {
+      "id": "C3-compre-hstu-xdb",
+      "legacy_id": "C3-compre-hstu-xdb",
+      "batch": "w4-dual-db",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "dual_db",
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec"
+      ],
+      "apply": "portable/cases/support_compre_hstu_xdb_apply.mac@primary",
+      "restore": "portable/cases/support_compre_hstu_xdb_restore.mac@primary",
+      "legs": [
+        "portable/cases/support_compre_hstu_xdb_apply.mac@primary",
+        "portable/cases/support_compre_hstu_xdb_restore.mac@primary"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W4-SP-B1",
+        "{{RUN_PREFIX}}-W4-SP-S1-A1",
+        "{{RUN_PREFIX}}-W4-SP-S2-A1"
+      ],
+      "setup": "portable/cases/w4_dual_db_setup_supp.mac@both",
+      "export_root": [
+        "{{RUN_PREFIX}}-W4-SP-P",
+        "{{RUN_PREFIX}}-W4-SP-S"
+      ]
+    },
+    {
+      "id": "A6-compre-lstu-samedb",
+      "legacy_id": "A6-compre-lstu-samedb",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_lstu_samedb_apply.mac",
+      "restore": "portable/cases/support_compre_lstu_samedb_restore.mac",
+      "legs": [
+        "portable/cases/support_compre_lstu_samedb_apply.mac",
+        "portable/cases/support_compre_lstu_samedb_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-S4-PLAT",
+        "{{RUN_PREFIX}}-W3-SUPP-S5-A1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "A3-compre-ctl-move",
+      "legacy_id": "A3-compre-ctl-move",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_ctl_move_apply.mac",
+      "restore": "portable/cases/support_compre_ctl_move_restore.mac",
+      "legs": [
+        "portable/cases/support_compre_ctl_move_apply.mac",
+        "portable/cases/support_compre_ctl_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-S1-A1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "C2-compre-ctl-unref",
+      "legacy_id": "C2-compre-ctl-unref",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_ctl_unref_apply.mac",
+      "restore": "portable/cases/support_compre_ctl_unref_restore.mac",
+      "legs": [
+        "portable/cases/support_compre_ctl_unref_apply.mac",
+        "portable/cases/support_compre_ctl_unref_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-B3"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "C3-compre-bulk",
+      "legacy_id": "C3-compre-bulk",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_bulk_apply.mac",
+      "restore": "portable/cases/support_compre_bulk_restore.mac",
+      "legs": [
+        "portable/cases/support_compre_bulk_apply.mac",
+        "portable/cases/support_compre_bulk_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T1-BULK",
+        "{{RUN_PREFIX}}-W3-SUPP-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-BULK",
+        "{{RUN_PREFIX}}-W3-SUPP-BULK-1",
+        "{{RUN_PREFIX}}-W3-SUPP-BULK-2",
+        "{{RUN_PREFIX}}-W3-SUPP-PIPE-Z"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "A2-anci-compre",
+      "legacy_id": "A2-anci-compre",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_anci_compre_apply.mac",
+      "restore": "portable/cases/support_anci_compre_restore.mac",
+      "legs": [
+        "portable/cases/support_anci_compre_apply.mac",
+        "portable/cases/support_anci_compre_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-B2",
+        "{{RUN_PREFIX}}-W3-SUPP-S1-A1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "A2-anci-compre-samedb",
+      "legacy_id": "A2-anci-compre-samedb",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_anci_compre_samedb_apply.mac",
+      "restore": "portable/cases/support_anci_compre_samedb_restore.mac",
+      "legs": [
+        "portable/cases/support_anci_compre_samedb_apply.mac",
+        "portable/cases/support_anci_compre_samedb_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-S1-A1",
+        "{{RUN_PREFIX}}-W3-SUPP-S4-PLAT"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "D11-compre-samedb-pod",
+      "legacy_id": "D11-compre-samedb-pod",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_samedb_pod_apply.mac",
+      "restore": "portable/cases/support_compre_samedb_pod_restore.mac",
+      "legs": [
+        "portable/cases/support_compre_samedb_pod_apply.mac",
+        "portable/cases/support_compre_samedb_pod_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-S4-PLAT",
+        "{{RUN_PREFIX}}-W3-SUPP-S5-A1",
+        "{{RUN_PREFIX}}-W3-SUPP-S6-A1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "D11-compre-own-change",
+      "legacy_id": "D11-compre-own-change",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_own_change_apply.mac",
+      "restore": "portable/cases/support_compre_own_change_restore.mac",
+      "legs": [
+        "portable/cases/support_compre_own_change_apply.mac",
+        "portable/cases/support_compre_own_change_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-S4-PLAT",
+        "{{RUN_PREFIX}}-W3-SUPP-S6-A1",
+        "{{RUN_PREFIX}}-W3-SUPP-S6-V1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "D11-compre-respec-pipe",
+      "legacy_id": "D11-compre-respec-pipe",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_respec_pipe_apply.mac",
+      "restore": "portable/cases/support_compre_respec_pipe_restore.mac",
+      "legs": [
+        "portable/cases/support_compre_respec_pipe_apply.mac",
+        "portable/cases/support_compre_respec_pipe_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-S2-A1",
+        "{{RUN_PREFIX}}-W3-SUPP-S2B-A1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "D11-compre-both-libs",
+      "legacy_id": "D11-compre-both-libs",
+      "batch": "w4-dual-db",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "dual_db",
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec"
+      ],
+      "apply": "portable/cases/support_compre_both_libs_apply.mac@both",
+      "restore": "portable/cases/support_compre_both_libs_restore.mac@both",
+      "legs": [
+        "portable/cases/support_compre_both_libs_apply.mac@both",
+        "portable/cases/support_compre_both_libs_restore.mac@both"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W4-SP-B1",
+        "{{RUN_PREFIX}}-W4-SP-S4-PL1"
+      ],
+      "setup": "portable/cases/w4_dual_db_setup_supp.mac@both",
+      "export_root": [
+        "{{RUN_PREFIX}}-W4-SP-P",
+        "{{RUN_PREFIX}}-W4-SP-S"
+      ]
+    },
+    {
+      "id": "A1-compre-ctl-desc",
+      "legacy_id": "A1-compre-ctl-desc",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_ctl_desc_apply.mac",
+      "restore": "portable/cases/support_compre_ctl_desc_restore.mac",
+      "legs": [
+        "portable/cases/support_compre_ctl_desc_apply.mac",
+        "portable/cases/support_compre_ctl_desc_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-B1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "D11-compre-target-deleted",
+      "legacy_id": "D11-compre-target-deleted",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_target_deleted_apply.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/support_compre_target_own_setup.mac",
+        "portable/cases/support_compre_target_deleted_apply.mac",
+        "portable/cases/support_compre_target_recreated_apply.mac",
+        "portable/cases/support_compre_target_own_teardown.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T1-S7",
+        "{{RUN_PREFIX}}-T1-S7-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-S1-A1",
+        "{{RUN_PREFIX}}-W3-SUPP-S7",
+        "{{RUN_PREFIX}}-W3-SUPP-S7-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-S7-P",
+        "{{RUN_PREFIX}}-W3-SUPP-S7-Z"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "S4-compre-target-recreated",
+      "legacy_id": "S4-compre-target-recreated",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_target_recreated_apply.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/support_compre_target_own_setup.mac",
+        "portable/cases/support_compre_target_deleted_apply.mac",
+        "portable/cases/support_compre_target_recreated_apply.mac",
+        "portable/cases/support_compre_target_own_teardown.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T1-S7",
+        "{{RUN_PREFIX}}-T1-S7-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-S1-A1",
+        "{{RUN_PREFIX}}-W3-SUPP-S7",
+        "{{RUN_PREFIX}}-W3-SUPP-S7-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-S7-P",
+        "{{RUN_PREFIX}}-W3-SUPP-S7-Z"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "A2-anci-compre-null",
+      "legacy_id": "A2-anci-compre-null",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_anci_compre_null_apply.mac",
+      "restore": "portable/cases/support_anci_compre_null_restore.mac",
+      "legs": [
+        "portable/cases/support_anci_compre_null_apply.mac",
+        "portable/cases/support_anci_compre_null_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-S1-A1",
+        "{{RUN_PREFIX}}-W3-SUPP-S1-B1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "A2-anci-compre-null-bore",
+      "legacy_id": "A2-anci-compre-null-bore",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_anci_compre_null_bore_apply.mac",
+      "restore": "portable/cases/support_anci_compre_null_bore_restore.mac",
+      "legs": [
+        "portable/cases/support_anci_compre_null_bore_apply.mac",
+        "portable/cases/support_anci_compre_null_bore_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-B1",
+        "{{RUN_PREFIX}}-W3-SUPP-S1-A1",
+        "{{RUN_PREFIX}}-W3-SUPP-S1-B1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "A2-anci-compre-null-dn100",
+      "legacy_id": "A2-anci-compre-null-dn100",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_anci_compre_null_dn100_apply.mac",
+      "restore": "portable/cases/support_anci_compre_null_dn100_restore.mac",
+      "legs": [
+        "portable/cases/support_anci_compre_null_dn100_apply.mac",
+        "portable/cases/support_anci_compre_null_dn100_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W3-SUPP-B2",
+        "{{RUN_PREFIX}}-W3-SUPP-S3-A1"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "S2-bulk-copy-only",
+      "legacy_id": "S2-bulk-copy-only",
+      "batch": "w3-support",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_hstu_swap",
+        "pipe_tee",
+        "supp_spec",
+        "stru_spec"
+      ],
+      "apply": "portable/cases/support_compre_bulk_copy_only_apply.mac",
+      "restore": "portable/cases/support_compre_bulk_copy_only_restore.mac",
+      "legs": [
+        "portable/cases/support_compre_bulk_copy_only_apply.mac",
+        "portable/cases/support_compre_bulk_copy_only_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T1-BULK",
+        "{{RUN_PREFIX}}-W3-SUPP-BULK",
+        "{{RUN_PREFIX}}-W3-SUPP-BULK-1",
+        "{{RUN_PREFIX}}-W3-SUPP-BULK-2",
+        "{{RUN_PREFIX}}-W3-SUPP-PIPE-Z"
+      ],
+      "setup": "portable/cases/support_setup_w3.mac",
+      "export_root": "{{RUN_PREFIX}}-W3-SUPP"
+    },
+    {
+      "id": "D5-pjoi-spre",
+      "legacy_id": "D5-pjoi-spre",
+      "batch": "w3-pjoi",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi",
+        "stru_pjoi_swap"
+      ],
+      "apply": "portable/cases/joint_pjoi_spre_apply.mac",
+      "restore": "portable/cases/joint_pjoi_spre_restore.mac",
+      "legs": [
+        "portable/cases/joint_pjoi_spre_apply.mac",
+        "portable/cases/joint_pjoi_spre_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T2-PJ-A-F1-N1",
+        "{{RUN_PREFIX}}-T2-PJ-A-F1-N1-J1",
+        "{{RUN_PREFIX}}-T2-PJ-A-F1-S1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_pjoi.mac",
+      "export_root": "{{RUN_PREFIX}}-T2-PJOI"
+    },
+    {
+      "id": "D5-pjoi-beam",
+      "legacy_id": "D5-pjoi-beam",
+      "batch": "w3-pjoi",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi"
+      ],
+      "apply": "portable/cases/joint_pjoi_beam_apply.mac",
+      "restore": "portable/cases/joint_pjoi_beam_restore.mac",
+      "legs": [
+        "portable/cases/joint_pjoi_beam_apply.mac",
+        "portable/cases/joint_pjoi_beam_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T2-PJ-A-F1-N1",
+        "{{RUN_PREFIX}}-T2-PJ-A-F1-N1-J1",
+        "{{RUN_PREFIX}}-T2-PJ-A-F1-S1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_pjoi.mac",
+      "export_root": "{{RUN_PREFIX}}-T2-PJOI"
+    },
+    {
+      "id": "D5-pjoi-pnod",
+      "legacy_id": "D5-pjoi-pnod",
+      "batch": "w3-pjoi",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi"
+      ],
+      "apply": "portable/cases/joint_pjoi_pnod_apply.mac",
+      "restore": "portable/cases/joint_pjoi_pnod_restore.mac",
+      "legs": [
+        "portable/cases/joint_pjoi_pnod_apply.mac",
+        "portable/cases/joint_pjoi_pnod_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T2-PJ-A-F1-N1",
+        "{{RUN_PREFIX}}-T2-PJ-A-F1-N1-J1",
+        "{{RUN_PREFIX}}-T2-PJ-A-F1-S1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_pjoi.mac",
+      "export_root": "{{RUN_PREFIX}}-T2-PJOI"
+    },
+    {
+      "id": "D5-ctl-pjoi-free",
+      "legacy_id": "D5-ctl-pjoi-free",
+      "batch": "w3-pjoi",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi",
+        "stru_pjoi_free"
+      ],
+      "apply": "portable/cases/joint_ctl_pjoi_free_apply.mac",
+      "restore": "portable/cases/joint_ctl_pjoi_free_restore.mac",
+      "legs": [
+        "portable/cases/joint_ctl_pjoi_free_apply.mac",
+        "portable/cases/joint_ctl_pjoi_free_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T2-PJ-B-F1-N2",
+        "{{RUN_PREFIX}}-T2-PJ-B-F1-N2-J1",
+        "{{RUN_PREFIX}}-T2-PJ-B-F1-S4",
+        "{{RUN_PREFIX}}-T2-PJ-B-JFREE"
+      ],
+      "setup": [
+        "portable/cases/joint_setup_w3_pjoi.mac",
+        "portable/cases/joint_setup_w3_pjoi_free.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T2-PJOI"
+    },
+    {
+      "id": "D5-ctl-sctn-free",
+      "legacy_id": "D5-ctl-sctn-free",
+      "batch": "w3-pjoi",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi"
+      ],
+      "apply": "portable/cases/joint_ctl_sctn_free_apply.mac",
+      "restore": "portable/cases/joint_ctl_sctn_free_restore.mac",
+      "legs": [
+        "portable/cases/joint_ctl_sctn_free_apply.mac",
+        "portable/cases/joint_ctl_sctn_free_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T2-PJ-C-F1",
+        "{{RUN_PREFIX}}-T2-PJ-C-F1-N1-J1",
+        "{{RUN_PREFIX}}-T2-PJ-C-F1-S1",
+        "{{RUN_PREFIX}}-T2-PJ-C-SFREE"
+      ],
+      "setup": "portable/cases/joint_setup_w3_pjoi.mac",
+      "export_root": "{{RUN_PREFIX}}-T2-PJOI"
+    },
+    {
+      "id": "D5-pjoi-desp-aps",
+      "legacy_id": "D5-pjoi-desp-aps",
+      "batch": "w3-pjoi",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi",
+        "stru_pjoi_cut"
+      ],
+      "apply": "portable/cases/joint_aps_pjoi_desp_apply.mac",
+      "restore": "portable/cases/joint_aps_pjoi_desp_restore.mac",
+      "legs": [
+        "portable/cases/joint_aps_pjoi_desp_apply.mac",
+        "portable/cases/joint_aps_pjoi_desp_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T2-PJ-APS-C01",
+        "{{RUN_PREFIX}}-T2-PJ-APS-J03",
+        "{{RUN_PREFIX}}-T2-PJ-APS-N03"
+      ],
+      "setup": [
+        "portable/cases/joint_setup_w3_pjoi.mac",
+        "portable/cases/joint_setup_w3_pjoi_aps_cut.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T2-PJOI"
+    },
+    {
+      "id": "D5-pjoi-beam-aps",
+      "legacy_id": "D5-pjoi-beam-aps",
+      "batch": "w3-pjoi",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi"
+      ],
+      "apply": "portable/cases/joint_aps_pjoi_beam_apply.mac",
+      "restore": "portable/cases/joint_aps_pjoi_beam_restore.mac",
+      "legs": [
+        "portable/cases/joint_aps_pjoi_beam_apply.mac",
+        "portable/cases/joint_aps_pjoi_beam_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T2-PJ-APS-C03",
+        "{{RUN_PREFIX}}-T2-PJ-APS-J10",
+        "{{RUN_PREFIX}}-T2-PJ-APS-N10"
+      ],
+      "setup": "portable/cases/joint_setup_w3_pjoi.mac",
+      "export_root": "{{RUN_PREFIX}}-T2-PJOI"
+    },
+    {
+      "id": "D5-pjoi-pnod-aps",
+      "legacy_id": "D5-pjoi-pnod-aps",
+      "batch": "w3-pjoi",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi"
+      ],
+      "apply": "portable/cases/joint_aps_pjoi_pnod_apply.mac",
+      "restore": "portable/cases/joint_aps_pjoi_pnod_restore.mac",
+      "legs": [
+        "portable/cases/joint_aps_pjoi_pnod_apply.mac",
+        "portable/cases/joint_aps_pjoi_pnod_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T2-PJ-APS-C01",
+        "{{RUN_PREFIX}}-T2-PJ-APS-J03",
+        "{{RUN_PREFIX}}-T2-PJ-APS-N03"
+      ],
+      "setup": "portable/cases/joint_setup_w3_pjoi.mac",
+      "export_root": "{{RUN_PREFIX}}-T2-PJOI"
+    },
+    {
+      "id": "D5-ctl-sctn-free-aps",
+      "legacy_id": "D5-ctl-sctn-free-aps",
+      "batch": "w3-pjoi",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi"
+      ],
+      "apply": "portable/cases/joint_aps_ctl_sctn_free_apply.mac",
+      "restore": "portable/cases/joint_aps_ctl_sctn_free_restore.mac",
+      "legs": [
+        "portable/cases/joint_aps_ctl_sctn_free_apply.mac",
+        "portable/cases/joint_aps_ctl_sctn_free_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T2-PJ-APS-C01",
+        "{{RUN_PREFIX}}-T2-PJ-APS-J03",
+        "{{RUN_PREFIX}}-T2-PJ-APS-R01"
+      ],
+      "setup": "portable/cases/joint_setup_w3_pjoi.mac",
+      "export_root": "{{RUN_PREFIX}}-T2-PJOI"
+    },
+    {
+      "id": "D5-sjoi-spre",
+      "legacy_id": "D5-sjoi-spre",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_joint",
+        "stru_joint_swap"
+      ],
+      "apply": "portable/cases/joint_sjoi_spre_apply.mac",
+      "restore": "portable/cases/joint_sjoi_spre_restore.mac",
+      "legs": [
+        "portable/cases/joint_sjoi_spre_apply.mac",
+        "portable/cases/joint_sjoi_spre_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-SJ-FR1-SC1",
+        "{{RUN_PREFIX}}-J2-SJ-FR1-SC2",
+        "{{RUN_PREFIX}}-J2-SJ-SJ1",
+        "{{RUN_PREFIX}}-J2-SJ-SN1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-sjoi-beam",
+      "legacy_id": "D5-sjoi-beam",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_joint"
+      ],
+      "apply": "portable/cases/joint_sjoi_beam_apply.mac",
+      "restore": "portable/cases/joint_sjoi_beam_restore.mac",
+      "legs": [
+        "portable/cases/joint_sjoi_beam_apply.mac",
+        "portable/cases/joint_sjoi_beam_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-SJ-FR1-SC1",
+        "{{RUN_PREFIX}}-J2-SJ-FR1-SC2",
+        "{{RUN_PREFIX}}-J2-SJ-SJ1",
+        "{{RUN_PREFIX}}-J2-SJ-SN1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D7-sjoi-host",
+      "legacy_id": "D7-sjoi-host",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_joint"
+      ],
+      "apply": "portable/cases/joint_sjoi_host_apply.mac",
+      "restore": "portable/cases/joint_sjoi_host_restore.mac",
+      "legs": [
+        "portable/cases/joint_sjoi_host_apply.mac",
+        "portable/cases/joint_sjoi_host_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-SJ-FR1-SC1",
+        "{{RUN_PREFIX}}-J2-SJ-FR1-SC2",
+        "{{RUN_PREFIX}}-J2-SJ-SJ1",
+        "{{RUN_PREFIX}}-J2-SJ-SN1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D7-snod-zdis",
+      "legacy_id": "D7-snod-zdis",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_joint"
+      ],
+      "apply": "portable/cases/joint_snod_zdis_apply.mac",
+      "restore": "portable/cases/joint_snod_zdis_restore.mac",
+      "legs": [
+        "portable/cases/joint_snod_zdis_apply.mac",
+        "portable/cases/joint_snod_zdis_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-SJ-FR1-SC1",
+        "{{RUN_PREFIX}}-J2-SJ-FR1-SC2",
+        "{{RUN_PREFIX}}-J2-SJ-SJ1",
+        "{{RUN_PREFIX}}-J2-SJ-SN1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-fixing-spre",
+      "legacy_id": "D5-fixing-spre",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_fixing",
+        "stru_fixing_swap"
+      ],
+      "apply": "portable/cases/joint_fixing_spre_apply.mac",
+      "restore": "portable/cases/joint_fixing_spre_restore.mac",
+      "legs": [
+        "portable/cases/joint_fixing_spre_apply.mac",
+        "portable/cases/joint_fixing_spre_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-FX-FI1",
+        "{{RUN_PREFIX}}-J2-FX-FR1-GE1",
+        "{{RUN_PREFIX}}-J2-FX-FR1-GE2",
+        "{{RUN_PREFIX}}-J2-FX-JL1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-fixing-beam",
+      "legacy_id": "D5-fixing-beam",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_fixing"
+      ],
+      "apply": "portable/cases/joint_fixing_beam_apply.mac",
+      "restore": "portable/cases/joint_fixing_beam_restore.mac",
+      "legs": [
+        "portable/cases/joint_fixing_beam_apply.mac",
+        "portable/cases/joint_fixing_beam_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-FX-FI1",
+        "{{RUN_PREFIX}}-J2-FX-FR1-GE1",
+        "{{RUN_PREFIX}}-J2-FX-FR1-GE2",
+        "{{RUN_PREFIX}}-J2-FX-JL1",
+        "{{RUN_PREFIX}}-J2-FX-PO2"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D7-gensec-host",
+      "legacy_id": "D7-gensec-host",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_fixing"
+      ],
+      "apply": "portable/cases/joint_gensec_host_apply.mac",
+      "restore": "portable/cases/joint_gensec_host_restore.mac",
+      "legs": [
+        "portable/cases/joint_gensec_host_apply.mac",
+        "portable/cases/joint_gensec_host_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-FX-FI1",
+        "{{RUN_PREFIX}}-J2-FX-FR1-GE1",
+        "{{RUN_PREFIX}}-J2-FX-FR1-GE2",
+        "{{RUN_PREFIX}}-J2-FX-JL1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D7-jldatu-zdis",
+      "legacy_id": "D7-jldatu-zdis",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_fixing"
+      ],
+      "apply": "portable/cases/joint_jldatu_zdis_apply.mac",
+      "restore": "portable/cases/joint_jldatu_zdis_restore.mac",
+      "legs": [
+        "portable/cases/joint_jldatu_zdis_apply.mac",
+        "portable/cases/joint_jldatu_zdis_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-FX-FI1",
+        "{{RUN_PREFIX}}-J2-FX-FR1-GE1",
+        "{{RUN_PREFIX}}-J2-FX-FR1-GE2",
+        "{{RUN_PREFIX}}-J2-FX-JL1"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-fixing-endatu",
+      "legacy_id": "D5-fixing-endatu",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [
+        "stru_spec",
+        "stru_fixing_end"
+      ],
+      "apply": "portable/cases/joint_fixing_endatu_apply.mac",
+      "restore": "portable/cases/joint_fixing_endatu_restore.mac",
+      "legs": [
+        "portable/cases/joint_fixing_endatu_apply.mac",
+        "portable/cases/joint_fixing_endatu_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-FE-FI1",
+        "{{RUN_PREFIX}}-J2-FE-FR1-GE1",
+        "{{RUN_PREFIX}}-J2-FE-FR1-GE2"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-pjoi-desp",
+      "legacy_id": "D5-pjoi-desp",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi"
+      ],
+      "apply": "portable/cases/joint_pjoi_desp_apply.mac",
+      "restore": "portable/cases/joint_pjoi_desp_restore.mac",
+      "legs": [
+        "portable/cases/joint_pjoi_desp_apply.mac",
+        "portable/cases/joint_pjoi_desp_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-PJ-FR1-PN4",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-PN4-PJ1",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-PN5-PJ1",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-SC2",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-SC3"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-pjoi-spre-cut",
+      "legacy_id": "D5-pjoi-spre-cut",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi",
+        "stru_pjoi_swap"
+      ],
+      "apply": "portable/cases/joint_pjoi_spre_cut_apply.mac",
+      "restore": "portable/cases/joint_pjoi_spre_cut_restore.mac",
+      "legs": [
+        "portable/cases/joint_pjoi_spre_cut_apply.mac",
+        "portable/cases/joint_pjoi_spre_cut_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-PJ-FR1-PN4-PJ1",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-PN5",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-PN5-PJ1",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-SC2",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-SC3"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-fixing-endatu-spre",
+      "legacy_id": "D5-fixing-endatu-spre",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_fixing_end",
+        "stru_fixing_end_swap"
+      ],
+      "apply": "portable/cases/joint_fixing_endatu_spre_apply.mac",
+      "restore": "portable/cases/joint_fixing_endatu_spre_restore.mac",
+      "legs": [
+        "portable/cases/joint_fixing_endatu_spre_apply.mac",
+        "portable/cases/joint_fixing_endatu_spre_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-FE-FI1",
+        "{{RUN_PREFIX}}-J2-FE-FR1-GE1",
+        "{{RUN_PREFIX}}-J2-FE-FR1-GE2"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-loosejoint-desp",
+      "legacy_id": "D5-loosejoint-desp",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi_loose"
+      ],
+      "apply": "portable/cases/joint_loosejoint_desp_apply.mac",
+      "restore": "portable/cases/joint_loosejoint_desp_restore.mac",
+      "legs": [
+        "portable/cases/joint_loosejoint_desp_apply.mac",
+        "portable/cases/joint_loosejoint_desp_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-LJ-FR1-PN2-PJ1",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-PN4",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-PN4-PJ1",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-SC1",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-SC3"
+      ],
+      "setup": [
+        "portable/cases/joint_setup_w3_joint2.mac",
+        "portable/cases/joint_setup_w3_joint2_loose.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-loosejoint-mixed",
+      "legacy_id": "D5-loosejoint-mixed",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi_loose"
+      ],
+      "apply": "portable/cases/joint_loosejoint_mixed_apply.mac",
+      "restore": "portable/cases/joint_loosejoint_mixed_restore.mac",
+      "legs": [
+        "portable/cases/joint_loosejoint_mixed_apply.mac",
+        "portable/cases/joint_loosejoint_mixed_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-LJ-FR1-PN2-PJ1",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-PN4",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-PN4-PJ1",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-SC1",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-SC3"
+      ],
+      "setup": [
+        "portable/cases/joint_setup_w3_joint2.mac",
+        "portable/cases/joint_setup_w3_joint2_loose.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-loosejoint-pnod",
+      "legacy_id": "D5-loosejoint-pnod",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi_loose"
+      ],
+      "apply": "portable/cases/joint_loosejoint_pnod_apply.mac",
+      "restore": "portable/cases/joint_loosejoint_pnod_restore.mac",
+      "legs": [
+        "portable/cases/joint_loosejoint_pnod_apply.mac",
+        "portable/cases/joint_loosejoint_pnod_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-LJ-FR1-PN2-PJ1",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-PN4",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-PN4-PJ1",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-SC1",
+        "{{RUN_PREFIX}}-J2-LJ-FR1-SC3"
+      ],
+      "setup": [
+        "portable/cases/joint_setup_w3_joint2.mac",
+        "portable/cases/joint_setup_w3_joint2_loose.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D5-loosejoint-become",
+      "legacy_id": "D5-loosejoint-become",
+      "batch": "w3-joint2",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_pjoi",
+        "stru_pjoi_swap",
+        "stru_pjoi_loose"
+      ],
+      "apply": "portable/cases/joint_loosejoint_become_apply.mac",
+      "restore": "portable/cases/joint_loosejoint_become_restore.mac",
+      "legs": [
+        "portable/cases/joint_pjoi_spre_cut_apply.mac",
+        "portable/cases/joint_loosejoint_become_apply.mac",
+        "portable/cases/joint_loosejoint_become_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-J2-PJ-FR1-PN4-PJ1",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-PN5",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-PN5-PJ1",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-SC1",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-SC2",
+        "{{RUN_PREFIX}}-J2-PJ-FR1-SC3"
+      ],
+      "setup": "portable/cases/joint_setup_w3_joint2.mac",
+      "export_root": "{{RUN_PREFIX}}-JNT2"
+    },
+    {
+      "id": "D8-room-panel-xdb",
+      "legacy_id": "D8-room-panel-xdb",
+      "batch": "w4-dual-db",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_attr_room",
+      "requires": [
+        "dual_db"
+      ],
+      "apply": "portable/cases/pipeline_room_panel_xdb_apply.mac@secondary",
+      "restore": "portable/cases/pipeline_room_panel_xdb_restore.mac@secondary",
+      "legs": [
+        "portable/cases/pipeline_room_panel_xdb_apply.mac@secondary",
+        "portable/cases/pipeline_room_panel_xdb_restore.mac@secondary"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W4-RM-R901-P1"
+      ],
+      "setup": "portable/cases/w4_dual_db_setup_base.mac@both",
+      "export_root": [
+        "{{RUN_PREFIX}}-W4-DB1",
+        "{{RUN_PREFIX}}-W4-DB2"
+      ]
+    },
+    {
+      "id": "D8-room-rename-xdb",
+      "legacy_id": "D8-room-rename-xdb",
+      "batch": "w4-dual-db",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_attr_room",
+      "requires": [
+        "dual_db"
+      ],
+      "apply": "portable/cases/pipeline_room_rename_xdb_apply.mac@secondary",
+      "restore": "portable/cases/pipeline_room_rename_xdb_restore.mac@secondary",
+      "legs": [
+        "portable/cases/pipeline_room_rename_xdb_apply.mac@secondary",
+        "portable/cases/pipeline_room_rename_xdb_restore.mac@secondary"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W4-NOT-ROOM",
+        "{{RUN_PREFIX}}-W4-RM-R901",
+        "{{RUN_PREFIX}}-W4-RM-STRU"
+      ],
+      "setup": "portable/cases/w4_dual_db_setup_base.mac@both",
+      "export_root": [
+        "{{RUN_PREFIX}}-W4-DB1",
+        "{{RUN_PREFIX}}-W4-DB2"
+      ]
+    },
+    {
+      "id": "S1-small-create-ctl",
+      "legacy_id": "S1-small-create-ctl",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/pipeline_small_create_apply.mac",
+      "restore": "portable/cases/pipeline_small_create_restore.mac",
+      "legs": [
+        "portable/cases/pipeline_small_create_apply.mac",
+        "portable/cases/pipeline_small_create_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T4-SM-BOX",
+        "{{RUN_PREFIX}}-T4-SM-EQ",
+        "{{RUN_PREFIX}}-T4-X-BULKZ"
+      ],
+      "setup": "portable/cases/pipeline_setup_t4_7998.mac",
+      "export_root": "{{RUN_PREFIX}}-T4-X"
+    },
+    {
+      "id": "W10-bulk-create-degraded",
+      "legacy_id": "W10-bulk-create-degraded",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "cancelled",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/pipeline_bulk_create_apply.mac",
+      "restore": "portable/cases/pipeline_bulk_create_restore.mac",
+      "legs": [
+        "portable/cases/pipeline_bulk_create_apply.mac",
+        "portable/cases/pipeline_bulk_create_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T4-BK-BOX",
+        "{{RUN_PREFIX}}-T4-BK-EQ",
+        "{{RUN_PREFIX}}-T4-X-BULKZ"
+      ],
+      "setup": "portable/cases/pipeline_setup_t4_7998.mac",
+      "export_root": "{{RUN_PREFIX}}-T4-X"
+    },
+    {
+      "id": "W9-two-db-one-save",
+      "legacy_id": "W9-two-db-one-save",
+      "batch": "w4-dual-db",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "dual_db"
+      ],
+      "apply": "portable/cases/pipeline_two_db_save_apply.mac@both",
+      "restore": "portable/cases/pipeline_two_db_save_restore.mac@both",
+      "legs": [
+        "portable/cases/pipeline_two_db_save_apply.mac@both",
+        "portable/cases/pipeline_two_db_save_restore.mac@both"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-W4-EQ-MV",
+        "{{RUN_PREFIX}}-W4-EQ-MV2"
+      ],
+      "setup": "portable/cases/w4_dual_db_setup_base.mac@both",
+      "export_root": [
+        "{{RUN_PREFIX}}-W4-DB1",
+        "{{RUN_PREFIX}}-W4-DB2"
+      ]
+    },
+    {
+      "id": "W3-claim-unclaim-save",
+      "legacy_id": "W3-claim-unclaim-save",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "unchanged",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/pipeline_stamp_claim_unclaim_save.mac",
+      "restore": null,
+      "legs": [
+        "portable/cases/pipeline_stamp_claim_unclaim_save.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T4-EQ-CLM"
+      ],
+      "setup": "portable/cases/pipeline_setup_t4_8000.mac",
+      "export_root": "{{RUN_PREFIX}}-T4",
+      "allow_noop_savework": true
+    },
+    {
+      "id": "W3-claim-kept",
+      "legacy_id": "W3-claim-kept",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "unchanged",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/pipeline_stamp_claim_apply.mac",
+      "restore": "portable/cases/pipeline_stamp_claim_restore.mac",
+      "legs": [
+        "portable/cases/pipeline_stamp_claim_apply.mac",
+        "portable/cases/pipeline_stamp_claim_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T4-EQ-CLM"
+      ],
+      "setup": "portable/cases/pipeline_setup_t4_8000.mac",
+      "export_root": "{{RUN_PREFIX}}-T4",
+      "allow_noop_savework": true
+    },
+    {
+      "id": "A3-bpfitt-bfori-change",
+      "legacy_id": "A3-bpfitt-bfori-change",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_bpfitt_bfori_apply.mac",
+      "restore": "portable/cases/ida_gaps_bpfitt_bfori_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_bpfitt_bfori_apply.mac",
+        "portable/cases/ida_gaps_bpfitt_bfori_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P4-BF1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p4.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P4"
+    },
+    {
+      "id": "D2-strtwr-move",
+      "legacy_id": "D2-strtwr-move",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_strtwr_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_strtwr_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_strtwr_move_apply.mac",
+        "portable/cases/ida_gaps_strtwr_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P4-STRTWR1",
+        "{{RUN_PREFIX}}-T5-P4-STRTWR1-P1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p4.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P4"
+    },
+    {
+      "id": "D2-aidgro-move",
+      "legacy_id": "D2-aidgro-move",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_aidgro_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_aidgro_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_aidgro_move_apply.mac",
+        "portable/cases/ida_gaps_aidgro_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P4-AID1",
+        "{{RUN_PREFIX}}-T5-P4-AIDLIN1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p4.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P4"
+    },
+    {
+      "id": "D2-handra-move",
+      "legacy_id": "D2-handra-move",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_handra_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_handra_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_handra_move_apply.mac",
+        "portable/cases/ida_gaps_handra_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P4-HR1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p4.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P4"
+    },
+    {
+      "id": "A13-grou-secondary-list",
+      "legacy_id": "A13-grou-secondary-list",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_grou_secondary_add_apply.mac",
+      "restore": "portable/cases/ida_gaps_grou_secondary_add_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_grou_secondary_add_apply.mac",
+        "portable/cases/ida_gaps_grou_secondary_add_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P5-B2",
+        "{{RUN_PREFIX}}-T5-P5-EQ1",
+        "{{RUN_PREFIX}}-T5-P5-GROU1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p5.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P5"
+    },
+    {
+      "id": "A13-gpset-gpitem-secondary",
+      "legacy_id": "A13-gpset-gpitem-secondary",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_gpset_gpitem_apply.mac",
+      "restore": "portable/cases/ida_gaps_gpset_gpitem_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_gpset_gpitem_apply.mac",
+        "portable/cases/ida_gaps_gpset_gpitem_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P5-EQ1",
+        "{{RUN_PREFIX}}-T5-P5-GPI1",
+        "{{RUN_PREFIX}}-T5-P5-GPSET1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p5.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P5"
+    },
+    {
+      "id": "A13-gpitem-gpref-vs-sitem",
+      "legacy_id": "A13-gpitem-gpref-vs-sitem",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_gpitem_gpref_vs_sitem_apply.mac",
+      "restore": "portable/cases/ida_gaps_gpitem_gpref_vs_sitem_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_gpitem_gpref_vs_sitem_apply.mac",
+        "portable/cases/ida_gaps_gpitem_gpref_vs_sitem_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P5-EQ1",
+        "{{RUN_PREFIX}}-T5-P5-EQ2",
+        "{{RUN_PREFIX}}-T5-P5-GPI-GPREF",
+        "{{RUN_PREFIX}}-T5-P5-GPI-SITEM",
+        "{{RUN_PREFIX}}-T5-P5-GPSET-GPREF",
+        "{{RUN_PREFIX}}-T5-P5-GPSET-SITEM",
+        "{{RUN_PREFIX}}-T5-P5-GPWL"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p5.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P5"
+    },
+    {
+      "id": "D2-flrcov-move",
+      "legacy_id": "D2-flrcov-move",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_flrcov_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_flrcov_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_flrcov_move_apply.mac",
+        "portable/cases/ida_gaps_flrcov_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P5-FC1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p5.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P5"
+    },
+    {
+      "id": "D2-flrlay-thk-change",
+      "legacy_id": "D2-flrlay-thk-change",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_flrlay_thk_apply.mac",
+      "restore": "portable/cases/ida_gaps_flrlay_thk_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_flrlay_thk_apply.mac",
+        "portable/cases/ida_gaps_flrlay_thk_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P5-FL1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p5.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P5"
+    },
+    {
+      "id": "D2-wlopen-move",
+      "legacy_id": "D2-wlopen-move",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_wlopen_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_wlopen_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_wlopen_move_apply.mac",
+        "portable/cases/ida_gaps_wlopen_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P5-WLO1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p5.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P5"
+    },
+    {
+      "id": "D2-bpopen-move",
+      "legacy_id": "D2-bpopen-move",
+      "batch": "w1-t4-t5",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_bpopen_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_bpopen_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_bpopen_move_apply.mac",
+        "portable/cases/ida_gaps_bpopen_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P5-BPO1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_p5.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P5"
+    },
+    {
+      "id": "S6-bran-reorder",
+      "legacy_id": "S6-bran-reorder",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/ida_gaps_bran_reorder_apply.mac",
+      "restore": "portable/cases/ida_gaps_bran_reorder_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_bran_reorder_apply.mac",
+        "portable/cases/ida_gaps_bran_reorder_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-BRAN-R",
+        "{{RUN_PREFIX}}-T5-BRAN-R-M3",
+        "{{RUN_PREFIX}}-T5-BRAN-R-M4"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p1.mac",
+        "portable/cases/ida_gaps_setup_w2_p1.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-IDA"
+    },
+    {
+      "id": "D5-stru-move-cross-frmw",
+      "legacy_id": "D5-stru-move-cross-frmw",
+      "batch": "w3-t5-stru",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_joint_cut"
+      ],
+      "apply": "portable/cases/ida_gaps_stru_move_cross_frmw_apply.mac",
+      "restore": "portable/cases/ida_gaps_stru_move_cross_frmw_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_stru_move_cross_frmw_apply.mac",
+        "portable/cases/ida_gaps_stru_move_cross_frmw_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-SJ-A",
+        "{{RUN_PREFIX}}-T5-SJ-A-FR1-SC1",
+        "{{RUN_PREFIX}}-T5-SJ-A-FR1-SC2-SN1-SJ1",
+        "{{RUN_PREFIX}}-T5-SJ-B"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p1.mac",
+        "portable/cases/ida_gaps_setup_w3_p1.mac",
+        "portable/cases/ida_gaps_setup_w3_p1_cut.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-IDA"
+    },
+    {
+      "id": "D5-sjoi-jfre-delp",
+      "legacy_id": "D5-sjoi-jfre-delp",
+      "batch": "w3-t5-stru",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_joint",
+        "stru_fixing"
+      ],
+      "apply": "portable/cases/ida_gaps_sjoi_jfre_apply.mac",
+      "restore": "portable/cases/ida_gaps_sjoi_jfre_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_sjoi_jfre_apply.mac",
+        "portable/cases/ida_gaps_sjoi_jfre_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-JFRE-FR1-SC1",
+        "{{RUN_PREFIX}}-T5-JFRE-FR1-SC2-SN1-SJ1"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p1.mac",
+        "portable/cases/ida_gaps_setup_w3_p1.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-IDA"
+    },
+    {
+      "id": "D7-gensec-spine-move",
+      "legacy_id": "D7-gensec-spine-move",
+      "batch": "w3-t5-stru",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_joint",
+        "stru_fixing"
+      ],
+      "apply": "portable/cases/ida_gaps_gensec_spine_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_gensec_spine_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_gensec_spine_move_apply.mac",
+        "portable/cases/ida_gaps_gensec_spine_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-GENSEC-FR1-GE2",
+        "{{RUN_PREFIX}}-T5-GENSEC-POINSP2",
+        "{{RUN_PREFIX}}-T5-GENSEC-SPINE",
+        "{{RUN_PREFIX}}-T5-GN-FI1"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p1.mac",
+        "portable/cases/ida_gaps_setup_w3_p1.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-IDA"
+    },
+    {
+      "id": "D7-fixing-delete-auto-prune",
+      "legacy_id": "D7-fixing-delete-auto-prune",
+      "batch": "w3-t5-stru",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "deleted",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_spec",
+        "stru_joint",
+        "stru_fixing"
+      ],
+      "apply": "portable/cases/ida_gaps_fixing_prune_apply.mac",
+      "restore": "portable/cases/ida_gaps_fixing_prune_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_fixing_prune_apply.mac",
+        "portable/cases/ida_gaps_fixing_prune_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-IDA-Z",
+        "{{RUN_PREFIX}}-T5-PR-FI1",
+        "{{RUN_PREFIX}}-T5-PRUNE",
+        "{{RUN_PREFIX}}-T5-PRUNE-FR1",
+        "{{RUN_PREFIX}}-T5-PRUNE-FR1-GE1",
+        "{{RUN_PREFIX}}-T5-PRUNE-FR1-GE2",
+        "{{RUN_PREFIX}}-T5-PRUNE-FR1-GE2-JL1",
+        "{{RUN_PREFIX}}-T5-PRUNE-FR1-GE2-JL1-PL1"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p1.mac",
+        "portable/cases/ida_gaps_setup_w3_p1.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-IDA"
+    },
+    {
+      "id": "A2-gtyp-attr-change",
+      "legacy_id": "A2-gtyp-attr-change",
+      "batch": "w1-t5-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_gtyp_attr_apply.mac",
+      "restore": "portable/cases/ida_gaps_gtyp_attr_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_gtyp_attr_apply.mac",
+        "portable/cases/ida_gaps_gtyp_attr_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-A2-PANE"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p1.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-IDA"
+    },
+    {
+      "id": "A12-attr-rule-set",
+      "legacy_id": "A12-attr-rule-set",
+      "batch": "w1-t5-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_attr_rule_set_apply.mac",
+      "restore": "portable/cases/ida_gaps_attr_rule_set_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_attr_rule_set_apply.mac",
+        "portable/cases/ida_gaps_attr_rule_set_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-BOX-RULE"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p1.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-IDA"
+    },
+    {
+      "id": "D2-pohe-move",
+      "legacy_id": "D2-pohe-move",
+      "batch": "w1-t5-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_pohe_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_pohe_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_pohe_move_apply.mac",
+        "portable/cases/ida_gaps_pohe_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-POHE1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p2.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P2"
+    },
+    {
+      "id": "D2-pohe-vertex-move",
+      "legacy_id": "D2-pohe-vertex-move",
+      "batch": "w1-t5-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_pohe_vertex_apply.mac",
+      "restore": "portable/cases/ida_gaps_pohe_vertex_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_pohe_vertex_apply.mac",
+        "portable/cases/ida_gaps_pohe_vertex_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-POHE1-F2-P1",
+        "{{RUN_PREFIX}}-T5-POHE1-F2-P2",
+        "{{RUN_PREFIX}}-T5-POHE1-F2-P3",
+        "{{RUN_PREFIX}}-T5-POHE1-F2-P4",
+        "{{RUN_PREFIX}}-T5-POHE1-F3-P3",
+        "{{RUN_PREFIX}}-T5-POHE1-F3-P4",
+        "{{RUN_PREFIX}}-T5-POHE1-F4-P3",
+        "{{RUN_PREFIX}}-T5-POHE1-F4-P4",
+        "{{RUN_PREFIX}}-T5-POHE1-F5-P3",
+        "{{RUN_PREFIX}}-T5-POHE1-F5-P4",
+        "{{RUN_PREFIX}}-T5-POHE1-F6-P3",
+        "{{RUN_PREFIX}}-T5-POHE1-F6-P4"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p2.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P2"
+    },
+    {
+      "id": "D3-cmpf-xy-move",
+      "legacy_id": "D3-cmpf-xy-move",
+      "batch": "w3-t5-cmpf",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_sbfi"
+      ],
+      "apply": "portable/cases/ida_gaps_cmpf_xy_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_cmpf_xy_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_cmpf_xy_move_apply.mac",
+        "portable/cases/ida_gaps_cmpf_xy_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-CMPF-C1",
+        "{{RUN_PREFIX}}-T5-CMPF-C1-SB1",
+        "{{RUN_PREFIX}}-T5-CMPF-GW1"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p2.mac",
+        "portable/cases/ida_gaps_setup_w3_p2.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-P2"
+    },
+    {
+      "id": "D3-cmpf-sbfi-desp",
+      "legacy_id": "D3-cmpf-sbfi-desp",
+      "batch": "w3-t5-cmpf",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_sbfi"
+      ],
+      "apply": "portable/cases/ida_gaps_cmpf_sbfi_desp_apply.mac",
+      "restore": "portable/cases/ida_gaps_cmpf_sbfi_desp_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_cmpf_sbfi_desp_apply.mac",
+        "portable/cases/ida_gaps_cmpf_sbfi_desp_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-CMPF-C1-SB1"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p2.mac",
+        "portable/cases/ida_gaps_setup_w3_p2.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-P2"
+    },
+    {
+      "id": "D3-cmpf-z-noop",
+      "legacy_id": "D3-cmpf-z-noop",
+      "batch": "w3-t5-cmpf",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "unchanged",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_sbfi"
+      ],
+      "apply": "portable/cases/ida_gaps_cmpf_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_cmpf_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_cmpf_move_apply.mac",
+        "portable/cases/ida_gaps_cmpf_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-CMPF-C1",
+        "{{RUN_PREFIX}}-T5-CMPF-C1-SB1",
+        "{{RUN_PREFIX}}-T5-CMPF-GW1"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p2.mac",
+        "portable/cases/ida_gaps_setup_w3_p2.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-P2"
+    },
+    {
+      "id": "D3-sbfi-delp-noop",
+      "legacy_id": "D3-sbfi-delp-noop",
+      "batch": "w3-t5-cmpf",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "unchanged",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "stru_sbfi"
+      ],
+      "apply": "portable/cases/ida_gaps_sbfi_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_sbfi_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_sbfi_move_apply.mac",
+        "portable/cases/ida_gaps_sbfi_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-CMPF-C1",
+        "{{RUN_PREFIX}}-T5-CMPF-C1-SB1",
+        "{{RUN_PREFIX}}-T5-CMPF-GW1"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p2.mac",
+        "portable/cases/ida_gaps_setup_w3_p2.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-P2"
+    },
+    {
+      "id": "D9-cwbran-rpath-move",
+      "legacy_id": "D9-cwbran-rpath-move",
+      "batch": "w1-t5-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_cwbran_rpath_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_cwbran_rpath_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_cwbran_rpath_move_apply.mac",
+        "portable/cases/ida_gaps_cwbran_rpath_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P3-CWB-SRC",
+        "{{RUN_PREFIX}}-T5-P3-PR-SRC2"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p3.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P3"
+    },
+    {
+      "id": "D10-zone-move-cable-posref",
+      "legacy_id": "D10-zone-move-cable-posref",
+      "batch": "w1-t5-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_zone_move_cable_posref_apply.mac",
+      "restore": "portable/cases/ida_gaps_zone_move_cable_posref_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_zone_move_cable_posref_apply.mac",
+        "portable/cases/ida_gaps_zone_move_cable_posref_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P3-CBL1",
+        "{{RUN_PREFIX}}-T5-P3-EC-SRC",
+        "{{RUN_PREFIX}}-T5-P3-PR-SRC1",
+        "{{RUN_PREFIX}}-T5-P3-RN-DST1",
+        "{{RUN_PREFIX}}-T5-P3-Z-SRC"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p3.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P3"
+    },
+    {
+      "id": "A7-reflist-routnd-change",
+      "legacy_id": "A7-reflist-routnd-change",
+      "batch": "w1-t5-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_reflist_routnd_apply.mac",
+      "restore": "portable/cases/ida_gaps_reflist_routnd_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_reflist_routnd_apply.mac",
+        "portable/cases/ida_gaps_reflist_routnd_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P3-CBL1",
+        "{{RUN_PREFIX}}-T5-P3-RN-DST1",
+        "{{RUN_PREFIX}}-T5-P3-RN-DST2"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p3.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P3"
+    },
+    {
+      "id": "A8-qualified-spre-clear",
+      "legacy_id": "A8-qualified-spre-clear",
+      "batch": "w2-pipe-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec",
+        "pipe_elbo"
+      ],
+      "apply": "portable/cases/ida_gaps_qualified_spre_clear_apply.mac",
+      "restore": "portable/cases/ida_gaps_qualified_spre_clear_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_qualified_spre_clear_apply.mac",
+        "portable/cases/ida_gaps_qualified_spre_clear_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-P3-BRAN-B1"
+      ],
+      "setup": [
+        "portable/cases/ida_gaps_setup_w1_p3.mac",
+        "portable/cases/ida_gaps_setup_w2_p3.mac"
+      ],
+      "export_root": "{{RUN_PREFIX}}-T5-P3"
+    },
+    {
+      "id": "D2-pltfrm-move",
+      "legacy_id": "D2-pltfrm-move",
+      "batch": "w1-t5-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_pltfrm_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_pltfrm_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_pltfrm_move_apply.mac",
+        "portable/cases/ida_gaps_pltfrm_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-PLT1",
+        "{{RUN_PREFIX}}-T5-PLT1-P1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p3.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P3"
+    },
+    {
+      "id": "D2-polyhe-move",
+      "legacy_id": "D2-polyhe-move",
+      "batch": "w1-t5-core",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "rvm_and_attr",
+      "requires": [],
+      "apply": "portable/cases/ida_gaps_polyhe_move_apply.mac",
+      "restore": "portable/cases/ida_gaps_polyhe_move_restore.mac",
+      "legs": [
+        "portable/cases/ida_gaps_polyhe_move_apply.mac",
+        "portable/cases/ida_gaps_polyhe_move_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-T5-POLYHE1"
+      ],
+      "setup": "portable/cases/ida_gaps_setup_w1_p3.mac",
+      "export_root": "{{RUN_PREFIX}}-T5-P3"
+    },
+    {
+      "id": "P8-pipe-bran-minimal",
+      "legacy_id": null,
+      "batch": "4a-proto",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "added",
+      "oracle": "rvm_and_attr",
+      "requires": [
+        "pipe_spec"
+      ],
+      "apply": "portable/setup_pipe_portable.mac",
+      "restore": "portable/teardown_pipe_portable.mac",
+      "legs": [
+        "portable/setup_pipe_portable.mac",
+        "portable/teardown_pipe_portable.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-PIPE-PT",
+        "{{RUN_PREFIX}}-BRAN-PT"
+      ]
+    },
+    {
+      "id": "P8-uda-equi-write",
+      "legacy_id": null,
+      "batch": "4a-proto",
+      "tier": "C",
+      "auto_restore_eligible": false,
+      "expected_net": "modified",
+      "oracle": "attr_only",
+      "requires": [
+        "uda_text"
+      ],
+      "apply": "portable/uda_equi_write_apply.mac",
+      "restore": "portable/uda_equi_write_restore.mac",
+      "legs": [
+        "portable/uda_equi_write_apply.mac",
+        "portable/uda_equi_write_restore.mac"
+      ],
+      "target_elements": [
+        "{{RUN_PREFIX}}-EQ-A"
+      ]
+    }
+  ]
+}

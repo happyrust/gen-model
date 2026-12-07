@@ -727,8 +727,10 @@ mod tests {
      {
         use crate::data_interface::generation_root::{refno_from_e3d, refno_to_e3d};
         use crate::fast_model::model_db_adapter::{
-            PersistMedium, PersistTarget, RootScope, persist_roots_batched,
-            recompute_dbnum_room_edges, render_panel_delta_statements,
+            PersistMedium, PersistTarget, persist_roots_batched,
+        };
+        use crate::fast_model::room_edge_recompute::{
+            RootScope, recompute_dbnum_room_edges, render_panel_delta_statements,
             render_recalc_panel_topology_statements,
         };
         use crate::fast_model::model_memory_store::{

@@ -1758,7 +1758,7 @@ pub fn enable_auto_initialize_new_dbnums() {
 }
 
 /// 单测里摁住 [`auto_initialize_new_dbnums`] 的进程内覆盖（0 = 按配置来）。
-/// 形状与理由同 [`XgeometryGateOverride`]：live 用例要在同一进程里先钉「缺省
+/// 形状与理由同 [`RoomMembershipOverride`]：live 用例要在同一进程里先钉「缺省
 #[cfg(test)]
 static AUTO_INITIALIZE_NEW_DBNUMS_OVERRIDE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
@@ -2417,12 +2417,6 @@ pub const MODEL_XGEOMETRY_GATE_ENV: &str = "AIOS_MODEL_XGEOMETRY_GATE";
 /// 这是核对表 R2（T2.2）的灰度开关：core 对「自身或任一祖先是 XGEOM」的元素一律
 /// 环境变量 [`MODEL_XGEOMETRY_GATE_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_xgeometry_gate() -> bool {
-    #[cfg(test)]
-    match MODEL_XGEOMETRY_GATE_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     effective_default_off_switch(
         load_ext_fields().model_xgeometry_gate,
         std::env::var(MODEL_XGEOMETRY_GATE_ENV).ok().as_deref(),
@@ -2437,12 +2431,6 @@ pub const MODEL_SIGNIFICANT_OVER_POINT_ENV: &str = "AIOS_MODEL_SIGNIFICANT_OVER_
 /// 环境变量 [`MODEL_SIGNIFICANT_OVER_POINT_ENV`] 压过配置，取值规则同
 /// [`startup_autorun`]。
 pub fn model_significant_over_point() -> bool {
-    #[cfg(test)]
-    match MODEL_SIGNIFICANT_OVER_POINT_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     effective_default_off_switch(
         load_ext_fields().model_significant_over_point,
         std::env::var(MODEL_SIGNIFICANT_OVER_POINT_ENV)
@@ -2457,12 +2445,6 @@ pub const MODEL_ENTRY_DROP_NO_GEOMETRY_ENV: &str = "AIOS_MODEL_ENTRY_DROP_NO_GEO
 /// T2c 第一批入口丢弃门（`DbOption.toml` 的 `model_entry_drop_no_geometry`，
 /// **默认 false**）。
 pub fn model_entry_drop_no_geometry() -> bool {
-    #[cfg(test)]
-    match MODEL_ENTRY_DROP_NO_GEOMETRY_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     effective_default_off_switch(
         load_ext_fields().model_entry_drop_no_geometry,
         std::env::var(MODEL_ENTRY_DROP_NO_GEOMETRY_ENV)
@@ -2594,12 +2576,6 @@ pub const MODEL_STRUCTURAL_CONNECTION_CASCADE_ENV: &str =
 /// （`aps7200_0001` 3→4、`aps250110_0001` 29→30）与九个钉死窗口两态逐字相同在
 /// 环境变量 [`MODEL_STRUCTURAL_CONNECTION_CASCADE_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_structural_connection_cascade() -> bool {
-    #[cfg(test)]
-    match MODEL_STRUCTURAL_CONNECTION_CASCADE_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     effective_default_off_switch(
         load_ext_fields().model_structural_connection_cascade,
         std::env::var(MODEL_STRUCTURAL_CONNECTION_CASCADE_ENV)
@@ -2619,12 +2595,6 @@ pub const MODEL_CABLE_ENDPOINT_CASCADE_ENV: &str = "AIOS_MODEL_CABLE_ENDPOINT_CA
 /// `cable_endpoint::tests`，真库（`zdj7200_0001` 六根电缆的假定源 + 现有窗口两态逐字相同、APS 跨库端点
 /// 环境变量 [`MODEL_CABLE_ENDPOINT_CASCADE_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_cable_endpoint_cascade() -> bool {
-    #[cfg(test)]
-    match MODEL_CABLE_ENDPOINT_CASCADE_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     effective_default_on_switch(
         load_ext_fields().model_cable_endpoint_cascade,
         std::env::var(MODEL_CABLE_ENDPOINT_CASCADE_ENV)
@@ -2644,12 +2614,6 @@ pub const MODEL_DESIGN_REFERENCE_CASCADE_ENV: &str = "AIOS_MODEL_DESIGN_REFERENC
 /// 放弃凭证前移，这一窗所有已持久化的根重算，回执点名原因。关掉（`= false` 或环境变量置 0）时不开任何
 /// 环境变量 [`MODEL_DESIGN_REFERENCE_CASCADE_ENV`] 压过配置，取值规则同 [`startup_autorun`]。
 pub fn model_design_reference_cascade() -> bool {
-    #[cfg(test)]
-    match MODEL_DESIGN_REFERENCE_CASCADE_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     effective_default_on_switch(
         load_ext_fields().model_design_reference_cascade,
         std::env::var(MODEL_DESIGN_REFERENCE_CASCADE_ENV)
@@ -2741,200 +2705,6 @@ pub fn model_element_cache() -> bool {
 /// 只认环境变量的默认开开关：拼错了当没设（回默认开），理由同 [`effective_startup_autorun`]。
 fn effective_model_element_cache(env_override: Option<&str>) -> bool {
     env_override.and_then(parse_bool_flag).unwrap_or(true)
-}
-
-/// 单测里摁住 [`model_xgeometry_gate`] 的进程内覆盖（0 = 按配置来）。
-/// 起就是 unsafe 的（并发读环境是数据竞争）；覆盖整段挂在 `cfg(test)` 下，发布二进制里
-#[cfg(test)]
-static MODEL_XGEOMETRY_GATE_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-static MODEL_XGEOMETRY_GATE_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(crate) struct XgeometryGateOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl XgeometryGateOverride {
-    pub(crate) fn set(on: bool) -> Self {
-        let lock = MODEL_XGEOMETRY_GATE_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        MODEL_XGEOMETRY_GATE_OVERRIDE
-            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for XgeometryGateOverride {
-    fn drop(&mut self) {
-        MODEL_XGEOMETRY_GATE_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// 单测里摁住 [`model_significant_over_point`] 的进程内覆盖（0 = 按配置来）。
-#[cfg(test)]
-static MODEL_SIGNIFICANT_OVER_POINT_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-static MODEL_SIGNIFICANT_OVER_POINT_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(crate) struct SignificantOverPointOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl SignificantOverPointOverride {
-    pub(crate) fn set(on: bool) -> Self {
-        let lock = MODEL_SIGNIFICANT_OVER_POINT_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        MODEL_SIGNIFICANT_OVER_POINT_OVERRIDE
-            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for SignificantOverPointOverride {
-    fn drop(&mut self) {
-        MODEL_SIGNIFICANT_OVER_POINT_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-#[cfg(test)]
-static MODEL_ENTRY_DROP_NO_GEOMETRY_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-static MODEL_ENTRY_DROP_NO_GEOMETRY_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(crate) struct ModelEntryDropNoGeometryOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl ModelEntryDropNoGeometryOverride {
-    pub(crate) fn set(on: bool) -> Self {
-        let lock = MODEL_ENTRY_DROP_NO_GEOMETRY_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        MODEL_ENTRY_DROP_NO_GEOMETRY_OVERRIDE
-            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for ModelEntryDropNoGeometryOverride {
-    fn drop(&mut self) {
-        MODEL_ENTRY_DROP_NO_GEOMETRY_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// 单测里摁住 [`model_structural_connection_cascade`] 的进程内覆盖（0 = 按配置来）。
-#[cfg(test)]
-static MODEL_STRUCTURAL_CONNECTION_CASCADE_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-static MODEL_STRUCTURAL_CONNECTION_CASCADE_OVERRIDE_LOCK: std::sync::Mutex<()> =
-    std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(crate) struct StructuralConnectionCascadeOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl StructuralConnectionCascadeOverride {
-    pub(crate) fn set(on: bool) -> Self {
-        let lock = MODEL_STRUCTURAL_CONNECTION_CASCADE_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        MODEL_STRUCTURAL_CONNECTION_CASCADE_OVERRIDE
-            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for StructuralConnectionCascadeOverride {
-    fn drop(&mut self) {
-        MODEL_STRUCTURAL_CONNECTION_CASCADE_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// 单测里摁住 [`model_cable_endpoint_cascade`] 的进程内覆盖（0 = 按配置来）。
-#[cfg(test)]
-static MODEL_CABLE_ENDPOINT_CASCADE_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-static MODEL_CABLE_ENDPOINT_CASCADE_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(crate) struct CableEndpointCascadeOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl CableEndpointCascadeOverride {
-    pub(crate) fn set(on: bool) -> Self {
-        let lock = MODEL_CABLE_ENDPOINT_CASCADE_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        MODEL_CABLE_ENDPOINT_CASCADE_OVERRIDE
-            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for CableEndpointCascadeOverride {
-    fn drop(&mut self) {
-        MODEL_CABLE_ENDPOINT_CASCADE_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// 单测里摁住 [`model_design_reference_cascade`] 的进程内覆盖（0 = 按配置来）。
-#[cfg(test)]
-static MODEL_DESIGN_REFERENCE_CASCADE_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-static MODEL_DESIGN_REFERENCE_CASCADE_OVERRIDE_LOCK: std::sync::Mutex<()> =
-    std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(crate) struct DesignReferenceCascadeOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl DesignReferenceCascadeOverride {
-    pub(crate) fn set(on: bool) -> Self {
-        let lock = MODEL_DESIGN_REFERENCE_CASCADE_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        MODEL_DESIGN_REFERENCE_CASCADE_OVERRIDE
-            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for DesignReferenceCascadeOverride {
-    fn drop(&mut self) {
-        MODEL_DESIGN_REFERENCE_CASCADE_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
 }
 
 /// 已退役的环境变量名（ADR-031）。曾经一次性覆盖收集口径，现在没有口径可覆盖。

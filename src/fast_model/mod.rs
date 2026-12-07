@@ -23,6 +23,7 @@ pub mod mesh_lod1;
 pub use aios_mesh_tessellate::mesh_coplanar_clean;
 pub(crate) mod model_artifact;
 pub mod model_db_adapter;
+pub mod room_edge_recompute;
 /// 算完就释放：生成闲下来之后放掉生成输入缓存、让分配器退页（方案 2026-12-01 的 D2 / D3）。
 pub mod model_idle_release;
 /// 初始化直写的模型侧渲染（ADR-077 D4 / D5）：切片 → 逐根 SQL（Initial + 房间边 + UPSERT 回执）→ 按 8 MiB 装笔。

@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "measured_on": "2026-12-05",
+  "measurement_target": "PortableBlank DB 101 sesno=3 (ephemeral surreal + aios-database 0.1.60)",
+  "observed_sample": {
+    "empty_equi": {
+      "refno": "16485_3",
+      "pe_exists": true,
+      "noun_row_exists": true,
+      "inst_relate_exists": false
+    },
+    "host_equi": {
+      "refno": "16485_4",
+      "pe_exists": true,
+      "noun_row_exists": true,
+      "inst_relate_exists": false
+    },
+    "host_box": {
+      "refno": "16485_5",
+      "pe_exists": true,
+      "noun_row_exists": true,
+      "inst_relate_exists": true,
+      "booled": true
+    },
+    "nbox": {
+      "refno": "16485_6",
+      "pe_exists": true,
+      "noun_row_exists": true,
+      "inst_relate_exists": false
+    }
+  },
+  "rules": {
+    "empty_equi": {
+      "writes_inst_relate": false,
+      "rvm_presence": "absent_expected",
+      "rvm_verify_handling": "allow_absent_when_empty_equi_and_assert_no_extra_in_gen",
+      "mandatory_checks": [
+        "e3d_q_attrs",
+        "surreal_pe_row",
+        "surreal_noun_row"
+      ],
+      "allow_blanket_ignore": false
+    },
+    "nbox": {
+      "writes_inst_relate": false,
+      "rvm_presence": "manifested_via_owner_host_boolean",
+      "rvm_verify_handling": "verify_owner_host_geometry_and_booled_inst_relate",
+      "mandatory_checks": [
+        "owner_host_rvm_geometry",
+        "e3d_q_attrs",
+        "surreal_pe_row",
+        "surreal_noun_row",
+        "owner_host_inst_relate_booled"
+      ],
+      "allow_blanket_ignore": false
+    }
+  }
+}

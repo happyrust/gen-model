@@ -365,7 +365,8 @@ impl IncrementHost {
         db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     ) -> anyhow::Result<bool> {
         let paused = aios_increment::dbnum_state::restore_persisted_pause_on(db).await?;
-        self.plane.set_paused_in_memory(paused);
+        // 启动恢复仅同步内存暂停标志，不触发 WakeWorkers 副作用。
+        let _ = self.plane.set_paused_in_memory(paused);
         Ok(paused)
     }
 

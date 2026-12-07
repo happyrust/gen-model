@@ -1,0 +1,244 @@
+---- MODULE IncrementControlPlane ----
+\* Formal protocol model of `crates/aios-increment` (`PhaseCoordinator` + `BatchControlPlane`).
+\* Faithfully mirrors the Rust state machine at commit 355107a341542b6f30dcf4e121250bc255d979fe.
+
+EXTENDS Naturals
+
+CONSTANTS MaxEpoch
+
+VARIABLES
+    epoch,            \* u64: active discovery epoch (0..MaxEpoch)
+    status,           \* "discovering" | "running" | "blocked" | "data_ready" | "model_running" | "model_ready"
+    currentPhase,     \* "none" | "meta" | "design"
+    metaPending,      \* 0..1: pending/running meta units in current epoch
+    desiPending,      \* 0..1: pending/running design units in current epoch
+    desiRowEpoch,     \* 0..MaxEpoch: epoch stamped on queued design batch (0 = absent)
+    desiRowState,     \* "none" | "queued" | "running" | "retired"
+    dataReady,        \* BOOLEAN
+    modelPhaseOpen,   \* BOOLEAN
+    modelInFlight,    \* BOOLEAN
+    modelReady,       \* BOOLEAN
+    wholeDesiBlocker, \* BOOLEAN: whole-phase blocker on Design
+    lastDispatchBad   \* BOOLEAN: witness if a dispatch violated phase barrier or epoch isolation
+
+vars == <<epoch, status, currentPhase, metaPending, desiPending, desiRowEpoch,
+          desiRowState, dataReady, modelPhaseOpen, modelInFlight, modelReady,
+          wholeDesiBlocker, lastDispatchBad>>
+
+Init ==
+    /\ epoch = 0
+    /\ status = "discovering"
+    /\ currentPhase = "none"
+    /\ metaPending = 0
+    /\ desiPending = 0
+    /\ desiRowEpoch = 0
+    /\ desiRowState = "none"
+    /\ dataReady = FALSE
+    /\ modelPhaseOpen = TRUE
+    /\ modelInFlight = FALSE
+    /\ modelReady = FALSE
+    /\ wholeDesiBlocker = FALSE
+    /\ lastDispatchBad = FALSE
+
+MinPhase(mp, dp, hasDesiBlocker) ==
+    IF mp > 0 THEN "meta"
+    ELSE IF dp > 0 \/ hasDesiBlocker THEN "design"
+    ELSE "none"
+
+\* crates/aios-increment/src/phase.rs :: PhaseCoordinator::begin_discovery
+BeginDiscovery ==
+    /\ epoch < MaxEpoch
+    /\ epoch' = epoch + 1
+    /\ status' = "discovering"
+    /\ currentPhase' = "none"
+    /\ metaPending' = 0
+    /\ desiPending' = 0
+    /\ dataReady' = FALSE
+    /\ modelReady' = FALSE
+    /\ modelPhaseOpen' = FALSE
+    /\ wholeDesiBlocker' = FALSE
+    /\ UNCHANGED <<desiRowEpoch, desiRowState, modelInFlight, lastDispatchBad>>
+
+\* crates/aios-increment/src/phase.rs :: PhaseCoordinator::install_manifest
+\* combined with BatchControlPlane::enqueue for a Meta+Design round (epoch 1) or Design-only round.
+InstallMetaAndDesignManifest ==
+    /\ epoch > 0
+    /\ status = "discovering"
+    /\ metaPending' = 1
+    /\ desiPending' = 1
+    /\ desiRowEpoch' = epoch
+    /\ desiRowState' = "queued"
+    /\ wholeDesiBlocker' = FALSE
+    /\ currentPhase' = "meta"
+    /\ dataReady' = FALSE
+    /\ modelReady' = FALSE
+    /\ modelPhaseOpen' = TRUE
+    /\ status' = "running"
+    /\ UNCHANGED <<epoch, modelInFlight, lastDispatchBad>>
+
+\* crates/aios-increment/src/phase.rs :: PhaseCoordinator::install_manifest([]) (settled manifest)
+InstallEmptyManifest ==
+    /\ epoch > 0
+    /\ status = "discovering"
+    /\ metaPending' = 0
+    /\ desiPending' = 0
+    /\ wholeDesiBlocker' = FALSE
+    /\ currentPhase' = "none"
+    /\ dataReady' = TRUE
+    /\ modelReady' = FALSE
+    /\ modelPhaseOpen' = TRUE
+    /\ status' = "data_ready"
+    /\ UNCHANGED <<epoch, desiRowEpoch, desiRowState, modelInFlight, lastDispatchBad>>
+
+\* crates/aios-increment/src/control_plane.rs :: BatchControlPlane::adopt_stale_rows
+AdoptStaleRows ==
+    /\ epoch > 0
+    /\ desiRowState = "queued"
+    /\ desiRowEpoch # 0
+    /\ desiRowEpoch # epoch
+    /\ desiRowEpoch' = epoch
+    /\ desiPending' = 1
+    /\ currentPhase' = MinPhase(metaPending, 1, wholeDesiBlocker)
+    /\ dataReady' = FALSE
+    /\ modelReady' = FALSE
+    /\ status' = IF wholeDesiBlocker /\ currentPhase' = "design" THEN "blocked" ELSE "running"
+    /\ UNCHANGED <<epoch, metaPending, desiRowState, modelPhaseOpen, modelInFlight,
+                   wholeDesiBlocker, lastDispatchBad>>
+
+\* crates/aios-increment/src/phase.rs :: PhaseCoordinator::reconcile_pending (Meta finished)
+CompleteMetaPhase ==
+    /\ epoch > 0
+    /\ status = "running"
+    /\ currentPhase = "meta"
+    /\ metaPending > 0
+    /\ metaPending' = 0
+    /\ currentPhase' = MinPhase(0, desiPending, wholeDesiBlocker)
+    /\ dataReady' = (currentPhase' = "none")
+    /\ status' = IF currentPhase' = "none" THEN "data_ready"
+                 ELSE IF currentPhase' = "design" /\ wholeDesiBlocker THEN "blocked"
+                 ELSE "running"
+    /\ UNCHANGED <<epoch, desiPending, desiRowEpoch, desiRowState, modelPhaseOpen,
+                   modelInFlight, modelReady, wholeDesiBlocker, lastDispatchBad>>
+
+\* crates/aios-increment/src/control_plane.rs :: BatchControlPlane::next_dispatch + finish
+DispatchAndFinishDesign ==
+    /\ epoch > 0
+    /\ status = "running"
+    /\ desiRowState = "queued"
+    /\ desiRowEpoch = epoch
+    /\ currentPhase = "design"
+    /\ ~modelInFlight
+    /\ ~wholeDesiBlocker
+    /\ lastDispatchBad' = (metaPending > 0 \/ desiRowEpoch # epoch)
+    /\ desiRowState' = "none"
+    /\ desiRowEpoch' = 0
+    /\ desiPending' = 0
+    /\ currentPhase' = MinPhase(metaPending, 0, wholeDesiBlocker)
+    /\ dataReady' = (currentPhase' = "none")
+    /\ status' = IF currentPhase' = "none" THEN "data_ready" ELSE "running"
+    /\ UNCHANGED <<epoch, metaPending, modelPhaseOpen, modelInFlight, modelReady, wholeDesiBlocker>>
+
+\* crates/aios-increment/src/control_plane.rs :: BatchControlPlane::retire_covered_window
+\* Faithfully reflects that retire_covered_window removes the queue row WITHOUT calling reconcile_pending.
+RetireCoveredDesignWindow ==
+    /\ epoch > 0
+    /\ desiRowState = "queued"
+    /\ desiRowState' = "retired"
+    /\ desiRowEpoch' = 0
+    /\ UNCHANGED <<epoch, status, currentPhase, metaPending, desiPending, dataReady,
+                   modelPhaseOpen, modelInFlight, modelReady, wholeDesiBlocker, lastDispatchBad>>
+
+\* crates/aios-increment/src/phase.rs :: PhaseCoordinator::mark_failed (whole-phase Design blocker)
+\* Faithfully reflects line 741: `self.current_phase = Some(phase)` without min(current_phase, phase).
+MarkDesignWholePhaseFailed ==
+    /\ epoch > 0
+    /\ status \in {"running", "data_ready"}
+    /\ ~wholeDesiBlocker
+    /\ wholeDesiBlocker' = TRUE
+    /\ status' = "blocked"
+    /\ currentPhase' = "design"
+    /\ dataReady' = FALSE
+    /\ modelReady' = FALSE
+    /\ UNCHANGED <<epoch, metaPending, desiPending, desiRowEpoch, desiRowState,
+                   modelPhaseOpen, modelInFlight, lastDispatchBad>>
+
+\* crates/aios-increment/src/phase.rs :: PhaseCoordinator::begin_full_model
+BeginFullModel ==
+    /\ dataReady
+    /\ ~modelInFlight
+    /\ modelInFlight' = TRUE
+    /\ status' = "model_running"
+    /\ modelReady' = FALSE
+    /\ UNCHANGED <<epoch, currentPhase, metaPending, desiPending, desiRowEpoch, desiRowState,
+                   dataReady, modelPhaseOpen, wholeDesiBlocker, lastDispatchBad>>
+
+\* crates/aios-increment/src/phase.rs :: PhaseCoordinator::end_full_model
+EndFullModel ==
+    /\ modelInFlight
+    /\ modelInFlight' = FALSE
+    /\ status' = IF dataReady THEN "data_ready" ELSE status
+    /\ UNCHANGED <<epoch, currentPhase, metaPending, desiPending, desiRowEpoch, desiRowState,
+                   dataReady, modelPhaseOpen, modelReady, wholeDesiBlocker, lastDispatchBad>>
+
+\* crates/aios-increment/src/phase.rs :: PhaseCoordinator::mark_model_ready
+\* Faithfully reflects line 965: checks data_ready & model_phase_open, but omits !model_in_flight.
+MarkModelReady ==
+    /\ dataReady
+    /\ modelPhaseOpen
+    /\ ~modelReady
+    /\ modelReady' = TRUE
+    /\ status' = "model_ready"
+    /\ UNCHANGED <<epoch, currentPhase, metaPending, desiPending, desiRowEpoch, desiRowState,
+                   dataReady, modelPhaseOpen, modelInFlight, wholeDesiBlocker, lastDispatchBad>>
+
+\* Terminal stuttering action for TLC NoDeadlock check.
+Done ==
+    /\ \/ status = "model_ready"
+       \/ status = "blocked"
+       \/ desiRowState = "retired"
+    /\ UNCHANGED vars
+
+Next ==
+    \/ BeginDiscovery
+    \/ InstallMetaAndDesignManifest
+    \/ InstallEmptyManifest
+    \/ AdoptStaleRows
+    \/ CompleteMetaPhase
+    \/ DispatchAndFinishDesign
+    \/ RetireCoveredDesignWindow
+    \/ MarkDesignWholePhaseFailed
+    \/ BeginFullModel
+    \/ EndFullModel
+    \/ MarkModelReady
+    \/ Done
+
+Spec == Init /\ [][Next]_vars
+
+TypeOK ==
+    /\ epoch \in 0..MaxEpoch
+    /\ status \in {"discovering", "running", "blocked", "data_ready", "model_running", "model_ready"}
+    /\ currentPhase \in {"none", "meta", "design"}
+    /\ metaPending \in 0..1
+    /\ desiPending \in 0..1
+    /\ desiRowEpoch \in 0..MaxEpoch
+    /\ desiRowState \in {"none", "queued", "running", "retired"}
+    /\ dataReady \in BOOLEAN
+    /\ modelPhaseOpen \in BOOLEAN
+    /\ modelInFlight \in BOOLEAN
+    /\ modelReady \in BOOLEAN
+    /\ wholeDesiBlocker \in BOOLEAN
+    /\ lastDispatchBad \in BOOLEAN
+
+PhaseBarrierRespected ==
+    ~lastDispatchBad
+
+ModelReadyExcludesInFlight ==
+    modelInFlight => ~modelReady
+
+BlockerKeepsEarliestPhase ==
+    (metaPending > 0) => (currentPhase # "design")
+
+RetireKeepsPhaseInSync ==
+    (desiRowState = "retired" /\ metaPending = 0 /\ ~wholeDesiBlocker) => dataReady
+
+====

@@ -702,58 +702,6 @@ fn the_element_cache_is_on_unless_someone_spells_the_switch_right() {
     assert!(!effective_model_element_cache(Some("off")));
 }
 
-#[test]
-fn the_p2_switch_test_overrides_win_and_reset() {
-    {
-        let _on = XgeometryGateOverride::set(true);
-        assert!(model_xgeometry_gate());
-    }
-    {
-        let _off = XgeometryGateOverride::set(false);
-        assert!(!model_xgeometry_gate());
-    }
-    {
-        let _on = SignificantOverPointOverride::set(true);
-        assert!(model_significant_over_point());
-    }
-    {
-        let _off = SignificantOverPointOverride::set(false);
-        assert!(!model_significant_over_point());
-    }
-    {
-        let _on = ModelEntryDropNoGeometryOverride::set(true);
-        assert!(model_entry_drop_no_geometry());
-    }
-    {
-        let _off = ModelEntryDropNoGeometryOverride::set(false);
-        assert!(!model_entry_drop_no_geometry());
-    }
-    {
-        let _on = StructuralConnectionCascadeOverride::set(true);
-        assert!(model_structural_connection_cascade());
-    }
-    {
-        let _off = StructuralConnectionCascadeOverride::set(false);
-        assert!(!model_structural_connection_cascade());
-    }
-    {
-        let _on = CableEndpointCascadeOverride::set(true);
-        assert!(model_cable_endpoint_cascade());
-    }
-    {
-        let _off = CableEndpointCascadeOverride::set(false);
-        assert!(!model_cable_endpoint_cascade());
-    }
-    {
-        let _on = DesignReferenceCascadeOverride::set(true);
-        assert!(model_design_reference_cascade());
-    }
-    {
-        let _off = DesignReferenceCascadeOverride::set(false);
-        assert!(!model_design_reference_cascade());
-    }
-}
-
 /// VAL-WIRE-003 / VAL-WIRE-004：`group_scosel` 默认开，环境变量双向压过配置，拼错退回配置值。
 /// 配置侧「没写」这一格用 `effective_default_on_switch(None, None)` 断言：缺省、未写或写 `true`
 /// 都求值；显式 `false` 或 `AIOS_GROUP_SCOSEL=0` / `false` 才关。与 `DbOption.toml` 里写死的

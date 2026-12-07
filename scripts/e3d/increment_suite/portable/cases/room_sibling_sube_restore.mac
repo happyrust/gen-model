@@ -1,0 +1,20 @@
+-- 登记: G01 | 语义: 一次保存删掉 EQ-RM 下的 SUBE-A、SUBE-B（连同各自的 BOX）；不排删除清理，EQ-RM 整根重生成 | expected_net: cancelled | restore 搭档: 本文件是 room/sibling_sube_apply.mac 的 restore
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P PORTABLE-CASE-ROOM-SIBLING-SUBE-RESTORE-ALIVE
+VAR !a COLLECT ALL SUBE WITH (NAME EQ '{{RUN_PREFIX}}-RM-SUBE-A')
+DO !x VALUES !a
+  !!CE = !x.dbref()
+  Q REF
+  Q MEMB
+  DELETE SUBE
+ENDDO
+VAR !b COLLECT ALL SUBE WITH (NAME EQ '{{RUN_PREFIX}}-RM-SUBE-B')
+DO !x VALUES !b
+  !!CE = !x.dbref()
+  Q REF
+  Q MEMB
+  DELETE SUBE
+ENDDO
+SAVEWORK 'AIOS suite room/sibling_sube restore: both SUBEs deleted in one save'
+$P PORTABLE-CASE-ROOM-SIBLING-SUBE-RESTORE-DONE
+ALPHA LOG END
