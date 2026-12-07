@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::batch_queue::BatchIntent;
 use crate::dbnum_state::DbnumState;
@@ -309,9 +309,199 @@ pub fn plan_steady_catch_up(
             } else {
                 Err("DBNUM 注册表里没有它")
             };
-            (dbnum, verdict)
+    (dbnum, verdict)
         })
         .collect()
+}
+
+/// 一组设计库共用的目录文件差异：与 MDB 声明不同的目录库映射到实际读取的副本路径。
+pub type CatalogueFileOverrides = BTreeMap<u32, PathBuf>;
+
+/// sweep 观察到的目录库文件：`(库号, 文件) -> 最新会话`。
+pub type ObservedCatalogueFiles = BTreeMap<(u32, PathBuf), u32>;
+
+/// 一轮摄入形态 sweep 对目录核对的裁决。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogueSweepVerdict {
+    Seeded,
+    Unchanged,
+    Run { trigger: &'static str },
+}
+
+/// 已发布模型落在哪一版目录上：`CATA dbnum -> 记在案的最旧会话`。
+pub fn oldest_catalogue_sessions(
+    libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
+) -> BTreeMap<u32, u32> {
+    let mut oldest: BTreeMap<u32, u32> = BTreeMap::new();
+    for stamps in libraries.values() {
+        for (&dbnum, &session) in stamps {
+            oldest
+                .entry(dbnum)
+                .and_modify(|kept| *kept = (*kept).min(session))
+                .or_insert(session);
+        }
+    }
+    oldest
+}
+
+/// 按实际读取的目录文件对设计库分组。
+pub fn group_libraries_by_catalogue_files(
+    libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
+    file_for: impl Fn(u32, u32) -> Option<PathBuf>,
+    declared: impl Fn(u32) -> Option<PathBuf>,
+) -> BTreeMap<CatalogueFileOverrides, BTreeMap<u32, BTreeMap<u32, u32>>> {
+    let same_file = |a: &Path, b: &Path| {
+        a.to_string_lossy().to_ascii_lowercase() == b.to_string_lossy().to_ascii_lowercase()
+    };
+    let mut groups: BTreeMap<CatalogueFileOverrides, BTreeMap<u32, BTreeMap<u32, u32>>> =
+        BTreeMap::new();
+    for (&library, stamps) in libraries {
+        let overrides: CatalogueFileOverrides = stamps
+            .keys()
+            .filter_map(|&catalogue| {
+                let read = file_for(library, catalogue)?;
+                let is_copy =
+                    declared(catalogue).is_none_or(|declared| !same_file(&declared, &read));
+                is_copy.then_some((catalogue, read))
+            })
+            .collect();
+        groups
+            .entry(overrides)
+            .or_default()
+            .insert(library, stamps.clone());
+    }
+    groups
+}
+
+/// 库级目录落款里记着 `cata_dbnum` 且 `session < target_sesno` 的设计库。
+pub fn libraries_behind_catalogue(
+    libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
+    cata_dbnum: u32,
+    target_sesno: u32,
+) -> BTreeSet<u32> {
+    libraries
+        .iter()
+        .filter(|(_, stamps)| {
+            stamps
+                .get(&cata_dbnum)
+                .is_some_and(|session| *session < target_sesno)
+        })
+        .map(|(dbnum, _)| *dbnum)
+        .collect()
+}
+
+/// 库级目录落款按监听限定拆成域内与域外两份。
+pub fn split_libraries_by_watch_scope(
+    libraries: BTreeMap<u32, BTreeMap<u32, u32>>,
+    admits: impl Fn(u32) -> bool,
+) -> (
+    BTreeMap<u32, BTreeMap<u32, u32>>,
+    BTreeMap<u32, BTreeMap<u32, u32>>,
+) {
+    libraries.into_iter().partition(|(dbnum, _)| admits(*dbnum))
+}
+
+/// 任一目录落款 `session < 文件最新` 的设计库（升序）。`None` 视为未知，不算落后。
+pub fn libraries_behind_any_catalogue(
+    libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
+    mut latest: impl FnMut(u32, u32) -> Option<u32>,
+) -> Vec<u32> {
+    libraries
+        .iter()
+        .filter(|(library, stamps)| {
+            stamps.iter().any(|(&catalogue, &session)| {
+                latest(**library, catalogue).is_some_and(|now| now > session)
+            })
+        })
+        .map(|(&library, _)| library)
+        .collect()
+}
+
+/// 对比已记录目录会话与文件当前会话，返回 `(过期库升序, 读不到会话的库数)`。
+pub fn stale_catalogue_dbnums(
+    recorded: &BTreeMap<u32, u32>,
+    latest: impl Fn(u32) -> Option<u32>,
+) -> (Vec<u32>, usize) {
+    let mut stale = Vec::new();
+    let mut unreadable = 0usize;
+    for (&dbnum, &recorded_session) in recorded {
+        match latest(dbnum) {
+            Some(now) if now > recorded_session => stale.push(dbnum),
+            Some(_) => {}
+            None => unreadable += 1,
+        }
+    }
+    stale.sort_unstable();
+    (stale, unreadable)
+}
+
+/// 与上一轮观察相比前移或新出现的目录库键。
+pub fn catalogue_files_advanced<K: Ord + Clone>(
+    previous: Option<&BTreeMap<K, u32>>,
+    observed: &BTreeMap<K, u32>,
+) -> Vec<K> {
+    observed
+        .iter()
+        .filter(|(key, now)| {
+            previous
+                .and_then(|previous| previous.get(*key))
+                .is_none_or(|seen| *now > seen)
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// 判断一轮 sweep 是否触发目录核对。
+pub fn catalogue_sweep_verdict<K: Ord + Clone>(
+    previous: Option<&BTreeMap<K, u32>>,
+    observed: &BTreeMap<K, u32>,
+    force: bool,
+) -> (CatalogueSweepVerdict, Vec<K>) {
+    let Some(previous) = previous else {
+        return (CatalogueSweepVerdict::Seeded, Vec::new());
+    };
+    let advanced = catalogue_files_advanced(Some(previous), observed);
+    let verdict = if !advanced.is_empty() {
+        CatalogueSweepVerdict::Run {
+            trigger: "catalogue_file_advanced",
+        }
+    } else if force {
+        CatalogueSweepVerdict::Run {
+            trigger: "periodic",
+        }
+    } else {
+        CatalogueSweepVerdict::Unchanged
+    };
+    (verdict, advanced)
+}
+
+/// 推进目录文件观察状态并返回本次裁决与去重升序的前移库号。
+/// `merge == false` 整表替换（全量 sweep）；`merge == true` 合并入已有状态且只对本轮传入键判前移（快道）。
+pub fn apply_catalogue_sweep_observation(
+    previous: &mut Option<ObservedCatalogueFiles>,
+    observed: ObservedCatalogueFiles,
+    merge: bool,
+    force: bool,
+) -> (CatalogueSweepVerdict, Vec<u32>) {
+    let (verdict, advanced_keys) = if merge {
+        let prev_snapshot = previous.clone();
+        let merged = previous.get_or_insert_with(BTreeMap::new);
+        for (key, sesno) in &observed {
+            merged.insert(key.clone(), *sesno);
+        }
+        catalogue_sweep_verdict(prev_snapshot.as_ref(), &observed, force)
+    } else {
+        let outcome = catalogue_sweep_verdict(previous.as_ref(), &observed, force);
+        *previous = Some(observed);
+        outcome
+    };
+    let advanced = advanced_keys
+        .into_iter()
+        .map(|(dbnum, _)| dbnum)
+        .collect::<BTreeSet<u32>>()
+        .into_iter()
+        .collect();
+    (verdict, advanced)
 }
 
 #[cfg(test)]
@@ -568,5 +758,149 @@ mod tests {
         let named = plan_steady_catch_up(&declared, &registered, |_| true, Some(&only), &gates);
         assert_eq!(named.len(), 1, "名单外与不在 MDB 的不出现");
         assert_eq!(named[0].0, 8000);
+    }
+
+    #[test]
+    fn catalogue_staleness_grouping_and_scope_predicates() {
+        let libraries: BTreeMap<u32, BTreeMap<u32, u32>> = [
+            (8000, [(7000, 184), (7001, 5)].into_iter().collect()),
+            (8001, [(7000, 100), (7001, 8)].into_iter().collect()),
+            (8002, [(7000, 185)].into_iter().collect()),
+        ]
+        .into_iter()
+        .collect();
+
+        assert_eq!(
+            oldest_catalogue_sessions(&libraries),
+            [(7000, 100), (7001, 5)].into_iter().collect()
+        );
+        assert_eq!(
+            libraries_behind_catalogue(&libraries, 7000, 185),
+            [8000, 8001].into_iter().collect()
+        );
+        let (in_scope, out_scope) =
+            split_libraries_by_watch_scope(libraries.clone(), |dbnum| dbnum != 8002);
+        assert_eq!(in_scope.keys().copied().collect::<Vec<_>>(), vec![8000, 8001]);
+        assert_eq!(out_scope.keys().copied().collect::<Vec<_>>(), vec![8002]);
+
+        let groups = group_libraries_by_catalogue_files(
+            &libraries,
+            |lib, cata| match (lib, cata) {
+                (8001, 7000) => Some(PathBuf::from("C:/acp/cata7000")),
+                (_, 7000) => Some(PathBuf::from("C:/AMS/cata7000")),
+                _ => Some(PathBuf::from("C:/AMS/cata7001")),
+            },
+            |cata| match cata {
+                7000 => Some(PathBuf::from("c:/ams/cata7000")),
+                _ => Some(PathBuf::from("c:/ams/cata7001")),
+            },
+        );
+        assert_eq!(groups.len(), 2);
+        assert!(groups.contains_key(&CatalogueFileOverrides::new()));
+        let copy_key: CatalogueFileOverrides =
+            [(7000, PathBuf::from("C:/acp/cata7000"))].into_iter().collect();
+        assert_eq!(groups[&copy_key].keys().copied().collect::<Vec<_>>(), vec![8001]);
+
+        let behind_any = libraries_behind_any_catalogue(&libraries, |lib, cata| match (lib, cata) {
+            (8000, 7000) => Some(184),
+            (8000, 7001) => Some(6),
+            (8001, 7000) => Some(120),
+            (8002, 7000) => None,
+            _ => Some(1),
+        });
+        assert_eq!(behind_any, vec![8000, 8001], "8002 未知不算落后");
+
+        let recorded: BTreeMap<u32, u32> = [(7000, 100), (7001, 10), (7002, 3)].into_iter().collect();
+        let (stale, unreadable) = stale_catalogue_dbnums(&recorded, |dbnum| match dbnum {
+            7000 => Some(105),
+            7001 => Some(10),
+            _ => None,
+        });
+        assert_eq!(stale, vec![7000]);
+        assert_eq!(unreadable, 1);
+    }
+
+    #[test]
+    fn apply_catalogue_sweep_observation_handles_replace_merge_force_and_dedup() {
+        let obs = |rows: &[(u32, &str, u32)]| -> ObservedCatalogueFiles {
+            rows.iter()
+                .map(|(dbnum, path, sesno)| ((*dbnum, PathBuf::from(path)), *sesno))
+                .collect()
+        };
+
+        let mut full_state = None;
+        assert_eq!(
+            apply_catalogue_sweep_observation(
+                &mut full_state,
+                obs(&[(7000, "/a/7000", 10), (7000, "/b/7000", 10), (7001, "/a/7001", 5)]),
+                false,
+                true,
+            ),
+            (CatalogueSweepVerdict::Seeded, Vec::new())
+        );
+        assert_eq!(
+            apply_catalogue_sweep_observation(
+                &mut full_state,
+                obs(&[(7000, "/a/7000", 11), (7000, "/b/7000", 12)]),
+                false,
+                false,
+            ),
+            (
+                CatalogueSweepVerdict::Run {
+                    trigger: "catalogue_file_advanced"
+                },
+                vec![7000]
+            ),
+            "同库两份文件前移只点名一次"
+        );
+        assert!(
+            !full_state
+                .as_ref()
+                .unwrap()
+                .contains_key(&(7001, PathBuf::from("/a/7001"))),
+            "merge=false 整表替换"
+        );
+        assert_eq!(
+            apply_catalogue_sweep_observation(
+                &mut full_state,
+                obs(&[(7000, "/a/7000", 11), (7000, "/b/7000", 12)]),
+                false,
+                true,
+            ),
+            (CatalogueSweepVerdict::Run { trigger: "periodic" }, Vec::new())
+        );
+
+        let mut partial_state = None;
+        assert_eq!(
+            apply_catalogue_sweep_observation(
+                &mut partial_state,
+                obs(&[(7000, "/a/7000", 10), (7001, "/a/7001", 5)]),
+                true,
+                false,
+            ),
+            (CatalogueSweepVerdict::Seeded, Vec::new())
+        );
+        assert_eq!(
+            apply_catalogue_sweep_observation(
+                &mut partial_state,
+                obs(&[(7000, "/a/7000", 11)]),
+                true,
+                false,
+            ),
+            (
+                CatalogueSweepVerdict::Run {
+                    trigger: "catalogue_file_advanced"
+                },
+                vec![7000]
+            )
+        );
+        assert_eq!(
+            partial_state
+                .as_ref()
+                .unwrap()
+                .get(&(7001, PathBuf::from("/a/7001"))),
+            Some(&5),
+            "merge=true 保留未扫到的键"
+        );
     }
 }
