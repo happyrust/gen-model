@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -129,11 +131,123 @@ def check_agent_docs() -> None:
                 fail(f"{name} contains broken markdown link: {match.group(1)}")
 
 
+def check_workspace_hack_invariants() -> None:
+    hint = "run `python3 scripts/sync_workspace_hack.py --generate --include-host && python3 scripts/sync_workspace_hack.py --check`"
+    root_toml = REPO_ROOT / "Cargo.toml"
+    try:
+        root_data = tomllib.loads(root_toml.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        fail(f"Failed to parse root Cargo.toml: {exc}")
+        return
+
+    members = root_data.get("workspace", {}).get("members", [])
+    if "crates/aios-workspace-hack" not in members:
+        fail(f'Root Cargo.toml [workspace].members must include "crates/aios-workspace-hack"; {hint}')
+
+    dev_profile = root_data.get("profile", {}).get("dev", {})
+    if dev_profile.get("debug") == "line-tables-only":
+        fail('[profile.dev].debug = "line-tables-only" breaks forge store sharing across worktrees')
+    if dev_profile.get("split-debuginfo") == "unpacked":
+        fail('[profile.dev].split-debuginfo = "unpacked" causes profile hash split and disk bloat')
+
+    hack_toml = REPO_ROOT / "crates/aios-workspace-hack/Cargo.toml"
+    if not hack_toml.is_file():
+        fail(f"Missing crates/aios-workspace-hack/Cargo.toml; {hint}")
+        return
+    try:
+        hack_data = tomllib.loads(hack_toml.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        fail(f"Failed to parse crates/aios-workspace-hack/Cargo.toml: {exc}")
+        return
+
+    if hack_data.get("lints", {}).get("cargo", {}).get("unused_dependencies") != "allow":
+        fail('crates/aios-workspace-hack/Cargo.toml must set [lints.cargo].unused_dependencies = "allow"')
+
+    member_names: set[str] = set()
+    member_manifests: list[tuple[str, pathlib.Path, dict]] = []
+    for member in members:
+        if member in {"python", "crates/aios-workspace-hack"}:
+            continue
+        mf = REPO_ROOT / member / "Cargo.toml" if member != "." else root_toml
+        if not mf.is_file():
+            fail(f"Missing workspace member manifest: {mf.relative_to(REPO_ROOT)}")
+            continue
+        try:
+            pdata = tomllib.loads(mf.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            fail(f"Failed to parse {mf.relative_to(REPO_ROOT)}: {exc}")
+            continue
+        pname = pdata.get("package", {}).get("name", member)
+        member_names.add(pname)
+        member_manifests.append((pname, mf, pdata))
+
+    forbidden_in_hack = {"aios_core", "surrealdb", "surrealdb-core"} | member_names
+    for sec_name in ("dependencies", "build-dependencies"):
+        sec = hack_data.get(sec_name, {})
+        for dep_key, dep_val in sec.items():
+            actual_pkg = dep_val.get("package", dep_key) if isinstance(dep_val, dict) else dep_key
+            if dep_key in forbidden_in_hack or actual_pkg in forbidden_in_hack:
+                fail(
+                    f"crates/aios-workspace-hack [{sec_name}] must not contain {actual_pkg}; {hint}"
+                )
+
+    for pname, mf, pdata in member_manifests:
+        rel = mf.relative_to(REPO_ROOT)
+        deps = pdata.get("dependencies", {})
+        bdeps = pdata.get("build-dependencies", {})
+        devs = pdata.get("dev-dependencies", {})
+
+        if "aios-workspace-hack" in deps or "aios-workspace-hack" in bdeps:
+            fail(f"{rel} must only declare aios-workspace-hack under [dev-dependencies], not production/build")
+        if "aios-workspace-hack" not in devs:
+            fail(f"{rel} missing aios-workspace-hack in [dev-dependencies]; {hint}")
+
+        if "aios_core" in deps and pname not in {"aios-database", "aios-server"}:
+            dev_ac = devs.get("aios_core")
+            ac_feats = set(dev_ac.get("features", [])) if isinstance(dev_ac, dict) else set()
+            if not {"gen_model", "project_hd"}.issubset(ac_feats):
+                fail(
+                    f'{rel} depends on aios_core and must align [dev-dependencies].aios_core features = ["gen_model", "project_hd"]'
+                )
+
+        if "aios_core" in deps or "surrealdb" in deps:
+            dev_sdb = devs.get("surrealdb")
+            sdb_feats = set(dev_sdb.get("features", [])) if isinstance(dev_sdb, dict) else set()
+            if "kv-mem" not in sdb_feats:
+                fail(
+                    f'{rel} activates surrealdb/aios_core and must align [dev-dependencies].surrealdb features = ["kv-mem"]'
+                )
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify mechanical repository invariants.")
+    parser.add_argument(
+        "--check-features",
+        action="store_true",
+        help="Also run scripts/sync_workspace_hack.py --check for resolved feature unification",
+    )
+    args = parser.parse_args()
+
     files = tracked_files()
     check_secrets_and_artifacts(files)
     check_cargo_boundaries()
     check_agent_docs()
+    check_workspace_hack_invariants()
+
+    if args.check_features:
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts/sync_workspace_hack.py"), "--check"],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            detail = (res.stdout or "") + (res.stderr or "")
+            fail(
+                "sync_workspace_hack.py --check failed; run `python3 scripts/sync_workspace_hack.py --generate --include-host`\n"
+                + detail.strip()
+            )
 
     if PROBLEMS:
         for p in PROBLEMS:

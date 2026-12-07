@@ -6,8 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
+
+CARGO_CMD = shutil.which("forge") or "cargo"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HACK_DIR = REPO_ROOT / "crates" / "aios-workspace-hack"
@@ -59,7 +62,7 @@ LINE_RE = re.compile(r"^(\S+)\s+v(\S+)(?:\s+\([^)]+\))?\s+\[([^\]]*)\]")
 
 def load_metadata() -> dict:
     raw = subprocess.check_output(
-        ["forge", "metadata", "--format-version", "1"],
+        [CARGO_CMD, "metadata", "--format-version", "1"],
         cwd=str(REPO_ROOT),
         text=True,
     )
@@ -88,7 +91,7 @@ def parse_resolved_features(
     skip_proc_macro: bool,
 ) -> dict[tuple[str, str], tuple[str, ...]]:
     proc = subprocess.run(
-        ["forge", "tree", "-e", edges, "--prefix", "none", "-f", "{p} [{f}]"] + extra_args,
+        [CARGO_CMD, "tree", "-e", edges, "--prefix", "none", "-f", "{p} [{f}]"] + extra_args,
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
