@@ -1142,6 +1142,7 @@ fn session_note(evidence: &E3dProcessEvidence) -> String {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn compare_rvms(task_dir: &Path) -> Result<Judgement, String> {
     compare_rvms_scoped(task_dir, &e3d_model::rvm_compare::CompareScope::All)
 }

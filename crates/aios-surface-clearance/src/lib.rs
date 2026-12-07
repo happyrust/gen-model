@@ -1139,7 +1139,6 @@ fn is_opening_face(mesh: &TriMesh, tri: &Triangle, normal: &Vector<Real>, q: Poi
 #[derive(Debug, Clone, Copy)]
 struct WallFrame {
     running: Vector<Real>,
-    thickness: Vector<Real>,
     arc_center_xy: Option<(f32, f32)>,
 }
 
@@ -1205,7 +1204,7 @@ fn wall_frame(mesh: &TriMesh) -> WallFrame {
         let cy = (a11 * b2 - a12 * b1) / det;
         (cx as f32, cy as f32)
     });
-    WallFrame { running, thickness, arc_center_xy, }
+    WallFrame { running, arc_center_xy, }
 }
 
 /// 命中墙面分类（§4.3）。世界 Up = +Z（E3D 的 U）。`tri` 是 q 处选定的那片三角（见 `hit_candidates`）。

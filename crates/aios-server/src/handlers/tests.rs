@@ -1227,7 +1227,7 @@ fn the_three_member_keys_are_decided_per_row_kind() {
 #[test]
 fn a_rule_member_reaches_the_response_with_all_three_keys() {
     use aios_database::data_interface::direct_tree::{ResolvedChild, ResolvedChildren};
-    use aios_database::data_interface::group_membership::{ fake_store::FakeStore, resolved_members_with_rules, };
+    use aios_database::data_interface::group_membership::fake_store::FakeStore;
     use aios_database::data_interface::scosel::{
         ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
     };

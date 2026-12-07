@@ -677,10 +677,6 @@ pub(crate) fn check_room_init_gate_with(
 }
 
 /// 供 `GET /api/v1/setup/state` 返回的房间门禁摘要。
-pub(crate) fn room_gate_summary_json(increment: &IncrementHost, mode: &str) -> Value {
-    room_gate_summary_json_with(mode, increment.startup_rooms_pending())
-}
-
 pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: bool) -> Value {
     use aios_database::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 

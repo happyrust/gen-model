@@ -761,6 +761,7 @@ pub async fn dbnums(
     })))
 }
 
+#[cfg(test)]
 pub(crate) fn append_cold_read_through_dbnums(
     rows: &mut Vec<Value>,
     databases: &[aios_database::data_interface::direct_tree::TreeDatabase],
@@ -840,6 +841,7 @@ pub(crate) fn append_cold_read_through_dbnums_with_sizes(
     rows.sort_by_key(|row| row.get("dbnum").and_then(Value::as_u64).unwrap_or_default());
 }
 
+#[cfg(test)]
 pub(crate) fn skeleton_dbnums(databases: &[aios_database::data_interface::direct_tree::TreeDatabase]) -> Vec<Value> {
     skeleton_dbnums_with_sizes(databases, |database| {
         std::fs::metadata(&database.file)
@@ -1061,6 +1063,7 @@ pub struct PruneAboveWatermarkReq {
     #[serde(flatten)]
     pub identity: ProjectReq,
     /// Must equal `{dbnum}:{watermark}` for the DELETE request.
+    #[allow(dead_code)]
     #[serde(default)]
     pub confirm: Option<String>,
 }

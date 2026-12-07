@@ -90,7 +90,6 @@ pub struct QueryAnnotationStatesResponse {
 
 #[derive(Debug, Deserialize)]
 struct AnnotationStateRow {
-    id: surrealdb::sql::Thing,
     form_id: Option<String>,
     task_id: Option<String>,
     annotation_id: Option<String>,
@@ -104,7 +103,6 @@ struct AnnotationStateRow {
     updated_by_name: Option<String>,
     updated_by_role: Option<String>,
     updated_at: Option<surrealdb::sql::Datetime>,
-    created_at: Option<surrealdb::sql::Datetime>,
     history: Option<Vec<Value>>,
 }
 

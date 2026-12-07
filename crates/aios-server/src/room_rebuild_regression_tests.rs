@@ -1,9 +1,7 @@
 //! Intentionally red regressions. Only a new embedded mem:// fixture is written;
 //! no SUL_DB, configuration, source models or process-global mirror are accessed.
 
-use super::*;
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 struct Alignment {

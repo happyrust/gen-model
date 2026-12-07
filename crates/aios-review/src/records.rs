@@ -300,7 +300,7 @@ pub(super) struct ReviewRecordRow {
     pub(super) confirmed_at: Option<surrealdb::sql::Datetime>,
     pub(super) current_node: Option<String>,
     pub(super) operator_id: Option<String>,
-    pub(super) operator_name: Option<String>,
+    #[cfg(test)]
     pub(super) slot_key: Option<String>,
     pub(super) snapshot_hash: Option<String>,
     /// 透传字段在库里存 JSON 字符串：SurrealDB 会抹掉对象里值为 NONE 的键
@@ -1448,7 +1448,6 @@ mod tests {
     use super::*;
     
     use serde_json::json;
-    use tower::ServiceExt;
 
     async fn probe_db(db_name: &str) -> surrealdb::Surreal<surrealdb::engine::any::Any> {
         let db = surrealdb::engine::any::connect("mem://")

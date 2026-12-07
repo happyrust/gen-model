@@ -2743,7 +2743,6 @@ async fn get_workflow_history(Path(id): Path<String>) -> impl IntoResponse {
     // 2. 查询工作流历史
     #[derive(Debug, Deserialize)]
     struct WorkflowRow {
-        task_id: Option<String>,
         node: Option<String>,
         action: Option<String>,
         operator_id: Option<String>,
