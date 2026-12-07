@@ -7,4 +7,6 @@ description = "Pure AVEVA SCOSel bytecode codec and evaluator DSL"
 [dependencies]
 aios_core = { workspace = true }
 e3d-attlib = { path = "../../../vendor/e3d-attlib" }
+
+[dev-dependencies]
 serde_json = { workspace = true }

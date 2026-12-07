@@ -35,7 +35,6 @@ use anyhow::anyhow;
 use chrono::{Datelike, Local, Timelike};
 use dashmap::mapref::one::Ref;
 use dashmap::{DashMap, DashSet};
-use nom::combinator::map;
 use serde_json::from_str;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
@@ -611,13 +610,6 @@ pub mod runtime_lag;
 // 添加options模块的重导出
 pub use options::DbOptionExt;
 pub use options::get_db_option_ext;
-
-#[macro_use]
-extern crate derive_more;
-
-#[macro_use]
-extern crate nom;
-extern crate anyhow;
 
 /// 进程起点，供「初始化完成」横幅报一次总耗时。
 static PROCESS_STARTED: OnceLock<Instant> = OnceLock::new();

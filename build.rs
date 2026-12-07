@@ -226,6 +226,7 @@ fn main() {
     println!("cargo:rustc-env=E3D_ATTLIB_VERSION={e3d_attlib_version}");
     println!("cargo:rustc-env=E3D_ATTLIB_BUILD_ID={e3d_attlib_build_id}");
 
+    #[cfg(target_os = "windows")]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut resource = winresource::WindowsResource::new();
         resource

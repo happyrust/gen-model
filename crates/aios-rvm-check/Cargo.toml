@@ -18,7 +18,6 @@ e3d-model = { path = "../../../vendor/e3d-model" }
 glam = { workspace = true }
 log = { workspace = true }
 parry3d = { workspace = true }
-rayon = { workspace = true }
 rvm-rs = { git = "https://github.com/happyrust/rvm-rs", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

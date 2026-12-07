@@ -127,7 +127,7 @@ fn file_body(file: tokio::fs::File, len: u64) -> Body {
         return Body::empty();
     }
     let limited = file.take(len);
-    let stream = futures_util::stream::unfold(limited, |mut file| async move {
+    let stream = futures::stream::unfold(limited, |mut file| async move {
         let mut buf = vec![0u8; 64 * 1024];
         match file.read(&mut buf).await {
             Ok(0) => None,

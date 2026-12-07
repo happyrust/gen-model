@@ -174,9 +174,8 @@ fn url_host(host: &str) -> String {
     }
 }
 
-lazy_static::lazy_static! {
-    pub static ref PLATFORM_CONFIG: PlatformConfig = PlatformConfig::from_config_file();
-}
+pub static PLATFORM_CONFIG: std::sync::LazyLock<PlatformConfig> =
+    std::sync::LazyLock::new(PlatformConfig::from_config_file);
 
 #[cfg(test)]
 mod tests {

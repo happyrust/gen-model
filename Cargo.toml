@@ -56,7 +56,6 @@ glam = { version = "0.33", features = ["serde"] }
 hex = "0.4.3"
 itertools = "0.14.0"
 log = "0.4.17"
-nom = "7.1.1"
 once_cell = "1.12.0"
 parry3d = { git = "https://gitee.com/happydpc/parry.git", package = "parry3d", features = ["serde-serialize", "rkyv"] }
 rayon = "1.10.0"
@@ -79,22 +78,18 @@ zip = { version = "4.0.0", default-features = false, features = ["deflate-flate2
 [dependencies]
 config = "0.14.1"
 bincode = { workspace = true }
-rvm-rs = { git = "https://github.com/happyrust/rvm-rs", optional = true }
+rvm-rs = { git = "https://github.com/happyrust/rvm-rs", optional = true } # forge-unused: ignore
 anyhow = { workspace = true }
 e3d-model = { path = "../vendor/e3d-model" }
 serde_json = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-zip = { workspace = true }
 once_cell = { workspace = true }
 futures = { workspace = true }
 itertools = { workspace = true }
-lazy_static = "1.4.0"
 log = { workspace = true }
-nom = { workspace = true }
 regex = { workspace = true }
-derive_more = { version = "1.0.0", features = ["deref", "deref_mut"] }
 bitflags = "2.4.0"
 chrono = { workspace = true }
 nalgebra = { git = "https://github.com/happyrust/nalgebra", rev = "b1ac7e0f4c0bd4ed347f03d18bf8a731c3b34518", features = [
@@ -106,7 +101,6 @@ nalgebra = { git = "https://github.com/happyrust/nalgebra", rev = "b1ac7e0f4c0bd
 parry3d = { workspace = true }
 aios_core = { workspace = true, features = ["gen_model"] }
 bevy_transform = { version = "0.20.1" }
-url = { workspace = true }
 e3d-io = { path = "../vendor/e3d-io" }
 e3d-attlib = { path = "../vendor/e3d-attlib" }
 plant-mbd = { path = "../vendor/plant-mbd/crates/plant-mbd" }
@@ -128,7 +122,6 @@ tokio = { workspace = true }
 serde = { workspace = true }
 sysinfo = { workspace = true }
 glam = { workspace = true }
-rkyv = { version = "0.7.45", features = ["hashbrown"] }
 
 serde_with = { version = "3.9.0", features = ["macros"] }
 rayon = { workspace = true }
@@ -142,7 +135,6 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.18", features = ["registry", "json"] }
 simplelog = { workspace = true }
 flume = { workspace = true }
-rand = "0.9.0"
 
 toml = { workspace = true }
 
@@ -209,10 +201,12 @@ aios-relay = { path = "crates/aios-relay" }
 clap = { workspace = true }
 proptest = "1"
 reqwest = { workspace = true }
+rkyv = { version = "0.7.45", features = ["hashbrown"] }
 surrealdb = { workspace = true, features = ["kv-mem"] }
 tokio = { workspace = true, features = ["test-util"] }
+zip = { workspace = true }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.31"
 
 # CSG 内核（e3d-model 带来的 manifold-rust，本仓的设计布尔与三角化也用它）在 debug 构建里也开优化：依赖里写的

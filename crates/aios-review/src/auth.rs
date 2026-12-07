@@ -349,11 +349,12 @@ pub struct VerifyData {
 
 // JWT Functions
 
-lazy_static::lazy_static! {
-    static ref JWT_CONFIG: JwtConfig = JwtConfig::from_config_file();
-    pub static ref PLATFORM_AUTH_CONFIG: PlatformAuthConfig = PlatformAuthConfig::from_config_file();
-    pub static ref REVIEW_AUTH_CONFIG: ReviewAuthConfig = ReviewAuthConfig::from_config_file();
-}
+static JWT_CONFIG: std::sync::LazyLock<JwtConfig> =
+    std::sync::LazyLock::new(JwtConfig::from_config_file);
+pub static PLATFORM_AUTH_CONFIG: std::sync::LazyLock<PlatformAuthConfig> =
+    std::sync::LazyLock::new(PlatformAuthConfig::from_config_file);
+pub static REVIEW_AUTH_CONFIG: std::sync::LazyLock<ReviewAuthConfig> =
+    std::sync::LazyLock::new(ReviewAuthConfig::from_config_file);
 
 /// 生成 form_id (UUID)
 pub fn generate_form_id() -> String {

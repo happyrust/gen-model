@@ -6,10 +6,6 @@
 
 #[macro_use]
 extern crate clap;
-#[macro_use]
-extern crate nom;
-
-extern crate strum;
 
 use aios_core::aios_db_mgr::aios_mgr::AiosDBMgr;
 use std::fs;
@@ -36,12 +32,9 @@ use aios_database::data_interface::tidb_manager::AiosDBManager;
 use aios_database::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
 use aios_database::versioned_db::database::*;
 use aios_database::run_app_with_http_hook;
-use bevy_reflect::list::List;
 use chrono::{Datelike, Local, Timelike};
 use futures::StreamExt;
-use itertools::Itertools;
-use log::{LevelFilter, error};
-use simplelog::*;
+use log::error;
 use surrealdb::opt::auth::Root;
 
 /// 增量批次把 `execute_frozen_batch_body` 连同两层 `task_local` scope 一起内联
