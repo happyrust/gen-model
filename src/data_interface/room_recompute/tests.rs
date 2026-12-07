@@ -1,3 +1,4 @@
+use crate::model_domain::room_trigger::{room_definition_change_excluding_cache_stamps, room_definition_change_excluding_cache_stamps_with_room_noun, room_definition_change_from_base_nouns_with_room_noun, room_definition_change_from_panel_descendants, room_only_work_item, room_definition_change, room_definition_change_from_base_nouns};
 use super::*;
 use crate::fast_model::room_resident::PanelDelta;
 use e3d_model::ledger::{ChangeKind, LedgerEntry};

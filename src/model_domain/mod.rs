@@ -33,6 +33,8 @@ pub mod model_update_plan;
 pub mod window_root_plan;
 /// 刚体前移（ADR-066）的纯函数层：只动 `POS / ORI` 的锚点名下、已安定的根不整根重算，投影记录
 pub mod rigid_motion;
+/// 房间触发的纯判据（窗口规划器用）。
+pub mod room_trigger;
 /// 结构连接正向级联（core `ADSTCH` 同形，联动对齐计划 C2）：窗口里的 `SJOI` / `FIXING` / `SCTN` …
 /// 正向读 `CREF` / `JOIS` / `JOIE` / `CFRA`、核对回指，把对端的生成根并进 `touched`。开关默认关。
 pub mod structural_connection;

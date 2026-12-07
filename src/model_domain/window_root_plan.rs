@@ -2554,7 +2554,7 @@ impl WindowRootSources {
                 let el = base.element(entry.refno);
                 if el.exists().ok()? {
                     let base_noun = el.element_type().ok()?;
-                    if crate::data_interface::room_recompute::is_room_definition_noun(
+                    if crate::model_domain::room_trigger::is_room_definition_noun(
                         &base_noun,
                         configured_room_noun.as_deref(),
                     ) {
@@ -2564,7 +2564,7 @@ impl WindowRootSources {
                 None
             })
             .collect();
-        let has_direct_room_trigger = crate::data_interface::room_recompute::room_definition_change_excluding_cache_stamps_with_room_noun(
+        let has_direct_room_trigger = crate::model_domain::room_trigger::room_definition_change_excluding_cache_stamps_with_room_noun(
             plan.ledger.entries(),
             &cache_stamp_refnos,
             configured_room_noun.as_deref(),
@@ -2584,7 +2584,7 @@ impl WindowRootSources {
                         && cache_stamp_refnos.contains(&(entry.refno.word0, entry.refno.word1)))
                 })
                 .filter(|entry| {
-                    !crate::data_interface::room_recompute::is_room_definition_noun(
+                    !crate::model_domain::room_trigger::is_room_definition_noun(
                         &entry.noun,
                         configured_room_noun.as_deref(),
                     )
@@ -3617,13 +3617,13 @@ pub(crate) async fn build_model_update_plan_from_window(
     // 的填法；不解析账本 `detail` 散文，仅按元数据门全集判定的 `CacheStamp` 过滤纯戳属性修改。
     let configured_room_noun = crate::fast_model::room_topology::RoomHierarchy::configured()
         .map(|hierarchy| hierarchy.room_noun().to_string());
-    if let Some(reason) = crate::data_interface::room_recompute::room_definition_change_excluding_cache_stamps(
+    if let Some(reason) = crate::model_domain::room_trigger::room_definition_change_excluding_cache_stamps(
         sources.plan.ledger.entries(),
         &sources.cache_stamp_refnos,
     )
     .or_else(|| {
         configured_room_noun.as_deref().and_then(|room_noun| {
-            crate::data_interface::room_recompute::room_definition_change_excluding_cache_stamps_with_room_noun(
+            crate::model_domain::room_trigger::room_definition_change_excluding_cache_stamps_with_room_noun(
                 sources.plan.ledger.entries(),
                 &sources.cache_stamp_refnos,
                 Some(room_noun),
@@ -3631,13 +3631,13 @@ pub(crate) async fn build_model_update_plan_from_window(
         })
     })
     .or_else(|| {
-        crate::data_interface::room_recompute::room_definition_change_from_base_nouns_with_room_noun(
+        crate::model_domain::room_trigger::room_definition_change_from_base_nouns_with_room_noun(
             &sources.type_changed_base_room_nouns,
             configured_room_noun.as_deref(),
         )
     })
     .or_else(|| {
-        crate::data_interface::room_recompute::room_definition_change_from_panel_descendants(
+        crate::model_domain::room_trigger::room_definition_change_from_panel_descendants(
             &sources.panel_descendant_room_changes,
         )
     }) {
@@ -3646,7 +3646,7 @@ pub(crate) async fn build_model_update_plan_from_window(
              root's room edges runs in this task after the roots are durable (d-819)"
         ));
         out.work_items
-            .push(crate::data_interface::room_recompute::room_only_work_item(
+            .push(crate::model_domain::room_trigger::room_only_work_item(
                 dbnum,
                 db_type,
                 target_sesno as i32,
