@@ -1322,7 +1322,7 @@ mod tests {
     /// 基线收尾（经同一条写者队列）、模型根发布前（独立、只 warning）。少一处就是「某条路写回的 DESI
     #[test]
     fn all_three_write_points_persist_catalogue_dependencies() {
-        let pipeline = include_str!("../data_interface/increment_pipeline.rs")
+        let pipeline = include_str!("../runtime_exec/increment_pipeline.rs")
             .split_once("async fn apply_one(")
             .expect("apply_one 还在").1;
         assert!(
@@ -1343,7 +1343,7 @@ mod tests {
                 && compact.contains(".send_async(WriteJob::new(sql.clone(),"),
             "基线必须经同一条属性 lane 入库 CATA 依赖（单写者不变，ADR-077 D2）"
         );
-        let publish = include_str!("../data_interface/model_refresh.rs");
+        let publish = include_str!("../runtime_exec/model_refresh.rs");
         assert!(
             publish.contains("cata_dependency::persist_for_design_subtree("),
             "模型根发布前必须入库该根子树的 CATA 依赖"
@@ -1796,7 +1796,7 @@ mod tests {
         let pending = include_str!("model_coverage/reconcile.rs").replace("\r\n", "\n");
         let both = format!(
             "{pending}\n{}",
-            include_str!("../data_interface/startup_reconcile.rs").replace("\r\n", "\n")
+            include_str!("../runtime_exec/startup_reconcile.rs").replace("\r\n", "\n")
         );
         let reconcile = pending
             .split_once("async fn reconcile_catalogue_versions(")

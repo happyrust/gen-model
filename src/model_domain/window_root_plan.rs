@@ -29,7 +29,7 @@ use crate::model_domain::generation_root::{
     enumerate_generation_roots_in_subtree, is_coarse_hierarchy_noun, is_delivery_unit_noun,
     normalized_noun, noun_is_significant, refno_from_e3d, refno_to_e3d, subtree_element_from_set,
 };
-use crate::data_interface::manual_update::DeliveryUnitSummary;
+use crate::runtime_exec::manual_update::DeliveryUnitSummary;
 use crate::model_domain::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
 use crate::model_domain::rigid_motion::{
     CandidateKind, TransformClassification, TransformUnit, WindowCandidate,

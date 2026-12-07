@@ -4,7 +4,7 @@
 //! —— 与 `run_app` 同一条路（尊重 `store_mode` 的 mem/rocksdb 选择），**不能**用
 //! `aios_core::init_test_surreal()`：那是 `src/test/` 下的测试初始化，通篇
 
-use aios_database::data_interface::manual_update::rebuild_reverse_index;
+use aios_database::runtime_exec::manual_update::rebuild_reverse_index;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

@@ -138,7 +138,7 @@ pub mod delta {
     pub use aios_rule_check::delta::*;
 
     pub fn changed_refnos_from_incr_result(
-        incr: &crate::data_interface::increment_pipeline::IncrResult,
+        incr: &crate::runtime_exec::increment_pipeline::IncrResult,
     ) -> Vec<RefU64> {
         aios_rule_check::delta::dedup_valid_changed_refnos(incr.all_changed_refnos())
     }

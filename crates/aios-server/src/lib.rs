@@ -63,8 +63,8 @@ use tower_http::trace::TraceLayer;
 
 use aios_database::e3d_direct::direct_tree::DirectTreeProvider;
 use aios_database::e3d_direct::element_attributes::ElementAttributeProvider;
-use aios_database::data_interface::task_registry::TaskRegistry;
-use aios_database::data_interface::tidb_manager::AiosDBManager;
+use aios_database::runtime_exec::task_registry::TaskRegistry;
+use aios_database::runtime_exec::tidb_manager::AiosDBManager;
 use aios_database::query_service::{QueryError, QueryService};
 
 const DEFAULT_HTTP_API_ADDR: &str = "0.0.0.0:9099";
@@ -196,7 +196,7 @@ impl ServiceIdentity {
 #[derive(Clone)]
 pub struct AppState {
     pub mgr: Arc<AiosDBManager>,
-    pub increment: Arc<aios_database::data_interface::increment_host::IncrementHost>,
+    pub increment: Arc<aios_database::runtime_exec::increment_host::IncrementHost>,
     pub tasks: &'static TaskRegistry,
     pub identity: ServiceIdentity,
     /// 启动时资源目录是否存在（spec §4.1 的 `static_assets`）。缺失不是故障：
@@ -323,7 +323,7 @@ impl ApiError {
     }
 
     pub fn from_domain_on(
-        increment: &aios_database::data_interface::increment_host::IncrementHost,
+        increment: &aios_database::runtime_exec::increment_host::IncrementHost,
         error: anyhow::Error,
     ) -> Self {
         Self::from_domain_with_ingest(error, |dbnum| increment.dbnum_ingest_state(dbnum))
@@ -347,18 +347,18 @@ impl ApiError {
         {
             classified
         } else if let Some(db_tree_error) =
-            error.downcast_ref::<aios_database::data_interface::db_tree::DbTreeError>()
+            error.downcast_ref::<aios_database::runtime_exec::db_tree::DbTreeError>()
         {
             match db_tree_error {
-                aios_database::data_interface::db_tree::DbTreeError::NotDurable => {
+                aios_database::runtime_exec::db_tree::DbTreeError::NotDurable => {
                     Self::precondition(message)
                 }
-                aios_database::data_interface::db_tree::DbTreeError::NotFound(_) => {
+                aios_database::runtime_exec::db_tree::DbTreeError::NotFound(_) => {
                     Self::not_found(message)
                 }
             }
         } else if error
-            .downcast_ref::<aios_database::data_interface::model_rebuild::ModelFullRebuildDisabled>()
+            .downcast_ref::<aios_database::runtime_exec::model_rebuild::ModelFullRebuildDisabled>()
             .is_some()
         {
             // 配置性拒绝：请求没错，是这台进程按配置不提供这个能力。落 500 会让
@@ -623,7 +623,7 @@ async fn serve_with_ready(
     };
     // 强制范围重生成的未完成留痕（issue #59）：就绪之后以 `force = false` 续跑上一进程没补齐的范围。
     // 解根与 `/model/generate` 共用这份懒建的 `direct_tree`，不另起一份骨架。
-    tokio::spawn(aios_database::data_interface::model_scope_regen::resume_pending(
+    tokio::spawn(aios_database::runtime_exec::model_scope_regen::resume_pending(
         state.mgr.clone(),
         state.direct_tree.clone(),
     ));
@@ -1893,7 +1893,7 @@ mod tests {
 
     #[test]
     fn settled_dependency_database_missing_is_unprocessable_not_retryable() {
-        let host = aios_database::data_interface::increment_host::IncrementHost::for_tests();
+        let host = aios_database::runtime_exec::increment_host::IncrementHost::for_tests();
         host.mark_data_ready_without_manifest();
         let error = ApiError::from_domain_on(
             &host,
@@ -2017,7 +2017,7 @@ mod tests {
     #[test]
     fn a_disabled_full_rebuild_is_a_409_unsupported_not_a_500() {
         let error = ApiError::from_domain(anyhow::Error::new(
-            aios_database::data_interface::model_rebuild::ModelFullRebuildDisabled,
+            aios_database::runtime_exec::model_rebuild::ModelFullRebuildDisabled,
         ));
         assert_eq!(error.status, StatusCode::CONFLICT);
         assert_eq!(error.code, "unsupported");
@@ -2031,7 +2031,7 @@ mod tests {
 
 /// 顺序执行 `aios-database` 两阶段引导，并在进入运行时循环前绑定 HTTP 服务端口。
 pub async fn run_server(
-    overrides: aios_database::data_interface::increment_host::IncrementCliOverrides,
+    overrides: aios_database::runtime_exec::increment_host::IncrementCliOverrides,
 ) -> anyhow::Result<()> {
     let base = aios_database::bootstrap::prepare_process_bootstrap(
         None,

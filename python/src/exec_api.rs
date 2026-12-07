@@ -69,14 +69,14 @@ const MAX_MODEL_RECORDS_ROOTS: usize = 64;
 /// 复刻 `on_demand_model::root_failure_is_retryable`（原函数与 `RESIDENT_MODEL_UPDATING` 为 `pub(crate)`）：
 /// 按领域错误类型判断根失败是否适合重试。
 fn root_failure_is_retryable(
-    increment: &aios_database::data_interface::increment_host::IncrementHost,
+    increment: &aios_database::runtime_exec::increment_host::IncrementHost,
     error: &anyhow::Error,
 ) -> bool {
     use aios_database::e3d_direct::direct_store::DirectStoreError;
-    use aios_database::data_interface::increment_host::{
+    use aios_database::runtime_exec::increment_host::{
         DbnumIngestState, InitializationNotReady,
     };
-    use aios_database::data_interface::on_demand_model::{
+    use aios_database::runtime_exec::on_demand_model::{
         ModelGenerationInProgress, ModelStaleAfterGeneration,
     };
     use aios_database::fast_model::model_memory_store::OverlayRejected;
@@ -394,7 +394,7 @@ pub fn full_init(
             }
             // 同上：配置里的 `watch_dbnums` 在这条路上一样生效，testbed / live A/B
             // 走的正是它，不能只让二进制路径听见这句。
-            if let Some(notice) = aios_database::data_interface::increment_host::WatchPolicy::from_config(
+            if let Some(notice) = aios_database::runtime_exec::increment_host::WatchPolicy::from_config(
                 aios_database::options::watch_dbnums(),
             )
             .mode_notice()
@@ -452,7 +452,7 @@ pub fn full_init(
 
             // 3. 收口事务依赖的自定义函数自检 + 增量状态表兼容检查 + dbnum 事件。
             //    与 run_cli 同款：自检失败中止初始化（函数缺失时跑 mutating 必炸）。
-            aios_database::data_interface::increment_pipeline::selfcheck_surreal_functions()
+            aios_database::runtime_exec::increment_pipeline::selfcheck_surreal_functions()
                 .await
                 .context("SurrealDB 自定义函数自检失败")?;
             let migrated = aios_database::store_ops::dbnum_state::ensure_increment_state_storage(&[])
@@ -496,7 +496,7 @@ pub fn full_init(
             //     登记表，不装的话库里的旧留痕撤不掉，下次服务启动续跑会把清掉的范围生成回来。
             //     读透形态不落这张表（同 `resume_pending`）。失败只告警不阻断。
             if !aios_database::options::data_face().is_read_through() {
-                use aios_database::data_interface::model_scope_regen::{
+                use aios_database::runtime_exec::model_scope_regen::{
                     install_loaded, load_all_on,
                 };
                 match load_all_on(&aios_core::SUL_DB).await {
@@ -570,7 +570,7 @@ pub fn apply_file(
                 let mut ranges = indexmap::IndexMap::new();
                 ranges.insert(path.clone(), (info, start..=end, db_type));
                 let result =
-                    aios_database::data_interface::increment_pipeline::IncrementPipeline::new()
+                    aios_database::runtime_exec::increment_pipeline::IncrementPipeline::new()
                         .apply(ranges)
                         .await;
 
@@ -635,7 +635,7 @@ pub fn execute_manual(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::data_interface::batch_worker::drain_queue_until_empty;
+                use aios_database::runtime_exec::batch_worker::drain_queue_until_empty;
 
                 let mgr = crate::db_api::manager().await?;
                 mgr.increment.restore_persisted_pause().await?;
@@ -647,7 +647,7 @@ pub fn execute_manual(
                 if aios_database::options::data_face().is_read_through() {
                     // 读透形态绝不制造数据批次、不推 applied_sesno（同 `sweep_watch_dirs` 的形态门）。
                     mgr.increment.arm_auto_work();
-                    aios_database::data_interface::startup_reconcile::reconcile_model_coverage_at_startup(
+                    aios_database::runtime_exec::startup_reconcile::reconcile_model_coverage_at_startup(
                         &mgr.increment,
                     )
                     .await;
@@ -691,7 +691,7 @@ pub fn execute_manual(
                         )
                         .await;
                     let generator =
-                        aios_database::data_interface::generator_reconcile::reconcile_generator_now(
+                        aios_database::runtime_exec::generator_reconcile::reconcile_generator_now(
                             &mgr.increment,
                             EXECUTE_MANUAL_ORIGIN,
                         )
@@ -720,7 +720,7 @@ const EXECUTE_MANUAL_ORIGIN: &str = "incr.execute_manual";
 /// 重排；那个入口（`manual_update::requeue_released_model_catch_up`）在 src 里是 crate 内可见，绑定
 /// 调不到，只能在回执里点名。
 fn model_retry_requeue_notice(
-    released: &[aios_database::data_interface::increment_host::ModelRetryReleased],
+    released: &[aios_database::runtime_exec::increment_host::ModelRetryReleased],
 ) -> Option<String> {
     if released.is_empty() {
         return None;
@@ -912,7 +912,7 @@ pub fn ensure(py: Python<'_>, refno: String, force: bool) -> PyResult<Py<PyAny>>
 enum AggRootOutcome {
     Cached,
     Generated,
-    Failed(aios_database::data_interface::on_demand_model::ScopeRootFailure),
+    Failed(aios_database::runtime_exec::on_demand_model::ScopeRootFailure),
 }
 
 struct ExecutedScope {
@@ -952,7 +952,7 @@ fn snapshot_root_receipts(roots: &[String]) -> HashMap<String, Option<ReceiptSta
 
 fn classify_scope_root_outcomes(
     roots: &[String],
-    failed_roots: &[aios_database::data_interface::on_demand_model::ScopeRootFailure],
+    failed_roots: &[aios_database::runtime_exec::on_demand_model::ScopeRootFailure],
     generated_count: usize,
     before: &HashMap<String, Option<ReceiptStamp>>,
     after: &HashMap<String, Option<ReceiptStamp>>,
@@ -960,7 +960,7 @@ fn classify_scope_root_outcomes(
 ) -> Vec<(String, AggRootOutcome)> {
     let failed_map: HashMap<
         &str,
-        &aios_database::data_interface::on_demand_model::ScopeRootFailure,
+        &aios_database::runtime_exec::on_demand_model::ScopeRootFailure,
     > = failed_roots
         .iter()
         .map(|f| (f.generation_root.as_str(), f))
@@ -1031,7 +1031,7 @@ fn aggregate_root_outcomes(
     Vec<String>,
     usize,
     usize,
-    Vec<aios_database::data_interface::on_demand_model::ScopeRootFailure>,
+    Vec<aios_database::runtime_exec::on_demand_model::ScopeRootFailure>,
     bool,
 ) {
     let mut unique_roots = Vec::new();
@@ -1149,7 +1149,7 @@ async fn count_unique_instances_across_roots(roots: &[String]) -> anyhow::Result
 }
 
 async fn execute_group_scope(
-    mgr: &std::sync::Arc<aios_database::data_interface::tidb_manager::AiosDBManager>,
+    mgr: &std::sync::Arc<aios_database::runtime_exec::tidb_manager::AiosDBManager>,
     tree: &std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
     refno: RefnoEnum,
     force: bool,
@@ -1158,7 +1158,7 @@ async fn execute_group_scope(
         GenerationRoot, configured_delivery_unit_types,
     };
     use aios_database::model_domain::model_read_route::{route_for, scope_memory_only};
-    use aios_database::data_interface::on_demand_model::{
+    use aios_database::runtime_exec::on_demand_model::{
         OnDemandModelResult, OnDemandModelStatus, ScopeRootFailure,
     };
 
@@ -1398,7 +1398,7 @@ async fn execute_group_scope(
 }
 
 async fn execute_single_scope(
-    mgr: &std::sync::Arc<aios_database::data_interface::tidb_manager::AiosDBManager>,
+    mgr: &std::sync::Arc<aios_database::runtime_exec::tidb_manager::AiosDBManager>,
     tree: &std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
     raw: &str,
     force: bool,
@@ -1548,7 +1548,7 @@ fn requested_refno_text(raw: &str) -> String {
 }
 
 fn failed_scope_json(
-    increment: &aios_database::data_interface::increment_host::IncrementHost,
+    increment: &aios_database::runtime_exec::increment_host::IncrementHost,
     raw: &str,
     error: &anyhow::Error,
 ) -> Value {
@@ -1705,7 +1705,7 @@ pub fn generate(py: Python<'_>, refnos: Vec<String>, force: bool) -> PyResult<Py
 /// 别的 dbnum 的排队行会被顺带执行；运行中的行说明另有一路排空在进行，两路各算各的独占位。
 /// `held` 行不会被派发，同库排队行由调度器并进这次重建任务（`admission_state = "merged"`）。
 fn rows_drained_beyond_rebuild(
-    rows: &[aios_database::data_interface::increment_host::QueueRow],
+    rows: &[aios_database::runtime_exec::increment_host::QueueRow],
     dbnum: u32,
 ) -> Vec<String> {
     rows.iter()
@@ -1737,11 +1737,11 @@ pub fn ensure_dbnum(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::data_interface::batch_worker::drain_queue_until_empty;
-                use aios_database::data_interface::model_dbnum_ensure;
+                use aios_database::runtime_exec::batch_worker::drain_queue_until_empty;
+                use aios_database::runtime_exec::model_dbnum_ensure;
                 use aios_database::model_domain::model_read_route::route_for;
-                use aios_database::data_interface::model_rebuild;
-                use aios_database::data_interface::task_registry::TaskState;
+                use aios_database::runtime_exec::model_rebuild;
+                use aios_database::runtime_exec::task_registry::TaskState;
 
                 let route = route_for(dbnum).await?;
                 let mgr = crate::db_api::manager().await?.clone();
@@ -1918,7 +1918,7 @@ pub fn dbnum_roots(
         .detach(|| {
             runtime().block_on(async {
                 use aios_database::model_domain::model_coverage::generation_roots_cache_current;
-                use aios_database::data_interface::model_dbnum_ensure::{
+                use aios_database::runtime_exec::model_dbnum_ensure::{
                     current_roots, task_roots,
                 };
 
@@ -2679,7 +2679,7 @@ pub fn update_aabbs(
 
 fn insert_mesh_purge_fields(
     object: &mut serde_json::Map<String, Value>,
-    purge: &aios_database::data_interface::mesh_purge::MeshPurgeReport,
+    purge: &aios_database::runtime_exec::mesh_purge::MeshPurgeReport,
 ) {
     object.insert("mesh_files_removed".into(), json!(purge.removed));
     object.insert("mesh_files_absent".into(), json!(purge.absent));
@@ -2704,7 +2704,7 @@ fn insert_mesh_purge_fields(
 /// 删失败的网格逐条告警（HTTP `annotate_geometry_purge` 的 `log::warn!` 同一口径；绑定走 stderr）。
 fn warn_mesh_purge_failures(
     what: &str,
-    purge: &aios_database::data_interface::mesh_purge::MeshPurgeReport,
+    purge: &aios_database::runtime_exec::mesh_purge::MeshPurgeReport,
 ) {
     for (mesh_id, reason) in &purge.failed {
         eprintln!("{what}：网格 {mesh_id} 删除失败（{reason}）");
@@ -2737,11 +2737,11 @@ pub fn delete_subtree(
             runtime().block_on(async {
                 use aios_database::model_domain::generation_root::configured_delivery_unit_types;
                 use aios_database::model_domain::group_membership::is_group_noun;
-                use aios_database::data_interface::mesh_purge::{ClearGeometry, MeshPurgeReport};
+                use aios_database::runtime_exec::mesh_purge::{ClearGeometry, MeshPurgeReport};
                 use aios_database::model_domain::model_read_route::{
                     ModelReadRoute, route_for, scope_memory_only,
                 };
-                use aios_database::data_interface::model_scope_regen::discard_covered_by;
+                use aios_database::runtime_exec::model_scope_regen::discard_covered_by;
                 use aios_database::fast_model::e3d_model_service::E3dModelService;
 
                 let mgr = crate::db_api::manager().await?.clone();
@@ -2933,8 +2933,8 @@ pub fn delete_dbnum(py: Python<'_>, dbnum: u32, purge_meshes: bool) -> PyResult<
                 use aios_database::store_ops::fast_delete::{
                     ModelFaceGenerationBusy, wipe_dbnum_model_face,
                 };
-                use aios_database::data_interface::mesh_purge::ClearGeometry;
-                use aios_database::data_interface::model_rebuild;
+                use aios_database::runtime_exec::mesh_purge::ClearGeometry;
+                use aios_database::runtime_exec::model_rebuild;
 
                 let mgr = crate::db_api::manager().await?;
                 mgr.increment.require_model_generation()?;
@@ -3173,7 +3173,7 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                     );
                 }
                 let insts =
-                    aios_database::data_interface::helper::query_valid_insts(&inst_refnos).await?;
+                    aios_database::runtime_exec::helper::query_valid_insts(&inst_refnos).await?;
                 if insts.is_empty() {
                     anyhow::bail!(
                         "元素 {refno} 有 {} 个实例但全部缺 aabb/world_trans（生成没收口？\
@@ -3321,8 +3321,8 @@ pub fn baseline(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::data_interface::dbnum_initialize::ModelHalf;
-                use aios_database::data_interface::manual_update::UnitGenStatus;
+                use aios_database::runtime_exec::dbnum_initialize::ModelHalf;
+                use aios_database::runtime_exec::manual_update::UnitGenStatus;
 
                 let mgr = crate::db_api::manager().await?;
                 if with_model {
@@ -3607,10 +3607,10 @@ mod tests {
         parse_refno_enum, root_failure_is_retryable, rows_drained_beyond_rebuild,
     };
     use aios_database::e3d_direct::direct_store::DirectStoreError;
-    use aios_database::data_interface::increment_host::{
+    use aios_database::runtime_exec::increment_host::{
         IncrementHost, InitializationNotReady, QueueRow,
     };
-    use aios_database::data_interface::on_demand_model::{
+    use aios_database::runtime_exec::on_demand_model::{
         ModelGenerationInProgress, ModelStaleAfterGeneration, ScopeRootFailure,
     };
     use aios_database::fast_model::model_memory_store::OverlayRejected;
@@ -3833,7 +3833,7 @@ mod tests {
 
     #[test]
     fn model_retry_requeue_notice_names_released_dbnums() {
-        use aios_database::data_interface::increment_host::ModelRetryReleased;
+        use aios_database::runtime_exec::increment_host::ModelRetryReleased;
         assert_eq!(model_retry_requeue_notice(&[]), None);
         let notice = model_retry_requeue_notice(&[
             ModelRetryReleased {
@@ -4157,7 +4157,7 @@ mod tests {
 
     #[test]
     fn mesh_purge_and_task_model_outcome_json_contracts() {
-        use aios_database::data_interface::mesh_purge::MeshPurgeReport;
+        use aios_database::runtime_exec::mesh_purge::MeshPurgeReport;
         use aios_increment::task_end::{RoomGenerationStamp, TaskModelOutcome};
         use std::collections::BTreeMap;
 

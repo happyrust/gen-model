@@ -11,7 +11,7 @@ use crate::model_domain::generation_root::{
     GenerationRoot, GenerationRootKind, enumerate_generation_roots, refno_from_e3d, refno_to_e3d,
     resolve_delivery_unit_types,
 };
-use crate::data_interface::manual_update::{ DeliveryUnitSummary, UnitPublishHint, UnitTask, collect_unit_tasks, };
+use crate::runtime_exec::manual_update::{ DeliveryUnitSummary, UnitPublishHint, UnitTask, collect_unit_tasks, };
 use crate::model_domain::structural_connection::{ StructuralConnectionCascade, roots_on_owner_chain, };
 use crate::model_domain::window_root_plan::{
     PersistedRoot, WindowImpact, WindowRootPlan, WindowRootSources, change_metadata_tier,

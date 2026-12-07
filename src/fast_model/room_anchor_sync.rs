@@ -444,7 +444,7 @@ mod tests {
         assert_eq!(stats.panels, 2);
 
         // Critical invariant: `pe` and `inst_relate` remain completely untouched!
-        assert_eq!(crate::data_interface::dbnum_initialize::baseline_counts_on(&db, 7997).await.unwrap(), (0, 0));
+        assert_eq!(crate::runtime_exec::dbnum_initialize::baseline_counts_on(&db, 7997).await.unwrap(), (0, 0));
         #[derive(serde::Deserialize)]
         struct CountRow {
             count: u64,
@@ -715,7 +715,7 @@ mod tests {
 
         assert_eq!(dump_state(&db).await, dump_state(&fresh_db).await);
         assert_eq!(
-            crate::data_interface::dbnum_initialize::baseline_counts_on(&db, 24381)
+            crate::runtime_exec::dbnum_initialize::baseline_counts_on(&db, 24381)
                 .await
                 .unwrap(),
             (0, 0)

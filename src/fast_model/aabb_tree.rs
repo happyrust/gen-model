@@ -455,8 +455,8 @@ fn force_spatial_rebuild_enabled() -> bool {
 }
 
 fn force_spatial_rebuild_flag(value: Option<&std::ffi::OsStr>) -> bool {
-    use crate::data_interface::batch_worker::ExplicitFlag;
-    match crate::data_interface::batch_worker::parse_explicit_flag(value) {
+    use crate::runtime_exec::batch_worker::ExplicitFlag;
+    match crate::runtime_exec::batch_worker::parse_explicit_flag(value) {
         ExplicitFlag::On => true,
         ExplicitFlag::Off => false,
         ExplicitFlag::Unrecognized(text) => {
@@ -1844,9 +1844,9 @@ mod tests {
         hits.sort();
 
         let whitelist = [
-            "data_interface/helper.rs",
             "fast_model/aabb_refresh.rs",
             "fast_model/aabb_tree.rs",
+            "runtime_exec/helper.rs",
         ]
         .iter()
         .map(|path| path.to_string())

@@ -810,7 +810,7 @@ fn the_assembler_wakes_on_every_landing_and_closes_the_queue_on_its_way_out() {
     let frozen = source.split_once("pub async fn generate_frozen_roots(").expect("generate_frozen_roots").1;
     let frozen = &frozen[..frozen.find("pub async fn generate_and_persist_roots(").expect("next method")];
     assert!(frozen.contains("RunAheadFor::DirectWrite,"), "{frozen}");
-    let initialize = include_str!("../../../data_interface/dbnum_initialize.rs");
+    let initialize = include_str!("../../../runtime_exec/dbnum_initialize.rs");
     assert!(initialize.contains("crate::fast_model::e3d_model_service::RunAheadFor::DirectWrite,"), "整库初始化的模型半边照旧按根数领先");
 }
 

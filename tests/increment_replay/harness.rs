@@ -290,7 +290,7 @@ pub fn derive_config(
     fs::write(out, rewritten.join("\n") + "\n").expect("write derived DbOption.toml");
 }
 
-/// 用例的 `config_overrides` 放行的键（`DbOption.toml` 的数据面事务上限，见 `src/data_interface/tx_limits.rs`）。
+/// 用例的 `config_overrides` 放行的键（`DbOption.toml` 的数据面事务上限，见 `src/runtime_exec/tx_limits.rs`）。
 pub const CONFIG_OVERRIDE_KEYS: &[&str] = &[
     "data_tx_max_bytes",
     "data_tx_max_write_rows",

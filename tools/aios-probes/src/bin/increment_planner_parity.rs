@@ -21,8 +21,8 @@ use std::time::Instant;
 use aios_core::{RefU64, RefnoEnum};
 use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
 use aios_database::model_domain::generation_root::resolve_delivery_unit_types;
-use aios_database::data_interface::increment_pipeline::IncrementPipeline;
-use aios_database::data_interface::manual_update::{
+use aios_database::runtime_exec::increment_pipeline::IncrementPipeline;
+use aios_database::runtime_exec::manual_update::{
     NetChangeDetail, NetOp, OwnerNode, OwnershipSnapshot, build_owner_overlay, build_unit_rollup,
     merge_net_change_details, propagate_deletes_to_descendants, resolve_change_unit,
 };

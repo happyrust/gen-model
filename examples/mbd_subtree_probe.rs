@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aios_database::data_interface::direct_store::TEMPLATE_DIR_ENV;
+use aios_database::runtime_exec::direct_store::TEMPLATE_DIR_ENV;
 use aios_database::fast_model::e3d_model_service::parse_refno;
 use aios_database::mbd::host::{ChainedDbResolver, noun_of, soft};
 use aios_database::mbd::object::{MbdTypeRules, support_parts};

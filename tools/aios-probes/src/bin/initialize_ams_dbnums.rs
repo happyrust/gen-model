@@ -8,8 +8,8 @@
 //! 先落（`UdaKeyMap`），所以 SYS 这一步排在设计库之前，且不可跳过。
 //! RocksDB、收尾一笔盖两枚水位——与 dbnum 任务那条路同一个编排（`dbnum_initialize::initialize`）。
 //! cargo run --release --bin initialize_ams_dbnums -- --with-model 8000
-use aios_database::data_interface::dbnum_initialize::ModelHalf;
-use aios_database::data_interface::tidb_manager::AiosDBManager;
+use aios_database::runtime_exec::dbnum_initialize::ModelHalf;
+use aios_database::runtime_exec::tidb_manager::AiosDBManager;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
     // 两条 lane 排空时各打一行账（`persist lane drained: …`）；初始化编排的收尾一行走 println。
     let log_config = simplelog::ConfigBuilder::new()
         .add_filter_allow_str("aios_database::store_ops::persist_writer")
-        .add_filter_allow_str("aios_database::data_interface::dbnum_initialize").set_time_format_rfc3339().build();
+        .add_filter_allow_str("aios_database::runtime_exec::dbnum_initialize").set_time_format_rfc3339().build();
     let _ = simplelog::TermLogger::init(
         simplelog::LevelFilter::Info,
         log_config,
@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
 
     aios_database::attach_store_connected().await?;
     // 与 `run_cli` 的 schema 段同一套 DEFINE（函数 + 索引）：空店上没有它们，基线的计数与
-    aios_database::data_interface::table_parity::init_schema_on(&aios_core::SUL_DB).await?;
+    aios_database::runtime_exec::table_parity::init_schema_on(&aios_core::SUL_DB).await?;
     if with_model {
         // 模型面的谓词全靠 `idx_*_anc`；全新库上没人替它建。语句自带 `IF NOT EXISTS`。
         aios_core::SUL_DB.query(aios_database::fast_model::pdms_inst::INST_RELATE_INDEX_SQL).await?.check()?;
@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
                     .iter()
                     .filter(|unit| {
                         unit.status
-                            == aios_database::data_interface::manual_update::UnitGenStatus::Generated
+                            == aios_database::runtime_exec::manual_update::UnitGenStatus::Generated
                     })
                     .count();
                 println!(

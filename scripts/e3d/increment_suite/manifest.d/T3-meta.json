@@ -921,7 +921,7 @@
           "/AIOS-SUITE-T3-BRAN-R",
           "/AIOS-SUITE-T3-EQ-CP"
         ],
-        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/model_domain/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/model_domain/window_root_plan.rs 的 change_metadata_tier）。 只动了成员的 NAME，记 metadata_only。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 改名的是成员，不是交付单元自身，不记。",
+        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/model_domain/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/model_domain/window_root_plan.rs 的 change_metadata_tier）。 只动了成员的 NAME，记 metadata_only。交付删除记录：src/runtime_exec/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 改名的是成员，不是交付单元自身，不记。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "meta/member_rename_apply.mac": {
@@ -1115,7 +1115,7 @@
           "/AIOS-SUITE-T3-EQ-Z2",
           "/AIOS-SUITE-T3-EQ-M"
         ],
-        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/model_domain/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/model_domain/window_root_plan.rs 的 change_metadata_tier）。 两个容器各只动了 NAME，记 metadata_only，不上卷、不级联；下面的 BRAN-R、EQ-Z2 的记录没有被写过，连候选都不该有（对照）。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 PIPE、ZONE 是容器，不是交付单元，不记。 现有的容器改名用例 G04-frmw-rename 打在房间容器上（房间语义盖过了它），这条是普通容器。",
+        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/model_domain/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/model_domain/window_root_plan.rs 的 change_metadata_tier）。 两个容器各只动了 NAME，记 metadata_only，不上卷、不级联；下面的 BRAN-R、EQ-Z2 的记录没有被写过，连候选都不该有（对照）。交付删除记录：src/runtime_exec/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 PIPE、ZONE 是容器，不是交付单元，不记。 现有的容器改名用例 G04-frmw-rename 打在房间容器上（房间语义盖过了它），这条是普通容器。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "meta/container_rename_apply.mac": {

@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::e3d_direct::direct_store::DirectSchema;
 use crate::e3d_direct::direct_tree::DirectTreeService;
-use crate::data_interface::task_registry::{TASK_KIND_RVM_CHECK, TaskRegistry, TaskState};
+use crate::runtime_exec::task_registry::{TASK_KIND_RVM_CHECK, TaskRegistry, TaskState};
 
 pub use aios_rvm_check::check::*;
 

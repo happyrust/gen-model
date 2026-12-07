@@ -446,8 +446,8 @@ fn the_window_planner_carries_no_second_collector_arm() {
 
 #[test]
 fn preview_and_execution_share_the_effective_planner_dispatch() {
-    let execution = include_str!("../../../data_interface/increment_pipeline.rs");
-    let preview = include_str!("../../../data_interface/manual_update.rs")
+    let execution = include_str!("../../../runtime_exec/increment_pipeline.rs");
+    let preview = include_str!("../../../runtime_exec/manual_update.rs")
         .split_once("async fn preview_one_dbnum(")
         .expect("preview entry exists")
         .1
@@ -1196,22 +1196,22 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
         .split_once("\n#[cfg(test)]\nmod tests")
         .expect("planner production half").0;
     let hints = concat!(
-        include_str!("../../../data_interface/manual_update/rollup.rs"),
+        include_str!("../../../runtime_exec/manual_update/rollup.rs"),
         "\n",
-        include_str!("../../../data_interface/manual_update/types.rs"),
+        include_str!("../../../runtime_exec/manual_update/types.rs"),
         "\n",
-        include_str!("../../../data_interface/manual_update.rs"),
+        include_str!("../../../runtime_exec/manual_update.rs"),
     )
     .replace("\r\n", "\n");
     let hints = hints
         .split_once("\n#[cfg(test)]\nmod ")
         .expect("manual_update production half").0;
     let worker = [
-        include_str!("../../../data_interface/batch_worker/task_context.rs"),
-        include_str!("../../../data_interface/increment_host.rs"),
+        include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
+        include_str!("../../../runtime_exec/increment_host.rs"),
         include_str!("../../../../crates/aios-increment/src/failure.rs"),
-        include_str!("../../../data_interface/batch_worker/runner.rs"),
-        include_str!("../../../data_interface/batch_worker.rs"),
+        include_str!("../../../runtime_exec/batch_worker/runner.rs"),
+        include_str!("../../../runtime_exec/batch_worker.rs"),
     ]
     .into_iter()
     .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))
@@ -1265,7 +1265,7 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
         ..Default::default()
     };
     let named = vec![unit.root_refno.clone()];
-    let off = crate::data_interface::manual_update::collect_unit_tasks(
+    let off = crate::runtime_exec::manual_update::collect_unit_tasks(
         std::slice::from_ref(&unit),
         &[],
         7997,
@@ -1276,7 +1276,7 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
     );
     assert_eq!(off.len(), 1);
     assert!(off[0].unit_publish.is_none(), "基线 None：D10 名单上的根也不带提示");
-    let on = crate::data_interface::manual_update::collect_unit_tasks(
+    let on = crate::runtime_exec::manual_update::collect_unit_tasks(
         std::slice::from_ref(&unit),
         &[],
         7997,
@@ -1288,7 +1288,7 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
     assert!(
         matches!(
             on[0].unit_publish,
-            Some(crate::data_interface::manual_update::UnitPublishHint { source_start_sesno: 41, no_model_only: true, })
+            Some(crate::runtime_exec::manual_update::UnitPublishHint { source_start_sesno: 41, no_model_only: true, })
         ),
         "基线 Some 才带提示——这条守卫不是空转"
     );
@@ -1307,7 +1307,7 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
     let construct = squeezed
         .find("unit_publish:unit_publish_base_sesno.map(|source_start_sesno|UnitPublishHint{").expect("构造提示的那一处");
     assert!(withhold < construct, "摘基线在构造提示之前");
-    let withheld = crate::data_interface::manual_update::collect_unit_tasks(
+    let withheld = crate::runtime_exec::manual_update::collect_unit_tasks(
         std::slice::from_ref(&unit),
         &[],
         7997,

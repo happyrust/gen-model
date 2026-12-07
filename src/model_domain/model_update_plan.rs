@@ -9,7 +9,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
-use crate::data_interface::manual_update::{
+use crate::runtime_exec::manual_update::{
     DeliveryUnitSummary, NetChangeDetail, NetOp, OwnerNode, merge_net_change_details,
     resolve_unit_rollup_on,
 };
@@ -465,7 +465,7 @@ pub(crate) async fn reroute_derived_geometry_units(
         return out;
     }
     let unit_types = configured_delivery_unit_types();
-    match crate::data_interface::manual_update::load_base_graph_on(
+    match crate::runtime_exec::manual_update::load_base_graph_on(
         db,
         targets.iter().copied().collect(),
     )
@@ -917,8 +917,8 @@ pub(crate) async fn build_model_update_plan_with_policy(
         }
     }
     // 删除往下传（见 `propagate_deletes_to_descendants`）。放在基线删除还原之后：
-    let (post_owners, _) = crate::data_interface::manual_update::build_owner_overlay(range_eles);
-    let folded = crate::data_interface::manual_update::propagate_deletes_to_descendants(
+    let (post_owners, _) = crate::runtime_exec::manual_update::build_owner_overlay(range_eles);
+    let folded = crate::runtime_exec::manual_update::propagate_deletes_to_descendants(
         &mut details,
         |refno| post_owners.get(&refno).and_then(|node| node.owner),
     );
@@ -1621,7 +1621,7 @@ mod tests {
             (25, vec![EleOperationData::new(child.refno(), 25, EleOperationDetail::Deleted)]),
             (26, vec![EleOperationData::new(equi.refno(), 26, EleOperationDetail::Deleted)]),
         ]);
-        let merged = crate::data_interface::manual_update::merge_net_change_details(&range);
+        let merged = crate::runtime_exec::manual_update::merge_net_change_details(&range);
         let deleted = merged
             .iter()
             .filter(|detail| detail.net == NetOp::Deleted)

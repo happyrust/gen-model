@@ -9,7 +9,7 @@ use surrealdb::{Surreal, engine::any::Any};
 
 use aios_core::SUL_DB;
 
-use crate::data_interface::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
+use crate::runtime_exec::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 
 pub(crate) use crate::e3d_direct::primitives::RANGE_END;
 const RANGE_TABLES: &[&str] = &[
@@ -794,7 +794,7 @@ pub async fn delete_dbnum_fast(dbnum: u32) -> anyhow::Result<FastDeleteDbnumResu
     let mut result = wipe_dbnum_rows(dbnum, WatermarkDisposal::DropRow).await?;
     // 上面那一趟的范围取自本库 `pe` 行；`pe` 从来没圈到过的模型行（按需生成对基线没落的库落的、初始化中途
     result.model_residue_rows = wipe_model_residue_after_delete_on(&SUL_DB, dbnum).await?;
-    crate::data_interface::projection_removal::clear_dbnum(dbnum, false)?;
+    crate::runtime_exec::projection_removal::clear_dbnum(dbnum, false)?;
     // 生成根账本这一页随库一起没了（ADR-079）：库里没有逐根的行，进程里也不该再记着它们。
     crate::model_domain::model_root_ledger::forget_dbnum(dbnum);
     crate::model_domain::cata_dependency::forget_persisted_catalogue_rows(
@@ -830,7 +830,7 @@ pub(crate) async fn wipe_dbnum_for_reinit_on(
 /// 进程内「这个库的模型」作废：投影（走删除入口，`spool_tombstones` 时先落读透墓碑，落不下就一样都
 /// 不动）、生成根账本、空间树，并把读路由翻到内存。整库重建与整库模型清理共用；**不**动目录 memo
 fn forget_dbnum_model_in_process(dbnum: u32, spool_tombstones: bool) -> anyhow::Result<()> {
-    crate::data_interface::projection_removal::clear_dbnum(dbnum, spool_tombstones)?;
+    crate::runtime_exec::projection_removal::clear_dbnum(dbnum, spool_tombstones)?;
     crate::model_domain::model_root_ledger::forget_dbnum(dbnum);
     crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
     crate::model_domain::model_read_route::announce_source_changed(
@@ -3670,7 +3670,7 @@ mod tests {
     /// 清库会整份作废进程级目录记忆，拿着 memo 单测那把锁跑；锁留在同步栈上，不跨 `.await`。
     #[test]
     fn wiping_for_reinit_on_one_database_leaves_the_other_alone() {
-        use crate::data_interface::dbnum_initialize::{
+        use crate::runtime_exec::dbnum_initialize::{
             baseline_counts_on, two_databases_sharing_a_dbnum,
         };
         let _memo = crate::model_domain::cata_dependency::memo_test_guard();
@@ -3779,7 +3779,7 @@ mod tests {
         let db = cross_library_rooms("entry_clear", false).await;
 
         let cleared =
-            crate::data_interface::dbnum_initialize::clear_model_face_before_initial_on(&db, 7997)
+            crate::runtime_exec::dbnum_initialize::clear_model_face_before_initial_on(&db, 7997)
                 .await
                 .unwrap();
         assert_eq!(cleared, 1, "按需生成落下的那一行构件行");

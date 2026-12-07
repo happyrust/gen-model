@@ -575,7 +575,7 @@ pub(crate) async fn clear_room_rebuild_edges_on(
 pub(crate) async fn run_rooms_rebuild(
     mut ticket: aios_database::fast_model::room_resident::RebuildTicket,
     mut receipt: aios_database::fast_model::room_reinit::ReinitRun<'static>,
-    increment: std::sync::Arc<aios_database::data_interface::increment_host::IncrementHost>,
+    increment: std::sync::Arc<aios_database::runtime_exec::increment_host::IncrementHost>,
 ) {
     use aios_database::fast_model::room_load::RoomLoadPolicy;
     use aios_database::fast_model::room_reinit::{self as reinit, RecordSettle, ReinitStage};

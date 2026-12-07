@@ -1,10 +1,11 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 
 $production = @(
   'crates/aios-server/src',
   'src/lib.rs',
-  'src/data_interface',
+  'src/runtime_exec',
   'src/e3d_direct',
+  'src/fast_model/room_sync',
   'src/model_domain',
   'src/store_ops',
   'python/src'

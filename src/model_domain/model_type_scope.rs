@@ -210,7 +210,7 @@ mod tests {
         assert!(reason.contains(MODEL_TYPE_CONFIG_KEY), "{reason}");
         assert!(reason.contains("数据增量不受影响"), "{reason}");
         assert!(!reason.contains("不在本期执行范围"), "类型限定不得借用范围判定的措辞: {reason}");
-        assert!(!reason.contains(crate::data_interface::increment_host::WATCH_CONFIG_KEY), "类型限定不得借用监听限定的措辞: {reason}");
+        assert!(!reason.contains(crate::runtime_exec::increment_host::WATCH_CONFIG_KEY), "类型限定不得借用监听限定的措辞: {reason}");
         clear_for_tests();
     }
 }

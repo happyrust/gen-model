@@ -16,7 +16,7 @@ use e3d_model::primitive_instance::PrimitiveMeshKey;
 use glam::DMat4;
 use serde::{Deserialize, Serialize};
 
-use crate::data_interface::projection_removal::RemovalAuthority;
+use crate::runtime_exec::projection_removal::RemovalAuthority;
 use crate::fast_model::e3d_mesh_store::LineKind;
 use crate::fast_model::e3d_model_service::ModelTarget;
 

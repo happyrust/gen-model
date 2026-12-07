@@ -1,5 +1,5 @@
 use crate::consts::*;
-use crate::data_interface::db_model::{TUBI_CONNECT_TOL, TUBI_TOL};
+use crate::runtime_exec::db_model::{TUBI_CONNECT_TOL, TUBI_TOL};
 use crate::store_ops::structs::PlantAxisMap;
 use crate::fast_model;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, resolve_desi_comp, shared};

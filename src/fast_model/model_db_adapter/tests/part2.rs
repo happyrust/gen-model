@@ -1328,7 +1328,7 @@ async fn room_off_keeps_model_settlement_and_an_explicit_rebuild_after_reenable_
     .await.expect("persist model while room membership is disabled");
     assert!(without_rooms.failed.is_empty(), "{:?}", without_rooms.failed);
     assert_eq!(without_rooms.room_edges, 0);
-    let model_tail = crate::data_interface::task_end::commit_task_end_on(
+    let model_tail = crate::runtime_exec::task_end::commit_task_end_on(
         &db,
         &aios_increment::task_end::TaskEnd {
             dbnum: BATCH_DBNUM,
@@ -1433,15 +1433,15 @@ fn room_membership_is_computed_per_root_before_the_write_and_rides_the_same_tran
     // 生产调用方：dbnum 任务在开工时冻一次（`TaskRoomCalculator::freeze()`，一任务一台，B/T1）；
     // 没有任务语境的 process-store 发布仍按组冻一次（`frozen_room_calculator()`）。
     for (file, source, freeze) in [
-        ("model_refresh.rs", include_str!("../../../data_interface/model_refresh.rs").to_string(), "frozen_room_calculator()"),
+        ("model_refresh.rs", include_str!("../../../runtime_exec/model_refresh.rs").to_string(), "frozen_room_calculator()"),
         (
             "batch_worker.rs",
             [
-                include_str!("../../../data_interface/batch_worker/task_context.rs"),
-                include_str!("../../../data_interface/increment_host.rs"),
+                include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
+                include_str!("../../../runtime_exec/increment_host.rs"),
                 include_str!("../../../../crates/aios-increment/src/failure.rs"),
-                include_str!("../../../data_interface/batch_worker/runner.rs"),
-                include_str!("../../../data_interface/batch_worker.rs"),
+                include_str!("../../../runtime_exec/batch_worker/runner.rs"),
+                include_str!("../../../runtime_exec/batch_worker.rs"),
             ]
             .into_iter()
             .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))

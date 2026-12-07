@@ -1296,7 +1296,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "data_interface::direct_store::tests::explicit_e3d_version_overrides_legacy_directory_in_shared_loader",
+                "runtime_exec::direct_store::tests::explicit_e3d_version_overrides_legacy_directory_in_shared_loader",
                 "--nocapture",
             ])
             .env(CHILD, "1")

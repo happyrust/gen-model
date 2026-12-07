@@ -204,7 +204,7 @@ pub struct QueryService {
     repo: PathBuf,
     driver: E3dDriver,
     direct_tree: crate::e3d_direct::direct_tree::DirectTreeProvider,
-    increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -295,13 +295,13 @@ impl QueryService {
                 option.project_name.clone(),
                 option.mdb_name.clone(),
             ),
-            increment: Arc::new(crate::data_interface::increment_host::IncrementHost::for_tests()),
+            increment: Arc::new(crate::runtime_exec::increment_host::IncrementHost::for_tests()),
         })
     }
 
     pub fn with_increment(
         mut self,
-        increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+        increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
     ) -> Self {
         self.increment = increment;
         self
@@ -404,7 +404,7 @@ impl QueryService {
         }
         crate::fast_model::spatial_state::ensure_spatial_ready()
             .map_err(|error| QueryError::new("UPDATING", error))?;
-        let registry = crate::data_interface::task_registry::TaskRegistry::global();
+        let registry = crate::runtime_exec::task_registry::TaskRegistry::global();
         let (published_version, stale) = match dbnum {
             Some(dbnum) => {
                 let model_sesno = crate::store_ops::dbnum_state::read(dbnum)

@@ -53,7 +53,7 @@ fn without_space(source: &str) -> String { source.chars().filter(|c| !c.is_white
 
 #[test]
 fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
-    let watcher = include_str!("../src/data_interface/increment_manager.rs");
+    let watcher = include_str!("../src/runtime_exec/increment_manager.rs");
     let sweep = function_body(watcher, "async fn sweep_watch_dirs(");
     for forbidden in [
         "mdb_memory_store::",

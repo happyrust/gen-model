@@ -1,4 +1,4 @@
-//! 房间增量：整库重算、反向传播、读透（自 `data_interface` 迁出，plan 2026-12-07 dissolve-data-interface Wave 4）。
+//! 房间增量：整库重算、反向传播、读透（自 `runtime_exec` 迁出，plan 2026-12-07 dissolve-data-interface Wave 4）。
 
 pub mod room_read_through;
 /// 面板自身的变化 → 本库整库房间归属重算（`RoomOnly`，d-819 / ADR-073 D13）：变更集里的房间定义族

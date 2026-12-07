@@ -8,7 +8,7 @@ pub use aios_increment::increment_tail::{
 };
 
 pub(crate) fn active_source_token(dbnum: u32, end_sesno: i32) -> Option<String> {
-    crate::data_interface::batch_worker::active_frozen_source()
+    crate::runtime_exec::batch_worker::active_frozen_source()
         .ok()
         .flatten()
         .filter(|source| {

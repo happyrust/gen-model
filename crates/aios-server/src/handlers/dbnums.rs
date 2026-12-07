@@ -9,10 +9,10 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::increment_host::{
+use aios_database::runtime_exec::increment_host::{
     IncrementHost, InitializationNotReady, ManualEnqueueOptions,
 };
-use aios_database::data_interface::on_demand_model::{
+use aios_database::runtime_exec::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
 };
 use crate::{ApiError, AppState};
@@ -72,7 +72,7 @@ pub(crate) fn reinitialize_admits(
     dbnum: u32,
 ) -> bool {
     match db_type {
-        Some(db_type) => aios_database::data_interface::increment_manager::watch_scope_admits(
+        Some(db_type) => aios_database::runtime_exec::increment_manager::watch_scope_admits(
             increment,
             &db_type.trim().to_ascii_uppercase(),
             dbnum,
@@ -999,7 +999,7 @@ pub(crate) fn awaiting_manual_initialization_of(
     row: &serde_json::Map<String, Value>,
     auto_initialize_new_dbnums: bool,
 ) -> bool {
-    !aios_database::data_interface::increment_manager::automatic_discovery_admits(
+    !aios_database::runtime_exec::increment_manager::automatic_discovery_admits(
         row.get("db_type").and_then(Value::as_str).unwrap_or_default(),
         row.get("initialized").and_then(Value::as_bool) != Some(false),
         auto_initialize_new_dbnums,
@@ -1011,7 +1011,7 @@ pub(crate) fn awaiting_manual_initialization_of(
 /// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
 pub(crate) fn annotate_exclusion(
     rows: &mut [Value],
-    exclusion_of: impl Fn(&str, u32) -> Option<aios_database::data_interface::manual_update::Exclusion>,
+    exclusion_of: impl Fn(&str, u32) -> Option<aios_database::runtime_exec::manual_update::Exclusion>,
 ) {
     for row in rows.iter_mut() {
         let Some(object) = row.as_object_mut() else {
@@ -1080,7 +1080,7 @@ pub(crate) fn ensure_model_face_idle(increment: &IncrementHost, dbnum: u32) -> R
             row.state, row.task_id
         )));
     }
-    if let Some(receipt) = aios_database::data_interface::model_rebuild::active_for_dbnum(dbnum) {
+    if let Some(receipt) = aios_database::runtime_exec::model_rebuild::active_for_dbnum(dbnum) {
         return Err(ApiError::conflict(format!(
             "dbnum {dbnum} 有整库重建在飞（task_id={}），稍后再清理模型",
             receipt.task_id
@@ -1142,7 +1142,7 @@ pub async fn dbnum_model_delete(
     ensure_model_face_idle(&state.increment, dbnum)?;
     // 「一并删除网格文件」那一格只是一个开关：收键 / 删行 / 删几何的先后都在 `wipe_dbnum_model_face`
     // 里（生成锁之内收、行删完再清；spec §4.5.1D），handler 自己不收键、不删文件。
-    let geometry = aios_database::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
+    let geometry = aios_database::runtime_exec::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
     let result = aios_database::store_ops::fast_delete::wipe_dbnum_model_face(dbnum, geometry)
         .await
         .map_err(|error| {
@@ -1243,7 +1243,7 @@ pub async fn queue_snapshot(State(state): State<AppState>) -> Json<serde_json::V
         // 去哪儿取那个库的失败原因，都在这里——否则读队列的人得自己再取一趟
         "blockers": initialization.blocked_by,
         "shadowed": initialization.shadowed,
-        "node_generate_ingest": aios_database::data_interface::node_generate_ingest::queue_block(&state.increment),
+        "node_generate_ingest": aios_database::runtime_exec::node_generate_ingest::queue_block(&state.increment),
     }))
 }
 
@@ -1290,17 +1290,17 @@ pub async fn search(
     Query(request): Query<SearchReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let source = aios_database::data_interface::db_tree::TreeSource::parse(request.source.as_deref())
+    let source = aios_database::runtime_exec::db_tree::TreeSource::parse(request.source.as_deref())
         .map_err(ApiError::bad_request)?;
     if request.query.trim().is_empty() {
         return Err(ApiError::bad_request("query 不能为空"));
     }
     let limit = request.limit.unwrap_or(100).clamp(1, 500);
     let cursor = request.cursor.unwrap_or(0);
-    if source == aios_database::data_interface::db_tree::TreeSource::Db {
-        aios_database::data_interface::db_tree::ensure_db_tree_available()
+    if source == aios_database::runtime_exec::db_tree::TreeSource::Db {
+        aios_database::runtime_exec::db_tree::ensure_db_tree_available()
             .map_err(|error| ApiError::from_domain(error.into()))?;
-        let (hits, total, truncated) = aios_database::data_interface::db_tree::db_search_names_on(
+        let (hits, total, truncated) = aios_database::runtime_exec::db_tree::db_search_names_on(
             &aios_core::SUL_DB,
             &request.query,
             limit,

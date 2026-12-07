@@ -683,7 +683,7 @@ fn by_name_then_refno(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::increment_pipeline::{DatacenterDeleteRecord, render_datacenter_delete_insert_ignore};
+    use crate::runtime_exec::increment_pipeline::{DatacenterDeleteRecord, render_datacenter_delete_insert_ignore};
     use surrealdb::engine::any::connect;
 
     fn refu(n: u64) -> RefU64 { RefU64((7997u64 << 32) | n) }

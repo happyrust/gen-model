@@ -125,7 +125,7 @@ pub struct DbOptionExt {
     /// 命令行 `serve --watch-dbnum` 压过它；SYS meta 不受限。它与
     /// `manual_db_nums` / `exclude_db_nums` 无关（那两个已被剥夺增量否决权），
     /// 也不是 `--debug-dbnum`（那个额外带链路追踪且进不了配置文件）。
-    /// 口径与全部护栏见 [`crate::data_interface::watch_scope`]。
+    /// 口径与全部护栏见 [`crate::runtime_exec::watch_scope`]。
     #[serde(default)]
     pub watch_dbnums: Option<Vec<u32>>,
 
@@ -178,7 +178,7 @@ pub struct DbOptionExt {
     #[serde(default)]
     pub model_full_rebuild_enabled: Option<bool>,
 
-    /// 数据面事务切块上限三件（`data_interface::tx_limits`）：一笔事务的 SQL 字节 / 写行 /
+    /// 数据面事务切块上限三件（`runtime_exec::tx_limits`）：一笔事务的 SQL 字节 / 写行 /
     /// 一块的元素数。不写 = 2 MiB / 5000 / 1000（plan 2026-09-06 §3 D3）。
     #[serde(default)]
     pub data_tx_max_bytes: Option<u64>,
@@ -1596,7 +1596,7 @@ fn data_face_notice_for(configured: Option<&str>, env_override: Option<&str>) ->
 /// 配置里的增量监听限定域（`DbOption.toml` 的 `watch_dbnums`，**默认空 = 全范围**）。
 /// 只读扩展字段、不触发 `aios_core::get_db_option()` 的完整配置装载，因此在没有
 /// 命令行 `serve --watch-dbnum` 压过它；生效取值、来源与全部护栏统一由
-/// [`crate::data_interface::watch_scope`] 裁决，别的地方不要直接读这个函数来做
+/// [`crate::runtime_exec::watch_scope`] 裁决，别的地方不要直接读这个函数来做
 pub fn watch_dbnums() -> Vec<u32> {
     normalise_watch_dbnums(load_ext_fields().watch_dbnums.as_deref())
 }

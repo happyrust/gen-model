@@ -3333,7 +3333,7 @@ pub async fn record_startup_init(result: Result<&StartupInitOutcome, &anyhow::Er
             .map(StartupInitOutcome::expected_dbnums)
             .unwrap_or_default(),
         duration_ms: result.ok().map(|outcome| outcome.elapsed_ms),
-        rss_bytes: crate::data_interface::model_concurrency::process_rss_bytes(),
+        rss_bytes: crate::runtime_exec::model_concurrency::process_rss_bytes(),
         at: chrono::Local::now().to_rfc3339(),
     };
     {

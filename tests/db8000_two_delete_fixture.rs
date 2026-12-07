@@ -11,8 +11,8 @@ use aios_core::RefnoEnum;
 use aios_core::pdms_types::RefU64;
 use aios_e3d_record::db_file_header::snapshot_presence;
 use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
-use aios_database::data_interface::increment_pipeline::IncrementPipeline;
-use aios_database::data_interface::manual_update::{NetOp, merge_net_changes};
+use aios_database::runtime_exec::increment_pipeline::IncrementPipeline;
+use aios_database::runtime_exec::manual_update::{NetOp, merge_net_changes};
 use archive::{ExtractedFixture, verify_and_extract};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ impl Db8000Fixture {
         &self,
         start: u32,
         end: u32,
-    ) -> aios_database::data_interface::increment_pipeline::CollectedWindow {
+    ) -> aios_database::runtime_exec::increment_pipeline::CollectedWindow {
         IncrementPipeline::collect_window(&self.parent_deleted, start as i32..=end as i32)
             .expect("collect db8000 terminal net window")
     }

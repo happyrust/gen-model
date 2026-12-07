@@ -195,7 +195,7 @@ async fn assert_dual_same(case: &str, mem: &Surreal<Any>, fork: &Surreal<Any>, s
 /// 暂存库建库初始化（T0.3）＝生产启动序列减去 update_dbnum_event（F4：该事件
 /// `staging::lifecycle::init_staging_schema`——本套件排练的就是生产那个函数。
 async fn replay_startup_defines(db: &Surreal<Any>) -> anyhow::Result<()> {
-    crate::data_interface::table_parity::init_schema_on(db).await
+    crate::runtime_exec::table_parity::init_schema_on(db).await
 }
 
 async fn info_for_db(db: &Surreal<Any>) -> String {
@@ -1150,7 +1150,7 @@ async fn dual_multi_target_update_sets_every_listed_record_only() {
 /// `'` / `\` 原样往返；`zone_refno` 索引仍可用。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_datacenter_delete_refno_ids_insert_ignore() {
-    use crate::data_interface::increment_pipeline::{DatacenterDeleteRecord, render_datacenter_delete_insert_ignore};
+    use crate::runtime_exec::increment_pipeline::{DatacenterDeleteRecord, render_datacenter_delete_insert_ignore};
     let Some((mem, fork, _guard)) = dual_dbs("datacenter_delete").await else {
         return;
     };

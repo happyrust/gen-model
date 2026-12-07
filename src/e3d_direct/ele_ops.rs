@@ -80,7 +80,7 @@ pub fn terminal_persist_changes(
 }
 
 impl PersistElementChange {
-    /// 终态落库语句由 `data_interface::element_batch` 按**批**渲染（批量先删后插，plan 2026-09-06
+    /// 终态落库语句由 `runtime_exec::element_batch` 按**批**渲染（批量先删后插，plan 2026-09-06
 
     pub fn is_add(&self) -> bool { matches!(self.state, PersistElementState::Add(_)) }
 
@@ -1173,7 +1173,7 @@ fn render_uda_row_content(ele_data: &EleData, att_map: &NamedAttrMap, uda_keys: 
 }
 
 /// 一个元素终态的**行形状**：`pe` / `<NOUN>` / `ATT_UDA` / `pe_owner` 边。
-/// rocksdb 形态下基线与增量都经 `data_interface::element_batch` 把它们攒成
+/// rocksdb 形态下基线与增量都经 `runtime_exec::element_batch` 把它们攒成
 /// 「先删后插」的批（每表一条 `INSERT IGNORE INTO … [..]`，plan 2026-09-06 §3 D2）——语句形状
 /// `NamedAttrMap::gen_sur_json`、UDA 行 = `gen_sur_json_uda`、边 = [`pe_owner_edge`]。
 /// 读透形态（内存库）刷新缓存行走 [`Self::read_through_statements`]（逐元素 UPSERT），

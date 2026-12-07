@@ -15,7 +15,7 @@ use crate::e3d_direct::direct_tree::DirectTreeService;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, refno_from_e3d, refno_to_e3d, };
 use crate::model_domain::model_read_route::{MemoryReason, ModelReadRoute};
 use crate::e3d_direct::model_source::RootDbError;
-use crate::data_interface::node_generate_ingest::{DataIngestBlock, NodeEnqueueOutcome, Probes, Target};
+use crate::runtime_exec::node_generate_ingest::{DataIngestBlock, NodeEnqueueOutcome, Probes, Target};
 use crate::fast_model::node_diff_summary::{
     DiffScope, DiffStatus, DiffSummaryReport, StatusCounts, confirm_gate, confirm_threshold_units,
     node_diff_summary,
@@ -686,7 +686,7 @@ pub async fn library_status(
 ) -> anyhow::Result<LibraryStatus> {
     use crate::store_ops::dbnum_consistency::{RootCensus, verdict};
     use crate::store_ops::dbnum_state::{self, DbnumState};
-    use crate::data_interface::task_registry::TaskRegistry;
+    use crate::runtime_exec::task_registry::TaskRegistry;
 
     let dbnum = scope.dbnum;
     let face = crate::options::data_face();
@@ -886,7 +886,7 @@ pub fn judge_on_files(scope: &NodeScope, library: &LibraryStatus, units: &[UnitF
 }
 
 /// 入口：一个节点的模型状态与生成预检。读文件的两段各进一次 `spawn_blocking`，水位在两段之间读。
-/// 「数据」一块（[`crate::data_interface::node_generate_ingest`]）与第二段并发算，房间初始化门与执行范围由 `probes` 给。
+/// 「数据」一块（[`crate::runtime_exec::node_generate_ingest`]）与第二段并发算，房间初始化门与执行范围由 `probes` 给。
 pub async fn node_model_status<P: Probes>(
     tree: Arc<DirectTreeService>,
     node: RefNo,
@@ -909,7 +909,7 @@ pub async fn node_model_status<P: Probes>(
             let (judgement, windows_cached) = judge_on_files(&scope, &library, &units);
             (judgement, windows_cached, scope, library)
         }),
-        crate::data_interface::node_generate_ingest::precheck_block(&target, probes)
+        crate::runtime_exec::node_generate_ingest::precheck_block(&target, probes)
     );
     let (judgement, windows_cached, scope, library) = judged.map_err(joined)?;
     Ok(NodeModelStatus {
@@ -970,7 +970,7 @@ where
         })??;
     let target = target_of(&scope);
     let data_ingest =
-        crate::data_interface::node_generate_ingest::ingest_block(&target, probes, enqueue).await;
+        crate::runtime_exec::node_generate_ingest::ingest_block(&target, probes, enqueue).await;
     Ok(NodeDataIngest { refno: refno_text(scope.node), dbnum: scope.dbnum, data_ingest, })
 }
 
@@ -1405,7 +1405,7 @@ mod tests {
             precheck: judgement.precheck,
             data_ingest: DataIngestBlock {
                 enabled: false,
-                libraries: vec![crate::data_interface::node_generate_ingest::LibraryReceipt::disabled(&target),],
+                libraries: vec![crate::runtime_exec::node_generate_ingest::LibraryReceipt::disabled(&target),],
             },
             cached: false,
             elapsed_ms: 3,

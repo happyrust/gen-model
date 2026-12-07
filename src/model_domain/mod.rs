@@ -1,4 +1,4 @@
-//! 模型域：影响判定、窗口选根、级联、二级分组与交付只读口（自 `data_interface` 迁出，plan 2026-12-07 dissolve-data-interface Wave 3）。
+//! 模型域：影响判定、窗口选根、级联、二级分组与交付只读口（自 `runtime_exec` 迁出，plan 2026-12-07 dissolve-data-interface Wave 3）。
 
 /// CATA 依赖闭包按需入库：每一批 DESI 写回都把它依赖的目录元素一起写进库（plan 2026-09-06 §3 D5–D7）。
 pub mod cata_dependency;

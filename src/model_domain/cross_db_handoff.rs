@@ -4,7 +4,7 @@
 //! （[`DesignReferenceCascade::handoff_referrers`]，GitHub #143：被支撑的管件换了规格，别的库里经 `COMPRE` 指着它的
 //! 支撑件；APS 样例工程 234 条 `COMPRE` 边里 224 条跨库）。它们的根在那个库的 `DbSet@T` 上，本窗的计划（`roots_T`
 //! 任务，名单随行（[`DiscoveredBatch::regen_roots`]），目标会话 = 那个库的文件最新，`model_start_sesno` 也取它——
-//! [`DiscoveredBatch::regen_roots`]: crate::data_interface::batch_scheduler::DiscoveredBatch::regen_roots
+//! [`DiscoveredBatch::regen_roots`]: crate::runtime_exec::batch_scheduler::DiscoveredBatch::regen_roots
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +13,7 @@ use e3d_io::refno::RefNo;
 use serde::Deserialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::increment_host::IncrementHost;
+use crate::runtime_exec::increment_host::IncrementHost;
 use aios_increment::{BatchIntent, DataPhase, DiscoveredBatch, RegenRoot};
 use crate::model_domain::generation_root::{GenerationRoot, refno_to_e3d};
 use crate::e3d_direct::model_source::SourceVersion;
@@ -714,7 +714,7 @@ mod tests {
         };
         let roots = vec![RegenRoot { refno: "2013286654/1800".into(), noun: "STRU".into(), }];
         let found = model_only_batch("APS".into(), &version, roots.clone());
-        assert_eq!(found.intent, crate::data_interface::increment_host::BatchIntent::ModelOnly);
+        assert_eq!(found.intent, crate::runtime_exec::increment_host::BatchIntent::ModelOnly);
         assert_eq!(found.dbnum, 250110);
         assert_eq!(found.model_start_sesno, Some(30));
         assert_eq!((found.applied_sesno, found.file_latest_sesno, found.previous_observed_sesno), (30, 30, 30));
@@ -728,11 +728,11 @@ mod tests {
     #[test]
     fn the_handoff_runs_once_after_the_window_lands_and_never_from_the_planner() {
         let manual = concat!(
-            include_str!("../data_interface/manual_update/rollup.rs"),
+            include_str!("../runtime_exec/manual_update/rollup.rs"),
             "\n",
-            include_str!("../data_interface/manual_update/types.rs"),
+            include_str!("../runtime_exec/manual_update/types.rs"),
             "\n",
-            include_str!("../data_interface/manual_update.rs"),
+            include_str!("../runtime_exec/manual_update.rs"),
         )
         .replace("\r\n", "\n");
         let production = manual.split_once("#[cfg(test)]").expect("tests follow").0;

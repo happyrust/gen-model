@@ -853,7 +853,7 @@ async fn nearest_floor_among(
 /// 1. **`type::thing(...) != none` 是恒真谓词，什么都没过滤。** `type::thing` 只
 ///    `type::thing('cal_equi', '999999_999999') != none` 返回 `true`。所以这行读起来
 ///    `read_through` 形态的软删只写 `UPDATE pe:{id} SET deleted = true`、不删类型行
-///    （`src/data_interface/read_through.rs:228`），于是软删设备会被当成活设备重写
+///    （`src/runtime_exec/read_through.rs:228`），于是软删设备会被当成活设备重写
 /// 真库实测（2026-11-02）：`pe` 里 `noun = 'EQUI' AND deleted != true` 恰好 1165 台，
 async fn enumerate_live_equips() -> anyhow::Result<Vec<RefnoEnum>> {
     let mut response = SUL_DB

@@ -163,7 +163,7 @@ fn header_impl(path: &Path) -> anyhow::Result<serde_json::Value> {
 /// 这个路径是不是候选 AVEVA 库文件（名字形态 + 文件头两道门）。
 #[pyfunction]
 fn is_db_file(path: PathBuf) -> bool {
-    aios_database::data_interface::increment_manager::is_candidate_db_file(&path)
+    aios_database::runtime_exec::increment_manager::is_candidate_db_file(&path)
 }
 
 /// 同项目抽取家族归并（ADR-028）：主库 + 唯一 `_NNNN` → 选叶子、父层进 shadowed；

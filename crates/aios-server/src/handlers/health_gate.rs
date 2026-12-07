@@ -7,7 +7,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-use aios_database::data_interface::increment_host::IncrementHost;
+use aios_database::runtime_exec::increment_host::IncrementHost;
 
 use crate::{ApiError, AppState};
 use super::*;
@@ -465,7 +465,7 @@ pub(crate) fn model_capabilities() -> Value {
         "mesh_batch_max_keys": crate::mesh_batch::MAX_MESH_BATCH_KEYS,
         "mesh_batch_max_bytes": crate::mesh_batch::MAX_MESH_BATCH_BYTES,
         // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：
-        "mesh_purge_keeps_shared": aios_database::data_interface::mesh_purge::KEEPS_SHARED,
+        "mesh_purge_keeps_shared": aios_database::runtime_exec::mesh_purge::KEEPS_SHARED,
         // 节点版本表纳入严格祖先位姿与 OWNER 变更传播（GitHub #323）：供前端与 #325 尾段快算联合决定「取最新」是否改查版本表。
         "node_versions_ancestor_placement": aios_database::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
         "room_complete_publication_ack": true,

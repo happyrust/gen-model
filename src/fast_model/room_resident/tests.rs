@@ -777,13 +777,13 @@ fn a_failed_refresh_keeps_the_previous_generation_and_exactly_one_refresh_proble
 #[test]
 fn the_task_start_refresh_precedes_every_calculator_freeze_and_stays_cheap() {
     let worker = concat!(
-        include_str!("../../data_interface/batch_worker/task_context.rs"),
+        include_str!("../../runtime_exec/batch_worker/task_context.rs"),
         "\n",
         include_str!("../../../crates/aios-increment/src/failure.rs"),
         "\n",
-        include_str!("../../data_interface/batch_worker/runner.rs"),
+        include_str!("../../runtime_exec/batch_worker/runner.rs"),
         "\n",
-        include_str!("../../data_interface/batch_worker.rs"),
+        include_str!("../../runtime_exec/batch_worker.rs"),
     );
     fn function_body<'a>(source: &'a str, start: &str) -> &'a str {
         let body = source.split_once(start).expect("执行体").1;
@@ -815,7 +815,7 @@ fn the_task_start_refresh_precedes_every_calculator_freeze_and_stays_cheap() {
         assert!(body[worklist..].contains("&rooms,"), "{label}: 冻好的那台要传给单元工作单，不许它自己再冻: {body}");
     }
 
-    let init = include_str!("../../data_interface/dbnum_initialize.rs");
+    let init = include_str!("../../runtime_exec/dbnum_initialize.rs");
     let half = init.split_once("async fn model_half_inner(").expect("初始化模型半边").1;
     assert!(
         half.find("refresh_room_reference_before_task(dbnum)")
@@ -823,7 +823,7 @@ fn the_task_start_refresh_precedes_every_calculator_freeze_and_stays_cheap() {
             < half.find("frozen_room_calculator()").expect("初始化冻计算器"),
         "初始化双 lane 的模型半边先对齐再冻"
     );
-    let ensure = include_str!("../../data_interface/model_dbnum_ensure.rs");
+    let ensure = include_str!("../../runtime_exec/model_dbnum_ensure.rs");
     let refresh = ensure.find("refresh_room_reference_before_task(dbnum)").expect("ensure 准入对齐");
     let generation = ensure.find("required_room_generation()?;").expect("ensure 准入冻代号");
     assert!(refresh < generation, "代号在对齐之后冻");
@@ -899,7 +899,7 @@ fn the_task_start_refresh_is_never_called_under_the_spatial_serial_lock() {
         }
     }
     /// 生产代码段：到第一个 `#[cfg(test)]` 紧跟内联 `mod xxx {` 为止；外置的 `#[cfg(test)] mod xxx;`
-    /// 只是声明，不截（`data_interface/mod.rs` 那种后面还有生产代码）。
+    /// 只是声明，不截（`runtime_exec/mod.rs` 那种后面还有生产代码）。
     fn production_part(text: &str) -> &str {
         const ATTRIBUTE: &str = "#[cfg(test)]";
         let mut from = 0;
@@ -999,12 +999,12 @@ fn the_task_start_refresh_is_never_called_under_the_spatial_serial_lock() {
     assert_eq!(
         sites,
         [
-            "data_interface/batch_worker.rs::execute_frozen_batch_body",
-            "data_interface/batch_worker.rs::execute_model_only_body",
-            "data_interface/dbnum_initialize.rs::model_half_inner",
-            "data_interface/model_dbnum_ensure.rs::start_with_purpose",
-            "data_interface/on_demand_model.rs::align_room_reference_before_generate",
             "fast_model/room_edge_recompute.rs::refresh_room_reference_before_task",
+            "runtime_exec/batch_worker.rs::execute_frozen_batch_body",
+            "runtime_exec/batch_worker.rs::execute_model_only_body",
+            "runtime_exec/dbnum_initialize.rs::model_half_inner",
+            "runtime_exec/model_dbnum_ensure.rs::start_with_purpose",
+            "runtime_exec/on_demand_model.rs::align_room_reference_before_generate",
         ],
         "开工前对齐的生产调用点变了：新调用点先确认它（与它的调用方）不在 lock_spatial_serial 之内，再进这张表"
     );

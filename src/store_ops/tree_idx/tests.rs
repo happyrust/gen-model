@@ -326,7 +326,7 @@ async fn an_initialization_writes_the_index_a_full_reconcile_would() {
         model: None,
         model_base_sesno: Some(0),
     };
-    seed(&db, crate::data_interface::task_end::render_task_end_tail(&end)).await;
+    seed(&db, crate::runtime_exec::task_end::render_task_end_tail(&end)).await;
     assert!(ready_on(&db, DB).await.unwrap(), "收尾那一笔提交就可用");
     let state = state_on(&db, DB).await.unwrap().expect("状态行");
     assert_eq!((state.sesno, state.rows), (5, 8));
@@ -376,7 +376,7 @@ async fn failed_mismatched_or_interrupted_initialization_never_becomes_ready() {
         model: None,
         model_base_sesno: Some(0),
     };
-    seed(&db, crate::data_interface::task_end::render_task_end_tail(&mismatched_end)).await;
+    seed(&db, crate::runtime_exec::task_end::render_task_end_tail(&mismatched_end)).await;
     assert!(!ready_on(&db, DB).await.unwrap(), "核对不通过未写状态行时不得就绪");
     assert_eq!(state_on(&db, DB).await.unwrap(), None);
     seed(&db, aios_increment::write_state::render_mark_writing(DB, 6, 7, WriteIntent::Initialize)).await;

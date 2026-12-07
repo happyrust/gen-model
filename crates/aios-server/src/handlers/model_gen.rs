@@ -84,7 +84,7 @@ pub async fn model_delete_subtree(
     let mgr = state.mgr.clone();
     let direct_tree = state.direct_tree.clone();
     // 「一并删除网格文件」那一格只是一个开关：收键 / 删行 / 删几何的先后都在 `clear_model_scope`
-    let geometry = aios_database::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
+    let geometry = aios_database::runtime_exec::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
     let clear = async move {
         let tree = direct_tree.get().await?;
         let lookup = tree.clone();
@@ -97,7 +97,7 @@ pub async fn model_delete_subtree(
         .map_err(|error| anyhow::anyhow!("direct generation-root task failed: {error}"))??;
         let purge = mgr.clear_model_scope(refno, &roots, geometry).await?;
         // 清理模型 = 这片范围不要模型：它覆盖的强制重生成留痕一并撤掉，启动续跑别把它生成回来。
-        aios_database::data_interface::model_scope_regen::discard_covered_by(refno, lookup).await;
+        aios_database::runtime_exec::model_scope_regen::discard_covered_by(refno, lookup).await;
         anyhow::Ok(purge)
     };
     let purge = match memory_only_dbnum {
@@ -135,7 +135,7 @@ pub async fn model_delete_subtree(
 /// 与 `inst_geo_removed`；不勾时这几格不出现。账进一条 info，删失败的逐条 `log::warn!`。
 pub(crate) fn annotate_geometry_purge(
     object: &mut serde_json::Map<String, Value>,
-    purge: &aios_database::data_interface::mesh_purge::MeshPurgeReport,
+    purge: &aios_database::runtime_exec::mesh_purge::MeshPurgeReport,
     what: &str,
 ) {
     object.insert("mesh_files_removed".into(), json!(purge.removed));
@@ -550,7 +550,7 @@ pub(crate) async fn generate_group_scope(
     refno: RefnoEnum,
 ) -> Result<serde_json::Value, ApiError> {
     use aios_database::model_domain::generation_root::GenerationRoot;
-    use aios_database::data_interface::on_demand_model::{ScopeRootFailure, root_failure_is_retryable};
+    use aios_database::runtime_exec::on_demand_model::{ScopeRootFailure, root_failure_is_retryable};
 
     let requested = refno.to_pdms_str();
     let tree = state
@@ -734,7 +734,7 @@ pub(crate) struct GroupGenerateTally {
     pub(crate) generated_instance_count: usize,
     pub(crate) cached_root_count: usize,
     pub(crate) generated_root_count: usize,
-    pub(crate) failed_roots: Vec<aios_database::data_interface::on_demand_model::ScopeRootFailure>,
+    pub(crate) failed_roots: Vec<aios_database::runtime_exec::on_demand_model::ScopeRootFailure>,
 }
 
 /// 分组 generate 回执 `routes` 里的一批：这批生成根所属的库、它的读写路由与来源。
@@ -766,7 +766,7 @@ pub(crate) fn group_generate_receipt(
     )],
     routes: Vec<Value>,
 ) -> Result<serde_json::Value, ApiError> {
-    use aios_database::data_interface::on_demand_model::{OnDemandModelResult, OnDemandModelStatus};
+    use aios_database::runtime_exec::on_demand_model::{OnDemandModelResult, OnDemandModelStatus};
 
     let model_available = tally.model_instance_count > 0;
     let status = if !model_available {
@@ -856,7 +856,7 @@ pub(crate) fn group_generate_receipt(
 
 pub(crate) fn memory_dbnum_task_error(dbnum: u32, error: anyhow::Error) -> ApiError {
     if error
-        .downcast_ref::<aios_database::data_interface::model_dbnum_ensure::RoomBootstrapInProgress>()
+        .downcast_ref::<aios_database::runtime_exec::model_dbnum_ensure::RoomBootstrapInProgress>()
         .is_some()
     {
         return ApiError::service_unavailable(
@@ -867,7 +867,7 @@ pub(crate) fn memory_dbnum_task_error(dbnum: u32, error: anyhow::Error) -> ApiEr
         );
     }
     if error
-        .downcast_ref::<aios_database::data_interface::model_dbnum_ensure::DbnumModelEnsureRequiresMemory>()
+        .downcast_ref::<aios_database::runtime_exec::model_dbnum_ensure::DbnumModelEnsureRequiresMemory>()
         .is_some()
     {
         return ApiError::conflict(format!(
@@ -898,14 +898,14 @@ pub async fn dbnum_model_rebuild(
         }
         require_no_room_reinit_in_progress()?;
         serde_json::to_value(
-            aios_database::data_interface::model_rebuild::start(&state.mgr, dbnum)
+            aios_database::runtime_exec::model_rebuild::start(&state.mgr, dbnum)
                 .await
                 .map_err(ApiError::from_domain)?,
         )
     } else {
         require_no_room_reinit_in_progress()?;
         serde_json::to_value(
-            aios_database::data_interface::model_dbnum_ensure::start_forced(
+            aios_database::runtime_exec::model_dbnum_ensure::start_forced(
                 state.mgr.clone(),
                 &identity.project,
                 dbnum,
@@ -937,7 +937,7 @@ pub async fn dbnum_model_ensure(
         )));
     }
     require_no_room_reinit_in_progress()?;
-    let receipt = aios_database::data_interface::model_dbnum_ensure::start(
+    let receipt = aios_database::runtime_exec::model_dbnum_ensure::start(
         state.mgr.clone(),
         &identity.project,
         dbnum,
@@ -989,13 +989,13 @@ pub async fn dbnum_model_roots(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &query.identity)?;
     let view = match query.task_id.as_deref() {
-        Some(task_id) => aios_database::data_interface::model_dbnum_ensure::task_roots(task_id, dbnum)
+        Some(task_id) => aios_database::runtime_exec::model_dbnum_ensure::task_roots(task_id, dbnum)
             .ok_or_else(|| {
                 ApiError::not_found(format!(
                     "dbnum model task snapshot 不存在或不属于 dbnum={dbnum}: {task_id}"
                 ))
             })?,
-        None => aios_database::data_interface::model_dbnum_ensure::current_roots(dbnum)
+        None => aios_database::runtime_exec::model_dbnum_ensure::current_roots(dbnum)
             .await
             .map_err(ApiError::from_domain)?,
     };

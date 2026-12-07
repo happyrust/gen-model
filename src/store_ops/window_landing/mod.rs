@@ -17,7 +17,7 @@ use surrealdb::{Surreal, engine::any::Any};
 use crate::model_domain::cata_dependency::CataDependencyRows;
 use crate::e3d_direct::e3d_collector::RetiredTypeRow;
 use crate::e3d_direct::ele_ops::{PersistElementChange, PersistElementState, UdaKeyMap};
-use crate::data_interface::increment_pipeline::{
+use crate::runtime_exec::increment_pipeline::{
     IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches,
 };
 
@@ -210,7 +210,7 @@ mod tests {
     use crate::e3d_direct::e3d_collector::RetiredTypeRow;
     use aios_e3d_record::ele_data::EleData;
     use crate::e3d_direct::ele_ops::{PersistElementChange, PersistElementState};
-    use crate::data_interface::table_parity::{
+    use crate::runtime_exec::table_parity::{
         apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
     };
     use aios_core::{NamedAttrValue, RefU64, RefU64Vec, RefnoEnum};

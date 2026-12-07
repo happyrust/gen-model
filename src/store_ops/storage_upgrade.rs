@@ -13,7 +13,7 @@ use std::sync::{LazyLock, RwLock};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
-use crate::data_interface::task_registry::TaskState;
+use crate::runtime_exec::task_registry::TaskState;
 
 /// 进度记录的表名与唯一记录 id。
 pub const STORAGE_UPGRADE_TABLE: &str = "storage_upgrade";
@@ -359,7 +359,7 @@ pub async fn declared_dbnums() -> anyhow::Result<Vec<u32>> {
 
 /// 当前 MDB 声明的设计库 ∩ 监听范围，升序去重。升级端点接受的请求范围。
 pub async fn scope_dbnums(
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) -> anyhow::Result<Vec<u32>> {
     Ok(declared_dbnums()
         .await?
@@ -404,14 +404,14 @@ pub fn resolve_requested(
 
 /// 排升级任务并落进度记录。返回的是本次请求的回执（handler 的 202 体）。
 pub async fn start(
-    mgr: &crate::data_interface::tidb_manager::AiosDBManager,
+    mgr: &crate::runtime_exec::tidb_manager::AiosDBManager,
     project: &str,
     mdb: Option<&str>,
     requested: &[u32],
     full_scope: bool,
 ) -> anyhow::Result<(
     StorageUpgradeProgress,
-    crate::data_interface::increment_host::ManualEnqueueReceipt,
+    crate::runtime_exec::increment_host::ManualEnqueueReceipt,
 )> {
     // 上一次升级还在跑时不允许再排一批：两批 reinitialize 叠在同一个库上会把进度账
     // 记到对方头上，而且第二次清库会打断正在解析的那一次。
@@ -422,7 +422,7 @@ pub async fn start(
                 previous
                     .task_for(*dbnum)
                     .and_then(|task_id| {
-                        crate::data_interface::task_registry::TaskRegistry::global().get(task_id)
+                        crate::runtime_exec::task_registry::TaskRegistry::global().get(task_id)
                     })
                     .is_some_and(|entry| !entry.state.is_terminal())
             })
@@ -472,7 +472,7 @@ pub async fn start(
             project,
             mdb,
             Some(requested),
-            crate::data_interface::increment_host::ManualEnqueueOptions { reinitialize: true },
+            crate::runtime_exec::increment_host::ManualEnqueueOptions { reinitialize: true },
         )
         .await;
 
@@ -491,7 +491,7 @@ pub async fn start(
             if requested.contains(&row.dbnum)
                 && !row.task_id.is_empty()
                 && row.intent
-                    == crate::data_interface::increment_host::BatchIntent::Reinitialize.as_str()
+                    == crate::runtime_exec::increment_host::BatchIntent::Reinitialize.as_str()
                 && !tasks.iter().any(|task| task.dbnum == row.dbnum)
             {
                 tasks.push(UpgradeTaskRef {
@@ -533,7 +533,7 @@ pub async fn start(
 
 /// 空闲轮 / `/health` 的完成判定。返回进度（没有记录时为 `None`）。
 pub async fn reconcile_progress(
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) -> Option<StorageUpgradeProgress> {
     ensure_loaded().await;
     let Some(mut progress) = last_progress() else {
@@ -544,7 +544,7 @@ pub async fn reconcile_progress(
     }
 
     // 队列快照只在本轮有缺口时才取；正常路径全在进度记录的 tasks 里。
-    let mut queue_rows: Option<Vec<crate::data_interface::increment_host::QueueRow>> = None;
+    let mut queue_rows: Option<Vec<crate::runtime_exec::increment_host::QueueRow>> = None;
     let mut changed = false;
     for dbnum in progress.requested.clone() {
         if progress.done.contains(&dbnum)
@@ -561,7 +561,7 @@ pub async fn reconcile_progress(
                     row.dbnum == dbnum
                         && !row.task_id.is_empty()
                         && row.intent
-                            == crate::data_interface::increment_host::BatchIntent::Reinitialize
+                            == crate::runtime_exec::increment_host::BatchIntent::Reinitialize
                                 .as_str()
                 })
                 .map(|row| row.task_id.clone());
@@ -578,7 +578,7 @@ pub async fn reconcile_progress(
             changed |= progress.mark_failed(dbnum, "没有找到重新解析任务");
             continue;
         };
-        match crate::data_interface::task_registry::TaskRegistry::global().get(&task_id) {
+        match crate::runtime_exec::task_registry::TaskRegistry::global().get(&task_id) {
             Some(entry) if entry.state == TaskState::Succeeded => {
                 changed |= progress.mark_done(dbnum);
             }

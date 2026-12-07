@@ -19,7 +19,7 @@ use aios_e3d_record::db_file_header::session_chain;
 use aios_database::e3d_direct::e3d_collector::{ resolve_window_anchors, retained_sesno_at_or_before, };
 use aios_e3d_record::ele_data::EleData;
 use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
-use aios_database::data_interface::increment_pipeline::IncrementPipeline;
+use aios_database::runtime_exec::increment_pipeline::IncrementPipeline;
 use format::SessionFixtureManifest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

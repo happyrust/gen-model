@@ -6,7 +6,7 @@ use e3d_model::ledger::{ChangeKind, LedgerEntry};
 /// 任务表 `room_rebuild` 那行的 `result` 就是回执逐库的那一行，再加 `status` 与 `trigger`
 #[test]
 fn room_rebuild_task_result_is_the_library_row_plus_status_and_trigger() {
-    use crate::data_interface::task_registry::{ TASK_KIND_ROOM_REBUILD, TaskRegistry, TaskState, };
+    use crate::runtime_exec::task_registry::{ TASK_KIND_ROOM_REBUILD, TaskRegistry, TaskState, };
     let registry = TaskRegistry::default();
     let done = LibraryRoomRecomputeOutcome::whole_library_with_numbers(
         true,
@@ -191,7 +191,7 @@ fn debt_sweep_health_reports_never_ran() {
 
 #[tokio::test]
 async fn debt_sweep_reaches_trailing_libraries_when_leading_ones_keep_failing() {
-    use crate::data_interface::task_registry::TaskRegistry;
+    use crate::runtime_exec::task_registry::TaskRegistry;
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let registry = TaskRegistry::default();
     let mut owed = vec![
@@ -248,9 +248,9 @@ async fn debt_sweep_reaches_trailing_libraries_when_leading_ones_keep_failing() 
 /// 问题 1b：有任务在飞（`try_lock_dbnum_task` 拿不到）被跳过的库不占每拍的 `limit` 名额。
 #[tokio::test]
 async fn debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit() {
-    use crate::data_interface::task_registry::TaskRegistry;
-    let _held_a = crate::data_interface::batch_worker::lock_dbnum_task(8884).await;
-    let _held_b = crate::data_interface::batch_worker::lock_dbnum_task(8885).await;
+    use crate::runtime_exec::task_registry::TaskRegistry;
+    let _held_a = crate::runtime_exec::batch_worker::lock_dbnum_task(8884).await;
+    let _held_b = crate::runtime_exec::batch_worker::lock_dbnum_task(8885).await;
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let registry = TaskRegistry::default();
     let owed = vec![
@@ -283,7 +283,7 @@ async fn debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit() {
 #[tokio::test]
 async fn debt_sweep_deduplicates_repeated_identical_failures_in_task_registry_and_exposes_health()
  {
-    use crate::data_interface::task_registry::{ TASK_KIND_ROOM_REBUILD, TaskRegistry, TaskState, };
+    use crate::runtime_exec::task_registry::{ TASK_KIND_ROOM_REBUILD, TaskRegistry, TaskState, };
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let registry = TaskRegistry::default();
     let book = std::sync::Mutex::new(default_debt_sweep_book());
@@ -385,7 +385,7 @@ async fn debt_sweep_deduplicates_repeated_identical_failures_in_task_registry_an
 
 #[tokio::test]
 async fn debt_sweep_recovers_after_single_tick_panic_and_resets_in_flight() {
-    use crate::data_interface::task_registry::TaskRegistry;
+    use crate::runtime_exec::task_registry::TaskRegistry;
     let book = std::sync::Mutex::new(default_debt_sweep_book());
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let registry = TaskRegistry::default();
@@ -514,7 +514,7 @@ fn debt_sweep_guards_skip_when_paused_or_edge_recompute_in_flight() {
 
 #[tokio::test]
 async fn sweep_candidates_stops_early_when_rebuild_starts_mid_tick() {
-    use crate::data_interface::task_registry::TaskRegistry;
+    use crate::runtime_exec::task_registry::TaskRegistry;
     use std::sync::atomic::{AtomicBool, Ordering};
     let registry = TaskRegistry::default();
     let owed = vec![
@@ -564,7 +564,7 @@ async fn wait_for_debt_sweep_idle_waits_for_active_tick_lock() {
 
 #[tokio::test]
 async fn debt_sweep_prioritizes_parked_hits_and_continues_while_candidates_remain() {
-    use crate::data_interface::task_registry::TaskRegistry;
+    use crate::runtime_exec::task_registry::TaskRegistry;
     let registry = TaskRegistry::default();
     // dbnum 段与 `debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit`（8884/8885/
     // 8890–8892）错开：两条测试并行跑时都会对库加 `try_lock_dbnum_task`，共用一个库号就会
@@ -667,7 +667,7 @@ fn debt_sweep_plans_targeted_from_parked_and_swaps_and_falls_back_on_broken_chai
 /// `scope: "targeted"`、重算根数与耗时，在任务表 `room_rebuild` 记 `scope: "dbnum_targeted"`。
 #[tokio::test]
 async fn debt_sweep_records_targeted_scope_roots_and_task_payload() {
-    use crate::data_interface::task_registry::{TASK_KIND_ROOM_REBUILD, TaskRegistry};
+    use crate::runtime_exec::task_registry::{TASK_KIND_ROOM_REBUILD, TaskRegistry};
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let registry = TaskRegistry::default();
     let owed = vec![(8910, "代号 g1 ≠ g2".to_string())];
@@ -711,7 +711,7 @@ fn debt_sweep_targeted_execution_shares_core_and_clears_only_consumed_parked_aft
     let source = include_str!("../room_recompute.rs");
     let sweep = function_body(
         source,
-        "async fn sweep_once(\n    increment: &crate::data_interface::increment_host::IncrementHost,\n) -> SweepOutcome {",
+        "async fn sweep_once(\n    increment: &crate::runtime_exec::increment_host::IncrementHost,\n) -> SweepOutcome {",
     );
     assert!(sweep.contains("recompute_dbnum_room_edges_for_debt_sweep"), "sweep_once 必须接入方案 S 的定向优先执行体: {sweep}");
     let body = function_body(
@@ -816,15 +816,15 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     );
     assert!(body.contains("room_only_work_item("), "排 RoomOnly 工作项");
     let worker = concat!(
-        include_str!("../../../data_interface/batch_worker/task_context.rs"),
+        include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
         "\n",
-        include_str!("../../../data_interface/increment_host.rs"),
+        include_str!("../../../runtime_exec/increment_host.rs"),
         "\n",
         include_str!("../../../../crates/aios-increment/src/failure.rs"),
         "\n",
-        include_str!("../../../data_interface/batch_worker/runner.rs"),
+        include_str!("../../../runtime_exec/batch_worker/runner.rs"),
         "\n",
-        include_str!("../../../data_interface/batch_worker.rs"),
+        include_str!("../../../runtime_exec/batch_worker.rs"),
     );
     let executor = worker
         .split_once("async fn execute_frozen_batch_body(")
@@ -912,7 +912,7 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
             && tail.contains("RoomRecomputeVerdict::rooms_ok"),
         "收尾要分开问两句：算齐了没有（水位）、覆盖整库了没有、对齐到哪一代（对齐代号）: {tail}"
     );
-    let manual = include_str!("../../../data_interface/manual_update.rs");
+    let manual = include_str!("../../../runtime_exec/manual_update.rs");
     assert!(manual.contains("&& !item.action.is_room_recalc()"), "side_actions 的过滤只拦 RoomRecalc*，RoomOnly 经它交给任务");
 }
 
@@ -1468,15 +1468,15 @@ fn a_stray_generation_nobody_here_wrote_and_no_chain_explains_forces_the_whole_l
 fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_lookup_cannot_answer()
  {
     let worker = concat!(
-        include_str!("../../../data_interface/batch_worker/task_context.rs"),
+        include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
         "\n",
-        include_str!("../../../data_interface/increment_host.rs"),
+        include_str!("../../../runtime_exec/increment_host.rs"),
         "\n",
         include_str!("../../../../crates/aios-increment/src/failure.rs"),
         "\n",
-        include_str!("../../../data_interface/batch_worker/runner.rs"),
+        include_str!("../../../runtime_exec/batch_worker/runner.rs"),
         "\n",
-        include_str!("../../../data_interface/batch_worker.rs"),
+        include_str!("../../../runtime_exec/batch_worker.rs"),
     );
     let dispatch = function_body(worker, "async fn run_room_recompute(");
     assert!(
@@ -1645,15 +1645,15 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
 fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_projection() {
     let recompute = function_body(
         concat!(
-        include_str!("../../../data_interface/batch_worker/task_context.rs"),
+        include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
         "\n",
-        include_str!("../../../data_interface/increment_host.rs"),
+        include_str!("../../../runtime_exec/increment_host.rs"),
         "\n",
         include_str!("../../../../crates/aios-increment/src/failure.rs"),
         "\n",
-        include_str!("../../../data_interface/batch_worker/runner.rs"),
+        include_str!("../../../runtime_exec/batch_worker/runner.rs"),
         "\n",
-        include_str!("../../../data_interface/batch_worker.rs"),
+        include_str!("../../../runtime_exec/batch_worker.rs"),
     ),
         "async fn run_room_only_recompute(",
     );

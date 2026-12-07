@@ -10,8 +10,8 @@ use aios_core::types::*;
 use bevy_transform::prelude::Transform;
 use itertools::Itertools;
 
-use crate::data_interface::helper::delete_inst_relate_cascade;
-use crate::data_interface::tidb_manager::AiosDBManager;
+use crate::runtime_exec::helper::delete_inst_relate_cascade;
+use crate::runtime_exec::tidb_manager::AiosDBManager;
 use crate::fast_model::shape_save::{
     DIRECT_MAX_IN_FLIGHT, FlushReason, FrozenShapeBatch, SQL_PACKET_BYTES, SQL_PACKET_ROWS,
     SaveConflict, SaveMode, SaveOutcome, SavePhase, SavePlan, SqlPacket,
@@ -216,7 +216,7 @@ pub(crate) const VALID_BOOLED: &str =
 
 /// 监听限定域（`watch_dbnums` / `--watch-dbnum`）在 `inst_relate` 上的谓词**前缀**。
 /// 空表 = 未限定 = 空串，判定与本前缀引入前逐位相同（`watch_scope` 的既有契约）。
-/// **列名必须裸着出现。** 隔壁 [`crate::data_interface::model_update_pending`] 的
+/// **列名必须裸着出现。** 隔壁 [`crate::runtime_exec::model_update_pending`] 的
 /// 同义片段写的是 `(dbnum?:0) IN […]`——那张表一个索引都没有，怎么写都是全表扫，
 /// 缺值兜底不花钱。这里恰恰相反：`idx_inst_relate_dbnum`（见
 /// [`INST_RELATE_INDEX_SQL`]）是本前缀存在的**全部理由**，把列包进 `?:` 表达式
@@ -241,7 +241,7 @@ fn render_watch_scope_filter(dbnums: &[u32]) -> String {
 /// `watch_scope::mode_notice` 那句说的是增量摄入的收窄，而这里收窄的是整表自愈：
 fn scoped_maintenance_notice(
     dbnums: &[u32],
-    origin: crate::data_interface::increment_host::Origin,
+    origin: crate::runtime_exec::increment_host::Origin,
 ) -> Option<String> {
     (!dbnums.is_empty()).then(|| {
         format!(
@@ -249,7 +249,7 @@ fn scoped_maintenance_notice(
              限定域外的行、以及 dbnum 为 NONE 的历史行这一轮都不维护，它们的 insts_flat \
              保持原样、读侧走 slim 兜底（慢，不错）。全库收敛要在不带限定域的进程里\
              跑一次启动序列。",
-            crate::data_interface::increment_host::WATCH_CONFIG_KEY,
+            crate::runtime_exec::increment_host::WATCH_CONFIG_KEY,
             dbnums
                 .iter()
                 .map(u32::to_string)
@@ -270,7 +270,7 @@ fn scoped_maintenance_notice(
 /// 所以本进程声明了 `watch_dbnums` 时，这几段一律带上 [`render_watch_scope_filter`]
 /// 的前缀走 `idx_inst_relate_dbnum`：**限定域只收窄、不放宽**，域外的行保持原样、
 pub async fn sweep_inst_relate_flat(
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) -> anyhow::Result<usize> {
     const BATCH: usize = 500;
     let (scope, origin) = increment.watch_resolved();
@@ -330,7 +330,7 @@ pub async fn sweep_inst_relate_flat(
 
 /// 空闲轮入口：脏位置位过才真的扫；失败把脏位放回去，下一轮重试。
 pub async fn sweep_inst_relate_flat_if_dirty(
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) -> anyhow::Result<usize> {
     if !INSTS_FLAT_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Ok(0);
@@ -452,7 +452,7 @@ pub(crate) async fn run_booled_flat_repair_migration_on(
 /// 只挂启动序列（FR-1：`inst_relate` 全表谓词只允许启动序列与人工诊断入口，
 /// 返回：`None` = 标记未落（未探）；`Some(true)` = 探到老格式再现，已告警；
 pub async fn probe_booled_flat_regression_after_migration(
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) -> anyhow::Result<Option<bool>> {
     probe_booled_flat_regression_after_migration_on(&SUL_DB, &increment.watch_dbnums()).await
 }
@@ -1719,13 +1719,13 @@ mod tests {
             .expect("启动序列必须调用老格式再现探针（FR-9 盲区补口）");
         assert!(sweep_at < probe_at, "探针必须在清扫之后：sweep={sweep_at} probe={probe_at}");
         let idle = concat!(
-            include_str!("../data_interface/batch_worker/task_context.rs"),
+            include_str!("../runtime_exec/batch_worker/task_context.rs"),
             "\n",
             include_str!("../../crates/aios-increment/src/failure.rs"),
             "\n",
-            include_str!("../data_interface/batch_worker/runner.rs"),
+            include_str!("../runtime_exec/batch_worker/runner.rs"),
             "\n",
-            include_str!("../data_interface/batch_worker.rs"),
+            include_str!("../runtime_exec/batch_worker.rs"),
         );
         assert!(
             !idle.contains("probe_booled_flat_regression_after_migration"),
@@ -2610,7 +2610,7 @@ mod inst_meta_tests {
     async fn seeded_db(name: &str) -> surrealdb::Surreal<surrealdb::engine::any::Any> {
         let db = connect("mem://").await.expect("mem boots");
         db.use_ns("inst_meta").use_db(name).await.expect("use db");
-        crate::data_interface::table_parity::init_schema_on(&db)
+        crate::runtime_exec::table_parity::init_schema_on(&db)
             .await
             .expect("schema + fn definitions");
         db.query(
@@ -2668,7 +2668,7 @@ mod inst_meta_tests {
             .use_db("anc_tail_helpers")
             .await
             .expect("use db");
-        crate::data_interface::table_parity::init_schema_on(&db)
+        crate::runtime_exec::table_parity::init_schema_on(&db)
             .await
             .expect("schema + fn definitions");
         db.query(

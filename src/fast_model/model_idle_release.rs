@@ -238,7 +238,7 @@ fn busy_now() -> bool {
     if gate.active > 0 || gate.waiting > 0 {
         return true;
     }
-    if crate::data_interface::task_registry::TaskRegistry::global().has_running_data_batch() {
+    if crate::runtime_exec::task_registry::TaskRegistry::global().has_running_data_batch() {
         return true;
     }
     let write_behind = crate::fast_model::model_write_behind::snapshot();
@@ -377,7 +377,7 @@ mod tests {
         drop(second);
         assert_eq!(HOLDS.load(Ordering::Acquire), before);
 
-        let on_demand = include_str!("../data_interface/on_demand_model.rs").replace("\r\n", "\n");
+        let on_demand = include_str!("../runtime_exec/on_demand_model.rs").replace("\r\n", "\n");
         let scope = on_demand
             .split_once("\n    async fn regenerate_scope(")
             .expect("regenerate_scope").1;

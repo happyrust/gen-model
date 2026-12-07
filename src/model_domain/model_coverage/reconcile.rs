@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::e3d_direct::cata_cascade_window::CatalogueWindowReportExt;
-use crate::data_interface::increment_host::{IncrementHost, WATCH_CONFIG_KEY, WATCH_SWITCH};
+use crate::runtime_exec::increment_host::{IncrementHost, WATCH_CONFIG_KEY, WATCH_SWITCH};
 use aios_increment::{BatchIntent, DataPhase, DiscoveredBatch, RegenRoot};
 use crate::model_domain::reverse_reference::CatalogueCascadeReportExt;
 use aios_core::{RefnoEnum, SUL_DB};
@@ -35,7 +35,7 @@ pub(crate) async fn library_catalogue_stamps_on(
         )
         .await?
         .check()?;
-    crate::data_interface::model_concurrency::record_surreal_read(started.elapsed());
+    crate::runtime_exec::model_concurrency::record_surreal_read(started.elapsed());
     let mut out: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
     for row in response.take::<Vec<Row>>(0)? {
         let stamps = row.model_catalogue_sessions.unwrap_or_default();
@@ -134,7 +134,7 @@ pub(crate) fn libraries_behind_catalogue(
 
 /// 库级目录落款按监听限定分成域内 / 域外两份（纯函数，GitHub #67）。
 /// 目录版本核对只为**域内**的库点名 → 收窗 → 反查 → 排工：本进程的模型工作单只处理 `watch_dbnums`
-/// 里的库（[`crate::data_interface::watch_scope`]），域外的库排了也没人跑，每拍为它收窗、点查上千次再报成
+/// 里的库（[`crate::runtime_exec::watch_scope`]），域外的库排了也没人跑，每拍为它收窗、点查上千次再报成
 pub(crate) fn split_libraries_by_watch_scope(
     libraries: BTreeMap<u32, BTreeMap<u32, u32>>,
     admits: impl Fn(u32) -> bool,
@@ -749,7 +749,7 @@ impl CatalogueReconcileSnapshot {
 }
 
 /// 域外落后的库那一句（GitHub #67），启动横幅与运行期横幅共用。必点名限定是 `watch_dbnums` /
-/// `--watch-dbnum` 划的（[`crate::data_interface::watch_scope`] 的纪律：说不清是谁跳的就是 issue #10）。
+/// `--watch-dbnum` 划的（[`crate::runtime_exec::watch_scope`] 的纪律：说不清是谁跳的就是 issue #10）。
 pub(crate) fn behind_out_of_scope_line(libraries: &[u32]) -> String {
     format!(
         "目录版本核对：{} 个设计库的库级目录落款落在旧目录上，但在监听限定（{} / {}）域外，本进程不收窗、\

@@ -1398,7 +1398,7 @@ impl E3dModelService {
                     continue;
                 }
             };
-            if crate::data_interface::model_refresh::generation_failure_injected(root_refno) {
+            if crate::runtime_exec::model_refresh::generation_failure_injected(root_refno) {
                 report.fallbacks.push((
                     root_refno.clone(),
                     "injected generation failure; falling back to regen".into(),
@@ -2102,7 +2102,7 @@ impl E3dModelService {
             .with_context(|| format!("current MDB has no source file for dbnum {dbnum}"))
     }
 
-    /// 当前 MDB 里 `dbnum` 那份设计文件的路径与库类型。读透（`data_interface::read_through`）
+    /// 当前 MDB 里 `dbnum` 那份设计文件的路径与库类型。读透（`runtime_exec::read_through`）
     /// 要拿它反查 last-touch 会话——与生成读的是同一个文件。
     pub(crate) fn source_pin(&self, dbnum: u32) -> anyhow::Result<(PathBuf, String)> {
         let pin = self.pin(dbnum)?;

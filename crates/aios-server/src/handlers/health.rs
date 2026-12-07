@@ -29,7 +29,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     {
         degraded.push("storage_upgrade_reconcile");
     }
-    let (worker_alive, worker_idle_secs) = aios_database::data_interface::batch_worker::worker_liveness();
+    let (worker_alive, worker_idle_secs) = aios_database::runtime_exec::batch_worker::worker_liveness();
     let web_options = aios_database::get_db_option_ext();
     let http_bind_addr = crate::runtime_http_api_addr(
         web_options.http_api_addr.as_deref(),
@@ -170,18 +170,18 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "data_face": aios_database::options::data_face().as_str(),
             "read_through": read_through,
             "dbnum_consistency": serde_json::Value::Null,
-            "model_scope_regen": aios_database::data_interface::model_scope_regen::health_snapshot(),
+            "model_scope_regen": aios_database::runtime_exec::model_scope_regen::health_snapshot(),
             "version": aios_database::build_info::VERSION,
             "build_id": aios_database::build_info::BUILD_ID,
             "e3d_model_build_id": aios_database::build_info::E3D_MODEL_BUILD_ID,
             "e3d_io_build_id": aios_database::build_info::E3D_IO_BUILD_ID,
             "e3d_attlib_build_id": aios_database::build_info::E3D_ATTLIB_BUILD_ID,
-            "started_at": aios_database::data_interface::task_registry::process_started_at(),
+            "started_at": aios_database::runtime_exec::task_registry::process_started_at(),
             "capabilities": model_capabilities(),
             "queue_paused": state.increment.is_paused(),
             "startup_autorun": aios_database::options::startup_autorun(),
             "auto_initialize_new_dbnums": aios_database::options::auto_initialize_new_dbnums(),
-            "awaiting_manual_initialization": aios_database::data_interface::increment_manager::awaiting_manual_initialization_snapshot(),
+            "awaiting_manual_initialization": aios_database::runtime_exec::increment_manager::awaiting_manual_initialization_snapshot(),
             "data_incremental": aios_database::options::data_incremental(),
             "model_incremental": aios_database::options::model_incremental(),
             "room_membership": aios_database::options::room_membership(),
@@ -193,11 +193,11 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "idle_round_panic": state.increment.idle_round_panic_snapshot(),
             "batch_failures": state.increment.batch_failure_snapshot(),
             "whole_library_retries": state.increment.whole_library_retry_snapshot(),
-            "node_generate_ingest": aios_database::data_interface::node_generate_ingest::health_block(&state.increment),
+            "node_generate_ingest": aios_database::runtime_exec::node_generate_ingest::health_block(&state.increment),
             "equip_derived": aios_database::fast_model::cal_model::equip_model::equip_derived_snapshot(),
             "model_root_backoff": aios_database::model_domain::model_root_ledger::backoff_snapshot(),
-            "model_catch_up_enqueued_total": aios_database::data_interface::startup_reconcile::model_catch_up_enqueued_total(),
-            "model_concurrency": aios_database::data_interface::model_concurrency::snapshot(),
+            "model_catch_up_enqueued_total": aios_database::runtime_exec::startup_reconcile::model_catch_up_enqueued_total(),
+            "model_concurrency": aios_database::runtime_exec::model_concurrency::snapshot(),
             "geometry_concurrency": aios_database::fast_model::concurrency::snapshot(),
             "runtime_lag": aios_database::runtime_lag::snapshot(),
             "spatial_serial": aios_database::fast_model::spatial_state::spatial_serial_snapshot(),
@@ -235,7 +235,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     // 没全部入库是「持久状态本身仍阻断」，记进 blocking_conditions；还在入库（loading）不算。
     let essential_data = state.increment.essential_health();
     let mut blocking_conditions: Vec<&'static str> = Vec::new();
-    if aios_database::data_interface::increment_host::blocks_health(&essential_data) {
+    if aios_database::runtime_exec::increment_host::blocks_health(&essential_data) {
         blocking_conditions.push("essential_data");
     }
     let parse_errors = or_degraded(
@@ -350,7 +350,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "e3d_model_build_id": aios_database::build_info::E3D_MODEL_BUILD_ID,
         "e3d_io_build_id": aios_database::build_info::E3D_IO_BUILD_ID,
         "e3d_attlib_build_id": aios_database::build_info::E3D_ATTLIB_BUILD_ID,
-        "started_at": aios_database::data_interface::task_registry::process_started_at(),
+        "started_at": aios_database::runtime_exec::task_registry::process_started_at(),
         "capabilities": model_capabilities(),
         "queue_paused": state.increment.is_paused(),
         // 冷启动开关（默认 true）与它此刻的姿态。「服务活着、队列有货、就是不动」
@@ -358,7 +358,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "auto_initialize_new_dbnums": aios_database::options::auto_initialize_new_dbnums(),
         // 初始化准入门最近一轮重扫拦下的库（进程内快照，不读库）。「服务健康、队列
         // /dbnums 的 awaiting_manual_initialization。开关打开或没有新库时是空数组。
-        "awaiting_manual_initialization": aios_database::data_interface::increment_manager::awaiting_manual_initialization_snapshot(),
+        "awaiting_manual_initialization": aios_database::runtime_exec::increment_manager::awaiting_manual_initialization_snapshot(),
         // 两段增量的最终生效值（含环境变量覆盖）。房间归属随生成根同步计算，
         // 不再是一条可独立关闭的阶段。
         "data_incremental": aios_database::options::data_incremental(),
@@ -394,13 +394,13 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 整库模型重排（模型水位从没盖过的库，每次重试都重算全库）连着失败了几次、上限多少；到上限的库同时
         "whole_library_retries": state.increment.whole_library_retry_snapshot(),
         // 节点生成带出入库（Spec 041）：开关、此刻带着节点标记在跑 / 在等的库、队列暂停而有放行的批次在跑时的说明、
-        "node_generate_ingest": aios_database::data_interface::node_generate_ingest::health_block(&state.increment),
+        "node_generate_ingest": aios_database::runtime_exec::node_generate_ingest::health_block(&state.increment),
         // 任务内设备派生量重算的最近一次回执（GitHub #88；进程内，不读库）。`null` = 本进程还没在任务里
         "equip_derived": aios_database::fast_model::cal_model::equip_model::equip_derived_snapshot(),
         // 模型根失败退避（GitHub #72 / ADR-090 D1；进程内账本，不读库）。`null` = 没有根在退避；否则
         "model_root_backoff": aios_database::model_domain::model_root_ledger::backoff_snapshot(),
         // 稳态模型补偿累计入队数（WP-E / ADR-090 D1）：周期对账拍上「数据追平、模型落后」
-        "model_catch_up_enqueued_total": aios_database::data_interface::startup_reconcile::model_catch_up_enqueued_total(),
+        "model_catch_up_enqueued_total": aios_database::runtime_exec::startup_reconcile::model_catch_up_enqueued_total(),
         // 运行期目录版本核对的最近一次回执（H1，2026-09-08；进程内，不读库）。摄入形态下
         // 前移 / 周期对账那一拍 / `/update/execute`。`null` = 本进程还没跑过运行期核对
         // （启动那一次在 `initialization.startup.reconcile`）；`stale_catalogue_dbnums` 非空
@@ -409,8 +409,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 运行期生成器身份核对的最近一次回执（GitHub #73；`/update/execute` 触发，启动那一次在
         // `initialization.startup.reconcile.generator_stale_dbnums`）。`null` = 本进程还没跑过；`stale` 非空 =
         // 有库的几何是别的版本 e3d-model 算的，`enqueued` 是已排整库重排的那几个。
-        "generator_reconcile": aios_database::data_interface::generator_reconcile::snapshot(),
-        "model_concurrency": aios_database::data_interface::model_concurrency::snapshot(),
+        "generator_reconcile": aios_database::runtime_exec::generator_reconcile::snapshot(),
+        "model_concurrency": aios_database::runtime_exec::model_concurrency::snapshot(),
         "geometry_concurrency": aios_database::fast_model::concurrency::snapshot(),
         // tokio 调度延迟（specs/033 T003）：定时器「该醒」与「真醒」的差。CPU 密集段
         "runtime_lag": aios_database::runtime_lag::snapshot(),
@@ -424,7 +424,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "dbnum_consistency_observation": health_census_observation(),
         // 强制范围重生成（先删后生成）还没补回来的范围（issue #59，进程内登记表，不读库）：`pending`
         // `resume` 是启动续跑走到哪了。与两枚水位一样是仪表，不进 degraded / blocking。
-        "model_scope_regen": aios_database::data_interface::model_scope_regen::health_snapshot(),
+        "model_scope_regen": aios_database::runtime_exec::model_scope_regen::health_snapshot(),
         // 空间树状态机 + 文件/库指纹（现读现比）+ 本次启动的装载裁决
         // （reused / replayed / rebuilt / migrated / degraded / preloaded）。
         "spatial_tree": spatial_tree,
@@ -488,7 +488,7 @@ pub async fn error_log(
         .map(|kind| vec![kind])
         .unwrap_or_default();
     let project = query.project_filter(&state);
-    Json(aios_database::data_interface::batch_failure_log::recent(
+    Json(aios_database::runtime_exec::batch_failure_log::recent(
         &kinds,
         project.as_deref(),
         query.dbnum,
@@ -526,7 +526,7 @@ pub async fn batch_failures(
     Query(query): Query<ErrorLogQuery>,
 ) -> Json<serde_json::Value> {
     let project = query.project_filter(&state);
-    Json(aios_database::data_interface::batch_failure_log::recent(
+    Json(aios_database::runtime_exec::batch_failure_log::recent(
         &["batch_failure", "batch_park"],
         project.as_deref(),
         query.dbnum,
@@ -605,7 +605,7 @@ pub(crate) fn tree_nodes_with_dbnum(
 }
 
 pub(crate) fn db_tree_nodes_to_json(
-    rows: Vec<aios_database::data_interface::db_tree::DbTreeNode>,
+    rows: Vec<aios_database::runtime_exec::db_tree::DbTreeNode>,
 ) -> Result<Vec<Value>, ApiError> {
     rows.into_iter()
         .map(|row| tree_node_value(&row.node, row.dbnum))
@@ -620,14 +620,14 @@ pub async fn tree_roots(
     Query(request): Query<TreeReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let source = aios_database::data_interface::db_tree::TreeSource::parse(request.source.as_deref())
+    let source = aios_database::runtime_exec::db_tree::TreeSource::parse(request.source.as_deref())
         .map_err(ApiError::bad_request)?;
     let nouns = requested_root_nouns(request.nouns.as_deref())?;
-    if source == aios_database::data_interface::db_tree::TreeSource::Db {
-        aios_database::data_interface::db_tree::ensure_db_tree_available()
+    if source == aios_database::runtime_exec::db_tree::TreeSource::Db {
+        aios_database::runtime_exec::db_tree::ensure_db_tree_available()
             .map_err(|error| ApiError::from_domain(error.into()))?;
         let extra = aios_database::options::extra_element_dbnums();
-        let rows = aios_database::data_interface::db_tree::db_tree_roots_on(
+        let rows = aios_database::runtime_exec::db_tree::db_tree_roots_on(
             &aios_core::SUL_DB,
             &state.identity.mdb,
             &nouns,
@@ -707,14 +707,14 @@ pub async fn tree_children(
     Query(request): Query<TreeReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let source = aios_database::data_interface::db_tree::TreeSource::parse(request.source.as_deref())
+    let source = aios_database::runtime_exec::db_tree::TreeSource::parse(request.source.as_deref())
         .map_err(ApiError::bad_request)?;
     let parent = tree_refno(&request)?;
     let resolved = tree_resolved_view(&request)?;
-    if source == aios_database::data_interface::db_tree::TreeSource::Db {
-        aios_database::data_interface::db_tree::ensure_db_tree_available()
+    if source == aios_database::runtime_exec::db_tree::TreeSource::Db {
+        aios_database::runtime_exec::db_tree::ensure_db_tree_available()
             .map_err(|error| ApiError::from_domain(error.into()))?;
-        let rows = aios_database::data_interface::db_tree::db_tree_children_on(&aios_core::SUL_DB, parent)
+        let rows = aios_database::runtime_exec::db_tree::db_tree_children_on(&aios_core::SUL_DB, parent)
             .await
             .map_err(ApiError::from_domain)?;
         let nodes = db_tree_nodes_to_json(rows)?;
@@ -751,7 +751,7 @@ pub async fn tree_children(
 
 /// `/tree/children?resolved=1`：分组父节点的行换成解析成员（契约见
 pub(crate) async fn tree_children_resolved(
-    increment: &aios_database::data_interface::increment_host::IncrementHost,
+    increment: &aios_database::runtime_exec::increment_host::IncrementHost,
     service: std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
     parent: RefU64,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -950,14 +950,14 @@ pub async fn tree_ancestors(
     Query(request): Query<TreeReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let source = aios_database::data_interface::db_tree::TreeSource::parse(request.source.as_deref())
+    let source = aios_database::runtime_exec::db_tree::TreeSource::parse(request.source.as_deref())
         .map_err(ApiError::bad_request)?;
     let start = tree_refno(&request)?;
-    if source == aios_database::data_interface::db_tree::TreeSource::Db {
-        aios_database::data_interface::db_tree::ensure_db_tree_available()
+    if source == aios_database::runtime_exec::db_tree::TreeSource::Db {
+        aios_database::runtime_exec::db_tree::ensure_db_tree_available()
             .map_err(|error| ApiError::from_domain(error.into()))?;
         let refnos =
-            aios_database::data_interface::db_tree::db_tree_ancestors_on(&aios_core::SUL_DB, start)
+            aios_database::runtime_exec::db_tree::db_tree_ancestors_on(&aios_core::SUL_DB, start)
                 .await
                 .map_err(ApiError::from_domain)?;
         return Ok(Json(json!({

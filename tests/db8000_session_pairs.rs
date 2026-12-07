@@ -41,8 +41,8 @@ use aios_database::e3d_direct::direct_store::DirectSchema;
 use aios_database::e3d_direct::e3d_collector::{open_pinned_set, read_ele_data};
 use aios_e3d_record::ele_data::EleData;
 use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
-use aios_database::data_interface::increment_pipeline::IncrementPipeline;
-use aios_database::data_interface::manual_update::{NetOp, merge_net_changes};
+use aios_database::runtime_exec::increment_pipeline::IncrementPipeline;
+use aios_database::runtime_exec::manual_update::{NetOp, merge_net_changes};
 use format::{CaseSpec, SessionFixtureManifest};
 // 性质 h / i（old-pdms-io 的会话索引差分 / 净窗口收集器当参照臂）2026-09-04 随 old-pdms-io 一起删了。
 use std::collections::{BTreeMap, BTreeSet};

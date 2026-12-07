@@ -1,6 +1,6 @@
 //! `/api/v1/db-hex`：失败或异常数据库的二进制 Hex 诊断端点（支持内网无法导出文件时拍照或复制排查）。
 //! 这里只做 HTTP 这一层：参数校验、监控目录白名单、按 dbnum 找库文件、取失败原因。
-//! 读文件、定位、解码页头、排版与 CRC 都在 `data_interface::db_hex_inspect`，
+//! 读文件、定位、解码页头、排版与 CRC 都在 `runtime_exec::db_hex_inspect`，
 //! 与失败日志（`batch_failure_log`）共用同一套逻辑。
 
 use std::path::PathBuf;
@@ -19,8 +19,8 @@ use aios_db_hex::{
     resolve_extent_path, verify_path_within_roots,
 };
 use aios_database::store_ops::dbnum_state;
-use aios_database::data_interface::increment_host::IncrementHost;
-use aios_database::data_interface::{batch_failure_log};
+use aios_database::runtime_exec::increment_host::IncrementHost;
+use aios_database::runtime_exec::{batch_failure_log};
 use aios_database::e3d_direct::{project_paths};
 
 #[derive(Debug, Deserialize)]

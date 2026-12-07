@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn production_call_sites_pass_skip_cata_false() {
-        let source = include_str!("../data_interface/manual_update.rs");
+        let source = include_str!("../runtime_exec/manual_update.rs");
         let needle = concat!("SesnoRangeResolver::new()");
         let mut sites = 0;
         let mut cursor = 0;

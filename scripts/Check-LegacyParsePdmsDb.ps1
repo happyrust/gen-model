@@ -10,7 +10,7 @@
 #   4. 基线编排（versioned_db/baseline_ingest.rs 与 database.rs）全文不含 legacy 解析器的中间态
 #      （DbBasicData / member_prune）——这一条与依赖无关，是防止基线偷偷退回第二条收集路（宪法 II）。
 #
-# 第 2–4 条另有 `data_interface::mod.rs::legacy_parse_pdms_db_guard` 三条源码测试逐文件判定；
+# 第 2–4 条另有 `runtime_exec::mod.rs::legacy_parse_pdms_db_guard` 三条源码测试逐文件判定；
 # 这里是不进 cargo test 也能跑的「文件级」同款扫描。基线全量解析走 e3d-io 退化窗口
 # （e3d_collector::stream_baseline + versioned_db::baseline），夹具验证闸走
 # db_file_header::snapshot_presence，差分 oracle 走 e3d_collector::read_ele_data；对拍以 E3D TTY

@@ -30,8 +30,8 @@
       "roots_removed": "这一窗该清掉的生成根（回放层：records_absent，库上 inst_relate 也没有）",
       "roots_untouched": "对照：这一窗连候选都不该有它的生成根（回放层：generate_already_available，且不在 result.units 里）",
       "roots_no_rebuild": "它自己或名下的记录在这一窗被写过（只改名、只动元数据、改了又改回），但模型不该重建的生成根（回放层：generate_already_available，且不在 result.units 里）。例外见 roots_rebuild_optional 的 ②：根自己的记录只剩戳不同时，现行设计会重算它一次，那种根不登记在这里",
-      "unit_count": "任务回执 result.units 的条数。被删的根在规划出来的那一刻就地清理、不进工作单（src/data_interface/batch_worker.rs 的 DeleteCleanup 一段），所以不计入",
-      "datacenter_delete": "这一窗该新落的交付删除记录（src/data_interface/increment_pipeline.rs：交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在，核对时要先预置）",
+      "unit_count": "任务回执 result.units 的条数。被删的根在规划出来的那一刻就地清理、不进工作单（src/runtime_exec/batch_worker.rs 的 DeleteCleanup 一段），所以不计入",
+      "datacenter_delete": "这一窗该新落的交付删除记录（src/runtime_exec/increment_pipeline.rs：交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在，核对时要先预置）",
       "full_equal": "增量 = 两端全量：这些根在窗后的 /model/records 与同数据整库重建之后逐条相等（回放层 rebuild_records_equal）",
       "plan_line": "窗口规划那一行（src/model_domain/window_root_plan.rs 的 plan_totals_line：candidates=N (+新建 ~修改 -删除) … units regen= remove= derived=）里的数。这里的 units 是 e3d-model 的模型单元（BOX、管件算，EQUI、ZONE 不算）。带 calibrate 的是照规则推出来的数，首轮实测后订正，不当硬断言",
       "roots_rebuild_optional": "这一窗重建一次或不重建都符合「增量 = 两端全量」的生成根：不设硬断言，回放层跑出来是哪一种照实登记。两种来法——① 纯换序（成员的顺序变了、几何没变）；② 根的记录两端只有戳（CACHID / SPAMAP）不同：只有戳跳了的候选不上卷、不级联，但照旧做祖先闭包的种子，它所在的根整根重算一次，结果与不重算逐字相同（src/model_domain/window_root_plan.rs 的 metadata_only_change_seeds_no_root；设计如此）。E3D 改一个成员的属性就给属主盖一次戳，所以「改了又改回」并成一窗时属主根都属于 ②",
@@ -78,7 +78,7 @@
           "/AIOS-SUITE-T3-EQ-U",
           "/AIOS-SUITE-T3-BRAN-R"
         ],
-        "why": "按 refno 认身份：旧设备和三个 BOX 是删除，新设备和三个 BOX 是新建（docs/specs/incr-gen-audit-aux/increment-change-types.md §4.1 CT-S4）。 删除的单元不上卷、直接出 Remove；新建在 target 端上卷到最近单元重建（vendor/shared/e3d-model/src/increment.rs 模块头注「候选分类」；同文档 §3 第 5 步）。 ZONE 只是成员表变了：它不是模型单元，也没有位置或属主变化，不触发子树级联，所以同 ZONE 的 EQ-U、BRAN-R 不该动——这是对照。 旧 refno 是交付单元自身被删，记 datacenter_delete reason=deleted；新 refno 没有版本记录，不记（src/data_interface/increment_pipeline.rs）。 换了参考号的构件，管线内部仍按新参考号重新生成、落库（ADR-098 D4）。",
+        "why": "按 refno 认身份：旧设备和三个 BOX 是删除，新设备和三个 BOX 是新建（docs/specs/incr-gen-audit-aux/increment-change-types.md §4.1 CT-S4）。 删除的单元不上卷、直接出 Remove；新建在 target 端上卷到最近单元重建（vendor/shared/e3d-model/src/increment.rs 模块头注「候选分类」；同文档 §3 第 5 步）。 ZONE 只是成员表变了：它不是模型单元，也没有位置或属主变化，不触发子树级联，所以同 ZONE 的 EQ-U、BRAN-R 不该动——这是对照。 旧 refno 是交付单元自身被删，记 datacenter_delete reason=deleted；新 refno 没有版本记录，不记（src/runtime_exec/increment_pipeline.rs）。 换了参考号的构件，管线内部仍按新参考号重新生成、落库（ADR-098 D4）。",
         "note": "rebuild / remove / untouched 说的是第一条腿（apply）。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里。",
         "legs": {
           "apply": {
@@ -1030,7 +1030,7 @@
           "/aios-suite-t3-eq-case",
           "/AIOS-SUITE-T3-EQ-M"
         ],
-        "why": "只动 NAME：元数据门的 metadata_only 一档，记 no_model，不上卷不级联（src/model_domain/window_root_plan.rs 的 change_metadata_tier；先例 attr/rename，换后端方案 V14）。 交付单元自身 NAME 变了，记改前的位号、reason=renamed；改前改后的名字相同才不记，这里两个名字只差大小写，按原文比是不同的（src/data_interface/increment_pipeline.rs）。 设备自己的模型行不该动：对照就是它自己（仍是 AlreadyAvailable）。gen-model #76 的前一半修的正是「只改名白算一根」。",
+        "why": "只动 NAME：元数据门的 metadata_only 一档，记 no_model，不上卷不级联（src/model_domain/window_root_plan.rs 的 change_metadata_tier；先例 attr/rename，换后端方案 V14）。 交付单元自身 NAME 变了，记改前的位号、reason=renamed；改前改后的名字相同才不记，这里两个名字只差大小写，按原文比是不同的（src/runtime_exec/increment_pipeline.rs）。 设备自己的模型行不该动：对照就是它自己（仍是 AlreadyAvailable）。gen-model #76 的前一半修的正是「只改名白算一根」。",
         "note": "rebuild / remove / untouched 说的是第一条腿（apply）。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里。",
         "legs": {
           "apply": {

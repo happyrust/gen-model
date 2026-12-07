@@ -2,7 +2,7 @@
 //! 上层二进制（如 `aios-server`）单向顺序调用 `prepare_process_bootstrap`、
 //! `prepare_host_runtime` 与 `PreparedRuntime::run`，不再通过反向回调 trait 倒置控制流。
 
-use crate::data_interface::tidb_manager::AiosDBManager;
+use crate::runtime_exec::tidb_manager::AiosDBManager;
 use crate::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
 use crate::versioned_db::database::retire_dbnum_event;
 use aios_core::SUL_DB;
@@ -23,7 +23,7 @@ use crate::options::{DbOptionExt, get_db_option_ext};
 /// 进程前置引导状态，携带已解析配置与增量宿主实例。
 pub struct ProcessBootstrap {
     pub db_option: DbOption,
-    pub increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    pub increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
     pub startup_started: Instant,
 }
 
@@ -35,7 +35,7 @@ pub enum PreparedRuntime {
 
 pub struct PreparedReadThrough {
     db_option: DbOption,
-    increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
     manager: Arc<AiosDBManager>,
     rooms_required: bool,
     startup_started: Instant,
@@ -43,7 +43,7 @@ pub struct PreparedReadThrough {
 
 pub struct PreparedIngest {
     db_option: Arc<DbOption>,
-    increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
     mgr: Arc<AiosDBManager>,
     rooms_required: bool,
     startup_started: Instant,
@@ -395,7 +395,7 @@ mod process_instance_lock_tests {
 
 async fn initialize_resident_rooms_at_startup(
     db_option: &DbOption,
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) {
     use crate::fast_model::room_resident;
     use crate::fast_model::room_topology::RoomHierarchy;
@@ -436,7 +436,7 @@ async fn initialize_resident_rooms_at_startup(
 /// 启动房间常驻模型准备与初始化门收口（Ingest 与 ReadThrough 共用）。
 async fn prepare_and_settle_startup_rooms(
     db_option: &DbOption,
-    increment: &Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: &Arc<crate::runtime_exec::increment_host::IncrementHost>,
     rooms_required: bool,
 ) -> bool {
     prepare_room_resident_at_startup(db_option, increment).await;
@@ -461,7 +461,7 @@ async fn prepare_and_settle_startup_rooms(
 /// Shared room-capability preparation for ingest and read-through.
 async fn prepare_room_resident_at_startup(
     db_option: &DbOption,
-    increment: &Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: &Arc<crate::runtime_exec::increment_host::IncrementHost>,
 ) {
     use crate::fast_model::room_resident;
 
@@ -493,7 +493,7 @@ async fn prepare_room_resident_at_startup(
     room_resident::mark_loading("source-snapshot");
     let step_started = Instant::now();
     initialize_resident_rooms_at_startup(db_option, increment).await;
-    let rss = crate::data_interface::model_concurrency::process_rss_bytes()
+    let rss = crate::runtime_exec::model_concurrency::process_rss_bytes()
         .map(|bytes| format!("，RSS {:.0} MB", bytes as f64 / (1024.0 * 1024.0)))
         .unwrap_or_default();
     println!(
@@ -508,7 +508,7 @@ pub fn init_host_bridges() {
     crate::fast_model::rule_check::ensure_host_registered();
     crate::rvm_check::ensure_host_registered();
     crate::store_ops::dbnum_state::register_in_flight_probe(|dbnum| {
-        crate::data_interface::task_registry::TaskRegistry::global()
+        crate::runtime_exec::task_registry::TaskRegistry::global()
             .has_running_data_batch_for(dbnum)
     });
 }
@@ -757,7 +757,7 @@ fn print_route_directory_banner(
 /// 阶段 1 前置引导：注册宿主桥接、解析配置、创建增量宿主并获取进程单实例锁与写者锁。
 pub fn prepare_process_bootstrap(
     option: Option<DbOptionExt>,
-    overrides: crate::data_interface::increment_host::IncrementCliOverrides,
+    overrides: crate::runtime_exec::increment_host::IncrementCliOverrides,
     handoff_deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<ProcessBootstrap> {
     init_host_bridges();
@@ -777,10 +777,10 @@ pub fn prepare_process_bootstrap(
         ),
     );
     let increment = Arc::new(
-        crate::data_interface::increment_host::IncrementHost::from_runtime(
+        crate::runtime_exec::increment_host::IncrementHost::from_runtime(
             &overrides,
             crate::sul_db_link::LinkHandle::process(),
-            crate::data_interface::task_registry::TaskRegistry::global(),
+            crate::runtime_exec::task_registry::TaskRegistry::global(),
         ),
     );
     print_store_mode_notices_once();
@@ -897,7 +897,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
             .await?;
     startup_step_done("surql-schema", stage, &schema_report.summary());
     let stage = startup_step_begin("surql-selfcheck", "surreal 函数自检");
-    crate::data_interface::increment_pipeline::selfcheck_surreal_functions().await?;
+    crate::runtime_exec::increment_pipeline::selfcheck_surreal_functions().await?;
     startup_step_done("surql-selfcheck", stage, "");
     let stage = startup_step_begin("increment-state", "检查增量状态表（dbnum 水位存储兼容）");
     let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
@@ -942,7 +942,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         "写入标记回退：崩溃在写库中途的库退回 S 并排重跑",
     );
     let rollbacks =
-        crate::data_interface::startup_reconcile::schedule_unfinished_writes_for_reinitialize(
+        crate::runtime_exec::startup_reconcile::schedule_unfinished_writes_for_reinitialize(
             &increment,
         )
         .await;
@@ -963,7 +963,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
     increment.seed_essential_known(hydrated_states.iter().map(|state| {
         (
             state.file_path.clone(),
-            crate::data_interface::increment_host::KnownLibrary {
+            crate::runtime_exec::increment_host::KnownLibrary {
                 dbnum: state.dbnum,
                 db_type: state.db_type.clone(),
                 file: state.file_name.clone(),
@@ -1140,7 +1140,7 @@ async fn run_ingest_runtime(
     let startup_data_ready =
         crate::options::data_face().is_read_through() || increment.is_auto_work_armed();
     let stage = startup_step_begin("batch-worker", "起批次 worker（队列唯一消费者）");
-    crate::data_interface::batch_worker::ensure_batch_worker(mgr.clone());
+    crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
     startup_step_done("batch-worker", stage, "");
 
     if crate::fast_model::mesh_lod1::lod1_enabled() {
@@ -1232,7 +1232,7 @@ async fn run_ingest_runtime(
         "model-coverage",
         "模型凭证复核：水位 vs 文件最新会话号，只补缺失工作",
     );
-    crate::data_interface::startup_reconcile::reconcile_model_coverage_at_startup(&increment).await;
+    crate::runtime_exec::startup_reconcile::reconcile_model_coverage_at_startup(&increment).await;
     startup_step_done("model-coverage", stage, "");
 
     let mut data_wait_degraded: Option<String> = None;
@@ -1457,9 +1457,9 @@ async fn run_ingest_runtime(
 }
 
 async fn wait_for_essential_data(
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) -> &'static str {
-    use crate::data_interface::increment_host::{StartupPoll, Verdict};
+    use crate::runtime_exec::increment_host::{StartupPoll, Verdict};
     let cap = increment.essential_wait_cap();
     let mut last_said: Option<std::time::Instant> = None;
     loop {
@@ -1507,7 +1507,7 @@ async fn wait_for_essential_data(
 const STARTUP_DATA_STALL_DEGRADE_SECS: u64 = 180;
 
 fn startup_data_wait_is_stalled(
-    snapshot: &crate::data_interface::increment_host::InitializationSnapshot,
+    snapshot: &crate::runtime_exec::increment_host::InitializationSnapshot,
     batch_in_flight: bool,
 ) -> bool {
     let blocked = snapshot.status == "blocked" || !snapshot.blockers.is_empty();
@@ -1515,8 +1515,8 @@ fn startup_data_wait_is_stalled(
 }
 
 async fn wait_for_room_dbnums_settled(
-    increment: &crate::data_interface::increment_host::IncrementHost,
-    targets: &[crate::data_interface::manual_update::StartupRoomQueued],
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
+    targets: &[crate::runtime_exec::manual_update::StartupRoomQueued],
     started: std::time::Instant,
     cap: std::time::Duration,
 ) -> bool {
@@ -1674,7 +1674,7 @@ mod startup_data_wait_tests {
 
     #[tokio::test]
     async fn wait_for_essential_data_returns_off_when_marked_not_applicable() {
-        let host = crate::data_interface::increment_host::IncrementHost::for_tests();
+        let host = crate::runtime_exec::increment_host::IncrementHost::for_tests();
         host.mark_essential_not_applicable("startup test");
         assert_eq!(wait_for_essential_data(&host).await, "off");
     }
@@ -1688,8 +1688,8 @@ mod startup_data_wait_tests {
     fn snapshot(
         status: &'static str,
         blockers: &[&str],
-    ) -> crate::data_interface::increment_host::InitializationSnapshot {
-        crate::data_interface::increment_host::InitializationSnapshot {
+    ) -> crate::runtime_exec::increment_host::InitializationSnapshot {
+        crate::runtime_exec::increment_host::InitializationSnapshot {
             epoch_id: 1,
             status,
             current_phase: None,
@@ -1743,7 +1743,7 @@ fn print_startup_complete_banner(
     started: Instant,
     data_wait_degraded: Option<&str>,
     http_banner_line: Option<&str>,
-    increment: Option<&crate::data_interface::increment_host::IncrementHost>,
+    increment: Option<&crate::runtime_exec::increment_host::IncrementHost>,
 ) {
     const RULE: &str = "==========================================================";
     println!("{RULE}");
@@ -1929,7 +1929,7 @@ pub async fn attach_store_connected() -> anyhow::Result<()> {
 
 /// 旁路入口（python 调试 `full_init`）：按 `run_cli` 同序装载空间树并预建常驻房间参照模型。
 pub async fn attach_room_resident_prepared(
-    increment: &Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: &Arc<crate::runtime_exec::increment_host::IncrementHost>,
 ) {
     let db_option = get_db_option_ext().inner;
     prepare_room_resident_at_startup(&db_option, increment).await;
@@ -2122,7 +2122,7 @@ async fn targeted_model_refresh(
             .map(|root| format!("{}/{}", root.word0, root.word1))
             .collect::<Vec<_>>();
         diagnostic.stage("increment.generate.begin", format!("roots={root_names:?}"));
-        match crate::data_interface::model_refresh::ModelRefreshPolicy::generate_roots_report(
+        match crate::runtime_exec::model_refresh::ModelRefreshPolicy::generate_roots_report(
             manager,
             &root_names,
             None,
@@ -2390,10 +2390,10 @@ async fn run_read_through_runtime(
 /// 运行命令行主入口（自动创建运行期增量宿主并按 `data_face` 驱动）。
 pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     let increment = Arc::new(
-        crate::data_interface::increment_host::IncrementHost::from_runtime(
+        crate::runtime_exec::increment_host::IncrementHost::from_runtime(
             &Default::default(),
             crate::sul_db_link::LinkHandle::process(),
-            crate::data_interface::task_registry::TaskRegistry::global(),
+            crate::runtime_exec::task_registry::TaskRegistry::global(),
         ),
     );
     let base = ProcessBootstrap {

@@ -437,7 +437,7 @@ pub(crate) async fn classify_scan_on(
     Ok(aios_increment::dbnum_state::classify_scan_against_prior(
         prior,
         obs,
-        crate::data_interface::manual_update::session_time_rfc3339,
+        crate::runtime_exec::manual_update::session_time_rfc3339,
     ))
 }
 

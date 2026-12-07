@@ -28,7 +28,7 @@ use aios_core::ssc_setting::{
 };
 use aios_core::tool::db_tool::{db1_dehash, db1_hash};
 use aios_core::{build_cate_relate, get_db_option};
-use aios_database::data_interface::tidb_manager::AiosDBManager;
+use aios_database::runtime_exec::tidb_manager::AiosDBManager;
 use aios_database::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
 use aios_database::versioned_db::database::*;
 use chrono::{Datelike, Local, Timelike};
@@ -371,7 +371,7 @@ fn main() -> anyhow::Result<()> {
         aios_database::options::enable_auto_initialize_new_dbnums();
     }
     let mut overrides =
-        aios_database::data_interface::increment_host::IncrementCliOverrides::default();
+        aios_database::runtime_exec::increment_host::IncrementCliOverrides::default();
     if let Some(raw) = serve.debug_dbnum.as_deref() {
         let dbnums = aios_increment::scope::parse_debug_dbnums(raw)
             .map_err(|message| anyhow::anyhow!(message))?;

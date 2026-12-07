@@ -201,8 +201,8 @@ fn evaluate_alignment_debt(
         // 重算」是假欠账：`owed_dbnums` / `owed_outside_scope` 会长期挂着这些库，运维看不出真正
         // 欠账的是哪几个设计库（2026-11-17 现场 17 个 Meta 库全在 outside_scope）。判据与
         // `batch_worker::room_half_applies` / `model_coverage::meta_library_is_vacuously_current` 同一处。
-        if crate::data_interface::increment_host::DataPhase::of_db_type(&state.db_type)
-            == crate::data_interface::increment_host::DataPhase::Meta
+        if crate::runtime_exec::increment_host::DataPhase::of_db_type(&state.db_type)
+            == crate::runtime_exec::increment_host::DataPhase::Meta
         {
             continue;
         }
@@ -926,8 +926,8 @@ pub fn room_rebuild_targets(
             registered
                 .iter()
                 .filter(|(_, db_type)| {
-                    crate::data_interface::increment_host::DataPhase::of_db_type(db_type)
-                        != crate::data_interface::increment_host::DataPhase::Meta
+                    crate::runtime_exec::increment_host::DataPhase::of_db_type(db_type)
+                        != crate::runtime_exec::increment_host::DataPhase::Meta
                 })
                 .map(|(dbnum, _)| *dbnum),
         )
@@ -1353,7 +1353,7 @@ async fn apply_targeted_room_update_for_dbnum(
                         |dbnum| recompute_dbnum_room_edges_now(dbnum, "startup_alignment"),
                         || async {
                             let _task =
-                                crate::data_interface::batch_worker::lock_dbnum_task(dbnum).await;
+                                crate::runtime_exec::batch_worker::lock_dbnum_task(dbnum).await;
                             let current_state = crate::store_ops::dbnum_state::read(dbnum)
                                 .await
                                 .ok()
@@ -1454,7 +1454,7 @@ async fn apply_targeted_room_update_for_dbnum(
 /// 4. 所有含房 `dbnum` 检测（及按需增量更新）完成后，推进并持久化最新房间更新时间记录。
 pub(crate) async fn check_and_init_rooms_at_startup(
     outcome: &crate::fast_model::room_resident::StartupInitOutcome,
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) {
     // Spec 036 FR-033——启动唯一的新增分支：上一次房间重新初始化在库内清理提交之后没有成功收尾，库里的房间数据是残的，
     // 这一次启动接着把它做完（逐库清单换成与重新初始化相同的五路并集），做过就不再往下走。没有那样的回执时它只看一眼
@@ -1637,7 +1637,7 @@ pub(crate) async fn check_and_init_rooms_at_startup(
 /// （`startup_alignment` / `startup_full_init` / `rooms_rebuild`）；终态按「盖上对齐代号没有」定，
 /// `result.detail` 是留底账本（[`note_recompute_attempt`]）里与 stderr 同文的那一句。
 pub(crate) async fn recompute_dbnum_room_edges_now(dbnum: u32, trigger: &'static str) -> bool {
-    let _task = crate::data_interface::batch_worker::lock_dbnum_task(dbnum).await;
+    let _task = crate::runtime_exec::batch_worker::lock_dbnum_task(dbnum).await;
     recompute_dbnum_room_edges_now_locked(dbnum, trigger).await
 }
 
@@ -1647,7 +1647,7 @@ pub async fn recompute_dbnum_room_edges_reporting(
     dbnum: u32,
     trigger: &'static str,
 ) -> LibraryRoomRecompute {
-    let _task = crate::data_interface::batch_worker::lock_dbnum_task(dbnum).await;
+    let _task = crate::runtime_exec::batch_worker::lock_dbnum_task(dbnum).await;
     recompute_dbnum_room_edges_tracked(dbnum, trigger).await
 }
 
@@ -1666,7 +1666,7 @@ async fn recompute_dbnum_room_edges_tracked(
     let project = aios_core::get_db_option().project_name.clone();
     let outcome = recompute_dbnum_room_edges_untracked(dbnum).await;
     record_room_rebuild_task(
-        crate::data_interface::task_registry::TaskRegistry::global(),
+        crate::runtime_exec::task_registry::TaskRegistry::global(),
         &project,
         dbnum,
         trigger,
@@ -1789,13 +1789,13 @@ impl LibraryRoomRecomputeOutcome {
 }
 
 fn record_room_rebuild_task(
-    registry: &crate::data_interface::task_registry::TaskRegistry,
+    registry: &crate::runtime_exec::task_registry::TaskRegistry,
     project: &str,
     dbnum: u32,
     trigger: &'static str,
     outcome: &LibraryRoomRecomputeOutcome,
 ) {
-    use crate::data_interface::task_registry::{TaskRegistry, TaskState};
+    use crate::runtime_exec::task_registry::{TaskRegistry, TaskState};
     let task_id = TaskRegistry::new_task_id("room");
     registry.insert_running_room_rebuild(
         &task_id,
@@ -2846,7 +2846,7 @@ static DEBT_SWEEP_STATE: std::sync::LazyLock<std::sync::Mutex<DebtSweepState>> =
 /// 3. 退避冷却中或 `try_lock_dbnum_task` 拿不到的库跳过且**不占 `limit` 名额**；
 async fn sweep_candidates_with<F, Fut>(
     state: &std::sync::Mutex<DebtSweepState>,
-    registry: &crate::data_interface::task_registry::TaskRegistry,
+    registry: &crate::runtime_exec::task_registry::TaskRegistry,
     project: &str,
     owed: Option<Vec<(u32, String)>>,
     limit: usize,
@@ -2863,7 +2863,7 @@ where
 /// （组内仍保持轮转顺序）；本拍用满名额后若还有未冷却的候选，`continue_immediately` 置真，免等整拍间隔。
 async fn sweep_candidates_prioritized<F, Fut>(
     state: &std::sync::Mutex<DebtSweepState>,
-    registry: &crate::data_interface::task_registry::TaskRegistry,
+    registry: &crate::runtime_exec::task_registry::TaskRegistry,
     project: &str,
     owed: Option<Vec<(u32, String)>>,
     limit: usize,
@@ -2880,7 +2880,7 @@ where
 /// 可在库间早停的清扫调度（如整库重建在 tick 中途起步时，不再开下一间库，免得打进 `loading:clear` 写虚假失败）。
 async fn sweep_candidates_prioritized_until<F, Fut>(
     state: &std::sync::Mutex<DebtSweepState>,
-    registry: &crate::data_interface::task_registry::TaskRegistry,
+    registry: &crate::runtime_exec::task_registry::TaskRegistry,
     project: &str,
     owed: Option<Vec<(u32, String)>>,
     limit: usize,
@@ -2956,7 +2956,7 @@ where
             continue;
         }
         // 有任务在飞的库跳过且不占每拍名额：那个任务自己会按任务路径处理，两边不抢。
-        let Ok(_guard) = crate::data_interface::batch_worker::try_lock_dbnum_task(dbnum) else {
+        let Ok(_guard) = crate::runtime_exec::batch_worker::try_lock_dbnum_task(dbnum) else {
             swept.push(serde_json::json!({
                 "dbnum": dbnum,
                 "scope": "skipped",
@@ -3035,7 +3035,7 @@ fn sweep_guard_skip_reason(
 /// 单库失败不中断整轮：记进 `note_recompute_attempt`，按指数退避 + 轮转推进，连续同因失败不刷任务表。
 /// 有跨库停放命中的库排在本拍最前，有模型行的库优先沿准入链走定向重算（#153 方案 S），链断或定不了时退整库。
 async fn sweep_once(
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) -> SweepOutcome {
     if let Some(reason) = sweep_guard_skip_reason(
         increment.is_paused(),
@@ -3055,7 +3055,7 @@ async fn sweep_once(
     let project = aios_core::get_db_option().project_name.clone();
     sweep_candidates_prioritized_until(
         &DEBT_SWEEP_STATE,
-        crate::data_interface::task_registry::TaskRegistry::global(),
+        crate::runtime_exec::task_registry::TaskRegistry::global(),
         &project,
         owed,
         limit,
@@ -3215,7 +3215,7 @@ pub(crate) fn trigger_immediate_debt_sweep() {
 
 /// 起清扫器（只起一次）。形状照 `native_runtime` 的 `OnceLock` 那套。
 pub fn ensure_debt_sweep_started(
-    increment: std::sync::Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: std::sync::Arc<crate::runtime_exec::increment_host::IncrementHost>,
 ) {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {

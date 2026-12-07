@@ -24,10 +24,10 @@ impl From<LedgerCensus> for RootCensus {
 /// 任务收尾那一刻的判决：结合单位执行状态与双水位裁决。
 pub fn task_verdict(
     row: &DbnumState,
-    units: &[crate::data_interface::manual_update::ModelUnitResult],
+    units: &[crate::runtime_exec::manual_update::ModelUnitResult],
     data_face: DataFace,
 ) -> ConsistencyVerdict {
-    use crate::data_interface::manual_update::UnitGenStatus;
+    use crate::runtime_exec::manual_update::UnitGenStatus;
     let generated = units
         .iter()
         .filter(|unit| unit.status == UnitGenStatus::Generated)
@@ -160,7 +160,7 @@ pub async fn observations_for_all(
 
 pub async fn health_summary(
     db: &Surreal<Any>,
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) -> anyhow::Result<ConsistencySummary> {
     let (states, census) = states_and_census(db).await?;
     Ok(summarize_states(

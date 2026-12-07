@@ -2001,7 +2001,7 @@ mod tests {
         assert!(generation.contains("model_write_behind::publish(commits)?"));
         assert!(generation.contains("model_write_behind::publish(vec![commit])?"));
 
-        let deletion = include_str!("../data_interface/projection_removal.rs");
+        let deletion = include_str!("../runtime_exec/projection_removal.rs");
         assert!(deletion.contains("lock_db_generation(dbnum)"));
         assert!(deletion.contains("model_write_behind::publish"));
     }
@@ -2291,7 +2291,7 @@ mod tests {
 
         let model_face = crate::store_ops::fast_delete::wipe_dbnum_model_face(
             dbnum,
-            crate::data_interface::mesh_purge::ClearGeometry::Keep,
+            crate::runtime_exec::mesh_purge::ClearGeometry::Keep,
         )
         .await
         .expect_err("the write-behind is writing the dbnum");

@@ -4,7 +4,7 @@
 //! | 统计 | **没有**：Ref0 统计已整体退役（ADR-071 D6），dbnum 归属由 refno 直接算出（`refno_route::refno_dbnum`） |
 //! 形状：`spawn_blocking` 里流式收集 → 每块渲成若干笔事务（每条队列消息 = 一笔事务 SQL）→
 //! 索引键上持续互撞，7997 真库曾耗尽重试预算）。解析与写入重叠：5525 实测写者才是瓶颈（排空 7.4s > 解析 4.25s）。
-//!   写者的拥有者是能看见两条 lane 的那一层（`data_interface::dbnum_initialize`），否则「先排空再清库」
+//!   写者的拥有者是能看见两条 lane 的那一层（`runtime_exec::dbnum_initialize`），否则「先排空再清库」
 //! * [`ingest_file`]——单 lane 版：自己起属性 lane、自己排空、自己清库，给不带模型半边的调用方
 //! * **不动水位**。`applied_sesno` 的收口是调用方的事，本模块只回「写了多少」。
 //! * **任何失败先排空再清库再 Err**（解析 / 写者 / 闭包）：`fast_delete::wipe_dbnum_for_reinit`
@@ -24,7 +24,7 @@ use anyhow::Context;
 use crate::e3d_direct::e3d_collector::{
     BaselineChunk, BaselineStats, stream_baseline_with_progress,
 };
-use crate::data_interface::ingest_progress::{self, IngestProgress};
+use crate::runtime_exec::ingest_progress::{self, IngestProgress};
 use aios_e3d_record::frozen_source::FrozenSource;
 use crate::store_ops::persist_writer::WriteSegment;
 use crate::e3d_direct::uda_keys::UdaKeyMap;
@@ -165,7 +165,7 @@ pub(crate) fn frozen_source_for(
     db_type: &str,
     target_sesno: Option<u32>,
 ) -> anyhow::Result<FrozenSource> {
-    let active = crate::data_interface::batch_worker::active_frozen_source()?;
+    let active = crate::runtime_exec::batch_worker::active_frozen_source()?;
     let frozen = source_for_file(path, target_sesno, active.as_ref())
         .with_context(|| format!("打开基线冻结源失败 {}", path.display()))?;
     check_identity(frozen.dbnum(), frozen.db_type(), dbnum, db_type)?;
@@ -173,7 +173,7 @@ pub(crate) fn frozen_source_for(
 }
 
 /// 把一个库文件按 `Fresh` 整库写进当前 SurrealDB——**单 lane 版**：自己起属性 lane、自己排空、
-/// `data_interface::dbnum_initialize`（它自己拿 [`stream_frozen_into`]）。
+/// `runtime_exec::dbnum_initialize`（它自己拿 [`stream_frozen_into`]）。
 pub async fn ingest_file(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     db_option: &DbOption,
@@ -1139,7 +1139,7 @@ mod tests {
     /// 清库会整份作废进程级目录记忆，拿着 memo 单测那把锁跑；锁留在同步栈上，不跨 `.await`。
     #[test]
     fn the_failure_wipe_clears_only_the_given_database() {
-        use crate::data_interface::dbnum_initialize::{
+        use crate::runtime_exec::dbnum_initialize::{
             baseline_counts_on, two_databases_sharing_a_dbnum,
         };
         let _memo = crate::model_domain::cata_dependency::memo_test_guard();

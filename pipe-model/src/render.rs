@@ -1,6 +1,6 @@
 //! `MutationBatch` → 落库行渲染（spec 决策 2 的落地端）。
 //!
-//! 输出是与 `data_interface::ele_ops::EleOperationDetail` **字段级同构**的中性 DTO：
+//! 输出是与 `e3d_direct::ele_ops::EleOperationDetail` **字段级同构**的中性 DTO：
 //! [`EditElement`] ⇄ `EleData`、[`EditModify`] ⇄ `ModifiedElement`、
 //! [`EditOp`] ⇄ `EleOperationDetail`。渲染成 `EleOperationData` 的适配在消费侧
 //! （aios-database）逐字段映射——本 crate 刻意不依赖它，保持测试接缝轻量

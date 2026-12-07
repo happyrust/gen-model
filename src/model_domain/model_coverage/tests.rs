@@ -12,14 +12,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use aios_core::RefnoEnum;
-use crate::data_interface::increment_host::IncrementHost;
+use crate::runtime_exec::increment_host::IncrementHost;
 
     #[test]
     fn stale_catalogue_windows_reach_both_exits_and_the_banner() {
         // 这棵树 CRLF / LF 混用，`include_str!` 原样带回来；探针按 LF 写，先归一。
         let source = include_str!("reconcile.rs").replace("\r\n", "\n");
         // `inner` 自 S5a 起住在 `startup_reconcile.rs`；目录版本核对本体还在本文件。
-        let startup = include_str!("../../data_interface/startup_reconcile.rs").replace("\r\n", "\n");
+        let startup = include_str!("../../runtime_exec/startup_reconcile.rs").replace("\r\n", "\n");
         let inner = startup
             .split_once("async fn reconcile_model_coverage_at_startup_inner(")
             .expect("inner exists").1;
@@ -315,7 +315,7 @@ use crate::data_interface::increment_host::IncrementHost;
                 && enqueue.contains("account.libraries_out_of_scope.push(dbnum);"),
             "被限定挡掉的库要记账、横幅点名，不许静默 continue"
         );
-        let startup = include_str!("../../data_interface/startup_reconcile.rs").replace("\r\n", "\n");
+        let startup = include_str!("../../runtime_exec/startup_reconcile.rs").replace("\r\n", "\n");
         let inner = startup
             .split_once("async fn reconcile_model_coverage_at_startup_inner(")
             .expect("inner exists").1;
