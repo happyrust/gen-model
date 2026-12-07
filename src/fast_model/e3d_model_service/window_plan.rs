@@ -1041,6 +1041,14 @@ impl<'a> UnitDeltaProducer<'a> {
                 ..UnitDelta::default()
             });
         }
+        if let Some((ptset_refno, ptset_noun)) =
+            subplan_touches_point_sets(&subplan, &self.base.set, &self.target.set)?
+        {
+            bail!(
+                "partial unit delta under root {root} touches ptset-bearing element {ptset_refno} ({ptset_noun}); \
+                 CommitScope::Partial does not update pe_ptset, falling back to regen"
+            );
+        }
         let (plan, sets) = subplan.into_update_plan(self.base_sesno, self.target_sesno);
         let outcome = execute_plan(&self.target.set, plan);
         let failed = outcome.report.regen_failed.len() + outcome.report.derived_failed.len();
@@ -1116,6 +1124,54 @@ impl<'a> UnitDeltaProducer<'a> {
             tube_segments,
         })
     }
+}
+
+pub(crate) fn noun_affects_point_sets(noun: &str) -> bool {
+    matches!(
+        e3d_model::category::classify(noun),
+        e3d_model::category::Category::RouteMember
+            | e3d_model::category::Category::RouteContainer
+            | e3d_model::category::Category::Composite(
+                e3d_model::category::CompositeFamily::CoreClass28
+            )
+    )
+}
+
+pub(crate) fn subplan_touches_point_sets(
+    subplan: &RootSubplan,
+    base: &Arc<DbSet>,
+    target: &Arc<DbSet>,
+) -> anyhow::Result<Option<(RefNo, String)>> {
+    if let Some(&(w0, w1)) = subplan
+        .regenerate_derived
+        .iter()
+        .chain(subplan.retired_containers.iter())
+        .next()
+    {
+        return Ok(Some((RefNo::new(w0, w1), "ROUTE_CONTAINER".into())));
+    }
+    for &(w0, w1) in &subplan.regenerate {
+        let refno = RefNo::new(w0, w1);
+        let t_noun = target.element(refno).element_type()?;
+        if noun_affects_point_sets(&t_noun) {
+            return Ok(Some((refno, t_noun)));
+        }
+        let b_el = base.element(refno);
+        if b_el.exists()? {
+            let b_noun = b_el.element_type()?;
+            if noun_affects_point_sets(&b_noun) {
+                return Ok(Some((refno, b_noun)));
+            }
+        }
+    }
+    for &(w0, w1) in &subplan.remove {
+        let refno = RefNo::new(w0, w1);
+        let b_noun = base.element(refno).element_type()?;
+        if noun_affects_point_sets(&b_noun) {
+            return Ok(Some((refno, b_noun)));
+        }
+    }
+    Ok(None)
 }
 
 /// 一根从一窗计划里切出来的子计划（[`restrict_plan_to_root`] 的产物）。

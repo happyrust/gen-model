@@ -1733,3 +1733,377 @@ fn scan_index_cached_reuses_pinned_session_after_append_and_invalidates_on_repla
     assert!(!Arc::ptr_eq(&idx1_after_replace.owners, &idx1_initial.owners), "文件被截断或替换后查询固定会话必须失效重扫");
     assert_eq!(idx1_after_replace.owners, idx1_initial.owners);
 }
+
+#[test]
+fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
+    use crate::data_interface::generation_root::refno_from_e3d;
+    use crate::data_interface::rigid_motion::TransformAnchor;
+    use crate::fast_model::e3d_mesh_store::LineKind;
+    use crate::fast_model::e3d_model_service::RigidMotionUnit;
+    use crate::fast_model::model_memory_store::ProjectedLine;
+
+    let pack = e3d_io::schema::SchemaPack::open_version(&e3d_io::bundled_schema_root(), "e3d31")
+        .expect("bundled e3d31 schema");
+    let template_dir = pack
+        .attlib()
+        .expect("bundled attlib")
+        .parent()
+        .expect("template dir")
+        .to_path_buf();
+    let schema = Arc::new(DirectSchema::open(&template_dir).expect("open bundled template dir"));
+    let mesh_dir = unit_publish_mesh_dir();
+    let db_path = mesh_dir.join("fixture_7997.db");
+    let service = E3dModelService {
+        schema,
+        pins: vec![DbPin {
+            dbnum: 7997,
+            db_type: "DESI".into(),
+            file: db_path.clone(),
+            sesno: Some(42),
+        }],
+        locator: InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+        project_files: Arc::new(HashMap::new()),
+        mdb_dbnums: None,
+        dependency_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        peer_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        mesh_dir: mesh_dir.clone(),
+        generation_identity: None,
+        frozen_file_digests: BTreeMap::from([
+            ((7997, 41), "design@41".into()),
+            ((7997, 42), "design@42".into()),
+        ]),
+        uda: None,
+    };
+    let mut deps_41 = DependencySessions::default();
+    let target_41 = service.model_target(7997, 41, &deps_41).unwrap();
+    let _ = &mut deps_41;
+
+    let store = ModelMemoryStore::default();
+    let line_root = RefNo::new(24384, 100);
+    let solid_root = RefNo::new(24384, 200);
+    std::fs::write(mesh_dir.join("fixture_box.mesh"), b"fixture").unwrap();
+
+    let solid_only_geom = ProjectedGeometry {
+        record_id: "box_200".into(),
+        geometry_id: GeometryId::Element {
+            refno: solid_root.to_string(),
+        },
+        source_refno: solid_root,
+        dbnum: 7997,
+        source_sesno: 41,
+        noun: "EQUI".into(),
+        mesh_id: "fixture_box".into(),
+        world_transform: DMat4::IDENTITY,
+        world_bounds: [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]],
+        ancestors: vec![packed_refno(solid_root)],
+        shape: ProjectedShape::Baked,
+        tube: None,
+    };
+    let (solid_hash, solid_count) = manifest_hash(std::slice::from_ref(&solid_only_geom)).unwrap();
+
+    let mut line_geom = solid_only_geom.clone();
+    line_geom.record_id = "box_100".into();
+    line_geom.geometry_id = GeometryId::Element {
+        refno: line_root.to_string(),
+    };
+    line_geom.source_refno = line_root;
+    line_geom.ancestors = vec![packed_refno(line_root)];
+    let (line_geom_hash, line_geom_count) =
+        manifest_hash(std::slice::from_ref(&line_geom)).unwrap();
+
+    let baked_line = ProjectedLine {
+        record_id: format!("mark_{}_{}", line_root.word0, line_root.word1),
+        root: line_root,
+        source_refno: line_root,
+        dbnum: 7997,
+        source_sesno: 41,
+        noun: "AIDLIN".into(),
+        name: None,
+        kind: LineKind::DraftingAid,
+        line_id: "line_fixture".into(),
+        segment_offset: 0,
+        segment_count: 1,
+        world_bounds: [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        ancestors: vec![packed_refno(line_root)],
+    };
+
+    store.commit(
+        ProjectionScope::Current,
+        vec![
+            ProjectionCommit {
+                upserts: vec![line_geom],
+                lines: Some(vec![baked_line]),
+                receipt: Some((
+                    line_root,
+                    RootReceipt {
+                        source_sesno: 41,
+                        model_target: Some(target_41.clone()),
+                        manifest_hash: line_geom_hash,
+                        geometry_count: line_geom_count,
+                        published_line_count: 1,
+                        published_via: "regen".into(),
+                        room: None,
+                    },
+                )),
+                ..ProjectionCommit::default()
+            },
+            ProjectionCommit {
+                upserts: vec![solid_only_geom.clone()],
+                receipt: Some((
+                    solid_root,
+                    RootReceipt {
+                        source_sesno: 41,
+                        model_target: Some(target_41),
+                        manifest_hash: solid_hash,
+                        geometry_count: solid_count,
+                        published_line_count: 0,
+                        published_via: "regen".into(),
+                        room: None,
+                    },
+                )),
+                ..ProjectionCommit::default()
+            },
+        ],
+    );
+
+    let shift = DMat4::from_translation(glam::DVec3::new(100.0, 0.0, 0.0));
+    let units = vec![
+        RigidMotionUnit {
+            root_refno: line_root.to_string(),
+            source_start_sesno: 41,
+            anchors: vec![TransformAnchor {
+                refno: refno_from_e3d(line_root),
+                delta: shift,
+            }],
+        },
+        RigidMotionUnit {
+            root_refno: solid_root.to_string(),
+            source_start_sesno: 41,
+            anchors: vec![TransformAnchor {
+                refno: refno_from_e3d(solid_root),
+                delta: shift,
+            }],
+        },
+    ];
+
+    let report = service
+        .republish_roots_by_rigid_motion_on(&store, 7997, 42, &units, |commits| {
+            store.commit(ProjectionScope::Current, commits);
+            Ok(())
+        })
+        .expect("republish_roots_by_rigid_motion_on");
+
+    assert_eq!(report.completed, vec![solid_root.to_string()]);
+    assert_eq!(report.fallbacks.len(), 1);
+    assert_eq!(report.fallbacks[0].0, line_root.to_string());
+    assert!(
+        report.fallbacks[0].1.contains("3D lines"),
+        "unexpected fallback reason: {}",
+        report.fallbacks[0].1
+    );
+    let receipt = store.receipt(ProjectionScope::Current, line_root).unwrap();
+    assert_eq!(receipt.published_line_count, 1);
+    assert_eq!(receipt.source_sesno, 41);
+
+    let hydrated_root = RefNo::new(24384, 300);
+    let mut hydrated_geom = solid_only_geom.clone();
+    hydrated_geom.record_id = "box_300".into();
+    hydrated_geom.geometry_id = GeometryId::Element {
+        refno: hydrated_root.to_string(),
+    };
+    hydrated_geom.source_refno = hydrated_root;
+    hydrated_geom.ancestors = vec![packed_refno(hydrated_root)];
+    let (hydrated_hash, hydrated_count) =
+        manifest_hash(std::slice::from_ref(&hydrated_geom)).unwrap();
+    let stale_line = ProjectedLine {
+        record_id: format!("stale_mark_{}_{}", hydrated_root.word0, hydrated_root.word1),
+        root: hydrated_root,
+        source_refno: hydrated_root,
+        dbnum: 7997,
+        source_sesno: 41,
+        noun: "AIDLIN".into(),
+        name: None,
+        kind: LineKind::DraftingAid,
+        line_id: "line_stale_fixture".into(),
+        segment_offset: 0,
+        segment_count: 1,
+        world_bounds: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        ancestors: vec![packed_refno(hydrated_root)],
+    };
+    store.commit(
+        ProjectionScope::Current,
+        vec![ProjectionCommit {
+            upserts: vec![hydrated_geom.clone()],
+            lines: Some(vec![stale_line]),
+            receipt: Some((
+                hydrated_root,
+                RootReceipt {
+                    source_sesno: 41,
+                    model_target: None,
+                    manifest_hash: hydrated_hash.clone(),
+                    geometry_count: hydrated_count,
+                    published_line_count: 1,
+                    published_via: "regen".into(),
+                    room: None,
+                },
+            )),
+            ..ProjectionCommit::default()
+        }],
+    );
+    store.invalidate_receipts_of_dbnum(ProjectionScope::Current, 7997);
+    store.restore_root(
+        hydrated_root,
+        vec![hydrated_geom.clone()],
+        RootReceipt {
+            source_sesno: 41,
+            model_target: None,
+            manifest_hash: hydrated_hash,
+            geometry_count: hydrated_count,
+            published_line_count: 2,
+            published_via: crate::fast_model::durable_root_hydrate::HYDRATED_VIA.into(),
+            room: None,
+        },
+        store.commit_epoch(hydrated_root.dbno()),
+    );
+    assert!(
+        store
+            .lines_of_exact_root_opt(ProjectionScope::Current, hydrated_root)
+            .is_none(),
+        "restore_root must clear stale line_roots_committed from invalidated session"
+    );
+    assert!(
+        store
+            .lines_of_root(ProjectionScope::Current, hydrated_root)
+            .is_empty(),
+        "restore_root must clear stale lines_by_root from invalidated session"
+    );
+    let partial_line = ProjectedLine {
+        record_id: format!("partial_mark_{}_{}", hydrated_root.word0, hydrated_root.word1),
+        root: hydrated_root,
+        source_refno: hydrated_root,
+        dbnum: 7997,
+        source_sesno: 41,
+        noun: "AIDLIN".into(),
+        name: None,
+        kind: LineKind::DraftingAid,
+        line_id: "line_partial_fixture".into(),
+        segment_offset: 0,
+        segment_count: 1,
+        world_bounds: [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        ancestors: vec![packed_refno(hydrated_root)],
+    };
+    store.commit(
+        ProjectionScope::Current,
+        vec![ProjectionCommit {
+            upserts: vec![hydrated_geom],
+            line_removals: vec!["cl_box_300".into()],
+            line_upserts: vec![partial_line],
+            receipt: Some((
+                hydrated_root,
+                RootReceipt {
+                    source_sesno: 41,
+                    model_target: None,
+                    manifest_hash: String::new(),
+                    geometry_count: 0,
+                    published_line_count: 0,
+                    published_via: "unit".into(),
+                    room: None,
+                },
+            )),
+            scope: CommitScope::Partial,
+            ..ProjectionCommit::default()
+        }],
+    );
+    assert!(
+        store
+            .lines_of_exact_root_opt(ProjectionScope::Current, hydrated_root)
+            .is_none(),
+        "partial commit must not promote unhydrated root into line_roots_committed"
+    );
+    assert!(
+        store
+            .lines_of_root(ProjectionScope::Current, hydrated_root)
+            .is_empty(),
+        "partial commit must not insert partial lines for unhydrated line-bearing root"
+    );
+    assert_eq!(
+        store
+            .receipt(ProjectionScope::Current, hydrated_root)
+            .unwrap()
+            .published_line_count,
+        2
+    );
+    let hydrated_unit = RigidMotionUnit {
+        root_refno: hydrated_root.to_string(),
+        source_start_sesno: 41,
+        anchors: vec![TransformAnchor {
+            refno: refno_from_e3d(hydrated_root),
+            delta: shift,
+        }],
+    };
+    let hydrated_report = service
+        .republish_roots_by_rigid_motion_on(&store, 7997, 42, &[hydrated_unit], |commits| {
+            store.commit(ProjectionScope::Current, commits);
+            Ok(())
+        })
+        .expect("hydrated partial rigid motion check");
+    assert!(hydrated_report.completed.is_empty());
+    assert_eq!(hydrated_report.fallbacks.len(), 1);
+    assert_eq!(hydrated_report.fallbacks[0].0, hydrated_root.to_string());
+    assert!(hydrated_report.fallbacks[0].1.contains("3D lines"));
+
+    let unit_report = republish_roots_by_unit_delta_on(
+        &store,
+        &mesh_dir,
+        42,
+        &[UnitPublishUnit {
+            root_refno: hydrated_root.to_string(),
+            source_start_sesno: 41,
+            no_model_only: false,
+        }],
+        |_, _, _| {
+            Ok(UnitDelta {
+                line_removals: vec!["cl_box_300".into()],
+                ..UnitDelta::default()
+            })
+        },
+        |commits| {
+            store.commit(ProjectionScope::Current, commits);
+            Ok(())
+        },
+    )
+    .expect("unhydrated line-touching unit delta fallback");
+    assert!(unit_report.completed.is_empty());
+    assert_eq!(unit_report.fallbacks.len(), 1);
+    assert!(
+        unit_report.fallbacks[0].1.contains("unhydrated durable 3D line"),
+        "{:?}",
+        unit_report.fallbacks
+    );
+
+    let no_model_report = republish_roots_by_unit_delta_on(
+        &store,
+        &mesh_dir,
+        42,
+        &[UnitPublishUnit {
+            root_refno: hydrated_root.to_string(),
+            source_start_sesno: 41,
+            no_model_only: true,
+        }],
+        |_, _, _| Ok(UnitDelta::default()),
+        |commits| {
+            store.commit(ProjectionScope::Current, commits);
+            Ok(())
+        },
+    )
+    .expect("no_model_only on unhydrated line root succeeds");
+    assert_eq!(no_model_report.completed, vec![hydrated_root.to_string()]);
+    assert_eq!(
+        store
+            .receipt(ProjectionScope::Current, hydrated_root)
+            .unwrap()
+            .published_line_count,
+        2
+    );
+    let _ = std::fs::remove_dir_all(&mesh_dir);
+}

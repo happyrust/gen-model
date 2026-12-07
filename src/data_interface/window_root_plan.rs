@@ -5,10 +5,12 @@
 //! `roots_S ∩ roots_T` 全部进 `regen`（「全部根过期」的行为），[`WindowRootPlan::degraded`]
 //! 记原因，回执字段 `credential_advance_degraded`。`lazy` 在退化时也不动——没生成过的根
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use aios_core::RefnoEnum;
 use anyhow::Context;
@@ -287,6 +289,98 @@ pub fn delete_coverage_gap_warning(
     )
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UncoveredRemovedResolution {
+    pub promoted_live_roots: Vec<RefnoEnum>,
+    pub scheduled_orphan_deletes: Vec<RefnoEnum>,
+    pub degraded_unknown_ancestry: Vec<RefnoEnum>,
+}
+
+/// 分三类处理未被 `plan.delete` / `plan.regen` 覆盖的已删单元：
+/// 1. `ancestors_s`（或自身）在 `roots_t` 中仍有存活根：禁止下发 `DeleteCleanup`（否则会误删存活父根），
+///    将该存活根提升进 `plan.regen` 并移出 `advance` / `lazy`；
+/// 2. `ancestors_s` 缺失或为空：因无法排除存活父根，拒绝盲删，按窗口退化提升所有持久根重算；
+/// 3. `ancestors_s` 非空且均已不在 `roots_t`：确认属主已亡，安全补发 `DeleteCleanup`。
+pub fn reconcile_uncovered_removed_units(
+    plan: &mut WindowRootPlan,
+    roots_t: &[GenerationRoot],
+    roots_s: &[PersistedRoot],
+    gap: &[RefnoEnum],
+    removed: &[RemovedUnit],
+) -> UncoveredRemovedResolution {
+    let mut resolution = UncoveredRemovedResolution::default();
+    if gap.is_empty() {
+        return resolution;
+    }
+    let roots_t_by_ref: BTreeMap<RefnoEnum, &GenerationRoot> =
+        roots_t.iter().map(|root| (root.root, root)).collect();
+    let mut regen_set: BTreeSet<RefnoEnum> = plan.regen.iter().map(|root| root.root).collect();
+    let mut delete_set: BTreeSet<RefnoEnum> = plan.delete.iter().map(|root| root.refno).collect();
+    let mut promoted_set: BTreeSet<RefnoEnum> = BTreeSet::new();
+
+    for &refno in gap {
+        let unit = removed.iter().find(|item| item.refno == refno);
+        let live_matches: Vec<&GenerationRoot> = unit
+            .map(|u| {
+                std::iter::once(&u.refno)
+                    .chain(u.ancestors_s.iter())
+                    .filter_map(|cand| roots_t_by_ref.get(cand).copied())
+                    .collect()
+            })
+            .unwrap_or_else(|| roots_t_by_ref.get(&refno).copied().into_iter().collect());
+
+        if !live_matches.is_empty() {
+            for live_root in live_matches {
+                if regen_set.insert(live_root.root) {
+                    plan.regen.push(live_root.clone());
+                }
+                plan.advance.retain(|item| *item != live_root.root);
+                plan.lazy.retain(|item| item.root != live_root.root);
+                if promoted_set.insert(live_root.root) {
+                    resolution.promoted_live_roots.push(live_root.root);
+                }
+            }
+            continue;
+        }
+
+        if unit.is_none_or(|u| u.ancestors_s.is_empty()) {
+            resolution.degraded_unknown_ancestry.push(refno);
+            continue;
+        }
+
+        if delete_set.insert(refno) {
+            let noun = unit.map(|u| u.noun.clone()).unwrap_or_default();
+            plan.delete.push(PersistedRoot { refno, noun });
+        }
+        resolution.scheduled_orphan_deletes.push(refno);
+    }
+
+    if !resolution.degraded_unknown_ancestry.is_empty() {
+        let persisted_set: BTreeSet<RefnoEnum> = roots_s.iter().map(|root| root.refno).collect();
+        for persisted in roots_s {
+            if let Some(live_root) = roots_t_by_ref.get(&persisted.refno)
+                && regen_set.insert(live_root.root)
+            {
+                plan.regen.push((*live_root).clone());
+            }
+        }
+        plan.advance.retain(|item| !persisted_set.contains(item));
+        let reason = format!(
+            "uncovered removed unit(s) with unreadable S-side ancestry ({})",
+            resolution.degraded_unknown_ancestry.len()
+        );
+        match &mut plan.degraded {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(&reason);
+            }
+            None => plan.degraded = Some(reason),
+        }
+    }
+
+    resolution
+}
+
 /// 窗口规划那一行回执里 e3d-model 账的**计划半**（GitHub #75）。
 /// [`IncrementReport::totals_line`] 把计划账与 `execute_plan` 的执行账印在同一行：
 /// gen-model 生产只消费 `collect_window → plan_update`、按根重算，从不跑 `execute_plan`（e3d-model `increment`
@@ -383,18 +477,253 @@ struct CachedRootSet {
     unit_types: Vec<String>,
     owners_len: usize,
     worl_roots: Vec<(u32, u32)>,
+    index_digest: u64,
     roots: Arc<Vec<GenerationRoot>>,
 }
 
-static ROOT_SET_CACHE: OnceLock<Mutex<HashMap<(u32, PathBuf), CachedRootSet>>> = OnceLock::new();
+const ROOT_SET_CACHE_PER_FILE_CAP: usize = 4;
+const ROOT_SET_CACHE_DISK_FORMAT_VERSION: u32 = 2;
 
-fn root_set_cache() -> &'static Mutex<HashMap<(u32, PathBuf), CachedRootSet>> {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedCachedRoot {
+    w0: u32,
+    w1: u32,
+    noun: String,
+    name: String,
+    is_delivery: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedRootSetEnvelope {
+    format_version: u32,
+    dbnum: u32,
+    file_name: String,
+    min_file_len: u64,
+    sesno: u32,
+    unit_types: Vec<String>,
+    owners_len: usize,
+    worl_roots: Vec<(u32, u32)>,
+    index_digest: u64,
+    roots: Vec<PersistedCachedRoot>,
+}
+
+fn source_index_digest(index: &SourceIndex) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET;
+    let mix_u32 = |h: &mut u64, v: u32| {
+        for b in v.to_le_bytes() {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+    let mix_usize = |h: &mut u64, v: usize| {
+        for b in (v as u64).to_le_bytes() {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix_u32(&mut hash, index.dbnum);
+    for &b in index.db_type.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    mix_usize(&mut hash, index.roots.len());
+    for root in &index.roots {
+        mix_u32(&mut hash, root.word0);
+        mix_u32(&mut hash, root.word1);
+    }
+    mix_usize(&mut hash, index.owners.len());
+    for (&(k0, k1), owner) in index.owners.iter() {
+        mix_u32(&mut hash, k0);
+        mix_u32(&mut hash, k1);
+        mix_u32(&mut hash, owner.word0);
+        mix_u32(&mut hash, owner.word1);
+        mix_u32(
+            &mut hash,
+            index.noun_hashes.get(&(k0, k1)).copied().unwrap_or(0),
+        );
+    }
+    mix_usize(&mut hash, index.locations.len());
+    for (&(k0, k1), &(page_no, offset_words)) in index.locations.iter() {
+        mix_u32(&mut hash, k0);
+        mix_u32(&mut hash, k1);
+        mix_u32(&mut hash, page_no);
+        mix_u32(&mut hash, offset_words);
+    }
+    hash
+}
+
+static ROOT_SET_CACHE: OnceLock<Mutex<HashMap<(u32, PathBuf), VecDeque<CachedRootSet>>>> =
+    OnceLock::new();
+
+fn root_set_cache() -> &'static Mutex<HashMap<(u32, PathBuf), VecDeque<CachedRootSet>>> {
     ROOT_SET_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 根集缓存的文件键：同一文件可能以不同字符串进来（冻结源路径 vs MDB 目录清单路径），
 fn root_set_file_key(file: &Path) -> PathBuf {
     file.canonicalize().unwrap_or_else(|_| file.to_path_buf())
+}
+
+fn root_set_file_name(file: &Path) -> String {
+    file.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn root_set_file_len(file: &Path) -> u64 {
+    std::fs::metadata(file).map(|m| m.len()).unwrap_or(0)
+}
+
+fn runtime_root_set_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("AIOS_ROOT_SET_CACHE_DIR") {
+        let trimmed = dir.to_string_lossy().trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    if cfg!(test) {
+        return None;
+    }
+    let exe_is_server = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.file_stem()
+                .map(|s| s.to_string_lossy().starts_with("aios-database"))
+        })
+        .unwrap_or(false);
+    if !exe_is_server {
+        return None;
+    }
+    Some(PathBuf::from("assets").join("root_set_cache"))
+}
+
+fn root_set_disk_path(dir: &Path, dbnum: u32, sesno: u32) -> PathBuf {
+    dir.join(format!("db_{dbnum}_s{sesno}.json"))
+}
+
+fn load_persisted_root_set_from_dir(
+    dir: &Path,
+    dbnum: u32,
+    file: &Path,
+    sesno: u32,
+    unit_types: &[String],
+    index: &SourceIndex,
+) -> Option<Arc<Vec<GenerationRoot>>> {
+    let path = root_set_disk_path(dir, dbnum, sesno);
+    let raw = std::fs::read(&path).ok()?;
+    let env: PersistedRootSetEnvelope = serde_json::from_slice(&raw).ok()?;
+    let file_len = root_set_file_len(file);
+    let index_digest = source_index_digest(index);
+    // Append-only dabacon files grow as newer sessions arrive, while a pinned
+    // historical session retains the exact same `SourceIndex` digest; reject
+    // shrunken/truncated files or any structural digest mismatch fail-closed.
+    if env.format_version != ROOT_SET_CACHE_DISK_FORMAT_VERSION
+        || env.dbnum != dbnum
+        || env.sesno != sesno
+        || env.file_name != root_set_file_name(file)
+        || (env.min_file_len > 0 && file_len < env.min_file_len)
+        || env.unit_types != unit_types
+        || env.owners_len != index.owners.len()
+        || env.worl_roots != worl_keys(index)
+        || env.index_digest != index_digest
+    {
+        return None;
+    }
+    let roots = env
+        .roots
+        .into_iter()
+        .map(|r| GenerationRoot {
+            root: refno_from_e3d(RefNo::new(r.w0, r.w1)),
+            noun: r.noun,
+            name: r.name,
+            kind: if r.is_delivery {
+                GenerationRootKind::DeliveryUnit
+            } else {
+                GenerationRootKind::Normal
+            },
+        })
+        .collect();
+    Some(Arc::new(roots))
+}
+
+fn save_persisted_root_set_in_dir(
+    dir: &Path,
+    dbnum: u32,
+    file: &Path,
+    sesno: u32,
+    unit_types: &[String],
+    index: &SourceIndex,
+    roots: &[GenerationRoot],
+) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let env = PersistedRootSetEnvelope {
+        format_version: ROOT_SET_CACHE_DISK_FORMAT_VERSION,
+        dbnum,
+        file_name: root_set_file_name(file),
+        min_file_len: root_set_file_len(file),
+        sesno,
+        unit_types: unit_types.to_vec(),
+        owners_len: index.owners.len(),
+        worl_roots: worl_keys(index),
+        index_digest: source_index_digest(index),
+        roots: roots
+            .iter()
+            .map(|r| {
+                let e = refno_to_e3d(r.root);
+                PersistedCachedRoot {
+                    w0: e.word0,
+                    w1: e.word1,
+                    noun: r.noun.clone(),
+                    name: r.name.clone(),
+                    is_delivery: matches!(r.kind, GenerationRootKind::DeliveryUnit),
+                }
+            })
+            .collect(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&env) else {
+        return;
+    };
+    let dst = root_set_disk_path(dir, dbnum, sesno);
+    static ROOT_SET_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = ROOT_SET_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("db_{dbnum}_s{sesno}.tmp-{}-{seq}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        if std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&dst);
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+
+    // Prune older session cache files for this dbnum beyond ROOT_SET_CACHE_PER_FILE_CAP.
+    let prefix = format!("db_{dbnum}_s");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut ses_files: Vec<(u32, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rest = name.strip_prefix(&prefix)?.strip_suffix(".json")?;
+            let s = rest.parse::<u32>().ok()?;
+            Some((s, e.path()))
+        })
+        .collect();
+    if ses_files.len() > ROOT_SET_CACHE_PER_FILE_CAP {
+        ses_files.sort_by_key(|(s, _)| *s);
+        let to_drop = ses_files.len() - ROOT_SET_CACHE_PER_FILE_CAP;
+        for (_, old_path) in ses_files.into_iter().take(to_drop) {
+            if old_path != dst {
+                let _ = std::fs::remove_file(old_path);
+            }
+        }
+    }
 }
 
 fn root_set_reuse_enabled() -> bool {
@@ -417,6 +746,22 @@ fn worl_keys(index: &SourceIndex) -> Vec<(u32, u32)> {
     index.roots.iter().map(|refno| refno_key(*refno)).collect()
 }
 
+fn push_cached_root_set_in_mem(
+    dbnum: u32,
+    file: &Path,
+    entry: CachedRootSet,
+) {
+    let mut cache = root_set_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ring = cache.entry((dbnum, root_set_file_key(file))).or_default();
+    ring.retain(|existing| !(existing.sesno == entry.sesno && existing.unit_types == entry.unit_types));
+    ring.push_back(entry);
+    while ring.len() > ROOT_SET_CACHE_PER_FILE_CAP {
+        ring.pop_front();
+    }
+}
+
 fn cached_root_set(
     dbnum: u32,
     file: &Path,
@@ -427,15 +772,45 @@ fn cached_root_set(
     if !root_set_reuse_enabled() {
         return None;
     }
-    let cache = root_set_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cached = cache.get(&(dbnum, root_set_file_key(file)))?;
-    (cached.sesno == sesno
-        && cached.unit_types == unit_types
-        && cached.owners_len == index.owners.len()
-        && cached.worl_roots == worl_keys(index))
-    .then(|| cached.roots.clone())
+    let owners_len = index.owners.len();
+    let worl = worl_keys(index);
+    let index_digest = source_index_digest(index);
+    {
+        let cache = root_set_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ring) = cache.get(&(dbnum, root_set_file_key(file))) {
+            if let Some(hit) = ring.iter().rev().find(|cached| {
+                cached.sesno == sesno
+                    && cached.unit_types == unit_types
+                    && cached.owners_len == owners_len
+                    && cached.worl_roots == worl
+                    && cached.index_digest == index_digest
+            }) {
+                return Some(hit.roots.clone());
+            }
+        }
+    }
+    if let Some(dir) = runtime_root_set_cache_dir() {
+        if let Some(roots) =
+            load_persisted_root_set_from_dir(&dir, dbnum, file, sesno, unit_types, index)
+        {
+            push_cached_root_set_in_mem(
+                dbnum,
+                file,
+                CachedRootSet {
+                    sesno,
+                    unit_types: unit_types.to_vec(),
+                    owners_len,
+                    worl_roots: worl,
+                    index_digest,
+                    roots: roots.clone(),
+                },
+            );
+            return Some(roots);
+        }
+    }
+    None
 }
 
 /// 把一次枚举出的根集按 `(dbnum, file)` 记下：下一窗在同一文件、同 sesno、同口径、
@@ -452,19 +827,22 @@ pub(crate) fn remember_root_set(
     if !root_set_reuse_enabled() {
         return;
     }
-    root_set_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            (dbnum, root_set_file_key(file)),
-            CachedRootSet {
-                sesno,
-                unit_types: unit_types.to_vec(),
-                owners_len: index.owners.len(),
-                worl_roots: worl_keys(index),
-                roots,
-            },
-        );
+    let index_digest = source_index_digest(index);
+    push_cached_root_set_in_mem(
+        dbnum,
+        file,
+        CachedRootSet {
+            sesno,
+            unit_types: unit_types.to_vec(),
+            owners_len: index.owners.len(),
+            worl_roots: worl_keys(index),
+            index_digest,
+            roots: roots.clone(),
+        },
+    );
+    if let Some(dir) = runtime_root_set_cache_dir() {
+        save_persisted_root_set_in_dir(&dir, dbnum, file, sesno, unit_types, index, &roots);
+    }
 }
 
 /// 沿索引属主表上溯到 WORL 的直接成员（顶层子树的根）。属主是 WORL（`worl` 里）、缺席或自身就停；
@@ -790,6 +1168,10 @@ pub struct WindowRootSources {
     /// 元数据门判定为仅缓存戳（[`NoModelTier::CacheStamp`]：`CACHID` / `SPAMAP`）跳变的元素 `(word0, word1)`：
     /// 不得用于跳过结构事件，仅在 `room_definition_change_excluding_cache_stamps` 过滤 `AttributesModified`。
     pub(crate) cache_stamp_refnos: BTreeSet<(u32, u32)>,
+    /// `TypeChanged` 元素在 S 端（`base`）的房间定义族 noun：当新类型不再是房间 noun 时仍需触发 `RoomOnly`。
+    pub(crate) type_changed_base_room_nouns: Vec<(RefNo, String)>,
+    /// `PANE` 下属几何子节点（如 `PLOO` / `PAVE` / `PLOPEN` / `NBOX`）的变更记录：`(子节点, 类型, 所属 PANE)`。
+    pub(crate) panel_descendant_room_changes: Vec<(RefNo, String, RefNo)>,
     /// GitHub #68：`collect` 内各段的墙钟，只记账。
     pub(crate) timings: WindowSourceTimings,
 }
@@ -860,6 +1242,35 @@ pub(crate) fn owner_chain_t(owners: &BTreeMap<(u32, u32), RefNo>, refno: RefNo) 
         current = owner;
     }
     chain
+}
+
+fn find_pane_ancestor_in_index(
+    index: &crate::fast_model::e3d_model_service::SourceIndex,
+    refno: RefNo,
+    pane_hash: u32,
+) -> Option<RefNo> {
+    let mut current = refno;
+    for _ in 0..16 {
+        let Some(&owner) = index.owners.get(&(current.word0, current.word1)) else {
+            break;
+        };
+        if owner == current || !owner.is_valid() {
+            break;
+        }
+        if index
+            .noun_hashes
+            .get(&(owner.word0, owner.word1))
+            .copied()
+            == Some(pane_hash)
+        {
+            return Some(owner);
+        }
+        if !index.owners.contains_key(&(owner.word0, owner.word1)) {
+            break;
+        }
+        current = owner;
+    }
+    None
 }
 
 /// 沿某一端 `DbSet` 的属主链上溯，**不含自身**。起点在这一端不存在回空链（Inserted 在 base、
@@ -1017,6 +1428,17 @@ const HOST_CUTTER_DESP_MIN: usize = 10;
 /// （弧墙）管（gen-model #150）。
 const HOST_CUTTERS: [(&str, &str); 2] = [("FIXING", "WALL"), ("SBFI", "GWALL")];
 
+/// 成员配件向直墙/楼板开洞的无 `DESP` 门槛组合（`e3d-model/src/elmodl/negatives.rs::host_fitting_mode`）。
+const FITTING_HOST_CUTTERS: [(&str, &str); 7] = [
+    ("FITT", "STWALL"),
+    ("CMFI", "STWALL"),
+    ("SBFI", "STWALL"),
+    ("PFIT", "FLOOR"),
+    ("CMPF", "FLOOR"),
+    ("SBFI", "FLOOR"),
+    ("COFI", "FLOOR"),
+];
+
 /// 墙 datum 的两级：没有 POS/ORI，标架由属主现算。
 const WALL_DATUM_NOUNS: [&str; 2] = ["JLDATU", "PLDATU"];
 
@@ -1030,16 +1452,41 @@ struct AnchorSubtreeFacts {
     inside: BTreeSet<(u32, u32)>,
     /// 子树里、从锚点往下钻没穿过同名刀也没穿过同类宿主就碰到的刀：`(刀, 刀 noun)`——只有这些会被锚点**之上**的
     host_cutters: Vec<(RefNo, &'static str)>,
-    /// 子树里 GENSEC 的关节：`(梁, JOIS | JOIE, 关节元素)`，只收指着 FIXING 或指到别的库的（后者读不了 noun，算关节）。
+    /// 子树里、从锚点往下钻未穿过同名刀或对应宿主就碰到的成员配件刀：`(刀, 刀 noun, 宿主 noun)`。
+    fitting_cutters: Vec<(RefNo, &'static str, &'static str)>,
+    /// 子树里 GENSEC/SCTN 的关节：`(梁, JOIS | JOIE, 关节元素)`，跨库一并记录。
     beam_joints: Vec<(RefNo, &'static str, RefNo)>,
-    /// 子树里的关节 FIXING 被哪根梁用：`(FIXING, 梁)`——`CREF` 回指的 GENSEC 的 `JOIS` / `JOIE` 指回它才算；
-    /// `CREF` 指到别的库的也收（读不了梁，算关节）。
+    /// 子树里的关节 FIXING/SJOI/PJOI 被哪根梁用：`(关节, 梁)`，跨库一并记录。
     joint_consumers: Vec<(RefNo, RefNo)>,
+    /// 子树里跨板开孔连接边：`(源, "CFRA" | "PFRE", 对端)`。
+    cofi_links: Vec<(RefNo, &'static str, RefNo)>,
     /// 子树超过 [`ANCHOR_SUBTREE_CAP`]，没审完。
     truncated: bool,
 }
 
-/// 读 T 端文件收集 [`AnchorSubtreeFacts`]。只读成员表、noun、`DESP`、`JOIS` / `JOIE` / `CREF`。
+fn optional_ref_attr(
+    element: &e3d_io::db_element::DbElement,
+    attribute: &str,
+) -> Result<Option<RefNo>, e3d_io::db_element::DbElementError> {
+    match element.get_ref(attribute) {
+        Ok(value) => Ok(value),
+        Err(e3d_io::db_element::DbElementError::UnknownAttribute { .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn optional_ref_array_attr(
+    element: &e3d_io::db_element::DbElement,
+    attribute: &str,
+) -> Result<Option<Vec<RefNo>>, e3d_io::db_element::DbElementError> {
+    match element.get_ref_array(attribute) {
+        Ok(value) => Ok(value),
+        Err(e3d_io::db_element::DbElementError::UnknownAttribute { .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// 读 T 端文件收集 [`AnchorSubtreeFacts`]。只读成员表、noun、`DESP`、`JOIS` / `JOIE` / `CREF` / `CFRA` / `PFRE`。
 fn anchor_subtree_facts(target: &Arc<DbSet>, anchor: RefNo) -> anyhow::Result<AnchorSubtreeFacts> {
     let mut facts = AnchorSubtreeFacts::default();
     // `(元素, 已穿过的刀 / 宿主 noun)`：收刀照 e3d-model 的下钻——遇到刀 noun 就停；子树里自带的宿主
@@ -1077,46 +1524,157 @@ fn anchor_subtree_facts(target: &Arc<DbSet>, anchor: RefNo) -> anyhow::Result<An
                 below.push(host);
             }
         }
+        for (cutter, host) in FITTING_HOST_CUTTERS {
+            if noun == cutter {
+                if !crossed.contains(&cutter) && !crossed.contains(&host) {
+                    facts.fitting_cutters.push((refno, cutter, host));
+                }
+                if !below.contains(&cutter) {
+                    below.push(cutter);
+                }
+            } else if noun == host && !below.contains(&host) {
+                below.push(host);
+            }
+        }
         match noun.as_str() {
-            "GENSEC" => {
+            "GENSEC" | "SCTN" => {
+                let is_expected_joint = |joint_noun: &str| match noun.as_str() {
+                    "GENSEC" => matches!(joint_noun, "FIXING" | "PJOI"),
+                    "SCTN" => matches!(
+                        joint_noun,
+                        "FIXING" | "SJOI" | "PJOI" | "SCOJ" | "PCOJ" | "SUBJ"
+                    ),
+                    _ => false,
+                };
                 for attribute in ["JOIS", "JOIE"] {
-                    let Some(joint) = element
-                        .get_ref(attribute)
-                        .with_context(|| format!("{attribute} of GENSEC {refno}"))?
+                    let Some(joint) = optional_ref_attr(&element, attribute)
+                        .with_context(|| format!("{attribute} of {noun} {refno}"))?
                     else {
                         continue;
                     };
-                    let is_fixing = joint.dbno() != refno.dbno()
-                        || target
-                            .element(joint)
-                            .element_type()
-                            .is_ok_and(|joint_noun| joint_noun == "FIXING");
-                    if is_fixing {
+                    let matches_joint = if joint.dbno() != refno.dbno() {
+                        true
+                    } else {
+                        let joint_el = target.element(joint);
+                        joint_el
+                            .exists()
+                            .with_context(|| format!("exists {attribute} joint {joint} of {noun} {refno}"))?
+                            && is_expected_joint(
+                                &joint_el
+                                    .element_type()
+                                    .with_context(|| format!("noun of {attribute} joint {joint} of {noun} {refno}"))?,
+                            )
+                    };
+                    if matches_joint {
                         facts.beam_joints.push((refno, attribute, joint));
                     }
                 }
             }
-            "FIXING" => {
-                if let Some(beam) = element
-                    .get_ref("CREF")
-                    .with_context(|| format!("CREF of FIXING {refno}"))?
+            "FIXING" | "SJOI" | "PJOI" | "SCOJ" | "PCOJ" | "SUBJ" => {
+                if let Some(beam) = optional_ref_attr(&element, "CREF")
+                    .with_context(|| format!("CREF of {noun} {refno}"))?
                 {
+                    let is_expected_beam = |beam_noun: &str| match noun.as_str() {
+                        "FIXING" | "PJOI" => matches!(beam_noun, "GENSEC" | "SCTN"),
+                        "SJOI" | "SCOJ" | "PCOJ" | "SUBJ" => beam_noun == "SCTN",
+                        _ => false,
+                    };
                     let consumes = if beam.dbno() != refno.dbno() {
                         true
                     } else {
                         let beam_element = target.element(beam);
-                        beam_element
-                            .element_type()
-                            .is_ok_and(|beam_noun| beam_noun == "GENSEC")
-                            && ["JOIS", "JOIE"].iter().any(|attribute| {
-                                beam_element
-                                    .get_ref(attribute)
-                                    .is_ok_and(|joint| joint == Some(refno))
-                            })
+                        if beam_element
+                            .exists()
+                            .with_context(|| format!("exists CREF beam {beam} of {noun} {refno}"))?
+                        {
+                            let beam_noun = beam_element
+                                .element_type()
+                                .with_context(|| format!("noun of CREF beam {beam} of {noun} {refno}"))?;
+                            if is_expected_beam(&beam_noun) {
+                                let mut referenced = false;
+                                for attribute in ["JOIS", "JOIE"] {
+                                    if optional_ref_attr(&beam_element, attribute)
+                                        .with_context(|| format!("{attribute} of {beam_noun} {beam}"))?
+                                        == Some(refno)
+                                    {
+                                        referenced = true;
+                                        break;
+                                    }
+                                }
+                                referenced
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
                     };
                     if consumes {
                         facts.joint_consumers.push((refno, beam));
                     }
+                }
+            }
+            "CMPF" | "PFIT" => {
+                if let Some(targets) = optional_ref_array_attr(&element, "CFRA")
+                    .with_context(|| format!("CFRA of {noun} {refno}"))?
+                {
+                    for cofi in targets.into_iter().filter(RefNo::is_valid) {
+                        let connected = if cofi.dbno() != refno.dbno() {
+                            true
+                        } else {
+                            let cofi_el = target.element(cofi);
+                            cofi_el
+                                .exists()
+                                .with_context(|| format!("exists CFRA peer {cofi} of {noun} {refno}"))?
+                                && cofi_el
+                                    .element_type()
+                                    .with_context(|| format!("noun of CFRA peer {cofi} of {noun} {refno}"))?
+                                    == "COFI"
+                        };
+                        if connected {
+                            facts.cofi_links.push((refno, "CFRA", cofi));
+                        }
+                    }
+                }
+            }
+            "COFI" => {
+                let mut cursor = refno;
+                let mut visited = BTreeSet::new();
+                visited.insert((cursor.word0, cursor.word1));
+                for hop in 0..8 {
+                    let Some(peer) = optional_ref_attr(&target.element(cursor), "PFRE")
+                        .with_context(|| format!("PFRE of COFI {cursor} (from {refno} hop {hop})"))?
+                        .filter(RefNo::is_valid)
+                    else {
+                        break;
+                    };
+                    if peer.dbno() != refno.dbno() {
+                        facts.cofi_links.push((refno, "PFRE", peer));
+                        break;
+                    }
+                    let peer_el = target.element(peer);
+                    if !peer_el
+                        .exists()
+                        .with_context(|| format!("exists PFRE peer {peer} of COFI {cursor}"))?
+                    {
+                        break;
+                    }
+                    let peer_noun = peer_el
+                        .element_type()
+                        .with_context(|| format!("noun of PFRE peer {peer} of COFI {cursor}"))?;
+                    if matches!(peer_noun.as_str(), "CMPF" | "PFIT") {
+                        facts.cofi_links.push((refno, "PFRE", peer));
+                        break;
+                    }
+                    if peer_noun == "COFI" {
+                        facts.cofi_links.push((refno, "PFRE", peer));
+                        if !visited.insert((peer.word0, peer.word1)) {
+                            break;
+                        }
+                        cursor = peer;
+                        continue;
+                    }
+                    break;
                 }
             }
             _ => {}
@@ -1134,10 +1692,9 @@ fn anchor_subtree_facts(target: &Arc<DbSet>, anchor: RefNo) -> anyhow::Result<An
 /// 锚点子树**越过锚点边界**的几何依赖（ADR-066 D1 规则 3 · 2026-09-30 补的三类，GitHub #36）。`lineage` 同
 ///    e3d-model `fixing_host_frame` 沿墙 spine 现算，`world_matrix` 在这条链上折出的 Δ 不是它真正的位移。
 ///    （GENSEC 名下的 datum `world_matrix` 认得，而且规则 M 已经挡在前面。）
-/// 3. **跨锚点边界的结构连接**：子树里的 GENSEC 从 `JOIS` / `JOIE` 指着的关节 FIXING 取负体扣梁端（e3d-model
-///    梁端的刀跟着 Δ 走了、梁没动（子树外的梁由 e3d-model 关节级联 `joint_consumer_of` 拉进计划，但**同一根里**的
-///    兄弟梁只能靠这里把整根踢回 `regen`）。跨库的一端一律算在外面。SCTN 的关节（`SJOI` / `PJOI`）e3d-model 今天
-///    不扣负体，不在此列。原因带 `structural connection`。
+/// 3. **跨锚点边界的结构连接**：子树里的 `GENSEC`（`FIXING`）与 `SCTN`（`SJOI` / `PJOI`）均从关节取负体扣梁端
+///    （`e3d-model` 端切与关节标架跟随连接边联动），`CMPF`/`PFIT` 经 `CFRA <-> COFI.PFRE` 跨板开孔，且跨库一端一律算在外面。
+///    原因带 `structural connection`。
 fn anchor_subtree_exclusion(
     refno: RefNo,
     lineage: &[(RefnoEnum, String)],
@@ -1168,6 +1725,25 @@ fn anchor_subtree_exclusion(
             ));
         }
     }
+    for (cutter_noun, host_noun) in FITTING_HOST_CUTTERS {
+        let host = lineage
+            .iter()
+            .take_while(|(_, noun)| noun != cutter_noun)
+            .find(|(_, noun)| noun == host_noun);
+        let Some((host, _)) = host else {
+            continue;
+        };
+        if let Some((cutter, _, _)) = facts
+            .fitting_cutters
+            .iter()
+            .find(|(_, cutter, host_expected)| *cutter == cutter_noun && *host_expected == host_noun)
+        {
+            return Err(format!(
+                "anchor {refno} moves fitting cutter {cutter_noun} {cutter} under {host_noun} {host}; \
+                 the host takes its member fitting cuts (e3d-model host_fitting_mode)"
+            ));
+        }
+    }
     for (index, (datum, datum_noun)) in lineage.iter().enumerate() {
         if !WALL_DATUM_NOUNS.contains(&datum_noun.as_str()) {
             continue;
@@ -1191,18 +1767,28 @@ fn anchor_subtree_exclusion(
         .find(|(_, _, joint)| !inside(*joint))
     {
         return Err(format!(
-            "anchor {refno} carries GENSEC {beam} whose {attribute} joint FIXING {joint} lies outside it; \
+            "anchor {refno} carries beam {beam} whose {attribute} joint {joint} lies outside it; \
              the beam's end cut comes from that structural connection (e3d-model collect_joint_negatives) and does not move with Δ"
         ));
     }
-    if let Some((fixing, beam)) = facts
+    if let Some((joint, beam)) = facts
         .joint_consumers
         .iter()
         .find(|(_, beam)| !inside(*beam))
     {
         return Err(format!(
-            "anchor {refno} carries joint FIXING {fixing} of GENSEC {beam} outside it; \
+            "anchor {refno} carries joint {joint} of beam {beam} outside it; \
              that structural connection moves the beam's end cut with Δ while the beam stays"
+        ));
+    }
+    if let Some((source, attribute, peer)) = facts
+        .cofi_links
+        .iter()
+        .find(|(_, _, peer)| !inside(*peer))
+    {
+        return Err(format!(
+            "anchor {refno} carries cross-panel connector {source} whose {attribute} peer {peer} lies outside it; \
+             that structural connection crosses the rigid-motion boundary"
         ));
     }
     Ok(())
@@ -1386,6 +1972,7 @@ fn enumerate_generation_roots_parallel_per_root(
     use rayon::prelude::*;
 
     const PARALLEL_TARGET_UNITS: usize = 64;
+    const PARALLEL_MIN_SERIAL_NODES: usize = 2048;
 
     if roots.is_empty() {
         return Ok(Vec::new());
@@ -1408,12 +1995,16 @@ fn enumerate_generation_roots_parallel_per_root(
     let mut per_root_out = vec![Vec::new(); roots.len()];
     let mut per_root_claimed = Vec::with_capacity(roots.len());
     let mut all_frontier: Vec<(usize, RefnoEnum, bool)> = Vec::new();
+    let mut visited_nodes: usize = 0;
     for (root_idx, &root) in roots.iter().enumerate() {
         let mut claimed = HashSet::new();
         let mut frontier: Vec<(RefnoEnum, bool)> = vec![(refno_from_e3d(root), false)];
-        // 前沿 = DFS 挂起栈按弹出序展开。每次取队首：claim → 读元素 → 发射判据
-        while !frontier.is_empty() && frontier.len() < PARALLEL_TARGET_UNITS {
-            let (current, inside_delivery) = frontier[0];
+        // 前沿 = DFS 挂起栈按弹出序展开。小子树先串行跑够节点阈值再切 rayon，避免开多份 DbSet 超过遍历本身耗时。
+        while !frontier.is_empty()
+            && (frontier.len() < PARALLEL_TARGET_UNITS || visited_nodes < PARALLEL_MIN_SERIAL_NODES)
+        {
+            let (current, inside_delivery) = frontier.pop().expect("frontier non-empty");
+            visited_nodes += 1;
             let members = if !claimed.insert(current) {
                 Vec::new()
             } else {
@@ -1447,12 +2038,13 @@ fn enumerate_generation_roots_parallel_per_root(
                         .collect()
                 }
             };
-            frontier.splice(0..1, members);
+            frontier.extend(members.into_iter().rev());
         }
         per_root_claimed.push(std::sync::Mutex::new(claimed));
         all_frontier.extend(
             frontier
                 .into_iter()
+                .rev()
                 .map(|(node, inside)| (root_idx, node, inside)),
         );
     }
@@ -1951,6 +2543,74 @@ impl WindowRootSources {
             |refno| owner_chain_in_set(base, refno),
             &tiers,
         );
+        let configured_room_noun = crate::fast_model::room_topology::RoomHierarchy::configured()
+            .map(|hierarchy| hierarchy.room_noun().to_string());
+        let type_changed_base_room_nouns: Vec<(RefNo, String)> = plan
+            .ledger
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind == ChangeKind::TypeChanged)
+            .filter_map(|entry| {
+                let el = base.element(entry.refno);
+                if el.exists().ok()? {
+                    let base_noun = el.element_type().ok()?;
+                    if crate::data_interface::room_recompute::is_room_definition_noun(
+                        &base_noun,
+                        configured_room_noun.as_deref(),
+                    ) {
+                        return Some((entry.refno, base_noun));
+                    }
+                }
+                None
+            })
+            .collect();
+        let has_direct_room_trigger = crate::data_interface::room_recompute::room_definition_change_excluding_cache_stamps_with_room_noun(
+            plan.ledger.entries(),
+            &cache_stamp_refnos,
+            configured_room_noun.as_deref(),
+        )
+        .is_some()
+            || !type_changed_base_room_nouns.is_empty();
+        let panel_descendant_room_changes: Vec<(RefNo, String, RefNo)> = if has_direct_room_trigger {
+            Vec::new()
+        } else {
+            let pane_hash = e3d_attlib::db1_hash("PANE");
+            plan.ledger
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind != ChangeKind::Unresolved)
+                .filter(|entry| {
+                    !(entry.kind == ChangeKind::AttributesModified
+                        && cache_stamp_refnos.contains(&(entry.refno.word0, entry.refno.word1)))
+                })
+                .filter(|entry| {
+                    !crate::data_interface::room_recompute::is_room_definition_noun(
+                        &entry.noun,
+                        configured_room_noun.as_deref(),
+                    )
+                })
+                .filter_map(|entry| {
+                    if let Some(panel) =
+                        find_pane_ancestor_in_index(&index, entry.refno, pane_hash)
+                    {
+                        return Some((entry.refno, entry.noun.clone(), panel));
+                    }
+                    let needs_base_lookup = matches!(
+                        entry.kind,
+                        ChangeKind::Deleted | ChangeKind::Reparented | ChangeKind::TypeChanged
+                    ) || !index
+                        .owners
+                        .contains_key(&(entry.refno.word0, entry.refno.word1));
+                    if needs_base_lookup
+                        && let Some(panel) =
+                            find_pane_ancestor_in_index(&base_index, entry.refno, pane_hash)
+                    {
+                        return Some((entry.refno, entry.noun.clone(), panel));
+                    }
+                    None
+                })
+                .collect()
+        };
         timings.changes = lap(&mut tick);
         // 按根归因的候选表（刚体前移 ADR-066 与单元级发布 D10 共用）：两个开关都关 = 候选表空，下游产物
         let rigid_enabled = policy.rigid_enabled;
@@ -1994,8 +2654,9 @@ impl WindowRootSources {
             let cable = cable_on.then(|| {
                 scope.spawn(|| {
                     let started = Instant::now();
-                    let sources = crate::data_interface::cable_endpoint::sources_from_plan_with_base_and_target_owners(
+                    let sources = crate::data_interface::cable_endpoint::sources_from_plan_with_base_set(
                         &plan,
+                        Some(base),
                         &base_index.owners,
                         &index.owners,
                         &roots_s_full,
@@ -2152,6 +2813,8 @@ impl WindowRootSources {
             rigid,
             changes,
             cache_stamp_refnos,
+            type_changed_base_room_nouns,
+            panel_descendant_room_changes,
             timings,
         })
     }
@@ -2167,11 +2830,24 @@ impl WindowRootSources {
     }
 
     /// 刚体前移（ADR-066）的分桶，在 [`Self::impact`] 之后调。`expanded` = 三条级联扩展
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn rigid_motion(
         &self,
         roots_s: &[PersistedRoot],
         settled: &BTreeSet<RefnoEnum>,
         impact: &WindowImpact,
+    ) -> TransformClassification {
+        self.rigid_motion_with_degraded(roots_s, settled, impact, None)
+    }
+
+    /// 携带窗口级 `plan.degraded`（含 `reconcile_uncovered_removed_units` 退化）的刚体分桶：
+    /// 一旦窗口被标记为退化，即便 `impact.degraded_reason()` 为 `None` 也必须整窗禁用刚体前移。
+    pub(crate) fn rigid_motion_with_degraded(
+        &self,
+        roots_s: &[PersistedRoot],
+        settled: &BTreeSet<RefnoEnum>,
+        impact: &WindowImpact,
+        plan_degraded: Option<&str>,
     ) -> TransformClassification {
         if let Some(reason) = self.rigid_motion_cascade_off() {
             return TransformClassification {
@@ -2191,13 +2867,15 @@ impl WindowRootSources {
             .copied()
             .chain(self.cascaded_roots())
             .collect();
+        let impact_degraded = impact.degraded_reason();
+        let degraded = plan_degraded.or(impact_degraded.as_deref());
         classify_transform_roots(
             &self.roots_t,
             &self.rigid.root_ancestors_t,
             settled,
             &impact.touched,
             &expanded,
-            impact.degraded_reason().as_deref(),
+            degraded,
             &self.rigid.candidates,
             self.rigid.enabled,
         )
@@ -2309,6 +2987,8 @@ impl WindowRootSources {
             cascade_degraded: combine_cascade_degraded_reasons(
                 &self.design_reference,
                 &self.cable_endpoint,
+                &self.plan.report.derived_stale_unreadable,
+                &self.plan.report.notes,
             ),
             unresolved: self.plan.report.unresolved.len(),
             candidates: self.plan.report.candidates,
@@ -2318,15 +2998,52 @@ impl WindowRootSources {
     }
 }
 
+pub(crate) fn is_unreadable_plan_note(detail: &str) -> bool {
+    detail.contains("读挂")
+        || detail.contains("读不出")
+        || detail.contains("反向引用表打开失败")
+        || detail.contains("反向引用表失败")
+        || detail.contains("反向引用查询失败")
+}
+
 fn combine_cascade_degraded_reasons(
     design_reference: &crate::data_interface::reverse_reference::DesignReferenceCascade,
     cable_endpoint: &crate::data_interface::cable_endpoint::CableEndpointCascade,
+    derived_stale_unreadable: &[e3d_model::pipeline::Incident],
+    plan_notes: &[e3d_model::pipeline::Incident],
 ) -> Option<String> {
     let cable_reason = cable_endpoint.degraded_reason();
-    let parts: Vec<&str> = [design_reference.degraded.as_deref(), cable_reason.as_deref()]
-        .into_iter()
-        .flatten()
+    let derived_reason = derived_stale_unreadable.first().map(|first| {
+        format!(
+            "derived_stale_unreadable={} ({} {}: {})",
+            derived_stale_unreadable.len(),
+            first.noun,
+            first.refno,
+            first.detail
+        )
+    });
+    let unreadable_notes: Vec<&e3d_model::pipeline::Incident> = plan_notes
+        .iter()
+        .filter(|note| is_unreadable_plan_note(&note.detail))
         .collect();
+    let notes_reason = unreadable_notes.first().map(|first| {
+        format!(
+            "plan_notes_unreadable={} ({} {}: {})",
+            unreadable_notes.len(),
+            first.noun,
+            first.refno,
+            first.detail
+        )
+    });
+    let parts: Vec<&str> = [
+        design_reference.degraded.as_deref(),
+        cable_reason.as_deref(),
+        derived_reason.as_deref(),
+        notes_reason.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     (!parts.is_empty()).then(|| parts.join("；"))
 }
 
@@ -2370,6 +3087,9 @@ pub(crate) fn transform_units_for(
     classification: &TransformClassification,
     base_sesno: u32,
 ) -> Vec<TransformUnit> {
+    if plan.degraded.is_some() {
+        return Vec::new();
+    }
     plan.regen
         .iter()
         .filter_map(|root| {
@@ -2690,9 +3410,52 @@ pub(crate) async fn build_model_update_plan_from_window(
         &mut plan,
     );
     let carry_ms = lap(&mut tick);
-    // 分桶在 `carry_unsettled_generation` 之后：带着未完成生成的根不在 `settled` 里，判据本身
-    let rigid = sources.rigid_motion(&roots_s, &settled, &impact);
-    let transform_units = transform_units_for(&plan, &rigid, base_sesno);
+    // 覆盖账（计划 D3）在刚体前移 / 变化清单 / 摘要日志之前结算：存活父根被删子件时升级父根为 regen、
+    // 读挂未知属主时整窗退化、仅当属主链确认已灭才定点补发 DeleteCleanup。
+    let coverage_gap = uncovered_removed_units(&sources.removed_units, &plan.delete, &plan.regen);
+    let coverage_gap_notice = if !coverage_gap.is_empty() {
+        let pre_delete = plan.delete.len();
+        let pre_regen = plan.regen.len();
+        let gap_warning = delete_coverage_gap_warning(
+            dbnum,
+            &coverage_gap,
+            &sources.removed_units,
+            roots_s.len(),
+            sources.roots_t.len(),
+            pre_delete,
+            pre_regen,
+        );
+        let resolution = reconcile_uncovered_removed_units(
+            &mut plan,
+            &sources.roots_t,
+            &roots_s,
+            &coverage_gap,
+            &sources.removed_units,
+        );
+        let resolution_note = format!(
+            "dbnum={dbnum}: delete-coverage resolution — promoted_live_roots={} scheduled_orphan_deletes={} degraded_unknown_ancestry={}",
+            resolution.promoted_live_roots.len(),
+            resolution.scheduled_orphan_deletes.len(),
+            resolution.degraded_unknown_ancestry.len(),
+        );
+        Some((gap_warning, resolution_note, resolution.promoted_live_roots))
+    } else {
+        None
+    };
+    // 分桶在 `carry_unsettled_generation` 与 `reconcile_uncovered_removed_units` 之后：
+    // 带着未完成生成或未知属主删件退化的窗口不得下发刚体前移便宜路。
+    let rigid =
+        sources.rigid_motion_with_degraded(&roots_s, &settled, &impact, plan.degraded.as_deref());
+    let mut transform_units = transform_units_for(&plan, &rigid, base_sesno);
+    if let Some((_, _, promoted_live_roots)) = &coverage_gap_notice
+        && !promoted_live_roots.is_empty()
+    {
+        let promoted_strs: BTreeSet<String> = promoted_live_roots
+            .iter()
+            .map(RefnoEnum::to_pdms_str)
+            .collect();
+        transform_units.retain(|unit| !promoted_strs.contains(&unit.root_refno));
+    }
     let rigid_ms = lap(&mut tick);
     // 元素级变化清单（W3）：根桶定了才说得出每条改动折进了哪个根；按窗口寄存，执行体落地后按任务认领。
     {
@@ -2725,19 +3488,14 @@ pub(crate) async fn build_model_update_plan_from_window(
         plan.lazy.len(),
         plan_totals_line(&sources.plan.report)
     )];
-    // 覆盖账（计划 D3，2026-09-18）：账本说要删的单元，自身或 S 端属主链上得有一级落在 `delete`
-    let coverage_gap = uncovered_removed_units(&sources.removed_units, &plan.delete, &plan.regen);
-    if !coverage_gap.is_empty() {
-        warnings.push(delete_coverage_gap_warning(
-            dbnum,
-            &coverage_gap,
-            &sources.removed_units,
-            roots_s.len(),
-            sources.roots_t.len(),
-            plan.delete.len(),
-            plan.regen.len(),
-        ));
-    }
+    let promoted_live_roots =
+        if let Some((gap_warning, resolution_note, promoted)) = coverage_gap_notice {
+            warnings.push(gap_warning);
+            warnings.push(resolution_note);
+            promoted
+        } else {
+            Vec::new()
+        };
     let gated = sources.plan.report.metadata_only
         + sources.plan.report.unread_attribute
         + sources.plan.report.cache_stamp;
@@ -2821,6 +3579,13 @@ pub(crate) async fn build_model_update_plan_from_window(
     // GitHub #144：级联（C2 / C8 / P4）的目标根不带单元级提示、整根重算。它自己这一窗若也有改动，切给它的子计划
     let unit_publish_cascade_target_roots = if unit_publish_base_sesno.is_some() {
         let targets = sources.unit_publish_cascade_targets(&plan);
+        let targets = if promoted_live_roots.is_empty() {
+            targets
+        } else {
+            let mut merged: BTreeSet<String> = targets.into_iter().collect();
+            merged.extend(promoted_live_roots.iter().map(RefnoEnum::to_pdms_str));
+            merged.into_iter().collect()
+        };
         if !targets.is_empty() {
             warnings.push(unit_publish_cascade_target_summary_line(
                 dbnum,
@@ -2850,10 +3615,32 @@ pub(crate) async fn build_model_update_plan_from_window(
     // 面板自身的变化（d-819 / ADR-073 D13）：本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL /
     // CFLOOR）→ 给本库排一条 `RoomOnly`——任务在本批根刷盘之后用现有几何重算本库全部根的两张
     // 的填法；不解析账本 `detail` 散文，仅按元数据门全集判定的 `CacheStamp` 过滤纯戳属性修改。
+    let configured_room_noun = crate::fast_model::room_topology::RoomHierarchy::configured()
+        .map(|hierarchy| hierarchy.room_noun().to_string());
     if let Some(reason) = crate::data_interface::room_recompute::room_definition_change_excluding_cache_stamps(
         sources.plan.ledger.entries(),
         &sources.cache_stamp_refnos,
-    ) {
+    )
+    .or_else(|| {
+        configured_room_noun.as_deref().and_then(|room_noun| {
+            crate::data_interface::room_recompute::room_definition_change_excluding_cache_stamps_with_room_noun(
+                sources.plan.ledger.entries(),
+                &sources.cache_stamp_refnos,
+                Some(room_noun),
+            )
+        })
+    })
+    .or_else(|| {
+        crate::data_interface::room_recompute::room_definition_change_from_base_nouns_with_room_noun(
+            &sources.type_changed_base_room_nouns,
+            configured_room_noun.as_deref(),
+        )
+    })
+    .or_else(|| {
+        crate::data_interface::room_recompute::room_definition_change_from_panel_descendants(
+            &sources.panel_descendant_room_changes,
+        )
+    }) {
         out.warnings.push(format!(
             "dbnum={dbnum}: room definition changed — {reason}; a RoomOnly recompute of every \
              root's room edges runs in this task after the roots are durable (d-819)"

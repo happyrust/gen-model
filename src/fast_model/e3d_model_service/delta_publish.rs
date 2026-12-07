@@ -650,6 +650,22 @@ pub(crate) fn republish_roots_by_unit_delta_on(
             ));
             continue;
         }
+        if old_receipt.published_line_count > 0
+            && store
+                .lines_of_exact_root_opt(ProjectionScope::Current, root)
+                .is_none()
+            && (!delta.line_upserts.is_empty() || !delta.line_removals.is_empty())
+        {
+            report.fallbacks.push((
+                root_refno.clone(),
+                format!(
+                    "root {root} carries {} unhydrated durable 3D line(s) and partial delta touches lines; \
+                     falling back to regen",
+                    old_receipt.published_line_count
+                ),
+            ));
+            continue;
+        }
         // D10：空清单（不插、不删、不重写管段）只许来自带 `no_model_only` 提示的根——生产方对那种根切出
         let receipt_only = delta.is_empty();
         if receipt_only && !unit.no_model_only {

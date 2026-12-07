@@ -731,8 +731,16 @@ impl ScopeState {
         }
         for line in line_upserts {
             let packed_root = packed_refno(line.root);
-            self.line_roots_committed.insert(packed_root);
-            self.insert_line(line);
+            let can_mark_full = scope != CommitScope::Partial
+                || self.line_roots_committed.contains(&packed_root)
+                || self
+                    .receipts
+                    .get(&packed_root)
+                    .map_or(true, |prev| prev.published_line_count == 0);
+            if can_mark_full {
+                self.line_roots_committed.insert(packed_root);
+                self.insert_line(line);
+            }
         }
         let (root, mut receipt) = commit.receipt?;
         if scope == CommitScope::Partial {
@@ -909,10 +917,19 @@ impl ScopeState {
                 .expect("projection is serializable");
         receipt.manifest_hash = manifest_hash;
         receipt.geometry_count = geometry_count;
-        receipt.published_line_count = self
+        let packed = packed_refno(root);
+        let cached_lines = self
             .lines_by_root
-            .get(&packed_refno(root))
+            .get(&packed)
             .map_or(0, BTreeSet::len);
+        receipt.published_line_count = if self.line_roots_committed.contains(&packed) {
+            cached_lines
+        } else {
+            self.receipts
+                .get(&packed)
+                .map_or(0, |prev| prev.published_line_count)
+                .max(cached_lines)
+        };
     }
 
     #[cfg(test)]
@@ -1513,6 +1530,7 @@ impl ModelMemoryStore {
         for record in records {
             state.insert(record);
         }
+        state.clear_root_lines(root);
         state.room_baselines.remove(&dbnum);
         state.invalidated_roots.remove(&packed);
         state.receipts.insert(packed, receipt);

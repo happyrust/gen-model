@@ -50,8 +50,9 @@ const CROSS_DB_NAMED_LIMIT: usize = 12;
 pub fn forward_attributes(noun: &str) -> &'static [&'static str] {
     match noun.trim().to_ascii_uppercase().as_str() {
         "SCTN" | "GENSEC" | "STWALL" | "WALL" => &["JOIS", "JOIE"],
-        "PJOI" | "SJOI" | "SUBJ" | "FIXING" => &["CREF"],
-        "CMPF" => &["CFRA"],
+        "PJOI" | "SJOI" | "SUBJ" | "FIXING" | "SCOJ" | "PCOJ" => &["CREF"],
+        "CMPF" | "PFIT" => &["CFRA"],
+        "COFI" => &["PFRE"],
         _ => &[],
     }
 }
@@ -218,7 +219,7 @@ pub fn read_connection_edges(plan: &UpdatePlan, base: &Arc<DbSet>, target: &Arc<
     read_connection_edges_with_owners(plan, base, target, &BTreeMap::new())
 }
 
-/// I/O：在 [`read_connection_edges`] 基础上，对发生位姿漂移的容器沿 T 端 `owners` 展开子孙，
+/// 读账本结构源的连接边（同时展开位姿漂移容器下的 T 端结构子孙）。
 pub fn read_connection_edges_with_owners(
     plan: &UpdatePlan,
     base: &Arc<DbSet>,
@@ -227,10 +228,14 @@ pub fn read_connection_edges_with_owners(
 ) -> ConnectionEdges {
     let mut out = ConnectionEdges::default();
     let mut seen = BTreeSet::new();
+    let mut edge_index: BTreeMap<(u32, u32, &'static str, u32, u32), usize> = BTreeMap::new();
+    let mut raw_edges = Vec::new();
     for entry in plan.ledger.entries() {
         let sides: &[WindowSide] = match entry.kind {
             ChangeKind::Deleted => &[WindowSide::Base],
-            ChangeKind::TypeChanged => &[WindowSide::Base, WindowSide::Target],
+            ChangeKind::AttributesModified
+            | ChangeKind::TypeChanged
+            | ChangeKind::OpaqueRecordChange => &[WindowSide::Base, WindowSide::Target],
             _ => &[WindowSide::Target],
         };
         if entry.kind != ChangeKind::TypeChanged && forward_attributes(&entry.noun).is_empty() {
@@ -244,9 +249,13 @@ pub fn read_connection_edges_with_owners(
                 WindowSide::Base => base,
                 WindowSide::Target => target,
             };
-            match read_edges_of(set, entry.refno, side, &mut out.edges) {
+            raw_edges.clear();
+            match read_edges_of(set, entry.refno, side, &mut raw_edges) {
                 Ok(_) => out.sources_read += 1,
                 Err(_) => out.unreadable_sources += 1,
+            }
+            for edge in raw_edges.drain(..) {
+                push_deduped_edge(&mut out.edges, &mut edge_index, edge);
             }
         }
     }
@@ -254,13 +263,53 @@ pub fn read_connection_edges_with_owners(
         if !seen.insert((descendant.word0, descendant.word1, WindowSide::Target)) {
             continue;
         }
-        match read_edges_of(target, descendant, WindowSide::Target, &mut out.edges) {
+        raw_edges.clear();
+        match read_edges_of(target, descendant, WindowSide::Target, &mut raw_edges) {
             Ok(true) => out.sources_read += 1,
             Ok(false) => {}
             Err(_) => out.unreadable_sources += 1,
         }
+        for edge in raw_edges.drain(..) {
+            push_deduped_edge(&mut out.edges, &mut edge_index, edge);
+        }
     }
     out
+}
+
+fn push_deduped_edge(
+    edges: &mut Vec<ConnectionEdge>,
+    index: &mut BTreeMap<(u32, u32, &'static str, u32, u32), usize>,
+    edge: ConnectionEdge,
+) {
+    let key = (
+        edge.source.word0,
+        edge.source.word1,
+        edge.attribute,
+        edge.target.word0,
+        edge.target.word1,
+    );
+    let rank = |e: &ConnectionEdge| (e.cascades(), e.backref == Some(true), e.side == WindowSide::Target);
+    if let Some(&existing_idx) = index.get(&key) {
+        if rank(&edge) > rank(&edges[existing_idx]) {
+            edges[existing_idx] = edge;
+        }
+    } else {
+        index.insert(key, edges.len());
+        edges.push(edge);
+    }
+}
+
+fn read_ref_targets(element: &DbElement, attribute: &str) -> Result<Vec<RefNo>, DbElementError> {
+    if attribute == "CFRA" {
+        Ok(element
+            .get_ref_array(attribute)?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(RefNo::is_valid)
+            .collect())
+    } else {
+        Ok(element.get_ref(attribute)?.into_iter().collect())
+    }
 }
 
 fn read_edges_of(
@@ -283,19 +332,70 @@ fn read_edges_of(
         if !element.has_attribute(attribute)? {
             continue;
         }
-        let Some(target) = element.get_ref(attribute)? else {
+        if attribute == "PFRE" {
+            let mut cursor = refno;
+            let mut visited = BTreeSet::from([(refno.word0, refno.word1)]);
+            for _ in 0..8 {
+                let Some(peer) = set.element(cursor).get_ref("PFRE")? else {
+                    break;
+                };
+                if peer.dbno() != refno.dbno() {
+                    edges.push(ConnectionEdge {
+                        side,
+                        source: refno,
+                        source_noun: noun.clone(),
+                        attribute,
+                        target: peer,
+                        backref: backref_holds(set, peer, attribute, cursor),
+                        under_stru,
+                    });
+                    break;
+                }
+                let peer_el = set.element(peer);
+                if !peer_el.exists()? {
+                    edges.push(ConnectionEdge {
+                        side,
+                        source: refno,
+                        source_noun: noun.clone(),
+                        attribute,
+                        target: peer,
+                        backref: None,
+                        under_stru,
+                    });
+                    break;
+                }
+                if peer_el.element_type()? == "COFI" {
+                    if !visited.insert((peer.word0, peer.word1)) {
+                        break;
+                    }
+                    cursor = peer;
+                    continue;
+                }
+                edges.push(ConnectionEdge {
+                    side,
+                    source: refno,
+                    source_noun: noun.clone(),
+                    attribute,
+                    target: peer,
+                    backref: backref_holds(set, peer, attribute, cursor),
+                    under_stru,
+                });
+                break;
+            }
             continue;
-        };
-        let backref = backref_holds(set, target, attribute, refno);
-        edges.push(ConnectionEdge {
-            side,
-            source: refno,
-            source_noun: noun.clone(),
-            attribute,
-            target,
-            backref,
-            under_stru,
-        });
+        }
+        for target in read_ref_targets(&element, attribute)? {
+            let backref = backref_holds(set, target, attribute, refno);
+            edges.push(ConnectionEdge {
+                side,
+                source: refno,
+                source_noun: noun.clone(),
+                attribute,
+                target,
+                backref,
+                under_stru,
+            });
+        }
     }
     Ok(true)
 }
@@ -310,7 +410,7 @@ fn backref_holds(set: &Arc<DbSet>, target: RefNo, attribute: &str, source: RefNo
         if !element.has_attribute(back).ok()? {
             continue;
         }
-        if element.get_ref(back).ok()? == Some(source) {
+        if read_ref_targets(&element, back).ok()?.contains(&source) {
             return Some(true);
         }
     }
@@ -422,6 +522,7 @@ impl StructuralConnectionCascade {
             edges: edges.edges.len(),
             ..Self::default()
         };
+        let mut seen_cross_db = BTreeSet::new();
         for edge in &edges.edges {
             match edge.backref {
                 Some(true) => out.backref_ok += 1,
@@ -436,12 +537,20 @@ impl StructuralConnectionCascade {
             }
             // 跨库对端：本窗的 owner 索引与 `roots_T` 只有窗口那一个库，查了也是空（#33），所以不查，单独记账。
             if edge.target.dbno() != edge.source.dbno() {
-                out.far_end_cross_db.push(CrossDbFarEnd {
-                    source: edge.source,
-                    source_noun: edge.source_noun.clone(),
-                    attribute: edge.attribute,
-                    target: edge.target,
-                });
+                if seen_cross_db.insert((
+                    edge.source.word0,
+                    edge.source.word1,
+                    edge.attribute,
+                    edge.target.word0,
+                    edge.target.word1,
+                )) {
+                    out.far_end_cross_db.push(CrossDbFarEnd {
+                        source: edge.source,
+                        source_noun: edge.source_noun.clone(),
+                        attribute: edge.attribute,
+                        target: edge.target,
+                    });
+                }
                 continue;
             }
             let roots = root_chain(edge.target);
@@ -827,10 +936,13 @@ mod tests {
         for noun in ["SCTN", "GENSEC", "STWALL", "WALL"] {
             assert_eq!(forward_attributes(noun), &["JOIS", "JOIE"], "{noun}");
         }
-        for noun in ["PJOI", "SJOI", "SUBJ", "FIXING"] {
+        for noun in ["PJOI", "SJOI", "SUBJ", "FIXING", "SCOJ", "PCOJ"] {
             assert_eq!(forward_attributes(noun), &["CREF"], "{noun}");
         }
-        assert_eq!(forward_attributes("CMPF"), &["CFRA"]);
+        for noun in ["CMPF", "PFIT"] {
+            assert_eq!(forward_attributes(noun), &["CFRA"], "{noun}");
+        }
+        assert_eq!(forward_attributes("COFI"), &["PFRE"]);
         assert_eq!(forward_attributes(" sctn "), &["JOIS", "JOIE"], "大小写与空白不敏感");
         for noun in ["PANE", "BPANEL", "BRAN", "EQUI", "STRU", "FRMW", ""] {
             assert!(forward_attributes(noun).is_empty(), "{noun} 不持连接属性");
@@ -841,6 +953,197 @@ mod tests {
             }
         }
         assert!(back_pointers("HREF").is_empty());
+    }
+
+    #[test]
+    fn structural_edges_handle_cfra_cofi_hops_and_base_side_attribute_clears() {
+        use e3d_attlib::db1_hash;
+        use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+        use e3d_io::record::descriptor::DescriptorValue;
+        use e3d_io::record::template::TemplateProvider;
+        use e3d_io::record::text::TextFormat;
+        use e3d_io::write::RecordDraft;
+        use e3d_io::write::record::pack_offset;
+        use e3d_model::element_diff::ElementDiff;
+        use e3d_model::increment::{IncrementReport, UpdatePlan};
+        use e3d_model::ledger::{ChangeLedger, Disposition};
+
+        const SOURCE_DB: u32 = 8000;
+        const PAGE_WORDS: usize = 1024;
+        const PAGE_BYTES: usize = PAGE_WORDS * 4;
+        let rref = |n: u32| RefNo::new(SOURCE_DB | (1 << 13), n);
+        let put = |page: &mut [u8], offset: usize, value: u32| {
+            page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+        let mut provider =
+            TemplateProvider::open(binaries.join("desvir.dat"), Some(db1_hash("DESI"))).expect("DESI template");
+
+        let mut build_db = |file: &std::path::Path, clear_sctn_jois: bool| {
+            let mut draft_of = |n: u32, noun: &str, owner: RefNo, members: &[u32], attrs: &[(&str, DescriptorValue)]| {
+                let template = provider.template_for(db1_hash(noun)).unwrap().unwrap();
+                let mut d = RecordDraft::from_template(rref(n), owner, template).unwrap();
+                for &m in members {
+                    d.push_member(rref(m));
+                }
+                for (attr, value) in attrs {
+                    d.set_attribute(template, db1_hash(attr), value, TextFormat::Detect).unwrap();
+                }
+                d
+            };
+            let sctn_attrs: Vec<(&str, DescriptorValue)> = if clear_sctn_jois {
+                vec![("JOIE", DescriptorValue::RefNo(rref(21)))]
+            } else {
+                vec![
+                    ("JOIS", DescriptorValue::RefNo(rref(20))),
+                    ("JOIE", DescriptorValue::RefNo(rref(21))),
+                ]
+            };
+            let drafts = vec![
+                draft_of(1, "WORL", RefNo::new(0, 0), &[5], &[]),
+                draft_of(2, "DBMETA", RefNo::new(0, 0), &[3], &[]),
+                draft_of(3, "DBMDAT", rref(2), &[], &[]),
+                draft_of(4, "MNUM", RefNo::new(0, 0), &[], &[]),
+                draft_of(5, "STRU", rref(1), &[10, 20, 21, 30, 40, 41], &[]),
+                draft_of(10, "SCTN", rref(5), &[], &sctn_attrs),
+                draft_of(20, "SJOI", rref(5), &[], &[("CREF", DescriptorValue::RefNo(rref(10)))]),
+                draft_of(21, "PJOI", rref(5), &[], &[("CREF", DescriptorValue::RefNo(rref(10)))]),
+                draft_of(30, "CMPF", rref(5), &[], &[("CFRA", DescriptorValue::RefNoArray(vec![rref(40)]))]),
+                draft_of(40, "COFI", rref(5), &[], &[("PFRE", DescriptorValue::RefNo(rref(30)))]),
+                draft_of(41, "COFI", rref(5), &[], &[("PFRE", DescriptorValue::RefNo(rref(40)))]),
+            ];
+            let count = drafts.len();
+            let mut pages = vec![vec![0u8; PAGE_BYTES]; 3 + count];
+            for (offset, value) in [
+                (0x08, SOURCE_DB),
+                (0x20, db1_hash("DESI")),
+                (0x28, 1),
+                (0x2c, 1),
+                (0x30, 1),
+                (0x34, PAGE_WORDS as u32),
+                (0x38, rref(1).word0),
+                (0x3c, rref(1).word1),
+                (0x154, 1),
+            ] {
+                put(&mut pages[0], offset, value);
+            }
+            for (offset, value) in [
+                (0, 3),
+                (4, u32::MAX),
+                (0x0c, 1),
+                (0x10, u32::MAX),
+                (0x14, (pages.len() - 1) as u32),
+                (0x18, 1),
+                (0x1c, 2),
+                (0x20, 1),
+            ] {
+                put(&mut pages[1], offset, value);
+            }
+            let free = PAGE_WORDS - 7 - count * 4;
+            for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32]
+                .into_iter()
+                .enumerate()
+            {
+                put(&mut pages[2], i * 4, value);
+            }
+            for (i, draft) in drafts.into_iter().enumerate() {
+                let page = 3 + i;
+                put(&mut pages[page], 0, 7);
+                let placed = draft.encode(page as u32, 10, 1);
+                pages[page][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+                for (j, value) in [
+                    placed.refno.word0,
+                    placed.refno.word1,
+                    page as u32,
+                    pack_offset(10, 1),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    put(&mut pages[2], (7 + i * 4 + j) * 4, value);
+                }
+            }
+            std::fs::write(file, pages.concat()).expect("write db");
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_file = dir.path().join("ams8000_0001_base");
+        let target_file = dir.path().join("ams8000_0001_target");
+        build_db(&base_file, false);
+        build_db(&target_file, true);
+
+        let attlib = binaries.join("attlib.dat");
+        let template = template_file_for(&binaries, "DESI").expect("DESI template");
+        let open_set = |file: &std::path::Path| {
+            let set = Arc::new(DbSet::with_attlib_file(&attlib).expect("attlib"));
+            set.add_db(DbFilePin {
+                file: file.to_path_buf(),
+                template: template.clone(),
+                db_type: Some("DESI".into()),
+                sesno: Some(1),
+            })
+            .expect("pin DESI");
+            set
+        };
+        let base = open_set(&base_file);
+        let target = open_set(&target_file);
+
+        let attr_diff = |refno: RefNo, noun: &str| ElementDiff {
+            refno: refno.to_string(),
+            noun: noun.into(),
+            type_changed: None,
+            owner_changed: None,
+            members: None,
+            attributes: vec!["DESC".into()],
+            opaque: false,
+        };
+        let mut ledger = ChangeLedger::default();
+        for (refno, noun) in [
+            (rref(10), "SCTN"),
+            (rref(30), "CMPF"),
+            (rref(41), "COFI"),
+        ] {
+            ledger.record(refno, &attr_diff(refno, noun));
+            ledger.dispose(refno, Disposition::RolledUp);
+        }
+        let plan = UpdatePlan {
+            regenerate: BTreeSet::new(),
+            remove: BTreeSet::new(),
+            regenerate_derived: BTreeSet::new(),
+            derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
+            ledger,
+            full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
+            report: IncrementReport::default(),
+        };
+
+        let edges = read_connection_edges(&plan, &base, &target);
+        assert_eq!(edges.unreadable_sources, 0);
+        // SCTN.JOIS (cleared on target, retained from Base) + SCTN.JOIE (deduped to 1)
+        // + CMPF.CFRA -> COFI 40 + 2-hop COFI 41 -> COFI 40 -> CMPF 30
+        assert!(
+            edges.edges.iter().any(|e| e.source == rref(10) && e.attribute == "JOIS" && e.target == rref(20) && e.cascades()),
+            "{:?}",
+            edges.edges
+        );
+        assert_eq!(
+            edges.edges.iter().filter(|e| e.source == rref(10) && e.attribute == "JOIE" && e.target == rref(21)).count(),
+            1,
+            "unchanged JOIE edge must be deduplicated across Base and Target"
+        );
+        assert!(
+            edges.edges.iter().any(|e| e.source == rref(30) && e.attribute == "CFRA" && e.target == rref(40) && e.cascades()),
+            "{:?}",
+            edges.edges
+        );
+        assert!(
+            edges.edges.iter().any(|e| e.source == rref(41) && e.attribute == "PFRE" && e.target == rref(30) && e.cascades()),
+            "{:?}",
+            edges.edges
+        );
     }
 
     #[test]
@@ -1415,6 +1718,8 @@ mod tests {
                 return;
             }
             let expected: &[(&str, &str, usize, usize, usize)] = &[
+                ("aps7200_0001", "CMPF.CFRA->COFI", 1, 0, 0),
+                ("aps7200_0001", "COFI.PFRE->CMPF", 1, 0, 0),
                 ("aps7200_0001", "PJOI.CREF->SCTN", 22, 20, 0),
                 ("aps7200_0001", "PJOI.CREF->STWALL", 18, 0, 0),
                 ("aps7200_0001", "PJOI.CREF->WALL", 2, 0, 0),

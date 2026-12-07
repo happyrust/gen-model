@@ -1438,3 +1438,187 @@ fn plain_file_path_strips_only_the_verbatim_prefix() {
     assert_eq!(plain_file_path(Path::new("/srv/ams000/ams8000_0001")), "/srv/ams000/ams8000_0001");
 }
 
+#[test]
+fn unit_delta_falls_back_when_subplan_touches_ptset_bearing_elements() {
+    use e3d_attlib::db1_hash;
+    use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+    use e3d_io::record::template::TemplateProvider;
+    use e3d_io::write::RecordDraft;
+    use e3d_io::write::record::pack_offset;
+
+    for yes in ["ELBO", "VALV", "TEE", "FLAN", "NOZZ", "ELCONN", "BRAN", "HANG"] {
+        assert!(noun_affects_point_sets(yes), "{yes} must affect pe_ptset");
+    }
+    for no in ["BOX", "CYLI", "PANE", "SCTN", "GENSEC", "EQUI"] {
+        assert!(!noun_affects_point_sets(no), "{no} must not affect pe_ptset");
+    }
+
+    const SOURCE_DB: u32 = 8000;
+    const PAGE_WORDS: usize = 1024;
+    const PAGE_BYTES: usize = PAGE_WORDS * 4;
+    let rref = |n: u32| RefNo::new(SOURCE_DB | (1 << 13), n);
+    let put = |page: &mut [u8], offset: usize, value: u32| {
+        page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    };
+    let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+    let mut provider =
+        TemplateProvider::open(binaries.join("desvir.dat"), Some(db1_hash("DESI"))).expect("DESI template");
+
+    let build_db = |path: &Path, items: Vec<(u32, &str, RefNo, Vec<u32>)>, provider: &mut TemplateProvider| {
+        let count = items.len();
+        let mut pages = vec![vec![0u8; PAGE_BYTES]; 3 + count];
+        for (offset, value) in [
+            (0x08, SOURCE_DB),
+            (0x20, db1_hash("DESI")),
+            (0x28, 1),
+            (0x2c, 1),
+            (0x30, 1),
+            (0x34, PAGE_WORDS as u32),
+            (0x38, rref(1).word0),
+            (0x3c, rref(1).word1),
+            (0x154, 1),
+        ] {
+            put(&mut pages[0], offset, value);
+        }
+        for (offset, value) in [
+            (0, 3),
+            (4, u32::MAX),
+            (0x0c, 1),
+            (0x10, u32::MAX),
+            (0x14, (pages.len() - 1) as u32),
+            (0x18, 1),
+            (0x1c, 2),
+            (0x20, 1),
+        ] {
+            put(&mut pages[1], offset, value);
+        }
+        let free = PAGE_WORDS - 7 - count * 4;
+        for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut pages[2], i * 4, value);
+        }
+        for (i, (n, noun, owner, members)) in items.into_iter().enumerate() {
+            let tpl = provider.template_for(db1_hash(noun)).unwrap().unwrap();
+            let mut draft = RecordDraft::from_template(rref(n), owner, tpl).unwrap();
+            for m in members {
+                draft.push_member(rref(m));
+            }
+            let page = 3 + i;
+            put(&mut pages[page], 0, 7);
+            let placed = draft.encode(page as u32, 10, 1);
+            pages[page][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+            for (j, value) in [
+                placed.refno.word0,
+                placed.refno.word1,
+                page as u32,
+                pack_offset(10, 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(&mut pages[2], (7 + i * 4 + j) * 4, value);
+            }
+        }
+        std::fs::write(path, pages.concat()).unwrap();
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_file = dir.path().join("base.db");
+    let target_file = dir.path().join("target.db");
+
+    build_db(
+        &base_file,
+        vec![
+            (1, "WORL", RefNo::new(0, 0), vec![10, 20]),
+            (2, "DBMETA", RefNo::new(0, 0), vec![3]),
+            (3, "DBMDAT", rref(2), vec![]),
+            (4, "MNUM", RefNo::new(0, 0), vec![]),
+            (10, "EQUI", rref(1), vec![11, 12, 13]),
+            (11, "BOX", rref(10), vec![]),
+            (12, "NOZZ", rref(10), vec![]),
+            (13, "ELBO", rref(10), vec![]),
+            (20, "BRAN", rref(1), vec![21]),
+            (21, "ELBO", rref(20), vec![]),
+        ],
+        &mut provider,
+    );
+    build_db(
+        &target_file,
+        vec![
+            (1, "WORL", RefNo::new(0, 0), vec![10, 20]),
+            (2, "DBMETA", RefNo::new(0, 0), vec![3]),
+            (3, "DBMDAT", rref(2), vec![]),
+            (4, "MNUM", RefNo::new(0, 0), vec![]),
+            (10, "EQUI", rref(1), vec![11, 12, 13]),
+            (11, "BOX", rref(10), vec![]),
+            (12, "NOZZ", rref(10), vec![]),
+            (13, "BOX", rref(10), vec![]), // TypeChanged ELBO -> BOX
+            (20, "BRAN", rref(1), vec![21]),
+            (21, "ELBO", rref(20), vec![]),
+        ],
+        &mut provider,
+    );
+
+    let template = template_file_for(&binaries, "DESI").unwrap();
+    let attlib = binaries.join("attlib.dat");
+    let open_set = |file: &Path| {
+        let set = Arc::new(DbSet::with_attlib_file(&attlib).unwrap());
+        set.add_db(DbFilePin {
+            file: file.to_path_buf(),
+            template: template.clone(),
+            db_type: Some("DESI".into()),
+            sesno: Some(1),
+        })
+        .unwrap();
+        set
+    };
+    let base_set = open_set(&base_file);
+    let target_set = open_set(&target_file);
+
+    let key = |n: u32| (rref(n).word0, rref(n).word1);
+
+    let box_only = RootSubplan {
+        regenerate: BTreeSet::from([key(11)]),
+        ..RootSubplan::default()
+    };
+    assert_eq!(subplan_touches_point_sets(&box_only, &base_set, &target_set).unwrap(), None);
+
+    let nozz_regen = RootSubplan {
+        regenerate: BTreeSet::from([key(12)]),
+        ..RootSubplan::default()
+    };
+    assert_eq!(
+        subplan_touches_point_sets(&nozz_regen, &base_set, &target_set).unwrap(),
+        Some((rref(12), "NOZZ".into()))
+    );
+
+    let elbo_type_changed_to_box = RootSubplan {
+        regenerate: BTreeSet::from([key(13)]),
+        ..RootSubplan::default()
+    };
+    assert_eq!(
+        subplan_touches_point_sets(&elbo_type_changed_to_box, &base_set, &target_set).unwrap(),
+        Some((rref(13), "ELBO".into()))
+    );
+
+    let elbo_removed = RootSubplan {
+        remove: BTreeSet::from([key(21)]),
+        ..RootSubplan::default()
+    };
+    assert_eq!(
+        subplan_touches_point_sets(&elbo_removed, &base_set, &target_set).unwrap(),
+        Some((rref(21), "ELBO".into()))
+    );
+
+    let derived = RootSubplan {
+        regenerate_derived: BTreeSet::from([key(20)]),
+        ..RootSubplan::default()
+    };
+    assert_eq!(
+        subplan_touches_point_sets(&derived, &base_set, &target_set).unwrap(),
+        Some((rref(20), "ROUTE_CONTAINER".into()))
+    );
+}
+

@@ -13,7 +13,9 @@ use std::path::Path;
 use aios_core::RefnoEnum;
 use e3d_attlib::db1_hash;
 use e3d_io::ReadOnlyEngine;
+use e3d_io::db_element::DbSet;
 use e3d_io::refno::RefNo;
+use std::sync::Arc;
 use e3d_model::increment::UpdatePlan;
 
 use crate::data_interface::generation_root::{GenerationRoot, refno_from_e3d, refno_to_e3d};
@@ -120,36 +122,88 @@ pub fn sources_from_plan_with_base_and_target_owners(
     roots_s: &[GenerationRoot],
     roots_t: &[GenerationRoot],
 ) -> Vec<CascadeSource> {
+    sources_from_plan_with_base_set(
+        plan,
+        None,
+        base_owners,
+        target_owners,
+        roots_s,
+        roots_t,
+    )
+}
+
+/// 完整双端版：支持在 `ChangeKind::TypeChanged` 时从 `base` 读取 S 端旧类型，
+/// 避免 `HATTA`/`POINTR`/`CWBRAN` 改型成普通元件后因新类型不在路由表内而漏掉对端电缆级联。
+pub fn sources_from_plan_with_base_set(
+    plan: &UpdatePlan,
+    base: Option<&Arc<DbSet>>,
+    base_owners: &BTreeMap<(u32, u32), RefNo>,
+    target_owners: &BTreeMap<(u32, u32), RefNo>,
+    roots_s: &[GenerationRoot],
+    roots_t: &[GenerationRoot],
+) -> Vec<CascadeSource> {
     let no_model = no_model_keys(plan);
     let cwbran_roots_t = cwbran_root_keys(roots_t);
     let cwbran_roots_s = cwbran_root_keys(roots_s);
-    let mut seen = BTreeSet::new();
+    fn upsert_cascade_source(
+        seen: &mut BTreeMap<(u32, u32), usize>,
+        out: &mut Vec<CascadeSource>,
+        refno: RefNo,
+        noun: &str,
+        rule: Rule,
+    ) {
+        let key = (refno.word0, refno.word1);
+        if let Some(&idx) = seen.get(&key) {
+            if out[idx].rule == Rule::Endpoint && rule == Rule::Route {
+                out[idx].rule = Rule::Route;
+                out[idx].noun = noun.to_string();
+            }
+            return;
+        }
+        seen.insert(key, out.len());
+        out.push(CascadeSource {
+            refno,
+            noun: noun.to_string(),
+            rule,
+        });
+    }
+
+    let mut seen: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut out = Vec::new();
+    let mut push_route_inputs_for_noun = |refno: RefNo, noun: &str| {
+        if let Some(rule) = rule_for(noun) {
+            upsert_cascade_source(&mut seen, &mut out, refno, noun, rule);
+            return;
+        }
+        if is_branch_route_input(noun) {
+            let t_branches = if !cwbran_roots_t.is_empty() {
+                roots_on_owner_chain(target_owners, &cwbran_roots_t, refno)
+            } else {
+                Vec::new()
+            };
+            let s_branches = if !cwbran_roots_s.is_empty() {
+                roots_on_owner_chain(base_owners, &cwbran_roots_s, refno)
+            } else {
+                Vec::new()
+            };
+            for branch in t_branches.into_iter().chain(s_branches) {
+                upsert_cascade_source(&mut seen, &mut out, branch, "CWBRAN", Rule::Route);
+            }
+        }
+    };
     for entry in plan.ledger.entries() {
         let key = (entry.refno.word0, entry.refno.word1);
         if no_model.contains(&key) {
             continue;
         }
-        if let Some(rule) = rule_for(&entry.noun) {
-            if seen.insert(key) {
-                out.push(CascadeSource { refno: entry.refno, noun: entry.noun.clone(), rule, });
-            }
-            continue;
-        }
-        if is_branch_route_input(&entry.noun) {
-            let t_branches = if !cwbran_roots_t.is_empty() {
-                roots_on_owner_chain(target_owners, &cwbran_roots_t, entry.refno)
-            } else {
-                Vec::new()
-            };
-            let s_branches = if !cwbran_roots_s.is_empty() {
-                roots_on_owner_chain(base_owners, &cwbran_roots_s, entry.refno)
-            } else {
-                Vec::new()
-            };
-            for branch in t_branches.into_iter().chain(s_branches) {
-                if seen.insert((branch.word0, branch.word1)) {
-                    out.push(CascadeSource { refno: branch, noun: "CWBRAN".to_string(), rule: Rule::Route, });
+        push_route_inputs_for_noun(entry.refno, &entry.noun);
+        if entry.kind == e3d_model::ledger::ChangeKind::TypeChanged {
+            if let Some(base_set) = base {
+                let el = base_set.element(entry.refno);
+                if el.exists().ok() == Some(true) {
+                    if let Ok(base_noun) = el.element_type() {
+                        push_route_inputs_for_noun(entry.refno, &base_noun);
+                    }
                 }
             }
         }
@@ -188,22 +242,23 @@ pub fn sources_from_plan_with_base_and_target_owners(
                             continue;
                         }
                         if cwbran_roots_t.contains(&child_key) {
-                            if seen.insert(child_key) {
-                                out.push(CascadeSource {
-                                    refno: child,
-                                    noun: "CWBRAN".to_string(),
-                                    rule: Rule::Route,
-                                });
-                            }
+                            upsert_cascade_source(&mut seen, &mut out, child, "CWBRAN", Rule::Route);
                             continue;
                         }
-                        if seen.insert(child_key) {
-                            out.push(CascadeSource {
-                                refno: child,
-                                noun: root_nouns.get(&child_key).copied().unwrap_or("DESCENDANT").to_string(),
-                                rule: Rule::Endpoint,
-                            });
+                        if seen.get(&child_key).is_some_and(|&idx| out[idx].rule == Rule::Route) {
+                            continue;
                         }
+                        let desc_noun = root_nouns
+                            .get(&child_key)
+                            .copied()
+                            .unwrap_or("DESCENDANT");
+                        upsert_cascade_source(
+                            &mut seen,
+                            &mut out,
+                            child,
+                            desc_noun,
+                            Rule::Endpoint,
+                        );
                         next.push(child);
                     }
                 }
@@ -1475,6 +1530,353 @@ mod tests {
         );
         let found: Vec<(RefNo, Rule)> = dual.into_iter().map(|s| (s.refno, s.rule)).collect();
         assert_eq!(found, vec![(r(100), Rule::Route), (r(200), Rule::Route)]);
+    }
+
+    #[test]
+    fn type_changed_hatta_and_pointr_recover_base_noun_route_sources() {
+        use e3d_attlib::db1_hash;
+        use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+        use e3d_io::record::template::TemplateProvider;
+        use e3d_io::write::RecordDraft;
+        use e3d_io::write::record::pack_offset;
+        use e3d_model::element_diff::ElementDiff;
+        use e3d_model::increment::{IncrementReport, UpdatePlan};
+        use e3d_model::ledger::{ChangeLedger, Disposition};
+
+        const SOURCE_DB: u32 = 8000;
+        const PAGE_WORDS: usize = 1024;
+        const PAGE_BYTES: usize = PAGE_WORDS * 4;
+        let bref = |n: u32| RefNo::new(SOURCE_DB | (1 << 13), n);
+        let put = |page: &mut [u8], offset: usize, value: u32| {
+            page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+        let mut provider =
+            TemplateProvider::open(binaries.join("desvir.dat"), Some(db1_hash("DESI"))).expect("DESI template");
+        let mut draft_of = |n: u32, noun: &str, owner: RefNo, members: &[u32]| {
+            let template = provider.template_for(db1_hash(noun)).unwrap().unwrap();
+            let mut d = RecordDraft::from_template(bref(n), owner, template).unwrap();
+            for &m in members {
+                d.push_member(bref(m));
+            }
+            d
+        };
+        let drafts = vec![
+            draft_of(1, "WORL", RefNo::new(0, 0), &[100, 101]),
+            draft_of(2, "DBMETA", RefNo::new(0, 0), &[3]),
+            draft_of(3, "DBMDAT", bref(2), &[]),
+            draft_of(4, "MNUM", RefNo::new(0, 0), &[]),
+            draft_of(100, "CWBRAN", bref(1), &[102]),
+            draft_of(101, "HATTA", bref(1), &[]),
+            draft_of(102, "POINTR", bref(100), &[]),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_file = dir.path().join("ams8000_0001_base");
+        let count = drafts.len();
+        let mut pages = vec![vec![0u8; PAGE_BYTES]; 3 + count];
+        for (offset, value) in [
+            (0x08, SOURCE_DB),
+            (0x20, db1_hash("DESI")),
+            (0x28, 1),
+            (0x2c, 1),
+            (0x30, 1),
+            (0x34, PAGE_WORDS as u32),
+            (0x38, bref(1).word0),
+            (0x3c, bref(1).word1),
+            (0x154, 1),
+        ] {
+            put(&mut pages[0], offset, value);
+        }
+        for (offset, value) in [
+            (0, 3),
+            (4, u32::MAX),
+            (0x0c, 1),
+            (0x10, u32::MAX),
+            (0x14, (pages.len() - 1) as u32),
+            (0x18, 1),
+            (0x1c, 2),
+            (0x20, 1),
+        ] {
+            put(&mut pages[1], offset, value);
+        }
+        let free = PAGE_WORDS - 7 - count * 4;
+        for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32].into_iter().enumerate() {
+            put(&mut pages[2], i * 4, value);
+        }
+        for (i, draft) in drafts.into_iter().enumerate() {
+            let page = 3 + i;
+            put(&mut pages[page], 0, 7);
+            let placed = draft.encode(page as u32, 10, 1);
+            pages[page][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+            for (j, value) in [
+                placed.refno.word0,
+                placed.refno.word1,
+                page as u32,
+                pack_offset(10, 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(&mut pages[2], (7 + i * 4 + j) * 4, value);
+            }
+        }
+        std::fs::write(&base_file, pages.concat()).expect("write base");
+        let base_set = Arc::new(DbSet::with_attlib_file(binaries.join("attlib.dat")).expect("attlib"));
+        base_set
+            .add_db(DbFilePin {
+                file: base_file,
+                template: template_file_for(&binaries, "DESI").expect("DESI template"),
+                db_type: Some("DESI".into()),
+                sesno: Some(1),
+            })
+            .expect("pin DESI");
+
+        let type_diff = |refno: RefNo, from_noun: &str, to_noun: &str| ElementDiff {
+            refno: refno.to_string(),
+            noun: to_noun.into(),
+            type_changed: Some((from_noun.into(), to_noun.into())),
+            owner_changed: None,
+            members: None,
+            attributes: vec![],
+            opaque: true,
+        };
+        let mut ledger = ChangeLedger::default();
+        ledger.record(bref(101), &type_diff(bref(101), "HATTA", "BOX"));
+        ledger.dispose(bref(101), Disposition::RolledUp);
+        ledger.record(bref(102), &type_diff(bref(102), "POINTR", "BOX"));
+        ledger.dispose(bref(102), Disposition::RolledUp);
+        let plan = UpdatePlan {
+            regenerate: BTreeSet::new(),
+            remove: BTreeSet::new(),
+            regenerate_derived: BTreeSet::new(),
+            derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
+            ledger,
+            full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
+            report: IncrementReport::default(),
+        };
+        let key_w0 = bref(100).word0;
+        let base_owners = BTreeMap::from([
+            ((key_w0, 100), bref(100)),
+            ((key_w0, 102), bref(100)),
+        ]);
+        let target_owners = BTreeMap::from([((key_w0, 100), bref(100))]);
+        let roots_s = vec![GenerationRoot {
+            root: refno_from_e3d(bref(100)),
+            noun: "CWBRAN".into(),
+            kind: crate::data_interface::generation_root::GenerationRootKind::DeliveryUnit,
+            name: String::new(),
+        }];
+        let sources = sources_from_plan_with_base_set(
+            &plan,
+            Some(&base_set),
+            &base_owners,
+            &target_owners,
+            &roots_s,
+            &roots_s,
+        );
+        let found: BTreeSet<(RefNo, Rule)> = sources.into_iter().map(|s| (s.refno, s.rule)).collect();
+        assert!(found.contains(&(bref(101), Rule::Route)), "{found:?}");
+        assert!(found.contains(&(bref(100), Rule::Route)), "{found:?}");
+    }
+
+    #[test]
+    fn type_changed_cwbran_to_equi_keeps_both_endpoint_and_route_rules() {
+        use e3d_attlib::db1_hash;
+        use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+        use e3d_io::record::template::TemplateProvider;
+        use e3d_io::write::RecordDraft;
+        use e3d_io::write::record::pack_offset;
+        use e3d_model::element_diff::ElementDiff;
+        use e3d_model::increment::{IncrementReport, UpdatePlan};
+        use e3d_model::ledger::{ChangeLedger, Disposition};
+
+        const SOURCE_DB: u32 = 8000;
+        const PAGE_WORDS: usize = 1024;
+        const PAGE_BYTES: usize = PAGE_WORDS * 4;
+        let bref = |n: u32| RefNo::new(SOURCE_DB | (1 << 13), n);
+        let put = |page: &mut [u8], offset: usize, value: u32| {
+            page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        let binaries = e3d_io::bundled_schema_root().join("e3d31/binaries");
+        let mut provider =
+            TemplateProvider::open(binaries.join("desvir.dat"), Some(db1_hash("DESI"))).expect("DESI template");
+        let mut draft_of = |n: u32, noun: &str, owner: RefNo, members: &[u32]| {
+            let template = provider.template_for(db1_hash(noun)).unwrap().unwrap();
+            let mut d = RecordDraft::from_template(bref(n), owner, template).unwrap();
+            for &m in members {
+                d.push_member(bref(m));
+            }
+            d
+        };
+        let drafts = vec![
+            draft_of(1, "WORL", RefNo::new(0, 0), &[100]),
+            draft_of(2, "DBMETA", RefNo::new(0, 0), &[3]),
+            draft_of(3, "DBMDAT", bref(2), &[]),
+            draft_of(4, "MNUM", RefNo::new(0, 0), &[]),
+            draft_of(100, "CWBRAN", bref(1), &[]),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_file = dir.path().join("ams8000_0001_cwbran_base");
+        let count = drafts.len();
+        let mut pages = vec![vec![0u8; PAGE_BYTES]; 3 + count];
+        for (offset, value) in [
+            (0x08, SOURCE_DB),
+            (0x20, db1_hash("DESI")),
+            (0x28, 1),
+            (0x2c, 1),
+            (0x30, 1),
+            (0x34, PAGE_WORDS as u32),
+            (0x38, bref(1).word0),
+            (0x3c, bref(1).word1),
+            (0x154, 1),
+        ] {
+            put(&mut pages[0], offset, value);
+        }
+        for (offset, value) in [
+            (0, 3),
+            (4, u32::MAX),
+            (0x0c, 1),
+            (0x10, u32::MAX),
+            (0x14, (pages.len() - 1) as u32),
+            (0x18, 1),
+            (0x1c, 2),
+            (0x20, 1),
+        ] {
+            put(&mut pages[1], offset, value);
+        }
+        let free = PAGE_WORDS - 7 - count * 4;
+        for (i, value) in [5, 13_387_743, 0, 2, 2, 0, free as u32].into_iter().enumerate() {
+            put(&mut pages[2], i * 4, value);
+        }
+        for (i, draft) in drafts.into_iter().enumerate() {
+            let page = 3 + i;
+            put(&mut pages[page], 0, 7);
+            let placed = draft.encode(page as u32, 10, 1);
+            pages[page][40..40 + placed.bytes.len()].copy_from_slice(&placed.bytes);
+            for (j, value) in [
+                placed.refno.word0,
+                placed.refno.word1,
+                page as u32,
+                pack_offset(10, 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(&mut pages[2], (7 + i * 4 + j) * 4, value);
+            }
+        }
+        std::fs::write(&base_file, pages.concat()).expect("write base");
+        let base_set = Arc::new(DbSet::with_attlib_file(binaries.join("attlib.dat")).expect("attlib"));
+        base_set
+            .add_db(DbFilePin {
+                file: base_file,
+                template: template_file_for(&binaries, "DESI").expect("DESI template"),
+                db_type: Some("DESI".into()),
+                sesno: Some(1),
+            })
+            .expect("pin DESI");
+
+        let mut ledger = ChangeLedger::default();
+        ledger.record(
+            bref(100),
+            &ElementDiff {
+                refno: bref(100).to_string(),
+                noun: "EQUI".into(),
+                type_changed: Some(("CWBRAN".into(), "EQUI".into())),
+                owner_changed: None,
+                members: None,
+                attributes: vec![],
+                opaque: true,
+            },
+        );
+        ledger.dispose(bref(100), Disposition::RolledUp);
+        let plan = UpdatePlan {
+            regenerate: BTreeSet::new(),
+            remove: BTreeSet::new(),
+            regenerate_derived: BTreeSet::new(),
+            derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
+            ledger,
+            full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
+            report: IncrementReport::default(),
+        };
+        let sources = sources_from_plan_with_base_set(
+            &plan,
+            Some(&base_set),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[],
+            &[],
+        );
+        let found: Vec<(RefNo, Rule)> = sources.into_iter().map(|s| (s.refno, s.rule)).collect();
+        assert_eq!(found, vec![(bref(100), Rule::Route)]);
+
+        // 移动容器 BFS 遇到已有 Rule::Route 源的后代时，不得再塞入重复 Endpoint 源。
+        let mut bfs_ledger = ChangeLedger::default();
+        bfs_ledger.record(
+            bref(101),
+            &ElementDiff {
+                refno: bref(101).to_string(),
+                noun: "HATTA".into(),
+                type_changed: None,
+                owner_changed: None,
+                members: None,
+                attributes: vec!["POS".into()],
+                opaque: false,
+            },
+        );
+        bfs_ledger.dispose(bref(101), Disposition::RolledUp);
+        bfs_ledger.record(
+            bref(1),
+            &ElementDiff {
+                refno: bref(1).to_string(),
+                noun: "WORL".into(),
+                type_changed: None,
+                owner_changed: None,
+                members: None,
+                attributes: vec!["POS".into()],
+                opaque: false,
+            },
+        );
+        bfs_ledger.dispose(bref(1), Disposition::RolledUp);
+        let bfs_owners = BTreeMap::from([
+            ((bref(1).word0, bref(1).word1), bref(1)),
+            ((bref(101).word0, bref(101).word1), bref(1)),
+        ]);
+        let bfs_plan = UpdatePlan {
+            regenerate: BTreeSet::new(),
+            remove: BTreeSet::new(),
+            regenerate_derived: BTreeSet::new(),
+            derived_stale: BTreeSet::new(),
+            regenerate_marks: BTreeSet::new(),
+            remove_marks: BTreeSet::new(),
+            ledger: bfs_ledger,
+            full_rebuild: None,
+            foreign_targets: Vec::new(),
+            touched_cable_anchors: Vec::new(),
+            report: IncrementReport::default(),
+        };
+        let bfs_sources = sources_from_plan_with_base_set(
+            &bfs_plan,
+            Some(&base_set),
+            &BTreeMap::new(),
+            &bfs_owners,
+            &[],
+            &[],
+        );
+        let bfs_101: Vec<Rule> = bfs_sources
+            .iter()
+            .filter(|s| s.refno == bref(101))
+            .map(|s| s.rule)
+            .collect();
+        assert_eq!(bfs_101, vec![Rule::Route], "{bfs_sources:?}");
     }
 
     #[test]

@@ -340,8 +340,13 @@ async fn load_root(db: &Surreal<Any>, root: RefNo, observed_epoch: u64) -> Resul
     for row in tubes {
         records.push(decode_tube(&row).map_err(|error| format!("durable hydrate failed: {error}"))?);
     }
+    let line_count = super::line_rows::durable_scope_line_count(db, root)
+        .await
+        .map_err(|error| format!("durable hydrate failed: {}", public_db_error(&error)))?;
     dedupe_records(&mut records);
-    image_from_records(records, observed_epoch)
+    let mut image = image_from_records(records, observed_epoch)?;
+    image.receipt.published_line_count = line_count;
+    Ok(image)
 }
 
 fn dedupe_records(records: &mut Vec<ProjectedGeometry>) {
@@ -1015,6 +1020,7 @@ mod tests {
         let loaded = load_root(&db, root, 0).await.expect("load");
         assert_eq!(loaded.receipt.source_sesno, 42);
         assert_eq!(loaded.receipt.geometry_count, 2);
+        assert_eq!(loaded.receipt.published_line_count, 0);
         assert_eq!(loaded.receipt.published_via, HYDRATED_VIA);
         assert!(loaded.receipt.model_target.is_none());
         let mut by_id = loaded
@@ -1048,5 +1054,25 @@ mod tests {
             }
             ProjectedShape::Baked => panic!("canonical row came back baked"),
         }
+
+        let line = super::super::model_memory_store::ProjectedLine {
+            record_id: "mark_24384_100".into(),
+            root,
+            source_refno: root,
+            dbnum: 8000,
+            source_sesno: 42,
+            noun: "AIDLIN".into(),
+            name: None,
+            kind: super::super::e3d_mesh_store::LineKind::DraftingAid,
+            line_id: "line_durable_fixture".into(),
+            segment_offset: 0,
+            segment_count: 1,
+            world_bounds: [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            ancestors: vec![packed_refno(root)],
+        };
+        let line_sql = super::super::line_rows::render_rows(root, 42, &[line]);
+        db.query(&line_sql).await.expect("write model_line").check().expect("write model_line ok");
+        let loaded_with_line = load_root(&db, root, 0).await.expect("load with line");
+        assert_eq!(loaded_with_line.receipt.published_line_count, 1);
     }
 }

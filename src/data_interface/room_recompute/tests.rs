@@ -1935,6 +1935,66 @@ fn cache_stamp_only_room_definition_changes_do_not_trigger_room_only_while_real_
 }
 
 #[test]
+fn type_changed_base_room_nouns_trigger_room_only_even_when_target_is_non_room() {
+    let pane = e3d_io::refno::RefNo::new(24383, 301);
+    let box_el = e3d_io::refno::RefNo::new(24383, 302);
+    assert_eq!(
+        room_definition_change_from_base_nouns(&[(box_el, "BOX".into())]),
+        None
+    );
+    let reason = room_definition_change_from_base_nouns(&[
+        (box_el, "BOX".into()),
+        (pane, "PANE".into()),
+    ])
+    .expect("base PANE type change must trigger RoomOnly");
+    assert!(reason.contains("PANE 24383/301"), "{reason}");
+}
+
+#[test]
+fn custom_room_hierarchy_noun_and_pane_descendants_trigger_room_only() {
+    let empty_stamps = BTreeSet::new();
+    let zone_entry = entry("ZONE", ChangeKind::AttributesModified, 401);
+    assert_eq!(
+        room_definition_change_excluding_cache_stamps_with_room_noun(
+            &[zone_entry.clone()],
+            &empty_stamps,
+            None,
+        ),
+        None
+    );
+    let custom_hit = room_definition_change_excluding_cache_stamps_with_room_noun(
+        &[zone_entry],
+        &empty_stamps,
+        Some("ZONE"),
+    )
+    .expect("custom RoomHierarchy noun must trigger RoomOnly");
+    assert!(custom_hit.contains("ZONE 24383/401"), "{custom_hit}");
+
+    let custom_base = room_definition_change_from_base_nouns_with_room_noun(
+        &[(e3d_io::refno::RefNo::new(24383, 402), "ZONE".into())],
+        Some("ZONE"),
+    )
+    .expect("base custom room noun type change must trigger RoomOnly");
+    assert!(custom_base.contains("ZONE 24383/402"), "{custom_base}");
+
+    assert_eq!(room_definition_change_from_panel_descendants(&[]), None);
+    let pane = e3d_io::refno::RefNo::new(24383, 500);
+    let pave = e3d_io::refno::RefNo::new(24383, 501);
+    let nbox = e3d_io::refno::RefNo::new(24383, 502);
+    let desc_hit = room_definition_change_from_panel_descendants(&[
+        (pave, "PAVE".into(), pane),
+        (nbox, "NBOX".into(), pane),
+    ])
+    .expect("PANE descendants must trigger RoomOnly");
+    assert!(
+        desc_hit.contains("PAVE 24383/501")
+            && desc_hit.contains("NBOX 24383/502")
+            && desc_hit.contains("24383/500"),
+        "{desc_hit}"
+    );
+}
+
+#[test]
 fn startup_targeted_alignment_guard_rejects_unstamped_mismatched_and_stray_watermarks() {
     use crate::data_interface::dbnum_state::DbnumState;
 
