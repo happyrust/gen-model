@@ -3899,7 +3899,7 @@ pub fn resident_health(is_watched: impl Fn(u32) -> bool) -> serde_json::Value {
         for (name, value) in crate::fast_model::room_load::health_fields(load.as_ref()) {
             target.insert(name.to_string(), value);
         }
-        let room_record = last_room_update_record();
+        let room_record = snapshot.room_update_record;
         target.insert(
             "room_updated_at".to_string(),
             serde_json::json!(room_record.as_ref().map(|r| r.room_updated_at.as_str())),

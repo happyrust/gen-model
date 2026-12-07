@@ -2951,7 +2951,7 @@ impl AiosDBManager {
             file_latest_sesno: cand.file_latest_sesno,
             file_modified_at: cand.file_modified_at.clone(),
         };
-        let skipped = |message: String| -> DbnumExecOutcome {
+        let skipped = |message: String, warnings: Vec<String>| -> DbnumExecOutcome {
             DbnumExecOutcome {
                 batch: Some(DataBatchResult {
                     dbnum,
@@ -2973,7 +2973,7 @@ impl AiosDBManager {
                     model_base_sesno: None,
                 }),
                 unit_tasks: Vec::new(),
-                warnings: Vec::new(),
+                warnings,
                 side_actions: Vec::new(),
                 initialization: None,
             }
@@ -3040,7 +3040,7 @@ impl AiosDBManager {
                 .as_ref()
                 .is_some_and(FileAnomaly::requires_reinit),
         ) {
-            ReinitWipeDecision::Skip(reason) => return skipped(reason),
+            ReinitWipeDecision::Skip(reason) => return skipped(reason, warnings),
             ReinitWipeDecision::Wipe(reason) => Some(reason),
             // 没有异常、也没人要求重新解析：再看水位会话还在不在链上（审核 N1）。
             // 读不出会话链就不判，后面开窗读的是同一份链，自己会报错。

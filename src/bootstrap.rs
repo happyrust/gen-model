@@ -1157,7 +1157,7 @@ async fn run_ingest_runtime(
         });
     }
 
-    let watch_task = {
+    let mut watch_task = {
         let mgr = mgr.clone();
         tokio::spawn(async move {
             if let Err(error) = mgr.async_watch().await {
@@ -1430,15 +1430,27 @@ async fn run_ingest_runtime(
         Some(&increment),
     );
 
-    let _ = watch_task.await;
-
-    if let Some(web_task) = web_task {
-        println!("Web 服务保持运行（Ctrl+C 退出）...");
-        match web_task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("Web 服务异常退出: {error:?}"),
-            Err(error) => eprintln!("Web 服务异常退出: {error:?}"),
+    if let Some(mut web_task) = web_task {
+        tokio::select! {
+            _ = &mut watch_task => {
+                println!("Web 服务保持运行（Ctrl+C 退出）...");
+                match web_task.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("Web 服务异常退出: {error:?}"),
+                    Err(error) => eprintln!("Web 服务异常退出: {error:?}"),
+                }
+            }
+            web_res = &mut web_task => {
+                match web_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("Web 服务异常退出: {error:?}"),
+                    Err(error) => eprintln!("Web 服务异常退出: {error:?}"),
+                }
+                let _ = watch_task.await;
+            }
         }
+    } else {
+        let _ = watch_task.await;
     }
 
     Ok(())
