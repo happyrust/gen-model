@@ -455,8 +455,7 @@ pub fn full_init(
             aios_database::data_interface::increment_pipeline::selfcheck_surreal_functions()
                 .await
                 .context("SurrealDB 自定义函数自检失败")?;
-            let migrated = aios_database::data_interface::dbnum_state::DbnumState::
-                ensure_increment_state_storage(&[])
+            let migrated = aios_database::data_interface::dbnum_state::ensure_increment_state_storage(&[])
             .await?;
             println!("增量状态表检查完成（兼容检查 {migrated} 个旧 DBNUM 水位）");
             aios_database::versioned_db::database::retire_dbnum_event()
@@ -680,18 +679,20 @@ pub fn execute_manual(
                 let mut receipt = mgr
                     .enqueue_manual_update(&project, mdb.as_deref(), dbnums.as_deref())
                     .await;
-                scheduler.arm_auto_work();
+                mgr.increment.arm_auto_work();
                 receipt
                     .warnings
                     .extend(model_retry_requeue_notice(&receipt.model_retry_released));
                 let (catalogue_reconcile, generator_reconcile) = if reconcile {
                     let catalogue =
                         aios_database::data_interface::model_coverage::reconcile_catalogue_versions_now(
+                            &mgr.increment,
                             EXECUTE_MANUAL_ORIGIN,
                         )
                         .await;
                     let generator =
                         aios_database::data_interface::generator_reconcile::reconcile_generator_now(
+                            &mgr.increment,
                             EXECUTE_MANUAL_ORIGIN,
                         )
                         .await;
@@ -1160,7 +1161,6 @@ async fn execute_group_scope(
     use aios_database::data_interface::on_demand_model::{
         OnDemandModelResult, OnDemandModelStatus, ScopeRootFailure,
     };
-    use aios_database::data_interface::task_registry::TaskRegistry;
 
     let requested = refno.to_pdms_str();
     if force {
@@ -1407,7 +1407,6 @@ async fn execute_single_scope(
     use aios_database::data_interface::generation_root::configured_delivery_unit_types;
     use aios_database::data_interface::group_membership::is_group_noun;
     use aios_database::data_interface::model_read_route::{route_for, scope_memory_only};
-    use aios_database::data_interface::task_registry::TaskRegistry;
     use aios_database::fast_model::e3d_model_service::E3dModelService;
 
     let refno = parse_refno_enum(raw)?;
@@ -1841,9 +1840,9 @@ pub fn ensure_dbnum(
 
                 let project = mgr.db_option.project_name.clone();
                 let receipt = if force {
-                    model_dbnum_ensure::start_forced(mgr, &project, dbnum).await?
+                    model_dbnum_ensure::start_forced(mgr.clone(), &project, dbnum).await?
                 } else {
-                    model_dbnum_ensure::start(mgr, &project, dbnum).await?
+                    model_dbnum_ensure::start(mgr.clone(), &project, dbnum).await?
                 };
                 if !wait {
                     return anyhow::Ok(json!({
