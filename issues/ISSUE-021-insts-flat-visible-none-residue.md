@@ -7,7 +7,7 @@
 - **解决日期**：2026-08-25
 - **相关模块**：`src/fast_model/pdms_inst.rs`（`sweep_inst_relate_flat`）
 - **归属线**：ADR-041 / **ADR-043（`insts_flat` 失效协议）** + `specs/025-insts-flat-invalidation/`。
-  **不属于 `specs/009-retire-occ`**——它只是在数 T053 的段数等价类时撞出来的。
+  它是在一次段数等价类统计中顺带撞出来的，不属于其他任务线。
 
 ## 结论（2026-08-25，开条当日就查完了）
 

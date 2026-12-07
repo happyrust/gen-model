@@ -2,7 +2,7 @@
 
 - 状态：Accepted
 - 日期：2026-08-25
-- 关联：ADR-029（manifold CSG 布尔）、ADR-030（退役 OCC 三角化）、ADR-044（libgm 面片口径与单位网格身份）、ADR-047（硬边来自轮廓）
+- 关联：ADR-029（manifold CSG 布尔）、ADR-044（libgm 面片口径与单位网格身份）、ADR-047（硬边来自轮廓）
 
 ## 背景
 

@@ -4,7 +4,7 @@
 
 ## 一句话
 
-结构专业把三类问题一次性暴露出来：**隐含子元素没有通用 `pe` 行**、**真实圆角轮廓 OCC 三角化失败**、
+结构专业把三类问题一次性暴露出来：**隐含子元素没有通用 `pe` 行**、**真实圆角轮廓三角化失败**、
 **直线 SPINE 的端面法向被误判**——三者都表现为「按需生成走完流程但拿不到可用几何」。
 
 ## 一 · FLOOR：隐含子元素与缺失 owner
@@ -15,7 +15,7 @@
 
 1. 部分结构元素的 owner `pe` 行缺失，`[noun, owner.noun]` 反序列化失败 → 被上层吞成空集合；
 2. PAVE / VERT 等**隐含子元素只有 noun 表记录，没有通用 `pe` 行**；
-3. 样本 PAVE 的 `FRAD = 24450` 与边长相等（极限圆角），需要保证轮廓、OCC 近似和最终 AABB
+3. 样本 PAVE 的 `FRAD = 24450` 与边长相等（极限圆角），需要保证轮廓、网格近似和最终 AABB
    **均为有限值**——否则 AABB 会算出 inf / NaN。
 
 **修法**：owner noun 查询用空字符串兜底；PAVE / VERT / POINSP / CURVE 支持**从 noun 表读取隐含元素**；
@@ -34,17 +34,17 @@
 ### 2.1 FRADIUS 轮廓不可三角化
 
 真实 `24384/25743` 用的是 20 点 SPRO，含 **16 个非零 FRADIUS**。新接入的 `rust-ploop-processor`
-处理后又在 `convert_vertices_to_polyline` 里把 FRADIUS 转成 bulge，OCC 能创建 shape，
+处理后又在 `convert_vertices_to_polyline` 里把 FRADIUS 转成 bulge，shape 虽能创建，
 但其中存在**无法三角化的 face**，网格化阶段报 `encountered a face with no triangulation`。
 
-**修法**：OCC wire 恢复使用项目已有的 `gen_polyline_original` 圆角算法。真实参数回归测试由红转绿。
+**修法**：截面 wire 恢复使用项目已有的 `gen_polyline_original` 圆角算法。真实参数回归测试由红转绿。
 
 ### 2.2 直线 SPINE 端面方向误判
 
 GENSEC 直线 SPINE 的外法向是**起点 `-Z`、终点 `+Z`**。旧逻辑把起点的 `-Z` 当作斜切端面，
 导致不必要的端面变换和 mesh hash 分支。
 
-**修法**：起点以 `-Z` 为标准法向；非斜切恒截面直线**改用 OCC 原生 extrusion**，
+**修法**：起点以 `-Z` 为标准法向；非斜切恒截面直线**改用直接按截面挤出（extrusion）**，
 不再用两个近似重合截面做 loft；仅对**真正的**斜切端面应用端面矩阵。
 
 ### 2.3 `SweepSolid::default()` 无限递归

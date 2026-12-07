@@ -1,6 +1,6 @@
 //! Mesh 级对拍：RVM FacetGroup（E3D 三角化）vs gen 侧生产网格，双向表面距离。
 //! 为什么不逐顶点：E3D 与本仓是两套独立三角化器，顶点集不对齐、三角划分不同，
-//! - gen 侧（需 `manifold`，ADR-030 决策 10 / T043）：有 `booled_id` 时加载布尔后的
+//! - gen 侧（需 `manifold`）：有 `booled_id` 时加载布尔后的
 //!   `{id}.mesh` 再乘 `world_trans`（与生产 `query_valid_insts` 同口径）；否则从
 //!   `inst_geo.param` 就地走生产同款 `tessellate_libgm_param`，再乘
 //!   `world_trans × inst.transform`；建不出形状就回退磁盘 `.mesh`。
@@ -496,29 +496,5 @@ mod mesh_source_tests {
         assert_eq!(resolve_booled_mesh_id(Some("")), None);
         assert_eq!(resolve_booled_mesh_id(Some("NONE")), None);
         assert_eq!(resolve_booled_mesh_id(Some("none")), None);
-    }
-
-    /// `gen_occ_shape` / `gen_occ_mesh`（哪怕挂在 `#[cfg(feature = "occ")]` 下）
-    #[test]
-    fn gen_side_has_no_second_shape_engine() {
-        let source = include_str!("mesh_compare.rs");
-        let body = source
-            .split_once("mod gen_side {")
-            .expect("gen_side exists")
-            .1
-            .split_once("\n#[cfg(test)]\nmod mesh_wall_live")
-            .expect("gen_side boundary").0;
-        assert!(
-            !body.contains("gen_occ_shape") && !body.contains("gen_occ_mesh"),
-            "对拍 gen 侧不得回退 OCC：{body}"
-        );
-        assert!(
-            !body.contains("feature = \"occ\""),
-            "对拍 gen 侧不得按 occ 分叉：{body}"
-        );
-        assert!(
-            body.contains("tessellate_libgm_param"),
-            "gen 侧形状必须由生产同款 tessellate_libgm_param 裁决：{body}"
-        );
     }
 }

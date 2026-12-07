@@ -1,11 +1,11 @@
-# RVM mesh 对拍基准重建：给 specs/009 R1–R4 造一个带 dbnum 1112 + 8000 生成几何的库。
+# RVM mesh 对拍基准重建：造一个带 dbnum 1112 + 8000 生成几何的库。
 # 用法：$env:DB_OPTION_FILE = "db_options/DbOption-rvm-rebuild"（不带 .toml 后缀）
 #
 # 为什么需要它：`.surreal/ams-8009` 被 3.x 写坏、fork 2.1.4 打不开
 # （`Corrupt or unsupported format_version: 7`），而 `rvm_baseline::mesh_compare`
 # 的 8 条 live 用例全部只认 8009 上 ns 1516 / AvevaMarineSample 的
 # 1112（CWALL / STWALL / GWALL）与 8000（C-OR / C-IY 管系）。台账里 2026-08-14
-# 那批记录又是带 `occ` 量出来的、已整体作废，所以基准必须重建一次。
+# 那批记录已整体作废，所以基准必须重建一次。
 #
 # 与 DbOption-init-1112 的差异：manual_db_nums 覆盖 1112 与 8000 两个库、
 # 开回 http_api_addr（按需生成走 POST /api/v1/model/ensure，只生成对拍要用的

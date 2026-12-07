@@ -6,7 +6,7 @@
       日志、health、程序/config/源码哈希、根数、水位、PE、语义hash命令与退出码。依赖：无。
 - [ ] T002 `docs/evidence/2026-08-25-model-throughput-closure/integration-manifest.md`：逐文件/符号列出
       `D:\work\plant-code\old\gen-model-cata-throughput` 中需要汇总的解析缓存改动，明确排除
-      OCC/RVM及其他脏变更。依赖：T001。
+      RVM及其他脏变更。依赖：T001。
 - [ ] T003 `src/fast_model/cata_cache.rs`、`resolve.rs`、`cata_model.rs`、staging失效hook、配置和测试：
       把T002的focused资产汇总到当前分支；容量0/cache-off先过旧路径等价。依赖：T002。
 - [ ] T004 [P] `src/fast_model/gen_model.rs`、`cata_model.rs`、`shape_save.rs`、`mesh_generate.rs`：

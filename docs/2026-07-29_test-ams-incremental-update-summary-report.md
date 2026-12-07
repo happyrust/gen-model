@@ -90,7 +90,7 @@ AMS 增量更新的核心链路已经完成较广覆盖：
 结构测试中已修复并覆盖：
 
 - PAVE/VERT 隐式 noun 和缺失 owner 的兼容处理。
-- 极端圆角、OCC fillet、SPINE 端法向和 SweepSolid 默认递归问题。
+- 极端圆角、SPINE 端法向和 SweepSolid 默认递归问题。
 - FLOOR/WALL 子构件向 CFLOOR/CWALL 根提升。
 - GENSEC、FTUB 等隐藏结构子件不被误判为最小交付单元。
 - 目录闭包缺失 SEXT/NSEX/SREV/NSRE/SLOO 导致的生成不完整问题。

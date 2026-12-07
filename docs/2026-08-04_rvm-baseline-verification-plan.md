@@ -57,7 +57,7 @@
 | `tubi_relate` | `<bran> -> tubi_relate:[bran, idx] -> inst_geo:⟨tubi_geo_hash⟩`，TUBI 段 |
 | `trans` / `aabb` | 值表，`{id: trans:⟨h⟩, d: <矩阵>}` / `{id: aabb:⟨h⟩, d: <包围盒>}` |
 
-### 3.2 待移植的源（plant-model-gen，spec 009）
+### 3.2 待移植的源（plant-model-gen）
 
 | 文件 | 行数 | 移植处置 |
 |------|------|----------|
@@ -568,7 +568,7 @@ $M "D:/work/plant-code/old/gen-model/scripts/e3d/rvm_export_c_iy_1r330_b.mac"
 | L3 | world 旋转偏差 | ≤ 0.1° |
 | L3 | AABB 各分量偏差 | ≤ 1mm |
 
-单位与坐标系：RVM 与生成侧同为 **mm** 与 **E3D world**，无需换算（spec 009 已在样本上验证过这一点，本仓首轮仍需复核一次）。
+单位与坐标系：RVM 与生成侧同为 **mm** 与 **E3D world**，无需换算（本仓首轮仍需在样本上复核一次）。
 
 退出码：`0` = 全部在容差内；`1` = 存在超限差异（可直接进回归脚本）。
 

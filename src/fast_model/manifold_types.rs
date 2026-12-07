@@ -1,5 +1,5 @@
 //! Data transfer types shared by the optional legacy generator and manifold boolean helpers.
-//! Keeping them here prevents production boolean code from importing the retired OCC module.
+//! Keeping them here keeps production boolean code free of generator-module imports.
 
 use aios_core::RefnoEnum;
 use aios_core::parsed_data::geo_params_data::PdmsGeoParam;

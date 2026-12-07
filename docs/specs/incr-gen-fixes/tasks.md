@@ -17,7 +17,7 @@
 > 〔历史〕以下进度与涉及文件是 2026-07-24 / 26 的事实；其中 `model_refresh.rs` 的补偿函数、`side_effect_pending.rs`、`../pdms-io/src/io.rs` 的 pe 渲染已随架构替换退役（已退役）。每个修复项的判定（已修 / 架构替换 / 真缺口 / 已过时）见下文各节首行，「原说法 → 现行事实 → 出处」全文在同目录 `spec.md` 对应修复项的「判定」块。
 
 - **已实现（代码）**：F1、F2、F3、F4、F5、F6、F8（持久化模型计划与反向索引消费）。
-- **编译验证**：`cargo check --lib` ✅、`cargo check --tests` ✅、`cargo check --features occ` ✅；`cargo test --lib` 99 通过 / 5 失败（全部为**需要实时 SurrealDB 连接/权限**的既有集成测试：`room_model`、`team_data`、`manifold_bool`、`test_performance`，均非本次改动文件）。
+- **编译验证**：`cargo check --lib` ✅、`cargo check --tests` ✅；`cargo test --lib` 99 通过 / 5 失败（全部为**需要实时 SurrealDB 连接/权限**的既有集成测试：`room_model`、`team_data`、`manifold_bool`、`test_performance`，均非本次改动文件）。
 - **不影响**：`--features "sql mqtt"` 有 8 处**既有**编译错误（aios_core API 漂移：`get_project_pool/get_global_pool/get_project_pools`），全在 `team_data.rs` / `versioned_db/database.rs`——非本次改动文件，属既有问题。
 - **待办**：仍需真实 E3D 源修改的 Live 验证（T804 的源 session/UI 触发）。
   T106/T205/T306/T403/T605 已于

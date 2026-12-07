@@ -4,7 +4,7 @@
 > 完整拷问记录与阶段展开原在 `docs/plans/pdms-io-v2-core3d-alignment.md`（pdms-io 整条线 2026-09-04
 > 退出本仓后，该计划于 2026-09-08 随过期计划清理删除，见 git 历史）。
 > 实施位置：引擎侧在 `d:\work\plant-code\pdms-io-fork-engine-v2`（`pdmsdb_engine_v2` 所在
-> 工作副本，当前分支 `codex/occ-retire-paged-session`，HEAD `348d187`，领先 gen-model
+> 工作副本，HEAD `348d187`，领先 gen-model
 > 钉的 rev `13a17e1f` 两个提交）；gen-model 联动在本仓（P5）。
 
 ## Constitution Check
@@ -50,7 +50,7 @@
    缓解：CI 跑快照口径（纯函数），FFI 全等为 `#[ignore]` live 测试并记
    `docs/2026-08-12_live-test-ledger.md` 台账。
 3. **实施工作副本带着他人未提交改动**（`pdms-io-fork-engine-v2` 有 27 个已修改文件，
-   属 occ-retire-paged-session 在飞工作）。缓解：P0 只**新增**文件（`crates/core3d_model/`、
+   属另一条分支的在飞工作）。缓解：P0 只**新增**文件（`crates/core3d_model/`、
    `compare/core3d_oracle.rs`）加两处最小注册改动（根 `Cargo.toml` members、
    `compare/mod.rs`，均不在已修改清单里）；不 revert、不 rebase、不代为提交，
    分支归属由用户在提交时裁决。

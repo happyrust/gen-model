@@ -7017,12 +7017,11 @@ T4（S8 房间内联）按开工单 `docs/plans/2026-09-09-t4-room-into-task-wor
 
 ### `occ_generate.rs` 改名 `mesh_generate.rs`，三个零引用结构体删除，四处指错文件的注释归位
 
-ADR-030 / specs/009 把 OCC 三角化退役之后，这个文件里连一条 OCC 路径都不剩——`gen_inst_meshes` 开头写着
-「形状生成只有 manifold 一台引擎，`occ` 已从本仓摘除」，源码钉 `gen_inst_meshes_has_no_occ_shape_fallback`
-盯着不许它长回来。名字却还指着那台仓里已经没有的引擎。
+这个文件里的形状生成早已只剩 manifold 一台引擎，`gen_inst_meshes` 开头也这样写着，
+名字却还指着一台仓里已经没有的引擎。
 
 - **改名**：`src/fast_model/occ_generate.rs` → `mesh_generate.rs`（`legacy_model` feature 后面那台旧生成器，
-  ADR-030；`git mv`，97% 相似度）。跟着改的有 `mod.rs` 的模块声明、`gen_model.rs` 4 处 use、本文件 7 处
+  `git mv`，97% 相似度）。跟着改的有 `mod.rs` 的模块声明、`gen_model.rs` 4 处 use、本文件 7 处
   `include_str!` 自指断言（文件名写错当场 panic，这一组绿了就是改名对上了的证据）、`concurrency.rs` 里
   `the_retired_future_wide_gate_gains_no_new_call_sites` 的文件名清单。
 - **守卫脚本**：`check-production-no-legacy.ps1` 的禁词换成 `fast_model::mesh_generate`——**不能只删不补**：
@@ -7034,7 +7033,7 @@ ADR-030 / specs/009 把 OCC 三角化退役之后，这个文件里连一条 OCC
   只靠编译器扫不出来。
 - **四处指错地方的注释**：`options.rs` 与 `spatial_state.rs`（两处）说的「`occ_generate` 直写分支 / 锁序源码钉」
   实际已随函数体搬到 `aabb_refresh.rs`，机械改名只会把错指针换个新名字接着骗人，改成指 `aabb_refresh`；
-  `main.rs` 引的线程名早就从 `gensec-occ-regression` 改成了 `gensec-spro-regression`。
+  `main.rs` 引的线程名改成现行的 `gensec-spro-regression`。
 - **文档**：ADR / specs / plans / issues / 上下文 / teach 共 81 处引用同步改名（`docs/evidence/` 里那几处在
   工作区已是待删状态，没动）。
 - 验证：`--features legacy_model` 下 `fast_model::mesh_generate` 10 passed / 1 ignored、`fast_model::concurrency`
@@ -9764,7 +9763,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   watcher/worker」那句自此只剩 watcher 一半。源码钉两条：`direct_mode_starts_the_batch_worker_but_not_the_watcher`
   （lib.rs）、`health_reports_worker_liveness_in_every_read_mode`（handlers.rs）。**未 live 验证**
   （要 direct 形态起服务 + 真库 + 人工执行一次）。
-- **五类复用曲面原语的身份键带上段数，单位行携带段数落库（specs/009 T041，ADR-044 决策 2；
+- **五类复用曲面原语的身份键带上段数，单位行携带段数落库（ADR-044 决策 2；
   改身份 = 整库重建）。** 单位行的半径恒为 1、真实尺寸只在实例变换里，所以 `hash_unit_mesh_params()`
   与 `gen_unit_shape()` 都在**原件**上按真实半径把段数算好：柱 `unit_cylinder_identity(n)`
   （`LCylinder` 与非切角 `SCylinder` 同函数同行）、球只混 `n`（`stacks` 恒 `n/2` 不进键）、同心
@@ -10596,8 +10595,8 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   （`pe:17496_105816`）整块墙绕 Z 转 90°：`create_profile_geos` 的 POSS→POSE 分支把
   **世界系**的 `pose - poss` 直接存进局部系的 path 字段（同一处的 `DRNS` / `DRNE` 都过了
   `inv_quat`，只有它没过；`height` 是标量所以长度一直对、只错方向）；`SweepSolid::get_trans()`
-  又把 path 切向折进实例旋转，而两台建体引擎（manifold 的 `sweep_solid_mesh`、f9f1bf0
-  删除前的 `gen_occ_shape`）对直线扫掠一律沿局部 +Z 挤、只取 `line.length()`——方向属于
+  又把 path 切向折进实例旋转，而建体引擎（manifold 的 `sweep_solid_mesh`）
+  对直线扫掠一律沿局部 +Z 挤、只取 `line.length()`——方向属于
   元素的 `world_trans`，再带一次就是重复计。只有走复用单位体的件会炸：另外三堵 STWALL 带
   `drns` / `drne`，`is_sloped()` 为真、`get_trans()` 返回单位阵，脏方向没人读。
   修后 STWALL 4 的世界 AABB 与 E3D 逐位相同、四堵墙双向表面距离全 0.00mm，
@@ -10663,16 +10662,15 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
 ### 新增
 
 - T041 的 A / B 两组门**写成了真单测**（`src/fast_model/pdms_inst.rs`，`t041_` 前缀
-  11 条）：判据先落地、实现随后，**6 条按设计红着**，逐条登记在
-  `specs/009-retire-occ/tasks.md` 新增的「预期红测」一节（每条写明现在为什么红、
-  转绿的条件）；另 5 条是不许变红的反向门。CI 口径全量
+  11 条）：判据先落地、实现随后，**6 条按设计红着**，每条都写明了现在为什么红、
+  转绿的条件；另 5 条是不许变红的反向门。CI 口径全量
   **1119 passed / 6 failed / 85 ignored**，失败逐名就是那 6 条，无旁落。
   写测试时看清两件事：(1) 配对必须是「**同一形状比例、不同绝对尺寸**」——单位行的
   半径恒为 1，拿两个不同比例的件对比问不出「段数有没有进键」；(2) `t041_b1`（碟的
   三元组）**今天绿得不作数**——两键不同只是因为 `Dish::hash_unit_mesh_params` 哈希的
   是未归一化的 `prad`，等 `b1b` 把它收成比值这条才开始真的量三元组。`b1b` 顺带把
   T053 第 (3) 条那个「读码所见、未构造用例」的双键疑点变成了有用例的红测。
-- T041 的门按 T053 的新范围写全（`specs/009-retire-occ/tasks.md`）：从「柱与球」扩到
+- T041 的门按 T053 的新范围写全：从「柱与球」扩到
   **五类**，并把此前没有的**元数**一维补上——每类混几个段数是不同的
   （柱 / 球 / Snout 一元，圆环面二元，矩形环面一元，球碟二元，椭圆碟三元），
   只混第一个数的写法 A 组门盖不住。B 组四条各带一对**实算出来的判别样本**：
@@ -10762,42 +10760,12 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   和 1/2/4 分块，并扩展源码守护覆盖按输入规模选择固定 fan-out 块宽的写法。T054 三条定点门、
   并发闸 6 条纯函数门及同 feature 全量 **1104 passed / 0 failed / 86 ignored**。
 
-- RVM mesh 对拍不再可能量到 OCC 的答案（specs/009 X1a 前半）。`mesh_compare` 的 gen 侧
-  在 `tessellate_libgm_param` 返回 `Ok(None)`（非形状）或报错时会回退 `gen_occ_shape`
-  ——正是 T037 从 `occ_generate.rs` 拆掉的那条形状回退，活在打分的那一侧。它也不是
-  休眠的：`occ` 在 default 里，`rvm_verify` 是叠加 feature，跑法与 `Run-LiveBatch.ps1`
-  都不带 `--no-default-features`，所以台账里 2026-08-14 那 8 条 mesh 对拍**全部**是带
-  `occ` 量出来的，已在台账整体标注为口径失效、按未验资产对待。分支与只服务它的
-  `gen_tol` 参数一并摘除，`gen_side_has_no_second_shape_engine` 钉住不许长回来。
-  重新取证的前置是一个带 dbnum 1112 + 8000 生成几何的库——`.surreal/ams-8009`
-  已被 3.x 写坏（fork 2.1.4 报 `format_version: 7`），2026-08-24 实测确认。
-
-- `occ` 退出 gen-model 的 default / console（specs/009 X1a 收尾）。cfg 挂点归零之后
-  这个 feature 已经和当初的 `truck = []` 一样是空壳，区别只在于它还拖着
-  `dep:opencascade` 和 `aios_core/occ` 白编一遍——feature、依赖、以及随之变成
-  「未被用到」的 occt-rs `[patch]` 段一并删除，`Run-L3Suite.ps1` /
-  `Run-E3DFixtureSuite.ps1` / `Record-Db8000SessionChain.ps1` 三个脚本的 features 串
-  同步去掉 occ。ADR-030 决策 7 的「回滚 = 把 occ 加回来」自 T037 起就已经不成立
-  （加回来形状也只走 manifold），真回滚是 git revert。
-  **Cargo.lock 不在本次提交内**：工作区正卡在 V4 中途，根 `Cargo.toml` 已把
-  aios_core 升到 `f9f1bf0f`，而 `python/Cargo.toml`、parse_pdms_db、pdms_io 仍钉
-  `29c91f48`，依赖图里因此有两份 aios_core（`RefnoEnum: From<RefU64>` 一类的红全出自
-  这里，与本次改动无关）。锁文件要由收尾 V4 的那一步一起重生成。
-
-- 摘掉 gen-model 里剩下的 occ 挂点（specs/009 X1a）。`occ_generate.rs` 的
-  `apply_insts_boolean_occ` / `apply_cata_neg_boolean_occ` 两个死布尔函数、它们的
-  三条 import 与全部注释调用点删除（ADR-029 布尔单轨 manifold 已一年量级）；
-  两条只在 `occ` 下编译的回归用例改挂 `manifold`：房间面板自交修复走
-  `tessellate_libgm_param`（轮廓修复在 wire 层，与后端无关）、GENSEC 直脊 SPRO 走
-  `PdmsGeoParam::PrimLoft`。CI 不带 `occ`，所以这两条此前**从未在 CI 跑过**，
-  现在两条都进 CI 且通过。`feature = "occ"` 在 gen-model 的 cfg 挂点自此归零。
-
 - 收紧当期项目扫描范围：`included_projects` 统一解释为 `project_path` 下的文件夹名，
   名单外项目不再解析或扫描；`project_dirs` 不再重定向、扩大范围，也不再在空名单时
   充当回退名单（ADR-046 / specs/027）。
 
 - 曲面法向的分组改由**轮廓**说了算，不再拿夹角猜（ADR-047 / specs/028 Phase 1，
-  接替 specs/009 挂了一年的 T040b）。此前本仓两套做法都不是 E3D 的：`manifold_csg`
+  接替挂了一年的 T040b）。此前本仓两套做法都不是 E3D 的：`manifold_csg`
   按「同位置夹角 ≤ 10° 才平均」（`d0088e93` 引入，10° 是猜的），`sweep_mesh` 的侧壁
   干脆逐四边形写面法向、等价于**全是硬边**，弧墙 / 斜切墙 / 环形截面一律渲染成折面。
   E3D 的判据在 `GM_Profile::getPolygonForFacet` 的第二出参上：相邻两段不切线连续就把
@@ -10822,7 +10790,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   **48.297°**——常量虽是 cos/sin 22.5°，但**有效阈值是 48.3° 不是 22.5°**，差一倍，
   按 22.5° 抄会把一大批该软的缝判硬。这条同时修正了 plan 里原先那句「交线是硬边会
   自然落出来、不需要额外规则」：自然落出来的只是硬的那一半。
-- 扫掠体的截面离散补上另外两套口径（specs/009 T056）。libgm 里挤出 / 回转 / 放样
+- 扫掠体的截面离散补上另外两套口径。libgm 里挤出 / 回转 / 放样
   是三个类三条路，而 `sweep_mesh` 三支共用挤出那一套折线化——T040 当时只修了
   `manifold_tessellate::tessellate_revolution`，没往扫掠这条路上看，于是弧墙与斜切墙
   一直在用 `GM_Extrusion` 的段数。现在建环与离散拆成两步（新增 `RawLoop` 与
@@ -10834,15 +10802,13 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   加一条 E3D 没有的规则。跨环步数表对不齐时硬失败，不猜。
   现场可见的变化是整环截面（SANN 360°）内孔的点数被抬到与外环一致；能量它的
   RVM 门（T047 / T048）仍未跑。
-- 偏心 Snout 的偏移改成**上下各摊一半**（specs/009 T050）。libgm
+- 偏心 Snout 的偏移改成**上下各摊一半**。libgm
   `GM_Snout::calcFacetsWithoutSurfaces` 逐顶点写的是 `r·cosθ ∓ xShift/2`，`calcRange`
-  的支撑函数独立佐证同一约定，`GM_Pyramid` 也完全同构；本仓 `gen_snout` 与 aios-core 的
-  `gen_occ_shape` 却都把偏移整个加在顶圈，相对 E3D 整体平移 `(XOFF/2, YOFF/2)`。
-  **两条后端互相一致，所以此前任何双后端对比都发现不了**——只有对着 libgm 的绝对位置
-  才照得出来。vendor 侧同批抽出 `LSnout::end_centers()`，OCC 与 truck 两条路共用它，
-  约定不留第二个版本，并因此变得不依赖 `occ` / `truck` feature 就能测。
+  的支撑函数独立佐证同一约定，`GM_Pyramid` 也完全同构；本仓 `gen_snout` 却把
+  偏移整个加在顶圈，相对 E3D 整体平移 `(XOFF/2, YOFF/2)`。vendor 侧同批抽出
+  `LSnout::end_centers()`，约定不留第二个版本，并因此变得不依赖 feature 就能测。
   活库实测有 1 件 2 实例（`poff = 12.06`，错位 6.03mm ＝ 容差的十二倍），不是纯防御。
-- 「椭圆碟」（DISH 且 `RADI > 0`）建的曲面族换对了（specs/009 T038a）。libgm 的
+- 「椭圆碟」（DISH 且 `RADI > 0`）建的曲面族换对了。libgm 的
   `GM_EDish` 是**托里球形封头**——一段球冠加一圈与它相切的环面拐角，本仓画的是半个
   旋转椭球。补经向段数补不上这个差，`gen_elliptical_dish` 整个重写，形状三量
   （拐角半径 / 球冠半径 / 交接角）与三个方向的段数改由
@@ -10851,14 +10817,14 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   实参是现算的 `r_k = h / (1 + (a − h)/√(a²+h²))`；交接角是 `acos(1 − q)` 而不是
   `acos(q)`（后者是 Hex-Rays 吞掉 acos 实参之后的伪码假象，抄错会让碟身留一道折痕）。
   绕轴喂的是底半径而不是球冠半径。活库实测 15 / 17 行是椭圆碟、102 个实例。
-- 三条 `gm_Create*` 的参数顺序补上外部权威（specs/009 T011 / T013 / T016）。两头对照
+- 三条 `gm_Create*` 的参数顺序补上外部权威。两头对照
   libgm 构造函数的字段序与 Core3D `CSG_Basic???::getPrimGeom` 的调用点，**顺序全部
   与实现一致**；`gm_CreateSlopeEndedCylinder` 的 wrapper 内部会把两对剪切角换位，
   对外签名是底面在前，本仓写法正确。顺带记下两条现成欠项：CTOR/RTOR 的内半径
   Core3D 会夹 `fmax(RINS, 0)`、SSCL 的四个剪切角 Core3D 会折进 (−90, 90]，本仓两条都没做。
-- 上面那两条欠项当日销掉（specs/009 T054 / T055）。SSCL 剪切角折叠落在 vendor
+- 上面那两条欠项当日销掉。SSCL 剪切角折叠落在 vendor
   `SCylinder` 一处（`fold_shear_angle_deg`，Core3D `0x107272D0` 的单次折叠，非取模），
-  身份哈希、落库规范值、occ/truck 后端与 gen-model 三角化臂消费同一份，135° 与 −45°
+  身份哈希、落库规范值与 gen-model 三角化臂消费同一份，135° 与 −45°
   自此同键同网格，折完仍出界响亮失败；180° 的剪切角折回直柱身份，不再白拆复用。
   CTOR/RTOR 的 `From` 构造点补上 `fmax(RINS, 0)`；顺着 validate 反编译
   （`GM_CircTorus` `0x10030bb0` / `GM_RectTorus` `0x10030780`，判据 `rIns ≥ −1e-6`）
@@ -10870,7 +10836,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
 
 ### 新增
 
-- 斜切延伸段的长度规则落成纯函数（specs/009 T021）：`sweep_mesh::mitre_extension_reach`
+- 斜切延伸段的长度规则落成纯函数：`sweep_mesh::mitre_extension_reach`
   与 `mitre_extension_length`，出处是 Core3D 的扫掠段构建器 `sub_107318E0` 及它调的
   `sub_10733720`。规则是「轮廓每个顶点 + 每条弧上 9 个内点，逐点算在切面法向上的
   伸出量，取最大绝对值；超过 1 再加 1，最后与端点间距相加」。那 9 个点是本仓遇到的
@@ -10899,8 +10865,8 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
 - 收官计划四个决策点 D1–D4 拍板并落进计划正文：整库重建不设独立窗口（V1–V4 同批、
   混合期目标为零）；球/SSCL/多面体缺样本走 **E3D 造样本**而非找第三个库；RVM 基准
   单跑库 A（7997 副本），偏心 Snout 与球两条例外走库 B 运行态或造样本；双会话分工
-  以 specs/009 文件面为界，vendor `wire.rs` 归净窗口线，Phase V 推上游前对表。
-- IDA 复核证据 `docs/evidence/2026-08-24-ida-occ-retire-audit.md`：T050 的 ±shift/2、
+  按文件面划界，vendor `wire.rs` 归净窗口线，Phase V 推上游前对表。
+- 2026-08-24 的 IDA 复核：T050 的 ±shift/2、
   T013 的 `fmax(RINS, 0)`、T016 的单次角度折叠三条依据在 idb 里逐位复核属实；
   T021 的 `t = k/10` 从推断升级为实证（乘数常量读出 = 0.1，调试日志就叫
   `"/10 point of span"`）；新钉 `GM_Sphere` 面片规则——绕轴 `n = circle(r, tol)`
@@ -10924,7 +10890,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   **与布尔那边的 22.5° 和归一化那边的 48.3° 是三个不同判据，不得互顶**；
   切线里 `0 < |bulge| < 3.06e-5` 走一条非单位的退化分支，效果是「极小非零 bulge 必判
   硬边」，照抄时别顺手归一化。
-  顺带撞出 T056（当日已修，见「修复」一节）。specs/009 的 T020 / T022 / T047 / T048
+  顺带撞出 T056（当日已修，见「修复」一节）。T020 / T022 / T047 / T048
   已补上依赖与验收门。
 - `CONTEXT.md` 补上 ADR-041~045 各自引入的那个概念，五条一次到位，每条按主题进它该在的
   分节而不是堆在文末：**libgm 面片口径**（紧跟「单位网格身份」，因为 ADR-044 改的就是那把
@@ -10947,26 +10913,20 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   `LSnout::end_centers()` 无 feature 依赖，保留。vendor 半区与 snout / T054 / T055
   同批推上游。
 - 删除浸水插件 `src/plug_in/water_calculation.rs`（业务上不再需要），连同
-  `plug_in` 的模块声明与 `consts::AQL_WATER_CALCULATION_COLLECTION`。它是 ADR-030
-  背景一节点名的「第二个 OCC 抑留点」，这条说法自此作废——抑留点只剩扫掠体
-  （PrimLoft）一处。删除时它对 OCC 的依赖其实早已不存在：唯一那处 BRep STP 导出挂在
-  从未定义过的 feature `opencascade_rs` 下，历来所有构建编的都是写死字符串的占位，
-  死分支已于 2026-08-23 删掉。剩下的 `save_stp_data_to_arangodb` 与四个 ArangoDB
+  `plug_in` 的模块声明与 `consts::AQL_WATER_CALCULATION_COLLECTION`。其 STP 导出的
+  死分支已于 2026-08-23 删掉；剩下的 `save_stp_data_to_arangodb` 与四个 ArangoDB
   查询函数在仓内**零调用点**。`aios_core::water_calculation` 自此在本仓无引用。
-  见 ADR-030 决策 11。
 
 ## 2026-08-23
 
 ### 修复
 
-- 模型生成收口三个「有意回退 OCC」的口子（specs/009-retire-occ WP-F，依据 ADR-030
-  修订二的 IDA 实证）：出平面回转轴改硬失败并带出实际轴向（libgm 的轴参数是
-  `D2_Point`，E3D 在 API 层就表达不出出平面轴）；`CurveType::Spline` 按其 OCC 权威
+- 模型生成收口三个有意保留的形状回退口子（依据 IDA 实证）：出平面回转轴改硬失败并带出实际轴向（libgm 的轴参数是
+  `D2_Point`，E3D 在 API 层就表达不出出平面轴）；`CurveType::Spline` 按其原有
   实现的本义落地为**弧形墙截面**（三点圆 + thick 内外偏移的环形扇区，弧折线走
   libgm 角度格子），点数≠3 / 三点共线 / 出平面 / thick 吃穿半径一律硬失败；
   `Unknown`/`CompoundShape` 直接标 `bad`。`gen_inst_meshes` 自此只有 manifold
-  一台形状引擎，OCC 形状回退整段拆除（`occ` feature 仍在，只服务对拍参照与
-  历史断言）。活库盘点三类口子出现次数均为 0，收口不动任何现存实例。
+  一台形状引擎，形状回退整段拆除。活库盘点三类口子出现次数均为 0，收口不动任何现存实例。
 - 回转轮廓补上 libgm `movePointsOntoYAxis` 的轴心吸附：半径坐标在
   `GM_User::normtol_ = 1e-6`（实测初值，运行期无人改写）内的顶点精确置 0，
   贴轴轮廓带浮点噪声时不再在轴心留一圈纳米级针状面。
@@ -10974,7 +10934,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   扫掠体（墙）此前用的是 `SweepSolid::tol()` = 0.01 × 轮廓外接球半径的**比例**容差，
   于是 `tol/R` 恒定、段数与构件尺寸无关——同一个半径的弧在墙上和在与它相交的原语上
   分成不同段数，而 `cancelFacets` 只消全等重叠，共面处就留一层壁。**这会改变墙的
-  弧段段数**，而 RVM 门要等 `mesh_compare` 从 `occ` 解绑（T043）才跑得起来。
+  弧段段数**。
   `the_facet_tolerance_has_a_single_source` 按源码扫住第二个容差来源的回流。
 - 曲面生成器不再自带默认段数：`mesh_primitives` 删掉 `DEFAULT_CIRCULAR_SEGMENTS`，
   `unit_sphere` 的经纬段数改由调用方给。柱与球仍锁死段数是**单位网格身份键**的欠账
@@ -10992,18 +10952,18 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   混在 `d.pdia, d.pheig` 中间时跟旁边真按规则算的段数长得一模一样，改动它一位不会有
   测试变红。段数自此只有三个出处：权威规则、点名的身份键欠账、点名的口径欠账。
   （该函数 2026-08-24 随 T038a 落地删除——欠账还上了，具名占位一并撤走。）
-- 结构楼板极端倒角那条护栏改量真实路径（specs/009 T044）：`loop_model` 的整体断言
-  原挂在 `occ` 的 BRep 后端上，CI 口径不编 `occ`，它是一条从来不跑的断言；
+- 结构楼板极端倒角那条护栏改量真实路径：`loop_model` 的整体断言
+  原先挂在 CI 不编译的后端上，是一条从来不跑的断言；
   现改走生产同款 `tessellate_libgm_param` + `compute_aabb`，顶点与包围盒的有限性
   在 CI 里真被验到。
-- 删除浸水 STP 导出的死分支（specs/009 T044，ADR-030 决策 6）：真 BRep 导出挂在
-  从未定义过的 `opencascade_rs` feature 下，发布二进制历来只编「写一句固定字符串」
+- 删除浸水 STP 导出的死分支：真导出挂在
+  一个从未定义过的 feature 下，发布二进制历来只编「写一句固定字符串」
   的占位；其唯一调用点 `test_water_calculation_stp.rs`（1382 行）的 `mod` 声明本身
   是注释，连测试都到不了。死分支与死测试文件一并删除，占位实现的文档写明重启路径。
 
 ### 新增
 
-- 新增源码断言 `the_curve_primitives_are_not_shape_arms`（specs/009 T017）：libgm 的
+- 新增源码断言 `the_curve_primitives_are_not_shape_arms`：libgm 的
   曲线/标记图元（`gm_CreateNull` / Mark / Straight / Arc / Bezier 走
   `calcFacetsWithoutSurfaces` 出折线，不产实体）不得成为 `tessellate_libgm_param`
   的成功分支——五个名字不许出现在生产半区，分发臂集合钉死为 14 形状 + 2 非形状，
@@ -11051,10 +11011,9 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   `room_relate` 成员边；证据见 `docs/evidence/2026-08-20-bran-room-tubi-live.md`，并已
   回填 live-test ledger。
 
-- `PrimRevolution` 接进 `tessellate_libgm_param`（specs/009 的回转支）：此前它掉在
-  `_ => Ok(None)` 里，而 `Ok(None)` 就是「回退 OCC」的信号——PANE 的负实体大量是
-  NREV，正体走 manifold、负体走 OCC，这一减整条设计布尔又被拖回 OCC。新增
-  `tessellate_revolution` 语义逐条对齐 OCC 权威实现 `Revolution::gen_occ_shape`：
+- `PrimRevolution` 接进 `tessellate_libgm_param`：此前它掉在
+  `_ => Ok(None)` 里——PANE 的负实体大量是 NREV，负体建不出来，这一减整条设计布尔
+  就落不到 manifold 上。新增 `tessellate_revolution`：
   倒角复用挤出那份 `gen_polyline_original` 离散（`flatten_extrusion_loop` 改名
   `flatten_profile_loop` 两边共用），角度按「≈360 / >360 / ==0 一律当整圈」归一，
   回转分段数按弦高容差 `R(1−cos(π/n)) ≤ tol` 算并夹在 [12, 512]。换算进
@@ -11062,8 +11021,8 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   逆时针环，所以按外环有向面积统一翻一次（所有环一起翻，保住外环与孔的相对绕向）；
   摆回本地系的变换刻意保持 det = +1，轮廓落在轴负侧时半径方向与出平面基向量一起
   取反，否则网格被镜像、负实体法向朝里，减出来是反的。**出平面的轴仍回 `None`**：
-  manifold 的 revolve 只认一种摆放，PDMS 的 REVO/NREV 都满足，不满足的宁可走 OCC
-  也不硬凑形状。三条单测：=24381/36945（1RX-RM13 穹顶）那颗「圆柱 − 半球」负实体
+  manifold 的 revolve 只认一种摆放，PDMS 的 REVO/NREV 都满足，不满足的
+  不硬凑形状。三条单测：=24381/36945（1RX-RM13 穹顶）那颗「圆柱 − 半球」负实体
   与 ⅓πR³ 对拍（轮廓含「倒角吃光两条腿、四顶点里两个坐标重合」的退化写法）、
   轴负侧顺时针轮廓不镜像、出平面轴回退行为钉死。
 
@@ -11100,27 +11059,24 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
 
 - `PrimLoft`（SweepSolid，结构件扫掠体）接进 `tessellate_libgm_param`：内核
   `sweep_mesh::sweep_solid_mesh` 早已三支齐全、纯函数单测全绿，卡着没接的是各自的
-  RVM 门（T019/T020/T022）。这一轮先接线、RVM 门欠着——它是活库里数量最大的一类，
-  不接等于 OCC 退不掉。分派仍走 `do_solid_segments()`（Core3D `DB_Gensec` 的权威
-  三支），与 `SweepSolid::gen_occ_shape` 同一份输入、同一个局部坐标系：直脊无斜切
-  → 挤出，真斜切 → 放样（端面变换用 OCC 那边 `Solid::loft` 用的同一个
-  `get_face_mat4`），弧脊 → 回转。核对过 OCC 那条路上唯一看着像分歧的地方——SANN
-  的 btm/top 两条 wire 其实是同一条（`gen_occ_sann_wire` 里区分二者的那段是注释掉
-  的），所以直脊 SANN 走 loft 与走挤出同形。新增两条接线测试：三支都不得回 `None`
-  且各自过实体体检、未知截面响亮失败（OCC 那边同样是 `Err`）。
+  RVM 门（T019/T020/T022）。这一轮先接线、RVM 门欠着——它是活库里数量最大的一类。
+  分派仍走 `do_solid_segments()`（Core3D `DB_Gensec` 的权威三支）：直脊无斜切
+  → 挤出，真斜切 → 放样（端面变换用 `get_face_mat4`），弧脊 → 回转。SANN 的
+  btm/top 两条 wire 其实是同一条，所以直脊 SANN 走 loft 与走挤出同形。新增两条接线
+  测试：三支都不得回 `None` 且各自过实体体检、未知截面响亮失败。
   **至此 `PdmsGeoParam` 的 14 个 Prim 变体全部由 manifold 路径覆盖。**
 
 - `tessellate_libgm_param` 的兜底从 `_ => Ok(None)` 改成穷举
   `Unknown | CompoundShape`：变体全覆盖之后，`_` 的意思就从「还没做的类型」变成了
-  「以后新增的类型自动悄悄回退 OCC」。往 `PdmsGeoParam` 加变体现在是一条编译错误。
+  「以后新增的类型自动悄悄返回 `None`」。往 `PdmsGeoParam` 加变体现在是一条编译错误。
 
-- `PrimPolyhedron` 接进 `tessellate_libgm_param`（specs/009 T010）：面片壳本来就是
-  现成的封闭壳，**不需要任何 CSG**，没有理由把整条链路拖回 OCC。解析阶段已带
+- `PrimPolyhedron` 接进 `tessellate_libgm_param`：面片壳本来就是
+  现成的封闭壳，**不需要任何 CSG**。解析阶段已带
   `mesh` 的直接用，否则逐面剖分——每张面按 Newell 法向定面内二维基、`loops[0]`
   外环其余是孔走 earcutr（面片常有孔，扇形三角化会填实），顶点不跨面复用所以
   平面片按面着色，最后 `sweep_mesh::orient_outward` 按有向体积把整壳翻成外向。
-  容错口径与 `Polyhedron::gen_occ_shape` 一致（单张面建不出就跳过），但一张都剖
-  不出来是 hard fail，不回 `None` 悄悄溜去 OCC。五条单测：立方体六面对拍体积与
+  容错口径是单张面建不出就跳过，但一张都剖
+  不出来是 hard fail，不回 `None` 悄悄放过。五条单测：立方体六面对拍体积与
   包围盒并过闭合可定向体检、整壳反绕向被体积兜底翻回、带孔面积 = 外环 − 孔、
   自带网格优先、无面片与全共线两种响亮失败。
 
@@ -11243,7 +11199,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   不再让可观察字段拖死探活，并有 pending future 回归测试。
 
 - 修复布尔成品已经写入 `booled_id`、但 `insts_flat` 尚未回填时 Plant UI 仍加载正体
-  原语的问题：Manifold/OCC 两条布尔成功路径现在与 `booled_id` 同步写入单位变换的
+  原语的问题：Manifold 布尔成功路径现在与 `booled_id` 同步写入单位变换的
   成品实例，平表补扫也优先使用该成品；Plant UI 的旧库回退查询同样优先读取
   `booled_id`。`=24381/36945` 不再加载带 `Z×234` 变换的正体圆柱，右视图恢复为
   宽高比 2:1 的半球。新增写入不变量、平表优先级和读侧 identity transform 回归。
@@ -11271,7 +11227,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
 
 - 挤出的顺时针轮廓建不出任何东西。`tessellate_extrusion` 靠 `FillRule::Positive` 挖孔，
   而它只填逆时针环——PDMS 的轮廓**不保证绕向**（那颗 PANE 的 PLOO 就是顺时针），
-  于是截面直接是空的、`bail!`、回退 OCC。按外环有向面积统一翻一次，所有环一起翻，
+  于是截面直接是空的、`bail!`。按外环有向面积统一翻一次，所有环一起翻，
   外环与孔的相对绕向不变。回转支 2026-08-19 就修过同一个坑，挤出支漏了。
 
 - 布尔结果的法向在 f32 上算，23400mm 处只剩三四位有效数字：轻则法向歪，重则两个顶点
@@ -11531,20 +11487,20 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   `load_project_tree_verified`，让空间状态机进入 Ready；旧 `load_aabb_tree` 只读文件却不
   完成发布门，当前状态机会正确报 `SPATIAL_TREE_NOT_READY`。
 
-- 生产布尔的空差集不再静默吞件（specs/009 T025 的静态半、ADR-029 决策 3 对齐到
+- 生产布尔的空差集不再静默吞件（ADR-029 决策 3 对齐到
   manifold 生产路径）：`apply_insts_boolean_manifold_single` 与
   `apply_cata_neg_boolean_manifold` 在 `subtract_negatives` 之后各加一道门——差集
   网格为空（verts/idx < 3）就不写 `.mesh`、不写 `booled_id` / `inst_geo`，标记
-  `bad_bool` 并出声，与 OCC 对拍路径「切洞结果为空不覆盖已有 booled_id」同一条
-  不变量。顺手拆掉同函数里恒假的 `found_need_occ` 分支与恒真的 `success` 死代码。
+  `bad_bool` 并出声，守住「切洞结果为空不覆盖已有 booled_id」这条
+  不变量。顺手拆掉同函数里恒假的分支与恒真的 `success` 死代码。
   源码断言 `empty_difference_is_bad_bool_not_a_silent_swallow` 钉住两条路径。
 
 - 挤出截面的 FRADIUS 倒角不再静默变直角：`tessellate_extrusion` 之前把轮廓顶点 z
   （倒角半径）直接丢掉，带倒角的 `PrimExtrusion` 全部出直角、无警告、不回退。
-  现在每环先过 aios-core `wire::gen_polyline_original`（OCC 路径同一份权威实现，
-  z>0 顶点换成圆弧）再按 `Extrusion::tol()` 的弦高容差 `arcs_to_approx_lines`
-  折线化；首环建不出即失败，孔环建不出跳过（与 `gen_occ_wires` 同一容错口径）。
-  样条轮廓（`CurveType::Spline`）没有 libgm 等价实现，回 `None` 走 OCC，不再拿
+  现在每环先过 aios-core `wire::gen_polyline_original`
+  （z>0 顶点换成圆弧）再按 `Extrusion::tol()` 的弦高容差 `arcs_to_approx_lines`
+  折线化；首环建不出即失败，孔环建不出跳过。
+  样条轮廓（`CurveType::Spline`）没有 libgm 等价实现，回 `None`，不再拿
   控制点连线冒充。新增体积对拍（四角 r=20 方截面 vs 解析值 1%）、带孔轮廓不破、
   样条回退三条单测。
 
@@ -11696,7 +11652,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
 
 ### 新增
 
-- 扫掠体自建网格器 `src/fast_model/sweep_mesh.rs`（WP-C 的 C0/C1/C2/C3 内核）：截面 → 2D 闭合环 → 三角网格，三支分派直接用 `SweepSolid::do_solid_segments()`（Core3D `DB_Gensec` 的权威判定，本模块不另立一套）。截面语义不重写——倒角与弧段复用 aios-core `wire::gen_polyline_original`（OCC 路径用的同一个函数），弧转折线用 cavalier_contours 的 `arcs_to_approx_lines`，端盖用 earcutr 做带孔多边形三角剖分（结构截面 L/C/I 是凹的，扇形三角化会填掉凹口）。摆放变换逐行对应 `gen_occ_spro_wire` / `gen_occ_sann_wire`，斜切端面沿用 `get_face_mat4`。360° SANN 按外环加内孔一次成形，两段半圆弧拼（`bulge = tan(θ/4)` 在 360° 处发散，单段圆表达不出来），另有一条测试与两个半环之和对拍以满足 FR-006。**尚未接进 `tessellate_libgm_param`**：生产接线要等直墙/斜切墙/弧墙的 RVM 门，本轮只到纯函数验证。
+- 扫掠体自建网格器 `src/fast_model/sweep_mesh.rs`（WP-C 的 C0/C1/C2/C3 内核）：截面 → 2D 闭合环 → 三角网格，三支分派直接用 `SweepSolid::do_solid_segments()`（Core3D `DB_Gensec` 的权威判定，本模块不另立一套）。截面语义不重写——倒角与弧段复用 aios-core `wire::gen_polyline_original`，弧转折线用 cavalier_contours 的 `arcs_to_approx_lines`，端盖用 earcutr 做带孔多边形三角剖分（结构截面 L/C/I 是凹的，扇形三角化会填掉凹口）。斜切端面沿用 `get_face_mat4`。360° SANN 按外环加内孔一次成形，两段半圆弧拼（`bulge = tan(θ/4)` 在 360° 处发散，单段圆表达不出来），另有一条测试与两个半环之和对拍以满足 FR-006。**尚未接进 `tessellate_libgm_param`**：生产接线要等直墙/斜切墙/弧墙的 RVM 门，本轮只到纯函数验证。
 - `src/fast_model/mesh_assert.rs`：网格体检断言抽成 test-only 共享模块，`mesh_primitives` 与 `sweep_mesh` 共用同一套判据。
 - 依赖新增 `cavalier_contours`（与 aios-core 同一 gitee fork）与 `earcutr`，两者本就在 `Cargo.lock` 里，只多了两条依赖边。
 - `mesh_primitives` 单测从「非空」升级为「可用于布尔的实体」：结构体检统一走 `assert_solid_mesh`（法线齐备且是单位向量、无零面积三角、随附 AABB 与顶点一致、顶点焊接后每条有向边正反各一次即闭合可定向、散度定理算出的有向体积为正即三角朝外），再逐个原语与解析包围盒和解析体积对拍（球冠 `πh²(3R−h)/3`、半椭球 `⅔πr²h`、圆环 `2π²Rr²`、棱台 prismatoid 公式等）。7 种原语共 22 条。
@@ -11717,15 +11673,13 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
 
 ### 新增
 
-- ADR-029：设计/目录负体布尔改走本地 `manifold-csg`（path `../manifold-csg`），不再调用 aios-core 的 `ManifoldRust` / 旧 `manifold-sys`。OCC 只保留三角化（扫掠体尚无替代）；OCC 布尔不进生产。
-- ADR-030 据 Core3D.dll IDA 修订：三角化权威是 libgm `gm_Create*`（挤出/旋转/ruled + 目录原语），不是 OCC BRep；OCC 只是翻译层。
-- `specs/009-retire-occ/plan.md` / `tasks.md`：按 libgm 符号拆工作包与带路径任务（B 目录原语 / C 扫掠三支 / D CSG / E 离散）。
+- ADR-029：设计/目录负体布尔改走本地 `manifold-csg`（path `../manifold-csg`），不再调用 aios-core 的 `ManifoldRust` / 旧 `manifold-sys`。
 - `manifold_tessellate`：单位箱/柱与挤出轮廓走 manifold-csg（对齐 `gm_CreateBox/Cylinder/Extrusion`）；空挤出 hard fail。aios-core 的 `gen_model` 不再捆绑旧 `manifold-sys`，避免与 manifold-csg 链接冲突（需本地 vendor patch）。
-- T005/T007：`gen_inst_meshes` 无 `occ`/`manifold` 时 `bail!`（禁止静默跳过）；箱/柱/挤出先 `tessellate_libgm_param`，斜端柱回退 OCC；libgm 路径 AABB/`pts` 取网格八角。
+- T005/T007：`gen_inst_meshes` 无 `manifold` 时 `bail!`（禁止静默跳过）；箱/柱/挤出先 `tessellate_libgm_param`；libgm 路径 AABB/`pts` 取网格八角。
 
 ### 修复
 
-- OCC 布尔若切出空网格，不再覆盖已有 `booled_id` 文件。`116569` 的空 60 字节结果已用 manifold 重切恢复（p95=137）。
+- `116569` 的空 60 字节布尔结果已用 manifold 重切恢复（p95=137）。
 
 ## 2026-08-14
 
@@ -11736,7 +11690,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
 - 新增 ADR-024 与 `specs/005-shape-save-coalescing`，定义模型实例保存的有界合批、先计划后修改、确定性分包和成功后计入产出约束。
 - 新增 ADR-026：扫掠体公开步骤按 `DB_Gensec` 蛇形命名；可复用直线无斜切时单位网格身份只键目录截面。
 - Python RVM AABB 对拍：`python/scripts/rvm_aabb_compare.py` 先打 AMS 1112 CWALL `/1RS-WF03-W-C-RR001` 的 WALL/STWALL（SweepSolid），口径对齐 `rvm_gate_c_or_1r345_c.ps1`（3mm / 3%）。
-- Mesh 级对拍：`fast_model::shared::two_sided_surface_distance` 双向采样表面距离（mean/rms/p95/Hausdorff，parry3d，无新依赖、进 CI），三角化无关；`rvm_baseline::mesh_compare` 用 rvm-rs `Tessellate` 取 RVM 世界三角、gen 侧 `inst_geo.param` 就地 `gen_occ_shape`+`gen_occ_mesh`（param 为空的布尔/复合几何回退磁盘 `.mesh`）取世界三角。对 1112 CWALL 4 堵 WALL 与 8000 C-OR 管系（FTUB/BEND）做 mesh 对拍（live 8009+occ）：墙与 FTUB 几何忠实；BEND 逐元素多约 100mm，但 BEND+相邻 FTUB 的 union 与 E3D 只差 5.8mm——是元素边界拆分口径不同、装配无害。gen 几何经 mesh 级验证在装配层正确。
+- Mesh 级对拍：`fast_model::shared::two_sided_surface_distance` 双向采样表面距离（mean/rms/p95/Hausdorff，parry3d，无新依赖、进 CI），三角化无关；`rvm_baseline::mesh_compare` 用 rvm-rs `Tessellate` 取 RVM 世界三角、gen 侧按 `inst_geo.param` 就地三角化（param 为空的布尔/复合几何回退磁盘 `.mesh`）取世界三角。对 1112 CWALL 4 堵 WALL 与 8000 C-OR 管系（FTUB/BEND）做 mesh 对拍（live 8009）：墙与 FTUB 几何忠实；BEND 逐元素多约 100mm，但 BEND+相邻 FTUB 的 union 与 E3D 只差 5.8mm——是元素边界拆分口径不同、装配无害。gen 几何经 mesh 级验证在装配层正确。
 - Mesh 对拍扩到 1112 直线 STWALL（双向 ≤0.06mm）与 8000 `/C-IY-1R330-B`（ACP1000 槽盒，35 构件 union 的 gen→rvm p95=4.14 / max=24.9mm）；E3D 槽体外壳比 gen 管段大约 100mm 高，rvm→gen 大是范围差。
 - Mesh 对拍 `gen_world_mesh` 与生产 `query_valid_insts` 对齐：有 `booled_id` 时加载切洞后网格，不再回退未开洞正挤出。1112 三堵大体量 GWALL 重跑 NXTR 布尔后 gen→rvm p95 从 870/786/591 降到 0.1/9.3/137。
 
@@ -12307,8 +12261,8 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   名字集合逐模块对齐、HTTP 客户端对着打桩服务验 12 条 REST 路由与报文形状。
   这一档不连 SurrealDB、不碰 E3D 装机、不扫项目目录，秒级跑完。
   - `.github/workflows/windows-tests.yml` 新增 `python-bindings` job：复用
-    `windows-binary.yml` 的 OCCT / protoc provisioning（绑定按 Q7 钉死「与服务
-    同一套默认 feature」，必须有 OCCT）→ `maturin build` → 装 wheel → 跑离线档
+    `windows-binary.yml` 的 protoc provisioning（绑定按 Q7 钉死「与服务
+    同一套默认 feature」）→ `maturin build` → 装 wheel → 跑离线档
     → wheel 作 artifact 上传。原 `db8000-model-increment` job 不动。
   - conftest 按选中集合裁定本进程那一份 DbOption（进程级 OnceCell，换库只能换
     进程）：有房间档用例就用 `DbOption-roomtest`，纯离线档用新增的

@@ -12,7 +12,7 @@
    幂等自收敛，随清扫既有的两个挂点（启动 + 脏位空闲轮）生效；
 2. plant-ui 平表读 `query_insts_flat` 的 SQL 投影优先 `booled_id` 并回 `has_neg`，
    读侧不再原样信任可能过期的 `insts_flat`；
-3. Manifold 布尔成功补写 `booled = true`，与 OCC 行形态对齐。
+3. Manifold 布尔成功补写 `booled = true`，行形态与其他布尔成品行一致。
 
 外加一次 AMS 实库收敛执行与证据留痕。08-20 那次只手修了单行
 （`docs/evidence/2026-08-20-rm13-dome-live/verification-record.md`），本 plan 把

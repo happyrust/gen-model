@@ -82,7 +82,7 @@
           <mxGeometry x="470" y="1790" width="420" height="110" as="geometry" />
         </mxCell>
 
-        <mxCell id="p1_n10" value="几何生成&#xa;prim_model / loop_model / cata_model / bran_hanger&#xa;→ OCCT 造型 → 网格" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontFamily=Microsoft YaHei;fontSize=12;" vertex="1" parent="1">
+        <mxCell id="p1_n10" value="几何生成&#xa;prim_model / loop_model / cata_model / bran_hanger&#xa;→ manifold 三角化 → 网格" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontFamily=Microsoft YaHei;fontSize=12;" vertex="1" parent="1">
           <mxGeometry x="470" y="1950" width="420" height="90" as="geometry" />
         </mxCell>
 

@@ -7,7 +7,7 @@
 
 ## 为什么单独一个 crate
 
-仓库根 `aios-database` 要编 manifold / OCC / axum / SurrealDB，一次 `cargo test` 是几十分钟量级，
+仓库根 `aios-database` 要编 manifold / axum / SurrealDB，一次 `cargo test` 是几十分钟量级，
 而且要 MSVC + C++ 工具链；PML 宏的真机执行还需要 E3D 本体。
 
 但这套资产有一整层是**纯文件契约**：案例在哪一层、认哪条裁判、由哪些测试承载、宏文件在不在、

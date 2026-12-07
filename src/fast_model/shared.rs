@@ -45,7 +45,7 @@ pub fn aabb_apply_transform(aabb: &Aabb, t: &Transform) -> Aabb {
     transformed_aabb
 }
 
-/// OCC 把 `SpineArc` 扫掠成绕局部 +Z、从 +X 起扫的环扇；`inst_geo.aabb` 是这块
+/// `SpineArc` 扫掠成绕局部 +Z、从 +X 起扫的环扇；`inst_geo.aabb` 是这块
 /// 环扇的紧包围盒。把它当盒子做 8 角变换会把空对角算进世界 AABB——64° 墙的
 /// X 跨度能被撑到约 3 倍（AMS 1112 WALL 1：E3D 5815mm vs 8 角 18313mm）。
 /// `sweep_rad` 为 `Arc3D.angle`（弧度，正值）；`clockwise` 为扫掠符号。

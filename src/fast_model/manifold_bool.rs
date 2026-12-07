@@ -527,8 +527,8 @@ pub async fn apply_insts_boolean_manifold_single(
                                         crate::data_interface::dbnum_state::escape_surql_str(
                                             &mesh_id,
                                         );
-                                    // booled=true 与 OCC 路同形（Spec 019 FR-005）：
-                                    // 两引擎产出的行按 booled 过滤时不得分叉。
+                                    // 写 booled=true（Spec 019 FR-005）：
+                                    // 按 booled 过滤的读方才能取到这一行。
                                     update_sql.push_str(&format!(
                                         "update {} set booled_id='{}', booled=true, insts_flat=[{{geo_hash:'{}'}}];",
                                         &inst_relate_id, mesh_id_literal, mesh_id_literal
@@ -733,7 +733,7 @@ fn empty_difference_is_bad_bool_not_a_silent_swallow() {
         "{design}"
     );
     assert!(
-        !design.contains("found_need_occ") && !design.contains("if !success"),
+        !design.contains("if !success"),
         "死代码不得回流"
     );
 

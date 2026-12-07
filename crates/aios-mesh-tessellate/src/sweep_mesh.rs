@@ -148,7 +148,7 @@ fn spro_raw_loops(p: &SProfileData) -> anyhow::Result<Vec<RawLoop>> {
     if spans.len() < 3 {
         bail!("SPRO 截面展开倒角后只剩 {} 段", spans.len());
     }
-    // `plin_pos` 是截面原点相对轮廓坐标的偏移，与 OCC 路径同一符号（先平移后旋转）
+    // `plin_pos` 是截面原点相对轮廓坐标的偏移（先平移后旋转）
     Ok(vec![RawLoop {
         spans,
         offset: -p.plin_pos,
@@ -167,7 +167,7 @@ fn sann_raw_loops(p: &SannData) -> anyhow::Result<Vec<RawLoop>> {
     if width <= 0.0 {
         bail!("SANN 环宽 {width} 非正");
     }
-    // 与 OCC 路径同一偏移：先减 plin_pos，再加上截面原点 xy + dxy
+    // 偏移：先减 plin_pos，再加上截面原点 xy + dxy
     let offset = p.xy + p.dxy - p.plin_pos;
     let angle = (p.pangle as f64).abs().to_radians();
 
@@ -711,7 +711,7 @@ pub fn revolve_loops(
     finish(vertices, normals, indices)
 }
 
-/// 截面摆进 3D 的变换，逐行对应 `SweepSolid::gen_occ_spro_wire` / `gen_occ_sann_wire`
+/// 截面摆进 3D 的变换（SPRO / SANN 截面共用）
 fn placement(sweep: &SweepSolid) -> DMat4 {
     let plax = safe_dir(sweep.plax.as_dvec3(), DVec3::Y);
     let bangle = sweep.bangle.to_radians() as f64;
@@ -725,7 +725,7 @@ fn placement(sweep: &SweepSolid) -> DMat4 {
                 z_axis = -z_axis;
             }
             let beta = DQuat::from_axis_angle(z_axis, bangle);
-            // SANN 在弧脊上只把 PLAX 转到 Z，不走 pref_axis 那组基（与 OCC 路径一致）
+            // SANN 在弧脊上只把 PLAX 转到 Z，不走 pref_axis 那组基
             let rot = if matches!(sweep.profile, CateProfileParam::SANN(_)) {
                 DMat3::from_quat(DQuat::from_rotation_arc(plax, DVec3::Z))
             } else {
@@ -821,7 +821,7 @@ pub fn sweep_solid_mesh(sweep: &SweepSolid) -> anyhow::Result<PlantMesh> {
             if height <= POS_EPS {
                 bail!("放样段长度 {height} 不是正数");
             }
-            // 斜切端面变换沿用 aios-core 的 get_face_mat4：OCC 的 loft 用的就是它
+            // 斜切端面变换沿用 aios-core 的 get_face_mat4
             let btm = sweep.get_face_mat4(true);
             let top =
                 DMat4::from_translation(DVec3::Z * height as f64) * sweep.get_face_mat4(false);
@@ -1287,7 +1287,7 @@ mod tests {
     }
 
     /// `gen_unit_shape()` 把可复用的直线扫掠归一成「沿 +Z 长 10」，`get_trans()` 负责
-    /// 两台建体引擎（manifold 的本函数、历史上的 `gen_occ_shape`）一律沿 +Z 挤、只取
+    /// 建体（本函数）一律沿 +Z 挤、只取
     #[test]
     fn a_reused_unit_lands_where_the_direct_build_lands() {
         use aios_core::parsed_data::geo_params_data::PdmsGeoParam;
