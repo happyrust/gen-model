@@ -16,10 +16,10 @@ use crate::data_interface::increment_host::{
 use crate::data_interface::manual_update::{generate_unit_model, generation_root_lock};
 use crate::data_interface::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 use crate::data_interface::model_coverage::{
-    generation_root_cache_current, generation_roots_cache_current,
+    SessionRule, generation_root_cache_current, generation_roots_cache_current,
+    target_current_under,
 };
 use crate::data_interface::model_scope_regen;
-use crate::data_interface::room_read_through::SessionRule;
 use crate::data_interface::tidb_manager::AiosDBManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1325,7 +1325,7 @@ fn memory_root_current_on_thread(root: RefnoEnum, pinned_window: bool, rule: Ses
                 return true;
             }
             receipt.model_target.as_ref().is_some_and(|target| {
-                super::room_read_through::target_current_under(target, rule).unwrap_or_else(
+                target_current_under(target, rule).unwrap_or_else(
                     |error| {
                         // 核对不了（文件 stat 不到、会话解不出）按过期处理，但要说出来：此前这一句被吞成
                         // 「正在后台生成」，日志里一行不剩。
@@ -1374,7 +1374,12 @@ fn cached_commit_token(file: &std::path::Path) -> anyhow::Result<String> {
         .expect("commit token cache")
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(file.to_path_buf(), (stamp, token.clone()));
+    insert_bounded(
+        &mut cache,
+        file.to_path_buf(),
+        (stamp, token.clone()),
+        MAX_COMMIT_TOKENS,
+    );
     Ok(token)
 }
 
@@ -1411,18 +1416,33 @@ async fn cached_durable_renderable_count(root: RefnoEnum) -> anyhow::Result<usiz
     }
     let count =
         crate::fast_model::model_record_reader::durable_renderable_count(&SUL_DB, root).await?;
-    DURABLE_COUNTS
+    let mut cache = DURABLE_COUNTS
         .get()
         .expect("durable count cache")
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key, count);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    insert_bounded(&mut cache, key, count, MAX_DURABLE_COUNTS);
     Ok(count)
 }
 
 static DURABLE_COUNTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(u64, i32, i32, u64), usize>>,
 > = std::sync::OnceLock::new();
+
+const MAX_COMMIT_TOKENS: usize = 4096;
+const MAX_DURABLE_COUNTS: usize = 16384;
+
+fn insert_bounded<K: Eq + std::hash::Hash, V>(
+    cache: &mut std::collections::HashMap<K, V>,
+    key: K,
+    value: V,
+    limit: usize,
+) {
+    if !cache.contains_key(&key) && cache.len() >= limit {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
 
 fn memory_counts(roots: &[RefnoEnum]) -> InstanceCounts {
     let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
@@ -2418,5 +2438,15 @@ mod tests {
             !entry.contains("clear_model_scope("),
             "清理只在本体里、留痕落下之后: {entry}"
         );
+    }
+
+    #[test]
+    fn on_demand_static_caches_remain_bounded_at_limit() {
+        let mut cache = std::collections::HashMap::new();
+        for i in 0..8usize {
+            insert_bounded(&mut cache, i, i * 10, 4);
+        }
+        assert!(cache.len() <= 4);
+        assert_eq!(cache.get(&7), Some(&70));
     }
 }

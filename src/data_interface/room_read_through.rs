@@ -1,7 +1,7 @@
 //! Point room queries over the current projection, without stored room edges.
 use super::direct_tree::DirectTreeService;
+use crate::data_interface::model_coverage::target_current;
 use crate::fast_model::{
-    e3d_model_service::{ModelFileTarget, ModelTarget, model_file_identity_digest},
     model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno},
     room_model::MemoryRoomCalculator,
     room_resident,
@@ -34,32 +34,6 @@ fn require_stable(model: bool, source: bool, rooms: bool) -> anyhow::Result<()> 
 /// 界面只会停在「查询中」、最后变成「查询失败」。
 const LOOKUP_SERIAL_WAIT: Duration = Duration::from_secs(3);
 
-/// 回执里设计项 / 目录项的会话怎么对文件最新会话（ADR-089 D1 / D5）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SessionRule {
-    /// 回执会话 ≤ 文件最新即可：「落后」不是「过期」，中间的窗口有没有碰到这根由库级承诺回答
-    NotBehind,
-    /// 回执会话必须等于文件最新：没有库级承诺可听（读穿 / 只写内存形态下水位行不在或没盖到）时的退路，
-    Exact,
-}
-
-/// 目标里的一项对此刻的文件（纯判据，[`target_current`] 逐项调）：身份摘要相同（冻结锚，
-/// 任何窗口落地后每个未触根都被判过期、按需显示整根重算；E3D 每次登录给 DESI 写一个只有 DBMDAT 的会话，
-/// 让这件事天天发生（GitHub #65，夹具 8023 `db-20261024-211524-000008` 700→701 `advance=953`）。
-fn target_file_current(
-    file: &ModelFileTarget,
-    latest_sesno: u32,
-    identity_now: &str,
-    rule: SessionRule,
-) -> bool {
-    let session_ok = !file.session_tracked()
-        || match rule {
-            SessionRule::NotBehind => file.session <= latest_sesno,
-            SessionRule::Exact => file.session == latest_sesno,
-        };
-    session_ok && identity_now == file.digest
-}
-
 /// 没有生成根的元素的答复：字段与算得出的那一份同形，只是全部为空 / 未计算——前端按
 fn no_generation_root_reply(member: RefnoEnum) -> Value {
     json!({"refno": member.to_string(), "memberships": [],
@@ -67,66 +41,6 @@ fn no_generation_root_reply(member: RefnoEnum) -> Value {
         "model_epoch": Value::Null, "source_sesno": Value::Null,
         "room_definition_version": Value::Null, "published_version": Value::Null,
         "stale": Value::Null, "publication_status": "unsupported"})
-}
-
-// Reuse the generator's identity recipe; inspect only its recorded dependencies.
-pub(crate) fn target_current(target: &ModelTarget) -> anyhow::Result<bool> {
-    target_current_under(target, SessionRule::NotBehind)
-}
-
-/// [`target_current`] 的带规则版：读穿 / 只写内存形态没有库级承诺可听时传 [`SessionRule::Exact`]（ADR-089 D5）。
-pub(crate) fn target_current_under(
-    target: &ModelTarget,
-    rule: SessionRule,
-) -> anyhow::Result<bool> {
-    for file in std::iter::once(&target.design).chain(target.catalogue.iter()) {
-        let path = Path::new(&file.file);
-        let latest =
-            super::model_source::latest_source_version_of_file(file.dbnum, &file.db_type, path)?;
-        // 说清是哪一项、差在会话还是身份：此前这一句被 `unwrap_or(false)` 与「正在后台生成」
-        // 盖住，日志里没有一行说得出这根的模型为什么不算新。
-        let stale = |reason: String| {
-            println!(
-                "[模型目标核对] {} {} 已过期：{reason}（{}）",
-                file.db_type, file.dbnum, file.file
-            );
-            Ok(false)
-        };
-        if file.session_tracked() && file.session > latest.sesno {
-            // 回拨：文件被换回更早的世代。锚在这个会话上算不出来，先说清再返回。
-            return stale(format!(
-                "回执会话 {} 超前于文件最新 {}（文件被回拨）",
-                file.session, latest.sesno
-            ));
-        }
-        let identity = crate::data_interface::frozen_source::model_file_identity(
-            path,
-            file.session_tracked().then_some(file.session),
-        )?;
-        if !target_file_current(file, latest.sesno, &identity, rule) {
-            return stale(if file.session_tracked() && file.session != latest.sesno {
-                format!(
-                    "会话 {} → 文件最新 {}（没有库级承诺可听，按等值判）",
-                    file.session, latest.sesno
-                )
-            } else {
-                format!(
-                    "身份 {} → 现算 {identity}（换了文件或同号会话内容不同）",
-                    file.digest
-                )
-            });
-        }
-    }
-    let attlib = super::direct_store::DirectSchema::template_dir_from_env()?.join("attlib.dat");
-    let attlib_current = model_file_identity_digest(&attlib, 0)? == target.template_attlib_digest;
-    if !attlib_current {
-        println!(
-            "[模型目标核对] 模板 attlib.dat 已换版：记摘要 {}（{}）",
-            target.template_attlib_digest,
-            attlib.display()
-        );
-    }
-    Ok(attlib_current)
 }
 
 pub(crate) async fn lookup(
@@ -308,20 +222,6 @@ async fn lookup_scoped(
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// `target_current` 逐根跑（`on_demand_model::memory_root_current`），只为取一个
-    /// 模板目录就重载整套 schema 会把按需生成拖垮——`DbOption` 与 schema root 在一个
-    #[test]
-    fn identity_checks_do_not_reload_the_schema_for_a_template_path() {
-        let body = include_str!("room_read_through.rs")
-            .split_once("pub(crate) fn target_current(")
-            .expect("target_current exists")
-            .1
-            .split_once("pub(crate) async fn lookup(")
-            .expect("target_current end").0;
-        assert!(body.contains("template_dir_from_env()"), "{body}");
-        assert!(!body.contains("open_from_env()"), "{body}");
-    }
-
     /// `lookup_with_members` 的取件口径：问 BRAN 时它自己的直段（来源就是它）、阀门（子层）与阀门下的
     #[test]
     fn descendants_join_only_when_asked() {
@@ -353,91 +253,6 @@ mod tests {
         assert_eq!(picked(pipe, true), vec![bran, valve, valve_part, other]);
         assert_eq!(picked(bran, false), vec![bran]);
         assert_eq!(picked(pipe, false), Vec::<RefNo>::new());
-    }
-
-    /// 会话位 0 的项（字典库）只比身份；记了会话的项身份要对上、会话按规则对。AMS 的六本字典库文件最新
-    #[test]
-    fn dictionary_targets_are_judged_by_identity_alone() {
-        let file = |db_type: &str, session: u32, digest: &str| ModelFileTarget {
-            dbnum: 5100,
-            db_type: db_type.into(),
-            file: "acp5100".into(),
-            session,
-            digest: digest.into(),
-        };
-        let dict = file("DICT", 0, "d@0");
-        for rule in [SessionRule::NotBehind, SessionRule::Exact] {
-            assert!(target_file_current(&dict, 27, "d@0", rule), "字典库文件最新会话 27 ≠ 记的 0 不算过期");
-            assert!(!target_file_current(&dict, 27, "d@1", rule), "字典库换了文件 / 走了新会话才算过期");
-        }
-    }
-
-    #[test]
-    fn a_receipt_behind_the_file_is_stale_only_without_a_library_promise() {
-        let design = ModelFileTarget {
-            dbnum: 8000,
-            db_type: "DESI".into(),
-            file: "ams8000_0001".into(),
-            session: 11,
-            digest: "anchor@11".into(),
-        };
-        assert!(target_file_current(
-            &design,
-            11,
-            "anchor@11",
-            SessionRule::NotBehind
-        ));
-        assert!(target_file_current(
-            &design,
-            11,
-            "anchor@11",
-            SessionRule::Exact
-        ));
-        assert!(target_file_current(&design, 12, "anchor@11", SessionRule::NotBehind), "落后不是过期（登录写的会话）");
-        assert!(!target_file_current(&design, 12, "anchor@11", SessionRule::Exact), "没有库级承诺时落后就是过期");
-        for rule in [SessionRule::NotBehind, SessionRule::Exact] {
-            assert!(!target_file_current(&design, 10, "anchor@11", rule), "回执超前于文件（回拨）是过期");
-            assert!(!target_file_current(&design, 11, "anchor@11-replaced", rule), "同号会话换了文件是过期");
-            assert!(!target_file_current(&design, 12, "anchor@11-replaced", rule), "落后且换了文件是过期");
-        }
-    }
-
-    #[test]
-    fn library_file_identity_is_the_frozen_anchor_not_mtime() {
-        let source = include_str!("room_read_through.rs");
-        let current = source
-            .split_once("pub(crate) fn target_current_under(")
-            .expect("target_current_under exists")
-            .1
-            .split_once("pub(crate) async fn lookup(")
-            .expect("target_current_under end").0;
-        assert_eq!(
-            current.matches("model_file_identity_digest(").count(),
-            1,
-            "只有 attlib 那一处: {current}"
-        );
-        assert!(
-            current.contains("model_file_identity_digest(&attlib, 0)"),
-            "{current}"
-        );
-        assert!(
-            current.contains("frozen_source::model_file_identity("),
-            "{current}"
-        );
-        let predicate = source
-            .split_once("fn target_file_current(")
-            .expect("target_file_current exists")
-            .1
-            .split_once("pub(crate) fn target_current(")
-            .expect("target_file_current end").0;
-        assert!(
-            !predicate.contains("latest_sesno == file.session"),
-            "{predicate}"
-        );
-        assert!(
-            predicate.contains("SessionRule::NotBehind => file.session <= latest_sesno"),
-            "{predicate}"
-        );
     }
 
     #[test]

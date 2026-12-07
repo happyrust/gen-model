@@ -1792,7 +1792,7 @@ mod tests {
     fn the_catalogue_reconcile_refreshes_dependency_rows_after_scheduling_roots_and_exposes_it() {
         // 目录版本核对自 ADR-071 S4 起住在 `model_coverage.rs`（排的是带根名单的 ModelOnly 任务，
         // 不再写 pending 行）；启动那个出口自 S5a 起住在 `startup_reconcile.rs`。
-        let pending = include_str!("model_coverage.rs").replace("\r\n", "\n");
+        let pending = include_str!("model_coverage/reconcile.rs").replace("\r\n", "\n");
         let both = format!(
             "{pending}\n{}",
             include_str!("startup_reconcile.rs").replace("\r\n", "\n")
