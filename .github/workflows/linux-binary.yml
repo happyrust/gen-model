@@ -69,7 +69,7 @@ jobs:
             exit 1
           fi
           mkdir -p vendor
-          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core; do
+          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core e3d-draft; do
             git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
               "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
             echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short HEAD)"

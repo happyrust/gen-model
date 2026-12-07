@@ -60,7 +60,7 @@ jobs:
           fi
           git config --global url."https://x-access-token:${GH_PAT}@github.com/happyrust/".insteadOf "https://github.com/happyrust/"
           mkdir -p vendor
-          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core; do
+          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core e3d-draft; do
             git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
               "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
             echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short=12 HEAD)"
@@ -361,6 +361,11 @@ jobs:
           repository: happyrust/old-aios-core
           token: ${{ secrets.GH_PAT }}
           path: vendor/old-aios-core
+      - uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-draft
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-draft
 
       - name: Link vendor into gen-model/vendor/shared
         shell: pwsh

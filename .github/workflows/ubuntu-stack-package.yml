@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       vendor_ref:
-        description: '五个 vendor 仓统一使用的分支或提交'
+        description: '六个 vendor 仓统一使用的分支或提交'
         required: false
         default: 'main'
         type: string
@@ -76,7 +76,7 @@ jobs:
             exit 1
           fi
           mkdir -p vendor
-          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core; do
+          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core e3d-draft; do
             git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
               "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
             echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short HEAD)"

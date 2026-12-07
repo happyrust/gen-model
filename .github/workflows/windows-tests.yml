@@ -137,6 +137,12 @@ jobs:
           repository: happyrust/old-aios-core
           token: ${{ secrets.GH_PAT }}
           path: vendor/old-aios-core
+      - name: Check out vendor/e3d-draft
+        uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-draft
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-draft
 
       # 运行期/编译期路径（include_str!、测试 fixture、schema 目录）走仓内 vendor/shared——
       # 把兄弟 vendor/ 联接进去，和本地 vendor/shared junction 同形状。
@@ -515,6 +521,12 @@ jobs:
           repository: happyrust/old-aios-core
           token: ${{ secrets.GH_PAT }}
           path: vendor/old-aios-core
+      - name: Check out vendor/e3d-draft
+        uses: actions/checkout@v6
+        with:
+          repository: happyrust/e3d-draft
+          token: ${{ secrets.GH_PAT }}
+          path: vendor/e3d-draft
 
       # 同上一个 job：把兄弟 vendor/ 联接到仓内 vendor/shared。
       - name: Link vendor into gen-model/vendor/shared
