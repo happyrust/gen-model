@@ -186,7 +186,7 @@ pub fn resolved_members_with_rules(
     resolved_members_with_policy(store, parent, scope, crate::options::group_scosel())
 }
 
-pub(crate) fn resolved_members_with_policy(
+pub fn resolved_members_with_policy(
     store: &dyn TreeStore,
     parent: RefU64,
     scope: Option<&dyn ScoselScope>,
@@ -340,7 +340,7 @@ impl GroupIndex {
         Self::build_with_policy(store, worlds, scope, crate::options::group_scosel())
     }
 
-    pub(crate) fn build_with_policy(
+    pub fn build_with_policy(
         store: &dyn TreeStore,
         worlds: &[RefU64],
         scope: Option<&dyn ScoselScope>,

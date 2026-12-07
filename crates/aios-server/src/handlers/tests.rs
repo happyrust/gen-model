@@ -1120,13 +1120,12 @@ fn resolved_children_of_a_gpset_match_the_group_contract() {
 /// 与 `tree-children-resolved-gpset.json` 逐字相同，差异只在文件名与它背后的场景。
 #[test]
 fn resolved_children_with_the_switch_off_match_the_group_contract_word_for_word() {
-    use aios_database::data_interface::group_membership::{ resolved_members_on, resolved_members_with_rules, };
+    use aios_database::data_interface::group_membership::{ resolved_members_on, resolved_members_with_policy, };
     let r = RefU64::from_two_nums;
     let gpset = r(2, 11);
     let scope = group_contract_rule_scope();
     let body = {
-        let _off = aios_database::options::GroupScoselOverride::set(false);
-        let resolved = resolved_members_with_rules(&group_contract_rule_store(), gpset, Some(&scope)).unwrap();
+        let resolved = resolved_members_with_policy(&group_contract_rule_store(), gpset, Some(&scope), false).unwrap();
         assert_eq!(
             resolved,
             resolved_members_on(&group_contract_store(), gpset).unwrap(),
@@ -1157,14 +1156,11 @@ fn resolved_children_with_the_switch_off_match_the_group_contract_word_for_word(
 ///    只能是 `scosel_unsupported` / `scosel_eval_failed` 这两个之一。
 #[test]
 fn resolved_children_of_a_gpset_with_rules_match_the_group_contract() {
-    use aios_database::data_interface::group_membership::resolved_members_with_rules;
+    use aios_database::data_interface::group_membership::resolved_members_with_policy;
     let r = RefU64::from_two_nums;
     let gpset = r(2, 11);
     let scope = group_contract_rule_scope();
-    let resolved = {
-        let _on = aios_database::options::GroupScoselOverride::set(true);
-        resolved_members_with_rules(&group_contract_rule_store(), gpset, Some(&scope)).unwrap()
-    };
+    let resolved = resolved_members_with_policy(&group_contract_rule_store(), gpset, Some(&scope), true).unwrap();
     let rule_members: Vec<RefU64> = resolved
         .members
         .iter()
@@ -1285,8 +1281,13 @@ fn a_rule_member_reaches_the_response_with_all_three_keys() {
     let mut scope = FixtureScope::default();
     scope.texts.insert((desc_attribute_hash(), "AREA01PIPE".to_string()), [r(1, 3)].into_iter().collect());
     scope.nouns.insert(ZONE_HASH, [r(1, 3)].into_iter().collect());
-    let _on = aios_database::options::GroupScoselOverride::set(true);
-    let resolved = resolved_members_with_rules(&store, r(2, 11), Some(&scope)).unwrap();
+    let resolved = aios_database::data_interface::group_membership::resolved_members_with_policy(
+        &store,
+        r(2, 11),
+        Some(&scope),
+        true,
+    )
+    .unwrap();
     assert_eq!(resolved.members.len(), 1, "{:?}", resolved.members);
     assert!(resolved.members[0].is_rule(), "夹具只挂了规则，成员必须来自规则求值");
     assert!(resolved.unresolved.is_empty(), "{:?}", resolved.unresolved);
@@ -1386,8 +1387,7 @@ fn a_rule_hit_secondary_parent_sets_rule_and_keeps_via_null() {
     let mut scope = FixtureScope::default();
     scope.texts.insert((desc_attribute_hash(), "AREA01PIPE".to_string()), [r(1, 3)].into_iter().collect());
     scope.nouns.insert(ZONE_HASH, [r(1, 3)].into_iter().collect());
-    let _on = aios_database::options::GroupScoselOverride::set(true);
-    let index = GroupIndex::build_with_scope(&store, &[r(2, 1)], Some(&scope)).unwrap();
+    let index = GroupIndex::build_with_policy(&store, &[r(2, 1)], Some(&scope), true).unwrap();
     let chain: Vec<RefnoEnum> = [r(1, 4), r(1, 3)].into_iter().map(RefnoEnum::from).collect();
     let rows = tree_secondary_parents(
         &chain,

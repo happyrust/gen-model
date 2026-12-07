@@ -142,7 +142,6 @@ fn a_window_with_no_model_work_still_stamps_the_model_watermark() {
 
 #[test]
 fn room_membership_off_does_not_block_desi_model_settlement() {
-    let _off = crate::options::RoomMembershipOverride::set(false);
     assert!(batch_round_complete(Some(42), 42, ManualUpdateStatus::Success, &[]), "房间开关关闭不改变模型任务自己的完成判据");
     let production = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"))
         .split_once("\n#[cfg(test)]")

@@ -129,16 +129,6 @@ fn node_generate_data_ingest_is_off_unless_configured() {
     assert_eq!(DbOptionExtFields::default().node_generate_data_ingest, None);
 }
 
-#[test]
-fn node_generate_data_ingest_override_pins_both_directions() {
-    {
-        let _on = NodeGenerateDataIngestOverride::set(true);
-        assert!(node_generate_data_ingest());
-    }
-    let _off = NodeGenerateDataIngestOverride::set(false);
-    assert!(!node_generate_data_ingest());
-}
-
 /// 环境变量压过配置，两个方向都要能压——只认「设了就是开」的话，配置里
 #[test]
 fn the_startup_autorun_env_override_wins_in_both_directions() {
@@ -631,19 +621,6 @@ fn a_site_that_turned_rooms_off_is_named_and_runs_without_rooms() {
 }
 
 #[test]
-fn the_room_membership_override_pins_both_branches_and_releases() {
-    {
-        let _off = RoomMembershipOverride::set(false);
-        assert!(!room_membership());
-    }
-    {
-        let _on = RoomMembershipOverride::set(true);
-        assert!(room_membership());
-    }
-    assert_eq!(ROOM_MEMBERSHIP_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst), 0, "守卫落下后必须回到「按配置来」");
-}
-
-#[test]
 fn spatial_compute_is_always_on_and_retired_env_is_named_not_swallowed() {
     assert!(spatial_compute());
     assert_eq!(retired_spatial_compute_notice_for(None, true), None);
@@ -728,30 +705,9 @@ fn the_group_scosel_switch_is_on_by_default_unless_explicitly_closed() {
     // getter 本身在没有进程内覆盖、也没设环境变量时必须是开（DbOption.toml 写 true；
     // 缺文件时 `group_scosel` 是 None，同样走默认开）。
     // 「没有进程内覆盖」得自己保证：`handlers` / `group_membership` / `direct_tree` 里十几条用例会拿
-    let _nobody_overrides = GROUP_SCOSEL_OVERRIDE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if std::env::var(GROUP_SCOSEL_ENV).is_err() {
         assert!(group_scosel(), "没设环境变量时必须默认开（配置缺省、未写或写 true 都求值）");
     }
-}
-
-/// 不用 `std::env::set_var`：lib 测试是多线程进程，2024 edition 起它已是 unsafe，且会与
-/// 并发读环境变量的用例互相踩（`parse_bool_flag` 那组测试同样刻意不改进程环境）。
-#[test]
-fn the_group_scosel_override_pins_both_branches_and_releases() {
-    let at_rest = || {
-        let _nobody_overrides = GROUP_SCOSEL_OVERRIDE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        GROUP_SCOSEL_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst)
-    };
-    {
-        let _on = GroupScoselOverride::set(true);
-        assert!(group_scosel(), "守卫设开时取值函数必须回 true");
-    }
-    assert_eq!(at_rest(), 0, "守卫落下后必须回到「按配置来」，否则后续用例会读到一个假的开关值");
-    {
-        let _off = GroupScoselOverride::set(false);
-        assert!(!group_scosel(), "守卫设关时取值函数必须回 false");
-    }
-    assert_eq!(at_rest(), 0, "第二个守卫落下后同样必须归零");
 }
 
 /// VAL-WIRE-003 的配置文件那一半：仓库根 `DbOption.toml` 必须**生效地**写着 `group_scosel = true`。

@@ -3608,9 +3608,13 @@ fn set_rebuild_backoff(state: Option<RebuildBackoff>) {
 /// 并发的任务开工共用一把 [`refresh_lock`]：第二个到的等第一个重建完，再探一次 composite、多半直接
 /// `stage=refresh`（[`lifecycle_after_refresh_failure`]）；此前就没建成（启动 `Blocked`）而这次成了，
 pub(crate) async fn refresh_before_task() -> RoomReferenceRefresh {
+    refresh_before_task_with(crate::options::room_membership()).await
+}
+
+pub(crate) async fn refresh_before_task_with(room_membership: bool) -> RoomReferenceRefresh {
     // `Loading` = 启动段正在建：那份归启动段装，这里不抢着再建一份（任务本来也进不来——worker
     // 排在它之后；即时生成由 `require_room_resident_ready` 挡在门外）。
-    if !crate::options::room_membership()
+    if !room_membership
         || matches!(
             lifecycle(),
             ResidentLifecycle::Disabled { .. }

@@ -563,7 +563,7 @@ mod tests {
             "启动入口内部固定读缓存: {body}"
         );
         let refresh = resident
-            .split_once("pub(crate) async fn refresh_before_task(")
+            .split_once("pub(crate) async fn refresh_before_task_with(")
             .expect("开工前对齐")
             .1
             .split_once("\n}\n")

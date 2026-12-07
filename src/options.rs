@@ -1757,48 +1757,8 @@ pub fn enable_auto_initialize_new_dbnums() {
     let _ = AUTO_INITIALIZE_NEW_DBNUMS_CLI.set(true);
 }
 
-/// 单测里摁住 [`auto_initialize_new_dbnums`] 的进程内覆盖（0 = 按配置来）。
-/// 形状与理由同 [`RoomMembershipOverride`]：live 用例要在同一进程里先钉「缺省
-#[cfg(test)]
-static AUTO_INITIALIZE_NEW_DBNUMS_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-static AUTO_INITIALIZE_NEW_DBNUMS_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// 覆盖的作用域守卫：离开作用域即恢复「按配置来」，用例之间不会互相串。
-#[cfg(test)]
-pub(crate) struct AutoInitializeNewDbnumsOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl AutoInitializeNewDbnumsOverride {
-    pub(crate) fn set(on: bool) -> Self {
-        let lock = AUTO_INITIALIZE_NEW_DBNUMS_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        AUTO_INITIALIZE_NEW_DBNUMS_OVERRIDE
-            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for AutoInitializeNewDbnumsOverride {
-    fn drop(&mut self) {
-        AUTO_INITIALIZE_NEW_DBNUMS_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 /// Watch scope selects databases; it never enables cold initialization.
 pub fn auto_initialize_new_dbnums() -> bool {
-    #[cfg(test)]
-    match AUTO_INITIALIZE_NEW_DBNUMS_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     AUTO_INITIALIZE_NEW_DBNUMS_CLI
         .get()
         .copied()
@@ -1830,47 +1790,8 @@ fn effective_auto_initialize_new_dbnums(
 
 pub const NODE_GENERATE_DATA_INGEST_ENV: &str = "AIOS_NODE_GENERATE_DATA_INGEST";
 
-/// 单测里摁住 [`node_generate_data_ingest`] 的进程内覆盖（0 = 按配置来），形状与理由同
-/// [`AutoInitializeNewDbnumsOverride`]。
-#[cfg(test)]
-static NODE_GENERATE_DATA_INGEST_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-static NODE_GENERATE_DATA_INGEST_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-pub(crate) struct NodeGenerateDataIngestOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl NodeGenerateDataIngestOverride {
-    pub(crate) fn set(on: bool) -> Self {
-        let lock = NODE_GENERATE_DATA_INGEST_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        NODE_GENERATE_DATA_INGEST_OVERRIDE
-            .store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for NodeGenerateDataIngestOverride {
-    fn drop(&mut self) {
-        NODE_GENERATE_DATA_INGEST_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 /// 节点缺数据时能不能经人确认带出整库入库（Spec 041、ADR-103）。**环境变量 > 配置键 > 缺省关**。
 pub fn node_generate_data_ingest() -> bool {
-    #[cfg(test)]
-    match NODE_GENERATE_DATA_INGEST_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     effective_node_generate_data_ingest(
         load_ext_fields().node_generate_data_ingest,
         std::env::var(NODE_GENERATE_DATA_INGEST_ENV).ok().as_deref(),
@@ -2165,12 +2086,6 @@ pub const ROOM_MEMBERSHIP_ENV: &str = "AIOS_ROOM_MEMBERSHIP";
 /// 已退役：还认得出来（老配置不进「未知键」告警）、写了不生效，只在启动横幅点名（[`room_membership_notices`]）。
 /// 它们不是更早退役的 `room_incremental`（ADR-073 D7）：那个键门的「房间阶段」已经没了。
 pub fn room_membership() -> bool {
-    #[cfg(test)]
-    match ROOM_MEMBERSHIP_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     room_membership_capable()
 }
 
@@ -2319,8 +2234,7 @@ fn room_unavailable_reason_for(hierarchy: bool, site_rooms: bool) -> Option<Stri
 }
 
 /// [`room_membership`] 为 `false` 时给人看的那一句原因（`/health.features.room.reason`、整库房间重算跳过的
-/// 警告、`POST /rooms/rebuild` 的拒绝文案都用它）。单测用 [`RoomMembershipOverride`] 按关时编译期特性其实开着，
-/// 那时只给一句没有括号的通用说法。
+/// 警告、`POST /rooms/rebuild` 的拒绝文案都用它）。按配置关时或未编译特性时给出对应原因。
 pub fn room_membership_off_reason() -> String {
     match room_unavailable_reason_for(ROOM_HIERARCHY_COMPILED, room_enabled_configured()) {
         Some(reason) => format!("本进程算不了房间（{reason}，常驻房间模型不建）"),
@@ -2376,38 +2290,6 @@ fn room_membership_notices_for(
         ));
     }
     notices
-}
-
-/// 单测里把 [`room_membership`] 摁成某个取值的进程内覆盖（0 = 按配置来）。
-/// 形状与 [`RoomIncrementalOverride`] 同一套、理由同一条：两条分支都得有用例走到，而
-#[cfg(test)]
-static ROOM_MEMBERSHIP_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(test)]
-static ROOM_MEMBERSHIP_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// 覆盖的作用域守卫：离开作用域即恢复「按配置来」，用例之间不会互相串。
-#[cfg(test)]
-pub(crate) struct RoomMembershipOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl RoomMembershipOverride {
-    pub(crate) fn set(on: bool) -> Self {
-        let lock = ROOM_MEMBERSHIP_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ROOM_MEMBERSHIP_OVERRIDE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-#[cfg(test)]
-impl Drop for RoomMembershipOverride {
-    fn drop(&mut self) {
-        ROOM_MEMBERSHIP_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
 }
 
 /// 环境变量名：一次性覆盖 [`model_xgeometry_gate`]，不必改配置文件。
@@ -2652,43 +2534,10 @@ pub const GROUP_SCOSEL_ENV: &str = "AIOS_GROUP_SCOSEL";
 /// （契约快照 `tests/fixtures/group-contract/tree-children-resolved-gpset-switch-off.json` 钉住）。
 /// 环境变量压过配置，取值规则同 [`startup_autorun`]。
 pub fn group_scosel() -> bool {
-    match GROUP_SCOSEL_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
     effective_default_on_switch(
         load_ext_fields().group_scosel,
         std::env::var(GROUP_SCOSEL_ENV).ok().as_deref(),
     )
-}
-
-/// 单测里摁住 [`group_scosel`] 的进程内覆盖（0 = 按配置来）。形状与
-/// 在 2024 edition 起是 unsafe 的。
-#[doc(hidden)]
-static GROUP_SCOSEL_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-static GROUP_SCOSEL_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[doc(hidden)]
-pub struct GroupScoselOverride {
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-impl GroupScoselOverride {
-    pub fn set(on: bool) -> Self {
-        let lock = GROUP_SCOSEL_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        GROUP_SCOSEL_OVERRIDE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
-        Self { _lock: lock }
-    }
-}
-
-impl Drop for GroupScoselOverride {
-    fn drop(&mut self) {
-        GROUP_SCOSEL_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
 }
 
 /// 环境变量名：一次性关掉 [`model_element_cache`]，不必改配置文件。

@@ -3043,6 +3043,30 @@ impl AiosDBManager {
         file_latest_sesno: i32,
         previous_observed_sesno: i32,
     ) -> anyhow::Result<DiscoveryOutcome> {
+        self.discover_batch_on_with_auto_init(
+            db,
+            project,
+            path,
+            db_type,
+            db_num,
+            file_latest_sesno,
+            previous_observed_sesno,
+            crate::options::auto_initialize_new_dbnums(),
+        )
+        .await
+    }
+
+    async fn discover_batch_on_with_auto_init(
+        &self,
+        db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+        project: &str,
+        path: &std::path::Path,
+        db_type: &str,
+        db_num: u32,
+        file_latest_sesno: i32,
+        previous_observed_sesno: i32,
+        auto_initialize_new_dbnums: bool,
+    ) -> anyhow::Result<DiscoveryOutcome> {
         use crate::data_interface::dbnum_state;
 
         let file_name = path
@@ -3056,7 +3080,7 @@ impl AiosDBManager {
         if !automatic_discovery_admits(
             db_type,
             state.as_ref().is_some_and(|state| state.initialized),
-            crate::options::auto_initialize_new_dbnums(),
+            auto_initialize_new_dbnums,
             self.increment
                 .snapshot()
                 .iter()

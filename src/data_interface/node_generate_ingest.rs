@@ -774,7 +774,15 @@ pub(crate) async fn preflight<P: Probes>(target: &Target, evaluation: Evaluation
 /// 生成预检的「数据」一块（FR-030）。开关关、本形态不入库时什么都不查；查询失败报「没查成」，
 /// 不让预检本身失败。
 pub(crate) async fn precheck_block<P: Probes>(target: &Target, probes: &P) -> DataIngestBlock {
-    let (enabled, library) = checked(target, probes).await;
+    precheck_block_with_enabled(target, probes, crate::options::node_generate_data_ingest()).await
+}
+
+async fn precheck_block_with_enabled<P: Probes>(
+    target: &Target,
+    probes: &P,
+    enabled: bool,
+) -> DataIngestBlock {
+    let (enabled, library) = checked_with_enabled(target, probes, enabled).await;
     remember(target, "precheck", &library);
     DataIngestBlock { enabled, libraries: vec![library], }
 }
@@ -787,14 +795,37 @@ where
     E: FnOnce(u32) -> F,
     F: Future<Output = NodeEnqueueOutcome>,
 {
-    let (enabled, library) = checked(target, probes).await;
+    ingest_block_with_enabled(
+        target,
+        probes,
+        enqueue,
+        crate::options::node_generate_data_ingest(),
+    )
+    .await
+}
+
+async fn ingest_block_with_enabled<P, E, F>(
+    target: &Target,
+    probes: &P,
+    enqueue: E,
+    enabled: bool,
+) -> DataIngestBlock
+where
+    P: Probes,
+    E: FnOnce(u32) -> F,
+    F: Future<Output = NodeEnqueueOutcome>,
+{
+    let (enabled, library) = checked_with_enabled(target, probes, enabled).await;
     let library = place(target, library, probes, enqueue).await;
     remember(target, "ingest", &library);
     DataIngestBlock { enabled, libraries: vec![library], }
 }
 
-async fn checked<P: Probes>(target: &Target, probes: &P) -> (bool, LibraryReceipt) {
-    let enabled = crate::options::node_generate_data_ingest();
+async fn checked_with_enabled<P: Probes>(
+    target: &Target,
+    probes: &P,
+    enabled: bool,
+) -> (bool, LibraryReceipt) {
     let library = if !enabled {
         LibraryReceipt::disabled(target)
     } else if crate::options::data_face().is_read_through() {
@@ -1433,15 +1464,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_disabled_switch_asks_nothing() {
-        let _off = crate::options::NodeGenerateDataIngestOverride::set(false);
         let probes = FakeProbes::default();
-        let block = precheck_block(&target(92), &probes).await;
+        let block = precheck_block_with_enabled(&target(92), &probes, false).await;
         assert!(!block.enabled);
         assert_eq!(block.libraries.len(), 1);
         assert_eq!(block.libraries[0].verdict, VerdictKind::Disabled);
         assert_eq!(block.libraries[0].action, Action::NoAction);
         let calls = AtomicUsize::new(0);
-        let ingest = ingest_block(&target(92), &probes, fake_enqueue(&calls, placed(Placement::New, "db-new", &[]))).await;
+        let ingest = ingest_block_with_enabled(
+            &target(92),
+            &probes,
+            fake_enqueue(&calls, placed(Placement::New, "db-new", &[])),
+            false,
+        )
+        .await;
         assert_eq!(ingest.libraries[0].verdict, VerdictKind::Disabled);
         assert_eq!(calls.load(Ordering::SeqCst), 0, "开关关着不入队");
         assert!(probes.calls().is_empty(), "开关关着什么都不查");

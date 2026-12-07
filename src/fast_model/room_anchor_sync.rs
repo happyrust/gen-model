@@ -577,7 +577,7 @@ mod tests {
     fn refresh_before_task_self_heals_unsynced_room_anchors_on_unchanged_path() {
         let source = include_str!("room_resident.rs").replace("\r\n", "\n");
         let body = source
-            .split_once("pub(crate) async fn refresh_before_task(")
+            .split_once("pub(crate) async fn refresh_before_task_with(")
             .expect("refresh_before_task")
             .1
             .split_once("\n}\n")

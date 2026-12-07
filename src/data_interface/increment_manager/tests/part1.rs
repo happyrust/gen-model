@@ -828,11 +828,9 @@ fn unchanged_state_predicates_detect_mtime_only_touches() {
     assert!(!super::super::is_unchanged_caught_up_desi_state(&desi_state, "AvevaMarineSample", &desi_path, "DESI", 2048, 42));
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn discovery_admits_never_initialized_meta_libraries_while_the_gate_is_closed() {
     use crate::data_interface::increment_host::DataPhase;
-    let _gate_closed = crate::options::AutoInitializeNewDbnumsOverride::set(false);
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("meta_admission_test").await.unwrap();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -846,7 +844,16 @@ async fn discovery_admits_never_initialized_meta_libraries_while_the_gate_is_clo
     ] {
         let path = write_synthetic_sweep_db(&ams_dir, name, dbnum, db_type, 10, 0);
         let outcome = mgr
-            .discover_batch_on(&db, "AvevaMarineSample", &path, db_type, dbnum, 10, 0)
+            .discover_batch_on_with_auto_init(
+                &db,
+                "AvevaMarineSample",
+                &path,
+                db_type,
+                dbnum,
+                10,
+                0,
+                false,
+            )
             .await
             .unwrap_or_else(|error| panic!("{db_type} dbnum={dbnum}: {error:#}"));
         match (outcome, meta) {

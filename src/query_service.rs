@@ -453,6 +453,16 @@ impl QueryService {
         if !crate::options::room_membership() {
             return Ok((Value::Null, Value::Null, "disabled"));
         }
+        Self::room_derivation_status_with(dbnum, true).await
+    }
+
+    async fn room_derivation_status_with(
+        dbnum: u32,
+        room_membership: bool,
+    ) -> Result<(Value, Value, &'static str), QueryError> {
+        if !room_membership {
+            return Ok((Value::Null, Value::Null, "disabled"));
+        }
         Self::published_derivation_status(Some(dbnum)).await
     }
 
@@ -1315,8 +1325,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_room_status_has_no_fake_published_version() {
-        let _off = crate::options::RoomMembershipOverride::set(false);
-        let (version, stale, status) = QueryService::room_derivation_status(7997)
+        let (version, stale, status) = QueryService::room_derivation_status_with(7997, false)
             .await
             .expect("disabled status");
         assert_eq!(version, Value::Null);

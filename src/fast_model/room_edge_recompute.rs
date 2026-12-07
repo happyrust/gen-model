@@ -24,7 +24,13 @@ use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, p
 /// [`current_for_calculation`]: crate::fast_model::room_resident::current_for_calculation
 pub fn frozen_room_calculator()
 -> anyhow::Result<Option<crate::fast_model::room_model::MemoryRoomCalculator>> {
-    if !crate::options::room_membership() {
+    frozen_room_calculator_with(crate::options::room_membership())
+}
+
+pub(crate) fn frozen_room_calculator_with(
+    room_membership: bool,
+) -> anyhow::Result<Option<crate::fast_model::room_model::MemoryRoomCalculator>> {
+    if !room_membership {
         return Ok(None);
     }
     let model = crate::fast_model::room_resident::current_for_calculation()?;

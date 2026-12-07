@@ -1287,8 +1287,7 @@ async fn without_a_room_calculator_the_root_still_lands_and_writes_no_edges() {
 
 #[test]
 fn disabling_room_membership_freezes_no_calculator_without_error() {
-    let _off = crate::options::RoomMembershipOverride::set(false);
-    assert!(matches!(frozen_room_calculator(), Ok(None)));
+    assert!(matches!(frozen_room_calculator_with(false), Ok(None)));
 }
 
 /// 这里用 mem 库走生产的房间开关、逐根持久化和 TaskEnd 收尾三段；重开后的第二次
@@ -1316,10 +1315,8 @@ async fn room_off_keeps_model_settlement_and_an_explicit_rebuild_after_reenable_
     ))
     .await.expect("seed watermarks").check().expect("seed watermark statement");
     let store = room_store(vec![root_commit(ROOM_ROOT_A, vec![room_record(ROOM_ROOT_A, 100., 200.)])]);
-    let disabled_rooms = {
-        let _off = crate::options::RoomMembershipOverride::set(false);
-        frozen_room_calculator().expect("disabled membership is not a model error")
-    };
+    let disabled_rooms =
+        frozen_room_calculator_with(false).expect("disabled membership is not a model error");
     assert!(disabled_rooms.is_none());
     let without_rooms = persist_roots_batched(
         PersistTarget::new(&db, PersistMedium::Mem),
@@ -1353,10 +1350,6 @@ async fn room_off_keeps_model_settlement_and_an_explicit_rebuild_after_reenable_
     assert_eq!(count_record(&db, "inst_relate", "24383_10").await, 1);
     assert!(room_edges(&db).await.is_empty());
     assert_eq!(publication_status_of(&store, ROOM_ROOT_A).await, "ready");
-    {
-        let _on = crate::options::RoomMembershipOverride::set(true);
-        assert!(crate::options::room_membership());
-    }
     let retried = persist_roots_batched(
         PersistTarget::new(&db, PersistMedium::Mem),
         &store,

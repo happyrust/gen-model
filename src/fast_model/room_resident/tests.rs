@@ -327,10 +327,9 @@ async fn forgetting_all_rooms_drops_both_forms_both_generations_the_meshes_and_t
 #[tokio::test]
 async fn a_refresh_waiting_for_the_lock_steps_aside_once_reinitialize_holds_the_gate() {
     let scope = TestLifecycleScope::enter();
-    let _on = crate::options::RoomMembershipOverride::set(true);
     scope.set(ResidentLifecycle::Ready { generation: "g1".into(), completed_at: String::new(), });
     let held = hold_refresh_lock().await;
-    let mut refresh = Box::pin(refresh_before_task());
+    let mut refresh = Box::pin(refresh_before_task_with(true));
     let first = std::future::poll_fn(|cx| std::task::Poll::Ready(refresh.as_mut().poll(cx))).await;
     assert!(first.is_pending(), "control: 过了入口检查（房间开关开着、状态就绪、有 resident 体制），停在等锁上: {first:?}");
     let reinitializing = ResidentLifecycle::Loading { phase: "clear".into(), started_at: "fixture".into(), };
@@ -345,7 +344,7 @@ async fn a_refresh_waiting_for_the_lock_steps_aside_once_reinitialize_holds_the_
 fn the_task_start_refresh_rechecks_loading_between_the_lock_and_the_probe() {
     let source = include_str!("../room_resident.rs").replace("\r\n", "\n");
     let body = source
-        .split_once("pub(crate) async fn refresh_before_task(")
+        .split_once("pub(crate) async fn refresh_before_task_with(")
         .expect("开工前对齐")
         .1
         .split_once("\n}\n")
@@ -858,7 +857,7 @@ fn the_task_start_refresh_reuses_the_install_diff_instead_of_computing_it_twice(
             .expect("函数总有结尾");
         &body[..end]
     }
-    let refresh = function_body(source, "pub(crate) async fn refresh_before_task(");
+    let refresh = function_body(source, "pub(crate) async fn refresh_before_task_with(");
     assert!(!refresh.contains("TopologyDiff::between("), "开工前对齐不自己再算一遍在册视图之差: {refresh}");
     assert!(refresh.contains("let diff = outcome.diff;"), "用 install() 顺手算的那一份: {refresh}");
     for installer in [
@@ -1010,7 +1009,7 @@ fn the_task_start_refresh_is_never_called_under_the_spatial_serial_lock() {
         "开工前对齐的生产调用点变了：新调用点先确认它（与它的调用方）不在 lock_spatial_serial 之内，再进这张表"
     );
     let own = production_part(include_str!("../room_resident.rs"));
-    let refresh_at = own.find("pub(crate) async fn refresh_before_task(").expect("开工前对齐");
+    let refresh_at = own.find("pub(crate) async fn refresh_before_task_with(").expect("开工前对齐");
     let (_, refresh) = enclosing_fn(own, refresh_at + "pub(crate) async fn ".len());
     assert!(
         refresh.contains("initialize_file_backed_at_startup(")
@@ -1086,7 +1085,7 @@ fn the_task_start_refresh_backs_off_before_rebuilding_and_settles_the_ledger_on_
     let source = include_str!("../room_resident.rs")
         .split_once("\n#[cfg(test)]")
         .expect("production code precedes the test modules").0;
-    let refresh = source.split_once("pub(crate) async fn refresh_before_task(").expect("函数头").1;
+    let refresh = source.split_once("pub(crate) async fn refresh_before_task_with(").expect("函数头").1;
     let end = refresh
         .find("\n}\r\n")
         .or_else(|| refresh.find("\n}\n"))
