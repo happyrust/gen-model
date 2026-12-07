@@ -626,7 +626,6 @@ persist 从 ~20 s 降到 ~2.6 s；但设计库几乎全是新建，收益 <stron
 debug 150 s、release 1.6 s，<strong>差 93 倍</strong>。用默认 debug 跑埋点会得出「解析才是瓶颈」的错误结论。</div>
 
 <pre><code><span class="tok-c"># 环境</span>
-$env:PATH = <span class="tok-s">"D:\Rust\target\debug;$env:PATH"</span>
 $env:AIOS_FOLD_TEST_FILE = <span class="tok-s">"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\amssys"</span>
 
 <span class="tok-c"># 窗口成分 / 重复度分布 / 折叠收益估算（只读，不连库）</span>

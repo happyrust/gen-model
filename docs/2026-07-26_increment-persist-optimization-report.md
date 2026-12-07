@@ -150,7 +150,6 @@ mark_failed 哪个」的定位能力没有丢失。`target_refno` 解析失败�
 ## 可复现命令
 
 ```powershell
-$env:PATH = "D:\Rust\target\debug;$env:PATH"
 $env:AIOS_FOLD_TEST_FILE = "D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\amssys"
 
 # 窗口规模 / 重复度分布 / 收益估算（只读，不连库）

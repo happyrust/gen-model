@@ -7015,33 +7015,6 @@ T4（S8 房间内联）按开工单 `docs/plans/2026-09-09-t4-room-into-task-wor
   （开关 `model_transform_cheap_path` 默认关）。未起服务；规划器级端到端留给 B7 的 `mem://` 夹具。
   落地 20:34–22:39（会话 fable-5-1-64，差异 22:39 被接受）；接班会话 23:03 核对、跑全量并补本条记录。
 
-### `occ_generate.rs` 改名 `mesh_generate.rs`，三个零引用结构体删除，四处指错文件的注释归位
-
-这个文件里的形状生成早已只剩 manifold 一台引擎，`gen_inst_meshes` 开头也这样写着，
-名字却还指着一台仓里已经没有的引擎。
-
-- **改名**：`src/fast_model/occ_generate.rs` → `mesh_generate.rs`（`legacy_model` feature 后面那台旧生成器，
-  `git mv`，97% 相似度）。跟着改的有 `mod.rs` 的模块声明、`gen_model.rs` 4 处 use、本文件 7 处
-  `include_str!` 自指断言（文件名写错当场 panic，这一组绿了就是改名对上了的证据）、`concurrency.rs` 里
-  `the_retired_future_wide_gate_gains_no_new_call_sites` 的文件名清单。
-- **守卫脚本**：`check-production-no-legacy.ps1` 的禁词换成 `fast_model::mesh_generate`——**不能只删不补**：
-  原有的 `fast_model::legacy` 分支盖得住 `legacy_*` 那类命名，盖不住 `mesh_generate`，少这一条，生产目录里
-  再引旧生成器就没人拦。
-- **死代码**：`OccGeoTransQuery`（全仓零引用，在用的是 `manifold_types.rs` 的 `ManiGeoTransQuery`）、`GeoParam`
-  （在用的是同文件 `QueryGeoParam`）、`ParamNegInfo`（唯一用处就是 `OccGeoTransQuery.neg_ts`）三个结构体连同
-  随之失效的 `Transform` import 一并删除。三个都不报 dead_code——`ParamNegInfo` 是 `pub`，逃过了 lint，
-  只靠编译器扫不出来。
-- **四处指错地方的注释**：`options.rs` 与 `spatial_state.rs`（两处）说的「`occ_generate` 直写分支 / 锁序源码钉」
-  实际已随函数体搬到 `aabb_refresh.rs`，机械改名只会把错指针换个新名字接着骗人，改成指 `aabb_refresh`；
-  `main.rs` 引的线程名改成现行的 `gensec-spro-regression`。
-- **文档**：ADR / specs / plans / issues / 上下文 / teach 共 81 处引用同步改名（`docs/evidence/` 里那几处在
-  工作区已是待删状态，没动）。
-- 验证：`--features legacy_model` 下 `fast_model::mesh_generate` 10 passed / 1 ignored、`fast_model::concurrency`
-  16 passed、`fast_model::aabb_` 33 passed / 3 ignored；默认 feature（不带 `legacy_model`）下并发闸清单测试
-  passed；`check-production-no-legacy.ps1` → `PRODUCTION_LEGACY_SCAN_OK`。**未 live**：改名与删死代码不触及运行期行为。
-- 有意没做：`main.rs` / `options.rs` / `pdms_inst.rs` 里那 5 行注释改动没进本笔 commit（`f4e124f1`）——它们纯注释，
-  却埋在另一路会话正在改的同一批文件里，留在工作区等对方收工再提；HEAD 里因此还剩 5 行 `occ_generate` 注释。
-
 ### 目录前移的数据面那一半：目录版本核对排完根之后，已入库依赖行（`pe.dependency = true` 与其 `ref_rev`）也随目录前移（A3）
 
 12:41 那份 external 增量分析的 A3，重构计划 §7.1 明写「本计划不接管、别丢」，用户 20:0x 拍板修。**问题**：H1 接的是
@@ -9806,13 +9779,13 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
 ### 修复
 
 - **`aabb_tree` 树写点白名单跟上 `aabb_refresh.rs` 的搬家。** AABB 直写刷新
-  （`update_inst_relate_aabbs_by_refnos*`）已从 `occ_generate.rs` 搬到 `fast_model/aabb_refresh.rs`
+  （`update_inst_relate_aabbs_by_refnos*`）已从 `mesh_generate.rs` 搬到 `fast_model/aabb_refresh.rs`
   （旧生成器退到 `legacy_model` feature 后面），可 `tree_write_sites_stay_on_the_audited_whitelist`
-  的白名单仍写着 `occ_generate.rs`、源码钉也还留在那边——新文件写树却没登记，门红得正确。
+  的白名单仍写着 `mesh_generate.rs`、源码钉也还留在那边——新文件写树却没登记，门红得正确。
   白名单条目换成 `aabb_refresh.rs`，`aabb_write_order_tests` 那组源码钉（记录先于指针、锁跨
   判定→事务→同步、串行锁先于树锁、每次变化同事务 bump epoch、崩溃注入点位置）连同
   `aabb_change_tests` / `flexible_geometry_deserialize_tests` / live 用例一起搬进 `aabb_refresh.rs`，
-  钉的边界改为「函数签名起到紧随其后的 `tree_box_changed`」；`occ_generate.rs` 里只留
+  钉的边界改为「函数签名起到紧随其后的 `tree_box_changed`」；`mesh_generate.rs` 里只留
   生成器自己的钉，边界改成 `pub(crate) use super::aabb_refresh::*;` 那条 re-export 接缝。
 
 ## 2026-08-30
@@ -10430,7 +10403,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   两路径共用性测试同步加严。
 
 - **模型生成的三处小收口**：根级失败摘要（「N model root(s) failed: 前三条」）三处
-  拷贝合并为 `occ_generate::summarize_root_failures`；按需 ensure 在没有在飞重建时
+  拷贝合并为 `mesh_generate::summarize_root_failures`；按需 ensure 在没有在飞重建时
   不再为 `reject_ensure_during_rebuild` 多付一次数据库往返；adaptive 并发额度裁决
   抽成纯函数 `next_effective` 并把原来只断算术常量的测试换成对裁决本体的六条断言
   （压力减半有下限、进展加一有封顶、空窗不抖动、压力优先于进展）。
@@ -11157,7 +11130,7 @@ D1–D7 全按推荐项）。plant3d-web 要把模型树与三维显示的数据
   （mem 实测确认 `<->` 一次删掉两个方向）。
 
   两处**刻意没动**：`l3_suite` 快照里的 `geo_relate WHERE in IN [pe:..]` 传的是
-  `pe:` 键，而全仓每个 `geo_relate` 写口（`pdms_inst`、`occ_generate`、
+  `pe:` 键，而全仓每个 `geo_relate` 写口（`pdms_inst`、`mesh_generate`、
   `manifold_bool`、`increment_manager`）的 `in` 都是 `inst_info:`，照此它应当恒空，
   可 m1 的 I-3 断言又要求它恰好是 5——两者不可能同时成立，得连断言一起判，不是性能
   收口该顺手改的；`staged_regen_e2e` 与 `Run-RoomE3DE2E.ps1` 的 `WHERE in = X OR
