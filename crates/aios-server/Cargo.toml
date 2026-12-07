@@ -57,6 +57,7 @@ url = { workspace = true }
 urlencoding = "2.1.3"
 
 [dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
 e3d-attlib = { path = "../../../vendor/e3d-attlib" }
 parry3d = { workspace = true } # forge-unused: ignore
 reqwest = { workspace = true }

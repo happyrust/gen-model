@@ -19,4 +19,5 @@ surrealdb = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
 surrealdb = { workspace = true, features = ["kv-mem"] }

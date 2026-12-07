@@ -16,4 +16,6 @@ parry3d = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
+aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
 serde_json = { workspace = true }

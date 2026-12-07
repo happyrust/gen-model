@@ -19,3 +19,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 surrealdb = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
+aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
