@@ -6,10 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::e3d_direct::cata_cascade_window::CatalogueWindowReportExt;
-use crate::data_interface::increment_host::{
-    BatchIntent, DataPhase, DiscoveredBatch, IncrementHost, RegenRoot, WATCH_CONFIG_KEY,
-    WATCH_SWITCH,
-};
+use crate::data_interface::increment_host::{IncrementHost, WATCH_CONFIG_KEY, WATCH_SWITCH};
+use aios_increment::{BatchIntent, DataPhase, DiscoveredBatch, RegenRoot};
 use crate::model_domain::reverse_reference::CatalogueCascadeReportExt;
 use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;

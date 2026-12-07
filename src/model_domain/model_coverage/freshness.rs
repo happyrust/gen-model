@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use crate::data_interface::increment_host::DataPhase;
+use aios_increment::DataPhase;
 use crate::fast_model::e3d_model_service::{
     ModelFileTarget, ModelTarget, model_file_identity_digest,
 };

@@ -13,7 +13,8 @@ use e3d_io::refno::RefNo;
 use serde::Deserialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::increment_host::{DataPhase, DiscoveredBatch, IncrementHost, RegenRoot, BatchIntent};
+use crate::data_interface::increment_host::IncrementHost;
+use aios_increment::{BatchIntent, DataPhase, DiscoveredBatch, RegenRoot};
 use crate::model_domain::generation_root::{GenerationRoot, refno_to_e3d};
 use crate::e3d_direct::model_source::SourceVersion;
 use crate::model_domain::structural_connection::roots_on_owner_chain;
