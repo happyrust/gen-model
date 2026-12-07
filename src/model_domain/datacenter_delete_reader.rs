@@ -19,8 +19,12 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::increment_pipeline::DATACENTER_DELETE;
 use crate::fast_model::name_diff::NameRules;
+
+/// 交付删除记录表（plan `docs/plans/2026-09-22-datacenter-delete-records-dev-plan.md` D1）：
+/// 交付单元被删 / 改位号时，记「这个 refno 曾发生过删除或改名事件」。
+/// 主键只取 refno 值：`datacenter_delete:⟨ref0_ref1⟩`；`INSERT IGNORE` 让首次事件赢，
+pub(crate) const DATACENTER_DELETE: &str = "datacenter_delete";
 
 /// `limit` 缺省。
 pub const DEFAULT_LIMIT: usize = 500;

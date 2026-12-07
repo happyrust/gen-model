@@ -24,10 +24,7 @@ use aios_e3d_record::frozen_source::FrozenSource;
 use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 
 const DATACENTER_VERSION: &str = "datacenter_version";
-/// 交付删除记录表（plan `docs/plans/2026-09-22-datacenter-delete-records-dev-plan.md` D1）：
-/// 交付单元被删 / 改位号时，记「这个 refno 曾发生过删除或改名事件」。
-/// 主键只取 refno 值：`datacenter_delete:⟨ref0_ref1⟩`；`INSERT IGNORE` 让首次事件赢，
-pub(crate) const DATACENTER_DELETE: &str = "datacenter_delete";
+pub(crate) use crate::model_domain::datacenter_delete_reader::DATACENTER_DELETE;
 
 /// datacenter 上溯用的 `pe` 行视图：noun / owner / name。overlay（本窗净态）与持久层
 /// 窗口前态都渲成这一形状，`effective_view` 逐字段 overlay 优先合成。
