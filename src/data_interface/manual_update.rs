@@ -31,7 +31,7 @@ use crate::data_interface::increment_host::{
 };
 use crate::data_interface::batch_worker::TaskEnv;
 use crate::data_interface::dbnum_state::{
-    DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
+    self, DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
 use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
@@ -1063,7 +1063,7 @@ impl AiosDBManager {
             .await;
         let mut outcomes = Vec::new();
         for cand in sys_metadata_candidates(candidates.values().flatten()) {
-            let applied = DbnumState::applied_sesno(cand.db_num).await?;
+            let applied = dbnum_state::applied_sesno(cand.db_num).await?;
             if applied > 0 {
                 outcomes.push(SysMetadataBaseline {
                     dbnum: cand.db_num,
@@ -1213,7 +1213,7 @@ impl AiosDBManager {
             ),
         }
 
-        let applied_sesno = DbnumState::applied_sesno_on(env.db, dbnum).await?;
+        let applied_sesno = dbnum_state::applied_sesno_on(env.db, dbnum).await?;
         let (mut count, root_count) = baseline_counts_on(env.db, dbnum).await?;
         if baseline_has_uncommitted_rows(count, applied_sesno) {
             // 半截基线只有一种清法（ADR-071 S5，d-300）：没有「预备中的初始化 run」可认领它。
@@ -1308,7 +1308,7 @@ impl AiosDBManager {
         let observed_dbnums = by_dbnum.keys().copied().collect::<HashSet<_>>();
 
         let mut dbnums = Vec::new();
-        match DbnumState::list_registered().await {
+        match dbnum_state::list_registered().await {
             Ok(states) => {
                 let project_prefix = format!(
                     "{}\\",
@@ -1440,7 +1440,7 @@ impl AiosDBManager {
                 &mut duplicate_paths,
             )
             .await;
-        let registered = DbnumState::list_registered().await?;
+        let registered = dbnum_state::list_registered().await?;
         let registered_dbnums: HashSet<u32> = registered.iter().map(|s| s.dbnum).collect();
         // durable 侧的房间就绪承诺（ADR-073 D14）与盖章之后按另一代写过根的那一格（F3 落库）：与两枚水位同一行读回，
         // 逐行贴在下面。
@@ -2207,7 +2207,7 @@ impl AiosDBManager {
             if let Some(paths) = duplicate_paths.get(&cand.db_num) {
                 if reported.insert(cand.db_num) {
                     if let Err(error) =
-                        DbnumState::block_duplicate_file_identity(cand.db_num, project).await
+                        dbnum_state::block_duplicate_file_identity(cand.db_num, project).await
                     {
                         warnings.push(format!(
                             "dbnum={}: 范围外 CATA 重复身份阻断落库失败: {error:#}",
@@ -2260,7 +2260,7 @@ impl AiosDBManager {
         cand: &FileCandidate,
         warnings: &mut Vec<String>,
     ) -> anyhow::Result<Option<DbnumPreview>> {
-        // 裁决在落库之前，且落库口径由裁决决定（`DbnumState::record_observation`）。
+        // 裁决在落库之前，且落库口径由裁决决定（`dbnum_state::record_observation`）。
         // 这里过去无条件 `record_scan`，而它按 dbnum 覆盖 `db_type` / `file_path`
         // ——正是判据本身。于是点一次预览就把 `TypeChanged` 的证据抹掉了，连自动
         let obs = FileObservation {
@@ -2273,10 +2273,10 @@ impl AiosDBManager {
             file_latest_sesno: cand.file_latest_sesno,
             file_modified_at: cand.file_modified_at.clone(),
         };
-        let verdict = DbnumState::classify_scan(&obs).await?;
+        let verdict = dbnum_state::classify_scan(&obs).await?;
         let applied = verdict.applied_sesno();
         // 预览唯一的写操作，且永不推进 applied_sesno。
-        if let Err(e) = DbnumState::record_observation(&obs, &verdict).await {
+        if let Err(e) = dbnum_state::record_observation(&obs, &verdict).await {
             return Err(anyhow::anyhow!("记录扫描观察失败: {e}"));
         }
 
@@ -2687,7 +2687,7 @@ impl AiosDBManager {
                 file_latest_sesno: cand.file_latest_sesno,
                 file_modified_at: cand.file_modified_at.clone(),
             };
-            let verdict = match DbnumState::classify_scan(&obs).await {
+            let verdict = match dbnum_state::classify_scan(&obs).await {
                 Ok(verdict) => verdict,
                 Err(error) => {
                     receipt
@@ -2713,7 +2713,7 @@ impl AiosDBManager {
             };
             // `merged_sesnos` 的基线在 record_observation 覆盖它之前冻结，随队列行
             let previous_observed_sesno = verdict.previous_file_latest_sesno();
-            if let Err(error) = DbnumState::record_observation(&obs, &verdict).await {
+            if let Err(error) = dbnum_state::record_observation(&obs, &verdict).await {
                 receipt
                     .warnings
                     .push(format!("dbnum={dbnum}: 记录扫描观察失败: {error:#}"));
@@ -2967,7 +2967,7 @@ impl AiosDBManager {
         only_dbnums: Option<&std::collections::BTreeSet<u32>>,
     ) -> anyhow::Result<Vec<StartupRoomQueued>> {
         use anyhow::Context as _;
-        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::data_interface::dbnum_state;
         use crate::data_interface::frozen_source::FrozenSource;
 
         let room_dbnums = model.room_dbnums();
@@ -3051,7 +3051,7 @@ impl AiosDBManager {
                 source.db_type().to_owned()
             };
 
-            let state = DbnumState::read(dbnum)
+            let state = dbnum_state::read(dbnum)
                 .await
                 .with_context(|| format!("dbnum={dbnum} 读取应用水位失败"))?;
             let initialized = state.as_ref().is_some_and(|s| s.initialized);
@@ -3279,7 +3279,7 @@ impl AiosDBManager {
 
         // 执行侧的复核：入队与执行之间隔着一整个队列，期间文件可能被换掉。判据与
         Self::stage(dbnum, "identity_check", "复核文件身份与水位");
-        let verdict = match DbnumState::classify_scan_on(env.db, &obs).await {
+        let verdict = match dbnum_state::classify_scan_on(env.db, &obs).await {
             Ok(verdict) => verdict,
             Err(error) => {
                 return (
@@ -3307,7 +3307,7 @@ impl AiosDBManager {
             }
         };
         println!("dbnum={dbnum} 阶段完成: 文件身份复核");
-        if let Err(e) = DbnumState::record_observation_on(env.db, &obs, &verdict).await {
+        if let Err(e) = dbnum_state::record_observation_on(env.db, &obs, &verdict).await {
             warnings.push(format!("dbnum={dbnum}: 记录扫描观察失败: {e}"));
         }
         let mut applied = verdict.applied_sesno();

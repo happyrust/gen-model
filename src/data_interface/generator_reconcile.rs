@@ -14,7 +14,7 @@ use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
 
-use crate::data_interface::dbnum_state::DbnumState;
+use crate::data_interface::dbnum_state::{self, DbnumState};
 use crate::data_interface::startup_reconcile::StartupModelRecoveryPlan;
 
 /// 本进程的生成器指纹（`fast_model::generator_identity`）。
@@ -171,7 +171,7 @@ pub async fn reconcile_generator_now(
         enabled,
         ..Default::default()
     };
-    let registered = match DbnumState::list_registered().await {
+    let registered = match dbnum_state::list_registered().await {
         Ok(rows) => rows,
         Err(error) => {
             println!("生成器核对（{origin}）：读不到 DBNUM 注册表，本次一库都不排: {error:#}");

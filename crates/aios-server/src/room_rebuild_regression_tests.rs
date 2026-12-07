@@ -101,8 +101,8 @@ fn room_rebuild_regression_success_stamp_has_mirror_invalidation_contract() {
         .expect("recompute boundary ends before the test module").0;
     let write = body.find("UPSERT dbnum_watermark:").expect("room generation stamp exists");
     let invalidate = body
-        .find("DbnumState::invalidate_mirrored(dbnum)")
-        .or_else(|| body.find("DbnumState::invalidate_mirrored_on("));
+        .find("dbnum_state::invalidate_mirrored(dbnum)")
+        .or_else(|| body.find("dbnum_state::invalidate_mirrored_on("));
     assert!(
         invalidate.is_some_and(|position| position > write),
         "successful room generation stamp must invalidate its mirror after the write (source contract)"
@@ -273,7 +273,7 @@ fn room_initialization_and_the_full_rebuild_never_consult_the_watch_scope() {
     let disk_clear = rebuild.find("clear_room_input_cache(").expect("清盘上缓存那一步存在");
     let clear = rebuild.find("clear_room_rebuild_edges_on(").expect("清边那一步存在");
     for route in [
-        "DbnumState::list_registered(",
+        "dbnum_state::list_registered(",
         "dbnums_with_model_rows(",
         "read_room_update_record_on(",
     ] {
@@ -842,7 +842,7 @@ fn room_reinit_never_recomputes_a_library_while_holding_the_refresh_lock() {
     assert!(!body[held..released].contains("recompute_dbnum_room_edges"), "持锁期间不许逐库重算（它要拿库任务锁）: {body}");
     assert_eq!(body.matches("drop(refresh_guard)").count(), 1, "放锁只有这一处；提前返回的几条路由作用域收口放开: {body}");
     for step in [
-        "DbnumState::list_registered(",
+        "dbnum_state::list_registered(",
         "reinit::clear_room_input_cache()",
     ] {
         assert!(

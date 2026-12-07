@@ -481,7 +481,7 @@ pub async fn rollback_to_watermark(
     let report = rollback_to_watermark_on(db, dbnum, target_watermark, intent).await?;
 
     // 进程内那一半（§4.3-7）：镜像格作废（下一次读回填）、空间树置脏，启动判据落到指针重建；
-    crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored(dbnum);
+    crate::data_interface::dbnum_state::invalidate_mirrored(dbnum);
     crate::data_interface::model_root_ledger::forget_dbnum(dbnum);
     crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
 
@@ -978,7 +978,7 @@ pub(crate) async fn wipe_shared_parse_rows_on(
     .await?;
     for (dbnum, ref0s, _, _) in &planned {
         assert_parse_face_gone(db, *dbnum, ref0s).await?;
-        crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored_on(db, *dbnum);
+        crate::data_interface::dbnum_state::invalidate_mirrored_on(db, *dbnum);
     }
     Ok(SharedParseWipeReport {
         catalogues: dbnums.len(),
@@ -1340,7 +1340,7 @@ async fn wipe_model_face_ranges_on(
     execute_transactional_phase(db, "reset model watermark", &rendered.metadata).await?;
 
     verify_model_face_gone_on(db, dbnum, &ref0s).await?;
-    crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored_on(db, dbnum);
+    crate::data_interface::dbnum_state::invalidate_mirrored_on(db, dbnum);
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
         crate::fast_model::room_anchor_sync::invalidate_synced_generation();
     }
@@ -1740,7 +1740,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
         );
     }
 
-    crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored_on(db, dbnum);
+    crate::data_interface::dbnum_state::invalidate_mirrored_on(db, dbnum);
 
     Ok(FastDeleteDbnumResult {
         dbnum,

@@ -19,7 +19,7 @@ use crate::data_interface::increment_host::{
     BatchFailurePeek, BatchIntent, EnqueuedBatchInfo, IncrementHost, ManualEnqueueReceipt,
     NodeOrigin, ParkCause, QueueRow,
 };
-use crate::data_interface::dbnum_state::DbnumState;
+use crate::data_interface::dbnum_state::{self, DbnumState};
 use crate::sul_db_link::LinkWait;
 
 /// 一次点查最多带几个记录号（选中节点 + 生成根，去重后）；超出的不查，回执标「已截断」。
@@ -632,7 +632,7 @@ pub async fn evaluate(dbnum: u32, selected: RefNo, roots: &[RefNo]) -> Evaluatio
         Ok(probe) => probe,
         Err(reason) => return Evaluation::unknown(reason, None),
     };
-    let judged = evaluate_on(DbnumState::read(dbnum), &probe, count_existing, || {
+    let judged = evaluate_on(dbnum_state::read(dbnum), &probe, count_existing, || {
         crate::data_interface::manual_update::dbnum_has_any_pe_row(dbnum)
     });
     match tokio::time::timeout(EVALUATE_BUDGET, judged).await {

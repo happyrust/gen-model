@@ -1391,7 +1391,7 @@ static COMMIT_TOKENS: std::sync::OnceLock<
 async fn cached_durable_renderable_count(root: RefnoEnum) -> anyhow::Result<usize> {
     let native = super::generation_root::refno_to_e3d(root);
     let dbnum = native.dbno();
-    let model_sesno = crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+    let model_sesno = crate::data_interface::dbnum_state::read(dbnum)
         .await?
         .map(|state| state.model_sesno)
         .unwrap_or(0);

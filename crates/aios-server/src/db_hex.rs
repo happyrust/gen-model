@@ -18,7 +18,7 @@ use aios_database::data_interface::db_hex_inspect::{
     inspect_file_hex, parse_error_location, parse_offset_param, pick_best_failure_reason, pick_primary_within_roots,
     resolve_extent_path, verify_path_within_roots,
 };
-use aios_database::data_interface::dbnum_state::DbnumState;
+use aios_database::data_interface::dbnum_state;
 use aios_database::data_interface::increment_host::IncrementHost;
 use aios_database::data_interface::{batch_failure_log, project_paths};
 
@@ -226,7 +226,7 @@ pub async fn db_hex(
         .map_err(ApiError::bad_request)?;
 
     let dbnum = query.dbnum;
-    let dbnum_state_path = match tokio::time::timeout(Duration::from_secs(3), DbnumState::read(dbnum)).await {
+    let dbnum_state_path = match tokio::time::timeout(Duration::from_secs(3), dbnum_state::read(dbnum)).await {
         Ok(Ok(Some(st))) if !st.file_path.trim().is_empty() => Some(PathBuf::from(st.file_path)),
         _ => None,
     };

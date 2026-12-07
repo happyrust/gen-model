@@ -392,7 +392,7 @@ impl AiosDBManager {
     }
 
     /// F6：自动 watcher 的「文件观察落库 + 异常检测」。
-    /// 分类与落库都交给 [`DbnumState::classify_scan`] / [`DbnumState::record_observation`]
+    /// 分类与落库都交给 [`crate::data_interface::dbnum_state::classify_scan`] / [`crate::data_interface::dbnum_state::record_observation`]
     /// ——手动预览、手动入队、worker 执行体走的是同两个函数，四条路径不可能再分叉。
     /// 返回 [`ScanGate::Reinit`]，调用方按首次导入形状入队重建批次（ADR-021，
     /// 异常返回 [`ScanGate::Blocked`]，调用方跳过（水位不回退）。
@@ -429,7 +429,7 @@ impl AiosDBManager {
         db_num: u32,
         file_latest_sesno: i32,
     ) -> ScanCheck {
-        use crate::data_interface::dbnum_state::{DbnumState, FileAnomaly, FileObservation};
+        use crate::data_interface::dbnum_state::{self, FileAnomaly, FileObservation};
 
         // 远端 stat 也走闸：挂在死 SMB 句柄上的 metadata 不占 worker。
         let file_size = {
@@ -451,7 +451,7 @@ impl AiosDBManager {
         };
         // 读状态失败按阻断处理：水位读不出来就不知道有没有回退，宁可这一轮不入队，
         // 也不能拿一个默认的 0 当水位去跑（那会把老库判成首次导入）。
-        let verdict = match DbnumState::classify_scan_on(db, &obs).await {
+        let verdict = match dbnum_state::classify_scan_on(db, &obs).await {
             Ok(verdict) => verdict,
             Err(e) => {
                 println!("F6 读取 DBNUM 状态失败，本轮跳过 dbnum={db_num}: {e:#}");
@@ -463,7 +463,7 @@ impl AiosDBManager {
         };
         // 基线在 record_observation 覆盖它之前冻结（merged_sesnos 的语义锚点）。
         let previous_observed_sesno = verdict.previous_file_latest_sesno();
-        if let Err(e) = DbnumState::record_observation_on(db, &obs, &verdict).await {
+        if let Err(e) = dbnum_state::record_observation_on(db, &obs, &verdict).await {
             println!("F6 记录扫描观察失败 dbnum={db_num}: {e}");
             return ScanCheck {
                 gate: ScanGate::Blocked,
@@ -1752,7 +1752,7 @@ impl AiosDBManager {
         changed_len: usize,
         fetched: Vec<FetchedChangedFile>,
     ) -> anyhow::Result<DirtySweepVerdict> {
-        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::data_interface::dbnum_state;
         use crate::data_interface::increment_host::{DataPhase, DiscoveredBatch, PhaseBlocker};
 
         let block_file_identity_conflicts = crate::options::block_file_identity_conflicts();
@@ -1902,7 +1902,7 @@ impl AiosDBManager {
                 ChangedFileDisposition::InScopeSysMeta => {
                     // 仅对真正有变化/未知状态的在范围 SYS meta 升格；E3D SAVEWORK 仅触碰 mtime
                     // 而会话号与大小均未改变时跳过，避免触发整面重扫；COMM/MISC/GLB/GLOB
-                    let state = DbnumState::read_on(db, db_no).await.ok().flatten();
+                    let state = dbnum_state::read_on(db, db_no).await.ok().flatten();
                     let unchanged = if let Some(Ok(file_latest_sesno)) = sesno
                         && let Some(ref state) = state
                     {
@@ -1998,7 +1998,7 @@ impl AiosDBManager {
             }
 
             // 登记行身份护栏：登记指向别的路径且那文件还在盘上 → 疑似同号多文件，
-            let existing_state = match DbnumState::read_on(db, db_no).await {
+            let existing_state = match dbnum_state::read_on(db, db_no).await {
                 Ok(Some(state)) => {
                     let stored = PathBuf::from(&state.file_path);
                     let stored_differs = !state.file_path.is_empty()
@@ -2583,14 +2583,14 @@ impl AiosDBManager {
         file_latest_sesno: i32,
         previous_observed_sesno: i32,
     ) -> anyhow::Result<DiscoveryOutcome> {
-        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::data_interface::dbnum_state;
 
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_string();
-        let state = DbnumState::read(db_num)
+        let state = dbnum_state::read(db_num)
             .await
             .with_context(|| format!("dbnum={db_num} 读取应用水位失败"))?;
         if !automatic_discovery_admits(
@@ -3040,14 +3040,14 @@ impl AiosDBManager {
         file_latest_sesno: i32,
         previous_observed_sesno: i32,
     ) -> anyhow::Result<DiscoveryOutcome> {
-        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::data_interface::dbnum_state;
 
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_string();
-        let state = DbnumState::read_on(db, db_num)
+        let state = dbnum_state::read_on(db, db_num)
             .await
             .with_context(|| format!("dbnum={db_num} 读取应用水位失败"))?;
         if !automatic_discovery_admits(

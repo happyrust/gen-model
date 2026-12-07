@@ -13,7 +13,7 @@ use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
 use serde::Serialize;
 
-use super::dbnum_state::DbnumState;
+use super::dbnum_state;
 use super::ele_ops::{EleOperationData, EleOperationDetail};
 use super::increment_pipeline::IncrementPipeline;
 
@@ -130,7 +130,7 @@ pub async fn repair_committed_window(
     file: &Path,
 ) -> anyhow::Result<WindowRepairReport> {
     anyhow::ensure!(from_sesno > 0 && from_sesno <= to_sesno, "纠正会话区间非法");
-    let state = DbnumState::read(dbnum)
+    let state = dbnum_state::read(dbnum)
         .await?
         .ok_or_else(|| anyhow::anyhow!("dbnum={dbnum} 没有水位记录"))?;
     anyhow::ensure!(
@@ -249,7 +249,7 @@ pub async fn repair_committed_window(
     crate::surreal_retry::execute_surreal_checked(&tail, "纠正窗口尾事务")
         .await.context("纠正窗口尾事务失败")?;
 
-    let watermark_after = DbnumState::applied_sesno(dbnum).await?;
+    let watermark_after = dbnum_state::applied_sesno(dbnum).await?;
     anyhow::ensure!(
         watermark_after == expect_watermark,
         "纠正后水位异常: expected={expect_watermark} actual={watermark_after}"

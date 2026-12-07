@@ -252,7 +252,7 @@ pub async fn route_for(dbnum: u32) -> anyhow::Result<ModelReadRoute> {
         return Ok(route(dbnum, face, 0, 0, false));
     }
     // 两枚水位同一次读（镜像那一格）：分几次点查会在任务收尾那一笔的前后各读到一半。
-    let (applied, model) = crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+    let (applied, model) = crate::data_interface::dbnum_state::read(dbnum)
         .await?
         .map(|state| (state.applied_sesno, state.model_sesno))
         .unwrap_or_default();

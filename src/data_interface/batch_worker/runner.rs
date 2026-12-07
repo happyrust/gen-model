@@ -253,7 +253,7 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
         if row.state != "queued" || row.epoch_id == 0 || row.epoch_id == active_epoch {
             continue;
         }
-        match crate::data_interface::dbnum_state::DbnumState::read(row.dbnum).await {
+        match crate::data_interface::dbnum_state::read(row.dbnum).await {
             Ok(Some(applied)) => {
                 let watermark = crate::data_interface::increment_host::AppliedWatermark {
                     dbnum: applied.dbnum,

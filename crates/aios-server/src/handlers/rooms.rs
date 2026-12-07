@@ -562,7 +562,7 @@ pub(crate) async fn run_rooms_rebuild(
     // S1：逐库清单在库里的三路来源必须在**清理之前**读齐：清理那一笔会把水位行整表改写、把
     // `room_update_record` 清空，之后再想枚举「哪些库有过房间 / 有过模型」就晚了。任何一路读不出来就此中止
     let reads = reinit::SourceReads {
-        registered: aios_database::data_interface::dbnum_state::DbnumState::list_registered()
+        registered: aios_database::data_interface::dbnum_state::list_registered()
             .await
             .map(|states| {
                 states
@@ -629,7 +629,7 @@ pub(crate) async fn run_rooms_rebuild(
     receipt.note_cleared(cleared);
 
     // S4：库里的房间数据清掉了，进程里照着它们记的东西一并作废。
-    aios_database::data_interface::dbnum_state::DbnumState::invalidate_mirror();
+    aios_database::data_interface::dbnum_state::invalidate_mirror();
     // 逐出候选看的另一层镜像也整表清：库上那一格现在是 `NONE`，留着旧代号就等于替库里说
     aios_database::fast_model::model_memory_store::ModelMemoryStore::global()
         .clear_stamped_room_generations();

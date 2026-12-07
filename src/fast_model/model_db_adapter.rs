@@ -1122,7 +1122,7 @@ async fn room_alignment_row_on(
     dbnum: u32,
 ) -> anyhow::Result<Option<(Option<String>, Vec<String>)>> {
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
-        return Ok(crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+        return Ok(crate::data_interface::dbnum_state::read(dbnum)
             .await?
             .map(|state| {
                 (
@@ -1203,7 +1203,7 @@ fn note_stray_generation_written(
     if stray_epilogue.is_empty() {
         return;
     }
-    crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored_on(db, dbnum);
+    crate::data_interface::dbnum_state::invalidate_mirrored_on(db, dbnum);
     if let Some(rooms) = rooms {
         store.note_stray_generation_written(dbnum, rooms.resident_generation());
     }

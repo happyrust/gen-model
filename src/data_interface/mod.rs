@@ -549,7 +549,7 @@ mod legacy_parse_pdms_db_guard {
             .split_once("\n    pub(crate) async fn initialize_dbnum_baseline(")
             .expect("baseline entry follows").0;
         assert!(
-            body.contains("DbnumState::applied_sesno") && body.contains("applied > 0"),
+            body.contains("dbnum_state::applied_sesno") && body.contains("applied > 0"),
             "SYS 元数据入口必须只补**还没有水位**的库——已有水位的后续会话归 watcher 增量，\
              在这里重灌就是第二套初始化判据"
         );

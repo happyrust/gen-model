@@ -1240,26 +1240,26 @@ impl IncrementPipeline {
         let target_sesno = u32::try_from(end_sesno)?;
         // 本窗的结构行（pe / ATT_ / CATA 依赖 / `ref_rev` / 随窗语句）先在内存里装成一份窗口产物，
         // 再**同步**落库——内存 → 语句 → 库，一步到位（ADR-071 D1 / D11）：没有 journal、没有
-        let artifact = crate::data_interface::window_landing::IncrementWindowArtifact::from_window(
-            &project,
+        let window = crate::data_interface::window_landing::WindowLanding {
+            project: &project,
             dbnum,
             db_type,
             from_sesno,
             target_sesno,
-            &persist_changes,
-            &retired_type_rows,
-            cata_rows.as_ref(),
-            reverse_index_statements,
-            window_statements,
-            cache_refnos.iter().copied(),
-        );
+            changes: &persist_changes,
+            retired: &retired_type_rows,
+            cata: cata_rows.as_ref(),
+            reverse_index_statements: &reverse_index_statements,
+            window_statements: &window_statements,
+            cache_targets: &cache_refnos,
+        };
         let landing = StageTimings::measure(
             &mut timings.persist,
             crate::data_interface::window_landing::land_increment_window(
                 env.db,
                 env.db_option,
                 u64::from(target_sesno),
-                &artifact,
+                &window,
                 watch_policy,
             ),
         )
@@ -2130,7 +2130,7 @@ mod cache_tests {
         let datacenter = at(
             "Self::datacenter_statements(env.db, &range_eles, db_type, dbnum, &session_time_of)",
         );
-        let artifact = at("IncrementWindowArtifact::from_window(");
+        let artifact = at("crate::data_interface::window_landing::WindowLanding {");
         let landed = at("land_increment_window(");
         let recheck = at("reopen_verified()");
         let finalize = at("increment_tail::finalize_attempt(");
@@ -2321,11 +2321,11 @@ mod cache_tests {
             .expect("渲染还在 Task");
         assert!(guarded < rendered, "读透形态必须在渲染之前就跳过");
         let artifact = body
-            .split_once("IncrementWindowArtifact::from_window(")
-            .expect("工件组装还在").1.split_once(");").expect("组装有结尾").0;
+            .split_once("crate::data_interface::window_landing::WindowLanding {")
+            .expect("落库输入组装还在").1.split_once("};").expect("组装有结尾").0;
         assert!(
-            artifact.contains("reverse_index_statements,"),
-            "渲染好的 ref_rev 语句必须原样装进工件: {artifact}"
+            artifact.contains("reverse_index_statements: &reverse_index_statements,"),
+            "渲染好的 ref_rev 语句必须原样装进落库输入: {artifact}"
         );
         assert!(
             !body.contains("enqueue_ref_rev") && !body.contains("side_effect_pending"),
@@ -2566,7 +2566,7 @@ mod cache_tests {
         let body = apply_one_body();
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("缺 {needle}"));
         let invalidate = at("Self::invalidate_caches(&cache_refnos)");
-        let listed = at("cache_refnos.iter().copied(),");
+        let listed = at("cache_targets: &cache_refnos,");
         let landed = at("land_increment_window(");
         assert!(invalidate < listed && listed < landed, "Task 侧：失效 → 名单进窗口产物 → 才落库: {body}");
 

@@ -3,25 +3,10 @@
 //! 「Failed to commit transaction due to a read or write conflict」。这类失败是
 
 use aios_core::SUL_DB;
-
-pub fn is_retryable_surreal_write_error(error: &str) -> bool {
-    error.contains("read or write conflict") || error.contains("transaction can be retried")
-}
-
-/// 传输层失败在错误文本里的标记。[`execute_surreal_checked_on`] 渲染它，
-const TRANSPORT_FAILURE_MARKER: &str = "transport failed";
-
-/// 这条错误是不是 SUL_DB 传输层失败（连接断开、发送/接收失败），
-/// 而不是语句错误。只有前者该进断连账本。
-pub fn is_sul_db_transport_error(message: &str) -> bool {
-    message.contains(TRANSPORT_FAILURE_MARKER)
-}
-
-/// 这条错误是不是 SDK 自动重连边界留下的瞬时传输失败。
-pub fn is_retryable_sul_db_transport_error(message: &str) -> bool {
-    is_sul_db_transport_error(message)
-        || message.contains("receiving from an empty and closed channel")
-}
+pub use aios_increment::surreal_exec::{
+    TRANSPORT_FAILURE_MARKER, conflict_retry_backoff, is_retryable_sul_db_transport_error,
+    is_retryable_surreal_write_error, is_sul_db_transport_error, retry_surreal_write_operation,
+};
 
 /// SUL_DB 传输层故障账本（`/health` 的「刚才断过一次」）。
 /// 记录点有两类：写路径的 [`execute_surreal_checked`]（生产写入几乎都经它），
@@ -100,45 +85,6 @@ where
     unreachable!("bounded transport retry loop always returns")
 }
 
-/// 冲突重试的等待时长。
-pub(crate) fn conflict_retry_backoff(attempt: usize) -> std::time::Duration {
-    const BASE_MS: u64 = 25;
-    const MAX_SHIFT: usize = 6;
-    let backoff_ms = BASE_MS << attempt.min(MAX_SHIFT);
-    let jitter_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.subsec_nanos() as u64)
-        .unwrap_or_default()
-        % backoff_ms;
-    std::time::Duration::from_millis(backoff_ms + jitter_ms)
-}
-
-/// 对不能直接交给 [`execute_surreal_checked`] 的幂等 SurrealDB 控制面操作做冲突重试。
-pub async fn retry_surreal_write_operation<T, E, F, Fut>(
-    context: &str,
-    mut operation: F,
-) -> anyhow::Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
-{
-    const MAX_ATTEMPTS: usize = 16;
-    for attempt in 1..=MAX_ATTEMPTS {
-        match operation().await {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                let message = error.to_string();
-                if attempt == MAX_ATTEMPTS || !is_retryable_surreal_write_error(&message) {
-                    return Err(anyhow::anyhow!("{context}: {message}"));
-                }
-                tokio::time::sleep(conflict_retry_backoff(attempt)).await;
-            }
-        }
-    }
-    unreachable!("bounded retry loop always returns")
-}
-
 /// 执行一段 SQL 并逐条检查结果，遇到写冲突按指数退避重试。
 pub async fn execute_surreal_checked(sql: &str, context: &str) -> anyhow::Result<()> {
     let result = execute_surreal_checked_on(&SUL_DB, sql, context).await;
@@ -170,7 +116,6 @@ pub async fn execute_model_scoped_delete(sql: &str, context: &str) -> anyhow::Re
     execute_surreal_checked(sql, context).await
 }
 
-/// [`execute_surreal_checked`] 的显式句柄版（ADR-017 写回重放对持久层、
 pub async fn execute_surreal_checked_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     sql: &str,
@@ -181,47 +126,18 @@ pub async fn execute_surreal_checked_on(
         .map(|_| ())
 }
 
-/// [`execute_surreal_checked_on`] 的带回包版：保留最后一次重试成功后的 [`surrealdb::Response`]，
 pub async fn execute_surreal_checked_returning_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     sql: &str,
     context: &str,
 ) -> anyhow::Result<surrealdb::Response> {
-    const MAX_ATTEMPTS: usize = 16;
-    for attempt in 1..=MAX_ATTEMPTS {
-        let result = async {
-            db.query(sql)
-                .await
-                .map_err(|error| anyhow::anyhow!("{context} {TRANSPORT_FAILURE_MARKER}: {error}"))?
-                .check()
-                .map_err(|error| anyhow::anyhow!("{context} statement failed: {error}"))
-        }
-        .await;
-        match result {
-            Ok(response) => return Ok(response),
-            Err(error)
-                if attempt < MAX_ATTEMPTS
-                    && is_retryable_surreal_write_error(&error.to_string()) =>
-            {
-                let backoff = conflict_retry_backoff(attempt);
-                // 计时探针里的一格：写冲突退避重发了几次、一共等了多久。
-                crate::bench_probe::add("db.conflict_retry", backoff.as_micros());
-                tokio::time::sleep(backoff).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!("bounded retry loop always returns")
-}
-
-#[test]
-fn surreal_write_conflicts_are_retryable_but_syntax_errors_are_not() {
-    assert!(is_retryable_surreal_write_error(
-        "Failed to commit transaction due to a read or write conflict. This transaction can be retried"
-    ));
-    assert!(!is_retryable_surreal_write_error(
-        "Parse error: unexpected token"
-    ));
+    aios_increment::surreal_exec::execute_surreal_checked_with_hook_on(
+        db,
+        sql,
+        context,
+        |backoff| crate::bench_probe::add("db.conflict_retry", backoff.as_micros()),
+    )
+    .await
 }
 
 #[tokio::test]

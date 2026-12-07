@@ -60,7 +60,7 @@ pub async fn reconcile_model_coverage_at_startup(increment: &IncrementHost) {
 
 /// 启动水化段的**第一步**（ADR-073 D3）：把上一进程死在写库中途的库排成
 /// `Reinitialize`。这里只分类和排队；整库清空留在 worker 冻结点执行。
-/// [`hydrate_watermark_mirror`](crate::data_interface::dbnum_state::DbnumState::hydrate_watermark_mirror)
+/// [`hydrate_watermark_mirror`](crate::data_interface::dbnum_state::hydrate_watermark_mirror)
 pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHost) -> Vec<String> {
     let states = match crate::data_interface::write_state::writing_states().await {
         Ok(states) => states,
@@ -74,7 +74,7 @@ pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHo
         return Vec::new();
     }
     // 排队要的是登记行里的项目 / 库类型 / 文件路径。读不到就只回退不排队——watcher 首扫
-    let registered = crate::data_interface::dbnum_state::DbnumState::list_registered()
+    let registered = crate::data_interface::dbnum_state::list_registered()
         .await
         .map(|rows| {
             rows.into_iter()
@@ -253,7 +253,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
         no_credential_dbnums: None,
         reconcile: StartupReconcile::default(),
     };
-    let registered = match crate::data_interface::dbnum_state::DbnumState::list_registered().await {
+    let registered = match crate::data_interface::dbnum_state::list_registered().await {
         Ok(rows) => rows,
         Err(error) => {
             println!("模型水位恢复扫描失败：读不到 DBNUM 注册表，本次按未确认处理: {error:#}");
@@ -718,7 +718,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
     if declared.is_empty() {
         return outcomes;
     }
-    let registered = match crate::data_interface::dbnum_state::DbnumState::list_registered().await {
+    let registered = match crate::data_interface::dbnum_state::list_registered().await {
         Ok(rows) => rows
             .into_iter()
             .map(|state| (state.dbnum, state))

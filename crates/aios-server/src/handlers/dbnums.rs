@@ -86,7 +86,7 @@ pub(crate) async fn registered_db_type(increment: &IncrementHost, dbnum: u32) ->
     if !increment.watch_active() {
         return None;
     }
-    aios_database::data_interface::dbnum_state::DbnumState::read(dbnum)
+    aios_database::data_interface::dbnum_state::read(dbnum)
         .await
         .ok()
         .flatten()
@@ -475,7 +475,7 @@ pub async fn name_diff(
     let published = match sessions.or(window) {
         Some(_) => None,
         None => {
-            let applied = aios_database::data_interface::dbnum_state::DbnumState::applied_sesno_on(
+            let applied = aios_database::data_interface::dbnum_state::applied_sesno_on(
                 &aios_core::SUL_DB,
                 dbnum,
             )

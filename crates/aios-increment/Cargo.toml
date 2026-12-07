@@ -2,8 +2,18 @@
 name = "aios-increment"
 version = "0.1.0"
 edition = "2024"
-description = "Pure in-process incremental control plane: queue, phase barrier, failure park ledger, essential book, watch/debug scopes, and stall classifier"
+description = "Pure in-process incremental control plane and explicit-handle persistence state machine"
 
 [dependencies]
+anyhow = "1.0.57"
+hex = "0.4.3"
+log = "0.4.17"
 serde = { version = "1.0.137", features = ["derive"] }
 serde_json = { version = "1.0.81", features = ["float_roundtrip"] }
+sha2 = "0.10.9"
+surrealdb = { git = "https://gitee.com/happydpc/surrealdb.git", default-features = false, features = ["protocol-ws"] }
+tokio = { version = "1.37.0", features = ["time"] }
+
+[dev-dependencies]
+surrealdb = { git = "https://gitee.com/happydpc/surrealdb.git", default-features = false, features = ["kv-mem"] }
+tokio = { version = "1.37.0", features = ["macros", "rt", "rt-multi-thread"] }

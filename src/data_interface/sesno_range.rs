@@ -121,12 +121,12 @@ impl SesnoRangeResolver {
     }
 
     /// Authoritative watermark for this dbnum.
-    /// Delegates to [`DbnumState::applied_sesno`], which reads the single
+    /// Delegates to [`crate::data_interface::dbnum_state::applied_sesno`], which reads the single
     /// authoritative `applied_sesno` (with a one-time migration from the legacy
     /// `dbnum_watermark.sesno`; a `dbnum` without a dedicated row reads as 0). Per ADR-001 the running path no
     /// longer takes a cross-table max: `applied_sesno` is the only source.
     pub async fn query_watermark(dbnum: u32) -> anyhow::Result<u32> {
-        let applied = crate::data_interface::dbnum_state::DbnumState::applied_sesno(dbnum).await?;
+        let applied = crate::data_interface::dbnum_state::applied_sesno(dbnum).await?;
         Ok(applied.max(0) as u32)
     }
 

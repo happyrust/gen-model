@@ -1,23 +1,64 @@
 //! 数据窗口结构行的**同步**落库入口（ADR-071 D1 / D11）：`IncrementPipeline::apply_one` 把本窗
-//! 的 pe / ATT_ / CATA 依赖行 / `ref_rev` / 随窗语句装成内存里的 [`IncrementWindowArtifact`]，
+//! 的 pe / ATT_ / CATA 依赖行 / `ref_rev` / 随窗语句以零拷贝 [`WindowLanding`] 借用视图传入，
 //! 随即在这里落成 SurrealDB 里的结构行，然后才走尾事务前移水位——行先落、水位最后。
 //! 写的是 Plant UI 与料表读的那几张表：`pe` / `<NOUN>` / `ATT_*` / `pe_owner`、CATA 依赖行、
 //! `ref_rev`、`datacenter_version` 状态。渲染器与基线 / 老直写路**同一份**
 //! 顺序：CATA 依赖 → pe / ATT_（Replace，先删后插）→ `ref_rev` → 随窗语句 → 按产物名单失效缓存。
 //! 回执 warnings（UDA 键缺失、墓碑退化、CATA 闭包缺失）随 [`LandingReport`] 回给任务，进任务回执。
 
-pub mod artifact;
+use std::collections::{BTreeSet, HashSet};
 
+use aios_core::RefnoEnum;
 use aios_core::options::DbOption;
-use anyhow::{Context, ensure};
+use anyhow::Context;
 use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::ele_ops::UdaKeyMap;
+use crate::data_interface::cata_dependency::CataDependencyRows;
+use crate::data_interface::e3d_collector::RetiredTypeRow;
+use crate::data_interface::ele_ops::{PersistElementChange, PersistElementState, UdaKeyMap};
 use crate::data_interface::increment_pipeline::{
     IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches,
 };
-pub use artifact::IncrementWindowArtifact;
+
+#[derive(Clone, Copy)]
+pub struct WindowLanding<'a> {
+    pub project: &'a str,
+    pub dbnum: u32,
+    pub db_type: &'a str,
+    pub from_sesno: u32,
+    pub target_sesno: u32,
+    pub changes: &'a [PersistElementChange],
+    pub retired: &'a [RetiredTypeRow],
+    pub cata: Option<&'a CataDependencyRows>,
+    pub reverse_index_statements: &'a [String],
+    pub window_statements: &'a [String],
+    pub cache_targets: &'a HashSet<RefnoEnum>,
+}
+
+impl<'a> WindowLanding<'a> {
+    pub fn cata_rows(&self) -> Option<&'a CataDependencyRows> {
+        self.cata
+            .filter(|rows| rows.elements() > 0 || rows.manifest.missing > 0)
+    }
+
+    pub fn cache_refnos(&self) -> BTreeSet<RefnoEnum> {
+        let mut refnos: BTreeSet<RefnoEnum> = self.cache_targets.iter().copied().collect();
+        for change in self.changes {
+            refnos.insert(RefnoEnum::from(change.refno));
+            let element = match &change.state {
+                PersistElementState::Add(element) | PersistElementState::Modified(element) => {
+                    Some(element)
+                }
+                PersistElementState::Deleted { base } => base.as_ref(),
+            };
+            if let Some(element) = element.filter(|element| element.owner.0 != 0) {
+                refnos.insert(RefnoEnum::from(element.owner));
+            }
+        }
+        refnos
+    }
+}
 
 /// 一条数据窗口落库的账（任务回执 / 日志）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -46,7 +87,7 @@ pub async fn land_increment_window(
     db: &Surreal<Any>,
     option: &DbOption,
     sequence: u64,
-    window: &IncrementWindowArtifact,
+    window: &WindowLanding<'_>,
     watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<LandingReport> {
     let mut report = LandingReport {
@@ -62,8 +103,8 @@ pub async fn land_increment_window(
         let cata = crate::data_interface::cata_dependency::persist_resolved_rows_on(
             db,
             option,
-            &window.project,
-            &rows,
+            window.project,
+            rows,
             watch_policy,
         )
         .await
@@ -74,8 +115,8 @@ pub async fn land_increment_window(
     }
 
     // 2. pe / ATT_ 主数据：与 `IncrementPipeline::persist_latest_main_data` 同一份渲染、同一个执行口。
-    let changes = window.persist_changes();
-    let retired = window.retired_rows();
+    let changes = window.changes;
+    let retired = window.retired;
     // 层级索引随窗口维护：第一笔 pe 落库之前记下变更元素此刻的行。开工时索引没对齐的窗口这里拿到 `None`。
     let index_upkeep = crate::data_interface::tree_idx::begin_window_on(
         db,
@@ -86,8 +127,8 @@ pub async fn land_increment_window(
     if !changes.is_empty() || !retired.is_empty() {
         let uda_keys = UdaKeyMap::load_on(db).await?;
         let (batches, elements) = IncrementPipeline::terminal_persist_batches(
-            &changes,
-            &retired,
+            changes,
+            retired,
             window.dbnum as i32,
             &uda_keys,
         )?;
@@ -288,22 +329,53 @@ mod tests {
         )
     }
 
-    fn artifact() -> IncrementWindowArtifact {
+    #[derive(Clone)]
+    struct OwnedWindow {
+        project: String,
+        dbnum: u32,
+        db_type: String,
+        from_sesno: u32,
+        target_sesno: u32,
+        changes: Vec<PersistElementChange>,
+        retired: Vec<RetiredTypeRow>,
+        reverse_index_statements: Vec<String>,
+        window_statements: Vec<String>,
+        cache_targets: HashSet<RefnoEnum>,
+    }
+
+    impl OwnedWindow {
+        fn as_landing(&self) -> WindowLanding<'_> {
+            WindowLanding {
+                project: &self.project,
+                dbnum: self.dbnum,
+                db_type: &self.db_type,
+                from_sesno: self.from_sesno,
+                target_sesno: self.target_sesno,
+                changes: &self.changes,
+                retired: &self.retired,
+                cata: None,
+                reverse_index_statements: &self.reverse_index_statements,
+                window_statements: &self.window_statements,
+                cache_targets: &self.cache_targets,
+            }
+        }
+    }
+
+    fn artifact() -> OwnedWindow {
         let (changes, retired) = window_changes();
-        let (reverse_index, window_statements) = side_statements();
-        IncrementWindowArtifact::from_window(
-            "SD",
-            DBNUM,
-            "DESI",
-            BASE_SESNO,
-            END_SESNO,
-            &changes,
-            &retired,
-            None,
-            reverse_index,
+        let (reverse_index_statements, window_statements) = side_statements();
+        OwnedWindow {
+            project: "SD".into(),
+            dbnum: DBNUM,
+            db_type: "DESI".into(),
+            from_sesno: BASE_SESNO,
+            target_sesno: END_SESNO,
+            changes,
+            retired,
+            reverse_index_statements,
             window_statements,
-            [],
-        )
+            cache_targets: HashSet::new(),
+        }
     }
 
     async fn prepared_db(name: &str) -> Surreal<Any> {
@@ -336,11 +408,12 @@ mod tests {
 
         let via_landing = prepared_db("landing").await;
         let option = DbOption::default();
+        let window = artifact();
         let landing = land_increment_window(
             &via_landing,
             &option,
             u64::from(END_SESNO),
-            &artifact(),
+            &window.as_landing(),
             &aios_increment::WatchPolicy::unrestricted(),
         )
         .await
@@ -372,7 +445,7 @@ mod tests {
             &db,
             &option,
             1,
-            &window,
+            &window.as_landing(),
             &aios_increment::WatchPolicy::unrestricted(),
         )
         .await
@@ -382,7 +455,7 @@ mod tests {
             &db,
             &option,
             1,
-            &window,
+            &window.as_landing(),
             &aios_increment::WatchPolicy::unrestricted(),
         )
         .await
@@ -411,7 +484,7 @@ mod tests {
             &db,
             &option,
             u64::from(END_SESNO),
-            &broken,
+            &broken.as_landing(),
             &aios_increment::WatchPolicy::unrestricted(),
         )
         .await
@@ -421,11 +494,12 @@ mod tests {
             "错误要带出 THROW 原话: {error:#}"
         );
 
+        let good = artifact();
         land_increment_window(
             &db,
             &option,
             u64::from(END_SESNO),
-            &artifact(),
+            &good.as_landing(),
             &aios_increment::WatchPolicy::unrestricted(),
         )
         .await
@@ -442,7 +516,7 @@ mod tests {
             &clean,
             &option,
             u64::from(END_SESNO),
-            &artifact(),
+            &good.as_landing(),
             &aios_increment::WatchPolicy::unrestricted(),
         )
         .await
@@ -472,7 +546,7 @@ mod tests {
     /// 层级索引那两条测试共用的库和窗口。窗口前：WORL → SITE → EQUI → { BOX, PIPE → BRAN }，索引建好了、对齐着，
     /// 任务已经开工（索引对到的水位抄在标记行上，状态行作废）。窗口里：EQUI 底下新增一个 BOX、EQUI 改名、
     /// 原来的 BOX 删掉、PIPE 连同底下没变的 BRAN 从 EQUI 底下挪到 SITE 底下。
-    async fn design_window(label: &str) -> (Surreal<Any>, IncrementWindowArtifact) {
+    async fn design_window(label: &str) -> (Surreal<Any>, OwnedWindow) {
         use crate::data_interface::tree_idx::{self, Reconciled};
         use crate::data_interface::write_state::{self, WriteIntent};
 
@@ -557,19 +631,18 @@ mod tests {
             },
             PersistElementChange { refno: pipe, sesno: END_SESNO, state: PersistElementState::Modified(pipe_now), },
         ];
-        let window = IncrementWindowArtifact::from_window(
-            "SD",
-            DESIGN,
-            "DESI",
-            BASE_SESNO,
-            END_SESNO,
-            &changes,
-            &[],
-            None,
-            Vec::new(),
-            Vec::new(),
-            [],
-        );
+        let window = OwnedWindow {
+            project: "SD".into(),
+            dbnum: DESIGN,
+            db_type: "DESI".into(),
+            from_sesno: BASE_SESNO,
+            target_sesno: END_SESNO,
+            changes,
+            retired: Vec::new(),
+            reverse_index_statements: Vec::new(),
+            window_statements: Vec::new(),
+            cache_targets: HashSet::new(),
+        };
         (db, window)
     }
 
@@ -632,7 +705,7 @@ mod tests {
             &db,
             &DbOption::default(),
             u64::from(END_SESNO),
-            &window,
+            &window.as_landing(),
             &aios_increment::WatchPolicy::unrestricted(),
         )
         .await
@@ -664,7 +737,7 @@ mod tests {
             &db,
             &DbOption::default(),
             u64::from(END_SESNO),
-            &broken,
+            &broken.as_landing(),
             &aios_increment::WatchPolicy::unrestricted(),
         )
         .await
@@ -687,7 +760,7 @@ mod tests {
             &db,
             &DbOption::default(),
             u64::from(END_SESNO),
-            &window,
+            &window.as_landing(),
             &aios_increment::WatchPolicy::unrestricted(),
         )
         .await
@@ -717,7 +790,7 @@ mod tests {
 
     async fn run_design_window_until(
         db: &Surreal<Any>,
-        window: &IncrementWindowArtifact,
+        window: &WindowLanding<'_>,
         stop: Stop,
     ) {
         use crate::data_interface::tree_idx;
@@ -738,7 +811,7 @@ mod tests {
             design_tail(db, Some(kept.rows)).await;
             return;
         }
-        let changes = window.persist_changes();
+        let changes = window.changes;
         let upkeep =
             tree_idx::begin_window_on(db, DESIGN, changes.iter().map(|change| change.refno))
                 .await
@@ -748,8 +821,8 @@ mod tests {
         }
         let uda_keys = UdaKeyMap::load_on(db).await.expect("uda keys");
         let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
-            &changes,
-            &window.retired_rows(),
+            changes,
+            window.retired,
             DESIGN as i32,
             &uda_keys,
             crate::data_interface::element_batch::WriteMode::Replace,
@@ -818,7 +891,7 @@ mod tests {
                 let context = format!("{stop:?} / {retry:?}");
                 let (db, window) =
                     design_window(&format!("tree_index_stop_{stop:?}_{retry:?}")).await;
-                run_design_window_until(&db, &window, stop).await;
+                run_design_window_until(&db, &window.as_landing(), stop).await;
                 never_stale(&db, &format!("{context}：停下之后")).await;
 
                 if retry != Retry::AsIs {
@@ -858,7 +931,7 @@ mod tests {
                     &db,
                     &DbOption::default(),
                     u64::from(END_SESNO),
-                    &window,
+                    &window.as_landing(),
                     &aios_increment::WatchPolicy::unrestricted(),
                 )
                 .await
