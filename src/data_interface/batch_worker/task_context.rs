@@ -138,7 +138,7 @@ pub(crate) fn active_task_id() -> Option<String> {
 /// Exact source generation captured for the active task. Model
 /// generation uses this instead of reopening the latest session independently.
 pub(crate) fn active_frozen_source()
--> anyhow::Result<Option<crate::data_interface::frozen_source::FrozenSource>> {
+-> anyhow::Result<Option<aios_e3d_record::frozen_source::FrozenSource>> {
     ACTIVE_DATA_TASK
         .try_with(|context| {
             let token = context
@@ -148,7 +148,7 @@ pub(crate) fn active_frozen_source()
                 .clone();
             token
                 .as_deref()
-                .map(crate::data_interface::frozen_source::FrozenSource::from_commit_token_json)
+                .map(aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json)
                 .transpose()
         })
         .unwrap_or(Ok(None))

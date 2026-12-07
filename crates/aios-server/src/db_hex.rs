@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{ApiError, AppState};
-use aios_database::data_interface::db_hex_inspect::{
+use aios_db_hex::{
     DEFAULT_HEX_LENGTH, DbHexDump, ErrorLocation, HexInspectParams, captured_dump_from_record, find_file_in_roots,
     inspect_file_hex, parse_error_location, parse_offset_param, pick_best_failure_reason, pick_primary_within_roots,
     resolve_extent_path, verify_path_within_roots,
@@ -341,7 +341,7 @@ pub async fn db_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aios_database::data_interface::db_hex_inspect::{HexSource, capture_failure_hex_context};
+    use aios_db_hex::{HexSource, capture_failure_hex_context};
     use serde_json::json;
 
     const ID: &str = "bf-20261203T130914.123-5100-1";

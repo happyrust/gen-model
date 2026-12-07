@@ -12,7 +12,7 @@ use aios_core::pdms_types::EleTreeNode;
 use aios_core::{RefU64, RefnoEnum};
 use anyhow::Context;
 
-use super::direct_index::DbIndexes;
+use aios_e3d_record::direct_index::DbIndexes;
 use super::direct_store::{DirectStore, DirectStoreError};
 use super::generation_root::{
     GenerationNode, GenerationRoot, SubtreeElement, enumerate_generation_roots_in_subtree,
@@ -24,7 +24,7 @@ use super::group_membership::{
 };
 use super::mdb_membership::MdbMembership;
 use super::mdb_read_store::{MdbReadProvider, MdbReadStore};
-use super::scosel_eval::ScoselScope;
+use aios_scosel::scosel_eval::ScoselScope;
 
 /// One element database of the frozen tree view: its identity and the session it is
 /// pinned to, read from the file header through the shared read view. No element count —
@@ -509,7 +509,7 @@ impl DirectTreeService {
         let parsed = element.parsed().ok()?;
         let def = defs.iter().find(|def| def.applies_to(parsed.noun_hash))?;
         let (_, desc_val) = def.value_for(&parsed.explicit_attributes);
-        super::direct_attmap::natural_value(&desc_val)
+        aios_e3d_record::direct_attmap::natural_value(&desc_val)
     }
 
     pub(crate) fn cached_ispe_mm(&self, key: &(RefU64, i32, i32)) -> Option<Option<f32>> {

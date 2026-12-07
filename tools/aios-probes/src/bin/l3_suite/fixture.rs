@@ -367,7 +367,7 @@ fn run_idempotent_macro(
 }
 
 fn file_latest_sesno(path: &Path, _project: &str) -> Result<i32> {
-    i32::try_from(aios_database::data_interface::db_file_header::latest_sesno(
+    i32::try_from(aios_e3d_record::db_file_header::latest_sesno(
         path,
     )?)
     .context("E3D file latest sesno exceeds i32")
@@ -1032,7 +1032,7 @@ pub(super) fn inspect_target_db(path: &Path, _project: &str) -> Result<(u32, Str
         "target DB file is missing: {}",
         path.display()
     );
-    let header = aios_database::data_interface::db_file_header::DbBasicInfo::read(path)
+    let header = aios_e3d_record::db_file_header::DbBasicInfo::read(path)
         .with_context(|| {
             format!(
                 "target DB {} has no dabacon descriptor page",
@@ -2263,7 +2263,7 @@ fn assert_datacenter_deletes(
                 )
             })?
             .with_timezone(&chrono::Utc);
-        let written = aios_database::data_interface::db_file_header::session_at(
+        let written = aios_e3d_record::db_file_header::session_at(
             target_db,
             u32::try_from(sesno)?,
         )?

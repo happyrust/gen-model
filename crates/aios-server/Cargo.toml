@@ -31,6 +31,9 @@ rvm_verify = ["aios-database/rvm_verify"]
 [dependencies]
 aios-database = { path = "../..", default-features = false }
 aios-increment = { path = "../aios-increment" }
+aios-e3d-record = { path = "../aios-e3d-record" }
+aios-scosel = { path = "../aios-scosel" }
+aios-db-hex = { path = "../aios-db-hex" }
 aios_core = { workspace = true }
 aios-review = { path = "../aios-review", optional = true }
 aios-surface-clearance = { path = "../aios-surface-clearance" }

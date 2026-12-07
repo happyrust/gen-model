@@ -17,8 +17,8 @@
 use aios_core::options::DbOption;
 use aios_core::types::NamedAttrValue;
 use aios_core::{NamedAttrMap, RefU64, RefnoEnum, SUL_DB};
-use aios_database::data_interface::db_file_header::DbFileHeader;
-use aios_database::data_interface::direct_attmap::DirectAttrs;
+use aios_e3d_record::db_file_header::DbFileHeader;
+use aios_e3d_record::direct_attmap::DirectAttrs;
 use aios_database::data_interface::direct_store::{DirectSchema, DirectStore, pins_from_watermark};
 use aios_database::data_interface::mdb_route_directory::MdbRouteDirectory;
 use aios_database::data_interface::refno_route::refno_dbnum;

@@ -450,7 +450,7 @@ pub(crate) fn target_current_under(
                 file.session, latest.sesno
             ));
         }
-        let identity = crate::data_interface::frozen_source::model_file_identity(
+        let identity = aios_e3d_record::frozen_source::model_file_identity(
             path,
             file.session_tracked().then_some(file.session),
         )?;

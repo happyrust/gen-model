@@ -2127,7 +2127,7 @@ mod tests {
 
     #[test]
     fn every_room_edge_delete_walks_the_graph_instead_of_scanning_the_edge_table() {
-        use crate::data_interface::statement_check::validate_statement;
+        use aios_increment::statement_check::validate_statement;
 
         let element = RefnoEnum::from("4000000001_20");
         let unregistered_sql = render_unregistered_panel_statements(panel()).join(";\n");

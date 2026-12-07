@@ -19,16 +19,14 @@ use anyhow::Context;
 use e3d_io::refno::RefNo;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::frozen_source::FrozenSource;
+use aios_e3d_record::frozen_source::FrozenSource;
 use crate::data_interface::generation_root::GenerationRoot;
 use crate::data_interface::ingest_progress;
 use crate::data_interface::manual_update::{ModelUnitResult, UnitGenStatus, UnitKind};
 use crate::data_interface::persist_writer::{
     Lane, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
-use crate::data_interface::task_end::{
-    RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome,
-};
+use aios_increment::task_end::{RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome};
 use crate::data_interface::task_registry::TaskRegistry;
 use crate::sul_db_link::LinkHandle;
 use crate::versioned_db::baseline_ingest::{self, StreamedBaseline};

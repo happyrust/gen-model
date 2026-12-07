@@ -33,7 +33,7 @@ use crate::data_interface::ele_ops::{
     ElementRows, PersistElementChange, PersistElementState, UdaKeyMap,
 };
 use crate::data_interface::pe_batch;
-use crate::data_interface::tx_limits::DataTxLimits;
+use aios_increment::tx_limits::DataTxLimits;
 
 /// `pe` 行原地替换时逐列覆盖的字段——与 `SPdmsElement::gen_sur_json` 写出的字段一一对应
 /// （`name` / `noun` / `dbnum` / `sesno` / `status_code` / `cata_hash` / `lock` / `deleted` / `refno` / `owner`）。
@@ -408,7 +408,7 @@ pub fn render_transactions(
         dbnum,
         uda_keys,
         mode,
-        crate::data_interface::tx_limits::data_tx_limits(),
+        crate::options::data_tx_limits(),
     )
 }
 
@@ -419,7 +419,7 @@ pub fn render_transactions_with_limits(
     dbnum: i32,
     uda_keys: &UdaKeyMap,
     mode: WriteMode,
-    limits: crate::data_interface::tx_limits::DataTxLimits,
+    limits: aios_increment::tx_limits::DataTxLimits,
 ) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
     let items = items_from_changes(changes, retired, dbnum, uda_keys);
     render_item_transactions_with_limits(&items, dbnum, mode, limits)
@@ -435,7 +435,7 @@ pub fn render_item_transactions(
         items,
         dbnum,
         mode,
-        crate::data_interface::tx_limits::data_tx_limits(),
+        crate::options::data_tx_limits(),
     )
 }
 
@@ -473,7 +473,7 @@ pub fn render_item_transactions_with_limits(
             None
         } else {
             let rendered = render_items(items, dbnum, mode);
-            match pe_batch::transaction_with_limits(
+            match aios_increment::pe_batch::transaction_with_limits(
                 dbnum as u32,
                 &rendered.ids,
                 &rendered.sql,
@@ -498,7 +498,7 @@ pub fn render_item_transactions_with_limits(
         }
         match failure {
             // 不是大小的事（id 不规范、正文解析不了）：点名是哪个元素，原样上报。
-            Some(error) if !error.is::<pe_batch::ExceedsTxLimits>() => Err(error.context(format!(
+            Some(error) if !error.is::<aios_increment::pe_batch::ExceedsTxLimits>() => Err(error.context(format!(
                 "render the transaction of element {}",
                 items[0].id()
             ))),
@@ -580,7 +580,7 @@ fn append_oversize_element(
     let whole_failure = move || {
         whole.unwrap_or_else(|| {
             let rendered = render_items(alone, dbnum, mode);
-            pe_batch::transaction_with_limits(db, &rendered.ids, &rendered.sql, limits)
+            aios_increment::pe_batch::transaction_with_limits(db, &rendered.ids, &rendered.sql, limits)
                 .err()
                 .unwrap_or_else(|| anyhow::anyhow!("its rows do not fit one transaction"))
         })
@@ -599,7 +599,7 @@ fn append_oversize_element(
 
     // 头块先不带边量一遍：它自己的行占多少，剩下的地方才是边的。
     let own = render_items_with_edge_cap(alone, dbnum, mode, 0);
-    let own_size = pe_batch::measure(db, &own.ids, &own.sql).map_err(&render_failed)?;
+    let own_size = aios_increment::pe_batch::measure(db, &own.ids, &own.sql).map_err(&render_failed)?;
     if own_size.bytes > limits.max_bytes || own_size.rows > limits.max_write_rows {
         return Err(too_big(whole_failure().context(format!(
             "its own rows alone take {} bytes / {} write rows, before any of its {} member edges",
@@ -610,7 +610,7 @@ fn append_oversize_element(
     }
     // 只装边的一笔事务里，边之外的固定开销（BEGIN / COMMIT 与那条语句的头尾）：拿只装头一条边的事务量出来。
     let one_edge =
-        pe_batch::measure(db, &ids, &owner_edge_insert(&edges[..1])).map_err(&render_failed)?;
+        aios_increment::pe_batch::measure(db, &ids, &owner_edge_insert(&edges[..1])).map_err(&render_failed)?;
     let head_room = Room {
         rows: limits.max_write_rows - own_size.rows,
         bytes: (limits.max_bytes - own_size.bytes)
@@ -630,12 +630,12 @@ fn append_oversize_element(
     loop {
         let head = render_items_with_edge_cap(alone, dbnum, mode, head_edges);
         let head_rows = own_size.rows + head_edges as u64;
-        match pe_batch::transaction_with_known_rows(db, &head.ids, &head.sql, head_rows, limits) {
+        match aios_increment::pe_batch::transaction_with_known_rows(db, &head.ids, &head.sql, head_rows, limits) {
             Ok(sql) => {
                 built.push(sql);
                 break;
             }
-            Err(error) if error.is::<pe_batch::ExceedsTxLimits>() => {
+            Err(error) if error.is::<aios_increment::pe_batch::ExceedsTxLimits>() => {
                 if head_edges == 0 {
                     return Err(too_big(error));
                 }
@@ -649,12 +649,12 @@ fn append_oversize_element(
         let mut take = edges_that_fit(rest, rest_room).max(1);
         loop {
             let chunk = owner_edge_insert(&rest[..take]);
-            match pe_batch::transaction_with_known_rows(db, &ids, &chunk, take as u64, limits) {
+            match aios_increment::pe_batch::transaction_with_known_rows(db, &ids, &chunk, take as u64, limits) {
                 Ok(sql) => {
                     built.push(sql);
                     break;
                 }
-                Err(error) if error.is::<pe_batch::ExceedsTxLimits>() => {
+                Err(error) if error.is::<aios_increment::pe_batch::ExceedsTxLimits>() => {
                     if take == 1 {
                         // 连一条边都装不下：上限小得不成样子。
                         return Err(too_big(error.context("one member edge alone does not fit")));
@@ -688,7 +688,7 @@ fn push_preamble_transactions(
     limits: DataTxLimits,
     out: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    match pe_batch::transaction_with_limits(dbnum, &[], writes, limits) {
+    match aios_increment::pe_batch::transaction_with_limits(dbnum, &[], writes, limits) {
         Ok(sql) => {
             out.push(sql);
             Ok(())
@@ -710,7 +710,7 @@ fn push_preamble_transactions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::ele_data::EleData;
+    use aios_e3d_record::ele_data::EleData;
     use aios_core::{NamedAttrValue, RefU64Vec};
 
     const DBNUM: i32 = 8000;
@@ -981,7 +981,7 @@ mod tests {
     #[test]
     fn element_transactions_carry_no_statistics_observation_block() {
         let items = items_from_changes(&fixture(), &[], DBNUM, &UdaKeyMap::empty());
-        let limits = crate::data_interface::tx_limits::DataTxLimits::default();
+        let limits = aios_increment::tx_limits::DataTxLimits::default();
         let (deferred, deferred_report) =
             render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, limits).unwrap();
         assert_eq!(deferred.len(), 1);
@@ -1049,7 +1049,7 @@ mod tests {
 
     fn assert_within(txs: &[String], limits: DataTxLimits) {
         for (index, tx) in txs.iter().enumerate() {
-            let rows = crate::data_interface::statement_check::estimate_write_rows(tx).unwrap();
+            let rows = aios_increment::statement_check::estimate_write_rows(tx).unwrap();
             assert!(
                 tx.len() <= limits.max_bytes && rows <= limits.max_write_rows,
                 "第 {index} 笔事务 {} 字节 / {rows} 行，超过上限 {limits:?}",
@@ -1150,7 +1150,7 @@ mod tests {
                 unreachable!()
             };
             let own = render_items_with_edge_cap(&items, DBNUM, mode, 0);
-            let own_rows = pe_batch::measure(DBNUM as u32, &own.ids, &own.sql).unwrap().rows;
+            let own_rows = aios_increment::pe_batch::measure(DBNUM as u32, &own.ids, &own.sql).unwrap().rows;
             let (txs, report) = render_item_transactions_with_limits(&items, DBNUM, mode, limits).unwrap();
             assert_within(&txs, limits);
             assert_eq!(txs.len(), 3, "{mode:?}");
@@ -1231,7 +1231,7 @@ mod tests {
             unreachable!()
         };
         let own = render_items_with_edge_cap(&items, DBNUM, WriteMode::Fresh, 0);
-        let own_bytes = pe_batch::measure(DBNUM as u32, &own.ids, &own.sql).unwrap().bytes;
+        let own_bytes = aios_increment::pe_batch::measure(DBNUM as u32, &own.ids, &own.sql).unwrap().bytes;
         let limits = DataTxLimits { max_bytes: own_bytes + 600,..Default::default() };
         let (txs, report) = render_item_transactions_with_limits(&items, DBNUM, WriteMode::Fresh, limits).unwrap();
         assert_within(&txs, limits);

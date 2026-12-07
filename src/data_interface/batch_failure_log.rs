@@ -283,7 +283,7 @@ fn to_record(failure: &BatchFailure<'_>, now: DateTime<Local>) -> Value {
     let max_attempts = park_after_of(failure.phase, failure.park_cause);
     let parked = failure.streak.is_some_and(|streak| streak >= max_attempts);
     let hex_context = failure.file_path.and_then(|fp| {
-        super::db_hex_inspect::capture_failure_hex_context(fp, failure.dbnum, failure.reason)
+        aios_db_hex::capture_failure_hex_context(fp, failure.dbnum, failure.reason)
     });
     json!({
         "event": "batch_failure",

@@ -301,9 +301,9 @@ pub(crate) fn render_rollback(
     dbnum: u32,
     target_watermark: i32,
     noun_tables: &[String],
-    intent: crate::data_interface::write_state::WriteIntent,
+    intent: aios_increment::write_state::WriteIntent,
 ) -> RollbackRender {
-    use crate::data_interface::write_state::WriteIntent;
+    use aios_increment::write_state::WriteIntent;
     let (data_face, model_face) = match intent {
         WriteIntent::ModelOnly => (false, true),
         WriteIntent::RoomOnly => (false, false),
@@ -371,16 +371,16 @@ pub(crate) fn render_rollback(
         // 复用一棵还留着被删构件包围盒的树（ADR-010 D4 的幽灵形态）。
         crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
         // 标记行最后删——它是回退的提交点：删除半途失败时 `writing` 还在，下一轮重放。
-        crate::data_interface::write_state::render_clear(dbnum),
+        aios_increment::write_state::render_clear(dbnum),
     ];
     RollbackRender { deletes, control }
 }
 
-/// 谓词删除按 [`tx_limits`](crate::data_interface::tx_limits) 合块：一笔事务装满字节 /
+/// 谓词删除按 [`tx_limits`](aios_increment::tx_limits) 合块：一笔事务装满字节 /
 /// 换掉的是 `prune_above_watermark` 原先「逐 pe 键一笔事务」的写法——7997 一窗几千个元素
 pub(crate) fn chunk_into_transactions(
     statements: &[String],
-    limits: crate::data_interface::tx_limits::DataTxLimits,
+    limits: aios_increment::tx_limits::DataTxLimits,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut chunk: Vec<&str> = Vec::new();
@@ -445,7 +445,7 @@ pub async fn rollback_to_watermark(
     db: &Surreal<Any>,
     dbnum: u32,
     target_watermark: i32,
-    intent: crate::data_interface::write_state::WriteIntent,
+    intent: aios_increment::write_state::WriteIntent,
 ) -> anyhow::Result<RollbackReport> {
     if dbnum == 0 {
         bail!("dbnum must be greater than zero");
@@ -458,7 +458,7 @@ pub async fn rollback_to_watermark(
     // 初始化 / 重初始化的 S 恒为 0：库里本来就没有「S 版本」可退，整库清空重排（§4.3-1）。
     if intent.wipes_whole_dbnum() {
         let wipe = wipe_dbnum_for_reinit_on(db, dbnum).await?;
-        crate::data_interface::write_state::clear_marker_on(db, dbnum).await?;
+        aios_increment::write_state::clear_marker_on(db, dbnum).await?;
         return Ok(RollbackReport {
             dbnum,
             target_watermark: 0,
@@ -499,13 +499,13 @@ pub(crate) async fn rollback_to_watermark_on(
     db: &Surreal<Any>,
     dbnum: u32,
     target_watermark: i32,
-    intent: crate::data_interface::write_state::WriteIntent,
+    intent: aios_increment::write_state::WriteIntent,
 ) -> anyhow::Result<RollbackReport> {
     let started = Instant::now();
     if intent.wipes_whole_dbnum() {
         // 初始化的 S 恒为 0：库里没有「S 版本」可退，整库清空（水位行清值不删行）；
         let wipe = wipe_dbnum_rows_on(db, dbnum, WatermarkDisposal::ResetForReinit).await?;
-        db.query(crate::data_interface::write_state::render_clear(dbnum))
+        db.query(aios_increment::write_state::render_clear(dbnum))
             .await
             .with_context(|| format!("rollback dbnum {dbnum} clear write marker after wipe"))?
             .check()
@@ -527,7 +527,7 @@ pub(crate) async fn rollback_to_watermark_on(
     let render = render_rollback(dbnum, target_watermark, &noun_tables, intent);
     let batches = chunk_into_transactions(
         &render.deletes,
-        crate::data_interface::tx_limits::data_tx_limits(),
+        crate::options::data_tx_limits(),
     );
     for (index, batch) in batches.iter().enumerate() {
         db.query(batch)
@@ -875,7 +875,7 @@ pub(crate) async fn wipe_dbnum_for_upgrade_on(
             queued.purged, queued.stale
         );
     }
-    super::pe_batch::require_no_event_on(db).await?;
+    aios_increment::pe_batch::require_no_event_on(db).await?;
     let started = Instant::now();
     let commit_guard = crate::data_interface::batch_worker::DATA_COMMIT_SERIAL
         .lock()
@@ -930,7 +930,7 @@ pub(crate) fn union_catalogue_dbnums(
 /// 不动 `dbnum_watermark` 和交付台账。失败时调用方不得排重新解析批次；再发起一次是幂等的。
 /// 锁序与 [`wipe_dbnum_rows`] 相同。
 pub async fn wipe_shared_parse_rows_for_upgrade() -> anyhow::Result<SharedParseWipeReport> {
-    super::pe_batch::require_no_event_on(&SUL_DB).await?;
+    aios_increment::pe_batch::require_no_event_on(&SUL_DB).await?;
     let _commit_guard = crate::data_interface::batch_worker::DATA_COMMIT_SERIAL
         .lock()
         .await;
@@ -1435,7 +1435,7 @@ async fn wipe_dbnum_rows_guarded_on(
     if dbnum == 0 {
         bail!("dbnum must be greater than zero");
     }
-    super::pe_batch::require_no_event_on(db).await?;
+    aios_increment::pe_batch::require_no_event_on(db).await?;
     let started = Instant::now();
     let _commit_guard = crate::data_interface::batch_worker::DATA_COMMIT_SERIAL
         .lock()
@@ -1756,7 +1756,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::write_state::WriteIntent;
+    use aios_increment::write_state::WriteIntent;
 
     #[test]
     fn renders_ref0_ranges_and_keeps_metadata_last() {
@@ -2204,14 +2204,14 @@ mod tests {
             .map(|index| format!("N{index}"))
             .collect::<Vec<_>>();
         let render = render_rollback(7997, 41, &nouns, WriteIntent::ApplyWindow);
-        let roomy = chunk_into_transactions(&render.deletes, crate::data_interface::tx_limits::DataTxLimits::default());
+        let roomy = chunk_into_transactions(&render.deletes, aios_increment::tx_limits::DataTxLimits::default());
         assert_eq!(roomy.len(), 1, "生效上限下 306 条谓词删只要一笔事务");
         assert!(roomy[0].starts_with("BEGIN TRANSACTION;\n"));
         assert!(roomy[0].ends_with("\nCOMMIT TRANSACTION;"));
 
         let tight = chunk_into_transactions(
             &render.deletes,
-            crate::data_interface::tx_limits::DataTxLimits { max_write_rows: 50,..Default::default() },
+            aios_increment::tx_limits::DataTxLimits { max_write_rows: 50,..Default::default() },
         );
         assert_eq!(tight.len(), render.deletes.len().div_ceil(50));
         for batch in &tight {
@@ -2224,14 +2224,14 @@ mod tests {
         }
         let byte_capped = chunk_into_transactions(
             &render.deletes,
-            crate::data_interface::tx_limits::DataTxLimits { max_bytes: 1,..Default::default() },
+            aios_increment::tx_limits::DataTxLimits { max_bytes: 1,..Default::default() },
         );
         assert_eq!(byte_capped.len(), render.deletes.len());
     }
 
     #[test]
     fn initialize_and_reinitialize_take_the_wipe_path() {
-        use crate::data_interface::write_state::WriteIntent;
+        use aios_increment::write_state::WriteIntent;
         let source = include_str!("fast_delete.rs");
         let body = source
             .split_once("pub async fn rollback_to_watermark(")

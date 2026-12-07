@@ -671,7 +671,7 @@ pub fn scope_window(scope: &NodeScope, from_sesno: u32) -> Result<(Arc<WindowFac
 
 /// 某个会话的保存时刻。水位与文件最新那两个号的时刻调用方手里已经有了，只有别的号才走到会话链上。
 fn chain_time(source_file: &Path, sesno: u32) -> Option<String> {
-    crate::data_interface::db_file_header::session_chain(source_file)
+    aios_e3d_record::db_file_header::session_chain(source_file)
         .ok()?
         .iter()
         .find(|stamp| stamp.sesno == sesno)?

@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::data_interface::ele_data::EleData;
+use aios_e3d_record::ele_data::EleData;
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 use aios_core::{NamedAttrValue, RefU64, RefU64Vec, RefnoEnum};
 use surrealdb::Surreal;
@@ -19,7 +19,7 @@ use crate::data_interface::model_update_plan::ModelUpdatePlan;
 use crate::data_interface::table_parity::{
     apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
 };
-use crate::data_interface::write_state::{WRITE_STATE_TABLE, WriteIntent, render_mark_writing};
+use aios_increment::write_state::{WRITE_STATE_TABLE, WriteIntent, render_mark_writing};
 
 /// 保留段 dbnum / refno，避开其它夹具（GLOBAL_AABB_TREE 等进程级共享物不在本文件的
 /// 调用树上，但 refno 空间仍按惯例隔开）。
@@ -484,7 +484,7 @@ fn production_batches(f: &Fixture) -> Vec<String> {
 
 /// 同一渲染器、元素上限压到 `elements`：让每 N 个元素自成一块，把块边界（= 崩溃点）全部暴露出来。
 fn production_batches_with_elements(f: &Fixture, elements: usize) -> Vec<String> {
-    let limits = crate::data_interface::tx_limits::DataTxLimits { elements,..Default::default() };
+    let limits = aios_increment::tx_limits::DataTxLimits { elements,..Default::default() };
     let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
         &production_changes(f),
         &retired_rows(f),
@@ -1020,7 +1020,7 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
         }
 
         // 每个事务边界崩一次 → 整窗口重放：终态与一次成功逐表相等。
-        let limits = crate::data_interface::tx_limits::DataTxLimits { elements: 1,..Default::default() };
+        let limits = aios_increment::tx_limits::DataTxLimits { elements: 1,..Default::default() };
         let (small, _) = crate::data_interface::element_batch::render_transactions_with_limits(
             &changes,
             &[],
@@ -1129,12 +1129,12 @@ async fn run_step(db: &Surreal<Any>, step: &Step) {
         Step::TaskEnd => {
             let receipt = crate::data_interface::task_end::commit_task_end_on(
                 db,
-                &crate::data_interface::task_end::TaskEnd {
+                &aios_increment::task_end::TaskEnd {
                     dbnum: DBNUM,
                     target_sesno: END_SESNO,
                     data: None,
                     target_time: None,
-                    model: Some(crate::data_interface::task_end::TaskModelOutcome {
+                    model: Some(aios_increment::task_end::TaskModelOutcome {
                         all_roots_ok: true,
                         dead_roots: 0,
                         catalogue_sessions: None,
@@ -1246,7 +1246,7 @@ async fn assert_converged(
         }),
         "{context}: 两水位都该在 T"
     );
-    let marker = crate::data_interface::write_state::load_on(db, DBNUM)
+    let marker = aios_increment::write_state::load_on(db, DBNUM)
         .await.expect("load marker").expect("marker row stays after finished");
     assert_eq!(marker.status, "finished", "{context}: 收尾那一笔盖成 finished");
     assert_eq!(
@@ -1278,7 +1278,7 @@ async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_t
     run_steps(&clean, &steps).await;
     let expected = snapshot_data_tables(&clean).await.expect("clean snapshot");
     assert_eq!(
-        crate::data_interface::write_state::load_on(&clean, DBNUM)
+        aios_increment::write_state::load_on(&clean, DBNUM)
             .await
             .unwrap()
             .map(|marker| marker.status),
@@ -1504,7 +1504,7 @@ fn initialization_steps(f: &Fixture) -> Vec<Step> {
         ],
     )]);
     let changes = crate::data_interface::ele_ops::terminal_persist_changes(&window, &HashMap::new());
-    let limits = crate::data_interface::tx_limits::DataTxLimits { elements: 1,..Default::default() };
+    let limits = aios_increment::tx_limits::DataTxLimits { elements: 1,..Default::default() };
     let (batches, _) = crate::data_interface::element_batch::render_transactions_with_limits(
         &changes,
         &[],
@@ -1568,12 +1568,12 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
         assert!(!production.contains(forbidden), "increment_tail.rs 生产段不许出现 {forbidden:?}");
     }
 
-    let end = crate::data_interface::task_end::TaskEnd {
+    let end = aios_increment::task_end::TaskEnd {
         dbnum: DBNUM,
         target_sesno: END_SESNO,
         data: None,
         target_time: None,
-        model: Some(crate::data_interface::task_end::TaskModelOutcome {
+        model: Some(aios_increment::task_end::TaskModelOutcome {
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: None,

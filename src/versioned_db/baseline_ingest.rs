@@ -25,7 +25,7 @@ use crate::data_interface::e3d_collector::{
     BaselineChunk, BaselineStats, stream_baseline_with_progress,
 };
 use crate::data_interface::ingest_progress::{self, IngestProgress};
-use crate::data_interface::frozen_source::FrozenSource;
+use aios_e3d_record::frozen_source::FrozenSource;
 use crate::data_interface::persist_writer::WriteSegment;
 use crate::data_interface::uda_keys::UdaKeyMap;
 use crate::sul_db_link::{LinkHandle, LinkKind, LinkLost};
@@ -250,12 +250,12 @@ pub(crate) async fn mark_initialization_writing_on(
     dbnum: u32,
     target_sesno: u32,
 ) -> anyhow::Result<()> {
-    crate::data_interface::write_state::mark_writing_on(
+    aios_increment::write_state::mark_writing_on(
         db,
         dbnum,
         0,
         target_sesno as i32,
-        crate::data_interface::write_state::WriteIntent::Initialize,
+        aios_increment::write_state::WriteIntent::Initialize,
     )
     .await
     .with_context(|| format!("基线写入标记未落 dbnum={dbnum}：没有标记就没有崩溃出路"))
@@ -341,7 +341,7 @@ pub(crate) async fn stream_frozen_into_on(
     );
 
     // 老库摘 legacy 事件；`execute_on` 里的 `require_no_event_on` 是硬闸，这一步让老库能过闸。
-    crate::data_interface::pe_batch::retire_event_on(db).await?;
+    aios_increment::pe_batch::retire_event_on(db).await?;
     // `ATT_UDA` 的 `u` 链接要把 UKEY 换成 `UDA:<refno>`；DICT 相先于 DESI 相，定义此时已在库里。
     // 查不到的键记账、随文件回执打一行，不静默丢。
     let uda_keys = Arc::new(UdaKeyMap::load_on(db).await.with_context(|| {
@@ -1068,7 +1068,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_initialization_marker_lands_in_the_given_database() {
-        use crate::data_interface::write_state::{WriteIntent, load_on};
+        use aios_increment::write_state::{WriteIntent, load_on};
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("baseline_ingest").use_db("marker").await.unwrap();
 
@@ -1083,7 +1083,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_streaming_half_retires_the_legacy_event_on_the_given_database() {
-        use crate::data_interface::pe_batch::require_no_event_on;
+        use aios_increment::pe_batch::require_no_event_on;
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("baseline_ingest").use_db("retire").await.unwrap();
         db.query("DEFINE EVENT update_dbnum_event ON pe WHEN true THEN { RETURN NONE; };")

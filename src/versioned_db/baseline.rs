@@ -14,15 +14,16 @@ use crate::data_interface::ele_ops::{ElementRows, UdaKeyMap};
 use crate::data_interface::element_batch::{
     BatchItem, ElementBatchReport, WriteMode, render_item_transactions_with_limits,
 };
-use crate::data_interface::tx_limits::{DataTxLimits, data_tx_limits};
+use aios_increment::tx_limits::DataTxLimits;
+use crate::options::data_tx_limits;
 
 /// Resolve a baseline input before crossing a spawned parser boundary.
 pub(crate) fn source_for_file(
     path: &std::path::Path,
     target: Option<u32>,
-    active: Option<&crate::data_interface::frozen_source::FrozenSource>,
-) -> anyhow::Result<crate::data_interface::frozen_source::FrozenSource> {
-    use crate::data_interface::frozen_source::FrozenSource;
+    active: Option<&aios_e3d_record::frozen_source::FrozenSource>,
+) -> anyhow::Result<aios_e3d_record::frozen_source::FrozenSource> {
+    use aios_e3d_record::frozen_source::FrozenSource;
     if let Some(active) = active {
         if active.matches_path(path) {
             anyhow::ensure!(
@@ -90,7 +91,7 @@ fn render_baseline_batches_into(
 }
 
 /// 行 id 与增量路同一口径：`PersistElementChange::id` 用 `refno.to_string()`，
-fn element_id(element: &crate::data_interface::ele_data::EleData) -> String {
+fn element_id(element: &aios_e3d_record::ele_data::EleData) -> String {
     let refno: RefU64 = element.refno;
     refno.to_string()
 }
@@ -98,7 +99,7 @@ fn element_id(element: &crate::data_interface::ele_data::EleData) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::ele_data::EleData;
+    use aios_e3d_record::ele_data::EleData;
     use aios_core::NamedAttrValue;
     use aios_core::RefU64Vec;
     use aios_core::types::whole_attmap::ExplicitAttr;

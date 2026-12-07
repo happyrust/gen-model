@@ -622,7 +622,7 @@ pub(crate) struct FrozenDesignSources {
     /// 各 DESI 的提交令牌，按 dbnum 序。
     pub tokens: Vec<String>,
     /// 各 DESI 的冻结源，按 dbnum 序。
-    pub sources: Vec<crate::data_interface::frozen_source::FrozenSource>,
+    pub sources: Vec<aios_e3d_record::frozen_source::FrozenSource>,
     /// MDB 声明了、搜索根里却没有文件的 DESI `(dbnum, 名字)`（ADR-073 D8）：不在 `sources` 里。
     /// 常驻房间模型按有的文件建、把这份清单带到 `/health` 与启动横幅；此前这里是一句
     pub missing_design: Vec<(u32, String)>,
@@ -691,7 +691,7 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
                     .sesno
                 }
             };
-            crate::data_interface::frozen_source::FrozenSource::capture_at(&pin.file, sesno)
+            aios_e3d_record::frozen_source::FrozenSource::capture_at(&pin.file, sesno)
         })
     });
     let mut sources = futures::future::try_join_all(capture_tasks).await?;
@@ -714,7 +714,7 @@ struct PendingTopologyMiss {
     index: usize,
     dbnum: u32,
     sesno: u32,
-    source: crate::data_interface::frozen_source::FrozenSource,
+    source: aios_e3d_record::frozen_source::FrozenSource,
     file_token: String,
     key: (u32, u32, String, RoomHierarchy),
     artifact_key: String,
@@ -723,7 +723,7 @@ struct PendingTopologyMiss {
 /// 逐文件取分组：进程内缓存 → 盘上工件 → 都没有的交给 `build_misses` 重扫设计文件，重扫结果写回这两处。
 /// `policy` 为「全部重新生成」（重新初始化房间模型，Spec 036）时前两步**不读**，每个文件都重扫；写回照旧，
 async fn load_topology_groups_with_cache<F, Fut>(
-    sources: &[crate::data_interface::frozen_source::FrozenSource],
+    sources: &[aios_e3d_record::frozen_source::FrozenSource],
     composite: &str,
     hierarchy: RoomHierarchy,
     cache_dir: &Path,
@@ -1450,7 +1450,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_topology_loader_preserves_order_handles_partial_hits_and_propagates_errors() {
-        use crate::data_interface::frozen_source::FrozenSource;
+        use aios_e3d_record::frozen_source::FrozenSource;
         use crate::fast_model::room_load::{GroupLoadCounts, RoomLoadPolicy};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let _serial = group_cache_test_guard();
@@ -1587,7 +1587,7 @@ mod tests {
 
     #[tokio::test]
     async fn regenerate_rescans_every_file_and_leaves_both_caches_holding_the_fresh_groups() {
-        use crate::data_interface::frozen_source::FrozenSource;
+        use aios_e3d_record::frozen_source::FrozenSource;
         use crate::fast_model::room_load::{GroupLoadCounts, RoomLoadPolicy};
         use std::sync::atomic::{AtomicUsize, Ordering};
         type Built = Vec<(

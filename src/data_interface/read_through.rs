@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use super::db_file_header::session_chain;
+use aios_e3d_record::db_file_header::session_chain;
 use super::e3d_collector::{PageSessions, read_ele_data, read_ele_data_with_uda_catalog};
 use super::ele_ops::{ElementRows, UdaKeyMap, UdaRowPolicy};
 use super::pe_batch;
@@ -649,7 +649,7 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("stats").use_db("read_through").await.unwrap();
         let refno = RefU64::from_two_nums(24384, 1);
-        let mut data = crate::data_interface::ele_data::EleData::default();
+        let mut data = aios_e3d_record::ele_data::EleData::default();
         data.refno = refno;
         data.name = "/STATS-BOX".into();
         let map = &mut data.whole_attmap.attmap.map;

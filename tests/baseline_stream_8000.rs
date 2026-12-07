@@ -12,10 +12,10 @@ mod archive;
 
 use aios_core::RefnoEnum;
 use aios_core::pdms_types::RefU64;
-use aios_database::data_interface::db_file_header::snapshot_presence;
+use aios_e3d_record::db_file_header::snapshot_presence;
 use aios_database::data_interface::e3d_collector::{read_element_at, stream_baseline};
-use aios_database::data_interface::ele_data::EleData;
-use aios_database::data_interface::frozen_source::FrozenSource;
+use aios_e3d_record::ele_data::EleData;
+use aios_e3d_record::frozen_source::FrozenSource;
 use archive::verify_and_extract;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

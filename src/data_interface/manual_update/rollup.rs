@@ -14,7 +14,7 @@ use aios_core::pdms_types::RefU64;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefnoEnum, SUL_DB};
 use surrealdb::sql::Thing;
 
-use crate::data_interface::db_file_header::DbBasicInfo;
+use aios_e3d_record::db_file_header::DbBasicInfo;
 
 use crate::data_interface::increment_host::{ManualEnqueueOptions, ManualEnqueueReceipt, ShadowedCandidate};
 use crate::data_interface::batch_worker::TaskEnv;

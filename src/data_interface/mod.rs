@@ -12,16 +12,12 @@ pub mod pe_batch;
 /// 落盘写者（ADR-077）：按 lane 的有界通道 + 后台单写者，属性 / 模型各一条 lane，不同 lane 并发、同 lane 串行。
 pub mod persist_writer;
 /// 数据面事务切块上限（plan 2026-09-06 §3 D3）：2 MiB / 5000 行 / 1000 元素，可配。
-pub mod tx_limits;
 pub mod uda_catalog_provider;
 // pub mod spatial_model;
-pub mod interface;
 pub mod structs;
 pub mod tidb_manager;
 
-pub mod mesh_manager;
 
-pub mod db_manager;
 
 pub mod project_paths;
 
@@ -60,7 +56,6 @@ pub mod datacenter_read_set;
 pub mod sesno_range;
 
 /// 数据面的元素记录 `EleData`（自 old-parse-pdms-db `parse::EleData` 原样搬入，e3d-io 收集器的产物）。
-pub use aios_e3d_record::ele_data;
 
 pub mod direct_pipe_catalog;
 pub mod direct_spec_catalog;
@@ -72,7 +67,6 @@ pub mod pipe_model_adapter;
 pub mod uda_keys;
 
 /// 库文件头 / 会话页读法（e3d-io 版，替代 `DbPageBasicInfo` / `PdmsIO`）。
-pub use aios_e3d_record::db_file_header;
 
 /// 按 dbnum 的文件世代账本：`(FileIdentity, latest_sesno)` 任一变化 +1，区分会话前进 / 回滚 / 换文件
 /// （母计划不变量 7；阶段 4/5 切片接线，本模块纯内存）。
@@ -82,7 +76,6 @@ pub mod db_generation;
 pub mod dabacon_tag_summary;
 
 /// 冻结源：收集时冻住的文件世代与目标会话（替代 `SnapshotToken` / `DabaconSnapshot`）。
-pub use aios_e3d_record::frozen_source;
 
 /// dbnum 任务收尾的一笔控制面事务：数据 / 模型 / 房间水位 + 写入标记，事实全来自任务内存
 /// （ADR-071 D3）。
@@ -198,10 +191,8 @@ pub mod direct_tree;
 pub mod model_source;
 
 /// e3d-io 的 `ElementExtraction` → 生成链消费的 `NamedAttrMap`（ADR-053 Q4）。
-pub use aios_e3d_record::direct_attmap;
 
 /// ADR-053 D3：type / name / backref 三个派生索引，一次全树扫描预建，
-pub use aios_e3d_record::direct_index;
 
 pub mod parse_error;
 
@@ -224,7 +215,6 @@ pub mod room_recompute;
 /// 反向传播（ADR-073 D13 反查）：面板变了 → 拿新盒查全局树 / 管身（谁进来）+ 库上名下的成员边（谁离开）→ 折成本库受影响的根，整库重算降为兜底。
 pub mod room_reverse;
 /// SCOSEL 规则编解码与纯函数求值器（M1）：只回答「这条规则命中了哪些元素」，不碰 store、不碰文件。
-pub use aios_scosel::{scosel, scosel_eval};
 
 /// Core3D 粒度/去重规则的可执行参考模型。**不在生产路径上**——它是给
 pub mod core3d_reference;
@@ -287,7 +277,6 @@ pub mod batch_worker;
 
 pub mod batch_failure_log;
 /// 库文件二进制 Hex 诊断（拍照排查用）。不跟着 http_api 走：失败落盘时要抓现场，console 构建也要。
-pub use aios_db_hex as db_hex_inspect;
 
 pub mod task_registry;
 
@@ -314,7 +303,6 @@ mod direct_window_replay_parity;
 mod projection_removal_contract;
 
 /// 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬出来。
-pub use aios_increment::statement_check;
 pub(crate) mod candidate_probe;
 
 /// old-pdms-io 退出护栏（`docs/plans/2026-09-03-old-pdms-io-retirement-inventory.md` §0；

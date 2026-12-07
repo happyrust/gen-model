@@ -2,12 +2,12 @@
 //! 补齐 `docs/specs/incr-gen-audit-aux/increment-change-types.md` 与
 //! - CT-W3 / CT-C4：仅戳会计会话 30% 比例护栏净扣、无几何入口门与非 DESI 批次队列隔离；
 
+use aios_e3d_record::ele_data::EleData;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use aios_core::pdms_types::{RefU64, RefU64Vec};
 use aios_core::{NamedAttrValue, RefnoEnum};
 use aios_database::data_interface::{
-    ele_data::EleData,
     ele_ops::{ChildrenDelta, EleOperationData, EleOperationDetail, ModifiedElement, classify_children_delta},
     generation_root::{ GenerationRoot, GenerationRootKind, resolve_delivery_unit_types, },
     increment_host::{

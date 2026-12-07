@@ -112,7 +112,8 @@ fn the_batch_side_barrier_needs_the_frozen_end_a_clean_batch_and_every_unit() {
 /// 而「未触根到 T 仍有效」在 ADR-079 之后没有别的载体——`gen_root` 退役了，库里一行都不改，
 #[test]
 fn a_window_with_no_model_work_still_stamps_the_model_watermark() {
-    use crate::data_interface::task_end::{ RoomGenerationStamp, TaskEnd, TaskModelOutcome, render_task_end_tail, };
+    use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
+use crate::data_interface::task_end::{render_task_end_tail};
     use crate::fast_model::model_write_behind::RootsFlushOutcome;
     assert!(batch_round_complete(Some(42), 42, ManualUpdateStatus::Success, &[]), "regen 为空的窗口也是一轮完整的追平");
     let flush = RootsFlushOutcome::default();
@@ -257,7 +258,8 @@ fn nothing_outside_the_task_writes_model_sesno() {
 /// 增量路计划 D3：判死的根记进 `dead_roots`、对应单元记 Failed 带 `durable flush:`，收尾那一笔
 #[test]
 fn an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_marker_finished() {
-    use crate::data_interface::task_end::{ RoomGenerationStamp, TaskEnd, TaskModelOutcome, render_task_end_tail, };
+    use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
+use crate::data_interface::task_end::{render_task_end_tail};
     use crate::fast_model::model_write_behind::RootsFlushOutcome;
     use e3d_io::refno::RefNo;
     let blocked = RefNo::new(8000, 7);
@@ -341,7 +343,7 @@ fn an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_mar
 
 #[test]
 fn only_a_task_that_speaks_for_the_whole_library_stamps_the_durable_room_generation() {
-    use crate::data_interface::task_end::RoomGenerationStamp;
+    use aios_increment::task_end::RoomGenerationStamp;
     let now = || Ok(Some("efd4ebe1".to_owned()));
     let blocked = || Err(anyhow::anyhow!("blocked"));
     assert_eq!(room_generation_stamp_of(now(), LibraryRoomClaim::None), RoomGenerationStamp::Untouched);
@@ -855,9 +857,9 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
         body.find(needle)
             .unwrap_or_else(|| panic!("缺 {needle}\n{body}"))
     };
-    let recovery_read = at("write_state::load_on(env.db, job.dbnum).await");
-    let recovery_intent = at("write_state::recovery_batch_intent(marker.intent)");
-    let mark = at("write_state::mark_writing_on(");
+    let recovery_read = at("aios_increment::write_state::load_on(env.db, job.dbnum).await");
+    let recovery_intent = at("aios_increment::write_state::recovery_batch_intent(marker.intent)");
+    let mark = at("aios_increment::write_state::mark_writing_on(");
     let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings)");
     let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings)");
     assert!(recovery_read < recovery_intent && recovery_intent < mark, "先裁决整库恢复、再落标记: {body}");
@@ -872,7 +874,7 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
 #[test]
 fn the_write_marker_window_never_overstates_the_start_sesno() {
     use crate::data_interface::increment_host::{BatchIntent, DataPhase};
-    use crate::data_interface::write_state::WriteIntent;
+    use aios_increment::write_state::WriteIntent;
     let job = |intent: BatchIntent, start_sesno: i32, model_start: Option<i32>| FrozenBatch {
         task_id: "t".into(),
         project: "p".into(),

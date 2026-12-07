@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use aios_core::RefU64;
-use aios_database::data_interface::db_file_header;
+use aios_e3d_record::db_file_header;
 use aios_database::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
 use aios_database::data_interface::increment_pipeline::IncrementPipeline;
 use aios_database::data_interface::model_impact::{classify_operation_effects, owner_change};

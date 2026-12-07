@@ -769,11 +769,11 @@ fn scan_db_ref0s(path: &Path, project: &str) -> anyhow::Result<Vec<u32>> {
     }
 }
 
-fn scan_db_header(path: &Path) -> Option<crate::data_interface::db_file_header::DbBasicInfo> {
+fn scan_db_header(path: &Path) -> Option<aios_e3d_record::db_file_header::DbBasicInfo> {
     // 库类型取 `+0x20` 的类型字（`DbDescriptor::db_type_hash`），与另外三条读头路径
     // （自动重扫 / 手动候选扫描 / CATA 候选枚举）同一口径。此前这里反哈希的是
     // `descriptor().noun`——e3d-io 现版里那是 `+0x04` 第 0 页自身的 noun 字，不是库类型。
-    let info = crate::data_interface::db_file_header::DbBasicInfo::read(path)?;
+    let info = aios_e3d_record::db_file_header::DbBasicInfo::read(path)?;
     (info.db_no != 0 && !info.db_type.is_empty()).then_some(info)
 }
 
@@ -1240,7 +1240,7 @@ fn catalogue_identity(path: &Path) -> Option<CatalogueIdentity> {
     if fingerprint.is_empty() {
         return None;
     }
-    let target_sesno = crate::data_interface::frozen_source::FrozenSource::capture(path)
+    let target_sesno = aios_e3d_record::frozen_source::FrozenSource::capture(path)
         .ok()?
         .target_sesno();
     Some(CatalogueIdentity {
@@ -2111,7 +2111,7 @@ mod tests {
             sql.starts_with("BEGIN TRANSACTION;") && sql.ends_with("COMMIT TRANSACTION;"),
             "删除与重插必须共用一个显式事务: {sql}"
         );
-        crate::data_interface::statement_check::validate_statement(&sql)
+        aios_increment::statement_check::validate_statement(&sql)
             .expect("owner 替换事务必须满足 ReplaySafe");
     }
 

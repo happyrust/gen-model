@@ -1005,7 +1005,7 @@ impl ContractScope {
     }
 }
 
-impl aios_database::data_interface::scosel_eval::ScoselScope for ContractScope {
+impl aios_scosel::scosel_eval::ScoselScope for ContractScope {
     fn refnos_with_attr_text(&self, attr_hash: u32, text: &str) -> std::collections::HashSet<RefU64> {
         self.texts
             .get(&(attr_hash, text.to_string()))
@@ -1024,10 +1024,10 @@ const CONTRACT_ZONE_HASH: u32 = 640_493;
 ///    规则槽，原因码是 scosel_unsupported / scosel_eval_failed」，不真的放一条规则槽进去，
 fn group_contract_rule_store() -> aios_database::data_interface::group_membership::fake_store::FakeStore
 {
-    use aios_database::data_interface::scosel::{
+    use aios_scosel::scosel::{
         ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
     };
-    use aios_database::data_interface::scosel_eval::desc_attribute_hash;
+    use aios_scosel::scosel_eval::desc_attribute_hash;
     let r = RefU64::from_two_nums;
     let mut store = group_contract_store();
     store.add(r(1, 8), "ZONE", &[]);
@@ -1067,7 +1067,7 @@ fn group_contract_rule_store() -> aios_database::data_interface::group_membershi
 }
 
 fn group_contract_rule_scope() -> ContractScope {
-    use aios_database::data_interface::scosel_eval::desc_attribute_hash;
+    use aios_scosel::scosel_eval::desc_attribute_hash;
     let r = RefU64::from_two_nums;
     ContractScope::default()
         .with_text(desc_attribute_hash(), "AREA01PIPE", &[r(1, 8)])
@@ -1228,10 +1228,10 @@ fn the_three_member_keys_are_decided_per_row_kind() {
 fn a_rule_member_reaches_the_response_with_all_three_keys() {
     use aios_database::data_interface::direct_tree::{ResolvedChild, ResolvedChildren};
     use aios_database::data_interface::group_membership::fake_store::FakeStore;
-    use aios_database::data_interface::scosel::{
+    use aios_scosel::scosel::{
         ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
     };
-    use aios_database::data_interface::scosel_eval::{ScoselScope, desc_attribute_hash};
+    use aios_scosel::scosel_eval::{ScoselScope, desc_attribute_hash};
 
     #[derive(Default)]
     struct FixtureScope {
@@ -1334,10 +1334,10 @@ fn secondary_parents_on_the_ancestor_chain_match_the_group_contract() {
 fn a_rule_hit_secondary_parent_sets_rule_and_keeps_via_null() {
     use aios_database::data_interface::group_membership::fake_store::FakeStore;
     use aios_database::data_interface::group_membership::GroupIndex;
-    use aios_database::data_interface::scosel::{
+    use aios_scosel::scosel::{
         ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
     };
-    use aios_database::data_interface::scosel_eval::{ScoselScope, desc_attribute_hash};
+    use aios_scosel::scosel_eval::{ScoselScope, desc_attribute_hash};
 
     #[derive(Default)]
     struct FixtureScope {

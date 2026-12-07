@@ -149,7 +149,7 @@ fn header(py: Python<'_>, path: PathBuf) -> PyResult<Py<PyAny>> {
 }
 
 fn header_impl(path: &Path) -> anyhow::Result<serde_json::Value> {
-    let info = aios_database::data_interface::db_file_header::DbFileHeader::read(path)?;
+    let info = aios_e3d_record::db_file_header::DbFileHeader::read(path)?;
     Ok(serde_json::json!({
         "db_type": info.db_type,
         "dbnum": info.dbnum,
@@ -218,7 +218,7 @@ fn sessions(py: Python<'_>, path: PathBuf) -> PyResult<Py<PyAny>> {
 }
 
 fn sessions_impl(path: &Path) -> anyhow::Result<serde_json::Value> {
-    let sessions = aios_database::data_interface::db_file_header::session_chain(path)?;
+    let sessions = aios_e3d_record::db_file_header::session_chain(path)?;
     let rows = sessions
         .into_iter()
         .map(|session| {
@@ -267,9 +267,9 @@ fn element_impl(path: &Path, refno: &str, sesno: Option<u32>) -> anyhow::Result<
         .map_err(|_| anyhow::anyhow!("refno 形态不认识: {refno}（要 a_b / a/b / pe:a_b）"))?;
     let frozen = match sesno {
         Some(sesno) => {
-            aios_database::data_interface::frozen_source::FrozenSource::capture_at(path, sesno)
+            aios_e3d_record::frozen_source::FrozenSource::capture_at(path, sesno)
         }
-        None => aios_database::data_interface::frozen_source::FrozenSource::capture(path),
+        None => aios_e3d_record::frozen_source::FrozenSource::capture(path),
     }
     .map_err(|error| anyhow::anyhow!("冻结 dabacon 源失败: {error}"))?;
     let data = aios_database::data_interface::e3d_collector::read_element_at(&frozen, parsed)?;
@@ -308,7 +308,7 @@ fn net_window(
             let target =
                 u32::try_from(end).map_err(|_| anyhow::anyhow!("窗口终点会话号非法: {end}"))?;
             // 与生产同一份收集器（e3d-io 底座）：冻结源钉在窗口终点，再做两端索引差分。
-            let frozen = aios_database::data_interface::frozen_source::FrozenSource::capture_at(
+            let frozen = aios_e3d_record::frozen_source::FrozenSource::capture_at(
                 &path, target,
             )
             .map_err(|error| anyhow::anyhow!("冻结 dabacon 源失败: {error}"))?;

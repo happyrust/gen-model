@@ -545,7 +545,7 @@ pub fn apply_file(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                let info = aios_database::data_interface::db_file_header::DbFileHeader::read(&path)
+                let info = aios_e3d_record::db_file_header::DbFileHeader::read(&path)
                     .map_err(|error| anyhow::anyhow!("读取库文件头失败: {error}"))?;
                 let dbnum = info.dbnum as u32;
                 let db_type = info.db_type.clone();
@@ -753,7 +753,7 @@ pub fn resolve_window(py: Python<'_>, path: PathBuf, skip_cata: bool) -> PyResul
         .detach(|| {
             runtime().block_on(async {
                 let header =
-                    aios_database::data_interface::db_file_header::DbFileHeader::read(&path)
+                    aios_e3d_record::db_file_header::DbFileHeader::read(&path)
                         .map_err(|error| anyhow::anyhow!("读取库文件头失败: {error}"))?;
                 let dbnum = header.dbnum as u32;
                 let db_type = header.db_type.clone();
@@ -3264,12 +3264,12 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
 // ── sync ────────────────────────────────────────────────────────────────────
 
 fn model_outcome_json(
-    model: &aios_database::data_interface::task_end::TaskModelOutcome,
+    model: &aios_increment::task_end::TaskModelOutcome,
     units_total: usize,
     units_succeeded: usize,
     units_failed: usize,
 ) -> Value {
-    use aios_database::data_interface::task_end::RoomGenerationStamp;
+    use aios_increment::task_end::RoomGenerationStamp;
 
     let room_generation = match &model.room_generation {
         RoomGenerationStamp::Untouched => json!({
@@ -4158,7 +4158,7 @@ mod tests {
     #[test]
     fn mesh_purge_and_task_model_outcome_json_contracts() {
         use aios_database::data_interface::mesh_purge::MeshPurgeReport;
-        use aios_database::data_interface::task_end::{RoomGenerationStamp, TaskModelOutcome};
+        use aios_increment::task_end::{RoomGenerationStamp, TaskModelOutcome};
         use std::collections::BTreeMap;
 
         let report = MeshPurgeReport {

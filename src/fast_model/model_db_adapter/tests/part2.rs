@@ -1330,12 +1330,12 @@ async fn room_off_keeps_model_settlement_and_an_explicit_rebuild_after_reenable_
     assert_eq!(without_rooms.room_edges, 0);
     let model_tail = crate::data_interface::task_end::commit_task_end_on(
         &db,
-        &crate::data_interface::task_end::TaskEnd {
+        &aios_increment::task_end::TaskEnd {
             dbnum: BATCH_DBNUM,
             target_sesno: 42,
             data: None,
             target_time: None,
-            model: Some(crate::data_interface::task_end::TaskModelOutcome {
+            model: Some(aios_increment::task_end::TaskModelOutcome {
                 all_roots_ok: true,
                 dead_roots: 0,
                 catalogue_sessions: None,

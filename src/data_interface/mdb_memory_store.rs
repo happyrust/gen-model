@@ -134,7 +134,7 @@ impl MdbMemoryStore {
         path: &std::path::Path,
     ) -> anyhow::Result<()> {
         ELEMENT_SCAN_COUNT.fetch_add(1, Ordering::Relaxed);
-        let header = super::db_file_header::DbFileHeader::read(path)?;
+        let header = aios_e3d_record::db_file_header::DbFileHeader::read(path)?;
         // 名字挑出来的文件与它自报的库号不符，就没有哪一个值可以拿来建归属：
         if header.dbnum != declared as i32 {
             self.problems.push(format!(
@@ -222,7 +222,7 @@ impl MdbMemoryStore {
 
     pub fn is_current(&self) -> anyhow::Result<bool> {
         for db in &self.databases {
-            let header = super::db_file_header::DbFileHeader::read(&db.file)?;
+            let header = aios_e3d_record::db_file_header::DbFileHeader::read(&db.file)?;
             if header.latest_sesno() != db.sesno {
                 return Ok(false);
             }
@@ -279,7 +279,7 @@ impl MdbMemoryStore {
     }
 
     /// 某个库里这个 noun 的全部 refno，refno 升序。
-    /// 与 [`super::direct_index::DbIndexes::refnos_of_noun`] 的差别只有一处：那边可以
+    /// 与 [`aios_e3d_record::direct_index::DbIndexes::refnos_of_noun`] 的差别只有一处：那边可以
     pub fn refnos_of_noun(&self, dbnum: u32, noun: &str) -> Vec<RefU64> {
         self.refnos_of_noun_hash(dbnum, e3d_attlib::db1_hash(noun))
     }

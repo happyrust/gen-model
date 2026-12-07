@@ -14,13 +14,13 @@ use anyhow::Context as _;
 use indexmap::IndexMap;
 
 use crate::data_interface::batch_worker::TaskEnv;
-use crate::data_interface::db_file_header::DbFileHeader;
+use aios_e3d_record::db_file_header::DbFileHeader;
 use crate::data_interface::e3d_collector::RetiredTypeRow;
 use crate::data_interface::ele_ops::{
     EleOperationData, EleOperationDetail, ModifiedElement, PersistElementChange, UdaKeyMap,
     terminal_persist_changes,
 };
-use crate::data_interface::frozen_source::FrozenSource;
+use aios_e3d_record::frozen_source::FrozenSource;
 use crate::data_interface::sesno_range::COLD_START_DB_TYPES;
 
 const DATACENTER_VERSION: &str = "datacenter_version";
@@ -165,7 +165,7 @@ fn resolve_apply_base_sesno(
     requested_start: &i32,
     model_floor: Option<i32>,
     precomputed_base_sesno: Option<u32>,
-    frozen: Option<&crate::data_interface::frozen_source::FrozenSource>,
+    frozen: Option<&aios_e3d_record::frozen_source::FrozenSource>,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<u32> {
     let arithmetic_base = model_plan_base_sesno(*requested_start, model_floor);
@@ -892,7 +892,7 @@ impl IncrementPipeline {
         .map_err(|e| anyhow::anyhow!("打开 dabacon 冻结源失败: {e}"))?;
         // 会话页清单与操作流共用**同一个**冻结源：`session_chain` 先验文件身份再读链，
         // 双开会允许同路径在两次读取之间被替换，拼出 A 文件的会话清单 + B 文件的操作流。
-        let session_sesnos = crate::data_interface::db_file_header::session_sesnos_in_range(
+        let session_sesnos = aios_e3d_record::db_file_header::session_sesnos_in_range(
             &frozen.session_chain()?,
             &sesno_range,
         );
@@ -2666,7 +2666,7 @@ mod fold_tests {
     fn added_refno_clears_every_previous_owner_edge_before_upsert() {
         let added = refno(30);
         let owner = refno(20);
-        let mut element = crate::data_interface::ele_data::EleData { refno: added, owner,..Default::default() };
+        let mut element = aios_e3d_record::ele_data::EleData { refno: added, owner,..Default::default() };
         element
             .whole_attmap
             .attmap
@@ -3325,7 +3325,7 @@ mod datacenter_tests {
              name: '/A-OLD', type: 'BRAN', zone_refno: pe:7997_5, dbnum: 7997, sesno: 12, \
              sesno_time: NONE, reason: 'renamed' };"
         );
-        crate::data_interface::statement_check::validate_statement(delete)
+        aios_increment::statement_check::validate_statement(delete)
             .expect("交付删除记录带显式 id，必须过重放安全白名单");
         assert!(
             statements
@@ -3514,7 +3514,7 @@ mod datacenter_tests {
              name: '/SUPP-001', type: 'SUPPO', zone_refno: pe:7997_5, dbnum: 7997, sesno: 30, \
              sesno_time: NONE, reason: 'deleted' };"
         );
-        crate::data_interface::statement_check::validate_statement(&statements[1])
+        aios_increment::statement_check::validate_statement(&statements[1])
             .expect("带显式 id 的 INSERT IGNORE 过白名单");
     }
 
@@ -3546,7 +3546,7 @@ mod datacenter_tests {
             delete.contains("zone_refno: NONE") && delete.contains("'/E\\'Q\\\\1'"),
             "{delete}"
         );
-        crate::data_interface::statement_check::validate_statement(delete)
+        aios_increment::statement_check::validate_statement(delete)
             .expect("转义后的位号仍是带显式 id 的 INSERT IGNORE");
     }
 

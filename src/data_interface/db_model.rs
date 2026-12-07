@@ -14,7 +14,6 @@ use rayon::prelude::*;
 
 use crate::consts::*;
 use crate::data_interface::db_file_registry::DbFileRegistry;
-use crate::data_interface::interface::PdmsDataInterface;
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::defines::{CACHED_MDB_SITE_MAP, CACHED_REFNO_BASIC_MAP};
 

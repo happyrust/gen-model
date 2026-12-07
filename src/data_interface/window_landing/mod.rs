@@ -208,7 +208,7 @@ pub async fn land_increment_window(
 mod tests {
     use super::*;
     use crate::data_interface::e3d_collector::RetiredTypeRow;
-    use crate::data_interface::ele_data::EleData;
+    use aios_e3d_record::ele_data::EleData;
     use crate::data_interface::ele_ops::{PersistElementChange, PersistElementState};
     use crate::data_interface::table_parity::{
         apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
@@ -548,7 +548,8 @@ mod tests {
     /// 原来的 BOX 删掉、PIPE 连同底下没变的 BRAN 从 EQUI 底下挪到 SITE 底下。
     async fn design_window(label: &str) -> (Surreal<Any>, OwnedWindow) {
         use crate::data_interface::tree_idx::{self, Reconciled};
-        use crate::data_interface::write_state::{self, WriteIntent};
+        use crate::data_interface::write_state;
+use aios_increment::write_state::WriteIntent;
 
         let (world, site, equi) = (design_refno(0), design_refno(1), design_refno(2));
         let (gone, pipe, bran, new_box) = (design_refno(3), design_refno(4), design_refno(5), design_refno(6));
@@ -595,7 +596,7 @@ mod tests {
         assert!(tree_idx::ready_on(&db, DESIGN).await.unwrap());
         apply_all(
             &db,
-            &[write_state::render_mark_writing(
+            &[aios_increment::write_state::render_mark_writing(
                 DESIGN,
                 BASE_SESNO as i32,
                 END_SESNO as i32,
@@ -663,7 +664,7 @@ mod tests {
     async fn design_task_end(db: &Surreal<Any>) {
         apply_all(
             db,
-            &[crate::data_interface::write_state::render_mark_finished(
+            &[aios_increment::write_state::render_mark_finished(
                 DESIGN,
             )],
         )
@@ -727,7 +728,8 @@ mod tests {
     #[tokio::test]
     async fn a_window_that_fails_half_way_leaves_the_tree_index_to_the_full_reconcile() {
         use crate::data_interface::tree_idx::{self, Reconciled};
-        use crate::data_interface::write_state::{self, WriteIntent};
+        use crate::data_interface::write_state;
+use aios_increment::write_state::WriteIntent;
         let (db, window) = design_window("tree_index_failing").await;
         let mut broken = window.clone();
         broken
@@ -745,8 +747,8 @@ mod tests {
         apply_all(
             &db,
             &[
-                write_state::render_mark_finished(DESIGN),
-                write_state::render_mark_writing(
+                aios_increment::write_state::render_mark_finished(DESIGN),
+                aios_increment::write_state::render_mark_writing(
                     DESIGN,
                     BASE_SESNO as i32,
                     END_SESNO as i32,
@@ -826,7 +828,7 @@ mod tests {
             DESIGN as i32,
             &uda_keys,
             crate::data_interface::element_batch::WriteMode::Replace,
-            crate::data_interface::tx_limits::DataTxLimits { elements: 1,..Default::default() },
+            aios_increment::tx_limits::DataTxLimits { elements: 1,..Default::default() },
         )
         .expect("batches");
         assert!(batches.len() >= 1 + changes.len(), "前置块之外每个元素自成一笔：{}", batches.len());
@@ -850,7 +852,8 @@ mod tests {
     async fn a_window_stopped_anywhere_never_leaves_a_stale_index_in_use() {
         use crate::data_interface::fast_delete::rollback_to_watermark_on;
         use crate::data_interface::tree_idx::{self, Reconciled};
-        use crate::data_interface::write_state::{self, WriteIntent};
+        use crate::data_interface::write_state;
+use aios_increment::write_state::WriteIntent;
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum Retry {
@@ -917,7 +920,7 @@ mod tests {
                     }
                     apply_all(
                         &db,
-                        &[write_state::render_mark_writing(
+                        &[aios_increment::write_state::render_mark_writing(
                             DESIGN,
                             BASE_SESNO as i32,
                             END_SESNO as i32,

@@ -1367,7 +1367,7 @@ fn cached_commit_token(file: &std::path::Path) -> anyhow::Result<String> {
         }
     }
     drop(cache);
-    let source = super::frozen_source::FrozenSource::capture(file)?;
+    let source = aios_e3d_record::frozen_source::FrozenSource::capture(file)?;
     let token = source.commit_token_json()?;
     let mut cache = COMMIT_TOKENS
         .get()

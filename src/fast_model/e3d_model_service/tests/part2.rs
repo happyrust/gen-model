@@ -1418,7 +1418,7 @@ fn shadowed_header_cache_hits_invalidates_and_preserves_deterministic_order() {
 
 #[test]
 fn initialization_target_planner_matches_service_hash_and_invalidates_on_dependency_change() {
-    use crate::data_interface::frozen_source::FrozenSource;
+    use aios_e3d_record::frozen_source::FrozenSource;
     let pack =
         e3d_io::schema::SchemaPack::open_version(&e3d_io::bundled_schema_root(), "e3d31").expect("bundled e3d31 schema");
     let template_dir = pack.attlib().expect("bundled attlib").parent().expect("template dir").to_path_buf();

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
-use crate::data_interface::db_file_header::DbFileHeader;
+use aios_e3d_record::db_file_header::DbFileHeader;
 use crate::data_interface::element_attributes::{ElementAttributeService, PinnedRead};
 use crate::data_interface::geom_error::GeometryFailurePolicy;
 use crate::fast_model::e3d_model_service::{
@@ -761,7 +761,7 @@ struct ChainTime {
 /// 整条会话链的时刻，**旧 → 新**（`session_chain` 就是这个方向）。
 /// 整条链一次读完（e3d-io `DbView::walk_sessions`），时刻解法与旧 `get_dt` 相同；
 fn session_chain_times(path: &Path) -> Result<Vec<ChainTime>, HistoricalModelError> {
-    let chain = crate::data_interface::db_file_header::session_chain(path)
+    let chain = aios_e3d_record::db_file_header::session_chain(path)
         .map_err(|e| HistoricalModelError::new("SESSION_TIME_UNAVAILABLE", e))?;
     Ok(chain
         .iter()

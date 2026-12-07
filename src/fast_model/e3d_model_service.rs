@@ -691,14 +691,14 @@ impl E3dModelService {
     /// Build the normal MDB-aware service while pinning one DESI input to the
     /// exact file generation and session captured by the data file round.
     pub async fn from_frozen_source(
-        source: &crate::data_interface::frozen_source::FrozenSource,
+        source: &aios_e3d_record::frozen_source::FrozenSource,
     ) -> anyhow::Result<Self> {
         Self::from_frozen_sources(std::slice::from_ref(source), false).await
     }
 
     pub(crate) fn apply_frozen_source_pin(
         service: &mut Self,
-        source: &crate::data_interface::frozen_source::FrozenSource,
+        source: &aios_e3d_record::frozen_source::FrozenSource,
     ) -> anyhow::Result<()> {
         let pin = service
             .pins
@@ -718,12 +718,12 @@ impl E3dModelService {
 
     pub(crate) fn apply_initialization_dependencies(
         mut service: Self,
-        source: &crate::data_interface::frozen_source::FrozenSource,
+        source: &aios_e3d_record::frozen_source::FrozenSource,
         source_token: &str,
         dependencies: &[String],
         verified_map: &HashMap<
             String,
-            (crate::data_interface::frozen_source::FrozenSource, String),
+            (aios_e3d_record::frozen_source::FrozenSource, String),
         >,
     ) -> anyhow::Result<Self> {
         let mut files = HashMap::new();
@@ -774,10 +774,10 @@ impl E3dModelService {
 
     /// Initialization pins the entire resolver inventory before the manifest
     pub async fn from_initialization_sources(
-        source: &crate::data_interface::frozen_source::FrozenSource,
+        source: &aios_e3d_record::frozen_source::FrozenSource,
         dependencies: &[String],
     ) -> anyhow::Result<Self> {
-        use crate::data_interface::frozen_source::FrozenSource;
+        use aios_e3d_record::frozen_source::FrozenSource;
         let source_token = source.commit_token_json()?;
         let mut unique_tokens = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -831,7 +831,7 @@ impl E3dModelService {
     /// Build one service whose selected DESI inputs are all pinned to their
     /// durable file generations. Room topology passes `published_only=true`
     pub(crate) async fn from_frozen_sources(
-        sources: &[crate::data_interface::frozen_source::FrozenSource],
+        sources: &[aios_e3d_record::frozen_source::FrozenSource],
         published_only: bool,
     ) -> anyhow::Result<Self> {
         let reopen_tasks = sources.iter().cloned().map(|source| {
@@ -2154,7 +2154,7 @@ impl E3dModelService {
                 // 身份是冻结锚（ADR-089 D2）：稳定文件 id + 库号 / 类型 + 会话 + 该会话两页的 sha256。此前记的是
                 digest: match self.frozen_file_digests.get(&(dbnum, session)) {
                     Some(digest) => digest.clone(),
-                    None => crate::data_interface::frozen_source::model_file_identity(
+                    None => aios_e3d_record::frozen_source::model_file_identity(
                         file,
                         (session != 0).then_some(session),
                     )?,
@@ -2483,7 +2483,7 @@ impl InitializationTargetPlanner {
         model_target_tokens: &[String],
         dict_identities: &HashMap<u32, String>,
     ) -> anyhow::Result<Self> {
-        use crate::data_interface::frozen_source::FrozenSource;
+        use aios_e3d_record::frozen_source::FrozenSource;
         let template_attlib_digest =
             model_file_identity_digest(&template_dir.join("attlib.dat"), 0)?;
         let generator_fingerprint =
@@ -2530,7 +2530,7 @@ impl InitializationTargetPlanner {
             } else if let Some(digest) = dict_identities.get(&dbnum) {
                 digest.clone()
             } else {
-                crate::data_interface::frozen_source::model_file_identity(&pin.file, None)?
+                aios_e3d_record::frozen_source::model_file_identity(&pin.file, None)?
             };
             dict_targets.insert(
                 dbnum,
@@ -2556,7 +2556,7 @@ impl InitializationTargetPlanner {
 
     pub(crate) fn target_hash(
         &self,
-        source: &crate::data_interface::frozen_source::FrozenSource,
+        source: &aios_e3d_record::frozen_source::FrozenSource,
         source_token: &str,
     ) -> anyhow::Result<String> {
         let dbnum = source.dbnum() as u32;
@@ -2610,12 +2610,12 @@ pub(crate) struct VerifiedInitializationInventory {
     pub(crate) mdb_dbnums: MdbMemberDbnums,
     pub(crate) mesh_dir: PathBuf,
     pub(crate) dependencies: Vec<String>,
-    pub(crate) verified_deps: HashMap<String, (crate::data_interface::frozen_source::FrozenSource, String)>,
+    pub(crate) verified_deps: HashMap<String, (aios_e3d_record::frozen_source::FrozenSource, String)>,
 }
 
 impl VerifiedInitializationInventory {
     pub(crate) async fn prepare(dependencies: &[String]) -> anyhow::Result<Self> {
-        use crate::data_interface::frozen_source::FrozenSource;
+        use aios_e3d_record::frozen_source::FrozenSource;
         let mut unique_tokens = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for token in dependencies {
@@ -2652,7 +2652,7 @@ impl VerifiedInitializationInventory {
 
     pub(crate) async fn service_for_source(
         &self,
-        source: &crate::data_interface::frozen_source::FrozenSource,
+        source: &aios_e3d_record::frozen_source::FrozenSource,
     ) -> anyhow::Result<E3dModelService> {
         let source_token = source.commit_token_json()?;
         let verified_source = match self.verified_deps.get(&source_token) {
@@ -2749,7 +2749,7 @@ pub(crate) static SHADOWED_HEADER_CACHE: once_cell::sync::Lazy<
         (
             u64,
             Option<std::time::SystemTime>,
-            Option<crate::data_interface::db_file_header::DbFileHeader>,
+            Option<aios_e3d_record::db_file_header::DbFileHeader>,
         ),
     >,
 > = once_cell::sync::Lazy::new(dashmap::DashMap::new);
@@ -2773,7 +2773,7 @@ pub(crate) fn shadowed_header_pool() -> &'static rayon::ThreadPool {
 pub(crate) fn read_shadowed_header_cached_with_hit(
     shadowed: &Path,
 ) -> (
-    Option<crate::data_interface::db_file_header::DbFileHeader>,
+    Option<aios_e3d_record::db_file_header::DbFileHeader>,
     bool,
 ) {
     let Ok(meta) = std::fs::metadata(shadowed) else {
@@ -2788,14 +2788,14 @@ pub(crate) fn read_shadowed_header_cached_with_hit(
     {
         return (hit.2.clone(), true);
     }
-    let header = crate::data_interface::db_file_header::DbFileHeader::read(shadowed).ok();
+    let header = aios_e3d_record::db_file_header::DbFileHeader::read(shadowed).ok();
     SHADOWED_HEADER_CACHE.insert(shadowed.to_path_buf(), (len, modified, header.clone()));
     (header, false)
 }
 
 pub(crate) fn read_shadowed_headers_parallel(
     paths: &[PathBuf],
-) -> HashMap<PathBuf, Option<crate::data_interface::db_file_header::DbFileHeader>> {
+) -> HashMap<PathBuf, Option<aios_e3d_record::db_file_header::DbFileHeader>> {
     if paths.is_empty() {
         return HashMap::new();
     }
@@ -2884,7 +2884,7 @@ pub(crate) fn merge_shadowed_project_files(
     membership: &mdb_membership::MdbMembership,
     shadowed_headers: &HashMap<
         PathBuf,
-        Option<crate::data_interface::db_file_header::DbFileHeader>,
+        Option<aios_e3d_record::db_file_header::DbFileHeader>,
     >,
     mut project_of: impl FnMut(&Path) -> Option<String>,
 ) {

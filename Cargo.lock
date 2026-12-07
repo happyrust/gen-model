@@ -254,6 +254,8 @@ name = "aios-probes"
 version = "0.1.0"
 dependencies = [
  "aios-database",
+ "aios-e3d-record",
+ "aios-increment",
  "aios-workspace-hack",
  "aios_core",
  "anyhow",
@@ -284,6 +286,8 @@ name = "aios-py"
 version = "0.1.0"
 dependencies = [
  "aios-database",
+ "aios-e3d-record",
+ "aios-increment",
  "aios-server",
  "aios_core",
  "anyhow",
@@ -419,8 +423,11 @@ name = "aios-server"
 version = "0.1.63"
 dependencies = [
  "aios-database",
+ "aios-db-hex",
+ "aios-e3d-record",
  "aios-increment",
  "aios-review",
+ "aios-scosel",
  "aios-surface-clearance",
  "aios-workspace-hack",
  "aios_core",

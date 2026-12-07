@@ -1,6 +1,5 @@
 use crate::consts::*;
 use crate::data_interface::db_model::{TUBI_CONNECT_TOL, TUBI_TOL};
-use crate::data_interface::interface::PdmsDataInterface;
 use crate::data_interface::structs::PlantAxisMap;
 use crate::fast_model;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, resolve_desi_comp, shared};
@@ -79,7 +78,7 @@ use std::path::Path;
 #[cfg(test)]
 mod staged_write_routing_tests {
     use super::{TubiInvalidReason, TubiRelationSpec, render_tubi_branch_replace, tubi_spec_from};
-    use crate::data_interface::statement_check;
+    use aios_increment::statement_check;
     use aios_core::RefnoEnum;
     use aios_core::prim_geo::{PdmsTubing, TubiSize};
     use bevy_transform::components::Transform;

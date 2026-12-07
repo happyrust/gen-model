@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use dashmap::DashMap;
 use walkdir::WalkDir;
 
-use crate::data_interface::db_file_header::{self, DbBasicInfo};
+use aios_e3d_record::db_file_header::{self, DbBasicInfo};
 use crate::data_interface::project_paths::path_key;
 
 pub(crate) const MAX_CACHE_ENTRIES: usize = 8192;

@@ -113,7 +113,7 @@ pub fn explain_unregistered_dbs_with(message: &str, directory: &MdbRouteDirector
     }
     format!("{message}；路由目录给出的原因：{}", reasons.join("；"))
 }
-use super::db_file_header::{DbBasicInfo, DbFileHeader};
+use aios_e3d_record::db_file_header::{DbBasicInfo, DbFileHeader};
 use super::db_generation::{
     DbGeneration, FileIdentity, GenerationChange, GenerationLedger, Observation,
 };

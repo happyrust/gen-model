@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::data_interface::ele_data::EleData;
+use aios_e3d_record::ele_data::EleData;
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 use aios_core::NamedAttrValue;
 use aios_core::pdms_types::*;

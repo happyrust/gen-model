@@ -27,7 +27,7 @@ use crate::data_interface::cata_closure::{
     CataClosureConfig, CataClosureManifest, CataClosureResolver, CataDbLocator,
     InMemoryCataLocator, is_valid_ref0,
 };
-use crate::data_interface::ele_data::EleData;
+use aios_e3d_record::ele_data::EleData;
 use crate::data_interface::ele_ops::{ElementRows, UdaKeyMap};
 use crate::data_interface::element_batch::{BatchItem, WriteMode, render_item_transactions};
 
@@ -272,7 +272,7 @@ fn catalogue_sesno<L: CataDbLocator>(locator: &L, dbnum: u32) -> u32 {
     locator
         .file_of(dbnum)
         .and_then(|(_, path)| {
-            crate::data_interface::frozen_source::FrozenSource::capture(&path)
+            aios_e3d_record::frozen_source::FrozenSource::capture(&path)
                 .ok()
                 .map(|frozen| frozen.target_sesno())
         })
@@ -409,7 +409,7 @@ pub async fn refresh_moved_catalogues_on(
         let Some((_, file)) = locator.file_of(dbnum) else {
             continue;
         };
-        let target_sesno = crate::data_interface::frozen_source::FrozenSource::capture(&file)
+        let target_sesno = aios_e3d_record::frozen_source::FrozenSource::capture(&file)
             .ok()
             .map(|frozen| frozen.target_sesno())
             .unwrap_or(0);
@@ -1993,7 +1993,7 @@ mod tests {
     #[tokio::test]
     async fn a_catalogue_owner_with_more_members_than_one_transaction_holds_still_lands() {
         const MEMBERS: u64 = 5_200;
-        let limits = crate::data_interface::tx_limits::data_tx_limits();
+        let limits = crate::options::data_tx_limits();
         if limits.max_write_rows >= MEMBERS {
             eprintln!(
                 "skip: 这份配置把一笔事务的写行上限调到了 {}，{MEMBERS} 个成员的属主一笔就装得下",
@@ -2207,7 +2207,7 @@ mod tests {
                     .await
                     .expect("resolve the dependency closure");
             let (widest, noun, members) = widest_owner(&rows).expect("闭包不空");
-            let limits = crate::data_interface::tx_limits::DataTxLimits::default();
+            let limits = aios_increment::tx_limits::DataTxLimits::default();
             assert!(
                 members as u64 > limits.max_write_rows,
                 "前提：这本库的闭包里有一个成员数超过缺省写行上限的属主；现在最多的是 {noun} {widest}：{members}"
@@ -2242,7 +2242,7 @@ mod tests {
             by_size.sort_by_key(|sql| std::cmp::Reverse(sql.len()));
             for sql in by_size.iter().take(3) {
                 let rows_in_tx =
-                    crate::data_interface::statement_check::estimate_write_rows(sql).unwrap();
+                    aios_increment::statement_check::estimate_write_rows(sql).unwrap();
                 assert!(rows_in_tx <= limits.max_write_rows, "一笔事务 {rows_in_tx} 行，超过上限");
             }
             let rendered_edges: usize = transactions

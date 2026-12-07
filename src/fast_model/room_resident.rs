@@ -807,7 +807,7 @@ impl ResidentRoomModel {
             .source_tokens
             .iter()
             .filter_map(|token| {
-                crate::data_interface::frozen_source::FrozenSource::from_commit_token_json(token)
+                aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(token)
                     .ok()
                     .map(|source| (source.dbnum() as u32, source.target_sesno()))
             })
@@ -1351,7 +1351,7 @@ async fn load_file_backed(
     let expected_dbnums = tokens
         .iter()
         .filter_map(|token| {
-            crate::data_interface::frozen_source::FrozenSource::from_commit_token_json(token)
+            aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(token)
                 .ok()
                 .map(|source| source.dbnum() as u32)
         })
@@ -1401,7 +1401,7 @@ struct PanelPreload {
 
 struct PanelPreloadPlanEntry {
     dbnum: u32,
-    source: crate::data_interface::frozen_source::FrozenSource,
+    source: aios_e3d_record::frozen_source::FrozenSource,
     panels: BTreeSet<RefnoEnum>,
     target_hash: String,
     deps_digest: String,
@@ -1422,9 +1422,9 @@ fn plan_panel_preload_entries<FHash>(
 ) -> anyhow::Result<Vec<PanelPreloadPlanEntry>>
 where
     FHash:
-        FnMut(&crate::data_interface::frozen_source::FrozenSource, &str) -> anyhow::Result<String>,
+        FnMut(&aios_e3d_record::frozen_source::FrozenSource, &str) -> anyhow::Result<String>,
 {
-    use crate::data_interface::frozen_source::FrozenSource;
+    use aios_e3d_record::frozen_source::FrozenSource;
     use crate::fast_model::model_artifact;
 
     let mut entries = Vec::new();
@@ -1559,7 +1559,7 @@ async fn preload_panel_projection(
     room_files: &BTreeMap<RefnoEnum, u32>,
     policy: RoomLoadPolicy,
 ) -> anyhow::Result<PanelPreload> {
-    use crate::data_interface::frozen_source::{FrozenSource, remember_model_file_identity};
+    use aios_e3d_record::frozen_source::{FrozenSource, remember_model_file_identity};
     use crate::fast_model::{
         e3d_model_service::{InitializationTargetPlanner, VerifiedInitializationInventory},
         model_artifact,

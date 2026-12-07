@@ -920,9 +920,9 @@ impl TaskEnv<'static> {
 /// - `Reinitialize`：0——整库重建没有「S 版本」可退，回退就是整库清空。
 pub(crate) fn write_marker_window(
     job: &FrozenBatch,
-) -> (crate::data_interface::write_state::WriteIntent, i32) {
+) -> (aios_increment::write_state::WriteIntent, i32) {
     use crate::data_interface::increment_host::BatchIntent;
-    use crate::data_interface::write_state::WriteIntent;
+    use aios_increment::write_state::WriteIntent;
     match job.intent {
         BatchIntent::Reinitialize => (WriteIntent::Reinitialize, 0),
         BatchIntent::ModelOnly => (

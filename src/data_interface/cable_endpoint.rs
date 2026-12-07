@@ -2174,7 +2174,7 @@ mod tests {
         /// 只读文件：`AIOS_APS_PROJECT_DIR`（默认 `D:\AVEVA\Projects\E3D3.1\AvevaPlantSample\aps000`）+ `AIOS_E3D_TEMPLATE_DIR`。
         #[test]
         fn live_aps_a_cross_db_endpoint_finds_its_cable_in_the_other_library() {
-            use crate::data_interface::db_file_header::DbFileHeader;
+            use aios_e3d_record::db_file_header::DbFileHeader;
             let dir =
                 PathBuf::from(std::env::var("AIOS_APS_PROJECT_DIR").unwrap_or_else(|_| {
                     r"D:\AVEVA\Projects\E3D3.1\AvevaPlantSample\aps000".into()

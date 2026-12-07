@@ -18,9 +18,9 @@ use aios_core::RefnoEnum;
 use aios_core::pdms_types::RefU64;
 use aios_database::data_interface::direct_store::DirectSchema;
 use aios_database::data_interface::e3d_collector::{open_pinned_set, stream_baseline};
-use aios_database::data_interface::ele_data::EleData;
+use aios_e3d_record::ele_data::EleData;
 use aios_database::data_interface::ele_ops::{ElementRows, UdaKeyMap};
-use aios_database::data_interface::frozen_source::FrozenSource;
+use aios_e3d_record::frozen_source::FrozenSource;
 use aios_database::data_interface::read_through::{
     ReadThroughCommitCoordinator, ReadThroughSource, ancestors_of, render_rows,
     subtree_with_ancestors, write_through_on,

@@ -86,7 +86,7 @@ pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHo
 fn schedule_reinitialize(
     increment: &IncrementHost,
     state: Option<&crate::data_interface::dbnum_state::DbnumState>,
-    marker: &crate::data_interface::write_state::WriteState,
+    marker: &aios_increment::write_state::WriteState,
 ) -> String {
     let Some(state) = state else {
         return format!(
@@ -101,7 +101,7 @@ fn schedule_reinitialize(
         );
     }
     let path = std::path::PathBuf::from(&state.file_path);
-    let intent = crate::data_interface::write_state::recovery_batch_intent(marker.intent);
+    let intent = aios_increment::write_state::recovery_batch_intent(marker.intent);
     let applied = state.applied_sesno.max(0);
     let found = DiscoveredBatch {
         project: state.owner_project.clone(),

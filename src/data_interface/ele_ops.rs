@@ -9,7 +9,7 @@ use aios_core::pdms_types::*;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefU64Vec};
 use std::collections::{HashMap, HashSet};
 
-pub use crate::data_interface::ele_data::EleData;
+pub use aios_e3d_record::ele_data::EleData;
 pub use crate::data_interface::uda_keys::UdaKeyMap;
 
 #[derive(Clone)]
@@ -95,7 +95,7 @@ impl PersistElementChange {
 #[cfg(test)]
 mod persist_projection_tests {
     use super::{EleOperationData, EleOperationDetail, PersistElementState, diff_ele_data, terminal_persist_changes};
-    use crate::data_interface::ele_data::EleData;
+    use aios_e3d_record::ele_data::EleData;
     use aios_core::pdms_types::{RefU64, RefU64Vec};
     use std::collections::BTreeMap;
 

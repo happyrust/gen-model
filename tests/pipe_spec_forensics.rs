@@ -5,7 +5,7 @@
 
 use aios_core::RefU64;
 use aios_database::data_interface::cata_closure::CataDbLocator;
-use aios_database::data_interface::direct_index::INDEX_DIR_ENV;
+use aios_e3d_record::direct_index::INDEX_DIR_ENV;
 use aios_database::data_interface::direct_store::{DbPin, DirectSchema, DirectStore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};

@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::data_interface::write_state::{self, WriteIntent};
+use crate::data_interface::write_state;
+use aios_increment::write_state::WriteIntent;
 
 const DB: u32 = 7997;
 
@@ -253,15 +254,15 @@ async fn the_index_is_unusable_from_the_first_write_of_a_data_task_until_reconci
     watermark(&db, "DESI", 5).await;
     done(&db).await;
     assert!(ready_on(&db, DB).await.unwrap());
-    seed(&db, write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
     assert!(state_on(&db, DB).await.unwrap().is_some(), "只写模型的任务不作废索引");
     assert!(!ready_on(&db, DB).await.unwrap(), "但有任务在写时一律不用");
-    seed(&db, write_state::render_mark_finished(DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(DB)).await;
     assert!(ready_on(&db, DB).await.unwrap());
-    seed(&db, write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow)).await;
     assert_eq!(state_on(&db, DB).await.unwrap(), None);
     assert_eq!(reconcile_dbnum_on(&db, DB).await.unwrap(), Reconciled::Skipped("有任务正在写这个库"));
-    seed(&db, write_state::render_mark_finished(DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(DB)).await;
     assert!(!ready_on(&db, DB).await.unwrap(), "水位没动也要重新对过");
     done(&db).await;
     assert!(ready_on(&db, DB).await.unwrap());
@@ -290,7 +291,7 @@ async fn an_initialization_writes_the_index_a_full_reconcile_would() {
         element(stray, Some(at(2, 999)), "PIPE"),
     ];
     watermark(&db, "DESI", 0).await;
-    seed(&db, write_state::render_mark_writing(DB, 0, 5, WriteIntent::Initialize)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 0, 5, WriteIntent::Initialize)).await;
     seed(
         &db,
         [
@@ -317,10 +318,10 @@ async fn an_initialization_writes_the_index_a_full_reconcile_would() {
         seed(&db, sql).await;
     }
     assert!(!ready_on(&db, DB).await.unwrap(), "任务还在写，不用");
-    let end = crate::data_interface::task_end::TaskEnd {
+    let end = aios_increment::task_end::TaskEnd {
         dbnum: DB,
         target_sesno: 5,
-        data: Some(crate::data_interface::task_end::TaskDataOutcome { confirmed_empty: false, tree_index: Some(index), }),
+        data: Some(aios_increment::task_end::TaskDataOutcome { confirmed_empty: false, tree_index: Some(index), }),
         target_time: None,
         model: None,
         model_base_sesno: Some(0),
@@ -355,7 +356,7 @@ async fn failed_mismatched_or_interrupted_initialization_never_becomes_ready() {
     assert!(ready_on(&db, DB).await.unwrap());
     let (statements, index) = render_ingest(DB, &elements).unwrap();
     assert!(!statements.is_empty());
-    seed(&db, write_state::render_mark_writing(DB, 5, 6, WriteIntent::Initialize)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 6, WriteIntent::Initialize)).await;
     seed(&db, statements[0].clone()).await;
     for sql in render_wipe(DB) {
         seed(&db, sql).await;
@@ -363,14 +364,14 @@ async fn failed_mismatched_or_interrupted_initialization_never_becomes_ready() {
     assert!(!ready_on(&db, DB).await.unwrap(), "通道失败清库后索引不得就绪");
 
     // 2. 核对不通过（elements 与 pe_count 对不上，收尾传入 tree_index: None）。
-    seed(&db, write_state::render_mark_writing(DB, 5, 6, WriteIntent::Initialize)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 6, WriteIntent::Initialize)).await;
     for sql in &statements {
         seed(&db, sql.clone()).await;
     }
-    let mismatched_end = crate::data_interface::task_end::TaskEnd {
+    let mismatched_end = aios_increment::task_end::TaskEnd {
         dbnum: DB,
         target_sesno: 6,
-        data: Some(crate::data_interface::task_end::TaskDataOutcome { confirmed_empty: false, tree_index: None, }),
+        data: Some(aios_increment::task_end::TaskDataOutcome { confirmed_empty: false, tree_index: None, }),
         target_time: None,
         model: None,
         model_base_sesno: Some(0),
@@ -378,7 +379,7 @@ async fn failed_mismatched_or_interrupted_initialization_never_becomes_ready() {
     seed(&db, crate::data_interface::task_end::render_task_end_tail(&mismatched_end)).await;
     assert!(!ready_on(&db, DB).await.unwrap(), "核对不通过未写状态行时不得就绪");
     assert_eq!(state_on(&db, DB).await.unwrap(), None);
-    seed(&db, write_state::render_mark_writing(DB, 6, 7, WriteIntent::Initialize)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 6, 7, WriteIntent::Initialize)).await;
     for sql in &statements {
         seed(&db, sql.clone()).await;
     }
@@ -435,7 +436,7 @@ async fn ancestors_come_from_the_index_key_while_the_index_is_usable() {
     assert_eq!(indexed_ancestors_on(&db, meta).await.unwrap(), Some(vec![(meta, "MNUM".to_owned())]));
     assert_eq!(indexed_ancestors_on(&db, world).await.unwrap(), None, "WORL 的键只有 dbnum");
     assert_eq!(indexed_ancestors_on(&db, at(2, 999)).await.unwrap(), None);
-    seed(&db, write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
     assert_eq!(indexed_ancestors_on(&db, sube).await.unwrap(), None, "有任务在写时不用");
 }
 
@@ -578,10 +579,10 @@ async fn one_design_library_out_of_step_takes_every_index_out_of_use() {
     assert!(ready_on(&db, OTHER).await.unwrap());
     assert_eq!(subtree(&db, site).await, set([site]));
     assert_eq!(subtree(&db, other_world).await, set([other_world, other_site]));
-    seed(&db, write_state::render_mark_writing(OTHER, 3, 3, WriteIntent::ModelOnly)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(OTHER, 3, 3, WriteIntent::ModelOnly)).await;
     assert!(!ready_on(&db, DB).await.unwrap());
     assert_eq!(subtree(&db, site).await, None);
-    seed(&db, write_state::render_mark_finished(OTHER)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(OTHER)).await;
     assert!(ready_on(&db, DB).await.unwrap());
     seed(&db, pe_row_in(OTHER, hanging, Some(site), "ZONE")).await;
     watermark_of(&db, OTHER, "DESI", 4).await;
@@ -621,13 +622,13 @@ async fn the_footing_changes_whenever_a_task_starts_or_the_index_is_rebuilt() {
     let first = Footing::read_on(&db).await.unwrap().expect("对齐了");
     assert!(first.covers(DB) && !first.covers(OTHER));
     assert_eq!(Footing::read_on(&db).await.unwrap().as_ref(), Some(&first), "什么都没发生，两张一样");
-    seed(&db, write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
     assert_eq!(Footing::read_on(&db).await.unwrap(), None);
-    seed(&db, write_state::render_mark_finished(DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(DB)).await;
     let second = Footing::read_on(&db).await.unwrap().expect("收尾后又对齐");
     assert_ne!(second, first);
-    seed(&db, write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow)).await;
-    seed(&db, write_state::render_mark_finished(DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(DB)).await;
     assert_eq!(Footing::read_on(&db).await.unwrap(), None);
     done(&db).await;
     let third = Footing::read_on(&db).await.unwrap().expect("重新对过");
@@ -742,10 +743,10 @@ async fn the_database_functions_agree_with_the_backend() {
     seed(&db, format!("UPDATE {STATE_TABLE}:{DB} SET layout = {LAYOUT};")).await;
     assert!(sql_ready(&db).await);
     assert!(ready_on(&db, DB).await.unwrap());
-    seed(&db, write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
     assert!(!sql_ready(&db).await);
     assert!(!ready_on(&db, DB).await.unwrap());
-    seed(&db, write_state::render_mark_finished(DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(DB)).await;
     assert!(sql_ready(&db).await);
     assert!(ready_on(&db, DB).await.unwrap());
 
@@ -881,7 +882,7 @@ fn retyped(refno: RefU64, noun: &str) -> String { format!("UPDATE {} SET noun = 
 /// 改 `pe` 行 → 随手维护索引 → 推进水位的那一笔里写回状态行 → 任务收尾。回维护的结果；`None` = 这一窗没有随手维护。
 async fn window(db: &Surreal<Any>, to: i32, changed: &[RefU64], pe_changes: String) -> Option<UpkeepReport> {
     let from = super::dbnum_state::read_on(db, DB).await.unwrap().expect("水位行").applied_sesno;
-    seed(db, write_state::render_mark_writing(DB, from, to, WriteIntent::ApplyWindow)).await;
+    seed(db, aios_increment::write_state::render_mark_writing(DB, from, to, WriteIntent::ApplyWindow)).await;
     let upkeep = match try_begin_window_on(db, DB, changed.iter().copied(), SERIAL_WAIT)
         .await
         .unwrap()
@@ -912,7 +913,7 @@ async fn window(db: &Surreal<Any>, to: i32, changed: &[RefU64], pe_changes: Stri
         ),
     )
     .await;
-    seed(db, write_state::render_mark_finished(DB)).await;
+    seed(db, aios_increment::write_state::render_mark_finished(DB)).await;
     kept
 }
 
@@ -1029,7 +1030,7 @@ async fn a_moved_subtree_bigger_than_a_page_goes_over_page_by_page() {
     watermark(&db, "DESI", 5).await;
     let built = done(&db).await;
     assert_eq!((built.rows, built.dangling), (3 + MOVED_ROWS, 0));
-    seed(&db, write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow)).await;
     let mut upkeep = begin_window_on(&db, DB, [zone, near, far]).await.expect("开工时索引对齐着，随手维护");
     upkeep.page = PAGE;
     seed(&db, moved(zone, far)).await;
@@ -1050,7 +1051,7 @@ async fn a_moved_subtree_bigger_than_a_page_goes_over_page_by_page() {
         ),
     )
     .await;
-    seed(&db, write_state::render_mark_finished(DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(DB)).await;
     assert_in_step(&db, "搬完大子树").await;
     assert_eq!(subtree(&db, near).await, set([near]));
     let mut under_far = under_zone.clone();
@@ -1080,18 +1081,18 @@ async fn windows_the_upkeep_cannot_follow_are_left_to_the_full_reconcile() {
     assert!(!ready_on(&db, DB).await.unwrap(), "状态行没有写回");
     assert_eq!(done(&db).await.dangling, 0);
     assert_in_step(&db, "整库对过").await;
-    seed(&db, write_state::render_mark_writing(DB, 6, 6, WriteIntent::ModelOnly)).await;
-    seed(&db, write_state::render_mark_finished(DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 6, 6, WriteIntent::ModelOnly)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(DB)).await;
     let second = at(2, 32);
     assert!(window(&db, 7, &[second], pe_row(second, Some(zone), "EQUI")).await.is_some());
     assert_in_step(&db, "模型任务之后的数据窗口").await;
     let third = at(2, 33);
-    seed(&db, write_state::render_mark_writing(DB, 7, 8, WriteIntent::ApplyWindow)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 7, 8, WriteIntent::ApplyWindow)).await;
     let abandoned = begin_window_on(&db, DB, [third]).await;
     assert!(abandoned.is_some());
     seed(&db, pe_row(third, Some(zone), "EQUI")).await;
     drop(abandoned);
-    seed(&db, write_state::render_mark_finished(DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(DB)).await;
     assert!(!ready_on(&db, DB).await.unwrap());
     assert_eq!(window(&db, 8, &[third], retyped(third, "BOX")).await, None);
     done(&db).await;
@@ -1158,20 +1159,20 @@ async fn reconcile_lock_blocks_only_the_same_dbnum() {
     watermark_of(&db, LOCK_DB, "DESI", 18).await;
     done_of(&db, LOCK_DB).await;
 
-    seed(&db, write_state::render_mark_writing(LOCK_DB, 18, 19, WriteIntent::ApplyWindow)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(LOCK_DB, 18, 19, WriteIntent::ApplyWindow)).await;
     let other_reconciling = reconcile_lock(LOCK_DB + 1).lock_owned().await;
     let window_with_other = begin_window_within_on(&db, LOCK_DB, [equi], Duration::ZERO).await;
     assert!(window_with_other.is_some());
     drop(window_with_other);
     drop(other_reconciling);
-    seed(&db, write_state::render_mark_finished(LOCK_DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(LOCK_DB)).await;
     done_of(&db, LOCK_DB).await;
 
-    seed(&db, write_state::render_mark_writing(LOCK_DB, 18, 19, WriteIntent::ApplyWindow)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(LOCK_DB, 18, 19, WriteIntent::ApplyWindow)).await;
     let reconciling = reconcile_lock(LOCK_DB).lock_owned().await;
     assert!(begin_window_within_on(&db, LOCK_DB, [equi], Duration::ZERO).await.is_none());
     drop(reconciling);
-    seed(&db, write_state::render_mark_finished(LOCK_DB)).await;
+    seed(&db, aios_increment::write_state::render_mark_finished(LOCK_DB)).await;
     done_of(&db, LOCK_DB).await;
 }
 
@@ -1843,10 +1844,10 @@ async fn paths_on_batches_multi_hop_and_matches_deep_chain_edge_cases() {
     .await.unwrap();
     assert!(fallback.is_empty());
     assert_eq!(hits, vec![(leaf_22, "EQUI".to_owned())]);
-    seed(&db, format!("UPSERT {}:{} SET dbnum = {DB};", write_state::WRITE_STATE_TABLE, DB)).await;
+    seed(&db, format!("UPSERT {}:{} SET dbnum = {DB};", aios_increment::write_state::WRITE_STATE_TABLE, DB)).await;
     let footing = Footing::read_on(&db).await.unwrap().expect("footing ready");
     assert!(footing.covers(DB));
-    seed(&db, write_state::render_mark_writing(DB, 7, 8, WriteIntent::ApplyWindow)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 7, 8, WriteIntent::ApplyWindow)).await;
     assert!(Footing::read_on(&db).await.unwrap().is_none());
 }
 
@@ -2027,7 +2028,7 @@ async fn ancestor_db_functions_prefer_tree_idx_and_fallback_only_when_needed() {
     assert_eq!(path_without_zero, key(&[site, zone]));
 
     // 8) 索引不可用时（写标记置位）：深链（>12 跳）与自环节点均退回不抛错的备用 fn::ancestor
-    seed(&db, write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow)).await;
+    seed(&db, aios_increment::write_state::render_mark_writing(DB, 5, 6, WriteIntent::ApplyWindow)).await;
     assert!(!ready_on(&db, DB).await.unwrap());
     let unready_site: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({}, 'SITE');", deep_chain[0].to_pe_key()))

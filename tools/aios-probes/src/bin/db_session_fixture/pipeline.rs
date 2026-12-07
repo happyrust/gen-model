@@ -1,7 +1,7 @@
 //! 夹具管线主体：`pack`（录制产物 → 夹具目录）与 `verify_fixture`（离线复验）。
 //! 放在模块里而不是 bin 根，是为了让集成测试能直接调用同一份实现——阶段二是
 
-use aios_database::data_interface::db_file_header::snapshot_presence;
+use aios_e3d_record::db_file_header::snapshot_presence;
 use anyhow::{Context, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

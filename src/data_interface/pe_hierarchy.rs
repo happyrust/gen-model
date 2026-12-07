@@ -338,7 +338,8 @@ mod tests {
     use super::*;
     use crate::data_interface::helper::render_room_membership_delete;
     use crate::data_interface::tree_idx::{self, Reconciled};
-    use crate::data_interface::write_state::{self, WriteIntent};
+    use crate::data_interface::write_state;
+use aios_increment::write_state::WriteIntent;
     use surrealdb::engine::any::connect;
 
     async fn mem_db() -> Surreal<Any> {
@@ -423,9 +424,9 @@ mod tests {
         );
         let many = vec![RefnoEnum::from(site); INDEX_SUBTREE_ROOTS + 1];
         assert_eq!(subtree_refnos_from(&db, &many).await.unwrap(), by_edges);
-        run(write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
+        run(aios_increment::write_state::render_mark_writing(DB, 5, 5, WriteIntent::ModelOnly)).await;
         assert_eq!(subtree_refnos_from(&db, &under_site).await.unwrap(), by_edges);
-        run(write_state::render_mark_finished(DB)).await;
+        run(aios_increment::write_state::render_mark_finished(DB)).await;
         assert_eq!(subtree_refnos_from(&db, &under_site).await.unwrap(), by_index);
     }
 

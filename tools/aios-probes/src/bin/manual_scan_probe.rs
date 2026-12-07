@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
         {
             // 文件最新会话之前最近的一次保存（old `get_nearest_less_sesno` 的替身）。
             let _ = &project_dir;
-            let previous = aios_database::data_interface::db_file_header::session_chain(
+            let previous = aios_e3d_record::db_file_header::session_chain(
                 PathBuf::from(&state.file_path),
             )
             .ok()

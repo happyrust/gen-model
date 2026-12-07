@@ -54,10 +54,10 @@ pub(crate) async fn execute_frozen_batch(
     // this already-frozen batch in place so the ordinary Reinitialize path
     // performs the wipe at the destructive-action boundary.
     let mut effective_job = job.clone();
-    match crate::data_interface::write_state::load_on(env.db, job.dbnum).await {
+    match aios_increment::write_state::load_on(env.db, job.dbnum).await {
         Ok(Some(marker)) if marker.is_writing() => {
             effective_job.intent =
-                crate::data_interface::write_state::recovery_batch_intent(marker.intent);
+                aios_increment::write_state::recovery_batch_intent(marker.intent);
             effective_job.reinit_requested = false;
             effective_job.model_start_sesno = None;
             let note = format!(
@@ -130,7 +130,7 @@ pub(crate) async fn execute_frozen_batch(
     // 持到函数返回：写入标记、执行体、durable 栅栏、收尾那一笔都要在它里面。
     let _task_in_flight = lock_dbnum_task(job.dbnum).await;
     registry.set_stage(&job.task_id, "write_marker");
-    if let Err(error) = crate::data_interface::write_state::mark_writing_on(
+    if let Err(error) = aios_increment::write_state::mark_writing_on(
         env.db,
         job.dbnum,
         write_start_sesno,
@@ -220,7 +220,7 @@ pub(crate) async fn execute_frozen_batch(
     // 栅栏与「追平」解耦（2026-09-18 审核 P1）：模型半边只要跑过（DESI、非初始化编排），本任务就等自己
     // 没追平**。这一段从前整个躲在 `round_complete` 后面：截断窗口（预算拆窗，余量排回队列）照样跑了模型
     // 半边，却一根不等——write-behind 里判死的根没人记账、不进 chasing、不逐出投影；余量批以 committed_end
-    let mut model_outcome: Option<crate::data_interface::task_end::TaskModelOutcome> = None;
+    let mut model_outcome: Option<aios_increment::task_end::TaskModelOutcome> = None;
     let mut end_time: Option<String> = None;
     let mut flush_note = String::new();
     let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type) {
@@ -290,7 +290,7 @@ pub(crate) async fn execute_frozen_batch(
             outcome.all_roots_ok = false;
             outcome.catalogue_sessions = None;
             outcome.room_generation =
-                crate::data_interface::task_end::RoomGenerationStamp::Untouched;
+                aios_increment::task_end::RoomGenerationStamp::Untouched;
         }
         model_outcome = Some(outcome);
     }
@@ -338,7 +338,7 @@ pub(crate) async fn execute_frozen_batch(
             &format!("dbnum={} 收尾那一笔", job.dbnum),
             crate::data_interface::task_end::commit_task_end_on(
                 env.db,
-                &crate::data_interface::task_end::TaskEnd {
+                &aios_increment::task_end::TaskEnd {
                     dbnum: job.dbnum,
                     target_sesno: file_latest_sesno,
                     data: None,
@@ -396,7 +396,7 @@ pub(crate) async fn execute_frozen_batch(
             &format!("dbnum={} 写入标记兜底", job.dbnum),
             crate::data_interface::task_end::commit_task_end_on(
                 env.db,
-                &crate::data_interface::task_end::TaskEnd {
+                &aios_increment::task_end::TaskEnd {
                     dbnum: job.dbnum,
                     target_sesno: file_latest_sesno,
                     data: None,
@@ -1249,11 +1249,11 @@ pub(crate) fn mark_units_undurable(
 pub(crate) fn model_outcome_of(
     flush: &crate::fast_model::model_write_behind::RootsFlushOutcome,
     catalogue_sessions: Option<std::collections::BTreeMap<u32, u32>>,
-    room_generation: crate::data_interface::task_end::RoomGenerationStamp,
-) -> crate::data_interface::task_end::TaskModelOutcome {
-    use crate::data_interface::task_end::RoomGenerationStamp;
+    room_generation: aios_increment::task_end::RoomGenerationStamp,
+) -> aios_increment::task_end::TaskModelOutcome {
+    use aios_increment::task_end::RoomGenerationStamp;
     let all_roots_ok = flush.all_acked();
-    crate::data_interface::task_end::TaskModelOutcome {
+    aios_increment::task_end::TaskModelOutcome {
         all_roots_ok,
         dead_roots: flush.blocked.len(),
         catalogue_sessions: catalogue_sessions.filter(|_| all_roots_ok),
@@ -1277,7 +1277,7 @@ pub(crate) fn task_room_generation_stamp(
     job: &FrozenBatch,
     recomputed_library_generation: Option<&str>,
     room_generation_at_start: Option<&str>,
-) -> crate::data_interface::task_end::RoomGenerationStamp {
+) -> aios_increment::task_end::RoomGenerationStamp {
     let claim = match recomputed_library_generation {
         Some(generation) => LibraryRoomClaim::Recomputed(generation),
         None if whole_library_model_only(job) => LibraryRoomClaim::Rebuilt {
@@ -1307,8 +1307,8 @@ pub(crate) enum LibraryRoomClaim<'a> {
 pub(crate) fn room_generation_stamp_of(
     now: anyhow::Result<Option<String>>,
     claim: LibraryRoomClaim<'_>,
-) -> crate::data_interface::task_end::RoomGenerationStamp {
-    use crate::data_interface::task_end::RoomGenerationStamp;
+) -> aios_increment::task_end::RoomGenerationStamp {
+    use aios_increment::task_end::RoomGenerationStamp;
     match (now, claim) {
         // 开关关着：这一版水位只承诺几何，库上那一格随之清空。
         (Ok(None), _) => RoomGenerationStamp::Cleared,
@@ -3704,7 +3704,7 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
     // 兜底（`recover_collecting_file_round`）随 publish 阶段退了（ADR-072 D4）：没有令牌就按
     let frozen = match job.frozen_source_token.as_deref() {
         Some(token) => {
-            crate::data_interface::frozen_source::FrozenSource::from_commit_token_json(token)
+            aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(token)
                 .and_then(|source| source.reopen_verified())
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -3714,7 +3714,7 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
                 })?
         }
         None => {
-            crate::data_interface::frozen_source::FrozenSource::capture(&job.path).map_err(|e| {
+            aios_e3d_record::frozen_source::FrozenSource::capture(&job.path).map_err(|e| {
                 anyhow::anyhow!("打开冻结点 dabacon 冻结源失败 {}: {e}", job.path.display())
             })?
         }
@@ -3751,7 +3751,7 @@ pub(crate) async fn schedule_frozen_source_replacement(
     if job.frozen_source_token.is_none() {
         return Ok(None);
     }
-    let replacement = crate::data_interface::frozen_source::FrozenSource::capture(&job.path)
+    let replacement = aios_e3d_record::frozen_source::FrozenSource::capture(&job.path)
         .map_err(|error| {
             anyhow::anyhow!(
                 "旧冻结源不可读后，当前文件也尚未形成可冻结的新世代 {}: {error:#}",

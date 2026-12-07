@@ -30,7 +30,7 @@ mod pipeline;
 #[allow(dead_code)]
 mod issue019_recording;
 
-use aios_database::data_interface::db_file_header::snapshot_presence;
+use aios_e3d_record::db_file_header::snapshot_presence;
 use issue019_recording::{issue019_fixture_root as fixture_root, issue019_recording};
 use std::fs;
 use std::path::Path;

@@ -14,7 +14,7 @@ use anyhow::Context;
 use indexmap::IndexMap;
 use serde::Serialize;
 
-use crate::data_interface::frozen_source::FrozenSource;
+use aios_e3d_record::frozen_source::FrozenSource;
 use crate::data_interface::generation_root::{
     GenerationRoot, configured_delivery_unit_types, enumerate_generation_roots,
 };

@@ -979,7 +979,7 @@ fn the_task_takes_its_in_flight_lock_before_the_write_marker() {
     let source = concat!(include_str!("../../batch_worker/task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../../batch_worker/runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let (_, task) = source.split_once("async fn execute_frozen_batch(").expect("execute_frozen_batch");
     let lock = task.find("let _task_in_flight = lock_dbnum_task(job.dbnum).await;").expect("任务在飞锁");
-    let marker = task.find("write_state::mark_writing_on(").expect("写入标记");
+    let marker = task.find("aios_increment::write_state::mark_writing_on(").expect("写入标记");
     assert!(lock < marker, "任务在飞锁要在写入标记之前拿");
 }
 
@@ -993,7 +993,8 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
     use crate::data_interface::increment_pipeline::model_plan_base_sesno;
     use crate::data_interface::startup_reconcile::{ startup_model_recovery_plan, steady_catch_up_plan, };
     use crate::data_interface::table_parity::{fresh_mem_db, init_schema_on};
-    use crate::data_interface::task_end::{ RoomGenerationStamp, TaskEnd, TaskModelOutcome, commit_task_end_on, };
+    use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
+use crate::data_interface::task_end::{commit_task_end_on};
     use crate::data_interface::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
     use DataFailureBooking::{Clear, Record, Untouched};
     use e3d_attlib::db1_hash;
@@ -1211,8 +1212,9 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
 #[tokio::test]
 async fn a_task_end_on_a_lost_link_is_not_sent_and_the_marker_stays_writing() {
     use crate::data_interface::table_parity::{fresh_mem_db, init_schema_on};
-    use crate::data_interface::task_end::{TaskEnd, commit_task_end_on};
-    use crate::data_interface::write_state::{WriteIntent, load_on, mark_writing_on};
+    use aios_increment::task_end::{TaskEnd};
+use crate::data_interface::task_end::{commit_task_end_on};
+    use aios_increment::write_state::{WriteIntent, load_on, mark_writing_on};
     use crate::sul_db_link::{LinkHandle, LinkLost, is_link_lost, on_link};
     use crate::versioned_db::baseline_ingest::{link_lost_stops, stop_without_wipe};
 

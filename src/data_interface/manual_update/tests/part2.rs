@@ -745,7 +745,7 @@ fn build_reverse_index_statements_empty_window_is_empty() {
 /// 边攒成**一条** `INSERT RELATION IGNORE`；没有逐 referrer 的 INSERT。
 #[test]
 fn build_reverse_index_statements_batches_all_edges_into_one_insert_after_the_deletes() {
-    use crate::data_interface::ele_data::EleData;
+    use aios_e3d_record::ele_data::EleData;
     use aios_core::NamedAttrValue;
     fn referrer(refno: RefU64, spre: RefU64) -> EleData {
         let mut ele = EleData::default();

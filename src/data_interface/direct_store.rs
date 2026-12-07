@@ -6,7 +6,7 @@
 //!   `DB_Element::dbno` 同式），再拿 dbnum 问 [`CataDbLocator`] 要文件。`Ref0`（word0）不是
 //!   `dbnum`——它还带着 extent 位——但解码就够了，不需要也不再有 ref0 反查表；解不出、
 //!   （DESI 元素的 owner 在 SITE 库）全靠这一步。开库后核一次文件自报的库号（不变量 3）。
-//! * **属性长什么形状**——[`super::direct_attmap`]，它查 DB 读侧的同一张 schema。
+//! * **属性长什么形状**——[`aios_e3d_record::direct_attmap`]，它查 DB 读侧的同一张 schema。
 //! 定位器登记不出的 dbnum、反查不到的 ref0、打不开的文件，一律 `Err` 并说出是哪个。
 //! **并发**：`DashMap<dbnum, Arc<Mutex<DbSession>>>`（ADR-053 R4 起步形态）。
 
@@ -25,8 +25,8 @@ use e3d_io::engine::ResolveError;
 use e3d_io::{E3dVersion, ReadOnlyEngine, SchemaPack};
 
 use super::cata_closure::CataDbLocator;
-use super::direct_attmap::{self, DirectAttrs};
-use super::direct_index::{DbIndexes, IndexFingerprint};
+use aios_e3d_record::direct_attmap::{self, DirectAttrs};
+use aios_e3d_record::direct_index::{DbIndexes, IndexFingerprint};
 use super::refno_route::{refno_dbnum, to_refno};
 
 /// 显式覆盖模板与字典文件所在目录。

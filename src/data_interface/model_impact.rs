@@ -1217,7 +1217,7 @@ mod tests {
 
     #[test]
     fn b_evt_02_created_element_records_owner_membership() {
-        use crate::data_interface::ele_data::EleData;
+        use aios_e3d_record::ele_data::EleData;
         let elem = aios_core::RefU64((7997u64 << 32) | 7);
         let owner = aios_core::RefU64((7997u64 << 32) | 55);
         let mut ele = EleData::default();

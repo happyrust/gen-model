@@ -4,7 +4,7 @@
 mod archive;
 
 use aios_core::pdms_types::RefU64;
-use aios_database::data_interface::db_file_header::snapshot_presence;
+use aios_e3d_record::db_file_header::snapshot_presence;
 use anyhow::{Context, ensure};
 use archive::{
     ARCHIVE_NAME, ArchiveSpec, ElementState, FixtureManifest, IssueSpec, MAX_ARCHIVE_BYTES,

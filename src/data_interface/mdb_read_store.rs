@@ -104,7 +104,7 @@ impl MdbReadStore {
         let extraction = element
             .extraction()
             .map_err(|error| domain_error(element.db_no(), error))?;
-        super::direct_attmap::to_named_attmap(&extraction)
+        aios_e3d_record::direct_attmap::to_named_attmap(&extraction)
             .map(|attrs| attrs.map)
             .map_err(|source| DirectStoreError::Convert {
                 refno: refno.to_string(),
@@ -206,7 +206,7 @@ impl MdbReadStore {
     pub fn indexes(
         &self,
         dbnum: i32,
-    ) -> Result<Arc<super::direct_index::DbIndexes>, DirectStoreError> {
+    ) -> Result<Arc<aios_e3d_record::direct_index::DbIndexes>, DirectStoreError> {
         let metadata = self.metadata(dbnum as u32)?;
         self.indexes.pin(DbPin {
             dbnum,

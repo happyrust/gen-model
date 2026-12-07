@@ -13,7 +13,7 @@ use aios_core::pdms_types::RefU64;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefnoEnum, SUL_DB};
 use surrealdb::sql::Thing;
 
-use crate::data_interface::db_file_header::DbBasicInfo;
+use aios_e3d_record::db_file_header::DbBasicInfo;
 
 use crate::data_interface::increment_host::{
     IncrementHost, ManualEnqueueOptions, ManualEnqueueReceipt, ShadowedCandidate,
@@ -683,8 +683,8 @@ pub struct WriteStateColumns {
     pub finished_at: Option<String>,
 }
 
-impl From<crate::data_interface::write_state::WriteState> for WriteStateColumns {
-    fn from(state: crate::data_interface::write_state::WriteState) -> Self {
+impl From<aios_increment::write_state::WriteState> for WriteStateColumns {
+    fn from(state: aios_increment::write_state::WriteState) -> Self {
         Self {
             status: state.status,
             start_sesno: state.start_sesno,

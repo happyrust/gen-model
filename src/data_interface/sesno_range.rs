@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use aios_increment::sesno_plan::{self, Admission};
 
-use super::db_file_header::{DbFileHeader, SessionStamp, session_chain};
+use aios_e3d_record::db_file_header::{DbFileHeader, SessionStamp, session_chain};
 
 pub use aios_increment::sesno_plan::COLD_START_DB_TYPES;
 

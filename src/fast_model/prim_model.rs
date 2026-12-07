@@ -1,5 +1,4 @@
 use crate::consts::*;
-use crate::data_interface::interface::PdmsDataInterface;
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, shared};
 use aios_core::RefU64;

@@ -1,7 +1,7 @@
 use surrealdb::{Surreal, engine::any::Any};
 
 use super::dbnum_state;
-pub use aios_increment::task_end::{
+use aios_increment::task_end::{
     RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskEndReceipt, TaskModelOutcome,
 };
 
@@ -30,7 +30,7 @@ pub(crate) async fn commit_task_end_on(
         db,
         end,
         crate::fast_model::generator_identity::generator_fingerprint(),
-        super::tx_limits::data_tx_limits().max_bytes,
+        crate::options::data_tx_limits().max_bytes,
         token.as_deref(),
     )
     .await?;

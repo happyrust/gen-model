@@ -19,7 +19,7 @@ use aios_core::pdms_types::RefU64;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefnoEnum, SUL_DB};
 use surrealdb::sql::Thing;
 
-use crate::data_interface::db_file_header::DbBasicInfo;
+use aios_e3d_record::db_file_header::DbBasicInfo;
 
 use crate::data_interface::increment_host::{
     BatchIntent, BlockedDbnum, DataPhase, DiscoveredBatch, Enqueued, IncrementHost,
@@ -332,7 +332,7 @@ pub(crate) struct FileCandidate {
     pub(crate) file_size: u64,
     pub(crate) file_modified_at: Option<String>,
     /// Worker freeze point. Manual/preview scans leave this empty and freeze at
-    pub(crate) frozen: Option<crate::data_interface::frozen_source::FrozenSource>,
+    pub(crate) frozen: Option<aios_e3d_record::frozen_source::FrozenSource>,
     /// Unsuffixed master next to a `_NNNN` leaf (ADR-028). Overlay reads only.
     pub(crate) extract_parent: Option<PathBuf>,
 }
@@ -506,7 +506,7 @@ pub(crate) fn session_time_rfc3339(
     if sesno <= 0 {
         return None;
     }
-    crate::data_interface::db_file_header::session_at(path, sesno as u32)
+    aios_e3d_record::db_file_header::session_at(path, sesno as u32)
         .ok()
         .and_then(|stamp| stamp.rfc3339())
 }
@@ -514,7 +514,7 @@ pub(crate) fn session_time_rfc3339(
 /// 会话号 → 写入时刻的一次性查表：一次开文件读整条会话链，之后逐号查询不再 IO。
 /// 文件打不开 / 链读不出 → 空表，每一个号都答 `None`。
 pub(crate) fn session_times_lookup(path: &std::path::Path) -> std::collections::HashMap<i32, Option<String>> {
-    crate::data_interface::db_file_header::session_chain(path)
+    aios_e3d_record::db_file_header::session_chain(path)
         .map(|chain| {
             chain
                 .iter()
@@ -2040,7 +2040,7 @@ impl AiosDBManager {
                         // MERGE CHANGES（INC-T04）：左端可能是被并掉、链上不再留存的会话。这样的库
                         // 执行时会判整库重建（`merged_watermark_wipe_reason`，审核 N1），不走增量窗口。
                         let chain =
-                            crate::data_interface::db_file_header::session_chain(&cand.path);
+                            aios_e3d_record::db_file_header::session_chain(&cand.path);
                         match &chain {
                             Ok(chain) => {
                                 let sesnos: Vec<u32> =
@@ -2652,7 +2652,7 @@ impl AiosDBManager {
     ) -> anyhow::Result<Vec<StartupRoomQueued>> {
         use anyhow::Context as _;
         use crate::data_interface::dbnum_state;
-        use crate::data_interface::frozen_source::FrozenSource;
+        use aios_e3d_record::frozen_source::FrozenSource;
 
         let room_dbnums = model.room_dbnums();
         if room_dbnums.is_empty() {
@@ -3047,7 +3047,7 @@ impl AiosDBManager {
             ReinitWipeDecision::Proceed => {
                 let chain_path = cand.path.clone();
                 let chain = crate::data_interface::increment_manager::remote_io(move || {
-                    crate::data_interface::db_file_header::session_chain(&chain_path)
+                    aios_e3d_record::db_file_header::session_chain(&chain_path)
                 })
                 .await;
                 chain_sesnos = chain

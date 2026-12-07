@@ -10,6 +10,7 @@
 //!    - 局部变更隔离性：仅修改局部区域构件时，未受影响房间的 `room_relate`、`room_panel_relate`、`room_panel_anchor` 及查询读数零变动；
 //!    - 跨库锚点与软删过滤：验证 `room_panel_anchor` 回退、跨双房插入顺序无关的 `fn::room_relate_of` / `fn::room_height` / `fn::room_top_height` 同步配对，以及已软删构件边过滤。
 
+use aios_e3d_record::ele_data::EleData;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -19,7 +20,6 @@ use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::shape::pdms_shape::PlantMesh;
 use aios_core::{NamedAttrValue, RefnoEnum, SUL_DB};
 use aios_database::data_interface::{
-    ele_data::EleData,
     ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement},
     embedded_surql::{define_embedded_functions_on, missing_embedded_functions_on},
     generation_root::{GenerationRoot, GenerationRootKind, resolve_delivery_unit_types},

@@ -12,7 +12,7 @@ use e3d_io::index::IndexCandidate;
 use e3d_io::refno::RefNo;
 use serde::Serialize;
 
-use crate::data_interface::db_file_header::session_chain;
+use aios_e3d_record::db_file_header::session_chain;
 use crate::data_interface::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::data_interface::model_impact::OperationImpact;
 use crate::fast_model::e3d_model_service::E3dModelService;

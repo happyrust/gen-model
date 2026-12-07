@@ -268,7 +268,7 @@ fn sys_version_evidence_summary(evidence: &e3d_io::DatabaseVersionEvidence) -> S
 
 fn sys_basic_info_message(
     sys: &Path,
-    header: &crate::data_interface::db_file_header::DbFileHeader,
+    header: &aios_e3d_record::db_file_header::DbFileHeader,
     selected_schema: &str,
     version_evidence: &str,
 ) -> String {
@@ -367,7 +367,7 @@ pub fn resolve(db_option: &DbOption, project: &str, mdb: &str) -> anyhow::Result
     let bound = bind_declared_files(&to_bind, &declaration.file_numbers, &projects, project)?;
     let mut databases = bound.databases;
     let (extras, extra_problems) = admit_extra_members(databases.split_off(declared_len), |path| {
-        crate::data_interface::db_file_header::DbFileHeader::read(path)
+        aios_e3d_record::db_file_header::DbFileHeader::read(path)
             .map(|header| (header.dbnum, header.db_type))
     });
     let mut problems = declaration.problems.clone();
@@ -1109,11 +1109,11 @@ mod tests {
 
     #[test]
     fn sys_basic_info_log_names_header_and_version_evidence() {
-        let header = crate::data_interface::db_file_header::DbFileHeader {
+        let header = aios_e3d_record::db_file_header::DbFileHeader {
             dbnum: 8191,
             db_type: "SYST".to_string(),
             latest_ses_pgno: 42,
-            latest_session: crate::data_interface::db_file_header::SessionStamp {
+            latest_session: aios_e3d_record::db_file_header::SessionStamp {
                 sesno: 37,
                 pgno: 42,
                 previous_pgno: Some(40),

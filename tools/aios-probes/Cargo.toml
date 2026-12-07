@@ -21,6 +21,8 @@ required-features = ["rvm_verify"]
 
 [dependencies]
 aios-database = { path = "../.." }
+aios-e3d-record = { path = "../../crates/aios-e3d-record" }
+aios-increment = { path = "../../crates/aios-increment" }
 aios_core = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }

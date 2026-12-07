@@ -13,7 +13,7 @@ use e3d_io::index::IndexCandidate;
 use e3d_io::refno::RefNo;
 use serde::Serialize;
 
-use crate::data_interface::db_file_header::session_chain;
+use aios_e3d_record::db_file_header::session_chain;
 use crate::data_interface::direct_store::DirectSchema;
 use crate::data_interface::e3d_collector::read_ele_data;
 use crate::data_interface::ele_ops::{ EleOperationData, EleOperationDetail, ModifiedElement, diff_ele_data, };

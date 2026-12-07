@@ -2056,7 +2056,7 @@ async fn targeted_model_refresh(
         ),
     );
     let presence = match tokio::task::spawn_blocking(move || {
-        crate::data_interface::db_file_header::snapshot_presence(&path, &requested)
+        aios_e3d_record::db_file_header::snapshot_presence(&path, &requested)
     })
     .await
     {

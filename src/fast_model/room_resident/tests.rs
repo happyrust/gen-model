@@ -1574,7 +1574,7 @@ fn resident_room_model_exposes_room_dbnums_and_per_dbnum_map() {
 
 #[test]
 fn panel_preload_plan_skips_service_on_full_cache_hit_and_falls_back_on_miss() {
-    use crate::data_interface::frozen_source::FrozenSource;
+    use aios_e3d_record::frozen_source::FrozenSource;
     use crate::fast_model::model_artifact;
     use crate::fast_model::model_memory_store::{ ProjectedGeometry, ProjectedShape, ProjectionCommit, RootReceipt, };
     use e3d_io::refno::RefNo;

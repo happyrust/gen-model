@@ -12,7 +12,7 @@ use e3d_io::record::explicit::ExplicitValue;
 
 use super::direct_store::DirectStoreError;
 use super::direct_tree::TreeStore;
-use super::scosel_eval::{ScoselScope, evaluate};
+use aios_scosel::scosel_eval::{ScoselScope, evaluate};
 
 pub const GROUP_WORLD_NOUN: &str = "GPWL";
 pub const GROUP_SET_NOUN: &str = "GPSET";
@@ -223,7 +223,7 @@ pub fn resolved_members_with_policy(
         note_empty_group(store, parent, &mut out)?;
         return Ok(out);
     }
-    let decoded = match super::scosel::decode(&words) {
+    let decoded = match aios_scosel::scosel::decode(&words) {
         Ok(decoded) => decoded,
         Err(error) => {
             // 字节坏了：整条规则都没参与求值。槽挂在分组自己身上（`via` = parent）——
@@ -758,7 +758,7 @@ mod tests {
     impl RuleScope {
         fn with_text(mut self, text: &str, refnos: &[RefU64]) -> Self {
             self.texts.insert(
-                (super::super::scosel_eval::desc_attribute_hash(), text.to_string()),
+                (aios_scosel::scosel_eval::desc_attribute_hash(), text.to_string()),
                 refnos.iter().copied().collect(),
             );
             self
@@ -784,7 +784,7 @@ mod tests {
     const ZONE_HASH: u32 = 640_493;
 
     fn zone_rule_words(text: &str) -> Vec<i32> {
-        use super::super::scosel::{ OP_ATTR_OF, OP_ATTRIBUTE_ID, OP_CLASS, OP_FILTER, OP_RULE_GROUP, OP_STR_EQ, OP_TEXT, };
+        use aios_scosel::scosel::{ OP_ATTR_OF, OP_ATTRIBUTE_ID, OP_CLASS, OP_FILTER, OP_RULE_GROUP, OP_STR_EQ, OP_TEXT, };
         let chars: Vec<i32> = text.chars().map(|c| c as i32).collect();
         let mut words = vec![
             0,
@@ -799,7 +799,7 @@ mod tests {
             1,
             106,
             4,
-            super::super::scosel_eval::desc_attribute_hash() as i32,
+            aios_scosel::scosel_eval::desc_attribute_hash() as i32,
             1,
             120,
             0,
@@ -934,13 +934,13 @@ mod tests {
         let mut bad = zone_rule_words("WHATEVER");
         let desc_at = bad
             .iter()
-            .position(|word| *word == super::super::scosel_eval::desc_attribute_hash() as i32)
+            .position(|word| *word == aios_scosel::scosel_eval::desc_attribute_hash() as i32)
             .expect("夹具里应有 DESC hash");
         bad[desc_at] = e3d_attlib::db1_hash("NAME") as i32;
         // 第二条规则自成一段：用段外的老形状 `100007,<attr>,100015,...`——decode 两种形状
         let mut words = good.clone();
         words[0] = 0;
-        words.extend_from_slice(&[super::super::scosel::OP_RULE_GROUP, ZONE_HASH as i32]);
+        words.extend_from_slice(&[aios_scosel::scosel::OP_RULE_GROUP, ZONE_HASH as i32]);
         words.extend_from_slice(&bad[7..]);
         words[0] = words.len() as i32;
         store.scosel(r(2, 11), &words);
@@ -992,7 +992,7 @@ mod tests {
         let mut bad = zone_rule_words("AREA01PIPE");
         let desc_at = bad
             .iter()
-            .position(|word| *word == super::super::scosel_eval::desc_attribute_hash() as i32)
+            .position(|word| *word == aios_scosel::scosel_eval::desc_attribute_hash() as i32)
             .expect("夹具里应有 DESC hash");
         bad[desc_at] = e3d_attlib::db1_hash("NAME") as i32;
         store.scosel(r(2, 11), &bad);
@@ -1193,7 +1193,7 @@ mod tests {
     /// 不误报 `scosel_no_match`。
     #[test]
     fn a_decoded_scosel_with_no_rules_reports_group_empty_not_scosel_no_match() {
-        let empty_rules_words = super::super::scosel::encode(&super::super::scosel::Scosel::default());
+        let empty_rules_words = aios_scosel::scosel::encode(&aios_scosel::scosel::Scosel::default());
         let mut store = sample();
         store.add(r(2, 11), "GPSET", &[]);
         store.scosel(r(2, 11), &empty_rules_words);

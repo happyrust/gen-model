@@ -651,7 +651,7 @@ fn design_boolean_mesh_id_matches_query_valid_insts() {
 
 #[test]
 fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
-    crate::data_interface::statement_check::validate_statement(
+    aios_increment::statement_check::validate_statement(
         "INSERT RELATION INTO geo_relate [{ id: geo_relate:[inst_info:a, inst_geo:b], \
          in: inst_info:a, out: inst_geo:b, geom_refno: pe:c, geo_type: 'Pos' }];",
     )

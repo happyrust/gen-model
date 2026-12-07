@@ -77,7 +77,7 @@ pub(crate) fn collect_project_db_files(
 
 /// Remove the retired statistics trigger (`update_dbnum_event`) that old databases may still carry.
 pub async fn retire_dbnum_event() -> anyhow::Result<()> {
-    crate::data_interface::pe_batch::retire_event_on(&SUL_DB).await
+    aios_increment::pe_batch::retire_event_on(&SUL_DB).await
 }
 
 #[cfg(test)]

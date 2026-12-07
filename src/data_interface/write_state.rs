@@ -1,5 +1,5 @@
 use aios_core::SUL_DB;
-pub use aios_increment::write_state::{
+use aios_increment::write_state::{
     STATUS_FINISHED, STATUS_WRITING, WRITE_STATE_TABLE, WriteIntent, WriteState, clear_marker_on,
     load_all_on, load_on, mark_writing_on, recovery_batch_intent, render_clear,
     render_mark_finished, render_mark_writing, writing_states_on,

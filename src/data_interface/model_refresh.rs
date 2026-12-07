@@ -202,7 +202,7 @@ impl ModelRefreshPolicy {
     pub(crate) async fn generate_roots_report_from_frozen_source(
         mgr: &AiosDBManager,
         roots: &[String],
-        source: &crate::data_interface::frozen_source::FrozenSource,
+        source: &aios_e3d_record::frozen_source::FrozenSource,
         room_generation: Option<&str>,
     ) -> anyhow::Result<TargetedGenerationReport> {
         Self::generate_roots_report_on_source(mgr, roots, Some(source), room_generation, None).await
@@ -211,7 +211,7 @@ impl ModelRefreshPolicy {
     async fn generate_roots_report_on_source(
         mgr: &AiosDBManager,
         roots: &[String],
-        explicit_source: Option<&crate::data_interface::frozen_source::FrozenSource>,
+        explicit_source: Option<&aios_e3d_record::frozen_source::FrozenSource>,
         expected_room_generation: Option<&str>,
         task_rooms: Option<Arc<MemoryRoomCalculator>>,
     ) -> anyhow::Result<TargetedGenerationReport> {

@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use aios_core::NamedAttrMap;
-use aios_database::data_interface::db_file_header::DbFileHeader;
-use aios_database::data_interface::direct_attmap;
+use aios_e3d_record::db_file_header::DbFileHeader;
+use aios_e3d_record::direct_attmap;
 use aios_database::data_interface::direct_store::DirectSchema;
 use aios_database::data_interface::e3d_collector::open_pinned_set;
 use aios_database::data_interface::mdb_membership::{self, DESI_STYP};

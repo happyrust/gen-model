@@ -20,12 +20,12 @@ use e3d_io::record::descriptor::{AttributeExtractionStatus, ElementExtraction};
 use e3d_io::refno::RefNo;
 use e3d_io::session::{DbView, SessionSelector};
 
-use super::db_file_header::SessionStamp;
-use super::direct_attmap::{self, DirectAttrError};
+use aios_e3d_record::db_file_header::SessionStamp;
+use aios_e3d_record::direct_attmap::{self, DirectAttrError};
 use super::direct_store::DirectSchema;
-use super::ele_data::EleData;
+use aios_e3d_record::ele_data::EleData;
 use super::ele_ops::{EleOperationData, EleOperationDetail, diff_ele_data};
-use super::frozen_source::FrozenSource;
+use aios_e3d_record::frozen_source::FrozenSource;
 
 /// attlib 有登记、但本仓 `all_attr_info.json` 没导出的 noun 里，唯一仍按名字豁免的
 /// （与 old-pdms-io `net_window::LEGACY_UNEXPORTED_SCHEMA_NOUNS` 同一份名单，同一条理由）。
@@ -886,7 +886,7 @@ mod tests {
         assert_eq!(resolve_window_anchors(&chain, 1, 263).unwrap(), (None, 263));
         assert_eq!(resolve_window_anchors(&chain, 200, 250).unwrap(), (Some(1), 238));
         assert_eq!(
-            crate::data_interface::db_file_header::session_sesnos_in_range(&chain, &(200..=263)),
+            aios_e3d_record::db_file_header::session_sesnos_in_range(&chain, &(200..=263)),
             vec![237, 238, 262, 263]
         );
     }

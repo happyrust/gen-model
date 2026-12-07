@@ -1445,7 +1445,7 @@ pub(crate) fn panel_deps_digest(
     let mut deps: Vec<&String> = dep_tokens
         .iter()
         .filter(|token| {
-            crate::data_interface::frozen_source::FrozenSource::from_commit_token_json(token)
+            aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(token)
                 .map(|source| source.dbnum() as u32 != own_dbnum)
                 .unwrap_or(true)
         })

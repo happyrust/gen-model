@@ -1,7 +1,7 @@
 //! `pipe_model::render::RenderedBatch` → `EleOperationData` 适配层。
 //! 语义与测试在 `pipe-model` crate（docs/specs/pipe-modeling.md）；这里只做
 
-use crate::data_interface::ele_data::EleData;
+use aios_e3d_record::ele_data::EleData;
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 use aios_core::{RefU64Vec, WholeAttMap};
 use pipe_model::render::{EditElement, EditModify, EditOp, RenderedBatch};

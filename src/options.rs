@@ -2769,3 +2769,8 @@ pub fn data_tx_limits_config() -> (Option<u64>, Option<u64>, Option<u64>) {
 
 #[cfg(test)]
 mod tests;
+
+pub fn data_tx_limits() -> aios_increment::tx_limits::DataTxLimits {
+    let (max_bytes, max_write_rows, elements) = data_tx_limits_config();
+    aios_increment::tx_limits::DataTxLimits::from_config(max_bytes, max_write_rows, elements)
+}

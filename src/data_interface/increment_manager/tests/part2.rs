@@ -157,7 +157,7 @@ async fn resolve_changed_file_and_dir_sweep_never_skip_disk_open_for_in_scope_or
         &desi_path,
         meta.len(),
         crate::data_interface::cata_closure::metadata_modified_ms(&meta),
-        |p| super::super::db_file_header::read_basic_and_latest_sesno(p).map_err(|e| format!("{e:#}")),
+        |p| aios_e3d_record::db_file_header::read_basic_and_latest_sesno(p).map_err(|e| format!("{e:#}")),
         super::super::try_parse_db_basic_info,
     );
     assert_eq!(
@@ -173,7 +173,7 @@ async fn resolve_changed_file_and_dir_sweep_never_skip_disk_open_for_in_scope_or
         &desi_path,
         meta.len(),
         crate::data_interface::cata_closure::metadata_modified_ms(&meta),
-        |p| super::super::db_file_header::read_basic_and_latest_sesno(p).map_err(|e| format!("{e:#}")),
+        |p| aios_e3d_record::db_file_header::read_basic_and_latest_sesno(p).map_err(|e| format!("{e:#}")),
         super::super::try_parse_db_basic_info,
     );
     assert!(truncated.info.is_none());

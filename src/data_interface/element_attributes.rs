@@ -71,7 +71,7 @@ pub struct AttributeDiagnostics {
     pub shape_conflicts: Vec<Value>,
     /// 该有值却没解出来（`Unsupported` / `OutOfBounds` 这类）。
     /// `NonImplicit`（描述符里压根没有隐式槽位）与 `DefaultRequired`（槽位是未设
-    /// [`super::direct_attmap::undecoded_reason`] 同一处，不另立一套。
+    /// [`aios_e3d_record::direct_attmap::undecoded_reason`] 同一处，不另立一套。
     pub undecoded: Vec<Value>,
     /// **本元素**的 UDA 问题（字典里查无此定义，只能按哈希名显示）。
     pub uda_issues: Vec<String>,
@@ -79,7 +79,7 @@ pub struct AttributeDiagnostics {
     pub outside_schema: Vec<String>,
     /// schema 声明与文件形状对不上，但 DB 读侧拿同一份声明同样读不出（`TYPEX` /
     /// `SPAMAP` / `UNIPAR` 这些簿记键）。两侧同样读不出就谈不上直读读错，
-    /// 见 [`super::direct_attmap::DirectAttrs::view_divergence`]。
+    /// 见 [`aios_e3d_record::direct_attmap::DirectAttrs::view_divergence`]。
     pub view_divergence: Vec<Value>,
     /// 整个项目 Dictionary 的定义问题，与当前元素无关——一条坏定义不该让全项目
     pub catalog_issues: Vec<String>,
@@ -314,7 +314,7 @@ impl ElementAttributeService {
                 .collect(),
             ..AttributeDiagnostics::default()
         };
-        if let Ok(projected) = super::direct_attmap::to_named_attmap(&snapshot.extraction) {
+        if let Ok(projected) = aios_e3d_record::direct_attmap::to_named_attmap(&snapshot.extraction) {
             diagnostics.outside_schema = projected.outside_schema;
             diagnostics.shape_conflicts = projected
                 .shape_conflicts
@@ -730,7 +730,7 @@ impl ElementAttributeService {
                 .element_databases()
                 .find(|db| db.dbnum == dbnum as u32)
                 .and_then(|db| db.path.as_ref())
-                .and_then(|path| super::db_file_header::DbFileHeader::read(path).ok())
+                .and_then(|path| aios_e3d_record::db_file_header::DbFileHeader::read(path).ok())
                 .map(|header| header.latest_sesno())
                 .unwrap_or_default();
             let (deleted, epoch) = super::read_through::ReadThroughCommitCoordinator::global()
@@ -1033,13 +1033,13 @@ fn is_unnamed_placeholder(attribute: &ExtractedAttribute) -> bool {
 }
 
 /// 一个画不出行的属性，值不值得报一笔诊断。
-/// 判据借 [`super::direct_attmap::undecoded_reason`]，不在这里另写一份：同一个
+/// 判据借 [`aios_e3d_record::direct_attmap::undecoded_reason`]，不在这里另写一份：同一个
 fn undecoded_diagnostic(attribute: &ExtractedAttribute) -> Option<Value> {
-    super::direct_attmap::undecoded_reason(&attribute.status)
+    aios_e3d_record::direct_attmap::undecoded_reason(&attribute.status)
         .map(|reason| json!({ "name": attribute.name, "reason": reason }))
 }
 
-fn shape_conflict_json(conflict: super::direct_attmap::ShapeConflict) -> Value {
+fn shape_conflict_json(conflict: aios_e3d_record::direct_attmap::ShapeConflict) -> Value {
     json!({
         "name": conflict.name,
         "found": conflict.found,

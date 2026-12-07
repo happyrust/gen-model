@@ -419,7 +419,7 @@ impl Standing {
         let Some(watermark) = dbnum_state::read_on(db, dbnum).await? else {
             return Ok(None);
         };
-        let marker = super::write_state::load_on(db, dbnum).await?;
+        let marker = aios_increment::write_state::load_on(db, dbnum).await?;
         Ok(Some(Self {
             applied_sesno: watermark.applied_sesno,
             db_type: watermark.db_type,
@@ -506,7 +506,7 @@ impl Footing {
              SELECT dbnum, sesno, IF built_at = NONE THEN NONE ELSE type::string(built_at) END \
              AS built_at FROM {STATE_TABLE} WHERE layout = {LAYOUT};",
             watermark = super::dbnum_state::WATERMARK_TABLE,
-            write_state = super::write_state::WRITE_STATE_TABLE,
+            write_state = aios_increment::write_state::WRITE_STATE_TABLE,
         );
         let mut resp = db.query(sql).await.context("读全部索引基准态没送达")?.check().context("读全部索引基准态失败")?;
         let watermarks: Vec<FootingWatermarkRow> = resp.take(0).context("解索引基准水位失败")?;
@@ -537,7 +537,7 @@ impl Footing {
                 applied_sesno,
                 db_type: watermark.db_type.unwrap_or_default(),
                 writing: marker
-                    .is_some_and(|m| m.status.as_deref() == Some(super::write_state::STATUS_WRITING)),
+                    .is_some_and(|m| m.status.as_deref() == Some(aios_increment::write_state::STATUS_WRITING)),
                 task_started_at: marker.and_then(|m| m.started_at.clone()),
             };
             // 不是设计库、数据还没入库：库里没有它的层级，不在这张图里。
@@ -1003,7 +1003,7 @@ async fn try_begin_window_on(
             "RETURN {marker}:{dbnum}.{MARKER_BASE};\n\
              RETURN {marker}:{dbnum}.{MARKER_BASE_ROWS};\n\
              UPDATE {marker}:{dbnum} SET {MARKER_BASE} = NONE, {MARKER_BASE_ROWS} = NONE RETURN NONE;",
-            marker = super::write_state::WRITE_STATE_TABLE
+            marker = aios_increment::write_state::WRITE_STATE_TABLE
         ))
         .await
         .with_context(|| format!("读 dbnum={dbnum} 开工时索引对到的水位没送达"))?

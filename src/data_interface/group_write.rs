@@ -198,7 +198,7 @@ fn rules_verdict(
     if !container_is(store, ops, index, gpset, GROUP_SET_NOUN)? {
         return Ok(Verdict::Reject(RejectReason::NotAGroup));
     }
-    if super::scosel::decode(scosel).is_err() {
+    if aios_scosel::scosel::decode(scosel).is_err() {
         return Ok(Verdict::Reject(RejectReason::InvalidScosel));
     }
     Ok(Verdict::Pass)
@@ -395,7 +395,7 @@ mod tests {
     use super::*;
     use crate::data_interface::group_membership::UnresolvedReason;
     use crate::data_interface::group_membership::fake_store::FakeStore;
-    use crate::data_interface::scosel::{Scosel, encode};
+    use aios_scosel::scosel::{Scosel, encode};
 
     fn r(high: u32, low: u32) -> RefU64 { RefU64::from_two_nums(high, low) }
 

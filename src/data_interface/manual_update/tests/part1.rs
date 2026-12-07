@@ -395,12 +395,12 @@ fn the_dbnum_row_carries_the_write_marker_as_one_optional_cell() {
     let marked = DbnumStatus {
         dbnum: 7997,
         write_state: Some(WriteStateColumns::from(
-            crate::data_interface::write_state::WriteState {
+            aios_increment::write_state::WriteState {
                 dbnum: 7997,
-                status: crate::data_interface::write_state::STATUS_WRITING.to_owned(),
+                status: aios_increment::write_state::STATUS_WRITING.to_owned(),
                 start_sesno: 41,
                 end_sesno: 43,
-                intent: crate::data_interface::write_state::WriteIntent::ApplyWindow,
+                intent: aios_increment::write_state::WriteIntent::ApplyWindow,
                 started_at: Some("2026-09-10T17:02:11Z".to_owned()),
                 finished_at: None,
             },
