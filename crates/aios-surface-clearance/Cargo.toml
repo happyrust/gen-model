@@ -23,3 +23,4 @@ tokio = { workspace = true }
 [dev-dependencies]
 aios-workspace-hack = { path = "../aios-workspace-hack" }
 aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
+surrealdb = { workspace = true, features = ["kv-mem"] }

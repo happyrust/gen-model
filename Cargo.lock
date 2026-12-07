@@ -179,6 +179,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "surrealdb",
 ]
 
 [[package]]
@@ -226,6 +227,7 @@ dependencies = [
  "parry3d",
  "serde",
  "serde_json",
+ "surrealdb",
 ]
 
 [[package]]
@@ -409,6 +411,7 @@ dependencies = [
  "aios_core",
  "e3d-attlib",
  "serde_json",
+ "surrealdb",
 ]
 
 [[package]]
@@ -470,40 +473,60 @@ dependencies = [
 name = "aios-workspace-hack"
 version = "0.1.0"
 dependencies = [
+ "ahash 0.8.12",
  "approx 0.5.1",
  "arrayvec",
  "bitflags 2.13.2",
  "blake2",
  "bytemuck",
+ "bytes",
+ "cavalier_contours",
+ "dashmap 7.0.0-rc2",
  "digest 0.10.7",
  "either",
+ "fastrand 2.3.0",
+ "flate2",
+ "flume",
  "futures-channel",
  "futures-lite 2.6.0",
  "futures-util",
  "getrandom 0.2.16",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
+ "glam 0.33.12",
  "hashbrown 0.12.3",
  "hashbrown 0.14.5",
+ "hashbrown 0.15.3",
  "hashbrown 0.16.1",
- "hmac",
+ "indexmap 2.14.0",
  "lazy_static",
  "libc",
  "log",
  "matrixmultiply",
+ "memchr",
  "num-complex",
+ "num-traits",
+ "once_cell",
  "petgraph",
  "proc-macro2",
+ "quote",
  "rand 0.10.2",
- "rand_core 0.10.1",
+ "regex-automata",
+ "regex-syntax",
  "reqwest",
+ "ring",
  "rustix 1.1.4",
  "rustls 0.21.12",
  "rustls-pki-types",
+ "serde",
  "serde_core",
  "serde_json",
  "smallvec",
  "spin 0.9.8",
+ "subtle",
  "syn 1.0.109",
+ "syn 2.0.119",
+ "syn 3.0.3",
  "time",
  "tiny-keccak",
  "tokio",
@@ -513,6 +536,9 @@ dependencies = [
  "tracing",
  "tracing-core",
  "unicode-normalization",
+ "uuid",
+ "zerocopy",
+ "zip",
 ]
 
 [[package]]
@@ -6655,6 +6681,7 @@ dependencies = [
  "aios_core",
  "glam 0.33.12",
  "serde",
+ "surrealdb",
 ]
 
 [[package]]

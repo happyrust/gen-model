@@ -12,3 +12,4 @@ e3d-attlib = { path = "../../../vendor/e3d-attlib" }
 aios-workspace-hack = { path = "../aios-workspace-hack" }
 aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
 serde_json = { workspace = true }
+surrealdb = { workspace = true, features = ["kv-mem"] } # forge-unused: ignore
