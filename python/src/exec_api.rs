@@ -496,7 +496,7 @@ pub fn full_init(
             //     登记表，不装的话库里的旧留痕撤不掉，下次服务启动续跑会把清掉的范围生成回来。
             //     读透形态不落这张表（同 `resume_pending`）。失败只告警不阻断。
             if !aios_database::options::data_face().is_read_through() {
-                use aios_database::model_domain::model_scope_regen::{
+                use aios_database::data_interface::model_scope_regen::{
                     install_loaded, load_all_on,
                 };
                 match load_all_on(&aios_core::SUL_DB).await {
@@ -2741,7 +2741,7 @@ pub fn delete_subtree(
                 use aios_database::model_domain::model_read_route::{
                     ModelReadRoute, route_for, scope_memory_only,
                 };
-                use aios_database::model_domain::model_scope_regen::discard_covered_by;
+                use aios_database::data_interface::model_scope_regen::discard_covered_by;
                 use aios_database::fast_model::e3d_model_service::E3dModelService;
 
                 let mgr = crate::db_api::manager().await?.clone();

@@ -18,7 +18,7 @@ use surrealdb::{Surreal, engine::any::Any};
 use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::e3d_direct::direct_store::DirectStoreError;
 use crate::e3d_direct::direct_tree::{DirectTreeProvider, DirectTreeService};
-use super::generation_root::GenerationRoot;
+use crate::model_domain::generation_root::GenerationRoot;
 use crate::data_interface::on_demand_model::{OnDemandModelResult, root_failure_is_retryable};
 use crate::data_interface::tidb_manager::AiosDBManager;
 
@@ -194,7 +194,7 @@ pub async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<PendingScope>>
 pub(crate) async fn begin(requested: RefnoEnum, root_count: usize) -> anyhow::Result<ScopeRun> {
     let run = ScopeRun {
         refno: requested.to_pdms_str(),
-        dbnum: super::generation_root::refno_to_e3d(requested).dbno(),
+        dbnum: crate::model_domain::generation_root::refno_to_e3d(requested).dbno(),
         run_id: next_run_id(),
     };
     execute_on(&SUL_DB, render_begin(&run, root_count))
@@ -357,7 +357,7 @@ pub async fn discard_covered_by(requested: RefnoEnum, tree: Arc<DirectTreeServic
         candidates
             .into_iter()
             .filter(|run| {
-                super::model_root_ledger::parse_root(&run.refno).is_some_and(|refno| {
+                crate::model_domain::model_root_ledger::parse_root(&run.refno).is_some_and(|refno| {
                     refno == requested
                         || tree
                             .ancestors(refno.refno())
@@ -464,11 +464,11 @@ async fn resume_one(mgr: &AiosDBManager, tree: &DirectTreeProvider, refno: &str)
     else {
         return Resume::Done;
     };
-    let Some(requested) = super::model_root_ledger::parse_root(refno) else {
+    let Some(requested) = crate::model_domain::model_root_ledger::parse_root(refno) else {
         eprintln!("[范围重生成续跑] 留痕里的 `{refno}` 不是 a/b refno，跳过");
         return Resume::Done;
     };
-    match super::model_read_route::route_for(scope.dbnum).await {
+    match crate::model_domain::model_read_route::route_for(scope.dbnum).await {
         Ok(route) if route.is_database() => {}
         // 这个库此刻不在 rocksdb 上（在重建 / 刚被清过）：它回来之前没有持久面可补。
         Ok(_) => return Resume::Later,
@@ -533,7 +533,7 @@ async fn scope_roots(
 ) -> anyhow::Result<Vec<GenerationRoot>> {
     let service = tree.get().await?;
     let root = requested.refno();
-    let unit_types = super::generation_root::configured_delivery_unit_types();
+    let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
     tokio::task::spawn_blocking(move || service.generation_roots_in_subtree(root, &unit_types))
         .await
         .map_err(|error| anyhow::anyhow!("direct generation-root task failed: {error}"))?

@@ -623,7 +623,7 @@ async fn serve_with_ready(
     };
     // 强制范围重生成的未完成留痕（issue #59）：就绪之后以 `force = false` 续跑上一进程没补齐的范围。
     // 解根与 `/model/generate` 共用这份懒建的 `direct_tree`，不另起一份骨架。
-    tokio::spawn(aios_database::model_domain::model_scope_regen::resume_pending(
+    tokio::spawn(aios_database::data_interface::model_scope_regen::resume_pending(
         state.mgr.clone(),
         state.direct_tree.clone(),
     ));

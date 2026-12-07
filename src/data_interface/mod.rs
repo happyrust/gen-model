@@ -32,6 +32,8 @@ mod issue10_direct_add_node;
 pub mod window_repair;
 
 pub mod model_refresh;
+/// 强制范围重生成（先删后生成）的未完成留痕（issue #59）：水位不跟着那一删退，进程死在中途时
+pub mod model_scope_regen;
 
 /// memory-routed 库的整库即时生成：冻结根快照、任务 single-flight 与 ready-roots 对账。
 pub mod model_dbnum_ensure;

@@ -19,7 +19,7 @@ use crate::model_domain::model_coverage::{
     SessionRule, generation_root_cache_current, generation_roots_cache_current,
     target_current_under,
 };
-use crate::model_domain::model_scope_regen;
+use crate::data_interface::model_scope_regen;
 use crate::data_interface::tidb_manager::AiosDBManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

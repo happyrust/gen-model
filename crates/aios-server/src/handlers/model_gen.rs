@@ -97,7 +97,7 @@ pub async fn model_delete_subtree(
         .map_err(|error| anyhow::anyhow!("direct generation-root task failed: {error}"))??;
         let purge = mgr.clear_model_scope(refno, &roots, geometry).await?;
         // 清理模型 = 这片范围不要模型：它覆盖的强制重生成留痕一并撤掉，启动续跑别把它生成回来。
-        aios_database::model_domain::model_scope_regen::discard_covered_by(refno, lookup).await;
+        aios_database::data_interface::model_scope_regen::discard_covered_by(refno, lookup).await;
         anyhow::Ok(purge)
     };
     let purge = match memory_only_dbnum {

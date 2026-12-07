@@ -18,8 +18,6 @@ pub mod model_coverage;
 /// 进程内的生成根账本（ADR-079）：逐根成败只活在内存，库里模型面唯一的持久事实是
 /// `dbnum_watermark.model_sesno`；进程终止账本消失，重启由两枚水位与写入标记决定欠什么。
 pub mod model_root_ledger;
-/// 强制范围重生成（先删后生成）的未完成留痕（issue #59）：水位不跟着那一删退，进程死在中途时
-pub mod model_scope_regen;
 pub mod generation_flight;
 pub mod generation_root;
 pub mod group_exec;

@@ -170,7 +170,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "data_face": aios_database::options::data_face().as_str(),
             "read_through": read_through,
             "dbnum_consistency": serde_json::Value::Null,
-            "model_scope_regen": aios_database::model_domain::model_scope_regen::health_snapshot(),
+            "model_scope_regen": aios_database::data_interface::model_scope_regen::health_snapshot(),
             "version": aios_database::build_info::VERSION,
             "build_id": aios_database::build_info::BUILD_ID,
             "e3d_model_build_id": aios_database::build_info::E3D_MODEL_BUILD_ID,
@@ -424,7 +424,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "dbnum_consistency_observation": health_census_observation(),
         // 强制范围重生成（先删后生成）还没补回来的范围（issue #59，进程内登记表，不读库）：`pending`
         // `resume` 是启动续跑走到哪了。与两枚水位一样是仪表，不进 degraded / blocking。
-        "model_scope_regen": aios_database::model_domain::model_scope_regen::health_snapshot(),
+        "model_scope_regen": aios_database::data_interface::model_scope_regen::health_snapshot(),
         // 空间树状态机 + 文件/库指纹（现读现比）+ 本次启动的装载裁决
         // （reused / replayed / rebuilt / migrated / degraded / preloaded）。
         "spatial_tree": spatial_tree,

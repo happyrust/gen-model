@@ -322,3 +322,7 @@ Wave 6 收尾后，以下全部检查必须一次性通过才算完工。
 ### 前两波留下的
 
 实测（搬迁前）：`src/store_ops/` 还有 53 行引用 `data_interface`，`src/e3d_direct/` 还有 14 行。第 2 节和第 6 节写的「零向上引用」还没有达到。
+
+### 决定（2026-12-08）：`model_scope_regen` 归 `runtime_exec`
+
+用户定的。它是执行体，不是规划。第 4.4 节原来把它列在 Wave 3，现在改列 Wave 5。它先回到 `src/data_interface/`，等 Wave 5 随其余宿主模块一起进 `src/runtime_exec/`。模型域里没有模块引用它，所以搬回去不产生新的向上引用。这一步消掉 4 处，剩 8 处。
