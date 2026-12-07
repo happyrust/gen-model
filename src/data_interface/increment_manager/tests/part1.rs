@@ -691,15 +691,15 @@ fn the_ingest_sweep_hands_catalogue_sessions_to_the_model_face() {
 /// `file_latest_sesno` 却是 zdjsys 的 52 —— 面板上看到的是一个不存在的文件状态。
 #[test]
 fn a_foreign_project_observation_is_not_persisted_at_all() {
-    let src = include_str!("../../dbnum_state.rs");
-    let body = src.split_once(concat!("pub async fn ", "record_observation(")).expect("record_observation 未找到").1;
-    let guard_at = body.find(concat!("is_foreign_", "project")).expect("record_observation 必须先挡掉归属不符的观察");
-    let blocked_at = body.find(concat!("record_blocked_", "observation(")).expect("record_observation 应当有阻断落库分支");
+    let src = include_str!("../../../../crates/aios-increment/src/dbnum_state.rs");
+    let body = src.split_once(concat!("pub async fn ", "record_observation_on(")).expect("record_observation_on 未找到").1;
+    let guard_at = body.find(concat!("is_foreign_", "project")).expect("record_observation_on 必须先挡掉归属不符的观察");
+    let blocked_at = body.find(concat!("record_blocked_", "observation_on(")).expect("record_observation_on 应当有阻断落库分支");
     assert!(guard_at < blocked_at, "归属校验必须先于阻断落库：阻断分支写的正是被跨项目写脏的那几个观察字段");
-    let classify = src.split_once(concat!("pub async fn ", "classify_scan(")).expect("classify_scan 未找到").1;
-    let owner_at = classify.find("owner_project").expect("classify_scan 必须先比对登记行的归属项目");
+    let classify = src.split_once(concat!("pub fn ", "classify_scan_against_prior(")).expect("classify_scan_against_prior 未找到").1;
+    let owner_at = classify.find("owner_project").expect("classify_scan_against_prior 必须先比对登记行的归属项目");
     let check_at = classify
-        .find(concat!("check_file_against_", "state(")).expect("classify_scan 应当调用 check_file_against_state");
+        .find(concat!("check_file_against_", "state(")).expect("classify_scan_against_prior 应当调用 check_file_against_state");
     assert!(owner_at < check_at, "归属校验要先于回退/类型判据：两个项目的文件放一起比，判据本身就没有意义");
 }
 
@@ -921,7 +921,7 @@ async fn collect_dir_sweep_facts_derives_manifest_and_extract_families_in_one_pa
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::dbnum_state;
     use crate::data_interface::increment_host::Origin;
 
     let mut mgr = super::super::offline_manager_for_tests();
@@ -1013,7 +1013,7 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
         matches!(verdict, super::super::DirtySweepVerdict::Done),
         "out-of-scope PADD, foreign SYST, and unchanged SYST/DESI must not escalate"
     );
-    let desi_after = DbnumState::read_on(&db, 8000).await.unwrap().unwrap();
+    let desi_after = dbnum_state::read_on(&db, 8000).await.unwrap().unwrap();
     assert_eq!(desi_after.state_revision, 1, "unchanged DESI must skip record_observation_on write");
     let main_sys_advanced = write_synthetic_sweep_db(&ams_dir, "amssys", 996502, "SYST", 11, 256);
     let adv_size = std::fs::metadata(&main_sys_advanced).unwrap().len();
@@ -1070,7 +1070,7 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
         )
         .await.unwrap();
     assert!(matches!(verdict, super::super::DirtySweepVerdict::Escalate(_)));
-    let desi_after_escalate = DbnumState::read_on(&db, 8000).await.unwrap().unwrap();
+    let desi_after_escalate = dbnum_state::read_on(&db, 8000).await.unwrap().unwrap();
     assert_eq!(
         desi_after_escalate.file_latest_sesno, 7,
         "escalating fast-path must not pre-bump DESI file_latest_sesno before full sweep runs"
@@ -1080,7 +1080,7 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_later_file_escalates() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::dbnum_state;
     use crate::data_interface::increment_host::Origin;
     use crate::data_interface::manual_update::sessions_merged_after;
 
@@ -1145,7 +1145,7 @@ async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_lat
     );
 
     // (b) 7998 watermark must remain 100% untouched (file_latest_sesno=125, state_revision=1).
-    let state_7998 = DbnumState::read_on(&db, 7998).await.unwrap().unwrap();
+    let state_7998 = dbnum_state::read_on(&db, 7998).await.unwrap().unwrap();
     assert_eq!(state_7998.file_latest_sesno, 125);
     assert_eq!(state_7998.state_revision, 1);
 
@@ -1238,7 +1238,7 @@ async fn prefetch_changed_file_skips_directories_and_preserves_deleted_file_esca
 /// GitHub #167：文件事件快道只核对本轮变了的那几份文件，它的 blockers / shadowed
 #[tokio::test]
 async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_manifest() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::dbnum_state;
     use crate::data_interface::increment_host::{DataPhase, Origin, PhaseBlocker};
 
     let mut mgr = super::super::offline_manager_for_tests();
@@ -1308,7 +1308,7 @@ async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_man
         "别的库的遮蔽被快道的局部清单顶掉了: {:?}",
         snapshot.shadowed
     );
-    assert!(DbnumState::read_on(&db, 7998).await.unwrap().is_some(), "7998 的登记行必须还在");
+    assert!(dbnum_state::read_on(&db, 7998).await.unwrap().is_some(), "7998 的登记行必须还在");
 }
 
 /// `spawn_blocking` panic 需要往 blocking 池里塞一个必 panic 的闭包，代价远大于
@@ -1347,7 +1347,7 @@ fn a_failed_directory_enumeration_never_installs_an_empty_manifest() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::dbnum_state;
     use crate::data_interface::increment_host::{
         AppliedWatermark, DataPhase, Origin, PhaseBlocker,
     };
@@ -1507,7 +1507,7 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
     assert_eq!(snap2.phases.get("design").map(|p| p.total), Some(5));
     if let Some(row) = mgr.increment.snapshot().into_iter().find(|r| r.dbnum == 7811) {
         assert_eq!(row.epoch_id, epoch, "快道入队行必须挂在活动 epoch 上");
-        let covered = DbnumState::read_on(&db, 7811).await.unwrap().unwrap();
+        let covered = dbnum_state::read_on(&db, 7811).await.unwrap().unwrap();
         let watermark = AppliedWatermark {
             dbnum: covered.dbnum,
             initialized: true,
@@ -1523,7 +1523,7 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
 /// 产出的待入队批次 `previous_observed_sesno` 精确等于事件前观察值。
 #[tokio::test]
 async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::dbnum_state;
     use crate::data_interface::increment_host::Origin;
     use crate::data_interface::manual_update::sessions_merged_after;
 
@@ -1604,8 +1604,8 @@ async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches()
         )
         .await.unwrap();
     assert!(matches!(verdict, super::super::DirtySweepVerdict::Escalate(_)), "排在后面的 7823 登记旧文件仍在盘上，快道必须升格为整面重扫");
-    let state_a = DbnumState::read_on(&db, 7821).await.unwrap().unwrap();
-    let state_b = DbnumState::read_on(&db, 7822).await.unwrap().unwrap();
+    let state_a = dbnum_state::read_on(&db, 7821).await.unwrap().unwrap();
+    let state_b = dbnum_state::read_on(&db, 7822).await.unwrap().unwrap();
     assert_eq!((state_a.file_latest_sesno, state_a.state_revision), (125, 1));
     assert_eq!((state_b.file_latest_sesno, state_b.state_revision), (40, 1));
     let check_a = mgr.scan_and_check_file_on(&db, "AvevaMarineSample", &desi_a, "ams7821_0001", "DESI", 7821, 126).await;

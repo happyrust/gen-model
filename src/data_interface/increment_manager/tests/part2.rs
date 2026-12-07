@@ -125,7 +125,7 @@ fn prefetch_changed_file_reuses_stamp_cached_basic_info_without_reopening_unchan
     .expect("zero-length file still yields FetchedChangedFile");
     assert_eq!(parse_calls.get(), 4);
     assert!(zeroed.info.is_none());
-    assert!(!super::super::CANDIDATE_BASIC_INFO_CACHE.contains_key(&crate::data_interface::project_paths::path_key(&path)));
+    assert!(!crate::data_interface::candidate_probe::has_cached_header(&path));
 }
 
 #[tokio::test]
@@ -178,9 +178,7 @@ async fn resolve_changed_file_and_dir_sweep_never_skip_disk_open_for_in_scope_or
     );
     assert!(truncated.info.is_none());
     assert!(truncated.sesno.is_err());
-    assert!(!super::super::CANDIDATE_BASIC_INFO_CACHE.contains_key(
-        &crate::data_interface::project_paths::path_key(&desi_path)
-    ));
+    assert!(!crate::data_interface::candidate_probe::has_cached_header(&desi_path));
 }
 
 #[test]
@@ -229,7 +227,7 @@ fn sys_meta_escalation_detail_names_transient_sesno_err_and_watermark_diffs() {
 
 #[tokio::test]
 async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalating() {
-    use crate::data_interface::dbnum_state::DbnumState;
+    use crate::data_interface::dbnum_state::{self, DbnumState};
     use crate::data_interface::increment_host::Origin;
 
     let mut mgr = super::super::offline_manager_for_tests();
@@ -304,7 +302,7 @@ async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalatin
         matches!(verdict, super::super::DirtySweepVerdict::Done),
         "appending runtime pages to amscom without sesno change must not escalate"
     );
-    let state_after = DbnumState::read_on(&db, 8190).await.unwrap().unwrap();
+    let state_after = dbnum_state::read_on(&db, 8190).await.unwrap().unwrap();
     assert_eq!(state_after.file_size, grown_size);
     assert_eq!(state_after.applied_sesno, 1);
     let verdict_shrink = mgr
@@ -695,7 +693,7 @@ async fn the_scan_verdict_and_observation_use_the_given_database() {
     let check = mgr.scan_and_check_file_on(&db, "AMS", std::path::Path::new("ams7997"), "ams7997", "DESI", 7997, 12).await;
     assert_eq!(check.gate, super::super::ScanGate::Proceed);
     assert_eq!(check.previous_observed_sesno, 0);
-    let state = crate::data_interface::dbnum_state::DbnumState::read_on(&db, 7997).await.unwrap().expect("首见的观察值必须登记在给定的库里");
+    let state = crate::data_interface::dbnum_state::read_on(&db, 7997).await.unwrap().expect("首见的观察值必须登记在给定的库里");
     assert_eq!((state.owner_project.as_str(), state.file_latest_sesno), ("AMS", 12));
 }
 
@@ -705,7 +703,7 @@ async fn the_scan_verdict_and_observation_use_the_given_database() {
 fn a_caught_up_ghost_watermark_becomes_an_initial_load_apply_window() {
     let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
     let body = pin_slice(&source, concat!("async fn ", "discover_batch("), concat!("fn ", "enqueue_discovered("));
-    let read = body.find("DbnumState::read(").expect("必须读取完整水位状态");
+    let read = body.find("dbnum_state::read(").expect("必须读取完整水位状态");
     let backing = body.find("dbnum_has_any_pe_row(").expect("追平候选必须检查数据支撑");
     let credential = body.find("has_data_backing(").expect("必须咨询共享空基线凭据");
     let promote = body.find("queued_applied = 0").expect("幽灵水位必须提升为首次导入形状");
@@ -742,7 +740,7 @@ fn watermark_or_data_backing_read_failure_becomes_a_phase_blocker() {
     }
 
     let discover = pin_slice(&source, concat!("async fn ", "discover_batch("), concat!("fn ", "enqueue_discovered("));
-    assert!(discover.contains("DbnumState::read(db_num)"));
+    assert!(discover.contains("dbnum_state::read(db_num)"));
     assert!(discover.contains("dbnum_has_any_pe_row(db_num)"));
     assert!(discover.matches(".with_context(").count() >= 2, "两项权威读取都必须上浮，不能 return None: {discover}");
 }
@@ -899,7 +897,7 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
     .check()
     .unwrap();
 
-    let mut cleanup_state = crate::data_interface::dbnum_state::DbnumState::read_on(&db, 997_801)
+    let mut cleanup_state = crate::data_interface::dbnum_state::read_on(&db, 997_801)
         .await
         .unwrap()
         .expect("997801 watermark row seeded");

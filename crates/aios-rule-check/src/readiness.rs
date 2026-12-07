@@ -528,9 +528,16 @@ pub fn evaluate_readiness_with_options(input: &ReadinessInput, allow_while_writi
     }
 }
 
+/// 使用显式注入的 [`RuleCheckHost`] 读取 `dbnum` 双水位与写入状态快照。
+pub async fn snapshot_dbnum_watermarks_with_host(
+    host: &dyn crate::host::RuleCheckHost,
+) -> anyhow::Result<Vec<DbnumWatermarkSnapshot>> {
+    host.list_dbnum_watermarks().await
+}
+
 /// 读取全部已注册 `dbnum` 的双水位并与 `dbnum_write_state` 对齐拼装快照。
 pub async fn snapshot_dbnum_watermarks() -> anyhow::Result<Vec<DbnumWatermarkSnapshot>> {
-    crate::host::host().list_dbnum_watermarks().await
+    snapshot_dbnum_watermarks_with_host(crate::host::host().as_ref()).await
 }
 
 fn contains_any_keyword(text: &str, keywords: &[String]) -> bool {
@@ -661,11 +668,27 @@ pub async fn collect_readiness_audit_with_options(
     meshes_dir: &Path,
     allow_while_writing: bool,
 ) -> ReadinessAuditReport {
+    collect_readiness_audit_with_host(
+        crate::host::host().as_ref(),
+        attrs,
+        meshes_dir,
+        allow_while_writing,
+    )
+    .await
+}
+
+/// 使用显式注入的 [`RuleCheckHost`] 采集就绪审计结果（摆脱全局 `OnceLock` 即可测）。
+pub async fn collect_readiness_audit_with_host(
+    host: &dyn crate::host::RuleCheckHost,
+    attrs: Option<Arc<dyn ElementAttributes>>,
+    meshes_dir: &Path,
+    allow_while_writing: bool,
+) -> ReadinessAuditReport {
     let mut probe_errors = Vec::new();
-    let read_through = crate::host::host().is_read_through();
+    let read_through = host.is_read_through();
 
     // 1. 双水位 + 写入状态
-    let dbnums = match snapshot_dbnum_watermarks().await {
+    let dbnums = match snapshot_dbnum_watermarks_with_host(host).await {
         Ok(rows) => rows,
         Err(err) => {
             probe_errors.push(format!("读取 dbnum 水位/写入状态失败: {err:#}"));
@@ -677,7 +700,7 @@ pub async fn collect_readiness_audit_with_options(
     // 2. 空间树状态与等步长均匀抽样（避开 R-tree 局部角落偏差，锁内快速提取后立即放锁）
     let (tree_state, entry_count, sample_refnos) = {
         let tree = GLOBAL_AABB_TREE.read().await;
-        let state = crate::host::host().spatial_tree_status();
+        let state = host.spatial_tree_status();
         if state.is_ready() {
             let probe = Aabb::new(
                 Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
@@ -696,7 +719,7 @@ pub async fn collect_readiness_audit_with_options(
     };
 
     // 3. 隐式管身索引与缺库统计
-    let tube_branches: Vec<RefU64> = match crate::host::host().read_tube_index().await {
+    let tube_branches: Vec<RefU64> = match host.read_tube_index().await {
         Ok(map) => map.into_keys().collect(),
         Err(err) => {
             probe_errors.push(format!("读取隐式管身索引失败: {err:#}"));
@@ -706,7 +729,7 @@ pub async fn collect_readiness_audit_with_options(
     let tube_branch_count = tube_branches.len();
 
     // 4. 房间语义探针
-    let (room_count, room_warnings) = match room::load().await {
+    let (room_count, room_warnings) = match room::load_with_host(host).await {
         Ok(sem) => (sem.blocks.len(), sem.warnings),
         Err(err) => {
             probe_errors.push(format!("加载房间语义失败: {err:#}"));
@@ -930,5 +953,47 @@ mod tests {
         let allowed = evaluate_readiness_with_options(&input, true);
         assert_eq!(allowed.status, ReadinessStatus::Degraded);
         assert_eq!(allowed.engine_readiness.get("spatial"), Some(&ReadinessStatus::Degraded));
+    }
+
+    #[tokio::test]
+    async fn collect_readiness_audit_with_host_respects_writing_flag_without_global_host() {
+        use crate::host::test_support::InMemoryRuleCheckHost;
+
+        struct DummyAttrs;
+        impl ElementAttributes for DummyAttrs {
+            fn dbnum_of(&self, _refno: RefU64) -> Option<u32> { Some(8000) }
+            fn name_of(&self, _refno: RefU64) -> Option<String> { None }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let attrs: Option<Arc<dyn ElementAttributes>> = Some(Arc::new(DummyAttrs));
+        let host = InMemoryRuleCheckHost {
+            tree_status: SpatialTreeState::Ready,
+            read_through: false,
+            watermarks: vec![DbnumWatermarkSnapshot {
+                dbnum: 8000,
+                owner_project: "AMS".to_string(),
+                db_type: "DESI".to_string(),
+                initialized: true,
+                applied_sesno: 10,
+                model_sesno: 10,
+                file_latest_sesno: 10,
+                write_status: Some(STATUS_WRITING.to_string()),
+            }],
+            ..Default::default()
+        };
+
+        let strict = collect_readiness_audit_with_host(&host, attrs.clone(), tmp.path(), false).await;
+        assert_eq!(strict.status, ReadinessStatus::Uncheckable);
+        assert_eq!(strict.watermarks.len(), 1);
+
+        let allowed = collect_readiness_audit_with_host(&host, attrs, tmp.path(), true).await;
+        assert_eq!(allowed.status, ReadinessStatus::Degraded);
+        let wm_check = allowed
+            .checks
+            .iter()
+            .find(|c| c.code == "dbnum_watermarks_and_write_state")
+            .unwrap();
+        assert_eq!(wm_check.status, ReadinessStatus::Degraded);
     }
 }

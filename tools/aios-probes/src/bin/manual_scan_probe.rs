@@ -1,4 +1,4 @@
-use aios_database::data_interface::dbnum_state::{DbnumState, FileAnomaly};
+use aios_database::data_interface::dbnum_state::{self, FileAnomaly};
 use aios_database::data_interface::tidb_manager::AiosDBManager;
 use std::path::PathBuf;
 
@@ -17,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
         let project_dir =
             aios_database::data_interface::project_paths::resolve_project_root(&option, &project)
                 .ok_or_else(|| anyhow::anyhow!("project path missing: {project}"))?;
-        for state in DbnumState::list_registered()
+        for state in dbnum_state::list_registered()
             .await?
             .into_iter()
             .filter(|state| state.db_type == "DESI")

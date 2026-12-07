@@ -23,7 +23,7 @@ use surrealdb::engine::any::Any;
 use super::handlers::{ProjectReq, resolve_identity};
 use super::{ApiError, AppState};
 use aios_database::data_interface::increment_host::{DataPhase, ManualEnqueueOptions};
-use aios_database::data_interface::dbnum_state::DbnumState;
+use aios_database::data_interface::dbnum_state::{self, DbnumState};
 use aios_database::data_interface::write_state::{self, WriteState};
 
 /// 一个读库分项的上限：库一断，SDK 会把查询挂在自动重连上永不返回（同 `/health` 的分项预算）。
@@ -454,7 +454,7 @@ pub async fn project_meta(
             "warnings": ["读透形态（store_mode = mem）不摄入数据：库里没有必备数据可看，也没有可重新初始化的"],
         })));
     }
-    let registered = budgeted("读登记表", DbnumState::list_registered()).await.map_err(ApiError::from_domain)?;
+    let registered = budgeted("读登记表", dbnum_state::list_registered()).await.map_err(ApiError::from_domain)?;
     let meta = meta_states(registered);
     let mut warnings = Vec::new();
     let scope = match state.mgr.update_scope(Some(&identity.mdb)).await {
@@ -574,7 +574,7 @@ pub async fn project_meta_elements(
     if aios_database::options::data_face().is_read_through() {
         return Err(ApiError::conflict("读透形态（store_mode = mem）不摄入数据，库里没有元素可读"));
     }
-    let library = budgeted("读登记表", DbnumState::read(dbnum))
+    let library = budgeted("读登记表", dbnum_state::read(dbnum))
         .await
         .map_err(ApiError::from_domain)?
         .ok_or_else(|| ApiError::not_found(format!("登记表里没有库 {dbnum}")))?;
@@ -666,7 +666,7 @@ pub async fn project_meta_reinitialize(
     if aios_database::options::data_face().is_read_through() {
         return Err(ApiError::conflict("read-through data face has no ingested data to reinitialize"));
     }
-    let registered = budgeted("读登记表", DbnumState::list_registered()).await.map_err(ApiError::from_domain)?;
+    let registered = budgeted("读登记表", dbnum_state::list_registered()).await.map_err(ApiError::from_domain)?;
     let scope = state.mgr.update_scope(Some(&identity.mdb)).await.map_err(ApiError::from_domain)?;
     let eligible: BTreeSet<u32> = meta_states(registered)
         .into_iter()

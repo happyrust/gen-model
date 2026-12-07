@@ -14,7 +14,7 @@ use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
 
-use crate::data_interface::dbnum_state::DbnumState;
+use crate::data_interface::dbnum_state::{self, DbnumState};
 use crate::data_interface::startup_reconcile::StartupModelRecoveryPlan;
 
 /// 本进程的生成器指纹（`fast_model::generator_identity`）。
@@ -22,27 +22,7 @@ pub fn current_generator() -> &'static str {
     crate::fast_model::generator_identity::generator_fingerprint()
 }
 
-/// 纯函数：这个库要不要因生成器变了而整库重算。只看盖过模型水位的库（`model_sesno > 0`）；旧行没有落款
-/// （`None`）与落款不等都算变了。
-pub(crate) fn generator_stale(model_sesno: i32, stamped: Option<&str>, current: &str) -> bool {
-    model_sesno > 0 && stamped != Some(current)
-}
-
-/// 启动复核用的判决：生成器变了 → `ModelOnly` 起点 0（整库重排），理由 `model_generator_changed`；开关关着 /
-/// 没变 → `None`。它压过「只欠一窗」的水位判决：那一窗的根也在整库里。
-pub(crate) fn generator_recovery_plan(
-    model_sesno: i32,
-    stamped: Option<&str>,
-    current: &str,
-    enabled: bool,
-) -> Option<StartupModelRecoveryPlan> {
-    (enabled && generator_stale(model_sesno, stamped, current)).then_some(
-        StartupModelRecoveryPlan {
-            model_start_sesno: 0,
-            reason: "model_generator_changed",
-        },
-    )
-}
+pub(crate) use aios_increment::reconcile::{generator_recovery_plan, generator_stale};
 
 /// 水位行上的库级生成器落款：`dbnum → model_generator`。只选两列、不经水位镜像（镜像行没有这一格，读一次表就够）；
 /// 盖过模型水位的库才有意义，没盖过的不收。
@@ -171,7 +151,7 @@ pub async fn reconcile_generator_now(
         enabled,
         ..Default::default()
     };
-    let registered = match DbnumState::list_registered().await {
+    let registered = match dbnum_state::list_registered().await {
         Ok(rows) => rows,
         Err(error) => {
             println!("生成器核对（{origin}）：读不到 DBNUM 注册表，本次一库都不排: {error:#}");

@@ -7,16 +7,13 @@
 //! 在冻结点重扫、按 `dbnum` 复用 [`IncrementPipeline`]（水位只在其成功路径上
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use indexmap::IndexMap;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
-use walkdir::WalkDir;
 
 use aios_core::pdms_types::RefU64;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefnoEnum, SUL_DB};
@@ -31,7 +28,7 @@ use crate::data_interface::increment_host::{
 };
 use crate::data_interface::batch_worker::TaskEnv;
 use crate::data_interface::dbnum_state::{
-    DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
+    self, DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
 use crate::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
 use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
@@ -83,20 +80,7 @@ pub fn configured_delivery_unit_types() -> Vec<String> {
     crate::data_interface::generation_root::configured_delivery_unit_types()
 }
 
-/// 从未解析过的库（没有水位、文件里却有会话）都要先补一次全量基线，**SYS meta 也算**。
-/// 而 ADR-006 那个跨块引用列表（`CURD` / `DBLS`）的解析修复只落在前者。设计 MDB 的 `CURD`
-/// cold start 没有失效，只是让位：本函数在 `SesnoRangeResolver` 之前判，全新的 SYS 库走基线，
-/// 而水位记录被删、数据还在的情形仍由 cold start 兜住。
-/// `has_any_data` 是 ADR-021 补上的**数据支撑**维度：`applied_sesno > 0` 而库里连一行
-/// pe 都没有时，水位在撒谎（历史来源是已退役的 Ref0 统计表播种回填了另一段历史的统计，
-/// `1..applied` 永远缺失且无人发现，唯一正确的处置是按首次导入重建。
-pub(crate) fn has_data_backing(
-    applied_sesno: i32,
-    has_any_data: bool,
-    confirmed_empty_baseline_sesno: Option<i32>,
-) -> bool {
-    has_any_data || confirmed_empty_baseline_sesno == Some(applied_sesno)
-}
+pub(crate) use aios_increment::discovery::has_data_backing;
 
 /// 「数据已是最新」的库上，人工执行仍是显式的重试指令（2026-11-12，用户定：`update/execute` 是通用的「再试一次」）。
 /// 此前 `enqueue_manual_update_with` 只在「有窗口可跑」那条路上清失败账（`reset_batch_failure`），「已是最新」在它
@@ -279,70 +263,9 @@ impl EnqueueSource<'_> {
     }
 }
 
-/// 冻结点「要不要清库」的三格裁决（ADR-021 §3 + 2026-09-10 重新计算契约 C2）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReinitWipeDecision {
-    /// 身份歧义（`TypeChanged` / `Duplicate` / `Missing`…）：不清库、Skipped 等人——
-    Skip(String),
-    /// 清库并按首次导入重新解析；带的是**触发源**那句（进阶段名与回执，两种措辞分开）。
-    Wipe(String),
-    /// 无异常、也没人要求清库：按普通窗口 / 基线走。
-    Proceed,
-}
-
-/// 三格：① 有异常且是回退 → 清库（回退重建，照旧）；② 有异常但不是回退 → Skipped（照旧）；
-/// ③ 无异常 → 人工要求过（`reinit_requested`）才清库，否则照常。人工请求**只在第 ③ 格说话**：
-/// 它不能把身份歧义翻成清库，也不需要在回退那一格重复——那一格本来就清。
-pub(crate) fn reinit_wipe_decision(
-    reinit_requested: bool,
-    block_reason: Option<String>,
-    requires_reinit: bool,
-) -> ReinitWipeDecision {
-    match block_reason {
-        Some(reason) if requires_reinit => {
-            ReinitWipeDecision::Wipe(format!("检测到回退（{reason}）"))
-        }
-        Some(reason) => ReinitWipeDecision::Skip(reason),
-        None if reinit_requested => ReinitWipeDecision::Wipe("人工重新解析".to_owned()),
-        None => ReinitWipeDecision::Proceed,
-    }
-}
-
-/// 水位记着的会话还在不在文件的会话链上（审核 N1）；不在就给出清库原因。
-/// MERGE CHANGES 把一段会话并进后面的留存会话，被并掉的会话从链上消失。水位落在被并掉的会话上时，
-pub(crate) fn merged_watermark_wipe_reason(
-    chain_sesnos: &[u32],
-    applied_sesno: i64,
-    model_floor: Option<i64>,
-    file_latest_sesno: i64,
-) -> Option<String> {
-    if applied_sesno <= 0 || file_latest_sesno <= applied_sesno {
-        return None;
-    }
-    let retained = |sesno: i64| chain_sesnos.iter().any(|n| i64::from(*n) == sesno);
-    if !retained(applied_sesno) {
-        return Some(format!(
-            "数据水位 {applied_sesno} 已被 MERGE CHANGES 并掉，不在文件会话链上"
-        ));
-    }
-    match model_floor {
-        Some(floor) if floor > 0 && floor < applied_sesno && !retained(floor) => Some(format!(
-            "模型水位 {floor} 已被 MERGE CHANGES 并掉，不在文件会话链上"
-        )),
-        _ => None,
-    }
-}
-
-pub(crate) fn needs_initial_load(
-    applied_sesno: i32,
-    file_latest_sesno: i32,
-    has_any_data: bool,
-    confirmed_empty_baseline_sesno: Option<i32>,
-) -> bool {
-    file_latest_sesno > 0
-        && (applied_sesno == 0
-            || !has_data_backing(applied_sesno, has_any_data, confirmed_empty_baseline_sesno))
-}
+pub(crate) use aios_increment::discovery::{
+    ReinitWipeDecision, merged_watermark_wipe_reason, needs_initial_load, reinit_wipe_decision,
+};
 
 /// 数据支撑探针（ADR-021）：该 dbnum 在 `pe` 里是否存在**任何**一行。
 /// 存在性而不是计数——`count()` 在百万行级的 `pe` 上要秒级（2026-08-13 实测 1–9 秒），
@@ -532,33 +455,12 @@ pub(crate) fn collapse_scanned_file_candidates(
 // 执行体内的整库重建（`fast_delete::wipe_dbnum_for_reinit` + 现成基线路径），
 // 不再依赖「幸存行与新文件同一段历史」的假设，单库对齐端点与 Python 绑定一并移除。
 
+pub(crate) use aios_increment::discovery::{
+    baseline_has_uncommitted_rows, baseline_parse_confirmed_empty, baseline_parse_matches,
+};
+
 pub(crate) fn baseline_needs_full_parse(pe_count: usize, applied_sesno: i32) -> bool {
-    pe_count == 0 || applied_sesno == 0
-}
-
-/// Rows written by an interrupted baseline have no committed watermark and
-/// therefore cannot be mixed into the next `INSERT IGNORE` replay.  Keeping
-/// left a stale refno behind.
-pub(crate) fn baseline_has_uncommitted_rows(pe_count: usize, applied_sesno: i32) -> bool {
-    pe_count > 0 && applied_sesno == 0
-}
-
-pub(crate) fn baseline_parse_matches(
-    pe_count: usize,
-    root_count: usize,
-    parsed_count: usize,
-) -> bool {
-    pe_count.checked_sub(root_count) == Some(parsed_count)
-}
-
-/// `Some(0)` plus no persisted rows beyond the explicitly counted WORL root is
-/// a legitimate empty baseline. `None` still means no successful parse ran.
-pub(crate) fn baseline_parse_confirmed_empty(
-    parsed_count: Option<usize>,
-    pe_count: usize,
-    root_count: usize,
-) -> bool {
-    parsed_count == Some(0) && baseline_parse_matches(pe_count, root_count, 0)
+    aios_increment::discovery::baseline_needs_full_parse(pe_count, applied_sesno)
 }
 
 #[derive(Deserialize)]
@@ -571,31 +473,7 @@ pub(crate) struct BaselineNodeRow {
     pub(crate) name: String,
 }
 
-pub(crate) fn file_modified_rfc3339(meta: &std::fs::Metadata) -> Option<String> {
-    meta.modified().ok().map(|t| {
-        let dt: chrono::DateTime<chrono::Utc> = t.into();
-        dt.to_rfc3339()
-    })
-}
-
-/// ADR-020 第 3 项与 ADR-025 的子集判定（纯函数）：`None` = 全范围；`Some` 时只
-/// 约束 Design。Meta 与 Catalogue 都不是勾选对象：前者承载 MDB/CURD 范围，后者
-/// 是 Design 解析的字典/元件库前置条件，因此手动触发也必须释放完整前置阶段。
-pub(crate) fn subset_selects(
-    selection: Option<&std::collections::BTreeSet<u32>>,
-    db_type: &str,
-    dbnum: u32,
-) -> bool {
-    let Some(selection) = selection else {
-        return true;
-    };
-    if crate::data_interface::increment_host::DataPhase::of_db_type(db_type)
-        != crate::data_interface::increment_host::DataPhase::Design
-    {
-        return true;
-    }
-    selection.contains(&dbnum)
-}
+pub(crate) use aios_increment::discovery::subset_selects;
 
 /// 一个会话在 E3D 里被写入的时刻（RFC3339，与 old-pdms-io `SessionPageData::get_dt`
 /// ADR-020 第 2 项。读第 0 页 + 一页会话页；读不到（会话号缺失、文件被截断等）→ `None`，
@@ -711,154 +589,10 @@ pub(crate) fn sys_metadata_candidates<'a>(
     ordered.into_iter().map(|(_, cand)| cand).collect()
 }
 
-pub(crate) static CANDIDATE_HEADER_CACHE: Lazy<
-    DashMap<PathBuf, (u64, Option<std::time::SystemTime>, Option<DbBasicInfo>)>,
-> = Lazy::new(DashMap::new);
-
-pub(crate) static CANDIDATE_SESNO_CACHE: Lazy<DashMap<PathBuf, (u64, Option<std::time::SystemTime>, u32)>> =
-    Lazy::new(DashMap::new);
-
-pub(crate) struct CandidateHeaderProbe {
-    pub(crate) file_size: u64,
-    pub(crate) stamp: Option<(u64, Option<std::time::SystemTime>)>,
-    pub(crate) file_modified_at: Option<String>,
-    pub(crate) info: Option<DbBasicInfo>,
-    pub(crate) warning: Option<String>,
-    pub(crate) cache_hit: bool,
-}
-
-pub(crate) fn read_candidate_header_cached(path: &std::path::Path) -> CandidateHeaderProbe {
-    let metadata = path.metadata().ok();
-    if metadata.as_ref().is_some_and(|meta| meta.len() < 60) {
-        CANDIDATE_HEADER_CACHE.remove(path);
-        return CandidateHeaderProbe {
-            file_size: 0,
-            stamp: None,
-            file_modified_at: None,
-            info: None,
-            warning: None,
-            cache_hit: false,
-        };
-    }
-    let stamp = metadata
-        .as_ref()
-        .map(|meta| (meta.len(), meta.modified().ok()));
-    if let Some((len, modified)) = stamp
-        && let Some(hit) = CANDIDATE_HEADER_CACHE.get(path)
-        && hit.0 == len
-        && hit.1 == modified
-    {
-        let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
-        return match &hit.2 {
-            Some(info) => CandidateHeaderProbe {
-                file_size: len,
-                stamp,
-                file_modified_at,
-                info: Some(info.clone()),
-                warning: None,
-                cache_hit: true,
-            },
-            None => CandidateHeaderProbe {
-                file_size: 0,
-                stamp: None,
-                file_modified_at: None,
-                info: None,
-                warning: Some(format!(
-                    "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
-                    path.display()
-                )),
-                cache_hit: true,
-            },
-        };
-    }
-
-    let mut header = [0u8; 60];
-    let header_result = std::fs::File::open(path).and_then(|mut file| {
-        file.read_exact(&mut header)?;
-        Ok(())
-    });
-    if let Err(error) = header_result {
-        CANDIDATE_HEADER_CACHE.remove(path);
-        return CandidateHeaderProbe {
-            file_size: 0,
-            stamp: None,
-            file_modified_at: None,
-            info: None,
-            warning: Some(format!(
-                "跳过无法读取数据库头的文件 {}: {error}",
-                path.display()
-            )),
-            cache_hit: false,
-        };
-    }
-    let Some(info) = DbBasicInfo::from_header_bytes(&header) else {
-        if let Some((len, modified)) = stamp {
-            CANDIDATE_HEADER_CACHE.insert(path.to_path_buf(), (len, modified, None));
-        } else {
-            CANDIDATE_HEADER_CACHE.remove(path);
-        }
-        return CandidateHeaderProbe {
-            file_size: 0,
-            stamp: None,
-            file_modified_at: None,
-            info: None,
-            warning: Some(format!(
-                "跳过头 60 字节不是 dabacon 描述符页的文件 {}",
-                path.display()
-            )),
-            cache_hit: false,
-        };
-    };
-    let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or_default();
-    let file_modified_at = metadata.as_ref().and_then(file_modified_rfc3339);
-    if let Some((len, modified)) = stamp {
-        CANDIDATE_HEADER_CACHE.insert(path.to_path_buf(), (len, modified, Some(info.clone())));
-    }
-    CandidateHeaderProbe {
-        file_size,
-        stamp,
-        file_modified_at,
-        info: Some(info),
-        warning: None,
-        cache_hit: false,
-    }
-}
-
-pub(crate) fn read_candidate_sesno_cached(
-    path: &std::path::Path,
-    hint_stamp: Option<(u64, Option<std::time::SystemTime>)>,
-) -> Result<(u32, bool), String> {
-    let stamp = hint_stamp.or_else(|| {
-        path.metadata()
-            .ok()
-            .map(|meta| (meta.len(), meta.modified().ok()))
-    });
-    if let Some((len, modified)) = stamp
-        && let Some(hit) = CANDIDATE_SESNO_CACHE.get(path)
-        && hit.0 == len
-        && hit.1 == modified
-    {
-        return Ok((hit.2, true));
-    }
-    let fresh_stamp = path
-        .metadata()
-        .ok()
-        .map(|meta| (meta.len(), meta.modified().ok()))
-        .or(stamp);
-    let sesno = match crate::data_interface::db_file_header::latest_sesno(path) {
-        Ok(sesno) => sesno,
-        Err(error) => {
-            CANDIDATE_SESNO_CACHE.remove(path);
-            return Err(format!("{error}"));
-        }
-    };
-    if let Some((len, modified)) = fresh_stamp {
-        CANDIDATE_SESNO_CACHE.insert(path.to_path_buf(), (len, modified, sesno));
-    } else {
-        CANDIDATE_SESNO_CACHE.remove(path);
-    }
-    Ok((sesno, false))
-}
+pub(crate) use crate::data_interface::candidate_probe::{
+    CandidateHeaderProbe, probe_header_cached as read_candidate_header_cached,
+    probe_sesno_cached as read_candidate_sesno_cached,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StartupRoomQueued {
@@ -867,73 +601,10 @@ pub(crate) struct StartupRoomQueued {
     pub(crate) applied_data: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StartupRoomDbnumSkip {
-    OutOfWatchScope,
-    OutOfDebugScope,
-    Parked { cause: String },
-}
-
-pub(crate) fn startup_room_dbnum_skip_with<W, D, P>(
-    dbnum: u32,
-    file_latest_sesno: i32,
-    watch_admits: W,
-    debug_admits: D,
-    parked_cause: P,
-) -> Option<StartupRoomDbnumSkip>
-where
-    W: FnOnce(u32) -> bool,
-    D: FnOnce(u32) -> bool,
-    P: FnOnce(u32, i32) -> Option<String>,
-{
-    if !watch_admits(dbnum) {
-        return Some(StartupRoomDbnumSkip::OutOfWatchScope);
-    }
-    if !debug_admits(dbnum) {
-        return Some(StartupRoomDbnumSkip::OutOfDebugScope);
-    }
-    if let Some(cause) = parked_cause(dbnum, file_latest_sesno) {
-        return Some(StartupRoomDbnumSkip::Parked { cause });
-    }
-    None
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StartupRoomDbnumAction {
-    SkipUpToDate,
-    ApplyWindow { applied_sesno: i32 },
-    ModelOnly { model_start_sesno: i32 },
-}
-
-pub(crate) fn startup_room_dbnum_action(
-    initialized: bool,
-    applied_sesno: i32,
-    model_sesno: i32,
-    file_latest_sesno: i32,
-    has_any_pe_row: bool,
-    confirmed_empty_baseline_sesno: Option<i32>,
-) -> StartupRoomDbnumAction {
-    if file_latest_sesno <= 0 {
-        return StartupRoomDbnumAction::SkipUpToDate;
-    }
-    if !initialized || applied_sesno < file_latest_sesno {
-        return StartupRoomDbnumAction::ApplyWindow {
-            applied_sesno: if initialized { applied_sesno.max(0) } else { 0 },
-        };
-    }
-    if applied_sesno > 0
-        && !has_any_pe_row
-        && confirmed_empty_baseline_sesno != Some(applied_sesno)
-    {
-        return StartupRoomDbnumAction::ApplyWindow { applied_sesno: 0 };
-    }
-    if model_sesno < file_latest_sesno {
-        return StartupRoomDbnumAction::ModelOnly {
-            model_start_sesno: model_sesno.max(0),
-        };
-    }
-    StartupRoomDbnumAction::SkipUpToDate
-}
+pub(crate) use aios_increment::discovery::{
+    StartupRoomDbnumAction, StartupRoomDbnumSkip, startup_room_dbnum_action,
+    startup_room_dbnum_skip_with,
+};
 
 impl AiosDBManager {
     /// Idempotently establish the current-file baseline for one project dbnum.
@@ -1063,7 +734,7 @@ impl AiosDBManager {
             .await;
         let mut outcomes = Vec::new();
         for cand in sys_metadata_candidates(candidates.values().flatten()) {
-            let applied = DbnumState::applied_sesno(cand.db_num).await?;
+            let applied = dbnum_state::applied_sesno(cand.db_num).await?;
             if applied > 0 {
                 outcomes.push(SysMetadataBaseline {
                     dbnum: cand.db_num,
@@ -1213,7 +884,7 @@ impl AiosDBManager {
             ),
         }
 
-        let applied_sesno = DbnumState::applied_sesno_on(env.db, dbnum).await?;
+        let applied_sesno = dbnum_state::applied_sesno_on(env.db, dbnum).await?;
         let (mut count, root_count) = baseline_counts_on(env.db, dbnum).await?;
         if baseline_has_uncommitted_rows(count, applied_sesno) {
             // 半截基线只有一种清法（ADR-071 S5，d-300）：没有「预备中的初始化 run」可认领它。
@@ -1308,7 +979,7 @@ impl AiosDBManager {
         let observed_dbnums = by_dbnum.keys().copied().collect::<HashSet<_>>();
 
         let mut dbnums = Vec::new();
-        match DbnumState::list_registered().await {
+        match dbnum_state::list_registered().await {
             Ok(states) => {
                 let project_prefix = format!(
                     "{}\\",
@@ -1440,7 +1111,7 @@ impl AiosDBManager {
                 &mut duplicate_paths,
             )
             .await;
-        let registered = DbnumState::list_registered().await?;
+        let registered = dbnum_state::list_registered().await?;
         let registered_dbnums: HashSet<u32> = registered.iter().map(|s| s.dbnum).collect();
         // durable 侧的房间就绪承诺（ADR-073 D14）与盖章之后按另一代写过根的那一格（F3 落库）：与两枚水位同一行读回，
         // 逐行贴在下面。
@@ -2009,30 +1680,22 @@ impl AiosDBManager {
         let (walk_warnings, candidate_entries) = match tokio::task::spawn_blocking(move || {
             let mut walk_warnings = Vec::new();
             let mut entries = Vec::new();
-            for entry in dirs
-                .iter()
-                .flat_map(|dir| WalkDir::new(dir).max_depth(INGEST_MAX_DEPTH))
-            {
-                let dir_entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        walk_warnings.push(format!("遍历目录失败: {e}"));
+            for enum_dir in crate::data_interface::candidate_probe::enumerate_candidate_dirs_with(
+                &dirs,
+                INGEST_MAX_DEPTH,
+                |path| is_candidate_db_file(path),
+            ) {
+                for err in enum_dir.walk_errors {
+                    walk_warnings.push(format!("遍历目录失败: {err}"));
+                }
+                for path in enum_dir.paths {
+                    let Some(file_name) =
+                        path.file_name().and_then(|s| s.to_str()).map(str::to_owned)
+                    else {
                         continue;
-                    }
-                };
-                let file_type = dir_entry.file_type();
-                let path = dir_entry.path();
-                if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
-                    continue;
+                    };
+                    entries.push((path, file_name));
                 }
-                if !is_candidate_db_file(path) {
-                    continue;
-                }
-                let Some(file_name) = path.file_name().and_then(|s| s.to_str()).map(str::to_owned)
-                else {
-                    continue;
-                };
-                entries.push((path.to_path_buf(), file_name));
             }
             (walk_warnings, entries)
         })
@@ -2207,7 +1870,7 @@ impl AiosDBManager {
             if let Some(paths) = duplicate_paths.get(&cand.db_num) {
                 if reported.insert(cand.db_num) {
                     if let Err(error) =
-                        DbnumState::block_duplicate_file_identity(cand.db_num, project).await
+                        dbnum_state::block_duplicate_file_identity(cand.db_num, project).await
                     {
                         warnings.push(format!(
                             "dbnum={}: 范围外 CATA 重复身份阻断落库失败: {error:#}",
@@ -2260,7 +1923,7 @@ impl AiosDBManager {
         cand: &FileCandidate,
         warnings: &mut Vec<String>,
     ) -> anyhow::Result<Option<DbnumPreview>> {
-        // 裁决在落库之前，且落库口径由裁决决定（`DbnumState::record_observation`）。
+        // 裁决在落库之前，且落库口径由裁决决定（`dbnum_state::record_observation`）。
         // 这里过去无条件 `record_scan`，而它按 dbnum 覆盖 `db_type` / `file_path`
         // ——正是判据本身。于是点一次预览就把 `TypeChanged` 的证据抹掉了，连自动
         let obs = FileObservation {
@@ -2273,10 +1936,10 @@ impl AiosDBManager {
             file_latest_sesno: cand.file_latest_sesno,
             file_modified_at: cand.file_modified_at.clone(),
         };
-        let verdict = DbnumState::classify_scan(&obs).await?;
+        let verdict = dbnum_state::classify_scan(&obs).await?;
         let applied = verdict.applied_sesno();
         // 预览唯一的写操作，且永不推进 applied_sesno。
-        if let Err(e) = DbnumState::record_observation(&obs, &verdict).await {
+        if let Err(e) = dbnum_state::record_observation(&obs, &verdict).await {
             return Err(anyhow::anyhow!("记录扫描观察失败: {e}"));
         }
 
@@ -2687,7 +2350,7 @@ impl AiosDBManager {
                 file_latest_sesno: cand.file_latest_sesno,
                 file_modified_at: cand.file_modified_at.clone(),
             };
-            let verdict = match DbnumState::classify_scan(&obs).await {
+            let verdict = match dbnum_state::classify_scan(&obs).await {
                 Ok(verdict) => verdict,
                 Err(error) => {
                     receipt
@@ -2713,7 +2376,7 @@ impl AiosDBManager {
             };
             // `merged_sesnos` 的基线在 record_observation 覆盖它之前冻结，随队列行
             let previous_observed_sesno = verdict.previous_file_latest_sesno();
-            if let Err(error) = DbnumState::record_observation(&obs, &verdict).await {
+            if let Err(error) = dbnum_state::record_observation(&obs, &verdict).await {
                 receipt
                     .warnings
                     .push(format!("dbnum={dbnum}: 记录扫描观察失败: {error:#}"));
@@ -2967,7 +2630,7 @@ impl AiosDBManager {
         only_dbnums: Option<&std::collections::BTreeSet<u32>>,
     ) -> anyhow::Result<Vec<StartupRoomQueued>> {
         use anyhow::Context as _;
-        use crate::data_interface::dbnum_state::DbnumState;
+        use crate::data_interface::dbnum_state;
         use crate::data_interface::frozen_source::FrozenSource;
 
         let room_dbnums = model.room_dbnums();
@@ -3051,7 +2714,7 @@ impl AiosDBManager {
                 source.db_type().to_owned()
             };
 
-            let state = DbnumState::read(dbnum)
+            let state = dbnum_state::read(dbnum)
                 .await
                 .with_context(|| format!("dbnum={dbnum} 读取应用水位失败"))?;
             let initialized = state.as_ref().is_some_and(|s| s.initialized);
@@ -3279,7 +2942,7 @@ impl AiosDBManager {
 
         // 执行侧的复核：入队与执行之间隔着一整个队列，期间文件可能被换掉。判据与
         Self::stage(dbnum, "identity_check", "复核文件身份与水位");
-        let verdict = match DbnumState::classify_scan_on(env.db, &obs).await {
+        let verdict = match dbnum_state::classify_scan_on(env.db, &obs).await {
             Ok(verdict) => verdict,
             Err(error) => {
                 return (
@@ -3307,7 +2970,7 @@ impl AiosDBManager {
             }
         };
         println!("dbnum={dbnum} 阶段完成: 文件身份复核");
-        if let Err(e) = DbnumState::record_observation_on(env.db, &obs, &verdict).await {
+        if let Err(e) = dbnum_state::record_observation_on(env.db, &obs, &verdict).await {
             warnings.push(format!("dbnum={dbnum}: 记录扫描观察失败: {e}"));
         }
         let mut applied = verdict.applied_sesno();

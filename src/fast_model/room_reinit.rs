@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::dbnum_state::{DbnumState, escape_surql_str};
+use crate::data_interface::dbnum_state::{self, escape_surql_str};
 use crate::data_interface::room_recompute::{self, LibraryRoomRecompute};
 use crate::fast_model::room_load::RoomLoadSummary;
 use crate::fast_model::room_resident::{
@@ -1064,7 +1064,7 @@ pub(crate) fn plan_startup_completion(evidence: &StartupEvidence) -> StartupPlan
 
 /// 现读一遍启动补齐要看的东西。库内三路的读法与重新初始化相同（`web_service::handlers::run_rooms_rebuild` 的 S1）。
 async fn read_startup_evidence(outcome: &StartupInitOutcome) -> StartupEvidence {
-    let registered = DbnumState::list_registered()
+    let registered = dbnum_state::list_registered()
         .await
         .map(|states| {
             states

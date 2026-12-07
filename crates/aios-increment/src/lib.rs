@@ -1,11 +1,27 @@
 pub mod batch_queue;
+pub mod consistency;
 pub mod control_plane;
+pub mod data_face;
+pub mod dbnum_state;
+pub mod discovery;
 pub mod effects;
 pub mod essential;
 pub mod failure;
+pub mod increment_tail;
+pub mod pe_batch;
 pub mod phase;
+pub mod read_route;
+pub mod reconcile;
 pub mod scope;
+pub mod sesno_plan;
 pub mod stall;
+pub mod statement_check;
+pub mod surreal_exec;
+pub mod surql;
+pub mod task_end;
+pub mod tree_idx_sql;
+pub mod tx_limits;
+pub mod write_state;
 
 pub use batch_queue::{BatchIntent, BatchState, DataBatch, Enqueued, NextDispatch};
 pub use control_plane::{

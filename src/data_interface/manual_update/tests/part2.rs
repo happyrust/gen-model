@@ -922,8 +922,8 @@ fn a_state_read_error_fails_the_batch_instead_of_masking_as_skipped() {
         .split_once("pub(crate) async fn execute_one_dbnum(")
         .expect("execute_one_dbnum 必须存在")
         .1
-        .split_once("match DbnumState::classify_scan_on(env.db, &obs).await")
-        .expect("执行侧必须复核扫描裁决").1.split_once("DbnumState::record_observation").expect("复核之后是扫描观察落库").0;
+        .split_once("match dbnum_state::classify_scan_on(env.db, &obs).await")
+        .expect("执行侧必须复核扫描裁决").1.split_once("dbnum_state::record_observation").expect("复核之后是扫描观察落库").0;
     assert!(match_block.contains("status: BatchStatus::Failed"), "classify_scan 的 Err 分支必须产出 Failed 批次: {match_block}");
     assert!(!match_block.contains("skipped("), "读失败不得复用 skipped 闭包: {match_block}");
 }
@@ -966,7 +966,7 @@ fn the_merge_baseline_is_frozen_at_enqueue_not_reread_at_execution() {
         .1.split_once("pub(crate) async fn execute_one_dbnum(").expect("enqueue_manual_update 之后应当是 execute_one_dbnum").0;
     let capture_at = enqueue_body
         .find(concat!("verdict.previous_file_latest", "_sesno()")).expect("入队扫描必须冻结 merged_sesnos 基线");
-    let record_at = enqueue_body.find("DbnumState::record_observation(").expect("入队扫描必须登记观察");
+    let record_at = enqueue_body.find("dbnum_state::record_observation(").expect("入队扫描必须登记观察");
     assert!(capture_at < record_at, "基线必须在 record_observation 覆盖它之前冻结（先裁决，后落库）");
 }
 
@@ -1486,9 +1486,8 @@ fn candidate_header_and_sesno_caches_hit_preserve_warnings_and_invalidate_on_sta
         bad.set_modified(clock).unwrap();
     }
     assert!(read_candidate_sesno_cached(&db_path, None).is_err());
-    assert!(CANDIDATE_SESNO_CACHE.get(&db_path).is_none());
+    assert!(!crate::data_interface::candidate_probe::has_cached_sesno(&db_path));
     for path in [&db_path, &bad60_path, &short_path, &missing_path] {
-        CANDIDATE_HEADER_CACHE.remove(path);
-        CANDIDATE_SESNO_CACHE.remove(path);
+        crate::data_interface::candidate_probe::invalidate(path);
     }
 }

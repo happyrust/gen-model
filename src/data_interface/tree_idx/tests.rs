@@ -880,7 +880,7 @@ fn retyped(refno: RefU64, noun: &str) -> String { format!("UPDATE {} SET noun = 
 
 /// 改 `pe` 行 → 随手维护索引 → 推进水位的那一笔里写回状态行 → 任务收尾。回维护的结果；`None` = 这一窗没有随手维护。
 async fn window(db: &Surreal<Any>, to: i32, changed: &[RefU64], pe_changes: String) -> Option<UpkeepReport> {
-    let from = DbnumState::read_on(db, DB).await.unwrap().expect("水位行").applied_sesno;
+    let from = super::dbnum_state::read_on(db, DB).await.unwrap().expect("水位行").applied_sesno;
     seed(db, write_state::render_mark_writing(DB, from, to, WriteIntent::ApplyWindow)).await;
     let upkeep = match try_begin_window_on(db, DB, changed.iter().copied(), SERIAL_WAIT)
         .await

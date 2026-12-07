@@ -1263,7 +1263,7 @@ fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
     let closing = rest.split_once("drop(_task_in_flight);").expect("收尾之后放任务锁").0;
     let calls: Vec<usize> = closing
         .match_indices("commit_task_end_on(")
-        .chain(closing.match_indices("DbnumState::read_on(env.db, job.dbnum)"))
+        .chain(closing.match_indices("dbnum_state::read_on(env.db, job.dbnum)"))
         .map(|(at, _)| at)
         .collect();
     assert_eq!(calls.len(), 3, "收尾一笔、兜底、判决读各一处: {closing}");

@@ -424,7 +424,7 @@ pub(crate) async fn execute_frozen_batch(
         match crate::sul_db_link::on_link(
             &link,
             &format!("dbnum={} 双水位判决读", job.dbnum),
-            crate::data_interface::dbnum_state::DbnumState::read_on(env.db, job.dbnum),
+            crate::data_interface::dbnum_state::read_on(env.db, job.dbnum),
         )
         .await
         {

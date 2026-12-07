@@ -107,7 +107,7 @@ fn baseline_consumes_all_three_scan_gate_outcomes_before_data_work() {
     let proceed = body.find("ScanGate::Proceed").expect("Proceed 分支");
     let blocked = body.find("ScanGate::Blocked").expect("Blocked 分支");
     let reinit = body.find("ScanGate::Reinit").expect("Reinit 分支");
-    let applied = body.find("DbnumState::applied_sesno").expect("裁决后才读水位");
+    let applied = body.find("dbnum_state::applied_sesno").expect("裁决后才读水位");
     let counts = body.find("baseline_counts_on(env.db, dbnum)").expect("基线计数");
     assert!(
         scan < proceed
@@ -600,7 +600,7 @@ fn the_wipe_waits_for_a_fresh_verdict_inside_the_executor() {
         .1
         .split_once("// Resolve and FIX this batch's window now")
         .expect("window resolution follows the reinit gate").0;
-    let classify = body.find("DbnumState::classify_scan_on(").expect("executor must re-classify at the freeze point");
+    let classify = body.find("dbnum_state::classify_scan_on(").expect("executor must re-classify at the freeze point");
     let gate = body.find("FileAnomaly::requires_reinit").expect("executor must gate the wipe on the reinit predicate");
     let wipe = body.find("wipe_dbnum_for_reinit_on(").expect("executor must wipe through the shared fast_delete routine");
     let backing = body.find("dbnum_has_any_pe_row_on(").expect("executor must probe data backing before routing");

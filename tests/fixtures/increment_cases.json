@@ -1644,8 +1644,7 @@
       "status": "has",
       "tests": [
         "matrix:reinitialize_dominates_model_only_and_resets_the_model_floor",
-        "matrix:reinitialize_reaches_zero_promotes_queued_and_survives_running_coverage",
-        "matrix:reinitialize_only_absorbs_its_own_dbnums_queued_work",
+        "matrix:reinitialize_reaches_zero_promotes_queued_and_survives_running",
         "test:increment_edge_cases"
       ]
     },

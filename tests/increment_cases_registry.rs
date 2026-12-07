@@ -420,7 +420,7 @@ fn resolve(reference: &str, lib_sources: &str, l3_suite: &str) -> Result<(), Str
     match kind {
         "lib" | "matrix" => has_fn(lib_sources, target)
             .then_some(())
-            .ok_or_else(|| format!("src/** 里没有带 #[test] / #[tokio::test] 的 `fn {target}(`")),
+            .ok_or_else(|| format!("src/** 或 crates/aios-increment/src/** 里没有带 #[test] / #[tokio::test] 的 `fn {target}(`")),
         "test" => {
             let path = repo().join("tests").join(format!("{target}.rs"));
             path.is_file()
@@ -525,7 +525,11 @@ fn the_registry_is_well_formed() {
 #[test]
 fn every_registered_test_exists() {
     let registry = registry();
-    let lib_sources = rust_sources_under(&repo().join("src"));
+    let lib_sources = format!(
+        "{}\n{}",
+        rust_sources_under(&repo().join("src")),
+        rust_sources_under(&repo().join("crates/aios-increment/src"))
+    );
     let l3_suite = fs::read_to_string(repo().join("tools/aios-probes/src/bin/l3_suite.rs"))
         .expect("tools/aios-probes/src/bin/l3_suite.rs")
         .replace("\r\n", "\n");

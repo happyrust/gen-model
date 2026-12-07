@@ -36,16 +36,16 @@ use serde::{Deserialize, Serialize};
 use surrealdb::sql::Thing;
 use surrealdb::{Surreal, engine::any::Any};
 
-use super::dbnum_state::{DbnumState, escape_surql_str};
+use super::dbnum_state::{self, escape_surql_str};
 use super::refno_route::{EXTENTS, word0_of};
+
+pub(crate) use aios_increment::tree_idx_sql::{
+    IngestIndex, LAYOUT, MARKER_BASE, MARKER_BASE_ROWS, STATE_TABLE, render_base_for_marker,
+    render_ingest_state, render_no_base_for_marker, render_restore_state, render_retire_state,
+};
 
 /// 索引表。
 pub(crate) const TABLE: &str = "tree_idx";
-/// 每库一行：索引对到了哪个数据水位。
-pub(crate) const STATE_TABLE: &str = "tree_idx_state";
-/// 键的规则是第几版，记在状态行里。规则一变（哪些元素占一段、段里放什么）就加一：旧版本的状态行不算数，
-/// `common.surql` 的 `fn::tree_idx_ready` 里写着同一个数，单测 `the_database_functions_agree_with_the_backend` 钉着两边一致。
-pub(crate) const LAYOUT: u32 = 2;
 /// 顶上的元素是这个类型时不占一段。
 const WORLD: &str = "WORL";
 
@@ -384,9 +384,6 @@ pub(crate) fn render_wipe(dbnum: u32) -> Vec<String> {
     vec![render_retire_state(dbnum), format!("DELETE {} RETURN NONE;", library_range(dbnum)),]
 }
 
-/// 作废状态行：从这一句提交起，读的人不再用这个库的索引，直到下一次对账写回来。
-pub(crate) fn render_retire_state(dbnum: u32) -> String { format!("DELETE {STATE_TABLE}:{dbnum};") }
-
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct IndexState {
     /// 索引对到的数据水位。
@@ -419,7 +416,7 @@ struct Standing {
 
 impl Standing {
     async fn read_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<Self>> {
-        let Some(watermark) = DbnumState::read_on(db, dbnum).await? else {
+        let Some(watermark) = dbnum_state::read_on(db, dbnum).await? else {
             return Ok(None);
         };
         let marker = super::write_state::load_on(db, dbnum).await?;
@@ -762,46 +759,11 @@ fn switch_is_on(raw: Option<&str>) -> bool {
     )
 }
 
-/// 写入标记行上的一格：这个任务开工时，这个库的索引对到的数据水位与行数。索引那时没对齐、不是按现在这一版规则建的、
-const MARKER_BASE: &str = "tree_idx_sesno";
-const MARKER_BASE_ROWS: &str = "tree_idx_rows";
-
-/// 开工那一句里给写入标记行抄的那两格的右边：状态行此刻对到的水位与索引行数。状态行的键规则版本不对、
-pub(crate) fn render_base_for_marker(dbnum: u32) -> String {
-    format!(
-        "{MARKER_BASE} = (SELECT VALUE sesno FROM ONLY {STATE_TABLE}:{dbnum} \
-         WHERE layout = {LAYOUT} AND dangling = 0), \
-         {MARKER_BASE_ROWS} = (SELECT VALUE rows FROM ONLY {STATE_TABLE}:{dbnum} \
-         WHERE layout = {LAYOUT} AND dangling = 0)"
-    )
-}
-
-/// 不随数据窗口维护的任务（只写模型、只写房间、整库初始化）开工时把这两格清掉，不让上一次任务的值留着。
-pub(crate) fn render_no_base_for_marker() -> String { format!("{MARKER_BASE} = NONE, {MARKER_BASE_ROWS} = NONE") }
-
-/// 推进数据水位的那一笔事务里写回状态行（排在推进水位的那一句之后）：索引已经随窗口改到了新水位。
-pub(crate) fn render_restore_state(dbnum: u32, rows: u64) -> String {
-    format!(
-        "UPSERT {STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, \
-         sesno = dbnum_watermark:{dbnum}.applied_sesno, rows = {rows}, layout = {LAYOUT}, \
-         dangling = 0, built_at = time::now();"
-    )
-}
-
-/// 整库初始化要不要在入库时直接写索引（[`render_ingest`]）。缺省开；环境变量 `AIOS_TREE_IDX_INGEST=0` 关掉，
-/// 初始化之后照旧由后台整库对账建索引。取值规则同 [`switch_is_on`]，进程启动后读一次。
 pub(crate) fn ingest_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| switch_is_on(std::env::var("AIOS_TREE_IDX_INGEST").ok().as_deref()))
 }
 
-/// 初始化入库时写下的索引：几行、按几个元素算的、其中几个元素的属主行不在库里。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct IngestIndex { pub rows: u64, pub elements: usize, pub dangling: usize, }
-
-/// 初始化把整库元素流完之后，算出这个库全部的索引行，渲成写入 lane 的消息（每条一笔完整事务）：
-/// 能不能建与后台对账同一套判据：有元素的 refno 不属于这个库、属主在别的库里、不止一个 WORL，都回 `Err(理由)`，
-/// 一行都不写，索引留给收尾之后的后台对账。状态行不在这里，由收尾那一笔写（[`render_ingest_state`]）。
 pub(crate) fn render_ingest(dbnum: u32, elements: &[Element]) -> Result<(Vec<String>, IngestIndex), &'static str> {
     if elements
         .iter()
@@ -839,18 +801,6 @@ pub(crate) fn render_ingest(dbnum: u32, elements: &[Element]) -> Result<(Vec<Str
     ))
 }
 
-/// 初始化收尾那一笔里写状态行（排在推进数据水位的那一句之后）：入库时写下的索引对到刚推上去的水位。
-/// 与 [`render_restore_state`] 同一形状，只是 `dangling` 照实写：有属主行缺失的元素时，数据窗口不随手维护索引。
-pub(crate) fn render_ingest_state(dbnum: u32, index: &IngestIndex) -> String {
-    format!(
-        "UPSERT {STATE_TABLE}:{dbnum} SET dbnum = {dbnum}, \
-         sesno = dbnum_watermark:{dbnum}.applied_sesno, rows = {}, layout = {LAYOUT}, \
-         dangling = {}, built_at = time::now();",
-        index.rows, index.dangling
-    )
-}
-
-/// 等这个库正在跑的那一遍对账收手。初始化开工时已落写入标记，之后起的对账读到它就跳过；开工之前已经在跑的那一遍
 pub(crate) async fn wait_for_reconcile(dbnum: u32) {
     let lock = reconcile_lock(dbnum);
     drop(lock.lock().await);
@@ -1068,7 +1018,7 @@ async fn try_begin_window_on(
     let Some(base) = base else {
         return Ok(Err("任务开工时索引没有对齐"));
     };
-    let Some(watermark) = super::dbnum_state::DbnumState::read_on(db, dbnum).await? else {
+    let Some(watermark) = super::dbnum_state::read_on(db, dbnum).await? else {
         return Ok(Err("没有水位行"));
     };
     if !watermark.db_type.eq_ignore_ascii_case("DESI") {
@@ -2941,7 +2891,7 @@ pub fn start(dbnums: impl IntoIterator<Item = u32>) {
 async fn reconcile_if_stale(dbnum: u32) {
     let outcome = async {
         // 水位行走进程内的镜像。不是设计库、数据还没入库的在这里就停：不为它们问库，也不记一笔。
-        let Some(watermark) = DbnumState::read_on(&SUL_DB, dbnum).await? else {
+        let Some(watermark) = dbnum_state::read_on(&SUL_DB, dbnum).await? else {
             return Ok(None);
         };
         if !watermark.db_type.eq_ignore_ascii_case("DESI") || watermark.applied_sesno <= 0 {

@@ -77,3 +77,74 @@ pub(crate) fn host() -> &'static Arc<dyn RuleCheckHost> {
     HOST.get()
         .expect("aios_rule_check host is not registered; initialize through gen-model bridge")
 }
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    #[derive(Default)]
+    pub(crate) struct InMemoryRuleCheckHost {
+        pub tree_status: SpatialTreeState,
+        pub read_through: bool,
+        pub durable_store: bool,
+        pub tube_index: HashMap<RefU64, Aabb>,
+        pub room_panel_map: RoomPanelMap,
+        pub element_rooms: HashMap<RefU64, BTreeSet<String>>,
+        pub meshes_dir: PathBuf,
+        pub watermarks: Vec<DbnumWatermarkSnapshot>,
+    }
+
+    impl RuleCheckHost for InMemoryRuleCheckHost {
+        fn spatial_tree_state(&self) -> (String, bool) {
+            (format!("{:?}", self.tree_status), self.tree_status.is_ready())
+        }
+
+        fn spatial_tree_status(&self) -> SpatialTreeState {
+            self.tree_status
+        }
+
+        fn read_tube_index(&self) -> BoxFuture<'_, anyhow::Result<HashMap<RefU64, Aabb>>> {
+            let map = self.tube_index.clone();
+            Box::pin(async move { Ok(map) })
+        }
+
+        fn load_room_panel_map(&self) -> BoxFuture<'_, anyhow::Result<RoomPanelMap>> {
+            let map = self.room_panel_map.clone();
+            Box::pin(async move { Ok(map) })
+        }
+
+        fn load_element_rooms(
+            &self,
+            elements: &[RefU64],
+        ) -> BoxFuture<'_, anyhow::Result<HashMap<RefU64, BTreeSet<String>>>> {
+            let result = elements
+                .iter()
+                .map(|&e| (e, self.element_rooms.get(&e).cloned().unwrap_or_default()))
+                .collect();
+            Box::pin(async move { Ok(result) })
+        }
+
+        fn meshes_dir(&self) -> PathBuf {
+            self.meshes_dir.clone()
+        }
+
+        fn build_db_set(&self, dbnum: u32) -> BoxFuture<'_, anyhow::Result<Arc<DbSet>>> {
+            Box::pin(async move {
+                anyhow::bail!("in-memory test host has no Dabacon file for dbnum={dbnum}")
+            })
+        }
+
+        fn is_durable_store(&self) -> bool {
+            self.durable_store
+        }
+
+        fn is_read_through(&self) -> bool {
+            self.read_through
+        }
+
+        fn list_dbnum_watermarks(&self) -> BoxFuture<'_, anyhow::Result<Vec<DbnumWatermarkSnapshot>>> {
+            let rows = self.watermarks.clone();
+            Box::pin(async move { Ok(rows) })
+        }
+    }
+}

@@ -974,7 +974,7 @@ async fn run_cli_with_http_hook(
     let stage = startup_step_begin("increment-state", "检查增量状态表（dbnum 水位存储兼容）");
     let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
     let migrated =
-        crate::data_interface::dbnum_state::DbnumState::ensure_increment_state_storage(&protected)
+        crate::data_interface::dbnum_state::ensure_increment_state_storage(&protected)
             .await?;
     startup_step_done("increment-state", stage, &format!("migrated={migrated}"));
     // 数据窗口的结构行由 dbnum 任务自己同步落库（ADR-071 D1 / D11）：这里没有本地 journal 要对账、
@@ -1006,7 +1006,7 @@ async fn run_cli_with_http_hook(
         "模型/房间水位兼容播种（数据水位兜底两枚水位）",
     );
     let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
-    match crate::data_interface::dbnum_state::DbnumState::seed_legacy_model_watermarks(&protected)
+    match crate::data_interface::dbnum_state::seed_legacy_model_watermarks(&protected)
         .await
     {
         Ok(seeds) => {
@@ -1042,9 +1042,9 @@ async fn run_cli_with_http_hook(
     // ---- 统一水化段：启动只水化小型控制面。模型投影绝不从 RocksDB 回填 kv-mem；
     // RocksDB 直接服务冷根，kv-mem 只保留生成出的增量 overlay。
     let stage = startup_step_begin("watermark-mirror", "水位内存镜像水化");
-    crate::data_interface::dbnum_state::DbnumState::enable_watermark_mirror();
+    crate::data_interface::dbnum_state::enable_watermark_mirror();
     let hydrated_states =
-        crate::data_interface::dbnum_state::DbnumState::hydrate_watermark_mirror().await?;
+        crate::data_interface::dbnum_state::hydrate_watermark_mirror().await?;
     // 上一次运行登记过的必备数据库告诉「必备数据」那本账（ADR-110）：重扫遇到连文件头都读不出的文件时按路径认它们——
     // 读不出头就不知道库号和类型，不认的话这个库会被当成无关文件跳过，启动照样报必备数据已入库。
     increment.seed_essential_known(hydrated_states.iter().map(|state| {
@@ -1769,7 +1769,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
     let mut ok_count = 0usize;
     let mut lag_list = Vec::new();
     for dbnum in &in_scope {
-        match crate::data_interface::dbnum_state::DbnumState::read(*dbnum).await {
+        match crate::data_interface::dbnum_state::read(*dbnum).await {
             Ok(Some(state))
                 if state.initialized
                     && (state.file_latest_sesno <= 0

@@ -1551,9 +1551,14 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
         assert!(!tail.contains(forbidden), "数据尾事务不许出现 {forbidden:?}（ADR-072 D1 / W2）: {tail}");
     }
     // 源码本身也钉一遍：渲染器改了形状、测试没跟上时，这一句先红。
-    let production = include_str!("increment_tail.rs")
-        .split("#[cfg(test)]")
-        .next().unwrap().to_owned();
+    let production = [
+        include_str!("increment_tail.rs"),
+        include_str!("../../crates/aios-increment/src/increment_tail.rs"),
+    ]
+    .into_iter()
+    .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))
+    .collect::<Vec<_>>()
+    .join("\n");
     for forbidden in [
         "'finished'",
         "STATUS_FINISHED",

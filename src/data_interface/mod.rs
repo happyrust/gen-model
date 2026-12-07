@@ -314,7 +314,8 @@ mod direct_window_replay_parity;
 mod projection_removal_contract;
 
 /// 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬出来。
-pub mod statement_check;
+pub use aios_increment::statement_check;
+pub(crate) mod candidate_probe;
 
 /// old-pdms-io 退出护栏（`docs/plans/2026-09-03-old-pdms-io-retirement-inventory.md` §0；
 /// 1. 根 `Cargo.toml` 与 `python/Cargo.toml` 不得声明 `pdms_io` 依赖、`[patch]` 或任何
@@ -549,7 +550,7 @@ mod legacy_parse_pdms_db_guard {
             .split_once("\n    pub(crate) async fn initialize_dbnum_baseline(")
             .expect("baseline entry follows").0;
         assert!(
-            body.contains("DbnumState::applied_sesno") && body.contains("applied > 0"),
+            body.contains("dbnum_state::applied_sesno") && body.contains("applied > 0"),
             "SYS 元数据入口必须只补**还没有水位**的库——已有水位的后续会话归 watcher 增量，\
              在这里重灌就是第二套初始化判据"
         );

@@ -1,12 +1,3 @@
-//! 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬到这里，内容没改。
-//! 生产代码里还在用它的：`pe_batch` 用 [`estimate_write_rows`] 估行，`manifold_bool` 用
-//! [`validate_statement`] 校验。下面是它在暂存时期的原说明。
-//! 必须满足下列规范（机械可判的部分由 [`validate_statement`] 在 `execute()` 入口
-//! - **R1 目标显式固定**：`CREATE` / `UPSERT` 的直接目标必须是显式 record id
-//!   （`table:id`、`type::thing(..)`、或提前算好的 `$变量`）；`INSERT` /
-//!   `INSERT RELATION` 的载荷必须带显式 `id` 键。裸表目标要么随机发号（重放产
-//! - **R3 不依赖时钟**：journal 禁止 `time::now()`；信息性时间戳只属于不重放的
-
 #![deny(
     clippy::unwrap_used,
     clippy::panic_in_result_fn,
@@ -22,7 +13,6 @@ use anyhow::bail;
 use serde_json::Value as JsonValue;
 use surrealdb::sql::{Array, Data, Id, Operator, Statement, Thing, Value, Values};
 
-/// journal 准入拒绝：**确定性失败**——同一条语句重放多少次都会再次被拒，
 #[derive(Debug)]
 pub struct ReplayUnsafeRejection {
     detail: String,
@@ -36,7 +26,6 @@ impl std::fmt::Display for ReplayUnsafeRejection {
 
 impl std::error::Error for ReplayUnsafeRejection {}
 
-/// 错误链上是否有 journal 准入拒绝（确定性失败）。
 pub fn is_replay_unsafe(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -47,8 +36,6 @@ fn reject(detail: String) -> anyhow::Error {
     anyhow::Error::new(ReplayUnsafeRejection { detail })
 }
 
-/// 校验一段将进入语句日志的 SQL（可含多条语句）。
-/// 拒绝错误带 [`ReplayUnsafeRejection`] 类型标记，调用链用 [`is_replay_unsafe`]
 pub fn validate_statement(sql: &str) -> anyhow::Result<()> {
     validate_statement_inner(sql).map_err(|error| reject(format!("{error:#}")))
 }
@@ -82,16 +69,14 @@ fn validate_statement_inner(sql: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn is_explicit_transaction(sql: &str) -> bool {
+pub fn is_explicit_transaction(sql: &str) -> bool {
     surrealdb::sql::parse(sql).is_ok_and(|query| {
         matches!(query.iter().next(), Some(Statement::Begin(_)))
             && matches!(query.iter().last(), Some(Statement::Commit(_)))
     })
 }
 
-/// 已审计的生成级联删除形态：完整事务，顶层只含 LET、DELETE 与条件删除块。
-/// 拒绝同样带 [`ReplayUnsafeRejection`] 标记。
-pub(crate) fn validate_scoped_delete_transaction(sql: &str) -> anyhow::Result<()> {
+pub fn validate_scoped_delete_transaction(sql: &str) -> anyhow::Result<()> {
     validate_scoped_delete_inner(sql).map_err(|error| reject(format!("{error:#}")))
 }
 
@@ -116,8 +101,6 @@ fn validate_scoped_delete_inner(sql: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 资源门禁用的逻辑写行数估算。显式多行 INSERT 精确计数；带 WHERE 的集合写
-/// 只能在执行后知道命中量，先按一条逻辑写计。
 pub fn estimate_write_rows(sql: &str) -> anyhow::Result<u64> {
     let query = surrealdb::sql::parse(sql)
         .map_err(|error| anyhow::anyhow!("资源估算 SurrealQL 解析失败：{error}"))?;
@@ -133,7 +116,6 @@ pub fn estimate_write_rows(sql: &str) -> anyhow::Result<u64> {
                 Data::SingleExpression(Value::Array(rows)) => rows.len() as u64,
                 _ => 1,
             },
-            // ponytail: WHERE 集合写按 1 行代理；若实测资源门禁低报，再接执行响应计数。
             _ => 0,
         })
         .sum())
@@ -216,11 +198,6 @@ fn is_bounded_target(value: &Value) -> bool {
         )
 }
 
-/// `pe_owner:[<owner>, <槽位区间>]`：两侧边界都是数组，且第 0 位是**同一个**显式
-/// record。这样的范围恰好圈住一个 owner 的全部槽位，界与显式 id 一样硬。
-/// - `pe_owner:[owner, NONE]..`——上界漏写。它从该 owner 起一路删到表尾，
-///   相邻 owner 的成员块一起没（fork 2.1.4 实测，`status = OK`）。这不是假想
-/// - `pe_owner:[owner_a, NONE]..=[owner_z, ..]`——跨 owner。
 fn is_owner_scoped_range(thing: &Thing) -> bool {
     let Id::Range(range) = &thing.id else {
         return false;
@@ -235,7 +212,6 @@ fn is_owner_scoped_range(thing: &Thing) -> bool {
     )
 }
 
-/// 取一个范围端点的数组形制；`Bound::Unbounded` 与非数组端点一律不认。
 fn array_bound(bound: &Bound<Id>) -> Option<&Array> {
     match bound {
         Bound::Included(Id::Array(array)) | Bound::Excluded(Id::Array(array)) => Some(array),
@@ -317,21 +293,28 @@ mod tests {
     fn a_rejection_is_recognizable_through_context_layers() {
         use anyhow::Context;
         let rejection = validate_statement("CREATE pe SET noun = 'PIPE'")
-            .context("save instance data").context("生成根 24384/25728 写入失败").expect_err("裸表 CREATE 必须被拒");
+            .context("save instance data")
+            .context("生成根 24384/25728 写入失败")
+            .expect_err("裸表 CREATE 必须被拒");
         assert!(is_replay_unsafe(&rejection), "{rejection:#}");
-        assert!(format!("{rejection:#}").contains("确定性失败"), "{rejection:#}");
+        assert!(
+            format!("{rejection:#}").contains("确定性失败"),
+            "{rejection:#}"
+        );
         let transient = anyhow::anyhow!("ws 连接中断").context("save instance data");
         assert!(!is_replay_unsafe(&transient));
         let flattened = anyhow::anyhow!(
             "{}",
-            format!("{:#}", validate_statement("CREATE pe SET x = 1").expect_err("裸表 CREATE 必须被拒"))
+            format!(
+                "{:#}",
+                validate_statement("CREATE pe SET x = 1").expect_err("裸表 CREATE 必须被拒")
+            )
         );
         assert!(!is_replay_unsafe(&flattened), "字符串化的错误认不出类型是预期行为");
     }
 
     #[test]
     fn accepts_the_persist_path_statement_shapes() {
-        // 解析窗口 / 生成产物的常规形态：显式 id 的 UPSERT / DELETE / INSERT RELATION。
         for sql in [
             "UPSERT pe:⟨4000000001_10⟩ CONTENT { noun: 'PIPE', dbnum: 7997 }",
             "UPSERT type::thing('pe', $refno) SET noun = 'PIPE'",
@@ -341,7 +324,6 @@ mod tests {
             "UPDATE pe:a SET deleted = true",
             "INSERT RELATION INTO pe_owner [{ id: pe_owner:[pe:a, 0], in: pe:a, out: pe:b }]",
             "LET $pe = pe:⟨1_2⟩; UPDATE type::thing('datacenter_version', $pe) SET status = 'Delete'",
-            // 交付删除事件：ID 只取 refno 值，INSERT IGNORE 让首次事件赢。
             "INSERT IGNORE INTO datacenter_delete { id: datacenter_delete:7997_3, refno: pe:7997_3, \
              name: '/A-OLD', type: 'BRAN', zone_refno: pe:7997_5, dbnum: 7997, sesno: 12, \
              sesno_time: '2026-09-22T10:00:00+08:00', reason: 'renamed' };",
@@ -368,11 +350,11 @@ mod tests {
     #[test]
     fn rejects_bare_table_targets_and_id_less_inserts() {
         for sql in [
-            "CREATE pe SET noun = 'PIPE'",         // 随机发号
-            "UPSERT inst_relate SET dirty = true", // 全表写
-            "INSERT INTO plain_t { v: 1 }",        // 载荷无 id
+            "CREATE pe SET noun = 'PIPE'",
+            "UPSERT inst_relate SET dirty = true",
+            "INSERT INTO plain_t { v: 1 }",
             "INSERT RELATION INTO rel_t [{ in: pe:a, out: pe:b }]",
-            "DELETE item:[a, NONE]..=[a, ..]", // record range 只为 pe_owner 审计放行
+            "DELETE item:[a, NONE]..=[a, ..]",
             "RELATE pe:a->room_relate->pe:b SET room_num = 'R101'",
         ] {
             assert!(validate_statement(sql).is_err(), "应拒绝：{sql}");
@@ -381,19 +363,21 @@ mod tests {
 
     #[test]
     fn rejects_targets_selected_by_runtime_queries() {
-        assert!(validate_statement("UPDATE (SELECT VALUE id FROM pe WHERE noun = 'PIPE') SET deleted = true").is_err());
+        assert!(
+            validate_statement("UPDATE (SELECT VALUE id FROM pe WHERE noun = 'PIPE') SET deleted = true")
+                .is_err()
+        );
         validate_statement("LET $target = pe:a; UPDATE $target SET deleted = true")
             .expect("fixed-value variables remain ReplaySafe");
     }
 
-    /// `pe_owner` 的范围放行卡的是**形状**，不是表名。
     #[test]
     fn accepts_only_owner_scoped_pe_owner_ranges() {
         validate_statement("DELETE pe_owner:[pe:a, NONE]..=[pe:a, ..]").expect("单 owner 前缀范围");
         for sql in [
-            "DELETE pe_owner:[pe:a, NONE]..", // 上界漏写：一路删到表尾
-            "DELETE pe_owner:[pe:a, NONE]..=[pe:z, ..]", // 跨 owner
-            "DELETE pe_owner:0..=999",        // 非数组端点
+            "DELETE pe_owner:[pe:a, NONE]..",
+            "DELETE pe_owner:[pe:a, NONE]..=[pe:z, ..]",
+            "DELETE pe_owner:0..=999",
         ] {
             assert!(validate_statement(sql).is_err(), "应拒绝：{sql}");
         }
@@ -414,8 +398,12 @@ mod tests {
     fn rejects_relative_updates() {
         assert!(validate_statement("UPDATE pe:a SET n += 1").is_err());
         assert!(validate_statement("UPDATE pe:a SET n -= 1").is_err());
-        assert!(validate_statement("UPDATE pe:a SET msg = '--', n += 1").is_err(), "字符串里的注释符不能截断后续 AST");
-        validate_statement("UPSERT pe:a SET msg = 'a;b -- literal'").expect("字符串里的分号和注释符必须由 parser 正确处理");
+        assert!(
+            validate_statement("UPDATE pe:a SET msg = '--', n += 1").is_err(),
+            "字符串里的注释符不能截断后续 AST"
+        );
+        validate_statement("UPSERT pe:a SET msg = 'a;b -- literal'")
+            .expect("字符串里的分号和注释符必须由 parser 正确处理");
     }
 
     #[test]
@@ -429,7 +417,9 @@ mod tests {
 
     #[test]
     fn accepts_only_complete_outer_transactions() {
-        validate_statement("BEGIN TRANSACTION; DELETE pe:a->ref_rev; UPSERT pe:a SET noun = 'PIPE'; COMMIT TRANSACTION;")
+        validate_statement(
+            "BEGIN TRANSACTION; DELETE pe:a->ref_rev; UPSERT pe:a SET noun = 'PIPE'; COMMIT TRANSACTION;",
+        )
         .expect("完整外层事务可作为一个原子 journal 单元");
         assert!(validate_statement("BEGIN TRANSACTION; UPSERT pe:a SET x = 1").is_err());
         assert!(validate_statement("BEGIN; UPSERT pe:a SET x = 1; CANCEL; COMMIT").is_err());

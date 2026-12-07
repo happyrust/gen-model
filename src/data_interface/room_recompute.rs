@@ -188,7 +188,7 @@ pub(crate) async fn durable_alignment(
     resident: Option<&str>,
 ) -> Option<DurableAlignment> {
     let resident = resident?;
-    let (library, stray) = match crate::data_interface::dbnum_state::DbnumState::read(dbnum).await {
+    let (library, stray) = match crate::data_interface::dbnum_state::read(dbnum).await {
         Ok(state) => state
             .map(|state| {
                 (
@@ -319,7 +319,7 @@ async fn collect_alignment_debt() -> Option<AlignmentDebtSnapshot> {
     // 水位列表走 Surreal；共享盘或库抖动时这一读会挂住，把 /health 和欠账清扫一起拖死。
     let states = match tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        crate::data_interface::dbnum_state::DbnumState::list_registered(),
+        crate::data_interface::dbnum_state::list_registered(),
     )
     .await
     {
@@ -1207,7 +1207,7 @@ pub async fn refresh_room_update_record_with_model(
     unchecked: &BTreeSet<u32>,
     previous: Option<&crate::fast_model::room_resident::RoomUpdateRecord>,
 ) -> bool {
-    let states = match crate::data_interface::dbnum_state::DbnumState::list_registered().await {
+    let states = match crate::data_interface::dbnum_state::list_registered().await {
         Ok(states) => states,
         Err(error) => {
             eprintln!(
@@ -1379,7 +1379,7 @@ async fn apply_targeted_room_update_for_dbnum(
 
     if let Some(delta) = effective_delta {
         if let Ok(Some(rooms)) = frozen_room_calculator() {
-            let state = crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+            let state = crate::data_interface::dbnum_state::read(dbnum)
                 .await
                 .ok()
                 .flatten();
@@ -1420,7 +1420,7 @@ async fn apply_targeted_room_update_for_dbnum(
                         || async {
                             let _task =
                                 crate::data_interface::batch_worker::lock_dbnum_task(dbnum).await;
-                            let current_state = crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+                            let current_state = crate::data_interface::dbnum_state::read(dbnum)
                                 .await
                                 .ok()
                                 .flatten();
@@ -1539,7 +1539,7 @@ pub(crate) async fn check_and_init_rooms_at_startup(
             None
         }
     };
-    let states = match crate::data_interface::dbnum_state::DbnumState::list_registered().await {
+    let states = match crate::data_interface::dbnum_state::list_registered().await {
         Ok(states) => states,
         Err(error) => {
             eprintln!("[房间启动检查] 读取 dbnum_watermark 列表失败: {error:#}");
@@ -1917,7 +1917,7 @@ async fn stamp_dbnum_room_generation(dbnum: u32, generation: &str, scope_label: 
         .and_then(|response| response.check())
     {
         Ok(_) => {
-            crate::data_interface::dbnum_state::DbnumState::invalidate_mirrored(dbnum);
+            crate::data_interface::dbnum_state::invalidate_mirrored(dbnum);
             crate::fast_model::model_memory_store::ModelMemoryStore::global()
                 .note_room_generation_stamped(dbnum, Some(generation));
             true
@@ -2429,7 +2429,7 @@ async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRec
             return LibraryRoomRecomputeOutcome::whole_library(false, detail);
         }
     };
-    let state = match crate::data_interface::dbnum_state::DbnumState::read(dbnum).await {
+    let state = match crate::data_interface::dbnum_state::read(dbnum).await {
         Ok(state) => state,
         Err(error) => {
             eprintln!("dbnum={dbnum} 读不出水位行，欠账清扫跳过（欠账仍在）: {error:#}");
@@ -2594,7 +2594,7 @@ async fn recompute_dbnum_room_edges_now_inner(
             return false;
         }
     };
-    let state = match crate::data_interface::dbnum_state::DbnumState::read(dbnum).await {
+    let state = match crate::data_interface::dbnum_state::read(dbnum).await {
         Ok(state) => state,
         Err(error) => {
             eprintln!("dbnum={dbnum} 读不出水位行，整库房间重算跳过（欠账仍在）: {error:#}");

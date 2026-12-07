@@ -332,7 +332,7 @@ async fn library_credential_on(
             Option<Vec<crate::data_interface::dbnum_state::CatalogueStampRow>>,
     }
     if std::ptr::eq(db, &*SUL_DB) {
-        return Ok(crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+        return Ok(crate::data_interface::dbnum_state::read(dbnum)
             .await?
             .map(|state| LibraryCredential {
                 model_sesno: state.model_sesno,
@@ -511,7 +511,7 @@ pub async fn model_coverage_current(dbnum: u32) -> anyhow::Result<bool> {
     // Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边：`watch_dbnums` 收窄到
     // SYST 这类库时，MDB 成员表里没有它的库文件，`latest_source_version` 只会报
     // 「没有 dbnum N 的库文件」，空闲轮每轮刷错、模型就绪门永不过。库无模型可
-    if crate::data_interface::dbnum_state::DbnumState::read(dbnum)
+    if crate::data_interface::dbnum_state::read(dbnum)
         .await?
         .is_some_and(|state| meta_library_is_vacuously_current(&state.db_type))
     {
@@ -2474,7 +2474,7 @@ mod tests {
             .split_once("pub(crate) async fn library_catalogue_stamps_on(")
             .expect("model gate ends before the stamps reader").0.to_owned();
         assert!(
-            body.contains("DbnumState::read(dbnum)"),
+            body.contains("dbnum_state::read(dbnum)"),
             "Meta 判相读水位登记的 db_type: {body}"
         );
         let meta_at = body

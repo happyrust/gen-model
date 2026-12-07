@@ -137,8 +137,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "mirror": {
                 "status": "degraded",
                 "endpoint": sul_db.get("endpoint").cloned().unwrap_or(Value::Null),
-                "watermark_mirror_enabled": aios_database::data_interface::dbnum_state::DbnumState::watermark_mirror_enabled(),
-                "watermark_mirrored_dbnums": aios_database::data_interface::dbnum_state::DbnumState::mirrored_dbnums(),
+                "watermark_mirror_enabled": aios_database::data_interface::dbnum_state::watermark_mirror_enabled(),
+                "watermark_mirrored_dbnums": aios_database::data_interface::dbnum_state::mirrored_dbnums(),
                 // 层级索引（`tree_idx`）后台对账最近一次对各库的结果：进程内的记录，不问库。
                 "tree_idx": aios_database::data_interface::tree_idx::last_reconciles(),
                 "spool_depth": read_through.spool_depth,
@@ -307,8 +307,8 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "mirror": {
             "status": "ready",
             "endpoint": sul_db.get("endpoint").cloned().unwrap_or(Value::Null),
-            "watermark_mirror_enabled": aios_database::data_interface::dbnum_state::DbnumState::watermark_mirror_enabled(),
-            "watermark_mirrored_dbnums": aios_database::data_interface::dbnum_state::DbnumState::mirrored_dbnums(),
+            "watermark_mirror_enabled": aios_database::data_interface::dbnum_state::watermark_mirror_enabled(),
+            "watermark_mirrored_dbnums": aios_database::data_interface::dbnum_state::mirrored_dbnums(),
             // 层级索引（`tree_idx`）后台对账最近一次对各库的结果：进程内的记录，不问库。
             "tree_idx": aios_database::data_interface::tree_idx::last_reconciles(),
             "spool_depth": read_through.spool_depth,
