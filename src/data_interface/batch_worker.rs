@@ -1344,16 +1344,21 @@ pub(crate) fn task_catalogue_stamps(
     job: &FrozenBatch,
     units: &[ModelUnitResult],
 ) -> Option<std::collections::BTreeMap<u32, u32>> {
-    if !job.catalogue_stamps.is_empty() {
+    let explicit_stamps = if !job.catalogue_stamps.is_empty() {
         let explicit_roots_generated = job.regen_roots.iter().all(|root| {
             units.iter().any(|unit| {
                 unit.root_refno == root.refno && unit.status == UnitGenStatus::Generated
             })
         });
-        return explicit_roots_generated.then(|| job.catalogue_stamps.clone());
-    }
+        if !explicit_roots_generated {
+            return None;
+        }
+        Some(&job.catalogue_stamps)
+    } else {
+        None
+    };
     if !whole_library_model_only(job) {
-        return None;
+        return explicit_stamps.cloned();
     }
     let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
     let mut stamps = std::collections::BTreeMap::new();
@@ -1373,6 +1378,9 @@ pub(crate) fn task_catalogue_stamps(
                 .and_modify(|kept: &mut u32| *kept = (*kept).min(session))
                 .or_insert(session);
         }
+    }
+    if let Some(explicit) = explicit_stamps {
+        crate::data_interface::increment_host::merge_catalogue_stamps(&mut stamps, explicit);
     }
     Some(stamps)
 }

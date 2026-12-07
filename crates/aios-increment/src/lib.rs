@@ -29,10 +29,10 @@ pub use control_plane::{
     reinit_trigger,
 };
 pub use effects::{
-    AdoptedRow, AppliedWatermark, BlockedDbnum, ControlEffect, ControlPlaneConfig,
-    DbnumIngestState, DiscoveredBatch, DispatchOutcome, EnqueueOutcome, EnqueuedBatchInfo,
-    FrozenBatch, LinkGateState, ManualEnqueueOptions, ManualEnqueueReceipt, ModelRetryReleased,
-    NodeOrigin, QueueRow, RegenRoot, ShadowedCandidate, TaskRowCells,
+    AbsorbedQueuedMeta, AdoptedRow, AppliedWatermark, BlockedDbnum, ControlEffect,
+    ControlPlaneConfig, DbnumIngestState, DiscoveredBatch, DispatchOutcome, EnqueueOutcome,
+    EnqueuedBatchInfo, FrozenBatch, LinkGateState, ManualEnqueueOptions, ManualEnqueueReceipt,
+    ModelRetryReleased, NodeOrigin, QueueRow, RegenRoot, ShadowedCandidate, TaskRowCells,
 };
 pub use failure::{
     BackoffVerdict, BatchFailurePeek, DATA_BATCH_PARK_AFTER, DataBatchOutcome, DataFailureBooking,

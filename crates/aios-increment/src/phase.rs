@@ -732,20 +732,25 @@ impl PhaseCoordinator {
     }
 
     pub fn mark_failed(&mut self, epoch_id: u64, blocker: PhaseBlocker) {
-        if epoch_id != self.epoch_id {
+        if epoch_id == 0 || epoch_id != self.epoch_id {
             return;
         }
         let phase = blocker.phase;
-        if blocker.blocks_whole_phase() {
-            self.status = InitializationStatus::Blocked;
-            self.current_phase = Some(phase);
-        } else {
-            self.current_phase = self.current_phase.into_iter().chain([phase]).min();
-        }
-        self.data_ready = false;
-        self.model_ready = false;
         self.phases.entry(phase).or_default().failed += 1;
         self.blockers.push(blocker);
+        let current_is_blocked = self.recompute_barrier();
+        self.data_ready = false;
+        self.model_ready = false;
+        if current_is_blocked {
+            self.status = InitializationStatus::Blocked;
+        } else if matches!(
+            self.status,
+            InitializationStatus::DataReady
+                | InitializationStatus::ModelRunning
+                | InitializationStatus::ModelReady
+        ) {
+            self.status = InitializationStatus::Running;
+        }
     }
 
     pub fn set_shadowed(&mut self, epoch_id: u64, shadowed: Vec<String>) {
@@ -921,6 +926,7 @@ impl PhaseCoordinator {
             return false;
         }
         self.model_phase_open = true;
+        self.model_ready = false;
         self.status = InitializationStatus::ModelRunning;
         true
     }
@@ -938,6 +944,7 @@ impl PhaseCoordinator {
     pub fn end_full_model(&mut self) {
         self.model_in_flight = false;
         if self.data_ready {
+            self.model_ready = false;
             self.status = InitializationStatus::DataReady;
         }
     }
@@ -964,6 +971,7 @@ impl PhaseCoordinator {
     pub fn mark_model_ready(&mut self) -> bool {
         if self.data_ready
             && self.model_phase_open
+            && !self.model_in_flight
             && !self.startup_reconcile_pending
             && !self.startup_rooms_pending
         {
@@ -979,6 +987,9 @@ impl PhaseCoordinator {
     pub fn begin_startup_reconcile(&mut self) {
         self.startup_reconcile_pending = true;
         self.model_ready = false;
+        if self.status == InitializationStatus::ModelReady {
+            self.status = InitializationStatus::DataReady;
+        }
         self.startup_coverage = None;
     }
 
@@ -997,6 +1008,9 @@ impl PhaseCoordinator {
     pub fn begin_startup_rooms(&mut self) {
         self.startup_rooms_pending = true;
         self.model_ready = false;
+        if self.status == InitializationStatus::ModelReady {
+            self.status = InitializationStatus::DataReady;
+        }
         self.room_bootstrap = StartupRoomBootstrap {
             status: "initializing",
             ..Default::default()
@@ -1037,6 +1051,9 @@ impl PhaseCoordinator {
         debug_assert!(matches!(status, "partial" | "blocked"));
         self.startup_rooms_pending = true;
         self.model_ready = false;
+        if self.status == InitializationStatus::ModelReady {
+            self.status = InitializationStatus::DataReady;
+        }
         self.room_bootstrap.status = status;
         self.room_bootstrap.current_dbnum = None;
         self.room_bootstrap.stage = Some("failed".into());
@@ -1700,5 +1717,38 @@ mod tests {
         let epoch2 = coordinator.begin_discovery();
         coordinator.install_manifest(epoch2, [DataPhase::Design], false, []);
         assert!(coordinator.allows_dbnum(DataPhase::Design, epoch2, Some(7997)));
+    }
+
+    #[test]
+    fn mark_failed_ignores_epoch_zero_and_demotes_ready_status_on_scoped_blocker() {
+        let mut steady = PhaseCoordinator::default();
+        steady.mark_data_ready_without_manifest();
+        assert!(steady.mark_model_ready());
+        steady.mark_failed(0, PhaseBlocker::new(DataPhase::Design, "err").scoped_to(8000));
+        let steady_snap = steady.snapshot();
+        assert_eq!(steady_snap.status, "model_ready");
+        assert!(steady_snap.data_ready);
+        assert!(steady_snap.model_ready);
+
+        let mut scoped = PhaseCoordinator::default();
+        let epoch1 = scoped.begin_discovery();
+        scoped.install_manifest(epoch1, [], false, []);
+        assert!(scoped.mark_model_ready());
+        scoped.mark_failed(epoch1, PhaseBlocker::new(DataPhase::Design, "err").scoped_to(8000));
+        let scoped_snap = scoped.snapshot();
+        assert_eq!(scoped_snap.status, "running");
+        assert!(!scoped_snap.data_ready);
+        assert!(!scoped_snap.model_ready);
+        assert_eq!(scoped_snap.current_phase, Some("design"));
+
+        let mut whole = PhaseCoordinator::default();
+        let epoch2 = whole.begin_discovery();
+        whole.install_manifest(epoch2, [DataPhase::Meta, DataPhase::Design], false, []);
+        whole.mark_failed(epoch2, PhaseBlocker::new(DataPhase::Design, "whole design err"));
+        let whole_snap = whole.snapshot();
+        assert_eq!(whole_snap.current_phase, Some("meta"));
+        assert_eq!(whole_snap.status, "running");
+        assert!(!whole_snap.data_ready);
+        assert!(!whole_snap.model_ready);
     }
 }

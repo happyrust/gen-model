@@ -112,19 +112,30 @@ pub fn enqueue(
             return Enqueued::AlreadyCovered;
         }
         if intent == BatchIntent::ApplyWindow && queued.intent == BatchIntent::ModelOnly {
+            let next_start = applied_sesno.saturating_add(1);
+            let next_end = queued.end_sesno.max(file_latest_sesno);
+            if !covers(next_start, next_end) {
+                return if previous_model_start != queued.model_start_sesno {
+                    Enqueued::Merged
+                } else {
+                    Enqueued::AlreadyCovered
+                };
+            }
             queued.intent = BatchIntent::ApplyWindow;
-            queued.start_sesno = applied_sesno + 1;
-            queued.end_sesno = queued.end_sesno.max(file_latest_sesno);
+            queued.start_sesno = next_start;
+            queued.end_sesno = next_end;
             return Enqueued::Merged;
         }
         if intent == BatchIntent::ModelOnly {
             if queued.intent == BatchIntent::ModelOnly {
                 let previous_range = (queued.start_sesno, queued.end_sesno);
+                let next_end = queued.end_sesno.max(file_latest_sesno);
                 queued.start_sesno = queued
                     .model_start_sesno
                     .unwrap_or(applied_sesno)
-                    .saturating_add(1);
-                queued.end_sesno = queued.end_sesno.max(file_latest_sesno);
+                    .saturating_add(1)
+                    .min(next_end);
+                queued.end_sesno = next_end;
                 return if previous_range != (queued.start_sesno, queued.end_sesno)
                     || previous_model_start != queued.model_start_sesno
                 {
@@ -679,5 +690,81 @@ mod tests {
             freeze_next_with_pause_exemptions(&mut paused, false, true, |_| false, |_| true, |_| unreachable!()),
             NextDispatch::Freeze(0)
         );
+    }
+
+    #[test]
+    fn targeted_model_only_coalescing_at_same_end_never_inverts_range() {
+        let mut queue = vec![DataBatch {
+            dbnum: 8301,
+            phase: DataPhase::Design,
+            epoch_id: 0,
+            db_type: "DESI".into(),
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(330),
+            start_sesno: 330,
+            end_sesno: 330,
+            previous_observed_sesno: 330,
+            state: BatchState::Queued,
+            held: false,
+            reinit_requested: false,
+            startup_essential: false,
+            startup_room: false,
+        }];
+        let outcome = enqueue(
+            &mut queue,
+            8301,
+            "DESI",
+            330,
+            330,
+            330,
+            Some(330),
+            false,
+            BatchIntent::ModelOnly,
+            false,
+            DataPhase::Design,
+            0,
+        );
+        assert_eq!(outcome, Enqueued::AlreadyCovered);
+        assert_eq!(queue[0].start_sesno, 330);
+        assert_eq!(queue[0].end_sesno, 330);
+        assert!(queue[0].start_sesno <= queue[0].end_sesno);
+    }
+
+    #[test]
+    fn stale_apply_window_does_not_upgrade_queued_model_only_into_inverted_range() {
+        let mut queue = vec![DataBatch {
+            dbnum: 8301,
+            phase: DataPhase::Design,
+            epoch_id: 0,
+            db_type: "DESI".into(),
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(319),
+            start_sesno: 320,
+            end_sesno: 330,
+            previous_observed_sesno: 330,
+            state: BatchState::Queued,
+            held: false,
+            reinit_requested: false,
+            startup_essential: false,
+            startup_room: false,
+        }];
+        let outcome = enqueue(
+            &mut queue,
+            8301,
+            "DESI",
+            330,
+            330,
+            330,
+            None,
+            false,
+            BatchIntent::ApplyWindow,
+            false,
+            DataPhase::Design,
+            0,
+        );
+        assert_eq!(outcome, Enqueued::AlreadyCovered);
+        assert_eq!(queue[0].intent, BatchIntent::ModelOnly);
+        assert_eq!(queue[0].start_sesno, 320);
+        assert_eq!(queue[0].end_sesno, 330);
     }
 }

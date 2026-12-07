@@ -34,8 +34,8 @@ pub use aios_increment::scope::{
 };
 pub use aios_increment::stall::{FILE_PREFIX as STALL_FILE_PREFIX, StallRowContext};
 pub use aios_increment::{
-    AdoptedRow, AppliedWatermark, BatchControlPlane, BatchIntent, BatchState, BlockedDbnum,
-    ControlEffect, ControlPlaneConfig, DataBatch, DataWriteGuard, DbnumIngestState,
+    AbsorbedQueuedMeta, AdoptedRow, AppliedWatermark, BatchControlPlane, BatchIntent, BatchState,
+    BlockedDbnum, ControlEffect, ControlPlaneConfig, DataBatch, DataWriteGuard, DbnumIngestState,
     DiscoveredBatch, DispatchOutcome, EnqueueOutcome, Enqueued, EnqueuedBatchInfo, FrozenBatch,
     LinkGateState, ManualEnqueueOptions, ManualEnqueueReceipt, ModelRetryReleased, NodeOrigin,
     QueueRow, RegenRoot, ShadowedCandidate, TaskRowCells, initial_auto_work_armed,
@@ -43,7 +43,7 @@ pub use aios_increment::{
 };
 
 use crate::data_interface::manual_update::{BatchStatus, ModelUnitResult, UnitGenStatus};
-use crate::data_interface::task_registry::{TaskRegistry, TaskState};
+use crate::data_interface::task_registry::{TaskEntry, TaskRegistry, TaskState};
 use crate::sul_db_link::{LinkHandle, LinkWait};
 
 const STALL_WATCH_INTERVAL: Duration = Duration::from_secs(30);
@@ -56,6 +56,13 @@ pub struct IncrementCliOverrides {
     pub debug_dbnums: Option<Vec<u32>>,
 }
 
+#[derive(Default)]
+struct DeferredEffects {
+    effects: Vec<ControlEffect>,
+    history_entries: Vec<TaskEntry>,
+    drain_finished_events: Vec<(String, Value)>,
+}
+
 /// 增量控制面的进程级宿主，负责把 `aios-increment` 的纯内存状态机接入
 /// `Notify`、`LinkHandle`、`TaskRegistry` 与 SurrealDB 持久化意图。
 pub struct IncrementHost {
@@ -65,6 +72,7 @@ pub struct IncrementHost {
     tasks: &'static TaskRegistry,
     essential_wait_cap: Duration,
     epoch_activation_lock: Mutex<()>,
+    effect_order_lock: Mutex<()>,
 }
 
 impl IncrementHost {
@@ -98,6 +106,7 @@ impl IncrementHost {
             tasks,
             essential_wait_cap: env_startup_wait_cap(),
             epoch_activation_lock: Mutex::new(()),
+            effect_order_lock: Mutex::new(()),
         }
     }
 
@@ -185,6 +194,32 @@ impl IncrementHost {
     }
 
     pub fn apply_effects(&self, effects: Vec<ControlEffect>) {
+        let deferred = {
+            let _order = self
+                .effect_order_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.apply_task_effects(effects)
+        };
+        self.apply_non_task_effects(deferred);
+    }
+
+    fn run_ordered<T>(&self, op: impl FnOnce() -> (T, Vec<ControlEffect>)) -> T {
+        let (result, deferred) = {
+            let _order = self
+                .effect_order_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (result, effects) = op();
+            let deferred = self.apply_task_effects(effects);
+            (result, deferred)
+        };
+        self.apply_non_task_effects(deferred);
+        result
+    }
+
+    fn apply_task_effects(&self, effects: Vec<ControlEffect>) -> DeferredEffects {
+        let mut deferred = DeferredEffects::default();
         for effect in effects {
             match effect {
                 ControlEffect::InsertQueuedTask {
@@ -253,37 +288,81 @@ impl IncrementHost {
                     result,
                     publish_event,
                 } => {
-                    self.tasks
-                        .finish(&task_id, TaskState::Succeeded, result.clone());
-                    if publish_event {
-                        crate::events::publish(
-                            crate::events::Topic::Tasks,
-                            "task_finished",
-                            Some(task_id.clone()),
-                            serde_json::json!({
-                                "task_id": task_id,
-                                "state": TaskState::Succeeded.as_str(),
-                                "result": result,
-                            }),
-                        );
+                    if let Some((entry, drain_payload)) =
+                        self.tasks
+                            .finish_in_memory(&task_id, TaskState::Succeeded, result.clone())
+                    {
+                        deferred.history_entries.push(entry);
+                        if let Some(payload) = drain_payload {
+                            deferred
+                                .drain_finished_events
+                                .push((task_id.clone(), payload));
+                        }
                     }
+                    if publish_event {
+                        deferred.effects.push(ControlEffect::FinishTaskSucceeded {
+                            task_id,
+                            result,
+                            publish_event: true,
+                        });
+                    }
+                }
+                other @ (ControlEffect::WakeWorkers
+                | ControlEffect::LogInfo(_)
+                | ControlEffect::LogWarn(_)
+                | ControlEffect::LogError(_)
+                | ControlEffect::PrintLine(_)) => deferred.effects.push(other),
+            }
+        }
+        deferred
+    }
+
+    fn apply_non_task_effects(&self, deferred: DeferredEffects) {
+        for entry in &deferred.history_entries {
+            TaskRegistry::record_finished_entry(entry);
+        }
+        for (task_id, payload) in deferred.drain_finished_events {
+            crate::events::publish(
+                crate::events::Topic::Tasks,
+                "task_finished",
+                Some(task_id),
+                payload,
+            );
+        }
+        for effect in deferred.effects {
+            match effect {
+                ControlEffect::FinishTaskSucceeded {
+                    task_id,
+                    result,
+                    publish_event: true,
+                } => {
+                    crate::events::publish(
+                        crate::events::Topic::Tasks,
+                        "task_finished",
+                        Some(task_id.clone()),
+                        serde_json::json!({
+                            "task_id": task_id,
+                            "state": TaskState::Succeeded.as_str(),
+                            "result": result,
+                        }),
+                    );
                 }
                 ControlEffect::WakeWorkers => self.notify.notify_waiters(),
                 ControlEffect::LogInfo(msg) => log::info!("{msg}"),
                 ControlEffect::LogWarn(msg) => log::warn!("{msg}"),
                 ControlEffect::LogError(msg) => log::error!("{msg}"),
                 ControlEffect::PrintLine(line) => println!("{line}"),
+                _ => {}
             }
         }
     }
 
     pub fn enqueue(&self, found: &DiscoveredBatch, hold: bool) -> EnqueueOutcome {
         let now = Local::now().to_rfc3339();
-        let (outcome, effects) =
+        self.run_ordered(|| {
             self.plane
-                .enqueue(found, hold, &now, || TaskRegistry::new_task_id("db"));
-        self.apply_effects(effects);
-        outcome
+                .enqueue(found, hold, &now, || TaskRegistry::new_task_id("db"))
+        })
     }
 
     pub fn mark_startup_essential(&self, dbnum: u32) -> bool {
@@ -311,33 +390,33 @@ impl IncrementHost {
         is_exclusive: impl Fn(&DataBatch) -> bool,
     ) -> DispatchOutcome {
         let _activation = self.epoch_activation_guard();
-        let (outcome, effects) =
+        let link_state = self.link_gate_state();
+        self.run_ordered(|| {
             self.plane
-                .next_dispatch(in_flight_empty, &self.link_gate_state(), is_exclusive);
-        self.apply_effects(effects);
-        outcome
+                .next_dispatch(in_flight_empty, &link_state, is_exclusive)
+        })
     }
 
     pub fn retire_covered_window(&self, task_id: &str, applied: &AppliedWatermark) -> bool {
-        let (retired, effects) = self.plane.retire_covered_window(task_id, applied);
-        self.apply_effects(effects);
-        retired
+        let _activation = self.epoch_activation_guard();
+        self.run_ordered(|| self.plane.retire_covered_window(task_id, applied))
     }
 
-    pub fn record_frozen_end(&self, dbnum: u32, end_sesno: i32, end_sesno_time: Option<String>) {
-        let effects = self.plane.record_frozen_end(dbnum, end_sesno, end_sesno_time);
-        self.apply_effects(effects);
+    pub fn record_frozen_end(
+        &self,
+        dbnum: u32,
+        end_sesno: i32,
+        end_sesno_time: Option<String>,
+    ) -> AbsorbedQueuedMeta {
+        self.run_ordered(|| self.plane.record_frozen_end(dbnum, end_sesno, end_sesno_time))
     }
 
     pub fn tag_node_origin(&self, dbnum: u32, origin: NodeOrigin) -> Option<String> {
-        let (task_id, effects) = self.plane.tag_node_origin(dbnum, origin);
-        self.apply_effects(effects);
-        task_id
+        self.run_ordered(|| self.plane.tag_node_origin(dbnum, origin))
     }
 
     pub fn inherit_node_origin(&self, dbnum: u32) {
-        let effects = self.plane.inherit_node_origin(dbnum);
-        self.apply_effects(effects);
+        self.run_ordered(|| ((), self.plane.inherit_node_origin(dbnum)));
     }
 
     pub fn resume(&self) {
@@ -861,5 +940,280 @@ mod tests {
         let parsed: Value = serde_json::from_str(body.trim()).expect("valid json line");
         assert_eq!(parsed, record);
         fs::remove_dir_all(dir).expect("remove fixture");
+    }
+
+    #[test]
+    fn host_record_frozen_end_absorbs_queued_metadata_and_syncs_task_registry() {
+        let registry: &'static TaskRegistry = Box::leak(Box::new(TaskRegistry::default()));
+        let host = IncrementHost::new(
+            ControlPlaneConfig {
+                startup_autorun: true,
+                ..Default::default()
+            },
+            LinkHandle::always_open_for_tests(),
+            registry,
+        );
+        let first = DiscoveredBatch {
+            project: "P".into(),
+            dbnum: 8000,
+            db_type: "DESI".into(),
+            phase: DataPhase::Design,
+            epoch_id: 0,
+            intent: BatchIntent::ApplyWindow,
+            model_start_sesno: None,
+            path: std::path::PathBuf::from("D:/proj/ams8000_0001"),
+            file_name: "ams8000_0001".into(),
+            applied_sesno: 725,
+            file_latest_sesno: 727,
+            previous_observed_sesno: 725,
+            first_pending_sesno_time: None,
+            file_latest_sesno_time: None,
+            reinit_requested: false,
+            regen_roots: Vec::new(),
+            catalogue_stamps: Default::default(),
+        };
+        let _ = host.enqueue(&first, false);
+        let mut running = host.freeze_next().expect("running batch");
+
+        let second = DiscoveredBatch {
+            applied_sesno: 725,
+            file_latest_sesno: 728,
+            regen_roots: vec![RegenRoot {
+                refno: "24384/24776".into(),
+                noun: "EQUI".into(),
+            }],
+            catalogue_stamps: [(5052, 192)].into_iter().collect(),
+            ..first
+        };
+        let queued = host.enqueue(&second, false);
+        let _ = host.tag_node_origin(
+            8000,
+            NodeOrigin {
+                refno: "24384/24776".into(),
+                requested_at: "2026-12-07T16:00:00+08:00".into(),
+                prerequisites: Vec::new(),
+            },
+        );
+
+        let absorbed = host.record_frozen_end(8000, 730, None);
+        running.apply_frozen_end(730, &absorbed);
+
+        assert_eq!(running.end_sesno, 730);
+        assert_eq!(
+            running.regen_roots,
+            vec![RegenRoot {
+                refno: "24384/24776".into(),
+                noun: "EQUI".into(),
+            }]
+        );
+        assert_eq!(
+            running.catalogue_stamps,
+            std::collections::BTreeMap::from([(5052, 192)])
+        );
+
+        let queued_entry = registry.get(&queued.info.task_id).expect("absorbed task");
+        assert_eq!(queued_entry.state, TaskState::Succeeded);
+        assert_eq!(
+            queued_entry
+                .result
+                .as_ref()
+                .and_then(|value| value.get("status")),
+            Some(&json!("absorbed_by_running"))
+        );
+
+        let running_entry = registry.get(&running.task_id).expect("running task");
+        let detail = running_entry.detail.expect("running detail");
+        assert_eq!(detail["frozen_target_sesno"], 730);
+        assert_eq!(detail["origin"]["refno"], "24384/24776");
+    }
+
+    #[test]
+    fn host_multithread_concurrent_coalescing_and_registry_stress() {
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+
+        const PRODUCER_THREADS: usize = 8;
+        const DBS_PER_PRODUCER: usize = 4;
+        const DB_COUNT: usize = PRODUCER_THREADS * DBS_PER_PRODUCER;
+        const SESSIONS_PER_DB: i32 = 150;
+        const BASE_DB: u32 = 90000;
+
+        let started = Instant::now();
+        let registry: &'static TaskRegistry = Box::leak(Box::new(TaskRegistry::default()));
+        let host = Arc::new(IncrementHost::new(
+            ControlPlaneConfig {
+                startup_autorun: true,
+                ..Default::default()
+            },
+            LinkHandle::always_open_for_tests(),
+            registry,
+        ));
+        host.plane().mark_data_ready_without_manifest();
+
+        let enqueued_max: Arc<Vec<AtomicI32>> =
+            Arc::new((0..DB_COUNT).map(|_| AtomicI32::new(0)).collect());
+        let completed_max: Arc<Vec<AtomicI32>> =
+            Arc::new((0..DB_COUNT).map(|_| AtomicI32::new(0)).collect());
+        let seen_roots: Arc<Mutex<Vec<BTreeSet<String>>>> =
+            Arc::new(Mutex::new(vec![BTreeSet::new(); DB_COUNT]));
+        let seen_stamps: Arc<Mutex<Vec<std::collections::BTreeMap<u32, u32>>>> =
+            Arc::new(Mutex::new(vec![std::collections::BTreeMap::new(); DB_COUNT]));
+        let dispatched_count = Arc::new(AtomicUsize::new(0));
+        let absorbed_events = Arc::new(AtomicUsize::new(0));
+        let producers_done = Arc::new(AtomicBool::new(false));
+        let workers_done = Arc::new(AtomicBool::new(false));
+
+        let mut producer_handles = Vec::with_capacity(PRODUCER_THREADS);
+        for p in 0..PRODUCER_THREADS {
+            let host = Arc::clone(&host);
+            let enqueued_max = Arc::clone(&enqueued_max);
+            producer_handles.push(std::thread::spawn(move || {
+                for sesno in 1..=SESSIONS_PER_DB {
+                    for k in 0..DBS_PER_PRODUCER {
+                        let idx = p * DBS_PER_PRODUCER + k;
+                        let dbnum = BASE_DB + idx as u32;
+                        let mut found = DiscoveredBatch {
+                            project: "StressHost".into(),
+                            dbnum,
+                            db_type: "DESI".into(),
+                            phase: DataPhase::Design,
+                            epoch_id: 0,
+                            intent: BatchIntent::ApplyWindow,
+                            model_start_sesno: None,
+                            path: std::path::PathBuf::from(format!("StressHost/ams{dbnum}_0001")),
+                            file_name: format!("ams{dbnum}_0001"),
+                            applied_sesno: 0,
+                            file_latest_sesno: sesno,
+                            previous_observed_sesno: sesno - 1,
+                            first_pending_sesno_time: None,
+                            file_latest_sesno_time: None,
+                            reinit_requested: false,
+                            regen_roots: Vec::new(),
+                            catalogue_stamps: Default::default(),
+                        };
+                        if sesno % 30 == 0 {
+                            found.regen_roots.push(RegenRoot {
+                                refno: format!("24384/{dbnum}_{sesno}"),
+                                noun: "EQUI".into(),
+                            });
+                        }
+                        if sesno % 50 == 0 {
+                            found.catalogue_stamps.insert(5052, (sesno as u32) + dbnum);
+                        }
+                        let _ = host.enqueue(&found, false);
+                        enqueued_max[idx].fetch_max(sesno, Ordering::AcqRel);
+                    }
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        let mut worker_handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let host = Arc::clone(&host);
+            let enqueued_max = Arc::clone(&enqueued_max);
+            let completed_max = Arc::clone(&completed_max);
+            let seen_roots = Arc::clone(&seen_roots);
+            let seen_stamps = Arc::clone(&seen_stamps);
+            let dispatched_count = Arc::clone(&dispatched_count);
+            let absorbed_events = Arc::clone(&absorbed_events);
+            let producers_done = Arc::clone(&producers_done);
+            worker_handles.push(std::thread::spawn(move || loop {
+                if let Some(mut job) = host.freeze_next() {
+                    dispatched_count.fetch_add(1, Ordering::Relaxed);
+                    let idx = (job.dbnum - BASE_DB) as usize;
+                    std::thread::yield_now();
+                    let target_end = enqueued_max[idx]
+                        .load(Ordering::Acquire)
+                        .max(job.end_sesno);
+                    let absorbed = host.record_frozen_end(job.dbnum, target_end, None);
+                    if !absorbed.is_empty() {
+                        absorbed_events.fetch_add(1, Ordering::Relaxed);
+                    }
+                    job.apply_frozen_end(target_end, &absorbed);
+                    {
+                        let mut roots_guard = seen_roots.lock().unwrap();
+                        for r in &job.regen_roots {
+                            roots_guard[idx].insert(r.refno.clone());
+                        }
+                    }
+                    {
+                        let mut stamps_guard = seen_stamps.lock().unwrap();
+                        for (&c_db, &c_ses) in &job.catalogue_stamps {
+                            let entry = stamps_guard[idx].entry(c_db).or_insert(0);
+                            *entry = (*entry).max(c_ses);
+                        }
+                    }
+                    let entry = registry.get(&job.task_id).expect("dispatched task in registry");
+                    let detail = entry.detail.expect("dispatched task detail");
+                    assert_eq!(detail["frozen_target_sesno"], job.end_sesno);
+                    completed_max[idx].fetch_max(job.end_sesno, Ordering::AcqRel);
+                    host.plane().finish(job.dbnum);
+                } else if producers_done.load(Ordering::Acquire)
+                    && host.plane().snapshot().is_empty()
+                {
+                    break;
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }));
+        }
+
+        let mut observer_handles = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let host = Arc::clone(&host);
+            let workers_done = Arc::clone(&workers_done);
+            observer_handles.push(std::thread::spawn(move || {
+                while !workers_done.load(Ordering::Acquire) {
+                    let rows = host.panel_rows();
+                    let snap = host.plane().snapshot();
+                    assert!(rows.len() <= DB_COUNT * 2);
+                    assert!(snap.len() <= DB_COUNT * 2);
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        for h in producer_handles {
+            h.join().expect("producer thread panicked");
+        }
+        producers_done.store(true, Ordering::Release);
+        for h in worker_handles {
+            h.join().expect("worker thread panicked");
+        }
+        workers_done.store(true, Ordering::Release);
+        for h in observer_handles {
+            h.join().expect("observer thread panicked");
+        }
+
+        assert!(host.plane().snapshot().is_empty(), "all host batches must drain");
+        let roots_guard = seen_roots.lock().unwrap();
+        let stamps_guard = seen_stamps.lock().unwrap();
+        for idx in 0..DB_COUNT {
+            let dbnum = BASE_DB + idx as u32;
+            assert_eq!(
+                completed_max[idx].load(Ordering::Acquire),
+                SESSIONS_PER_DB,
+                "dbnum {dbnum} did not reach final sesno"
+            );
+            for ses in [30, 60, 90, 120, 150] {
+                let expected = format!("24384/{dbnum}_{ses}");
+                assert!(
+                    roots_guard[idx].contains(&expected),
+                    "dbnum {dbnum} lost root {expected} under concurrent coalescing"
+                );
+            }
+            assert_eq!(
+                stamps_guard[idx].get(&5052).copied(),
+                Some(150 + dbnum),
+                "dbnum {dbnum} lost latest catalogue stamp"
+            );
+        }
+
+        println!(
+            "[host_multithread_concurrent_coalescing_and_registry_stress] enqueued=4800 dispatched={} absorbed={} elapsed_ms={}",
+            dispatched_count.load(Ordering::Relaxed),
+            absorbed_events.load(Ordering::Relaxed),
+            started.elapsed().as_millis()
+        );
     }
 }

@@ -367,6 +367,12 @@ pub(crate) async fn run_one_batch_isolated(
     );
     log::error!("{message}");
     eprintln!("{message}");
+    let (epoch_id, end_sesno) = mgr
+        .increment
+        .snapshot()
+        .into_iter()
+        .find(|row| row.dbnum == dbnum && row.state == "running")
+        .map_or((epoch_id, end_sesno), |row| (row.epoch_id, row.end_sesno));
     let blocker = data_batch_failure_blocker(phase, dbnum, &project, &task_id, message.clone());
     let (_, park_cause) = capped_booking(DataFailureBooking::Record, intent, None);
     let streak = mgr
@@ -449,7 +455,7 @@ pub(crate) async fn delay_before_registry_finish(dbnum: u32, end_sesno: i32) {
 pub(crate) async fn run_one_batch(
     mgr: &Arc<AiosDBManager>,
     registry: &'static TaskRegistry,
-    job: FrozenBatch,
+    mut job: FrozenBatch,
 ) {
     let task_id = job.task_id.clone();
     let started = std::time::Instant::now();
@@ -480,7 +486,8 @@ pub(crate) async fn run_one_batch(
     };
 
     // 冻结点重扫：排队行上那个右端只是入队时观察到的预期上界，真正要应用的窗口
-    let mut observed_end_sesno = job.end_sesno;
+    let enqueued_end_sesno = job.end_sesno;
+    let mut observed_end_sesno = enqueued_end_sesno;
     let result = if let Some(reason) = injected_data_batch_failure(job.dbnum, observed_end_sesno) {
         // 解析前失败：`batch` 留空，后面按「没跑到数据步」记进连败账，水位不推。
         DataBatchTaskResult {
@@ -560,11 +567,12 @@ pub(crate) async fn run_one_batch(
                         cand.file_latest_sesno,
                         cand.path.display(),
                     );
-                    mgr.increment.record_frozen_end(
+                    let absorbed = mgr.increment.record_frozen_end(
                         job.dbnum,
                         cand.file_latest_sesno,
                         end_sesno_time,
                     );
+                    job.apply_frozen_end(cand.file_latest_sesno, &absorbed);
                     if job.db_type.eq_ignore_ascii_case("DESI") {
                         crate::data_interface::task_effects::open(
                             job.dbnum,
@@ -579,10 +587,10 @@ pub(crate) async fn run_one_batch(
                                 "stage": "rescan",
                                 "task_id": task_id,
                                 "start_sesno": job.start_sesno,
-                                "enqueued_end_sesno": job.end_sesno,
+                                "enqueued_end_sesno": enqueued_end_sesno,
                                 "frozen_end_sesno": cand.file_latest_sesno,
                                 "previous_observed_sesno": job.previous_observed_sesno,
-                                "widened": cand.file_latest_sesno != job.end_sesno,
+                                "widened": cand.file_latest_sesno != enqueued_end_sesno,
                             })
                         },
                     );
@@ -753,8 +761,26 @@ pub(crate) async fn run_one_batch(
         mgr.increment.clear_completed_apply_window(job.dbnum);
     }
     let result_json = serde_json::to_value(&result).unwrap_or_default();
-    delay_before_registry_finish(job.dbnum, job.end_sesno).await;
+    delay_before_registry_finish(job.dbnum, enqueued_end_sesno).await;
     mgr.increment.finish(job.dbnum);
+    if let Some(batch) = result
+        .batch
+        .as_ref()
+        .filter(|batch| batch.status == BatchStatus::Applied)
+    {
+        if let Some((sync_start, sync_start_time, sync_end, sync_end_time)) =
+            applied_window_sync_bounds(batch)
+        {
+            registry.sync_applied_window(
+                &task_id,
+                sync_start,
+                sync_start_time,
+                sync_end,
+                sync_end_time,
+            );
+        }
+        registry.link_supersession(&task_id);
+    }
     registry.finish(&task_id, state, result_json.clone());
     beat();
     crate::events::publish(
@@ -917,5 +943,22 @@ pub(crate) fn write_marker_window(
             job.start_sesno.saturating_sub(1).max(0),
         ),
     }
+}
+
+pub(crate) fn applied_window_sync_bounds(
+    batch: &crate::data_interface::manual_update::DataBatchResult,
+) -> Option<(i32, Option<String>, i32, Option<String>)> {
+    if batch.start_sesno <= 0 && batch.end_sesno <= 0 {
+        return None;
+    }
+    if batch.start_sesno == 0 && batch.end_sesno > 0 {
+        return Some((1, None, batch.end_sesno, batch.end_sesno_time.clone()));
+    }
+    Some((
+        batch.start_sesno,
+        batch.start_sesno_time.clone(),
+        batch.end_sesno,
+        batch.end_sesno_time.clone(),
+    ))
 }
 

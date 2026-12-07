@@ -1,0 +1,50 @@
+{
+  "name": "ams8000-stress-room-structure-burst-merge",
+  "registry": [],
+  "_doc": "压测：基于 ams8000-room-structure-chain 88.7MB 真机夹具对房间结构变更做多波突发并窗与 rooms_equal_fresh_init 全量对拍，并在链尾做整库全量重建几何等价校验。",
+  "rebuild_records_equal": ["24384/103787", "24384/103789"],
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-room-structure-chain",
+  "service_env": {
+    "AIOS_WATCH_POLL_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_SETTLE_MS": "1500",
+    "AIOS_ROOT_ENUMERATION_PARITY": "0",
+    "AIOS_ROOM_COLLECT_PARITY": "0"
+  },
+  "start": 1923,
+  "init": {
+    "to": 1923,
+    "records_present": ["24384/103789", "24384/103787"]
+  },
+  "steps": [
+    { "to": 1924, "no_wait": true },
+    { "to": 1925, "no_wait": true },
+    { "to": 1929, "no_wait": true },
+    { "to": 1932, "no_wait": true },
+    {
+      "to": 1933,
+      "task_state": "succeeded",
+      "records_present": ["24384/103789", "24384/103787"],
+      "rooms_equal_fresh_init": true,
+      "timeout_secs": 300
+    },
+    { "to": 1937, "no_wait": true },
+    { "to": 1940, "no_wait": true },
+    {
+      "to": 1941,
+      "task_state": "succeeded",
+      "records_present": ["24384/103789", "24384/103787"],
+      "rooms_equal_fresh_init": true,
+      "timeout_secs": 300
+    },
+    {
+      "to": 1945,
+      "task_state": "succeeded",
+      "records_present": ["24384/103789", "24384/103787"],
+      "rooms_equal_fresh_init": true,
+      "timeout_secs": 300
+    }
+  ]
+}

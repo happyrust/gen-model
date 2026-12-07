@@ -1,0 +1,41 @@
+{
+  "name": "ams8000-same-dbnum-queue-merge",
+  "registry": [],
+  "_doc": "复用 ams8000-equi-move-chain 语料模拟同一 dbnum 连续突发提交并在排队阶段合并窗口。第 1 轮快速推入 726、727 后推进至 728 验收状态与未触根缓存。第 2 轮快速推入 729、730 后推进至 731 并对比 725 基线记录等价。",
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "service_env": {
+    "AIOS_WATCH_POLL_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_SETTLE_MS": "1500"
+  },
+  "start": 725,
+  "init": {
+    "to": 725,
+    "records_present": ["24384/24776", "24384/23257"],
+    "generate_prime": ["24384/24776", "24384/23257"],
+    "stash_records": ["24384/24776", "24384/23257"]
+  },
+  "steps": [
+    { "to": 726, "no_wait": true },
+    { "to": 727, "no_wait": true },
+    {
+      "to": 728,
+      "task_state": "succeeded",
+      "records_present": ["24384/24776", "24384/23257"],
+      "generate_already_available": ["24384/24776", "24384/23257"],
+      "log_must_not_contain": ["[模型目标核对]"]
+    },
+    { "to": 729, "no_wait": true },
+    { "to": 730, "no_wait": true },
+    {
+      "to": 731,
+      "task_state": "succeeded",
+      "records_present": ["24384/24776", "24384/23257"],
+      "records_equal_to_step": 725,
+      "generate_already_available": ["24384/24776", "24384/23257"],
+      "log_must_not_contain": ["[模型目标核对]"]
+    }
+  ]
+}
