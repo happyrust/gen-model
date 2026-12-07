@@ -116,10 +116,9 @@ pub struct Item {
     pub aabb: Aabb,
 }
 
-/// 全量建视图：`load_room_panel_map` + 全局树里在册面板的世界盒（同 refno 多条并入）。
-/// 房间子系统未启用（无 project 特性）或树未就绪：错误原样上抛，由上层决定重试。
-pub async fn load() -> anyhow::Result<RoomSemantics> {
-    let map = crate::host::host().load_room_panel_map().await?;
+/// 使用显式注入的 [`RuleCheckHost`] 全量建视图。
+pub async fn load_with_host(host: &dyn crate::host::RuleCheckHost) -> anyhow::Result<RoomSemantics> {
+    let map = host.load_room_panel_map().await?;
     let panel_set: HashSet<RefU64> = map.all_panels.iter().map(|p| p.refno()).collect();
     let mut panel_boxes: HashMap<RefU64, Aabb> = HashMap::new();
     {
@@ -141,10 +140,24 @@ pub async fn load() -> anyhow::Result<RoomSemantics> {
     Ok(RoomSemantics::build(&map, &panel_boxes))
 }
 
+/// 全量建视图：`load_room_panel_map` + 全局树里在册面板的世界盒（同 refno 多条并入）。
+/// 房间子系统未启用（无 project 特性）或树未就绪：错误原样上抛，由上层决定重试。
+pub async fn load() -> anyhow::Result<RoomSemantics> {
+    load_with_host(crate::host::host().as_ref()).await
+}
+
+/// 使用显式注入的 [`RuleCheckHost`] 查询物项房间归属。
+pub async fn rooms_of_with_host(
+    host: &dyn crate::host::RuleCheckHost,
+    elements: &[RefU64],
+) -> anyhow::Result<HashMap<RefU64, BTreeSet<String>>> {
+    host.load_element_rooms(elements).await
+}
+
 /// 一批物项的持久化房间归属：element → `room_num` 有序集。
 /// `room_relate` 边没有元素记录 = 元素不进任何房（合法，不是错误）。
 pub async fn rooms_of(elements: &[RefU64]) -> anyhow::Result<HashMap<RefU64, BTreeSet<String>>> {
-    crate::host::host().load_element_rooms(elements).await
+    rooms_of_with_host(crate::host::host().as_ref(), elements).await
 }
 
 /// 物项的树快照条目：全局树全扫一遍后按 `refno` 过滤（rstar 无 refno 索引，
@@ -408,5 +421,34 @@ mod tests {
             Some(FirezoneInfo { code: "FZ-102".to_string(), safety_train: None, })
         );
         assert_eq!(parse_firezone("   "), None);
+    }
+
+    #[tokio::test]
+    async fn load_and_rooms_of_work_through_injected_host_without_global_registration() {
+        use crate::host::test_support::InMemoryRuleCheckHost;
+        use crate::types::RoomPanels;
+
+        let panel = RefnoEnum::from(RefU64(100));
+        let elem = RefU64(200);
+        let host = InMemoryRuleCheckHost {
+            room_panel_map: RoomPanelMap {
+                rooms: vec![RoomPanels {
+                    room: RefnoEnum::from(RefU64(10)),
+                    room_num: "R-101".to_string(),
+                    panels: vec![panel],
+                }],
+                all_panels: HashSet::from([panel]),
+            },
+            element_rooms: HashMap::from([(elem, BTreeSet::from(["R-101".to_string()]))]),
+            ..Default::default()
+        };
+
+        let sem = load_with_host(&host).await.unwrap();
+        assert_eq!(sem.blocks.len(), 1);
+        assert_eq!(sem.blocks[0].room_num, "R-101");
+
+        let rooms = rooms_of_with_host(&host, &[elem, RefU64(999)]).await.unwrap();
+        assert_eq!(rooms[&elem], BTreeSet::from(["R-101".to_string()]));
+        assert!(rooms[&RefU64(999)].is_empty());
     }
 }
