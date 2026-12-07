@@ -8,6 +8,8 @@
 //! - 路径把关（`bad_manifest`）与「本机改过不覆盖」（`kept_modified` / `conflicts`）。
 
 use std::net::SocketAddr;
+#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
