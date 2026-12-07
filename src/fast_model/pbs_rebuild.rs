@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn startup_goes_through_this_module_not_the_generators() {
-        let lib = include_str!("../lib.rs");
+        let lib = include_str!("../bootstrap.rs");
         assert!(!lib.contains("set_pbs_"), "lib.rs 不再直接调 PBS 生成函数，只经 pbs_rebuild");
         assert!(!lib.contains("set_pdms_major_code"), "专业码那一段也归 pbs_rebuild");
         assert!(lib.contains("pbs_rebuild::run_at_startup("), "启动开关那段走 pbs_rebuild 的同一道门、同一份回执");

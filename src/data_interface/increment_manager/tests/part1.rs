@@ -127,10 +127,26 @@ fn startup_header_summary_names_creator_template_and_selected_session_writer() {
 
 #[test]
 fn project_dabacon_tag_summary_is_pending_before_health_without_blocking_startup() {
-    let startup = include_str!("../../../lib.rs");
-    let sample = startup.find("dabacon_tag_summary::start_at_startup").expect("启动必须采样项目 DAB tag");
-    let health_server = startup.find("let web_task =").expect("启动必须先拉起 health server");
-    assert!(sample < health_server, "health 接请求前先登记 pending；实际文件扫描仍须在后台");
+    let bootstrap = include_str!("../../../bootstrap.rs");
+    let server = include_str!("../../../../crates/aios-server/src/lib.rs");
+    let prepare_ingest = bootstrap
+        .split_once("async fn prepare_ingest_runtime(")
+        .expect("prepare_ingest_runtime")
+        .1
+        .split_once("async fn run_ingest_runtime(")
+        .expect("run_ingest_runtime")
+        .0;
+    assert!(
+        prepare_ingest.contains("dabacon_tag_summary::start_at_startup"),
+        "启动阶段 2 必须采样项目 DAB tag，先于 HTTP 绑定"
+    );
+    let prepare_host = server
+        .find("prepare_host_runtime(base).await?")
+        .expect("run_server 先准备宿主运行时");
+    let start_http = server
+        .find("start_configured(prepared.manager())")
+        .expect("run_server 再绑定 HTTP 服务");
+    assert!(prepare_host < start_http, "health 接请求前先登记 pending；实际文件扫描仍须在后台");
     let sampler = include_str!("../../dabacon_tag_summary.rs");
     assert!(sampler.contains("tokio::spawn(refresh(project_root))"), "DAB tag 诊断不得让慢共享盘阻塞服务启动");
     for required in [

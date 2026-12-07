@@ -2029,43 +2029,37 @@ mod tests {
     }
 }
 
-struct AiosServerHttpHook;
-
-impl aios_database::http_hook::HttpServerHook for AiosServerHttpHook {
-    fn handoff_deadline(&self) -> Option<std::time::Instant> {
-        setup::handoff_deadline()
+/// 顺序执行 `aios-database` 两阶段引导，并在进入运行时循环前绑定 HTTP 服务端口。
+pub async fn run_server(
+    overrides: aios_database::data_interface::increment_host::IncrementCliOverrides,
+) -> anyhow::Result<()> {
+    let base = aios_database::bootstrap::prepare_process_bootstrap(
+        None,
+        overrides,
+        setup::handoff_deadline(),
+    )?;
+    if let Some(reason) = setup::setup_mode_reason(&base.db_option) {
+        return setup::run_setup_mode(reason).await;
     }
-
-    fn effective_http_api_addr(&self, configured: Option<&str>, server_release_ip: &str) -> String {
-        effective_http_api_addr(configured, server_release_ip)
-    }
-
-    fn public_http_addr(&self, bind_addr: &str, configured: Option<&str>) -> String {
-        public_http_addr(bind_addr, configured)
-    }
-
-    fn setup_mode_reason(&self, db_option: &aios_core::options::DbOption) -> Option<String> {
-        setup::setup_mode_reason(db_option)
-    }
-
-    fn run_setup_mode(
-        &self,
-        reason: String,
-    ) -> aios_database::http_hook::BoxFuture<'static, anyhow::Result<()>> {
-        Box::pin(setup::run_setup_mode(reason))
-    }
-
-    fn start_configured(
-        &self,
-        mgr: Arc<AiosDBManager>,
-    ) -> aios_database::http_hook::BoxFuture<
-        'static,
-        anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>>,
-    > {
-        Box::pin(start_configured(mgr))
-    }
-}
-
-pub fn http_server_hook() -> Arc<dyn aios_database::http_hook::HttpServerHook> {
-    Arc::new(AiosServerHttpHook)
+    let prepared = aios_database::bootstrap::prepare_host_runtime(base).await?;
+    let stage = aios_database::bootstrap::startup_step_begin(
+        "http",
+        if matches!(
+            prepared,
+            aios_database::bootstrap::PreparedRuntime::ReadThrough(_)
+        ) {
+            "绑定 HTTP 监听地址并起 Web 服务 enabled=true"
+        } else {
+            "绑定 HTTP 监听地址并起 Web 服务（bind 失败就地失败）"
+        },
+    );
+    let web_task = start_configured(prepared.manager())
+        .await
+        .map_err(|error| anyhow::anyhow!("HTTP 服务绑定失败: {error:#}"))?;
+    aios_database::bootstrap::startup_step_done("http", stage, "");
+    let ext = aios_database::get_db_option_ext();
+    let addr = effective_http_api_addr(ext.http_api_addr.as_deref(), &ext.server_release_ip);
+    let public = public_http_addr(&addr, ext.http_public_addr.as_deref());
+    let banner_line = format!("  HTTP API：http://{public}/api/v1（监听 {addr}）");
+    prepared.run(Some(banner_line), Some(web_task)).await
 }

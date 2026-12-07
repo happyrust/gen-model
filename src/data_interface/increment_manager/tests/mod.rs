@@ -2,7 +2,7 @@ use super::*;
 
 use super::*;
 
-pub(super) use crate::SUL_DB;
+pub(super) use aios_core::SUL_DB;
 
 pub(super) use std::path::Path;
 

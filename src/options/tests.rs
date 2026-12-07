@@ -1172,12 +1172,12 @@ fn retired_switch_probe_reports_a_non_unicode_environment_value() {
 /// 退役告警必须同时挂在二进制 `run_cli` 和 Python `full_init` 上——后者自称
 #[test]
 fn both_startup_paths_report_the_retired_net_window_switch() {
-    let cli = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+    let cli = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bootstrap.rs"));
     let py = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/python/src/exec_api.rs"));
     let needle = concat!("retired_net_", "window_notice");
     let run_cli = cli
-        .split_once("pub async fn run_cli(")
-        .expect("run_cli 必须存在").1.split_once("pub async fn run_app(").expect("run_cli 结束边界必须存在").0;
+        .split_once("async fn prepare_ingest_runtime(")
+        .expect("prepare_ingest_runtime 必须存在").1.split_once("async fn run_ingest_runtime(").expect("run_ingest_runtime 结束边界必须存在").0;
     let full_init = py
         .split_once("pub fn full_init(")
         .expect("full_init 必须存在")
@@ -1190,7 +1190,7 @@ fn both_startup_paths_report_the_retired_net_window_switch() {
 
 #[test]
 fn all_startup_paths_report_the_retired_spatial_compute_switch() {
-    let cli = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+    let cli = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bootstrap.rs"));
     let py = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/python/src/exec_api.rs"));
     let store_notices = cli
         .split_once("fn print_store_mode_notices_once()")

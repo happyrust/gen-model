@@ -3816,7 +3816,7 @@ impl AiosDBManager {
         &self,
         refnos: &HashSet<RefnoEnum>,
     ) -> anyhow::Result<HashSet<RefnoEnum>> {
-        use crate::SUL_DB;
+        use aios_core::SUL_DB;
         use crate::data_interface::pe_hierarchy::{pe_thing_to_refno, subtree_refnos};
         use surrealdb::sql::Thing;
 

@@ -635,7 +635,7 @@ pub(crate) async fn refresh_equip_derived(
         .units
         .iter()
         .filter(|unit| unit.status == UnitGenStatus::Generated)
-        .map(|unit| crate::RefnoEnum::from(unit.root_refno.as_str()))
+        .map(|unit| aios_core::RefnoEnum::from(unit.root_refno.as_str()))
         .collect::<Vec<_>>();
     if roots.is_empty() {
         return;

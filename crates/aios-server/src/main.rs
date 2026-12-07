@@ -390,13 +390,7 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .thread_stack_size(RUNTIME_STACK_SIZE)
         .build()?
-        .block_on(
-            aios_database::run_app_with_http_hook_and_overrides(
-                None,
-                Some(aios_server::http_server_hook()),
-                overrides,
-            ),
-        )
+        .block_on(aios_server::run_server(overrides))
 }
 
 /// 批量对拍。同步跑完整批（E3D、生成子进程、比对都是阻塞调用），不进 tokio、不拿实例锁。

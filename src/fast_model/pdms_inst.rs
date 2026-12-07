@@ -1710,7 +1710,7 @@ mod tests {
     /// 2. 空闲轮（batch_worker.rs）不得出现探针——谓词无索引，FR-1 全表扫只许
     #[test]
     fn the_stale_writer_probe_is_startup_only_and_checks_the_marker_first() {
-        let startup = include_str!("../lib.rs");
+        let startup = include_str!("../bootstrap.rs");
         let sweep_at = startup
             .find("sweep_inst_relate_flat(")
             .expect("启动序列必须调用清扫");

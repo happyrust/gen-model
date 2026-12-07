@@ -18,7 +18,7 @@ const DIRECT_TREE: &str = include_str!("../src/data_interface/direct_tree.rs");
 const REFNO_ROUTE: &str = include_str!("../src/data_interface/refno_route.rs");
 const ROUTE_DIRECTORY: &str = include_str!("../src/data_interface/mdb_route_directory.rs");
 const MDB_READ_STORE: &str = include_str!("../src/data_interface/mdb_read_store.rs");
-const LIB: &str = include_str!("../src/lib.rs");
+const BOOTSTRAP: &str = include_str!("../src/bootstrap.rs");
 
 /// 去掉 `#[cfg(test)]` 之后的测试模块，只留生产代码；换行统一成 `\n`，Windows 检出的
 fn production(source: &str) -> String {
@@ -75,12 +75,15 @@ fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
     let serve = function_body(web, "async fn serve_with_ready(");
     assert!(!serve.contains(".get().await"));
     assert!(serve.find("bind_with_handoff(addr).await?").unwrap() < serve.find("ready.send(())").unwrap());
-    let core = function_body(LIB, "async fn run_read_through_core(");
+    let run_server = function_body(web, "pub async fn run_server(");
     assert!(
-        core.find("start_configured(manager.clone()).await?")
-            .unwrap()
-            < core.find("startup_route_directory(&db_option)").unwrap()
+        run_server.find("start_configured(prepared.manager())").unwrap()
+            < run_server.find("prepared.run(").unwrap()
     );
+    let prepare_rt = function_body(BOOTSTRAP, "async fn prepare_read_through_runtime(");
+    assert!(!prepare_rt.contains("startup_route_directory("));
+    let core = function_body(BOOTSTRAP, "async fn run_read_through_runtime(");
+    assert!(core.contains("startup_route_directory(&db_option)"));
     for source in [ELEMENT_ATTRIBUTES, DIRECT_TREE] {
         let code = production(source);
         let signature = if source == DIRECT_TREE {
@@ -290,14 +293,16 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 /// dbnum 清单来自路由目录而不是元素表。2 s 循环的 `refresh_if_stale` / `get` 是 L4 的活，这里不禁。
 #[test]
 fn startup_chain_does_not_prewarm_the_element_skeleton() {
-    let code = LIB.replace("\r\n", "\n");
-    let run_cli = function_body(&code, "async fn run_cli_with_http_hook(");
-    let core = function_body(&code, "async fn run_read_through_core(");
+    let code = BOOTSTRAP.replace("\r\n", "\n");
+    let prepare_ingest = function_body(&code, "async fn prepare_ingest_runtime(");
+    let run_ingest = function_body(&code, "async fn run_ingest_runtime(");
+    let core = function_body(&code, "async fn run_read_through_runtime(");
     let settle = function_body(&code, "async fn prepare_and_settle_startup_rooms(");
     let rooms = function_body(&code, "async fn prepare_room_resident_at_startup(");
     for (name, body) in [
-        ("run_cli", run_cli),
-        ("run_read_through_core", core),
+        ("prepare_ingest", prepare_ingest),
+        ("run_ingest", run_ingest),
+        ("run_read_through_runtime", core),
         ("prepare_and_settle_startup_rooms", settle),
         ("prepare_room_resident_at_startup", rooms),
     ] {
@@ -305,19 +310,19 @@ fn startup_chain_does_not_prewarm_the_element_skeleton() {
         assert!(!body.contains("scan_elements("), "{name}: 启动链不得扫元素");
         assert!(!body.contains("MdbMemoryStore"), "{name}: 启动链不得再持元素骨架");
     }
-    assert!(run_cli.contains("startup_route_directory(&db_option)"));
+    assert!(prepare_ingest.contains("startup_route_directory(&db_option)"));
     assert!(core.contains("startup_route_directory(&db_option)"));
     // 收口调用可能被 rustfmt 拆行；去空白只忽略空白，参数与 `.await` 少一环仍然失败。
-    let run_cli_flat = without_space(run_cli);
+    let run_ingest_flat = without_space(run_ingest);
     let core_flat = without_space(core);
     let settle_call = "prepare_and_settle_startup_rooms(&db_option,&increment,rooms_required).await";
     assert!(
-        run_cli_flat.contains(settle_call),
-        "run_cli 必须调用 prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await"
+        run_ingest_flat.contains(settle_call),
+        "run_ingest_runtime 必须调用 prepare_and_settle_startup_rooms(&db_option, &increment, rooms_required).await"
     );
     assert!(
         core_flat.contains(settle_call),
-        "run_read_through_core 必须调用 prepare_and_settle_startup_rooms(&db_option, initialization, rooms_required).await"
+        "run_read_through_runtime 必须调用 prepare_and_settle_startup_rooms(&db_option, &increment, rooms_required).await"
     );
     assert!(
         without_space(settle).contains("prepare_room_resident_at_startup(db_option,increment).await"),
@@ -330,15 +335,15 @@ fn startup_chain_does_not_prewarm_the_element_skeleton() {
     assert!(banner.contains(".verify_all_headers()"), "横幅要核每个成员文件的头（不变量 3）");
 }
 
-/// lazy-startup L4（§3.4）：2 s 循环按 dbnum 轮询会话号，只动变了的那个库。`run_read_through_core`
+/// lazy-startup L4（§3.4）：2 s 循环按 dbnum 轮询会话号，只动变了的那个库。`run_read_through_runtime`
 /// 段落里没有 `refresh_if_stale(`、没有 `invalidate_all_receipts(`、不再碰 `mdb_memory_store::`，有
 #[test]
 fn the_two_second_loop_refreshes_by_dbnum() {
-    let code = LIB.replace("\r\n", "\n");
+    let code = BOOTSTRAP.replace("\r\n", "\n");
     let core = section(
         &code,
-        "async fn run_read_through_core(",
-        "\npub async fn run_app(",
+        "async fn run_read_through_runtime(",
+        "\npub async fn run_cli(",
     );
     assert!(core.contains(".poll_generations()"), "循环要经路由目录轮询世代");
     for needle in [
@@ -346,7 +351,7 @@ fn the_two_second_loop_refreshes_by_dbnum() {
         "invalidate_all_receipts(",
         "mdb_memory_store::",
     ] {
-        assert!(!core.contains(needle), "run_read_through_core 不得含 `{needle}`：文件变化只失效对应 dbnum");
+        assert!(!core.contains(needle), "run_read_through_runtime 不得含 `{needle}`：文件变化只失效对应 dbnum");
     }
 
     let refresh = function_body(&code, "async fn targeted_model_refresh(");

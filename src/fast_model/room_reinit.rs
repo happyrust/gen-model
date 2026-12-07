@@ -1577,7 +1577,7 @@ mod tests {
             );
         }
         for (caller, source) in [
-            ("lib.rs", include_str!("../lib.rs")),
+            ("bootstrap.rs", include_str!("../bootstrap.rs")),
             (
                 "crates/aios-server/src/handlers/rooms.rs",
                 include_str!("../../crates/aios-server/src/handlers/rooms.rs"),
@@ -2670,7 +2670,7 @@ mod tests {
             "run_rooms_rebuild 正常走完的最后一句是回执收尾落库"
         );
         let startup = function_text(
-            include_str!("../lib.rs"),
+            include_str!("../bootstrap.rs"),
             "async fn prepare_room_resident_at_startup(",
         );
         assert!(
