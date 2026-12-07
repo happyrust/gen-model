@@ -20,7 +20,7 @@ use parry3d::math::{Point, Vector};
 use serde::{Deserialize, Serialize};
 
 use crate::e3d_direct::direct_tree::DirectTreeService;
-use crate::data_interface::generation_root::{refno_from_e3d, refno_to_e3d};
+use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
 use crate::fast_model::spatial_centerline::{
     BranCenterline, CenterlineSegment, centerline_aabb_distance, segment_bbox,

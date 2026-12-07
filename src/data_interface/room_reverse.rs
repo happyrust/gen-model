@@ -20,7 +20,7 @@ use e3d_io::refno::RefNo;
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::generation_root::refno_to_e3d;
+use crate::model_domain::generation_root::refno_to_e3d;
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
 use crate::fast_model::room_resident::PanelDelta;
 use crate::fast_model::spatial_state::ensure_spatial_ready;
@@ -336,7 +336,7 @@ fn e3d_of(packed: i64) -> RefNo {
 }
 
 fn refno_of(packed: i64) -> RefnoEnum {
-    crate::data_interface::generation_root::refno_from_e3d(e3d_of(packed))
+    crate::model_domain::generation_root::refno_from_e3d(e3d_of(packed))
 }
 
 #[derive(serde::Deserialize)]

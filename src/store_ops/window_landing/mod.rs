@@ -14,7 +14,7 @@ use anyhow::Context;
 use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::cata_dependency::CataDependencyRows;
+use crate::model_domain::cata_dependency::CataDependencyRows;
 use crate::e3d_direct::e3d_collector::RetiredTypeRow;
 use crate::e3d_direct::ele_ops::{PersistElementChange, PersistElementState, UdaKeyMap};
 use crate::data_interface::increment_pipeline::{
@@ -100,7 +100,7 @@ pub async fn land_increment_window(
 
     // 1. CATA 依赖块先于 DESI 块（plan 2026-09-06 §3 D6 (a)，与 `apply_one` 同序）。
     if let Some(rows) = window.cata_rows() {
-        let cata = crate::data_interface::cata_dependency::persist_resolved_rows_on(
+        let cata = crate::model_domain::cata_dependency::persist_resolved_rows_on(
             db,
             option,
             window.project,
@@ -653,7 +653,7 @@ use aios_increment::write_state::WriteIntent;
             DESIGN,
             END_SESNO as i32,
             None,
-            &crate::data_interface::model_update_plan::ModelUpdatePlan::default(),
+            &crate::model_domain::model_update_plan::ModelUpdatePlan::default(),
             &[],
             tree_index_rows,
         )

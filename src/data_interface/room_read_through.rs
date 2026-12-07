@@ -1,6 +1,6 @@
 //! Point room queries over the current projection, without stored room edges.
 use crate::e3d_direct::direct_tree::DirectTreeService;
-use crate::data_interface::model_coverage::target_current;
+use crate::model_domain::model_coverage::target_current;
 use crate::fast_model::{
     model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno},
     room_model::MemoryRoomCalculator,
@@ -80,7 +80,7 @@ async fn lookup_scoped(
     );
     let resolve_tree = tree.clone();
     let roots = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<RefnoEnum>> {
-        let unit_types = super::generation_root::configured_delivery_unit_types();
+        let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
         let roots = if with_descendants {
             resolve_tree.generation_roots_in_subtree(member.refno(), &unit_types)?
         } else {
@@ -99,12 +99,12 @@ async fn lookup_scoped(
         // 不抛 `RoomNotReady`：`/element/rooms` 把它答成「还没算完」（`settled = false`），
         return Ok(no_generation_root_reply(member));
     }
-    let native_member = super::generation_root::refno_to_e3d(member);
+    let native_member = crate::model_domain::generation_root::refno_to_e3d(member);
     let store = ModelMemoryStore::global();
     let scope = ProjectionScope::Current;
     let mut pinned = Vec::with_capacity(roots.len());
     for root in roots {
-        let root = super::generation_root::refno_to_e3d(root);
+        let root = crate::model_domain::generation_root::refno_to_e3d(root);
         let epoch = store.commit_epoch(root.dbno());
         let receipt = store
             .receipt(scope, root)

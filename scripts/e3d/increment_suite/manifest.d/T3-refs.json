@@ -40,7 +40,7 @@
           "/AIOS-SUITE-T3-EQ-M",
           "/AIOS-SUITE-T3-EQ-CP"
         ],
-        "why": "HREF、CREF 都在生成的读取集合里（src/data_interface/generation_read_set.json；字典的设计变化码 HREF 是 0、CREF 是 4），改了就过不了元数据门，所在的单元重建。管口自己的几何并不随它接了谁而变（E3D 导出前后逐字相同），这一遍是按读取集合的保守触发，不当缺口。 支管的 HREF 是用户写的，管口的 CREF 是 E3D 回写的（变更类型 CT-A9：落盘之后就是普通属性变化）。 这两条腿是引用目标那一组的头和尾；单纯的接上 / 断开，管道那一组已有用例（T1 的 A5-bran-conn-nozz），这里的看点是「对端是回写的」和整条链并成一窗。",
+        "why": "HREF、CREF 都在生成的读取集合里（src/model_domain/generation_read_set.json；字典的设计变化码 HREF 是 0、CREF 是 4），改了就过不了元数据门，所在的单元重建。管口自己的几何并不随它接了谁而变（E3D 导出前后逐字相同），这一遍是按读取集合的保守触发，不当缺口。 支管的 HREF 是用户写的，管口的 CREF 是 E3D 回写的（变更类型 CT-A9：落盘之后就是普通属性变化）。 这两条腿是引用目标那一组的头和尾；单纯的接上 / 断开，管道那一组已有用例（T1 的 A5-bran-conn-nozz），这里的看点是「对端是回写的」和整条链并成一窗。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "refs/href_connect.mac": {
@@ -268,7 +268,7 @@
           "/AIOS-SUITE-T3-EQ-M",
           "/AIOS-SUITE-T3-EQ-CP"
         ],
-        "why": "按 refno 认身份：旧的是删除、新的是新建（docs/specs/incr-gen-audit-aux/increment-change-types.md §4.1 CT-S4）。删除的单元不上卷、直接出 Remove；新建在 target 端上卷到最近单元重建（vendor/shared/e3d-model/src/increment.rs 模块头注「候选分类」）。 HREF、CREF 都在生成的读取集合里（src/data_interface/generation_read_set.json；字典的设计变化码 HREF 是 0、CREF 是 4），改了就过不了元数据门，所在的单元重建。管口自己的几何并不随它接了谁而变（E3D 导出前后逐字相同），这一遍是按读取集合的保守触发，不当缺口。 管口的 CREF 从旧支管的参考号变成新支管的参考号，值变了，设备 EQ-NZ 重建一次——按名称口径这一遍是不必要的（E-01），按 refno 的现行规则它是该有的。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。",
+        "why": "按 refno 认身份：旧的是删除、新的是新建（docs/specs/incr-gen-audit-aux/increment-change-types.md §4.1 CT-S4）。删除的单元不上卷、直接出 Remove；新建在 target 端上卷到最近单元重建（vendor/shared/e3d-model/src/increment.rs 模块头注「候选分类」）。 HREF、CREF 都在生成的读取集合里（src/model_domain/generation_read_set.json；字典的设计变化码 HREF 是 0、CREF 是 4），改了就过不了元数据门，所在的单元重建。管口自己的几何并不随它接了谁而变（E3D 导出前后逐字相同），这一遍是按读取集合的保守触发，不当缺口。 管口的 CREF 从旧支管的参考号变成新支管的参考号，值变了，设备 EQ-NZ 重建一次——按名称口径这一遍是不必要的（E-01），按 refno 的现行规则它是该有的。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "refs/target_recreate.mac": {
@@ -419,7 +419,7 @@
           "/AIOS-SUITE-T3-EQ-M",
           "/AIOS-SUITE-T3-EQ-CP"
         ],
-        "why": "按 refno 认身份：旧的是删除、新的是新建（docs/specs/incr-gen-audit-aux/increment-change-types.md §4.1 CT-S4）。删除的单元不上卷、直接出 Remove；新建在 target 端上卷到最近单元重建（vendor/shared/e3d-model/src/increment.rs 模块头注「候选分类」）。 HREF、CREF 都在生成的读取集合里（src/data_interface/generation_read_set.json；字典的设计变化码 HREF 是 0、CREF 是 4），改了就过不了元数据门，所在的单元重建。管口自己的几何并不随它接了谁而变（E3D 导出前后逐字相同），这一遍是按读取集合的保守触发，不当缺口。 支管的 HREF 从旧管口的参考号变成新管口的参考号，值变了，支管重建一次。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。",
+        "why": "按 refno 认身份：旧的是删除、新的是新建（docs/specs/incr-gen-audit-aux/increment-change-types.md §4.1 CT-S4）。删除的单元不上卷、直接出 Remove；新建在 target 端上卷到最近单元重建（vendor/shared/e3d-model/src/increment.rs 模块头注「候选分类」）。 HREF、CREF 都在生成的读取集合里（src/model_domain/generation_read_set.json；字典的设计变化码 HREF 是 0、CREF 是 4），改了就过不了元数据门，所在的单元重建。管口自己的几何并不随它接了谁而变（E3D 导出前后逐字相同），这一遍是按读取集合的保守触发，不当缺口。 支管的 HREF 从旧管口的参考号变成新管口的参考号，值变了，支管重建一次。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "refs/referrer_recreate.mac": {
@@ -572,7 +572,7 @@
           "/AIOS-SUITE-T3-EQ-M",
           "/AIOS-SUITE-T3-BRAN-RX"
         ],
-        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/data_interface/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/data_interface/window_root_plan.rs 的 change_metadata_tier）。 支管只动了 NAME，记 metadata_only，不重建。管口的 CREF 里还是同一个参考号，管口和设备 EQ-NZ 的记录没有被写过，连候选都不该有（对照）。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 支管是交付单元，自身改名记 renamed。",
+        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/model_domain/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/model_domain/window_root_plan.rs 的 change_metadata_tier）。 支管只动了 NAME，记 metadata_only，不重建。管口的 CREF 里还是同一个参考号，管口和设备 EQ-NZ 的记录没有被写过，连候选都不该有（对照）。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 支管是交付单元，自身改名记 renamed。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "refs/target_rename_apply.mac": {
@@ -805,7 +805,7 @@
           "/AIOS-SUITE-T3-EQ-M",
           "/AIOS-SUITE-T3-EQ-CP"
         ],
-        "why": "按 refno 认身份：旧的是删除、新的是新建（docs/specs/incr-gen-audit-aux/increment-change-types.md §4.1 CT-S4）。删除的单元不上卷、直接出 Remove；新建在 target 端上卷到最近单元重建（vendor/shared/e3d-model/src/increment.rs 模块头注「候选分类」）。 HREF、CREF 都在生成的读取集合里（src/data_interface/generation_read_set.json；字典的设计变化码 HREF 是 0、CREF 是 4），改了就过不了元数据门，所在的单元重建。管口自己的几何并不随它接了谁而变（E3D 导出前后逐字相同），这一遍是按读取集合的保守触发，不当缺口。 2026-11-12 探针实测：连接的一端被删时，E3D 把另一端的引用清空，不会留下指向已删元素的引用——所以案例文档 E-07 ②（前后都指向一个已经不存在的元素）用 PML 造不出来，这里测的是 ③。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。",
+        "why": "按 refno 认身份：旧的是删除、新的是新建（docs/specs/incr-gen-audit-aux/increment-change-types.md §4.1 CT-S4）。删除的单元不上卷、直接出 Remove；新建在 target 端上卷到最近单元重建（vendor/shared/e3d-model/src/increment.rs 模块头注「候选分类」）。 HREF、CREF 都在生成的读取集合里（src/model_domain/generation_read_set.json；字典的设计变化码 HREF 是 0、CREF 是 4），改了就过不了元数据门，所在的单元重建。管口自己的几何并不随它接了谁而变（E3D 导出前后逐字相同），这一遍是按读取集合的保守触发，不当缺口。 2026-11-12 探针实测：连接的一端被删时，E3D 把另一端的引用清空，不会留下指向已删元素的引用——所以案例文档 E-07 ②（前后都指向一个已经不存在的元素）用 PML 造不出来，这里测的是 ③。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "refs/target_delete.mac": {

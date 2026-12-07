@@ -32,7 +32,7 @@ use crate::e3d_direct::direct_store::{DbPin, DirectSchema};
 use crate::store_ops::geom_error::GeometryFailurePolicy;
 use crate::e3d_direct::mdb_membership;
 use crate::e3d_direct::model_source;
-use crate::data_interface::rigid_motion::{
+use crate::model_domain::rigid_motion::{
     RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
 };
 use crate::fast_model::e3d_mesh_store::{

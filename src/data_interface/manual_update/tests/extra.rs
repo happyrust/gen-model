@@ -128,7 +128,7 @@ mod metadata_gate_caliber_tests {
 
     #[test]
     fn the_public_merge_reads_the_same_switch_as_the_window_planner() {
-        let shell = concat!(include_str!("../../manual_update/rollup.rs"), "\n", include_str!("../../manual_update/types.rs"), "\n", include_str!("../../manual_update.rs"))
+        let shell = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"))
             .split_once("pub fn merge_net_change_details(")
             .expect("merge shell exists")
             .1.split_once("pub fn merge_net_change_details_with(").expect("merge shell boundary").0;

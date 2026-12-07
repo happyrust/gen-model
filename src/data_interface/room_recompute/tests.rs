@@ -804,7 +804,7 @@ fn function_body<'a>(source: &'a str, start: &str) -> &'a str {
 #[test]
 fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_end() {
     let body = function_body(
-        include_str!("../window_root_plan.rs"),
+        include_str!("../../model_domain/window_root_plan.rs"),
         "pub(crate) async fn build_model_update_plan_from_window(",
     );
     assert!(

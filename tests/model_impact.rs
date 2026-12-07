@@ -1,5 +1,5 @@
 use aios_core::pdms_types::{RefU64, RefU64Vec};
-use aios_database::data_interface::model_impact::{gated_children_delta, primary_list_hint};
+use aios_database::model_domain::model_impact::{gated_children_delta, primary_list_hint};
 
 #[test]
 fn core_primary_list_snapshot_drives_the_public_gate() {

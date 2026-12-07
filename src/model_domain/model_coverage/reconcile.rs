@@ -10,7 +10,7 @@ use crate::data_interface::increment_host::{
     BatchIntent, DataPhase, DiscoveredBatch, IncrementHost, RegenRoot, WATCH_CONFIG_KEY,
     WATCH_SWITCH,
 };
-use crate::data_interface::reverse_reference::CatalogueCascadeReportExt;
+use crate::model_domain::reverse_reference::CatalogueCascadeReportExt;
 use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -206,14 +206,14 @@ pub(crate) struct CatalogueReconcile {
     /// 反向引用表可供反查。收不了的窗口也在，带 `error`。
     pub(crate) windows: Vec<crate::e3d_direct::cata_cascade_window::CatalogueWindowReport>,
     /// P3：对上面那些窗口做的反查与排工。`None` = 没有过期库，没跑。
-    pub(crate) cascade: Option<crate::data_interface::reverse_reference::CatalogueCascadeReport>,
+    pub(crate) cascade: Option<crate::model_domain::reverse_reference::CatalogueCascadeReport>,
     /// 监听限定（`watch_dbnums`）之外、库级目录落款却落在旧目录上的设计库，升序（GitHub #67）。
     /// 本进程不为它们收窗 / 反查 / 排工，`stale` 里也没有它们的目录库——这一格只把事实说出来，免得
     /// 「排 RegenRoot 0 根」被当成「没有库落后」。没限定时恒空。
     pub(crate) behind_out_of_scope: Vec<u32>,
     /// A3（2026-09-08）：数据面那一半——已入库依赖行（`pe.dependency = true` 与它们的 `ref_rev`）
     pub(crate) dependency_refresh:
-        crate::data_interface::cata_dependency::CatalogueDependencyRefreshReport,
+        crate::model_domain::cata_dependency::CatalogueDependencyRefreshReport,
 }
 
 impl CatalogueReconcile {
@@ -268,7 +268,7 @@ pub(crate) async fn reconcile_catalogue_versions(
     let _dep_serial = DEPENDENCY_REFRESH_SERIAL.lock().await;
     let watch_policy = increment.watch_policy();
     reconcile.dependency_refresh =
-        crate::data_interface::cata_dependency::refresh_dependency_rows_of_moved_catalogues(
+        crate::model_domain::cata_dependency::refresh_dependency_rows_of_moved_catalogues(
             &project,
             &watch_policy,
         )
@@ -641,14 +641,14 @@ pub struct CatalogueReconcileSnapshot {
     pub catalogue_cascade_degraded: bool,
     pub catalogue_windows: Vec<crate::e3d_direct::cata_cascade_window::CatalogueWindowReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub catalogue_cascade: Option<crate::data_interface::reverse_reference::CatalogueCascadeReport>,
+    pub catalogue_cascade: Option<crate::model_domain::reverse_reference::CatalogueCascadeReport>,
     /// 监听限定（`watch_dbnums`）之外、库级目录落款却落在旧目录上的设计库，升序（GitHub #67）。本进程
     /// 不为它们收窗 / 反查 / 排工，`stale_catalogue_dbnums` 里也没有它们的目录库；要重算得把库加进限定域或
     /// 在不限定的进程里跑。没限定时恒空。
     pub behind_out_of_scope_libraries: Vec<u32>,
     /// A3：数据面那一半——已入库依赖行随目录前移的账（候选 = 全部有 `cata_dependency_state` 行的
     pub catalogue_dependency_refresh:
-        crate::data_interface::cata_dependency::CatalogueDependencyRefreshReport,
+        crate::model_domain::cata_dependency::CatalogueDependencyRefreshReport,
 }
 
 impl CatalogueReconcileSnapshot {
@@ -800,7 +800,7 @@ pub enum CatalogueSweepVerdict {
 }
 
 /// 与上一轮观察相比**前移**或**新出现**的目录库（纯函数）。
-/// 而未知不触发任何工作（与 [`crate::data_interface::model_coverage::stale_catalogue_dbnums`] 同一口径）。
+/// 而未知不触发任何工作（与 [`crate::model_domain::model_coverage::stale_catalogue_dbnums`] 同一口径）。
 pub(crate) fn catalogue_files_advanced<K: Ord + Clone>(
     previous: Option<&BTreeMap<K, u32>>,
     observed: &BTreeMap<K, u32>,
@@ -1057,7 +1057,7 @@ fn the_runtime_catalogue_reconcile_speaks_only_when_it_has_something_to_say() {
                 ),
             ],
             cascade: Some(
-                crate::data_interface::reverse_reference::CatalogueCascadeReport::failed(
+                crate::model_domain::reverse_reference::CatalogueCascadeReport::failed(
                     "open the current MDB".into(),
                 ),
             ),
@@ -1162,10 +1162,10 @@ fn collect_stale_catalogue_windows(
 pub(super) fn split_catalogue_seeds(
     collected: &[StaleCatalogueWindow],
 ) -> (
-    Vec<crate::data_interface::reverse_reference::CatalogueSeed>,
+    Vec<crate::model_domain::reverse_reference::CatalogueSeed>,
     BTreeMap<u32, String>,
 ) {
-    use crate::data_interface::reverse_reference::CatalogueSeed;
+    use crate::model_domain::reverse_reference::CatalogueSeed;
     let mut seeds = Vec::new();
     let mut degraded = BTreeMap::new();
     for item in collected {
@@ -1225,8 +1225,8 @@ pub(super) async fn cascade_stale_catalogue_windows(
     collected: &[StaleCatalogueWindow],
     overrides: &CatalogueFileOverrides,
     members: &BTreeMap<u32, BTreeMap<u32, u32>>,
-) -> Option<crate::data_interface::reverse_reference::CatalogueCascadeReport> {
-    use crate::data_interface::reverse_reference::CatalogueCascadeReport;
+) -> Option<crate::model_domain::reverse_reference::CatalogueCascadeReport> {
+    use crate::model_domain::reverse_reference::CatalogueCascadeReport;
     if collected.is_empty() {
         return None;
     }
@@ -1300,14 +1300,14 @@ pub(super) async fn cascade_stale_catalogue_windows(
     Some(report)
 }
 
-/// 反查本体（阻塞）：MDB 成员 → [`crate::data_interface::reverse_reference::SourceDb`]，
+/// 反查本体（阻塞）：MDB 成员 → [`crate::model_domain::reverse_reference::SourceDb`]，
 fn run_catalogue_cascade(
     service: &crate::fast_model::e3d_model_service::E3dModelService,
     pinned: &BTreeMap<u32, u32>,
-    seeds: &[crate::data_interface::reverse_reference::CatalogueSeed],
+    seeds: &[crate::model_domain::reverse_reference::CatalogueSeed],
     catalogue_files: &CatalogueFileOverrides,
-) -> anyhow::Result<crate::data_interface::reverse_reference::ReverseCascade> {
-    use crate::data_interface::reverse_reference::{
+) -> anyhow::Result<crate::model_domain::reverse_reference::ReverseCascade> {
+    use crate::model_domain::reverse_reference::{
         SourceDb, expand_reverse_cascade, resolve_root_from_set,
     };
     let (pins, _) = crate::fast_model::e3d_model_service::current_mdb_sources()?;
@@ -1331,7 +1331,7 @@ fn run_catalogue_cascade(
             }
         })
         .collect();
-    let unit_types = crate::data_interface::generation_root::configured_delivery_unit_types();
+    let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
     let mut set = None;
     expand_reverse_cascade(&sources, seeds, |dbnum, referrer| {
         if set.is_none() {
@@ -1361,7 +1361,7 @@ struct CatalogueCascadeEnqueue {
 /// 别的模型工作一样，是一个 dbnum 任务的事，不是第二条队列。
 async fn enqueue_catalogue_cascade(
     increment: &IncrementHost,
-    cascade: &crate::data_interface::reverse_reference::ReverseCascade,
+    cascade: &crate::model_domain::reverse_reference::ReverseCascade,
     degraded: &BTreeSet<u32>,
     collected: &[StaleCatalogueWindow],
     libraries: &BTreeMap<u32, BTreeMap<u32, u32>>,
@@ -1426,7 +1426,7 @@ async fn enqueue_catalogue_cascade(
             .await
             .with_context(|| format!("dbnum {dbnum} 取不到文件最新会话，退化库的根排不了"))?;
         let roots =
-            crate::data_interface::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
+            crate::model_domain::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
                 .await
                 .with_context(|| {
                     format!("dbnum {dbnum} 枚举不出 DbSet@{} 的生成根", version.sesno)

@@ -1783,7 +1783,7 @@ pub async fn ensure_cata_refnos_parsed(
 
     // 2. 小闭包 → 行（与三个写入点同一条闭包路，只收 CATA）。
     let seeds: BTreeSet<RefU64> = seeds.iter().copied().collect();
-    let rows = crate::data_interface::cata_dependency::resolve_catalogue_rows_with(&locator, &seeds).await?;
+    let rows = crate::model_domain::cata_dependency::resolve_catalogue_rows_with(&locator, &seeds).await?;
     for (dbnum, elements) in &rows.by_dbnum {
         crate::data_interface::batch_worker::note_dependency_location(
             "dependency_write",
@@ -1797,7 +1797,7 @@ pub async fn ensure_cata_refnos_parsed(
 
     // 3. 落库：目录行只有这一个出口（`Fresh` 命中即零成本；文件前移的先 Replace 刷新）。
     let report =
-        crate::data_interface::cata_dependency::persist_resolved_rows(project, &rows, watch_policy).await?;
+        crate::model_domain::cata_dependency::persist_resolved_rows(project, &rows, watch_policy).await?;
     crate::data_interface::batch_worker::note_dependency_progress(
         "dependency_write",
         None,

@@ -386,7 +386,7 @@ pub(crate) fn members_from_records(
     let present = records
         .iter()
         .map(|record| record.source_refno)
-        .map(|source| crate::data_interface::generation_root::refno_from_e3d(source).refno())
+        .map(|source| crate::model_domain::generation_root::refno_from_e3d(source).refno())
         .collect::<HashSet<_>>();
     let mut unresolved = candidates
         .iter()
@@ -410,7 +410,7 @@ pub(crate) fn members_from_records(
                     Ok(mut some) => edges.append(&mut some),
                     Err(_) => {
                         failed.insert(
-                            crate::data_interface::generation_root::refno_from_e3d(
+                            crate::model_domain::generation_root::refno_from_e3d(
                                 record.source_refno,
                             )
                             .refno(),

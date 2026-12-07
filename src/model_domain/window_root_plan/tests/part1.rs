@@ -14,9 +14,9 @@ fn the_timing_line_names_how_many_members_could_not_be_read() {
 
 #[test]
 fn cable_endpoint_degradation_propagates_to_impact_and_unreadable_members_count() {
-    use crate::data_interface::cable_endpoint::CableEndpointCascade;
-    use crate::data_interface::reverse_reference::{DesignReferenceCascade, SourceDb};
-    use crate::data_interface::structural_connection::StructuralConnectionCascade;
+    use crate::model_domain::cable_endpoint::CableEndpointCascade;
+    use crate::model_domain::reverse_reference::{DesignReferenceCascade, SourceDb};
+    use crate::model_domain::structural_connection::StructuralConnectionCascade;
 
     let clean_design = DesignReferenceCascade::default();
     let mut failed_cable = CableEndpointCascade {
@@ -330,7 +330,7 @@ fn work_items_carry_only_regen_and_delete() {
 /// 「安定」只有一个判据（ADR-079）：S 端根集减去账本里还欠着的根。账本全局，测试用自己的 dbnum。
 #[test]
 fn settled_base_roots_are_the_base_roots_minus_the_ledgers_chasing_roots() {
-    use crate::data_interface::model_root_ledger as ledger;
+    use crate::model_domain::model_root_ledger as ledger;
     let dbnum = 980_001;
     ledger::forget_dbnum(dbnum);
     let roots_s = vec![persisted(1, "BRAN"), persisted(2, "EQUI"), persisted(3, "BRAN"),];
@@ -446,8 +446,8 @@ fn the_window_planner_carries_no_second_collector_arm() {
 
 #[test]
 fn preview_and_execution_share_the_effective_planner_dispatch() {
-    let execution = include_str!("../../increment_pipeline.rs");
-    let preview = include_str!("../../manual_update.rs")
+    let execution = include_str!("../../../data_interface/increment_pipeline.rs");
+    let preview = include_str!("../../../data_interface/manual_update.rs")
         .split_once("async fn preview_one_dbnum(")
         .expect("preview entry exists")
         .1
@@ -544,7 +544,7 @@ fn unchanged_window_carries_unsettled_generation_into_regen() {
 
 #[test]
 fn transform_units_are_a_regen_subset_carrying_their_anchors() {
-    use crate::data_interface::rigid_motion::TransformAnchor;
+    use crate::model_domain::rigid_motion::TransformAnchor;
     let plan = WindowRootPlan {
         regen: vec![root(5, "BRAN", GenerationRootKind::DeliveryUnit), root(8, "EQUI", GenerationRootKind::DeliveryUnit),],
         ..Default::default()
@@ -587,7 +587,7 @@ fn no_model_candidates_follow_the_ledger_dispositions() {
 ///          ZONE 2 ─── EQUI 30（根）─── SUBE 31；EQUI 40（根，S 端有、T 端删了 BOX 41）
 #[test]
 fn no_model_only_roots_need_every_one_of_the_five_conditions() {
-    use crate::data_interface::rigid_motion::{CandidateKind, WindowCandidate};
+    use crate::model_domain::rigid_motion::{CandidateKind, WindowCandidate};
     let candidate =
         |id: u32, kind: CandidateKind, chain_t: &[u32], chain_s: &[u32]| WindowCandidate {
             refno: r(id),
@@ -1151,7 +1151,7 @@ fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() 
     sources.design_reference.enabled = true;
     sources.design_reference.handoff_referrers = vec![support];
     assert_eq!(
-        crate::data_interface::cross_db_handoff::elements_by_dbnum(sources.cross_db_cascade_elements()),
+        crate::model_domain::cross_db_handoff::elements_by_dbnum(sources.cross_db_cascade_elements()),
         BTreeMap::from([(8001, vec![support.to_string()])])
     );
     let foreign_beam = e3d_io::RefNo::new(24385, 99);
@@ -1161,7 +1161,7 @@ fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() 
         kind: e3d_model::ForeignTargetKind::JointBeam,
     });
     assert_eq!(
-        crate::data_interface::cross_db_handoff::elements_by_dbnum(sources.cross_db_cascade_elements()),
+        crate::model_domain::cross_db_handoff::elements_by_dbnum(sources.cross_db_cascade_elements()),
         BTreeMap::from([(8001, vec![support.to_string(), foreign_beam.to_string()])])
     );
     let planner = include_str!("../../window_root_plan.rs").replace("\r\n", "\n");
@@ -1170,7 +1170,7 @@ fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() 
         .expect("planner production half").0;
     assert!(
         planner.contains(
-            "out.cross_db_elements = crate::data_interface::cross_db_handoff::elements_by_dbnum(\n        sources.cross_db_cascade_elements(),\n    );"
+            "out.cross_db_elements = crate::model_domain::cross_db_handoff::elements_by_dbnum(\n        sources.cross_db_cascade_elements(),\n    );"
         ),
         "规划器把三条级联的跨库元素原样放进计划"
     );
@@ -1196,22 +1196,22 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
         .split_once("\n#[cfg(test)]\nmod tests")
         .expect("planner production half").0;
     let hints = concat!(
-        include_str!("../../manual_update/rollup.rs"),
+        include_str!("../../../data_interface/manual_update/rollup.rs"),
         "\n",
-        include_str!("../../manual_update/types.rs"),
+        include_str!("../../../data_interface/manual_update/types.rs"),
         "\n",
-        include_str!("../../manual_update.rs"),
+        include_str!("../../../data_interface/manual_update.rs"),
     )
     .replace("\r\n", "\n");
     let hints = hints
         .split_once("\n#[cfg(test)]\nmod ")
         .expect("manual_update production half").0;
     let worker = [
-        include_str!("../../batch_worker/task_context.rs"),
-        include_str!("../../increment_host.rs"),
+        include_str!("../../../data_interface/batch_worker/task_context.rs"),
+        include_str!("../../../data_interface/increment_host.rs"),
         include_str!("../../../../crates/aios-increment/src/failure.rs"),
-        include_str!("../../batch_worker/runner.rs"),
-        include_str!("../../batch_worker.rs"),
+        include_str!("../../../data_interface/batch_worker/runner.rs"),
+        include_str!("../../../data_interface/batch_worker.rs"),
     ]
     .into_iter()
     .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))
@@ -1336,7 +1336,7 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
 /// [`anchor_noun_exclusion`] 给 `Err`，原因带 `placement-derived`；三种形状（锚点即根 `HRPOST`、
 #[test]
 fn a_placement_derived_anchor_never_qualifies_for_rigid_motion() {
-    use crate::data_interface::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
+    use crate::model_domain::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
     let refno = RefNo::new(24384, 7);
     for noun in ["HRPOST", "DOOR", "CTSUPP", "hrpost", " door "] {
         let reason = anchor_noun_exclusion(refno, noun).expect_err(noun);
@@ -1408,7 +1408,7 @@ fn a_placement_derived_anchor_never_qualifies_for_rigid_motion() {
 /// 必须被 `anchor_noun_exclusion` 拒绝、不得走刚体便宜路；非 P23 正向对照 `HANDRA` 照旧放行。
 #[test]
 fn evalat_force_rebuild_nouns_never_qualify_for_rigid_motion_while_handra_passes() {
-    use crate::data_interface::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
+    use crate::model_domain::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
     let refno = RefNo::new(24384, 9);
     for noun in EVALAT_FORCE_REBUILD_NOUNS {
         let reason = anchor_noun_exclusion(refno, noun).expect_err(noun);
@@ -1482,7 +1482,7 @@ fn evalat_force_rebuild_nouns_never_qualify_for_rigid_motion_while_handra_passes
 /// regen、原因原样进 `rejected`；同一批里 BOX 在 EQUI 下（单元在纯容器下）照旧走便宜路。
 #[test]
 fn a_consumed_member_anchor_regenerates_its_owner_unit() {
-    use crate::data_interface::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
+    use crate::model_domain::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
     // 先核 category 的口径，别按想象写：FIXING 是单元、TMPL 是图元容器、负体 / 开孔不是单元。
     assert!(e3d_model::category::is_model_unit("FIXING"));
     assert!(!e3d_model::category::is_model_unit("TMPL"));
@@ -1594,7 +1594,7 @@ fn a_consumed_member_anchor_regenerates_its_owner_unit() {
 /// BOX 在 EQUI / SUBE 下、TMPL 在 ZONE 下同样放行。
 #[test]
 fn a_pure_container_anchor_still_qualifies() {
-    use crate::data_interface::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
+    use crate::model_domain::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
     let refno = RefNo::new(24384, 7);
     for (noun, chain) in [
         ("ZONE", vec![(2, "SITE")]),
@@ -1990,8 +1990,8 @@ fn effective_increment_planner_has_no_legacy_read_route() {
 
 #[test]
 fn derived_stale_unreadable_degrades_window_impact() {
-    use crate::data_interface::cable_endpoint::CableEndpointCascade;
-    use crate::data_interface::reverse_reference::DesignReferenceCascade;
+    use crate::model_domain::cable_endpoint::CableEndpointCascade;
+    use crate::model_domain::reverse_reference::DesignReferenceCascade;
 
     let design = DesignReferenceCascade::default();
     let cable = CableEndpointCascade::default();
@@ -2107,8 +2107,8 @@ fn reconcile_uncovered_removed_units_protects_live_roots_degrades_unknown_and_cl
 
 #[test]
 fn unreadable_plan_notes_degrade_impact_while_foreign_and_cycle_notes_do_not() {
-    use crate::data_interface::cable_endpoint::CableEndpointCascade;
-    use crate::data_interface::reverse_reference::DesignReferenceCascade;
+    use crate::model_domain::cable_endpoint::CableEndpointCascade;
+    use crate::model_domain::reverse_reference::DesignReferenceCascade;
 
     for readable_fail in [
         "反向关节级联读挂，关节可能停在旧几何：io",
@@ -2224,7 +2224,7 @@ fn plan_degraded_from_unknown_ancestry_blocks_rigid_motion_and_transform_units()
         duplicate_coverage_elements: 0,
         structural_connection: Default::default(),
         cable_endpoint: Default::default(),
-        design_reference: crate::data_interface::reverse_reference::DesignReferenceCascade {
+        design_reference: crate::model_domain::reverse_reference::DesignReferenceCascade {
             enabled: true,
             ..Default::default()
         },

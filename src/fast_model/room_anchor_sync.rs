@@ -725,7 +725,7 @@ mod tests {
     #[tokio::test]
     async fn anchor_sync_and_targeted_room_recompute_match_full_rebuild_after_panel_move_and_room_removal()
      {
-        use crate::data_interface::generation_root::{refno_from_e3d, refno_to_e3d};
+        use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
         use crate::fast_model::model_db_adapter::{
             PersistMedium, PersistTarget, persist_roots_batched,
         };

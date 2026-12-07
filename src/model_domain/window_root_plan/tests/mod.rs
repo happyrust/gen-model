@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) use crate::data_interface::generation_root::GenerationRootKind;
+pub(super) use crate::model_domain::generation_root::GenerationRootKind;
 
 pub(super) use aios_core::RefU64;
 

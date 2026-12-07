@@ -27,17 +27,17 @@ use crate::data_interface::increment_manager::{
     INGEST_MAX_DEPTH, ScanGate, duplicate_dbnums, in_scope_with, is_candidate_db_file,
 };
 use crate::data_interface::increment_pipeline::IncrementPipeline;
-use crate::data_interface::model_impact::{
+use crate::model_domain::model_impact::{
     AttributeEffect, OperationImpact, attribute_is_reference, classify_attribute_effect,
     classify_operation_impact, owner_change,
 };
-use crate::data_interface::model_type_scope;
-use crate::data_interface::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
+use crate::model_domain::model_type_scope;
+use crate::model_domain::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
 use crate::data_interface::node_generate_ingest::{
     NodeEnqueueLedger, NodeEnqueueOutcome, Reason as IngestReason,
 };
 use crate::e3d_direct::project_paths::resolve_project_root;
-use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
+use crate::model_domain::rigid_motion::{TransformAnchorWire, TransformUnit};
 use crate::store_ops::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
@@ -579,7 +579,7 @@ pub struct ResolvedUnit {
     pub root: RefnoEnum,
     pub noun: String,
     pub name: String,
-    pub kind: crate::data_interface::generation_root::GenerationRootKind,
+    pub kind: crate::model_domain::generation_root::GenerationRootKind,
 }
 
 /// Resolve the minimal delivery unit of one change in one state.
@@ -591,12 +591,12 @@ pub fn resolve_change_unit(
     unit_types: &[String],
     post: bool,
 ) -> Option<ResolvedUnit> {
-    crate::data_interface::generation_root::resolve_element_generation_root(
+    crate::model_domain::generation_root::resolve_element_generation_root(
         refno,
         unit_types,
         |candidate| {
             snap.node(candidate, post).map(|node| {
-                crate::data_interface::generation_root::GenerationNode {
+                crate::model_domain::generation_root::GenerationNode {
                     owner: node.owner,
                     noun: node.noun.clone(),
                     name: node.name.clone(),
@@ -617,7 +617,7 @@ pub(crate) fn direct_root_allowed(
     change: &NetChangeDetail,
     unit: &ResolvedUnit,
 ) -> bool {
-    use crate::data_interface::generation_root::GenerationRootKind;
+    use crate::model_domain::generation_root::GenerationRootKind;
 
     // A changed catalogue/spec normal root is only an intermediate when it has
     // itself. Ordinary normal-granularity design roots still run directly.
@@ -702,7 +702,7 @@ pub(crate) fn value_ref_targets(value: &NamedAttrValue) -> Vec<RefnoEnum> {
 /// 建边资格：该属性携带的 element 引用是否写入反向索引。
 pub(crate) fn reference_edge_eligible(name: &str) -> bool {
     if attribute_is_reference(name) {
-        return crate::data_interface::model_impact::normalize_attribute_name(name) != "OWNER";
+        return crate::model_domain::model_impact::normalize_attribute_name(name) != "OWNER";
     }
     classify_attribute_effect(name) == AttributeEffect::DependencyCascade
 }
@@ -1503,7 +1503,7 @@ pub fn build_unit_rollup(
                 {
                     Some(unit)
                         if unit.kind
-                            == crate::data_interface::generation_root::GenerationRootKind::DeliveryUnit =>
+                            == crate::model_domain::generation_root::GenerationRootKind::DeliveryUnit =>
                     {
                         // 命中交付单元：整单重生成，止步（不再穿过它继续上溯）。
                         touch_unit(&mut units, &unit, true, |u| u.cascaded += 1);
@@ -1801,8 +1801,8 @@ pub(crate) async fn load_referrer_dbnums_on(
 pub(crate) async fn expand_live_reverse_cascade(
     env: TaskEnv<'_>,
     seed: RefnoEnum,
-) -> anyhow::Result<Vec<crate::data_interface::generation_root::GenerationRoot>> {
-    use crate::data_interface::generation_root::{
+) -> anyhow::Result<Vec<crate::model_domain::generation_root::GenerationRoot>> {
+    use crate::model_domain::generation_root::{
         GenerationNode, configured_delivery_unit_types, resolve_element_generation_root,
     };
 

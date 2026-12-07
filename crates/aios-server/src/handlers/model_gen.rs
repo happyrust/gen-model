@@ -61,7 +61,7 @@ pub async fn model_delete_subtree(
     .await
     {
         Ok(dbnum) => Some(
-            aios_database::data_interface::model_read_route::route_for(dbnum)
+            aios_database::model_domain::model_read_route::route_for(dbnum)
                 .await
                 .map_err(ApiError::from_domain)?,
         ),
@@ -89,7 +89,7 @@ pub async fn model_delete_subtree(
         let tree = direct_tree.get().await?;
         let lookup = tree.clone();
         let root = refno.refno();
-        let unit_types = aios_database::data_interface::generation_root::configured_delivery_unit_types();
+        let unit_types = aios_database::model_domain::generation_root::configured_delivery_unit_types();
         let roots = tokio::task::spawn_blocking(move || {
             tree.generation_roots_in_subtree(root, &unit_types)
         })
@@ -97,12 +97,12 @@ pub async fn model_delete_subtree(
         .map_err(|error| anyhow::anyhow!("direct generation-root task failed: {error}"))??;
         let purge = mgr.clear_model_scope(refno, &roots, geometry).await?;
         // 清理模型 = 这片范围不要模型：它覆盖的强制重生成留痕一并撤掉，启动续跑别把它生成回来。
-        aios_database::data_interface::model_scope_regen::discard_covered_by(refno, lookup).await;
+        aios_database::model_domain::model_scope_regen::discard_covered_by(refno, lookup).await;
         anyhow::Ok(purge)
     };
     let purge = match memory_only_dbnum {
         Some(dbnum) => {
-            aios_database::data_interface::model_read_route::scope_memory_only(dbnum, clear).await
+            aios_database::model_domain::model_read_route::scope_memory_only(dbnum, clear).await
         }
         None => clear.await,
     }
@@ -257,7 +257,7 @@ pub async fn model_generate(
     .await
     {
         Ok(dbnum) => Some(
-            aios_database::data_interface::model_read_route::route_for(dbnum)
+            aios_database::model_domain::model_read_route::route_for(dbnum)
                 .await
                 .map_err(ApiError::from_domain)?,
         ),
@@ -299,7 +299,7 @@ pub async fn model_generate(
             let tree = direct_tree.get().await?;
             let root = refno.refno();
             let unit_types =
-                aios_database::data_interface::generation_root::configured_delivery_unit_types();
+                aios_database::model_domain::generation_root::configured_delivery_unit_types();
             let roots = tokio::task::spawn_blocking(move || {
                 tree.generation_roots_in_subtree(root, &unit_types)
             })
@@ -314,7 +314,7 @@ pub async fn model_generate(
         };
         let result = match memory_only_dbnum {
             Some(dbnum) => {
-                aios_database::data_interface::model_read_route::scope_memory_only(dbnum, generate).await
+                aios_database::model_domain::model_read_route::scope_memory_only(dbnum, generate).await
             }
             None => generate.await,
         };
@@ -463,9 +463,9 @@ pub(crate) fn publication_state_of(generation_root: &str, model_available: bool)
         Some((receipt, acked))
     });
     let ledger = parsed.and_then(|root| {
-        aios_database::data_interface::model_root_ledger::entry(
+        aios_database::model_domain::model_root_ledger::entry(
             root.dbno(),
-            aios_database::data_interface::generation_root::refno_from_e3d(root),
+            aios_database::model_domain::generation_root::refno_from_e3d(root),
         )
     });
     let fallback = if model_available { "ready" } else { "empty" };
@@ -538,7 +538,7 @@ pub(crate) async fn requested_is_group(state: &AppState, refno: RefU64) -> bool 
     };
     tokio::task::spawn_blocking(move || {
         tree.noun_of(refno)
-            .is_ok_and(|noun| aios_database::data_interface::group_membership::is_group_noun(&noun))
+            .is_ok_and(|noun| aios_database::model_domain::group_membership::is_group_noun(&noun))
     })
     .await
     .unwrap_or(false)
@@ -549,7 +549,7 @@ pub(crate) async fn generate_group_scope(
     state: &AppState,
     refno: RefnoEnum,
 ) -> Result<serde_json::Value, ApiError> {
-    use aios_database::data_interface::generation_root::GenerationRoot;
+    use aios_database::model_domain::generation_root::GenerationRoot;
     use aios_database::data_interface::on_demand_model::{ScopeRootFailure, root_failure_is_retryable};
 
     let requested = refno.to_pdms_str();
@@ -562,7 +562,7 @@ pub(crate) async fn generate_group_scope(
     let (noun, scope, batches, unrouted) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let unit_types =
-                aios_database::data_interface::generation_root::configured_delivery_unit_types();
+                aios_database::model_domain::generation_root::configured_delivery_unit_types();
             let noun = tree.noun_of(group)?;
             let scope = tree
                 .group_generation_scope(group, &unit_types)?
@@ -602,7 +602,7 @@ pub(crate) async fn generate_group_scope(
     }
     let mut routed = Vec::with_capacity(batches.len());
     for (dbnum, batch_roots) in batches {
-        let route = aios_database::data_interface::model_read_route::route_for(dbnum)
+        let route = aios_database::model_domain::model_read_route::route_for(dbnum)
             .await
             .map_err(ApiError::from_domain)?;
         if !route.is_database()
@@ -638,7 +638,7 @@ pub(crate) async fn generate_group_scope(
                 outcomes.push(if route.is_database() {
                     generate.await
                 } else {
-                    aios_database::data_interface::model_read_route::scope_memory_only(
+                    aios_database::model_domain::model_read_route::scope_memory_only(
                         route.dbnum,
                         generate,
                     )
@@ -739,8 +739,8 @@ pub(crate) struct GroupGenerateTally {
 
 /// 分组 generate 回执 `routes` 里的一批：这批生成根所属的库、它的读写路由与来源。
 pub(crate) fn group_route_entry(
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
-    batch_roots: &[aios_database::data_interface::generation_root::GenerationRoot],
+    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
+    batch_roots: &[aios_database::model_domain::generation_root::GenerationRoot],
 ) -> Value {
     json!({
         "dbnum": route.dbnum,
@@ -761,8 +761,8 @@ pub(crate) fn group_generate_receipt(
     scope: &aios_database::e3d_direct::direct_tree::GroupGenerationScope,
     tally: GroupGenerateTally,
     routed: &[(
-        aios_database::data_interface::model_read_route::ModelReadRoute,
-        Vec<aios_database::data_interface::generation_root::GenerationRoot>,
+        aios_database::model_domain::model_read_route::ModelReadRoute,
+        Vec<aios_database::model_domain::generation_root::GenerationRoot>,
     )],
     routes: Vec<Value>,
 ) -> Result<serde_json::Value, ApiError> {
@@ -887,7 +887,7 @@ pub async fn dbnum_model_rebuild(
     Json(identity): Json<ProjectReq>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let identity = resolve_identity(&state, &identity)?;
-    let route = aios_database::data_interface::model_read_route::route_for(dbnum)
+    let route = aios_database::model_domain::model_read_route::route_for(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
     let body = if route.is_database() {
@@ -927,7 +927,7 @@ pub async fn dbnum_model_ensure(
     Json(identity): Json<ProjectReq>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let identity = resolve_identity(&state, &identity)?;
-    let route = aios_database::data_interface::model_read_route::route_for(dbnum)
+    let route = aios_database::model_domain::model_read_route::route_for(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
     if route.is_database() {
@@ -1008,7 +1008,7 @@ pub async fn dbnum_model_roots(
             .map(|root| root.generation_root.clone())
             .collect::<Vec<_>>();
         Some(
-            aios_database::data_interface::model_coverage::generation_roots_cache_current(&refnos)
+            aios_database::model_domain::model_coverage::generation_roots_cache_current(&refnos)
                 .await
                 .map_err(ApiError::from_domain)?,
         )

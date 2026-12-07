@@ -11,7 +11,6 @@ use aios_database::e3d_direct::ele_ops::{
     ChildrenDelta, EleOperationData, EleOperationDetail, ModifiedElement, classify_children_delta,
 };
 use aios_database::data_interface::{
-    generation_root::{ GenerationRoot, GenerationRootKind, resolve_delivery_unit_types, },
     increment_host::{
         BatchIntent, BatchState, DataBatch, DataPhase, Enqueued, queue as batch_queue,
     },
@@ -20,6 +19,9 @@ use aios_database::data_interface::{
         merge_net_change_details_with, propagate_deletes_to_descendants, under_xgeometry,
         xgeometry_gates,
     },
+};
+use aios_database::model_domain::{
+    generation_root::{ GenerationRoot, GenerationRootKind, resolve_delivery_unit_types, },
     model_impact::{
         AttributeEffect, ChangeBucket, NoModelTier, OperationImpact, attribute_is_cache_stamp,
         attribute_is_curated_metadata, attribute_is_group_member_pointer,

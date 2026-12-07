@@ -480,7 +480,7 @@ pub async fn rollback_to_watermark(
 
     // 进程内那一半（§4.3-7）：镜像格作废（下一次读回填）、空间树置脏，启动判据落到指针重建；
     crate::store_ops::dbnum_state::invalidate_mirrored(dbnum);
-    crate::data_interface::model_root_ledger::forget_dbnum(dbnum);
+    crate::model_domain::model_root_ledger::forget_dbnum(dbnum);
     crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
 
     Ok(RollbackReport {
@@ -796,9 +796,9 @@ pub async fn delete_dbnum_fast(dbnum: u32) -> anyhow::Result<FastDeleteDbnumResu
     result.model_residue_rows = wipe_model_residue_after_delete_on(&SUL_DB, dbnum).await?;
     crate::data_interface::projection_removal::clear_dbnum(dbnum, false)?;
     // 生成根账本这一页随库一起没了（ADR-079）：库里没有逐根的行，进程里也不该再记着它们。
-    crate::data_interface::model_root_ledger::forget_dbnum(dbnum);
-    crate::data_interface::cata_dependency::forget_persisted_catalogue_rows(
-        crate::data_interface::cata_dependency::ForgetScope::Everything,
+    crate::model_domain::model_root_ledger::forget_dbnum(dbnum);
+    crate::model_domain::cata_dependency::forget_persisted_catalogue_rows(
+        crate::model_domain::cata_dependency::ForgetScope::Everything,
     );
     Ok(result)
 }
@@ -821,8 +821,8 @@ pub(crate) async fn wipe_dbnum_for_reinit_on(
     let result = wipe_dbnum_rows_guarded_on(db, dbnum, WatermarkDisposal::ResetForReinit).await?;
     // 进程内模型面与整库模型清理同一串。目录 memo 是数据面，只有整库重建才作废。
     forget_dbnum_model_in_process(dbnum, false)?;
-    crate::data_interface::cata_dependency::forget_persisted_catalogue_rows(
-        crate::data_interface::cata_dependency::ForgetScope::Everything,
+    crate::model_domain::cata_dependency::forget_persisted_catalogue_rows(
+        crate::model_domain::cata_dependency::ForgetScope::Everything,
     );
     Ok(result)
 }
@@ -831,11 +831,11 @@ pub(crate) async fn wipe_dbnum_for_reinit_on(
 /// 不动）、生成根账本、空间树，并把读路由翻到内存。整库重建与整库模型清理共用；**不**动目录 memo
 fn forget_dbnum_model_in_process(dbnum: u32, spool_tombstones: bool) -> anyhow::Result<()> {
     crate::data_interface::projection_removal::clear_dbnum(dbnum, spool_tombstones)?;
-    crate::data_interface::model_root_ledger::forget_dbnum(dbnum);
+    crate::model_domain::model_root_ledger::forget_dbnum(dbnum);
     crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
-    crate::data_interface::model_read_route::announce_source_changed(
+    crate::model_domain::model_read_route::announce_source_changed(
         dbnum,
-        crate::data_interface::model_read_route::ModelReadSource::Memory,
+        crate::model_domain::model_read_route::ModelReadSource::Memory,
     );
     Ok(())
 }
@@ -886,8 +886,8 @@ pub(crate) async fn wipe_dbnum_for_upgrade_on(
     let keys = mesh_purge::dbnum_mesh_ids_on(db, dbnum).await?;
     let mut result = wipe_dbnum_rows_on(db, dbnum, WatermarkDisposal::ResetForReinit).await?;
     forget_dbnum_model_in_process(dbnum, false)?;
-    crate::data_interface::cata_dependency::forget_persisted_catalogue_rows(
-        crate::data_interface::cata_dependency::ForgetScope::Everything,
+    crate::model_domain::cata_dependency::forget_persisted_catalogue_rows(
+        crate::model_domain::cata_dependency::ForgetScope::Everything,
     );
     drop(state_guard);
     drop(commit_guard);
@@ -937,8 +937,8 @@ pub async fn wipe_shared_parse_rows_for_upgrade() -> anyhow::Result<SharedParseW
         .await;
     let dbnums = catalogue_dbnums_for_upgrade().await?;
     let report = wipe_shared_parse_rows_on(&SUL_DB, &dbnums).await?;
-    crate::data_interface::cata_dependency::forget_persisted_catalogue_rows(
-        crate::data_interface::cata_dependency::ForgetScope::Everything,
+    crate::model_domain::cata_dependency::forget_persisted_catalogue_rows(
+        crate::model_domain::cata_dependency::ForgetScope::Everything,
     );
     Ok(report)
 }
@@ -1182,13 +1182,13 @@ impl ModelFaceDatabase {
 /// 外部那台库。这种库没有已收尾的快照——库里的模型行只可能是残留（[`model_face_scope_on`]）。内嵌 kv-mem 下
 /// 按需生成不经写后台、不落这些行，不算。
 fn holds_unbaselined_model_rows(
-    route: &crate::data_interface::model_read_route::ModelReadRoute,
+    route: &crate::model_domain::model_read_route::ModelReadRoute,
     store_is_durable: bool,
 ) -> bool {
     store_is_durable
         && route.reason
             == Some(
-                crate::data_interface::model_read_route::MemoryReason::DataWatermarkUnestablished,
+                crate::model_domain::model_read_route::MemoryReason::DataWatermarkUnestablished,
             )
 }
 
@@ -1224,7 +1224,7 @@ pub async fn wipe_dbnum_model_face(
         .write()
         .await;
     let started = Instant::now();
-    let route = crate::data_interface::model_read_route::route_for(dbnum).await?;
+    let route = crate::model_domain::model_read_route::route_for(dbnum).await?;
     let database = if route.is_database() {
         ModelFaceDatabase::ModelFace
     } else if holds_unbaselined_model_rows(&route, crate::options::store_mode().is_durable()) {
@@ -2803,7 +2803,7 @@ mod tests {
 
         wipe_dbnum_model_face_on(&db, 8000).await.unwrap();
 
-        let route = crate::data_interface::model_read_route::route(
+        let route = crate::model_domain::model_read_route::route(
             8000,
             crate::options::DataFace::Ingest,
             4,
@@ -3449,7 +3449,7 @@ mod tests {
     /// 其余几档与读透、以及内嵌 kv-mem 一律不动库。
     #[test]
     fn only_an_unbaselined_library_on_the_external_store_has_residue_to_wipe() {
-        use crate::data_interface::model_read_route::route;
+        use crate::model_domain::model_read_route::route;
         use crate::options::DataFace;
         let unbaselined = route(7997, DataFace::Ingest, 0, 0, false);
         assert!(holds_unbaselined_model_rows(&unbaselined, true));
@@ -3673,7 +3673,7 @@ mod tests {
         use crate::data_interface::dbnum_initialize::{
             baseline_counts_on, two_databases_sharing_a_dbnum,
         };
-        let _memo = crate::data_interface::cata_dependency::memo_test_guard();
+        let _memo = crate::model_domain::cata_dependency::memo_test_guard();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

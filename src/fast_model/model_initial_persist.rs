@@ -8,7 +8,7 @@ use aios_core::RefnoEnum;
 use aios_core::accel_tree::acceleration_tree::RStarBoundingBox;
 use e3d_io::refno::RefNo;
 
-use crate::data_interface::generation_root::refno_from_e3d;
+use crate::model_domain::generation_root::refno_from_e3d;
 use crate::fast_model::model_db_adapter::{
     PUBLICATION_STATEMENT_HARD_CAP, WriteMode, publication_transaction, render_records,
 };

@@ -12,7 +12,7 @@ pub use aios_increment::consistency::{
 };
 
 use crate::store_ops::dbnum_state::DbnumState;
-use crate::data_interface::model_root_ledger::LedgerCensus;
+use crate::model_domain::model_root_ledger::LedgerCensus;
 use crate::options::DataFace;
 
 impl From<LedgerCensus> for RootCensus {
@@ -96,7 +96,7 @@ async fn watermark_states(db: &Surreal<Any>) -> anyhow::Result<BTreeMap<u32, Dbn
 
 async fn states_and_census(db: &Surreal<Any>) -> anyhow::Result<CensusSnapshot> {
     let states = watermark_states(db).await?;
-    let census = crate::data_interface::model_root_ledger::census_all()
+    let census = crate::model_domain::model_root_ledger::census_all()
         .into_iter()
         .map(|(dbnum, census)| (dbnum, RootCensus::from(census)))
         .collect();
@@ -177,7 +177,7 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_census_separates_abandoned_roots_but_keeps_strict_verdict_lagging() {
-        use crate::data_interface::model_root_ledger as ledger;
+        use crate::model_domain::model_root_ledger as ledger;
         use aios_core::RefU64;
         use surrealdb::engine::any::connect;
         const A: u32 = 993_000;
@@ -235,7 +235,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_summary_ignores_non_model_databases() {
-        use crate::data_interface::model_root_ledger as ledger;
+        use crate::model_domain::model_root_ledger as ledger;
         use surrealdb::engine::any::connect;
         const DESI: u32 = 993_010;
         const DICT: u32 = 993_011;

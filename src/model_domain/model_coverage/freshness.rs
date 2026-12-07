@@ -68,7 +68,7 @@ pub(crate) struct LibraryCredential {
 ///   生成的根走这一半（它照的目录版本由投影回执那一半核，`on_demand_model::memory_root_current`）；
 pub(crate) fn root_credential_covers(
     library: Option<&LibraryCredential>,
-    ledger_entry: Option<&crate::data_interface::model_root_ledger::RootEntry>,
+    ledger_entry: Option<&crate::model_domain::model_root_ledger::RootEntry>,
     required_sesno: i32,
     catalogue_latest: impl Fn(u32) -> Option<u32>,
 ) -> bool {
@@ -149,7 +149,7 @@ pub async fn generation_roots_cache_current(
         versions,
         &libraries,
         |dbnum| catalogue_latest.get(&dbnum).copied().flatten(),
-        |dbnum, root| crate::data_interface::model_root_ledger::entry(dbnum, root),
+        |dbnum, root| crate::model_domain::model_root_ledger::entry(dbnum, root),
         durable_fallback_allowed,
         |roots| async move { durable_roots_model_sesnos(&roots).await },
     )
@@ -167,14 +167,14 @@ pub(super) async fn judge_generation_roots_cache_current_with<L, E, F, Fut>(
 ) -> HashSet<String>
 where
     L: Fn(u32) -> Option<u32>,
-    E: FnMut(u32, RefnoEnum) -> Option<crate::data_interface::model_root_ledger::RootEntry>,
+    E: FnMut(u32, RefnoEnum) -> Option<crate::model_domain::model_root_ledger::RootEntry>,
     F: FnOnce(Vec<RefnoEnum>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<HashMap<RefnoEnum, i64>>>,
 {
     let mut current: HashSet<String> = HashSet::new();
     let mut uncovered: Vec<(String, RefnoEnum, i32)> = Vec::new();
     for (root_refno, dbnum, required_sesno) in versions {
-        let parsed_root = crate::data_interface::model_root_ledger::parse_root(&root_refno);
+        let parsed_root = crate::model_domain::model_root_ledger::parse_root(&root_refno);
         let entry = parsed_root.and_then(|root| ledger_entry(dbnum, root));
         if root_credential_covers(
             libraries.get(&dbnum).and_then(Option::as_ref),
@@ -228,7 +228,7 @@ where
 /// 在基线未落按需全量重算下不存在，而在已初始化库下已有 `dbnum_watermark.model_sesno` 兜底。
 /// 注意 SurrealDB 2.1 对 `GROUP ALL` 不会因 `SELECT VALUE` 解包对象，故用显式别名 `AS s` 解出。
 pub(crate) fn durable_root_min_sesno_queries(root: RefnoEnum) -> [String; 4] {
-    let e3d_root = crate::data_interface::generation_root::refno_to_e3d(root);
+    let e3d_root = crate::model_domain::generation_root::refno_to_e3d(root);
     let packed = crate::fast_model::model_memory_store::packed_refno(e3d_root);
     let owner = root.to_pe_key();
     [
@@ -384,7 +384,7 @@ pub async fn model_coverage_current(dbnum: u32) -> anyhow::Result<bool> {
     let covered = library_coverage_on(&SUL_DB, dbnum)
         .await?
         .is_some_and(|sesno| sesno >= target.sesno as i32);
-    let chasing = crate::data_interface::model_root_ledger::census(dbnum).chasing;
+    let chasing = crate::model_domain::model_root_ledger::census(dbnum).chasing;
     Ok(covered && chasing == 0)
 }
 
@@ -486,7 +486,7 @@ mod tests {
 
     #[test]
     fn a_root_is_current_when_the_library_promise_or_its_own_ledger_entry_covers_the_file() {
-        use crate::data_interface::model_root_ledger::{RootEntry, RootOutcome};
+        use crate::model_domain::model_root_ledger::{RootEntry, RootOutcome};
         let stamp = |dbnum: u32, session: u32| CatalogueStamp {
             dbnum: Some(dbnum),
             session: Some(session),

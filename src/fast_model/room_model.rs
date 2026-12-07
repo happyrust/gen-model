@@ -718,7 +718,7 @@ pub(crate) trait RoomInput {
 
 impl RoomInput for crate::fast_model::model_memory_store::ProjectedGeometry {
     fn element(&self) -> RefnoEnum {
-        crate::data_interface::generation_root::refno_from_e3d(self.source_refno)
+        crate::model_domain::generation_root::refno_from_e3d(self.source_refno)
     }
 
     fn label(&self) -> String {
@@ -1296,7 +1296,7 @@ mod memory_calculation_tests {
         );
         for record in &records {
             let element =
-                crate::data_interface::generation_root::refno_from_e3d(record.source_refno);
+                crate::model_domain::generation_root::refno_from_e3d(record.source_refno);
             assert!(
                 sql.contains(&format!(
                     "DELETE {}<-room_relate WHERE in NOT IN {ROOM_PROTECTED_PANELS_VAR};\n",

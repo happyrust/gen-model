@@ -22,9 +22,11 @@ use aios_core::{NamedAttrValue, RefnoEnum, SUL_DB};
 use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 use aios_database::store_ops::embedded_surql::{define_embedded_functions_on, missing_embedded_functions_on};
 use aios_database::data_interface::{
-    generation_root::{GenerationRoot, GenerationRootKind, resolve_delivery_unit_types},
     helper::{delete_inst_relate_cascade, delete_inst_relate_subtree},
     manual_update::{ OwnerNode, OwnershipSnapshot, build_unit_rollup, merge_net_change_details_with, },
+};
+use aios_database::model_domain::{
+    generation_root::{GenerationRoot, GenerationRootKind, resolve_delivery_unit_types},
     model_impact::{classify_operation_effects, raw_dchc_code},
     model_update_plan::ModelWorkAction,
     window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots},

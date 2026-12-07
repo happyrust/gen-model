@@ -18,7 +18,7 @@ use crate::data_interface::manual_update::{
     ManualUpdateStatus, ModelUnitResult, UnitGenStatus, UnitKind, UnitTask,
     aggregate_manual_status, include_model_side_effect_failure, merge_unit_worklist,
 };
-use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
+use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::data_interface::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::data_interface::tidb_manager::AiosDBManager;
 

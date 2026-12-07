@@ -26,7 +26,7 @@ use crate::data_interface::manual_update::{
     ManualUpdateStatus, ModelUnitResult, UnitGenStatus, UnitKind, UnitTask,
     aggregate_manual_status, include_model_side_effect_failure, merge_unit_worklist,
 };
-use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
+use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::data_interface::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::data_interface::tidb_manager::AiosDBManager;
 
@@ -468,7 +468,7 @@ pub(crate) async fn execute_frozen_batch(
             result.batch.as_ref(),
             &result.units,
         )
-        && let Err(error) = crate::data_interface::cross_db_handoff::clear_pending_up_to_on(
+        && let Err(error) = crate::model_domain::cross_db_handoff::clear_pending_up_to_on(
             env.db,
             job.dbnum,
             consumed_generation,
@@ -502,8 +502,8 @@ fn handoff_units_settled_for_clear(
         && !units.is_empty()
         && units.iter().all(|unit| {
             unit.status == UnitGenStatus::Generated
-                || crate::data_interface::model_root_ledger::parse_root(&unit.root_refno)
-                    .and_then(|root| crate::data_interface::model_root_ledger::entry(unit.dbnum, root))
+                || crate::model_domain::model_root_ledger::parse_root(&unit.root_refno)
+                    .and_then(|root| crate::model_domain::model_root_ledger::entry(unit.dbnum, root))
                     .is_some_and(|entry| entry.is_refused())
         })
 }
@@ -591,7 +591,7 @@ pub(crate) async fn snapshot_rooms_after(env: TaskEnv<'_>, units: &mut [ModelUni
     }
     let started = Instant::now();
     // 门与「前」快照同一套判据（同一批任务必须用同一份形态）：空表 / 根数上限 / 房间归属开关 /
-    let gated = crate::data_interface::unit_room_snapshot::gate_skips(
+    let gated = crate::model_domain::unit_room_snapshot::gate_skips(
         &roots,
         crate::options::room_membership(),
         env.data_face,
@@ -599,7 +599,7 @@ pub(crate) async fn snapshot_rooms_after(env: TaskEnv<'_>, units: &mut [ModelUni
     let rooms_after = if gated {
         std::collections::HashMap::new()
     } else {
-        match crate::data_interface::unit_room_snapshot::snapshot_on(env.db, &roots).await {
+        match crate::model_domain::unit_room_snapshot::snapshot_on(env.db, &roots).await {
             Ok(map) => map,
             Err(error) => {
                 log::warn!("单元房间快照读失败，回执里不带房间前后: {error:#}");
@@ -812,7 +812,7 @@ pub(crate) async fn abandon_undurable_roots(
 
 /// 本任务里失败、记完账是「已放弃」的根（ISSUE-029 判死），把它还留在库里与投影里的旧模型撤掉。
 pub(crate) async fn retire_newly_abandoned_roots(mgr: &AiosDBManager, result: &mut DataBatchTaskResult) {
-    use crate::data_interface::model_root_ledger as ledger;
+    use crate::model_domain::model_root_ledger as ledger;
     let mut abandoned: Vec<(u32, aios_core::RefnoEnum, ledger::RootEntry)> = Vec::new();
     for unit in result
         .units
@@ -893,7 +893,7 @@ pub(crate) async fn library_generation_roots(
     dbnum: u32,
     target_sesno: i32,
 ) -> anyhow::Result<Vec<e3d_io::refno::RefNo>> {
-    crate::data_interface::window_root_plan::library_target_roots(dbnum, target_sesno.max(0) as u32)
+    crate::model_domain::window_root_plan::library_target_roots(dbnum, target_sesno.max(0) as u32)
         .await
 }
 
@@ -1010,7 +1010,7 @@ pub(crate) fn settle_room_recompute_failures(
 ) -> RoomRecomputeVerdict {
     for (root, error) in failed {
         let root_refno =
-            crate::data_interface::generation_root::refno_from_e3d(*root).to_pdms_str();
+            crate::model_domain::generation_root::refno_from_e3d(*root).to_pdms_str();
         // 房间重算只报根与原因，这一窗的右端没传到这里，拿不到就记 0。
         mark_generation_failed(
             dbnum,
@@ -1408,7 +1408,7 @@ pub(crate) async fn execute_model_only_body(
     };
     let floor = job.model_start_sesno.filter(|value| *value > 0);
     // 规划器把这一窗的工作项**直接交回**（ADR-072 D5：任务计划在内存，不再写 pending 行
-    let planned = match crate::data_interface::window_root_plan::reconcile_startup_window(
+    let planned = match crate::model_domain::window_root_plan::reconcile_startup_window(
         job.dbnum,
         &job.db_type,
         floor,
@@ -1443,7 +1443,7 @@ pub(crate) async fn execute_model_only_body(
     };
     if !planned.cross_db_elements.is_empty() {
         warnings.extend(
-            crate::data_interface::cross_db_handoff::hand_off(
+            crate::model_domain::cross_db_handoff::hand_off(
                 &mgr.increment,
                 job.dbnum,
                 &planned.cross_db_elements,
@@ -1502,7 +1502,7 @@ pub(crate) async fn execute_model_only_body(
         (Vec::new(), true)
     } else {
         let pending_handoff = if job.db_type.eq_ignore_ascii_case("DESI") {
-            match crate::data_interface::cross_db_handoff::load_and_fold_pending_on(
+            match crate::model_domain::cross_db_handoff::load_and_fold_pending_on(
                 env.db,
                 job.dbnum,
                 target.sesno,
@@ -1657,7 +1657,7 @@ pub(crate) fn unit_task_from_regen_item(item: &ModelWorkItem) -> UnitTask {
 /// 反向级联展开出来的根 → 交付单元。来源库未解析时 `dbnum` 是 0（见
 /// `manual_update::expand_live_reverse_cascade`），生成时点取本任务的目标会话。
 pub(crate) fn unit_task_from_derived_root(
-    root: crate::data_interface::generation_root::GenerationRoot,
+    root: crate::model_domain::generation_root::GenerationRoot,
     dbnum: u32,
     source_end_sesno: i32,
 ) -> UnitTask {
@@ -1719,7 +1719,7 @@ pub(crate) async fn run_model_side_actions(
                 let outcome = mgr.delete_model_subtree(refno).await;
                 if outcome.is_ok() {
                     // 这根不再是根 / 已被删：账本里那一条一起摘掉（ADR-079），别让它以「还欠着」
-                    crate::data_interface::model_root_ledger::forget_root(item.dbnum, refno);
+                    crate::model_domain::model_root_ledger::forget_root(item.dbnum, refno);
                 }
                 outcome
             }
@@ -1765,7 +1765,7 @@ pub(crate) fn mark_generation_failed(
     error: &str,
     evidence: FailureEvidence,
 ) {
-    use crate::data_interface::model_root_ledger as ledger;
+    use crate::model_domain::model_root_ledger as ledger;
     let Some(root) = ledger::parse_root(root_refno) else {
         log::warn!("生成失败的根 `{root_refno}` 不是 a/b refno，账本不记 dbnum={dbnum}");
         return;
@@ -1787,11 +1787,11 @@ pub(crate) fn split_backing_off_units(
 ) -> (
     Vec<(
         crate::data_interface::manual_update::UnitTask,
-        crate::data_interface::model_root_ledger::Deferral,
+        crate::model_domain::model_root_ledger::Deferral,
     )>,
     Vec<crate::data_interface::manual_update::UnitTask>,
 ) {
-    use crate::data_interface::model_root_ledger as ledger;
+    use crate::model_domain::model_root_ledger as ledger;
     let backoff_disabled =
         crate::data_interface::model_refresh::test_hook_var("AIOS_TEST_MODEL_ROOT_BACKOFF_SECS")
             .is_some_and(|secs| secs.trim() == "0");
@@ -1812,7 +1812,7 @@ pub(crate) fn split_backing_off_units(
 }
 
 /// 退避中的单元回执上那句话：还剩几秒、连败几次、上次为什么失败。
-pub(crate) fn backoff_message(deferral: &crate::data_interface::model_root_ledger::Deferral) -> String {
+pub(crate) fn backoff_message(deferral: &crate::model_domain::model_root_ledger::Deferral) -> String {
     format!(
         "model root backing off: retry in {}s after {} consecutive failure(s); last error: {}",
         deferral.remaining.as_secs(),
@@ -2044,7 +2044,7 @@ pub(crate) async fn execute_frozen_batch_body(
         .as_ref()
         .filter(|batch| batch.status == BatchStatus::Applied)
     {
-        crate::data_interface::task_change_list::attach_to_task(
+        crate::model_domain::task_change_list::attach_to_task(
             registry,
             &job.task_id,
             job.dbnum,
@@ -2179,7 +2179,7 @@ pub(crate) async fn execute_frozen_batch_body(
             .unwrap_or(job.end_sesno);
         let pending_handoff = if initialization.is_none() && job.db_type.eq_ignore_ascii_case("DESI")
         {
-            match crate::data_interface::cross_db_handoff::load_and_fold_pending_on(
+            match crate::model_domain::cross_db_handoff::load_and_fold_pending_on(
                 env.db,
                 job.dbnum,
                 handoff_sesno.max(0) as u32,
@@ -2324,7 +2324,7 @@ pub(crate) fn room_half_applies(defer_model_phase: bool, db_type: &str) -> bool 
 
 /// 还没失败过的可解析根才并进批量重生成（ADR-012）；失败过的逐根跑，让它的错误自己说出口。
 pub(crate) fn unit_joins_regen_batch(task: &UnitTask) -> bool {
-    crate::data_interface::window_root_plan::root_joins_regen_batch(task.attempts, &task.root_refno)
+    crate::model_domain::window_root_plan::root_joins_regen_batch(task.attempts, &task.root_refno)
 }
 
 pub(crate) async fn run_single_unit(
@@ -2510,7 +2510,7 @@ pub(crate) async fn run_rigid_motion_units(
     for ((dbnum, sesno), group) in by_window {
         // 便宜路只支持「投影记录左乘 Δ 后按 regen 同款合块落库」这一种发布模式。读透+durable
         let supported = (!env.data_face.is_read_through() || !env.store_mode.is_durable())
-            && !crate::data_interface::model_read_route::memory_only_for(dbnum);
+            && !crate::model_domain::model_read_route::memory_only_for(dbnum);
         if !supported {
             for mut task in group {
                 fallback_reason.insert(
@@ -2718,7 +2718,7 @@ pub(crate) async fn run_unit_publish_units(
     for ((dbnum, base_sesno, sesno), group) in by_window {
         // 与刚体路同一条准入：便宜路只支持「改内存投影后按 regen 同款合块落库」这一种发布模式。
         let supported = (!env.data_face.is_read_through() || !env.store_mode.is_durable())
-            && !crate::data_interface::model_read_route::memory_only_for(dbnum);
+            && !crate::model_domain::model_read_route::memory_only_for(dbnum);
         if !supported {
             for mut task in group {
                 fallback_reason.insert(
@@ -3015,7 +3015,7 @@ pub(crate) async fn run_unit_worklist(
     let snapshot_started = Instant::now();
     // 门（空表 / 根数上限 / 房间归属开关 / 读透形态）是 `unit_room_snapshot::gate_skips` 的判据，
     // 与「后」快照同一套；走 `_on` 版不再经过包装层，判定由这里显式调。
-    let snapshot_gated = crate::data_interface::unit_room_snapshot::gate_skips(
+    let snapshot_gated = crate::model_domain::unit_room_snapshot::gate_skips(
         &snapshot_roots,
         crate::options::room_membership(),
         env.data_face,
@@ -3023,7 +3023,7 @@ pub(crate) async fn run_unit_worklist(
     let rooms_before = if snapshot_gated {
         std::collections::HashMap::new()
     } else {
-        match crate::data_interface::unit_room_snapshot::snapshot_on(env.db, &snapshot_roots).await
+        match crate::model_domain::unit_room_snapshot::snapshot_on(env.db, &snapshot_roots).await
         {
             Ok(map) => map,
             Err(error) => {
@@ -3035,11 +3035,11 @@ pub(crate) async fn run_unit_worklist(
     let rooms_before_ms = snapshot_started.elapsed().as_millis();
     // 几何的「前」同一处拍（计划 2026-10-24 W4）：整根重算先删行再写行，过了这一行就问不到了。
     let geometry_gated =
-        crate::data_interface::unit_geometry_snapshot::gate_skips(&snapshot_roots, env.data_face);
+        crate::model_domain::unit_geometry_snapshot::gate_skips(&snapshot_roots, env.data_face);
     let geometry_before = if geometry_gated {
         std::collections::HashMap::new()
     } else {
-        crate::data_interface::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots).await
+        crate::model_domain::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots).await
     };
     // 两次快照的账要自己出声（#66：第一版按构件扫 `room_relate` 整表，60 根一窗前后共 29 分钟藏在「数据应用+模型生成」里）。
     println!(
@@ -3299,7 +3299,7 @@ pub(crate) async fn run_unit_worklist(
     let after_started = Instant::now();
     if !geometry_before.is_empty() {
         let geometry_after =
-            crate::data_interface::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots)
+            crate::model_domain::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots)
                 .await;
         for result in &mut results {
             let before = geometry_before.get(&result.root_refno);
@@ -3308,7 +3308,7 @@ pub(crate) async fn run_unit_worklist(
             result.geometry_after = after.map(|g| g.summary.clone());
             result.geometry_diff = match (before, after) {
                 (Some(before), Some(after)) => Some(
-                    crate::data_interface::unit_geometry_snapshot::diff(before, after),
+                    crate::model_domain::unit_geometry_snapshot::diff(before, after),
                 ),
                 _ => None,
             };
@@ -3569,7 +3569,7 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
         });
     }
     if crate::options::model_incremental() && mgr.increment.model_generation_allowed() {
-        if let Some(notice) = crate::data_interface::model_type_scope::mode_notice() {
+        if let Some(notice) = crate::model_domain::model_type_scope::mode_notice() {
             static ANNOUNCED: std::sync::Once = std::sync::Once::new();
             ANNOUNCED.call_once(|| println!("*** {notice}"));
         }
@@ -3598,7 +3598,7 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
     } else if mgr.increment.watch_active() {
         let mut current = true;
         for dbnum in mgr.increment.watch_dbnums() {
-            match crate::data_interface::model_coverage::model_coverage_current(dbnum).await {
+            match crate::model_domain::model_coverage::model_coverage_current(dbnum).await {
                 Ok(true) => {}
                 Ok(false) => current = false,
                 Err(error) => {

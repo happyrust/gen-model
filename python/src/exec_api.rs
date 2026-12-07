@@ -110,7 +110,7 @@ fn root_failure_is_retryable(
 }
 
 fn publication_state_of(generation_root: &str, model_available: bool) -> Value {
-    use aios_database::data_interface::model_root_ledger;
+    use aios_database::model_domain::model_root_ledger;
     use aios_e3d_record::refno_route::refno_dbnum;
     use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
     use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
@@ -199,7 +199,7 @@ fn generation_root_sesnos(roots: &[String]) -> Vec<Option<u32>> {
 }
 
 fn unresolved_slots_json(
-    slots: &[aios_database::data_interface::group_membership::UnresolvedSlot],
+    slots: &[aios_database::model_domain::group_membership::UnresolvedSlot],
 ) -> Vec<Value> {
     slots
         .iter()
@@ -403,7 +403,7 @@ pub fn full_init(
             }
             // 同上：`model_incremental_types` 把模型增量圈到指定类型的生成根，名单外的
             // 根照常入队却不生成——不出声就是「怎么 HANG 一直没模型」。
-            if let Some(notice) = aios_database::data_interface::model_type_scope::mode_notice() {
+            if let Some(notice) = aios_database::model_domain::model_type_scope::mode_notice() {
                 eprintln!("*** {notice} ***");
             }
             // 同上：读模式默认 direct，`AIOS_DATA_READ_MODE` 拼错了要出声而不是静默走默认。
@@ -496,7 +496,7 @@ pub fn full_init(
             //     登记表，不装的话库里的旧留痕撤不掉，下次服务启动续跑会把清掉的范围生成回来。
             //     读透形态不落这张表（同 `resume_pending`）。失败只告警不阻断。
             if !aios_database::options::data_face().is_read_through() {
-                use aios_database::data_interface::model_scope_regen::{
+                use aios_database::model_domain::model_scope_regen::{
                     install_loaded, load_all_on,
                 };
                 match load_all_on(&aios_core::SUL_DB).await {
@@ -685,7 +685,7 @@ pub fn execute_manual(
                     .extend(model_retry_requeue_notice(&receipt.model_retry_released));
                 let (catalogue_reconcile, generator_reconcile) = if reconcile {
                     let catalogue =
-                        aios_database::data_interface::model_coverage::reconcile_catalogue_versions_now(
+                        aios_database::model_domain::model_coverage::reconcile_catalogue_versions_now(
                             &mgr.increment,
                             EXECUTE_MANUAL_ORIGIN,
                         )
@@ -1154,10 +1154,10 @@ async fn execute_group_scope(
     refno: RefnoEnum,
     force: bool,
 ) -> anyhow::Result<ExecutedScope> {
-    use aios_database::data_interface::generation_root::{
+    use aios_database::model_domain::generation_root::{
         GenerationRoot, configured_delivery_unit_types,
     };
-    use aios_database::data_interface::model_read_route::{route_for, scope_memory_only};
+    use aios_database::model_domain::model_read_route::{route_for, scope_memory_only};
     use aios_database::data_interface::on_demand_model::{
         OnDemandModelResult, OnDemandModelStatus, ScopeRootFailure,
     };
@@ -1404,9 +1404,9 @@ async fn execute_single_scope(
     force: bool,
     settled_roots: &HashSet<String>,
 ) -> anyhow::Result<ExecutedScope> {
-    use aios_database::data_interface::generation_root::configured_delivery_unit_types;
-    use aios_database::data_interface::group_membership::is_group_noun;
-    use aios_database::data_interface::model_read_route::{route_for, scope_memory_only};
+    use aios_database::model_domain::generation_root::configured_delivery_unit_types;
+    use aios_database::model_domain::group_membership::is_group_noun;
+    use aios_database::model_domain::model_read_route::{route_for, scope_memory_only};
     use aios_database::fast_model::e3d_model_service::E3dModelService;
 
     let refno = parse_refno_enum(raw)?;
@@ -1739,7 +1739,7 @@ pub fn ensure_dbnum(
             runtime().block_on(async {
                 use aios_database::data_interface::batch_worker::drain_queue_until_empty;
                 use aios_database::data_interface::model_dbnum_ensure;
-                use aios_database::data_interface::model_read_route::route_for;
+                use aios_database::model_domain::model_read_route::route_for;
                 use aios_database::data_interface::model_rebuild;
                 use aios_database::data_interface::task_registry::TaskState;
 
@@ -1917,7 +1917,7 @@ pub fn dbnum_roots(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::data_interface::model_coverage::generation_roots_cache_current;
+                use aios_database::model_domain::model_coverage::generation_roots_cache_current;
                 use aios_database::data_interface::model_dbnum_ensure::{
                     current_roots, task_roots,
                 };
@@ -2097,7 +2097,7 @@ fn slice_model_records_window(
 }
 
 async fn collect_records_for_route(
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
+    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
     roots: &[String],
     parsed_roots: &[RefnoEnum],
     page: Option<(usize, usize)>,
@@ -2115,7 +2115,7 @@ async fn collect_records_for_route(
     Vec<String>,
     &'static str,
 )> {
-    use aios_database::data_interface::model_read_route::publication_policy;
+    use aios_database::model_domain::model_read_route::publication_policy;
     use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
     use aios_database::fast_model::room_edge_recompute::required_room_generation;
     use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
@@ -2272,7 +2272,7 @@ async fn records_of_group_json(
     cursor: usize,
     limit: usize,
 ) -> anyhow::Result<Value> {
-    use aios_database::data_interface::model_read_route::route_for;
+    use aios_database::model_domain::model_read_route::route_for;
 
     let tree_for_scope = tree.clone();
     let (scope, batches) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -2409,8 +2409,8 @@ pub fn records(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::data_interface::group_membership::is_group_noun;
-                use aios_database::data_interface::model_read_route::route_for;
+                use aios_database::model_domain::group_membership::is_group_noun;
+                use aios_database::model_domain::model_read_route::route_for;
                 use aios_database::fast_model::e3d_model_service::E3dModelService;
 
                 anyhow::ensure!(!roots.is_empty(), "refno 列表不能为空");
@@ -2735,13 +2735,13 @@ pub fn delete_subtree(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::data_interface::generation_root::configured_delivery_unit_types;
-                use aios_database::data_interface::group_membership::is_group_noun;
+                use aios_database::model_domain::generation_root::configured_delivery_unit_types;
+                use aios_database::model_domain::group_membership::is_group_noun;
                 use aios_database::data_interface::mesh_purge::{ClearGeometry, MeshPurgeReport};
-                use aios_database::data_interface::model_read_route::{
+                use aios_database::model_domain::model_read_route::{
                     ModelReadRoute, route_for, scope_memory_only,
                 };
-                use aios_database::data_interface::model_scope_regen::discard_covered_by;
+                use aios_database::model_domain::model_scope_regen::discard_covered_by;
                 use aios_database::fast_model::e3d_model_service::E3dModelService;
 
                 let mgr = crate::db_api::manager().await?.clone();

@@ -32,7 +32,7 @@ fn the_awaiting_manual_init_snapshot_replaces_on_full_sweeps_and_merges_on_subse
 
 #[test]
 fn the_sweep_gives_the_initialization_admission_gate_its_own_voice() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src
         .split_once(concat!("async fn ", "sweep_dirs("))
         .expect("sweep_dirs 未找到").1.split_once(concat!("fn ", "reinit_batch(")).expect("sweep_dirs 之后应当是 reinit_batch").0;
@@ -47,7 +47,7 @@ fn the_sweep_gives_the_initialization_admission_gate_its_own_voice() {
 
 #[test]
 fn startup_sys_scan_reports_version_evidence_without_blocking() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src
         .split_once(concat!("async fn ", "sweep_dirs("))
         .expect("sweep_dirs 未找到").1.split_once(concat!("fn ", "reinit_batch(")).expect("sweep_dirs 之后应当是 reinit_batch").0;
@@ -282,7 +282,7 @@ fn the_scan_gate_maps_every_verdict_shape() {
 /// dbnum，回退 / 迁移检测的基准也已经被污染。故共享完整扫描必须先做重复 dbnum
 #[test]
 fn duplicate_dbnum_guard_precedes_scan_record_on_the_shared_sweep() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs 未找到").1;
     let guard_at = body.find("seen_dbnums.insert(").expect("缺少重复 dbnum 阻断");
     let scan_at = body.find(".scan_and_check_file(").expect("缺少 scan_and_check_file 调用");
@@ -292,7 +292,7 @@ fn duplicate_dbnum_guard_precedes_scan_record_on_the_shared_sweep() {
 /// 与手写的 dbnum 名单，于是 MDB 外的设计库照样入队——预览说它不在本期执行
 #[test]
 fn the_shared_sweep_gates_on_the_scope_predicate() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs 未找到").1;
     let gate_at = body.find(".in_scope(").expect("缺少本期执行范围门控");
     let discover_at = body.find(".discover_batch(").expect("缺少 discover_batch 调用");
@@ -302,7 +302,7 @@ fn the_shared_sweep_gates_on_the_scope_predicate() {
 /// ADR-025：CATA 是正式 Catalogue 阶段，不再是只登记、不入队的旁路。
 #[test]
 fn catalogue_manifest_is_selected_before_observation_and_discovery() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs 未找到").1;
     let manifest_at = body.find("catalogue_manifest_for_dirs(").expect("缺少 CATA/DICT 权威清单裁决");
     let scan_at = body.find(".scan_and_check_file(").expect("sweep_dirs: 缺少 scan_and_check_file 调用");
@@ -315,7 +315,7 @@ fn catalogue_manifest_is_selected_before_observation_and_discovery() {
 /// 报「项目 AvevaMarineSample 未找到 dbnum=7006」，批次每一轮都 failed 一次，
 #[test]
 fn shared_sweep_takes_the_owning_project_from_the_watch_dir() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs 未找到").1;
     let discover_at = body.find(".discover_batch(").expect("缺少 discover_batch 调用");
     let owning_at = body.find(concat!("self.owning_", "project(")).expect("归属项目必须取自监控目录");
@@ -556,7 +556,7 @@ fn every_scope_verdict_test_holds_the_debug_scope_serialisation_lease() {
     let src = concat!(
         include_str!("../../increment_manager.rs"),
         "\n",
-        include_str!("../../increment_manager/watch_helpers.rs"),
+        include_str!("../watch_helpers.rs"),
         "\n",
         include_str!("part1.rs"),
         "\n",
@@ -573,7 +573,7 @@ fn every_scope_verdict_test_holds_the_debug_scope_serialisation_lease() {
 /// 2026-08-18 审核发现被 `--debug-dbnum` 圈掉的库照样进 `out_of_scope` 聚合，
 #[test]
 fn the_sweep_keeps_debug_exclusions_out_of_the_scope_bucket() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs 未找到").1;
     let debug_gate = body.find(concat!("debug_scope_", "admits(&self.increment, &db_type, db_no)")).expect("sweep 缺调试排除分桶判定");
     let debug_bucket = body.find(concat!("debug_excluded", ".push(")).expect("sweep 缺调试排除桶入账");
@@ -590,7 +590,7 @@ fn the_sweep_keeps_debug_exclusions_out_of_the_scope_bucket() {
 /// 同上，第三个桶：被 `watch_dbnums` 圈掉的库不许混进另外两个聚合。
 #[test]
 fn the_sweep_keeps_watch_exclusions_out_of_the_other_two_buckets() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs 未找到").1;
     let watch_gate = body.find(concat!("watch_scope_", "admits(&self.increment, &db_type, db_no)")).expect("sweep 缺监听排除分桶判定");
     let watch_bucket = body.find(concat!("watch_excluded", ".push(")).expect("sweep 缺监听排除桶入账");
@@ -615,7 +615,7 @@ fn the_sweep_keeps_watch_exclusions_out_of_the_other_two_buckets() {
 /// 唯一的出处（2026-09-07 现场的 6003 SCBDESI）。但 2026-09-08 共识 d-25 把增量数据面
 #[test]
 fn the_sweep_names_unseen_declared_design_databases_only_inside_the_scope() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src
         .split_once(concat!("async fn ", "sweep_dirs("))
         .expect("sweep_dirs 未找到").1.split_once(concat!("fn ", "reinit_batch(")).expect("sweep_dirs 之后是 reinit_batch").0;
@@ -661,7 +661,7 @@ fn the_sweep_names_unseen_declared_design_databases_only_inside_the_scope() {
 /// 知道。钉三件事：① 选中的 CATA 正本在范围门**之前**拐去目录版本观察并 `continue`
 #[test]
 fn the_ingest_sweep_hands_catalogue_sessions_to_the_model_face() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src
         .split_once(concat!("async fn ", "sweep_dirs("))
         .expect("sweep_dirs 未找到").1.split_once(concat!("fn ", "reinit_batch(")).expect("sweep_dirs 之后是 reinit_batch").0;
@@ -1337,7 +1337,7 @@ async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_man
 /// `spawn_blocking` panic 需要往 blocking 池里塞一个必 panic 的闭包，代价远大于
 #[test]
 fn a_failed_directory_enumeration_never_installs_an_empty_manifest() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let sweep = source
         .split_once(concat!("async fn ", "sweep_dirs("))
         .expect("sweep_dirs 未找到")

@@ -7,7 +7,7 @@ use std::time::Instant;
 use e3d_io::refno::RefNo;
 
 use aios_e3d_record::db_file_header::session_chain;
-use crate::data_interface::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
+use crate::model_domain::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
 use crate::fast_model::element_versions::SessionSets;
 use crate::fast_model::historical_model::source_service;
 use crate::fast_model::name_diff::{

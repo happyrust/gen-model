@@ -18,7 +18,7 @@ async fn fast_path_stored_is_file_runs_through_remote_io_gate() {
     use crate::data_interface::increment_host::Origin;
 
     // 静态护栏：sweep_changed_files / sweep_changed_files_on 不得裸调 `stored.is_file()`。
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let fast_path = pin_slice(&src, concat!("async fn ", "sweep_changed_files("), concat!("async fn ", "reinit_batch("));
     assert!(!fast_path.contains("stored.is_file()"), "快道 async 路径不得直接裸调 stored.is_file(): {fast_path}");
     assert!(
@@ -460,7 +460,7 @@ fn only_real_database_files_are_candidates() {
 /// 漏掉，一个 `ams1112_0001 copy` 就让 dbnum 1112 拿到两个候选、被判同号重复而
 #[test]
 fn every_scanner_gates_on_the_shared_candidate_predicate() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     for (name, marker) in [
         // sweep_dirs 的枚举+读头挪进了 `collect_dir_sweep_facts`（blocking 池），
         ("collect_dir_sweep_facts", concat!("async fn ", "collect_dir_sweep_facts(")),
@@ -502,7 +502,7 @@ fn the_default_subset_poll_stays_denser_than_the_default_full_reconcile() {
 /// ADR-085 D3：重挂轮补上目录后，**先**重做成员绑定、**再**补扫。反过来的话，补扫这一轮与
 #[test]
 fn a_remount_rebinds_members_before_the_catch_up_sweep() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = source.split_once(concat!("async fn ", "remount_watch_dirs(")).expect("remount_watch_dirs 还在").1;
     let rebind = body.find(concat!("RebindReason::", "Remount")).expect("补上目录后必须重做成员绑定（ADR-085 D3）");
     let sweep = body
@@ -514,7 +514,7 @@ fn a_remount_rebinds_members_before_the_catch_up_sweep() {
 /// 健康闸必须在重解析之前（ADR-085 D3 追记）：`plan_watch_dirs` 每被调一次就把全部
 #[test]
 fn a_remount_tick_gates_the_replan_behind_plan_health() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = source.split_once(concat!("async fn ", "remount_watch_dirs(")).expect("remount_watch_dirs 还在").1;
     let health = body.find("refresh_health").expect("健康复查还在");
     let gate = body.find("has_watch_gaps").expect("健康闸还在");
@@ -525,7 +525,7 @@ fn a_remount_tick_gates_the_replan_behind_plan_health() {
 
 #[test]
 fn a_healthy_plan_still_lets_unlisted_dirs_through_the_gate() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = source.split_once(concat!("async fn ", "remount_watch_dirs(")).expect("remount_watch_dirs 还在").1;
     let gate = body.find("has_watch_gaps").expect("健康闸还在");
     let compare = body.find(concat!("dirs_not_in_", "watch_list(")).expect("早退前要拿闭包的目录对一遍监控清单");
@@ -571,7 +571,7 @@ fn a_pending_watch_sweep_always_reports_when_it_becomes_due() {
 
 #[test]
 fn the_poll_watcher_callback_never_waits_on_the_event_loop() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let after = src.split_once(concat!("pub async fn ", "async_watch(")).expect("async_watch 未找到").1;
     let callback = pin_slice(after, concat!("PollWatcher::", "new("), "Config::default()");
     assert!(
@@ -585,14 +585,14 @@ fn the_poll_watcher_callback_never_waits_on_the_event_loop() {
 /// 对象还在栈上，poll 线程死透了发送端也不会被丢弃——那个 `None` 分支于是永远
 #[test]
 fn the_poll_thread_death_is_probed_not_inferred() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let watch = src.split_once(concat!("pub async fn ", "async_watch(")).expect("async_watch 未找到").1;
     assert!(watch.contains(concat!("watcher.", "poll()")), "对账那一拍必须主动探一次 PollWatcher 的轮询线程还在不在");
 }
 
 #[test]
 fn watch_scope_excludes_unwatched_design_before_extract_duplicate_blocking() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let sweep = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs exists").1;
     let scope_gate = sweep.find("let in_scope = self.in_scope").expect("scope gate exists");
     let extract_duplicate_gate = sweep.find("if extract_dupes.contains").expect("extract duplicate gate exists");
@@ -604,7 +604,7 @@ fn watch_scope_excludes_unwatched_design_before_extract_duplicate_blocking() {
 /// 的同号冲突会把 design 阶段拽成 blocked，而 design 侧可能一个问题都没有——
 #[test]
 fn a_duplicate_dbnum_blocker_is_recorded_on_its_own_phase() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let sweep = src.split_once(concat!("async fn ", "sweep_dirs(")).expect("sweep_dirs exists").1;
     let blockers = sweep.split_once("if !blocked_dupes.is_empty()").expect("同号多文件的 blocker 出口").1;
     let extend = blockers.split_once("params.retain(").expect("blocker 出口之后就是 params 过滤").0;
@@ -620,7 +620,7 @@ fn a_duplicate_dbnum_blocker_is_recorded_on_its_own_phase() {
 
 #[test]
 fn file_identity_conflict_policy_is_shared_by_watcher_and_manual_paths() {
-    let watcher = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let watcher = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let manual = include_str!("../../manual_update.rs");
     assert!(watcher.contains("crate::options::block_file_identity_conflicts()"), "watcher 必须读取统一配置");
     assert!(watcher.contains("仅记录并跳过，不阻断其余库初始化"), "watcher 默认路径必须留可见记录");
@@ -637,7 +637,7 @@ fn file_identity_conflict_policy_is_shared_by_watcher_and_manual_paths() {
 /// 这里过去是 `match` 只列 `Rollback` / `PathMigrated`，其余走 `_ => true` 放行，
 #[test]
 fn the_auto_path_blocks_by_the_shared_anomaly_verdict() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src.split_once(concat!("pub(crate) async fn ", "scan_and_check_file_on(")).expect("scan_and_check_file 未找到").1;
     // 按 "\n    }\n" 找永远找不到。
     let body = body.split_once(concat!("pub async fn ", "init_watcher(")).expect("scan_and_check_file 之后应当是 init_watcher").0;
@@ -660,7 +660,7 @@ fn the_auto_path_blocks_by_the_shared_anomaly_verdict() {
 /// sweep 记阶段 blocker（2026-08-17 审核 P1，钉在 `sweep_skip_blocker_pins`），
 #[test]
 fn a_failed_sesno_read_is_skipped_not_zeroed_on_the_sweep_path() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = pin_slice(&src, concat!("async fn ", "sweep_dirs("), concat!("fn ", "reinit_batch("));
     let read_at = body.find("let file_latest_sesno = match prefetched_or_live_sesno(").expect("sweep_dirs 必须读文件最新会话号");
     let rest = &body[read_at..];
@@ -676,7 +676,7 @@ fn a_failed_sesno_read_is_skipped_not_zeroed_on_the_sweep_path() {
 /// reinit 形状（1..=file_latest）仍要过 `batch_queue::enqueue` 的 covers 守卫
 #[test]
 fn the_rollback_line_reports_disposition_not_a_presumed_enqueue() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = src
         .split_once(concat!("pub(crate) async fn ", "scan_and_check_file_on("))
         .expect("scan_and_check_file 未找到")
@@ -701,7 +701,7 @@ async fn the_scan_verdict_and_observation_use_the_given_database() {
 /// Rollback 才使用 Reinitialize 控制意图。
 #[test]
 fn a_caught_up_ghost_watermark_becomes_an_initial_load_apply_window() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = pin_slice(&source, concat!("async fn ", "discover_batch("), concat!("fn ", "enqueue_discovered("));
     let read = body.find("dbnum_state::read(").expect("必须读取完整水位状态");
     let backing = body.find("dbnum_has_any_pe_row(").expect("追平候选必须检查数据支撑");
@@ -716,7 +716,7 @@ fn a_caught_up_ghost_watermark_becomes_an_initial_load_apply_window() {
 
 #[test]
 fn watermark_or_data_backing_read_failure_becomes_a_phase_blocker() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let sweep = pin_slice(&source, concat!("async fn ", "sweep_dirs("), concat!("fn ", "reinit_batch("));
     assert!(sweep.contains(concat!("Err(error) => phase_blockers", ".push(")), "窗口判断失败必须进入阶段 blocker: {sweep}");
     // 每一处的取值范围到下一次提到 `phase_blockers` 为止——固定字符窗会随
@@ -749,7 +749,7 @@ fn watermark_or_data_backing_read_failure_becomes_a_phase_blocker() {
 /// 取值范围到 CATA 清单激活为止：那一句紧跟在 `if` 块之后，是闸外第一件事。
 #[test]
 fn a_running_row_no_longer_freezes_discovery_for_the_other_databases() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
     let gate = body.find("running_queue_row(&active_rows)").expect("running 闸还在");
     let manifest = body.find(concat!("install_dependency_", "manifest(")).expect("CATA 依赖清单仍在闸后激活");
@@ -772,7 +772,7 @@ fn a_running_row_no_longer_freezes_discovery_for_the_other_databases() {
 /// 挂起；队里有这样的库（`has_queued_startup_room`）也把清单拨到运行。
 #[test]
 fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
     assert!(body.contains("self.increment.essential_startup_pending()"), "只在启动那一步出结论之前标: {body}");
     assert!(body.contains("aios_increment::essential::is_startup_must(startup_pending, found.phase)"), "只认 Meta 相的行: {body}");
@@ -802,7 +802,7 @@ fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
 /// 已有的 `with_dbnum` 带库号（不依赖未提交的 `scoped_to`，blocker 挡整相而非只挡本库，好让本修复能独立落到
 #[test]
 fn a_batch_parked_between_the_scan_and_the_enqueue_is_not_enqueued_a_second_time() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
     let guard = body.find("epoch_activation_guard();").expect("活动闸还在");
     let recheck = body.find("batch_failure_parked(").expect("入队前要复判 park");
@@ -833,7 +833,7 @@ fn a_batch_parked_between_the_scan_and_the_enqueue_is_not_enqueued_a_second_time
 
 #[test]
 fn a_meta_batch_in_backoff_is_not_enqueued_until_its_retry_is_due() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
     let query = concat!("batch_failure_", "backoff(");
     let park = body.find("batch_failure_parked(").expect("park 复判");
@@ -1199,7 +1199,7 @@ fn settle_ms_and_header_probe_secs_parse_with_safe_defaults_and_bounds() {
 
 #[test]
 fn the_native_watcher_callback_is_also_non_blocking() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../../increment_manager/watch_helpers.rs"));
+    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = pin_slice(&src, concat!("fn ", "handle_native_watch_event("), concat!("fn ", "build_native_watcher("));
     assert!(!body.contains(concat!("block_", "on(")), "原生 watcher 回调不得阻塞");
     assert!(body.contains(concat!("try_", "send(())")), "原生 watcher 回调只能非阻塞 try_send(())");

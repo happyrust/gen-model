@@ -13,11 +13,11 @@ use crate::data_interface::manual_update::{
     DeliveryUnitSummary, NetChangeDetail, NetOp, OwnerNode, merge_net_change_details,
     resolve_unit_rollup_on,
 };
-use crate::data_interface::model_impact::{
+use crate::model_domain::model_impact::{
     OperationImpact, classify_operation_impact, normalize_attribute_name,
     noun_is_no_geometry_model_entry, owner_change,
 };
-use crate::data_interface::rigid_motion::TransformUnit;
+use crate::model_domain::rigid_motion::TransformUnit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -357,7 +357,7 @@ fn pose_targets_regenerating_themselves(
     graph: &HashMap<RefnoEnum, OwnerNode>,
     unit_types: &[String],
 ) -> (Vec<RefnoEnum>, Vec<String>) {
-    use crate::data_interface::generation_root::{
+    use crate::model_domain::generation_root::{
         GenerationNode, is_coarse_hierarchy_noun, resolve_element_generation_root,
     };
 
@@ -457,7 +457,7 @@ pub(crate) async fn reroute_derived_geometry_units(
     db: &Surreal<Any>,
     partition: &mut OperationImpactPartition,
 ) -> DerivedGeometryReroute {
-    use crate::data_interface::generation_root::configured_delivery_unit_types;
+    use crate::model_domain::generation_root::configured_delivery_unit_types;
 
     let mut out = DerivedGeometryReroute::default();
     let targets: Vec<RefnoEnum> = partition.transform_refnos.iter().copied().collect();
@@ -1388,7 +1388,7 @@ mod tests {
     }
 
     fn default_unit_types() -> Vec<String> {
-        crate::data_interface::generation_root::DEFAULT_DELIVERY_UNIT_TYPES
+        crate::model_domain::generation_root::DEFAULT_DELIVERY_UNIT_TYPES
             .iter()
             .map(|noun| noun.to_string())
             .collect()
@@ -2198,7 +2198,7 @@ mod tests {
 
     #[tokio::test]
     async fn dchc_code_does_not_scope_the_regeneration() {
-        use crate::data_interface::model_impact::classify_operation_effects;
+        use crate::model_domain::model_impact::classify_operation_effects;
         let zone = matrix_refno(1);
         let bran = matrix_refno(2);
         let el = matrix_refno(3);

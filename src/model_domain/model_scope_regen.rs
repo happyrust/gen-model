@@ -19,8 +19,8 @@ use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::e3d_direct::direct_store::DirectStoreError;
 use crate::e3d_direct::direct_tree::{DirectTreeProvider, DirectTreeService};
 use super::generation_root::GenerationRoot;
-use super::on_demand_model::{OnDemandModelResult, root_failure_is_retryable};
-use super::tidb_manager::AiosDBManager;
+use crate::data_interface::on_demand_model::{OnDemandModelResult, root_failure_is_retryable};
+use crate::data_interface::tidb_manager::AiosDBManager;
 
 /// 一范围一行的留痕表（`model_scope_regen:scope_{ref0}_{ref1}`）。
 pub const SCOPE_REGEN_TABLE: &str = "model_scope_regen";
@@ -312,7 +312,7 @@ async fn finish_when_durable(run: ScopeRun, roots: Vec<RefNo>) {
         let flush = crate::fast_model::model_write_behind::await_roots_durable(
             dbnum,
             &roots,
-            super::batch_worker::DURABLE_FLUSH_BUDGET,
+            crate::data_interface::batch_worker::DURABLE_FLUSH_BUDGET,
         )
         .await;
         if !flush.all_acked() {
@@ -553,7 +553,7 @@ fn scope_element_is_gone(error: &anyhow::Error) -> bool {
 }
 
 /// 与 `/model/generate` 同一组门：初始化门放行生成、房间参照模型在位（房间归属开着时）；另等启动凭证
-async fn wait_until_ready(increment: &super::increment_host::IncrementHost) {
+async fn wait_until_ready(increment: &crate::data_interface::increment_host::IncrementHost) {
     loop {
         let rooms_ready = !crate::options::room_membership()
             || crate::fast_model::room_resident::current_for_calculation().is_ok();

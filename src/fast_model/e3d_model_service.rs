@@ -38,7 +38,7 @@ use crate::e3d_direct::direct_store::{DbPin, DirectSchema};
 use crate::store_ops::geom_error::GeometryFailurePolicy;
 use crate::e3d_direct::mdb_membership;
 use crate::e3d_direct::model_source;
-use crate::data_interface::rigid_motion::{
+use crate::model_domain::rigid_motion::{
     RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
 };
 use crate::fast_model::e3d_mesh_store::{
@@ -1629,7 +1629,7 @@ impl E3dModelService {
         let mut l0_cache = CatalogueMeshCache::default();
         let mut l1_cache = CatalogueMeshCache::default();
         for (done, generation_root) in roots.iter().enumerate() {
-            let root = crate::data_interface::generation_root::refno_to_e3d(generation_root.root);
+            let root = crate::model_domain::generation_root::refno_to_e3d(generation_root.root);
             let set = Arc::clone(&input.set);
             let mesh_dir = self.mesh_dir.clone();
             let (returned_l0, returned_l1, outcome) =
@@ -1671,19 +1671,19 @@ impl E3dModelService {
     pub(crate) fn initialization_roots(
         &self,
         dbnum: u32,
-    ) -> anyhow::Result<Vec<crate::data_interface::generation_root::GenerationRoot>> {
+    ) -> anyhow::Result<Vec<crate::model_domain::generation_root::GenerationRoot>> {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
         let input = generation_input(self, dbnum, source_sesno)?;
-        let unit_types = crate::data_interface::generation_root::configured_delivery_unit_types();
-        let roots = crate::data_interface::generation_root::enumerate_generation_roots(
+        let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
+        let roots = crate::model_domain::generation_root::enumerate_generation_roots(
             &input.set,
             &input.index.roots,
             &unit_types,
         )?;
         // init 枚举出的根集顺手写进窗口规划的根集缓存——首个数据窗 `roots_S` 直接命中，
         // 不再为这个库冷枚举一遍（键：文件+sesno+口径+索引形状，同一份输入才命中）。
-        crate::data_interface::window_root_plan::remember_root_set(
+        crate::model_domain::window_root_plan::remember_root_set(
             dbnum,
             std::path::Path::new(&pin.file),
             source_sesno,

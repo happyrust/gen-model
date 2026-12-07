@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use aios_e3d_record::db_file_header::session_chain;
 use crate::e3d_direct::element_attributes::{AttributeValue, ElementAttributeService};
-use crate::data_interface::generation_root::configured_delivery_unit_types;
-use crate::data_interface::model_impact::OperationImpact;
+use crate::model_domain::generation_root::configured_delivery_unit_types;
+use crate::model_domain::model_impact::OperationImpact;
 use crate::fast_model::attribute_history::{
     AttributeChange, MemberChanges, changed_count, diff_attribute_tables, diff_members, read_side,
 };

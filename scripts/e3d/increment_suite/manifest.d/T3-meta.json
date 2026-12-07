@@ -38,7 +38,7 @@
           "/AIOS-SUITE-T3-BRAN-R",
           "/AIOS-SUITE-T3-EQ-CP"
         ],
-        "why": "这个属性不进几何：E3D 自己的导出在这条腿前后逐字相同，重建出来的模型也只会和原来一样，所以该有的行为是零重建。规则上自定义属性过不了元数据门（src/data_interface/model_impact.rs 模块头注「未知属性 / UDA 一律保守触发」；attribute_is_metadata_only 的第一票查字典的设计变化码，自定义属性不在字典里，拿不到这一票；docs/specs/incr-gen-audit-aux/increment-change-types.md 的 CT-A10 记的是「保守子树级联（待实测）」）。2026-11-12 规划层实测分三种：① 改的是设备、区域这类不是模型单元的元素自己的自定义属性——窗口规划的账本记 no_model，模型单元不重建；但它没过元数据门，照旧做祖先闭包的种子，改的要是设备这种生成根自己，这个根很可能整根重算一次（根这一层离线看不到，等回放层）；② 改的是模型单元（管件、基本体）的自定义属性——这个单元重建一次，是管件的话所在支管的隐含管段再重算一次，白算；③ 同一个消费窗口里把一个自定义属性清掉又填回原值——它在记录里换了位置，记录的字节变了而逐项相等，规划器对这种容器保守级联整棵子树，白算，而且容器越大越贵。 名字没变，没有 datacenter_delete。",
+        "why": "这个属性不进几何：E3D 自己的导出在这条腿前后逐字相同，重建出来的模型也只会和原来一样，所以该有的行为是零重建。规则上自定义属性过不了元数据门（src/model_domain/model_impact.rs 模块头注「未知属性 / UDA 一律保守触发」；attribute_is_metadata_only 的第一票查字典的设计变化码，自定义属性不在字典里，拿不到这一票；docs/specs/incr-gen-audit-aux/increment-change-types.md 的 CT-A10 记的是「保守子树级联（待实测）」）。2026-11-12 规划层实测分三种：① 改的是设备、区域这类不是模型单元的元素自己的自定义属性——窗口规划的账本记 no_model，模型单元不重建；但它没过元数据门，照旧做祖先闭包的种子，改的要是设备这种生成根自己，这个根很可能整根重算一次（根这一层离线看不到，等回放层）；② 改的是模型单元（管件、基本体）的自定义属性——这个单元重建一次，是管件的话所在支管的隐含管段再重算一次，白算；③ 同一个消费窗口里把一个自定义属性清掉又填回原值——它在记录里换了位置，记录的字节变了而逐项相等，规划器对这种容器保守级联整棵子树，白算，而且容器越大越贵。 名字没变，没有 datacenter_delete。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "meta/uda_text_apply.mac": {
@@ -206,7 +206,7 @@
           "/AIOS-SUITE-T3-BRAN-R",
           "/AIOS-SUITE-T3-EQ-CP"
         ],
-        "why": "这个属性不进几何：E3D 自己的导出在这条腿前后逐字相同，重建出来的模型也只会和原来一样，所以该有的行为是零重建。规则上自定义属性过不了元数据门（src/data_interface/model_impact.rs 模块头注「未知属性 / UDA 一律保守触发」；attribute_is_metadata_only 的第一票查字典的设计变化码，自定义属性不在字典里，拿不到这一票；docs/specs/incr-gen-audit-aux/increment-change-types.md 的 CT-A10 记的是「保守子树级联（待实测）」）。2026-11-12 规划层实测分三种：① 改的是设备、区域这类不是模型单元的元素自己的自定义属性——窗口规划的账本记 no_model，模型单元不重建；但它没过元数据门，照旧做祖先闭包的种子，改的要是设备这种生成根自己，这个根很可能整根重算一次（根这一层离线看不到，等回放层）；② 改的是模型单元（管件、基本体）的自定义属性——这个单元重建一次，是管件的话所在支管的隐含管段再重算一次，白算；③ 同一个消费窗口里把一个自定义属性清掉又填回原值——它在记录里换了位置，记录的字节变了而逐项相等，规划器对这种容器保守级联整棵子树，白算，而且容器越大越贵。 与 A10-uda-text 的区别：那条是值变了，这条是这个属性没了又有了，差分里走的是另外两格（少了一个自定义属性、多了一个）；另一个自定义属性 :WEIGHT 不动。",
+        "why": "这个属性不进几何：E3D 自己的导出在这条腿前后逐字相同，重建出来的模型也只会和原来一样，所以该有的行为是零重建。规则上自定义属性过不了元数据门（src/model_domain/model_impact.rs 模块头注「未知属性 / UDA 一律保守触发」；attribute_is_metadata_only 的第一票查字典的设计变化码，自定义属性不在字典里，拿不到这一票；docs/specs/incr-gen-audit-aux/increment-change-types.md 的 CT-A10 记的是「保守子树级联（待实测）」）。2026-11-12 规划层实测分三种：① 改的是设备、区域这类不是模型单元的元素自己的自定义属性——窗口规划的账本记 no_model，模型单元不重建；但它没过元数据门，照旧做祖先闭包的种子，改的要是设备这种生成根自己，这个根很可能整根重算一次（根这一层离线看不到，等回放层）；② 改的是模型单元（管件、基本体）的自定义属性——这个单元重建一次，是管件的话所在支管的隐含管段再重算一次，白算；③ 同一个消费窗口里把一个自定义属性清掉又填回原值——它在记录里换了位置，记录的字节变了而逐项相等，规划器对这种容器保守级联整棵子树，白算，而且容器越大越贵。 与 A10-uda-text 的区别：那条是值变了，这条是这个属性没了又有了，差分里走的是另外两格（少了一个自定义属性、多了一个）；另一个自定义属性 :WEIGHT 不动。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "meta/uda_unset_apply.mac": {
@@ -340,7 +340,7 @@
           "/AIOS-SUITE-T3-EQ-NZ",
           "/AIOS-SUITE-T3-BRAN-R"
         ],
-        "why": "这个属性不进几何：E3D 自己的导出在这条腿前后逐字相同，重建出来的模型也只会和原来一样，所以该有的行为是零重建。规则上自定义属性过不了元数据门（src/data_interface/model_impact.rs 模块头注「未知属性 / UDA 一律保守触发」；attribute_is_metadata_only 的第一票查字典的设计变化码，自定义属性不在字典里，拿不到这一票；docs/specs/incr-gen-audit-aux/increment-change-types.md 的 CT-A10 记的是「保守子树级联（待实测）」）。2026-11-12 规划层实测分三种：① 改的是设备、区域这类不是模型单元的元素自己的自定义属性——窗口规划的账本记 no_model，模型单元不重建；但它没过元数据门，照旧做祖先闭包的种子，改的要是设备这种生成根自己，这个根很可能整根重算一次（根这一层离线看不到，等回放层）；② 改的是模型单元（管件、基本体）的自定义属性——这个单元重建一次，是管件的话所在支管的隐含管段再重算一次，白算；③ 同一个消费窗口里把一个自定义属性清掉又填回原值——它在记录里换了位置，记录的字节变了而逐项相等，规划器对这种容器保守级联整棵子树，白算，而且容器越大越贵。 变更类型总表 CT-A10 这一格要的宏对就是这一种：改支管里一个元件的自定义属性，看是跳过还是整条支管重建。",
+        "why": "这个属性不进几何：E3D 自己的导出在这条腿前后逐字相同，重建出来的模型也只会和原来一样，所以该有的行为是零重建。规则上自定义属性过不了元数据门（src/model_domain/model_impact.rs 模块头注「未知属性 / UDA 一律保守触发」；attribute_is_metadata_only 的第一票查字典的设计变化码，自定义属性不在字典里，拿不到这一票；docs/specs/incr-gen-audit-aux/increment-change-types.md 的 CT-A10 记的是「保守子树级联（待实测）」）。2026-11-12 规划层实测分三种：① 改的是设备、区域这类不是模型单元的元素自己的自定义属性——窗口规划的账本记 no_model，模型单元不重建；但它没过元数据门，照旧做祖先闭包的种子，改的要是设备这种生成根自己，这个根很可能整根重算一次（根这一层离线看不到，等回放层）；② 改的是模型单元（管件、基本体）的自定义属性——这个单元重建一次，是管件的话所在支管的隐含管段再重算一次，白算；③ 同一个消费窗口里把一个自定义属性清掉又填回原值——它在记录里换了位置，记录的字节变了而逐项相等，规划器对这种容器保守级联整棵子树，白算，而且容器越大越贵。 变更类型总表 CT-A10 这一格要的宏对就是这一种：改支管里一个元件的自定义属性，看是跳过还是整条支管重建。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "meta/uda_member_apply.mac": {
@@ -531,7 +531,7 @@
           "/AIOS-SUITE-T3-EQ-SUB",
           "/AIOS-SUITE-T3-BRAN-R"
         ],
-        "why": "这个属性不进几何：E3D 自己的导出在这条腿前后逐字相同，重建出来的模型也只会和原来一样，所以该有的行为是零重建。规则上自定义属性过不了元数据门（src/data_interface/model_impact.rs 模块头注「未知属性 / UDA 一律保守触发」；attribute_is_metadata_only 的第一票查字典的设计变化码，自定义属性不在字典里，拿不到这一票；docs/specs/incr-gen-audit-aux/increment-change-types.md 的 CT-A10 记的是「保守子树级联（待实测）」）。2026-11-12 规划层实测分三种：① 改的是设备、区域这类不是模型单元的元素自己的自定义属性——窗口规划的账本记 no_model，模型单元不重建；但它没过元数据门，照旧做祖先闭包的种子，改的要是设备这种生成根自己，这个根很可能整根重算一次（根这一层离线看不到，等回放层）；② 改的是模型单元（管件、基本体）的自定义属性——这个单元重建一次，是管件的话所在支管的隐含管段再重算一次，白算；③ 同一个消费窗口里把一个自定义属性清掉又填回原值——它在记录里换了位置，记录的字节变了而逐项相等，规划器对这种容器保守级联整棵子树，白算，而且容器越大越贵。 这一条链是为第 ③ 种造的：区域下面有九个单元，清掉再填回并成一窗时看整棵子树会不会被带着重建。逐腿消费的四窗都该是零重建（区域不是模型单元）。",
+        "why": "这个属性不进几何：E3D 自己的导出在这条腿前后逐字相同，重建出来的模型也只会和原来一样，所以该有的行为是零重建。规则上自定义属性过不了元数据门（src/model_domain/model_impact.rs 模块头注「未知属性 / UDA 一律保守触发」；attribute_is_metadata_only 的第一票查字典的设计变化码，自定义属性不在字典里，拿不到这一票；docs/specs/incr-gen-audit-aux/increment-change-types.md 的 CT-A10 记的是「保守子树级联（待实测）」）。2026-11-12 规划层实测分三种：① 改的是设备、区域这类不是模型单元的元素自己的自定义属性——窗口规划的账本记 no_model，模型单元不重建；但它没过元数据门，照旧做祖先闭包的种子，改的要是设备这种生成根自己，这个根很可能整根重算一次（根这一层离线看不到，等回放层）；② 改的是模型单元（管件、基本体）的自定义属性——这个单元重建一次，是管件的话所在支管的隐含管段再重算一次，白算；③ 同一个消费窗口里把一个自定义属性清掉又填回原值——它在记录里换了位置，记录的字节变了而逐项相等，规划器对这种容器保守级联整棵子树，白算，而且容器越大越贵。 这一条链是为第 ③ 种造的：区域下面有九个单元，清掉再填回并成一窗时看整棵子树会不会被带着重建。逐腿消费的四窗都该是零重建（区域不是模型单元）。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "meta/uda_zone_1_set.mac": {
@@ -754,7 +754,7 @@
           "/AIOS-SUITE-T3-BRAN-R",
           "/AIOS-SUITE-T3-EQ-CP"
         ],
-        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/data_interface/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/data_interface/window_root_plan.rs 的 change_metadata_tier）。 FUNC、PURP 在老名单（NAME / DESC / PURP / FUNC / LCHKDA）上，记 metadata_only；套件里原先只有前两个有宏。名字没变，没有 datacenter_delete。",
+        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/model_domain/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/model_domain/window_root_plan.rs 的 change_metadata_tier）。 FUNC、PURP 在老名单（NAME / DESC / PURP / FUNC / LCHKDA）上，记 metadata_only；套件里原先只有前两个有宏。名字没变，没有 datacenter_delete。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "meta/func_purp_apply.mac": {
@@ -921,7 +921,7 @@
           "/AIOS-SUITE-T3-BRAN-R",
           "/AIOS-SUITE-T3-EQ-CP"
         ],
-        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/data_interface/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/data_interface/window_root_plan.rs 的 change_metadata_tier）。 只动了成员的 NAME，记 metadata_only。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 改名的是成员，不是交付单元自身，不记。",
+        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/model_domain/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/model_domain/window_root_plan.rs 的 change_metadata_tier）。 只动了成员的 NAME，记 metadata_only。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 改名的是成员，不是交付单元自身，不记。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "meta/member_rename_apply.mac": {
@@ -1115,7 +1115,7 @@
           "/AIOS-SUITE-T3-EQ-Z2",
           "/AIOS-SUITE-T3-EQ-M"
         ],
-        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/data_interface/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/data_interface/window_root_plan.rs 的 change_metadata_tier）。 两个容器各只动了 NAME，记 metadata_only，不上卷、不级联；下面的 BRAN-R、EQ-Z2 的记录没有被写过，连候选都不该有（对照）。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 PIPE、ZONE 是容器，不是交付单元，不记。 现有的容器改名用例 G04-frmw-rename 打在房间容器上（房间语义盖过了它），这条是普通容器。",
+        "why": "元数据门两票：字典的设计变化码是 0，并且生成器不读它（src/model_domain/model_impact.rs 的 attribute_is_metadata_only；放行的候选记 no_model，不上卷、不级联，src/model_domain/window_root_plan.rs 的 change_metadata_tier）。 两个容器各只动了 NAME，记 metadata_only，不上卷、不级联；下面的 BRAN-R、EQ-Z2 的记录没有被写过，连候选都不该有（对照）。交付删除记录：src/data_interface/increment_pipeline.rs——交付单元自身被删记 deleted、自身改名记 renamed，下属成员不记；INSERT IGNORE，同一 refno 只留首次事件；前提是该 refno 的 datacenter_version 已存在。 PIPE、ZONE 是容器，不是交付单元，不记。 现有的容器改名用例 G04-frmw-rename 打在房间容器上（房间语义盖过了它），这条是普通容器。",
         "note": "rebuild / remove / untouched 说的是第一条腿。同一个名字同时出现在 rebuild 和 remove 里，是「旧 refno 清掉、新 refno 重建」；逐腿的期望和 refno 的前后之分在 legs 里（键是宏的相对路径）。",
         "legs": {
           "meta/container_rename_apply.mac": {

@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
-use crate::data_interface::generation_root::{
+use crate::model_domain::generation_root::{
     configured_delivery_unit_types, resolve_live_element_generation_root,
 };
-use crate::data_interface::model_impact::{
+use crate::model_domain::model_impact::{
     AttributeEffect, attribute_is_metadata_only, classify_attribute_effect,
     generation_reads_attribute, normalize_attribute_name, raw_dchc_code,
 };
@@ -127,9 +127,9 @@ fn room_calculation_status(
         Some(_) => ProcessAck::Stale,
     };
     // 本进程试过这根、没成（ADR-079 账本里还悬着）：库上那一版边是上一版的，库级承诺也救不了它
-    let chasing_here = crate::data_interface::model_root_ledger::entry(
+    let chasing_here = crate::model_domain::model_root_ledger::entry(
         dbnum,
-        crate::data_interface::generation_root::refno_from_e3d(root),
+        crate::model_domain::generation_root::refno_from_e3d(root),
     )
     .is_some_and(|entry| !entry.is_settled());
     if !room_edges_ready(
@@ -736,10 +736,10 @@ impl QueryService {
         let generation_root = tree
             .generation_root_of(
                 refno.refno(),
-                &crate::data_interface::generation_root::configured_delivery_unit_types(),
+                &crate::model_domain::generation_root::configured_delivery_unit_types(),
             )
             .map_err(|error| room_source_error(error, &refno))?
-            .map(|root| crate::data_interface::generation_root::refno_to_e3d(root.root));
+            .map(|root| crate::model_domain::generation_root::refno_to_e3d(root.root));
         let edges = read_room_memberships(&SUL_DB, &refno.to_string())
             .await
             .map_err(|error| QueryError::new("DATABASE_ERROR", error.to_string()))?;
@@ -858,7 +858,7 @@ impl QueryService {
 
     async fn spatial_bounds(&self, args: BoundsArgs) -> Result<Value, QueryError> {
         let refno = parsed_model_refno(&args.refno)?;
-        let source_root = crate::data_interface::generation_root::refno_to_e3d(refno);
+        let source_root = crate::model_domain::generation_root::refno_to_e3d(refno);
         let overlay_present = crate::fast_model::model_memory_store::ModelMemoryStore::global()
             .receipt(
                 crate::fast_model::model_memory_store::ProjectionScope::Current,
@@ -876,7 +876,7 @@ impl QueryService {
             )
             .await
             .map_err(e3d_error)?;
-            !crate::data_interface::model_read_route::route_for(dbnum)
+            !crate::model_domain::model_read_route::route_for(dbnum)
                 .await
                 .map_err(db_error)?
                 .is_database()

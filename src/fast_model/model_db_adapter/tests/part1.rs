@@ -656,7 +656,7 @@ async fn the_one_shot_sweep_takes_the_old_namespace_and_leaves_the_new_rows() {
 /// noun；库里模型面的行只剩几何行本身，没有任何一句 `gen_root` / `root_dependency`。
 #[test]
 fn a_receipt_settles_the_root_in_the_process_ledger_not_in_a_table() {
-    use crate::data_interface::model_root_ledger as ledger;
+    use crate::model_domain::model_root_ledger as ledger;
     let root = RefNo::new(24384, 1);
     let dbnum = root.dbno();
     ledger::forget_dbnum(dbnum);

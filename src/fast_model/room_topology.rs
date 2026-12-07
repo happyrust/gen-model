@@ -7,7 +7,7 @@
 //!   （legacy SQL 是 `array::flatten([id<-pe_owner<-pe, id<-pe_owner<-pe<-pe_owner<-pe])[?noun='PANE']`
 //!   ——孙经**任何**中间 noun，不只 CWALL / CFLOOR；这里逐字照搬）。
 //! - **hh**（`project_hh`）：房间 = `SBFR`，面板 = 直接子元素里的 `PANE`。
-//! 遍历与 [`enumerate_generation_roots_in_subtree`](crate::data_interface::generation_root)
+//! 遍历与 [`enumerate_generation_roots_in_subtree`](crate::model_domain::generation_root)
 //! 同一形状：只认 `SubtreeElement{noun, name, members}` 三格，每个元素恰一次 lookup，成员表
 //! 留在 [`room_panel_groups`]，与 SQL 侧 `'{kw}' in NAME` / `array::last(string::split(NAME,'-'))`
 //! 同义；**空关键字不匹配任何房间**（触发侧 `collect_room_structural_triggers` 同一口径；
@@ -23,7 +23,7 @@ use e3d_io::db_element::DbSet;
 use e3d_io::refno::RefNo;
 
 use crate::e3d_direct::e3d_collector::open_pinned_set;
-use crate::data_interface::generation_root::{
+use crate::model_domain::generation_root::{
     SubtreeElement, refno_from_e3d, subtree_element_from_set,
 };
 use crate::fast_model::e3d_model_service::SourceIndex;

@@ -158,7 +158,7 @@ fn purgeable_mesh_id(record: ProjectedGeometry) -> Option<String> {
 
 /// 进程内投影里这一片子树下的记录引用的键（管身与标准图元的记录不计，见模块文档）。
 pub(crate) fn projected_scope_mesh_ids(refno: RefnoEnum) -> BTreeSet<String> {
-    let root = crate::data_interface::generation_root::refno_to_e3d(refno);
+    let root = crate::model_domain::generation_root::refno_to_e3d(refno);
     ModelMemoryStore::global()
         .records_of_root(ProjectionScope::Current, root)
         .into_iter()
@@ -517,7 +517,7 @@ pub(crate) async fn scope_line_ids(
     refno: RefnoEnum,
     include_durable: bool,
 ) -> anyhow::Result<BTreeSet<String>> {
-    let root = crate::data_interface::generation_root::refno_to_e3d(refno);
+    let root = crate::model_domain::generation_root::refno_to_e3d(refno);
     let mut ids: BTreeSet<String> = ModelMemoryStore::global()
         .lines_of_root(ProjectionScope::Current, root)
         .into_iter()
@@ -1102,7 +1102,7 @@ mod tests {
             "种子：B 的 BOX 一条 geo_relate、分支一根管身、两行共用几何（烘焙实体不建 inst_geo 行）"
         );
 
-        let keys = durable_scope_mesh_ids(&db, crate::data_interface::generation_root::refno_from_e3d(ROOT_A))
+        let keys = durable_scope_mesh_ids(&db, crate::model_domain::generation_root::refno_from_e3d(ROOT_A))
             .await
             .unwrap();
         assert_eq!(keys, BTreeSet::from([BAKED_KEY.to_string()]), "删除集只收烘焙键，标准图元的共用键不进：{keys:?}");

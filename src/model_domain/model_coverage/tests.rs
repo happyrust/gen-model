@@ -19,7 +19,7 @@ use crate::data_interface::increment_host::IncrementHost;
         // 这棵树 CRLF / LF 混用，`include_str!` 原样带回来；探针按 LF 写，先归一。
         let source = include_str!("reconcile.rs").replace("\r\n", "\n");
         // `inner` 自 S5a 起住在 `startup_reconcile.rs`；目录版本核对本体还在本文件。
-        let startup = include_str!("../startup_reconcile.rs").replace("\r\n", "\n");
+        let startup = include_str!("../../data_interface/startup_reconcile.rs").replace("\r\n", "\n");
         let inner = startup
             .split_once("async fn reconcile_model_coverage_at_startup_inner(")
             .expect("inner exists").1;
@@ -218,7 +218,7 @@ use crate::data_interface::increment_host::IncrementHost;
     #[test]
     fn grouped_reconcile_parts_merge_into_one_report() {
         use crate::e3d_direct::cata_cascade_window::CatalogueWindowReport;
-        use crate::data_interface::reverse_reference::CatalogueCascadeReport;
+        use crate::model_domain::reverse_reference::CatalogueCascadeReport;
         let mut merged = CatalogueReconcile::default();
         merged.absorb(CatalogueReconcile {
             stale: vec![7000],
@@ -315,7 +315,7 @@ use crate::data_interface::increment_host::IncrementHost;
                 && enqueue.contains("account.libraries_out_of_scope.push(dbnum);"),
             "被限定挡掉的库要记账、横幅点名，不许静默 continue"
         );
-        let startup = include_str!("../startup_reconcile.rs").replace("\r\n", "\n");
+        let startup = include_str!("../../data_interface/startup_reconcile.rs").replace("\r\n", "\n");
         let inner = startup
             .split_once("async fn reconcile_model_coverage_at_startup_inner(")
             .expect("inner exists").1;
@@ -738,7 +738,7 @@ use crate::data_interface::increment_host::IncrementHost;
 
     #[tokio::test]
     async fn durable_fallback_query_error_preserves_memory_hits_and_treats_misses_as_not_current() {
-        use crate::data_interface::model_root_ledger::{RootEntry, RootOutcome, parse_root};
+        use crate::model_domain::model_root_ledger::{RootEntry, RootOutcome, parse_root};
 
         let lib_hit_root = "24383/10";
         let ledger_hit_root = "24384/20";
@@ -810,8 +810,8 @@ use crate::data_interface::increment_host::IncrementHost;
     /// `anc CONTAINS <外层根>` 同时命中两者的行，回读必须取保守最小值 10，不能拿子根的 20
     #[tokio::test]
     async fn nested_child_root_newer_sesno_does_not_mark_stale_outer_root_current() {
-        use crate::data_interface::generation_root::refno_to_e3d;
-        use crate::data_interface::model_root_ledger::parse_root;
+        use crate::model_domain::generation_root::refno_to_e3d;
+        use crate::model_domain::model_root_ledger::parse_root;
         use crate::fast_model::model_memory_store::packed_refno;
 
         let db = surrealdb::engine::any::connect("mem://")
@@ -920,7 +920,7 @@ use crate::data_interface::increment_host::IncrementHost;
     /// 不退回 `Iterate Table`（即使是没有命中行的未生成根也只点查对应索引键，不扫两张整表）。
     #[tokio::test]
     async fn durable_root_sesno_queries_are_planned_through_anc_and_in_indexes() {
-        use crate::data_interface::model_root_ledger::parse_root;
+        use crate::model_domain::model_root_ledger::parse_root;
 
         let db = surrealdb::engine::any::connect("mem://")
             .await

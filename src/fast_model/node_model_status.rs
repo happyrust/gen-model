@@ -12,8 +12,8 @@ use e3d_io::refno::RefNo;
 use serde::Serialize;
 
 use crate::e3d_direct::direct_tree::DirectTreeService;
-use crate::data_interface::generation_root::{ configured_delivery_unit_types, refno_from_e3d, refno_to_e3d, };
-use crate::data_interface::model_read_route::{MemoryReason, ModelReadRoute};
+use crate::model_domain::generation_root::{ configured_delivery_unit_types, refno_from_e3d, refno_to_e3d, };
+use crate::model_domain::model_read_route::{MemoryReason, ModelReadRoute};
 use crate::e3d_direct::model_source::RootDbError;
 use crate::data_interface::node_generate_ingest::{DataIngestBlock, NodeEnqueueOutcome, Probes, Target};
 use crate::fast_model::node_diff_summary::{
@@ -702,14 +702,14 @@ pub async fn library_status(
     let registry = TaskRegistry::global();
     let data_batch_running = registry.has_running_data_batch_for(dbnum);
     let model_task_running = registry.active_dbnum_model_ensure(dbnum).is_some();
-    let route = crate::data_interface::model_read_route::route(
+    let route = crate::model_domain::model_read_route::route(
         dbnum,
         face,
         row.applied_sesno,
         row.model_sesno,
         data_batch_running,
     );
-    let census = RootCensus::from(crate::data_interface::model_root_ledger::census(dbnum));
+    let census = RootCensus::from(crate::model_domain::model_root_ledger::census(dbnum));
     let columns = verdict(&row, &census, face).columns();
     Ok(LibraryStatus {
         file_latest_sesno: scope.file_latest_sesno,
@@ -739,7 +739,7 @@ pub fn unit_facts(scope: &NodeScope) -> Vec<UnitFacts> {
         .iter()
         .zip(receipts)
         .map(|(root, receipt_sesno)| {
-            let ledger = match crate::data_interface::model_root_ledger::entry(
+            let ledger = match crate::model_domain::model_root_ledger::entry(
                 scope.dbnum,
                 refno_from_e3d(*root),
             ) {
@@ -775,7 +775,7 @@ async fn hydrate_durable_unit_facts_on(
     units: &mut [UnitFacts],
 ) {
     hydrate_durable_unit_facts_with(store_is_durable, read_through, library, units, |roots| async move {
-        crate::data_interface::model_coverage::durable_roots_model_sesnos_on(db, &roots).await
+        crate::model_domain::model_coverage::durable_roots_model_sesnos_on(db, &roots).await
     })
     .await;
 }
@@ -977,7 +977,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::model_read_route::route;
+    use crate::model_domain::model_read_route::route;
     use crate::fast_model::node_diff_summary::{DiffGroup, DiffRow, DiffSummaryStats, UnitTally as DiffUnits};
     use crate::fast_model::unit_versions::UnitVersionImpact;
     use crate::options::DataFace;

@@ -14,9 +14,9 @@ use serde::Deserialize;
 use surrealdb::{Surreal, engine::any::Any};
 
 use crate::data_interface::increment_host::{DataPhase, DiscoveredBatch, IncrementHost, RegenRoot, BatchIntent};
-use crate::data_interface::generation_root::{GenerationRoot, refno_to_e3d};
+use crate::model_domain::generation_root::{GenerationRoot, refno_to_e3d};
 use crate::e3d_direct::model_source::SourceVersion;
-use crate::data_interface::structural_connection::roots_on_owner_chain;
+use crate::model_domain::structural_connection::roots_on_owner_chain;
 
 /// 持久化跨库交接表（每目标库一行，键为 `cross_db_handoff:{target_dbnum}`）。
 pub const HANDOFF_TABLE: &str = "cross_db_handoff";
@@ -282,20 +282,20 @@ pub(crate) fn model_only_batch(
 }
 
 /// I/O：在 `dbnum` 的 `DbSet@target_sesno` 上把元素折成根——`build_set` + `scan_index` + 根枚举，与
-/// [`crate::data_interface::window_root_plan::enumerate_target_roots`] 同一段。阻塞部分进 `spawn_blocking`。
+/// [`crate::model_domain::window_root_plan::enumerate_target_roots`] 同一段。阻塞部分进 `spawn_blocking`。
 pub(crate) async fn fold_at_target(
     dbnum: u32,
     target_sesno: u32,
     elements: Vec<RefNo>,
 ) -> anyhow::Result<FoldedRoots> {
     let service = crate::fast_model::e3d_model_service::E3dModelService::from_current().await?;
-    let unit_types = crate::data_interface::generation_root::configured_delivery_unit_types();
+    let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
     let sesno = (target_sesno > 0).then_some(target_sesno);
     tokio::task::spawn_blocking(move || {
         let file = service.source_file(dbnum)?.to_path_buf();
         let target = service.build_set(dbnum, sesno)?;
         let index = crate::fast_model::e3d_model_service::scan_index(&file, sesno)?;
-        let roots = crate::data_interface::generation_root::enumerate_generation_roots(
+        let roots = crate::model_domain::generation_root::enumerate_generation_roots(
             &target,
             &index.roots,
             &unit_types,
@@ -595,9 +595,9 @@ pub(crate) async fn replay_pending_handoffs(
         }
         if periodic
             && folded.roots.iter().all(|root| {
-                crate::data_interface::model_root_ledger::parse_root(&root.refno).is_some_and(
+                crate::model_domain::model_root_ledger::parse_root(&root.refno).is_some_and(
                     |refno| {
-                        crate::data_interface::model_root_ledger::entry(dbnum, refno)
+                        crate::model_domain::model_root_ledger::entry(dbnum, refno)
                             .is_some_and(|entry| entry.is_refused())
                     },
                 )
@@ -641,7 +641,7 @@ fn named(items: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::generation_root::{GenerationRootKind, refno_from_e3d};
+    use crate::model_domain::generation_root::{GenerationRootKind, refno_from_e3d};
 
     /// 低 13 位放得下的库号在第一个 extent 上的 `word0`（`dbno = word0 & 0x1FFF | …`）。
     fn refno(dbnum: u32, id: u32) -> RefNo { RefNo::new(dbnum | (1 << 13), id) }
@@ -727,11 +727,11 @@ mod tests {
     #[test]
     fn the_handoff_runs_once_after_the_window_lands_and_never_from_the_planner() {
         let manual = concat!(
-            include_str!("manual_update/rollup.rs"),
+            include_str!("../data_interface/manual_update/rollup.rs"),
             "\n",
-            include_str!("manual_update/types.rs"),
+            include_str!("../data_interface/manual_update/types.rs"),
             "\n",
-            include_str!("manual_update.rs"),
+            include_str!("../data_interface/manual_update.rs"),
         )
         .replace("\r\n", "\n");
         let production = manual.split_once("#[cfg(test)]").expect("tests follow").0;
@@ -747,7 +747,7 @@ mod tests {
             .split_once("#[cfg(test)]\nmod tests")
             .expect("tests follow").0;
         assert!(
-            planner.contains("out.cross_db_elements = crate::data_interface::cross_db_handoff::elements_by_dbnum("),
+            planner.contains("out.cross_db_elements = crate::model_domain::cross_db_handoff::elements_by_dbnum("),
             "规划器把跨库元素放进计划"
         );
         assert!(!planner.contains("cross_db_handoff::hand_off("), "规划器（预览共用）不排工");

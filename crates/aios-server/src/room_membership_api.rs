@@ -57,7 +57,7 @@ impl std::fmt::Display for ContainerScope {
 impl std::error::Error for ContainerScope {}
 
 fn refuse_container(noun: &str) -> Result<()> {
-    if aios_database::data_interface::generation_root::is_coarse_hierarchy_noun(noun) {
+    if aios_database::model_domain::generation_root::is_coarse_hierarchy_noun(noun) {
         return Err(ContainerScope {
             noun: noun.trim().to_ascii_uppercase(),
         }
@@ -476,7 +476,7 @@ fn settled_over_roots(
 
 /// 落盘形态的 `settled`：解子树里的全部生成根（读树源的 OWNER 链与成员，不读 `pe`；构件在某个生成根
 async fn durable_settled(refno: RefnoEnum, tree: Arc<DirectTreeService>) -> Result<Settled> {
-    let unit_types = aios_database::data_interface::generation_root::configured_delivery_unit_types();
+    let unit_types = aios_database::model_domain::generation_root::configured_delivery_unit_types();
     let found = tokio::task::spawn_blocking(move || -> Result<Vec<(String, Option<u32>)>> {
         Ok(tree
             .generation_roots_in_subtree(refno.refno(), &unit_types)?
@@ -495,7 +495,7 @@ async fn durable_settled(refno: RefnoEnum, tree: Arc<DirectTreeService>) -> Resu
     };
     let keys: Vec<String> = roots.iter().map(|(key, _)| key.clone()).collect();
     let (current, owed) = tokio::join!(
-        aios_database::data_interface::model_coverage::generation_roots_cache_current(&keys),
+        aios_database::model_domain::model_coverage::generation_roots_cache_current(&keys),
         aios_database::data_interface::room_recompute::owed_dbnums_in_scope(),
     );
     let current = current.map_err(|error| format!("{error:#}"));

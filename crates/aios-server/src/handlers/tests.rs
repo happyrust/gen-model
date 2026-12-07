@@ -20,7 +20,7 @@ use super::*;
 /// → 400 `bad_request`。
 #[test]
 fn datacenter_deletes_filter_validates_the_query_string() {
-    use aios_database::data_interface::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use aios_database::model_domain::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
     let empty = datacenter_deletes_filter(&DatacenterDeletesReq::default()).expect("empty ok");
     assert_eq!(empty, DeleteRecordFilter::default());
     let full = datacenter_deletes_filter(&DatacenterDeletesReq {
@@ -101,7 +101,7 @@ fn datacenter_deletes_filter_validates_the_query_string() {
 /// `zone_unassigned`、与 `zone_refno` 同给 → 400；树只收 `dbnum` / `reason`，`reason` 同一道校验。
 #[test]
 fn datacenter_delete_tree_and_unassigned_filters() {
-    use aios_database::data_interface::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use aios_database::model_domain::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
     let unassigned = datacenter_deletes_filter(&DatacenterDeletesReq {
         unassigned: Some(true),
         dbnum: Some(7997),
@@ -760,7 +760,7 @@ fn dbnum_model_roots_ready_flag_accepts_only_explicit_true_values() {
 /// `model-memory+rocksdb-fallback`。能不能回读只看路由判据。
 #[test]
 fn lagging_model_records_fall_back_to_durable_rows_per_root() {
-    use aios_database::data_interface::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
+    use aios_database::model_domain::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
     use e3d_io::refno::RefNo;
     let rn = |word1: u32| RefNo::new(24383, word1);
     let route = |source, reason| ModelReadRoute {
@@ -835,7 +835,7 @@ fn lagging_model_records_fall_back_to_durable_rows_per_root() {
 
 #[test]
 fn a_node_inside_a_receipted_root_reads_only_what_is_under_it() {
-    use aios_database::data_interface::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
+    use aios_database::model_domain::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
     use e3d_io::refno::RefNo;
     let rn = |word1: u32| RefNo::new(23714, word1);
     let has_receipt = |root: RefNo| root == rn(804);
@@ -871,7 +871,7 @@ fn a_node_inside_a_receipted_root_reads_only_what_is_under_it() {
 
 #[test]
 fn a_node_with_some_receipted_roots_reads_the_rest_from_durable_rows() {
-    use aios_database::data_interface::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
+    use aios_database::model_domain::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
     use e3d_io::refno::RefNo;
     let rn = |word1: u32| RefNo::new(23714, word1);
     let lagging = ModelReadRoute { dbnum: 7330, source: ModelReadSource::Memory, reason: Some(MemoryReason::ModelLagging), };
@@ -924,9 +924,9 @@ fn assert_group_contract(name: &str, body: &Value) {
     );
 }
 
-fn group_contract_store() -> aios_database::data_interface::group_membership::fake_store::FakeStore {
+fn group_contract_store() -> aios_database::model_domain::group_membership::fake_store::FakeStore {
     let r = RefU64::from_two_nums;
-    let mut store = aios_database::data_interface::group_membership::fake_store::FakeStore::default();
+    let mut store = aios_database::model_domain::group_membership::fake_store::FakeStore::default();
     store.add(r(1, 1), "WORL", &[r(1, 2)]);
     store.add(r(1, 2), "SITE", &[r(1, 3)]);
     store.add(r(1, 3), "ZONE", &[r(1, 4)]);
@@ -1022,7 +1022,7 @@ const CONTRACT_ZONE_HASH: u32 = 640_493;
 
 ///    于是回执里多一条 `scosel_unsupported` 槽。VAL-CONTRACT-005 要求「unresolved 里若有
 ///    规则槽，原因码是 scosel_unsupported / scosel_eval_failed」，不真的放一条规则槽进去，
-fn group_contract_rule_store() -> aios_database::data_interface::group_membership::fake_store::FakeStore
+fn group_contract_rule_store() -> aios_database::model_domain::group_membership::fake_store::FakeStore
 {
     use aios_scosel::scosel::{
         ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
@@ -1075,7 +1075,7 @@ fn group_contract_rule_scope() -> ContractScope {
 }
 
 fn contract_layer(
-    members: aios_database::data_interface::group_membership::GroupMembers,
+    members: aios_database::model_domain::group_membership::GroupMembers,
 ) -> aios_database::e3d_direct::direct_tree::ResolvedChildren {
     use aios_database::e3d_direct::direct_tree::{ResolvedChild, ResolvedChildren};
     ResolvedChildren {
@@ -1095,7 +1095,7 @@ fn contract_layer(
 
 #[test]
 fn resolved_children_of_a_gpset_match_the_group_contract() {
-    use aios_database::data_interface::group_membership::resolved_members_on;
+    use aios_database::model_domain::group_membership::resolved_members_on;
     let gpset = RefU64::from_two_nums(2, 11);
     let resolved = resolved_members_on(&group_contract_store(), gpset).unwrap();
     let layer = contract_layer(resolved);
@@ -1120,7 +1120,7 @@ fn resolved_children_of_a_gpset_match_the_group_contract() {
 /// 与 `tree-children-resolved-gpset.json` 逐字相同，差异只在文件名与它背后的场景。
 #[test]
 fn resolved_children_with_the_switch_off_match_the_group_contract_word_for_word() {
-    use aios_database::data_interface::group_membership::{ resolved_members_on, resolved_members_with_policy, };
+    use aios_database::model_domain::group_membership::{ resolved_members_on, resolved_members_with_policy, };
     let r = RefU64::from_two_nums;
     let gpset = r(2, 11);
     let scope = group_contract_rule_scope();
@@ -1156,7 +1156,7 @@ fn resolved_children_with_the_switch_off_match_the_group_contract_word_for_word(
 ///    只能是 `scosel_unsupported` / `scosel_eval_failed` 这两个之一。
 #[test]
 fn resolved_children_of_a_gpset_with_rules_match_the_group_contract() {
-    use aios_database::data_interface::group_membership::resolved_members_with_policy;
+    use aios_database::model_domain::group_membership::resolved_members_with_policy;
     let r = RefU64::from_two_nums;
     let gpset = r(2, 11);
     let scope = group_contract_rule_scope();
@@ -1227,7 +1227,7 @@ fn the_three_member_keys_are_decided_per_row_kind() {
 #[test]
 fn a_rule_member_reaches_the_response_with_all_three_keys() {
     use aios_database::e3d_direct::direct_tree::{ResolvedChild, ResolvedChildren};
-    use aios_database::data_interface::group_membership::fake_store::FakeStore;
+    use aios_database::model_domain::group_membership::fake_store::FakeStore;
     use aios_scosel::scosel::{
         ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
     };
@@ -1281,7 +1281,7 @@ fn a_rule_member_reaches_the_response_with_all_three_keys() {
     let mut scope = FixtureScope::default();
     scope.texts.insert((desc_attribute_hash(), "AREA01PIPE".to_string()), [r(1, 3)].into_iter().collect());
     scope.nouns.insert(ZONE_HASH, [r(1, 3)].into_iter().collect());
-    let resolved = aios_database::data_interface::group_membership::resolved_members_with_policy(
+    let resolved = aios_database::model_domain::group_membership::resolved_members_with_policy(
         &store,
         r(2, 11),
         Some(&scope),
@@ -1315,7 +1315,7 @@ fn a_rule_member_reaches_the_response_with_all_three_keys() {
 
 #[test]
 fn secondary_parents_on_the_ancestor_chain_match_the_group_contract() {
-    use aios_database::data_interface::group_membership::GroupIndex;
+    use aios_database::model_domain::group_membership::GroupIndex;
     let r = RefU64::from_two_nums;
     let store = group_contract_store();
     let index = GroupIndex::build(&store, &[r(1, 1), r(2, 1), r(3, 1)]).unwrap();
@@ -1332,8 +1332,8 @@ fn secondary_parents_on_the_ancestor_chain_match_the_group_contract() {
 
 #[test]
 fn a_rule_hit_secondary_parent_sets_rule_and_keeps_via_null() {
-    use aios_database::data_interface::group_membership::fake_store::FakeStore;
-    use aios_database::data_interface::group_membership::GroupIndex;
+    use aios_database::model_domain::group_membership::fake_store::FakeStore;
+    use aios_database::model_domain::group_membership::GroupIndex;
     use aios_scosel::scosel::{
         ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
     };
@@ -1413,9 +1413,9 @@ fn a_rule_hit_secondary_parent_sets_rule_and_keeps_via_null() {
 #[test]
 fn group_generate_receipts_match_the_group_contract() {
     use aios_database::e3d_direct::direct_tree::GroupGenerationScope;
-    use aios_database::data_interface::generation_root::{GenerationRoot, GenerationRootKind};
-    use aios_database::data_interface::group_membership::expand_group_on;
-    use aios_database::data_interface::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
+    use aios_database::model_domain::generation_root::{GenerationRoot, GenerationRootKind};
+    use aios_database::model_domain::group_membership::expand_group_on;
+    use aios_database::model_domain::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
     let r = RefU64::from_two_nums;
     let store = group_contract_store();
     let root = |refno: RefU64| {
@@ -1471,8 +1471,8 @@ fn group_generate_receipts_match_the_group_contract() {
 
 #[test]
 fn group_records_match_the_group_contract() {
-    use aios_database::data_interface::group_membership::expand_group_on;
-    use aios_database::data_interface::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
+    use aios_database::model_domain::group_membership::expand_group_on;
+    use aios_database::model_domain::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
     use aios_database::fast_model::model_record_reader::ModelRecord;
     let r = RefU64::from_two_nums;
     let scope = expand_group_on(&group_contract_store(), r(2, 11)).unwrap();
@@ -1525,7 +1525,7 @@ fn group_records_match_the_group_contract() {
 #[test]
 fn group_receipts_carry_the_unresolved_detail_on_both_endpoints() {
     use aios_database::e3d_direct::direct_tree::GroupGenerationScope;
-    use aios_database::data_interface::group_membership::expand_group_on;
+    use aios_database::model_domain::group_membership::expand_group_on;
     let r = RefU64::from_two_nums;
     let expanded = expand_group_on(&group_contract_store(), r(2, 11)).unwrap();
     assert_eq!(expanded.unresolved.len(), 3, "{:?}", expanded.unresolved);
@@ -1594,7 +1594,7 @@ fn group_receipts_carry_the_unresolved_detail_on_both_endpoints() {
 #[test]
 fn an_empty_unresolved_list_omits_the_key_on_both_receipts() {
     use aios_database::e3d_direct::direct_tree::GroupGenerationScope;
-    use aios_database::data_interface::group_membership::{UnresolvedReason, UnresolvedSlot};
+    use aios_database::model_domain::group_membership::{UnresolvedReason, UnresolvedSlot};
     let r = RefU64::from_two_nums;
     let scope = GroupGenerationScope { members: vec![r(1, 4)], roots: Vec::new(), unresolved: Vec::new(), };
     let tally = GroupGenerateTally {
@@ -1608,7 +1608,7 @@ fn an_empty_unresolved_list_omits_the_key_on_both_receipts() {
     let generate = group_generate_receipt(&requested, "GPSET".into(), &scope, tally, &[], Vec::new()).unwrap();
     assert!(generate.get("unresolved").is_none(), "空表必须省略该键（不是显式 []）：{generate}");
     assert_eq!(generate["unresolved_count"], json!(0), "{generate}");
-    let records_scope = aios_database::data_interface::group_membership::GroupScope {
+    let records_scope = aios_database::model_domain::group_membership::GroupScope {
         members: vec![r(1, 4)],
         unresolved: Vec::new(),
     };
@@ -1657,7 +1657,7 @@ fn an_empty_unresolved_list_omits_the_key_on_both_receipts() {
 /// 必须沿链找，否则并发第二个 `/model/ensure` 撞上「正在后台生成」回的是 500 而不是 409
 #[tokio::test]
 async fn ensure_error_classifies_domain_causes_buried_under_the_shared_flight() {
-    use aios_database::data_interface::generation_flight::Flights;
+    use aios_database::model_domain::generation_flight::Flights;
     use aios_database::data_interface::on_demand_model::UnresolvableRoot;
 
     async fn through_flight(error: anyhow::Error) -> anyhow::Error {

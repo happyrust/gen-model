@@ -2,8 +2,8 @@
 //! collection -> generation/baking parity. No installed/live project is read.
 use super::orientation_increment_regression_tests::{close, rooms};
 use super::*;
-use crate::data_interface::generation_root::{enumerate_generation_roots, refno_from_e3d, resolve_delivery_unit_types};
-use crate::data_interface::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
+use crate::model_domain::generation_root::{enumerate_generation_roots, refno_from_e3d, resolve_delivery_unit_types};
+use crate::model_domain::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
 use e3d_attlib::db1_hash;
 use e3d_io::record::descriptor::DescriptorValue;
 use e3d_io::record::template::TemplateProvider;

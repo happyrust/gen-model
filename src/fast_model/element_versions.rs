@@ -17,8 +17,8 @@ use aios_e3d_record::db_file_header::session_chain;
 use crate::e3d_direct::direct_store::DirectSchema;
 use crate::e3d_direct::e3d_collector::read_ele_data;
 use crate::e3d_direct::ele_ops::{ EleOperationData, EleOperationDetail, ModifiedElement, diff_ele_data, };
-use crate::data_interface::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
-use crate::data_interface::model_impact::{
+use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
+use crate::model_domain::model_impact::{
     OperationImpact, classify_operation_impact, normalize_attribute_name, raw_dchc_code,
 };
 use crate::fast_model::e3d_model_service::E3dModelService;

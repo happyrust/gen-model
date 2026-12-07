@@ -16,7 +16,7 @@ use crate::data_interface::increment_host::{
     BatchIntent, DataPhase, DiscoveredBatch, Enqueued, IncrementHost, StartupCoverage,
     StartupReconcile,
 };
-use crate::data_interface::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
+use crate::model_domain::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
 
 pub(crate) use aios_increment::reconcile::{
     StartupModelRecoveryPlan, startup_model_recovery_plan,
@@ -240,7 +240,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
     if !catalogue_behind_out_of_scope.is_empty() {
         println!(
             "{}",
-            crate::data_interface::model_coverage::behind_out_of_scope_line(
+            crate::model_domain::model_coverage::behind_out_of_scope_line(
                 &catalogue_behind_out_of_scope
             )
         );
@@ -441,7 +441,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
             model_start_sesno, state.applied_sesno, outcome.info.intent, outcome.info.task_id
         );
     }
-    for line in crate::data_interface::cross_db_handoff::replay_pending_handoffs(
+    for line in crate::model_domain::cross_db_handoff::replay_pending_handoffs(
         increment, "startup", false, None,
     )
     .await
@@ -531,10 +531,10 @@ pub(crate) enum CatchUpOutcome {
 
 /// [`steady_catch_up_verdict`] 的第二道闸：这个库的欠账根（生成根账本里还在赶的）是不是**全**在退避期。
 pub(crate) fn all_chasing_backing_off(dbnum: u32, applied_sesno: i32, now: Instant) -> bool {
-    let chasing = crate::data_interface::model_root_ledger::chasing_entries(dbnum);
+    let chasing = crate::model_domain::model_root_ledger::chasing_entries(dbnum);
     !chasing.is_empty()
         && chasing.iter().all(|(root, _)| {
-            crate::data_interface::model_root_ledger::deferral(dbnum, *root, applied_sesno, now)
+            crate::model_domain::model_root_ledger::deferral(dbnum, *root, applied_sesno, now)
                 .is_some()
         })
 }
@@ -714,7 +714,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
     if enqueued > 0 {
         increment.wake();
     }
-    let _ = crate::data_interface::cross_db_handoff::replay_pending_handoffs(
+    let _ = crate::model_domain::cross_db_handoff::replay_pending_handoffs(
         increment, "catch_up", true, only,
     )
     .await;
@@ -854,7 +854,7 @@ mod tests {
 
     #[test]
     fn the_steady_catch_up_waits_out_a_failed_roots_backoff_and_then_retries() {
-        use crate::data_interface::model_root_ledger as ledger;
+        use crate::model_domain::model_root_ledger as ledger;
         use std::time::Duration;
         // 账本是进程全局的：用自己的 dbnum。
         let dbnum = 995_001;

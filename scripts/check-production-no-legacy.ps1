@@ -4,6 +4,9 @@ $production = @(
   'crates/aios-server/src',
   'src/lib.rs',
   'src/data_interface',
+  'src/e3d_direct',
+  'src/model_domain',
+  'src/store_ops',
   'python/src'
 )
 $forbidden = 'fast_model::legacy|fast_model::mesh_generate|fast_model::gen_model|use\s+[^;]*gen_all_geos_data|process_meshes_update_db_deep\s*\(|process_meshes_by_dbnos\s*\('

@@ -486,7 +486,7 @@ fn dispatch_chunk(
         );
     }
     if is_design {
-        let seeds = crate::data_interface::cata_dependency::seeds_from_elements(
+        let seeds = crate::model_domain::cata_dependency::seeds_from_elements(
             chunk.elements.iter().map(|(_, element)| element),
         );
         dependency_seeds
@@ -567,7 +567,7 @@ async fn persist_dependency_closure(
     progress: Option<&IngestProgress>,
     watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<DependencySummary> {
-    use crate::data_interface::cata_dependency;
+    use crate::model_domain::cata_dependency;
     let rows = cata_dependency::resolve_dependency_rows_on(
         db,
         db_option,
@@ -666,7 +666,7 @@ async fn persist_dependency_closure(
 
 /// 这一批目录依赖记在哪一段（spec 043 FR-041）。有认领到的计数就先定总笔数：每个目录库的依赖事务，
 fn dependency_segment(
-    batches: &crate::data_interface::cata_dependency::DependencyBatches,
+    batches: &crate::model_domain::cata_dependency::DependencyBatches,
     progress: Option<&IngestProgress>,
 ) -> WriteSegment {
     let Some(progress) = progress else {
@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn only_the_claimed_stream_marks_the_dependency_segment() {
-        use crate::data_interface::cata_dependency::{CatalogueBatch, DependencyBatches};
+        use crate::model_domain::cata_dependency::{CatalogueBatch, DependencyBatches};
         let batch = |transactions: usize| CatalogueBatch {
             sesno: 1,
             refnos: Vec::new(),
@@ -1142,7 +1142,7 @@ mod tests {
         use crate::data_interface::dbnum_initialize::{
             baseline_counts_on, two_databases_sharing_a_dbnum,
         };
-        let _memo = crate::data_interface::cata_dependency::memo_test_guard();
+        let _memo = crate::model_domain::cata_dependency::memo_test_guard();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -1,7 +1,7 @@
 use aios_core::SUL_DB;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::model_update_plan::ModelUpdatePlan;
+use crate::model_domain::model_update_plan::ModelUpdatePlan;
 pub use aios_increment::increment_tail::{
     FINALIZE_WINDOW_TX_CHUNK, FinalizeRender, render_confirmed_empty_baseline,
     render_model_root_observation,

@@ -22,7 +22,7 @@ pub(crate) fn projected_tree_entry(record: &ProjectedGeometry) -> Option<RStarBo
     aabb_is_usable(&aabb).then(|| {
         RStarBoundingBox::new(
             aabb,
-            crate::data_interface::generation_root::refno_from_e3d(record.source_refno),
+            crate::model_domain::generation_root::refno_from_e3d(record.source_refno),
             record.noun.clone(),
         )
     })
@@ -1267,7 +1267,7 @@ mod tests {
         let entry = projected_tree_entry(&record).expect("正常记录进树");
         assert_eq!(
             entry.refno,
-            crate::data_interface::generation_root::refno_from_e3d(record.source_refno).refno()
+            crate::model_domain::generation_root::refno_from_e3d(record.source_refno).refno()
         );
         assert_eq!(entry.noun, "BOX");
         assert_eq!(entry.aabb.mins, parry3d::math::Point::new(1.0, 2.0, 3.0));

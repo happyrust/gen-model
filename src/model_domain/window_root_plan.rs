@@ -24,14 +24,14 @@ use e3d_model::increment::{
 use e3d_model::ledger::{ChangeKind, ChangeLedger, Disposition};
 
 use crate::e3d_direct::e3d_collector::open_pinned_set;
-use crate::data_interface::generation_root::{
+use crate::model_domain::generation_root::{
     GenerationRoot, GenerationRootKind, enumerate_from_seeds, enumerate_generation_roots,
     enumerate_generation_roots_in_subtree, is_coarse_hierarchy_noun, is_delivery_unit_noun,
     normalized_noun, noun_is_significant, refno_from_e3d, refno_to_e3d, subtree_element_from_set,
 };
 use crate::data_interface::manual_update::DeliveryUnitSummary;
-use crate::data_interface::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
-use crate::data_interface::rigid_motion::{
+use crate::model_domain::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
+use crate::model_domain::rigid_motion::{
     CandidateKind, TransformClassification, TransformUnit, WindowCandidate,
     classify_transform_roots,
 };
@@ -412,8 +412,8 @@ pub(crate) fn plan_totals_line(report: &IncrementReport) -> String {
 
 /// 「这一窗对这个元素的改动一个字都不碰模型」（e3d-model `plan_update_with` 的谓词，2026-09-08；
 /// 2026-09-15 S6 起回答带档）。
-/// 且**每一个**变了的属性都过 [`crate::data_interface::model_impact::attribute_is_metadata_only`]
-/// [`crate::data_interface::model_impact::metadata_only_tier`] 那一份：全部落在老名单
+/// 且**每一个**变了的属性都过 [`crate::model_domain::model_impact::attribute_is_metadata_only`]
+/// [`crate::model_domain::model_impact::metadata_only_tier`] 那一份：全部落在老名单
 /// `NAME / DESC / PURP / FUNC / LCHKDA` 上回 [`NoModelTier::MetadataOnly`]，否则
 /// [`NoModelTier::UnreadAttribute`]；**只有戳**（`CACHID`，2026-09-19 起还有 `SPAMAP`——名单只有 e3d-model
 /// 戳由 e3d-model 的戳表拿第一票、读取集合守卫拿第二票，跟着别的放行属性时不改档）——档位只进回执三个计数，
@@ -425,7 +425,7 @@ pub(crate) fn change_metadata_tier(diff: &ElementDiff) -> Option<NoModelTier> {
 }
 
 /// [`change_metadata_tier`] 的带 UDA 字典版（GitHub #331）：在原有四条结构门与两票基础上，
-/// 经 [`crate::data_interface::model_impact::metadata_only_tier_with_uda`] 放行字典明确定义为
+/// 经 [`crate::model_domain::model_impact::metadata_only_tier_with_uda`] 放行字典明确定义为
 /// 非数值型的 `:Name` UDA（如 `TEXT`/`WORD`/`LOG`/`REF`）；数值型 UDA（如 `:HXYsize`）与未知 UDA 照旧保守拒放。
 pub(crate) fn change_metadata_tier_with_uda(
     diff: &ElementDiff,
@@ -438,7 +438,7 @@ pub(crate) fn change_metadata_tier_with_uda(
     {
         return None;
     }
-    crate::data_interface::model_impact::metadata_only_tier_with_uda(
+    crate::model_domain::model_impact::metadata_only_tier_with_uda(
         diff.attributes.iter().map(String::as_str),
         uda_catalog,
     )
@@ -465,7 +465,7 @@ pub(crate) fn metadata_only_change_seeds_no_root_with_uda(
         Some(NoModelTier::MetadataOnly) | Some(NoModelTier::UnreadAttribute) => !diff
             .attributes
             .iter()
-            .any(|name| crate::data_interface::model_impact::attribute_is_cache_stamp(name)),
+            .any(|name| crate::model_domain::model_impact::attribute_is_cache_stamp(name)),
         Some(NoModelTier::CacheStamp) | None => false,
     }
 }
@@ -1151,20 +1151,20 @@ pub struct WindowRootSources {
     /// 结构连接正向级联（C2）：变更的结构件正向读 `CREF` / `JOIS` / `JOIE` / `CFRA`、核对回指后
     /// 对端 owner 链上的根。[`Self::impact`] 把它并进 `touched`；开关
     pub structural_connection:
-        crate::data_interface::structural_connection::StructuralConnectionCascade,
+        crate::model_domain::structural_connection::StructuralConnectionCascade,
     /// 电缆端点 / 路由反向级联（C8 同库版）：变更的 `EQUI` / `ELCONN` / `CWBRAN` 到 T 端文件的
-    pub cable_endpoint: crate::data_interface::cable_endpoint::CableEndpointCascade,
+    pub cable_endpoint: crate::model_domain::cable_endpoint::CableEndpointCascade,
     /// 设计侧通用一跳反查（换源计划 P4）：变更元素到 **MDB 每个设计库**的每张 kind-16 反向表点查
     /// 引用者，`POSREF` 的引用者上卷成根由 [`Self::impact`] 并进 `touched`；`COMPRE` 的引用者（支撑件）只在
     /// 反查判不了时把原因交给 [`WindowImpact::cascade_degraded`]（放弃凭证前移）。开关
     /// `model_design_reference_cascade` 关着时是 `DesignReferenceCascade::off()`（零 I/O）。
-    pub design_reference: crate::data_interface::reverse_reference::DesignReferenceCascade,
+    pub design_reference: crate::model_domain::reverse_reference::DesignReferenceCascade,
     /// 按根归因的候选表（刚体前移 ADR-066 S4b 与单元级发布 ADR-080 D10 共用）：候选（两端属主链、
     pub(crate) rigid: RigidMotionSources,
     /// 覆盖账（计划 D3）的输入：账本 [`UpdatePlan::remove`] 里每个被删的模型单元，连同它在 **S 端**
     pub removed_units: Vec<RemovedUnit>,
     /// 元素级变化清单的候选（计划 2026-10-24 W3）：账本按 refno 折成一元素一条，带两端属主链；选完根之后
-    pub(crate) changes: crate::data_interface::task_change_list::WindowChanges,
+    pub(crate) changes: crate::model_domain::task_change_list::WindowChanges,
     /// 元数据门判定为仅缓存戳（[`NoModelTier::CacheStamp`]：`CACHID` / `SPAMAP`）跳变的元素 `(word0, word1)`：
     /// 不得用于跳过结构事件，仅在 `room_definition_change_excluding_cache_stamps` 过滤 `AttributesModified`。
     pub(crate) cache_stamp_refnos: BTreeSet<(u32, u32)>,
@@ -2284,7 +2284,7 @@ impl WindowRootSources {
         base: &Arc<DbSet>,
         target: &Arc<DbSet>,
         unit_types: &[String],
-        design_dbs: &[crate::data_interface::reverse_reference::SourceDb],
+        design_dbs: &[crate::model_domain::reverse_reference::SourceDb],
     ) -> anyhow::Result<Self> {
         let structural_on = crate::options::model_structural_connection_cascade();
         let cable_on = crate::options::model_cable_endpoint_cascade();
@@ -2321,7 +2321,7 @@ impl WindowRootSources {
         base: &Arc<DbSet>,
         target: &Arc<DbSet>,
         unit_types: &[String],
-        design_dbs: &[crate::data_interface::reverse_reference::SourceDb],
+        design_dbs: &[crate::model_domain::reverse_reference::SourceDb],
         policy: WindowCollectPolicy,
     ) -> anyhow::Result<Self> {
         let mut timings = WindowSourceTimings::default();
@@ -2349,7 +2349,7 @@ impl WindowRootSources {
                     let tier = change_metadata_tier_with_uda(diff, uda_catalog);
                     if let (Some(tier), Some(key)) = (
                         tier,
-                        crate::data_interface::task_change_list::parse_refno_key(&diff.refno),
+                        crate::model_domain::task_change_list::parse_refno_key(&diff.refno),
                     ) {
                         tiers.borrow_mut().insert(key, tier);
                         if metadata_only_change_seeds_no_root_with_uda(diff, uda_catalog) {
@@ -2381,7 +2381,7 @@ impl WindowRootSources {
                     return false;
                 }
                 !(drop_no_geometry
-                    && crate::data_interface::model_impact::noun_is_no_geometry_model_entry(
+                    && crate::model_domain::model_impact::noun_is_no_geometry_model_entry(
                         &entry.noun,
                     ))
             })
@@ -2537,7 +2537,7 @@ impl WindowRootSources {
             nested_root_observation(&roots_t, index.owners.as_ref());
         timings.nested = lap(&mut tick);
         // 变化清单的候选（W3）：账本 + T 端属主表在手，删除 / 改挂 / 换类型的再读一次 S 端链（有界）。
-        let changes = crate::data_interface::task_change_list::collect_candidates(
+        let changes = crate::model_domain::task_change_list::collect_candidates(
             &plan,
             index.owners.as_ref(),
             |refno| owner_chain_in_set(base, refno),
@@ -2641,7 +2641,7 @@ impl WindowRootSources {
                     scope.spawn(|| {
                         let started = Instant::now();
                         let cascade =
-                            crate::data_interface::structural_connection::StructuralConnectionCascade::collect(
+                            crate::model_domain::structural_connection::StructuralConnectionCascade::collect(
                                 &plan,
                                 base,
                                 target,
@@ -2654,7 +2654,7 @@ impl WindowRootSources {
             let cable = cable_on.then(|| {
                 scope.spawn(|| {
                     let started = Instant::now();
-                    let sources = crate::data_interface::cable_endpoint::sources_from_plan_with_base_set(
+                    let sources = crate::model_domain::cable_endpoint::sources_from_plan_with_base_set(
                         &plan,
                         Some(base),
                         &base_index.owners,
@@ -2663,7 +2663,7 @@ impl WindowRootSources {
                         &roots_t,
                     );
                     let cascade =
-                        crate::data_interface::cable_endpoint::CableEndpointCascade::from_sources_with_base(
+                        crate::model_domain::cable_endpoint::CableEndpointCascade::from_sources_with_base(
                             &sources,
                             file,
                             target_sesno,
@@ -2685,7 +2685,7 @@ impl WindowRootSources {
                 scope.spawn(|| {
                     let started = Instant::now();
                     let cascade =
-                        crate::data_interface::reverse_reference::DesignReferenceCascade::collect(
+                        crate::model_domain::reverse_reference::DesignReferenceCascade::collect(
                             &plan,
                             index.dbnum,
                             file,
@@ -2703,7 +2703,7 @@ impl WindowRootSources {
             let (structural_connection, structural_ms) = match structural {
                 Some(handle) => handle.join().expect("结构连接级联线程 panic"),
                 None => (
-                    crate::data_interface::structural_connection::StructuralConnectionCascade::off(
+                    crate::model_domain::structural_connection::StructuralConnectionCascade::off(
                     ),
                     Duration::ZERO,
                 ),
@@ -2711,14 +2711,14 @@ impl WindowRootSources {
             let (cable_endpoint, cable_ms) = match cable {
                 Some(handle) => handle.join().expect("电缆端点级联线程 panic"),
                 None => (
-                    crate::data_interface::cable_endpoint::CableEndpointCascade::off(),
+                    crate::model_domain::cable_endpoint::CableEndpointCascade::off(),
                     Duration::ZERO,
                 ),
             };
             let (design_reference, design_ref_ms) = match design {
                 Some(handle) => handle.join().expect("设计引用级联线程 panic"),
                 None => (
-                    crate::data_interface::reverse_reference::DesignReferenceCascade::off(),
+                    crate::model_domain::reverse_reference::DesignReferenceCascade::off(),
                     Duration::ZERO,
                 ),
             };
@@ -2730,14 +2730,14 @@ impl WindowRootSources {
         });
         // GitHub #333：设计引用级联（如 POSREF）命中的同库下游 CWBRAN / EQUI 不在窗口账本里，
         if cable_on && design_on && !design_reference.referrer_roots.is_empty() {
-            let secondary = crate::data_interface::cable_endpoint::secondary_sources_from_roots(
+            let secondary = crate::model_domain::cable_endpoint::secondary_sources_from_roots(
                 &design_reference.referrer_roots,
                 &index.owners,
                 &roots_t,
             );
             if !secondary.is_empty() {
                 let started = Instant::now();
-                let extra = crate::data_interface::cable_endpoint::CableEndpointCascade::from_sources(
+                let extra = crate::model_domain::cable_endpoint::CableEndpointCascade::from_sources(
                     &secondary,
                     file,
                     target_sesno,
@@ -3007,8 +3007,8 @@ pub(crate) fn is_unreadable_plan_note(detail: &str) -> bool {
 }
 
 fn combine_cascade_degraded_reasons(
-    design_reference: &crate::data_interface::reverse_reference::DesignReferenceCascade,
-    cable_endpoint: &crate::data_interface::cable_endpoint::CableEndpointCascade,
+    design_reference: &crate::model_domain::reverse_reference::DesignReferenceCascade,
+    cable_endpoint: &crate::model_domain::cable_endpoint::CableEndpointCascade,
     derived_stale_unreadable: &[e3d_model::pipeline::Incident],
     plan_notes: &[e3d_model::pipeline::Incident],
 ) -> Option<String> {
@@ -3048,9 +3048,9 @@ fn combine_cascade_degraded_reasons(
 }
 
 fn count_unreadable_cascade_members(
-    design_dbs: &[crate::data_interface::reverse_reference::SourceDb],
-    structural_connection: &crate::data_interface::structural_connection::StructuralConnectionCascade,
-    cable_endpoint: &crate::data_interface::cable_endpoint::CableEndpointCascade,
+    design_dbs: &[crate::model_domain::reverse_reference::SourceDb],
+    structural_connection: &crate::model_domain::structural_connection::StructuralConnectionCascade,
+    cable_endpoint: &crate::model_domain::cable_endpoint::CableEndpointCascade,
 ) -> usize {
     let unresolved_member_dbs: BTreeSet<u32> = design_dbs
         .iter()
@@ -3073,7 +3073,7 @@ fn count_unreadable_cascade_members(
 
 /// `roots_S` 里「已发布且安定」的根（ADR-079）：S 端根集减去进程内账本里**还欠着**的根
 pub fn settled_base_roots(dbnum: u32, roots_s: &[PersistedRoot]) -> BTreeSet<RefnoEnum> {
-    let chasing = crate::data_interface::model_root_ledger::chasing_roots(dbnum);
+    let chasing = crate::model_domain::model_root_ledger::chasing_roots(dbnum);
     roots_s
         .iter()
         .map(|root| root.refno)
@@ -3332,7 +3332,7 @@ pub(crate) async fn build_model_update_plan_from_window(
         return Ok(ModelUpdatePlan::default());
     }
     let service = crate::fast_model::e3d_model_service::E3dModelService::from_current().await?;
-    let unit_types = crate::data_interface::generation_root::configured_delivery_unit_types();
+    let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
     let plan_started = Instant::now();
     let planned = tokio::task::spawn_blocking(move || {
         let mut tick = Instant::now();
@@ -3351,7 +3351,7 @@ pub(crate) async fn build_model_update_plan_from_window(
         let sets_ms = lap(&mut tick);
         // P4 逐库并集的输入：一张反向表只答它自己那个库的引用者，跨库引用者只有逐个开
         // 不让这一窗规划失败（`sesno: None` = 反查按文件最新自己开，开不了记进 `unreadable_dbs`、整窗退化点名；GitHub #32）。
-        let design_dbs: Vec<crate::data_interface::reverse_reference::SourceDb> =
+        let design_dbs: Vec<crate::model_domain::reverse_reference::SourceDb> =
             if crate::options::model_design_reference_cascade()
                 || crate::options::model_cable_endpoint_cascade()
             {
@@ -3359,7 +3359,7 @@ pub(crate) async fn build_model_update_plan_from_window(
                     .design_sources()
                     .into_iter()
                     .map(|(dbnum, file, sesno)| {
-                        crate::data_interface::reverse_reference::SourceDb {
+                        crate::model_domain::reverse_reference::SourceDb {
                             dbnum,
                             db_type: "DESI".to_string(),
                             file,
@@ -3405,7 +3405,7 @@ pub(crate) async fn build_model_update_plan_from_window(
     let mut plan = plan_window_roots(&sources.roots_t, &roots_s, &impact);
     let bucket_ms = lap(&mut tick);
     carry_unsettled_generation(
-        &crate::data_interface::model_root_ledger::chasing_roots(dbnum),
+        &crate::model_domain::model_root_ledger::chasing_roots(dbnum),
         &sources.roots_t,
         &mut plan,
     );
@@ -3461,12 +3461,12 @@ pub(crate) async fn build_model_update_plan_from_window(
     {
         let regen_roots: BTreeSet<RefnoEnum> = plan.regen.iter().map(|root| root.root).collect();
         let delete_roots: BTreeSet<RefnoEnum> = plan.delete.iter().map(|root| root.refno).collect();
-        let items = crate::data_interface::task_change_list::resolve(
+        let items = crate::model_domain::task_change_list::resolve(
             &sources.changes.candidates,
             &regen_roots,
             &delete_roots,
         );
-        crate::data_interface::task_change_list::deposit(
+        crate::model_domain::task_change_list::deposit(
             dbnum,
             base_sesno,
             target_sesno,
@@ -3609,7 +3609,7 @@ pub(crate) async fn build_model_update_plan_from_window(
     out.unit_publish_cascade_target_roots = unit_publish_cascade_target_roots;
     // 跨库交接（GitHub #34 前置 2 / #35 / #143）：结构连接的跨库对端、电缆端点的跨库引用者、被支撑的管件换了规格时
     // 不排工——预览与执行共用这一份计划。
-    out.cross_db_elements = crate::data_interface::cross_db_handoff::elements_by_dbnum(
+    out.cross_db_elements = crate::model_domain::cross_db_handoff::elements_by_dbnum(
         sources.cross_db_cascade_elements(),
     );
     // 面板自身的变化（d-819 / ADR-073 D13）：本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL /
@@ -3712,7 +3712,7 @@ pub(crate) async fn build_effective_model_update_plan(
         return build_model_update_plan_from_window(dbnum, db_type, base_sesno, target_sesno).await;
     }
     if db_type.eq_ignore_ascii_case("CATA") {
-        crate::data_interface::model_update_plan::build_model_update_plan(
+        crate::model_domain::model_update_plan::build_model_update_plan(
             &aios_core::SUL_DB,
             aios_core::get_db_option(),
             crate::options::data_face(),
@@ -3810,7 +3810,7 @@ pub(crate) async fn enumerate_target_roots_with_owners(
     target_sesno: u32,
 ) -> anyhow::Result<(Vec<GenerationRoot>, Arc<BTreeMap<(u32, u32), RefNo>>)> {
     let service = crate::fast_model::e3d_model_service::E3dModelService::from_current().await?;
-    let unit_types = crate::data_interface::generation_root::configured_delivery_unit_types();
+    let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
     let sesno = (target_sesno > 0).then_some(target_sesno);
     tokio::task::spawn_blocking(move || {
         let file = service.source_file(dbnum)?.to_path_buf();
@@ -3902,14 +3902,14 @@ async fn load_durable_model_entries_on(
     let inst_rows = inst_rows_raw
         .into_iter()
         .filter_map(|row| {
-            let refno = crate::data_interface::model_root_ledger::parse_root(row.refno.as_deref()?)?;
+            let refno = crate::model_domain::model_root_ledger::parse_root(row.refno.as_deref()?)?;
             Some((refno, row.anc.unwrap_or_default()))
         })
         .collect();
     let tubi_roots = tubi_rows_raw
         .into_iter()
         .flatten()
-        .filter_map(|raw| crate::data_interface::model_root_ledger::parse_root(&raw))
+        .filter_map(|raw| crate::model_domain::model_root_ledger::parse_root(&raw))
         .collect();
     Ok((inst_rows, tubi_roots))
 }
@@ -3926,9 +3926,9 @@ pub(crate) async fn library_target_roots(
         Err(error) => (Vec::new(), Some(error)),
     };
     let (durable, durable_error) =
-        match crate::data_interface::generation_root::enumerate_durable_generation_roots(
+        match crate::model_domain::generation_root::enumerate_durable_generation_roots(
             dbnum,
-            &crate::data_interface::generation_root::configured_delivery_unit_types(),
+            &crate::model_domain::generation_root::configured_delivery_unit_types(),
         )
         .await
         {
@@ -4013,7 +4013,7 @@ pub async fn reconcile_startup_window(
     };
 
     // 账本里还欠着的根：本进程里失败过、还没成的，无条件重排。
-    let chasing = crate::data_interface::model_root_ledger::chasing_entries(dbnum);
+    let chasing = crate::model_domain::model_root_ledger::chasing_entries(dbnum);
     report.unsettled = chasing.len();
 
     let base_sesno = startup_window_base(model_sesno, target_sesno);

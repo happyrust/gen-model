@@ -94,7 +94,7 @@ impl ProjectedGeometry {
     /// e3d-model projection as the Task calculator, never from database rows.
     pub(crate) fn room_inst(&self) -> aios_core::GeomInstQuery {
         use bevy_transform::components::Transform;
-        let refno = crate::data_interface::generation_root::refno_from_e3d(self.source_refno);
+        let refno = crate::model_domain::generation_root::refno_from_e3d(self.source_refno);
         let local = match &self.shape {
             ProjectedShape::Baked => glam::Mat4::IDENTITY,
             ProjectedShape::Canonical {

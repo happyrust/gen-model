@@ -100,12 +100,12 @@ pub struct IncrFileSuccess {
     pub range_eles: BTreeMap<u32, Vec<EleOperationData>>,
     /// The model work this window established, with the delivery-unit rollup
     /// run's per-unit reporting) read it here instead of resolving the rollup a
-    pub model_plan: crate::data_interface::model_update_plan::ModelUpdatePlan,
+    pub model_plan: crate::model_domain::model_update_plan::ModelUpdatePlan,
     /// 尾事务之后那次凭证前移的账（ADR-056 P2-2；plant-ui 计划 G3）。只有窗口规划器
     /// （direct DESI）给了名单或退化原因时才有；老规划器与 CATA / SYST 窗口是 `None`，
     /// 回执上整格不出现。
     pub credential_advance:
-        Option<crate::data_interface::window_root_plan::CredentialAdvanceReceipt>,
+        Option<crate::model_domain::window_root_plan::CredentialAdvanceReceipt>,
 }
 
 /// One file that failed before watermark advance.
@@ -636,7 +636,7 @@ fn dedup_statements_keep_last(statements: Vec<String>) -> Vec<String> {
 /// 一次 `Modified` 里交付单元自身 `NAME` 的 (旧值, 新值)。只看 `modified_attrs ∪
 /// 出现说明以前没名字，没有「改前的位号」可记，回 `None`。值不是文本型也回 `None`。
 fn delivery_unit_name_change(modified: &ModifiedElement) -> Option<(String, String)> {
-    use crate::data_interface::model_impact::normalize_attribute_name;
+    use crate::model_domain::model_impact::normalize_attribute_name;
     fn text(value: &aios_core::NamedAttrValue) -> Option<&str> {
         use aios_core::NamedAttrValue;
         match value {
@@ -709,7 +709,7 @@ pub(crate) fn count_datacenter_delete_statements(statements: &[String]) -> usize
 }
 
 fn retain_finally_live_design_refnos(
-    plan: &mut crate::data_interface::model_update_plan::ModelUpdatePlan,
+    plan: &mut crate::model_domain::model_update_plan::ModelUpdatePlan,
     mut is_live: impl FnMut(RefU64) -> bool,
 ) -> usize {
     let before = plan.design_refnos.len();
@@ -721,10 +721,10 @@ fn retain_finally_live_design_refnos(
 }
 
 fn reconcile_plan_with_live_set(
-    plan: &mut crate::data_interface::model_update_plan::ModelUpdatePlan,
+    plan: &mut crate::model_domain::model_update_plan::ModelUpdatePlan,
     live: &std::collections::HashSet<RefU64>,
 ) -> usize {
-    use crate::data_interface::model_update_plan::ModelWorkAction;
+    use crate::model_domain::model_update_plan::ModelWorkAction;
 
     let mut removed = retain_finally_live_design_refnos(plan, |refno| live.contains(&refno));
     for unit in &mut plan.units {
@@ -799,9 +799,9 @@ fn verify_frozen_source(frozen: &FrozenSource, end_sesno: i32) -> anyhow::Result
 fn reconcile_plan_final_presence(
     frozen: &FrozenSource,
     end_sesno: i32,
-    plan: &mut crate::data_interface::model_update_plan::ModelUpdatePlan,
+    plan: &mut crate::model_domain::model_update_plan::ModelUpdatePlan,
 ) -> anyhow::Result<usize> {
-    use crate::data_interface::model_update_plan::ModelWorkAction;
+    use crate::model_domain::model_update_plan::ModelWorkAction;
 
     let mut candidates = plan
         .design_refnos
@@ -1095,7 +1095,7 @@ impl IncrementPipeline {
         )?;
         let mut model_plan = StageTimings::measure(
             &mut timings.plan,
-            crate::data_interface::window_root_plan::build_effective_model_update_plan(
+            crate::model_domain::window_root_plan::build_effective_model_update_plan(
                 dbnum,
                 db_type,
                 base_sesno,
@@ -1149,7 +1149,7 @@ impl IncrementPipeline {
         // 所依赖的目录链元素先入库，缺依赖的窗口不算落地。闭包解析失败（locator / 文件 I/O）拦水位，
         // 与 DESI 块同纪律；「库不在 MDB / 元素不在」只进 warning。非 DESI 窗口（SYS / DICT）没有目录链。
         let cata_rows = if db_type.eq_ignore_ascii_case("DESI") {
-            let seeds = crate::data_interface::cata_dependency::seeds_from_elements(
+            let seeds = crate::model_domain::cata_dependency::seeds_from_elements(
                 persist_changes.iter().filter_map(|change| match &change.state {
                     crate::e3d_direct::ele_ops::PersistElementState::Add(data)
                     | crate::e3d_direct::ele_ops::PersistElementState::Modified(data) => {
@@ -1164,7 +1164,7 @@ impl IncrementPipeline {
                 let project = env.db_option.project_name.clone();
                 let rows = StageTimings::measure(
                     &mut timings.cata_dependency,
-                    crate::data_interface::cata_dependency::resolve_dependency_rows_on(
+                    crate::model_domain::cata_dependency::resolve_dependency_rows_on(
                         env.db, env.db_option, &project, dbnum, &seeds, watch_policy,
                     ),
                 )
@@ -1297,7 +1297,7 @@ impl IncrementPipeline {
         .await?;
         // 前移那一格只剩回执材料（`DataBatchResult.credential_advance`，ADR-079）：名单上的根
         let credential_advance =
-            crate::data_interface::window_root_plan::CredentialAdvanceReceipt::from_plan(
+            crate::model_domain::window_root_plan::CredentialAdvanceReceipt::from_plan(
                 &model_plan,
             );
 
@@ -1359,7 +1359,7 @@ impl IncrementPipeline {
     /// 之上的容器搬家」（PIPE/ZONE 改挂 OWNER）——那种变更不产生任何模型工作项，
     /// 子树 inst_relate/tubi_relate 行上物化的 `anc` 却已陈旧。
     fn moved_refnos(range_eles: &BTreeMap<u32, Vec<EleOperationData>>) -> Vec<RefU64> {
-        use crate::data_interface::model_impact::{ChangeBucket, user_change_buckets};
+        use crate::model_domain::model_impact::{ChangeBucket, user_change_buckets};
         let mut seen = HashSet::new();
         range_eles
             .values()
@@ -1421,7 +1421,7 @@ impl IncrementPipeline {
     fn collect_cache_invalidation_refnos(
         range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
     ) -> HashSet<RefnoEnum> {
-        use crate::data_interface::model_impact::changed_owner_refnos;
+        use crate::model_domain::model_impact::changed_owner_refnos;
 
         let mut refnos = HashSet::new();
         for operation in range_eles.values().flatten() {
@@ -1567,7 +1567,7 @@ impl IncrementPipeline {
         data: &BTreeMap<u32, Vec<EleOperationData>>,
     ) -> HashMap<RefU64, PeChainView> {
         use crate::e3d_direct::cata_closure::is_valid_ref0;
-        use crate::data_interface::model_impact::{added_owner, owner_change};
+        use crate::model_domain::model_impact::{added_owner, owner_change};
         let mut states: HashMap<RefU64, PeChainView> = HashMap::new();
         for op in data.values().flatten() {
             let entry = states.entry(op.refno).or_default();
@@ -1962,7 +1962,7 @@ impl IncrementPipeline {
         }
 
         let delivery_unit_types =
-            crate::data_interface::generation_root::configured_delivery_unit_types();
+            crate::model_domain::generation_root::configured_delivery_unit_types();
         let changed_refnos = data
             .values()
             .flatten()
@@ -2813,7 +2813,7 @@ mod fold_tests {
 
     #[test]
     fn crash_replay_drops_phantom_design_refnos_from_the_durable_plan() {
-        let mut plan = crate::data_interface::model_update_plan::ModelUpdatePlan {
+        let mut plan = crate::model_domain::model_update_plan::ModelUpdatePlan {
             design_refnos: vec![RefnoEnum::from(refno(1)).to_pdms_str(), RefnoEnum::from(refno(2)).to_pdms_str(),],
             ..Default::default()
         };
@@ -2880,7 +2880,7 @@ mod fold_tests {
 
     #[test]
     fn crash_replay_disables_phantom_generation_units() {
-        let mut plan = crate::data_interface::model_update_plan::ModelUpdatePlan {
+        let mut plan = crate::model_domain::model_update_plan::ModelUpdatePlan {
             units: vec![
                 crate::data_interface::manual_update::DeliveryUnitSummary {
                     root_refno: RefnoEnum::from(refno(1)).to_pdms_str(),
@@ -2904,7 +2904,7 @@ mod fold_tests {
 
     #[test]
     fn regen_root_is_dropped_when_the_target_disappears() {
-        use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
+        use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
         let dead = refno(1);
         let alive = refno(2);
         let removed = refno(3);
@@ -2916,7 +2916,7 @@ mod fold_tests {
             target_refno: RefnoEnum::from(target).to_pdms_str(),
             noun: String::new(),
         };
-        let mut plan = crate::data_interface::model_update_plan::ModelUpdatePlan {
+        let mut plan = crate::model_domain::model_update_plan::ModelUpdatePlan {
             work_items: vec![
                 item(ModelWorkAction::RegenRoot, dead),
                 item(ModelWorkAction::Transform, alive),
@@ -3096,7 +3096,7 @@ mod datacenter_tests {
         chain: ChainMap,
         published_refnos: HashSet<RefU64>,
     ) -> Vec<String> {
-        let unit_types = crate::data_interface::generation_root::resolve_delivery_unit_types(&[]);
+        let unit_types = crate::model_domain::generation_root::resolve_delivery_unit_types(&[]);
         IncrementPipeline::resolve_datacenter_statements_with(
             &BTreeMap::from([(1u32, ops)]),
             &unit_types,
@@ -3548,7 +3548,7 @@ mod datacenter_tests {
         chain.insert(refu(3), row("BRAN", Some(refu(6))));
         let ops = || vec![renamed(refu(3), "BRAN", refu(6), "/A-OLD", "/A-NEW")];
         async fn render(ops: Vec<EleOperationData>, chain: ChainMap) -> Vec<String> {
-            let unit_types = crate::data_interface::generation_root::resolve_delivery_unit_types(&[]);
+            let unit_types = crate::model_domain::generation_root::resolve_delivery_unit_types(&[]);
             IncrementPipeline::resolve_datacenter_statements_with(
                 &BTreeMap::from([(1u32, ops)]),
                 &unit_types,
@@ -3589,7 +3589,7 @@ mod datacenter_tests {
         let asked = std::sync::Mutex::new(Vec::new());
         let statements = IncrementPipeline::resolve_datacenter_statements_with(
             &window,
-            &crate::data_interface::generation_root::resolve_delivery_unit_types(&[]),
+            &crate::model_domain::generation_root::resolve_delivery_unit_types(&[]),
             7997,
             |sesno| {
                 asked.lock().unwrap().push(sesno);
@@ -3721,7 +3721,7 @@ mod datacenter_tests {
                 1u32,
                 vec![modified("FTUB"), EleOperationData::new(refu(3), 1, EleOperationDetail::Deleted),],
             )]),
-            &crate::data_interface::generation_root::resolve_delivery_unit_types(&[]),
+            &crate::model_domain::generation_root::resolve_delivery_unit_types(&[]),
             7997,
             |_| None,
             &HashSet::from([refu(1), refu(3)]),

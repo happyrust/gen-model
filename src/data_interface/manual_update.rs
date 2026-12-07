@@ -36,17 +36,17 @@ use crate::data_interface::increment_manager::{
     INGEST_MAX_DEPTH, ScanGate, duplicate_dbnums, in_scope_with, is_candidate_db_file,
 };
 use crate::data_interface::increment_pipeline::IncrementPipeline;
-use crate::data_interface::model_impact::{
+use crate::model_domain::model_impact::{
     AttributeEffect, OperationImpact, attribute_is_reference, classify_attribute_effect,
     classify_operation_impact, owner_change,
 };
-use crate::data_interface::model_type_scope;
-use crate::data_interface::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
+use crate::model_domain::model_type_scope;
+use crate::model_domain::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
 use crate::data_interface::node_generate_ingest::{
     NodeEnqueueLedger, NodeEnqueueOutcome, Reason as IngestReason,
 };
 use crate::e3d_direct::project_paths::resolve_project_root;
-use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
+use crate::model_domain::rigid_motion::{TransformAnchorWire, TransformUnit};
 use crate::store_ops::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
@@ -68,16 +68,16 @@ pub(crate) const MAX_ANCESTOR_DEPTH: usize = 32;
 /// replace the whole set via [`crate::options::DbOptionExt::delivery_unit_types`]
 /// or extend it via [`crate::options::DbOptionExt::append_delivery_unit_types`].
 pub const DEFAULT_DELIVERY_UNIT_TYPES: &[&str] =
-    crate::data_interface::generation_root::DEFAULT_DELIVERY_UNIT_TYPES;
+    crate::model_domain::generation_root::DEFAULT_DELIVERY_UNIT_TYPES;
 
 /// Resolve the effective delivery-unit type set: defaults ∪ appended, upper-cased
 pub fn resolve_delivery_unit_types(appended: &[String]) -> Vec<String> {
-    crate::data_interface::generation_root::resolve_delivery_unit_types(appended)
+    crate::model_domain::generation_root::resolve_delivery_unit_types(appended)
 }
 
 /// Resolve delivery-unit types from the current runtime config.
 pub fn configured_delivery_unit_types() -> Vec<String> {
-    crate::data_interface::generation_root::configured_delivery_unit_types()
+    crate::model_domain::generation_root::configured_delivery_unit_types()
 }
 
 pub(crate) use aios_increment::discovery::has_data_backing;
@@ -93,7 +93,7 @@ pub(crate) fn release_model_retry(
     dbnum: u32,
 ) -> Option<ModelRetryReleased> {
     let failure = increment.release_batch_failure(dbnum);
-    let backoff_cleared_roots = crate::data_interface::model_root_ledger::clear_backoff(dbnum);
+    let backoff_cleared_roots = crate::model_domain::model_root_ledger::clear_backoff(dbnum);
     if failure.is_none() && backoff_cleared_roots == 0 {
         return None;
     }
@@ -2072,7 +2072,7 @@ impl AiosDBManager {
                             })
                             .unwrap_or(base_sesno);
                         let target_sesno = *pending_range.end() as u32;
-                        let model_plan = crate::data_interface::window_root_plan::
+                        let model_plan = crate::model_domain::window_root_plan::
                             build_effective_model_update_plan(
                                 cand.db_num,
                                 &cand.db_type,
@@ -3547,7 +3547,7 @@ impl AiosDBManager {
                 );
                 // 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素交给那个库的任务——
                 warnings.extend(
-                    crate::data_interface::cross_db_handoff::hand_off(
+                    crate::model_domain::cross_db_handoff::hand_off(
                         &self.increment,
                         dbnum,
                         &success.model_plan.cross_db_elements,
@@ -3594,7 +3594,7 @@ pub(crate) async fn build_transform_target_summaries(
             Ok(Some(pe)) => (pe.noun.trim().to_ascii_uppercase(), pe.name),
             _ => (String::new(), String::new()),
         };
-        let container = crate::data_interface::generation_root::is_coarse_hierarchy_noun(&noun);
+        let container = crate::model_domain::generation_root::is_coarse_hierarchy_noun(&noun);
         out.push(TransformTargetSummary {
             refno: refno.to_pdms_str(),
             noun,

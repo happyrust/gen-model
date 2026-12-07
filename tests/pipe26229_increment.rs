@@ -1,7 +1,7 @@
 //! Pure public planner contract for the screenshot's BRAN 24384/26229.
 //! These tests start AFTER change collection; they do not prove TTY decoding or live convergence.
 use aios_core::{RefnoEnum, pdms_types::RefU64};
-use aios_database::data_interface::{
+use aios_database::model_domain::{
     generation_root::{GenerationRoot, GenerationRootKind},
     model_update_plan::ModelWorkAction,
     window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots},

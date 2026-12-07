@@ -14,11 +14,11 @@ use anyhow::Context;
 
 use aios_e3d_record::direct_index::DbIndexes;
 use super::direct_store::{DirectStore, DirectStoreError};
-use crate::data_interface::generation_root::{
+use crate::model_domain::generation_root::{
     GenerationNode, GenerationRoot, SubtreeElement, enumerate_generation_roots_in_subtree,
     resolve_element_generation_root,
 };
-use crate::data_interface::group_membership::{
+use crate::model_domain::group_membership::{
     GroupIndex, GroupMembers, GroupScope, ResolvedMember, SecondaryParent, UnresolvedSlot,
     expand_group_with_rules_on, is_group_noun, resolved_members_with_rules,
 };

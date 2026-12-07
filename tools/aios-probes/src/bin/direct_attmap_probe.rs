@@ -165,7 +165,7 @@ fn diff_maps(direct: &NamedAttrMap, db: &NamedAttrMap) -> RefnoDiff {
                     d.normalized_keys += 1;
                 } else if db_lossy_view(dv, bv) {
                     d.lossy_keys.push(k.clone());
-                } else if aios_database::data_interface::model_impact::attribute_affects_model(k) {
+                } else if aios_database::model_domain::model_impact::attribute_affects_model(k) {
                     d.mismatches.push((k.clone(), format!("{dv:?}"), format!("{bv:?}")));
                 } else {
                     // 模型中立键两侧值不同：生成链不消费它，产物不受影响，所以不构成
@@ -183,7 +183,7 @@ fn diff_maps(direct: &NamedAttrMap, db: &NamedAttrMap) -> RefnoDiff {
             continue;
         }
         // 模型中立的业务元数据（如项目 UDA CACHID）不构成生成期等价性冲突。
-        if aios_database::data_interface::model_impact::attribute_affects_model(k) {
+        if aios_database::model_domain::model_impact::attribute_affects_model(k) {
             d.only_db.push(k.clone());
         } else {
             d.only_db_neutral.push(k.clone());

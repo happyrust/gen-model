@@ -29,17 +29,17 @@ use crate::data_interface::increment_manager::{
     is_candidate_db_file, skip_reason, watch_scope_admits,
 };
 use crate::data_interface::increment_pipeline::IncrementPipeline;
-use crate::data_interface::model_impact::{
+use crate::model_domain::model_impact::{
     AttributeEffect, OperationImpact, attribute_is_reference, classify_attribute_effect,
     classify_operation_impact, owner_change,
 };
-use crate::data_interface::model_type_scope;
-use crate::data_interface::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
+use crate::model_domain::model_type_scope;
+use crate::model_domain::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
 use crate::data_interface::node_generate_ingest::{
     NodeEnqueueLedger, NodeEnqueueOutcome, Reason as IngestReason,
 };
 use crate::e3d_direct::project_paths::resolve_project_root;
-use crate::data_interface::rigid_motion::{TransformAnchorWire, TransformUnit};
+use crate::model_domain::rigid_motion::{TransformAnchorWire, TransformUnit};
 use crate::store_ops::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
@@ -120,7 +120,7 @@ pub struct DataBatchResult {
     /// 而不是「前移了 0 根」。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_advance:
-        Option<crate::data_interface::window_root_plan::CredentialAdvanceReceipt>,
+        Option<crate::model_domain::window_root_plan::CredentialAdvanceReceipt>,
     /// 本窗模型规划的左端（`model_plan_base_sesno` 的返回值，ADR-092 D1）：收尾的
     /// 等无窗批次是 `None`，任务侧回退到入队声明的 `model_start_sesno`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,20 +216,20 @@ pub struct ModelUnitResult {
     /// 计划 2026-10-24 W1）。`None` = 没拍（读透 / 算不了房间 / 一批超过 64 根 / 读失败 / 老回执）；
     /// `Some([])` = 拍了、不属于任何房间。两格同生共死。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rooms_before: Option<Vec<crate::data_interface::unit_room_snapshot::RoomRef>>,
+    pub rooms_before: Option<Vec<crate::model_domain::unit_room_snapshot::RoomRef>>,
     /// 收尾后挂在哪些房间（同上）：在任务等到本批根的 durable ACK、房间重算跑完之后拍（GitHub #71），
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rooms_after: Option<Vec<crate::data_interface::unit_room_snapshot::RoomRef>>,
+    pub rooms_after: Option<Vec<crate::model_domain::unit_room_snapshot::RoomRef>>,
     /// 开工前这根的几何概要（行数 + 并集包围盒；`unit_geometry_snapshot`，计划 2026-10-24 W4）。`None` = 没拍
     /// （读透 / 一批超过 64 根 / 读失败 / 老回执）；三格同生共死。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_before: Option<crate::data_interface::unit_geometry_snapshot::GeometrySnapshot>,
+    pub geometry_before: Option<crate::model_domain::unit_geometry_snapshot::GeometrySnapshot>,
     /// 收尾后这根的几何概要。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_after: Option<crate::data_interface::unit_geometry_snapshot::GeometrySnapshot>,
+    pub geometry_after: Option<crate::model_domain::unit_geometry_snapshot::GeometrySnapshot>,
     /// 前后按构件对出来的差异：动了 / 多了 / 少了几条，带几个样本 refno。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_diff: Option<crate::data_interface::unit_geometry_snapshot::GeometryDiff>,
+    pub geometry_diff: Option<crate::model_domain::unit_geometry_snapshot::GeometryDiff>,
 }
 
 /// Full result of one manual update execution.

@@ -7,7 +7,7 @@ use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::data_interface::generation_root::{
+use crate::model_domain::generation_root::{
     configured_delivery_unit_types, is_coarse_hierarchy_noun, resolve_live_element_generation_root,
 };
 use crate::data_interface::increment_host::{
@@ -15,11 +15,11 @@ use crate::data_interface::increment_host::{
 };
 use crate::data_interface::manual_update::{generate_unit_model, generation_root_lock};
 use crate::data_interface::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
-use crate::data_interface::model_coverage::{
+use crate::model_domain::model_coverage::{
     SessionRule, generation_root_cache_current, generation_roots_cache_current,
     target_current_under,
 };
-use crate::data_interface::model_scope_regen;
+use crate::model_domain::model_scope_regen;
 use crate::data_interface::tidb_manager::AiosDBManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,10 +90,10 @@ impl AiosDBManager {
     pub async fn clear_model_scope(
         &self,
         requested_refno: RefnoEnum,
-        roots: &[crate::data_interface::generation_root::GenerationRoot],
+        roots: &[crate::model_domain::generation_root::GenerationRoot],
         geometry: ClearGeometry,
     ) -> anyhow::Result<Option<MeshPurgeReport>> {
-        let memory_only = crate::data_interface::model_read_route::memory_only_scope().is_some();
+        let memory_only = crate::model_domain::model_read_route::memory_only_scope().is_some();
         let read_through = crate::options::data_face().is_read_through();
         let unbaselined_durable =
             memory_only && !read_through && crate::options::store_mode().is_durable();
@@ -126,13 +126,13 @@ impl AiosDBManager {
                 .await?;
             if unbaselined_durable {
                 // 未建立库级水位的持久库：按需生成结果也会经写后台落进 RocksDB（GitHub #146）。
-                let target = crate::data_interface::generation_root::refno_to_e3d(requested_refno);
+                let target = crate::model_domain::generation_root::refno_to_e3d(requested_refno);
                 let mut targets = if roots.is_empty() {
                     vec![target]
                 } else {
                     roots
                         .iter()
-                        .map(|root| crate::data_interface::generation_root::refno_to_e3d(root.root))
+                        .map(|root| crate::model_domain::generation_root::refno_to_e3d(root.root))
                         .collect()
                 };
                 targets.push(target);
@@ -148,8 +148,8 @@ impl AiosDBManager {
                 }
                 for scope_root in &targets {
                     let dbnum = scope_root.dbno();
-                    let refno = crate::data_interface::generation_root::refno_from_e3d(*scope_root);
-                    crate::data_interface::model_root_ledger::forget_root(dbnum, refno);
+                    let refno = crate::model_domain::generation_root::refno_from_e3d(*scope_root);
+                    crate::model_domain::model_root_ledger::forget_root(dbnum, refno);
                 }
             }
         } else {
@@ -181,7 +181,7 @@ impl AiosDBManager {
     async fn clear_projected_scope(
         &self,
         requested_refno: RefnoEnum,
-        roots: &[crate::data_interface::generation_root::GenerationRoot],
+        roots: &[crate::model_domain::generation_root::GenerationRoot],
         spool_tombstone: bool,
     ) -> anyhow::Result<()> {
         use crate::data_interface::projection_removal::{self, RemovalRequest, TombstoneSink};
@@ -227,7 +227,7 @@ impl AiosDBManager {
                 let resolve_probe =
                     crate::bench_probe::stage("delete.resolve_generation_roots");
                 let roots =
-                    crate::data_interface::generation_root::resolve_generation_root_refnos_from_nodes(
+                    crate::model_domain::generation_root::resolve_generation_root_refnos_from_nodes(
                         &subtree,
                         &ctx.nodes,
                         unit_types,
@@ -254,7 +254,7 @@ impl AiosDBManager {
         subtree.sort_by_cached_key(RefnoEnum::to_string);
 
         let resolve_probe = crate::bench_probe::stage("delete.resolve_generation_roots");
-        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_durable(
+        let mut roots = crate::model_domain::generation_root::resolve_generation_roots_durable(
             &subtree,
             unit_types,
         )
@@ -343,9 +343,9 @@ impl AiosDBManager {
         // 库里没有逐根凭证行可删（`gen_root` 退役，ADR-079）：这些根在进程内账本上的那一条摘掉，
         // 别让「上一版成了」的记录把刚删掉的几何当成还在。
         for root in &lock_roots {
-            if let Some(refno) = crate::data_interface::model_root_ledger::parse_root(root) {
-                let dbnum = crate::data_interface::generation_root::refno_to_e3d(refno).dbno();
-                crate::data_interface::model_root_ledger::forget_root(dbnum, refno);
+            if let Some(refno) = crate::model_domain::model_root_ledger::parse_root(root) {
+                let dbnum = crate::model_domain::generation_root::refno_to_e3d(refno).dbno();
+                crate::model_domain::model_root_ledger::forget_root(dbnum, refno);
             }
         }
         Ok(())
@@ -386,12 +386,12 @@ impl AiosDBManager {
                 .await;
         }
         static FLIGHTS: std::sync::OnceLock<
-            super::generation_flight::Flights<OnDemandModelResult>,
+            crate::model_domain::generation_flight::Flights<OnDemandModelResult>,
         > = std::sync::OnceLock::new();
         let identity_probe = crate::bench_probe::span("root.source_identity_before");
         let version = generation_source_identity(root).await?;
         drop(identity_probe);
-        let memory_scope = super::model_read_route::memory_only_scope();
+        let memory_scope = crate::model_domain::model_read_route::memory_only_scope();
         let key = format!(
             "{}|{}|{}|{}|{}|{:?}",
             self.db_option.project_name,
@@ -407,7 +407,7 @@ impl AiosDBManager {
             let work =
                 manager.ensure_exact_generation_root_inner(root, root, &noun, force, align_rooms);
             match memory_scope {
-                Some(dbnum) => super::model_read_route::scope_memory_only(dbnum, work).await,
+                Some(dbnum) => crate::model_domain::model_read_route::scope_memory_only(dbnum, work).await,
                 None => work.await,
             }
         });
@@ -464,7 +464,7 @@ impl AiosDBManager {
 
         // 「只写内存」作用域（plan 2026-09-06 §8 R2）：这个库在 rocksdb 里还没准备好，模型面的
         // 状态只在进程内投影里——判「已可用」、数 renderable、都只问投影；durable pending 与
-        let memory_only = crate::data_interface::model_read_route::memory_only_scope().is_some();
+        let memory_only = crate::model_domain::model_read_route::memory_only_scope().is_some();
         // Never report a partially-written model while another generation owns
         // this root. Once the lock is ours, a completed prior run is safe to reuse.
         // process projection: a root only counts as cached once the projection holds it.
@@ -566,7 +566,7 @@ impl AiosDBManager {
                 }
                 let unit_types = configured_delivery_unit_types();
                 let roots =
-                    crate::data_interface::generation_root::resolve_generation_roots_from_nodes(
+                    crate::model_domain::generation_root::resolve_generation_roots_from_nodes(
                         crate::data_interface::helper::ReadVia::Durable,
                         &subtree,
                         &ctx.nodes,
@@ -608,7 +608,7 @@ impl AiosDBManager {
         }
 
         let unit_types = configured_delivery_unit_types();
-        let mut roots = crate::data_interface::generation_root::resolve_generation_roots_durable(
+        let mut roots = crate::model_domain::generation_root::resolve_generation_roots_durable(
             &subtree,
             &unit_types,
         )
@@ -621,13 +621,13 @@ impl AiosDBManager {
     pub async fn ensure_model_scope_generated_from_roots(
         &self,
         requested_refno: RefnoEnum,
-        mut roots: Vec<crate::data_interface::generation_root::GenerationRoot>,
+        mut roots: Vec<crate::model_domain::generation_root::GenerationRoot>,
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         roots.sort_by_key(|root| root.root.to_pdms_str());
         roots.dedup_by_key(|root| root.root);
         // 只写内存 / 读透的清理不删权威库，没有要留痕的洞。
-        let durable_scope = crate::data_interface::model_read_route::memory_only_scope().is_none()
+        let durable_scope = crate::model_domain::model_read_route::memory_only_scope().is_none()
             && !crate::options::data_face().is_read_through();
         let pending = match (durable_scope, force) {
             (true, true) => Some(model_scope_regen::begin(requested_refno, roots.len()).await?),
@@ -645,7 +645,7 @@ impl AiosDBManager {
     async fn regenerate_scope(
         &self,
         requested_refno: RefnoEnum,
-        roots: Vec<crate::data_interface::generation_root::GenerationRoot>,
+        roots: Vec<crate::model_domain::generation_root::GenerationRoot>,
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         // 从进门到出门都算「在用生成输入」：先删要二十多秒，中途不让闲时释放把上一次用过的输入放掉。
@@ -683,7 +683,7 @@ impl AiosDBManager {
         let mut tally = ScopeRootTally::default();
         let mut rooms_aligned = false;
         // 只写内存的库（plan 2026-09-06 §8 R2）：凭证与计数先看投影，RocksDB 介质下允许命中已落盘根。
-        let memory_only = crate::data_interface::model_read_route::memory_only_scope().is_some();
+        let memory_only = crate::model_domain::model_read_route::memory_only_scope().is_some();
         let read_through = crate::options::data_face().is_read_through();
         let durable_cache_allowed = !read_through && crate::options::store_mode().is_durable();
         let current_probe = crate::bench_probe::stage("scope.current_roots");
@@ -778,11 +778,11 @@ impl AiosDBManager {
         let mut start = 0;
         while start < misses.len() {
             let dbnum =
-                crate::data_interface::generation_root::refno_to_e3d(misses[start].root).dbno();
+                crate::model_domain::generation_root::refno_to_e3d(misses[start].root).dbno();
             let mut end = start + 1;
             while end < misses.len()
                 && end - start < batch_width
-                && crate::data_interface::generation_root::refno_to_e3d(misses[end].root).dbno()
+                && crate::model_domain::generation_root::refno_to_e3d(misses[end].root).dbno()
                     == dbnum
             {
                 end += 1;
@@ -856,7 +856,7 @@ impl AiosDBManager {
     async fn generate_scope_group(
         &self,
         requested_refno: RefnoEnum,
-        group: &[crate::data_interface::generation_root::GenerationRoot],
+        group: &[crate::model_domain::generation_root::GenerationRoot],
         force: bool,
         durable_cache_allowed: bool,
         tally: &mut ScopeRootTally,
@@ -1099,7 +1099,7 @@ impl ScopeRootTally {
         &mut self,
         increment: &IncrementHost,
         requested_refno: RefnoEnum,
-        root: &crate::data_interface::generation_root::GenerationRoot,
+        root: &crate::model_domain::generation_root::GenerationRoot,
         error: anyhow::Error,
         forced: bool,
     ) {
@@ -1115,7 +1115,7 @@ impl ScopeRootTally {
     fn failed_as(
         &mut self,
         requested_refno: RefnoEnum,
-        root: &crate::data_interface::generation_root::GenerationRoot,
+        root: &crate::model_domain::generation_root::GenerationRoot,
         rendered: String,
         retryable: bool,
         forced: bool,
@@ -1128,8 +1128,8 @@ impl ScopeRootTally {
             rendered
         );
         if forced && !retryable {
-            let dbnum = crate::data_interface::generation_root::refno_to_e3d(root.root).dbno();
-            crate::data_interface::model_root_ledger::record_failed(
+            let dbnum = crate::model_domain::generation_root::refno_to_e3d(root.root).dbno();
+            crate::model_domain::model_root_ledger::record_failed(
                 dbnum, root.root, &root.noun, 0, &rendered,
             );
         }
@@ -1145,7 +1145,7 @@ impl ScopeRootTally {
         &mut self,
         increment: &IncrementHost,
         requested_refno: RefnoEnum,
-        roots: &[&crate::data_interface::generation_root::GenerationRoot],
+        roots: &[&crate::model_domain::generation_root::GenerationRoot],
         error: anyhow::Error,
         forced: bool,
     ) {
@@ -1247,7 +1247,7 @@ async fn align_room_reference_before_generate(root: RefnoEnum) {
     if !crate::options::room_membership() {
         return;
     }
-    let dbnum = crate::data_interface::generation_root::refno_to_e3d(root).dbno();
+    let dbnum = crate::model_domain::generation_root::refno_to_e3d(root).dbno();
     if dbnum == 0 {
         return;
     }
@@ -1342,7 +1342,7 @@ fn memory_root_current_on_thread(root: RefnoEnum, pinned_window: bool, rule: Ses
 
 async fn generation_source_identity(root: RefnoEnum) -> anyhow::Result<String> {
     tokio::task::spawn_blocking(move || {
-        let native = super::generation_root::refno_to_e3d(root);
+        let native = crate::model_domain::generation_root::refno_to_e3d(root);
         let version = crate::e3d_direct::model_source::root_source_version(native)?;
         cached_commit_token(&version.file)
     })
@@ -1394,16 +1394,16 @@ static COMMIT_TOKENS: std::sync::OnceLock<
 
 /// 冷读行数按「库水位 + 这根账本会话 + 账本遗忘世代」缓存。三格不变，库上的几何行就不会变；
 async fn cached_durable_renderable_count(root: RefnoEnum) -> anyhow::Result<usize> {
-    let native = super::generation_root::refno_to_e3d(root);
+    let native = crate::model_domain::generation_root::refno_to_e3d(root);
     let dbnum = native.dbno();
     let model_sesno = crate::store_ops::dbnum_state::read(dbnum)
         .await?
         .map(|state| state.model_sesno)
         .unwrap_or(0);
-    let ledger_sesno = crate::data_interface::model_root_ledger::entry(dbnum, root)
+    let ledger_sesno = crate::model_domain::model_root_ledger::entry(dbnum, root)
         .map(|entry| entry.source_end_sesno)
         .unwrap_or(0);
-    let forget_epoch = crate::data_interface::model_root_ledger::forget_epoch();
+    let forget_epoch = crate::model_domain::model_root_ledger::forget_epoch();
     let key = (root.refno().0, model_sesno, ledger_sesno, forget_epoch);
     if let Some(hit) = DURABLE_COUNTS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -2035,7 +2035,7 @@ mod tests {
     /// Without project overrides the on-demand path must still recover the
     #[test]
     fn default_units_include_required_types() {
-        let units = crate::data_interface::generation_root::resolve_delivery_unit_types(&[]);
+        let units = crate::model_domain::generation_root::resolve_delivery_unit_types(&[]);
         for required in ["BRAN", "HANG", "SUPPO", "EQUI"] {
             assert!(units.iter().any(|unit| unit == required));
         }
@@ -2085,12 +2085,12 @@ mod tests {
     }
 
     /// 测试用生成根都落在 dbnum 6911（`word0 < 0x2000` 时 dbnum 就是 `word0`），不与别的测试共用账本页。
-    fn scope_root(id: u32, noun: &str) -> crate::data_interface::generation_root::GenerationRoot {
-        crate::data_interface::generation_root::GenerationRoot {
+    fn scope_root(id: u32, noun: &str) -> crate::model_domain::generation_root::GenerationRoot {
+        crate::model_domain::generation_root::GenerationRoot {
             root: aios_core::RefU64::from_two_nums(6911, id).into(),
             noun: noun.into(),
             name: String::new(),
-            kind: crate::data_interface::generation_root::GenerationRootKind::DeliveryUnit,
+            kind: crate::model_domain::generation_root::GenerationRootKind::DeliveryUnit,
         }
     }
 
@@ -2305,9 +2305,9 @@ mod tests {
 
     #[test]
     fn only_non_retryable_failures_of_a_forced_round_enter_the_root_ledger() {
-        use crate::data_interface::model_root_ledger as ledger;
+        use crate::model_domain::model_root_ledger as ledger;
         let dbnum =
-            crate::data_interface::generation_root::refno_to_e3d(scope_root(31, "BRAN").root).dbno();
+            crate::model_domain::generation_root::refno_to_e3d(scope_root(31, "BRAN").root).dbno();
         assert_eq!(dbnum, 6911);
         ledger::forget_dbnum(dbnum);
         let requested = RefnoEnum::from("6911/3");

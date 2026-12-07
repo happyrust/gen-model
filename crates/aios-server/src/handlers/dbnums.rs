@@ -200,8 +200,8 @@ pub(crate) fn datacenter_deletes_time_bound(
 /// `reason` 查询参数：缺省 / 空串 = 两种都要，别的字串 → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_reason(
     raw: Option<&str>,
-) -> Result<Option<aios_database::data_interface::datacenter_delete_reader::DeleteReason>, ApiError> {
-    use aios_database::data_interface::datacenter_delete_reader::DeleteReason;
+) -> Result<Option<aios_database::model_domain::datacenter_delete_reader::DeleteReason>, ApiError> {
+    use aios_database::model_domain::datacenter_delete_reader::DeleteReason;
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
         Some(raw) => DeleteReason::parse(raw).map(Some).ok_or_else(|| {
@@ -214,8 +214,8 @@ pub(crate) fn datacenter_deletes_reason(
 /// 枚举之一 / `since_sesno` 没带 `dbnum` / `from`、`to` 解不出或 `from >= to` → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_filter(
     req: &DatacenterDeletesReq,
-) -> Result<aios_database::data_interface::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
-    use aios_database::data_interface::datacenter_delete_reader::DeleteRecordFilter;
+) -> Result<aios_database::model_domain::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+    use aios_database::model_domain::datacenter_delete_reader::DeleteRecordFilter;
     let mut zone_refnos = Vec::new();
     for raw in req
         .zone_refno
@@ -274,10 +274,10 @@ pub(crate) fn datacenter_deletes_filter(
 pub async fn datacenter_deletes(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeletesReq>,
-) -> Result<Json<aios_database::data_interface::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
+) -> Result<Json<aios_database::model_domain::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_deletes_filter(&req)?;
-    let page = aios_database::data_interface::datacenter_delete_reader::list_delete_records_with(
+    let page = aios_database::model_domain::datacenter_delete_reader::list_delete_records_with(
         &aios_core::SUL_DB,
         &filter,
         &aios_database::fast_model::name_diff_source::configured_name_rules(),
@@ -301,9 +301,9 @@ pub struct DatacenterDeleteTreeReq {
 
 pub(crate) fn datacenter_delete_tree_filter(
     req: &DatacenterDeleteTreeReq,
-) -> Result<aios_database::data_interface::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+) -> Result<aios_database::model_domain::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
     Ok(
-        aios_database::data_interface::datacenter_delete_reader::DeleteRecordFilter {
+        aios_database::model_domain::datacenter_delete_reader::DeleteRecordFilter {
             dbnum: req.dbnum,
             reason: datacenter_deletes_reason(req.reason.as_deref())?,
             ..Default::default()
@@ -318,10 +318,10 @@ pub(crate) fn datacenter_delete_tree_filter(
 pub async fn datacenter_delete_tree(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeleteTreeReq>,
-) -> Result<Json<aios_database::data_interface::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
+) -> Result<Json<aios_database::model_domain::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_delete_tree_filter(&req)?;
-    let tree = aios_database::data_interface::datacenter_delete_reader::delete_record_tree_with(
+    let tree = aios_database::model_domain::datacenter_delete_reader::delete_record_tree_with(
         &aios_core::SUL_DB,
         &filter,
         &aios_database::fast_model::name_diff_source::configured_name_rules(),
@@ -488,7 +488,7 @@ pub async fn name_diff(
                     format!("dbnum {dbnum} 还没有入库（应用水位为 0）：缺省入口没有目标会话"),
                 )
             })?;
-            let ledger = aios_database::data_interface::name_keyed_ledger::read_published_ledger(
+            let ledger = aios_database::model_domain::name_keyed_ledger::read_published_ledger(
                 &aios_core::SUL_DB,
                 dbnum,
             )
@@ -525,7 +525,7 @@ pub async fn name_diff(
 }
 
 pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::fast_model::name_diff_source::NameDiffReport) {
-    use aios_database::data_interface::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
+    use aios_database::model_domain::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
     let mut names = aios_database::fast_model::name_diff_source::names_to_check_elsewhere(report);
     if names.is_empty() {
         return;
@@ -832,8 +832,8 @@ pub(crate) fn append_cold_read_through_dbnums_with_sizes(
                 "cache_epoch": 0,
                 "cached_pe_rows": 0,
                 // 冷行 = 读透形态从未摄入的库：模型只在进程内投影里。
-                "model_source": aios_database::data_interface::model_read_route::ModelReadSource::Memory.as_str(),
-                "model_source_reason": aios_database::data_interface::model_read_route::MemoryReason::ReadThrough.as_str()
+                "model_source": aios_database::model_domain::model_read_route::ModelReadSource::Memory.as_str(),
+                "model_source_reason": aios_database::model_domain::model_read_route::MemoryReason::ReadThrough.as_str()
             })
         })
         .collect();
@@ -905,7 +905,7 @@ pub(crate) fn annotate_model_source(
         };
         let applied = watermark("applied_sesno").unwrap_or_default();
         let model = watermark("model_sesno");
-        let route = aios_database::data_interface::model_read_route::route_with_optional_model_watermark(
+        let route = aios_database::model_domain::model_read_route::route_with_optional_model_watermark(
             dbnum,
             data_face,
             applied,
@@ -1540,7 +1540,7 @@ pub async fn model_records(
         }
     }
     let dbnum = dbnum.expect("requested_generation_roots guarantees at least one root");
-    let route = aios_database::data_interface::model_read_route::route_for(dbnum)
+    let route = aios_database::model_domain::model_read_route::route_for(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
     let read_started = std::time::Instant::now();
@@ -1630,7 +1630,7 @@ pub(crate) struct CollectedRecords {
 /// 按 `route` 取一批同属 `route.dbnum` 的根的记录：每个请求根先按祖先展成要读的生成根、逐根读出，
 /// 并给出这批的来源标签与没发布完的根。单根 / 多根批量请求整批走一次，分组请求按成员所属的库每库一次。
 pub(crate) async fn collect_model_records(
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
+    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
     roots: &[String],
     parsed_roots: &[e3d_io::refno::RefNo],
     page: Option<(usize, usize)>,
@@ -1745,7 +1745,7 @@ pub(crate) async fn collect_model_records(
     });
     let source = records_source_label(route, memory_overlay_used, &durable_fallback_roots);
     let incomplete_roots = if route.is_database()
-        || !aios_database::data_interface::model_read_route::publication_policy(true).uses_process_store()
+        || !aios_database::model_domain::model_read_route::publication_policy(true).uses_process_store()
     {
         Vec::new()
     } else {
@@ -1811,7 +1811,7 @@ impl RecordRead {
 
 /// 每个请求节点展成要做的几次读（[`RecordRead`]），连同回读过 durable 的那些请求节点的名字。
 pub(crate) fn expand_requested_roots(
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
+    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
     roots: &[String],
     parsed_roots: &[e3d_io::refno::RefNo],
     has_receipt: impl Fn(e3d_io::refno::RefNo) -> bool,
@@ -1853,7 +1853,7 @@ pub(crate) fn expand_requested_roots(
 
 /// `/model/records` 回执的 `source` 一格。
 pub(crate) fn records_source_label(
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
+    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
     memory_overlay_used: bool,
     durable_fallback_roots: &[String],
 ) -> &'static str {
@@ -1959,7 +1959,7 @@ pub(crate) async fn model_records_of_group(
     let mut durable_fallback_roots = Vec::new();
     let mut incomplete_roots = Vec::new();
     for (dbnum, names) in batches {
-        let route = aios_database::data_interface::model_read_route::route_for(dbnum)
+        let route = aios_database::model_domain::model_read_route::route_for(dbnum)
             .await
             .map_err(ApiError::from_domain)?;
         let parsed = names
@@ -2011,7 +2011,7 @@ pub(crate) struct GroupRecordsFetch {
     pub(crate) by_member:
         std::collections::HashMap<String, Vec<aios_database::fast_model::model_record_reader::ModelRecord>>,
     pub(crate) routes: Vec<Value>,
-    pub(crate) routed: Vec<aios_database::data_interface::model_read_route::ModelReadRoute>,
+    pub(crate) routed: Vec<aios_database::model_domain::model_read_route::ModelReadRoute>,
     pub(crate) sources: Vec<&'static str>,
     pub(crate) durable_fallback_roots: Vec<String>,
     pub(crate) incomplete_roots: Vec<String>,
@@ -2021,7 +2021,7 @@ pub(crate) struct GroupRecordsFetch {
 pub(crate) fn group_records_route(
     dbnum: u32,
     source: &str,
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
+    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
 ) -> Value {
     json!({
         "dbnum": dbnum,
@@ -2035,7 +2035,7 @@ pub(crate) fn group_records_route(
 /// 分组 records 的回执（契约见分组计划 §2.4）：逐库取到的记录按成员先后合并、去重、分页。取数在
 pub(crate) fn group_records_body(
     requested: &str,
-    scope: &aios_database::data_interface::group_membership::GroupScope,
+    scope: &aios_database::model_domain::group_membership::GroupScope,
     fetched: GroupRecordsFetch,
     snapshot_epoch: u64,
     session_vector: Vec<Value>,

@@ -35,7 +35,7 @@ use e3d_io::refno::RefNo;
 use e3d_model::increment::UpdatePlan;
 use e3d_model::ledger::{ChangeKind, Disposition, LedgerEntry};
 
-use crate::data_interface::generation_root::{GenerationRoot, refno_from_e3d, refno_to_e3d};
+use crate::model_domain::generation_root::{GenerationRoot, refno_from_e3d, refno_to_e3d};
 
 /// owner 链上溯的步数上限（与 `window_root_plan` 里其它链走法同值）。
 const OWNER_CHAIN_LIMIT: usize = 256;
@@ -110,7 +110,7 @@ fn detail_touches_placement_attr(detail: &str) -> bool {
     let raw = detail.strip_suffix(" 变了").unwrap_or(detail);
     raw.split(" / ")
         .map(str::trim)
-        .any(|attr| crate::data_interface::model_impact::raw_dchc_code(attr) == Some(3))
+        .any(|attr| crate::model_domain::model_impact::raw_dchc_code(attr) == Some(3))
 }
 
 /// 账本中被元数据门或规划器判为 `NoModel` 的元素键集合。
@@ -640,8 +640,8 @@ impl StructuralConnectionCascade {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::generation_root::GenerationRootKind;
-    use crate::data_interface::window_root_plan::{WindowImpact, plan_window_roots};
+    use crate::model_domain::generation_root::GenerationRootKind;
+    use crate::model_domain::window_root_plan::{WindowImpact, plan_window_roots};
     use aios_core::RefU64;
 
     const DB: u32 = 24384;
@@ -1166,8 +1166,8 @@ mod tests {
         use e3d_io::db_element::{DbFilePin, template_file_for};
         use super::*;
         use crate::e3d_direct::direct_store::DirectSchema;
-        use crate::data_interface::generation_root::{ enumerate_generation_roots, resolve_delivery_unit_types, };
-        use crate::data_interface::window_root_plan::{PersistedRoot, WindowRootSources};
+        use crate::model_domain::generation_root::{ enumerate_generation_roots, resolve_delivery_unit_types, };
+        use crate::model_domain::window_root_plan::{PersistedRoot, WindowRootSources};
         use crate::fast_model::e3d_model_service::scan_index;
 
         /// 这些用例读本机安装的 E3D 样例库（DESI），CI 上没有。以前靠 `#[ignore]`
@@ -1215,7 +1215,7 @@ mod tests {
                     })
                     .collect();
             let run = |on: bool| {
-                let policy = crate::data_interface::window_root_plan::WindowCollectPolicy::from_options()
+                let policy = crate::model_domain::window_root_plan::WindowCollectPolicy::from_options()
                     .with_structural(on);
                 let sources = WindowRootSources::collect_with_policy(
                     file,
@@ -1511,7 +1511,7 @@ mod tests {
             assert_eq!(accounted.far_end_cross_db.len(), cascading);
             assert_eq!(accounted.far_end_without_root, 0);
             assert!(accounted.far_end_roots.is_empty());
-            use crate::data_interface::cross_db_handoff::{ elements_by_dbnum, fold_elements_to_roots, parse_refno, };
+            use crate::model_domain::cross_db_handoff::{ elements_by_dbnum, fold_elements_to_roots, parse_refno, };
             let handoff = elements_by_dbnum(
                 accounted
                     .far_end_cross_db
@@ -1903,7 +1903,7 @@ mod tests {
                         noun: root.noun,
                     })
                     .collect();
-            let policy = crate::data_interface::window_root_plan::WindowCollectPolicy::from_options()
+            let policy = crate::model_domain::window_root_plan::WindowCollectPolicy::from_options()
                 .with_structural(false);
             let sources = WindowRootSources::collect_with_policy(
                 file,

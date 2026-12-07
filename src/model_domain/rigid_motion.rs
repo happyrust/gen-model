@@ -10,7 +10,7 @@ use aios_core::RefnoEnum;
 use glam::{DMat3, DMat4, DVec3, DVec4};
 use serde::{Deserialize, Serialize};
 
-use crate::data_interface::generation_root::{GenerationRoot, refno_to_e3d};
+use crate::model_domain::generation_root::{GenerationRoot, refno_to_e3d};
 use crate::fast_model::model_memory_store::{ProjectedGeometry, packed_refno};
 
 /// 线性部分与单位阵逐元素之差小于它就当纯平移。
@@ -318,7 +318,7 @@ pub fn republish_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::generation_root::{GenerationRootKind, refno_from_e3d};
+    use crate::model_domain::generation_root::{GenerationRootKind, refno_from_e3d};
     use crate::fast_model::model_memory_store::{ProjectedShape, ProjectedTube};
     use e3d_io::refno::RefNo;
     use e3d_model::elmodl::GeometryId;

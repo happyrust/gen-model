@@ -317,10 +317,10 @@ pub const GEN_MODEL_READ_MODULES: [&str; 10] = [
     "src/fast_model/room_predicate.rs",
     "src/fast_model/room_resident.rs",
     "src/data_interface/room_read_through.rs",
-    "src/data_interface/structural_connection.rs",
-    "src/data_interface/cable_endpoint.rs",
-    "src/data_interface/window_root_plan.rs",
-    "src/data_interface/rigid_motion.rs",
+    "src/model_domain/structural_connection.rs",
+    "src/model_domain/cable_endpoint.rs",
+    "src/model_domain/window_root_plan.rs",
+    "src/model_domain/rigid_motion.rs",
 ];
 
 /// e3d-io 目录表达式求值环境（`DbElementParamEnv`）——替生成器读属性的第三处。这一侧整体**只作文档、不进判决**，
@@ -672,8 +672,8 @@ pub fn noun_is_no_geometry_model_entry(noun: &str) -> bool {
     {
         return false;
     }
-    !crate::data_interface::generation_root::noun_is_significant(&noun)
-        && !crate::data_interface::generation_root::noun_is_primitive(&noun)
+    !crate::model_domain::generation_root::noun_is_significant(&noun)
+        && !crate::model_domain::generation_root::noun_is_primitive(&noun)
         && !caps.geomset
         && !caps.extrusion
         && caps.graphics_behaviour.unwrap_or(0) == 0
@@ -1276,7 +1276,7 @@ mod tests {
     /// 记录（`kind == 3` → `elementReordered(member)`），我们的 `classify_children_delta`
     #[test]
     fn the_reordered_bucket_has_no_producer_and_no_consumer() {
-        let own_source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/data_interface/model_impact.rs"));
+        let own_source = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/model_domain/model_impact.rs"));
         let bucket = concat!("ChangeBucket::", "Reordered");
         assert_eq!(own_source.matches(bucket).count(), 1, "model_impact.rs 里这个桶的提及数变了：它今天只列在 ALL 数组里、没有任何产出点，见 ADR-032 边界 A");
         let src_root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
@@ -1472,7 +1472,7 @@ mod tests {
         let mut core_significant = Vec::new();
         for noun in &point_nouns {
             assert!(is_loop_container_noun(noun), "{noun}: point container must roll up to its real geometry owner");
-            if crate::data_interface::generation_root::core_significant_bit(noun) == Some(true) {
+            if crate::model_domain::generation_root::core_significant_bit(noun) == Some(true) {
                 core_significant.push(noun.clone());
             }
         }
@@ -2318,7 +2318,7 @@ mod tests {
     /// 它是在**设计元素**上读的，所以进第二票（`generation_read_set.json` 的
     #[test]
     fn a_support_whose_component_reference_alone_changed_is_not_let_through_the_metadata_gate() {
-        use crate::data_interface::window_root_plan::{
+        use crate::model_domain::window_root_plan::{
             change_is_metadata_only, change_metadata_tier, metadata_only_change_seeds_no_root,
         };
         assert_eq!(raw_dchc_code("COMPRE"), Some(0));

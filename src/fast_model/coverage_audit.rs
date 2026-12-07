@@ -174,7 +174,7 @@ async fn count_by_noun(refnos: &[RefnoEnum]) -> anyhow::Result<BTreeMap<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::generation_root::{
+    use crate::model_domain::generation_root::{
         GenerationNode, configured_delivery_unit_types, resolve_element_generation_root,
     };
     use crate::e3d_direct::primitives::pe_thing_to_refno;

@@ -15,10 +15,10 @@ use indexmap::IndexMap;
 use serde::Serialize;
 
 use aios_e3d_record::frozen_source::FrozenSource;
-use crate::data_interface::generation_root::{
+use crate::model_domain::generation_root::{
     GenerationRoot, configured_delivery_unit_types, enumerate_generation_roots,
 };
-use crate::data_interface::model_read_route::ModelPublicationPolicy;
+use crate::model_domain::model_read_route::ModelPublicationPolicy;
 use crate::data_interface::model_refresh::{RootGenerationFailure, TargetedGenerationReport};
 use crate::data_interface::task_registry::{
     DbnumModelEnsureAdmission, TaskEntry, TaskRegistry, TaskState,
@@ -439,7 +439,7 @@ async fn start_with_purpose(
     }
 
     let proposed_id = TaskRegistry::new_task_id(&format!("dbnum-model-ensure-{dbnum}"));
-    let publication_policy = crate::data_interface::model_read_route::publication_policy(true);
+    let publication_policy = crate::model_domain::model_read_route::publication_policy(true);
     // 准入前把常驻房间模型对齐到此刻的文件版本（ADR-073 D12），代号在对齐**之后**冻——启动房间屏障
     if purpose.explicit_room_generation().is_none() {
         crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(dbnum).await;
@@ -465,7 +465,7 @@ async fn start_with_purpose(
         room_generation,
     )
     .await?;
-    if crate::data_interface::model_read_route::route_for(dbnum)
+    if crate::model_domain::model_read_route::route_for(dbnum)
         .await?
         .is_database()
     {
@@ -676,7 +676,7 @@ fn spawn_worker(
         let worker_dbnum = snapshot.dbnum;
         let worker_room_generation = snapshot.room_generation.clone();
         let generation = tokio::spawn(async move {
-            crate::data_interface::model_read_route::scope_memory_only(
+            crate::model_domain::model_read_route::scope_memory_only(
                 worker_dbnum,
                 crate::data_interface::model_refresh::ModelRefreshPolicy::
                     generate_roots_report_from_frozen_source(
@@ -835,7 +835,7 @@ pub async fn current_roots(dbnum: u32) -> anyhow::Result<DbnumModelRootsView> {
         dbnum,
         None,
         EnsurePurpose::OnDemand,
-        crate::data_interface::model_read_route::publication_policy(true),
+        crate::model_domain::model_read_route::publication_policy(true),
         crate::fast_model::room_edge_recompute::required_room_generation()?,
     )
     .await?;

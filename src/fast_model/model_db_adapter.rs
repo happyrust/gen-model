@@ -40,7 +40,7 @@ use surrealdb::sql::{
 };
 
 use crate::store_ops::dbnum_state::escape_surql_str;
-use crate::data_interface::generation_root::refno_from_e3d;
+use crate::model_domain::generation_root::refno_from_e3d;
 use crate::fast_model::e3d_mesh_store::geometry_record_id;
 use crate::fast_model::e3d_model_service::{f32_values, geometry_source_refno, transform_value};
 use crate::fast_model::model_memory_store::{
@@ -1683,7 +1683,7 @@ fn record_root_generated(root: RefNo, records: &[ProjectedGeometry], receipt: &R
         .find(|record| record.source_refno == root)
         .map(|record| record.noun.as_str())
         .unwrap_or_default();
-    crate::data_interface::model_root_ledger::record_generated(
+    crate::model_domain::model_root_ledger::record_generated(
         root.dbno(),
         refno_from_e3d(root),
         noun,

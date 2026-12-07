@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use aios_core::{RefnoEnum, pdms_types::RefU64};
-use aios_database::data_interface::{
+use aios_database::model_domain::{
     generation_root::{
         GenerationNode, GenerationRoot, GenerationRootKind, SubtreeElement,
         enumerate_generation_roots_in_subtree, resolve_delivery_unit_types,

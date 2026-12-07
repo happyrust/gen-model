@@ -869,7 +869,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
     if let Some(notice) = increment.watch_mode_notice() {
         eprintln!("*** {notice} ***");
     }
-    if let Some(notice) = crate::data_interface::model_type_scope::mode_notice() {
+    if let Some(notice) = crate::model_domain::model_type_scope::mode_notice() {
         eprintln!("*** {notice} ***");
     }
     startup_step_done(
@@ -1824,7 +1824,7 @@ fn print_startup_complete_banner(
     if let Some(notice) = increment.and_then(|host| host.watch_mode_notice()) {
         println!("  *** {notice}");
     }
-    if let Some(notice) = crate::data_interface::model_type_scope::mode_notice() {
+    if let Some(notice) = crate::model_domain::model_type_scope::mode_notice() {
         println!("  *** {notice}");
     }
     match crate::options::store_mode() {
@@ -1940,7 +1940,7 @@ async fn targeted_model_refresh(
     change: &crate::e3d_direct::mdb_route_directory::RouteRefresh,
 ) {
     use aios_e3d_record::db_generation::{TargetedRefresh, record_targeted_refresh};
-    use crate::data_interface::generation_root::refno_from_e3d;
+    use crate::model_domain::generation_root::refno_from_e3d;
     use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
 
     log::info!(

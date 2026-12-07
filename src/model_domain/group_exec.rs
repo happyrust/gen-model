@@ -275,7 +275,7 @@ mod tests {
     use e3d_io::write::group::attrs;
 
     use super::*;
-    use crate::data_interface::group_write::{ContainerRef, GroupWriteOp, SkipReason, plan_stages};
+    use crate::model_domain::group_write::{ContainerRef, GroupWriteOp, SkipReason, plan_stages};
     use aios_e3d_record::refno_route::refno_dbnum_of;
 
     fn template_dir() -> PathBuf { e3d_io::bundled_schema_root().join("e3d31").join("binaries") }

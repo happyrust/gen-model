@@ -18,8 +18,8 @@ use aios_e3d_record::db_file_header::{SessionStamp, session_chain};
 use crate::e3d_direct::direct_store::DirectSchema;
 use crate::e3d_direct::e3d_collector::read_ele_data;
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, diff_ele_data};
-use crate::data_interface::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
-use crate::data_interface::model_impact::{OperationImpact, classify_operation_impact};
+use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
+use crate::model_domain::model_impact::{OperationImpact, classify_operation_impact};
 use crate::fast_model::e3d_model_service::E3dModelService;
 use crate::fast_model::historical_model::{source_fingerprint, source_service};
 

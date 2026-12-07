@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
-use crate::data_interface::model_impact::{
+use crate::model_domain::model_impact::{
     dchc_change_classes_snapshot, generation_read_set, generation_reads_attribute,
     normalize_attribute_name, raw_dchc_code,
 };
@@ -149,7 +149,7 @@ mod tests {
             let added: Vec<&str> = actual_lines.difference(&expected_lines).copied().collect();
             let removed: Vec<&str> = expected_lines.difference(&actual_lines).copied().collect();
             panic!(
-                "pure metadata snapshot drifted (update src/data_interface/name_diff_pure_metadata_snapshot.txt if intentional).\n  added: {added:?}\n  removed: {removed:?}\n  actual header:\n{}",
+                "pure metadata snapshot drifted (update src/model_domain/name_diff_pure_metadata_snapshot.txt if intentional).\n  added: {added:?}\n  removed: {removed:?}\n  actual header:\n{}",
                 actual.lines().take(10).collect::<Vec<_>>().join("\n")
             );
         }

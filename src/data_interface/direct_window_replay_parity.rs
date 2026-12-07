@@ -15,7 +15,7 @@ use surrealdb::engine::any::Any;
 
 use crate::data_interface::increment_pipeline::{ IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches, };
 use crate::store_ops::increment_tail::render_finalize_tail;
-use crate::data_interface::model_update_plan::ModelUpdatePlan;
+use crate::model_domain::model_update_plan::ModelUpdatePlan;
 use crate::data_interface::table_parity::{
     apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
 };

@@ -393,8 +393,8 @@ fn stage_of(stages: &mut Vec<Stage>, index: usize, refno: RefU64) -> Result<usiz
 mod tests {
     use super::ContainerRef::{Existing, InBatch};
     use super::*;
-    use crate::data_interface::group_membership::UnresolvedReason;
-    use crate::data_interface::group_membership::fake_store::FakeStore;
+    use crate::model_domain::group_membership::UnresolvedReason;
+    use crate::model_domain::group_membership::fake_store::FakeStore;
     use aios_scosel::scosel::{Scosel, encode};
 
     fn r(high: u32, low: u32) -> RefU64 { RefU64::from_two_nums(high, low) }

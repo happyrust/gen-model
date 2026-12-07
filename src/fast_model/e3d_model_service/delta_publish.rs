@@ -33,7 +33,7 @@ use crate::e3d_direct::direct_store::{DbPin, DirectSchema};
 use crate::store_ops::geom_error::GeometryFailurePolicy;
 use crate::e3d_direct::mdb_membership;
 use crate::e3d_direct::model_source;
-use crate::data_interface::rigid_motion::{
+use crate::model_domain::rigid_motion::{
     RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
 };
 use crate::fast_model::e3d_mesh_store::{
@@ -185,7 +185,7 @@ pub(crate) fn baked_room_input(
     let source_refno = geometry_source_refno(geometry_id)?;
     let world_transform = persisted_world_transform(geometry_id, primitive, world);
     Ok(crate::fast_model::room_model::BakedRoomInput {
-        element: crate::data_interface::generation_root::refno_from_e3d(source_refno),
+        element: crate::model_domain::generation_root::refno_from_e3d(source_refno),
         label: geometry_record_id(geometry_id, source_refno),
         world_bounds,
         mesh_id: mesh_id.to_string(),
@@ -458,7 +458,7 @@ pub(crate) fn bake_snapshot(
                 .iter()
                 .map(|element| {
                     geometry_source_refno(&element.geometry_id)
-                        .map(crate::data_interface::generation_root::refno_from_e3d)
+                        .map(crate::model_domain::generation_root::refno_from_e3d)
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             Some(crate::fast_model::room_model::carry_root_edges(

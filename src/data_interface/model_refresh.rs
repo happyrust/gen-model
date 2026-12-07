@@ -246,9 +246,9 @@ impl ModelRefreshPolicy {
         // memory 读源作用域（plan 2026-09-06 §8 R2）不等 ingest 初始化写者，也不把库当权威；发布目标另判：
         // ingest fallback 不走同步的逐根发布、就绪只看投影（`ProjectionOnly`），read-through 的 kv-mem
         // 是本进程正式 process store，仍走逐根模型行 + 房间边 + 回执事务。
-        let memory_only = crate::data_interface::model_read_route::memory_only_for(dbnum);
+        let memory_only = crate::model_domain::model_read_route::memory_only_for(dbnum);
         let publication_policy =
-            crate::data_interface::model_read_route::publication_policy(memory_only);
+            crate::model_domain::model_read_route::publication_policy(memory_only);
         if !memory_only {
             mgr.increment.require_model_generation()?;
         }
@@ -470,7 +470,7 @@ impl ModelRefreshPolicy {
                 let project = aios_core::get_db_option().project_name.clone();
                 let watch_policy = mgr.increment.watch_policy();
                 let _probe = crate::bench_probe::span("gen.cata_dependency_batch");
-                match crate::data_interface::cata_dependency::persist_for_design_subtrees(
+                match crate::model_domain::cata_dependency::persist_for_design_subtrees(
                     &project,
                     dbnum,
                     set,
@@ -505,7 +505,7 @@ impl ModelRefreshPolicy {
                     let project = aios_core::get_db_option().project_name.clone();
                     let watch_policy = mgr.increment.watch_policy();
                     let _probe = crate::bench_probe::span("gen.cata_dependency_per_root");
-                    match crate::data_interface::cata_dependency::persist_for_design_subtree(
+                    match crate::model_domain::cata_dependency::persist_for_design_subtree(
                         &project, dbnum, set, visited, &watch_policy,
                     )
                     .await

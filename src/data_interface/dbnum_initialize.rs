@@ -20,7 +20,7 @@ use e3d_io::refno::RefNo;
 use surrealdb::{Surreal, engine::any::Any};
 
 use aios_e3d_record::frozen_source::FrozenSource;
-use crate::data_interface::generation_root::GenerationRoot;
+use crate::model_domain::generation_root::GenerationRoot;
 use crate::data_interface::ingest_progress;
 use crate::data_interface::manual_update::{ModelUnitResult, UnitGenStatus, UnitKind};
 use crate::store_ops::persist_writer::{
@@ -164,7 +164,7 @@ impl ModelHalfReport {
     /// 两 lane 排空成功之后，把逐根成败记进进程内账本（ADR-079：`gen_root` 回执 / 死信留痕的替身）。
     /// 排在收尾那一笔之前：账本是本进程的工作记录，收尾盖不盖章都要记。
     fn record_in_ledger(&self, dbnum: u32, source_end_sesno: i32) {
-        use crate::data_interface::model_root_ledger as ledger;
+        use crate::model_domain::model_root_ledger as ledger;
         for unit in &self.units {
             match unit.status {
                 UnitGenStatus::Generated => ledger::record_generated_str(
@@ -735,7 +735,7 @@ async fn model_half_inner(
     // 模型增量类型限定是消费门：名单外的根照常存在、只是本进程不生成它（不算失败、不留回执）。
     let (admitted, withheld): (Vec<GenerationRoot>, Vec<GenerationRoot>) = roots
         .into_iter()
-        .partition(|root| crate::data_interface::model_type_scope::admits(&root.noun));
+        .partition(|root| crate::model_domain::model_type_scope::admits(&root.noun));
     if !withheld.is_empty() {
         println!(
             "dbnum={dbnum} 初始化：{} 个根按 model_incremental_types 暂扣不生成",
@@ -746,7 +746,7 @@ async fn model_half_inner(
         .iter()
         .map(|root| {
             (
-                crate::data_interface::generation_root::refno_to_e3d(root.root),
+                crate::model_domain::generation_root::refno_to_e3d(root.root),
                 root.noun.clone(),
             )
         })
@@ -1357,7 +1357,7 @@ mod tests {
             wipe_and_bail,
         };
         use crate::sul_db_link::{LinkLost, SETTLE, is_link_lost};
-        let _memo = crate::data_interface::cata_dependency::memo_test_guard();
+        let _memo = crate::model_domain::cata_dependency::memo_test_guard();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

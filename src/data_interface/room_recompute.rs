@@ -20,7 +20,7 @@
 //! （它那一代与链的差链说不了）。定向成功盖章那一刻把代号在链上的 ACK 一并对齐到链尾（`model_db_adapter::align_room_acks_along_chain`），
 //! 此后本库「ACK ≠ 库上代号」只剩一种含义——盖章之后另一代写的，读侧 `query_service::room_edges_ready` 拿它一票否决。
 
-use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
+use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::data_interface::room_reverse::RoomRoots;
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
 use crate::fast_model::room_resident::RoomReferenceRefresh;
@@ -1333,17 +1333,17 @@ async fn unresolved_elements_are_ignorable(
     }
     let candidates: Vec<RefNo> = unresolved
         .iter()
-        .map(|r| crate::data_interface::generation_root::refno_to_e3d(*r))
+        .map(|r| crate::model_domain::generation_root::refno_to_e3d(*r))
         .collect();
     let Ok(gone) =
-        crate::data_interface::window_root_plan::missing_at_target(dbnum, target_sesno, candidates)
+        crate::model_domain::window_root_plan::missing_at_target(dbnum, target_sesno, candidates)
             .await
     else {
         return false;
     };
     let gone_set: std::collections::HashSet<aios_core::RefnoEnum> = gone
         .into_iter()
-        .map(crate::data_interface::generation_root::refno_from_e3d)
+        .map(crate::model_domain::generation_root::refno_from_e3d)
         .collect();
     let stuck: Vec<aios_core::RefnoEnum> = unresolved
         .iter()
@@ -1358,9 +1358,9 @@ async fn unresolved_elements_are_ignorable(
         .iter()
         .flat_map(|r| unresolved_ancestors.get(r).into_iter().flatten())
         .filter(|level| seen.insert(**level))
-        .map(|level| crate::data_interface::generation_root::refno_to_e3d(*level))
+        .map(|level| crate::model_domain::generation_root::refno_to_e3d(*level))
         .collect();
-    let Ok(gone_ancestors) = crate::data_interface::window_root_plan::missing_at_target(
+    let Ok(gone_ancestors) = crate::model_domain::window_root_plan::missing_at_target(
         dbnum,
         target_sesno,
         ancestor_refnos,
@@ -1371,7 +1371,7 @@ async fn unresolved_elements_are_ignorable(
     };
     let gone_anc_set: std::collections::HashSet<aios_core::RefnoEnum> = gone_ancestors
         .into_iter()
-        .map(crate::data_interface::generation_root::refno_from_e3d)
+        .map(crate::model_domain::generation_root::refno_from_e3d)
         .collect();
     stuck.iter().all(|r| {
         unresolved_ancestors.get(r).is_some_and(|chain| {
@@ -1463,12 +1463,12 @@ async fn apply_targeted_room_update_for_dbnum(
                 .unwrap_or_default()
                 .max(0) as u32;
             if let Ok(roots) =
-                crate::data_interface::window_root_plan::enumerate_target_roots(dbnum, target_sesno)
+                crate::model_domain::window_root_plan::enumerate_target_roots(dbnum, target_sesno)
                     .await
             {
                 let library_roots: Vec<RefNo> = roots
                     .iter()
-                    .map(|r| crate::data_interface::generation_root::refno_to_e3d(r.root))
+                    .map(|r| crate::model_domain::generation_root::refno_to_e3d(r.root))
                     .collect();
                 let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
                 let mut panel_statements = render_panel_delta_statements(delta);
@@ -2036,7 +2036,7 @@ pub(crate) fn split_unresolved_by_existence(
 ) -> (Vec<aios_core::RefnoEnum>, Vec<aios_core::RefnoEnum>) {
     let gone: std::collections::HashSet<aios_core::RefnoEnum> = gone
         .iter()
-        .map(|refno| crate::data_interface::generation_root::refno_from_e3d(*refno))
+        .map(|refno| crate::model_domain::generation_root::refno_from_e3d(*refno))
         .collect();
     let mut seen = std::collections::HashSet::new();
     let mut stuck = Vec::new();
@@ -2063,7 +2063,7 @@ pub(crate) fn split_stuck_by_ancestry(
 ) -> (Vec<aios_core::RefnoEnum>, Vec<aios_core::RefnoEnum>) {
     let gone: std::collections::HashSet<aios_core::RefnoEnum> = gone_ancestors
         .iter()
-        .map(|refno| crate::data_interface::generation_root::refno_from_e3d(*refno))
+        .map(|refno| crate::model_domain::generation_root::refno_from_e3d(*refno))
         .collect();
     let mut still_stuck = Vec::new();
     let mut out_of_scope = Vec::new();
@@ -2134,7 +2134,7 @@ pub(crate) async fn recompute_targeted_for_library(
     }
     // 折根要靶着本库的根清单；枚举不出来这一路定不了。
     let library_roots =
-        match crate::data_interface::window_root_plan::library_target_roots(dbnum, target_sesno)
+        match crate::model_domain::window_root_plan::library_target_roots(dbnum, target_sesno)
             .await
         {
             Ok(roots) => roots,
@@ -2221,12 +2221,12 @@ pub(crate) async fn recompute_targeted_for_library(
             .or_insert_with(|| anc.clone());
     }
     if !unresolved.is_empty() {
-        let gone = match crate::data_interface::window_root_plan::missing_at_target(
+        let gone = match crate::model_domain::window_root_plan::missing_at_target(
             dbnum,
             target_sesno,
             unresolved
                 .iter()
-                .map(|refno| crate::data_interface::generation_root::refno_to_e3d(*refno))
+                .map(|refno| crate::model_domain::generation_root::refno_to_e3d(*refno))
                 .collect(),
         )
         .await
@@ -2260,9 +2260,9 @@ pub(crate) async fn recompute_targeted_for_library(
                 .iter()
                 .flat_map(|refno| unresolved_ancestors.get(refno).into_iter().flatten())
                 .filter(|level| seen.insert(**level))
-                .map(|level| crate::data_interface::generation_root::refno_to_e3d(*level))
+                .map(|level| crate::model_domain::generation_root::refno_to_e3d(*level))
                 .collect();
-            let gone_ancestors = match crate::data_interface::window_root_plan::missing_at_target(
+            let gone_ancestors = match crate::model_domain::window_root_plan::missing_at_target(
                 dbnum,
                 target_sesno,
                 ancestor_refnos,
@@ -2713,7 +2713,7 @@ async fn recompute_dbnum_room_edges_now_inner(
         Vec::new()
     } else {
         // 覆盖面分母 = 文件侧 DbSet@T ∪ 持久层 pe 的同口径并集（issue #56）：部署包不带
-        match crate::data_interface::window_root_plan::library_target_roots(dbnum, target_sesno)
+        match crate::model_domain::window_root_plan::library_target_roots(dbnum, target_sesno)
             .await
         {
             Ok(roots) => roots,

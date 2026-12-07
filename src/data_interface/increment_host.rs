@@ -856,7 +856,7 @@ pub fn capped_booking(
 }
 
 pub fn retriable_root_failures(units: &[ModelUnitResult]) -> usize {
-    use crate::data_interface::model_root_ledger as ledger;
+    use crate::model_domain::model_root_ledger as ledger;
     units
         .iter()
         .filter(|unit| unit.status != UnitGenStatus::Generated)

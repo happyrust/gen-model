@@ -10,7 +10,7 @@ use super::{
     },
     spatial_tube_index::{self, TubeIndexState},
 };
-use crate::data_interface::generation_root::refno_from_e3d;
+use crate::model_domain::generation_root::refno_from_e3d;
 use aios_core::{GeomInstQuery, RefU64, RefnoEnum};
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use serde::Serialize;
@@ -296,7 +296,7 @@ pub fn durable_center(source: RefU64, records: &[GeomInstQuery]) -> Option<Cente
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::generation_root::refno_to_e3d;
+    use crate::model_domain::generation_root::refno_to_e3d;
     use crate::fast_model::{
         model_memory_store::{ ProjectedGeometry, ProjectedShape, ProjectionCommit, RootReceipt, packed_refno, },
         spatial_query::RawSpatialQuery,

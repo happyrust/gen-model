@@ -97,7 +97,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     // 模型增量类型限定同栏（`model_incremental_types` / `AIOS_MODEL_INCREMENTAL_TYPES`）。
     // 它收窄的是模型生成而不是数据摄入：库初始化时名单外类型的根不生成（`dbnum_initialize`
     let (model_incremental_types, model_type_origin) =
-        aios_database::data_interface::model_type_scope::resolved();
+        aios_database::model_domain::model_type_scope::resolved();
     let model_incremental_types_origin =
         (!model_incremental_types.is_empty()).then(|| model_type_origin.describe());
     let dabacon_tags = aios_e3d_record::dabacon_tag_summary::health_snapshot();
@@ -170,7 +170,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "data_face": aios_database::options::data_face().as_str(),
             "read_through": read_through,
             "dbnum_consistency": serde_json::Value::Null,
-            "model_scope_regen": aios_database::data_interface::model_scope_regen::health_snapshot(),
+            "model_scope_regen": aios_database::model_domain::model_scope_regen::health_snapshot(),
             "version": aios_database::build_info::VERSION,
             "build_id": aios_database::build_info::BUILD_ID,
             "e3d_model_build_id": aios_database::build_info::E3D_MODEL_BUILD_ID,
@@ -195,7 +195,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "whole_library_retries": state.increment.whole_library_retry_snapshot(),
             "node_generate_ingest": aios_database::data_interface::node_generate_ingest::health_block(&state.increment),
             "equip_derived": aios_database::fast_model::cal_model::equip_model::equip_derived_snapshot(),
-            "model_root_backoff": aios_database::data_interface::model_root_ledger::backoff_snapshot(),
+            "model_root_backoff": aios_database::model_domain::model_root_ledger::backoff_snapshot(),
             "model_catch_up_enqueued_total": aios_database::data_interface::startup_reconcile::model_catch_up_enqueued_total(),
             "model_concurrency": aios_database::data_interface::model_concurrency::snapshot(),
             "geometry_concurrency": aios_database::fast_model::concurrency::snapshot(),
@@ -370,7 +370,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "pbs": aios_database::fast_model::pbs_rebuild::health(),
         "model_cache": model_cache_health(true),
         // 本项目此刻生效的最小交付单元名词表。客户端要按元素归并生成根时只能靠它
-        "delivery_unit_types": aios_database::data_interface::generation_root::configured_delivery_unit_types(),
+        "delivery_unit_types": aios_database::model_domain::generation_root::configured_delivery_unit_types(),
         "auto_work_armed": state.increment.is_auto_work_armed(),
         "initialization": state.increment.initialization_snapshot(),
         // direct 形态自 2026-09-02 起也起 worker（只不起 watcher），这里一律报真值。
@@ -398,14 +398,14 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 任务内设备派生量重算的最近一次回执（GitHub #88；进程内，不读库）。`null` = 本进程还没在任务里
         "equip_derived": aios_database::fast_model::cal_model::equip_model::equip_derived_snapshot(),
         // 模型根失败退避（GitHub #72 / ADR-090 D1；进程内账本，不读库）。`null` = 没有根在退避；否则
-        "model_root_backoff": aios_database::data_interface::model_root_ledger::backoff_snapshot(),
+        "model_root_backoff": aios_database::model_domain::model_root_ledger::backoff_snapshot(),
         // 稳态模型补偿累计入队数（WP-E / ADR-090 D1）：周期对账拍上「数据追平、模型落后」
         "model_catch_up_enqueued_total": aios_database::data_interface::startup_reconcile::model_catch_up_enqueued_total(),
         // 运行期目录版本核对的最近一次回执（H1，2026-09-08；进程内，不读库）。摄入形态下
         // 前移 / 周期对账那一拍 / `/update/execute`。`null` = 本进程还没跑过运行期核对
         // （启动那一次在 `initialization.startup.reconcile`）；`stale_catalogue_dbnums` 非空
         // 且 `catalogue_cascade_degraded` 为真 = 前移了却没能精确反查，看 `catalogue_cascade`。
-        "catalogue_reconcile": aios_database::data_interface::model_coverage::catalogue_reconcile_snapshot(),
+        "catalogue_reconcile": aios_database::model_domain::model_coverage::catalogue_reconcile_snapshot(),
         // 运行期生成器身份核对的最近一次回执（GitHub #73；`/update/execute` 触发，启动那一次在
         // `initialization.startup.reconcile.generator_stale_dbnums`）。`null` = 本进程还没跑过；`stale` 非空 =
         // 有库的几何是别的版本 e3d-model 算的，`enqueued` 是已排整库重排的那几个。
@@ -424,7 +424,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "dbnum_consistency_observation": health_census_observation(),
         // 强制范围重生成（先删后生成）还没补回来的范围（issue #59，进程内登记表，不读库）：`pending`
         // `resume` 是启动续跑走到哪了。与两枚水位一样是仪表，不进 degraded / blocking。
-        "model_scope_regen": aios_database::data_interface::model_scope_regen::health_snapshot(),
+        "model_scope_regen": aios_database::model_domain::model_scope_regen::health_snapshot(),
         // 空间树状态机 + 文件/库指纹（现读现比）+ 本次启动的装载裁决
         // （reused / replayed / rebuilt / migrated / degraded / preloaded）。
         "spatial_tree": spatial_tree,
@@ -769,7 +769,7 @@ pub(crate) async fn tree_children_resolved(
 /// 2. `reason` 走 `UnresolvedReason::as_str()`。该枚举**没有** `Serialize`/`Display`
 ///    （`group_membership.rs:71-119` 只有 `Debug, Clone, Copy, PartialEq, Eq`），`as_str()` 是
 pub(crate) fn unresolved_slots_json(
-    slots: &[aios_database::data_interface::group_membership::UnresolvedSlot],
+    slots: &[aios_database::model_domain::group_membership::UnresolvedSlot],
 ) -> Vec<Value> {
     slots
         .iter()
@@ -1006,7 +1006,7 @@ pub(crate) fn tree_secondary_parents<P, N>(
     name_of: N,
 ) -> Option<Vec<Value>>
 where
-    P: Fn(RefU64) -> anyhow::Result<Vec<aios_database::data_interface::group_membership::SecondaryParent>>,
+    P: Fn(RefU64) -> anyhow::Result<Vec<aios_database::model_domain::group_membership::SecondaryParent>>,
     N: Fn(RefU64) -> Option<String>,
 {
     let mut out = Vec::new();

@@ -33,7 +33,7 @@ fn panel_signature_refuses_a_missing_location_and_formats_the_input() {
 
 #[test]
 fn build_set_opens_its_databases_on_the_dedicated_pool() {
-    let source = concat!(include_str!("../../e3d_model_service.rs"), "\n", include_str!("../../e3d_model_service/window_plan.rs"), "\n", include_str!("../../e3d_model_service/input_cache.rs"), "\n", include_str!("../../e3d_model_service/delta_publish.rs"));
+    let source = concat!(include_str!("../../e3d_model_service.rs"), "\n", include_str!("../window_plan.rs"), "\n", include_str!("../input_cache.rs"), "\n", include_str!("../delta_publish.rs"));
     let body = source
         .split_once("pub fn build_set(")
         .expect("build_set 未找到")
@@ -49,7 +49,7 @@ fn build_set_opens_its_databases_on_the_dedicated_pool() {
 /// 按 `(dbnum, 文件)` 去重）。
 #[test]
 fn an_unreadable_design_member_is_named_in_the_console() {
-    let source = concat!(include_str!("../../e3d_model_service.rs"), "\n", include_str!("../../e3d_model_service/window_plan.rs"), "\n", include_str!("../../e3d_model_service/input_cache.rs"), "\n", include_str!("../../e3d_model_service/delta_publish.rs"));
+    let source = concat!(include_str!("../../e3d_model_service.rs"), "\n", include_str!("../window_plan.rs"), "\n", include_str!("../input_cache.rs"), "\n", include_str!("../delta_publish.rs"));
     let body = source
         .split_once("fn design_members(")
         .expect("design_members 未找到")
@@ -300,7 +300,7 @@ fn baking_computes_the_same_room_edges_the_flush_would_and_fails_the_root_when_i
     let mesh_dir = dir.path().to_path_buf();
     box_mesh_for_test(glam::Vec3::ZERO, glam::Vec3::splat(1000.)).ser_to_file(&mesh_dir.join("panel.mesh")).unwrap();
     let panel_refno = RefNo::new(7000, 1);
-    let panel: RefnoEnum = crate::data_interface::generation_root::refno_from_e3d(panel_refno);
+    let panel: RefnoEnum = crate::model_domain::generation_root::refno_from_e3d(panel_refno);
     let calculator = |panel_mesh: &str| {
         let map = RoomPanelMap {
             rooms: vec![RoomPanels { room: "7000_2".into(), room_num: "R1".into(), panels: vec![panel], }],

@@ -659,8 +659,8 @@ fn room_input_adapter_uses_resident_sources_not_ref0_as_dbnum() {
     assert_eq!(rows, vec![geometry.clone()]);
     let inst = rows[0].room_inst();
     assert!(inst.has_neg, "baked memory records must match durable booled_id records");
-    assert_eq!(inst.refno, crate::data_interface::generation_root::refno_from_e3d(source));
-    assert_eq!(inst.owner, crate::data_interface::generation_root::refno_from_e3d(parent));
+    assert_eq!(inst.refno, crate::model_domain::generation_root::refno_from_e3d(source));
+    assert_eq!(inst.owner, crate::model_domain::generation_root::refno_from_e3d(parent));
     assert_eq!(inst.world_trans.translation, glam::Vec3::new(3.0, 4.0, 5.0));
     assert_eq!(inst.insts[0].geo_hash, geometry.mesh_id);
     assert!(store.room_records_for_members(&BTreeSet::from([packed_refno(parent)])).is_empty());

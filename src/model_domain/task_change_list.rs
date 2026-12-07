@@ -18,7 +18,7 @@ use e3d_model::increment::{NoModelTier, UpdatePlan};
 use e3d_model::ledger::{ChangeKind, Disposition};
 use serde::{Deserialize, Serialize};
 
-use crate::data_interface::generation_root::refno_from_e3d;
+use crate::model_domain::generation_root::refno_from_e3d;
 use crate::data_interface::task_registry::TaskRegistry;
 
 /// 一任务的清单封顶。
@@ -244,7 +244,7 @@ pub(crate) fn collect_candidates(
         .map(|mut candidate| {
             candidate.attrs.sort();
             candidate.chain_t =
-                crate::data_interface::window_root_plan::owner_chain_t(owners, candidate.refno);
+                crate::model_domain::window_root_plan::owner_chain_t(owners, candidate.refno);
             if candidate.op.needs_base_chain() && base_lookups < BASE_CHAIN_LOOKUPS {
                 base_lookups += 1;
                 candidate.chain_s = base_chain(candidate.refno).unwrap_or_default();

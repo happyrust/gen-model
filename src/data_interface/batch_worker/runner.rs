@@ -20,7 +20,7 @@ use crate::data_interface::manual_update::{
     ManualUpdateStatus, ModelUnitResult, UnitGenStatus, UnitKind, UnitTask,
     aggregate_manual_status, include_model_side_effect_failure, merge_unit_worklist,
 };
-use crate::data_interface::model_update_plan::{ModelWorkAction, ModelWorkItem};
+use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::data_interface::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::data_interface::tidb_manager::AiosDBManager;
 
@@ -711,7 +711,7 @@ pub(crate) async fn run_one_batch(
                  不记数据批次连败账、不停跑（ADR-090 D1）；退避 30 s 起逐次翻倍、10 min 封顶，到期由稳态补偿重排，\
                  同一错误连败 {} 次判死",
                 job.dbnum,
-                crate::data_interface::model_root_ledger::DEAD_ROOT_STREAK
+                crate::model_domain::model_root_ledger::DEAD_ROOT_STREAK
             );
             if let Some(run) = whole_library_run {
                 println!(
