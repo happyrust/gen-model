@@ -13,3 +13,6 @@ cavalier_contours = { git = "https://gitee.com/happydpc/cavalier_contours" }
 glam = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }

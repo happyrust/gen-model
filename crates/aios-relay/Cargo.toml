@@ -28,5 +28,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = { workspace = true }
 
 [dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
 tempfile = { workspace = true }
 proptest = "1"

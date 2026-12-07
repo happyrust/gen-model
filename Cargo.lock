@@ -98,6 +98,7 @@ dependencies = [
  "aios-rvm-check",
  "aios-scosel",
  "aios-surface-clearance",
+ "aios-workspace-hack",
  "aios_core",
  "anyhow",
  "bevy_transform",
@@ -153,6 +154,7 @@ dependencies = [
 name = "aios-db-hex"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "crc",
  "pretty-hex",
  "serde",
@@ -165,6 +167,7 @@ dependencies = [
 name = "aios-e3d-record"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "aios_core",
  "anyhow",
  "bincode",
@@ -176,12 +179,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "surrealdb",
 ]
 
 [[package]]
 name = "aios-increment"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "anyhow",
  "hex",
  "log",
@@ -196,6 +201,7 @@ dependencies = [
 name = "aios-mbd"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "cavalier_contours",
  "e3d-attlib",
  "e3d-io",
@@ -210,6 +216,7 @@ dependencies = [
 name = "aios-mesh-tessellate"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "aios_core",
  "anyhow",
  "cavalier_contours",
@@ -220,12 +227,14 @@ dependencies = [
  "parry3d",
  "serde",
  "serde_json",
+ "surrealdb",
 ]
 
 [[package]]
 name = "aios-patch"
 version = "1.4.0"
 dependencies = [
+ "aios-workspace-hack",
  "anyhow",
  "clap",
  "gpui",
@@ -245,6 +254,7 @@ name = "aios-probes"
 version = "0.1.0"
 dependencies = [
  "aios-database",
+ "aios-workspace-hack",
  "aios_core",
  "anyhow",
  "chrono",
@@ -290,6 +300,7 @@ dependencies = [
 name = "aios-relay"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "anyhow",
  "blake2",
  "chrono",
@@ -320,6 +331,7 @@ name = "aios-review"
 version = "0.1.0"
 dependencies = [
  "aios-rule-check",
+ "aios-workspace-hack",
  "aios_core",
  "anyhow",
  "axum",
@@ -346,6 +358,7 @@ version = "0.1.0"
 dependencies = [
  "aios-mbd",
  "aios-surface-clearance",
+ "aios-workspace-hack",
  "aios_core",
  "anyhow",
  "chrono",
@@ -372,6 +385,7 @@ dependencies = [
 name = "aios-rvm-check"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "aios_core",
  "anyhow",
  "chrono",
@@ -393,9 +407,11 @@ dependencies = [
 name = "aios-scosel"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "aios_core",
  "e3d-attlib",
  "serde_json",
+ "surrealdb",
 ]
 
 [[package]]
@@ -406,6 +422,7 @@ dependencies = [
  "aios-increment",
  "aios-review",
  "aios-surface-clearance",
+ "aios-workspace-hack",
  "aios_core",
  "anyhow",
  "axum",
@@ -439,6 +456,7 @@ dependencies = [
 name = "aios-surface-clearance"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "aios_core",
  "anyhow",
  "dashmap 7.0.0-rc2",
@@ -449,6 +467,78 @@ dependencies = [
  "serde_json",
  "surrealdb",
  "tokio",
+]
+
+[[package]]
+name = "aios-workspace-hack"
+version = "0.1.0"
+dependencies = [
+ "ahash 0.8.12",
+ "approx 0.5.1",
+ "arrayvec",
+ "bitflags 2.13.2",
+ "blake2",
+ "bytemuck",
+ "bytes",
+ "cavalier_contours",
+ "dashmap 7.0.0-rc2",
+ "digest 0.10.7",
+ "either",
+ "fastrand 2.3.0",
+ "flate2",
+ "flume",
+ "futures-channel",
+ "futures-lite 2.6.0",
+ "futures-util",
+ "getrandom 0.2.16",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
+ "glam 0.33.12",
+ "hashbrown 0.12.3",
+ "hashbrown 0.14.5",
+ "hashbrown 0.15.3",
+ "hashbrown 0.16.1",
+ "indexmap 2.14.0",
+ "lazy_static",
+ "libc",
+ "log",
+ "matrixmultiply",
+ "memchr",
+ "num-complex",
+ "num-traits",
+ "once_cell",
+ "petgraph",
+ "proc-macro2",
+ "quote",
+ "rand 0.10.2",
+ "regex-automata",
+ "regex-syntax",
+ "reqwest",
+ "ring",
+ "rustix 1.1.4",
+ "rustls 0.21.12",
+ "rustls-pki-types",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "smallvec",
+ "spin 0.9.8",
+ "subtle",
+ "syn 1.0.109",
+ "syn 2.0.119",
+ "syn 3.0.3",
+ "time",
+ "tiny-keccak",
+ "tokio",
+ "tokio-util",
+ "toml_datetime 0.6.9",
+ "toml_edit 0.22.26",
+ "tracing",
+ "tracing-core",
+ "unicode-normalization",
+ "uuid",
+ "zerocopy",
+ "zip",
 ]
 
 [[package]]
@@ -6587,9 +6677,11 @@ checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
 name = "pipe-model"
 version = "0.1.0"
 dependencies = [
+ "aios-workspace-hack",
  "aios_core",
  "glam 0.33.12",
  "serde",
+ "surrealdb",
 ]
 
 [[package]]

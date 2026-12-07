@@ -34,3 +34,6 @@ windows-sys = { version = "0.59.0", features = [
 ] }
 gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
 
+[dev-dependencies]
+aios-workspace-hack = { path = "../../crates/aios-workspace-hack" }
+

@@ -24,3 +24,8 @@ serde = { workspace = true }
 # NamedAttrValue::Vec3Type 用 glam::Vec3；版本必须与 aios_core 的 glam 0.33 一致，
 # 否则跨边界类型不匹配。
 glam = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../crates/aios-workspace-hack" }
+aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
+surrealdb = { workspace = true, features = ["kv-mem"] } # forge-unused: ignore
