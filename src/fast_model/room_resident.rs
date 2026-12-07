@@ -1921,22 +1921,19 @@ pub struct RoomUpdateRecord {
     pub generation: String,
 }
 
-fn room_update_record_slot() -> &'static RwLock<Option<RoomUpdateRecord>> {
-    static RECORD: OnceLock<RwLock<Option<RoomUpdateRecord>>> = OnceLock::new();
-    RECORD.get_or_init(|| RwLock::new(None))
-}
-
 pub(crate) fn last_room_update_record() -> Option<RoomUpdateRecord> {
-    room_update_record_slot()
+    coordinator_state_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .room_update_record
         .clone()
 }
 
 pub(crate) fn record_room_update_record(record: Option<RoomUpdateRecord>) {
-    *room_update_record_slot()
+    coordinator_state_slot()
         .write()
-        .unwrap_or_else(PoisonError::into_inner) = record;
+        .unwrap_or_else(PoisonError::into_inner)
+        .room_update_record = record;
 }
 
 pub(crate) fn render_room_update_record_write(record: &RoomUpdateRecord) -> String {
@@ -2728,26 +2725,53 @@ pub enum ResidentLifecycle {
 
 pub const STARTUP_NOT_EVALUATED_SOURCE: &str = "startup-not-evaluated";
 
-fn lifecycle_slot() -> &'static RwLock<ResidentLifecycle> {
-    static STATE: OnceLock<RwLock<ResidentLifecycle>> = OnceLock::new();
-    STATE.get_or_init(|| {
-        RwLock::new(ResidentLifecycle::Disabled {
-            source: STARTUP_NOT_EVALUATED_SOURCE.to_string(),
-        })
-    })
+#[derive(Debug, Clone)]
+pub(crate) struct ResidentCoordinatorState {
+    pub lifecycle: ResidentLifecycle,
+    pub last_failure: Option<ResidentFailure>,
+    pub progress: ResidentProgress,
+    pub startup_report: Option<StartupInitReport>,
+    pub room_update_record: Option<RoomUpdateRecord>,
+    pub rebuild_backoff: Option<RebuildBackoff>,
+    pub generation_swap: Option<GenerationSwapReport>,
+    pub degraded_probe: Option<DegradedProbeCooldown>,
+}
+
+impl Default for ResidentCoordinatorState {
+    fn default() -> Self {
+        Self {
+            lifecycle: ResidentLifecycle::Disabled {
+                source: STARTUP_NOT_EVALUATED_SOURCE.to_string(),
+            },
+            last_failure: None,
+            progress: ResidentProgress::default(),
+            startup_report: None,
+            room_update_record: None,
+            rebuild_backoff: None,
+            generation_swap: None,
+            degraded_probe: None,
+        }
+    }
+}
+
+fn coordinator_state_slot() -> &'static RwLock<ResidentCoordinatorState> {
+    static STATE: OnceLock<RwLock<ResidentCoordinatorState>> = OnceLock::new();
+    STATE.get_or_init(|| RwLock::new(ResidentCoordinatorState::default()))
 }
 
 pub fn lifecycle() -> ResidentLifecycle {
-    lifecycle_slot()
+    coordinator_state_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .lifecycle
         .clone()
 }
 
 fn set_lifecycle(state: ResidentLifecycle) {
-    *lifecycle_slot()
+    coordinator_state_slot()
         .write()
-        .unwrap_or_else(PoisonError::into_inner) = state;
+        .unwrap_or_else(PoisonError::into_inner)
+        .lifecycle = state;
 }
 
 pub fn mark_disabled(source: impl Into<String>) {
@@ -2764,11 +2788,14 @@ pub(crate) fn mark_unsupported(reason: impl Into<String>) {
 
 pub fn mark_loading(phase: impl Into<String>) {
     let phase = phase.into();
-    reset_progress(&phase);
-    set_lifecycle(ResidentLifecycle::Loading {
+    let mut state = coordinator_state_slot()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    reset_progress_locked(&mut state.progress, &phase);
+    state.lifecycle = ResidentLifecycle::Loading {
         phase,
         started_at: chrono::Local::now().to_rfc3339(),
-    });
+    };
 }
 
 /// 一份装好的模型对应的生命周期（ADR-073 D8–D10）：没有缺口 = `Ready`；带缺口 = `Degraded`
@@ -2816,10 +2843,17 @@ fn mark_ready(model: &ResidentRoomModel) {
 /// 建模本体失败 = `Blocked`：没有可信的当前代。`Degraded` 从 2026-09-16 起专指「装好了、带缺口」
 /// （[`lifecycle_for`]），不再兼任「上一代还在、新代没建成」——那一档只有换代点会产生，而换代点
 fn mark_failed(error: &anyhow::Error) {
-    record_failure(format!("{error:#}"));
-    set_lifecycle(ResidentLifecycle::Blocked {
-        problems: vec![format!("{error:#}")],
+    let reason = format!("{error:#}");
+    let mut state = coordinator_state_slot()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    state.last_failure = Some(ResidentFailure {
+        reason: reason.clone(),
+        at: chrono::Local::now().to_rfc3339(),
     });
+    state.lifecycle = ResidentLifecycle::Blocked {
+        problems: vec![reason],
+    };
 }
 
 /// 本进程最近一次 resident 构建 / 换代失败（`/health.room_build.resident.last_failure`）。
@@ -2830,25 +2864,12 @@ pub struct ResidentFailure {
     pub at: String,
 }
 
-fn last_failure_slot() -> &'static RwLock<Option<ResidentFailure>> {
-    static FAILURE: OnceLock<RwLock<Option<ResidentFailure>>> = OnceLock::new();
-    FAILURE.get_or_init(|| RwLock::new(None))
-}
-
 pub fn last_failure() -> Option<ResidentFailure> {
-    last_failure_slot()
+    coordinator_state_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .last_failure
         .clone()
-}
-
-fn record_failure(reason: String) {
-    *last_failure_slot()
-        .write()
-        .unwrap_or_else(PoisonError::into_inner) = Some(ResidentFailure {
-        reason,
-        at: chrono::Local::now().to_rfc3339(),
-    });
 }
 
 /// 业务 ready 门（完成定义 #5）：初始化未完成时，会写房间边的入口不许动手——返回
@@ -2911,30 +2932,17 @@ pub struct ResidentProgress {
     pub edge_recompute_in_flight: bool,
 }
 
-fn progress_slot() -> &'static RwLock<ResidentProgress> {
-    static PROGRESS: OnceLock<RwLock<ResidentProgress>> = OnceLock::new();
-    PROGRESS.get_or_init(|| RwLock::new(ResidentProgress::default()))
-}
-
 /// 当前构建进度（进程内一份，`/health` 直读）。
 pub fn progress() -> ResidentProgress {
-    progress_slot()
+    coordinator_state_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .progress
         .clone()
 }
 
-/// `mark_loading` 进新阶段时清零重记：阶段名与生命周期共用同一串字面。
-fn reset_progress(phase: &str) {
-    reset_progress_in(progress_slot(), phase);
-}
-
-/// 把指定的进度槽清零重记（生产用全局槽，测试用本地槽）。
-/// 清零**不抹在飞**（2026-10-15）：换代装载走的就是这条清零（`mark_loading("mesh-warm")`），
-/// 展示帧换走之后 `edge-recompute` 那一趟可能还在跑。接手只读 [`RoomRebuildFlight`] 立的那一格
-/// （`room_rebuild_regression_a_frame_frozen_by_a_panicked_loop_is_not_a_lifetime_sentence`）。
-fn reset_progress_in(progress: &RwLock<ResidentProgress>, phase: &str) {
-    let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
+/// 把指定的进度字段清零重记：清零**不抹在飞**（2026-10-15），只从当前帧接手 `edge_recompute_in_flight`。
+fn reset_progress_locked(slot: &mut ResidentProgress, phase: &str) {
     let in_flight = slot.edge_recompute_in_flight;
     *slot = ResidentProgress {
         phase: phase.to_owned(),
@@ -2944,13 +2952,22 @@ fn reset_progress_in(progress: &RwLock<ResidentProgress>, phase: &str) {
     };
 }
 
+/// 把指定的状态槽中的进度清零重记（生产用全局槽，测试用本地槽）。
+/// 清零**不抹在飞**（2026-10-15）：换代装载走的就是这条清零（`mark_loading("mesh-warm")`），
+/// 展示帧换走之后 `edge-recompute` 那一趟可能还在跑。接手只读 [`RoomRebuildFlight`] 立的那一格
+/// （`room_rebuild_regression_a_frame_frozen_by_a_panicked_loop_is_not_a_lifetime_sentence`）。
+fn reset_progress_in(state: &RwLock<ResidentCoordinatorState>, phase: &str) {
+    let mut guard = state.write().unwrap_or_else(PoisonError::into_inner);
+    reset_progress_locked(&mut guard.progress, phase);
+}
+
 /// 第三段「在飞」的守卫：**开工即立、销毁即放**。
 /// [`ResidentProgress::edge_recompute_in_flight`] 是准入判据，重建闸由它重开。手工成对地
 /// 此后每一枚 `POST /api/v1/rooms/rebuild` 都 409「正在重建中」，直到进程重启（2026-10-15，
 /// 守卫把这一格的所有权绑在作用域上：`run_rooms_rebuild` 让它活到函数末尾（收尾之后）落下去，
 #[must_use = "守卫一落就放开重建准入闸：它要活到第三段（含收尾）走完"]
 pub struct RoomRebuildFlight<'a> {
-    slot: &'a RwLock<ResidentProgress>,
+    slot: &'a RwLock<ResidentCoordinatorState>,
 }
 
 impl Drop for RoomRebuildFlight<'_> {
@@ -2961,43 +2978,46 @@ impl Drop for RoomRebuildFlight<'_> {
 
 /// 第三段开工：换段名（只改相位、不动生命周期——那一段跑在 `Ready` 下，换代已装上、生成照常
 pub fn start_edge_recompute(total: usize) -> RoomRebuildFlight<'static> {
-    start_edge_recompute_in(progress_slot(), total)
+    start_edge_recompute_in(coordinator_state_slot(), total)
 }
 
 /// 本地槽版本（测试用；生产走 [`start_edge_recompute`]）。
 fn start_edge_recompute_in(
-    progress: &RwLock<ResidentProgress>,
+    state: &RwLock<ResidentCoordinatorState>,
     total: usize,
 ) -> RoomRebuildFlight<'_> {
-    progress
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .phase = "edge-recompute".to_owned();
-    note_recompute_dbnums_total_in(progress, total);
-    RoomRebuildFlight { slot: progress }
+    {
+        let mut guard = state.write().unwrap_or_else(PoisonError::into_inner);
+        guard.progress.phase = "edge-recompute".to_owned();
+        guard.progress.dbnums_total = total;
+        guard.progress.dbnums_done = 0;
+        guard.progress.edge_recompute_in_flight = true;
+    }
+    RoomRebuildFlight { slot: state }
 }
 
 /// `room_topology::load_room_groups_from_files` 报数：这一轮要处理几个 MDB 设计库文件。
 /// 进程级快照——换代重建（`ensure_current` / `rebuild_resident_now`）经过同一段时同样报数。
 pub(crate) fn note_source_files_total(total: usize) {
-    note_source_files_total_in(progress_slot(), total);
+    note_source_files_total_in(coordinator_state_slot(), total);
 }
 
-fn note_source_files_total_in(progress: &RwLock<ResidentProgress>, total: usize) {
-    let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
-    slot.files_total = total;
-    slot.files_done = 0;
+fn note_source_files_total_in(state: &RwLock<ResidentCoordinatorState>, total: usize) {
+    let mut guard = state.write().unwrap_or_else(PoisonError::into_inner);
+    guard.progress.files_total = total;
+    guard.progress.files_done = 0;
 }
 
 /// 每处理完一个源文件推进一格——内存 / 磁盘工件命中与重解析都算处理完。
 pub(crate) fn note_source_file_done() {
-    note_source_file_done_in(progress_slot());
+    note_source_file_done_in(coordinator_state_slot());
 }
 
-fn note_source_file_done_in(progress: &RwLock<ResidentProgress>) {
-    progress
+fn note_source_file_done_in(state: &RwLock<ResidentCoordinatorState>) {
+    state
         .write()
         .unwrap_or_else(PoisonError::into_inner)
+        .progress
         .files_done += 1;
 }
 
@@ -3008,92 +3028,83 @@ pub const PANEL_GENERATE_PHASE: &str = "panel-generate";
 /// 正在装载（启动首建 / 重新初始化房间模型，生命周期是 `Loading`）时换段：生命周期相位与进度帧一起换成
 /// `panel-generate`。任务开工前对齐的重建跑在 `Ready` / `Degraded` 下，这里不许把它拉成 `Loading` 拒生成
 pub(crate) fn note_panel_generate_total(total: usize) {
-    note_panel_generate_total_in(lifecycle_slot(), progress_slot(), total);
+    note_panel_generate_total_in(coordinator_state_slot(), total);
 }
 
 /// 本地槽版本（测试用；生产走 [`note_panel_generate_total`]）。
-fn note_panel_generate_total_in(
-    lifecycle: &RwLock<ResidentLifecycle>,
-    progress: &RwLock<ResidentProgress>,
-    total: usize,
-) {
+fn note_panel_generate_total_in(state: &RwLock<ResidentCoordinatorState>, total: usize) {
     if total == 0 {
         return;
     }
-    // 锁序与 `try_begin_rebuild_in` 相同：先生命周期、后进度。
-    let mut state = lifecycle.write().unwrap_or_else(PoisonError::into_inner);
-    if matches!(*state, ResidentLifecycle::Loading { .. }) {
-        reset_progress_in(progress, PANEL_GENERATE_PHASE);
-        *state = ResidentLifecycle::Loading {
+    let mut guard = state.write().unwrap_or_else(PoisonError::into_inner);
+    if matches!(guard.lifecycle, ResidentLifecycle::Loading { .. }) {
+        reset_progress_locked(&mut guard.progress, PANEL_GENERATE_PHASE);
+        guard.lifecycle = ResidentLifecycle::Loading {
             phase: PANEL_GENERATE_PHASE.to_owned(),
             started_at: chrono::Local::now().to_rfc3339(),
         };
     }
-    let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
-    slot.panels_total = total;
-    slot.panels_done = 0;
+    guard.progress.panels_total = total;
+    guard.progress.panels_done = 0;
 }
 
 /// 待生成的面板处理完 `count` 块（拿到回执——成败都算，或确认拿不到回执）。
 pub(crate) fn note_panel_generate_done(count: usize) {
-    note_panel_generate_done_in(progress_slot(), count);
+    note_panel_generate_done_in(coordinator_state_slot(), count);
 }
 
-fn note_panel_generate_done_in(progress: &RwLock<ResidentProgress>, count: usize) {
-    progress
+fn note_panel_generate_done_in(state: &RwLock<ResidentCoordinatorState>, count: usize) {
+    state
         .write()
         .unwrap_or_else(PoisonError::into_inner)
+        .progress
         .panels_done += count;
 }
 
 /// `warm_meshes` 开工时报这一轮的唯一网格键总数。
 pub(crate) fn note_mesh_warm_total(total: usize) {
-    let mut progress = progress_slot()
+    let mut guard = coordinator_state_slot()
         .write()
         .unwrap_or_else(PoisonError::into_inner);
-    progress.meshes_total = total;
-    progress.meshes_done = 0;
-    progress.meshes_failed = 0;
+    guard.progress.meshes_total = total;
+    guard.progress.meshes_done = 0;
+    guard.progress.meshes_failed = 0;
 }
 
 /// 每个网格键预热完（成败都算完）推进一格。
 pub(crate) fn note_mesh_warm_done() {
-    progress_slot()
+    coordinator_state_slot()
         .write()
         .unwrap_or_else(PoisonError::into_inner)
+        .progress
         .meshes_done += 1;
 }
 
 /// 预热收尾记失败总数（与 `mesh_warm.failed` 同源）。
 pub(crate) fn note_mesh_warm_failed(failed: usize) {
-    progress_slot()
+    coordinator_state_slot()
         .write()
         .unwrap_or_else(PoisonError::into_inner)
+        .progress
         .meshes_failed = failed;
-}
-
-/// 第三段开工的账：报要重算的库数、立起「在飞」。只有 [`start_edge_recompute_in`] 会走它；
-fn note_recompute_dbnums_total_in(progress: &RwLock<ResidentProgress>, total: usize) {
-    let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
-    slot.dbnums_total = total;
-    slot.dbnums_done = 0;
-    slot.edge_recompute_in_flight = true;
 }
 
 /// 每个库的房间边重算完（成败都算完）推进一格。
 pub fn note_recompute_dbnum_done() {
-    progress_slot()
+    coordinator_state_slot()
         .write()
         .unwrap_or_else(PoisonError::into_inner)
+        .progress
         .dbnums_done += 1;
 }
 
 /// `edge-recompute` 段收工：放下「在飞」——重建准入闸由它重开。生产里只有
 /// [`RoomRebuildFlight`] 的 [`Drop`] 走这条路（正常返回、`?`、panic 展开同一条）；
-fn note_edge_recompute_finished_in(progress: &RwLock<ResidentProgress>) {
-    progress
+fn note_edge_recompute_finished_in(state: &RwLock<ResidentCoordinatorState>) {
+    state
         .write()
         .unwrap_or_else(PoisonError::into_inner)
+        .progress
         .edge_recompute_in_flight = false;
 }
 
@@ -3107,7 +3118,7 @@ fn note_edge_recompute_finished_in(progress: &RwLock<ResidentProgress>) {
 pub fn try_begin_rebuild() -> Option<RebuildTicket> {
     // 先取独占、再过闸：没过闸时 `exclusive` 就地放下，独占随之归还。
     let exclusive = RebuildExclusive::try_take()?;
-    let displaced = try_begin_rebuild_in(lifecycle_slot(), progress_slot())?;
+    let displaced = try_begin_rebuild_in(coordinator_state_slot())?;
     Some(RebuildTicket {
         displaced,
         _exclusive: exclusive,
@@ -3163,38 +3174,30 @@ impl RebuildTicket {
     /// 占门在 HTTP 入口里同步做（好立刻回 202 / 409），之后才等这把锁。占门那一刻已经过了自己那道再查、
     pub fn reassert_loading(&mut self) {
         self.displaced =
-            reassert_rebuild_loading_in(lifecycle_slot(), progress_slot(), self.displaced.clone());
+            reassert_rebuild_loading_in(coordinator_state_slot(), self.displaced.clone());
     }
 
     /// 清理提交之前中止：把被换下的那一帧放回去（见 [`DisplacedState`]）。独占不在这里放——它跟着凭据，
     pub fn restore_displaced(&self) {
-        restore_displaced_in(lifecycle_slot(), progress_slot(), self.displaced.clone());
+        restore_displaced_in(coordinator_state_slot(), self.displaced.clone());
     }
 }
 
-// Tests own the lifecycle and progress slots instead of process-global state.
-fn try_begin_rebuild_in(
-    lifecycle: &RwLock<ResidentLifecycle>,
-    progress: &RwLock<ResidentProgress>,
-) -> Option<DisplacedState> {
-    let mut slot = lifecycle.write().unwrap_or_else(PoisonError::into_inner);
-    if matches!(*slot, ResidentLifecycle::Loading { .. }) {
+fn try_begin_rebuild_in(state: &RwLock<ResidentCoordinatorState>) -> Option<DisplacedState> {
+    let mut guard = state.write().unwrap_or_else(PoisonError::into_inner);
+    if matches!(guard.lifecycle, ResidentLifecycle::Loading { .. }) {
         return None;
     }
     // 只看「在飞」那一格（2026-10-15 第五笔）：相位 + 计数是展示——循环里 panic 展开之后那一帧
-    let displaced_progress = progress
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    if displaced_progress.edge_recompute_in_flight {
+    if guard.progress.edge_recompute_in_flight {
         return None;
     }
-    reset_progress_in(progress, "clear");
     let displaced = DisplacedState {
-        lifecycle: slot.clone(),
-        progress: displaced_progress,
+        lifecycle: guard.lifecycle.clone(),
+        progress: guard.progress.clone(),
     };
-    *slot = ResidentLifecycle::Loading {
+    reset_progress_locked(&mut guard.progress, "clear");
+    guard.lifecycle = ResidentLifecycle::Loading {
         phase: "clear".to_owned(),
         started_at: chrono::Local::now().to_rfc3339(),
     };
@@ -3213,44 +3216,33 @@ pub(crate) struct DisplacedState {
 
 /// 把占门时换下的那一帧放回去（见 [`DisplacedState`]）。生产走 [`RebuildTicket::restore_displaced`]（全局槽），
 /// 测试拿本地槽直接调。
-fn restore_displaced_in(
-    lifecycle: &RwLock<ResidentLifecycle>,
-    progress: &RwLock<ResidentProgress>,
-    displaced: DisplacedState,
-) {
-    // 锁序与占门相同：先生命周期、后进度。
-    let mut state = lifecycle.write().unwrap_or_else(PoisonError::into_inner);
-    let mut slot = progress.write().unwrap_or_else(PoisonError::into_inner);
+fn restore_displaced_in(state: &RwLock<ResidentCoordinatorState>, displaced: DisplacedState) {
+    let mut guard = state.write().unwrap_or_else(PoisonError::into_inner);
     // 「在飞」那一格不归展示帧管（见 `reset_progress_in`）：放回旧帧时照样从当前帧接手。
-    let in_flight = slot.edge_recompute_in_flight;
-    *slot = ResidentProgress {
+    let in_flight = guard.progress.edge_recompute_in_flight;
+    guard.progress = ResidentProgress {
         edge_recompute_in_flight: in_flight,
         ..displaced.progress
     };
-    *state = displaced.lifecycle;
+    guard.lifecycle = displaced.lifecycle;
 }
 
 /// 重申「初始化中 · 清理」，交回此刻真正被换下的那一帧：生命周期仍是 `Loading` 就沿用传进来的那份，否则换成
 fn reassert_rebuild_loading_in(
-    lifecycle: &RwLock<ResidentLifecycle>,
-    progress: &RwLock<ResidentProgress>,
+    state: &RwLock<ResidentCoordinatorState>,
     displaced: DisplacedState,
 ) -> DisplacedState {
-    // 锁序与占门相同：先生命周期、后进度。
-    let mut state = lifecycle.write().unwrap_or_else(PoisonError::into_inner);
-    let displaced = if matches!(*state, ResidentLifecycle::Loading { .. }) {
+    let mut guard = state.write().unwrap_or_else(PoisonError::into_inner);
+    let displaced = if matches!(guard.lifecycle, ResidentLifecycle::Loading { .. }) {
         displaced
     } else {
         DisplacedState {
-            lifecycle: state.clone(),
-            progress: progress
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
+            lifecycle: guard.lifecycle.clone(),
+            progress: guard.progress.clone(),
         }
     };
-    reset_progress_in(progress, "clear");
-    *state = ResidentLifecycle::Loading {
+    reset_progress_locked(&mut guard.progress, "clear");
+    guard.lifecycle = ResidentLifecycle::Loading {
         phase: "clear".to_owned(),
         started_at: chrono::Local::now().to_rfc3339(),
     };
@@ -3295,16 +3287,12 @@ pub(crate) struct StartupInitReport {
     pub at: String,
 }
 
-fn startup_report_slot() -> &'static RwLock<Option<StartupInitReport>> {
-    static REPORT: OnceLock<RwLock<Option<StartupInitReport>>> = OnceLock::new();
-    REPORT.get_or_init(|| RwLock::new(None))
-}
-
 /// 最近一次启动初始化的结局；还没跑过就是 `None`。
 pub(crate) fn startup_report() -> Option<StartupInitReport> {
-    startup_report_slot()
+    coordinator_state_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .startup_report
         .clone()
 }
 
@@ -3338,9 +3326,7 @@ pub async fn record_startup_init(result: Result<&StartupInitOutcome, &anyhow::Er
         Ok(outcome) => (None, Some(outcome.summary())),
         Err(error) => (Some(format!("{error:#}")), None),
     };
-    *startup_report_slot()
-        .write()
-        .unwrap_or_else(PoisonError::into_inner) = Some(StartupInitReport {
+    let report = StartupInitReport {
         blocked: blocked.clone(),
         summary,
         expected_dbnums: result
@@ -3349,21 +3335,33 @@ pub async fn record_startup_init(result: Result<&StartupInitOutcome, &anyhow::Er
         duration_ms: result.ok().map(|outcome| outcome.elapsed_ms),
         rss_bytes: crate::data_interface::model_concurrency::process_rss_bytes(),
         at: chrono::Local::now().to_rfc3339(),
-    });
-    match result {
-        // 模型带缺口（缺库 / 缺几何面板）= `Degraded`，计算器照常冻（ADR-073 D8–D10）；
-        // `advance_warning` 那一档（清单前进没走完）随分片退役恒为 `None`，留着只是形状。
-        Ok(outcome) => match (lifecycle_for(&outcome.model), &outcome.advance_warning) {
-            (ResidentLifecycle::Ready { generation, .. }, Some(warning)) => {
-                // `generation` 已是计算输入摘要（`lifecycle_for`），这里只是补上清单前进的告警。
-                set_lifecycle(ResidentLifecycle::Degraded {
-                    generation,
-                    problems: vec![warning.clone()],
+    };
+    {
+        let mut state = coordinator_state_slot()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.startup_report = Some(report);
+        match result {
+            Ok(outcome) => match (lifecycle_for(&outcome.model), &outcome.advance_warning) {
+                (ResidentLifecycle::Ready { generation, .. }, Some(warning)) => {
+                    state.lifecycle = ResidentLifecycle::Degraded {
+                        generation,
+                        problems: vec![warning.clone()],
+                    };
+                }
+                (lifecycle, _) => state.lifecycle = lifecycle,
+            },
+            Err(error) => {
+                let reason = format!("{error:#}");
+                state.last_failure = Some(ResidentFailure {
+                    reason: reason.clone(),
+                    at: chrono::Local::now().to_rfc3339(),
                 });
+                state.lifecycle = ResidentLifecycle::Blocked {
+                    problems: vec![reason],
+                };
             }
-            (state, _) => set_lifecycle(state),
-        },
-        Err(error) => mark_failed(error),
+        }
     }
     if let Err(error) = aios_core::SUL_DB
         .query(render_resident_blocked_write(blocked.as_deref()))
@@ -3580,23 +3578,20 @@ impl RebuildBackoff {
     }
 }
 
-fn rebuild_backoff_slot() -> &'static RwLock<Option<RebuildBackoff>> {
-    static BACKOFF: OnceLock<RwLock<Option<RebuildBackoff>>> = OnceLock::new();
-    BACKOFF.get_or_init(|| RwLock::new(None))
-}
-
 /// 开工前对齐的重建退避账；没欠着 = `None`。
 pub(crate) fn rebuild_backoff() -> Option<RebuildBackoff> {
-    rebuild_backoff_slot()
+    coordinator_state_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .rebuild_backoff
         .clone()
 }
 
 fn set_rebuild_backoff(state: Option<RebuildBackoff>) {
-    *rebuild_backoff_slot()
+    coordinator_state_slot()
         .write()
-        .unwrap_or_else(PoisonError::into_inner) = state;
+        .unwrap_or_else(PoisonError::into_inner)
+        .rebuild_backoff = state;
 }
 
 /// 任务开工前把常驻房间模型对齐到**此刻的文件版本**（ADR-073 D12）。
@@ -3750,24 +3745,28 @@ fn refresh_failed(
     installed: Option<&ResidentRoomModel>,
     error: &anyhow::Error,
 ) -> RoomReferenceRefresh {
-    record_failure(format!("{error:#}"));
+    let reason = format!("{error:#}");
+    let mut state = coordinator_state_slot()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    state.last_failure = Some(ResidentFailure {
+        reason: reason.clone(),
+        at: chrono::Local::now().to_rfc3339(),
+    });
     match installed {
         Some(previous) => {
-            set_lifecycle(lifecycle_after_refresh_failure(
-                previous,
-                &format!("{error:#}"),
-            ));
+            state.lifecycle = lifecycle_after_refresh_failure(previous, &reason);
             RoomReferenceRefresh::Failed {
-                error: format!("{error:#}"),
+                error: reason,
                 kept_previous: true,
             }
         }
         None => {
-            set_lifecycle(ResidentLifecycle::Blocked {
-                problems: vec![format!("{error:#}")],
-            });
+            state.lifecycle = ResidentLifecycle::Blocked {
+                problems: vec![reason.clone()],
+            };
             RoomReferenceRefresh::Failed {
-                error: format!("{error:#}"),
+                error: reason,
                 kept_previous: false,
             }
         }
@@ -3796,23 +3795,20 @@ pub(crate) struct GenerationSwapReport {
     pub at: String,
 }
 
-fn generation_swap_slot() -> &'static RwLock<Option<GenerationSwapReport>> {
-    static SWAP: OnceLock<RwLock<Option<GenerationSwapReport>>> = OnceLock::new();
-    SWAP.get_or_init(|| RwLock::new(None))
-}
-
 /// 本进程最近一次换代的观测；还没换过代就是 `None`。
 pub(crate) fn last_generation_swap() -> Option<GenerationSwapReport> {
-    generation_swap_slot()
+    coordinator_state_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .generation_swap
         .clone()
 }
 
 pub(crate) fn record_generation_swap(report: GenerationSwapReport) {
-    *generation_swap_slot()
+    coordinator_state_slot()
         .write()
-        .unwrap_or_else(PoisonError::into_inner) = Some(report);
+        .unwrap_or_else(PoisonError::into_inner)
+        .generation_swap = Some(report);
 }
 
 /// `/health.room_build.resident`（Q20 (a)）：启动结局 + 每一路当前模型的统计，无几何的在册面板
@@ -3832,20 +3828,24 @@ pub fn resident_health(is_watched: impl Fn(u32) -> bool) -> serde_json::Value {
         .and_then(|model| model.load_summary());
     let swap_ledger = rooms.swap_ledger_health(Instant::now());
     drop(rooms);
-    let startup = startup_report();
+    let snapshot = coordinator_state_slot()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let startup = snapshot.startup_report;
     let mut health = resident_health_from(
         startup.as_ref(),
-        last_generation_swap().as_ref(),
+        snapshot.generation_swap.as_ref(),
         &stats,
         is_watched,
     );
     if let (Some(target), Ok(serde_json::Value::Object(state))) =
-        (health.as_object_mut(), serde_json::to_value(lifecycle()))
+        (health.as_object_mut(), serde_json::to_value(&snapshot.lifecycle))
     {
         target.extend(state);
         target.insert(
             "enabled".to_string(),
-            serde_json::json!(!matches!(lifecycle(), ResidentLifecycle::Disabled { .. })),
+            serde_json::json!(!matches!(snapshot.lifecycle, ResidentLifecycle::Disabled { .. })),
         );
         // MDB 覆盖判定（完成定义 #1 的观测面）：期望集来自启动那一次枚举（§2.1 只探
         let expected = active
@@ -3878,12 +3878,12 @@ pub fn resident_health(is_watched: impl Fn(u32) -> bool) -> serde_json::Value {
         );
         target.insert(
             "last_failure".to_string(),
-            serde_json::json!(last_failure()),
+            serde_json::json!(snapshot.last_failure),
         );
         // 开工前对齐的重建退避账（审核 P3-6）：欠着时给出对着哪一版文件、连续败了几次、还有多久再试。
         target.insert(
             "rebuild_backoff".to_string(),
-            rebuild_backoff().map_or(serde_json::Value::Null, |backoff| {
+            snapshot.rebuild_backoff.map_or(serde_json::Value::Null, |backoff| {
                 backoff.health(Instant::now())
             }),
         );
@@ -3893,7 +3893,7 @@ pub fn resident_health(is_watched: impl Fn(u32) -> bool) -> serde_json::Value {
         // 翻篇后留最后一帧；`edge-recompute` 段在 `Ready` 下跑，只有这里看得见它在哪。
         target.insert(
             "progress".to_string(),
-            serde_json::to_value(progress()).unwrap_or(serde_json::Value::Null),
+            serde_json::to_value(snapshot.progress).unwrap_or(serde_json::Value::Null),
         );
         // 认定漏斗、现行规则、装载计数（Spec 036 FR-042）：拿不到就是 null，不填 0。
         for (name, value) in crate::fast_model::room_load::health_fields(load.as_ref()) {
@@ -4029,39 +4029,35 @@ struct DegradedProbeCooldown {
     retry_at: Instant,
 }
 
-fn degraded_probe_slot() -> &'static RwLock<Option<DegradedProbeCooldown>> {
-    static PROBE: OnceLock<RwLock<Option<DegradedProbeCooldown>>> = OnceLock::new();
-    PROBE.get_or_init(|| RwLock::new(None))
-}
-
 fn degraded_self_heal_due(built_at: Instant, key: &str, now: Instant) -> bool {
     if now.saturating_duration_since(built_at) < REBUILD_BACKOFF_BASE {
         return false;
     }
-    let guard = degraded_probe_slot()
+    let guard = coordinator_state_slot()
         .read()
         .unwrap_or_else(PoisonError::into_inner);
-    match guard.as_ref() {
+    match guard.degraded_probe.as_ref() {
         Some(cooldown) if cooldown.key == key => now >= cooldown.retry_at,
         _ => true,
     }
 }
 
 fn note_degraded_probe_settled() {
-    *degraded_probe_slot()
+    coordinator_state_slot()
         .write()
-        .unwrap_or_else(PoisonError::into_inner) = None;
+        .unwrap_or_else(PoisonError::into_inner)
+        .degraded_probe = None;
 }
 
 fn note_degraded_probe_unchanged(key: &str, now: Instant) {
-    let mut slot = degraded_probe_slot()
+    let mut state = coordinator_state_slot()
         .write()
         .unwrap_or_else(PoisonError::into_inner);
-    let attempts = match slot.as_ref() {
+    let attempts = match state.degraded_probe.as_ref() {
         Some(prev) if prev.key == key => prev.attempts.saturating_add(1),
         _ => 1,
     };
-    *slot = Some(DegradedProbeCooldown {
+    state.degraded_probe = Some(DegradedProbeCooldown {
         key: key.to_string(),
         attempts,
         retry_at: now + RebuildBackoff::cooldown(attempts),

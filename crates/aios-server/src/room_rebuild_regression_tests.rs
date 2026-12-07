@@ -204,12 +204,12 @@ fn room_rebuild_regression_the_edge_loop_flight_is_not_a_display_frame_fact() {
     assert!(!rebuild.contains("note_edge_recompute_finished("), "放开只许走守卫 Drop（panic 展开的那条路上手工成对到不了）: {rebuild}");
     let resident = include_str!("../../../src/fast_model/room_resident.rs");
     let reset = resident
-        .split_once("fn reset_progress_in(progress: &RwLock<ResidentProgress>, phase: &str) {")
-        .expect("reset_progress_in exists").1;
+        .split_once("fn reset_progress_locked(slot: &mut ResidentProgress, phase: &str) {")
+        .expect("reset_progress_locked exists").1;
     let reset_body = reset
         .split_once("\r\n}\r\n")
         .or_else(|| reset.split_once("\n}\n"))
-        .expect("reset_progress_in body ends").0;
+        .expect("reset_progress_locked body ends").0;
     assert!(reset_body.contains("edge_recompute_in_flight: in_flight"), "清零展示帧要接手「在飞」那一格: {reset_body}");
     assert!(
         reset_body.contains("let in_flight = slot.edge_recompute_in_flight;")
@@ -218,7 +218,7 @@ fn room_rebuild_regression_the_edge_loop_flight_is_not_a_display_frame_fact() {
     );
     let gate = resident.split_once("fn try_begin_rebuild_in(").expect("rebuild gate exists").1;
     let gate_head = &gate[..gate
-        .find("reset_progress_in(progress, \"clear\")")
+        .find("reset_progress_locked(&mut guard.progress, \"clear\")")
         .expect("gate admits after the checks")];
     assert!(gate_head.contains("edge_recompute_in_flight"), "准入读那一格，不只读相位: {gate_head}");
     assert!(

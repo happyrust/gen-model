@@ -4,46 +4,47 @@ use super::*;
 
 #[test]
 fn room_rebuild_regression_second_request_rejected_during_edge_recompute() {
-    let lifecycle = RwLock::new(ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), });
-    let progress = RwLock::new(ResidentProgress::default());
-    assert!(super::try_begin_rebuild_in(&lifecycle, &progress).is_some());
+    let state = RwLock::new(ResidentCoordinatorState {
+        lifecycle: ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), },
+        ..ResidentCoordinatorState::default()
+    });
+    assert!(super::try_begin_rebuild_in(&state).is_some());
     assert_eq!(
-        progress.read().expect("local fixture lock").phase,
+        state.read().expect("local fixture lock").progress.phase,
         "clear",
         "an admitted request starts its own progress frame"
     );
     assert!(
-        super::try_begin_rebuild_in(&lifecycle, &progress).is_none(),
+        super::try_begin_rebuild_in(&state).is_none(),
         "control: a duplicate request is rejected while Loading"
     );
 
     // run_rooms_rebuild publishes Ready before its per-dbnum edge loop, and holds the
-    *lifecycle.write().expect("local fixture lock") = ResidentLifecycle::Ready {
+    state.write().expect("local fixture lock").lifecycle = ResidentLifecycle::Ready {
         generation: "g1".into(),
         completed_at: "fixture".into(),
     };
-    let flight = super::start_edge_recompute_in(&progress, 2);
-    progress.write().expect("local fixture lock").dbnums_done = 1;
-    let second_admitted = super::try_begin_rebuild_in(&lifecycle, &progress).is_some();
+    let flight = super::start_edge_recompute_in(&state, 2);
+    state.write().expect("local fixture lock").progress.dbnums_done = 1;
+    let second_admitted = super::try_begin_rebuild_in(&state).is_some();
     assert!(!second_admitted, "second rebuild must remain rejected until the first per-dbnum edge loop ends");
-    let in_flight = progress.read().expect("local fixture lock");
-    assert_eq!(in_flight.phase, "edge-recompute", "a rejected request must not reset in-flight progress");
-    assert_eq!(in_flight.dbnums_done, 1);
-    assert_eq!(in_flight.dbnums_total, 2);
-    drop(in_flight);
-    assert!(
-        matches!(
-            *lifecycle.read().expect("local fixture lock"),
-            ResidentLifecycle::Ready { .. }
-        ),
-        "a rejected request must not flip the lifecycle back to Loading"
-    );
+    {
+        let guard = state.read().expect("local fixture lock");
+        let in_flight = &guard.progress;
+        assert_eq!(in_flight.phase, "edge-recompute", "a rejected request must not reset in-flight progress");
+        assert_eq!(in_flight.dbnums_done, 1);
+        assert_eq!(in_flight.dbnums_total, 2);
+        assert!(
+            matches!(guard.lifecycle, ResidentLifecycle::Ready { .. }),
+            "a rejected request must not flip the lifecycle back to Loading"
+        );
+    }
 
     // staying at edge-recompute must not lock later rebuilds out forever.
-    progress.write().expect("local fixture lock").dbnums_done = 2;
+    state.write().expect("local fixture lock").progress.dbnums_done = 2;
     drop(flight);
     assert!(
-        super::try_begin_rebuild_in(&lifecycle, &progress).is_some(),
+        super::try_begin_rebuild_in(&state).is_some(),
         "once the edge loop has finished, the next rebuild is admitted again"
     );
 }
@@ -51,24 +52,26 @@ fn room_rebuild_regression_second_request_rejected_during_edge_recompute() {
 /// （`refresh_before_task` → `initialize_file_backed_at_startup` → `mark_loading("mesh-warm")`）；
 #[test]
 fn room_rebuild_regression_a_generation_swap_must_not_reopen_the_edge_loop_gate() {
-    let lifecycle = RwLock::new(ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), });
-    let progress = RwLock::new(ResidentProgress::default());
-    assert!(super::try_begin_rebuild_in(&lifecycle, &progress).is_some());
+    let state = RwLock::new(ResidentCoordinatorState {
+        lifecycle: ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), },
+        ..ResidentCoordinatorState::default()
+    });
+    assert!(super::try_begin_rebuild_in(&state).is_some());
     // （照 `run_rooms_rebuild` 的顺序）。
-    *lifecycle.write().expect("local fixture lock") = ResidentLifecycle::Ready {
+    state.write().expect("local fixture lock").lifecycle = ResidentLifecycle::Ready {
         generation: "g1".into(),
         completed_at: "fixture".into(),
     };
-    let flight = super::start_edge_recompute_in(&progress, 3);
-    progress.write().expect("local fixture lock").dbnums_done = 1;
-    assert!(super::try_begin_rebuild_in(&lifecycle, &progress).is_none(), "control: 第三段在飞时，第二趟不许进");
+    let flight = super::start_edge_recompute_in(&state, 3);
+    state.write().expect("local fixture lock").progress.dbnums_done = 1;
+    assert!(super::try_begin_rebuild_in(&state).is_none(), "control: 第三段在飞时，第二趟不许进");
 
     // 并发：任务开工前对齐发现 composite 变了 → 换代装载 → `mark_loading("mesh-warm")`
-    super::reset_progress_in(&progress, "mesh-warm");
-    assert_eq!(progress.read().expect("local fixture lock").phase, "mesh-warm", "换代确实把展示帧换走了——这一段模拟的就是它");
-    assert!(super::try_begin_rebuild_in(&lifecycle, &progress).is_none(), "第一趟的逐库循环还在飞：换代清零展示帧不许把准入闸打开（#53 两趟交错的老面孔）");
+    super::reset_progress_in(&state, "mesh-warm");
+    assert_eq!(state.read().expect("local fixture lock").progress.phase, "mesh-warm", "换代确实把展示帧换走了——这一段模拟的就是它");
+    assert!(super::try_begin_rebuild_in(&state).is_none(), "第一趟的逐库循环还在飞：换代清零展示帧不许把准入闸打开（#53 两趟交错的老面孔）");
     drop(flight);
-    assert!(super::try_begin_rebuild_in(&lifecycle, &progress).is_some(), "收工即放：逐库循环跑完那一刻闸重开，换代清零过展示帧也不影响");
+    assert!(super::try_begin_rebuild_in(&state).is_some(), "收工即放：逐库循环跑完那一刻闸重开，换代清零过展示帧也不影响");
 }
 
 /// 展示帧会**如实停在死的地方**（`phase` 还写着 `edge-recompute`、计数停在半路）——这是
@@ -76,34 +79,41 @@ fn room_rebuild_regression_a_generation_swap_must_not_reopen_the_edge_loop_gate(
 /// 「在飞」只有一个所有权明确的判据：`edge_recompute_in_flight`，由守卫持有、Drop 放下。
 #[test]
 fn room_rebuild_regression_a_frame_frozen_by_a_panicked_loop_is_not_a_lifetime_sentence() {
-    let lifecycle = RwLock::new(ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), });
-    let progress = RwLock::new(ResidentProgress {
-        phase: "edge-recompute".into(),
-        dbnums_done: 1,
-        dbnums_total: 3,
-        ..ResidentProgress::default()
+    let state = RwLock::new(ResidentCoordinatorState {
+        lifecycle: ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), },
+        progress: ResidentProgress {
+            phase: "edge-recompute".into(),
+            dbnums_done: 1,
+            dbnums_total: 3,
+            ..ResidentProgress::default()
+        },
+        ..ResidentCoordinatorState::default()
     });
-    assert!(super::try_begin_rebuild_in(&lifecycle, &progress).is_some(), "帧停在「死在哪一步」是如实、不是判据：准入只读「在飞」那一格，重建口不许被它焊死");
+    assert!(super::try_begin_rebuild_in(&state).is_some(), "帧停在「死在哪一步」是如实、不是判据：准入只读「在飞」那一格，重建口不许被它焊死");
 }
 
 /// `POST /api/v1/rooms/rebuild` 都 409「正在重建中」，直到进程重启。
 #[test]
 fn room_rebuild_regression_a_panicking_edge_loop_must_not_shut_the_gate_forever() {
-    let lifecycle = RwLock::new(ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), });
-    let progress = RwLock::new(ResidentProgress::default());
+    let state = RwLock::new(ResidentCoordinatorState {
+        lifecycle: ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), },
+        ..ResidentCoordinatorState::default()
+    });
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _flight = super::start_edge_recompute_in(&progress, 2);
-        progress.write().expect("local fixture lock").dbnums_done = 1;
+        let _flight = super::start_edge_recompute_in(&state, 2);
+        state.write().expect("local fixture lock").progress.dbnums_done = 1;
         panic!("逐库房间边重算里 panic（库给了个坏答案）");
     }));
     assert!(unwound.is_err(), "control: panic 确实发生了");
-    let frame = progress.read().expect("local fixture lock");
-    assert!(!frame.edge_recompute_in_flight, "展开路径也要放下「在飞」：放开只有守卫 Drop 一条路");
-    assert_eq!(frame.phase, "edge-recompute", "展示帧照旧停在那一趟（如实写着死在哪一步，这不是判据）");
-    assert_eq!(frame.dbnums_done, 1);
-    assert_eq!(frame.dbnums_total, 2);
-    drop(frame);
-    assert!(super::try_begin_rebuild_in(&lifecycle, &progress).is_some(), "闸重开：下一枚重建请求不许再被 409 焊死");
+    {
+        let guard = state.read().expect("local fixture lock");
+        let frame = &guard.progress;
+        assert!(!frame.edge_recompute_in_flight, "展开路径也要放下「在飞」：放开只有守卫 Drop 一条路");
+        assert_eq!(frame.phase, "edge-recompute", "展示帧照旧停在那一趟（如实写着死在哪一步，这不是判据）");
+        assert_eq!(frame.dbnums_done, 1);
+        assert_eq!(frame.dbnums_total, 2);
+    }
+    assert!(super::try_begin_rebuild_in(&state).is_some(), "闸重开：下一枚重建请求不许再被 409 焊死");
 }
 
 #[test]
@@ -122,61 +132,68 @@ fn room_reinit_gate_hands_back_the_displaced_frame_and_restoring_it_is_exact() {
         meshes_failed: 1,
         ..ResidentProgress::default()
     };
-    let lifecycle = RwLock::new(before_lifecycle.clone());
-    let progress = RwLock::new(before_progress.clone());
-    let displaced = super::try_begin_rebuild_in(&lifecycle, &progress).expect("就绪 / 有缺口都许进");
+    let state = RwLock::new(ResidentCoordinatorState {
+        lifecycle: before_lifecycle.clone(),
+        progress: before_progress.clone(),
+        ..ResidentCoordinatorState::default()
+    });
+    let displaced = super::try_begin_rebuild_in(&state).expect("就绪 / 有缺口都许进");
     assert!(
         matches!(
-            &*lifecycle.read().expect("local fixture lock"),
+            &state.read().expect("local fixture lock").lifecycle,
             ResidentLifecycle::Loading { phase, .. } if phase == "clear"
         ),
         "起步阶段是清理"
     );
-    let frame = progress.read().expect("local fixture lock").clone();
+    let frame = state.read().expect("local fixture lock").progress.clone();
     assert_eq!(frame.phase, "clear");
     assert_eq!((frame.files_total, frame.meshes_total), (0, 0), "占门开的是一帧新的");
-    super::restore_displaced_in(&lifecycle, &progress, displaced);
-    assert_eq!(*lifecycle.read().expect("local fixture lock"), before_lifecycle);
-    assert_eq!(*progress.read().expect("local fixture lock"), before_progress);
-    assert!(super::try_begin_rebuild_in(&lifecycle, &progress).is_some(), "放回之后可以再触发");
+    super::restore_displaced_in(&state, displaced);
+    assert_eq!(state.read().expect("local fixture lock").lifecycle, before_lifecycle);
+    assert_eq!(state.read().expect("local fixture lock").progress, before_progress);
+    assert!(super::try_begin_rebuild_in(&state).is_some(), "放回之后可以再触发");
 }
 
 #[test]
 fn room_reinit_restoring_the_displaced_frame_never_touches_the_flight_cell() {
-    let lifecycle = RwLock::new(ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), });
-    let progress = RwLock::new(ResidentProgress::default());
-    let displaced = super::try_begin_rebuild_in(&lifecycle, &progress).expect("admitted");
-    let flight = super::start_edge_recompute_in(&progress, 1);
-    super::restore_displaced_in(&lifecycle, &progress, displaced);
-    assert!(progress.read().expect("local fixture lock").edge_recompute_in_flight, "守卫还活着：放回的旧帧不许把这一格抹掉");
+    let state = RwLock::new(ResidentCoordinatorState {
+        lifecycle: ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), },
+        ..ResidentCoordinatorState::default()
+    });
+    let displaced = super::try_begin_rebuild_in(&state).expect("admitted");
+    let flight = super::start_edge_recompute_in(&state, 1);
+    super::restore_displaced_in(&state, displaced);
+    assert!(state.read().expect("local fixture lock").progress.edge_recompute_in_flight, "守卫还活着：放回的旧帧不许把这一格抹掉");
     drop(flight);
-    assert!(!progress.read().expect("local fixture lock").edge_recompute_in_flight);
+    assert!(!state.read().expect("local fixture lock").progress.edge_recompute_in_flight);
 }
 
 #[test]
 fn room_reinit_reassert_takes_over_whatever_a_finishing_refresh_left_behind() {
-    let lifecycle = RwLock::new(ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), });
-    let progress = RwLock::new(ResidentProgress::default());
-    let at_gate = super::try_begin_rebuild_in(&lifecycle, &progress).expect("admitted");
-    let kept = super::reassert_rebuild_loading_in(&lifecycle, &progress, at_gate.clone());
+    let state = RwLock::new(ResidentCoordinatorState {
+        lifecycle: ResidentLifecycle::Ready { generation: "g1".into(), completed_at: "fixture".into(), },
+        ..ResidentCoordinatorState::default()
+    });
+    let at_gate = super::try_begin_rebuild_in(&state).expect("admitted");
+    let kept = super::reassert_rebuild_loading_in(&state, at_gate.clone());
     assert_eq!(kept, at_gate, "没人改写：沿用占门时那一份");
-    super::reset_progress_in(&progress, "mesh-warm");
-    progress.write().expect("local fixture lock").meshes_total = 12;
+    super::reset_progress_in(&state, "mesh-warm");
+    state.write().expect("local fixture lock").progress.meshes_total = 12;
     let installed_by_refresh = ResidentLifecycle::Ready { generation: "g2".into(), completed_at: "fixture".into(), };
-    *lifecycle.write().expect("local fixture lock") = installed_by_refresh.clone();
-    let displaced = super::reassert_rebuild_loading_in(&lifecycle, &progress, at_gate.clone());
+    state.write().expect("local fixture lock").lifecycle = installed_by_refresh.clone();
+    let displaced = super::reassert_rebuild_loading_in(&state, at_gate.clone());
     assert_ne!(displaced, at_gate, "被改写过：以当下为准");
     assert!(
         matches!(
-            &*lifecycle.read().expect("local fixture lock"),
+            &state.read().expect("local fixture lock").lifecycle,
             ResidentLifecycle::Loading { phase, .. } if phase == "clear"
         ),
         "「初始化中 · 清理」立回来了"
     );
-    assert_eq!(progress.read().expect("local fixture lock").phase, "clear");
-    super::restore_displaced_in(&lifecycle, &progress, displaced);
-    assert_eq!(*lifecycle.read().expect("local fixture lock"), installed_by_refresh, "中止时放回的是刚装上的那一代");
-    let frame = progress.read().expect("local fixture lock").clone();
+    assert_eq!(state.read().expect("local fixture lock").progress.phase, "clear");
+    super::restore_displaced_in(&state, displaced);
+    assert_eq!(state.read().expect("local fixture lock").lifecycle, installed_by_refresh, "中止时放回的是刚装上的那一代");
+    let frame = state.read().expect("local fixture lock").progress.clone();
     assert_eq!((frame.phase.as_str(), frame.meshes_total), ("mesh-warm", 12));
 }
 
@@ -216,7 +233,7 @@ fn room_reinit_a_second_trigger_is_refused_until_the_first_ticket_is_dropped() {
     scope.set(ResidentLifecycle::Loading { phase: "mesh-warm".to_owned(), started_at: "fixture".to_owned(), });
     assert!(super::try_begin_rebuild().is_none());
     assert!(!super::rebuild_in_progress(), "没占到门，独占不许留着");
-    *super::progress_slot().write().unwrap_or_else(PoisonError::into_inner) = frame_before;
+    super::coordinator_state_slot().write().unwrap_or_else(PoisonError::into_inner).progress = frame_before;
 }
 
 /// 生命周期（启动装上的模型就是补齐要用的那一份）。反过来，一趟重新初始化持着独占时，启动补齐取不到，让位。
@@ -243,5 +260,5 @@ fn room_reinit_startup_completion_shares_the_exclusive_with_the_manual_trigger()
     assert!(super::try_resume_rebuild().is_none(), "一趟重新初始化在做：启动补齐让位");
     drop(ticket);
     assert!(!super::rebuild_in_progress());
-    *super::progress_slot().write().unwrap_or_else(PoisonError::into_inner) = frame_before;
+    super::coordinator_state_slot().write().unwrap_or_else(PoisonError::into_inner).progress = frame_before;
 }

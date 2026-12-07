@@ -1732,21 +1732,21 @@ fn panel_preload_plan_skips_service_on_full_cache_hit_and_falls_back_on_miss() {
 
 #[test]
 fn note_source_files_total_resets_done_counter_for_each_round() {
-    let progress = RwLock::new(ResidentProgress::default());
-    note_source_files_total_in(&progress, 3);
-    note_source_file_done_in(&progress);
-    note_source_file_done_in(&progress);
+    let state = RwLock::new(ResidentCoordinatorState::default());
+    note_source_files_total_in(&state, 3);
+    note_source_file_done_in(&state);
+    note_source_file_done_in(&state);
     {
-        let snap = progress.read().unwrap();
+        let snap = &state.read().unwrap().progress;
         assert_eq!((snap.files_done, snap.files_total), (2, 3));
     }
-    note_source_files_total_in(&progress, 5);
+    note_source_files_total_in(&state, 5);
     {
-        let snap = progress.read().unwrap();
+        let snap = &state.read().unwrap().progress;
         assert_eq!((snap.files_done, snap.files_total), (0, 5), "starting a new source-snapshot round must reset files_done");
     }
-    note_source_file_done_in(&progress);
-    assert_eq!(progress.read().unwrap().files_done, 1);
+    note_source_file_done_in(&state);
+    assert_eq!(state.read().unwrap().progress.files_done, 1);
 }
 
 #[test]
@@ -1821,67 +1821,75 @@ fn the_load_summary_is_counted_against_the_geometry_the_model_holds_now() {
 
 #[test]
 fn panel_generate_progress_opens_its_own_phase_only_when_there_is_something_to_generate() {
-    let lifecycle = RwLock::new(ResidentLifecycle::Loading {
-        phase: "source-snapshot".to_owned(),
-        started_at: "t0".to_owned(),
+    let state = RwLock::new(ResidentCoordinatorState {
+        lifecycle: ResidentLifecycle::Loading {
+            phase: "source-snapshot".to_owned(),
+            started_at: "t0".to_owned(),
+        },
+        progress: ResidentProgress {
+            phase: "source-snapshot".to_owned(),
+            files_done: 2,
+            files_total: 2,
+            edge_recompute_in_flight: true,
+            ..ResidentProgress::default()
+        },
+        ..ResidentCoordinatorState::default()
     });
-    let progress = RwLock::new(ResidentProgress {
-        phase: "source-snapshot".to_owned(),
-        files_done: 2,
-        files_total: 2,
-        edge_recompute_in_flight: true,
-        ..ResidentProgress::default()
-    });
-    note_panel_generate_total_in(&lifecycle, &progress, 0);
+    note_panel_generate_total_in(&state, 0);
     assert_eq!(
-        *lifecycle.read().unwrap(),
+        state.read().unwrap().lifecycle,
         ResidentLifecycle::Loading { phase: "source-snapshot".to_owned(), started_at: "t0".to_owned(), }
     );
     {
-        let frame = progress.read().unwrap();
+        let frame = &state.read().unwrap().progress;
         assert_eq!(frame.phase, "source-snapshot");
         assert_eq!((frame.files_done, frame.files_total), (2, 2));
         assert_eq!((frame.panels_done, frame.panels_total), (0, 0));
     }
 
-    note_panel_generate_total_in(&lifecycle, &progress, 3);
+    note_panel_generate_total_in(&state, 3);
     assert!(matches!(
-        &*lifecycle.read().unwrap(),
+        &state.read().unwrap().lifecycle,
         ResidentLifecycle::Loading { phase, .. } if phase == PANEL_GENERATE_PHASE
     ));
-    note_panel_generate_done_in(&progress, 1);
-    note_panel_generate_done_in(&progress, 2);
+    note_panel_generate_done_in(&state, 1);
+    note_panel_generate_done_in(&state, 2);
     {
-        let frame = progress.read().unwrap();
+        let guard = state.read().unwrap();
+        let frame = &guard.progress;
         assert_eq!(frame.phase, PANEL_GENERATE_PHASE);
         assert_eq!((frame.files_done, frame.files_total), (0, 0));
         assert_eq!((frame.panels_done, frame.panels_total), (3, 3));
         assert!(frame.edge_recompute_in_flight);
-        let json = serde_json::to_value(&*frame).unwrap();
+        let json = serde_json::to_value(frame).unwrap();
         assert_eq!(json["phase"], "panel-generate");
         assert_eq!(json["panels_done"], 3);
         assert_eq!(json["panels_total"], 3);
     }
 
-    reset_progress_in(&progress, "mesh-warm");
+    reset_progress_in(&state, "mesh-warm");
     {
-        let frame = progress.read().unwrap();
+        let frame = &state.read().unwrap().progress;
         assert_eq!((frame.panels_done, frame.panels_total), (0, 0));
         assert!(frame.edge_recompute_in_flight);
     }
 
     let ready = ResidentLifecycle::Ready { generation: "g1".to_owned(), completed_at: "t1".to_owned(), };
-    let lifecycle = RwLock::new(ready.clone());
-    let progress = RwLock::new(ResidentProgress {
-        phase: "edge-recompute".to_owned(),
-        dbnums_done: 1,
-        dbnums_total: 2,
-        ..ResidentProgress::default()
+    let state = RwLock::new(ResidentCoordinatorState {
+        lifecycle: ready.clone(),
+        progress: ResidentProgress {
+            phase: "edge-recompute".to_owned(),
+            dbnums_done: 1,
+            dbnums_total: 2,
+            ..ResidentProgress::default()
+        },
+        ..ResidentCoordinatorState::default()
     });
-    note_panel_generate_total_in(&lifecycle, &progress, 4);
-    note_panel_generate_done_in(&progress, 1);
-    assert_eq!(*lifecycle.read().unwrap(), ready);
-    let frame = progress.read().unwrap();
+    note_panel_generate_total_in(&state, 4);
+    note_panel_generate_done_in(&state, 1);
+    assert_eq!(state.read().unwrap().lifecycle, ready);
+    let guard = state.read().unwrap();
+    let frame = &guard.progress;
     assert_eq!(frame.phase, "edge-recompute");
     assert_eq!((frame.dbnums_done, frame.dbnums_total), (1, 2));
     assert_eq!((frame.panels_done, frame.panels_total), (1, 4));
