@@ -1252,7 +1252,7 @@ async fn align_room_reference_before_generate(root: RefnoEnum) {
         return;
     }
     let refresh =
-        crate::fast_model::model_db_adapter::refresh_room_reference_before_task(dbnum).await;
+        crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(dbnum).await;
     if matches!(
         refresh,
         crate::fast_model::room_resident::RoomReferenceRefresh::Rebuilt {

@@ -1208,7 +1208,7 @@ async fn execute_group_scope(
         .collect();
 
     if !batches.is_empty() {
-        aios_database::fast_model::model_db_adapter::required_room_generation()
+        aios_database::fast_model::room_edge_recompute::required_room_generation()
             .context("常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成")?;
     }
 
@@ -1430,7 +1430,7 @@ async fn execute_single_scope(
         Ok(dbnum) => Some(route_for(dbnum).await?),
         Err(_) => None,
     };
-    aios_database::fast_model::model_db_adapter::required_room_generation()
+    aios_database::fast_model::room_edge_recompute::required_room_generation()
         .context("常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成")?;
     let memory_only_dbnum = route
         .filter(|route| !route.is_database())
@@ -2118,7 +2118,7 @@ async fn collect_records_for_route(
 )> {
     use aios_database::data_interface::model_read_route::publication_policy;
     use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
-    use aios_database::fast_model::model_db_adapter::required_room_generation;
+    use aios_database::fast_model::room_edge_recompute::required_room_generation;
     use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
     use aios_database::fast_model::model_read_pool::{model_records_of_root, model_records_window};
     use aios_database::fast_model::model_record_reader::overlay_records_under_node;

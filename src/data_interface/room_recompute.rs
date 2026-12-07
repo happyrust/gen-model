@@ -308,7 +308,7 @@ async fn collect_alignment_debt() -> Option<AlignmentDebtSnapshot> {
     if !crate::options::store_mode().is_durable() {
         return None;
     }
-    let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
+    let rooms = match crate::fast_model::room_edge_recompute::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) | Err(_) => return None,
     };
@@ -1366,8 +1366,9 @@ async fn apply_targeted_room_update_for_dbnum(
     window_delta: Option<&crate::fast_model::room_resident::PanelDelta>,
 ) -> bool {
     use crate::data_interface::room_reverse::ReverseLookup;
-    use crate::fast_model::model_db_adapter::{
-        PersistTarget, RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
+    use crate::fast_model::model_db_adapter::PersistTarget;
+    use crate::fast_model::room_edge_recompute::{
+        RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
         render_panel_delta_statements, render_recalc_panel_topology_statements,
     };
 
@@ -1780,7 +1781,7 @@ pub struct LibraryRecomputeNumbers {
 }
 
 impl LibraryRecomputeNumbers {
-    fn note_report(&mut self, report: &crate::fast_model::model_db_adapter::RoomEdgeRecompute) {
+    fn note_report(&mut self, report: &crate::fast_model::room_edge_recompute::RoomEdgeRecompute) {
         self.covered = report.covered_roots.len();
         self.relations = report.room_edges;
     }
@@ -2041,7 +2042,7 @@ pub(crate) async fn recompute_targeted_for_library(
     use crate::data_interface::room_reverse::{
         AffectedRoots, ReverseLookup, affected_roots, fold_parked, park_foreign_hits,
     };
-    use crate::fast_model::model_db_adapter::{
+    use crate::fast_model::room_edge_recompute::{
         RootScope, align_room_acks_along_chain, recompute_dbnum_room_edges,
         render_panel_delta_statements, render_recalc_panel_topology_statements,
     };
@@ -2412,7 +2413,7 @@ fn plan_debt_sweep_scope(
 /// 没有任何模型行的空库直接走整库 0ms 快速盖章。
 async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRecomputeOutcome {
     use crate::fast_model::model_db_adapter::PersistTarget;
-    let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
+    let rooms = match crate::fast_model::room_edge_recompute::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
             let detail = format!(
@@ -2575,11 +2576,12 @@ async fn recompute_dbnum_room_edges_now_inner(
     dbnum: u32,
     numbers: &mut LibraryRecomputeNumbers,
 ) -> bool {
-    use crate::fast_model::model_db_adapter::{
-        PersistTarget, RootScope, recompute_dbnum_room_edges,
+    use crate::fast_model::model_db_adapter::PersistTarget;
+    use crate::fast_model::room_edge_recompute::{
+        RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
     };
     let parked_before = crate::data_interface::room_reverse::pending(dbnum);
-    let rooms = match crate::fast_model::model_db_adapter::frozen_room_calculator() {
+    let rooms = match frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
             println!(

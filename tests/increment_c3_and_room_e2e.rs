@@ -31,9 +31,10 @@ use aios_database::data_interface::{
 };
 use aios_database::fast_model::{
     model_db_adapter::{
-        PersistMedium, PersistTarget, RootScope, WriteMode, persist_root_on, persist_roots_batched,
-        recompute_dbnum_room_edges, render_records, render_removals, render_tube_branch_resets,
+        PersistMedium, PersistTarget, WriteMode, persist_root_on, persist_roots_batched,
+        render_records, render_removals, render_tube_branch_resets,
     },
+    room_edge_recompute::{RootScope, recompute_dbnum_room_edges},
     model_memory_store::{
         ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectedTube, ProjectionCommit,
         ProjectionScope, RootReceipt, packed_refno,

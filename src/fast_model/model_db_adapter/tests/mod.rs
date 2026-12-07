@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) use crate::fast_model::room_edge_recompute::{
+    RootScope, align_room_acks_along_chain, frozen_room_calculator, recompute_dbnum_room_edges,
+    render_panel_delta_statements, render_recalc_panel_topology_statements,
+};
+
 pub(super) use e3d_model::primitive_instance::PrimitiveMeshKey;
 
 pub(super) use glam::DMat4;

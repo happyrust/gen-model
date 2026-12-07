@@ -16,8 +16,9 @@ use tokio::time::Instant;
 use super::e3d_model_service::ModelTarget;
 use super::model_db_adapter::{
     ExactAckCandidate, PersistFailureKind, PersistTarget, PersistedRows, RootPersistFailure,
-    frozen_room_calculator, persist_roots_batched_unacked,
+    persist_roots_batched_unacked,
 };
+use super::room_edge_recompute::frozen_room_calculator;
 use super::model_memory_store::{
     ModelMemoryStore, OverlayRejected, ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };

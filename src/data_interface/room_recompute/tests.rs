@@ -1596,7 +1596,7 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
         "链上每一块 recalc 面板自己的拓扑边随面板级语句一起写: {targeted}"
     );
     let adapter = function_body(
-        include_str!("../../fast_model/model_db_adapter.rs"),
+        include_str!("../../fast_model/room_edge_recompute.rs"),
         "pub async fn recompute_dbnum_room_edges(",
     );
     assert!(
@@ -1674,7 +1674,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
             && !production.contains("fn rearm_library("),
         "去重表已退役，本模块不该再定义它"
     );
-    let adapter = include_str!("../../fast_model/model_db_adapter.rs");
+    let adapter = include_str!("../../fast_model/room_edge_recompute.rs");
     let body = adapter.split_once("pub async fn recompute_dbnum_room_edges(").expect("recompute_dbnum_room_edges").1;
     let body = &body[..body
         .find("\n}\r\n")

@@ -908,7 +908,7 @@ pub(crate) async fn run_room_only_recompute(
     result: &mut DataBatchTaskResult,
     target_sesno: i32,
 ) -> RoomRecomputeVerdict {
-    use crate::fast_model::model_db_adapter::{
+    use crate::fast_model::room_edge_recompute::{
         RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
     };
     let dbnum = job.dbnum;
@@ -1286,7 +1286,7 @@ pub(crate) fn task_room_generation_stamp(
         None => LibraryRoomClaim::None,
     };
     room_generation_stamp_of(
-        crate::fast_model::model_db_adapter::required_room_generation(),
+        crate::fast_model::room_edge_recompute::required_room_generation(),
         claim,
     )
 }
@@ -1448,13 +1448,13 @@ pub(crate) async fn execute_model_only_body(
     // 模型半边：启动追平（`model_sesno → 文件最新`）与 `model/rebuild` 都走这里，停机期间新增 / 搬走的
     // 同一条纪律；回执留着，换了房间代号是整库房间重算（`RoomOnly`，D13）的第二条触发。
     let room_reference =
-        crate::fast_model::model_db_adapter::refresh_room_reference_before_task(job.dbnum).await;
+        crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(job.dbnum).await;
     // 一任务一台（B/T1）：对齐之后紧接着冻这一任务的房间计算器，批量重生成与逐根重试都用它；冻不出
     // 时单元工作单入口按 D2 把每根记失败。flush 侧 `frozen_room_calculator()` 只剩「没带边的根」的兜底。
-    let rooms = crate::fast_model::model_db_adapter::TaskRoomCalculator::freeze();
+    let rooms = crate::fast_model::room_edge_recompute::TaskRoomCalculator::freeze();
     // 对齐之后记一次代号：整库重排（起点 0）收尾盖 `model_room_generation` 时与此刻比——不等 = 任务中途
     // 换过代，各批根的边不是同一代算的，那一格不盖（审核 P2-3，`task_room_generation_stamp`）。
-    let room_generation_at_start = crate::fast_model::model_db_adapter::required_room_generation()
+    let room_generation_at_start = crate::fast_model::room_edge_recompute::required_room_generation()
         .ok()
         .flatten();
     // 第三条触发（电平型）：库上 durable 侧的整库对齐代号与本任务冻的计算器代号不等 = 欠一次整库重算；
@@ -2062,7 +2062,7 @@ pub(crate) async fn execute_frozen_batch_body(
     registry.set_stage(&job.task_id, "room_reference");
     let room_reference = if room_half {
         Some(
-            crate::fast_model::model_db_adapter::refresh_room_reference_before_task(job.dbnum)
+            crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(job.dbnum)
                 .await,
         )
     } else {
@@ -2071,9 +2071,9 @@ pub(crate) async fn execute_frozen_batch_body(
     // 一任务一台（B/T1）：对齐之后紧接着冻这一任务的房间计算器，本窗的批量重生成与逐根重试都用它；
     registry.set_stage(&job.task_id, "room_calculator");
     let rooms = if room_half {
-        crate::fast_model::model_db_adapter::TaskRoomCalculator::freeze()
+        crate::fast_model::room_edge_recompute::TaskRoomCalculator::freeze()
     } else {
-        crate::fast_model::model_db_adapter::TaskRoomCalculator::Disabled
+        crate::fast_model::room_edge_recompute::TaskRoomCalculator::Disabled
     };
     // 第三条触发（电平型，2026-09-17）：库上 durable 侧的整库对齐代号与本任务冻的计算器代号不等
     // = 这个库欠一次整库重算。前两条触发的原因只活在本任务里，拆窗 / 单元失败 / 刷盘没齐都会把它丢掉；
@@ -2891,7 +2891,7 @@ pub(crate) async fn run_unit_worklist(
     worklist: Vec<crate::data_interface::manual_update::UnitTask>,
     progress: &Option<ManualUpdateProgress>,
     warnings: &mut Vec<String>,
-    rooms: &crate::fast_model::model_db_adapter::TaskRoomCalculator,
+    rooms: &crate::fast_model::room_edge_recompute::TaskRoomCalculator,
 ) -> (Vec<ModelUnitResult>, bool) {
     use crate::data_interface::manual_update::{emit, generation_root_lock};
 
