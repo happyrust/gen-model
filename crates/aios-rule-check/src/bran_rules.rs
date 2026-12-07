@@ -2296,6 +2296,14 @@ fn parse_e3d_refno(value: &str) -> anyhow::Result<RefNo> {
 
 /// 按库分组并发（blocking pool）建链并执行 BRAN 规则；若传入 `cancel_rx` 且触发取消则返回 `Ok(None)`。
 pub async fn run_bran_batch(req: BranBatchRequest<'_>) -> anyhow::Result<Option<BranRunAllResponse>> {
+    run_bran_batch_with_host(crate::host::host().as_ref(), req).await
+}
+
+/// 显式注入 [`crate::host::RuleCheckHost`] 按库分组执行 BRAN 规则。
+pub async fn run_bran_batch_with_host(
+    host: &dyn crate::host::RuleCheckHost,
+    req: BranBatchRequest<'_>,
+) -> anyhow::Result<Option<BranRunAllResponse>> {
     let started = Instant::now();
     let BranBatchRequest {
         mut branch_refnos,
@@ -2358,7 +2366,7 @@ pub async fn run_bran_batch(req: BranBatchRequest<'_>) -> anyhow::Result<Option<
         let group_len = group.len();
         let prebuilt_set = match &db_set_provider {
             Some(_) => None,
-            None => Some(crate::host::host().build_db_set(dbno).await?),
+            None => Some(host.build_db_set(dbno).await?),
         };
         let provider = db_set_provider.clone();
         let attrs_clone = attrs.clone();

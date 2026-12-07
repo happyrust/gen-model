@@ -36,8 +36,8 @@ use super::store::{
 };
 use super::{
     ElementAttributes, MemoizedElementAttributes, RunOptions, SpatialSnapshot, attr_rules,
-    bran_rules, load_spatial_snapshot, parse_scope_refnos, room_rules,
-    rule_supports_dirty_cone_filter, run_with_snapshot, select_rules,
+    bran_rules, load_spatial_snapshot_with_host, parse_scope_refnos, room_rules,
+    rule_supports_dirty_cone_filter, run_with_snapshot_with_host, select_rules,
 };
 
 pub const ENGINE_SPATIAL: &str = "spatial";
@@ -502,7 +502,11 @@ impl Drop for ActiveRunGuard {
 }
 
 pub fn store_is_durable() -> bool {
-    crate::host::host().is_durable_store()
+    store_is_durable_with_host(crate::host::host().as_ref())
+}
+
+pub fn store_is_durable_with_host(host: &dyn crate::host::RuleCheckHost) -> bool {
+    host.is_durable_store()
 }
 
 fn is_cancelled(rx: &watch::Receiver<bool>) -> bool { *rx.borrow() }
@@ -544,7 +548,9 @@ async fn execute_run_task(
         base_degraded_reasons.push(format!("preflight_readiness={}", record.readiness_status.as_str()));
     }
 
+    let host = crate::host::host().as_ref();
     let pass = run_engines_pass(
+        host,
         &record.run_id,
         &plan,
         None,
@@ -597,6 +603,7 @@ struct EnginePassOutcome {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_engines_pass(
+    host: &dyn crate::host::RuleCheckHost,
     run_id: &str,
     plan: &ValidatedRunPlan,
     engine_subset: Option<&[String]>,
@@ -660,10 +667,10 @@ async fn run_engines_pass(
                         .iter()
                         .map(|id| format!("未知规则 id: {id}"))
                         .collect();
-                    run_with_snapshot(rules, init_warns, Arc::clone(snapshot), Arc::clone(memo_attrs), options)
+                    run_with_snapshot_with_host(host, rules, init_warns, Arc::clone(snapshot), Arc::clone(memo_attrs), options)
                     .await
                 } else {
-                    super::run_with(engine_ids, Arc::clone(&ctx.attrs), options).await
+                    super::run_with_host(host, engine_ids, Arc::clone(&ctx.attrs), options).await
                 };
                 out.engines_succeeded += 1;
                 out.rules_run += resp.rules_run;
@@ -683,6 +690,7 @@ async fn run_engines_pass(
                 let bran_implicitly_all = plan.rules_by_engine.get(ENGINE_BRAN).is_none_or(Option::is_none);
                 let effective_respect_scope = plan.respect_scope || bran_implicitly_all;
                 match run_bran_engine(
+                    host,
                     engine_ids,
                     plan.scope_refnos.clone(),
                     effective_respect_scope,
@@ -726,7 +734,7 @@ async fn run_engines_pass(
                         "rooms 引擎当前按全项目房间评测，忽略 scope 范围过滤".to_string(),
                     );
                 }
-                match room_rules::run(engine_ids, Arc::clone(&ctx.attrs)).await {
+                match room_rules::run_with_host(host, engine_ids, Arc::clone(&ctx.attrs)).await {
                     Ok(resp) => {
                         out.engines_succeeded += 1;
                         out.rules_run += resp.rules_run;
@@ -746,7 +754,7 @@ async fn run_engines_pass(
                 }
             }
             ENGINE_ATTRS => {
-                let resp = attr_rules::run(engine_ids, plan.scope_refnos.clone(), Arc::clone(&ctx.attrs)).await;
+                let resp = attr_rules::run_with_host(host, engine_ids, plan.scope_refnos.clone(), Arc::clone(&ctx.attrs)).await;
                 out.engines_succeeded += 1;
                 out.rules_run += resp.rules_run;
                 if resp.results.iter().any(|r| r.truncated) {
@@ -980,6 +988,7 @@ async fn execute_delta_run_task(
         fallback_reason = Some("non_spatial_engines_full_eval".to_string());
     }
 
+    let host = crate::host::host().as_ref();
     let mut reusable_spatial_snapshot: Option<(Arc<SpatialSnapshot>, Arc<dyn ElementAttributes>)> = None;
 
     if fallback_reason.is_none() {
@@ -1010,7 +1019,7 @@ async fn execute_delta_run_task(
                 stats.max_search_radius_mm = base_radii.max_axis_mm();
                 let memo_attrs: Arc<dyn ElementAttributes> =
                     Arc::new(MemoizedElementAttributes::new(Arc::clone(&ctx.attrs)));
-                let snapshot = load_spatial_snapshot(&selected_rules, Arc::clone(&memo_attrs), true).await;
+                let snapshot = load_spatial_snapshot_with_host(host, &selected_rules, Arc::clone(&memo_attrs), true).await;
                 if is_cancelled(&cancel_rx) {
                     finalize_cancelled(&store, &mut record, started, 0, base_degraded_reasons).await;
                     return;
@@ -1065,6 +1074,7 @@ async fn execute_delta_run_task(
                                 // 先仅跑 spatial 脏锥（复用已冻结的同一快照，零 TOCTOU、零重复读树）
                                 let spatial_only = vec![ENGINE_SPATIAL.to_string()];
                                 let spatial_pass = run_engines_pass(
+                                    host,
                                     &record.run_id,
                                     plan,
                                     Some(&spatial_only),
@@ -1119,6 +1129,7 @@ async fn execute_delta_run_task(
                                         let mut last_err = spatial_pass.last_engine_error;
                                         if !non_spatial_engines.is_empty() {
                                             let non_spatial_pass = run_engines_pass(
+                                                host,
                                                 &record.run_id,
                                                 plan,
                                                 Some(&non_spatial_engines),
@@ -1193,6 +1204,7 @@ async fn execute_delta_run_task(
         "增量重算已自动回退全量执行（原因: {reason}）"
     ));
     let pass = run_engines_pass(
+        host,
         &record.run_id,
         plan,
         None,
@@ -1310,6 +1322,7 @@ async fn finalize_cancelled(
 }
 
 async fn run_bran_engine(
+    host: &dyn crate::host::RuleCheckHost,
     ids: Option<Vec<String>>,
     requested_scope: Option<Vec<RefU64>>,
     respect_scope: bool,
@@ -1317,17 +1330,20 @@ async fn run_bran_engine(
     mbd_service: Option<Arc<dyn DbSetProvider>>,
     cancel_rx: &watch::Receiver<bool>,
 ) -> anyhow::Result<Option<bran_rules::BranRunAllResponse>> {
-    let brans = crate::host::host().read_tube_index().await?;
-    bran_rules::run_bran_batch(bran_rules::BranBatchRequest {
-        branch_refnos: brans.keys().copied().collect(),
-        ids,
-        requested_scope,
-        respect_scope,
-        attrs: Some(attrs),
-        db_set_provider: mbd_service,
-        cancel_rx: Some(cancel_rx),
-        include_skip_warnings: false,
-    })
+    let brans = host.read_tube_index().await?;
+    bran_rules::run_bran_batch_with_host(
+        host,
+        bran_rules::BranBatchRequest {
+            branch_refnos: brans.keys().copied().collect(),
+            ids,
+            requested_scope,
+            respect_scope,
+            attrs: Some(attrs),
+            db_set_provider: mbd_service,
+            cancel_rx: Some(cancel_rx),
+            include_skip_warnings: false,
+        },
+    )
     .await
 }
 

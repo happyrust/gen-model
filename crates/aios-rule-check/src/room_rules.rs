@@ -1820,11 +1820,20 @@ pub async fn run(
     ids: Option<Vec<String>>,
     attrs: Arc<dyn ElementAttributes>,
 ) -> anyhow::Result<RoomRuleCheckResponse> {
+    run_with_host(crate::host::host().as_ref(), ids, attrs).await
+}
+
+/// 显式注入 [`crate::host::RuleCheckHost`] 执行房间规则。
+pub async fn run_with_host(
+    host: &dyn crate::host::RuleCheckHost,
+    ids: Option<Vec<String>>,
+    attrs: Arc<dyn ElementAttributes>,
+) -> anyhow::Result<RoomRuleCheckResponse> {
     let t0 = Instant::now();
-    let semantics = room::load().await?;
+    let semantics = room::load_with_host(host).await?;
     let (entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
-        let (state_label, ready) = crate::host::host().spatial_tree_state();
+        let (state_label, ready) = host.spatial_tree_state();
         let entries = if ready {
             let probe = Aabb::new(
                 Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),

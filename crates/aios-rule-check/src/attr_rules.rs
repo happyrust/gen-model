@@ -2461,9 +2461,19 @@ pub async fn run(
     scope: Option<Vec<RefU64>>,
     attrs: Arc<dyn ElementAttributes>,
 ) -> AttrRuleCheckResponse {
+    run_with_host(crate::host::host().as_ref(), ids, scope, attrs).await
+}
+
+/// 显式注入 [`crate::host::RuleCheckHost`] 执行属性规则。
+pub async fn run_with_host(
+    host: &dyn crate::host::RuleCheckHost,
+    ids: Option<Vec<String>>,
+    scope: Option<Vec<RefU64>>,
+    attrs: Arc<dyn ElementAttributes>,
+) -> AttrRuleCheckResponse {
     let t0 = Instant::now();
     let attrs: Arc<dyn ElementAttributes> = Arc::new(super::MemoizedElementAttributes::new(attrs));
-    let (semantics, mut extra_warnings) = match room::load().await {
+    let (semantics, mut extra_warnings) = match room::load_with_host(host).await {
         Ok(sem) => (sem, Vec::new()),
         Err(err) => (
             RoomSemantics::default(),
@@ -2472,7 +2482,7 @@ pub async fn run(
     };
     let (mut entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
-        let (state_label, ready) = crate::host::host().spatial_tree_state();
+        let (state_label, ready) = host.spatial_tree_state();
         let entries: Vec<RoomItem> = if ready {
             let probe = Aabb::new(
                 Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
@@ -2499,7 +2509,7 @@ pub async fn run(
             .any(|r| rule_needs_negative_openings(r.kind));
         if needs_neg_openings {
             let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
-            let neg_openings = super::load_negative_openings(Arc::clone(&attrs)).await;
+            let neg_openings = super::load_negative_openings_with_host(host, Arc::clone(&attrs)).await;
             for (refno, noun, aabb) in neg_openings.iter() {
                 if !existing.contains(refno) {
                     entries.push(RoomItem { refno: *refno, noun: noun.clone(), aabb: *aabb, });
