@@ -6,6 +6,8 @@
 pub use aios_database::events;
 /// 失败或异常数据库的原始二进制 Hex 诊断端点（`/api/v1/db-hex`）。
 pub mod db_hex;
+/// E3D DRAFT（`PADD`）二维图纸服务（`/api/v1/draft/*`）。
+pub mod draft;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
 mod group_write;
 pub mod handlers;
@@ -208,6 +210,13 @@ pub struct AppState {
     pub direct_tree: DirectTreeProvider,
     /// Complete file-side attributes and their bounded compatibility-backup queue.
     pub element_attributes: ElementAttributeProvider,
+    pub draft_project: draft::DraftProjectProvider,
+}
+
+impl axum::extract::FromRef<AppState> for draft::DraftProjectProvider {
+    fn from_ref(state: &AppState) -> Self {
+        state.draft_project.clone()
+    }
 }
 
 /// 统一错误响应：`{ "code": ..., "message": ..., "detail": null }`（spec §3）。
@@ -580,6 +589,7 @@ async fn serve_with_ready(
     let direct_tree = DirectTreeProvider::new(identity.project.clone(), identity.mdb.clone());
     let element_attributes =
         ElementAttributeProvider::new(identity.project.clone(), identity.mdb.clone());
+    let draft_project = draft::DraftProjectProvider::new(identity.project.clone(), identity.mdb.clone());
     let state = AppState {
         mgr,
         tasks: TaskRegistry::global(),
@@ -590,6 +600,7 @@ async fn serve_with_ready(
         queries,
         direct_tree,
         element_attributes,
+        draft_project,
     };
     // 强制范围重生成的未完成留痕（issue #59）：就绪之后以 `force = false` 续跑上一进程没补齐的范围。
     // 解根与 `/model/generate` 共用这份懒建的 `direct_tree`，不另起一份骨架。
@@ -760,6 +771,13 @@ async fn serve_with_ready(
         .route("/api/v1/element/rooms", get(handlers::element_rooms))
         .route("/api/v1/search", get(handlers::search))
         .route("/api/v1/tree/roots", get(handlers::tree_roots))
+        .route("/api/v1/draft/sheets", get(draft::draft_sheets_list))
+        .route("/api/v1/draft/sheets/{refno}", get(draft::draft_sheet_detail))
+        .route("/api/v1/draft/sheets/{refno}/svg", get(draft::draft_sheet_svg))
+        .route(
+            "/api/v1/draft/sheets/{refno}/thumbnail",
+            get(draft::draft_sheet_thumbnail),
+        )
         .route("/api/v1/tree/children", get(handlers::tree_children))
         .route("/api/v1/tree/ancestors", get(handlers::tree_ancestors))
         // 空间邻近查询（spec §4.13）：只读进程内 `GLOBAL_AABB_TREE`，十条都是 GET（`centerline` 只读库、

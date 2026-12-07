@@ -23,6 +23,7 @@ http_api = [
     "dep:base64",
     "dep:uuid",
     "dep:aios-review",
+    "dep:e3d-draft",
 ]
 collab_relay = ["aios-database/collab_relay", "dep:aios-relay"]
 rvm_verify = ["aios-database/rvm_verify"]
@@ -40,6 +41,7 @@ bevy_reflect = { version = "0.20.1" }
 chrono = "0.4.22"
 clap = { version = "4.3.5", features = ["derive"] }
 e3d-attlib = { path = "../../../vendor/e3d-attlib" }
+e3d-draft = { path = "../../../vendor/e3d-draft", default-features = false, optional = true }
 e3d-io = { path = "../../../vendor/e3d-io" }
 e3d-model = { path = "../../../vendor/e3d-model" }
 futures = "^0.3"
