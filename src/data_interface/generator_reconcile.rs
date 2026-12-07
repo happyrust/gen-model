@@ -76,26 +76,66 @@ fn finish(mut receipt: GeneratorReconcile, started: std::time::Instant) -> Gener
     receipt
 }
 
-/// 排一条整库重排：`ModelOnly` 起点 0，与启动恢复 / `model_rebuild::start` 同一形状；右端由任务自己取文件最新。
-async fn enqueue_full_rebuild(
+async fn execute_generator_reconcile<F, Fut>(
     increment: &crate::data_interface::increment_host::IncrementHost,
-    state: &DbnumState,
-) -> anyhow::Result<crate::data_interface::increment_host::Enqueued> {
-    let dbnum = state.dbnum;
-    let source = tokio::task::spawn_blocking(move || {
-        crate::data_interface::model_source::latest_source_version(dbnum)
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("读文件最新会话的阻塞任务异常: {error}"))??;
-    let outcome = increment.enqueue(
-        &model_only_batch(state, StartupModelRecoveryPlan::GENERATOR_CHANGED, source.file),
-        false,
+    origin: &'static str,
+    current: &str,
+    enabled: bool,
+    design: &std::collections::BTreeSet<u32>,
+    registered: &BTreeMap<u32, DbnumState>,
+    stamped: &BTreeMap<u32, Option<String>>,
+    mut lookup_source: F,
+) -> GeneratorReconcile
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<
+        Output = anyhow::Result<crate::data_interface::model_source::SourceVersion>,
+    >,
+{
+    let mut receipt = GeneratorReconcile {
+        origin,
+        current: current.to_string(),
+        enabled,
+        ..Default::default()
+    };
+    let (examined, stale) = generator_stale_libraries(
+        design,
+        registered,
+        |dbnum| increment.watch_admits(dbnum),
+        current,
+        stamped,
     );
-    println!(
-        "生成器核对已排整库重排 dbnum={dbnum} model=0→{} intent={} outcome={:?} task={}",
-        state.applied_sesno, outcome.info.intent, outcome.outcome, outcome.info.task_id
-    );
-    Ok(outcome.outcome)
+    receipt.examined = examined;
+    for dbnum in stale {
+        receipt.stale.push(dbnum);
+        if !enabled {
+            continue;
+        }
+        let state = &registered[&dbnum];
+        let source = match lookup_source(dbnum).await {
+            Ok(source) => source,
+            Err(error) => {
+                println!(
+                    "生成器核对（{origin}）跳过 dbnum={dbnum}（这次没排，下次执行再核）: {error:#}"
+                );
+                receipt.skipped.push(dbnum);
+                continue;
+            }
+        };
+        let outcome = increment.enqueue(
+            &model_only_batch(state, StartupModelRecoveryPlan::GENERATOR_CHANGED, source.file),
+            false,
+        );
+        println!(
+            "生成器核对已排整库重排 dbnum={dbnum} model=0→{} intent={} outcome={:?} task={}",
+            state.applied_sesno, outcome.info.intent, outcome.outcome, outcome.info.task_id
+        );
+        match outcome.outcome {
+            crate::data_interface::increment_host::Enqueued::New => receipt.enqueued.push(dbnum),
+            _ => receipt.already_covered.push(dbnum),
+        }
+    }
+    receipt
 }
 
 /// 运行期入口（`update/execute`）：读登记表与落款，对当前 MDB 里、监听域内、盖过模型水位的 DESI 库逐个判，
@@ -142,30 +182,23 @@ pub async fn reconcile_generator_now(
             return finish(receipt, started);
         }
     };
-    let (examined, stale) = generator_stale_libraries(
+    let receipt = execute_generator_reconcile(
+        increment,
+        origin,
+        current,
+        enabled,
         &design,
         &registered,
-        |dbnum| increment.watch_admits(dbnum),
-        current,
         &stamped,
-    );
-    receipt.examined = examined;
-    for dbnum in stale {
-        receipt.stale.push(dbnum);
-        if !enabled {
-            continue;
-        }
-        match enqueue_full_rebuild(increment, &registered[&dbnum]).await {
-            Ok(crate::data_interface::increment_host::Enqueued::New) => receipt.enqueued.push(dbnum),
-            Ok(_) => receipt.already_covered.push(dbnum),
-            Err(error) => {
-                println!(
-                    "生成器核对（{origin}）跳过 dbnum={dbnum}（这次没排，下次执行再核）: {error:#}"
-                );
-                receipt.skipped.push(dbnum);
-            }
-        }
-    }
+        |dbnum| async move {
+            tokio::task::spawn_blocking(move || {
+                crate::data_interface::model_source::latest_source_version(dbnum)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("读文件最新会话的阻塞任务异常: {error}"))?
+        },
+    )
+    .await;
     if receipt.stale.is_empty() {
         println!(
             "[{origin}] 生成器核对：{} 个库的库级生成器落款都与本进程一致（{}）",
@@ -193,6 +226,8 @@ pub async fn reconcile_generator_now(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// 排工只排任务，不自己动库：不改水位、不清库、不删模型——与 `model_rebuild::start` 同一条纪律。
     #[test]
     fn the_reconcile_only_enqueues_model_only_tasks_and_never_mutates_the_database() {
@@ -207,5 +242,103 @@ mod tests {
             production.contains("stamped_generators_on("),
             "落款读取委派给 dbnum_state"
         );
+    }
+
+    #[tokio::test]
+    async fn generator_reconcile_execution_enqueues_stale_libraries_and_tracks_covered_and_skipped() {
+        use std::collections::BTreeSet;
+        let increment = crate::data_interface::increment_host::IncrementHost::for_tests();
+        let make = |dbnum: u32, model: i32| DbnumState {
+            dbnum,
+            owner_project: "AMS".to_owned(),
+            db_type: "DESI".to_owned(),
+            file_name: format!("ams{dbnum}_0001"),
+            applied_sesno: 26,
+            file_latest_sesno: 26,
+            model_sesno: model,
+            ..Default::default()
+        };
+        let registered: BTreeMap<u32, DbnumState> = [
+            make(8000, 26), // 旧落款：应入队
+            make(8001, 26), // 缺落款：应入队
+            make(8002, 26), // 查源报错：应 skipped
+            make(8003, 26), // 一致：不动
+            make(8004, 0),  // 未盖模型水位：不归生成器核对
+        ]
+        .into_iter()
+        .map(|state| (state.dbnum, state))
+        .collect();
+        let design: BTreeSet<u32> = [8000, 8001, 8002, 8003, 8004].into_iter().collect();
+        let stamped: BTreeMap<u32, Option<String>> = [
+            (8000, Some("gen-v1".to_owned())),
+            (8002, Some("gen-v1".to_owned())),
+            (8003, Some("gen-v2".to_owned())),
+        ]
+        .into_iter()
+        .collect();
+        let lookup = |dbnum: u32| async move {
+            if dbnum == 8002 {
+                anyhow::bail!("missing source");
+            }
+            Ok(crate::data_interface::model_source::SourceVersion {
+                dbnum,
+                db_type: "DESI".to_owned(),
+                file: std::path::PathBuf::from(format!("/ams/ams{dbnum}_0001")),
+                sesno: 26,
+                session_time: None,
+            })
+        };
+
+        let first = execute_generator_reconcile(
+            &increment,
+            "update-execute",
+            "gen-v2",
+            true,
+            &design,
+            &registered,
+            &stamped,
+            lookup,
+        )
+        .await;
+        assert_eq!(first.examined, 4);
+        assert_eq!(first.stale, vec![8000, 8001, 8002]);
+        assert_eq!(first.enqueued, vec![8000, 8001]);
+        assert!(first.already_covered.is_empty());
+        assert_eq!(first.skipped, vec![8002]);
+
+        let rows: BTreeMap<u32, _> = increment.snapshot().into_iter().map(|row| (row.dbnum, row)).collect();
+        assert_eq!(rows[&8000].model_start_sesno, Some(0));
+        assert_eq!(rows[&8001].model_start_sesno, Some(0));
+
+        let second = execute_generator_reconcile(
+            &increment,
+            "update-execute",
+            "gen-v2",
+            true,
+            &design,
+            &registered,
+            &stamped,
+            lookup,
+        )
+        .await;
+        assert!(second.enqueued.is_empty());
+        assert_eq!(second.already_covered, vec![8000, 8001]);
+        assert_eq!(second.skipped, vec![8002]);
+
+        let fresh = crate::data_interface::increment_host::IncrementHost::for_tests();
+        let disabled = execute_generator_reconcile(
+            &fresh,
+            "update-execute",
+            "gen-v2",
+            false,
+            &design,
+            &registered,
+            &stamped,
+            lookup,
+        )
+        .await;
+        assert_eq!(disabled.stale, vec![8000, 8001, 8002]);
+        assert!(disabled.enqueued.is_empty() && disabled.skipped.is_empty());
+        assert!(fresh.snapshot().is_empty());
     }
 }
