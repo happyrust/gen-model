@@ -34,8 +34,6 @@ pub mod reverse_reference;
 /// 交付单元开工前 / 收尾后的房间归属快照（单元回执的 `rooms_before` / `rooms_after`，计划 2026-10-24 W1）。
 pub mod unit_room_snapshot;
 pub mod cata_closure;
-pub(crate) mod cata_closure_cache;
-pub(crate) mod on_demand_db;
 pub mod direct_tree;
 pub mod model_concurrency;
 pub mod increment_tail;

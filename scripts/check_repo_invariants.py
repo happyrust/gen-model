@@ -541,9 +541,10 @@ def _check_layer_dag(layer: str) -> None:
 
 
 def check_runtime_exec_dag() -> None:
-    """Ensure runtime_exec and store_ops production submodules form strict module-path DAGs."""
+    """Ensure runtime_exec, store_ops, and model_domain production submodules form strict DAGs."""
     _check_layer_dag("runtime_exec")
     _check_layer_dag("store_ops")
+    _check_layer_dag("model_domain")
 
 
 def check_memory_store_leaf() -> None:
@@ -572,6 +573,10 @@ def check_sealed_seams() -> None:
         (
             REPO_ROOT / "src/fast_model/batch_queue.rs",
             ("Deref for dyn BatchQueue", "fn plane("),
+        ),
+        (
+            REPO_ROOT / "src/model_domain/cata_closure/mod.rs",
+            ("PrecomputedFingerprintsGuard",),
         ),
     )
     for fp, needles in guards:

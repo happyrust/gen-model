@@ -9,7 +9,7 @@ use crate::e3d_direct::cata_cascade_window::CatalogueWindowReportExt;
 use crate::fast_model::batch_queue::BatchQueue;
 use aios_increment::scope::{WATCH_CONFIG_KEY, WATCH_SWITCH};
 use aios_increment::{BatchIntent, DataPhase, DiscoveredBatch, RegenRoot};
-use crate::model_domain::reverse_reference::CatalogueCascadeReportExt;
+use crate::model_domain::reverse_reference::catalogue_cascade_report_from;
 use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -1271,7 +1271,7 @@ pub(super) async fn cascade_stale_catalogue_windows(
     cascade
         .unrooted
         .retain(|dbnum, _| members.contains_key(dbnum));
-    let mut report = CatalogueCascadeReport::from_cascade(&cascade);
+    let mut report = catalogue_cascade_report_from(&cascade);
     for (dbnum, reason) in window_degraded {
         report.degraded.entry(dbnum).or_insert(reason);
     }

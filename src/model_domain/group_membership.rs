@@ -11,8 +11,30 @@ use aios_core::RefU64;
 use e3d_io::record::explicit::ExplicitValue;
 
 use crate::e3d_direct::direct_store::DirectStoreError;
-use crate::model_domain::direct_tree::TreeStore;
 use aios_scosel::scosel_eval::{ScoselScope, evaluate};
+
+pub trait TreeStore {
+    fn named_attmap(&self, refno: RefU64) -> Result<aios_core::NamedAttrMap, DirectStoreError>;
+    fn members(&self, refno: RefU64) -> Result<Vec<RefU64>, DirectStoreError>;
+
+    fn explicit_int_array(
+        &self,
+        refno: RefU64,
+        attr: &str,
+    ) -> Result<Option<Vec<i32>>, DirectStoreError> {
+        let _ = (refno, attr);
+        Ok(None)
+    }
+
+    fn explicit_int(
+        &self,
+        refno: RefU64,
+        attr: &str,
+    ) -> Result<Option<i32>, DirectStoreError> {
+        let _ = (refno, attr);
+        Ok(None)
+    }
+}
 
 pub const GROUP_WORLD_NOUN: &str = "GPWL";
 pub const GROUP_SET_NOUN: &str = "GPSET";
@@ -473,9 +495,8 @@ pub mod fake_store {
 
     use aios_core::{NamedAttrMap, NamedAttrValue, RefU64};
 
-    use super::{GROUP_ITEM_NOUN, GROUP_RULE_ATTRIBUTE};
+    use super::{GROUP_ITEM_NOUN, GROUP_RULE_ATTRIBUTE, TreeStore};
     use crate::e3d_direct::direct_store::DirectStoreError;
-    use crate::model_domain::direct_tree::TreeStore;
 
     #[derive(Default)]
     pub struct FakeStore {

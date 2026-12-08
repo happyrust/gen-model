@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use aios_core::{NamedAttrMap, NamedAttrValue, RefU64};
 use once_cell::sync::Lazy;
 
-use super::cata_closure::ParsedCataEle;
+use super::ParsedCataEle;
 
 /// 一个目录元素解析一次得到的全部东西：BFS 扩边要的（`parsed`）+ 渲染依赖行要的（`att`）。
 #[derive(Debug, Clone)]

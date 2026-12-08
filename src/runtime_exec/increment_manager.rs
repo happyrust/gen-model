@@ -376,16 +376,16 @@ impl AiosDBManager {
             &dependency_identities,
         )
         .await;
-        let _fp_guard = crate::model_domain::cata_closure::PrecomputedFingerprintsGuard::enter(
-            precomputed_fingerprints,
-        );
         let dependency_version =
-            crate::model_domain::cata_closure::install_dependency_manifest(cata_dependencies);
-        let identity_version =
-            crate::model_domain::cata_closure::install_dependency_identity_manifest(
-                dependency_identities,
+            crate::model_domain::cata_closure::install_dependency_manifest_with_fingerprints(
+                cata_dependencies,
+                Some(&precomputed_fingerprints),
             );
-        drop(_fp_guard);
+        let identity_version =
+            crate::model_domain::cata_closure::install_dependency_identity_manifest_with_fingerprints(
+                dependency_identities,
+                Some(&precomputed_fingerprints),
+            );
         println!(
             "[initialization-manifest] CATA 依赖不受 watch_dbnums 限制：选中 {cata_count} 个目录库，\
              身份 {identity_count} 个文件，依赖版本={dependency_version}，身份版本={identity_version}"
@@ -2902,16 +2902,16 @@ impl AiosDBManager {
             return;
         }
         // 两份清单各有独立的版本计数器，谁也不是谁的续号；此前后者遮蔽前者，
-        let _fp_guard = crate::model_domain::cata_closure::PrecomputedFingerprintsGuard::enter(
-            precomputed_fingerprints,
-        );
         let dependency_manifest_version =
-            crate::model_domain::cata_closure::install_dependency_manifest(cata_dependencies);
-        let identity_manifest_version =
-            crate::model_domain::cata_closure::install_dependency_identity_manifest(
-                dependency_identities,
+            crate::model_domain::cata_closure::install_dependency_manifest_with_fingerprints(
+                cata_dependencies,
+                Some(&precomputed_fingerprints),
             );
-        drop(_fp_guard);
+        let identity_manifest_version =
+            crate::model_domain::cata_closure::install_dependency_identity_manifest_with_fingerprints(
+                dependency_identities,
+                Some(&precomputed_fingerprints),
+            );
         sweep_log::note(format!(
             "[manifest] CATA 依赖清单已激活：{} 个选中文件，版本={dependency_manifest_version}；\
              依赖身份清单：{} 个文件，版本={identity_manifest_version}",

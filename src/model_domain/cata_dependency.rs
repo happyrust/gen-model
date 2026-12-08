@@ -1102,6 +1102,53 @@ pub(crate) fn memo_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+static LAZY_CATA_FALLBACK_LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+
+#[derive(Debug, Default, Clone)]
+pub struct LazyFallbackOutcome {
+    pub parsed: usize,
+    pub missing: usize,
+}
+
+/// 运行期惰性兜底：对未解析的 CATA refno 跑小闭包并即时落库。
+pub async fn ensure_cata_refnos_parsed(
+    project: &str,
+    seeds: &[RefU64],
+    watch_policy: &aios_increment::WatchPolicy,
+) -> anyhow::Result<LazyFallbackOutcome> {
+    if seeds.is_empty() {
+        return Ok(LazyFallbackOutcome::default());
+    }
+    let _guard = LAZY_CATA_FALLBACK_LOCK.lock().await;
+    let locator = InMemoryCataLocator::build_for_project(project, watch_policy).await?;
+    let seeds: BTreeSet<RefU64> = seeds.iter().copied().collect();
+    let rows = resolve_catalogue_rows_with(&locator, &seeds).await?;
+    for (dbnum, elements) in &rows.by_dbnum {
+        crate::e3d_direct::primitives::note_dependency_location(
+            "dependency_write",
+            Some(*dbnum),
+            locator
+                .file_of(*dbnum)
+                .map(|(_, path)| path.display().to_string()),
+            elements.len() as u64,
+        );
+    }
+    let report = persist_resolved_rows(project, &rows, watch_policy).await?;
+    crate::e3d_direct::primitives::note_dependency_progress(
+        "dependency_write",
+        None,
+        None,
+        rows.elements() as u64,
+        report.elements as u64,
+        report.missing as u64,
+    );
+    Ok(LazyFallbackOutcome {
+        parsed: report.elements,
+        missing: rows.manifest.missing,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2298,4 +2345,26 @@ mod tests {
         });
     }
 
+    #[test]
+    fn lazy_fallback_lands_rows_through_cata_dependency_and_renders_no_upsert() {
+        let source = include_str!("cata_dependency.rs");
+        let body = source
+            .split_once("pub async fn ensure_cata_refnos_parsed(")
+            .expect("lazy fallback exists")
+            .1
+            .split_once("#[cfg(test)]")
+            .expect("lazy fallback boundary").0;
+        assert!(
+            body.contains("resolve_catalogue_rows_with("),
+            "闭包要走 cata_dependency 的同一条路: {body}"
+        );
+        assert!(
+            body.contains("persist_resolved_rows("),
+            "落库要走 cata_dependency 的唯一出口: {body}"
+        );
+        assert!(
+            !body.contains("UPSERT") && !body.contains("execute_model_write"),
+            "惰性兜底不得自己渲染 / 直写: {body}"
+        );
+    }
 }

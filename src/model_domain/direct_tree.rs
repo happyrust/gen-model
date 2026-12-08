@@ -603,38 +603,7 @@ impl ScoselScope for MdbScoselScope {
     }
 }
 
-/// `DirectStore` adapter of the shared generation-root traversal: `TYPE` / `NAME`
-/// come from the direct attmap, members from the element record in stored order.
-/// Free function so a single pinned store (no MDB, no `DirectTreeService`) can
-/// compares this read path with the e3d-io `DbSet` read path.
-pub trait TreeStore {
-    fn named_attmap(&self, refno: RefU64) -> Result<aios_core::NamedAttrMap, DirectStoreError>;
-    fn members(&self, refno: RefU64) -> Result<Vec<RefU64>, DirectStoreError>;
-
-    /// 读一个元素的**显式 int 数组属性**（`SCOSEL` 就是这种），按属性名。
-    /// 默认 `Ok(None)`：只走树 / 成员两条路的实现（`group_membership` 的测试替身、
-    /// 写侧的只读视图）不需要为它多写一份。真实现见 `DirectStore` / `MdbReadStore`。
-    fn explicit_int_array(
-        &self,
-        refno: RefU64,
-        attr: &str,
-    ) -> Result<Option<Vec<i32>>, DirectStoreError> {
-        let _ = (refno, attr);
-        Ok(None)
-    }
-
-    /// 读一个元素的**显式标量整数**（`GPRFTY` 就是这种），按属性名。没写就 `None`。
-    /// 与 [`Self::explicit_int_array`] 分开：`GPRFTY` 是 type `0x0C00` 的一个整数，不是数组。
-    /// `named_attmap`。默认 `Ok(None)`，真实现见下面两个适配。
-    fn explicit_int(
-        &self,
-        refno: RefU64,
-        attr: &str,
-    ) -> Result<Option<i32>, DirectStoreError> {
-        let _ = (refno, attr);
-        Ok(None)
-    }
-}
+pub use crate::model_domain::group_membership::TreeStore;
 
 fn explicit_integer(
     attributes: &[e3d_io::record::explicit::ExplicitAttribute],

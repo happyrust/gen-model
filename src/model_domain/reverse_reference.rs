@@ -190,28 +190,22 @@ impl ReverseCascade {
 
 pub use aios_increment::phase::CatalogueCascadeReport;
 
-pub trait CatalogueCascadeReportExt {
-    fn from_cascade(cascade: &ReverseCascade) -> Self;
-}
-
-impl CatalogueCascadeReportExt for CatalogueCascadeReport {
-    fn from_cascade(cascade: &ReverseCascade) -> Self {
-        Self {
-            seeds: cascade.seeds.len(),
-            catalogue_closure: cascade.catalogue_closure.len(),
-            design_referrers: cascade.referrer_count(),
-            roots: cascade
-                .roots
-                .iter()
-                .map(|(dbnum, roots)| (*dbnum, roots.len()))
-                .collect(),
-            unrooted: cascade.unrooted.values().map(Vec::len).sum(),
-            degraded: cascade.degraded.clone(),
-            tables_used: cascade.tables_used.clone(),
-            point_queries: cascade.point_queries,
-            unreadable: cascade.unreadable.len(),
-            ..Self::default()
-        }
+pub fn catalogue_cascade_report_from(cascade: &ReverseCascade) -> CatalogueCascadeReport {
+    CatalogueCascadeReport {
+        seeds: cascade.seeds.len(),
+        catalogue_closure: cascade.catalogue_closure.len(),
+        design_referrers: cascade.referrer_count(),
+        roots: cascade
+            .roots
+            .iter()
+            .map(|(dbnum, roots)| (*dbnum, roots.len()))
+            .collect(),
+        unrooted: cascade.unrooted.values().map(Vec::len).sum(),
+        degraded: cascade.degraded.clone(),
+        tables_used: cascade.tables_used.clone(),
+        point_queries: cascade.point_queries,
+        unreadable: cascade.unreadable.len(),
+        ..CatalogueCascadeReport::default()
     }
 }
 
@@ -1513,7 +1507,7 @@ mod tests {
         cascade.unrooted.insert(8000, vec!["8000/3".into()]);
         cascade.tables_used.insert(5052, vec!["CATR".into(), "DTRE".into()]);
         cascade.tables_used.insert(8000, vec!["SPRE".into()]);
-        let mut report = CatalogueCascadeReport::from_cascade(&cascade);
+        let mut report = catalogue_cascade_report_from(&cascade);
         assert_eq!(report.seeds, 2);
         assert_eq!(report.catalogue_closure, 5);
         assert_eq!(report.design_referrers, 3);

@@ -8,7 +8,6 @@
 //! Phase 3 的惰性兜底 `ensure_cata_refnos_parsed` 只剩 `staging::preload`（spec 035 P3 待拆）引用，
 //! 依赖缓存 `CataDepCache` / `preload_cata_for_roots`、env 开关 `AIOS_CATA_CLOSURE_MODE`、
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,12 +21,13 @@ use serde::{Deserialize, Serialize};
 use surrealdb::{Surreal, engine::any::Any};
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::model_domain::cata_closure_cache::{
-    CachedCataElement, CatalogueIdentity, closure_cache,
-};
+mod cache;
+mod on_demand_db;
+
 use aios_increment::dbnum_state::WATERMARK_TABLE;
 use crate::e3d_direct::primitives::wrap_in_transaction;
-use crate::model_domain::on_demand_db::OnDemandDbSession;
+use cache::{CachedCataElement, CatalogueIdentity, closure_cache};
+use on_demand_db::OnDemandDbSession;
 
 /// B+树索引起始标记 / 无效 ref0（需跳过）。
 const INVALID_REF0_SENTINEL: u32 = 0x8000_0001;
@@ -108,34 +108,6 @@ static DEPENDENCY_IDENTITY_MANIFEST: Lazy<RwLock<Vec<DependencyIdentityFile>>> =
     Lazy::new(|| RwLock::new(Vec::new()));
 static DEPENDENCY_MANIFEST_VERSION: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    static PRECOMPUTED_LOCATOR_FINGERPRINTS: RefCell<Option<HashMap<PathBuf, String>>> =
-        const { RefCell::new(None) };
-}
-
-/// Scoped override for `locator_fingerprint(path)` so synchronous manifest
-/// installation inside `EPOCH_ACTIVATION_GATE` performs O(1) in-memory lookups
-/// instead of blocking on hundreds of SMB stats.
-pub(crate) struct PrecomputedFingerprintsGuard {
-    prev: Option<HashMap<PathBuf, String>>,
-}
-
-impl PrecomputedFingerprintsGuard {
-    pub(crate) fn enter(map: HashMap<PathBuf, String>) -> Self {
-        let prev = PRECOMPUTED_LOCATOR_FINGERPRINTS.with(|cell| cell.borrow_mut().replace(map));
-        Self { prev }
-    }
-}
-
-impl Drop for PrecomputedFingerprintsGuard {
-    fn drop(&mut self) {
-        let prev = self.prev.take();
-        PRECOMPUTED_LOCATOR_FINGERPRINTS.with(|cell| {
-            *cell.borrow_mut() = prev;
-        });
-    }
-}
-
 pub(crate) fn dependency_manifest_fingerprints_snapshot() -> HashMap<PathBuf, String> {
     let mut out = HashMap::new();
     for entry in DEPENDENCY_MANIFEST
@@ -159,12 +131,19 @@ pub(crate) fn dependency_manifest_fingerprints_snapshot() -> HashMap<PathBuf, St
 pub fn install_dependency_manifest(
     entries: impl IntoIterator<Item = (String, u32, PathBuf)>,
 ) -> u64 {
+    install_dependency_manifest_with_fingerprints(entries, None)
+}
+
+pub fn install_dependency_manifest_with_fingerprints(
+    entries: impl IntoIterator<Item = (String, u32, PathBuf)>,
+    precomputed_fingerprints: Option<&HashMap<PathBuf, String>>,
+) -> u64 {
     let mut next = entries
         .into_iter()
         .map(|(project, dbnum, path)| CataDependencyFile {
             project,
             dbnum,
-            fingerprint: locator_fingerprint(&path),
+            fingerprint: resolve_locator_fingerprint(&path, precomputed_fingerprints),
             path,
         })
         .collect::<Vec<_>>();
@@ -192,13 +171,20 @@ pub fn dependency_manifest_snapshot() -> Vec<CataDependencyFile> {
 pub fn install_dependency_identity_manifest(
     entries: impl IntoIterator<Item = (String, u32, String, PathBuf)>,
 ) -> u64 {
+    install_dependency_identity_manifest_with_fingerprints(entries, None)
+}
+
+pub fn install_dependency_identity_manifest_with_fingerprints(
+    entries: impl IntoIterator<Item = (String, u32, String, PathBuf)>,
+    precomputed_fingerprints: Option<&HashMap<PathBuf, String>>,
+) -> u64 {
     let mut next = entries
         .into_iter()
         .map(|(project, dbnum, db_type, path)| DependencyIdentityFile {
             project,
             dbnum,
             db_type,
-            fingerprint: locator_fingerprint(&path),
+            fingerprint: resolve_locator_fingerprint(&path, precomputed_fingerprints),
             path,
         })
         .collect::<Vec<_>>();
@@ -729,7 +715,7 @@ fn scan_identity_ref0s(path: &Path, _db_type: &str, project: &str) -> anyhow::Re
 /// `children_map` 基线作灰度与回滚。失败或成功空扫描均上浮（该库暂不可定位，且不发布缓存）。
 /// 同步路径上。落库交给 [`CataLocator::build_for_project`] 那个 async 收口点。
 fn scan_db_ref0s(path: &Path, project: &str) -> anyhow::Result<Vec<u32>> {
-    match crate::model_domain::on_demand_db::scan_ref0s(path, project) {
+    match on_demand_db::scan_ref0s(path, project) {
         Ok(ref0s) if !ref0s.is_empty() => {
             crate::store_ops::parse_error::note_file_success(path);
             Ok(ref0s)
@@ -761,14 +747,17 @@ fn scan_db_header(path: &Path) -> Option<aios_e3d_record::db_file_header::DbBasi
     (info.db_no != 0 && !info.db_type.is_empty()).then_some(info)
 }
 
-fn locator_fingerprint(path: &Path) -> String {
-    if let Some(hit) = PRECOMPUTED_LOCATOR_FINGERPRINTS.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|map| map.get(path).cloned())
-    }) {
-        return hit;
+fn resolve_locator_fingerprint(
+    path: &Path,
+    precomputed: Option<&HashMap<PathBuf, String>>,
+) -> String {
+    if let Some(hit) = precomputed.and_then(|map| map.get(path)) {
+        return hit.clone();
     }
+    compute_locator_fingerprint(path)
+}
+
+fn locator_fingerprint(path: &Path) -> String {
     compute_locator_fingerprint(path)
 }
 
@@ -1750,78 +1739,6 @@ pub(crate) fn render_pe_owner_replace(op: &str, children: &[RefU64]) -> anyhow::
     Ok(wrap_in_transaction(&statements).expect("owner 替换至少有一条删除语句"))
 }
 
-/// 惰性兜底全局互斥：并发 miss 串行化，避免重复解析同一批元素（落库 INSERT IGNORE 幂等）。
-static LAZY_CATA_FALLBACK_LOCK: Lazy<TokioMutex<()>> = Lazy::new(|| TokioMutex::new(()));
-
-/// 惰性兜底结果统计。
-#[derive(Debug, Default, Clone)]
-pub struct LazyFallbackOutcome {
-    pub parsed: usize,
-    pub missing: usize,
-}
-
-/// 运行期惰性兜底：对未解析的 CATA refno 跑**小闭包**并即时落库
-/// （`pe` + `<NOUN>` + `ATT_UDA` + `pe_owner`），使随后 `get_named_attmap` 透明命中。
-/// **落库走 `cata_dependency` 那一条路**（ADR-064 Q2，2026-09-07）：同一个闭包配置（`precise()`
-/// 容器白名单、db_type 只收 CATA）、同一个渲染器（`element_batch` `Fresh`，`pe.dependency = true`）、
-/// 逐元素 `UPSERT … CONTENT`：对拍 oracle 修好 `on_demand_db` 的库类型字之后，这条路在真库上第一次
-/// 真的写进了行——`CONTENT` 会把 P4 落的 `dependency = true` 整行抹掉（P5 前移刷新与 `/dbnums`
-/// 从此认不出这些行），`precise()` 原样跑还会把回指到别的 DESI 库的元素一并写进去。
-/// 生产路径上没有人再走到这里；留下它只因 `staging::preload`（spec 035 P3 待拆）还引用。
-pub async fn ensure_cata_refnos_parsed(
-    project: &str,
-    seeds: &[RefU64],
-    watch_policy: &aios_increment::WatchPolicy,
-) -> anyhow::Result<LazyFallbackOutcome> {
-    if seeds.is_empty() {
-        return Ok(LazyFallbackOutcome::default());
-    }
-    let _guard = LAZY_CATA_FALLBACK_LOCK.lock().await;
-
-    // 1. 定位器（内存，复用 dbnum_watermark + ref0 缓存）。
-    let locator = InMemoryCataLocator::build_for_project(project, watch_policy).await?;
-
-    // 2. 小闭包 → 行（与三个写入点同一条闭包路，只收 CATA）。
-    let seeds: BTreeSet<RefU64> = seeds.iter().copied().collect();
-    let rows = crate::model_domain::cata_dependency::resolve_catalogue_rows_with(&locator, &seeds).await?;
-    for (dbnum, elements) in &rows.by_dbnum {
-        crate::e3d_direct::primitives::note_dependency_location(
-            "dependency_write",
-            Some(*dbnum),
-            locator
-                .file_of(*dbnum)
-                .map(|(_, path)| path.display().to_string()),
-            elements.len() as u64,
-        );
-    }
-
-    // 3. 落库：目录行只有这一个出口（`Fresh` 命中即零成本；文件前移的先 Replace 刷新）。
-    let report =
-        crate::model_domain::cata_dependency::persist_resolved_rows(project, &rows, watch_policy).await?;
-    crate::e3d_direct::primitives::note_dependency_progress(
-        "dependency_write",
-        None,
-        None,
-        rows.elements() as u64,
-        report.elements as u64,
-        report.missing as u64,
-    );
-
-    log::info!(
-        "[cata_closure] 惰性兜底完成: seeds={} parsed={} missing={} rounds={} 目录库={} 事务={}",
-        seeds.len(),
-        report.elements,
-        rows.manifest.missing,
-        rows.manifest.rounds,
-        report.dbnums.len(),
-        report.transactions
-    );
-    Ok(LazyFallbackOutcome {
-        parsed: report.elements,
-        missing: rows.manifest.missing,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1842,42 +1759,21 @@ mod tests {
     }
 
     #[test]
-    /// `pe.dependency = true`、目录前移先刷新）。不再有逐元素 `UPSERT … CONTENT`：它会把 P4 落的
-    #[test]
-    fn lazy_fallback_lands_rows_through_cata_dependency_and_renders_no_upsert() {
-        let source = include_str!("cata_closure.rs");
-        let body = source
-            .split_once("pub async fn ensure_cata_refnos_parsed(")
-            .expect("lazy fallback exists")
-            .1
-            .split_once("#[cfg(test)]")
-            .expect("lazy fallback boundary").0;
-        assert!(
-            body.contains("cata_dependency::resolve_catalogue_rows_with("),
-            "闭包要走 cata_dependency 的同一条路: {body}"
-        );
-        assert!(
-            body.contains("cata_dependency::persist_resolved_rows("),
-            "落库要走 cata_dependency 的唯一出口: {body}"
-        );
-        assert!(
-            !body.contains("UPSERT") && !body.contains("execute_model_write"),
-            "惰性兜底不得自己渲染 / 直写: {body}"
-        );
-
+    fn cata_closure_production_renders_no_upsert() {
+        let source = include_str!("mod.rs");
         let production = source.split_once("#[cfg(test)]").expect("test boundary").0;
         for line in production.lines() {
             let code = line.split("//").next().unwrap_or("");
             assert!(
                 !code.contains("UPSERT "),
-                "cata_closure.rs 生产代码不得渲染 UPSERT（元素数据行只有 element_batch 一个出口）: {line}"
+                "cata_closure 生产代码不得渲染 UPSERT（元素数据行只有 element_batch 一个出口）: {line}"
             );
         }
     }
 
     #[test]
     fn locator_scan_failure_is_a_result_and_cannot_cache_an_empty_success() {
-        let source = include_str!("cata_closure.rs");
+        let source = include_str!("mod.rs");
         let build = source
             .split_once("pub async fn build_for_project")
             .expect("build_for_project")
@@ -1915,7 +1811,7 @@ mod tests {
     /// 任务行要停在这一步；读完才换的话，三成处停库那一轮一直显示上一步 `ingest_and_generate`。
     #[test]
     fn the_dependency_step_is_announced_before_the_watermark_read() {
-        let source = include_str!("cata_closure.rs");
+        let source = include_str!("mod.rs");
         let build = source
             .split_once("pub async fn build_for_project_on(")
             .expect("build_for_project_on")
@@ -1940,7 +1836,7 @@ mod tests {
 
     #[test]
     fn locator_stays_on_the_persistent_store() {
-        let source = include_str!("cata_closure.rs");
+        let source = include_str!("mod.rs");
         let locator = source
             .split_once("async fn load_dbnum_files_from_watermark_on(")
             .expect("watermark locator exists")
@@ -1957,7 +1853,7 @@ mod tests {
     /// 定位器读 dbnum_watermark 失败必须上浮，不得吞成空表（2026-08-13 审计 P2）。
     #[test]
     fn a_failed_watermark_read_surfaces_instead_of_an_empty_locator() {
-        let source = include_str!("cata_closure.rs");
+        let source = include_str!("mod.rs");
         let body = source
             .split_once("async fn load_dbnum_files_from_watermark_on(")
             .expect("watermark locator exists")
@@ -2145,7 +2041,7 @@ mod tests {
     }
 
     fn resolve_body() -> String {
-        include_str!("cata_closure.rs")
+        include_str!("mod.rs")
             .replace("\r\n", "\n")
             .split_once("pub async fn resolve(&mut self)")
             .expect("resolve 还在")
@@ -2536,7 +2432,7 @@ mod tests {
     }
 
     #[test]
-    fn precomputed_fingerprints_guard_and_batch_lookup_match_locator_fingerprint() {
+    fn install_dependency_manifest_with_fingerprints_uses_precomputed_map() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let leaf_with_parent = tmp.path().join("ams7355_0001");
         let parent_file = tmp.path().join("ams7355");
@@ -2580,33 +2476,32 @@ mod tests {
         );
         assert_eq!(disk_batch.get(&standalone_leaf), Some(&locator_fingerprint(&standalone_leaf)));
 
-        // and restores previous state on drop.
-        let sentinel = "999:123456".to_string();
-        {
-            let _guard = PrecomputedFingerprintsGuard::enter(HashMap::from([(
-                standalone_leaf.clone(),
-                sentinel.clone(),
-            )]));
-            assert_eq!(locator_fingerprint(&standalone_leaf), sentinel);
-            assert_eq!(locator_fingerprint(&leaf_with_parent), expected_with_parent);
-        }
-        assert_ne!(locator_fingerprint(&standalone_leaf), sentinel);
         let before_dep = dependency_manifest_snapshot();
         let before_id = dependency_identity_manifest_snapshot();
-        {
-            let _guard = PrecomputedFingerprintsGuard::enter(batch.clone());
-            install_dependency_manifest(vec![(
-                "TestProj".to_string(),
-                8000,
-                standalone_leaf.clone(),
-            )]);
-            install_dependency_identity_manifest(vec![(
+        let sentinel = "999:123456".to_string();
+        let override_map = HashMap::from([(standalone_leaf.clone(), sentinel.clone())]);
+        assert_eq!(
+            resolve_locator_fingerprint(&standalone_leaf, Some(&override_map)),
+            sentinel
+        );
+        assert_eq!(
+            resolve_locator_fingerprint(&leaf_with_parent, Some(&override_map)),
+            expected_with_parent
+        );
+
+        install_dependency_manifest_with_fingerprints(
+            vec![("TestProj".to_string(), 8000, standalone_leaf.clone())],
+            Some(&batch),
+        );
+        install_dependency_identity_manifest_with_fingerprints(
+            vec![(
                 "TestProj".to_string(),
                 7355,
                 "CATA".to_string(),
                 leaf_with_parent.clone(),
-            )]);
-        }
+            )],
+            Some(&batch),
+        );
         let fp_snap = dependency_manifest_fingerprints_snapshot();
         assert_eq!(fp_snap.get(&standalone_leaf), Some(&expected_standalone));
         assert_eq!(fp_snap.get(&leaf_with_parent), Some(&expected_with_parent));
