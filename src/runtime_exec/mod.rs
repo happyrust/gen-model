@@ -34,6 +34,7 @@ pub mod manual_update;
 pub mod model_records;
 pub mod model_scope_ops;
 pub mod on_demand_model;
+pub mod runtime_status;
 
 /// 节点缺数据时、经人确认后带出所属库整库入库（Spec 041，ADR-103）：判定「库里有没有这个节点的数据」
 /// 与入队前的只读检查，生成预检与 `POST /api/v1/node/data-ingest` 共用。

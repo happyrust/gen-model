@@ -1878,18 +1878,19 @@ mod tests {
             "\n",
             include_str!("../../crates/aios-server/src/handlers/dbnums.rs"),
         );
+        let status_health = include_str!("runtime_status/health.rs");
         let health = concat!(
-            "\"node_generate_ingest\": aios_database::runtime_exec::",
-            "node_generate_ingest::health_block(&state.increment)"
+            "\"node_generate_ingest\": crate::runtime_exec::",
+            "node_generate_ingest::health_block(increment)"
         );
         let queue = concat!(
             "\"node_generate_ingest\": aios_database::runtime_exec::",
             "node_generate_ingest::queue_block(&state.increment)"
         );
-        assert_eq!(handlers.matches(health).count(), 2, "库连得上 / 断开两套 /health 应答各写一次");
+        assert_eq!(status_health.matches(health).count(), 1, "/health 经单一基线载荷写一次");
         assert_eq!(handlers.matches(queue).count(), 1, "队列快照写一次");
         assert!(
-            !handlers.replace(health, "").replace(queue, "").contains("node_generate_ingest"),
+            !handlers.replace(queue, "").contains("node_generate_ingest"),
             "节点生成接口不判、不排（FR-042、FR-052）"
         );
     }

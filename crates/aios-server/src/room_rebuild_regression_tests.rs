@@ -187,8 +187,13 @@ fn room_rebuild_regression_health_alignment_debt_uses_the_same_owed_verdict() {
     );
     let handlers = crate::handlers::handlers_source();
     assert!(
-        handlers.contains(
-            r#""alignment_debt": aios_database::fast_model::room_sync::room_recompute::alignment_debt_health().await"#
+        handlers.contains("runtime_status::collect_health("),
+        "health 入口应委托给 runtime_status::collect_health"
+    );
+    let runtime_health = include_str!("../../../src/runtime_exec/runtime_status/health.rs");
+    assert!(
+        runtime_health.contains(
+            r#""alignment_debt": crate::fast_model::room_sync::room_recompute::alignment_debt_health().await"#
         ),
         "room_build 要挂上 alignment_debt——不读 stderr 就能看见哪几间库欠着整库房间重算"
     );

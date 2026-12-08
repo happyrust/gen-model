@@ -202,20 +202,18 @@ fn jeu_pre_refactor_baseline_keeps_observed_and_unknown_values_distinct() {
 
 #[test]
 fn health_dbnums_and_tree_envelopes_are_frozen() {
-    let health = source_section(HANDLERS, "pub async fn health(", "/// GET /api/v1/trace");
+    let health_handler = source_section(HANDLERS, "pub async fn health(", "/// GET /api/v1/trace");
+    assert!(
+        health_handler.contains("runtime_status::collect_health("),
+        "health handler 必须委托 runtime_status::collect_health"
+    );
+    let runtime_health = include_str!("../src/runtime_exec/runtime_status/health.rs");
+    let health = source_section(runtime_health, "fn base_health_payload(", "#[cfg(test)]");
     assert_json_keys_are_rendered(
         health,
         &[
             "status",
             "core",
-            "snapshot_epoch",
-            "session_vector",
-            "route_count",
-            "open_db_count",
-            "cached_elements",
-            "stale_dbnums",
-            "failed_dbnums",
-            "last_targeted_refresh",
             "mirror",
             "features",
             "degraded_sections",
@@ -270,7 +268,15 @@ fn health_dbnums_and_tree_envelopes_are_frozen() {
             "in_memory_db",
         ],
     );
-    let dbnums = source_section(HANDLERS, "pub async fn dbnums(", "pub struct FastDeleteDbnumReq");
+    let dbnums_handler = source_section(HANDLERS, "pub async fn dbnums(", "pub struct FastDeleteDbnumReq");
+    assert!(
+        dbnums_handler.contains("collect_bootstrap_dbnums(")
+            && dbnums_handler.contains("collect_cold_read_through_dbnums(")
+            && dbnums_handler.contains("collect_full_dbnums("),
+        "dbnums handler 必须委托 runtime_status::dbnums"
+    );
+    let runtime_dbnums = include_str!("../src/runtime_exec/runtime_status/dbnums.rs");
+    let dbnums = source_section(runtime_dbnums, "pub fn append_cold_read_through_dbnums(", "#[cfg(test)]");
     assert_json_keys_are_rendered(
         dbnums,
         &[

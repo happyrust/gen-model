@@ -2639,9 +2639,9 @@ mod tests {
     #[test]
     fn the_receipt_is_served_by_health_settled_on_every_exit_and_restored_at_startup() {
         let rebuild_rs = include_str!("../room/rebuild.rs");
-        let handlers_health = include_str!("../../crates/aios-server/src/handlers/health.rs");
+        let runtime_health = include_str!("../runtime_exec/runtime_status/health.rs");
         assert!(
-            handlers_health.contains(r#""reinit": aios_database::fast_model::room_reinit::health(),"#),
+            runtime_health.contains(r#""reinit": crate::fast_model::room_reinit::health(),"#),
             "/health 的 room_build 要挂上 reinit 这一格"
         );
 

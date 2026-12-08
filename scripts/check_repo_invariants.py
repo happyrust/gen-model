@@ -610,6 +610,22 @@ def check_sealed_seams() -> None:
                 "fn unresolved_slots_json(",
             ),
         ),
+        (
+            REPO_ROOT / "crates/aios-server/src/handlers/health.rs",
+            (
+                "room_resident::resident_health",
+                "aabb_tree::spatial_tree_status",
+                "surreal_retry::sul_db_disconnect_snapshot",
+            ),
+        ),
+        (
+            REPO_ROOT / "crates/aios-server/src/handlers/dbnums.rs",
+            (
+                "SELECT dbnum, count() AS cached_pe_rows FROM pe",
+                "FROM read_through_cache",
+                "FROM cata_dependency_state",
+            ),
+        ),
     )
     for fp, needles in guards:
         if not fp.is_file():

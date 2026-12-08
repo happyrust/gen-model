@@ -65,12 +65,18 @@ fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
     }
     let handlers = include_str!("../crates/aios-server/src/handlers/health.rs");
     let health = function_body(handlers, "pub async fn health(");
-    for forbidden in ["mdb_memory_store::", "skeleton_elements", ".get().await"] {
-        assert!(!health.contains(forbidden), "health reintroduced {forbidden}");
+    assert!(health.contains("runtime_status::collect_health("));
+    let runtime_health = include_str!("../src/runtime_exec/runtime_status/health.rs");
+    let collect = function_body(runtime_health, "pub async fn collect_health<F>(");
+    let core = function_body(runtime_health, "fn core_health_snapshot(");
+    for body in [health, collect, core] {
+        for forbidden in ["mdb_memory_store::", "skeleton_elements", ".get().await"] {
+            assert!(!body.contains(forbidden), "health reintroduced {forbidden}");
+        }
     }
-    assert!(health.contains("mdb_route_directory::active("));
+    assert!(core.contains("mdb_route_directory::active("));
     // 缓存统计从共享读视图模块的观测口取，不经任何 provider 的 `.get().await`（那会开服务）。
-    assert!(health.contains("mdb_read_store::cache_stats("));
+    assert!(core.contains("mdb_read_store::cache_stats("));
     let web = include_str!("../crates/aios-server/src/lib.rs");
     let serve = function_body(web, "async fn serve_with_ready(");
     assert!(!serve.contains(".get().await"));
