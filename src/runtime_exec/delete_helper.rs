@@ -700,6 +700,25 @@ mod tests {
                 && !body.contains("render_room_membership_delete_transaction(&"),
             "写道上发的是不带 bump 的那一份: {body}"
         );
+        let entry = source
+            .split_once("async fn delete_room_membership(")
+            .expect("delete_room_membership must exist")
+            .1
+            .split_once("async fn delete_room_membership_on_lanes(")
+            .expect("the lane path follows").0;
+        let few_at = entry
+            .find("refnos.len() > chunk_size")
+            .expect("只有一块不走写道");
+        let lanes_at = entry
+            .find("model_write_lanes::lanes().await")
+            .expect("再问有没有写道");
+        let retire_at = entry
+            .find("model_write_lanes::retire(&lanes, &error)")
+            .expect("写道上出错就收掉");
+        let fallback_at = entry
+            .find("delete_room_membership_in_transactions(refnos, chunk_size).await")
+            .expect("退回共享连接按块删");
+        assert!(few_at < lanes_at && lanes_at < retire_at && retire_at < fallback_at, "{entry}");
         for step in [
             "async fn cascade_delete_targets(",
         ] {
@@ -711,6 +730,121 @@ mod tests {
                 .expect("函数结束").0;
             assert!(body.contains("read_in_order(via, statements, "), "{step}");
         }
+    }
+
+    /// 级联删除只发给有东西可删的构件（2026-12-01 方案 A2）：还留着 `inst_relate` 行的，或者名下还有管身
+    #[tokio::test]
+    async fn cascade_targets_are_exactly_the_elements_the_cascade_would_change() {
+        let setup = "CREATE pe:24383_81000 SET deleted = false;
+            CREATE pe:24383_81001 SET deleted = false;
+            CREATE pe:24383_81002 SET deleted = false;
+            CREATE pe:24383_81003 SET deleted = false;
+            CREATE pe:24383_81004 SET deleted = true;
+            CREATE pe:24383_81099 SET deleted = false;
+            CREATE inst_info:zz_shared SET n = 1;
+            CREATE inst_info:zz_own4 SET n = 1;
+            CREATE inst_info:zz_other SET n = 1;
+            INSERT RELATION INTO inst_relate [
+                { id: inst_relate:24383_81001, in: pe:24383_81001, out: inst_info:zz_shared },
+                { id: inst_relate:24383_81002, in: pe:24383_81002, out: inst_info:zz_shared },
+                { id: inst_relate:24383_81004, in: pe:24383_81004, out: inst_info:zz_own4 },
+                { id: inst_relate:24383_81099, in: pe:24383_81099, out: inst_info:zz_other }
+            ] RETURN NONE;
+            INSERT RELATION INTO geo_relate [
+                { id: geo_relate:zz_shared_0, in: inst_info:zz_shared, out: inst_geo:zz_g1 },
+                { id: geo_relate:zz_own4_0, in: inst_info:zz_own4, out: inst_geo:zz_g1 },
+                { id: geo_relate:zz_other_0, in: inst_info:zz_other, out: inst_geo:zz_g1 }
+            ] RETURN NONE;
+            INSERT RELATION INTO tubi_relate [
+                { id: tubi_relate:zz_81000_0, in: pe:24383_81000, out: inst_info:zz_tube_a },
+                { id: tubi_relate:zz_81006_0, in: pe:24383_81006, out: inst_info:zz_tube_b },
+                { id: tubi_relate:zz_81099_0, in: pe:24383_81099, out: inst_info:zz_tube_c }
+            ] RETURN NONE;";
+        let elements = [
+            "24383/81000",
+            "24383/81001",
+            "24383/81002",
+            "24383/81003",
+            "24383/81004",
+            "24383/81005",
+            "24383/81006",
+        ]
+        .map(RefnoEnum::from);
+        let dump = "SELECT * FROM inst_relate ORDER BY id; SELECT * FROM tubi_relate ORDER BY id; \
+                    SELECT * FROM inst_info ORDER BY id; SELECT * FROM geo_relate ORDER BY id;";
+
+        let mut left = Vec::new();
+        for filtered in [false, true] {
+            let db = mem_db().await;
+            db.query(setup).await.unwrap().check().unwrap();
+            let targets = if filtered {
+                let targets = cascade_delete_targets(ReadVia::Connection(&db), &elements)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    targets,
+                    [
+                        "24383/81000",
+                        "24383/81001",
+                        "24383/81002",
+                        "24383/81004",
+                        "24383/81006"
+                    ]
+                    .map(RefnoEnum::from).to_vec(),
+                    "有行或有管身出边的才是目标，顺序与传入一致"
+                );
+                targets
+            } else {
+                elements.to_vec()
+            };
+            for refno in targets {
+                db.query(render_cascade_delete(
+                    &refno.to_inst_relate_key(),
+                    &refno.to_pe_key(),
+                ))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            }
+            let mut response = db.query(dump).await.unwrap().check().unwrap();
+            left.push(
+                (0..4)
+                    .map(|index| {
+                        response
+                            .take::<surrealdb::Value>(index)
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(left[0], left[1], "筛过与逐个都发，库里剩下的必须一样");
+        let [relates, tubes, infos, geos] = left[1].as_slice() else {
+            panic!("四张表各一份");
+        };
+        assert!(
+            relates.contains("24383_81099") && !relates.contains("24383_8100"),
+            "名单里的行都删了，名单外的那一行还在: {relates}"
+        );
+        assert!(
+            tubes.contains("zz_81099_0")
+                && !tubes.contains("zz_81000_0")
+                && !tubes.contains("zz_81006_0"),
+            "名单里的管身出边都删了（含 pe 行不在的那一个）: {tubes}"
+        );
+        assert!(
+            infos.contains("zz_other")
+                && !infos.contains("zz_shared")
+                && !infos.contains("zz_own4"),
+            "两个构件共用的 inst_info 在第二个也删掉之后回收: {infos}"
+        );
+        assert!(
+            geos.contains("zz_other_0")
+                && !geos.contains("zz_shared_0")
+                && !geos.contains("zz_own4_0"),
+            "{geos}"
+        );
     }
 
     #[test]

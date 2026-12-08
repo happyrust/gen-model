@@ -111,4 +111,92 @@ mod tests {
             "同时在飞几句只在 read_in_order_on 一处定"
         );
     }
+    async fn mem_db() -> Surreal<Any> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("mem:// 需要 kv-mem feature");
+        db.use_ns("helper").use_db("read_via").await.unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn bulk_reads_come_back_in_order_and_fall_back_to_the_shared_connection_mid_way() {
+        use crate::store_ops::model_write_lanes::WriteLanes;
+
+        // 两只互不相通的库：同名函数在「写道」那只回 lane、在「共享」那只回 shared；`only_shared` 只有共享那只认得。
+        let shared = mem_db().await;
+        shared
+            .query(
+                "DEFINE FUNCTION fn::origin() { RETURN 'shared'; };
+                 DEFINE FUNCTION fn::only_shared() { RETURN 'shared-only'; };",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let lane_db = mem_db().await;
+        lane_db
+            .query("DEFINE FUNCTION fn::origin() { RETURN 'lane'; };")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let lanes = WriteLanes::from_connections(vec![lane_db.clone(), lane_db]);
+        assert_eq!(lanes.read_batch_len(), 8, "两条写道、一批四轮");
+
+        async fn origins(
+            db: &Surreal<Any>,
+            lanes: Option<&WriteLanes>,
+            statements: &[String],
+        ) -> (Vec<String>, Option<anyhow::Error>) {
+            let mut seen = Vec::new();
+            let mut absorb = |index: usize,
+                              response: Result<surrealdb::Response, surrealdb::Error>|
+             -> anyhow::Result<()> {
+                assert_eq!(index, seen.len(), "按发出的顺序、每句一次");
+                let origin: Option<String> = response?.check()?.take(0)?;
+                seen.push(origin.unwrap_or_default());
+                Ok(())
+            };
+            let lane_error = read_in_order_on(db, lanes, statements, &mut absorb)
+                .await
+                .unwrap();
+            (seen, lane_error)
+        }
+
+        let plain = vec!["RETURN fn::origin();".to_owned(); 20];
+        let (seen, lane_error) = origins(&shared, None, &plain).await;
+        assert_eq!(seen, vec!["shared"; 20]);
+        assert!(lane_error.is_none());
+        let (seen, lane_error) = origins(&shared, Some(&lanes), &plain).await;
+        assert_eq!(seen, vec!["lane"; 20]);
+        assert!(lane_error.is_none());
+
+        let mut mixed = plain.clone();
+        mixed[10] = "RETURN fn::only_shared();".to_owned();
+        let (seen, lane_error) = origins(&shared, Some(&lanes), &mixed).await;
+        let mut expected = vec!["lane"; 8];
+        expected.extend(["shared"; 12]);
+        expected[10] = "shared-only";
+        assert_eq!(seen, expected);
+        let lane_error = lane_error.expect("写道上的错带回给调用方");
+        assert!(
+            format!("{lane_error:#}").contains("only_shared"),
+            "{lane_error:#}"
+        );
+        let broken = vec!["RETURN 1;".to_owned(), "THROW 'no such row';".to_owned()];
+        let mut failures = 0;
+        let mut tolerant = |_: usize,
+                            response: Result<surrealdb::Response, surrealdb::Error>|
+         -> anyhow::Result<()> {
+            if response.and_then(surrealdb::Response::check).is_err() {
+                failures += 1;
+            }
+            Ok(())
+        };
+        read_in_order_on(&shared, None, &broken, &mut tolerant)
+            .await
+            .unwrap();
+        assert_eq!(failures, 1);
+    }
 }
