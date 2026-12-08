@@ -717,7 +717,7 @@ async fn panels_under_rooms(
     let mut panels = Vec::new();
     let mut by_scan = Vec::new();
     for chunk in rooms.chunks(INDEX_PANEL_ROOMS) {
-        match crate::store_ops::tree_idx::subtree_depth_nouns_batch_on(
+        match crate::store_ops::pe_hierarchy::subtree_depth_nouns_batch_on(
             db,
             chunk,
             1,

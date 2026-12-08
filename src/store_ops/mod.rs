@@ -1,5 +1,5 @@
 pub(crate) mod commit_locks;
-pub(crate) mod read_via;
+mod read_via;
 pub mod tree_idx;
 pub mod pe_hierarchy;
 pub mod element_batch;

@@ -500,13 +500,9 @@ def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
     return submods, adj
 
 
-def check_runtime_exec_dag() -> None:
-    """Ensure production submodules inside src/runtime_exec/ form a strict module-path DAG (0 SCCs).
-
-    Note: this tracks explicit module-path references (`crate::`, `super::`, etc.) and does not
-    capture cross-file inherent `impl` method calls dispatched through a shared receiver type.
-    """
-    submods, adj = _layer_submodule_edges("runtime_exec")
+def _check_layer_dag(layer: str) -> None:
+    """Ensure production submodules inside a layer form a strict module-path DAG (0 SCCs)."""
+    submods, adj = _layer_submodule_edges(layer)
     idx = 0
     stack: list[str] = []
     on_stack: set[str] = set()
@@ -541,7 +537,13 @@ def check_runtime_exec_dag() -> None:
         if v not in indices:
             strongconnect(v)
     for comp in sorted(sccs, key=lambda c: (-len(c), c)):
-        fail(f"runtime_exec internal cycle ({len(comp)} modules): {', '.join(comp)}")
+        fail(f"{layer} internal cycle ({len(comp)} modules): {', '.join(comp)}")
+
+
+def check_runtime_exec_dag() -> None:
+    """Ensure runtime_exec and store_ops production submodules form strict module-path DAGs."""
+    _check_layer_dag("runtime_exec")
+    _check_layer_dag("store_ops")
 
 
 def check_memory_store_leaf() -> None:

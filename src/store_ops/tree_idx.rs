@@ -2077,7 +2077,7 @@ async fn subtree_owner_noun_fast_on(
 
 /// 一次扫描 `root` 在 `tree_idx` 中的整棵子树，同时带回 `subtree` 与供 `generation_root` 使用的 `(owner, noun)` 图。
 /// 索引不可用、并发写入或 `root` 不在索引中时返回 `Ok(None)`，由调用方退回沿边/预读路径。
-pub(crate) async fn subtree_with_generation_context_on(
+pub(super) async fn subtree_with_generation_context_on(
     db: &Surreal<Any>,
     root: RefU64,
 ) -> anyhow::Result<Option<SubtreeGenerationContext>> {
@@ -2175,7 +2175,7 @@ pub(crate) async fn subtree_with_generation_context_on(
 }
 
 /// 利用 `tree_idx` 的 `(target, noun)` 与祖先路径批量构图，供 `generation_root` 解根使用。
-pub(crate) async fn resolve_nodes_for_generation_roots_on(
+pub(super) async fn resolve_nodes_for_generation_roots_on(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<Option<HashMap<RefU64, (Option<RefU64>, String)>>> {
@@ -2327,7 +2327,7 @@ async fn direct_children_of_keys_on(
 }
 
 /// 等价替代 `aios_core::query_deep_visible_inst_refnos`，基于 `tree_idx` 主键区间。
-pub(crate) async fn visible_inst_refnos_on(
+pub(super) async fn visible_inst_refnos_on(
     db: &Surreal<Any>,
     root: RefnoEnum,
 ) -> anyhow::Result<Option<Vec<RefnoEnum>>> {
@@ -2594,7 +2594,7 @@ async fn collect_multi_root_targets_on(
 }
 
 /// 批量按相对深度区间 `[min_depth, max_depth]` 读取多根子孙（共享前后各一次 `Footing::read_on`）。
-pub(crate) async fn subtree_depth_nouns_batch_on(
+pub(super) async fn subtree_depth_nouns_batch_on(
     db: &Surreal<Any>,
     roots: &[RefnoEnum],
     min_depth: usize,
@@ -2664,7 +2664,7 @@ pub(crate) async fn subtrees_on(
 }
 
 /// 批量读取多根的设备/阀门/楼板目标（共享前后各一次 `Footing::read_on`），返回命中的 `(refno, noun)` 与需回退的根列表。
-pub(crate) async fn equip_targets_batch_on(
+pub(super) async fn equip_targets_batch_on(
     db: &Surreal<Any>,
     roots: &[RefnoEnum],
     max_depth: usize,
@@ -2706,7 +2706,7 @@ async fn collect_multi_root_targets_or_fallback_on(
 }
 
 /// 等价替代 `aios_core::query_multi_deep_versioned_children_filter_inst`，已索引根走 `tree_idx`，其余回退 `aios_core`。
-pub(crate) async fn deep_children_by_noun_filter_inst_on(
+pub(super) async fn deep_children_by_noun_filter_inst_on(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
     nouns: &[&str],
@@ -2773,7 +2773,7 @@ pub(crate) async fn deep_children_filter_spre_on(
 }
 
 /// 等价替代 `aios_core::query_multi_filter_deep_children`，已索引根走 `tree_idx`，其余回退 `aios_core`。
-pub(crate) async fn multi_filter_deep_children_on(
+pub(super) async fn multi_filter_deep_children_on(
     db: &Surreal<Any>,
     refnos: &[RefnoEnum],
     nouns: &[&str],
@@ -2885,6 +2885,7 @@ pub fn start(dbnums: impl IntoIterator<Item = u32>) {
     if NUDGES.set(nudges).is_err() {
         return;
     }
+    super::dbnum_state::register_watermark_written_hook(note_watermark_written);
     for dbnum in dbnums {
         note_watermark_written(dbnum);
     }

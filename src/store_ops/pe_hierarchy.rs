@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::sql::Thing;
 
-use super::read_via::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
+pub(crate) use super::read_via::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
 use crate::e3d_direct::primitives::pe_thing_to_refno;
 use super::tree_idx;
 
@@ -53,10 +53,99 @@ pub(crate) async fn subtree_with_generation_context_on(
     root: RefU64,
 ) -> anyhow::Result<Option<tree_idx::SubtreeGenerationContext>> {
     let refno = RefnoEnum::from(root);
-    if !no_data_batch_running() || !refno.is_valid() || !refno.is_latest() {
+    if !no_data_batch_running()
+        || !tree_idx::index_reads_enabled()
+        || !refno.is_valid()
+        || !refno.is_latest()
+    {
         return Ok(None);
     }
     tree_idx::subtree_with_generation_context_on(db, root).await
+}
+
+pub(crate) async fn resolve_nodes_for_generation_roots_on(
+    db: &Surreal<Any>,
+    refnos: &[RefnoEnum],
+) -> anyhow::Result<Option<HashMap<RefU64, (Option<RefU64>, String)>>> {
+    if !no_data_batch_running() || !tree_idx::index_reads_enabled() {
+        return Ok(None);
+    }
+    tree_idx::resolve_nodes_for_generation_roots_on(db, refnos).await
+}
+
+pub(crate) async fn deep_children_by_noun_filter_inst_on(
+    db: &Surreal<Any>,
+    refnos: &[RefnoEnum],
+    nouns: &[&str],
+    skip_exist: bool,
+) -> anyhow::Result<BTreeSet<RefnoEnum>> {
+    if !no_data_batch_running() || !tree_idx::index_reads_enabled() {
+        return aios_core::query_multi_deep_versioned_children_filter_inst(
+            refnos, nouns, skip_exist,
+        )
+        .await;
+    }
+    tree_idx::deep_children_by_noun_filter_inst_on(db, refnos, nouns, skip_exist).await
+}
+
+pub(crate) async fn multi_filter_deep_children_on(
+    db: &Surreal<Any>,
+    refnos: &[RefnoEnum],
+    nouns: &[&str],
+) -> anyhow::Result<HashSet<RefnoEnum>> {
+    if !no_data_batch_running() || !tree_idx::index_reads_enabled() {
+        return aios_core::query_multi_filter_deep_children(refnos, nouns).await;
+    }
+    tree_idx::multi_filter_deep_children_on(db, refnos, nouns).await
+}
+
+pub(crate) async fn equip_targets_batch_on(
+    db: &Surreal<Any>,
+    roots: &[RefnoEnum],
+    max_depth: usize,
+    max_roots: usize,
+) -> anyhow::Result<(Vec<(RefU64, String)>, Vec<RefnoEnum>)> {
+    if !no_data_batch_running() || !tree_idx::index_reads_enabled() {
+        return Ok((Vec::new(), roots.to_vec()));
+    }
+    tree_idx::equip_targets_batch_on(db, roots, max_depth, max_roots).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn subtree_depth_nouns_batch_on(
+    db: &Surreal<Any>,
+    roots: &[RefnoEnum],
+    min_depth: usize,
+    max_depth: usize,
+    nouns: Option<&[&str]>,
+    max_roots: usize,
+    respect_staging: bool,
+    require_live_depth1_parent: bool,
+) -> anyhow::Result<(HashMap<RefnoEnum, Vec<RefU64>>, Vec<RefnoEnum>)> {
+    if !no_data_batch_running() || !tree_idx::index_reads_enabled() {
+        return Ok((HashMap::new(), roots.to_vec()));
+    }
+    tree_idx::subtree_depth_nouns_batch_on(
+        db,
+        roots,
+        min_depth,
+        max_depth,
+        nouns,
+        max_roots,
+        respect_staging,
+        require_live_depth1_parent,
+    )
+    .await
+}
+
+pub(crate) async fn visible_inst_refnos_on(
+    db: &Surreal<Any>,
+    root: RefnoEnum,
+) -> anyhow::Result<Option<Vec<RefnoEnum>>> {
+    if !no_data_batch_running() || !tree_idx::index_reads_enabled() {
+        return Ok(None);
+    }
+    tree_idx::visible_inst_refnos_on(db, root).await
 }
 
 async fn subtree_refnos_via(

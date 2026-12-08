@@ -9,7 +9,7 @@ use surrealdb::sql::Thing;
 
 use crate::surreal_retry::{execute_model_write, execute_surreal_checked};
 
-pub(crate) use crate::store_ops::read_via::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
+pub(crate) use crate::store_ops::pe_hierarchy::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
 pub use crate::store_ops::relate_delete::delete_inst_relate_cascade;
 #[cfg(test)]
 pub(crate) use crate::store_ops::relate_delete::render_cascade_delete;
@@ -197,7 +197,7 @@ pub async fn prune_roots_stale_model_rows(
 ) -> anyhow::Result<usize> {
     let mut candidates: HashSet<RefnoEnum> = HashSet::new();
     for &root in roots {
-        let subtree = match crate::store_ops::tree_idx::visible_inst_refnos_on(&SUL_DB, root).await {
+        let subtree = match crate::store_ops::pe_hierarchy::visible_inst_refnos_on(&SUL_DB, root).await {
             Ok(Some(items)) => items,
             Ok(None) => aios_core::query_deep_visible_inst_refnos(root)
                 .await

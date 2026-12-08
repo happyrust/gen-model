@@ -372,9 +372,17 @@ pub fn mirrored_dbnums() -> usize {
     mirror::len()
 }
 
+static WATERMARK_WRITTEN_HOOK: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+
+pub(super) fn register_watermark_written_hook(hook: fn(u32)) {
+    let _ = WATERMARK_WRITTEN_HOOK.set(hook);
+}
+
 pub fn invalidate_mirrored(dbnum: u32) {
     mirror::forget(dbnum);
-    super::tree_idx::note_watermark_written(dbnum);
+    if let Some(hook) = WATERMARK_WRITTEN_HOOK.get() {
+        hook(dbnum);
+    }
 }
 
 pub(crate) fn invalidate_mirrored_on(db: &Surreal<Any>, dbnum: u32) {

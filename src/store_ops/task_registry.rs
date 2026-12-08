@@ -315,12 +315,18 @@ fn model_drain_finished_payload(entry: &TaskEntry) -> serde_json::Value {
     })
 }
 
+pub(crate) fn should_record_history(entry: &TaskEntry) -> bool {
+    entry.state.is_terminal() && entry.kind != TASK_KIND_MODEL_DRAIN
+}
+
 /// 进程启动时刻（RFC3339）。`ensure_batch_worker` 启动时触发初始化，因此它
 fn record_history(entry: &TaskEntry) {
-    if cfg!(test) {
+    if cfg!(test) || !should_record_history(entry) {
         return;
     }
-    super::task_history_log::TaskHistory::global().record(entry);
+    if let Ok(value) = serde_json::to_value(entry) {
+        super::task_history_log::TaskHistory::global().record_value(&entry.task_id, value);
+    }
 }
 
 static PROCESS_STARTED_AT: OnceLock<String> = OnceLock::new();

@@ -585,8 +585,8 @@ async fn fetch_nodes(sql: String) -> anyhow::Result<Vec<(RefnoEnum, Option<Strin
 
 async fn collect_live_targets(roots: &[RefnoEnum]) -> anyhow::Result<EquipScan> {
     let mut scan = EquipScan::default();
-    let fallback_roots: Vec<RefnoEnum> = if crate::store_ops::tree_idx::index_reads_enabled() {
-        match crate::store_ops::tree_idx::equip_targets_batch_on(
+    let fallback_roots: Vec<RefnoEnum> =
+        match crate::store_ops::pe_hierarchy::equip_targets_batch_on(
             &SUL_DB,
             roots,
             EQUIP_EXPAND_DEPTH,
@@ -608,10 +608,7 @@ async fn collect_live_targets(roots: &[RefnoEnum]) -> anyhow::Result<EquipScan> 
                 );
                 roots.to_vec()
             }
-        }
-    } else {
-        roots.to_vec()
-    };
+        };
     if fallback_roots.is_empty() {
         return Ok(scan);
     }
@@ -959,7 +956,7 @@ async fn child_aabbs_batch(
     let mut result = HashMap::new();
     let mut fallback_equips = Vec::new();
     for chunk in equips.chunks(CHILD_AABB_BATCH) {
-        match crate::store_ops::tree_idx::subtree_depth_nouns_batch_on(
+        match crate::store_ops::pe_hierarchy::subtree_depth_nouns_batch_on(
             &SUL_DB,
             chunk,
             1,

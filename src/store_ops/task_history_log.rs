@@ -13,8 +13,6 @@ use std::sync::{Mutex, OnceLock};
 use chrono::{DateTime, Local};
 use serde_json::Value;
 
-use super::task_registry::{TASK_KIND_MODEL_DRAIN, TaskEntry};
-
 /// 落盘目录。与失败记录 / 停滞看门狗同一个，相对进程工作目录。
 const DIRECTORY: &str = "logs";
 const FILE_PREFIX: &str = "task-history-";
@@ -65,17 +63,11 @@ impl TaskHistory {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// 记一条已收口的任务：追加到当天文件，再进归档。不是终态 / 是 `model_drain` 的不记。
-    pub fn record(&self, entry: &TaskEntry) {
-        if !entry.state.is_terminal() || entry.kind == TASK_KIND_MODEL_DRAIN {
-            return;
-        }
-        let Ok(value) = serde_json::to_value(entry) else {
-            return;
-        };
+    /// 记一条已收口的任务 JSON 行：追加到当天文件，再进归档。
+    pub fn record_value(&self, task_id: &str, value: Value) {
         let path = daily_path(&self.directory, Local::now());
         if let Err(error) = append_json_line(&path, &value) {
-            eprintln!("[任务历史] {} 落盘失败 {}: {error}——这条只活在进程内", entry.task_id, path.display());
+            eprintln!("[任务历史] {} 落盘失败 {}: {error}——这条只活在进程内", task_id, path.display());
         }
         self.push(value);
     }
@@ -205,7 +197,9 @@ fn preload(directory: &Path) -> std::io::Result<VecDeque<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store_ops::task_registry::{TASK_KIND_DATA_BATCH, TaskState};
+    use crate::store_ops::task_registry::{
+        TASK_KIND_DATA_BATCH, TASK_KIND_MODEL_DRAIN, TaskEntry, TaskState, should_record_history,
+    };
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -226,13 +220,21 @@ mod tests {
         entry
     }
 
+    fn record_entry(history: &TaskHistory, entry: &TaskEntry) {
+        if should_record_history(entry) {
+            if let Ok(value) = serde_json::to_value(entry) {
+                history.record_value(&entry.task_id, value);
+            }
+        }
+    }
+
     #[test]
     fn finished_tasks_survive_a_reopen_newest_first() {
         let dir = temp_dir("reopen");
         let history = TaskHistory::open(&dir);
-        history.record(&entry("db-1", TASK_KIND_DATA_BATCH, TaskState::Succeeded, "2026-10-23T12:12:54+08:00"));
-        history.record(&entry("db-3", TASK_KIND_DATA_BATCH, TaskState::Failed, "2026-10-23T13:06:24+08:00"));
-        history.record(&entry("db-2", TASK_KIND_DATA_BATCH, TaskState::Succeeded, "2026-10-23T12:53:29+08:00"));
+        record_entry(&history, &entry("db-1", TASK_KIND_DATA_BATCH, TaskState::Succeeded, "2026-10-23T12:12:54+08:00"));
+        record_entry(&history, &entry("db-3", TASK_KIND_DATA_BATCH, TaskState::Failed, "2026-10-23T13:06:24+08:00"));
+        record_entry(&history, &entry("db-2", TASK_KIND_DATA_BATCH, TaskState::Succeeded, "2026-10-23T12:53:29+08:00"));
         assert_eq!(history.len(), 3);
         let reopened = TaskHistory::open(&dir);
         let ids: Vec<String> = reopened
@@ -260,9 +262,9 @@ mod tests {
     fn live_rows_drains_and_torn_lines_stay_out() {
         let dir = temp_dir("filters");
         let history = TaskHistory::open(&dir);
-        history.record(&entry("db-1", TASK_KIND_DATA_BATCH, TaskState::Succeeded, "2026-10-23T12:12:54+08:00"));
-        history.record(&entry("drain-1", TASK_KIND_MODEL_DRAIN, TaskState::Succeeded, "2026-10-23T12:13:00+08:00"));
-        history.record(&entry("db-9", TASK_KIND_DATA_BATCH, TaskState::Running, "2026-10-23T12:14:00+08:00"));
+        record_entry(&history, &entry("db-1", TASK_KIND_DATA_BATCH, TaskState::Succeeded, "2026-10-23T12:12:54+08:00"));
+        record_entry(&history, &entry("drain-1", TASK_KIND_MODEL_DRAIN, TaskState::Succeeded, "2026-10-23T12:13:00+08:00"));
+        record_entry(&history, &entry("db-9", TASK_KIND_DATA_BATCH, TaskState::Running, "2026-10-23T12:14:00+08:00"));
         assert_eq!(history.len(), 1, "只有终态的非 drain 行进账");
         let live: HashSet<String> = ["db-1".to_owned()].into_iter().collect();
         assert!(history.page(&live, None, None, None, 10).is_empty(), "注册表里还在的不重复给");
