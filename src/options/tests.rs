@@ -1131,17 +1131,39 @@ fn both_startup_paths_report_the_retired_net_window_switch() {
     let cli = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bootstrap.rs"));
     let py = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/python/src/exec_api.rs"));
     let needle = concat!("retired_net_", "window_notice");
+    let shared_checks = cli
+        .split_once("pub fn validate_and_report_startup_options(")
+        .expect("validate_and_report_startup_options 必须存在")
+        .1
+        .split_once("pub async fn prepare_store_for_mutations(")
+        .expect("validate_and_report_startup_options 结束边界必须存在")
+        .0;
     let run_cli = cli
         .split_once("async fn prepare_ingest_runtime(")
-        .expect("prepare_ingest_runtime 必须存在").1.split_once("async fn run_ingest_runtime(").expect("run_ingest_runtime 结束边界必须存在").0;
+        .expect("prepare_ingest_runtime 必须存在")
+        .1
+        .split_once("async fn run_ingest_runtime(")
+        .expect("run_ingest_runtime 结束边界必须存在")
+        .0;
     let full_init = py
         .split_once("pub fn full_init(")
         .expect("full_init 必须存在")
         .1
         .split_once("\n#[pyfunction]")
-        .expect("full_init 结束边界必须存在").0;
-    assert!(run_cli.contains(needle), "run_cli 必须把退役开关打成有声告警");
-    assert!(full_init.contains(needle), "full_init 不得把退役开关静默吃掉");
+        .expect("full_init 结束边界必须存在")
+        .0;
+    assert!(
+        shared_checks.contains(needle),
+        "validate_and_report_startup_options 必须把退役开关打成有声告警"
+    );
+    assert!(
+        run_cli.contains("validate_and_report_startup_options("),
+        "run_cli 必须走共享启动选项核查入口"
+    );
+    assert!(
+        full_init.contains("validate_and_report_startup_options("),
+        "full_init 必须走共享启动选项核查入口"
+    );
 }
 
 #[test]
@@ -1151,23 +1173,47 @@ fn all_startup_paths_report_the_retired_spatial_compute_switch() {
     let store_notices = cli
         .split_once("fn print_store_mode_notices_once()")
         .expect("print_store_mode_notices_once 必须存在")
-        .1.split_once("fn instance_lock_skip_reason(").expect("print_store_mode_notices_once 结束边界必须存在").0;
+        .1
+        .split_once("fn instance_lock_skip_reason(")
+        .expect("print_store_mode_notices_once 结束边界必须存在")
+        .0;
     let banner = cli
         .split_once("fn print_startup_complete_banner(")
         .expect("print_startup_complete_banner 必须存在")
-        .1.split_once("async fn connect_in_memory_store(").expect("print_startup_complete_banner 结束边界必须存在").0;
+        .1
+        .split_once("async fn connect_in_memory_store(")
+        .expect("print_startup_complete_banner 结束边界必须存在")
+        .0;
+    let shared_checks = cli
+        .split_once("pub fn validate_and_report_startup_options(")
+        .expect("validate_and_report_startup_options 必须存在")
+        .1
+        .split_once("pub async fn prepare_store_for_mutations(")
+        .expect("validate_and_report_startup_options 结束边界必须存在")
+        .0;
     let full_init = py
         .split_once("pub fn full_init(")
         .expect("full_init 必须存在")
         .1
         .split_once("\n#[pyfunction]")
-        .expect("full_init 结束边界必须存在").0;
+        .expect("full_init 结束边界必须存在")
+        .0;
     assert!(
         store_notices.contains("retired_spatial_compute_notice"),
         "print_store_mode_notices_once 必须在分臂前把退役 AIOS_SPATIAL_COMPUTE 打成有声告警"
     );
-    assert!(banner.contains("room_membership_notices"), "启动横幅必须复述 room_membership_notices（含退役 AIOS_SPATIAL_COMPUTE 点名）");
-    assert!(full_init.contains("retired_spatial_compute_notice"), "full_init 不得把退役 AIOS_SPATIAL_COMPUTE 静默吃掉");
+    assert!(
+        shared_checks.contains("retired_spatial_compute_notice"),
+        "validate_and_report_startup_options 必须报告退役 AIOS_SPATIAL_COMPUTE"
+    );
+    assert!(
+        banner.contains("room_membership_notices"),
+        "启动横幅必须复述 room_membership_notices（含退役 AIOS_SPATIAL_COMPUTE 点名）"
+    );
+    assert!(
+        full_init.contains("validate_and_report_startup_options("),
+        "full_init 不得把退役 AIOS_SPATIAL_COMPUTE 静默吃掉"
+    );
 }
 
 #[test]

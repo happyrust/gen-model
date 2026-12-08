@@ -752,7 +752,9 @@ fn a_running_row_no_longer_freezes_discovery_for_the_other_databases() {
     let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
     let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
     let gate = body.find("running_queue_row(&active_rows)").expect("running 闸还在");
-    let manifest = body.find(concat!("install_dependency_", "manifest(")).expect("CATA 依赖清单仍在闸后激活");
+    let manifest = body
+        .find(concat!("install_dependency_", "manifest_with_fingerprints("))
+        .expect("CATA 依赖清单仍在闸后激活");
     let begin = body.find(".begin_discovery()").expect("重扫仍要开自己的 epoch");
     assert!(gate < manifest && manifest < begin, "顺序必须是 running 闸 → CATA 清单 → 开 epoch: {body}");
     let branch = &body[gate..manifest];

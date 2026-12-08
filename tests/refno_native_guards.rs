@@ -346,21 +346,28 @@ fn startup_chain_does_not_prewarm_the_element_skeleton() {
 #[test]
 fn the_two_second_loop_refreshes_by_dbnum() {
     let code = BOOTSTRAP.replace("\r\n", "\n");
+    let loops = include_str!("../src/runtime_exec/runtime_loops.rs").replace("\r\n", "\n");
     let core = section(
         &code,
         "async fn run_read_through_runtime(",
         "\npub async fn run_cli(",
     );
-    assert!(core.contains(".poll_generations()"), "循环要经路由目录轮询世代");
+    assert!(
+        core.contains("spawn_read_through_route_poller("),
+        "run_read_through_runtime 必须经 runtime_loops::spawn_read_through_route_poller 启动轮询"
+    );
+    let poller = function_body(&loops, "pub fn spawn_read_through_route_poller(");
+    assert!(poller.contains(".poll_generations()"), "循环要经路由目录轮询世代");
     for needle in [
         "refresh_if_stale(",
         "invalidate_all_receipts(",
         "mdb_memory_store::",
     ] {
         assert!(!core.contains(needle), "run_read_through_runtime 不得含 `{needle}`：文件变化只失效对应 dbnum");
+        assert!(!poller.contains(needle), "spawn_read_through_route_poller 不得含 `{needle}`：文件变化只失效对应 dbnum");
     }
 
-    let refresh = function_body(&code, "async fn targeted_model_refresh(");
+    let refresh = function_body(&loops, "async fn targeted_model_refresh(");
     for needle in [
         "invalidate_receipts_of_dbnum(",
         "snapshot_presence(",

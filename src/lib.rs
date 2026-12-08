@@ -59,7 +59,8 @@ pub use aios_e3d_record::{attr_types, noun_dict, noun_layout};
 pub use aios_rvm_check::e3d_query;
 pub use bootstrap::{
     acquire_process_instance_lock, attach_room_resident_prepared, attach_store_connected,
-    ensure_store_connected, init_host_bridges, run_app, run_cli,
+    ensure_store_connected, init_host_bridges, load_pending_scope_regen_markers_readonly,
+    prepare_store_for_mutations, run_app, run_cli, validate_and_report_startup_options,
 };
 pub(crate) use bench_probe::fmt_elapsed;
 pub use options::{DbOptionExt, get_db_option_ext};

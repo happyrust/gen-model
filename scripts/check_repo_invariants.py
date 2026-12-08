@@ -608,6 +608,8 @@ def check_sealed_seams() -> None:
                 "fn collect_records_for_route(",
                 "fn publication_state_of(",
                 "fn unresolved_slots_json(",
+                "validate_geometry_concurrency_config(",
+                "selfcheck_surreal_functions(",
             ),
         ),
         (

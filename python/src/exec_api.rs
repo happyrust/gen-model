@@ -246,37 +246,13 @@ pub fn full_init(
             let db_option = aios_core::get_db_option().clone();
             aios_database::acquire_process_instance_lock(&db_option)
                 .context("获取项目单实例锁失败（服务是不是还在跑？）")?;
-            // 与 run_cli 同款：退役的收集口径开关与空间计算开关必须出声，不能只在二进制路径报警。
-            if let Some(notice) = aios_database::options::retired_net_window_notice() {
-                eprintln!("{notice}");
-            }
-            if let Some(notice) = aios_database::options::retired_spatial_compute_notice() {
-                eprintln!("{notice}");
-            }
-            // 同上：配置里的 `watch_dbnums` 在这条路上一样生效，testbed / live A/B
-            // 走的正是它，不能只让二进制路径听见这句。
-            if let Some(notice) = aios_database::runtime_exec::increment_host::WatchPolicy::from_config(
-                aios_database::options::watch_dbnums(),
-            )
-            .mode_notice()
-            {
-                eprintln!("*** {notice} ***");
-            }
-            // 同上：`model_incremental_types` 把模型增量圈到指定类型的生成根，名单外的
-            // 根照常入队却不生成——不出声就是「怎么 HANG 一直没模型」。
-            if let Some(notice) = aios_database::model_domain::model_type_scope::mode_notice() {
-                eprintln!("*** {notice} ***");
-            }
-            // 同上：读模式默认 direct，`AIOS_DATA_READ_MODE` 拼错了要出声而不是静默走默认。
-            if let Some(notice) = aios_database::options::data_read_mode_notice() {
-                eprintln!("*** {notice} ***");
-            }
-            // 与 run_cli 同款（specs/023）：几何并发闸额度非法必须启动失败，
-            // live A/B 与 testbed 正是靠这条路把额度=1 / 额度=核数两档跑出来的。
-            let geometry_workers =
-                aios_database::store_ops::concurrency::validate_geometry_concurrency_config()
-                    .map_err(|error| anyhow::anyhow!("几何并发闸配置非法，拒绝初始化：{error}"))?;
-            println!("几何并发闸额度 = {geometry_workers}（geometry_workers 未配置时取物理核数）");
+            // 与 run_cli 共享启动期选项校验、退役开关注记与几何并发闸校验。
+            let _geometry_workers = aios_database::validate_and_report_startup_options(
+                aios_database::runtime_exec::increment_host::WatchPolicy::from_config(
+                    aios_database::options::watch_dbnums(),
+                )
+                .mode_notice(),
+            )?;
 
             // 1b. 锁挡不住跨运行目录的互踩（锁按运行目录隔离，两个部署包各持各的
             //     锁却写同一个工程），所以再探一次同工程活服务。放在锁之后：锁能挡
@@ -311,39 +287,22 @@ pub fn full_init(
             //     任务的计划只在内存，库里没有跨进程的调度账本可清；崩溃残留的出路是
             //     服务启动水化段的写入标记回退（`dbnum_write_state`），不归绑定管。
 
-            // 3. 收口事务依赖的自定义函数自检 + 增量状态表兼容检查 + dbnum 事件。
-            //    与 run_cli 同款：自检失败中止初始化（函数缺失时跑 mutating 必炸）。
-            aios_database::runtime_exec::increment_pipeline::selfcheck_surreal_functions()
+            // 3. 与 run_cli 同款：写前存储自检、增量水位表兼容检查、退役事件与 inst_relate 索引/回填。
+            aios_database::prepare_store_for_mutations(&[])
                 .await
-                .context("SurrealDB 自定义函数自检失败")?;
-            let migrated = aios_database::store_ops::dbnum_state::ensure_increment_state_storage(&[])
-            .await?;
-            println!("增量状态表检查完成（兼容检查 {migrated} 个旧 DBNUM 水位）");
-            aios_database::versioned_db::database::retire_dbnum_event()
-                .await
-                .context("移除废弃 update_dbnum_event 失败")?;
+                .context("写前存储准备失败")?;
 
             // 先构建进程级 manager（监控目录解析 + IncrementHost，与房间模型无关）。
             let mgr = crate::db_api::manager().await?;
 
-            // 4. inst_relate 索引 + 自愈回填/清扫（run_cli 同款：失败不阻断，出声）。
-            if let Err(error) =
-                aios_database::fast_model::pdms_inst::init_inst_relate_indices().await
-            {
-                eprintln!("初始化 inst_relate 索引失败: {error}");
-            }
-            if let Err(error) =
-                aios_database::fast_model::pdms_inst::backfill_inst_relate_anc().await
-            {
-                eprintln!("inst_relate anc/dbnum 回填失败: {error}");
-            }
+            // 4. inst_relate 平表副本清扫（run_cli 同款：失败不阻断，出声）。
             if let Err(error) =
                 aios_database::fast_model::pdms_inst::sweep_inst_relate_flat(&mgr.increment).await
             {
                 eprintln!("inst_relate 平表副本清扫失败: {error}");
             }
 
-            // 4b. 恢复持久化队列暂停标志（与 run_cli 1220 行同口径：失败只告警不阻断）。
+            // 4b. 恢复持久化队列暂停标志（与 run_cli 同口径：失败只告警不阻断）。
             match mgr.increment.restore_persisted_pause().await {
                 Ok(true) => println!("队列处于暂停状态（重启前设置），已同步到本进程调度器"),
                 Ok(false) => {}
@@ -352,29 +311,8 @@ pub fn full_init(
                 }
             }
 
-            // 4c. 上一进程没补齐的强制重生成留痕装进进程内登记表（服务启动 `resume_pending` 读回的
-            //     同一段，但不续跑、不写库）：`model.delete_subtree` 撤留痕的 `discard_covered_by` 只认
-            //     登记表，不装的话库里的旧留痕撤不掉，下次服务启动续跑会把清掉的范围生成回来。
-            //     读透形态不落这张表（同 `resume_pending`）。失败只告警不阻断。
-            if !aios_database::options::data_face().is_read_through() {
-                use aios_database::runtime_exec::model_scope_regen::{
-                    install_loaded, load_all_on,
-                };
-                match load_all_on(&aios_core::SUL_DB).await {
-                    Ok(rows) => {
-                        if !rows.is_empty() {
-                            println!(
-                                "范围重生成留痕：上一进程留下 {} 个没补齐的范围，已装进登记表（本进程不续跑）",
-                                rows.len()
-                            );
-                        }
-                        install_loaded(rows);
-                    }
-                    Err(error) => eprintln!(
-                        "读取范围重生成留痕失败（继续初始化；本进程 model.delete_subtree 撤不掉库里的旧留痕）: {error:#}"
-                    ),
-                }
-            }
+            // 4c. 上一进程没补齐的强制重生成留痕只读装进登记表（服务启动 `resume_pending` 读回的同一段，但不续跑、不写库）。
+            aios_database::load_pending_scope_regen_markers_readonly().await;
 
             // 6. 空间树 + 常驻房间参照模型（与 run_cli 1282 行同序：内部含 load_project_tree_verified +
             //    spawn_spatial_revalidator + initialize_resident_rooms_at_startup，后者可能按需重算房间边、写库）。
@@ -3130,15 +3068,31 @@ mod tests {
             manager_at < rooms_at,
             "full_init 与 run_cli 同序：manager 在常驻房间模型之前"
         );
-        let load_at = full_init_body
-            .find("load_all_on(&aios_core::SUL_DB)")
-            .expect("full_init 必须把库里的范围重生成留痕装进登记表");
+        let bootstrap = include_str!("../../src/bootstrap.rs");
+        let readonly_loader = bootstrap
+            .split_once("pub async fn load_pending_scope_regen_markers_readonly()")
+            .expect("bootstrap 包含只读留痕装载函数")
+            .1
+            .split_once("async fn prepare_ingest_runtime(")
+            .expect("readonly loader 结束边界")
+            .0;
+        let load_at = readonly_loader
+            .find("load_all_on(&SUL_DB)")
+            .expect("load_pending_scope_regen_markers_readonly 必须把库里的范围重生成留痕装进登记表");
         assert!(
             load_at
-                < full_init_body
+                < readonly_loader
                     .find("install_loaded(rows)")
                     .expect("装进登记表"),
-            "{full_init_body}"
+            "{readonly_loader}"
+        );
+        assert!(
+            !readonly_loader.contains("resume_pending("),
+            "只读留痕装载函数不得续跑"
+        );
+        assert!(
+            full_init_body.contains("load_pending_scope_regen_markers_readonly().await"),
+            "full_init 必须调用只读留痕装载函数: {full_init_body}"
         );
         assert!(
             !full_init_body.contains("resume_pending("),
