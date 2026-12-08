@@ -168,36 +168,9 @@ fn room_edges_ready(ack: ProcessAck, chasing_here: bool, aligned_on_store: bool)
     }
 }
 
-/// 此刻常驻房间模型这一代（`ResidentRoomModel::input_version`，ADR-073 D12）；`None` = 房间体制
-/// 此刻说不出代号（开关关着 / 还在装 / `Blocked`）。`/dbnums` 行上的 `room_alignment` 也报它。
-pub fn resident_room_generation() -> Option<String> {
-    use crate::fast_model::room_resident::ResidentLifecycle;
-    match crate::fast_model::room_resident::lifecycle() {
-        ResidentLifecycle::Ready { generation, .. }
-        | ResidentLifecycle::Degraded { generation, .. } => Some(generation),
-        ResidentLifecycle::Loading { .. }
-        | ResidentLifecycle::Blocked { .. }
-        | ResidentLifecycle::Unsupported { .. }
-        | ResidentLifecycle::Disabled { .. } => None,
-    }
-}
-
-/// 库上那一格（`dbnum_watermark.model_room_generation`）此刻替不替得了没有 ACK 的根说话
-/// （ADR-073 D14 的第 2 层）。`e3d.room.lookup` 与 `/dbnums` 行上的 `room_alignment.current`
-/// 共用这一句——两处各写一遍的话，面板会出现「对齐了」而同一个库的查询回 `not_computed`。
-pub fn library_room_alignment_is_current(library_room_generation: Option<&str>) -> bool {
-    room_alignment_current(
-        crate::options::store_mode().is_durable(),
-        library_room_generation,
-        resident_room_generation().as_deref(),
-    )
-}
-
-/// 上面那句的纯函数形态。`durable` 那一格不是多余的：进程内嵌 `mem://` 活不过重启，库与水位行
-/// 一起消失，那一格不能替没落地的边说话（d-381 的启动屏障要的是本进程逐根算完那一句）。
-fn room_alignment_current(durable: bool, library: Option<&str>, resident: Option<&str>) -> bool {
-    durable && library.is_some() && library == resident
-}
+pub use crate::fast_model::room_resident::{library_room_alignment_is_current, resident_room_generation};
+#[cfg(test)]
+use crate::fast_model::room_resident::room_alignment_current;
 
 #[derive(Clone)]
 pub struct QueryService {
