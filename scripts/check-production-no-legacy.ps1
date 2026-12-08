@@ -6,6 +6,13 @@ $production = @(
   'src/runtime_exec',
   'src/e3d_direct',
   'src/fast_model/room_sync',
+  'src/fast_model/batch_queue.rs',
+  'src/fast_model/cross_db_handoff.rs',
+  'src/fast_model/model_coverage',
+  'src/fast_model/model_source.rs',
+  'src/fast_model/name_keyed_ledger.rs',
+  'src/fast_model/window_root_plan.rs',
+  'src/fast_model/window_root_plan',
   'src/model_domain',
   'src/store_ops',
   'python/src'
