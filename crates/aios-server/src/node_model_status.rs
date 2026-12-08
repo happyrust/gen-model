@@ -1,5 +1,5 @@
 //! `GET /api/v1/node/model-status`（spec §4.5.3，ADR-099）：一个节点的模型状态与生成预检。
-//! 只读、不落库。判定、文件侧的计算与缓存都在 [`aios_database::fast_model::node_model_status`]，这里只做四件事：
+//! 只读、不落库。判定、文件侧的计算与缓存都在 [`aios_database::runtime_exec::node_model_status`]，这里只做四件事：
 //! 解 `refno`、拿到直连树、给「数据」一块备好房间初始化门与执行范围的取法（[`LiveProbes`]）、
 //! `POST /api/v1/node/data-ingest`（Spec 041，ADR-103）：人确认后带出节点所属库。同一套解析、取法与错误映射；
 
@@ -15,7 +15,7 @@ use aios_database::runtime_exec::increment_host::{BatchFailurePeek, NodeOrigin};
 use aios_database::model_domain::direct_tree::DirectTreeService;
 use aios_database::runtime_exec::node_generate_ingest::{GateRefusal, Probes, QueueFact, ScopeFact};
 use aios_database::runtime_exec::tidb_manager::AiosDBManager;
-use aios_database::fast_model::node_model_status::{NodeDataIngest, NodeModelStatus, NodeStatusError};
+use aios_database::runtime_exec::node_model_status::{NodeDataIngest, NodeModelStatus, NodeStatusError};
 use crate::handlers::{ProjectReq, resolve_identity};
 use crate::{ApiError, AppState};
 
@@ -96,7 +96,7 @@ pub async fn node_model_status_for_manager(
     mdb: &str,
 ) -> Result<NodeModelStatus, NodeStatusError> {
     let probes = LiveProbes { mgr, project, mdb };
-    aios_database::fast_model::node_model_status::node_model_status(tree, node, &probes).await
+    aios_database::runtime_exec::node_model_status::node_model_status(tree, node, &probes).await
 }
 
 /// GET /api/v1/node/model-status?refno=a/b
@@ -128,7 +128,7 @@ pub async fn node_data_ingest(
     };
     let tree = direct_tree(&state).await?;
     let probes = LiveProbes { mgr: &state.mgr, project: &identity.project, mdb: &identity.mdb, };
-    aios_database::fast_model::node_model_status::node_data_ingest(tree, node, &probes, |dbnum| {
+    aios_database::runtime_exec::node_model_status::node_data_ingest(tree, node, &probes, |dbnum| {
         state
             .mgr
             .enqueue_node_generation_ingest(&identity.project, &identity.mdb, dbnum, origin)

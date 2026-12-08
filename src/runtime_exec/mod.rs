@@ -439,3 +439,5 @@ mod legacy_parse_pdms_db_guard {
 }
 pub mod fast_delete;
 pub mod storage_upgrade;
+/// 节点模型状态与生成预检（ADR-099）：生成过没有、是不是最新、要生成多少——按需算，不落库。
+pub mod node_model_status;

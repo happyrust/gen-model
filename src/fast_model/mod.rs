@@ -41,8 +41,6 @@ pub mod name_diff;
 pub mod name_diff_published;
 pub mod name_diff_source;
 pub mod node_diff_summary;
-/// 节点模型状态与生成预检（ADR-099）：生成过没有、是不是最新、要生成多少——按需算，不落库。
-pub mod node_model_status;
 /// 任意节点按对比范围（自身 / 整棵子树）折叠的模型版本表：容器节点的时间线靠它，每版附动了几个单元。
 pub mod node_versions;
 /// `pe_ptset` 分表：管件目录 P 点随根发布的行形状与渲染（ptset 分表计划 W2）。

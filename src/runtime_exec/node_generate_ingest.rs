@@ -1847,7 +1847,7 @@ mod tests {
         assert_eq!(unknown.detail, "room_init_new: 新的门");
     }
 
-    /// FR-005 / FR-042：判定、只读检查与新接口的编排只有 `fast_model/node_model_status.rs` 在调；
+    /// FR-005 / FR-042：判定、只读检查与新接口的编排只有 `runtime_exec/node_model_status.rs` 在调；
     #[test]
     fn only_the_precheck_calls_the_judgement() {
         let calls = [
@@ -1856,7 +1856,7 @@ mod tests {
             concat!("node_generate_ingest::", "precheck_block("),
             concat!("node_generate_ingest::", "ingest_block("),
         ];
-        assert_eq!(files_mentioning(&calls), ["fast_model/node_model_status.rs"]);
+        assert_eq!(files_mentioning(&calls), ["runtime_exec/node_model_status.rs"]);
         let handlers = concat!(
             include_str!("../../crates/aios-server/src/handlers/element.rs"),
             "\n",
