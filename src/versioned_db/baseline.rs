@@ -82,7 +82,7 @@ fn render_baseline_batches_into(
             let rows =
                 ElementRows::render(element, &element_id(element), dbnum, *sesno, uda_keys);
             if let Some(hierarchy) = hierarchy.as_deref_mut() {
-                hierarchy.extend(rows.hierarchy());
+                hierarchy.extend(crate::store_ops::tree_idx::Element::from_pe(rows.pe()));
             }
             BatchItem::Rows { rows, is_add: false, old_noun: None, dependency: false, }
         })

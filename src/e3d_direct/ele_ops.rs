@@ -1214,18 +1214,8 @@ impl ElementRows {
 
     pub fn pe_key(&self) -> String { format!("pe:{}", self.id) }
 
-    /// 历史版本的记录号、空哨兵 `pe:0_0` 当作没有。
-    pub(crate) fn hierarchy(&self) -> Option<crate::store_ops::tree_idx::Element> {
-        let latest = |refno: &aios_core::RefnoEnum| {
-            (refno.is_valid() && refno.is_latest()).then(|| refno.refno())
-        };
-        Some(crate::store_ops::tree_idx::Element {
-            refno: latest(&self.pe.refno)?,
-            owner: latest(&self.pe.owner),
-            noun: self.pe.noun.clone(),
-            deleted: self.pe.deleted,
-        })
-    }
+    /// 这一行 `pe` 的内容。树索引从它取层级那几格（`store_ops::tree_idx::Element::from_pe`）。
+    pub(crate) fn pe(&self) -> &aios_core::pe::SPdmsElement { &self.pe }
 
     /// `pe` 行 CONTENT，不带 `id`（给 `UPSERT pe:{id} CONTENT …`）。
     pub fn pe_row(&self) -> String { self.pe.gen_sur_json(None) }

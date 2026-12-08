@@ -96,6 +96,21 @@ fn is_full(rows: usize, page: usize) -> bool { rows >= page.max(1) }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Element { pub refno: RefU64, pub owner: Option<RefU64>, pub noun: String, pub deleted: bool, }
 
+impl Element {
+    /// 一行 `pe` 在树索引里的那一项。历史版本的记录号、空哨兵 `pe:0_0` 当作没有。
+    pub(crate) fn from_pe(pe: &aios_core::pe::SPdmsElement) -> Option<Self> {
+        let latest = |refno: &aios_core::RefnoEnum| {
+            (refno.is_valid() && refno.is_latest()).then(|| refno.refno())
+        };
+        Some(Self {
+            refno: latest(&pe.refno)?,
+            owner: latest(&pe.owner),
+            noun: pe.noun.clone(),
+            deleted: pe.deleted,
+        })
+    }
+}
+
 /// 一个库应有的索引行：键（路径）→ noun。目标元素就是键的最后一段。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct IndexRows {
