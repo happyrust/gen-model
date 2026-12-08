@@ -1579,8 +1579,8 @@ mod tests {
         for (caller, source) in [
             ("bootstrap.rs", include_str!("../bootstrap.rs")),
             (
-                "crates/aios-server/src/handlers/rooms.rs",
-                include_str!("../../crates/aios-server/src/handlers/rooms.rs"),
+                "src/room/rebuild.rs",
+                include_str!("../room/rebuild.rs"),
             ),
         ] {
             assert!(
@@ -2638,14 +2638,14 @@ mod tests {
     /// 接线的守护：`/health` 的 `room_build` 挂着这一格；重新初始化入口的每个出口（提前返回、正常走完）都把回执
     #[test]
     fn the_receipt_is_served_by_health_settled_on_every_exit_and_restored_at_startup() {
-        let handlers_rooms = include_str!("../../crates/aios-server/src/handlers/rooms.rs");
+        let rebuild_rs = include_str!("../room/rebuild.rs");
         let handlers_health = include_str!("../../crates/aios-server/src/handlers/health.rs");
         assert!(
             handlers_health.contains(r#""reinit": aios_database::fast_model::room_reinit::health(),"#),
             "/health 的 room_build 要挂上 reinit 这一格"
         );
 
-        let rebuild = function_text(handlers_rooms, "async fn run_rooms_rebuild(");
+        let rebuild = function_text(rebuild_rs, "async fn run_rooms_rebuild(");
         let mut rest = rebuild;
         while let Some((before, after)) = rest.split_once("return;") {
             assert!(
@@ -3213,29 +3213,45 @@ mod tests {
     /// - 全部算齐才写记录，按写库结果分叉；只补收尾、逐库重算两个出口都把回执收尾落库。
     #[test]
     fn startup_completion_is_wired_as_the_first_statement_of_the_startup_room_check() {
+        let lifecycle = production_part(include_str!("../room/lifecycle.rs"));
+        let entry = function_text(
+            lifecycle,
+            "pub async fn check_and_init_rooms_at_startup(",
+        );
+        let call = entry
+            .find("if crate::fast_model::room_reinit::complete_at_startup(outcome).await {")
+            .expect("启动房间检查要先问一句要不要补齐");
+        let fallback_call = entry
+            .find("crate::fast_model::room_sync::room_recompute::run_startup_room_check(")
+            .expect("没有需要补齐的回执时再进逐库启动检查");
+        assert!(call < fallback_call, "补齐排在启动房间检查的最前面");
+        assert!(
+            entry[call..fallback_call].contains("return;"),
+            "补齐做过了就不再往下走"
+        );
+
+        let bootstrap = production_part(include_str!("../bootstrap.rs"));
+        assert!(
+            bootstrap.contains("crate::room::lifecycle::check_and_init_rooms_at_startup("),
+            "启动段必须经过 room::lifecycle 协调启动检查"
+        );
+
         let room_recompute = production_part(include_str!("room_sync/room_recompute.rs"));
         let startup = function_text(
             room_recompute,
-            "pub(crate) async fn check_and_init_rooms_at_startup(",
+            "pub(crate) async fn run_startup_room_check(",
         );
-        let call = startup
-            .find("if crate::fast_model::room_reinit::complete_at_startup(outcome).await {")
-            .expect("启动房间检查要先问一句要不要补齐");
         let first_read = startup
             .find("read_room_update_record_on(")
             .expect("往下照常：读房间更新记录");
         let planner = startup
             .find("match plan_startup_room_check(")
             .expect("往下照常：定启动计划");
-        assert!(call < first_read && first_read < planner, "补齐排在启动房间检查的最前面");
+        assert!(first_read < planner, "先读房间更新记录再定启动计划");
         assert!(
-            startup[call..first_read].contains("return;"),
-            "补齐做过了就不再往下走"
-        );
-        assert_eq!(
-            room_recompute.matches("complete_at_startup(").count(),
-            1,
-            "只有这一处调用"
+            !room_recompute.contains("complete_at_startup(")
+                && !room_recompute.contains("room_reinit"),
+            "room_recompute 不得回指 room_reinit"
         );
         let full_init = startup
             .split_once("StartupRoomCheckPlan::NeedsFullInit => {")

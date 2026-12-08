@@ -458,7 +458,7 @@ fn evaluate_alignment_debt_splits_scope_and_recompute_locks_dbnum_task() {
     let targeted_startup = source
         .split_once("async fn apply_targeted_room_update_for_dbnum(")
         .expect("startup targeted updater")
-        .1.split_once("pub(crate) async fn check_and_init_rooms_at_startup(").expect("end of startup targeted updater").0;
+        .1.split_once("pub(crate) async fn run_startup_room_check(").expect("end of startup targeted updater").0;
     let lock_pos = targeted_startup.find("lock_dbnum_task(dbnum).await").expect("启动针对性房间增量写本库前也要持库任务锁");
     let write_pos = targeted_startup.find("recompute_dbnum_room_edges(").expect("targeted write");
     assert!(lock_pos < write_pos);
@@ -2040,7 +2040,7 @@ fn startup_targeted_alignment_guard_rejects_unstamped_mismatched_and_stray_water
         .split_once("async fn apply_targeted_room_update_for_dbnum(")
         .expect("startup targeted updater")
         .1
-        .split_once("pub(crate) async fn check_and_init_rooms_at_startup(")
+        .split_once("pub(crate) async fn run_startup_room_check(")
         .expect("end of startup targeted updater")
         .0;
     let guard_pos = targeted_startup

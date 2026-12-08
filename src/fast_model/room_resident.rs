@@ -1692,7 +1692,7 @@ async fn preload_panel_projection(
         let panel_roots = panels
             .iter()
             .map(|panel| {
-                crate::fast_model::e3d_model_service::parse_refno(&panel.to_string())
+                crate::fast_model::model_types::parse_refno(&panel.to_string())
                     .map(|root| (*panel, root.to_string()))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;

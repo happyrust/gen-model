@@ -1452,16 +1452,10 @@ async fn apply_targeted_room_update_for_dbnum(
 /// 3. 若某个含房 `dbnum` 的时间戳超过房间更新时间记录，则检查该 `dbnum` 更新窗口内的数据是否包含
 ///    房间相关数据（`PANE` / `FRMW` / `SBFR` / `CWALL` / `CFLOOR`），若有则按命中面板执行针对性房间增量更新；
 /// 4. 所有含房 `dbnum` 检测（及按需增量更新）完成后，推进并持久化最新房间更新时间记录。
-pub(crate) async fn check_and_init_rooms_at_startup(
+pub(crate) async fn run_startup_room_check(
     outcome: &crate::fast_model::room_resident::StartupInitOutcome,
     increment: &dyn crate::fast_model::batch_queue::BatchQueue,
 ) {
-    // Spec 036 FR-033——启动唯一的新增分支：上一次房间重新初始化在库内清理提交之后没有成功收尾，库里的房间数据是残的，
-    // 这一次启动接着把它做完（逐库清单换成与重新初始化相同的五路并集），做过就不再往下走。没有那样的回执时它只看一眼
-    // 进程内的回执就回 `false`——不读库、不打日志——往下与原来逐句相同。放在判定之前而不是整库初始化那一臂里：
-    if crate::fast_model::room_reinit::complete_at_startup(outcome).await {
-        return;
-    }
     let existing_record = match crate::fast_model::room_resident::read_room_update_record_on(
         &aios_core::SUL_DB,
     )

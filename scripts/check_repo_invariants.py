@@ -590,6 +590,18 @@ def check_sealed_seams() -> None:
                 "pub(crate) use delta_publish::*",
             ),
         ),
+        (
+            REPO_ROOT / "crates/aios-server/src/handlers/rooms.rs",
+            (
+                "DELETE room_relate",
+                "UPDATE dbnum_watermark",
+                "UPSERT room_build:main",
+                "room_anchor_sync",
+                "room_reinit::",
+                "room_load",
+                "fast_model::room_",
+            ),
+        ),
     )
     for fp, needles in guards:
         if not fp.is_file():
@@ -635,6 +647,8 @@ def check_fast_model_seams() -> None:
         fail("fast_model::e3d_model_service must not depend on window_root_plan")
     if "shape_save" in adj.get("pdms_inst", set()):
         fail("fast_model::pdms_inst must not depend on shape_save")
+    if "room_reinit" in adj.get("room_sync", set()):
+        fail("fast_model::room_sync must not depend on room_reinit")
 
 
 def main() -> int:
