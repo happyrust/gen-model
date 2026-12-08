@@ -22,12 +22,12 @@ use serde::{Deserialize, Serialize};
 use surrealdb::{Surreal, engine::any::Any};
 use tokio::sync::Mutex as TokioMutex;
 
-use crate::e3d_direct::cata_closure_cache::{
+use crate::model_domain::cata_closure_cache::{
     CachedCataElement, CatalogueIdentity, closure_cache,
 };
 use aios_increment::dbnum_state::WATERMARK_TABLE;
-use super::primitives::wrap_in_transaction;
-use crate::e3d_direct::on_demand_db::OnDemandDbSession;
+use crate::e3d_direct::primitives::wrap_in_transaction;
+use crate::model_domain::on_demand_db::OnDemandDbSession;
 
 /// B+树索引起始标记 / 无效 ref0（需跳过）。
 const INVALID_REF0_SENTINEL: u32 = 0x8000_0001;
@@ -39,7 +39,7 @@ pub(crate) fn is_valid_ref0(ref0: u32) -> bool {
 
 // Phase 1：ref0→dbnum 定位器（Q2=B）
 
-pub use super::primitives::CataDbLocator;
+pub use crate::e3d_direct::primitives::CataDbLocator;
 
 /// 一个 dbnum 的文件身份（供 `db_type_of` / `file_of`）。
 #[derive(Debug, Clone)]
@@ -729,7 +729,7 @@ fn scan_identity_ref0s(path: &Path, _db_type: &str, project: &str) -> anyhow::Re
 /// `children_map` 基线作灰度与回滚。失败或成功空扫描均上浮（该库暂不可定位，且不发布缓存）。
 /// 同步路径上。落库交给 [`CataLocator::build_for_project`] 那个 async 收口点。
 fn scan_db_ref0s(path: &Path, project: &str) -> anyhow::Result<Vec<u32>> {
-    match crate::e3d_direct::on_demand_db::scan_ref0s(path, project) {
+    match crate::model_domain::on_demand_db::scan_ref0s(path, project) {
         Ok(ref0s) if !ref0s.is_empty() => {
             crate::store_ops::parse_error::note_file_success(path);
             Ok(ref0s)

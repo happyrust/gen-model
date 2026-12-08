@@ -156,7 +156,7 @@ async fn resolve_changed_file_and_dir_sweep_never_skip_disk_open_for_in_scope_or
     let refreshed = super::super::resolve_changed_file_header_and_sesno_with(
         &desi_path,
         meta.len(),
-        crate::e3d_direct::cata_closure::metadata_modified_ms(&meta),
+        crate::model_domain::cata_closure::metadata_modified_ms(&meta),
         |p| aios_e3d_record::db_file_header::read_basic_and_latest_sesno(p).map_err(|e| format!("{e:#}")),
         super::super::try_parse_db_basic_info,
     );
@@ -172,7 +172,7 @@ async fn resolve_changed_file_and_dir_sweep_never_skip_disk_open_for_in_scope_or
     let truncated = super::super::resolve_changed_file_header_and_sesno_with(
         &desi_path,
         meta.len(),
-        crate::e3d_direct::cata_closure::metadata_modified_ms(&meta),
+        crate::model_domain::cata_closure::metadata_modified_ms(&meta),
         |p| aios_e3d_record::db_file_header::read_basic_and_latest_sesno(p).map_err(|e| format!("{e:#}")),
         super::super::try_parse_db_basic_info,
     );

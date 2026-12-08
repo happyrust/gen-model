@@ -819,7 +819,7 @@ mod terminal_render_guard_tests {
             .map(|(edges, _)| edges)
             .expect("边列表");
         let cata =
-            crate::e3d_direct::cata_closure::render_pe_owner_replace(&owner_key, &children).expect("cata 渲染");
+            crate::model_domain::cata_closure::render_pe_owner_replace(&owner_key, &children).expect("cata 渲染");
         let cata_edges = line_with(&cata, "INSERT RELATION INTO pe_owner")
             .expect("cata 有 INSERT")
             .split_once('[')

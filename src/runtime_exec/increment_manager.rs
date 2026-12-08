@@ -376,13 +376,13 @@ impl AiosDBManager {
             &dependency_identities,
         )
         .await;
-        let _fp_guard = crate::e3d_direct::cata_closure::PrecomputedFingerprintsGuard::enter(
+        let _fp_guard = crate::model_domain::cata_closure::PrecomputedFingerprintsGuard::enter(
             precomputed_fingerprints,
         );
         let dependency_version =
-            crate::e3d_direct::cata_closure::install_dependency_manifest(cata_dependencies);
+            crate::model_domain::cata_closure::install_dependency_manifest(cata_dependencies);
         let identity_version =
-            crate::e3d_direct::cata_closure::install_dependency_identity_manifest(
+            crate::model_domain::cata_closure::install_dependency_identity_manifest(
                 dependency_identities,
             );
         drop(_fp_guard);
@@ -1781,7 +1781,7 @@ impl AiosDBManager {
             .map(|item| {
                 (
                     item.path.clone(),
-                    crate::e3d_direct::cata_closure::format_file_fingerprint(
+                    crate::model_domain::cata_closure::format_file_fingerprint(
                         item.file_size,
                         item.modified_ms,
                     ),
@@ -2442,17 +2442,17 @@ impl AiosDBManager {
             // CATA 依赖清单按当前快照原样重装（幂等：内容相同不升版本）；身份清单同理。
             // 快道不重选正本——选主是整面重扫的事。
             let cata_dependencies: Vec<(String, u32, PathBuf)> =
-                crate::e3d_direct::cata_closure::dependency_manifest_snapshot()
+                crate::model_domain::cata_closure::dependency_manifest_snapshot()
                     .into_iter()
                     .map(|f| (f.project, f.dbnum, f.path))
                     .collect();
             let dependency_identities: Vec<(String, u32, String, PathBuf)> =
-                crate::e3d_direct::cata_closure::dependency_identity_manifest_snapshot()
+                crate::model_domain::cata_closure::dependency_identity_manifest_snapshot()
                     .into_iter()
                     .map(|f| (f.project, f.dbnum, f.db_type, f.path))
                     .collect();
             let mut precomputed_fingerprints =
-                crate::e3d_direct::cata_closure::dependency_manifest_fingerprints_snapshot();
+                crate::model_domain::cata_closure::dependency_manifest_fingerprints_snapshot();
             let mut dirty_or_missing = Vec::new();
             let mut seen_dep_paths = HashSet::new();
             for path in cata_dependencies
@@ -2472,7 +2472,7 @@ impl AiosDBManager {
             }
             if !dirty_or_missing.is_empty() {
                 let refreshed = remote_io(move || {
-                    crate::e3d_direct::cata_closure::locator_fingerprints_for_paths(
+                    crate::model_domain::cata_closure::locator_fingerprints_for_paths(
                         &dirty_or_missing,
                         None,
                         Some(&fetched_file_fingerprints),
@@ -2902,21 +2902,21 @@ impl AiosDBManager {
             return;
         }
         // 两份清单各有独立的版本计数器，谁也不是谁的续号；此前后者遮蔽前者，
-        let _fp_guard = crate::e3d_direct::cata_closure::PrecomputedFingerprintsGuard::enter(
+        let _fp_guard = crate::model_domain::cata_closure::PrecomputedFingerprintsGuard::enter(
             precomputed_fingerprints,
         );
         let dependency_manifest_version =
-            crate::e3d_direct::cata_closure::install_dependency_manifest(cata_dependencies);
+            crate::model_domain::cata_closure::install_dependency_manifest(cata_dependencies);
         let identity_manifest_version =
-            crate::e3d_direct::cata_closure::install_dependency_identity_manifest(
+            crate::model_domain::cata_closure::install_dependency_identity_manifest(
                 dependency_identities,
             );
         drop(_fp_guard);
         sweep_log::note(format!(
             "[manifest] CATA 依赖清单已激活：{} 个选中文件，版本={dependency_manifest_version}；\
              依赖身份清单：{} 个文件，版本={identity_manifest_version}",
-            crate::e3d_direct::cata_closure::dependency_manifest_snapshot().len(),
-            crate::e3d_direct::cata_closure::dependency_identity_manifest_snapshot().len()
+            crate::model_domain::cata_closure::dependency_manifest_snapshot().len(),
+            crate::model_domain::cata_closure::dependency_identity_manifest_snapshot().len()
         ));
         let active_epoch = self.increment.initialization_snapshot().epoch_id;
         // 并入活动 epoch 只对「已经有清单」的进程成立。epoch 0 是启动前的初态，

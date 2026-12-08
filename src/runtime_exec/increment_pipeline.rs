@@ -1563,7 +1563,7 @@ impl IncrementPipeline {
     fn window_net_states(
         data: &BTreeMap<u32, Vec<EleOperationData>>,
     ) -> HashMap<RefU64, PeChainView> {
-        use crate::e3d_direct::cata_closure::is_valid_ref0;
+        use crate::model_domain::cata_closure::is_valid_ref0;
         use crate::model_domain::model_impact::{added_owner, owner_change};
         let mut states: HashMap<RefU64, PeChainView> = HashMap::new();
         for op in data.values().flatten() {
@@ -1643,7 +1643,7 @@ impl IncrementPipeline {
             F: FnMut(Vec<RefU64>) -> Fut,
             Fut: std::future::Future<Output = anyhow::Result<HashMap<RefU64, PeChainView>>>,
         {
-            use crate::e3d_direct::cata_closure::is_valid_ref0;
+            use crate::model_domain::cata_closure::is_valid_ref0;
             let overlay_entry = overlay.get(&refno).cloned().unwrap_or_default();
             if overlay_entry.noun.is_some() && overlay_entry.owner.is_some() {
                 return Ok(overlay_entry);

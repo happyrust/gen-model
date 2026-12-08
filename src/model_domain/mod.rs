@@ -48,3 +48,6 @@ pub mod unit_room_snapshot;
 pub mod task_change_list;
 /// 交付单元开工前 / 收尾后的几何快照（单元回执的 `geometry_before` / `geometry_after` / `geometry_diff`，计划 2026-10-24 W4）。
 pub mod unit_geometry_snapshot;
+pub mod cata_closure;
+pub(crate) mod cata_closure_cache;
+pub(crate) mod on_demand_db;

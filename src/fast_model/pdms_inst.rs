@@ -544,7 +544,7 @@ pub(crate) async fn resolve_inst_meta_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     refnos: &[RefnoEnum],
 ) -> anyhow::Result<HashMap<RefU64, ResolvedInstMeta>> {
-    use crate::e3d_direct::cata_closure::is_valid_ref0;
+    use crate::model_domain::cata_closure::is_valid_ref0;
     const CHUNK: usize = 200;
     /// 防御性走链上限（owner 环 / 数据损坏的最后一道闸）。
     const WALK_CAP: usize = 64;

@@ -820,7 +820,7 @@ where
                     (
                         m.len(),
                         m.modified().ok(),
-                        crate::e3d_direct::cata_closure::metadata_modified_ms(&m),
+                        crate::model_domain::cata_closure::metadata_modified_ms(&m),
                     )
                 })
                 .unwrap_or((fallback_file_size, None, fallback_modified_ms));
@@ -926,7 +926,7 @@ where
     }
     let file_size = meta.len();
     let modified = meta.modified().ok();
-    let modified_ms = crate::e3d_direct::cata_closure::metadata_modified_ms(&meta);
+    let modified_ms = crate::model_domain::cata_closure::metadata_modified_ms(&meta);
     let info = cached_db_basic_info_with(&path, file_size, modified, parse_header);
     Some(FetchedChangedFile {
         path,
@@ -1268,7 +1268,7 @@ pub(crate) async fn collect_dir_sweep_facts(
                             (
                                 m.len(),
                                 m.modified().ok(),
-                                crate::e3d_direct::cata_closure::metadata_modified_ms(&m),
+                                crate::model_domain::cata_closure::metadata_modified_ms(&m),
                             )
                         })
                         .unwrap_or((0, None, None))
@@ -1482,7 +1482,7 @@ pub(crate) async fn precompute_locator_fingerprints_from_facts(
             if cand.info.is_some() && cand.file_size > 0 && cand.modified_ms.is_some() {
                 known_file_fingerprints.insert(
                     cand.path.clone(),
-                    crate::e3d_direct::cata_closure::format_file_fingerprint(
+                    crate::model_domain::cata_closure::format_file_fingerprint(
                         cand.file_size,
                         cand.modified_ms,
                     ),
@@ -1492,7 +1492,7 @@ pub(crate) async fn precompute_locator_fingerprints_from_facts(
     }
 
     let mut precomputed = if surface == SweepSurface::RemountedSubset {
-        crate::e3d_direct::cata_closure::dependency_manifest_fingerprints_snapshot()
+        crate::model_domain::cata_closure::dependency_manifest_fingerprints_snapshot()
     } else {
         HashMap::new()
     };
@@ -1517,7 +1517,7 @@ pub(crate) async fn precompute_locator_fingerprints_from_facts(
     if !paths_to_compute.is_empty() {
         let computed = remote_io(move || {
             let existing_ref = all_dirs_walked_cleanly.then_some(&known_existing);
-            crate::e3d_direct::cata_closure::locator_fingerprints_for_paths(
+            crate::model_domain::cata_closure::locator_fingerprints_for_paths(
                 &paths_to_compute,
                 existing_ref,
                 Some(&known_file_fingerprints),

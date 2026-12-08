@@ -11,7 +11,7 @@ use aios_core::{NamedAttrMap, RefU64};
 use anyhow::Context;
 
 use super::cata_closure::InMemoryCataLocator;
-use super::direct_store::{DbPin, DirectSchema, DirectStore, DirectStoreError};
+use crate::e3d_direct::direct_store::{DbPin, DirectSchema, DirectStore, DirectStoreError};
 
 const INVALID_REF0_SENTINEL: u32 = 0x8000_0001;
 

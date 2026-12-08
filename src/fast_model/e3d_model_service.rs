@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::e3d_direct::cata_closure::{CataDbLocator, InMemoryCataLocator};
+use crate::model_domain::cata_closure::{CataDbLocator, InMemoryCataLocator};
 use crate::e3d_direct::direct_store::{DbPin, DirectSchema};
 use crate::store_ops::geom_error::GeometryFailurePolicy;
 use crate::e3d_direct::mdb_membership;

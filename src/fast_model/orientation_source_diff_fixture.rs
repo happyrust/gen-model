@@ -698,7 +698,7 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
             file: path.clone(),
             sesno: None,
         }],
-        crate::e3d_direct::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+        crate::model_domain::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
         dir.path().to_path_buf(),
     )
     .unwrap();
@@ -789,7 +789,7 @@ fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
             file: path.clone(),
             sesno: None,
         }],
-        crate::e3d_direct::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+        crate::model_domain::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
         dir.path().to_path_buf(),
     )
     .unwrap();
@@ -896,7 +896,7 @@ fn window_plan_cache_is_scoped_by_source_file_and_keeps_both_projects() {
             file: path_b.clone(),
             sesno: None,
         }],
-        crate::e3d_direct::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+        crate::model_domain::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
         dir.path().to_path_buf(),
     )
     .unwrap();
@@ -924,7 +924,7 @@ fn cached_window_inputs_are_reused_only_with_the_planner_dependency_sessions() {
                 file: path.clone(),
                 sesno: None,
             }],
-            crate::e3d_direct::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+            crate::model_domain::cata_closure::InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
             dir.path().to_path_buf(),
         )
         .unwrap()

@@ -359,7 +359,7 @@ async fn owner_block(db: &Surreal<Any>, owner: &str) -> Vec<String> {
 /// 语句一律由生产渲染函数 [`render_pe_owner_replace`] 现渲染，不在这里抄一份字面量：
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_pe_owner_owner_range_delete_agrees() {
-    use crate::e3d_direct::cata_closure::render_pe_owner_replace;
+    use crate::model_domain::cata_closure::render_pe_owner_replace;
     let Some((mem, fork, _guard)) = dual_dbs("pe_owner_range").await else {
         return;
     };

@@ -23,7 +23,7 @@ use aios_core::{NamedAttrMap, NamedAttrValue, RefU64, SUL_DB, get_db_option};
 use anyhow::Context;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::e3d_direct::cata_closure::{
+use crate::model_domain::cata_closure::{
     CataClosureConfig, CataClosureManifest, CataClosureResolver, CataDbLocator,
     InMemoryCataLocator, is_valid_ref0,
 };
@@ -101,7 +101,7 @@ pub struct DependencyResolveAccount {
     /// `take_attmaps` → `element_from_attmap` 装行。
     pub rows_ms: u128,
     /// 闭包引擎自己的拆项。
-    pub closure: crate::e3d_direct::cata_closure::ClosureAccount,
+    pub closure: crate::model_domain::cata_closure::ClosureAccount,
 }
 
 fn zero_usize(value: &usize) -> bool {
@@ -1933,7 +1933,7 @@ mod tests {
 
     #[test]
     fn refreshing_moved_catalogues_builds_its_locator_on_the_given_database() {
-        use crate::e3d_direct::cata_closure;
+        use crate::model_domain::cata_closure;
         // 建 locator 要 flush 账本，和 parse_error 的测试共用一把锁。
         crate::store_ops::parse_error::with_ledger_locked(async {
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
