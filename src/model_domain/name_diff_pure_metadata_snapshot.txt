@@ -2,7 +2,7 @@
 # source_path: data/datacenter_read_set.json
 # source_commit: 71f9ba327c519d00b0f19b8f54c677237f7814d6
 # dchc_zero_count: 3941
-# generation_read_set_count: 257
+# generation_read_set_count: 255
 # datacenter_read_set_names_count: 44
 # datacenter_read_set_udas_count: 42
 # blocked_by_datacenter_only (15): AEXCES, ANSW, BLRF, BSPE, DESC, MATX, MAXA, NAME, RTEX, TSPE, WELDTY, WLDN, WLDP, XTEX, YTEX
