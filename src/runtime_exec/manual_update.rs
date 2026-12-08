@@ -60,10 +60,6 @@ pub(crate) use rollup::*;
 #[allow(unused_imports)]
 pub(crate) use types::*;
 
-/// Max owner-chain depth to walk when resolving delivery units. PDMS
-/// hierarchies (WORLD/SITE/ZONE/…/leaf) are shallow; this only guards cycles.
-pub(crate) const MAX_ANCESTOR_DEPTH: usize = 32;
-
 /// Default minimal delivery-unit types (spec §最小交付单元). Projects may
 /// replace the whole set via [`crate::options::DbOptionExt::delivery_unit_types`]
 /// or extend it via [`crate::options::DbOptionExt::append_delivery_unit_types`].
@@ -482,16 +478,6 @@ pub(crate) use aios_increment::discovery::{
 
 pub(crate) fn baseline_needs_full_parse(pe_count: usize, applied_sesno: i32) -> bool {
     aios_increment::discovery::baseline_needs_full_parse(pe_count, applied_sesno)
-}
-
-#[derive(Deserialize)]
-pub(crate) struct BaselineNodeRow {
-    pub(crate) id: Thing,
-    #[serde(default)]
-    pub(crate) owner: Option<Thing>,
-    pub(crate) noun: String,
-    #[serde(default)]
-    pub(crate) name: String,
 }
 
 pub(crate) use aios_increment::discovery::subset_selects;

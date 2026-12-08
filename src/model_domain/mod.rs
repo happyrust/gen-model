@@ -46,3 +46,5 @@ pub(crate) mod on_demand_db;
 pub mod direct_tree;
 pub mod model_concurrency;
 pub mod increment_tail;
+/// 交付单元归并的内核：规划与手动更新预览共用的净变更折叠、属主链归单元与引用反查闭包。
+pub mod unit_rollup;
