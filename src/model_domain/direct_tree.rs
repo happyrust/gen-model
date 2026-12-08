@@ -824,6 +824,15 @@ impl DirectTreeProvider {
     }
 }
 
+/// 属主链上的一级：这一级的 noun / NAME 与它的 OWNER。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageStep {
+    pub noun: String,
+    pub name: String,
+    /// `None` = 到顶了（WORL 之上没有 OWNER，或 OWNER 指向自己 / 非法）。
+    pub owner: Option<RefU64>,
+}
+
 impl DirectTreeService {
     /// 这个元素的 `NAME`（去掉首尾空白）；没有名字、或读不出记录都回 `None`。
     /// 与 [`Self::noun_of`] 同一来源、同一代价（回元素记录读一次），所以同样**只按页调**：
@@ -839,12 +848,12 @@ impl DirectTreeService {
     pub fn lineage_step(
         &self,
         refno: RefU64,
-    ) -> Option<crate::fast_model::spatial_discipline::LineageStep> {
+    ) -> Option<LineageStep> {
         let attrs = self.store.named_attmap(refno).ok()?;
         let owner = attrs
             .get_refu64("OWNER")
             .filter(|owner| owner.0 != 0 && *owner != refno);
-        Some(crate::fast_model::spatial_discipline::LineageStep {
+        Some(LineageStep {
             noun: attrs
                 .get_as_string("TYPE")
                 .unwrap_or_default()
