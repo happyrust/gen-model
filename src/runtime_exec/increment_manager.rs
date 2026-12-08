@@ -37,7 +37,7 @@ use crate::runtime_exec::increment_host::{
 use crate::e3d_direct::project_paths::{MountState, path_starts_with};
 use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 use crate::runtime_exec::sweep_log;
-use crate::runtime_exec::tidb_manager::AiosDBManager;
+use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
 use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
 use crate::fast_model::*;

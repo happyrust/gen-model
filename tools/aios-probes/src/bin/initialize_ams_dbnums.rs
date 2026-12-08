@@ -9,7 +9,7 @@
 //! RocksDB、收尾一笔盖两枚水位——与 dbnum 任务那条路同一个编排（`dbnum_initialize::initialize`）。
 //! cargo run --release --bin initialize_ams_dbnums -- --with-model 8000
 use aios_database::runtime_exec::dbnum_initialize::ModelHalf;
-use aios_database::runtime_exec::tidb_manager::AiosDBManager;
+use aios_database::runtime_exec::db_manager_host::AiosDBManager;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

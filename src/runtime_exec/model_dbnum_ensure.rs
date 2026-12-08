@@ -23,7 +23,7 @@ use crate::runtime_exec::model_refresh::{RootGenerationFailure, TargetedGenerati
 use crate::store_ops::task_registry::{
     DbnumModelEnsureAdmission, TaskEntry, TaskRegistry, TaskState,
 };
-use crate::runtime_exec::tidb_manager::AiosDBManager;
+use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::fast_model::e3d_model_service::{E3dModelService, scan_index};
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, RootReceipt};
 

@@ -22,7 +22,7 @@ use crate::runtime_exec::manual_update::{
 };
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::store_ops::task_registry::{TaskRegistry, TaskState, TaskStep};
-use crate::runtime_exec::tidb_manager::AiosDBManager;
+use crate::runtime_exec::db_manager_host::AiosDBManager;
 
 use super::{
     ACTIVE_DATA_TASK, ActiveDataTaskContext, DATA_COMMIT_SERIAL, IDLE_WAKE, MAX_ATTEMPTS,

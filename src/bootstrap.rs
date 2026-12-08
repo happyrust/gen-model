@@ -2,7 +2,7 @@
 //! 上层二进制（如 `aios-server`）单向顺序调用 `prepare_process_bootstrap`、
 //! `prepare_host_runtime` 与 `PreparedRuntime::run`，不再通过反向回调 trait 倒置控制流。
 
-use crate::runtime_exec::tidb_manager::AiosDBManager;
+use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
 use crate::versioned_db::database::retire_dbnum_event;
 use aios_core::SUL_DB;

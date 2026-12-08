@@ -3941,6 +3941,6 @@ mod datacenter_tests {
 #[cfg(test)]
 mod live_tests {
     use super::*;
-    use crate::runtime_exec::tidb_manager::AiosDBManager;
+    use crate::runtime_exec::db_manager_host::AiosDBManager;
 
 }

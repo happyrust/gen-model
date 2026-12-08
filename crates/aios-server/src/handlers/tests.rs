@@ -2089,7 +2089,7 @@ fn ensure_test_db_option() {
 fn test_app_state(dir: &std::path::Path) -> AppState {
     ensure_test_db_option();
     let db_option = aios_core::options::DbOption::default();
-    let mgr = std::sync::Arc::new(aios_database::runtime_exec::tidb_manager::AiosDBManager {
+    let mgr = std::sync::Arc::new(aios_database::runtime_exec::db_manager_host::AiosDBManager {
         projects: vec!["TestProject".to_string()],
         needed_parse_files: None,
         project_path: dir.to_string_lossy().into_owned(),

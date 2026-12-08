@@ -12,7 +12,7 @@ use aios_core::RefnoEnum;
 use aios_core::pdms_types::*;
 use anyhow::Context;
 
-use crate::runtime_exec::tidb_manager::AiosDBManager;
+use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::fast_model::e3d_model_service::E3dModelService;
 use crate::fast_model::room_model::MemoryRoomCalculator;
 

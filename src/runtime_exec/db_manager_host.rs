@@ -1,4 +1,8 @@
+//! 运行期宿主对象 [`AiosDBManager`]：定义、从配置建起来、MDB 成员初始化。
+//! 扫盘、手动更新、按需模型三块的方法各在自己的模块里（`increment_manager` / `manual_update` / `on_demand_model`）。
+
 use std::collections::HashMap;
+use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
@@ -14,8 +18,37 @@ use rayon::prelude::*;
 
 use crate::consts::*;
 use aios_e3d_record::db_file_registry::DbFileRegistry;
-use crate::runtime_exec::tidb_manager::AiosDBManager;
 use crate::defines::{CACHED_MDB_SITE_MAP, CACHED_REFNO_BASIC_MAP};
+
+#[derive(Clone)]
+pub struct AiosDBManager {
+    // `project_map`（每个项目一个 MySQL 连接池）2026-09-07 随 `feature = "sql"` 退役。
+    pub projects: Vec<String>,
+
+    pub needed_parse_files: Option<Vec<String>>,
+
+    pub project_path: String, //整个项目的路径
+
+    pub db_option: DbOption,
+
+    /// 监控目录清单 + 文件名→全路径 + 文件头缓存（启动快照；摄入侧读 [`Self::watch_dirs`]）。
+    pub watcher: Arc<aios_e3d_record::db_file_registry::DbFileRegistry>,
+
+    // `mqtt_client` 2026-11-23 随 feature `mqtt`（sync_publisher / mqtt_service）退役。
+
+    ///所有元素的tree
+    pub rtree: Option<AccelerationTree>,
+
+    /// 增量控制面运行时宿主。
+    pub increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
+}
+
+/// Implements the `Debug` trait for `AiosDBManager`.
+impl Debug for AiosDBManager {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "db manager project is {}", &self.project_path)
+    }
+}
 
 // project + mdb + module
 impl AiosDBManager {
@@ -306,7 +339,7 @@ fn test_compute_distance() {
 /// **`println!` 不能少**。
 #[test]
 fn a_missing_dictionary_is_printed_not_only_logged() {
-    let source = include_str!("db_model.rs");
+    let source = include_str!("db_manager_host.rs");
     let body = source
         .split_once("pub async fn init_mdb(")
         .expect("init_mdb 还在")

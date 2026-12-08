@@ -1149,7 +1149,7 @@ async fn count_unique_instances_across_roots(roots: &[String]) -> anyhow::Result
 }
 
 async fn execute_group_scope(
-    mgr: &std::sync::Arc<aios_database::runtime_exec::tidb_manager::AiosDBManager>,
+    mgr: &std::sync::Arc<aios_database::runtime_exec::db_manager_host::AiosDBManager>,
     tree: &std::sync::Arc<aios_database::model_domain::direct_tree::DirectTreeService>,
     refno: RefnoEnum,
     force: bool,
@@ -1398,7 +1398,7 @@ async fn execute_group_scope(
 }
 
 async fn execute_single_scope(
-    mgr: &std::sync::Arc<aios_database::runtime_exec::tidb_manager::AiosDBManager>,
+    mgr: &std::sync::Arc<aios_database::runtime_exec::db_manager_host::AiosDBManager>,
     tree: &std::sync::Arc<aios_database::model_domain::direct_tree::DirectTreeService>,
     raw: &str,
     force: bool,

@@ -404,7 +404,7 @@ pub fn resolve_requested(
 
 /// 排升级任务并落进度记录。返回的是本次请求的回执（handler 的 202 体）。
 pub async fn start(
-    mgr: &crate::runtime_exec::tidb_manager::AiosDBManager,
+    mgr: &crate::runtime_exec::db_manager_host::AiosDBManager,
     project: &str,
     mdb: Option<&str>,
     requested: &[u32],

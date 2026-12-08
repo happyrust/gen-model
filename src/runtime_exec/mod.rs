@@ -1,4 +1,3 @@
-pub mod db_model;
 /// 一个 dbnum 初始化的编排（ADR-077）：解析 ∥ 生成 ∥ 两条写入 lane → 核对 → 一笔收尾。
 pub mod dbnum_initialize;
 /// 元素数据行的批量渲染器：先删后插、每表一条 `INSERT IGNORE`（plan 2026-09-06 §3 D1/D2）。
@@ -7,7 +6,7 @@ pub mod dbnum_initialize;
 /// 落盘写者（ADR-077）：按 lane 的有界通道 + 后台单写者，属性 / 模型各一条 lane，不同 lane 并发、同 lane 串行。
 /// 数据面事务切块上限（plan 2026-09-06 §3 D3）：2 MiB / 5000 行 / 1000 元素，可配。
 // pub mod spatial_model;
-pub mod tidb_manager;
+pub mod db_manager_host;
 
 
 

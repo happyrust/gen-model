@@ -19,7 +19,7 @@ use aios_database::model_domain::direct_tree::{DirectTreeProvider, DirectTreeSer
 use aios_database::e3d_direct::element_attributes::{
     ElementAttributeProvider, ElementAttributeService,
 };
-use aios_database::runtime_exec::tidb_manager::AiosDBManager;
+use aios_database::runtime_exec::db_manager_host::AiosDBManager;
 
 use crate::{anyhow_to_py, ensure_connected, pythonized, runtime};
 

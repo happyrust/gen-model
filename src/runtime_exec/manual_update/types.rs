@@ -41,7 +41,7 @@ use crate::runtime_exec::node_generate_ingest::{
 use crate::e3d_direct::project_paths::resolve_project_root;
 use crate::model_domain::rigid_motion::{TransformAnchorWire, TransformUnit};
 use crate::store_ops::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
-use crate::runtime_exec::tidb_manager::AiosDBManager;
+use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
 
 use super::{DeliveryUnitSummary, SiteSummary, ZoneSummary, fill_batch_session_times};

@@ -8,7 +8,7 @@ use std::sync::{LazyLock, Mutex};
 use aios_core::{RefnoEnum, SUL_DB};
 use serde::Serialize;
 
-use crate::runtime_exec::tidb_manager::AiosDBManager;
+use crate::runtime_exec::db_manager_host::AiosDBManager;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelRebuildReceipt {

@@ -20,7 +20,7 @@ use crate::fast_model::model_coverage::{
     target_current_under,
 };
 use crate::runtime_exec::model_scope_regen;
-use crate::runtime_exec::tidb_manager::AiosDBManager;
+use crate::runtime_exec::db_manager_host::AiosDBManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnDemandModelStatus {

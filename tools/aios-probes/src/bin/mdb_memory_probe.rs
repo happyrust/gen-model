@@ -1,6 +1,6 @@
 //! Q5 度量：把一个 MDB 声明的全部 DESI 用 e3d-io 装进内存，要多久、占多少。
 //! 起因是「启动 MDB 初始化改成 e3d-io → 内存、库降为备份」这条路上的第一个未知数。
-//! 今天的 `init_mdb`（`db_model.rs:392`）只从 SYS 文件解出成员名单，**一个元素都不载入**；
+//! 今天的 `init_mdb`（`db_manager_host.rs`）只从 SYS 文件解出成员名单，**一个元素都不载入**；
 //! 元素数据的唯一落点是 SurrealDB 的 `pe` / `ATT_*`。要把它搬进内存，先得知道各档粒度
 //! 的价钱——而这几档正对应「内存里到底装什么」的几种选法：
 //! | `index` | `indexed_refnos()`：refno 清单 + ref0→dbnum 归属 | `direct_tree.rs` 建 `InMemoryCataLocator`（懒的，第一次树请求才建） |
