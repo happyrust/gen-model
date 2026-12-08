@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use aios_core::RefnoEnum;
+use aios_core::{RefnoEnum, clear_all_caches_batch};
 use aios_core::options::DbOption;
 use anyhow::Context;
 use serde::Serialize;
@@ -17,9 +17,52 @@ use surrealdb::{Surreal, engine::any::Any};
 use crate::model_domain::cata_dependency::CataDependencyRows;
 use crate::e3d_direct::e3d_collector::RetiredTypeRow;
 use crate::e3d_direct::ele_ops::{PersistElementChange, PersistElementState, UdaKeyMap};
-use crate::runtime_exec::increment_pipeline::{
-    IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches,
-};
+use crate::e3d_direct::primitives::wrap_in_transaction;
+
+/// 直写窗口每块事务的语句数。
+/// 原实现把整窗口拼成「单个事务」，大型系统库（如 amssys 冷启动 168 会话 ~4000+ 元素）
+/// 会撑爆 SurrealDB ws 通道上限，报「receiving from an empty and closed channel」而整体
+/// 失败。改为按本常量分块、每块自身原子提交：配合幂等 UPSERT 与「失败不推进水位、按
+pub(crate) const PERSIST_TX_CHUNK: usize = 500;
+
+/// 把窗口语句按 `chunk` 条一块包成独立事务，语句顺序不变——跨块引用与单事务同样是
+/// （`direct_window_replay_parity`）共用这一份分块，对拍里的「中途 kill」就是在这些块的
+pub(crate) fn persist_transaction_batches(statements: &[String], chunk: usize) -> Vec<String> {
+    statements
+        .chunks(chunk.max(1))
+        .filter_map(wrap_in_transaction)
+        .collect()
+}
+
+/// 整窗口的事务 SQL（含前置块与 pe 统计观测）与账——渲染在 `element_batch`。
+pub(crate) fn terminal_persist_batches(
+    changes: &[PersistElementChange],
+    retired: &[RetiredTypeRow],
+    dbnum: i32,
+    uda_keys: &UdaKeyMap,
+) -> anyhow::Result<(
+    Vec<String>,
+    crate::store_ops::element_batch::ElementBatchReport,
+)> {
+    crate::store_ops::element_batch::render_transactions(
+        changes,
+        retired,
+        dbnum,
+        uda_keys,
+        crate::store_ops::element_batch::WriteMode::Replace,
+    )
+}
+
+/// Clear database-backed aios-core caches before any post-persist consumer
+/// (model refresh, transform update, preview, etc.) can read stale values.
+pub(crate) async fn invalidate_caches(refnos: impl IntoIterator<Item = &RefnoEnum>) -> usize {
+    let refnos: Vec<RefnoEnum> = refnos.into_iter().copied().collect();
+    if refnos.is_empty() {
+        return 0;
+    }
+    clear_all_caches_batch(&refnos).await;
+    refnos.len()
+}
 
 #[derive(Clone, Copy)]
 pub struct WindowLanding<'a> {
@@ -126,7 +169,7 @@ pub async fn land_increment_window(
     .await;
     if !changes.is_empty() || !retired.is_empty() {
         let uda_keys = UdaKeyMap::load_on(db).await?;
-        let (batches, elements) = IncrementPipeline::terminal_persist_batches(
+        let (batches, elements) = terminal_persist_batches(
             changes,
             retired,
             window.dbnum as i32,
@@ -200,7 +243,7 @@ pub async fn land_increment_window(
     report.window_statements = window.window_statements.len();
 
     // 5. 结构行落定之后再失效一遍进程内缓存。Task 在装产物之前已经失效过一次；落库期间读者
-    report.cache_invalidations = IncrementPipeline::invalidate_caches(&window.cache_refnos()).await;
+    report.cache_invalidations = invalidate_caches(&window.cache_refnos()).await;
     Ok(report)
 }
 
@@ -391,7 +434,7 @@ mod tests {
     async fn landing_the_window_product_equals_the_segment_by_segment_direct_write() {
         let direct = prepared_db("direct").await;
         let (changes, retired) = window_changes();
-        let (batches, _) = IncrementPipeline::terminal_persist_batches(&changes, &retired, DBNUM as i32, &UdaKeyMap::empty())
+        let (batches, _) = terminal_persist_batches(&changes, &retired, DBNUM as i32, &UdaKeyMap::empty())
         .expect("render");
         for sql in &batches {
             crate::e3d_direct::pe_batch::execute_on(&direct, sql)

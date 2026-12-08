@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use aios_core::data_center::DataCenterRecordOperate;
 use aios_core::pdms_types::*;
-use aios_core::{RefnoEnum, SUL_DB, clear_all_caches_batch};
+use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context as _;
 use indexmap::IndexMap;
 
@@ -221,21 +221,9 @@ impl IncrResult {
 /// when there is nothing to run. Statements keep the original `;\n` separator
 /// (SurrealDB tolerates the resulting empty statements).
 pub(crate) use crate::e3d_direct::primitives::wrap_in_transaction;
-
-/// 直写窗口每块事务的语句数。
-/// 原实现把整窗口拼成「单个事务」，大型系统库（如 amssys 冷启动 168 会话 ~4000+ 元素）
-/// 会撑爆 SurrealDB ws 通道上限，报「receiving from an empty and closed channel」而整体
-/// 失败。改为按本常量分块、每块自身原子提交：配合幂等 UPSERT 与「失败不推进水位、按
-pub(crate) const PERSIST_TX_CHUNK: usize = 500;
-
-/// 把窗口语句按 `chunk` 条一块包成独立事务，语句顺序不变——跨块引用与单事务同样是
-/// （`direct_window_replay_parity`）共用这一份分块，对拍里的「中途 kill」就是在这些块的
-pub(crate) fn persist_transaction_batches(statements: &[String], chunk: usize) -> Vec<String> {
-    statements
-        .chunks(chunk.max(1))
-        .filter_map(wrap_in_transaction)
-        .collect()
-}
+pub(crate) use crate::runtime_exec::window_landing::{
+    PERSIST_TX_CHUNK, persist_transaction_batches,
+};
 
 /// Where one key's value came from last, while folding a run of `Modified` ops.
 /// `to_modify_surql` renders `added` and `modified` identically (the new value)
@@ -1452,12 +1440,7 @@ impl IncrementPipeline {
     /// and re-take every cache lock once per element, so a wide window paid for
     /// the same wholesale clear thousands of times.
     pub(crate) async fn invalidate_caches(refnos: impl IntoIterator<Item = &RefnoEnum>) -> usize {
-        let refnos: Vec<RefnoEnum> = refnos.into_iter().copied().collect();
-        if refnos.is_empty() {
-            return 0;
-        }
-        clear_all_caches_batch(&refnos).await;
-        refnos.len()
+        crate::runtime_exec::window_landing::invalidate_caches(refnos).await
     }
 
     /// Persist ONLY the latest main data (pe + attributes) for this delta.
@@ -1502,12 +1485,8 @@ impl IncrementPipeline {
         Vec<String>,
         crate::store_ops::element_batch::ElementBatchReport,
     )> {
-        crate::store_ops::element_batch::render_transactions(
-            changes,
-            retired,
-            dbnum,
-            uda_keys,
-            crate::store_ops::element_batch::WriteMode::Replace,
+        crate::runtime_exec::window_landing::terminal_persist_batches(
+            changes, retired, dbnum, uda_keys,
         )
     }
 
@@ -2570,7 +2549,7 @@ mod cache_tests {
             .find("report.window_statements = window.window_statements.len();")
             .expect("随窗语句是最后一步结构写");
         let landing_invalidate = landing
-            .find("IncrementPipeline::invalidate_caches(&window.cache_refnos())")
+            .find("invalidate_caches(&window.cache_refnos())")
             .expect("落完必须按产物名单再失效一次");
         assert!(last_write < landing_invalidate, "落库侧：结构行全部落定之后才失效: {landing}");
     }

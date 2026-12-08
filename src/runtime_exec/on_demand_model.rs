@@ -5,7 +5,6 @@
 
 use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
 
 use crate::model_domain::generation_root::{
     configured_delivery_unit_types, is_coarse_hierarchy_noun, resolve_live_element_generation_root,
@@ -16,9 +15,7 @@ pub use crate::runtime_exec::batch_types::{
     OnDemandModelStatus, ScopeRootFailure,
 };
 pub use crate::runtime_exec::increment_host::root_failure_is_retryable;
-use crate::runtime_exec::increment_host::{
-    DbnumIngestState, IncrementHost, InitializationNotReady,
-};
+use crate::runtime_exec::increment_host::{IncrementHost, InitializationNotReady};
 use crate::runtime_exec::manual_update::generate_unit_model;
 use crate::runtime_exec::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 use crate::fast_model::model_coverage::{

@@ -442,7 +442,6 @@ pub(crate) struct GeometryChange {
 
 impl ScopeState {
     fn toggle_digest(&mut self, record: &ProjectedGeometry) {
-        use sha2::{Digest, Sha256};
         // Include the unique record identity, so equal geometry cannot cancel.
         let bytes = serde_json::to_vec(record).expect("projection is serializable");
         let hash = Sha256::digest(bytes);

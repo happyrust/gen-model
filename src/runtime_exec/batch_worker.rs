@@ -37,10 +37,6 @@ pub use runner::{DataBatchTaskResult, drain_queue_until_empty, ensure_batch_work
 #[allow(unused_imports)]
 pub(crate) use crate::runtime_exec::task_context::*;
 #[allow(unused_imports)]
-pub(crate) use crate::store_ops::commit_locks::{
-    DATA_COMMIT_SERIAL, DBNUM_TASK_LOCKS, dbnum_task_lock, lock_dbnum_task, try_lock_dbnum_task,
-};
-#[allow(unused_imports)]
 pub(crate) use crate::runtime_exec::increment_host::*;
 #[allow(unused_imports)]
 pub(crate) use runner::*;

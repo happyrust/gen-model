@@ -407,6 +407,38 @@ def check_layer_direction() -> None:
                 f"which names the higher layer `{LAYERS[reach[module]]}`"
             )
 
+def _brace_group_entries(code: str, start: int) -> list[str]:
+    entries: list[str] = []
+    k, level, entry = start, 1, start
+    while k < len(code) and level > 0:
+        ch = code[k]
+        if ch == "{":
+            level += 1
+        elif ch == "}":
+            level -= 1
+        if (level == 1 and ch == ",") or level == 0:
+            seg = code[entry:k].strip()
+            if seg:
+                entries.append(seg)
+            entry = k + 1
+        k += 1
+    return entries
+
+
+def _inline_mod_ranges(code: str) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    for m in re.finditer(r"\b(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", code):
+        k, level = m.end(), 1
+        while k < len(code) and level > 0:
+            if code[k] == "{":
+                level += 1
+            elif code[k] == "}":
+                level -= 1
+            k += 1
+        ranges.append((m.end() - 1, k))
+    return ranges
+
+
 def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
     ldir = REPO_ROOT / "src" / layer
     submods = {
@@ -416,14 +448,13 @@ def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
     }
     adj: dict[str, set[str]] = defaultdict(set)
     direct = re.compile(rf"\b(?:crate|aios_database)::{layer}::([A-Za-z0-9_]+)")
-    grouped = re.compile(rf"\b(?:crate|aios_database)::{layer}::\{{([^}}]+)\}}")
-    super_one = re.compile(r"\bsuper::([A-Za-z0-9_]+)")
-    super_one_grp = re.compile(r"\bsuper::\{([^}]+)\}")
-    super_two = re.compile(r"\bsuper::super::([A-Za-z0-9_]+)")
+    grouped = re.compile(rf"\b(?:crate|aios_database)::{layer}::\{{")
+    crate_grp = re.compile(r"\b(?:crate|aios_database)::\{")
+    super_pat = re.compile(r"(?<!super::)\b((?:super::)+)(\{|([A-Za-z0-9_]+))")
 
     for path in sorted(ldir.rglob("*.rs")):
         rel = path.relative_to(ldir)
-        if "tests" in rel.parts or rel.name in ("mod.rs", "tests.rs") or rel.name.endswith("_tests.rs"):
+        if "tests" in rel.parts or rel == pathlib.Path("mod.rs") or rel.name == "tests.rs" or rel.name.endswith("_tests.rs"):
             continue
         src_mod = rel.stem if len(rel.parts) == 1 else rel.parts[0]
         if src_mod not in submods:
@@ -431,13 +462,36 @@ def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
         code = production_code(path.read_text(encoding="utf-8", errors="ignore"))
         refs = set(direct.findall(code))
         for m in grouped.finditer(code):
-            refs.update(re.findall(r"\b([A-Za-z0-9_]+)\b", m.group(1)))
-        if len(rel.parts) == 1:
-            refs.update(super_one.findall(code))
-            for m in super_one_grp.finditer(code):
-                refs.update(re.findall(r"\b([A-Za-z0-9_]+)\b", m.group(1)))
-        elif len(rel.parts) == 2:
-            refs.update(super_two.findall(code))
+            for seg in _brace_group_entries(code, m.end()):
+                head = re.match(r"([A-Za-z0-9_]+)", seg)
+                if head:
+                    refs.add(head.group(1))
+        for m in crate_grp.finditer(code):
+            for seg in _brace_group_entries(code, m.end()):
+                mg = re.match(rf"{layer}::\{{", seg)
+                if mg:
+                    for sub in _brace_group_entries(seg, mg.end()):
+                        head = re.match(r"([A-Za-z0-9_]+)", sub)
+                        if head:
+                            refs.add(head.group(1))
+                else:
+                    md = re.match(rf"{layer}::([A-Za-z0-9_]+)", seg)
+                    if md:
+                        refs.add(md.group(1))
+        file_depth = len(rel.parts) - (1 if rel.name == "mod.rs" else 0)
+        imods = _inline_mod_ranges(code)
+        for m in super_pat.finditer(code):
+            climbs = m.group(1).count("super::")
+            extra_depth = sum(1 for a, b in imods if a < m.start() < b)
+            if climbs != file_depth + extra_depth:
+                continue
+            if m.group(2) == "{":
+                for seg in _brace_group_entries(code, m.end()):
+                    head = re.match(r"([A-Za-z0-9_]+)", seg)
+                    if head:
+                        refs.add(head.group(1))
+            else:
+                refs.add(m.group(3))
         for target in refs:
             if target in submods and target != src_mod:
                 adj[src_mod].add(target)
@@ -445,7 +499,11 @@ def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
 
 
 def check_runtime_exec_dag() -> None:
-    """Ensure production submodules inside src/runtime_exec/ form a strict DAG (0 SCCs)."""
+    """Ensure production submodules inside src/runtime_exec/ form a strict module-path DAG (0 SCCs).
+
+    Note: this tracks explicit module-path references (`crate::`, `super::`, etc.) and does not
+    capture cross-file inherent `impl` method calls dispatched through a shared receiver type.
+    """
     submods, adj = _layer_submodule_edges("runtime_exec")
     idx = 0
     stack: list[str] = []
