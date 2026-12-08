@@ -219,6 +219,57 @@ def check_workspace_hack_invariants() -> None:
                 )
 
 
+LAYERS = ("e3d_direct", "store_ops", "model_domain", "fast_model", "runtime_exec")  # low to high
+
+
+def production_lines(path: pathlib.Path) -> list[tuple[int, str]]:
+    """Lines of a Rust source before its first `#[cfg(test)] mod`, comment lines dropped."""
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    cut = re.search(r"#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+\w+", text)
+    if cut:
+        text = text[: cut.start()]
+    return [(no, line) for no, line in enumerate(text.splitlines(), 1) if not line.lstrip().startswith("//")]
+
+
+def check_layer_direction() -> None:
+    """The layers of src/ only depend downwards (docs/plans/2026-12-07-dissolve-data-interface-plan.md, 8.2).
+
+    Rule 1: production code of a layer never names a higher layer as `crate::<layer>::`.
+    Rule 2: a layer never names a root-level module of src/ that itself names a higher layer;
+    that is the same dependency taken through a side door.
+    Test sources (`tests` directories, `tests.rs`, `*_tests.rs`, `#[cfg(test)] mod`) are not checked.
+    """
+    src = REPO_ROOT / "src"
+    rank = {name: i for i, name in enumerate(LAYERS)}
+    layer_ref = re.compile(r"crate::(" + "|".join(LAYERS) + r")::")
+    module_ref = re.compile(r"crate::([a-z_0-9]+)::")
+    reach: dict[str, int] = {}
+    uses: list[tuple[str, int, str, str]] = []
+    for path in sorted(src.rglob("*.rs")):
+        parts = path.relative_to(src).parts
+        if "tests" in parts or parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs"):
+            continue
+        top = parts[0].removesuffix(".rs")
+        rel = "src/" + "/".join(parts)
+        for no, line in production_lines(path):
+            if top in rank:
+                for m in layer_ref.finditer(line):
+                    if rank[m.group(1)] > rank[top]:
+                        fail(f"Layer direction: {rel}:{no} is in `{top}` and names the higher layer `{m.group(1)}`")
+                for m in module_ref.finditer(line):
+                    if m.group(1) not in rank:
+                        uses.append((rel, no, top, m.group(1)))
+            else:
+                for m in layer_ref.finditer(line):
+                    reach[top] = max(reach.get(top, -1), rank[m.group(1)])
+    for rel, no, layer, module in uses:
+        if reach.get(module, -1) > rank[layer]:
+            fail(
+                f"Layer direction: {rel}:{no} is in `{layer}` and names `crate::{module}`, "
+                f"which names the higher layer `{LAYERS[reach[module]]}`"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify mechanical repository invariants.")
     parser.add_argument(
@@ -238,6 +289,7 @@ def main() -> int:
     check_cargo_boundaries()
     check_agent_docs()
     check_workspace_hack_invariants()
+    check_layer_direction()
 
     if args.check_features:
         res = subprocess.run(
