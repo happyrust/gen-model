@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Iterator
 import pathlib
 import re
 import subprocess
@@ -326,6 +327,64 @@ def production_code(text: str) -> str:
     return "".join(out)
 
 
+_PATH_NAME = r"(?:r#)?[A-Za-z_][A-Za-z_0-9]*"
+_ROOT_PATH = re.compile(r"\b(?:crate|aios_database)\s*::\s*(" + _PATH_NAME + r"|\{)")
+_GROUP_HEAD = re.compile(r"\s*(" + _PATH_NAME + r"|\{)")
+
+
+def _brace_group_spans(code: str, start: int) -> Iterator[tuple[int, int]]:
+    """Bounds of each immediate entry; start is just past the opening brace."""
+    level, entry = 1, start
+    for k in range(start, len(code)):
+        ch = code[k]
+        if ch == "{":
+            level += 1
+        elif ch == "}":
+            level -= 1
+        if (level == 1 and ch == ",") or level == 0:
+            yield entry, k
+            if level == 0:
+                return
+            entry = k + 1
+
+
+def _root_mentions(code: str) -> Iterator[tuple[int, str]]:
+    """One (offset, crate-root name) per path, irrespective of grouping or aliases."""
+    def group(start: int) -> Iterator[tuple[int, str]]:
+        for lo, hi in _brace_group_spans(code, start):
+            head = _GROUP_HEAD.match(code, lo, hi)
+            if not head:
+                continue
+            if head[1] == "{":  # an anonymous subgroup, still at the crate root
+                yield from group(head.end())
+            else:  # nested children and 'as' names do not change this path's root
+                yield head.start(1), head[1].removeprefix("r#")
+
+    for match in _ROOT_PATH.finditer(code):
+        if match[1] == "{":
+            yield from group(match.end())
+        else:
+            yield match.start(), match[1].removeprefix("r#")
+
+
+def _use_bindings(tree: str, prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, str]]:
+    """Yield (origin module, bound name) from explicit leaves of a Rust pub-use tree."""
+    head, brace, _ = tree.partition("{")
+    if brace:
+        parent = prefix + tuple(re.findall(_PATH_NAME, head))
+        for lo, hi in _brace_group_spans(tree, len(head) + 1):
+            yield from _use_bindings(tree[lo:hi], parent)
+        return
+    path, *alias = re.split(r"\s+as\s+", tree.strip(), maxsplit=1)
+    if not path or "*" in path:
+        return
+    parts = [name.removeprefix("r#") for name in (*prefix, *re.findall(_PATH_NAME, path))]
+    parts = [name for name in parts if name not in {"crate", "self"}]
+    if parts:
+        bound = alias[0].removeprefix("r#") if alias else parts[-1]
+        yield parts[0], bound
+
+
 def check_layer_direction() -> None:
     """The layers of src/ only depend downwards (docs/plans/2026-12-07-dissolve-data-interface-plan.md, 8.2).
 
@@ -341,24 +400,15 @@ def check_layer_direction() -> None:
     src = REPO_ROOT / "src"
     rank = {name: i for i, name in enumerate(LAYERS)}
     alt = "|".join(LAYERS)
-    direct = re.compile(r"\b(?:crate|aios_database)::(" + alt + r")\b")
     climbing = re.compile(r"\b((?:super::)+)(" + alt + r")\b")
-    grouped = re.compile(r"\bcrate::\{")
-    root_ref = re.compile(r"\bcrate::([A-Za-z_][A-Za-z0-9_]*)")
 
     lib = production_code((src / "lib.rs").read_text(encoding="utf-8", errors="ignore"))
     root_modules = set(re.findall(r"^\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+(\w+)\s*;", lib, re.M))
     item_home: dict[str, str] = {}  # item the crate root re-exports -> root-level module it comes from
     for stmt in re.findall(r"^\s*pub(?:\([a-z]+\))?\s+use\s+([^;]+);", lib, re.M):
-        flat = " ".join(stmt.split())
-        m = re.match(r"(\w+)::\{(.*)\}$", flat)
-        names = re.findall(r"(\w+)(?:\s+as\s+(\w+))?", m.group(2)) if m else []
-        if not m:
-            m = re.match(r"(\w+)::(\w+)(?:\s+as\s+(\w+))?$", flat)
-            names = [(m.group(2), m.group(3) or "")] if m else []
-        if m and m.group(1) in root_modules:
-            for name, alias in names:
-                item_home[alias or name] = m.group(1)
+        for origin, bound in _use_bindings(stmt):
+            if origin in root_modules and bound != "_":
+                item_home[bound] = origin
 
     reach: dict[str, int] = {}  # root-level module -> highest layer it names
     uses: list[tuple[str, int, str, str, str]] = []  # (file, line, layer, root-level module, spelling)
@@ -371,60 +421,33 @@ def check_layer_direction() -> None:
         code = production_code(path.read_text(encoding="utf-8", errors="ignore"))
         line_of = lambda at: code.count("\n", 0, at) + 1
         if top not in rank:
-            for m in direct.finditer(code):
-                reach[top] = max(reach.get(top, -1), rank[m.group(1)])
+            for _, name in _root_mentions(code):
+                if name in rank:
+                    reach[top] = max(reach.get(top, -1), rank[name])
             continue
-        found: list[tuple[int, str]] = [(m.start(), m.group(1)) for m in direct.finditer(code)]
+
         depth = len(parts) - (1 if parts[-1] == "mod.rs" else 0)
-        found += [(m.start(), m.group(2)) for m in climbing.finditer(code) if m.group(1).count("super::") >= depth]
-        for m in grouped.finditer(code):
-            k, level, entry = m.end(), 1, m.end()
-            while k < len(code) and level:
-                ch = code[k]
-                if ch == "{":
-                    level += 1
-                elif ch == "}":
-                    level -= 1
-                if level == 1 and ch == "," or level == 0:
-                    first = re.match(r"\s*(\w+)", code[entry:k])
-                    if first and first.group(1) in rank:
-                        found.append((entry, first.group(1)))
-                    elif first and first.group(1) in root_modules:
-                        uses.append((rel, line_of(entry), top, first.group(1), f"crate::{first.group(1)}"))
-                    entry = k + 1
-                k += 1
+        found = [(m.start(), m.group(2)) for m in climbing.finditer(code) if m.group(1).count("super::") >= depth]
+        for at, name in _root_mentions(code):
+            if name in rank:
+                found.append((at, name))
+            elif name in root_modules or name in item_home:
+                origin = name if name in root_modules else item_home[name]
+                uses.append((rel, line_of(at), top, origin, f"crate::{name}"))
         for at, target in found:
             if rank[target] > rank[top]:
                 fail(f"Layer direction: {rel}:{line_of(at)} is in `{top}` and names the higher layer `{target}`")
-        for m in root_ref.finditer(code):
-            name = m.group(1)
-            if name in root_modules and name not in rank:
-                uses.append((rel, line_of(m.start()), top, name, f"crate::{name}"))
-            elif name in item_home:
-                uses.append((rel, line_of(m.start()), top, item_home[name], f"crate::{name}"))
     for rel, line, layer, module, spelling in uses:
-        if reach.get(module, -1) > rank[layer]:
+        highest = max(rank.get(module, -1), reach.get(module, -1))
+        if highest > rank[layer]:
             fail(
                 f"Layer direction: {rel}:{line} is in `{layer}` and names `{spelling}` (from `{module}`), "
-                f"which names the higher layer `{LAYERS[reach[module]]}`"
+                f"which names the higher layer `{LAYERS[highest]}`"
             )
 
+
 def _brace_group_entries(code: str, start: int) -> list[str]:
-    entries: list[str] = []
-    k, level, entry = start, 1, start
-    while k < len(code) and level > 0:
-        ch = code[k]
-        if ch == "{":
-            level += 1
-        elif ch == "}":
-            level -= 1
-        if (level == 1 and ch == ",") or level == 0:
-            seg = code[entry:k].strip()
-            if seg:
-                entries.append(seg)
-            entry = k + 1
-        k += 1
-    return entries
+    return [entry for lo, hi in _brace_group_spans(code, start) if (entry := code[lo:hi].strip())]
 
 
 def _inline_mod_ranges(code: str) -> list[tuple[int, int]]:

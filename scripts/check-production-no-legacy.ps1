@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 $production = @(
   'crates/aios-server/src',
+  'crates/aios-e3d-record/src',
   'src/lib.rs',
   'src/runtime_exec',
   'src/e3d_direct',

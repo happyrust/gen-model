@@ -77,7 +77,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Check repository invariants
-        run: python3 scripts/check_repo_invariants.py
+        run: |
+          python3 -B tests/python/test_repo_invariants.py
+          python3 scripts/check_repo_invariants.py
 
   # 离线回归总闸：不需要 E3D 装机、SurrealDB 或任何外部服务的那一档。
   # 现含 增量纯规划与离线端到端契约（pipe/equi/hvac/ctray + model_impact + increment_edge_cases
@@ -454,7 +456,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Test-PortableRvm.ps1 failed ($LASTEXITCODE)" }
           pwsh -NoProfile -File scripts/e3d/increment_suite/Test-AmsIncrementCoverage.ps1
           if ($LASTEXITCODE -ne 0) { throw "Test-AmsIncrementCoverage.ps1 failed ($LASTEXITCODE)" }
-          python -m unittest tests/python/test_increment_budget.py tests/python/test_portable_increment.py
+          python -m unittest tests/python/test_increment_budget.py tests/python/test_portable_increment.py tests/python/test_repo_invariants.py
           if ($LASTEXITCODE -ne 0) { throw "Python offline increment unit tests failed ($LASTEXITCODE)" }
           python scripts/e3d/increment_suite/tools/migrate_portable_batch2.py --check
           if ($LASTEXITCODE -ne 0) { throw "migrate_portable_batch2.py --check failed ($LASTEXITCODE)" }
