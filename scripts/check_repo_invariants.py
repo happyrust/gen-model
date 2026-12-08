@@ -222,53 +222,189 @@ def check_workspace_hack_invariants() -> None:
 LAYERS = ("e3d_direct", "store_ops", "model_domain", "fast_model", "runtime_exec")  # low to high
 
 
-def production_lines(path: pathlib.Path) -> list[tuple[int, str]]:
-    """Lines of a Rust source before its first `#[cfg(test)] mod`, comment lines dropped."""
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    cut = re.search(r"#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+\w+", text)
-    if cut:
-        text = text[: cut.start()]
-    return [(no, line) for no, line in enumerate(text.splitlines(), 1) if not line.lstrip().startswith("//")]
+def rust_code_only(text: str) -> str:
+    """Rust source with comments and string / char literals blanked out. Offsets and newlines are kept."""
+    out = list(text)
+    n = len(text)
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    i = 0
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+        elif c == "r" and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")) and re.match(r'r#*"', text[i : i + 8]):
+            hashes = re.match(r'r(#*)"', text[i : i + 8]).group(1)
+            close = '"' + hashes
+            j = text.find(close, i + 2 + len(hashes))
+            j = n if j < 0 else j + len(close)
+            blank(i + 1, j)
+            i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            blank(i + 1, j)
+            i = j + 1
+        elif c == "'":
+            m = re.match(r"'(?:\\.[^']*|[^'\\])'", text[i : i + 12])
+            if m:
+                blank(i + 1, i + len(m.group(0)) - 1)
+                i += len(m.group(0))
+            else:
+                i += 1  # a lifetime
+        else:
+            i += 1
+    return "".join(out)
+
+
+def production_code(text: str) -> str:
+    """`rust_code_only` with every `#[cfg(test)]` item blanked out too.
+
+    Only the item the attribute sits on is removed. Code that follows a test module in the same
+    file is production code and stays.
+    """
+    code = rust_code_only(text)
+    if re.search(r"^\s*#!\[cfg\(test\)\]", code, re.M):
+        return ""
+    out = list(code)
+    pos = 0
+    for hit in re.finditer(r"#\[cfg\(test\)\]", code):
+        if hit.start() < pos:
+            continue
+        i = hit.end()
+        while True:  # further attributes on the same item
+            m = re.match(r"\s*#\[", code[i:])
+            if not m:
+                break
+            j, depth = i + m.end() - 1, 0
+            while j < len(code):
+                depth += {"[": 1, "]": -1}.get(code[j], 0)
+                j += 1
+                if depth == 0:
+                    break
+            i = j
+        k, depth, end = i, 0, len(code)
+        while k < len(code):
+            ch = code[k]
+            if ch in "{([":
+                depth += 1
+            elif ch in "})]":
+                depth -= 1
+                if depth == 0 and ch == "}":
+                    end = k + 1
+                    break
+            elif ch == ";" and depth == 0:
+                end = k + 1
+                break
+            k += 1
+        for q in range(hit.start(), end):
+            if out[q] != "\n":
+                out[q] = " "
+        pos = end
+    return "".join(out)
 
 
 def check_layer_direction() -> None:
     """The layers of src/ only depend downwards (docs/plans/2026-12-07-dissolve-data-interface-plan.md, 8.2).
 
-    Rule 1: production code of a layer never names a higher layer as `crate::<layer>::`.
-    Rule 2: a layer never names a root-level module of src/ that itself names a higher layer;
-    that is the same dependency taken through a side door.
-    Test sources (`tests` directories, `tests.rs`, `*_tests.rs`, `#[cfg(test)] mod`) are not checked.
+    Rule 1: production code of a layer never names a higher layer. Recognised spellings:
+    `crate::<layer>`, `aios_database::<layer>`, `crate::{.., <layer>::.., ..}` and `super::` chains
+    that climb to the crate root.
+    Rule 2: a layer never names a root-level module of src/ that itself names a higher layer,
+    nor an item the crate root re-exports from such a module. That is the same dependency taken
+    through a side door.
+    Test code is not checked: `tests` directories, `tests.rs`, `*_tests.rs`, `#![cfg(test)]` files
+    and `#[cfg(test)]` items.
     """
     src = REPO_ROOT / "src"
     rank = {name: i for i, name in enumerate(LAYERS)}
-    layer_ref = re.compile(r"crate::(" + "|".join(LAYERS) + r")::")
-    module_ref = re.compile(r"crate::([a-z_0-9]+)::")
-    reach: dict[str, int] = {}
-    uses: list[tuple[str, int, str, str]] = []
+    alt = "|".join(LAYERS)
+    direct = re.compile(r"\b(?:crate|aios_database)::(" + alt + r")\b")
+    climbing = re.compile(r"\b((?:super::)+)(" + alt + r")\b")
+    grouped = re.compile(r"\bcrate::\{")
+    root_ref = re.compile(r"\bcrate::([A-Za-z_][A-Za-z0-9_]*)")
+
+    lib = production_code((src / "lib.rs").read_text(encoding="utf-8", errors="ignore"))
+    root_modules = set(re.findall(r"^\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+(\w+)\s*;", lib, re.M))
+    item_home: dict[str, str] = {}  # item the crate root re-exports -> root-level module it comes from
+    for stmt in re.findall(r"^\s*pub(?:\([a-z]+\))?\s+use\s+([^;]+);", lib, re.M):
+        flat = " ".join(stmt.split())
+        m = re.match(r"(\w+)::\{(.*)\}$", flat)
+        names = re.findall(r"(\w+)(?:\s+as\s+(\w+))?", m.group(2)) if m else []
+        if not m:
+            m = re.match(r"(\w+)::(\w+)(?:\s+as\s+(\w+))?$", flat)
+            names = [(m.group(2), m.group(3) or "")] if m else []
+        if m and m.group(1) in root_modules:
+            for name, alias in names:
+                item_home[alias or name] = m.group(1)
+
+    reach: dict[str, int] = {}  # root-level module -> highest layer it names
+    uses: list[tuple[str, int, str, str, str]] = []  # (file, line, layer, root-level module, spelling)
     for path in sorted(src.rglob("*.rs")):
         parts = path.relative_to(src).parts
         if "tests" in parts or parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs"):
             continue
         top = parts[0].removesuffix(".rs")
         rel = "src/" + "/".join(parts)
-        for no, line in production_lines(path):
-            if top in rank:
-                for m in layer_ref.finditer(line):
-                    if rank[m.group(1)] > rank[top]:
-                        fail(f"Layer direction: {rel}:{no} is in `{top}` and names the higher layer `{m.group(1)}`")
-                for m in module_ref.finditer(line):
-                    if m.group(1) not in rank:
-                        uses.append((rel, no, top, m.group(1)))
-            else:
-                for m in layer_ref.finditer(line):
-                    reach[top] = max(reach.get(top, -1), rank[m.group(1)])
-    for rel, no, layer, module in uses:
+        code = production_code(path.read_text(encoding="utf-8", errors="ignore"))
+        line_of = lambda at: code.count("\n", 0, at) + 1
+        if top not in rank:
+            for m in direct.finditer(code):
+                reach[top] = max(reach.get(top, -1), rank[m.group(1)])
+            continue
+        found: list[tuple[int, str]] = [(m.start(), m.group(1)) for m in direct.finditer(code)]
+        depth = len(parts) - (1 if parts[-1] == "mod.rs" else 0)
+        found += [(m.start(), m.group(2)) for m in climbing.finditer(code) if m.group(1).count("super::") >= depth]
+        for m in grouped.finditer(code):
+            k, level, entry = m.end(), 1, m.end()
+            while k < len(code) and level:
+                ch = code[k]
+                if ch == "{":
+                    level += 1
+                elif ch == "}":
+                    level -= 1
+                if level == 1 and ch == "," or level == 0:
+                    first = re.match(r"\s*(\w+)", code[entry:k])
+                    if first and first.group(1) in rank:
+                        found.append((entry, first.group(1)))
+                    elif first and first.group(1) in root_modules:
+                        uses.append((rel, line_of(entry), top, first.group(1), f"crate::{first.group(1)}"))
+                    entry = k + 1
+                k += 1
+        for at, target in found:
+            if rank[target] > rank[top]:
+                fail(f"Layer direction: {rel}:{line_of(at)} is in `{top}` and names the higher layer `{target}`")
+        for m in root_ref.finditer(code):
+            name = m.group(1)
+            if name in root_modules and name not in rank:
+                uses.append((rel, line_of(m.start()), top, name, f"crate::{name}"))
+            elif name in item_home:
+                uses.append((rel, line_of(m.start()), top, item_home[name], f"crate::{name}"))
+    for rel, line, layer, module, spelling in uses:
         if reach.get(module, -1) > rank[layer]:
             fail(
-                f"Layer direction: {rel}:{no} is in `{layer}` and names `crate::{module}`, "
+                f"Layer direction: {rel}:{line} is in `{layer}` and names `{spelling}` (from `{module}`), "
                 f"which names the higher layer `{LAYERS[reach[module]]}`"
             )
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify mechanical repository invariants.")
