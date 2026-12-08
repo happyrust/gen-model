@@ -42,7 +42,7 @@ Test '归类：一致 / 新库在启动 / 等初始化 / 有数据没记录 / �
 }
 
 # 让 Wait-StorageVersion 依次看到给定的几种情况（最后一种一直重复），数它问了几次。
-function Invoke-WaitWith([string[]]$Kinds, [int]$TimeoutSec = 180) {
+function Invoke-WaitWith([string[]]$Kinds, [int]$TimeoutSec = 600) {
     $script:SvQueue = New-Object System.Collections.Queue
     foreach ($k in $Kinds) { $script:SvQueue.Enqueue($k) }
     $script:SvAsked = 0
@@ -63,7 +63,7 @@ Test '等待：新库写上了就往下走；有数据没记录的不白等；�
     Assert-Equal 'ok/3' "$($r.Kind)/$($r.Asked)" '新库：等到写上为止'
 
     $r = Invoke-WaitWith @('no-record')
-    Assert-Equal 'no-record/5' "$($r.Kind)/$($r.Asked)" '有数据没记录：连看 5 次（约 5 秒）就回，不等满 180 秒'
+    Assert-Equal 'no-record/5' "$($r.Kind)/$($r.Asked)" '有数据没记录：连看 5 次（约 5 秒）就回，不等满 600 秒'
 
     $r = Invoke-WaitWith @('starting', 'no-record', 'no-record', 'ok')
     Assert-Equal 'ok/4' "$($r.Kind)/$($r.Asked)" '「就绪」和「写版本记录」是前后脚：没满 5 次之前写上了，照常往下走'
@@ -99,6 +99,25 @@ Test '等待：等得到的情形（新库在启动、升级中、后端还没�
         Assert-Equal $kind $r.Kind "$kind 到点返回原样"
         Assert-True ($r.Asked -gt 5) "$kind 是等到点的（问了 $($r.Asked) 次），不是一问就回"
     }
+}
+
+Test '等待：状态变化时汇报仍在等待的进度' {
+    $script:SvSaid.Clear()
+    $script:SvTexts = New-Object System.Collections.Queue
+    $script:SvTexts.Enqueue(@('starting', '阶段 A'))
+    $script:SvTexts.Enqueue(@('room-loading', '阶段 B'))
+    $script:SvTexts.Enqueue(@('ok', '一致'))
+    function Get-StorageVersionState($Cfg) {
+        $pair = $script:SvTexts.Peek()
+        if ($script:SvTexts.Count -gt 1) { $pair = $script:SvTexts.Dequeue() }
+        return @{ Kind = $pair[0]; Known = $true; CaughtUp = ($pair[0] -eq 'ok'); Text = $pair[1]; Stored = $null; Expected = 1; ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0 }
+    }
+    $fakeCfg = @{ Timeouts = @{ StorageVersionSec = 600 }; Guard = @{ AbortCommitFreeGb = 0; MaxBackendGb = 0 } }
+    $sv = Wait-StorageVersion $fakeCfg @{}
+    Assert-Equal 'ok' $sv.Kind '等到一致才返回'
+    $joined = ($script:SvSaid -join "`n")
+    Assert-Match $joined '最多等 600 秒' '首句带出新的 600 秒上限'
+    Assert-Match $joined '仍在等后端的库版本一致.*阶段 B' '状态变化时输出新的进度'
 }
 
 Test '提示：每种情况都说得出下一步；不劝人删数据库目录；升级说清楚会清空重建' {

@@ -8824,7 +8824,6 @@ function fmtBytesMB(b) {
 	if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
 	return b + " B";
 }
-// src/domain/status.js
 function newConn() {
 	return {
 		since: Date.now(),
@@ -9694,7 +9693,7 @@ function deriveProblems(st, trend, live, ctx) {
 	if (live) {
 		for (const s of enabledSvcs(st)) {
 			const ms = s.state === "waiting" && !svcActing(s, job) && c.waitingMs ? c.waitingMs(s) : 0;
-			if (ms > 18e4) out.push({
+			if (ms > 6e5) out.push({
 				rank: 7,
 				sev: "warn",
 				key: "wait:" + s.name,
@@ -57838,7 +57837,7 @@ var ServiceRow_default = defineComponent({
 				why = reasonPhrase(s);
 			} else if (s.state === "waiting") {
 				const ms = status.waitingMsOf(s);
-				if (ms > 18e4) {
+				if (ms > 6e5) {
 					kind = "waitlong";
 					why = reasonPhrase(s) || fmtDur(ms);
 				} else {

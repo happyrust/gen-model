@@ -413,7 +413,7 @@ pub(crate) fn chunk_into_transactions(
 /// 库里现存的 noun 表名（`INFO FOR DB` 的表清单里全大写 / 数字 / 下划线的那些）。
 /// 不走 `SELECT noun FROM pe … GROUP BY noun`（清库那条路的写法）：那是一次整库读，而回退
 /// 字典等）不带 `dbnum` / `sesno` 列，谓词天然落空。
-async fn noun_tables_on(db: &Surreal<Any>) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn noun_tables_on(db: &Surreal<Any>) -> anyhow::Result<Vec<String>> {
     let mut response = db
         .query("INFO FOR DB;")
         .await

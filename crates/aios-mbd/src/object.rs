@@ -398,15 +398,20 @@ pub fn chain_facts(set: &Arc<DbSet>, chain: &[ChainLink]) -> Result<Vec<LinkFact
     Ok(facts)
 }
 
+fn decode_nonzero_u32(value: Option<DescriptorValue>) -> Option<u32> {
+    match value {
+        Some(DescriptorValue::Word { raw, .. }) if raw != 0 => Some(raw),
+        Some(DescriptorValue::Int(raw)) if raw != 0 => Some(raw as u32),
+        _ => None,
+    }
+}
+
 /// 元素的 `UDTYPE`（UDET 定义的键）：模板里没有、没写、为 0 都是 `None`。
 fn udtype_key(element: &DbElement) -> Result<Option<u32>, DbElementError> {
     if !soft(element.has_attribute(UDTYPE))?.unwrap_or(false) {
         return Ok(None);
     }
-    Ok(match soft(element.attribute(UDTYPE))?.flatten() {
-        Some(DescriptorValue::Word { raw, .. }) if raw != 0 => Some(raw),
-        _ => None,
-    })
+    Ok(decode_nonzero_u32(soft(element.attribute(UDTYPE))?.flatten()))
 }
 
 type UdetKey = Vec<(u32, DbSource)>;
@@ -1168,4 +1173,18 @@ pub fn stub_source(classified: &Classified) -> InMemoryMbdSource {
         SubjectKind::Pipe => {}
     }
     source
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_nonzero_u32, DescriptorValue};
+
+    #[test]
+    fn decode_nonzero_u32_handles_word_and_attlib_int() {
+        assert_eq!(decode_nonzero_u32(Some(DescriptorValue::Word { raw: 538_101_933, text: None })), Some(538_101_933));
+        assert_eq!(decode_nonzero_u32(Some(DescriptorValue::Int(538_101_933))), Some(538_101_933));
+        assert_eq!(decode_nonzero_u32(Some(DescriptorValue::Int(0))), None);
+        assert_eq!(decode_nonzero_u32(Some(DescriptorValue::Word { raw: 0, text: None })), None);
+        assert_eq!(decode_nonzero_u32(None), None);
+    }
 }

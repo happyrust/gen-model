@@ -4,7 +4,7 @@
 // 台账见 specs/048-deploy-dash-vue/test-ledger.md。
 import { describe, expect, it } from 'vitest';
 import {
-  HIST_WIN, deriveProblems, diskTrend, dropPlantUiOpens, essentialLine, hasWatchdogCap, histNote, histParse, histPoint, hlParts, hostPortUrl, noteStateSince,
+  HIST_WIN, WAIT_LONG_MS, deriveProblems, diskTrend, dropPlantUiOpens, essentialLine, hasWatchdogCap, histNote, histParse, histPoint, hlParts, hostPortUrl, noteStateSince,
   plantUiAfterStart, plantUiLinks, serviceWebUrl, settlePlantUiOpen, sparkGeom, tickCells, waitingMs
 } from '../../src/domain/status.js';
 import { resolveEffectivePeerServer } from '../../src/domain/upgrade.js';
@@ -322,5 +322,13 @@ describe('必备数据（ADR-110）：纯函数判定与问题条口径', () => 
       essLine({ essential_verdict: 'off' }),
       essLine(null)
     ].join(' | ')).toBe('ok:必备数据已入库（17 个库） | busy:必备数据入库中 3/17 | warn:部分必备数据已跳过（17 个库里到了 16 个） | ok:必备数据已入库 | busy:必备数据入库中 | warn:部分必备数据已跳过 | null | null | null | null');
+  });
+
+  it('问题条 rs-server 等库版本在 600 秒阈值内不报黄，超过 600 秒才报黄', () => {
+    const rsWait = { services: [{ name: 'rs_server', title: 'rs-server', state: 'waiting', reason_code: 'waiting_storage_version', next: '等后端写上库版本记录' }] };
+    const before = deriveProblems(rsWait, null, true, { waitingMs: () => WAIT_LONG_MS - 10000 });
+    const after = deriveProblems(rsWait, null, true, { waitingMs: () => WAIT_LONG_MS + 1000 });
+    expect(before.some((p) => p.key === 'wait:rs_server')).toBe(false);
+    expect(after.find((p) => p.key === 'wait:rs_server')?.sev).toBe('warn');
   });
 });

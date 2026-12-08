@@ -51,7 +51,7 @@ pub mod versioned_db;
 #[cfg(feature = "collab_relay")]
 pub use aios_relay as relay;
 /// dabacon noun 字典快照（分类 flag + 能力矩阵），原 `parse_pdms_db::dict` 的消费面。
-pub use aios_e3d_record::{noun_dict, noun_layout, uda_table};
+pub use aios_e3d_record::{attr_types, noun_dict, noun_layout};
 pub use aios_rvm_check::e3d_query;
 pub use bootstrap::{
     acquire_process_instance_lock, attach_room_resident_prepared, attach_store_connected,

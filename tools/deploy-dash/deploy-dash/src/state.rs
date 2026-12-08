@@ -12,7 +12,7 @@ static NEXT_LOG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const WINDOW: Duration = Duration::from_secs(15 * 60);
 pub const STALE_AFTER: Duration = Duration::from_secs(15);
-pub const WAIT_LONG: Duration = Duration::from_secs(180);
+pub const WAIT_LONG: Duration = crate::fleet_state::WAIT_LONG;
 pub const HEARTBEAT_LATE: Duration = Duration::from_secs(15);
 /// 面板缺省的内存琥珀线（两条护栏线都没配时用）。
 pub const DEFAULT_COMMIT_AMBER_GB: f64 = 4.0;

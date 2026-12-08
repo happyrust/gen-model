@@ -7,6 +7,8 @@ import { compareSemverStr, computeClientVersionDiff, diffUiMeta } from './sha256
 
 // ── 来自 c2-status.js ──
 
+export const WAIT_LONG_MS = 600000;
+
 export function newConn() { return { since: Date.now(), lastOkAt: 0, fails: 0, lastErr: '' }; }
 
 export function tickCode(s, job) {
@@ -752,7 +754,7 @@ export function deriveProblems(st, trend, live, ctx) {
   if (live) {
     for (const s of enabledSvcs(st)) {
       const ms = s.state === 'waiting' && !svcActing(s, job) && c.waitingMs ? c.waitingMs(s) : 0;
-      if (ms > 180000) out.push({ rank: 7, sev: 'warn', key: 'wait:' + s.name, svc: s.name, text: `${svcTitle(s)} 等了 ${fmtDur(ms)}${reasonPhrase(s) ? ' · ' + reasonPhrase(s) : ''}`, sub: s.next || '' });
+      if (ms > WAIT_LONG_MS) out.push({ rank: 7, sev: 'warn', key: 'wait:' + s.name, svc: s.name, text: `${svcTitle(s)} 等了 ${fmtDur(ms)}${reasonPhrase(s) ? ' · ' + reasonPhrase(s) : ''}`, sub: s.next || '' });
     }
     if (c.doctorFinding) {
       const id = c.doctorFinding.jobId;

@@ -39,7 +39,7 @@ if ($Action -eq 'start') {
         else { $config = $key+' = '+$overrides[$key]+"`n"+$config }
     }
     [IO.File]::WriteAllText((Join-Path $run 'DbOption.toml'),$config)
-    foreach ($name in @('all_attr_info.json','noun_flags.json')) {
+    foreach ($name in @('noun_flags.json')) {
         Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $run
     }
     Copy-Item -LiteralPath (Join-Path $repo 'resource') -Destination $run -Recurse

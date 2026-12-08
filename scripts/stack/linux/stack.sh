@@ -218,9 +218,9 @@ load_config() {
     REQUIRE_UNDER_ROOT=$(cfg guard.require_exe_under_root true)
     MIN_DISK_FREE_GB=$(cfg guard.min_disk_free_gb 2)
     MIN_FREE_GB=$(cfg guard.min_commit_free_gb 0)
-    T_DATABASE=$(cfg timeouts.database_sec 30); T_BACKEND=$(cfg timeouts.backend_sec 180); T_RS=$(cfg timeouts.rs_server_sec 120)
-    T_FRONTEND=$(cfg timeouts.frontend_sec 90); T_STOP=$(cfg timeouts.stop_sec 30); T_ESSENTIAL=$(cfg timeouts.essential_sec 300)
-    T_STORAGE_VER=$(cfg timeouts.storage_version_sec 180); T_INIT=$(cfg timeouts.init_sec 600)
+    T_DATABASE=$(cfg timeouts.database_sec 30); T_BACKEND=$(cfg timeouts.backend_sec 300); T_RS=$(cfg timeouts.rs_server_sec 180)
+    T_FRONTEND=$(cfg timeouts.frontend_sec 90); T_STOP=$(cfg timeouts.stop_sec 30); T_ESSENTIAL=$(cfg timeouts.essential_sec 600)
+    T_STORAGE_VER=$(cfg timeouts.storage_version_sec 600); T_INIT=$(cfg timeouts.init_sec 600)
 
     JQ="$ROOT/bin/jq"; [[ -x "$JQ" ]] || JQ=$(command -v jq 2>/dev/null || true)
 }
@@ -1383,7 +1383,7 @@ show_essential() {
             say '          其余服务照常开着；要读这些库的功能在入库之前可能不全。' ;;
         loading)
             say '  下一步：它还在入库，没有被打断。过一会儿运行 stack status 或 stack smoke 再看。'
-            say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 essential_sec = 900，让入口多等一会儿。' ;;
+            say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 essential_sec = 1200，让入口多等一会儿。' ;;
         *) say '  下一步：运行 stack status 看后端是不是正常；正常之后运行 stack smoke，第 0 层会再核对这一项。' ;;
     esac
     return 0
@@ -1455,7 +1455,7 @@ show_urls() {
 
 SV_WAITED=0
 wait_storage_version() {
-    local started=$SECONDS said=0
+    local started=$SECONDS said=0 last_report=$SECONDS last_text=''
     while true; do
         http_get "$BACKEND_URL/api/v1/health" 8 || true
         storage_version_kind "$HTTP_BODY"
@@ -1467,7 +1467,16 @@ wait_storage_version() {
         esac
         [[ "$waitable" != true ]] && return 0
         (( SV_WAITED >= T_STORAGE_VER )) && return 0
-        if (( said == 0 )); then say "  等后端库版本一致（现在：$SV_TEXT；最多等 $T_STORAGE_VER 秒）…"; said=1; fi
+        if (( said == 0 )); then
+            say "  等后端库版本一致（现在：$SV_TEXT；最多等 $T_STORAGE_VER 秒）…"
+            said=1
+            last_text="$SV_TEXT"
+            last_report=$SECONDS
+        elif [[ "$SV_TEXT" != "$last_text" ]] || (( SECONDS - last_report >= 30 )); then
+            say "  仍在等后端库版本一致（已等 $SV_WAITED / $T_STORAGE_VER 秒；$SV_TEXT）…"
+            last_text="$SV_TEXT"
+            last_report=$SECONDS
+        fi
         sleep 2
     done
 }

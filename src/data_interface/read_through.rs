@@ -363,8 +363,8 @@ pub(crate) fn render_rows_with_catalog(
                 });
             }
             Ok(None) => out.missing.push(refno64),
-            // 与基线的 `allowed_ignored_final` 同一类：attlib 反不出名字的 noun、schema 外的
-            // noun、存储形状冲突。基线对白名单外的直接中止；读透是缓存，一个元素读不出不
+            // 与基线的 `allowed_ignored_final` 同一类：attlib 反不出名字的 noun 或
+            // 存储形状冲突。基线对白名单外的直接中止；读透是缓存，一个元素读不出不
             // 该让整根的其余元素也不进库——但必须点名。
             Err(error) => out.warnings.push(format!(
                 "read_through: {} 读不出数据面终态，未写：{error:#}",

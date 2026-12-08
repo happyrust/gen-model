@@ -27,10 +27,6 @@ use super::ele_data::EleData;
 use super::ele_ops::{EleOperationData, EleOperationDetail, diff_ele_data};
 use super::frozen_source::FrozenSource;
 
-/// attlib 有登记、但本仓 `all_attr_info.json` 没导出的 noun 里，唯一仍按名字豁免的
-/// （与 old-pdms-io `net_window::LEGACY_UNEXPORTED_SCHEMA_NOUNS` 同一份名单，同一条理由）。
-pub const LEGACY_UNEXPORTED_SCHEMA_NOUNS: &[&str] = &["MNUM"];
-
 /// 终稿解码失败但被容忍跳过的记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IgnoredFinalRecord {
@@ -78,7 +74,7 @@ pub struct NetWindowOutcome {
     pub warnings: Vec<String>,
     /// 记录位置变了但内容逐字段相同（原样重写换页）的条目数。
     pub unchanged_rewrites: usize,
-    /// 字典无 schema、按 [`LEGACY_UNEXPORTED_SCHEMA_NOUNS`] / attlib 缺名跳过的终稿数。
+    /// attlib 缺名跳过的终稿数。
     pub unparseable_finals: usize,
     pub ignored_finals: Vec<IgnoredFinalRecord>,
     /// refno 复用条目：终稿已按 `Add` 进 `window`，旧 noun 行由调用方按此删除。
@@ -186,11 +182,7 @@ enum ElementReadError {
     UnnamedNoun {
         noun_hash: u32,
     },
-    /// 本仓 schema（`all_attr_info.json`）没导出这个 noun。
-    NounNotInSchema {
-        noun: String,
-    },
-    /// 文件里的存储形状与 schema 声明对不上——按错的读法解出来的数字长得和对的一样，必须阻断。
+    /// 文件里的存储形状与语义声明对不上——按错的读法解出来的数字长得和对的一样，必须阻断。
     ShapeConflict {
         noun: String,
         conflicts: Vec<String>,
@@ -204,10 +196,9 @@ impl std::fmt::Display for ElementReadError {
             Self::UnnamedNoun { noun_hash } => {
                 write!(f, "noun 哈希 {noun_hash:#x} 在 attlib 里反不出名字")
             }
-            Self::NounNotInSchema { noun } => write!(f, "noun {noun} 不在属性 schema 里"),
             Self::ShapeConflict { noun, conflicts } => write!(
                 f,
-                "noun {noun} 有 {} 个属性的文件存储形状与 schema 声明对不上：{}",
+                "noun {noun} 有 {} 个属性的文件存储形状与语义声明对不上：{}",
                 conflicts.len(),
                 conflicts.join("、")
             ),
@@ -248,7 +239,6 @@ fn read_element_with_catalog(
         DirectAttrError::UnnamedNoun { noun_hash, .. } => {
             ElementReadError::UnnamedNoun { noun_hash }
         }
-        DirectAttrError::NounNotInSchema { noun, .. } => ElementReadError::NounNotInSchema { noun },
     })?;
     if !attrs.shape_conflicts.is_empty() {
         return Err(ElementReadError::ShapeConflict {
@@ -297,7 +287,7 @@ pub fn read_element_at(frozen: &FrozenSource, refno: RefU64) -> anyhow::Result<E
 }
 
 /// 在一个钉住会话的 `DbSet` 上读一个元素的数据面终态。生产窗口走 [`collect_net_window`]，
-/// 元素在该会话不存在给 `Ok(None)`；解得出记录但数据面拒收（attlib 反不出 noun、noun 不在
+/// 元素在该会话不存在给 `Ok(None)`；解得出记录但数据面拒收（attlib 反不出 noun、存储形状冲突）给 `Err`。
 pub fn read_ele_data(set: &Arc<DbSet>, refno: RefU64) -> anyhow::Result<Option<EleData>> {
     let target = refno_of(refno);
     let exists = set
@@ -411,7 +401,7 @@ fn refno_of(refno: RefU64) -> RefNo {
     RefNo::new(refno.get_0(), refno.get_1())
 }
 
-/// 终稿解码失败后唯一的容忍出口：attlib 根本不认识这个 noun，或它在 [`LEGACY_UNEXPORTED_SCHEMA_NOUNS`]。
+/// 终稿解码失败后唯一的容忍出口：attlib 根本不认识这个 noun。
 fn allowed_ignored_final(
     refno: RefU64,
     error: ElementReadError,
@@ -422,20 +412,8 @@ fn allowed_ignored_final(
             noun: format!("{noun_hash:#x}"),
             reason: format!("noun 哈希 {noun_hash:#x} 在 attlib 里反不出名字"),
         }),
-        ElementReadError::NounNotInSchema { noun }
-            if LEGACY_UNEXPORTED_SCHEMA_NOUNS.contains(&noun.as_str()) =>
-        {
-            Ok(IgnoredFinalRecord {
-                reason: format!("noun {noun} 不在本仓属性 schema 里（已实测豁免）"),
-                refno,
-                noun,
-            })
-        }
-        ElementReadError::NounNotInSchema { noun } => anyhow::bail!(
-            "终稿 {refno}（noun={noun}）在 attlib 字典里有登记，属性表缺项是本仓 all_attr_info.json 的导出缺口而非格式性质，不许跳过"
-        ),
         ElementReadError::ShapeConflict { noun, conflicts } => anyhow::bail!(
-            "终稿 {refno}（noun={noun}）有属性的文件形状与 schema 声明对不上，整窗阻断（写进去的数字会静默错）：{}",
+            "终稿 {refno}（noun={noun}）有属性的文件形状与语义声明对不上，整窗阻断（写进去的数字会静默错）：{}",
             conflicts.join("、")
         ),
         ElementReadError::Other(error) => {
@@ -491,7 +469,7 @@ pub struct BaselineChunk {
     /// `(last-touch 会话, 终稿)`。会话口径与净窗口的 `Add` 同一条（终稿记录所在页反查），
     /// legacy 基线「链头会话的元素记 0」的怪相到此为止。
     pub elements: Vec<(u32, EleData)>,
-    /// 这一块里按 [`allowed_ignored_final`] 白名单跳过的记录（attlib 反不出名字的 noun、`MNUM`）。
+    /// 这一块里按 [`allowed_ignored_final`] 白名单跳过的记录（attlib 反不出名字的 noun）。
     pub ignored: Vec<IgnoredFinalRecord>,
 }
 
@@ -925,6 +903,7 @@ mod tests {
             storage_type_code: 0,
             semantic_type_code: None,
             semantic_size: None,
+            semantics: None,
             layout: StorageLayout::Compact,
             storage: StorageDescriptor { storage_words: 0, location: EncodedLocation { raw: 0 }, flags: 0, },
             status,
@@ -994,6 +973,7 @@ mod tests {
             noun_attr_entries: Vec::new(),
             attr_defs: Vec::new(),
             attr_def_map: Default::default(),
+            attr_semantics: Default::default(),
             catalogue_value_lists: Vec::new(),
         };
         let mut extraction = e3d_io::engine::extract_parsed_element_with_descriptors(refno, &parsed, &attlib, &template)
@@ -1099,5 +1079,106 @@ mod tests {
         ] {
             assert!(!body.contains(forbidden), "e3d 收集器不许出现 {forbidden:?}——它只读文件");
         }
+    }
+
+    #[test]
+    fn every_bundled_descriptor_noun_in_e3d210_and_e3d31_converts_via_direct_attmap() {
+        use e3d_io::record::template::NounTemplate;
+        use e3d_io::record::template_file::TemplateFile;
+        let root = e3d_io::bundled_schema_root();
+        let required_nouns = [
+            "TABA", "TABB", "SDET", "MDBL", "SPMCEL", "FNCCEL",
+            "AUXFN", "AUXPR", "CUTBR", "HOOK",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for version in ["e3d210", "e3d31"] {
+            let bin_dir = root.join(version).join("binaries");
+            let attlib = e3d_attlib::AttlibData::parse_file(bin_dir.join("attlib.dat"))
+                .expect("parse bundled attlib");
+            for entry in std::fs::read_dir(&bin_dir).expect("read bundled binaries") {
+                let path = entry.expect("dir entry").path();
+                if !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("vir.dat"))
+                {
+                    continue;
+                }
+                let mut tf = TemplateFile::open(&path).expect("open *vir.dat");
+                let header = tf.read_header().expect("read template header");
+                let children = tf.read_children(&header).expect("read template children");
+                for child in &children {
+                    if tf.read_payload(child).expect("read payload").len() < 14 {
+                        continue;
+                    }
+                    let template = NounTemplate::load_child(&mut tf, child, child.hash)
+                        .expect("load descriptor noun template");
+                    let Some(noun_name) = e3d_attlib::db1_dehash(template.noun_hash) else {
+                        continue;
+                    };
+                    seen.insert(noun_name.clone());
+                    let refno = RefNo::new(7006, 3);
+                    let parsed = e3d_io::record::element::ParsedElement {
+                        impl_len_words: 11,
+                        refno,
+                        noun_hash: template.noun_hash,
+                        owner: RefNo::new(7006, 1),
+                        prefix_offset: 0,
+                        implicit_data: vec![0u8; 44],
+                        members: Vec::new(),
+                        explicit_attributes: Vec::new(),
+                        record_end: 0,
+                        total_size: 0,
+                        text_format: e3d_io::record::text::TextFormat::Utf8,
+                    };
+                    let extraction = e3d_io::engine::extract_parsed_element_with_descriptors(
+                        refno,
+                        &parsed,
+                        &attlib,
+                        &template,
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("{version} {} noun={noun_name} failed to extract: {e}", path.display())
+                    });
+                    let converted = direct_attmap::to_named_attmap(&extraction).unwrap_or_else(|e| {
+                        panic!("{version} {} noun={noun_name} failed to convert: {e}", path.display())
+                    });
+                    assert!(
+                        converted.shape_conflicts.is_empty(),
+                        "{version} {} noun={noun_name} had shape conflicts: {:?}",
+                        path.display(),
+                        converted.shape_conflicts
+                    );
+                }
+            }
+        }
+        for noun in required_nouns {
+            assert!(seen.contains(noun), "expected descriptor noun {noun} in bundled *vir.dat");
+        }
+    }
+
+    #[test]
+    fn real_dict_baseline_with_taba_streams_without_schema_blocker() {
+        let dict_path = Path::new(r"D:\AVEVA\Projects\E3D3.1\TEST\TES000\TES012");
+        if !dict_path.is_file() {
+            return;
+        }
+        let frozen = FrozenSource::capture(dict_path).expect("capture TES012 frozen source");
+        assert_eq!(frozen.db_type(), "DICT");
+        let taba_hash = e3d_attlib::db1_hash("TABA");
+        let mut total_elements = 0usize;
+        let mut saw_taba = false;
+        let stats = stream_baseline(&frozen, "DICT", 256, |chunk| {
+            for (_sesno, ele) in chunk.elements {
+                total_elements += 1;
+                if ele.noun == taba_hash {
+                    saw_taba = true;
+                }
+            }
+            Ok(())
+        })
+        .expect("DICT baseline with TABA must succeed");
+        assert!(stats.elements > 0 && total_elements > 0);
+        assert!(saw_taba, "expected TES012 live session to contain at least one TABA element");
     }
 }

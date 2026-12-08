@@ -1,6 +1,6 @@
 //! ADR-053 Q4：把 e3d-io 直读出来的元素属性转成生成链消费的 `NamedAttrMap`。
 //! **形状与值的权威是 e3d-io 从物理描述符和库记录读出的
-//! `DescriptorValue`。** `aios_core` schema 只是兼容投影提示：对得上时保留生成链
+//! `DescriptorValue`。** `attr_types` 语义表只是兼容投影提示：对得上时保留生成链
 //! 已消费的 `Vec3Type` / `WordType` / 引用变体；对不上时保留文件的完整
 //! 自然值并记入 [`DirectAttrs::view_divergence`]，由 E3D TTY 对拍裁决。
 //! P0（`docs/plans/direct-mode-model-generation.md`）定下的四类残差，本模块的处置：
@@ -10,10 +10,12 @@
 use std::collections::BTreeMap;
 
 use aios_core::types::NamedAttrValue;
-use aios_core::{AttrVal, NamedAttrMap, RefU64, RefnoEnum};
+use aios_core::{NamedAttrMap, RefU64, RefnoEnum};
 use e3d_io::record::descriptor::{AttributeExtractionStatus, DescriptorValue, ElementExtraction, ExtractedAttribute};
 use e3d_io::refno::RefNo;
 use glam::Vec3;
+
+use crate::attr_types::{self, AttrSemanticType};
 
 /// 一次转换的产物：属性表，加上「没能进表的东西」。
 #[derive(Debug, Clone, Default)]
@@ -54,10 +56,8 @@ pub struct Undecoded {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectAttrError {
-    /// noun 哈希反不出名字就查不到 schema，而 schema 是形状的权威。没有它只能瞎猜
+    /// noun 哈希反不出名字时直接拒绝，物理上无法确定类型身份。
     UnnamedNoun { refno: String, noun_hash: u32, },
-
-    NounNotInSchema { noun: String, refno: String, },
 }
 
 impl std::fmt::Display for DirectAttrError {
@@ -65,11 +65,7 @@ impl std::fmt::Display for DirectAttrError {
         match self {
             Self::UnnamedNoun { refno, noun_hash } => write!(
                 f,
-                "元素 {refno} 的 noun 哈希 {noun_hash:#x} 反不出名字，取不到属性 schema"
-            ),
-            Self::NounNotInSchema { noun, refno } => write!(
-                f,
-                "noun {noun}（元素 {refno}）不在属性 schema 里，它的键一个都定不了型"
+                "元素 {refno} 的 noun 哈希 {noun_hash:#x} 反不出名字，无法确定类型身份"
             ),
         }
     }
@@ -77,7 +73,7 @@ impl std::fmt::Display for DirectAttrError {
 
 impl std::error::Error for DirectAttrError {}
 
-/// `ElementExtraction` → `NamedAttrMap`，按 DB 读侧 schema 定形。
+/// `ElementExtraction` → `NamedAttrMap`，按 `attr_types` 语义表投影定形，形状冲突时保留物理自然值。
 pub fn to_named_attmap(extraction: &ElementExtraction) -> Result<DirectAttrs, DirectAttrError> {
     let refno = refu64(extraction.refno);
     let noun = extraction
@@ -88,19 +84,6 @@ pub fn to_named_attmap(extraction: &ElementExtraction) -> Result<DirectAttrs, Di
             noun_hash: extraction.noun_hash,
         })?;
 
-    let db_info = aios_core::get_default_pdms_db_info();
-    let schema =
-        db_info
-            .named_attr_info_map
-            .get(noun)
-            .ok_or_else(|| DirectAttrError::NounNotInSchema {
-                noun: noun.to_string(),
-                refno: refno.to_string(),
-            })?;
-
-    // 只借出「键 → 声明类型」这一件事，不把 schema 容器的类型摆到内部签名上。
-    let declared_type = |key: &str| schema.get(key).map(|info| info.default_val.clone());
-
     let mut out = DirectAttrs::default();
     let mut map: BTreeMap<String, NamedAttrValue> = BTreeMap::new();
 
@@ -110,7 +93,7 @@ pub fn to_named_attmap(extraction: &ElementExtraction) -> Result<DirectAttrs, Di
     map.insert("TYPE".to_string(), NamedAttrValue::StringType(noun.to_string()));
 
     for attribute in &extraction.attributes {
-        convert_one(attribute, &declared_type, &mut map, &mut out);
+        convert_one(attribute, &attr_types::lookup_attr_type, &mut map, &mut out);
     }
 
     out.map = NamedAttrMap { map };
@@ -119,7 +102,7 @@ pub fn to_named_attmap(extraction: &ElementExtraction) -> Result<DirectAttrs, Di
 
 fn convert_one(
     attribute: &ExtractedAttribute,
-    declared_type: &dyn Fn(&str) -> Option<AttrVal>,
+    declared_type: &dyn Fn(&str) -> Option<AttrSemanticType>,
     map: &mut BTreeMap<String, NamedAttrValue>,
     out: &mut DirectAttrs,
 ) {
@@ -141,7 +124,12 @@ fn convert_one(
         return;
     }
 
-    let Some(declared) = declared_type(name) else {
+    let declared = attribute
+        .semantics
+        .and_then(AttrSemanticType::from_semantics)
+        .or_else(|| declared_type(name));
+
+    let Some(declared) = declared else {
         if !name.starts_with(':')
             && let Some(natural) = natural(value)
         {
@@ -159,7 +147,22 @@ fn convert_one(
         return;
     }
 
-    if let Some(named) = coerce(value, &declared) {
+    let semantics = attribute
+        .semantics
+        .or_else(|| attr_types::lookup_attr_semantics(name));
+
+    if declared == AttrSemanticType::String
+        && semantics.is_some_and(|s| s.is_word_like() && !s.is_angle())
+        && let DescriptorValue::Int(i) = value
+    {
+        map.insert(
+            name.to_string(),
+            NamedAttrValue::StringType(word_text(*i as u32, None)),
+        );
+        return;
+    }
+
+    if let Some(named) = coerce(value, declared) {
         map.insert(name.to_string(), named);
         return;
     }
@@ -167,7 +170,7 @@ fn convert_one(
     let conflict = ShapeConflict {
         name: name.to_string(),
         found: shape_of(value),
-        declared: declared_name(&declared).to_string(),
+        declared: declared.as_str().to_string(),
     };
 
     // 空引用、全零字：文件在说「这里什么都没有」。DB 行上它们是空串或干脆没这个键，
@@ -243,75 +246,57 @@ pub fn undecoded_reason(status: &AttributeExtractionStatus) -> Option<String> {
     }
 }
 
-/// 按 schema 声明的类型把文件里的值转过去。转不过去返回 `None`——调用方记冲突，不猜。
-fn coerce(value: &DescriptorValue, declared: &AttrVal) -> Option<NamedAttrValue> {
+fn coerce(value: &DescriptorValue, declared: AttrSemanticType) -> Option<NamedAttrValue> {
+    use AttrSemanticType as T;
     use DescriptorValue as D;
 
     Some(match (declared, value) {
-        (AttrVal::IntegerType(_), D::Int(i)) => NamedAttrValue::IntegerType(*i),
-        (AttrVal::IntegerType(_), D::Bool(b)) => NamedAttrValue::IntegerType(*b as i32),
-        (AttrVal::IntegerType(_), D::Word { raw, .. }) => NamedAttrValue::IntegerType(*raw as i32),
-        (AttrVal::BoolType(_), D::Bool(b)) => NamedAttrValue::BoolType(*b),
-        (AttrVal::BoolType(_), D::Int(i)) => NamedAttrValue::BoolType(*i != 0),
-        (AttrVal::DoubleType(_), D::Real(f)) => NamedAttrValue::F32Type(*f as f32),
-        (AttrVal::DoubleType(_), D::Int(i)) => NamedAttrValue::F32Type(*i as f32),
-        (AttrVal::StringType(_) | AttrVal::StringHashType(_), D::Text(s)) => {
-            NamedAttrValue::StringType(normalize_text(s))
-        }
-        (AttrVal::StringType(_), D::Word { raw, text }) => {
+        (T::Int, D::Int(i)) => NamedAttrValue::IntegerType(*i),
+        (T::Int, D::Bool(b)) => NamedAttrValue::IntegerType(*b as i32),
+        (T::Int, D::Word { raw, .. }) => NamedAttrValue::IntegerType(*raw as i32),
+        (T::Bool, D::Bool(b)) => NamedAttrValue::BoolType(*b),
+        (T::Bool, D::Int(i)) => NamedAttrValue::BoolType(*i != 0),
+        (T::Double, D::Real(f)) => NamedAttrValue::F32Type(*f as f32),
+        (T::Double, D::Int(i)) => NamedAttrValue::F32Type(*i as f32),
+        (T::String, D::Text(s)) => NamedAttrValue::StringType(normalize_text(s)),
+        (T::String, D::Word { raw, text }) => {
             NamedAttrValue::StringType(word_text(*raw, text.as_deref()))
         }
-        (AttrVal::ElementType(_), D::Text(s)) => NamedAttrValue::ElementType(normalize_text(s)),
+        (T::Element, D::Text(s)) => NamedAttrValue::ElementType(normalize_text(s)),
 
         // 词属性：文件存哈希，生成链看字符串。0 是「未设」，反哈希不出来的留原样数字，
-        (AttrVal::WordType(_), D::Word { raw, text }) => {
+        (T::Word, D::Word { raw, text }) => {
             NamedAttrValue::WordType(word_text(*raw, text.as_deref()))
         }
-        (AttrVal::WordType(_), D::Int(i)) => NamedAttrValue::WordType(word_text(*i as u32, None)),
-        (AttrVal::WordType(_), D::Text(s)) => NamedAttrValue::WordType(normalize_text(s)),
-        (AttrVal::Vec3Type(_), D::RealArray(v)) if v.len() >= 3 => {
+        (T::Word, D::Int(i)) => NamedAttrValue::WordType(word_text(*i as u32, None)),
+        (T::Word, D::Text(s)) => NamedAttrValue::WordType(normalize_text(s)),
+        (T::Vec3, D::RealArray(v)) if v.len() == 3 => {
             NamedAttrValue::Vec3Type(Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))
         }
-        (AttrVal::DoubleArrayType(_), D::RealArray(v)) => {
+        (T::DoubleArray, D::RealArray(v)) => {
             NamedAttrValue::F32VecType(v.iter().map(|x| *x as f32).collect())
         }
-        (AttrVal::DoubleArrayType(_), D::IntArray(v)) => {
+        (T::DoubleArray, D::IntArray(v)) => {
             NamedAttrValue::F32VecType(v.iter().map(|x| *x as f32).collect())
         }
-        (AttrVal::IntArrayType(_), D::IntArray(v)) => NamedAttrValue::IntArrayType(v.clone()),
-        (AttrVal::IntArrayType(_), D::RawWords(v)) => {
+        (T::IntArray, D::IntArray(v)) => NamedAttrValue::IntArrayType(v.clone()),
+        (T::IntArray, D::RawWords(v)) => {
             NamedAttrValue::IntArrayType(v.iter().map(|w| *w as i32).collect())
         }
-        (AttrVal::IntArrayType(_), D::WordArray(v)) => {
+        (T::IntArray, D::WordArray(v)) => {
             NamedAttrValue::IntArrayType(v.iter().map(|w| *w as i32).collect())
         }
-        (AttrVal::BoolArrayType(_), D::BoolArray(v)) => NamedAttrValue::BoolArrayType(v.clone()),
-        (AttrVal::StringArrayType(_), D::WordArray(v)) => {
+        (T::BoolArray, D::BoolArray(v)) => NamedAttrValue::BoolArrayType(v.clone()),
+        (T::StringArray | T::WordArray, D::WordArray(v)) => {
             NamedAttrValue::StringArrayType(v.iter().map(|w| word_text(*w, None)).collect())
         }
-        (AttrVal::StringArrayType(_), D::IntArray(v)) => {
+        (T::StringArray | T::WordArray, D::IntArray(v)) => {
             NamedAttrValue::StringArrayType(v.iter().map(|w| word_text(*w as u32, None)).collect())
         }
-        (AttrVal::StringArrayType(_), D::TextList(v)) => {
-            NamedAttrValue::StringArrayType(text_list(v))
-        }
-        (AttrVal::RefU64Type(_) | AttrVal::ElementType(_), D::RefNo(r)) => {
-            NamedAttrValue::RefU64Type(refu64(*r))
-        }
-        // 吊架件家族（VSPR/CLEV/HNUT/HROD/…）的 `CRFA`：schema 在这 21 个 noun 上声明
-        (AttrVal::RefU64Type(_) | AttrVal::ElementType(_), D::RefNoArray(v)) => {
-            let mut live = v.iter().filter(|r| !is_null_ref(r));
-            let only = live.next()?;
-            if live.next().is_some() {
-                return None;
-            }
-            NamedAttrValue::RefU64Type(refu64(*only))
-        }
-        (AttrVal::RefU64Array(_), D::RefNoArray(v)) => {
+        (T::StringArray, D::TextList(v)) => NamedAttrValue::StringArrayType(text_list(v)),
+        (T::Element, D::RefNo(r)) => NamedAttrValue::RefU64Type(refu64(*r)),
+        (T::ElementArray, D::RefNoArray(v)) if !v.iter().all(is_null_ref) => {
             NamedAttrValue::RefU64Array(v.iter().map(|r| RefnoEnum::from(refu64(*r))).collect())
-        }
-        (AttrVal::RefU64Array(_), D::RefNo(r)) => {
-            NamedAttrValue::RefU64Array(vec![RefnoEnum::from(refu64(*r))])
         }
         _ => return None,
     })
@@ -366,26 +351,6 @@ fn shape_of(value: &DescriptorValue) -> String {
     }
 }
 
-fn declared_name(declared: &AttrVal) -> &'static str {
-    match declared {
-        AttrVal::InvalidType => "InvalidType",
-        AttrVal::IntegerType(_) => "IntegerType",
-        AttrVal::StringType(_) => "StringType",
-        AttrVal::DoubleType(_) => "DoubleType",
-        AttrVal::DoubleArrayType(_) => "DoubleArrayType",
-        AttrVal::StringArrayType(_) => "StringArrayType",
-        AttrVal::BoolArrayType(_) => "BoolArrayType",
-        AttrVal::IntArrayType(_) => "IntArrayType",
-        AttrVal::BoolType(_) => "BoolType",
-        AttrVal::Vec3Type(_) => "Vec3Type",
-        AttrVal::ElementType(_) => "ElementType",
-        AttrVal::WordType(_) => "WordType",
-        AttrVal::RefU64Type(_) => "RefU64Type",
-        AttrVal::StringHashType(_) => "StringHashType",
-        AttrVal::RefU64Array(_) => "RefU64Array",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,6 +363,7 @@ mod tests {
             storage_type_code: 0,
             semantic_type_code: None,
             semantic_size: None,
+            semantics: None,
             layout: StorageLayout::Compact,
             storage: StorageDescriptor { storage_words: 0, location: EncodedLocation { raw: 0 }, flags: 0, },
             status: AttributeExtractionStatus::Decoded,
@@ -405,8 +371,8 @@ mod tests {
         }
     }
 
-    fn convert(attribute: ExtractedAttribute, declared: AttrVal) -> (BTreeMap<String, NamedAttrValue>, DirectAttrs) {
-        let declared_type = move |_: &str| Some(declared.clone());
+    fn convert(attribute: ExtractedAttribute, declared: AttrSemanticType) -> (BTreeMap<String, NamedAttrValue>, DirectAttrs) {
+        let declared_type = move |_: &str| Some(declared);
         let mut map = BTreeMap::new();
         let mut out = DirectAttrs::default();
         convert_one(&attribute, &declared_type, &mut map, &mut out);
@@ -450,37 +416,47 @@ mod tests {
     #[test]
     fn a_short_real_array_is_not_a_vec3() {
         let short = DescriptorValue::RealArray(vec![1.0, 2.0]);
-        assert!(coerce(&short, &AttrVal::Vec3Type([0.0; 3])).is_none());
+        assert!(coerce(&short, AttrSemanticType::Vec3).is_none());
         let full = DescriptorValue::RealArray(vec![1.0, 2.0, 3.0]);
         assert_eq!(
-            coerce(&full, &AttrVal::Vec3Type([0.0; 3])),
+            coerce(&full, AttrSemanticType::Vec3),
             Some(NamedAttrValue::Vec3Type(Vec3::new(1.0, 2.0, 3.0)))
         );
     }
 
     #[test]
     fn decoded_physical_value_wins_when_the_projection_schema_disagrees() {
-        let (map, out) = convert(decoded("MAXMIN", DescriptorValue::RealArray(vec![45.0, 35.0])), AttrVal::DoubleType(0.0));
+        let (map, out) = convert(decoded("MAXMIN", DescriptorValue::RealArray(vec![45.0, 35.0])), AttrSemanticType::Double);
         assert_eq!(map.get("MAXMIN"), Some(&NamedAttrValue::F32VecType(vec![45.0, 35.0])));
         assert!(out.shape_conflicts.is_empty());
         assert_eq!(out.view_divergence.len(), 1);
     }
 
     #[test]
-    fn a_reference_array_with_one_live_slot_projects_onto_the_declared_scalar() {
-        let value = DescriptorValue::RefNoArray(vec![RefNo::new(0, 0), RefNo::new(7_333, 2_048), RefNo::new(0, 0),]);
+    fn a_reference_array_with_one_live_slot_keeps_array_under_scalar_schema() {
+        let value = DescriptorValue::RefNoArray(vec![RefNo::new(0, 0), RefNo::new(7_333, 2_048), RefNo::new(0, 0)]);
+        assert!(coerce(&value, AttrSemanticType::Element).is_none());
+        let (map, out) = convert(decoded("SCALAR_REF", value), AttrSemanticType::Element);
         assert_eq!(
-            coerce(&value, &AttrVal::ElementType(String::new())),
-            Some(NamedAttrValue::RefU64Type(refu64(RefNo::new(7_333, 2_048))))
+            map.get("SCALAR_REF"),
+            Some(&NamedAttrValue::RefU64Array(vec![
+                RefnoEnum::from(refu64(RefNo::new(0, 0))),
+                RefnoEnum::from(refu64(RefNo::new(7_333, 2_048))),
+                RefnoEnum::from(refu64(RefNo::new(0, 0))),
+            ]))
         );
+        assert!(out.shape_conflicts.is_empty());
+        assert_eq!(out.view_divergence.len(), 1);
+        assert_eq!(out.view_divergence[0].found, "RefNoArray[3]");
+        assert_eq!(out.view_divergence[0].declared, "ElementType");
     }
 
     #[test]
     fn a_reference_array_with_no_live_slot_is_unset_not_a_zero_reference() {
         let value = DescriptorValue::RefNoArray(vec![RefNo::new(0, 0), RefNo::new(0, 0)]);
-        let (map, out) = convert(decoded("CRFA", value), AttrVal::ElementType(String::new()));
+        let (map, out) = convert(decoded("SCALAR_REF", value), AttrSemanticType::Element);
         assert!(map.is_empty());
-        assert_eq!(out.unset, vec!["CRFA".to_string()]);
+        assert_eq!(out.unset, vec!["SCALAR_REF".to_string()]);
         assert!(out.shape_conflicts.is_empty());
         assert!(out.view_divergence.is_empty());
     }
@@ -489,10 +465,10 @@ mod tests {
     #[test]
     fn a_reference_array_the_scalar_declaration_cannot_hold_is_handed_over_whole() {
         let value = DescriptorValue::RefNoArray(vec![RefNo::new(7_333, 1), RefNo::new(7_333, 2)]);
-        assert!(coerce(&value, &AttrVal::ElementType(String::new())).is_none());
-        let (map, out) = convert(decoded("CRFA", value), AttrVal::ElementType(String::new()));
+        assert!(coerce(&value, AttrSemanticType::Element).is_none());
+        let (map, out) = convert(decoded("SCALAR_REF", value), AttrSemanticType::Element);
         assert_eq!(
-            map.get("CRFA"),
+            map.get("SCALAR_REF"),
             Some(&NamedAttrValue::RefU64Array(vec![
                 RefnoEnum::from(refu64(RefNo::new(7_333, 1))),
                 RefnoEnum::from(refu64(RefNo::new(7_333, 2))),
@@ -505,9 +481,81 @@ mod tests {
     }
 
     #[test]
+    fn crfa_and_physical_attributes_round_trip_through_to_named_attmap() {
+        let empty_crfa = extraction_for(
+            RefNo::new(7_333, 10),
+            RefNo::new(7_333, 1),
+            "HROD",
+            vec![decoded(
+                "CRFA",
+                DescriptorValue::RefNoArray(vec![RefNo::new(0, 0), RefNo::new(0, 0)]),
+            )],
+        );
+        let converted_empty = to_named_attmap(&empty_crfa).expect("empty CRFA converts");
+        assert!(!converted_empty.map.map.contains_key("CRFA"));
+        assert_eq!(converted_empty.unset, vec!["CRFA".to_string()]);
+        assert!(converted_empty.view_divergence.is_empty());
+
+        let populated = extraction_for(
+            RefNo::new(7_333, 11),
+            RefNo::new(7_333, 1),
+            "HROD",
+            vec![
+                decoded(
+                    "CRFA",
+                    DescriptorValue::RefNoArray(vec![RefNo::new(0, 0), RefNo::new(7_333, 9)]),
+                ),
+                decoded("CRCY", DescriptorValue::Int(0)),
+                decoded("CACHID", DescriptorValue::Int(1)),
+            ],
+        );
+        let converted = to_named_attmap(&populated).expect("HROD converts");
+        assert_eq!(
+            converted.map.get_val("CRFA"),
+            Some(&NamedAttrValue::RefU64Array(vec![
+                RefnoEnum::from(refu64(RefNo::new(0, 0))),
+                RefnoEnum::from(refu64(RefNo::new(7_333, 9))),
+            ]))
+        );
+        assert_eq!(converted.map.get_val("CRCY"), Some(&NamedAttrValue::IntegerType(0)));
+        assert_eq!(converted.map.get_val("CACHID"), Some(&NamedAttrValue::IntegerType(1)));
+        assert!(converted.view_divergence.is_empty());
+        assert!(converted.outside_schema.is_empty());
+
+        let null_scalar_rawref = extraction_for(
+            RefNo::new(7_333, 12),
+            RefNo::new(7_333, 1),
+            "MANU",
+            vec![decoded("RAWREF", DescriptorValue::RefNo(RefNo::new(0, 0)))],
+        );
+        let converted_null_scalar =
+            to_named_attmap(&null_scalar_rawref).expect("null scalar RAWREF converts");
+        assert!(!converted_null_scalar.map.map.contains_key("RAWREF"));
+        assert_eq!(converted_null_scalar.unset, vec!["RAWREF".to_string()]);
+        assert!(converted_null_scalar.view_divergence.is_empty());
+
+        let live_scalar_rawref = extraction_for(
+            RefNo::new(7_333, 13),
+            RefNo::new(7_333, 1),
+            "MANU",
+            vec![decoded("RAWREF", DescriptorValue::RefNo(RefNo::new(100, 1)))],
+        );
+        let converted_live_scalar =
+            to_named_attmap(&live_scalar_rawref).expect("live scalar RAWREF converts");
+        assert_eq!(
+            converted_live_scalar.map.get_val("RAWREF"),
+            Some(&NamedAttrValue::RefU64Type(refu64(RefNo::new(100, 1))))
+        );
+        assert!(converted_live_scalar.unset.is_empty());
+        assert_eq!(converted_live_scalar.view_divergence.len(), 1);
+        assert_eq!(converted_live_scalar.view_divergence[0].found, "RefNo");
+        assert_eq!(converted_live_scalar.view_divergence[0].declared, "RefU64Array");
+    }
+
+    #[test]
     fn a_word_declaration_over_raw_words_is_a_view_divergence_not_a_conflict() {
         let value = DescriptorValue::RawWords(vec![0x0102_0304, 0x0506_0708]);
-        let (map, out) = convert(decoded("TYPEX", value), AttrVal::WordType(String::new()));
+        let (map, out) = convert(decoded("TYPEX", value), AttrSemanticType::Word);
         assert_eq!(
             map.get("TYPEX"),
             Some(&NamedAttrValue::IntArrayType(vec![0x0102_0304_u32 as i32, 0x0506_0708_u32 as i32,]))
@@ -522,7 +570,7 @@ mod tests {
     fn an_array_declaration_still_keeps_every_slot() {
         let value = DescriptorValue::RefNoArray(vec![RefNo::new(0, 0), RefNo::new(7_333, 9)]);
         assert_eq!(
-            coerce(&value, &AttrVal::RefU64Array(Default::default())),
+            coerce(&value, AttrSemanticType::ElementArray),
             Some(NamedAttrValue::RefU64Array(vec![
                 RefnoEnum::from(refu64(RefNo::new(0, 0))),
                 RefnoEnum::from(refu64(RefNo::new(7_333, 9))),
@@ -534,8 +582,146 @@ mod tests {
     fn an_integer_under_a_word_schema_is_dehashed() {
         let hash = e3d_attlib::db1_hash("FLOW");
         assert_eq!(
-            coerce(&DescriptorValue::Int(hash as i32), &AttrVal::WordType(String::new())),
+            coerce(&DescriptorValue::Int(hash as i32), AttrSemanticType::Word),
             Some(NamedAttrValue::WordType("FLOW".to_string()))
         );
+    }
+
+    fn extraction_for(
+        refno: RefNo,
+        owner: RefNo,
+        noun: &str,
+        attributes: Vec<ExtractedAttribute>,
+    ) -> ElementExtraction {
+        let noun_hash = e3d_attlib::db1_hash(noun);
+        let template = e3d_io::record::template::NounTemplate::new(noun_hash);
+        let parsed = e3d_io::record::element::ParsedElement {
+            impl_len_words: 11,
+            refno,
+            noun_hash,
+            owner,
+            prefix_offset: 0,
+            implicit_data: Vec::new(),
+            members: Vec::new(),
+            explicit_attributes: Vec::new(),
+            record_end: 0,
+            total_size: 0,
+            text_format: e3d_io::record::text::TextFormat::Utf8,
+        };
+        let attlib = e3d_attlib::AttlibData {
+            attributes: Vec::new(),
+            atgtix_entries: Vec::new(),
+            name_map: Default::default(),
+            noun_attr_map: Default::default(),
+            noun_attr_entries: Vec::new(),
+            attr_defs: Vec::new(),
+            attr_def_map: Default::default(),
+            attr_semantics: Default::default(),
+            catalogue_value_lists: Vec::new(),
+        };
+        let mut extraction = e3d_io::engine::extract_parsed_element_with_descriptors(
+            refno,
+            &parsed,
+            &attlib,
+            &template,
+        )
+        .expect("extract synthetic element");
+        extraction.attributes = attributes;
+        extraction
+    }
+
+    #[test]
+    fn zero_attribute_descriptor_noun_such_as_taba_converts_cleanly() {
+        let extraction = extraction_for(RefNo::new(15_198, 3), RefNo::new(15_198, 1), "TABA", Vec::new());
+        let converted = to_named_attmap(&extraction).expect("zero-attr TABA should convert");
+        assert_eq!(converted.map.get_type_str(), "TABA");
+        assert_eq!(converted.map.get_refno(), Some(RefnoEnum::from(RefU64::from_two_nums(15_198, 3))));
+        assert!(converted.shape_conflicts.is_empty());
+    }
+
+    #[test]
+    fn e3d210_noun_with_known_and_unknown_attributes_converts_without_noun_table() {
+        let extraction = extraction_for(
+            RefNo::new(9001, 10),
+            RefNo::new(9001, 1),
+            "AUXFN",
+            vec![
+                decoded("POS", DescriptorValue::RealArray(vec![1.0, 2.0, 3.0])),
+                decoded("NAME", DescriptorValue::Text("/AUXFN1".to_string())),
+                decoded("ZMYUNKN", DescriptorValue::Int(42)),
+            ],
+        );
+        let converted = to_named_attmap(&extraction).expect("E3D 2.1 AUXFN should convert");
+        assert_eq!(converted.map.get_vec3("POS"), Some(Vec3::new(1.0, 2.0, 3.0)));
+        assert_eq!(converted.map.get_str("NAME"), Some("/AUXFN1"));
+        assert_eq!(converted.map.get_val("ZMYUNKN"), Some(&NamedAttrValue::IntegerType(42)));
+        assert_eq!(converted.outside_schema, vec!["ZMYUNKN".to_string()]);
+    }
+
+    #[test]
+    fn semantic_categories_convert_faithfully_against_attlib() {
+        let mut align_attr = decoded("ALIGN", DescriptorValue::Int(e3d_attlib::db1_hash("VERT") as i32));
+        align_attr.semantics = attr_types::lookup_attr_semantics("ALIGN");
+        let align_fallback_attr = decoded("ALIGN", DescriptorValue::Int(e3d_attlib::db1_hash("HORI") as i32));
+
+        let extraction = extraction_for(
+            RefNo::new(8001, 20),
+            RefNo::new(8001, 1),
+            "PIPE",
+            vec![
+                decoded("POS", DescriptorValue::RealArray(vec![1.0, 2.0, 3.0])),
+                decoded("ORI", DescriptorValue::RealArray(vec![0.0, 90.0, 0.0])),
+                decoded("HDIR", DescriptorValue::RealArray(vec![0.0, 0.0, 1.0])),
+                decoded("SIF", DescriptorValue::RealArray(vec![1.0, 1.5, 2.0])),
+                decoded("DPOS", DescriptorValue::RealArray(vec![10.0, 20.0])),
+                decoded("ODFLT", DescriptorValue::RealArray(vec![1.0; 9])),
+                decoded("PURP", DescriptorValue::Int(e3d_attlib::db1_hash("PIPE") as i32)),
+                decoded("JUSL", DescriptorValue::Int(e3d_attlib::db1_hash("CENT") as i32)),
+                decoded("DTYP", DescriptorValue::Word { raw: 0, text: Some("FLAN".to_string()) }),
+                align_attr,
+                decoded("PXBS", DescriptorValue::Real(11.5)),
+                decoded("CACHID", DescriptorValue::Int(7)),
+                decoded("CRCY", DescriptorValue::Int(2)),
+                decoded("CRFA", DescriptorValue::RefNoArray(vec![RefNo::new(8001, 30)])),
+            ],
+        );
+        let converted = to_named_attmap(&extraction).expect("semantic categories should convert");
+        assert_eq!(converted.map.get_vec3("POS"), Some(Vec3::new(1.0, 2.0, 3.0)));
+        assert_eq!(converted.map.get_vec3("ORI"), Some(Vec3::new(0.0, 90.0, 0.0)));
+        assert_eq!(converted.map.get_vec3("HDIR"), Some(Vec3::new(0.0, 0.0, 1.0)));
+        assert_eq!(converted.map.get_val("SIF"), Some(&NamedAttrValue::F32VecType(vec![1.0, 1.5, 2.0])));
+        assert_eq!(converted.map.get_val("DPOS"), Some(&NamedAttrValue::F32VecType(vec![10.0, 20.0])));
+        assert_eq!(converted.map.get_val("ODFLT"), Some(&NamedAttrValue::F32VecType(vec![1.0; 9])));
+        assert_eq!(converted.map.get_val("PURP"), Some(&NamedAttrValue::WordType("PIPE".to_string())));
+        assert_eq!(converted.map.get_val("JUSL"), Some(&NamedAttrValue::WordType("CENT".to_string())));
+        assert_eq!(converted.map.get_val("DTYP"), Some(&NamedAttrValue::WordType("FLAN".to_string())));
+        assert_eq!(converted.map.get_str("ALIGN"), Some("VERT"));
+        assert_eq!(converted.map.get_val("PXBS"), Some(&NamedAttrValue::F32Type(11.5)));
+        assert_eq!(converted.map.get_val("CACHID"), Some(&NamedAttrValue::IntegerType(7)));
+        assert_eq!(converted.map.get_val("CRCY"), Some(&NamedAttrValue::IntegerType(2)));
+        assert_eq!(
+            converted.map.get_val("CRFA"),
+            Some(&NamedAttrValue::RefU64Array(vec![RefnoEnum::from(refu64(RefNo::new(8001, 30)))]))
+        );
+        assert!(converted.shape_conflicts.is_empty());
+        assert!(converted.outside_schema.is_empty());
+        assert_eq!(converted.view_divergence.len(), 1);
+        assert_eq!(converted.view_divergence[0].name, "ODFLT");
+        assert_eq!(converted.view_divergence[0].found, "RealArray[9]");
+        assert_eq!(converted.view_divergence[0].declared, "Vec3Type");
+
+        let fallback_ext = extraction_for(
+            RefNo::new(8001, 21),
+            RefNo::new(8001, 1),
+            "PIPE",
+            vec![align_fallback_attr, decoded("BDIA", DescriptorValue::Int(42))],
+        );
+        let converted_fallback = to_named_attmap(&fallback_ext).expect("ALIGN fallback and BDIA should convert");
+        assert_eq!(converted_fallback.map.get_str("ALIGN"), Some("HORI"));
+        assert_eq!(converted_fallback.map.get_val("BDIA"), Some(&NamedAttrValue::IntegerType(42)));
+        assert_eq!(converted_fallback.view_divergence.len(), 1);
+        assert_eq!(converted_fallback.view_divergence[0].name, "BDIA");
+        assert_eq!(converted_fallback.view_divergence[0].found, "Int");
+        assert_eq!(converted_fallback.view_divergence[0].declared, "StringType");
     }
 }

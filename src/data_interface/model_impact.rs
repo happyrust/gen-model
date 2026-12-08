@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
-use aios_core::pdms_types::{DbAttributeType, TOTAL_LOOP_NOUN_NAMES, TOTAL_VERT_NOUN_NAMES};
+use aios_core::pdms_types::{TOTAL_LOOP_NOUN_NAMES, TOTAL_VERT_NOUN_NAMES};
 use aios_core::{NamedAttrValue, RefU64Vec, RefnoEnum};
 pub use e3d_model::increment::NoModelTier;
 use serde::Deserialize;
@@ -225,7 +225,7 @@ pub fn classify_attribute_effect(raw_name: &str) -> AttributeEffect {
 }
 
 /// 带 att_meta 提示的效果分类（A2 · ELEMENT 自动级联）。
-/// `is_reference` 由调用方从 schema（`all_attr_info.json` 的 `att_type`）提供；名字已命中
+/// `is_reference` 由调用方从 `aios_e3d_record::attr_types` 提供；仅当 `classify_attribute_effect` 返回 `Unknown` 时归入 `DependencyCascade`。
 pub fn classify_attribute_effect_with_meta(raw_name: &str, is_reference: bool) -> AttributeEffect {
     let base = classify_attribute_effect(raw_name);
     if is_reference && matches!(base, AttributeEffect::Unknown) {
@@ -235,27 +235,9 @@ pub fn classify_attribute_effect_with_meta(raw_name: &str, is_reference: bool) -
     }
 }
 
-/// 引用类型（`att_type == ELEMENT`）属性名集合——从默认 schema(`all_attr_info`) 聚合、
-static REFERENCE_ATTR_NAMES: OnceLock<HashSet<String>> = OnceLock::new();
-
-fn reference_attr_names() -> &'static HashSet<String> {
-    REFERENCE_ATTR_NAMES.get_or_init(|| {
-        let mut set = HashSet::new();
-        let info = aios_core::get_default_pdms_db_info();
-        for noun in info.named_attr_info_map.iter() {
-            for ai in noun.value().iter() {
-                if matches!(ai.att_type, DbAttributeType::ELEMENT) {
-                    set.insert(ai.name.trim().to_ascii_uppercase());
-                }
-            }
-        }
-        set
-    })
-}
-
-/// 某属性名是否为**引用类型**（schema `att_type == ELEMENT`）——A2 ELEMENT 自动级联的数据源。
+/// 某属性名是否为**引用类型**（`attlib.dat` 中的 `ELEMENT` / `ELEMENT_ARRAY`）——A2 ELEMENT 自动级联的数据源。
 pub fn attribute_is_reference(raw_name: &str) -> bool {
-    reference_attr_names().contains(&normalize_attribute_name(raw_name))
+    aios_e3d_record::attr_types::is_reference_attr(&normalize_attribute_name(raw_name))
 }
 
 /// 三态分类（向后兼容）：由细粒度效果归约——DataOnly→KnownNeutral、Unknown→Unknown、其余→AffectsModel。
@@ -1519,19 +1501,12 @@ mod tests {
         }
     }
 
-    /// 独立数据源：运行库属性 schema（`all_attr_info.json` 经 `aios_core` 载入）。
     fn runtime_attribute_names() -> BTreeSet<String> {
-        let info = aios_core::get_default_pdms_db_info();
-        let mut names = BTreeSet::new();
-        for noun in info.named_attr_info_map.iter() {
-            for ai in noun.value().iter() {
-                let name = ai.name.trim().to_ascii_uppercase();
-                if !name.is_empty() {
-                    names.insert(name);
-                }
-            }
-        }
-        names
+        aios_e3d_record::attr_types::all_attr_types()
+            .keys()
+            .map(|name| name.trim().to_ascii_uppercase())
+            .filter(|name| !name.is_empty())
+            .collect()
     }
 
     /// （见 [`raw_dchc_code`] / `dchc_change_classes.json`）。快照入库后本函数
@@ -1574,16 +1549,14 @@ mod tests {
             unmatched(DATA_ONLY_ATTR_NAMES)
         );
         assert_eq!(unmatched(STRUCTURAL_ATTR_NAMES), "CHILDREN, LEVEL, NOUN");
-        // 目录/连接类短名：字典有名（如 ADIR/CONN/SPREF），descriptor 表仍未含属主，
         assert_eq!(
             unmatched(DEPENDENCY_CASCADE_ATTR_NAMES),
-            "ADIR, CONN, DDANGLE, DDHEIGHT, DDRADIUS, GMREF, \
-             IPARAM, LDIR, PVER, RDIR, SPREF"
+            "CONN, DDANGLE, DDHEIGHT, DDRADIUS, GMREF, \
+             IPARAM, PVER, RDIR, SPREF"
         );
 
-        // （ABOR/ANGF/PARAM/…），钉住总数防再混入。
         let direct = unmatched(DIRECT_GEOMETRY_ATTR_NAMES);
-        assert_eq!(direct.split(", ").count(), 37, "DIRECT_GEOMETRY 对不上 schema 的条目数漂移：{direct}");
+        assert_eq!(direct.split(", ").count(), 30, "DIRECT_GEOMETRY 对不上 attlib 语义表的条目数漂移：{direct}");
         for noun_name in ["POHE", "POLYHE", "SEXT", "SPVE", "SCTN", "STWALL"] {
             assert!(!direct.contains(noun_name), "{noun_name} 是 noun 名死分支，2026-07-26 已从清单移除，不应回流");
         }
@@ -1684,7 +1657,7 @@ mod tests {
                 "{name}: 带 / 不带 meta 的分类必须同答"
             );
         }
-        assert_eq!(table.dependency_cascade.len(), 22);
+        assert_eq!(table.dependency_cascade.len(), 23);
         for name in ["STAREF", "ENDREF", "JOIS", "JOIE", "CFRA", "PFRE"] {
             assert!(
                 table.dependency_cascade.iter().any(|n| n == name),
@@ -1743,31 +1716,29 @@ mod tests {
         let Some(dchc) = dictionary_change_classes() else {
             return; // 未导出字典的环境软跳过
         };
-        let info = aios_core::get_default_pdms_db_info();
-        let mut pairs = 0usize;
+        let attrs = aios_e3d_record::attr_types::all_attr_types();
+        let mut total = 0usize;
         let mut compared = 0usize;
-        for noun in info.named_attr_info_map.iter() {
-            for attr in noun.value().iter() {
-                let name = attr.name.trim().to_ascii_uppercase();
-                if name.is_empty() {
-                    continue;
-                }
-                pairs += 1;
-                let Some(code) = dchc.get(&name) else {
-                    continue;
-                };
-                compared += 1;
-                let effect = classify_attribute_effect_with_meta(&name, attribute_is_reference(&name));
-                if *code != 0 {
-                    assert_ne!(effect, AttributeEffect::DataOnly, "{}.{name}: DCHC={code} 不能被完全跳过", noun.key());
-                }
-                if effect == AttributeEffect::TransformOnly {
-                    assert_eq!(*code, 3, "{}.{name}: 只有 DCHC=3 才能走纯位姿便宜路径", noun.key());
-                }
+        for name in attrs.keys() {
+            let name = name.trim().to_ascii_uppercase();
+            if name.is_empty() {
+                continue;
+            }
+            total += 1;
+            let Some(code) = dchc.get(&name) else {
+                continue;
+            };
+            compared += 1;
+            let effect = classify_attribute_effect_with_meta(&name, attribute_is_reference(&name));
+            if *code != 0 {
+                assert_ne!(effect, AttributeEffect::DataOnly, "{name}: DCHC={code} 不能被完全跳过");
+            }
+            if effect == AttributeEffect::TransformOnly {
+                assert_eq!(*code, 3, "{name}: 只有 DCHC=3 才能走纯位姿便宜路径");
             }
         }
-        assert!(pairs > 6_000, "运行时 noun/attribute 对过少: {pairs}");
-        assert!(compared > 5_000, "与活字典 DCHC 可比的 noun/attribute 对过少: {compared}/{pairs}");
+        assert!(total > 4_000, "运行时 attribute 数过少: {total}");
+        assert!(compared > 3_500, "与活字典 DCHC 可比的 attribute 数过少: {compared}/{total}");
     }
 
     #[test]
@@ -2463,24 +2434,20 @@ mod tests {
 
     #[test]
     fn att_meta_all_attributes_classify_and_references_affect_model() {
-        let info = aios_core::get_default_pdms_db_info();
+        let attrs = aios_e3d_record::attr_types::all_attr_types();
         let mut total = 0usize;
         let mut refs = 0usize;
-        for noun in info.named_attr_info_map.iter() {
-            for kv in noun.value().iter() {
-                let a = kv.value();
-                let name = a.name.as_str();
-                if name.is_empty() {
-                    continue;
-                }
-                let is_ref = attribute_is_reference(name);
-                let eff = classify_attribute_effect_with_meta(name, is_ref);
-                total += 1;
-                if is_ref {
-                    refs += 1;
-                    assert_ne!(eff, AttributeEffect::Unknown, "引用属性 {name} 仍 Unknown");
-                    assert!(eff.affects_model(), "引用属性 {name} 不影响模型: {eff:?}");
-                }
+        for name in attrs.keys() {
+            if name.is_empty() {
+                continue;
+            }
+            let is_ref = attribute_is_reference(name);
+            let eff = classify_attribute_effect_with_meta(name, is_ref);
+            total += 1;
+            if is_ref {
+                refs += 1;
+                assert_ne!(eff, AttributeEffect::Unknown, "引用属性 {name} 仍 Unknown");
+                assert!(eff.affects_model(), "引用属性 {name} 不影响模型: {eff:?}");
             }
         }
         assert!(total > 100, "att_meta 属性过少: {total}");

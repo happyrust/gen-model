@@ -21,8 +21,8 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(90);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
 /// 传一块的写/读超时（最大 8 MiB，慢链路上放宽）。
 const CHUNK_IO_TIMEOUT: Duration = Duration::from_secs(180);
-/// 应用一台最多等多久（停 + 换 + 起 + 检查）。
-const APPLY_TIMEOUT: Duration = Duration::from_secs(900);
+/// 应用一台最多等多久（停 + 换 + 起 + 检查，另叠加 wait_idle_secs）。
+const APPLY_TIMEOUT: Duration = Duration::from_secs(2400);
 /// 初始块大小 1 MiB、最小退让 256 KiB。
 const INITIAL_CHUNK_BYTES: u64 = 1024 * 1024;
 const MIN_CHUNK_BYTES: u64 = 256 * 1024;
@@ -1175,8 +1175,13 @@ fn submit_signed_job(t: &Target, req: &proto::JobRequest) -> Result<proto::JobAc
     }
 }
 
-fn poll_upgrade_job(t: &Target, job_id: u64, mut on_step: impl FnMut(&str)) -> Applied {
-    let deadline = Instant::now() + APPLY_TIMEOUT;
+fn apply_poll_timeout(wait_idle_secs: u32) -> Duration {
+    APPLY_TIMEOUT.saturating_add(Duration::from_secs(u64::from(wait_idle_secs)))
+}
+
+fn poll_upgrade_job(t: &Target, job_id: u64, wait_idle_secs: u32, mut on_step: impl FnMut(&str)) -> Applied {
+    let timeout = apply_poll_timeout(wait_idle_secs);
+    let deadline = Instant::now() + timeout;
     loop {
         let detail: proto::JobDetail = match get_json(t, &format!("/v1/jobs/{job_id}")) {
             Ok(d) => d,
@@ -1202,7 +1207,7 @@ fn poll_upgrade_job(t: &Target, job_id: u64, mut on_step: impl FnMut(&str)) -> A
             return Applied { name: t.name.clone(), outcome, report, skipped: false, agent_note: None };
         }
         if Instant::now() >= deadline {
-            return Applied { name: t.name.clone(), outcome: format!("{} 秒内没做完", APPLY_TIMEOUT.as_secs()), report: None, skipped: false, agent_note: None };
+            return Applied { name: t.name.clone(), outcome: format!("{} 秒内没做完", timeout.as_secs()), report: None, skipped: false, agent_note: None };
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -1228,7 +1233,7 @@ pub fn apply(t: &Target, session: &str, opts: &ApplyOptions, mut on_step: impl F
         Err(e) => return Applied { name: t.name.clone(), outcome: e, report: None, skipped: true, agent_note: None },
     };
     on_step("已下任务，等它做完");
-    poll_upgrade_job(t, accepted.job_id, on_step)
+    poll_upgrade_job(t, accepted.job_id, opts.wait_idle_secs, on_step)
 }
 
 /// 触发回滚任务（`JobKindName::Rollback`）并等它结束。
@@ -1251,7 +1256,7 @@ pub fn rollback(t: &Target, wait_idle_secs: u32, mut on_step: impl FnMut(&str)) 
         Err(e) => return Applied { name: t.name.clone(), outcome: e, report: None, skipped: true, agent_note: None },
     };
     on_step("已下回滚任务，等它恢复");
-    poll_upgrade_job(t, accepted.job_id, on_step)
+    poll_upgrade_job(t, accepted.job_id, wait_idle_secs, on_step)
 }
 
 /// 下 `upgrade_agent` 任务：代理自更新时可能重启并短暂失联，之后等 `/v1/ping` 回来并查结果。
@@ -2566,5 +2571,11 @@ mod tests {
         let auth = h.iter().find(|(k, _)| *k == "Authorization").unwrap();
         assert_eq!(auth.1, "Bearer secret-token");
         assert!(h.iter().any(|(k, _)| *k == proto::HEADER_CLIENT));
+    }
+
+    #[test]
+    fn apply_poll_timeout_adds_wait_idle_budget() {
+        assert_eq!(apply_poll_timeout(0), Duration::from_secs(2400));
+        assert_eq!(apply_poll_timeout(300), Duration::from_secs(2700));
     }
 }

@@ -37,7 +37,7 @@ pub const BACKGROUND_EVERY: Duration = Duration::from_secs(5);
 /// 切换服务器时每个日志来源补多少行。
 pub const LOG_BACKFILL: u64 = 800;
 /// 「等待」超过这么久算琥珀（同 `state::WAIT_LONG`）。
-pub const WAIT_LONG: Duration = Duration::from_secs(180);
+pub const WAIT_LONG: Duration = Duration::from_secs(600);
 
 pub const LIST_W: f32 = 220.0;
 pub const RAIL_W: f32 = 56.0;
@@ -1772,12 +1772,12 @@ mod tests {
         let mut stopping = healthy();
         stopping.job = Some(JobLite { label: "全部停止".into(), lifecycle: true, stopping: true });
         assert_eq!(health(Link::Online, Some(&stopping), &[]), Health::Stopping);
-        // 等待：180 秒内不算问题，超过算琥珀
+        // 等待：600 秒内不算问题，超过算琥珀
         let mut waiting = healthy();
         waiting.services[Svc::RsServer.index()] = Some(SvcLite { state: SvcState::Waiting, reason: ReasonCode::WaitingStorageVersion, pid: Some(0) });
         let since = [None, None, Some(t0), None];
-        assert!(issues(&waiting, &since, t0 + secs(170)).is_empty());
-        let late = issues(&waiting, &since, t0 + secs(181));
+        assert!(issues(&waiting, &since, t0 + secs(590)).is_empty());
+        let late = issues(&waiting, &since, t0 + secs(601));
         assert_eq!((late[0].level, late[0].text.as_str()), (Level::Amber, "rs-server 等待 · 等库版本"));
         assert_eq!(health(Link::Online, Some(&waiting), &late), Health::Warn);
         // 琥珀的磁盘只标在磁贴上，不改结论；红线以下才算异常

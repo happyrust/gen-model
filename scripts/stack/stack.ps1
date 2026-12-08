@@ -548,11 +548,11 @@ function Get-StackConfig([string]$Path) {
         }
         Timeouts = @{
             DatabaseSec = [int](Get-Opt $timeouts 'database_sec' 30)
-            BackendSec = [int](Get-Opt $timeouts 'backend_sec' 180)
+            BackendSec = [int](Get-Opt $timeouts 'backend_sec' 300)
             # 后端起好之后，等必备数据（SYST 等）入库出结论最多等多久；到点还在入库，按没有全部入库报。
-            EssentialSec = [int](Get-Opt $timeouts 'essential_sec' 300)
-            RsServerSec = [int](Get-Opt $timeouts 'rs_server_sec' 120)
-            StorageVersionSec = [int](Get-Opt $timeouts 'storage_version_sec' 180)
+            EssentialSec = [int](Get-Opt $timeouts 'essential_sec' 600)
+            RsServerSec = [int](Get-Opt $timeouts 'rs_server_sec' 180)
+            StorageVersionSec = [int](Get-Opt $timeouts 'storage_version_sec' 600)
             FrontendSec = [int](Get-Opt $timeouts 'frontend_sec' 90)
             InitSec = [int](Get-Opt $timeouts 'init_sec' 600)
             # down 请一个服务自己退出之后，最多等它多久；等不到就直接结束。
@@ -2845,7 +2845,7 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
     if ($Sv.Kind -eq 'starting') {
         Say '  这是哪种情况：库是新的，还没有版本记录；后端的启动还没做完——做完的时候它自己会写上（样例工程十来秒，大的工程要久一些）。' $c
         Say '  下一步：过一会儿再运行 stack up（双击「开始」），它只把 rs-server 补起来，别的服务不动。' $c
-        Say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 storage_version_sec = 600，让它多等一会儿。' $c
+        Say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 storage_version_sec = 1200，让它多等一会儿。' $c
         return
     }
     if ($Sv.Kind -eq 'room-loading') {
@@ -3079,7 +3079,7 @@ function Show-EssentialData($Cfg, $Ed) {
         Say '  下一步：其余服务与后续部署照常进行；修好原因后可在部署面板的「项目管理」页点「重新初始化」，或者 stack down 再 stack up。' 'Yellow'
     } elseif ($Ed.Kind -eq 'loading') {
         Say '  下一步：它还在入库，没有被打断。过一会儿运行 stack status 或 stack smoke 再看。' 'Yellow'
-        Say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 essential_sec = 900，让入口多等一会儿。' 'Yellow'
+        Say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 essential_sec = 1200，让入口多等一会儿。' 'Yellow'
     } else {
         Say '  下一步：运行 stack status 看后端是不是正常；正常之后运行 stack smoke，第 0 层会再核对这一项。' 'Yellow'
     }
@@ -4186,6 +4186,8 @@ function Wait-StorageVersion($Cfg, $State) {
     $started = Get-Date
     $deadline = $started.AddSeconds($Cfg.Timeouts.StorageVersionSec)
     $said = $false
+    $lastProgressAt = $started
+    $lastText = ''
     $settled = 0
     $lastKind = ''
     while ($true) {
@@ -4204,7 +4206,16 @@ function Wait-StorageVersion($Cfg, $State) {
             $settled = 0
         }
         if ((Get-Date) -ge $deadline) { return $sv }
-        if (-not $said) { Say "  等后端的库版本一致再起 rs-server（现在：$($sv.Text)；最多等 $($Cfg.Timeouts.StorageVersionSec) 秒）…"; $said = $true }
+        if (-not $said) {
+            Say "  等后端的库版本一致再起 rs-server（现在：$($sv.Text)；最多等 $($Cfg.Timeouts.StorageVersionSec) 秒）…"
+            $said = $true
+            $lastText = $sv.Text
+            $lastProgressAt = Get-Date
+        } elseif ($sv.Text -ne $lastText -or ((Get-Date) - $lastProgressAt).TotalSeconds -ge 30) {
+            Say "  仍在等后端的库版本一致（已等 $($sv.WaitedSec) / $($Cfg.Timeouts.StorageVersionSec) 秒；$($sv.Text)）…"
+            $lastText = $sv.Text
+            $lastProgressAt = Get-Date
+        }
         $guard = Test-Guards $Cfg $State
         if ($guard) { Stop-OnGuard $Cfg $guard }
         Start-Sleep -Seconds 1
@@ -5585,7 +5596,7 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
     stack.toml 里入口管的键后来又改了的话，它只提醒，不替你覆盖。
   · 后端启动时不自动初始化设计库（明确写进后端配置；后端代码自己的缺省是「自动」）。
     必备数据（SYST 等系统库、字典库）不归这个开关管：后端每次启动都把它们入到文件的最新会话，没有配置项能关。
-    入口在后端起好之后等它出结论，最多等 [timeouts] essential_sec 秒（缺省 300）：全部入库说一句；有库没入成、
+    入口在后端起好之后等它出结论，最多等 [timeouts] essential_sec 秒（缺省 600）：全部入库说一句；有库没入成、
     或到点还在入，说出是哪个库、为什么、下一步，其余服务照起，up 最后退出码 4。老一版的后端不报这一格，跳过。
   · 「核对」（RVM 比对）的产物目录明确写进后端配置（[rvm_check] work_dir），缺省是 data\rvm-check，
     不跟着后端程序的位置走——换一版程序之后，以前的产物在界面上照样下载得到。

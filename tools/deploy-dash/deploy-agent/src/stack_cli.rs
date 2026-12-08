@@ -17,6 +17,16 @@ use std::time::{Duration, Instant};
 use crate::token::decode_console;
 
 pub const DEFAULT_STACK_TIMEOUT: Duration = Duration::from_secs(300);
+pub const START_STACK_TIMEOUT: Duration = Duration::from_secs(900);
+pub const UP_STACK_TIMEOUT: Duration = Duration::from_secs(1860);
+
+fn timeout_for_args(args: &[&str]) -> Duration {
+    match args.first().copied() {
+        Some("up") => UP_STACK_TIMEOUT,
+        Some("start" | "restart") => START_STACK_TIMEOUT,
+        _ => DEFAULT_STACK_TIMEOUT,
+    }
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -117,7 +127,7 @@ impl BusyCheck {
 /// 每读到一行就交给 `on_line`（实时流式回调，加互斥保护）；超过缺省超时强杀并返回错误。
 /// 起不了 PowerShell 是 `Err`；脚本自己非 0 退出是 `Ok`（`code` 里带着）。
 pub fn run(root: &Path, args: &[&str], on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
-    run_with_timeout(root, args, DEFAULT_STACK_TIMEOUT, on_line)
+    run_with_timeout(root, args, timeout_for_args(args), on_line)
 }
 
 pub fn run_with_timeout(root: &Path, args: &[&str], timeout: Duration, mut on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
@@ -359,5 +369,16 @@ mod tests {
         assert!(err.contains("超时"), "{err}");
         assert!(t1.elapsed() < Duration::from_secs(5), "超时应很快强杀返回：{:?}", t1.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn up_gets_extended_timeout_while_short_commands_keep_default() {
+        assert_eq!(timeout_for_args(&["up", "-NoInit"]), UP_STACK_TIMEOUT);
+        assert_eq!(timeout_for_args(&["start", "rs_server"]), START_STACK_TIMEOUT);
+        assert_eq!(timeout_for_args(&["start", "backend"]), START_STACK_TIMEOUT);
+        assert_eq!(timeout_for_args(&["restart", "rs_server"]), START_STACK_TIMEOUT);
+        assert_eq!(timeout_for_args(&["status", "-Json"]), DEFAULT_STACK_TIMEOUT);
+        assert_eq!(timeout_for_args(&["stop", "rs_server"]), DEFAULT_STACK_TIMEOUT);
+        assert_eq!(timeout_for_args(&[]), DEFAULT_STACK_TIMEOUT);
     }
 }

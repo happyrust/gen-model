@@ -3,7 +3,7 @@
 状态：草稿（待评审）
 日期：2026-10-19
 后端：`docs/specs/pipe-modeling.md`（pipe-model crate 服务 API，本 spec 只消费该接口）
-视觉契约：`E:\reverse\e3d\docs\2026-10-15_e3d-pipe-modeling.pen`（仓外逆向库；15 屏 + 四区网格 + 图例，导出图在其 `docs/shots/`）
+视觉契约：`E:\reverse\e3d\docs\2026-12-04_pipe-modeling-solidcraft.pen`（仓外逆向库；SolidCraft 风格重绘，默认亮色，含 15 屏、组件库和图例，导出图在其 `docs/shots-solidcraft/`）。E3D 对照基线：`E:\reverse\e3d\docs\2026-10-15_e3d-pipe-modeling.pen`（导出图在其 `docs/shots/`），用于核对字段和交互语义。
 行为依据：`docs/evidence/2026-10-15-e3d-pipe-modeling-ui-behavior.md`（本仓快照）§16 交互机制、§17 子界面/操作步骤、§18 数据对象契约、§19 属性总表
 实现仓库：OpenCADStudio（本文件只定义需求与接缝，不规定其内部模块划分）
 
@@ -113,7 +113,7 @@ UI 对服务返回的要求已由后端 spec 保证：每个操作返回 `Mutati
 8. **子表单协议**：E3D 的全局单例+直写成员传参（`!!pipeTappings.branchInsert` 等）在本前端改为**显式参数 props**；弹窗禁止自己写库，提交回宿主面板的 UNDOABLE 批（pfModifyWelds 模式）。
 9. **属性 chip 标注**：画布每个字段右侧的属性 chip（HBOR/HCON/SPCO/PPCUTL…）保留为开发版式常驻 hint——UI 即"字段→属性映射表"，评审与逆向对照都靠它。
 10. **命名/命令回显**：底部命令行区显示后端等价命令序列（服务返回 `display_commands` 时原样渲染）；行尾 `|` 光标提示"只读回显"，直到命令解析功能立项。
-11. **画布即契约**：15 屏是验收图——屏间距/分组/入口标注/图例色板是最终版式基准；实现时截图比对，不因技术栈改布局。
+11. **画布即契约**：新画布的 15 屏是验收图。屏间距、分组、组件状态和图例色板是最终版式基准，实现时按截图比对，不因技术栈改布局。新画布相对 E3D 对照基线有四处版式变化：Ribbon 改为工作区切换器加页签，子表单改为右停靠任务对话框，底部命令行改为命令搜索加操作记录，表格多的屏改为底部数据面板。字段和交互语义仍以 E3D 对照基线和本 spec 的 User Story 为准。
 
 ## Testing Decisions
 
@@ -144,5 +144,5 @@ UI 对服务返回的要求已由后端 spec 保证：每个操作返回 `Mutati
 
 - E3D 在拾取、连接、规格选择的"静默容错"点已在逆向文档逐行标注；UI 侧全部转为消息/提示条目，不吞。
 - `feedback`/`branConnect`/`setTask` 等字符串回调在 E3D 是运行时绑定，本前端用显式回调类型替代，避免字符串求值。
-- 画布 `.pen` 与截图在仓外逆向库（`E:\reverse\e3d\docs\` + `docs/shots/`），评审时以导出图为标准；脚本 `tools/pen-01…17.js` 可重放。
+- 新画布与截图在仓外逆向库（`E:\reverse\e3d\docs\` 和 `docs/shots-solidcraft/`），评审时以导出图为标准。绘制脚本 `tools/pen-sc/s01` 到 `s13` 按批次存放，经 `tools/pen-sc/pen-mcp.mjs` 调用 Pen 的 MCP 服务端执行；后一批依赖前一批创建的节点 id，需在同一文件上按顺序执行。旧画布脚本 `tools/pen-01…17.js` 保留。
 - 与后端 spec 的对应：本 spec 每条 User Story 都有后端 Story 编号锚点（A/B/C/D/E/F/G/H/I/J/K 分组相同）；评审时按组逐行核对接口参数是否足够 UI 还原。
