@@ -26,6 +26,7 @@ pub mod sweep_log;
 
 pub mod increment_pipeline;
 #[cfg(test)]
+#[path = "tests/issue10_direct_add_node.rs"]
 mod issue10_direct_add_node;
 
 pub mod window_repair;
@@ -138,7 +139,9 @@ pub mod db_tree;
 /// SCOSEL 规则编解码与纯函数求值器（M1）：只回答「这条规则命中了哪些元素」，不碰 store、不碰文件。
 
 /// Core3D 粒度/去重规则的可执行参考模型。**不在生产路径上**——它是给
-pub mod core3d_reference;
+#[cfg(test)]
+#[path = "tests/core3d_reference.rs"]
+mod core3d_reference;
 
 
 
@@ -184,14 +187,21 @@ pub mod batch_failure_log;
 
 
 /// 持久层逐表对拍与「mem:// 实例 + 生产 schema」的中性载体（与暂存无关，P3 不删）。
-pub mod table_parity;
+#[cfg(test)]
+#[path = "tests/table_parity.rs"]
+pub(crate) mod table_parity;
+
+/// 生产 schema 的安装口（启动序列同一套 DEFINE）：探针与上面那个测试载体共用。
+pub mod schema_install;
 
 /// 直写版崩溃重放对拍（ADR-056 实施约束 3 / spec 035 T171）：窗口语句批中途中止 →
 #[cfg(test)]
+#[path = "tests/direct_window_replay_parity.rs"]
 mod direct_window_replay_parity;
 
 /// 删除投影的现行契约：统一删除入口接手前后都要成立。
 #[cfg(test)]
+#[path = "tests/projection_removal_contract.rs"]
 mod projection_removal_contract;
 
 /// 写语句的校验和估行。原来是 `staging/replay_safe.rs`，暂存窗口退役后搬出来。

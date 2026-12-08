@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
 
     aios_database::attach_store_connected().await?;
     // 与 `run_cli` 的 schema 段同一套 DEFINE（函数 + 索引）：空店上没有它们，基线的计数与
-    aios_database::runtime_exec::table_parity::init_schema_on(&aios_core::SUL_DB).await?;
+    aios_database::runtime_exec::schema_install::init_schema_on(&aios_core::SUL_DB).await?;
     if with_model {
         // 模型面的谓词全靠 `idx_*_anc`；全新库上没人替它建。语句自带 `IF NOT EXISTS`。
         aios_core::SUL_DB.query(aios_database::fast_model::pdms_inst::INST_RELATE_INDEX_SQL).await?.check()?;

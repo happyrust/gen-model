@@ -362,7 +362,7 @@ async fn the_direct_window_lands_the_expected_shapes() {
 /// Compatibility renderer tests above remain separate from terminal production writes.
 #[test]
 fn production_persist_uses_the_shared_chunking() {
-    let source = include_str!("increment_pipeline.rs");
+    let source = include_str!("../increment_pipeline.rs");
     let body = source
         .split_once("async fn persist_latest_main_data(")
         .expect("persist_latest_main_data exists")
@@ -1552,8 +1552,8 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
     }
     // 源码本身也钉一遍：渲染器改了形状、测试没跟上时，这一句先红。
     let production = [
-        include_str!("../model_domain/increment_tail.rs"),
-        include_str!("../../crates/aios-increment/src/increment_tail.rs"),
+        include_str!("../../model_domain/increment_tail.rs"),
+        include_str!("../../../crates/aios-increment/src/increment_tail.rs"),
     ]
     .into_iter()
     .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))
