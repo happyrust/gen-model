@@ -9,13 +9,20 @@
 //! 也算不一致——那正是换过 vendor 却从没按新口径整库算过的库。开关 `model_rebuild_on_generator_change`（默认开）
 //! 关着时只点名不排工。落款读不到（库抖动）这一轮不按生成器排——不许一次读失败把每个库都排一遍。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
 
 use crate::store_ops::dbnum_state::{self, DbnumState};
-use crate::runtime_exec::startup_reconcile::StartupModelRecoveryPlan;
+use aios_increment::reconcile::StartupModelRecoveryPlan;
+
+pub(crate) async fn current_mdb_design_dbnums() -> anyhow::Result<BTreeSet<u32>> {
+    tokio::task::spawn_blocking(crate::fast_model::model_source::mdb_design_dbnums)
+        .await
+        .map_err(|error| anyhow::anyhow!("读取 MDB 成员的阻塞任务异常: {error}"))?
+        .map(|dbnums| dbnums.into_iter().collect())
+}
 
 /// 本进程的生成器指纹（`fast_model::generator_identity`）。
 pub fn current_generator() -> &'static str {
@@ -167,7 +174,7 @@ pub async fn reconcile_generator_now(
             return finish(receipt, started);
         }
     };
-    let design = match crate::runtime_exec::startup_reconcile::current_mdb_design_dbnums().await {
+    let design = match current_mdb_design_dbnums().await {
         Ok(set) => set,
         Err(error) => {
             println!(

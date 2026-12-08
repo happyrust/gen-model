@@ -134,12 +134,7 @@ use aios_increment::reconcile::{
     dbnums_retired_from_mdb, dbnums_without_model_watermark, retired_from_mdb_banner,
 };
 
-pub(crate) async fn current_mdb_design_dbnums() -> anyhow::Result<BTreeSet<u32>> {
-    tokio::task::spawn_blocking(crate::fast_model::model_source::mdb_design_dbnums)
-        .await
-        .map_err(|error| anyhow::anyhow!("读取 MDB 成员的阻塞任务异常: {error}"))?
-        .map(|dbnums| dbnums.into_iter().collect())
-}
+use super::generator_reconcile::current_mdb_design_dbnums;
 
 /// 启动复核为一个落后的库取右端时的三种结局（09-04 审核 #7）。
 enum StartupTargetLookup {

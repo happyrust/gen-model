@@ -234,6 +234,32 @@ pub use watch_helpers::{
 pub(crate) use watch_helpers::*;
 
 impl AiosDBManager {
+    /// 看门狗的失败必须向上传播（T903）：过去这里 `.unwrap()`，init 失败直接 panic，
+    /// 而 `async_watch` 静默返回 Ok 时又看不出任何异常。
+    pub async fn exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
+        crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
+        mgr.init_watcher().await?;
+        mgr.async_watch().await?;
+        Ok(())
+    }
+
+    pub async fn spawn_exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
+        let f = tokio::spawn(async move {
+            // 后台任务里 panic 只会毒死这一个 task 且往往无人查看，改为显式告警（T903）。
+            crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
+            if let Err(e) = mgr.init_watcher().await {
+                log::error!("init_watcher 失败，增量看门狗未启动: {e:?}");
+                eprintln!("init_watcher 失败，增量看门狗未启动: {e:?}");
+                return;
+            }
+            if let Err(e) = mgr.async_watch().await {
+                log::error!("async_watch 退出，增量看门狗已停止: {e:?}");
+                eprintln!("async_watch 退出，增量看门狗已停止: {e:?}");
+            }
+        });
+        Ok(f.await?)
+    }
+
     /// 这个项目里「能被摄入」的库目录，即监控目录中落在 `project_dir` 下的那些。
     /// 手动与自动两条触发路径喂的是同一个队列，因此必须共用同一份目录集合与同一个
     /// 监控目录是按项目收集的（每个项目取其 `*000` 库目录），所以按前缀过滤就能还原

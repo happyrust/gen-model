@@ -248,7 +248,7 @@ pub async fn prune_roots_stale_model_rows(
 /// 同上，但把 spatial epoch 的递增并进同一个事务——本块确实要从空间树上摘条目时用。
 /// `room_relate`——ADR-010 D4 修掉的缺陷借崩溃复活，而 `DeleteCleanup` 任务早已 done，
 fn render_room_membership_delete_transaction(pe_keys: &[String]) -> String {
-    crate::runtime_exec::increment_pipeline::wrap_in_transaction(&[
+    crate::e3d_direct::primitives::wrap_in_transaction(&[
         render_room_membership_delete(pe_keys),
         crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
     ])

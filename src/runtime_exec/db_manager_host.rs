@@ -71,33 +71,6 @@ impl AiosDBManager {
         Self::init_with_increment(&db_option, increment).await
     }
 
-    //初始化watcher
-    /// 看门狗的失败必须向上传播（T903）：过去这里 `.unwrap()`，init 失败直接 panic，
-    /// 而 `async_watch` 静默返回 Ok 时又看不出任何异常。
-    pub async fn exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
-        crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
-        mgr.init_watcher().await?;
-        mgr.async_watch().await?;
-        Ok(())
-    }
-
-    pub async fn spawn_exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
-        let f = tokio::spawn(async move {
-            // 后台任务里 panic 只会毒死这一个 task 且往往无人查看，改为显式告警（T903）。
-            crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
-            if let Err(e) = mgr.init_watcher().await {
-                log::error!("init_watcher 失败，增量看门狗未启动: {e:?}");
-                eprintln!("init_watcher 失败，增量看门狗未启动: {e:?}");
-                return;
-            }
-            if let Err(e) = mgr.async_watch().await {
-                log::error!("async_watch 退出，增量看门狗已停止: {e:?}");
-                eprintln!("async_watch 退出，增量看门狗已停止: {e:?}");
-            }
-        });
-        Ok(f.await?)
-    }
-
     ///快速获得table名称
     pub fn get_table_name(&self, refno: RefU64) -> String {
         CACHED_REFNO_BASIC_MAP
