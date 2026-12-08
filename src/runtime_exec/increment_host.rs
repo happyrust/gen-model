@@ -808,7 +808,7 @@ pub async fn run_stall_diagnostics(host: Arc<IncrementHost>) {
     );
     loop {
         interval.tick().await;
-        host.inspect_and_record_stalls(Path::new("logs"), (true, Some(0)));
+        host.inspect_and_record_stalls(Path::new("logs"), crate::runtime_exec::batch_worker::worker_liveness());
     }
 }
 
@@ -1224,5 +1224,24 @@ mod tests {
             absorbed_events.load(Ordering::Relaxed),
             started.elapsed().as_millis()
         );
+    }
+    /// 停滞看门狗每一拍都要问批处理工人此刻的死活。写死一个值，工人死了它也报活着，「工人不在」那一类停滞就再也报不出来
+    /// （拆 `data_interface` 的第一波把它写死成了 `(true, Some(0))`，2026-12-08 审核时发现）。
+    #[test]
+    fn the_stall_watchdog_asks_for_the_worker_liveness_on_every_tick() {
+        let source = include_str!("increment_host.rs");
+        let body = source
+            .split_once("pub async fn run_stall_diagnostics(")
+            .expect("watchdog loop")
+            .1
+            .split_once("\n}\n")
+            .expect("watchdog loop ends")
+            .0;
+        let tick = body.find("interval.tick().await;").expect("one tick per round");
+        let asked = body
+            .find("crate::runtime_exec::batch_worker::worker_liveness()")
+            .expect("the watchdog must read the live worker state, not a constant");
+        assert!(tick < asked, "asked inside the loop, after each tick: {body}");
+        assert!(!body.contains("(true, Some(0))"), "{body}");
     }
 }
