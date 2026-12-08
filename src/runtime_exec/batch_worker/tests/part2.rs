@@ -1594,13 +1594,14 @@ fn applied_window_sync_bounds_normalizes_initial_load_and_rejects_empty() {
 /// The dependency code (the CATA closure) reports through a sink that `e3d_direct::primitives`
 /// owns. Unregistered, the reports go nowhere and the stall clock of the task never restarts.
 #[test]
-fn the_data_task_scope_registers_the_dependency_progress_sink_first() {
+fn the_data_task_scope_registers_the_seams_of_the_lower_layers_first() {
     let source = include_str!("../runner.rs");
     let register = source
-        .find("register_dependency_progress_sink();")
-        .expect("run_one_batch registers the sink");
+        .find("register_task_seams();")
+        .expect("run_one_batch registers the seams");
     let scope = source.find("ACTIVE_DATA_TASK\n        .scope(").expect("the data task scope");
     assert!(register < scope, "the sink is registered before the task scope is entered");
-    register_dependency_progress_sink();
+    register_task_seams();
     assert!(crate::e3d_direct::primitives::dependency_progress_sink_registered());
+    assert!(crate::e3d_direct::primitives::active_source_token_registered());
 }

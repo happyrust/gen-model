@@ -506,7 +506,7 @@ pub(crate) async fn run_one_batch(
             consumed_handoff_generation: None,
         }
     } else {
-        super::register_dependency_progress_sink();
+        super::register_task_seams();
         ACTIVE_DATA_TASK
         .scope(active_context, async {
             match refresh_candidate(&job).await {

@@ -1280,7 +1280,7 @@ impl IncrementPipeline {
         // model phase runs after the watermark (ADR-025 §7 / ADR-056 D1), so
         StageTimings::measure(
             &mut timings.finalize,
-            crate::store_ops::increment_tail::finalize_attempt(
+            crate::model_domain::increment_tail::finalize_attempt(
                 env.db,
                 dbnum,
                 end_sesno,

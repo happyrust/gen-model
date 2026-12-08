@@ -78,16 +78,30 @@ tokio::task_local! {
     pub(crate) static ACTIVE_DATA_TASK: ActiveDataTaskContext;
 }
 
-/// The dependency code below this layer reports through a sink that `e3d_direct::primitives`
-/// owns. A data task context exists only inside the scope `run_one_batch` enters, so the sink
-/// is registered right before that scope.
-pub(crate) fn register_dependency_progress_sink() {
+/// The layers below reach the running task through two seams that `e3d_direct::primitives` owns:
+/// the dependency code reports its progress, and the store layer asks for the commit token of the
+/// source this task reads. A data task context exists only inside the scope `run_one_batch`
+/// enters, so both are registered right before that scope.
+pub(crate) fn register_task_seams() {
     crate::e3d_direct::primitives::register_dependency_progress_sink(
         crate::e3d_direct::primitives::DependencyProgressSink {
             progress: note_dependency_progress,
             location: note_dependency_location,
         },
     );
+    crate::e3d_direct::primitives::register_active_source_token(active_source_token);
+}
+
+/// The commit token of the frozen source this task reads, when the task is for this library and
+/// ends at this session.
+fn active_source_token(dbnum: u32, end_sesno: i32) -> Option<String> {
+    active_frozen_source()
+        .ok()
+        .flatten()
+        .filter(|source| {
+            source.dbnum() as u32 == dbnum && source.target_sesno() as i32 == end_sesno
+        })
+        .and_then(|source| source.commit_token_json().ok())
 }
 
 /// CATA 依赖代码用的窄接口：一次调用代表真正完成了索引/闭包/解析/写入工作，

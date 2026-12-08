@@ -648,7 +648,7 @@ use aios_increment::write_state::WriteIntent;
     }
 
     async fn design_tail(db: &Surreal<Any>, tree_index_rows: Option<u64>) {
-        crate::store_ops::increment_tail::finalize_attempt(
+        crate::model_domain::increment_tail::finalize_attempt(
             db,
             DESIGN,
             END_SESNO as i32,

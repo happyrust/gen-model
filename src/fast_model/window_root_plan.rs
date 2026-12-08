@@ -4112,7 +4112,7 @@ pub async fn reconcile_startup_window(
     if let Some(lazy) = lazy_roots {
         aios_core::SUL_DB
             .query(
-                crate::store_ops::increment_tail::render_model_root_observation(
+                crate::model_domain::increment_tail::render_model_root_observation(
                     dbnum,
                     lazy,
                     target_sesno as i32,

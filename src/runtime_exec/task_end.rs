@@ -9,7 +9,7 @@ fn active_source_token(end: &TaskEnd) -> Option<String> {
     if end.data.is_none() {
         return None;
     }
-    crate::store_ops::increment_tail::active_source_token(end.dbnum, end.target_sesno)
+    crate::model_domain::increment_tail::active_source_token(end.dbnum, end.target_sesno)
 }
 
 pub(crate) fn render_task_end_tail(end: &TaskEnd) -> String {

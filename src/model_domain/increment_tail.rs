@@ -8,13 +8,7 @@ pub use aios_increment::increment_tail::{
 };
 
 pub(crate) fn active_source_token(dbnum: u32, end_sesno: i32) -> Option<String> {
-    crate::runtime_exec::batch_worker::active_frozen_source()
-        .ok()
-        .flatten()
-        .filter(|source| {
-            source.dbnum() as u32 == dbnum && source.target_sesno() as i32 == end_sesno
-        })
-        .and_then(|source| source.commit_token_json().ok())
+    crate::e3d_direct::primitives::active_source_token(dbnum, end_sesno)
 }
 
 pub(crate) fn render_watermark_advance(

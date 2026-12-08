@@ -4,7 +4,6 @@ pub mod tree_idx;
 pub mod pe_hierarchy;
 pub mod element_batch;
 pub mod persist_writer;
-pub mod increment_tail;
 pub mod dbnum_state;
 pub mod sesno_range;
 pub mod data_face_signature;

@@ -14,7 +14,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use crate::runtime_exec::increment_pipeline::{ IncrementPipeline, PERSIST_TX_CHUNK, persist_transaction_batches, };
-use crate::store_ops::increment_tail::render_finalize_tail;
+use crate::model_domain::increment_tail::render_finalize_tail;
 use crate::model_domain::model_update_plan::ModelUpdatePlan;
 use crate::runtime_exec::table_parity::{
     apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
@@ -1121,7 +1121,7 @@ async fn run_step(db: &Surreal<Any>, step: &Step) {
                 db,
                 &[format!(
                     "BEGIN TRANSACTION;\n{}\nCOMMIT TRANSACTION;",
-                    crate::store_ops::increment_tail::render_watermark_advance(DBNUM, END_SESNO, None)
+                    crate::model_domain::increment_tail::render_watermark_advance(DBNUM, END_SESNO, None)
                 )],
             )
             .await.expect("baseline tail");
@@ -1527,7 +1527,7 @@ fn initialization_steps(f: &Fixture) -> Vec<Step> {
 /// 数据尾事务**不写** `finished`、也不再删旧恢复记录 `increment_update_attempt`；`finished`
 #[test]
 fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once() {
-    let render = crate::store_ops::increment_tail::render_finalize_tail(
+    let render = crate::model_domain::increment_tail::render_finalize_tail(
         DBNUM,
         END_SESNO,
         None,
@@ -1552,7 +1552,7 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
     }
     // 源码本身也钉一遍：渲染器改了形状、测试没跟上时，这一句先红。
     let production = [
-        include_str!("../store_ops/increment_tail.rs"),
+        include_str!("../model_domain/increment_tail.rs"),
         include_str!("../../crates/aios-increment/src/increment_tail.rs"),
     ]
     .into_iter()

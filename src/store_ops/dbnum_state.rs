@@ -437,7 +437,7 @@ pub(crate) async fn classify_scan_on(
     Ok(aios_increment::dbnum_state::classify_scan_against_prior(
         prior,
         obs,
-        crate::runtime_exec::manual_update::session_time_rfc3339,
+        crate::e3d_direct::primitives::session_time_rfc3339,
     ))
 }
 
@@ -498,7 +498,7 @@ pub async fn advance_applied(
     end_sesno: i32,
     end_sesno_time: Option<&str>,
 ) -> anyhow::Result<()> {
-    let token = crate::store_ops::increment_tail::active_source_token(dbnum, end_sesno);
+    let token = crate::e3d_direct::primitives::active_source_token(dbnum, end_sesno);
     aios_increment::dbnum_state::advance_applied_on(
         &SUL_DB,
         dbnum,

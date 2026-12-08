@@ -110,6 +110,41 @@ pub(crate) fn register_dependency_progress_sink(sink: DependencyProgressSink) {
     let _ = DEPENDENCY_PROGRESS_SINK.set(sink);
 }
 
+type ActiveSourceToken = fn(u32, i32) -> Option<String>;
+static ACTIVE_SOURCE_TOKEN: OnceLock<ActiveSourceToken> = OnceLock::new();
+
+/// The host registers who answers [`active_source_token`]. It does so where the dependency
+/// progress sink is registered, right before the scope of a data task.
+pub(crate) fn register_active_source_token(provider: ActiveSourceToken) {
+    let _ = ACTIVE_SOURCE_TOKEN.set(provider);
+}
+
+/// The commit token of the frozen source the running data task reads, when that task is for
+/// this library and ends at this session. `None` outside a data task.
+pub(crate) fn active_source_token(dbnum: u32, end_sesno: i32) -> Option<String> {
+    ACTIVE_SOURCE_TOKEN
+        .get()
+        .and_then(|provider| provider(dbnum, end_sesno))
+}
+
+#[cfg(test)]
+pub(crate) fn active_source_token_registered() -> bool { ACTIVE_SOURCE_TOKEN.get().is_some() }
+
+/// 一个会话在 E3D 里被写入的时刻（RFC3339，与 old-pdms-io `SessionPageData::get_dt`
+/// ADR-020 第 2 项。读第 0 页 + 一页会话页；读不到（会话号缺失、文件被截断等）→ `None`，
+pub(crate) fn session_time_rfc3339(
+    _project: &str,
+    path: &std::path::Path,
+    sesno: i32,
+) -> Option<String> {
+    if sesno <= 0 {
+        return None;
+    }
+    aios_e3d_record::db_file_header::session_at(path, sesno as u32)
+        .ok()
+        .and_then(|stamp| stamp.rfc3339())
+}
+
 #[cfg(test)]
 pub(crate) fn dependency_progress_sink_registered() -> bool { DEPENDENCY_PROGRESS_SINK.get().is_some() }
 

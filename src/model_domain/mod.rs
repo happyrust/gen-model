@@ -45,3 +45,4 @@ pub(crate) mod cata_closure_cache;
 pub(crate) mod on_demand_db;
 pub mod direct_tree;
 pub mod model_concurrency;
+pub mod increment_tail;
