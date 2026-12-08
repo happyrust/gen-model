@@ -10,7 +10,7 @@ use aios_core::types::*;
 use bevy_transform::prelude::Transform;
 use itertools::Itertools;
 
-use crate::runtime_exec::helper::delete_inst_relate_cascade;
+use crate::store_ops::relate_delete::delete_inst_relate_cascade;
 use crate::fast_model::shape_save::{
     DIRECT_MAX_IN_FLIGHT, FlushReason, FrozenShapeBatch, SQL_PACKET_BYTES, SQL_PACKET_ROWS,
     SaveConflict, SaveMode, SaveOutcome, SavePhase, SavePlan, SqlPacket,

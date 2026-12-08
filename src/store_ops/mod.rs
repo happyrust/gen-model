@@ -21,3 +21,5 @@ pub mod task_registry;
 pub mod concurrency;
 pub mod model_write_lanes;
 pub mod model_connection;
+/// 模型关系的删除语句：实例关系级联删与房间归属清理。
+pub mod relate_delete;

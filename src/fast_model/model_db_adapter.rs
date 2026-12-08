@@ -76,7 +76,7 @@ fn render_room_edge_clear(cleared: &[RefnoEnum]) -> String {
     let mut out = String::new();
     for chunk in cleared.chunks(ROOM_EDGE_DELETE_CHUNK) {
         let keys: Vec<String> = chunk.iter().map(RefnoEnum::to_pe_key).collect();
-        out.push_str(&crate::runtime_exec::helper::render_room_membership_delete(&keys));
+        out.push_str(&crate::store_ops::relate_delete::render_room_membership_delete(&keys));
         out.push('\n');
     }
     out
