@@ -1888,14 +1888,23 @@ fn point_sets_follow_whole_root_commits_and_leave_with_the_root() {
 #[test]
 fn only_the_removal_entry_issues_the_authority() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let needle = concat!("RemovalAuthority", "::issue(");
+    // 认方法名本身，不认类型名：给类型起个别名再调、或者把函数当值传，也都得写出这个名字。全仓只有凭证有叫这个名字的方法。
+    let needle = concat!("::", "issue");
     let mut callers = Vec::new();
     for entry in walkdir::WalkDir::new(&src).into_iter().filter_map(Result::ok) {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
             continue;
         }
-        if std::fs::read_to_string(path).expect("read source").contains(needle) {
+        let text = std::fs::read_to_string(path).expect("read source");
+        let named = text.lines().any(|line| {
+            let code = line.trim_start();
+            !code.starts_with("//")
+                && code.match_indices(needle).any(|(at, _)| {
+                    !code[at + needle.len()..].starts_with(|next: char| next.is_alphanumeric() || next == '_')
+                })
+        });
+        if named {
             callers.push(path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/"));
         }
     }

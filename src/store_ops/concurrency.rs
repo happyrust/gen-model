@@ -260,7 +260,7 @@ where
 }
 
 /// 私有的几何 CPU 池：线程数 = 闸额度。
-/// **不用全局 Rayon 池**（ADR-052 第 3 条）：那个池被 `room_model` / `db_model` 的
+/// **不用全局 Rayon 池**（ADR-052 第 3 条）：那个池被 `room_model` / `db_manager_host` 的
 static CPU_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
 /// 几何 worker 的线程栈（GitHub #78）：e3d-model 求值、manifold 布尔与三角化全在这条线上，rayon 默认只给
@@ -582,6 +582,13 @@ mod tests {
         assert!(
             !pool.contains("std::env::var("),
             "读连接池不自己读环境变量定宽度"
+        );
+
+        // 开连接的那一段原来在读连接池的文件里，搬出去以后照样归这条护栏管。
+        let connection = include_str!("model_connection.rs");
+        assert!(
+            !connection.contains("std::env::var(") && !connection.contains("Semaphore::new("),
+            "开连接的地方不读环境变量定宽度，也不建信号量"
         );
 
         let lanes = production(include_str!("model_write_lanes.rs"));

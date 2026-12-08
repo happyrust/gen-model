@@ -348,7 +348,7 @@ fn main() -> anyhow::Result<()> {
     use clap::Parser;
 
     let cli = Cli::parse();
-    // 全局 rayon 池（`room_model` / `db_model` 的 `par_iter`）与几何私有池同样给 64MB 栈（GitHub #78）：
+    // 全局 rayon 池（`room_model` / `db_manager_host` 的 `par_iter`）与几何私有池同样给 64MB 栈（GitHub #78）：
     // 默认 2MB，而发布包不像仓内脚本那样设 `RUST_MIN_STACK`。必须在第一次 `par_iter` 之前建。
     let threads = match &cli.command {
         Some(Command::RvmCheck(args)) => args.threads,
