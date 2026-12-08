@@ -561,7 +561,7 @@ Wave 6 收尾后，以下全部检查必须一次性通过才算完工。
 | A5 | `02ce026c3` | 归并内核 41 个条目抽成 `model_domain::unit_rollup` | 14 → 9 |
 | A6 | `7d25b989e`、`8416af2c9`、`3970a719d` | `LineageStep` 下沉；刚体前移的记录半边上移；三个模块换到 fast_model | 9 → 3 |
 | A7 | `c0178d1d0`、`a5f4755ac` | 删除语句下沉到 `store_ops::relate_delete`；删除凭证的类型挪到存储模块 | 3 → 0 |
-| 护栏 | `663e5bc06`、`a7a5d4717` | 36 处源码护栏把 `unit_rollup.rs` 加进所读的文本；按目录清单扫描的检查补 4 个文件 | |
+| 护栏 | `663e5bc06`、`a7a5d4717` | 35 处源码护栏把 `unit_rollup.rs` 加进所读的文本（提交说明里写成了 36）；按目录清单扫描的检查补 4 个文件 | |
 | B | `bcacaf00c`、`3c753f295`、`ee3a07106` | 管理器的定义与构造合成 `db_manager_host`；`helper` 改名 `delete_helper`；5 个测试模块移到 `runtime_exec/tests/`，拆出 `schema_install` | |
 | C | `23bb0870e`、`2fcdb13e7`、`b00064470` | 读取集合镜像跟上 e3d-model；快照头的计数；特性检查可指定平台 | |
 | 门槛外的收口 | `fdf0bef88`、`e26345e8e`、`83650c62d` | 房间对齐判据挪回 fast_model；层方向检查进守卫脚本；6 个配置文件注释里的旧路径 | |
