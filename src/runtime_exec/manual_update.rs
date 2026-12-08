@@ -3070,7 +3070,7 @@ impl AiosDBManager {
                 &format!("{reason}，按 ADR-021 整库清空重建"),
             );
             let purge_geometry =
-                crate::store_ops::storage_upgrade::purges_geometry_on(env.db, dbnum).await;
+                crate::runtime_exec::storage_upgrade::purges_geometry_on(env.db, dbnum).await;
             let wiped = if purge_geometry {
                 crate::runtime_exec::fast_delete::wipe_dbnum_for_upgrade_on(env.db, dbnum).await
             } else {

@@ -21,7 +21,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         degraded.push("storage_version_refresh");
     }
     // 升级账：进程重启后第一次 `/health` 时装载；之后每轮顺手做一次完成判定，
-    if within_health_budget(aios_database::store_ops::storage_upgrade::reconcile_progress(
+    if within_health_budget(aios_database::runtime_exec::storage_upgrade::reconcile_progress(
         &state.increment,
     ))
     .await

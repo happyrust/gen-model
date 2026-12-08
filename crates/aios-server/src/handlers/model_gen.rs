@@ -1068,7 +1068,7 @@ pub async fn storage_version_upgrade(
     }
     // 分母用 MDB 声明的全部设计库，不用 ``watch_dbnums`` 子集：限定进程只升级
     // 8000 时，请求集等于监听范围却远不等于整库，不能写整库版本记录。
-    let declared = aios_database::store_ops::storage_upgrade::declared_dbnums()
+    let declared = aios_database::runtime_exec::storage_upgrade::declared_dbnums()
         .await
         .map_err(ApiError::from_domain)?;
     let scope: Vec<u32> = declared
@@ -1082,7 +1082,7 @@ pub async fn storage_version_upgrade(
         ));
     }
     let (requested, _requested_covers_watch_scope) =
-        aios_database::store_ops::storage_upgrade::resolve_requested(&scope, request.dbnums).map_err(
+        aios_database::runtime_exec::storage_upgrade::resolve_requested(&scope, request.dbnums).map_err(
             |out_of_scope| {
                 ApiError::bad_request(format!(
                     "dbnums 不在当前 MDB 的设计库范围里: {out_of_scope:?}；全范围是 {scope:?}"
@@ -1090,13 +1090,13 @@ pub async fn storage_version_upgrade(
             },
         )?;
     let full_scope =
-        aios_database::store_ops::storage_upgrade::covers_whole_database(&requested, &declared);
+        aios_database::runtime_exec::storage_upgrade::covers_whole_database(&requested, &declared);
     if requested.is_empty() {
         return Err(ApiError::bad_request(
             "dbnums 不能为空；不传 dbnums 表示升级全部设计库",
         ));
     }
-    let (progress, receipt) = aios_database::store_ops::storage_upgrade::start(
+    let (progress, receipt) = aios_database::runtime_exec::storage_upgrade::start(
         &state.mgr,
         &identity.project,
         Some(&identity.mdb),

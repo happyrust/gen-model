@@ -17,5 +17,4 @@ pub mod structs;
 pub mod parse_error;
 pub mod geom_error;
 pub mod storage_version_reconcile;
-pub mod storage_upgrade;
 pub mod write_state;

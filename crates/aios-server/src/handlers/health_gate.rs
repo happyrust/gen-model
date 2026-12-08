@@ -116,7 +116,7 @@ pub(crate) fn model_cache_health(store_reachable: bool) -> Value {
 /// `null` = 启动核对还没跑过，不冒充「已追平」。这一格**不参与**任何 health gate：
 /// 必须挂在顶层：运维面板按 `m.h.storage_version` 读，巡检也按这个路径取。
 pub(crate) fn storage_version_health() -> Value {
-    let upgrade = aios_database::store_ops::storage_upgrade::last_progress();
+    let upgrade = aios_database::runtime_exec::storage_upgrade::last_progress();
     match aios_database::store_ops::storage_version_reconcile::last_report() {
         Some(report) => json!({
             "expected": report.expected,
