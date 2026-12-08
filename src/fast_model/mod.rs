@@ -148,6 +148,7 @@ pub mod window_root_plan;
 /// ADR-071 S7 搬出）。`gen_root` 表退役后（ADR-079）它只读水位行与进程内账本。
 pub mod model_coverage;
 /// 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素，窗口落地之后在那个库的文件最新会话上
+pub mod batch_queue;
 pub mod cross_db_handoff;
 pub mod name_keyed_ledger;
 pub mod model_source;

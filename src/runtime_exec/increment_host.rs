@@ -783,6 +783,14 @@ impl IncrementHost {
     }
 }
 
+impl crate::fast_model::batch_queue::BatchQueue for IncrementHost {
+    fn plane(&self) -> &BatchControlPlane { &self.plane }
+
+    fn enqueue(&self, found: &DiscoveredBatch, hold: bool) -> EnqueueOutcome {
+        IncrementHost::enqueue(self, found, hold)
+    }
+}
+
 impl std::ops::Deref for IncrementHost {
     type Target = BatchControlPlane;
 

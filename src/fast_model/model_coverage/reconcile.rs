@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::e3d_direct::cata_cascade_window::CatalogueWindowReportExt;
-use crate::runtime_exec::increment_host::{IncrementHost, WATCH_CONFIG_KEY, WATCH_SWITCH};
+use crate::fast_model::batch_queue::BatchQueue;
+use aios_increment::scope::{WATCH_CONFIG_KEY, WATCH_SWITCH};
 use aios_increment::{BatchIntent, DataPhase, DiscoveredBatch, RegenRoot};
 use crate::model_domain::reverse_reference::CatalogueCascadeReportExt;
 use aios_core::{RefnoEnum, SUL_DB};
@@ -254,7 +255,7 @@ pub(super) struct StaleCatalogueWindow {
 /// [`CATALOGUE_RECONCILE_SERIAL`]），免得两次核对把同一批根排两遍。
 /// 只在某个 DESI 批次的闭包碰到那个目录库时才跑（ADR-064 D5 的 D7）：目录改了、设计没改，属性面板看到的
 pub(crate) async fn reconcile_catalogue_versions(
-    increment: &IncrementHost,
+    increment: &dyn BatchQueue,
 ) -> CatalogueReconcile {
     // 目录核对的排工串行（防两次核对把同一批根排两遍）；数据面依赖刷新与模型面
     // 互不依赖、且自带远端窗口读取——它走自己的串行闸，不占 CATALOGUE_RECONCILE_SERIAL。
@@ -264,7 +265,7 @@ pub(crate) async fn reconcile_catalogue_versions(
     };
     let project = aios_core::get_db_option().project_name.clone();
     let _dep_serial = DEPENDENCY_REFRESH_SERIAL.lock().await;
-    let watch_policy = increment.watch_policy();
+    let watch_policy = increment.watch_policy_snapshot();
     reconcile.dependency_refresh =
         crate::model_domain::cata_dependency::refresh_dependency_rows_of_moved_catalogues(
             &project,
@@ -278,7 +279,7 @@ pub(crate) async fn reconcile_catalogue_versions(
 /// **按目录文件分组**（GitHub #47）：库级落款记的是生成**真读的那份**目录文件的会话。同一个 CATA 库号在
 /// 闭包里有几份文件时（AMS `/ALL` 实测：ACP 的 8 个设计库读 `acp7000`、AMS 的 20 个读 `ams7355`，MDB 声明的却是
 /// `ams7000` / `aps7355`），拿 MDB 声明那份去比，比的是两份文件的会话号——判过期、收窗、盖落款全落在别的文件上。
-async fn reconcile_published_root_stamps(increment: &IncrementHost) -> CatalogueReconcile {
+async fn reconcile_published_root_stamps(increment: &dyn BatchQueue) -> CatalogueReconcile {
     let libraries = match library_catalogue_stamps_on(&SUL_DB).await {
         Ok(libraries) => libraries,
         Err(error) => {
@@ -383,7 +384,7 @@ async fn libraries_behind_outside_scope(
 
 /// 一组目录文件宇宙相同的设计库走一遍点名 → 收窗 → 反查排工（GitHub #47 之前这就是整个核对）。
 async fn reconcile_catalogue_group(
-    increment: &IncrementHost,
+    increment: &dyn BatchQueue,
     choice: Arc<crate::fast_model::e3d_model_service::CatalogueFileChoice>,
     overrides: CatalogueFileOverrides,
     members: BTreeMap<u32, BTreeMap<u32, u32>>,
@@ -538,7 +539,7 @@ impl Drop for ReconcileRunningGuard<'_> {
 
 /// sweep / 事件快道的核对触发：至多一轮在飞，在飞期间的触发合并成「下一轮一起核」。
 fn request_reconcile_run(
-    increment: Arc<IncrementHost>,
+    increment: Arc<dyn BatchQueue>,
     origin: &str,
     trigger: &'static str,
     advanced: &[u32],
@@ -843,7 +844,7 @@ pub(crate) fn catalogue_sweep_verdict<K: Ord + Clone>(
 
 /// 摄入形态 sweep 的收尾（H1 (a)）：记下这一轮在监控目录里看到的每个目录库文件的最新会话，
 pub fn reconcile_catalogue_versions_after_sweep(
-    increment: Arc<IncrementHost>,
+    increment: Arc<dyn BatchQueue>,
     origin: &str,
     observed: ObservedCatalogueFiles,
     force: bool,
@@ -900,7 +901,7 @@ pub(super) fn observe_catalogue_files_in(
 
 /// 事件快道的目录观察（[`sweep_changed_files` 的快道路径]）：只并入变了的那几份
 pub fn observe_catalogue_files_partial(
-    increment: Arc<IncrementHost>,
+    increment: Arc<dyn BatchQueue>,
     origin: &str,
     observed: &ObservedCatalogueFiles,
 ) -> CatalogueSweepVerdict {
@@ -917,14 +918,14 @@ pub fn observe_catalogue_files_partial(
 /// 人工 / 显式触发的目录版本核对（H1 (b)，`/update/execute` 的摄入分支）：跑完再回，
 /// 回执同时落进 `/health.catalogue_reconcile`。
 pub async fn reconcile_catalogue_versions_now(
-    increment: &IncrementHost,
+    increment: &dyn BatchQueue,
     origin: &str,
 ) -> CatalogueReconcileSnapshot {
     reconcile_catalogue_versions_now_with(increment, origin, "requested", &[]).await
 }
 
 async fn reconcile_catalogue_versions_now_with(
-    increment: &IncrementHost,
+    increment: &dyn BatchQueue,
     origin: &str,
     trigger: &'static str,
     advanced: &[u32],
@@ -1219,7 +1220,7 @@ pub(super) fn split_catalogue_seeds(
 /// 反查在阻塞任务里（纯文件 I/O：MDB 每个 CATA / DESI 库开一次、点查反向表、设计库 owner 链
 /// 上卷）。排工只对**库级落款仍在旧目录上**的设计库（ADR-079）：落款已到新目录的库不重排
 pub(super) async fn cascade_stale_catalogue_windows(
-    increment: &IncrementHost,
+    increment: &dyn BatchQueue,
     collected: &[StaleCatalogueWindow],
     overrides: &CatalogueFileOverrides,
     members: &BTreeMap<u32, BTreeMap<u32, u32>>,
@@ -1358,7 +1359,7 @@ struct CatalogueCascadeEnqueue {
 /// [`DiscoveredBatch::regen_roots`] 进队列行、随冻结进任务，任务体并进自己的工作单——目录级联与
 /// 别的模型工作一样，是一个 dbnum 任务的事，不是第二条队列。
 async fn enqueue_catalogue_cascade(
-    increment: &IncrementHost,
+    increment: &dyn BatchQueue,
     cascade: &crate::model_domain::reverse_reference::ReverseCascade,
     degraded: &BTreeSet<u32>,
     collected: &[StaleCatalogueWindow],

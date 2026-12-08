@@ -269,7 +269,7 @@ fn scoped_maintenance_notice(
 /// 所以本进程声明了 `watch_dbnums` 时，这几段一律带上 [`render_watch_scope_filter`]
 /// 的前缀走 `idx_inst_relate_dbnum`：**限定域只收窄、不放宽**，域外的行保持原样、
 pub async fn sweep_inst_relate_flat(
-    increment: &crate::runtime_exec::increment_host::IncrementHost,
+    increment: &aios_increment::BatchControlPlane,
 ) -> anyhow::Result<usize> {
     const BATCH: usize = 500;
     let (scope, origin) = increment.watch_resolved();
@@ -329,7 +329,7 @@ pub async fn sweep_inst_relate_flat(
 
 /// 空闲轮入口：脏位置位过才真的扫；失败把脏位放回去，下一轮重试。
 pub async fn sweep_inst_relate_flat_if_dirty(
-    increment: &crate::runtime_exec::increment_host::IncrementHost,
+    increment: &aios_increment::BatchControlPlane,
 ) -> anyhow::Result<usize> {
     if !INSTS_FLAT_DIRTY.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Ok(0);
@@ -451,7 +451,7 @@ pub(crate) async fn run_booled_flat_repair_migration_on(
 /// 只挂启动序列（FR-1：`inst_relate` 全表谓词只允许启动序列与人工诊断入口，
 /// 返回：`None` = 标记未落（未探）；`Some(true)` = 探到老格式再现，已告警；
 pub async fn probe_booled_flat_regression_after_migration(
-    increment: &crate::runtime_exec::increment_host::IncrementHost,
+    increment: &aios_increment::BatchControlPlane,
 ) -> anyhow::Result<Option<bool>> {
     probe_booled_flat_regression_after_migration_on(&SUL_DB, &increment.watch_dbnums()).await
 }

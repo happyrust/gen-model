@@ -13,7 +13,7 @@ use e3d_io::refno::RefNo;
 use serde::Deserialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::runtime_exec::increment_host::IncrementHost;
+use crate::fast_model::batch_queue::BatchQueue;
 use aios_increment::{BatchIntent, DataPhase, DiscoveredBatch, RegenRoot};
 use crate::model_domain::generation_root::{GenerationRoot, refno_to_e3d};
 use crate::fast_model::model_source::SourceVersion;
@@ -309,7 +309,7 @@ pub(crate) async fn fold_at_target(
 
 /// 执行体在一窗**落地之后**调（预览不调）：逐个对端库折根、排一条只带名单的 `ModelOnly`，每库一行回执。
 pub(crate) async fn hand_off(
-    increment: &IncrementHost,
+    increment: &dyn BatchQueue,
     source_dbnum: u32,
     elements: &BTreeMap<u32, Vec<String>>,
 ) -> Vec<String> {
@@ -374,7 +374,7 @@ pub(crate) async fn load_and_fold_pending_on(
 }
 
 async fn hand_off_one(
-    increment: &IncrementHost,
+    increment: &dyn BatchQueue,
     source_dbnum: u32,
     dbnum: u32,
     refnos: &[String],
@@ -485,7 +485,7 @@ async fn hand_off_one(
 
 /// 启动期 / 周期稳态补偿对持久化的未完成跨库交接重放入队。
 pub(crate) async fn replay_pending_handoffs(
-    increment: &IncrementHost,
+    increment: &dyn BatchQueue,
     origin: &str,
     periodic: bool,
     only: Option<&BTreeSet<u32>>,

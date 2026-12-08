@@ -1434,7 +1434,7 @@ impl AiosDBManager {
             let observed = catalogue_observed.len();
             let verdict =
                 crate::fast_model::model_coverage::reconcile_catalogue_versions_after_sweep(
-                    Arc::clone(&self.increment),
+                    self.increment.clone(),
                     origin,
                     catalogue_observed,
                     origin == "reconcile",
@@ -2359,7 +2359,7 @@ impl AiosDBManager {
         if !catalogue_observed.is_empty() {
             let observed = catalogue_observed.len();
             match crate::fast_model::model_coverage::observe_catalogue_files_partial(
-                Arc::clone(&self.increment),
+                self.increment.clone(),
                 origin,
                 &catalogue_observed,
             ) {
