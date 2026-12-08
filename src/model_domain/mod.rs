@@ -12,9 +12,6 @@ pub mod model_read_route;
 /// （spec §4.14 / §4.14.1）。
 pub mod datacenter_delete_reader;
 pub mod name_keyed_ledger;
-/// 模型覆盖的只读取数（模型门 / 目录落款核对与反向级联排工；原 `model_update_pending`，
-/// ADR-071 S7 搬出）。`gen_root` 表退役后（ADR-079）它只读水位行与进程内账本。
-pub mod model_coverage;
 /// 进程内的生成根账本（ADR-079）：逐根成败只活在内存，库里模型面唯一的持久事实是
 /// `dbnum_watermark.model_sesno`；进程终止账本消失，重启由两枚水位与写入标记决定欠什么。
 pub mod model_root_ledger;
@@ -27,8 +24,6 @@ pub mod group_write;
 /// 分组写侧的任务体：校验 → 拆阶段 → 执行，交回可序列化的报告（`POST /api/v1/group/write` 的活儿）。
 pub mod group_write_task;
 pub mod model_update_plan;
-/// 稳态增量窗口 S→T 的模型面选根：`roots_S ∪ roots_T` 与 `touches_roots`（ADR-056 P2-1 / D9 / N7）。
-pub mod window_root_plan;
 /// 刚体前移（ADR-066）的纯函数层：只动 `POS / ORI` 的锚点名下、已安定的根不整根重算，投影记录
 pub mod rigid_motion;
 /// 房间触发的纯判据（窗口规划器用）。
@@ -38,8 +33,6 @@ pub mod room_trigger;
 pub mod structural_connection;
 /// 电缆端点 / 路由反向级联（core 规则 F `ELCXRF` / E `CLIST` 同形，联动对齐计划 C8）：窗口里的
 pub mod cable_endpoint;
-/// 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素，窗口落地之后在那个库的文件最新会话上
-pub mod cross_db_handoff;
 /// 反向引用查询（「联动查询」）：目录件变了 → 谁引用它 → 上卷到生成根。照 core
 pub mod reverse_reference;
 /// 交付单元开工前 / 收尾后的房间归属快照（单元回执的 `rooms_before` / `rooms_after`，计划 2026-10-24 W1）。

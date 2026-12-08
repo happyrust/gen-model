@@ -798,7 +798,7 @@ pub enum CatalogueSweepVerdict {
 }
 
 /// 与上一轮观察相比**前移**或**新出现**的目录库（纯函数）。
-/// 而未知不触发任何工作（与 [`crate::model_domain::model_coverage::stale_catalogue_dbnums`] 同一口径）。
+/// 而未知不触发任何工作（与 [`crate::fast_model::model_coverage::stale_catalogue_dbnums`] 同一口径）。
 pub(crate) fn catalogue_files_advanced<K: Ord + Clone>(
     previous: Option<&BTreeMap<K, u32>>,
     observed: &BTreeMap<K, u32>,
@@ -1424,7 +1424,7 @@ async fn enqueue_catalogue_cascade(
             .await
             .with_context(|| format!("dbnum {dbnum} 取不到文件最新会话，退化库的根排不了"))?;
         let roots =
-            crate::model_domain::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
+            crate::fast_model::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
                 .await
                 .with_context(|| {
                     format!("dbnum {dbnum} 枚举不出 DbSet@{} 的生成根", version.sesno)

@@ -112,7 +112,7 @@ pub async fn update_execute(
     // 摄入形态下目录库不进数据批次（ADR-058 D1），上面那次扫描对「目录换了版」一声不响；
     let increment_for_cat = state.increment.clone();
     tokio::spawn(async move {
-        aios_database::model_domain::model_coverage::reconcile_catalogue_versions_now(
+        aios_database::fast_model::model_coverage::reconcile_catalogue_versions_now(
             &increment_for_cat,
             "update-execute",
         )

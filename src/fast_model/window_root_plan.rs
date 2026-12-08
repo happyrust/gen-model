@@ -3609,7 +3609,7 @@ pub(crate) async fn build_model_update_plan_from_window(
     out.unit_publish_cascade_target_roots = unit_publish_cascade_target_roots;
     // 跨库交接（GitHub #34 前置 2 / #35 / #143）：结构连接的跨库对端、电缆端点的跨库引用者、被支撑的管件换了规格时
     // 不排工——预览与执行共用这一份计划。
-    out.cross_db_elements = crate::model_domain::cross_db_handoff::elements_by_dbnum(
+    out.cross_db_elements = crate::fast_model::cross_db_handoff::elements_by_dbnum(
         sources.cross_db_cascade_elements(),
     );
     // 面板自身的变化（d-819 / ADR-073 D13）：本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL /

@@ -142,6 +142,13 @@ pub mod pipe_clearance;
 pub mod rule_check;
 
 pub mod coverage_audit;
+/// 稳态增量窗口 S→T 的模型面选根：`roots_S ∪ roots_T` 与 `touches_roots`（ADR-056 P2-1 / D9 / N7）。
+pub mod window_root_plan;
+/// 模型覆盖的只读取数（模型门 / 目录落款核对与反向级联排工；原 `model_update_pending`，
+/// ADR-071 S7 搬出）。`gen_root` 表退役后（ADR-079）它只读水位行与进程内账本。
+pub mod model_coverage;
+/// 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素，窗口落地之后在那个库的文件最新会话上
+pub mod cross_db_handoff;
 
 use aios_core::RefU64;
 use dashmap::{DashMap, DashSet};

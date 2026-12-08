@@ -641,7 +641,7 @@ impl StructuralConnectionCascade {
 mod tests {
     use super::*;
     use crate::model_domain::generation_root::GenerationRootKind;
-    use crate::model_domain::window_root_plan::{WindowImpact, plan_window_roots};
+    use crate::fast_model::window_root_plan::{WindowImpact, plan_window_roots};
     use aios_core::RefU64;
 
     const DB: u32 = 24384;
@@ -1167,7 +1167,7 @@ mod tests {
         use super::*;
         use crate::e3d_direct::direct_store::DirectSchema;
         use crate::model_domain::generation_root::{ enumerate_generation_roots, resolve_delivery_unit_types, };
-        use crate::model_domain::window_root_plan::{PersistedRoot, WindowRootSources};
+        use crate::fast_model::window_root_plan::{PersistedRoot, WindowRootSources};
         use crate::fast_model::e3d_model_service::scan_index;
 
         /// 这些用例读本机安装的 E3D 样例库（DESI），CI 上没有。以前靠 `#[ignore]`
@@ -1215,7 +1215,7 @@ mod tests {
                     })
                     .collect();
             let run = |on: bool| {
-                let policy = crate::model_domain::window_root_plan::WindowCollectPolicy::from_options()
+                let policy = crate::fast_model::window_root_plan::WindowCollectPolicy::from_options()
                     .with_structural(on);
                 let sources = WindowRootSources::collect_with_policy(
                     file,
@@ -1511,7 +1511,7 @@ mod tests {
             assert_eq!(accounted.far_end_cross_db.len(), cascading);
             assert_eq!(accounted.far_end_without_root, 0);
             assert!(accounted.far_end_roots.is_empty());
-            use crate::model_domain::cross_db_handoff::{ elements_by_dbnum, fold_elements_to_roots, parse_refno, };
+            use crate::fast_model::cross_db_handoff::{ elements_by_dbnum, fold_elements_to_roots, parse_refno, };
             let handoff = elements_by_dbnum(
                 accounted
                     .far_end_cross_db
@@ -1903,7 +1903,7 @@ mod tests {
                         noun: root.noun,
                     })
                     .collect();
-            let policy = crate::model_domain::window_root_plan::WindowCollectPolicy::from_options()
+            let policy = crate::fast_model::window_root_plan::WindowCollectPolicy::from_options()
                 .with_structural(false);
             let sources = WindowRootSources::collect_with_policy(
                 file,

@@ -120,7 +120,7 @@ pub struct DataBatchResult {
     /// 而不是「前移了 0 根」。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_advance:
-        Option<crate::model_domain::window_root_plan::CredentialAdvanceReceipt>,
+        Option<crate::fast_model::window_root_plan::CredentialAdvanceReceipt>,
     /// 本窗模型规划的左端（`model_plan_base_sesno` 的返回值，ADR-092 D1）：收尾的
     /// 等无窗批次是 `None`，任务侧回退到入队声明的 `model_start_sesno`。
     #[serde(default, skip_serializing_if = "Option::is_none")]

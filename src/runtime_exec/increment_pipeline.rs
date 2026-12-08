@@ -102,7 +102,7 @@ pub struct IncrFileSuccess {
     /// （direct DESI）给了名单或退化原因时才有；老规划器与 CATA / SYST 窗口是 `None`，
     /// 回执上整格不出现。
     pub credential_advance:
-        Option<crate::model_domain::window_root_plan::CredentialAdvanceReceipt>,
+        Option<crate::fast_model::window_root_plan::CredentialAdvanceReceipt>,
 }
 
 /// One file that failed before watermark advance.
@@ -1092,7 +1092,7 @@ impl IncrementPipeline {
         )?;
         let mut model_plan = StageTimings::measure(
             &mut timings.plan,
-            crate::model_domain::window_root_plan::build_effective_model_update_plan(
+            crate::fast_model::window_root_plan::build_effective_model_update_plan(
                 dbnum,
                 db_type,
                 base_sesno,
@@ -1294,7 +1294,7 @@ impl IncrementPipeline {
         .await?;
         // 前移那一格只剩回执材料（`DataBatchResult.credential_advance`，ADR-079）：名单上的根
         let credential_advance =
-            crate::model_domain::window_root_plan::CredentialAdvanceReceipt::from_plan(
+            crate::fast_model::window_root_plan::CredentialAdvanceReceipt::from_plan(
                 &model_plan,
             );
 

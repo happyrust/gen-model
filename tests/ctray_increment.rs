@@ -12,8 +12,8 @@ use aios_database::model_domain::{
         resolve_element_generation_root, resolve_owner_generation_root,
     },
     model_update_plan::ModelWorkAction,
-    window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots},
 };
+use aios_database::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
 
 const ZONE: u32 = 1;
 const CWAY: u32 = 2;

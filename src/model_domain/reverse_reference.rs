@@ -1134,7 +1134,7 @@ impl DesignReferenceCascade {
             .count()
     }
 
-    /// 要交给跨库交接的引用者（[`crate::model_domain::cross_db_handoff::elements_by_dbnum`] 的输入）：带条件那一类
+    /// 要交给跨库交接的引用者（[`crate::fast_model::cross_db_handoff::elements_by_dbnum`] 的输入）：带条件那一类
     /// 触发了、引用者却在别的设计库里的。开关关着是空的。
     pub fn handoff_referrer_elements(&self) -> impl Iterator<Item = RefNo> + '_ {
         self.handoff_referrers.iter().copied()
@@ -1614,8 +1614,8 @@ mod tests {
         }
     }
 
-    fn design_plan_with(cascade: &DesignReferenceCascade) -> crate::model_domain::window_root_plan::WindowRootPlan {
-        use crate::model_domain::window_root_plan::{ PersistedRoot, WindowImpact, plan_window_roots, };
+    fn design_plan_with(cascade: &DesignReferenceCascade) -> crate::fast_model::window_root_plan::WindowRootPlan {
+        use crate::fast_model::window_root_plan::{ PersistedRoot, WindowImpact, plan_window_roots, };
         let mut touched: BTreeSet<RefnoEnum> = [own(20)].into_iter().collect();
         cascade.expand_touched(&mut touched);
         let impact = WindowImpact {
@@ -1951,7 +1951,7 @@ mod tests {
         assert!(cascade.referrer_roots.is_empty());
         assert!(cascade.degraded.is_none());
         assert_eq!(
-            crate::model_domain::cross_db_handoff::elements_by_dbnum(cascade.handoff_referrer_elements()),
+            crate::fast_model::cross_db_handoff::elements_by_dbnum(cascade.handoff_referrer_elements()),
             BTreeMap::from([(PEER_DB, vec![support.to_string(), other.to_string()])])
         );
         let line = cascade.summary_line(OWN_DB);
@@ -2396,7 +2396,7 @@ mod tests {
         use super::*;
         use crate::e3d_direct::direct_store::DirectSchema;
         use crate::model_domain::generation_root::{ enumerate_generation_roots, resolve_delivery_unit_types, };
-        use crate::model_domain::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
+        use crate::fast_model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
         use crate::fast_model::e3d_model_service::scan_index;
         fn open(schema: &DirectSchema, file: &Path, sesno: u32) -> Arc<DbSet> {
             let set = Arc::new(DbSet::with_attlib_file(schema.template_dir().join("attlib.dat")).expect("attlib"));
@@ -2479,7 +2479,7 @@ mod tests {
             let named: BTreeSet<RefNo> = cascade.handoff_referrers.iter().copied().collect();
             assert_eq!(named, expected_handoff, "点名的支撑件一只不多一只不少");
             assert!(named.is_disjoint(&left_alone), "被支撑的管件没换规格，指着它的支撑件不该被点名");
-            let planned = crate::model_domain::cross_db_handoff::elements_by_dbnum(window.cross_db_cascade_elements());
+            let planned = crate::fast_model::cross_db_handoff::elements_by_dbnum(window.cross_db_cascade_elements());
             for support in &expected_handoff {
                 assert!(
                     planned
@@ -2496,7 +2496,7 @@ mod tests {
                     "支撑件 {support} 不该在计划的跨库名单里"
                 );
             }
-            let handed = crate::model_domain::cross_db_handoff::elements_by_dbnum(cascade.handoff_referrer_elements());
+            let handed = crate::fast_model::cross_db_handoff::elements_by_dbnum(cascade.handoff_referrer_elements());
             for (peer, refnos) in &handed {
                 assert_ne!(*peer, dbnum, "交接的都在别的设计库里");
                 let peer_source = sources
@@ -2514,10 +2514,10 @@ mod tests {
                     .collect();
                 let elements: Vec<RefNo> = refnos
                     .iter()
-                    .filter_map(|refno| crate::model_domain::cross_db_handoff::parse_refno(refno))
+                    .filter_map(|refno| crate::fast_model::cross_db_handoff::parse_refno(refno))
                     .collect();
                 assert_eq!(elements.len(), refnos.len(), "名单里的 refno 都拼得回来");
-                let folded = crate::model_domain::cross_db_handoff::fold_elements_to_roots(&owners, &roots, &elements);
+                let folded = crate::fast_model::cross_db_handoff::fold_elements_to_roots(&owners, &roots, &elements);
                 println!(
                     "[#143] dbnum {dbnum} → dbnum {peer}：{} 只支撑件折成 {} 个根，{} 只折不出根",
                     elements.len(),

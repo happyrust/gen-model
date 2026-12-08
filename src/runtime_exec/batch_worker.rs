@@ -468,7 +468,7 @@ pub(crate) async fn execute_frozen_batch(
             result.batch.as_ref(),
             &result.units,
         )
-        && let Err(error) = crate::model_domain::cross_db_handoff::clear_pending_up_to_on(
+        && let Err(error) = crate::fast_model::cross_db_handoff::clear_pending_up_to_on(
             env.db,
             job.dbnum,
             consumed_generation,
@@ -893,7 +893,7 @@ pub(crate) async fn library_generation_roots(
     dbnum: u32,
     target_sesno: i32,
 ) -> anyhow::Result<Vec<e3d_io::refno::RefNo>> {
-    crate::model_domain::window_root_plan::library_target_roots(dbnum, target_sesno.max(0) as u32)
+    crate::fast_model::window_root_plan::library_target_roots(dbnum, target_sesno.max(0) as u32)
         .await
 }
 
@@ -1408,7 +1408,7 @@ pub(crate) async fn execute_model_only_body(
     };
     let floor = job.model_start_sesno.filter(|value| *value > 0);
     // 规划器把这一窗的工作项**直接交回**（ADR-072 D5：任务计划在内存，不再写 pending 行
-    let planned = match crate::model_domain::window_root_plan::reconcile_startup_window(
+    let planned = match crate::fast_model::window_root_plan::reconcile_startup_window(
         job.dbnum,
         &job.db_type,
         floor,
@@ -1443,7 +1443,7 @@ pub(crate) async fn execute_model_only_body(
     };
     if !planned.cross_db_elements.is_empty() {
         warnings.extend(
-            crate::model_domain::cross_db_handoff::hand_off(
+            crate::fast_model::cross_db_handoff::hand_off(
                 &mgr.increment,
                 job.dbnum,
                 &planned.cross_db_elements,
@@ -1502,7 +1502,7 @@ pub(crate) async fn execute_model_only_body(
         (Vec::new(), true)
     } else {
         let pending_handoff = if job.db_type.eq_ignore_ascii_case("DESI") {
-            match crate::model_domain::cross_db_handoff::load_and_fold_pending_on(
+            match crate::fast_model::cross_db_handoff::load_and_fold_pending_on(
                 env.db,
                 job.dbnum,
                 target.sesno,
@@ -2179,7 +2179,7 @@ pub(crate) async fn execute_frozen_batch_body(
             .unwrap_or(job.end_sesno);
         let pending_handoff = if initialization.is_none() && job.db_type.eq_ignore_ascii_case("DESI")
         {
-            match crate::model_domain::cross_db_handoff::load_and_fold_pending_on(
+            match crate::fast_model::cross_db_handoff::load_and_fold_pending_on(
                 env.db,
                 job.dbnum,
                 handoff_sesno.max(0) as u32,
@@ -2324,7 +2324,7 @@ pub(crate) fn room_half_applies(defer_model_phase: bool, db_type: &str) -> bool 
 
 /// 还没失败过的可解析根才并进批量重生成（ADR-012）；失败过的逐根跑，让它的错误自己说出口。
 pub(crate) fn unit_joins_regen_batch(task: &UnitTask) -> bool {
-    crate::model_domain::window_root_plan::root_joins_regen_batch(task.attempts, &task.root_refno)
+    crate::fast_model::window_root_plan::root_joins_regen_batch(task.attempts, &task.root_refno)
 }
 
 pub(crate) async fn run_single_unit(
@@ -3598,7 +3598,7 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
     } else if mgr.increment.watch_active() {
         let mut current = true;
         for dbnum in mgr.increment.watch_dbnums() {
-            match crate::model_domain::model_coverage::model_coverage_current(dbnum).await {
+            match crate::fast_model::model_coverage::model_coverage_current(dbnum).await {
                 Ok(true) => {}
                 Ok(false) => current = false,
                 Err(error) => {

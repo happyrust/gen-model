@@ -771,7 +771,7 @@ impl AiosDBManager {
         // sweep 是文件驱动的：从盘上有的文件出发逐个过门，所以「MDB 声明了却没文件」
         let mut seen_design_dbnums: BTreeSet<u32> = BTreeSet::new();
         // 目录库文件 → 文件最新会话。目录库不进数据面（ADR-058 D1），但它的会话前移
-        let mut catalogue_observed: crate::model_domain::model_coverage::ObservedCatalogueFiles =
+        let mut catalogue_observed: crate::fast_model::model_coverage::ObservedCatalogueFiles =
             BTreeMap::new();
         let mut catalogue_unreadable: Vec<String> = Vec::new();
         let mut manifest_totals = Vec::new();
@@ -1433,25 +1433,25 @@ impl AiosDBManager {
         if surface == SweepSurface::Full {
             let observed = catalogue_observed.len();
             let verdict =
-                crate::model_domain::model_coverage::reconcile_catalogue_versions_after_sweep(
+                crate::fast_model::model_coverage::reconcile_catalogue_versions_after_sweep(
                     Arc::clone(&self.increment),
                     origin,
                     catalogue_observed,
                     origin == "reconcile",
                 );
             match verdict {
-                crate::model_domain::model_coverage::CatalogueSweepVerdict::Run { trigger } => {
+                crate::fast_model::model_coverage::CatalogueSweepVerdict::Run { trigger } => {
                     sweep_log::note(format!(
                         "[{origin}] 目录版本核对已另起任务（{trigger}，本轮观察到 {observed} 个目录库）：\
                      目录库不进数据批次，前移只触发模型面重算引用它的根；结果见 /health.catalogue_reconcile"
                     ))
                 }
-                crate::model_domain::model_coverage::CatalogueSweepVerdict::Seeded => {
+                crate::fast_model::model_coverage::CatalogueSweepVerdict::Seeded => {
                     log::debug!(
                         "[{origin}] 首轮 sweep 记下 {observed} 个目录库的最新会话；启动那次目录版本核对归 reconcile_model_coverage_at_startup"
                     )
                 }
-                crate::model_domain::model_coverage::CatalogueSweepVerdict::Unchanged => {}
+                crate::fast_model::model_coverage::CatalogueSweepVerdict::Unchanged => {}
             }
             if !catalogue_unreadable.is_empty() {
                 sweep_log::note(format!(
@@ -1770,7 +1770,7 @@ impl AiosDBManager {
         // 快道自己那一小份遮蔽名单（被叶子代表的抽取父文件、被精确副本遮蔽的别名）。
         let mut shadowed: Vec<String> = Vec::new();
         let mut manifest_totals = Vec::new();
-        let mut catalogue_observed: crate::model_domain::model_coverage::ObservedCatalogueFiles =
+        let mut catalogue_observed: crate::fast_model::model_coverage::ObservedCatalogueFiles =
             BTreeMap::new();
         let mut escalate: Option<String> = None;
         let time = Instant::now();
@@ -2358,21 +2358,21 @@ impl AiosDBManager {
         // CATA 观察部分并入（没扫到的库观察原样保留），前移仍触发目录核对。
         if !catalogue_observed.is_empty() {
             let observed = catalogue_observed.len();
-            match crate::model_domain::model_coverage::observe_catalogue_files_partial(
+            match crate::fast_model::model_coverage::observe_catalogue_files_partial(
                 Arc::clone(&self.increment),
                 origin,
                 &catalogue_observed,
             ) {
-                crate::model_domain::model_coverage::CatalogueSweepVerdict::Run { trigger } => {
+                crate::fast_model::model_coverage::CatalogueSweepVerdict::Run { trigger } => {
                     sweep_log::note(format!(
                         "[{origin}] 目录版本核对已另起任务（{trigger}，快道本轮观察到 {observed} 个目录库文件）：\
                          结果见 /health.catalogue_reconcile"
                     ));
                 }
-                crate::model_domain::model_coverage::CatalogueSweepVerdict::Seeded => {
+                crate::fast_model::model_coverage::CatalogueSweepVerdict::Seeded => {
                     log::debug!("[{origin}] 快道首轮记下 {observed} 个目录库文件会话");
                 }
-                crate::model_domain::model_coverage::CatalogueSweepVerdict::Unchanged => {}
+                crate::fast_model::model_coverage::CatalogueSweepVerdict::Unchanged => {}
             }
         }
 

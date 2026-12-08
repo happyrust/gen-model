@@ -1151,7 +1151,7 @@ fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() 
     sources.design_reference.enabled = true;
     sources.design_reference.handoff_referrers = vec![support];
     assert_eq!(
-        crate::model_domain::cross_db_handoff::elements_by_dbnum(sources.cross_db_cascade_elements()),
+        crate::fast_model::cross_db_handoff::elements_by_dbnum(sources.cross_db_cascade_elements()),
         BTreeMap::from([(8001, vec![support.to_string()])])
     );
     let foreign_beam = e3d_io::RefNo::new(24385, 99);
@@ -1161,7 +1161,7 @@ fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() 
         kind: e3d_model::ForeignTargetKind::JointBeam,
     });
     assert_eq!(
-        crate::model_domain::cross_db_handoff::elements_by_dbnum(sources.cross_db_cascade_elements()),
+        crate::fast_model::cross_db_handoff::elements_by_dbnum(sources.cross_db_cascade_elements()),
         BTreeMap::from([(8001, vec![support.to_string(), foreign_beam.to_string()])])
     );
     let planner = include_str!("../../window_root_plan.rs").replace("\r\n", "\n");
@@ -1170,7 +1170,7 @@ fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() 
         .expect("planner production half").0;
     assert!(
         planner.contains(
-            "out.cross_db_elements = crate::model_domain::cross_db_handoff::elements_by_dbnum(\n        sources.cross_db_cascade_elements(),\n    );"
+            "out.cross_db_elements = crate::fast_model::cross_db_handoff::elements_by_dbnum(\n        sources.cross_db_cascade_elements(),\n    );"
         ),
         "规划器把三条级联的跨库元素原样放进计划"
     );

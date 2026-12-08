@@ -775,7 +775,7 @@ async fn hydrate_durable_unit_facts_on(
     units: &mut [UnitFacts],
 ) {
     hydrate_durable_unit_facts_with(store_is_durable, read_through, library, units, |roots| async move {
-        crate::model_domain::model_coverage::durable_roots_model_sesnos_on(db, &roots).await
+        crate::fast_model::model_coverage::durable_roots_model_sesnos_on(db, &roots).await
     })
     .await;
 }

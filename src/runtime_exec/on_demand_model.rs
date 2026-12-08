@@ -15,7 +15,7 @@ use crate::runtime_exec::increment_host::{
 };
 use crate::runtime_exec::manual_update::{generate_unit_model, generation_root_lock};
 use crate::runtime_exec::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
-use crate::model_domain::model_coverage::{
+use crate::fast_model::model_coverage::{
     SessionRule, generation_root_cache_current, generation_roots_cache_current,
     target_current_under,
 };

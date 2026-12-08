@@ -1008,7 +1008,7 @@ pub async fn dbnum_model_roots(
             .map(|root| root.generation_root.clone())
             .collect::<Vec<_>>();
         Some(
-            aios_database::model_domain::model_coverage::generation_roots_cache_current(&refnos)
+            aios_database::fast_model::model_coverage::generation_roots_cache_current(&refnos)
                 .await
                 .map_err(ApiError::from_domain)?,
         )

@@ -17,7 +17,7 @@ use crate::runtime_exec::increment_host::{
     BatchIntent, DataPhase, DiscoveredBatch, Enqueued, IncrementHost, StartupCoverage,
     StartupReconcile,
 };
-use crate::model_domain::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
+use crate::fast_model::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
 
 pub(crate) use aios_increment::reconcile::{
     StartupModelRecoveryPlan, startup_model_recovery_plan,
@@ -241,7 +241,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
     if !catalogue_behind_out_of_scope.is_empty() {
         println!(
             "{}",
-            crate::model_domain::model_coverage::behind_out_of_scope_line(
+            crate::fast_model::model_coverage::behind_out_of_scope_line(
                 &catalogue_behind_out_of_scope
             )
         );
@@ -442,7 +442,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
             model_start_sesno, state.applied_sesno, outcome.info.intent, outcome.info.task_id
         );
     }
-    for line in crate::model_domain::cross_db_handoff::replay_pending_handoffs(
+    for line in crate::fast_model::cross_db_handoff::replay_pending_handoffs(
         increment, "startup", false, None,
     )
     .await
@@ -705,7 +705,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
     if enqueued > 0 {
         increment.wake();
     }
-    let _ = crate::model_domain::cross_db_handoff::replay_pending_handoffs(
+    let _ = crate::fast_model::cross_db_handoff::replay_pending_handoffs(
         increment, "catch_up", true, only,
     )
     .await;

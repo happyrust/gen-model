@@ -405,7 +405,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // 前移 / 周期对账那一拍 / `/update/execute`。`null` = 本进程还没跑过运行期核对
         // （启动那一次在 `initialization.startup.reconcile`）；`stale_catalogue_dbnums` 非空
         // 且 `catalogue_cascade_degraded` 为真 = 前移了却没能精确反查，看 `catalogue_cascade`。
-        "catalogue_reconcile": aios_database::model_domain::model_coverage::catalogue_reconcile_snapshot(),
+        "catalogue_reconcile": aios_database::fast_model::model_coverage::catalogue_reconcile_snapshot(),
         // 运行期生成器身份核对的最近一次回执（GitHub #73；`/update/execute` 触发，启动那一次在
         // `initialization.startup.reconcile.generator_stale_dbnums`）。`null` = 本进程还没跑过；`stale` 非空 =
         // 有库的几何是别的版本 e3d-model 算的，`enqueued` 是已排整库重排的那几个。

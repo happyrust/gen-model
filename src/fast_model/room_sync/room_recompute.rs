@@ -1195,7 +1195,7 @@ async fn unresolved_elements_are_ignorable(
         .map(|r| crate::model_domain::generation_root::refno_to_e3d(*r))
         .collect();
     let Ok(gone) =
-        crate::model_domain::window_root_plan::missing_at_target(dbnum, target_sesno, candidates)
+        crate::fast_model::window_root_plan::missing_at_target(dbnum, target_sesno, candidates)
             .await
     else {
         return false;
@@ -1219,7 +1219,7 @@ async fn unresolved_elements_are_ignorable(
         .filter(|level| seen.insert(**level))
         .map(|level| crate::model_domain::generation_root::refno_to_e3d(*level))
         .collect();
-    let Ok(gone_ancestors) = crate::model_domain::window_root_plan::missing_at_target(
+    let Ok(gone_ancestors) = crate::fast_model::window_root_plan::missing_at_target(
         dbnum,
         target_sesno,
         ancestor_refnos,
@@ -1322,7 +1322,7 @@ async fn apply_targeted_room_update_for_dbnum(
                 .unwrap_or_default()
                 .max(0) as u32;
             if let Ok(roots) =
-                crate::model_domain::window_root_plan::enumerate_target_roots(dbnum, target_sesno)
+                crate::fast_model::window_root_plan::enumerate_target_roots(dbnum, target_sesno)
                     .await
             {
                 let library_roots: Vec<RefNo> = roots
@@ -1993,7 +1993,7 @@ pub(crate) async fn recompute_targeted_for_library(
     }
     // 折根要靶着本库的根清单；枚举不出来这一路定不了。
     let library_roots =
-        match crate::model_domain::window_root_plan::library_target_roots(dbnum, target_sesno)
+        match crate::fast_model::window_root_plan::library_target_roots(dbnum, target_sesno)
             .await
         {
             Ok(roots) => roots,
@@ -2080,7 +2080,7 @@ pub(crate) async fn recompute_targeted_for_library(
             .or_insert_with(|| anc.clone());
     }
     if !unresolved.is_empty() {
-        let gone = match crate::model_domain::window_root_plan::missing_at_target(
+        let gone = match crate::fast_model::window_root_plan::missing_at_target(
             dbnum,
             target_sesno,
             unresolved
@@ -2121,7 +2121,7 @@ pub(crate) async fn recompute_targeted_for_library(
                 .filter(|level| seen.insert(**level))
                 .map(|level| crate::model_domain::generation_root::refno_to_e3d(*level))
                 .collect();
-            let gone_ancestors = match crate::model_domain::window_root_plan::missing_at_target(
+            let gone_ancestors = match crate::fast_model::window_root_plan::missing_at_target(
                 dbnum,
                 target_sesno,
                 ancestor_refnos,
@@ -2572,7 +2572,7 @@ async fn recompute_dbnum_room_edges_now_inner(
         Vec::new()
     } else {
         // 覆盖面分母 = 文件侧 DbSet@T ∪ 持久层 pe 的同口径并集（issue #56）：部署包不带
-        match crate::model_domain::window_root_plan::library_target_roots(dbnum, target_sesno)
+        match crate::fast_model::window_root_plan::library_target_roots(dbnum, target_sesno)
             .await
         {
             Ok(roots) => roots,

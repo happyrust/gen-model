@@ -13,7 +13,7 @@ use crate::model_domain::generation_root::{
 };
 use crate::runtime_exec::manual_update::{ DeliveryUnitSummary, UnitPublishHint, UnitTask, collect_unit_tasks, };
 use crate::model_domain::structural_connection::{ StructuralConnectionCascade, roots_on_owner_chain, };
-use crate::model_domain::window_root_plan::{
+use crate::fast_model::window_root_plan::{
     PersistedRoot, WindowImpact, WindowRootPlan, WindowRootSources, change_metadata_tier,
     plan_window_roots,
 };

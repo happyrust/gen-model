@@ -995,7 +995,7 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
     use crate::runtime_exec::table_parity::{fresh_mem_db, init_schema_on};
     use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
 use crate::runtime_exec::task_end::{commit_task_end_on};
-    use crate::model_domain::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
+    use crate::fast_model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
     use DataFailureBooking::{Clear, Record, Untouched};
     use e3d_attlib::db1_hash;
     use e3d_io::db_element::{DbFilePin, DbSet};

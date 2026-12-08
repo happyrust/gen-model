@@ -2072,7 +2072,7 @@ impl AiosDBManager {
                             })
                             .unwrap_or(base_sesno);
                         let target_sesno = *pending_range.end() as u32;
-                        let model_plan = crate::model_domain::window_root_plan::
+                        let model_plan = crate::fast_model::window_root_plan::
                             build_effective_model_update_plan(
                                 cand.db_num,
                                 &cand.db_type,
@@ -3547,7 +3547,7 @@ impl AiosDBManager {
                 );
                 // 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素交给那个库的任务——
                 warnings.extend(
-                    crate::model_domain::cross_db_handoff::hand_off(
+                    crate::fast_model::cross_db_handoff::hand_off(
                         &self.increment,
                         dbnum,
                         &success.model_plan.cross_db_elements,

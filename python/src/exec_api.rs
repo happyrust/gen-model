@@ -685,7 +685,7 @@ pub fn execute_manual(
                     .extend(model_retry_requeue_notice(&receipt.model_retry_released));
                 let (catalogue_reconcile, generator_reconcile) = if reconcile {
                     let catalogue =
-                        aios_database::model_domain::model_coverage::reconcile_catalogue_versions_now(
+                        aios_database::fast_model::model_coverage::reconcile_catalogue_versions_now(
                             &mgr.increment,
                             EXECUTE_MANUAL_ORIGIN,
                         )
@@ -1917,7 +1917,7 @@ pub fn dbnum_roots(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::model_domain::model_coverage::generation_roots_cache_current;
+                use aios_database::fast_model::model_coverage::generation_roots_cache_current;
                 use aios_database::runtime_exec::model_dbnum_ensure::{
                     current_roots, task_roots,
                 };

@@ -1683,7 +1683,7 @@ impl E3dModelService {
         )?;
         // init 枚举出的根集顺手写进窗口规划的根集缓存——首个数据窗 `roots_S` 直接命中，
         // 不再为这个库冷枚举一遍（键：文件+sesno+口径+索引形状，同一份输入才命中）。
-        crate::model_domain::window_root_plan::remember_root_set(
+        crate::fast_model::window_root_plan::remember_root_set(
             dbnum,
             std::path::Path::new(&pin.file),
             source_sesno,

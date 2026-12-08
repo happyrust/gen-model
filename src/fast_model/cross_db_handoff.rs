@@ -283,7 +283,7 @@ pub(crate) fn model_only_batch(
 }
 
 /// I/O：在 `dbnum` 的 `DbSet@target_sesno` 上把元素折成根——`build_set` + `scan_index` + 根枚举，与
-/// [`crate::model_domain::window_root_plan::enumerate_target_roots`] 同一段。阻塞部分进 `spawn_blocking`。
+/// [`crate::fast_model::window_root_plan::enumerate_target_roots`] 同一段。阻塞部分进 `spawn_blocking`。
 pub(crate) async fn fold_at_target(
     dbnum: u32,
     target_sesno: u32,
@@ -748,7 +748,7 @@ mod tests {
             .split_once("#[cfg(test)]\nmod tests")
             .expect("tests follow").0;
         assert!(
-            planner.contains("out.cross_db_elements = crate::model_domain::cross_db_handoff::elements_by_dbnum("),
+            planner.contains("out.cross_db_elements = crate::fast_model::cross_db_handoff::elements_by_dbnum("),
             "规划器把跨库元素放进计划"
         );
         assert!(!planner.contains("cross_db_handoff::hand_off("), "规划器（预览共用）不排工");

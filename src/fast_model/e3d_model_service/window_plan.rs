@@ -920,7 +920,7 @@ impl<'a> UnitDeltaProducer<'a> {
                 &window,
                 PlanLimits::default(),
                 |diff| {
-                    crate::model_domain::window_root_plan::change_metadata_tier_with_uda(
+                    crate::fast_model::window_root_plan::change_metadata_tier_with_uda(
                         diff,
                         uda_catalog,
                     )

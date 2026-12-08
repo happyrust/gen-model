@@ -100,7 +100,7 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
     })??;
     let latest = version.sesno as i32;
     let roots =
-        crate::model_domain::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
+        crate::fast_model::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
             .await?;
     let found = crate::runtime_exec::increment_host::DiscoveredBatch {
         project: mgr.db_option.project_name.clone(),

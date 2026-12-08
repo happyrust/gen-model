@@ -243,7 +243,7 @@ pub(crate) fn collect_candidates(
         .map(|mut candidate| {
             candidate.attrs.sort();
             candidate.chain_t =
-                crate::model_domain::window_root_plan::owner_chain_t(owners, candidate.refno);
+                crate::fast_model::window_root_plan::owner_chain_t(owners, candidate.refno);
             if candidate.op.needs_base_chain() && base_lookups < BASE_CHAIN_LOOKUPS {
                 base_lookups += 1;
                 candidate.chain_s = base_chain(candidate.refno).unwrap_or_default();

@@ -273,7 +273,7 @@
 "src/fast_model/room_sync/room_read_through.rs",
 "src/model_domain/structural_connection.rs",
 "src/model_domain/cable_endpoint.rs",
-"src/model_domain/window_root_plan.rs",
+"src/fast_model/window_root_plan.rs",
 "src/model_domain/rigid_motion.rs"
 ],
 "names":[

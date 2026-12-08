@@ -29,8 +29,8 @@ use aios_database::model_domain::{
     generation_root::{GenerationRoot, GenerationRootKind, resolve_delivery_unit_types},
     model_impact::{classify_operation_effects, raw_dchc_code},
     model_update_plan::ModelWorkAction,
-    window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots},
 };
+use aios_database::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
 use aios_database::fast_model::{
     model_db_adapter::{
         PersistMedium, PersistTarget, WriteMode, persist_root_on, persist_roots_batched,
