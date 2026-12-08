@@ -382,3 +382,94 @@ Wave 6 收尾后，以下全部检查必须一次性通过才算完工。
 3. 第 7 节的文档：ADR 里的旧路径，`.github/context-cold.md`，`DbOption*.toml` 里的注释。
 4. 读取集合镜像护栏（GitHub #408）。
 5. 这条分支还没有提 PR 合入 `refactor`。
+
+## 12. 层间引用清理的执行记录与下一步计划（2026-12-08）
+
+结论：目录拆解做完了，分层还没闭合。层间向上引用从 169 处降到 30 处，`e3d_direct` 已经没有向上引用。分支头 `e038376bb`。
+
+### 第 8 节门槛的状态（在 `e038376bb` 上实测）
+
+| 门槛 | 状态 | 依据 |
+|---|---|---|
+| 8.1 目录与引用清零 | 达到 | `src/data_interface` 不存在；`src/ crates/ tests/ tools/ scripts/` 里的 14 处提及全在 `tests/fixtures` 的数据文件里 |
+| 8.2 层间无环，`fast_model` 对 `runtime_exec` 的引用为 0 | 没达到 | 向上引用 30 处，`store_ops`、`model_domain`、`fast_model`、`runtime_exec` 还在一个环上；`fast_model -> runtime_exec` 7 处。`PdmsDataInterface` 引用 0 |
+| 8.3 仓库机械守卫 | 不带 `--check-features` 通过，带上退出码 1 | 第三方包的特性差异，特殊包（`aios_core`、`surrealdb`）差异为 0；主工作区同样是 1，不是这条分支带来的 |
+| 8.4 编译 | 达到 | `forge check --lib --tests` 与三个包的检查退出码 0 |
+| 8.5 测试 | 库单测 2815 过、1 条失败；集成测试 64 条全过 | 失败的是读取集合镜像护栏（GitHub #408），主线上同样失败 |
+
+门槛之外：`check-production-no-legacy.ps1` 通过，Python 套件 60 条通过，`forge check --examples` 只有 `mbd_object_respond` 不过（它用的 `web_service` 早已不在）。
+
+### 这一段做了什么（`bd177a25f` 之后 15 个提交）
+
+口径与第 11 节相同（`output/wave3/layer_edges.py`）。139 处按做法分：
+
+| 做法 | 降了多少 |
+|---|---|
+| 整个模块按实际依赖换层（16 个模块） | 103 |
+| 小件从定义处直接取（任务锁、`DataPhase`、常量、测试钩） | 20 |
+| 下层不再点名增量宿主（改收控制面，或 `fast_model::batch_queue::BatchQueue`） | 9 |
+| CATA 闭包的进度汇报改走下层自己的汇报口 | 7 |
+
+**与第 4 节目标表不同的地方。** 下面 16 个模块的归属按实际依赖定了，没有按第 4 节的表。换之前用模块级依赖图（`output/wave3/module_graph.py try`）试算过，新增的向上引用为 0 才换。
+
+| 模块 | 计划里在 | 现在在 | 理由 |
+|---|---|---|---|
+| `pe_batch`、`mirror_spool` | store_ops | e3d_direct | 读透通道在用，自己不依赖上层（第 5 节第 1 条允许） |
+| `cata_closure`、`cata_closure_cache`、`on_demand_db` | e3d_direct | model_domain | 与 `cata_dependency` 互相调用，还写 `parse_error` 台账 |
+| `direct_tree` | e3d_direct | model_domain | 它用生成根与分组的规则，下层没人用它 |
+| `fast_delete`、`storage_upgrade` | store_ops | runtime_exec | 是编排，要拿任务锁、调宿主（第 5 节第 2 条的方向） |
+| `model_concurrency` | runtime_exec | model_domain | 不依赖任何层，被下层用 |
+| `window_root_plan`、`model_coverage`、`cross_db_handoff`、`name_keyed_ledger` | model_domain | fast_model | 它们调用模型服务与内存库，模型服务也调用它们 |
+| `model_source` | e3d_direct | fast_model | 它从模型服务取 MDB 成员清单 |
+| `task_registry`、`task_history_log` | runtime_exec | store_ops | 进程级的任务表，各层都读，自己不依赖上层；与任务锁 `commit_locks` 放在一起。第 3 节的图把「任务账本」画在 runtime_exec，这一条与图不同 |
+
+**顺带修掉的缺陷。** Wave 1 加的「有没有数据批次在跑」探针从没人注册，这条分支上它一直回答「没有」。`24f39505d` 先补了注册，`e038376bb` 随任务登记表下沉把探针删掉、恢复成直接调用。教训：用注册式探针切依赖，必须同时有一条测试验注册。现存的一个（依赖进度汇报口）在进入任务域之前注册，有测试钉着顺序。
+
+### 剩下的 30 处
+
+| 组 | 处数 | 在哪 |
+|---|---|---|
+| `store_ops -> model_domain / runtime_exec` | 10 | `dbnum_consistency` 4，`window_landing` 3，`increment_tail` 2，`dbnum_state` 1 |
+| `model_domain -> fast_model` | 6 | `direct_tree` 2（`LineageStep`），`datacenter_delete_reader`、`rigid_motion`、`task_change_list`、`unit_geometry_snapshot` 各 1 |
+| `model_domain / fast_model -> manual_update` | 5 | `model_update_plan` 4，`window_root_plan` 1，都是汇总核心（净变更、属主图、单元汇总） |
+| `fast_model -> runtime_exec` 其余 | 6 | `node_model_status` 3，`helper` 的两个函数 2，清理权限令牌 1 |
+| `store_ops -> fast_model` | 3 | `read_via` 用写车道 |
+
+### 下一步计划
+
+**阶段 A：把 30 处切到 0。** 七个单元，每个单元编译检查后单独提交，每两三个单元跑一次全量库单测再推送。完成判据：`layer_edges.py` 报 0，环上的层为空。
+
+| 单元 | 处数 | 做法 | 侵入程度 |
+|---|---|---|---|
+| A1 | 3 | `node_model_status` 整个换到 runtime_exec，下层没人用它 | 只改路径 |
+| A2 | 7 | `dbnum_consistency`、`window_landing` 整个换到 runtime_exec（A1 之后下层没人用它们） | 只改路径 |
+| A3 | 3 | `session_time_rfc3339` 下沉到 `primitives`；当前任务的源令牌改由任务域入口注册的提供者给，与进度汇报口同一处注册、同样带测试；`increment_tail` 换到 model_domain | 两处小改加一次换层 |
+| A4 | 3 | 写车道 `model_write_lanes` 与 `concurrency` 下沉到 store_ops，其中开连接的那一处改成传入 | 两个模块换层加一处签名 |
+| A5 | 5 | 把 `manual_update/rollup.rs` 里的汇总核心抽成 `model_domain::unit_rollup`：41 个条目、948 行，只依赖模型域及以下（`output/wave3/item_closure.py` 实测）；原处 `pub use` 保持路径 | 这一阶段最大的一刀 |
+| A6 | 6 | `LineageStep`、`owner_chain_t` 下沉；`unit_geometry_snapshot`、`datacenter_delete_reader` 换到 fast_model；`rigid_motion` 里碰投影几何的函数随使用者上移，纯类型留下 | 小 |
+| A7 | 3 | `helper` 的两个渲染函数下沉到 store_ops；清理权限令牌的类型挪到内存库模块，用源码护栏保证只有 `projection_removal` 构造它 | 小 |
+
+**阶段 B：第 6 节第 6 项的整理。**
+
+1. `AiosDBManager` 的 `impl` 现在散在 4 个文件（`db_model`、`increment_manager`、`manual_update`、`on_demand_model`），计划要求最多 2 个。
+2. 只为测试存在的 5 个模块还在 `src/runtime_exec`：`direct_window_replay_parity`（1596 行）、`core3d_reference`（509）、`issue10_direct_add_node`（232）、`table_parity`（181）、`projection_removal_contract`。按第 4 节移到 `tests/` 或对应模块的 `#[cfg(test)]` 下。
+3. `legacy_*_guard` 与 `sys_metadata_has_no_bootstrap_of_its_own` 在 `src/runtime_exec/mod.rs`。第 7 节允许这个位置，不动。
+
+**阶段 C：三处原有的红。** 第 8 节按字面要求全绿，这三处不是本分支带来的，要定怎么处理。
+
+1. 读取集合镜像护栏（#408）。本地有修复分支 `fix/read-set-runtime-union-408`。建议并进来。
+2. `check_repo_invariants.py --check-features`。先查明这 26 条差异是不是只在 Windows 目标上出现，是的话在门槛里写明在哪个平台上跑。
+3. 示例 `mbd_object_respond`。不在门槛里，建议单独删或修。
+
+**阶段 D：文档与合入。**
+
+1. 第 3 节的图与第 4 节的表按上面 16 个模块的实际归属改写。
+2. 第 7 节的文档：还在用的文档里的旧路径（`.github/context-cold.md`、`DbOption*.toml` 的注释、活着的 ADR）。历史记录与 `verification/` 下的快照不改。
+3. 第 8 节全套门槛在最终头上一次跑完，结果写进本节。
+4. 提 PR 合入 `refactor`。
+
+### 风险
+
+- A5 搬动 948 行，源码文字护栏可能钉着 `rollup.rs` 里的片段，要跟着改。
+- A3 新增一个注册式提供者。注册点与测试照进度汇报口的做法来，不再出现漏注册。
+- 每次换层都会改 `aios-server`、`aios-probes`、`aios-py` 里的路径，靠三个包的编译检查兜住。按目录清单扫描的检查（`check-production-no-legacy.ps1`）要跟着改清单，`41d87af78` 补过一次。
