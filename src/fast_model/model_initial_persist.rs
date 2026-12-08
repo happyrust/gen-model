@@ -8,9 +8,9 @@ use aios_core::RefnoEnum;
 use aios_core::accel_tree::acceleration_tree::RStarBoundingBox;
 use e3d_io::refno::RefNo;
 
-use crate::model_domain::generation_root::refno_from_e3d;
 use crate::fast_model::model_db_adapter::{
-    PUBLICATION_STATEMENT_HARD_CAP, WriteMode, publication_transaction, render_records,
+    PUBLICATION_STATEMENT_HARD_CAP, WriteMode, collect_spatial_index_update,
+    publication_transaction, render_records, render_root_auxiliary_sql,
 };
 use crate::fast_model::model_memory_store::{ProjectionCommit, RootReceipt};
 use crate::fast_model::room_model::MemoryRoomCalculator;
@@ -100,7 +100,7 @@ pub(crate) fn render_root(
     };
     drop(records_probe);
     // 房间关卡（ADR-073 D1 / D2）：算不出来 = 该根死信，同片其余根照常。
-    let room_edges = match rooms {
+    let (room_edges, room_sql) = match rooms {
         Some(calculator) if !records.is_empty() => {
             let calculate_probe = crate::bench_probe::span("init.render.room_calculate");
             let edges = calculator.calculate_for_root(records).map_err(|error| {
@@ -108,37 +108,28 @@ pub(crate) fn render_root(
             })?;
             drop(calculate_probe);
             let _edges_probe = crate::bench_probe::span("init.render.room_edges");
-            body.push_str(&calculator.render_root_room_edges(records, &edges));
-            edges.len()
+            (edges.len(), calculator.render_root_room_edges(records, &edges))
         }
-        _ => 0,
+        _ => (0, String::new()),
     };
-    // `pe_ptset` 行与房间边同一个位置：这一根的几何之后、同一笔（ptset 分表计划 W2，与 `model_db_adapter::persist_group`
-    // 同一条规矩）。初始化前库里没有旧行（重初始化的整库 wipe 把 `pe_ptset` 一起按 Ref0 区间删了），所以不清只写；
-    // 没带点集的提交（盘上没这一格的旧产物）一行不写。
-    let ptset_rows = match commit.point_sets.as_ref() {
-        Some(point_sets) => {
-            body.push_str(&crate::fast_model::ptset_rows::render_rows(receipt.source_sesno, point_sets));
-            point_sets.len()
-        }
-        None => 0,
-    };
+    let aux = render_root_auxiliary_sql(
+        root,
+        Some(receipt.source_sesno),
+        &room_sql,
+        commit.point_sets.as_deref(),
+        None,
+    );
+    body.push_str(&aux.sql);
+    let spatial = collect_spatial_index_update(records);
     let rendered = RenderedRoot {
         root,
         body,
         receipt: receipt.clone(),
         records: records.len(),
         room_edges,
-        ptset_rows,
-        tree_boxes: records
-            .iter()
-            .filter_map(crate::fast_model::aabb_tree::projected_tree_entry)
-            .collect(),
-        refreshed: records
-            .iter()
-            .filter(|record| record.tube.is_none())
-            .map(|record| refno_from_e3d(record.source_refno))
-            .collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
+        ptset_rows: aux.ptset_rows,
+        tree_boxes: spatial.tree_boxes,
+        refreshed: spatial.refreshed,
     };
     let bytes = rendered.estimated_bytes();
     if bytes > cap {

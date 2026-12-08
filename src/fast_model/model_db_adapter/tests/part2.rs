@@ -1380,8 +1380,11 @@ fn room_membership_is_computed_per_root_before_the_write_and_rides_the_same_tran
     let group_call_at = batched.find("match persist_group(").expect("过了关卡的根才逐根进事务");
     assert!(stage_at < failed_at && failed_at < group_call_at, "顺序：逐根算房间 → 算不出来的根剔出组 → 组事务");
     let group = pin_slice(&production, "async fn persist_group(", "\npub async fn ensure_root_cached(");
+    let aux_helper = pin_slice(&production, "pub(crate) fn render_root_auxiliary_sql(", "async fn persist_group(");
+    assert!(aux_helper.contains("sql.push_str(room_statements)"), "辅助渲染保留房间边优先拼接: {aux_helper}");
     let render_at = group.find("render_record_chunks(&live.claimed, mode, &mut tube_slots)").expect("几何段按条数切块渲染");
-    let attach_at = group.find("sql.push_str(&live.room_statements)").expect("房间边拼进这一根的末块");
+    assert!(group.contains("&live.room_statements,"), "组渲染传入本根房间边: {group}");
+    let attach_at = group.find("append_to_last_piece(&mut rendered, aux.sql)").expect("房间边拼进这一根的末块");
     // 收尾段没有逐根的章要盖（ADR-079）；唯一的 epilogue 是调用方给的 F3 落库那一句（水位行上一格，不是逐根回执）。
     let pack_at = group
         .find("pack_publication_transactions(&prelude, &pieces, epilogue, touches_geometry)")

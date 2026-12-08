@@ -633,6 +633,8 @@ def check_fast_model_seams() -> None:
         fail("fast_model::e3d_mesh_store must not depend on mesh_lod1")
     if "window_root_plan" in adj.get("e3d_model_service", set()):
         fail("fast_model::e3d_model_service must not depend on window_root_plan")
+    if "shape_save" in adj.get("pdms_inst", set()):
+        fail("fast_model::pdms_inst must not depend on shape_save")
 
 
 def main() -> int:

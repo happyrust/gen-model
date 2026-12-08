@@ -1114,6 +1114,76 @@ fn publication_failure_kind(error: &anyhow::Error) -> PersistFailureKind {
     }
 }
 
+pub(crate) struct SpatialIndexUpdate {
+    pub(crate) tree_boxes: Vec<aios_core::accel_tree::acceleration_tree::RStarBoundingBox>,
+    pub(crate) refreshed: Vec<RefnoEnum>,
+}
+
+pub(crate) fn collect_spatial_index_update(
+    records: &[ProjectedGeometry],
+) -> SpatialIndexUpdate {
+    let tree_boxes = records
+        .iter()
+        .filter_map(crate::fast_model::aabb_tree::projected_tree_entry)
+        .collect::<Vec<_>>();
+    let refreshed = records
+        .iter()
+        .filter(|record| record.tube.is_none())
+        .map(|record| refno_from_e3d(record.source_refno))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    SpatialIndexUpdate {
+        tree_boxes,
+        refreshed,
+    }
+}
+
+pub(crate) struct RootAuxiliarySql {
+    pub(crate) sql: String,
+    pub(crate) ptset_rows: usize,
+}
+
+pub(crate) fn render_root_auxiliary_sql(
+    root: RefNo,
+    source_sesno: Option<u32>,
+    room_statements: &str,
+    point_sets: Option<&[crate::fast_model::ptset_rows::ProjectedPointSet]>,
+    lines: Option<&[crate::fast_model::model_memory_store::ProjectedLine]>,
+) -> RootAuxiliarySql {
+    let mut sql = String::new();
+    if !room_statements.is_empty() {
+        sql.push_str(room_statements);
+    }
+    let ptset_rows = match (source_sesno, point_sets) {
+        (Some(sesno), Some(point_sets)) => {
+            let rows = crate::fast_model::ptset_rows::render_rows(sesno, point_sets);
+            if !rows.is_empty() {
+                sql.push_str(&rows);
+            }
+            point_sets.len()
+        }
+        _ => 0,
+    };
+    if let (Some(sesno), Some(lines)) = (source_sesno, lines) {
+        let rows = crate::fast_model::line_rows::render_rows(root, sesno, lines);
+        if !rows.is_empty() {
+            sql.push_str(&rows);
+        }
+    }
+    RootAuxiliarySql { sql, ptset_rows }
+}
+
+fn append_to_last_piece(pieces: &mut Vec<(usize, String)>, sql: String) {
+    if sql.is_empty() {
+        return;
+    }
+    match pieces.last_mut() {
+        Some((_, last)) => last.push_str(&sql),
+        None => pieces.push((0, sql)),
+    }
+}
+
 /// 一组过了房间关卡的根：渲一笔、发一笔。失败即返回 Err，调用方把这一组记成失败。
 /// `epilogue` 是调用方要随本组**最后一笔**一起提交的语句（[`stray_room_generation_statement`]：本组按另一代写边时
 /// 在水位行上记一笔，F3 落库）；本组一条几何都没有（只有回执没有几何的根）时不带——没有边可陈旧，不必记。
@@ -1149,18 +1219,10 @@ async fn persist_group(
         .map(|record| (record.source_refno.word0, record.source_refno.word1))
         .collect::<BTreeSet<_>>();
 
-    let deferred_refresh = records
-        .iter()
-        .filter(|record| record.tube.is_none())
-        .map(|record| refno_from_e3d(record.source_refno))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let spatial = collect_spatial_index_update(&records);
+    let deferred_refresh = spatial.refreshed;
     // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb.d` 的同一份值，提交后直接进树。
-    let tree_boxes = records
-        .iter()
-        .filter_map(crate::fast_model::aabb_tree::projected_tree_entry)
-        .collect::<Vec<_>>();
+    let tree_boxes = spatial.tree_boxes;
 
     // 几何段：**逐根**渲染，每根再按 [`PERSIST_CHUNK`] 条切块。这一根的两张房间边紧跟在
     let mut pieces: Vec<(usize, String)> = Vec::new();
@@ -1181,42 +1243,15 @@ async fn persist_group(
         let mut rendered = render_record_chunks(&live.claimed, mode, &mut tube_slots)
             .with_context(|| format!("render root {}", live.share.root))
             .context(DeterministicPublicationFailure)?;
-        if !live.room_statements.is_empty() {
-            match rendered.last_mut() {
-                Some((_, sql)) => sql.push_str(&live.room_statements),
-                None => rendered.push((0, live.room_statements.clone())),
-            }
-        }
-        // `pe_ptset` 行与房间边同一个位置：这一根最后一块几何之后、同一笔事务（ptset 分表计划 D1 (a)：进事务、不进
-        // 块字节）。只有带回执的根才渲（有回执 = 整根全集，前面整片删也只对它们清了旧行）；没有点集条目的根
-        if let (Some(point_sets), Some(receipt)) =
-            (live.share.point_sets.as_ref(), live.share.receipt.as_ref())
-        {
-            let rows = crate::fast_model::ptset_rows::render_rows(receipt.source_sesno, point_sets);
-            ptset_rows += point_sets.len();
-            if !rows.is_empty() {
-                match rendered.last_mut() {
-                    Some((_, sql)) => sql.push_str(&rows),
-                    None => rendered.push((0, rows)),
-                }
-            }
-        }
-        // `model_line` 独立分表行：绝不写入 `inst_relate` / `tubi_relate` / `aabb` / `room_relate`。
-        if let (Some(lines), Some(receipt)) =
-            (live.share.lines.as_ref(), live.share.receipt.as_ref())
-        {
-            let rows = crate::fast_model::line_rows::render_rows(
-                live.share.root,
-                receipt.source_sesno,
-                lines,
-            );
-            if !rows.is_empty() {
-                match rendered.last_mut() {
-                    Some((_, sql)) => sql.push_str(&rows),
-                    None => rendered.push((0, rows)),
-                }
-            }
-        }
+        let aux = render_root_auxiliary_sql(
+            live.share.root,
+            live.share.receipt.as_ref().map(|receipt| receipt.source_sesno),
+            &live.room_statements,
+            live.share.point_sets.as_deref(),
+            live.share.lines.as_deref(),
+        );
+        ptset_rows += aux.ptset_rows;
+        append_to_last_piece(&mut rendered, aux.sql);
         pieces.extend(rendered);
     }
     drop(render_probe);
@@ -1454,18 +1489,10 @@ async fn persist_root_impl(
     // 清边跟着删除走、排重算跟着回执走，两笔不能对调：
     //   不会被清——`fn::room_relate_of` 照样把它们取出来。
 
-    let deferred_refresh = records
-        .iter()
-        .filter(|record| record.tube.is_none())
-        .map(|record| refno_from_e3d(record.source_refno))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let spatial = collect_spatial_index_update(&records);
+    let deferred_refresh = spatial.refreshed;
     // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb.d` 的同一份值，提交后直接进树。
-    let tree_boxes = records
-        .iter()
-        .filter_map(crate::fast_model::aabb_tree::projected_tree_entry)
-        .collect::<Vec<_>>();
+    let tree_boxes = spatial.tree_boxes;
 
     // **一根一串事务，按 [`PERSIST_CHUNK`] 条装块。** 删整片与清边进第一笔；库里不再有逐根的章
     // 可盖（`gen_root` 退役，ADR-079），「这根这一版成了」在全部笔提交之后记进进程内账本
@@ -1479,42 +1506,29 @@ async fn persist_root_impl(
     let mut tube_slots = BTreeMap::<(u32, u32), usize>::new();
     let mut pieces = render_record_chunks(&records, mode, &mut tube_slots)?;
     // `pe_ptset` 行跟在最后一块几何后面、同一笔事务（与 `persist_group` 同一条规矩）：只有带回执、且内存里有点集条目的根才渲。
-    let ptset_live = match (reconciliation_ready, point_sets.as_ref(), receipt.as_ref()) {
-        (true, Some(point_sets), Some(receipt)) => Some((receipt.source_sesno, point_sets)),
-        _ => None,
+    let source_sesno = if reconciliation_ready {
+        receipt.as_ref().map(|receipt| receipt.source_sesno)
+    } else {
+        None
     };
-    if let Some((sesno, point_sets)) = ptset_live {
-        let rows = crate::fast_model::ptset_rows::render_rows(sesno, point_sets);
-        if !rows.is_empty() {
-            match pieces.last_mut() {
-                Some((_, sql)) => sql.push_str(&rows),
-                None => pieces.push((0, rows)),
-            }
-        }
-    }
-    let lines_live = match (reconciliation_ready, lines.as_ref(), receipt.as_ref()) {
-        (true, Some(lines), Some(receipt)) => Some((receipt.source_sesno, lines)),
-        _ => None,
-    };
-    if let Some((sesno, lines)) = lines_live {
-        let rows = crate::fast_model::line_rows::render_rows(root, sesno, lines);
-        if !rows.is_empty() {
-            match pieces.last_mut() {
-                Some((_, sql)) => sql.push_str(&rows),
-                None => pieces.push((0, rows)),
-            }
-        }
-    }
+    let aux = render_root_auxiliary_sql(
+        root,
+        source_sesno,
+        "",
+        point_sets.as_deref(),
+        lines.as_deref(),
+    );
+    append_to_last_piece(&mut pieces, aux.sql);
 
     let mut prelude = String::new();
     // 整片删排在分支重置**之前**：它靠 `tubi_relate` 行上的 `aabb` / `world_trans` 指针去删
     // 管身的盒与变换，重置先把关系行删光的话，它读到的就是空集（管身的盒与变换按身份做键、
     // 插入又是 `INSERT IGNORE`，没删掉就等于把第一次发布的几何永久钉在那条槽位上）。
     prelude.push_str(&render_slice_delete(&sliced_roots));
-    if ptset_live.is_some() {
+    if source_sesno.is_some() && point_sets.is_some() {
         prelude.push_str(&crate::fast_model::ptset_rows::render_root_clear(root));
     }
-    if lines_live.is_some() {
+    if source_sesno.is_some() && lines.is_some() {
         prelude.push_str(&crate::fast_model::line_rows::render_root_clear(root));
     }
     for &(word0, word1) in &branches {
