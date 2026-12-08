@@ -688,7 +688,7 @@ pub(crate) async fn wipe_after_failure_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     dbnum: u32,
 ) -> anyhow::Result<()> {
-    crate::store_ops::fast_delete::wipe_dbnum_for_reinit_on(db, dbnum)
+    crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(db, dbnum)
         .await
         .map(|wiped| {
             println!("dbnum={dbnum} 基线失败清库完成：PE={}", wiped.pe_rows);

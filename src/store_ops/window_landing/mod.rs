@@ -850,7 +850,7 @@ use aios_increment::write_state::WriteIntent;
     /// 那组现成的崩溃点对拍（`direct_window_replay_parity`）直接执行渲染好的事务，不经过窗口落库口，
     #[tokio::test]
     async fn a_window_stopped_anywhere_never_leaves_a_stale_index_in_use() {
-        use crate::store_ops::fast_delete::rollback_to_watermark_on;
+        use crate::runtime_exec::fast_delete::rollback_to_watermark_on;
         use crate::store_ops::tree_idx::{self, Reconciled};
         use crate::store_ops::write_state;
 use aios_increment::write_state::WriteIntent;

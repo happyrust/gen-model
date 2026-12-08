@@ -540,7 +540,7 @@ async fn production_window_replay_converges_from_every_crash_point() {
 /// 的库直接被当成重放的起点），现在先 `rollback_to_watermark(dbnum, S, intent)` 把
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rolled_back_window_reruns_into_the_same_state_as_one_clean_pass() {
-    use crate::store_ops::fast_delete::rollback_to_watermark_on;
+    use crate::runtime_exec::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     for elements in [1usize, 2, 1000] {
@@ -607,7 +607,7 @@ async fn a_rolled_back_window_reruns_into_the_same_state_as_one_clean_pass() {
 /// 夹具刻意补上 `site → equi` 那条边：原来的 `base_statements` 里 EQUI 没有入边，
 #[tokio::test(flavor = "multi_thread")]
 async fn a_modified_element_keeps_the_membership_edge_its_unchanged_owner_owns() {
-    use crate::store_ops::fast_delete::rollback_to_watermark_on;
+    use crate::runtime_exec::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     let db = seeded_db("membership_edge").await;
@@ -664,7 +664,7 @@ async fn a_modified_element_keeps_the_membership_edge_its_unchanged_owner_owns()
 /// 回退把三枚水位一起退回 S（ADR-072 D3「崩溃不分面」），模型面 / 房间面的行按谓词一起走，
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rollback_takes_every_face_back_to_s_and_leaves_the_older_rows_alone() {
-    use crate::store_ops::fast_delete::rollback_to_watermark_on;
+    use crate::runtime_exec::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     let db = seeded_db("rollback_faces").await;
@@ -1261,7 +1261,7 @@ async fn assert_converged(
 /// → 重启见 `writing` → `rollback_to_watermark(S, ApplyWindow)` → 重跑 → 逐表与一次成功相等。
 #[tokio::test(flavor = "multi_thread")]
 async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_the_clean_state() {
-    use crate::store_ops::fast_delete::rollback_to_watermark_on;
+    use crate::runtime_exec::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     let steps = apply_window_steps(&f);
@@ -1332,7 +1332,7 @@ async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_t
 /// 整库房间边，`model_sesno` 退到 S、`applied_sesno` 原地不动；重跑就是同意图的
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_watermark_and_reruns() {
-    use crate::store_ops::fast_delete::rollback_to_watermark_on;
+    use crate::runtime_exec::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     // 数据面已到 T、模型 / 房间面停在 S 的库：数据块 + 尾事务，再把模型 / 房间水位摆在 S。
@@ -1408,7 +1408,7 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
 /// 数据块用基线的 `Fresh` 写法（只插不删），尾事务是基线那一句水位推进；模型 / 房间 / 收尾同上。
 #[tokio::test(flavor = "multi_thread")]
 async fn an_initialization_killed_at_any_step_wipes_and_reruns_from_scratch() {
-    use crate::store_ops::fast_delete::rollback_to_watermark_on;
+    use crate::runtime_exec::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
     let steps = initialization_steps(&f);

@@ -2289,7 +2289,7 @@ mod tests {
             state.pending.get_mut(&key).expect("registered").status = PendingStatus::Persisting;
         }
 
-        let model_face = crate::store_ops::fast_delete::wipe_dbnum_model_face(
+        let model_face = crate::runtime_exec::fast_delete::wipe_dbnum_model_face(
             dbnum,
             crate::runtime_exec::mesh_purge::ClearGeometry::Keep,
         )
@@ -2297,12 +2297,12 @@ mod tests {
         .expect_err("the write-behind is writing the dbnum");
         assert_eq!(
             model_face
-                .downcast_ref::<crate::store_ops::fast_delete::ModelFaceGenerationBusy>()
+                .downcast_ref::<crate::runtime_exec::fast_delete::ModelFaceGenerationBusy>()
                 .map(|busy| (busy.dbnum, busy.holder)),
             Some((dbnum, "写后台批次")),
             "{model_face:#}"
         );
-        let upgrade = crate::store_ops::fast_delete::wipe_dbnum_for_upgrade(dbnum)
+        let upgrade = crate::runtime_exec::fast_delete::wipe_dbnum_for_upgrade(dbnum)
             .await
             .expect_err("the write-behind is writing the dbnum");
         assert!(

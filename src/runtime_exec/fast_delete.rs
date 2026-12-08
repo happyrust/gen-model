@@ -469,7 +469,7 @@ pub async fn rollback_to_watermark(
         });
     }
 
-    let _commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
+    let _commit_guard = crate::store_ops::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
     let _state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
@@ -875,7 +875,7 @@ pub(crate) async fn wipe_dbnum_for_upgrade_on(
     }
     aios_increment::pe_batch::require_no_event_on(db).await?;
     let started = Instant::now();
-    let commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
+    let commit_guard = crate::store_ops::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
     let state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
@@ -929,7 +929,7 @@ pub(crate) fn union_catalogue_dbnums(
 /// 锁序与 [`wipe_dbnum_rows`] 相同。
 pub async fn wipe_shared_parse_rows_for_upgrade() -> anyhow::Result<SharedParseWipeReport> {
     aios_increment::pe_batch::require_no_event_on(&SUL_DB).await?;
-    let _commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
+    let _commit_guard = crate::store_ops::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
     let _state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
@@ -1207,7 +1207,7 @@ pub async fn wipe_dbnum_model_face(
     let busy = |holder| ModelFaceGenerationBusy { dbnum, holder };
     let _generation = crate::fast_model::e3d_model_service::try_lock_db_generation(dbnum)
         .map_err(|_| busy("生成"))?;
-    let _task = super::commit_locks::try_lock_dbnum_task(dbnum)
+    let _task = crate::store_ops::commit_locks::try_lock_dbnum_task(dbnum)
         .map_err(|_| busy("任务"))?;
     let queued = crate::fast_model::model_write_behind::quiesce_dbnum_for_wipe(dbnum)
         .map_err(|_| busy("写后台批次"))?;
@@ -1217,7 +1217,7 @@ pub async fn wipe_dbnum_model_face(
             queued.purged, queued.stale
         );
     }
-    let _commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
+    let _commit_guard = crate::store_ops::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
     let _state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
@@ -1435,7 +1435,7 @@ async fn wipe_dbnum_rows_guarded_on(
     }
     aios_increment::pe_batch::require_no_event_on(db).await?;
     let started = Instant::now();
-    let _commit_guard = super::commit_locks::DATA_COMMIT_SERIAL
+    let _commit_guard = crate::store_ops::commit_locks::DATA_COMMIT_SERIAL
         .lock()
         .await;
     let _state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE

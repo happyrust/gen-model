@@ -2,7 +2,6 @@ pub(crate) mod commit_locks;
 pub(crate) mod read_via;
 pub mod tree_idx;
 pub mod pe_hierarchy;
-pub mod fast_delete;
 pub mod element_batch;
 pub mod persist_writer;
 pub mod window_landing;

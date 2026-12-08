@@ -1143,11 +1143,11 @@ pub async fn dbnum_model_delete(
     // 「一并删除网格文件」那一格只是一个开关：收键 / 删行 / 删几何的先后都在 `wipe_dbnum_model_face`
     // 里（生成锁之内收、行删完再清；spec §4.5.1D），handler 自己不收键、不删文件。
     let geometry = aios_database::runtime_exec::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
-    let result = aios_database::store_ops::fast_delete::wipe_dbnum_model_face(dbnum, geometry)
+    let result = aios_database::runtime_exec::fast_delete::wipe_dbnum_model_face(dbnum, geometry)
         .await
         .map_err(|error| {
             if error
-                .downcast_ref::<aios_database::store_ops::fast_delete::ModelFaceGenerationBusy>()
+                .downcast_ref::<aios_database::runtime_exec::fast_delete::ModelFaceGenerationBusy>()
                 .is_some()
             {
                 ApiError::conflict(error.to_string())
@@ -1201,7 +1201,7 @@ pub async fn dbnum_fast_delete(
 
     ensure_dbnum_mutation_idle(&state.increment, dbnum)?;
 
-    let result = aios_database::store_ops::fast_delete::delete_dbnum_fast(dbnum)
+    let result = aios_database::runtime_exec::fast_delete::delete_dbnum_fast(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
     serde_json::to_value(&result)
@@ -1217,7 +1217,7 @@ pub async fn dbnum_prune_above_preview(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &query.identity)?;
     let preview =
-        aios_database::store_ops::fast_delete::preview_prune_above_watermark(dbnum, watermark)
+        aios_database::runtime_exec::fast_delete::preview_prune_above_watermark(dbnum, watermark)
             .await
             .map_err(ApiError::from_domain)?;
     serde_json::to_value(preview)

@@ -58,7 +58,7 @@ pub struct StorageUpgradeProgress {
     pub full_scope: bool,
     /// 整库升级开始前清掉的目录库解析数据。部分名单没有这一格。
     #[serde(default)]
-    pub shared_wipe: Option<crate::store_ops::fast_delete::SharedParseWipeReport>,
+    pub shared_wipe: Option<crate::runtime_exec::fast_delete::SharedParseWipeReport>,
     /// 批次还在入队。这段时间任务号还没写上，缺任务号不能判失败。
     #[serde(default)]
     pub scheduling: bool,
@@ -440,7 +440,7 @@ pub async fn start(
             "存储架构升级：先清目录库解析行、cata_dependency_state 和 parse_error，再逐库重新解析"
         );
         Some(
-            crate::store_ops::fast_delete::wipe_shared_parse_rows_for_upgrade()
+            crate::runtime_exec::fast_delete::wipe_shared_parse_rows_for_upgrade()
                 .await
                 .map_err(|error| {
                     anyhow::anyhow!("升级前清理目录库解析数据失败，未排重新解析批次: {error:#}")

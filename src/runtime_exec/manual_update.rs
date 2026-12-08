@@ -910,7 +910,7 @@ impl AiosDBManager {
         if baseline_has_uncommitted_rows(count, applied_sesno) {
             // 半截基线只有一种清法（ADR-071 S5，d-300）：没有「预备中的初始化 run」可认领它。
             let wiped =
-                crate::store_ops::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await?;
+                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await?;
             println!(
                 "dbnum={dbnum} 清理未提交基线残留 PE={}，从水位 0 重新解析",
                 wiped.pe_rows
@@ -3072,9 +3072,9 @@ impl AiosDBManager {
             let purge_geometry =
                 crate::store_ops::storage_upgrade::purges_geometry_on(env.db, dbnum).await;
             let wiped = if purge_geometry {
-                crate::store_ops::fast_delete::wipe_dbnum_for_upgrade_on(env.db, dbnum).await
+                crate::runtime_exec::fast_delete::wipe_dbnum_for_upgrade_on(env.db, dbnum).await
             } else {
-                crate::store_ops::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await
+                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await
             };
             match wiped {
                 Ok(report) => {

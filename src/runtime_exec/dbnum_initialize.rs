@@ -1007,7 +1007,7 @@ pub(crate) async fn clear_model_face_before_initial_on(
     }
     let mut cleared = 0usize;
     for pass in 1..=ENTRY_CLEAR_PASSES {
-        let scope = crate::store_ops::fast_delete::model_face_scope_on(db, dbnum)
+        let scope = crate::runtime_exec::fast_delete::model_face_scope_on(db, dbnum)
             .await
             .context("拒绝 Initial 直写（先人工核对这些行）")?;
         if scope.is_empty() {
@@ -1021,7 +1021,7 @@ pub(crate) async fn clear_model_face_before_initial_on(
             );
         }
         cleared += scope.residue_rows;
-        crate::store_ops::fast_delete::wipe_model_face_residue_on(db, dbnum, scope.ref0s)
+        crate::runtime_exec::fast_delete::wipe_model_face_residue_on(db, dbnum, scope.ref0s)
             .await?;
         #[cfg(test)]
         if let Ok(Some(landing)) =
@@ -1031,7 +1031,7 @@ pub(crate) async fn clear_model_face_before_initial_on(
         }
         // 区间之外、`dbnum` 列还点得到的残留 wipe 够不着——删完复查。
         let leftover =
-            crate::store_ops::fast_delete::model_face_residue_rows_on(db, dbnum).await?;
+            crate::runtime_exec::fast_delete::model_face_residue_rows_on(db, dbnum).await?;
         if leftover == 0 {
             return Ok(cleared);
         }

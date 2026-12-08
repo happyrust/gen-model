@@ -1607,7 +1607,7 @@ mod tests {
             refresh.contains("forget_persisted_catalogue_rows(ForgetScope::Catalogue(dbnum))"),
             "Replace / 墓碑之后必须忘掉那一库"
         );
-        let wipe = include_str!("../store_ops/fast_delete.rs")
+        let wipe = include_str!("../runtime_exec/fast_delete.rs")
             .split_once("pub(crate) async fn wipe_dbnum_for_reinit(")
             .expect("wipe 入口还在").1;
         assert!(
@@ -1617,7 +1617,7 @@ mod tests {
         );
         // 运维口 `DELETE /dbnums/{dbnum}`：同样清行，同样得忘——删的若是目录库，别的任务会因
         // memo 跳过它的依赖行不发；投影里那个库的根也一并清掉。
-        let delete = include_str!("../store_ops/fast_delete.rs")
+        let delete = include_str!("../runtime_exec/fast_delete.rs")
             .split_once("pub async fn delete_dbnum_fast(")
             .expect("delete_dbnum_fast 还在")
             .1

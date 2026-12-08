@@ -2930,7 +2930,7 @@ pub fn delete_dbnum(py: Python<'_>, dbnum: u32, purge_meshes: bool) -> PyResult<
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::store_ops::fast_delete::{
+                use aios_database::runtime_exec::fast_delete::{
                     ModelFaceGenerationBusy, wipe_dbnum_model_face,
                 };
                 use aios_database::runtime_exec::mesh_purge::ClearGeometry;
