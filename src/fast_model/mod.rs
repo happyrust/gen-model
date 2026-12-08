@@ -149,6 +149,7 @@ pub mod window_root_plan;
 pub mod model_coverage;
 /// 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素，窗口落地之后在那个库的文件最新会话上
 pub mod cross_db_handoff;
+pub mod name_keyed_ledger;
 
 use aios_core::RefU64;
 use dashmap::{DashMap, DashSet};

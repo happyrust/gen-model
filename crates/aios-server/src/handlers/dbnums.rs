@@ -488,7 +488,7 @@ pub async fn name_diff(
                     format!("dbnum {dbnum} 还没有入库（应用水位为 0）：缺省入口没有目标会话"),
                 )
             })?;
-            let ledger = aios_database::model_domain::name_keyed_ledger::read_published_ledger(
+            let ledger = aios_database::fast_model::name_keyed_ledger::read_published_ledger(
                 &aios_core::SUL_DB,
                 dbnum,
             )
@@ -525,7 +525,7 @@ pub async fn name_diff(
 }
 
 pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::fast_model::name_diff_source::NameDiffReport) {
-    use aios_database::model_domain::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
+    use aios_database::fast_model::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
     let mut names = aios_database::fast_model::name_diff_source::names_to_check_elsewhere(report);
     if names.is_empty() {
         return;

@@ -11,7 +11,6 @@ pub mod model_read_route;
 /// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes{,/tree}` 的数据面
 /// （spec §4.14 / §4.14.1）。
 pub mod datacenter_delete_reader;
-pub mod name_keyed_ledger;
 /// 进程内的生成根账本（ADR-079）：逐根成败只活在内存，库里模型面唯一的持久事实是
 /// `dbnum_watermark.model_sesno`；进程终止账本消失，重启由两枚水位与写入标记决定欠什么。
 pub mod model_root_ledger;
