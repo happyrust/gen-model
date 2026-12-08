@@ -82,32 +82,7 @@ fn render_room_edge_clear(cleared: &[RefnoEnum]) -> String {
     out
 }
 
-/// 落库介质。**换掉的只是介质**：两种模式下渲染出来的行逐字相同，本模块也不因此分叉——
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PersistMedium {
-    /// rocksdb。`external` 形态是 ws 连的那台外置 SurrealDB——rocksdb 在服务器那一侧；
-    /// 不带 `ws` 的 `local` 构建走进程内嵌的 `rocksdb://<project>.rdb`。
-    /// 两者的共同点、也是这一档唯一要紧的性质：**行活得过进程重启**。
-    RocksDb,
-    /// 进程内嵌 kv-mem（`store_mode = "mem"`）。行落在进程里：
-    /// 进程一退整库就没了，外面也没有端口可连。
-    Mem,
-}
-
-impl PersistMedium {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::RocksDb => "rocksdb",
-            Self::Mem => "mem",
-        }
-    }
-
-    /// 这一批行能不能活过进程重启。内存介质活不过——回执里点名它，免得把
-    /// 它同时也回答「别的进程读不读得到」。原来那是两个问题（`spawned-mem` 不 durable
-    pub fn is_durable(self) -> bool {
-        matches!(self, Self::RocksDb)
-    }
-}
+pub use crate::fast_model::model_types::PersistMedium;
 
 /// 落库目标：一个库句柄，外加它是什么介质。
 /// 两样绑在一起是有意的：句柄自己说不出它连的是 kv-mem 还是 rocksdb（`Surreal<Any>` 就是

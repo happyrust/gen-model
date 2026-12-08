@@ -760,8 +760,8 @@ mod tests {
             .split_once("fn project_geometry_delta(")
             .expect("project_geometry_delta exists")
             .1
-            .split_once("\npub(crate) fn manifest_entry(")
-            .expect("manifest_entry follows").0;
+            .split_once("\npub(crate) fn element_mesh(")
+            .expect("element_mesh follows").0;
         assert!(body.contains("manifest_hash(&commit.upserts)"), "重生成的回执必须从共用配方取章");
         assert!(!body.contains("Sha256::digest"), "project_geometry_delta 不许自己再拼一份清单摘要");
         let a = record("30", &[30, 2], translation(2.0, 2.0, 2.0));

@@ -1007,56 +1007,9 @@ pub(crate) fn project_geometry_delta(
     Ok((commit, report))
 }
 
-/// 一条投影记录在根回执清单里的那一格：`geometry_key → entry`。
-/// 这是 `RootReceipt.manifest_hash` 的**配方**：重生成（[`project_geometry_delta`]）与刚体前移
-pub(crate) fn manifest_entry(record: &ProjectedGeometry) -> anyhow::Result<(String, Value)> {
-    let geometry_key = serde_json::to_string(&record.geometry_id)?;
-    let mut entry = json!({
-        "geometry_id": serde_json::to_value(&record.geometry_id)?,
-        "mesh": record.mesh_id,
-        "world": transform_value(record.world_transform),
-        "noun": record.noun,
-        "solid": true,
-    });
-    match (&record.tube, &record.shape) {
-        (Some(tube), _) => {
-            entry["route_ordinal"] = json!(tube.route_ordinal);
-            entry["invalid"] = json!(tube.invalid);
-        }
-        (
-            None,
-            ProjectedShape::Canonical {
-                key,
-                local_transform,
-                ..
-            },
-        ) => {
-            entry["local"] = transform_value(*local_transform);
-            entry["primitive_key"] = serde_json::to_value(key)?;
-        }
-        (None, ProjectedShape::Baked) => entry["booled"] = json!(true),
-    }
-    Ok((geometry_key, entry))
-}
-
-/// 一根记录的清单摘要与条目数。同一 `geometry_id` 只算一条（后者覆盖前者），与它取代的
-/// 内联实现逐位相同。
-pub(crate) fn manifest_hash(records: &[ProjectedGeometry]) -> anyhow::Result<(String, usize)> {
-    manifest_hash_of(records)
-}
-
-/// [`manifest_hash`] 的借用形——同一份配方、同一个函数体，只是不要求记录连成一片。
-pub(crate) fn manifest_hash_of<'a>(
-    records: impl IntoIterator<Item = &'a ProjectedGeometry>,
-) -> anyhow::Result<(String, usize)> {
-    let mut entries = BTreeMap::<String, Value>::new();
-    for record in records {
-        let (key, entry) = manifest_entry(record)?;
-        entries.insert(key, entry);
-    }
-    let digest = hex::encode(Sha256::digest(serde_json::to_vec(&entries)?));
-    Ok((digest, entries.len()))
-}
+pub(crate) use crate::fast_model::model_memory_store::{
+    manifest_entry, manifest_hash, manifest_hash_of,
+};
 
 /// 一件几何落盘用的网格与内容键——[`bake_element`] 发布的就是这一份；粗网格回填
 pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantMesh, String)> {
@@ -1507,37 +1460,9 @@ pub(crate) fn ancestor_chain(refno: RefNo, owners: &BTreeMap<(u32, u32), RefNo>)
     Ok(chain)
 }
 
-/// 一个 f32 进 JSON 数值，**不放大精度**。
-/// `0.10000000149011612`——20 个字符里 12 个是 f32 根本没有的位数。这些位不是精度，是
-/// （2026-09-14 AMS 7997 真写 RocksDB 实测 `commit(ms) ≈ 37.5 + 0.231 × sql_KB`，R²=0.84）。
-pub(crate) fn f32_value(value: f32) -> Value {
-    json!(value.to_string().parse::<f64>().unwrap_or(value as f64))
-}
-
-/// [`f32_value`] 的定长数组版：坐标、包围盒角点、四元数都走它。
-pub(crate) fn f32_values<const N: usize>(values: [f32; N]) -> Value {
-    Value::Array(values.into_iter().map(f32_value).collect())
-}
-
-/// 一个 f64 变换落库的那份 f32 `Transform`：f64 里分解、各分量折成 f32。[`transform_value`] 把它写进库，
-/// 整库重算 / 从零初始化读回来的就是它；房间判定的「网格 → 世界」（`room_model::projected_mesh_to_world`）也从
-pub(crate) fn persisted_transform(matrix: DMat4) -> bevy_transform::components::Transform {
-    let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
-    bevy_transform::components::Transform {
-        translation: translation.as_vec3(),
-        rotation: rotation.as_quat(),
-        scale: scale.as_vec3(),
-    }
-}
-
-pub(crate) fn transform_value(matrix: DMat4) -> Value {
-    let transform = persisted_transform(matrix);
-    json!({
-        "translation": f32_values(transform.translation.to_array()),
-        "rotation": f32_values(transform.rotation.to_array()),
-        "scale": f32_values(transform.scale.to_array())
-    })
-}
+pub(crate) use crate::fast_model::model_types::{
+    f32_value, f32_values, persisted_transform, transform_value,
+};
 
 pub(crate) fn point3(point: &parry3d::math::Point<f32>) -> [f32; 3] {
     [point.x, point.y, point.z]

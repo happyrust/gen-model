@@ -1317,40 +1317,4 @@ pub(crate) struct RootPublication {
     pub(crate) projection_complete: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelFileTarget {
-    pub dbnum: u32,
-    pub db_type: String,
-    pub file: String,
-    pub session: u32,
-    pub digest: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelTarget {
-    pub project: String,
-    pub design: ModelFileTarget,
-    pub catalogue: Vec<ModelFileTarget>,
-    pub template_attlib_digest: String,
-    pub generator_fingerprint: String,
-    pub tessellation_profile: String,
-}
-
-impl ModelFileTarget {
-    /// 这一项记了会话没有。`session == 0` 是「没记」：字典库（DICT）按约定会话位固定 0、身份只按
-    /// 照样过期、抛 409。判新旧只比摘要；库级目录落款（ADR-079）也收不了它。
-    pub fn session_tracked(&self) -> bool {
-        self.session != 0
-    }
-}
-
-impl ModelTarget {
-    /// 库级目录落款要收的项（ADR-079，`目录 dbnum → 会话`）：只有记了会话的目录项。会话位 0 的项
-    /// （字典库）收进去就是 `0 → 文件最新` 这一窗，永远收不了，目录核对每次冷启动都把整库判成前移。
-    pub fn catalogue_sessions(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.catalogue
-            .iter()
-            .filter(|file| file.session_tracked())
-            .map(|file| (file.dbnum, file.session))
-    }
-}
+pub use crate::fast_model::model_types::{ModelFileTarget, ModelTarget};

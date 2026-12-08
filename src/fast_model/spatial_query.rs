@@ -1156,11 +1156,7 @@ pub struct Filtered {
 }
 
 /// 负实体 noun（`TOTAL_NEG_NOUN_NAMES`），大小写不敏感。
-pub fn is_negative_noun(noun: &str) -> bool {
-    TOTAL_NEG_NOUN_NAMES
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(noun.trim()))
-}
+pub use crate::fast_model::model_types::is_negative_noun;
 
 /// `GET /spatial/negative-nouns` 的清单：`TOTAL_NEG_NOUN_NAMES` 去重、保持原序（原表里
 pub fn negative_nouns() -> Vec<&'static str> {
