@@ -289,121 +289,13 @@ pub fn resolve_delivery_unit(
     None
 }
 
-// ADR-003 workflow B1: forward-reference reversal (reverse-cascade index build)
-// Pure core only. The persist path (increment_pipeline) will call
-
-/// Every element refno one attribute value points at (single ref or ref-list).
-pub(crate) fn value_ref_targets(value: &NamedAttrValue) -> Vec<RefnoEnum> {
-    match value {
-        NamedAttrValue::RefU64Type(r) => vec![RefnoEnum::from(*r)],
-        NamedAttrValue::RefnoEnumType(r) => vec![*r],
-        NamedAttrValue::RefU64Array(arr) => arr.iter().copied().collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// 建边资格：该属性携带的 element 引用是否写入反向索引。
-pub(crate) fn reference_edge_eligible(name: &str) -> bool {
-    if attribute_is_reference(name) {
-        return crate::model_domain::model_impact::normalize_attribute_name(name) != "OWNER";
-    }
-    classify_attribute_effect(name) == AttributeEffect::DependencyCascade
-}
-
-/// Post-state reversible element references of one attr map (deduped,
-/// self-excluded, valid only).
-pub fn reference_cascade_targets(att: &NamedAttrMap, referrer: RefnoEnum) -> Vec<RefnoEnum> {
-    let mut out: Vec<RefnoEnum> = Vec::new();
-    for (name, value) in att.map.iter() {
-        if !reference_edge_eligible(name) {
-            continue;
-        }
-        for target in value_ref_targets(value) {
-            if target.is_valid() && target != referrer && !out.contains(&target) {
-                out.push(target);
-            }
-        }
-    }
-    out
-}
-
-/// One changed element's contribution to the ADR-003 reverse-reference index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReverseRefEdges {
-    /// The changed element that carries the forward references (the referrer).
-    pub referrer: RefnoEnum,
-    /// Post-state referenced targets — the elements this referrer points at
-    pub referenced: Vec<RefnoEnum>,
-    /// `true` when the referrer was deleted → drop all its outgoing edges.
-    pub purge: bool,
-}
-
-/// Extract the reverse-reference edges from one element operation (ADR-003 B1, pure).
-/// referrer's outgoing edges; None is a no-op. The DB adapter turns each edge
-pub fn extract_reverse_ref_edges(op: &EleOperationData) -> ReverseRefEdges {
-    let referrer = RefnoEnum::from(op.refno);
-    let referenced = match &op.detail {
-        EleOperationDetail::Add(ele) => reference_cascade_targets(ele.att_map(), referrer),
-        EleOperationDetail::Modified(m) => {
-            reference_cascade_targets(m.current_data.att_map(), referrer)
-        }
-        EleOperationDetail::Deleted | EleOperationDetail::None => Vec::new(),
-    };
-    ReverseRefEdges {
-        referrer,
-        referenced,
-        purge: matches!(op.detail, EleOperationDetail::Deleted),
-    }
-}
-
-/// One `referrer → referenced` graph edge, keyed by a deterministic composite id
-/// so re-emitting the same edge is idempotent. Same shape as the `pe_owner`
-/// edges written by `cata_closure` / `ele_ops::pe_owner_edge`.
-pub(crate) fn render_ref_rev_edge(referrer: &str, referenced: RefnoEnum) -> String {
-    let referenced = referenced.to_pe_key();
-    format!("{{ id: ref_rev:[{referrer}, {referenced}], in: {referrer}, out: {referenced} }}")
-}
-
-/// Render the per-window reverse-index maintenance statements (ADR-003 B1-emit, pure).
-/// `ref_rev` is a graph edge table (`in` = referrer, `out` = referenced), so per
-/// changed element (skipping `None`) `DELETE <ele>->ref_rev` clears its stale
-/// 前面，整窗口的边攒成一条 `INSERT RELATION IGNORE INTO ref_rev [..]`**——边 id 是
-/// block the data batch or the applied watermark (a missing edge only means a
-/// possibly-missed cascade, self-healed on the next touch or a full rebuild).
-pub fn build_reverse_index_statements(
-    range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
-) -> Vec<String> {
-    let mut stmts = Vec::new();
-    let mut rows = Vec::new();
-    for ops in range_eles.values() {
-        for op in ops {
-            if matches!(op.detail, EleOperationDetail::None) {
-                continue; // a no-op must not touch the element's edges
-            }
-            let edges = extract_reverse_ref_edges(op);
-            let referrer = edges.referrer.to_pe_key();
-            stmts.push(format!("DELETE {referrer}->ref_rev;"));
-            if edges.purge || edges.referenced.is_empty() {
-                continue; // deleted, or genuinely no references now → cleared only
-            }
-            rows.extend(
-                edges
-                    .referenced
-                    .iter()
-                    .map(|t| render_ref_rev_edge(&referrer, *t)),
-            );
-        }
-    }
-    // 一条语句最多这么多边：整窗口几万条边攒成一条会是 MB 级报文，按 2000 一条切、仍是批量。
-    const REF_REV_ROWS_PER_INSERT: usize = 2000;
-    for chunk in rows.chunks(REF_REV_ROWS_PER_INSERT) {
-        stmts.push(format!(
-            "INSERT RELATION IGNORE INTO ref_rev [{}];",
-            chunk.join(", ")
-        ));
-    }
-    stmts
-}
+pub use crate::runtime_exec::batch_types::{
+    ReverseRefEdges, build_reverse_index_statements, extract_reverse_ref_edges,
+    reference_cascade_targets,
+};
+pub(crate) use crate::runtime_exec::batch_types::{
+    reference_edge_eligible, render_ref_rev_edge, value_ref_targets,
+};
 
 /// Result of a full `ref_rev` rebuild from the current live `pe → noun-table`
 /// records.

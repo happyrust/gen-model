@@ -10,10 +10,16 @@ use serde::{Deserialize, Serialize};
 use crate::model_domain::generation_root::{
     configured_delivery_unit_types, is_coarse_hierarchy_noun, resolve_live_element_generation_root,
 };
+use crate::runtime_exec::batch_types::{generation_root_lock, try_generation_root};
+pub use crate::runtime_exec::batch_types::{
+    ModelGenerationInProgress, ModelStaleAfterGeneration, OnDemandModelResult,
+    OnDemandModelStatus, ScopeRootFailure,
+};
+pub use crate::runtime_exec::increment_host::root_failure_is_retryable;
 use crate::runtime_exec::increment_host::{
     DbnumIngestState, IncrementHost, InitializationNotReady,
 };
-use crate::runtime_exec::manual_update::{generate_unit_model, generation_root_lock};
+use crate::runtime_exec::manual_update::generate_unit_model;
 use crate::runtime_exec::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
 use crate::fast_model::model_coverage::{
     SessionRule, generation_root_cache_current, generation_roots_cache_current,
@@ -21,60 +27,6 @@ use crate::fast_model::model_coverage::{
 };
 use crate::runtime_exec::model_scope_regen;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OnDemandModelStatus {
-    AlreadyAvailable,
-    Generated,
-    /// 生成跑完了却没有一条画得出来：写出的实例全都画不出来，或者本来就一条都没
-    NoRenderableGeometry,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OnDemandModelResult {
-    pub requested_refno: String,
-    pub generation_root: String,
-    pub generation_root_noun: String,
-    pub status: OnDemandModelStatus,
-    pub model_available: bool,
-    /// Instances the viewer can draw.
-    pub model_instance_count: usize,
-    /// Instances written for the subtree, drawable or not. The two differ
-    pub generated_instance_count: usize,
-    /// 这个节点范围覆盖的去重后生成根数。
-    #[serde(default)]
-    pub generation_root_count: usize,
-    /// Exact roots covered by a scope request.  For a single-root request this
-    #[serde(default)]
-    pub generation_roots: Vec<String>,
-    /// 本次凭最新数据完成凭证直接复用的生成根数。
-    #[serde(default)]
-    pub cached_root_count: usize,
-    /// 本次确实执行生成的生成根数。
-    #[serde(default)]
-    pub generated_root_count: usize,
-    /// 本次实际跑过生成的根（`AlreadyAvailable` 不在里面）。不进 HTTP JSON：
-    #[serde(skip)]
-    pub generated_root_refnos: Vec<String>,
-    /// 本次范围里报错被跳过的生成根数。范围生成逐根记错、其余根照常跑完（不再首错中止整片），
-    #[serde(default)]
-    pub failed_root_count: usize,
-    /// 失败根点名：refno + 首错摘要。单根路径恒为空——单根失败本来就是整个请求失败，
-    #[serde(default)]
-    pub failed_roots: Vec<ScopeRootFailure>,
-}
-
-/// 范围生成里没跑出来的单根记录。`error` 是 `{error:#}` 形态的首错摘要：只进日志与详情，
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScopeRootFailure {
-    /// 没生成出来的生成根。
-    pub generation_root: String,
-    /// 首错摘要。
-    pub error: String,
-    /// 重发同一请求有没有意义：根锁被占 / 刚生成完被判过期 / 初始化门还没放行——这些等一等
-    #[serde(default)]
-    pub retryable: bool,
-}
 
 impl AiosDBManager {
     /// 清掉 `requested_refno` 范围内已发布的产物——**范围清理的唯一实现**，两条入口共用：
@@ -1006,49 +958,6 @@ impl AiosDBManager {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelGenerationInProgress {
-    pub root_refno: String,
-}
-
-impl std::fmt::Display for ModelGenerationInProgress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "生成根 {} 正在后台生成", self.root_refno)
-    }
-}
-
-impl std::error::Error for ModelGenerationInProgress {}
-
-/// 按需生成**已经跑完**，后验却说这根不是最新：源文件在生成期间前移，或投影回执的模型目标
-/// 核对不过。与 [`ModelGenerationInProgress`]（还有人在生成 / 等超时）是两回事——客户端同样
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelStaleAfterGeneration {
-    pub root_refno: String,
-    pub reason: &'static str,
-}
-
-impl std::fmt::Display for ModelStaleAfterGeneration {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "生成根 {} 刚生成完就被判成不是最新：{}",
-            self.root_refno, self.reason
-        )
-    }
-}
-
-impl std::error::Error for ModelStaleAfterGeneration {}
-
-pub(super) fn try_generation_root(
-    root_refno: &str,
-) -> Result<tokio::sync::OwnedMutexGuard<()>, ModelGenerationInProgress> {
-    generation_root_lock(root_refno)
-        .try_lock_owned()
-        .map_err(|_| ModelGenerationInProgress {
-            root_refno: root_refno.to_string(),
-        })
-}
-
 /// 环境变量名：范围按需生成一次交给批量入口的根数上限（[`scope_batch_roots`]）。
 pub const SCOPE_BATCH_ROOTS_ENV: &str = "AIOS_ON_DEMAND_SCOPE_BATCH_ROOTS";
 
@@ -1183,38 +1092,6 @@ impl ScopeRootTally {
             self.failed,
         ))
     }
-}
-
-/// 重发同一请求有没有意义（`ScopeRootFailure::retryable`，也是账本记不记、启动续跑再不再试的判据）：
-pub fn root_failure_is_retryable(increment: &IncrementHost, error: &anyhow::Error) -> bool {
-    use crate::e3d_direct::direct_store::DirectStoreError;
-
-    fn caused_by<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> bool {
-        error.downcast_ref::<T>().is_some()
-            || error
-                .chain()
-                .any(|cause| cause.downcast_ref::<T>().is_some())
-    }
-    caused_by::<ModelGenerationInProgress>(error)
-        || caused_by::<ModelStaleAfterGeneration>(error)
-        || caused_by::<InitializationNotReady>(error)
-        || caused_by::<crate::fast_model::model_memory_store::OverlayRejected>(error)
-        || error.chain().any(|cause| {
-            cause
-                .to_string()
-                .starts_with(crate::fast_model::room_resident::RESIDENT_MODEL_UPDATING)
-                || match cause.downcast_ref::<DirectStoreError>() {
-                    Some(DirectStoreError::Session { .. }) => true,
-                    Some(DirectStoreError::NoFileForDbnum { dbnum }) => {
-                        !matches!(increment.dbnum_ingest_state(*dbnum as u32), DbnumIngestState::Settled)
-                    }
-                    _ => false,
-                }
-                || matches!(
-                    cause.downcast_ref::<e3d_io::DbElementError>(),
-                    Some(e3d_io::DbElementError::Open { .. })
-                )
-        })
 }
 
 /// Instances found for a subtree, split by whether the viewer can draw them.
@@ -1861,7 +1738,7 @@ mod tests {
             .split_once("pub async fn ensure_model_scope_generated_from_roots(")
             .expect("direct scope entry exists")
             .1
-            .split_once("pub struct ModelGenerationInProgress")
+            .split_once("pub const SCOPE_BATCH_ROOTS_ENV")
             .expect("direct scope entry end exists")
             .0;
         let clear_at = scope
@@ -2048,7 +1925,7 @@ mod tests {
             .split_once("pub async fn ensure_model_generated(")
             .expect("ensure_model_generated exists")
             .1
-            .split_once("pub struct ModelGenerationInProgress")
+            .split_once("pub const SCOPE_BATCH_ROOTS_ENV")
             .expect("ensure_model_generated end exists").0;
         let reuse = body.find("generation_root_cache_current").unwrap();
         let gate = body.find("require_model_generation()").unwrap();
@@ -2066,7 +1943,7 @@ mod tests {
             .split_once("pub async fn ensure_model_scope_generated_from_roots(")
             .expect("direct scope entry exists")
             .1
-            .split_once("pub struct ModelGenerationInProgress")
+            .split_once("pub const SCOPE_BATCH_ROOTS_ENV")
             .expect("direct scope entry end exists")
             .0;
         assert!(body.contains("ensure_exact_generation_root("));
@@ -2273,7 +2150,7 @@ mod tests {
             .split_once("async fn generate_scope_group(")
             .expect("generate_scope_group exists")
             .1
-            .split_once("pub struct ModelGenerationInProgress")
+            .split_once("pub const SCOPE_BATCH_ROOTS_ENV")
             .expect("generate_scope_group end exists").0;
         let lock = group.find("try_generation_root(").expect("root locks");
         let generate = group

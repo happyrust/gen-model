@@ -633,7 +633,7 @@ pub async fn evaluate(dbnum: u32, selected: RefNo, roots: &[RefNo]) -> Evaluatio
         Err(reason) => return Evaluation::unknown(reason, None),
     };
     let judged = evaluate_on(dbnum_state::read(dbnum), &probe, count_existing, || {
-        crate::runtime_exec::manual_update::dbnum_has_any_pe_row(dbnum)
+        crate::runtime_exec::batch_types::dbnum_has_any_pe_row(dbnum)
     });
     match tokio::time::timeout(EVALUATE_BUDGET, judged).await {
         Ok(evaluation) => evaluation,
@@ -687,7 +687,7 @@ where
         .as_ref()
         .and_then(|row| row.confirmed_empty_baseline_sesno);
     let verdict =
-        if crate::runtime_exec::manual_update::has_data_backing(applied, has_any, empty_baseline) {
+        if crate::runtime_exec::batch_types::has_data_backing(applied, has_any, empty_baseline) {
             Verdict::Missing(MissingReason::NodeRowsMissing {
                 checked: probe.checked,
                 missing,

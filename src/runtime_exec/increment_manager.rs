@@ -234,32 +234,6 @@ pub use watch_helpers::{
 pub(crate) use watch_helpers::*;
 
 impl AiosDBManager {
-    /// 看门狗的失败必须向上传播（T903）：过去这里 `.unwrap()`，init 失败直接 panic，
-    /// 而 `async_watch` 静默返回 Ok 时又看不出任何异常。
-    pub async fn exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
-        crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
-        mgr.init_watcher().await?;
-        mgr.async_watch().await?;
-        Ok(())
-    }
-
-    pub async fn spawn_exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
-        let f = tokio::spawn(async move {
-            // 后台任务里 panic 只会毒死这一个 task 且往往无人查看，改为显式告警（T903）。
-            crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
-            if let Err(e) = mgr.init_watcher().await {
-                log::error!("init_watcher 失败，增量看门狗未启动: {e:?}");
-                eprintln!("init_watcher 失败，增量看门狗未启动: {e:?}");
-                return;
-            }
-            if let Err(e) = mgr.async_watch().await {
-                log::error!("async_watch 退出，增量看门狗已停止: {e:?}");
-                eprintln!("async_watch 退出，增量看门狗已停止: {e:?}");
-            }
-        });
-        Ok(f.await?)
-    }
-
     /// 这个项目里「能被摄入」的库目录，即监控目录中落在 `project_dir` 下的那些。
     /// 手动与自动两条触发路径喂的是同一个队列，因此必须共用同一份目录集合与同一个
     /// 监控目录是按项目收集的（每个项目取其 `*000` 库目录），所以按前缀过滤就能还原
@@ -2093,7 +2067,7 @@ impl AiosDBManager {
                 )
             {
                 let backed = state.confirmed_empty_baseline_sesno == Some(state.applied_sesno)
-                    || crate::runtime_exec::manual_update::dbnum_has_any_pe_row_on(db, db_no)
+                    || crate::runtime_exec::batch_types::dbnum_has_any_pe_row_on(db, db_no)
                         .await
                         .unwrap_or(false);
                 if backed {
@@ -2567,7 +2541,7 @@ impl AiosDBManager {
         let first_sesno = if file_latest_sesno == 0 { 0 } else { 1 };
         let (project_owned, path_owned) = (project.to_string(), path.to_path_buf());
         let (first_pending_sesno_time, file_latest_sesno_time) = remote_io(move || {
-            crate::runtime_exec::manual_update::window_times_rfc3339(
+            crate::runtime_exec::batch_types::window_times_rfc3339(
                 &project_owned,
                 &path_owned,
                 first_sesno,
@@ -2643,10 +2617,10 @@ impl AiosDBManager {
             if file_latest_sesno != applied || applied == 0 {
                 return Ok(DiscoveryOutcome::UpToDate);
             }
-            let has_any_data = crate::runtime_exec::manual_update::dbnum_has_any_pe_row(db_num)
+            let has_any_data = crate::runtime_exec::batch_types::dbnum_has_any_pe_row(db_num)
                 .await
                 .with_context(|| format!("dbnum={db_num} 读取数据支撑失败"))?;
-            if crate::runtime_exec::manual_update::has_data_backing(
+            if crate::runtime_exec::batch_types::has_data_backing(
                 applied,
                 has_any_data,
                 confirmed_empty_baseline_sesno,
@@ -2672,7 +2646,7 @@ impl AiosDBManager {
         // 在这里一次开文件读两页。放在上面那两个早退之后：只有真的有活要干的库
         let (project_owned, path_owned) = (project.to_string(), path.to_path_buf());
         let (first_pending_sesno_time, file_latest_sesno_time) = remote_io(move || {
-            crate::runtime_exec::manual_update::window_times_rfc3339(
+            crate::runtime_exec::batch_types::window_times_rfc3339(
                 &project_owned,
                 &path_owned,
                 queued_applied + 1,
@@ -3123,10 +3097,10 @@ impl AiosDBManager {
                 return Ok(DiscoveryOutcome::UpToDate);
             }
             let has_any_data =
-                crate::runtime_exec::manual_update::dbnum_has_any_pe_row_on(db, db_num)
+                crate::runtime_exec::batch_types::dbnum_has_any_pe_row_on(db, db_num)
                     .await
                     .with_context(|| format!("dbnum={db_num} 读取数据支撑失败"))?;
-            if crate::runtime_exec::manual_update::has_data_backing(
+            if crate::runtime_exec::batch_types::has_data_backing(
                 applied,
                 has_any_data,
                 confirmed_empty_baseline_sesno,
@@ -3137,7 +3111,7 @@ impl AiosDBManager {
         }
         let (project_owned, path_owned) = (project.to_string(), path.to_path_buf());
         let (first_pending_sesno_time, file_latest_sesno_time) = remote_io(move || {
-            crate::runtime_exec::manual_update::window_times_rfc3339(
+            crate::runtime_exec::batch_types::window_times_rfc3339(
                 &project_owned,
                 &path_owned,
                 queued_applied + 1,

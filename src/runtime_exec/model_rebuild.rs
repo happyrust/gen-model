@@ -70,7 +70,7 @@ pub async fn reject_ensure_during_rebuild(root: RefnoEnum) -> anyhow::Result<()>
         && active_for_dbnum(dbnum).is_some()
     {
         anyhow::bail!(
-            crate::runtime_exec::on_demand_model::ModelGenerationInProgress {
+            crate::runtime_exec::batch_types::ModelGenerationInProgress {
                 root_refno: root.to_pdms_str(),
             }
         );

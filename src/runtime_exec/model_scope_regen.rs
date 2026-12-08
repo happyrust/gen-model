@@ -19,7 +19,8 @@ use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::e3d_direct::direct_store::DirectStoreError;
 use crate::model_domain::direct_tree::{DirectTreeProvider, DirectTreeService};
 use crate::model_domain::generation_root::GenerationRoot;
-use crate::runtime_exec::on_demand_model::{OnDemandModelResult, root_failure_is_retryable};
+use crate::runtime_exec::batch_types::OnDemandModelResult;
+use crate::runtime_exec::increment_host::root_failure_is_retryable;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 
 /// 一范围一行的留痕表（`model_scope_regen:scope_{ref0}_{ref1}`）。

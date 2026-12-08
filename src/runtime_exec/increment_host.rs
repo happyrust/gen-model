@@ -42,7 +42,10 @@ pub use aios_increment::{
     merge_catalogue_stamps, reinit_trigger,
 };
 
-use crate::runtime_exec::manual_update::{BatchStatus, ModelUnitResult, UnitGenStatus};
+use crate::runtime_exec::batch_types::{
+    BatchStatus, ModelGenerationInProgress, ModelStaleAfterGeneration, ModelUnitResult,
+    UnitGenStatus,
+};
 use crate::store_ops::task_registry::{TaskEntry, TaskRegistry, TaskState};
 use crate::sul_db_link::{LinkHandle, LinkWait};
 
@@ -874,6 +877,38 @@ pub fn retriable_root_failures(units: &[ModelUnitResult]) -> usize {
                 .is_some_and(|entry| entry.is_chasing())
         })
         .count()
+}
+
+/// 重发同一请求有没有意义（`ScopeRootFailure::retryable`，也是账本记不记、启动续跑再不再试的判据）。
+pub fn root_failure_is_retryable(increment: &IncrementHost, error: &anyhow::Error) -> bool {
+    use crate::e3d_direct::direct_store::DirectStoreError;
+
+    fn caused_by<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<T>().is_some()
+            || error
+                .chain()
+                .any(|cause| cause.downcast_ref::<T>().is_some())
+    }
+    caused_by::<ModelGenerationInProgress>(error)
+        || caused_by::<ModelStaleAfterGeneration>(error)
+        || caused_by::<InitializationNotReady>(error)
+        || caused_by::<crate::fast_model::model_memory_store::OverlayRejected>(error)
+        || error.chain().any(|cause| {
+            cause
+                .to_string()
+                .starts_with(crate::fast_model::room_resident::RESIDENT_MODEL_UPDATING)
+                || match cause.downcast_ref::<DirectStoreError>() {
+                    Some(DirectStoreError::Session { .. }) => true,
+                    Some(DirectStoreError::NoFileForDbnum { dbnum }) => {
+                        !matches!(increment.dbnum_ingest_state(*dbnum as u32), DbnumIngestState::Settled)
+                    }
+                    _ => false,
+                }
+                || matches!(
+                    cause.downcast_ref::<e3d_io::DbElementError>(),
+                    Some(e3d_io::DbElementError::Open { .. })
+                )
+        })
 }
 
 pub fn format_batch_failure_log_message(

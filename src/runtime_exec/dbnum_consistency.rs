@@ -24,10 +24,10 @@ impl From<LedgerCensus> for RootCensus {
 /// 任务收尾那一刻的判决：结合单位执行状态与双水位裁决。
 pub fn task_verdict(
     row: &DbnumState,
-    units: &[crate::runtime_exec::manual_update::ModelUnitResult],
+    units: &[crate::runtime_exec::batch_types::ModelUnitResult],
     data_face: DataFace,
 ) -> ConsistencyVerdict {
-    use crate::runtime_exec::manual_update::UnitGenStatus;
+    use crate::runtime_exec::batch_types::UnitGenStatus;
     let generated = units
         .iter()
         .filter(|unit| unit.status == UnitGenStatus::Generated)

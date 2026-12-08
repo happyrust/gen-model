@@ -263,31 +263,10 @@ pub(crate) use aios_increment::discovery::{
     ReinitWipeDecision, merged_watermark_wipe_reason, needs_initial_load, reinit_wipe_decision,
 };
 
-/// 数据支撑探针（ADR-021）：该 dbnum 在 `pe` 里是否存在**任何**一行。
-/// 存在性而不是计数——`count()` 在百万行级的 `pe` 上要秒级（2026-08-13 实测 1–9 秒），
-/// `pub(crate)`：worker 的冻结点开窗预判（`batch_worker::batch_reroutes_to_initial_load`）
-pub(crate) async fn dbnum_has_any_pe_row(dbnum: u32) -> anyhow::Result<bool> {
-    dbnum_has_any_pe_row_on(&SUL_DB, dbnum).await
-}
-
-/// 同 [`dbnum_has_any_pe_row`]，探的是 `db` 那个库。
-pub(crate) async fn dbnum_has_any_pe_row_on(
-    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-    dbnum: u32,
-) -> anyhow::Result<bool> {
-    let mut response = db
-        .query(format!(
-            "SELECT VALUE record::id(id) FROM pe WHERE dbnum = {dbnum} LIMIT 1;"
-        ))
-        .await
-        .map_err(|e| anyhow::anyhow!("读取 dbnum={dbnum} 的数据支撑失败: {e}"))?
-        .check()
-        .map_err(|e| anyhow::anyhow!("读取 dbnum={dbnum} 的数据支撑语句失败: {e}"))?;
-    let rows: Vec<serde_json::Value> = response
-        .take(0)
-        .map_err(|e| anyhow::anyhow!("解析 dbnum={dbnum} 的数据支撑失败: {e}"))?;
-    Ok(!rows.is_empty())
-}
+pub(crate) use crate::runtime_exec::batch_types::{
+    FileCandidate, dbnum_has_any_pe_row, dbnum_has_any_pe_row_on, fill_batch_session_times,
+    session_times_lookup, window_times_rfc3339,
+};
 
 /// 当前 MDB 的一个元素库此刻的文件事实：成员绑定的那份文件，和它文件头上的最新会话号。
 /// `/dbnums` 带身份的形态拿它盖掉登记表里「上次扫描看到的」那几格（[`AiosDBManager::dbnum_statuses`]）。
@@ -312,25 +291,6 @@ pub(crate) fn reported_file_facts(
         (None, Some(scanned)) => scanned,
         (None, None) => stored,
     }
-}
-
-/// A candidate DB file discovered during the project scan.
-/// `pub(crate)`：数据批次 worker 在冻结点重扫时也要构造它（rollout 第九节第 6 条，
-/// worker 执行体复用 [`AiosDBManager::execute_one_dbnum`]）。
-#[derive(Clone)]
-pub(crate) struct FileCandidate {
-    pub(crate) project: String,
-    pub(crate) path: PathBuf,
-    pub(crate) file_name: String,
-    pub(crate) db_type: String,
-    pub(crate) db_num: u32,
-    pub(crate) file_latest_sesno: i32,
-    pub(crate) file_size: u64,
-    pub(crate) file_modified_at: Option<String>,
-    /// Worker freeze point. Manual/preview scans leave this empty and freeze at
-    pub(crate) frozen: Option<aios_e3d_record::frozen_source::FrozenSource>,
-    /// Unsuffixed master next to a `_NNNN` leaf (ADR-028). Overlay reads only.
-    pub(crate) extract_parent: Option<PathBuf>,
 }
 
 /// 单库冻结批次执行输入请求。
@@ -483,69 +443,6 @@ pub(crate) fn baseline_needs_full_parse(pe_count: usize, applied_sesno: i32) -> 
 pub(crate) use aios_increment::discovery::subset_selects;
 
 pub(crate) use crate::e3d_direct::primitives::session_time_rfc3339;
-
-/// 会话号 → 写入时刻的一次性查表：一次开文件读整条会话链，之后逐号查询不再 IO。
-/// 文件打不开 / 链读不出 → 空表，每一个号都答 `None`。
-pub(crate) fn session_times_lookup(path: &std::path::Path) -> std::collections::HashMap<i32, Option<String>> {
-    aios_e3d_record::db_file_header::session_chain(path)
-        .map(|chain| {
-            chain
-                .iter()
-                .filter_map(|stamp| {
-                    i32::try_from(stamp.sesno)
-                        .ok()
-                        .map(|sesno| (sesno, stamp.rfc3339()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// 一个保存窗口两端的写入时刻，一次开文件读两页（plant-ui ADR-0019 Q3 的时间对）。
-/// 与 [`session_time_rfc3339`] 同一把尺子。两端各自降级：任一端读不到就只是那一端
-/// `None`，界面把整格留空——**绝不回落成 sesno，也绝不拿挂钟时刻顶替**。
-pub(crate) fn window_times_rfc3339(
-    _project: &str,
-    path: &std::path::Path,
-    start_sesno: i32,
-    end_sesno: i32,
-) -> (Option<String>, Option<String>) {
-    let times = session_times_lookup(path);
-    let read = |sesno: i32| {
-        if sesno <= 0 {
-            return None;
-        }
-        times.get(&sesno).cloned().flatten()
-    };
-    (read(start_sesno), read(end_sesno))
-}
-
-/// 一个数据批次露给人看的**全部**保存时刻，一次开文件读完（plant-ui ADR-0019 Q3 的
-/// 窗口时间对 + Q5 的并入逐条）。
-/// 会在一次 IO 失败时让同一条保存出现两种说法。读不到就是 `None`（界面留空，绝不
-pub(crate) fn fill_batch_session_times(
-    batch: &mut DataBatchResult,
-    _project: &str,
-    path: &std::path::Path,
-    merged_sesnos: Vec<u32>,
-) {
-    let times = session_times_lookup(path);
-    let read = |sesno: i32| -> Option<String> {
-        if sesno <= 0 {
-            return None;
-        }
-        times.get(&sesno).cloned().flatten()
-    };
-
-    batch.start_sesno_time = read(batch.start_sesno);
-    batch.end_sesno_time = read(batch.end_sesno);
-    batch.merged_sesno_times = merged_sesnos.iter().map(|&s| read(s as i32)).collect();
-    batch.merged_sesnos = merged_sesnos;
-    debug_assert!(
-        batch.merged_times_aligned(),
-        "并入名单与它的平行时刻数组必须严格对齐"
-    );
-}
 
 /// [`AiosDBManager::initialize_project_sys_metadata`] 对一个 SYS 元数据库的回执。
 #[derive(Debug, Clone, PartialEq, Eq)]

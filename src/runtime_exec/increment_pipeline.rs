@@ -963,7 +963,7 @@ impl IncrementPipeline {
     ) -> IncrResult {
         let mut result = IncrResult::default();
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-        if !crate::runtime_exec::increment_manager::is_pdms_db_file_name(file_name) {
+        if !aios_increment::discovery::is_pdms_db_file_name(file_name) {
             result.warnings.push(format!("skip copy file: {}", path.display()));
             return result;
         }
@@ -1010,7 +1010,7 @@ impl IncrementPipeline {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
 
-            if !crate::runtime_exec::increment_manager::is_pdms_db_file_name(file_name) {
+            if !aios_increment::discovery::is_pdms_db_file_name(file_name) {
                 result
                     .warnings
                     .push(format!("skip copy file: {}", path.display()));
@@ -1197,18 +1197,18 @@ impl IncrementPipeline {
         let reverse_index_statements = if env.data_face.is_read_through() {
             Vec::new()
         } else {
-            crate::runtime_exec::manual_update::build_reverse_index_statements(&range_eles)
+            crate::runtime_exec::batch_types::build_reverse_index_statements(&range_eles)
         };
 
         // 水位推进要顺手存下右端那条保存的写入时刻（plant-ui ADR-0019 Q6）：文件被换回
         // 旧版本之后这一页就读不到了，这一刻是唯一能存下来的时机。一页会话页，每批一次。
         let end_sesno_time =
-            crate::runtime_exec::manual_update::session_time_rfc3339("", path, end_sesno);
+            crate::e3d_direct::primitives::session_time_rfc3339("", path, end_sesno);
         // 交付删除记录的 `sesno_time` 取变化所在那一版的写入时刻（plan 2026-09-22 D3，不用
         // `time::now()`，重放读到的还是同一页）。
         let session_time_of = |sesno: u32| {
             i32::try_from(sesno).ok().and_then(|sesno| {
-                crate::runtime_exec::manual_update::session_time_rfc3339("", path, sesno)
+                crate::e3d_direct::primitives::session_time_rfc3339("", path, sesno)
             })
         };
 
@@ -1400,7 +1400,7 @@ impl IncrementPipeline {
     }
 
     /// 本窗口里真正动过的 refno，按首次出现去重。
-    /// 与 [`crate::runtime_exec::manual_update::build_reverse_index_statements`] 同一口径
+    /// 与 [`crate::runtime_exec::batch_types::build_reverse_index_statements`] 同一口径
     /// （跳过 `None` 操作），所以它既是 `IncrFileSuccess.changed_refnos`，也正好是反向索引
     fn changed_refnos(range_eles: &BTreeMap<u32, Vec<EleOperationData>>) -> Vec<RefU64> {
         let mut seen = HashSet::new();
@@ -1998,12 +1998,12 @@ impl IncrementPipeline {
     /// window. A direct failure is recoverable through the durable side-effect
     /// queue; if that recovery record cannot be persisted, the caller returns
     /// stale index. This write is not part of the main-data transaction.
-    /// [`crate::runtime_exec::manual_update::build_reverse_index_statements`].
+    /// [`crate::runtime_exec::batch_types::build_reverse_index_statements`].
     async fn maintain_reverse_index(
         range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
     ) -> anyhow::Result<()> {
         let statements =
-            crate::runtime_exec::manual_update::build_reverse_index_statements(range_eles);
+            crate::runtime_exec::batch_types::build_reverse_index_statements(range_eles);
         if statements.is_empty() {
             return Ok(());
         }
@@ -2205,7 +2205,7 @@ mod cache_tests {
         );
         let statements = IncrementPipeline::render_persist_statements(&range, 7996)
             .into_iter()
-            .chain(crate::runtime_exec::manual_update::build_reverse_index_statements(&range))
+            .chain(crate::runtime_exec::batch_types::build_reverse_index_statements(&range))
             .collect::<Vec<_>>();
         assert_eq!(
             statements.len(),
@@ -2879,12 +2879,12 @@ mod fold_tests {
     fn crash_replay_disables_phantom_generation_units() {
         let mut plan = crate::model_domain::model_update_plan::ModelUpdatePlan {
             units: vec![
-                crate::runtime_exec::manual_update::DeliveryUnitSummary {
+                crate::model_domain::unit_rollup::DeliveryUnitSummary {
                     root_refno: RefnoEnum::from(refno(1)).to_pdms_str(),
                     will_generate: true,
                     ..Default::default()
                 },
-                crate::runtime_exec::manual_update::DeliveryUnitSummary {
+                crate::model_domain::unit_rollup::DeliveryUnitSummary {
                     root_refno: RefnoEnum::from(refno(2)).to_pdms_str(),
                     will_generate: true,
                     ..Default::default()

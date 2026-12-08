@@ -22,7 +22,7 @@ use surrealdb::{Surreal, engine::any::Any};
 use aios_e3d_record::frozen_source::FrozenSource;
 use crate::model_domain::generation_root::GenerationRoot;
 use crate::runtime_exec::ingest_progress;
-use crate::runtime_exec::manual_update::{ModelUnitResult, UnitGenStatus, UnitKind};
+use crate::runtime_exec::batch_types::{ModelUnitResult, UnitGenStatus, UnitKind};
 use crate::store_ops::persist_writer::{
     Lane, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
@@ -315,7 +315,7 @@ pub(crate) async fn initialize(
     crate::runtime_exec::task_context::set_active_task_stage("verify");
     let (pe_count, root_count) = baseline_counts_on(db, dbnum).await?;
     let parsed_count = (!data.parent_filled).then_some(data.leaf.stats.elements);
-    let confirmed_empty = crate::runtime_exec::manual_update::baseline_parse_confirmed_empty(
+    let confirmed_empty = aios_increment::discovery::baseline_parse_confirmed_empty(
         parsed_count,
         pe_count,
         root_count,
@@ -324,7 +324,7 @@ pub(crate) async fn initialize(
         anyhow::ensure!(pe_count > 0, "dbnum={dbnum} 基线解析完成后仍没有 PE 数据");
         if let Some(parsed_count) = parsed_count {
             anyhow::ensure!(
-                crate::runtime_exec::manual_update::baseline_parse_matches(
+                aios_increment::discovery::baseline_parse_matches(
                     pe_count,
                     root_count,
                     parsed_count

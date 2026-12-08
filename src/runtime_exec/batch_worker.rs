@@ -45,6 +45,34 @@ pub(crate) use crate::runtime_exec::increment_host::*;
 #[allow(unused_imports)]
 pub(crate) use runner::*;
 
+impl AiosDBManager {
+    /// 看门狗的失败必须向上传播（T903）：过去这里 `.unwrap()`，init 失败直接 panic，
+    /// 而 `async_watch` 静默返回 Ok 时又看不出任何异常。
+    pub async fn exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
+        ensure_batch_worker(mgr.clone());
+        mgr.init_watcher().await?;
+        mgr.async_watch().await?;
+        Ok(())
+    }
+
+    pub async fn spawn_exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
+        let f = tokio::spawn(async move {
+            // 后台任务里 panic 只会毒死这一个 task 且往往无人查看，改为显式告警（T903）。
+            ensure_batch_worker(mgr.clone());
+            if let Err(e) = mgr.init_watcher().await {
+                log::error!("init_watcher 失败，增量看门狗未启动: {e:?}");
+                eprintln!("init_watcher 失败，增量看门狗未启动: {e:?}");
+                return;
+            }
+            if let Err(e) = mgr.async_watch().await {
+                log::error!("async_watch 退出，增量看门狗已停止: {e:?}");
+                eprintln!("async_watch 退出，增量看门狗已停止: {e:?}");
+            }
+        });
+        Ok(f.await?)
+    }
+}
+
 pub(crate) async fn execute_frozen_batch(
     env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
@@ -1831,7 +1859,7 @@ impl FailureEvidence {
         increment: &crate::runtime_exec::increment_host::IncrementHost,
         error: &anyhow::Error,
     ) -> Self {
-        if crate::runtime_exec::on_demand_model::root_failure_is_retryable(increment, error) {
+        if crate::runtime_exec::increment_host::root_failure_is_retryable(increment, error) {
             Self::Circumstance
         } else {
             Self::RootFault

@@ -10,7 +10,7 @@ use e3d_io::RefNo;
 use tokio::sync::OwnedMutexGuard;
 
 use crate::model_domain::generation_root::refno_to_e3d;
-use super::on_demand_model::try_generation_root;
+use super::batch_types::try_generation_root;
 use crate::fast_model::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectionCommit, ProjectionScope, RemovalAuthority,
     packed_refno,
