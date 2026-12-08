@@ -223,7 +223,7 @@ pub(crate) async fn initialize(
     baseline_ingest::mark_initialization_writing_on(db, dbnum, frozen.target_sesno()).await?;
 
     // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工（ADR-104）。
-    crate::runtime_exec::batch_worker::set_active_task_stage("ingest_and_generate");
+    crate::runtime_exec::task_context::set_active_task_stage("ingest_and_generate");
     let link = LinkHandle::process();
     let attributes = Lane::spawn_on(
         db.clone(),
@@ -274,7 +274,7 @@ pub(crate) async fn initialize(
     let halves =
         futures::future::try_join(data, async { Ok::<_, anyhow::Error>(model.await) }).await;
 
-    crate::runtime_exec::batch_worker::set_active_task_stage("drain_lanes");
+    crate::runtime_exec::task_context::set_active_task_stage("drain_lanes");
     let (attribute_writer, model_writer) =
         futures::future::join(attributes.drain(), model_lane.drain()).await;
     drop(progress);
@@ -312,7 +312,7 @@ pub(crate) async fn initialize(
     model.record_in_ledger(dbnum, request.file_latest_sesno);
 
     // ── 核对（ADR-077 D11）：属性面照旧数两次 `pe`；模型面不数库，任务手里的清单就是证据 ────
-    crate::runtime_exec::batch_worker::set_active_task_stage("verify");
+    crate::runtime_exec::task_context::set_active_task_stage("verify");
     let (pe_count, root_count) = baseline_counts_on(db, dbnum).await?;
     let parsed_count = (!data.parent_filled).then_some(data.leaf.stats.elements);
     let confirmed_empty = crate::runtime_exec::manual_update::baseline_parse_confirmed_empty(
@@ -360,7 +360,7 @@ pub(crate) async fn initialize(
     }
 
     // ── 收尾一笔（ADR-077 D7）：applied + 写入标记 finished + model ──────────────────────
-    crate::runtime_exec::batch_worker::set_active_task_stage("task_end");
+    crate::runtime_exec::task_context::set_active_task_stage("task_end");
     let model_outcome = model.outcome();
     let end = TaskEnd {
         dbnum,
@@ -459,7 +459,7 @@ pub(crate) async fn bounded_by_link<T>(
     dbnum: u32,
     inner: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
-    let task_row = crate::runtime_exec::batch_worker::active_task_id()
+    let task_row = crate::runtime_exec::task_context::active_task_id()
         .map(|task_id| (TaskRegistry::global(), task_id));
     bounded_by_link_on(task_row, link, dbnum, inner).await
 }

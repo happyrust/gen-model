@@ -26,7 +26,7 @@ use crate::runtime_exec::increment_host::{
     ManualEnqueueOptions, ManualEnqueueReceipt, ModelRetryReleased, PhaseBlocker,
     ShadowedCandidate, TracePoint,
 };
-use crate::runtime_exec::batch_worker::TaskEnv;
+use crate::runtime_exec::task_context::TaskEnv;
 use crate::store_ops::dbnum_state::{
     self, DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
@@ -2881,7 +2881,7 @@ impl AiosDBManager {
     /// 两边必须一起写。只印不记，异机排查就只剩一张截图（2026-08-27 的 SYST 8191
     /// 就没了顺序。而登记表这一格在批次上下文之外是空转，所以 `println!` 不能省。
     pub(crate) fn stage(dbnum: u32, stage: &str, line: &str) {
-        crate::runtime_exec::batch_worker::set_active_task_stage_quiet(stage);
+        crate::runtime_exec::task_context::set_active_task_stage_quiet(stage);
         println!("dbnum={dbnum} 执行阶段: {line}");
     }
 

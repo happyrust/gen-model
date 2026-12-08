@@ -132,7 +132,7 @@ impl Run {
     ) -> Self {
         Self::start_on(
             TaskRegistry::global(),
-            crate::runtime_exec::batch_worker::active_task_id(),
+            crate::runtime_exec::task_context::active_task_id(),
             data_lane,
             dependency_lane,
             model_lane,

@@ -1209,7 +1209,7 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
         .split_once("\n#[cfg(test)]\nmod ")
         .expect("manual_update production half").0;
     let worker = [
-        include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
+        include_str!("../../../runtime_exec/task_context.rs"),
         include_str!("../../../runtime_exec/increment_host.rs"),
         include_str!("../../../../crates/aios-increment/src/failure.rs"),
         include_str!("../../../runtime_exec/batch_worker/runner.rs"),

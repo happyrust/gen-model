@@ -20,7 +20,7 @@ fn assert_absent_all(body: &str, needles: &[&str]) {
 #[cfg(test)]
 fn worker_production() -> String {
     [
-        include_str!("../task_context.rs"),
+        include_str!("../../task_context.rs"),
         include_str!("../../increment_host.rs"),
         include_str!("../../../../crates/aios-increment/src/failure.rs"),
         include_str!("../runner.rs"),
@@ -219,7 +219,7 @@ fn both_data_batch_failure_exits_raise_the_dbnum_scoped_blocker() {
     assert_eq!(blocker.dbnum, Some(7997));
     assert!(blocker.blocks(DataPhase::Design, Some(7997)));
     assert!(!blocker.blocks(DataPhase::Design, Some(8000)));
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let isolated = pin_slice(&source, "async fn run_one_batch_isolated(", "fn injected_data_batch_failure(");
     let settled = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     for (name, body) in [
@@ -236,7 +236,7 @@ fn both_data_batch_failure_exits_raise_the_dbnum_scoped_blocker() {
 /// 「应急直写已启用」告警都不得再出现——留一个读环境变量的口子就是留一条没人
 #[test]
 fn the_direct_increment_switch_family_stays_retired() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let production = source
         .split_once("\n#[cfg(test)]")
         .expect("production code precedes the test modules").0;
@@ -334,7 +334,7 @@ fn execute_frozen_batch_body_has_no_staging_fork() {
 
 #[test]
 fn transform_precedes_unit_publish_precedes_regen_in_the_worklist() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_unit_worklist(", "fn render_batch_finished_line<");
     let transform = body.find("run_rigid_motion_units(").expect("rigid-motion stage");
     let unit = body.find("run_unit_publish_units(").expect("unit-level publish stage");
@@ -482,7 +482,7 @@ fn the_worklist_merges_units_by_root_and_keeps_the_richest_state() {
 /// `steady_state_batches_default_to_kv_mem_staging`）：执行入口只剩收口预检、
 #[test]
 fn steady_state_batches_take_the_direct_path() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let executor = pin_slice(&source, "async fn execute_frozen_batch(", "\npub(crate) fn window_remainder_batch(");
     assert!(!executor.contains("job.start_sesno > 1"), "执行入口不得再按 start_sesno 分叉出第二条路径: {executor}");
     assert!(
@@ -515,7 +515,7 @@ fn the_finished_line_carries_window_and_wall_clock() {
          保存时间=2026-08-05T17:01:45+08:00 会话区间=73..=73 新增=7 修改=2 删除=1 \
          合计=10 总耗时=2130ms 完成时间=2026-08-05 17:01:48"
     );
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     assert!(body.contains("render_batch_finished_line("), "完成行必须经 render_batch_finished_line 渲染: {body}");
 }
@@ -542,7 +542,7 @@ fn the_steps_line_lists_every_step_in_order() {
         "[增量] 分步耗时 task=t dbnum=8191 前2步被挤掉 commit=5ms"
     );
     assert_eq!(render_batch_steps_line(8191, "t", &[], 0), "[增量] 分步耗时 task=t dbnum=8191 无阶段记录");
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     let finished = body.find("render_batch_finished_line(").expect("完成行");
     let steps = body.find("render_batch_steps_line(").expect("分步账行");
@@ -698,7 +698,7 @@ async fn the_whole_library_stop_says_which_root_failed_and_why() {
 /// 上面三条只有接在 `run_one_batch` 的收口上才算数：失败账的那句话、控制台的原因行、落盘记录，三处都把
 #[test]
 fn run_one_batch_hands_the_unit_list_to_all_three_failure_sentences() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     assert!(
         body.contains("ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);"),
@@ -724,7 +724,7 @@ fn accompanying_warnings_are_truncated_but_still_report_the_rest() {
 /// 这条同时钉死那句旧文案——「失败原因见本批回执」与「原因就在下一行」不能
 #[test]
 fn the_finished_line_is_followed_by_the_reason_and_only_for_failures() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     let finished = body.find("render_batch_finished_line(").expect("完成行必须在");
     let reason = body.find("render_failure_reason_lines(").expect("原因行必须在");
@@ -753,7 +753,7 @@ fn panic_payloads_become_a_readable_sentence() {
 /// `startup_autorun=false` 下「还没人动过这个项目」。只判 `paused` 的话，
 #[test]
 fn the_idle_round_needs_both_the_pause_and_the_arming_gate() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = source
         .split_once("async fn run_batch_worker(")
         .expect("run_batch_worker 必须存在")
@@ -794,7 +794,7 @@ fn the_phase_rescan_still_runs_when_the_idle_round_does_not() {
     assert_eq!(lap_after_drain(false, true, false), PhaseRescan);
     assert_eq!(lap_after_drain(false, true, true), PhaseRescan);
     assert_eq!(lap_after_drain(false, false, false), Rest);
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let main_loop = source
         .split_once("async fn run_batch_worker(")
         .expect("run_batch_worker 必须存在")
@@ -818,7 +818,7 @@ fn the_phase_rescan_still_runs_when_the_idle_round_does_not() {
 
 #[test]
 fn node_rows_keep_moving_under_pause() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let main_loop = source
         .split_once("async fn run_batch_worker(")
         .expect("run_batch_worker 必须存在")
@@ -853,7 +853,7 @@ fn a_failed_idle_round_backs_off_instead_of_waking_itself() {
     assert!(!wakes_immediately(idle_outcome(false, true, true, 0)));
     assert!(!wakes_immediately(IdleOutcome::Settled));
     assert!(wakes_immediately(idle_outcome(false, false, true, 0)));
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = source
         .split_once("async fn idle_round(")
         .expect("idle_round 必须存在")
@@ -881,7 +881,7 @@ fn meta_batches_skip_the_room_half() {
         assert!(!room_half_applies(false, meta), "{meta}");
     }
     assert!(!room_half_applies(true, "DESI"));
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch_body(", "fn batch_regen_is_allowed(");
     let gate = body.find("let room_half = room_half_applies(defer_model_phase, &job.db_type);").expect("room_half 门");
     assert_eq!(body.matches("if room_half {").count(), 3, "对齐 / 冻计算器 / 查欠账三处都要过 room_half 门");
@@ -900,7 +900,7 @@ fn committed_dbnum_task_runs_model_phase_inline() {
     assert!(!model_phase_is_deferred(true, true));
     assert!(model_phase_is_deferred(false, true));
     assert!(model_phase_is_deferred(true, false));
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch_body(", "fn batch_regen_is_allowed(");
     assert!(!body.contains("job.epoch_id > 0"));
     let production = source
@@ -913,7 +913,7 @@ fn committed_dbnum_task_runs_model_phase_inline() {
 /// 写回滞留那一半随 kv-mem 暂存写回退役（ADR-056 P1）。
 #[test]
 fn issue16_preflight_and_stall_visibility_are_pinned() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch(", "\npub(crate) fn window_remainder_batch(");
     let preflight_at = body.find("desi_finalize_preflight_on(").expect("DESI 批次执行前必须预检收口硬前置");
     let execute_at = body
@@ -976,7 +976,7 @@ fn real_work_revives_a_parked_idle_round() {
 /// 行为由 `projection_removal_contract` 钉着；整条任务这里跑不起来，只钉「任务确实拿了这把锁、在写库之前」。
 #[test]
 fn the_task_takes_its_in_flight_lock_before_the_write_marker() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let (_, task) = source.split_once("async fn execute_frozen_batch(").expect("execute_frozen_batch");
     let lock = task.find("let _task_in_flight = lock_dbnum_task(job.dbnum).await;").expect("任务在飞锁");
     let marker = task.find("aios_increment::write_state::mark_writing_on(").expect("写入标记");
@@ -1254,7 +1254,7 @@ use crate::runtime_exec::task_end::{commit_task_end_on};
 
 #[test]
 fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
-    let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
+    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch(", "async fn execute_model_only_body(");
     assert!(body.contains("let mut marker_left_writing = stopped_on_link_loss;"), "断库停下的批次一开始就有意留 writing");
     assert!(body.find("if stopped_on_link_loss {") < body.find("commit_task_end_on("), "先分走断库停下的批次，再收尾");
@@ -1308,7 +1308,7 @@ fn completed_apply_window_filters_only_stale_matching_scans() {
 #[test]
 fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_after_flush() {
     let source = concat!(
-        include_str!("../task_context.rs"),
+        include_str!("../../task_context.rs"),
         "\n",
         include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"),
         "\n",

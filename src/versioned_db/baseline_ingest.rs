@@ -165,7 +165,7 @@ pub(crate) fn frozen_source_for(
     db_type: &str,
     target_sesno: Option<u32>,
 ) -> anyhow::Result<FrozenSource> {
-    let active = crate::runtime_exec::batch_worker::active_frozen_source()?;
+    let active = crate::runtime_exec::task_context::active_frozen_source()?;
     let frozen = source_for_file(path, target_sesno, active.as_ref())
         .with_context(|| format!("打开基线冻结源失败 {}", path.display()))?;
     check_identity(frozen.dbnum(), frozen.db_type(), dbnum, db_type)?;

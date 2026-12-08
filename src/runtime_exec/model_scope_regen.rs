@@ -312,7 +312,7 @@ async fn finish_when_durable(run: ScopeRun, roots: Vec<RefNo>) {
         let flush = crate::fast_model::model_write_behind::await_roots_durable(
             dbnum,
             &roots,
-            crate::runtime_exec::batch_worker::DURABLE_FLUSH_BUDGET,
+            crate::runtime_exec::task_context::DURABLE_FLUSH_BUDGET,
         )
         .await;
         if !flush.all_acked() {

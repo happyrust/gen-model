@@ -72,6 +72,7 @@ pub mod startup_reconcile;
 pub mod generator_reconcile;
 pub mod model_rebuild;
 
+pub mod task_context;
 pub mod batch_worker;
 
 pub mod batch_failure_log;

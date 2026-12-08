@@ -844,7 +844,7 @@ fn the_applied_batch_moves_the_credential_advance_receipt_from_the_success() {
 
     // 失败早退那条出口拿不到成功结果，只能是 `None`。
     let worker = concat!(
-        include_str!("../../batch_worker/task_context.rs"),
+        include_str!("../../task_context.rs"),
         "\n",
         include_str!("../../increment_host.rs"),
         "\n",

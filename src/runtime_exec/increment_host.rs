@@ -808,7 +808,7 @@ pub async fn run_stall_diagnostics(host: Arc<IncrementHost>) {
     );
     loop {
         interval.tick().await;
-        host.inspect_and_record_stalls(Path::new("logs"), crate::runtime_exec::batch_worker::worker_liveness());
+        host.inspect_and_record_stalls(Path::new("logs"), crate::runtime_exec::task_context::worker_liveness());
     }
 }
 
@@ -1239,7 +1239,7 @@ mod tests {
             .0;
         let tick = body.find("interval.tick().await;").expect("one tick per round");
         let asked = body
-            .find("crate::runtime_exec::batch_worker::worker_liveness()")
+            .find("crate::runtime_exec::task_context::worker_liveness()")
             .expect("the watchdog must read the live worker state, not a constant");
         assert!(tick < asked, "asked inside the loop, after each tick: {body}");
         assert!(!body.contains("(true, Some(0))"), "{body}");

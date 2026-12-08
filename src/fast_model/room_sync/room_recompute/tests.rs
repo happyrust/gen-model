@@ -816,7 +816,7 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     );
     assert!(body.contains("room_only_work_item("), "排 RoomOnly 工作项");
     let worker = concat!(
-        include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
+        include_str!("../../../runtime_exec/task_context.rs"),
         "\n",
         include_str!("../../../runtime_exec/increment_host.rs"),
         "\n",
@@ -1468,7 +1468,7 @@ fn a_stray_generation_nobody_here_wrote_and_no_chain_explains_forces_the_whole_l
 fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_lookup_cannot_answer()
  {
     let worker = concat!(
-        include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
+        include_str!("../../../runtime_exec/task_context.rs"),
         "\n",
         include_str!("../../../runtime_exec/increment_host.rs"),
         "\n",
@@ -1645,7 +1645,7 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
 fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_projection() {
     let recompute = function_body(
         concat!(
-        include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
+        include_str!("../../../runtime_exec/task_context.rs"),
         "\n",
         include_str!("../../../runtime_exec/increment_host.rs"),
         "\n",

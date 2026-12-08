@@ -374,7 +374,7 @@ impl AiosDBManager {
         align_rooms: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         // Detached producers must never lose an active transaction or frozen window.
-        if super::batch_worker::active_data_window().is_some() {
+        if super::task_context::active_data_window().is_some() {
             return self
                 .ensure_exact_generation_root_inner(
                     requested_refno,
@@ -1297,7 +1297,7 @@ fn describe(
 /// Frozen-window and staging scopes are task-locals: they must be read on the calling
 /// task, because they do not follow a closure onto a blocking thread.
 fn pinned_data_window() -> bool {
-    super::batch_worker::active_data_window().is_some()
+    super::task_context::active_data_window().is_some()
 }
 
 /// 核对源文件身份要做文件 stat，不能占着 runtime 线程；判「窗口已钉」的那两个

@@ -30,12 +30,16 @@ use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::store_ops::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 
-mod task_context;
 mod runner;
 pub use crate::runtime_exec::increment_host::{BatchFailurePeek, ParkCause};
-pub use runner::{DataBatchTaskResult, drain_queue_until_empty, ensure_batch_worker, worker_liveness};
+pub use crate::runtime_exec::task_context::worker_liveness;
+pub use runner::{DataBatchTaskResult, drain_queue_until_empty, ensure_batch_worker};
 #[allow(unused_imports)]
-pub(crate) use task_context::*;
+pub(crate) use crate::runtime_exec::task_context::*;
+#[allow(unused_imports)]
+pub(crate) use crate::store_ops::commit_locks::{
+    DATA_COMMIT_SERIAL, DBNUM_TASK_LOCKS, dbnum_task_lock, lock_dbnum_task, try_lock_dbnum_task,
+};
 #[allow(unused_imports)]
 pub(crate) use crate::runtime_exec::increment_host::*;
 #[allow(unused_imports)]
@@ -526,14 +530,6 @@ pub(crate) fn batch_warning_lines(dbnum: u32, warnings: &[String]) -> Vec<String
     }
     lines
 }
-
-/// ADR-076 增量路计划 D2：任务等本批根刷盘的预算。每根 [`MAX_ATTEMPTS`] 次，与数据批次的
-/// `durable_pending`。两个都是常量，不进 `DbOption`（仓里「都是常量不做配置」的纪律）。
-pub(crate) const DURABLE_FLUSH_BUDGET: crate::fast_model::model_write_behind::FlushBudget =
-    crate::fast_model::model_write_behind::FlushBudget {
-        max_attempts_per_root: MAX_ATTEMPTS,
-        deadline: Duration::from_secs(10 * 60),
-    };
 
 /// 本任务单元清单里生成成功的根，解成 `RefNo`。`Regen` 与 `Transform` 都经 `publish` 登记
 /// write-behind，一并等；解不出来的 refno 不等——它也不可能被登记过。

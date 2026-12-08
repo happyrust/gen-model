@@ -777,7 +777,7 @@ fn a_failed_refresh_keeps_the_previous_generation_and_exactly_one_refresh_proble
 #[test]
 fn the_task_start_refresh_precedes_every_calculator_freeze_and_stays_cheap() {
     let worker = concat!(
-        include_str!("../../runtime_exec/batch_worker/task_context.rs"),
+        include_str!("../../runtime_exec/task_context.rs"),
         "\n",
         include_str!("../../../crates/aios-increment/src/failure.rs"),
         "\n",

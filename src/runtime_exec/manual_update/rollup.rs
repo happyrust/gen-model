@@ -17,7 +17,7 @@ use surrealdb::sql::Thing;
 use aios_e3d_record::db_file_header::DbBasicInfo;
 
 use crate::runtime_exec::increment_host::{ManualEnqueueOptions, ManualEnqueueReceipt, ShadowedCandidate};
-use crate::runtime_exec::batch_worker::TaskEnv;
+use crate::runtime_exec::task_context::TaskEnv;
 use crate::store_ops::dbnum_state::{
     DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };

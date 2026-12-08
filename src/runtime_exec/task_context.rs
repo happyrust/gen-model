@@ -1,28 +1,12 @@
-use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::Duration;
 
 use aios_core::options::DbOption;
 use chrono::Local;
-use futures::FutureExt;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::runtime_exec::increment_host::{DispatchOutcome, FrozenBatch};
-pub(crate) use crate::runtime_exec::increment_host::{
-    DATA_BATCH_PARK_AFTER, MAX_ATTEMPTS, data_batch_park_after,
-};
-use crate::runtime_exec::manual_update::{
-    BatchStatus, DataBatchResult, FileCandidate, ManualUpdateEvent, ManualUpdateProgress,
-    ManualUpdateStatus, ModelUnitResult, UnitGenStatus, UnitKind, UnitTask,
-    aggregate_manual_status, include_model_side_effect_failure, merge_unit_worklist,
-};
-use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
-use crate::store_ops::task_registry::{TaskRegistry, TaskState, TaskStep};
-use crate::runtime_exec::db_manager_host::AiosDBManager;
-
-use super::{WorkerLiveGuard, ensure_batch_worker, execute_frozen_batch, isolate_panic, run_one_batch};
+use crate::store_ops::task_registry::TaskRegistry;
 
 /// 队列空转时的兜底唤醒间隔：Notify 丢失或外部直接改表时最多晚这一拍。
 pub(crate) const IDLE_WAKE: Duration = Duration::from_secs(30);
@@ -316,3 +300,52 @@ pub(crate) static SCOPE_DIRTY: AtomicBool = AtomicBool::new(false);
 pub(crate) fn beat() {
     WORKER_BEAT.store(Local::now().timestamp_millis(), Ordering::Relaxed);
 }
+
+pub(crate) struct WorkerLiveGuard;
+
+impl Drop for WorkerLiveGuard {
+    fn drop(&mut self) {
+        WORKER_LIVE.store(false, Ordering::SeqCst);
+        log::error!("数据批次 worker 已退出，队列不再有消费者（本进程不会自动重启它）");
+        eprintln!("数据批次 worker 已退出，队列不再有消费者（本进程不会自动重启它）");
+    }
+}
+
+/// `/health` 用：worker 是否还活着、距最近一次推进过了多少秒（从未推进则 `None`）。
+pub fn worker_liveness() -> (bool, Option<i64>) {
+    let millis = WORKER_BEAT.load(Ordering::Relaxed);
+    let idle_secs = (millis > 0).then(|| (Local::now().timestamp_millis() - millis) / 1000);
+    (WORKER_LIVE.load(Ordering::SeqCst), idle_secs)
+}
+
+/// 一次数据任务读写库所用的环境：库句柄、存储形态与数据面形态、模型落库目标、配置。
+/// 任务从入口起只读这一份，不再自己去取全局 `SUL_DB`、`options::store_mode()` / `data_face()` 与全局
+/// `DbOption`。生产走 [`TaskEnv::process`]。
+#[derive(Clone, Copy)]
+pub(crate) struct TaskEnv<'a> {
+    pub(crate) db: &'a Surreal<Any>,
+    pub(crate) store_mode: crate::options::StoreMode,
+    pub(crate) data_face: crate::options::DataFace,
+    pub(crate) persist: crate::fast_model::model_db_adapter::PersistTarget<'a>,
+    pub(crate) db_option: &'static DbOption,
+}
+
+impl TaskEnv<'static> {
+    /// 本进程配置的那一份：全局 `SUL_DB`、本进程的存储形态与数据面、全局 `DbOption`。
+    pub(crate) fn process() -> Self {
+        Self {
+            db: &aios_core::SUL_DB,
+            store_mode: crate::options::store_mode(),
+            data_face: crate::options::data_face(),
+            persist: crate::fast_model::model_db_adapter::PersistTarget::process(),
+            db_option: aios_core::get_db_option(),
+        }
+    }
+}
+
+/// ADR-076 增量路计划 D2：任务等本批根刷盘的预算。
+pub(crate) const DURABLE_FLUSH_BUDGET: crate::fast_model::model_write_behind::FlushBudget =
+    crate::fast_model::model_write_behind::FlushBudget {
+        max_attempts_per_root: aios_increment::failure::MAX_ATTEMPTS,
+        deadline: Duration::from_secs(10 * 60),
+    };

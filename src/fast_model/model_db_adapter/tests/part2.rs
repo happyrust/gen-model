@@ -1437,7 +1437,7 @@ fn room_membership_is_computed_per_root_before_the_write_and_rides_the_same_tran
         (
             "batch_worker.rs",
             [
-                include_str!("../../../runtime_exec/batch_worker/task_context.rs"),
+                include_str!("../../../runtime_exec/task_context.rs"),
                 include_str!("../../../runtime_exec/increment_host.rs"),
                 include_str!("../../../../crates/aios-increment/src/failure.rs"),
                 include_str!("../../../runtime_exec/batch_worker/runner.rs"),

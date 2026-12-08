@@ -906,7 +906,7 @@ fn a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_ar
         &scan_body[sweep_gate..sweep_adopt]
     );
     let drain = concat!(
-        include_str!("../../batch_worker/task_context.rs"),
+        include_str!("../../task_context.rs"),
         "\n",
         include_str!("../../increment_host.rs"),
         "\n",

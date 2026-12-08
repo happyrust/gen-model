@@ -26,29 +26,13 @@ use crate::runtime_exec::db_manager_host::AiosDBManager;
 
 use super::{
     ACTIVE_DATA_TASK, ActiveDataTaskContext, DATA_COMMIT_SERIAL, IDLE_WAKE, MAX_ATTEMPTS,
-    SCOPE_DIRTY, WORKER_BEAT, WORKER_LIVE, beat, execute_frozen_batch, failure_reason, idle_round,
-    ledger_failure_sentence, progress_sink, refresh_candidate, render_batch_finished_line,
-    render_batch_steps_line, render_failure_reason_lines, rescan_for_phase_or_scope,
-    schedule_frozen_source_replacement, set_active_task_stage, update_active_end_sesno,
-    update_active_frozen_source_token, whole_library_model_only,
+    SCOPE_DIRTY, TaskEnv, WORKER_BEAT, WORKER_LIVE, WorkerLiveGuard, beat, execute_frozen_batch,
+    failure_reason, idle_round, ledger_failure_sentence, progress_sink, refresh_candidate,
+    render_batch_finished_line, render_batch_steps_line, render_failure_reason_lines,
+    rescan_for_phase_or_scope, schedule_frozen_source_replacement, set_active_task_stage,
+    update_active_end_sesno, update_active_frozen_source_token, whole_library_model_only,
+    worker_liveness,
 };
-
-pub(crate) struct WorkerLiveGuard;
-
-impl Drop for WorkerLiveGuard {
-    fn drop(&mut self) {
-        WORKER_LIVE.store(false, Ordering::SeqCst);
-        log::error!("数据批次 worker 已退出，队列不再有消费者（本进程不会自动重启它）");
-        eprintln!("数据批次 worker 已退出，队列不再有消费者（本进程不会自动重启它）");
-    }
-}
-
-/// `/health` 用：worker 是否还活着、距最近一次推进过了多少秒（从未推进则 `None`）。
-pub fn worker_liveness() -> (bool, Option<i64>) {
-    let millis = WORKER_BEAT.load(Ordering::Relaxed);
-    let idle_secs = (millis > 0).then(|| (Local::now().timestamp_millis() - millis) / 1000);
-    (WORKER_LIVE.load(Ordering::SeqCst), idle_secs)
-}
 
 /// 一个数据批次任务的终态结果（写进任务注册表的 `result`）。
 #[derive(Debug, Clone, Serialize)]
@@ -870,31 +854,6 @@ pub(crate) async fn run_one_batch(
 }
 
 pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag, parse_explicit_flag};
-
-/// 一次数据任务读写库所用的环境：库句柄、存储形态与数据面形态、模型落库目标、配置。
-/// 任务从入口起只读这一份，不再自己去取全局 `SUL_DB`、`options::store_mode()` / `data_face()` 与全局
-/// `DbOption`。生产走 [`TaskEnv::process`]。落库目标单独带着：生产那一份必须是
-#[derive(Clone, Copy)]
-pub(crate) struct TaskEnv<'a> {
-    pub(crate) db: &'a Surreal<Any>,
-    pub(crate) store_mode: crate::options::StoreMode,
-    pub(crate) data_face: crate::options::DataFace,
-    pub(crate) persist: crate::fast_model::model_db_adapter::PersistTarget<'a>,
-    pub(crate) db_option: &'static DbOption,
-}
-
-impl TaskEnv<'static> {
-    /// 本进程配置的那一份：全局 `SUL_DB`、本进程的存储形态与数据面、全局 `DbOption`。
-    pub(crate) fn process() -> Self {
-        Self {
-            db: &aios_core::SUL_DB,
-            store_mode: crate::options::store_mode(),
-            data_face: crate::options::data_face(),
-            persist: crate::fast_model::model_db_adapter::PersistTarget::process(),
-            db_option: aios_core::get_db_option(),
-        }
-    }
-}
 
 /// 本次任务写在写入标记上的 `(intent, S)`（ADR-072 §4.1）。
 /// - `ApplyWindow`：入队时的水位，即闭区间左端 − 1（[`DataBatch::start_sesno`](crate::runtime_exec::increment_host::DataBatch::start_sesno)

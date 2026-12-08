@@ -1718,7 +1718,7 @@ mod tests {
             .expect("启动序列必须调用老格式再现探针（FR-9 盲区补口）");
         assert!(sweep_at < probe_at, "探针必须在清扫之后：sweep={sweep_at} probe={probe_at}");
         let idle = concat!(
-            include_str!("../runtime_exec/batch_worker/task_context.rs"),
+            include_str!("../runtime_exec/task_context.rs"),
             "\n",
             include_str!("../../crates/aios-increment/src/failure.rs"),
             "\n",

@@ -118,7 +118,7 @@ impl ModelRefreshPolicy {
         // D1（ADR-056）：根级失败进 `model_update_pending` 重试账，不再有窗口级
         let failure_policy =
             crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback;
-        crate::runtime_exec::batch_worker::set_active_task_stage("model_increment");
+        crate::runtime_exec::task_context::set_active_task_stage("model_increment");
         let report = E3dModelService::from_current()
             .await?
             .apply_window(dbnum, base_sesno, target_sesno, failure_policy)
@@ -245,7 +245,7 @@ impl ModelRefreshPolicy {
         // 已退役的暂存窗口。
         let failure_policy =
             crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback;
-        crate::runtime_exec::batch_worker::set_active_task_stage("model_generate");
+        crate::runtime_exec::task_context::set_active_task_stage("model_generate");
         // ADR-071 D1：没有初始化 run、不等 ACK、不等别的写者——同一 dbnum 只有本任务一个写者，
         // 生成完就地把行写进库。冻结源在手（任务窗口内）就钉它那一版文件，否则取文件最新。
         let mut diagnostic = crate::process_diagnostics::Operation::begin(
@@ -265,7 +265,7 @@ impl ModelRefreshPolicy {
                 );
                 E3dModelService::from_frozen_source(source).await?
             }
-            None => match crate::runtime_exec::batch_worker::active_frozen_source()? {
+            None => match crate::runtime_exec::task_context::active_frozen_source()? {
                 Some(source) => {
                     anyhow::ensure!(
                         source.dbnum() as u32 == dbnum,
@@ -454,7 +454,7 @@ impl ModelRefreshPolicy {
                     set,
                     &visited_lists,
                     &watch_policy,
-                    crate::runtime_exec::batch_worker::active_data_window(),
+                    crate::runtime_exec::task_context::active_data_window(),
                 )
                 .await
                 {
@@ -490,7 +490,7 @@ impl ModelRefreshPolicy {
                         set,
                         visited,
                         &watch_policy,
-                        crate::runtime_exec::batch_worker::active_data_window(),
+                        crate::runtime_exec::task_context::active_data_window(),
                     )
                     .await
                     {
@@ -559,7 +559,7 @@ impl ModelRefreshPolicy {
             }
             if !publishable.is_empty() {
                 if let Some((round_dbnum, _)) =
-                    crate::runtime_exec::batch_worker::active_data_window()
+                    crate::runtime_exec::task_context::active_data_window()
                 {
                     anyhow::ensure!(
                         round_dbnum == dbnum,
