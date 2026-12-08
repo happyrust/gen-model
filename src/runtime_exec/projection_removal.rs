@@ -245,7 +245,7 @@ async fn write_database_tombstone(
     {
         // 节点自己的祖先链，分层用（[`tombstone_levels`]）。读不到就只凭投影里的记录分层：分层只是排次序，
         let chains_probe = crate::bench_probe::span("remove.tombstone.chains");
-        let chains = node_ancestor_chains(crate::runtime_exec::helper::ReadVia::Durable, nodes)
+        let chains = node_ancestor_chains(crate::runtime_exec::delete_helper::ReadVia::Durable, nodes)
             .await
             .unwrap_or_else(|error| {
                 log::debug!("[模型墓碑] 节点的祖先链没读到，只凭投影里的记录分层: {error:#}");
@@ -434,7 +434,7 @@ where
     for level in levels {
         for slice in level.chunks(TOMBSTONE_SLICE_ROOTS) {
             // 锁序：根锁 → 库级生成锁（`remove_subtree` 里已经拿了）→ 空间串行锁，
-            // 与随后清房间归属（`helper::delete_room_membership`）取这把锁的位置同序。
+            // 与随后清房间归属（`delete_helper::delete_room_membership`）取这把锁的位置同序。
             let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
             let _probe = crate::bench_probe::span("remove.tombstone.slice");
             run_slice(vec![bump.clone()]).await?;
@@ -500,7 +500,7 @@ fn pe_packed(thing: surrealdb::sql::Thing) -> Option<i64> {
 /// 逐个节点调 `fn::anc_u64` 是每个节点十几次记录解引用，1849 个节点要 0.7 s（2026-12-01 实测）。
 /// 进程刚起来、投影里还没有这片范围的记录时，[`tombstone_levels`] 只能靠它分层：7997 最大的 SITE 启动后
 async fn node_ancestor_chains(
-    via: crate::runtime_exec::helper::ReadVia<'_>,
+    via: crate::runtime_exec::delete_helper::ReadVia<'_>,
     nodes: &[RefNo],
 ) -> anyhow::Result<Vec<Vec<i64>>> {
     // 问过的节点 → 它的属主；`None` = 库里没有这一行，或者它没有属主。
@@ -528,7 +528,7 @@ async fn node_ancestor_chains(
             })
             .collect::<Vec<_>>();
         let mut next = Vec::new();
-        crate::runtime_exec::helper::read_in_order(via, statements, |_, response| {
+        crate::runtime_exec::delete_helper::read_in_order(via, statements, |_, response| {
             let mut response = response?.check()?;
             for row in response.take::<Vec<OwnerRow>>(0)? {
                 let (Some(node), Some(owner)) = (pe_packed(row.id), row.owner.and_then(pe_packed))
@@ -801,7 +801,7 @@ mod tests {
         .unwrap()
         .check()
         .unwrap();
-        let via = crate::runtime_exec::helper::ReadVia::Connection(&db);
+        let via = crate::runtime_exec::delete_helper::ReadVia::Connection(&db);
         let nodes = [node(25), node(10), node(30), node(40), node(20)];
         let chains = node_ancestor_chains(via, &nodes).await.unwrap();
         assert_eq!(

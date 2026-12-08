@@ -15,7 +15,7 @@ use parry3d::shape::{TriMesh, TriMeshFlags};
 /// rvm-rs 把几何坐标（含 FacetGroup 顶点、geometry.transform 平移）存成米，
 const M_TO_MM: f32 = 1000.0;
 
-/// 与 [`crate::runtime_exec::helper::query_valid_insts`] 同一口径：
+/// 与 [`crate::runtime_exec::delete_helper::query_valid_insts`] 同一口径：
 /// `inst_relate.booled_id` 在则只渲染布尔后的那份网格（NXTR/NBOX 已切掉，
 /// 实例变换已烘进 `{booled_id}.mesh`）。`NONE` / 空串视为没有。
 pub fn resolve_booled_mesh_id(booled_id: Option<&str>) -> Option<&str> {

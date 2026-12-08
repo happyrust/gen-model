@@ -3173,7 +3173,7 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                     );
                 }
                 let insts =
-                    aios_database::runtime_exec::helper::query_valid_insts(&inst_refnos).await?;
+                    aios_database::runtime_exec::delete_helper::query_valid_insts(&inst_refnos).await?;
                 if insts.is_empty() {
                     anyhow::bail!(
                         "元素 {refno} 有 {} 个实例但全部缺 aabb/world_trans（生成没收口？\

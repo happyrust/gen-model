@@ -835,7 +835,7 @@ impl ModelRefreshPolicy {
             "ModelRefreshPolicy/compensate: 清理 {} 个已删除元素的旧几何（含子树）",
             deleted.len()
         );
-        crate::runtime_exec::helper::delete_inst_relate_subtree(&deleted, 300).await
+        crate::runtime_exec::delete_helper::delete_inst_relate_subtree(&deleted, 300).await
     }
 }
 #[cfg(test)]

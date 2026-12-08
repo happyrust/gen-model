@@ -540,7 +540,7 @@ async fn resolve_generation_roots_from_tree_idx(
 
 /// 一次要解析的元素到这个数才整块预读：少的时候逐条读，多半只读得到几个祖先。
 const PRELOAD_NODES_AT: usize = 64;
-/// 整块预读一块读多少个 `pe`。同时在飞几块、块多时分到哪几条连接上，由 `helper::read_in_order` 定。
+/// 整块预读一块读多少个 `pe`。同时在飞几块、块多时分到哪几条连接上，由 `store_ops::read_via::read_in_order` 定。
 const PRELOAD_NODES_BATCH: usize = 256;
 
 /// 把 `refnos` 自己的 `pe` 行整块读进 `nodes`，省掉 [`load_chain_into`] 里逐个元素的那一次往返。

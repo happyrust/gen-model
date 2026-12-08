@@ -1846,7 +1846,7 @@ mod tests {
         let whitelist = [
             "fast_model/aabb_refresh.rs",
             "fast_model/aabb_tree.rs",
-            "runtime_exec/helper.rs",
+            "runtime_exec/delete_helper.rs",
         ]
         .iter()
         .map(|path| path.to_string())

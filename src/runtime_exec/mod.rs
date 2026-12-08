@@ -111,7 +111,7 @@ pub(crate) mod projection_removal;
 
 // `sync_publisher` 2026-11-23 随 feature `mqtt` 退役。
 
-pub mod helper;
+pub mod delete_helper;
 
 /// 清理模型「一并删网格文件」那一格：一片范围引用过的内容寻址几何（`inst_geo` 行 + `.mesh`）
 /// 的收集与删除。已是 `pub mod`：`on_demand_model::clear_model_scope` /

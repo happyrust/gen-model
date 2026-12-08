@@ -296,7 +296,7 @@ impl AiosDBManager {
         let member_scope = [roots.as_slice(), &[requested_refno]].concat();
         let members_probe = crate::bench_probe::stage("delete.deleted_members");
         let deleted_members = crate::store_ops::pe_hierarchy::deleted_geometry_members_under_via(
-            crate::runtime_exec::helper::ReadVia::Durable,
+            crate::runtime_exec::delete_helper::ReadVia::Durable,
             &member_scope,
         )
         .await
@@ -337,7 +337,7 @@ impl AiosDBManager {
             under_members.sort_by_cached_key(RefnoEnum::to_string);
             cleanup.extend(under_members);
         }
-        crate::runtime_exec::helper::delete_inst_relate_elements(cleanup, 300).await?;
+        crate::runtime_exec::delete_helper::delete_inst_relate_elements(cleanup, 300).await?;
         drop(relate_probe);
 
         // 库里没有逐根凭证行可删（`gen_root` 退役，ADR-079）：这些根在进程内账本上的那一条摘掉，
@@ -567,7 +567,7 @@ impl AiosDBManager {
                 let unit_types = configured_delivery_unit_types();
                 let roots =
                     crate::model_domain::generation_root::resolve_generation_roots_from_nodes(
-                        crate::runtime_exec::helper::ReadVia::Durable,
+                        crate::runtime_exec::delete_helper::ReadVia::Durable,
                         &subtree,
                         &ctx.nodes,
                         &unit_types,
@@ -1816,7 +1816,7 @@ mod tests {
             "children deleted with the request have no pe_owner edge; only anc still finds them",
         );
         assert!(
-            body.contains("crate::runtime_exec::helper::ReadVia::Durable,"),
+            body.contains("crate::runtime_exec::delete_helper::ReadVia::Durable,"),
             "找已删成员也走持久层的大批量读: {body}"
         );
         let lock_at = body

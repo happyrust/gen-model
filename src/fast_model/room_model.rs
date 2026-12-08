@@ -586,7 +586,7 @@ fn fill_panel_index_from_resident(
 /// 走图遍历的边目标（`{pe_key}<-room_relate`），**不要**写成
 /// `WHERE out IN [..]`：谓词形式拿不到边索引，退化成边表全扫，成本随全库边数线性涨
 /// 而与本页元素数无关。8000 实测（`room_relate` 13.7 万条边）：一页 12 个元素的同一
-/// `helper.rs::render_room_membership_delete`。
+/// `store_ops::relate_delete::render_room_membership_delete`。
 fn render_element_room_history(elements: &[RefnoEnum]) -> String {
     let targets = elements
         .iter()

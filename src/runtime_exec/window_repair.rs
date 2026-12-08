@@ -214,7 +214,7 @@ pub async fn repair_committed_window(
         crate::surreal_retry::execute_surreal_checked(sql, "纠正窗口数据重放")
             .await.context("纠正窗口数据重放失败")?;
     }
-    super::helper::delete_inst_relate_subtree(&deleted_refnos, 100).await.context("纠正窗口模型清理失败")?;
+    super::delete_helper::delete_inst_relate_subtree(&deleted_refnos, 100).await.context("纠正窗口模型清理失败")?;
     for (refno, noun) in &hard_delete_rows {
         let pe = refno.to_pe_key();
         // 两个方向都要清：作为成员走边目标（`{pe}->pe_owner`），作为属主走

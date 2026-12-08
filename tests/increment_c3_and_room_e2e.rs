@@ -22,7 +22,7 @@ use aios_core::{NamedAttrValue, RefnoEnum, SUL_DB};
 use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
 use aios_database::store_ops::embedded_surql::{define_embedded_functions_on, missing_embedded_functions_on};
 use aios_database::runtime_exec::{
-    helper::{delete_inst_relate_cascade, delete_inst_relate_subtree},
+    delete_helper::{delete_inst_relate_cascade, delete_inst_relate_subtree},
     manual_update::{ OwnerNode, OwnershipSnapshot, build_unit_rollup, merge_net_change_details_with, },
 };
 use aios_database::model_domain::{
@@ -761,7 +761,7 @@ async fn c3_3_block_and_primitive_rows_erase_independently_preserving_shared_ins
     assert_eq!(table_count(&db, "tubi_relate").await, 0);
     assert_eq!(table_count(&db, "inst_geo").await, 1, "管身分支重置后共享 inst_geo 仍须保留");
 
-    // 子段 B：helper::delete_inst_relate_cascade 引用计数回收不变量（真实运行在 mem SUL_DB）
+    // 子段 B：delete_helper::delete_inst_relate_cascade 引用计数回收不变量（真实运行在 mem SUL_DB）
     let _guard = acquire_global_mem_db("c3_3_cascade_refcount").await;
     let first = refno_enum(3301);
     let second = refno_enum(3302);

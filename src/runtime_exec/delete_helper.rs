@@ -548,7 +548,7 @@ mod tests {
     /// 第一次尝试可能已经删掉 inst_relate、随后才在房间/空间树收尾失败。重试时 stale
     #[test]
     fn stale_empty_retry_still_cleans_room_and_tree_for_original_candidates() {
-        let source = include_str!("helper.rs");
+        let source = include_str!("delete_helper.rs");
         let body = source
             .split_once("pub async fn prune_roots_stale_model_rows(")
             .expect("prune function")
@@ -612,7 +612,7 @@ mod tests {
     /// `remove_by_refnos`，崩溃时才只会多做一次指针重建而不是静默漂移。暂存分支反过来
     #[test]
     fn direct_delete_bumps_under_the_tree_lock_before_it_evicts() {
-        let source = include_str!("helper.rs");
+        let source = include_str!("delete_helper.rs");
         let body = source
             .split_once("async fn delete_room_membership_in_transactions(")
             .expect("delete_room_membership_in_transactions must exist")
@@ -654,7 +654,7 @@ mod tests {
     /// 与按块那条路守的是同一件事：bump 必须先于 `remove_by_refnos` 提交，崩溃时才只会多做一次指针重建而不是
     #[test]
     fn lane_delete_bumps_first_under_the_tree_lock_then_deletes_edges_and_evicts() {
-        let source = include_str!("helper.rs");
+        let source = include_str!("delete_helper.rs");
         let body = source
             .split_once("async fn delete_room_membership_on_lanes(")
             .expect("delete_room_membership_on_lanes must exist")
@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn expanded_cleanup_filters_the_cascade_but_not_the_room_membership() {
-        let source = include_str!("helper.rs");
+        let source = include_str!("delete_helper.rs");
         let body = source
             .split_once("pub(crate) async fn delete_inst_relate_elements(")
             .expect("delete_inst_relate_elements exists")
