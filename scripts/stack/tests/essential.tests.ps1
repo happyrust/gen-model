@@ -169,7 +169,7 @@ Test '说法：部分必备数据入库失败跳过并记录日志、点名哪�
     Assert-Match $text '✗ 必备数据（SYST 等）还在入库，等了 300 秒没有等到结论' '到点还在入库：说清是没等到，不是失败'
     Assert-Match $text 'SYST 8191（amssys）：正在入库' '列出还在入的库'
     Assert-Match $text '没有被打断' '说了入库没有停'
-    Assert-Match $text 'essential_sec = 900' '说了怎么让入口多等'
+    Assert-Match $text 'essential_sec = 1200' '说了怎么让入口多等'
     Assert-NotMatch $text '重新初始化' '还在入库的时候不让人去点重新初始化'
 
     # 文件一次都没读出来过的库（启动时被别的程序占着）在等自动重试：后端报的目标会话是 0，不说「要到 0」；
@@ -264,8 +264,8 @@ function New-EdConfig([string]$Extra = '') {
     return $path
 }
 
-Test '配置：[timeouts] essential_sec 缺省 300，写了用写的；小于 1、带引号报错（退出码 2）' {
-    Assert-Equal 300 (Get-StackConfig (New-EdConfig)).Timeouts.EssentialSec '缺省 300 秒'
+Test '配置：[timeouts] essential_sec 缺省 600，写了用写的；小于 1、带引号报错（退出码 2）' {
+    Assert-Equal 600 (Get-StackConfig (New-EdConfig)).Timeouts.EssentialSec '缺省 600 秒'
     Assert-Equal 900 (Get-StackConfig (New-EdConfig "`n[timeouts]`nessential_sec = 900`n")).Timeouts.EssentialSec '写了用写的'
     $bad = New-EdConfig "`n[timeouts]`nessential_sec = 0`n"
     [void](Assert-StackError { Get-StackConfig $bad } 2 'essential_sec 要写成不小于 1 的整数' '写成 0')

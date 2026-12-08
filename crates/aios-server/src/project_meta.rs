@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path as FsPath;
 use std::time::Duration;
 
-use aios_core::{NamedAttrMap, NamedAttrValue, SUL_DB};
+use aios_core::{RefnoEnum, SUL_DB};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -233,22 +233,77 @@ pub(crate) fn is_redacted_key(key: &str) -> bool {
     REDACTED_KEY_PARTS.iter().any(|part| upper.contains(part))
 }
 
-/// 属性值给人看的形状：引用一律是 `a_b` 形的 refno 字符串，其余照 `NamedAttrValue` 自己的 JSON 形状。
-fn display_value(value: NamedAttrValue) -> Value {
+fn format_thing_ref(thing: surrealdb::sql::Thing) -> String {
+    if matches!(thing.id, surrealdb::sql::Id::Array(_)) {
+        return RefnoEnum::from(thing).to_string().replace('/', "_");
+    }
+    match thing.id {
+        surrealdb::sql::Id::String(s) => s.replace('/', "_"),
+        surrealdb::sql::Id::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 属性值给人看的形状：引用一律是 `a_b` 形的 refno 字符串，其余直接按 SurrealDB 值展开。
+fn surl_value_to_display_json(value: surrealdb::sql::Value) -> Value {
+    use surrealdb::sql::{Number as SurlNumber, Value as SurlValue};
+
     match value {
-        NamedAttrValue::InvalidType => Value::Null,
-        NamedAttrValue::RefU64Type(refno) => Value::String(refno.to_string()),
-        NamedAttrValue::RefnoEnumType(refno) => Value::String(refno.to_string()),
-        NamedAttrValue::RefU64Array(refnos) => Value::Array(
-            refnos
-                .iter()
-                .map(|refno| Value::String(refno.to_string()))
+        SurlValue::None | SurlValue::Null => Value::Null,
+        SurlValue::Bool(b) => Value::Bool(b),
+        SurlValue::Number(n) => match n {
+            SurlNumber::Int(i) => json!(i),
+            SurlNumber::Float(f) => json!(f),
+            SurlNumber::Decimal(d) => {
+                serde_json::to_value(d).unwrap_or_else(|_| Value::String(d.to_string()))
+            }
+            _ => Value::String(n.to_string()),
+        },
+        SurlValue::Strand(s) => Value::String(s.0),
+        SurlValue::Thing(t) => Value::String(format_thing_ref(t)),
+        SurlValue::Array(arr) => {
+            Value::Array(arr.0.into_iter().map(surl_value_to_display_json).collect())
+        }
+        SurlValue::Object(obj) => Value::Object(
+            obj.0
+                .into_iter()
+                .map(|(k, v)| (k, surl_value_to_display_json(v)))
                 .collect(),
         ),
-        NamedAttrValue::ElementType(name) => Value::String(name),
-        NamedAttrValue::LongType(value) => json!(value),
-        other => other.into(),
+        SurlValue::Datetime(dt) => Value::String(dt.to_string()),
+        other => Value::String(other.to_string()),
     }
+}
+
+fn decode_attribute_row(row: surrealdb::sql::Value) -> (Option<String>, BTreeMap<String, Value>) {
+    use surrealdb::sql::Value as SurlValue;
+
+    let SurlValue::Object(obj) = row else {
+        return (None, BTreeMap::new());
+    };
+    let mut refno_from_attr = None;
+    let mut refno_from_id = None;
+    let mut attrs = BTreeMap::new();
+    for (key, val) in obj.0 {
+        if key == "id" {
+            if let SurlValue::Thing(thing) = val {
+                refno_from_id = Some(format_thing_ref(thing));
+            }
+            continue;
+        }
+        if key == "REFNO" {
+            refno_from_attr = match &val {
+                SurlValue::Thing(thing) => Some(format_thing_ref(thing.clone())),
+                SurlValue::Strand(s) => Some(s.0.replace('/', "_")),
+                _ => None,
+            };
+        }
+        if matches!(val, SurlValue::None) {
+            continue;
+        }
+        attrs.insert(key, surl_value_to_display_json(val));
+    }
+    (refno_from_attr.or(refno_from_id), attrs)
 }
 
 /// 太长的值只留开头：数组留前 `MAX_VALUE_ITEMS` 项，字符串留前 `MAX_VALUE_CHARS` 个字；第二个值是「截过」。
@@ -266,17 +321,17 @@ fn bounded(value: Value) -> (Value, bool) {
 }
 
 fn render_attributes(
-    attributes: NamedAttrMap,
+    attributes: BTreeMap<String, Value>,
     redacted: &mut BTreeSet<String>,
     truncated: &mut BTreeSet<String>,
 ) -> BTreeMap<String, Value> {
     let mut rendered = BTreeMap::new();
-    for (key, value) in attributes.map {
+    for (key, value) in attributes {
         if is_redacted_key(&key) {
             redacted.insert(key);
             continue;
         }
-        let (value, cut) = bounded(display_value(value));
+        let (value, cut) = bounded(value);
         if cut {
             truncated.insert(key.clone());
         }
@@ -286,7 +341,10 @@ fn render_attributes(
 }
 
 /// 这些 `pe` 行链着的属性行（`refno.*`），与 `refnos` 一一对应；每 `ATTRIBUTE_CHUNK` 个一条语句。
-async fn attributes_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Result<Vec<NamedAttrMap>> {
+async fn attributes_on(
+    db: &Surreal<Any>,
+    refnos: &[&str],
+) -> anyhow::Result<Vec<BTreeMap<String, Value>>> {
     if let Some(bad) = refnos.iter().find(|refno| !is_refno_key(refno)) {
         anyhow::bail!("不是 a_b 形状的 refno: {bad}");
     }
@@ -298,7 +356,10 @@ async fn attributes_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Result<Vec
 }
 
 /// 一批元素的属性行：元素没有属性行时那一格是空表；回来的行数与元素数对不上时按属性里的 REFNO 归位，
-async fn attribute_chunk_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Result<Vec<NamedAttrMap>> {
+async fn attribute_chunk_on(
+    db: &Surreal<Any>,
+    refnos: &[&str],
+) -> anyhow::Result<Vec<BTreeMap<String, Value>>> {
     let ids = refnos
         .iter()
         .map(|refno| format!("pe:⟨{refno}⟩"))
@@ -310,16 +371,13 @@ async fn attribute_chunk_on(db: &Surreal<Any>, refnos: &[&str]) -> anyhow::Resul
         .into_inner()
         .try_into()
         .map_err(|error| anyhow::anyhow!("解不开属性行: {error}"))?;
-    if rows.len() == refnos.len() {
-        return Ok(rows.into_iter().map(NamedAttrMap::from).collect());
+    let decoded: Vec<_> = rows.into_iter().map(decode_attribute_row).collect();
+    if decoded.len() == refnos.len() {
+        return Ok(decoded.into_iter().map(|(_, attrs)| attrs).collect());
     }
-    let mut by_refno: HashMap<String, NamedAttrMap> = rows
+    let mut by_refno: HashMap<String, BTreeMap<String, Value>> = decoded
         .into_iter()
-        .map(NamedAttrMap::from)
-        .filter_map(|attributes| {
-            let refno = attributes.get_refno()?.to_string().replace('/', "_");
-            Some((refno, attributes))
-        })
+        .filter_map(|(refno, attrs)| Some((refno?, attrs)))
         .collect();
     Ok(refnos
         .iter()
@@ -745,14 +803,12 @@ mod tests {
         for key in ["NAME", "DESC", "TYPE", "OWNER", "TEAM", "SECU", "LSWKEY", "PRJLCK", "LAUTHU", "UCURD"] {
             assert!(!is_redacted_key(key), "{key}");
         }
-        let attributes = NamedAttrMap {
-            map: BTreeMap::from([
-                ("NAME".to_owned(), NamedAttrValue::StringType("ACCOM".into())),
-                ("PASS".to_owned(), NamedAttrValue::StringType(",C".into())),
-                ("PASEXT".to_owned(), NamedAttrValue::StringType(String::new())),
-                ("SECU".to_owned(), NamedAttrValue::IntegerType(1)),
-            ]),
-        };
+        let attributes = BTreeMap::from([
+            ("NAME".to_owned(), json!("ACCOM")),
+            ("PASS".to_owned(), json!(",C")),
+            ("PASEXT".to_owned(), json!("")),
+            ("SECU".to_owned(), json!(1)),
+        ]);
         let (mut redacted, mut truncated) = (BTreeSet::new(), BTreeSet::new());
         let rendered = render_attributes(attributes, &mut redacted, &mut truncated);
         assert_eq!(rendered.get("NAME"), Some(&json!("ACCOM")));
@@ -764,14 +820,12 @@ mod tests {
 
     #[test]
     fn long_values_keep_only_their_head_and_are_named() {
-        let attributes = NamedAttrMap {
-            map: BTreeMap::from([
-                ("UCURD".to_owned(), NamedAttrValue::IntArrayType(vec![0; MAX_VALUE_ITEMS + 1])),
-                ("DESC".to_owned(), NamedAttrValue::StringType("管".repeat(MAX_VALUE_CHARS + 1))),
-                ("TMLI".to_owned(), NamedAttrValue::IntArrayType(vec![7; MAX_VALUE_ITEMS])),
-                ("NAME".to_owned(), NamedAttrValue::StringType("管".repeat(MAX_VALUE_CHARS))),
-            ]),
-        };
+        let attributes = BTreeMap::from([
+            ("UCURD".to_owned(), json!(vec![0; MAX_VALUE_ITEMS + 1])),
+            ("DESC".to_owned(), json!("管".repeat(MAX_VALUE_CHARS + 1))),
+            ("TMLI".to_owned(), json!(vec![7; MAX_VALUE_ITEMS])),
+            ("NAME".to_owned(), json!("管".repeat(MAX_VALUE_CHARS))),
+        ]);
         let (mut redacted, mut truncated) = (BTreeSet::new(), BTreeSet::new());
         let rendered = render_attributes(attributes, &mut redacted, &mut truncated);
         assert_eq!(rendered["UCURD"].as_array().map(Vec::len), Some(MAX_VALUE_ITEMS));
@@ -953,5 +1007,38 @@ mod tests {
             assert_eq!(item.attributes.get("NAME"), Some(&json!(name)), "属性归到自己的元素上");
         }
         assert_eq!(page.redacted, ["PASS"]);
+    }
+
+    #[tokio::test]
+    async fn elements_on_preserves_array_refs_and_newly_unblocked_noun_attributes() {
+        let db = mem_db().await;
+        db.query(
+            "CREATE type::thing('HROD', '8191_10') CONTENT { \
+                TYPE: 'HROD', NAME: '/HR-1', REFNO: pe:⟨8191_10⟩, \
+                CRFA: [pe:⟨8191_1⟩, pe:⟨8191_2⟩] \
+             }; \
+             CREATE pe:⟨8191_10⟩ CONTENT { name: '/HR-1', noun: 'HROD', dbnum: 8191, sesno: 1, deleted: false, refno: type::thing('HROD', '8191_10') }; \
+             CREATE type::thing('MDBL', '8191_11') CONTENT { \
+                TYPE: 'MDBL', NAME: '/MDBL-1', DESC: 'meta list', REFNO: pe:⟨8191_11⟩, \
+                DBLIST: [pe:⟨8191_1⟩] \
+             }; \
+             CREATE pe:⟨8191_11⟩ CONTENT { name: '/MDBL-1', noun: 'MDBL', dbnum: 8191, sesno: 2, deleted: false, refno: type::thing('MDBL', '8191_11') };",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let page = elements_on(&db, 8191, None, None, 0, 50).await.unwrap();
+        assert_eq!(page.total, 2);
+
+        let hrod = page.items.iter().find(|item| item.noun == "HROD").unwrap();
+        assert_eq!(hrod.attributes.get("CRFA"), Some(&json!(["8191_1", "8191_2"])));
+        assert!(!hrod.attributes.contains_key("id"));
+
+        let mdbl = page.items.iter().find(|item| item.noun == "MDBL").unwrap();
+        assert_eq!(mdbl.attributes.get("DESC"), Some(&json!("meta list")));
+        assert_eq!(mdbl.attributes.get("DBLIST"), Some(&json!(["8191_1"])));
+        assert!(!mdbl.attributes.contains_key("id"));
     }
 }

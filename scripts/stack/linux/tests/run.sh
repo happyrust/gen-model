@@ -292,6 +292,32 @@ contains '库版本：room-blocked 原因带出' '房间参照模型初始化未
 storage_version_kind '{"storage_version":{"caught_up":false,"stored":null,"expected":7},"initialization":{"model_ready":false,"status":"discovering"},"room_build":{"resident":{"status":"loading","phase":"source-snapshot"}}}'
 check '库版本：房间加载中改判为 room-loading' 'room-loading' "$SV_KIND"
 
+load_config "$WORK/base.toml"
+check '默认超时：database/backend/rs_server/essential/storage_version/frontend/init/stop' '30|300|180|600|600|90|600|30' "$T_DATABASE|$T_BACKEND|$T_RS|$T_ESSENTIAL|$T_STORAGE_VER|$T_FRONTEND|$T_INIT|$T_STOP"
+
+SV_PROGRESS_OUT=$(
+    BACKEND_URL='http://127.0.0.1:28022'
+    T_STORAGE_VER=600
+    step_file="$WORK/sv_step"
+    printf '0\n' >"$step_file"
+    sleep() { :; }
+    http_get() {
+        local step
+        step=$(cat "$step_file")
+        step=$(( step + 1 ))
+        printf '%s\n' "$step" >"$step_file"
+        case "$step" in
+            1) HTTP_BODY='{"storage_version":{"caught_up":false,"stored":null,"expected":7},"initialization":{"model_ready":false,"status":"discovering"}}' ;;
+            2) HTTP_BODY='{"storage_version":{"caught_up":false,"stored":null,"expected":7},"initialization":{"model_ready":false,"status":"discovering"},"room_build":{"resident":{"status":"loading","phase":"source-snapshot"}}}' ;;
+            *) HTTP_BODY='{"storage_version":{"caught_up":true,"stored":7,"expected":7},"initialization":{"model_ready":true,"status":"ready"}}' ;;
+        esac
+        return 0
+    }
+    wait_storage_version
+)
+contains '库版本等待：首句带出 600 秒上限' '最多等 600 秒' "$SV_PROGRESS_OUT"
+contains '库版本等待：状态变化时汇报新进度' '仍在等后端库版本一致' "$SV_PROGRESS_OUT"
+
 # 用假 HTTP 验证 cmd_init（暂停队列时自动恢复出队、完成后暂停回去；有缺口未带 -AllowDegradedRooms 拒绝）与 cmd_rooms_rebuild
 PROJECT_FOLDER='AvevaMarineSample'; PROTECT_PORTS=''; BACKEND_PORT=28022; BACKEND_URL='http://127.0.0.1:28022'
 T_STORAGE_VER=10; T_INIT=10; LOG_FILE=''

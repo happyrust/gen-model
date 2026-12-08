@@ -515,28 +515,21 @@ fn reference_cascade_targets_handles_ref_lists() {
 
 #[test]
 fn reference_cascade_targets_includes_schema_element_refs_not_in_curated_names() {
-    let info = aios_core::get_default_pdms_db_info();
-    let dynamic_ref_name = info
-        .named_attr_info_map
-        .iter()
-        .flat_map(|noun| {
-            noun.value()
-                .iter()
-                .map(|entry| entry.value().name.clone())
-                .collect::<Vec<_>>()
-        })
+    let dynamic_ref_name = aios_e3d_record::attr_types::all_attr_types()
+        .keys()
         .find(|name| {
             attribute_is_reference(name)
                 && classify_attribute_effect(name) == AttributeEffect::Unknown
         })
-        .expect("default schema must contain an ELEMENT ref outside curated names");
+        .cloned()
+        .expect("attr_types must contain an ELEMENT ref outside curated names");
     let referrer = r(100);
     let target = r(77);
     let att = ref_attmap(&[(&dynamic_ref_name, target)]);
     assert_eq!(
         reference_cascade_targets(&att, referrer),
         vec![target],
-        "schema ELEMENT ref {dynamic_ref_name} must be indexed"
+        "attr_types ELEMENT ref {dynamic_ref_name} must be indexed"
     );
 }
 
@@ -553,14 +546,11 @@ fn reference_cascade_targets_indexes_geometry_classified_element_refs() {
 
 #[test]
 fn all_schema_element_refs_except_owner_are_edge_eligible() {
-    let info = aios_core::get_default_pdms_db_info();
     let mut names = std::collections::BTreeSet::new();
-    for noun in info.named_attr_info_map.iter() {
-        for entry in noun.value().iter() {
-            let name = entry.value().name.trim().to_ascii_uppercase();
-            if !name.is_empty() && attribute_is_reference(&name) {
-                names.insert(name);
-            }
+    for name in aios_e3d_record::attr_types::all_attr_types().keys() {
+        let name = name.trim().to_ascii_uppercase();
+        if !name.is_empty() && attribute_is_reference(&name) {
+            names.insert(name);
         }
     }
     assert!(names.len() > 50, "ELEMENT 引用属性过少：{}", names.len());
@@ -582,13 +572,11 @@ fn c_ref_02_cascade_lower_bound_covers_every_dependency_reference() {
         );
     }
 
-    let info = aios_core::get_default_pdms_db_info();
-    let mut schema_names = std::collections::BTreeSet::new();
-    for noun in info.named_attr_info_map.iter() {
-        for entry in noun.value().iter() {
-            schema_names.insert(entry.value().name.clone());
-        }
-    }
+    let schema_names: std::collections::BTreeSet<String> =
+        aios_e3d_record::attr_types::all_attr_types()
+            .keys()
+            .cloned()
+            .collect();
     if schema_names.is_empty() {
         return; // 无 schema 的环境软跳过（与 curated 对账守护同口径）
     }
@@ -623,13 +611,11 @@ fn c_ref_03_cascade_upper_bound_rejects_every_non_dependency_attribute() {
         assert_eq!(reference_cascade_targets(&att, referrer), Vec::<RefnoEnum>::new(), "{name} must never widen the cascade");
     }
 
-    let info = aios_core::get_default_pdms_db_info();
-    let mut schema_names = std::collections::BTreeSet::new();
-    for noun in info.named_attr_info_map.iter() {
-        for entry in noun.value().iter() {
-            schema_names.insert(entry.value().name.clone());
-        }
-    }
+    let schema_names: std::collections::BTreeSet<String> =
+        aios_e3d_record::attr_types::all_attr_types()
+            .keys()
+            .cloned()
+            .collect();
     if schema_names.is_empty() {
         return; // 无 schema 的环境软跳过
     }
@@ -663,6 +649,45 @@ fn collect_reverse_index_rows_backfills_all_current_referrers() {
     assert!(rows.contains(&(r(50), target)));
     assert!(rows.contains(&(r(50), r(70))));
     assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn decode_reverse_index_attmaps_preserves_array_and_scalar_refs_for_rebuild() {
+    use surrealdb::sql::{Array, Object, Strand, Thing, Value as SurlValue};
+
+    let pe_thing = |id: &str| SurlValue::Thing(Thing::from(("pe".to_string(), id.to_string())));
+
+    let mut hrod = Object::default();
+    hrod.insert("REFNO".into(), pe_thing("7333_10"));
+    hrod.insert("TYPE".into(), SurlValue::Strand(Strand::from("HROD")));
+    hrod.insert("CRFA".into(), SurlValue::Array(Array::from(vec![pe_thing("0_0"), pe_thing("7333_20")])));
+    hrod.insert("SPRE".into(), pe_thing("7333_30"));
+
+    let mut fixing = Object::default();
+    fixing.insert("REFNO".into(), pe_thing("7333_11"));
+    fixing.insert("TYPE".into(), SurlValue::Strand(Strand::from("FIXING")));
+    fixing.insert("CFRA".into(), SurlValue::Array(Array::from(vec![pe_thing("7333_21")])));
+
+    let mut cable = Object::default();
+    cable.insert("REFNO".into(), pe_thing("7333_12"));
+    cable.insert("TYPE".into(), SurlValue::Strand(Strand::from("CABLE")));
+    cable.insert("ROUTND".into(), SurlValue::Array(Array::from(vec![pe_thing("7333_22"), pe_thing("7333_23")])));
+
+    let payload = surrealdb::Value::from_inner(SurlValue::Array(Array::from(vec![
+        SurlValue::Object(hrod),
+        SurlValue::Object(fixing),
+        SurlValue::Object(cable),
+    ])));
+    let attmaps = crate::runtime_exec::manual_update::rollup::decode_reverse_index_attmaps(payload)
+        .expect("decode reverse index attmaps");
+    let rows = collect_reverse_index_rows(&attmaps);
+
+    assert!(rows.contains(&(RefnoEnum::from(RefU64::from_two_nums(7333, 10)), RefnoEnum::from(RefU64::from_two_nums(7333, 20)))));
+    assert!(rows.contains(&(RefnoEnum::from(RefU64::from_two_nums(7333, 10)), RefnoEnum::from(RefU64::from_two_nums(7333, 30)))));
+    assert!(rows.contains(&(RefnoEnum::from(RefU64::from_two_nums(7333, 11)), RefnoEnum::from(RefU64::from_two_nums(7333, 21)))));
+    assert!(rows.contains(&(RefnoEnum::from(RefU64::from_two_nums(7333, 12)), RefnoEnum::from(RefU64::from_two_nums(7333, 22)))));
+    assert!(rows.contains(&(RefnoEnum::from(RefU64::from_two_nums(7333, 12)), RefnoEnum::from(RefU64::from_two_nums(7333, 23)))));
+    assert_eq!(rows.len(), 5);
 }
 
 /// ADR-063：`ref_rev` 只是 UI 便利，不是正确性依赖。三条钉在一起看才成立——

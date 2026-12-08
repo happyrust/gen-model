@@ -46,6 +46,8 @@ def check_secrets_and_artifacts(files: list[str]) -> None:
 
     for rel in files:
         base = pathlib.posixpath.basename(rel)
+        if base in {"all_attr_info.json", "attr_types.json"}:
+            fail(f"Retired file tracked in repository: {rel}")
         if base.startswith(".env") and base != ".env.example":
             fail(f"Forbidden tracked env secret file: {rel}")
         if base in {"agent.token", "relay.toml"} and "/tests/" not in f"/{rel}":
@@ -596,6 +598,11 @@ def main() -> int:
                 "sync_workspace_hack.py --check failed; run `python3 scripts/sync_workspace_hack.py --generate --include-host`\n"
                 + detail.strip()
             )
+
+    if (REPO_ROOT / "all_attr_info.json").exists():
+        fail("Retired file exists at repository root: all_attr_info.json")
+    if (REPO_ROOT / "resource/dict/attr_types.json").exists():
+        fail("Retired file exists in repository: resource/dict/attr_types.json")
 
     if PROBLEMS:
         for p in PROBLEMS:

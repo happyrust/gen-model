@@ -47,16 +47,48 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: '20261207-r23' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.15' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.63' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.6' },
+  { id: 'all', label: '全部组件', latestVersion: '20261208-r24' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.16' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.64' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.7' },
   { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
   { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.20' },
   { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.0' }
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-08-r24',
+    date: '2026-12-08',
+    headline: '切换属性语义至 attlib.dat、上游依赖全套升版及大工程启动超时与面板状态优化',
+    tag: '20261208-0.1.64-r24',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.1.16 (Web 0.3.8)',
+        items: [
+          '放宽升级空闲等待与代理执行超时，顶栏与页脚「帮助 / 更新日志」基线同步升级至 `20261208-0.1.64-r24`。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database / gen-model)',
+        version: '0.1.64',
+        items: [
+          '属性逻辑语义单一真源切换至 `attlib.dat`，全套同步依赖仓（`aios_core` 0.2.1、`e3d-attlib` 0.1.1、`e3d-io` 0.9.7、`e3d-draft` 0.1.1、`e3d-model` 0.1.42）并优化 `project_meta`。'
+        ]
+      },
+      {
+        comp: 'stack',
+        compLabel: '一键部署入口与打包工具 (stack.ps1 / stack.sh)',
+        version: '0.5.7',
+        items: [
+          '`stack` 入口版本号升至 `0.5.7`，放宽大工程启动与版本校验超时并对齐 `aios-database 0.1.64` 基线。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-07-r23',
     date: '2026-12-07',
@@ -426,9 +458,9 @@ export function extractLiveBadges(st: StatusSnapshotLike | null | undefined): Li
   const stackVer = cleanVer(st?.stack?.version);
 
   const rows: Array<{ comp: Exclude<ChangelogCompId, 'all'>; label: string; current: string; latest: string }> = [
-    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.15' },
-    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.63' },
-    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.6' },
+    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.16' },
+    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.64' },
+    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.7' },
     { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.14' },
     { comp: 'plant-ui', label: 'plant-ui', current: st ? '随包内嵌' : '', latest: '0.1.20' },
     { comp: 'rs-server', label: 'rs-server', current: rsVer, latest: '0.2.0' }

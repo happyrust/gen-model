@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use aios_core::{NamedAttrMap, RefnoEnum, SUL_DB};
+use aios_core::{NamedAttrMap, NamedAttrValue, RefnoEnum, SUL_DB};
 use surrealdb::sql::Thing;
 
 use crate::runtime_exec::task_context::TaskEnv;
@@ -317,12 +317,54 @@ pub(crate) fn render_reverse_index_insert(table: &str, rows: &[(RefnoEnum, Refno
     format!("INSERT INTO {table} [{values}] RETURN NONE;")
 }
 
+fn thing_to_ref_attr(record: Thing) -> NamedAttrValue {
+    if matches!(record.id, surrealdb::sql::Id::Array(_)) {
+        NamedAttrValue::RefnoEnumType(record.into())
+    } else {
+        NamedAttrValue::RefU64Type(record.into())
+    }
+}
+
 pub(crate) fn decode_reverse_index_attmaps(value: surrealdb::Value) -> anyhow::Result<Vec<NamedAttrMap>> {
-    let values: Vec<surrealdb::sql::Value> = value
+    use surrealdb::sql::Value as SurlValue;
+
+    let values: Vec<SurlValue> = value
         .into_inner()
         .try_into()
         .map_err(|e| anyhow::anyhow!("expand reverse-index attribute rows failed: {e}"))?;
-    Ok(values.into_iter().map(NamedAttrMap::from).collect())
+    let mut out = Vec::with_capacity(values.len());
+    for item in values {
+        let SurlValue::Object(obj) = item else {
+            continue;
+        };
+        let mut map = BTreeMap::new();
+        for (key, val) in obj.0 {
+            match val {
+                SurlValue::Thing(record) => {
+                    map.insert(key, thing_to_ref_attr(record));
+                }
+                SurlValue::Array(items) => {
+                    let refs: Vec<RefnoEnum> = items
+                        .0
+                        .into_iter()
+                        .filter_map(|entry| match entry {
+                            SurlValue::Thing(record) => Some(RefnoEnum::from(record)),
+                            _ => None,
+                        })
+                        .collect();
+                    if !refs.is_empty() {
+                        map.insert(key, NamedAttrValue::RefU64Array(refs));
+                    }
+                }
+                SurlValue::Strand(text) if key == "TYPE" => {
+                    map.insert(key, NamedAttrValue::StringType(text.to_string()));
+                }
+                _ => {}
+            }
+        }
+        out.push(NamedAttrMap { map });
+    }
+    Ok(out)
 }
 
 pub(crate) async fn insert_reverse_index_stage_rows(
@@ -460,16 +502,13 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
         }
 
         // Some implicit/structural members exist only in their noun table while
-        // their common `pe` row is absent. Scan those dictionary noun tables as
+        // their common `pe` row is absent. Scan actual SurrealDB noun tables as
         // a supplement; otherwise genuine consumers such as 11 of the 72 DAMP
-        let mut nouns = aios_core::get_default_pdms_db_info()
-            .named_attr_info_map
-            .iter()
-            .map(|entry| entry.key().to_string())
-            .collect::<Vec<_>>();
-        nouns.sort_unstable();
-        nouns.dedup();
+        let nouns = crate::runtime_exec::fast_delete::noun_tables_on(&SUL_DB).await?;
         for noun in nouns {
+            if noun == "ATT_UDA" {
+                continue;
+            }
             let mut start = 0usize;
             loop {
                 let sql = format!(

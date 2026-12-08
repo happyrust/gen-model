@@ -141,12 +141,12 @@ dbnums = []             # 想让 stack up 起完服务顺手初始化几个库�
 # ───────────── 等多久算起不来（秒，都可以不写） ─────────────
 [timeouts]
 # database_sec = 30
-# backend_sec = 180
-# essential_sec = 300           # 后端起好之后，等必备数据（SYST 等系统库、字典库）入库出结论最多等多久。后端每次启动
+# backend_sec = 300
+# essential_sec = 600           # 后端起好之后，等必备数据（SYST 等系统库、字典库）入库出结论最多等多久。后端每次启动
 #                               #   都会自己入，样例工程一分钟上下；到点还在入，按没有全部入库报（up 退出码 4），入库本身不受影响
-# storage_version_sec = 180     # 起 rs-server 之前，等库版本记录一致最多等多久。只在等得到的时候等
+# storage_version_sec = 600     # 起 rs-server 之前，等库版本记录一致最多等多久。只在等得到的时候等
 #                               #   （全新的库、后端正在升级）；等不到的情形入口马上说明，不等满
-# rs_server_sec = 120
+# rs_server_sec = 180
 # frontend_sec = 90
 # init_sec = 600                # 初始化一个库最多等多久
 # stop_sec = 30                 # down 请数据库、nginx 自己退出之后最多等多久；等不到就直接结束

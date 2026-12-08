@@ -1316,6 +1316,7 @@ mod tests {
             storage_type_code: 0,
             semantic_type_code: None,
             semantic_size: None,
+            semantics: None,
             layout: StorageLayout::Compact,
             storage: StorageDescriptor { storage_words: 0, location: EncodedLocation { raw: 0 }, flags: 0, },
             status,
@@ -1577,6 +1578,7 @@ mod tests {
             noun_attr_entries: Vec::new(),
             attr_defs: Vec::new(),
             attr_def_map: Default::default(),
+            attr_semantics: Default::default(),
             catalogue_value_lists: Vec::new(),
         };
         let mut extraction = e3d_io::engine::extract_parsed_element_with_descriptors(refno, &parsed, &attlib, &template)

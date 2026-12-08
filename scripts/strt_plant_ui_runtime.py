@@ -26,7 +26,7 @@ for key, value in overrides.items():
     pattern = rf'(?m)^{key}\s*=.*$'
     config = re.sub(pattern, lambda _: line, config) if re.search(pattern, config) else line+'\n'+config
 (RUN / 'DbOption.toml').write_text(config, encoding='utf-8')
-for name in ['resource', 'all_attr_info.json', 'noun_flags.json']:
+for name in ['resource', 'noun_flags.json']:
     src, dst = ROOT/name, RUN/name
     if src.is_dir():
         shutil.copytree(src, dst, dirs_exist_ok=True)

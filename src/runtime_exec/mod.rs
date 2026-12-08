@@ -336,6 +336,46 @@ mod legacy_parse_pdms_db_guard {
              在这里重灌就是第二套初始化判据"
         );
     }
+
+    #[test]
+    fn all_attr_info_is_retired() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(
+            !root.join(concat!("all_attr_info", ".json")).exists(),
+            "静态属性表已退役，根目录不应再保留该文件"
+        );
+        assert!(
+            !root.join("resource/dict").join(concat!("attr_types", ".json")).exists(),
+            "静态语义表已退役，resource/dict 下不应再保留该文件"
+        );
+        let mut files = Vec::new();
+        for dir in ["src", "crates", "tests", "python/src"] {
+            let path = root.join(dir);
+            if path.is_dir() {
+                rust_files(&path, &mut files);
+            }
+        }
+        assert!(files.len() > 50, "源码枚举失败，只找到 {} 个 .rs", files.len());
+        let needles = [
+            concat!("get_default_", "pdms_db_info"),
+            concat!("all_attr_info", ".json"),
+            concat!("attr_types", ".json"),
+        ];
+        let mut leaks = Vec::new();
+        for file in files {
+            let source = std::fs::read_to_string(&file).expect("read source");
+            for (index, line) in source.lines().enumerate() {
+                let code = line.trim_start();
+                if !code.starts_with("//") && needles.iter().any(|needle| code.contains(needle)) {
+                    leaks.push(format!("{}:{}: {}", relative(root, &file), index + 1, code));
+                }
+            }
+        }
+        assert!(
+            leaks.is_empty(),
+            "这些代码行仍引用退役的静态表或旧全局表接口（语义类型统一走 aios_e3d_record::attr_types）：{leaks:#?}"
+        );
+    }
 }
 pub mod fast_delete;
 pub mod storage_upgrade;

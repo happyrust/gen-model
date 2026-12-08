@@ -5,7 +5,7 @@
 import { computed } from 'vue';
 import { fmtDateTime, fmtDur, fmtGb, fmtMem, fmtPct, fmtSpan, parseTs, srvNow } from '../../domain/core.js';
 import {
-  TICK_TIP, canStopSingleService, essentialLine, hasProc, reasonPhrase, rsServerDownReason, serviceWebUrl, singleStopDisabledTip, stateWord, svcBusyWord,
+  TICK_TIP, WAIT_LONG_MS, canStopSingleService, essentialLine, hasProc, reasonPhrase, rsServerDownReason, serviceWebUrl, singleStopDisabledTip, stateWord, svcBusyWord,
   watchdogLine
 } from '../../domain/status.js';
 import SparkLine from '../../components/common/SparkLine.vue';
@@ -87,7 +87,7 @@ const r = computed(() => {
   else if (s.state === 'bad') { kind = 'bad'; why = reasonPhrase(s); }
   else if (s.state === 'waiting') {
     const ms = status.waitingMsOf(s);
-    if (ms > 180000) { kind = 'waitlong'; why = reasonPhrase(s) || fmtDur(ms); }
+    if (ms > WAIT_LONG_MS) { kind = 'waitlong'; why = reasonPhrase(s) || fmtDur(ms); }
     else { kind = 'waiting'; dur = fmtSpan(ms); }
   }
   else if (s.state === 'stopped') kind = 'stopped';
