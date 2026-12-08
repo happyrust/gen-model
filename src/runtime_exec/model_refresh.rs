@@ -49,31 +49,9 @@ pub(crate) struct TargetedGenerationReport {
     pub tubes_not_drawn: Option<String>,
 }
 
-/// 读一个测试钩的环境变量，生产保护统一收在这里（T-O-5）：debug 构建（`cargo test` / `cargo run`
-/// 默认 profile）照旧只看变量本身；release 构建还要显式设 `AIOS_ALLOW_TEST_HOOKS=1`，否则一律当没设
-pub(crate) fn test_hook_var(name: &str) -> Option<String> {
-    let allowed = cfg!(debug_assertions)
-        || std::env::var_os("AIOS_ALLOW_TEST_HOOKS").is_some_and(|value| value == "1");
-    if !allowed {
-        return None;
-    }
-    std::env::var(name).ok()
-}
-
-/// 测试钩：`AIOS_TEST_FAIL_ROOTS=24384/24776,24384/23257`。
-/// 名单里的根不进入生成器，回执记成失败。没设变量就是空名单；release 构建还要
-/// `AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY` 一样走环境变量。
-pub(crate) fn generation_failure_injected(root: &str) -> bool {
-    root_named_in_fail_hook(test_hook_var("AIOS_TEST_FAIL_ROOTS").as_deref(), root)
-}
-
-pub(crate) fn root_named_in_fail_hook(spec: Option<&str>, root: &str) -> bool {
-    spec.is_some_and(|spec| {
-        spec.split(',')
-            .map(str::trim)
-            .any(|name| !name.is_empty() && name == root)
-    })
-}
+pub(crate) use crate::e3d_direct::primitives::{
+    generation_failure_injected, root_named_in_fail_hook, test_hook_var,
+};
 
 fn injected_generation_failures(roots: &[String]) -> Vec<RootGenerationFailure> {
     let Some(spec) = test_hook_var("AIOS_TEST_FAIL_ROOTS") else {

@@ -1,5 +1,4 @@
 use crate::consts::*;
-use crate::runtime_exec::db_model::{TUBI_CONNECT_TOL, TUBI_TOL};
 use crate::store_ops::structs::PlantAxisMap;
 use crate::fast_model;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, resolve_desi_comp, shared};
@@ -74,6 +73,15 @@ pub use aios_core::pdms_types::CataHashRefnoKV;
 use tracing::{Level, info_span, instrument};
 
 use std::path::Path;
+
+pub const TUBI_TOL: f32 = 0.1f32;
+
+/// 隐式直管段的连接容差(mm):相邻构件的 leave→arrive 缝隙短于它时视为「已连接的
+/// 背景(2026-08-12 db8000 BRAN 增量取证,RVM 真值对拍):gen-model 的构件坐标与
+/// (实测 `/C-OR-1R345-C`:FTUB2 `POS+HEIG` 距 FTUB3 `POS` 为 1403 vs HEIG 1400,
+/// 太紧,gen-model 给每个关节都合成一段 0.66~2.70mm 的「薄饼管」,再以 leave_refno
+/// 取值 5.0mm 的依据(非拍脑袋):db8000 全部 91 条 tubi 的长度分布在 4.18mm 与
+pub const TUBI_CONNECT_TOL: f32 = 5.0f32;
 
 #[cfg(test)]
 mod staged_write_routing_tests {

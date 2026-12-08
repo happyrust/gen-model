@@ -201,8 +201,8 @@ fn evaluate_alignment_debt(
         // 重算」是假欠账：`owed_dbnums` / `owed_outside_scope` 会长期挂着这些库，运维看不出真正
         // 欠账的是哪几个设计库（2026-11-17 现场 17 个 Meta 库全在 outside_scope）。判据与
         // `batch_worker::room_half_applies` / `model_coverage::meta_library_is_vacuously_current` 同一处。
-        if crate::runtime_exec::increment_host::DataPhase::of_db_type(&state.db_type)
-            == crate::runtime_exec::increment_host::DataPhase::Meta
+        if aios_increment::phase::DataPhase::of_db_type(&state.db_type)
+            == aios_increment::phase::DataPhase::Meta
         {
             continue;
         }
@@ -926,8 +926,8 @@ pub fn room_rebuild_targets(
             registered
                 .iter()
                 .filter(|(_, db_type)| {
-                    crate::runtime_exec::increment_host::DataPhase::of_db_type(db_type)
-                        != crate::runtime_exec::increment_host::DataPhase::Meta
+                    aios_increment::phase::DataPhase::of_db_type(db_type)
+                        != aios_increment::phase::DataPhase::Meta
                 })
                 .map(|(dbnum, _)| *dbnum),
         )
@@ -1353,7 +1353,7 @@ async fn apply_targeted_room_update_for_dbnum(
                         |dbnum| recompute_dbnum_room_edges_now(dbnum, "startup_alignment"),
                         || async {
                             let _task =
-                                crate::runtime_exec::batch_worker::lock_dbnum_task(dbnum).await;
+                                crate::store_ops::commit_locks::lock_dbnum_task(dbnum).await;
                             let current_state = crate::store_ops::dbnum_state::read(dbnum)
                                 .await
                                 .ok()
@@ -1637,7 +1637,7 @@ pub(crate) async fn check_and_init_rooms_at_startup(
 /// （`startup_alignment` / `startup_full_init` / `rooms_rebuild`）；终态按「盖上对齐代号没有」定，
 /// `result.detail` 是留底账本（[`note_recompute_attempt`]）里与 stderr 同文的那一句。
 pub(crate) async fn recompute_dbnum_room_edges_now(dbnum: u32, trigger: &'static str) -> bool {
-    let _task = crate::runtime_exec::batch_worker::lock_dbnum_task(dbnum).await;
+    let _task = crate::store_ops::commit_locks::lock_dbnum_task(dbnum).await;
     recompute_dbnum_room_edges_now_locked(dbnum, trigger).await
 }
 
@@ -1647,7 +1647,7 @@ pub async fn recompute_dbnum_room_edges_reporting(
     dbnum: u32,
     trigger: &'static str,
 ) -> LibraryRoomRecompute {
-    let _task = crate::runtime_exec::batch_worker::lock_dbnum_task(dbnum).await;
+    let _task = crate::store_ops::commit_locks::lock_dbnum_task(dbnum).await;
     recompute_dbnum_room_edges_tracked(dbnum, trigger).await
 }
 
@@ -2956,7 +2956,7 @@ where
             continue;
         }
         // 有任务在飞的库跳过且不占每拍名额：那个任务自己会按任务路径处理，两边不抢。
-        let Ok(_guard) = crate::runtime_exec::batch_worker::try_lock_dbnum_task(dbnum) else {
+        let Ok(_guard) = crate::store_ops::commit_locks::try_lock_dbnum_task(dbnum) else {
             swept.push(serde_json::json!({
                 "dbnum": dbnum,
                 "scope": "skipped",

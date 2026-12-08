@@ -455,8 +455,8 @@ fn force_spatial_rebuild_enabled() -> bool {
 }
 
 fn force_spatial_rebuild_flag(value: Option<&std::ffi::OsStr>) -> bool {
-    use crate::runtime_exec::batch_worker::ExplicitFlag;
-    match crate::runtime_exec::batch_worker::parse_explicit_flag(value) {
+    use crate::e3d_direct::primitives::ExplicitFlag;
+    match crate::e3d_direct::primitives::parse_explicit_flag(value) {
         ExplicitFlag::On => true,
         ExplicitFlag::Off => false,
         ExplicitFlag::Unrecognized(text) => {

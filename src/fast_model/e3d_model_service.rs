@@ -1398,7 +1398,7 @@ impl E3dModelService {
                     continue;
                 }
             };
-            if crate::runtime_exec::model_refresh::generation_failure_injected(root_refno) {
+            if crate::e3d_direct::primitives::generation_failure_injected(root_refno) {
                 report.fallbacks.push((
                     root_refno.clone(),
                     "injected generation failure; falling back to regen".into(),

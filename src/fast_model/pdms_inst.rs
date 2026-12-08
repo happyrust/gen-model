@@ -11,7 +11,6 @@ use bevy_transform::prelude::Transform;
 use itertools::Itertools;
 
 use crate::runtime_exec::helper::delete_inst_relate_cascade;
-use crate::runtime_exec::tidb_manager::AiosDBManager;
 use crate::fast_model::shape_save::{
     DIRECT_MAX_IN_FLIGHT, FlushReason, FrozenShapeBatch, SQL_PACKET_BYTES, SQL_PACKET_ROWS,
     SaveConflict, SaveMode, SaveOutcome, SavePhase, SavePlan, SqlPacket,
@@ -241,7 +240,7 @@ fn render_watch_scope_filter(dbnums: &[u32]) -> String {
 /// `watch_scope::mode_notice` 那句说的是增量摄入的收窄，而这里收窄的是整表自愈：
 fn scoped_maintenance_notice(
     dbnums: &[u32],
-    origin: crate::runtime_exec::increment_host::Origin,
+    origin: aios_increment::scope::Origin,
 ) -> Option<String> {
     (!dbnums.is_empty()).then(|| {
         format!(
@@ -249,7 +248,7 @@ fn scoped_maintenance_notice(
              限定域外的行、以及 dbnum 为 NONE 的历史行这一轮都不维护，它们的 insts_flat \
              保持原样、读侧走 slim 兜底（慢，不错）。全库收敛要在不带限定域的进程里\
              跑一次启动序列。",
-            crate::runtime_exec::increment_host::WATCH_CONFIG_KEY,
+            aios_increment::scope::WATCH_CONFIG_KEY,
             dbnums
                 .iter()
                 .map(u32::to_string)

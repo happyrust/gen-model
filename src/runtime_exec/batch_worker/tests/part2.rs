@@ -221,7 +221,7 @@ fn both_data_batch_failure_exits_raise_the_dbnum_scoped_blocker() {
     assert!(!blocker.blocks(DataPhase::Design, Some(8000)));
     let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let isolated = pin_slice(&source, "async fn run_one_batch_isolated(", "fn injected_data_batch_failure(");
-    let settled = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
+    let settled = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     for (name, body) in [
         ("run_one_batch_isolated", isolated),
         ("run_one_batch", settled),
@@ -516,7 +516,7 @@ fn the_finished_line_carries_window_and_wall_clock() {
          合计=10 总耗时=2130ms 完成时间=2026-08-05 17:01:48"
     );
     let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
-    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
+    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     assert!(body.contains("render_batch_finished_line("), "完成行必须经 render_batch_finished_line 渲染: {body}");
 }
 
@@ -543,7 +543,7 @@ fn the_steps_line_lists_every_step_in_order() {
     );
     assert_eq!(render_batch_steps_line(8191, "t", &[], 0), "[增量] 分步耗时 task=t dbnum=8191 无阶段记录");
     let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
-    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
+    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     let finished = body.find("render_batch_finished_line(").expect("完成行");
     let steps = body.find("render_batch_steps_line(").expect("分步账行");
     assert!(finished < steps, "分步账必须紧跟在完成行之后");
@@ -699,7 +699,7 @@ async fn the_whole_library_stop_says_which_root_failed_and_why() {
 #[test]
 fn run_one_batch_hands_the_unit_list_to_all_three_failure_sentences() {
     let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
-    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
+    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     assert!(
         body.contains("ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);"),
         "失败账上那句话先看单元清单: {body}"
@@ -725,7 +725,7 @@ fn accompanying_warnings_are_truncated_but_still_report_the_rest() {
 #[test]
 fn the_finished_line_is_followed_by_the_reason_and_only_for_failures() {
     let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
-    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
+    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     let finished = body.find("render_batch_finished_line(").expect("完成行必须在");
     let reason = body.find("render_failure_reason_lines(").expect("原因行必须在");
     assert!(finished < reason, "原因行要紧跟完成行之后: {body}");

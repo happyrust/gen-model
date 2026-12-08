@@ -1,5 +1,4 @@
 use crate::consts::*;
-use crate::runtime_exec::tidb_manager::AiosDBManager;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, shared};
 use aios_core::RefU64;
 use aios_core::geometry::*;

@@ -1275,7 +1275,7 @@ fn retriable_root_failures_are_the_failed_units_the_ledger_is_still_chasing() {
 #[test]
 fn run_one_batch_books_data_failures_through_the_booking_verdict() {
     let source = concat!(include_str!("../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
-    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) enum ExplicitFlag");
+    let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     assert!(
         body.contains("let retriable = retriable_root_failures(&result.units);")
             && body.contains("let booking = data_failure_booking(job.intent, state, batch_status, retriable);"),

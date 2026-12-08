@@ -136,12 +136,6 @@ pub mod orchestrator {
 pub mod delta {
     use aios_core::RefU64;
     pub use aios_rule_check::delta::*;
-
-    pub fn changed_refnos_from_incr_result(
-        incr: &crate::runtime_exec::increment_pipeline::IncrResult,
-    ) -> Vec<RefU64> {
-        aios_rule_check::delta::dedup_valid_changed_refnos(incr.all_changed_refnos())
-    }
 }
 
 pub mod room {

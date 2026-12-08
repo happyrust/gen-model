@@ -868,27 +868,7 @@ pub(crate) async fn run_one_batch(
     }
 }
 
-/// 显式布尔环境变量的三态解析（2026-08-08 审核 P2-1 确立的纪律，供所有
-/// 「只认明确真值」的开关复用；`AIOS_FORCE_SPATIAL_REBUILD` 亦走这里）：
-pub(crate) enum ExplicitFlag {
-    On,
-    Off,
-    Unrecognized(String),
-}
-
-pub(crate) fn parse_explicit_flag(value: Option<&std::ffi::OsStr>) -> ExplicitFlag {
-    let Some(value) = value else {
-        return ExplicitFlag::Off;
-    };
-    let Some(text) = value.to_str() else {
-        return ExplicitFlag::Unrecognized(value.to_string_lossy().into_owned());
-    };
-    match text.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => ExplicitFlag::On,
-        "" | "0" | "false" | "no" | "off" => ExplicitFlag::Off,
-        _ => ExplicitFlag::Unrecognized(text.to_string()),
-    }
-}
+pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag, parse_explicit_flag};
 
 /// 一次数据任务读写库所用的环境：库句柄、存储形态与数据面形态、模型落库目标、配置。
 /// 任务从入口起只读这一份，不再自己去取全局 `SUL_DB`、`options::store_mode()` / `data_face()` 与全局
