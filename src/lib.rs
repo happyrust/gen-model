@@ -60,5 +60,5 @@ pub use bootstrap::{
     acquire_process_instance_lock, attach_room_resident_prepared, attach_store_connected,
     ensure_store_connected, init_host_bridges, run_app, run_cli,
 };
-pub(crate) use bootstrap::fmt_elapsed;
+pub(crate) use bench_probe::fmt_elapsed;
 pub use options::{DbOptionExt, get_db_option_ext};

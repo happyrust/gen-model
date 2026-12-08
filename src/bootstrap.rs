@@ -2,6 +2,7 @@
 //! 上层二进制（如 `aios-server`）单向顺序调用 `prepare_process_bootstrap`、
 //! `prepare_host_runtime` 与 `PreparedRuntime::run`，不再通过反向回调 trait 倒置控制流。
 
+use crate::bench_probe::fmt_elapsed;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
 use crate::versioned_db::database::retire_dbnum_event;
@@ -578,23 +579,6 @@ fn install_dblog_logger(db_option: &DbOption) {
     .is_ok()
     {
         println!("dblog 日志已开：{filename}");
-    }
-}
-
-/// 启动步骤耗时的人类可读渲染："0.42s" / "3m07.3s" / "1h23m45s"。
-pub(crate) fn fmt_elapsed(elapsed: std::time::Duration) -> String {
-    let secs = elapsed.as_secs_f64();
-    if secs < 60.0 {
-        format!("{secs:.2}s")
-    } else if secs < 3600.0 {
-        format!("{}m{:04.1}s", (secs / 60.0) as u64, secs % 60.0)
-    } else {
-        format!(
-            "{}h{}m{:.0}s",
-            (secs / 3600.0) as u64,
-            ((secs % 3600.0) / 60.0) as u64,
-            secs % 60.0
-        )
     }
 }
 
