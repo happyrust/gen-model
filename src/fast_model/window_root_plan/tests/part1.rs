@@ -1196,6 +1196,8 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
         .split_once("\n#[cfg(test)]\nmod tests")
         .expect("planner production half").0;
     let hints = concat!(
+        include_str!("../../../model_domain/unit_rollup.rs"),
+        "\n",
         include_str!("../../../runtime_exec/manual_update/rollup.rs"),
         "\n",
         include_str!("../../../runtime_exec/manual_update/types.rs"),

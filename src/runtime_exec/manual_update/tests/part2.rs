@@ -678,7 +678,7 @@ fn ref_rev_is_a_ui_convenience_and_never_answers_root_selection() {
     let guarded = pipeline.find("if env.data_face.is_read_through() {").expect("反向索引渲染必须先问形态（ADR-063 D2）");
     let rendered = pipeline.find("build_reverse_index_statements(&range_eles)").expect("渲染调用还在");
     assert!(guarded < rendered, "读透形态必须在渲染之前就跳过（ADR-063 D2）");
-    let body = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"))
+    let body = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"))
         .split_once("async fn fetch_ref_rev_edges(")
         .expect("生产侧反查入口还在")
         .1
@@ -831,7 +831,7 @@ fn the_batch_receipt_carries_the_credential_advance_receipt() {
 /// 凭证前移的账只从成功结果搬：失败早退（`failed_window_result`）恒为 `None`。
 #[test]
 fn the_applied_batch_moves_the_credential_advance_receipt_from_the_success() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = source
         .split_once("if let Some(success) = incr.successes.first() {")
         .expect("成功收尾块")
@@ -917,7 +917,7 @@ fn nothing_succeeding_is_failed_and_nothing_executable_is_up_to_date() {
 /// 裁决（阻断异常、排除）。7999@42 实测：一次持久层读错误走了 Skipped，任务
 #[test]
 fn a_state_read_error_fails_the_batch_instead_of_masking_as_skipped() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let match_block = source
         .split_once("pub(crate) async fn execute_one_dbnum(")
         .expect("execute_one_dbnum 必须存在")
@@ -931,7 +931,7 @@ fn a_state_read_error_fails_the_batch_instead_of_masking_as_skipped() {
 /// 回退成裸 `println!` 等于「屏幕上有、回执里没有」：异机排查只剩一张截图，而
 #[test]
 fn every_execution_stage_is_registered_not_just_printed() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = source
         .split_once("pub(crate) async fn execute_one_dbnum(")
         .expect("execute_one_dbnum 必须存在")
@@ -951,7 +951,7 @@ fn every_execution_stage_is_registered_not_just_printed() {
 
 #[test]
 fn the_merge_baseline_is_frozen_at_enqueue_not_reread_at_execution() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = source
         .split_once("pub(crate) async fn execute_one_dbnum(")
         .expect("execute_one_dbnum 必须存在")
@@ -1233,7 +1233,7 @@ fn unreadable_file_leaves_empty_times_without_breaking_the_parallel_array() {
 /// * `enqueue_manual_update` 与 `execute_one_dbnum` 只挡回退，于是「同号文件
 #[test]
 fn every_manual_entry_point_consults_the_shared_block_verdict() {
-    let src = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let src = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body_between = |from: &str, to: &str| -> &str {
         let after = src
             .split_once(from)

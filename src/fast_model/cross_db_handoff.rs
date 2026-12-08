@@ -728,6 +728,8 @@ mod tests {
     #[test]
     fn the_handoff_runs_once_after_the_window_lands_and_never_from_the_planner() {
         let manual = concat!(
+            include_str!("../model_domain/unit_rollup.rs"),
+            "\n",
             include_str!("../runtime_exec/manual_update/rollup.rs"),
             "\n",
             include_str!("../runtime_exec/manual_update/types.rs"),

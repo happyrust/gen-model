@@ -15,7 +15,7 @@ fn assert_contains_all(body: &str, needles: &[&str]) {
 #[test]
 fn direct_dbnum_initialization_prepares_catalogue_dependencies_before_scanning_target() {
     let direct = pin_slice(
-        &concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs")),
+        &concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs")),
         "pub async fn initialize_project_dbnum_baseline(",
         "pub async fn initialize_project_sys_metadata(",
     );
@@ -64,7 +64,7 @@ fn generation_lock_registry_prunes_dead_keys() {
 /// 标量；实测 dbnum=250206 单趟 collect 就要 5 分多钟。
 #[test]
 fn execute_one_dbnum_collects_the_window_exactly_once() {
-    let src = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let src = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = src.split_once(concat!("async fn ", "execute_one_dbnum")).expect("execute_one_dbnum 未找到").1;
     let body = body
         .split_once(concat!("\n#[cfg", "(test)]"))
@@ -84,7 +84,7 @@ fn execute_one_dbnum_collects_the_window_exactly_once() {
 /// `session_sesnos`，并继续经过入队时冻结的 `previous_observed_sesno` 过滤。
 #[test]
 fn execute_receipt_uses_the_collected_session_manifest() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = source
         .split_once(concat!("async fn ", "execute_one_dbnum"))
         .expect("execute_one_dbnum 未找到")
@@ -101,7 +101,7 @@ fn execute_receipt_uses_the_collected_session_manifest() {
 
 #[test]
 fn baseline_consumes_all_three_scan_gate_outcomes_before_data_work() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = pin_slice(&source, "pub(crate) async fn initialize_dbnum_baseline_in(", "pub async fn preview_manual_update(");
     let scan = body.find("match self").expect("基线必须消费扫描裁决而不是丢弃返回值");
     let proceed = body.find("ScanGate::Proceed").expect("Proceed 分支");
@@ -121,7 +121,7 @@ fn baseline_consumes_all_three_scan_gate_outcomes_before_data_work() {
 
 #[test]
 fn the_baseline_clears_the_model_face_before_an_initial_write() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = pin_slice(&source, "pub(crate) async fn initialize_dbnum_baseline_in(", "pub async fn preview_manual_update(");
     let full_parse = body.find("if baseline_needs_full_parse(count, applied_sesno)").expect("全量解析分支");
     let generate = body.find("if model == ModelHalf::Generate").expect("只有整库生成那条路直写模型面");
@@ -133,7 +133,7 @@ fn the_baseline_clears_the_model_face_before_an_initial_write() {
 /// ADR-104 决定 3：整库初始化整段与库连接竞速。外壳只有一处 `.await`，就是 `bounded_by_link` 包着内层
 #[test]
 fn the_whole_initialization_races_the_link() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let shell: String = source
         .split_once("pub(crate) async fn initialize_dbnum_baseline_in(")
         .expect("外壳")
@@ -158,7 +158,7 @@ fn the_whole_initialization_races_the_link() {
 #[test]
 fn the_manual_receipt_says_what_the_dispatch_gate_waits_for() {
     let body = pin_slice(
-        &concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs")),
+        &concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs")),
         "async fn enqueue_from_scan(",
         "pub(crate) async fn enqueue_startup_room_dbnums(",
     );
@@ -177,7 +177,7 @@ fn the_manual_receipt_says_what_the_dispatch_gate_waits_for() {
 /// `preview_manual_update` 的早退返回 `Err`，调用方压根收不到预览，不存在被蒙蔽
 #[test]
 fn the_debug_scope_announces_itself_in_both_receipts() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let enqueue = source.split_once("pub async fn enqueue_manual_update(").expect("enqueue_manual_update 必须存在").1;
     let announced = enqueue.find("receipt.warnings.extend(self.increment.debug_mode_notice())").expect("执行回执必须带上调试限定声明");
     let first_return = enqueue.find("return receipt").expect("必然有早退回执");
@@ -193,7 +193,7 @@ fn the_debug_scope_announces_itself_in_both_receipts() {
 /// 是人刚敲下去的，而 `watch_dbnums` 可以是配置里躺了一个月的名单——回执里不说，
 #[test]
 fn the_watch_scope_announces_itself_in_both_receipts() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let enqueue = source.split_once("pub async fn enqueue_manual_update(").expect("enqueue_manual_update 必须存在").1;
     let announced = enqueue.find("receipt.warnings.extend(self.increment.watch_mode_notice())").expect("执行回执必须带上监听限定声明");
     let first_return = enqueue.find("return receipt").expect("必然有早退回执");
@@ -206,7 +206,7 @@ fn the_watch_scope_announces_itself_in_both_receipts() {
 
 #[test]
 fn the_model_type_scope_announces_itself_in_both_receipts() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let enqueue = source.split_once("pub async fn enqueue_manual_update(").expect("enqueue_manual_update 必须存在").1;
     let announced = enqueue.find("receipt.warnings.extend(model_type_scope::mode_notice())").expect("执行回执必须带上模型类型限定声明");
     let first_return = enqueue.find("return receipt").expect("必然有早退回执");
@@ -221,7 +221,7 @@ fn the_model_type_scope_announces_itself_in_both_receipts() {
 /// `continue` 之前报路径，因此任何成员都到不了 `scan_and_check_file`。
 #[test]
 fn out_of_scope_cata_duplicates_are_blocked_before_any_observation() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let scan_body = pin_slice(&source, "fn scan_project_candidates(", "async fn record_out_of_scope_cata(");
     assert!(!scan_body.contains("out_of_scope_cata.iter().any"), "候选扫描不得首见取一: {scan_body}");
     let authority = pin_slice(&source, "fn duplicate_candidate_groups(", "fn baseline_needs_full_parse(");
@@ -266,7 +266,7 @@ fn out_of_scope_cata_collides_with_an_in_scope_candidate() {
 /// 同一个窗口的交付单元归并也只能算一次。`execute_one_dbnum` 曾在落库前自己
 #[test]
 fn execute_one_dbnum_resolves_the_unit_rollup_exactly_once() {
-    let src = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let src = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = src.split_once(concat!("async fn ", "execute_one_dbnum")).expect("execute_one_dbnum 未找到").1;
     let body = body
         .split_once(concat!("\n#[cfg", "(test)]"))
@@ -285,7 +285,7 @@ fn execute_one_dbnum_resolves_the_unit_rollup_exactly_once() {
 /// 都不许回来，`direct_read_mode` 那道已退役的门也不许回来。
 #[test]
 fn the_preview_takes_units_from_the_window_planner_not_a_replayed_partition() {
-    let src = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let src = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = src.split_once(concat!("async fn ", "preview_one_dbnum")).expect("preview_one_dbnum 未找到").1;
     let body = body
         .split_once(concat!("\n#[cfg", "(test)]"))
@@ -311,7 +311,7 @@ fn the_preview_takes_units_from_the_window_planner_not_a_replayed_partition() {
 /// 卷土重来——`manual_db_nums` 时代正是这么把 issue #10 的 7999 藏起来的。
 #[test]
 fn the_dbnum_report_declares_unreachable_libraries_the_same_way_the_preview_does() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let report = source
         .split_once("pub async fn dbnum_statuses(")
         .expect("dbnum_statuses 必须存在")
@@ -356,7 +356,7 @@ fn an_excluded_library_names_the_gate_that_kept_it_out() {
     let foreign = exclusion_of(&increment, &scope, "DESI", 7997);
     assert_eq!(foreign.reason, "foreign_project");
     assert!(foreign.detail.contains("7997"), "{}", foreign.detail);
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let report = source
         .split_once("pub async fn dbnum_statuses(")
         .expect("dbnum_statuses 必须存在")
@@ -422,7 +422,7 @@ fn the_dbnum_row_carries_the_write_marker_as_one_optional_cell() {
     );
     let unmarked = serde_json::to_value(DbnumStatus::default()).unwrap();
     assert!(unmarked.get("write_state").is_none(), "没有标记行就整格缺失，不写 null: {unmarked}");
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let report = source
         .split_once("pub async fn dbnum_statuses(")
         .expect("dbnum_statuses 必须存在")
@@ -473,7 +473,7 @@ fn the_dbnum_row_carries_the_durable_room_alignment_as_one_optional_cell() {
         })
     );
     assert!(serde_json::to_value(DbnumStatus::default()).unwrap().get("room_alignment").is_none(), "没有这一格的行整格缺失，不写 null");
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let report = source
         .split_once("pub async fn dbnum_statuses(")
         .expect("dbnum_statuses 必须存在")
@@ -593,7 +593,7 @@ fn the_caught_up_enqueue_gate_requires_data_backing_and_the_empty_credential() {
 /// 裁决（`classify_scan`）与 `requires_reinit` 闸门。清库挪到裁决之前，入队
 #[test]
 fn the_wipe_waits_for_a_fresh_verdict_inside_the_executor() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = source
         .split_once("pub(crate) async fn execute_one_dbnum(")
         .expect("execute_one_dbnum must exist")
@@ -613,7 +613,7 @@ fn the_wipe_waits_for_a_fresh_verdict_inside_the_executor() {
 
 #[test]
 fn a_zero_session_reinitialize_finishes_before_baseline_or_window_collection() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = source.split_once("pub(crate) async fn execute_one_dbnum(").expect("execute_one_dbnum must exist").1;
     let wipe = body.find("wipe_dbnum_for_reinit_on(").expect("wipe");
     let empty = body.find("reinitialized && cand.file_latest_sesno == 0").expect("zero-session exit");
@@ -760,7 +760,7 @@ fn scan_paths_never_wipe() {
             && !scan_side.contains("wipe_dbnum_for_reinit_on("),
         "自动扫描路径（sweep/watch）不得调用整库清空"
     );
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let enqueue_body = pin_slice(&source, "pub async fn enqueue_manual_update(", "pub(crate) async fn execute_one_dbnum(");
     assert!(
         !enqueue_body.contains("wipe_dbnum_for_reinit(")
@@ -783,7 +783,7 @@ fn a_watermark_on_a_merged_session_asks_for_a_wipe() {
     assert_eq!(merged_watermark_wipe_reason(&chain, 77, Some(0), 91), None);
     assert_eq!(merged_watermark_wipe_reason(&chain, 75, None, 75), None);
     assert_eq!(merged_watermark_wipe_reason(&chain, 0, None, 91), None);
-    let body = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"))
+    let body = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"))
         .split_once("pub(crate) async fn execute_one_dbnum(").expect("execute_one_dbnum must exist").1;
     let asked = body.find("merged_watermark_wipe_reason(").expect("执行体必须问水位在不在链上");
     let wipe = body.find("wipe_dbnum_for_reinit_on(").expect("wipe");
@@ -811,7 +811,7 @@ fn a_manual_reinitialize_wipes_only_when_the_fresh_verdict_has_no_anomaly() {
 /// （上面 `scan_paths_never_wipe` 已钉）；执行体的清库只经 [`reinit_wipe_decision`] 一处裁。
 #[test]
 fn the_manual_reinitialize_flag_rides_the_batch_and_the_wipe_is_decided_once() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let enqueue_body = pin_slice(&source, "pub async fn enqueue_manual_update_with(", "pub(crate) async fn execute_one_dbnum(");
     assert!(enqueue_body.contains("options.reinitialize && selected_dbnums.is_none()"), "全范围重新解析必须整次拒绝: {enqueue_body}");
     let flag = enqueue_body.find("intent = BatchIntent::Reinitialize;").expect("人工请求改写意图");
@@ -830,7 +830,7 @@ fn the_manual_reinitialize_flag_rides_the_batch_and_the_wipe_is_decided_once() {
 /// 模型侧的重试只对人工放、失败账只对人工清；停自动重跑的库在定窗口之前跳过；目标库或任何前置库排不了，
 #[test]
 fn a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = pin_slice(&source, concat!("async fn enqueue_", "from_scan("), "pub(crate) async fn enqueue_startup_room_dbnums(");
     let at = |needle: &str| {
         body.find(needle)
@@ -861,7 +861,7 @@ fn a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must() {
 ///    → 开 epoch → 装清单 → 入队 → 收养一口气做完，中间没有 `.await`，启动 / 周期重扫插
 #[test]
 fn a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_are_adopted() {
-    let source = concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
+    let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = pin_slice(&source, "pub async fn enqueue_manual_update_with(", "pub(crate) async fn enqueue_startup_room_dbnums(");
     assert_eq!(body.matches(".begin_discovery()").count(), 1, "人工执行只开一次 epoch: {body}");
     let gate = body.find("epoch_activation_guard();").expect("开 epoch 要在活动闸内");
@@ -1028,7 +1028,7 @@ fn sys_metadata_candidates_take_sys_then_dict_and_nothing_else() {
 #[test]
 fn on_demand_baseline_ingests_exactly_the_named_file() {
     let shell = pin_slice(
-        &concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs")),
+        &concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs")),
         "pub(crate) async fn initialize_dbnum_baseline_in(",
         "pub async fn preview_manual_update(",
     );
@@ -1062,7 +1062,7 @@ fn partial_baseline_is_rebuilt_before_advancing_watermark() {
     assert!(!baseline_needs_full_parse(34_653, 83));
     // `pe_count == info_count` 那道对账随 ADR-071 D6 退役：基线分支不许再读 dbnum_info_table。
     let baseline = pin_slice(
-        &concat!(include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs")),
+        &concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs")),
         "pub(crate) async fn initialize_dbnum_baseline_in(",
         "pub async fn preview_manual_update(",
     );
