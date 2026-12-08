@@ -35,7 +35,7 @@ pub(crate) async fn library_catalogue_stamps_on(
         )
         .await?
         .check()?;
-    crate::runtime_exec::model_concurrency::record_surreal_read(started.elapsed());
+    crate::model_domain::model_concurrency::record_surreal_read(started.elapsed());
     let mut out: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
     for row in response.take::<Vec<Row>>(0)? {
         let stamps = row.model_catalogue_sessions.unwrap_or_default();

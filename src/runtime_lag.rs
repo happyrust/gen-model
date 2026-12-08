@@ -39,7 +39,7 @@ impl LagWindow {
 
     fn render(&self, sampling: bool) -> RuntimeLagSnapshot {
         // 分位数与 `model_concurrency` 共用同一份实现：两个 /health 区块的 p95 必须
-        let percentile = crate::runtime_exec::model_concurrency::percentile;
+        let percentile = crate::model_domain::model_concurrency::percentile;
         RuntimeLagSnapshot {
             sampling,
             sample_period_ms: SAMPLE_PERIOD.as_millis() as u64,

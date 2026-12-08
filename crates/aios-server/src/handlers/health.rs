@@ -197,7 +197,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "equip_derived": aios_database::fast_model::cal_model::equip_model::equip_derived_snapshot(),
             "model_root_backoff": aios_database::model_domain::model_root_ledger::backoff_snapshot(),
             "model_catch_up_enqueued_total": aios_database::runtime_exec::startup_reconcile::model_catch_up_enqueued_total(),
-            "model_concurrency": aios_database::runtime_exec::model_concurrency::snapshot(),
+            "model_concurrency": aios_database::model_domain::model_concurrency::snapshot(),
             "geometry_concurrency": aios_database::fast_model::concurrency::snapshot(),
             "runtime_lag": aios_database::runtime_lag::snapshot(),
             "spatial_serial": aios_database::fast_model::spatial_state::spatial_serial_snapshot(),
@@ -410,7 +410,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         // `initialization.startup.reconcile.generator_stale_dbnums`）。`null` = 本进程还没跑过；`stale` 非空 =
         // 有库的几何是别的版本 e3d-model 算的，`enqueued` 是已排整库重排的那几个。
         "generator_reconcile": aios_database::runtime_exec::generator_reconcile::snapshot(),
-        "model_concurrency": aios_database::runtime_exec::model_concurrency::snapshot(),
+        "model_concurrency": aios_database::model_domain::model_concurrency::snapshot(),
         "geometry_concurrency": aios_database::fast_model::concurrency::snapshot(),
         // tokio 调度延迟（specs/033 T003）：定时器「该醒」与「真醒」的差。CPU 密集段
         "runtime_lag": aios_database::runtime_lag::snapshot(),

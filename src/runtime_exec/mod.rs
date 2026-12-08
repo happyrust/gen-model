@@ -164,7 +164,6 @@ pub mod core3d_reference;
 /// 启动期模型覆盖复核：模型水位 ↔ 数据水位对齐，落后的库排 `model_sesno → 文件最新` 的
 pub mod startup_reconcile;
 
-pub mod model_concurrency;
 
 /// 生成器身份核对（GitHub #73）：水位行的库级落款 `model_generator` 与本进程指纹不一致就整库排
 /// `ModelOnly` 起点 0（启动复核与 `update/execute` 两个入口）。

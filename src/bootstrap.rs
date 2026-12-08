@@ -493,7 +493,7 @@ async fn prepare_room_resident_at_startup(
     room_resident::mark_loading("source-snapshot");
     let step_started = Instant::now();
     initialize_resident_rooms_at_startup(db_option, increment).await;
-    let rss = crate::runtime_exec::model_concurrency::process_rss_bytes()
+    let rss = crate::model_domain::model_concurrency::process_rss_bytes()
         .map(|bytes| format!("，RSS {:.0} MB", bytes as f64 / (1024.0 * 1024.0)))
         .unwrap_or_default();
     println!(
