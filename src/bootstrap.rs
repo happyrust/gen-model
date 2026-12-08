@@ -2350,7 +2350,7 @@ async fn run_read_through_runtime(
                     {
                         log::error!("mirror schema installation failed: {error:#}");
                     }
-                    match crate::store_ops::mirror_spool::MirrorSpool::for_process(
+                    match crate::e3d_direct::mirror_spool::MirrorSpool::for_process(
                         &mirror_option.surreal_ns,
                         &mirror_option.project_name,
                         &mirror_option.mdb_name,

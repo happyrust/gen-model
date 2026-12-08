@@ -1476,7 +1476,7 @@ impl IncrementPipeline {
         for tx_sql in &batches {
             // `.check()`：把事务内被取消/失败的语句错误上浮为 Err。原实现只 map_err
             // 传输错误、未 check 语句级错误，事务被取消时仍可能返回 Ok → 水位误推进。
-            crate::store_ops::pe_batch::execute_on(&SUL_DB, tx_sql).await?;
+            crate::e3d_direct::pe_batch::execute_on(&SUL_DB, tx_sql).await?;
         }
 
         println!(

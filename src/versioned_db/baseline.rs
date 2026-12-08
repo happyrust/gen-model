@@ -124,7 +124,7 @@ mod tests {
                     !sql.contains("dbnum_info_table") && !sql.contains("$before_"),
                     "基线写块不带观测:\n{sql}"
                 );
-                crate::store_ops::pe_batch::execute_on(&db, &sql).await.unwrap();
+                crate::e3d_direct::pe_batch::execute_on(&db, &sql).await.unwrap();
             }
         }
         let mut result = db

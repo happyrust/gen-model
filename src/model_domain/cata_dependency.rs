@@ -499,7 +499,7 @@ pub async fn refresh_moved_catalogues_on(
                 render_dependency_transactions(&rows, uda_keys, WriteMode::Replace)?
             {
                 for sql in sqls {
-                    crate::store_ops::pe_batch::execute_on(db, &sql)
+                    crate::e3d_direct::pe_batch::execute_on(db, &sql)
                         .await
                         .with_context(|| {
                             format!("refresh moved catalogue rows of dbnum {row_dbnum}")
@@ -528,7 +528,7 @@ pub async fn refresh_moved_catalogues_on(
                 WriteMode::Replace,
             )?;
             for sql in sqls {
-                crate::store_ops::pe_batch::execute_on(db, &sql)
+                crate::e3d_direct::pe_batch::execute_on(db, &sql)
                     .await
                     .with_context(|| {
                         format!("tombstone deleted catalogue rows of dbnum {dbnum}")
@@ -869,7 +869,7 @@ async fn land_dependency_rows_on(
     };
     for (dbnum, batch) in &batches.by_dbnum {
         for sql in &batch.transactions {
-            crate::store_ops::pe_batch::execute_on(db, sql)
+            crate::e3d_direct::pe_batch::execute_on(db, sql)
                 .await
                 .with_context(|| format!("persist CATA dependency rows for dbnum {dbnum}"))?;
             report.transactions += 1;
@@ -1269,7 +1269,7 @@ mod tests {
         for _ in 0..2 {
             for (dbnum, sqls) in &batches {
                 for sql in sqls {
-                    crate::store_ops::pe_batch::execute_on(&db, sql)
+                    crate::e3d_direct::pe_batch::execute_on(&db, sql)
                         .await
                         .unwrap();
                 }
@@ -2264,7 +2264,7 @@ mod tests {
             if land {
                 let land_started = std::time::Instant::now();
                 for sql in &transactions {
-                    crate::store_ops::pe_batch::execute_on(&db, sql)
+                    crate::e3d_direct::pe_batch::execute_on(&db, sql)
                         .await
                         .unwrap_or_else(|error| panic!("落库失败：{error:#}"));
                 }

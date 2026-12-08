@@ -814,7 +814,7 @@ impl ModelRefreshPolicy {
             crate::fast_model::model_memory_store::ModelMemoryStore::global(),
             root,
         )?;
-        let spool = crate::store_ops::mirror_spool::MirrorSpool::for_process(
+        let spool = crate::e3d_direct::mirror_spool::MirrorSpool::for_process(
             &option.surreal_ns,
             &option.project_name,
             &option.mdb_name,

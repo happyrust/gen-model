@@ -133,7 +133,7 @@ pub async fn land_increment_window(
             &uda_keys,
         )?;
         for sql in &batches {
-            crate::store_ops::pe_batch::execute_on(db, sql)
+            crate::e3d_direct::pe_batch::execute_on(db, sql)
                 .await
                 .with_context(|| format!("land pe batch of dbnum {}", window.dbnum))?;
         }
@@ -394,7 +394,7 @@ mod tests {
         let (batches, _) = IncrementPipeline::terminal_persist_batches(&changes, &retired, DBNUM as i32, &UdaKeyMap::empty())
         .expect("render");
         for sql in &batches {
-            crate::store_ops::pe_batch::execute_on(&direct, sql)
+            crate::e3d_direct::pe_batch::execute_on(&direct, sql)
                 .await
                 .expect("direct pe batch");
         }
@@ -838,7 +838,7 @@ use aios_increment::write_state::WriteIntent;
             batches.len()
         };
         for sql in &batches[..landed] {
-            crate::store_ops::pe_batch::execute_on(db, sql)
+            crate::e3d_direct::pe_batch::execute_on(db, sql)
                 .await
                 .expect("pe batch");
         }

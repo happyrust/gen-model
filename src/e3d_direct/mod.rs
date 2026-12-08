@@ -23,3 +23,5 @@ pub mod mdb_closure;
 pub mod mdb_membership;
 pub mod extract_family;
 pub mod update_scope;
+pub mod pe_batch;
+pub mod mirror_spool;

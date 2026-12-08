@@ -1057,7 +1057,7 @@ async fn terminal_production_batches_replay_statistics_before_watermark() {
     let batches = production_batches(&f);
     for _ in 0..2 {
         for sql in &batches {
-            crate::store_ops::pe_batch::execute_on(&db, sql).await.unwrap();
+            crate::e3d_direct::pe_batch::execute_on(&db, sql).await.unwrap();
         }
         assert_eq!(watermark(&db).await, Some(BASE_SESNO));
         assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"));

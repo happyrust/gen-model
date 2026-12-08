@@ -29,7 +29,7 @@ use super::direct_store::{DirectElementSnapshot, DirectSchema, DirectStoreError}
 use super::e3d_collector::open_pinned_set;
 use super::mdb_membership::MdbMembership;
 use super::mdb_read_store::{MdbReadProvider, MdbReadStore};
-use crate::store_ops::mirror_spool::MirrorSpool;
+use crate::e3d_direct::mirror_spool::MirrorSpool;
 use super::read_through::{
     ReadThroughSource, render_rows_with_catalog, rendered_transaction_batches,
     write_through_on_with_catalog_and_prerequisites,
