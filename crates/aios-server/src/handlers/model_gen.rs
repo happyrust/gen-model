@@ -131,22 +131,11 @@ pub async fn model_delete_subtree(
     Ok(Json(payload))
 }
 
-/// 「一并删除网格文件」的回执格（spec §4.5.1 / §4.5.1D）：`mesh_files_removed` / `_absent` / `_failed`
-/// 与 `inst_geo_removed`；不勾时这几格不出现。账进一条 info，删失败的逐条 `log::warn!`。
-pub(crate) fn annotate_geometry_purge(
-    object: &mut serde_json::Map<String, Value>,
-    purge: &aios_database::runtime_exec::mesh_purge::MeshPurgeReport,
-    what: &str,
-) {
-    object.insert("mesh_files_removed".into(), json!(purge.removed));
-    object.insert("mesh_files_absent".into(), json!(purge.absent));
-    object.insert("mesh_files_failed".into(), json!(purge.failed.len()));
-    object.insert("inst_geo_removed".into(), json!(purge.inst_geo_removed));
-    log::info!("{what}：{}", purge.note());
-    for (mesh_id, reason) in &purge.failed {
-        log::warn!("{what}：网格 {mesh_id} 删除失败（{reason}）");
-    }
-}
+pub(crate) use aios_database::runtime_exec::model_scope_ops::{
+    GroupGenerateTally, annotate_geometry_purge, group_generate_receipt, group_route_entry,
+};
+#[cfg(test)]
+pub(crate) use aios_database::runtime_exec::model_scope_ops::generation_root_sesnos;
 
 #[derive(Debug, Deserialize)]
 pub struct EnsureModelReq {
@@ -198,30 +187,6 @@ pub async fn model_ensure(
     model_generate(state, req).await
 }
 
-/// 等本次真正生成的根（连同房间边）落盘。缓存命中的根不在名单里，直接返回。
-pub(crate) async fn flush_newly_generated_roots(roots: &[String]) {
-    if roots.is_empty() {
-        return;
-    }
-    let generated_refnos: Vec<e3d_io::refno::RefNo> = roots
-        .iter()
-        .filter_map(|root| aios_database::fast_model::e3d_model_service::parse_refno(root).ok())
-        .collect();
-    if generated_refnos.is_empty() {
-        return;
-    }
-    let _ = aios_database::fast_model::model_write_behind::flush_roots(
-        &generated_refnos,
-        aios_database::fast_model::model_write_behind::FlushBudget {
-            max_attempts_per_root: 3,
-            deadline: Duration::from_secs(10),
-        },
-    )
-    .await;
-}
-
-/// POST /api/v1/model/generate — 对节点范围内全部生成根生成最新模型（同步，spec §4.5；旧名 `/model/ensure`，ADR-086 D4）。
-/// 服务端自己解根、判新旧（`force = false` 时凭证当前的根直接命中）、删旧、重算；客户端只说「生成这个范围」。
 pub async fn model_generate(
     State(state): State<AppState>,
     Json(req): Json<EnsureModelReq>,
@@ -249,25 +214,12 @@ pub async fn model_generate(
         diagnostic.finish(format!("group refno={} ok={}", req.refno, outcome.is_ok()));
         return outcome.map(Json);
     }
-    // 模型取数源路由（plan 2026-09-06 §8 R1/R2）：这个 refno 所属的库在 rocksdb 里准备好了没有。
-    // 没准备好（基线未落 / 初始化发布 run 在飞）就整段按需生成进「只写内存」作用域——不等队列、
-    let route = match aios_database::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
-        std::slice::from_ref(&req.refno),
-    )
-    .await
-    {
-        Ok(dbnum) => Some(
-            aios_database::model_domain::model_read_route::route_for(dbnum)
-                .await
-                .map_err(ApiError::from_domain)?,
-        ),
-        Err(_) => None,
-    };
+    let route = aios_database::runtime_exec::model_scope_ops::resolve_scope_route(&req.refno)
+        .await
+        .map_err(ApiError::from_domain)?;
     let memory_only_dbnum = route
         .filter(|route| !route.is_database())
         .map(|route| route.dbnum);
-    // 房间参照不在这里对齐：缓存命中不生成，付文件版本探针会把
-    // `align_room_reference_before_generate` 对齐，换代时同样立刻扫房间债。
     require_room_resident_ready()?;
     if let Some(dbnum) = memory_only_dbnum
         && let Some(task) = state
@@ -294,30 +246,23 @@ pub async fn model_generate(
                 "model.roots.begin",
                 format!("refno={refno}"),
             );
-            // 范围下的生成根由 e3d-io 骨架给（唯一路：legacy 那条经 SurrealDB `pe` 子树上溯的
-            // `ensure_model_scope_generated` 随 db 读路由于 2026-09-08 退役）。
             let tree = direct_tree.get().await?;
-            let root = refno.refno();
-            let unit_types =
-                aios_database::model_domain::generation_root::configured_delivery_unit_types();
-            let roots = tokio::task::spawn_blocking(move || {
-                tree.generation_roots_in_subtree(root, &unit_types)
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("direct generation-root task failed: {error}"))??;
+            let roots = aios_database::runtime_exec::model_scope_ops::resolve_subtree_generation_roots(
+                tree,
+                refno.refno(),
+            )
+            .await?;
             root_log.finish(format!("refno={refno} generation_roots={}", roots.len()));
-            let result = mgr
-                .ensure_model_scope_generated_from_roots(refno, roots, force)
-                .await?;
-            flush_newly_generated_roots(&result.generated_root_refnos).await;
-            Ok(result)
+            aios_database::runtime_exec::model_scope_ops::execute_scoped_generate(
+                mgr,
+                refno,
+                roots,
+                force,
+                memory_only_dbnum,
+            )
+            .await
         };
-        let result = match memory_only_dbnum {
-            Some(dbnum) => {
-                aios_database::model_domain::model_read_route::scope_memory_only(dbnum, generate).await
-            }
-            None => generate.await,
-        };
+        let result = generate.await;
         if let Err(error) = &result {
             worker_log.finish(format!("failed refno={worker_refno} error={error:#}"));
             log::error!("按需生成后台失败 refno={worker_refno}: {error:#}");
@@ -328,7 +273,6 @@ pub async fn model_generate(
     })
     .await
     .map_err(|_| {
-        // 超时不取消后台生成；生成根忙时后续请求会收到 conflict，不会排队。
         ApiError::timeout(format!(
             "按需生成超时(120s)，后台继续执行，请稍后查询状态: {}",
             req.refno
@@ -348,187 +292,28 @@ pub async fn model_generate(
         req.refno, result.model_available
     ));
     let mut payload = serde_json::to_value(&result).map_err(|e| ApiError::from_domain(e.into()))?;
-    // 逐根的生成会话（ADR-099 D7，spec §4.5）：与 `generation_roots` 逐项对应。前端拿它记「装的时候是哪一版」，
-    if let Some(object) = payload.as_object_mut() {
-        object.insert(
-            "generation_root_sesnos".into(),
-            json!(generation_root_sesnos(&result.generation_roots, |roots| {
-                aios_database::fast_model::model_memory_store::ModelMemoryStore::global().receipt_sesnos(
-                    aios_database::fast_model::model_memory_store::ProjectionScope::Current,
-                    roots,
-                )
-            })),
-        );
-    }
-    if let Some(route) = route {
-        let object = payload.as_object_mut().ok_or_else(|| {
-            ApiError::from_domain(anyhow::anyhow!("model generate response is not an object"))
-        })?;
-        // 回执说清这一批模型现在从哪读、活不活得过重启：`durable = false` 的读透档
-        // 仍会发布到本进程 kv-mem，只是不跨重启保存。
-        object.insert("dbnum".into(), json!(route.dbnum));
-        object.insert("model_source".into(), json!(route.source.as_str()));
-        object.insert(
-            "model_source_reason".into(),
-            json!(route.reason.map(|reason| reason.as_str())),
-        );
-        object.insert("durable".into(), json!(route.is_database()));
-    }
-    if aios_database::options::data_face().is_read_through() {
-        let object = payload.as_object_mut().ok_or_else(|| {
-            ApiError::from_domain(anyhow::anyhow!("model generate response is not an object"))
-        })?;
-        object.insert("generation_roots".into(), json!(result.generation_roots));
-        object.insert(
-            "snapshot_epoch".into(),
-            json!(
-                aios_database::e3d_direct::mdb_memory_store::get(
-                    &state.identity.project,
-                    &state.identity.mdb,
-                )
-                .map(|snapshot| snapshot.epoch())
-                .unwrap_or_default()
-            ),
-        );
-        object.insert(
-            "publication_status".into(),
-            json!(if result.model_available {
-                "ready"
-            } else {
-                "empty"
-            }),
-        );
-        object.insert(
-            "mirror".into(),
-            serde_json::to_value(state.element_attributes.health().await).unwrap_or(Value::Null),
-        );
-    } else if memory_only_dbnum.is_some() {
-        // 只写内存（摄入形态、库未初始化）：`gen_root` 上没有这根的行，发布状态由投影里
-        // 有没有可画的东西说话；`/model/records` 会从同一份投影供数。
-        let object = payload.as_object_mut().ok_or_else(|| {
-            ApiError::from_domain(anyhow::anyhow!("model generate response is not an object"))
-        })?;
-        object.insert("generation_roots".into(), json!(result.generation_roots));
-        object.insert(
-            "publication_status".into(),
-            json!(if result.model_available {
-                "ready"
-            } else {
-                "empty"
-            }),
-        );
+    let snapshot_epoch = if aios_database::options::data_face().is_read_through() {
+        aios_database::e3d_direct::mdb_memory_store::get(&state.identity.project, &state.identity.mdb)
+            .map(|snapshot| snapshot.epoch())
+            .unwrap_or_default()
     } else {
-        append_publication_state(&mut payload, &result.generation_root)
-            .await
-            .map_err(ApiError::from_domain)?;
-    }
-    Ok(Json(payload))
-}
-
-/// `/model/generate` 回执上逐根的生成会话（ADR-099 D7）：与 `roots` 逐项对应、等长；这一根此刻在投影里没有回执
-/// （生成失败、或刚被别的请求清掉）、或写法解不出来的记 `None`。`lookup` 交回这批根各自的回执会话
-pub(crate) fn generation_root_sesnos(
-    roots: &[String],
-    lookup: impl FnOnce(&[e3d_io::refno::RefNo]) -> Vec<Option<u32>>,
-) -> Vec<Option<u32>> {
-    let parsed: Vec<Option<e3d_io::refno::RefNo>> = roots
-        .iter()
-        .map(|root| aios_database::fast_model::e3d_model_service::parse_refno(root).ok())
-        .collect();
-    let known: Vec<e3d_io::refno::RefNo> = parsed.iter().flatten().copied().collect();
-    let mut sesnos = lookup(&known).into_iter();
-    parsed
-        .into_iter()
-        .map(|root| root.and_then(|_| sesnos.next().flatten()))
-        .collect()
-}
-
-/// `/model/generate` 回执上这根的发布状态（ADR-079：`gen_root` 退役，库里没有逐根的行可问）。
-/// 来源两处、都在进程内：投影里有这根的落库 ACK 就是 `ready`，有回执没 ACK 是 `stale`（与退役前
-/// `gen_root.publication_status` 同一口径）；投影里什么都没有时看进程内账本——失败 / 永久放弃的根
-/// 带 `status` 与 `last_error`，账本也没有的按 `model_available` 说 `ready` / `empty`。
-/// 逐根的 revision / target 那几格随 `gen_root` 一起退了，回执上不再出现。
-pub(crate) fn publication_state_of(generation_root: &str, model_available: bool) -> serde_json::Value {
-    use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-    let mut summary = serde_json::json!({ "root_refno": generation_root });
-    let parsed =
-        aios_database::fast_model::e3d_model_service::parse_refno(generation_root.trim_start_matches('='))
-            .ok();
-    let store = ModelMemoryStore::global();
-    let projection = parsed.and_then(|root| {
-        let receipt = store.receipt(ProjectionScope::Current, root)?;
-        let acked = store
-            .publication_ack(ProjectionScope::Current, root)
-            .is_some();
-        Some((receipt, acked))
-    });
-    let ledger = parsed.and_then(|root| {
-        aios_database::model_domain::model_root_ledger::entry(
-            root.dbno(),
-            aios_database::model_domain::generation_root::refno_from_e3d(root),
-        )
-    });
-    let fallback = if model_available { "ready" } else { "empty" };
-    let publication_status = match (&projection, &ledger) {
-        (Some((_, true)), _) => "ready",
-        (Some((_, false)), _) => "stale",
-        (None, Some(entry)) if !entry.is_settled() => "stale",
-        _ => fallback,
+        0
     };
-    if let Some(object) = summary.as_object_mut() {
-        object.insert(
-            "publication_status".into(),
-            serde_json::json!(publication_status),
-        );
-        if let Some((receipt, _)) = &projection {
-            object.insert(
-                "source_sesno".into(),
-                serde_json::json!(receipt.source_sesno),
-            );
-            object.insert(
-                "published_via".into(),
-                serde_json::json!(receipt.published_via),
-            );
-            object.insert(
-                "published_geometry_count".into(),
-                serde_json::json!(receipt.geometry_count),
-            );
-            object.insert(
-                "published_line_count".into(),
-                serde_json::json!(receipt.published_line_count),
-            );
-        }
-        if let Some(entry) = &ledger {
-            object.insert("status".into(), serde_json::json!(entry.status_label()));
-            if let Some(error) = entry.error() {
-                object.insert("last_error".into(), serde_json::json!(error));
-            }
-        }
-    }
-    summary
-}
-
-pub(crate) async fn append_publication_state(
-    payload: &mut serde_json::Value,
-    generation_root: &str,
-) -> anyhow::Result<()> {
-    let object = payload
-        .as_object_mut()
-        .context("model generate response is not an object")?;
-    let model_available = object
-        .get("model_available")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let summary = publication_state_of(generation_root, model_available);
-    if let Some(error) = summary.get("last_error").cloned() {
-        object.insert("last_error".into(), error);
-    }
-    object.insert(
-        "publication_status".into(),
-        summary["publication_status"].clone(),
-    );
-    object.insert("root_summaries".into(), serde_json::json!([summary]));
-    Ok(())
+    let mirror = if aios_database::options::data_face().is_read_through() {
+        Some(serde_json::to_value(state.element_attributes.health().await).unwrap_or(Value::Null))
+    } else {
+        None
+    };
+    aios_database::runtime_exec::model_scope_ops::enrich_single_generate_payload(
+        &mut payload,
+        &result,
+        route,
+        memory_only_dbnum,
+        snapshot_epoch,
+        mirror,
+    )
+    .map_err(ApiError::from_domain)?;
+    Ok(Json(payload))
 }
 
 /// 请求的 refno 是不是分组（GPWL / GPSET）。判定是软的：目录或 TYPE 读不到就按「不是」走原路径，
@@ -536,12 +321,7 @@ pub(crate) async fn requested_is_group(state: &AppState, refno: RefU64) -> bool 
     let Ok(tree) = state.direct_tree.get().await else {
         return false;
     };
-    tokio::task::spawn_blocking(move || {
-        tree.noun_of(refno)
-            .is_ok_and(|noun| aios_database::model_domain::group_membership::is_group_noun(&noun))
-    })
-    .await
-    .unwrap_or(false)
+    aios_database::runtime_exec::model_scope_ops::is_group_refno(tree, refno).await
 }
 
 /// 分组（GPWL / GPSET）的 `/model/generate`（`force = false`）：分组不拥有模型，生成的是它管到的设计元素的
@@ -627,23 +407,17 @@ pub(crate) async fn generate_group_scope(
         await_background_without_cancelling(Duration::from_secs(120), async move {
             let mut outcomes = Vec::with_capacity(jobs.len());
             for (route, batch_roots) in jobs {
-                let mgr = mgr.clone();
-                let generate = async move {
-                    let result = mgr
-                        .ensure_model_scope_generated_from_roots(refno, batch_roots, false)
-                        .await?;
-                    flush_newly_generated_roots(&result.generated_root_refnos).await;
-                    Ok(result)
-                };
-                outcomes.push(if route.is_database() {
-                    generate.await
-                } else {
-                    aios_database::model_domain::model_read_route::scope_memory_only(
-                        route.dbnum,
-                        generate,
+                let memory_only_dbnum = (!route.is_database()).then_some(route.dbnum);
+                outcomes.push(
+                    aios_database::runtime_exec::model_scope_ops::execute_scoped_generate(
+                        mgr.clone(),
+                        refno,
+                        batch_roots,
+                        false,
+                        memory_only_dbnum,
                     )
-                    .await
-                });
+                    .await,
+                );
             }
             outcomes
         })
@@ -714,7 +488,8 @@ pub(crate) async fn generate_group_scope(
         },
         &routed,
         routes,
-    )?;
+    )
+    .map_err(ApiError::from_domain)?;
     if aios_database::options::data_face().is_read_through() {
         payload["snapshot_epoch"] = json!(
             aios_database::e3d_direct::mdb_memory_store::get(
@@ -725,132 +500,6 @@ pub(crate) async fn generate_group_scope(
             .unwrap_or_default()
         );
     }
-    Ok(payload)
-}
-
-/// 分组 generate 逐批累计出来的数，[`group_generate_receipt`] 的输入。
-pub(crate) struct GroupGenerateTally {
-    pub(crate) model_instance_count: usize,
-    pub(crate) generated_instance_count: usize,
-    pub(crate) cached_root_count: usize,
-    pub(crate) generated_root_count: usize,
-    pub(crate) failed_roots: Vec<aios_database::runtime_exec::on_demand_model::ScopeRootFailure>,
-}
-
-/// 分组 generate 回执 `routes` 里的一批：这批生成根所属的库、它的读写路由与来源。
-pub(crate) fn group_route_entry(
-    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
-    batch_roots: &[aios_database::model_domain::generation_root::GenerationRoot],
-) -> Value {
-    json!({
-        "dbnum": route.dbnum,
-        "model_source": route.source.as_str(),
-        "model_source_reason": route.reason.map(|reason| reason.as_str()),
-        "durable": route.is_database(),
-        "generation_roots": batch_roots
-            .iter()
-            .map(|root| root.root.to_pdms_str())
-            .collect::<Vec<_>>(),
-    })
-}
-
-/// 分组 generate 的回执（契约见分组计划 §2.3）。路由、生成与计数都在 [`generate_group_scope`] 里做完，
-pub(crate) fn group_generate_receipt(
-    requested: &str,
-    noun: String,
-    scope: &aios_database::model_domain::direct_tree::GroupGenerationScope,
-    tally: GroupGenerateTally,
-    routed: &[(
-        aios_database::model_domain::model_read_route::ModelReadRoute,
-        Vec<aios_database::model_domain::generation_root::GenerationRoot>,
-    )],
-    routes: Vec<Value>,
-) -> Result<serde_json::Value, ApiError> {
-    use aios_database::runtime_exec::on_demand_model::{OnDemandModelResult, OnDemandModelStatus};
-
-    let model_available = tally.model_instance_count > 0;
-    let status = if !model_available {
-        OnDemandModelStatus::NoRenderableGeometry
-    } else if tally.generated_root_count > 0 {
-        OnDemandModelStatus::Generated
-    } else {
-        OnDemandModelStatus::AlreadyAvailable
-    };
-    let result = OnDemandModelResult {
-        requested_refno: requested.to_string(),
-        generation_root: requested.to_string(),
-        generation_root_noun: noun,
-        status,
-        model_available,
-        model_instance_count: tally.model_instance_count,
-        generated_instance_count: tally.generated_instance_count,
-        generation_root_count: scope.roots.len(),
-        generation_roots: scope
-            .roots
-            .iter()
-            .map(|root| root.root.to_pdms_str())
-            .collect(),
-        cached_root_count: tally.cached_root_count,
-        generated_root_count: tally.generated_root_count,
-        generated_root_refnos: Vec::new(),
-        failed_root_count: tally.failed_roots.len(),
-        failed_roots: tally.failed_roots,
-    };
-    let mut payload = serde_json::to_value(&result).map_err(|e| ApiError::from_domain(e.into()))?;
-    let object = payload.as_object_mut().ok_or_else(|| {
-        ApiError::from_domain(anyhow::anyhow!("model generate response is not an object"))
-    })?;
-    // 跨库时没有单一的库 / 路由，这几格记 null，逐库的看 `routes`。
-    let single = match routed {
-        [(route, _)] => Some(*route),
-        _ => None,
-    };
-    object.insert(
-        "dbnum".into(),
-        json!(single.as_ref().map(|route| route.dbnum)),
-    );
-    object.insert(
-        "model_source".into(),
-        json!(single.as_ref().map(|route| route.source.as_str())),
-    );
-    object.insert(
-        "model_source_reason".into(),
-        json!(
-            single
-                .as_ref()
-                .and_then(|route| route.reason.map(|reason| reason.as_str()))
-        ),
-    );
-    object.insert(
-        "durable".into(),
-        json!(!routed.is_empty() && routed.iter().all(|(route, _)| route.is_database())),
-    );
-    object.insert("scope_kind".into(), json!("group"));
-    object.insert(
-        "scope_refnos".into(),
-        json!(
-            scope
-                .members
-                .iter()
-                .map(|member| RefnoEnum::from(*member).to_pdms_str())
-                .collect::<Vec<_>>()
-        ),
-    );
-    object.insert("unresolved_count".into(), json!(scope.unresolved.len()));
-    // 坏槽明细（`validation-contract.md` VAL-GEN-004）：`unresolved_count` 只是个数字，
-    // 「分组真的空」（`group_empty`）与「规则一个也没命中」（`scosel_no_match`）在回执上
-    // `GroupScope.unresolved` 里（`group_membership.rs:410-417`），只在这一行被压成了 `.len()`。
-    if !scope.unresolved.is_empty() {
-        object.insert(
-            "unresolved".into(),
-            Value::Array(unresolved_slots_json(&scope.unresolved)),
-        );
-    }
-    object.insert("routes".into(), json!(routes));
-    object.insert(
-        "publication_status".into(),
-        json!(if model_available { "ready" } else { "empty" }),
-    );
     Ok(payload)
 }
 

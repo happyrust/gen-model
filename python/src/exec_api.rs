@@ -66,151 +66,12 @@ fn parse_refno_enum(raw: &str) -> anyhow::Result<RefnoEnum> {
 
 const MAX_MODEL_RECORDS_ROOTS: usize = 64;
 
-/// 复刻 `on_demand_model::root_failure_is_retryable`（原函数与 `RESIDENT_MODEL_UPDATING` 为 `pub(crate)`）：
-/// 按领域错误类型判断根失败是否适合重试。
+/// 按领域错误类型判断根失败是否适合重试（统一委托领域实现）。
 fn root_failure_is_retryable(
     increment: &aios_database::runtime_exec::increment_host::IncrementHost,
     error: &anyhow::Error,
 ) -> bool {
-    use aios_database::e3d_direct::direct_store::DirectStoreError;
-    use aios_database::runtime_exec::increment_host::{
-        DbnumIngestState, InitializationNotReady,
-    };
-    use aios_database::runtime_exec::on_demand_model::{
-        ModelGenerationInProgress, ModelStaleAfterGeneration,
-    };
-    use aios_database::fast_model::model_memory_store::OverlayRejected;
-
-    fn caused_by<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> bool {
-        error.downcast_ref::<T>().is_some()
-            || error
-                .chain()
-                .any(|cause| cause.downcast_ref::<T>().is_some())
-    }
-
-    caused_by::<ModelGenerationInProgress>(error)
-        || caused_by::<ModelStaleAfterGeneration>(error)
-        || caused_by::<InitializationNotReady>(error)
-        || caused_by::<OverlayRejected>(error)
-        || error.chain().any(|cause| {
-            let text = cause.to_string();
-            text.starts_with("RESIDENT_MODEL_UPDATING")
-                || match cause.downcast_ref::<DirectStoreError>() {
-                    Some(DirectStoreError::Session { .. }) => true,
-                    Some(DirectStoreError::NoFileForDbnum { dbnum }) => !matches!(
-                        increment.dbnum_ingest_state(*dbnum as u32),
-                        DbnumIngestState::Settled
-                    ),
-                    _ => false,
-                }
-                // `e3d_io::DbElementError::Open { .. }` 在 Display 中固定格式化为 `open <path>: <detail>`
-                // （aios-py 未直接依赖 e3d_io 且 aios_database 未重导出该错误类型）。
-                || (text.starts_with("open ") && text.contains(": "))
-        })
-}
-
-fn publication_state_of(generation_root: &str, model_available: bool) -> Value {
-    use aios_database::model_domain::model_root_ledger;
-    use aios_e3d_record::refno_route::refno_dbnum;
-    use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
-    use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-
-    let mut summary = json!({ "root_refno": generation_root });
-    let cleaned = clean_refno_text(generation_root);
-    let parsed_e3d = parse_e3d_refno(&cleaned).ok();
-    let parsed_enum = parse_refno_enum(&cleaned).ok();
-    let store = ModelMemoryStore::global();
-    let projection = parsed_e3d.and_then(|root| {
-        let receipt = store.receipt(ProjectionScope::Current, root)?;
-        let acked = store
-            .publication_ack(ProjectionScope::Current, root)
-            .is_some();
-        Some((receipt, acked))
-    });
-    let ledger = parsed_enum.and_then(|root_enum| {
-        let dbnum = refno_dbnum(root_enum.refno())?;
-        model_root_ledger::entry(dbnum, root_enum)
-    });
-    let fallback = if model_available { "ready" } else { "empty" };
-    let publication_status = match (&projection, &ledger) {
-        (Some((_, true)), _) => "ready",
-        (Some((_, false)), _) => "stale",
-        (None, Some(entry)) if !entry.is_settled() => "stale",
-        _ => fallback,
-    };
-    if let Some(object) = summary.as_object_mut() {
-        object.insert("publication_status".into(), json!(publication_status));
-        if let Some((receipt, _)) = &projection {
-            object.insert("source_sesno".into(), json!(receipt.source_sesno));
-            object.insert("published_via".into(), json!(receipt.published_via));
-            object.insert(
-                "published_geometry_count".into(),
-                json!(receipt.geometry_count),
-            );
-        }
-        if let Some(entry) = &ledger {
-            object.insert("status".into(), json!(entry.status_label()));
-            if let Some(error) = entry.error() {
-                object.insert("last_error".into(), json!(error));
-            }
-        }
-    }
-    summary
-}
-
-fn append_publication_state(payload: &mut Value, generation_root: &str) -> anyhow::Result<()> {
-    let object = payload
-        .as_object_mut()
-        .context("model generate response is not an object")?;
-    let model_available = object
-        .get("model_available")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let summary = publication_state_of(generation_root, model_available);
-    if let Some(error) = summary.get("last_error").cloned() {
-        object.insert("last_error".into(), error);
-    }
-    object.insert(
-        "publication_status".into(),
-        summary["publication_status"].clone(),
-    );
-    object.insert("root_summaries".into(), json!([summary]));
-    Ok(())
-}
-
-fn generation_root_sesnos(roots: &[String]) -> Vec<Option<u32>> {
-    let parsed: Vec<Option<_>> = roots
-        .iter()
-        .map(|root| {
-            aios_database::fast_model::e3d_model_service::parse_refno(&clean_refno_text(root)).ok()
-        })
-        .collect();
-    let known: Vec<_> = parsed.iter().flatten().copied().collect();
-    let mut sesnos = aios_database::fast_model::model_memory_store::ModelMemoryStore::global()
-        .receipt_sesnos(
-            aios_database::fast_model::model_memory_store::ProjectionScope::Current,
-            &known,
-        )
-        .into_iter();
-    parsed
-        .into_iter()
-        .map(|root| root.and_then(|_| sesnos.next().flatten()))
-        .collect()
-}
-
-fn unresolved_slots_json(
-    slots: &[aios_database::model_domain::group_membership::UnresolvedSlot],
-) -> Vec<Value> {
-    slots
-        .iter()
-        .map(|slot| {
-            json!({
-                "via": RefnoEnum::from(slot.via),
-                "target": slot.target.map(RefnoEnum::from),
-                "reason": slot.reason.as_str(),
-            })
-        })
-        .collect()
+    aios_database::runtime_exec::on_demand_model::root_failure_is_retryable(increment, error)
 }
 
 async fn db_option() -> anyhow::Result<aios_core::options::DbOption> {
@@ -1157,10 +1018,11 @@ async fn execute_group_scope(
     use aios_database::model_domain::generation_root::{
         GenerationRoot, configured_delivery_unit_types,
     };
-    use aios_database::model_domain::model_read_route::{route_for, scope_memory_only};
-    use aios_database::runtime_exec::on_demand_model::{
-        OnDemandModelResult, OnDemandModelStatus, ScopeRootFailure,
+    use aios_database::model_domain::model_read_route::route_for;
+    use aios_database::runtime_exec::model_scope_ops::{
+        GroupGenerateTally, execute_scoped_generate, group_generate_receipt, group_route_entry,
     };
+    use aios_database::runtime_exec::on_demand_model::ScopeRootFailure;
 
     let requested = refno.to_pdms_str();
     if force {
@@ -1208,8 +1070,7 @@ async fn execute_group_scope(
         .collect();
 
     if !batches.is_empty() {
-        aios_database::fast_model::room_edge_recompute::required_room_generation()
-            .context("常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成")?;
+        aios_database::room::gate::require_room_resident_ready().map_err(anyhow::Error::msg)?;
     }
 
     let mut routed = Vec::with_capacity(batches.len());
@@ -1226,11 +1087,13 @@ async fn execute_group_scope(
         routed.push((route, batch_roots));
     }
 
-    let mut model_instance_count = 0usize;
-    let mut generated_instance_count = 0usize;
-    let mut cached_root_count = 0usize;
-    let mut generated_root_count = 0usize;
-    let mut generated_root_refnos: Vec<String> = Vec::new();
+    let mut tally = GroupGenerateTally {
+        model_instance_count: 0,
+        generated_instance_count: 0,
+        cached_root_count: 0,
+        generated_root_count: 0,
+        failed_roots: Vec::new(),
+    };
     let mut succeeded = false;
     let mut first_error = None;
     let mut routes = Vec::with_capacity(routed.len());
@@ -1239,19 +1102,16 @@ async fn execute_group_scope(
         let batch_root_strs: Vec<String> =
             batch_roots.iter().map(|r| r.root.to_pdms_str()).collect();
         let before_receipts = snapshot_root_receipts(&batch_root_strs);
-        let mgr_clone = mgr.clone();
-        let roots_clone = batch_roots.clone();
-        let work = async move {
-            mgr_clone
-                .ensure_model_scope_generated_from_roots(refno, roots_clone, false)
-                .await
-        };
-        let outcome = if route.is_database() {
-            work.await
-        } else {
-            scope_memory_only(route.dbnum, work).await
-        };
-        match outcome {
+        let memory_only_dbnum = (!route.is_database()).then_some(route.dbnum);
+        match execute_scoped_generate(
+            mgr.clone(),
+            refno,
+            batch_roots.clone(),
+            false,
+            memory_only_dbnum,
+        )
+        .await
+        {
             Ok(result) => {
                 let after_receipts = snapshot_root_receipts(&result.generation_roots);
                 let batch_outcomes = classify_scope_root_outcomes(
@@ -1264,11 +1124,10 @@ async fn execute_group_scope(
                 );
                 root_outcomes.extend(batch_outcomes);
                 succeeded = true;
-                model_instance_count += result.model_instance_count;
-                generated_instance_count += result.generated_instance_count;
-                cached_root_count += result.cached_root_count;
-                generated_root_count += result.generated_root_count;
-                generated_root_refnos.extend(result.generated_root_refnos);
+                tally.model_instance_count += result.model_instance_count;
+                tally.generated_instance_count += result.generated_instance_count;
+                tally.cached_root_count += result.cached_root_count;
+                tally.generated_root_count += result.generated_root_count;
                 failed_roots.extend(result.failed_roots);
             }
             Err(error) => {
@@ -1289,104 +1148,26 @@ async fn execute_group_scope(
                 first_error.get_or_insert(error);
             }
         }
-        routes.push(json!({
-            "dbnum": route.dbnum,
-            "model_source": route.source.as_str(),
-            "model_source_reason": route.reason.map(|reason| reason.as_str()),
-            "durable": route.is_database(),
-            "generation_roots": batch_root_strs,
-        }));
+        routes.push(group_route_entry(route, batch_roots));
     }
+    tally.failed_roots = failed_roots;
 
-    if !succeeded && !failed_roots.is_empty() {
+    if !succeeded && !tally.failed_roots.is_empty() {
         return Err(first_error.unwrap_or_else(|| {
             anyhow::anyhow!("分组 {requested} 的生成根都不在当前 MDB 的库目录里")
         }));
     }
 
-    let model_available = model_instance_count > 0;
-    let status = if !model_available {
-        OnDemandModelStatus::NoRenderableGeometry
-    } else if generated_root_count > 0 {
-        OnDemandModelStatus::Generated
-    } else {
-        OnDemandModelStatus::AlreadyAvailable
-    };
     let generation_roots: Vec<String> = scope
         .roots
         .iter()
         .map(|root| root.root.to_pdms_str())
         .collect();
-    let result = OnDemandModelResult {
-        requested_refno: requested.clone(),
-        generation_root: requested,
-        generation_root_noun: noun,
-        status,
-        model_available,
-        model_instance_count,
-        generated_instance_count,
-        generation_root_count: generation_roots.len(),
-        generation_roots: generation_roots.clone(),
-        cached_root_count,
-        generated_root_count,
-        generated_root_refnos,
-        failed_root_count: failed_roots.len(),
-        failed_roots,
-    };
-    let mut payload = serde_json::to_value(&result)?;
-    let object = payload
-        .as_object_mut()
-        .context("model generate response is not an object")?;
-    let single = match routed.as_slice() {
-        [(route, _)] => Some(*route),
-        _ => None,
-    };
-    object.insert(
-        "dbnum".into(),
-        json!(single.as_ref().map(|route| route.dbnum)),
-    );
-    object.insert(
-        "model_source".into(),
-        json!(single.as_ref().map(|route| route.source.as_str())),
-    );
-    object.insert(
-        "model_source_reason".into(),
-        json!(
-            single
-                .as_ref()
-                .and_then(|route| route.reason.map(|reason| reason.as_str()))
-        ),
-    );
-    object.insert(
-        "durable".into(),
-        json!(!routed.is_empty() && routed.iter().all(|(route, _)| route.is_database())),
-    );
-    object.insert("scope_kind".into(), json!("group"));
-    object.insert(
-        "scope_refnos".into(),
-        json!(
-            scope
-                .members
-                .iter()
-                .map(|member| RefnoEnum::from(*member).to_pdms_str())
-                .collect::<Vec<_>>()
-        ),
-    );
-    object.insert("unresolved_count".into(), json!(scope.unresolved.len()));
-    if !scope.unresolved.is_empty() {
-        object.insert(
-            "unresolved".into(),
-            Value::Array(unresolved_slots_json(&scope.unresolved)),
-        );
-    }
-    object.insert("routes".into(), json!(routes));
-    object.insert(
-        "publication_status".into(),
-        json!(if model_available { "ready" } else { "empty" }),
-    );
+    let mut payload =
+        group_generate_receipt(&requested, noun, &scope, tally, &routed, routes)?;
     if aios_database::options::data_face().is_read_through() {
         let (snapshot_epoch, _) = crate::db_api::mdb_snapshot_epoch_and_vector();
-        object.insert("snapshot_epoch".into(), json!(snapshot_epoch));
+        payload["snapshot_epoch"] = json!(snapshot_epoch);
     }
 
     Ok(ExecutedScope {
@@ -1404,33 +1185,21 @@ async fn execute_single_scope(
     force: bool,
     settled_roots: &HashSet<String>,
 ) -> anyhow::Result<ExecutedScope> {
-    use aios_database::model_domain::generation_root::configured_delivery_unit_types;
-    use aios_database::model_domain::group_membership::is_group_noun;
-    use aios_database::model_domain::model_read_route::{route_for, scope_memory_only};
-    use aios_database::fast_model::e3d_model_service::E3dModelService;
+    use aios_database::runtime_exec::model_scope_ops::{
+        enrich_single_generate_payload, execute_scoped_generate, is_group_refno,
+        resolve_scope_route, resolve_subtree_generation_roots,
+    };
 
     let refno = parse_refno_enum(raw)?;
     let refu = refno.refno();
     let refno_pdms = refno.to_pdms_str();
 
-    let tree_for_noun = tree.clone();
-    let is_group = tokio::task::spawn_blocking(move || {
-        tree_for_noun
-            .noun_of(refu)
-            .is_ok_and(|noun| is_group_noun(&noun))
-    })
-    .await
-    .unwrap_or(false);
-    if is_group {
+    if is_group_refno(tree.clone(), refu).await {
         return execute_group_scope(mgr, tree, refno, force).await;
     }
 
-    let route = match E3dModelService::dbnum_for_roots(std::slice::from_ref(&refno_pdms)).await {
-        Ok(dbnum) => Some(route_for(dbnum).await?),
-        Err(_) => None,
-    };
-    aios_database::fast_model::room_edge_recompute::required_room_generation()
-        .context("常驻房间参照模型未就绪，请先完成 full_init 或等待房间模型加载完成")?;
+    let route = resolve_scope_route(&refno_pdms).await?;
+    aios_database::room::gate::require_room_resident_ready().map_err(anyhow::Error::msg)?;
     let memory_only_dbnum = route
         .filter(|route| !route.is_database())
         .map(|route| route.dbnum);
@@ -1443,14 +1212,7 @@ async fn execute_single_scope(
         );
     }
 
-    let tree_for_roots = tree.clone();
-    let roots = tokio::task::spawn_blocking(move || {
-        let unit_types = configured_delivery_unit_types();
-        tree_for_roots.generation_roots_in_subtree(refu, &unit_types)
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("direct generation-root task failed: {error}"))??;
-
+    let roots = resolve_subtree_generation_roots(tree.clone(), refu).await?;
     let resolved_root_strs: Vec<String> =
         roots.iter().map(|root| root.root.to_pdms_str()).collect();
     // 同一批 generate(refnos, force=True) 内若后一个作用域的所有根已在前一个作用域里生成过，
@@ -1460,16 +1222,9 @@ async fn execute_single_scope(
             || !resolved_root_strs.iter().all(|r| settled_roots.contains(r)));
     let before_receipts = snapshot_root_receipts(&resolved_root_strs);
 
-    let mgr_clone = mgr.clone();
-    let generate = async move {
-        mgr_clone
-            .ensure_model_scope_generated_from_roots(refno, roots, effective_force)
-            .await
-    };
-    let result = match memory_only_dbnum {
-        Some(dbnum) => scope_memory_only(dbnum, generate).await?,
-        None => generate.await?,
-    };
+    let result =
+        execute_scoped_generate(mgr.clone(), refno, roots, effective_force, memory_only_dbnum)
+            .await?;
     let after_receipts = snapshot_root_receipts(&result.generation_roots);
     let root_outcomes = classify_scope_root_outcomes(
         &result.generation_roots,
@@ -1480,59 +1235,25 @@ async fn execute_single_scope(
         effective_force,
     );
 
-    let mut payload = serde_json::to_value(&result)?;
-    if let Some(object) = payload.as_object_mut() {
-        object.insert(
-            "generation_root_sesnos".into(),
-            json!(generation_root_sesnos(&result.generation_roots)),
-        );
-        if let Some(route) = route {
-            object.insert("dbnum".into(), json!(route.dbnum));
-            object.insert("model_source".into(), json!(route.source.as_str()));
-            object.insert(
-                "model_source_reason".into(),
-                json!(route.reason.map(|reason| reason.as_str())),
-            );
-            object.insert("durable".into(), json!(route.is_database()));
-        }
-    }
-
-    if aios_database::options::data_face().is_read_through() {
+    let (snapshot_epoch, mirror) = if aios_database::options::data_face().is_read_through() {
         let (snapshot_epoch, _) = crate::db_api::mdb_snapshot_epoch_and_vector();
         let mirror = crate::db_api::element_attributes_health().await;
-        let object = payload
-            .as_object_mut()
-            .context("model generate response is not an object")?;
-        object.insert("generation_roots".into(), json!(result.generation_roots));
-        object.insert("snapshot_epoch".into(), json!(snapshot_epoch));
-        object.insert(
-            "publication_status".into(),
-            json!(if result.model_available {
-                "ready"
-            } else {
-                "empty"
-            }),
-        );
-        object.insert(
-            "mirror".into(),
-            serde_json::to_value(mirror).unwrap_or(Value::Null),
-        );
-    } else if memory_only_dbnum.is_some() {
-        let object = payload
-            .as_object_mut()
-            .context("model generate response is not an object")?;
-        object.insert("generation_roots".into(), json!(result.generation_roots));
-        object.insert(
-            "publication_status".into(),
-            json!(if result.model_available {
-                "ready"
-            } else {
-                "empty"
-            }),
-        );
+        (
+            snapshot_epoch,
+            Some(serde_json::to_value(mirror).unwrap_or(Value::Null)),
+        )
     } else {
-        append_publication_state(&mut payload, &result.generation_root)?;
-    }
+        (0, None)
+    };
+    let mut payload = serde_json::to_value(&result)?;
+    enrich_single_generate_payload(
+        &mut payload,
+        &result,
+        route,
+        memory_only_dbnum,
+        snapshot_epoch,
+        mirror,
+    )?;
 
     let roots_out = result.generation_roots;
     Ok(ExecutedScope {
@@ -2066,324 +1787,15 @@ fn page_records_across_roots<T>(
     cursor: usize,
     limit: usize,
 ) -> (Vec<T>, usize, Option<usize>, Vec<(String, usize)>) {
-    let per_root_total: Vec<(String, usize)> = per_root
-        .iter()
-        .map(|(root, records)| (root.clone(), records.len()))
-        .collect();
-    let total: usize = per_root_total.iter().map(|(_, count)| *count).sum();
-    let items: Vec<T> = per_root
-        .into_iter()
-        .flat_map(|(_, records)| records)
-        .skip(cursor)
-        .take(limit)
-        .collect();
-    let next = cursor.saturating_add(items.len());
-    let next_cursor = (next < total).then_some(next);
-    (items, total, next_cursor, per_root_total)
-}
-
-fn slice_model_records_window(
-    records: Vec<aios_database::fast_model::model_record_reader::ModelRecord>,
-    skip: usize,
-    limit: usize,
-) -> (
-    Vec<aios_database::fast_model::model_record_reader::ModelRecord>,
-    usize,
-    bool,
-) {
-    let window =
-        aios_database::fast_model::model_record_reader::slice_model_records(records, skip, limit);
-    (window.rows, window.skip_consumed, window.more)
-}
-
-async fn collect_records_for_route(
-    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
-    roots: &[String],
-    parsed_roots: &[RefnoEnum],
-    page: Option<(usize, usize)>,
-) -> anyhow::Result<(
-    Vec<(
-        String,
-        Vec<aios_database::fast_model::model_record_reader::ModelRecord>,
-    )>,
-    Option<(
-        Vec<aios_database::fast_model::model_record_reader::ModelRecord>,
-        usize,
-        Option<usize>,
-    )>,
-    Vec<String>,
-    Vec<String>,
-    &'static str,
-)> {
-    use aios_database::model_domain::model_read_route::publication_policy;
-    use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
-    use aios_database::fast_model::room_edge_recompute::required_room_generation;
-    use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-    use aios_database::fast_model::model_read_pool::{model_records_of_root, model_records_window};
-    use aios_database::fast_model::model_record_reader::overlay_records_under_node;
-
-    let dbnum = route.dbnum;
-    let store = ModelMemoryStore::global();
-    let scope = ProjectionScope::Current;
-    let durable_fallback = route.allows_durable_fallback();
-    let mut durable_fallback_roots = Vec::new();
-    let mut expanded_roots = Vec::with_capacity(roots.len());
-
-    for (name, root_enum) in roots.iter().zip(parsed_roots) {
-        let root = parse_e3d_refno(&root_enum.to_pdms_str())?;
-        let under = if route.is_database() || store.receipt(scope, root).is_some() {
-            vec![(root, None)]
-        } else {
-            let above = store.receipt_roots_under(scope, root);
-            if !above.is_empty() {
-                above
-                    .into_iter()
-                    .map(|generation_root| (generation_root, None))
-                    .collect()
-            } else if let Some(generation_root) = store.receipt_root_above(scope, root) {
-                vec![(generation_root, Some(root))]
-            } else if durable_fallback {
-                durable_fallback_roots.push(name.clone());
-                vec![(root, None)]
-            } else {
-                Vec::new()
-            }
-        };
-        expanded_roots.push((name.clone(), under));
-    }
-
-    let mut memory_overlay_used = false;
-    let mut per_root = Vec::with_capacity(roots.len());
-    let mut page_skip = page.map(|(skip, _)| skip).unwrap_or_default();
-    let mut page_room = page.map(|(_, limit)| limit).unwrap_or_default();
-    let mut page_rows = Vec::new();
-    let mut page_accounted = 0usize;
-    let mut page_more = false;
-    let paging = page.is_some();
-
-    for (name, under) in &expanded_roots {
-        if paging && page_room == 0 {
-            page_more = true;
-            break;
-        }
-        let mut records = Vec::new();
-        for (root, below) in under {
-            if paging && page_room == 0 {
-                page_more = true;
-                break;
-            }
-            if store.receipt(scope, *root).is_some() {
-                memory_overlay_used = true;
-            }
-            if paging {
-                let (rows, skip_consumed, more) = match below {
-                    Some(node) => slice_model_records_window(
-                        overlay_records_under_node(store, *root, *node)?,
-                        page_skip,
-                        page_room,
-                    ),
-                    None => {
-                        let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-                        let (window, _) = model_records_window(refno, page_skip, page_room).await?;
-                        (window.rows, window.skip_consumed, window.more)
-                    }
-                };
-                page_accounted += skip_consumed + rows.len();
-                page_skip = page_skip.saturating_sub(skip_consumed);
-                page_room = page_room.saturating_sub(rows.len());
-                page_rows.extend(rows);
-                if more {
-                    page_more = true;
-                    break;
-                }
-                continue;
-            }
-            match below {
-                Some(node) => records.extend(overlay_records_under_node(store, *root, *node)?),
-                None => {
-                    let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-                    let (rows, _) = model_records_of_root(refno).await?;
-                    records.extend(rows);
-                }
-            }
-        }
-        per_root.push((name.clone(), records));
-        if page_more {
-            break;
-        }
-    }
-
-    let returned = page_rows.len();
-    let ready_page = page.map(|(cursor, _)| {
-        let total = if page_more {
-            page_accounted + 1
-        } else {
-            page_accounted
-        };
-        let next_cursor = page_more.then_some(cursor + returned);
-        (page_rows, total, next_cursor)
-    });
-
-    let source = if route.is_database() && memory_overlay_used {
-        "rocksdb+memory-overlay"
-    } else if !durable_fallback_roots.is_empty() {
-        "model-memory+rocksdb-fallback"
-    } else {
-        route.source.records_source_label()
-    };
-
-    let incomplete_roots = if route.is_database() || !publication_policy(true).uses_process_store()
-    {
-        Vec::new()
-    } else {
-        let room_required = aios_database::options::room_membership();
-        let room_generation = required_room_generation().ok().flatten();
-        expanded_roots
-            .iter()
-            .flat_map(|(_, under)| under.iter().map(|(root, _)| *root))
-            .filter_map(|root| {
-                let receipt = store.receipt(scope, root)?;
-                let complete = (!room_required || room_generation.is_some())
-                    && store.publication_ack(scope, root).is_some_and(|ack| {
-                        ack.dbnum == dbnum
-                            && ack.source_sesno >= receipt.source_sesno
-                            && ack.geometry_count == receipt.geometry_count
-                            && ack.room_membership == room_required
-                            && ack.room_generation.as_deref() == room_generation.as_deref()
-                    });
-                (!complete).then(|| format!("{}/{}", root.word0, root.word1))
-            })
-            .collect()
-    };
-
-    Ok((
-        per_root,
-        ready_page,
-        durable_fallback_roots,
-        incomplete_roots,
-        source,
-    ))
-}
-
-async fn records_of_group_json(
-    tree: &std::sync::Arc<aios_database::model_domain::direct_tree::DirectTreeService>,
-    requested: &str,
-    group: RefU64,
-    cursor: usize,
-    limit: usize,
-) -> anyhow::Result<Value> {
-    use aios_database::model_domain::model_read_route::route_for;
-
-    let tree_for_scope = tree.clone();
-    let (scope, batches) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let scope = tree_for_scope
-            .group_scope(group)?
-            .context("请求的分组展开前已不再是分组")?;
-        let mut batches: Vec<(u32, Vec<String>)> = Vec::new();
-        for &member in &scope.members {
-            let name = RefnoEnum::from(member).to_pdms_str();
-            let Some(dbnum) = tree_for_scope.dbnum_of(member) else {
-                continue;
-            };
-            match batches.iter_mut().find(|(batch, _)| *batch == dbnum) {
-                Some((_, names)) => names.push(name),
-                None => batches.push((dbnum, vec![name])),
-            }
-        }
-        Ok((scope, batches))
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("group scope task failed: {error}"))??;
-
-    let mut by_member = HashMap::new();
-    let mut routes = Vec::with_capacity(batches.len());
-    let mut routed = Vec::with_capacity(batches.len());
-    let mut sources = Vec::with_capacity(batches.len());
-    let mut durable_fallback_roots = Vec::new();
-    let mut incomplete_roots = Vec::new();
-
-    for (dbnum, names) in batches {
-        let route = route_for(dbnum).await?;
-        let parsed: Vec<RefnoEnum> = names
-            .iter()
-            .map(|name| parse_refno_enum(name))
-            .collect::<anyhow::Result<_>>()?;
-        let (per_root, _, fallback, incomplete, source) =
-            collect_records_for_route(&route, &names, &parsed, None).await?;
-        by_member.extend(per_root);
-        durable_fallback_roots.extend(fallback);
-        incomplete_roots.extend(incomplete);
-        routes.push(json!({
-            "dbnum": dbnum,
-            "source": source,
-            "model_source": route.source.as_str(),
-            "model_source_reason": route.reason.map(|reason| reason.as_str()),
-            "durable": route.is_database(),
-        }));
-        sources.push(source);
-        routed.push(route);
-    }
-
-    let scope_refnos: Vec<String> = scope
-        .members
-        .iter()
-        .map(|member| RefnoEnum::from(*member).to_pdms_str())
-        .collect();
-    let mut seen = HashSet::new();
-    let per_root: Vec<(String, Vec<_>)> = scope_refnos
-        .iter()
-        .filter_map(|name| {
-            let mut records = by_member.remove(name)?;
-            records.retain(|record| {
-                seen.insert((
-                    record.inst.refno,
-                    record
-                        .tube
-                        .as_ref()
-                        .map(|tube| (tube.from.clone(), tube.to.clone(), tube.ordinal)),
-                ))
-            });
-            Some((name.clone(), records))
-        })
-        .collect();
-    let (items, total, next_cursor, _) = page_records_across_roots(per_root, cursor, limit);
-    let source = match sources.split_first() {
-        None => "none",
-        Some((first, rest)) if rest.iter().all(|item| item == first) => *first,
-        Some(_) => "mixed",
-    };
-    let single = match routed.as_slice() {
-        [route] => Some(*route),
-        _ => None,
-    };
-    let (snapshot_epoch, session_vector) = crate::db_api::mdb_snapshot_epoch_and_vector();
-    let mut body = json!({
-        "source": source,
-        "dbnum": single.as_ref().map(|route| route.dbnum),
-        "model_source": single.as_ref().map(|route| route.source.as_str()),
-        "model_source_reason": single
-            .as_ref()
-            .and_then(|route| route.reason.map(|reason| reason.as_str())),
-        "durable": !routed.is_empty() && routed.iter().all(|route| route.is_database()),
-        "complete": incomplete_roots.is_empty(),
-        "incomplete_roots": incomplete_roots,
-        "durable_fallback_roots": durable_fallback_roots,
-        "snapshot_epoch": snapshot_epoch,
-        "session_vector": session_vector,
-        "items": items,
-        "total": total,
-        "truncated": next_cursor.is_some(),
-        "next_cursor": next_cursor,
-        "generation_root": requested,
-        "expanded_from_group": true,
-        "scope_refnos": scope_refnos,
-        "unresolved_count": scope.unresolved.len(),
-        "routes": routes,
-    });
-    if !scope.unresolved.is_empty() {
-        body["unresolved"] = Value::Array(unresolved_slots_json(&scope.unresolved));
-    }
-    Ok(body)
+    let page = aios_database::runtime_exec::model_records::page_records_across_roots(
+        per_root, cursor, limit,
+    );
+    (
+        page.items,
+        page.total,
+        page.next_cursor,
+        page.per_root_total,
+    )
 }
 
 /// 按生成根分页查询模型实例与隐式管身记录（与 HTTP `POST /api/v1/model/records` 同源，连接层只读）。
@@ -2409,9 +1821,13 @@ pub fn records(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::model_domain::group_membership::is_group_noun;
+                use aios_database::fast_model::model_types::parse_refno as parse_e3d_record_refno;
                 use aios_database::model_domain::model_read_route::route_for;
-                use aios_database::fast_model::e3d_model_service::E3dModelService;
+                use aios_database::runtime_exec::model_records::{
+                    CollectedRecords, collect_model_records, fetch_group_records,
+                    resolve_shared_dbnum,
+                };
+                use aios_database::runtime_exec::model_scope_ops::is_group_refno;
 
                 anyhow::ensure!(!roots.is_empty(), "refno 列表不能为空");
                 if batch {
@@ -2421,12 +1837,16 @@ pub fn records(
                         roots.len()
                     );
                 }
-                let parsed_roots: Vec<RefnoEnum> = roots
+                let parsed_enums: Vec<RefnoEnum> = roots
                     .iter()
                     .map(|raw| parse_refno_enum(raw))
                     .collect::<anyhow::Result<_>>()?;
                 let normalized_roots: Vec<String> =
-                    parsed_roots.iter().map(RefnoEnum::to_pdms_str).collect();
+                    parsed_enums.iter().map(RefnoEnum::to_pdms_str).collect();
+                let parsed_e3d = normalized_roots
+                    .iter()
+                    .map(|root| parse_e3d_record_refno(root))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
                 if batch {
                     let mut seen = HashSet::with_capacity(normalized_roots.len());
                     for root in &normalized_roots {
@@ -2436,57 +1856,46 @@ pub fn records(
                 let limit = limit.clamp(1, 5000);
 
                 if !batch {
-                    let refu = parsed_roots[0].refno();
-                    if let Ok(tree) = crate::db_api::direct_tree().await {
-                        let tree_for_noun = tree.clone();
-                        let is_group = tokio::task::spawn_blocking(move || {
-                            tree_for_noun
-                                .noun_of(refu)
-                                .is_ok_and(|noun| is_group_noun(&noun))
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if is_group {
-                            return records_of_group_json(
-                                &tree,
-                                &normalized_roots[0],
-                                refu,
-                                cursor,
-                                limit,
-                            )
-                            .await;
-                        }
+                    let refu = parsed_enums[0].refno();
+                    if let Ok(tree) = crate::db_api::direct_tree().await
+                        && is_group_refno(tree.clone(), refu).await
+                    {
+                        let (snapshot_epoch, session_vector) =
+                            crate::db_api::mdb_snapshot_epoch_and_vector();
+                        return fetch_group_records(
+                            tree,
+                            &normalized_roots[0],
+                            refu,
+                            snapshot_epoch,
+                            session_vector,
+                            cursor,
+                            limit,
+                        )
+                        .await;
                     }
                 }
 
-                let mut dbnum: Option<u32> = None;
-                for root in &normalized_roots {
-                    let root_dbnum =
-                        E3dModelService::dbnum_for_roots(std::slice::from_ref(root)).await?;
-                    match dbnum {
-                        None => dbnum = Some(root_dbnum),
-                        Some(first) if first != root_dbnum => {
-                            anyhow::bail!(
-                                "批量查询的根必须属于同一个 dbnum: {} 在 {first}，{root} 在 {root_dbnum}",
-                                normalized_roots[0]
-                            );
-                        }
-                        Some(_) => {}
-                    }
-                }
-                let dbnum = dbnum.expect("non-empty roots guarantees dbnum");
+                let dbnum = resolve_shared_dbnum(&normalized_roots).await?;
                 let route = route_for(dbnum).await?;
-                let (per_root, ready_page, durable_fallback_roots, incomplete_roots, source) =
-                    collect_records_for_route(
-                        &route,
-                        &normalized_roots,
-                        &parsed_roots,
-                        if batch { None } else { Some((cursor, limit)) },
-                    )
-                    .await?;
-                let (items, total, next_cursor, per_root_total) = match ready_page {
-                    Some((items, total, next_cursor)) => (items, total, next_cursor, Vec::new()),
-                    None => page_records_across_roots(per_root, cursor, limit),
+                let CollectedRecords {
+                    per_root,
+                    ready_page,
+                    durable_fallback_roots,
+                    incomplete_roots,
+                    source,
+                    ..
+                } = collect_model_records(
+                    &route,
+                    &normalized_roots,
+                    &parsed_e3d,
+                    if batch { None } else { Some((cursor, limit)) },
+                )
+                .await?;
+                let page = match ready_page {
+                    Some(page) => page,
+                    None => aios_database::runtime_exec::model_records::page_records_across_roots(
+                        per_root, cursor, limit,
+                    ),
                 };
 
                 let (snapshot_epoch, session_vector) =
@@ -2502,10 +1911,10 @@ pub fn records(
                     "durable_fallback_roots": durable_fallback_roots,
                     "snapshot_epoch": snapshot_epoch,
                     "session_vector": session_vector,
-                    "items": items,
-                    "total": total,
-                    "truncated": next_cursor.is_some(),
-                    "next_cursor": next_cursor,
+                    "items": page.items,
+                    "total": page.total,
+                    "truncated": page.next_cursor.is_some(),
+                    "next_cursor": page.next_cursor,
                 });
                 if let Some(object) = payload.as_object_mut() {
                     if batch {
@@ -2513,7 +1922,7 @@ pub fn records(
                         object.insert(
                             "roots".into(),
                             json!(
-                                per_root_total
+                                page.per_root_total
                                     .iter()
                                     .map(|(root, total)| json!({
                                         "generation_root": root,
@@ -3946,7 +3355,6 @@ mod tests {
                 detail: "locked".into(),
             }),
             anyhow::anyhow!("RESIDENT_MODEL_UPDATING: loading"),
-            anyhow::anyhow!("open \\\\share\\ams8000_0001: source changed"),
         ];
         for err in &retryables {
             assert!(

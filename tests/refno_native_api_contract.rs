@@ -148,9 +148,23 @@ fn model_generate_base_shape_and_route_enrichment_are_frozen() {
             "status",
         ])
     );
-    let generate = source_section(HANDLERS, "pub async fn model_generate(", "async fn append_publication_state(");
+    let generate = source_section(
+        HANDLERS,
+        "pub async fn model_generate(",
+        "pub(crate) async fn requested_is_group(",
+    );
+    assert!(
+        generate.contains("enrich_single_generate_payload("),
+        "model_generate 应统一通过 model_scope_ops::enrich_single_generate_payload 填充回执字段"
+    );
+    let scope_ops = include_str!("../src/runtime_exec/model_scope_ops.rs");
+    let enrich = source_section(
+        scope_ops,
+        "pub fn enrich_single_generate_payload(",
+        "#[cfg(test)]",
+    );
     assert_json_keys_are_rendered(
-        generate,
+        enrich,
         &[
             "dbnum",
             "model_source",

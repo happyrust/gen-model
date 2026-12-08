@@ -1608,18 +1608,31 @@ mod tests {
         let http = handlers
             .split_once("pub async fn model_generate(")
             .expect("http generate").1;
-        let http = &http[..http.find("\npub async fn ").expect("next handler")];
+        let http = &http[..http
+            .find("\npub(crate) async fn requested_is_group(")
+            .expect("next fn")];
         assert!(
             !http.contains("refresh_room_reference_before_task"),
             "缓存命中的 HTTP 入口不再先刷新房间参照"
         );
         assert!(
-            http.contains("flush_newly_generated_roots(&result.generated_root_refnos)"),
-            "只刷本次实际生成的根"
+            http.contains("execute_scoped_generate("),
+            "HTTP 入口统一走 execute_scoped_generate 冲刷实产根"
         );
         assert!(
             !http.contains("flush_roots("),
             "HTTP 入口不直接把 generation_roots 整表送去刷盘"
+        );
+        let scope_ops = include_str!("model_scope_ops.rs");
+        let scoped = scope_ops
+            .split_once("pub async fn execute_scoped_generate(")
+            .expect("execute_scoped_generate").1;
+        let scoped = &scoped[..scoped
+            .find("\npub struct GroupGenerateTally")
+            .expect("next item")];
+        assert!(
+            scoped.contains("flush_newly_generated_roots(&result.generated_root_refnos)"),
+            "只刷本次实际生成的根"
         );
         let identity = source
             .split_once("async fn generation_source_identity(")

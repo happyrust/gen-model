@@ -765,23 +765,7 @@ pub(crate) async fn tree_children_resolved(
     resolved_children_body(parent, &layer, |refno| service.dbnum_of(refno)).map(Json)
 }
 
-/// 坏槽明细的线上形状：每项 `{ via, target, reason }`。
-/// 2. `reason` 走 `UnresolvedReason::as_str()`。该枚举**没有** `Serialize`/`Display`
-///    （`group_membership.rs:71-119` 只有 `Debug, Clone, Copy, PartialEq, Eq`），`as_str()` 是
-pub(crate) fn unresolved_slots_json(
-    slots: &[aios_database::model_domain::group_membership::UnresolvedSlot],
-) -> Vec<Value> {
-    slots
-        .iter()
-        .map(|slot| {
-            json!({
-                "via": RefnoEnum::from(slot.via),
-                "target": slot.target.map(RefnoEnum::from),
-                "reason": slot.reason.as_str(),
-            })
-        })
-        .collect()
-}
+pub(crate) use aios_database::runtime_exec::model_records::unresolved_slots_json;
 
 /// [`tree_children_resolved`] 的回执本体。与取数分开，分组契约的响应快照（`tests/fixtures/group-contract/`）
 pub(crate) fn resolved_children_body(

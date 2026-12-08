@@ -31,7 +31,8 @@ pub mod task_end;
 pub(crate) mod task_effects;
 
 pub mod manual_update;
-
+pub mod model_records;
+pub mod model_scope_ops;
 pub mod on_demand_model;
 
 /// 节点缺数据时、经人确认后带出所属库整库入库（Spec 041，ADR-103）：判定「库里有没有这个节点的数据」

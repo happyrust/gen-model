@@ -602,6 +602,14 @@ def check_sealed_seams() -> None:
                 "fast_model::room_",
             ),
         ),
+        (
+            REPO_ROOT / "python/src/exec_api.rs",
+            (
+                "fn collect_records_for_route(",
+                "fn publication_state_of(",
+                "fn unresolved_slots_json(",
+            ),
+        ),
     )
     for fp, needles in guards:
         if not fp.is_file():

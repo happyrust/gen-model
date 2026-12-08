@@ -1,8 +1,7 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Context;
+use aios_core::pdms_types::RefU64;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -1420,39 +1419,13 @@ pub(crate) fn requested_generation_roots(
     }
 }
 
-/// 一页平铺记录：整批 `total`、这一页 `items`、下一页游标、整批逐根条数（每页都带，
-pub(crate) struct RecordsPage<T> {
-    pub items: Vec<T>,
-    pub total: usize,
-    pub next_cursor: Option<usize>,
-    pub per_root_total: Vec<(String, usize)>,
-}
-
-/// 逐根记录按请求里根的顺序平铺；`cursor` 是平铺列表的下标（跨根连续），`limit` 是总条数。
-pub(crate) fn page_records_across_roots<T>(
-    per_root: Vec<(String, Vec<T>)>,
-    cursor: usize,
-    limit: usize,
-) -> RecordsPage<T> {
-    let per_root_total = per_root
-        .iter()
-        .map(|(root, records)| (root.clone(), records.len()))
-        .collect::<Vec<_>>();
-    let total = per_root_total.iter().map(|(_, count)| count).sum::<usize>();
-    let items = per_root
-        .into_iter()
-        .flat_map(|(_, records)| records)
-        .skip(cursor)
-        .take(limit)
-        .collect::<Vec<T>>();
-    let next = cursor.saturating_add(items.len());
-    RecordsPage {
-        items,
-        total,
-        next_cursor: (next < total).then_some(next),
-        per_root_total,
-    }
-}
+use aios_database::runtime_exec::model_records::{CollectedRecords, collect_model_records};
+pub(crate) use aios_database::runtime_exec::model_records::page_records_across_roots;
+#[cfg(test)]
+pub(crate) use aios_database::runtime_exec::model_records::{
+    GroupRecordsFetch, RecordRead, expand_requested_roots, group_records_body,
+    group_records_route, records_source_label,
+};
 
 /// `/model/records` 响应上的 `Server-Timing` 头（A6，2026-11-10；spec §4.5.2）：`read` = 取记录那一段（读库或读投影，
 /// （含在 `read` 里）。分组请求逐库取数、不报这一格（`reads` 传 `None`）。
@@ -1495,7 +1468,7 @@ pub async fn model_records(
     let parsed_roots = roots
         .iter()
         .map(|root| {
-            aios_database::fast_model::e3d_model_service::parse_refno(root)
+            aios_database::fast_model::model_types::parse_refno(root)
                 .map_err(|error| ApiError::bad_request(format!("{error:#}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1519,27 +1492,9 @@ pub async fn model_records(
                 });
         }
     }
-    // 取数源按**根所属的库**选（plan 2026-09-06 §8 R3/R4），不按进程介质：库在 rocksdb 里
-    // 准备好了就读库，没准备好就读进程内投影。一批根必须同库，所以一个响应仍只有一个源；
-    let mut dbnum: Option<u32> = None;
-    for root in &roots {
-        let root_dbnum = aios_database::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
-            std::slice::from_ref(root),
-        )
+    let dbnum = aios_database::runtime_exec::model_records::resolve_shared_dbnum(&roots)
         .await
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-        match dbnum {
-            None => dbnum = Some(root_dbnum),
-            Some(first) if first != root_dbnum => {
-                return Err(ApiError::bad_request(format!(
-                    "generation_roots must belong to one dbnum: {} is in dbnum {first} but {root} is in dbnum {root_dbnum}",
-                    roots[0]
-                )));
-            }
-            Some(_) => {}
-        }
-    }
-    let dbnum = dbnum.expect("requested_generation_roots guarantees at least one root");
     let route = aios_database::model_domain::model_read_route::route_for(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
@@ -1558,7 +1513,8 @@ pub async fn model_records(
         // 单根显示按页读：每一页只向后多读一页，不再为了切出第 N 页把整根重读一遍。
         if batch { None } else { Some((cursor, limit)) },
     )
-    .await?;
+    .await
+    .map_err(ApiError::from_domain)?;
     let read = read_started.elapsed();
     let page = match ready_page {
         Some(page) => page,
@@ -1612,312 +1568,6 @@ pub async fn model_records(
     ))
 }
 
-/// `/model/records` 一批同库根的取数结果（[`collect_model_records`]）。
-pub(crate) struct CollectedRecords {
-    per_root: Vec<(
-        String,
-        Vec<aios_database::fast_model::model_record_reader::ModelRecord>,
-    )>,
-    /// 单根按页读取时，行已经按 cursor/limit 切好。`None` 表示 `per_root` 是全量。
-    ready_page: Option<RecordsPage<aios_database::fast_model::model_record_reader::ModelRecord>>,
-    durable_fallback_roots: Vec<String>,
-    incomplete_roots: Vec<String>,
-    source: &'static str,
-    /// 这批读库走的是哪条连接、等读连接等了多久（`Server-Timing` 的 `conn` 那一格）。
-    db_reads: aios_database::fast_model::model_read_pool::ReadTally,
-}
-
-/// 按 `route` 取一批同属 `route.dbnum` 的根的记录：每个请求根先按祖先展成要读的生成根、逐根读出，
-/// 并给出这批的来源标签与没发布完的根。单根 / 多根批量请求整批走一次，分组请求按成员所属的库每库一次。
-pub(crate) async fn collect_model_records(
-    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
-    roots: &[String],
-    parsed_roots: &[e3d_io::refno::RefNo],
-    page: Option<(usize, usize)>,
-) -> Result<CollectedRecords, ApiError> {
-    let dbnum = route.dbnum;
-    let store = aios_database::fast_model::model_memory_store::ModelMemoryStore::global();
-    let scope = aios_database::fast_model::model_memory_store::ProjectionScope::Current;
-    // 请求里的根按**祖先**理解（ADR-086 D1），与库路由 `durable_scope_reads` 的 `anc CONTAINS` 同口径。库路由天然如此；
-    // 内存投影路由分三种：节点自己有回执 → 精确根；节点在根之上（ZONE / SITE）→ 展成名下盖过章的生成根逐根取；
-    let (expanded_roots, durable_fallback_roots) = expand_requested_roots(
-        route,
-        roots,
-        parsed_roots,
-        |root| store.receipt(scope, root).is_some(),
-        |root| store.receipt_roots_under(scope, root),
-        |root| store.receipt_root_above(scope, root),
-    );
-    let mut memory_overlay_used = false;
-    let mut db_reads = aios_database::fast_model::model_read_pool::ReadTally::default();
-    let mut per_root: Vec<(
-        String,
-        Vec<aios_database::fast_model::model_record_reader::ModelRecord>,
-    )> = Vec::with_capacity(roots.len());
-    let mut page_skip = 0usize;
-    let mut page_room = 0usize;
-    let mut page_rows = Vec::new();
-    let mut page_accounted = 0usize;
-    let mut page_more = false;
-    if let Some((skip, limit)) = page {
-        page_skip = skip;
-        page_room = limit;
-    }
-    let paging = page.is_some();
-    for (name, pieces) in &expanded_roots {
-        if paging && page_room == 0 {
-            page_more = true;
-            break;
-        }
-        let mut records = Vec::new();
-        for piece in pieces {
-            if paging && page_room == 0 {
-                page_more = true;
-                break;
-            }
-            // Durable reads never hydrate kv-mem.  A resident receipt is a complete
-            // newer root snapshot and shadows the RocksDB root; cold roots continue
-            // to be served directly by RocksDB.
-            if let Some(root) = piece.projection_root() {
-                memory_overlay_used |= store.receipt(scope, root).is_some();
-            }
-            if paging {
-                let (window, read) = load_model_record_window(piece, page_skip, page_room).await?;
-                db_reads.add(read);
-                page_accounted += window.skip_consumed + window.rows.len();
-                page_skip = page_skip.saturating_sub(window.skip_consumed);
-                page_room = page_room.saturating_sub(window.rows.len());
-                let more = window.more;
-                page_rows.extend(window.rows);
-                if more {
-                    page_more = true;
-                    break;
-                }
-                continue;
-            }
-            // 每条记录 = `GeomInstQuery` 原形 + 隐式管身才有的 `tube{ordinal, from, to}`（spec §4.5，方案 B T2）：
-            match piece {
-                RecordRead::UnderNode { root, node } => records.extend(
-                    aios_database::fast_model::model_record_reader::overlay_records_under_node(
-                        store, *root, *node,
-                    )
-                    .map_err(ApiError::from_domain)?,
-                ),
-                RecordRead::Root(root) => {
-                    let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-                    // 冷读优先走只读连接池；池子没开、借不到、读失败都退回共享连接（`model_read_pool`）。
-                    let (rows, read) =
-                        aios_database::fast_model::model_read_pool::model_records_of_root(refno)
-                            .await
-                            .map_err(ApiError::from_domain)?;
-                    db_reads.add(read);
-                    records.extend(rows);
-                }
-                RecordRead::DurableOutside { node, shadowed } => {
-                    let refno = RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1));
-                    let shadowed = aios_database::fast_model::model_record_reader::ShadowedRoots::new(
-                        shadowed.iter().copied(),
-                    );
-                    let (rows, read) =
-                        aios_database::fast_model::model_read_pool::model_records_outside(refno, &shadowed)
-                            .await
-                            .map_err(ApiError::from_domain)?;
-                    db_reads.add(read);
-                    records.extend(rows);
-                }
-            }
-        }
-        per_root.push((name.clone(), records));
-        if page_more {
-            break;
-        }
-    }
-    let returned = page_rows.len();
-    let ready_page = page.map(|(cursor, _limit)| RecordsPage {
-        items: page_rows,
-        total: if page_more {
-            page_accounted + 1
-        } else {
-            page_accounted
-        },
-        next_cursor: page_more.then_some(cursor + returned),
-        per_root_total: Vec::new(),
-    });
-    let source = records_source_label(route, memory_overlay_used, &durable_fallback_roots);
-    let incomplete_roots = if route.is_database()
-        || !aios_database::model_domain::model_read_route::publication_policy(true).uses_process_store()
-    {
-        Vec::new()
-    } else {
-        let room_required = aios_database::options::room_membership();
-        let room_generation =
-            aios_database::fast_model::room_edge_recompute::required_room_generation()
-            .ok()
-            .flatten();
-        // 按展开后的生成根逐根对账：祖先 / 叶子请求下报的是**哪一根**没发布完，不是请求的节点本身。
-        expanded_roots
-            .iter()
-            .flat_map(|(_, pieces)| pieces.iter().filter_map(RecordRead::projection_root))
-            .filter_map(|root| {
-                let receipt = store.receipt(scope, root)?;
-                let complete = (!room_required || room_generation.is_some())
-                    && store.publication_ack(scope, root).is_some_and(|ack| {
-                        ack.dbnum == dbnum
-                            && ack.source_sesno >= receipt.source_sesno
-                            && ack.geometry_count == receipt.geometry_count
-                            && ack.room_membership == room_required
-                            && ack.room_generation.as_deref() == room_generation.as_deref()
-                    });
-                (!complete).then(|| format!("{}/{}", root.word0, root.word1))
-            })
-            .collect::<Vec<_>>()
-    };
-    Ok(CollectedRecords {
-        per_root,
-        ready_page,
-        durable_fallback_roots,
-        incomplete_roots,
-        source,
-        db_reads,
-    })
-}
-
-/// `/model/records` 把一个请求节点展开成的一次读（[`expand_requested_roots`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RecordRead {
-    /// 整根：投影里有回执就读投影，否则冷读库。库路由、精确根、整个回读库都是它。
-    Root(e3d_io::refno::RefNo),
-    /// 投影里 `root` 这一根名下、`node` 以下的记录（节点在一个有回执的根里面）。
-    UnderNode {
-        root: e3d_io::refno::RefNo,
-        node: e3d_io::refno::RefNo,
-    },
-    /// 库上 `node` 名下、不在 `shadowed` 这些根名下的行（GitHub #407）。`shadowed` 是节点名下有回执的根，它们的记录
-    DurableOutside {
-        node: e3d_io::refno::RefNo,
-        shadowed: Vec<e3d_io::refno::RefNo>,
-    },
-}
-
-impl RecordRead {
-    /// 这一次读算在投影的哪一根头上（来源标签、逐根对账用）；只读库的那一种没有。
-    pub(crate) fn projection_root(&self) -> Option<e3d_io::refno::RefNo> {
-        match self {
-            Self::Root(root) | Self::UnderNode { root, .. } => Some(*root),
-            Self::DurableOutside { .. } => None,
-        }
-    }
-}
-
-/// 每个请求节点展成要做的几次读（[`RecordRead`]），连同回读过 durable 的那些请求节点的名字。
-pub(crate) fn expand_requested_roots(
-    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
-    roots: &[String],
-    parsed_roots: &[e3d_io::refno::RefNo],
-    has_receipt: impl Fn(e3d_io::refno::RefNo) -> bool,
-    receipt_roots_under: impl Fn(e3d_io::refno::RefNo) -> Vec<e3d_io::refno::RefNo>,
-    receipt_root_above: impl Fn(e3d_io::refno::RefNo) -> Option<e3d_io::refno::RefNo>,
-) -> (Vec<(String, Vec<RecordRead>)>, Vec<String>) {
-    let durable_fallback = route.allows_durable_fallback();
-    let mut durable_fallback_roots: Vec<String> = Vec::new();
-    let mut expanded_roots = Vec::with_capacity(roots.len());
-    for (name, root) in roots.iter().zip(parsed_roots) {
-        let pieces = if route.is_database() || has_receipt(*root) {
-            vec![RecordRead::Root(*root)]
-        } else if let Some(generation_root) = receipt_root_above(*root) {
-            vec![RecordRead::UnderNode {
-                root: generation_root,
-                node: *root,
-            }]
-        } else {
-            let under = receipt_roots_under(*root);
-            let mut pieces = Vec::with_capacity(under.len() + 1);
-            if durable_fallback {
-                durable_fallback_roots.push(name.clone());
-                pieces.push(if under.is_empty() {
-                    RecordRead::Root(*root)
-                } else {
-                    RecordRead::DurableOutside {
-                        node: *root,
-                        shadowed: under.clone(),
-                    }
-                });
-            }
-            pieces.extend(under.into_iter().map(RecordRead::Root));
-            pieces
-        };
-        expanded_roots.push((name.clone(), pieces));
-    }
-    (expanded_roots, durable_fallback_roots)
-}
-
-/// `/model/records` 回执的 `source` 一格。
-pub(crate) fn records_source_label(
-    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
-    memory_overlay_used: bool,
-    durable_fallback_roots: &[String],
-) -> &'static str {
-    if route.is_database() && memory_overlay_used {
-        "rocksdb+memory-overlay"
-    } else if !durable_fallback_roots.is_empty() {
-        "model-memory+rocksdb-fallback"
-    } else {
-        route.source.records_source_label()
-    }
-}
-
-pub(crate) async fn load_model_record_window(
-    piece: &RecordRead,
-    skip: usize,
-    limit: usize,
-) -> Result<
-    (
-        aios_database::fast_model::model_record_reader::RecordWindow,
-        aios_database::fast_model::model_read_pool::ReadReport,
-    ),
-    ApiError,
-> {
-    let refno_of = |node: &e3d_io::refno::RefNo| {
-        RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1))
-    };
-    match piece {
-        RecordRead::UnderNode { root, node } => {
-            let store = aios_database::fast_model::model_memory_store::ModelMemoryStore::global();
-            let records = aios_database::fast_model::model_record_reader::overlay_records_under_node(
-                store, *root, *node,
-            )
-            .map_err(ApiError::from_domain)?;
-            Ok((
-                aios_database::fast_model::model_record_reader::slice_model_records(records, skip, limit),
-                aios_database::fast_model::model_read_pool::ReadReport {
-                    via: aios_database::fast_model::model_read_pool::ReadVia::Memory,
-                    waited: Duration::ZERO,
-                },
-            ))
-        }
-        // 冷读优先走只读连接池，规则同 `collect_model_records` 里整根那一路。
-        RecordRead::Root(root) => {
-            let refno = refno_of(root);
-            aios_database::fast_model::model_read_pool::model_records_window(refno, skip, limit)
-                .await
-                .map_err(ApiError::from_domain)
-        }
-        RecordRead::DurableOutside { node, shadowed } => {
-            let refno = refno_of(node);
-            let shadowed = aios_database::fast_model::model_record_reader::ShadowedRoots::new(
-                shadowed.iter().copied(),
-            );
-            aios_database::fast_model::model_read_pool::model_records_outside_window(
-                refno, &shadowed, skip, limit,
-            )
-            .await
-            .map_err(ApiError::from_domain)
-        }
-    }
-}
-
-/// `/model/records` 的单根是分组（GPWL / GPSET）时的取数（服务端展开）：分组不拥有模型，记录取它管到的
-/// `scope_refnos` / `unresolved_count` / `routes`（逐库的路由与来源）；跨库时顶层 `dbnum` /
 pub(crate) async fn model_records_of_group(
     state: &AppState,
     requested: &str,
@@ -1930,186 +1580,29 @@ pub(crate) async fn model_records_of_group(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let (scope, batches) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let scope = tree
-            .group_scope(group)?
-            .context("请求的分组展开前已不再是分组")?;
-        let mut batches: Vec<(u32, Vec<String>)> = Vec::new();
-        for &member in &scope.members {
-            let name = RefnoEnum::from(member).to_pdms_str();
-            let Some(dbnum) = tree.dbnum_of(member) else {
-                log::warn!("分组成员 {name} 所属的库不在当前 MDB 的库目录里，不取它的记录");
-                continue;
-            };
-            match batches.iter_mut().find(|(batch, _)| *batch == dbnum) {
-                Some((_, names)) => names.push(name),
-                None => batches.push((dbnum, vec![name])),
-            }
-        }
-        Ok((scope, batches))
-    })
-    .await
-    .map_err(|error| ApiError::from_domain(anyhow::anyhow!("group scope task failed: {error}")))?
-    .map_err(ApiError::from_domain)?;
-
-    let mut by_member = std::collections::HashMap::new();
-    let mut routes = Vec::with_capacity(batches.len());
-    let mut routed = Vec::with_capacity(batches.len());
-    let mut sources = Vec::with_capacity(batches.len());
-    let mut durable_fallback_roots = Vec::new();
-    let mut incomplete_roots = Vec::new();
-    for (dbnum, names) in batches {
-        let route = aios_database::model_domain::model_read_route::route_for(dbnum)
-            .await
-            .map_err(ApiError::from_domain)?;
-        let parsed = names
-            .iter()
-            .map(|name| aios_database::fast_model::e3d_model_service::parse_refno(name))
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map_err(ApiError::from_domain)?;
-        let batch = collect_model_records(&route, &names, &parsed, None).await?;
-        by_member.extend(batch.per_root);
-        durable_fallback_roots.extend(batch.durable_fallback_roots);
-        incomplete_roots.extend(batch.incomplete_roots);
-        routes.push(group_records_route(dbnum, batch.source, &route));
-        sources.push(batch.source);
-        routed.push(route);
-    }
-
     let snapshot =
         aios_database::e3d_direct::mdb_memory_store::get(&state.identity.project, &state.identity.mdb);
     let session_vector = snapshot
         .as_ref()
         .map(|snapshot| snapshot.session_fingerprint())
+        .unwrap_or_default()
+        .iter()
+        .map(|(dbnum, _, sesno)| json!({"dbnum": dbnum, "sesno": sesno}))
+        .collect();
+    let snapshot_epoch = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.epoch())
         .unwrap_or_default();
-    Ok(group_records_body(
+    aios_database::runtime_exec::model_records::fetch_group_records(
+        tree,
         requested,
-        &scope,
-        GroupRecordsFetch {
-            by_member,
-            routes,
-            routed,
-            sources,
-            durable_fallback_roots,
-            incomplete_roots,
-        },
-        snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.epoch())
-            .unwrap_or_default(),
-        session_vector
-            .iter()
-            .map(|(dbnum, _, sesno)| json!({"dbnum": dbnum, "sesno": sesno}))
-            .collect(),
+        group,
+        snapshot_epoch,
+        session_vector,
         cursor,
         limit,
-    ))
-}
-
-/// 分组 records 逐库取到的东西，[`group_records_body`] 的输入。
-pub(crate) struct GroupRecordsFetch {
-    pub(crate) by_member:
-        std::collections::HashMap<String, Vec<aios_database::fast_model::model_record_reader::ModelRecord>>,
-    pub(crate) routes: Vec<Value>,
-    pub(crate) routed: Vec<aios_database::model_domain::model_read_route::ModelReadRoute>,
-    pub(crate) sources: Vec<&'static str>,
-    pub(crate) durable_fallback_roots: Vec<String>,
-    pub(crate) incomplete_roots: Vec<String>,
-}
-
-/// 分组 records 回执 `routes` 里的一库：这库的取数来源（`source`）与读写路由。
-pub(crate) fn group_records_route(
-    dbnum: u32,
-    source: &str,
-    route: &aios_database::model_domain::model_read_route::ModelReadRoute,
-) -> Value {
-    json!({
-        "dbnum": dbnum,
-        "source": source,
-        "model_source": route.source.as_str(),
-        "model_source_reason": route.reason.map(|reason| reason.as_str()),
-        "durable": route.is_database(),
-    })
-}
-
-/// 分组 records 的回执（契约见分组计划 §2.4）：逐库取到的记录按成员先后合并、去重、分页。取数在
-pub(crate) fn group_records_body(
-    requested: &str,
-    scope: &aios_database::model_domain::group_membership::GroupScope,
-    fetched: GroupRecordsFetch,
-    snapshot_epoch: u64,
-    session_vector: Vec<Value>,
-    cursor: usize,
-    limit: usize,
-) -> Value {
-    let GroupRecordsFetch {
-        mut by_member,
-        routes,
-        routed,
-        sources,
-        durable_fallback_roots,
-        incomplete_roots,
-    } = fetched;
-    let scope_refnos = scope
-        .members
-        .iter()
-        .map(|member| RefnoEnum::from(*member).to_pdms_str())
-        .collect::<Vec<_>>();
-    let mut seen = std::collections::HashSet::new();
-    let per_root = scope_refnos
-        .iter()
-        .filter_map(|name| {
-            let mut records: Vec<aios_database::fast_model::model_record_reader::ModelRecord> =
-                by_member.remove(name)?;
-            records.retain(|record| {
-                seen.insert((
-                    record.inst.refno,
-                    record
-                        .tube
-                        .as_ref()
-                        .map(|tube| (tube.from.clone(), tube.to.clone(), tube.ordinal)),
-                ))
-            });
-            Some((name.clone(), records))
-        })
-        .collect::<Vec<_>>();
-    let page = page_records_across_roots(per_root, cursor, limit);
-    let source = match sources.split_first() {
-        None => "none",
-        Some((first, rest)) if rest.iter().all(|source| source == first) => *first,
-        Some(_) => "mixed",
-    };
-    let single = match routed.as_slice() {
-        [route] => Some(*route),
-        _ => None,
-    };
-    let mut body = json!({
-        "source": source,
-        "dbnum": single.as_ref().map(|route| route.dbnum),
-        "model_source": single.as_ref().map(|route| route.source.as_str()),
-        "model_source_reason": single
-            .as_ref()
-            .and_then(|route| route.reason.map(|reason| reason.as_str())),
-        "durable": !routed.is_empty() && routed.iter().all(|route| route.is_database()),
-        "complete": incomplete_roots.is_empty(),
-        "incomplete_roots": incomplete_roots,
-        "durable_fallback_roots": durable_fallback_roots,
-        "snapshot_epoch": snapshot_epoch,
-        "session_vector": session_vector,
-        "items": page.items,
-        "total": page.total,
-        "truncated": page.next_cursor.is_some(),
-        "next_cursor": page.next_cursor,
-        "generation_root": requested,
-        "expanded_from_group": true,
-        "scope_refnos": scope_refnos,
-        "unresolved_count": scope.unresolved.len(),
-    });
-    // 坏槽明细，与 `/model/generate` 同源（同一个 [`unresolved_slots_json`]）：
-    if !scope.unresolved.is_empty() {
-        body["unresolved"] = Value::Array(unresolved_slots_json(&scope.unresolved));
-    }
-    body["routes"] = json!(routes);
-    body
+    )
+    .await
+    .map_err(ApiError::from_domain)
 }
 
