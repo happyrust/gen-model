@@ -226,6 +226,11 @@ def main() -> int:
         action="store_true",
         help="Also run scripts/sync_workspace_hack.py --check for resolved feature unification",
     )
+    parser.add_argument(
+        "--features-target",
+        help="Target triple for --check-features (default: the host). The workspace-hack crate is generated "
+        "on one platform, so the host resolution reports platform-only differences elsewhere.",
+    )
     args = parser.parse_args()
 
     files = tracked_files()
@@ -236,7 +241,8 @@ def main() -> int:
 
     if args.check_features:
         res = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts/sync_workspace_hack.py"), "--check"],
+            [sys.executable, str(REPO_ROOT / "scripts/sync_workspace_hack.py"), "--check"]
+            + (["--target", args.features_target] if args.features_target else []),
             cwd=REPO_ROOT,
             text=True,
             capture_output=True,
