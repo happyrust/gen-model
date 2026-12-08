@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import pathlib
 import re
 import subprocess
@@ -406,6 +407,99 @@ def check_layer_direction() -> None:
                 f"which names the higher layer `{LAYERS[reach[module]]}`"
             )
 
+def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
+    ldir = REPO_ROOT / "src" / layer
+    submods = {
+        p.stem if p.is_file() else p.name
+        for p in ldir.iterdir()
+        if p.name not in ("mod.rs", "tests") and (p.is_dir() or p.suffix == ".rs")
+    }
+    adj: dict[str, set[str]] = defaultdict(set)
+    direct = re.compile(rf"\b(?:crate|aios_database)::{layer}::([A-Za-z0-9_]+)")
+    grouped = re.compile(rf"\b(?:crate|aios_database)::{layer}::\{{([^}}]+)\}}")
+    super_one = re.compile(r"\bsuper::([A-Za-z0-9_]+)")
+    super_one_grp = re.compile(r"\bsuper::\{([^}]+)\}")
+    super_two = re.compile(r"\bsuper::super::([A-Za-z0-9_]+)")
+
+    for path in sorted(ldir.rglob("*.rs")):
+        rel = path.relative_to(ldir)
+        if "tests" in rel.parts or rel.name in ("mod.rs", "tests.rs") or rel.name.endswith("_tests.rs"):
+            continue
+        src_mod = rel.stem if len(rel.parts) == 1 else rel.parts[0]
+        if src_mod not in submods:
+            continue
+        code = production_code(path.read_text(encoding="utf-8", errors="ignore"))
+        refs = set(direct.findall(code))
+        for m in grouped.finditer(code):
+            refs.update(re.findall(r"\b([A-Za-z0-9_]+)\b", m.group(1)))
+        if len(rel.parts) == 1:
+            refs.update(super_one.findall(code))
+            for m in super_one_grp.finditer(code):
+                refs.update(re.findall(r"\b([A-Za-z0-9_]+)\b", m.group(1)))
+        elif len(rel.parts) == 2:
+            refs.update(super_two.findall(code))
+        for target in refs:
+            if target in submods and target != src_mod:
+                adj[src_mod].add(target)
+    return submods, adj
+
+
+def check_runtime_exec_dag() -> None:
+    """Ensure production submodules inside src/runtime_exec/ form a strict DAG (0 SCCs)."""
+    submods, adj = _layer_submodule_edges("runtime_exec")
+    idx = 0
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    sccs: list[list[str]] = []
+
+    def strongconnect(v: str) -> None:
+        nonlocal idx
+        indices[v] = lowlink[v] = idx
+        idx += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(adj.get(v, ())):
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1:
+                sccs.append(sorted(comp))
+
+    for v in sorted(submods):
+        if v not in indices:
+            strongconnect(v)
+    for comp in sorted(sccs, key=lambda c: (-len(c), c)):
+        fail(f"runtime_exec internal cycle ({len(comp)} modules): {', '.join(comp)}")
+
+
+def check_memory_store_leaf() -> None:
+    """Ensure model_memory_store, model_types, and ptset_rows stay leaf modules inside fast_model."""
+    _, adj = _layer_submodule_edges("fast_model")
+    for leaf, allowed in (
+        ("model_types", set()),
+        ("ptset_rows", set()),
+        ("model_memory_store", {"model_types", "ptset_rows"}),
+    ):
+        disallowed = sorted(adj.get(leaf, set()) - allowed)
+        if disallowed:
+            fail(
+                f"fast_model::{leaf} must remain a leaf (allowed={sorted(allowed)}), "
+                f"but references: {', '.join(disallowed)}"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify mechanical repository invariants.")
     parser.add_argument(
@@ -426,6 +520,8 @@ def main() -> int:
     check_agent_docs()
     check_workspace_hack_invariants()
     check_layer_direction()
+    check_runtime_exec_dag()
+    check_memory_store_leaf()
 
     if args.check_features:
         res = subprocess.run(

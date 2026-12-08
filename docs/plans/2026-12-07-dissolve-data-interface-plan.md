@@ -585,7 +585,36 @@ Wave 6 收尾后，以下全部检查必须一次性通过才算完工。
 ### 风险与后续
 
 - 删除凭证从编译期保证退到了测试期保证。护栏扫的是整个 `src/`，删掉这条测试就没有保证了。
-- 层方向检查按 `crate::<层>::` 的字面路径认。分组导入（`use crate::{a, b}`）、`super::super::` 与根级的函数再导出它看不到。完工时扫过前两种写法，向上的是 0 处。
+- 层方向检查在 `e483734a7` 已改成只屏蔽 `#[cfg(test)]` 项并支持 `use crate::{a, b}`、`super::` 越界链与根级再导出，原盲区已关闭。
 - `tidb_manager`、`helper`、`db_model` 这三个模块名没有了，还没合入的分支改到它们会冲突。
 - e3d-model 的读取集合再变，镜像护栏会再红。这是它的用处。这次改了三处：`generation_read_set.json`、条数断言、快照头。
 - `aios-workspace-hack` 在 Linux 上差 1 条、Windows 上差 26 条，只影响编译缓存的命中，不影响行为。要三个平台都是 0，生成脚本得按平台分段写依赖，这次没做。
+
+---
+
+## 14. 审后加固与大环拆解收口（2026-12-08）
+
+基于 `d90a021fa` 之后追加两批收口：第一批 `b555ead54..e483734a7` 修复审后问题并补全层检查覆盖；第二批 Waves 1–4 清理残留失效目标并拆解 `runtime_exec` 与 `fast_model` 内部大环。
+
+### 第一批：审后 7 项修复（`b555ead54..e483734a7`）
+
+| 提交 | 内容 |
+|---|---|
+| `b555ead54` | 恢复 Wave 1 从 `helper` 意外删掉的 6 条测试与断言 |
+| `7a8643d87` | 修复停滞看门狗将 `worker_liveness` 写死为 `(true, Some(0))` 的回归缺陷，并补充源码护栏 |
+| `9946c974b` | 将 `e3d_direct::ele_ops` 中隐藏在测试模块后的 `ElementRows::hierarchy` 向上引用迁至 `store_ops::tree_idx::Element::from_pe` |
+| `fc7dab622` | 将 `fmt_elapsed` 从 `bootstrap` 移至 `bench_probe`，切断 `fast_model` 经由根重导出对顶层的间接依赖 |
+| `269717eee` | 加固 `RemovalAuthority` 构造护栏并把 `model_connection` 纳入连接宽度护栏 |
+| `7ce9041f1` | 删除 `model_domain::model_read_route` 中已无调用方的 `route_for_with` |
+| `e483734a7` | 重写 `check_repo_invariants.py` 的 `check_layer_direction`，只屏蔽 `#[cfg(test)]` 项并支持分组导入、`super::` 越界链与根重导出 |
+
+### 第二批：失效目标清零与内部大环拆解（Waves 1–4）
+
+| 提交 | 波次 | 内容 | 结构变化 |
+|---|---|---|---|
+| `c8fcb9970` | Wave 1 | 删除引用退役 `web_service` 的 `examples/mbd_object_respond.rs` 与死测试目录 `src/test/test_gen_model/`，移除 `cata_model.rs` 失效 `init_chrome_tracing` 调用，将 `src/test` 纳入 `#[cfg(test)]`，清理 `increment_host.rs` 最后 1 处 `data_interface` 注释及 `runtime_exec/mod.rs` 孤立注释 | `extra-features` 与 `--examples` 恢复全绿；`src/ crates/ tools/ python/ scripts/` 字面提及归 0 |
+| `b6672669f` | Wave 2A | 将 `task_context.rs` 升格为 `runtime_exec` 纯叶模块并迁入 `WorkerLiveGuard`、`worker_liveness`、`TaskEnv` 与 `DURABLE_FLUSH_BUDGET`，同步更新全部调用方及 9 处 `include_str!` 路径守卫 | 切断所有内部模块对 `batch_worker` 的任务上下文回边 |
+| `600173719` | Wave 2B | 将 `delete_helper` 事务包装改走 `e3d_direct::primitives`，解除 `generator_reconcile <-> startup_reconcile` 互指 | `delete_helper` 内部出度清零，`runtime_exec` 主 SCC 降至 19 节点 |
+| `964803700` | Wave 2C | 抽出零 `runtime_exec` 依赖的 `batch_types.rs`（批次/单元状态类型、文件候选、数据支撑探针、反向索引语句构造、按需模型状态/锁），将 `root_failure_is_retryable` 迁入 `increment_host.rs`，将 `exec_watcher` / `spawn_exec_watcher` 迁入 `batch_worker.rs` | **`runtime_exec` 内部生产 SCC 从 21 节点降至 0**（严格 DAG） |
+| `465eff20f` | Wave 3 | 抽出零 `fast_model` 依赖的 `model_types.rs`（`LineKind`、`PersistMedium`、`is_negative_noun`、`ModelFileTarget`、`ModelTarget` 及纯坐标变换渲染），将 `manifest_entry` / `manifest_hash` / `manifest_hash_of` 迁入 `model_memory_store.rs` 并更新 `rigid_motion.rs` 守卫锚点 | `model_memory_store` 在 `fast_model` 仅余纯叶依赖 `model_types` / `ptset_rows`，**`fast_model` 主 SCC 从 36 节点降至 21 节点** |
+| 本次提交 | Wave 4 | 在 `scripts/check_repo_invariants.py` 新增 `check_runtime_exec_dag()` 与 `check_memory_store_leaf()` 机械守卫，同步本方案第 14 节 | 两项结构不变量纳入常规 CI 门禁 |
