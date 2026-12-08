@@ -376,7 +376,7 @@ fn load_one(
                     failed += 1;
                     continue;
                 };
-                match direct_attmap::to_named_attmap(&extraction) {
+                match direct_attmap::to_named_attmap(&extraction, schema.attlib()) {
                     Ok(converted) => attrs.push((refno, converted.map)),
                     Err(_) => failed += 1,
                 }
@@ -404,7 +404,7 @@ fn load_one(
                     failed += 1;
                     continue;
                 };
-                let Ok(converted) = direct_attmap::to_named_attmap(&extraction) else {
+                let Ok(converted) = direct_attmap::to_named_attmap(&extraction, schema.attlib()) else {
                     failed += 1;
                     continue;
                 };

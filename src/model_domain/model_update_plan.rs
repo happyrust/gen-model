@@ -2208,7 +2208,7 @@ mod tests {
         seed_pe_row(&db, el, "ELBO", Some(bran)).await;
 
         for (attr, expect_dchc) in [("HPOS", 1), ("TPOS", 2), ("BORE", 4)] {
-            let summary = classify_operation_effects(&matrix_modified_op(el, "ELBO", attr));
+            let summary = classify_operation_effects(crate::model_domain::model_impact::fixture_dictionary(), &matrix_modified_op(el, "ELBO", attr));
             assert_eq!(summary.max_dchc, Some(expect_dchc), "{attr} 的 DCHC 码不是 {expect_dchc}——用例不再覆盖「不同 DCHC」");
         }
 

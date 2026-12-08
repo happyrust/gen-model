@@ -154,10 +154,7 @@ pub fn open_pinned_set(
     db_type: &str,
     sesno: u32,
 ) -> anyhow::Result<Arc<DbSet>> {
-    let set = Arc::new(
-        DbSet::with_attlib_file(schema.template_dir().join("attlib.dat"))
-            .map_err(|error| anyhow::anyhow!("打开 attlib 失败: {error}"))?,
-    );
+    let set = Arc::new(DbSet::new(schema.shared_attlib()));
     let template = template_file_for(schema.template_dir(), db_type)
         .map_err(|error| anyhow::anyhow!("库类型 {db_type} 找不到模板: {error}"))?;
     set.add_db(DbFilePin {
@@ -235,7 +232,7 @@ fn read_element_with_catalog(
     } else {
         None
     };
-    let attrs = direct_attmap::to_named_attmap(&extraction).map_err(|error| match error {
+    let attrs = direct_attmap::to_named_attmap(&extraction, set.attlib()).map_err(|error| match error {
         DirectAttrError::UnnamedNoun { noun_hash, .. } => {
             ElementReadError::UnnamedNoun { noun_hash }
         }
@@ -1140,7 +1137,7 @@ mod tests {
                     .unwrap_or_else(|e| {
                         panic!("{version} {} noun={noun_name} failed to extract: {e}", path.display())
                     });
-                    let converted = direct_attmap::to_named_attmap(&extraction).unwrap_or_else(|e| {
+                    let converted = direct_attmap::to_named_attmap(&extraction, &attlib).unwrap_or_else(|e| {
                         panic!("{version} {} noun={noun_name} failed to convert: {e}", path.display())
                     });
                     assert!(

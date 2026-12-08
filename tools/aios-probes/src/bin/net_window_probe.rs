@@ -121,7 +121,7 @@ struct Tally {
 
 /// 把 `CollectedWindow::range_eles` 折成「每 refno 一条操作」。
 /// 净窗口每 refno 恰一条，这里照样以 refno 为键；`EleOperationDetail::None` 不是操作，只记个数。
-fn fold_ops(range_eles: &BTreeMap<u32, Vec<EleOperationData>>) -> (BTreeMap<u64, Op>, usize) {
+fn fold_ops(dictionary: &e3d_attlib::AttlibData, range_eles: &BTreeMap<u32, Vec<EleOperationData>>) -> (BTreeMap<u64, Op>, usize) {
     let mut ops: BTreeMap<u64, Op> = BTreeMap::new();
     let mut none_ops = 0usize;
     for op in range_eles.values().flatten() {
@@ -137,7 +137,7 @@ fn fold_ops(range_eles: &BTreeMap<u32, Vec<EleOperationData>>) -> (BTreeMap<u64,
         let mut attrs: BTreeSet<String> = BTreeSet::new();
         if let EleOperationDetail::Modified(modified) = &op.detail {
             attrs.extend(
-                classify_operation_effects(op)
+                classify_operation_effects(dictionary, op)
                     .changed_attributes
                     .into_iter()
                     .map(|name| name.to_ascii_uppercase()),
@@ -314,7 +314,8 @@ fn main() -> anyhow::Result<()> {
     for warning in &collected.warnings {
         println!("[收集]   warning: {warning}");
     }
-    let (ops, none_ops) = fold_ops(&collected.range_eles);
+    let schema = aios_database::e3d_direct::direct_store::DirectSchema::shared()?;
+    let (ops, none_ops) = fold_ops(schema.attlib(), &collected.range_eles);
     let tally = tally_of(&ops);
     println!(
         "[收集] 操作流 {} 条 = add {} + mod {} + del {}（None {none_ops} 条）",

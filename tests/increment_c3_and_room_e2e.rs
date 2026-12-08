@@ -855,7 +855,7 @@ async fn c3_5_different_dchc_codes_plan_identical_regen_roots_and_persist_identi
     for (attr, expected_code) in cases {
         assert_eq!(raw_dchc_code(attr), Some(expected_code), "字典属性 {attr} 的原始 DCHC 码应为 {expected_code}");
         let op = modified_attr_op(ELBO, "ELBO", attr, 50);
-        let summary = classify_operation_effects(&op);
+        let summary = classify_operation_effects(aios_database::e3d_direct::direct_store::DirectSchema::shared().unwrap().attlib(), &op);
         assert_eq!(
             summary.max_dchc,
             Some(expected_code),

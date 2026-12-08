@@ -104,7 +104,7 @@ impl MdbReadStore {
         let extraction = element
             .extraction()
             .map_err(|error| domain_error(element.db_no(), error))?;
-        aios_e3d_record::direct_attmap::to_named_attmap(&extraction)
+        aios_e3d_record::direct_attmap::to_named_attmap(&extraction, self.set.attlib())
             .map(|attrs| attrs.map)
             .map_err(|source| DirectStoreError::Convert {
                 refno: refno.to_string(),
@@ -348,7 +348,7 @@ impl MdbReadProvider {
     ) -> Arc<Self> {
         let set = Arc::new(
             DbSet::with_resolver(
-                Arc::new(schema.attlib().clone()),
+                schema.shared_attlib(),
                 Box::new(directory.as_ref().clone()),
             )
             .with_element_cache(),

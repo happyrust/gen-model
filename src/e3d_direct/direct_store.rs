@@ -265,7 +265,7 @@ impl std::error::Error for DirectStoreError {
 
 /// attlib 字典单例：全进程一份，所有库共用。
 pub struct DirectSchema {
-    attlib: e3d_attlib::AttlibData,
+    attlib: Arc<e3d_attlib::AttlibData>,
     template_dir: PathBuf,
     version: Option<&'static E3dVersion>,
     /// 逻辑 noun 目录两份导出（`catalog/noun_layout.json`、`noun_attr_fields.json`）的位置。
@@ -326,6 +326,17 @@ fn shared_or_open<T>(
 }
 
 impl DirectSchema {
+    fn read_dictionary(path: &Path, version: &str) -> anyhow::Result<Arc<e3d_attlib::AttlibData>> {
+        let dictionary = e3d_attlib::AttlibData::parse_file(path).map_err(|error| {
+            anyhow::anyhow!("E3D schema {version}: parse {}: {error}", path.display())
+        })?;
+        anyhow::ensure!(
+            !dictionary.all_attr_semantics().is_empty(),
+            "E3D schema {version}: {} contains no system attribute semantics", path.display()
+        );
+        Ok(Arc::new(dictionary))
+    }
+
     /// TOML 手动版本优先，其次 [`TEMPLATE_DIR_ENV`]；均未设置时读取项目数据库的
     pub fn open_from_env() -> anyhow::Result<Self> {
         let started = Instant::now();
@@ -453,8 +464,7 @@ impl DirectSchema {
              attlib.dat and the *vir.dat template files",
             template_dir.display()
         );
-        let attlib = e3d_attlib::AttlibData::parse_file(&attlib_path)
-            .map_err(|e| anyhow::anyhow!("parse {}: {e}", attlib_path.display()))?;
+        let attlib = Self::read_dictionary(&attlib_path, "explicit")?;
         Ok(Self {
             attlib,
             template_dir,
@@ -486,8 +496,7 @@ impl DirectSchema {
                 template.display()
             );
         }
-        let attlib = e3d_attlib::AttlibData::parse_file(&attlib_path)
-            .map_err(|error| anyhow::anyhow!("parse {}: {error}", attlib_path.display()))?;
+        let attlib = Self::read_dictionary(&attlib_path, version.id)?;
         // 两份都在清单里才算有目录：只有布局没有字段表，`NounCatalog::parse` 会拒收。
         let catalog_files = pack.noun_layout().zip(pack.noun_attr_fields());
         Ok(Self {
@@ -590,6 +599,10 @@ impl DirectSchema {
     /// accidentally combine definitions decoded with a different schema.
     pub fn attlib(&self) -> &e3d_attlib::AttlibData {
         &self.attlib
+    }
+
+    pub(crate) fn shared_attlib(&self) -> Arc<e3d_attlib::AttlibData> {
+        Arc::clone(&self.attlib)
     }
 
     /// 活 E3D 导出的逻辑 noun 目录：每个 noun 有哪些属性、各是什么类型、哪些是伪属性。
@@ -1024,7 +1037,7 @@ impl DirectStore {
             .map_err(|_| DirectStoreError::Poisoned { slot: "session" })?;
         let extraction = self.extract(&mut session, dbnum, refno)?;
 
-        direct_attmap::to_named_attmap(&extraction).map_err(|source| DirectStoreError::Convert {
+        direct_attmap::to_named_attmap(&extraction, self.schema.attlib()).map_err(|source| DirectStoreError::Convert {
             refno: refno.to_string(),
             source,
         })
@@ -1379,7 +1392,7 @@ mod tests {
             }
         }
         let schema = Arc::new(DirectSchema {
-            attlib: e3d_attlib::AttlibData::default(),
+            attlib: Arc::default(),
             template_dir: "unused".into(),
             version: None,
             catalog_files: None,
@@ -1395,7 +1408,7 @@ mod tests {
 
     fn store_without_files() -> DirectStore {
         let schema = Arc::new(DirectSchema {
-            attlib: e3d_attlib::AttlibData::default(),
+            attlib: Arc::default(),
             template_dir: PathBuf::from("nowhere"),
             version: None,
             catalog_files: None,
@@ -1409,7 +1422,7 @@ mod tests {
 
     fn store_with_counting_locator() -> (DirectStore, Arc<FakeLocator>) {
         let schema = Arc::new(DirectSchema {
-            attlib: e3d_attlib::AttlibData::default(),
+            attlib: Arc::default(),
             template_dir: PathBuf::from("nowhere"),
             version: None,
             catalog_files: None,
@@ -1539,7 +1552,7 @@ mod tests {
             }
         }
         let schema = Arc::new(DirectSchema {
-            attlib: e3d_attlib::AttlibData::default(),
+            attlib: Arc::default(),
             template_dir: PathBuf::from("nowhere"),
             version: None,
             catalog_files: None,
@@ -1616,7 +1629,7 @@ mod tests {
     #[test]
     fn a_template_file_is_named_after_the_db_type() {
         let schema = DirectSchema {
-            attlib: e3d_attlib::AttlibData::default(),
+            attlib: Arc::default(),
             template_dir: PathBuf::from("dir"),
             version: None,
             catalog_files: None,
@@ -1676,7 +1689,7 @@ mod tests {
             );
         }
         let schema = DirectSchema {
-            attlib: e3d_attlib::AttlibData::default(),
+            attlib: Arc::default(),
             template_dir: PathBuf::from(r"C:\runtime\schema\e3d210\binaries"),
             version: Some(&e3d_io::E3D210),
             catalog_files: None,
@@ -1726,6 +1739,51 @@ mod tests {
                 failure.contains(required),
                 "失败日志缺字段 {required}: {failure}"
             );
+        }
+    }
+
+    #[test]
+    fn dictionary_regression_external_only_pack_and_corrupt_file_report() {
+        const CHILD: &str = "AIOS_TEST_EXTERNAL_ATT_DICT";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let external = PathBuf::from(std::env::var_os("E3D210_SCHEMA_DIR").unwrap());
+            if mode == "valid" {
+                let schema = DirectSchema::shared().expect("external-only configured pack");
+                assert_eq!(schema.template_dir(), external);
+                for key in ["STHOOK", "ENHOOK"] {
+                    assert!(aios_e3d_record::attr_types::is_reference_attr(schema.attlib(), key));
+                }
+            } else {
+                let error = format!("{:#}", DirectSchema::shared().unwrap_err());
+                assert!(error.contains("e3d210") && error.contains(&external.display().to_string()), "{error}");
+            }
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let manifests = temp.path().join("manifests");
+        let pack = manifests.join("e3d210");
+        let external = temp.path().join("external");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        let fixture = e3d_io::bundled_schema_root().join("e3d210");
+        std::fs::copy(fixture.join("manifest.json"), pack.join("manifest.json")).unwrap();
+        for file in ["attlib.dat", "desvir.dat", "catvir.dat", "dicvir.dat"] {
+            std::fs::copy(fixture.join("binaries").join(file), external.join(file)).unwrap();
+        }
+        let config = temp.path().join("DbOption.toml");
+        std::fs::write(&config, "e3d_version = \"e3d210\"").unwrap();
+        let test = concat!(module_path!(), "::dictionary_regression_external_only_pack_and_corrupt_file_report");
+        for mode in ["valid", "broken"] {
+            if mode == "broken" {
+                std::fs::write(external.join("attlib.dat"), b"not a dictionary").unwrap();
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.split_once("::").unwrap().1])
+                .env(CHILD, mode).env("DB_OPTION_FILE", &config)
+                .env(SCHEMA_ROOT_ENV, &manifests).env("E3D210_SCHEMA_DIR", &external)
+                .env_remove(TEMPLATE_DIR_ENV).output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{mode}: stdout={} stderr={}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         }
     }
 

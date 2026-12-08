@@ -894,7 +894,7 @@ fn ct_s6_member_reorder_and_membership_delta_respect_primary_list_gate_and_bucke
     assert!(primary_list_hint("EQUI"));
     assert_eq!(gated_children_delta("BRAN", &base, &reordered), Some(ChildrenDelta::Reordered));
     let bran_reorder = modify_children_op(100, "BRAN", &[1, 2, 3], &[1, 3, 2], 40);
-    let bran_eff = classify_operation_effects(&bran_reorder);
+    let bran_eff = classify_operation_effects(aios_database::e3d_direct::direct_store::DirectSchema::shared().unwrap().attlib(), &bran_reorder);
     assert_eq!(bran_eff.impact(), OperationImpact::Regen);
     assert_eq!(bran_eff.children_delta, Some(ChildrenDelta::Reordered));
     assert_eq!(user_change_buckets(&bran_reorder), vec![(ChangeBucket::MemberChanged, id(100))]);
@@ -902,7 +902,7 @@ fn ct_s6_member_reorder_and_membership_delta_respect_primary_list_gate_and_bucke
         assert!(!primary_list_hint(non_primary));
         assert_eq!(gated_children_delta(non_primary, &base, &reordered), None);
         let op = modify_children_op(101, non_primary, &[1, 2, 3], &[1, 3, 2], 40);
-        let eff = classify_operation_effects(&op);
+        let eff = classify_operation_effects(aios_database::e3d_direct::direct_store::DirectSchema::shared().unwrap().attlib(), &op);
         assert_eq!(eff.children_delta, None);
         assert_eq!(
             eff.impact(),

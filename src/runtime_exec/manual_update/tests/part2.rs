@@ -1,3 +1,5 @@
+use crate::model_domain::model_impact::fixture_dictionary;
+
 use super::*;
 use super::super::*;
 
@@ -483,7 +485,7 @@ fn reference_cascade_targets_admits_references_and_cascade_names_only() {
         ("OWNER", r(4)), // ELEMENT ref, but ownership graph handles it → excluded
         ("NAME", r(5)),  // non-reference, DataOnly → excluded
     ]);
-    let targets = reference_cascade_targets(&att, referrer);
+    let targets = reference_cascade_targets(fixture_dictionary(), &att, referrer);
     assert!(targets.contains(&r(1)));
     assert!(targets.contains(&r(2)));
     assert!(targets.contains(&r(3)));
@@ -500,7 +502,7 @@ fn reference_cascade_targets_dedupes_and_excludes_self() {
         ("CATR", r(1)),   // same target twice → dedup to one
         ("HREF", r(100)), // self reference → excluded
     ]);
-    assert_eq!(reference_cascade_targets(&att, referrer), vec![r(1)]);
+    assert_eq!(reference_cascade_targets(fixture_dictionary(), &att, referrer), vec![r(1)]);
 }
 
 #[test]
@@ -508,17 +510,17 @@ fn reference_cascade_targets_handles_ref_lists() {
     let referrer = r(100);
     let mut att = NamedAttrMap::default();
     att.insert("PRTREF".to_string(), NamedAttrValue::RefU64Array(vec![r(1), r(2)]));
-    let targets = reference_cascade_targets(&att, referrer);
+    let targets = reference_cascade_targets(fixture_dictionary(), &att, referrer);
     assert!(targets.contains(&r(1)) && targets.contains(&r(2)));
     assert_eq!(targets.len(), 2);
 }
 
 #[test]
 fn reference_cascade_targets_includes_schema_element_refs_not_in_curated_names() {
-    let dynamic_ref_name = aios_e3d_record::attr_types::all_attr_types()
+    let dynamic_ref_name = aios_e3d_record::attr_types::all_attr_types(fixture_dictionary())
         .keys()
         .find(|name| {
-            attribute_is_reference(name)
+            attribute_is_reference(fixture_dictionary(), name)
                 && classify_attribute_effect(name) == AttributeEffect::Unknown
         })
         .cloned()
@@ -527,7 +529,7 @@ fn reference_cascade_targets_includes_schema_element_refs_not_in_curated_names()
     let target = r(77);
     let att = ref_attmap(&[(&dynamic_ref_name, target)]);
     assert_eq!(
-        reference_cascade_targets(&att, referrer),
+        reference_cascade_targets(fixture_dictionary(), &att, referrer),
         vec![target],
         "attr_types ELEMENT ref {dynamic_ref_name} must be indexed"
     );
@@ -537,7 +539,7 @@ fn reference_cascade_targets_includes_schema_element_refs_not_in_curated_names()
 fn reference_cascade_targets_indexes_geometry_classified_element_refs() {
     let referrer = r(100);
     let att = ref_attmap(&[("NGMR", r(1)), ("ORRF", r(2)), ("VXREF", r(3))]);
-    let targets = reference_cascade_targets(&att, referrer);
+    let targets = reference_cascade_targets(fixture_dictionary(), &att, referrer);
     for expected in [r(1), r(2), r(3)] {
         assert!(targets.contains(&expected), "{targets:?}");
     }
@@ -547,15 +549,15 @@ fn reference_cascade_targets_indexes_geometry_classified_element_refs() {
 #[test]
 fn all_schema_element_refs_except_owner_are_edge_eligible() {
     let mut names = std::collections::BTreeSet::new();
-    for name in aios_e3d_record::attr_types::all_attr_types().keys() {
+    for name in aios_e3d_record::attr_types::all_attr_types(fixture_dictionary()).keys() {
         let name = name.trim().to_ascii_uppercase();
-        if !name.is_empty() && attribute_is_reference(&name) {
+        if !name.is_empty() && attribute_is_reference(fixture_dictionary(), &name) {
             names.insert(name);
         }
     }
     assert!(names.len() > 50, "ELEMENT 引用属性过少：{}", names.len());
     for name in &names {
-        assert_eq!(reference_edge_eligible(name), name != "OWNER", "{name} 的建边资格与预期不符");
+        assert_eq!(reference_edge_eligible(fixture_dictionary(), name), name != "OWNER", "{name} 的建边资格与预期不符");
     }
 }
 
@@ -566,14 +568,14 @@ fn c_ref_02_cascade_lower_bound_covers_every_dependency_reference() {
     for name in crate::model_domain::model_impact::DEPENDENCY_CASCADE_ATTR_NAMES {
         let att = ref_attmap(&[(name, target)]);
         assert_eq!(
-            reference_cascade_targets(&att, referrer),
+            reference_cascade_targets(fixture_dictionary(), &att, referrer),
             vec![target],
             "curated cascade name {name} must produce a reverse edge"
         );
     }
 
     let schema_names: std::collections::BTreeSet<String> =
-        aios_e3d_record::attr_types::all_attr_types()
+        aios_e3d_record::attr_types::all_attr_types(fixture_dictionary())
             .keys()
             .cloned()
             .collect();
@@ -582,7 +584,7 @@ fn c_ref_02_cascade_lower_bound_covers_every_dependency_reference() {
     }
     let mut checked = 0usize;
     for name in &schema_names {
-        if !attribute_is_reference(name) {
+        if !attribute_is_reference(fixture_dictionary(), name) {
             continue;
         }
         let expected =
@@ -593,7 +595,7 @@ fn c_ref_02_cascade_lower_bound_covers_every_dependency_reference() {
             };
         let att = ref_attmap(&[(name, target)]);
         assert_eq!(
-            reference_cascade_targets(&att, referrer),
+            reference_cascade_targets(fixture_dictionary(), &att, referrer),
             expected,
             "schema ELEMENT ref {name} violates the cascade lower bound"
         );
@@ -608,11 +610,11 @@ fn c_ref_03_cascade_upper_bound_rejects_every_non_dependency_attribute() {
     let target = r(77);
     for name in ["NAME", "DESC", "POS", "ORI", "HEIG", "OWNER"] {
         let att = ref_attmap(&[(name, target)]);
-        assert_eq!(reference_cascade_targets(&att, referrer), Vec::<RefnoEnum>::new(), "{name} must never widen the cascade");
+        assert_eq!(reference_cascade_targets(fixture_dictionary(), &att, referrer), Vec::<RefnoEnum>::new(), "{name} must never widen the cascade");
     }
 
     let schema_names: std::collections::BTreeSet<String> =
-        aios_e3d_record::attr_types::all_attr_types()
+        aios_e3d_record::attr_types::all_attr_types(fixture_dictionary())
             .keys()
             .cloned()
             .collect();
@@ -621,14 +623,14 @@ fn c_ref_03_cascade_upper_bound_rejects_every_non_dependency_attribute() {
     }
     let mut checked = 0usize;
     for name in &schema_names {
-        if attribute_is_reference(name)
+        if attribute_is_reference(fixture_dictionary(), name)
             || classify_attribute_effect(name) == AttributeEffect::DependencyCascade
         {
             continue;
         }
         let att = ref_attmap(&[(name, target)]);
         assert_eq!(
-            reference_cascade_targets(&att, referrer),
+            reference_cascade_targets(fixture_dictionary(), &att, referrer),
             Vec::<RefnoEnum>::new(),
             "non-dependency attribute {name} violates the cascade upper bound"
         );
@@ -644,7 +646,7 @@ fn collect_reverse_index_rows_backfills_all_current_referrers() {
     first.insert("REFNO".into(), NamedAttrValue::RefnoEnumType(r(5)));
     let mut second = ref_attmap(&[("SPRE", target), ("CATR", r(70))]);
     second.insert("REFNO".into(), NamedAttrValue::RefnoEnumType(r(50)));
-    let rows = collect_reverse_index_rows([&first, &second]);
+    let rows = collect_reverse_index_rows(fixture_dictionary(), [&first, &second]);
     assert!(rows.contains(&(r(5), target)));
     assert!(rows.contains(&(r(50), target)));
     assert!(rows.contains(&(r(50), r(70))));
@@ -680,7 +682,7 @@ fn decode_reverse_index_attmaps_preserves_array_and_scalar_refs_for_rebuild() {
     ])));
     let attmaps = crate::runtime_exec::manual_update::rollup::decode_reverse_index_attmaps(payload)
         .expect("decode reverse index attmaps");
-    let rows = collect_reverse_index_rows(&attmaps);
+    let rows = collect_reverse_index_rows(fixture_dictionary(), &attmaps);
 
     assert!(rows.contains(&(RefnoEnum::from(RefU64::from_two_nums(7333, 10)), RefnoEnum::from(RefU64::from_two_nums(7333, 20)))));
     assert!(rows.contains(&(RefnoEnum::from(RefU64::from_two_nums(7333, 10)), RefnoEnum::from(RefU64::from_two_nums(7333, 30)))));
@@ -688,6 +690,53 @@ fn decode_reverse_index_attmaps_preserves_array_and_scalar_refs_for_rebuild() {
     assert!(rows.contains(&(RefnoEnum::from(RefU64::from_two_nums(7333, 12)), RefnoEnum::from(RefU64::from_two_nums(7333, 22)))));
     assert!(rows.contains(&(RefnoEnum::from(RefU64::from_two_nums(7333, 12)), RefnoEnum::from(RefU64::from_two_nums(7333, 23)))));
     assert_eq!(rows.len(), 5);
+}
+
+#[tokio::test]
+async fn dictionary_regression_reference_edges_add_retarget_delete() -> anyhow::Result<()> {
+    use aios_e3d_record::ele_data::EleData;
+    use crate::e3d_direct::direct_store::DirectSchema;
+    use crate::e3d_direct::ele_ops::diff_ele_data;
+
+    let source = RefU64::from_two_nums(1, 70);
+    let first = RefU64::from_two_nums(2, 10);
+    let next = RefU64::from_two_nums(2, 20);
+    let db = surrealdb::engine::any::connect("mem://").await?;
+    db.use_ns("fixture").use_db("reference_edges").await?;
+    for id in [source, first, next] {
+        db.query(format!("CREATE {};", RefnoEnum::from(id).to_pe_key())).await?.check()?;
+    }
+    for release in ["e3d210", "e3d31"] {
+        let schema = DirectSchema::open(e3d_io::bundled_schema_root().join(release).join("binaries"))?;
+        for name in ["STHOOK", "ENHOOK"] {
+            // Keep the physical value identical; the project's logical type decides eligibility.
+            let element = |target| {
+                let mut element = EleData::default();
+                element.refno = source;
+                element.att_map_mut().map.insert(name.into(), NamedAttrValue::RefU64Type(target));
+                element
+            };
+            let before = element(first);
+            let after = element(next);
+            let changed = diff_ele_data(&before, &after).expect("changed target");
+            for (i, (detail, target)) in [
+                (EleOperationDetail::Add(before), Some(first)),
+                (EleOperationDetail::Modified(changed), Some(next)),
+                (EleOperationDetail::Deleted, None),
+            ].into_iter().enumerate() {
+                let step = (i + 1) as u32;
+                let range = BTreeMap::from([(step, vec![EleOperationData::new(source, step, detail)])]);
+                for sql in build_reverse_index_statements(schema.attlib(), &range) {
+                    db.query(sql).await?.check()?;
+                }
+                let rows: Vec<surrealdb::sql::Thing> = db.query("SELECT VALUE out FROM ref_rev;").await?.take(0)?;
+                let targets: Vec<_> = rows.into_iter().map(RefnoEnum::from).collect();
+                let expected: Vec<_> = target.filter(|_| release == "e3d210").map(RefnoEnum::from).into_iter().collect();
+                assert_eq!(targets, expected, "{release}:{name}, step {step}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// ADR-063：`ref_rev` 只是 UI 便利，不是正确性依赖。三条钉在一起看才成立——
@@ -701,7 +750,7 @@ fn ref_rev_is_a_ui_convenience_and_never_answers_root_selection() {
     // 2026-09-10 起 `ref_rev` 语句在 Task 只渲染（`build_reverse_index_statements`）、随
     let pipeline = include_str!("../../increment_pipeline.rs").split_once("async fn apply_one(").expect("apply_one 还在").1;
     let guarded = pipeline.find("if env.data_face.is_read_through() {").expect("反向索引渲染必须先问形态（ADR-063 D2）");
-    let rendered = pipeline.find("build_reverse_index_statements(&range_eles)").expect("渲染调用还在");
+    let rendered = pipeline.find("build_reverse_index_statements(schema.attlib(), &range_eles)").expect("渲染调用还在");
     assert!(guarded < rendered, "读透形态必须在渲染之前就跳过（ADR-063 D2）");
     let body = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"))
         .split_once("async fn fetch_ref_rev_edges(")
@@ -716,12 +765,12 @@ fn ref_rev_is_a_ui_convenience_and_never_answers_root_selection() {
 fn extract_reverse_ref_edges_deleted_purges_and_none_is_noop() {
     let refno = RefU64((1u64 << 32) | 7);
     let del = EleOperationData::new(refno, 1, EleOperationDetail::Deleted);
-    let edges = extract_reverse_ref_edges(&del);
+    let edges = extract_reverse_ref_edges(fixture_dictionary(), &del);
     assert_eq!(edges.referrer, RefnoEnum::from(refno));
     assert!(edges.purge, "a deleted referrer must purge its outgoing edges");
     assert!(edges.referenced.is_empty());
     let none = EleOperationData::new(refno, 1, EleOperationDetail::None);
-    let edges = extract_reverse_ref_edges(&none);
+    let edges = extract_reverse_ref_edges(fixture_dictionary(), &none);
     assert!(!edges.purge);
     assert!(edges.referenced.is_empty());
 }
@@ -738,7 +787,7 @@ fn build_reverse_index_statements_skips_none_and_deletes_by_referrer() {
             EleOperationData::new(b, 1, EleOperationDetail::None),    // → nothing (no-op)
         ],
     );
-    let stmts = build_reverse_index_statements(&range);
+    let stmts = build_reverse_index_statements(fixture_dictionary(), &range);
     assert_eq!(stmts.len(), 1, "None emits nothing; Deleted emits one DELETE");
     // Adjacency-local arrow delete, not a `WHERE` filter over the table.
     assert_eq!(stmts[0], format!("DELETE {}->ref_rev;", RefnoEnum::from(a).to_pe_key()));
@@ -763,7 +812,7 @@ fn build_reverse_index_statements_emit_keyed_relation_edges() {
 #[test]
 fn build_reverse_index_statements_empty_window_is_empty() {
     let range: BTreeMap<u32, Vec<EleOperationData>> = BTreeMap::new();
-    assert!(build_reverse_index_statements(&range).is_empty());
+    assert!(build_reverse_index_statements(fixture_dictionary(), &range).is_empty());
 }
 
 /// 批量口径（plan 2026-09-06 P3）：两个 referrer 各带引用 → 两条邻接 DELETE 排在前面，
@@ -794,7 +843,7 @@ fn build_reverse_index_statements_batches_all_edges_into_one_insert_after_the_de
             EleOperationData::new(b, 1, EleOperationDetail::Add(referrer(b, spec))),
         ],
     );
-    let stmts = build_reverse_index_statements(&range);
+    let stmts = build_reverse_index_statements(fixture_dictionary(), &range);
     let deletes = stmts.iter().filter(|s| s.starts_with("DELETE ")).count();
     let inserts = stmts.iter().filter(|s| s.starts_with("INSERT")).count();
     assert_eq!(deletes, 2, "{stmts:?}");

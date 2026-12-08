@@ -291,6 +291,7 @@ fn gen_model_side(
     target_graph: &IoGraph,
     unit_types: &[String],
 ) -> anyhow::Result<GenSide> {
+    let schema = aios_database::e3d_direct::direct_store::DirectSchema::shared()?;
     let mut side = GenSide::default();
     println!("[gen-model] model_entry_drop_no_geometry={}", aios_database::options::model_entry_drop_no_geometry());
     let started = Instant::now();
@@ -329,7 +330,7 @@ fn gen_model_side(
             EleOperationDetail::None => side.none += 1,
         }
         let impact = classify_operation_impact(op);
-        let effects = classify_operation_effects(op);
+        let effects = classify_operation_effects(schema.attlib(), op);
         let (old_owner, new_owner) = owner_change(op);
         let noun = match &op.detail {
             EleOperationDetail::Deleted => base_graph

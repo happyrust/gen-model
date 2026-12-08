@@ -140,6 +140,7 @@ pub async fn repair_committed_window(
     );
     anyhow::ensure!(to_sesno <= expect_watermark, "纠正窗口超过已提交水位");
 
+    let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
     let mut collected = IncrementPipeline::collect_window(file, from_sesno..=to_sesno)?;
     let original_membership_deleted = collected.membership_deleted;
     let frozen = collected
@@ -209,7 +210,7 @@ pub async fn repair_committed_window(
     for sql in &batches {
         crate::e3d_direct::pe_batch::execute_on(&aios_core::SUL_DB, sql).await?;
     }
-    let statements = super::batch_types::build_reverse_index_statements(&collected.range_eles);
+    let statements = super::batch_types::build_reverse_index_statements(schema.attlib(), &collected.range_eles);
     for sql in &statements {
         crate::surreal_retry::execute_surreal_checked(sql, "纠正窗口数据重放")
             .await.context("纠正窗口数据重放失败")?;

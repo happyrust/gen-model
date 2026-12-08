@@ -314,7 +314,7 @@ impl ElementAttributeService {
                 .collect(),
             ..AttributeDiagnostics::default()
         };
-        if let Ok(projected) = aios_e3d_record::direct_attmap::to_named_attmap(&snapshot.extraction) {
+        if let Ok(projected) = aios_e3d_record::direct_attmap::to_named_attmap(&snapshot.extraction, self.reader.schema.attlib()) {
             diagnostics.outside_schema = projected.outside_schema;
             diagnostics.shape_conflicts = projected
                 .shape_conflicts

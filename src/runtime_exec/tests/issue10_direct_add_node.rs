@@ -139,7 +139,7 @@ async fn applied_sesno(db: &Surreal<Any>) -> Option<i32> {
 async fn run_direct_increment(db: &Surreal<Any>, range: &BTreeMap<u32, Vec<EleOperationData>>) {
     let statements = IncrementPipeline::render_persist_statements(range, DBNUM as i32)
         .into_iter()
-        .chain(crate::runtime_exec::manual_update::build_reverse_index_statements(range)).collect::<Vec<_>>();
+        .chain(crate::runtime_exec::manual_update::build_reverse_index_statements(crate::model_domain::model_impact::fixture_dictionary(), range)).collect::<Vec<_>>();
     assert!(!statements.is_empty(), "检测到的变化必须渲染出落库语句");
     apply_all(db, &statements).await.expect("direct persist");
 }

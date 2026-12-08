@@ -1,12 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-
-use e3d_attlib::{AttrDict, AttrSemantics, db1_dehash};
-
-const TEMPLATE_DIR_ENV: &str = "AIOS_E3D_TEMPLATE_DIR";
-const SCHEMA_ROOT_ENV: &str = "AIOS_E3D_SCHEMA_ROOT";
+use e3d_attlib::{AttlibData, AttrSemantics, db1_dehash, db1_hash};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttrSemanticType {
@@ -105,134 +98,37 @@ impl AttrSemanticType {
     }
 }
 
-static ATTR_SEMANTICS: OnceLock<HashMap<String, AttrSemantics>> = OnceLock::new();
-static ATTR_TYPES: OnceLock<HashMap<String, AttrSemanticType>> = OnceLock::new();
-
-fn resolve_attlib_path() -> PathBuf {
-    let template_dir = std::env::var_os(TEMPLATE_DIR_ENV);
-    let schema_root = std::env::var_os(SCHEMA_ROOT_ENV);
-    let exe_path = std::env::current_exe().ok();
-    resolve_attlib_path_from(
-        template_dir.as_deref(),
-        schema_root.as_deref(),
-        exe_path.as_deref(),
-        &e3d_io::bundled_schema_root(),
-    )
-    .unwrap_or_else(|attempted| {
-        let probed = attempted
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        panic!("failed to locate attlib.dat; probed: {probed}");
-    })
-}
-
-fn resolve_attlib_path_from(
-    template_dir: Option<&OsStr>,
-    schema_root: Option<&OsStr>,
-    exe_path: Option<&Path>,
-    bundled_root: &Path,
-) -> Result<PathBuf, Vec<PathBuf>> {
-    let mut attempted = Vec::new();
-    let mut check = |candidate: PathBuf| -> Option<PathBuf> {
-        if candidate.is_file() {
-            Some(candidate)
-        } else {
-            attempted.push(candidate);
-            None
-        }
-    };
-
-    if let Some(dir) = template_dir.filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(dir);
-        if let Some(hit) = check(dir.join("attlib.dat")) {
-            return Ok(hit);
-        }
-        if let Some(sibling) = dir.parent().map(|parent| parent.join("binaries").join("attlib.dat"))
-            && let Some(hit) = check(sibling)
-        {
-            return Ok(hit);
-        }
-    }
-
-    let mut roots = Vec::new();
-    if let Some(root) = schema_root.filter(|v| !v.is_empty()) {
-        roots.push(PathBuf::from(root));
-    }
-    if let Some(bin_dir) = exe_path.and_then(|exe| exe.parent()) {
-        roots.push(bin_dir.join("schema"));
-        if let Some(site_dir) = bin_dir.parent() {
-            roots.push(site_dir.join("schema"));
-        }
-    }
-    roots.push(bundled_root.to_path_buf());
-
-    for root in &roots {
-        for candidate in [
-            root.join("binaries").join("attlib.dat"),
-            root.join("attlib.dat"),
-            attlib_in_version(root, "e3d31"),
-            attlib_in_version(root, "e3d210"),
-        ] {
-            if let Some(hit) = check(candidate) {
-                return Ok(hit);
-            }
-        }
-    }
-
-    Err(attempted)
-}
-
-fn attlib_in_version(root: &Path, version: &str) -> PathBuf {
-    root.join(version).join("binaries").join("attlib.dat")
-}
-
-fn lookup_in_map<T: Copy>(map: &'static HashMap<String, T>, name: &str) -> Option<T> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
+/// Look up a system attribute in the dictionary that decoded this project. The E3D
+/// hash ignores nonletters; reject them here rather than aliasing e.g. STHOOK1 to STHOOK.
+pub fn lookup_attr_semantics(dictionary: &AttlibData, name: &str) -> Option<AttrSemantics> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 6 || !name.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
-    if trimmed.bytes().all(|b| !b.is_ascii_lowercase()) {
-        map.get(trimmed).copied()
-    } else {
-        map.get(&trimmed.to_ascii_uppercase()).copied()
-    }
+    dictionary.attr_semantics(db1_hash(name))
 }
 
-pub fn all_attr_semantics() -> &'static HashMap<String, AttrSemantics> {
-    ATTR_SEMANTICS.get_or_init(|| {
-        let path = resolve_attlib_path();
-        let dict = AttrDict::parse_file(&path)
-            .unwrap_or_else(|err| panic!("failed to load attlib.dat from {}: {err}", path.display()));
-        dict.all_semantics()
-            .into_iter()
-            .filter_map(|(hash, sem)| db1_dehash(hash).map(|name| (name, sem)))
-            .collect()
+pub fn lookup_attr_type(dictionary: &AttlibData, name: &str) -> Option<AttrSemanticType> {
+    lookup_attr_semantics(dictionary, name).and_then(AttrSemanticType::from_semantics)
+}
+
+pub fn is_reference_attr(dictionary: &AttlibData, name: &str) -> bool {
+    lookup_attr_semantics(dictionary, name).is_some_and(|sem| sem.is_reference())
+}
+
+pub fn all_attr_types(dictionary: &AttlibData) -> HashMap<String, AttrSemanticType> {
+    dictionary.all_attr_semantics().iter().filter_map(|(&hash, &sem)| {
+        Some((db1_dehash(hash)?, AttrSemanticType::from_semantics(sem)?))
+    }).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_dictionary() -> &'static AttlibData {
+    static FIXTURE: std::sync::OnceLock<AttlibData> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let pack = e3d_io::SchemaPack::open_version(e3d_io::bundled_schema_root(), "e3d31").unwrap();
+        AttlibData::parse_file(pack.attlib().unwrap()).unwrap()
     })
-}
-
-pub fn lookup_attr_semantics(name: &str) -> Option<AttrSemantics> {
-    lookup_in_map(all_attr_semantics(), name)
-}
-
-pub fn all_attr_types() -> &'static HashMap<String, AttrSemanticType> {
-    ATTR_TYPES.get_or_init(|| {
-        all_attr_semantics()
-            .iter()
-            .filter_map(|(name, sem)| {
-                AttrSemanticType::from_semantics(*sem).map(|ty| (name.clone(), ty))
-            })
-            .collect()
-    })
-}
-
-pub fn lookup_attr_type(name: &str) -> Option<AttrSemanticType> {
-    lookup_in_map(all_attr_types(), name)
-}
-
-pub fn is_reference_attr(name: &str) -> bool {
-    lookup_attr_type(name).is_some_and(AttrSemanticType::is_reference)
 }
 
 #[cfg(test)]
@@ -240,71 +136,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attlib_attr_types_covers_core_semantics_and_references() {
-        let all = all_attr_types();
-        assert!(all.len() > 4_000, "attlib.dat 只解出 {} 条", all.len());
-
-        assert_eq!(lookup_attr_type("POS"), Some(AttrSemanticType::Vec3));
-        assert_eq!(lookup_attr_type(" pos "), Some(AttrSemanticType::Vec3));
-        assert_eq!(lookup_attr_type("ORI"), Some(AttrSemanticType::Vec3));
-        assert_eq!(lookup_attr_type("HDIR"), Some(AttrSemanticType::Vec3));
-        assert_eq!(lookup_attr_type("DPOS"), Some(AttrSemanticType::DoubleArray));
-        assert_eq!(lookup_attr_type("SIF"), Some(AttrSemanticType::DoubleArray));
-        assert_eq!(lookup_attr_type("DESP"), Some(AttrSemanticType::DoubleArray));
-        assert_eq!(lookup_attr_type("PARA"), Some(AttrSemanticType::DoubleArray));
-        assert_eq!(lookup_attr_type("PURP"), Some(AttrSemanticType::Word));
-        assert_eq!(lookup_attr_type("JUSL"), Some(AttrSemanticType::Word));
-        assert_eq!(lookup_attr_type("DTYP"), Some(AttrSemanticType::Word));
-        assert_eq!(lookup_attr_type("BITE"), Some(AttrSemanticType::WordArray));
-        assert_eq!(lookup_attr_type("ALIGN"), Some(AttrSemanticType::String));
-        assert_eq!(lookup_attr_type("PXBS"), Some(AttrSemanticType::Double));
-        assert_eq!(lookup_attr_type("PXTS"), Some(AttrSemanticType::Double));
-        assert_eq!(lookup_attr_type("CRFA"), Some(AttrSemanticType::ElementArray));
-        assert_eq!(lookup_attr_type("RAWREF"), Some(AttrSemanticType::ElementArray));
-        assert_eq!(lookup_attr_type("SPRE"), Some(AttrSemanticType::Element));
-        assert_eq!(lookup_attr_type("CACHID"), Some(AttrSemanticType::Int));
-        assert_eq!(lookup_attr_type("CRCY"), Some(AttrSemanticType::Int));
-        assert_eq!(lookup_attr_type("CPSDAT"), Some(AttrSemanticType::IntArray));
-        assert!(all.contains_key("SPAMAP"));
-
-        for name in ["SPRE", "CATR", "OWNER", "DETR", "HREF", "TREF", "CRFA", "RAWREF"] {
-            assert!(is_reference_attr(name), "{name} 应判定为引用属性");
-        }
-        for name in ["NAME", "DESC", "POS", "PURP", "CACHID"] {
-            assert!(!is_reference_attr(name), "{name} 不应判定为引用属性");
+    fn hooks_follow_the_dictionary_the_caller_opened_in_both_orders() {
+        let open = |release: &str| {
+            let pack = e3d_io::SchemaPack::open_version(e3d_io::bundled_schema_root(), release)
+                .expect("fixture schema pack");
+            e3d_attlib::AttlibData::parse_file(pack.attlib().unwrap()).unwrap()
+        };
+        for order in [["e3d210", "e3d31"], ["e3d31", "e3d210"]] {
+            let first = open(order[0]);
+            let second = open(order[1]);
+            for (version, dictionary) in [(order[0], &first), (order[1], &second), (order[0], &first)] {
+                for name in ["STHOOK", "ENHOOK"] {
+                    assert_eq!(is_reference_attr(dictionary, name), version == "e3d210", "{version}: {name}");
+                }
+                assert!(!is_reference_attr(dictionary, "STHOOK1"), "do not hash away qualifiers");
+            }
         }
     }
 
     #[test]
-    fn resolve_attlib_path_supports_site_parent_and_single_version_root() {
-        let base = std::env::temp_dir().join(format!("aios-e3d-record-attlib-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let site_attlib = base.join("site").join("schema").join("binaries").join("attlib.dat");
-        std::fs::create_dir_all(site_attlib.parent().unwrap()).unwrap();
-        std::fs::write(&site_attlib, b"test").unwrap();
+    fn attlib_attr_types_covers_core_semantics_and_references() {
+        let all = all_attr_types(fixture_dictionary());
+        assert!(all.len() > 4_000, "attlib.dat 只解出 {} 条", all.len());
 
-        let exe = base.join("site").join("bin").join("app.exe");
-        let empty = base.join("empty");
-        let found_site = resolve_attlib_path_from(None, None, Some(&exe), &empty).unwrap();
-        assert_eq!(found_site, site_attlib);
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "POS"), Some(AttrSemanticType::Vec3));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), " pos "), Some(AttrSemanticType::Vec3));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "ORI"), Some(AttrSemanticType::Vec3));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "HDIR"), Some(AttrSemanticType::Vec3));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "DPOS"), Some(AttrSemanticType::DoubleArray));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "SIF"), Some(AttrSemanticType::DoubleArray));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "DESP"), Some(AttrSemanticType::DoubleArray));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "PARA"), Some(AttrSemanticType::DoubleArray));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "PURP"), Some(AttrSemanticType::Word));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "JUSL"), Some(AttrSemanticType::Word));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "DTYP"), Some(AttrSemanticType::Word));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "BITE"), Some(AttrSemanticType::WordArray));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "ALIGN"), Some(AttrSemanticType::String));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "PXBS"), Some(AttrSemanticType::Double));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "PXTS"), Some(AttrSemanticType::Double));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "CRFA"), Some(AttrSemanticType::ElementArray));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "RAWREF"), Some(AttrSemanticType::ElementArray));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "SPRE"), Some(AttrSemanticType::Element));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "CACHID"), Some(AttrSemanticType::Int));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "CRCY"), Some(AttrSemanticType::Int));
+        assert_eq!(lookup_attr_type(fixture_dictionary(), "CPSDAT"), Some(AttrSemanticType::IntArray));
+        assert!(all.contains_key("SPAMAP"));
 
-        let single_root = base.join("single");
-        let single_attlib = single_root.join("binaries").join("attlib.dat");
-        std::fs::create_dir_all(single_attlib.parent().unwrap()).unwrap();
-        std::fs::write(&single_attlib, b"test").unwrap();
-        let found_single = resolve_attlib_path_from(
-            None,
-            Some(single_root.as_os_str()),
-            Some(&exe),
-            &empty,
-        )
-        .unwrap();
-        assert_eq!(found_single, single_attlib);
-
-        let err = resolve_attlib_path_from(None, Some(empty.as_os_str()), None, &empty).unwrap_err();
-        assert!(err.iter().any(|p| p == &empty.join("binaries").join("attlib.dat")));
-        assert!(err.iter().any(|p| p == &empty.join("e3d31").join("binaries").join("attlib.dat")));
-
-        let _ = std::fs::remove_dir_all(&base);
+        for name in ["SPRE", "CATR", "OWNER", "DETR", "HREF", "TREF", "CRFA", "RAWREF"] {
+            assert!(is_reference_attr(fixture_dictionary(), name), "{name} 应判定为引用属性");
+        }
+        for name in ["NAME", "DESC", "POS", "PURP", "CACHID"] {
+            assert!(!is_reference_attr(fixture_dictionary(), name), "{name} 不应判定为引用属性");
+        }
     }
+
 }

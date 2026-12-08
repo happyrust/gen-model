@@ -236,8 +236,8 @@ pub fn classify_attribute_effect_with_meta(raw_name: &str, is_reference: bool) -
 }
 
 /// 某属性名是否为**引用类型**（`attlib.dat` 中的 `ELEMENT` / `ELEMENT_ARRAY`）——A2 ELEMENT 自动级联的数据源。
-pub fn attribute_is_reference(raw_name: &str) -> bool {
-    aios_e3d_record::attr_types::is_reference_attr(&normalize_attribute_name(raw_name))
+pub fn attribute_is_reference(dictionary: &e3d_attlib::AttlibData, raw_name: &str) -> bool {
+    aios_e3d_record::attr_types::is_reference_attr(dictionary, &normalize_attribute_name(raw_name))
 }
 
 /// 三态分类（向后兼容）：由细粒度效果归约——DataOnly→KnownNeutral、Unknown→Unknown、其余→AffectsModel。
@@ -585,7 +585,11 @@ fn collect_modified_attribute_names(modified: &ModifiedElement) -> Vec<String> {
 ///   （DirectGeometry/DependencyCascade/StructuralMembership/Unknown，含 `UDA:*`）记重生成；
 /// - `None` → 无动作。
 /// `model_skip_unread_attribute_changes` 已退役）——预览与窗口规划器因此天然同口径，
-pub fn classify_operation_effects(op: &EleOperationData) -> OperationEffectSummary {
+pub fn classify_operation_effects(dictionary: &e3d_attlib::AttlibData, op: &EleOperationData) -> OperationEffectSummary {
+    classify_operation_effects_with(op, |name| attribute_is_reference(dictionary, name))
+}
+
+fn classify_operation_effects_with(op: &EleOperationData, is_reference: impl Fn(&str) -> bool) -> OperationEffectSummary {
     let mut summary = OperationEffectSummary::default();
     match &op.detail {
         EleOperationDetail::Add(_) | EleOperationDetail::Deleted => {
@@ -620,7 +624,7 @@ pub fn classify_operation_effects(op: &EleOperationData) -> OperationEffectSumma
                     AttributeEffect::DataOnly
                 } else {
                     // A2：未命中静态清单的引用属性(att_type=ELEMENT)→DependencyCascade（进级联反查）。
-                    classify_attribute_effect_with_meta(name, attribute_is_reference(name))
+                    classify_attribute_effect_with_meta(name, is_reference(name))
                 };
                 if let Some(code) = raw_dchc_code(name) {
                     dchc = Some(dchc.map_or(code, |c| c.max(code)));
@@ -655,7 +659,11 @@ pub fn classify_operation_effects(op: &EleOperationData) -> OperationEffectSumma
 }
 
 /// 判定一次操作应如何处理模型（宁多勿漏）：由 [`classify_operation_effects`] 归约为三态动作。
-pub fn classify_operation_impact(op: &EleOperationData) -> OperationImpact { classify_operation_effects(op).impact() }
+pub fn classify_operation_impact(op: &EleOperationData) -> OperationImpact {
+    // The action does not distinguish Unknown from DependencyCascade: both regenerate.
+    // Only the detailed classification needs the project's reference dictionary.
+    classify_operation_effects_with(op, |_| false).impact()
+}
 
 /// Core3D R13 / T2c 第一批：这个已知 noun 的变化只会制造模型队列噪音。
 pub fn noun_is_no_geometry_model_entry(noun: &str) -> bool {
@@ -871,6 +879,15 @@ pub fn gated_children_delta(noun: &str, old: &RefU64Vec, new: &RefU64Vec) -> Opt
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_dictionary() -> &'static e3d_attlib::AttlibData {
+    static FIXTURE: std::sync::OnceLock<e3d_attlib::AttlibData> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let pack = e3d_io::SchemaPack::open_version(e3d_io::bundled_schema_root(), "e3d31").unwrap();
+        e3d_attlib::AttlibData::parse_file(pack.attlib().unwrap()).unwrap()
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -939,7 +956,7 @@ mod tests {
                 "{attr_name} must regenerate the pipe delivery unit"
             );
             assert_eq!(
-                classify_operation_effects(&op).effects,
+                classify_operation_effects(fixture_dictionary(), &op).effects,
                 vec![AttributeEffect::DependencyCascade],
                 "{attr_name} must participate in reverse-reference cascade"
             );
@@ -969,7 +986,7 @@ mod tests {
             "moving a structural part only needs an instance transform update"
         );
         assert_eq!(
-            classify_operation_effects(&modified_operation("SPRE")).effects,
+            classify_operation_effects(fixture_dictionary(), &modified_operation("SPRE")).effects,
             vec![AttributeEffect::DependencyCascade],
             "changing a WALL/STWALL profile reference must regenerate catalogue dependants"
         );
@@ -1075,15 +1092,15 @@ mod tests {
         assert_eq!(classify_operation_impact(&deleted), OperationImpact::Regen);
         assert_eq!(classify_operation_impact(&none), OperationImpact::Skip);
         let empty_modified = modified_operation_with_attrs(&[]);
-        let empty_summary = classify_operation_effects(&empty_modified);
+        let empty_summary = classify_operation_effects(fixture_dictionary(), &empty_modified);
         assert_eq!(empty_summary.impact(), OperationImpact::Regen);
         assert_eq!(empty_summary.effects, vec![AttributeEffect::Unknown]);
-        let mixed = classify_operation_effects(&modified_operation_with_attrs(&["NAME", "POS", "DIAM"]));
+        let mixed = classify_operation_effects(fixture_dictionary(), &modified_operation_with_attrs(&["NAME", "POS", "DIAM"]));
         assert_eq!(mixed.impact(), OperationImpact::Regen);
         assert!(mixed.effects.contains(&AttributeEffect::DataOnly));
         assert!(mixed.effects.contains(&AttributeEffect::TransformOnly));
         assert!(mixed.effects.contains(&AttributeEffect::DirectGeometry));
-        let data_and_transform = classify_operation_effects(&modified_operation_with_attrs(&["NAME", "ORI"]));
+        let data_and_transform = classify_operation_effects(fixture_dictionary(), &modified_operation_with_attrs(&["NAME", "ORI"]));
         assert_eq!(data_and_transform.impact(), OperationImpact::TransformOnly);
     }
 
@@ -1093,14 +1110,14 @@ mod tests {
         if let EleOperationDetail::Modified(modified) = &mut children.detail {
             modified.children_changed = Some(Default::default());
         }
-        let children_summary = classify_operation_effects(&children);
+        let children_summary = classify_operation_effects(fixture_dictionary(), &children);
         assert_eq!(children_summary.impact(), OperationImpact::Regen);
         assert!(children_summary.effects.contains(&AttributeEffect::StructuralMembership));
         let mut uda = modified_operation_with_attrs(&[]);
         if let EleOperationDetail::Modified(modified) = &mut uda.detail {
             modified.added_uda_attrs.insert(42, NamedAttrValue::StringType("custom geometry input".into()));
         }
-        let uda_summary = classify_operation_effects(&uda);
+        let uda_summary = classify_operation_effects(fixture_dictionary(), &uda);
         assert_eq!(uda_summary.impact(), OperationImpact::Regen);
         assert_eq!(uda_summary.changed_attributes, vec!["UDA:42"]);
         assert_eq!(uda_summary.effects, vec![AttributeEffect::Unknown]);
@@ -1167,12 +1184,12 @@ mod tests {
         if let EleOperationDetail::Modified(modified) = &mut reordered.detail {
             modified.children_changed = Some((RefU64Vec(vec![RefU64(1), RefU64(2)]), RefU64Vec(vec![RefU64(2), RefU64(1)])));
         }
-        assert_eq!(classify_operation_effects(&reordered).children_delta, Some(ChildrenDelta::Reordered));
+        assert_eq!(classify_operation_effects(fixture_dictionary(), &reordered).children_delta, Some(ChildrenDelta::Reordered));
         let mut membership = modified_operation_with_attrs(&[]);
         if let EleOperationDetail::Modified(modified) = &mut membership.detail {
             modified.children_changed = Some((RefU64Vec(vec![RefU64(1), RefU64(2)]), RefU64Vec(vec![RefU64(1), RefU64(3)])));
         }
-        assert_eq!(classify_operation_effects(&membership).children_delta, Some(ChildrenDelta::MemberChanged));
+        assert_eq!(classify_operation_effects(fixture_dictionary(), &membership).children_delta, Some(ChildrenDelta::MemberChanged));
     }
 
     #[test]
@@ -1355,7 +1372,7 @@ mod tests {
                 (NamedAttrValue::F32VecType(vec![1.0, 2.0, 3.0]), NamedAttrValue::F32VecType(vec![1.0, 9.0, 3.0])),
             );
         }
-        let summary = classify_operation_effects(&op);
+        let summary = classify_operation_effects(fixture_dictionary(), &op);
         assert_eq!(summary.qualified_changes, vec![("PARA".into(), 2)]);
         assert_eq!(summary.impact(), OperationImpact::Regen);
     }
@@ -1505,7 +1522,7 @@ mod tests {
     }
 
     fn runtime_attribute_names() -> BTreeSet<String> {
-        aios_e3d_record::attr_types::all_attr_types()
+        aios_e3d_record::attr_types::all_attr_types(fixture_dictionary())
             .keys()
             .map(|name| name.trim().to_ascii_uppercase())
             .filter(|name| !name.is_empty())
@@ -1644,18 +1661,18 @@ mod tests {
         }
         let table = dictionary_change_class_attr_names();
         for name in &table.direct_geometry {
-            assert!(!attribute_is_reference(name), "{name} 是 schema ELEMENT 引用，却登记在几何侧——重跑生成脚本");
+            assert!(!attribute_is_reference(fixture_dictionary(), name), "{name} 是 schema ELEMENT 引用，却登记在几何侧——重跑生成脚本");
         }
         for name in &table.dependency_cascade {
             let head_or_tail = matches!(raw_dchc_code(name), Some(1 | 2));
             assert!(
-                head_or_tail || attribute_is_reference(name),
+                head_or_tail || attribute_is_reference(fixture_dictionary(), name),
                 "{name} 既不是 DCHC=1/2 也不是 ELEMENT 引用，不该在级联侧"
             );
         }
         for (name, effect) in table.entries() {
             assert_eq!(
-                classify_attribute_effect_with_meta(name, attribute_is_reference(name)),
+                classify_attribute_effect_with_meta(name, attribute_is_reference(fixture_dictionary(), name)),
                 effect,
                 "{name}: 带 / 不带 meta 的分类必须同答"
             );
@@ -1719,7 +1736,7 @@ mod tests {
         let Some(dchc) = dictionary_change_classes() else {
             return; // 未导出字典的环境软跳过
         };
-        let attrs = aios_e3d_record::attr_types::all_attr_types();
+        let attrs = aios_e3d_record::attr_types::all_attr_types(fixture_dictionary());
         let mut total = 0usize;
         let mut compared = 0usize;
         for name in attrs.keys() {
@@ -1732,7 +1749,7 @@ mod tests {
                 continue;
             };
             compared += 1;
-            let effect = classify_attribute_effect_with_meta(&name, attribute_is_reference(&name));
+            let effect = classify_attribute_effect_with_meta(&name, attribute_is_reference(fixture_dictionary(), &name));
             if *code != 0 {
                 assert_ne!(effect, AttributeEffect::DataOnly, "{name}: DCHC={code} 不能被完全跳过");
             }
@@ -2188,7 +2205,7 @@ mod tests {
     #[test]
     fn the_group_member_pointer_is_not_a_geometry_dependency() {
         assert_eq!(raw_dchc_code("GPREF"), None, "GPREF 进了字典快照？那这条例外该撤掉，改走两票");
-        assert!(attribute_is_reference("GPREF"), "GPREF 不再是 ELEMENT 引用，A2 分支不再命中，本例外需重新评估");
+        assert!(attribute_is_reference(fixture_dictionary(), "GPREF"), "GPREF 不再是 ELEMENT 引用，A2 分支不再命中，本例外需重新评估");
         assert!(!generation_reads_attribute("GPREF"), "生成器读了 GPREF？那是显示域之外的用途，短路会漏算");
         for spelling in ["GPREF", "gpref", "att.GPREF", " GPREF "] {
             assert!(attribute_is_group_member_pointer(spelling), "{spelling} 应命中分组成员指针门");
@@ -2334,7 +2351,7 @@ mod tests {
         assert_eq!(change_metadata_tier(&support(&["NAME", "COMPRE"])), None);
         let mut op = modified_operation("COMPRE");
         set_operation_noun(&mut op, "ANCI");
-        let summary = classify_operation_effects(&op);
+        let summary = classify_operation_effects(fixture_dictionary(), &op);
         assert_eq!(summary.impact(), OperationImpact::Regen);
         assert_eq!(summary.effects, vec![AttributeEffect::DependencyCascade]);
         // 对照：同一只支撑件只改名，门照旧放行——收紧的是 `COMPRE` 这一格，不是把门关上。
@@ -2416,7 +2433,7 @@ mod tests {
         assert_eq!(metadata_only_tier(["CACHID"]), Some(NoModelTier::CacheStamp));
         assert_eq!(classify_operation_impact(&modified_operation_with_attrs(&["CACHID", "DIR"])), OperationImpact::Regen);
         assert_eq!(classify_operation_impact(&modified_operation_with_attrs(&["NAME", "DESC"])), OperationImpact::Skip);
-        let mixed = classify_operation_effects(&modified_operation_with_attrs(&["NAME", "DUTY"]));
+        let mixed = classify_operation_effects(fixture_dictionary(), &modified_operation_with_attrs(&["NAME", "DUTY"]));
         assert_eq!(mixed.impact(), OperationImpact::Skip);
         assert_eq!(mixed.effects, vec![AttributeEffect::DataOnly]);
         assert_eq!(classify_operation_impact(&modified_operation_with_attrs(&["NAME", "DIR"])), OperationImpact::Regen);
@@ -2439,14 +2456,14 @@ mod tests {
 
     #[test]
     fn att_meta_all_attributes_classify_and_references_affect_model() {
-        let attrs = aios_e3d_record::attr_types::all_attr_types();
+        let attrs = aios_e3d_record::attr_types::all_attr_types(fixture_dictionary());
         let mut total = 0usize;
         let mut refs = 0usize;
         for name in attrs.keys() {
             if name.is_empty() {
                 continue;
             }
-            let is_ref = attribute_is_reference(name);
+            let is_ref = attribute_is_reference(fixture_dictionary(), name);
             let eff = classify_attribute_effect_with_meta(name, is_ref);
             total += 1;
             if is_ref {
@@ -2519,15 +2536,15 @@ mod tests {
     #[test]
     fn ref_list_attributes_take_the_ordinary_classification_path() {
         for name in ["CONNRE", "ACRLI", "COCORE", "DCRFA", "DMFA"] {
-            assert!(attribute_is_reference(name), "{name}");
+            assert!(attribute_is_reference(fixture_dictionary(), name), "{name}");
             assert!(attribute_is_metadata_only(name), "{name}");
             assert_eq!(classify_operation_impact(&modified_operation(name)), OperationImpact::Skip, "{name}");
         }
         for name in ["CRFA", "CFRA"] {
-            assert!(attribute_is_reference(name), "{name}");
+            assert!(attribute_is_reference(fixture_dictionary(), name), "{name}");
             assert!(!attribute_is_metadata_only(name), "{name}");
             assert_eq!(
-                classify_attribute_effect_with_meta(name, attribute_is_reference(name)),
+                classify_attribute_effect_with_meta(name, attribute_is_reference(fixture_dictionary(), name)),
                 AttributeEffect::DependencyCascade,
                 "{name}"
             );

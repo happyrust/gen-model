@@ -444,17 +444,17 @@ pub(crate) fn value_ref_targets(value: &NamedAttrValue) -> Vec<RefnoEnum> {
     }
 }
 
-pub(crate) fn reference_edge_eligible(name: &str) -> bool {
-    if attribute_is_reference(name) {
+pub(crate) fn reference_edge_eligible(dictionary: &e3d_attlib::AttlibData, name: &str) -> bool {
+    if attribute_is_reference(dictionary, name) {
         return crate::model_domain::model_impact::normalize_attribute_name(name) != "OWNER";
     }
     classify_attribute_effect(name) == AttributeEffect::DependencyCascade
 }
 
-pub fn reference_cascade_targets(att: &NamedAttrMap, referrer: RefnoEnum) -> Vec<RefnoEnum> {
+pub fn reference_cascade_targets(dictionary: &e3d_attlib::AttlibData, att: &NamedAttrMap, referrer: RefnoEnum) -> Vec<RefnoEnum> {
     let mut out: Vec<RefnoEnum> = Vec::new();
     for (name, value) in att.map.iter() {
-        if !reference_edge_eligible(name) {
+        if !reference_edge_eligible(dictionary, name) {
             continue;
         }
         for target in value_ref_targets(value) {
@@ -473,12 +473,12 @@ pub struct ReverseRefEdges {
     pub purge: bool,
 }
 
-pub fn extract_reverse_ref_edges(op: &EleOperationData) -> ReverseRefEdges {
+pub fn extract_reverse_ref_edges(dictionary: &e3d_attlib::AttlibData, op: &EleOperationData) -> ReverseRefEdges {
     let referrer = RefnoEnum::from(op.refno);
     let referenced = match &op.detail {
-        EleOperationDetail::Add(ele) => reference_cascade_targets(ele.att_map(), referrer),
+        EleOperationDetail::Add(ele) => reference_cascade_targets(dictionary, ele.att_map(), referrer),
         EleOperationDetail::Modified(m) => {
-            reference_cascade_targets(m.current_data.att_map(), referrer)
+            reference_cascade_targets(dictionary, m.current_data.att_map(), referrer)
         }
         EleOperationDetail::Deleted | EleOperationDetail::None => Vec::new(),
     };
@@ -495,6 +495,7 @@ pub(crate) fn render_ref_rev_edge(referrer: &str, referenced: RefnoEnum) -> Stri
 }
 
 pub fn build_reverse_index_statements(
+    dictionary: &e3d_attlib::AttlibData,
     range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
 ) -> Vec<String> {
     let mut stmts = Vec::new();
@@ -504,7 +505,7 @@ pub fn build_reverse_index_statements(
             if matches!(op.detail, EleOperationDetail::None) {
                 continue;
             }
-            let edges = extract_reverse_ref_edges(op);
+            let edges = extract_reverse_ref_edges(dictionary, op);
             let referrer = edges.referrer.to_pe_key();
             stmts.push(format!("DELETE {referrer}->ref_rev;"));
             if edges.purge || edges.referenced.is_empty() {

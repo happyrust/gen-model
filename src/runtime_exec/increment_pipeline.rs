@@ -1185,7 +1185,8 @@ impl IncrementPipeline {
         let reverse_index_statements = if env.data_face.is_read_through() {
             Vec::new()
         } else {
-            crate::runtime_exec::batch_types::build_reverse_index_statements(&range_eles)
+            let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
+            crate::runtime_exec::batch_types::build_reverse_index_statements(schema.attlib(), &range_eles)
         };
 
         // 水位推进要顺手存下右端那条保存的写入时刻（plant-ui ADR-0019 Q6）：文件被换回
@@ -1981,8 +1982,8 @@ impl IncrementPipeline {
     async fn maintain_reverse_index(
         range_eles: &BTreeMap<u32, Vec<EleOperationData>>,
     ) -> anyhow::Result<()> {
-        let statements =
-            crate::runtime_exec::batch_types::build_reverse_index_statements(range_eles);
+        let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
+        let statements = crate::runtime_exec::batch_types::build_reverse_index_statements(schema.attlib(), range_eles);
         if statements.is_empty() {
             return Ok(());
         }
@@ -2094,7 +2095,7 @@ mod cache_tests {
         // CATA 闭包解析仍在 Task（plan 2026-09-06 §3 D6 (a)：解析失败拦水位的口径保留），
         let cata = at("cata_dependency::resolve_dependency_rows_on(");
         let invalidate = at("Self::invalidate_caches(&cache_refnos)");
-        let reverse_index = at("build_reverse_index_statements(&range_eles)");
+        let reverse_index = at("build_reverse_index_statements(schema.attlib(), &range_eles)");
         let datacenter = at(
             "Self::datacenter_statements(env.db, &range_eles, db_type, dbnum, &session_time_of)",
         );
@@ -2184,7 +2185,7 @@ mod cache_tests {
         );
         let statements = IncrementPipeline::render_persist_statements(&range, 7996)
             .into_iter()
-            .chain(crate::runtime_exec::batch_types::build_reverse_index_statements(&range))
+            .chain(crate::runtime_exec::batch_types::build_reverse_index_statements(crate::model_domain::model_impact::fixture_dictionary(), &range))
             .collect::<Vec<_>>();
         assert_eq!(
             statements.len(),
@@ -2285,7 +2286,7 @@ mod cache_tests {
             .find("if env.data_face.is_read_through() {")
             .expect("反向索引渲染必须先问形态（ADR-063 D2）");
         let rendered = body
-            .find("build_reverse_index_statements(&range_eles)")
+            .find("build_reverse_index_statements(schema.attlib(), &range_eles)")
             .expect("渲染还在 Task");
         assert!(guarded < rendered, "读透形态必须在渲染之前就跳过");
         let artifact = body

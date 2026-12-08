@@ -283,6 +283,7 @@ pub struct ReverseIndexRebuildReport {
 /// Extract all reverse-reference rows represented by complete current-state
 /// attribute maps. This is the pure seam shared by the live full rebuild and
 pub fn collect_reverse_index_rows<'a>(
+    dictionary: &e3d_attlib::AttlibData,
     attmaps: impl IntoIterator<Item = &'a NamedAttrMap>,
 ) -> Vec<(RefnoEnum, RefnoEnum)> {
     let mut rows = Vec::new();
@@ -291,7 +292,7 @@ pub fn collect_reverse_index_rows<'a>(
             continue;
         };
         rows.extend(
-            reference_cascade_targets(att, referrer)
+            reference_cascade_targets(dictionary, att, referrer)
                 .into_iter()
                 .map(|referenced| (referrer, referenced)),
         );
@@ -389,6 +390,7 @@ pub(crate) async fn insert_reverse_index_stage_rows(
 /// 只重建这批引用者的出向 `ref_rev` 边——增量维护失败后的定点修复。
 /// 形状与 [`build_reverse_index_statements`] 一致：先按元素自身的邻接清掉旧的出向边，
 pub async fn repair_reverse_index_for(referrers: &[RefnoEnum]) -> anyhow::Result<()> {
+    let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
     const CHUNK: usize = 500;
     for chunk in referrers.chunks(CHUNK) {
         let deletes = chunk
@@ -415,7 +417,7 @@ pub async fn repair_reverse_index_for(referrers: &[RefnoEnum]) -> anyhow::Result
         let value: surrealdb::Value = response
             .take(0)
             .map_err(|e| anyhow::anyhow!("解码待修复引用者的当前属性失败: {e}"))?;
-        let rows = collect_reverse_index_rows(&decode_reverse_index_attmaps(value)?);
+        let rows = collect_reverse_index_rows(schema.attlib(), &decode_reverse_index_attmaps(value)?);
         if rows.is_empty() {
             continue;
         }
@@ -439,6 +441,7 @@ pub async fn repair_reverse_index_for(referrers: &[RefnoEnum]) -> anyhow::Result
 /// This is intentionally an explicit service operation rather than part of the
 /// changes remain covered by [`build_reverse_index_statements`].
 pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport> {
+    let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
     const STAGE_TABLE: &str = "ref_rev_rebuild";
     // 200 而不是 500：每批 `SELECT VALUE refno.*` 的响应在真库上约 120 KB（500 条），
     // WebSocket 客户端累计到第 97 批左右就撞 `receiving from an empty and closed
@@ -492,7 +495,7 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
             let attmaps = decode_reverse_index_attmaps(value)?;
             scanned_elements += attmaps.len();
 
-            let rows = collect_reverse_index_rows(&attmaps)
+            let rows = collect_reverse_index_rows(schema.attlib(), &attmaps)
                 .into_iter()
                 .filter(|edge| seen_edges.insert(*edge))
                 .collect::<Vec<_>>();
@@ -529,7 +532,7 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
                 let count = attmaps.len();
                 orphan_noun_elements += count;
                 scanned_elements += count;
-                let rows = collect_reverse_index_rows(&attmaps)
+                let rows = collect_reverse_index_rows(schema.attlib(), &attmaps)
                     .into_iter()
                     .filter(|edge| seen_edges.insert(*edge))
                     .collect::<Vec<_>>();
