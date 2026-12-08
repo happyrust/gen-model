@@ -1,5 +1,5 @@
 //! 刚体前移（ADR-066）——「只动方位」的窗口不重算网格，只把投影记录左乘一个刚体增量，再按
-//! regen 同款发布一次。本模块是它的**纯函数层**：分桶判据、锚点匹配、记录前移、线格式，一个
+//! regen 同款发布一次。本模块是它的**纯函数层**：分桶判据、线格式（锚点匹配与记录前移碰投影记录，住在 `fast_model::rigid_republish`），一个
 //! I/O 都没有，`mem://` 之外可测。文件侧（候选链、`Δ`、三条排除）由
 //! `window_root_plan::WindowRootSources::collect` 算好喂进来（S4b B4）；发布侧（投影提交、
 //! `persist_root_for_file_round`）在 S4b B6 接。计划：
@@ -10,8 +10,7 @@ use aios_core::RefnoEnum;
 use glam::{DMat3, DMat4, DVec3, DVec4};
 use serde::{Deserialize, Serialize};
 
-use crate::model_domain::generation_root::{GenerationRoot, refno_to_e3d};
-use crate::fast_model::model_memory_store::{ProjectedGeometry, packed_refno};
+use crate::model_domain::generation_root::GenerationRoot;
 
 /// 线性部分与单位阵逐元素之差小于它就当纯平移。
 pub const PURE_TRANSLATION_EPSILON: f64 = 1e-9;
@@ -23,7 +22,7 @@ pub struct TransformAnchor {
     pub delta: DMat4,
 }
 
-/// `transform` 桶里的一根：走便宜路，名下记录按 [`nearest_anchor`] 各乘各的 `Δ`。
+/// `transform` 桶里的一根：走便宜路，名下记录按 `rigid_republish::nearest_anchor` 各乘各的 `Δ`。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransformRoot {
     pub root: GenerationRoot,
@@ -154,15 +153,6 @@ fn classify_one(
     Ok(anchors)
 }
 
-/// 记录该乘哪个 `Δ`：`ancestors` 是「自身 → 顶层」序，第一个命中锚点集的就是最近的锚点祖先
-pub fn nearest_anchor<'a>(record: &ProjectedGeometry, anchors: &'a [TransformAnchor]) -> Option<&'a TransformAnchor> {
-    record.ancestors.iter().find_map(|packed| {
-        anchors
-            .iter()
-            .find(|anchor| packed_refno(refno_to_e3d(anchor.refno)) == *packed)
-    })
-}
-
 /// `Δ` 是不是纯平移：线性部分与单位阵逐元素之差都小于 [`PURE_TRANSLATION_EPSILON`]、且最后一行
 /// 是 `(0, 0, 0, 1)`，返回平移量。旋转 / 缩放 / 投影任一不满足都回 `None`。
 pub fn pure_translation(delta: &DMat4) -> Option<DVec3> {
@@ -198,43 +188,6 @@ pub fn bounds_of_points(points: impl IntoIterator<Item = DVec3>) -> Option<[[f32
         max = max.max(point);
     }
     Some([[min.x as f32, min.y as f32, min.z as f32], [max.x as f32, max.y as f32, max.z as f32],])
-}
-
-/// 把一根的记录按锚点前移到 `target_sesno`（ADR-066 D3 / D4 的记录半边）。
-/// - `record_id` / `geometry_id` / `mesh_id` / `shape` / `tube` / `ancestors` 一个字不动。
-pub fn republish_records(
-    records: Vec<ProjectedGeometry>,
-    anchors: &[TransformAnchor],
-    planned_base_sesno: u32,
-    target_sesno: u32,
-    mut bounds: impl FnMut(&ProjectedGeometry, DMat4) -> anyhow::Result<[[f32; 3]; 2]>,
-) -> anyhow::Result<Vec<ProjectedGeometry>> {
-    records
-        .into_iter()
-        .map(|mut record| {
-            if record.source_sesno == target_sesno {
-                // 已由别的根前移 / 重算到 T（嵌套根共有记录、窗口重放）：不再乘 Δ。
-                return Ok(record);
-            }
-            anyhow::ensure!(
-                record.source_sesno <= planned_base_sesno,
-                "record {} sits at sesno {} — newer than the planned baseline {planned_base_sesno} \
-                 yet not at the target {target_sesno}; Δ does not apply to it",
-                record.record_id,
-                record.source_sesno
-            );
-            if let Some(anchor) = nearest_anchor(&record, anchors) {
-                let world = anchor.delta * record.world_transform;
-                record.world_bounds = match pure_translation(&anchor.delta) {
-                    Some(t) => translate_bounds(record.world_bounds, t),
-                    None => bounds(&record, world)?,
-                };
-                record.world_transform = world;
-            }
-            record.source_sesno = target_sesno;
-            Ok(record)
-        })
-        .collect()
 }
 
 /// 线格式里的矩阵：glam 列主序 16 个 f64。相等**按位**比——线格式要能 `Eq`（`ModelUpdatePlan` 与
@@ -319,7 +272,8 @@ pub fn republish_gate(
 mod tests {
     use super::*;
     use crate::model_domain::generation_root::{GenerationRootKind, refno_from_e3d};
-    use crate::fast_model::model_memory_store::{ProjectedShape, ProjectedTube};
+    use crate::fast_model::model_memory_store::{ProjectedGeometry, ProjectedShape, ProjectedTube, packed_refno};
+    use crate::fast_model::rigid_republish::{nearest_anchor, republish_records};
     use e3d_io::refno::RefNo;
     use e3d_model::elmodl::GeometryId;
 

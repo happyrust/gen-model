@@ -148,6 +148,8 @@ pub mod batch_queue;
 pub mod cross_db_handoff;
 pub mod name_keyed_ledger;
 pub mod model_source;
+/// 刚体前移的记录半边：投影记录按锚点左乘 `Δ`（判据与线格式在 `model_domain::rigid_motion`）。
+pub mod rigid_republish;
 
 use aios_core::RefU64;
 use dashmap::{DashMap, DashSet};

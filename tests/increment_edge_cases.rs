@@ -33,10 +33,11 @@ use aios_database::model_domain::{
     model_update_plan::ModelWorkAction,
     rigid_motion::{
         CandidateKind, RepublishGate, TransformAnchor, WindowCandidate, classify_transform_roots,
-        nearest_anchor, pure_translation, republish_gate, republish_records, translate_bounds,
+        pure_translation, republish_gate, translate_bounds,
     },
 };
 use aios_database::fast_model::{
+    rigid_republish::{nearest_anchor, republish_records},
     window_root_plan::{
         PersistedRoot, RemovedUnit, WindowImpact, delete_coverage_gap_warning, plan_window_roots,
         uncovered_removed_units,

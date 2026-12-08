@@ -34,8 +34,9 @@ use crate::store_ops::geom_error::GeometryFailurePolicy;
 use crate::e3d_direct::mdb_membership;
 use crate::fast_model::model_source;
 use crate::model_domain::rigid_motion::{
-    RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
+    RepublishGate, TransformAnchor, bounds_of_points, republish_gate,
 };
+use crate::fast_model::rigid_republish::republish_records;
 use crate::fast_model::e3d_mesh_store::{LineKind, baked_lines_id, ensure_lines_file, read_mesh_file};
 use crate::fast_model::historical_input::HistoricalInputLru;
 use crate::fast_model::model_memory_store::{
