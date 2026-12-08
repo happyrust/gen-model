@@ -234,7 +234,7 @@ fn busy_now() -> bool {
     if HOLDS.load(Ordering::Acquire) > 0 {
         return true;
     }
-    let gate = crate::fast_model::concurrency::snapshot();
+    let gate = crate::store_ops::concurrency::snapshot();
     if gate.active > 0 || gate.waiting > 0 {
         return true;
     }

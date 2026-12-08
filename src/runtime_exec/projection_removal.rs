@@ -253,7 +253,7 @@ async fn write_database_tombstone(
     affected_roots: &[RefNo],
 ) -> anyhow::Result<()> {
     if nodes.len() >= TOMBSTONE_LANES_AT
-        && let Some(lanes) = crate::fast_model::model_write_lanes::lanes().await
+        && let Some(lanes) = crate::store_ops::model_write_lanes::lanes().await
     {
         // 节点自己的祖先链，分层用（[`tombstone_levels`]）。读不到就只凭投影里的记录分层：分层只是排次序，
         let chains_probe = crate::bench_probe::span("remove.tombstone.chains");
@@ -272,7 +272,7 @@ async fn write_database_tombstone(
         match landed {
             Ok(()) => return Ok(()),
             Err(error) => {
-                crate::fast_model::model_write_lanes::retire(&lanes, &error);
+                crate::store_ops::model_write_lanes::retire(&lanes, &error);
                 log::warn!("[模型墓碑] 写道上没落完，改在共享连接上逐根写: {error:#}");
             }
         }
@@ -751,7 +751,7 @@ mod tests {
                 assert_eq!(statements.len(), 1, "递增单独一句");
                 assert!(statements[0].contains("spatial_epoch:current"));
             }
-            crate::fast_model::model_write_lanes::run_on(&lanes, statements, "tombstone test")
+            crate::store_ops::model_write_lanes::run_on(&lanes, statements, "tombstone test")
         })
         .await
         .unwrap();
@@ -886,7 +886,7 @@ mod tests {
                 if statements[0].starts_with("BEGIN TRANSACTION;") {
                     batches.lock().unwrap().push(statements.clone());
                 }
-                crate::fast_model::model_write_lanes::run_on(&lanes, statements, "tombstone test")
+                crate::store_ops::model_write_lanes::run_on(&lanes, statements, "tombstone test")
             },
         )
         .await
@@ -944,7 +944,7 @@ mod tests {
                 if statements[0].starts_with("BEGIN TRANSACTION;") {
                     anyhow::bail!("lane down");
                 }
-                crate::fast_model::model_write_lanes::run_on(lanes, statements, "tombstone test")
+                crate::store_ops::model_write_lanes::run_on(lanes, statements, "tombstone test")
                     .await
             }
         })

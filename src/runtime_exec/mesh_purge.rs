@@ -350,12 +350,12 @@ pub(crate) async fn delete_inst_geo_rows(
         .collect::<Vec<_>>();
     if keys.len() > INST_GEO_DELETE_BATCH
         && std::ptr::eq(db, &*aios_core::SUL_DB)
-        && let Some(lanes) = crate::fast_model::model_write_lanes::lanes().await
+        && let Some(lanes) = crate::store_ops::model_write_lanes::lanes().await
     {
         match delete_inst_geo_rows_on_lanes(&keys, &lanes).await {
             Ok(purge) => return Ok(purge),
             Err(error) => {
-                crate::fast_model::model_write_lanes::retire(&lanes, &error);
+                crate::store_ops::model_write_lanes::retire(&lanes, &error);
                 log::warn!("[mesh-purge] 写道删 inst_geo 未完成，退回共享连接串行补完: {error:#}");
             }
         }
@@ -380,7 +380,7 @@ const INST_GEO_LANES_ROUNDS_PER_SLICE: usize = 2;
 
 async fn delete_inst_geo_rows_on_lanes(
     keys: &[&String],
-    lanes: &crate::fast_model::model_write_lanes::WriteLanes,
+    lanes: &crate::store_ops::model_write_lanes::WriteLanes,
 ) -> anyhow::Result<InstGeoRowsPurge> {
     let chunks: Vec<&[&String]> = keys.chunks(INST_GEO_DELETE_BATCH).collect();
     let slice_chunks = lanes
@@ -1372,7 +1372,7 @@ mod tests {
         db.query(creates.join("\n")).await.unwrap().check().unwrap();
 
         let keys: Vec<&String> = ids.iter().collect();
-        let lanes = crate::fast_model::model_write_lanes::WriteLanes::from_connections(vec![db.clone()]);
+        let lanes = crate::store_ops::model_write_lanes::WriteLanes::from_connections(vec![db.clone()]);
         let purge = delete_inst_geo_rows_on_lanes(&keys, &lanes).await.unwrap();
         assert_eq!(purge.removed, total_free);
         assert_eq!(purge.in_use, BTreeSet::from(["used_by_geo".to_owned(), "used_by_tubi".to_owned()]));

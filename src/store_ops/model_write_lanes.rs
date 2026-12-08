@@ -40,7 +40,7 @@ impl WriteLanes {
     /// 连上配置里那台库，开 `width` 条。任何一条连不上就整组不要。
     async fn open(width: usize) -> anyhow::Result<Arc<Self>> {
         let connecting = futures::future::try_join_all(
-            (0..width).map(|_| super::model_read_pool::open_connection()),
+            (0..width).map(|_| super::model_connection::open_connection()),
         );
         let connections = tokio::time::timeout(OPEN_LIMIT, connecting)
             .await

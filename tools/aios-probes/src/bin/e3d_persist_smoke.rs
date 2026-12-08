@@ -136,7 +136,7 @@ async fn main() -> anyhow::Result<()> {
         other => anyhow::bail!("--roots 只认 zone | file | site，给的是 {other}"),
     };
     println!("ROOTS level={roots_level} count={}", roots.len());
-    let gate_before = aios_database::fast_model::concurrency::snapshot();
+    let gate_before = aios_database::store_ops::concurrency::snapshot();
     // 生成那一段的分档账：`model root generated` 只答「墙钟压在哪一根」，这两档答
     // 「那一根里面是哪一层」——几何侧的 choke point（e3d-model 自己的 RAII 计时器，
     // 各档**嵌套**、不可相加）与源库读取（e3d-io 的读计数）。都是进程级累计量，
@@ -152,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("生成 {dbnum}"))?;
     let generated_at = started.elapsed();
-    let gate_after = aios_database::fast_model::concurrency::snapshot();
+    let gate_after = aios_database::store_ops::concurrency::snapshot();
 
     // 生成这两行先打出来再去等落库：落库挂了的时候，生成侧的数正是要看的那份，
     println!(

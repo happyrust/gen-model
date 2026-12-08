@@ -573,7 +573,7 @@ mod tests {
         assert!(source.contains("std::env::var(READ_CONNECTIONS_ENV)"));
         assert!(source.contains("std::env::var(WRITE_LANES_ENV)"));
 
-        let pool = production(include_str!("model_read_pool.rs"));
+        let pool = production(include_str!("../fast_model/model_read_pool.rs"));
         assert!(
             pool.contains("ReadLeaseGate::with_width(")
                 && pool.contains("configured_read_connections"),

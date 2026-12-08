@@ -723,7 +723,7 @@ pub async fn gen_cata_geos(
 
     let unique_cata_cnt = all_unique_keys.len();
     let batch_size =
-        crate::fast_model::concurrency::geometry_gate().chunk_size(all_unique_keys.len());
+        crate::store_ops::concurrency::geometry_gate().chunk_size(all_unique_keys.len());
     let batch_chunks_cnt = all_unique_keys.len().div_ceil(batch_size);
     let test_refno = db_option.get_test_refno();
     #[cfg(feature = "profile")]
@@ -1647,11 +1647,11 @@ pub async fn gen_cata_geos_parallel_optimized(
     // 信号量（CPU*2 夹 4..16），与其他 fan-out 的宽度互不知情，正是 ADR-041
     info!(
         "⚙️ 并发任务数由几何并发闸限住（额度: {}）",
-        crate::fast_model::concurrency::geometry_gate().quota()
+        crate::store_ops::concurrency::geometry_gate().quota()
     );
 
     // fan-out 的分块宽度与实际许可额度同源，最多只创建 quota 个叶子任务；
-    let batch_size = crate::fast_model::concurrency::geometry_gate().chunk_size(unique_cata_cnt);
+    let batch_size = crate::store_ops::concurrency::geometry_gate().chunk_size(unique_cata_cnt);
 
     info!("📦 批次大小: {}", batch_size);
 
@@ -1669,7 +1669,7 @@ pub async fn gen_cata_geos_parallel_optimized(
         let sender = sender.clone();
         let db_option = db_option.clone();
 
-        let task = crate::fast_model::concurrency::spawn_gated_leaf(async move {
+        let task = crate::store_ops::concurrency::spawn_gated_leaf(async move {
             let batch_start = Instant::now();
 
             info!(

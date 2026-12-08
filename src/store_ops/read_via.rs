@@ -29,14 +29,14 @@ pub(crate) async fn read_in_order(
 ) -> anyhow::Result<()> {
     let lanes = match via {
         ReadVia::Durable if statements.len() >= LANE_READS_AT => {
-            crate::fast_model::model_write_lanes::lanes().await
+            crate::store_ops::model_write_lanes::lanes().await
         }
         _ => None,
     };
     let lane_error =
         read_in_order_on(via.connection(), lanes.as_deref(), &statements, &mut absorb).await?;
     if let (Some(lanes), Some(error)) = (&lanes, lane_error) {
-        crate::fast_model::model_write_lanes::retire(lanes, &error);
+        crate::store_ops::model_write_lanes::retire(lanes, &error);
         log::warn!("[只读查询] 写道上没读完，剩下的改在共享连接上读了: {error:#}");
     }
     Ok(())
@@ -44,7 +44,7 @@ pub(crate) async fn read_in_order(
 
 async fn read_in_order_on(
     db: &Surreal<Any>,
-    lanes: Option<&crate::fast_model::model_write_lanes::WriteLanes>,
+    lanes: Option<&crate::store_ops::model_write_lanes::WriteLanes>,
     statements: &[String],
     absorb: &mut impl FnMut(usize, Result<surrealdb::Response, surrealdb::Error>) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<anyhow::Error>> {

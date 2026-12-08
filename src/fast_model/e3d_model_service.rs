@@ -477,7 +477,7 @@ pub(crate) fn spawn_generation_worker(
     mesh_dir: PathBuf,
     rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
 ) -> impl std::future::Future<Output = anyhow::Result<()>> {
-    crate::fast_model::concurrency::run_gated_cpu(move || {
+    crate::store_ops::concurrency::run_gated_cpu(move || {
         let mut cache = checkout_cache(&caches);
         let mut lod1_cache =
             crate::fast_model::mesh_lod1::lod1_enabled().then(CatalogueMeshCache::default);
@@ -952,7 +952,7 @@ impl E3dModelService {
         loop {
             // Top the pool back up: a worker that found the budget spent
             // returned its permit rather than sit on it, so it has to be
-            let wanted = crate::fast_model::concurrency::resident_workers(queue.claimable());
+            let wanted = crate::store_ops::concurrency::resident_workers(queue.claimable());
             while workers.len() < wanted {
                 workers.push(spawn_generation_worker(
                     input.set.clone(),
@@ -1633,7 +1633,7 @@ impl E3dModelService {
             let set = Arc::clone(&input.set);
             let mesh_dir = self.mesh_dir.clone();
             let (returned_l0, returned_l1, outcome) =
-                crate::fast_model::concurrency::run_gated_cpu(move || {
+                crate::store_ops::concurrency::run_gated_cpu(move || {
                     let outcome = crate::fast_model::mesh_lod1::backfill_lod1_root(
                         &set,
                         root,

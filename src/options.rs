@@ -1685,7 +1685,7 @@ fn effective_data_batch_workers(configured: Option<usize>) -> usize {
 }
 
 /// 几何并发闸额度的配置探测（`DbOption.toml` 的 `geometry_workers`，specs/023）。
-/// 返回三态，调用方（`fast_model::concurrency`）据此裁决：
+/// 返回三态，调用方（`store_ops::concurrency`）据此裁决：
 /// * `Ok(None)`——没配（缺文件或缺键），回落默认 = 物理核数；
 /// * `Err(说明)`——配了但**不是 ≥1 的整数**，必须**启动失败**。
 /// 为什么不走 [`DbOptionExtFields`]：扩展表任一字段类型写错时整表回落默认值、

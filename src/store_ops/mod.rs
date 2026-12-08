@@ -18,3 +18,6 @@ pub mod write_state;
 /// 终态任务的落盘账本 + 进程内归档（`/api/v1/tasks` 重启后还翻得到历史，计划 2026-10-24 W5）。
 pub mod task_history_log;
 pub mod task_registry;
+pub mod concurrency;
+pub mod model_write_lanes;
+pub mod model_connection;

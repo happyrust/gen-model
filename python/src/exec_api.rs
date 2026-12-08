@@ -413,7 +413,7 @@ pub fn full_init(
             // 与 run_cli 同款（specs/023）：几何并发闸额度非法必须启动失败，
             // live A/B 与 testbed 正是靠这条路把额度=1 / 额度=核数两档跑出来的。
             let geometry_workers =
-                aios_database::fast_model::concurrency::validate_geometry_concurrency_config()
+                aios_database::store_ops::concurrency::validate_geometry_concurrency_config()
                     .map_err(|error| anyhow::anyhow!("几何并发闸配置非法，拒绝初始化：{error}"))?;
             println!("几何并发闸额度 = {geometry_workers}（geometry_workers 未配置时取物理核数）");
 

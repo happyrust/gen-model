@@ -353,12 +353,12 @@ fn render_room_membership_delete_transaction(pe_keys: &[String]) -> String {
 /// （[`delete_room_membership_in_transactions`]），与原来一样——增量窗口的删除清理、重生成收尾一次只有几个构件，
 async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyhow::Result<()> {
     if refnos.len() > chunk_size
-        && let Some(lanes) = crate::fast_model::model_write_lanes::lanes().await
+        && let Some(lanes) = crate::store_ops::model_write_lanes::lanes().await
     {
         match delete_room_membership_on_lanes(refnos, chunk_size, &lanes).await {
             Ok(()) => return Ok(()),
             Err(error) => {
-                crate::fast_model::model_write_lanes::retire(&lanes, &error);
+                crate::store_ops::model_write_lanes::retire(&lanes, &error);
                 log::warn!("[房间归属] 写道上没删完，改在共享连接上按块删: {error:#}");
             }
         }
@@ -373,7 +373,7 @@ async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyh
 async fn delete_room_membership_on_lanes(
     refnos: &[RefnoEnum],
     chunk_size: usize,
-    lanes: &crate::fast_model::model_write_lanes::WriteLanes,
+    lanes: &crate::store_ops::model_write_lanes::WriteLanes,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         chunk_size > 0,

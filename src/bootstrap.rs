@@ -862,7 +862,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         eprintln!("{notice}");
     }
     let geometry_workers =
-        crate::fast_model::concurrency::validate_geometry_concurrency_config()
+        crate::store_ops::concurrency::validate_geometry_concurrency_config()
             .map_err(|error| anyhow::anyhow!("几何并发闸配置非法，拒绝启动：{error}"))?;
     println!("几何并发闸额度 = {geometry_workers}（geometry_workers 未配置时取物理核数）");
     crate::runtime_lag::spawn_sampler();

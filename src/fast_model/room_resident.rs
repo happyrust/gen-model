@@ -183,7 +183,7 @@ impl MeshCache {
             return Ok(hit.clone());
         }
         let mesh_dir = mesh_dir.to_path_buf();
-        let built = crate::fast_model::concurrency::run_gated_cpu(move || {
+        let built = crate::store_ops::concurrency::run_gated_cpu(move || {
             build_tri_mesh(&mesh_dir, &geo_hash, matrix).map_err(anyhow::Error::msg)
         })
         .await
@@ -719,7 +719,7 @@ impl ResidentRoomModel {
             .map(|(key, (panel, geo_hash, matrix))| (key, panel, geo_hash, matrix))
             .collect();
         jobs.sort_by(|a, b| a.0.cmp(&b.0));
-        let worker_count = crate::fast_model::concurrency::resident_workers(jobs.len());
+        let worker_count = crate::store_ops::concurrency::resident_workers(jobs.len());
         let jobs = Arc::new(jobs);
         let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut workers = Vec::with_capacity(worker_count);

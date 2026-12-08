@@ -48,7 +48,7 @@ pub async fn gen_prim_geos(
         return Ok(true);
     }
     // 分块宽度与在飞数都从全局几何并发闸取（specs/023）：额度 = 1 时单块串行。
-    let batch_size = crate::fast_model::concurrency::geometry_gate().chunk_size(prim_cnt);
+    let batch_size = crate::store_ops::concurrency::geometry_gate().chunk_size(prim_cnt);
     let batch_chunks_cnt = prim_cnt.div_ceil(batch_size);
     let mut handles = vec![];
     let all_refnos = Arc::new(prim_refnos.to_vec());
@@ -57,7 +57,7 @@ pub async fn gen_prim_geos(
         let all_refnos = all_refnos.clone();
         let processed_cnt = processed_cnt.clone();
         let sender = sender.clone();
-        let handle = crate::fast_model::concurrency::spawn_gated_leaf(async move {
+        let handle = crate::store_ops::concurrency::spawn_gated_leaf(async move {
             let negative_nouns = shared::negative_noun_refs();
             let mut shape_insts_data = ShapeInstancesData::default();
             let start_idx = i * batch_size;
