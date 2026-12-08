@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::e3d_direct::direct_store::DirectSchema;
-use crate::e3d_direct::direct_tree::{DirectTreeService, TreeStore};
+use crate::model_domain::direct_tree::{DirectTreeService, TreeStore};
 use super::group_exec;
 use super::group_write::{GroupWriteOp, Skipped, ValidatedBatch, plan_stages, validate_ops};
 

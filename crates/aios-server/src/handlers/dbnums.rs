@@ -764,7 +764,7 @@ pub async fn dbnums(
 #[cfg(test)]
 pub(crate) fn append_cold_read_through_dbnums(
     rows: &mut Vec<Value>,
-    databases: &[aios_database::e3d_direct::direct_tree::TreeDatabase],
+    databases: &[aios_database::model_domain::direct_tree::TreeDatabase],
 ) {
     append_cold_read_through_dbnums_with_sizes(rows, databases, |database| {
         std::fs::metadata(&database.file)
@@ -775,8 +775,8 @@ pub(crate) fn append_cold_read_through_dbnums(
 
 pub(crate) fn append_cold_read_through_dbnums_with_sizes(
     rows: &mut Vec<Value>,
-    databases: &[aios_database::e3d_direct::direct_tree::TreeDatabase],
-    file_size_of: impl Fn(&aios_database::e3d_direct::direct_tree::TreeDatabase) -> Option<u64> + Sync,
+    databases: &[aios_database::model_domain::direct_tree::TreeDatabase],
+    file_size_of: impl Fn(&aios_database::model_domain::direct_tree::TreeDatabase) -> Option<u64> + Sync,
 ) {
     use rayon::prelude::*;
 
@@ -784,7 +784,7 @@ pub(crate) fn append_cold_read_through_dbnums_with_sizes(
         .iter()
         .filter_map(|row| row.get("dbnum").and_then(Value::as_u64))
         .collect::<std::collections::HashSet<_>>();
-    let missing: Vec<&aios_database::e3d_direct::direct_tree::TreeDatabase> = databases
+    let missing: Vec<&aios_database::model_domain::direct_tree::TreeDatabase> = databases
         .iter()
         .filter(|database| present.insert(u64::from(database.dbnum)))
         .collect();
@@ -842,7 +842,7 @@ pub(crate) fn append_cold_read_through_dbnums_with_sizes(
 }
 
 #[cfg(test)]
-pub(crate) fn skeleton_dbnums(databases: &[aios_database::e3d_direct::direct_tree::TreeDatabase]) -> Vec<Value> {
+pub(crate) fn skeleton_dbnums(databases: &[aios_database::model_domain::direct_tree::TreeDatabase]) -> Vec<Value> {
     skeleton_dbnums_with_sizes(databases, |database| {
         std::fs::metadata(&database.file)
             .map(|metadata| metadata.len())
@@ -851,8 +851,8 @@ pub(crate) fn skeleton_dbnums(databases: &[aios_database::e3d_direct::direct_tre
 }
 
 pub(crate) fn skeleton_dbnums_with_sizes(
-    databases: &[aios_database::e3d_direct::direct_tree::TreeDatabase],
-    file_size_of: impl Fn(&aios_database::e3d_direct::direct_tree::TreeDatabase) -> Option<u64> + Sync,
+    databases: &[aios_database::model_domain::direct_tree::TreeDatabase],
+    file_size_of: impl Fn(&aios_database::model_domain::direct_tree::TreeDatabase) -> Option<u64> + Sync,
 ) -> Vec<Value> {
     use rayon::prelude::*;
 

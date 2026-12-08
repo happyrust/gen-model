@@ -13,7 +13,7 @@ use aios_core::{RefU64, RefnoEnum};
 use anyhow::Context;
 
 use aios_e3d_record::direct_index::DbIndexes;
-use super::direct_store::{DirectStore, DirectStoreError};
+use crate::e3d_direct::direct_store::{DirectStore, DirectStoreError};
 use crate::model_domain::generation_root::{
     GenerationNode, GenerationRoot, SubtreeElement, enumerate_generation_roots_in_subtree,
     resolve_element_generation_root,
@@ -22,8 +22,8 @@ use crate::model_domain::group_membership::{
     GroupIndex, GroupMembers, GroupScope, ResolvedMember, SecondaryParent, UnresolvedSlot,
     expand_group_with_rules_on, is_group_noun, resolved_members_with_rules,
 };
-use super::mdb_membership::MdbMembership;
-use super::mdb_read_store::{MdbReadProvider, MdbReadStore};
+use crate::e3d_direct::mdb_membership::MdbMembership;
+use crate::e3d_direct::mdb_read_store::{MdbReadProvider, MdbReadStore};
 use aios_scosel::scosel_eval::ScoselScope;
 
 /// One element database of the frozen tree view: its identity and the session it is
@@ -481,7 +481,7 @@ impl DirectTreeService {
         let bucket = match cached_bucket {
             Some(bucket) => bucket,
             None => {
-                let (_, catalog) = super::uda_catalog_provider::UdaCatalogProvider::shared(
+                let (_, catalog) = crate::e3d_direct::uda_catalog_provider::UdaCatalogProvider::shared(
                     &self.membership,
                     self.reader.schema.clone(),
                 )

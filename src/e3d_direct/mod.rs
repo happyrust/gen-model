@@ -1,6 +1,5 @@
 pub mod primitives;
 pub mod direct_store;
-pub mod direct_tree;
 pub mod direct_pipe_catalog;
 pub mod direct_spec_catalog;
 pub mod pipe_model_adapter;

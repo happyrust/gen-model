@@ -149,7 +149,7 @@ pub mod room {
 
     pub use aios_rule_check::room::*;
 
-    use crate::e3d_direct::direct_tree::DirectTreeService;
+    use crate::model_domain::direct_tree::DirectTreeService;
 
     pub fn find_sites_by_name(service: &DirectTreeService, needle: &str) -> Vec<(RefU64, String)> {
         let Ok(hits) = service.search_names(needle) else {

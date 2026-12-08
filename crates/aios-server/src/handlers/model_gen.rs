@@ -758,7 +758,7 @@ pub(crate) fn group_route_entry(
 pub(crate) fn group_generate_receipt(
     requested: &str,
     noun: String,
-    scope: &aios_database::e3d_direct::direct_tree::GroupGenerationScope,
+    scope: &aios_database::model_domain::direct_tree::GroupGenerationScope,
     tally: GroupGenerateTally,
     routed: &[(
         aios_database::model_domain::model_read_route::ModelReadRoute,

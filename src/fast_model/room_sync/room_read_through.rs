@@ -1,5 +1,5 @@
 //! Point room queries over the current projection, without stored room edges.
-use crate::e3d_direct::direct_tree::DirectTreeService;
+use crate::model_domain::direct_tree::DirectTreeService;
 use crate::model_domain::model_coverage::target_current;
 use crate::fast_model::{
     model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno},

@@ -11,7 +11,7 @@ use aios_core::{RefU64, RefnoEnum};
 use e3d_io::refno::RefNo;
 use serde::Serialize;
 
-use crate::e3d_direct::direct_tree::DirectTreeService;
+use crate::model_domain::direct_tree::DirectTreeService;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, refno_from_e3d, refno_to_e3d, };
 use crate::model_domain::model_read_route::{MemoryReason, ModelReadRoute};
 use crate::e3d_direct::model_source::RootDbError;

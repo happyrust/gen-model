@@ -203,7 +203,7 @@ fn room_alignment_current(durable: bool, library: Option<&str>, resident: Option
 pub struct QueryService {
     repo: PathBuf,
     driver: E3dDriver,
-    direct_tree: crate::e3d_direct::direct_tree::DirectTreeProvider,
+    direct_tree: crate::model_domain::direct_tree::DirectTreeProvider,
     increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
 }
 
@@ -291,7 +291,7 @@ impl QueryService {
         Ok(Self {
             repo: repo.canonicalize()?,
             driver: E3dDriver::from_env(repo)?,
-            direct_tree: crate::e3d_direct::direct_tree::DirectTreeProvider::new(
+            direct_tree: crate::model_domain::direct_tree::DirectTreeProvider::new(
                 option.project_name.clone(),
                 option.mdb_name.clone(),
             ),
@@ -314,7 +314,7 @@ impl QueryService {
         // L3_E3D_PROJECT/default configuration and use identity only at the HTTP gate.
         service.driver.mdb = aios_core::helper::to_e3d_name(mdb.trim()).into_owned();
         service.direct_tree =
-            crate::e3d_direct::direct_tree::DirectTreeProvider::new(project, mdb);
+            crate::model_domain::direct_tree::DirectTreeProvider::new(project, mdb);
         Ok(service)
     }
 

@@ -12,7 +12,7 @@ use aios_core::RefU64;
 use aios_database::model_domain::cata_closure::CataDbLocator;
 use aios_e3d_record::direct_index::BackRefVia;
 use aios_database::e3d_direct::direct_store::{ DbPin, DirectSchema, DirectStore, TEMPLATE_DIR_ENV, };
-use aios_database::e3d_direct::direct_tree::DirectTreeService;
+use aios_database::model_domain::direct_tree::DirectTreeService;
 use aios_database::e3d_query::parse_members;
 use e3d_io::refno::RefNo;
 use e3d_io::{ReadOnlyEngine, ScanTier};

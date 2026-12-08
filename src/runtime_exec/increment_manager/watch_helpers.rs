@@ -1553,7 +1553,7 @@ pub(crate) async fn probe_existing_dirs(dirs: Vec<PathBuf>) -> HashSet<PathBuf> 
 /// 共享盘断线期间若仍挂着已失效的 `std::fs::File` 句柄，Windows SMB2 + 内核缓存管理器
 pub(crate) async fn release_cached_source_handles() {
     clear_candidate_basic_info_cache();
-    let tree_cleared = crate::e3d_direct::direct_tree::invalidate_all().await;
+    let tree_cleared = crate::model_domain::direct_tree::invalidate_all().await;
     let attr_cleared = crate::e3d_direct::element_attributes::invalidate_all().await;
     let read_views_cleared = crate::e3d_direct::mdb_read_store::invalidate_all().unwrap_or(0);
     let model_inputs_cleared =

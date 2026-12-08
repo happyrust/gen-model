@@ -61,7 +61,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
-use aios_database::e3d_direct::direct_tree::DirectTreeProvider;
+use aios_database::model_domain::direct_tree::DirectTreeProvider;
 use aios_database::e3d_direct::element_attributes::ElementAttributeProvider;
 use aios_database::runtime_exec::task_registry::TaskRegistry;
 use aios_database::runtime_exec::tidb_manager::AiosDBManager;

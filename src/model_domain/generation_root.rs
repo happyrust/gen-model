@@ -1681,7 +1681,7 @@ mod tests {
     /// `direct_tree.rs` 只准做 `DirectStore` 的取数适配，不准再养一份自己的 DFS。
     #[test]
     fn direct_tree_root_enumeration_is_the_shared_traversal() {
-        let source = include_str!("../e3d_direct/direct_tree.rs");
+        let source = include_str!("direct_tree.rs");
         let body = source
             .split_once("pub fn generation_roots_in_subtree(")
             .expect("direct tree keeps its generation-root entry")

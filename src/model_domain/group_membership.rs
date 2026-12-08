@@ -11,7 +11,7 @@ use aios_core::RefU64;
 use e3d_io::record::explicit::ExplicitValue;
 
 use crate::e3d_direct::direct_store::DirectStoreError;
-use crate::e3d_direct::direct_tree::TreeStore;
+use crate::model_domain::direct_tree::TreeStore;
 use aios_scosel::scosel_eval::{ScoselScope, evaluate};
 
 pub const GROUP_WORLD_NOUN: &str = "GPWL";
@@ -475,7 +475,7 @@ pub mod fake_store {
 
     use super::{GROUP_ITEM_NOUN, GROUP_RULE_ATTRIBUTE};
     use crate::e3d_direct::direct_store::DirectStoreError;
-    use crate::e3d_direct::direct_tree::TreeStore;
+    use crate::model_domain::direct_tree::TreeStore;
 
     #[derive(Default)]
     pub struct FakeStore {

@@ -837,7 +837,7 @@ pub fn release_source_handles(py: Python<'_>) -> PyResult<Py<PyAny>> {
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                let tree = aios_database::e3d_direct::direct_tree::invalidate_all().await;
+                let tree = aios_database::model_domain::direct_tree::invalidate_all().await;
                 let attr =
                     aios_database::e3d_direct::element_attributes::invalidate_all().await;
                 let read_view =
@@ -1150,7 +1150,7 @@ async fn count_unique_instances_across_roots(roots: &[String]) -> anyhow::Result
 
 async fn execute_group_scope(
     mgr: &std::sync::Arc<aios_database::runtime_exec::tidb_manager::AiosDBManager>,
-    tree: &std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
+    tree: &std::sync::Arc<aios_database::model_domain::direct_tree::DirectTreeService>,
     refno: RefnoEnum,
     force: bool,
 ) -> anyhow::Result<ExecutedScope> {
@@ -1399,7 +1399,7 @@ async fn execute_group_scope(
 
 async fn execute_single_scope(
     mgr: &std::sync::Arc<aios_database::runtime_exec::tidb_manager::AiosDBManager>,
-    tree: &std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
+    tree: &std::sync::Arc<aios_database::model_domain::direct_tree::DirectTreeService>,
     raw: &str,
     force: bool,
     settled_roots: &HashSet<String>,
@@ -2266,7 +2266,7 @@ async fn collect_records_for_route(
 }
 
 async fn records_of_group_json(
-    tree: &std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
+    tree: &std::sync::Arc<aios_database::model_domain::direct_tree::DirectTreeService>,
     requested: &str,
     group: RefU64,
     cursor: usize,

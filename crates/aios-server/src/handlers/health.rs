@@ -595,7 +595,7 @@ pub(crate) fn tree_refno(request: &TreeReq) -> Result<RefU64, ApiError> {
 /// ——在 JSON 层外包一格，多余字段旧消费者照旧忽略。浏览器端（plant3d-web）的缓存、
 /// 可见性、选中全按 dbnum 分桶，而 refno 的前半段只是 ref0，不是库号（见
 pub(crate) fn tree_nodes_with_dbnum(
-    service: &aios_database::e3d_direct::direct_tree::DirectTreeService,
+    service: &aios_database::model_domain::direct_tree::DirectTreeService,
     nodes: Vec<aios_core::pdms_types::EleTreeNode>,
 ) -> Result<Vec<Value>, ApiError> {
     nodes
@@ -752,7 +752,7 @@ pub async fn tree_children(
 /// `/tree/children?resolved=1`：分组父节点的行换成解析成员（契约见
 pub(crate) async fn tree_children_resolved(
     increment: &aios_database::runtime_exec::increment_host::IncrementHost,
-    service: std::sync::Arc<aios_database::e3d_direct::direct_tree::DirectTreeService>,
+    service: std::sync::Arc<aios_database::model_domain::direct_tree::DirectTreeService>,
     parent: RefU64,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let worker = service.clone();
@@ -786,7 +786,7 @@ pub(crate) fn unresolved_slots_json(
 /// [`tree_children_resolved`] 的回执本体。与取数分开，分组契约的响应快照（`tests/fixtures/group-contract/`）
 pub(crate) fn resolved_children_body(
     parent: RefU64,
-    layer: &aios_database::e3d_direct::direct_tree::ResolvedChildren,
+    layer: &aios_database::model_domain::direct_tree::ResolvedChildren,
     dbnum_of: impl Fn(RefU64) -> Option<u32>,
 ) -> Result<Value, ApiError> {
     let mut nodes = layer

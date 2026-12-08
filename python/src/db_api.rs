@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::sync::OnceCell;
 
 use aios_core::SUL_DB;
-use aios_database::e3d_direct::direct_tree::{DirectTreeProvider, DirectTreeService};
+use aios_database::model_domain::direct_tree::{DirectTreeProvider, DirectTreeService};
 use aios_database::e3d_direct::element_attributes::{
     ElementAttributeProvider, ElementAttributeService,
 };

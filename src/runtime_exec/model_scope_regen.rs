@@ -17,7 +17,7 @@ use surrealdb::{Surreal, engine::any::Any};
 
 use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::e3d_direct::direct_store::DirectStoreError;
-use crate::e3d_direct::direct_tree::{DirectTreeProvider, DirectTreeService};
+use crate::model_domain::direct_tree::{DirectTreeProvider, DirectTreeService};
 use crate::model_domain::generation_root::GenerationRoot;
 use crate::runtime_exec::on_demand_model::{OnDemandModelResult, root_failure_is_retryable};
 use crate::runtime_exec::tidb_manager::AiosDBManager;

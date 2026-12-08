@@ -515,19 +515,19 @@ fn model_records_report_read_and_total_time_in_a_server_timing_header() {
 fn cold_read_through_dbnums_include_mdb_design_files_without_duplicate_rows() {
     let mut rows = vec![json!({ "dbnum": 7999, "db_type": "DESI" })];
     let databases = vec![
-        aios_database::e3d_direct::direct_tree::TreeDatabase {
+        aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 7997,
             db_type: "DESI".into(),
             file: std::path::PathBuf::from("ams7997_0001"),
             sesno: 264,
         },
-        aios_database::e3d_direct::direct_tree::TreeDatabase {
+        aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 7999,
             db_type: "ISOD".into(),
             file: std::path::PathBuf::from("ams7999_0001"),
             sesno: 46,
         },
-        aios_database::e3d_direct::direct_tree::TreeDatabase {
+        aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 8001,
             db_type: "ISOD".into(),
             file: std::path::PathBuf::from("ams8001_0001"),
@@ -549,13 +549,13 @@ fn cold_read_through_dbnums_include_mdb_design_files_without_duplicate_rows() {
 #[test]
 fn skeleton_dbnums_are_sufficient_for_startup_identity() {
     let rows = skeleton_dbnums(&[
-        aios_database::e3d_direct::direct_tree::TreeDatabase {
+        aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 8000,
             db_type: "DESI".into(),
             file: std::path::PathBuf::from("ams8000_0001"),
             sesno: 444,
         },
-        aios_database::e3d_direct::direct_tree::TreeDatabase {
+        aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 7997,
             db_type: "DESI".into(),
             file: std::path::PathBuf::from("ams7997_0001"),
@@ -573,13 +573,13 @@ fn skeleton_dbnums_are_sufficient_for_startup_identity() {
 fn the_bootstrap_shape_carries_the_gate_material() {
     use aios_database::store_ops::dbnum_consistency::{ConsistencyObservation, ConsistencyVerdict, RootQuadrants};
     let mut rows = skeleton_dbnums(&[
-        aios_database::e3d_direct::direct_tree::TreeDatabase {
+        aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 7352,
             db_type: "DESI".into(),
             file: std::path::PathBuf::from("ams7352_0001"),
             sesno: 50,
         },
-        aios_database::e3d_direct::direct_tree::TreeDatabase {
+        aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 5100,
             db_type: "CATA".into(),
             file: std::path::PathBuf::from("ams5100_0001"),
@@ -624,13 +624,13 @@ fn the_bootstrap_shape_carries_the_gate_material() {
 fn the_bootstrap_shape_says_whether_a_library_is_excluded_and_why() {
     use aios_database::runtime_exec::manual_update::Exclusion;
     let mut rows = skeleton_dbnums(&[
-        aios_database::e3d_direct::direct_tree::TreeDatabase {
+        aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 7997,
             db_type: "DESI".into(),
             file: std::path::PathBuf::from("ams7997_0001"),
             sesno: 447,
         },
-        aios_database::e3d_direct::direct_tree::TreeDatabase {
+        aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 1112,
             db_type: "DESI".into(),
             file: std::path::PathBuf::from("ams1112_0001"),
@@ -1076,8 +1076,8 @@ fn group_contract_rule_scope() -> ContractScope {
 
 fn contract_layer(
     members: aios_database::model_domain::group_membership::GroupMembers,
-) -> aios_database::e3d_direct::direct_tree::ResolvedChildren {
-    use aios_database::e3d_direct::direct_tree::{ResolvedChild, ResolvedChildren};
+) -> aios_database::model_domain::direct_tree::ResolvedChildren {
+    use aios_database::model_domain::direct_tree::{ResolvedChild, ResolvedChildren};
     ResolvedChildren {
         nodes: members
             .members
@@ -1194,7 +1194,7 @@ fn resolved_children_of_a_gpset_with_rules_match_the_group_contract() {
 /// `if let (Some(via), Some(object))` 上，规则成员（`via == None`）三键全丢，`rule: true`
 #[test]
 fn the_three_member_keys_are_decided_per_row_kind() {
-    use aios_database::e3d_direct::direct_tree::{ResolvedChild, ResolvedChildren};
+    use aios_database::model_domain::direct_tree::{ResolvedChild, ResolvedChildren};
     let r = RefU64::from_two_nums;
     let layer = ResolvedChildren {
         nodes: vec![
@@ -1226,7 +1226,7 @@ fn the_three_member_keys_are_decided_per_row_kind() {
 /// （它需要真库，`#[ignore]`）。
 #[test]
 fn a_rule_member_reaches_the_response_with_all_three_keys() {
-    use aios_database::e3d_direct::direct_tree::{ResolvedChild, ResolvedChildren};
+    use aios_database::model_domain::direct_tree::{ResolvedChild, ResolvedChildren};
     use aios_database::model_domain::group_membership::fake_store::FakeStore;
     use aios_scosel::scosel::{
         ATTR_TYPE_TEXT, AttributeWrt, IdExpr, Scosel, ScoselExpr, ScoselRule, encode,
@@ -1412,7 +1412,7 @@ fn a_rule_hit_secondary_parent_sets_rule_and_keeps_via_null() {
 
 #[test]
 fn group_generate_receipts_match_the_group_contract() {
-    use aios_database::e3d_direct::direct_tree::GroupGenerationScope;
+    use aios_database::model_domain::direct_tree::GroupGenerationScope;
     use aios_database::model_domain::generation_root::{GenerationRoot, GenerationRootKind};
     use aios_database::model_domain::group_membership::expand_group_on;
     use aios_database::model_domain::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
@@ -1524,7 +1524,7 @@ fn group_records_match_the_group_contract() {
 
 #[test]
 fn group_receipts_carry_the_unresolved_detail_on_both_endpoints() {
-    use aios_database::e3d_direct::direct_tree::GroupGenerationScope;
+    use aios_database::model_domain::direct_tree::GroupGenerationScope;
     use aios_database::model_domain::group_membership::expand_group_on;
     let r = RefU64::from_two_nums;
     let expanded = expand_group_on(&group_contract_store(), r(2, 11)).unwrap();
@@ -1593,7 +1593,7 @@ fn group_receipts_carry_the_unresolved_detail_on_both_endpoints() {
 
 #[test]
 fn an_empty_unresolved_list_omits_the_key_on_both_receipts() {
-    use aios_database::e3d_direct::direct_tree::GroupGenerationScope;
+    use aios_database::model_domain::direct_tree::GroupGenerationScope;
     use aios_database::model_domain::group_membership::{UnresolvedReason, UnresolvedSlot};
     let r = RefU64::from_two_nums;
     let scope = GroupGenerationScope { members: vec![r(1, 4)], roots: Vec::new(), unresolved: Vec::new(), };
@@ -2118,7 +2118,7 @@ fn test_app_state(dir: &std::path::Path) -> AppState {
         ui_root: dir.to_path_buf(),
         asset_root: dir.to_path_buf(),
         queries,
-        direct_tree: aios_database::e3d_direct::direct_tree::DirectTreeProvider::new(
+        direct_tree: aios_database::model_domain::direct_tree::DirectTreeProvider::new(
             "TestProject",
             "/ALL",
         ),
