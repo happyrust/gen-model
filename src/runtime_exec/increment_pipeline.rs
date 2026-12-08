@@ -1229,7 +1229,7 @@ impl IncrementPipeline {
         let target_sesno = u32::try_from(end_sesno)?;
         // 本窗的结构行（pe / ATT_ / CATA 依赖 / `ref_rev` / 随窗语句）先在内存里装成一份窗口产物，
         // 再**同步**落库——内存 → 语句 → 库，一步到位（ADR-071 D1 / D11）：没有 journal、没有
-        let window = crate::store_ops::window_landing::WindowLanding {
+        let window = crate::runtime_exec::window_landing::WindowLanding {
             project: &project,
             dbnum,
             db_type,
@@ -1244,7 +1244,7 @@ impl IncrementPipeline {
         };
         let landing = StageTimings::measure(
             &mut timings.persist,
-            crate::store_ops::window_landing::land_increment_window(
+            crate::runtime_exec::window_landing::land_increment_window(
                 env.db,
                 env.db_option,
                 u64::from(target_sesno),
@@ -2119,7 +2119,7 @@ mod cache_tests {
         let datacenter = at(
             "Self::datacenter_statements(env.db, &range_eles, db_type, dbnum, &session_time_of)",
         );
-        let artifact = at("crate::store_ops::window_landing::WindowLanding {");
+        let artifact = at("crate::runtime_exec::window_landing::WindowLanding {");
         let landed = at("land_increment_window(");
         let recheck = at("reopen_verified()");
         let finalize = at("increment_tail::finalize_attempt(");
@@ -2310,7 +2310,7 @@ mod cache_tests {
             .expect("渲染还在 Task");
         assert!(guarded < rendered, "读透形态必须在渲染之前就跳过");
         let artifact = body
-            .split_once("crate::store_ops::window_landing::WindowLanding {")
+            .split_once("crate::runtime_exec::window_landing::WindowLanding {")
             .expect("落库输入组装还在").1.split_once("};").expect("组装有结尾").0;
         assert!(
             artifact.contains("reverse_index_statements: &reverse_index_statements,"),
@@ -2560,7 +2560,7 @@ mod cache_tests {
         assert!(invalidate < listed && listed < landed, "Task 侧：失效 → 名单进窗口产物 → 才落库: {body}");
 
         // 那个文件是 CRLF，别拿 "\n}\n" 当函数结尾切；测试模块头是稳的。
-        let landing = include_str!("../store_ops/window_landing/mod.rs")
+        let landing = include_str!("window_landing/mod.rs")
             .split_once("pub async fn land_increment_window(")
             .expect("落库入口还在")
             .1

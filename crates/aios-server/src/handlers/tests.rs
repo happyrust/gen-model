@@ -571,7 +571,7 @@ fn skeleton_dbnums_are_sufficient_for_startup_identity() {
 /// 引导形状必须带上队列面板判灰的那一格。少了 `initialized`，`DbnumStatus` 按
 #[test]
 fn the_bootstrap_shape_carries_the_gate_material() {
-    use aios_database::store_ops::dbnum_consistency::{ConsistencyObservation, ConsistencyVerdict, RootQuadrants};
+    use aios_database::runtime_exec::dbnum_consistency::{ConsistencyObservation, ConsistencyVerdict, RootQuadrants};
     let mut rows = skeleton_dbnums(&[
         aios_database::model_domain::direct_tree::TreeDatabase {
             dbnum: 7352,
@@ -722,7 +722,7 @@ fn health_declares_node_versions_since_fastpath() {
 /// 还在采只给 `null`；采样出错、超过分项上限才记 `dbnum_consistency`。
 #[test]
 fn census_still_sampling_is_not_a_degraded_section() {
-    use aios_database::store_ops::dbnum_consistency::ConsistencySummary;
+    use aios_database::runtime_exec::dbnum_consistency::ConsistencySummary;
     let sampling = HealthCensusCache { pending: true, started: Some(std::time::Instant::now()),..Default::default() };
     let mut degraded = Vec::new();
     assert_eq!(health_census_section(Some(sampling.reading()), &mut degraded), Value::Null);

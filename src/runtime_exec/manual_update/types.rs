@@ -639,7 +639,7 @@ pub struct DbnumStatus {
     pub not_in_project: bool,
     /// 数据水位与模型水位的统一判决。整体缺席 = 本次取数失败，见 `warnings`。
     #[serde(flatten)]
-    pub model: Option<crate::store_ops::dbnum_consistency::VerdictColumns>,
+    pub model: Option<crate::runtime_exec::dbnum_consistency::VerdictColumns>,
     /// 写入标记（ADR-072 D1，spec §4.7）：这个库有没有一次没写完的任务。它不回答「欠什么」
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_state: Option<WriteStateColumns>,

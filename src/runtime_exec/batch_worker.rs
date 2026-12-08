@@ -429,7 +429,7 @@ pub(crate) async fn execute_frozen_batch(
         .await
         {
             Ok(Some(state)) => {
-                let verdict = crate::store_ops::dbnum_consistency::task_verdict(
+                let verdict = crate::runtime_exec::dbnum_consistency::task_verdict(
                     &state,
                     &result.units,
                     env.data_face,

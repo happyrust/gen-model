@@ -582,7 +582,7 @@ pub async fn dbnums(
         // 读透形态没有这张水位表可读（带身份的请求在读透下也只回冷骨架，见下一个分支）：不白读
         // `SUL_DB`，也不让每一拍多一条「读不到」的 warning；库行按钮按旧样判灰。
         if !aios_database::options::data_face().is_read_through() {
-            match aios_database::store_ops::dbnum_consistency::observations_for_all(
+            match aios_database::runtime_exec::dbnum_consistency::observations_for_all(
                 &aios_core::SUL_DB,
                 &dbnums
                     .iter()
@@ -795,9 +795,9 @@ pub(crate) fn append_cold_read_through_dbnums_with_sizes(
                 dbnum: database.dbnum,
                 ..Default::default()
             };
-            let model = aios_database::store_ops::dbnum_consistency::verdict(
+            let model = aios_database::runtime_exec::dbnum_consistency::verdict(
                 &cold_state,
-                &aios_database::store_ops::dbnum_consistency::RootCensus::default(),
+                &aios_database::runtime_exec::dbnum_consistency::RootCensus::default(),
                 aios_database::options::DataFace::ReadThrough,
             )
             .columns();
@@ -952,7 +952,7 @@ pub(crate) fn annotate_skeleton_status(
     rows: &mut [Value],
     observations: &std::collections::BTreeMap<
         u32,
-        aios_database::store_ops::dbnum_consistency::ConsistencyObservation,
+        aios_database::runtime_exec::dbnum_consistency::ConsistencyObservation,
     >,
 ) {
     for row in rows.iter_mut() {

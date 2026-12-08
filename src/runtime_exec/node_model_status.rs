@@ -684,7 +684,7 @@ pub async fn library_status(
     scope: &NodeScope,
     in_watch_scope: bool,
 ) -> anyhow::Result<LibraryStatus> {
-    use crate::store_ops::dbnum_consistency::{RootCensus, verdict};
+    use crate::runtime_exec::dbnum_consistency::{RootCensus, verdict};
     use crate::store_ops::dbnum_state::{self, DbnumState};
     use crate::store_ops::task_registry::TaskRegistry;
 

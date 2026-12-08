@@ -362,7 +362,7 @@ pub(crate) struct HealthCensusCache {
     pub(crate) started: Option<std::time::Instant>,
     pub(crate) value: Option<(
         std::time::Instant,
-        aios_database::store_ops::dbnum_consistency::ConsistencySummary,
+        aios_database::runtime_exec::dbnum_consistency::ConsistencySummary,
     )>,
     pub(crate) error: Option<String>,
 }
@@ -374,7 +374,7 @@ impl HealthCensusCache {
     /// 数据面 / 模型就绪刚变过）；`Err` = 本键下一份都没采成、最近一次采样出了错。
     pub(crate) fn reading(
         &self,
-    ) -> anyhow::Result<Option<aios_database::store_ops::dbnum_consistency::ConsistencySummary>> {
+    ) -> anyhow::Result<Option<aios_database::runtime_exec::dbnum_consistency::ConsistencySummary>> {
         match (&self.value, &self.error) {
             (Some((_, value)), _) => Ok(Some(value.clone())),
             (None, Some(error)) => Err(anyhow::anyhow!(error.clone())),
@@ -385,7 +385,7 @@ impl HealthCensusCache {
 
 pub(crate) async fn sampled_health_census(
     increment: &Arc<IncrementHost>,
-) -> anyhow::Result<Option<aios_database::store_ops::dbnum_consistency::ConsistencySummary>> {
+) -> anyhow::Result<Option<aios_database::runtime_exec::dbnum_consistency::ConsistencySummary>> {
     let key = format!(
         "{:?}:{}:{}",
         increment.watch_dbnums(),
@@ -409,7 +409,7 @@ pub(crate) async fn sampled_health_census(
         let inc = Arc::clone(increment);
         tokio::spawn(async move {
             let result =
-                aios_database::store_ops::dbnum_consistency::health_summary(&aios_core::SUL_DB, &inc)
+                aios_database::runtime_exec::dbnum_consistency::health_summary(&aios_core::SUL_DB, &inc)
                     .await;
             let mut cache = HEALTH_CENSUS.lock().unwrap();
             cache.pending = false;
@@ -434,7 +434,7 @@ pub(crate) async fn sampled_health_census(
 /// [`HEALTH_SECTION_BUDGET`] 读不出来，才记进 `degraded_sections`。
 pub(crate) fn health_census_section(
     reading: Option<
-        anyhow::Result<Option<aios_database::store_ops::dbnum_consistency::ConsistencySummary>>,
+        anyhow::Result<Option<aios_database::runtime_exec::dbnum_consistency::ConsistencySummary>>,
     >,
     degraded: &mut Vec<&'static str>,
 ) -> Value {

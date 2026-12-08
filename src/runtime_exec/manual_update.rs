@@ -1313,7 +1313,7 @@ impl AiosDBManager {
             .filter(|row| row.db_type.eq_ignore_ascii_case("DESI"))
             .map(|row| row.dbnum)
             .collect();
-        match crate::store_ops::dbnum_consistency::observations_for_all(&SUL_DB, &dbnums).await
+        match crate::runtime_exec::dbnum_consistency::observations_for_all(&SUL_DB, &dbnums).await
         {
             Ok(observations) => {
                 for row in &mut report.dbnums {
@@ -2124,7 +2124,7 @@ impl AiosDBManager {
             return Ok(None);
         }
         if cand.db_type.eq_ignore_ascii_case("DESI") {
-            match crate::store_ops::dbnum_consistency::verdict_for(&SUL_DB, cand.db_num).await
+            match crate::runtime_exec::dbnum_consistency::verdict_for(&SUL_DB, cand.db_num).await
             {
                 Ok(verdict) => {
                     preview.model_verdict = Some(verdict.as_str().to_owned());

@@ -1329,7 +1329,7 @@ mod tests {
             pipeline.contains("cata_dependency::resolve_dependency_rows_on("),
             "数据窗口 apply_one 必须在 Task 侧解 CATA 依赖闭包"
         );
-        let sink = include_str!("../store_ops/window_landing/mod.rs");
+        let sink = include_str!("../runtime_exec/window_landing/mod.rs");
         assert!(
             sink.contains("cata_dependency::persist_resolved_rows_on(")
                 && sink.contains("window.cata_rows()"),
