@@ -1343,7 +1343,7 @@ fn memory_root_current_on_thread(root: RefnoEnum, pinned_window: bool, rule: Ses
 async fn generation_source_identity(root: RefnoEnum) -> anyhow::Result<String> {
     tokio::task::spawn_blocking(move || {
         let native = crate::model_domain::generation_root::refno_to_e3d(root);
-        let version = crate::e3d_direct::model_source::root_source_version(native)?;
+        let version = crate::fast_model::model_source::root_source_version(native)?;
         cached_commit_token(&version.file)
     })
     .await?

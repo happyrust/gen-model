@@ -1395,7 +1395,7 @@ pub(crate) async fn execute_model_only_body(
     warnings: &mut Vec<String>,
 ) -> DataBatchTaskResult {
     // 没有「保留的初始化 run」可接管了（ADR-071 S5，d-300）：ModelOnly 任务一律按镜像里的
-    let target = crate::e3d_direct::model_source::SourceVersion {
+    let target = crate::fast_model::model_source::SourceVersion {
         dbnum: job.dbnum,
         db_type: job.db_type.clone(),
         file: cand.path.clone(),

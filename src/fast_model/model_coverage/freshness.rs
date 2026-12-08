@@ -81,7 +81,7 @@ pub(crate) fn root_credential_covers(
             && catalogue_stamps_current(&library.catalogue, &catalogue_latest)
     });
     let root_covers = ledger_entry.is_some_and(|entry| {
-        crate::e3d_direct::model_source::credential_covers(
+        crate::fast_model::model_source::credential_covers(
             Some(entry.source_end_sesno),
             required_sesno,
         )
@@ -103,7 +103,7 @@ pub async fn generation_roots_cache_current(
             .into_iter()
             .map(|root_refno| {
                 let root = crate::fast_model::e3d_model_service::parse_refno(&root_refno)?;
-                let version = crate::e3d_direct::model_source::root_source_version(root)
+                let version = crate::fast_model::model_source::root_source_version(root)
                     .with_context(|| format!("生成根 {root_refno} 无法判定生成源版本"))?;
                 anyhow::Ok((root_refno, version.dbnum, version.sesno as i32))
             })
@@ -133,7 +133,7 @@ pub async fn generation_roots_cache_current(
             catalogue_dbnums
                 .into_iter()
                 .map(|dbnum| {
-                    let latest = crate::e3d_direct::model_source::latest_source_version(dbnum)
+                    let latest = crate::fast_model::model_source::latest_source_version(dbnum)
                         .ok()
                         .map(|version| version.sesno);
                     (dbnum, latest)
@@ -209,7 +209,7 @@ where
     for (root_refno, root, required_sesno) in uncovered {
         if let Some(&sesno) = durable_sesnos.get(&root)
             && i32::try_from(sesno).is_ok_and(|durable_sesno| {
-                crate::e3d_direct::model_source::credential_covers(
+                crate::fast_model::model_source::credential_covers(
                     Some(durable_sesno),
                     required_sesno,
                 )
@@ -375,7 +375,7 @@ pub async fn model_coverage_current(dbnum: u32) -> anyhow::Result<bool> {
         return Ok(true);
     }
     let target = tokio::task::spawn_blocking(move || {
-        crate::e3d_direct::model_source::latest_source_version(dbnum)
+        crate::fast_model::model_source::latest_source_version(dbnum)
     })
     .await
     .map_err(|error| {
@@ -433,7 +433,7 @@ pub(crate) fn target_current_under(
     for file in std::iter::once(&target.design).chain(target.catalogue.iter()) {
         let path = Path::new(&file.file);
         let latest =
-            crate::e3d_direct::model_source::latest_source_version_of_file(file.dbnum, &file.db_type, path)?;
+            crate::fast_model::model_source::latest_source_version_of_file(file.dbnum, &file.db_type, path)?;
         // 说清是哪一项、差在会话还是身份：此前这一句被 `unwrap_or(false)` 与「正在后台生成」
         // 盖住，日志里没有一行说得出这根的模型为什么不算新。
         let stale = |reason: String| {

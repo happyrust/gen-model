@@ -1438,12 +1438,12 @@ impl AiosDBManager {
         };
         let handles = pins
             .into_iter()
-            .filter(|pin| crate::e3d_direct::model_source::is_element_db(&pin.db_type))
+            .filter(|pin| crate::fast_model::model_source::is_element_db(&pin.db_type))
             .filter_map(|pin| u32::try_from(pin.dbnum).ok().map(|dbnum| (dbnum, pin)))
             .map(|(dbnum, pin)| {
                 crate::runtime_exec::increment_manager::remote_io(move || {
                     let version =
-                        crate::e3d_direct::model_source::latest_source_version_of_file(
+                        crate::fast_model::model_source::latest_source_version_of_file(
                             dbnum,
                             &pin.db_type,
                             &pin.file,
@@ -2695,7 +2695,7 @@ impl AiosDBManager {
                 source.path(),
             ));
             let live_latest = tokio::task::spawn_blocking(move || {
-                crate::e3d_direct::model_source::latest_source_version(dbnum)
+                crate::fast_model::model_source::latest_source_version(dbnum)
                     .ok()
                     .map(|target| target.sesno as i32)
                     .unwrap_or(0)

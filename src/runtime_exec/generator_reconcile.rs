@@ -100,7 +100,7 @@ async fn enqueue_full_rebuild(
 ) -> anyhow::Result<crate::runtime_exec::increment_host::Enqueued> {
     let dbnum = state.dbnum;
     let source = tokio::task::spawn_blocking(move || {
-        crate::e3d_direct::model_source::latest_source_version(dbnum)
+        crate::fast_model::model_source::latest_source_version(dbnum)
     })
     .await
     .map_err(|error| anyhow::anyhow!("读文件最新会话的阻塞任务异常: {error}"))??;

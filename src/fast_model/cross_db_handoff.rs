@@ -16,7 +16,7 @@ use surrealdb::{Surreal, engine::any::Any};
 use crate::runtime_exec::increment_host::IncrementHost;
 use aios_increment::{BatchIntent, DataPhase, DiscoveredBatch, RegenRoot};
 use crate::model_domain::generation_root::{GenerationRoot, refno_to_e3d};
-use crate::e3d_direct::model_source::SourceVersion;
+use crate::fast_model::model_source::SourceVersion;
 use crate::model_domain::structural_connection::roots_on_owner_chain;
 
 /// 持久化跨库交接表（每目标库一行，键为 `cross_db_handoff:{target_dbnum}`）。
@@ -406,7 +406,7 @@ async fn hand_off_one(
         .filter_map(|text| parse_refno(text))
         .collect();
     let version = match tokio::task::spawn_blocking(move || {
-        crate::e3d_direct::model_source::latest_source_version(dbnum)
+        crate::fast_model::model_source::latest_source_version(dbnum)
     })
     .await
     {
@@ -424,7 +424,7 @@ async fn hand_off_one(
             );
         }
     };
-    if !crate::e3d_direct::model_source::is_element_db(&version.db_type) {
+    if !crate::fast_model::model_source::is_element_db(&version.db_type) {
         return format!(
             "{prefix}: not handed off — dbnum {dbnum} is {}, not an element database{}",
             version.db_type,
@@ -525,7 +525,7 @@ pub(crate) async fn replay_pending_handoffs(
             continue;
         }
         let version = match tokio::task::spawn_blocking(move || {
-            crate::e3d_direct::model_source::latest_source_version(dbnum)
+            crate::fast_model::model_source::latest_source_version(dbnum)
         })
         .await
         {
@@ -547,7 +547,7 @@ pub(crate) async fn replay_pending_handoffs(
                 continue;
             }
         };
-        if !crate::e3d_direct::model_source::is_element_db(&version.db_type) {
+        if !crate::fast_model::model_source::is_element_db(&version.db_type) {
             continue;
         }
         if periodic

@@ -5,7 +5,6 @@ pub mod direct_spec_catalog;
 pub mod pipe_model_adapter;
 pub mod e3d_collector;
 pub mod ele_ops;
-pub mod model_source;
 pub mod element_attributes;
 pub mod read_through;
 pub mod uda_keys;

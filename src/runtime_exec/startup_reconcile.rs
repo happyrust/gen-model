@@ -135,7 +135,7 @@ use aios_increment::reconcile::{
 };
 
 pub(crate) async fn current_mdb_design_dbnums() -> anyhow::Result<BTreeSet<u32>> {
-    tokio::task::spawn_blocking(crate::e3d_direct::model_source::mdb_design_dbnums)
+    tokio::task::spawn_blocking(crate::fast_model::model_source::mdb_design_dbnums)
         .await
         .map_err(|error| anyhow::anyhow!("读取 MDB 成员的阻塞任务异常: {error}"))?
         .map(|dbnums| dbnums.into_iter().collect())
@@ -143,7 +143,7 @@ pub(crate) async fn current_mdb_design_dbnums() -> anyhow::Result<BTreeSet<u32>>
 
 /// 启动复核为一个落后的库取右端时的三种结局（09-04 审核 #7）。
 enum StartupTargetLookup {
-    Found(crate::e3d_direct::model_source::SourceVersion),
+    Found(crate::fast_model::model_source::SourceVersion),
     /// 这个 dbnum 不在当前 MDB：没有文件可核，只能点名——它**不是**「这次没确认」。
     NotInMdb,
     /// 成员名单读不到、stat 失败、解会话失败：这一轮没确认。
@@ -361,11 +361,11 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
         };
         // 先问「在不在当前 MDB」，再问「文件最新是哪一版」：两句失败的含义不同（#7），
         let source = match tokio::task::spawn_blocking(move || {
-            match crate::e3d_direct::model_source::source_file_lookup(dbnum) {
+            match crate::fast_model::model_source::source_file_lookup(dbnum) {
                 Ok(None) => StartupTargetLookup::NotInMdb,
                 Err(error) => StartupTargetLookup::Unreadable(error),
                 Ok(Some(_)) => {
-                    match crate::e3d_direct::model_source::latest_source_version(dbnum) {
+                    match crate::fast_model::model_source::latest_source_version(dbnum) {
                         Ok(target) => StartupTargetLookup::Found(target),
                         Err(error) => StartupTargetLookup::Unreadable(error),
                     }
@@ -631,7 +631,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
         // 文件身份与启动核对同一把尺：MDB 声明文件 + 它的最新会话。读不到这一库只跳过
         // （按「本轮未确认」），不中止整拍。
         let source = match tokio::task::spawn_blocking(move || {
-            crate::e3d_direct::model_source::latest_source_version(dbnum)
+            crate::fast_model::model_source::latest_source_version(dbnum)
         })
         .await
         {

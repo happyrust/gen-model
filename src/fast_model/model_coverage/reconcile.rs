@@ -364,7 +364,7 @@ async fn libraries_behind_outside_scope(
         let latest_by_file: BTreeMap<(u32, PathBuf), Option<u32>> = unique_files
             .into_par_iter()
             .map(|(catalogue, file)| {
-                let sesno = crate::e3d_direct::model_source::latest_source_version_of_file(
+                let sesno = crate::fast_model::model_source::latest_source_version_of_file(
                     catalogue, "CATA", &file,
                 )
                 .ok()
@@ -410,7 +410,7 @@ async fn reconcile_catalogue_group(
                 .into_par_iter()
                 .map(|(dbnum, file)| {
                     let sesno = file.and_then(|file| {
-                        crate::e3d_direct::model_source::latest_source_version_of_file(
+                        crate::fast_model::model_source::latest_source_version_of_file(
                             dbnum, "CATA", &file,
                         )
                         .ok()
@@ -1382,11 +1382,11 @@ async fn enqueue_catalogue_cascade(
     let mut planned: BTreeMap<
         u32,
         (
-            crate::e3d_direct::model_source::SourceVersion,
+            crate::fast_model::model_source::SourceVersion,
             BTreeMap<String, String>,
         ),
     > = BTreeMap::new();
-    let mut versions: BTreeMap<u32, Option<crate::e3d_direct::model_source::SourceVersion>> =
+    let mut versions: BTreeMap<u32, Option<crate::fast_model::model_source::SourceVersion>> =
         BTreeMap::new();
     // 1. 反查命中的根：所在库落款仍旧的排；库落款已到 T 的算「已重算过」。
     for (dbnum, roots) in &cascade.roots {
@@ -1502,12 +1502,12 @@ async fn enqueue_catalogue_cascade(
 }
 /// 设计库文件最新会话，同一库只问一次（`latest_source_version` 自己还有按文件戳的缓存）。
 async fn latest_design_version(
-    versions: &mut BTreeMap<u32, Option<crate::e3d_direct::model_source::SourceVersion>>,
+    versions: &mut BTreeMap<u32, Option<crate::fast_model::model_source::SourceVersion>>,
     dbnum: u32,
-) -> anyhow::Result<crate::e3d_direct::model_source::SourceVersion> {
+) -> anyhow::Result<crate::fast_model::model_source::SourceVersion> {
     if !versions.contains_key(&dbnum) {
         let version = tokio::task::spawn_blocking(move || {
-            crate::e3d_direct::model_source::latest_source_version(dbnum)
+            crate::fast_model::model_source::latest_source_version(dbnum)
         })
         .await
         .ok()

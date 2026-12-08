@@ -683,7 +683,7 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
             let sesno = match pin.sesno {
                 Some(sesno) => sesno,
                 None => {
-                    crate::e3d_direct::model_source::latest_source_version_of_file(
+                    crate::fast_model::model_source::latest_source_version_of_file(
                         pin.dbnum as u32,
                         &pin.db_type,
                         &pin.file,

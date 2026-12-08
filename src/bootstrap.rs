@@ -2013,7 +2013,7 @@ async fn targeted_model_refresh(
         record_targeted_refresh(refresh);
         return;
     }
-    if !crate::e3d_direct::model_source::is_element_db(&change.db_type) {
+    if !crate::fast_model::model_source::is_element_db(&change.db_type) {
         refresh.outcome = "catalogue_change_recorded_only".to_string();
         diagnostic.finish(&refresh.outcome);
         record_targeted_refresh(refresh);

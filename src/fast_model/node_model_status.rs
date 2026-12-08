@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::model_domain::direct_tree::DirectTreeService;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, refno_from_e3d, refno_to_e3d, };
 use crate::model_domain::model_read_route::{MemoryReason, ModelReadRoute};
-use crate::e3d_direct::model_source::RootDbError;
+use crate::fast_model::model_source::RootDbError;
 use crate::runtime_exec::node_generate_ingest::{DataIngestBlock, NodeEnqueueOutcome, Probes, Target};
 use crate::fast_model::node_diff_summary::{
     DiffScope, DiffStatus, DiffSummaryReport, StatusCounts, confirm_gate, confirm_threshold_units,
@@ -595,7 +595,7 @@ pub fn forget_all() {
 /// 节点的文件侧事实（或从缓存取）。回 `(事实, 是否命中缓存)`。同步、读文件，调用方负责 `spawn_blocking`。
 /// 生成单元取 `DirectTreeService::generation_roots_in_subtree`——`/model/generate` 用的同一段遍历；节点在某个单元之内
 pub fn node_scope(tree: &DirectTreeService, node: RefNo) -> Result<(Arc<NodeScope>, bool), NodeStatusError> {
-    let version = crate::e3d_direct::model_source::root_source_version(node)
+    let version = crate::fast_model::model_source::root_source_version(node)
         .map_err(NodeStatusError::from_source)?;
     let fingerprint = crate::fast_model::historical_model::source_fingerprint(&version.file)
         .map_err(|error| NodeStatusError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
