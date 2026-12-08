@@ -560,6 +560,28 @@ def check_memory_store_leaf() -> None:
             )
 
 
+def check_sealed_seams() -> None:
+    """Keep IncrementHost and BatchQueue sealed against BatchControlPlane deref/plane() bypasses."""
+    guards = (
+        (
+            REPO_ROOT / "src/runtime_exec/increment_host.rs",
+            ("impl std::ops::Deref for IncrementHost", "pub fn plane("),
+        ),
+        (
+            REPO_ROOT / "src/fast_model/batch_queue.rs",
+            ("Deref for dyn BatchQueue", "fn plane("),
+        ),
+    )
+    for fp, needles in guards:
+        if not fp.is_file():
+            fail(f"Missing sealed-seam target: {fp.relative_to(REPO_ROOT)}")
+            continue
+        text = fp.read_text(encoding="utf-8", errors="ignore")
+        for needle in needles:
+            if needle in text:
+                fail(f"{fp.relative_to(REPO_ROOT)} re-exposed forbidden bypass `{needle}`")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify mechanical repository invariants.")
     parser.add_argument(
@@ -582,6 +604,7 @@ def main() -> int:
     check_layer_direction()
     check_runtime_exec_dag()
     check_memory_store_leaf()
+    check_sealed_seams()
 
     if args.check_features:
         res = subprocess.run(

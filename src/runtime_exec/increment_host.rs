@@ -131,10 +131,6 @@ impl IncrementHost {
         Self::new(config, link, TaskRegistry::global())
     }
 
-    pub fn plane(&self) -> &BatchControlPlane {
-        &self.plane
-    }
-
     pub fn link(&self) -> &LinkHandle {
         &self.link
     }
@@ -737,6 +733,346 @@ impl IncrementHost {
         self.plane.watch_policy_snapshot()
     }
 
+    // ── Watch & debug scope reads / configuration ─────────────────────────────────────────
+    pub fn watch_active(&self) -> bool {
+        self.plane.watch_active()
+    }
+
+    pub fn watch_admits(&self, dbnum: u32) -> bool {
+        self.plane.watch_admits(dbnum)
+    }
+
+    pub fn watch_dbnums(&self) -> Vec<u32> {
+        self.plane.watch_dbnums()
+    }
+
+    pub fn watch_excluded_reason(&self, dbnum: u32) -> String {
+        self.plane.watch_excluded_reason(dbnum)
+    }
+
+    pub fn watch_resolved(&self) -> (Vec<u32>, Origin) {
+        self.plane.watch_resolved()
+    }
+
+    pub fn set_watch_policy(&self, dbnums: Vec<u32>, origin: Origin) {
+        self.plane.set_watch_policy(dbnums, origin);
+    }
+
+    pub(crate) fn watch_mode_notice(&self) -> Option<String> {
+        self.plane.watch_mode_notice()
+    }
+
+    pub fn debug_dbnums(&self) -> Vec<u32> {
+        self.plane.debug_dbnums()
+    }
+
+    pub fn debug_snapshot(&self, dbnum: Option<u32>, limit: usize) -> Value {
+        self.plane.debug_snapshot(dbnum, limit)
+    }
+
+    pub(crate) fn debug_admits(&self, dbnum: u32) -> bool {
+        self.plane.debug_admits(dbnum)
+    }
+
+    pub(crate) fn debug_excluded_reason(&self, dbnum: u32) -> String {
+        self.plane.debug_excluded_reason(dbnum)
+    }
+
+    pub(crate) fn debug_mode_notice(&self) -> Option<String> {
+        self.plane.debug_mode_notice()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_debug_dbnums(&self, dbnums: Vec<u32>) {
+        self.plane.set_debug_dbnums(dbnums);
+    }
+
+    // ── Queue inspection, pause & ingest state ────────────────────────────────────────────
+    pub fn snapshot(&self) -> Vec<QueueRow> {
+        self.plane.snapshot()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.plane.is_paused()
+    }
+
+    pub fn dbnum_ingest_state(&self, dbnum: u32) -> DbnumIngestState {
+        self.plane.dbnum_ingest_state(dbnum)
+    }
+
+    pub fn initialization_snapshot(&self) -> InitializationSnapshot {
+        self.plane.initialization_snapshot()
+    }
+
+    pub fn is_auto_work_armed(&self) -> bool {
+        self.plane.is_auto_work_armed()
+    }
+
+    pub fn open_model_phase(&self) -> bool {
+        self.plane.open_model_phase()
+    }
+
+    pub fn require_model_generation(&self) -> Result<(), InitializationNotReady> {
+        self.plane.require_model_generation()
+    }
+
+    pub fn essential_health(&self) -> Value {
+        self.plane.essential_health()
+    }
+
+    pub fn idle_round_panic_snapshot(&self) -> Option<Value> {
+        self.plane.idle_round_panic_snapshot()
+    }
+
+    pub fn whole_library_retry_snapshot(&self) -> Option<Value> {
+        self.plane.whole_library_retry_snapshot()
+    }
+
+    pub fn startup_rooms_pending(&self) -> bool {
+        self.plane.startup_rooms_pending()
+    }
+
+    pub(crate) fn data_ready(&self) -> bool {
+        self.plane.data_ready()
+    }
+
+    pub(crate) fn running_data_dbnums(&self) -> BTreeSet<u32> {
+        self.plane.running_data_dbnums()
+    }
+
+    pub(crate) fn model_generation_allowed(&self) -> bool {
+        self.plane.model_generation_allowed()
+    }
+
+    pub(crate) fn node_origin_of(&self, dbnum: u32, running: bool) -> Option<NodeOrigin> {
+        self.plane.node_origin_of(dbnum, running)
+    }
+
+    pub(crate) fn node_rows_wait_under_pause(&self) -> bool {
+        self.plane.node_rows_wait_under_pause()
+    }
+
+    pub(crate) fn idle_panic_parked(&self) -> bool {
+        self.plane.idle_panic_parked()
+    }
+
+    pub(crate) fn rescan_requested(&self) -> bool {
+        self.plane.rescan_requested()
+    }
+
+    pub(crate) fn take_rescan_requested(&self) -> bool {
+        self.plane.take_rescan_requested()
+    }
+
+    pub(crate) fn startup_reconcile_pending(&self) -> bool {
+        self.plane.startup_reconcile_pending()
+    }
+
+    pub(crate) fn essential_startup_pending(&self) -> bool {
+        self.plane.essential_startup_pending()
+    }
+
+    pub(crate) fn essential_known_at(&self, path: &Path) -> Option<KnownLibrary> {
+        self.plane.essential_known_at(path)
+    }
+
+    pub(crate) fn has_queued_startup_room(&self) -> bool {
+        self.plane.has_queued_startup_room()
+    }
+
+    pub(crate) fn is_queued_startup_room(&self, dbnum: u32) -> bool {
+        self.plane.is_queued_startup_room(dbnum)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allows_dbnum(
+        &self,
+        phase: DataPhase,
+        epoch_id: u64,
+        dbnum: Option<u32>,
+    ) -> bool {
+        self.plane.allows_dbnum(phase, epoch_id, dbnum)
+    }
+
+    // ── Lifecycle, phase & batch state transitions ────────────────────────────────────────
+    pub fn finish(&self, dbnum: u32) {
+        self.plane.finish(dbnum);
+    }
+
+    pub fn mark_data_ready_without_manifest(&self) {
+        self.plane.mark_data_ready_without_manifest();
+    }
+
+    pub fn mark_model_ready(&self) -> bool {
+        self.plane.mark_model_ready()
+    }
+
+    pub fn begin_startup_rooms(&self) {
+        self.plane.begin_startup_rooms();
+    }
+
+    pub fn settle_startup_rooms(&self) {
+        self.plane.settle_startup_rooms();
+    }
+
+    pub(crate) fn begin_discovery(&self) -> u64 {
+        self.plane.begin_discovery()
+    }
+
+    pub(crate) fn arm_phase(&self) {
+        self.plane.arm_phase();
+    }
+
+    pub(crate) fn install_manifest(
+        &self,
+        epoch_id: u64,
+        phases: impl IntoIterator<Item = DataPhase>,
+        held: bool,
+        blockers: impl IntoIterator<Item = PhaseBlocker>,
+    ) -> bool {
+        self.plane.install_manifest(epoch_id, phases, held, blockers)
+    }
+
+    pub(crate) fn set_phase_totals(
+        &self,
+        epoch_id: u64,
+        phases: impl IntoIterator<Item = DataPhase>,
+    ) {
+        self.plane.set_phase_totals(epoch_id, phases);
+    }
+
+    pub(crate) fn merge_blockers(
+        &self,
+        epoch_id: u64,
+        blockers: impl IntoIterator<Item = PhaseBlocker>,
+    ) -> usize {
+        self.plane.merge_blockers(epoch_id, blockers)
+    }
+
+    pub(crate) fn merge_shadowed(
+        &self,
+        epoch_id: u64,
+        shadowed: impl IntoIterator<Item = String>,
+    ) -> usize {
+        self.plane.merge_shadowed(epoch_id, shadowed)
+    }
+
+    pub(crate) fn set_shadowed(&self, epoch_id: u64, shadowed: Vec<String>) {
+        self.plane.set_shadowed(epoch_id, shadowed);
+    }
+
+    pub(crate) fn lift_scoped_blockers(&self, epoch_id: u64, dbnum: u32) -> usize {
+        self.plane.lift_scoped_blockers(epoch_id, dbnum)
+    }
+
+    pub(crate) fn mark_phase_failed(&self, epoch_id: u64, blocker: PhaseBlocker) {
+        self.plane.mark_phase_failed(epoch_id, blocker);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reconcile_pending(
+        &self,
+        epoch_id: u64,
+        pending: impl IntoIterator<Item = (DataPhase, bool)>,
+    ) {
+        self.plane.reconcile_pending(epoch_id, pending);
+    }
+
+    pub(crate) fn begin_data_write(&self, dbnum: u32) -> DataWriteGuard<'_> {
+        self.plane.begin_data_write(dbnum)
+    }
+
+    pub(crate) fn record_frozen_source(&self, dbnum: u32, running: bool, token: String) {
+        self.plane.record_frozen_source(dbnum, running, token);
+    }
+
+    pub(crate) fn clear_completed_apply_window(&self, dbnum: u32) {
+        self.plane.clear_completed_apply_window(dbnum);
+    }
+
+    pub(crate) fn clear_idle_panic_streak(&self) {
+        self.plane.clear_idle_panic_streak();
+    }
+
+    pub(crate) fn configure_model_bootstrap(&self, required: bool) {
+        self.plane.configure_model_bootstrap(required);
+    }
+
+    pub(crate) fn begin_essential_startup(&self) {
+        self.plane.begin_essential_startup();
+    }
+
+    pub(crate) fn seed_essential_known(
+        &self,
+        known: impl IntoIterator<Item = (String, KnownLibrary)>,
+    ) {
+        self.plane.seed_essential_known(known);
+    }
+
+    pub(crate) fn mark_essential_not_applicable(&self, reason: &str) {
+        self.plane.mark_essential_not_applicable(reason);
+    }
+
+    pub(crate) fn note_essential_applied(&self, dbnum: u32, applied_sesno: i32) {
+        self.plane.note_essential_applied(dbnum, applied_sesno);
+    }
+
+    pub(crate) fn record_essential_sweep_failure(&self, reason: String) {
+        self.plane.record_essential_sweep_failure(reason);
+    }
+
+    pub(crate) fn essential_retry_lap_done(&self) {
+        self.plane.essential_retry_lap_done();
+    }
+
+    pub(crate) fn begin_room_resident_gate(&self) {
+        self.plane.begin_room_resident_gate();
+    }
+
+    pub(crate) fn release_room_resident_gate(&self) {
+        self.plane.release_room_resident_gate();
+    }
+
+    pub(crate) fn set_startup_room_totals(&self, dbnums_total: usize, roots_total: usize) {
+        self.plane.set_startup_room_totals(dbnums_total, roots_total);
+    }
+
+    pub(crate) fn begin_startup_reconcile(&self) {
+        self.plane.begin_startup_reconcile();
+    }
+
+    pub(crate) fn record_startup_coverage(&self, coverage: StartupCoverage) {
+        self.plane.record_startup_coverage(coverage);
+    }
+
+    pub(crate) fn settle_startup_reconcile(&self) {
+        self.plane.settle_startup_reconcile();
+    }
+
+    pub(crate) fn batch_failure_parked(
+        &self,
+        dbnum: u32,
+        file_latest_sesno: i32,
+    ) -> Option<ParkedVerdict> {
+        self.plane.batch_failure_parked(dbnum, file_latest_sesno)
+    }
+
+    pub(crate) fn peek_batch_failure(
+        &self,
+        dbnum: u32,
+        file_latest_sesno: i32,
+    ) -> Option<BatchFailurePeek> {
+        self.plane.peek_batch_failure(dbnum, file_latest_sesno)
+    }
+
+    pub(crate) fn release_batch_failure(&self, dbnum: u32) -> Option<ReleasedBatchFailure> {
+        self.plane.release_batch_failure(dbnum)
+    }
+
+    pub(crate) fn reset_batch_failure(&self, dbnum: u32) {
+        self.plane.reset_batch_failure(dbnum);
+    }
+
     pub fn debug_trace(&self, point: TracePoint, dbnum: u32, fields: impl FnOnce() -> Value) {
         if let Some(line) =
             self.plane
@@ -787,18 +1123,32 @@ impl IncrementHost {
 }
 
 impl crate::fast_model::batch_queue::BatchQueue for IncrementHost {
-    fn plane(&self) -> &BatchControlPlane { &self.plane }
+    fn watch_admits(&self, dbnum: u32) -> bool {
+        self.plane.watch_admits(dbnum)
+    }
+
+    fn watch_excluded_reason(&self, dbnum: u32) -> String {
+        self.plane.watch_excluded_reason(dbnum)
+    }
+
+    fn watch_policy_snapshot(&self) -> WatchPolicy {
+        self.plane.watch_policy_snapshot()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.plane.is_paused()
+    }
+
+    fn snapshot(&self) -> Vec<QueueRow> {
+        self.plane.snapshot()
+    }
+
+    fn batch_failure_parked(&self, dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict> {
+        self.plane.batch_failure_parked(dbnum, file_latest_sesno)
+    }
 
     fn enqueue(&self, found: &DiscoveredBatch, hold: bool) -> EnqueueOutcome {
         IncrementHost::enqueue(self, found, hold)
-    }
-}
-
-impl std::ops::Deref for IncrementHost {
-    type Target = BatchControlPlane;
-
-    fn deref(&self) -> &Self::Target {
-        &self.plane
     }
 }
 
@@ -1091,7 +1441,7 @@ mod tests {
             LinkHandle::always_open_for_tests(),
             registry,
         ));
-        host.plane().mark_data_ready_without_manifest();
+        host.mark_data_ready_without_manifest();
 
         let enqueued_max: Arc<Vec<AtomicI32>> =
             Arc::new((0..DB_COUNT).map(|_| AtomicI32::new(0)).collect());
@@ -1191,9 +1541,9 @@ mod tests {
                     let detail = entry.detail.expect("dispatched task detail");
                     assert_eq!(detail["frozen_target_sesno"], job.end_sesno);
                     completed_max[idx].fetch_max(job.end_sesno, Ordering::AcqRel);
-                    host.plane().finish(job.dbnum);
+                    host.finish(job.dbnum);
                 } else if producers_done.load(Ordering::Acquire)
-                    && host.plane().snapshot().is_empty()
+                    && host.snapshot().is_empty()
                 {
                     break;
                 } else {
@@ -1209,7 +1559,7 @@ mod tests {
             observer_handles.push(std::thread::spawn(move || {
                 while !workers_done.load(Ordering::Acquire) {
                     let rows = host.panel_rows();
-                    let snap = host.plane().snapshot();
+                    let snap = host.snapshot();
                     assert!(rows.len() <= DB_COUNT * 2);
                     assert!(snap.len() <= DB_COUNT * 2);
                     std::thread::yield_now();
@@ -1229,7 +1579,7 @@ mod tests {
             h.join().expect("observer thread panicked");
         }
 
-        assert!(host.plane().snapshot().is_empty(), "all host batches must drain");
+        assert!(host.snapshot().is_empty(), "all host batches must drain");
         let roots_guard = seen_roots.lock().unwrap();
         let stamps_guard = seen_stamps.lock().unwrap();
         for idx in 0..DB_COUNT {

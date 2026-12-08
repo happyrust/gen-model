@@ -160,7 +160,7 @@ pub async fn observations_for_all(
 
 pub async fn health_summary(
     db: &Surreal<Any>,
-    increment: &aios_increment::BatchControlPlane,
+    increment: &super::increment_host::IncrementHost,
 ) -> anyhow::Result<ConsistencySummary> {
     let (states, census) = states_and_census(db).await?;
     Ok(summarize_states(

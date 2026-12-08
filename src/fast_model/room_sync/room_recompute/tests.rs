@@ -711,7 +711,7 @@ fn debt_sweep_targeted_execution_shares_core_and_clears_only_consumed_parked_aft
     let source = include_str!("../room_recompute.rs");
     let sweep = function_body(
         source,
-        "async fn sweep_once(\n    increment: &aios_increment::BatchControlPlane,\n) -> SweepOutcome {",
+        "async fn sweep_once(\n    increment: &dyn crate::fast_model::batch_queue::BatchQueue,\n) -> SweepOutcome {",
     );
     assert!(sweep.contains("recompute_dbnum_room_edges_for_debt_sweep"), "sweep_once 必须接入方案 S 的定向优先执行体: {sweep}");
     let body = function_body(

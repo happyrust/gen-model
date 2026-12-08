@@ -1454,7 +1454,7 @@ async fn apply_targeted_room_update_for_dbnum(
 /// 4. 所有含房 `dbnum` 检测（及按需增量更新）完成后，推进并持久化最新房间更新时间记录。
 pub(crate) async fn check_and_init_rooms_at_startup(
     outcome: &crate::fast_model::room_resident::StartupInitOutcome,
-    increment: &aios_increment::BatchControlPlane,
+    increment: &dyn crate::fast_model::batch_queue::BatchQueue,
 ) {
     // Spec 036 FR-033——启动唯一的新增分支：上一次房间重新初始化在库内清理提交之后没有成功收尾，库里的房间数据是残的，
     // 这一次启动接着把它做完（逐库清单换成与重新初始化相同的五路并集），做过就不再往下走。没有那样的回执时它只看一眼
@@ -3035,7 +3035,7 @@ fn sweep_guard_skip_reason(
 /// 单库失败不中断整轮：记进 `note_recompute_attempt`，按指数退避 + 轮转推进，连续同因失败不刷任务表。
 /// 有跨库停放命中的库排在本拍最前，有模型行的库优先沿准入链走定向重算（#153 方案 S），链断或定不了时退整库。
 async fn sweep_once(
-    increment: &aios_increment::BatchControlPlane,
+    increment: &dyn crate::fast_model::batch_queue::BatchQueue,
 ) -> SweepOutcome {
     if let Some(reason) = sweep_guard_skip_reason(
         increment.is_paused(),
@@ -3214,9 +3214,9 @@ pub(crate) fn trigger_immediate_debt_sweep() {
 }
 
 /// 起清扫器（只起一次）。形状照 `native_runtime` 的 `OnceLock` 那套。
-pub fn ensure_debt_sweep_started<H>(increment: std::sync::Arc<H>)
+pub fn ensure_debt_sweep_started<Q>(increment: std::sync::Arc<Q>)
 where
-    H: std::ops::Deref<Target = aios_increment::BatchControlPlane> + Send + Sync + 'static,
+    Q: crate::fast_model::batch_queue::BatchQueue + 'static,
 {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {
@@ -3236,7 +3236,7 @@ where
                     run_sweep_tick_in(
                         &LAST_SWEEP,
                         &DEBT_SWEEP_STATE,
-                        sweep_once(&increment),
+                        sweep_once(increment.as_ref()),
                     )
                     .await
                 };
