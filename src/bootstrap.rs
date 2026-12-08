@@ -508,10 +508,6 @@ pub fn init_host_bridges() {
     crate::mbd::ensure_host_configs();
     crate::fast_model::rule_check::ensure_host_registered();
     crate::rvm_check::ensure_host_registered();
-    crate::store_ops::dbnum_state::register_in_flight_probe(|dbnum| {
-        crate::store_ops::task_registry::TaskRegistry::global()
-            .has_running_data_batch_for(dbnum)
-    });
 }
 
 static PROCESS_STARTED: OnceLock<Instant> = OnceLock::new();

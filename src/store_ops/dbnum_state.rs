@@ -241,14 +241,8 @@ mod mirror {
     }
 }
 
-static IN_FLIGHT_PROBE: std::sync::OnceLock<fn(u32) -> bool> = std::sync::OnceLock::new();
-
-pub fn register_in_flight_probe(probe: fn(u32) -> bool) {
-    let _ = IN_FLIGHT_PROBE.set(probe);
-}
-
 fn is_dbnum_in_flight(dbnum: u32) -> bool {
-    IN_FLIGHT_PROBE.get().is_some_and(|probe| probe(dbnum))
+    super::task_registry::TaskRegistry::global().has_running_data_batch_for(dbnum)
 }
 
 pub(crate) fn effective_applied_sesno(
