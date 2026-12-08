@@ -48,7 +48,9 @@ async fn main() -> anyhow::Result<()> {
     option.included_db_files = None;
     let manager = AiosDBManager::init(&option).await?;
 
-    let preview = manager.preview_manual_update(&project, None).await?;
+    let preview = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&manager)
+        .preview_manual_update(&project, None)
+        .await?;
     for db in preview.dbnums {
         println!(
             "PROBE|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",

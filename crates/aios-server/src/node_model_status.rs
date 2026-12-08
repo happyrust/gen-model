@@ -73,8 +73,9 @@ impl Probes for LiveProbes<'_> {
     }
 
     async fn scope(&self, db_type: &str, dbnum: u32) -> ScopeFact {
-        match self.mgr.update_scope(Some(self.mdb)).await {
-            Ok(scope) => match self.mgr.exclusion(&scope, self.project, db_type, dbnum) {
+        let manual = aios_database::runtime_exec::manual_update::ManualUpdateService::new(self.mgr);
+        match manual.update_scope(Some(self.mdb)).await {
+            Ok(scope) => match manual.exclusion(&scope, self.project, db_type, dbnum) {
                 None => ScopeFact::Admitted,
                 Some(exclusion) => ScopeFact::OutOfScope(exclusion.detail),
             },
@@ -128,10 +129,9 @@ pub async fn node_data_ingest(
     };
     let tree = direct_tree(&state).await?;
     let probes = LiveProbes { mgr: &state.mgr, project: &identity.project, mdb: &identity.mdb, };
+    let manual = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr);
     aios_database::runtime_exec::node_model_status::node_data_ingest(tree, node, &probes, |dbnum| {
-        state
-            .mgr
-            .enqueue_node_generation_ingest(&identity.project, &identity.mdb, dbnum, origin)
+        manual.enqueue_node_generation_ingest(&identity.project, &identity.mdb, dbnum, origin)
     })
     .await
     .map(Json)

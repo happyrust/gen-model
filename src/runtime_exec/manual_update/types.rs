@@ -2,12 +2,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::runtime_exec::increment_host::{IncrementHost, ShadowedCandidate};
+use crate::runtime_exec::increment_host::{IncrementHost, IncrementHostRef, ShadowedCandidate};
 use crate::store_ops::dbnum_state::FileAnomaly;
 use crate::runtime_exec::increment_manager::{
     debug_scope_admits, in_scope_with, skip_reason, watch_scope_admits,
 };
-use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
 
 use super::{DeliveryUnitSummary, SiteSummary, ZoneSummary};
@@ -28,7 +27,7 @@ pub use aios_increment::discovery::sessions_merged_after;
 /// Generate ONE delivery unit through the existing generation path (same call
 /// shape as `ModelRefreshPolicy::run_owner_regen`, but per unit root so每个
 pub(crate) async fn generate_unit_model(
-    mgr: &AiosDBManager,
+    mgr: &impl IncrementHostRef,
     root_refno: &str,
 ) -> anyhow::Result<()> {
     generate_unit_model_with_rooms(mgr, root_refno, None).await
@@ -37,7 +36,7 @@ pub(crate) async fn generate_unit_model(
 /// 同 [`generate_unit_model`]，但带上**本任务**开工时冻住的那台房间计算器（一任务一台，ADR-073 D1 / D12，
 /// B/T1）：批次任务里失败过的根逐根重试走这里，与同任务的批量重生成用同一台。没有任务语境给 `None`。
 pub(crate) async fn generate_unit_model_with_rooms(
-    mgr: &AiosDBManager,
+    mgr: &impl IncrementHostRef,
     root_refno: &str,
     rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
 ) -> anyhow::Result<()> {

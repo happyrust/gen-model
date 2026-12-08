@@ -78,6 +78,23 @@ pub struct IncrementHost {
     effect_order_lock: Mutex<()>,
 }
 
+/// 统一读取运行期 [`IncrementHost`] 句柄的只读引用（`AiosDBManager` / `OnDemandModelService` / `Arc<T>` 共用）。
+pub trait IncrementHostRef: Sync {
+    fn increment_host(&self) -> &IncrementHost;
+}
+
+impl IncrementHostRef for IncrementHost {
+    fn increment_host(&self) -> &IncrementHost {
+        self
+    }
+}
+
+impl<T: IncrementHostRef + Send + Sync + ?Sized> IncrementHostRef for Arc<T> {
+    fn increment_host(&self) -> &IncrementHost {
+        (**self).increment_host()
+    }
+}
+
 impl IncrementHost {
     pub fn from_runtime(
         overrides: &IncrementCliOverrides,

@@ -213,12 +213,8 @@ fn backoff_blocker_before_enqueue(
 #[cfg(test)]
 pub(crate) fn offline_manager_for_tests() -> AiosDBManager {
     AiosDBManager {
-        projects: Vec::new(),
-        needed_parse_files: None,
-        project_path: String::new(),
         db_option: Default::default(),
         watcher: Default::default(),
-        rtree: None,
         increment: std::sync::Arc::new(
             crate::runtime_exec::increment_host::IncrementHost::for_tests(),
         ),
@@ -233,7 +229,31 @@ pub use watch_helpers::{
 #[allow(unused_imports)]
 pub(crate) use watch_helpers::*;
 
-impl AiosDBManager {
+#[derive(Clone, Copy)]
+pub struct IncrementWatcher<'a> {
+    pub db_option: &'a DbOption,
+    pub watcher: &'a Arc<DbFileRegistry>,
+    pub increment: &'a Arc<IncrementHost>,
+}
+
+impl<'a> IncrementWatcher<'a> {
+    pub fn new(mgr: &'a AiosDBManager) -> Self {
+        Self {
+            db_option: &mgr.db_option,
+            watcher: &mgr.watcher,
+            increment: &mgr.increment,
+        }
+    }
+
+    fn in_scope(
+        &self,
+        scope: &crate::e3d_direct::update_scope::UpdateScope,
+        project: &str,
+        db_type: &str,
+        dbnum: u32,
+    ) -> bool {
+        in_scope_with(self.increment, self.db_option, scope, project, db_type, dbnum)
+    }
     /// 这个项目里「能被摄入」的库目录，即监控目录中落在 `project_dir` 下的那些。
     /// 手动与自动两条触发路径喂的是同一个队列，因此必须共用同一份目录集合与同一个
     /// 监控目录是按项目收集的（每个项目取其 `*000` 库目录），所以按前缀过滤就能还原
@@ -601,7 +621,12 @@ impl AiosDBManager {
             let test_scope: Option<UpdateScope> = None;
             match test_scope {
                 Some(scope) => scope,
-                None => match self.update_scope(None).await {
+                None => match crate::e3d_direct::update_scope::resolve_configured_update_scope(
+                    self.db_option,
+                    None,
+                )
+                .await
+                {
                     Ok(scope) => scope,
                     Err(error) => {
                         let e3d_context = if origin == "init" {
@@ -1587,7 +1612,12 @@ impl AiosDBManager {
             return Ok(DirtySweepVerdict::Done);
         }
 
-        let scope = match self.update_scope(None).await {
+        let scope = match crate::e3d_direct::update_scope::resolve_configured_update_scope(
+            self.db_option,
+            None,
+        )
+        .await
+        {
             Ok(scope) => scope,
             Err(error) => {
                 return Ok(DirtySweepVerdict::Escalate(format!(

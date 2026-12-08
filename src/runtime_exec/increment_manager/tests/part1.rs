@@ -843,7 +843,7 @@ async fn discovery_admits_never_initialized_meta_libraries_while_the_gate_is_clo
         ("ams996613_0001", 996613, "DESI", false),
     ] {
         let path = write_synthetic_sweep_db(&ams_dir, name, dbnum, db_type, 10, 0);
-        let outcome = mgr
+        let outcome = super::super::IncrementWatcher::new(&mgr)
             .discover_batch_on_with_auto_init(
                 &db,
                 "AvevaMarineSample",
@@ -1031,7 +1031,10 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
             ],
         },
     );
-    let verdict = mgr.sweep_changed_files_on(&db, &scope, &verdicts, "test-dirty", 4, fetched).await.unwrap();
+    let verdict = super::super::IncrementWatcher::new(&mgr)
+        .sweep_changed_files_on(&db, &scope, &verdicts, "test-dirty", 4, fetched)
+        .await
+        .unwrap();
     assert!(
         matches!(verdict, super::super::DirtySweepVerdict::Done),
         "out-of-scope PADD, foreign SYST, and unchanged SYST/DESI must not escalate"
@@ -1040,7 +1043,7 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
     assert_eq!(desi_after.state_revision, 1, "unchanged DESI must skip record_observation_on write");
     let main_sys_advanced = write_synthetic_sweep_db(&ams_dir, "amssys", 996502, "SYST", 11, 256);
     let adv_size = std::fs::metadata(&main_sys_advanced).unwrap().len();
-    let verdict = mgr
+    let verdict = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -1067,7 +1070,7 @@ async fn sweep_changed_files_on_ignores_padd_foreign_sys_and_unchanged_files() {
     // freezes `previous_observed_sesno = 8` and leaves `merged_sesnos` empty.
     let main_desi_advanced = write_synthetic_sweep_db(&ams_dir, "ams8000_0001", 8000, "DESI", 8, 256);
     let desi_adv_size = std::fs::metadata(&main_desi_advanced).unwrap().len();
-    let verdict = mgr
+    let verdict = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -1161,7 +1164,10 @@ async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_lat
             sesno: Some(Ok(1)),
         },
     ];
-    let verdict = mgr.sweep_changed_files_on(&db, &scope, &verdicts, "test-533646-regression", 2, fetched).await.unwrap();
+    let verdict = super::super::IncrementWatcher::new(&mgr)
+        .sweep_changed_files_on(&db, &scope, &verdicts, "test-533646-regression", 2, fetched)
+        .await
+        .unwrap();
     assert!(
         matches!(verdict, super::super::DirtySweepVerdict::Escalate(_)),
         "amscom pointing to old share path must escalate"
@@ -1174,7 +1180,9 @@ async fn sweep_changed_files_on_does_not_poison_previous_observed_sesno_when_lat
 
     // (c) Subsequent full-sweep scan_and_check_file_on must freeze previous_observed_sesno == 125
     // so sessions_merged_after(&[126], check.previous_observed_sesno) produces [126], never [].
-    let check = mgr.scan_and_check_file_on(&db, "AvevaMarineSample", &desi_path, "ams7998_0001", "DESI", 7998, 126).await;
+    let check = super::super::IncrementWatcher::new(&mgr)
+        .scan_and_check_file_on(&db, "AvevaMarineSample", &desi_path, "ams7998_0001", "DESI", 7998, 126)
+        .await;
     assert_eq!(check.gate, super::super::ScanGate::Proceed);
     assert_eq!(check.previous_observed_sesno, 125);
     assert_eq!(sessions_merged_after(&[126], check.previous_observed_sesno), vec![126]);
@@ -1237,7 +1245,10 @@ async fn prefetch_changed_file_skips_directories_and_preserves_deleted_file_esca
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7998]);
     let verdicts = super::super::CachedExtractVerdicts::default();
-    let verdict = mgr.sweep_changed_files_on(&db, &scope, &verdicts, "test-dir-no-escalate", 2, fetched).await.unwrap();
+    let verdict = super::super::IncrementWatcher::new(&mgr)
+        .sweep_changed_files_on(&db, &scope, &verdicts, "test-dir-no-escalate", 2, fetched)
+        .await
+        .unwrap();
     assert!(
         matches!(verdict, super::super::DirtySweepVerdict::Done),
         "ams000 directory event must not escalate fast-path to full rescan"
@@ -1249,7 +1260,7 @@ async fn prefetch_changed_file_skips_directories_and_preserves_deleted_file_esca
         super::super::prefetch_changed_file_with(deleted_path.clone(), super::super::try_parse_db_basic_info)
             .expect("deleted file still produces FetchedChangedFile");
     assert!(missing_fetched.info.is_none());
-    let escalate_verdict = mgr
+    let escalate_verdict = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(&db, &scope, &verdicts, "test-deleted-still-escalates", 1, vec![missing_fetched])
         .await.unwrap();
     assert!(
@@ -1302,7 +1313,7 @@ async fn the_fast_path_merges_into_the_active_epoch_instead_of_replacing_its_man
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7998]);
     let verdicts = super::super::CachedExtractVerdicts::default();
-    let verdict = mgr
+    let verdict = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -1434,7 +1445,7 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
     let mut verdicts = super::super::CachedExtractVerdicts::default();
     verdicts.represented.insert(desi_shadow.clone());
     verdicts.represented.insert(desi_shadow_only.clone());
-    let verdict = mgr
+    let verdict = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -1504,7 +1515,7 @@ async fn fast_path_preserves_other_dbs_blockers_shadowed_and_phase_totals() {
     );
 
     // 仅观察到 shadowed（无 params、无 blockers）时也应把 shadowed 并入活动 epoch，且不覆写其余全局状态。
-    let verdict_shadow_only = mgr
+    let verdict_shadow_only = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -1594,7 +1605,7 @@ async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches()
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[7821, 7822, 7823]);
     let verdicts = super::super::CachedExtractVerdicts::default();
-    let verdict = mgr
+    let verdict = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -1631,10 +1642,12 @@ async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches()
     let state_b = dbnum_state::read_on(&db, 7822).await.unwrap().unwrap();
     assert_eq!((state_a.file_latest_sesno, state_a.state_revision), (125, 1));
     assert_eq!((state_b.file_latest_sesno, state_b.state_revision), (40, 1));
-    let check_a = mgr.scan_and_check_file_on(&db, "AvevaMarineSample", &desi_a, "ams7821_0001", "DESI", 7821, 126).await;
+    let check_a = super::super::IncrementWatcher::new(&mgr)
+        .scan_and_check_file_on(&db, "AvevaMarineSample", &desi_a, "ams7821_0001", "DESI", 7821, 126)
+        .await;
     assert_eq!(check_a.gate, super::super::ScanGate::Proceed);
     assert_eq!(check_a.previous_observed_sesno, 125);
-    let super::super::DiscoveryOutcome::Batch(batch_a) = mgr
+    let super::super::DiscoveryOutcome::Batch(batch_a) = super::super::IncrementWatcher::new(&mgr)
         .discover_batch_on(&db, "AvevaMarineSample", &desi_a, "DESI", 7821, 126, check_a.previous_observed_sesno)
         .await
         .unwrap()
@@ -1643,10 +1656,12 @@ async fn fast_path_escalation_preserves_pre_event_baseline_for_leading_batches()
     };
     assert_eq!(batch_a.previous_observed_sesno, 125);
     assert_eq!(sessions_merged_after(&[126], batch_a.previous_observed_sesno), vec![126]);
-    let check_b = mgr.scan_and_check_file_on(&db, "AvevaMarineSample", &desi_b, "ams7822_0001", "DESI", 7822, 42).await;
+    let check_b = super::super::IncrementWatcher::new(&mgr)
+        .scan_and_check_file_on(&db, "AvevaMarineSample", &desi_b, "ams7822_0001", "DESI", 7822, 42)
+        .await;
     assert_eq!(check_b.gate, super::super::ScanGate::Proceed);
     assert_eq!(check_b.previous_observed_sesno, 40);
-    let super::super::DiscoveryOutcome::Batch(batch_b) = mgr
+    let super::super::DiscoveryOutcome::Batch(batch_b) = super::super::IncrementWatcher::new(&mgr)
         .discover_batch_on(&db, "AvevaMarineSample", &desi_b, "DESI", 7822, 42, check_b.previous_observed_sesno)
         .await
         .unwrap()
@@ -1692,7 +1707,7 @@ async fn blocking_thread_panic_returns_error_without_wiping_manifest_or_extract_
     assert!(walk_err.to_string().contains("目录枚举线程异常退出"), "错误信息应点明枚举线程异常: {walk_err:#}");
     *super::super::TEST_FORCE_HEADER_READ_PANIC_PATH
         .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(candidate.clone());
-    let header_err = mgr
+    let header_err = super::super::IncrementWatcher::new(&mgr)
         .catalogue_manifest_for_dirs(std::slice::from_ref(&ams_dir)).await.err().expect("读头阻塞线程 panic 必须返回 Err，不得装空清单");
     assert!(header_err.to_string().contains("目录文件头读取线程异常退出"), "错误信息应点明读头线程异常: {header_err:#}");
     let seeded_parent = ams_dir.join("ams7999");
@@ -1719,7 +1734,10 @@ async fn blocking_thread_panic_returns_error_without_wiping_manifest_or_extract_
         Some(("test-enum-panic".to_string(), UpdateScope::for_tests("/ALL", &[7829])));
     *super::super::TEST_FORCE_DIR_SWEEP_PANIC_DIR
         .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ams_dir.clone());
-    mgr.sweep_dirs("test-enum-panic", vec![ams_dir.clone()], super::super::SweepSurface::Full).await.unwrap();
+    super::super::IncrementWatcher::new(&mgr)
+        .sweep_dirs("test-enum-panic", vec![ams_dir.clone()], super::super::SweepSurface::Full)
+        .await
+        .unwrap();
     let snap = mgr.increment.initialization_snapshot();
     assert_eq!(snap.epoch_id, epoch, "枚举异常不得开新 epoch");
     assert!(!snap.data_ready, "枚举异常不得装空清单并宣告 data_ready");
@@ -1757,7 +1775,8 @@ async fn blocking_thread_panic_returns_error_without_wiping_manifest_or_extract_
     *super::super::TEST_FORCE_DIR_SWEEP_PANIC_DIR
         .lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(other_dir.clone());
     let _ = std::fs::remove_file(&candidate);
-    mgr.sweep_dirs("test-remount-missing-panic", vec![empty_remount_dir], super::super::SweepSurface::RemountedSubset)
+    super::super::IncrementWatcher::new(&mgr)
+        .sweep_dirs("test-remount-missing-panic", vec![empty_remount_dir], super::super::SweepSurface::RemountedSubset)
     .await.unwrap();
     let cached_after_remount = super::super::cached_extract_verdicts().expect("补扫异常后判决缓存必须还在");
     assert!(

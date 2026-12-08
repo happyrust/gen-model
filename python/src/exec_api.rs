@@ -475,9 +475,10 @@ pub fn execute_manual(
                     }));
                 }
                 let project = project.unwrap_or_else(|| mgr.db_option.project_name.clone());
-                let mut receipt = mgr
-                    .enqueue_manual_update(&project, mdb.as_deref(), dbnums.as_deref())
-                    .await;
+                let mut receipt =
+                    aios_database::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+                        .enqueue_manual_update(&project, mdb.as_deref(), dbnums.as_deref())
+                        .await;
                 mgr.increment.arm_auto_work();
                 receipt
                     .warnings
@@ -2173,7 +2174,9 @@ pub fn delete_subtree(
                     let mgr = mgr.clone();
                     let lookup = tree.clone();
                     let clear = async move {
-                        let purge = mgr.clear_model_scope(refno, &roots, geometry).await?;
+                        let purge = aios_database::runtime_exec::on_demand_model::OnDemandModelService::new(&mgr)
+                            .clear_model_scope(refno, &roots, geometry)
+                            .await?;
                         discard_covered_by(refno, lookup).await;
                         anyhow::Ok(purge)
                     };
@@ -2681,9 +2684,10 @@ pub fn baseline(
                 } else {
                     ModelHalf::Skip
                 };
-                let outcome = mgr
-                    .initialize_project_dbnum(&project, dbnum, model_half)
-                    .await?;
+                let outcome =
+                    aios_database::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+                        .initialize_project_dbnum(&project, dbnum, model_half)
+                        .await?;
                 let units_total = outcome.units.len();
                 let units_failed = outcome
                     .units

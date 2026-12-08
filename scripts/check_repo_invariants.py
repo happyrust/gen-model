@@ -677,6 +677,29 @@ def check_fast_model_seams() -> None:
         fail("fast_model::room_sync must not depend on room_reinit")
 
 
+def check_single_manager_impl() -> None:
+    """Keep inherent impl AiosDBManager blocks confined to db_manager_host.rs."""
+    allowed = REPO_ROOT / "src" / "runtime_exec" / "db_manager_host.rs"
+    needle = re.compile(r"^\s*impl\b[^{;\n]*\bAiosDBManager\b", re.MULTILINE)
+    for root in (
+        REPO_ROOT / "src",
+        REPO_ROOT / "crates",
+        REPO_ROOT / "python",
+        REPO_ROOT / "tools",
+    ):
+        if not root.exists():
+            continue
+        for fp in root.rglob("*.rs"):
+            if fp == allowed:
+                continue
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+            if needle.search(text):
+                fail(
+                    f"{fp.relative_to(REPO_ROOT)} defines inherent `impl AiosDBManager`; "
+                    "only src/runtime_exec/db_manager_host.rs may define it"
+                )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify mechanical repository invariants.")
     parser.add_argument(
@@ -701,6 +724,7 @@ def main() -> int:
     check_memory_store_leaf()
     check_sealed_seams()
     check_fast_model_seams()
+    check_single_manager_impl()
 
     if args.check_features:
         res = subprocess.run(

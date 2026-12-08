@@ -12,9 +12,9 @@ use aios_core::RefnoEnum;
 use aios_core::pdms_types::*;
 use anyhow::Context;
 
-use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::fast_model::e3d_model_service::E3dModelService;
 use crate::fast_model::room_model::MemoryRoomCalculator;
+use crate::runtime_exec::increment_host::IncrementHostRef;
 
 /// process-store 形态下这一批根用哪台房间计算器：任务传进来的那台（一任务一台，B/T1）或没有任务
 enum TaskOrGroupRooms {
@@ -135,7 +135,7 @@ impl ModelRefreshPolicy {
 
     /// Execute explicit, already-planned generation roots. The pending-work
     pub(crate) async fn generate_roots(
-        mgr: &AiosDBManager,
+        mgr: &impl IncrementHostRef,
         roots: &[String],
     ) -> anyhow::Result<()> {
         Self::generate_roots_with_rooms(mgr, roots, None).await
@@ -143,7 +143,7 @@ impl ModelRefreshPolicy {
 
     /// 同 [`Self::generate_roots`]，带上本任务冻住的房间计算器（一任务一台，B/T1）。
     pub(crate) async fn generate_roots_with_rooms(
-        mgr: &AiosDBManager,
+        mgr: &impl IncrementHostRef,
         roots: &[String],
         rooms: Option<Arc<MemoryRoomCalculator>>,
     ) -> anyhow::Result<()> {
@@ -169,7 +169,7 @@ impl ModelRefreshPolicy {
     /// 批量重生成把它传进来，整批根共用；没有任务语境的调用方（路由轮询、手工重生成）给 `None`，房间那一半
     /// 照旧由 flush 时冻的那台算（或 process-store 形态下在这里按组冻一台）。
     pub(crate) async fn generate_roots_report(
-        mgr: &AiosDBManager,
+        mgr: &impl IncrementHostRef,
         roots: &[String],
         rooms: Option<Arc<MemoryRoomCalculator>>,
     ) -> anyhow::Result<TargetedGenerationReport> {
@@ -178,7 +178,7 @@ impl ModelRefreshPolicy {
 
     /// 与 [`Self::generate_roots_report`] 同一条执行/持久化流水线，但设计文件严格钉在
     pub(crate) async fn generate_roots_report_from_frozen_source(
-        mgr: &AiosDBManager,
+        mgr: &impl IncrementHostRef,
         roots: &[String],
         source: &aios_e3d_record::frozen_source::FrozenSource,
         room_generation: Option<&str>,
@@ -187,7 +187,7 @@ impl ModelRefreshPolicy {
     }
 
     async fn generate_roots_report_on_source(
-        mgr: &AiosDBManager,
+        mgr: &impl IncrementHostRef,
         roots: &[String],
         explicit_source: Option<&aios_e3d_record::frozen_source::FrozenSource>,
         expected_room_generation: Option<&str>,
@@ -228,7 +228,7 @@ impl ModelRefreshPolicy {
         let publication_policy =
             crate::model_domain::model_read_route::publication_policy(memory_only);
         if !memory_only {
-            mgr.increment.require_model_generation()?;
+            mgr.increment_host().require_model_generation()?;
         }
         #[cfg(test)]
         if FAIL_GENERATIONS
@@ -446,7 +446,7 @@ impl ModelRefreshPolicy {
                     }
                 }
                 let project = aios_core::get_db_option().project_name.clone();
-                let watch_policy = mgr.increment.watch_policy();
+                let watch_policy = mgr.increment_host().watch_policy();
                 let _probe = crate::bench_probe::span("gen.cata_dependency_batch");
                 match crate::model_domain::cata_dependency::persist_for_design_subtrees(
                     &project,
@@ -482,7 +482,7 @@ impl ModelRefreshPolicy {
                     )
                 {
                     let project = aios_core::get_db_option().project_name.clone();
-                    let watch_policy = mgr.increment.watch_policy();
+                    let watch_policy = mgr.increment_host().watch_policy();
                     let _probe = crate::bench_probe::span("gen.cata_dependency_per_root");
                     match crate::model_domain::cata_dependency::persist_for_design_subtree(
                         &project,

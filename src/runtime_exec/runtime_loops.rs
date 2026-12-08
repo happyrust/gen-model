@@ -163,7 +163,10 @@ async fn targeted_model_refresh(manager: &Arc<AiosDBManager>, change: &RouteRefr
     for root in retired {
         let requested = refno_from_e3d(root);
         diagnostic.stage("increment.delete.begin", format!("refno={requested}"));
-        match manager.delete_model_subtree(requested).await {
+        match crate::runtime_exec::on_demand_model::OnDemandModelService::new(manager)
+            .delete_model_subtree(requested)
+            .await
+        {
             Ok(()) => {
                 model_store.forget_retired_root(ProjectionScope::Current, root);
                 refresh.roots_retired += 1;
@@ -233,7 +236,10 @@ async fn targeted_model_refresh(manager: &Arc<AiosDBManager>, change: &RouteRefr
 /// 启动摄入路径的文件变更看门狗循环。
 pub fn spawn_ingest_watcher_loop(mgr: Arc<AiosDBManager>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(error) = mgr.async_watch().await {
+        if let Err(error) = crate::runtime_exec::increment_manager::IncrementWatcher::new(&mgr)
+            .async_watch()
+            .await
+        {
             log::error!("async_watch 退出，增量看门狗已停止: {error:?}");
             eprintln!("async_watch 退出，增量看门狗已停止: {error:?}");
         }

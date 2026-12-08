@@ -1,43 +1,19 @@
 //! 运行期宿主对象 [`AiosDBManager`]：定义、从配置建起来、MDB 成员初始化。
-//! 扫盘、手动更新、按需模型三块的方法各在自己的模块里（`increment_manager` / `manual_update` / `on_demand_model`）。
+//! 扫盘、手动更新、按需模型三块已拆到独立服务结构体（[`IncrementWatcher`] / [`ManualUpdateService`] / [`OnDemandModelService`]）。
 
-use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
-use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
 use aios_core::options::DbOption;
-use aios_core::pdms_types::*;
-use dashmap::DashMap;
-use futures::StreamExt;
-use glam::Vec3;
-use once_cell::sync::Lazy;
-use parry3d::bounding_volume::{Aabb, BoundingVolume};
-use parry3d::query::{Ray, RayCast};
-use rayon::prelude::*;
 
-use crate::consts::*;
 use aios_e3d_record::db_file_registry::DbFileRegistry;
-use crate::defines::{CACHED_MDB_SITE_MAP, CACHED_REFNO_BASIC_MAP};
 
 #[derive(Clone)]
 pub struct AiosDBManager {
-    // `project_map`（每个项目一个 MySQL 连接池）2026-09-07 随 `feature = "sql"` 退役。
-    pub projects: Vec<String>,
-
-    pub needed_parse_files: Option<Vec<String>>,
-
-    pub project_path: String, //整个项目的路径
-
     pub db_option: DbOption,
 
-    /// 监控目录清单 + 文件名→全路径 + 文件头缓存（启动快照；摄入侧读 [`Self::watch_dirs`]）。
+    /// 监控目录清单 + 文件名→全路径 + 文件头缓存（启动快照；摄入侧读 `watcher.watch_dirs`）。
     pub watcher: Arc<aios_e3d_record::db_file_registry::DbFileRegistry>,
-
-    // `mqtt_client` 2026-11-23 随 feature `mqtt`（sync_publisher / mqtt_service）退役。
-
-    ///所有元素的tree
-    pub rtree: Option<AccelerationTree>,
 
     /// 增量控制面运行时宿主。
     pub increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
@@ -46,7 +22,13 @@ pub struct AiosDBManager {
 /// Implements the `Debug` trait for `AiosDBManager`.
 impl Debug for AiosDBManager {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "db manager project is {}", &self.project_path)
+        write!(f, "db manager project is {}", &self.db_option.project_path)
+    }
+}
+
+impl crate::runtime_exec::increment_host::IncrementHostRef for AiosDBManager {
+    fn increment_host(&self) -> &crate::runtime_exec::increment_host::IncrementHost {
+        &self.increment
     }
 }
 
@@ -69,14 +51,6 @@ impl AiosDBManager {
     ) -> anyhow::Result<Self> {
         let db_option = crate::get_db_option_ext().inner;
         Self::init_with_increment(&db_option, increment).await
-    }
-
-    ///快速获得table名称
-    pub fn get_table_name(&self, refno: RefU64) -> String {
-        CACHED_REFNO_BASIC_MAP
-            .get(&refno)
-            .map(|x| x.get_table_name().to_string())
-            .unwrap_or("UNSET".to_string())
     }
 
     /// 初始化 mdb：把这个 MDB 声明了哪些库解出来并登记，供后续按类型取用。
@@ -206,9 +180,6 @@ impl AiosDBManager {
         db_option: &DbOption,
         increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
     ) -> anyhow::Result<Self> {
-        let dir = db_option.project_path.to_string();
-        let projects = db_option.get_project_dir_names().clone();
-
         // 监控目录逐项目解析：本地盘与共享目录（UNC / 映射盘）混排都要认，而且一个
         // 而过去这里是 `collect_db_dirs(..).unwrap_or_default()`，失败连一个字都不留。
         let plan = crate::e3d_direct::project_paths::plan_watch_dirs(db_option);
@@ -257,52 +228,11 @@ impl AiosDBManager {
         }
         let watcher = DbFileRegistry::new(db_paths);
         Ok(Self {
-            projects,
-            needed_parse_files: None,
-            project_path: dir,
             db_option: db_option.clone(),
             watcher: Arc::new(watcher),
-            rtree: None,
             increment,
         })
     }
-
-    ///获得当前mdb下的site参考号
-    pub async fn get_site_refnos(&self) -> anyhow::Result<Vec<RefU64>> {
-        // let world_refno = self.get_desi_world().await?.refno;
-        // let r = self
-        //     .await?
-        //     .unwrap_or_default()
-        //     .collect();
-        Ok(vec![])
-    }
-}
-
-#[tokio::test]
-async fn test_get_attr() -> anyhow::Result<()> {
-    // let mut mgr = AiosDBManager::init_form_config().await?;
-    // let refno: RefU64 = RefI32Tuple((23584, 8)).into();
-    // let v = mgr.get_attr(refno).await?;
-    // println!("v={:?}", v.to_string_hashmap());
-
-    // mgr.cache_geos_data("Sample", "SAMPLE").await?;
-
-    Ok(())
-}
-
-#[test]
-fn test_compute_distance() {
-    let x = Vec3::new(19373.929, -2923.338, 15286.0);
-    let y = Vec3::new(19381.39, -2894.83, 15286.0);
-    let arrive = x.distance(y);
-    let z = Vec3::new(19381.39, -2865.362, 15286.0);
-    let leave = z.distance(y);
-    let inst_a = Vec3::new(28.508010864257812, 7.4603271484375, 0.0);
-    let inst_b = Vec3::new(0.0, 0.0, 0.0);
-    let inst_dis = inst_a.distance(inst_b);
-    dbg!(&inst_dis);
-    dbg!(&arrive);
-    dbg!(&leave);
 }
 
 /// 缺一个字典库的后果是「这个 UDA 没值」，所以它必须跟报数走同一个出口。

@@ -30,8 +30,7 @@ pub async fn update_preview(
             "message": "read-through preview only schedules model/cache refresh; applied_sesno is unchanged"
         })));
     }
-    let preview = state
-        .mgr
+    let preview = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr)
         .preview_manual_update(&identity.project, Some(&identity.mdb))
         .await
         .map_err(ApiError::from_domain)?;
@@ -89,14 +88,14 @@ pub async fn update_execute(
             })),
         ));
     }
-    let mut receipt = state
-        .mgr
-        .enqueue_manual_update(
-            &identity.project,
-            Some(&identity.mdb),
-            req.dbnums.as_deref(),
-        )
-        .await;
+    let mut receipt =
+        aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr)
+            .enqueue_manual_update(
+                &identity.project,
+                Some(&identity.mdb),
+                req.dbnums.as_deref(),
+            )
+            .await;
     // `/update/execute` is an explicit operator trigger, not a passive startup
     // rescan.  Even when every selected dbnum is already at its watermark, the
     // request must release durable model/room backlog for this process.  Without

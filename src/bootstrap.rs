@@ -1145,7 +1145,9 @@ async fn run_ingest_runtime(
             "watcher-init",
             "启动监控目录 watcher（首轮重扫入队，含库文件存档压缩，可能较久）",
         );
-        mgr.init_watcher().await?;
+        crate::runtime_exec::increment_manager::IncrementWatcher::new(&mgr)
+            .init_watcher()
+            .await?;
         startup_step_done("watcher-init", stage, "");
     }
 
@@ -1595,7 +1597,10 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
 
     let mut settled = true;
     if !in_scope.is_empty() {
-        let pass1 = match mgr.enqueue_startup_room_dbnums(&model, None).await {
+        let pass1 = match crate::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+            .enqueue_startup_room_dbnums(&model, None)
+            .await
+        {
             Ok(targets) => targets,
             Err(error) => {
                 let msg = format!("[room-dbnums] 含房设计库扫描入队失败: {error:#}");
@@ -1613,7 +1618,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
                 .map(|item| item.dbnum)
                 .collect();
             if !data_applied.is_empty()
-                && let Ok(pass2) = mgr
+                && let Ok(pass2) = crate::runtime_exec::manual_update::ManualUpdateService::new(mgr)
                     .enqueue_startup_room_dbnums(&model, Some(&data_applied))
                     .await
                 && !pass2.is_empty()

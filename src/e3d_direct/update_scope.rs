@@ -58,6 +58,33 @@ fn file_side_declared(name: &str) -> Option<Vec<u32>> {
     )
 }
 
+/// 配置里的 MDB 名；空值提前显式失败，避免下游给出模糊错误。
+pub fn configured_mdb_name(db_option: &aios_core::options::DbOption) -> anyhow::Result<&str> {
+    match db_option.mdb_name.trim() {
+        "" => anyhow::bail!(
+            "DbOption 里的 mdb_name 是空的，本期执行范围无从谈起。\
+             它决定哪些设计库参与更新（手动与自动两条路径都读它），请先填上"
+        ),
+        mdb => Ok(mdb),
+    }
+}
+
+/// 按显式 `mdb` 或配置回退解析执行范围。
+pub async fn resolve_configured_update_scope(
+    db_option: &aios_core::options::DbOption,
+    mdb: Option<&str>,
+) -> anyhow::Result<UpdateScope> {
+    let mdb = match mdb.map(str::trim) {
+        Some("") => anyhow::bail!(
+            "请求带了空的 mdb：发起方尚未确定当前 MDB。\
+             本期执行范围由 MDB 定，宁可这次不跑，也不能悄悄回落到服务端配置里的另一个 MDB"
+        ),
+        Some(mdb) => mdb,
+        None => configured_mdb_name(db_option)?,
+    };
+    UpdateScope::resolve(mdb).await
+}
+
 impl UpdateScope {
     /// 解出 `mdb` 声明的 DESI 库号。
     /// 空名单**不报错**，这是有意的：范围名单存在 SYS meta 库（`amssys`）里，而

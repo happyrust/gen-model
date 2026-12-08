@@ -353,9 +353,13 @@ pub async fn collect_bootstrap_dbnums(
     if data_face.is_read_through() {
         annotate_exclusion(&mut dbnums, |_, _| None);
     } else {
-        match mgr.update_scope(Some(mdb)).await {
+        match crate::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+            .update_scope(Some(mdb))
+            .await
+        {
             Ok(scope) => annotate_exclusion(&mut dbnums, |db_type, dbnum| {
-                mgr.exclusion(&scope, project, db_type, dbnum)
+                crate::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+                    .exclusion(&scope, project, db_type, dbnum)
             }),
             Err(error) => warnings.push(format!(
                 "解不出本期执行范围，本次不报 excluded——这是取数失败，不是「没被排除」: {error:#}"
@@ -403,7 +407,9 @@ pub async fn collect_full_dbnums(
     project: &str,
     mdb: &str,
 ) -> anyhow::Result<Value> {
-    let report = mgr.dbnum_statuses(project, Some(mdb)).await?;
+    let report = crate::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+        .dbnum_statuses(project, Some(mdb))
+        .await?;
     let mut dbnums = serde_json::to_value(&report.dbnums)?;
     let (cache_meta, dependency_meta) = query_dbnum_cache_and_dependency_meta().await;
     let data_face = crate::options::data_face();

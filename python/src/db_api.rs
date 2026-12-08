@@ -373,7 +373,9 @@ pub fn dbnum_statuses(
             runtime().block_on(async {
                 let mgr = manager().await?;
                 let project = project.unwrap_or_else(|| mgr.db_option.project_name.clone());
-                mgr.dbnum_statuses(&project, mdb.as_deref()).await
+                aios_database::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+                    .dbnum_statuses(&project, mdb.as_deref())
+                    .await
             })
         })
         .map_err(anyhow_to_py)?;
@@ -396,7 +398,9 @@ pub fn preview_manual_update(
             runtime().block_on(async {
                 let mgr = manager().await?;
                 let project = project.unwrap_or_else(|| mgr.db_option.project_name.clone());
-                mgr.preview_manual_update(&project, mdb.as_deref()).await
+                aios_database::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+                    .preview_manual_update(&project, mdb.as_deref())
+                    .await
             })
         })
         .map_err(anyhow_to_py)?;

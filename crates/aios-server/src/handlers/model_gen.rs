@@ -95,7 +95,9 @@ pub async fn model_delete_subtree(
         })
         .await
         .map_err(|error| anyhow::anyhow!("direct generation-root task failed: {error}"))??;
-        let purge = mgr.clear_model_scope(refno, &roots, geometry).await?;
+        let purge = aios_database::runtime_exec::on_demand_model::OnDemandModelService::new(&mgr)
+            .clear_model_scope(refno, &roots, geometry)
+            .await?;
         // 清理模型 = 这片范围不要模型：它覆盖的强制重生成留痕一并撤掉，启动续跑别把它生成回来。
         aios_database::runtime_exec::model_scope_regen::discard_covered_by(refno, lookup).await;
         anyhow::Ok(purge)
@@ -745,14 +747,14 @@ pub async fn storage_version_upgrade(
             "dbnums 不能为空；不传 dbnums 表示升级全部设计库",
         ));
     }
-    let (progress, receipt) = aios_database::runtime_exec::storage_upgrade::start(
-        &state.mgr,
-        &identity.project,
-        Some(&identity.mdb),
-        &requested,
-        full_scope,
-    )
-    .await
+    let (progress, receipt) = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr)
+        .start_storage_upgrade(
+            &identity.project,
+            Some(&identity.mdb),
+            &requested,
+            full_scope,
+        )
+        .await
     .map_err(|error| {
         let text = format!("{error:#}");
         if text.contains("已有存储架构升级在进行中") {

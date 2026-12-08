@@ -403,16 +403,19 @@ pub fn resolve_requested(
 }
 
 /// 排升级任务并落进度记录。返回的是本次请求的回执（handler 的 202 体）。
-pub async fn start(
-    mgr: &crate::runtime_exec::db_manager_host::AiosDBManager,
-    project: &str,
-    mdb: Option<&str>,
+pub async fn start_with_enqueue<F, Fut>(
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
     requested: &[u32],
     full_scope: bool,
+    enqueue: F,
 ) -> anyhow::Result<(
     StorageUpgradeProgress,
     crate::runtime_exec::increment_host::ManualEnqueueReceipt,
-)> {
+)>
+where
+    F: FnOnce(crate::runtime_exec::increment_host::ManualEnqueueOptions) -> Fut,
+    Fut: std::future::Future<Output = crate::runtime_exec::increment_host::ManualEnqueueReceipt>,
+{
     // 上一次升级还在跑时不允许再排一批：两批 reinitialize 叠在同一个库上会把进度账
     // 记到对方头上，而且第二次清库会打断正在解析的那一次。
     ensure_loaded().await;
@@ -467,14 +470,10 @@ pub async fn start(
     };
     publish_progress(&progress);
 
-    let receipt = mgr
-        .enqueue_manual_update_with(
-            project,
-            mdb,
-            Some(requested),
-            crate::runtime_exec::increment_host::ManualEnqueueOptions { reinitialize: true },
-        )
-        .await;
+    let receipt = enqueue(crate::runtime_exec::increment_host::ManualEnqueueOptions {
+        reinitialize: true,
+    })
+    .await;
 
     let mut tasks: Vec<UpgradeTaskRef> = Vec::new();
     for info in receipt.enqueued.iter().chain(receipt.merged.iter()) {
@@ -487,7 +486,7 @@ pub async fn start(
     }
     // `AlreadyCovered` 不在回执里带任务号：从队列快照按「同库 + 重新解析」补。
     if tasks.len() < requested.len() {
-        for row in mgr.increment.snapshot() {
+        for row in increment.snapshot() {
             if requested.contains(&row.dbnum)
                 && !row.task_id.is_empty()
                 && row.intent
@@ -860,8 +859,8 @@ mod tests {
     #[test]
     fn a_partial_upgrade_does_not_wipe_shared_parse_rows() {
         let body = include_str!("storage_upgrade.rs")
-            .split_once("pub async fn start(")
-            .expect("start")
+            .split_once("pub async fn start_with_enqueue<")
+            .expect("start_with_enqueue")
             .1
             .split_once("pub async fn reconcile_progress(")
             .expect("reconcile follows start").0;
@@ -872,7 +871,7 @@ mod tests {
         let warn = body
             .find("不清目录库解析行")
             .expect("部分范围要说明为什么不清");
-        let enqueue = body.find("enqueue_manual_update_with(").expect("入队");
+        let enqueue = body.find("let receipt = enqueue(").expect("入队");
         assert!(gate < wipe && wipe < enqueue, "共享清理必须在 full_scope 分支里，并且发生在入队之前: {body}");
         assert!(gate < warn && warn < enqueue, "部分范围只打印说明，不清共享数据: {body}");
     }
@@ -893,14 +892,16 @@ mod tests {
 
     #[test]
     fn the_upgrade_reuses_the_reinitialize_enqueue_path() {
-        let source = include_str!("storage_upgrade.rs");
+        let storage_source = include_str!("storage_upgrade.rs");
+        let manual_source = include_str!("manual_update.rs");
         assert!(
-            source.contains("enqueue_manual_update_with"),
-            "必须复用既有入队入口"
+            storage_source.contains("ManualEnqueueOptions {") && storage_source.contains("reinitialize: true"),
+            "必须带 reinitialize: true"
         );
         assert!(
-            source.contains("ManualEnqueueOptions { reinitialize: true }"),
-            "必须带 reinitialize: true"
+            manual_source.contains("pub async fn start_storage_upgrade(")
+                && manual_source.contains("self.enqueue_manual_update_with(project, mdb, Some(requested), options)"),
+            "必须复用既有入队入口"
         );
     }
 

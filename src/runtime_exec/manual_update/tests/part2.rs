@@ -1380,7 +1380,7 @@ async fn the_baseline_identity_gate_reads_the_task_database() {
     )
     .await;
     let mgr = crate::runtime_exec::increment_manager::offline_manager_for_tests();
-    let error = mgr
+    let error = crate::runtime_exec::manual_update::ManualUpdateService::new(&mgr)
         .initialize_dbnum_baseline_in(
             mem_env(&db, crate::options::DataFace::Ingest),
             "AMS",

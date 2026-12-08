@@ -41,34 +41,6 @@ pub(crate) use crate::runtime_exec::increment_host::*;
 #[allow(unused_imports)]
 pub(crate) use runner::*;
 
-impl AiosDBManager {
-    /// 看门狗的失败必须向上传播（T903）：过去这里 `.unwrap()`，init 失败直接 panic，
-    /// 而 `async_watch` 静默返回 Ok 时又看不出任何异常。
-    pub async fn exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
-        ensure_batch_worker(mgr.clone());
-        mgr.init_watcher().await?;
-        mgr.async_watch().await?;
-        Ok(())
-    }
-
-    pub async fn spawn_exec_watcher(mgr: Arc<AiosDBManager>) -> anyhow::Result<()> {
-        let f = tokio::spawn(async move {
-            // 后台任务里 panic 只会毒死这一个 task 且往往无人查看，改为显式告警（T903）。
-            ensure_batch_worker(mgr.clone());
-            if let Err(e) = mgr.init_watcher().await {
-                log::error!("init_watcher 失败，增量看门狗未启动: {e:?}");
-                eprintln!("init_watcher 失败，增量看门狗未启动: {e:?}");
-                return;
-            }
-            if let Err(e) = mgr.async_watch().await {
-                log::error!("async_watch 退出，增量看门狗已停止: {e:?}");
-                eprintln!("async_watch 退出，增量看门狗已停止: {e:?}");
-            }
-        });
-        Ok(f.await?)
-    }
-}
-
 pub(crate) async fn execute_frozen_batch(
     env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
@@ -853,7 +825,10 @@ pub(crate) async fn retire_newly_abandoned_roots(mgr: &AiosDBManager, result: &m
         }
     }
     for (dbnum, root, entry) in abandoned {
-        match mgr.delete_model_subtree(root).await {
+        match crate::runtime_exec::on_demand_model::OnDemandModelService::new(mgr)
+            .delete_model_subtree(root)
+            .await
+        {
             Ok(()) => {
                 result.warnings.push(format!(
                     "dbnum={dbnum} 生成根 {root} 同一错误连败 {} 次已判死：旧模型已撤掉，修好之前这根没有模型：{}",
@@ -1736,7 +1711,9 @@ pub(crate) async fn run_model_side_actions(
         let outcome: anyhow::Result<()> = match item.action {
             ModelWorkAction::DeleteCleanup => {
                 // 两面都退：读透形态下 Plant UI 的权威投影在 ModelMemoryStore，只删 Surreal
-                let outcome = mgr.delete_model_subtree(refno).await;
+                let outcome = crate::runtime_exec::on_demand_model::OnDemandModelService::new(mgr)
+                    .delete_model_subtree(refno)
+                    .await;
                 if outcome.is_ok() {
                     // 这根不再是根 / 已被删：账本里那一条一起摘掉（ADR-079），别让它以「还欠着」
                     crate::model_domain::model_root_ledger::forget_root(item.dbnum, refno);
@@ -1744,7 +1721,8 @@ pub(crate) async fn run_model_side_actions(
                 outcome
             }
             ModelWorkAction::Transform => {
-                mgr.update_world_transforms(&std::collections::HashSet::from([refno]))
+                crate::runtime_exec::increment_manager::IncrementWatcher::new(mgr)
+                    .update_world_transforms(&std::collections::HashSet::from([refno]))
                     .await
             }
             ModelWorkAction::CascadeExpand => {
@@ -2044,7 +2022,8 @@ pub(crate) async fn execute_frozen_batch_body(
         mut initialization,
     } = {
         let _data_write = mgr.increment.begin_data_write(job.dbnum);
-        mgr.execute_one_dbnum(crate::runtime_exec::manual_update::DbnumExecRequest {
+        crate::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+            .execute_one_dbnum(crate::runtime_exec::manual_update::DbnumExecRequest {
             env,
             project: &job.project,
             cand: &cand,
@@ -3554,7 +3533,9 @@ pub(crate) async fn rescan_for_phase_or_scope(mgr: &Arc<AiosDBManager>) {
     let phase_rescan = mgr.increment.take_rescan_requested();
     if phase_rescan || SCOPE_DIRTY.swap(false, Ordering::SeqCst) {
         let resweep_started = Instant::now();
-        let resweep = mgr.resweep_for_scope_change().await;
+        let resweep = crate::runtime_exec::increment_manager::IncrementWatcher::new(mgr)
+            .resweep_for_scope_change()
+            .await;
         println!(
             "[scope-refresh] 范围刷新重扫耗时 {}ms（phase_rescan={phase_rescan}）",
             resweep_started.elapsed().as_millis()

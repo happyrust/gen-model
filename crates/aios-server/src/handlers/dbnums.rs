@@ -44,15 +44,15 @@ pub async fn dbnum_data_reinitialize(
             "read-through data face has no ingested data to reinitialize",
         ));
     }
-    let mut receipt = state
-        .mgr
-        .enqueue_manual_update_with(
-            &identity.project,
-            Some(&identity.mdb),
-            Some(&[dbnum]),
-            ManualEnqueueOptions { reinitialize: true },
-        )
-        .await;
+    let mut receipt =
+        aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr)
+            .enqueue_manual_update_with(
+                &identity.project,
+                Some(&identity.mdb),
+                Some(&[dbnum]),
+                ManualEnqueueOptions { reinitialize: true },
+            )
+            .await;
     // 与 `/update/execute` 同一条纪律：显式触发要放行本进程的持久积压。
     state.increment.arm_auto_work();
     receipt.project.clone_from(&identity.project);

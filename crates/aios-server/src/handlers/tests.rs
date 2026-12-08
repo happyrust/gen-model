@@ -2090,14 +2090,10 @@ fn test_app_state(dir: &std::path::Path) -> AppState {
     ensure_test_db_option();
     let db_option = aios_core::options::DbOption::default();
     let mgr = std::sync::Arc::new(aios_database::runtime_exec::db_manager_host::AiosDBManager {
-        projects: vec!["TestProject".to_string()],
-        needed_parse_files: None,
-        project_path: dir.to_string_lossy().into_owned(),
         db_option,
         watcher: std::sync::Arc::new(
             aios_e3d_record::db_file_registry::DbFileRegistry::default(),
         ),
-        rtree: None,
         increment: std::sync::Arc::new(
             aios_database::runtime_exec::increment_host::IncrementHost::for_tests(),
         ),

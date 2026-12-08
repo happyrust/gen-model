@@ -516,7 +516,8 @@ pub async fn project_meta(
     let registered = budgeted("读登记表", dbnum_state::list_registered()).await.map_err(ApiError::from_domain)?;
     let meta = meta_states(registered);
     let mut warnings = Vec::new();
-    let scope = match state.mgr.update_scope(Some(&identity.mdb)).await {
+    let manual = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr);
+    let scope = match manual.update_scope(Some(&identity.mdb)).await {
         Ok(scope) => Some(scope),
         Err(error) => {
             warnings.push(format!(
@@ -557,7 +558,7 @@ pub async fn project_meta(
         .into_iter()
         .map(|library| {
             let exclusion = scope.as_ref().and_then(|scope| {
-                state.mgr.exclusion(
+                manual.exclusion(
                     scope,
                     owner_or(&library.owner_project, &identity.project),
                     &library.db_type,
@@ -726,12 +727,12 @@ pub async fn project_meta_reinitialize(
         return Err(ApiError::conflict("read-through data face has no ingested data to reinitialize"));
     }
     let registered = budgeted("读登记表", dbnum_state::list_registered()).await.map_err(ApiError::from_domain)?;
-    let scope = state.mgr.update_scope(Some(&identity.mdb)).await.map_err(ApiError::from_domain)?;
+    let manual = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr);
+    let scope = manual.update_scope(Some(&identity.mdb)).await.map_err(ApiError::from_domain)?;
     let eligible: BTreeSet<u32> = meta_states(registered)
         .into_iter()
         .filter(|library| {
-            state
-                .mgr
+            manual
                 .exclusion(
                     &scope,
                     owner_or(&library.owner_project, &identity.project),
@@ -743,8 +744,7 @@ pub async fn project_meta_reinitialize(
         .map(|library| library.dbnum)
         .collect();
     let dbnums = pick_reinitialize_targets(&eligible, req.dbnums.as_deref()).map_err(ApiError::bad_request)?;
-    let mut receipt = state
-        .mgr
+    let mut receipt = manual
         .enqueue_manual_update_with(
             &identity.project,
             Some(&identity.mdb),

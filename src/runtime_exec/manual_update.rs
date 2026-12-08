@@ -497,7 +497,49 @@ pub(crate) use aios_increment::discovery::{
     startup_room_dbnum_skip_with,
 };
 
-impl AiosDBManager {
+#[derive(Clone, Copy)]
+pub struct ManualUpdateService<'a> {
+    pub db_option: &'a aios_core::options::DbOption,
+    pub watcher: &'a Arc<aios_e3d_record::db_file_registry::DbFileRegistry>,
+    pub increment: &'a Arc<IncrementHost>,
+}
+
+impl<'a> ManualUpdateService<'a> {
+    pub fn new(mgr: &'a AiosDBManager) -> Self {
+        Self {
+            db_option: &mgr.db_option,
+            watcher: &mgr.watcher,
+            increment: &mgr.increment,
+        }
+    }
+
+    fn watcher_ops(&self) -> crate::runtime_exec::increment_manager::IncrementWatcher<'a> {
+        crate::runtime_exec::increment_manager::IncrementWatcher {
+            db_option: self.db_option,
+            watcher: self.watcher,
+            increment: self.increment,
+        }
+    }
+
+    pub async fn start_storage_upgrade(
+        &self,
+        project: &str,
+        mdb: Option<&str>,
+        requested: &[u32],
+        full_scope: bool,
+    ) -> anyhow::Result<(
+        crate::runtime_exec::storage_upgrade::StorageUpgradeProgress,
+        ManualEnqueueReceipt,
+    )> {
+        crate::runtime_exec::storage_upgrade::start_with_enqueue(
+            self.increment.as_ref(),
+            requested,
+            full_scope,
+            |options| self.enqueue_manual_update_with(project, mdb, Some(requested), options),
+        )
+        .await
+    }
+
     /// Idempotently establish the current-file baseline for one project dbnum.
     /// This is the non-UI entry point used by regression tooling. It shares the
     /// same scoped initializer as confirmed manual update execution.
@@ -528,7 +570,8 @@ impl AiosDBManager {
         // Direct initializers do not run the automatic watcher's sweep. Install
         // the same full Catalogue/identity manifests first; watch_dbnums only
         // chooses DESI work and must not remove dependencies of that work.
-        self.prepare_dependency_manifests_for_initialization()
+        self.watcher_ops()
+            .prepare_dependency_manifests_for_initialization()
             .await?;
         let project_dir = resolve_project_root(&self.db_option, project)
             .ok_or_else(|| anyhow::anyhow!("无法解析项目目录: {project}"))?;
@@ -754,6 +797,7 @@ impl AiosDBManager {
         // 定位器的寻址依据（`cata_closure::load_dbnum_files_from_watermark`）。
         // 过去这条路径只靠 `advance_applied` 建水位，「只跑过基线、没有常驻
         match self
+            .watcher_ops()
             .scan_and_check_file_on(
                 env.db,
                 project,
@@ -1361,26 +1405,13 @@ impl AiosDBManager {
     /// 本期执行范围。
     /// **`None`（请求压根没带 mdb）才回落到配置**，那是旧客户端的兼容路径。
     pub async fn update_scope(&self, mdb: Option<&str>) -> anyhow::Result<UpdateScope> {
-        let mdb = match mdb.map(str::trim) {
-            Some("") => anyhow::bail!(
-                "请求带了空的 mdb：发起方尚未确定当前 MDB。\
-                 本期执行范围由 MDB 定，宁可这次不跑，也不能悄悄回落到服务端配置里的另一个 MDB"
-            ),
-            Some(mdb) => mdb,
-            None => self.configured_mdb()?,
-        };
-        UpdateScope::resolve(mdb).await
+        crate::e3d_direct::update_scope::resolve_configured_update_scope(self.db_option, mdb)
+            .await
     }
 
     /// 配置里的 MDB 名。空值要在这里就喊出来：让它落到 `resolve` 只会得到
     pub(crate) fn configured_mdb(&self) -> anyhow::Result<&str> {
-        match self.db_option.mdb_name.trim() {
-            "" => anyhow::bail!(
-                "DbOption 里的 mdb_name 是空的，本期执行范围无从谈起。\
-                 它决定哪些设计库参与更新（手动与自动两条路径都读它），请先填上"
-            ),
-            mdb => Ok(mdb),
-        }
+        crate::e3d_direct::update_scope::configured_mdb_name(self.db_option)
     }
 
     /// Build one complete manual/preview initialization manifest across every
@@ -1557,7 +1588,7 @@ impl AiosDBManager {
     ) -> IndexMap<u32, Vec<FileCandidate>> {
         let mut by_dbnum: IndexMap<u32, Vec<FileCandidate>> = IndexMap::new();
 
-        let dirs = self.ingestible_dirs(project_dir);
+        let dirs = self.watcher_ops().ingestible_dirs(project_dir);
         if dirs.is_empty() {
             warnings.push(format!(
                 "{} 下没有可摄入的库目录：监控目录里没有一个落在该项目下，本次没有候选文件。\
@@ -1780,6 +1811,7 @@ impl AiosDBManager {
             }
 
             match self
+                .watcher_ops()
                 .scan_and_check_file(
                     project,
                     &cand.path,
@@ -2598,7 +2630,7 @@ impl AiosDBManager {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
-            let project = self.owning_project(&path);
+            let project = self.watcher_ops().owning_project(&path);
             let db_type = if source.db_type().is_empty() {
                 "DESI".to_owned()
             } else {
@@ -3418,7 +3450,7 @@ impl AiosDBManager {
                 // 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素交给那个库的任务——
                 warnings.extend(
                     crate::fast_model::cross_db_handoff::hand_off(
-                        &self.increment,
+                        self.increment,
                         dbnum,
                         &success.model_plan.cross_db_elements,
                     )

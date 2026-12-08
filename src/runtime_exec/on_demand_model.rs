@@ -22,10 +22,28 @@ use crate::fast_model::model_coverage::{
     SessionRule, generation_root_cache_current, generation_roots_cache_current,
     target_current_under,
 };
-use crate::runtime_exec::model_scope_regen;
+use crate::runtime_exec::scope_regen_ledger as model_scope_regen;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 
-impl AiosDBManager {
+#[derive(Clone)]
+pub struct OnDemandModelService {
+    pub db_option: aios_core::options::DbOption,
+    pub increment: std::sync::Arc<IncrementHost>,
+}
+
+impl crate::runtime_exec::increment_host::IncrementHostRef for OnDemandModelService {
+    fn increment_host(&self) -> &IncrementHost {
+        &self.increment
+    }
+}
+
+impl OnDemandModelService {
+    pub fn new(mgr: &AiosDBManager) -> Self {
+        Self {
+            db_option: mgr.db_option.clone(),
+            increment: mgr.increment.clone(),
+        }
+    }
     /// 清掉 `requested_refno` 范围内已发布的产物——**范围清理的唯一实现**，两条入口共用：
     /// 右键「重新生成模型」（`force = true`）在逐根重算之前先调它（2026-10-10 定：重新生成 =
     /// 先删后生成），右键「清理模型」（`DELETE /model/subtree`，`handlers::model_delete_subtree`）

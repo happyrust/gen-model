@@ -69,7 +69,8 @@ async fn fast_path_stored_is_file_runs_through_remote_io_gate() {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(16).max(1);
     let held = permits.acquire_many_owned(capacity as u32).await.expect("acquire all remote_io permits");
-    let fut = mgr.sweep_changed_files_on(&db, &scope, &verdicts, "test-167-remote-io-gate", 1, fetched);
+    let watcher = super::super::IncrementWatcher::new(&mgr);
+    let fut = watcher.sweep_changed_files_on(&db, &scope, &verdicts, "test-167-remote-io-gate", 1, fetched);
     tokio::pin!(fut);
     let blocked = tokio::time::timeout(std::time::Duration::from_millis(40), &mut fut).await;
     assert!(blocked.is_err(), "占满 remote_io 闸时，stored.is_file() 探测必须等待许可而非在 async 线程直接执行");
@@ -282,7 +283,7 @@ async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalatin
         8192,
         169,
     ));
-    let verdict = mgr
+    let verdict = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -305,7 +306,7 @@ async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalatin
     let state_after = dbnum_state::read_on(&db, 8190).await.unwrap().unwrap();
     assert_eq!(state_after.file_size, grown_size);
     assert_eq!(state_after.applied_sesno, 1);
-    let verdict_shrink = mgr
+    let verdict_shrink = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -325,7 +326,7 @@ async fn sweep_changed_files_on_updates_growing_comm_file_size_without_escalatin
         matches!(verdict_shrink, super::super::DirtySweepVerdict::Escalate(_)),
         "shrinking COMM file must still escalate"
     );
-    let verdict_sesno = mgr
+    let verdict_sesno = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -690,7 +691,9 @@ async fn the_scan_verdict_and_observation_use_the_given_database() {
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("scan_on").await.unwrap();
     let mgr = super::super::offline_manager_for_tests();
-    let check = mgr.scan_and_check_file_on(&db, "AMS", std::path::Path::new("ams7997"), "ams7997", "DESI", 7997, 12).await;
+    let check = super::super::IncrementWatcher::new(&mgr)
+        .scan_and_check_file_on(&db, "AMS", std::path::Path::new("ams7997"), "ams7997", "DESI", 7997, 12)
+        .await;
     assert_eq!(check.gate, super::super::ScanGate::Proceed);
     assert_eq!(check.previous_observed_sesno, 0);
     let state = crate::store_ops::dbnum_state::read_on(&db, 7997).await.unwrap().expect("首见的观察值必须登记在给定的库里");
@@ -937,7 +940,7 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[997_801]);
     let verdicts = super::super::CachedExtractVerdicts::default();
-    let verdict = mgr
+    let verdict = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -989,7 +992,7 @@ async fn fast_path_re_enqueue_lifts_own_scoped_blocker_without_touching_other_db
         .get("design")
         .map(|p| p.total);
 
-    let verdict_covered = mgr
+    let verdict_covered = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -1130,7 +1133,7 @@ async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_bef
     mgr.db_option.project_name = "AvevaMarineSample".to_string();
     let scope = UpdateScope::for_tests("/ALL", &[997_803]);
     let verdicts = super::super::CachedExtractVerdicts::default();
-    let verdict = mgr
+    let verdict = super::super::IncrementWatcher::new(&mgr)
         .sweep_changed_files_on(
             &db,
             &scope,
@@ -1455,10 +1458,10 @@ async fn sync_native_watch_dirs_recovers_after_directory_drop_and_return() {
     assert!(native_mounted.mount(&mut nw, &dirs).is_empty());
     assert!(native_mounted.contains(&watched));
     std::fs::remove_dir_all(&watched).expect("drop watched dir");
-    mgr.sync_native_watch_dirs_for(&mut nw, &mut native_mounted, &dirs);
+    super::super::IncrementWatcher::new(&mgr).sync_native_watch_dirs_for(&mut nw, &mut native_mounted, &dirs);
     assert!(!native_mounted.contains(&watched));
     std::fs::create_dir_all(&watched).expect("recreate watched dir");
-    mgr.sync_native_watch_dirs_for(&mut nw, &mut native_mounted, &dirs);
+    super::super::IncrementWatcher::new(&mgr).sync_native_watch_dirs_for(&mut nw, &mut native_mounted, &dirs);
     assert!(native_mounted.contains(&watched));
     std::fs::write(watched.join("ams8000_0001"), b"recovered-payload").expect("write after remount");
     // 目录重建自己也会打一条事件（路径是 ams000）。等到库文件那条，不要被前面的事件截走。

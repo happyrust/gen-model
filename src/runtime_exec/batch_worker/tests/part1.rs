@@ -572,7 +572,7 @@ fn an_abandoned_root_loses_its_stale_model_in_the_window_it_dies() {
     assert!(abandon < guard);
     let helper = pin_slice(&source, "async fn retire_newly_abandoned_roots(", "\n}\n");
     let refused = helper.find("is_refused()").expect("只撤判死的");
-    let delete = helper.find("mgr.delete_model_subtree(root).await").expect("「清理模型」那一条撤法");
+    let delete = helper.find("delete_model_subtree(root)").expect("「清理模型」那一条撤法");
     let restore = helper.find("ledger::restore(dbnum, root, entry)").expect("撤完记回已放弃");
     assert!(refused < delete && delete < restore, "{helper}");
 }

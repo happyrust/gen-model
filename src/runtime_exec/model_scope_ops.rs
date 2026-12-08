@@ -196,7 +196,7 @@ pub async fn execute_scoped_generate(
     memory_only_dbnum: Option<u32>,
 ) -> anyhow::Result<OnDemandModelResult> {
     let run = async move {
-        let result = mgr
+        let result = crate::runtime_exec::on_demand_model::OnDemandModelService::new(&mgr)
             .ensure_model_scope_generated_from_roots(refno, roots, force)
             .await?;
         flush_newly_generated_roots(&result.generated_root_refnos).await;

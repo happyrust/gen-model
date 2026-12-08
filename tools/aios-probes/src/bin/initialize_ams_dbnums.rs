@@ -44,7 +44,8 @@ async fn main() -> anyhow::Result<()> {
     let project = aios_core::get_db_option().project_name.clone();
     let manager = AiosDBManager::init_form_config().await?;
 
-    for sys in manager.initialize_project_sys_metadata(&project).await? {
+    let manual = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&manager);
+    for sys in manual.initialize_project_sys_metadata(&project).await? {
         match sys.elements {
             Some(elements) => println!(
                 "SYSMETA|{project}|{}|{}|ok|{elements}",
@@ -65,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
     let mut failures = 0usize;
     for dbnum in dbnums {
         let started = std::time::Instant::now();
-        match manager
+        match manual
             .initialize_project_dbnum(&project, dbnum, model)
             .await
         {
