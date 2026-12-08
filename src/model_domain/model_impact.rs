@@ -2118,7 +2118,9 @@ mod tests {
         // 2026-11-27–29：随 e3d-model main 11-26 到 11-28 的 14 个提交（到 `3352bb6`：板类成孔、ZDJ / YCYK 订正、
         // 2026-11-30：e3d-model `7740a7b4`（CTWALL）读 `EDISTA` / `SDISTA` / `VANGLE` / `VDISTA` / `WLDRND`（均为 DCHC=4），`e3d_model` 一半 250 → 255，并集 251 → 256。
         // 2026-12-06：`b042ca59` 引入 `window_root_plan.rs` 的 `DESP` 与宽收名词 `ROUTND`（移除已删 `src/api/room_code.rs`），并集 256 → 257。
-        assert_eq!(generation_read_set().len(), 257, "读取集合条数漂移");
+        // 2026-12-08：e3d-model `37944b5`（2026-12-06，项目发现改用 e3d-io 的原语）起那边的产物里已经没有 `DBNO` / `PROJ`，这边的镜像没有跟。
+        // 照 `attribute_read_set()` 逐名镜像：`e3d_model` 一半 256 → 254，并集 257 → 255。这两个都不在上面 DCHC=0 那一列里，那一列不变。
+        assert_eq!(generation_read_set().len(), 255, "读取集合条数漂移");
     }
 
     #[test]
