@@ -2044,7 +2044,7 @@ pub(crate) async fn execute_frozen_batch_body(
         .as_ref()
         .filter(|batch| batch.status == BatchStatus::Applied)
     {
-        crate::model_domain::task_change_list::attach_to_task(
+        crate::fast_model::task_change_list::attach_to_task(
             &job.task_id,
             job.dbnum,
             batch.start_sesno,
@@ -3035,11 +3035,11 @@ pub(crate) async fn run_unit_worklist(
     let rooms_before_ms = snapshot_started.elapsed().as_millis();
     // 几何的「前」同一处拍（计划 2026-10-24 W4）：整根重算先删行再写行，过了这一行就问不到了。
     let geometry_gated =
-        crate::model_domain::unit_geometry_snapshot::gate_skips(&snapshot_roots, env.data_face);
+        crate::fast_model::unit_geometry_snapshot::gate_skips(&snapshot_roots, env.data_face);
     let geometry_before = if geometry_gated {
         std::collections::HashMap::new()
     } else {
-        crate::model_domain::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots).await
+        crate::fast_model::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots).await
     };
     // 两次快照的账要自己出声（#66：第一版按构件扫 `room_relate` 整表，60 根一窗前后共 29 分钟藏在「数据应用+模型生成」里）。
     println!(
@@ -3299,7 +3299,7 @@ pub(crate) async fn run_unit_worklist(
     let after_started = Instant::now();
     if !geometry_before.is_empty() {
         let geometry_after =
-            crate::model_domain::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots)
+            crate::fast_model::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots)
                 .await;
         for result in &mut results {
             let before = geometry_before.get(&result.root_refno);
@@ -3308,7 +3308,7 @@ pub(crate) async fn run_unit_worklist(
             result.geometry_after = after.map(|g| g.summary.clone());
             result.geometry_diff = match (before, after) {
                 (Some(before), Some(after)) => Some(
-                    crate::model_domain::unit_geometry_snapshot::diff(before, after),
+                    crate::fast_model::unit_geometry_snapshot::diff(before, after),
                 ),
                 _ => None,
             };

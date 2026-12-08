@@ -200,8 +200,8 @@ pub(crate) fn datacenter_deletes_time_bound(
 /// `reason` 查询参数：缺省 / 空串 = 两种都要，别的字串 → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_reason(
     raw: Option<&str>,
-) -> Result<Option<aios_database::model_domain::datacenter_delete_reader::DeleteReason>, ApiError> {
-    use aios_database::model_domain::datacenter_delete_reader::DeleteReason;
+) -> Result<Option<aios_database::fast_model::datacenter_delete_reader::DeleteReason>, ApiError> {
+    use aios_database::fast_model::datacenter_delete_reader::DeleteReason;
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
         Some(raw) => DeleteReason::parse(raw).map(Some).ok_or_else(|| {
@@ -214,8 +214,8 @@ pub(crate) fn datacenter_deletes_reason(
 /// 枚举之一 / `since_sesno` 没带 `dbnum` / `from`、`to` 解不出或 `from >= to` → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_filter(
     req: &DatacenterDeletesReq,
-) -> Result<aios_database::model_domain::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
-    use aios_database::model_domain::datacenter_delete_reader::DeleteRecordFilter;
+) -> Result<aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+    use aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter;
     let mut zone_refnos = Vec::new();
     for raw in req
         .zone_refno
@@ -274,10 +274,10 @@ pub(crate) fn datacenter_deletes_filter(
 pub async fn datacenter_deletes(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeletesReq>,
-) -> Result<Json<aios_database::model_domain::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
+) -> Result<Json<aios_database::fast_model::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_deletes_filter(&req)?;
-    let page = aios_database::model_domain::datacenter_delete_reader::list_delete_records_with(
+    let page = aios_database::fast_model::datacenter_delete_reader::list_delete_records_with(
         &aios_core::SUL_DB,
         &filter,
         &aios_database::fast_model::name_diff_source::configured_name_rules(),
@@ -301,9 +301,9 @@ pub struct DatacenterDeleteTreeReq {
 
 pub(crate) fn datacenter_delete_tree_filter(
     req: &DatacenterDeleteTreeReq,
-) -> Result<aios_database::model_domain::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+) -> Result<aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
     Ok(
-        aios_database::model_domain::datacenter_delete_reader::DeleteRecordFilter {
+        aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter {
             dbnum: req.dbnum,
             reason: datacenter_deletes_reason(req.reason.as_deref())?,
             ..Default::default()
@@ -318,10 +318,10 @@ pub(crate) fn datacenter_delete_tree_filter(
 pub async fn datacenter_delete_tree(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeleteTreeReq>,
-) -> Result<Json<aios_database::model_domain::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
+) -> Result<Json<aios_database::fast_model::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_delete_tree_filter(&req)?;
-    let tree = aios_database::model_domain::datacenter_delete_reader::delete_record_tree_with(
+    let tree = aios_database::fast_model::datacenter_delete_reader::delete_record_tree_with(
         &aios_core::SUL_DB,
         &filter,
         &aios_database::fast_model::name_diff_source::configured_name_rules(),

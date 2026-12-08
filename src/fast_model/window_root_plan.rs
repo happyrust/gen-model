@@ -1164,7 +1164,7 @@ pub struct WindowRootSources {
     /// 覆盖账（计划 D3）的输入：账本 [`UpdatePlan::remove`] 里每个被删的模型单元，连同它在 **S 端**
     pub removed_units: Vec<RemovedUnit>,
     /// 元素级变化清单的候选（计划 2026-10-24 W3）：账本按 refno 折成一元素一条，带两端属主链；选完根之后
-    pub(crate) changes: crate::model_domain::task_change_list::WindowChanges,
+    pub(crate) changes: crate::fast_model::task_change_list::WindowChanges,
     /// 元数据门判定为仅缓存戳（[`NoModelTier::CacheStamp`]：`CACHID` / `SPAMAP`）跳变的元素 `(word0, word1)`：
     /// 不得用于跳过结构事件，仅在 `room_definition_change_excluding_cache_stamps` 过滤 `AttributesModified`。
     pub(crate) cache_stamp_refnos: BTreeSet<(u32, u32)>,
@@ -2349,7 +2349,7 @@ impl WindowRootSources {
                     let tier = change_metadata_tier_with_uda(diff, uda_catalog);
                     if let (Some(tier), Some(key)) = (
                         tier,
-                        crate::model_domain::task_change_list::parse_refno_key(&diff.refno),
+                        crate::fast_model::task_change_list::parse_refno_key(&diff.refno),
                     ) {
                         tiers.borrow_mut().insert(key, tier);
                         if metadata_only_change_seeds_no_root_with_uda(diff, uda_catalog) {
@@ -2537,7 +2537,7 @@ impl WindowRootSources {
             nested_root_observation(&roots_t, index.owners.as_ref());
         timings.nested = lap(&mut tick);
         // 变化清单的候选（W3）：账本 + T 端属主表在手，删除 / 改挂 / 换类型的再读一次 S 端链（有界）。
-        let changes = crate::model_domain::task_change_list::collect_candidates(
+        let changes = crate::fast_model::task_change_list::collect_candidates(
             &plan,
             index.owners.as_ref(),
             |refno| owner_chain_in_set(base, refno),
@@ -3461,12 +3461,12 @@ pub(crate) async fn build_model_update_plan_from_window(
     {
         let regen_roots: BTreeSet<RefnoEnum> = plan.regen.iter().map(|root| root.root).collect();
         let delete_roots: BTreeSet<RefnoEnum> = plan.delete.iter().map(|root| root.refno).collect();
-        let items = crate::model_domain::task_change_list::resolve(
+        let items = crate::fast_model::task_change_list::resolve(
             &sources.changes.candidates,
             &regen_roots,
             &delete_roots,
         );
-        crate::model_domain::task_change_list::deposit(
+        crate::fast_model::task_change_list::deposit(
             dbnum,
             base_sesno,
             target_sesno,

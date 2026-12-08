@@ -20,7 +20,7 @@ use super::*;
 /// → 400 `bad_request`。
 #[test]
 fn datacenter_deletes_filter_validates_the_query_string() {
-    use aios_database::model_domain::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use aios_database::fast_model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
     let empty = datacenter_deletes_filter(&DatacenterDeletesReq::default()).expect("empty ok");
     assert_eq!(empty, DeleteRecordFilter::default());
     let full = datacenter_deletes_filter(&DatacenterDeletesReq {
@@ -101,7 +101,7 @@ fn datacenter_deletes_filter_validates_the_query_string() {
 /// `zone_unassigned`、与 `zone_refno` 同给 → 400；树只收 `dbnum` / `reason`，`reason` 同一道校验。
 #[test]
 fn datacenter_delete_tree_and_unassigned_filters() {
-    use aios_database::model_domain::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use aios_database::fast_model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
     let unassigned = datacenter_deletes_filter(&DatacenterDeletesReq {
         unassigned: Some(true),
         dbnum: Some(7997),

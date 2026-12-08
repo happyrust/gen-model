@@ -8,9 +8,6 @@ pub mod model_impact;
 pub mod datacenter_read_set;
 /// 每库模型取数源的唯一判据：rocksdb 还是进程内投影（plan 2026-09-06 §8 R1，共识 d-29）。
 pub mod model_read_route;
-/// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes{,/tree}` 的数据面
-/// （spec §4.14 / §4.14.1）。
-pub mod datacenter_delete_reader;
 /// 进程内的生成根账本（ADR-079）：逐根成败只活在内存，库里模型面唯一的持久事实是
 /// `dbnum_watermark.model_sesno`；进程终止账本消失，重启由两枚水位与写入标记决定欠什么。
 pub mod model_root_ledger;
@@ -36,10 +33,6 @@ pub mod cable_endpoint;
 pub mod reverse_reference;
 /// 交付单元开工前 / 收尾后的房间归属快照（单元回执的 `rooms_before` / `rooms_after`，计划 2026-10-24 W1）。
 pub mod unit_room_snapshot;
-/// 一批的元素级变化清单（`GET /tasks/{id}/changes`，计划 2026-10-24 W3）。
-pub mod task_change_list;
-/// 交付单元开工前 / 收尾后的几何快照（单元回执的 `geometry_before` / `geometry_after` / `geometry_diff`，计划 2026-10-24 W4）。
-pub mod unit_geometry_snapshot;
 pub mod cata_closure;
 pub(crate) mod cata_closure_cache;
 pub(crate) mod on_demand_db;

@@ -255,7 +255,7 @@ pub async fn task_changes(
             })
             .ok_or_else(|| ApiError::not_found(format!("task_id 不存在: {id}")))?,
     };
-    let changes = aios_database::model_domain::task_change_list::ChangeStore::global()
+    let changes = aios_database::fast_model::task_change_list::ChangeStore::global()
         .get(&id, &created_at)
         .ok_or_else(|| {
             ApiError::not_found(format!(
@@ -264,7 +264,7 @@ pub async fn task_changes(
         })?;
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     let cursor = query.cursor.unwrap_or(0).min(changes.items.len());
-    let items: Vec<&aios_database::model_domain::task_change_list::ElementChange> =
+    let items: Vec<&aios_database::fast_model::task_change_list::ElementChange> =
         changes.items.iter().skip(cursor).take(limit).collect();
     let next = cursor + items.len();
     Ok(Json(json!({

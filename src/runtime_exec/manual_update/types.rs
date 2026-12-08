@@ -223,13 +223,13 @@ pub struct ModelUnitResult {
     /// 开工前这根的几何概要（行数 + 并集包围盒；`unit_geometry_snapshot`，计划 2026-10-24 W4）。`None` = 没拍
     /// （读透 / 一批超过 64 根 / 读失败 / 老回执）；三格同生共死。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_before: Option<crate::model_domain::unit_geometry_snapshot::GeometrySnapshot>,
+    pub geometry_before: Option<crate::fast_model::unit_geometry_snapshot::GeometrySnapshot>,
     /// 收尾后这根的几何概要。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_after: Option<crate::model_domain::unit_geometry_snapshot::GeometrySnapshot>,
+    pub geometry_after: Option<crate::fast_model::unit_geometry_snapshot::GeometrySnapshot>,
     /// 前后按构件对出来的差异：动了 / 多了 / 少了几条，带几个样本 refno。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_diff: Option<crate::model_domain::unit_geometry_snapshot::GeometryDiff>,
+    pub geometry_diff: Option<crate::fast_model::unit_geometry_snapshot::GeometryDiff>,
 }
 
 /// Full result of one manual update execution.

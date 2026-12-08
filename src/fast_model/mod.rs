@@ -150,6 +150,13 @@ pub mod name_keyed_ledger;
 pub mod model_source;
 /// 刚体前移的记录半边：投影记录按锚点左乘 `Δ`（判据与线格式在 `model_domain::rigid_motion`）。
 pub mod rigid_republish;
+/// 一批的元素级变化清单（`GET /tasks/{id}/changes`，计划 2026-10-24 W3）。
+pub mod task_change_list;
+/// 交付单元开工前 / 收尾后的几何快照（单元回执的 `geometry_before` / `geometry_after` / `geometry_diff`，计划 2026-10-24 W4）。
+pub mod unit_geometry_snapshot;
+/// 交付删除记录（`datacenter_delete`）的只读读者：`GET /api/v1/datacenter/deletes{,/tree}` 的数据面
+/// （spec §4.14 / §4.14.1）。
+pub mod datacenter_delete_reader;
 
 use aios_core::RefU64;
 use dashmap::{DashMap, DashSet};

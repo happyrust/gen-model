@@ -12,7 +12,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 /// 与房间快照同一个上限。
-pub const MAX_ROOTS: usize = super::unit_room_snapshot::MAX_ROOTS;
+pub const MAX_ROOTS: usize = crate::model_domain::unit_room_snapshot::MAX_ROOTS;
 
 /// 门：这一批要不要拍快照。与 [`super::unit_room_snapshot::gate_skips`] 同一套判据，只是几何
 /// 没有「房间归属」这一条（几何行与房间归属无关）。纯函数：`data_face` 由调用方给。

@@ -24,7 +24,7 @@ use aios_e3d_record::frozen_source::FrozenSource;
 use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 
 const DATACENTER_VERSION: &str = "datacenter_version";
-pub(crate) use crate::model_domain::datacenter_delete_reader::DATACENTER_DELETE;
+pub(crate) use crate::fast_model::datacenter_delete_reader::DATACENTER_DELETE;
 
 /// datacenter 上溯用的 `pe` 行视图：noun / owner / name。overlay（本窗净态）与持久层
 /// 窗口前态都渲成这一形状，`effective_view` 逐字段 overlay 优先合成。
