@@ -1,5 +1,18 @@
 ## 2026-12-08
 
+### 后端升至 0.1.65、三维端 plant-ui 升至 0.1.21、部署面板/代理升至 0.1.17 (Web 0.3.9)、stack 升至 0.5.8（`20261208-0.1.65-r25`）
+
+- **三维端 (`plant-ui` 0.1.21)**：
+  - 房间视图支持按房间截断管道与桥架直段并隐藏房间外直管件，移除设计阶段选择器并接入元数据提取诊断跳转；
+  - 适配 `aios_core 0.2.1`（属性语义切换至 `e3d-attlib` 钉版离线源，移除旧 `all_attr_info.json`/`.bin`），外置常规中文字体 `AlibabaPuHuiTi-2-55-Regular.ttf` 并补齐 SFNT 魔数校验与回退加载；
+  - 升级本地 Forge 至 `0.1.8` 原生编译 `wasm-release`，网页包 `rs-plant_bg.wasm` 由 `117.03 MB` 缩小至 `37.69 MB`。
+- **后端 (`aios-database` 0.1.65 / `aios-server` 0.1.65)**：
+  - 内嵌最新的 `plant-ui 0.1.21` 网页包与外置字体静态回退链，同步版本基线至 `0.1.65`（Python 客户端 `EXPECTED_SERVER_VERSION` 同步更新）。
+- **部署面板与代理 (`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 0.1.17，`web-vue` 0.3.9)**：
+  - 统一桌面端与网页端更新日志及版本对照基线至 `20261208-0.1.65-r25`（含 `plant-ui 0.1.21`、`aios-database 0.1.65`、`stack 0.5.8`）。
+- **部署入口 (`stack` 0.5.8)**：
+  - 对齐 `aios-database 0.1.65`、`plant-ui 0.1.21` 与 `deploy-dash 0.1.17` 离线监控发布包基线，更新版本号至 `0.5.8`。
+
 ### 后端升至 0.1.64、部署面板/代理升至 0.1.16 (Web 0.3.8)、stack 升至 0.5.7（`20261208-0.1.64-r24`）
 
 - **后端 (`aios-database` 0.1.64 / `aios-server` 0.1.64)**：

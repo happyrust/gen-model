@@ -47,16 +47,57 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: '20261208-r24' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.16' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.64' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.7' },
+  { id: 'all', label: '全部组件', latestVersion: '20261208-r25' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.17' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.65' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.8' },
   { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
-  { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.20' },
+  { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.21' },
   { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.0' }
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-08-r25',
+    date: '2026-12-08',
+    headline: 'plant-ui 0.1.21 房间直段截断与 WASM 瘦身至 37.69 MB、全栈版本升至 r25',
+    tag: '20261208-0.1.65-r25',
+    sections: [
+      {
+        comp: 'plant-ui',
+        compLabel: 'plant-ui 三维端 (网页与原生)',
+        version: '0.1.21',
+        items: [
+          '房间视图支持按房间截断管道与桥架直段并隐藏房间外直管件，移除设计阶段选择器并接入元数据提取诊断跳转。',
+          '适配 `aios_core 0.2.1`（`e3d-attlib` 钉版离线源）并外置常规中文字体，结合 Forge 0.1.8 原生编译使 WASM 由 117.03 MB 缩小至 37.69 MB。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '后端 (aios-database / gen-model)',
+        version: '0.1.65',
+        items: [
+          '内嵌最新 `plant-ui 0.1.21` 网页包与外置字体回退链，同步版本基线至 `0.1.65`。'
+        ]
+      },
+      {
+        comp: 'deploy-dash',
+        compLabel: '部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.1.17 (Web 0.3.9)',
+        items: [
+          '顶栏与页脚「帮助 / 更新日志」基线同步升级至 `20261208-0.1.65-r25`。'
+        ]
+      },
+      {
+        comp: 'stack',
+        compLabel: '一键部署入口与打包工具 (stack.ps1 / stack.sh)',
+        version: '0.5.8',
+        items: [
+          '`stack` 入口版本号升至 `0.5.8`，对齐 `aios-database 0.1.65`、`plant-ui 0.1.21` 与 `deploy-dash 0.1.17` 离线发布基线。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-08-r24',
     date: '2026-12-08',
@@ -457,19 +498,25 @@ export function extractLiveBadges(st: StatusSnapshotLike | null | undefined): Li
   const agentVer = cleanVer(st?.agent_version);
   const stackVer = cleanVer(st?.stack?.version);
 
+  const latestOf = (id: Exclude<ChangelogCompId, 'all'>): string =>
+    CHANGELOG_TABS.find((t) => t.id === id)?.latestVersion || '';
+  const isVersionUpToDate = (current: string, latest: string): boolean => {
+    if (!current || !latest || current === '—' || current === '未启用') return false;
+    return current === latest || current.startsWith(`${latest}-`) || current.startsWith(`${latest}+`);
+  };
   const rows: Array<{ comp: Exclude<ChangelogCompId, 'all'>; label: string; current: string; latest: string }> = [
-    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: '0.1.16' },
-    { comp: 'backend', label: '后端', current: beVer, latest: '0.1.64' },
-    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: '0.5.7' },
-    { comp: 'frontend', label: '前端', current: feVer, latest: '0.2.14' },
-    { comp: 'plant-ui', label: 'plant-ui', current: st ? '随包内嵌' : '', latest: '0.1.20' },
-    { comp: 'rs-server', label: 'rs-server', current: rsVer, latest: '0.2.0' }
+    { comp: 'deploy-dash', label: '面板代理', current: agentVer, latest: latestOf('deploy-dash') },
+    { comp: 'backend', label: '后端', current: beVer, latest: latestOf('backend') },
+    { comp: 'stack', label: 'stack 入口', current: stackVer, latest: latestOf('stack') },
+    { comp: 'frontend', label: '前端', current: feVer, latest: latestOf('frontend') },
+    { comp: 'plant-ui', label: 'plant-ui', current: st ? '随包内嵌' : '', latest: latestOf('plant-ui') },
+    { comp: 'rs-server', label: 'rs-server', current: rsVer, latest: latestOf('rs-server') }
   ];
 
   return rows.map((r) => ({
     ...r,
     current: r.current || '—',
-    upToDate: !!r.current && r.current !== '—' && r.current !== '未启用' && r.current.startsWith(r.latest)
+    upToDate: isVersionUpToDate(r.current, r.latest)
   }));
 }
 

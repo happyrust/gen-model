@@ -64,15 +64,56 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.1.16"),
-    (CompFilter::Backend, "后端", "0.1.64"),
-    (CompFilter::Stack, "stack 入口", "0.5.7"),
+    (CompFilter::DeployDash, "监控面板", "0.1.17"),
+    (CompFilter::Backend, "后端", "0.1.65"),
+    (CompFilter::Stack, "stack 入口", "0.5.8"),
     (CompFilter::Frontend, "前端", "0.2.14"),
-    (CompFilter::PlantUi, "plant-ui", "0.1.20"),
+    (CompFilter::PlantUi, "plant-ui", "0.1.21"),
     (CompFilter::RsServer, "rs-server", "0.2.0"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-08-r25",
+        date: "2026-12-08",
+        headline: "plant-ui 0.1.21 房间直段截断与 WASM 瘦身至 37.69 MB、全栈版本升至 r25",
+        tag: "20261208-0.1.65-r25",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::PlantUi,
+                comp_label: "plant-ui 三维端 (网页与原生)",
+                version: "0.1.21",
+                items: &[
+                    "房间视图支持按房间截断管道与桥架直段并隐藏房间外直管件，移除设计阶段选择器并接入元数据提取诊断跳转。",
+                    "适配 aios_core 0.2.1（e3d-attlib 钉版离线源）并外置常规中文字体，结合 Forge 0.1.8 原生编译使 WASM 由 117.03 MB 缩小至 37.69 MB。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "后端 (aios-database / gen-model)",
+                version: "0.1.65",
+                items: &[
+                    "内嵌最新 plant-ui 0.1.21 网页包与外置字体回退链，同步版本基线至 0.1.65。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+                version: "0.1.17 (Web 0.3.9)",
+                items: &[
+                    "桌面端与网页端更新日志与实时版本对照基线同步升级至 20261208-0.1.65-r25。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+                version: "0.5.8",
+                items: &[
+                    "stack 入口版本号升至 0.5.8，对齐 aios-database 0.1.65、plant-ui 0.1.21 与 deploy-dash 0.1.17 离线发布基线。",
+                ],
+            },
+        ],
+    },
     ChangelogRelease {
         id: "2026-12-08-r24",
         date: "2026-12-08",
@@ -574,8 +615,9 @@ mod tests {
         assert_eq!(LATEST_TARGETS.len(), 6);
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.64"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.7"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.65"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.8"));
+        assert_eq!(by_comp.get(&(CompFilter::PlantUi as u8)), Some(&"0.1.21"));
     }
 
     #[test]
@@ -600,8 +642,8 @@ mod tests {
             }
         };
         driver.shutdown(false);
-        snap.stack_version = "0.5.7".to_string();
-        snap.backend_exe_note = "aios-database 0.1.64".to_string();
+        snap.stack_version = "0.5.8".to_string();
+        snap.backend_exe_note = "aios-database 0.1.65".to_string();
         for sv in &mut snap.services {
             match sv.svc {
                 Svc::Backend => sv.version.clear(),
@@ -614,8 +656,8 @@ mod tests {
             }
         }
 
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.7");
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.64");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.8");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.65");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::Frontend), "0.2.14");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::RsServer), "未启用");
 
