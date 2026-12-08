@@ -326,3 +326,59 @@ Wave 6 收尾后，以下全部检查必须一次性通过才算完工。
 ### 决定（2026-12-08）：`model_scope_regen` 归 `runtime_exec`
 
 用户定的。它是执行体，不是规划。第 4.4 节原来把它列在 Wave 3，现在改列 Wave 5。它先回到 `src/data_interface/`，等 Wave 5 随其余宿主模块一起进 `src/runtime_exec/`。模型域里没有模块引用它，所以搬回去不产生新的向上引用。这一步消掉 4 处，剩 8 处。
+## 11. Wave 4、Wave 5 执行记录与剩余工作（2026-12-08）
+
+| 提交 | 内容 |
+|---|---|
+| `9404430e6` | `model_scope_regen` 改归 `runtime_exec`（见第 10 节的决定） |
+| `8f926caab` | Wave 4：`room_recompute`、`room_reverse`、`room_read_through` 搬到 `src/fast_model/room_sync/` |
+| `6c8e65f6e` | Wave 5：`src/data_interface/` 整个改名为 `src/runtime_exec/`，引用全部改写 |
+
+### 现在的目录（实测）
+
+| 目录 | 模块数 |
+|---|---:|
+| `src/e3d_direct/` | 25 |
+| `src/store_ops/` | 24 |
+| `src/model_domain/` | 26 |
+| `src/fast_model/room_sync/` | 3 |
+| `src/runtime_exec/` | 35 |
+
+`src/data_interface/` 已不存在。`src`、`crates`、`tools`、`scripts`、`python`、`examples` 里没有 `data_interface` 这个名字。`tests/fixtures/` 里还有 14 处，都在历史补丁和一份说明里，没有改。
+
+### 第 8 节门槛的状态
+
+| 门槛 | 状态 |
+|---|---|
+| 8.1 目录与引用清零 | 达到 |
+| 8.2 层间无环，`fast_model` 对 `runtime_exec` 的引用为 0 | **没达到**，见下表 |
+| 8.3 `check_repo_invariants.py` | 通过。`--check-features` 失败，主线上同样失败 |
+| 8.4 编译 | `forge check --lib --tests` 通过 |
+| 8.5 测试 | 库单测 1 条失败，是搬之前就失败的读取集合镜像护栏 |
+
+### 8.2 的实测：层间向上引用 169 处
+
+口径：非测试代码里的 `crate::<层>::<模块>`，按出现次数数。层的高低是 `e3d_direct` < `store_ops` < `model_domain` < `fast_model` < `runtime_exec`。五层现在都在一个环上。
+
+| 从 | 到 | 处数 | 主要指向 |
+|---|---|---:|---|
+| `fast_model` | `runtime_exec` | 42 | `increment_host` 12，`task_registry` 9，`batch_worker` 6 |
+| `model_domain` | `fast_model` | 36 | `e3d_model_service` 21，`model_memory_store` 8 |
+| `store_ops` | `model_domain` | 21 | `cata_dependency` 10，`model_root_ledger` 5，`model_read_route` 5 |
+| `store_ops` | `runtime_exec` | 20 | `increment_host` 8，`manual_update` 3，`task_registry` 3 |
+| `store_ops` | `fast_model` | 17 | `aabb_tree` 4，`room_anchor_sync` 3，`model_write_lanes` 3 |
+| `e3d_direct` | `store_ops` | 10 | `parse_error` 7，`mirror_spool` 2，`pe_batch` 1 |
+| `model_domain` | `runtime_exec` | 8 | `manual_update` 5，`increment_host` 2，`model_concurrency` 1 |
+| `e3d_direct` | `runtime_exec` | 7 | `batch_worker` 的两个进度函数 |
+| `e3d_direct` | `model_domain` | 4 | `cata_dependency` 2 |
+| `e3d_direct` | `fast_model` | 4 | `spatial_discipline` 2 |
+
+复测命令：`python output/wave3/layer_edges.py .`（脚本在本机 worktree 的忽略目录里，没有进仓库）。
+
+### 还没做的
+
+1. 上表 169 处向上引用。这是剩下的主要工作，每一组都要先定反转的做法。
+2. 第 6 节第 6 项的整理：`AiosDBManager` 的 `impl` 收到最多 2 个文件，4 个纯测试模块归入 `tests/`，`legacy_*_guard` 迁到 `tests/repo_source_guards.rs`。
+3. 第 7 节的文档：ADR 里的旧路径，`.github/context-cold.md`，`DbOption*.toml` 里的注释。
+4. 读取集合镜像护栏（GitHub #408）。
+5. 这条分支还没有提 PR 合入 `refactor`。
