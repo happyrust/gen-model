@@ -404,7 +404,7 @@ impl QueryService {
         }
         crate::fast_model::spatial_state::ensure_spatial_ready()
             .map_err(|error| QueryError::new("UPDATING", error))?;
-        let registry = crate::runtime_exec::task_registry::TaskRegistry::global();
+        let registry = crate::store_ops::task_registry::TaskRegistry::global();
         let (published_version, stale) = match dbnum {
             Some(dbnum) => {
                 let model_sesno = crate::store_ops::dbnum_state::read(dbnum)

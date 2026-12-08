@@ -13,7 +13,7 @@ use std::sync::{LazyLock, RwLock};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
-use crate::runtime_exec::task_registry::TaskState;
+use crate::store_ops::task_registry::TaskState;
 
 /// 进度记录的表名与唯一记录 id。
 pub const STORAGE_UPGRADE_TABLE: &str = "storage_upgrade";
@@ -422,7 +422,7 @@ pub async fn start(
                 previous
                     .task_for(*dbnum)
                     .and_then(|task_id| {
-                        crate::runtime_exec::task_registry::TaskRegistry::global().get(task_id)
+                        crate::store_ops::task_registry::TaskRegistry::global().get(task_id)
                     })
                     .is_some_and(|entry| !entry.state.is_terminal())
             })
@@ -578,7 +578,7 @@ pub async fn reconcile_progress(
             changed |= progress.mark_failed(dbnum, "没有找到重新解析任务");
             continue;
         };
-        match crate::runtime_exec::task_registry::TaskRegistry::global().get(&task_id) {
+        match crate::store_ops::task_registry::TaskRegistry::global().get(&task_id) {
             Some(entry) if entry.state == TaskState::Succeeded => {
                 changed |= progress.mark_done(dbnum);
             }

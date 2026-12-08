@@ -27,7 +27,7 @@ use crate::store_ops::persist_writer::{
     Lane, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
 use aios_increment::task_end::{RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome};
-use crate::runtime_exec::task_registry::TaskRegistry;
+use crate::store_ops::task_registry::TaskRegistry;
 use crate::sul_db_link::LinkHandle;
 use crate::versioned_db::baseline_ingest::{self, StreamedBaseline};
 
@@ -1471,7 +1471,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_dropped_inner_leaves_where_it_stopped_in_the_error() {
         use super::{LinkHandle, bounded_by_link_on, stop_point};
-        use crate::runtime_exec::task_registry::TaskRegistry;
+        use crate::store_ops::task_registry::TaskRegistry;
         use crate::sul_db_link::{SETTLE, is_link_lost};
         const DBNUM: u32 = 7954;
         let registry: &'static TaskRegistry = Box::leak(Box::new(TaskRegistry::default()));

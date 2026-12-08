@@ -26,7 +26,7 @@ pub async fn route_for(dbnum: u32) -> anyhow::Result<ModelReadRoute> {
         .await?
         .map(|state| (state.applied_sesno, state.model_sesno))
         .unwrap_or_default();
-    let in_flight = crate::e3d_direct::primitives::has_running_data_batch(Some(dbnum));
+    let in_flight = crate::store_ops::task_registry::TaskRegistry::global().has_running_data_batch_for(dbnum);
     Ok(route(dbnum, face, applied, model, in_flight))
 }
 

@@ -686,7 +686,7 @@ pub async fn library_status(
 ) -> anyhow::Result<LibraryStatus> {
     use crate::store_ops::dbnum_consistency::{RootCensus, verdict};
     use crate::store_ops::dbnum_state::{self, DbnumState};
-    use crate::runtime_exec::task_registry::TaskRegistry;
+    use crate::store_ops::task_registry::TaskRegistry;
 
     let dbnum = scope.dbnum;
     let face = crate::options::data_face();

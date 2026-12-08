@@ -63,7 +63,7 @@ use tower_http::trace::TraceLayer;
 
 use aios_database::model_domain::direct_tree::DirectTreeProvider;
 use aios_database::e3d_direct::element_attributes::ElementAttributeProvider;
-use aios_database::runtime_exec::task_registry::TaskRegistry;
+use aios_database::store_ops::task_registry::TaskRegistry;
 use aios_database::runtime_exec::tidb_manager::AiosDBManager;
 use aios_database::query_service::{QueryError, QueryService};
 

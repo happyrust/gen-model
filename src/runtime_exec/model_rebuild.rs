@@ -33,7 +33,7 @@ pub fn active_for_dbnum(dbnum: u32) -> Option<ModelRebuildReceipt> {
     active()
         .get(&dbnum)
         .filter(|receipt| {
-            crate::runtime_exec::task_registry::TaskRegistry::global()
+            crate::store_ops::task_registry::TaskRegistry::global()
                 .get(&receipt.task_id)
                 .is_some_and(|entry| !entry.state.is_terminal())
         })

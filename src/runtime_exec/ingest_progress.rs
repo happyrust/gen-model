@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::runtime_exec::task_registry::TaskRegistry;
+use crate::store_ops::task_registry::TaskRegistry;
 
 /// 采样间隔：面板每 2 秒读一次队列，抄得比它勤一倍。
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);

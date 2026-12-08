@@ -1034,9 +1034,9 @@ fn push_recent(recent: &mut VecDeque<RecentJudgement>, judgement: RecentJudgemen
 fn active_libraries(
     rows: &[QueueRow],
     origin_of: impl Fn(&QueueRow) -> Option<NodeOrigin>,
-    registry: &crate::runtime_exec::task_registry::TaskRegistry,
+    registry: &crate::store_ops::task_registry::TaskRegistry,
 ) -> Vec<serde_json::Value> {
-    use crate::runtime_exec::task_registry::TaskState;
+    use crate::store_ops::task_registry::TaskState;
 
     rows.iter()
         .filter_map(|row| {
@@ -2053,7 +2053,7 @@ mod tests {
     #[test]
     fn active_libraries_count_prerequisites_by_task_state() {
         use crate::runtime_exec::increment_host::QueueRow;
-        use crate::runtime_exec::task_registry::{TaskRegistry, TaskState};
+        use crate::store_ops::task_registry::{TaskRegistry, TaskState};
         let registry = TaskRegistry::default();
         for (task_id, dbnum) in [
             ("db-ok", 1112),

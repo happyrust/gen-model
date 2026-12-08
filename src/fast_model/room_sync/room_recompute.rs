@@ -1666,7 +1666,7 @@ async fn recompute_dbnum_room_edges_tracked(
     let project = aios_core::get_db_option().project_name.clone();
     let outcome = recompute_dbnum_room_edges_untracked(dbnum).await;
     record_room_rebuild_task(
-        crate::runtime_exec::task_registry::TaskRegistry::global(),
+        crate::store_ops::task_registry::TaskRegistry::global(),
         &project,
         dbnum,
         trigger,
@@ -1789,13 +1789,13 @@ impl LibraryRoomRecomputeOutcome {
 }
 
 fn record_room_rebuild_task(
-    registry: &crate::runtime_exec::task_registry::TaskRegistry,
+    registry: &crate::store_ops::task_registry::TaskRegistry,
     project: &str,
     dbnum: u32,
     trigger: &'static str,
     outcome: &LibraryRoomRecomputeOutcome,
 ) {
-    use crate::runtime_exec::task_registry::{TaskRegistry, TaskState};
+    use crate::store_ops::task_registry::{TaskRegistry, TaskState};
     let task_id = TaskRegistry::new_task_id("room");
     registry.insert_running_room_rebuild(
         &task_id,
@@ -2846,7 +2846,7 @@ static DEBT_SWEEP_STATE: std::sync::LazyLock<std::sync::Mutex<DebtSweepState>> =
 /// 3. 退避冷却中或 `try_lock_dbnum_task` 拿不到的库跳过且**不占 `limit` 名额**；
 async fn sweep_candidates_with<F, Fut>(
     state: &std::sync::Mutex<DebtSweepState>,
-    registry: &crate::runtime_exec::task_registry::TaskRegistry,
+    registry: &crate::store_ops::task_registry::TaskRegistry,
     project: &str,
     owed: Option<Vec<(u32, String)>>,
     limit: usize,
@@ -2863,7 +2863,7 @@ where
 /// （组内仍保持轮转顺序）；本拍用满名额后若还有未冷却的候选，`continue_immediately` 置真，免等整拍间隔。
 async fn sweep_candidates_prioritized<F, Fut>(
     state: &std::sync::Mutex<DebtSweepState>,
-    registry: &crate::runtime_exec::task_registry::TaskRegistry,
+    registry: &crate::store_ops::task_registry::TaskRegistry,
     project: &str,
     owed: Option<Vec<(u32, String)>>,
     limit: usize,
@@ -2880,7 +2880,7 @@ where
 /// 可在库间早停的清扫调度（如整库重建在 tick 中途起步时，不再开下一间库，免得打进 `loading:clear` 写虚假失败）。
 async fn sweep_candidates_prioritized_until<F, Fut>(
     state: &std::sync::Mutex<DebtSweepState>,
-    registry: &crate::runtime_exec::task_registry::TaskRegistry,
+    registry: &crate::store_ops::task_registry::TaskRegistry,
     project: &str,
     owed: Option<Vec<(u32, String)>>,
     limit: usize,
@@ -3055,7 +3055,7 @@ async fn sweep_once(
     let project = aios_core::get_db_option().project_name.clone();
     sweep_candidates_prioritized_until(
         &DEBT_SWEEP_STATE,
-        crate::runtime_exec::task_registry::TaskRegistry::global(),
+        crate::store_ops::task_registry::TaskRegistry::global(),
         &project,
         owed,
         limit,

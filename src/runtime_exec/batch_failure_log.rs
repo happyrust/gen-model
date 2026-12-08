@@ -17,7 +17,7 @@ use std::sync::{Mutex, PoisonError};
 use chrono::{DateTime, Local};
 use serde_json::{Value, json};
 
-use super::task_registry::TaskStep;
+use crate::store_ops::task_registry::TaskStep;
 
 /// 落盘目录。与停滞看门狗同一个，相对进程工作目录——现场拷走 `logs/` 就是全部证据。
 const DIRECTORY: &str = "logs";

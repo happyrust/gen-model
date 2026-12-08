@@ -160,7 +160,7 @@ pub struct TaskListQuery {
 
 /// `/tasks` 的一页：注册表里的（含未收口的）⊕ 落盘归档里注册表已经没有的，按 `created_at` 倒序，
 pub(crate) fn tasks_page(
-    registry: &aios_database::runtime_exec::task_registry::TaskRegistry,
+    registry: &aios_database::store_ops::task_registry::TaskRegistry,
     state: Option<&str>,
     kind: Option<&str>,
     before: Option<&str>,
@@ -169,7 +169,7 @@ pub(crate) fn tasks_page(
     let want = limit.saturating_add(1);
     let live = registry.list_before(state, kind, before, want);
     let live_ids = registry.task_ids();
-    let archived = aios_database::runtime_exec::task_history_log::TaskHistory::global()
+    let archived = aios_database::store_ops::task_history_log::TaskHistory::global()
         .page(&live_ids, state, kind, before, want);
     let mut rows: Vec<(String, serde_json::Value)> = live
         .iter()
@@ -222,7 +222,7 @@ pub async fn task_get(
             .map(Json)
             .map_err(|e| ApiError::from_domain(e.into()));
     }
-    aios_database::runtime_exec::task_history_log::TaskHistory::global()
+    aios_database::store_ops::task_history_log::TaskHistory::global()
         .get(&id)
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("task_id 不存在: {id}")))
@@ -246,7 +246,7 @@ pub async fn task_changes(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let created_at = match state.tasks.get(&id) {
         Some(entry) => entry.created_at,
-        None => aios_database::runtime_exec::task_history_log::TaskHistory::global()
+        None => aios_database::store_ops::task_history_log::TaskHistory::global()
             .get(&id)
             .and_then(|row| {
                 row.get("created_at")

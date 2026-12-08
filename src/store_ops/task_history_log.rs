@@ -205,7 +205,7 @@ fn preload(directory: &Path) -> std::io::Result<VecDeque<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_exec::task_registry::{TASK_KIND_DATA_BATCH, TaskState};
+    use crate::store_ops::task_registry::{TASK_KIND_DATA_BATCH, TaskState};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

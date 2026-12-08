@@ -1741,7 +1741,7 @@ pub fn ensure_dbnum(
                 use aios_database::runtime_exec::model_dbnum_ensure;
                 use aios_database::model_domain::model_read_route::route_for;
                 use aios_database::runtime_exec::model_rebuild;
-                use aios_database::runtime_exec::task_registry::TaskState;
+                use aios_database::store_ops::task_registry::TaskState;
 
                 let route = route_for(dbnum).await?;
                 let mgr = crate::db_api::manager().await?.clone();

@@ -14,7 +14,7 @@ use std::str::FromStr;
 
 use aios_database::model_domain::group_write::{ContainerRef, GroupWriteOp, MemberPosition};
 use aios_database::model_domain::group_write_task;
-use aios_database::runtime_exec::task_registry::{TaskRegistry, TaskState};
+use aios_database::store_ops::task_registry::{TaskRegistry, TaskState};
 use crate::handlers::{ProjectReq, resolve_identity};
 use crate::{ApiError, AppState};
 

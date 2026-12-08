@@ -94,20 +94,6 @@ where
     result.map_err(|error| anyhow::anyhow!("远端 I/O 阻塞线程异常退出: {error}"))
 }
 
-type RunningBatchProbe = fn(Option<u32>) -> bool;
-static RUNNING_BATCH_PROBE: OnceLock<RunningBatchProbe> = OnceLock::new();
-
-pub(crate) fn register_running_batch_probe(probe: RunningBatchProbe) {
-    let _ = RUNNING_BATCH_PROBE.set(probe);
-}
-
-pub(crate) fn has_running_data_batch(dbnum: Option<u32>) -> bool {
-    RUNNING_BATCH_PROBE
-        .get()
-        .map(|probe| probe(dbnum))
-        .unwrap_or(false)
-}
-
 /// What the dependency code (the CATA closure) reports while it works. The host registers the
 /// sink; until then the notes go nowhere, as they do outside a data task.
 #[derive(Clone, Copy)]
@@ -123,9 +109,6 @@ static DEPENDENCY_PROGRESS_SINK: OnceLock<DependencyProgressSink> = OnceLock::ne
 pub(crate) fn register_dependency_progress_sink(sink: DependencyProgressSink) {
     let _ = DEPENDENCY_PROGRESS_SINK.set(sink);
 }
-
-#[cfg(test)]
-pub(crate) fn running_batch_probe_registered() -> bool { RUNNING_BATCH_PROBE.get().is_some() }
 
 #[cfg(test)]
 pub(crate) fn dependency_progress_sink_registered() -> bool { DEPENDENCY_PROGRESS_SINK.get().is_some() }

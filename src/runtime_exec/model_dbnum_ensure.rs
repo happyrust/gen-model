@@ -20,7 +20,7 @@ use crate::model_domain::generation_root::{
 };
 use crate::model_domain::model_read_route::ModelPublicationPolicy;
 use crate::runtime_exec::model_refresh::{RootGenerationFailure, TargetedGenerationReport};
-use crate::runtime_exec::task_registry::{
+use crate::store_ops::task_registry::{
     DbnumModelEnsureAdmission, TaskEntry, TaskRegistry, TaskState,
 };
 use crate::runtime_exec::tidb_manager::AiosDBManager;

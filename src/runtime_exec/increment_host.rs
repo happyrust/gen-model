@@ -43,7 +43,7 @@ pub use aios_increment::{
 };
 
 use crate::runtime_exec::manual_update::{BatchStatus, ModelUnitResult, UnitGenStatus};
-use crate::runtime_exec::task_registry::{TaskEntry, TaskRegistry, TaskState};
+use crate::store_ops::task_registry::{TaskEntry, TaskRegistry, TaskState};
 use crate::sul_db_link::{LinkHandle, LinkWait};
 
 const STALL_WATCH_INTERVAL: Duration = Duration::from_secs(30);

@@ -6,7 +6,7 @@ use e3d_model::ledger::{ChangeKind, LedgerEntry};
 /// 任务表 `room_rebuild` 那行的 `result` 就是回执逐库的那一行，再加 `status` 与 `trigger`
 #[test]
 fn room_rebuild_task_result_is_the_library_row_plus_status_and_trigger() {
-    use crate::runtime_exec::task_registry::{ TASK_KIND_ROOM_REBUILD, TaskRegistry, TaskState, };
+    use crate::store_ops::task_registry::{ TASK_KIND_ROOM_REBUILD, TaskRegistry, TaskState, };
     let registry = TaskRegistry::default();
     let done = LibraryRoomRecomputeOutcome::whole_library_with_numbers(
         true,
@@ -191,7 +191,7 @@ fn debt_sweep_health_reports_never_ran() {
 
 #[tokio::test]
 async fn debt_sweep_reaches_trailing_libraries_when_leading_ones_keep_failing() {
-    use crate::runtime_exec::task_registry::TaskRegistry;
+    use crate::store_ops::task_registry::TaskRegistry;
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let registry = TaskRegistry::default();
     let mut owed = vec![
@@ -248,7 +248,7 @@ async fn debt_sweep_reaches_trailing_libraries_when_leading_ones_keep_failing() 
 /// 问题 1b：有任务在飞（`try_lock_dbnum_task` 拿不到）被跳过的库不占每拍的 `limit` 名额。
 #[tokio::test]
 async fn debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit() {
-    use crate::runtime_exec::task_registry::TaskRegistry;
+    use crate::store_ops::task_registry::TaskRegistry;
     let _held_a = crate::runtime_exec::batch_worker::lock_dbnum_task(8884).await;
     let _held_b = crate::runtime_exec::batch_worker::lock_dbnum_task(8885).await;
     let state = std::sync::Mutex::new(DebtSweepState::default());
@@ -283,7 +283,7 @@ async fn debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit() {
 #[tokio::test]
 async fn debt_sweep_deduplicates_repeated_identical_failures_in_task_registry_and_exposes_health()
  {
-    use crate::runtime_exec::task_registry::{ TASK_KIND_ROOM_REBUILD, TaskRegistry, TaskState, };
+    use crate::store_ops::task_registry::{ TASK_KIND_ROOM_REBUILD, TaskRegistry, TaskState, };
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let registry = TaskRegistry::default();
     let book = std::sync::Mutex::new(default_debt_sweep_book());
@@ -385,7 +385,7 @@ async fn debt_sweep_deduplicates_repeated_identical_failures_in_task_registry_an
 
 #[tokio::test]
 async fn debt_sweep_recovers_after_single_tick_panic_and_resets_in_flight() {
-    use crate::runtime_exec::task_registry::TaskRegistry;
+    use crate::store_ops::task_registry::TaskRegistry;
     let book = std::sync::Mutex::new(default_debt_sweep_book());
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let registry = TaskRegistry::default();
@@ -514,7 +514,7 @@ fn debt_sweep_guards_skip_when_paused_or_edge_recompute_in_flight() {
 
 #[tokio::test]
 async fn sweep_candidates_stops_early_when_rebuild_starts_mid_tick() {
-    use crate::runtime_exec::task_registry::TaskRegistry;
+    use crate::store_ops::task_registry::TaskRegistry;
     use std::sync::atomic::{AtomicBool, Ordering};
     let registry = TaskRegistry::default();
     let owed = vec![
@@ -564,7 +564,7 @@ async fn wait_for_debt_sweep_idle_waits_for_active_tick_lock() {
 
 #[tokio::test]
 async fn debt_sweep_prioritizes_parked_hits_and_continues_while_candidates_remain() {
-    use crate::runtime_exec::task_registry::TaskRegistry;
+    use crate::store_ops::task_registry::TaskRegistry;
     let registry = TaskRegistry::default();
     // dbnum 段与 `debt_sweep_skipped_in_flight_libraries_do_not_consume_tick_limit`（8884/8885/
     // 8890–8892）错开：两条测试并行跑时都会对库加 `try_lock_dbnum_task`，共用一个库号就会
@@ -667,7 +667,7 @@ fn debt_sweep_plans_targeted_from_parked_and_swaps_and_falls_back_on_broken_chai
 /// `scope: "targeted"`、重算根数与耗时，在任务表 `room_rebuild` 记 `scope: "dbnum_targeted"`。
 #[tokio::test]
 async fn debt_sweep_records_targeted_scope_roots_and_task_payload() {
-    use crate::runtime_exec::task_registry::{TASK_KIND_ROOM_REBUILD, TaskRegistry};
+    use crate::store_ops::task_registry::{TASK_KIND_ROOM_REBUILD, TaskRegistry};
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let registry = TaskRegistry::default();
     let owed = vec![(8910, "代号 g1 ≠ g2".to_string())];

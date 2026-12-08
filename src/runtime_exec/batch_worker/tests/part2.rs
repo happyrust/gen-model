@@ -522,7 +522,7 @@ fn the_finished_line_carries_window_and_wall_clock() {
 
 #[test]
 fn the_steps_line_lists_every_step_in_order() {
-    let step = |name: &str, ms: u64, ok: bool| crate::runtime_exec::task_registry::TaskStep {
+    let step = |name: &str, ms: u64, ok: bool| crate::store_ops::task_registry::TaskStep {
         name: name.to_string(),
         at: "2026-10-25T15:31:09+08:00".to_string(),
         ms,
@@ -1589,4 +1589,18 @@ fn applied_window_sync_bounds_normalizes_initial_load_and_rejects_empty() {
             Some("2026-12-07T18:01:00+08:00".into()),
         ))
     );
+}
+
+/// The dependency code (the CATA closure) reports through a sink that `e3d_direct::primitives`
+/// owns. Unregistered, the reports go nowhere and the stall clock of the task never restarts.
+#[test]
+fn the_data_task_scope_registers_the_dependency_progress_sink_first() {
+    let source = include_str!("../runner.rs");
+    let register = source
+        .find("register_dependency_progress_sink();")
+        .expect("run_one_batch registers the sink");
+    let scope = source.find("ACTIVE_DATA_TASK\n        .scope(").expect("the data task scope");
+    assert!(register < scope, "the sink is registered before the task scope is entered");
+    register_dependency_progress_sink();
+    assert!(crate::e3d_direct::primitives::dependency_progress_sink_registered());
 }

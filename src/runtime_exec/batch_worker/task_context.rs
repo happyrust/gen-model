@@ -19,7 +19,7 @@ use crate::runtime_exec::manual_update::{
     aggregate_manual_status, include_model_side_effect_failure, merge_unit_worklist,
 };
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
-use crate::runtime_exec::task_registry::{TaskRegistry, TaskState, TaskStep};
+use crate::store_ops::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::runtime_exec::tidb_manager::AiosDBManager;
 
 use super::{WorkerLiveGuard, ensure_batch_worker, execute_frozen_batch, isolate_panic, run_one_batch};
@@ -76,6 +76,18 @@ pub(crate) fn update_active_end_sesno(end_sesno: i32) {
 
 tokio::task_local! {
     pub(crate) static ACTIVE_DATA_TASK: ActiveDataTaskContext;
+}
+
+/// The dependency code below this layer reports through a sink that `e3d_direct::primitives`
+/// owns. A data task context exists only inside the scope `run_one_batch` enters, so the sink
+/// is registered right before that scope.
+pub(crate) fn register_dependency_progress_sink() {
+    crate::e3d_direct::primitives::register_dependency_progress_sink(
+        crate::e3d_direct::primitives::DependencyProgressSink {
+            progress: note_dependency_progress,
+            location: note_dependency_location,
+        },
+    );
 }
 
 /// CATA 依赖代码用的窄接口：一次调用代表真正完成了索引/闭包/解析/写入工作，

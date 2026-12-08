@@ -27,7 +27,7 @@ use crate::runtime_exec::manual_update::{
     aggregate_manual_status, include_model_side_effect_failure, merge_unit_worklist,
 };
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
-use crate::runtime_exec::task_registry::{TaskRegistry, TaskState, TaskStep};
+use crate::store_ops::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::runtime_exec::tidb_manager::AiosDBManager;
 
 mod task_context;

@@ -508,7 +508,7 @@ pub fn init_host_bridges() {
     crate::fast_model::rule_check::ensure_host_registered();
     crate::rvm_check::ensure_host_registered();
     crate::store_ops::dbnum_state::register_in_flight_probe(|dbnum| {
-        crate::runtime_exec::task_registry::TaskRegistry::global()
+        crate::store_ops::task_registry::TaskRegistry::global()
             .has_running_data_batch_for(dbnum)
     });
 }
@@ -780,7 +780,7 @@ pub fn prepare_process_bootstrap(
         crate::runtime_exec::increment_host::IncrementHost::from_runtime(
             &overrides,
             crate::sul_db_link::LinkHandle::process(),
-            crate::runtime_exec::task_registry::TaskRegistry::global(),
+            crate::store_ops::task_registry::TaskRegistry::global(),
         ),
     );
     print_store_mode_notices_once();
@@ -2393,7 +2393,7 @@ pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
         crate::runtime_exec::increment_host::IncrementHost::from_runtime(
             &Default::default(),
             crate::sul_db_link::LinkHandle::process(),
-            crate::runtime_exec::task_registry::TaskRegistry::global(),
+            crate::store_ops::task_registry::TaskRegistry::global(),
         ),
     );
     let base = ProcessBootstrap {

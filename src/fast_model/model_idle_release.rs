@@ -238,7 +238,7 @@ fn busy_now() -> bool {
     if gate.active > 0 || gate.waiting > 0 {
         return true;
     }
-    if crate::runtime_exec::task_registry::TaskRegistry::global().has_running_data_batch() {
+    if crate::store_ops::task_registry::TaskRegistry::global().has_running_data_batch() {
         return true;
     }
     let write_behind = crate::fast_model::model_write_behind::snapshot();

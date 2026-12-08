@@ -59,7 +59,7 @@ pub async fn model_history_generate(
     let selector =
         aios_database::fast_model::historical_model::parse_selector(req.sesno, req.time.as_deref())
             .map_err(historical_error)?;
-    let task_id = aios_database::runtime_exec::task_registry::TaskRegistry::new_task_id("model-history");
+    let task_id = aios_database::store_ops::task_registry::TaskRegistry::new_task_id("model-history");
     state.tasks.insert_running_model_history(
         &task_id,
         &state.identity.project,
@@ -85,18 +85,18 @@ pub async fn model_history_generate(
                 registry.set_units_done(&worker_id, 1);
                 registry.finish(
                     &worker_id,
-                    aios_database::runtime_exec::task_registry::TaskState::Succeeded,
+                    aios_database::store_ops::task_registry::TaskState::Succeeded,
                     serde_json::to_value(report).unwrap_or_else(|error| json!({"error": error.to_string()})),
                 );
             }
             Ok(Err(error)) => registry.finish(
                 &worker_id,
-                aios_database::runtime_exec::task_registry::TaskState::Failed,
+                aios_database::store_ops::task_registry::TaskState::Failed,
                 json!({"code": error.code, "message": error.message}),
             ),
             Err(_) => registry.finish(
                 &worker_id,
-                aios_database::runtime_exec::task_registry::TaskState::Failed,
+                aios_database::store_ops::task_registry::TaskState::Failed,
                 json!({"code": "GENERATION_CANCELLED", "message": "historical generation exceeded 300 seconds"}),
             ),
         }

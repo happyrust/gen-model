@@ -180,10 +180,7 @@ pub mod batch_worker;
 pub mod batch_failure_log;
 /// 库文件二进制 Hex 诊断（拍照排查用）。不跟着 http_api 走：失败落盘时要抓现场，console 构建也要。
 
-pub mod task_registry;
 
-/// 终态任务的落盘账本 + 进程内归档（`/api/v1/tasks` 重启后还翻得到历史，计划 2026-10-24 W5）。
-pub mod task_history_log;
 
 
 

@@ -176,7 +176,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "e3d_model_build_id": aios_database::build_info::E3D_MODEL_BUILD_ID,
             "e3d_io_build_id": aios_database::build_info::E3D_IO_BUILD_ID,
             "e3d_attlib_build_id": aios_database::build_info::E3D_ATTLIB_BUILD_ID,
-            "started_at": aios_database::runtime_exec::task_registry::process_started_at(),
+            "started_at": aios_database::store_ops::task_registry::process_started_at(),
             "capabilities": model_capabilities(),
             "queue_paused": state.increment.is_paused(),
             "startup_autorun": aios_database::options::startup_autorun(),
@@ -350,7 +350,7 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "e3d_model_build_id": aios_database::build_info::E3D_MODEL_BUILD_ID,
         "e3d_io_build_id": aios_database::build_info::E3D_IO_BUILD_ID,
         "e3d_attlib_build_id": aios_database::build_info::E3D_ATTLIB_BUILD_ID,
-        "started_at": aios_database::runtime_exec::task_registry::process_started_at(),
+        "started_at": aios_database::store_ops::task_registry::process_started_at(),
         "capabilities": model_capabilities(),
         "queue_paused": state.increment.is_paused(),
         // 冷启动开关（默认 true）与它此刻的姿态。「服务活着、队列有货、就是不动」

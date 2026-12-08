@@ -25,7 +25,7 @@ impl AiosDBManager {
             crate::runtime_exec::increment_host::IncrementHost::from_runtime(
                 &Default::default(),
                 crate::sul_db_link::LinkHandle::process(),
-                crate::runtime_exec::task_registry::TaskRegistry::global(),
+                crate::store_ops::task_registry::TaskRegistry::global(),
             ),
         );
         Self::init_form_config_with_increment(increment).await
@@ -190,7 +190,7 @@ impl AiosDBManager {
             crate::runtime_exec::increment_host::IncrementHost::from_runtime(
                 &Default::default(),
                 crate::sul_db_link::LinkHandle::process(),
-                crate::runtime_exec::task_registry::TaskRegistry::global(),
+                crate::store_ops::task_registry::TaskRegistry::global(),
             ),
         );
         Self::init_with_increment(db_option, increment).await

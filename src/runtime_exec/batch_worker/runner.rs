@@ -21,7 +21,7 @@ use crate::runtime_exec::manual_update::{
     aggregate_manual_status, include_model_side_effect_failure, merge_unit_worklist,
 };
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
-use crate::runtime_exec::task_registry::{TaskRegistry, TaskState, TaskStep};
+use crate::store_ops::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::runtime_exec::tidb_manager::AiosDBManager;
 
 use super::{
@@ -90,7 +90,7 @@ pub struct DataBatchTaskResult {
 /// 确保本进程有且只有一个队列消费者（幂等；重复调用是无操作）。
 pub fn ensure_batch_worker(mgr: Arc<AiosDBManager>) {
     // 锚定进程启动时刻（/health 的 started_at；ADR-011 §4「队列是重建的」）。
-    let _ = crate::runtime_exec::task_registry::process_started_at();
+    let _ = crate::store_ops::task_registry::process_started_at();
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     let mut newly_started = false;
     STARTED.get_or_init(|| {
@@ -470,7 +470,7 @@ pub(crate) async fn run_one_batch(
         Some(task_id.clone()),
         serde_json::json!({
             "task_id": task_id,
-            "kind": crate::runtime_exec::task_registry::TASK_KIND_DATA_BATCH,
+            "kind": crate::store_ops::task_registry::TASK_KIND_DATA_BATCH,
             "project": job.project,
             "dbnum": job.dbnum,
         }),
@@ -506,6 +506,7 @@ pub(crate) async fn run_one_batch(
             consumed_handoff_generation: None,
         }
     } else {
+        super::register_dependency_progress_sink();
         ACTIVE_DATA_TASK
         .scope(active_context, async {
             match refresh_candidate(&job).await {
