@@ -1882,3 +1882,23 @@ fn point_sets_follow_whole_root_commits_and_leave_with_the_root() {
     store.clear_dbnum(&RemovalAuthority::for_tests(), 7997);
     assert!(store.point_sets_of_root(ProjectionScope::Current, root).is_none());
 }
+
+/// 凭证只许删除入口发：`issue` 的调用在整个 `src/` 里只出现在 `runtime_exec/projection_removal.rs`。
+/// 凭证类型为了分层住在存储这边，编译器不再拦得住别处造它，这条守卫接手。
+#[test]
+fn only_the_removal_entry_issues_the_authority() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let needle = concat!("RemovalAuthority", "::issue(");
+    let mut callers = Vec::new();
+    for entry in walkdir::WalkDir::new(&src).into_iter().filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        if std::fs::read_to_string(path).expect("read source").contains(needle) {
+            callers.push(path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/"));
+        }
+    }
+    callers.sort();
+    assert_eq!(callers, ["runtime_exec/projection_removal.rs"]);
+}

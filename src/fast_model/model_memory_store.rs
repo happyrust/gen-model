@@ -16,9 +16,28 @@ use e3d_model::primitive_instance::PrimitiveMeshKey;
 use glam::DMat4;
 use serde::{Deserialize, Serialize};
 
-use crate::runtime_exec::projection_removal::RemovalAuthority;
 use crate::fast_model::e3d_mesh_store::LineKind;
 use crate::fast_model::e3d_model_service::ModelTarget;
+
+/// 删除方法（[`ModelMemoryStore::retire_roots`]、[`ModelMemoryStore::clear_dbnum`]）要的凭证。
+/// 凭证只许删除入口 `runtime_exec::projection_removal` 发：锁序、墓碑与「先发删除再退役」都在那里定。
+/// 类型住在存储这边是因为存储不能反过来认识上层；编译器因此拦不住别处调 [`RemovalAuthority::issue`]，
+/// 改由守卫 `only_the_removal_entry_issues_the_authority` 拦。
+#[derive(Debug)]
+pub(crate) struct RemovalAuthority(());
+
+impl RemovalAuthority {
+    /// 只给删除入口用，别处调会被上面那条守卫拦下。
+    pub(crate) fn issue() -> Self {
+        Self(())
+    }
+
+    /// 存储自己的单测直接调删除方法时用。
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self(())
+    }
+}
 
 /// 一条记录落在哪个投影域里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

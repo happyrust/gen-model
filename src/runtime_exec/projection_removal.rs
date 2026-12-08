@@ -12,7 +12,8 @@ use tokio::sync::OwnedMutexGuard;
 use crate::model_domain::generation_root::refno_to_e3d;
 use super::on_demand_model::try_generation_root;
 use crate::fast_model::model_memory_store::{
-    ModelMemoryStore, ProjectedGeometry, ProjectionCommit, ProjectionScope, packed_refno,
+    ModelMemoryStore, ProjectedGeometry, ProjectionCommit, ProjectionScope, RemovalAuthority,
+    packed_refno,
 };
 
 /// 删掉的投影要不要、往哪里留墓碑。留的都是同一份正文（`render_spooled_scope_deletion`，每个子树根一笔事务）；
@@ -51,19 +52,6 @@ pub(crate) struct Removal {
     pub report: RemovalReport,
     _generation_guards: Vec<OwnedMutexGuard<()>>,
     _root_guards: Vec<OwnedMutexGuard<()>>,
-}
-
-/// 存储的删除方法（[`ModelMemoryStore::retire_roots`]、[`ModelMemoryStore::clear_dbnum`]）要的凭证。字段私有，
-/// 只有本模块造得出来：入口之外调不动这两个方法。
-#[derive(Debug)]
-pub(crate) struct RemovalAuthority(());
-
-#[cfg(test)]
-impl RemovalAuthority {
-    /// 存储自己的单测直接调删除方法时用。
-    pub(crate) fn for_tests() -> Self {
-        Self(())
-    }
 }
 
 /// 删掉 `subtrees` 子树下已发布的产物：记录按祖先链取、隐式管身所在的分支一并重置；整根落在里面的根退役，
@@ -147,7 +135,7 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     drop(publish_probe);
     let retire_probe = crate::bench_probe::stage("remove.retire_roots");
     store.retire_roots(
-        &RemovalAuthority(()),
+        &RemovalAuthority::issue(),
         scope,
         &closure.removed_roots,
         &closure.outer_roots,
@@ -170,7 +158,7 @@ pub(crate) fn clear_dbnum(dbnum: u32, spool_tombstones: bool) -> anyhow::Result<
     if spool_tombstones {
         spool_dbnum_tombstones(store, dbnum)?;
     }
-    store.clear_dbnum(&RemovalAuthority(()), dbnum);
+    store.clear_dbnum(&RemovalAuthority::issue(), dbnum);
     Ok(())
 }
 
