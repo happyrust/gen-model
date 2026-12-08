@@ -64,15 +64,47 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.1.15"),
-    (CompFilter::Backend, "后端", "0.1.63"),
-    (CompFilter::Stack, "stack 入口", "0.5.6"),
+    (CompFilter::DeployDash, "监控面板", "0.1.16"),
+    (CompFilter::Backend, "后端", "0.1.64"),
+    (CompFilter::Stack, "stack 入口", "0.5.7"),
     (CompFilter::Frontend, "前端", "0.2.14"),
     (CompFilter::PlantUi, "plant-ui", "0.1.20"),
     (CompFilter::RsServer, "rs-server", "0.2.0"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-08-r24",
+        date: "2026-12-08",
+        headline: "切换属性语义至 attlib.dat、上游依赖全套升版及大工程启动超时与面板状态优化",
+        tag: "20261208-0.1.64-r24",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+                version: "0.1.16 (Web 0.3.8)",
+                items: &[
+                    "放宽升级空闲等待与代理执行超时，桌面端与网页端更新日志基线同步升级至 20261208-0.1.64-r24。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "后端 (aios-database / gen-model)",
+                version: "0.1.64",
+                items: &[
+                    "属性逻辑语义单一真源切换至 attlib.dat，全套同步依赖仓（aios_core 0.2.1、e3d-attlib 0.1.1、e3d-io 0.9.7、e3d-draft 0.1.1、e3d-model 0.1.42）并优化 project_meta。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+                version: "0.5.7",
+                items: &[
+                    "stack 入口版本号升至 0.5.7，放宽大工程启动与版本校验超时并对齐 aios-database 0.1.64 基线。",
+                ],
+            },
+        ],
+    },
     ChangelogRelease {
         id: "2026-12-07-r23",
         date: "2026-12-07",
@@ -542,8 +574,8 @@ mod tests {
         assert_eq!(LATEST_TARGETS.len(), 6);
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.63"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.6"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.64"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.7"));
     }
 
     #[test]
@@ -568,8 +600,8 @@ mod tests {
             }
         };
         driver.shutdown(false);
-        snap.stack_version = "0.5.6".to_string();
-        snap.backend_exe_note = "aios-database 0.1.63".to_string();
+        snap.stack_version = "0.5.7".to_string();
+        snap.backend_exe_note = "aios-database 0.1.64".to_string();
         for sv in &mut snap.services {
             match sv.svc {
                 Svc::Backend => sv.version.clear(),
@@ -582,8 +614,8 @@ mod tests {
             }
         }
 
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.6");
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.63");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.7");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.64");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::Frontend), "0.2.14");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::RsServer), "未启用");
 
