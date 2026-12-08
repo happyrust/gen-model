@@ -313,7 +313,7 @@ impl InMemoryCataLocator {
 
         // 步骤名先于读库换上（Spec 043 FR-040）：读库挂住时任务行停在这一步，而不是上一步。
         let manifest = dependency_manifest_snapshot();
-        crate::runtime_exec::batch_worker::note_dependency_progress(
+        crate::e3d_direct::primitives::note_dependency_progress(
             "dependency_index",
             None,
             None,
@@ -377,7 +377,7 @@ impl InMemoryCataLocator {
             .collect::<Vec<_>>();
 
         for (dbnum, entry) in &index_candidates {
-            crate::runtime_exec::batch_worker::note_dependency_location(
+            crate::e3d_direct::primitives::note_dependency_location(
                 "dependency_index",
                 Some(*dbnum),
                 Some(entry.path.display().to_string()),
@@ -395,7 +395,7 @@ impl InMemoryCataLocator {
             for ref0 in ref0s {
                 insert_ref0_affiliation(&mut ref0_to_dbnum, &mut ref0_conflicts, ref0, *dbnum);
             }
-            crate::runtime_exec::batch_worker::note_dependency_progress(
+            crate::e3d_direct::primitives::note_dependency_progress(
                 "dependency_index",
                 Some(*dbnum),
                 Some(entry.path.display().to_string()),
@@ -1502,7 +1502,7 @@ impl<'a, L: CataDbLocator> CataClosureResolver<'a, L> {
                 }
 
                 let file = self.locator.file_of(dbnum);
-                crate::runtime_exec::batch_worker::note_dependency_location(
+                crate::e3d_direct::primitives::note_dependency_location(
                     "dependency_closure",
                     Some(dbnum),
                     file.as_ref().map(|(_, path)| path.display().to_string()),
@@ -1640,7 +1640,7 @@ impl<'a, L: CataDbLocator> CataClosureResolver<'a, L> {
                     }
                 }
 
-                crate::runtime_exec::batch_worker::note_dependency_progress(
+                crate::e3d_direct::primitives::note_dependency_progress(
                     "dependency_closure",
                     Some(dbnum),
                     file.as_ref().map(|(_, path)| path.display().to_string()),
@@ -1785,7 +1785,7 @@ pub async fn ensure_cata_refnos_parsed(
     let seeds: BTreeSet<RefU64> = seeds.iter().copied().collect();
     let rows = crate::model_domain::cata_dependency::resolve_catalogue_rows_with(&locator, &seeds).await?;
     for (dbnum, elements) in &rows.by_dbnum {
-        crate::runtime_exec::batch_worker::note_dependency_location(
+        crate::e3d_direct::primitives::note_dependency_location(
             "dependency_write",
             Some(*dbnum),
             locator
@@ -1798,7 +1798,7 @@ pub async fn ensure_cata_refnos_parsed(
     // 3. 落库：目录行只有这一个出口（`Fresh` 命中即零成本；文件前移的先 Replace 刷新）。
     let report =
         crate::model_domain::cata_dependency::persist_resolved_rows(project, &rows, watch_policy).await?;
-    crate::runtime_exec::batch_worker::note_dependency_progress(
+    crate::e3d_direct::primitives::note_dependency_progress(
         "dependency_write",
         None,
         None,

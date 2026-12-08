@@ -342,9 +342,31 @@ static REGISTRY: OnceLock<TaskRegistry> = OnceLock::new();
 /// 在一个紧循环里逐个 dbnum 建行，整批都落在同一秒。放宽 `manual_db_nums` 后有
 static NEXT_TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// The answer to `e3d_direct::primitives::has_running_data_batch`: one library, or any.
+fn running_data_batch_probe(dbnum: Option<u32>) -> bool {
+    let registry = TaskRegistry::global();
+    match dbnum {
+        Some(dbnum) => registry.has_running_data_batch_for(dbnum),
+        None => registry.has_running_data_batch(),
+    }
+}
+
 impl TaskRegistry {
     /// 进程级单例：worker（feature 无关）与 web_service（`http_api` 门内）
-    pub fn global() -> &'static TaskRegistry { REGISTRY.get_or_init(TaskRegistry::default) }
+    pub fn global() -> &'static TaskRegistry {
+        REGISTRY.get_or_init(|| {
+            // The layers below ask whether a data batch is running and report dependency progress
+            // through probes they own; the host answers them from here on.
+            crate::e3d_direct::primitives::register_running_batch_probe(running_data_batch_probe);
+            crate::e3d_direct::primitives::register_dependency_progress_sink(
+                crate::e3d_direct::primitives::DependencyProgressSink {
+                    progress: crate::runtime_exec::batch_worker::note_dependency_progress,
+                    location: crate::runtime_exec::batch_worker::note_dependency_location,
+                },
+            );
+            TaskRegistry::default()
+        })
+    }
 
     /// 取表锁，并从中毒中恢复。
     fn entries(&self) -> MutexGuard<'_, IndexMap<String, TaskEntry>> {
@@ -1401,6 +1423,15 @@ mod tests {
     }
 
     /// `has_collecting_file_rounds()`，所以三种状态各自该答什么必须钉住。
+    /// The lower layers get their answers through probes the host registers when the global
+    /// registry is created. Unregistered, `has_running_data_batch` down there is always false.
+    #[test]
+    fn the_global_registry_registers_the_probes_of_the_lower_layers() {
+        let _ = TaskRegistry::global();
+        assert!(crate::e3d_direct::primitives::running_batch_probe_registered());
+        assert!(crate::e3d_direct::primitives::dependency_progress_sink_registered());
+    }
+
     #[test]
     fn only_a_running_data_batch_counts_as_a_publication_in_flight() {
         let registry = TaskRegistry::default();

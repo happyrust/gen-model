@@ -107,3 +107,44 @@ pub(crate) fn has_running_data_batch(dbnum: Option<u32>) -> bool {
         .map(|probe| probe(dbnum))
         .unwrap_or(false)
 }
+
+/// What the dependency code (the CATA closure) reports while it works. The host registers the
+/// sink; until then the notes go nowhere, as they do outside a data task.
+#[derive(Clone, Copy)]
+pub(crate) struct DependencyProgressSink {
+    /// Real work was done at `stage`: the stall clock of the running task restarts.
+    pub progress: fn(&str, Option<u32>, Option<String>, u64, u64, u64),
+    /// Only "who is being processed" changed.
+    pub location: fn(&str, Option<u32>, Option<String>, u64),
+}
+
+static DEPENDENCY_PROGRESS_SINK: OnceLock<DependencyProgressSink> = OnceLock::new();
+
+pub(crate) fn register_dependency_progress_sink(sink: DependencyProgressSink) {
+    let _ = DEPENDENCY_PROGRESS_SINK.set(sink);
+}
+
+#[cfg(test)]
+pub(crate) fn running_batch_probe_registered() -> bool { RUNNING_BATCH_PROBE.get().is_some() }
+
+#[cfg(test)]
+pub(crate) fn dependency_progress_sink_registered() -> bool { DEPENDENCY_PROGRESS_SINK.get().is_some() }
+
+pub(crate) fn note_dependency_progress(
+    stage: &str,
+    dbnum: Option<u32>,
+    path: Option<String>,
+    total: u64,
+    parsed: u64,
+    missing: u64,
+) {
+    if let Some(sink) = DEPENDENCY_PROGRESS_SINK.get() {
+        (sink.progress)(stage, dbnum, path, total, parsed, missing);
+    }
+}
+
+pub(crate) fn note_dependency_location(stage: &str, dbnum: Option<u32>, path: Option<String>, total: u64) {
+    if let Some(sink) = DEPENDENCY_PROGRESS_SINK.get() {
+        (sink.location)(stage, dbnum, path, total);
+    }
+}
