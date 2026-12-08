@@ -67,6 +67,8 @@
 
 拆解完成后，`src/data_interface` 目录删除，系统收敛为严格向下的有向无环分层结构。
 
+本节的图与表已按完工状态改写（2026-12-08）。开工前的版本在 `64cf76057` 及更早的提交里。各模块的实际归属见 4.7。
+
 ```mermaid
 flowchart TB
   SRV[crates/aios-server &amp; tools/aios-probes] --> RE
@@ -74,12 +76,12 @@ flowchart TB
   SRV --> ED
 
   subgraph ROOT[根包 aios-database 顶层深 modules]
-    RE[runtime_exec\n宿主·队列·任务账本·按需与初始化]
+    RE[runtime_exec\n宿主·队列·按需与初始化·整库清理·存储升级]
     RS[fast_model / 房间域\nroom_recompute + room_reverse + room_resident]
-    FM[fast_model\n几何生成与内存投影]
-    MD[model_domain\n影响判定·窗口选根·二级分组·交付只读]
-    SO[store_ops\nSurrealDB 事务·tree_idx·pe_hierarchy·fast_delete]
-    ED[e3d_direct\nDirectStore·DirectTree·CataClosure·MDB路由]
+    FM[fast_model\n几何生成与内存投影·窗口选根·覆盖对账]
+    MD[model_domain\n影响判定·更新计划·单元归并·二级分组·DirectTree·CataClosure]
+    SO[store_ops\nSurrealDB 事务·tree_idx·pe_hierarchy·任务账本·写车道]
+    ED[e3d_direct\nDirectStore·MDB路由·读透·基础原语与注册口]
   end
 
   RE --> RS
@@ -117,17 +119,19 @@ flowchart TB
 | 目标 **module** | 依赖分类 | 核心 **interface** 职责（对外收敛面） | 内部隐藏的 **implementation** 复杂性 |
 | --- | --- | --- | --- |
 | `aios-e3d-record`（扩展并入纯路由） | `in-process` | `refno_dbnum`、文件头、冻结源、`EleData`、文件注册表、`FileIdentity`、项目定位器 | 卷序列号文件身份、位解码、路径探测超时与缓存 |
-| `src/e3d_direct/`（或核心文件直读 crate + 根包适配） | `in-process` | `DirectStore`、`DirectTreeService`、`MdbRouteDirectory`、`CataClosureResolver`、`E3dCollector`、`ElementAttributes` | `e3d-io` 会话池、CATA LRU 闭包缓存、read-through 兜底队列、MDB 成员闭包 |
-| `src/store_ops/` | `local-substitutable` | `tree_idx` 子树/祖先查询、`pe_hierarchy` 读口、`element_batch`、`persist_writer`、`fast_delete`、`dbnum_state`、`window_landing` | 写入 lane 通道、写前状态标记回退、SurrealQL 分块限制、版本升级 |
-| `src/model_domain/` | `local-substitutable` | `generation_root`、`WindowRootPlan`、`ModelImpact`、`ModelReadRoute`、`ModelCoverage`、`group_membership`/`group_write`、`datacenter_delete_reader` | DCHC/PLCF/WNOEVT 字典表、`SCOSEL` 解析、刚体位移优化、正反向级联、内存账本退避 |
-| `src/fast_model/` 房间增量部分 | `local-substitutable` | `room_recompute`、`room_reverse`、`room_read_through` 与现行 `room_resident` 收拢一处 | 面板锚点失效判定、跨房双边重写、整库兜底重算 |
-| `src/runtime_exec/` | `ports & adapters` | `AiosDBManager`、`IncrementHost`、`TaskRegistry`、`ensure_batch_worker`、`manual_update`、`on_demand_model`、`dbnum_initialize`、`startup_reconcile` | 目录 watch 扫盘、任务队列派发、锁序控制（根锁到库锁）、崩溃恢复 |
+| `src/e3d_direct/` | `in-process` | `DirectStore`、`MdbRouteDirectory`、`E3dCollector`、`ElementAttributes`、读透、MDB 范围、`mirror_spool`、`pe_batch` 的宿主半边；`primitives` 放上层注册进来的进度汇报口、源令牌提供者和几个纯函数 | `e3d-io` 会话池、read-through 兜底队列、MDB 成员闭包 |
+| `src/store_ops/` | `local-substitutable` | `tree_idx`、`pe_hierarchy`、`element_batch`、`persist_writer`、`dbnum_state`、`sesno_range`、`read_via`、`relate_delete`、任务账本（`task_registry`、`task_history_log`）、写车道与并发配额（`model_write_lanes`、`concurrency`、`model_connection`） | 写入 lane 通道、写前状态标记回退、SurrealQL 分块限制 |
+| `src/model_domain/` | `local-substitutable` | `generation_root`、`ModelImpact`、`ModelReadRoute`、`model_update_plan`、`unit_rollup`、`rigid_motion`（判据与线格式）、正反向级联、`group_*`、`DirectTreeService`、`CataClosureResolver`、`model_concurrency`、`increment_tail` | DCHC/PLCF/WNOEVT 字典表、`SCOSEL` 解析、CATA LRU 闭包缓存、内存账本退避 |
+| `src/fast_model/` | `local-substitutable` | 几何生成与内存投影；窗口选根与覆盖对账（`window_root_plan`、`model_coverage`、`cross_db_handoff`、`name_keyed_ledger`、`model_source`）；`rigid_republish`；单元回执快照与变化清单；`batch_queue`（入队口的 trait，`IncrementHost` 实现）；房间域 `room_sync/` 与 `room_resident` | 投影存储、面板锚点失效判定、跨房双边重写、整库兜底重算 |
+| `src/runtime_exec/` | `ports & adapters` | `AiosDBManager`（`db_manager_host`）、`IncrementHost`、`ensure_batch_worker`、`manual_update`、`on_demand_model`、`dbnum_initialize`、`startup_reconcile`、`fast_delete`、`storage_upgrade`、`window_landing`、`dbnum_consistency`、`node_model_status`、`model_scope_regen`、`delete_helper`、`schema_install` | 目录 watch 扫盘、任务队列派发、锁序控制（根锁到库锁）、崩溃恢复 |
 
 ---
 
 ## 4. 118 个子模块与 8 个数据语料文件完整去向映射表
 
 经校验，下表覆盖 `e13a00fe` 中 `src/data_interface` 全部 118 个顶层 `.rs` 子模块与 8 个非 `.rs` 文件。
+
+4.1 到 4.6 是开工前的计划，原样保留。完工时有 23 个模块的层与计划不同，另有 3 处改名或合并，见 4.7。
 
 ### 4.1 Wave 0，删除或直接指向源 crate（8 模块 + 8 条 `pub use` + 1 语料）
 
@@ -196,6 +200,54 @@ flowchart TB
 | `startup_reconcile`、`generator_reconcile`、`model_concurrency`、`model_rebuild`、`model_refresh`、`model_dbnum_ensure`、`on_demand_model`、`projection_removal`、`window_repair`、`mesh_purge` | `src/runtime_exec/` | 模型启动对账、按需单根/整库生成与投影清理锁序控制（`mesh_purge` 由 `on_demand_model` 与外部调用共享） |
 | `tidb_manager`（结构体）、`db_model`、`db_tree`、`helper` | `src/runtime_exec/`（其中 `helper` 仅存级联删除与批删辅助，改名 `delete_helper`；`tidb_manager` 改名 `db_manager_host` 并合并 `db_model` 与 `db_tree` 上的 `impl AiosDBManager`） | 消除 `AiosDBManager` 跨 7 文件碎片化 `impl` |
 | `direct_window_replay_parity`、`issue10_direct_add_node`、`projection_removal_contract`、`table_parity`、`core3d_reference` | `tests/` 或各对应新模块 `#[cfg(test)]` 下 | `core3d_reference` 为参考测试模型，与 4 个纯测试模块一并移出生产目录 |
+
+### 4.7 完工时的实际归属（2026-12-08）
+
+归属只按一条判据定：一个模块落在它引用到的最高层，下层的生产代码不点上层的名字。按这条判据，下面这些模块没有落在 4.1 到 4.6 写的位置。
+
+| 模块 | 计划 | 实际 | 提交 |
+|---|---|---|---|
+| `direct_tree` | `e3d_direct` | `model_domain` | `b707de3cb` |
+| `cata_closure`、`cata_closure_cache`、`on_demand_db` | `e3d_direct` | `model_domain` | `5da5b83d7` |
+| `model_source` | `e3d_direct` | `fast_model` | `db18d2eca` |
+| `mirror_spool`、`pe_batch`（宿主半边） | `store_ops` | `e3d_direct` | `324d332c7` |
+| `fast_delete` | `store_ops` | `runtime_exec` | `cb13bbbc2` |
+| `storage_upgrade` | `store_ops` | `runtime_exec` | `0ef65143e` |
+| `dbnum_consistency`、`window_landing` | `store_ops` | `runtime_exec` | `627280ca8` |
+| `increment_tail`（宿主半边） | `store_ops` | `model_domain` | `3f6b03b84` |
+| `window_root_plan`、`model_coverage`、`cross_db_handoff` | `model_domain` | `fast_model` | `8d2d45de9` |
+| `name_keyed_ledger` | `model_domain` | `fast_model` | `3ff61fe0e` |
+| `task_change_list`、`unit_geometry_snapshot`、`datacenter_delete_reader` | `model_domain` | `fast_model` | `3970a719d` |
+| `model_scope_regen` | `model_domain` | `runtime_exec` | `9404430e6`，第 10 节的决定 |
+| `task_registry`、`task_history_log` | `runtime_exec` | `store_ops` | `e038376bb` |
+| `model_concurrency` | `runtime_exec` | `model_domain` | `52bbd9d60` |
+
+4.2 里那 5 个纯底层模块（`refno_route`、`project_locator`、`db_generation`、`dabacon_tag_summary`、`db_file_registry`）按建议进了 `crates/aios-e3d-record`。
+
+改名与合并，照 4.6 的写法做了：
+
+| 原模块 | 现在 | 提交 |
+|---|---|---|
+| `tidb_manager` 与 `db_model` | 合成 `runtime_exec::db_manager_host` | `bcacaf00c` |
+| `helper` | `runtime_exec::delete_helper` | `3c753f295` |
+| `direct_window_replay_parity`、`issue10_direct_add_node`、`projection_removal_contract`、`table_parity`、`core3d_reference` | 文件在 `src/runtime_exec/tests/`，只在测试构建里编译，模块路径与测试名不变 | `ee3a07106` |
+
+`candidate_probe` 留在 `runtime_exec`。4.1 写的是移入测试或删掉，但 `manual_update` 的生产代码在用它。
+
+拆的过程中新建的模块，计划里没有：
+
+| 模块 | 内容 | 来处 |
+|---|---|---|
+| `e3d_direct::primitives` | 上层在任务入口注册进来的进度汇报口与源令牌提供者，几个纯函数 | 新建 |
+| `store_ops::read_via`、`store_ops::commit_locks` | 读口的选择；数据提交串行锁与库号任务锁 | 从 `helper`、`batch_worker` 下沉 |
+| `store_ops::relate_delete` | 实例关系级联删与房间归属清理的语句 | 从 `helper` 下沉 |
+| `store_ops::model_connection`、`model_write_lanes`、`concurrency` | 模型面的连接、写车道、并发配额 | 后两个原在 `fast_model` |
+| `model_domain::unit_rollup` | 交付单元归并的内核，41 个条目 | 从 `manual_update/rollup.rs` 抽出 |
+| `model_domain::room_trigger` | 房间触发的纯判据 | 新建 |
+| `fast_model::batch_queue` | 入队口的 trait，`IncrementHost` 实现它 | 新建 |
+| `fast_model::rigid_republish` | 刚体前移里碰投影记录的两个函数 | 从 `rigid_motion` 上移 |
+| `runtime_exec::schema_install` | 生产 schema 的安装口 | 从 `table_parity` 拆出 |
+| `runtime_exec::node_model_status` | 节点模型状态与生成预检 | 原在 `fast_model` |
 
 ---
 
@@ -385,6 +437,8 @@ Wave 6 收尾后，以下全部检查必须一次性通过才算完工。
 
 ## 12. 层间引用清理的执行记录与下一步计划（2026-12-08）
 
+本节末尾的计划已经做完，结果在第 13 节。下面是当时的记录，原样保留。
+
 结论：目录拆解做完了，分层还没闭合。层间向上引用从 169 处降到 30 处，`e3d_direct` 已经没有向上引用。分支头 `e038376bb`。
 
 ### 第 8 节门槛的状态（在 `e038376bb` 上实测）
@@ -473,3 +527,65 @@ Wave 6 收尾后，以下全部检查必须一次性通过才算完工。
 - A5 搬动 948 行，源码文字护栏可能钉着 `rollup.rs` 里的片段，要跟着改。
 - A3 新增一个注册式提供者。注册点与测试照进度汇报口的做法来，不再出现漏注册。
 - 每次换层都会改 `aios-server`、`aios-probes`、`aios-py` 里的路径，靠三个包的编译检查兜住。按目录清单扫描的检查（`check-production-no-legacy.ps1`）要跟着改清单，`41d87af78` 补过一次。
+
+---
+
+## 13. 完工记录（2026-12-08）
+
+结论：拆解做完了，分层闭合了。层间向上引用从 169 处降到 0，五层没有一层在环上。库单测第一次全绿。门槛在代码头 `83650c62d` 上跑，它之后只有文档提交。
+
+### 第 8 节门槛（在 `83650c62d` 上实测）
+
+| 门槛 | 状态 | 依据 |
+|---|---|---|
+| 8.1 目录与引用清零 | 达到 | `src/data_interface` 不存在。`src/ crates/ tests/ tools/ scripts/` 里 14 处提及全在 `tests/fixtures` 的历史补丁与说明里，代码与脚本里 0 处 |
+| 8.2 层间无环 | 达到 | 向上引用 0 处，环上的层为空，`fast_model -> runtime_exec` 0 处，`PdmsDataInterface` 0 处 |
+| 8.3 仓库机械守卫 | 达到，有一处要说明 | `check_repo_invariants.py` 退出码 0（4349 个文件）。`--check-features` 按生成平台（`--features-target aarch64-apple-darwin`）退出码 0，差异 0 条；在本机 Windows 上不带参数退出码 1，见下文 |
+| 8.4 编译 | 达到 | `forge check --lib --tests` 退出码 0；`-p aios-server -p aios-probes -p aios-py` 退出码 0 |
+| 8.5 测试 | 达到 | `forge test --lib` 退出码 0：2817 过、0 失败、3 忽略。集成测试 5 个文件 64 条全过。`legacy_pdms_io_guard`、`legacy_parse_pdms_db_guard`、`sys_metadata_has_no_bootstrap_of_its_own` 共 7 条在库单测里，全过 |
+
+门槛之外：`check-production-no-legacy.ps1` 通过；Python 套件 60 条通过（跳过 1 条）；`forge check --examples` 只有 `mbd_object_respond` 不过，与主线相同。
+
+**8.3 的说明。** `--check-features` 用 `cargo tree` 按宿主平台解特性，而 `aios-workspace-hack` 是在 macOS 上生成的。同一棵树按三个平台各跑一次：`aarch64-apple-darwin` 0 条差异，`x86_64-unknown-linux-gnu` 1 条（`mio`），Windows 宿主 26 条，特殊包差异都是 0。`refactor` 头（`e13a00fe1`）在 Windows 上同样是 26 条，不是这条分支带来的。`b00064470` 给两个脚本加了指定平台的参数，不带参数时行为不变。复测：`python scripts/check_repo_invariants.py --check-features --features-target aarch64-apple-darwin`。
+
+**8.2 的复测。** 口径已经进仓库：`python scripts/check_repo_invariants.py` 现在会检查层的方向（`e26345e8e`）。两条规则：下层的生产代码不写 `crate::<上层>::`；也不写一个自己引用了上层的根级模块。第二条在加进去的当时抓到一处：`fast_model::spatial_rooms` 经 `crate::query_service` 间接依赖 `runtime_exec`，`fdf0bef88` 修掉。这条检查在 Windows CI 的守卫步骤里会跑。
+
+### 第 12 节之后做了什么（`64cf76057` 之后 21 个代码提交）
+
+| 阶段 | 提交 | 内容 | 向上引用 |
+|---|---|---|---:|
+| A1 | `bfa186a7a` | `node_model_status` 换到 runtime_exec | 30 → 27 |
+| A2 | `627280ca8` | `dbnum_consistency`、`window_landing` 换到 runtime_exec | 27 → 20 |
+| A3 | `3f6b03b84` | 源令牌改由任务入口注册的提供者给；`increment_tail` 换到 model_domain | 20 → 17 |
+| A4 | `3e2c2baf3` | 写车道、并发配额、开连接的函数下沉到 store_ops | 17 → 14 |
+| A5 | `02ce026c3` | 归并内核 41 个条目抽成 `model_domain::unit_rollup` | 14 → 9 |
+| A6 | `7d25b989e`、`8416af2c9`、`3970a719d` | `LineageStep` 下沉；刚体前移的记录半边上移；三个模块换到 fast_model | 9 → 3 |
+| A7 | `c0178d1d0`、`a5f4755ac` | 删除语句下沉到 `store_ops::relate_delete`；删除凭证的类型挪到存储模块 | 3 → 0 |
+| 护栏 | `663e5bc06`、`a7a5d4717` | 36 处源码护栏把 `unit_rollup.rs` 加进所读的文本；按目录清单扫描的检查补 4 个文件 | |
+| B | `bcacaf00c`、`3c753f295`、`ee3a07106` | 管理器的定义与构造合成 `db_manager_host`；`helper` 改名 `delete_helper`；5 个测试模块移到 `runtime_exec/tests/`，拆出 `schema_install` | |
+| C | `23bb0870e`、`2fcdb13e7`、`b00064470` | 读取集合镜像跟上 e3d-model；快照头的计数；特性检查可指定平台 | |
+| 门槛外的收口 | `fdf0bef88`、`e26345e8e`、`83650c62d` | 房间对齐判据挪回 fast_model；层方向检查进守卫脚本；6 个配置文件注释里的旧路径 | |
+
+文档：第 3 节的图与表改写，新增 4.7（实际归属）与 `docs/adr/README.md`（133 个旧路径的去向，由 git 改名记录生成）。
+
+### 与第 12 节计划的出入
+
+| 项 | 计划 | 实际 | 原因 |
+|---|---|---|---|
+| A4 | 开连接的那一处改成传入 | 开连接的函数下沉成 `store_ops::model_connection`，读连接池与写车道共用 | 函数只读配置和连库，没有上层依赖；传入要改两条调用链的签名 |
+| A6 | `owner_chain_t` 下沉 | `task_change_list` 整个换到 fast_model，`owner_chain_t` 不动 | 模块图试算没有新增向上引用；`owner_chain_t` 的位置有源码护栏钉着 |
+| A7 | 只有删除入口能造删除凭证 | 还是只有它能造，但保证的方式变了：原来靠私有字段（编译期），现在靠护栏 `only_the_removal_entry_issues_the_authority`（测试期） | 同一个 crate 里可见性限定不到上层的某一个模块 |
+| B1 | `impl AiosDBManager` 最多 2 个文件 | 4 个：定义与构造（`db_manager_host`）、扫盘（`increment_manager`）、手动更新（`manual_update`）、按需模型（`on_demand_model`） | 后三个各是一个子系统，分别 3646、2953、929 行，都用到管理器的状态。收成 2 个文件，要么出一个 7500 行的文件，要么把 65 个方法改成带 `&AiosDBManager` 参数的自由函数，耦合不变。四个文件都在最上层，计划要消掉的跨层散落已经没有了 |
+| B2 | 5 个模块移到 `tests/` 或 `#[cfg(test)]` | 移到 `src/runtime_exec/tests/`。`table_parity` 里的 `init_schema_on` 拆成生产模块 `schema_install` | 探针 `initialize_ams_dbnums` 在用这个函数；它们用到 crate 内部接口，进不了顶层 `tests/` |
+| C1 | 并入 #408 的修复分支 | 没有并。修的是另一处 | #408 的 11 个名字 `refactor` 上已经有了。护栏红的原因是 e3d-model `37944b5`（2026-12-06）去掉了 `DBNO`、`PROJ`，这边的镜像没有跟。第 11、12 节把它记成 #408 是记错了 |
+| C3 | 示例 `mbd_object_respond` 删或修 | 没有动 | 不在门槛里；它用的 `web_service` 与 `axum` 依赖早已不在 |
+| D2 | `.github/context-cold.md` 的旧路径 | 没有动 | 它是 SigMap 生成的文件，上次生成在 2026-09-19（8.49.2）。本机装的是 8.77.1，重生成会改写所有生成的上下文文件，不只是路径。要不要重生成由人定 |
+| Q3 | 新建 `GLOSSARY.md` | 没有建，只建了 `docs/adr/README.md` | 五层的职责已经写在第 3 节，层的方向由守卫脚本检查；`CONTEXT.md` 里的 `refno_route` 路径早已改过 |
+
+### 风险与后续
+
+- 删除凭证从编译期保证退到了测试期保证。护栏扫的是整个 `src/`，删掉这条测试就没有保证了。
+- 层方向检查按 `crate::<层>::` 的字面路径认。分组导入（`use crate::{a, b}`）、`super::super::` 与根级的函数再导出它看不到。完工时扫过前两种写法，向上的是 0 处。
+- `tidb_manager`、`helper`、`db_model` 这三个模块名没有了，还没合入的分支改到它们会冲突。
+- e3d-model 的读取集合再变，镜像护栏会再红。这是它的用处。这次改了三处：`generation_read_set.json`、条数断言、快照头。
+- `aios-workspace-hack` 在 Linux 上差 1 条、Windows 上差 26 条，只影响编译缓存的命中，不影响行为。要三个平台都是 0，生成脚本得按平台分段写依赖，这次没做。
