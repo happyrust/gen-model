@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use aios_core::shape::pdms_shape::PlantMesh;
 use anyhow::{Context, bail};
 use e3d_io::refno::RefNo;
-use e3d_model::elmodl::GeometryId;
-use e3d_model::primitive_instance::PrimitiveMeshKey;
+use e3d_model::elmodl::{GeneratedElement, GeometryId};
+use e3d_model::primitive_instance::{PrimitiveMeshKey, canonical_primitive_mesh};
+use e3d_model::transform::dmat4_to_affine4x3;
 use sha2::{Digest, Sha256};
 
 const BAKED_MESH_DOMAIN: &[u8] = b"e3d-model/baked-mesh/v2\0";
@@ -65,7 +66,7 @@ pub struct E3dPersistReport {
 
 impl E3dPersistReport {
     /// 把一根的粗网格账并进来。`known_skipped`（此前判过不值得）与 `skipped`（这次判的）对报表
-    pub(crate) fn note_lod1(&mut self, bake: crate::fast_model::mesh_lod1::Lod1Bake) {
+    pub(crate) fn note_lod1(&mut self, bake: crate::fast_model::model_types::Lod1Bake) {
         self.lod1_written += bake.written;
         self.lod1_reused += bake.reused;
         self.lod1_skipped += bake.skipped + bake.known_skipped;
@@ -508,6 +509,51 @@ fn repair_lines_file(path: &Path, expected_bytes: &[u8], mismatch: &anyhow::Erro
     verify_lines_file(path, expected_bytes)
         .with_context(|| format!("{} 重写后校验失败", path.display()))?;
     Ok(MeshWrite::Repaired)
+}
+
+pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantMesh, String)> {
+    match element.primitive_instance.as_ref() {
+        Some(instance) => {
+            let canonical = canonical_primitive_mesh(instance.key)?;
+            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*canonical);
+            let mesh_id = canonical_mesh_id(instance.key, &mesh);
+            Ok((mesh, mesh_id))
+        }
+        None => {
+            let mesh = local_generated_mesh(element);
+            let mesh_id = baked_mesh_id(&mesh);
+            Ok((mesh, mesh_id))
+        }
+    }
+}
+
+pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
+    let inverse_world = element.world.inverse();
+    let mut mesh = element.parts.as_deref().map_or_else(
+        || {
+            let local = element.solid.transform(&dmat4_to_affine4x3(inverse_world));
+            crate::fast_model::manifold_csg::manifold_to_plant_mesh(&local)
+        },
+        |parts| {
+            crate::fast_model::manifold_csg::manifolds_to_transformed_plant_mesh(
+                parts,
+                inverse_world,
+            )
+        },
+    );
+    // Catalogue parts are evaluated in world coordinates and localized here.
+    for vertex in &mut mesh.vertices {
+        if vertex.x.abs() < 1e-10 {
+            vertex.x = 0.0;
+        }
+        if vertex.y.abs() < 1e-10 {
+            vertex.y = 0.0;
+        }
+        if vertex.z.abs() < 1e-10 {
+            vertex.z = 0.0;
+        }
+    }
+    crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(mesh)
 }
 
 #[cfg(test)]

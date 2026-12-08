@@ -13,11 +13,11 @@ use e3d_io::refno::RefNo;
 use serde::Serialize;
 use tokio::time::Instant;
 
-use super::e3d_model_service::ModelTarget;
 use super::model_db_adapter::{
     ExactAckCandidate, PersistFailureKind, PersistTarget, PersistedRows, RootPersistFailure,
-    persist_roots_batched_unacked,
+    persist_dbnum, persist_roots_batched_unacked,
 };
+use super::model_types::{ModelTarget, PersistMedium};
 use super::room_edge_recompute::frozen_room_calculator;
 use super::model_memory_store::{
     ModelMemoryStore, OverlayRejected, ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
@@ -1091,6 +1091,61 @@ fn upsert_pending(
 
 fn retry_delay(attempts: u32) -> Duration {
     Duration::from_secs(1u64 << attempts.min(5))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DurableFlush {
+    pub medium: PersistMedium,
+    pub roots: usize,
+    pub waited: Duration,
+}
+
+pub async fn wait_until_model_rows_are_durable(
+    dbnum: u32,
+    timeout: Duration,
+) -> anyhow::Result<DurableFlush> {
+    let started = Instant::now();
+    let medium = PersistTarget::process().medium();
+    if !crate::options::store_mode().is_durable() {
+        let rows = persist_dbnum(dbnum).await?;
+        return Ok(DurableFlush {
+            medium,
+            roots: rows.commits,
+            waited: started.elapsed(),
+        });
+    }
+    let roots = pending_roots(dbnum);
+    let outcome = await_roots_durable(
+        dbnum,
+        &roots,
+        FlushBudget {
+            max_attempts_per_root: u32::MAX,
+            deadline: timeout,
+        },
+    )
+    .await;
+    if !outcome.blocked.is_empty() {
+        anyhow::bail!(
+            "dbnum {dbnum} 有 {} 根被 write-behind 判死：{}",
+            outcome.blocked.len(),
+            outcome
+                .blocked
+                .iter()
+                .map(|(root, error)| format!("{root} {error}"))
+                .collect::<Vec<_>>()
+                .join("；")
+        );
+    }
+    anyhow::ensure!(
+        outcome.exhausted.is_empty(),
+        "等 dbnum {dbnum} 的模型行落库超过 {timeout:?}，还剩 {} 根",
+        outcome.exhausted.len()
+    );
+    Ok(DurableFlush {
+        medium,
+        roots: roots.len(),
+        waited: started.elapsed(),
+    })
 }
 
 #[cfg(test)]

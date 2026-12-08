@@ -2162,7 +2162,7 @@ fn find_pane_ancestor_in_index_distinguishes_pane_descendants_from_equi_and_hand
 
     let e3d = |id: u32| refno_to_e3d(r(id));
     let k = |id: u32| (e3d(id).word0, e3d(id).word1);
-    let idx = crate::fast_model::e3d_model_service::SourceIndex {
+    let idx = crate::fast_model::source_inputs::SourceIndex {
         dbnum: 8000,
         db_type: "DESI".into(),
         roots: Vec::new(),

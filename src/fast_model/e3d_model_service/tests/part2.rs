@@ -1887,10 +1887,17 @@ fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
     ];
 
     let report = service
-        .republish_roots_by_rigid_motion_on(&store, 7997, 42, &units, |commits| {
-            store.commit(ProjectionScope::Current, commits);
-            Ok(())
-        })
+        .republish_roots_by_rigid_motion_on(
+            &store,
+            7997,
+            42,
+            &units,
+            &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
+            |commits| {
+                store.commit(ProjectionScope::Current, commits);
+                Ok(())
+            },
+        )
         .expect("republish_roots_by_rigid_motion_on");
 
     assert_eq!(report.completed, vec![solid_root.to_string()]);
@@ -2042,11 +2049,19 @@ fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
         }],
     };
     let hydrated_report = service
-        .republish_roots_by_rigid_motion_on(&store, 7997, 42, &[hydrated_unit], |commits| {
-            store.commit(ProjectionScope::Current, commits);
-            Ok(())
-        })
+        .republish_roots_by_rigid_motion_on(
+            &store,
+            7997,
+            42,
+            &[hydrated_unit],
+            &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
+            |commits| {
+                store.commit(ProjectionScope::Current, commits);
+                Ok(())
+            },
+        )
         .expect("hydrated partial rigid motion check");
+
     assert!(hydrated_report.completed.is_empty());
     assert_eq!(hydrated_report.fallbacks.len(), 1);
     assert_eq!(hydrated_report.fallbacks[0].0, hydrated_root.to_string());
@@ -2061,6 +2076,7 @@ fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
             source_start_sesno: 41,
             no_model_only: false,
         }],
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| {
             Ok(UnitDelta {
                 line_removals: vec!["cl_box_300".into()],
@@ -2090,6 +2106,7 @@ fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
             source_start_sesno: 41,
             no_model_only: true,
         }],
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| Ok(UnitDelta::default()),
         |commits| {
             store.commit(ProjectionScope::Current, commits);

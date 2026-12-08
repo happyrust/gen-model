@@ -26,7 +26,7 @@ use crate::e3d_direct::e3d_collector::open_pinned_set;
 use crate::model_domain::generation_root::{
     SubtreeElement, refno_from_e3d, subtree_element_from_set,
 };
-use crate::fast_model::e3d_model_service::SourceIndex;
+use crate::fast_model::source_inputs::SourceIndex;
 use crate::fast_model::room_model::{RoomPanelMap, room_panel_map_from_groups};
 
 /// 房间层级口径：默认按项目在编译期选定，也可通过 `DbOption.toml` 或运行期 `PUT /api/v1/rooms/rule` 覆盖。
@@ -673,7 +673,7 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
                 .map(crate::e3d_direct::mdb_membership::install)
             })?;
     let missing_design = membership.missing_design_files();
-    let (pins, _) = crate::fast_model::e3d_model_service::current_mdb_sources()?;
+    let (pins, _) = crate::fast_model::source_inputs::current_mdb_sources()?;
     let desi_pins: Vec<_> = pins
         .into_iter()
         .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
@@ -922,7 +922,7 @@ pub async fn load_room_groups_from_files(
                     let dbnum = miss.dbnum;
                     let sesno = miss.sesno;
                     let index =
-                        crate::fast_model::e3d_model_service::scan_index_cached(
+                        crate::fast_model::source_inputs::scan_index_cached(
                             &file,
                             Some(sesno),
                         )

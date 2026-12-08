@@ -233,7 +233,8 @@ fn compute_error(
     unit: e3d_io::refno::RefNo,
     sesno: u32,
 ) -> RealtimeError {
-    use crate::fast_model::e3d_model_service::{RealtimeComputeError, SnapshotSourceError};
+    use crate::fast_model::e3d_model_service::RealtimeComputeError;
+    use crate::fast_model::source_inputs::SnapshotSourceError;
     match error {
         RealtimeComputeError::Stopped { stop, .. } => match stop {
             e3d_model::pipeline::Stop::Cancelled => RealtimeError::cancelled(),

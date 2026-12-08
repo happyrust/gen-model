@@ -532,6 +532,20 @@ pub fn metadata_only_tier_with_uda<'a>(
     any.then(|| tier.unwrap_or(NoModelTier::CacheStamp))
 }
 
+pub(crate) fn element_diff_metadata_tier_with_uda(
+    diff: &e3d_model::element_diff::ElementDiff,
+    uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
+) -> Option<NoModelTier> {
+    if diff.type_changed.is_some()
+        || diff.owner_changed.is_some()
+        || diff.members.is_some()
+        || diff.opaque
+    {
+        return None;
+    }
+    metadata_only_tier_with_uda(diff.attributes.iter().map(String::as_str), uda_catalog)
+}
+
 /// 属性是否命中「已知会影响模型」的分类——除 `DataOnly` 与 `Unknown` 之外的一切。
 pub fn attribute_affects_model(raw_name: &str) -> bool {
     !matches!(

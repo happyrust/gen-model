@@ -717,7 +717,7 @@ struct ReleaseGenerationInput(u32);
 impl Drop for ReleaseGenerationInput {
     fn drop(&mut self) {
         let dbnum = self.0;
-        let forgotten = crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
+        let forgotten = crate::fast_model::source_inputs::forget_generation_input(dbnum);
         log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
     }
 }

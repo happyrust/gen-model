@@ -253,7 +253,7 @@ fn commit_bytes() -> usize {
 fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRelease {
     let started = Instant::now();
     let commit_before = commit_bytes();
-    let inputs = crate::fast_model::e3d_model_service::forget_all_generation_inputs();
+    let inputs = crate::fast_model::source_inputs::forget_all_generation_inputs();
     let overlay_roots_evicted = if overlay_roots > 0 && crate::options::store_mode().is_durable() {
         crate::fast_model::model_memory_store::ModelMemoryStore::global()
             .enforce_root_limit(overlay_roots, crate::options::room_membership())

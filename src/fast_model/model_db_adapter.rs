@@ -42,7 +42,7 @@ use surrealdb::sql::{
 use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::model_domain::generation_root::refno_from_e3d;
 use crate::fast_model::e3d_mesh_store::geometry_record_id;
-use crate::fast_model::e3d_model_service::{f32_values, geometry_source_refno, transform_value};
+use crate::fast_model::model_types::{f32_values, geometry_source_refno, parse_refno, transform_value};
 use crate::fast_model::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope, RootReceipt, packed_refno,
 };
@@ -208,73 +208,6 @@ pub async fn persist_dbnum(dbnum: u32) -> anyhow::Result<PersistedRows> {
     // 整库重写完了才轮到旧命名空间：这一刻它才真的悬空。自带两道守卫（这个库扫过没有、
     sweep_legacy_prefixes(target).await?;
     Ok(total)
-}
-
-/// [`wait_until_model_rows_are_durable`] 的结局。
-#[derive(Debug, Clone, Copy)]
-pub struct DurableFlush {
-    pub medium: PersistMedium,
-    /// 持久介质：开始等的时候还有几根没落。内存介质：本函数自己落了几根。
-    pub roots: usize,
-    pub waited: Duration,
-}
-
-/// 一次性工具的收尾：等这个库的模型行**真的**落进库。
-/// 生产任务不用它——任务在收尾前用 [`model_write_behind::await_roots_durable`] 等**自己那批根**
-/// [`persist_dbnum`]：那是第二个写者，跟后台 worker 抢同一批行，热库上实测会撞
-/// `read or write conflict` 把整笔推掉。
-/// write-behind（那里没有「后来会落」这回事），所以这一档由本函数补一次 [`persist_dbnum`]
-/// 被判死（`Blocked`）的根不会自己好；等到没有一根还能往前走才收工，报出来的是完整名单。
-/// 重试次数不设上限——工具等的是「落完」，期限只有 `timeout` 一道。
-/// [`model_write_behind::await_roots_durable`]: crate::fast_model::model_write_behind::await_roots_durable
-pub async fn wait_until_model_rows_are_durable(
-    dbnum: u32,
-    timeout: Duration,
-) -> anyhow::Result<DurableFlush> {
-    use crate::fast_model::model_write_behind::{FlushBudget, await_roots_durable, pending_roots};
-
-    let started = Instant::now();
-    let medium = PersistTarget::process().medium;
-    if !crate::options::store_mode().is_durable() {
-        let rows = persist_dbnum(dbnum).await?;
-        return Ok(DurableFlush {
-            medium,
-            roots: rows.commits,
-            waited: started.elapsed(),
-        });
-    }
-    let roots = pending_roots(dbnum);
-    let outcome = await_roots_durable(
-        dbnum,
-        &roots,
-        FlushBudget {
-            max_attempts_per_root: u32::MAX,
-            deadline: timeout,
-        },
-    )
-    .await;
-    if !outcome.blocked.is_empty() {
-        anyhow::bail!(
-            "dbnum {dbnum} 有 {} 根被 write-behind 判死：{}",
-            outcome.blocked.len(),
-            outcome
-                .blocked
-                .iter()
-                .map(|(root, error)| format!("{root} {error}"))
-                .collect::<Vec<_>>()
-                .join("；")
-        );
-    }
-    anyhow::ensure!(
-        outcome.exhausted.is_empty(),
-        "等 dbnum {dbnum} 的模型行落库超过 {timeout:?}，还剩 {} 根",
-        outcome.exhausted.len()
-    );
-    Ok(DurableFlush {
-        medium,
-        roots: roots.len(),
-        waited: started.elapsed(),
-    })
 }
 
 /// [`persist_root`] 的可注入形态：落库目标与存储都由调用方给。一根一笔事务。
@@ -647,7 +580,7 @@ async fn slice_sources_on(
     keys.extend(response.take::<Vec<String>>(1)?);
     let mut sources = BTreeSet::new();
     for key in keys {
-        let refno = crate::fast_model::e3d_model_service::parse_refno(&key)
+        let refno = parse_refno(&key)
             .with_context(|| format!("model slice source {key}"))?;
         sources.insert(refno_from_e3d(refno));
     }

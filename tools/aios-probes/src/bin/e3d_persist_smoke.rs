@@ -186,10 +186,12 @@ async fn main() -> anyhow::Result<()> {
         return batched_persist(dbnum).await;
     }
 
-    let flushed =
-        model_db_adapter::wait_until_model_rows_are_durable(dbnum, Duration::from_secs(1800))
-            .await
-            .with_context(|| format!("落库 {dbnum}"))?;
+    let flushed = aios_database::fast_model::model_write_behind::wait_until_model_rows_are_durable(
+        dbnum,
+        Duration::from_secs(1800),
+    )
+    .await
+    .with_context(|| format!("落库 {dbnum}"))?;
     let persisted_at = started.elapsed();
 
     // 这个「用时」是**生成收尾之后还要等的那一截**，不是落库总耗时：持久介质上
@@ -819,10 +821,12 @@ async fn directed(dbnum: u32, root: &str) -> anyhow::Result<()> {
         report.upserted, report.removed, report.failed, generated_at,
     );
 
-    let flushed =
-        model_db_adapter::wait_until_model_rows_are_durable(dbnum, Duration::from_secs(1800))
-            .await
-            .with_context(|| format!("落库根 {root}"))?;
+    let flushed = aios_database::fast_model::model_write_behind::wait_until_model_rows_are_durable(
+        dbnum,
+        Duration::from_secs(1800),
+    )
+    .await
+    .with_context(|| format!("落库根 {root}"))?;
     println!("PERSIST 介质={:?} 根={} 收尾用时={:?}", flushed.medium, flushed.roots, started.elapsed() - generated_at);
     Ok(())
 }

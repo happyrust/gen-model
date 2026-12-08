@@ -420,7 +420,7 @@ mod tests {
     /// 只有几何行与 `spatial_epoch`，一个 `LET $mt` 都没有。
     #[test]
     fn a_model_target_never_reaches_the_transaction_text() {
-        use crate::fast_model::e3d_model_service::{ModelFileTarget, ModelTarget};
+        use crate::fast_model::model_types::{ModelFileTarget, ModelTarget};
         let target = ModelTarget {
             project: "AMS".into(),
             design: ModelFileTarget {

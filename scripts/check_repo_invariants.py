@@ -578,6 +578,18 @@ def check_sealed_seams() -> None:
             REPO_ROOT / "src/model_domain/cata_closure/mod.rs",
             ("PrecomputedFingerprintsGuard",),
         ),
+        (
+            REPO_ROOT / "src/fast_model/durable_root_hydrate.rs",
+            ("HydrateGuard", "thread_local!"),
+        ),
+        (
+            REPO_ROOT / "src/fast_model/e3d_model_service.rs",
+            (
+                "pub(crate) use window_plan::*",
+                "pub(crate) use input_cache::*",
+                "pub(crate) use delta_publish::*",
+            ),
+        ),
     )
     for fp, needles in guards:
         if not fp.is_file():
@@ -587,6 +599,40 @@ def check_sealed_seams() -> None:
         for needle in needles:
             if needle in text:
                 fail(f"{fp.relative_to(REPO_ROOT)} re-exposed forbidden bypass `{needle}`")
+
+
+def check_fast_model_seams() -> None:
+    """Prevent reintroducing e3d_model_service cycles or bypassed seams inside fast_model."""
+    _, adj = _layer_submodule_edges("fast_model")
+    for mod in (
+        "durable_root_hydrate",
+        "e3d_mesh_store",
+        "line_rows",
+        "mesh_lod1",
+        "model_db_adapter",
+        "model_idle_release",
+        "model_record_reader",
+        "model_source",
+        "model_write_behind",
+        "room_model",
+        "root_set_cache",
+        "source_inputs",
+    ):
+        if "e3d_model_service" in adj.get(mod, set()):
+            fail(f"fast_model::{mod} must not depend on e3d_model_service")
+    for mod in ("source_inputs", "root_set_cache"):
+        disallowed = sorted(
+            adj.get(mod, set())
+            & {"e3d_model_service", "model_source", "model_idle_release", "window_root_plan"}
+        )
+        if disallowed:
+            fail(f"fast_model::{mod} must stay lower-level and avoid {', '.join(disallowed)}")
+    if "model_write_behind" in adj.get("model_db_adapter", set()):
+        fail("fast_model::model_db_adapter must not depend on model_write_behind")
+    if "mesh_lod1" in adj.get("e3d_mesh_store", set()):
+        fail("fast_model::e3d_mesh_store must not depend on mesh_lod1")
+    if "window_root_plan" in adj.get("e3d_model_service", set()):
+        fail("fast_model::e3d_model_service must not depend on window_root_plan")
 
 
 def main() -> int:
@@ -612,6 +658,7 @@ def main() -> int:
     check_runtime_exec_dag()
     check_memory_store_leaf()
     check_sealed_seams()
+    check_fast_model_seams()
 
     if args.check_features:
         res = subprocess.run(

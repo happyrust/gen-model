@@ -428,7 +428,7 @@ async fn reconcile_catalogue_group(
         stale_catalogue_dbnums(&recorded, |dbnum| latest.get(&dbnum).copied().flatten());
     if !stale.is_empty() {
         let evicted =
-            crate::fast_model::e3d_model_service::forget_generation_inputs_for_catalogues(&stale);
+            crate::fast_model::source_inputs::forget_generation_inputs_for_catalogues(&stale);
         if evicted > 0 {
             println!(
                 "目录版本核对：目录库 {:?} 已前移，主动释放 {} 份引用旧目录会话的生成输入缓存",
@@ -1309,7 +1309,7 @@ fn run_catalogue_cascade(
     use crate::model_domain::reverse_reference::{
         SourceDb, expand_reverse_cascade, resolve_root_from_set,
     };
-    let (pins, _) = crate::fast_model::e3d_model_service::current_mdb_sources()?;
+    let (pins, _) = crate::fast_model::source_inputs::current_mdb_sources()?;
     let sources: Vec<SourceDb> = pins
         .into_iter()
         .filter(|pin| {

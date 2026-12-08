@@ -1288,7 +1288,7 @@ impl AiosDBManager {
             return HashMap::new();
         }
         let pins = match tokio::task::spawn_blocking(
-            crate::fast_model::e3d_model_service::current_mdb_sources,
+            crate::fast_model::source_inputs::current_mdb_sources,
         )
         .await
         {

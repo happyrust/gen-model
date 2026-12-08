@@ -67,58 +67,73 @@ mod unit_publish_cascade_target_tests;
 mod window_plan;
 mod input_cache;
 mod delta_publish;
-pub use window_plan::{ModelFileTarget, ModelTarget, RigidMotionReport, RigidMotionUnit, UnitDelta, UnitPublishReport, UnitPublishUnit};
-pub use input_cache::{GenerationInputCacheLimits, GenerationInputFootprint, forget_all_cached_db_handles, generation_input_cache_footprint, generation_input_cache_limits, historical_input_stats};
-pub use delta_publish::{BakedElement, BakedLineEntry, BakedSnapshot, apply_geometry_delta, parse_refno};
-#[allow(unused_imports)]
-pub(crate) use window_plan::*;
-#[allow(unused_imports)]
-pub(crate) use input_cache::*;
-#[allow(unused_imports)]
-pub(crate) use delta_publish::*;
 
-/// One database's element index at a pinned session: its top-level elements
-#[derive(Debug, Clone)]
-pub(crate) struct SourceIndex {
-    /// 文件自报的库号（描述符 `db_mark`）——扫的是哪个库由文件说了算，不由调用方转述。
-    pub(crate) dbnum: u32,
-    /// 文件自报的库类型（描述符 `db_type_name`）——给按文件重建 `DbSet` 的并行路径选模板。
-    pub(crate) db_type: String,
-    pub(crate) roots: Vec<RefNo>,
-    /// Shared, never mutated after the scan: one in-memory batch holds as many
-    /// `GeneratedSnapshot`s as it has roots, and each used to carry its own copy
-    /// of this whole-database table.
-    pub(crate) owners: Arc<BTreeMap<(u32, u32), RefNo>>,
-    /// refno → (page_no, offset_words)。E3D 是 append-log：元素一改内容索引就指向新记录，
-    /// 所以位置就是逐元素的版本戳（`e3d-io` 的 `SessionDiff` 正是按索引位置差分的）。
-    /// 面板工件的内容签名用它——跨会话推进时未变的子树位置全同 → 命中，变了的 → 失效。
-    pub(crate) locations: Arc<BTreeMap<(u32, u32), (u32, u32)>>,
-    /// refno → 存储名词的 db1 哈希。房间收组用它挑 FRMW/SBFR 候选——全文件逐元素读
-    pub(crate) noun_hashes: Arc<HashMap<(u32, u32), u32>>,
-}
+pub use crate::fast_model::model_types::{ModelFileTarget, ModelTarget, parse_refno};
+pub use crate::fast_model::source_inputs::{
+    GenerationInputCacheLimits, GenerationInputFootprint, SnapshotSourceError,
+    forget_all_cached_db_handles, generation_input_cache_footprint,
+    generation_input_cache_limits, historical_input_stats,
+};
+pub use window_plan::{
+    RigidMotionReport, RigidMotionUnit, UnitDelta, UnitPublishReport, UnitPublishUnit,
+};
+pub use delta_publish::{BakedElement, BakedLineEntry, BakedSnapshot, apply_geometry_delta};
 
-/// Typed failures of [`E3dModelService::generate_snapshot_source`] that a caller
-/// must be able to distinguish without parsing message text.  Everything else
-/// that path returns is a plain `anyhow` error meaning "geometry could not be
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SnapshotSourceError {
-    /// The session's element index has no entry for the requested root: at that
-    /// session the refno simply did not exist (yet, or any more).
-    RootNotInSession { root: RefNo, dbnum: u32, sesno: u32 },
-}
+pub(crate) use crate::fast_model::source_inputs::{
+    DependencySessions, GenerationInput, MdbMemberDbnums, PeerSessions, ProjectDbFile,
+    ProjectDbFiles, SourceIndex, build_base_mdb_sources_from_membership,
+    current_mdb_source_inventory, db_generation_lock, empty_peer_sessions, lock_db_generation,
+    run_blocking, scan_index, select_dependency_file, shadowed_header_pool,
+    try_lock_db_generation,
+};
+pub(crate) use delta_publish::{
+    HistoricalProjectionCancelled, IncompleteRoot, apply_geometry_delta_on, bake_snapshot,
+    cached_root_commit, cached_root_target_matches, ensure_not_older_than_persisted,
+    incomplete_root_policy, increment_failure_count, model_file_identity_digest,
+    persisted_session_newer_than, project_baked_lines, project_geometry_delta,
+    project_historical_records, republish_roots_by_unit_delta_on, summarize_geometry_incidents,
+    whole_root_removals,
+};
+pub(crate) use input_cache::{generation_input, historical_input};
+pub(crate) use window_plan::{
+    CachedWindowInputs, RepublishNamed, RootPublication, UnitDeltaProducer,
+    insert_window_plan_sets, plain_file_path, republish_specs, rigid_motion_mesh_bounds,
+    rigid_motion_target_at, window_plan_sets,
+};
+use crate::fast_model::model_memory_store::manifest_hash;
+use crate::fast_model::source_inputs::PanelSignatureIndex;
 
-impl std::fmt::Display for SnapshotSourceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::RootNotInSession { root, dbnum, sesno } => write!(
-                f,
-                "refno {root} is not in the element index of dbnum {dbnum} at session {sesno}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for SnapshotSourceError {}
+#[cfg(test)]
+use crate::fast_model::e3d_mesh_store::local_generated_mesh;
+#[cfg(test)]
+use crate::fast_model::model_types::{f32_value, f32_values};
+#[cfg(test)]
+use delta_publish::{
+    HistoricalProjection, bake_element, bake_elements, bake_lines, baked_room_input,
+    partial_delta_may_empty_the_root, persisted_world_transform, session_not_stale,
+};
+#[cfg(test)]
+use input_cache::{
+    dependency_sessions_match_current, generation_input_identity, peer_sessions_match_current,
+};
+#[cfg(test)]
+use crate::fast_model::source_inputs::{
+    DbnumLru, PANEL_SIGNATURE_MAX_SUBTREE, PANEL_SIGNATURE_SCHEME, SHADOWED_HEADER_CACHE,
+    current_mdb_sources, dependency_sessions_reference_any, forget_all_generation_inputs,
+    forget_generation_input, forget_generation_inputs_for_catalogues,
+    forget_generation_inputs_for_peer_db, historical_input_cache, lookup_current_cached,
+    mdb_member_dbnums, merge_shadowed_project_files, panel_deps_digest, panel_signature_input,
+    project_db_key, read_shadowed_header_cached_with_hit, read_shadowed_headers_parallel,
+    scan_index_cached,
+};
+#[cfg(test)]
+use window_plan::{
+    RootPlanSets, RootSubplan, WINDOW_PLAN_CACHE, WindowPlanCache, WindowPlanKey, WindowPlanSets,
+    cached_window_plan_sets, describe_target_difference, noun_affects_point_sets,
+    removals_trace_back_to_the_plan, restrict_plan_to_root, rigid_motion_mesh_to_world,
+    root_touched_only_by_no_model_candidates, same_file_path, same_file_target,
+    same_target_outside_the_design_window, subplan_touches_point_sets, tube_segment_completeness,
+};
 
 /// [`E3dModelService::realtime_compute_source`] 没有产出快照的两种结局。
 #[derive(Debug)]
@@ -163,52 +178,6 @@ pub struct GeneratedSnapshot {
     pub point_sets: Vec<e3d_model::MemberPointSet>,
     /// 3D 记号线框（`REFGLN`/`REFGAR`/`AID*`/`TRNCUR`/`SNOD`/`RNODE`/`CNODE`/纯 `LINE` 目录件/无规格中心线）。
     pub marks: Vec<e3d_model::pipeline::MarkLines>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProjectDbFile {
-    pub(crate) db_type: String,
-    pub(crate) project: String,
-    pub(crate) path: PathBuf,
-}
-
-pub(crate) type ProjectDbFiles = Arc<HashMap<(String, u32), ProjectDbFile>>;
-pub(crate) type DependencySessions = Arc<std::sync::Mutex<BTreeMap<(u32, u32), u32>>>;
-pub(crate) type PeerSessions = Arc<BTreeMap<u32, u32>>;
-
-pub(crate) fn empty_peer_sessions() -> PeerSessions {
-    Arc::new(BTreeMap::new())
-}
-/// 当前 MDB 的成员库号全集（[`mdb_member_dbnums`]）。`None` = 说不出全集，一律按不知道处理。
-pub(crate) type MdbMemberDbnums = Option<Arc<BTreeSet<u32>>>;
-
-pub(crate) fn project_db_key(project: &str, dbnum: u32) -> (String, u32) {
-    (project.trim().to_ascii_lowercase(), dbnum)
-}
-
-/// Pick a dependency in the target design database's project when that project
-/// has a same-type copy of the selected MDB database. Foreign DESI files carry
-/// project-relative catalogue references: ACP 7015, for example, needs ACP
-/// CATA 7000 even though `/ALL` also declares AMS CATA 7000.
-pub(crate) fn select_dependency_file(
-    locator: &InMemoryCataLocator,
-    project_files: &ProjectDbFiles,
-    preferred_project: Option<&str>,
-    dbnum: u32,
-) -> Option<ProjectDbFile> {
-    let selected_type = locator.db_type_of(dbnum)?;
-    if let Some(candidate) = preferred_project
-        .and_then(|project| project_files.get(&project_db_key(project, dbnum)))
-        .filter(|candidate| candidate.db_type.eq_ignore_ascii_case(&selected_type))
-    {
-        return Some(candidate.clone());
-    }
-    let (project, path) = locator.file_of(dbnum)?;
-    Some(ProjectDbFile {
-        db_type: selected_type,
-        project,
-        path,
-    })
 }
 
 /// A source-session-pinned batch of generated roots.  Generation fills this
@@ -1309,13 +1278,13 @@ impl E3dModelService {
 
     /// 持久介质下，把本窗口里内存投影还不完整的根从库上读回来，挂到当前线程。
     /// 读穿 / mem 不武装，执行体保持原来的 `projection incomplete`。
-    pub(crate) async fn arm_durable_hydrate(
+    pub(crate) async fn prepare_durable_hydrate(
         mesh_dir: &Path,
         units: &[impl RepublishNamed],
         _target_sesno: u32,
-    ) -> Option<crate::fast_model::durable_root_hydrate::HydrateGuard> {
+    ) -> crate::fast_model::durable_root_hydrate::HydratedBatch {
         if !crate::fast_model::durable_root_hydrate::enabled() {
-            return None;
+            return crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed();
         }
         let store = ModelMemoryStore::global();
         let mut wanted = Vec::new();
@@ -1329,14 +1298,9 @@ impl E3dModelService {
             wanted.push(root);
         }
         let images = crate::fast_model::durable_root_hydrate::load_for_republish(&wanted).await;
-        Some(crate::fast_model::durable_root_hydrate::HydrateGuard::arm(
-            images,
-        ))
+        crate::fast_model::durable_root_hydrate::HydratedBatch::armed(images)
     }
 
-    /// 刚体前移执行体（ADR-066 B6）的**存储半边**：把「只动摆放」的根从整根重算改成「投影记录左乘
-    /// 记录与前移到 T 的回执提交进投影，等调用方登记后由 `publish_completed_file_round` 统一刷 durable。
-    /// 一个 `Δ` 覆盖不了，回退整根重算。于是下一窗 `generation_root_cache_current` 看到的就是一根
     pub(crate) async fn republish_roots_by_rigid_motion(
         &self,
         dbnum: u32,
@@ -1345,14 +1309,15 @@ impl E3dModelService {
     ) -> anyhow::Result<RigidMotionReport> {
         let _generation_guard = db_generation_lock(dbnum).lock_owned().await;
         ensure_not_older_than_persisted(dbnum, target_sesno).await?;
-        let _hydrate =
-            Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
+        let mut hydrate =
+            Self::prepare_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
         run_blocking(|| {
             self.republish_roots_by_rigid_motion_on(
                 ModelMemoryStore::global(),
                 dbnum,
                 target_sesno,
                 units,
+                &mut hydrate,
                 |commits| {
                     super::model_write_behind::publish(commits)?;
                     Ok(())
@@ -1370,6 +1335,7 @@ impl E3dModelService {
         dbnum: u32,
         target_sesno: u32,
         units: &[RigidMotionUnit],
+        hydrate: &mut crate::fast_model::durable_root_hydrate::HydratedBatch,
         mut publish: impl FnMut(Vec<ProjectionCommit>) -> anyhow::Result<()>,
     ) -> anyhow::Result<RigidMotionReport> {
         let mesh_dir = self.mesh_dir.as_path();
@@ -1377,7 +1343,7 @@ impl E3dModelService {
         // 目录会话表整轮共用（与单元级 `produce` 用窗口的 `dependency_sessions` 同形）：
         let dependency_sessions: DependencySessions =
             Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-        crate::fast_model::durable_root_hydrate::install_armed(
+        hydrate.install_into(
             store,
             mesh_dir,
             &republish_specs(
@@ -1410,7 +1376,7 @@ impl E3dModelService {
             if !store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
                 report.fallbacks.push((
                     root_refno.clone(),
-                    crate::fast_model::durable_root_hydrate::incomplete_reason(root),
+                    hydrate.incomplete_reason(root),
                 ));
                 continue;
             }
@@ -1541,14 +1507,15 @@ impl E3dModelService {
     ) -> anyhow::Result<UnitPublishReport> {
         let _generation_guard = db_generation_lock(dbnum).lock_owned().await;
         ensure_not_older_than_persisted(dbnum, target_sesno).await?;
-        let _hydrate =
-            Self::arm_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
+        let mut hydrate =
+            Self::prepare_durable_hydrate(self.mesh_dir.as_path(), units, target_sesno).await;
         run_blocking(|| {
             republish_roots_by_unit_delta_on(
                 ModelMemoryStore::global(),
                 self.mesh_dir.as_path(),
                 target_sesno,
                 units,
+                &mut hydrate,
                 produce,
                 |commits| {
                     super::model_write_behind::publish(commits)?;
@@ -1684,7 +1651,7 @@ impl E3dModelService {
         )?;
         // init 枚举出的根集顺手写进窗口规划的根集缓存——首个数据窗 `roots_S` 直接命中，
         // 不再为这个库冷枚举一遍（键：文件+sesno+口径+索引形状，同一份输入才命中）。
-        crate::fast_model::window_root_plan::remember_root_set(
+        crate::fast_model::root_set_cache::remember_root_set(
             dbnum,
             std::path::Path::new(&pin.file),
             source_sesno,
@@ -2725,240 +2692,6 @@ pub(crate) fn current_uda_catalog() -> Option<Arc<e3d_io::uda_catalog::UdaCatalo
     }
 }
 
-/// 当前 MDB 的成员库号全集，给 [`E3dDbResolver`] 判断「引用指到的库在不在 MDB 里」。
-/// 成员 = CURD 声明的库——**有没有绑到文件都算**，声明了没文件是部署问题，不是「不在 MDB 里」——加上已收下的
-/// 补充成员（ADR-095），再加上 `extra_element_dbnums` 配置里写的每一个号：写了却没收下（没文件、类型不对）
-/// `None` = 说不出全集：声明里有条目没能落成成员（[`mdb_membership::MdbMembership::declaration_complete`]），
-pub(crate) fn mdb_member_dbnums(
-    membership: &mdb_membership::MdbMembership,
-    configured_extras: &[u32],
-) -> MdbMemberDbnums {
-    membership.declaration_complete().then(|| {
-        Arc::new(
-            membership
-                .model_databases()
-                .map(|db| db.dbnum)
-                .chain(configured_extras.iter().copied())
-                .collect(),
-        )
-    })
-}
-
-pub(crate) static SHADOWED_HEADER_CACHE: once_cell::sync::Lazy<
-    dashmap::DashMap<
-        PathBuf,
-        (
-            u64,
-            Option<std::time::SystemTime>,
-            Option<aios_e3d_record::db_file_header::DbFileHeader>,
-        ),
-    >,
-> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
-
-pub(crate) fn shadowed_header_pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::env::var("AIOS_REMOTE_IO_PERMITS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(16)
-            .clamp(1, 32);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|index| format!("shadowed-hdr-{index}"))
-            .build()
-            .expect("build shadowed header thread pool")
-    })
-}
-
-pub(crate) fn read_shadowed_header_cached_with_hit(
-    shadowed: &Path,
-) -> (
-    Option<aios_e3d_record::db_file_header::DbFileHeader>,
-    bool,
-) {
-    let Ok(meta) = std::fs::metadata(shadowed) else {
-        SHADOWED_HEADER_CACHE.remove(shadowed);
-        return (None, false);
-    };
-    let len = meta.len();
-    let modified = meta.modified().ok();
-    if let Some(hit) = SHADOWED_HEADER_CACHE.get(shadowed)
-        && hit.0 == len
-        && hit.1 == modified
-    {
-        return (hit.2.clone(), true);
-    }
-    let header = aios_e3d_record::db_file_header::DbFileHeader::read(shadowed).ok();
-    SHADOWED_HEADER_CACHE.insert(shadowed.to_path_buf(), (len, modified, header.clone()));
-    (header, false)
-}
-
-pub(crate) fn read_shadowed_headers_parallel(
-    paths: &[PathBuf],
-) -> HashMap<PathBuf, Option<aios_e3d_record::db_file_header::DbFileHeader>> {
-    if paths.is_empty() {
-        return HashMap::new();
-    }
-    use rayon::prelude::*;
-    shadowed_header_pool().install(|| {
-        paths
-            .par_iter()
-            .map(|path| (path.clone(), read_shadowed_header_cached_with_hit(path).0))
-            .collect()
-    })
-}
-
-pub(crate) fn build_base_mdb_sources_from_membership(
-    option: &aios_core::options::DbOption,
-) -> anyhow::Result<(
-    Vec<DbPin>,
-    HashMap<u32, (String, String, PathBuf)>,
-    HashMap<(String, u32), ProjectDbFile>,
-    MdbMemberDbnums,
-    Arc<mdb_membership::MdbMembership>,
-)> {
-    let project = option.project_name.clone();
-    let mdb = option.mdb_name.clone();
-    let membership = mdb_membership::get(&project, &mdb)
-        .map(Ok)
-        .unwrap_or_else(|| {
-            mdb_membership::resolve(option, &project, &mdb).map(std::sync::Arc::new)
-        })?;
-    // 成员清单与下面的文件清单出自同一份 membership：两边不会一个新一个旧。
-    let mdb_dbnums = mdb_member_dbnums(&membership, &crate::options::extra_element_dbnums());
-    if mdb_dbnums.is_none() {
-        log::warn!(
-            "MDB {mdb} 的声明没读全（有条目没能落成成员），分不出哪些库号不在 MDB 里：\
-             模型生成里引用到解析不出的库照旧一律报错"
-        );
-    }
-    let mut files = HashMap::new();
-    let mut project_files = HashMap::new();
-    let mut pins = Vec::new();
-    // 补充成员（ADR-095）与 CURD 声明同一口径进模型面：解根、钉文件、开库都认它。
-    for item in membership.model_databases() {
-        let Some(path) = item.path.clone() else {
-            continue;
-        };
-        let Some(db_type) = styp_name(item.styp) else {
-            continue;
-        };
-        let source_project = item.project.clone().unwrap_or_else(|| project.clone());
-        project_files
-            .entry(project_db_key(&source_project, item.dbnum))
-            .or_insert_with(|| ProjectDbFile {
-                db_type: db_type.to_string(),
-                project: source_project.clone(),
-                path: path.clone(),
-            });
-        files.insert(
-            item.dbnum,
-            (db_type.to_string(), source_project, path.clone()),
-        );
-        pins.push(DbPin {
-            dbnum: item.dbnum as i32,
-            db_type: db_type.to_string(),
-            file: path,
-            sesno: None,
-        });
-    }
-    Ok((pins, files, project_files, mdb_dbnums, membership))
-}
-
-pub(crate) fn build_base_mdb_sources(
-    option: &aios_core::options::DbOption,
-) -> anyhow::Result<(
-    Vec<DbPin>,
-    HashMap<u32, (String, String, PathBuf)>,
-    HashMap<(String, u32), ProjectDbFile>,
-    MdbMemberDbnums,
-    Arc<mdb_membership::MdbMembership>,
-)> {
-    let watch_dirs = crate::e3d_direct::mdb_closure::latest_for(option).watch_dir_plan();
-    crate::e3d_direct::project_paths::record_watch_dir_owners(&watch_dirs);
-    build_base_mdb_sources_from_membership(option)
-}
-
-pub(crate) fn merge_shadowed_project_files(
-    project_files: &mut HashMap<(String, u32), ProjectDbFile>,
-    membership: &mdb_membership::MdbMembership,
-    shadowed_headers: &HashMap<
-        PathBuf,
-        Option<aios_e3d_record::db_file_header::DbFileHeader>,
-    >,
-    mut project_of: impl FnMut(&Path) -> Option<String>,
-) {
-    for item in membership.model_databases() {
-        if item.path.is_none() {
-            continue;
-        }
-        let Some(db_type) = styp_name(item.styp) else {
-            continue;
-        };
-        for shadowed in &item.shadowed {
-            let Some(Some(header)) = shadowed_headers.get(shadowed) else {
-                continue;
-            };
-            if header.dbnum != item.dbnum as i32 || !header.db_type.eq_ignore_ascii_case(db_type) {
-                continue;
-            }
-            let Some(shadowed_project) = project_of(shadowed) else {
-                continue;
-            };
-            project_files
-                .entry(project_db_key(&shadowed_project, item.dbnum))
-                .or_insert_with(|| ProjectDbFile {
-                    db_type: header.db_type.clone(),
-                    project: shadowed_project,
-                    path: shadowed.clone(),
-                });
-        }
-    }
-}
-
-pub(crate) fn current_mdb_source_inventory() -> anyhow::Result<(
-    Vec<DbPin>,
-    InMemoryCataLocator,
-    ProjectDbFiles,
-    MdbMemberDbnums,
-)> {
-    let option = aios_core::get_db_option();
-    // 与下面成员清单的 `get()` 同一口径：拿最近一次权威解析（startup / SYST 刷新 /
-    let watch_dirs = crate::e3d_direct::mdb_closure::latest_for(option).watch_dir_plan();
-    crate::e3d_direct::project_paths::record_watch_dir_owners(&watch_dirs);
-    let (pins, files, mut project_files, mdb_dbnums, membership) =
-        build_base_mdb_sources_from_membership(option)?;
-
-    let mut seen_shadowed = std::collections::HashSet::new();
-    let unique_shadowed: Vec<PathBuf> = membership
-        .model_databases()
-        .filter(|item| item.path.is_some() && styp_name(item.styp).is_some())
-        .flat_map(|item| item.shadowed.iter())
-        .filter(|path| seen_shadowed.insert((*path).clone()))
-        .cloned()
-        .collect();
-    let shadowed_headers = read_shadowed_headers_parallel(&unique_shadowed);
-    merge_shadowed_project_files(
-        &mut project_files,
-        &membership,
-        &shadowed_headers,
-        crate::e3d_direct::project_paths::project_of_path,
-    );
-
-    Ok((
-        pins,
-        InMemoryCataLocator::from_parts(HashMap::new(), files),
-        Arc::new(project_files),
-        mdb_dbnums,
-    ))
-}
-
-pub(crate) fn current_mdb_sources() -> anyhow::Result<(Vec<DbPin>, InMemoryCataLocator)> {
-    let (pins, files, _, _, _) = build_base_mdb_sources(aios_core::get_db_option())?;
-    Ok((pins, InMemoryCataLocator::from_parts(HashMap::new(), files)))
-}
-
 /// [`E3dModelService::design_sources`] 的纯核：MDB 的设计成员，各带生成此刻读的会话
 /// （`session` 即 `source_session`：钉住的照钉、没钉的问文件最新）；问不出的交 `None`，不中断。
 pub(crate) fn design_members(
@@ -3049,20 +2782,6 @@ impl CatalogueFileChoice {
     /// MDB 声明的那份。
     pub(crate) fn declared(&self, dbnum: u32) -> Option<PathBuf> {
         self.locator.file_of(dbnum).map(|(_, path)| path)
-    }
-}
-
-pub(crate) fn styp_name(value: i64) -> Option<&'static str> {
-    match value {
-        1 => Some("DESI"),
-        2 => Some("CATA"),
-        4 => Some("PROP"),
-        6 => Some("ISOD"),
-        7 => Some("PADD"),
-        8 => Some("DICT"),
-        9 => Some("ENGI"),
-        14 => Some("SCHE"),
-        _ => None,
     }
 }
 

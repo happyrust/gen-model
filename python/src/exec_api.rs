@@ -2018,7 +2018,7 @@ pub fn wait_durable(py: Python<'_>, dbnum: u32, timeout_secs: f64) -> PyResult<P
                     "timeout_secs 必须为正有限数，收到 {timeout_secs}"
                 );
                 let flush =
-                    aios_database::fast_model::model_db_adapter::wait_until_model_rows_are_durable(
+                    aios_database::fast_model::model_write_behind::wait_until_model_rows_are_durable(
                         dbnum,
                         Duration::from_secs_f64(timeout_secs),
                     )

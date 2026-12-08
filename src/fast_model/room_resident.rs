@@ -1435,7 +1435,7 @@ where
             continue;
         };
         let target_hash = target_hash_of(&source, token)?;
-        let deps_digest = crate::fast_model::e3d_model_service::panel_deps_digest(
+        let deps_digest = crate::fast_model::source_inputs::panel_deps_digest(
             dep_tokens,
             dict_identities,
             dbnum,
@@ -1448,7 +1448,7 @@ where
         use rayon::prelude::*;
         let panels_parsed: Vec<_> = panels
             .iter()
-            .map(|panel| crate::fast_model::e3d_model_service::parse_refno(&panel.to_string()))
+            .map(|panel| crate::fast_model::model_types::parse_refno(&panel.to_string()))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let version_pass_started = Instant::now();
         // 全部重新生成（Spec 036）：版本键与内容签名键两次查找都不做，在册面板全部待生成；生成之后
@@ -1482,12 +1482,12 @@ where
         // 内容签名二查：版本键全失效时（文件代数变了但面板子树可能一个位置没动）再按
         if reads_cache && !missing_parsed.is_empty() {
             let sig_started = Instant::now();
-            if let Ok(index) = crate::fast_model::e3d_model_service::scan_index_cached(
+            if let Ok(index) = crate::fast_model::source_inputs::scan_index_cached(
                 source.path(),
                 Some(source.target_sesno()),
             ) {
                 let signature_index =
-                    crate::fast_model::e3d_model_service::PanelSignatureIndex::from_index(&index);
+                    crate::fast_model::source_inputs::PanelSignatureIndex::from_index(&index);
                 println!(
                     "[ams-phase] phase=room_preload_sig_index dbnum={dbnum} elapsed_ms={}",
                     sig_started.elapsed().as_millis()
@@ -1499,7 +1499,7 @@ where
                         let hit = signature_index
                             .subtree_with_signature(root)
                             .map(|(_subtree, sig)| {
-                                crate::fast_model::e3d_model_service::panel_signature_input(
+                                crate::fast_model::source_inputs::panel_signature_input(
                                     &deps_digest,
                                     &sig,
                                 )
@@ -1588,7 +1588,7 @@ async fn preload_panel_projection(
 
     // 2. 识别依赖集合：非 DESI 的 MDB 成员（CATA/DICT/...）只需要各捕获一次，并发受控进行；
     // 只有包含在册面板的文件和共享依赖才需要校验，且同一启动轮次内只校验一次，避免 29 次重复 SMB 打开。
-    let non_desi_pins: Vec<_> = crate::fast_model::e3d_model_service::current_mdb_sources()?
+    let non_desi_pins: Vec<_> = crate::fast_model::source_inputs::current_mdb_sources()?
         .0
         .into_iter()
         .filter(|pin| !pin.db_type.eq_ignore_ascii_case("DESI"))
@@ -1754,7 +1754,7 @@ async fn preload_panel_projection(
                     // 生成侧证实过读面 ⊆ 子树时，同一份工件再挂内容签名键：
                     if let Some(subtree_sig) = &commit.panel_signature {
                         let signature_input =
-                            crate::fast_model::e3d_model_service::panel_signature_input(
+                            crate::fast_model::source_inputs::panel_signature_input(
                                 &deps_digest,
                                 subtree_sig,
                             );
@@ -1774,7 +1774,7 @@ async fn preload_panel_projection(
             futures::future::try_join(produce, consume).await?;
             // Heavy source indexes belong to the producer; room inputs now own
             // lightweight projection rows and immutable mesh references.
-            crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
+            crate::fast_model::source_inputs::forget_generation_input(dbnum);
             let owned_source = source.clone();
             crate::e3d_direct::primitives::remote_io(move || {
                 owned_source.reopen_verified()

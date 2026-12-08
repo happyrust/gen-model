@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use aios_increment::DataPhase;
-use crate::fast_model::e3d_model_service::{
-    ModelFileTarget, ModelTarget, model_file_identity_digest,
-};
+use crate::fast_model::e3d_model_service::model_file_identity_digest;
+use crate::fast_model::model_types::{ModelFileTarget, ModelTarget};
 use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::Context;
 use serde::Deserialize;
@@ -102,7 +101,7 @@ pub async fn generation_roots_cache_current(
         requested
             .into_iter()
             .map(|root_refno| {
-                let root = crate::fast_model::e3d_model_service::parse_refno(&root_refno)?;
+                let root = crate::fast_model::model_types::parse_refno(&root_refno)?;
                 let version = crate::fast_model::model_source::root_source_version(root)
                     .with_context(|| format!("生成根 {root_refno} 无法判定生成源版本"))?;
                 anyhow::Ok((root_refno, version.dbnum, version.sesno as i32))

@@ -189,9 +189,17 @@ fn the_metadata_gate_is_wired_through_plan_update_with_behind_its_switch() {
     let predicate_body = src
         .split_once(concat!("pub(crate) fn ", "change_metadata_tier("))
         .expect("谓词定义").1.split_once("pub(crate) fn owner_chain_t(").expect("owner_chain_t follows predicate").0;
-    assert!(predicate_body.contains(concat!("model_impact::metadata_", "only_tier_with_uda(")), "属性名单与分档只有 model_impact 那一份");
+    let impact_src = include_str!("../../../model_domain/model_impact.rs");
+    let shared_body = impact_src
+        .split_once("pub(crate) fn element_diff_metadata_tier_with_uda(")
+        .expect("element_diff_metadata_tier_with_uda definition")
+        .1
+        .split_once("\n}\n")
+        .expect("element_diff_metadata_tier_with_uda closes")
+        .0;
+    assert!(shared_body.contains("metadata_only_tier_with_uda("), "属性名单与分档只有 model_impact 那一份");
     for structural in ["type_changed", "owner_changed", "members", "opaque"] {
-        assert!(predicate_body.contains(structural), "谓词必须排除 {structural}");
+        assert!(shared_body.contains(structural), "谓词必须排除 {structural}");
     }
     assert!(
         !predicate_body.contains("\"NAME\""),

@@ -782,6 +782,7 @@ fn the_unit_gate_sorts_replays_and_baseline_mismatches_before_anything_is_produc
         &mesh_dir,
         43,
         &units,
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, root, _| {
             produced.push(root);
             anyhow::bail!("execute_plan: regen_failed for {root}")
@@ -827,6 +828,7 @@ fn a_unit_root_on_its_baseline_publishes_a_partial_commit_and_replays_idempotent
         &mesh_dir,
         43,
         std::slice::from_ref(&unit),
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, produced_root, old_receipt| {
             assert_eq!(produced_root, root);
             assert_eq!(old_receipt.source_sesno, 42, "生产方拿到的是 S 上的旧回执");
@@ -883,6 +885,7 @@ fn a_unit_root_on_its_baseline_publishes_a_partial_commit_and_replays_idempotent
         &mesh_dir,
         43,
         std::slice::from_ref(&unit),
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| panic!("重放不该再要产出"),
         |_| panic!("重放不该再发布"),
     )
@@ -910,6 +913,7 @@ fn a_no_model_only_root_publishes_an_empty_partial_that_only_advances_the_receip
         &mesh_dir,
         43,
         std::slice::from_ref(&unhinted),
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| Ok(UnitDelta::default()),
         |_| panic!("空 delta 没有 no_model_only 提示不该发布"),
     )
@@ -928,6 +932,7 @@ fn a_no_model_only_root_publishes_an_empty_partial_that_only_advances_the_receip
         &mesh_dir,
         43,
         std::slice::from_ref(&hinted),
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |unit, produced_root, old_receipt| {
             assert!(unit.no_model_only);
             assert_eq!(produced_root, root);
@@ -970,6 +975,7 @@ fn a_no_model_only_root_publishes_an_empty_partial_that_only_advances_the_receip
         &mesh_dir,
         43,
         std::slice::from_ref(&hinted),
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| panic!("重放不该再要产出"),
         |_| panic!("重放不该再发布"),
     )
@@ -1024,6 +1030,7 @@ fn an_empty_partial_on_a_zero_record_root_is_not_an_emptied_root() {
         &mesh_dir,
         43,
         std::slice::from_ref(&unit),
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| Ok(UnitDelta::default()),
         |commits| {
             store.try_commit_current(commits);
@@ -1206,6 +1213,7 @@ fn a_partial_delta_missing_one_tube_segment_falls_back_before_publishing() {
         &mesh_dir,
         43,
         std::slice::from_ref(&unit),
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| rebuilt_segments(&[0]),
         |_| {
             published += 1;
@@ -1231,6 +1239,7 @@ fn a_partial_delta_missing_one_tube_segment_falls_back_before_publishing() {
         &mesh_dir,
         43,
         std::slice::from_ref(&unit),
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| rebuilt_segments(&[0, 1]),
         |commits| {
             store.try_commit_current(commits);

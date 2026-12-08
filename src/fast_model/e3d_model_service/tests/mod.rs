@@ -115,6 +115,8 @@ fn historical_fixture() -> (Vec<GeneratedElement>, BTreeMap<(u32, u32), RefNo>) 
 
 fn service_source() -> String {
     concat!(
+        include_str!("../../source_inputs.rs"),
+        "\n",
         include_str!("../window_plan.rs"),
         "\n",
         include_str!("../input_cache.rs"),

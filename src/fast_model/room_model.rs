@@ -758,7 +758,7 @@ pub(crate) fn projected_mesh_to_world(
     canonical_local: Option<DMat4>,
     implied_tube: bool,
 ) -> DMat4 {
-    use crate::fast_model::e3d_model_service::persisted_transform;
+    use crate::fast_model::model_types::persisted_transform;
     let local = match canonical_local {
         Some(local_transform) if !implied_tube => persisted_transform(local_transform),
         _ => Transform::IDENTITY,

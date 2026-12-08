@@ -295,7 +295,7 @@ pub(crate) async fn fold_at_target(
     tokio::task::spawn_blocking(move || {
         let file = service.source_file(dbnum)?.to_path_buf();
         let target = service.build_set(dbnum, sesno)?;
-        let index = crate::fast_model::e3d_model_service::scan_index(&file, sesno)?;
+        let index = crate::fast_model::source_inputs::scan_index(&file, sesno)?;
         let roots = crate::model_domain::generation_root::enumerate_generation_roots(
             &target,
             &index.roots,
@@ -336,9 +336,9 @@ fn invalidate_peer_caches_and_receipts(
     target_dbnum: u32,
     roots: &[RegenRoot],
 ) {
-    crate::fast_model::e3d_model_service::forget_generation_input(target_dbnum);
+    crate::fast_model::source_inputs::forget_generation_input(target_dbnum);
     for &source_dbnum in source_dbnums {
-        crate::fast_model::e3d_model_service::forget_generation_inputs_for_peer_db(source_dbnum);
+        crate::fast_model::source_inputs::forget_generation_inputs_for_peer_db(source_dbnum);
     }
     let memory_store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
     for root in roots.iter().filter_map(|root| parse_refno(&root.refno)) {

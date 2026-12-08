@@ -730,10 +730,17 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
 
     let units = vec![RigidMotionUnit { root_refno: root.to_pdms_str(), source_start_sesno: BASE, anchors, }];
     let report = service
-        .republish_roots_by_rigid_motion_on(&store, SOURCE_DB, BASE + 1, &units, |commits| {
-            store.try_commit_current(commits);
-            Ok(())
-        })
+        .republish_roots_by_rigid_motion_on(
+            &store,
+            SOURCE_DB,
+            BASE + 1,
+            &units,
+            &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
+            |commits| {
+                store.try_commit_current(commits);
+                Ok(())
+            },
+        )
         .unwrap();
     assert_eq!(report.completed, vec![root.to_pdms_str()], "{report:?}");
     assert!(report.fallbacks.is_empty(), "{report:?}");
@@ -750,10 +757,17 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
     let settled_world = moved[0].world_transform.to_cols_array();
 
     let replay = service
-        .republish_roots_by_rigid_motion_on(&store, SOURCE_DB, BASE + 1, &units, |commits| {
-            store.try_commit_current(commits);
-            Ok(())
-        })
+        .republish_roots_by_rigid_motion_on(
+            &store,
+            SOURCE_DB,
+            BASE + 1,
+            &units,
+            &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
+            |commits| {
+                store.try_commit_current(commits);
+                Ok(())
+            },
+        )
         .unwrap();
     assert_eq!(replay.replayed, vec![root.to_pdms_str()], "{replay:?}");
     assert!(replay.completed.is_empty(), "{replay:?}");
@@ -768,7 +782,7 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
 /// 武装的持久镜像装回这一根，再走刚体前移。回读失败、回执对不上基线、以及没武装（mem）
 #[test]
 fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
-    use crate::fast_model::durable_root_hydrate::{self, HydrateGuard};
+    use crate::fast_model::durable_root_hydrate::{self, HydratedBatch};
 
     let dir = tempfile::tempdir().unwrap();
     let path = create_source(dir.path());
@@ -798,9 +812,9 @@ fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
     let oracle = regenerate(&target, &path, BASE + 1, dir.path(), 10);
 
     let fresh = || ModelMemoryStore::default();
-    let run = |store: &ModelMemoryStore| {
+    let run = |store: &ModelMemoryStore, hydrate: &mut HydratedBatch| {
         service
-            .republish_roots_by_rigid_motion_on(&store, SOURCE_DB, BASE + 1, &units, |commits| {
+            .republish_roots_by_rigid_motion_on(&store, SOURCE_DB, BASE + 1, &units, hydrate, |commits| {
                 store.try_commit_current(commits);
                 Ok(())
             })
@@ -808,7 +822,7 @@ fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
     };
 
     let store = fresh();
-    let cold = run(&store);
+    let cold = run(&store, &mut HydratedBatch::unarmed());
     assert_eq!(
         cold.fallbacks,
         vec![(root.to_pdms_str(), "projection incomplete".to_string())],
@@ -817,9 +831,8 @@ fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
     assert!(cold.completed.is_empty(), "{cold:?}");
 
     let store = fresh();
-    let _guard = HydrateGuard::arm(HashMap::from([(root_e3d, Err("durable hydrate failed: closed".into()))]));
-    let failed = run(&store);
-    drop(_guard);
+    let mut failed_hydrate = HydratedBatch::armed(HashMap::from([(root_e3d, Err("durable hydrate failed: closed".into()))]));
+    let failed = run(&store, &mut failed_hydrate);
     assert_eq!(
         failed.fallbacks,
         vec![(root.to_pdms_str(), "durable hydrate failed: closed".to_string())],
@@ -833,9 +846,8 @@ fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
     let mismatched = durable_root_hydrate::image_from_records(ahead, 0).unwrap();
     assert_eq!(mismatched.receipt.source_sesno, 99);
     let store = fresh();
-    let _guard = HydrateGuard::arm(HashMap::from([(root_e3d, Ok(mismatched))]));
-    let mismatch = run(&store);
-    drop(_guard);
+    let mut mismatch_hydrate = HydratedBatch::armed(HashMap::from([(root_e3d, Ok(mismatched))]));
+    let mismatch = run(&store, &mut mismatch_hydrate);
     let reason = &mismatch.fallbacks[0].1;
     assert!(reason.starts_with("durable receipt mismatch:"), "{mismatch:?}");
     assert!(reason.contains("sesno 99"), "{reason}");
@@ -844,9 +856,8 @@ fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
     let image = durable_root_hydrate::image_from_records(initial, fresh().commit_epoch(root_e3d.dbno())).unwrap();
     assert_eq!(image.receipt.published_via, durable_root_hydrate::HYDRATED_VIA);
     let store = fresh();
-    let _guard = HydrateGuard::arm(HashMap::from([(root_e3d, Ok(image))]));
-    let report = run(&store);
-    drop(_guard);
+    let mut good_hydrate = HydratedBatch::armed(HashMap::from([(root_e3d, Ok(image))]));
+    let report = run(&store, &mut good_hydrate);
     assert_eq!(report.completed, vec![root.to_pdms_str()], "{report:?}");
     assert!(report.fallbacks.is_empty(), "{report:?}");
     let moved = store.records_of_root(ProjectionScope::Current, root_e3d);

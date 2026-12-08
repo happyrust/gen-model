@@ -47,6 +47,10 @@ pub mod node_versions;
 pub(crate) mod ptset_rows;
 /// 实时历史几何查询（`GET model/history/geometry`）：同步计算、不建任务、不写投影存储。
 pub mod realtime_history;
+/// 按 `(dbnum, file, session)` 缓存全库交付单元根集（内存环形 + 盘上文件）。
+pub(crate) mod root_set_cache;
+/// 生成源：目录/MDB 文件发现、索引扫描与输入缓存（无状态生成服务之下）。
+pub mod source_inputs;
 /// 时间点解析：时间点语法与「链序上第一条时刻 ≤ t」规则，会话链与版本表共用。
 pub mod time_resolve;
 /// 最小交付单元的模型版本表：从会话链按需算、不落库（ADR-081）。

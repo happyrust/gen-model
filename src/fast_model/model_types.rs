@@ -1,4 +1,7 @@
 use aios_core::pdms_types::TOTAL_NEG_NOUN_NAMES;
+use anyhow::Context;
+use e3d_io::refno::RefNo;
+use e3d_model::elmodl::GeometryId;
 use glam::DMat4;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -160,4 +163,67 @@ pub(crate) fn transform_value(matrix: DMat4) -> Value {
         "rotation": f32_values(transform.rotation.to_array()),
         "scale": f32_values(transform.scale.to_array())
     })
+}
+
+pub fn parse_refno(value: &str) -> anyhow::Result<RefNo> {
+    let normalized = value.trim().trim_start_matches('=').replace('_', "/");
+    let (word0, word1) = normalized
+        .split_once('/')
+        .with_context(|| format!("invalid refno {value}"))?;
+    Ok(RefNo::new(word0.parse()?, word1.parse()?))
+}
+
+pub(crate) fn geometry_source_refno(id: &GeometryId) -> anyhow::Result<RefNo> {
+    match id {
+        GeometryId::Element { refno } => parse_refno(refno),
+        GeometryId::ImpliedTube {
+            container_refno, ..
+        } => parse_refno(container_refno),
+    }
+}
+
+/// 一轮粗网格落盘的账。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Lod1Bake {
+    /// 新写（含盘上内容不符而重写的）。
+    pub written: usize,
+    /// 盘上已有、逐位相同。
+    pub reused: usize,
+    /// 盘上有 `.none` 标记（此前求过、省不够），这次没求。
+    pub known_skipped: usize,
+    /// 这次求了、没省够（或 L0 本来就小、粗网格空）——不落盘，留 `.none` 标记。
+    pub skipped: usize,
+    /// L0 里要粗网格的件在粗精度快照里找不到（粗容差下 CSG 失败 / 被丢 / 变成了标准图元）。
+    pub unmatched: usize,
+    /// 求值或写盘失败。
+    pub failed: usize,
+}
+
+impl Lod1Bake {
+    pub fn absorb(&mut self, other: Lod1Bake) {
+        self.written += other.written;
+        self.reused += other.reused;
+        self.known_skipped += other.known_skipped;
+        self.skipped += other.skipped;
+        self.unmatched += other.unmatched;
+        self.failed += other.failed;
+    }
+
+    /// 这一轮有没有值得在 info 级点名的事（稳态下全是 reused / known_skipped，只配 debug）。
+    pub fn is_noteworthy(&self) -> bool { self.written + self.skipped + self.unmatched + self.failed > 0 }
+}
+
+impl std::fmt::Display for Lod1Bake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "written={} reused={} known_skipped={} skipped={} unmatched={} failed={}",
+            self.written,
+            self.reused,
+            self.known_skipped,
+            self.skipped,
+            self.unmatched,
+            self.failed
+        )
+    }
 }

@@ -760,13 +760,13 @@ mod tests {
             .split_once("fn project_geometry_delta(")
             .expect("project_geometry_delta exists")
             .1
-            .split_once("\npub(crate) fn element_mesh(")
-            .expect("element_mesh follows").0;
+            .split_once("\npub(crate) fn model_file_identity_digest(")
+            .expect("model_file_identity_digest follows").0;
         assert!(body.contains("manifest_hash(&commit.upserts)"), "重生成的回执必须从共用配方取章");
         assert!(!body.contains("Sha256::digest"), "project_geometry_delta 不许自己再拼一份清单摘要");
         let a = record("30", &[30, 2], translation(2.0, 2.0, 2.0));
         let b = record("32", &[32, 31, 30, 2], DMat4::IDENTITY);
-        let (before, count) = crate::fast_model::e3d_model_service::manifest_hash(&[a.clone(), b.clone()]).unwrap();
+        let (before, count) = crate::fast_model::model_memory_store::manifest_hash(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(count, 2);
         let moved = republish_records(
             vec![a, b],
@@ -776,9 +776,9 @@ mod tests {
             |_, _| unreachable!(),
         )
         .unwrap();
-        let (after, _) = crate::fast_model::e3d_model_service::manifest_hash(&moved).unwrap();
+        let (after, _) = crate::fast_model::model_memory_store::manifest_hash(&moved).unwrap();
         assert_ne!(before, after, "世界变换变了，章就得变");
-        let (again, _) = crate::fast_model::e3d_model_service::manifest_hash(&moved).unwrap();
+        let (again, _) = crate::fast_model::model_memory_store::manifest_hash(&moved).unwrap();
         assert_eq!(after, again, "同一批记录两次算出同一个章");
     }
 
@@ -787,7 +787,7 @@ mod tests {
         let mut a = record("30", &[30, 2], DMat4::IDENTITY);
         let mut b = record("30-dup", &[30, 2], translation(1.0, 0.0, 0.0));
         b.geometry_id = a.geometry_id.clone();
-        let (_, count) = crate::fast_model::e3d_model_service::manifest_hash(&[a.clone(), b.clone()]).unwrap();
+        let (_, count) = crate::fast_model::model_memory_store::manifest_hash(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(count, 1);
         a.tube = Some(ProjectedTube {
             route_ordinal: 0,
@@ -795,8 +795,8 @@ mod tests {
             to: RefNo::new(24384, 22),
             invalid: false,
         });
-        let (tube_hash, _) = crate::fast_model::e3d_model_service::manifest_hash(&[a]).unwrap();
-        let (plain_hash, _) = crate::fast_model::e3d_model_service::manifest_hash(&[b]).unwrap();
+        let (tube_hash, _) = crate::fast_model::model_memory_store::manifest_hash(&[a]).unwrap();
+        let (plain_hash, _) = crate::fast_model::model_memory_store::manifest_hash(&[b]).unwrap();
         assert_ne!(tube_hash, plain_hash);
     }
 }

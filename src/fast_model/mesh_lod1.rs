@@ -20,9 +20,11 @@ use e3d_model::primitive_instance::PrimitiveMeshKey;
 use e3d_model::csg::Manifold;
 use e3d_model::solid::MAX_SEGMENTS;
 
-use crate::fast_model::e3d_mesh_store::{MeshWrite, canonical_mesh_id, ensure_mesh_file};
-use crate::fast_model::e3d_model_service::{BakedElement, element_mesh, local_generated_mesh};
+use crate::fast_model::e3d_mesh_store::{
+    MeshWrite, canonical_mesh_id, element_mesh, ensure_mesh_file, local_generated_mesh,
+};
 use crate::fast_model::manifold_csg::manifold_to_plant_mesh;
+pub use crate::fast_model::model_types::Lod1Bake;
 
 /// 粗网格策略版本：容差、比例、门槛任一变动就 +1，目录随之换名（见 [`LOD1_DIR`]）。
 pub const LOD1_POLICY_VERSION: u32 = 1;
@@ -140,61 +142,14 @@ pub(crate) fn canonical_lod1_source_segments() -> impl Iterator<Item = i32> {
         .filter(|segments| unit_cylinder_triangles(*segments) >= LOD1_MIN_SOURCE_TRIANGLES)
 }
 
-/// 一轮粗网格落盘的账。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub struct Lod1Bake {
-    /// 新写（含盘上内容不符而重写的）。
-    pub written: usize,
-    /// 盘上已有、逐位相同。
-    pub reused: usize,
-    /// 盘上有 `.none` 标记（此前求过、省不够），这次没求。
-    pub known_skipped: usize,
-    /// 这次求了、没省够（或 L0 本来就小、粗网格空）——不落盘，留 `.none` 标记。
-    pub skipped: usize,
-    /// L0 里要粗网格的件在粗精度快照里找不到（粗容差下 CSG 失败 / 被丢 / 变成了标准图元）。
-    pub unmatched: usize,
-    /// 求值或写盘失败。
-    pub failed: usize,
-}
-
-impl Lod1Bake {
-    pub fn absorb(&mut self, other: Lod1Bake) {
-        self.written += other.written;
-        self.reused += other.reused;
-        self.known_skipped += other.known_skipped;
-        self.skipped += other.skipped;
-        self.unmatched += other.unmatched;
-        self.failed += other.failed;
-    }
-
-    /// 这一轮有没有值得在 info 级点名的事（稳态下全是 reused / known_skipped，只配 debug）。
-    pub fn is_noteworthy(&self) -> bool { self.written + self.skipped + self.unmatched + self.failed > 0 }
-
-    fn note_write(&mut self, write: MeshWrite, mesh_id: &str) {
-        match write {
-            MeshWrite::Written => self.written += 1,
-            MeshWrite::Reused => self.reused += 1,
-            MeshWrite::Repaired => {
-                // 同一个 L0 键只该有一种粗网格内容；走到这里说明策略变了却没升版本，或别的写者写了别的东西。
-                log::warn!("[mesh-lod1] {mesh_id} 盘上的粗网格与本次求出的不符，已重写");
-                self.written += 1;
-            }
+fn note_lod1_write(report: &mut Lod1Bake, write: MeshWrite, mesh_id: &str) {
+    match write {
+        MeshWrite::Written => report.written += 1,
+        MeshWrite::Reused => report.reused += 1,
+        MeshWrite::Repaired => {
+            log::warn!("[mesh-lod1] {mesh_id} 盘上的粗网格与本次求出的不符，已重写");
+            report.written += 1;
         }
-    }
-}
-
-impl std::fmt::Display for Lod1Bake {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "written={} reused={} known_skipped={} skipped={} unmatched={} failed={}",
-            self.written,
-            self.reused,
-            self.known_skipped,
-            self.skipped,
-            self.unmatched,
-            self.failed
-        )
     }
 }
 
@@ -206,20 +161,6 @@ pub(crate) struct Lod1Source<'a> {
     pub mesh_triangles: usize,
     /// 标准图元的键；`None` = 目录件 / CSG 件（按内容寻址的 baked 网格）。
     pub primitive_key: Option<PrimitiveMeshKey>,
-}
-
-impl<'a> From<&'a BakedElement> for Lod1Source<'a> {
-    fn from(element: &'a BakedElement) -> Self {
-        Self {
-            geometry_id: &element.geometry_id,
-            mesh_id: &element.mesh_id,
-            mesh_triangles: element.mesh_triangles,
-            primitive_key: element
-                .primitive_instance
-                .as_ref()
-                .map(|instance| instance.key),
-        }
-    }
 }
 
 /// 还没有粗网格、也没有标记的一件：要靠粗精度重求才能定。
@@ -299,7 +240,7 @@ fn ensure_canonical_lod1(
     match ensure_mesh_file(&lod1_mesh_path(mesh_dir, l0_mesh_id), &mesh) {
         Ok(write) => {
             remember_canonical(mesh_dir, l0_mesh_id, CanonicalVerdict::Kept);
-            report.note_write(write, l0_mesh_id);
+            note_lod1_write(report, write, l0_mesh_id);
         }
         Err(error) => {
             log::warn!("[mesh-lod1] 标准图元 {l0_mesh_id} 粗网格写盘失败: {error:#}");
@@ -420,7 +361,7 @@ pub(crate) fn write_lod1(plan: &Lod1Plan, coarse: &[GeneratedElement], mesh_dir:
             continue;
         }
         match ensure_mesh_file(&lod1_mesh_path(mesh_dir, &pending.mesh_id), &mesh) {
-            Ok(write) => report.note_write(write, &pending.mesh_id),
+            Ok(write) => note_lod1_write(&mut report, write, &pending.mesh_id),
             Err(error) => {
                 log::warn!("[mesh-lod1] {} 写盘失败: {error:#}", pending.mesh_id);
                 report.failed += 1;

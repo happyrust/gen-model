@@ -20,8 +20,7 @@ use once_cell::sync::Lazy;
 
 use crate::e3d_direct::direct_store::DbPin;
 use aios_e3d_record::refno_route::refno_dbnum_of;
-use crate::fast_model::e3d_model_service::current_mdb_sources;
-use crate::fast_model::historical_model::{SessionSelector, resolve_session};
+use crate::fast_model::source_inputs::{SessionSelector, current_mdb_sources, resolve_session};
 
 /// 一个库在当前投影下的生成源版本。
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -194,7 +194,7 @@ fn a_commit_serialized_before_the_scope_field_reads_back_as_whole_root() {
 }
 
 fn shared_recipe(records: &[ProjectedGeometry]) -> (String, usize) {
-    crate::fast_model::e3d_model_service::manifest_hash(records).expect("serializable")
+    crate::fast_model::model_memory_store::manifest_hash(records).expect("serializable")
 }
 
 /// `root_projection_complete` 那道「记录数 == geometry_count」的核。别的几格照调用方的。
