@@ -1226,7 +1226,7 @@ mod tests {
         );
     }
     /// 停滞看门狗每一拍都要问批处理工人此刻的死活。写死一个值，工人死了它也报活着，「工人不在」那一类停滞就再也报不出来
-    /// （拆 `data_interface` 的第一波把它写死成了 `(true, Some(0))`，2026-12-08 审核时发现）。
+    /// （拆原数据接口层的第一波把它写死成了 `(true, Some(0))`，2026-12-08 审核时发现）。
     #[test]
     fn the_stall_watchdog_asks_for_the_worker_liveness_on_every_tick() {
         let source = include_str!("increment_host.rs");
