@@ -463,7 +463,7 @@ pub(crate) fn spool_write_through(
     let prerequisites = catalog
         .definitions()
         .iter()
-        .map(super::element_attributes::uda_definition_upsert)
+        .map(super::uda_definition_sql::uda_definition_upsert)
         .collect::<Vec<_>>();
     let rendered = render_rows_with_catalog(set, source, refnos, &keys, Some(&catalog))?;
     let mut transactions = rendered_transaction_batches(&rendered, source, &prerequisites)?;
