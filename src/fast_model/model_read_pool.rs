@@ -15,7 +15,8 @@ use aios_core::RefnoEnum;
 use surrealdb::opt::auth::Root;
 use surrealdb::{Surreal, engine::any::Any};
 
-use super::concurrency::{
+use crate::store_ops::model_connection::open_connection;
+use crate::store_ops::concurrency::{
     ReadLeaseGate, ReadLeasePermit, configured_read_connections as configured_connections,
 };
 use super::model_memory_store::{ModelMemoryStore, ProjectionScope};
@@ -23,7 +24,7 @@ use super::model_record_reader::{self as reader, ModelRecord, RecordWindow, Shad
 
 /// 读连接开几条的环境变量、缺省值、上限与取值规则。定义在 [`concurrency`](super::concurrency)（并发宽度只在那里定），
 /// 这里照原来的名字转出来。
-pub use super::concurrency::{
+pub use crate::store_ops::concurrency::{
     DEFAULT_READ_CONNECTIONS as DEFAULT_CONNECTIONS, MAX_READ_CONNECTIONS as MAX_CONNECTIONS,
     READ_CONNECTIONS_ENV as CONNECTIONS_ENV, read_connections_from as connections_from,
 };
@@ -39,9 +40,6 @@ const FAILURES_BEFORE_RETIRE: u32 = 3;
 
 /// 池子收掉（或开不出来）之后隔多久再试。
 const REOPEN_AFTER: Duration = Duration::from_secs(60);
-
-/// 每条读连接的请求通道容量。一条连接同一时刻只有一个读在用，留一点余量给 SDK 自己的保活。
-const CHANNEL_CAPACITY: usize = 64;
 
 /// 持久层是不是外部那台库。进程启动后读一次（介质在运行中不会变）。
 fn store_is_external() -> bool {
@@ -98,26 +96,6 @@ impl Pool {
             _permit: permit,
         })
     }
-}
-
-/// 一条只读连接：与 `aios_core::init_surreal` 同一套连接参数（同一个地址、同样开 AST 载荷、同一个 ns / db、同一个账号），
-/// 但不做它后面那两件**写库**的事（灌函数、修 `DB.STYP`）——函数与数据在库里，谁连上去都看得见。
-pub(super) async fn open_connection() -> anyhow::Result<Surreal<Any>> {
-    let option = aios_core::get_db_option();
-    let db: Surreal<Any> = Surreal::init();
-    let config = surrealdb::opt::Config::default().ast_payload();
-    db.connect((option.get_version_db_conn_str(), config))
-        .with_capacity(CHANNEL_CAPACITY)
-        .await?;
-    db.use_ns(&option.surreal_ns)
-        .use_db(&option.project_name)
-        .await?;
-    db.signin(Root {
-        username: &option.v_user,
-        password: &option.v_password,
-    })
-    .await?;
-    Ok(db)
 }
 
 /// 借出去的一条读连接。丢掉就还回去。

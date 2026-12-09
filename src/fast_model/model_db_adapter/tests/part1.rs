@@ -656,7 +656,7 @@ async fn the_one_shot_sweep_takes_the_old_namespace_and_leaves_the_new_rows() {
 /// noun；库里模型面的行只剩几何行本身，没有任何一句 `gen_root` / `root_dependency`。
 #[test]
 fn a_receipt_settles_the_root_in_the_process_ledger_not_in_a_table() {
-    use crate::data_interface::model_root_ledger as ledger;
+    use crate::model_domain::model_root_ledger as ledger;
     let root = RefNo::new(24384, 1);
     let dbnum = root.dbno();
     ledger::forget_dbnum(dbnum);
@@ -1530,7 +1530,14 @@ fn spatial_convergence_after_persist_is_unconditional_and_takes_projected_boxes(
         .1
         .split_once("\npub async fn ensure_root_cached(")
         .expect("publication request helpers follow").0;
-    assert!(group.contains("filter_map(crate::fast_model::aabb_tree::projected_tree_entry)"), "组内记录直接折成树条目: {group}");
+    let helper = production
+        .split_once("pub(crate) fn collect_spatial_index_update(")
+        .expect("collect_spatial_index_update exists")
+        .1
+        .split_once("pub(crate) struct RootAuxiliarySql")
+        .expect("helper end");
+    assert!(helper.0.contains("filter_map(crate::fast_model::aabb_tree::projected_tree_entry)"), "共享树条目折叠来自 projected_tree_entry: {}", helper.0);
+    assert!(group.contains("collect_spatial_index_update(&records)"), "组内记录直接折成树条目: {group}");
     assert!(!group.contains("file_round"), "persist_group 不再认识数据窗口: {group}");
     let per_root = production
         .split_once("async fn persist_root_impl(")

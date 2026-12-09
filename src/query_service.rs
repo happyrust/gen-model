@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
-use crate::data_interface::generation_root::{
+use crate::model_domain::generation_root::{
     configured_delivery_unit_types, resolve_live_element_generation_root,
 };
-use crate::data_interface::model_impact::{
+use crate::model_domain::model_impact::{
     AttributeEffect, attribute_is_metadata_only, classify_attribute_effect,
     generation_reads_attribute, normalize_attribute_name, raw_dchc_code,
 };
@@ -127,9 +127,9 @@ fn room_calculation_status(
         Some(_) => ProcessAck::Stale,
     };
     // 本进程试过这根、没成（ADR-079 账本里还悬着）：库上那一版边是上一版的，库级承诺也救不了它
-    let chasing_here = crate::data_interface::model_root_ledger::entry(
+    let chasing_here = crate::model_domain::model_root_ledger::entry(
         dbnum,
-        crate::data_interface::generation_root::refno_from_e3d(root),
+        crate::model_domain::generation_root::refno_from_e3d(root),
     )
     .is_some_and(|entry| !entry.is_settled());
     if !room_edges_ready(
@@ -168,43 +168,16 @@ fn room_edges_ready(ack: ProcessAck, chasing_here: bool, aligned_on_store: bool)
     }
 }
 
-/// 此刻常驻房间模型这一代（`ResidentRoomModel::input_version`，ADR-073 D12）；`None` = 房间体制
-/// 此刻说不出代号（开关关着 / 还在装 / `Blocked`）。`/dbnums` 行上的 `room_alignment` 也报它。
-pub fn resident_room_generation() -> Option<String> {
-    use crate::fast_model::room_resident::ResidentLifecycle;
-    match crate::fast_model::room_resident::lifecycle() {
-        ResidentLifecycle::Ready { generation, .. }
-        | ResidentLifecycle::Degraded { generation, .. } => Some(generation),
-        ResidentLifecycle::Loading { .. }
-        | ResidentLifecycle::Blocked { .. }
-        | ResidentLifecycle::Unsupported { .. }
-        | ResidentLifecycle::Disabled { .. } => None,
-    }
-}
-
-/// 库上那一格（`dbnum_watermark.model_room_generation`）此刻替不替得了没有 ACK 的根说话
-/// （ADR-073 D14 的第 2 层）。`e3d.room.lookup` 与 `/dbnums` 行上的 `room_alignment.current`
-/// 共用这一句——两处各写一遍的话，面板会出现「对齐了」而同一个库的查询回 `not_computed`。
-pub fn library_room_alignment_is_current(library_room_generation: Option<&str>) -> bool {
-    room_alignment_current(
-        crate::options::store_mode().is_durable(),
-        library_room_generation,
-        resident_room_generation().as_deref(),
-    )
-}
-
-/// 上面那句的纯函数形态。`durable` 那一格不是多余的：进程内嵌 `mem://` 活不过重启，库与水位行
-/// 一起消失，那一格不能替没落地的边说话（d-381 的启动屏障要的是本进程逐根算完那一句）。
-fn room_alignment_current(durable: bool, library: Option<&str>, resident: Option<&str>) -> bool {
-    durable && library.is_some() && library == resident
-}
+pub use crate::fast_model::room_resident::{library_room_alignment_is_current, resident_room_generation};
+#[cfg(test)]
+use crate::fast_model::room_resident::room_alignment_current;
 
 #[derive(Clone)]
 pub struct QueryService {
     repo: PathBuf,
     driver: E3dDriver,
-    direct_tree: crate::data_interface::direct_tree::DirectTreeProvider,
-    increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    direct_tree: crate::model_domain::direct_tree::DirectTreeProvider,
+    increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -291,17 +264,17 @@ impl QueryService {
         Ok(Self {
             repo: repo.canonicalize()?,
             driver: E3dDriver::from_env(repo)?,
-            direct_tree: crate::data_interface::direct_tree::DirectTreeProvider::new(
+            direct_tree: crate::model_domain::direct_tree::DirectTreeProvider::new(
                 option.project_name.clone(),
                 option.mdb_name.clone(),
             ),
-            increment: Arc::new(crate::data_interface::increment_host::IncrementHost::for_tests()),
+            increment: Arc::new(crate::runtime_exec::increment_host::IncrementHost::for_tests()),
         })
     }
 
     pub fn with_increment(
         mut self,
-        increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+        increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
     ) -> Self {
         self.increment = increment;
         self
@@ -314,7 +287,7 @@ impl QueryService {
         // L3_E3D_PROJECT/default configuration and use identity only at the HTTP gate.
         service.driver.mdb = aios_core::helper::to_e3d_name(mdb.trim()).into_owned();
         service.direct_tree =
-            crate::data_interface::direct_tree::DirectTreeProvider::new(project, mdb);
+            crate::model_domain::direct_tree::DirectTreeProvider::new(project, mdb);
         Ok(service)
     }
 
@@ -404,10 +377,10 @@ impl QueryService {
         }
         crate::fast_model::spatial_state::ensure_spatial_ready()
             .map_err(|error| QueryError::new("UPDATING", error))?;
-        let registry = crate::data_interface::task_registry::TaskRegistry::global();
+        let registry = crate::store_ops::task_registry::TaskRegistry::global();
         let (published_version, stale) = match dbnum {
             Some(dbnum) => {
-                let model_sesno = crate::data_interface::dbnum_state::read(dbnum)
+                let model_sesno = crate::store_ops::dbnum_state::read(dbnum)
                     .await
                     .map_err(db_error)?
                     .map(|state| state.model_sesno);
@@ -434,7 +407,7 @@ impl QueryService {
         if !crate::options::store_mode().is_durable() {
             return None;
         }
-        match crate::data_interface::dbnum_state::read(dbnum).await {
+        match crate::store_ops::dbnum_state::read(dbnum).await {
             Ok(Some(state)) => state.model_room_generation,
             Ok(_) => None,
             Err(error) => {
@@ -698,10 +671,10 @@ impl QueryService {
                 .get()
                 .await
                 .map_err(|error| QueryError::new("SOURCE_UNAVAILABLE", error))?;
-            return crate::data_interface::room_read_through::lookup(refno, tree)
+            return crate::fast_model::room_sync::room_read_through::lookup(refno, tree)
                 .await
                 .map_err(|error| {
-                    if error.is::<crate::data_interface::room_read_through::RoomNotReady>() {
+                    if error.is::<crate::fast_model::room_sync::room_read_through::RoomNotReady>() {
                         QueryError::new("UPDATING", error)
                     } else {
                         room_source_error(error, &refno)
@@ -736,10 +709,10 @@ impl QueryService {
         let generation_root = tree
             .generation_root_of(
                 refno.refno(),
-                &crate::data_interface::generation_root::configured_delivery_unit_types(),
+                &crate::model_domain::generation_root::configured_delivery_unit_types(),
             )
             .map_err(|error| room_source_error(error, &refno))?
-            .map(|root| crate::data_interface::generation_root::refno_to_e3d(root.root));
+            .map(|root| crate::model_domain::generation_root::refno_to_e3d(root.root));
         let edges = read_room_memberships(&SUL_DB, &refno.to_string())
             .await
             .map_err(|error| QueryError::new("DATABASE_ERROR", error.to_string()))?;
@@ -858,7 +831,7 @@ impl QueryService {
 
     async fn spatial_bounds(&self, args: BoundsArgs) -> Result<Value, QueryError> {
         let refno = parsed_model_refno(&args.refno)?;
-        let source_root = crate::data_interface::generation_root::refno_to_e3d(refno);
+        let source_root = crate::model_domain::generation_root::refno_to_e3d(refno);
         let overlay_present = crate::fast_model::model_memory_store::ModelMemoryStore::global()
             .receipt(
                 crate::fast_model::model_memory_store::ProjectionScope::Current,
@@ -876,7 +849,7 @@ impl QueryService {
             )
             .await
             .map_err(e3d_error)?;
-            !crate::data_interface::model_read_route::route_for(dbnum)
+            !crate::model_domain::model_read_route::route_for(dbnum)
                 .await
                 .map_err(db_error)?
                 .is_database()
@@ -1086,7 +1059,7 @@ fn db_error(error: impl ToString) -> QueryError {
 /// 不存在**——索引里没有它（`NoSuchElement`，只认问的那一个，祖先缺了是另一回事）、解出的库不在
 /// 500「internal」——2026-09-19 f20 部署实测 `24381/42528` 就是这么回的。
 fn room_source_error(error: anyhow::Error, refno: &RefnoEnum) -> QueryError {
-    use crate::data_interface::direct_store::DirectStoreError;
+    use crate::e3d_direct::direct_store::DirectStoreError;
     let missing = error
         .chain()
         .any(|cause| match cause.downcast_ref::<DirectStoreError>() {
@@ -1127,7 +1100,7 @@ fn e3d_error(error: anyhow::Error) -> QueryError {
 mod tests {
     #[test]
     fn room_lookup_of_a_missing_refno_is_not_found_not_internal() {
-        use crate::data_interface::direct_store::DirectStoreError;
+        use crate::e3d_direct::direct_store::DirectStoreError;
         let refno = aios_core::RefnoEnum::from("24381/42528");
         let missing = |target: &str| {
             anyhow::Error::new(DirectStoreError::NoSuchElement {

@@ -255,7 +255,7 @@ fn model_file_target_digest_pins_file_identity_and_session() {
 /// 2026-09-19 差一点被改成 `model_file_identity_digest`——那会让每次 SAVEWORK 都把面板几何缓存打掉。
 #[test]
 fn initialization_keeps_the_token_digest_so_appends_do_not_change_the_target() {
-    let body = concat!(include_str!("../../e3d_model_service.rs"), "\n", include_str!("../../e3d_model_service/window_plan.rs"), "\n", include_str!("../../e3d_model_service/input_cache.rs"), "\n", include_str!("../../e3d_model_service/delta_publish.rs"))
+    let body = concat!(include_str!("../../e3d_model_service.rs"), "\n", include_str!("../window_plan.rs"), "\n", include_str!("../input_cache.rs"), "\n", include_str!("../delta_publish.rs"))
         .split_once("pub async fn from_initialization_sources(")
         .expect("from_initialization_sources exists")
         .1.split_once("pub fn initialization_target_hash(").expect("from_initialization_sources end").0;
@@ -391,7 +391,7 @@ fn rotating_a_record_rebuilds_its_bounds_from_the_mesh_vertices() {
 
 #[test]
 fn the_executor_bounds_callback_rebuilds_rotated_records_through_republish_records() {
-    use crate::data_interface::generation_root::refno_from_e3d;
+    use crate::model_domain::generation_root::refno_from_e3d;
     let dir = tempfile::tempdir().unwrap();
     box_mesh_file(dir.path(), "fixture_box");
     let anchor_refno = refno_from_e3d(RefNo::new(24384, 11));
@@ -810,7 +810,7 @@ fn the_assembler_wakes_on_every_landing_and_closes_the_queue_on_its_way_out() {
     let frozen = source.split_once("pub async fn generate_frozen_roots(").expect("generate_frozen_roots").1;
     let frozen = &frozen[..frozen.find("pub async fn generate_and_persist_roots(").expect("next method")];
     assert!(frozen.contains("RunAheadFor::DirectWrite,"), "{frozen}");
-    let initialize = include_str!("../../../data_interface/dbnum_initialize.rs");
+    let initialize = include_str!("../../../runtime_exec/dbnum_initialize.rs");
     assert!(initialize.contains("crate::fast_model::e3d_model_service::RunAheadFor::DirectWrite,"), "整库初始化的模型半边照旧按根数领先");
 }
 
@@ -1018,7 +1018,7 @@ fn a_db_outside_the_mdb_member_list_is_outside_and_a_member_without_a_file_is_no
 /// （写了却没收下是配置问题）；声明里有条目没解出来，清单就说不全——交 `None`，不拿残缺的清单去判。
 #[test]
 fn the_member_list_keeps_unbound_declarations_and_refuses_an_incomplete_declaration() {
-    use crate::data_interface::mdb_membership::{ CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership, };
+    use crate::e3d_direct::mdb_membership::{ CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership, };
     let db = |dbnum: u32, styp: i64, on_disk: bool| MdbDatabase {
         dbnum,
         styp,
@@ -1087,7 +1087,7 @@ fn catalogue_file_choice_answers_like_the_resolver_per_design_library() {
 /// 被占）不能让这一窗的规划报错——交 `None`，反查按文件最新自己开；开不了记进 `unreadable_dbs`、
 #[test]
 fn an_unreadable_design_member_degrades_the_reference_cascade_instead_of_failing_the_window() {
-    use crate::data_interface::reverse_reference::{ DesignReferenceCascade, SourceDb, read_design_referrer_edges, };
+    use crate::model_domain::reverse_reference::{ DesignReferenceCascade, SourceDb, read_design_referrer_edges, };
     let pin = |dbnum: i32, db_type: &str, sesno: Option<u32>| DbPin {
         dbnum,
         db_type: db_type.into(),
@@ -1243,7 +1243,7 @@ fn window_plan_cache_evicts_the_least_recently_used_window_not_the_smallest_sess
 
 #[test]
 fn shadowed_header_cache_hits_invalidates_and_preserves_deterministic_order() {
-    use crate::data_interface::mdb_membership::{ CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership, };
+    use crate::e3d_direct::mdb_membership::{ CATA_STYP, DESI_STYP, MdbDatabase, MdbMembership, };
     use std::io::Write;
     use std::time::{Duration, SystemTime};
 
@@ -1418,7 +1418,7 @@ fn shadowed_header_cache_hits_invalidates_and_preserves_deterministic_order() {
 
 #[test]
 fn initialization_target_planner_matches_service_hash_and_invalidates_on_dependency_change() {
-    use crate::data_interface::frozen_source::FrozenSource;
+    use aios_e3d_record::frozen_source::FrozenSource;
     let pack =
         e3d_io::schema::SchemaPack::open_version(&e3d_io::bundled_schema_root(), "e3d31").expect("bundled e3d31 schema");
     let template_dir = pack.attlib().expect("bundled attlib").parent().expect("template dir").to_path_buf();
@@ -1736,8 +1736,8 @@ fn scan_index_cached_reuses_pinned_session_after_append_and_invalidates_on_repla
 
 #[test]
 fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
-    use crate::data_interface::generation_root::refno_from_e3d;
-    use crate::data_interface::rigid_motion::TransformAnchor;
+    use crate::model_domain::generation_root::refno_from_e3d;
+    use crate::model_domain::rigid_motion::TransformAnchor;
     use crate::fast_model::e3d_mesh_store::LineKind;
     use crate::fast_model::e3d_model_service::RigidMotionUnit;
     use crate::fast_model::model_memory_store::ProjectedLine;
@@ -1887,10 +1887,17 @@ fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
     ];
 
     let report = service
-        .republish_roots_by_rigid_motion_on(&store, 7997, 42, &units, |commits| {
-            store.commit(ProjectionScope::Current, commits);
-            Ok(())
-        })
+        .republish_roots_by_rigid_motion_on(
+            &store,
+            7997,
+            42,
+            &units,
+            &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
+            |commits| {
+                store.commit(ProjectionScope::Current, commits);
+                Ok(())
+            },
+        )
         .expect("republish_roots_by_rigid_motion_on");
 
     assert_eq!(report.completed, vec![solid_root.to_string()]);
@@ -2042,11 +2049,19 @@ fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
         }],
     };
     let hydrated_report = service
-        .republish_roots_by_rigid_motion_on(&store, 7997, 42, &[hydrated_unit], |commits| {
-            store.commit(ProjectionScope::Current, commits);
-            Ok(())
-        })
+        .republish_roots_by_rigid_motion_on(
+            &store,
+            7997,
+            42,
+            &[hydrated_unit],
+            &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
+            |commits| {
+                store.commit(ProjectionScope::Current, commits);
+                Ok(())
+            },
+        )
         .expect("hydrated partial rigid motion check");
+
     assert!(hydrated_report.completed.is_empty());
     assert_eq!(hydrated_report.fallbacks.len(), 1);
     assert_eq!(hydrated_report.fallbacks[0].0, hydrated_root.to_string());
@@ -2061,6 +2076,7 @@ fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
             source_start_sesno: 41,
             no_model_only: false,
         }],
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| {
             Ok(UnitDelta {
                 line_removals: vec!["cl_box_300".into()],
@@ -2090,6 +2106,7 @@ fn rigid_motion_falls_back_to_regen_when_root_carries_3d_lines() {
             source_start_sesno: 41,
             no_model_only: true,
         }],
+        &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
         |_, _, _| Ok(UnitDelta::default()),
         |commits| {
             store.commit(ProjectionScope::Current, commits);

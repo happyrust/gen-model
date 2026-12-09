@@ -1,0 +1,549 @@
+//! 强制范围重生成的未完成留痕账本 `model_scope_regen`（issue #59 根因 2）。
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aios_core::{RefnoEnum, SUL_DB};
+use anyhow::Context;
+use e3d_io::refno::RefNo;
+use serde::{Deserialize, Serialize};
+use surrealdb::{Surreal, engine::any::Any};
+
+use crate::model_domain::direct_tree::DirectTreeService;
+use crate::runtime_exec::batch_types::OnDemandModelResult;
+use crate::store_ops::dbnum_state::escape_surql_str;
+
+/// 一范围一行的留痕表（`model_scope_regen:scope_{ref0}_{ref1}`）。
+pub const SCOPE_REGEN_TABLE: &str = "model_scope_regen";
+
+const HEALTH_SAMPLE_LIMIT: usize = 16;
+
+/// 一行留痕：库里读回的形态，也是 `/health.model_scope_regen.samples` 的一项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingScope {
+    /// 被先删的请求节点（`a/b`）。
+    pub refno: String,
+    pub dbnum: u32,
+    /// 最近一次认领这一行的那一轮。
+    pub run_id: String,
+    /// 落行时范围内的生成根数（只作展示）。
+    #[serde(default)]
+    pub root_count: usize,
+    /// 这一行挂着期间失败过几轮。
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// 这片范围最早被先删的时刻：之后的轮次接着用这一行，不改它。
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// 写下这一行的强制重生成还在跑。只在进程内有意义，库里没有这一格。
+    #[serde(default)]
+    pub in_flight: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScopeRun {
+    pub(crate) refno: String,
+    pub(crate) dbnum: u32,
+    pub(crate) run_id: String,
+}
+
+/// `/health.model_scope_regen`：进程内登记表的读数，不读库。
+#[derive(Debug, Clone, Serialize)]
+pub struct ScopeRegenHealth {
+    /// 还没补回来的范围数。
+    pub pending: usize,
+    /// 启动续跑走到哪了；`null` = 本进程没起续跑（读透形态，或服务还没起来）。
+    pub resume: Option<&'static str>,
+    pub samples: Vec<PendingScope>,
+}
+
+static REGISTRY: LazyLock<Mutex<BTreeMap<String, PendingScope>>> = LazyLock::new(Default::default);
+static RESUME_STATE: Mutex<Option<&'static str>> = Mutex::new(None);
+
+pub(crate) fn registry() -> MutexGuard<'static, BTreeMap<String, PendingScope>> {
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn set_resume_state(state: &'static str) {
+    *RESUME_STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
+}
+
+pub fn health_snapshot() -> ScopeRegenHealth {
+    let registry = registry();
+    ScopeRegenHealth {
+        pending: registry.len(),
+        resume: *RESUME_STATE.lock().unwrap_or_else(PoisonError::into_inner),
+        samples: registry
+            .values()
+            .take(HEALTH_SAMPLE_LIMIT)
+            .cloned()
+            .collect(),
+    }
+}
+
+fn next_run_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{nanos:x}-{:x}", SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+fn record_id(refno: &str) -> String {
+    let key = refno
+        .chars()
+        .map(|c| if c.is_ascii_digit() { c } else { '_' })
+        .collect::<String>();
+    format!("{SCOPE_REGEN_TABLE}:scope_{key}")
+}
+
+fn summarize(error: &str) -> String {
+    error
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(2000)
+        .collect()
+}
+
+pub(crate) fn render_begin(run: &ScopeRun, root_count: usize) -> String {
+    format!(
+        "UPSERT {} SET refno = '{}', dbnum = {}, run_id = '{}', root_count = {root_count}, \
+         failures = failures ?? 0, started_at = started_at ?? time::now(), updated_at = time::now();",
+        record_id(&run.refno),
+        escape_surql_str(&run.refno),
+        run.dbnum,
+        escape_surql_str(&run.run_id),
+    )
+}
+
+pub(crate) fn render_failure(run: &ScopeRun, error: &str) -> String {
+    format!(
+        "UPDATE {} SET failures = (failures ?? 0) + 1, last_error = '{}', updated_at = time::now() \
+         WHERE run_id = '{}';",
+        record_id(&run.refno),
+        escape_surql_str(&summarize(error)),
+        escape_surql_str(&run.run_id),
+    )
+}
+
+pub(crate) fn render_finish(run: &ScopeRun) -> String {
+    format!(
+        "DELETE {} WHERE run_id = '{}';",
+        record_id(&run.refno),
+        escape_surql_str(&run.run_id)
+    )
+}
+
+pub(crate) async fn execute_on(db: &Surreal<Any>, sql: String) -> anyhow::Result<()> {
+    db.query(sql.as_str())
+        .await
+        .with_context(|| format!("scope regeneration record: {sql}"))?
+        .check()
+        .with_context(|| format!("scope regeneration record statement: {sql}"))?;
+    Ok(())
+}
+
+/// 两格时刻逐格判 NONE 再转字符串（`type::string(NONE)` 在这个 fork 上直接报错，见 `write_state`）。
+const TIME_COLUMNS: &str = "IF started_at = NONE THEN NONE ELSE type::string(started_at) END \
+     AS started_at, \
+     IF updated_at = NONE THEN NONE ELSE type::string(updated_at) END AS updated_at";
+
+pub async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<PendingScope>> {
+    let mut response = db
+        .query(format!(
+            "SELECT refno, dbnum, run_id, root_count, failures, last_error, {TIME_COLUMNS} \
+             FROM {SCOPE_REGEN_TABLE} ORDER BY dbnum, refno;"
+        ))
+        .await
+        .context("load pending scope regenerations")?
+        .check()
+        .context("load pending scope regenerations statement")?;
+    response
+        .take(0)
+        .context("decode pending scope regenerations")
+}
+
+pub(crate) async fn begin(requested: RefnoEnum, root_count: usize) -> anyhow::Result<ScopeRun> {
+    let run = ScopeRun {
+        refno: requested.to_pdms_str(),
+        dbnum: crate::model_domain::generation_root::refno_to_e3d(requested).dbno(),
+        run_id: next_run_id(),
+    };
+    execute_on(&SUL_DB, render_begin(&run, root_count))
+        .await
+        .with_context(|| format!("范围 {} 的重生成留痕落不下来，未清理", run.refno))?;
+    register(&run, root_count);
+    Ok(run)
+}
+
+fn register(run: &ScopeRun, root_count: usize) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut registry = registry();
+    let scope = registry
+        .entry(run.refno.clone())
+        .or_insert_with(|| PendingScope {
+            refno: run.refno.clone(),
+            dbnum: run.dbnum,
+            run_id: String::new(),
+            root_count,
+            failures: 0,
+            last_error: None,
+            started_at: Some(now.clone()),
+            updated_at: None,
+            in_flight: true,
+        });
+    scope.run_id = run.run_id.clone();
+    scope.root_count = root_count;
+    scope.updated_at = Some(now);
+    scope.in_flight = true;
+}
+
+pub(crate) fn adopt(requested: RefnoEnum) -> Option<ScopeRun> {
+    let refno = requested.to_pdms_str();
+    let registry = registry();
+    let scope = registry.get(&refno).filter(|scope| !scope.in_flight)?;
+    Some(ScopeRun {
+        dbnum: scope.dbnum,
+        run_id: scope.run_id.clone(),
+        refno,
+    })
+}
+
+fn release(run: &ScopeRun) {
+    if let Some(scope) = registry().get_mut(&run.refno)
+        && scope.run_id == run.run_id
+    {
+        scope.in_flight = false;
+    }
+}
+
+pub(crate) fn forget_run(run: &ScopeRun) {
+    let mut registry = registry();
+    if registry
+        .get(&run.refno)
+        .is_some_and(|scope| scope.run_id == run.run_id)
+    {
+        registry.remove(&run.refno);
+    }
+}
+
+pub(crate) async fn settle(run: ScopeRun, outcome: Result<&OnDemandModelResult, &anyhow::Error>) {
+    release(&run);
+    match outcome {
+        Ok(result) if result.failed_roots.is_empty() => {
+            let roots = result
+                .generation_roots
+                .iter()
+                .filter_map(|root| crate::fast_model::e3d_model_service::parse_refno(root).ok())
+                .collect::<Vec<_>>();
+            tokio::spawn(finish_when_durable(run, roots));
+        }
+        Ok(result) => {
+            let first = &result.failed_roots[0];
+            let error = format!(
+                "{} / {} 个生成根没生成出来，首个 {}: {}",
+                result.failed_root_count,
+                result.generation_root_count,
+                first.generation_root,
+                first.error
+            );
+            record_failure(&run, &error).await;
+        }
+        Err(error) => record_failure(&run, &format!("{error:#}")).await,
+    }
+}
+
+async fn record_failure(run: &ScopeRun, error: &str) {
+    let summary = summarize(error);
+    if let Some(scope) = registry().get_mut(&run.refno)
+        && scope.run_id == run.run_id
+    {
+        scope.failures += 1;
+        scope.last_error = Some(summary.clone());
+        scope.updated_at = Some(chrono::Utc::now().to_rfc3339());
+    }
+    if let Err(db_error) = execute_on(&SUL_DB, render_failure(run, &summary)).await {
+        eprintln!(
+            "[范围重生成] {} 的失败摘要没写进留痕（行仍在，重启照样续跑）: {db_error:#}",
+            run.refno
+        );
+    }
+}
+
+/// 不在 write-behind 队列里的根（命中复用的、非持久档发布的）按已确认算——与任务等本批根刷盘同一口径。
+async fn finish_when_durable(run: ScopeRun, roots: Vec<RefNo>) {
+    let mut by_dbnum: BTreeMap<u32, Vec<RefNo>> = BTreeMap::new();
+    for root in roots {
+        by_dbnum.entry(root.dbno()).or_default().push(root);
+    }
+    for (dbnum, roots) in by_dbnum {
+        let flush = crate::fast_model::model_write_behind::await_roots_durable(
+            dbnum,
+            &roots,
+            crate::runtime_exec::task_context::DURABLE_FLUSH_BUDGET,
+        )
+        .await;
+        if !flush.all_acked() {
+            let abandoned = flush.abandoned();
+            let error = format!(
+                "dbnum={dbnum} 有 {} 个生成根没等到落盘确认（首个 {}），留痕不删",
+                abandoned.len(),
+                abandoned
+                    .first()
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
+            );
+            record_failure(&run, &error).await;
+            return;
+        }
+    }
+    match execute_on(&SUL_DB, render_finish(&run)).await {
+        Ok(()) => forget_run(&run),
+        Err(error) => eprintln!(
+            "[范围重生成] {} 已补齐，但留痕删不掉（下次启动续跑命中凭证后再删）: {error:#}",
+            run.refno
+        ),
+    }
+}
+
+/// 「清理模型」显式清掉 `requested` 之后：被它覆盖的留痕（同一节点，或祖先链上有它）一并撤掉——用户要
+/// 这片范围没有模型，续跑不能把它生成回来。正在跑的那一轮不动，由它自己收口。
+pub async fn discard_covered_by(requested: RefnoEnum, tree: Arc<DirectTreeService>) {
+    let candidates = registry()
+        .values()
+        .filter(|scope| !scope.in_flight)
+        .map(|scope| ScopeRun {
+            refno: scope.refno.clone(),
+            dbnum: scope.dbnum,
+            run_id: scope.run_id.clone(),
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return;
+    }
+    let covered = tokio::task::spawn_blocking(move || {
+        candidates
+            .into_iter()
+            .filter(|run| {
+                crate::model_domain::model_root_ledger::parse_root(&run.refno).is_some_and(|refno| {
+                    refno == requested
+                        || tree
+                            .ancestors(refno.refno())
+                            .is_ok_and(|chain| chain.contains(&requested))
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let covered = match covered {
+        Ok(covered) => covered,
+        Err(error) => {
+            eprintln!(
+                "[范围重生成] 清理 {} 之后核对被覆盖的留痕失败，留痕原样保留: {error}",
+                requested.to_pdms_str()
+            );
+            return;
+        }
+    };
+    for run in covered {
+        match execute_on(&SUL_DB, render_finish(&run)).await {
+            Ok(()) => forget_run(&run),
+            Err(error) => eprintln!(
+                "[范围重生成] 范围 {} 已被显式清理，但留痕删不掉: {error:#}",
+                run.refno
+            ),
+        }
+    }
+}
+
+/// 读回的行进登记表；本进程已有一轮认领了同一范围的，以它为准。
+pub fn install_loaded(rows: Vec<PendingScope>) {
+    let mut registry = registry();
+    for row in rows {
+        registry.entry(row.refno.clone()).or_insert(PendingScope {
+            in_flight: false,
+            ..row
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn database(label: &str) -> Surreal<Any> {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("scope_regen_ledger").use_db(label).await.unwrap();
+        db
+    }
+
+    fn run(refno: &str, run_id: &str) -> ScopeRun {
+        ScopeRun {
+            refno: refno.into(),
+            dbnum: 8000,
+            run_id: run_id.into(),
+        }
+    }
+
+    #[test]
+    fn every_statement_names_the_scope_row_and_only_the_begin_creates_it() {
+        let begin = render_begin(&run("24384/1234", "r1"), 3);
+        assert!(
+            begin.starts_with("UPSERT model_scope_regen:scope_24384_1234 SET"),
+            "{begin}"
+        );
+        for kept in [
+            "failures = failures ?? 0",
+            "started_at = started_at ?? time::now()",
+            "run_id = 'r1'",
+            "root_count = 3",
+        ] {
+            assert!(begin.contains(kept), "{kept}: {begin}");
+        }
+        assert!(
+            !begin.contains("last_error"),
+            "新一轮不抹掉上一轮的失败摘要: {begin}"
+        );
+        let failure = render_failure(
+            &run("24384/1234", "r1"),
+            "第一行\n  第二行 'quoted' \\ back",
+        );
+        assert!(
+            failure.starts_with("UPDATE model_scope_regen:scope_24384_1234 SET"),
+            "{failure}"
+        );
+        assert!(failure.ends_with("WHERE run_id = 'r1';"), "{failure}");
+        assert!(!failure.contains('\n'), "摘要压成一行: {failure}");
+        assert!(failure.contains("\\'quoted\\'"), "{failure}");
+
+        assert_eq!(
+            render_finish(&run("24384/1234", "r1")),
+            "DELETE model_scope_regen:scope_24384_1234 WHERE run_id = 'r1';"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_run_that_owns_the_row_can_settle_it() {
+        let db = database("ownership").await;
+        let first = run("24384/1234", "r1");
+        execute_on(&db, render_begin(&first, 3)).await.unwrap();
+        let rows = load_all_on(&db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (
+                rows[0].refno.as_str(),
+                rows[0].dbnum,
+                rows[0].run_id.as_str()
+            ),
+            ("24384/1234", 8000, "r1")
+        );
+        assert_eq!((rows[0].root_count, rows[0].failures), (3, 0));
+        assert_eq!(rows[0].last_error, None);
+        let started_at = rows[0].started_at.clone().expect("落行时刻");
+
+        execute_on(&db, render_failure(&first, "几何坏了 'x'"))
+            .await
+            .unwrap();
+        let rows = load_all_on(&db).await.unwrap();
+        assert_eq!(rows[0].failures, 1);
+        assert_eq!(rows[0].last_error.as_deref(), Some("几何坏了 'x'"));
+
+        let second = run("24384/1234", "r2");
+        execute_on(&db, render_begin(&second, 4)).await.unwrap();
+        let rows = load_all_on(&db).await.unwrap();
+        assert_eq!(rows[0].run_id, "r2");
+        assert_eq!(rows[0].root_count, 4);
+        assert_eq!(rows[0].failures, 1, "新一轮接着用这一行");
+        assert_eq!(rows[0].last_error.as_deref(), Some("几何坏了 'x'"));
+        assert_eq!(rows[0].started_at.as_deref(), Some(started_at.as_str()));
+
+        execute_on(&db, render_failure(&first, "迟到"))
+            .await
+            .unwrap();
+        execute_on(&db, render_finish(&first)).await.unwrap();
+        let rows = load_all_on(&db).await.unwrap();
+        assert_eq!(rows.len(), 1, "旧一轮删不掉新一轮的行");
+        assert_eq!(rows[0].failures, 1, "旧一轮的失败不记到新一轮头上");
+
+        execute_on(&db, render_finish(&second)).await.unwrap();
+        assert!(load_all_on(&db).await.unwrap().is_empty());
+        execute_on(&db, render_failure(&second, "迟到"))
+            .await
+            .unwrap();
+        assert!(
+            load_all_on(&db).await.unwrap().is_empty(),
+            "收口之后迟到的失败不造行"
+        );
+    }
+
+    #[test]
+    fn a_scope_is_adoptable_only_after_its_run_has_settled() {
+        let requested = RefnoEnum::from("6913/1");
+        let refno = requested.to_pdms_str();
+        let first = ScopeRun {
+            refno: refno.clone(),
+            dbnum: 6913,
+            run_id: "adopt-r1".into(),
+        };
+        register(&first, 2);
+        assert_eq!(adopt(requested), None, "在跑的那一轮别人不接手");
+        release(&first);
+        assert_eq!(adopt(requested), Some(first.clone()));
+
+        let second = ScopeRun {
+            run_id: "adopt-r2".into(),
+            ..first.clone()
+        };
+        register(&second, 2);
+        assert_eq!(adopt(requested), None);
+        release(&first);
+        assert_eq!(adopt(requested), None, "旧一轮放不开新一轮");
+        forget_run(&first);
+        assert!(registry().contains_key(&refno), "旧一轮摘不掉新一轮");
+        release(&second);
+        assert_eq!(adopt(requested), Some(second.clone()));
+        forget_run(&second);
+        assert!(!registry().contains_key(&refno));
+    }
+
+    #[test]
+    fn loaded_rows_are_adoptable_but_never_override_a_run_in_this_process() {
+        let live = ScopeRun {
+            refno: "6913/20".into(),
+            dbnum: 6913,
+            run_id: "live".into(),
+        };
+        register(&live, 1);
+        let row = |refno: &str| PendingScope {
+            refno: refno.into(),
+            dbnum: 6913,
+            run_id: "loaded".into(),
+            root_count: 1,
+            failures: 2,
+            last_error: Some("boom".into()),
+            started_at: None,
+            updated_at: None,
+            in_flight: true,
+        };
+        install_loaded(vec![row("6913/20"), row("6913/21")]);
+        assert_eq!(registry()["6913/20"].run_id, "live");
+        assert_eq!(
+            adopt(RefnoEnum::from("6913/21")).map(|run| run.run_id),
+            Some("loaded".into())
+        );
+        forget_run(&live);
+        forget_run(&ScopeRun {
+            refno: "6913/21".into(),
+            dbnum: 6913,
+            run_id: "loaded".into(),
+        });
+    }
+}

@@ -16,7 +16,7 @@ use anyhow::Context;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::data_interface::dbnum_state::escape_surql_str;
+use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::fast_model::room_resident::ResidentRoomModel;
 use crate::fast_model::room_topology::RoomHierarchy;
 
@@ -444,7 +444,7 @@ mod tests {
         assert_eq!(stats.panels, 2);
 
         // Critical invariant: `pe` and `inst_relate` remain completely untouched!
-        assert_eq!(crate::data_interface::dbnum_initialize::baseline_counts_on(&db, 7997).await.unwrap(), (0, 0));
+        assert_eq!(crate::runtime_exec::dbnum_initialize::baseline_counts_on(&db, 7997).await.unwrap(), (0, 0));
         #[derive(serde::Deserialize)]
         struct CountRow {
             count: u64,
@@ -715,7 +715,7 @@ mod tests {
 
         assert_eq!(dump_state(&db).await, dump_state(&fresh_db).await);
         assert_eq!(
-            crate::data_interface::dbnum_initialize::baseline_counts_on(&db, 24381)
+            crate::runtime_exec::dbnum_initialize::baseline_counts_on(&db, 24381)
                 .await
                 .unwrap(),
             (0, 0)
@@ -725,7 +725,7 @@ mod tests {
     #[tokio::test]
     async fn anchor_sync_and_targeted_room_recompute_match_full_rebuild_after_panel_move_and_room_removal()
      {
-        use crate::data_interface::generation_root::{refno_from_e3d, refno_to_e3d};
+        use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
         use crate::fast_model::model_db_adapter::{
             PersistMedium, PersistTarget, persist_roots_batched,
         };
@@ -749,7 +749,7 @@ mod tests {
                 .await
                 .expect("mem connect");
             db.use_ns(ns).use_db(name).await.expect("use ns/db");
-            crate::data_interface::embedded_surql::define_embedded_functions_on(&db)
+            crate::store_ops::embedded_surql::define_embedded_functions_on(&db)
                 .await
                 .expect("define embedded functions");
             db.query(

@@ -9,15 +9,19 @@ aios_core = { workspace = true }
 anyhow = { workspace = true }
 bincode = { workspace = true }
 chrono = { workspace = true }
+dashmap = { workspace = true }
 e3d-attlib = { path = "../../../vendor/e3d-attlib" }
 e3d-io = { path = "../../../vendor/e3d-io" }
 glam = { workspace = true }
 hex = { workspace = true }
+log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 aios-workspace-hack = { path = "../aios-workspace-hack" }
 aios_core = { workspace = true, features = ["gen_model", "project_hd"] }
 surrealdb = { workspace = true, features = ["kv-mem"] } # forge-unused: ignore
+tempfile = { workspace = true }

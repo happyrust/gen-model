@@ -1,5 +1,5 @@
-use aios_database::data_interface::dbnum_state::{self, FileAnomaly};
-use aios_database::data_interface::tidb_manager::AiosDBManager;
+use aios_database::store_ops::dbnum_state::{self, FileAnomaly};
+use aios_database::runtime_exec::db_manager_host::AiosDBManager;
 use std::path::PathBuf;
 
 #[tokio::main]
@@ -15,7 +15,7 @@ async fn main() -> anyhow::Result<()> {
     option.project_name = project.clone();
     if args.get(1).is_some_and(|value| value == "sessions") {
         let project_dir =
-            aios_database::data_interface::project_paths::resolve_project_root(&option, &project)
+            aios_database::e3d_direct::project_paths::resolve_project_root(&option, &project)
                 .ok_or_else(|| anyhow::anyhow!("project path missing: {project}"))?;
         for state in dbnum_state::list_registered()
             .await?
@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
         {
             // 文件最新会话之前最近的一次保存（old `get_nearest_less_sesno` 的替身）。
             let _ = &project_dir;
-            let previous = aios_database::data_interface::db_file_header::session_chain(
+            let previous = aios_e3d_record::db_file_header::session_chain(
                 PathBuf::from(&state.file_path),
             )
             .ok()
@@ -48,7 +48,9 @@ async fn main() -> anyhow::Result<()> {
     option.included_db_files = None;
     let manager = AiosDBManager::init(&option).await?;
 
-    let preview = manager.preview_manual_update(&project, None).await?;
+    let preview = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&manager)
+        .preview_manual_update(&project, None)
+        .await?;
     for db in preview.dbnums {
         println!(
             "PROBE|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",

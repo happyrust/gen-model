@@ -19,14 +19,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aios_core::{RefU64, RefnoEnum};
-use aios_database::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
-use aios_database::data_interface::generation_root::resolve_delivery_unit_types;
-use aios_database::data_interface::increment_pipeline::IncrementPipeline;
-use aios_database::data_interface::manual_update::{
+use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
+use aios_database::model_domain::generation_root::resolve_delivery_unit_types;
+use aios_database::runtime_exec::increment_pipeline::IncrementPipeline;
+use aios_database::runtime_exec::manual_update::{
     NetChangeDetail, NetOp, OwnerNode, OwnershipSnapshot, build_owner_overlay, build_unit_rollup,
     merge_net_change_details, propagate_deletes_to_descendants, resolve_change_unit,
 };
-use aios_database::data_interface::model_impact::{
+use aios_database::model_domain::model_impact::{
     OperationImpact, classify_operation_effects, classify_operation_impact,
     noun_is_no_geometry_model_entry, owner_change,
 };
@@ -291,6 +291,7 @@ fn gen_model_side(
     target_graph: &IoGraph,
     unit_types: &[String],
 ) -> anyhow::Result<GenSide> {
+    let schema = aios_database::e3d_direct::direct_store::DirectSchema::shared()?;
     let mut side = GenSide::default();
     println!("[gen-model] model_entry_drop_no_geometry={}", aios_database::options::model_entry_drop_no_geometry());
     let started = Instant::now();
@@ -329,7 +330,7 @@ fn gen_model_side(
             EleOperationDetail::None => side.none += 1,
         }
         let impact = classify_operation_impact(op);
-        let effects = classify_operation_effects(op);
+        let effects = classify_operation_effects(schema.attlib(), op);
         let (old_owner, new_owner) = owner_change(op);
         let noun = match &op.detail {
             EleOperationDetail::Deleted => base_graph

@@ -1,4 +1,4 @@
-//! 读透（`data_interface::read_through`）的行级对拍——计划
+//! 读透（`runtime_exec::read_through`）的行级对拍——计划
 //! `docs/plans/2026-09-05-kv-mem-zero-ingest-read-through-plan.md` G2 唯一的验收，不变量 R2：
 //! **写透 / 按需读透对一个元素渲出的 `pe` / `ATT_<noun>` / `ATT_UDA` / `pe_owner` 行，必须与
 //! `stream_baseline` 对同一元素渲出的逐字段相同——包括 `pe.sesno`（元素 last-touch 会话）。**
@@ -16,12 +16,12 @@ use std::sync::Arc;
 
 use aios_core::RefnoEnum;
 use aios_core::pdms_types::RefU64;
-use aios_database::data_interface::direct_store::DirectSchema;
-use aios_database::data_interface::e3d_collector::{open_pinned_set, stream_baseline};
-use aios_database::data_interface::ele_data::EleData;
-use aios_database::data_interface::ele_ops::{ElementRows, UdaKeyMap};
-use aios_database::data_interface::frozen_source::FrozenSource;
-use aios_database::data_interface::read_through::{
+use aios_database::e3d_direct::direct_store::DirectSchema;
+use aios_database::e3d_direct::e3d_collector::{open_pinned_set, stream_baseline};
+use aios_e3d_record::ele_data::EleData;
+use aios_database::e3d_direct::ele_ops::{ElementRows, UdaKeyMap};
+use aios_e3d_record::frozen_source::FrozenSource;
+use aios_database::e3d_direct::read_through::{
     ReadThroughCommitCoordinator, ReadThroughSource, ancestors_of, render_rows,
     subtree_with_ancestors, write_through_on,
 };

@@ -6,18 +6,18 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use aios_database::data_interface::direct_store::DbPin;
-use aios_database::data_interface::model_source::{RootDbError, dbnum_of_root_in};
+use aios_database::e3d_direct::direct_store::DbPin;
+use aios_database::fast_model::model_source::{RootDbError, dbnum_of_root_in};
 use e3d_io::{RefNo, read_stats};
 
-const DIRECT_STORE: &str = include_str!("../src/data_interface/direct_store.rs");
-const MODEL_SOURCE: &str = include_str!("../src/data_interface/model_source.rs");
+const DIRECT_STORE: &str = include_str!("../src/e3d_direct/direct_store.rs");
+const MODEL_SOURCE: &str = include_str!("../src/fast_model/model_source.rs");
 const INCREMENT_RECONCILE: &str = include_str!("../crates/aios-increment/src/reconcile.rs");
-const ELEMENT_ATTRIBUTES: &str = include_str!("../src/data_interface/element_attributes.rs");
-const DIRECT_TREE: &str = include_str!("../src/data_interface/direct_tree.rs");
-const REFNO_ROUTE: &str = include_str!("../src/data_interface/refno_route.rs");
-const ROUTE_DIRECTORY: &str = include_str!("../src/data_interface/mdb_route_directory.rs");
-const MDB_READ_STORE: &str = include_str!("../src/data_interface/mdb_read_store.rs");
+const ELEMENT_ATTRIBUTES: &str = include_str!("../src/e3d_direct/element_attributes.rs");
+const DIRECT_TREE: &str = include_str!("../src/model_domain/direct_tree.rs");
+const REFNO_ROUTE: &str = include_str!("../crates/aios-e3d-record/src/refno_route.rs");
+const ROUTE_DIRECTORY: &str = include_str!("../src/e3d_direct/mdb_route_directory.rs");
+const MDB_READ_STORE: &str = include_str!("../src/e3d_direct/mdb_read_store.rs");
 const BOOTSTRAP: &str = include_str!("../src/bootstrap.rs");
 
 /// 去掉 `#[cfg(test)]` 之后的测试模块，只留生产代码；换行统一成 `\n`，Windows 检出的
@@ -53,7 +53,7 @@ fn without_space(source: &str) -> String { source.chars().filter(|c| !c.is_white
 
 #[test]
 fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
-    let watcher = include_str!("../src/data_interface/increment_manager.rs");
+    let watcher = include_str!("../src/runtime_exec/increment_manager.rs");
     let sweep = function_body(watcher, "async fn sweep_watch_dirs(");
     for forbidden in [
         "mdb_memory_store::",
@@ -65,12 +65,18 @@ fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
     }
     let handlers = include_str!("../crates/aios-server/src/handlers/health.rs");
     let health = function_body(handlers, "pub async fn health(");
-    for forbidden in ["mdb_memory_store::", "skeleton_elements", ".get().await"] {
-        assert!(!health.contains(forbidden), "health reintroduced {forbidden}");
+    assert!(health.contains("runtime_status::collect_health("));
+    let runtime_health = include_str!("../src/runtime_exec/runtime_status/health.rs");
+    let collect = function_body(runtime_health, "pub async fn collect_health<F>(");
+    let core = function_body(runtime_health, "fn core_health_snapshot(");
+    for body in [health, collect, core] {
+        for forbidden in ["mdb_memory_store::", "skeleton_elements", ".get().await"] {
+            assert!(!body.contains(forbidden), "health reintroduced {forbidden}");
+        }
     }
-    assert!(health.contains("mdb_route_directory::active("));
+    assert!(core.contains("mdb_route_directory::active("));
     // 缓存统计从共享读视图模块的观测口取，不经任何 provider 的 `.get().await`（那会开服务）。
-    assert!(health.contains("mdb_read_store::cache_stats("));
+    assert!(core.contains("mdb_read_store::cache_stats("));
     let web = include_str!("../crates/aios-server/src/lib.rs");
     let serve = function_body(web, "async fn serve_with_ready(");
     assert!(!serve.contains(".get().await"));
@@ -108,9 +114,9 @@ fn watcher_and_health_do_not_rebuild_or_require_an_element_skeleton() {
 
 #[test]
 fn uda_catalogue_and_spool_do_not_depend_on_the_element_skeleton() {
-    let legacy = production(include_str!("../src/data_interface/mdb_memory_store.rs"));
+    let legacy = production(include_str!("../src/e3d_direct/mdb_memory_store.rs"));
     assert!(!legacy.contains("uda_catalog"));
-    let read_through = include_str!("../src/data_interface/read_through.rs");
+    let read_through = include_str!("../src/e3d_direct/read_through.rs");
     let spool = function_body(read_through, "pub(crate) fn spool_write_through(");
     assert!(!spool.contains("mdb_memory_store::"));
     assert!(spool.contains("UdaCatalogProvider::shared("));
@@ -340,21 +346,28 @@ fn startup_chain_does_not_prewarm_the_element_skeleton() {
 #[test]
 fn the_two_second_loop_refreshes_by_dbnum() {
     let code = BOOTSTRAP.replace("\r\n", "\n");
+    let loops = include_str!("../src/runtime_exec/runtime_loops.rs").replace("\r\n", "\n");
     let core = section(
         &code,
         "async fn run_read_through_runtime(",
         "\npub async fn run_cli(",
     );
-    assert!(core.contains(".poll_generations()"), "循环要经路由目录轮询世代");
+    assert!(
+        core.contains("spawn_read_through_route_poller("),
+        "run_read_through_runtime 必须经 runtime_loops::spawn_read_through_route_poller 启动轮询"
+    );
+    let poller = function_body(&loops, "pub fn spawn_read_through_route_poller(");
+    assert!(poller.contains(".poll_generations()"), "循环要经路由目录轮询世代");
     for needle in [
         "refresh_if_stale(",
         "invalidate_all_receipts(",
         "mdb_memory_store::",
     ] {
         assert!(!core.contains(needle), "run_read_through_runtime 不得含 `{needle}`：文件变化只失效对应 dbnum");
+        assert!(!poller.contains(needle), "spawn_read_through_route_poller 不得含 `{needle}`：文件变化只失效对应 dbnum");
     }
 
-    let refresh = function_body(&code, "async fn targeted_model_refresh(");
+    let refresh = function_body(&loops, "async fn targeted_model_refresh(");
     for needle in [
         "invalidate_receipts_of_dbnum(",
         "snapshot_presence(",

@@ -875,7 +875,7 @@ pub(crate) async fn durable_tube_rows_of_branches(
 }
 
 fn projection_record_to_query(record: ProjectedGeometry, root: e3d_io::refno::RefNo) -> GeomInstQuery {
-    use crate::fast_model::e3d_model_service::persisted_transform;
+    use crate::fast_model::model_types::persisted_transform;
     // Durable inst_relate encodes every non-tube Baked projection with a
     // booled_id; canonical rows and tubi_relate rows do not have one.
     let has_neg = record.tube.is_none() && matches!(&record.shape, ProjectedShape::Baked);
@@ -1055,7 +1055,7 @@ mod tests {
         record.world_transform = world;
         let rows = vec![super::projection_record_to_query(record.clone(), RefNo::new(24381, 2293))];
         let stored: bevy_transform::components::Transform =
-            serde_json::from_value(crate::fast_model::e3d_model_service::transform_value(world)).unwrap();
+            serde_json::from_value(crate::fast_model::model_types::transform_value(world)).unwrap();
         assert_eq!(stored, rows[0].world_trans, "同形查询行就是库上读回来的那份变换");
         assert_eq!(stored.rotation.to_array(), stored_rotation, "库上存的四元数");
         let durable = durable_room_inputs(&rows);

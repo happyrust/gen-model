@@ -1,7 +1,5 @@
 use crate::consts::*;
-use crate::data_interface::db_model::{TUBI_CONNECT_TOL, TUBI_TOL};
-use crate::data_interface::interface::PdmsDataInterface;
-use crate::data_interface::structs::PlantAxisMap;
+use crate::store_ops::structs::PlantAxisMap;
 use crate::fast_model;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, resolve_desi_comp, shared};
 use aios_core::consts::{CIVIL_TYPES, NGMR_OWN_TYPES};
@@ -76,10 +74,19 @@ use tracing::{Level, info_span, instrument};
 
 use std::path::Path;
 
+pub const TUBI_TOL: f32 = 0.1f32;
+
+/// 隐式直管段的连接容差(mm):相邻构件的 leave→arrive 缝隙短于它时视为「已连接的
+/// 背景(2026-08-12 db8000 BRAN 增量取证,RVM 真值对拍):gen-model 的构件坐标与
+/// (实测 `/C-OR-1R345-C`:FTUB2 `POS+HEIG` 距 FTUB3 `POS` 为 1403 vs HEIG 1400,
+/// 太紧,gen-model 给每个关节都合成一段 0.66~2.70mm 的「薄饼管」,再以 leave_refno
+/// 取值 5.0mm 的依据(非拍脑袋):db8000 全部 91 条 tubi 的长度分布在 4.18mm 与
+pub const TUBI_CONNECT_TOL: f32 = 5.0f32;
+
 #[cfg(test)]
 mod staged_write_routing_tests {
     use super::{TubiInvalidReason, TubiRelationSpec, render_tubi_branch_replace, tubi_spec_from};
-    use crate::data_interface::statement_check;
+    use aios_increment::statement_check;
     use aios_core::RefnoEnum;
     use aios_core::prim_geo::{PdmsTubing, TubiSize};
     use bevy_transform::components::Transform;
@@ -696,9 +703,6 @@ pub async fn gen_cata_geos(
     sjus_map_arc: Arc<DashMap<RefnoEnum, (Vec3, f32)>>,
     sender: flume::Sender<ShapeInstancesData>,
 ) -> anyhow::Result<bool> {
-    #[cfg(feature = "profile")]
-    init_chrome_tracing()?;
-
     let total_t = Instant::now();
     let gen_mesh = db_option.gen_mesh;
     let mut local_al_map = Arc::new(DashMap::new());
@@ -716,7 +720,7 @@ pub async fn gen_cata_geos(
 
     let unique_cata_cnt = all_unique_keys.len();
     let batch_size =
-        crate::fast_model::concurrency::geometry_gate().chunk_size(all_unique_keys.len());
+        crate::store_ops::concurrency::geometry_gate().chunk_size(all_unique_keys.len());
     let batch_chunks_cnt = all_unique_keys.len().div_ceil(batch_size);
     let test_refno = db_option.get_test_refno();
     #[cfg(feature = "profile")]
@@ -1555,7 +1559,7 @@ pub async fn query_ngmr_owner(
     let att = aios_core::get_named_attmap(refno).await.unwrap_or_default();
     let owner = att.get_owner();
     let c_ref = att.get_foreign_refno("CREF");
-    let ance_result = crate::data_interface::pe_hierarchy::filter_ancestors_by_type(refno, &NGMR_OWN_TYPES).await?;
+    let ance_result = crate::store_ops::pe_hierarchy::filter_ancestors_by_type(refno, &NGMR_OWN_TYPES).await?;
     let o_ref = ance_result.into_iter().next();
     let geo_att = aios_core::get_named_attmap(ngmr_geo_refno)
         .await
@@ -1640,11 +1644,11 @@ pub async fn gen_cata_geos_parallel_optimized(
     // 信号量（CPU*2 夹 4..16），与其他 fan-out 的宽度互不知情，正是 ADR-041
     info!(
         "⚙️ 并发任务数由几何并发闸限住（额度: {}）",
-        crate::fast_model::concurrency::geometry_gate().quota()
+        crate::store_ops::concurrency::geometry_gate().quota()
     );
 
     // fan-out 的分块宽度与实际许可额度同源，最多只创建 quota 个叶子任务；
-    let batch_size = crate::fast_model::concurrency::geometry_gate().chunk_size(unique_cata_cnt);
+    let batch_size = crate::store_ops::concurrency::geometry_gate().chunk_size(unique_cata_cnt);
 
     info!("📦 批次大小: {}", batch_size);
 
@@ -1662,7 +1666,7 @@ pub async fn gen_cata_geos_parallel_optimized(
         let sender = sender.clone();
         let db_option = db_option.clone();
 
-        let task = crate::fast_model::concurrency::spawn_gated_leaf(async move {
+        let task = crate::store_ops::concurrency::spawn_gated_leaf(async move {
             let batch_start = Instant::now();
 
             info!(
@@ -1940,7 +1944,7 @@ mod tests {
             .use_db("ngmr_owner")
             .await
             .expect("use ns/db");
-        crate::data_interface::embedded_surql::define_embedded_functions_on(&db)
+        crate::store_ops::embedded_surql::define_embedded_functions_on(&db)
             .await
             .expect("define embedded functions");
 
@@ -1993,7 +1997,7 @@ mod tests {
             .expect("seed check");
         let pane_refno = RefnoEnum::from(pane);
         assert_eq!(
-            crate::data_interface::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
+            crate::store_ops::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
                 .await
                 .expect("before reconcile"),
             None
@@ -2016,10 +2020,10 @@ mod tests {
             .expect("fallback query check");
         let fallback: Vec<RefnoEnum> = fb_resp.take(0).expect("take fallback");
 
-        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum)
+        crate::store_ops::tree_idx::reconcile_dbnum_on(&db, dbnum)
             .await
             .expect("reconcile");
-        let indexed = crate::data_interface::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
+        let indexed = crate::store_ops::pe_hierarchy::filter_ancestors_by_type_on(&db, pane_refno, &["STRU", "WALL"])
             .await
             .expect("indexed query").expect("indexed should be Some");
         assert_eq!(indexed, fallback);

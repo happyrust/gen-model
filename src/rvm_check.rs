@@ -11,9 +11,9 @@ use aios_rvm_check::{RvmCheckHost, RvmCheckSection, RvmTaskSink, RvmTreeDb, RvmT
 use e3d_io::db_element::DbMetadata;
 use serde_json::Value;
 
-use crate::data_interface::direct_store::DirectSchema;
-use crate::data_interface::direct_tree::DirectTreeService;
-use crate::data_interface::task_registry::{TASK_KIND_RVM_CHECK, TaskRegistry, TaskState};
+use crate::e3d_direct::direct_store::DirectSchema;
+use crate::model_domain::direct_tree::DirectTreeService;
+use crate::store_ops::task_registry::{TASK_KIND_RVM_CHECK, TaskRegistry, TaskState};
 
 pub use aios_rvm_check::check::*;
 
@@ -78,7 +78,7 @@ impl RvmCheckHost for GenModelRvmCheckHost {
         crate::fast_model::manifold_tessellate::tessellate_libgm_param(param)
     }
 
-    fn default_e3d_version(&self) -> &'static str { crate::data_interface::direct_store::DEFAULT_E3D_VERSION }
+    fn default_e3d_version(&self) -> &'static str { crate::e3d_direct::direct_store::DEFAULT_E3D_VERSION }
 
     fn configured_e3d_version(&self) -> anyhow::Result<Option<String>> {
         crate::options::configured_e3d_version().map_err(anyhow::Error::msg)
@@ -87,7 +87,7 @@ impl RvmCheckHost for GenModelRvmCheckHost {
     fn rvm_check_section(&self) -> RvmCheckSection { crate::options::rvm_check_section() }
 
     fn configured_search_roots(&self) -> Vec<PathBuf> {
-        crate::data_interface::mdb_closure::search_roots(&aios_core::get_db_option())
+        crate::e3d_direct::mdb_closure::search_roots(&aios_core::get_db_option())
     }
 
     fn template_dir_from_env(&self) -> anyhow::Result<PathBuf> {
@@ -110,23 +110,23 @@ impl RvmCheckHost for GenModelRvmCheckHost {
     }
 
     fn normalize_path_input(&self, raw: &str) -> PathBuf {
-        crate::data_interface::project_paths::normalize_path_input(raw)
+        crate::e3d_direct::project_paths::normalize_path_input(raw)
     }
 
     fn path_key(&self, path: &Path) -> String {
-        crate::data_interface::project_paths::path_key(path)
+        crate::e3d_direct::project_paths::path_key(path)
     }
 
     fn logical_components(&self, path: &Path) -> Vec<String> {
-        crate::data_interface::project_paths::logical_components(path)
+        crate::e3d_direct::project_paths::logical_components(path)
     }
 
     fn is_absolute_input(&self, raw: &str) -> bool {
-        crate::data_interface::project_paths::is_absolute_input(raw)
+        crate::e3d_direct::project_paths::is_absolute_input(raw)
     }
 
     fn collect_db_dirs_in(&self, project_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-        Ok(crate::data_interface::project_paths::collect_db_dirs_in(
+        Ok(crate::e3d_direct::project_paths::collect_db_dirs_in(
             project_dir,
         )?)
     }

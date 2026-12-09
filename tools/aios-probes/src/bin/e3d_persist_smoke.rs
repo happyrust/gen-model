@@ -136,7 +136,7 @@ async fn main() -> anyhow::Result<()> {
         other => anyhow::bail!("--roots 只认 zone | file | site，给的是 {other}"),
     };
     println!("ROOTS level={roots_level} count={}", roots.len());
-    let gate_before = aios_database::fast_model::concurrency::snapshot();
+    let gate_before = aios_database::store_ops::concurrency::snapshot();
     // 生成那一段的分档账：`model root generated` 只答「墙钟压在哪一根」，这两档答
     // 「那一根里面是哪一层」——几何侧的 choke point（e3d-model 自己的 RAII 计时器，
     // 各档**嵌套**、不可相加）与源库读取（e3d-io 的读计数）。都是进程级累计量，
@@ -146,13 +146,13 @@ async fn main() -> anyhow::Result<()> {
         .generate_and_persist_roots(
             dbnum,
             &roots,
-            aios_database::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback,
+            aios_database::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback,
             None,
         )
         .await
         .with_context(|| format!("生成 {dbnum}"))?;
     let generated_at = started.elapsed();
-    let gate_after = aios_database::fast_model::concurrency::snapshot();
+    let gate_after = aios_database::store_ops::concurrency::snapshot();
 
     // 生成这两行先打出来再去等落库：落库挂了的时候，生成侧的数正是要看的那份，
     println!(
@@ -186,10 +186,12 @@ async fn main() -> anyhow::Result<()> {
         return batched_persist(dbnum).await;
     }
 
-    let flushed =
-        model_db_adapter::wait_until_model_rows_are_durable(dbnum, Duration::from_secs(1800))
-            .await
-            .with_context(|| format!("落库 {dbnum}"))?;
+    let flushed = aios_database::fast_model::model_write_behind::wait_until_model_rows_are_durable(
+        dbnum,
+        Duration::from_secs(1800),
+    )
+    .await
+    .with_context(|| format!("落库 {dbnum}"))?;
     let persisted_at = started.elapsed();
 
     // 这个「用时」是**生成收尾之后还要等的那一截**，不是落库总耗时：持久介质上
@@ -808,7 +810,7 @@ async fn directed(dbnum: u32, root: &str) -> anyhow::Result<()> {
         .generate_and_persist_roots(
             dbnum,
             &roots,
-            aios_database::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback,
+            aios_database::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback,
             None,
         )
         .await
@@ -819,10 +821,12 @@ async fn directed(dbnum: u32, root: &str) -> anyhow::Result<()> {
         report.upserted, report.removed, report.failed, generated_at,
     );
 
-    let flushed =
-        model_db_adapter::wait_until_model_rows_are_durable(dbnum, Duration::from_secs(1800))
-            .await
-            .with_context(|| format!("落库根 {root}"))?;
+    let flushed = aios_database::fast_model::model_write_behind::wait_until_model_rows_are_durable(
+        dbnum,
+        Duration::from_secs(1800),
+    )
+    .await
+    .with_context(|| format!("落库根 {root}"))?;
     println!("PERSIST 介质={:?} 根={} 收尾用时={:?}", flushed.medium, flushed.roots, started.elapsed() - generated_at);
     Ok(())
 }

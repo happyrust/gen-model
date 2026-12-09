@@ -18,86 +18,25 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 
-use crate::data_interface::db_file_header::DbFileHeader;
-use crate::data_interface::element_attributes::{ElementAttributeService, PinnedRead};
-use crate::data_interface::geom_error::GeometryFailurePolicy;
-use crate::fast_model::e3d_model_service::{
-    E3dModelService, SnapshotSourceError, apply_geometry_delta_on, current_mdb_sources,
+use aios_e3d_record::db_file_header::DbFileHeader;
+use crate::e3d_direct::element_attributes::{ElementAttributeService, PinnedRead};
+use crate::store_ops::geom_error::GeometryFailurePolicy;
+use crate::fast_model::e3d_model_service::{E3dModelService, apply_geometry_delta_on};
+use crate::fast_model::model_types::parse_refno;
+pub use crate::fast_model::source_inputs::{
+    HistoricalModelError, ResolvedSession, SessionSelector, parse_selector,
 };
+use crate::fast_model::source_inputs::{
+    SnapshotSourceError, current_mdb_sources, resolve_session,
+};
+#[cfg(test)]
+use crate::fast_model::source_inputs::{ChainTime, select_session_at, time_of};
 use crate::fast_model::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope,
 };
 use crate::fast_model::time_resolve::{SelectAt, select_latest_at};
 
 pub const MAX_HISTORY_ELEMENTS: usize = 100_000;
-
-#[derive(Debug, Clone)]
-pub enum SessionSelector {
-    Latest,
-    Sesno(u32),
-    At(DateTime<FixedOffset>),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResolvedSession {
-    pub requested: String,
-    pub sesno: u32,
-    pub session_time: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct HistoricalModelRequest {
-    pub dbnum: u32,
-    pub refno: RefNo,
-    pub selector: SessionSelector,
-    pub failure_policy: GeometryFailurePolicy,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistoricalModelReport {
-    pub snapshot_key: String,
-    pub dbnum: u32,
-    pub refno: String,
-    pub resolved_session: ResolvedSession,
-    pub source_file: String,
-    pub source_fingerprint: String,
-    pub visited: usize,
-    pub generated: usize,
-    pub failed: usize,
-    pub skipped: usize,
-    pub upserted: usize,
-    pub shared_instances: usize,
-    pub baked_instances: usize,
-    pub mesh_written: usize,
-    pub mesh_reused: usize,
-    #[serde(default)]
-    pub mesh_repaired: usize,
-    pub unique_meshes: usize,
-    pub elapsed_ms: u128,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HistoricalModelError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl HistoricalModelError {
-    pub fn new(code: &'static str, error: impl std::fmt::Display) -> Self {
-        Self {
-            code,
-            message: error.to_string(),
-        }
-    }
-}
-
-impl std::fmt::Display for HistoricalModelError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl std::error::Error for HistoricalModelError {}
 
 /// `tool=attributes` 裁决完入参之后要读的东西：哪份回执、哪个构件、单元根是谁。
 #[derive(Debug)]
@@ -245,7 +184,7 @@ impl HistoricalModelStore {
                     format!("snapshot 不存在（已 DELETE 或从未 generate）: {snapshot_key}"),
                 )
             })?;
-        let target = crate::fast_model::e3d_model_service::parse_refno(refno)
+        let target = parse_refno(refno)
             .map_err(|error| HistoricalModelError::new("INVALID_REFNO", format!("{error:#}")))?;
         if target.dbno() != report.dbnum {
             return Err(HistoricalModelError::new(
@@ -256,8 +195,7 @@ impl HistoricalModelStore {
                 ),
             ));
         }
-        let unit =
-            crate::fast_model::e3d_model_service::parse_refno(&report.refno).map_err(|error| {
+        let unit = parse_refno(&report.refno).map_err(|error| {
                 HistoricalModelError::new(
                     "SNAPSHOT_NOT_FOUND",
                     format!(
@@ -340,7 +278,7 @@ pub fn read_attributes_at(
     target: RefNo,
     unit: Option<RefNo>,
 ) -> Result<
-    Option<crate::data_interface::element_attributes::ElementAttributesResponse>,
+    Option<crate::e3d_direct::element_attributes::ElementAttributesResponse>,
     HistoricalModelError,
 > {
     let header = DbFileHeader::read(file)
@@ -686,99 +624,35 @@ pub fn source_service() -> anyhow::Result<E3dModelService> {
     E3dModelService::from_source_files(pins, locator, crate::options::meshes_dir_for(option))
 }
 
-/// 解一个库文件上的时点选择。**当前投影解「最新」也走这里**（ADR-054 实施约束 1：一把尺子），
-pub(crate) fn resolve_session(
-    path: &Path,
-    selector: &SessionSelector,
-) -> Result<ResolvedSession, HistoricalModelError> {
-    match selector {
-        SessionSelector::Latest => {
-            let engine = ReadOnlyEngine::open(path)
-                .map_err(|e| HistoricalModelError::new("SESSION_NOT_FOUND", e))?;
-            let sesno = engine.session().sesno;
-            Ok(ResolvedSession {
-                requested: "latest".to_string(),
-                sesno,
-                session_time: session_chain_times(path)
-                    .ok()
-                    .and_then(|chain| time_of(&chain, sesno)),
-            })
-        }
-        SessionSelector::Sesno(sesno) => {
-            ReadOnlyEngine::open_at(path, *sesno)
-                .map_err(|e| HistoricalModelError::new("SESSION_NOT_FOUND", e))?;
-            Ok(ResolvedSession {
-                requested: format!("sesno:{sesno}"),
-                sesno: *sesno,
-                session_time: session_chain_times(path)
-                    .ok()
-                    .and_then(|chain| time_of(&chain, *sesno)),
-            })
-        }
-        SessionSelector::At(requested) => {
-            let chain = session_chain_times(path)?;
-            let (sesno, time) = select_session_at(&chain, requested)?;
-            Ok(ResolvedSession {
-                requested: format!("time:{}", requested.to_rfc3339()),
-                sesno,
-                session_time: Some(time),
-            })
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct HistoricalModelRequest {
+    pub dbnum: u32,
+    pub refno: RefNo,
+    pub selector: SessionSelector,
+    pub failure_policy: GeometryFailurePolicy,
 }
 
-/// 时点 `t` 落在哪条会话上：**从链头往回走，第一条时刻 ≤ t 的会话**。
-/// 整条链都晚：AvevaMarineSample 的 443 个库里 423 个如此，最大倒退 13.6 年。
-fn select_session_at(
-    chain: &[ChainTime],
-    requested: &DateTime<FixedOffset>,
-) -> Result<(u32, String), HistoricalModelError> {
-    // 链上的时刻都由 `session_chain_times` 用 `rfc3339()` 写出，必能解回；
-    match select_latest_at(
-        chain,
-        |entry| DateTime::parse_from_rfc3339(&entry.time).ok(),
-        *requested,
-    ) {
-        SelectAt::Found(entry) => Ok((entry.sesno, entry.time.clone())),
-        SelectAt::BeforeOldest => Err(HistoricalModelError::new(
-            "TIME_BEFORE_OLDEST_SESSION",
-            requested.to_rfc3339(),
-        )),
-        SelectAt::NoTimed => Err(HistoricalModelError::new(
-            "SESSION_TIME_UNAVAILABLE",
-            "source has no decodable session timestamps",
-        )),
-    }
-}
-
-/// 一条会话的号与时刻。**装在 `Vec` 里而不是 `HashMap`，因为顺序是链序**——
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ChainTime {
-    sesno: u32,
-    time: String,
-}
-
-/// 整条会话链的时刻，**旧 → 新**（`session_chain` 就是这个方向）。
-/// 整条链一次读完（e3d-io `DbView::walk_sessions`），时刻解法与旧 `get_dt` 相同；
-fn session_chain_times(path: &Path) -> Result<Vec<ChainTime>, HistoricalModelError> {
-    let chain = crate::data_interface::db_file_header::session_chain(path)
-        .map_err(|e| HistoricalModelError::new("SESSION_TIME_UNAVAILABLE", e))?;
-    Ok(chain
-        .iter()
-        .filter_map(|stamp| {
-            stamp.rfc3339().map(|time| ChainTime {
-                sesno: stamp.sesno,
-                time,
-            })
-        })
-        .collect())
-}
-
-fn time_of(chain: &[ChainTime], sesno: u32) -> Option<String> {
-    chain
-        .iter()
-        .find(|entry| entry.sesno == sesno)
-        .map(|entry| entry.time.clone())
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoricalModelReport {
+    pub snapshot_key: String,
+    pub dbnum: u32,
+    pub refno: String,
+    pub resolved_session: ResolvedSession,
+    pub source_file: String,
+    pub source_fingerprint: String,
+    pub visited: usize,
+    pub generated: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub upserted: usize,
+    pub shared_instances: usize,
+    pub baked_instances: usize,
+    pub mesh_written: usize,
+    pub mesh_reused: usize,
+    #[serde(default)]
+    pub mesh_repaired: usize,
+    pub unique_meshes: usize,
+    pub elapsed_ms: u128,
 }
 
 pub(crate) fn source_fingerprint(path: &Path) -> anyhow::Result<String> {
@@ -805,23 +679,6 @@ fn validate_snapshot_key(value: &str) -> anyhow::Result<()> {
         "invalid snapshot key {value:?}"
     );
     Ok(())
-}
-
-pub fn parse_selector(
-    sesno: Option<u32>,
-    time: Option<&str>,
-) -> Result<SessionSelector, HistoricalModelError> {
-    match (sesno, time) {
-        (Some(_), Some(_)) => Err(HistoricalModelError::new(
-            "INVALID_SELECTOR",
-            "sesno and time are mutually exclusive",
-        )),
-        (Some(value), None) => Ok(SessionSelector::Sesno(value)),
-        (None, Some(value)) => DateTime::parse_from_rfc3339(value)
-            .map(SessionSelector::At)
-            .map_err(|e| HistoricalModelError::new("INVALID_SELECTOR", e)),
-        (None, None) => Ok(SessionSelector::Latest),
-    }
 }
 
 #[cfg(test)]

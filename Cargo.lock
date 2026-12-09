@@ -172,14 +172,18 @@ dependencies = [
  "anyhow",
  "bincode",
  "chrono",
+ "dashmap 7.0.0-rc2",
  "e3d-attlib 0.1.1",
  "e3d-io",
  "glam 0.33.12",
  "hex",
+ "log",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "surrealdb",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -254,6 +258,8 @@ name = "aios-probes"
 version = "0.1.0"
 dependencies = [
  "aios-database",
+ "aios-e3d-record",
+ "aios-increment",
  "aios-workspace-hack",
  "aios_core",
  "anyhow",
@@ -284,6 +290,8 @@ name = "aios-py"
 version = "0.1.0"
 dependencies = [
  "aios-database",
+ "aios-e3d-record",
+ "aios-increment",
  "aios-server",
  "aios_core",
  "anyhow",
@@ -419,8 +427,11 @@ name = "aios-server"
 version = "0.1.65"
 dependencies = [
  "aios-database",
+ "aios-db-hex",
+ "aios-e3d-record",
  "aios-increment",
  "aios-review",
+ "aios-scosel",
  "aios-surface-clearance",
  "aios-workspace-hack",
  "aios_core",

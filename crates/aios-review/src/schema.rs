@@ -1,6 +1,6 @@
 //! 校审域 · 首启建表建索引。
 //! DDL 本体在 `rs_surreal/review/review_tables.surql`，`include_str!` 冻进二进制
-//! （同 `data_interface::embedded_surql` 的纪律：函数与表定义随代码版本走，不靠部署目录里
+//! （同 `runtime_exec::embedded_surql` 的纪律：函数与表定义随代码版本走，不靠部署目录里
 //! 触发点是 [`super::db::fresh_review_db`]：六个业务子模块每次操作前本来就要取一次句柄，
 //! （`ensure_review_query_indexes` / `ensure_review_workflow_history_schema`）分别懒加载，
 

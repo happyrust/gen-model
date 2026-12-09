@@ -411,7 +411,7 @@ pub async fn spatial_nearby_tree(
         &params,
         centerline.as_ref(),
         service,
-        aios_database::data_interface::generation_root::configured_delivery_unit_types(),
+        aios_database::model_domain::generation_root::configured_delivery_unit_types(),
         options,
     )
     .await?;
@@ -445,7 +445,7 @@ pub async fn spatial_room_tree(
         &params,
         None,
         service,
-        aios_database::data_interface::generation_root::configured_delivery_unit_types(),
+        aios_database::model_domain::generation_root::configured_delivery_unit_types(),
         options,
     )
     .await?;

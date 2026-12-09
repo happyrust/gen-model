@@ -541,7 +541,7 @@ mod tests {
         let needle = ["RoomLoadPolicy::", "Regenerate"].concat();
         assert_eq!(
             production_sites(&needle),
-            vec!["crates/aios-server/src/handlers/rooms.rs::run_rooms_rebuild".to_string()],
+            vec!["room/rebuild.rs::run_rooms_rebuild".to_string()],
             "要「全部重新生成」的生产调用点变了"
         );
 

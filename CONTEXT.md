@@ -2,7 +2,7 @@
 
 ## 1. RefNo 路由与增量生成根
 
-- **RefNo 库归属**：唯一合法解算入口为 `data_interface::refno_route::refno_dbnum()`（`word0` 按位解码）；禁止别处重写位公式或回退全局反查表。_Avoid_: 把 `word0` 当 `dbnum`、逐库试查。
+- **RefNo 库归属**：唯一合法解算入口为 `aios_e3d_record::refno_route::refno_dbnum()`（`word0` 按位解码）；禁止别处重写位公式或回退全局反查表。_Avoid_: 把 `word0` 当 `dbnum`、逐库试查。
 - **最小交付单元（MDU）与生成根**：默认 `BRAN / HANG / SUPPO / EQUI`，由项目配置决定；`WORL/WORLD/SITE/ZONE/FTUB` 恒拒绝成为生成根。交付删除记录（`datacenter_delete`）仅记录已发布交付单元自身的首次删除/改名事件（`INSERT IGNORE`）。
 - **名称口径与接替**：自动命名（`/Copy-of-` 等）视为无名构件；旧有名单元让出名称后由同库新单元接替，旧删除记录标为「已被接替」。
 

@@ -2,9 +2,9 @@
 //! S/T states and their attribute diff are fixture adapters. Classification, root
 //! planning, baking, rotated bounds, memory commits and room predicates are real.
 use super::*;
-use crate::data_interface::generation_root::{GenerationRoot, GenerationRootKind, refno_from_e3d};
-use crate::data_interface::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
-use crate::data_interface::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
+use crate::model_domain::generation_root::{GenerationRoot, GenerationRootKind, refno_from_e3d};
+use crate::model_domain::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
+use crate::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
 use crate::fast_model::room_model::{ MemoryRoomCalculator, RoomPanelMap, RoomPanels, box_mesh_for_test, };
 use crate::fast_model::room_resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
 use e3d_model::element_diff::ElementDiff;

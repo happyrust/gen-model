@@ -10,7 +10,7 @@
 #   3. src/、tests/、python/src/ 的代码行不许写 `pdms_io::` / `use pdms_io`，也不许再挂
 #      `feature = "legacy_pdms_io"` / `"legacy_session_replay"` 门。
 #
-# 第 2、3 条另有 `data_interface::mod.rs::legacy_pdms_io_guard` 两条源码测试逐文件判定；
+# 第 2、3 条另有 `runtime_exec::mod.rs::legacy_pdms_io_guard` 两条源码测试逐文件判定；
 # 这里是不进 cargo test 也能跑的「文件级」同款扫描。对拍的判据是 E3D TTY 录下的会话链 / 宏
 # （tests/db8000_session_pairs 夹具、scripts/e3d/Test-TtyNetWindow.ps1、verify_db8000_bran_window.ps1），
 # 不是第二套解析器——所以 old-pdms-io 连「参照臂」这个身份也不再有。

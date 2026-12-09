@@ -74,7 +74,7 @@ impl std::fmt::Display for DirectAttrError {
 impl std::error::Error for DirectAttrError {}
 
 /// `ElementExtraction` → `NamedAttrMap`，按 `attr_types` 语义表投影定形，形状冲突时保留物理自然值。
-pub fn to_named_attmap(extraction: &ElementExtraction) -> Result<DirectAttrs, DirectAttrError> {
+pub fn to_named_attmap(extraction: &ElementExtraction, dictionary: &e3d_attlib::AttlibData) -> Result<DirectAttrs, DirectAttrError> {
     let refno = refu64(extraction.refno);
     let noun = extraction
         .noun_name
@@ -93,7 +93,7 @@ pub fn to_named_attmap(extraction: &ElementExtraction) -> Result<DirectAttrs, Di
     map.insert("TYPE".to_string(), NamedAttrValue::StringType(noun.to_string()));
 
     for attribute in &extraction.attributes {
-        convert_one(attribute, &attr_types::lookup_attr_type, &mut map, &mut out);
+        convert_one(attribute, dictionary, &|name| attr_types::lookup_attr_type(dictionary, name), &mut map, &mut out);
     }
 
     out.map = NamedAttrMap { map };
@@ -102,6 +102,7 @@ pub fn to_named_attmap(extraction: &ElementExtraction) -> Result<DirectAttrs, Di
 
 fn convert_one(
     attribute: &ExtractedAttribute,
+    dictionary: &e3d_attlib::AttlibData,
     declared_type: &dyn Fn(&str) -> Option<AttrSemanticType>,
     map: &mut BTreeMap<String, NamedAttrValue>,
     out: &mut DirectAttrs,
@@ -149,7 +150,7 @@ fn convert_one(
 
     let semantics = attribute
         .semantics
-        .or_else(|| attr_types::lookup_attr_semantics(name));
+        .or_else(|| attr_types::lookup_attr_semantics(dictionary, name));
 
     if declared == AttrSemanticType::String
         && semantics.is_some_and(|s| s.is_word_like() && !s.is_angle())
@@ -375,7 +376,7 @@ mod tests {
         let declared_type = move |_: &str| Some(declared);
         let mut map = BTreeMap::new();
         let mut out = DirectAttrs::default();
-        convert_one(&attribute, &declared_type, &mut map, &mut out);
+        convert_one(&attribute, attr_types::fixture_dictionary(), &declared_type, &mut map, &mut out);
         (map, out)
     }
 
@@ -491,7 +492,7 @@ mod tests {
                 DescriptorValue::RefNoArray(vec![RefNo::new(0, 0), RefNo::new(0, 0)]),
             )],
         );
-        let converted_empty = to_named_attmap(&empty_crfa).expect("empty CRFA converts");
+        let converted_empty = to_named_attmap(&empty_crfa, attr_types::fixture_dictionary()).expect("empty CRFA converts");
         assert!(!converted_empty.map.map.contains_key("CRFA"));
         assert_eq!(converted_empty.unset, vec!["CRFA".to_string()]);
         assert!(converted_empty.view_divergence.is_empty());
@@ -509,7 +510,7 @@ mod tests {
                 decoded("CACHID", DescriptorValue::Int(1)),
             ],
         );
-        let converted = to_named_attmap(&populated).expect("HROD converts");
+        let converted = to_named_attmap(&populated, attr_types::fixture_dictionary()).expect("HROD converts");
         assert_eq!(
             converted.map.get_val("CRFA"),
             Some(&NamedAttrValue::RefU64Array(vec![
@@ -529,7 +530,7 @@ mod tests {
             vec![decoded("RAWREF", DescriptorValue::RefNo(RefNo::new(0, 0)))],
         );
         let converted_null_scalar =
-            to_named_attmap(&null_scalar_rawref).expect("null scalar RAWREF converts");
+            to_named_attmap(&null_scalar_rawref, attr_types::fixture_dictionary()).expect("null scalar RAWREF converts");
         assert!(!converted_null_scalar.map.map.contains_key("RAWREF"));
         assert_eq!(converted_null_scalar.unset, vec!["RAWREF".to_string()]);
         assert!(converted_null_scalar.view_divergence.is_empty());
@@ -541,7 +542,7 @@ mod tests {
             vec![decoded("RAWREF", DescriptorValue::RefNo(RefNo::new(100, 1)))],
         );
         let converted_live_scalar =
-            to_named_attmap(&live_scalar_rawref).expect("live scalar RAWREF converts");
+            to_named_attmap(&live_scalar_rawref, attr_types::fixture_dictionary()).expect("live scalar RAWREF converts");
         assert_eq!(
             converted_live_scalar.map.get_val("RAWREF"),
             Some(&NamedAttrValue::RefU64Type(refu64(RefNo::new(100, 1))))
@@ -633,7 +634,7 @@ mod tests {
     #[test]
     fn zero_attribute_descriptor_noun_such_as_taba_converts_cleanly() {
         let extraction = extraction_for(RefNo::new(15_198, 3), RefNo::new(15_198, 1), "TABA", Vec::new());
-        let converted = to_named_attmap(&extraction).expect("zero-attr TABA should convert");
+        let converted = to_named_attmap(&extraction, attr_types::fixture_dictionary()).expect("zero-attr TABA should convert");
         assert_eq!(converted.map.get_type_str(), "TABA");
         assert_eq!(converted.map.get_refno(), Some(RefnoEnum::from(RefU64::from_two_nums(15_198, 3))));
         assert!(converted.shape_conflicts.is_empty());
@@ -651,7 +652,7 @@ mod tests {
                 decoded("ZMYUNKN", DescriptorValue::Int(42)),
             ],
         );
-        let converted = to_named_attmap(&extraction).expect("E3D 2.1 AUXFN should convert");
+        let converted = to_named_attmap(&extraction, attr_types::fixture_dictionary()).expect("E3D 2.1 AUXFN should convert");
         assert_eq!(converted.map.get_vec3("POS"), Some(Vec3::new(1.0, 2.0, 3.0)));
         assert_eq!(converted.map.get_str("NAME"), Some("/AUXFN1"));
         assert_eq!(converted.map.get_val("ZMYUNKN"), Some(&NamedAttrValue::IntegerType(42)));
@@ -661,7 +662,7 @@ mod tests {
     #[test]
     fn semantic_categories_convert_faithfully_against_attlib() {
         let mut align_attr = decoded("ALIGN", DescriptorValue::Int(e3d_attlib::db1_hash("VERT") as i32));
-        align_attr.semantics = attr_types::lookup_attr_semantics("ALIGN");
+        align_attr.semantics = attr_types::lookup_attr_semantics(attr_types::fixture_dictionary(), "ALIGN");
         let align_fallback_attr = decoded("ALIGN", DescriptorValue::Int(e3d_attlib::db1_hash("HORI") as i32));
 
         let extraction = extraction_for(
@@ -685,7 +686,7 @@ mod tests {
                 decoded("CRFA", DescriptorValue::RefNoArray(vec![RefNo::new(8001, 30)])),
             ],
         );
-        let converted = to_named_attmap(&extraction).expect("semantic categories should convert");
+        let converted = to_named_attmap(&extraction, attr_types::fixture_dictionary()).expect("semantic categories should convert");
         assert_eq!(converted.map.get_vec3("POS"), Some(Vec3::new(1.0, 2.0, 3.0)));
         assert_eq!(converted.map.get_vec3("ORI"), Some(Vec3::new(0.0, 90.0, 0.0)));
         assert_eq!(converted.map.get_vec3("HDIR"), Some(Vec3::new(0.0, 0.0, 1.0)));
@@ -716,7 +717,7 @@ mod tests {
             "PIPE",
             vec![align_fallback_attr, decoded("BDIA", DescriptorValue::Int(42))],
         );
-        let converted_fallback = to_named_attmap(&fallback_ext).expect("ALIGN fallback and BDIA should convert");
+        let converted_fallback = to_named_attmap(&fallback_ext, attr_types::fixture_dictionary()).expect("ALIGN fallback and BDIA should convert");
         assert_eq!(converted_fallback.map.get_str("ALIGN"), Some("HORI"));
         assert_eq!(converted_fallback.map.get_val("BDIA"), Some(&NamedAttrValue::IntegerType(42)));
         assert_eq!(converted_fallback.view_divergence.len(), 1);

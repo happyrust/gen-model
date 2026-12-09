@@ -194,7 +194,7 @@ fn a_commit_serialized_before_the_scope_field_reads_back_as_whole_root() {
 }
 
 fn shared_recipe(records: &[ProjectedGeometry]) -> (String, usize) {
-    crate::fast_model::e3d_model_service::manifest_hash(records).expect("serializable")
+    crate::fast_model::model_memory_store::manifest_hash(records).expect("serializable")
 }
 
 /// `root_projection_complete` 那道「记录数 == geometry_count」的核。别的几格照调用方的。
@@ -659,8 +659,8 @@ fn room_input_adapter_uses_resident_sources_not_ref0_as_dbnum() {
     assert_eq!(rows, vec![geometry.clone()]);
     let inst = rows[0].room_inst();
     assert!(inst.has_neg, "baked memory records must match durable booled_id records");
-    assert_eq!(inst.refno, crate::data_interface::generation_root::refno_from_e3d(source));
-    assert_eq!(inst.owner, crate::data_interface::generation_root::refno_from_e3d(parent));
+    assert_eq!(inst.refno, crate::model_domain::generation_root::refno_from_e3d(source));
+    assert_eq!(inst.owner, crate::model_domain::generation_root::refno_from_e3d(parent));
     assert_eq!(inst.world_trans.translation, glam::Vec3::new(3.0, 4.0, 5.0));
     assert_eq!(inst.insts[0].geo_hash, geometry.mesh_id);
     assert!(store.room_records_for_members(&BTreeSet::from([packed_refno(parent)])).is_empty());
@@ -1881,4 +1881,33 @@ fn point_sets_follow_whole_root_commits_and_leave_with_the_root() {
     store.commit(ProjectionScope::Current, vec![whole_root("v5", Some(vec![set(5)]))]);
     store.clear_dbnum(&RemovalAuthority::for_tests(), 7997);
     assert!(store.point_sets_of_root(ProjectionScope::Current, root).is_none());
+}
+
+/// 凭证只许删除入口发：`issue` 的调用在整个 `src/` 里只出现在 `runtime_exec/projection_removal.rs`。
+/// 凭证类型为了分层住在存储这边，编译器不再拦得住别处造它，这条守卫接手。
+#[test]
+fn only_the_removal_entry_issues_the_authority() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // 认方法名本身，不认类型名：给类型起个别名再调、或者把函数当值传，也都得写出这个名字。全仓只有凭证有叫这个名字的方法。
+    let needle = concat!("::", "issue");
+    let mut callers = Vec::new();
+    for entry in walkdir::WalkDir::new(&src).into_iter().filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).expect("read source");
+        let named = text.lines().any(|line| {
+            let code = line.trim_start();
+            !code.starts_with("//")
+                && code.match_indices(needle).any(|(at, _)| {
+                    !code[at + needle.len()..].starts_with(|next: char| next.is_alphanumeric() || next == '_')
+                })
+        });
+        if named {
+            callers.push(path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/"));
+        }
+    }
+    callers.sort();
+    assert_eq!(callers, ["runtime_exec/projection_removal.rs"]);
 }

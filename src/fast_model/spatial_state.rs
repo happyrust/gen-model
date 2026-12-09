@@ -61,7 +61,7 @@ impl SpatialTreeState {
 /// - 数据批次提交后的空间收敛与发布（`reconcile_spatial_pending`，经
 ///   `DATA_COMMIT_SERIAL` → 本锁）；
 /// - direct/non-staged 指针事务到内存树同步（`aabb_refresh` 直写、
-///   `helper::delete_room_membership` 直写删除）；
+///   `delete_helper::delete_room_membership` 直写删除）；
 /// - 快照落盘（`persist_aabb_tree*`）与启动装载。
 pub(crate) static SPATIAL_STATE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

@@ -252,11 +252,11 @@ class ServiceLogShapeTests(unittest.TestCase):
     """预算脚本的正则吃的是服务自己打的这几行；源码里的格式串一改，这里先红，提醒同时改 scripts/increment_budget.py。"""
 
     SHAPES = {
-        "src/data_interface/increment_pipeline.rs": [
+        "src/runtime_exec/increment_pipeline.rs": [
             "IncrementPipeline 阶段耗时 dbnum={dbnum} db_type={db_type} 元素={elements}: ",
             "collect={}ms plan={}ms",
         ],
-        "src/data_interface/batch_worker.rs": [
+        "src/runtime_exec/batch_worker.rs": [
             "[增量] 执行完毕 task={task_id} dbnum={dbnum} 状态={state} ",
             "会话区间={start_sesno}..={end_sesno} ",
             "合计={} 总耗时={total_ms}ms",
@@ -269,7 +269,7 @@ class ServiceLogShapeTests(unittest.TestCase):
             '"model.source.begin" => "准备模型数据源"',
             '"finished" => "处理结束"',
         ],
-        "src/data_interface/model_refresh.rs": [
+        "src/runtime_exec/model_refresh.rs": [
             'Operation::begin("model.source.begin"',
             "dbnum={dbnum} roots={roots:?}",
         ],

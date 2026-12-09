@@ -58,7 +58,7 @@ impl DraftProjectProvider {
             return paths.clone();
         }
         let db_option = aios_core::get_db_option();
-        let closure = aios_database::data_interface::mdb_closure::resolve_for(db_option);
+        let closure = aios_database::e3d_direct::mdb_closure::resolve_for(db_option);
         let plan = closure.watch_dir_plan();
 
         let mut db_dirs = Vec::new();

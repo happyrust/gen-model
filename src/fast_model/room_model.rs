@@ -19,7 +19,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use crate::data_interface::dbnum_state::escape_surql_str;
+use crate::store_ops::dbnum_state::escape_surql_str;
 
 fn render_room_edge_row(
     panel: RefnoEnum,
@@ -586,7 +586,7 @@ fn fill_panel_index_from_resident(
 /// 走图遍历的边目标（`{pe_key}<-room_relate`），**不要**写成
 /// `WHERE out IN [..]`：谓词形式拿不到边索引，退化成边表全扫，成本随全库边数线性涨
 /// 而与本页元素数无关。8000 实测（`room_relate` 13.7 万条边）：一页 12 个元素的同一
-/// `helper.rs::render_room_membership_delete`。
+/// `store_ops::relate_delete::render_room_membership_delete`。
 fn render_element_room_history(elements: &[RefnoEnum]) -> String {
     let targets = elements
         .iter()
@@ -718,7 +718,7 @@ pub(crate) trait RoomInput {
 
 impl RoomInput for crate::fast_model::model_memory_store::ProjectedGeometry {
     fn element(&self) -> RefnoEnum {
-        crate::data_interface::generation_root::refno_from_e3d(self.source_refno)
+        crate::model_domain::generation_root::refno_from_e3d(self.source_refno)
     }
 
     fn label(&self) -> String {
@@ -758,7 +758,7 @@ pub(crate) fn projected_mesh_to_world(
     canonical_local: Option<DMat4>,
     implied_tube: bool,
 ) -> DMat4 {
-    use crate::fast_model::e3d_model_service::persisted_transform;
+    use crate::fast_model::model_types::persisted_transform;
     let local = match canonical_local {
         Some(local_transform) if !implied_tube => persisted_transform(local_transform),
         _ => Transform::IDENTITY,
@@ -1296,7 +1296,7 @@ mod memory_calculation_tests {
         );
         for record in &records {
             let element =
-                crate::data_interface::generation_root::refno_from_e3d(record.source_refno);
+                crate::model_domain::generation_root::refno_from_e3d(record.source_refno);
             assert!(
                 sql.contains(&format!(
                     "DELETE {}<-room_relate WHERE in NOT IN {ROOM_PROTECTED_PANELS_VAR};\n",
@@ -2127,7 +2127,7 @@ mod tests {
 
     #[test]
     fn every_room_edge_delete_walks_the_graph_instead_of_scanning_the_edge_table() {
-        use crate::data_interface::statement_check::validate_statement;
+        use aios_increment::statement_check::validate_statement;
 
         let element = RefnoEnum::from("4000000001_20");
         let unregistered_sql = render_unregistered_panel_statements(panel()).join(";\n");

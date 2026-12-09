@@ -407,7 +407,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
             }
             statements.push(crate::fast_model::aabb_tree::render_spatial_epoch_bump());
             let transaction =
-                crate::data_interface::increment_pipeline::wrap_in_transaction(&statements)
+                crate::e3d_direct::primitives::wrap_in_transaction(&statements)
                     .expect("直写 AABB 事务至少包含 epoch bump");
             crate::surreal_retry::execute_surreal_checked(
                 &transaction,

@@ -451,7 +451,7 @@ async fn column_dependents(
 ) -> anyhow::Result<(Vec<Node>, bool)> {
     let to_node =
         |id: Option<surrealdb::sql::Thing>, noun: Option<String>, deleted: Option<bool>| {
-            let refno = crate::data_interface::pe_hierarchy::pe_thing_to_refno(id?).ok()?;
+            let refno = crate::e3d_direct::primitives::pe_thing_to_refno(id?).ok()?;
             Some((refno, noun, deleted.unwrap_or(false)))
         };
     let mut nodes = Vec::new();
@@ -577,7 +577,7 @@ async fn fetch_nodes(sql: String) -> anyhow::Result<Vec<(RefnoEnum, Option<Strin
     Ok(rows
         .into_iter()
         .filter_map(|row| {
-            let refno = crate::data_interface::pe_hierarchy::pe_thing_to_refno(row.id).ok()?;
+            let refno = crate::e3d_direct::primitives::pe_thing_to_refno(row.id).ok()?;
             Some((refno, row.noun, row.deleted.unwrap_or(false)))
         })
         .collect())
@@ -585,8 +585,8 @@ async fn fetch_nodes(sql: String) -> anyhow::Result<Vec<(RefnoEnum, Option<Strin
 
 async fn collect_live_targets(roots: &[RefnoEnum]) -> anyhow::Result<EquipScan> {
     let mut scan = EquipScan::default();
-    let fallback_roots: Vec<RefnoEnum> = if crate::data_interface::tree_idx::index_reads_enabled() {
-        match crate::data_interface::tree_idx::equip_targets_batch_on(
+    let fallback_roots: Vec<RefnoEnum> =
+        match crate::store_ops::pe_hierarchy::equip_targets_batch_on(
             &SUL_DB,
             roots,
             EQUIP_EXPAND_DEPTH,
@@ -608,10 +608,7 @@ async fn collect_live_targets(roots: &[RefnoEnum]) -> anyhow::Result<EquipScan> 
                 );
                 roots.to_vec()
             }
-        }
-    } else {
-        roots.to_vec()
-    };
+        };
     if fallback_roots.is_empty() {
         return Ok(scan);
     }
@@ -677,12 +674,12 @@ async fn rewrite_world_trans(equip: RefnoEnum) -> anyhow::Result<()> {
 /// `SELECT * FROM geom_error WHERE kind = 'equip_floor_miss'` 就是完整清单。
 async fn note_floor_miss(target: &str, noun: &str, reason: &str) {
     println!("楼板未挂: {target} ({noun}) {reason}");
-    crate::data_interface::geom_error::note_equip_floor_miss(target, noun, reason).await;
+    crate::store_ops::geom_error::note_equip_floor_miss(target, noun, reason).await;
 }
 
 /// 这一轮重新挂上了楼板边：销掉 [`note_floor_miss`] 记下的那行。
 async fn clear_floor_miss(target: &str) {
-    if let Err(error) = crate::data_interface::geom_error::clear_equip_floor_miss(target).await {
+    if let Err(error) = crate::store_ops::geom_error::clear_equip_floor_miss(target).await {
         log::warn!("[geom_error] 楼板未挂销账失败 target={target}: {error}");
     }
 }
@@ -853,7 +850,7 @@ async fn nearest_floor_among(
 /// 1. **`type::thing(...) != none` 是恒真谓词，什么都没过滤。** `type::thing` 只
 ///    `type::thing('cal_equi', '999999_999999') != none` 返回 `true`。所以这行读起来
 ///    `read_through` 形态的软删只写 `UPDATE pe:{id} SET deleted = true`、不删类型行
-///    （`src/data_interface/read_through.rs:228`），于是软删设备会被当成活设备重写
+///    （`src/runtime_exec/read_through.rs:228`），于是软删设备会被当成活设备重写
 /// 真库实测（2026-11-02）：`pe` 里 `noun = 'EQUI' AND deleted != true` 恰好 1165 台，
 async fn enumerate_live_equips() -> anyhow::Result<Vec<RefnoEnum>> {
     let mut response = SUL_DB
@@ -959,15 +956,17 @@ async fn child_aabbs_batch(
     let mut result = HashMap::new();
     let mut fallback_equips = Vec::new();
     for chunk in equips.chunks(CHILD_AABB_BATCH) {
-        match crate::data_interface::tree_idx::subtree_depth_nouns_batch_on(
+        match crate::store_ops::pe_hierarchy::subtree_depth_nouns_batch_on(
             &SUL_DB,
             chunk,
-            1,
-            2,
-            None,
-            CHILD_AABB_BATCH,
-            true,
-            true,
+            crate::store_ops::pe_hierarchy::SubtreeDepthQuery {
+                min_depth: 1,
+                max_depth: 2,
+                nouns: None,
+                max_roots: CHILD_AABB_BATCH,
+                respect_staging: true,
+                require_live_depth1_parent: true,
+            },
         )
         .await
         {
@@ -1498,7 +1497,7 @@ mod incremental_live_tests {
 
     use super::*;
     use crate::attach_store_connected;
-    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
+    use crate::e3d_direct::primitives::pe_thing_to_refno;
     use crate::fast_model::spatial_state;
 
 }

@@ -206,7 +206,7 @@ pub(crate) fn apply_member_counts(
 pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPanels]) {
     let started = Instant::now();
     // 欠账的库与房间状态里「欠账 N 个库」是同一批（那一读自带 2 秒封顶）；评估不出来是 `None`，不当成没有欠账。
-    let owed_dbnums = crate::data_interface::room_recompute::owed_dbnums_in_scope()
+    let owed_dbnums = crate::fast_model::room_sync::room_recompute::owed_dbnums_in_scope()
         .await
         .map(|mut dbnums| {
             dbnums.sort_unstable();

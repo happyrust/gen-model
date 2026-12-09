@@ -4,7 +4,7 @@
 //! | 统计 | **没有**：Ref0 统计已整体退役（ADR-071 D6），dbnum 归属由 refno 直接算出（`refno_route::refno_dbnum`） |
 //! 形状：`spawn_blocking` 里流式收集 → 每块渲成若干笔事务（每条队列消息 = 一笔事务 SQL）→
 //! 索引键上持续互撞，7997 真库曾耗尽重试预算）。解析与写入重叠：5525 实测写者才是瓶颈（排空 7.4s > 解析 4.25s）。
-//!   写者的拥有者是能看见两条 lane 的那一层（`data_interface::dbnum_initialize`），否则「先排空再清库」
+//!   写者的拥有者是能看见两条 lane 的那一层（`runtime_exec::dbnum_initialize`），否则「先排空再清库」
 //! * [`ingest_file`]——单 lane 版：自己起属性 lane、自己排空、自己清库，给不带模型半边的调用方
 //! * **不动水位**。`applied_sesno` 的收口是调用方的事，本模块只回「写了多少」。
 //! * **任何失败先排空再清库再 Err**（解析 / 写者 / 闭包）：`fast_delete::wipe_dbnum_for_reinit`
@@ -21,20 +21,20 @@ use aios_core::RefU64;
 use aios_core::options::DbOption;
 use anyhow::Context;
 
-use crate::data_interface::e3d_collector::{
+use crate::e3d_direct::e3d_collector::{
     BaselineChunk, BaselineStats, stream_baseline_with_progress,
 };
-use crate::data_interface::ingest_progress::{self, IngestProgress};
-use crate::data_interface::frozen_source::FrozenSource;
-use crate::data_interface::persist_writer::WriteSegment;
-use crate::data_interface::uda_keys::UdaKeyMap;
+use crate::runtime_exec::ingest_progress::{self, IngestProgress};
+use aios_e3d_record::frozen_source::FrozenSource;
+use crate::store_ops::persist_writer::WriteSegment;
+use crate::e3d_direct::uda_keys::UdaKeyMap;
 use crate::sul_db_link::{LinkHandle, LinkKind, LinkLost};
 use crate::versioned_db::baseline::{
     render_baseline_batches, render_baseline_batches_collecting, source_for_file,
 };
 
 /// 队列、单写者与它们的纪律都在 [`persist_writer`] 里，模型 lane 用的是同一份。
-pub(crate) use crate::data_interface::persist_writer::{
+pub(crate) use crate::store_ops::persist_writer::{
     Lane, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
 /// `sync_chunk_size` 没写时一块的元素数（与 legacy 同值：对绝大多数库等于整文件一块）。
@@ -87,13 +87,13 @@ pub(crate) struct StreamedBaseline {
     uda_misses_warning: Option<String>,
     /// 这个文件流进 lane 的每个元素在层级里的位置，按流出的顺序（入库时直接写 `tree_idx` 用，ADR-114 D3）。
     /// 只有设计库、开关 `AIOS_TREE_IDX_INGEST` 开着、不是读透形态时才攒，否则为 `None`。
-    pub(crate) hierarchy: Option<Vec<crate::data_interface::tree_idx::Element>>,
+    pub(crate) hierarchy: Option<Vec<crate::store_ops::tree_idx::Element>>,
 }
 
 impl StreamedBaseline {
     /// 裁决通过之后的收尾：销掉旧进程可能留下的 ATTRS 账、打解析回执。
     pub(crate) fn acknowledge(&self, started: Instant) {
-        crate::data_interface::parse_error::note_attrs_success(&self.file_name);
+        crate::store_ops::parse_error::note_attrs_success(&self.file_name);
         if let Some(warning) = &self.uda_misses_warning {
             log::warn!("{}: {warning}", self.file_name);
             println!("{}: {warning}", self.file_name);
@@ -165,7 +165,7 @@ pub(crate) fn frozen_source_for(
     db_type: &str,
     target_sesno: Option<u32>,
 ) -> anyhow::Result<FrozenSource> {
-    let active = crate::data_interface::batch_worker::active_frozen_source()?;
+    let active = crate::runtime_exec::task_context::active_frozen_source()?;
     let frozen = source_for_file(path, target_sesno, active.as_ref())
         .with_context(|| format!("打开基线冻结源失败 {}", path.display()))?;
     check_identity(frozen.dbnum(), frozen.db_type(), dbnum, db_type)?;
@@ -173,7 +173,7 @@ pub(crate) fn frozen_source_for(
 }
 
 /// 把一个库文件按 `Fresh` 整库写进当前 SurrealDB——**单 lane 版**：自己起属性 lane、自己排空、
-/// `data_interface::dbnum_initialize`（它自己拿 [`stream_frozen_into`]）。
+/// `runtime_exec::dbnum_initialize`（它自己拿 [`stream_frozen_into`]）。
 pub async fn ingest_file(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     db_option: &DbOption,
@@ -209,7 +209,7 @@ pub async fn ingest_file(
     drop(sender);
     let writer = lane.drain().await;
     // 解析任务是 spawn 出去的，攒下的属性解析失败在这里落库（见 `note_attrs_failure`）。
-    if let Err(error) = crate::data_interface::parse_error::flush_on(db).await {
+    if let Err(error) = crate::store_ops::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
     }
     let streamed = match judge_streamed(streamed, &writer) {
@@ -250,12 +250,12 @@ pub(crate) async fn mark_initialization_writing_on(
     dbnum: u32,
     target_sesno: u32,
 ) -> anyhow::Result<()> {
-    crate::data_interface::write_state::mark_writing_on(
+    aios_increment::write_state::mark_writing_on(
         db,
         dbnum,
         0,
         target_sesno as i32,
-        crate::data_interface::write_state::WriteIntent::Initialize,
+        aios_increment::write_state::WriteIntent::Initialize,
     )
     .await
     .with_context(|| format!("基线写入标记未落 dbnum={dbnum}：没有标记就没有崩溃出路"))
@@ -341,7 +341,7 @@ pub(crate) async fn stream_frozen_into_on(
     );
 
     // 老库摘 legacy 事件；`execute_on` 里的 `require_no_event_on` 是硬闸，这一步让老库能过闸。
-    crate::data_interface::pe_batch::retire_event_on(db).await?;
+    aios_increment::pe_batch::retire_event_on(db).await?;
     // `ATT_UDA` 的 `u` 链接要把 UKEY 换成 `UDA:<refno>`；DICT 相先于 DESI 相，定义此时已在库里。
     // 查不到的键记账、随文件回执打一行，不静默丢。
     let uda_keys = Arc::new(UdaKeyMap::load_on(db).await.with_context(|| {
@@ -359,7 +359,7 @@ pub(crate) async fn stream_frozen_into_on(
     let dependency_seeds = Arc::new(Mutex::new(BTreeSet::<RefU64>::new()));
     // 层级位置：随渲染顺手攒下，整库流完后由编排层一次算出 tree_idx 的全部路径。流的顺序不是先父后子，
     let hierarchy = (is_design
-        && crate::data_interface::tree_idx::ingest_enabled()
+        && crate::store_ops::tree_idx::ingest_enabled()
         && !crate::options::data_face().is_read_through())
     .then(|| Arc::new(Mutex::new(Vec::new())));
     // 入库进度（spec 041）：只有初始化作用域里的第一条流计数。阻塞线程不继承 task-local，在这里先拿到。
@@ -475,18 +475,18 @@ fn dispatch_chunk(
     is_design: bool,
     uda_keys: &UdaKeyMap,
     dependency_seeds: &Mutex<BTreeSet<RefU64>>,
-    hierarchy: Option<&Mutex<Vec<crate::data_interface::tree_idx::Element>>>,
+    hierarchy: Option<&Mutex<Vec<crate::store_ops::tree_idx::Element>>>,
     sender: &flume::Sender<WriteJob>,
     progress: Option<&IngestProgress>,
 ) -> anyhow::Result<()> {
     for ignored in &chunk.ignored {
-        crate::data_interface::parse_error::note_element_failure(
+        crate::store_ops::parse_error::note_element_failure(
             &ignored.refno.to_string(),
             &ignored.reason,
         );
     }
     if is_design {
-        let seeds = crate::data_interface::cata_dependency::seeds_from_elements(
+        let seeds = crate::model_domain::cata_dependency::seeds_from_elements(
             chunk.elements.iter().map(|(_, element)| element),
         );
         dependency_seeds
@@ -567,7 +567,7 @@ async fn persist_dependency_closure(
     progress: Option<&IngestProgress>,
     watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<DependencySummary> {
-    use crate::data_interface::cata_dependency;
+    use crate::model_domain::cata_dependency;
     let rows = cata_dependency::resolve_dependency_rows_on(
         db,
         db_option,
@@ -582,7 +582,7 @@ async fn persist_dependency_closure(
     let batches = cata_dependency::render_dependency_transactions_unpersisted(
         &rows,
         uda_keys,
-        crate::data_interface::element_batch::WriteMode::Fresh,
+        crate::store_ops::element_batch::WriteMode::Fresh,
     )?;
     let render_ms = render_started.elapsed().as_millis();
     let sql_bytes: usize = batches
@@ -666,7 +666,7 @@ async fn persist_dependency_closure(
 
 /// 这一批目录依赖记在哪一段（spec 043 FR-041）。有认领到的计数就先定总笔数：每个目录库的依赖事务，
 fn dependency_segment(
-    batches: &crate::data_interface::cata_dependency::DependencyBatches,
+    batches: &crate::model_domain::cata_dependency::DependencyBatches,
     progress: Option<&IngestProgress>,
 ) -> WriteSegment {
     let Some(progress) = progress else {
@@ -688,7 +688,7 @@ pub(crate) async fn wipe_after_failure_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     dbnum: u32,
 ) -> anyhow::Result<()> {
-    crate::data_interface::fast_delete::wipe_dbnum_for_reinit_on(db, dbnum)
+    crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(db, dbnum)
         .await
         .map(|wiped| {
             println!("dbnum={dbnum} 基线失败清库完成：PE={}", wiped.pe_rows);
@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn only_the_claimed_stream_marks_the_dependency_segment() {
-        use crate::data_interface::cata_dependency::{CatalogueBatch, DependencyBatches};
+        use crate::model_domain::cata_dependency::{CatalogueBatch, DependencyBatches};
         let batch = |transactions: usize| CatalogueBatch {
             sesno: 1,
             refnos: Vec::new(),
@@ -916,7 +916,7 @@ mod tests {
                     .display()
                     .to_string()
                     .replace('\\', "/");
-                if relative == "data_interface/e3d_collector.rs"
+                if relative == "e3d_direct/e3d_collector.rs"
                     || relative == "versioned_db/baseline_ingest.rs"
                 {
                     continue;
@@ -1068,7 +1068,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_initialization_marker_lands_in_the_given_database() {
-        use crate::data_interface::write_state::{WriteIntent, load_on};
+        use aios_increment::write_state::{WriteIntent, load_on};
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("baseline_ingest").use_db("marker").await.unwrap();
 
@@ -1083,7 +1083,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_streaming_half_retires_the_legacy_event_on_the_given_database() {
-        use crate::data_interface::pe_batch::require_no_event_on;
+        use aios_increment::pe_batch::require_no_event_on;
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("baseline_ingest").use_db("retire").await.unwrap();
         db.query("DEFINE EVENT update_dbnum_event ON pe WHEN true THEN { RETURN NONE; };")
@@ -1139,10 +1139,10 @@ mod tests {
     /// 清库会整份作废进程级目录记忆，拿着 memo 单测那把锁跑；锁留在同步栈上，不跨 `.await`。
     #[test]
     fn the_failure_wipe_clears_only_the_given_database() {
-        use crate::data_interface::dbnum_initialize::{
+        use crate::runtime_exec::dbnum_initialize::{
             baseline_counts_on, two_databases_sharing_a_dbnum,
         };
-        let _memo = crate::data_interface::cata_dependency::memo_test_guard();
+        let _memo = crate::model_domain::cata_dependency::memo_test_guard();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -35,7 +35,7 @@ pub async fn query_gm_params(refno: RefnoEnum) -> anyhow::Result<Vec<GmParam>> {
 
 #[inline]
 pub async fn get_generic_type(refno: RefnoEnum) -> anyhow::Result<PdmsGenericType> {
-    let types = crate::data_interface::pe_hierarchy::ancestor_types_or_fallback(refno).await?;
+    let types = crate::store_ops::pe_hierarchy::ancestor_types_or_fallback(refno).await?;
     Ok(resolve_generic_type(types))
 }
 
@@ -57,7 +57,7 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://")
             .await.expect("mem db");
         db.use_ns("query_test").use_db("ancestors").await.expect("use ns/db");
-        crate::data_interface::embedded_surql::define_embedded_functions_on(&db).await.expect("define embedded functions");
+        crate::store_ops::embedded_surql::define_embedded_functions_on(&db).await.expect("define embedded functions");
         let dbnum = 7997u32;
         let at = |extent: u32, ref1: u32| RefU64::from_two_nums(dbnum | (extent << 13), ref1);
         let world = at(1, 0);
@@ -99,7 +99,7 @@ mod tests {
         let deep_leaf = *deep_nodes.last().unwrap();
         db.query(stmts.join("\n"))
             .await.expect("seed").check().expect("seed check");
-        assert_eq!(crate::data_interface::pe_hierarchy::ancestor_types_on(&db, RefnoEnum::from(elbo)).await, None, "未建索引前返回 None");
+        assert_eq!(crate::store_ops::pe_hierarchy::ancestor_types_on(&db, RefnoEnum::from(elbo)).await, None, "未建索引前返回 None");
         let mut resp = db
             .query(format!("RETURN fn::ancestor({}).noun;", elbo.to_pe_key()))
             .await.expect("fallback").check().expect("fallback check");
@@ -107,11 +107,11 @@ mod tests {
         if fallback_types.last().map(String::as_str) == Some("WORL") {
             fallback_types.pop();
         }
-        crate::data_interface::tree_idx::reconcile_dbnum_on(&db, dbnum).await.expect("reconcile");
-        let indexed_types = crate::data_interface::pe_hierarchy::ancestor_types_on(&db, RefnoEnum::from(elbo)).await.expect("indexed");
+        crate::store_ops::tree_idx::reconcile_dbnum_on(&db, dbnum).await.expect("reconcile");
+        let indexed_types = crate::store_ops::pe_hierarchy::ancestor_types_on(&db, RefnoEnum::from(elbo)).await.expect("indexed");
         assert_eq!(indexed_types, fallback_types);
         assert_eq!(resolve_generic_type(indexed_types), resolve_generic_type(fallback_types));
-        let deep_types = crate::data_interface::pe_hierarchy::ancestor_types_on(&db, RefnoEnum::from(deep_leaf)).await.expect("deep indexed");
+        let deep_types = crate::store_ops::pe_hierarchy::ancestor_types_on(&db, RefnoEnum::from(deep_leaf)).await.expect("deep indexed");
         assert_eq!(deep_types.len(), 11, "11 层祖先链不被 9 跳截断");
         assert_eq!(deep_types.first().map(String::as_str), Some("ELBO"));
         assert_eq!(deep_types.last().map(String::as_str), Some("SITE"));

@@ -183,7 +183,7 @@ impl MeshCache {
             return Ok(hit.clone());
         }
         let mesh_dir = mesh_dir.to_path_buf();
-        let built = crate::fast_model::concurrency::run_gated_cpu(move || {
+        let built = crate::store_ops::concurrency::run_gated_cpu(move || {
             build_tri_mesh(&mesh_dir, &geo_hash, matrix).map_err(anyhow::Error::msg)
         })
         .await
@@ -719,7 +719,7 @@ impl ResidentRoomModel {
             .map(|(key, (panel, geo_hash, matrix))| (key, panel, geo_hash, matrix))
             .collect();
         jobs.sort_by(|a, b| a.0.cmp(&b.0));
-        let worker_count = crate::fast_model::concurrency::resident_workers(jobs.len());
+        let worker_count = crate::store_ops::concurrency::resident_workers(jobs.len());
         let jobs = Arc::new(jobs);
         let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut workers = Vec::with_capacity(worker_count);
@@ -807,7 +807,7 @@ impl ResidentRoomModel {
             .source_tokens
             .iter()
             .filter_map(|token| {
-                crate::data_interface::frozen_source::FrozenSource::from_commit_token_json(token)
+                aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(token)
                     .ok()
                     .map(|source| (source.dbnum() as u32, source.target_sesno()))
             })
@@ -1351,7 +1351,7 @@ async fn load_file_backed(
     let expected_dbnums = tokens
         .iter()
         .filter_map(|token| {
-            crate::data_interface::frozen_source::FrozenSource::from_commit_token_json(token)
+            aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(token)
                 .ok()
                 .map(|source| source.dbnum() as u32)
         })
@@ -1401,7 +1401,7 @@ struct PanelPreload {
 
 struct PanelPreloadPlanEntry {
     dbnum: u32,
-    source: crate::data_interface::frozen_source::FrozenSource,
+    source: aios_e3d_record::frozen_source::FrozenSource,
     panels: BTreeSet<RefnoEnum>,
     target_hash: String,
     deps_digest: String,
@@ -1422,9 +1422,9 @@ fn plan_panel_preload_entries<FHash>(
 ) -> anyhow::Result<Vec<PanelPreloadPlanEntry>>
 where
     FHash:
-        FnMut(&crate::data_interface::frozen_source::FrozenSource, &str) -> anyhow::Result<String>,
+        FnMut(&aios_e3d_record::frozen_source::FrozenSource, &str) -> anyhow::Result<String>,
 {
-    use crate::data_interface::frozen_source::FrozenSource;
+    use aios_e3d_record::frozen_source::FrozenSource;
     use crate::fast_model::model_artifact;
 
     let mut entries = Vec::new();
@@ -1435,7 +1435,7 @@ where
             continue;
         };
         let target_hash = target_hash_of(&source, token)?;
-        let deps_digest = crate::fast_model::e3d_model_service::panel_deps_digest(
+        let deps_digest = crate::fast_model::source_inputs::panel_deps_digest(
             dep_tokens,
             dict_identities,
             dbnum,
@@ -1448,7 +1448,7 @@ where
         use rayon::prelude::*;
         let panels_parsed: Vec<_> = panels
             .iter()
-            .map(|panel| crate::fast_model::e3d_model_service::parse_refno(&panel.to_string()))
+            .map(|panel| crate::fast_model::model_types::parse_refno(&panel.to_string()))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let version_pass_started = Instant::now();
         // 全部重新生成（Spec 036）：版本键与内容签名键两次查找都不做，在册面板全部待生成；生成之后
@@ -1482,12 +1482,12 @@ where
         // 内容签名二查：版本键全失效时（文件代数变了但面板子树可能一个位置没动）再按
         if reads_cache && !missing_parsed.is_empty() {
             let sig_started = Instant::now();
-            if let Ok(index) = crate::fast_model::e3d_model_service::scan_index_cached(
+            if let Ok(index) = crate::fast_model::source_inputs::scan_index_cached(
                 source.path(),
                 Some(source.target_sesno()),
             ) {
                 let signature_index =
-                    crate::fast_model::e3d_model_service::PanelSignatureIndex::from_index(&index);
+                    crate::fast_model::source_inputs::PanelSignatureIndex::from_index(&index);
                 println!(
                     "[ams-phase] phase=room_preload_sig_index dbnum={dbnum} elapsed_ms={}",
                     sig_started.elapsed().as_millis()
@@ -1499,7 +1499,7 @@ where
                         let hit = signature_index
                             .subtree_with_signature(root)
                             .map(|(_subtree, sig)| {
-                                crate::fast_model::e3d_model_service::panel_signature_input(
+                                crate::fast_model::source_inputs::panel_signature_input(
                                     &deps_digest,
                                     &sig,
                                 )
@@ -1559,7 +1559,7 @@ async fn preload_panel_projection(
     room_files: &BTreeMap<RefnoEnum, u32>,
     policy: RoomLoadPolicy,
 ) -> anyhow::Result<PanelPreload> {
-    use crate::data_interface::frozen_source::{FrozenSource, remember_model_file_identity};
+    use aios_e3d_record::frozen_source::{FrozenSource, remember_model_file_identity};
     use crate::fast_model::{
         e3d_model_service::{InitializationTargetPlanner, VerifiedInitializationInventory},
         model_artifact,
@@ -1588,13 +1588,13 @@ async fn preload_panel_projection(
 
     // 2. 识别依赖集合：非 DESI 的 MDB 成员（CATA/DICT/...）只需要各捕获一次，并发受控进行；
     // 只有包含在册面板的文件和共享依赖才需要校验，且同一启动轮次内只校验一次，避免 29 次重复 SMB 打开。
-    let non_desi_pins: Vec<_> = crate::fast_model::e3d_model_service::current_mdb_sources()?
+    let non_desi_pins: Vec<_> = crate::fast_model::source_inputs::current_mdb_sources()?
         .0
         .into_iter()
         .filter(|pin| !pin.db_type.eq_ignore_ascii_case("DESI"))
         .collect();
     let capture_non_desi = non_desi_pins.into_iter().map(|pin| {
-        crate::data_interface::increment_manager::remote_io(move || {
+        crate::e3d_direct::primitives::remote_io(move || {
             let dbnum = pin.dbnum as u32;
             let is_dict = pin.db_type.eq_ignore_ascii_case("DICT");
             let frozen = FrozenSource::capture_cached(pin.file)?;
@@ -1692,7 +1692,7 @@ async fn preload_panel_projection(
         let panel_roots = panels
             .iter()
             .map(|panel| {
-                crate::fast_model::e3d_model_service::parse_refno(&panel.to_string())
+                crate::fast_model::model_types::parse_refno(&panel.to_string())
                     .map(|root| (*panel, root.to_string()))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1754,7 +1754,7 @@ async fn preload_panel_projection(
                     // 生成侧证实过读面 ⊆ 子树时，同一份工件再挂内容签名键：
                     if let Some(subtree_sig) = &commit.panel_signature {
                         let signature_input =
-                            crate::fast_model::e3d_model_service::panel_signature_input(
+                            crate::fast_model::source_inputs::panel_signature_input(
                                 &deps_digest,
                                 subtree_sig,
                             );
@@ -1774,9 +1774,9 @@ async fn preload_panel_projection(
             futures::future::try_join(produce, consume).await?;
             // Heavy source indexes belong to the producer; room inputs now own
             // lightweight projection rows and immutable mesh references.
-            crate::fast_model::e3d_model_service::forget_generation_input(dbnum);
+            crate::fast_model::source_inputs::forget_generation_input(dbnum);
             let owned_source = source.clone();
-            crate::data_interface::increment_manager::remote_io(move || {
+            crate::e3d_direct::primitives::remote_io(move || {
                 owned_source.reopen_verified()
             })
             .await?;
@@ -1799,7 +1799,7 @@ async fn preload_panel_projection(
     }
     // 4. 所有共享依赖本轮只需并发校验一次，避免 29 次重复 SMB 打开。
     let verify_tasks = dependencies.iter().cloned().map(|token| {
-        crate::data_interface::increment_manager::remote_io(move || {
+        crate::e3d_direct::primitives::remote_io(move || {
             FrozenSource::from_commit_token_json(&token)?.reopen_verified()
         })
     });
@@ -2055,8 +2055,8 @@ pub(crate) fn plan_startup(
 /// `room_panel_relate` 入边只改 `room_num`，边 id 不动、不重算。走图遍历取边
 /// （`{panel}->room_relate` / `{panel}<-room_panel_relate`），与删除侧同一条纪律。
 pub(crate) fn render_renumber_statements(renumber: &RoomRenumber) -> Vec<String> {
-    let old = crate::data_interface::dbnum_state::escape_surql_str(&renumber.old_num);
-    let new = crate::data_interface::dbnum_state::escape_surql_str(&renumber.new_num);
+    let old = crate::store_ops::dbnum_state::escape_surql_str(&renumber.old_num);
+    let new = crate::store_ops::dbnum_state::escape_surql_str(&renumber.new_num);
     let mut statements = Vec::with_capacity(renumber.panels.len() * 2);
     for panel in &renumber.panels {
         let key = panel.to_pe_key();
@@ -2774,6 +2774,36 @@ fn set_lifecycle(state: ResidentLifecycle) {
         .lifecycle = state;
 }
 
+/// 此刻常驻房间模型这一代（`ResidentRoomModel::input_version`，ADR-073 D12）；`None` = 房间体制
+/// 此刻说不出代号（开关关着 / 还在装 / `Blocked`）。`/dbnums` 行上的 `room_alignment` 也报它。
+pub fn resident_room_generation() -> Option<String> {
+    match lifecycle() {
+        ResidentLifecycle::Ready { generation, .. }
+        | ResidentLifecycle::Degraded { generation, .. } => Some(generation),
+        ResidentLifecycle::Loading { .. }
+        | ResidentLifecycle::Blocked { .. }
+        | ResidentLifecycle::Unsupported { .. }
+        | ResidentLifecycle::Disabled { .. } => None,
+    }
+}
+
+/// 库上那一格（`dbnum_watermark.model_room_generation`）此刻替不替得了没有 ACK 的根说话
+/// （ADR-073 D14 的第 2 层）。`e3d.room.lookup` 与 `/dbnums` 行上的 `room_alignment.current`
+/// 共用这一句——两处各写一遍的话，面板会出现「对齐了」而同一个库的查询回 `not_computed`。
+pub fn library_room_alignment_is_current(library_room_generation: Option<&str>) -> bool {
+    room_alignment_current(
+        crate::options::store_mode().is_durable(),
+        library_room_generation,
+        resident_room_generation().as_deref(),
+    )
+}
+
+/// 上面那句的纯函数形态。`durable` 那一格不是多余的：进程内嵌 `mem://` 活不过重启，库与水位行
+/// 一起消失，那一格不能替没落地的边说话（d-381 的启动屏障要的是本进程逐根算完那一句）。
+pub(crate) fn room_alignment_current(durable: bool, library: Option<&str>, resident: Option<&str>) -> bool {
+    durable && library.is_some() && library == resident
+}
+
 pub fn mark_disabled(source: impl Into<String>) {
     set_lifecycle(ResidentLifecycle::Disabled {
         source: source.into(),
@@ -3333,7 +3363,7 @@ pub async fn record_startup_init(result: Result<&StartupInitOutcome, &anyhow::Er
             .map(StartupInitOutcome::expected_dbnums)
             .unwrap_or_default(),
         duration_ms: result.ok().map(|outcome| outcome.elapsed_ms),
-        rss_bytes: crate::data_interface::model_concurrency::process_rss_bytes(),
+        rss_bytes: crate::model_domain::model_concurrency::process_rss_bytes(),
         at: chrono::Local::now().to_rfc3339(),
     };
     {

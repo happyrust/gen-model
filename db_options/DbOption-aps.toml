@@ -273,7 +273,7 @@ only_rebuild_pdms_element = false
 #【变更 2026-07-27】移除 "CATA"：CATA 改走闭包按需解析（cata_closure），不再全量调试解析。
 debug_refno_types = ["LOOP", "PRIM"]
 #【变更 2026-08-06】manual_db_nums / exclude_db_nums / only_sync_sys 不再影响**增量**：
-# 增量范围只由 mdb_name 那个 MDB 声明的 DESI 决定（见 data_interface/update_scope.rs）。
+# 增量范围只由 mdb_name 那个 MDB 声明的 DESI 决定（见 src/e3d_direct/update_scope.rs）。
 # 手写名单收窄时，被挡掉的库在日志上与「MDB 里没这个库」长得一模一样——issue #10 的
 # 7999 就是这么躺了几周。这几个键仍对全量模型生成与按需基线解析生效。
 # 正式增量覆盖当前 MDB；灰度时才临时启用 included_db_files / manual_db_nums。

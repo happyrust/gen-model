@@ -21,7 +21,10 @@ pub mod bench_probe;
 pub mod bootstrap;
 pub mod build_info;
 pub mod consts;
-pub mod data_interface;
+pub mod runtime_exec;
+pub mod e3d_direct;
+pub mod model_domain;
+pub mod store_ops;
 pub mod defines;
 pub mod events;
 pub mod fast_model;
@@ -41,7 +44,8 @@ pub mod rvm_baseline;
 pub mod rvm_check;
 pub mod sul_db_link;
 pub mod surreal_retry;
-pub mod test;
+#[cfg(test)]
+mod test;
 /// 测试侧一次性初始化入口（幂等的 `init_test_surreal`）。见模块文档。
 #[cfg(test)]
 pub mod test_support;
@@ -55,7 +59,8 @@ pub use aios_e3d_record::{attr_types, noun_dict, noun_layout};
 pub use aios_rvm_check::e3d_query;
 pub use bootstrap::{
     acquire_process_instance_lock, attach_room_resident_prepared, attach_store_connected,
-    ensure_store_connected, init_host_bridges, run_app, run_cli,
+    ensure_store_connected, init_host_bridges, load_pending_scope_regen_markers_readonly,
+    prepare_store_for_mutations, run_app, run_cli, validate_and_report_startup_options,
 };
-pub(crate) use bootstrap::fmt_elapsed;
+pub(crate) use bench_probe::fmt_elapsed;
 pub use options::{DbOptionExt, get_db_option_ext};

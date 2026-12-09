@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aios_core::{RefU64, RefnoEnum};
-use aios_database::data_interface::direct_store::TEMPLATE_DIR_ENV;
-use aios_database::data_interface::generation_root::{
+use aios_database::e3d_direct::direct_store::TEMPLATE_DIR_ENV;
+use aios_database::model_domain::generation_root::{
     GenerationRootKind, SubtreeElement, core_primitive_bits, core_toplevel_bit,
     enumerate_generation_roots_in_subtree, noun_is_primitive, resolve_delivery_unit_types,
 };

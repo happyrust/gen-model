@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use e3d_io::refno::RefNo;
 
-use crate::data_interface::generation_root::refno_from_e3d;
+use crate::model_domain::generation_root::refno_from_e3d;
 use crate::fast_model::model_db_adapter::{
     PersistTarget, commit_publication_transaction, pack_publication_transactions,
 };

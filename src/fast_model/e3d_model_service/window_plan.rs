@@ -28,14 +28,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::data_interface::cata_closure::{CataDbLocator, InMemoryCataLocator};
-use crate::data_interface::direct_store::{DbPin, DirectSchema};
-use crate::data_interface::geom_error::GeometryFailurePolicy;
-use crate::data_interface::mdb_membership;
-use crate::data_interface::model_source;
-use crate::data_interface::rigid_motion::{
-    RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
+use crate::model_domain::cata_closure::{CataDbLocator, InMemoryCataLocator};
+use crate::e3d_direct::direct_store::{DbPin, DirectSchema};
+use crate::store_ops::geom_error::GeometryFailurePolicy;
+use crate::e3d_direct::mdb_membership;
+use crate::fast_model::model_source;
+use crate::model_domain::rigid_motion::{
+    RepublishGate, TransformAnchor, bounds_of_points, republish_gate,
 };
+use crate::fast_model::rigid_republish::republish_records;
 use crate::fast_model::e3d_mesh_store::{LineKind, baked_lines_id, ensure_lines_file, read_mesh_file};
 use crate::fast_model::historical_input::HistoricalInputLru;
 use crate::fast_model::model_memory_store::{
@@ -43,7 +44,19 @@ use crate::fast_model::model_memory_store::{
     ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };
 
-use super::{DependencySessions, E3dModelService, GENERATION_INPUT_CACHE, GenerationInput, PeerSessions, SourceIndex, ancestor_chain, bake_element, bake_elements, bake_lines, empty_peer_sessions, generation_input, generation_input_still_current, parse_refno, persisted_world_transform, project_baked_lines, project_geometry_delta, scan_index, whole_root_removals};
+use crate::fast_model::model_types::parse_refno;
+use crate::fast_model::source_inputs::{
+    DependencySessions, GenerationInput, PeerSessions, SourceIndex, WindowPlanInvalidation,
+    dependency_sessions_reference_any, empty_peer_sessions, register_window_plan_invalidator,
+    scan_index,
+};
+
+use super::E3dModelService;
+use super::delta_publish::{
+    ancestor_chain, bake_element, bake_elements, bake_lines, persisted_world_transform,
+    project_baked_lines, project_geometry_delta, whole_root_removals,
+};
+use super::input_cache::{generation_input, generation_input_still_current};
 
 /// 刚体前移执行体（ADR-066 B6）一轮的结果：哪些根走成便宜路（`completed`），哪些是「回执已在 T」
 #[derive(Debug, Default)]
@@ -454,8 +467,54 @@ impl WindowPlanCache {
 /// （`UnitDeltaProducer::open`）同一窗直接拿，省掉重复 `scan_index` + `build_set` +
 pub(crate) static WINDOW_PLAN_CACHE: OnceLock<std::sync::Mutex<WindowPlanCache>> = OnceLock::new();
 
+fn invalidate_window_plan_cache(kind: WindowPlanInvalidation<'_>) -> usize {
+    let Some(cache) = WINDOW_PLAN_CACHE.get() else {
+        return 0;
+    };
+    let removed: Vec<Arc<WindowPlanSets>> = match kind {
+        WindowPlanInvalidation::Catalogues(stale_catalogues) => {
+            let stale: BTreeSet<u32> = stale_catalogues.iter().copied().collect();
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .forget_where(|sets| {
+                    sets.inputs
+                        .as_ref()
+                        .and_then(|inputs| inputs.dependency_sessions.as_ref())
+                        .is_some_and(|(base, target)| {
+                            dependency_sessions_reference_any(base, &stale)
+                                || dependency_sessions_reference_any(target, &stale)
+                        })
+                })
+        }
+        WindowPlanInvalidation::PeerDb(peer_dbnum) => cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget_where(|sets| {
+                sets.inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.peer_sessions.as_ref())
+                    .is_some_and(|(base, target)| {
+                        base.contains_key(&peer_dbnum) || target.contains_key(&peer_dbnum)
+                    })
+            }),
+        WindowPlanInvalidation::All => {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.entries.drain().map(|(_, cached)| cached.sets).collect()
+        }
+    };
+    let count = removed.len();
+    drop(removed);
+    count
+}
+
 pub(crate) fn window_plan_cache() -> &'static std::sync::Mutex<WindowPlanCache> {
-    WINDOW_PLAN_CACHE.get_or_init(|| std::sync::Mutex::new(WindowPlanCache::new()))
+    WINDOW_PLAN_CACHE.get_or_init(|| {
+        register_window_plan_invalidator(invalidate_window_plan_cache);
+        std::sync::Mutex::new(WindowPlanCache::new())
+    })
 }
 
 /// 一窗计划折成缓存的载荷：分域键在这里与 `plan_update` 的产出绑定，规划器与执行体兜底路径
@@ -920,7 +979,7 @@ impl<'a> UnitDeltaProducer<'a> {
                 &window,
                 PlanLimits::default(),
                 |diff| {
-                    crate::data_interface::window_root_plan::change_metadata_tier_with_uda(
+                    crate::model_domain::model_impact::element_diff_metadata_tier_with_uda(
                         diff,
                         uda_catalog,
                     )
@@ -1316,40 +1375,4 @@ pub(crate) struct RootPublication {
     pub(crate) projection_complete: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelFileTarget {
-    pub dbnum: u32,
-    pub db_type: String,
-    pub file: String,
-    pub session: u32,
-    pub digest: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelTarget {
-    pub project: String,
-    pub design: ModelFileTarget,
-    pub catalogue: Vec<ModelFileTarget>,
-    pub template_attlib_digest: String,
-    pub generator_fingerprint: String,
-    pub tessellation_profile: String,
-}
-
-impl ModelFileTarget {
-    /// 这一项记了会话没有。`session == 0` 是「没记」：字典库（DICT）按约定会话位固定 0、身份只按
-    /// 照样过期、抛 409。判新旧只比摘要；库级目录落款（ADR-079）也收不了它。
-    pub fn session_tracked(&self) -> bool {
-        self.session != 0
-    }
-}
-
-impl ModelTarget {
-    /// 库级目录落款要收的项（ADR-079，`目录 dbnum → 会话`）：只有记了会话的目录项。会话位 0 的项
-    /// （字典库）收进去就是 `0 → 文件最新` 这一窗，永远收不了，目录核对每次冷启动都把整库判成前移。
-    pub fn catalogue_sessions(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.catalogue
-            .iter()
-            .filter(|file| file.session_tracked())
-            .map(|file| (file.dbnum, file.session))
-    }
-}
+pub use crate::fast_model::model_types::{ModelFileTarget, ModelTarget};

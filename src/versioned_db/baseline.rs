@@ -9,20 +9,21 @@
 
 use aios_core::RefU64;
 
-use crate::data_interface::e3d_collector::BaselineChunk;
-use crate::data_interface::ele_ops::{ElementRows, UdaKeyMap};
-use crate::data_interface::element_batch::{
+use crate::e3d_direct::e3d_collector::BaselineChunk;
+use crate::e3d_direct::ele_ops::{ElementRows, UdaKeyMap};
+use crate::store_ops::element_batch::{
     BatchItem, ElementBatchReport, WriteMode, render_item_transactions_with_limits,
 };
-use crate::data_interface::tx_limits::{DataTxLimits, data_tx_limits};
+use aios_increment::tx_limits::DataTxLimits;
+use crate::options::data_tx_limits;
 
 /// Resolve a baseline input before crossing a spawned parser boundary.
 pub(crate) fn source_for_file(
     path: &std::path::Path,
     target: Option<u32>,
-    active: Option<&crate::data_interface::frozen_source::FrozenSource>,
-) -> anyhow::Result<crate::data_interface::frozen_source::FrozenSource> {
-    use crate::data_interface::frozen_source::FrozenSource;
+    active: Option<&aios_e3d_record::frozen_source::FrozenSource>,
+) -> anyhow::Result<aios_e3d_record::frozen_source::FrozenSource> {
+    use aios_e3d_record::frozen_source::FrozenSource;
     if let Some(active) = active {
         if active.matches_path(path) {
             anyhow::ensure!(
@@ -62,7 +63,7 @@ pub(crate) fn render_baseline_batches_collecting(
     chunk: &BaselineChunk,
     dbnum: i32,
     uda_keys: &UdaKeyMap,
-    hierarchy: &mut Vec<crate::data_interface::tree_idx::Element>,
+    hierarchy: &mut Vec<crate::store_ops::tree_idx::Element>,
 ) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
     render_baseline_batches_into(chunk, dbnum, uda_keys, data_tx_limits(), Some(hierarchy))
 }
@@ -72,7 +73,7 @@ fn render_baseline_batches_into(
     dbnum: i32,
     uda_keys: &UdaKeyMap,
     limits: DataTxLimits,
-    mut hierarchy: Option<&mut Vec<crate::data_interface::tree_idx::Element>>,
+    mut hierarchy: Option<&mut Vec<crate::store_ops::tree_idx::Element>>,
 ) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
     let items = chunk
         .elements
@@ -81,7 +82,7 @@ fn render_baseline_batches_into(
             let rows =
                 ElementRows::render(element, &element_id(element), dbnum, *sesno, uda_keys);
             if let Some(hierarchy) = hierarchy.as_deref_mut() {
-                hierarchy.extend(rows.hierarchy());
+                hierarchy.extend(crate::store_ops::tree_idx::Element::from_pe(rows.pe()));
             }
             BatchItem::Rows { rows, is_add: false, old_noun: None, dependency: false, }
         })
@@ -90,7 +91,7 @@ fn render_baseline_batches_into(
 }
 
 /// 行 id 与增量路同一口径：`PersistElementChange::id` 用 `refno.to_string()`，
-fn element_id(element: &crate::data_interface::ele_data::EleData) -> String {
+fn element_id(element: &aios_e3d_record::ele_data::EleData) -> String {
     let refno: RefU64 = element.refno;
     refno.to_string()
 }
@@ -98,7 +99,7 @@ fn element_id(element: &crate::data_interface::ele_data::EleData) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::ele_data::EleData;
+    use aios_e3d_record::ele_data::EleData;
     use aios_core::NamedAttrValue;
     use aios_core::RefU64Vec;
     use aios_core::types::whole_attmap::ExplicitAttr;
@@ -123,7 +124,7 @@ mod tests {
                     !sql.contains("dbnum_info_table") && !sql.contains("$before_"),
                     "基线写块不带观测:\n{sql}"
                 );
-                crate::data_interface::pe_batch::execute_on(&db, &sql).await.unwrap();
+                crate::e3d_direct::pe_batch::execute_on(&db, &sql).await.unwrap();
             }
         }
         let mut result = db
@@ -254,7 +255,7 @@ mod tests {
 
     #[test]
     fn uda_values_produce_an_att_uda_batch() {
-        use crate::data_interface::uda_keys::UdaDefinitionRow;
+        use crate::e3d_direct::uda_keys::UdaDefinitionRow;
         let hash = 0x171F_AD39 + 77;
         let keys = UdaKeyMap::from_rows([UdaDefinitionRow {
             id: RefU64((24381u64 << 32) | 9),

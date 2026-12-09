@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::data_interface::datacenter_read_set::{
+use crate::model_domain::datacenter_read_set::{
     DatacenterReadAccess, datacenter_read_set_file, name_diff_pure_metadata_names,
 };
-use crate::data_interface::generation_root::is_delivery_unit_noun;
+use crate::model_domain::generation_root::is_delivery_unit_noun;
 
 /// 元素键：`RefNo` 的两个字（`word0`, `word1`）。
 pub type Key = (u32, u32);

@@ -652,12 +652,22 @@ mod tests {
     #[test]
     fn both_health_bodies_carry_the_pbs_section() {
         let handlers = crate::handlers::handlers_source();
+        assert!(
+            handlers.contains("runtime_status::collect_health("),
+            "health 入口应委托给 runtime_status::collect_health"
+        );
+        let runtime_health = include_str!("../../../src/runtime_exec/runtime_status/health.rs");
+        let base = runtime_health
+            .split_once("fn base_health_payload(")
+            .expect("base_health_payload exists")
+            .1
+            .split_once("pub async fn collect_health")
+            .expect("collect_health exists")
+            .0;
         assert_eq!(
-            handlers
-                .matches("\"pbs\": aios_database::fast_model::pbs_rebuild::health(),")
-                .count(),
-            2,
-            "/health 的两套响应体（连上 / 连不上库）都要有 pbs 段：部署面板按 m.h.pbs 读"
+            base.matches("\"pbs\": crate::fast_model::pbs_rebuild::health(),").count(),
+            1,
+            "/health 的共享基线（连上 / 连不上库共用）都要有 pbs 段：部署面板按 m.h.pbs 读"
         );
     }
 

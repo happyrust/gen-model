@@ -48,7 +48,7 @@ Only advance `sync_commit` in this file after confirming that both `formal_contr
 - **TLA+ bounds**: `MaxEpoch = 2`, 1 `Meta` unit + 1 `Design` unit (63 distinct states, 168 steps).
 - **Explicitly excluded**:
   - `DataPhase::Catalogue` intermediate three-phase ordering (`Meta < Catalogue < Design`) is represented by two-phase `Meta < Design` ordering.
-  - `BatchIntent::ModelOnly`, `WatchPolicy` dbnum filtering, `BatchFailureLedger` backoff/park timers, and async SurrealDB / Tokio I/O in `src/data_interface/batch_worker/runner.rs` or `increment_manager.rs` are not executed by these checks.
+  - `BatchIntent::ModelOnly`, `WatchPolicy` dbnum filtering, `BatchFailureLedger` backoff/park timers, and async SurrealDB / Tokio I/O in `src/runtime_exec/batch_worker/runner.rs` or `increment_manager.rs` are not executed by these checks.
 
 ## How to Run
 
@@ -73,7 +73,7 @@ Invoke the pstack `/statechart` skill on `docs/formal/increment-control-plane/In
 ## Interpreting Failures: Real Bug vs. Modeling Error
 
 1. **Inspect the counterexample trace first**: Both the Rust BMC and `/statechart` print the exact sequence of actions leading to the violation.
-2. **Real bug**: If every action in the trace is a valid production call sequence from `src/data_interface/increment_manager.rs`, `manual_update.rs`, or `batch_worker/runner.rs`, and the violated invariant still describes a real system promise, it is a real bug. Report it with the shortest trace; never weaken the invariant or model to make it pass.
+2. **Real bug**: If every action in the trace is a valid production call sequence from `src/runtime_exec/increment_manager.rs`, `manual_update.rs`, or `batch_worker/runner.rs`, and the violated invariant still describes a real system promise, it is a real bug. Report it with the shortest trace; never weaken the invariant or model to make it pass.
 3. **Modeling error**: If an invariant failed only because the test harness or TLA+ model split an atomic production sequence (for example, modeling `install_manifest` without its paired `enqueue` in `increment_manager.rs`) or allowed an impossible argument combination, fix the harness/model step to match the real caller boundary.
 4. **Intended behavior change**: When a code change intentionally alters phase gating or model-ready semantics:
    - Update the affected invariants and action transitions in `crates/aios-increment/tests/formal_control_plane_bmc.rs` and `docs/formal/increment-control-plane/IncrementControlPlane.tla` (+ `view.mjs` if states/actions change).

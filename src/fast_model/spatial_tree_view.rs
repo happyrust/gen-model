@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use aios_core::RefU64;
 use serde::Serialize;
 
-use crate::data_interface::generation_root::{is_coarse_hierarchy_noun, is_delivery_unit_noun};
+use crate::model_domain::generation_root::{is_coarse_hierarchy_noun, is_delivery_unit_noun};
 use crate::fast_model::spatial_discipline::Lineage;
 use crate::fast_model::spatial_query::{
     BoxJson, CANDIDATE_CAP, COVERAGE, Center, CenterJson, ElementAttributes, Filtered, Hit,
@@ -154,7 +154,7 @@ fn unit_root_of_in(
 pub fn unit_root_of_shared(lineage: &dyn Lineage, epoch: u64, refno: RefU64) -> Option<UnitRoot> {
     unit_root_of_in(
         shared_slot(),
-        crate::data_interface::generation_root::configured_delivery_unit_types,
+        crate::model_domain::generation_root::configured_delivery_unit_types,
         lineage,
         epoch,
         refno,

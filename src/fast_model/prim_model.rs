@@ -1,6 +1,4 @@
 use crate::consts::*;
-use crate::data_interface::interface::PdmsDataInterface;
-use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, shared};
 use aios_core::RefU64;
 use aios_core::geometry::*;
@@ -28,12 +26,12 @@ fn invalid_brep_message(
     format!("primitive {refno} ({noun}) produced an invalid BREP shape{dimensions}")
 }
 
-/// 坏基本体与坏布尔是同一件事：记进 [`geom_error`](crate::data_interface::geom_error)
+/// 坏基本体与坏布尔是同一件事：记进 [`geom_error`](crate::store_ops::geom_error)
 /// 控制台那行走 `println!` 而不是 `log::warn!`：`serve` 路径没有装 log 后端，
 /// `log` 宏的输出一个字也落不到日志文件里，布尔那条链同样是 `println!`。
 async fn skip_bad_primitive(target: &str, noun: &str, message: &str) {
     println!("基本体跳过: {message}");
-    crate::data_interface::geom_error::note_primitive_skip(target, noun, message).await;
+    crate::store_ops::geom_error::note_primitive_skip(target, noun, message).await;
 }
 
 /// 生成基本体的几何数据
@@ -50,7 +48,7 @@ pub async fn gen_prim_geos(
         return Ok(true);
     }
     // 分块宽度与在飞数都从全局几何并发闸取（specs/023）：额度 = 1 时单块串行。
-    let batch_size = crate::fast_model::concurrency::geometry_gate().chunk_size(prim_cnt);
+    let batch_size = crate::store_ops::concurrency::geometry_gate().chunk_size(prim_cnt);
     let batch_chunks_cnt = prim_cnt.div_ceil(batch_size);
     let mut handles = vec![];
     let all_refnos = Arc::new(prim_refnos.to_vec());
@@ -59,7 +57,7 @@ pub async fn gen_prim_geos(
         let all_refnos = all_refnos.clone();
         let processed_cnt = processed_cnt.clone();
         let sender = sender.clone();
-        let handle = crate::fast_model::concurrency::spawn_gated_leaf(async move {
+        let handle = crate::store_ops::concurrency::spawn_gated_leaf(async move {
             let negative_nouns = shared::negative_noun_refs();
             let mut shape_insts_data = ShapeInstancesData::default();
             let start_idx = i * batch_size;
@@ -239,7 +237,7 @@ pub async fn gen_prim_geos(
                     continue;
                 }
                 if let Err(error) =
-                    crate::data_interface::geom_error::clear_primitive_failure(&refno.to_pdms_str())
+                    crate::store_ops::geom_error::clear_primitive_failure(&refno.to_pdms_str())
                         .await
                 {
                     log::warn!(

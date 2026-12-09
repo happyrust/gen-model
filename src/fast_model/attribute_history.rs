@@ -12,9 +12,9 @@ use e3d_io::index::IndexCandidate;
 use e3d_io::refno::RefNo;
 use serde::Serialize;
 
-use crate::data_interface::db_file_header::session_chain;
-use crate::data_interface::element_attributes::{AttributeValue, ElementAttributeService};
-use crate::data_interface::generation_root::configured_delivery_unit_types;
+use aios_e3d_record::db_file_header::session_chain;
+use crate::e3d_direct::element_attributes::{AttributeValue, ElementAttributeService};
+use crate::model_domain::generation_root::configured_delivery_unit_types;
 use crate::fast_model::e3d_model_service::E3dModelService;
 use crate::fast_model::element_versions::{ SessionSets, impact_of, modified_impact, resolve_unit_root, };
 use crate::fast_model::historical_model::{source_fingerprint, source_service};
@@ -321,7 +321,7 @@ pub(crate) struct SideRead {
 pub(crate) fn read_side(
     attributes: &ElementAttributeService,
     set: &Arc<DbSet>,
-    pin: &crate::data_interface::element_attributes::PinnedRead,
+    pin: &crate::e3d_direct::element_attributes::PinnedRead,
     refno: RefNo,
 ) -> SideRead {
     let element = set.element(refno);

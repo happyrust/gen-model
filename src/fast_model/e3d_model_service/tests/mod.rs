@@ -115,11 +115,13 @@ fn historical_fixture() -> (Vec<GeneratedElement>, BTreeMap<(u32, u32), RefNo>) 
 
 fn service_source() -> String {
     concat!(
-        include_str!("../../e3d_model_service/window_plan.rs"),
+        include_str!("../../source_inputs.rs"),
         "\n",
-        include_str!("../../e3d_model_service/input_cache.rs"),
+        include_str!("../window_plan.rs"),
         "\n",
-        include_str!("../../e3d_model_service/delta_publish.rs"),
+        include_str!("../input_cache.rs"),
+        "\n",
+        include_str!("../delta_publish.rs"),
         "\n",
         include_str!("../../e3d_model_service.rs")
     )

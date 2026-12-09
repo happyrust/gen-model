@@ -19,8 +19,8 @@ use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use parry3d::math::{Point, Vector};
 use serde::{Deserialize, Serialize};
 
-use crate::data_interface::direct_tree::DirectTreeService;
-use crate::data_interface::generation_root::{refno_from_e3d, refno_to_e3d};
+use crate::model_domain::direct_tree::DirectTreeService;
+use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
 use crate::fast_model::spatial_centerline::{
     BranCenterline, CenterlineSegment, centerline_aabb_distance, segment_bbox,
@@ -1156,11 +1156,7 @@ pub struct Filtered {
 }
 
 /// 负实体 noun（`TOTAL_NEG_NOUN_NAMES`），大小写不敏感。
-pub fn is_negative_noun(noun: &str) -> bool {
-    TOTAL_NEG_NOUN_NAMES
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(noun.trim()))
-}
+pub use crate::fast_model::model_types::is_negative_noun;
 
 /// `GET /spatial/negative-nouns` 的清单：`TOTAL_NEG_NOUN_NAMES` 去重、保持原序（原表里
 pub fn negative_nouns() -> Vec<&'static str> {

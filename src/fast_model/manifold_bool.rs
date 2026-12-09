@@ -1,4 +1,4 @@
-use crate::data_interface::geom_error::{self, BOOL_NEG, BOOL_POS};
+use crate::store_ops::geom_error::{self, BOOL_NEG, BOOL_POS};
 use crate::fast_model::manifold_csg::{load_manifold, manifold_to_plant_mesh, subtract_negatives};
 use crate::fast_model::manifold_types::{CataNegGroup, GmGeoData, ManiGeoTransQuery, NegInfo};
 use aios_core::error::{init_deserialize_error, init_query_error};
@@ -65,12 +65,12 @@ pub async fn apply_cata_neg_boolean_manifold(
     let mut tasks = Vec::new();
     // 分块宽度与在飞数都从全局几何并发闸取（specs/023）：额度 = 1 时单块串行，
     // 与改动前逐表等价；多根并发时许可让总宽度仍不超过额度。
-    let chunk = crate::fast_model::concurrency::geometry_gate().chunk_size(params.len());
+    let chunk = crate::store_ops::concurrency::geometry_gate().chunk_size(params.len());
     // dbg!(&params);
     for chunk in params.chunks(chunk) {
         let group = chunk.to_vec();
         let dir_clone = dir.clone();
-        let task = crate::fast_model::concurrency::spawn_gated_leaf(async move {
+        let task = crate::store_ops::concurrency::spawn_gated_leaf(async move {
             for g in group {
                 let pes = g
                     .boolean_group
@@ -329,7 +329,7 @@ pub async fn apply_insts_boolean_manifold_single(
             match response.take::<Vec<ManiGeoTransQuery>>(0) {
                 Ok(boolean_query) => {
                     // dbg!(&boolean_query);
-                    let chunk = crate::fast_model::concurrency::geometry_gate()
+                    let chunk = crate::store_ops::concurrency::geometry_gate()
                         .chunk_size(boolean_query.len());
                     //排除有NREV的情况，因为NREV的布尔计算不是很准，还要判断这个NREV的包围盒和实体的包围盒是否差不多大
                     for chunk in boolean_query.chunks(chunk) {
@@ -524,7 +524,7 @@ pub async fn apply_insts_boolean_manifold_single(
                                             )
                                         })?;
                                     let mesh_id_literal =
-                                        crate::data_interface::dbnum_state::escape_surql_str(
+                                        crate::store_ops::dbnum_state::escape_surql_str(
                                             &mesh_id,
                                         );
                                     // 写 booled=true（Spec 019 FR-005）：
@@ -651,7 +651,7 @@ fn design_boolean_mesh_id_matches_query_valid_insts() {
 
 #[test]
 fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
-    crate::data_interface::statement_check::validate_statement(
+    aios_increment::statement_check::validate_statement(
         "INSERT RELATION INTO geo_relate [{ id: geo_relate:[inst_info:a, inst_geo:b], \
          in: inst_info:a, out: inst_geo:b, geom_refno: pe:c, geo_type: 'Pos' }];",
     )

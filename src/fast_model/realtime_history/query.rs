@@ -166,7 +166,7 @@ impl RealtimeCalculator for ServiceCalculator {
             dbnum,
             unit,
             sesno,
-            crate::data_interface::geom_error::GeometryFailurePolicy::BestEffortFallback,
+            crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback,
             &hooks,
         ) {
             Ok(snapshot) => snapshot,
@@ -233,7 +233,8 @@ fn compute_error(
     unit: e3d_io::refno::RefNo,
     sesno: u32,
 ) -> RealtimeError {
-    use crate::fast_model::e3d_model_service::{RealtimeComputeError, SnapshotSourceError};
+    use crate::fast_model::e3d_model_service::RealtimeComputeError;
+    use crate::fast_model::source_inputs::SnapshotSourceError;
     match error {
         RealtimeComputeError::Stopped { stop, .. } => match stop {
             e3d_model::pipeline::Stop::Cancelled => RealtimeError::cancelled(),
@@ -470,7 +471,7 @@ pub async fn query_realtime_with(
     })
 }
 
-fn configured_unit_types() -> Vec<String> { crate::data_interface::generation_root::configured_delivery_unit_types() }
+fn configured_unit_types() -> Vec<String> { crate::model_domain::generation_root::configured_delivery_unit_types() }
 
 /// `If-None-Match` 是否命中这个 `geometryKey`（已去引号、去 `W/`）。
 /// `pub(crate)`：handler 层用它做 `If-None-Match` 一致性的属性测试（Property 38）。

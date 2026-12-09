@@ -16,9 +16,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "rollback apply failed with exit code $LASTEXITCODE"
 }
 
-$actual = (git -C $repo hash-object -- 'src/data_interface/project_paths.rs').Trim()
+$actual = (git -C $repo hash-object -- 'src/e3d_direct/project_paths.rs').Trim()
 if ($actual -ne $expectedBaseline) {
     throw "rollback hash mismatch: expected=$expectedBaseline actual=$actual"
 }
 
-Write-Output "rollback verified: src/data_interface/project_paths.rs blob=$actual"
+Write-Output "rollback verified: src/e3d_direct/project_paths.rs blob=$actual"

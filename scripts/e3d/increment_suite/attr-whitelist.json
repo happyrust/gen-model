@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "source": "desvir.dat + attlib.dat (exmap_dispatch) intersected with src/data_interface/model_impact.rs",
+  "source": "desvir.dat + attlib.dat (exmap_dispatch) intersected with src/model_domain/model_impact.rs",
   "tolerances": {
     "mm_tol": 1.0,
     "deg_tol": 0.05,

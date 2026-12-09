@@ -1,6 +1,4 @@
 use crate::consts::*;
-use crate::data_interface::interface::PdmsDataInterface;
-use crate::data_interface::tidb_manager::AiosDBManager;
 use crate::fast_model::{SEND_INST_SIZE, get_generic_type, shared};
 use aios_core::RefU64;
 use aios_core::geometry::*;
@@ -33,7 +31,7 @@ pub async fn gen_loop_geos(
     }
     //处理loop elements
     // 分块宽度与在飞数都从全局几何并发闸取（specs/023）：额度 = 1 时单块串行。
-    let batch_size = crate::fast_model::concurrency::geometry_gate().chunk_size(loop_owner_cnt);
+    let batch_size = crate::store_ops::concurrency::geometry_gate().chunk_size(loop_owner_cnt);
     let batch_chunks_cnt = loop_owner_cnt.div_ceil(batch_size);
     let mut handles = vec![];
     // dbg!(&loop_owner_refnos);
@@ -42,7 +40,7 @@ pub async fn gen_loop_geos(
         let all_loop_owner_refnos = all_refnos.clone();
         let sjus_map_clone = sjus_map_arc.clone();
         let sender = sender.clone();
-        let handle = crate::fast_model::concurrency::spawn_gated_leaf(async move {
+        let handle = crate::store_ops::concurrency::spawn_gated_leaf(async move {
             let negative_nouns = shared::negative_noun_refs();
             let start_idx = i * batch_size;
             let mut end_idx = start_idx + batch_size;
@@ -82,7 +80,7 @@ pub async fn gen_loop_geos(
                     if !cmpf_refnos.is_empty() {
                         //查询cmpf里面的元素
                         let cmpf_neg_refnos =
-                            crate::data_interface::tree_idx::multi_filter_deep_children_on(
+                            crate::store_ops::pe_hierarchy::multi_filter_deep_children_on(
                                 &aios_core::SUL_DB,
                                 &cmpf_refnos,
                                 &negative_nouns,

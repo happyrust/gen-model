@@ -22,6 +22,8 @@ default = []
 [dependencies]
 aios-database = { path = ".." }
 aios-server = { path = "../crates/aios-server" }
+aios-e3d-record = { path = "../crates/aios-e3d-record" }
+aios-increment = { path = "../crates/aios-increment" }
 aios_core = { workspace = true }
 
 anyhow = { workspace = true }
