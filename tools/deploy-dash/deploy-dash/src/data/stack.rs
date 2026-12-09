@@ -236,6 +236,17 @@ impl StackDriver for StackCliDriver {
     fn is_real(&self) -> bool {
         true
     }
+
+    fn take_pending_initial_pause(&self) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx.send(Msg::TakePendingInitialPause(reply_tx)).is_err() {
+            return false;
+        }
+        reply_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+    }
 }
 
 enum Msg {
@@ -243,6 +254,7 @@ enum Msg {
     JobLine(u64, String),
     JobDone(u64, i32),
     PollStatus { backend_ok: bool, paused: Option<bool>, caught_up: bool },
+    TakePendingInitialPause(mpsc::SyncSender<bool>),
     Quit,
 }
 
@@ -1021,6 +1033,12 @@ impl Worker {
                     }
                 }
             }
+            Msg::TakePendingInitialPause(reply) => {
+                let was = self.pending_initial_pause;
+                self.pending_initial_pause = false;
+                self.sync_pause_mark();
+                let _ = reply.send(was);
+            }
             Msg::Quit => {}
         }
     }
@@ -1198,6 +1216,13 @@ if ($info.State -eq 'ok') {{
     }} elseif ($name -eq 'rs_server') {{
         $beState = Get-ServiceState $cfg $state 'backend'
         if ($beState.State -ne 'ok') {{ Stop-Stack "后端未正常运行，无法启动 rs-server" 4 }}
+        if ($cfg.RsServer.WaitStorageVersion) {{
+            $sv = Wait-StorageVersion $cfg $state
+            if ($sv.Kind -ne 'ok') {{
+                Show-StorageVersionAdvice $cfg $sv
+                Stop-Stack "后端的库版本还没对上（$($sv.Text)），暂不启动 rs-server" 4
+            }}
+        }}
         Initialize-RsServerFiles $cfg
     }} elseif ($name -eq 'frontend') {{
         Initialize-FrontendFiles $cfg
@@ -3258,5 +3283,18 @@ mod tests {
         let cur_rec_mismatch = Rec { pid: std::process::id(), start_ticks: Some(630_000_000_000_000_000), log: String::new() };
         assert!(sample_for_rec(&cur_rec_mismatch).is_none(), "startTicks 不匹配时应判定 PID 已复用");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ps_start_block_gates_rs_server_on_storage_version() {
+        let script = Worker::ps_start_block("rs_server");
+        let cond_pos = script.find("$cfg.RsServer.WaitStorageVersion").expect("必须受 $cfg.RsServer.WaitStorageVersion 开关控制");
+        let wait_pos = script.find("Wait-StorageVersion").expect("单服务启动 rs-server 必须先等库版本一致");
+        let advice_pos = script.find("Show-StorageVersionAdvice").expect("库版本不一致时须输出指导原因");
+        let init_pos = script.find("Initialize-RsServerFiles").expect("缺少 Initialize-RsServerFiles");
+        let start_pos = script.find("Start-StackService").expect("缺少 Start-StackService");
+        assert!(cond_pos < wait_pos && wait_pos < advice_pos, "版本门禁顺序异常：{script}");
+        assert!(advice_pos < init_pos && init_pos < start_pos, "版本门禁必须早于生成配置与拉起进程：{script}");
+        assert!(script.contains("Stop-Stack \"后端的库版本还没对上（$($sv.Text)），暂不启动 rs-server\" 4"), "门禁退出码必须为 4：{script}");
     }
 }

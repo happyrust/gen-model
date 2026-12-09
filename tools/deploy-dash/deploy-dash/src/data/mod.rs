@@ -77,6 +77,10 @@ pub trait StackDriver: Send {
     fn can_stop_single_service(&self) -> bool {
         true
     }
+    /// 接管并清零全新部署首次自动暂停队列标记。
+    fn take_pending_initial_pause(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]

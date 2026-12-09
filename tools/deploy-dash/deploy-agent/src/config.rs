@@ -67,6 +67,26 @@ pub struct AgentConfig {
     pub watchdog: WatchdogConfig,
     /// 登录账号配置（未配置时默认 admin / admin）。
     pub auth: AuthConfig,
+    /// 本地一键初始化编排器的轮询与停滞告警参数（默认 1.5s 轮询、180s 停滞告警、60s 断连中止）。
+    pub init_tuning: InitRunnerTuning,
+}
+
+/// 一键初始化原生编排器的运行参数。
+#[derive(Clone, Copy, Debug)]
+pub struct InitRunnerTuning {
+    pub poll_interval: Duration,
+    pub stall_threshold: Duration,
+    pub disconnect_abort: Duration,
+}
+
+impl Default for InitRunnerTuning {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_millis(1500),
+            stall_threshold: Duration::from_secs(180),
+            disconnect_abort: Duration::from_secs(60),
+        }
+    }
 }
 
 /// 管理员登录账号配置。
@@ -289,6 +309,7 @@ impl AgentConfig {
             db_write: true,
             watchdog: WatchdogConfig::default(),
             auth: AuthConfig::default(),
+            init_tuning: InitRunnerTuning::default(),
         }
     }
 

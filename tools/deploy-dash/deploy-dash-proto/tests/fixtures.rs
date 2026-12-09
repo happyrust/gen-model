@@ -1092,3 +1092,125 @@ fn rule_check_overview() {
     assert_eq!(odd.config.state, RuleCheckConfigState::Unknown);
 }
 
+#[test]
+fn init_report_round_trip_and_backward_compatibility() {
+    let old_job: JobDetail = decode(fixtures::JOB).unwrap();
+    assert_eq!(old_job.job.init, None);
+    let encoded_old: serde_json::Value = serde_json::from_str(&encode(&old_job)).unwrap();
+    assert!(encoded_old.get("init").is_none(), "没有 init 时不写该键");
+    assert!(encoded_old.get("result").and_then(|r| r.get("init")).is_none());
+
+    let mut report = InitReport {
+        outcome: InitOutcome::Partial,
+        current_dbnum: Some(8000),
+        current_stage: Some("生成模型".into()),
+        stalled_secs: Some(190),
+        queue_temporarily_resumed: true,
+        entries: vec![
+            InitDbRecord {
+                dbnum: 7997,
+                name: "/1RX".into(),
+                state: InitDbState::Succeeded,
+                task_id: Some("t-1".into()),
+                pieces: Some(120),
+                model_verdict: Some("ready".into()),
+                ..Default::default()
+            },
+            InitDbRecord {
+                dbnum: 8000,
+                name: "/PIPE".into(),
+                state: InitDbState::Failed,
+                stage: Some(InitFailureStage::DataIngest),
+                task_id: Some("t-2".into()),
+                failure_id: Some("bf-8000-1".into()),
+                error: Some("bad page".into()),
+                elapsed_ms: Some(1400),
+                ..Default::default()
+            },
+            InitDbRecord {
+                dbnum: 9001,
+                name: "".into(),
+                state: InitDbState::Blocked,
+                stage: Some(InitFailureStage::Preflight),
+                error: Some("missing".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    report.recount();
+    assert_eq!((report.total, report.succeeded, report.failed, report.blocked), (3, 1, 1, 1));
+    assert_eq!(report.done_count(), 3);
+    assert_eq!(report.issue_count(), 2);
+    assert_eq!(report.failed_dbnums(), vec![8000, 9001]);
+
+    let mut detail = old_job.clone();
+    detail.job.exit_code = Some(EXIT_PARTIAL);
+    detail.job.init = Some(report.clone());
+    detail.job.result = Some(JobResult {
+        exit_code: EXIT_PARTIAL,
+        message: "部分完成".into(),
+        doctor: None,
+        preview: None,
+        upgrade: None,
+        init: Some(report.clone()),
+    });
+    let back: JobDetail = decode(&encode(&detail)).unwrap();
+    assert_eq!(back.job.init.as_ref(), Some(&report));
+    assert_eq!(back.job.result.as_ref().and_then(|r| r.init.as_ref()), Some(&report));
+
+    let future_json = r#"{"outcome":"future_outcome","entries":[{"dbnum":1,"state":"future_state","stage":"future_stage"}]}"#;
+    let future: InitReport = decode(future_json).unwrap();
+    assert_eq!(future.outcome, InitOutcome::Unknown);
+    assert_eq!(future.entries[0].state, InitDbState::Unknown);
+    assert_eq!(future.entries[0].stage, Some(InitFailureStage::Unknown));
+
+    let skip: JobSkipRequest = decode(r#"{"dbnum":8000}"#).unwrap();
+    assert_eq!(skip.dbnum, Some(8000));
+    assert_eq!(decode::<JobSkipRequest>("{}").unwrap().dbnum, None);
+}
+
+#[test]
+fn db_storage_version_check_and_stamp_round_trip() {
+    let check = DbStorageVersionCheck {
+        schema: SCHEMA,
+        agent_version: "0.1.18".into(),
+        state: db_state::OK.into(),
+        reason: String::new(),
+        status: StorageVersionStatus::Mismatch,
+        stored: Some(2),
+        expected: 1,
+        schema_version: Some(5),
+        shape: Some("shape note".into()),
+        rebuild: Some("rebuild note".into()),
+        addr: "127.0.0.1:8009".into(),
+        ns: "1516".into(),
+        db: "AvevaMarineSample".into(),
+    };
+    let back: DbStorageVersionCheck = decode(&encode(&check)).unwrap();
+    assert_eq!(back, check);
+
+    let future: DbStorageVersionCheck = decode(r#"{"status":"future_status","expected":3}"#).unwrap();
+    assert_eq!(future.status, StorageVersionStatus::Unknown);
+    assert_eq!(future.expected, 3);
+
+    let req = DbStorageVersionStampRequest { force: true, confirm: true };
+    assert_eq!(decode::<DbStorageVersionStampRequest>(&encode(&req)).unwrap(), req);
+
+    let res = DbStorageVersionStampResult {
+        schema: SCHEMA,
+        agent_version: "0.1.18".into(),
+        state: db_state::OK.into(),
+        reason: String::new(),
+        written: true,
+        forced: true,
+        previous: Some(2),
+        current: 1,
+        addr: "127.0.0.1:8009".into(),
+        ns: "1516".into(),
+        db: "AvevaMarineSample".into(),
+    };
+    assert_eq!(decode::<DbStorageVersionStampResult>(&encode(&res)).unwrap(), res);
+}
+
+

@@ -86,6 +86,202 @@ pub struct JobInfo {
     pub progress: Option<JobProgress>,
     /// 结束了才有。
     pub result: Option<JobResult>,
+    /// 一键初始化逐库进度与错误账本（`kind == init` 时由支持 `jobs.init_report` 的代理维护）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<InitReport>,
+}
+
+/// 一键初始化遇到单库失败跳过但其余库成功时的退出码（避开既有 0/2/3/4/5/6）。
+pub const EXIT_PARTIAL: i32 = 7;
+
+/// 一键初始化的整轮终态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitOutcome {
+    #[default]
+    Running,
+    Succeeded,
+    Partial,
+    Failed,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+/// 一键初始化单库状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitDbState {
+    #[default]
+    Pending,
+    AlreadyInitialized,
+    Queued,
+    Running,
+    Succeeded,
+    Partial,
+    Failed,
+    Blocked,
+    SkippedByUser,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+impl InitDbState {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            InitDbState::AlreadyInitialized
+                | InitDbState::Succeeded
+                | InitDbState::Partial
+                | InitDbState::Failed
+                | InitDbState::Blocked
+                | InitDbState::SkippedByUser
+                | InitDbState::Cancelled
+        )
+    }
+
+    pub fn is_issue(self) -> bool {
+        matches!(
+            self,
+            InitDbState::Partial | InitDbState::Failed | InitDbState::Blocked | InitDbState::SkippedByUser
+        )
+    }
+}
+
+/// 一键初始化单库异常或跳过的发生阶段。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitFailureStage {
+    #[default]
+    Preflight,
+    Enqueue,
+    Prerequisite,
+    DataIngest,
+    ModelGen,
+    RoomAlign,
+    UserSkipped,
+    BackendAbort,
+    #[serde(other)]
+    Unknown,
+}
+
+/// 一键初始化单库记录。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InitDbRecord {
+    pub dbnum: u32,
+    pub name: String,
+    pub state: InitDbState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<InitFailureStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pieces: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_verdict: Option<String>,
+}
+
+/// 一键初始化的进度与故障账本。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InitReport {
+    pub outcome: InitOutcome,
+    pub total: u32,
+    pub succeeded: u32,
+    pub already_initialized: u32,
+    pub partial: u32,
+    pub failed: u32,
+    pub blocked: u32,
+    pub skipped_by_user: u32,
+    pub cancelled: u32,
+    pub running: u32,
+    pub queued: u32,
+    pub pending: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_dbnum: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled_secs: Option<u64>,
+    #[serde(default)]
+    pub queue_temporarily_resumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_abort_reason: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<InitDbRecord>,
+}
+
+impl InitReport {
+    /// 按当前 `entries` 重算全部状态计数，保证账本与汇总严格一致。
+    pub fn recount(&mut self) {
+        self.total = self.entries.len() as u32;
+        self.succeeded = 0;
+        self.already_initialized = 0;
+        self.partial = 0;
+        self.failed = 0;
+        self.blocked = 0;
+        self.skipped_by_user = 0;
+        self.cancelled = 0;
+        self.running = 0;
+        self.queued = 0;
+        self.pending = 0;
+        for entry in &self.entries {
+            match entry.state {
+                InitDbState::Succeeded => self.succeeded += 1,
+                InitDbState::AlreadyInitialized => self.already_initialized += 1,
+                InitDbState::Partial => self.partial += 1,
+                InitDbState::Failed => self.failed += 1,
+                InitDbState::Blocked => self.blocked += 1,
+                InitDbState::SkippedByUser => self.skipped_by_user += 1,
+                InitDbState::Cancelled => self.cancelled += 1,
+                InitDbState::Running => self.running += 1,
+                InitDbState::Queued => self.queued += 1,
+                InitDbState::Pending | InitDbState::Unknown => self.pending += 1,
+            }
+        }
+    }
+
+    pub fn done_count(&self) -> u32 {
+        self.succeeded
+            + self.already_initialized
+            + self.partial
+            + self.failed
+            + self.blocked
+            + self.skipped_by_user
+            + self.cancelled
+    }
+
+    pub fn issue_count(&self) -> u32 {
+        self.partial + self.failed + self.blocked + self.skipped_by_user
+    }
+
+    pub fn failed_dbnums(&self) -> Vec<u32> {
+        self.entries
+            .iter()
+            .filter(|e| e.state.is_issue())
+            .map(|e| e.dbnum)
+            .collect()
+    }
+}
+
+/// `POST /v1/jobs/<id>/skip` 的请求体：可指定库号，缺省跳过当前正在运行的库。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobSkipRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dbnum: Option<u32>,
 }
 
 /// 起停类任务的进度：目标状态的服务数 / 要动的服务数，`step` 是正在等的那个服务。
@@ -111,6 +307,9 @@ pub struct JobResult {
     /// 名字相近但一个在任务结果里、一个在快照里，不要互相覆盖。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<crate::upgrade::UpgradeReport>,
+    /// 一键初始化的终态报告（`kind == init` 时保留）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<InitReport>,
 }
 
 /// 面板 `model::DoctorReport`。

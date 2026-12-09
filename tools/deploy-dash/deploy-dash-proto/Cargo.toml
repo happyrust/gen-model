@@ -1,6 +1,6 @@
 [package]
 name = "deploy-dash-proto"
-version = "0.1.17"
+version = "0.1.18"
 edition.workspace = true
 publish.workspace = true
 description = "部署面板 ↔ stack 代理的线上协议（schema = 1）：只有 serde 类型和常量，不依赖 GPUI、tokio。"

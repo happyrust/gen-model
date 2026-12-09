@@ -1,3 +1,16 @@
+## 2026-12-09
+
+### 后端升至 0.1.66、部署面板/代理升至 0.1.18 (Web 0.3.10)、stack 升至 0.5.9（`20261209-0.1.66-r26`）
+
+- **后端 (`aios-database` 0.1.66 / `aios-server` 0.1.66)**：
+  - 全新空库在启动写入前立即检测并 `UPSERT ... MERGE` 落库 `storage_version:current`（不覆盖已有 `pe` 老库或失配库，且完整保留 `schema_version` 等架构字段），彻底消除 `watch_dbnums` / 关闭自动初始化场景下 `rs-server` 因缺少版本记录而阻塞启动的问题；
+  - 对全新空库探测读库错误补充 `log::warn!` 诊断日志并保持 fail-closed 语义，Windows 离线包改用 LLVM Release 编译并随 `bin/aios_database.pdb`（`line-tables-only`）一并打包。
+- **部署面板与代理 (`deploy-dash` / `deploy-agent` / `deploy-dash-proto` 0.1.18，`web-vue` 0.3.10)**：
+  - 一键初始化设计数据新增 `InitReport` 实时逐库进度、单库失败/缺失自动跳过（其余库继续执行，部分成功退出码 `EXIT_PARTIAL = 7`）、结构化错误账本及页面刷新自动恢复能力，并补齐单服务启停 `rs_server` 的 `Wait-StorageVersion` 门禁；
+  - 将 `deploy-agent` 本机后端 HTTP 客户端升级为严格校验请求行与头部的 $O(N)$ 游标状态机 `ChunkedDecoder`，按 `Content-Length` / `Transfer-Encoding: chunked` 边界读取并及时返回，根治 Windows 回环 `os error 10054`；更新日志与实时版本基线同步至 `20261209-0.1.66-r26`。
+- **部署入口 (`stack` 0.5.9)**：
+  - Windows `stack.ps1` 与 Linux `stack.sh` 同步接入一键初始化逐库自动跳过与错误汇总（部分完成退出码 `7`），`New-StackRelease.ps1` 默认探测并打包 `bin\aios_database.pdb`，版本号升至 `0.5.9`。
+
 ## 2026-12-08
 
 ### 后端升至 0.1.65、三维端 plant-ui 升至 0.1.21、部署面板/代理升至 0.1.17 (Web 0.3.9)、stack 升至 0.5.8（`20261208-0.1.65-r25`）

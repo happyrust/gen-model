@@ -6,7 +6,7 @@
 //!   认不得的词就是整段语法错误（带行列）。写模式下的写真改内存里的样例。
 
 use crate::db_admin::{Answer, RecordsQuery, statements_out, table_kind};
-use crate::proto::{DbCount, DbDefine, DbInfo, DbQueryResult, DbRecord, DbRecordsPage, DbTable, DbTableInfo, DbTables, db_state};
+use crate::proto::{DbCount, DbDefine, DbInfo, DbQueryResult, DbRecord, DbRecordsPage, DbStorageVersionCheck, DbStorageVersionStampResult, DbTable, DbTableInfo, DbTables, StorageVersionStatus, db_state};
 use crate::server::Site;
 use crate::surreal_cbor::{self, Cbor, Statement, parse_literal, to_json};
 
@@ -539,11 +539,191 @@ fn create(db: &mut MockDb, text: &str, write: bool) -> Statement {
     }
     let Some(table) = record_table(&id).map(str::to_string) else { return fail("记录 ID 认不出来") };
     let row = with_id(body, &id);
-    match db.table_mut(&table) {
-        Some(t) => t.rows.push(row.clone()),
-        None => db.tables.push(MockTable { define: format!("DEFINE TABLE {} TYPE ANY SCHEMALESS PERMISSIONS NONE", surreal_cbor::table_ident(&table)), name: table, fields: Vec::new(), indexes: Vec::new(), rows: vec![row.clone()] }),
+    if let Some(t) = db.table_mut(&table) {
+        t.rows.push(row.clone());
+    } else {
+        db.tables.push(MockTable { define: format!("DEFINE TABLE {} TYPE ANY SCHEMALESS PERMISSIONS NONE", surreal_cbor::table_ident(&table)), name: table, fields: Vec::new(), indexes: Vec::new(), rows: vec![row.clone()] });
     }
     ok(Cbor::Array(vec![row]))
+}
+
+const STORAGE_VERSION_TABLE: &str = "storage_version";
+const STORAGE_VERSION_KEY: &str = "current";
+
+fn storage_version_record_id() -> Cbor {
+    Cbor::Tag(TAG_RECORD, Box::new(Cbor::Array(vec![Cbor::Text(STORAGE_VERSION_TABLE.into()), Cbor::Text(STORAGE_VERSION_KEY.into())])))
+}
+
+enum MockVersionField {
+    Missing,
+    Valid(u32),
+    Corrupted(String),
+}
+
+fn cbor_version_field(row: &Cbor) -> MockVersionField {
+    match field(row, "version") {
+        None | Some(Cbor::Null | Cbor::Undefined | Cbor::Tag(TAG_NONE, _)) => MockVersionField::Missing,
+        Some(Cbor::Int(n)) => u32::try_from(*n).map_or_else(|_| MockVersionField::Corrupted(format!("数值 {n} 超出范围")), MockVersionField::Valid),
+        Some(other) => MockVersionField::Corrupted(format!("{other:?}")),
+    }
+}
+
+fn cbor_u32(row: &Cbor, key: &str) -> Option<u32> {
+    match field(row, key) {
+        Some(Cbor::Int(n)) => u32::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn cbor_text(row: &Cbor, key: &str) -> Option<String> {
+    match field(row, key) {
+        Some(Cbor::Text(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn storage_version_check_on(db: &MockDb, expected: u32) -> DbStorageVersionCheck {
+    let mut out = DbStorageVersionCheck {
+        expected,
+        addr: "127.0.0.1:8009".into(),
+        ns: "1516".into(),
+        db: "MockProject".into(),
+        ..DbStorageVersionCheck::fresh()
+    };
+    let id = storage_version_record_id();
+    let row = db.find(&id).map(|(ti, ri)| &db.tables[ti].rows[ri]);
+    let has_pe = db.table("pe").is_some_and(|t| !t.rows.is_empty());
+    let ver = row.map_or(MockVersionField::Missing, cbor_version_field);
+    out.schema_version = row.and_then(|r| cbor_u32(r, "schema_version"));
+    out.shape = row.and_then(|r| cbor_text(r, "shape"));
+    out.rebuild = row.and_then(|r| cbor_text(r, "rebuild"));
+    match ver {
+        MockVersionField::Valid(v) if v == expected => {
+            out.stored = Some(v);
+            out.status = StorageVersionStatus::Matched;
+        }
+        MockVersionField::Valid(v) => {
+            out.stored = Some(v);
+            out.status = StorageVersionStatus::Mismatch;
+        }
+        MockVersionField::Corrupted(detail) => {
+            out.stored = None;
+            out.status = StorageVersionStatus::Mismatch;
+            out.reason = format!("库里 storage_version:current.version 格式异常（{detail}），无法确认兼容版本；请切换配置或在确认后强制写入");
+        }
+        MockVersionField::Missing if !has_pe => {
+            out.stored = None;
+            out.status = StorageVersionStatus::Missing;
+        }
+        MockVersionField::Missing => {
+            out.stored = None;
+            out.status = StorageVersionStatus::Mismatch;
+            out.reason = "库内已有模型数据（pe 表非空）但缺少 storage_version:current.version，疑似未迁移的旧库；请切换配置，或在确认数据兼容后强制写入".into();
+        }
+    }
+    out
+}
+
+pub(crate) fn storage_version_check(site: &Site, expected: u32) -> DbStorageVersionCheck {
+    with_db(site, |db| storage_version_check_on(db, expected))
+}
+
+fn storage_version_stamp_on(
+    db: &mut MockDb,
+    expected: u32,
+    shape: &str,
+    rebuild: &str,
+    force: bool,
+) -> Result<DbStorageVersionStampResult, (u16, &'static str, String)> {
+    let id = storage_version_record_id();
+    let found = db.find(&id);
+    let has_pe = db.table("pe").is_some_and(|t| !t.rows.is_empty());
+    let ver = found.map_or(MockVersionField::Missing, |(ti, ri)| cbor_version_field(&db.tables[ti].rows[ri]));
+    let previous = match ver {
+        MockVersionField::Valid(v) => Some(v),
+        _ => None,
+    };
+    let base = DbStorageVersionStampResult {
+        previous,
+        current: expected,
+        addr: "127.0.0.1:8009".into(),
+        ns: "1516".into(),
+        db: "MockProject".into(),
+        ..DbStorageVersionStampResult::fresh()
+    };
+    if !force {
+        match ver {
+            MockVersionField::Valid(prev) if prev == expected => {
+                return Ok(DbStorageVersionStampResult { written: false, forced: false, ..base });
+            }
+            MockVersionField::Valid(prev) => {
+                return Err((
+                    409,
+                    crate::proto::error_code::VERSION_MISMATCH,
+                    format!("库里的存储版本是 v{prev}，当前后端期望 v{expected}：若确认继续请强制写入，否则请取消并切换配置"),
+                ));
+            }
+            MockVersionField::Corrupted(_) => {
+                return Err((
+                    409,
+                    crate::proto::error_code::VERSION_MISMATCH,
+                    format!("库里的存储版本格式异常，当前后端期望 v{expected}：若确认继续请强制写入，否则请取消并切换配置"),
+                ));
+            }
+            MockVersionField::Missing if has_pe => {
+                return Err((
+                    409,
+                    crate::proto::error_code::VERSION_MISMATCH,
+                    "库内已有模型数据（pe 表非空）但缺少 storage_version:current.version，禁止静默写入：若确认继续请强制写入，否则请取消并切换配置".into(),
+                ));
+            }
+            MockVersionField::Missing => {}
+        }
+    }
+    let patch = [
+        ("version", Cbor::Int(i128::from(expected))),
+        ("shape", Cbor::Text(shape.to_string())),
+        ("rebuild", Cbor::Text(rebuild.to_string())),
+    ];
+    if let Some((ti, ri)) = found {
+        if let Cbor::Map(ref mut entries) = db.tables[ti].rows[ri] {
+            for (k, v) in patch {
+                if let Some((_, existing)) = entries.iter_mut().find(|(ek, _)| matches!(ek, Cbor::Text(t) if t == k)) {
+                    *existing = v;
+                } else {
+                    entries.push((Cbor::Text(k.into()), v));
+                }
+            }
+        }
+    } else {
+        let mut entries = vec![(Cbor::Text("id".into()), id)];
+        for (k, v) in patch {
+            entries.push((Cbor::Text(k.into()), v));
+        }
+        let row = Cbor::Map(entries);
+        if let Some(tb) = db.table_mut(STORAGE_VERSION_TABLE) {
+            tb.rows.push(row);
+        } else {
+            db.tables.push(MockTable {
+                define: format!("DEFINE TABLE {STORAGE_VERSION_TABLE} TYPE ANY SCHEMALESS PERMISSIONS NONE"),
+                name: STORAGE_VERSION_TABLE.into(),
+                fields: Vec::new(),
+                indexes: Vec::new(),
+                rows: vec![row],
+            });
+        }
+    }
+    Ok(DbStorageVersionStampResult { written: true, forced: force, ..base })
+}
+
+pub(crate) fn storage_version_stamp(
+    site: &Site,
+    expected: u32,
+    shape: &str,
+    rebuild: &str,
+    force: bool,
+) -> Result<DbStorageVersionStampResult, (u16, &'static str, String)> {
+    with_db(site, |db| storage_version_stamp_on(db, expected, shape, rebuild, force))
 }
 
 #[cfg(test)]
@@ -619,5 +799,22 @@ mod tests {
         assert_eq!((line, col), (2, 3));
         assert_eq!(surreal_cbor::error_position(&text), Some((2, 3)));
         assert!(text.contains("  | ") && text.contains("^^^^^"));
+    }
+
+    #[test]
+    fn storage_version_blocks_legacy_non_empty_pe_and_allows_empty_db() {
+        let mut db = MockDb::sample();
+
+        let legacy = storage_version_check_on(&db, 1);
+        assert_eq!((legacy.status, legacy.stored), (StorageVersionStatus::Mismatch, None));
+        assert!(legacy.reason.contains("pe 表非空"));
+        let err = storage_version_stamp_on(&mut db, 1, "s", "r", false).unwrap_err();
+        assert_eq!((err.0, err.1), (409, crate::proto::error_code::VERSION_MISMATCH));
+
+        db.table_mut("pe").unwrap().rows.clear();
+        let fresh = storage_version_check_on(&db, 1);
+        assert_eq!((fresh.status, fresh.stored), (StorageVersionStatus::Missing, None));
+        let ok = storage_version_stamp_on(&mut db, 1, "s", "r", false).unwrap();
+        assert_eq!((ok.written, ok.forced, ok.previous, ok.current), (true, false, None, 1));
     }
 }

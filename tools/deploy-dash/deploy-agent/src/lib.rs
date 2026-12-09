@@ -20,6 +20,7 @@ pub mod db_mock;
 pub mod e3d_list;
 pub mod fsx;
 pub mod http;
+pub mod init_run;
 pub mod install;
 pub mod jobs;
 pub mod meta_rules;

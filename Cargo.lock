@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aios-database"
-version = "0.1.65"
+version = "0.1.66"
 dependencies = [
  "aios-db-hex",
  "aios-e3d-record",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "aios-server"
-version = "0.1.65"
+version = "0.1.66"
 dependencies = [
  "aios-database",
  "aios-db-hex",

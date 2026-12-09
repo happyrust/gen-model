@@ -11,11 +11,11 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use deploy_dash_proto as proto;
-use proto::{DoctorReport, JobArgs, JobInfo, JobKindName, JobProgress, JobResult, JobState, LogLevel, LogLine, NoticeKind, PreviewRow, SvcName};
+use proto::{DoctorReport, InitReport, JobArgs, JobInfo, JobKindName, JobProgress, JobResult, JobState, LogLevel, LogLine, NoticeKind, PreviewRow, SvcName};
 
 use crate::backend::{BackendCommand, JobKind};
 use crate::ring::{Ring, Window};
@@ -43,6 +43,7 @@ pub struct JobRec {
     first_message: String,
     cancellable: bool,
     cancel_flag: Option<Arc<AtomicBool>>,
+    skip_target: Option<Arc<AtomicU32>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,9 +145,25 @@ impl JobTable {
         self.jobs.get(&id).map(|r| &r.info)
     }
 
-    /// 新的在前。
+    /// 新的在前。列表省略 `init.entries` 明细，避免大批量任务列表响应膨胀；明细走 `GET /v1/jobs/<id>`。
     pub fn list(&self, limit: usize) -> Vec<JobInfo> {
-        self.jobs.values().rev().take(limit).map(|r| r.info.clone()).collect()
+        self.jobs
+            .values()
+            .rev()
+            .take(limit)
+            .map(|r| {
+                let mut info = r.info.clone();
+                if let Some(init) = info.init.as_mut() {
+                    init.entries.clear();
+                }
+                if let Some(res) = info.result.as_mut()
+                    && let Some(init) = res.init.as_mut()
+                {
+                    init.entries.clear();
+                }
+                info
+            })
+            .collect()
     }
 
     /// 代理重起后放回「任务」日志的：从最新的任务往回，取各自 `<编号>.log` 的尾巴，合计不超过 `max` 行。
@@ -182,7 +199,7 @@ impl JobTable {
     pub fn create(&mut self, mut new: NewJob) -> (u64, BackendCommand) {
         let mut chain: VecDeque<BackendCommand> = std::mem::take(&mut new.chain).into();
         let first = chain.pop_front().unwrap_or(BackendCommand::RefreshNow);
-        let id = self.create_with(new, chain, true, true, None);
+        let id = self.create_with(new, chain, true, true, None, None);
         (id, first)
     }
 
@@ -191,7 +208,8 @@ impl JobTable {
     /// 返回编号。调用方在后台线程里跑完再 [`JobTable::finish_local`] 或 [`JobTable::finish_cancelled`]。
     pub fn create_local(&mut self, new: NewJob) -> u64 {
         let flag = Some(Arc::new(AtomicBool::new(false)));
-        self.create_with(new, VecDeque::new(), false, true, flag)
+        let skip = (new.kind == JobKindName::Init).then(|| Arc::new(AtomicU32::new(0)));
+        self.create_with(new, VecDeque::new(), false, true, flag, skip)
     }
 
     fn create_with(
@@ -201,6 +219,7 @@ impl JobTable {
         awaiting_start: bool,
         set_active: bool,
         cancel_flag: Option<Arc<AtomicBool>>,
+        skip_target: Option<Arc<AtomicU32>>,
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -226,6 +245,7 @@ impl JobTable {
             output_file: log_path.display().to_string(),
             progress: None,
             result: None,
+            init: None,
         };
         let rec = JobRec {
             info,
@@ -240,6 +260,7 @@ impl JobTable {
             first_message: String::new(),
             cancellable: false,
             cancel_flag,
+            skip_target,
         };
         self.jobs.insert(id, rec);
         if set_active {
@@ -252,6 +273,10 @@ impl JobTable {
 
     pub fn cancel_flag(&self, id: u64) -> Option<Arc<AtomicBool>> {
         self.jobs.get(&id).and_then(|r| r.cancel_flag.clone())
+    }
+
+    pub fn skip_target(&self, id: u64) -> Option<Arc<AtomicU32>> {
+        self.jobs.get(&id).and_then(|r| r.skip_target.clone())
     }
 
     pub fn set_cancellable(&mut self, id: u64, yes: bool) {
@@ -274,11 +299,87 @@ impl JobTable {
         CancelRequest::NotSupported
     }
 
+    pub fn request_skip(&mut self, id: u64, dbnum: Option<u32>) -> CancelRequest {
+        let Some(rec) = self.jobs.get(&id) else {
+            return CancelRequest::NotFound;
+        };
+        if rec.info.state.is_active()
+            && rec.info.kind == JobKindName::Init
+            && let Some(target) = &rec.skip_target
+        {
+            target.store(dbnum.unwrap_or(u32::MAX), Ordering::SeqCst);
+            return CancelRequest::Requested;
+        }
+        CancelRequest::NotSupported
+    }
+
+    /// 实时更新本地 `init` 任务的结构化进度与账本；`persist_now` 为真时立刻原子落盘。
+    pub fn update_init_report(&mut self, id: u64, mut report: InitReport, persist_now: bool) {
+        report.recount();
+        let step = match (report.current_dbnum, report.current_stage.as_deref()) {
+            (Some(d), Some(s)) if !s.is_empty() => format!("库 {d} · {s}"),
+            (Some(d), _) => format!("库 {d}"),
+            _ => String::new(),
+        };
+        let done = report.done_count();
+        let total = report.total;
+        {
+            let Some(rec) = self.jobs.get_mut(&id) else { return };
+            if !rec.info.state.is_active() {
+                return;
+            }
+            rec.info.progress = Some(JobProgress { done, total, step });
+            rec.info.init = Some(report);
+        }
+        if persist_now {
+            self.persist(id);
+        }
+    }
+
+    /// 本地任务追加一行输出（进 `<id>.log` 和内存环形缓冲）。
+    pub fn append_local_line(&mut self, id: u64, level: LogLevel, text: String) {
+        let Some(rec) = self.jobs.get_mut(&id) else { return };
+        let t = timefmt::now_hms();
+        if let Some(f) = rec.file.as_mut() {
+            let clean = text.replace(['\r', '\n', '\t'], " ");
+            let _ = writeln!(f, "{t}\t{}\t{clean}", level_word(level));
+        }
+        if let Some(ring) = rec.output.as_mut() {
+            let n = ring.newest() + 1;
+            ring.push(LogLine { n, t, level, text });
+        }
+        rec.info.output_lines += 1;
+    }
+
+    /// 本地 `init` 任务结束：保存最终 `InitReport` 并收尾。
+    pub fn finish_local_init(&mut self, id: u64, exit_code: i32, message: String, mut report: InitReport, cancelled: bool) {
+        report.recount();
+        {
+            let Some(rec) = self.jobs.get_mut(&id) else { return };
+            rec.info.init = Some(report.clone());
+            if cancelled {
+                rec.info.result = Some(JobResult {
+                    exit_code: 1,
+                    message: message.clone(),
+                    doctor: None,
+                    preview: None,
+                    upgrade: None,
+                    init: Some(report),
+                });
+            }
+        }
+        if cancelled {
+            self.finalize(id, JobState::Cancelled, None, message);
+        } else {
+            self.finalize(id, JobState::Done, Some(exit_code), message);
+        }
+    }
+
     /// 代理自己跑的任务结束了：写结果（含升级报告）。
     pub fn finish_local(&mut self, id: u64, exit_code: i32, message: String, report: Option<proto::UpgradeReport>) {
         {
             let Some(rec) = self.jobs.get_mut(&id) else { return };
-            rec.info.result = Some(JobResult { exit_code, message: message.clone(), doctor: None, preview: None, upgrade: report });
+            rec.info.result = Some(JobResult { exit_code, message: message.clone(), doctor: None, preview: None, upgrade: report, init: None });
         }
         self.finalize(id, JobState::Done, Some(exit_code), message);
     }
@@ -295,7 +396,7 @@ impl JobTable {
     pub fn finish_cancelled(&mut self, id: u64, message: String, report: Option<proto::UpgradeReport>) {
         {
             let Some(rec) = self.jobs.get_mut(&id) else { return };
-            rec.info.result = report.map(|r| JobResult { exit_code: 1, message: message.clone(), doctor: None, preview: None, upgrade: Some(r) });
+            rec.info.result = report.map(|r| JobResult { exit_code: 1, message: message.clone(), doctor: None, preview: None, upgrade: Some(r), init: None });
         }
         self.finalize(id, JobState::Cancelled, None, message);
     }
@@ -310,7 +411,7 @@ impl JobTable {
         rec.info.message = message.clone();
         rec.info.finished_at = Some(timefmt::now_iso());
         rec.info.progress = None;
-        rec.info.result = Some(JobResult { exit_code, message, doctor: None, preview: None, upgrade: report });
+        rec.info.result = Some(JobResult { exit_code, message, doctor: None, preview: None, upgrade: report, init: None });
         self.last_finished = Some(id);
         self.persist(id);
     }
@@ -346,6 +447,7 @@ impl JobTable {
                     VecDeque::new(),
                     false,
                     !active_local,
+                    None,
                     None,
                 )
             }
@@ -508,6 +610,7 @@ impl JobTable {
                 preview: rec.preview.take(),
                 // 升级类任务的报告由代理在执行器里写（设计 4.6）；这里收尾时沿用已经放进去的那份。
                 upgrade: rec.info.result.as_ref().and_then(|r| r.upgrade.clone()),
+                init: rec.info.init.clone(),
             });
         }
         if let Some(mut f) = rec.file.take() {
@@ -580,6 +683,7 @@ impl JobRec {
             first_message: String::new(),
             cancellable: false,
             cancel_flag: None,
+            skip_target: None,
         }
     }
 }

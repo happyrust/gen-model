@@ -393,6 +393,224 @@ OUT=$( (
 ) 2>&1 ); CODE=$?
 check 'cmd_init：后端报没有可入队的批次时立即退出码 4 不死等' 4 "$CODE"
 contains 'cmd_init：报没有入队' '没有入队' "$OUT"
+
+OUT=$( (
+    POST_LOG="$WORK/mixed_posts.log"; : >"$POST_LOG"
+    http_get() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        case "$1" in
+            */api/v1/dbnums)
+                if [[ -f "$WORK/mixed_done" ]]; then
+                    HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"},{"dbnum":8100,"initialized":false},{"dbnum":8200,"initialized":false}]}'
+                else
+                    HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false},{"dbnum":8100,"initialized":false},{"dbnum":8200,"initialized":false}]}'
+                fi ;;
+            */api/v1/tasks/t-bad)
+                HTTP_BODY='{"task_id":"t-bad","state":"failed","result":{"batch":{"message":"模型构建异常"}}}' ;;
+            */api/v1/tasks/t-ok)
+                HTTP_BODY='{"task_id":"t-ok","state":"succeeded"}' ;;
+            */api/v1/queue)
+                HTTP_BODY='{"rows":[]}' ;;
+            *)
+                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+        esac
+        return 0
+    }
+    http_post() {
+        printf '%s\n' "$1" >>"$POST_LOG"
+        HTTP_STATUS=200; HTTP_ERROR=''
+        if [[ "$1" == */api/v1/update/execute ]]; then
+            touch "$WORK/mixed_done"
+            HTTP_BODY='{"enqueued":[{"dbnum":7997,"task_id":"t-ok"},{"dbnum":8200,"task_id":"t-bad"}],"blocked":[{"dbnum":8100,"reason":"版本锁冲突"}],"warnings":[]}'
+        else
+            HTTP_BODY='{}'
+        fi
+        return 0
+    }
+    cmd_init false 7997 9999 8100 8200
+) 2>&1 ); CODE=$?
+check 'cmd_init：混合故障部分完成返回退出码 7' 7 "$CODE"
+contains 'cmd_init：部分完成输出异常明细与重试提示' '初始化部分完成' "$OUT"
+contains 'cmd_init：混合故障包含 blocked 原因' '版本锁冲突' "$OUT"
+contains 'cmd_init：混合故障包含 task_id 失败原因' '模型构建异常' "$OUT"
+check 'cmd_init：混合故障下队列仅在收尾 pause 一次' $'http://127.0.0.1:28022/api/v1/queue/resume\nhttp://127.0.0.1:28022/api/v1/update/execute\nhttp://127.0.0.1:28022/api/v1/queue/pause' "$(cat "$WORK/mixed_posts.log")"
+
+OUT=$( (
+    sleep() { :; }
+    rm -f "$WORK/hist_polls" "$WORK/hist_calls"
+    printf '0\n' >"$WORK/hist_polls"
+    http_get() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        case "$1" in
+            */api/v1/dbnums)
+                local p
+                p=$(cat "$WORK/hist_polls")
+                p=$(( p + 1 ))
+                printf '%s\n' "$p" >"$WORK/hist_polls"
+                if (( p >= 3 )); then
+                    HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"}]}'
+                else
+                    HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false}]}'
+                fi ;;
+            */api/v1/tasks\?*)
+                printf 'failed_tasks_hit\n' >>"$WORK/hist_calls"
+                HTTP_BODY='{"tasks":[{"task_id":"t-old-z","dbnum":7997,"finished_at":"2020-01-01T00:00:00Z","error":"old-z"},{"task_id":"t-old-8","dbnum":7997,"finished_at":"2020-01-01T08:00:00+08:00","error":"old-8"},{"task_id":"t-old-minus5","dbnum":7997,"finished_at":"2020-01-01T00:00:00-05:00","error":"old-m5"},{"task_id":"t-bad-ts","dbnum":7997,"finished_at":"not-a-timestamp","error":"bad-ts"}]}' ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+        esac
+        return 0
+    }
+    http_post() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        HTTP_BODY='{"enqueued":[{"dbnum":7997}],"blocked":[],"warnings":[]}'
+        return 0
+    }
+    cmd_init false 7997
+) 2>&1 ); CODE=$?
+check 'cmd_init：首轮轮询命中 failed 回退分支且忽略 Z/+08:00/-05:00/无效时间戳旧记录，返回 0' 0 "$CODE"
+contains 'cmd_init：确认实际请求了 /api/v1/tasks?state=failed' 'failed_tasks_hit' "$(cat "$WORK/hist_calls" 2>/dev/null || true)"
+
+OUT=$( (
+    sleep() { :; }
+    fresh_iso=$(date -u -d '+1 minute' '+%Y-%m-%dT%H:%M:%S+00:00' 2>/dev/null || printf '2099-01-01T08:00:00+08:00')
+    http_get() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        case "$1" in
+            */api/v1/dbnums) HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false}]}' ;;
+            */api/v1/tasks\?*) HTTP_BODY="{\"tasks\":[{\"task_id\":\"t-now\",\"dbnum\":7997,\"finished_at\":\"$fresh_iso\",\"error\":\"当轮带时区真实报错\"}]}" ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+        esac
+        return 0
+    }
+    http_post() { HTTP_STATUS=200; HTTP_ERROR=''; HTTP_BODY='{"enqueued":[{"dbnum":7997}],"blocked":[],"warnings":[]}'; return 0; }
+    cmd_init false 7997
+) 2>&1 ); CODE=$?
+check 'cmd_init：当轮带时区新失败正常捕获，退出码 4' 4 "$CODE"
+contains 'cmd_init：输出当轮新失败原因' '当轮带时区真实报错' "$OUT"
+
+OUT=$( (
+    sleep() { :; }
+    rm -f "$WORK/blk_polls"
+    printf '0\n' >"$WORK/blk_polls"
+    http_get() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        case "$1" in
+            */api/v1/dbnums)
+                local p
+                p=$(cat "$WORK/blk_polls")
+                p=$(( p + 1 ))
+                printf '%s\n' "$p" >"$WORK/blk_polls"
+                if (( p >= 3 )); then
+                    HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"},{"dbnum":8300,"initialized":false},{"dbnum":8400,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"}]}'
+                else
+                    HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false},{"dbnum":8300,"initialized":false},{"dbnum":8400,"initialized":false}]}'
+                fi ;;
+            */api/v1/tasks/t-ok) HTTP_BODY='{"task_id":"t-ok","state":"succeeded"}' ;;
+            */api/v1/tasks/t-wait) HTTP_BODY='{"task_id":"t-wait","state":"queued"}' ;;
+            */api/v1/tasks/t-same)
+                if (( $(cat "$WORK/blk_polls") >= 3 )); then
+                    HTTP_BODY='{"task_id":"t-same","state":"succeeded"}'
+                else
+                    HTTP_BODY='{"task_id":"t-same","state":"queued"}'
+                fi ;;
+            */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析失败"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+        esac
+        return 0
+    }
+    http_post() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        HTTP_BODY='{"enqueued":[{"dbnum":7997,"task_id":"t-ok"},{"dbnum":8300,"task_id":"t-wait"},{"dbnum":8400,"task_id":"t-same"}],"blocked":[],"warnings":[]}'
+        return 0
+    }
+    cmd_init false 7997 8300 8400
+) 2>&1 ); CODE=$?
+check 'cmd_init：真实 queued 阻塞行不死锁 backend_busy 且同相 design blocker 不误跳过，返回 7' 7 "$CODE"
+contains 'cmd_init：前置阻塞输出 SYST 原因' 'SYST 解析失败' "$OUT"
+
+OUT=$( (
+    sleep() { :; }
+    rm -f "$WORK/h1_polls"
+    printf '0\n' >"$WORK/h1_polls"
+    http_get() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        case "$1" in
+            */api/v1/dbnums)
+                local p
+                p=$(cat "$WORK/h1_polls")
+                p=$(( p + 1 ))
+                printf '%s\n' "$p" >"$WORK/h1_polls"
+                HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"},{"dbnum":8600,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"partial","model_source":"db"}]}' ;;
+            */api/v1/tasks/t-ok)
+                if (( $(cat "$WORK/h1_polls") >= 2 )); then HTTP_BODY='{"task_id":"t-ok","state":"succeeded"}'; else HTTP_BODY='{"task_id":"t-ok","state":"running"}'; fi ;;
+            */api/v1/tasks/t-part)
+                if (( $(cat "$WORK/h1_polls") >= 2 )); then HTTP_BODY='{"task_id":"t-part","state":"partial","error":"部分模型根失败"}'; else HTTP_BODY='{"task_id":"t-part","state":"running"}'; fi ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+        esac
+        return 0
+    }
+    http_post() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        HTTP_BODY='{"enqueued":[{"dbnum":7997,"task_id":"t-ok"},{"dbnum":8600,"task_id":"t-part"}],"blocked":[],"warnings":[]}'
+        return 0
+    }
+    cmd_init false 7997 8600
+) 2>&1 ); CODE=$?
+check 'cmd_init：H1 initialized=true 时仍等任务终态 partial 并返回 7' 7 "$CODE"
+contains 'cmd_init：H1 输出 partial 错误详情' '部分模型根失败' "$OUT"
+
+OUT=$( (
+    sleep() { :; }
+    http_get() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        case "$1" in
+            */api/v1/dbnums)
+                HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"},{"dbnum":8300,"initialized":false},{"dbnum":8400,"initialized":false}]}' ;;
+            */api/v1/tasks/t-ok) HTTP_BODY='{"task_id":"t-ok","state":"succeeded"}' ;;
+            */api/v1/tasks/t-wait|*/api/v1/tasks/t-self) HTTP_BODY='{"state":"queued"}' ;;
+            */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 元数据错误"},{"phase":"design","dbnum":8400,"message":"当前设计库前置阻塞"}],"rows":[{"dbnum":5101,"task_id":"t-5101","state":"queued","phase":"meta","blocked_by_phase":"meta"},{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-self","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[8400]}]}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+        esac
+        return 0
+    }
+    http_post() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        HTTP_BODY='{"enqueued":[{"dbnum":7997,"task_id":"t-ok"},{"dbnum":8300,"task_id":"t-wait"},{"dbnum":8400,"task_id":"t-self"}],"blocked":[],"warnings":[]}'
+        return 0
+    }
+    cmd_init false 7997 8300 8400
+) 2>&1 ); CODE=$?
+check 'cmd_init：M1 同相设计库 blocker 与被挡 meta sibling 均即时检出阻塞，返回 7' 7 "$CODE"
+contains 'cmd_init：M1 同相阻塞输出原因' '当前设计库前置阻塞' "$OUT"
+
+OUT=$( (
+    sleep() { :; }
+    http_get() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        case "$1" in
+            */api/v1/dbnums)
+                HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"},{"dbnum":8300,"initialized":false}]}' ;;
+            */api/v1/tasks/t-ok) HTTP_BODY='{"task_id":"t-ok","state":"succeeded"}' ;;
+            */api/v1/tasks/t-8300) HTTP_BODY='{"state":"queued"}' ;;
+            */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":null,"message":"整相元数据锁失败"}],"rows":[{"dbnum":8300,"task_id":"","state":"queued","phase":"design","blocked_by_phase":"meta"}]}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+        esac
+        return 0
+    }
+    http_post() {
+        HTTP_STATUS=200; HTTP_ERROR=''
+        HTTP_BODY='{"enqueued":[{"dbnum":7997,"task_id":"t-ok"},{"dbnum":8300,"task_id":"t-8300"}],"blocked":[],"warnings":[]}'
+        return 0
+    }
+    cmd_init false 7997 8300
+) 2>&1 ); CODE=$?
+check 'cmd_init：M-NEW-1 整相 dbnum=null blocker 且行内 task_id 为空时不漏检不串列，返回 7' 7 "$CODE"
+contains 'cmd_init：M-NEW-1 输出整相 blocker 原文' '整相元数据锁失败' "$OUT"
 eval "$(declare -f real_service_health | sed '1s/^real_service_health/service_health/')"
 
 # ─────────────────────────── rs-server 配置生成、环境变量与健康检查 ───────────────────────────

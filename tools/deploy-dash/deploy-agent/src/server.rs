@@ -232,6 +232,7 @@ pub(crate) struct Site {
     /// 只看驱动：不起停、不改配置、不生成模型、不开关增量同步。
     pub(crate) read_only: bool,
     can_stop_single: bool,
+    supports_local_init: bool,
     label: &'static str,
     backend: Mutex<Box<dyn AgentBackend>>,
     snap: RwLock<Snap>,
@@ -267,6 +268,7 @@ impl Site {
             mock: backend.is_mock(),
             read_only: backend.is_read_only(),
             can_stop_single: backend.can_stop_single_service(),
+            supports_local_init: backend.supports_local_init(),
             label: backend.label(),
             backend: Mutex::new(backend),
             snap: RwLock::new(Snap::default()),
@@ -331,6 +333,67 @@ impl Site {
 
     pub(crate) fn job_cancel_flag(&self, id: u64) -> Option<Arc<AtomicBool>> {
         lock(&self.jobs).cancel_flag(id)
+    }
+
+    pub(crate) fn init_skip_target(&self, id: u64) -> Option<Arc<std::sync::atomic::AtomicU32>> {
+        lock(&self.jobs).skip_target(id)
+    }
+
+    pub(crate) fn take_pending_initial_pause(&self) -> bool {
+        lock(&self.backend).take_pending_initial_pause()
+    }
+
+    pub(crate) fn append_init_log(&self, id: u64, level: LogLevel, text: String) {
+        lock(&self.jobs).append_local_line(id, level, text);
+    }
+
+    pub(crate) fn bump_logs(&self) {
+        self.log_tx.send_modify(|v| *v += 1);
+    }
+
+    pub(crate) fn update_init_report(&self, id: u64, report: proto::InitReport, persist_now: bool) {
+        lock(&self.jobs).update_init_report(id, report, persist_now);
+    }
+
+    pub(crate) fn finish_init_job(&self, id: u64, exit_code: i32, message: String, report: proto::InitReport, cancelled: bool) {
+        lock(&self.jobs).finish_local_init(id, exit_code, message, report, cancelled);
+    }
+
+    pub(crate) fn notify_public(&self, kind: NoticeKind, title: String, message: String) {
+        self.notify(kind, title, message);
+    }
+
+    pub(crate) fn backend_port(&self) -> u16 {
+        let s = read(&self.snap);
+        backend_port_of(s.stack.as_ref())
+    }
+
+    pub(crate) fn project_name(&self) -> String {
+        let s = read(&self.snap);
+        s.stack
+            .as_ref()
+            .and_then(|st| {
+                st.project
+                    .as_ref()
+                    .and_then(|p| {
+                        let dir = p.dir.trim();
+                        if !dir.is_empty() {
+                            Some(dir.to_string())
+                        } else {
+                            let name = p.name.trim();
+                            (!name.is_empty()).then(|| name.to_string())
+                        }
+                    })
+                    .or_else(|| {
+                        let name = st.name.trim();
+                        (!name.is_empty()).then(|| name.to_string())
+                    })
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn dbnums_snapshot(&self) -> Vec<proto::DbnumRow> {
+        read(&self.snap).dbnums.clone()
     }
 
     /// 任务的发起人和来源地址（升级报告里用）。
@@ -410,6 +473,10 @@ impl Shared {
 
     pub(crate) fn default_site(&self) -> &Arc<Site> {
         &self.default_site
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
     }
 
     /// 安装根以外、文件夹还在的站点。
@@ -548,7 +615,7 @@ impl Shared {
     }
 
     /// 重新拼快照、`seq` 加一、叫醒长轮询。还没收到第一份快照时什么都不做。
-    fn publish(&self, site: &Site) {
+    pub(crate) fn publish(&self, site: &Site) {
         let (active, last) = {
             let j = lock(&site.jobs);
             (j.active_info().cloned(), j.last_finished_info().cloned())
@@ -1597,6 +1664,7 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
         ["v1", "jobs", _, "cancel"]
+        | ["v1", "jobs", _, "skip"]
         | ["v1", "queue", "pause"]
         | ["v1", "queue", "resume"]
         | ["v1", "refresh"]
@@ -1680,6 +1748,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "jobs", id]) => h_job(site, id),
         ("GET", ["v1", "jobs", id, "output"]) => h_job_output(site, &req, id).await,
         ("POST", ["v1", "jobs", id, "cancel"]) => h_job_cancel(sh, site, &req, id),
+        ("POST", ["v1", "jobs", id, "skip"]) => h_job_skip(sh, site, &req, id),
         ("POST", ["v1", "queue", "pause"]) => h_queue(sh, site, &req, false).await,
         ("POST", ["v1", "queue", "resume"]) => h_queue(sh, site, &req, true).await,
         ("GET", ["v1", "watchdog"]) => h_watchdog(site),
@@ -2872,6 +2941,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "jobs",
         "jobs.output",
         "jobs.cancel",
+        "jobs.init_report",
+        "jobs.skip",
         "queue",
         "dbnums",
         // 有这一项 = 代理有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`。
@@ -2909,6 +2980,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "auth.v1",
         // 数据管理（ADR-109）：每个站点都报；库连不连得上看 `/v1/db/info` 的 `state`。
         proto::CAP_DB,
+        // 启动后端前的数据库存储版本预检与写入接口（`/v1/db/storage-version*`）。
+        proto::CAP_DB_STORAGE_VERSION,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -3262,7 +3335,40 @@ fn h_job_cancel(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
         }
         CancelRequest::NotSupported => {
             sh.audit(req, "job.cancel", serde_json::json!({}), Some(id), None, "not_supported");
-            err(501, code::NOT_SUPPORTED, "当前阶段不支持取消任务（仅升级类任务在等待后端空闲阶段、新建站点在拷程序的阶段可取消；up 按设计本来就不许取消）")
+            err(501, code::NOT_SUPPORTED, "当前阶段不支持取消任务（仅升级类任务在等待后端空闲阶段、新建站点在拷程序的阶段、以及初始化剩余库阶段可取消；up 按设计本来就不许取消）")
+        }
+    }
+}
+
+fn h_job_skip(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
+    let id = match job_id(id) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let skip_req: proto::JobSkipRequest = if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        proto::JobSkipRequest::default()
+    } else {
+        match parse_body(req) {
+            Ok(v) => v,
+            Err(r) => return r,
+        }
+    };
+    if let Some(d) = skip_req.dbnum
+        && (d == 0 || d == u32::MAX)
+    {
+        return err(400, code::BAD_REQUEST, "无效的库号：不能为 0 或保留哨兵值");
+    }
+    let res = lock(&site.jobs).request_skip(id, skip_req.dbnum);
+    match res {
+        CancelRequest::NotFound => err(404, code::NOT_FOUND, format!("没有任务 {id}")),
+        CancelRequest::Requested => {
+            sh.audit(req, "job.skip", serde_json::json!({ "dbnum": skip_req.dbnum }), Some(id), None, "accepted");
+            sh.agent_log(LogLevel::Info, format!("{}任务 {id} 收到跳过当前库请求（dbnum={:?}）", site.tag(), skip_req.dbnum));
+            json(202, &OkResponse { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), ok: true })
+        }
+        CancelRequest::NotSupported => {
+            sh.audit(req, "job.skip", serde_json::json!({ "dbnum": skip_req.dbnum }), Some(id), None, "not_supported");
+            err(409, code::NOT_SUPPORTED, "当前任务不支持跳过单库（仅运行中的本地一键初始化任务支持）")
         }
     }
 }
@@ -3471,6 +3577,7 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
         }
     }
     let is_upgrade = jr.kind.is_upgrade();
+    let is_local_init = jr.kind == JobKindName::Init && site.supports_local_init;
     let new = NewJob {
         kind: jr.kind,
         args: jr.args.clone(),
@@ -3486,7 +3593,7 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
         let mut table = lock(&s.jobs);
         match table.active_id() {
             Some(b) => Err(b),
-            None if is_upgrade => {
+            None if is_upgrade || is_local_init => {
                 let id = table.create_local(new);
                 Ok((id, None))
             }
@@ -3509,6 +3616,9 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
     };
     match first {
         Some(cmd) => site.backend_send(cmd),
+        None if is_local_init => {
+            tokio::spawn(crate::init_run::run_job(sh.clone(), site.clone(), id, jr.clone()));
+        }
         None => spawn_upgrade_job(sh.clone(), site.clone(), id, jr.clone()),
     }
     sh.audit(req, &action, args, Some(id), Some(jr.confirm), "accepted");
@@ -5441,37 +5551,459 @@ mod create_site_tests {
         assert_eq!(redact("UPDATE USER:1 SET PASS='x'".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
         assert_eq!(redact("v_password = root".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
     }
+
+    #[test]
+    fn send_backend_json_get_omits_body_headers_and_stops_at_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                // 故意保持连接打开，验证客户端收齐 Content-Length 后立即返回而非卡死等待 EOF。
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                req_text
+            });
+
+            let (status, text) = send_backend_json("GET", port, "/api/v1/health", "", Duration::from_secs(1))
+                .await
+                .expect("GET 应按 Content-Length 立即完成");
+            assert_eq!(status, 200);
+            assert_eq!(text, r#"{"ok":true}"#);
+
+            let req_text = server.await.unwrap();
+            assert!(req_text.starts_with("GET /api/v1/health HTTP/1.1\r\n"), "{req_text}");
+            assert!(!req_text.to_ascii_lowercase().contains("content-length:"), "{req_text}");
+            assert!(!req_text.to_ascii_lowercase().contains("content-type:"), "{req_text}");
+        });
+    }
+
+    #[test]
+    fn send_backend_json_decodes_chunked_without_waiting_for_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1,\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                sock.write_all(b"6\r\n\"b\":2}\r\n0\r\n\r\n").await.unwrap();
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            });
+
+            let (status, text) = send_backend_json("GET", port, "/api/v1/dbnums", "", Duration::from_secs(1))
+                .await
+                .expect("分块响应应在末块后立即完成");
+            assert_eq!(status, 200);
+            assert_eq!(text, r#"{"a":1,"b":2}"#);
+        });
+    }
+
+    #[test]
+    fn send_backend_json_post_sends_json_headers_and_reads_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let payload = r#"{"dbnum":7352}"#;
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                let resp_body = r#"{"accepted":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                req_text
+            });
+
+            let (status, text) = send_backend_json("POST", port, "/api/v1/increment", payload, Duration::from_secs(1))
+                .await
+                .expect("POST 应正常返回");
+            assert_eq!(status, 200);
+            assert_eq!(text, r#"{"accepted":true}"#);
+
+            let req_text = server.await.unwrap();
+            let lower = req_text.to_ascii_lowercase();
+            assert!(lower.contains("content-type: application/json\r\n"), "{req_text}");
+            assert!(lower.contains(&format!("content-length: {}\r\n", payload.len())), "{req_text}");
+            assert!(req_text.ends_with(payload), "{req_text}");
+        });
+    }
+
+    #[test]
+    fn chunked_decoder_streams_byte_by_byte_with_extensions_trailers_and_many_small_chunks() {
+        let stream = b"5;ext=1\r\nhello\r\n6;foo=bar\r\n world\r\n0;last=yes\r\nX-Check: 1\r\nX-Two: 2\r\n\r\n";
+        let mut dec = ChunkedDecoder::new(64, 256);
+        for (idx, b) in stream.iter().enumerate() {
+            let done = dec.push(std::slice::from_ref(b)).unwrap();
+            assert_eq!(done, idx + 1 == stream.len(), "byte index {idx}");
+        }
+        assert_eq!(dec.into_body(), b"hello world");
+
+        let mut empty_dec = ChunkedDecoder::new(64, 64);
+        assert!(empty_dec.push(b"0\r\n\r\n").unwrap());
+        assert!(empty_dec.into_body().is_empty());
+
+        let mut many_dec = ChunkedDecoder::new(8000, 256);
+        for _ in 0..2000 {
+            assert!(!many_dec.push(b"4\r\nabcd\r\n").unwrap());
+        }
+        assert!(many_dec.push(b"0\r\n\r\n").unwrap());
+        let body = many_dec.into_body();
+        assert_eq!(body.len(), 8000);
+        assert!(body.chunks_exact(4).all(|c| c == b"abcd"));
+
+        assert!(ChunkedDecoder::new(64, 64).push(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+        assert!(ChunkedDecoder::new(64, 64).push(b"5\r\nhelloXX").is_err());
+        assert!(ChunkedDecoder::new(64, 4).push(b"5;extension=too_long\r\n").is_err());
+        assert!(ChunkedDecoder::new(4, 64).push(b"5\r\nhello\r\n0\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn send_backend_json_rejects_bad_request_line_and_conflicting_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            for (bad_method, bad_path) in [("GET\r\nX", "/ok"), ("GET ", "/ok"), ("", "/ok"), ("GET", "/bad path"), ("GET", "/bad\r\n")] {
+                let err = send_backend_json(bad_method, 1, bad_path, "", Duration::from_millis(200))
+                    .await
+                    .unwrap_err();
+                assert!(err.contains("非法"), "unexpected error for ({bad_method:?}, {bad_path:?}): {err}");
+            }
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let mut b = [0u8; 512];
+                let _ = s1.read(&mut b).await.unwrap();
+                s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello")
+                    .await
+                    .unwrap();
+
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = s2.read(&mut b).await.unwrap();
+                s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello")
+                    .await
+                    .unwrap();
+
+                let (mut s3, _) = listener.accept().await.unwrap();
+                let _ = s3.read(&mut b).await.unwrap();
+                s3.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+
+            let err_conflict = send_backend_json("GET", port, "/c", "", Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(err_conflict.contains("冲突"), "{err_conflict}");
+
+            let err_plus = send_backend_json("GET", port, "/p", "", Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(err_plus.contains("非法"), "{err_plus}");
+
+            let (st_204, body_204) = send_backend_json("GET", port, "/n", "", Duration::from_secs(1))
+                .await
+                .expect("204 无需等待 EOF");
+            assert_eq!(st_204, 204);
+            assert!(body_204.is_empty());
+        });
+    }
+}
+
+const MAX_BACKEND_HEAD_BYTES: usize = 64 * 1024;
+const MAX_BACKEND_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkedState {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrlf,
+    Trailers,
+    Done,
+}
+
+/// 游标增量解析 `Transfer-Encoding: chunked` 正文；每个输入字节仅扫描与拷贝一次。
+struct ChunkedDecoder {
+    state: ChunkedState,
+    pending: Vec<u8>,
+    out: Vec<u8>,
+    max_body_bytes: usize,
+    max_meta_bytes: usize,
+    trailer_bytes: usize,
+}
+
+impl ChunkedDecoder {
+    fn new(max_body_bytes: usize, max_meta_bytes: usize) -> Self {
+        Self {
+            state: ChunkedState::SizeLine,
+            pending: Vec::new(),
+            out: Vec::new(),
+            max_body_bytes,
+            max_meta_bytes,
+            trailer_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, incoming: &[u8]) -> Result<bool, String> {
+        if !incoming.is_empty() {
+            self.pending.extend_from_slice(incoming);
+        }
+        let mut pos = 0;
+        loop {
+            match self.state {
+                ChunkedState::Done => break,
+                ChunkedState::SizeLine => {
+                    let Some(rel) = self.pending[pos..].windows(2).position(|w| w == b"\r\n") else {
+                        if self.pending.len() - pos > self.max_meta_bytes {
+                            return Err("后端分块响应头过长".to_string());
+                        }
+                        break;
+                    };
+                    if rel > self.max_meta_bytes {
+                        return Err("后端分块响应头过长".to_string());
+                    }
+                    let line = std::str::from_utf8(&self.pending[pos..pos + rel])
+                        .map_err(|_| "后端分块响应头包含非 UTF-8 字节".to_string())?;
+                    let hex = line.split(';').next().unwrap_or("").trim();
+                    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!("后端分块响应大小非法：{hex}"));
+                    }
+                    let size = usize::from_str_radix(hex, 16)
+                        .map_err(|_| format!("后端分块响应大小溢出：{hex}"))?;
+                    pos += rel + 2;
+                    if size == 0 {
+                        self.state = ChunkedState::Trailers;
+                    } else if size > self.max_body_bytes.saturating_sub(self.out.len()) {
+                        return Err("后端分块响应正文超过大小限制".to_string());
+                    } else {
+                        self.state = ChunkedState::Data { remaining: size };
+                    }
+                }
+                ChunkedState::Data { remaining } => {
+                    let avail = self.pending.len() - pos;
+                    if avail == 0 {
+                        break;
+                    }
+                    let take = avail.min(remaining);
+                    self.out.extend_from_slice(&self.pending[pos..pos + take]);
+                    pos += take;
+                    if take == remaining {
+                        self.state = ChunkedState::DataCrlf;
+                    } else {
+                        self.state = ChunkedState::Data { remaining: remaining - take };
+                        break;
+                    }
+                }
+                ChunkedState::DataCrlf => {
+                    if self.pending.len() - pos < 2 {
+                        break;
+                    }
+                    if &self.pending[pos..pos + 2] != b"\r\n" {
+                        return Err("后端分块响应缺少块尾 CRLF".to_string());
+                    }
+                    pos += 2;
+                    self.state = ChunkedState::SizeLine;
+                }
+                ChunkedState::Trailers => {
+                    let Some(rel) = self.pending[pos..].windows(2).position(|w| w == b"\r\n") else {
+                        if self.trailer_bytes.saturating_add(self.pending.len() - pos) > self.max_meta_bytes {
+                            return Err("后端分块响应尾部过长".to_string());
+                        }
+                        break;
+                    };
+                    let line_len = rel.saturating_add(2);
+                    self.trailer_bytes = self.trailer_bytes.saturating_add(line_len);
+                    if self.trailer_bytes > self.max_meta_bytes {
+                        return Err("后端分块响应尾部过长".to_string());
+                    }
+                    pos += line_len;
+                    if rel == 0 {
+                        self.state = ChunkedState::Done;
+                        break;
+                    }
+                }
+            }
+        }
+        if pos > 0 {
+            self.pending.drain(..pos);
+        }
+        Ok(self.state == ChunkedState::Done)
+    }
+
+    fn into_body(self) -> Vec<u8> {
+        self.out
+    }
 }
 
 /// 向本机后端发一个短 HTTP/1.1 请求（JSON 请求体），返回 `(HTTP 状态码, 响应正文)`。
 /// `path` 可以带查询串。只连 `127.0.0.1`。
 pub(crate) async fn send_backend_json(method: &str, port: u16, path: &str, body: &str, read_timeout: Duration) -> Result<(u16, String), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("后端请求方法非法".to_string());
+    }
+    if path.is_empty() || !path.bytes().all(|b| b >= 0x21 && b != 0x7f) {
+        return Err("后端请求路径非法".to_string());
+    }
     let addr = format!("127.0.0.1:{port}");
     let mut stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(&addr))
         .await
         .map_err(|_| format!("连接后端 {addr} 超时"))?
         .map_err(|e| format!("连接后端 {addr} 失败：{e}"))?;
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let _ = stream.set_nodelay(true);
+    let include_body_headers = !body.is_empty() || !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD");
+    let req = if include_body_headers {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+    };
     tokio::time::timeout(Duration::from_secs(5), stream.write_all(req.as_bytes()))
         .await
         .map_err(|_| "向后端发送请求超时".to_string())?
         .map_err(|e| format!("向后端发送请求失败：{e}"))?;
+
+    let deadline = tokio::time::Instant::now() + read_timeout;
     let mut buf = Vec::with_capacity(4096);
-    tokio::time::timeout(read_timeout, stream.read_to_end(&mut buf))
-        .await
-        .map_err(|_| "等待后端响应超时".to_string())?
-        .map_err(|e| format!("读取后端响应失败：{e}"))?;
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut resp = httparse::Response::new(&mut headers);
-    let body_start = match resp.parse(&buf) {
-        Ok(httparse::Status::Complete(n)) => n,
-        _ => return Err("后端返回了无法解析的 HTTP 响应".to_string()),
+    let mut chunk = vec![0u8; 64 * 1024];
+    let (status, head_len, content_length, chunked) = loop {
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| "等待后端响应超时".to_string())?
+            .map_err(|e| format!("读取后端响应失败：{e}"))?;
+        if n == 0 {
+            return Err("后端未返回完整响应头即断开连接".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut resp = httparse::Response::new(&mut headers);
+        match resp.parse(&buf) {
+            Ok(httparse::Status::Complete(head_len)) => {
+                let status = resp.code.unwrap_or(500);
+                let mut content_length: Option<usize> = None;
+                let mut last_transfer_encoding: Option<String> = None;
+                for header in resp.headers.iter() {
+                    if header.name.eq_ignore_ascii_case("content-length") {
+                        let val = std::str::from_utf8(header.value)
+                            .map_err(|_| "后端响应 Content-Length 包含非 UTF-8 字节".to_string())?
+                            .trim();
+                        if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(format!("后端响应 Content-Length 非法：{val}"));
+                        }
+                        let len = val
+                            .parse::<usize>()
+                            .map_err(|_| format!("后端响应 Content-Length 溢出：{val}"))?;
+                        if let Some(prev) = content_length
+                            && prev != len
+                        {
+                            return Err("后端响应存在冲突的 Content-Length 头".to_string());
+                        }
+                        content_length = Some(len);
+                    } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
+                        let val = std::str::from_utf8(header.value)
+                            .map_err(|_| "后端响应 Transfer-Encoding 包含非 UTF-8 字节".to_string())?;
+                        for token in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                            last_transfer_encoding = Some(token.to_ascii_lowercase());
+                        }
+                    }
+                }
+                let chunked = last_transfer_encoding.as_deref() == Some("chunked");
+                if chunked {
+                    content_length = None;
+                }
+                break (status, head_len, content_length, chunked);
+            }
+            Ok(httparse::Status::Partial) => {
+                if buf.len() > MAX_BACKEND_HEAD_BYTES {
+                    return Err("后端响应头过长".to_string());
+                }
+            }
+            Err(_) => return Err("后端返回了无法解析的 HTTP 响应".to_string()),
+        }
     };
-    let status = resp.code.unwrap_or(500);
-    let text = String::from_utf8_lossy(&buf[body_start..]).to_string();
-    Ok((status, text))
+
+    if method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304) {
+        return Ok((status, String::new()));
+    }
+
+    let mut resp_body = buf.split_off(head_len);
+    if chunked {
+        let mut decoder = ChunkedDecoder::new(MAX_BACKEND_BODY_BYTES, MAX_BACKEND_HEAD_BYTES);
+        if decoder.push(&resp_body)? {
+            return Ok((status, String::from_utf8_lossy(&decoder.into_body()).into_owned()));
+        }
+        loop {
+            let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+                .await
+                .map_err(|_| "等待后端响应超时".to_string())?
+                .map_err(|e| format!("读取后端响应失败：{e}"))?;
+            if n == 0 {
+                return Err("后端分块响应未收全即断开连接".to_string());
+            }
+            if decoder.push(&chunk[..n])? {
+                return Ok((status, String::from_utf8_lossy(&decoder.into_body()).into_owned()));
+            }
+        }
+    }
+
+    if let Some(expected_len) = content_length {
+        if expected_len > MAX_BACKEND_BODY_BYTES {
+            return Err("后端响应正文超过大小限制".to_string());
+        }
+        loop {
+            if resp_body.len() >= expected_len {
+                resp_body.truncate(expected_len);
+                return Ok((status, String::from_utf8_lossy(&resp_body).into_owned()));
+            }
+            let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+                .await
+                .map_err(|_| "等待后端响应超时".to_string())?
+                .map_err(|e| format!("读取后端响应失败：{e}"))?;
+            if n == 0 {
+                return Err("后端响应正文未收全即断开连接".to_string());
+            }
+            resp_body.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    loop {
+        if resp_body.len() > MAX_BACKEND_BODY_BYTES {
+            return Err("后端响应正文超过大小限制".to_string());
+        }
+        match tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+            .await
+            .map_err(|_| "等待后端响应超时".to_string())?
+        {
+            Ok(0) => break,
+            Ok(n) => resp_body.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !resp_body.is_empty() => break,
+            Err(e) => return Err(format!("读取后端响应失败：{e}")),
+        }
+    }
+    Ok((status, String::from_utf8_lossy(&resp_body).into_owned()))
 }

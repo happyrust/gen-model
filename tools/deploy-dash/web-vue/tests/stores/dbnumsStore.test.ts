@@ -7,7 +7,9 @@
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { roomGateText, uninitializedDbnums } from '../../src/domain/dbnums.js';
-import { useDbnumsStore } from '../../src/stores/dbnumsStore';
+import { formatInitReportJson, formatInitReportText, useDbnumsStore } from '../../src/stores/dbnumsStore';
+import { useFleetStore } from '../../src/stores/fleetStore';
+import { useJobsStore } from '../../src/stores/jobsStore';
 import { useStatusStore } from '../../src/stores/statusStore';
 import { useUiStore } from '../../src/stores/uiStore';
 
@@ -318,15 +320,16 @@ describe('生成所选库的模型、一键初始化全部', () => {
     await p;
     expect(ui.curView + '|' + last()).toBe('dbnums|bad|生成模型没做成：另一个任务正在跑');
   });
-  it('一键初始化全部：先问一句（写跳过了几个已生成的），确认后带上全部未初始化的设计库（库号升序），做成到增量任务页', async () => {
+  it('一键初始化全部：先问一句（写跳过了几个已生成的），确认后带上全部未初始化的设计库（库号升序），留在设计库页看内嵌进度', async () => {
     const { db, ui, writes } = open();
+    ui.curView = 'dbnums';
     db.list = [desi(8012), desi(7352, true), { dbnum: 3, db_type: 'CATA', initialized: false }, desi(8000), desi(1112, true)];
     const p = db.triggerInitAll();
     const box = [ui.confirmBox.title, ui.confirmBox.body, ui.confirmBox.okLabel].join(' | ');
     ui.settleConfirm(true);
     await p;
-    expect([box, writes().join(), ui.curView].join(' / '))
-      .toBe('一键初始化全部 2 个设计库？ | 将以下全部未初始化设计库排入初始化队列（已跳过 2 个已生成的库）：\n库号：8000、8012\n生成模型时会自动计算房间关系。 | 全部入队初始化 / POST /v1/jobs {"kind":"init","args":{"dbnums":[8000,8012]},"confirm":true,"note":"web-dashboard"} / queue');
+    expect([box, writes().join(), ui.curView, db.initPanelVisible].join(' / '))
+      .toBe('一键初始化全部 2 个设计库？ | 将以下全部未初始化设计库排入初始化队列（已跳过 2 个已生成的库）：\n库号：8000、8012\n生成模型时会自动计算房间关系。 | 全部入队初始化 / POST /v1/jobs {"kind":"init","args":{"dbnums":[8000,8012]},"confirm":true,"note":"web-dashboard"} / dbnums / true');
   });
   it('一键初始化全部：一个都没生成过时不写「跳过」；没有设计库、全都初始化过、超过 2000 个时只说一声', async () => {
     const { db, ui, last, writes } = open();
@@ -346,5 +349,146 @@ describe('生成所选库的模型、一键初始化全部', () => {
     await db.triggerInitAll();
     said.push(last());
     expect([head, ...said, writes().length].join(' / ')).toBe('将以下全部未初始化设计库排入初始化队列： / bad|当前没有可初始化的设计库 / ok|全部设计库均已初始化，无需重复入队 / bad|单次最多初始化 2000 个库（当前待初始化 2001 个），请分批勾选 / 0');
+  });
+});
+
+describe('一键初始化进度恢复、容错交互与报告导出', () => {
+  const sampleJob = {
+    id: 42,
+    kind: 'init',
+    state: 'done',
+    exit_code: 7,
+    message: '部分完成：成功 1 个，跳过异常 2 个',
+    queued_at: '2026-12-09T01:00:00+08:00',
+    started_at: '2026-12-09T01:00:01+08:00',
+    finished_at: '2026-12-09T01:00:25+08:00',
+    init: {
+      outcome: 'partial',
+      total: 3,
+      succeeded: 1,
+      already_initialized: 0,
+      partial: 0,
+      failed: 1,
+      blocked: 1,
+      skipped_by_user: 0,
+      cancelled: 0,
+      running: 0,
+      queued: 0,
+      pending: 0,
+      entries: [
+        { dbnum: 7997, name: '/A', state: 'succeeded', task_id: 't-7997', pieces: 48, elapsed_ms: 1000 },
+        { dbnum: 8000, name: '/B', state: 'failed', stage: 'data_ingest', task_id: 't-8000', failure_id: 'bf-8000-1', error: '页头损坏', elapsed_ms: 2100 },
+        { dbnum: 9999, name: '', state: 'blocked', stage: 'preflight', error: '不在列表里' }
+      ]
+    }
+  };
+
+  it('刷新后收到状态快照自动从 /v1/jobs?limit=10 恢复最近一轮 InitReport', async () => {
+    const { db, status } = open();
+    answer = (url) => {
+      if (url.startsWith('/v1/jobs?limit=10')) return json({ jobs: [{ id: 42, kind: 'init', init: { outcome: 'partial', total: 3, entries: [] } }] });
+      if (url.startsWith('/v1/jobs/42')) return json({ job: sampleJob });
+      return json({});
+    };
+    status.lastStatus = { job: null, last_job: { id: 10, kind: 'doctor', state: 'done' }, backend: { room_status: 'ready' } };
+    await settle();
+    await settle();
+    expect(db.initPanelVisible).toBe(true);
+    expect(db.initJob?.id).toBe(42);
+    expect(db.initIssueDbnums).toEqual([8000, 9999]);
+  });
+
+  it('一键仅重试异常库、手动跳过停滞库、取消剩余库均向正确端点发请求', async () => {
+    const { db, ui, writes } = open();
+    db.initJob = { ...sampleJob, state: 'running', exit_code: null, init: { ...sampleJob.init, outcome: 'running', current_dbnum: 8000, running: 1 } };
+    const pSkip = db.skipStalledInit(8000);
+    ui.settleConfirm(true);
+    await pSkip;
+    const pCancel = db.cancelActiveInit();
+    ui.settleConfirm(true);
+    await pCancel;
+    db.initJob = sampleJob;
+    const pRetry = db.retryFailedInit();
+    ui.settleConfirm(true);
+    await pRetry;
+    expect(writes()).toEqual([
+      'POST /v1/jobs/42/skip {"dbnum":8000}',
+      'POST /v1/jobs/42/cancel {}',
+      'POST /v1/jobs {"kind":"init","args":{"dbnums":[8000,9999]},"confirm":true,"note":"web-dashboard"}'
+    ]);
+  });
+
+  it('部分完成退出码 7 触发黄色 warn 提示；纯函数正确格式化 JSON 与文本排障报告', () => {
+    const { ui, last } = open();
+    const jobs = useJobsStore();
+    jobs.noteLastJob({ id: 41, kind: 'up', state: 'done', exit_code: 0 });
+    jobs.noteLastJob({ id: 42, kind: 'init', state: 'done', exit_code: 7, message: '部分完成：成功 1 个，跳过异常 2 个' });
+    expect(last()).toBe('warn|部分完成：成功 1 个，跳过异常 2 个');
+    expect(ui.toasts[ui.toasts.length - 1].actionLabel).toBe('看进度与错误');
+
+    const txt = formatInitReportText(sampleJob);
+    expect(txt).toContain('部分完成');
+    expect(txt).toContain('库 8000 (/B)');
+    expect(txt).toContain('task_id: t-8000');
+    expect(txt).toContain('failure_id: bf-8000-1');
+    expect(txt).toContain('页头损坏');
+
+    const parsed = JSON.parse(formatInitReportJson(sampleJob));
+    expect(parsed.job_id).toBe(42);
+    expect(parsed.report.entries).toHaveLength(3);
+  });
+
+  it('已关闭的同 ID 面板不被在途刷新强行重开，首次收到 progress 变更触发刷新', async () => {
+    const { db, status } = open();
+    let resolveInflight!: (res: unknown) => void;
+    answer = (url) => {
+      if (url.startsWith('/v1/jobs/42')) {
+        return new Promise((r) => { resolveInflight = r; });
+      }
+      return json({ job: { ...sampleJob, id: 43 } });
+    };
+    db.initJob = sampleJob;
+    const pendingRefresh = db.refreshInitJob(42);
+    db.dismissInitPanel();
+    expect(db.initPanelVisible).toBe(false);
+    resolveInflight(json({ job: sampleJob }));
+    await pendingRefresh;
+    expect(db.initPanelVisible).toBe(false);
+
+    await db.refreshInitJob(43);
+    expect(db.initPanelVisible).toBe(true);
+
+    let hits = 0;
+    answer = () => {
+      hits++;
+      return json({ job: { ...sampleJob, id: 44, state: 'done', init: { ...sampleJob.init, outcome: 'partial' } } });
+    };
+    db.initJob = { id: 44, kind: 'init', state: 'running', init: { ...sampleJob.init, outcome: 'running' } };
+    status.lastStatus = { job: { id: 44, kind: 'init', state: 'running', progress: { done: 1, total: 3, step: '库 7997' } } };
+    await settle();
+    expect(hits).toBeGreaterThanOrEqual(1);
+  });
+
+  it('确认弹窗等待期间切换站点（fleet.epoch 变化），不再向新站点发送旧任务控制请求', async () => {
+    const { db, ui, writes } = open();
+    const fleet = useFleetStore();
+    db.initJob = { ...sampleJob, state: 'running', exit_code: null, init: { ...sampleJob.init, outcome: 'running', current_dbnum: 8000, running: 1 } };
+
+    const pCancel = db.cancelActiveInit();
+    fleet.epoch += 1;
+    ui.settleConfirm(true);
+    await pCancel;
+
+    const pSkip = db.skipStalledInit(8000);
+    fleet.epoch += 1;
+    ui.settleConfirm(true);
+    await pSkip;
+
+    const pRetry = db.retryFailedInit();
+    fleet.epoch += 1;
+    ui.settleConfirm(true);
+    await pRetry;
+
+    expect(writes()).toEqual([]);
   });
 });
