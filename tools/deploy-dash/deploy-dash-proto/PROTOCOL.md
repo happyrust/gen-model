@@ -197,7 +197,8 @@
 | `schema`、`agent_version` | | |
 | `instance` | 代理这次运行的标识〔新增〕 | 变了就清本地游标 |
 | `seq` | 快照每变一次加一 | `since` 用它 |
-| `generated_at`、`elapsed_ms` | 后端这一轮采样的时刻、用时 | `StackSnapshot.generated_at / elapsed_ms` |
+| `generated_at`、`elapsed_ms` | 最近一次成功的服务采样时刻、用时（不随其他发布刷新） | `StackSnapshot.generated_at / elapsed_ms` |
+| `sample_health`（可选，完整和摘要共有） | `id` 仅成功采样时递增；`age_ms` 为回应时距该样本的单调时钟年龄；`consecutive_failures` 为此后连续采集失败次数。任一失败或年龄超过 15 秒，应显示状态未知，不续画趋势。 | 老代理不发时用 `generated_at` 判断；304 只表示代理可达，不提供新样本。 |
 | `stack` | `{ name, root, version, first_run, config_valid }`；`config_valid` 代理拿不准时是 `null`〔出入：设计写的是布尔〕 | `name`、`root`、`stack_version`、`first_run` |
 | `project` | `[project]`；没配置是 `null` | `project` |
 | `lock` | `{ held, command, pid, since }` | `lock` |

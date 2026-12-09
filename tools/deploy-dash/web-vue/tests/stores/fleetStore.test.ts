@@ -326,7 +326,7 @@ describe('读站点清单', () => {
 });
 
 describe('巡检：每台服务器问一遍状态摘要', () => {
-  const healthy = { schema: 1, project: { name: 'PLANT-A' }, services: [{ name: 'backend', state: 'ok', pid: 10 }, { name: 'frontend', state: 'ok', pid: 11 }] };
+  const healthy = { schema: 1, generated_at: new Date().toISOString(), project: { name: 'PLANT-A' }, services: [{ name: 'backend', state: 'ok', pid: 10 }, { name: 'frontend', state: 'ok', pid: 11 }] };
 
   it('能读到：记下站点名和几个服务正常；本页所在的这台和已保存的都问，各带各的令牌', async () => {
     localStorage.setItem('aios_agent_token', 'tok-here');
