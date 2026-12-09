@@ -9,6 +9,24 @@ use crate::common::{JobKindName, JobState, QueueState, ReasonCode, SvcName, SvcS
 use crate::jobs::JobProgress;
 use crate::watchdog::WatchdogView;
 
+/// 服务采样是否仍可用：独立于 HTTP 长轮询、指标、任务或日志的活动。
+pub const SAMPLE_STALE_MS: u64 = 15_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleHealth {
+    /// 只在本站实际收到新服务样本时增加；代理重启后从头计数。
+    pub id: u64,
+    /// 回应生成时距最近成功样本的毫秒数，按代理单调时钟计算。
+    pub age_ms: u64,
+    pub consecutive_failures: u32,
+}
+
+impl SampleHealth {
+    pub fn fresh(&self) -> bool {
+        self.consecutive_failures == 0 && self.age_ms <= SAMPLE_STALE_MS
+    }
+}
+
 /// 完整快照（`summary=0`，缺省）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
@@ -19,6 +37,9 @@ pub struct StatusSnapshot {
     /// 每次快照有变化加一。`?since=<seq>` 等于它时最多挂 25 秒，仍没变回 304。
     pub seq: u64,
     pub generated_at: String,
+    /// 老代理没有这一项，兼容读取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_health: Option<SampleHealth>,
     /// 代理采一次样用了多少毫秒。
     pub elapsed_ms: u64,
     pub stack: StackInfo,
@@ -576,6 +597,8 @@ pub struct StatusSummary {
     pub instance: String,
     pub seq: u64,
     pub generated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_health: Option<SampleHealth>,
     pub stack: SummaryStack,
     pub job: Option<JobBrief>,
     pub services: Vec<SummaryService>,
@@ -640,6 +663,7 @@ impl StatusSnapshot {
             instance: self.instance.clone(),
             seq: self.seq,
             generated_at: self.generated_at.clone(),
+            sample_health: self.sample_health,
             stack: SummaryStack { name: self.stack.name.clone(), first_run: self.stack.first_run, lock_command: self.lock.held_command() },
             job: self.job.clone(),
             services: self.services.iter().map(|s| SummaryService { name: s.name, state: s.state, reason_code: s.reason_code }).collect(),

@@ -1556,6 +1556,9 @@ cmd_up() {
     say ''
     show_status false || true
     show_urls "$rs_up"
+    if [[ "$rs_deferred" == true && "$rs_up" != true ]]; then
+        die 4 '其余服务已启动；已启用的 rs-server 因存储版本不一致仍未启动，不能报全部起好'
+    fi
     if [[ -n "$init_skipped" ]]; then
         say "服务都起好了。但配置里 [init] dbnums 点名的库 ${init_skipped// /、} 没有初始化：后端没有把它们入队（原因见上面的「后端提示」）。"
         die 4 "点名的库没有全部初始化：${init_skipped// /、}"

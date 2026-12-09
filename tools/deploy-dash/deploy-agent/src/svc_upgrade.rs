@@ -867,10 +867,17 @@ impl SvcUpgradeManager {
                     self.invalidate_cache(&target);
                     // 旧文件换回去了：这次做的备份和现在装着的是同一版，不留；备份区还原成这次尝试之前的样子。
                     self.put_back_previous_backup(svc, &mut on_log);
-                    if was_running && self.ps_start_service(svc, &mut on_log).is_ok() {
-                        for &dep in stopped_dependents.iter().rev() {
-                            let _ = self.ps_start_service(dep.as_str(), &mut on_log);
+                    let restart = (|| -> anyhow::Result<()> {
+                        if was_running {
+                            self.ps_start_service(svc, &mut on_log)?;
                         }
+                        for &dep in stopped_dependents.iter().rev() {
+                            self.ps_start_service(dep.as_str(), &mut on_log)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(re) = restart {
+                        anyhow::bail!("新版本启动失败（{e}）；旧版本文件已还原，但服务或上游依赖未恢复（{re}），请检查运行状态");
                     }
                     anyhow::bail!("新版本启动失败（{e}），已自动回滚到上一版本");
                 } else {
@@ -2826,6 +2833,23 @@ function Say($m, $c) { Write-Output $m }
 function Stop-Stack($m, $c) { $ex = New-Object System.Exception -ArgumentList $m; $ex.Data['StackExitCode'] = $c; throw $ex }
 "#;
         fs::write(root.join("stack.ps1"), fake_ps1).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_old_service_restart_reports_files_only() {
+        let root = fresh_dir("rb-files-not-running");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin/rs-server.exe"), b"MZ-rs-server BAD old").unwrap();
+        write_fake_running_stack(&root);
+        let mgr = SvcUpgradeManager::new(root.clone());
+        let bad = b"MZ-rs-server BAD new";
+        mgr.upload_chunk("rs_server", "rs-server.exe", 0, Some(bad.len() as u64), true, true, bad).unwrap();
+        let message = mgr.apply_upgrade("rs_server", false, true, |_| {}).unwrap_err().to_string();
+        assert!(message.contains("旧版本文件已还原") && message.contains("未恢复"), "{message}");
+        assert!(!message.contains("已自动回滚到上一版本"));
+        assert_eq!(fs::read(root.join("bin/rs-server.exe")).unwrap(), b"MZ-rs-server BAD old");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

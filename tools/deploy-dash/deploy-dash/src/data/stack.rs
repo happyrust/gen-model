@@ -1964,6 +1964,21 @@ fn failure_rows(records: &[Json], now: SystemTime) -> Vec<FailureRow> {
 
 // ───────────────────────── 独立轮询与库列表采集线程 ─────────────────────────
 
+/// 只认元数据正文，不把代理的 HTML 首页、空对象或别的数据库实例当成服务就绪。
+fn rs_metadata_version(body: &str, database_port: u16) -> Result<String, &'static str> {
+    let meta = Json::parse(body).map_err(|_| "元数据应答不是 JSON 对象")?;
+    let version = meta.get("version").str().map(str::trim).filter(|v| !v.is_empty()).ok_or("元数据缺少有效版本号")?;
+    // 部分旧版不报告数据库地址；报告了就必须与 stack 的数据库端口吻合。
+    let address = meta.at(&["database", "address"]);
+    if !address.is_null() {
+        let addr = address.str().map(str::trim).filter(|a| !a.is_empty()).ok_or("元数据的数据库地址无效")?;
+        if !addr.trim_end_matches('/').ends_with(&format!(":{database_port}")) {
+            return Err("元数据对应的不是本套数据库端口");
+        }
+    }
+    Ok(version.to_owned())
+}
+
 fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
     let port = cfg.ports[svc.index()];
     let fail = |reason: String| Health { ok: false, version: String::new(), reason, json: None };
@@ -1990,10 +2005,10 @@ fn check_health(cfg: &StackToml, web_version: &str, svc: Svc) -> Health {
             Err(e) => fail(format!("没有应答（{e:#}）")),
         },
         Svc::RsServer => match http::get(port, "/api/metadata/meta", Duration::from_secs(3)) {
-            Ok(r) if r.ok() => {
-                let v = r.json().map(|j| j.get("version").text()).unwrap_or_default();
-                Health { ok: true, version: format!("rs-server {v}"), reason: String::new(), json: None }
-            }
+            Ok(r) if r.ok() => match rs_metadata_version(&r.body, cfg.ports[Svc::Database.index()]) {
+                Ok(v) => Health { ok: true, version: format!("rs-server {v}"), reason: String::new(), json: None },
+                Err(problem) => fail(problem.to_string()),
+            },
             Ok(r) => fail(format!("/api/metadata/meta 回 HTTP {}", r.status)),
             Err(e) => fail(format!("没有应答（{e:#}）")),
         },
@@ -2058,7 +2073,7 @@ fn checked_text(cfg: &StackToml, svc: Svc, port: u16) -> String {
     match svc {
         Svc::Database => format!("GET http://{}:{port}/version 要回 2.1.x 的版本号", cfg.database_probe_host()),
         Svc::Backend => format!("GET http://127.0.0.1:{port}/api/v1/health 要有应答，并且已经连上数据库"),
-        Svc::RsServer => format!("GET http://127.0.0.1:{port}/api/metadata/meta 要有应答"),
+        Svc::RsServer => format!("GET http://127.0.0.1:{port}/api/metadata/meta 要有有效版本；若报告数据库地址，其端口应属于本套"),
         Svc::Frontend => format!("GET http://127.0.0.1:{port}/ 要回 plant3d-web 首页，并且经它转发的 /api/v1/health 来自本套的后端"),
     }
 }
@@ -2711,6 +2726,15 @@ fn count_pieces(root: &Path, cfg: &StackToml) -> Option<HashMap<u32, u64>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rs_metadata_rejects_html_bad_schema_and_other_database() {
+        for wrong in ["<html>ok</html>", "[]", "{}", r#"{"version":"  "}"#, r#"{"version":123}"#,
+            r#"{"version":"1.0","database":{"address":"ws://localhost:9000/"}}"#, r#"{"version":"1.0","database":{"address":42}}"#] {
+            assert!(super::rs_metadata_version(wrong, 8000).is_err());
+        }
+        assert_eq!(super::rs_metadata_version(r#"{"version":"1.0","database":{"address":"ws://localhost:8000/"}}"#, 8000).unwrap(), "1.0");
+        assert!(super::rs_metadata_version(r#"{"version":"0.9"}"#, 8000).is_ok());
+    }
     use super::*;
 
     #[test]
