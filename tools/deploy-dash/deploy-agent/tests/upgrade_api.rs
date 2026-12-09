@@ -893,11 +893,28 @@ fn healthy_state() -> deploy_agent::backend::StackState {
     }
 }
 
+fn stopped_state() -> deploy_agent::backend::StackState {
+    let mut snap = healthy_state();
+    snap.backend = None;
+    for service in &mut snap.services {
+        service.state = proto::SvcState::Stopped;
+        service.reason_code = proto::ReasonCode::NotRunning;
+        service.pid = 0;
+        service.started_at = None;
+        service.ours = false;
+    }
+    snap
+}
+
 /// 起一个「真实服务」身份的代理（后端喂固定快照），跑升级流程。
 async fn start_static(root: &PathBuf) -> AgentHandle {
+    start_static_with_state(root, healthy_state()).await
+}
+
+async fn start_static_with_state(root: &PathBuf, snap: deploy_agent::backend::StackState) -> AgentHandle {
     let mut cfg = test_config(root);
     cfg.headless = true;
-    let backend = StaticBackend { snap: healthy_state(), stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) };
+    let backend = StaticBackend { snap, stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)) };
     let h = start_agent(cfg, Box::new(backend)).await.unwrap();
     wait_ready(h.local_addr()).await;
     h
@@ -1224,17 +1241,18 @@ async fn concurrent_blob_uploads_are_serialized_safely() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn crash_recover_wired_on_startup_and_second_rollback_rejected_409() {
+const CRASHED_BACKEND: &[u8] = b"crashed-half-backend";
+const RECOVERY_TARGET: &str = "bin/aios-database.exe";
+
+/// 模拟服务已停时换文件中断：磁盘留半更新文件且旧版备份仍在。保留旧日志格式。
+fn interrupted_offline_upgrade(root: &std::path::Path) -> deploy_agent::upgrade_apply::Applied {
     use deploy_agent::upgrade_apply::{self, Applied, JournalLine};
     use deploy_agent::upgrade_store as store;
 
-    let root = fake_stack_root("recover-rb", false);
-    let key = UpgradeKey::generate().unwrap();
-    upgrade_key::write_key(&root, &key, false).unwrap();
-
-    // 启动前先制造一个未完成的 applied（假装上次替换到一半崩溃）
-    let crashed = Applied::create(&root, 1, "u-crashed").unwrap();
+    // 假 stack 只有在 run 存在时才记命令；空记录让“不停服”确实可观测。
+    std::fs::create_dir_all(root.join("run")).unwrap();
+    std::fs::write(root.join("run/stack-calls.log"), b"").unwrap();
+    let crashed = Applied::create(root, 1, "u-crashed").unwrap();
     crashed
         .append(JournalLine {
             op: upgrade_apply::op::BEGIN.into(),
@@ -1245,17 +1263,27 @@ async fn crash_recover_wired_on_startup_and_second_rollback_rejected_409() {
             ..Default::default()
         })
         .unwrap();
-    let half_bytes = b"crashed-half-backend";
-    let half_sha = sha(half_bytes);
-    std::fs::create_dir_all(store::blobs_dir(&root)).unwrap();
-    std::fs::write(store::blobs_dir(&root).join(&half_sha), half_bytes).unwrap();
-    upgrade_apply::replace_file(&root, &crashed, "bin/aios-database.exe", &half_sha, true).unwrap();
-    assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), half_bytes);
+    let half_sha = sha(CRASHED_BACKEND);
+    std::fs::create_dir_all(store::blobs_dir(root)).unwrap();
+    std::fs::write(store::blobs_dir(root).join(&half_sha), CRASHED_BACKEND).unwrap();
+    upgrade_apply::replace_file(root, &crashed, RECOVERY_TARGET, &half_sha, true).unwrap();
+    assert_eq!(std::fs::read(root.join(RECOVERY_TARGET)).unwrap(), CRASHED_BACKEND);
+    crashed
+}
 
-    // 起代理：start_agent 必须自动接线调用 recover()，写日志/历史/通知并把文件回滚回 old-backend
-    let h = start_static(&root).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_recover_wired_on_startup_and_second_rollback_rejected_409() {
+    let root = fake_stack_root("recover-rb", false);
+    let key = UpgradeKey::generate().unwrap();
+    upgrade_key::write_key(&root, &key, false).unwrap();
+    let crashed = interrupted_offline_upgrade(&root);
+
+    // 原服务已停，当前采样也确认全停：允许按日志恢复，但不得擅自启动服务。
+    let h = start_static_with_state(&root, stopped_state()).await;
     let addr = h.local_addr();
-    assert_eq!(std::fs::read(root.join("bin/aios-database.exe")).unwrap(), b"old-backend");
+    assert_eq!(std::fs::read(root.join(RECOVERY_TARGET)).unwrap(), b"old-backend");
+    assert!(crashed.finished());
+    assert_eq!(std::fs::read(root.join("run/stack-calls.log")).unwrap(), b"");
 
     let logs: proto::LogsResponse = get(addr, "/v1/logs?source=agent&after=0").await.json();
     assert!(logs.lines.iter().any(|l| l.text.contains("崩溃恢复")), "{:?}", logs.lines);
@@ -1269,7 +1297,12 @@ async fn crash_recover_wired_on_startup_and_second_rollback_rejected_409() {
     let rb_empty = post_signed_job(addr, &key, r#"{"kind":"rollback","confirm":true,"args":{"upgrade":{}}}"#).await;
     assert_eq!((rb_empty.status, rb_empty.error()), (409, proto::upgrade_error_code::NOTHING_TO_ROLLBACK.to_string()));
 
-    // 正常升级一次 -> Done + inventory.last 有值 + can_rollback == true
+    // 已收尾的日志不得二次恢复。用运行中夹具继续覆盖在线升级、消费备份及第二次 409。
+    h.shutdown().await;
+    let h = start_static(&root).await;
+    let addr = h.local_addr();
+    let hist: proto::UpgradeHistory = get(addr, "/v1/upgrade/history").await.json();
+    assert_eq!(hist.items.len(), 1);
     let new_bytes = b"new-backend-v2";
     let body = manifest_json(&[("bin/aios-database.exe", new_bytes)], Some(("v2", "rc")));
     let session = open_session(addr).await;
@@ -1302,6 +1335,43 @@ async fn crash_recover_wired_on_startup_and_second_rollback_rejected_409() {
     let rb2 = post_signed_job(addr, &key, r#"{"kind":"rollback","confirm":true,"args":{"upgrade":{}}}"#).await;
     assert_eq!((rb2.status, rb2.error()), (409, proto::upgrade_error_code::NOTHING_TO_ROLLBACK.to_string()), "{}", rb2.body);
 
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_recover_refuses_if_offline_service_is_now_running_then_retries_when_stopped() {
+    let root = fake_stack_root("recover-rb-now-running", false);
+    let crashed = interrupted_offline_upgrade(&root);
+    let backed_up = deploy_agent::upgrade_apply::backup_path(&crashed, RECOVERY_TARGET);
+
+    let h = start_static_with_state(&root, healthy_state()).await;
+    let addr = h.local_addr();
+    assert_eq!(std::fs::read(root.join(RECOVERY_TARGET)).unwrap(), CRASHED_BACKEND);
+    assert_eq!(std::fs::read(&backed_up).unwrap(), b"old-backend");
+    assert_eq!(std::fs::read(root.join("run/stack-calls.log")).unwrap(), b"");
+    assert!(!crashed.finished(), "保留备份和未完成日志，不能误报成功或消费备份");
+
+    let hist: proto::UpgradeHistory = get(addr, "/v1/upgrade/history").await.json();
+    assert_eq!(hist.items.len(), 1);
+    let refusal = &hist.items[0];
+    assert_eq!(refusal.outcome, proto::UpgradeOutcome::Failed);
+    assert!(refusal.rollback.as_ref().is_some_and(|r| !r.ok));
+    assert!(refusal.message.contains("原来停着的服务现在在运行"), "{}", refusal.message);
+    let notices: proto::NoticesResponse = get(addr, "/v1/notices?after=0").await.json();
+    assert!(notices.notices.iter().any(|n| n.kind == proto::NoticeKind::Error && n.message == refusal.message));
+    let logs: proto::LogsResponse = get(addr, "/v1/logs?source=agent&after=0").await.json();
+    assert!(logs.lines.iter().any(|l| l.text.contains(&refusal.message)));
+    h.shutdown().await;
+
+    // 操作者后来停服：重新启动的代理应从保留的同一份备份完成恢复。
+    let h = start_static_with_state(&root, stopped_state()).await;
+    assert_eq!(std::fs::read(root.join(RECOVERY_TARGET)).unwrap(), b"old-backend");
+    assert_eq!(std::fs::read(root.join("run/stack-calls.log")).unwrap(), b"");
+    assert!(crashed.finished());
+    let hist: proto::UpgradeHistory = get(h.local_addr(), "/v1/upgrade/history").await.json();
+    assert_eq!(hist.items.len(), 2);
+    assert!(hist.items.iter().any(|r| r.id == refusal.id && r.outcome == proto::UpgradeOutcome::RolledBack));
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
