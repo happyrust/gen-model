@@ -149,7 +149,27 @@ function Test-FileHasAscii([string]$Path, [string]$Text) {
 
 # ───────────── 程序 ─────────────
 Copy-One (Get-Source 'database_exe') 'bin\surreal.exe'
-Copy-One (Get-Source 'backend_exe') 'bin\aios-database.exe'
+$backendExe = Get-Source 'backend_exe'
+Copy-One $backendExe 'bin\aios-database.exe'
+if ([bool](Opt $s 'include_backend_pdb' $true)) {
+    $backendPdb = Get-Source 'backend_pdb' -Optional
+    if (-not $backendPdb) {
+        $backendDir = Split-Path -Parent $backendExe
+        foreach ($pdbName in @('aios_database.pdb', 'aios-database.pdb')) {
+            $cand = Join-Path $backendDir $pdbName
+            if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                $backendPdb = $cand
+                break
+            }
+        }
+    }
+    if ($backendPdb) {
+        Copy-One $backendPdb 'bin\aios_database.pdb'
+        Step ("  后端调试符号：bin\aios_database.pdb（{0:N1} MB）" -f ((Get-Item -LiteralPath $backendPdb).Length / 1MB))
+    } else {
+        Write-Warning "未找到后端调试符号（$(Split-Path -Parent $backendExe)\aios_database.pdb）：崩溃堆栈将无法本地解析行号（可在说明文件设 include_backend_pdb: false 关闭提示）"
+    }
+}
 $rsExe = Get-Source 'rs_server_exe' -Optional
 if ($rsExe) { Copy-One $rsExe 'bin\rs-server.exe' }
 Copy-One (Get-Source 'nginx_exe') 'bin\nginx\nginx.exe'

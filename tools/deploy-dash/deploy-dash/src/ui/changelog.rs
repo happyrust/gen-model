@@ -64,15 +64,47 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.1.17"),
-    (CompFilter::Backend, "后端", "0.1.65"),
-    (CompFilter::Stack, "stack 入口", "0.5.8"),
+    (CompFilter::DeployDash, "监控面板", "0.1.18"),
+    (CompFilter::Backend, "后端", "0.1.66"),
+    (CompFilter::Stack, "stack 入口", "0.5.9"),
     (CompFilter::Frontend, "前端", "0.2.14"),
     (CompFilter::PlantUi, "plant-ui", "0.1.21"),
     (CompFilter::RsServer, "rs-server", "0.2.0"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-09-r26",
+        date: "2026-12-09",
+        headline: "一键初始化逐库进度/跳过与错误账本、全新空库即时写入存储版本、全栈升至 r26",
+        tag: "20261209-0.1.66-r26",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "后端 (aios-database / gen-model)",
+                version: "0.1.66",
+                items: &[
+                    "全新空库启动即写入 storage_version:current（保留架构元信息且不误盖老库），根治 rs-server 卡住问题；Windows 包采用 LLVM Release 并随 bin/aios_database.pdb 发布。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+                version: "0.1.18 (Web 0.3.10)",
+                items: &[
+                    "一键初始化设计数据支持实时进度、单库自动跳过与错误账本，补齐 rs_server 版本门禁；将 deploy-agent 本机后端 HTTP 客户端升级为增量 ChunkedDecoder 根治 10054 断连错误。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+                version: "0.5.9",
+                items: &[
+                    "stack.ps1 / stack.sh 一键初始化支持逐库自动跳过与部分完成退出码 7，New-StackRelease.ps1 支持打包 bin/aios_database.pdb，版本号升至 0.5.9。",
+                ],
+            },
+        ],
+    },
     ChangelogRelease {
         id: "2026-12-08-r25",
         date: "2026-12-08",
@@ -615,8 +647,8 @@ mod tests {
         assert_eq!(LATEST_TARGETS.len(), 6);
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.65"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.8"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.66"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.9"));
         assert_eq!(by_comp.get(&(CompFilter::PlantUi as u8)), Some(&"0.1.21"));
     }
 
@@ -642,8 +674,8 @@ mod tests {
             }
         };
         driver.shutdown(false);
-        snap.stack_version = "0.5.8".to_string();
-        snap.backend_exe_note = "aios-database 0.1.65".to_string();
+        snap.stack_version = "0.5.9".to_string();
+        snap.backend_exe_note = "aios-database 0.1.66".to_string();
         for sv in &mut snap.services {
             match sv.svc {
                 Svc::Backend => sv.version.clear(),
@@ -656,8 +688,8 @@ mod tests {
             }
         }
 
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.8");
-        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.65");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Stack), "0.5.9");
+        assert_eq!(extract_current_version(Some(&snap), CompFilter::Backend), "0.1.66");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::Frontend), "0.2.14");
         assert_eq!(extract_current_version(Some(&snap), CompFilter::RsServer), "未启用");
 

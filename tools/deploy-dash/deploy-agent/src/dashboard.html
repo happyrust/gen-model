@@ -21888,22 +21888,22 @@ var CHANGELOG_TABS = [
 	{
 		id: "all",
 		label: "全部组件",
-		latestVersion: "20261208-r25"
+		latestVersion: "20261209-r26"
 	},
 	{
 		id: "deploy-dash",
 		label: "部署面板",
-		latestVersion: "0.1.17"
+		latestVersion: "0.1.18"
 	},
 	{
 		id: "backend",
 		label: "后端 aios-database",
-		latestVersion: "0.1.65"
+		latestVersion: "0.1.66"
 	},
 	{
 		id: "stack",
 		label: "部署入口 stack",
-		latestVersion: "0.5.8"
+		latestVersion: "0.5.9"
 	},
 	{
 		id: "frontend",
@@ -21922,6 +21922,32 @@ var CHANGELOG_TABS = [
 	}
 ];
 var CHANGELOG_RELEASES = [
+	{
+		id: "2026-12-09-r26",
+		date: "2026-12-09",
+		headline: "一键初始化逐库进度/跳过与错误账本、全新空库即时写入存储版本、全栈升至 r26",
+		tag: "20261209-0.1.66-r26",
+		sections: [
+			{
+				comp: "backend",
+				compLabel: "后端 (aios-database / gen-model)",
+				version: "0.1.66",
+				items: ["全新空库启动即写入 `storage_version:current`（保留架构元信息且不误盖老库），根治 `rs-server` 卡住问题；Windows 包采用 LLVM Release 并随 `bin/aios_database.pdb` 发布。"]
+			},
+			{
+				comp: "deploy-dash",
+				compLabel: "部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+				version: "0.1.18 (Web 0.3.10)",
+				items: ["一键初始化设计数据支持实时进度、单库自动跳过与错误账本，补齐 `rs_server` 版本门禁；将 `deploy-agent` 本机后端 HTTP 客户端升级为增量 `ChunkedDecoder` 根治 10054 断连错误。"]
+			},
+			{
+				comp: "stack",
+				compLabel: "一键部署入口与打包工具 (stack.ps1 / stack.sh)",
+				version: "0.5.9",
+				items: ["`stack.ps1` / `stack.sh` 一键初始化支持逐库自动跳过与部分完成退出码 `7`，`New-StackRelease.ps1` 支持打包 `bin/aios_database.pdb`，版本号升至 `0.5.9`。"]
+			}
+		]
+	},
 	{
 		id: "2026-12-08-r25",
 		date: "2026-12-08",
