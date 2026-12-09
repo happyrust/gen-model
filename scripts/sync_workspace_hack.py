@@ -89,9 +89,11 @@ def parse_resolved_features(
     extra_args: list[str],
     edges: str,
     skip_proc_macro: bool,
+    target: str | None = None,
 ) -> dict[tuple[str, str], tuple[str, ...]]:
+    target_args = ["--target", target] if target else []
     proc = subprocess.run(
-        [CARGO_CMD, "tree", "-e", edges, "--prefix", "none", "-f", "{p} [{f}]"] + extra_args,
+        [CARGO_CMD, "tree", "-e", edges, "--prefix", "none", "-f", "{p} [{f}]"] + extra_args + target_args,
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -119,9 +121,10 @@ def analyze_versioned_diffs(
     ws_names: set[str],
     edges: str,
     skip_proc_macro: bool,
+    target: str | None = None,
 ) -> tuple[dict[tuple[str, str], dict], dict[str, dict[tuple[str, str], tuple[str, ...]]]]:
     pkg_meta = {(p["name"], p["version"]): p for p in meta["packages"]}
-    per_t = {name: parse_resolved_features(args, edges, skip_proc_macro) for name, args in targets}
+    per_t = {name: parse_resolved_features(args, edges, skip_proc_macro, target) for name, args in targets}
     all_kv = set().union(*[d.keys() for d in per_t.values()])
     diffs: dict[tuple[str, str], dict] = {}
     for kv in sorted(all_kv):
@@ -343,7 +346,14 @@ def main() -> int:
     parser.add_argument("--generate", action="store_true", help="Generate crates/aios-workspace-hack idempotently")
     parser.add_argument("--include-host", action="store_true", help="Include host/build diffs in [build-dependencies]")
     parser.add_argument("--check", action="store_true", help="Read-only check across all 16 members and default-members")
+    parser.add_argument(
+        "--target",
+        help="Resolve features for this target triple instead of the host (read-only check only). "
+        "The hack crate is generated on one platform; other hosts resolve platform-only crates differently.",
+    )
     args = parser.parse_args()
+    if args.generate and args.target:
+        parser.error("--target only applies to the read-only check")
 
     if args.generate:
         t_cnt, h_cnt = generate_hack_crate(include_host=args.include_host)
@@ -354,10 +364,11 @@ def main() -> int:
     targets, expected_manifests, ws_names = discover_scan_targets(meta)
     wiring_errors = verify_consumer_wiring(expected_manifests)
     t_diffs, per_t = analyze_versioned_diffs(
-        meta, targets, ws_names, "no-build,no-proc-macro", skip_proc_macro=True
+        meta, targets, ws_names, "no-build,no-proc-macro", skip_proc_macro=True, target=args.target
     )
     special_mismatches = check_special_crates(per_t)
 
+    print(f"features resolved for: {args.target or 'host'}")
     print(f"managed workspace members covered: {len(expected_manifests)} (+ default-members)")
     print(f"consumer wiring errors: {len(wiring_errors)}")
     for err in wiring_errors:

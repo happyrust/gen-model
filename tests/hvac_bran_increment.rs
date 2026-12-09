@@ -5,15 +5,15 @@
 use std::collections::{BTreeSet, HashMap};
 
 use aios_core::{RefnoEnum, pdms_types::RefU64};
-use aios_database::data_interface::{
+use aios_database::model_domain::{
     generation_root::{
         GenerationNode, GenerationRoot, GenerationRootKind, SubtreeElement,
         enumerate_generation_roots_in_subtree, resolve_delivery_unit_types,
         resolve_element_generation_root, resolve_owner_generation_root,
     },
     model_update_plan::ModelWorkAction,
-    window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots},
 };
+use aios_database::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
 
 const ZONE: u32 = 1;
 const HVAC: u32 = 2;

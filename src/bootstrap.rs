@@ -2,7 +2,8 @@
 //! 上层二进制（如 `aios-server`）单向顺序调用 `prepare_process_bootstrap`、
 //! `prepare_host_runtime` 与 `PreparedRuntime::run`，不再通过反向回调 trait 倒置控制流。
 
-use crate::data_interface::tidb_manager::AiosDBManager;
+use crate::bench_probe::fmt_elapsed;
+use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
 use crate::versioned_db::database::retire_dbnum_event;
 use aios_core::SUL_DB;
@@ -23,7 +24,7 @@ use crate::options::{DbOptionExt, get_db_option_ext};
 /// 进程前置引导状态，携带已解析配置与增量宿主实例。
 pub struct ProcessBootstrap {
     pub db_option: DbOption,
-    pub increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    pub increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
     pub startup_started: Instant,
 }
 
@@ -35,7 +36,7 @@ pub enum PreparedRuntime {
 
 pub struct PreparedReadThrough {
     db_option: DbOption,
-    increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
     manager: Arc<AiosDBManager>,
     rooms_required: bool,
     startup_started: Instant,
@@ -43,7 +44,7 @@ pub struct PreparedReadThrough {
 
 pub struct PreparedIngest {
     db_option: Arc<DbOption>,
-    increment: Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: Arc<crate::runtime_exec::increment_host::IncrementHost>,
     mgr: Arc<AiosDBManager>,
     rooms_required: bool,
     startup_started: Instant,
@@ -231,7 +232,7 @@ fn acquire_process_file_lock(
 }
 
 static DATABASE_WRITER_LOCK: OnceLock<
-    Result<Option<crate::data_interface::database_writer_lock::DatabaseWriterLock>, String>,
+    Result<Option<crate::store_ops::database_writer_lock::DatabaseWriterLock>, String>,
 > = OnceLock::new();
 
 fn acquire_database_writer_lock(db_option: &DbOption) -> Result<(), String> {
@@ -242,7 +243,7 @@ fn acquire_database_writer_lock_with_handoff(
     db_option: &DbOption,
     deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
-    use crate::data_interface::database_writer_lock::{self as writer_lock, WriterLockError};
+    use crate::store_ops::database_writer_lock::{self as writer_lock, WriterLockError};
 
     let wanted =
         writer_lock::WriterIdentity::from_db_option(db_option, crate::options::store_mode());
@@ -395,7 +396,7 @@ mod process_instance_lock_tests {
 
 async fn initialize_resident_rooms_at_startup(
     db_option: &DbOption,
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) {
     use crate::fast_model::room_resident;
     use crate::fast_model::room_topology::RoomHierarchy;
@@ -428,7 +429,7 @@ async fn initialize_resident_rooms_at_startup(
     room_resident::record_startup_init(result.as_ref()).await;
     if let Ok(outcome) = &result {
         crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
-        crate::data_interface::room_recompute::check_and_init_rooms_at_startup(outcome, increment)
+        crate::room::lifecycle::check_and_init_rooms_at_startup(outcome, increment)
             .await;
     }
 }
@@ -436,7 +437,7 @@ async fn initialize_resident_rooms_at_startup(
 /// 启动房间常驻模型准备与初始化门收口（Ingest 与 ReadThrough 共用）。
 async fn prepare_and_settle_startup_rooms(
     db_option: &DbOption,
-    increment: &Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: &Arc<crate::runtime_exec::increment_host::IncrementHost>,
     rooms_required: bool,
 ) -> bool {
     prepare_room_resident_at_startup(db_option, increment).await;
@@ -461,7 +462,7 @@ async fn prepare_and_settle_startup_rooms(
 /// Shared room-capability preparation for ingest and read-through.
 async fn prepare_room_resident_at_startup(
     db_option: &DbOption,
-    increment: &Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: &Arc<crate::runtime_exec::increment_host::IncrementHost>,
 ) {
     use crate::fast_model::room_resident;
 
@@ -493,7 +494,7 @@ async fn prepare_room_resident_at_startup(
     room_resident::mark_loading("source-snapshot");
     let step_started = Instant::now();
     initialize_resident_rooms_at_startup(db_option, increment).await;
-    let rss = crate::data_interface::model_concurrency::process_rss_bytes()
+    let rss = crate::model_domain::model_concurrency::process_rss_bytes()
         .map(|bytes| format!("，RSS {:.0} MB", bytes as f64 / (1024.0 * 1024.0)))
         .unwrap_or_default();
     println!(
@@ -507,10 +508,6 @@ pub fn init_host_bridges() {
     crate::mbd::ensure_host_configs();
     crate::fast_model::rule_check::ensure_host_registered();
     crate::rvm_check::ensure_host_registered();
-    crate::data_interface::dbnum_state::register_in_flight_probe(|dbnum| {
-        crate::data_interface::task_registry::TaskRegistry::global()
-            .has_running_data_batch_for(dbnum)
-    });
 }
 
 static PROCESS_STARTED: OnceLock<Instant> = OnceLock::new();
@@ -581,23 +578,6 @@ fn install_dblog_logger(db_option: &DbOption) {
     }
 }
 
-/// 启动步骤耗时的人类可读渲染："0.42s" / "3m07.3s" / "1h23m45s"。
-pub(crate) fn fmt_elapsed(elapsed: std::time::Duration) -> String {
-    let secs = elapsed.as_secs_f64();
-    if secs < 60.0 {
-        format!("{secs:.2}s")
-    } else if secs < 3600.0 {
-        format!("{}m{:04.1}s", (secs / 60.0) as u64, secs % 60.0)
-    } else {
-        format!(
-            "{}h{}m{:.0}s",
-            (secs / 3600.0) as u64,
-            ((secs % 3600.0) / 60.0) as u64,
-            secs % 60.0
-        )
-    }
-}
-
 async fn retire_publish_run_tables() {
     if !crate::options::store_mode().is_durable() {
         return;
@@ -661,31 +641,31 @@ async fn retire_publish_run_tables() {
 
 fn startup_route_directory(
     db_option: &DbOption,
-) -> anyhow::Result<Arc<crate::data_interface::mdb_route_directory::MdbRouteDirectory>> {
+) -> anyhow::Result<Arc<crate::e3d_direct::mdb_route_directory::MdbRouteDirectory>> {
     let membership =
-        crate::data_interface::mdb_membership::get(&db_option.project_name, &db_option.mdb_name)
+        crate::e3d_direct::mdb_membership::get(&db_option.project_name, &db_option.mdb_name)
             .map(Ok)
             .unwrap_or_else(|| {
-                crate::data_interface::mdb_membership::resolve(
+                crate::e3d_direct::mdb_membership::resolve(
                     db_option,
                     &db_option.project_name,
                     &db_option.mdb_name,
                 )
                 .map(Arc::new)
             })?;
-    let schema = crate::data_interface::direct_store::DirectSchema::open_from_env()?;
+    let schema = crate::e3d_direct::direct_store::DirectSchema::open_from_env()?;
     let directory = Arc::new(
-        crate::data_interface::mdb_route_directory::MdbRouteDirectory::from_membership(
+        crate::e3d_direct::mdb_route_directory::MdbRouteDirectory::from_membership(
             &membership,
             schema.template_dir(),
         ),
     );
-    crate::data_interface::mdb_route_directory::register_active(directory.clone());
+    crate::e3d_direct::mdb_route_directory::register_active(directory.clone());
     Ok(directory)
 }
 
 fn print_route_directory_banner(
-    directory: &crate::data_interface::mdb_route_directory::MdbRouteDirectory,
+    directory: &crate::e3d_direct::mdb_route_directory::MdbRouteDirectory,
     step_started: Instant,
 ) {
     let stats = directory.stats();
@@ -714,7 +694,7 @@ fn print_route_directory_banner(
                     "{}({}: {})",
                     code.as_deref().unwrap_or("本项目"),
                     dbnums.len(),
-                    crate::data_interface::mdb_closure::summarize_dbnums(dbnums)
+                    crate::e3d_direct::mdb_closure::summarize_dbnums(dbnums)
                 )
             })
             .collect::<Vec<_>>()
@@ -723,7 +703,7 @@ fn print_route_directory_banner(
             "*** MDB 路由目录：MDB {} 声明的 {total} 个库没有文件，按项目归并：{groups} ***",
             directory.mdb()
         );
-        if let Some(closure) = crate::data_interface::mdb_closure::latest() {
+        if let Some(closure) = crate::e3d_direct::mdb_closure::latest() {
             for unresolved in &closure.unresolved {
                 eprintln!(
                     "*** MDB 路由目录：项目 {} 未定位——{}；把装着 {}000 的目录（本地或 \\\\服务器\\共享）加进 project_search_paths ***",
@@ -757,7 +737,7 @@ fn print_route_directory_banner(
 /// 阶段 1 前置引导：注册宿主桥接、解析配置、创建增量宿主并获取进程单实例锁与写者锁。
 pub fn prepare_process_bootstrap(
     option: Option<DbOptionExt>,
-    overrides: crate::data_interface::increment_host::IncrementCliOverrides,
+    overrides: crate::runtime_exec::increment_host::IncrementCliOverrides,
     handoff_deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<ProcessBootstrap> {
     init_host_bridges();
@@ -777,10 +757,10 @@ pub fn prepare_process_bootstrap(
         ),
     );
     let increment = Arc::new(
-        crate::data_interface::increment_host::IncrementHost::from_runtime(
+        crate::runtime_exec::increment_host::IncrementHost::from_runtime(
             &overrides,
             crate::sul_db_link::LinkHandle::process(),
-            crate::data_interface::task_registry::TaskRegistry::global(),
+            crate::store_ops::task_registry::TaskRegistry::global(),
         ),
     );
     print_store_mode_notices_once();
@@ -815,7 +795,7 @@ pub async fn prepare_host_runtime(base: ProcessBootstrap) -> anyhow::Result<Prep
         "data-face-claim",
         "数据面签名校验/认领（同一持久库不许多面孔）",
     );
-    crate::data_interface::data_face_signature::validate_or_claim(
+    crate::store_ops::data_face_signature::validate_or_claim(
         &base.db_option.project_name,
         &base.db_option.surreal_ns,
     )
@@ -838,6 +818,74 @@ pub async fn prepare_host_runtime(base: ProcessBootstrap) -> anyhow::Result<Prep
     ))
 }
 
+/// 启动期选项合法性与退役开关注记：CLI、Server 与 Python `full_init` 共用同一口径。
+pub fn validate_and_report_startup_options(watch_notice: Option<String>) -> anyhow::Result<usize> {
+    if let Some(notice) = crate::options::retired_net_window_notice() {
+        eprintln!("{notice}");
+    }
+    if let Some(notice) = crate::options::retired_spatial_compute_notice() {
+        eprintln!("{notice}");
+    }
+    if let Some(notice) = crate::options::retired_unread_attribute_tier_notice() {
+        eprintln!("{notice}");
+    }
+    if let Some(notice) = crate::options::retired_scope_cache_notice() {
+        eprintln!("{notice}");
+    }
+    if let Some(notice) = watch_notice {
+        eprintln!("*** {notice} ***");
+    }
+    if let Some(notice) = crate::model_domain::model_type_scope::mode_notice() {
+        eprintln!("*** {notice} ***");
+    }
+    if let Some(notice) = crate::options::data_read_mode_notice() {
+        eprintln!("*** {notice} ***");
+    }
+    let geometry_workers = crate::store_ops::concurrency::validate_geometry_concurrency_config()
+        .map_err(|error| anyhow::anyhow!("几何并发闸配置非法，拒绝启动：{error}"))?;
+    println!("几何并发闸额度 = {geometry_workers}（geometry_workers 未配置时取物理核数）");
+    Ok(geometry_workers)
+}
+
+/// 写前存储准备：自定义函数自检、dbnum 增量水位存储兼容检查、退役事件清理及 `inst_relate` 索引回填。
+pub async fn prepare_store_for_mutations(protected: &[u32]) -> anyhow::Result<usize> {
+    crate::runtime_exec::increment_pipeline::selfcheck_surreal_functions()
+        .await?;
+    let migrated =
+        crate::store_ops::dbnum_state::ensure_increment_state_storage(protected).await?;
+    println!("增量状态表检查完成（兼容检查 {migrated} 个旧 DBNUM 水位）");
+    retire_dbnum_event().await?;
+    if let Err(e) = crate::fast_model::pdms_inst::init_inst_relate_indices().await {
+        eprintln!("初始化inst_relate索引失败: {}", e);
+    }
+    if let Err(e) = crate::fast_model::pdms_inst::backfill_inst_relate_anc().await {
+        eprintln!("inst_relate anc/dbnum 回填失败（下次启动重试）: {}", e);
+    }
+    Ok(migrated)
+}
+
+/// 把上一进程留下的未补齐强制重生成范围只读装进登记表（`full_init` 共用；不续跑、不写库）。
+pub async fn load_pending_scope_regen_markers_readonly() {
+    if crate::options::data_face().is_read_through() {
+        return;
+    }
+    use crate::runtime_exec::model_scope_regen::{install_loaded, load_all_on};
+    match load_all_on(&SUL_DB).await {
+        Ok(rows) => {
+            if !rows.is_empty() {
+                println!(
+                    "范围重生成留痕：上一进程留下 {} 个没补齐的范围，已装进登记表（本进程不续跑）",
+                    rows.len()
+                );
+            }
+            install_loaded(rows);
+        }
+        Err(error) => eprintln!(
+            "读取范围重生成留痕失败（继续初始化；本进程 model.delete_subtree 撤不掉库里的旧留痕）: {error:#}"
+        ),
+    }
+}
+
 async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<PreparedIngest> {
     let ProcessBootstrap {
         db_option,
@@ -852,26 +900,8 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         "option-checks",
         "退役键点名、几何并发闸额度、调度延迟采样、监听范围出声",
     );
-    if let Some(notice) = crate::options::retired_net_window_notice() {
-        eprintln!("{notice}");
-    }
-    if let Some(notice) = crate::options::retired_unread_attribute_tier_notice() {
-        eprintln!("{notice}");
-    }
-    if let Some(notice) = crate::options::retired_scope_cache_notice() {
-        eprintln!("{notice}");
-    }
-    let geometry_workers =
-        crate::fast_model::concurrency::validate_geometry_concurrency_config()
-            .map_err(|error| anyhow::anyhow!("几何并发闸配置非法，拒绝启动：{error}"))?;
-    println!("几何并发闸额度 = {geometry_workers}（geometry_workers 未配置时取物理核数）");
+    let geometry_workers = validate_and_report_startup_options(increment.watch_mode_notice())?;
     crate::runtime_lag::spawn_sampler();
-    if let Some(notice) = increment.watch_mode_notice() {
-        eprintln!("*** {notice} ***");
-    }
-    if let Some(notice) = crate::data_interface::model_type_scope::mode_notice() {
-        eprintln!("*** {notice} ***");
-    }
     startup_step_done(
         "option-checks",
         stage,
@@ -896,40 +926,22 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         aios_core::function::init_surreal_schema(&aios_core::function::SchemaInitOptions::default())
             .await?;
     startup_step_done("surql-schema", stage, &schema_report.summary());
-    let stage = startup_step_begin("surql-selfcheck", "surreal 函数自检");
-    crate::data_interface::increment_pipeline::selfcheck_surreal_functions().await?;
-    startup_step_done("surql-selfcheck", stage, "");
-    let stage = startup_step_begin("increment-state", "检查增量状态表（dbnum 水位存储兼容）");
-    let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
-    let migrated =
-        crate::data_interface::dbnum_state::ensure_increment_state_storage(&protected).await?;
-    startup_step_done("increment-state", stage, &format!("migrated={migrated}"));
     let stage = startup_step_begin(
-        "dbnum-event-retire",
-        "退役 dbnum_event 旧结构行（水位由 dbnum 任务自落库）",
+        "store-mutations",
+        "surreal 函数自检、增量状态表兼容检查、退役事件及 inst_relate 索引回填",
     );
-    retire_dbnum_event().await?;
-    startup_step_done("dbnum-event-retire", stage, "");
-
-    let stage = startup_step_begin("inst-indices", "初始化 inst_relate 索引");
-    if let Err(e) = crate::fast_model::pdms_inst::init_inst_relate_indices().await {
-        eprintln!("初始化inst_relate索引失败: {}", e);
-    }
-    startup_step_done("inst-indices", stage, "");
-    let stage = startup_step_begin("inst-anc-backfill", "存量行 anc/dbnum 自愈回填（幂等）");
-    if let Err(e) = crate::fast_model::pdms_inst::backfill_inst_relate_anc().await {
-        eprintln!("inst_relate anc/dbnum 回填失败（下次启动重试）: {}", e);
-    }
-    startup_step_done("inst-anc-backfill", stage, "");
+    let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
+    let migrated = prepare_store_for_mutations(&protected).await?;
+    startup_step_done("store-mutations", stage, &format!("migrated={migrated}"));
     let stage = startup_step_begin(
         "watermark-seed",
         "模型/房间水位兼容播种（数据水位兜底两枚水位）",
     );
     let protected: Vec<u32> = increment.running_data_dbnums().into_iter().collect();
-    match crate::data_interface::dbnum_state::seed_legacy_model_watermarks(&protected).await {
+    match crate::store_ops::dbnum_state::seed_legacy_model_watermarks(&protected).await {
         Ok(seeds) => {
             for line in
-                crate::data_interface::dbnum_state::legacy_model_watermark_seed_lines(&seeds)
+                crate::store_ops::dbnum_state::legacy_model_watermark_seed_lines(&seeds)
             {
                 println!("{line}");
             }
@@ -942,7 +954,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         "写入标记回退：崩溃在写库中途的库退回 S 并排重跑",
     );
     let rollbacks =
-        crate::data_interface::startup_reconcile::schedule_unfinished_writes_for_reinitialize(
+        crate::runtime_exec::startup_reconcile::schedule_unfinished_writes_for_reinitialize(
             &increment,
         )
         .await;
@@ -958,12 +970,12 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
     );
 
     let stage = startup_step_begin("watermark-mirror", "水位内存镜像水化");
-    crate::data_interface::dbnum_state::enable_watermark_mirror();
-    let hydrated_states = crate::data_interface::dbnum_state::hydrate_watermark_mirror().await?;
+    crate::store_ops::dbnum_state::enable_watermark_mirror();
+    let hydrated_states = crate::store_ops::dbnum_state::hydrate_watermark_mirror().await?;
     increment.seed_essential_known(hydrated_states.iter().map(|state| {
         (
             state.file_path.clone(),
-            crate::data_interface::increment_host::KnownLibrary {
+            crate::runtime_exec::increment_host::KnownLibrary {
                 dbnum: state.dbnum,
                 db_type: state.db_type.clone(),
                 file: state.file_name.clone(),
@@ -976,9 +988,9 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         &format!("dbnums={}", hydrated_states.len()),
     );
     if !crate::options::data_face().is_read_through() {
-        crate::data_interface::tree_idx::start(hydrated_states.iter().map(|state| state.dbnum));
+        crate::store_ops::tree_idx::start(hydrated_states.iter().map(|state| state.dbnum));
     }
-    crate::data_interface::storage_upgrade::probe_fresh_database_before_startup_writes().await;
+    crate::runtime_exec::storage_upgrade::probe_fresh_database_before_startup_writes().await;
     let stage = startup_step_begin("retired-tables", "确认退役表与函数不存在（一次性幂等迁移）");
     retire_publish_run_tables().await;
     startup_step_done("retired-tables", stage, "");
@@ -1084,7 +1096,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         "tag-summary",
         "dabacon noun 字典快照后台装载（分类 flag + 能力矩阵）",
     );
-    crate::data_interface::dabacon_tag_summary::start_at_startup(PathBuf::from(
+    aios_e3d_record::dabacon_tag_summary::start_at_startup(PathBuf::from(
         &db_option.project_path,
     ));
     startup_step_done("tag-summary", stage, "spawned 后台任务自报耗时");
@@ -1133,14 +1145,16 @@ async fn run_ingest_runtime(
             "watcher-init",
             "启动监控目录 watcher（首轮重扫入队，含库文件存档压缩，可能较久）",
         );
-        mgr.init_watcher().await?;
+        crate::runtime_exec::increment_manager::IncrementWatcher::new(&mgr)
+            .init_watcher()
+            .await?;
         startup_step_done("watcher-init", stage, "");
     }
 
     let startup_data_ready =
         crate::options::data_face().is_read_through() || increment.is_auto_work_armed();
     let stage = startup_step_begin("batch-worker", "起批次 worker（队列唯一消费者）");
-    crate::data_interface::batch_worker::ensure_batch_worker(mgr.clone());
+    crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
     startup_step_done("batch-worker", stage, "");
 
     if crate::fast_model::mesh_lod1::lod1_enabled() {
@@ -1157,15 +1171,7 @@ async fn run_ingest_runtime(
         });
     }
 
-    let mut watch_task = {
-        let mgr = mgr.clone();
-        tokio::spawn(async move {
-            if let Err(error) = mgr.async_watch().await {
-                log::error!("async_watch 退出，增量看门狗已停止: {error:?}");
-                eprintln!("async_watch 退出，增量看门狗已停止: {error:?}");
-            }
-        })
-    };
+    let mut watch_task = crate::runtime_exec::runtime_loops::spawn_ingest_watcher_loop(mgr.clone());
 
     let stage = startup_step_begin(
         "essential-data",
@@ -1232,7 +1238,7 @@ async fn run_ingest_runtime(
         "model-coverage",
         "模型凭证复核：水位 vs 文件最新会话号，只补缺失工作",
     );
-    crate::data_interface::startup_reconcile::reconcile_model_coverage_at_startup(&increment).await;
+    crate::runtime_exec::startup_reconcile::reconcile_model_coverage_at_startup(&increment).await;
     startup_step_done("model-coverage", stage, "");
 
     let mut data_wait_degraded: Option<String> = None;
@@ -1457,9 +1463,9 @@ async fn run_ingest_runtime(
 }
 
 async fn wait_for_essential_data(
-    increment: &crate::data_interface::increment_host::IncrementHost,
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) -> &'static str {
-    use crate::data_interface::increment_host::{StartupPoll, Verdict};
+    use crate::runtime_exec::increment_host::{StartupPoll, Verdict};
     let cap = increment.essential_wait_cap();
     let mut last_said: Option<std::time::Instant> = None;
     loop {
@@ -1507,7 +1513,7 @@ async fn wait_for_essential_data(
 const STARTUP_DATA_STALL_DEGRADE_SECS: u64 = 180;
 
 fn startup_data_wait_is_stalled(
-    snapshot: &crate::data_interface::increment_host::InitializationSnapshot,
+    snapshot: &crate::runtime_exec::increment_host::InitializationSnapshot,
     batch_in_flight: bool,
 ) -> bool {
     let blocked = snapshot.status == "blocked" || !snapshot.blockers.is_empty();
@@ -1515,8 +1521,8 @@ fn startup_data_wait_is_stalled(
 }
 
 async fn wait_for_room_dbnums_settled(
-    increment: &crate::data_interface::increment_host::IncrementHost,
-    targets: &[crate::data_interface::manual_update::StartupRoomQueued],
+    increment: &crate::runtime_exec::increment_host::IncrementHost,
+    targets: &[crate::runtime_exec::manual_update::StartupRoomQueued],
     started: std::time::Instant,
     cap: std::time::Duration,
 ) -> bool {
@@ -1591,7 +1597,10 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
 
     let mut settled = true;
     if !in_scope.is_empty() {
-        let pass1 = match mgr.enqueue_startup_room_dbnums(&model, None).await {
+        let pass1 = match crate::runtime_exec::manual_update::ManualUpdateService::new(mgr)
+            .enqueue_startup_room_dbnums(&model, None)
+            .await
+        {
             Ok(targets) => targets,
             Err(error) => {
                 let msg = format!("[room-dbnums] 含房设计库扫描入队失败: {error:#}");
@@ -1609,7 +1618,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
                 .map(|item| item.dbnum)
                 .collect();
             if !data_applied.is_empty()
-                && let Ok(pass2) = mgr
+                && let Ok(pass2) = crate::runtime_exec::manual_update::ManualUpdateService::new(mgr)
                     .enqueue_startup_room_dbnums(&model, Some(&data_applied))
                     .await
                 && !pass2.is_empty()
@@ -1620,7 +1629,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
     }
 
     crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&model).await;
-    let _ = crate::data_interface::room_recompute::refresh_room_update_record_with_model(
+    let _ = crate::fast_model::room_sync::room_recompute::refresh_room_update_record_with_model(
         &model,
         &unchecked,
         None,
@@ -1630,7 +1639,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
     let mut ok_count = 0usize;
     let mut lag_list = Vec::new();
     for dbnum in &in_scope {
-        match crate::data_interface::dbnum_state::read(*dbnum).await {
+        match crate::store_ops::dbnum_state::read(*dbnum).await {
             Ok(Some(state))
                 if state.initialized
                     && (state.file_latest_sesno <= 0
@@ -1674,7 +1683,7 @@ mod startup_data_wait_tests {
 
     #[tokio::test]
     async fn wait_for_essential_data_returns_off_when_marked_not_applicable() {
-        let host = crate::data_interface::increment_host::IncrementHost::for_tests();
+        let host = crate::runtime_exec::increment_host::IncrementHost::for_tests();
         host.mark_essential_not_applicable("startup test");
         assert_eq!(wait_for_essential_data(&host).await, "off");
     }
@@ -1688,8 +1697,8 @@ mod startup_data_wait_tests {
     fn snapshot(
         status: &'static str,
         blockers: &[&str],
-    ) -> crate::data_interface::increment_host::InitializationSnapshot {
-        crate::data_interface::increment_host::InitializationSnapshot {
+    ) -> crate::runtime_exec::increment_host::InitializationSnapshot {
+        crate::runtime_exec::increment_host::InitializationSnapshot {
             epoch_id: 1,
             status,
             current_phase: None,
@@ -1743,7 +1752,7 @@ fn print_startup_complete_banner(
     started: Instant,
     data_wait_degraded: Option<&str>,
     http_banner_line: Option<&str>,
-    increment: Option<&crate::data_interface::increment_host::IncrementHost>,
+    increment: Option<&crate::runtime_exec::increment_host::IncrementHost>,
 ) {
     const RULE: &str = "==========================================================";
     println!("{RULE}");
@@ -1824,7 +1833,7 @@ fn print_startup_complete_banner(
     if let Some(notice) = increment.and_then(|host| host.watch_mode_notice()) {
         println!("  *** {notice}");
     }
-    if let Some(notice) = crate::data_interface::model_type_scope::mode_notice() {
+    if let Some(notice) = crate::model_domain::model_type_scope::mode_notice() {
         println!("  *** {notice}");
     }
     match crate::options::store_mode() {
@@ -1929,235 +1938,10 @@ pub async fn attach_store_connected() -> anyhow::Result<()> {
 
 /// 旁路入口（python 调试 `full_init`）：按 `run_cli` 同序装载空间树并预建常驻房间参照模型。
 pub async fn attach_room_resident_prepared(
-    increment: &Arc<crate::data_interface::increment_host::IncrementHost>,
+    increment: &Arc<crate::runtime_exec::increment_host::IncrementHost>,
 ) {
     let db_option = get_db_option_ext().inner;
     prepare_room_resident_at_startup(&db_option, increment).await;
-}
-
-async fn targeted_model_refresh(
-    manager: &Arc<AiosDBManager>,
-    change: &crate::data_interface::mdb_route_directory::RouteRefresh,
-) {
-    use crate::data_interface::db_generation::{TargetedRefresh, record_targeted_refresh};
-    use crate::data_interface::generation_root::refno_from_e3d;
-    use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-
-    log::info!(
-        "[route-poll] dbnum={} {} {}: sesno {}→{} generation {}→{} ({})",
-        change.dbnum,
-        change.db_type,
-        change.kind,
-        change.from.latest_sesno,
-        change.to.latest_sesno,
-        change.from.generation,
-        change.to.generation,
-        change.path.display()
-    );
-    let mut diagnostic = crate::process_diagnostics::Operation::begin(
-        "increment.detected",
-        format!(
-            "dbnum={} kind={:?} from={:?} to={:?} path={}",
-            change.dbnum,
-            change.kind,
-            change.from,
-            change.to,
-            change.path.display()
-        ),
-    );
-    let delta_change = change.clone();
-    let operation = diagnostic.id();
-    match tokio::task::spawn_blocking(move || {
-        crate::increment_diagnostics::report(&delta_change, operation)
-    })
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => diagnostic.stage(
-            "increment.delta.failed",
-            format!("{error:#}；明细未知，不当成零变化；继续失效/模型处理"),
-        ),
-        Err(error) => diagnostic.stage(
-            "increment.delta.failed",
-            format!("任务异常: {error}；继续失效/模型处理"),
-        ),
-    }
-    let mut refresh = TargetedRefresh {
-        dbnum: change.dbnum,
-        db_type: change.db_type.clone(),
-        kind: change.kind,
-        from: change.from,
-        to: change.to,
-        roots_seen: 0,
-        roots_regenerated: 0,
-        roots_retired: 0,
-        receipts_invalidated: 0,
-        outcome: "ok".to_string(),
-        at_unix_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as u64)
-            .unwrap_or_default(),
-    };
-    diagnostic.stage(
-        "increment.invalidate.begin",
-        "refresh source view and cached handles",
-    );
-    let option = aios_core::get_db_option();
-    if let Err(error) = crate::data_interface::mdb_read_store::invalidate_cached(
-        &option.project_name,
-        &option.mdb_name,
-        change.dbnum,
-    ) {
-        refresh.outcome = format!("read_view_refresh_failed: {error:#}");
-        diagnostic.finish(&refresh.outcome);
-        record_targeted_refresh(refresh);
-        return;
-    }
-    if !crate::data_interface::model_source::is_element_db(&change.db_type) {
-        refresh.outcome = "catalogue_change_recorded_only".to_string();
-        diagnostic.finish(&refresh.outcome);
-        record_targeted_refresh(refresh);
-        return;
-    }
-
-    let model_store = ModelMemoryStore::global();
-    let roots: Vec<e3d_io::refno::RefNo> = model_store
-        .roots(ProjectionScope::Current)
-        .into_iter()
-        .filter(|root| {
-            crate::data_interface::refno_route::refno_dbnum_of(*root) == Some(change.dbnum)
-        })
-        .collect();
-    refresh.roots_seen = roots.len();
-    refresh.receipts_invalidated =
-        model_store.invalidate_receipts_of_dbnum(ProjectionScope::Current, change.dbnum);
-    log::info!(
-        "[route-poll] dbnum={} invalidated {} publication receipt(s) of its own; {} published root(s) to re-check",
-        change.dbnum,
-        refresh.receipts_invalidated,
-        refresh.roots_seen
-    );
-    if roots.is_empty() {
-        diagnostic.finish(&refresh.outcome);
-        record_targeted_refresh(refresh);
-        return;
-    }
-
-    let requested: Vec<aios_core::RefU64> = roots
-        .iter()
-        .map(|root| refno_from_e3d(*root).refno())
-        .collect();
-    let path = change.path.clone();
-    diagnostic.stage(
-        "increment.presence.begin",
-        format!(
-            "roots={} invalidated={}",
-            refresh.roots_seen, refresh.receipts_invalidated
-        ),
-    );
-    let presence = match tokio::task::spawn_blocking(move || {
-        crate::data_interface::db_file_header::snapshot_presence(&path, &requested)
-    })
-    .await
-    {
-        Ok(Ok(presence)) => presence,
-        Ok(Err(error)) => {
-            log::error!(
-                "[route-poll] dbnum={} 在新会话索引里核对已发布根失败，根保留、回执已作废，下一次 ensure 按新会话重比：{error:#}",
-                change.dbnum
-            );
-            refresh.outcome = format!("presence_check_failed: {error:#}");
-            diagnostic.finish(&refresh.outcome);
-            record_targeted_refresh(refresh);
-            return;
-        }
-        Err(error) => {
-            log::error!(
-                "[route-poll] dbnum={} 核对任务异常结束：{error}",
-                change.dbnum
-            );
-            refresh.outcome = format!("presence_check_task_failed: {error}");
-            diagnostic.finish(&refresh.outcome);
-            record_targeted_refresh(refresh);
-            return;
-        }
-    };
-    let (live, retired): (Vec<_>, Vec<_>) = roots
-        .into_iter()
-        .partition(|root| presence.contains(&refno_from_e3d(*root).refno()));
-
-    diagnostic.stage(
-        "increment.presence.done",
-        format!("live={} retired={}", live.len(), retired.len()),
-    );
-    for root in retired {
-        let requested = refno_from_e3d(root);
-        diagnostic.stage("increment.delete.begin", format!("refno={requested}"));
-        match manager.delete_model_subtree(requested).await {
-            Ok(()) => {
-                model_store.forget_retired_root(ProjectionScope::Current, root);
-                refresh.roots_retired += 1;
-                diagnostic.stage("increment.delete.done", format!("refno={requested}"));
-                log::info!(
-                    "[route-poll] dbnum={} retired deleted model root {requested} from the current projection",
-                    change.dbnum
-                );
-            }
-            Err(error) => {
-                log::error!(
-                    "[route-poll] dbnum={} failed to retire deleted model root {requested}: {error:#}",
-                    change.dbnum
-                );
-                refresh.outcome = format!("retire_failed: {error:#}");
-                diagnostic.stage(
-                    "increment.delete.failed",
-                    format!("refno={requested} error={error:#}"),
-                );
-            }
-        }
-    }
-    if !live.is_empty() {
-        let root_names = live
-            .iter()
-            .map(|root| format!("{}/{}", root.word0, root.word1))
-            .collect::<Vec<_>>();
-        diagnostic.stage("increment.generate.begin", format!("roots={root_names:?}"));
-        match crate::data_interface::model_refresh::ModelRefreshPolicy::generate_roots_report(
-            manager,
-            &root_names,
-            None,
-        )
-        .await
-        {
-            Ok(report) if report.failures.is_empty() => {
-                refresh.roots_regenerated = report.completed.len();
-                log::info!(
-                    "[route-poll] dbnum={} republished {} model root(s) at sesno {}",
-                    change.dbnum,
-                    report.completed.len(),
-                    change.to.latest_sesno
-                );
-            }
-            Ok(report) => {
-                refresh.roots_regenerated = report.completed.len();
-                refresh.outcome = format!("{} root(s) pending retry", report.failures.len());
-                log::error!(
-                    "[route-poll] dbnum={} refresh left {} model root(s) pending retry",
-                    change.dbnum,
-                    report.failures.len()
-                );
-            }
-            Err(error) => {
-                refresh.outcome = format!("regenerate_failed: {error:#}");
-                log::error!(
-                    "[route-poll] dbnum={} model refresh failed; roots remain unpublished: {error:#}",
-                    change.dbnum
-                );
-            }
-        }
-    }
-    diagnostic.finish(&refresh.outcome);
-    record_targeted_refresh(refresh);
 }
 
 async fn prepare_read_through_runtime(
@@ -2184,7 +1968,7 @@ async fn prepare_read_through_runtime(
     startup_step_done("store-connect", stage, "");
     let stage = startup_step_begin("surql-embedded", "灌入编译期内置 surql 函数快照");
     if !crate::options::store_mode().is_durable() {
-        crate::data_interface::embedded_surql::define_embedded_functions().await?;
+        crate::store_ops::embedded_surql::define_embedded_functions().await?;
     }
     startup_step_done("surql-embedded", stage, "");
     let stage = startup_step_begin("db-manager", "构造 AiosDBManager（读配置，不碰项目目录）");
@@ -2287,97 +2071,14 @@ async fn run_read_through_runtime(
         &format!("total_ms={}", startup_started.elapsed().as_millis()),
     );
     debug_assert!(seeded.is_empty(), "第一次轮询只记基线，不该报变化");
-    let refresh_manager = manager.clone();
-    let refresh_directory = directory.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
-        crate::process_diagnostics::event(
-            0,
-            "increment.watch",
-            "每 2 秒检测库文件/session；无变化每 30 秒输出心跳；变化立即处理",
+    let _route_poller = crate::runtime_exec::runtime_loops::spawn_read_through_route_poller(
+        manager.clone(),
+        directory.clone(),
+    );
+    let _mirror_replayer =
+        crate::runtime_exec::runtime_loops::spawn_read_through_mirror_spool_replayer(
+            db_option.clone(),
         );
-        let mut round = 0u64;
-        loop {
-            interval.tick().await;
-            round = round.wrapping_add(1);
-            let poll_started = Instant::now();
-            let polled = {
-                let directory = refresh_directory.clone();
-                tokio::task::spawn_blocking(move || directory.poll_generations()).await
-            };
-            let changes = match polled {
-                Ok(changes) => changes,
-                Err(error) => {
-                    crate::process_diagnostics::event(
-                        0,
-                        "increment.poll.failed",
-                        &format!("round={round} error={error}；下一轮重试"),
-                    );
-                    log::error!("[route-poll] 轮询任务异常结束，下一拍重试：{error}");
-                    continue;
-                }
-            };
-            if round % 15 == 1 || !changes.is_empty() {
-                crate::process_diagnostics::event(
-                    0,
-                    "increment.poll",
-                    &format!(
-                        "round={round} changed_dbnums={:?} elapsed_ms={}；仅检查文件/session，不遍历元素",
-                        changes
-                            .iter()
-                            .map(|change| change.dbnum)
-                            .collect::<Vec<_>>(),
-                        poll_started.elapsed().as_millis()
-                    ),
-                );
-            }
-            for change in changes {
-                targeted_model_refresh(&refresh_manager, &change).await;
-            }
-        }
-    });
-
-    let mirror_option = db_option.clone();
-    tokio::spawn(async move {
-        if !crate::options::store_mode().is_durable() {
-            return;
-        }
-        loop {
-            match ensure_store_connected(&mirror_option).await {
-                Ok(()) => {
-                    if let Err(error) =
-                        crate::data_interface::embedded_surql::define_embedded_functions().await
-                    {
-                        log::error!("mirror schema installation failed: {error:#}");
-                    }
-                    match crate::data_interface::mirror_spool::MirrorSpool::for_process(
-                        &mirror_option.surreal_ns,
-                        &mirror_option.project_name,
-                        &mirror_option.mdb_name,
-                    ) {
-                        Ok(spool) => loop {
-                            match spool.replay(&SUL_DB).await {
-                                Ok(count) if count > 0 => {
-                                    log::info!("mirror ready; replayed {count} durable job(s)")
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    log::error!("mirror spool replay degraded: {error:#}")
-                                }
-                            }
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        },
-                        Err(error) => log::error!("mirror spool open failed: {error:#}"),
-                    }
-                    break;
-                }
-                Err(error) => {
-                    log::warn!("mirror connecting/degraded; core remains ready: {error:#}");
-                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                }
-            }
-        }
-    });
 
     if let Some(web_task) = web_task {
         web_task.await??;
@@ -2390,10 +2091,10 @@ async fn run_read_through_runtime(
 /// 运行命令行主入口（自动创建运行期增量宿主并按 `data_face` 驱动）。
 pub async fn run_cli(db_option: DbOption) -> anyhow::Result<()> {
     let increment = Arc::new(
-        crate::data_interface::increment_host::IncrementHost::from_runtime(
+        crate::runtime_exec::increment_host::IncrementHost::from_runtime(
             &Default::default(),
             crate::sul_db_link::LinkHandle::process(),
-            crate::data_interface::task_registry::TaskRegistry::global(),
+            crate::store_ops::task_registry::TaskRegistry::global(),
         ),
     );
     let base = ProcessBootstrap {

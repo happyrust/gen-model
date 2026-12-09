@@ -1,6 +1,6 @@
 //! 初始化直写的模型侧渲染（ADR-077 D4 / D5）：一片切片 → 逐根 SQL → 按 8 MiB 装成若干笔事务文本。
 //! 这里是纯函数：不碰库、不碰 `ModelMemoryStore`、不登记 write-behind。产物是给落盘写者
-//! （`data_interface::persist_writer`）的事务文本，加上提交成功后进空间树要用的盒子。
+//! （`runtime_exec::persist_writer`）的事务文本，加上提交成功后进空间树要用的盒子。
 //! 见 `dbnum_initialize::clear_model_face_before_initial`）+ 这一根的两张房间边（`room_stage` 的
 //! 同一套算法，输入只有内存记录与任务开工冻住的计算器）。**没有回执行**（ADR-079：`gen_root` 退役）：
 
@@ -8,9 +8,9 @@ use aios_core::RefnoEnum;
 use aios_core::accel_tree::acceleration_tree::RStarBoundingBox;
 use e3d_io::refno::RefNo;
 
-use crate::data_interface::generation_root::refno_from_e3d;
 use crate::fast_model::model_db_adapter::{
-    PUBLICATION_STATEMENT_HARD_CAP, WriteMode, publication_transaction, render_records,
+    PUBLICATION_STATEMENT_HARD_CAP, WriteMode, collect_spatial_index_update,
+    publication_transaction, render_records, render_root_auxiliary_sql,
 };
 use crate::fast_model::model_memory_store::{ProjectionCommit, RootReceipt};
 use crate::fast_model::room_model::MemoryRoomCalculator;
@@ -100,7 +100,7 @@ pub(crate) fn render_root(
     };
     drop(records_probe);
     // 房间关卡（ADR-073 D1 / D2）：算不出来 = 该根死信，同片其余根照常。
-    let room_edges = match rooms {
+    let (room_edges, room_sql) = match rooms {
         Some(calculator) if !records.is_empty() => {
             let calculate_probe = crate::bench_probe::span("init.render.room_calculate");
             let edges = calculator.calculate_for_root(records).map_err(|error| {
@@ -108,37 +108,28 @@ pub(crate) fn render_root(
             })?;
             drop(calculate_probe);
             let _edges_probe = crate::bench_probe::span("init.render.room_edges");
-            body.push_str(&calculator.render_root_room_edges(records, &edges));
-            edges.len()
+            (edges.len(), calculator.render_root_room_edges(records, &edges))
         }
-        _ => 0,
+        _ => (0, String::new()),
     };
-    // `pe_ptset` 行与房间边同一个位置：这一根的几何之后、同一笔（ptset 分表计划 W2，与 `model_db_adapter::persist_group`
-    // 同一条规矩）。初始化前库里没有旧行（重初始化的整库 wipe 把 `pe_ptset` 一起按 Ref0 区间删了），所以不清只写；
-    // 没带点集的提交（盘上没这一格的旧产物）一行不写。
-    let ptset_rows = match commit.point_sets.as_ref() {
-        Some(point_sets) => {
-            body.push_str(&crate::fast_model::ptset_rows::render_rows(receipt.source_sesno, point_sets));
-            point_sets.len()
-        }
-        None => 0,
-    };
+    let aux = render_root_auxiliary_sql(
+        root,
+        Some(receipt.source_sesno),
+        &room_sql,
+        commit.point_sets.as_deref(),
+        None,
+    );
+    body.push_str(&aux.sql);
+    let spatial = collect_spatial_index_update(records);
     let rendered = RenderedRoot {
         root,
         body,
         receipt: receipt.clone(),
         records: records.len(),
         room_edges,
-        ptset_rows,
-        tree_boxes: records
-            .iter()
-            .filter_map(crate::fast_model::aabb_tree::projected_tree_entry)
-            .collect(),
-        refreshed: records
-            .iter()
-            .filter(|record| record.tube.is_none())
-            .map(|record| refno_from_e3d(record.source_refno))
-            .collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
+        ptset_rows: aux.ptset_rows,
+        tree_boxes: spatial.tree_boxes,
+        refreshed: spatial.refreshed,
     };
     let bytes = rendered.estimated_bytes();
     if bytes > cap {
@@ -420,7 +411,7 @@ mod tests {
     /// 只有几何行与 `spatial_epoch`，一个 `LET $mt` 都没有。
     #[test]
     fn a_model_target_never_reaches_the_transaction_text() {
-        use crate::fast_model::e3d_model_service::{ModelFileTarget, ModelTarget};
+        use crate::fast_model::model_types::{ModelFileTarget, ModelTarget};
         let target = ModelTarget {
             project: "AMS".into(),
             design: ModelFileTarget {
@@ -475,7 +466,7 @@ mod tests {
     #[tokio::test]
     async fn the_initial_write_replaces_a_legacy_pointer_row_once_the_entry_clears_the_model_face()
     {
-        use crate::data_interface::dbnum_initialize::clear_model_face_before_initial_on;
+        use crate::runtime_exec::dbnum_initialize::clear_model_face_before_initial_on;
         let slice = render_slice(7997, &[(ROOT, commit(ROOT, 1))], None, default_transaction_cap());
         let sql = slice.transactions[0].sql.clone();
         let uncleared = database("legacy_uncleared").await;
@@ -499,7 +490,7 @@ mod tests {
     /// 写着 `dbnum: 7997`，id 却在 24383 下——按位解码那是 7999 的 Ref0）时，没有任何东西能证明这段
     #[tokio::test]
     async fn the_entry_refuses_an_initial_write_over_a_model_face_it_cannot_clear() {
-        use crate::data_interface::dbnum_initialize::clear_model_face_before_initial_on;
+        use crate::runtime_exec::dbnum_initialize::clear_model_face_before_initial_on;
         let empty = database("model_face_empty").await;
         assert_eq!(clear_model_face_before_initial_on(&empty, 7997).await.unwrap(), 0);
         let db = database("legacy_unscoped").await;
@@ -516,7 +507,7 @@ mod tests {
     /// 复合键，取 `in`），按位解码确认是本库的才进区间：两个 extent 下的行都清掉，管身边按 `dbnum`
     #[tokio::test]
     async fn the_entry_clears_a_model_face_that_no_pe_row_vouches_for() {
-        use crate::data_interface::dbnum_initialize::clear_model_face_before_initial_on;
+        use crate::runtime_exec::dbnum_initialize::clear_model_face_before_initial_on;
         // 24381 / 16189 是 7997 的两个 extent（`refno_route`：低 13 位 0x1F3D）；24384 是 8000 的。
         const MEMBER: RefNo = RefNo::new(24381, 100);
         let db = database("orphan_model_face").await;
@@ -572,7 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_entry_clears_again_when_rows_land_between_the_wipe_and_the_recheck() {
-        use crate::data_interface::dbnum_initialize::{
+        use crate::runtime_exec::dbnum_initialize::{
             ENTRY_CLEAR_PASSES, ROWS_LANDING_DURING_ENTRY_CLEAR, clear_model_face_before_initial_on,
         };
         let landing = |key: &str| {

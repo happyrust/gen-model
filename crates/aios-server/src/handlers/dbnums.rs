@@ -1,18 +1,17 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use aios_core::pdms_types::{RefU64, RefnoEnum};
-use anyhow::Context;
+use aios_core::pdms_types::RefU64;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::increment_host::{
+use aios_database::runtime_exec::increment_host::{
     IncrementHost, InitializationNotReady, ManualEnqueueOptions,
 };
-use aios_database::data_interface::on_demand_model::{
+use aios_database::runtime_exec::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration, UnresolvableRoot,
 };
 use crate::{ApiError, AppState};
@@ -45,15 +44,15 @@ pub async fn dbnum_data_reinitialize(
             "read-through data face has no ingested data to reinitialize",
         ));
     }
-    let mut receipt = state
-        .mgr
-        .enqueue_manual_update_with(
-            &identity.project,
-            Some(&identity.mdb),
-            Some(&[dbnum]),
-            ManualEnqueueOptions { reinitialize: true },
-        )
-        .await;
+    let mut receipt =
+        aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr)
+            .enqueue_manual_update_with(
+                &identity.project,
+                Some(&identity.mdb),
+                Some(&[dbnum]),
+                ManualEnqueueOptions { reinitialize: true },
+            )
+            .await;
     // 与 `/update/execute` 同一条纪律：显式触发要放行本进程的持久积压。
     state.increment.arm_auto_work();
     receipt.project.clone_from(&identity.project);
@@ -72,7 +71,7 @@ pub(crate) fn reinitialize_admits(
     dbnum: u32,
 ) -> bool {
     match db_type {
-        Some(db_type) => aios_database::data_interface::increment_manager::watch_scope_admits(
+        Some(db_type) => aios_database::runtime_exec::increment_manager::watch_scope_admits(
             increment,
             &db_type.trim().to_ascii_uppercase(),
             dbnum,
@@ -86,7 +85,7 @@ pub(crate) async fn registered_db_type(increment: &IncrementHost, dbnum: u32) ->
     if !increment.watch_active() {
         return None;
     }
-    aios_database::data_interface::dbnum_state::read(dbnum)
+    aios_database::store_ops::dbnum_state::read(dbnum)
         .await
         .ok()
         .flatten()
@@ -200,8 +199,8 @@ pub(crate) fn datacenter_deletes_time_bound(
 /// `reason` 查询参数：缺省 / 空串 = 两种都要，别的字串 → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_reason(
     raw: Option<&str>,
-) -> Result<Option<aios_database::data_interface::datacenter_delete_reader::DeleteReason>, ApiError> {
-    use aios_database::data_interface::datacenter_delete_reader::DeleteReason;
+) -> Result<Option<aios_database::fast_model::datacenter_delete_reader::DeleteReason>, ApiError> {
+    use aios_database::fast_model::datacenter_delete_reader::DeleteReason;
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
         Some(raw) => DeleteReason::parse(raw).map(Some).ok_or_else(|| {
@@ -214,8 +213,8 @@ pub(crate) fn datacenter_deletes_reason(
 /// 枚举之一 / `since_sesno` 没带 `dbnum` / `from`、`to` 解不出或 `from >= to` → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_filter(
     req: &DatacenterDeletesReq,
-) -> Result<aios_database::data_interface::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
-    use aios_database::data_interface::datacenter_delete_reader::DeleteRecordFilter;
+) -> Result<aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+    use aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter;
     let mut zone_refnos = Vec::new();
     for raw in req
         .zone_refno
@@ -274,10 +273,10 @@ pub(crate) fn datacenter_deletes_filter(
 pub async fn datacenter_deletes(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeletesReq>,
-) -> Result<Json<aios_database::data_interface::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
+) -> Result<Json<aios_database::fast_model::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_deletes_filter(&req)?;
-    let page = aios_database::data_interface::datacenter_delete_reader::list_delete_records_with(
+    let page = aios_database::fast_model::datacenter_delete_reader::list_delete_records_with(
         &aios_core::SUL_DB,
         &filter,
         &aios_database::fast_model::name_diff_source::configured_name_rules(),
@@ -301,9 +300,9 @@ pub struct DatacenterDeleteTreeReq {
 
 pub(crate) fn datacenter_delete_tree_filter(
     req: &DatacenterDeleteTreeReq,
-) -> Result<aios_database::data_interface::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+) -> Result<aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
     Ok(
-        aios_database::data_interface::datacenter_delete_reader::DeleteRecordFilter {
+        aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter {
             dbnum: req.dbnum,
             reason: datacenter_deletes_reason(req.reason.as_deref())?,
             ..Default::default()
@@ -318,10 +317,10 @@ pub(crate) fn datacenter_delete_tree_filter(
 pub async fn datacenter_delete_tree(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeleteTreeReq>,
-) -> Result<Json<aios_database::data_interface::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
+) -> Result<Json<aios_database::fast_model::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_delete_tree_filter(&req)?;
-    let tree = aios_database::data_interface::datacenter_delete_reader::delete_record_tree_with(
+    let tree = aios_database::fast_model::datacenter_delete_reader::delete_record_tree_with(
         &aios_core::SUL_DB,
         &filter,
         &aios_database::fast_model::name_diff_source::configured_name_rules(),
@@ -475,7 +474,7 @@ pub async fn name_diff(
     let published = match sessions.or(window) {
         Some(_) => None,
         None => {
-            let applied = aios_database::data_interface::dbnum_state::applied_sesno_on(
+            let applied = aios_database::store_ops::dbnum_state::applied_sesno_on(
                 &aios_core::SUL_DB,
                 dbnum,
             )
@@ -488,7 +487,7 @@ pub async fn name_diff(
                     format!("dbnum {dbnum} 还没有入库（应用水位为 0）：缺省入口没有目标会话"),
                 )
             })?;
-            let ledger = aios_database::data_interface::name_keyed_ledger::read_published_ledger(
+            let ledger = aios_database::fast_model::name_keyed_ledger::read_published_ledger(
                 &aios_core::SUL_DB,
                 dbnum,
             )
@@ -525,7 +524,7 @@ pub async fn name_diff(
 }
 
 pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::fast_model::name_diff_source::NameDiffReport) {
-    use aios_database::data_interface::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
+    use aios_database::fast_model::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
     let mut names = aios_database::fast_model::name_diff_source::names_to_check_elsewhere(report);
     if names.is_empty() {
         return;
@@ -562,78 +561,15 @@ pub async fn dbnums(
             .get()
             .await
             .map_err(ApiError::from_domain)?;
-        let (skeleton, mut dbnums) = tokio::task::spawn_blocking(move || {
-            let skeleton = service.metadata()?;
-            let mut dbnums = skeleton_dbnums_with_sizes(skeleton.databases(), |database| {
-                skeleton.file_size_of(database.dbnum)
-            });
-            annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
-            Ok::<_, anyhow::Error>((skeleton, dbnums))
-        })
+        let body = aios_database::runtime_exec::runtime_status::collect_bootstrap_dbnums(
+            &state.mgr,
+            service,
+            &identity.project,
+            &identity.mdb,
+        )
         .await
-        .map_err(|error| {
-            ApiError::from_domain(anyhow::anyhow!("skeleton dbnums task failed: {error}"))
-        })?
         .map_err(ApiError::from_domain)?;
-        // 这一份不带身份参数：**不扫项目目录、不碰源文件**，所以付不起整项目扫描的代价。
-        // 但队列面板拿的正是它（1–5 秒一拍），而库行三枚按钮据 `initialized` 判灰——少了
-        // 两枚水位与模型判决本来就不在目录里（`dbnum_watermark` 一张小表 + 进程内根账本，
-        let mut warnings = skeleton.problems().to_vec();
-        // 读透形态没有这张水位表可读（带身份的请求在读透下也只回冷骨架，见下一个分支）：不白读
-        // `SUL_DB`，也不让每一拍多一条「读不到」的 warning；库行按钮按旧样判灰。
-        if !aios_database::options::data_face().is_read_through() {
-            match aios_database::data_interface::dbnum_consistency::observations_for_all(
-                &aios_core::SUL_DB,
-                &dbnums
-                    .iter()
-                    .filter(|row| {
-                        row.get("db_type")
-                            .and_then(Value::as_str)
-                            .is_some_and(|db_type| db_type.eq_ignore_ascii_case("DESI"))
-                    })
-                    .filter_map(|row| row.get("dbnum").and_then(Value::as_u64))
-                    .filter_map(|dbnum| u32::try_from(dbnum).ok())
-                    .collect(),
-            )
-            .await
-            {
-                Ok(observations) => annotate_skeleton_status(&mut dbnums, &observations),
-                // 取不到不是「未初始化」：水位表读失败与「这个库没水位」在界面上是两句相反的
-                Err(error) => warnings.push(format!(
-                    "读不到两枚水位与模型判决（库一致性读取失败），本次不报库状态\
-                     ——这是取数失败，不是「未初始化」: {error:#}"
-                )),
-            }
-        }
-        // 「是否被排除」及原因（2026-11-11）：与带身份的形态同一个谓词、同一套代号
-        if aios_database::options::data_face().is_read_through() {
-            annotate_exclusion(&mut dbnums, |_, _| None);
-        } else {
-            match state.mgr.update_scope(Some(&identity.mdb)).await {
-                Ok(scope) => annotate_exclusion(&mut dbnums, |db_type, dbnum| {
-                    state
-                        .mgr
-                        .exclusion(&scope, &identity.project, db_type, dbnum)
-                }),
-                // 解不出范围不是「没被排除」：这一格缺席，另记一句让面板把这次降级说出来。
-                Err(error) => warnings.push(format!(
-                    "解不出本期执行范围，本次不报 excluded——这是取数失败，不是「没被排除」: {error:#}"
-                )),
-            }
-        }
-        annotate_model_source(&mut dbnums, aios_database::options::data_face(), |dbnum| {
-            state
-                .increment
-                .tasks()
-                .has_running_data_batch_for(dbnum)
-        });
-        return Ok(Json(json!({
-            "dbnums": dbnums,
-            "warnings": warnings,
-            "data_face": aios_database::options::data_face().as_str(),
-            "snapshot_epoch": skeleton.epoch(),
-            "summary": true,
-        })));
+        return Ok(Json(body));
     }
     if aios_database::options::data_face().is_read_through() {
         let service = state
@@ -641,407 +577,28 @@ pub async fn dbnums(
             .get()
             .await
             .map_err(ApiError::from_domain)?;
-        let (skeleton, dbnums) = tokio::task::spawn_blocking(move || {
-            let skeleton = service.metadata()?;
-            let mut dbnums = Vec::new();
-            append_cold_read_through_dbnums_with_sizes(
-                &mut dbnums,
-                skeleton.databases(),
-                |database| skeleton.file_size_of(database.dbnum),
-            );
-            annotate_ref0s(&mut dbnums, |dbnum| skeleton.ref0s_of(dbnum));
-            Ok::<_, anyhow::Error>((skeleton, dbnums))
-        })
-        .await
-        .map_err(|error| {
-            ApiError::from_domain(anyhow::anyhow!(
-                "cold read-through dbnums task failed: {error}"
-            ))
-        })?
-        .map_err(ApiError::from_domain)?;
-        return Ok(Json(json!({
-            "dbnums": dbnums,
-            "warnings": skeleton.problems(),
-            "data_face": aios_database::options::data_face().as_str(),
-            "snapshot_epoch": skeleton.epoch(),
-        })));
-    }
-    let report = state
-        .mgr
-        .dbnum_statuses(&identity.project, Some(&identity.mdb))
-        .await
-        .map_err(ApiError::from_domain)?;
-    let mut dbnums = serde_json::to_value(&report.dbnums)
-        .map_err(|error| ApiError::from_domain(error.into()))?;
-    let mut cache_meta = std::collections::HashMap::<i64, (u64, u64)>::new();
-    // CATA 依赖行（plan 2026-09-06 §3 D6/D7）：这个目录库有多少行是按 DESI 依赖入库的、按哪一版文件渲的。
-    let mut dependency_meta = std::collections::HashMap::<i64, (u64, u64)>::new();
-    if let Ok(mut response) = aios_core::SUL_DB
-        .query(
-            "SELECT dbnum, count() AS cached_pe_rows FROM pe WHERE !deleted GROUP BY dbnum;\n\
-             SELECT dbnum, cache_epoch FROM read_through_cache;\n\
-             SELECT dbnum, sesno, rows FROM cata_dependency_state;",
+        let body = aios_database::runtime_exec::runtime_status::collect_cold_read_through_dbnums(
+            service,
         )
         .await
-        .and_then(|response| response.check())
-    {
-        let states: Vec<Value> = response.take(2).unwrap_or_default();
-        for row in states {
-            if let Some(dbnum) = row.get("dbnum").and_then(Value::as_i64) {
-                dependency_meta.insert(
-                    dbnum,
-                    (
-                        row.get("sesno").and_then(Value::as_u64).unwrap_or_default(),
-                        row.get("rows").and_then(Value::as_u64).unwrap_or_default(),
-                    ),
-                );
-            }
-        }
-        let counts: Vec<Value> = response.take(0).unwrap_or_default();
-        for row in counts {
-            if let (Some(dbnum), Some(count)) = (
-                row.get("dbnum").and_then(Value::as_i64),
-                row.get("cached_pe_rows").and_then(Value::as_u64),
-            ) {
-                cache_meta.entry(dbnum).or_default().1 = count;
-            }
-        }
-        let epochs: Vec<Value> = response.take(1).unwrap_or_default();
-        for row in epochs {
-            if let (Some(dbnum), Some(epoch)) = (
-                row.get("dbnum").and_then(Value::as_i64),
-                row.get("cache_epoch").and_then(Value::as_u64),
-            ) {
-                cache_meta.entry(dbnum).or_default().0 = epoch;
-            }
-        }
+        .map_err(ApiError::from_domain)?;
+        return Ok(Json(body));
     }
-    if let Some(rows) = dbnums.as_array_mut() {
-        for row in rows.iter_mut() {
-            let Some(object) = row.as_object_mut() else {
-                continue;
-            };
-            let dbnum = object
-                .get("dbnum")
-                .and_then(Value::as_i64)
-                .unwrap_or_default();
-            let (epoch, count) = cache_meta.get(&dbnum).copied().unwrap_or_default();
-            object.insert("cache_epoch".into(), json!(epoch));
-            object.insert("cached_pe_rows".into(), json!(count));
-            let awaiting = awaiting_manual_initialization_of(
-                object,
-                aios_database::options::auto_initialize_new_dbnums(),
-            );
-            object.insert("awaiting_manual_initialization".into(), json!(awaiting));
-            // 目录库才有这两格；没有依赖行的库整格不写（写 0 读起来像「一个依赖都没有」，那是另一句话）。
-            if let Some((sesno, dependency_rows)) = dependency_meta.get(&dbnum).copied() {
-                object.insert("dependency_rows".into(), json!(dependency_rows));
-                object.insert("dependency_sesno".into(), json!(sesno));
-            }
-        }
-        annotate_model_source(rows, aios_database::options::data_face(), |dbnum| {
-            state
-                .increment
-                .tasks()
-                .has_running_data_batch_for(dbnum)
-        });
-        // 摄入形态下骨架不一定预热过；有就给 `ref0s`，没有就不写这一格（不写空数组
-        if let Some(skeleton) =
-            aios_database::data_interface::mdb_memory_store::get(&identity.project, &identity.mdb)
-        {
-            annotate_ref0s(rows, |dbnum| skeleton.ref0s_of(dbnum));
-        }
-    }
-    Ok(Json(json!({
-        "dbnums": dbnums,
-        "warnings": report.warnings,
-        // 数据面形态（与 `/health.data_face` 同源）。读透下每行的 `applied_sesno` 恒 0、
-        // `initialization_required` 不表示「要导入」——客户端要先看这一格再解释那两列。
-        "data_face": aios_database::options::data_face().as_str(),
-    })))
+    let body = aios_database::runtime_exec::runtime_status::collect_full_dbnums(
+        &state.mgr,
+        &identity.project,
+        &identity.mdb,
+    )
+    .await
+    .map_err(ApiError::from_domain)?;
+    Ok(Json(body))
 }
 
 #[cfg(test)]
-pub(crate) fn append_cold_read_through_dbnums(
-    rows: &mut Vec<Value>,
-    databases: &[aios_database::data_interface::direct_tree::TreeDatabase],
-) {
-    append_cold_read_through_dbnums_with_sizes(rows, databases, |database| {
-        std::fs::metadata(&database.file)
-            .map(|metadata| metadata.len())
-            .ok()
-    });
-}
-
-pub(crate) fn append_cold_read_through_dbnums_with_sizes(
-    rows: &mut Vec<Value>,
-    databases: &[aios_database::data_interface::direct_tree::TreeDatabase],
-    file_size_of: impl Fn(&aios_database::data_interface::direct_tree::TreeDatabase) -> Option<u64> + Sync,
-) {
-    use rayon::prelude::*;
-
-    let mut present = rows
-        .iter()
-        .filter_map(|row| row.get("dbnum").and_then(Value::as_u64))
-        .collect::<std::collections::HashSet<_>>();
-    let missing: Vec<&aios_database::data_interface::direct_tree::TreeDatabase> = databases
-        .iter()
-        .filter(|database| present.insert(u64::from(database.dbnum)))
-        .collect();
-    let cold_rows: Vec<Value> = missing
-        .par_iter()
-        .map(|database| {
-            let cold_state = aios_database::data_interface::dbnum_state::DbnumState {
-                dbnum: database.dbnum,
-                ..Default::default()
-            };
-            let model = aios_database::data_interface::dbnum_consistency::verdict(
-                &cold_state,
-                &aios_database::data_interface::dbnum_consistency::RootCensus::default(),
-                aios_database::options::DataFace::ReadThrough,
-            )
-            .columns();
-            let file_size = file_size_of(database).unwrap_or_else(|| {
-                std::fs::metadata(&database.file)
-                    .map(|metadata| metadata.len())
-                    .unwrap_or_default()
-            });
-            json!({
-                "dbnum": database.dbnum,
-                "db_type": database.db_type,
-                "file_name": database.file.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
-                "file_path": database.file.display().to_string(),
-                "file_size": file_size,
-                "file_latest_sesno": database.sesno,
-                "applied_sesno": 0,
-                "initialized": false,
-                "blocked": false,
-                // 读透形态不做增量摄入，没有「排除」可言（引导形状在这一档同样恒为 false）。
-                "excluded": false,
-                "excluded_reason": Value::Null,
-                "excluded_detail": Value::Null,
-                "not_in_project": false,
-                "model_sesno": model.model_sesno,
-                "model_sesno_time": model.model_sesno_time,
-                "model_verdict": model.model_verdict,
-                "model_verdict_reason": model.model_verdict_reason,
-                "model_caught_up_roots": model.model_caught_up_roots,
-                "model_chasing_roots": model.model_chasing_roots,
-                "model_dead_roots": model.model_dead_roots,
-                "model_lazy_roots": model.model_lazy_roots,
-                "cache_epoch": 0,
-                "cached_pe_rows": 0,
-                // 冷行 = 读透形态从未摄入的库：模型只在进程内投影里。
-                "model_source": aios_database::data_interface::model_read_route::ModelReadSource::Memory.as_str(),
-                "model_source_reason": aios_database::data_interface::model_read_route::MemoryReason::ReadThrough.as_str()
-            })
-        })
-        .collect();
-    rows.extend(cold_rows);
-    rows.sort_by_key(|row| row.get("dbnum").and_then(Value::as_u64).unwrap_or_default());
-}
-
-#[cfg(test)]
-pub(crate) fn skeleton_dbnums(databases: &[aios_database::data_interface::direct_tree::TreeDatabase]) -> Vec<Value> {
-    skeleton_dbnums_with_sizes(databases, |database| {
-        std::fs::metadata(&database.file)
-            .map(|metadata| metadata.len())
-            .ok()
-    })
-}
-
-pub(crate) fn skeleton_dbnums_with_sizes(
-    databases: &[aios_database::data_interface::direct_tree::TreeDatabase],
-    file_size_of: impl Fn(&aios_database::data_interface::direct_tree::TreeDatabase) -> Option<u64> + Sync,
-) -> Vec<Value> {
-    use rayon::prelude::*;
-
-    let mut rows = databases
-        .par_iter()
-        .map(|database| {
-            let file_size = file_size_of(database).unwrap_or_else(|| {
-                std::fs::metadata(&database.file)
-                    .map(|metadata| metadata.len())
-                    .unwrap_or_default()
-            });
-            json!({
-                "dbnum": database.dbnum,
-                "db_type": database.db_type,
-                "file_name": database.file.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
-                "file_path": database.file.display().to_string(),
-                "file_size": file_size,
-                "file_latest_sesno": database.sesno,
-                "not_in_project": false,
-            })
-        })
-        .collect::<Vec<_>>();
-    rows.sort_by_key(|row| row.get("dbnum").and_then(Value::as_u64).unwrap_or_default());
-    rows
-}
-
-/// 给 `/dbnums` 的每一行写 `model_source` / `model_source_reason`（plan 2026-09-06 §8 R1）：
-/// 这个库的模型现在该从哪儿读。判据只有 `model_read_route::route` 一处，这里只是把行上已有的
-pub(crate) fn annotate_model_source(
-    rows: &mut [Value],
-    data_face: aios_database::options::DataFace,
-    publishing: impl Fn(u32) -> bool,
-) {
-    for row in rows.iter_mut() {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let Some(dbnum) = object
-            .get("dbnum")
-            .and_then(Value::as_u64)
-            .and_then(|dbnum| u32::try_from(dbnum).ok())
-        else {
-            continue;
-        };
-        let watermark = |key: &str| {
-            object
-                .get(key)
-                .and_then(Value::as_i64)
-                .and_then(|value| i32::try_from(value).ok())
-        };
-        let applied = watermark("applied_sesno").unwrap_or_default();
-        let model = watermark("model_sesno");
-        let route = aios_database::data_interface::model_read_route::route_with_optional_model_watermark(
-            dbnum,
-            data_face,
-            applied,
-            model,
-            publishing(dbnum),
-        );
-        object.insert("model_source".into(), json!(route.source.as_str()));
-        object.insert(
-            "model_source_reason".into(),
-            json!(route.reason.map(|reason| reason.as_str())),
-        );
-    }
-}
-
-/// 给 `/dbnums` 的每一行写 `ref0s`（该库拥有的全部 Ref0，升序）。
-/// 浏览器端只有 refno，而 refno 的前半段是 Ref0 不是库号；它的缓存与可见性却按库号
-/// 分桶，此前靠旧后端一份 `db_meta_info.json` 才拼得出 `ref0 → dbnum`。这张表服务端
-/// 骨架本来就有（`MdbMemoryStore::affiliations`），随 `/dbnums` 一起给，前端就不必再
-pub(crate) fn annotate_ref0s(rows: &mut [Value], ref0s_of: impl Fn(u32) -> Vec<u32>) {
-    for row in rows.iter_mut() {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let Some(dbnum) = object
-            .get("dbnum")
-            .and_then(Value::as_u64)
-            .and_then(|dbnum| u32::try_from(dbnum).ok())
-        else {
-            continue;
-        };
-        object.insert("ref0s".into(), json!(ref0s_of(dbnum)));
-    }
-}
-
-/// 给引导形状补上队列面板判灰用的那几格：`initialized` / `applied_sesno` 与模型判决那一组。
-/// 不带身份参数的 `/dbnums` 是启动序列要的那一份：只把「有哪几个库」说出来
-/// （`skeleton_dbnums_are_sufficient_for_startup_identity`）。队列面板拿的也是这一份
-/// ——它按 1–5 秒一拍，付不起整项目扫描的代价——而库行那两枚破坏性按钮据 `initialized`
-/// 判灰（`task_queue::model_rebuild` / `model_cleanup` 的 `NeedsInit` 档）：缺了这一格，
-/// 「重算模型（整库）」「清理模型（整库）」永远按不下去。水位与判决本来就不在项目目录里
-/// （`dbnum_watermark` 一张小表 + 进程内根账本），所以在这里补齐，代价与骨架同量级。
-/// **不补的**：`blocked` / `anomaly` 要扫源文件、拿登记身份对现场文件才答得出来，留着缺席
-pub(crate) fn annotate_skeleton_status(
-    rows: &mut [Value],
-    observations: &std::collections::BTreeMap<
-        u32,
-        aios_database::data_interface::dbnum_consistency::ConsistencyObservation,
-    >,
-) {
-    for row in rows.iter_mut() {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let Some(dbnum) = object
-            .get("dbnum")
-            .and_then(Value::as_u64)
-            .and_then(|dbnum| u32::try_from(dbnum).ok())
-        else {
-            continue;
-        };
-        let Some(observation) = observations.get(&dbnum) else {
-            continue;
-        };
-        object.insert("applied_sesno".into(), json!(observation.applied_sesno));
-        object.insert("initialized".into(), json!(observation.initialized));
-        let model = observation.verdict.columns();
-        object.insert("model_sesno".into(), json!(model.model_sesno));
-        object.insert("model_sesno_time".into(), json!(model.model_sesno_time));
-        object.insert("model_caught_up_at".into(), json!(model.model_caught_up_at));
-        object.insert("model_verdict".into(), json!(model.model_verdict));
-        object.insert(
-            "model_verdict_reason".into(),
-            json!(model.model_verdict_reason),
-        );
-        object.insert(
-            "model_caught_up_roots".into(),
-            json!(model.model_caught_up_roots),
-        );
-        object.insert(
-            "model_chasing_roots".into(),
-            json!(model.model_chasing_roots),
-        );
-        object.insert("model_dead_roots".into(), json!(model.model_dead_roots));
-        object.insert("model_lazy_roots".into(), json!(model.model_lazy_roots));
-    }
-}
-
-/// `/dbnums` 逐行的「等待手动初始化」：与自动发现同一道准入门（Meta 库从不等，ADR-107）；
-/// 被排除的、项目目录里没有文件的库不算等。
-pub(crate) fn awaiting_manual_initialization_of(
-    row: &serde_json::Map<String, Value>,
-    auto_initialize_new_dbnums: bool,
-) -> bool {
-    !aios_database::data_interface::increment_manager::automatic_discovery_admits(
-        row.get("db_type").and_then(Value::as_str).unwrap_or_default(),
-        row.get("initialized").and_then(Value::as_bool) != Some(false),
-        auto_initialize_new_dbnums,
-        false,
-    ) && row.get("excluded").and_then(Value::as_bool) != Some(true)
-        && row.get("not_in_project").and_then(Value::as_bool) != Some(true)
-}
-
-/// 给引导形状的每一行写 `excluded` / `excluded_reason` / `excluded_detail`（2026-11-11，spec §4.7）。
-pub(crate) fn annotate_exclusion(
-    rows: &mut [Value],
-    exclusion_of: impl Fn(&str, u32) -> Option<aios_database::data_interface::manual_update::Exclusion>,
-) {
-    for row in rows.iter_mut() {
-        let Some(object) = row.as_object_mut() else {
-            continue;
-        };
-        let Some(dbnum) = object
-            .get("dbnum")
-            .and_then(Value::as_u64)
-            .and_then(|dbnum| u32::try_from(dbnum).ok())
-        else {
-            continue;
-        };
-        let exclusion = exclusion_of(
-            object
-                .get("db_type")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            dbnum,
-        );
-        object.insert("excluded".into(), json!(exclusion.is_some()));
-        object.insert(
-            "excluded_reason".into(),
-            json!(exclusion.as_ref().map(|exclusion| exclusion.reason)),
-        );
-        object.insert(
-            "excluded_detail".into(),
-            json!(exclusion.map(|exclusion| exclusion.detail)),
-        );
-    }
-}
+pub(crate) use aios_database::runtime_exec::runtime_status::{
+    annotate_exclusion, annotate_model_source, annotate_ref0s, annotate_skeleton_status,
+    append_cold_read_through_dbnums, awaiting_manual_initialization_of, skeleton_dbnums,
+};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct FastDeleteDbnumReq {
@@ -1080,7 +637,7 @@ pub(crate) fn ensure_model_face_idle(increment: &IncrementHost, dbnum: u32) -> R
             row.state, row.task_id
         )));
     }
-    if let Some(receipt) = aios_database::data_interface::model_rebuild::active_for_dbnum(dbnum) {
+    if let Some(receipt) = aios_database::runtime_exec::model_rebuild::active_for_dbnum(dbnum) {
         return Err(ApiError::conflict(format!(
             "dbnum {dbnum} 有整库重建在飞（task_id={}），稍后再清理模型",
             receipt.task_id
@@ -1142,12 +699,12 @@ pub async fn dbnum_model_delete(
     ensure_model_face_idle(&state.increment, dbnum)?;
     // 「一并删除网格文件」那一格只是一个开关：收键 / 删行 / 删几何的先后都在 `wipe_dbnum_model_face`
     // 里（生成锁之内收、行删完再清；spec §4.5.1D），handler 自己不收键、不删文件。
-    let geometry = aios_database::data_interface::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
-    let result = aios_database::data_interface::fast_delete::wipe_dbnum_model_face(dbnum, geometry)
+    let geometry = aios_database::runtime_exec::mesh_purge::ClearGeometry::from_flag(query.purge_meshes);
+    let result = aios_database::runtime_exec::fast_delete::wipe_dbnum_model_face(dbnum, geometry)
         .await
         .map_err(|error| {
             if error
-                .downcast_ref::<aios_database::data_interface::fast_delete::ModelFaceGenerationBusy>()
+                .downcast_ref::<aios_database::runtime_exec::fast_delete::ModelFaceGenerationBusy>()
                 .is_some()
             {
                 ApiError::conflict(error.to_string())
@@ -1201,7 +758,7 @@ pub async fn dbnum_fast_delete(
 
     ensure_dbnum_mutation_idle(&state.increment, dbnum)?;
 
-    let result = aios_database::data_interface::fast_delete::delete_dbnum_fast(dbnum)
+    let result = aios_database::runtime_exec::fast_delete::delete_dbnum_fast(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
     serde_json::to_value(&result)
@@ -1217,7 +774,7 @@ pub async fn dbnum_prune_above_preview(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &query.identity)?;
     let preview =
-        aios_database::data_interface::fast_delete::preview_prune_above_watermark(dbnum, watermark)
+        aios_database::runtime_exec::fast_delete::preview_prune_above_watermark(dbnum, watermark)
             .await
             .map_err(ApiError::from_domain)?;
     serde_json::to_value(preview)
@@ -1243,7 +800,7 @@ pub async fn queue_snapshot(State(state): State<AppState>) -> Json<serde_json::V
         // 去哪儿取那个库的失败原因，都在这里——否则读队列的人得自己再取一趟
         "blockers": initialization.blocked_by,
         "shadowed": initialization.shadowed,
-        "node_generate_ingest": aios_database::data_interface::node_generate_ingest::queue_block(&state.increment),
+        "node_generate_ingest": aios_database::runtime_exec::node_generate_ingest::queue_block(&state.increment),
     }))
 }
 
@@ -1290,17 +847,17 @@ pub async fn search(
     Query(request): Query<SearchReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let source = aios_database::data_interface::db_tree::TreeSource::parse(request.source.as_deref())
+    let source = aios_database::runtime_exec::db_tree::TreeSource::parse(request.source.as_deref())
         .map_err(ApiError::bad_request)?;
     if request.query.trim().is_empty() {
         return Err(ApiError::bad_request("query 不能为空"));
     }
     let limit = request.limit.unwrap_or(100).clamp(1, 500);
     let cursor = request.cursor.unwrap_or(0);
-    if source == aios_database::data_interface::db_tree::TreeSource::Db {
-        aios_database::data_interface::db_tree::ensure_db_tree_available()
+    if source == aios_database::runtime_exec::db_tree::TreeSource::Db {
+        aios_database::runtime_exec::db_tree::ensure_db_tree_available()
             .map_err(|error| ApiError::from_domain(error.into()))?;
-        let (hits, total, truncated) = aios_database::data_interface::db_tree::db_search_names_on(
+        let (hits, total, truncated) = aios_database::runtime_exec::db_tree::db_search_names_on(
             &aios_core::SUL_DB,
             &request.query,
             limit,
@@ -1420,39 +977,13 @@ pub(crate) fn requested_generation_roots(
     }
 }
 
-/// 一页平铺记录：整批 `total`、这一页 `items`、下一页游标、整批逐根条数（每页都带，
-pub(crate) struct RecordsPage<T> {
-    pub items: Vec<T>,
-    pub total: usize,
-    pub next_cursor: Option<usize>,
-    pub per_root_total: Vec<(String, usize)>,
-}
-
-/// 逐根记录按请求里根的顺序平铺；`cursor` 是平铺列表的下标（跨根连续），`limit` 是总条数。
-pub(crate) fn page_records_across_roots<T>(
-    per_root: Vec<(String, Vec<T>)>,
-    cursor: usize,
-    limit: usize,
-) -> RecordsPage<T> {
-    let per_root_total = per_root
-        .iter()
-        .map(|(root, records)| (root.clone(), records.len()))
-        .collect::<Vec<_>>();
-    let total = per_root_total.iter().map(|(_, count)| count).sum::<usize>();
-    let items = per_root
-        .into_iter()
-        .flat_map(|(_, records)| records)
-        .skip(cursor)
-        .take(limit)
-        .collect::<Vec<T>>();
-    let next = cursor.saturating_add(items.len());
-    RecordsPage {
-        items,
-        total,
-        next_cursor: (next < total).then_some(next),
-        per_root_total,
-    }
-}
+use aios_database::runtime_exec::model_records::{CollectedRecords, collect_model_records};
+pub(crate) use aios_database::runtime_exec::model_records::page_records_across_roots;
+#[cfg(test)]
+pub(crate) use aios_database::runtime_exec::model_records::{
+    GroupRecordsFetch, RecordRead, expand_requested_roots, group_records_body,
+    group_records_route, records_source_label,
+};
 
 /// `/model/records` 响应上的 `Server-Timing` 头（A6，2026-11-10；spec §4.5.2）：`read` = 取记录那一段（读库或读投影，
 /// （含在 `read` 里）。分组请求逐库取数、不报这一格（`reads` 传 `None`）。
@@ -1495,7 +1026,7 @@ pub async fn model_records(
     let parsed_roots = roots
         .iter()
         .map(|root| {
-            aios_database::fast_model::e3d_model_service::parse_refno(root)
+            aios_database::fast_model::model_types::parse_refno(root)
                 .map_err(|error| ApiError::bad_request(format!("{error:#}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -1519,28 +1050,10 @@ pub async fn model_records(
                 });
         }
     }
-    // 取数源按**根所属的库**选（plan 2026-09-06 §8 R3/R4），不按进程介质：库在 rocksdb 里
-    // 准备好了就读库，没准备好就读进程内投影。一批根必须同库，所以一个响应仍只有一个源；
-    let mut dbnum: Option<u32> = None;
-    for root in &roots {
-        let root_dbnum = aios_database::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
-            std::slice::from_ref(root),
-        )
+    let dbnum = aios_database::runtime_exec::model_records::resolve_shared_dbnum(&roots)
         .await
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-        match dbnum {
-            None => dbnum = Some(root_dbnum),
-            Some(first) if first != root_dbnum => {
-                return Err(ApiError::bad_request(format!(
-                    "generation_roots must belong to one dbnum: {} is in dbnum {first} but {root} is in dbnum {root_dbnum}",
-                    roots[0]
-                )));
-            }
-            Some(_) => {}
-        }
-    }
-    let dbnum = dbnum.expect("requested_generation_roots guarantees at least one root");
-    let route = aios_database::data_interface::model_read_route::route_for(dbnum)
+    let route = aios_database::model_domain::model_read_route::route_for(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
     let read_started = std::time::Instant::now();
@@ -1558,14 +1071,15 @@ pub async fn model_records(
         // 单根显示按页读：每一页只向后多读一页，不再为了切出第 N 页把整根重读一遍。
         if batch { None } else { Some((cursor, limit)) },
     )
-    .await?;
+    .await
+    .map_err(ApiError::from_domain)?;
     let read = read_started.elapsed();
     let page = match ready_page {
         Some(page) => page,
         None => page_records_across_roots(per_root, cursor, limit),
     };
     let snapshot =
-        aios_database::data_interface::mdb_memory_store::get(&state.identity.project, &state.identity.mdb);
+        aios_database::e3d_direct::mdb_memory_store::get(&state.identity.project, &state.identity.mdb);
     let session_vector = snapshot
         .as_ref()
         .map(|snapshot| snapshot.session_fingerprint())
@@ -1612,312 +1126,6 @@ pub async fn model_records(
     ))
 }
 
-/// `/model/records` 一批同库根的取数结果（[`collect_model_records`]）。
-pub(crate) struct CollectedRecords {
-    per_root: Vec<(
-        String,
-        Vec<aios_database::fast_model::model_record_reader::ModelRecord>,
-    )>,
-    /// 单根按页读取时，行已经按 cursor/limit 切好。`None` 表示 `per_root` 是全量。
-    ready_page: Option<RecordsPage<aios_database::fast_model::model_record_reader::ModelRecord>>,
-    durable_fallback_roots: Vec<String>,
-    incomplete_roots: Vec<String>,
-    source: &'static str,
-    /// 这批读库走的是哪条连接、等读连接等了多久（`Server-Timing` 的 `conn` 那一格）。
-    db_reads: aios_database::fast_model::model_read_pool::ReadTally,
-}
-
-/// 按 `route` 取一批同属 `route.dbnum` 的根的记录：每个请求根先按祖先展成要读的生成根、逐根读出，
-/// 并给出这批的来源标签与没发布完的根。单根 / 多根批量请求整批走一次，分组请求按成员所属的库每库一次。
-pub(crate) async fn collect_model_records(
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
-    roots: &[String],
-    parsed_roots: &[e3d_io::refno::RefNo],
-    page: Option<(usize, usize)>,
-) -> Result<CollectedRecords, ApiError> {
-    let dbnum = route.dbnum;
-    let store = aios_database::fast_model::model_memory_store::ModelMemoryStore::global();
-    let scope = aios_database::fast_model::model_memory_store::ProjectionScope::Current;
-    // 请求里的根按**祖先**理解（ADR-086 D1），与库路由 `durable_scope_reads` 的 `anc CONTAINS` 同口径。库路由天然如此；
-    // 内存投影路由分三种：节点自己有回执 → 精确根；节点在根之上（ZONE / SITE）→ 展成名下盖过章的生成根逐根取；
-    let (expanded_roots, durable_fallback_roots) = expand_requested_roots(
-        route,
-        roots,
-        parsed_roots,
-        |root| store.receipt(scope, root).is_some(),
-        |root| store.receipt_roots_under(scope, root),
-        |root| store.receipt_root_above(scope, root),
-    );
-    let mut memory_overlay_used = false;
-    let mut db_reads = aios_database::fast_model::model_read_pool::ReadTally::default();
-    let mut per_root: Vec<(
-        String,
-        Vec<aios_database::fast_model::model_record_reader::ModelRecord>,
-    )> = Vec::with_capacity(roots.len());
-    let mut page_skip = 0usize;
-    let mut page_room = 0usize;
-    let mut page_rows = Vec::new();
-    let mut page_accounted = 0usize;
-    let mut page_more = false;
-    if let Some((skip, limit)) = page {
-        page_skip = skip;
-        page_room = limit;
-    }
-    let paging = page.is_some();
-    for (name, pieces) in &expanded_roots {
-        if paging && page_room == 0 {
-            page_more = true;
-            break;
-        }
-        let mut records = Vec::new();
-        for piece in pieces {
-            if paging && page_room == 0 {
-                page_more = true;
-                break;
-            }
-            // Durable reads never hydrate kv-mem.  A resident receipt is a complete
-            // newer root snapshot and shadows the RocksDB root; cold roots continue
-            // to be served directly by RocksDB.
-            if let Some(root) = piece.projection_root() {
-                memory_overlay_used |= store.receipt(scope, root).is_some();
-            }
-            if paging {
-                let (window, read) = load_model_record_window(piece, page_skip, page_room).await?;
-                db_reads.add(read);
-                page_accounted += window.skip_consumed + window.rows.len();
-                page_skip = page_skip.saturating_sub(window.skip_consumed);
-                page_room = page_room.saturating_sub(window.rows.len());
-                let more = window.more;
-                page_rows.extend(window.rows);
-                if more {
-                    page_more = true;
-                    break;
-                }
-                continue;
-            }
-            // 每条记录 = `GeomInstQuery` 原形 + 隐式管身才有的 `tube{ordinal, from, to}`（spec §4.5，方案 B T2）：
-            match piece {
-                RecordRead::UnderNode { root, node } => records.extend(
-                    aios_database::fast_model::model_record_reader::overlay_records_under_node(
-                        store, *root, *node,
-                    )
-                    .map_err(ApiError::from_domain)?,
-                ),
-                RecordRead::Root(root) => {
-                    let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-                    // 冷读优先走只读连接池；池子没开、借不到、读失败都退回共享连接（`model_read_pool`）。
-                    let (rows, read) =
-                        aios_database::fast_model::model_read_pool::model_records_of_root(refno)
-                            .await
-                            .map_err(ApiError::from_domain)?;
-                    db_reads.add(read);
-                    records.extend(rows);
-                }
-                RecordRead::DurableOutside { node, shadowed } => {
-                    let refno = RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1));
-                    let shadowed = aios_database::fast_model::model_record_reader::ShadowedRoots::new(
-                        shadowed.iter().copied(),
-                    );
-                    let (rows, read) =
-                        aios_database::fast_model::model_read_pool::model_records_outside(refno, &shadowed)
-                            .await
-                            .map_err(ApiError::from_domain)?;
-                    db_reads.add(read);
-                    records.extend(rows);
-                }
-            }
-        }
-        per_root.push((name.clone(), records));
-        if page_more {
-            break;
-        }
-    }
-    let returned = page_rows.len();
-    let ready_page = page.map(|(cursor, _limit)| RecordsPage {
-        items: page_rows,
-        total: if page_more {
-            page_accounted + 1
-        } else {
-            page_accounted
-        },
-        next_cursor: page_more.then_some(cursor + returned),
-        per_root_total: Vec::new(),
-    });
-    let source = records_source_label(route, memory_overlay_used, &durable_fallback_roots);
-    let incomplete_roots = if route.is_database()
-        || !aios_database::data_interface::model_read_route::publication_policy(true).uses_process_store()
-    {
-        Vec::new()
-    } else {
-        let room_required = aios_database::options::room_membership();
-        let room_generation =
-            aios_database::fast_model::room_edge_recompute::required_room_generation()
-            .ok()
-            .flatten();
-        // 按展开后的生成根逐根对账：祖先 / 叶子请求下报的是**哪一根**没发布完，不是请求的节点本身。
-        expanded_roots
-            .iter()
-            .flat_map(|(_, pieces)| pieces.iter().filter_map(RecordRead::projection_root))
-            .filter_map(|root| {
-                let receipt = store.receipt(scope, root)?;
-                let complete = (!room_required || room_generation.is_some())
-                    && store.publication_ack(scope, root).is_some_and(|ack| {
-                        ack.dbnum == dbnum
-                            && ack.source_sesno >= receipt.source_sesno
-                            && ack.geometry_count == receipt.geometry_count
-                            && ack.room_membership == room_required
-                            && ack.room_generation.as_deref() == room_generation.as_deref()
-                    });
-                (!complete).then(|| format!("{}/{}", root.word0, root.word1))
-            })
-            .collect::<Vec<_>>()
-    };
-    Ok(CollectedRecords {
-        per_root,
-        ready_page,
-        durable_fallback_roots,
-        incomplete_roots,
-        source,
-        db_reads,
-    })
-}
-
-/// `/model/records` 把一个请求节点展开成的一次读（[`expand_requested_roots`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RecordRead {
-    /// 整根：投影里有回执就读投影，否则冷读库。库路由、精确根、整个回读库都是它。
-    Root(e3d_io::refno::RefNo),
-    /// 投影里 `root` 这一根名下、`node` 以下的记录（节点在一个有回执的根里面）。
-    UnderNode {
-        root: e3d_io::refno::RefNo,
-        node: e3d_io::refno::RefNo,
-    },
-    /// 库上 `node` 名下、不在 `shadowed` 这些根名下的行（GitHub #407）。`shadowed` 是节点名下有回执的根，它们的记录
-    DurableOutside {
-        node: e3d_io::refno::RefNo,
-        shadowed: Vec<e3d_io::refno::RefNo>,
-    },
-}
-
-impl RecordRead {
-    /// 这一次读算在投影的哪一根头上（来源标签、逐根对账用）；只读库的那一种没有。
-    pub(crate) fn projection_root(&self) -> Option<e3d_io::refno::RefNo> {
-        match self {
-            Self::Root(root) | Self::UnderNode { root, .. } => Some(*root),
-            Self::DurableOutside { .. } => None,
-        }
-    }
-}
-
-/// 每个请求节点展成要做的几次读（[`RecordRead`]），连同回读过 durable 的那些请求节点的名字。
-pub(crate) fn expand_requested_roots(
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
-    roots: &[String],
-    parsed_roots: &[e3d_io::refno::RefNo],
-    has_receipt: impl Fn(e3d_io::refno::RefNo) -> bool,
-    receipt_roots_under: impl Fn(e3d_io::refno::RefNo) -> Vec<e3d_io::refno::RefNo>,
-    receipt_root_above: impl Fn(e3d_io::refno::RefNo) -> Option<e3d_io::refno::RefNo>,
-) -> (Vec<(String, Vec<RecordRead>)>, Vec<String>) {
-    let durable_fallback = route.allows_durable_fallback();
-    let mut durable_fallback_roots: Vec<String> = Vec::new();
-    let mut expanded_roots = Vec::with_capacity(roots.len());
-    for (name, root) in roots.iter().zip(parsed_roots) {
-        let pieces = if route.is_database() || has_receipt(*root) {
-            vec![RecordRead::Root(*root)]
-        } else if let Some(generation_root) = receipt_root_above(*root) {
-            vec![RecordRead::UnderNode {
-                root: generation_root,
-                node: *root,
-            }]
-        } else {
-            let under = receipt_roots_under(*root);
-            let mut pieces = Vec::with_capacity(under.len() + 1);
-            if durable_fallback {
-                durable_fallback_roots.push(name.clone());
-                pieces.push(if under.is_empty() {
-                    RecordRead::Root(*root)
-                } else {
-                    RecordRead::DurableOutside {
-                        node: *root,
-                        shadowed: under.clone(),
-                    }
-                });
-            }
-            pieces.extend(under.into_iter().map(RecordRead::Root));
-            pieces
-        };
-        expanded_roots.push((name.clone(), pieces));
-    }
-    (expanded_roots, durable_fallback_roots)
-}
-
-/// `/model/records` 回执的 `source` 一格。
-pub(crate) fn records_source_label(
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
-    memory_overlay_used: bool,
-    durable_fallback_roots: &[String],
-) -> &'static str {
-    if route.is_database() && memory_overlay_used {
-        "rocksdb+memory-overlay"
-    } else if !durable_fallback_roots.is_empty() {
-        "model-memory+rocksdb-fallback"
-    } else {
-        route.source.records_source_label()
-    }
-}
-
-pub(crate) async fn load_model_record_window(
-    piece: &RecordRead,
-    skip: usize,
-    limit: usize,
-) -> Result<
-    (
-        aios_database::fast_model::model_record_reader::RecordWindow,
-        aios_database::fast_model::model_read_pool::ReadReport,
-    ),
-    ApiError,
-> {
-    let refno_of = |node: &e3d_io::refno::RefNo| {
-        RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1))
-    };
-    match piece {
-        RecordRead::UnderNode { root, node } => {
-            let store = aios_database::fast_model::model_memory_store::ModelMemoryStore::global();
-            let records = aios_database::fast_model::model_record_reader::overlay_records_under_node(
-                store, *root, *node,
-            )
-            .map_err(ApiError::from_domain)?;
-            Ok((
-                aios_database::fast_model::model_record_reader::slice_model_records(records, skip, limit),
-                aios_database::fast_model::model_read_pool::ReadReport {
-                    via: aios_database::fast_model::model_read_pool::ReadVia::Memory,
-                    waited: Duration::ZERO,
-                },
-            ))
-        }
-        // 冷读优先走只读连接池，规则同 `collect_model_records` 里整根那一路。
-        RecordRead::Root(root) => {
-            let refno = refno_of(root);
-            aios_database::fast_model::model_read_pool::model_records_window(refno, skip, limit)
-                .await
-                .map_err(ApiError::from_domain)
-        }
-        RecordRead::DurableOutside { node, shadowed } => {
-            let refno = refno_of(node);
-            let shadowed = aios_database::fast_model::model_record_reader::ShadowedRoots::new(
-                shadowed.iter().copied(),
-            );
-            aios_database::fast_model::model_read_pool::model_records_outside_window(
-                refno, &shadowed, skip, limit,
-            )
-            .await
-            .map_err(ApiError::from_domain)
-        }
-    }
-}
-
-/// `/model/records` 的单根是分组（GPWL / GPSET）时的取数（服务端展开）：分组不拥有模型，记录取它管到的
-/// `scope_refnos` / `unresolved_count` / `routes`（逐库的路由与来源）；跨库时顶层 `dbnum` /
 pub(crate) async fn model_records_of_group(
     state: &AppState,
     requested: &str,
@@ -1930,186 +1138,29 @@ pub(crate) async fn model_records_of_group(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let (scope, batches) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let scope = tree
-            .group_scope(group)?
-            .context("请求的分组展开前已不再是分组")?;
-        let mut batches: Vec<(u32, Vec<String>)> = Vec::new();
-        for &member in &scope.members {
-            let name = RefnoEnum::from(member).to_pdms_str();
-            let Some(dbnum) = tree.dbnum_of(member) else {
-                log::warn!("分组成员 {name} 所属的库不在当前 MDB 的库目录里，不取它的记录");
-                continue;
-            };
-            match batches.iter_mut().find(|(batch, _)| *batch == dbnum) {
-                Some((_, names)) => names.push(name),
-                None => batches.push((dbnum, vec![name])),
-            }
-        }
-        Ok((scope, batches))
-    })
-    .await
-    .map_err(|error| ApiError::from_domain(anyhow::anyhow!("group scope task failed: {error}")))?
-    .map_err(ApiError::from_domain)?;
-
-    let mut by_member = std::collections::HashMap::new();
-    let mut routes = Vec::with_capacity(batches.len());
-    let mut routed = Vec::with_capacity(batches.len());
-    let mut sources = Vec::with_capacity(batches.len());
-    let mut durable_fallback_roots = Vec::new();
-    let mut incomplete_roots = Vec::new();
-    for (dbnum, names) in batches {
-        let route = aios_database::data_interface::model_read_route::route_for(dbnum)
-            .await
-            .map_err(ApiError::from_domain)?;
-        let parsed = names
-            .iter()
-            .map(|name| aios_database::fast_model::e3d_model_service::parse_refno(name))
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map_err(ApiError::from_domain)?;
-        let batch = collect_model_records(&route, &names, &parsed, None).await?;
-        by_member.extend(batch.per_root);
-        durable_fallback_roots.extend(batch.durable_fallback_roots);
-        incomplete_roots.extend(batch.incomplete_roots);
-        routes.push(group_records_route(dbnum, batch.source, &route));
-        sources.push(batch.source);
-        routed.push(route);
-    }
-
     let snapshot =
-        aios_database::data_interface::mdb_memory_store::get(&state.identity.project, &state.identity.mdb);
+        aios_database::e3d_direct::mdb_memory_store::get(&state.identity.project, &state.identity.mdb);
     let session_vector = snapshot
         .as_ref()
         .map(|snapshot| snapshot.session_fingerprint())
+        .unwrap_or_default()
+        .iter()
+        .map(|(dbnum, _, sesno)| json!({"dbnum": dbnum, "sesno": sesno}))
+        .collect();
+    let snapshot_epoch = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.epoch())
         .unwrap_or_default();
-    Ok(group_records_body(
+    aios_database::runtime_exec::model_records::fetch_group_records(
+        tree,
         requested,
-        &scope,
-        GroupRecordsFetch {
-            by_member,
-            routes,
-            routed,
-            sources,
-            durable_fallback_roots,
-            incomplete_roots,
-        },
-        snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.epoch())
-            .unwrap_or_default(),
-        session_vector
-            .iter()
-            .map(|(dbnum, _, sesno)| json!({"dbnum": dbnum, "sesno": sesno}))
-            .collect(),
+        group,
+        snapshot_epoch,
+        session_vector,
         cursor,
         limit,
-    ))
-}
-
-/// 分组 records 逐库取到的东西，[`group_records_body`] 的输入。
-pub(crate) struct GroupRecordsFetch {
-    pub(crate) by_member:
-        std::collections::HashMap<String, Vec<aios_database::fast_model::model_record_reader::ModelRecord>>,
-    pub(crate) routes: Vec<Value>,
-    pub(crate) routed: Vec<aios_database::data_interface::model_read_route::ModelReadRoute>,
-    pub(crate) sources: Vec<&'static str>,
-    pub(crate) durable_fallback_roots: Vec<String>,
-    pub(crate) incomplete_roots: Vec<String>,
-}
-
-/// 分组 records 回执 `routes` 里的一库：这库的取数来源（`source`）与读写路由。
-pub(crate) fn group_records_route(
-    dbnum: u32,
-    source: &str,
-    route: &aios_database::data_interface::model_read_route::ModelReadRoute,
-) -> Value {
-    json!({
-        "dbnum": dbnum,
-        "source": source,
-        "model_source": route.source.as_str(),
-        "model_source_reason": route.reason.map(|reason| reason.as_str()),
-        "durable": route.is_database(),
-    })
-}
-
-/// 分组 records 的回执（契约见分组计划 §2.4）：逐库取到的记录按成员先后合并、去重、分页。取数在
-pub(crate) fn group_records_body(
-    requested: &str,
-    scope: &aios_database::data_interface::group_membership::GroupScope,
-    fetched: GroupRecordsFetch,
-    snapshot_epoch: u64,
-    session_vector: Vec<Value>,
-    cursor: usize,
-    limit: usize,
-) -> Value {
-    let GroupRecordsFetch {
-        mut by_member,
-        routes,
-        routed,
-        sources,
-        durable_fallback_roots,
-        incomplete_roots,
-    } = fetched;
-    let scope_refnos = scope
-        .members
-        .iter()
-        .map(|member| RefnoEnum::from(*member).to_pdms_str())
-        .collect::<Vec<_>>();
-    let mut seen = std::collections::HashSet::new();
-    let per_root = scope_refnos
-        .iter()
-        .filter_map(|name| {
-            let mut records: Vec<aios_database::fast_model::model_record_reader::ModelRecord> =
-                by_member.remove(name)?;
-            records.retain(|record| {
-                seen.insert((
-                    record.inst.refno,
-                    record
-                        .tube
-                        .as_ref()
-                        .map(|tube| (tube.from.clone(), tube.to.clone(), tube.ordinal)),
-                ))
-            });
-            Some((name.clone(), records))
-        })
-        .collect::<Vec<_>>();
-    let page = page_records_across_roots(per_root, cursor, limit);
-    let source = match sources.split_first() {
-        None => "none",
-        Some((first, rest)) if rest.iter().all(|source| source == first) => *first,
-        Some(_) => "mixed",
-    };
-    let single = match routed.as_slice() {
-        [route] => Some(*route),
-        _ => None,
-    };
-    let mut body = json!({
-        "source": source,
-        "dbnum": single.as_ref().map(|route| route.dbnum),
-        "model_source": single.as_ref().map(|route| route.source.as_str()),
-        "model_source_reason": single
-            .as_ref()
-            .and_then(|route| route.reason.map(|reason| reason.as_str())),
-        "durable": !routed.is_empty() && routed.iter().all(|route| route.is_database()),
-        "complete": incomplete_roots.is_empty(),
-        "incomplete_roots": incomplete_roots,
-        "durable_fallback_roots": durable_fallback_roots,
-        "snapshot_epoch": snapshot_epoch,
-        "session_vector": session_vector,
-        "items": page.items,
-        "total": page.total,
-        "truncated": page.next_cursor.is_some(),
-        "next_cursor": page.next_cursor,
-        "generation_root": requested,
-        "expanded_from_group": true,
-        "scope_refnos": scope_refnos,
-        "unresolved_count": scope.unresolved.len(),
-    });
-    // 坏槽明细，与 `/model/generate` 同源（同一个 [`unresolved_slots_json`]）：
-    if !scope.unresolved.is_empty() {
-        body["unresolved"] = Value::Array(unresolved_slots_json(&scope.unresolved));
-    }
-    body["routes"] = json!(routes);
-    body
+    )
+    .await
+    .map_err(ApiError::from_domain)
 }
 

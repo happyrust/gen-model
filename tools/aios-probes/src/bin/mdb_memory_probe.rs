@@ -1,6 +1,6 @@
 //! Q5 度量：把一个 MDB 声明的全部 DESI 用 e3d-io 装进内存，要多久、占多少。
 //! 起因是「启动 MDB 初始化改成 e3d-io → 内存、库降为备份」这条路上的第一个未知数。
-//! 今天的 `init_mdb`（`db_model.rs:392`）只从 SYS 文件解出成员名单，**一个元素都不载入**；
+//! 今天的 `init_mdb`（`db_manager_host.rs`）只从 SYS 文件解出成员名单，**一个元素都不载入**；
 //! 元素数据的唯一落点是 SurrealDB 的 `pe` / `ATT_*`。要把它搬进内存，先得知道各档粒度
 //! 的价钱——而这几档正对应「内存里到底装什么」的几种选法：
 //! | `index` | `indexed_refnos()`：refno 清单 + ref0→dbnum 归属 | `direct_tree.rs` 建 `InMemoryCataLocator`（懒的，第一次树请求才建） |
@@ -16,11 +16,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use aios_core::NamedAttrMap;
-use aios_database::data_interface::db_file_header::DbFileHeader;
-use aios_database::data_interface::direct_attmap;
-use aios_database::data_interface::direct_store::DirectSchema;
-use aios_database::data_interface::e3d_collector::open_pinned_set;
-use aios_database::data_interface::mdb_membership::{self, DESI_STYP};
+use aios_e3d_record::db_file_header::DbFileHeader;
+use aios_e3d_record::direct_attmap;
+use aios_database::e3d_direct::direct_store::DirectSchema;
+use aios_database::e3d_direct::e3d_collector::open_pinned_set;
+use aios_database::e3d_direct::mdb_membership::{self, DESI_STYP};
 use clap::Parser;
 use e3d_io::refno::RefNo;
 use e3d_io::{ReadOnlyEngine, ScanTier};
@@ -376,7 +376,7 @@ fn load_one(
                     failed += 1;
                     continue;
                 };
-                match direct_attmap::to_named_attmap(&extraction) {
+                match direct_attmap::to_named_attmap(&extraction, schema.attlib()) {
                     Ok(converted) => attrs.push((refno, converted.map)),
                     Err(_) => failed += 1,
                 }
@@ -404,7 +404,7 @@ fn load_one(
                     failed += 1;
                     continue;
                 };
-                let Ok(converted) = direct_attmap::to_named_attmap(&extraction) else {
+                let Ok(converted) = direct_attmap::to_named_attmap(&extraction, schema.attlib()) else {
                     failed += 1;
                     continue;
                 };

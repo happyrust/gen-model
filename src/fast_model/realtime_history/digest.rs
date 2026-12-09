@@ -13,8 +13,8 @@ use once_cell::sync::Lazy;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::data_interface::direct_store::DbPin;
-use crate::fast_model::e3d_model_service::current_mdb_sources;
+use crate::e3d_direct::direct_store::DbPin;
+use crate::fast_model::source_inputs::current_mdb_sources;
 use crate::fast_model::historical_model::source_fingerprint;
 
 /// 摘要前缀。

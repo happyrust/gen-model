@@ -50,7 +50,7 @@ function show(comp: Component, props?: Data, st?: Data | null) {
   const status = useStatusStore();
   const ui = useUiStore();
   if (st) {
-    status.lastStatus = st;
+    status.acceptSnapshot({ generated_at: new Date().toISOString(), ...st });
     status.conn = { since: Date.now(), lastOkAt: Date.now(), fails: 0, lastErr: '' };
   }
   const w = mount(comp, { props, attachTo: document.body, global: { plugins: [pinia] } });

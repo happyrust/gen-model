@@ -192,16 +192,16 @@ describe('侧栏：服务器行', () => {
     expect(rows.join(' | ')).toBe('PLANT-A:3/4:site-word w-warn:site-mark warn:#i-alert | 二号机:离线:site-word w-bad:site-mark bad:#i-x');
   });
   it('当前服务器这一行：看着默认站点时用眼前这份状态，看着别的站点时用探测到的', async () => {
-    const snap = { schema: 1, project: { name: 'PLANT-A' }, services: [{ name: 'backend', state: 'ok', pid: 1 }] };
+    const snap = { generated_at: new Date().toISOString(), schema: 1, project: { name: 'PLANT-A' }, services: [{ name: 'backend', state: 'ok', pid: 1 }] };
     const { w, fleet, status } = show(FleetSidebar, ({ fleet: f, status: s }) => {
       f.fleetCache = { '': { name: 'PLANT-A', health: 'warn', word: '3/4' } };
-      s.lastStatus = snap;
+      s.acceptSnapshot(snap);
       s.conn = { since: Date.now(), lastOkAt: Date.now(), fails: 0, lastErr: '' };
     });
     const word = () => w.find('.site-main .site-word').text() + ':' + (w.find('.site-main .site-mark .dot.ok').exists() ? '绿点' : '图标');
     const onDefault = word();
     fleet.curSite = 'PLANT-B';
-    status.lastStatus = { ...snap };
+    status.acceptSnapshot({ ...snap });
     await nextTick();
     expect([onDefault, word()].join(' / ')).toBe('1/1:绿点 / 3/4:图标');
   });

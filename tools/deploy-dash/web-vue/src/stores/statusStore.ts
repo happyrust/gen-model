@@ -9,7 +9,7 @@ import { useStorageVersionGateStore } from './storageVersionGate';
 import { computed, ref, shallowRef } from 'vue';
 import { fmtAgo, fmtClock, fmtDateTime, parseTs, safeUrl, sleep } from '../domain/core.js';
 import {
-  HIST_STEP, HIST_WIN, STATUS_TIMEOUT, actErrText, activeJob, canStopSingleService, connErrText, connState, deriveOverall, deriveProblems,
+  HIST_STEP, HIST_WIN, STALE_MS, STATUS_TIMEOUT, actErrText, activeJob, canStopSingleService, connErrText, connState, deriveOverall, deriveProblems,
   diskTrend, enabledSvcs, hasProc, hasWatchdogCap, histKey, histNote, histParse, histPoint, jobIdOf, jobLabel, newConn, noteStateSince,
   plantUiAutoOpenBlocker, rsServerDownReason, serviceWebUrl, singleStopDisabledTip, siteGone, siteGoneWhy, siteInfo, svcLabel, waitingMs
 } from '../domain/status.js';
@@ -121,6 +121,33 @@ export const useStatusStore = defineStore('status', () => {
   const needsToken = ref(false);
   /** 最近一份状态（GET /v1/status 的答复）。整体替换，不做深层代理（S6） */
   const lastStatus = shallowRef<ApiData | null>(null);
+  // lastOkAt 是代理回应；sampleAt 才是服务最近成功采样，两者不能互相续期。
+  const sampleAt = ref<number | null>(null);
+  const sampleFailures = ref(0);
+  let sampleKey = '';
+  function sampleExpired(now: number): boolean {
+    return sampleAt.value === null || sampleFailures.value > 0 || now - sampleAt.value > STALE_MS;
+  }
+  function clearSample(): void {
+    sampleAt.value = null;
+    sampleFailures.value = 0;
+    sampleKey = '';
+    histWorst = {};
+  }
+  function noteSample(st: ApiData, generated: number, now: number): boolean {
+    const h = st.sample_health;
+    const valid = h && Number.isSafeInteger(h.id) && h.id > 0 && Number.isFinite(h.age_ms) && h.age_ms >= 0
+      && Number.isSafeInteger(h.consecutive_failures) && h.consecutive_failures >= 0;
+    // 老代理只有 generated_at：同一生成时间即使配上新的发布 seq，也还是旧样本。
+    const key = valid ? 'id:' + h.id : !h && Number.isFinite(generated) ? 'at:' + generated : '';
+    const at = valid ? now - h.age_ms : Math.min(generated, now);
+    sampleFailures.value = valid ? h.consecutive_failures : 0;
+    if (!key || !Number.isFinite(at)) { sampleKey = ''; sampleAt.value = null; return false; }
+    const changed = key !== sampleKey;
+    sampleAt.value = changed || sampleAt.value === null ? at : Math.min(at, sampleAt.value);
+    sampleKey = key;
+    return changed && !sampleExpired(now);
+  }
   /** 本机时钟比服务器快多少毫秒；差 90 秒以内当作没有差 */
   const clockOffset = ref(0);
   let lastSeq = 0;
@@ -147,8 +174,15 @@ export const useStatusStore = defineStore('status', () => {
     const c = conn.value;
     const st = lastStatus.value;
     let text = '连接中…', stampCls = '', dotCls = '', tip = '';
-    if (cs === 'ok') {
-      text = '更新于 ' + fmtClock(c.lastOkAt);
+    const expired = !!st && sampleExpired(Date.now());
+    const sampleOnly = expired && cs === 'ok';
+    if (sampleOnly) {
+      text = sampleFailures.value ? '采集失败' : '采样过期';
+      stampCls = 'stale';
+      dotCls = 'warn';
+      tip = '代理在线，但没有新的成功采样；服务状态未知。' + (sampleFailures.value ? '连续失败 ' + sampleFailures.value + ' 次。' : '');
+    } else if (cs === 'ok') {
+      text = '更新于 ' + fmtClock(sampleAt.value ?? c.lastOkAt);
       dotCls = 'ok';
       tip = '状态有变化会立刻推过来；没变化时每 25 秒核对一次。';
       if (st && typeof st.elapsed_ms === 'number') tip += `\n代理这次采集用了 ${st.elapsed_ms} 毫秒。`;
@@ -167,17 +201,17 @@ export const useStatusStore = defineStore('status', () => {
       stampCls = 'error';
       dotCls = 'bad';
     }
-    const alertOn = cs === 'error' || cs === 'token';
+    const alertOn = cs === 'error' || cs === 'token' || sampleOnly;
     const why = cs === 'token' ? '这台服务器要访问令牌' : (c.lastErr || '连不上');
-    const tail = st && c.lastOkAt ? `下面是 ${fmtClock(c.lastOkAt)} 的数据。` : '';
+    const tail = st && sampleAt.value !== null ? `下面是 ${fmtClock(sampleAt.value)} 的数据。` : '';
     return {
       cs, text, stampCls, dotCls, tip, alertOn,
-      alertText: alertOn ? `拿不到状态：${why}。${tail}` : '',
+      alertText: sampleOnly ? tip + tail : alertOn ? `拿不到状态：${why}。${tail}` : '',
       alertBtn: cs === 'token' ? '输入令牌…' : '重试',
       /** 状态过期：整页的数字发灰 */
-      wrapStale: cs === 'stale',
+      wrapStale: cs === 'stale' || sampleOnly,
       /** 拿不到状态、但页面上还留着上一份：整页标成「这是旧数据」 */
-      wrapError: alertOn && !!st
+      wrapError: (cs === 'error' || cs === 'token') && !!st
     };
   });
 
@@ -207,11 +241,11 @@ export const useStatusStore = defineStore('status', () => {
   }
   /** 采一个点。连接正常、距上一个点满 5 秒才采；每秒的定时和每次收到状态都会来问一次 */
   function histSample(): void {
-    const st = lastStatus.value, now = Date.now();
-    if (!st || connState(conn.value, needsToken.value, now) !== 'ok' || now - histLastAt < HIST_STEP - 250) return;
-    const next = hist.value.concat([histPoint(st, histWorst, now) as HistPoint]);
+    const st = lastStatus.value, now = Date.now(), at = sampleAt.value;
+    if (!st || at === null || sampleExpired(now) || connState(conn.value, needsToken.value, now) !== 'ok' || at - histLastAt < HIST_STEP - 250) return;
+    const next = hist.value.concat([histPoint(st, histWorst, at) as HistPoint]);
     histWorst = {};
-    histLastAt = now;
+    histLastAt = at;
     while (next.length && next[0].t < now - HIST_WIN) next.shift();
     hist.value = next;
     if (now - histSavedAt > 30000) histSave();
@@ -230,14 +264,16 @@ export const useStatusStore = defineStore('status', () => {
     const st = lastStatus.value;
     if (!st) return null;
     const cs = connNow.value;
-    const down = cs === 'error' || cs === 'token';
+    const disconnected = cs === 'error' || cs === 'token';
+    const expired = sampleExpired(Date.now());
+    const down = disconnected || expired;
     const trend: DiskTrend | null = diskTrend(hist.value);
-    const problems = deriveProblems(st, trend, true, {
+    const problems = down ? [] : deriveProblems(st, trend, true, {
       agentInfo: fleet.agentInfo, waitingMs: waitingMsOf, doctorFinding: useJobsStore().doctorFinding
     }) as unknown as Problem[];
-    const o: Overall = down
+    const o: Overall = disconnected
       ? { key: cs, word: cs === 'token' ? '需要访问令牌' : '拿不到状态', icon: cs === 'token' ? 'key' : 'x', tone: cs === 'token' ? 'warn' : 'bad', count: '' }
-      : deriveOverall(st, problems);
+      : expired ? { key: 'stale', word: '状态未知', icon: 'alert', tone: 'warn', count: '' } : deriveOverall(st, problems);
     const job = activeJob(st);
     const extLock = !job && st.lock && st.lock.held ? st.lock : null;
     const busyTip = job ? `正在跑：${jobLabel(job)}`
@@ -249,6 +285,7 @@ export const useStatusStore = defineStore('status', () => {
   /** 当前站点好不好（和结论栏同一个判定）。拿不到状态、或还没读到时是 null，侧栏改用巡检探测到的 */
   const activeSiteInfo = computed<SiteHealth | null>(() => {
     const c = ctx.value, st = lastStatus.value;
+    if (c?.o.key === 'stale' && st) return { ...siteInfo(c.o, st), health: 'warn' };
     return c && st && !c.down ? siteInfo(c.o, st) : null;
   });
   // 分享框里本页这台（和正看着的那台）叫什么，和侧栏一个口径
@@ -287,17 +324,24 @@ export const useStatusStore = defineStore('status', () => {
     }
   }
 
-  function ingestStatus(st: ApiData): void {
+  // 接收一份服务状态；消息、任务等长轮询联动独立处理。
+  function acceptSnapshot(st: ApiData): void {
     lastStatus.value = st;
     const g: number = parseTs(st.generated_at);
     if (!isNaN(g)) {
       const off = Date.now() - g;
       clockOffset.value = Math.abs(off) > 90000 ? off : 0;
     }
-    noteStateSince(stateSince, st, Date.now(), clockOffset.value);
-    histNote(st, histWorst);
-    histSample();
+    if (noteSample(st, g, Date.now())) {
+      noteStateSince(stateSince, st, Date.now(), clockOffset.value);
+      histNote(st, histWorst);
+      histSample();
+    }
 
+  }
+
+  function ingestStatus(st: ApiData): void {
+    acceptSnapshot(st);
     const nSeq = typeof st.notice_seq === 'number' ? st.notice_seq : 0;
     if (!noticeReady) {
       noticeReady = true;
@@ -344,11 +388,11 @@ export const useStatusStore = defineStore('status', () => {
           throw err;
         }
         conn.value = { ...conn.value, lastOkAt: Date.now(), fails: 0, lastErr: '' };
-        if (res.notModified) {
-          histSample();
-        } else {
+        // 304 只证明 HTTP 连接正常，不能刷新采样时间，也不能添趋势点。
+        if (!res.notModified) {
           if (res.instance && lastInstance && res.instance !== lastInstance) {
             // 代理重启过：序号都从头来，通知和日志重新取
+            clearSample();
             lastSeq = 0;
             lastNoticeSeq = 0;
             noticeReady = false;
@@ -404,6 +448,7 @@ export const useStatusStore = defineStore('status', () => {
     lastNoticeSeq = 0;
     noticeReady = false;
     needsToken.value = false;
+    clearSample();
     conn.value = newConn();
     useRsForwardStore().resetLoadState();
   }
@@ -633,6 +678,7 @@ export const useStatusStore = defineStore('status', () => {
       noticeReady = false;
       recentNotices.value = [];
       lastStatus.value = null;
+      clearSample();
       needsToken.value = false;
       conn.value = newConn();
       stateSince = {};
@@ -647,7 +693,7 @@ export const useStatusStore = defineStore('status', () => {
   return {
     conn, needsToken, lastStatus, clockOffset, connNow, connView, activeSiteInfo,
     hist, histLoad, histSave, histSample, ctx, waitingMsOf, recentNotices, lastNoticeSeq: () => lastNoticeSeq,
-    restartStatusPoll, tick, refreshNow, retryNow, resetAfterLogin,
+    acceptSnapshot, restartStatusPoll, tick, refreshNow, retryNow, resetAfterLogin,
     toggleQueue, toggleWatchdog, resumeWatchdog, startStack, startSingleService, stopSingleService, restartSingleService,
     confirmRebuildRooms, confirmDown, openFrontend, openServiceWeb, openServiceConfig, runAct,
     targetHooks

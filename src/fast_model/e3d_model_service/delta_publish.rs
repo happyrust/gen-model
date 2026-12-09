@@ -28,17 +28,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::data_interface::cata_closure::{CataDbLocator, InMemoryCataLocator};
-use crate::data_interface::direct_store::{DbPin, DirectSchema};
-use crate::data_interface::geom_error::GeometryFailurePolicy;
-use crate::data_interface::mdb_membership;
-use crate::data_interface::model_source;
-use crate::data_interface::rigid_motion::{
-    RepublishGate, TransformAnchor, bounds_of_points, republish_gate, republish_records,
+use crate::model_domain::cata_closure::{CataDbLocator, InMemoryCataLocator};
+use crate::e3d_direct::direct_store::{DbPin, DirectSchema};
+use crate::store_ops::geom_error::GeometryFailurePolicy;
+use crate::e3d_direct::mdb_membership;
+use crate::fast_model::model_source;
+use crate::model_domain::rigid_motion::{
+    RepublishGate, TransformAnchor, bounds_of_points, republish_gate,
 };
+use crate::fast_model::rigid_republish::republish_records;
 use crate::fast_model::e3d_mesh_store::{
     E3dPersistReport, LineKind, MeshWrite, baked_lines_id, baked_mesh_id, canonical_mesh_id,
-    ensure_lines_file, ensure_mesh_file, geometry_record_id, read_mesh_file,
+    element_mesh, ensure_lines_file, ensure_mesh_file, geometry_record_id, read_mesh_file,
 };
 use crate::fast_model::historical_input::HistoricalInputLru;
 use crate::fast_model::model_memory_store::{
@@ -46,7 +47,14 @@ use crate::fast_model::model_memory_store::{
     ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };
 
-use super::{E3dModelService, GeneratedSnapshot, RootPublication, SourceIndex, UnitDelta, UnitPublishReport, UnitPublishUnit, republish_specs, tube_segment_completeness};
+use crate::fast_model::source_inputs::{SnapshotSourceError, SourceIndex};
+
+use super::E3dModelService;
+use super::window_plan::{
+    RootPublication, UnitDelta, UnitPublishReport, UnitPublishUnit, republish_specs,
+    tube_segment_completeness,
+};
+use super::GeneratedSnapshot;
 
 pub struct BakedElement {
     pub geometry_id: GeometryId,
@@ -96,7 +104,21 @@ pub struct BakedSnapshot {
     /// 这一根经 `.lines` 落盘后的全部 3D 线框元数据（与实体完全隔离）。
     pub lines: Vec<BakedLineEntry>,
     /// 这一根的显示用粗网格账（`AIOS_MESH_LOD1` 关着时全零）。只进报表，不进身份、投影与回执。
-    pub lod1: crate::fast_model::mesh_lod1::Lod1Bake,
+    pub lod1: crate::fast_model::model_types::Lod1Bake,
+}
+
+impl<'a> From<&'a BakedElement> for crate::fast_model::mesh_lod1::Lod1Source<'a> {
+    fn from(element: &'a BakedElement) -> Self {
+        Self {
+            geometry_id: &element.geometry_id,
+            mesh_id: &element.mesh_id,
+            mesh_triangles: element.mesh_triangles,
+            primitive_key: element
+                .primitive_instance
+                .as_ref()
+                .map(|instance| instance.key),
+        }
+    }
 }
 
 /// Triangulate, hash and publish one element's mesh.
@@ -185,7 +207,7 @@ pub(crate) fn baked_room_input(
     let source_refno = geometry_source_refno(geometry_id)?;
     let world_transform = persisted_world_transform(geometry_id, primitive, world);
     Ok(crate::fast_model::room_model::BakedRoomInput {
-        element: crate::data_interface::generation_root::refno_from_e3d(source_refno),
+        element: crate::model_domain::generation_root::refno_from_e3d(source_refno),
         label: geometry_record_id(geometry_id, source_refno),
         world_bounds,
         mesh_id: mesh_id.to_string(),
@@ -458,7 +480,7 @@ pub(crate) fn bake_snapshot(
                 .iter()
                 .map(|element| {
                     geometry_source_refno(&element.geometry_id)
-                        .map(crate::data_interface::generation_root::refno_from_e3d)
+                        .map(crate::model_domain::generation_root::refno_from_e3d)
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             Some(crate::fast_model::room_model::carry_root_edges(
@@ -561,13 +583,14 @@ pub(crate) fn republish_roots_by_unit_delta_on(
     mesh_dir: &Path,
     target_sesno: u32,
     units: &[UnitPublishUnit],
+    hydrate: &mut crate::fast_model::durable_root_hydrate::HydratedBatch,
     mut produce: impl FnMut(&UnitPublishUnit, RefNo, &RootReceipt) -> anyhow::Result<UnitDelta>,
     mut publish: impl FnMut(Vec<ProjectionCommit>) -> anyhow::Result<()>,
 ) -> anyhow::Result<UnitPublishReport> {
     let mut report = UnitPublishReport::default();
     let mut commits = Vec::new();
     let mut landing = Vec::new();
-    crate::fast_model::durable_root_hydrate::install_armed(
+    hydrate.install_into(
         store,
         mesh_dir,
         &republish_specs(
@@ -588,7 +611,7 @@ pub(crate) fn republish_roots_by_unit_delta_on(
                 continue;
             }
         };
-        if crate::data_interface::model_refresh::generation_failure_injected(root_refno) {
+        if crate::e3d_direct::primitives::generation_failure_injected(root_refno) {
             report.fallbacks.push((
                 root_refno.clone(),
                 "injected generation failure; falling back to regen".into(),
@@ -600,7 +623,7 @@ pub(crate) fn republish_roots_by_unit_delta_on(
         if !store.root_projection_complete(ProjectionScope::Current, root, mesh_dir) {
             report.fallbacks.push((
                 root_refno.clone(),
-                crate::fast_model::durable_root_hydrate::incomplete_reason(root),
+                hydrate.incomplete_reason(root),
             ));
             continue;
         }
@@ -1006,102 +1029,9 @@ pub(crate) fn project_geometry_delta(
     Ok((commit, report))
 }
 
-/// 一条投影记录在根回执清单里的那一格：`geometry_key → entry`。
-/// 这是 `RootReceipt.manifest_hash` 的**配方**：重生成（[`project_geometry_delta`]）与刚体前移
-pub(crate) fn manifest_entry(record: &ProjectedGeometry) -> anyhow::Result<(String, Value)> {
-    let geometry_key = serde_json::to_string(&record.geometry_id)?;
-    let mut entry = json!({
-        "geometry_id": serde_json::to_value(&record.geometry_id)?,
-        "mesh": record.mesh_id,
-        "world": transform_value(record.world_transform),
-        "noun": record.noun,
-        "solid": true,
-    });
-    match (&record.tube, &record.shape) {
-        (Some(tube), _) => {
-            entry["route_ordinal"] = json!(tube.route_ordinal);
-            entry["invalid"] = json!(tube.invalid);
-        }
-        (
-            None,
-            ProjectedShape::Canonical {
-                key,
-                local_transform,
-                ..
-            },
-        ) => {
-            entry["local"] = transform_value(*local_transform);
-            entry["primitive_key"] = serde_json::to_value(key)?;
-        }
-        (None, ProjectedShape::Baked) => entry["booled"] = json!(true),
-    }
-    Ok((geometry_key, entry))
-}
-
-/// 一根记录的清单摘要与条目数。同一 `geometry_id` 只算一条（后者覆盖前者），与它取代的
-/// 内联实现逐位相同。
-pub(crate) fn manifest_hash(records: &[ProjectedGeometry]) -> anyhow::Result<(String, usize)> {
-    manifest_hash_of(records)
-}
-
-/// [`manifest_hash`] 的借用形——同一份配方、同一个函数体，只是不要求记录连成一片。
-pub(crate) fn manifest_hash_of<'a>(
-    records: impl IntoIterator<Item = &'a ProjectedGeometry>,
-) -> anyhow::Result<(String, usize)> {
-    let mut entries = BTreeMap::<String, Value>::new();
-    for record in records {
-        let (key, entry) = manifest_entry(record)?;
-        entries.insert(key, entry);
-    }
-    let digest = hex::encode(Sha256::digest(serde_json::to_vec(&entries)?));
-    Ok((digest, entries.len()))
-}
-
-/// 一件几何落盘用的网格与内容键——[`bake_element`] 发布的就是这一份；粗网格回填
-pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantMesh, String)> {
-    match element.primitive_instance.as_ref() {
-        Some(instance) => {
-            let canonical = canonical_primitive_mesh(instance.key)?;
-            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*canonical);
-            let mesh_id = canonical_mesh_id(instance.key, &mesh);
-            Ok((mesh, mesh_id))
-        }
-        None => {
-            let mesh = local_generated_mesh(element);
-            let mesh_id = baked_mesh_id(&mesh);
-            Ok((mesh, mesh_id))
-        }
-    }
-}
-
-pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
-    let inverse_world = element.world.inverse();
-    let mut mesh = element.parts.as_deref().map_or_else(
-        || {
-            let local = element.solid.transform(&dmat4_to_affine4x3(inverse_world));
-            crate::fast_model::manifold_csg::manifold_to_plant_mesh(&local)
-        },
-        |parts| {
-            crate::fast_model::manifold_csg::manifolds_to_transformed_plant_mesh(
-                parts,
-                inverse_world,
-            )
-        },
-    );
-    // Catalogue parts are evaluated in world coordinates and localized here.
-    for vertex in &mut mesh.vertices {
-        if vertex.x.abs() < 1e-10 {
-            vertex.x = 0.0;
-        }
-        if vertex.y.abs() < 1e-10 {
-            vertex.y = 0.0;
-        }
-        if vertex.z.abs() < 1e-10 {
-            vertex.z = 0.0;
-        }
-    }
-    crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(mesh)
-}
+pub(crate) use crate::fast_model::model_memory_store::{
+    manifest_entry, manifest_hash, manifest_hash_of,
+};
 
 /// 按路径 + 长度 + mtime + 会话记一个文件的身份。**只给模板** `attlib.dat`（静态文件，换版就是换文件）用；
 /// dabacon 库文件的身份改走冻结锚 `frozen_source::model_file_identity`（ADR-089 D2）——E3D 每次会话都改写每个打开
@@ -1179,310 +1109,6 @@ pub(crate) fn note_mesh_write(report: &mut E3dPersistReport, outcome: MeshWrite)
     }
 }
 
-pub(crate) fn scan_index(path: &Path, sesno: Option<u32>) -> anyhow::Result<SourceIndex> {
-    let mut engine = match sesno {
-        Some(value) => ReadOnlyEngine::open_at(path, value),
-        None => ReadOnlyEngine::open(path),
-    }?;
-    let mut indexed = BTreeSet::new();
-    let mut owners = BTreeMap::new();
-    let mut locations = BTreeMap::new();
-    let mut noun_hashes = HashMap::new();
-    for element in engine.scan_elements(ScanTier::Header)? {
-        let element = element?;
-        indexed.insert((element.refno.word0, element.refno.word1));
-        owners.insert((element.refno.word0, element.refno.word1), element.owner);
-        locations.insert(
-            (element.refno.word0, element.refno.word1),
-            (element.page_no, element.offset_words),
-        );
-        noun_hashes.insert(
-            (element.refno.word0, element.refno.word1),
-            element.noun_hash,
-        );
-    }
-    let roots = owners
-        .iter()
-        .filter_map(|(&(word0, word1), &owner)| {
-            let refno = RefNo::new(word0, word1);
-            (owner == refno || !owner.is_valid() || !indexed.contains(&(owner.word0, owner.word1)))
-                .then_some(refno)
-        })
-        .collect();
-    Ok(SourceIndex {
-        dbnum: engine.descriptor().db_mark,
-        db_type: engine.descriptor().db_type_name().unwrap_or_default(),
-        roots,
-        owners: Arc::new(owners),
-        locations: Arc::new(locations),
-        noun_hashes: Arc::new(noun_hashes),
-    })
-}
-
-/// `scan_index` 的进程内缓存：键 = (canonical 路径, 文件戳, sesno)。
-/// 2026-11-25 实测，`live_ams7997_source_index_resident_memory`）：ams7997（17 万元素）15 MiB，
-pub(crate) fn scan_index_cached(path: &Path, sesno: Option<u32>) -> anyhow::Result<SourceIndex> {
-    use std::sync::Mutex;
-
-    #[derive(Clone, PartialEq)]
-    struct ScanStamp {
-        file_index: u64,
-        volume_serial: u32,
-        len: u64,
-        modified: Option<std::time::SystemTime>,
-    }
-
-    #[derive(Clone, PartialEq, Eq)]
-    struct PinnedIndexAnchor {
-        session_page: (u16, u32),
-        index_root: (u16, u32),
-        session_page_sha256: [u8; 32],
-        index_root_sha256: [u8; 32],
-    }
-
-    struct CachedScan {
-        path: PathBuf,
-        stamp: ScanStamp,
-        sesno: Option<u32>,
-        anchor: Option<PinnedIndexAnchor>,
-        index: SourceIndex,
-    }
-
-    fn pinned_index_anchor(path: &Path, sesno: u32) -> anyhow::Result<PinnedIndexAnchor> {
-        let mut view = DbView::open_at(path, e3d_io::session::SessionSelector::Exact(sesno))
-            .with_context(|| format!("读取 {} 会话 {sesno} 索引锚点失败", path.display()))?;
-        let session_page = view.session().page;
-        let index_root = view.session().index_root;
-        let session_sha: [u8; 32] = {
-            let bytes = view
-                .pages_mut()
-                .get(session_page)
-                .with_context(|| format!("读取 {} 会话 {sesno} 会话页失败", path.display()))?;
-            Sha256::digest(bytes).into()
-        };
-        let index_sha: [u8; 32] = {
-            let bytes = view
-                .pages_mut()
-                .get(index_root)
-                .with_context(|| format!("读取 {} 会话 {sesno} 索引根页失败", path.display()))?;
-            Sha256::digest(bytes).into()
-        };
-        Ok(PinnedIndexAnchor {
-            session_page: (session_page.ext, session_page.page),
-            index_root: (index_root.ext, index_root.page),
-            session_page_sha256: session_sha,
-            index_root_sha256: index_sha,
-        })
-    }
-
-    static CACHE: OnceLock<Mutex<VecDeque<CachedScan>>> = OnceLock::new();
-
-    #[cfg(unix)]
-    let stamp = {
-        let metadata =
-            std::fs::metadata(path).with_context(|| format!("盖戳索引扫描 {}", path.display()))?;
-        use std::os::unix::fs::MetadataExt;
-        ScanStamp {
-            file_index: metadata.ino(),
-            volume_serial: metadata.dev() as u32,
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        }
-    };
-    #[cfg(windows)]
-    let stamp = {
-        let metadata =
-            std::fs::metadata(path).with_context(|| format!("盖戳索引扫描 {}", path.display()))?;
-        use std::os::windows::fs::MetadataExt;
-        ScanStamp {
-            file_index: metadata.file_index().unwrap_or_default(),
-            volume_serial: metadata.volume_serial_number().unwrap_or_default(),
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        }
-    };
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
-    let append_candidate: Option<(PinnedIndexAnchor, SourceIndex)> = {
-        let guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = guard
-            .iter()
-            .find(|entry| entry.path == canonical && entry.stamp == stamp && entry.sesno == sesno)
-        {
-            return Ok(hit.index.clone());
-        }
-        // E3D 追加新会话只增长文件长度；固定历史会话 `Some(s)` 若文件同 ID 且变长、且其会话页与索引根页未变，直接复用。
-        sesno.and(
-            guard
-                .iter()
-                .find(|entry| {
-                    entry.path == canonical
-                        && entry.sesno == sesno
-                        && entry.stamp.file_index == stamp.file_index
-                        && entry.stamp.volume_serial == stamp.volume_serial
-                        && stamp.len > entry.stamp.len
-                        && entry.anchor.is_some()
-                })
-                .and_then(|entry| {
-                    entry
-                        .anchor
-                        .as_ref()
-                        .map(|anchor| (anchor.clone(), entry.index.clone()))
-                }),
-        )
-    };
-    if let (Some(pinned_sesno), Some((expected_anchor, cached_index))) = (sesno, append_candidate)
-        && pinned_index_anchor(path, pinned_sesno).ok().as_ref() == Some(&expected_anchor)
-    {
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.iter_mut().find(|entry| {
-            entry.path == canonical
-                && entry.sesno == sesno
-                && entry.anchor.as_ref() == Some(&expected_anchor)
-        }) {
-            entry.stamp = stamp;
-        }
-        return Ok(cached_index);
-    }
-    let scanned = scan_index(path, sesno)?;
-    let anchor = sesno.and_then(|s| pinned_index_anchor(path, s).ok());
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.retain(|entry| !(entry.path == canonical && entry.sesno == sesno));
-    guard.push_back(CachedScan {
-        path: canonical,
-        stamp,
-        sesno,
-        anchor,
-        index: scanned.clone(),
-    });
-    while guard.len() > 6 {
-        guard.pop_front();
-    }
-    Ok(scanned)
-}
-
-/// 面板工件的「子树内容签名」上下文：一库一份，owners 求逆出 children 后 DFS 收子树，
-/// 再对子树每个 refno 的 (page_no, offset_words) 定序摘要。位置=E3D 版本戳，见
-/// （room_resident::plan_panel_preload_entries）用同一份实现，键才能对得上。
-pub(crate) struct PanelSignatureIndex {
-    pub(crate) locations: Arc<BTreeMap<(u32, u32), (u32, u32)>>,
-    pub(crate) children: HashMap<(u32, u32), Vec<(u32, u32)>>,
-}
-
-/// 子树比这个还大就不是面板量级了——不为它出签名（防一根巨型 SITE 触发全库 DFS）。
-pub(crate) const PANEL_SIGNATURE_MAX_SUBTREE: usize = 8192;
-
-/// 签名方案的版本：算法或覆盖口径一动，所有旧工件键自然对不上、按 miss 退化。
-pub(crate) const PANEL_SIGNATURE_SCHEME: &str = "panelsig-v1";
-
-impl PanelSignatureIndex {
-    pub(crate) fn from_index(index: &SourceIndex) -> Self {
-        // children 只喂 DFS 挂起集——产物是 BTreeSet 与定序摘要，与入栈顺序无关，
-        let mut children: HashMap<(u32, u32), Vec<(u32, u32)>> =
-            HashMap::with_capacity(index.owners.len());
-        for (&key, &owner) in index.owners.iter() {
-            let parent = (owner.word0, owner.word1);
-            if parent != key && owner.is_valid() {
-                children.entry(parent).or_default().push(key);
-            }
-        }
-        Self {
-            locations: Arc::clone(&index.locations),
-            children,
-        }
-    }
-
-    /// root 的子树集合 + 签名。子树超上限或元素缺位置（索引不该缺，缺了按损坏处理）
-    /// 返回 `None`——调用方退回「没有签名」的 miss 路径，语义与今天全失效一致。
-    pub(crate) fn subtree_with_signature(
-        &self,
-        root: RefNo,
-    ) -> Option<(BTreeSet<(u32, u32)>, String)> {
-        let mut subtree = BTreeSet::new();
-        let mut stack = vec![(root.word0, root.word1)];
-        while let Some(key) = stack.pop() {
-            if !subtree.insert(key) {
-                continue;
-            }
-            if subtree.len() > PANEL_SIGNATURE_MAX_SUBTREE {
-                return None;
-            }
-            if let Some(kids) = self.children.get(&key) {
-                stack.extend(kids.iter().copied());
-            }
-        }
-        let mut digest = Sha256::new();
-        for &key in &subtree {
-            let (page, offset) = *self.locations.get(&key)?;
-            digest.update(key.0.to_le_bytes());
-            digest.update(key.1.to_le_bytes());
-            digest.update(page.to_le_bytes());
-            digest.update(offset.to_le_bytes());
-        }
-        Some((subtree, hex::encode(digest.finalize())))
-    }
-}
-
-/// 工件键里签名那一段的组装：`{版本}:{依赖摘要}:{子树摘要}`。依赖摘要由 preload 侧按
-/// 依赖文件变了（含同会话恢复的极端情况，令牌里带文件身份锚）整条键就换。
-pub(crate) fn panel_signature_input(deps_digest: &str, subtree_signature: &str) -> String {
-    format!("{PANEL_SIGNATURE_SCHEME}:{deps_digest}:{subtree_signature}")
-}
-
-/// 依赖摘要：`dep_tokens` 里去掉 `own_dbnum` 那个文件自己的令牌，其余令牌 + DICT 身份
-/// 定序摘要。两侧（preload 的计划与回执）喂同一份字符串，键才配得平。
-pub(crate) fn panel_deps_digest(
-    dep_tokens: &[String],
-    dict_identities: &std::collections::HashMap<u32, String>,
-    own_dbnum: u32,
-) -> String {
-    let mut deps: Vec<&String> = dep_tokens
-        .iter()
-        .filter(|token| {
-            crate::data_interface::frozen_source::FrozenSource::from_commit_token_json(token)
-                .map(|source| source.dbnum() as u32 != own_dbnum)
-                .unwrap_or(true)
-        })
-        .collect();
-    deps.sort();
-    let mut digest = Sha256::new();
-    for token in deps {
-        digest.update(token.as_bytes());
-        digest.update(b"\n");
-    }
-    let mut dict: Vec<_> = dict_identities.iter().collect();
-    dict.sort();
-    for (dbnum, identity) in dict {
-        digest.update(dbnum.to_le_bytes());
-        digest.update(identity.as_bytes());
-        digest.update(b"\n");
-    }
-    hex::encode(digest.finalize())
-}
-
-pub fn parse_refno(value: &str) -> anyhow::Result<RefNo> {
-    let normalized = value.trim().trim_start_matches('=').replace('_', "/");
-    let (word0, word1) = normalized
-        .split_once('/')
-        .with_context(|| format!("invalid refno {value}"))?;
-    Ok(RefNo::new(word0.parse()?, word1.parse()?))
-}
-
-pub(crate) fn geometry_source_refno(id: &GeometryId) -> anyhow::Result<RefNo> {
-    match id {
-        GeometryId::Element { refno } => parse_refno(refno),
-        GeometryId::ImpliedTube {
-            container_refno, ..
-        } => parse_refno(container_refno),
-    }
-}
-
 pub(crate) fn ancestor_chain(refno: RefNo, owners: &BTreeMap<(u32, u32), RefNo>) -> anyhow::Result<Vec<i64>> {
     let mut chain = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1506,37 +1132,9 @@ pub(crate) fn ancestor_chain(refno: RefNo, owners: &BTreeMap<(u32, u32), RefNo>)
     Ok(chain)
 }
 
-/// 一个 f32 进 JSON 数值，**不放大精度**。
-/// `0.10000000149011612`——20 个字符里 12 个是 f32 根本没有的位数。这些位不是精度，是
-/// （2026-09-14 AMS 7997 真写 RocksDB 实测 `commit(ms) ≈ 37.5 + 0.231 × sql_KB`，R²=0.84）。
-pub(crate) fn f32_value(value: f32) -> Value {
-    json!(value.to_string().parse::<f64>().unwrap_or(value as f64))
-}
-
-/// [`f32_value`] 的定长数组版：坐标、包围盒角点、四元数都走它。
-pub(crate) fn f32_values<const N: usize>(values: [f32; N]) -> Value {
-    Value::Array(values.into_iter().map(f32_value).collect())
-}
-
-/// 一个 f64 变换落库的那份 f32 `Transform`：f64 里分解、各分量折成 f32。[`transform_value`] 把它写进库，
-/// 整库重算 / 从零初始化读回来的就是它；房间判定的「网格 → 世界」（`room_model::projected_mesh_to_world`）也从
-pub(crate) fn persisted_transform(matrix: DMat4) -> bevy_transform::components::Transform {
-    let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
-    bevy_transform::components::Transform {
-        translation: translation.as_vec3(),
-        rotation: rotation.as_quat(),
-        scale: scale.as_vec3(),
-    }
-}
-
-pub(crate) fn transform_value(matrix: DMat4) -> Value {
-    let transform = persisted_transform(matrix);
-    json!({
-        "translation": f32_values(transform.translation.to_array()),
-        "rotation": f32_values(transform.rotation.to_array()),
-        "scale": f32_values(transform.scale.to_array())
-    })
-}
+pub(crate) use crate::fast_model::model_types::{
+    f32_value, f32_values, geometry_source_refno, parse_refno, persisted_transform, transform_value,
+};
 
 pub(crate) fn point3(point: &parry3d::math::Point<f32>) -> [f32; 3] {
     [point.x, point.y, point.z]

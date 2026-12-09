@@ -22,7 +22,7 @@ pub(crate) fn projected_tree_entry(record: &ProjectedGeometry) -> Option<RStarBo
     aabb_is_usable(&aabb).then(|| {
         RStarBoundingBox::new(
             aabb,
-            crate::data_interface::generation_root::refno_from_e3d(record.source_refno),
+            crate::model_domain::generation_root::refno_from_e3d(record.source_refno),
             record.noun.clone(),
         )
     })
@@ -347,7 +347,7 @@ pub(crate) async fn read_db_spatial_epoch_stamp() -> anyhow::Result<(u64, String
 /// （`initialized`）：只被扫到、还没初始化的登记行没有模型行，也就不在树上。
 pub(crate) async fn current_watermark_pairs() -> anyhow::Result<WatermarkPairs> {
     Ok(
-        crate::data_interface::dbnum_state::list_registered()
+        crate::store_ops::dbnum_state::list_registered()
             .await
             .map_err(|e| anyhow::anyhow!("读取各库水位数对失败: {e}"))?
             .into_iter()
@@ -455,8 +455,8 @@ fn force_spatial_rebuild_enabled() -> bool {
 }
 
 fn force_spatial_rebuild_flag(value: Option<&std::ffi::OsStr>) -> bool {
-    use crate::data_interface::batch_worker::ExplicitFlag;
-    match crate::data_interface::batch_worker::parse_explicit_flag(value) {
+    use crate::e3d_direct::primitives::ExplicitFlag;
+    match crate::e3d_direct::primitives::parse_explicit_flag(value) {
         ExplicitFlag::On => true,
         ExplicitFlag::Off => false,
         ExplicitFlag::Unrecognized(text) => {
@@ -1267,7 +1267,7 @@ mod tests {
         let entry = projected_tree_entry(&record).expect("正常记录进树");
         assert_eq!(
             entry.refno,
-            crate::data_interface::generation_root::refno_from_e3d(record.source_refno).refno()
+            crate::model_domain::generation_root::refno_from_e3d(record.source_refno).refno()
         );
         assert_eq!(entry.noun, "BOX");
         assert_eq!(entry.aabb.mins, parry3d::math::Point::new(1.0, 2.0, 3.0));
@@ -1844,9 +1844,9 @@ mod tests {
         hits.sort();
 
         let whitelist = [
-            "data_interface/helper.rs",
             "fast_model/aabb_refresh.rs",
             "fast_model/aabb_tree.rs",
+            "runtime_exec/delete_helper.rs",
         ]
         .iter()
         .map(|path| path.to_string())

@@ -1768,7 +1768,7 @@ fn resolve_ui_refno_by_name(name: &str) -> Result<String> {
     } else {
         format!("/{name}")
     };
-    let escaped = aios_database::data_interface::dbnum_state::escape_surql_str(&canonical_name);
+    let escaped = aios_database::store_ops::dbnum_state::escape_surql_str(&canonical_name);
     let result = surreal_sql(&format!(
         "SELECT record::id(id) AS refno FROM pe WHERE name = '{escaped}' AND deleted != true LIMIT 2;"
     ))?;

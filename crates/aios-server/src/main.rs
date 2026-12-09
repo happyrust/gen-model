@@ -28,7 +28,7 @@ use aios_core::ssc_setting::{
 };
 use aios_core::tool::db_tool::{db1_dehash, db1_hash};
 use aios_core::get_db_option;
-use aios_database::data_interface::tidb_manager::AiosDBManager;
+use aios_database::runtime_exec::db_manager_host::AiosDBManager;
 use aios_database::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
 use aios_database::versioned_db::database::*;
 use chrono::{Datelike, Local, Timelike};
@@ -348,7 +348,7 @@ fn main() -> anyhow::Result<()> {
     use clap::Parser;
 
     let cli = Cli::parse();
-    // 全局 rayon 池（`room_model` / `db_model` 的 `par_iter`）与几何私有池同样给 64MB 栈（GitHub #78）：
+    // 全局 rayon 池（`room_model` / `db_manager_host` 的 `par_iter`）与几何私有池同样给 64MB 栈（GitHub #78）：
     // 默认 2MB，而发布包不像仓内脚本那样设 `RUST_MIN_STACK`。必须在第一次 `par_iter` 之前建。
     let threads = match &cli.command {
         Some(Command::RvmCheck(args)) => args.threads,
@@ -371,7 +371,7 @@ fn main() -> anyhow::Result<()> {
         aios_database::options::enable_auto_initialize_new_dbnums();
     }
     let mut overrides =
-        aios_database::data_interface::increment_host::IncrementCliOverrides::default();
+        aios_database::runtime_exec::increment_host::IncrementCliOverrides::default();
     if let Some(raw) = serve.debug_dbnum.as_deref() {
         let dbnums = aios_increment::scope::parse_debug_dbnums(raw)
             .map_err(|message| anyhow::anyhow!(message))?;

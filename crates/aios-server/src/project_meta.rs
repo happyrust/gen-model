@@ -22,9 +22,10 @@ use surrealdb::engine::any::Any;
 
 use super::handlers::{ProjectReq, resolve_identity};
 use super::{ApiError, AppState};
-use aios_database::data_interface::increment_host::{DataPhase, ManualEnqueueOptions};
-use aios_database::data_interface::dbnum_state::{self, DbnumState};
-use aios_database::data_interface::write_state::{self, WriteState};
+use aios_database::runtime_exec::increment_host::{DataPhase, ManualEnqueueOptions};
+use aios_database::store_ops::dbnum_state::{self, DbnumState};
+use aios_database::store_ops::write_state;
+use aios_increment::write_state::WriteState;
 
 /// 一个读库分项的上限：库一断，SDK 会把查询挂在自动重连上永不返回（同 `/health` 的分项预算）。
 const READ_BUDGET: Duration = Duration::from_secs(15);
@@ -461,7 +462,7 @@ async fn live_file_latest(libraries: &[DbnumState], warnings: &mut Vec<String>) 
         files
             .into_iter()
             .map(|(dbnum, db_type, path)| {
-                let latest = aios_database::data_interface::model_source::latest_source_version_of_file(
+                let latest = aios_database::fast_model::model_source::latest_source_version_of_file(
                     dbnum,
                     &db_type,
                     FsPath::new(&path),
@@ -515,7 +516,8 @@ pub async fn project_meta(
     let registered = budgeted("读登记表", dbnum_state::list_registered()).await.map_err(ApiError::from_domain)?;
     let meta = meta_states(registered);
     let mut warnings = Vec::new();
-    let scope = match state.mgr.update_scope(Some(&identity.mdb)).await {
+    let manual = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr);
+    let scope = match manual.update_scope(Some(&identity.mdb)).await {
         Ok(scope) => Some(scope),
         Err(error) => {
             warnings.push(format!(
@@ -556,7 +558,7 @@ pub async fn project_meta(
         .into_iter()
         .map(|library| {
             let exclusion = scope.as_ref().and_then(|scope| {
-                state.mgr.exclusion(
+                manual.exclusion(
                     scope,
                     owner_or(&library.owner_project, &identity.project),
                     &library.db_type,
@@ -725,12 +727,12 @@ pub async fn project_meta_reinitialize(
         return Err(ApiError::conflict("read-through data face has no ingested data to reinitialize"));
     }
     let registered = budgeted("读登记表", dbnum_state::list_registered()).await.map_err(ApiError::from_domain)?;
-    let scope = state.mgr.update_scope(Some(&identity.mdb)).await.map_err(ApiError::from_domain)?;
+    let manual = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr);
+    let scope = manual.update_scope(Some(&identity.mdb)).await.map_err(ApiError::from_domain)?;
     let eligible: BTreeSet<u32> = meta_states(registered)
         .into_iter()
         .filter(|library| {
-            state
-                .mgr
+            manual
                 .exclusion(
                     &scope,
                     owner_or(&library.owner_project, &identity.project),
@@ -742,8 +744,7 @@ pub async fn project_meta_reinitialize(
         .map(|library| library.dbnum)
         .collect();
     let dbnums = pick_reinitialize_targets(&eligible, req.dbnums.as_deref()).map_err(ApiError::bad_request)?;
-    let mut receipt = state
-        .mgr
+    let mut receipt = manual
         .enqueue_manual_update_with(
             &identity.project,
             Some(&identity.mdb),

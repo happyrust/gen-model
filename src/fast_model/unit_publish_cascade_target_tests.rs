@@ -7,13 +7,13 @@
 use e3d_model::increment::AffectedClosure;
 
 use super::*;
-use crate::data_interface::generation_root::{
+use crate::model_domain::generation_root::{
     GenerationRoot, GenerationRootKind, enumerate_generation_roots, refno_from_e3d, refno_to_e3d,
     resolve_delivery_unit_types,
 };
-use crate::data_interface::manual_update::{ DeliveryUnitSummary, UnitPublishHint, UnitTask, collect_unit_tasks, };
-use crate::data_interface::structural_connection::{ StructuralConnectionCascade, roots_on_owner_chain, };
-use crate::data_interface::window_root_plan::{
+use crate::runtime_exec::manual_update::{ DeliveryUnitSummary, UnitPublishHint, UnitTask, collect_unit_tasks, };
+use crate::model_domain::structural_connection::{ StructuralConnectionCascade, roots_on_owner_chain, };
+use crate::fast_model::window_root_plan::{
     PersistedRoot, WindowImpact, WindowRootPlan, WindowRootSources, change_metadata_tier,
     plan_window_roots,
 };

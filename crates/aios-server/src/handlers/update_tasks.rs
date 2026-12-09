@@ -30,8 +30,7 @@ pub async fn update_preview(
             "message": "read-through preview only schedules model/cache refresh; applied_sesno is unchanged"
         })));
     }
-    let preview = state
-        .mgr
+    let preview = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr)
         .preview_manual_update(&identity.project, Some(&identity.mdb))
         .await
         .map_err(ApiError::from_domain)?;
@@ -68,7 +67,7 @@ pub async fn update_execute(
         let attributes = state.element_attributes.clone();
         let increment = state.increment.clone();
         tokio::spawn(async move {
-            aios_database::data_interface::startup_reconcile::reconcile_model_coverage_at_startup(
+            aios_database::runtime_exec::startup_reconcile::reconcile_model_coverage_at_startup(
                 &increment,
             )
             .await;
@@ -89,14 +88,14 @@ pub async fn update_execute(
             })),
         ));
     }
-    let mut receipt = state
-        .mgr
-        .enqueue_manual_update(
-            &identity.project,
-            Some(&identity.mdb),
-            req.dbnums.as_deref(),
-        )
-        .await;
+    let mut receipt =
+        aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr)
+            .enqueue_manual_update(
+                &identity.project,
+                Some(&identity.mdb),
+                req.dbnums.as_deref(),
+            )
+            .await;
     // `/update/execute` is an explicit operator trigger, not a passive startup
     // rescan.  Even when every selected dbnum is already at its watermark, the
     // request must release durable model/room backlog for this process.  Without
@@ -104,7 +103,7 @@ pub async fn update_execute(
     state.increment.arm_auto_work();
     // 人工执行是通用的「再试一次」（2026-11-12）：数据已是最新、模型侧却停着 / 退避着的库，上面那次扫描已经
     // 清了它们的失败账与失败根的退避（回执 `model_retry_released`）；这里把它们的模型补算这就重排，并把
-    aios_database::data_interface::manual_update::requeue_released_model_catch_up(
+    aios_database::runtime_exec::manual_update::requeue_released_model_catch_up(
         &state.increment,
         &mut receipt,
     )
@@ -112,7 +111,7 @@ pub async fn update_execute(
     // 摄入形态下目录库不进数据批次（ADR-058 D1），上面那次扫描对「目录换了版」一声不响；
     let increment_for_cat = state.increment.clone();
     tokio::spawn(async move {
-        aios_database::data_interface::model_coverage::reconcile_catalogue_versions_now(
+        aios_database::fast_model::model_coverage::reconcile_catalogue_versions_now(
             &increment_for_cat,
             "update-execute",
         )
@@ -126,7 +125,7 @@ pub async fn update_execute(
     // GitHub #73：生成器身份核对与目录核对对称——显式执行时也核一次「这个库的几何是哪一版生成器算的」，
     let increment_for_gen = state.increment.clone();
     tokio::spawn(async move {
-        aios_database::data_interface::generator_reconcile::reconcile_generator_now(
+        aios_database::runtime_exec::generator_reconcile::reconcile_generator_now(
             &increment_for_gen,
             "update-execute",
         )
@@ -160,7 +159,7 @@ pub struct TaskListQuery {
 
 /// `/tasks` 的一页：注册表里的（含未收口的）⊕ 落盘归档里注册表已经没有的，按 `created_at` 倒序，
 pub(crate) fn tasks_page(
-    registry: &aios_database::data_interface::task_registry::TaskRegistry,
+    registry: &aios_database::store_ops::task_registry::TaskRegistry,
     state: Option<&str>,
     kind: Option<&str>,
     before: Option<&str>,
@@ -169,7 +168,7 @@ pub(crate) fn tasks_page(
     let want = limit.saturating_add(1);
     let live = registry.list_before(state, kind, before, want);
     let live_ids = registry.task_ids();
-    let archived = aios_database::data_interface::task_history_log::TaskHistory::global()
+    let archived = aios_database::store_ops::task_history_log::TaskHistory::global()
         .page(&live_ids, state, kind, before, want);
     let mut rows: Vec<(String, serde_json::Value)> = live
         .iter()
@@ -222,7 +221,7 @@ pub async fn task_get(
             .map(Json)
             .map_err(|e| ApiError::from_domain(e.into()));
     }
-    aios_database::data_interface::task_history_log::TaskHistory::global()
+    aios_database::store_ops::task_history_log::TaskHistory::global()
         .get(&id)
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("task_id 不存在: {id}")))
@@ -246,7 +245,7 @@ pub async fn task_changes(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let created_at = match state.tasks.get(&id) {
         Some(entry) => entry.created_at,
-        None => aios_database::data_interface::task_history_log::TaskHistory::global()
+        None => aios_database::store_ops::task_history_log::TaskHistory::global()
             .get(&id)
             .and_then(|row| {
                 row.get("created_at")
@@ -255,7 +254,7 @@ pub async fn task_changes(
             })
             .ok_or_else(|| ApiError::not_found(format!("task_id 不存在: {id}")))?,
     };
-    let changes = aios_database::data_interface::task_change_list::ChangeStore::global()
+    let changes = aios_database::fast_model::task_change_list::ChangeStore::global()
         .get(&id, &created_at)
         .ok_or_else(|| {
             ApiError::not_found(format!(
@@ -264,7 +263,7 @@ pub async fn task_changes(
         })?;
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     let cursor = query.cursor.unwrap_or(0).min(changes.items.len());
-    let items: Vec<&aios_database::data_interface::task_change_list::ElementChange> =
+    let items: Vec<&aios_database::fast_model::task_change_list::ElementChange> =
         changes.items.iter().skip(cursor).take(limit).collect();
     let next = cursor + items.len();
     Ok(Json(json!({

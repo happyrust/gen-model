@@ -903,7 +903,7 @@ impl SharedEnv {
 
 impl crate::upgrade_run::Env for SharedEnv {
     fn snapshot(&self) -> Option<crate::backend::StackState> {
-        let mut snap = self.site.stack()?;
+        let mut snap = self.site.fresh_stack()?;
         if self.site.mock {
             if self.mock_busy_secs > 0 && self.started.elapsed() < Duration::from_secs(self.mock_busy_secs as u64) {
                 if let Some(b) = snap.backend.as_mut() {

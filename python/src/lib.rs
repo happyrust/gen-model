@@ -95,7 +95,7 @@ fn connect(py: Python<'_>, config: Option<String>, cwd: Option<PathBuf>) -> PyRe
             // 与 run_cli 同款（D11/ADR-010）：磁盘脚本之后再灌一遍编译期内置
             // 函数快照——目录序里 hh 排在 hd 之后，不矫正的话连接层的
             // fn::room_code 停在 hh 语义，与服务行为漂移。
-            aios_database::data_interface::embedded_surql::define_embedded_functions().await
+            aios_database::store_ops::embedded_surql::define_embedded_functions().await
         })
     })
     .map_err(anyhow_to_py)?;
@@ -149,7 +149,7 @@ fn header(py: Python<'_>, path: PathBuf) -> PyResult<Py<PyAny>> {
 }
 
 fn header_impl(path: &Path) -> anyhow::Result<serde_json::Value> {
-    let info = aios_database::data_interface::db_file_header::DbFileHeader::read(path)?;
+    let info = aios_e3d_record::db_file_header::DbFileHeader::read(path)?;
     Ok(serde_json::json!({
         "db_type": info.db_type,
         "dbnum": info.dbnum,
@@ -163,7 +163,7 @@ fn header_impl(path: &Path) -> anyhow::Result<serde_json::Value> {
 /// 这个路径是不是候选 AVEVA 库文件（名字形态 + 文件头两道门）。
 #[pyfunction]
 fn is_db_file(path: PathBuf) -> bool {
-    aios_database::data_interface::increment_manager::is_candidate_db_file(&path)
+    aios_database::runtime_exec::increment_manager::is_candidate_db_file(&path)
 }
 
 /// 同项目抽取家族归并（ADR-028）：主库 + 唯一 `_NNNN` → 选叶子、父层进 shadowed；
@@ -173,7 +173,7 @@ fn collapse_extract_files(
     py: Python<'_>,
     entries: Vec<(String, u32, PathBuf)>,
 ) -> PyResult<Py<PyAny>> {
-    let result = aios_database::data_interface::extract_family::collapse_extract_families(entries);
+    let result = aios_database::e3d_direct::extract_family::collapse_extract_families(entries);
     let mut duplicate_keys: Vec<_> = result
         .duplicate_keys
         .into_iter()
@@ -201,7 +201,7 @@ fn collapse_extract_files(
 /// 父层索引里有、叶子索引里没有的 refno 个数。基线只在 gap>0 时补缺。
 #[pyfunction]
 fn parent_gap_refno_count(leaf: PathBuf, parent: PathBuf) -> PyResult<usize> {
-    aios_database::data_interface::extract_family::parent_gap_refno_count(&leaf, &parent)
+    aios_database::e3d_direct::extract_family::parent_gap_refno_count(&leaf, &parent)
         .map_err(anyhow_to_py)
 }
 
@@ -218,7 +218,7 @@ fn sessions(py: Python<'_>, path: PathBuf) -> PyResult<Py<PyAny>> {
 }
 
 fn sessions_impl(path: &Path) -> anyhow::Result<serde_json::Value> {
-    let sessions = aios_database::data_interface::db_file_header::session_chain(path)?;
+    let sessions = aios_e3d_record::db_file_header::session_chain(path)?;
     let rows = sessions
         .into_iter()
         .map(|session| {
@@ -267,12 +267,12 @@ fn element_impl(path: &Path, refno: &str, sesno: Option<u32>) -> anyhow::Result<
         .map_err(|_| anyhow::anyhow!("refno 形态不认识: {refno}（要 a_b / a/b / pe:a_b）"))?;
     let frozen = match sesno {
         Some(sesno) => {
-            aios_database::data_interface::frozen_source::FrozenSource::capture_at(path, sesno)
+            aios_e3d_record::frozen_source::FrozenSource::capture_at(path, sesno)
         }
-        None => aios_database::data_interface::frozen_source::FrozenSource::capture(path),
+        None => aios_e3d_record::frozen_source::FrozenSource::capture(path),
     }
     .map_err(|error| anyhow::anyhow!("冻结 dabacon 源失败: {error}"))?;
-    let data = aios_database::data_interface::e3d_collector::read_element_at(&frozen, parsed)?;
+    let data = aios_database::e3d_direct::e3d_collector::read_element_at(&frozen, parsed)?;
     Ok(convert::ele_data_to_json(&data, frozen.target_sesno()))
 }
 
@@ -308,11 +308,11 @@ fn net_window(
             let target =
                 u32::try_from(end).map_err(|_| anyhow::anyhow!("窗口终点会话号非法: {end}"))?;
             // 与生产同一份收集器（e3d-io 底座）：冻结源钉在窗口终点，再做两端索引差分。
-            let frozen = aios_database::data_interface::frozen_source::FrozenSource::capture_at(
+            let frozen = aios_e3d_record::frozen_source::FrozenSource::capture_at(
                 &path, target,
             )
             .map_err(|error| anyhow::anyhow!("冻结 dabacon 源失败: {error}"))?;
-            let outcome = aios_database::data_interface::e3d_collector::collect_net_window(
+            let outcome = aios_database::e3d_direct::e3d_collector::collect_net_window(
                 &frozen,
                 start..=end,
                 frozen.db_type(),
@@ -323,7 +323,7 @@ fn net_window(
                 ("modified".into(), serde_json::json!(0usize)),
             ]);
             for operation in outcome.window.values().flatten() {
-                use aios_database::data_interface::ele_ops::EleOperationDetail;
+                use aios_database::e3d_direct::ele_ops::EleOperationDetail;
                 let key = match &operation.detail {
                     EleOperationDetail::Add(_) => "added",
                     EleOperationDetail::Deleted => "deleted",

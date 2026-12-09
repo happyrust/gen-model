@@ -5,7 +5,7 @@
 parse_pdms_db 内嵌的 `noun_caps.json` / `noun_flags.json`（我方 dict 判据的数据源），
 输出四类差异。不需要 live E3D 进程，也不链接 gen-model。
 
-我方生成根规则复刻自 `src/data_interface/generation_root.rs::resolve_element_generation_root`
+我方生成根规则复刻自 `src/model_domain/generation_root.rs::resolve_element_generation_root`
 的 noun 层面部分：一个 noun 永远不会作为生成根，当且仅当它是 COARSE_HIERARCHY_NOUNS、
 loop/point 容器（`is_loop_container_noun`）、或 NON_DELIVERY_UNIT_NOUNS。
 其余 noun 在某个层级位置上都会被返回为 Normal 根。

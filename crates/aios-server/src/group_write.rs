@@ -1,7 +1,7 @@
 //! 分组写侧 HTTP 入口（GPWL / GPSET / GPITEM）：`POST /api/v1/group/write` 收一批变更，
 //! 登记任务、后台落库，202 回执 `{ "task_id": ... }`，进度与结果走 `/api/v1/tasks/{id}`。
 //! 本文件只做三件事：把请求体的字符串 refno 解析成领域类型、按 `mesh_lod1` 的形状登记与
-//! 收尾任务、把活儿交给 [`group_write_task::run`](aios_database::data_interface::group_write_task::run)。
+//! 收尾任务、把活儿交给 [`group_write_task::run`](aios_database::model_domain::group_write_task::run)。
 
 use axum::Json;
 use axum::extract::State;
@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use aios_core::RefU64;
 use std::str::FromStr;
 
-use aios_database::data_interface::group_write::{ContainerRef, GroupWriteOp, MemberPosition};
-use aios_database::data_interface::group_write_task;
-use aios_database::data_interface::task_registry::{TaskRegistry, TaskState};
+use aios_database::model_domain::group_write::{ContainerRef, GroupWriteOp, MemberPosition};
+use aios_database::model_domain::group_write_task;
+use aios_database::store_ops::task_registry::{TaskRegistry, TaskState};
 use crate::handlers::{ProjectReq, resolve_identity};
 use crate::{ApiError, AppState};
 

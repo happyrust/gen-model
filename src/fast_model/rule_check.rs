@@ -81,8 +81,8 @@ impl RuleCheckHost for GenModelRuleCheckHost {
     fn list_dbnum_watermarks(&self) -> BoxFuture<'_, anyhow::Result<Vec<DbnumWatermarkSnapshot>>> {
         Box::pin(async {
             let (states, write_states) = tokio::try_join!(
-                crate::data_interface::dbnum_state::list_registered(),
-                crate::data_interface::write_state::load_all(),
+                crate::store_ops::dbnum_state::list_registered(),
+                crate::store_ops::write_state::load_all(),
             )?;
             let write_map: BTreeMap<u32, String> = write_states
                 .into_iter()
@@ -136,12 +136,6 @@ pub mod orchestrator {
 pub mod delta {
     use aios_core::RefU64;
     pub use aios_rule_check::delta::*;
-
-    pub fn changed_refnos_from_incr_result(
-        incr: &crate::data_interface::increment_pipeline::IncrResult,
-    ) -> Vec<RefU64> {
-        aios_rule_check::delta::dedup_valid_changed_refnos(incr.all_changed_refnos())
-    }
 }
 
 pub mod room {
@@ -149,7 +143,7 @@ pub mod room {
 
     pub use aios_rule_check::room::*;
 
-    use crate::data_interface::direct_tree::DirectTreeService;
+    use crate::model_domain::direct_tree::DirectTreeService;
 
     pub fn find_sites_by_name(service: &DirectTreeService, needle: &str) -> Vec<(RefU64, String)> {
         let Ok(hits) = service.search_names(needle) else {

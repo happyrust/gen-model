@@ -56,7 +56,7 @@
         ],
         "geometry": "以 E3D 为准：/CBLP-LTG-101-01B 的拐点跟着节点走（世界系包围盒 x 向长了 439.12），其余 8 根不变",
         "geometry_e3d": "E3D 实测：电缆区 9 根里正好 1 根变了——/CBLP-LTG-101-01B；还原之后 9 根逐件相同。",
-        "why": "core EVALAT 规则 E（GATREF：路由节点变了，路过的电缆重算）；现行实现 src/data_interface/cable_endpoint.rs（变了的 HATTA / TATTA / RATTA / RNODE 直接触发，经 EXTGEO 的 STAREF / ENDREF 反查电缆），开关 model_cable_endpoint_cascade 现在默认开。联动分类表第 13、14 行写着语料里「只动路由、电缆不动」的自然窗口是 0——这两对宏就是造这种窗口的。"
+        "why": "core EVALAT 规则 E（GATREF：路由节点变了，路过的电缆重算）；现行实现 src/model_domain/cable_endpoint.rs（变了的 HATTA / TATTA / RATTA / RNODE 直接触发，经 EXTGEO 的 STAREF / ENDREF 反查电缆），开关 model_cable_endpoint_cascade 现在默认开。联动分类表第 13、14 行写着语料里「只动路由、电缆不动」的自然窗口是 0——这两对宏就是造这种窗口的。"
       },
       "status": "verified",
       "known_gap": null,
@@ -115,7 +115,7 @@
         ],
         "geometry": "以 E3D 为准：/CBLP-LTG-101-01B 跟着偏移后的节点走（世界系 y -199.94、z +99.93），其余 8 根不变",
         "geometry_e3d": "E3D 实测：电缆区 9 根里正好 1 根变了——/CBLP-LTG-101-01B；还原之后 9 根逐件相同。",
-        "why": "core EVALAT 规则 E（GATREF：路由节点变了，路过的电缆重算）；现行实现 src/data_interface/cable_endpoint.rs（变了的 HATTA / TATTA / RATTA / RNODE 直接触发，经 EXTGEO 的 STAREF / ENDREF 反查电缆），开关 model_cable_endpoint_cascade 现在默认开。联动分类表第 13、14 行写着语料里「只动路由、电缆不动」的自然窗口是 0——这两对宏就是造这种窗口的。"
+        "why": "core EVALAT 规则 E（GATREF：路由节点变了，路过的电缆重算）；现行实现 src/model_domain/cable_endpoint.rs（变了的 HATTA / TATTA / RATTA / RNODE 直接触发，经 EXTGEO 的 STAREF / ENDREF 反查电缆），开关 model_cable_endpoint_cascade 现在默认开。联动分类表第 13、14 行写着语料里「只动路由、电缆不动」的自然窗口是 0——这两对宏就是造这种窗口的。"
       },
       "status": "verified",
       "known_gap": null,

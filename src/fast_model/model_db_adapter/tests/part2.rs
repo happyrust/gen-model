@@ -235,7 +235,7 @@ async fn a_targeted_recompute_writes_the_recalc_panels_own_topology_edge() {
 #[tokio::test]
 async fn a_panel_that_regains_geometry_elsewhere_drops_its_stale_members_through_the_durable_edges()
  {
-    use crate::data_interface::room_reverse::{self, ReverseLookup};
+    use crate::fast_model::room_sync::room_reverse::{self, ReverseLookup};
     use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
     use std::collections::BTreeSet;
     let dir = tempfile::tempdir().unwrap();
@@ -317,8 +317,8 @@ async fn a_panel_that_regains_geometry_elsewhere_drops_its_stale_members_through
 #[tokio::test]
 async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes_only_those_roots()
  {
-    use crate::data_interface::room_recompute::{RoomRecomputeScope, scope_for_task};
-    use crate::data_interface::room_reverse::{ self, ReverseLookup, RoomRoots, fold_parked, park_foreign_hits, };
+    use crate::fast_model::room_sync::room_recompute::{RoomRecomputeScope, scope_for_task};
+    use crate::fast_model::room_sync::room_reverse::{ self, ReverseLookup, RoomRoots, fold_parked, park_foreign_hits, };
     use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
     use std::collections::{BTreeMap, BTreeSet};
     const LIB_B: u32 = RefNo::new(24382, 1).dbno();
@@ -488,8 +488,8 @@ async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes
 /// （Q = R1 2000–3000 → 4000–5000，也记进账本）。
 #[tokio::test]
 async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_calculator() {
-    use crate::data_interface::room_recompute::{ PanelSwap, RoomRecomputeScope, library_alignment_owed, scope_for_task, };
-    use crate::data_interface::room_reverse::{self, ReverseLookup};
+    use crate::fast_model::room_sync::room_recompute::{ PanelSwap, RoomRecomputeScope, library_alignment_owed, scope_for_task, };
+    use crate::fast_model::room_sync::room_reverse::{self, ReverseLookup};
     use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
     use std::collections::BTreeSet;
     let a1 = ROOM_ROOT_A;
@@ -668,7 +668,7 @@ async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_cal
 /// （`align_room_acks_along_chain`）：链上任一代的对齐到链尾，链外的（正是这种证据）与没算房间的不动。
 #[tokio::test]
 async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_resident_returns() {
-    use crate::data_interface::room_recompute::{
+    use crate::fast_model::room_sync::room_recompute::{
         AckedRoot, DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task,
         scope_for_task,
     };
@@ -809,7 +809,7 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
 /// 现在：刷盘一组按 g2 写边、而库上盖章的是 g1 → 随那一组同一笔事务在水位行记 `model_room_stray_generations += [g2]`
 #[tokio::test]
 async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_the_recompute() {
-    use crate::data_interface::room_recompute::{DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task};
+    use crate::fast_model::room_sync::room_recompute::{DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task};
     use crate::fast_model::room_resident::RoomReferenceRefresh;
     let a1 = ROOM_ROOT_A;
     let a2 = RefNo::new(24383, 30);
@@ -931,7 +931,7 @@ async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_t
 #[tokio::test]
 async fn a_stray_generation_written_before_the_restart_forces_the_whole_library_even_when_another_generation_is_witnessed()
  {
-    use crate::data_interface::room_recompute::{
+    use crate::fast_model::room_sync::room_recompute::{
         DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task, scope_for_task,
     };
     use crate::fast_model::room_resident::RoomReferenceRefresh;
@@ -1328,14 +1328,14 @@ async fn room_off_keeps_model_settlement_and_an_explicit_rebuild_after_reenable_
     .await.expect("persist model while room membership is disabled");
     assert!(without_rooms.failed.is_empty(), "{:?}", without_rooms.failed);
     assert_eq!(without_rooms.room_edges, 0);
-    let model_tail = crate::data_interface::task_end::commit_task_end_on(
+    let model_tail = crate::runtime_exec::task_end::commit_task_end_on(
         &db,
-        &crate::data_interface::task_end::TaskEnd {
+        &aios_increment::task_end::TaskEnd {
             dbnum: BATCH_DBNUM,
             target_sesno: 42,
             data: None,
             target_time: None,
-            model: Some(crate::data_interface::task_end::TaskModelOutcome {
+            model: Some(aios_increment::task_end::TaskModelOutcome {
                 all_roots_ok: true,
                 dead_roots: 0,
                 catalogue_sessions: None,
@@ -1380,8 +1380,11 @@ fn room_membership_is_computed_per_root_before_the_write_and_rides_the_same_tran
     let group_call_at = batched.find("match persist_group(").expect("过了关卡的根才逐根进事务");
     assert!(stage_at < failed_at && failed_at < group_call_at, "顺序：逐根算房间 → 算不出来的根剔出组 → 组事务");
     let group = pin_slice(&production, "async fn persist_group(", "\npub async fn ensure_root_cached(");
+    let aux_helper = pin_slice(&production, "pub(crate) fn render_root_auxiliary_sql(", "async fn persist_group(");
+    assert!(aux_helper.contains("sql.push_str(room_statements)"), "辅助渲染保留房间边优先拼接: {aux_helper}");
     let render_at = group.find("render_record_chunks(&live.claimed, mode, &mut tube_slots)").expect("几何段按条数切块渲染");
-    let attach_at = group.find("sql.push_str(&live.room_statements)").expect("房间边拼进这一根的末块");
+    assert!(group.contains("&live.room_statements,"), "组渲染传入本根房间边: {group}");
+    let attach_at = group.find("append_to_last_piece(&mut rendered, aux.sql)").expect("房间边拼进这一根的末块");
     // 收尾段没有逐根的章要盖（ADR-079）；唯一的 epilogue 是调用方给的 F3 落库那一句（水位行上一格，不是逐根回执）。
     let pack_at = group
         .find("pack_publication_transactions(&prelude, &pieces, epilogue, touches_geometry)")
@@ -1433,15 +1436,15 @@ fn room_membership_is_computed_per_root_before_the_write_and_rides_the_same_tran
     // 生产调用方：dbnum 任务在开工时冻一次（`TaskRoomCalculator::freeze()`，一任务一台，B/T1）；
     // 没有任务语境的 process-store 发布仍按组冻一次（`frozen_room_calculator()`）。
     for (file, source, freeze) in [
-        ("model_refresh.rs", include_str!("../../../data_interface/model_refresh.rs").to_string(), "frozen_room_calculator()"),
+        ("model_refresh.rs", include_str!("../../../runtime_exec/model_refresh.rs").to_string(), "frozen_room_calculator()"),
         (
             "batch_worker.rs",
             [
-                include_str!("../../../data_interface/batch_worker/task_context.rs"),
-                include_str!("../../../data_interface/increment_host.rs"),
+                include_str!("../../../runtime_exec/task_context.rs"),
+                include_str!("../../../runtime_exec/increment_host.rs"),
                 include_str!("../../../../crates/aios-increment/src/failure.rs"),
-                include_str!("../../../data_interface/batch_worker/runner.rs"),
-                include_str!("../../../data_interface/batch_worker.rs"),
+                include_str!("../../../runtime_exec/batch_worker/runner.rs"),
+                include_str!("../../../runtime_exec/batch_worker.rs"),
             ]
             .into_iter()
             .map(|src| src.split_once("\n#[cfg(test)]").map_or(src, |(prod, _)| prod))

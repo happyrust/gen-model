@@ -33,7 +33,7 @@ async fn note_unlinked_valves() {
     };
     for refno in refnos {
         let target = refno.to_string();
-        crate::data_interface::geom_error::note_equip_floor_miss(&target, "VALV", "no_floor_below")
+        crate::store_ops::geom_error::note_equip_floor_miss(&target, "VALV", "no_floor_below")
             .await;
     }
     clear_linked_valves().await;
@@ -61,7 +61,7 @@ async fn clear_linked_valves() {
     };
     // 一条 DELETE 替掉 500+ 条逐条销账：逐条一个请求在真库实测要 2～3 秒。
     if let Err(error) =
-        crate::data_interface::geom_error::clear_equip_floor_misses(&targets).await
+        crate::store_ops::geom_error::clear_equip_floor_misses(&targets).await
     {
         log::warn!("[geom_error] 阀门批量销账失败 {} 个目标: {error:#}", targets.len());
     }

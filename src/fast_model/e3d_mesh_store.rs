@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use aios_core::shape::pdms_shape::PlantMesh;
 use anyhow::{Context, bail};
 use e3d_io::refno::RefNo;
-use e3d_model::elmodl::GeometryId;
-use e3d_model::primitive_instance::PrimitiveMeshKey;
+use e3d_model::elmodl::{GeneratedElement, GeometryId};
+use e3d_model::primitive_instance::{PrimitiveMeshKey, canonical_primitive_mesh};
+use e3d_model::transform::dmat4_to_affine4x3;
 use sha2::{Digest, Sha256};
 
 const BAKED_MESH_DOMAIN: &[u8] = b"e3d-model/baked-mesh/v2\0";
@@ -65,7 +66,7 @@ pub struct E3dPersistReport {
 
 impl E3dPersistReport {
     /// 把一根的粗网格账并进来。`known_skipped`（此前判过不值得）与 `skipped`（这次判的）对报表
-    pub(crate) fn note_lod1(&mut self, bake: crate::fast_model::mesh_lod1::Lod1Bake) {
+    pub(crate) fn note_lod1(&mut self, bake: crate::fast_model::model_types::Lod1Bake) {
         self.lod1_written += bake.written;
         self.lod1_reused += bake.reused;
         self.lod1_skipped += bake.skipped + bake.known_skipped;
@@ -339,85 +340,7 @@ const LINES_FILE_MAGIC: &[u8; 4] = b"E3DL";
 const LINES_FILE_VERSION: u16 = 1;
 const LINES_HEADER_BYTES: usize = 16;
 
-/// 3D 线框的语义图层分类（与 2026-11-27 全链路线框规范 D1 及 `e3d-sdk::LineKind` 逐码一致）。
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum LineKind {
-    /// 参考网格线与圆弧（`REFGLN` / `REFGAR`）。
-    Grid,
-    /// 制图辅助线框（`AIDLIN` / `AIDCIR` / `AIDARC`）。
-    DraftingAid,
-    /// 地形等高线（`TRNCUR`）。
-    Terrain,
-    /// 结构/路由/控制节点记号（`SNOD` / `RNODE` / `CNODE`）。
-    Node,
-    /// 目录 `LINE`/`SLINE` 及无规格中心线（`CABLE`/`SCTN`/`GENSEC`/`STRFLT` 等）。
-    Centreline,
-}
-
-impl LineKind {
-    pub const ALL: [Self; 5] = [
-        Self::Grid,
-        Self::DraftingAid,
-        Self::Terrain,
-        Self::Node,
-        Self::Centreline,
-    ];
-
-    pub fn from_noun(noun: &str) -> Self {
-        match noun.trim().to_ascii_uppercase().as_str() {
-            "REFGLN" | "REFGAR" => Self::Grid,
-            "AIDLIN" | "AIDCIR" | "AIDARC" => Self::DraftingAid,
-            "TRNCUR" => Self::Terrain,
-            "SNOD" | "RNODE" | "CNODE" => Self::Node,
-            _ => Self::Centreline,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Grid => "grid",
-            Self::DraftingAid => "drafting_aid",
-            Self::Terrain => "terrain",
-            Self::Node => "node",
-            Self::Centreline => "centreline",
-        }
-    }
-
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::Grid => 0,
-            Self::DraftingAid => 1,
-            Self::Terrain => 2,
-            Self::Node => 3,
-            Self::Centreline => 4,
-        }
-    }
-
-    pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0 => Some(Self::Grid),
-            1 => Some(Self::DraftingAid),
-            2 => Some(Self::Terrain),
-            3 => Some(Self::Node),
-            4 => Some(Self::Centreline),
-            _ => None,
-        }
-    }
-
-    pub fn from_str_name(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "grid" => Some(Self::Grid),
-            "drafting_aid" => Some(Self::DraftingAid),
-            "terrain" => Some(Self::Terrain),
-            "node" => Some(Self::Node),
-            "centreline" => Some(Self::Centreline),
-            _ => None,
-        }
-    }
-}
+pub use crate::fast_model::model_types::LineKind;
 
 /// 线框二进制文件内容寻址键：覆盖独立域标签、`LineKind` 与全部端点浮点位模式。
 pub fn baked_lines_id(kind: LineKind, points: &[f32]) -> String {
@@ -586,6 +509,51 @@ fn repair_lines_file(path: &Path, expected_bytes: &[u8], mismatch: &anyhow::Erro
     verify_lines_file(path, expected_bytes)
         .with_context(|| format!("{} 重写后校验失败", path.display()))?;
     Ok(MeshWrite::Repaired)
+}
+
+pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantMesh, String)> {
+    match element.primitive_instance.as_ref() {
+        Some(instance) => {
+            let canonical = canonical_primitive_mesh(instance.key)?;
+            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*canonical);
+            let mesh_id = canonical_mesh_id(instance.key, &mesh);
+            Ok((mesh, mesh_id))
+        }
+        None => {
+            let mesh = local_generated_mesh(element);
+            let mesh_id = baked_mesh_id(&mesh);
+            Ok((mesh, mesh_id))
+        }
+    }
+}
+
+pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
+    let inverse_world = element.world.inverse();
+    let mut mesh = element.parts.as_deref().map_or_else(
+        || {
+            let local = element.solid.transform(&dmat4_to_affine4x3(inverse_world));
+            crate::fast_model::manifold_csg::manifold_to_plant_mesh(&local)
+        },
+        |parts| {
+            crate::fast_model::manifold_csg::manifolds_to_transformed_plant_mesh(
+                parts,
+                inverse_world,
+            )
+        },
+    );
+    // Catalogue parts are evaluated in world coordinates and localized here.
+    for vertex in &mut mesh.vertices {
+        if vertex.x.abs() < 1e-10 {
+            vertex.x = 0.0;
+        }
+        if vertex.y.abs() < 1e-10 {
+            vertex.y = 0.0;
+        }
+        if vertex.z.abs() < 1e-10 {
+            vertex.z = 0.0;
+        }
+    }
+    crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(mesh)
 }
 
 #[cfg(test)]

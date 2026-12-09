@@ -9,7 +9,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::data_interface::task_registry::TaskRegistry;
+use aios_database::store_ops::task_registry::TaskRegistry;
 use aios_database::rvm_check::{
     RunInput, artifact_path, failed_report, prepare_preflight, prepare_run, project_defaults,
     resolve_tools, rvm_check_busy, task_state_for,
@@ -288,7 +288,7 @@ pub async fn get_run(State(state): State<AppState>, Path(id): Path<String>) -> R
     let entry = state
         .tasks
         .get(&id)
-        .filter(|entry| entry.kind == aios_database::data_interface::task_registry::TASK_KIND_RVM_CHECK)
+        .filter(|entry| entry.kind == aios_database::store_ops::task_registry::TASK_KIND_RVM_CHECK)
         .ok_or_else(|| ApiError::not_found(format!("没有这次 RVM 比对：{id}")))?;
     Ok(Json(json!({
         "task_id": entry.task_id,

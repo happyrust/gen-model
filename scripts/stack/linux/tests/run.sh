@@ -9,14 +9,10 @@ set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 STACK="$HERE/../stack.sh"
 JQ_FOR_TEST="${JQ:-$(command -v jq || true)}"
-[[ -n "$JQ_FOR_TEST" && -x "$JQ_FOR_TEST" ]] || { echo '要有 jq：设环境变量 JQ，或者装到 PATH 里' >&2; exit 1; }
 
 # 只把函数装进来，不执行命令。
 source "$STACK" __lib
 JQ="$JQ_FOR_TEST"
-
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
 
 passed=0; failed=0
 check() {    # 名字 期望 实际：要完全相等
@@ -27,6 +23,25 @@ contains() { # 名字 片段 实际：实际里要有这个片段
 }
 # 当命令跑一次入口，输出（含报错）在 OUT，退出码在 CODE。
 run_stack() { OUT=$(bash "$STACK" "$@" 2>&1); CODE=$?; }
+
+# 跑 cmd_up 本身，替换系统/服务边界；不接网络、不起进程。
+mock_rs_up() (
+    NAME=test CONFIG_PATH=fixture INIT_DBNUMS='' RS_WAIT_SV=true E_KIND=ok E_TEXT=ok
+    enabled_services() { echo rs_server; }; preflight() { :; }; adopt_service() { return 1; }; state_has() { return 1; }
+    service_title() { echo rs-server; }; service_port() { echo 1; }; service_state() { S_STATE=ok; }
+    wait_essential() { :; }; show_essential() { :; }; essential_ok() { return 0; }
+    wait_storage_version() { SV_KIND="$CASE"; SV_TEXT="$CASE"; SV_WAITED=0; }
+    prepare_rs_server_files() { :; }; start_service() { :; }; wait_ready() { :; }; show_status() { :; }
+    update_plant_ui_web_config() { :; }; show_urls() { :; }; CASE="$1"; cmd_up true false
+)
+OUT=$(mock_rs_up mismatch 2>&1); CODE=$?; check '启用的 rs-server 仍被延后：up 非零' 4 "$CODE"; contains '点名未起的服务' '仍未启动' "$OUT"
+OUT=$(mock_rs_up ok 2>&1); CODE=$?; check '启用的 rs-server 已起：up 成功' 0 "$CODE"; contains '全部起好只在成功时出现' '全部起好' "$OUT"
+if [[ "${1:-}" == --deferred-rs-only ]]; then
+    printf '%s\n' "deferred rs-server: $passed passed, $failed failed"; (( failed == 0 )); exit $?
+fi
+[[ -n "$JQ_FOR_TEST" && -x "$JQ_FOR_TEST" ]] || { echo '要有 jq：设环境变量 JQ，或者装到 PATH 里' >&2; exit 1; }
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
 
 # ─────────────────────────── 配置的读法 ───────────────────────────
 

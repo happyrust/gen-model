@@ -2,7 +2,6 @@
 //! 整库初始化与 `/model/generate` 的持久缓存命中都不把根留在内存里（ADR-077 / #146）。
 //! 刚体前移和单元增量只对「本窗口要点名的那几根」回读，读穿（mem）不走这里。
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Instant;
@@ -20,12 +19,13 @@ use surrealdb::sql::Thing;
 use surrealdb::Surreal;
 
 use super::e3d_mesh_store::geometry_record_id;
-use super::e3d_model_service::{manifest_hash, parse_refno};
 use super::model_memory_store::{
-    ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectedTube, RootReceipt, packed_refno,
+    ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectedTube, RootReceipt, manifest_hash,
+    packed_refno,
 };
-use crate::data_interface::generation_root::refno_from_e3d;
-use crate::data_interface::refno_route::refno_dbnum_of;
+use super::model_types::parse_refno;
+use crate::model_domain::generation_root::refno_from_e3d;
+use aios_e3d_record::refno_route::refno_dbnum_of;
 
 /// 回执上的来源标记：这根是从持久库装回来的，落款要现算，不能假装内存里本来就有目标。
 pub(crate) const HYDRATED_VIA: &str = "hydrate";
@@ -46,28 +46,59 @@ pub(crate) struct DurableRootImage {
     pub observed_epoch: u64,
 }
 
-struct Slot {
+#[derive(Default)]
+pub(crate) struct HydratedBatch {
+    armed: bool,
     images: HashMap<RefNo, Result<DurableRootImage, String>>,
     outcomes: HashMap<RefNo, Result<(), String>>,
 }
 
-thread_local! { static SLOT: RefCell<Option<Slot>> = const { RefCell::new(None) }; }
+impl HydratedBatch {
+    pub(crate) fn unarmed() -> Self { Self::default() }
 
-/// 把本窗口已经读好的根挂到当前线程。执行体在同一线程里装入内存。
-pub(crate) struct HydrateGuard;
-
-impl HydrateGuard {
-    pub(crate) fn arm(images: HashMap<RefNo, Result<DurableRootImage, String>>) -> Self {
-        SLOT.with(|slot| {
-            *slot.borrow_mut() = Some(Slot { images, outcomes: HashMap::new(), });
-        });
-        Self
+    pub(crate) fn armed(images: HashMap<RefNo, Result<DurableRootImage, String>>) -> Self {
+        Self {
+            armed: true,
+            images,
+            outcomes: HashMap::new(),
+        }
     }
-}
 
-impl Drop for HydrateGuard {
-    fn drop(&mut self) {
-        SLOT.with(|slot| *slot.borrow_mut() = None);
+    /// 投影仍不完整时，执行体要用的那句回退原因。没武装（读穿 / mem / 测试直接调执行体）保持原句。
+    pub(crate) fn incomplete_reason(&self, root: RefNo) -> String {
+        if !self.armed {
+            return "projection incomplete".to_string();
+        }
+        match self.outcomes.get(&root) {
+            Some(Ok(())) => {
+                "durable hydrate failed: projection still incomplete after load".to_string()
+            }
+            Some(Err(reason)) => reason.clone(),
+            None => match self.images.get(&root) {
+                Some(Err(reason)) => reason.clone(),
+                _ => "durable hydrate failed: no durable image".to_string(),
+            },
+        }
+    }
+
+    /// 把武装好的根装进 `store`。没武装则什么都不做（读穿路径）。
+    pub(crate) fn install_into(&mut self, store: &ModelMemoryStore, mesh_dir: &Path, specs: &[RepublishRoot]) {
+        if !self.armed {
+            return;
+        }
+        // 同库批量预热在读库前拍下的是同一个 `observed_epoch`；前一根 `restore_root` 自己经
+        // `state.insert` 推进了该库的 `commit_epochs`，这里按库记住 `(起点纪元, 本批推进后的当前纪元)`，
+        let mut self_advanced: HashMap<u32, (u64, u64)> = HashMap::new();
+        for spec in specs {
+            let Some(image) = self.images.remove(&spec.root) else {
+                continue;
+            };
+            let outcome = match image {
+                Err(error) => Err(error),
+                Ok(image) => install_one(store, mesh_dir, spec, image, &mut self_advanced),
+            };
+            self.outcomes.insert(spec.root, outcome);
+        }
     }
 }
 
@@ -80,56 +111,6 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn enabled_for(durable: bool, read_through: bool) -> bool { durable && !read_through }
-
-/// 投影仍不完整时，执行体要用的那句回退原因。没武装（读穿 / mem / 测试直接调执行体）保持原句。
-pub(crate) fn incomplete_reason(root: RefNo) -> String {
-    SLOT.with(|slot| {
-        let slot = slot.borrow();
-        let Some(slot) = slot.as_ref() else {
-            return "projection incomplete".to_string();
-        };
-        match slot.outcomes.get(&root) {
-            Some(Ok(())) => {
-                "durable hydrate failed: projection still incomplete after load".to_string()
-            }
-            Some(Err(reason)) => reason.clone(),
-            None => match slot.images.get(&root) {
-                Some(Err(reason)) => reason.clone(),
-                _ => "durable hydrate failed: no durable image".to_string(),
-            },
-        }
-    })
-}
-
-/// 把武装好的根装进 `store`。没武装则什么都不做（读穿路径）。
-pub(crate) fn install_armed(store: &ModelMemoryStore, mesh_dir: &Path, specs: &[RepublishRoot]) {
-    let armed = SLOT.with(|slot| slot.borrow().is_some());
-    if !armed {
-        return;
-    }
-    // 同库批量预热在读库前拍下的是同一个 `observed_epoch`；前一根 `restore_root` 自己经
-    // `state.insert` 推进了该库的 `commit_epochs`，这里按库记住 `(起点纪元, 本批推进后的当前纪元)`，
-    let mut self_advanced: HashMap<u32, (u64, u64)> = HashMap::new();
-    for spec in specs {
-        let image = SLOT.with(|slot| {
-            slot.borrow_mut()
-                .as_mut()
-                .and_then(|slot| slot.images.remove(&spec.root))
-        });
-        let Some(image) = image else {
-            continue;
-        };
-        let outcome = match image {
-            Err(error) => Err(error),
-            Ok(image) => install_one(store, mesh_dir, spec, image, &mut self_advanced),
-        };
-        SLOT.with(|slot| {
-            if let Some(slot) = slot.borrow_mut().as_mut() {
-                slot.outcomes.insert(spec.root, outcome);
-            }
-        });
-    }
-}
 
 fn install_one(
     store: &ModelMemoryStore,
@@ -799,12 +780,13 @@ mod tests {
     fn an_unarmed_executor_keeps_the_projection_incomplete_reason() {
         let store = ModelMemoryStore::default();
         let dir = mesh_dir();
-        install_armed(
+        let mut hydrate = HydratedBatch::unarmed();
+        hydrate.install_into(
             &store,
             &dir,
             &[RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, }],
         );
-        assert_eq!(incomplete_reason(root()), "projection incomplete");
+        assert_eq!(hydrate.incomplete_reason(root()), "projection incomplete");
         assert!(store.receipt(super::super::model_memory_store::ProjectionScope::Current, root()).is_none());
     }
 
@@ -813,10 +795,9 @@ mod tests {
         let store = ModelMemoryStore::default();
         let dir = mesh_dir();
         let spec = RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, };
-        let _guard = HydrateGuard::arm(HashMap::from([(root(), Err("durable hydrate failed: boom".into()))]));
-        install_armed(&store, &dir, &[spec]);
-        assert_eq!(incomplete_reason(root()), "durable hydrate failed: boom");
-        drop(_guard);
+        let mut hydrate = HydratedBatch::armed(HashMap::from([(root(), Err("durable hydrate failed: boom".into()))]));
+        hydrate.install_into(&store, &dir, &[spec]);
+        assert_eq!(hydrate.incomplete_reason(root()), "durable hydrate failed: boom");
         let mismatched = image(vec![record("mesh_a", 50)], 50, 1, 0);
         let reason = rejection(&mismatched, root(), &dir, 41, 42).unwrap();
         assert!(reason.starts_with("durable receipt mismatch:"), "{reason}");
@@ -834,8 +815,8 @@ mod tests {
         std::fs::write(dir.join("mesh_a.mesh"), b"mesh").unwrap();
         let good = image(vec![record("mesh_a", 41)], 41, 1, 0);
         assert!(rejection(&good, root(), &dir, 41, 42).is_none());
-        let _guard = HydrateGuard::arm(HashMap::from([(root(), Ok(good))]));
-        install_armed(
+        let mut hydrate = HydratedBatch::armed(HashMap::from([(root(), Ok(good))]));
+        hydrate.install_into(
             &store,
             &dir,
             &[RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, }],
@@ -844,19 +825,18 @@ mod tests {
             store.root_projection_complete(super::super::model_memory_store::ProjectionScope::Current, root(), &dir),
             "installed root must satisfy the cheap-path precondition"
         );
-        drop(_guard);
         let store = ModelMemoryStore::default();
         let missing = image(vec![record("mesh_missing", 41)], 41, 1, 0);
         let reason = rejection(&missing, root(), &dir, 41, 42).unwrap();
         assert!(reason.contains("durable hydrate failed:") && reason.contains("mesh mesh_missing missing"), "{reason}");
         let stale = image(vec![record("mesh_a", 41)], 41, 1, 9);
-        let _guard = HydrateGuard::arm(HashMap::from([(root(), Ok(stale))]));
-        install_armed(
+        let mut stale_hydrate = HydratedBatch::armed(HashMap::from([(root(), Ok(stale))]));
+        stale_hydrate.install_into(
             &store,
             &dir,
             &[RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, }],
         );
-        let reason = incomplete_reason(root());
+        let reason = stale_hydrate.incomplete_reason(root());
         assert!(reason.contains("durable hydrate failed:") && reason.contains("projection epoch"), "{reason}");
         assert!(store.receipt(super::super::model_memory_store::ProjectionScope::Current, root()).is_none());
     }
@@ -901,8 +881,8 @@ mod tests {
             RepublishRoot { root: inner, baseline_sesno: 1923, target_sesno: 1925 },
             RepublishRoot { root: peer, baseline_sesno: 1923, target_sesno: 1925 },
         ];
-        let _guard = HydrateGuard::arm(images);
-        install_armed(&store, &dir, &specs);
+        let mut hydrate = HydratedBatch::armed(images);
+        hydrate.install_into(&store, &dir, &specs);
         for r in [outer, inner, peer] {
             assert!(
                 store.root_projection_complete(super::super::model_memory_store::ProjectionScope::Current, r, &dir),
@@ -946,11 +926,11 @@ mod tests {
         );
         let fresh_epoch = store.commit_epoch(8000);
         assert_ne!(stale_epoch, fresh_epoch);
-        let _guard = HydrateGuard::arm(HashMap::from([
+        let mut hydrate = HydratedBatch::armed(HashMap::from([
             (root_a, Ok(image(vec![rec_a], 41, 1, stale_epoch))),
             (root_b, Ok(image(vec![rec_b], 41, 1, fresh_epoch))),
         ]));
-        install_armed(
+        hydrate.install_into(
             &store,
             &dir,
             &[
@@ -958,7 +938,7 @@ mod tests {
                 RepublishRoot { root: root_b, baseline_sesno: 41, target_sesno: 42 },
             ],
         );
-        assert!(incomplete_reason(root_a).contains("projection epoch"), "外部真实提交之前读出的陈旧镜像仍必须被拒绝");
+        assert!(hydrate.incomplete_reason(root_a).contains("projection epoch"), "外部真实提交之前读出的陈旧镜像仍必须被拒绝");
         assert!(
             store.root_projection_complete(super::super::model_memory_store::ProjectionScope::Current, root_b, &dir),
             "外部提交之后读出的新镜像照常装入"
@@ -975,7 +955,7 @@ mod tests {
 
     #[tokio::test]
     async fn durable_rows_round_trip_into_a_projection_image() {
-        use super::super::e3d_model_service::transform_value;
+        use super::super::model_types::transform_value;
         use super::super::model_db_adapter::{render_records, WriteMode};
         let db = surrealdb::engine::any::connect("mem://")
             .await.expect("mem");

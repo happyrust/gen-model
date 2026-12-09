@@ -36,13 +36,13 @@ mod issue019_recording;
 
 use aios_core::RefnoEnum;
 use aios_core::pdms_types::RefU64;
-use aios_database::data_interface::db_file_header::DbFileHeader;
-use aios_database::data_interface::direct_store::DirectSchema;
-use aios_database::data_interface::e3d_collector::{open_pinned_set, read_ele_data};
-use aios_database::data_interface::ele_data::EleData;
-use aios_database::data_interface::ele_ops::{EleOperationData, EleOperationDetail};
-use aios_database::data_interface::increment_pipeline::IncrementPipeline;
-use aios_database::data_interface::manual_update::{NetOp, merge_net_changes};
+use aios_e3d_record::db_file_header::DbFileHeader;
+use aios_database::e3d_direct::direct_store::DirectSchema;
+use aios_database::e3d_direct::e3d_collector::{open_pinned_set, read_ele_data};
+use aios_e3d_record::ele_data::EleData;
+use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
+use aios_database::runtime_exec::increment_pipeline::IncrementPipeline;
+use aios_database::runtime_exec::manual_update::{NetOp, merge_net_changes};
 use format::{CaseSpec, SessionFixtureManifest};
 // 性质 h / i（old-pdms-io 的会话索引差分 / 净窗口收集器当参照臂）2026-09-04 随 old-pdms-io 一起删了。
 use std::collections::{BTreeMap, BTreeSet};
@@ -451,8 +451,8 @@ fn snapshot_diff_corroborates_the_net_result() {
 fn frozen_snapshot_accepts_same_file_growth_and_rejects_same_sesno_replacement() {
     let fixture = fixture();
     let work = tempfile::Builder::new().prefix("snapshot-generation-").tempdir().expect("snapshot tempdir");
-    use aios_database::data_interface::e3d_collector::collect_net_window;
-    use aios_database::data_interface::frozen_source::FrozenSource;
+    use aios_database::e3d_direct::e3d_collector::collect_net_window;
+    use aios_e3d_record::frozen_source::FrozenSource;
     let append_path = work.path().join("append-db");
     fs::copy(fixture.cut(25), &append_path).expect("seed sesno 25");
     let append_token = FrozenSource::capture(&append_path).expect("freeze sesno 25");

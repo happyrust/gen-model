@@ -721,7 +721,7 @@ mod tests {
             .collect();
         assert_eq!(candidates.len(), 2);
         store.retire_deleted_root(ProjectionScope::Current, root_a);
-        let (removed, kept) = aios_database::data_interface::mesh_purge::purge_line_files_in(
+        let (removed, kept) = aios_database::runtime_exec::mesh_purge::purge_line_files_in(
             &db,
             dir.path(),
             &store,

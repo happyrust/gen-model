@@ -772,6 +772,13 @@ export function deriveProblems(st, trend, live, ctx) {
 // 旧的 summarizeSiteHealth(st)（c0-servers.js），原来经 deriveProblems 读 agentInfo。
 // 一台站点好不好：和结论栏用同一个判定函数，侧栏和结论栏不会各说各的
 export function summarizeSiteHealth(st, agentInfo) {
+  const h = st.sample_health;
+  const generated = parseTs(st.generated_at);
+  const fresh = h ? Number.isSafeInteger(h.id) && h.id > 0 && Number.isFinite(h.age_ms) && h.age_ms >= 0 && h.age_ms <= STALE_MS && h.consecutive_failures === 0
+    : Number.isFinite(generated) && Date.now() - generated <= STALE_MS;
+  if (!fresh) {
+    return { health: 'warn', word: '采样过期', full: '代理在线，服务状态未知', name: siteNameOf(st) };
+  }
   return siteInfo(deriveOverall(st, deriveProblems(st, null, false, { agentInfo })), st);
 }
 

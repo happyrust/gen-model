@@ -11,14 +11,7 @@ use aios_core::RefU64;
 
 use crate::options::SpecValueRuleConfig;
 
-/// 属主链上的一级：这一级的 noun / NAME 与它的 OWNER。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LineageStep {
-    pub noun: String,
-    pub name: String,
-    /// `None` = 到顶了（WORL 之上没有 OWNER，或 OWNER 指向自己 / 非法）。
-    pub owner: Option<RefU64>,
-}
+pub use crate::model_domain::direct_tree::LineageStep;
 
 /// 属主链的取数：生产是 `DirectTreeService::lineage_step`，单测用查表实现。
 pub trait Lineage {
@@ -26,9 +19,9 @@ pub trait Lineage {
     fn lineage_step(&self, refno: RefU64) -> Option<LineageStep>;
 }
 
-impl Lineage for crate::data_interface::direct_tree::DirectTreeService {
+impl Lineage for crate::model_domain::direct_tree::DirectTreeService {
     fn lineage_step(&self, refno: RefU64) -> Option<LineageStep> {
-        crate::data_interface::direct_tree::DirectTreeService::lineage_step(self, refno)
+        crate::model_domain::direct_tree::DirectTreeService::lineage_step(self, refno)
     }
 }
 

@@ -35,7 +35,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aios_database::data_interface::direct_store::TEMPLATE_DIR_ENV;
+use aios_database::e3d_direct::direct_store::TEMPLATE_DIR_ENV;
 use aios_database::fast_model::e3d_model_service::parse_refno;
 use aios_database::mbd::host::ChainedDbResolver;
 use aios_database::mbd::object::{MbdTypeRules, SubjectKind, civil_view, support_view};

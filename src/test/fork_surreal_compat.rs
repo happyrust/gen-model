@@ -195,7 +195,7 @@ async fn assert_dual_same(case: &str, mem: &Surreal<Any>, fork: &Surreal<Any>, s
 /// 暂存库建库初始化（T0.3）＝生产启动序列减去 update_dbnum_event（F4：该事件
 /// `staging::lifecycle::init_staging_schema`——本套件排练的就是生产那个函数。
 async fn replay_startup_defines(db: &Surreal<Any>) -> anyhow::Result<()> {
-    crate::data_interface::table_parity::init_schema_on(db).await
+    crate::runtime_exec::table_parity::init_schema_on(db).await
 }
 
 async fn info_for_db(db: &Surreal<Any>) -> String {
@@ -359,7 +359,7 @@ async fn owner_block(db: &Surreal<Any>, owner: &str) -> Vec<String> {
 /// 语句一律由生产渲染函数 [`render_pe_owner_replace`] 现渲染，不在这里抄一份字面量：
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_pe_owner_owner_range_delete_agrees() {
-    use crate::data_interface::cata_closure::render_pe_owner_replace;
+    use crate::model_domain::cata_closure::render_pe_owner_replace;
     let Some((mem, fork, _guard)) = dual_dbs("pe_owner_range").await else {
         return;
     };
@@ -1150,7 +1150,7 @@ async fn dual_multi_target_update_sets_every_listed_record_only() {
 /// `'` / `\` 原样往返；`zone_refno` 索引仍可用。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_datacenter_delete_refno_ids_insert_ignore() {
-    use crate::data_interface::increment_pipeline::{DatacenterDeleteRecord, render_datacenter_delete_insert_ignore};
+    use crate::runtime_exec::increment_pipeline::{DatacenterDeleteRecord, render_datacenter_delete_insert_ignore};
     let Some((mem, fork, _guard)) = dual_dbs("datacenter_delete").await else {
         return;
     };
@@ -1258,7 +1258,7 @@ async fn dual_pe_rows_replace_in_place_and_keep_their_edges() {
     let Some((mem, fork, _guard)) = dual_dbs("pe_replace").await else {
         return;
     };
-    let assignments = crate::data_interface::element_batch::PE_REPLACE_ASSIGNMENTS;
+    let assignments = crate::store_ops::element_batch::PE_REPLACE_ASSIGNMENTS;
     let seed = "INSERT IGNORE INTO pe [\
                   { id: pe:⟨8000_30⟩, name: '/OLD', noun: 'BRAN', dbnum: 8000, sesno: 1, deleted: false, owner: pe:⟨8000_31⟩ },\
                   { id: pe:⟨8000_31⟩, name: '/Z', noun: 'ZONE', dbnum: 8000, sesno: 1, deleted: false }];\n\

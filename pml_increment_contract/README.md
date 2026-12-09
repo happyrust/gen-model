@@ -123,7 +123,7 @@ PML 宏：348 个（存盘 317，只读探针 31）
 
 它只校验**资产的内部一致性**，不校验**增量更新的行为正确性**。后者在别的层：
 
-- L0/L1 的 lib 单测在根 crate（`src/data_interface/**` 的 `#[cfg(test)]`，约 40 条）
+- L0/L1 的 lib 单测在根 crate（`src/**` 的 `#[cfg(test)]`，约 40 条）
 - L2 回放夹具在 `tests/increment_replay/cases/`（9 条）
 - L3 真机在 `src/bin/l3_suite.rs` 与 PML 套件的 TTY 执行
 - L4 语料在隔离副本上跑

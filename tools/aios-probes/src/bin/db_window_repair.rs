@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
         args.expect_watermark,
         args.file.display()
     );
-    let report = aios_database::data_interface::window_repair::repair_committed_window(
+    let report = aios_database::runtime_exec::window_repair::repair_committed_window(
         args.dbnum,
         args.from,
         args.to,

@@ -11,7 +11,7 @@ use aios_core::{RefU64, RefnoEnum};
 use parry3d::bounding_volume::Aabb;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::data_interface::generation_root::{refno_from_e3d, refno_to_e3d};
+use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectedGeometry, ProjectionScope};
 use crate::fast_model::model_record_reader::{DurableTubeRow, durable_tube_rows_of_branches};
 

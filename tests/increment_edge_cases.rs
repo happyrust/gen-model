@@ -2,14 +2,15 @@
 //! 补齐 `docs/specs/incr-gen-audit-aux/increment-change-types.md` 与
 //! - CT-W3 / CT-C4：仅戳会计会话 30% 比例护栏净扣、无几何入口门与非 DESI 批次队列隔离；
 
+use aios_e3d_record::ele_data::EleData;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use aios_core::pdms_types::{RefU64, RefU64Vec};
 use aios_core::{NamedAttrValue, RefnoEnum};
-use aios_database::data_interface::{
-    ele_data::EleData,
-    ele_ops::{ChildrenDelta, EleOperationData, EleOperationDetail, ModifiedElement, classify_children_delta},
-    generation_root::{ GenerationRoot, GenerationRootKind, resolve_delivery_unit_types, },
+use aios_database::e3d_direct::ele_ops::{
+    ChildrenDelta, EleOperationData, EleOperationDetail, ModifiedElement, classify_children_delta,
+};
+use aios_database::runtime_exec::{
     increment_host::{
         BatchIntent, BatchState, DataBatch, DataPhase, Enqueued, queue as batch_queue,
     },
@@ -18,6 +19,9 @@ use aios_database::data_interface::{
         merge_net_change_details_with, propagate_deletes_to_descendants, under_xgeometry,
         xgeometry_gates,
     },
+};
+use aios_database::model_domain::{
+    generation_root::{ GenerationRoot, GenerationRootKind, resolve_delivery_unit_types, },
     model_impact::{
         AttributeEffect, ChangeBucket, NoModelTier, OperationImpact, attribute_is_cache_stamp,
         attribute_is_curated_metadata, attribute_is_group_member_pointer,
@@ -29,8 +33,11 @@ use aios_database::data_interface::{
     model_update_plan::ModelWorkAction,
     rigid_motion::{
         CandidateKind, RepublishGate, TransformAnchor, WindowCandidate, classify_transform_roots,
-        nearest_anchor, pure_translation, republish_gate, republish_records, translate_bounds,
+        pure_translation, republish_gate, translate_bounds,
     },
+};
+use aios_database::fast_model::{
+    rigid_republish::{nearest_anchor, republish_records},
     window_root_plan::{
         PersistedRoot, RemovedUnit, WindowImpact, delete_coverage_gap_warning, plan_window_roots,
         uncovered_removed_units,
@@ -887,7 +894,7 @@ fn ct_s6_member_reorder_and_membership_delta_respect_primary_list_gate_and_bucke
     assert!(primary_list_hint("EQUI"));
     assert_eq!(gated_children_delta("BRAN", &base, &reordered), Some(ChildrenDelta::Reordered));
     let bran_reorder = modify_children_op(100, "BRAN", &[1, 2, 3], &[1, 3, 2], 40);
-    let bran_eff = classify_operation_effects(&bran_reorder);
+    let bran_eff = classify_operation_effects(aios_database::e3d_direct::direct_store::DirectSchema::shared().unwrap().attlib(), &bran_reorder);
     assert_eq!(bran_eff.impact(), OperationImpact::Regen);
     assert_eq!(bran_eff.children_delta, Some(ChildrenDelta::Reordered));
     assert_eq!(user_change_buckets(&bran_reorder), vec![(ChangeBucket::MemberChanged, id(100))]);
@@ -895,7 +902,7 @@ fn ct_s6_member_reorder_and_membership_delta_respect_primary_list_gate_and_bucke
         assert!(!primary_list_hint(non_primary));
         assert_eq!(gated_children_delta(non_primary, &base, &reordered), None);
         let op = modify_children_op(101, non_primary, &[1, 2, 3], &[1, 3, 2], 40);
-        let eff = classify_operation_effects(&op);
+        let eff = classify_operation_effects(aios_database::e3d_direct::direct_store::DirectSchema::shared().unwrap().attlib(), &op);
         assert_eq!(eff.children_delta, None);
         assert_eq!(
             eff.impact(),

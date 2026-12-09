@@ -409,6 +409,11 @@ impl Site {
         read(&self.snap).stack.clone()
     }
 
+    /// 动作前的就绪判断不能只看保留下来的服务状态。
+    pub(crate) fn fresh_stack(&self) -> Option<crate::backend::StackState> {
+        read(&self.snap).fresh_stack(Instant::now()).cloned()
+    }
+
     /// 往这个站点的通知里放一条。调用方另外发布快照，`notice_seq` 才变。
     fn notify(&self, kind: NoticeKind, title: String, message: String) {
         let mut ring = lock(&self.notices);
@@ -626,7 +631,7 @@ impl Shared {
             s.seq += 1;
             let x = Extras { agent_version: AGENT_VERSION, instance: &self.instance, active: active.as_ref(), last: last.as_ref(), notice_seq, log_heads, watchdog };
             let assembled = state::assemble(&s, &x);
-            s.snapshot = assembled;
+            s.publish(assembled);
             s.seq
         };
         site.seq_tx.send_replace(seq);
@@ -642,12 +647,13 @@ impl Shared {
                         logs.set_file(LogSourceName::from_svc(svc.svc), svc.log.clone());
                     }
                 }
-                write(&site.snap).stack = Some(*s);
+                write(&site.snap).sampled(*s, Instant::now(), SystemTime::now());
                 true
             }
             BackendEvent::SnapshotFailed { reason } => {
+                write(&site.snap).sample_failed();
                 self.agent_log(LogLevel::Warn, format!("{}后端这一轮没采到快照：{reason}", site.tag()));
-                false
+                true
             }
             BackendEvent::Metrics(m) => {
                 write(&site.snap).metrics = Some(*m);
@@ -3154,7 +3160,7 @@ async fn h_status(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
             Err(_) => return Response::empty(304),
         }
     }
-    let Some(mut snap) = read(&site.snap).snapshot.clone() else { return err(503, code::NOT_READY, "还没有快照") };
+    let Some(mut snap) = read(&site.snap).published_at(Instant::now()) else { return err(503, code::NOT_READY, "还没有快照") };
     state::rewrite_urls(&mut snap.urls, &sh.url_host(req));
     if summary { json(200, &snap.summary()) } else { json(200, &snap) }
 }

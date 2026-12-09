@@ -1,5 +1,5 @@
 //! `GET /api/v1/node/model-status`（spec §4.5.3，ADR-099）：一个节点的模型状态与生成预检。
-//! 只读、不落库。判定、文件侧的计算与缓存都在 [`aios_database::fast_model::node_model_status`]，这里只做四件事：
+//! 只读、不落库。判定、文件侧的计算与缓存都在 [`aios_database::runtime_exec::node_model_status`]，这里只做四件事：
 //! 解 `refno`、拿到直连树、给「数据」一块备好房间初始化门与执行范围的取法（[`LiveProbes`]）、
 //! `POST /api/v1/node/data-ingest`（Spec 041，ADR-103）：人确认后带出节点所属库。同一套解析、取法与错误映射；
 
@@ -11,11 +11,11 @@ use axum::http::StatusCode;
 use e3d_io::refno::RefNo;
 use serde::Deserialize;
 
-use aios_database::data_interface::increment_host::{BatchFailurePeek, NodeOrigin};
-use aios_database::data_interface::direct_tree::DirectTreeService;
-use aios_database::data_interface::node_generate_ingest::{GateRefusal, Probes, QueueFact, ScopeFact};
-use aios_database::data_interface::tidb_manager::AiosDBManager;
-use aios_database::fast_model::node_model_status::{NodeDataIngest, NodeModelStatus, NodeStatusError};
+use aios_database::runtime_exec::increment_host::{BatchFailurePeek, NodeOrigin};
+use aios_database::model_domain::direct_tree::DirectTreeService;
+use aios_database::runtime_exec::node_generate_ingest::{GateRefusal, Probes, QueueFact, ScopeFact};
+use aios_database::runtime_exec::db_manager_host::AiosDBManager;
+use aios_database::runtime_exec::node_model_status::{NodeDataIngest, NodeModelStatus, NodeStatusError};
 use crate::handlers::{ProjectReq, resolve_identity};
 use crate::{ApiError, AppState};
 
@@ -53,14 +53,14 @@ struct LiveProbes<'a> {
 
 impl Probes for LiveProbes<'_> {
     fn queue(&self, dbnum: u32) -> QueueFact {
-        aios_database::data_interface::node_generate_ingest::live_queue_fact(
+        aios_database::runtime_exec::node_generate_ingest::live_queue_fact(
             &self.mgr.increment,
             dbnum,
         )
     }
 
     fn failure(&self, dbnum: u32, file_latest_sesno: u32) -> Option<BatchFailurePeek> {
-        aios_database::data_interface::node_generate_ingest::live_failure_fact(
+        aios_database::runtime_exec::node_generate_ingest::live_failure_fact(
             &self.mgr.increment,
             dbnum,
             file_latest_sesno,
@@ -73,8 +73,9 @@ impl Probes for LiveProbes<'_> {
     }
 
     async fn scope(&self, db_type: &str, dbnum: u32) -> ScopeFact {
-        match self.mgr.update_scope(Some(self.mdb)).await {
-            Ok(scope) => match self.mgr.exclusion(&scope, self.project, db_type, dbnum) {
+        let manual = aios_database::runtime_exec::manual_update::ManualUpdateService::new(self.mgr);
+        match manual.update_scope(Some(self.mdb)).await {
+            Ok(scope) => match manual.exclusion(&scope, self.project, db_type, dbnum) {
                 None => ScopeFact::Admitted,
                 Some(exclusion) => ScopeFact::OutOfScope(exclusion.detail),
             },
@@ -96,7 +97,7 @@ pub async fn node_model_status_for_manager(
     mdb: &str,
 ) -> Result<NodeModelStatus, NodeStatusError> {
     let probes = LiveProbes { mgr, project, mdb };
-    aios_database::fast_model::node_model_status::node_model_status(tree, node, &probes).await
+    aios_database::runtime_exec::node_model_status::node_model_status(tree, node, &probes).await
 }
 
 /// GET /api/v1/node/model-status?refno=a/b
@@ -128,10 +129,9 @@ pub async fn node_data_ingest(
     };
     let tree = direct_tree(&state).await?;
     let probes = LiveProbes { mgr: &state.mgr, project: &identity.project, mdb: &identity.mdb, };
-    aios_database::fast_model::node_model_status::node_data_ingest(tree, node, &probes, |dbnum| {
-        state
-            .mgr
-            .enqueue_node_generation_ingest(&identity.project, &identity.mdb, dbnum, origin)
+    let manual = aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr);
+    aios_database::runtime_exec::node_model_status::node_data_ingest(tree, node, &probes, |dbnum| {
+        manual.enqueue_node_generation_ingest(&identity.project, &identity.mdb, dbnum, origin)
     })
     .await
     .map(Json)

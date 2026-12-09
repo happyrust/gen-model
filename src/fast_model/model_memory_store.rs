@@ -15,10 +15,32 @@ use e3d_model::elmodl::GeometryId;
 use e3d_model::primitive_instance::PrimitiveMeshKey;
 use glam::DMat4;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::data_interface::projection_removal::RemovalAuthority;
-use crate::fast_model::e3d_mesh_store::LineKind;
-use crate::fast_model::e3d_model_service::ModelTarget;
+use crate::fast_model::model_types::{
+    LineKind, ModelFileTarget, ModelTarget, PersistMedium, is_negative_noun, transform_value,
+};
+
+/// 删除方法（[`ModelMemoryStore::retire_roots`]、[`ModelMemoryStore::clear_dbnum`]）要的凭证。
+/// 凭证只许删除入口 `runtime_exec::projection_removal` 发：锁序、墓碑与「先发删除再退役」都在那里定。
+/// 类型住在存储这边是因为存储不能反过来认识上层；编译器因此拦不住别处调 [`RemovalAuthority::issue`]，
+/// 改由守卫 `only_the_removal_entry_issues_the_authority` 拦。
+#[derive(Debug)]
+pub(crate) struct RemovalAuthority(());
+
+impl RemovalAuthority {
+    /// 只给删除入口用，别处调会被上面那条守卫拦下。
+    pub(crate) fn issue() -> Self {
+        Self(())
+    }
+
+    /// 存储自己的单测直接调删除方法时用。
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self(())
+    }
+}
 
 /// 一条记录落在哪个投影域里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +116,7 @@ impl ProjectedGeometry {
     /// e3d-model projection as the Task calculator, never from database rows.
     pub(crate) fn room_inst(&self) -> aios_core::GeomInstQuery {
         use bevy_transform::components::Transform;
-        let refno = crate::data_interface::generation_root::refno_from_e3d(self.source_refno);
+        let refno = crate::model_domain::generation_root::refno_from_e3d(self.source_refno);
         let local = match &self.shape {
             ProjectedShape::Baked => glam::Mat4::IDENTITY,
             ProjectedShape::Canonical {
@@ -215,7 +237,7 @@ pub struct RootPublicationAck {
     pub model_target: Option<ModelTarget>,
     pub room_membership: bool,
     pub room_generation: Option<String>,
-    pub medium: crate::fast_model::model_db_adapter::PersistMedium,
+    pub medium: PersistMedium,
 }
 
 impl RootPublicationAck {
@@ -420,7 +442,6 @@ pub(crate) struct GeometryChange {
 
 impl ScopeState {
     fn toggle_digest(&mut self, record: &ProjectedGeometry) {
-        use sha2::{Digest, Sha256};
         // Include the unique record identity, so equal geometry cannot cancel.
         let bytes = serde_json::to_vec(record).expect("projection is serializable");
         let hash = Sha256::digest(bytes);
@@ -496,7 +517,7 @@ impl ScopeState {
                     continue;
                 };
                 if record.mesh_id.is_empty()
-                    || crate::fast_model::spatial_query::is_negative_noun(&record.noun)
+                    || is_negative_noun(&record.noun)
                     || record.tube.as_ref().is_some_and(|tube| tube.invalid)
                 {
                     continue;
@@ -913,7 +934,7 @@ impl ScopeState {
         let record_ids = self.record_ids_under(root);
         let records = record_ids.iter().filter_map(|id| self.geometries.get(id));
         let (manifest_hash, geometry_count) =
-            crate::fast_model::e3d_model_service::manifest_hash_of(records)
+            manifest_hash_of(records)
                 .expect("projection is serializable");
         receipt.manifest_hash = manifest_hash;
         receipt.geometry_count = geometry_count;
@@ -1106,12 +1127,59 @@ fn approx_record_bytes(record: &ProjectedGeometry) -> usize {
     own + index_copies * (record.record_id.len() + NODE)
 }
 
-/// 一份 [`ModelTarget`] 的字串堆字节（回执与 ACK 各带一份）。
+/// 投影域下的唯一事实：在进程内只读、且只读本方法返回的借用视图。
+/// 下面这三个函数是 `RootReceipt.manifest_hash` 的唯一配方。
+pub(crate) fn manifest_entry(record: &ProjectedGeometry) -> anyhow::Result<(String, Value)> {
+    let geometry_key = serde_json::to_string(&record.geometry_id)?;
+    let mut entry = json!({
+        "geometry_id": serde_json::to_value(&record.geometry_id)?,
+        "mesh": record.mesh_id,
+        "world": transform_value(record.world_transform),
+        "noun": record.noun,
+        "solid": true,
+    });
+    match (&record.tube, &record.shape) {
+        (Some(tube), _) => {
+            entry["route_ordinal"] = json!(tube.route_ordinal);
+            entry["invalid"] = json!(tube.invalid);
+        }
+        (
+            None,
+            ProjectedShape::Canonical {
+                key,
+                local_transform,
+                ..
+            },
+        ) => {
+            entry["local"] = transform_value(*local_transform);
+            entry["primitive_key"] = serde_json::to_value(key)?;
+        }
+        (None, ProjectedShape::Baked) => entry["booled"] = json!(true),
+    }
+    Ok((geometry_key, entry))
+}
+
+pub(crate) fn manifest_hash(records: &[ProjectedGeometry]) -> anyhow::Result<(String, usize)> {
+    manifest_hash_of(records)
+}
+
+pub(crate) fn manifest_hash_of<'a>(
+    records: impl IntoIterator<Item = &'a ProjectedGeometry>,
+) -> anyhow::Result<(String, usize)> {
+    let mut entries = BTreeMap::<String, Value>::new();
+    for record in records {
+        let (key, entry) = manifest_entry(record)?;
+        entries.insert(key, entry);
+    }
+    let digest = hex::encode(Sha256::digest(serde_json::to_vec(&entries)?));
+    Ok((digest, entries.len()))
+}
+
 fn approx_model_target_bytes(target: Option<&ModelTarget>) -> usize {
     let Some(target) = target else {
         return 0;
     };
-    let file = |file: &crate::fast_model::e3d_model_service::ModelFileTarget| {
+    let file = |file: &ModelFileTarget| {
         std::mem::size_of_val(file) + file.db_type.len() + file.file.len() + file.digest.len()
     };
     target.project.len()
@@ -2198,7 +2266,7 @@ impl ModelMemoryStore {
             return 0;
         };
         let belongs = |packed: &i64| {
-            crate::data_interface::refno_route::refno_dbnum_of(RefNo::new(
+            aios_e3d_record::refno_route::refno_dbnum_of(RefNo::new(
                 (*packed >> 32) as u32,
                 *packed as u32,
             )) == Some(dbnum)

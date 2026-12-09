@@ -1558,6 +1558,9 @@ cmd_up() {
     say ''
     show_status false || true
     show_urls "$rs_up"
+    if [[ "$rs_deferred" == true && "$rs_up" != true ]]; then
+        die 4 '其余服务已启动；已启用的 rs-server 因存储版本不一致仍未启动，不能报全部起好'
+    fi
     if [[ "$has_init" == true ]] && (( ${#INIT_ISSUES[@]} > 0 )); then
         local issue_dbs=() item
         for item in "${INIT_ISSUES[@]}"; do issue_dbs+=("${item%%|*}"); done

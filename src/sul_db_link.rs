@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn settle_covers_the_longest_writer_transaction() {
-        assert!(SETTLE >= crate::data_interface::persist_writer::transaction_timeout(usize::MAX));
+        assert!(SETTLE >= crate::store_ops::persist_writer::transaction_timeout(usize::MAX));
     }
 
     #[test]

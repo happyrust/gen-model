@@ -1,6 +1,6 @@
 //! `/api/v1/db-hex`：失败或异常数据库的二进制 Hex 诊断端点（支持内网无法导出文件时拍照或复制排查）。
 //! 这里只做 HTTP 这一层：参数校验、监控目录白名单、按 dbnum 找库文件、取失败原因。
-//! 读文件、定位、解码页头、排版与 CRC 都在 `data_interface::db_hex_inspect`，
+//! 读文件、定位、解码页头、排版与 CRC 都在 `runtime_exec::db_hex_inspect`，
 //! 与失败日志（`batch_failure_log`）共用同一套逻辑。
 
 use std::path::PathBuf;
@@ -13,14 +13,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{ApiError, AppState};
-use aios_database::data_interface::db_hex_inspect::{
+use aios_db_hex::{
     DEFAULT_HEX_LENGTH, DbHexDump, ErrorLocation, HexInspectParams, captured_dump_from_record, find_file_in_roots,
     inspect_file_hex, parse_error_location, parse_offset_param, pick_best_failure_reason, pick_primary_within_roots,
     resolve_extent_path, verify_path_within_roots,
 };
-use aios_database::data_interface::dbnum_state;
-use aios_database::data_interface::increment_host::IncrementHost;
-use aios_database::data_interface::{batch_failure_log, project_paths};
+use aios_database::store_ops::dbnum_state;
+use aios_database::runtime_exec::increment_host::IncrementHost;
+use aios_database::runtime_exec::{batch_failure_log};
+use aios_database::e3d_direct::{project_paths};
 
 #[derive(Debug, Deserialize)]
 pub struct DbHexQuery {
@@ -341,7 +342,7 @@ pub async fn db_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aios_database::data_interface::db_hex_inspect::{HexSource, capture_failure_hex_context};
+    use aios_db_hex::{HexSource, capture_failure_hex_context};
     use serde_json::json;
 
     const ID: &str = "bf-20261203T130914.123-5100-1";

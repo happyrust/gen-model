@@ -7,7 +7,7 @@
 //!   （legacy SQL 是 `array::flatten([id<-pe_owner<-pe, id<-pe_owner<-pe<-pe_owner<-pe])[?noun='PANE']`
 //!   ——孙经**任何**中间 noun，不只 CWALL / CFLOOR；这里逐字照搬）。
 //! - **hh**（`project_hh`）：房间 = `SBFR`，面板 = 直接子元素里的 `PANE`。
-//! 遍历与 [`enumerate_generation_roots_in_subtree`](crate::data_interface::generation_root)
+//! 遍历与 [`enumerate_generation_roots_in_subtree`](crate::model_domain::generation_root)
 //! 同一形状：只认 `SubtreeElement{noun, name, members}` 三格，每个元素恰一次 lookup，成员表
 //! 留在 [`room_panel_groups`]，与 SQL 侧 `'{kw}' in NAME` / `array::last(string::split(NAME,'-'))`
 //! 同义；**空关键字不匹配任何房间**（触发侧 `collect_room_structural_triggers` 同一口径；
@@ -22,11 +22,11 @@ use anyhow::Context;
 use e3d_io::db_element::DbSet;
 use e3d_io::refno::RefNo;
 
-use crate::data_interface::e3d_collector::open_pinned_set;
-use crate::data_interface::generation_root::{
+use crate::e3d_direct::e3d_collector::open_pinned_set;
+use crate::model_domain::generation_root::{
     SubtreeElement, refno_from_e3d, subtree_element_from_set,
 };
-use crate::fast_model::e3d_model_service::SourceIndex;
+use crate::fast_model::source_inputs::SourceIndex;
 use crate::fast_model::room_model::{RoomPanelMap, room_panel_map_from_groups};
 
 /// 房间层级口径：默认按项目在编译期选定，也可通过 `DbOption.toml` 或运行期 `PUT /api/v1/rooms/rule` 覆盖。
@@ -136,7 +136,7 @@ fn room_groups_from_file_parallel(
     if index.owners.len() < ROOM_COLLECT_PARALLEL_MIN_ELEMENTS {
         return room_groups_from_set(set, &index.roots, hierarchy);
     }
-    let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
+    let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
     let db_type = db_type.to_string();
     let file = file.to_path_buf();
     // `map_init` 按迭代分段各开一个池（文件句柄 + 页缓存各自一份）——不能用 thread_local：
@@ -235,7 +235,7 @@ fn room_groups_from_file_bounded(
         return Ok(Vec::new());
     }
 
-    let schema = crate::data_interface::direct_store::DirectSchema::shared()?;
+    let schema = crate::e3d_direct::direct_store::DirectSchema::shared()?;
     let db_type = db_type.to_string();
     let file = file.to_path_buf();
     let build_local = || -> Arc<DbSet> {
@@ -622,7 +622,7 @@ pub(crate) struct FrozenDesignSources {
     /// 各 DESI 的提交令牌，按 dbnum 序。
     pub tokens: Vec<String>,
     /// 各 DESI 的冻结源，按 dbnum 序。
-    pub sources: Vec<crate::data_interface::frozen_source::FrozenSource>,
+    pub sources: Vec<aios_e3d_record::frozen_source::FrozenSource>,
     /// MDB 声明了、搜索根里却没有文件的 DESI `(dbnum, 名字)`（ADR-073 D8）：不在 `sources` 里。
     /// 常驻房间模型按有的文件建、把这份清单带到 `/health` 与启动横幅；此前这里是一句
     pub missing_design: Vec<(u32, String)>,
@@ -662,28 +662,28 @@ pub fn flatten_groups_by_file(by_file: Vec<(u32, Vec<RoomGroup>)>) -> Vec<RoomGr
 pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSources> {
     let option = aios_core::get_db_option();
     let membership =
-        crate::data_interface::mdb_membership::get(&option.project_name, &option.mdb_name)
+        crate::e3d_direct::mdb_membership::get(&option.project_name, &option.mdb_name)
             .map(Ok)
             .unwrap_or_else(|| {
-                crate::data_interface::mdb_membership::resolve(
+                crate::e3d_direct::mdb_membership::resolve(
                     option,
                     &option.project_name,
                     &option.mdb_name,
                 )
-                .map(crate::data_interface::mdb_membership::install)
+                .map(crate::e3d_direct::mdb_membership::install)
             })?;
     let missing_design = membership.missing_design_files();
-    let (pins, _) = crate::fast_model::e3d_model_service::current_mdb_sources()?;
+    let (pins, _) = crate::fast_model::source_inputs::current_mdb_sources()?;
     let desi_pins: Vec<_> = pins
         .into_iter()
         .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
         .collect();
     let capture_tasks = desi_pins.into_iter().map(|pin| {
-        crate::data_interface::increment_manager::remote_io(move || {
+        crate::e3d_direct::primitives::remote_io(move || {
             let sesno = match pin.sesno {
                 Some(sesno) => sesno,
                 None => {
-                    crate::data_interface::model_source::latest_source_version_of_file(
+                    crate::fast_model::model_source::latest_source_version_of_file(
                         pin.dbnum as u32,
                         &pin.db_type,
                         &pin.file,
@@ -691,7 +691,7 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
                     .sesno
                 }
             };
-            crate::data_interface::frozen_source::FrozenSource::capture_at(&pin.file, sesno)
+            aios_e3d_record::frozen_source::FrozenSource::capture_at(&pin.file, sesno)
         })
     });
     let mut sources = futures::future::try_join_all(capture_tasks).await?;
@@ -700,7 +700,7 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
         .iter()
         .map(|source| source.commit_token_json())
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let composite = crate::data_interface::digest::digest(&serde_json::to_vec(&tokens)?);
+    let composite = crate::store_ops::digest::digest(&serde_json::to_vec(&tokens)?);
     Ok(FrozenDesignSources {
         composite,
         tokens,
@@ -714,7 +714,7 @@ struct PendingTopologyMiss {
     index: usize,
     dbnum: u32,
     sesno: u32,
-    source: crate::data_interface::frozen_source::FrozenSource,
+    source: aios_e3d_record::frozen_source::FrozenSource,
     file_token: String,
     key: (u32, u32, String, RoomHierarchy),
     artifact_key: String,
@@ -723,7 +723,7 @@ struct PendingTopologyMiss {
 /// 逐文件取分组：进程内缓存 → 盘上工件 → 都没有的交给 `build_misses` 重扫设计文件，重扫结果写回这两处。
 /// `policy` 为「全部重新生成」（重新初始化房间模型，Spec 036）时前两步**不读**，每个文件都重扫；写回照旧，
 async fn load_topology_groups_with_cache<F, Fut>(
-    sources: &[crate::data_interface::frozen_source::FrozenSource],
+    sources: &[aios_e3d_record::frozen_source::FrozenSource],
     composite: &str,
     hierarchy: RoomHierarchy,
     cache_dir: &Path,
@@ -916,13 +916,13 @@ pub async fn load_room_groups_from_files(
             let tasks = misses.into_iter().map(|miss| {
                 let set = Arc::clone(&set);
                 let hierarchy = hierarchy.clone();
-                crate::data_interface::increment_manager::remote_io(move || {
+                crate::e3d_direct::primitives::remote_io(move || {
                     let started = std::time::Instant::now();
                     let file = miss.source.path().to_path_buf();
                     let dbnum = miss.dbnum;
                     let sesno = miss.sesno;
                     let index =
-                        crate::fast_model::e3d_model_service::scan_index_cached(
+                        crate::fast_model::source_inputs::scan_index_cached(
                             &file,
                             Some(sesno),
                         )
@@ -1450,7 +1450,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_topology_loader_preserves_order_handles_partial_hits_and_propagates_errors() {
-        use crate::data_interface::frozen_source::FrozenSource;
+        use aios_e3d_record::frozen_source::FrozenSource;
         use crate::fast_model::room_load::{GroupLoadCounts, RoomLoadPolicy};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let _serial = group_cache_test_guard();
@@ -1587,7 +1587,7 @@ mod tests {
 
     #[tokio::test]
     async fn regenerate_rescans_every_file_and_leaves_both_caches_holding_the_fresh_groups() {
-        use crate::data_interface::frozen_source::FrozenSource;
+        use aios_e3d_record::frozen_source::FrozenSource;
         use crate::fast_model::room_load::{GroupLoadCounts, RoomLoadPolicy};
         use std::sync::atomic::{AtomicUsize, Ordering};
         type Built = Vec<(

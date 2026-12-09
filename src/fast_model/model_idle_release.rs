@@ -234,11 +234,11 @@ fn busy_now() -> bool {
     if HOLDS.load(Ordering::Acquire) > 0 {
         return true;
     }
-    let gate = crate::fast_model::concurrency::snapshot();
+    let gate = crate::store_ops::concurrency::snapshot();
     if gate.active > 0 || gate.waiting > 0 {
         return true;
     }
-    if crate::data_interface::task_registry::TaskRegistry::global().has_running_data_batch() {
+    if crate::store_ops::task_registry::TaskRegistry::global().has_running_data_batch() {
         return true;
     }
     let write_behind = crate::fast_model::model_write_behind::snapshot();
@@ -253,7 +253,7 @@ fn commit_bytes() -> usize {
 fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRelease {
     let started = Instant::now();
     let commit_before = commit_bytes();
-    let inputs = crate::fast_model::e3d_model_service::forget_all_generation_inputs();
+    let inputs = crate::fast_model::source_inputs::forget_all_generation_inputs();
     let overlay_roots_evicted = if overlay_roots > 0 && crate::options::store_mode().is_durable() {
         crate::fast_model::model_memory_store::ModelMemoryStore::global()
             .enforce_root_limit(overlay_roots, crate::options::room_membership())
@@ -377,7 +377,7 @@ mod tests {
         drop(second);
         assert_eq!(HOLDS.load(Ordering::Acquire), before);
 
-        let on_demand = include_str!("../data_interface/on_demand_model.rs").replace("\r\n", "\n");
+        let on_demand = include_str!("../runtime_exec/on_demand_model.rs").replace("\r\n", "\n");
         let scope = on_demand
             .split_once("\n    async fn regenerate_scope(")
             .expect("regenerate_scope").1;

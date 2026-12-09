@@ -97,3 +97,20 @@ pub fn dump(tag: &str) {
         );
     }
 }
+
+/// 启动步骤耗时的人类可读渲染："0.42s" / "3m07.3s" / "1h23m45s"。
+pub(crate) fn fmt_elapsed(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs_f64();
+    if secs < 60.0 {
+        format!("{secs:.2}s")
+    } else if secs < 3600.0 {
+        format!("{}m{:04.1}s", (secs / 60.0) as u64, secs % 60.0)
+    } else {
+        format!(
+            "{}h{}m{:.0}s",
+            (secs / 3600.0) as u64,
+            ((secs % 3600.0) / 60.0) as u64,
+            secs % 60.0
+        )
+    }
+}

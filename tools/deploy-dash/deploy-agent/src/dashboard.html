@@ -9736,6 +9736,14 @@ function deriveProblems(st, trend, live, ctx) {
 	return out;
 }
 function summarizeSiteHealth(st, agentInfo) {
+	const h = st.sample_health;
+	const generated = parseTs(st.generated_at);
+	if (!(h ? Number.isSafeInteger(h.id) && h.id > 0 && Number.isFinite(h.age_ms) && h.age_ms >= 0 && h.age_ms <= 15e3 && h.consecutive_failures === 0 : Number.isFinite(generated) && Date.now() - generated <= 15e3)) return {
+		health: "warn",
+		word: "采样过期",
+		full: "代理在线，服务状态未知",
+		name: siteNameOf(st)
+	};
 	return siteInfo(deriveOverall(st, deriveProblems(st, null, false, { agentInfo })), st);
 }
 function histKey(prefix, activeBase, curSite) {
@@ -15337,6 +15345,34 @@ var useStatusStore = defineStore("status", () => {
 	const conn = ref(newConn());
 	const needsToken = ref(false);
 	const lastStatus = shallowRef(null);
+	const sampleAt = ref(null);
+	const sampleFailures = ref(0);
+	let sampleKey = "";
+	function sampleExpired(now) {
+		return sampleAt.value === null || sampleFailures.value > 0 || now - sampleAt.value > 15e3;
+	}
+	function clearSample() {
+		sampleAt.value = null;
+		sampleFailures.value = 0;
+		sampleKey = "";
+		histWorst = {};
+	}
+	function noteSample(st, generated, now) {
+		const h = st.sample_health;
+		const valid = h && Number.isSafeInteger(h.id) && h.id > 0 && Number.isFinite(h.age_ms) && h.age_ms >= 0 && Number.isSafeInteger(h.consecutive_failures) && h.consecutive_failures >= 0;
+		const key = valid ? "id:" + h.id : !h && Number.isFinite(generated) ? "at:" + generated : "";
+		const at = valid ? now - h.age_ms : Math.min(generated, now);
+		sampleFailures.value = valid ? h.consecutive_failures : 0;
+		if (!key || !Number.isFinite(at)) {
+			sampleKey = "";
+			sampleAt.value = null;
+			return false;
+		}
+		const changed = key !== sampleKey;
+		sampleAt.value = changed || sampleAt.value === null ? at : Math.min(at, sampleAt.value);
+		sampleKey = key;
+		return changed && !sampleExpired(now);
+	}
 	const clockOffset = ref(0);
 	let lastSeq = 0;
 	let lastInstance = "";
@@ -15356,8 +15392,14 @@ var useStatusStore = defineStore("status", () => {
 		const c = conn.value;
 		const st = lastStatus.value;
 		let text = "连接中…", stampCls = "", dotCls = "", tip = "";
-		if (cs === "ok") {
-			text = "更新于 " + fmtClock(c.lastOkAt);
+		const sampleOnly = !!st && sampleExpired(Date.now()) && cs === "ok";
+		if (sampleOnly) {
+			text = sampleFailures.value ? "采集失败" : "采样过期";
+			stampCls = "stale";
+			dotCls = "warn";
+			tip = "代理在线，但没有新的成功采样；服务状态未知。" + (sampleFailures.value ? "连续失败 " + sampleFailures.value + " 次。" : "");
+		} else if (cs === "ok") {
+			text = "更新于 " + fmtClock(sampleAt.value ?? c.lastOkAt);
 			dotCls = "ok";
 			tip = "状态有变化会立刻推过来；没变化时每 25 秒核对一次。";
 			if (st && typeof st.elapsed_ms === "number") tip += `\n代理这次采集用了 ${st.elapsed_ms} 毫秒。`;
@@ -15376,9 +15418,9 @@ var useStatusStore = defineStore("status", () => {
 			stampCls = "error";
 			dotCls = "bad";
 		}
-		const alertOn = cs === "error" || cs === "token";
+		const alertOn = cs === "error" || cs === "token" || sampleOnly;
 		const why = cs === "token" ? "这台服务器要访问令牌" : c.lastErr || "连不上";
-		const tail = st && c.lastOkAt ? `下面是 ${fmtClock(c.lastOkAt)} 的数据。` : "";
+		const tail = st && sampleAt.value !== null ? `下面是 ${fmtClock(sampleAt.value)} 的数据。` : "";
 		return {
 			cs,
 			text,
@@ -15386,10 +15428,10 @@ var useStatusStore = defineStore("status", () => {
 			dotCls,
 			tip,
 			alertOn,
-			alertText: alertOn ? `拿不到状态：${why}。${tail}` : "",
+			alertText: sampleOnly ? tip + tail : alertOn ? `拿不到状态：${why}。${tail}` : "",
 			alertBtn: cs === "token" ? "输入令牌…" : "重试",
-			wrapStale: cs === "stale",
-			wrapError: alertOn && !!st
+			wrapStale: cs === "stale" || sampleOnly,
+			wrapError: (cs === "error" || cs === "token") && !!st
 		};
 	});
 	const hist = shallowRef([]);
@@ -15422,11 +15464,11 @@ var useStatusStore = defineStore("status", () => {
 		}
 	}
 	function histSample() {
-		const st = lastStatus.value, now = Date.now();
-		if (!st || connState(conn.value, needsToken.value, now) !== "ok" || now - histLastAt < 4750) return;
-		const next = hist.value.concat([histPoint(st, histWorst, now)]);
+		const st = lastStatus.value, now = Date.now(), at = sampleAt.value;
+		if (!st || at === null || sampleExpired(now) || connState(conn.value, needsToken.value, now) !== "ok" || at - histLastAt < 4750) return;
+		const next = hist.value.concat([histPoint(st, histWorst, at)]);
 		histWorst = {};
-		histLastAt = now;
+		histLastAt = at;
 		while (next.length && next[0].t < now - 9e5) next.shift();
 		hist.value = next;
 		if (now - histSavedAt > 3e4) histSave();
@@ -15438,18 +15480,26 @@ var useStatusStore = defineStore("status", () => {
 		const st = lastStatus.value;
 		if (!st) return null;
 		const cs = connNow.value;
-		const down = cs === "error" || cs === "token";
+		const disconnected = cs === "error" || cs === "token";
+		const expired = sampleExpired(Date.now());
+		const down = disconnected || expired;
 		const trend = diskTrend(hist.value);
-		const problems = deriveProblems(st, trend, true, {
+		const problems = down ? [] : deriveProblems(st, trend, true, {
 			agentInfo: fleet.agentInfo,
 			waitingMs: waitingMsOf,
 			doctorFinding: useJobsStore().doctorFinding
 		});
-		const o = down ? {
+		const o = disconnected ? {
 			key: cs,
 			word: cs === "token" ? "需要访问令牌" : "拿不到状态",
 			icon: cs === "token" ? "key" : "x",
 			tone: cs === "token" ? "warn" : "bad",
+			count: ""
+		} : expired ? {
+			key: "stale",
+			word: "状态未知",
+			icon: "alert",
+			tone: "warn",
 			count: ""
 		} : deriveOverall(st, problems);
 		const job = activeJob(st);
@@ -15472,6 +15522,10 @@ var useStatusStore = defineStore("status", () => {
 	});
 	const activeSiteInfo = computed$2(() => {
 		const c = ctx.value, st = lastStatus.value;
+		if (c?.o.key === "stale" && st) return {
+			...siteInfo(c.o, st),
+			health: "warn"
+		};
 		return c && st && !c.down ? siteInfo(c.o, st) : null;
 	});
 	fleet.bindActiveSiteInfo(() => activeSiteInfo.value);
@@ -15503,16 +15557,21 @@ var useStatusStore = defineStore("status", () => {
 			noticeFetching = false;
 		}
 	}
-	function ingestStatus(st) {
+	function acceptSnapshot(st) {
 		lastStatus.value = st;
 		const g = parseTs(st.generated_at);
 		if (!isNaN(g)) {
 			const off = Date.now() - g;
 			clockOffset.value = Math.abs(off) > 9e4 ? off : 0;
 		}
-		noteStateSince(stateSince, st, Date.now(), clockOffset.value);
-		histNote(st, histWorst);
-		histSample();
+		if (noteSample(st, g, Date.now())) {
+			noteStateSince(stateSince, st, Date.now(), clockOffset.value);
+			histNote(st, histWorst);
+			histSample();
+		}
+	}
+	function ingestStatus(st) {
+		acceptSnapshot(st);
 		const nSeq = typeof st.notice_seq === "number" ? st.notice_seq : 0;
 		if (!noticeReady) {
 			noticeReady = true;
@@ -15553,9 +15612,9 @@ var useStatusStore = defineStore("status", () => {
 					fails: 0,
 					lastErr: ""
 				};
-				if (res.notModified) histSample();
-				else {
+				if (!res.notModified) {
 					if (res.instance && lastInstance && res.instance !== lastInstance) {
+						clearSample();
 						lastSeq = 0;
 						lastNoticeSeq = 0;
 						noticeReady = false;
@@ -15614,6 +15673,7 @@ var useStatusStore = defineStore("status", () => {
 		lastNoticeSeq = 0;
 		noticeReady = false;
 		needsToken.value = false;
+		clearSample();
 		conn.value = newConn();
 		useRsForwardStore().resetLoadState();
 	}
@@ -15830,6 +15890,7 @@ var useStatusStore = defineStore("status", () => {
 		waitingMsOf,
 		recentNotices,
 		lastNoticeSeq: () => lastNoticeSeq,
+		acceptSnapshot,
 		restartStatusPoll,
 		tick,
 		refreshNow,
@@ -15859,6 +15920,7 @@ var useStatusStore = defineStore("status", () => {
 				noticeReady = false;
 				recentNotices.value = [];
 				lastStatus.value = null;
+				clearSample();
 				needsToken.value = false;
 				conn.value = newConn();
 				stateSince = {};

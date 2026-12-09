@@ -386,7 +386,7 @@ pub(crate) fn members_from_records(
     let present = records
         .iter()
         .map(|record| record.source_refno)
-        .map(|source| crate::data_interface::generation_root::refno_from_e3d(source).refno())
+        .map(|source| crate::model_domain::generation_root::refno_from_e3d(source).refno())
         .collect::<HashSet<_>>();
     let mut unresolved = candidates
         .iter()
@@ -410,7 +410,7 @@ pub(crate) fn members_from_records(
                     Ok(mut some) => edges.append(&mut some),
                     Err(_) => {
                         failed.insert(
-                            crate::data_interface::generation_root::refno_from_e3d(
+                            crate::model_domain::generation_root::refno_from_e3d(
                                 record.source_refno,
                             )
                             .refno(),
@@ -525,13 +525,13 @@ async fn library_alignment_current(dbnums: &BTreeSet<u32>) -> Option<bool> {
     }
     let mut all_current = true;
     for dbnum in dbnums {
-        let generation = match crate::data_interface::dbnum_state::read(*dbnum).await {
+        let generation = match crate::store_ops::dbnum_state::read(*dbnum).await {
             // `model_room_generation` 只在整库重算全过后才回盖本代，自带证据——不叠加
             // `model_sesno > 0`（issue #56：不跑模型管线的节点该格恒 0，但房间边是真的算齐了）。
             Ok(Some(state)) => state.model_room_generation,
             _ => None,
         };
-        if !crate::query_service::library_room_alignment_is_current(generation.as_deref()) {
+        if !super::room_resident::library_room_alignment_is_current(generation.as_deref()) {
             all_current = false;
         }
     }

@@ -4,9 +4,9 @@
 //! 跑法：`cargo test --test pipe_spec_forensics -- --nocapture`（需本机 ams 样例库 + 模板目录）。
 
 use aios_core::RefU64;
-use aios_database::data_interface::cata_closure::CataDbLocator;
-use aios_database::data_interface::direct_index::INDEX_DIR_ENV;
-use aios_database::data_interface::direct_store::{DbPin, DirectSchema, DirectStore};
+use aios_database::model_domain::cata_closure::CataDbLocator;
+use aios_e3d_record::direct_index::INDEX_DIR_ENV;
+use aios_database::e3d_direct::direct_store::{DbPin, DirectSchema, DirectStore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -164,7 +164,7 @@ fn dump_spec_sele_tree() {
 /// 端到端：真实 CATA 库上 `DirectSpecCatalog` 的回环验证——
 #[test]
 fn spec_catalog_roundtrip() {
-    use aios_database::data_interface::direct_spec_catalog::DirectSpecCatalog;
+    use aios_database::e3d_direct::direct_spec_catalog::DirectSpecCatalog;
     use pipe_model::SpecCatalog;
     let Some((db, templates)) = fixtures() else {
         return;
@@ -290,7 +290,7 @@ fn hit_bands_cover(store: &DirectStore, hit: RefU64, qa: &[(String, String)]) ->
 
 #[test]
 fn spec_catalog_roundtrip_by_family() {
-    use aios_database::data_interface::direct_spec_catalog::DirectSpecCatalog;
+    use aios_database::e3d_direct::direct_spec_catalog::DirectSpecCatalog;
     use pipe_model::SpecCatalog;
     use std::collections::BTreeMap;
     let Some((db, templates)) = fixtures() else {
@@ -390,8 +390,8 @@ fn spec_catalog_roundtrip_by_family() {
 ///    断言返回 refno 的 dbnum 与属主库一致且不撞既有 refno。
 #[test]
 fn pipe_catalog_session_probe() {
-    use aios_database::data_interface::direct_pipe_catalog::{ DirectPipeCatalog, probe_writable_dbnums, };
-    use aios_database::data_interface::mdb_membership::{DESI_STYP, DbAccess, MdbDatabase};
+    use aios_database::e3d_direct::direct_pipe_catalog::{ DirectPipeCatalog, probe_writable_dbnums, };
+    use aios_database::e3d_direct::mdb_membership::{DESI_STYP, DbAccess, MdbDatabase};
     use pipe_model::PipeCatalog;
     let Some((db, templates)) = fixtures() else {
         return;
@@ -475,9 +475,9 @@ fn pipe_catalog_session_probe() {
 ///    属主同库（alloc 水位与 dbnum 路由生效）；
 #[test]
 fn pipe_service_end_to_end_on_real_db() {
-    use aios_database::data_interface::direct_pipe_catalog::DirectPipeCatalog;
-    use aios_database::data_interface::ele_ops::EleOperationDetail;
-    use aios_database::data_interface::pipe_model_adapter::rendered_batch_to_ele_operations;
+    use aios_database::e3d_direct::direct_pipe_catalog::DirectPipeCatalog;
+    use aios_database::e3d_direct::ele_ops::EleOperationDetail;
+    use aios_database::e3d_direct::pipe_model_adapter::rendered_batch_to_ele_operations;
     use pipe_model::render::{EditOp, render_batch};
     use pipe_model::{Context, Flow, PipeCatalog, PipeModel, PipeModelService};
     use std::collections::BTreeSet;

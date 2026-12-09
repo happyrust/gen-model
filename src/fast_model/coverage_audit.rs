@@ -62,7 +62,7 @@ pub async fn audit_segment(target_refnos: &[RefnoEnum], skip_exist: bool) {
         return;
     }
     let noun_refs: Vec<&str> = nouns.iter().map(|s| s.as_str()).collect();
-    let hits = match crate::data_interface::tree_idx::deep_children_by_noun_filter_inst_on(
+    let hits = match crate::store_ops::pe_hierarchy::deep_children_by_noun_filter_inst_on(
         &aios_core::SUL_DB,
         target_refnos,
         &noun_refs,
@@ -174,10 +174,10 @@ async fn count_by_noun(refnos: &[RefnoEnum]) -> anyhow::Result<BTreeMap<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_interface::generation_root::{
+    use crate::model_domain::generation_root::{
         GenerationNode, configured_delivery_unit_types, resolve_element_generation_root,
     };
-    use crate::data_interface::pe_hierarchy::pe_thing_to_refno;
+    use crate::e3d_direct::primitives::pe_thing_to_refno;
     use std::collections::{BTreeSet, HashMap, HashSet};
     use surrealdb::sql::Thing;
 

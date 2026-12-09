@@ -10,6 +10,7 @@
 //!    - 局部变更隔离性：仅修改局部区域构件时，未受影响房间的 `room_relate`、`room_panel_relate`、`room_panel_anchor` 及查询读数零变动；
 //!    - 跨库锚点与软删过滤：验证 `room_panel_anchor` 回退、跨双房插入顺序无关的 `fn::room_relate_of` / `fn::room_height` / `fn::room_top_height` 同步配对，以及已软删构件边过滤。
 
+use aios_e3d_record::ele_data::EleData;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -18,17 +19,18 @@ use aios_core::pdms_types::RefU64;
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::shape::pdms_shape::PlantMesh;
 use aios_core::{NamedAttrValue, RefnoEnum, SUL_DB};
-use aios_database::data_interface::{
-    ele_data::EleData,
-    ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement},
-    embedded_surql::{define_embedded_functions_on, missing_embedded_functions_on},
-    generation_root::{GenerationRoot, GenerationRootKind, resolve_delivery_unit_types},
-    helper::{delete_inst_relate_cascade, delete_inst_relate_subtree},
+use aios_database::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedElement};
+use aios_database::store_ops::embedded_surql::{define_embedded_functions_on, missing_embedded_functions_on};
+use aios_database::runtime_exec::{
+    delete_helper::{delete_inst_relate_cascade, delete_inst_relate_subtree},
     manual_update::{ OwnerNode, OwnershipSnapshot, build_unit_rollup, merge_net_change_details_with, },
+};
+use aios_database::model_domain::{
+    generation_root::{GenerationRoot, GenerationRootKind, resolve_delivery_unit_types},
     model_impact::{classify_operation_effects, raw_dchc_code},
     model_update_plan::ModelWorkAction,
-    window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots},
 };
+use aios_database::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
 use aios_database::fast_model::{
     model_db_adapter::{
         PersistMedium, PersistTarget, WriteMode, persist_root_on, persist_roots_batched,
@@ -759,7 +761,7 @@ async fn c3_3_block_and_primitive_rows_erase_independently_preserving_shared_ins
     assert_eq!(table_count(&db, "tubi_relate").await, 0);
     assert_eq!(table_count(&db, "inst_geo").await, 1, "管身分支重置后共享 inst_geo 仍须保留");
 
-    // 子段 B：helper::delete_inst_relate_cascade 引用计数回收不变量（真实运行在 mem SUL_DB）
+    // 子段 B：delete_helper::delete_inst_relate_cascade 引用计数回收不变量（真实运行在 mem SUL_DB）
     let _guard = acquire_global_mem_db("c3_3_cascade_refcount").await;
     let first = refno_enum(3301);
     let second = refno_enum(3302);
@@ -853,7 +855,7 @@ async fn c3_5_different_dchc_codes_plan_identical_regen_roots_and_persist_identi
     for (attr, expected_code) in cases {
         assert_eq!(raw_dchc_code(attr), Some(expected_code), "字典属性 {attr} 的原始 DCHC 码应为 {expected_code}");
         let op = modified_attr_op(ELBO, "ELBO", attr, 50);
-        let summary = classify_operation_effects(&op);
+        let summary = classify_operation_effects(aios_database::e3d_direct::direct_store::DirectSchema::shared().unwrap().attlib(), &op);
         assert_eq!(
             summary.max_dchc,
             Some(expected_code),

@@ -4,10 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use aios_database::data_interface::element_attributes::{
+use aios_database::e3d_direct::element_attributes::{
     AttributeDiagnostics, AttributeValue, BackupStatus, ElementAttributesResponse,
 };
-use aios_database::data_interface::on_demand_model::{OnDemandModelResult, OnDemandModelStatus};
+use aios_database::runtime_exec::on_demand_model::{OnDemandModelResult, OnDemandModelStatus};
 use serde_json::{Value, json};
 
 const HANDLERS: &str = concat!(
@@ -148,9 +148,23 @@ fn model_generate_base_shape_and_route_enrichment_are_frozen() {
             "status",
         ])
     );
-    let generate = source_section(HANDLERS, "pub async fn model_generate(", "async fn append_publication_state(");
+    let generate = source_section(
+        HANDLERS,
+        "pub async fn model_generate(",
+        "pub(crate) async fn requested_is_group(",
+    );
+    assert!(
+        generate.contains("enrich_single_generate_payload("),
+        "model_generate 应统一通过 model_scope_ops::enrich_single_generate_payload 填充回执字段"
+    );
+    let scope_ops = include_str!("../src/runtime_exec/model_scope_ops.rs");
+    let enrich = source_section(
+        scope_ops,
+        "pub fn enrich_single_generate_payload(",
+        "#[cfg(test)]",
+    );
     assert_json_keys_are_rendered(
-        generate,
+        enrich,
         &[
             "dbnum",
             "model_source",
@@ -188,20 +202,18 @@ fn jeu_pre_refactor_baseline_keeps_observed_and_unknown_values_distinct() {
 
 #[test]
 fn health_dbnums_and_tree_envelopes_are_frozen() {
-    let health = source_section(HANDLERS, "pub async fn health(", "/// GET /api/v1/trace");
+    let health_handler = source_section(HANDLERS, "pub async fn health(", "/// GET /api/v1/trace");
+    assert!(
+        health_handler.contains("runtime_status::collect_health("),
+        "health handler 必须委托 runtime_status::collect_health"
+    );
+    let runtime_health = include_str!("../src/runtime_exec/runtime_status/health.rs");
+    let health = source_section(runtime_health, "fn base_health_payload(", "#[cfg(test)]");
     assert_json_keys_are_rendered(
         health,
         &[
             "status",
             "core",
-            "snapshot_epoch",
-            "session_vector",
-            "route_count",
-            "open_db_count",
-            "cached_elements",
-            "stale_dbnums",
-            "failed_dbnums",
-            "last_targeted_refresh",
             "mirror",
             "features",
             "degraded_sections",
@@ -256,7 +268,15 @@ fn health_dbnums_and_tree_envelopes_are_frozen() {
             "in_memory_db",
         ],
     );
-    let dbnums = source_section(HANDLERS, "pub async fn dbnums(", "pub struct FastDeleteDbnumReq");
+    let dbnums_handler = source_section(HANDLERS, "pub async fn dbnums(", "pub struct FastDeleteDbnumReq");
+    assert!(
+        dbnums_handler.contains("collect_bootstrap_dbnums(")
+            && dbnums_handler.contains("collect_cold_read_through_dbnums(")
+            && dbnums_handler.contains("collect_full_dbnums("),
+        "dbnums handler 必须委托 runtime_status::dbnums"
+    );
+    let runtime_dbnums = include_str!("../src/runtime_exec/runtime_status/dbnums.rs");
+    let dbnums = source_section(runtime_dbnums, "pub fn append_cold_read_through_dbnums(", "#[cfg(test)]");
     assert_json_keys_are_rendered(
         dbnums,
         &[

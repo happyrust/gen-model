@@ -125,7 +125,7 @@ pub struct DbOptionExt {
     /// 命令行 `serve --watch-dbnum` 压过它；SYS meta 不受限。它与
     /// `manual_db_nums` / `exclude_db_nums` 无关（那两个已被剥夺增量否决权），
     /// 也不是 `--debug-dbnum`（那个额外带链路追踪且进不了配置文件）。
-    /// 口径与全部护栏见 [`crate::data_interface::watch_scope`]。
+    /// 口径与全部护栏见 [`crate::runtime_exec::watch_scope`]。
     #[serde(default)]
     pub watch_dbnums: Option<Vec<u32>>,
 
@@ -178,7 +178,7 @@ pub struct DbOptionExt {
     #[serde(default)]
     pub model_full_rebuild_enabled: Option<bool>,
 
-    /// 数据面事务切块上限三件（`data_interface::tx_limits`）：一笔事务的 SQL 字节 / 写行 /
+    /// 数据面事务切块上限三件（`runtime_exec::tx_limits`）：一笔事务的 SQL 字节 / 写行 /
     /// 一块的元素数。不写 = 2 MiB / 5000 / 1000（plan 2026-09-06 §3 D3）。
     #[serde(default)]
     pub data_tx_max_bytes: Option<u64>,
@@ -872,8 +872,8 @@ fn same_dir(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         // 夹具和配置里的 Windows 路径在 Linux 上不存在，按两种斜杠归一后的字面比较。
         _ => {
-            crate::data_interface::project_paths::path_key(a)
-                == crate::data_interface::project_paths::path_key(b)
+            crate::e3d_direct::project_paths::path_key(a)
+                == crate::e3d_direct::project_paths::path_key(b)
         }
     }
 }
@@ -1596,7 +1596,7 @@ fn data_face_notice_for(configured: Option<&str>, env_override: Option<&str>) ->
 /// 配置里的增量监听限定域（`DbOption.toml` 的 `watch_dbnums`，**默认空 = 全范围**）。
 /// 只读扩展字段、不触发 `aios_core::get_db_option()` 的完整配置装载，因此在没有
 /// 命令行 `serve --watch-dbnum` 压过它；生效取值、来源与全部护栏统一由
-/// [`crate::data_interface::watch_scope`] 裁决，别的地方不要直接读这个函数来做
+/// [`crate::runtime_exec::watch_scope`] 裁决，别的地方不要直接读这个函数来做
 pub fn watch_dbnums() -> Vec<u32> {
     normalise_watch_dbnums(load_ext_fields().watch_dbnums.as_deref())
 }
@@ -1604,7 +1604,7 @@ pub fn watch_dbnums() -> Vec<u32> {
 /// 补充成员（`DbOption.toml` 的 `extra_element_dbnums`，**默认空**）：MDB 的 CURD 里没有、
 /// 但要和 MDB 声明的库一样追增量、建模型的设计库，以及它们引用、MDB 也没声明的目录库（CATA
 /// 只进模型面的目录定位，见 ADR-095 D7）。
-/// 只增不减（ADR-095）：它只能往 [`crate::data_interface::update_scope::UpdateScope`] 的
+/// 只增不减（ADR-095）：它只能往 [`crate::e3d_direct::update_scope::UpdateScope`] 的
 /// 放行集合里加库，不能把 MDB 声明的库挡掉——那是 issue #10 `manual_db_nums` 的老路。
 /// 去重保序口径与 [`watch_dbnums`] 相同。
 pub fn extra_element_dbnums() -> Vec<u32> {
@@ -1654,7 +1654,7 @@ pub fn catalogue_project_priority() -> Vec<String> {
 }
 
 /// `project_path` 之外的搜索根（ADR-078 D2），配置里写什么就给什么；归一与去重在
-/// [`crate::data_interface::mdb_closure::search_roots`]。默认空。
+/// [`crate::e3d_direct::mdb_closure::search_roots`]。默认空。
 pub fn project_search_paths() -> Vec<String> {
     load_ext_fields()
         .project_search_paths
@@ -1685,7 +1685,7 @@ fn effective_data_batch_workers(configured: Option<usize>) -> usize {
 }
 
 /// 几何并发闸额度的配置探测（`DbOption.toml` 的 `geometry_workers`，specs/023）。
-/// 返回三态，调用方（`fast_model::concurrency`）据此裁决：
+/// 返回三态，调用方（`store_ops::concurrency`）据此裁决：
 /// * `Ok(None)`——没配（缺文件或缺键），回落默认 = 物理核数；
 /// * `Err(说明)`——配了但**不是 ≥1 的整数**，必须**启动失败**。
 /// 为什么不走 [`DbOptionExtFields`]：扩展表任一字段类型写错时整表回落默认值、
@@ -2769,3 +2769,8 @@ pub fn data_tx_limits_config() -> (Option<u64>, Option<u64>, Option<u64>) {
 
 #[cfg(test)]
 mod tests;
+
+pub fn data_tx_limits() -> aios_increment::tx_limits::DataTxLimits {
+    let (max_bytes, max_write_rows, elements) = data_tx_limits_config();
+    aios_increment::tx_limits::DataTxLimits::from_config(max_bytes, max_write_rows, elements)
+}
