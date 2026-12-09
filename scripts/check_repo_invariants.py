@@ -523,8 +523,9 @@ def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
     return submods, adj
 
 
-def _check_layer_dag(layer: str) -> None:
-    """Ensure production submodules inside a layer form a strict module-path DAG (0 SCCs)."""
+def _layer_cycles(layer: str) -> list[list[str]]:
+    """Reference cycles among a layer's production submodules: its strongly connected components of more than
+    one module, largest first."""
     submods, adj = _layer_submodule_edges(layer)
     idx = 0
     stack: list[str] = []
@@ -559,8 +560,33 @@ def _check_layer_dag(layer: str) -> None:
     for v in sorted(submods):
         if v not in indices:
             strongconnect(v)
-    for comp in sorted(sccs, key=lambda c: (-len(c), c)):
+    return sorted(sccs, key=lambda c: (-len(c), c))
+
+
+def _check_layer_dag(layer: str) -> None:
+    """Ensure production submodules inside a layer form a strict module-path DAG (0 SCCs)."""
+    for comp in _layer_cycles(layer):
         fail(f"{layer} internal cycle ({len(comp)} modules): {', '.join(comp)}")
+
+
+# Submodules still on a reference cycle in the two layers that are not DAGs yet. The numbers only go down: a
+# commit that cuts a cycle lowers its ceiling, and a layer that reaches 0 moves to check_runtime_exec_dag.
+CYCLE_CEILING = {"e3d_direct": 7, "fast_model": 22}
+
+
+def check_cycle_ceiling() -> None:
+    """Keep the cyclic part of e3d_direct and fast_model from growing while it is taken apart."""
+    for layer, ceiling in CYCLE_CEILING.items():
+        cycles = _layer_cycles(layer)
+        on_cycle = sum(len(comp) for comp in cycles)
+        if on_cycle > ceiling:
+            listing = "; ".join(", ".join(comp) for comp in cycles)
+            fail(f"{layer} has {on_cycle} submodules on reference cycles, above the ceiling of {ceiling}: {listing}")
+        elif on_cycle < ceiling:
+            fail(
+                f"{layer} is down to {on_cycle} submodules on reference cycles: lower CYCLE_CEILING[{layer!r}] "
+                f"from {ceiling} to {on_cycle} so the gain is kept"
+            )
 
 
 def check_runtime_exec_dag() -> None:
@@ -766,6 +792,7 @@ def main() -> int:
     check_sealed_seams()
     check_fast_model_seams()
     check_single_manager_impl()
+    check_cycle_ceiling()
 
     if args.check_features:
         res = subprocess.run(
