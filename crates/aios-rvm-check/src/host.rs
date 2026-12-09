@@ -123,13 +123,29 @@ impl RvmCheckHost for StandaloneTestHost {
     fn open_tree(&self, _project: &str, _mdb: &str) -> anyhow::Result<Arc<dyn RvmTreeView>> {
         anyhow::bail!("open_tree unavailable in standalone test host")
     }
-    fn normalize_path_input(&self, raw: &str) -> PathBuf { PathBuf::from(raw.trim().trim_matches('"')) }
+    fn normalize_path_input(&self, raw: &str) -> PathBuf {
+        let trimmed = raw.trim().trim_matches('"');
+        #[cfg(windows)]
+        let normalized = trimmed.replace('/', "\\");
+        #[cfg(not(windows))]
+        let normalized = trimmed.to_string();
+        PathBuf::from(normalized)
+    }
     fn path_key(&self, path: &Path) -> String {
-        let raw = path.to_string_lossy().replace('\\', "/");
+        let mut text = path.to_string_lossy().replace('\\', "/");
         if cfg!(windows) {
-            raw.to_ascii_lowercase()
+            text = text.to_ascii_lowercase();
+            if let Some(rest) = text.strip_prefix("//?/unc/") {
+                text = format!("//{rest}");
+            } else if let Some(rest) = text.strip_prefix("//?/") {
+                text = rest.to_string();
+            }
+        }
+        let trimmed = text.trim_end_matches('/');
+        if trimmed.is_empty() {
+            text
         } else {
-            raw
+            trimmed.to_string()
         }
     }
     fn logical_components(&self, path: &Path) -> Vec<String> {
