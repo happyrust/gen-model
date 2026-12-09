@@ -1240,7 +1240,8 @@ async fn crash_recover_wired_on_startup_and_second_rollback_rejected_409() {
             op: upgrade_apply::op::BEGIN.into(),
             kind: "upgrade".into(),
             session: "u-crashed".into(),
-            services_running: false,
+            services_running: true,
+            queue_state_known: Some(false),
             ..Default::default()
         })
         .unwrap();

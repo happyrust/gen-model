@@ -133,6 +133,7 @@ impl LocatorInputs {
 /// on a successful rebuild; the old locator is never a hit for a different input.
 static LOCATOR_CACHE: Lazy<TokioMutex<HashMap<String, (LocatorInputs, InMemoryCataLocator)>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
+static LOCATOR_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn is_process_db(db: &Surreal<Any>) -> bool {
     std::ptr::eq(db, &*SUL_DB)
@@ -141,7 +142,9 @@ fn is_process_db(db: &Surreal<Any>) -> bool {
 /// 文件身份门控改变后丢弃项目 locator；下一次按当前 watermark 身份重建。别的库没进过缓存，无格可丢。
 pub(crate) async fn invalidate_project_locator_on(db: &Surreal<Any>, project: &str) {
     if is_process_db(db) {
-        LOCATOR_CACHE.lock().await.remove(project);
+        let mut cache = LOCATOR_CACHE.lock().await;
+        LOCATOR_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        cache.remove(project);
     }
 }
 
@@ -204,6 +207,7 @@ impl InMemoryCataLocator {
         watch_policy: &aios_increment::WatchPolicy,
     ) -> anyhow::Result<Self> {
         let scan = dependency_scan_snapshot();
+        let cache_epoch = LOCATOR_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         let manifest = &scan.catalogue;
         if watch_policy.active() && manifest.is_empty() {
             anyhow::bail!("监听限定模式缺少经优先级裁决的 CATA 依赖清单");
@@ -366,10 +370,12 @@ impl InMemoryCataLocator {
         }
 
         if let Some(inputs) = inputs {
-            LOCATOR_CACHE
-                .lock()
-                .await
-                .insert(project.to_string(), (inputs, locator.clone()));
+            let mut cache = LOCATOR_CACHE.lock().await;
+            if LOCATOR_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == cache_epoch
+                && dependency_scan_snapshot().version == scan.version
+            {
+                cache.insert(project.to_string(), (inputs, locator.clone()));
+            }
         }
         Ok(locator)
     }

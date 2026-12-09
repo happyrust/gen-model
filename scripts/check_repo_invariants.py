@@ -660,6 +660,24 @@ def check_sealed_seams() -> None:
         for needle in needles:
             if needle in text:
                 fail(f"{fp.relative_to(REPO_ROOT)} re-exposed forbidden bypass `{needle}`")
+    regex_guards = (
+        (
+            REPO_ROOT / "src/runtime_exec/increment_host.rs",
+            (r"^\s*impl\b[^{;\n]*\bDeref\b", r"\bfn\s+plane\s*\("),
+        ),
+        (
+            REPO_ROOT / "src/fast_model/batch_queue.rs",
+            (r"^\s*impl\b[^{;\n]*\bDeref\b", r"\bfn\s+plane\s*\("),
+        ),
+    )
+    for fp, patterns in regex_guards:
+        if not fp.is_file():
+            fail(f"Missing sealed-seam target: {fp.relative_to(REPO_ROOT)}")
+            continue
+        text = fp.read_text(encoding="utf-8", errors="ignore")
+        for pat in patterns:
+            if re.search(pat, text, re.MULTILINE):
+                fail(f"{fp.relative_to(REPO_ROOT)} re-exposed forbidden bypass `{pat}`")
 
 
 def check_fast_model_seams() -> None:
