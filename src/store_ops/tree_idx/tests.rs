@@ -2256,12 +2256,14 @@ async fn step3_batch_helpers_and_staging_isolation() {
     let (room_panels, room_rest) = subtree_depth_nouns_batch_on(
         &db,
         &[RefnoEnum::from(frmw)],
-        1,
-        2,
-        Some(&["PANE"]),
-        100,
-        false,
-        false,
+        SubtreeDepthQuery {
+            min_depth: 1,
+            max_depth: 2,
+            nouns: Some(&["PANE"]),
+            max_roots: 100,
+            respect_staging: false,
+            require_live_depth1_parent: false,
+        },
     )
     .await.unwrap();
     assert!(room_rest.is_empty());
@@ -2272,12 +2274,14 @@ async fn step3_batch_helpers_and_staging_isolation() {
     let (equip_children, equip_rest) = subtree_depth_nouns_batch_on(
         &db,
         &[RefnoEnum::from(equi)],
-        1,
-        2,
-        None,
-        100,
-        true,
-        true,
+        SubtreeDepthQuery {
+            min_depth: 1,
+            max_depth: 2,
+            nouns: None,
+            max_roots: 100,
+            respect_staging: true,
+            require_live_depth1_parent: true,
+        },
     )
     .await.unwrap();
     assert!(equip_rest.is_empty());

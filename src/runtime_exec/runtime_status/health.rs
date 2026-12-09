@@ -430,13 +430,12 @@ async fn probe_sul_db_health() -> Value {
     sul_db
 }
 
-#[allow(clippy::too_many_arguments)]
-fn base_health_payload(
-    increment: &IncrementHost,
-    ctx: &HealthHttpContext,
+struct BaseHealthPayloadInput<'a> {
+    increment: &'a IncrementHost,
+    ctx: &'a HealthHttpContext,
     core: Value,
     sul_db: Value,
-    read_through: &ReadThroughHealth,
+    read_through: &'a ReadThroughHealth,
     store_reachable: bool,
     worker_alive: bool,
     worker_idle_secs: Option<i64>,
@@ -445,7 +444,24 @@ fn base_health_payload(
     mdb_closure: Value,
     degraded_sections: Vec<&'static str>,
     blocking_conditions: Vec<&'static str>,
-) -> Value {
+}
+
+fn base_health_payload(input: BaseHealthPayloadInput<'_>) -> Value {
+    let BaseHealthPayloadInput {
+        increment,
+        ctx,
+        core,
+        sul_db,
+        read_through,
+        store_reachable,
+        worker_alive,
+        worker_idle_secs,
+        dabacon_tags,
+        http_addresses,
+        mdb_closure,
+        degraded_sections,
+        blocking_conditions,
+    } = input;
     let debug_dbnums = increment.debug_dbnums();
     let (watch_dbnums, watch_origin) = increment.watch_resolved();
     let watch_dbnums_origin = (!watch_dbnums.is_empty()).then(|| watch_origin.describe());
@@ -596,21 +612,21 @@ where
         let mdb_closure = crate::e3d_direct::mdb_closure::latest()
             .map(|plan| plan.health_json())
             .unwrap_or(Value::Null);
-        let mut payload = base_health_payload(
+        let mut payload = base_health_payload(BaseHealthPayloadInput {
             increment,
-            &ctx,
+            ctx: &ctx,
             core,
             sul_db,
-            &read_through,
-            false,
+            read_through: &read_through,
+            store_reachable: false,
             worker_alive,
             worker_idle_secs,
             dabacon_tags,
             http_addresses,
             mdb_closure,
-            disconnected_degraded,
-            Vec::new(),
-        );
+            degraded_sections: disconnected_degraded,
+            blocking_conditions: Vec::new(),
+        });
         payload["dbnum_consistency"] = Value::Null;
         return payload;
     }
@@ -676,21 +692,21 @@ where
         }
     };
 
-    let mut payload = base_health_payload(
+    let mut payload = base_health_payload(BaseHealthPayloadInput {
         increment,
-        &ctx,
+        ctx: &ctx,
         core,
         sul_db,
-        &read_through,
-        true,
+        read_through: &read_through,
+        store_reachable: true,
         worker_alive,
         worker_idle_secs,
         dabacon_tags,
         http_addresses,
         mdb_closure,
-        degraded,
+        degraded_sections: degraded,
         blocking_conditions,
-    );
+    });
     if let Some(object) = payload.as_object_mut() {
         object.insert("essential_data".into(), json!(essential_data));
         object.insert(
@@ -742,36 +758,36 @@ mod tests {
             capabilities: json!({"dbnum_model_ensure": true}),
         };
         let rt = ReadThroughHealth::default();
-        let disconnected = base_health_payload(
-            &increment,
-            &ctx,
-            json!({}),
-            json!({"connected": false}),
-            &rt,
-            false,
-            true,
-            None,
-            json!({}),
-            json!({}),
-            Value::Null,
-            vec!["mirror"],
-            Vec::new(),
-        );
-        let connected = base_health_payload(
-            &increment,
-            &ctx,
-            json!({}),
-            json!({"connected": true}),
-            &rt,
-            true,
-            true,
-            Some(0),
-            json!({}),
-            json!({}),
-            Value::Null,
-            Vec::new(),
-            Vec::new(),
-        );
+        let disconnected = base_health_payload(BaseHealthPayloadInput {
+            increment: &increment,
+            ctx: &ctx,
+            core: json!({}),
+            sul_db: json!({"connected": false}),
+            read_through: &rt,
+            store_reachable: false,
+            worker_alive: true,
+            worker_idle_secs: None,
+            dabacon_tags: json!({}),
+            http_addresses: json!({}),
+            mdb_closure: Value::Null,
+            degraded_sections: vec!["mirror"],
+            blocking_conditions: Vec::new(),
+        });
+        let connected = base_health_payload(BaseHealthPayloadInput {
+            increment: &increment,
+            ctx: &ctx,
+            core: json!({}),
+            sul_db: json!({"connected": true}),
+            read_through: &rt,
+            store_reachable: true,
+            worker_alive: true,
+            worker_idle_secs: Some(0),
+            dabacon_tags: json!({}),
+            http_addresses: json!({}),
+            mdb_closure: Value::Null,
+            degraded_sections: Vec::new(),
+            blocking_conditions: Vec::new(),
+        });
         assert_eq!(disconnected["status"], "degraded");
         assert_eq!(connected["status"], "ok");
         assert_eq!(

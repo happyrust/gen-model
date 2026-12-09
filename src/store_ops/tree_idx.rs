@@ -2593,17 +2593,30 @@ async fn collect_multi_root_targets_on(
     finish_footing_batch_on(db, &before, used_index, targets, fallback, refnos).await
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SubtreeDepthQuery<'a> {
+    pub min_depth: usize,
+    pub max_depth: usize,
+    pub nouns: Option<&'a [&'a str]>,
+    pub max_roots: usize,
+    pub respect_staging: bool,
+    pub require_live_depth1_parent: bool,
+}
+
 /// 批量按相对深度区间 `[min_depth, max_depth]` 读取多根子孙（共享前后各一次 `Footing::read_on`）。
 pub(super) async fn subtree_depth_nouns_batch_on(
     db: &Surreal<Any>,
     roots: &[RefnoEnum],
-    min_depth: usize,
-    max_depth: usize,
-    nouns: Option<&[&str]>,
-    max_roots: usize,
-    respect_staging: bool,
-    require_live_depth1_parent: bool,
+    query: SubtreeDepthQuery<'_>,
 ) -> anyhow::Result<(HashMap<RefnoEnum, Vec<RefU64>>, Vec<RefnoEnum>)> {
+    let SubtreeDepthQuery {
+        min_depth,
+        max_depth,
+        nouns,
+        max_roots,
+        respect_staging,
+        require_live_depth1_parent,
+    } = query;
     if max_depth < min_depth {
         return Ok((HashMap::new(), Vec::new()));
     }

@@ -720,12 +720,14 @@ async fn panels_under_rooms(
         match crate::store_ops::pe_hierarchy::subtree_depth_nouns_batch_on(
             db,
             chunk,
-            1,
-            2,
-            Some(&["PANE"]),
-            INDEX_PANEL_ROOMS,
-            false,
-            false,
+            crate::store_ops::pe_hierarchy::SubtreeDepthQuery {
+                min_depth: 1,
+                max_depth: 2,
+                nouns: Some(&["PANE"]),
+                max_roots: INDEX_PANEL_ROOMS,
+                respect_staging: false,
+                require_live_depth1_parent: false,
+            },
         )
         .await
         {

@@ -18,7 +18,6 @@ use crate::store_ops::dbnum_state::escape_surql_str;
 /// 一范围一行的留痕表（`model_scope_regen:scope_{ref0}_{ref1}`）。
 pub const SCOPE_REGEN_TABLE: &str = "model_scope_regen";
 
-/// `/health` 里点名的条数上限；总数在 `pending`。
 const HEALTH_SAMPLE_LIMIT: usize = 16;
 
 /// 一行留痕：库里读回的形态，也是 `/health.model_scope_regen.samples` 的一项。
@@ -47,7 +46,6 @@ pub struct PendingScope {
     pub in_flight: bool,
 }
 
-/// 一轮范围生成认领的那一行。记失败、删行都按 `run_id` 比对：行被后来的一轮换过身份，就不归这一轮管。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScopeRun {
     pub(crate) refno: String,
@@ -89,7 +87,6 @@ pub fn health_snapshot() -> ScopeRegenHealth {
     }
 }
 
-/// 跨进程也不重号：重启后 `SEQ` 从零数，时间戳把两次进程分开。
 fn next_run_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -106,7 +103,6 @@ fn record_id(refno: &str) -> String {
     format!("{SCOPE_REGEN_TABLE}:scope_{key}")
 }
 
-/// 失败摘要压成一行、截 2000 字（与账本 `last_error` 同一口径）。
 fn summarize(error: &str) -> String {
     error
         .split_whitespace()
@@ -117,7 +113,6 @@ fn summarize(error: &str) -> String {
         .collect()
 }
 
-/// 落行 / 换上新一轮的身份。`started_at`、`failures`、`last_error` 沿用已有的那一行。
 pub(crate) fn render_begin(run: &ScopeRun, root_count: usize) -> String {
     format!(
         "UPSERT {} SET refno = '{}', dbnum = {}, run_id = '{}', root_count = {root_count}, \
@@ -129,7 +124,6 @@ pub(crate) fn render_begin(run: &ScopeRun, root_count: usize) -> String {
     )
 }
 
-/// `UPDATE` 而不是 `UPSERT`：行已被收口删掉（或换给了后来的一轮）时，迟到的失败不许把它造回来。
 pub(crate) fn render_failure(run: &ScopeRun, error: &str) -> String {
     format!(
         "UPDATE {} SET failures = (failures ?? 0) + 1, last_error = '{}', updated_at = time::now() \
@@ -177,7 +171,6 @@ pub async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<PendingScope>>
         .context("decode pending scope regenerations")
 }
 
-/// 强制重生成清理之前落行（只在摄入形态调）。同一范围已有一行（上一轮没收尾）就接着用：换上这一轮
 pub(crate) async fn begin(requested: RefnoEnum, root_count: usize) -> anyhow::Result<ScopeRun> {
     let run = ScopeRun {
         refno: requested.to_pdms_str(),
@@ -213,7 +206,6 @@ fn register(run: &ScopeRun, root_count: usize) {
     scope.in_flight = true;
 }
 
-/// `force = false` 的同一范围请求接手一行：只接**没有一轮在跑**的（启动读回的、或上一轮已收口却没删成的）。
 pub(crate) fn adopt(requested: RefnoEnum) -> Option<ScopeRun> {
     let refno = requested.to_pdms_str();
     let registry = registry();
@@ -225,7 +217,6 @@ pub(crate) fn adopt(requested: RefnoEnum) -> Option<ScopeRun> {
     })
 }
 
-/// 这一轮不再在跑：此后同一范围的 `force = false` 请求可以接手它留下的行。
 fn release(run: &ScopeRun) {
     if let Some(scope) = registry().get_mut(&run.refno)
         && scope.run_id == run.run_id
@@ -234,7 +225,6 @@ fn release(run: &ScopeRun) {
     }
 }
 
-/// 进程内那一条随删行一起摘；被后来的一轮换过身份的留着。
 pub(crate) fn forget_run(run: &ScopeRun) {
     let mut registry = registry();
     if registry
@@ -245,7 +235,6 @@ pub(crate) fn forget_run(run: &ScopeRun) {
     }
 }
 
-/// 一轮跑完的收口。每一根都成了 → 后台等这些根落盘，全部确认了才删行；有根没成 / 整轮报错 → 行留着、
 pub(crate) async fn settle(run: ScopeRun, outcome: Result<&OnDemandModelResult, &anyhow::Error>) {
     release(&run);
     match outcome {

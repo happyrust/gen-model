@@ -959,12 +959,14 @@ async fn child_aabbs_batch(
         match crate::store_ops::pe_hierarchy::subtree_depth_nouns_batch_on(
             &SUL_DB,
             chunk,
-            1,
-            2,
-            None,
-            CHILD_AABB_BATCH,
-            true,
-            true,
+            crate::store_ops::pe_hierarchy::SubtreeDepthQuery {
+                min_depth: 1,
+                max_depth: 2,
+                nouns: None,
+                max_roots: CHILD_AABB_BATCH,
+                respect_staging: true,
+                require_live_depth1_parent: true,
+            },
         )
         .await
         {

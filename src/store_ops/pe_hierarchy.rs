@@ -6,6 +6,7 @@ use surrealdb::engine::any::Any;
 use surrealdb::sql::Thing;
 
 pub(crate) use super::read_via::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
+pub(crate) use super::tree_idx::SubtreeDepthQuery;
 use crate::e3d_direct::primitives::pe_thing_to_refno;
 use super::tree_idx;
 
@@ -111,31 +112,15 @@ pub(crate) async fn equip_targets_batch_on(
     tree_idx::equip_targets_batch_on(db, roots, max_depth, max_roots).await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn subtree_depth_nouns_batch_on(
     db: &Surreal<Any>,
     roots: &[RefnoEnum],
-    min_depth: usize,
-    max_depth: usize,
-    nouns: Option<&[&str]>,
-    max_roots: usize,
-    respect_staging: bool,
-    require_live_depth1_parent: bool,
+    query: SubtreeDepthQuery<'_>,
 ) -> anyhow::Result<(HashMap<RefnoEnum, Vec<RefU64>>, Vec<RefnoEnum>)> {
     if !no_data_batch_running() || !tree_idx::index_reads_enabled() {
         return Ok((HashMap::new(), roots.to_vec()));
     }
-    tree_idx::subtree_depth_nouns_batch_on(
-        db,
-        roots,
-        min_depth,
-        max_depth,
-        nouns,
-        max_roots,
-        respect_staging,
-        require_live_depth1_parent,
-    )
-    .await
+    tree_idx::subtree_depth_nouns_batch_on(db, roots, query).await
 }
 
 pub(crate) async fn visible_inst_refnos_on(
