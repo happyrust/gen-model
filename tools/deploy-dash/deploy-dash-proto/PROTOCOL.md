@@ -76,7 +76,7 @@
 { "schema": 1, "agent_version": "0.1.0", "error": "busy", "message": "另一个任务（17）在跑，等它结束再操作", "busy_job_id": 17 }
 ```
 
-`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`、`collab_unsupported`、`broker_not_installed`、`broker_port_taken`、`db_write_disabled`）、`deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）及 `deploy_dash_proto::site_error_code`（`site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`、`site_name_readonly`，另有和升级共用的 `disk_full`、`not_managed`；见 6.12、6.12.1、6.12.2）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
+`error` 取值见 `deploy_dash_proto::error_code`（`unauthorized`、`bad_request`、`not_found`、`method_not_allowed`、`busy`、`confirm_required`、`services_running`、`backend_down`、`rejected`、`payload_too_large`、`headers_too_large`、`not_supported`、`not_ready`、`internal`、`collab_unsupported`、`broker_not_installed`、`broker_port_taken`、`db_write_disabled`、`version_mismatch`）、`deploy_dash_proto::upgrade_error_code`（`upgrade_disabled`、`upgrade_key_mismatch`、`upgrade_nonce`、`upgrade_signature`、`channel_refused`、`bad_manifest`、`not_managed`、`session_state`、`not_in_manifest`、`offset_mismatch`、`hash_mismatch`、`disk_full`、`nothing_to_rollback`、`agent_kind_mismatch`）及 `deploy_dash_proto::site_error_code`（`site_not_found`、`site_exists`、`site_code_taken`、`site_port_conflict`、`site_dir_exists`、`site_name_invalid`、`site_path_too_long`、`upgrading`、`site_name_readonly`，另有和升级共用的 `disk_full`、`not_managed`；见 6.12、6.12.1、6.12.2）。`message` 是给人看的中文，可以直接显示。`409 offset_mismatch` 同时返回 `ErrorBody` 字段和 `UpgradeBlobAck` 字段（`have`、`complete`、`sha256`、`schema`、`agent_version`）。〔出入〕设计稿 409 的体只有 `{ "busy_job_id" }`，这里统一成 `ErrorBody`。
 
 ### 1.3 游标（日志、提示、任务输出共用）
 
@@ -754,10 +754,11 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 
 ### 6.15 数据管理：`/v1/db/*`〔新增〕
 
-ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表、执行 SurrealQL。代理直连本站点的 SurrealDB（HTTP `POST /rpc`，CBOR），不经后端；不用 `/sql`，它把记录 ID、时间、小数这些都变成字符串（实测）。类型在 `deploy-dash-proto\src\db.rs`，路径常量 `paths::DB_INFO`、`DB_TABLES`、`DB_TABLE`、`DB_RECORDS`、`DB_COUNT`、`DB_RECORD`、`DB_QUERY`、`DB_WRITE`。两样能力，每个站点都报：
+ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表、执行 SurrealQL。代理直连本站点的 SurrealDB（HTTP `POST /rpc`，CBOR），不经后端；不用 `/sql`，它把记录 ID、时间、小数这些都变成字符串（实测）。类型在 `deploy-dash-proto\src\db.rs`，路径常量 `paths::DB_INFO`、`DB_TABLES`、`DB_TABLE`、`DB_RECORDS`、`DB_COUNT`、`DB_RECORD`、`DB_QUERY`、`DB_WRITE`、`DB_STORAGE_VERSION`、`DB_STORAGE_VERSION_STAMP`。三样能力，每个站点都报：
 
 - `db.v1`（`CAP_DB`）：有下面的读接口和 `POST /v1/db/query`。
-- `db.write.v1`（`CAP_DB_WRITE`）：开着写模式（`agent.toml` 的 `db_write`，缺省 `true`），有 `POST /v1/db/write`。`db_write = false` 时不报这一项，`DbInfo.write_allowed` 是 `false`（网页据此把「写模式」按钮置灰、说明原因），`/v1/db/write` 回 403 `db_write_disabled`。
+- `db.storage_version.v1`（`CAP_DB_STORAGE_VERSION`）：有 `GET /v1/db/storage-version` 和 `POST /v1/db/storage-version/stamp`。
+- `db.write.v1`（`CAP_DB_WRITE`）：开着写模式（`agent.toml` 的 `db_write`，缺省 `true`），有 `POST /v1/db/write`。`db_write = false` 时不报这一项，`DbInfo.write_allowed` 是 `false`（网页据此把「写模式」按钮置灰、说明原因），`/v1/db/write` 与 `/v1/db/storage-version/stamp` 回 403 `db_write_disabled`。
 
 带站点的写法照 6.12：`/v1/sites/<名字>/db/…`，连的是那个站点的库。**都要令牌，免令牌模式（6.10）下也一样。**
 
@@ -797,6 +798,8 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 | `GET /v1/db/record?id=` | 记录 ID 的写法，最多 2048 个字 | `DbRecord`：`id`、`record`（没有这条是 `null`） |
 | `POST /v1/db/query` | `DbQueryRequest`：`{ sql }`，最多 256 KB | `DbQueryResult`，用只读账号 |
 | `POST /v1/db/write` | `DbWriteRequest`：`{ sql, confirm }` | `DbQueryResult`，用 root |
+| `GET /v1/db/storage-version` | — | `DbStorageVersionCheck`：对照库内 `storage_version:current` 与后端期望版本（`matched` / `missing` / `mismatch` / `unavailable`）；仅当 `version` 缺失且 `pe` 表无行时回 `missing`，已有 `pe` 数据或 `version` 字段损坏回 `mismatch`（`stored: null`） |
+| `POST /v1/db/storage-version/stamp` | `DbStorageVersionStampRequest`：`{ force, confirm }` | `DbStorageVersionStampResult`：仅在 `version` 缺失且 `pe` 表为空时静默写入；已有不同版本、`version` 损坏、或缺版本号但 `pe` 表非空时非 `force` 一律回 409 `version_mismatch`，`force: true` 且 `confirm: true` 覆盖写入（用 `MERGE` 保留 `schema_version`） |
 
 - **一页记录**：`SELECT * FROM type::table($tb) [WHERE (<filter>)] [ORDER BY <列> ASC|DESC] LIMIT $lim START $start`。表名、条数、起点都是变量；列名照上面的写法转义；`filter` 原样括起来拼进去，靠只读账号兜底。多取一行判断 `has_more`。第一页按某列排序取不到行时（空列）照 Surrealist 退回不排序，`sorted = false`。一页的 JSON 超过 8 MB 时只给前面的行，`has_more = true`，`reason` 写明。20 秒超时。
 - **总数**：`SELECT count() AS count FROM type::table($tb) [WHERE (<filter>)] GROUP ALL`，单独一次请求、10 秒超时，超时回 `state = timeout`（页面写「总数没数出来」，翻页照 `has_more` 走）。
@@ -804,9 +807,11 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 - **查询与写**：`DbQueryResult` 是 `{ mode, statements[], truncated, error_line, error_column, elapsed_ms }`；`mode`（`db_mode`）是 `read` 或 `write`；`elapsed_ms` 是代理量的。`statements[]` 逐条 `DbStatement`：`{ status, time, result, rows, truncated }`，`status` 是库的原话（`OK` / `ERR`），`result` 是带类型标记的值（报错的那条是错误文字），`rows` 是结果为数组时的条数。每条最多给 1000 行，整个答复最多 8 MB，超了截断、标 `truncated`；60 秒超时。整段有语法错误时 `state = parse_error`、`statements` 为空，`reason` 是库的原文（带 `--> [行:列]` 和插入符），`error_line` / `error_column` 是出错位置（从 1 起）。库端超时以后还会把语句算完。
 - **写**：没带 `confirm: true` → 409 `confirm_required`；`db_write = false` → 403 `db_write_disabled`。执行以后代理日志记一行（几条语句、几条报错）。网页进写模式、每次执行都先弹窗确认（ADR-109），代理这边只认 `confirm`。
 
-**错误**：缺参数、参数太长或含控制字符、`dir` 不是 `asc` / `desc`、`start` / `limit` 不是非负整数、过滤超过 2 KB、语句为空或超过 256 KB、请求体认不出 → 400 `bad_request`；没带令牌 → 401（免令牌模式也一样）；方法不对 → 405（六个读接口 `Allow: GET`，`query` / `write` `Allow: POST`）；带站点的路径里没有这个站点 → 404 `site_not_found`。
+**存储版本预检与写入**：`GET /v1/db/storage-version` 通过配置中的 `[backend] exe`（默认 `bin/aios-database.exe`）运行 `version --json` 探测后端期望版本，并在同一次只读查询里读取 `storage_version:current` 与 `SELECT VALUE id FROM pe LIMIT 1;`；二进制缺失或探测失败时回 `status = unavailable`（绝不伪造版本），缺 `version` 且确定 `pe` 为空时才回 `status = missing`，缺 `version` 但 `pe` 非空（或无法证实为空）以及 `version` 格式损坏时均回 `status = mismatch`（`stored = null` 并附 `reason`）。`POST /v1/db/storage-version/stamp` 在只看模式（`--watch`）回 501 `not_supported`；`db_write = false` 回 403 `db_write_disabled`；`force: true` 缺 `confirm: true` 回 409 `confirm_required`；版本不一致、格式损坏、或缺失版本号但 `pe` 表非空且 `!force` 时在单条 SurrealQL 事务内原子判重并回 409 `version_mismatch`；写入用 `UPSERT storage_version:current MERGE $record` 保留 `schema_version` 等字段。
 
-**审计**：读接口不记。`db.query` 的 `args` 是 `{ sql, statements, errors, truncated }`，`sql` 截 2 KB；`db.write` 同样的 `args`，`sql` 截 4 KB，`confirm` 记 `true`；被 403 / 409 挡下的写只记 `{ sql }`，`result` 是错误码。其余情况 `result` 是答复的 `state`。语句进审计前过一遍隐去规则（第 7 节；含口令字样的整段隐去），结果不进审计。
+**错误**：缺参数、参数太长或含控制字符、`dir` 不是 `asc` / `desc`、`start` / `limit` 不是非负整数、过滤超过 2 KB、语句为空或超过 256 KB、请求体认不出 → 400 `bad_request`；没带令牌 → 401（免令牌模式也一样）；方法不对 → 405（七个读接口 `Allow: GET`，`query` / `write` / `storage-version/stamp` `Allow: POST`）；只看模式写版本 → 501 `not_supported`；关闭写模式 → 403 `db_write_disabled`；版本冲突 → 409 `version_mismatch`；带站点的路径里没有这个站点 → 404 `site_not_found`。
+
+**审计**：读接口不记。`db.query` 的 `args` 是 `{ sql, statements, errors, truncated }`，`sql` 截 2 KB；`db.write` 同样的 `args`，`sql` 截 4 KB，`confirm` 记 `true`；被 403 / 409 挡下的写只记 `{ sql }`，`result` 是错误码。`db.storage_version.init_stamp` 与 `db.storage_version.force_stamp` 记录 `{ force, previous, current, written, ns, db }` 及相应错误码（`not_supported` / `db_write_disabled` / `confirm_required` / `version_mismatch`）。其余情况 `result` 是答复的 `state`。语句进审计前过一遍隐去规则（第 7 节；含口令字样的整段隐去），结果不进审计。
 
 **口令一类的属性**（`USER` 表的 `PASS` 等）原样给，不隐去：数据管理是要令牌的管理员工具（ADR-109 第 5 条）。
 

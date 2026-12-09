@@ -2974,6 +2974,8 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "auth.v1",
         // 数据管理（ADR-109）：每个站点都报；库连不连得上看 `/v1/db/info` 的 `state`。
         proto::CAP_DB,
+        // 启动后端前的数据库存储版本预检与写入接口（`/v1/db/storage-version*`）。
+        proto::CAP_DB_STORAGE_VERSION,
     ]
     .iter()
     .map(|s| s.to_string())

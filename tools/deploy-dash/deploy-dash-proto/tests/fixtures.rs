@@ -1170,4 +1170,47 @@ fn init_report_round_trip_and_backward_compatibility() {
     assert_eq!(decode::<JobSkipRequest>("{}").unwrap().dbnum, None);
 }
 
+#[test]
+fn db_storage_version_check_and_stamp_round_trip() {
+    let check = DbStorageVersionCheck {
+        schema: SCHEMA,
+        agent_version: "0.1.18".into(),
+        state: db_state::OK.into(),
+        reason: String::new(),
+        status: StorageVersionStatus::Mismatch,
+        stored: Some(2),
+        expected: 1,
+        schema_version: Some(5),
+        shape: Some("shape note".into()),
+        rebuild: Some("rebuild note".into()),
+        addr: "127.0.0.1:8009".into(),
+        ns: "1516".into(),
+        db: "AvevaMarineSample".into(),
+    };
+    let back: DbStorageVersionCheck = decode(&encode(&check)).unwrap();
+    assert_eq!(back, check);
+
+    let future: DbStorageVersionCheck = decode(r#"{"status":"future_status","expected":3}"#).unwrap();
+    assert_eq!(future.status, StorageVersionStatus::Unknown);
+    assert_eq!(future.expected, 3);
+
+    let req = DbStorageVersionStampRequest { force: true, confirm: true };
+    assert_eq!(decode::<DbStorageVersionStampRequest>(&encode(&req)).unwrap(), req);
+
+    let res = DbStorageVersionStampResult {
+        schema: SCHEMA,
+        agent_version: "0.1.18".into(),
+        state: db_state::OK.into(),
+        reason: String::new(),
+        written: true,
+        forced: true,
+        previous: Some(2),
+        current: 1,
+        addr: "127.0.0.1:8009".into(),
+        ns: "1516".into(),
+        db: "AvevaMarineSample".into(),
+    };
+    assert_eq!(decode::<DbStorageVersionStampResult>(&encode(&res)).unwrap(), res);
+}
+
 

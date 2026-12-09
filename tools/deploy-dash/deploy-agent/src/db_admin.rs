@@ -5,8 +5,12 @@
 //! 查询进审计（`db.query`，语句截 2 KB）；写每次都进审计（`db.write`，语句截 4 KB），代理日志记一行。
 //! 审计里的语句先过一遍代理的隐去规则（含口令字样就整段隐去），结果不进审计。
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -14,12 +18,12 @@ use serde_json::{Value, json};
 use crate::db_access::{self, Auth, DbError};
 use crate::http::{Request, Response};
 use crate::proto::{
-    self, DbCount, DbDefine, DbInfo, DbQueryRequest, DbQueryResult, DbRecord, DbRecordsPage, DbStatement, DbTable, DbTableInfo, DbTables, DbWriteRequest, ErrorBody, LogLevel, db_limits, db_mode,
-    db_state, db_table_kind, error_code as code,
+    self, DbCount, DbDefine, DbInfo, DbQueryRequest, DbQueryResult, DbRecord, DbRecordsPage, DbStatement, DbStorageVersionCheck, DbStorageVersionStampRequest, DbStorageVersionStampResult,
+    DbTable, DbTableInfo, DbTables, DbWriteRequest, ErrorBody, LogLevel, StorageVersionStatus, db_limits, db_mode, db_state, db_table_kind, error_code as code,
 };
 use crate::server::{Shared, Site, redact};
 use crate::surreal_cbor::{self, Cbor, RpcReply};
-use crate::{AGENT_VERSION, db_mock};
+use crate::{AGENT_VERSION, db_mock, stackcfg};
 
 /// 一般的读（表清单、一页记录、一条记录）最多等多久。
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
@@ -30,8 +34,8 @@ const NAME_MAX_CHARS: usize = 256;
 
 pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
-        ["v1", "db", "info" | "tables" | "table" | "records" | "count" | "record"] => "GET",
-        ["v1", "db", "query" | "write"] => "POST",
+        ["v1", "db", "info" | "tables" | "table" | "records" | "count" | "record" | "storage-version"] => "GET",
+        ["v1", "db", "query" | "write"] | ["v1", "db", "storage-version", "stamp"] => "POST",
         _ => return None,
     })
 }
@@ -57,6 +61,8 @@ pub(crate) async fn handle(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
             Ok(id) => ok(&record(site, &id).await),
             Err(r) => r,
         },
+        ("GET", ["v1", "db", "storage-version"]) => ok(&storage_version_check(site).await),
+        ("POST", ["v1", "db", "storage-version", "stamp"]) => storage_version_stamp(sh, site, req).await,
         ("POST", ["v1", "db", "query"]) => query(sh, site, req).await,
         ("POST", ["v1", "db", "write"]) => write(sh, site, req).await,
         (_, s) => match method_allow(s) {
@@ -101,7 +107,7 @@ macro_rules! answer {
     )*};
 }
 
-answer!(DbInfo, DbTables, DbTableInfo, DbRecordsPage, DbCount, DbRecord, DbQueryResult);
+answer!(DbInfo, DbTables, DbTableInfo, DbRecordsPage, DbCount, DbRecord, DbQueryResult, DbStorageVersionCheck, DbStorageVersionStampResult);
 
 fn bad(message: impl Into<String>) -> Response {
     err(400, code::BAD_REQUEST, message)
@@ -506,6 +512,557 @@ async fn write(sh: &Shared, site: &Site, req: &Request) -> Response {
     let outcome = if out.state == db_state::OK { format!("{} 条语句，{errors} 条报错", out.statements.len()) } else { format!("没执行（{}）", out.state) };
     sh.agent_log(level, format!("{}数据管理：写模式用 root 执行了一次，{outcome}", site.tag()));
     ok(&out)
+}
+
+// ───────────────────────── 存储架构版本预检与写入 ─────────────────────────
+
+const DEFAULT_MODEL_STORAGE_VERSION: u32 = 1;
+const DEFAULT_MODEL_STORAGE_SHAPE: &str = "数据库架构 v1。";
+const DEFAULT_MODEL_STORAGE_REBUILD: &str = "请用 aios-database 升级数据库：POST /api/v1/storage-version/upgrade。";
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const VERSION_PROBE_MAX_BYTES: u64 = 64 * 1024;
+const STORAGE_MISMATCH_PREFIX: &str = "STORAGE_VERSION_MISMATCH:";
+const STORAGE_LEGACY_DATA_PREFIX: &str = "STORAGE_VERSION_LEGACY_DATA";
+
+#[derive(Clone)]
+struct CachedExpectedVersion {
+    len: u64,
+    modified: Option<SystemTime>,
+    expected: u32,
+    shape: String,
+    rebuild: String,
+}
+
+fn expected_version_cache() -> &'static Mutex<HashMap<PathBuf, CachedExpectedVersion>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedExpectedVersion>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn storage_stamp_lock(site_root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut map = LOCKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(site_root.to_path_buf()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+}
+
+fn backend_exe_path(site_root: &Path) -> Option<PathBuf> {
+    let stack = stackcfg::read_toml_file(&crate::config::site_paths::stack_toml(site_root))?;
+    let raw = stack
+        .get("backend")
+        .and_then(|v| v.as_table())
+        .map(|b| stackcfg::text(b.get("exe")).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "bin/aios-database.exe".into()
+            } else {
+                "bin/aios-database".into()
+            }
+        });
+    Some(stackcfg::resolve_cfg_path(site_root, &raw))
+}
+
+fn parse_expected_version_json(raw: &[u8]) -> Result<(u32, String, String), String> {
+    let text = std::str::from_utf8(raw).map_err(|_| "后端 version --json 输出不是合法 UTF-8".to_string())?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("后端 version --json 输出为空".into());
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| format!("后端 version --json 输出不是合法 JSON：{e}"))?;
+    let obj = val.as_object().ok_or_else(|| "后端 version --json 根值不是 JSON 对象".to_string())?;
+    let ver = match obj.get("model_storage_version") {
+        Some(v) if !v.is_null() => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| "后端 version --json 的 model_storage_version 字段无效".to_string())?,
+        _ => {
+            let legacy_build_info = obj.get("product").and_then(Value::as_str) == Some("aios-database")
+                || obj.get("version").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            if legacy_build_info {
+                DEFAULT_MODEL_STORAGE_VERSION
+            } else {
+                return Err("后端 version --json 输出缺少 model_storage_version 字段".into());
+            }
+        }
+    };
+    let shape = obj
+        .get("model_storage_shape")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MODEL_STORAGE_SHAPE)
+        .to_string();
+    let rebuild = obj
+        .get("model_storage_rebuild")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MODEL_STORAGE_REBUILD)
+        .to_string();
+    Ok((ver, shape, rebuild))
+}
+
+fn probe_backend_exe_blocking(exe: &Path) -> Result<(u32, String, String), String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["version", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("启动后端探测期望存储版本失败（{}）：{e}", exe.display()))?;
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take(VERSION_PROBE_MAX_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("探测后端期望存储版本超时（{}）", exe.display()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待后端版本探测退出失败：{e}"));
+            }
+        }
+    };
+    if !status.success() {
+        return Err(format!("后端 version --json 退出异常：{status}"));
+    }
+    let bytes = reader.join().map_err(|_| "读取后端 version --json 输出线程异常".to_string())?;
+    parse_expected_version_json(&bytes)
+}
+
+async fn probe_expected_storage_version(site_root: &Path) -> Result<(u32, String, String), DbError> {
+    let Some(exe) = backend_exe_path(site_root) else {
+        return Err(DbError::Other("未配置站点 stack.toml，无法确定后端程序路径与期望存储版本".into()));
+    };
+    let Ok(meta) = std::fs::metadata(&exe) else {
+        return Err(DbError::Other(format!("未找到后端可执行文件（{}），无法探测期望存储版本", exe.display())));
+    };
+    if !meta.is_file() {
+        return Err(DbError::Other(format!("后端路径不是文件（{}），无法探测期望存储版本", exe.display())));
+    }
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    {
+        let cache = expected_version_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&exe)
+            && hit.len == len
+            && hit.modified == modified
+        {
+            return Ok((hit.expected, hit.shape.clone(), hit.rebuild.clone()));
+        }
+    }
+    let exe_clone = exe.clone();
+    let probed = tokio::task::spawn_blocking(move || probe_backend_exe_blocking(&exe_clone))
+        .await
+        .map_err(|e| DbError::Other(format!("执行后端版本探测任务失败：{e}")))?
+        .map_err(DbError::Other)?;
+    let mut cache = expected_version_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(
+        exe,
+        CachedExpectedVersion {
+            len,
+            modified,
+            expected: probed.0,
+            shape: probed.1.clone(),
+            rebuild: probed.2.clone(),
+        },
+    );
+    Ok(probed)
+}
+
+enum ParsedVersionField {
+    Missing,
+    Valid(u32),
+    Corrupted(String),
+}
+
+struct ParsedStorageRow {
+    version: ParsedVersionField,
+    schema_version: Option<u32>,
+    shape: Option<String>,
+    rebuild: Option<String>,
+}
+
+fn parse_storage_version_row(cbor: &Cbor) -> Result<Option<ParsedStorageRow>, DbError> {
+    match cbor {
+        Cbor::Null | Cbor::Undefined | Cbor::Tag(6, _) => Ok(None),
+        Cbor::Map(entries) => {
+            let mut row = ParsedStorageRow {
+                version: ParsedVersionField::Missing,
+                schema_version: None,
+                shape: None,
+                rebuild: None,
+            };
+            for (k, v) in entries {
+                let Cbor::Text(key) = k else { continue };
+                match (key.as_str(), v) {
+                    ("version", Cbor::Null | Cbor::Undefined | Cbor::Tag(6, _)) => row.version = ParsedVersionField::Missing,
+                    ("version", Cbor::Int(n)) => {
+                        row.version = u32::try_from(*n)
+                            .map_or_else(|_| ParsedVersionField::Corrupted(format!("数值 {n} 超出范围")), ParsedVersionField::Valid);
+                    }
+                    ("version", other) => {
+                        row.version = ParsedVersionField::Corrupted(format!("{other:?}"));
+                    }
+                    ("schema_version", Cbor::Int(n)) => row.schema_version = u32::try_from(*n).ok(),
+                    ("shape", Cbor::Text(s)) => row.shape = Some(s.clone()),
+                    ("rebuild", Cbor::Text(s)) => row.rebuild = Some(s.clone()),
+                    _ => {}
+                }
+            }
+            Ok(Some(row))
+        }
+        other => Err(DbError::Other(format!("库里 storage_version:current 返回格式认不出来：{other:?}"))),
+    }
+}
+
+fn extract_mismatch_stored(message: &str) -> Option<Option<u32>> {
+    let idx = message.find(STORAGE_MISMATCH_PREFIX)?;
+    let tail = message[idx + STORAGE_MISMATCH_PREFIX.len()..].trim_start();
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    Some(digits.parse::<u32>().ok())
+}
+
+fn parse_stamp_tx_outcome(stmts: &[surreal_cbor::Statement]) -> Option<(Option<u32>, bool)> {
+    stmts.iter().rev().find_map(|st| {
+        if !st.ok {
+            return None;
+        }
+        let Cbor::Map(entries) = &st.result else { return None };
+        let mut previous = None;
+        let mut has_previous = false;
+        let mut written = None;
+        for (k, v) in entries {
+            let Cbor::Text(key) = k else { continue };
+            match (key.as_str(), v) {
+                ("previous", Cbor::Null | Cbor::Undefined | Cbor::Tag(6, _)) => {
+                    has_previous = true;
+                    previous = None;
+                }
+                ("previous", Cbor::Int(n)) => {
+                    has_previous = true;
+                    previous = u32::try_from(*n).ok();
+                }
+                ("previous", _) => {
+                    has_previous = true;
+                    previous = None;
+                }
+                ("written", Cbor::Bool(b)) => written = Some(*b),
+                _ => {}
+            }
+        }
+        if has_previous && let Some(w) = written {
+            Some((previous, w))
+        } else {
+            None
+        }
+    })
+}
+
+async fn storage_version_check(site: &Site) -> DbStorageVersionCheck {
+    if site.mock {
+        return db_mock::storage_version_check(site, DEFAULT_MODEL_STORAGE_VERSION);
+    }
+    let (expected, _, _) = match probe_expected_storage_version(site.root()).await {
+        Ok(v) => v,
+        Err(e) => {
+            return DbStorageVersionCheck {
+                expected: 0,
+                status: StorageVersionStatus::Unavailable,
+                ..DbStorageVersionCheck::failed(&e)
+            };
+        }
+    };
+    let t = match db_access::target(site.root()) {
+        Ok(t) => t,
+        Err(e) => {
+            return DbStorageVersionCheck { expected, status: StorageVersionStatus::Unavailable, ..DbStorageVersionCheck::failed(&e) };
+        }
+    };
+    let mut base = DbStorageVersionCheck {
+        expected,
+        status: StorageVersionStatus::Unavailable,
+        addr: t.addr.clone(),
+        ns: t.ns.clone(),
+        db: t.db.clone(),
+        ..DbStorageVersionCheck::fresh()
+    };
+    let reply = db_access::read_rpc(
+        site.root(),
+        &t,
+        "SELECT * FROM ONLY storage_version:current; SELECT VALUE id FROM pe LIMIT 1;",
+        Vec::new(),
+        READ_TIMEOUT,
+    )
+    .await;
+    match reply {
+        Err(e) => base.mark(e.state(), e.reason()),
+        Ok(RpcReply::Error { message, .. }) => base.mark(parse_or_error(&message), message),
+        Ok(RpcReply::Statements(stmts)) => {
+            let Some(ver_stmt) = stmts.first() else {
+                return base.mark(db_state::ERROR, "库未返回 storage_version:current 查询结果");
+            };
+            if !ver_stmt.ok {
+                return base.mark(db_state::ERROR, text_of(&ver_stmt.result));
+            }
+            let pe_proven_empty = matches!(stmts.get(1), Some(st) if st.ok && matches!(&st.result, Cbor::Array(items) if items.is_empty()));
+            match parse_storage_version_row(&ver_stmt.result) {
+                Err(e) => base.mark(e.state(), e.reason()),
+                Ok(parsed) => {
+                    let version = parsed.as_ref().map_or(ParsedVersionField::Missing, |r| match &r.version {
+                        ParsedVersionField::Missing => ParsedVersionField::Missing,
+                        ParsedVersionField::Valid(v) => ParsedVersionField::Valid(*v),
+                        ParsedVersionField::Corrupted(d) => ParsedVersionField::Corrupted(d.clone()),
+                    });
+                    base.schema_version = parsed.as_ref().and_then(|r| r.schema_version);
+                    base.shape = parsed.as_ref().and_then(|r| r.shape.clone());
+                    base.rebuild = parsed.as_ref().and_then(|r| r.rebuild.clone());
+                    match version {
+                        ParsedVersionField::Valid(v) if v == expected => {
+                            base.stored = Some(v);
+                            base.status = StorageVersionStatus::Matched;
+                        }
+                        ParsedVersionField::Valid(v) => {
+                            base.stored = Some(v);
+                            base.status = StorageVersionStatus::Mismatch;
+                        }
+                        ParsedVersionField::Corrupted(detail) => {
+                            base.stored = None;
+                            base.status = StorageVersionStatus::Mismatch;
+                            base.reason = format!("库里 storage_version:current.version 格式异常（{detail}），无法确认兼容版本；请切换配置或在确认后强制写入");
+                        }
+                        ParsedVersionField::Missing if pe_proven_empty => {
+                            base.stored = None;
+                            base.status = StorageVersionStatus::Missing;
+                        }
+                        ParsedVersionField::Missing => {
+                            base.stored = None;
+                            base.status = StorageVersionStatus::Mismatch;
+                            base.reason = "库内已有模型数据（pe 表非空）但缺少 storage_version:current.version，疑似未迁移的旧库；请切换配置，或在确认数据兼容后强制写入".into();
+                        }
+                    }
+                    base
+                }
+            }
+        }
+    }
+}
+
+async fn storage_version_stamp(sh: &Shared, site: &Site, req: &Request) -> Response {
+    let body: DbStorageVersionStampRequest = if req.body.is_empty() {
+        DbStorageVersionStampRequest::default()
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(_) => return bad("请求体要是 { \"force\": false, \"confirm\": false }"),
+        }
+    };
+    let action = if body.force { "db.storage_version.force_stamp" } else { "db.storage_version.init_stamp" };
+    if site.read_only {
+        sh.audit(req, action, json!({ "force": body.force }), None, body.confirm.then_some(true), code::NOT_SUPPORTED);
+        return err(501, code::NOT_SUPPORTED, "这套是只看的部署：代理不能写入数据库存储版本");
+    }
+    if !sh.cfg.db_write {
+        sh.audit(req, action, json!({ "force": body.force }), None, body.confirm.then_some(true), code::DB_WRITE_DISABLED);
+        return err(403, code::DB_WRITE_DISABLED, "这台代理关掉了数据库写模式（agent.toml 的 db_write = false），不能修改 storage_version:current");
+    }
+    if body.force && !body.confirm {
+        sh.audit(req, "db.storage_version.force_stamp", json!({ "force": true, "confirm": false }), None, Some(false), code::CONFIRM_REQUIRED);
+        return err(409, code::CONFIRM_REQUIRED, "强制覆写数据库存储版本号需要确认（confirm: true）");
+    }
+    if site.mock {
+        return match db_mock::storage_version_stamp(
+            site,
+            DEFAULT_MODEL_STORAGE_VERSION,
+            DEFAULT_MODEL_STORAGE_SHAPE,
+            DEFAULT_MODEL_STORAGE_REBUILD,
+            body.force,
+        ) {
+            Ok(out) => {
+                sh.audit(
+                    req,
+                    action,
+                    json!({ "force": body.force, "previous": out.previous, "current": out.current, "written": out.written, "ns": out.ns, "db": out.db }),
+                    None,
+                    body.confirm.then_some(true),
+                    &out.state,
+                );
+                ok(&out)
+            }
+            Err((status, c, msg)) => {
+                sh.audit(req, action, json!({ "force": body.force, "expected": DEFAULT_MODEL_STORAGE_VERSION }), None, body.confirm.then_some(true), c);
+                err(status, c, msg)
+            }
+        };
+    }
+    let stamp_lock = storage_stamp_lock(site.root());
+    let _stamp_guard = stamp_lock.lock().await;
+    let (expected, shape, rebuild) = match probe_expected_storage_version(site.root()).await {
+        Ok(v) => v,
+        Err(e) => {
+            sh.audit(req, action, json!({ "force": body.force }), None, body.confirm.then_some(true), e.state());
+            return ok(&DbStorageVersionStampResult { current: 0, ..DbStorageVersionStampResult::failed(&e) });
+        }
+    };
+    let t = match db_access::target(site.root()) {
+        Ok(t) => t,
+        Err(e) => {
+            sh.audit(req, action, json!({ "force": body.force, "expected": expected }), None, body.confirm.then_some(true), e.state());
+            return ok(&DbStorageVersionStampResult { current: expected, ..DbStorageVersionStampResult::failed(&e) });
+        }
+    };
+    let mut base = DbStorageVersionStampResult {
+        current: expected,
+        addr: t.addr.clone(),
+        ns: t.ns.clone(),
+        db: t.db.clone(),
+        ..DbStorageVersionStampResult::fresh()
+    };
+    let timeout = Duration::from_secs(db_limits::QUERY_TIMEOUT_SECS);
+    let record = Cbor::Map(vec![
+        (Cbor::Text("version".into()), Cbor::Int(i128::from(expected))),
+        (Cbor::Text("shape".into()), Cbor::Text(shape)),
+        (Cbor::Text("rebuild".into()), Cbor::Text(rebuild)),
+    ]);
+    let (sql, vars) = if body.force {
+        (
+            "BEGIN TRANSACTION;\n\
+            DEFINE TABLE IF NOT EXISTS storage_version SCHEMALESS;\n\
+            LET $cur = (SELECT VALUE version FROM ONLY storage_version:current);\n\
+            UPSERT storage_version:current MERGE $record;\n\
+            UPDATE storage_version:current SET storage_updated_at = time::now();\n\
+            RETURN { previous: $cur, written: true };\n\
+            COMMIT TRANSACTION;",
+            vec![("record".into(), record)],
+        )
+    } else {
+        (
+            "BEGIN TRANSACTION;\n\
+            DEFINE TABLE IF NOT EXISTS storage_version SCHEMALESS;\n\
+            LET $cur = (SELECT VALUE version FROM ONLY storage_version:current);\n\
+            IF $cur != NONE AND $cur != NULL AND $cur != $expected {\n\
+                THROW string::concat(\"STORAGE_VERSION_MISMATCH:\", <string>$cur);\n\
+            };\n\
+            IF $cur == NONE OR $cur == NULL {\n\
+                LET $pe_any = (SELECT VALUE id FROM pe LIMIT 1);\n\
+                IF array::len($pe_any) > 0 {\n\
+                    THROW \"STORAGE_VERSION_LEGACY_DATA\";\n\
+                };\n\
+                UPSERT storage_version:current MERGE $record;\n\
+                UPDATE storage_version:current SET storage_updated_at = time::now();\n\
+            };\n\
+            RETURN { previous: $cur, written: ($cur == NONE OR $cur == NULL) };\n\
+            COMMIT TRANSACTION;",
+            vec![("expected".into(), Cbor::Int(i128::from(expected))), ("record".into(), record)],
+        )
+    };
+    let mismatch_reply = |message: &str| -> Option<Response> {
+        if body.force {
+            return None;
+        }
+        if message.contains(STORAGE_LEGACY_DATA_PREFIX) {
+            sh.audit(
+                req,
+                action,
+                json!({ "force": false, "previous": null, "legacy_pe_present": true, "current": expected, "ns": t.ns, "db": t.db }),
+                None,
+                None,
+                code::VERSION_MISMATCH,
+            );
+            return Some(err(
+                409,
+                code::VERSION_MISMATCH,
+                "库内已有模型数据（pe 表非空）但缺少 storage_version:current.version，禁止静默写入：若确认继续请强制写入，否则请取消并切换配置",
+            ));
+        }
+        let prev = extract_mismatch_stored(message)?;
+        sh.audit(
+            req,
+            action,
+            json!({ "force": false, "previous": prev, "current": expected, "ns": t.ns, "db": t.db }),
+            None,
+            None,
+            code::VERSION_MISMATCH,
+        );
+        let prev_label = prev.map_or_else(|| "未知版本".into(), |p| format!("v{p}"));
+        Some(err(
+            409,
+            code::VERSION_MISMATCH,
+            format!("库里的存储版本是 {prev_label}，当前后端期望 v{expected}：若确认继续请强制写入，否则请取消并切换配置"),
+        ))
+    };
+    let write_reply = db_access::rpc(&t, &Auth::Root, sql, vars, timeout).await;
+    match write_reply {
+        Err(e) => {
+            sh.audit(req, action, json!({ "force": body.force, "current": expected, "ns": t.ns, "db": t.db }), None, body.confirm.then_some(true), e.state());
+            ok(&base.mark(e.state(), e.reason()))
+        }
+        Ok(RpcReply::Error { message, .. }) => {
+            if let Some(resp) = mismatch_reply(&message) {
+                return resp;
+            }
+            let state = parse_or_error(&message);
+            sh.audit(req, action, json!({ "force": body.force, "current": expected, "ns": t.ns, "db": t.db }), None, body.confirm.then_some(true), state);
+            ok(&base.mark(state, message))
+        }
+        Ok(RpcReply::Statements(stmts)) => {
+            if stmts.iter().any(|s| !s.ok) {
+                if let Some(resp) = stmts.iter().filter(|s| !s.ok).find_map(|s| mismatch_reply(&text_of(&s.result))) {
+                    return resp;
+                }
+                let reason = stmts
+                    .iter()
+                    .filter(|s| !s.ok)
+                    .map(|s| text_of(&s.result))
+                    .find(|r| !r.contains("The query was not executed due to a failed transaction"))
+                    .unwrap_or_else(|| "事务执行失败".into());
+                sh.audit(req, action, json!({ "force": body.force, "current": expected, "ns": t.ns, "db": t.db }), None, body.confirm.then_some(true), db_state::ERROR);
+                return ok(&base.mark(db_state::ERROR, reason));
+            }
+            let Some((previous, written)) = parse_stamp_tx_outcome(&stmts) else {
+                sh.audit(req, action, json!({ "force": body.force, "current": expected, "ns": t.ns, "db": t.db }), None, body.confirm.then_some(true), db_state::ERROR);
+                return ok(&base.mark(db_state::ERROR, "库未返回 storage_version:current 写入结果"));
+            };
+            base.previous = previous;
+            base.written = written;
+            base.forced = body.force && written;
+            sh.audit(
+                req,
+                action,
+                json!({ "force": body.force, "previous": previous, "current": expected, "written": written, "ns": t.ns, "db": t.db }),
+                None,
+                if written { body.confirm.then_some(true) } else { None },
+                db_state::OK,
+            );
+            if written {
+                sh.agent_log(
+                    if body.force { LogLevel::Warn } else { LogLevel::Info },
+                    format!(
+                        "{}存储架构版本：{}写入 storage_version:current（{} -> v{expected}）",
+                        site.tag(),
+                        if body.force { "已强制" } else { "缺失已静默" },
+                        previous.map_or_else(|| "缺失".into(), |p| format!("v{p}"))
+                    ),
+                );
+            }
+            ok(&base)
+        }
+    }
 }
 
 /// 执行一段语句：只读账号（`write = false`）或 root。
