@@ -102,8 +102,20 @@ enum Check {
     Storage(String),
 }
 
+/// 仅当所有启用的服务明确已停时才返回 Some(false)；缺失或不可判定不是停机证据。
+fn observed_running(s: &StackState) -> Option<bool> {
+    let running = s.services.iter().any(|sv| sv.state == proto::SvcState::Ok || sv.pid != 0);
+    (s.services.iter().any(|sv| sv.enabled) && !s.services.iter().any(|sv| {
+        sv.enabled && (matches!(sv.state, proto::SvcState::Unknown | proto::SvcState::Disabled) || (!running && sv.state != proto::SvcState::Stopped))
+    })).then_some(running)
+}
+
 /// 跑一次应用。返回报告；不会 panic，失败都在 `report.outcome` / `failed_step` 里。
 pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
+    run_with_commit(p, env, |a| a.append(JournalLine { op: apply::op::COMMIT.into(), ..Default::default() }))
+}
+
+fn run_with_commit(p: &Plan, env: &dyn Env, commit: impl FnOnce(&Applied) -> std::io::Result<()>) -> Outcome {
     let mut lines = Vec::new();
     let say = |env: &dyn Env, lines: &mut Vec<String>, text: String| {
         env.line(&text);
@@ -113,15 +125,17 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     let t0 = Instant::now();
 
     // ── 1. 看一眼（preflight） ──
-    let snap0 = env.snapshot();
-    let services_running = snap0.as_ref().map(|s| s.services.iter().any(|sv| sv.state == proto::SvcState::Ok || sv.pid != 0)).unwrap_or(false);
-    let queue_paused = snap0.as_ref().and_then(|s| s.backend.as_ref().map(|b| b.queue_paused)).unwrap_or(false);
-    let unhealthy: Vec<String> = snap0
-        .as_ref()
-        .map(|s| s.services.iter().filter(|sv| sv.enabled && sv.state != proto::SvcState::Ok).map(|sv| format!("{}（{}）", sv.svc.title(), if sv.reason.is_empty() { "不正常" } else { &sv.reason })).collect())
-        .unwrap_or_default();
     let pre_seq = apply::next_seq(&p.root);
     let pre_id = format!("{pre_seq:04}-{}", p.session);
+    let refuse = |msg: &str| {
+        env.line(msg);
+        Outcome { report: report_of(p, &pre_id, started_at.clone(), proto::UpgradeOutcome::Failed, proto::failed_step::PREFLIGHT, msg.into(), false, None, 0, 0, 0, vec![], vec![]), lines: vec![msg.into()], cancelled: false }
+    };
+    let Some(snap0) = env.snapshot() else { return refuse("没有最新的成功采集，无法确认服务是否在运行；未停服、未改文件，请稍后重试") };
+    let Some(services_running) = observed_running(&snap0) else { return refuse("服务状态不完整，无法确认停机状态；未停服、未改文件") };
+    let queue_paused = snap0.backend.as_ref().map(|b| b.queue_paused);
+    let unhealthy: Vec<String> = snap0.services.iter().filter(|sv| sv.enabled && sv.state != proto::SvcState::Ok)
+        .map(|sv| format!("{}（{}）", sv.svc.title(), if sv.reason.is_empty() { "不正常" } else { &sv.reason })).collect();
     if services_running && !unhealthy.is_empty() && !p.ignore_unhealthy {
         let msg = format!("升级前就有服务不正常：{}。没动手（确认要升就带 ignore_unhealthy）", unhealthy.join("、"));
         say(env, &mut lines, msg.clone());
@@ -147,6 +161,9 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         }
     };
     let needs_stop = p.kind == proto::JobKindName::Rollback || store::needs_stop(&decision);
+    if needs_stop && services_running && snap0.services.iter().any(|s| s.enabled && s.state == proto::SvcState::Stopped && s.pid == 0) {
+        return refuse("启用的服务只有部分在运行；整包操作无法原样恢复这组服务。请先明确全部启动或全部停止，未改文件");
+    }
     if p.kind == proto::JobKindName::Upgrade && decision.nothing_to_do() {
         let msg = "没有要换的文件：这一版和装的一样".to_string();
         say(env, &mut lines, msg.clone());
@@ -171,6 +188,16 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         }
     }
 
+    // 在第一次有副作用之前选定唯一的备份；中断恢复只允许继续同一份。
+    let rollback_target = if p.kind == proto::JobKindName::Rollback {
+        let Some(target) = apply::last_committed_upgrade(&p.root) else { return refuse("没有能换回去的备份；未停服、未改文件") };
+        Some(target)
+    } else { None };
+
+    if apply::list_applied(&p.root).iter().any(|a| !a.finished() && !a.read().is_empty()) {
+        return refuse("仍有未收尾的升降级日志；请先恢复或核对，不覆盖备份");
+    }
+
     // 应用目录
     let seq = apply::next_seq(&p.root);
     let applied_id = format!("{seq:04}-{}", p.session);
@@ -186,8 +213,11 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         op: apply::op::BEGIN.into(),
         kind: p.kind.as_str().into(),
         session: p.session.clone(),
+        rollback_target: rollback_target.as_ref().and_then(|a| a.dir.file_name()).and_then(|n| n.to_str()).unwrap_or_default().into(),
         services_running,
-        queue_paused,
+        queue_paused: queue_paused.unwrap_or(false),
+        queue_state_known: Some(queue_paused.is_some()),
+        needs_stop: Some(needs_stop),
         ..Default::default()
     };
     journal_begin.at = started_at.clone();
@@ -202,7 +232,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     // ── 2. 要停服务时：先关增量同步，再等后端空下来 ──
     if needs_stop && services_running {
         env.set_cancellable(true);
-        if !queue_paused {
+        if queue_paused == Some(false) {
             match env.set_increments(false) {
                 Some(true) => say(env, &mut lines, "先把增量同步关上（升级完会恢复成原来的样子）".into()),
                 _ => say(env, &mut lines, "增量同步没关成：继续（后端可能还有活）".into()),
@@ -279,7 +309,7 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             // 文件一个都没换。但 `stack down` 是一个一个停的，报错之前可能已经停掉了几个：
             // 升级前服务在跑，就先把它们拉回来再报失败，不能把机器留在停了一半的样子（不变量 4）。
             say(env, &mut lines, format!("停不下来：{why}。什么都没换，把可能已经停掉的服务重新拉起来"));
-            let restored = start_and_check(p, env, &mut lines);
+            let restored = start_and_check(p, env, &mut lines, false);
             // 停服时长是「从开始停到检查通过」：服务确实回来了才有
             let downtime_ms = restored.is_ok().then(|| stop_began.elapsed().as_millis() as u64);
             restore_increments(env, queue_paused);
@@ -308,8 +338,10 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     // ── 4. 换文件 ──
     // broker 跟服务不是一路，但换文件会换到 bin\mosquitto：先停进程，换完再按 desired 拉起。
     env.quiesce_broker();
-    let swap: Result<u32, String> = if p.kind == proto::JobKindName::Rollback {
-        do_rollback(p, env, &mut lines)
+    let swap: Result<u32, String> = if let Some(target) = &rollback_target {
+        applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), ..Default::default() })
+            .map_err(|e| format!("无法记录开始换回的阶段：{e}"))
+            .and_then(|_| do_rollback(&p.root, target, &mut lines))
     } else {
         do_upgrade(p, env, &mut lines, &applied, &decision).map(|()| 0)
     };
@@ -318,12 +350,8 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
         Err(msg) => {
             if p.kind == proto::JobKindName::Rollback {
                 env.resume_broker();
-                let _ = applied.append(JournalLine { op: apply::op::ABORTED.into(), why: msg.clone(), ..Default::default() });
-                if services_running {
-                    let _ = restart_and_check(p, env, &mut lines);
-                }
-                restore_increments(env, queue_paused);
-                let text = format!("回滚换文件没成功：{msg}");
+                // 有可能只恢复了部分文件：不要启动混合版本，也不要写终态或改选另一个备份。
+                let text = format!("回滚换文件没成功：{msg}。保留日志与指定备份，待恢复；未宣告服务已恢复");
                 say(env, &mut lines, text.clone());
                 let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
                 let mut report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::SWAP, text, downtime.is_some(), downtime_ms, 0, 0, 0, vec![], vec![]);
@@ -339,14 +367,14 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
             if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: msg.clone(), ..Default::default() }) {
                 say(env, &mut lines, format!("写日志失败（rollback_begin）：{e}"));
             }
-            let ok = errs.is_empty();
-            let _ = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok, ..Default::default() });
-            // 服务原来在跑就拉起来
-            let mut recover_ok = ok;
-            if services_running {
-                recover_ok &= restart_and_check(p, env, &mut lines);
+            let mut recover_ok = errs.is_empty();
+            if recover_ok && services_running {
+                recover_ok = restart_and_check(p, env, &mut lines) && restore_increments(env, queue_paused);
             }
-            restore_increments(env, queue_paused);
+            if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok: recover_ok, ..Default::default() }) {
+                recover_ok = false;
+                say(env, &mut lines, format!("无法确认恢复日志落盘：{e}"));
+            }
             let outcome = if recover_ok { proto::UpgradeOutcome::RolledBack } else { proto::UpgradeOutcome::Failed };
             let text = if recover_ok {
                 format!("已换回：{msg}（恢复 {restored} 个文件）")
@@ -443,10 +471,18 @@ pub fn run(p: &Plan, env: &dyn Env) -> Outcome {
     }
 
     // ── 7. commit ──
-    if let Err(e) = applied.append(JournalLine { op: apply::op::COMMIT.into(), ..Default::default() }) {
-        say(env, &mut lines, format!("写日志失败（commit）：{e}"));
+    if needs_stop && services_running && !restore_increments(env, queue_paused) {
+        let text = "文件已处理，但未确认增量同步恢复；保留日志与备份，不标记成功".to_string();
+        say(env, &mut lines, text.clone());
+        return Outcome { report: report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, proto::failed_step::CHECK, text, true, downtime.map(|t| t.elapsed().as_millis() as u64), added, replaced, deleted, vec![], vec![]), lines, cancelled: false };
     }
-    restore_increments(env, queue_paused);
+    if let Err(e) = commit(&applied) {
+        let text = format!("无法确认最终提交日志已落盘（{e}）；不标记成功、不清理备份，需核对恢复结果");
+        say(env, &mut lines, text.clone());
+        let report = report_of(p, &applied_id, started_at, proto::UpgradeOutcome::Failed, "commit", text, downtime.is_some(), downtime.map(|t| t.elapsed().as_millis() as u64), added, replaced, deleted, vec![], vec![]);
+        if let Err(e) = apply::append_history(&p.root, &report) { env.line(&format!("写失败报告失败：{e}")); }
+        return Outcome { report, lines, cancelled: false };
+    }
     let downtime_ms = downtime.map(|t| t.elapsed().as_millis() as u64);
     let kept = decision.kept_modified.clone();
     let conflicts = decision.conflicts.clone();
@@ -556,11 +592,10 @@ fn do_upgrade(p: &Plan, env: &dyn Env, lines: &mut Vec<String>, applied: &Applie
 }
 
 /// 换回（`rollback` 任务）：照最近一次成功的升级的日志倒着做，并在旧升级目录写入 `ROLLED_BACK` 标记。
-fn do_rollback(p: &Plan, _env: &dyn Env, lines: &mut Vec<String>) -> Result<u32, String> {
-    let Some(prev) = apply::last_committed_upgrade(&p.root) else {
-        return Err("没有能换回去的备份".into());
-    };
-    let (restored, errs) = apply::rollback(&p.root, &prev);
+fn do_rollback(root: &Path, prev: &Applied, lines: &mut Vec<String>) -> Result<u32, String> {
+    // 文件已恢复、运行态尚未收尾：不要再次操作文件或消费其他备份。
+    if prev.is_rolled_back() { return Ok(0) }
+    let (restored, errs) = apply::rollback(root, prev);
     lines.push(format!("照 {} 的日志换回：恢复 {restored} 个文件", prev.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
     if !errs.is_empty() {
         return Err(format!("换回时有 {} 个文件没成：{}", errs.len(), errs.join("；")));
@@ -579,7 +614,7 @@ fn rollback_failed_after_swap(
     lines: &mut Vec<String>,
     applied: &Applied,
     applied_id: &str,
-    queue_paused: bool,
+    queue_paused: Option<bool>,
     downtime: Option<Instant>,
     step: &str,
     why: String,
@@ -607,7 +642,7 @@ fn rollback_and_report(
     applied: Applied,
     applied_id: &str,
     services_running: bool,
-    queue_paused: bool,
+    queue_paused: Option<bool>,
     downtime: Option<Instant>,
     step: &str,
     why: String,
@@ -618,13 +653,14 @@ fn rollback_and_report(
     let (restored, errs) = apply::rollback(&p.root, &applied);
     env.resume_broker();
     let _ = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: why.clone(), ..Default::default() });
-    let restore_ok = errs.is_empty();
-    let mut recover_ok = restore_ok;
-    if services_running {
-        recover_ok &= restart_and_check(p, env, lines);
+    let mut recover_ok = errs.is_empty();
+    if recover_ok && services_running {
+        recover_ok = restart_and_check(p, env, lines) && restore_increments(env, queue_paused);
     }
-    let _ = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok: recover_ok, ..Default::default() });
-    restore_increments(env, queue_paused);
+    if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok: recover_ok, ..Default::default() }) {
+        recover_ok = false;
+        lines.push(format!("无法确认恢复日志落盘：{e}"));
+    }
     let text = if recover_ok {
         format!("已换回：{why}（恢复 {restored} 个文件，服务已恢复）")
     } else {
@@ -665,7 +701,7 @@ fn restart_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>) -> bool {
 /// 把服务拉起来再检查一遍（`down` 没成之后用）。没成时说出卡在哪。
 ///
 /// 和 `restart_and_check` 一个标准：库版本对不上不算没起来（升级前就是这样）。
-fn start_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>) -> Result<(), String> {
+fn start_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>, strict: bool) -> Result<(), String> {
     match env.stack(&["up", "-NoInit"], &mut |l| {
         env.line(l);
         lines.push(l.to_string());
@@ -675,7 +711,9 @@ fn start_and_check(p: &Plan, env: &dyn Env, lines: &mut Vec<String>) -> Result<(
         Err(e) => return Err(format!("{e:#}")),
     }
     match check_services(p, env, true) {
-        Check::Ok | Check::Storage(_) => Ok(()),
+        Check::Ok => Ok(()),
+        Check::Storage(why) if strict => Err(format!("服务起来但存储状态不匹配：{why}")),
+        Check::Storage(_) => Ok(()),
         Check::Unhealthy(why) => Err(format!("起来以后检查没过：{why}")),
     }
 }
@@ -720,8 +758,7 @@ fn wait_idle(env: &dyn Env, secs: u32, ignore_unhealthy: bool) -> WaitIdle {
             return WaitIdle::Cancelled;
         }
         let Some(s) = env.snapshot() else {
-            // 没有快照：不知道忙不忙，别白等
-            return WaitIdle::Ready(Stop::Plain);
+            return WaitIdle::Busy("等待期间失去最新服务状态，未确认空闲".into());
         };
         let backend = s.backend.as_ref();
         let backend_ok = backend.is_some_and(|b| b.status == "ok");
@@ -828,9 +865,9 @@ fn check_services(p: &Plan, env: &dyn Env, expect_running: bool) -> Check {
     }
 }
 
-fn restore_increments(env: &dyn Env, was_paused: bool) {
-    // 升级前是关的就关回去；本来是开的就打开
-    let _ = env.set_increments(!was_paused);
+fn restore_increments(env: &dyn Env, was_paused: Option<bool>) -> bool {
+    // 只恢复有据可查的状态；未能读取的队列不替操作者切换。
+    was_paused.is_none_or(|paused| env.set_increments(!paused) == Some(true))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -876,6 +913,29 @@ fn report_of(
 ///
 /// 返回报告列表——调用方拿去写代理日志、通知。
 pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
+    // 恢复发生在代理刚启动时。读不到状态不等于可离线换程序；只等有限次数，并且绝不强停忙服务。
+    fn prepare_files(first: &JournalLine, env: &dyn Env) -> Result<(), String> {
+        if first.needs_stop == Some(false) { return Ok(()) }
+        let running = (0..24).find_map(|_| {
+            let seen = env.snapshot().as_ref().and_then(observed_running);
+            if seen.is_none() { env.sleep(Duration::from_millis(500)); }
+            seen
+        }).ok_or_else(|| "未能核实当前服务状态，未改文件".to_string())?;
+        if running {
+            if !first.services_running { return Err("原来停着的服务现在在运行；不替操作者停服或换文件".into()) }
+            let r = env.stack(&["down"], &mut |l| env.line(l)).map_err(|e| format!("恢复前无法安全停服：{e}"))?;
+            if !r.ok() { return Err(format!("恢复前安全停服未通过（{}）；未改文件", r.reason())) }
+        }
+        Ok(())
+    }
+    fn restore_runtime(first: &JournalLine, plan: &Plan, env: &dyn Env) -> Result<(), String> {
+        if !first.services_running || first.needs_stop == Some(false) { return Ok(()) }
+        let mut lines = Vec::new();
+        start_and_check(plan, env, &mut lines, true)?;
+        let paused = (first.queue_state_known != Some(false)).then_some(first.queue_paused);
+        if !restore_increments(env, paused) { return Err("不能确认恢复原有增量队列状态".into()) }
+        Ok(())
+    }
     let mut out = Vec::new();
     for applied in apply::list_applied(root) {
         if applied.finished() {
@@ -887,79 +947,73 @@ pub fn recover(root: &Path, env: &dyn Env) -> Vec<proto::UpgradeReport> {
         }
         let kind = applied.kind();
         let first = lines.first().cloned().unwrap_or_default();
+        let plan = Plan {
+            root: root.to_path_buf(),
+            session: applied.session(),
+            kind: proto::JobKindName::Upgrade,
+            manifest: None,
+            wait_idle_secs: 0,
+            allow_storage_rebuild: false,
+            ignore_unhealthy: true,
+            overwrite_modified: Vec::new(),
+            check_secs: 60,
+            keep_backups: 2,
+            by: "agent".into(),
+            from_ip: String::new(),
+            key_id: String::new(),
+            skip_self_rel: None,
+        };
         if kind == proto::JobKindName::Rollback.as_str() {
-            // 换回做到一半：接着做完，不往回走。先停 broker，免得换文件时 exe 被占着。
-            env.quiesce_broker();
-            let (restored, errs) = if let Some(prev) = apply::last_committed_upgrade(root) {
-                let res = apply::rollback(root, &prev);
-                if res.1.is_empty() {
-                    let _ = prev.mark_rolled_back();
+            let result = (|| -> Result<String, String> {
+                let target = apply::pinned_upgrade(root, &first.rollback_target)
+                    .ok_or_else(|| "缺少可验证的原始备份 ID；未选择其他备份、未改文件，请人工核对".to_string())?;
+                if !lines.iter().any(|l| l.op == apply::op::ROLLBACK_BEGIN) {
+                    // 开始换文件前中断。原目标尚未使用，绝不在状态未知时补做换文件。
+                    restore_runtime(&first, &plan, env)?;
+                    applied.append(JournalLine { op: apply::op::ABORTED.into(), why: "换文件前中断，原有运行态已恢复".into(), ..Default::default() }).map_err(|e| e.to_string())?;
+                    return Err("回滚在换文件前中断，已恢复原运行态；备份未消费，请重新发起".into());
                 }
-                res
-            } else {
-                apply::rollback(root, &applied)
-            };
-            env.resume_broker();
-            let ok = errs.is_empty();
-            let _ = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok, ..Default::default() });
-            let msg = format!(
-                "代理上次退出时「回到上一版」还没做完：接着做完，恢复 {restored} 个文件{}",
-                if ok { "" } else { "（有文件没成）" }
-            );
-            env.line(&msg);
-            let report = proto::UpgradeReport {
-                id: applied.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                kind: proto::JobKindName::Rollback,
-                session: applied.session(),
-                outcome: if ok { proto::UpgradeOutcome::Ok } else { proto::UpgradeOutcome::Failed },
-                started_at: applied.started_at(),
-                finished_at: crate::timefmt::now_iso(),
-                stopped_services: first.services_running,
-                message: msg,
-                ..Default::default()
-            };
+                let mut messages = Vec::new();
+                let restored = if target.is_rolled_back() { 0 } else {
+                    prepare_files(&first, env)?;
+                    env.quiesce_broker();
+                    let files = do_rollback(root, &target, &mut messages);
+                    env.resume_broker();
+                    files?
+                };
+                restore_runtime(&first, &plan, env)?;
+                applied.append(JournalLine { op: apply::op::COMMIT.into(), ..Default::default() }).map_err(|e| format!("最终日志未确认落盘：{e}"))?;
+                Ok(format!("已接续指定备份 {} 的回滚，这次恢复 {restored} 个文件；{}", first.rollback_target,
+                    if first.services_running { "原运行服务已通过健康检查" } else { "原服务已停止，未主动启动" }))
+            })();
+            let (outcome, message) = match result { Ok(msg) => (proto::UpgradeOutcome::Ok, msg), Err(e) => (proto::UpgradeOutcome::Failed, format!("中断回滚未成功：{e}")) };
+            env.line(&message);
+            let report = proto::UpgradeReport { id: applied.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), kind: proto::JobKindName::Rollback, session: applied.session(), outcome, started_at: applied.started_at(), finished_at: crate::timefmt::now_iso(), stopped_services: first.services_running, message, ..Default::default() };
             let _ = apply::append_history(root, &report);
             out.push(report);
             continue;
         }
         // 升级做到一半：换回、恢复服务。broker 同样先停再按 desired 拉起。
-        env.quiesce_broker();
-        let (restored, errs) = apply::rollback(root, &applied);
-        env.resume_broker();
-        let _ = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: "代理中途退出".into(), ..Default::default() });
-        let restore_ok = errs.is_empty();
-        let mut recover_ok = restore_ok;
-        if first.services_running {
-            let p = Plan {
-                root: root.to_path_buf(),
-                session: applied.session(),
-                kind: proto::JobKindName::Upgrade,
-                manifest: None,
-                wait_idle_secs: 0,
-                allow_storage_rebuild: false,
-                ignore_unhealthy: true,
-                overwrite_modified: Vec::new(),
-                check_secs: 60,
-                keep_backups: 2,
-                by: "agent".into(),
-                from_ip: String::new(),
-                key_id: String::new(),
-                skip_self_rel: None,
-            };
-            let mut l = Vec::new();
-            recover_ok &= restart_and_check(&p, env, &mut l);
-            for line in l {
-                env.line(&line);
+        let (restored, mut errors) = match prepare_files(&first, env) {
+            Ok(()) => {
+                env.quiesce_broker();
+                let result = apply::rollback(root, &applied);
+                env.resume_broker();
+                result
             }
-        }
-        let _ = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok: recover_ok, ..Default::default() });
-        if !first.queue_paused {
-            let _ = env.set_increments(true);
+            Err(e) => (0, vec![e]),
+        };
+        let _ = applied.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), why: "代理中途退出".into(), ..Default::default() });
+        if errors.is_empty() && let Err(e) = restore_runtime(&first, &plan, env) { errors.push(e); }
+        let mut recover_ok = errors.is_empty();
+        if let Err(e) = applied.append(JournalLine { op: apply::op::ROLLED_BACK.into(), ok: recover_ok, ..Default::default() }) {
+            recover_ok = false;
+            errors.push(format!("恢复日志未确认落盘：{e}"));
         }
         let text = if recover_ok {
             format!("代理中途退出，已换回（恢复 {restored} 个文件）")
         } else {
-            format!("代理中途退出，换回没完全成功：{}", errs.join("；"))
+            format!("代理中途退出，换回没完全成功：{}", errors.join("；"))
         };
         env.line(&text);
         let report = proto::UpgradeReport {
@@ -1169,6 +1223,93 @@ mod tests {
     /// 2026-11-21 腾讯云那台暂停着的队列里排着的一行。
     const QUEUED_7352: &str = "队列里排着、还没跑：库 7352（model_only，design）";
     const RUNNING_7997: &str = "队列里正在跑：库 7997（init）";
+
+    #[test]
+    fn no_verified_sample_is_not_an_offline_upgrade() {
+        for (tag, states) in [
+            ("absent", vec![]),
+            ("empty", vec![snap(vec![], "down", true, 0)]),
+            ("unknown", vec![snap(vec![svc(proto::SvcName::Backend, proto::SvcState::Unknown)], "down", true, 0)]),
+        ] {
+            let root = root_with_old_exe(&format!("preflight-{tag}"));
+            let mut p = plan(&root, &[("bin/a.exe", b"new")], proto::JobKindName::Upgrade);
+            p.ignore_unhealthy = true;
+            let env = FakeEnv::new(&root, states, vec![]);
+            let out = run(&p, &env);
+            assert_eq!(out.report.failed_step, proto::failed_step::PREFLIGHT, "{tag}");
+            assert_eq!(std::fs::read(root.join("bin/a.exe")).unwrap(), b"old");
+            assert!(apply::list_applied(&root).is_empty());
+            assert!(env.stack_calls.borrow().is_empty() && env.increments.borrow().is_empty());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_commit_is_not_success_and_never_prunes_backups() {
+        let root = root_with_old_exe("commit-io");
+        for seq in [1, 2] {
+            let a = Applied::create(&root, seq, "u-previous").unwrap();
+            a.append(JournalLine { op: apply::op::BEGIN.into(), kind: "upgrade".into(), ..Default::default() }).unwrap();
+            a.append(JournalLine { op: apply::op::COMMIT.into(), ..Default::default() }).unwrap();
+        }
+        let mut p = plan(&root, &[("bin/a.exe", b"new-version")], proto::JobKindName::Upgrade);
+        p.keep_backups = 1;
+        let env = FakeEnv::new(&root, vec![snap(vec![svc(proto::SvcName::Backend, proto::SvcState::Stopped)], "down", true, 0)], vec![]);
+        let out = run_with_commit(&p, &env, |_| Err(std::io::Error::other("injected journal fsync error")));
+        assert_eq!(out.report.outcome, proto::UpgradeOutcome::Failed);
+        assert_eq!(out.report.failed_step, "commit");
+        assert_eq!(apply::list_applied(&root).len(), 3, "both preceding backups must remain");
+        assert!(!apply::list_applied(&root)[0].finished());
+        assert_eq!(recover(&root, &env)[0].outcome, proto::UpgradeOutcome::RolledBack);
+        assert_eq!(std::fs::read(root.join("bin/a.exe")).unwrap(), b"old");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn consumed_rollback_resumes_only_the_pinned_target_and_runtime() {
+        let root = root_with_old_exe("pinned-rb");
+        let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![]);
+        for data in [b"second".as_slice(), b"third".as_slice()] {
+            let p = plan(&root, &[("bin/a.exe", data)], proto::JobKindName::Upgrade);
+            assert_eq!(run(&p, &env).report.outcome, proto::UpgradeOutcome::Ok);
+        }
+        let prev = apply::last_committed_upgrade(&root).unwrap();
+        let id = prev.dir.file_name().unwrap().to_str().unwrap().to_string();
+        let a = Applied::create(&root, 3, "u-interrupted").unwrap();
+        a.append(JournalLine { op: apply::op::BEGIN.into(), kind: "rollback".into(), rollback_target: id.clone(), services_running: true, queue_paused: true, queue_state_known: Some(true), ..Default::default() }).unwrap();
+        a.append(JournalLine { op: apply::op::ROLLBACK_BEGIN.into(), ..Default::default() }).unwrap();
+        do_rollback(&root, &prev, &mut vec![]).unwrap();
+        let failed_start = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![4]);
+        assert_eq!(recover(&root, &failed_start)[0].outcome, proto::UpgradeOutcome::Failed);
+        assert!(!a.finished(), "failed recovery is retryable");
+        let resume = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![]);
+        assert_eq!(recover(&root, &resume)[0].outcome, proto::UpgradeOutcome::Ok);
+        assert_eq!(std::fs::read(root.join("bin/a.exe")).unwrap(), b"second", "older backup must never be consumed");
+        assert_ne!(apply::last_committed_upgrade(&root).unwrap().dir, prev.dir);
+        assert_eq!(&*resume.stack_calls.borrow(), &["up -NoInit"]);
+        assert_eq!(&*resume.increments.borrow(), &[false], "preserve paused queue");
+        assert!(recover(&root, &resume).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_legacy_or_missing_rollback_target_never_guesses() {
+        for (tag, target) in [("legacy", ""), ("missing", "0008-unknown")] {
+            let root = root_with_old_exe(&format!("unbound-{tag}"));
+            let env = FakeEnv::new(&root, vec![snap(healthy(), "ok", true, 5)], vec![]);
+            let p = plan(&root, &[("bin/a.exe", b"new")], proto::JobKindName::Upgrade);
+            assert_eq!(run(&p, &env).report.outcome, proto::UpgradeOutcome::Ok);
+            let a = Applied::create(&root, 2, "u-torn").unwrap();
+            a.append(JournalLine { op: apply::op::BEGIN.into(), kind: "rollback".into(), rollback_target: target.into(), services_running: true, ..Default::default() }).unwrap();
+            let probe = FakeEnv::new(&root, vec![], vec![]);
+            let report = recover(&root, &probe);
+            assert_eq!(report[0].outcome, proto::UpgradeOutcome::Failed);
+            assert_eq!(std::fs::read(root.join("bin/a.exe")).unwrap(), b"new");
+            assert!(probe.stack_calls.borrow().is_empty() && probe.increments.borrow().is_empty());
+            assert!(apply::last_committed_upgrade(&root).is_some());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     #[test]
     fn happy_path_stops_swaps_starts_and_commits() {
@@ -1443,7 +1584,10 @@ mod tests {
         apply::replace_file(&root, &a, "bin/a.exe", &new_sha, true).unwrap();
         assert_eq!(std::fs::read(root.join("bin").join("a.exe")).unwrap(), b"half-applied");
 
-        let env = FakeEnv::new(&root, vec![], vec![]);
+        let unknown = FakeEnv::new(&root, vec![], vec![]);
+        assert_eq!(recover(&root, &unknown)[0].outcome, proto::UpgradeOutcome::Failed);
+        assert_eq!(std::fs::read(root.join("bin/a.exe")).unwrap(), b"half-applied", "未知状态不换文件");
+        let env = FakeEnv::new(&root, vec![snap(vec![svc(proto::SvcName::Backend, proto::SvcState::Stopped)], "down", true, 0)], vec![]);
         let reports = recover(&root, &env);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].outcome, proto::UpgradeOutcome::RolledBack);

@@ -32,11 +32,20 @@ pub struct JournalLine {
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session: String,
+    /// 回滚开始前持久化实际备份目录的 ID；旧日志缺失不能猜。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rollback_target: String,
     /// `begin`：升级前服务在不在跑、增量同步开没开。
     #[serde(default)]
     pub services_running: bool,
     #[serde(default)]
     pub queue_paused: bool,
+    /// 旧格式没有此字段；新的日志可以区分队列状态未知和确认未暂停。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_state_known: Option<bool>,
+    /// 网页热更新不应在中断恢复时把整套服务停一遍；旧格式按保守策略处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_stop: Option<bool>,
     /// `rollback_begin`：为什么要换回（如 `up 退出码 4`）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
@@ -140,7 +149,10 @@ impl Applied {
 
     /// 在被回滚的旧升级目录下写入 `ROLLED_BACK` 标记，防止二次消费。
     pub fn mark_rolled_back(&self) -> std::io::Result<()> {
-        std::fs::write(self.dir.join(ROLLED_BACK_MARKER), crate::timefmt::now_iso())
+        use std::io::Write;
+        let mut marker = std::fs::File::create(self.dir.join(ROLLED_BACK_MARKER))?;
+        marker.write_all(crate::timefmt::now_iso().as_bytes())?;
+        marker.sync_all()
     }
 
     /// 是不是一次「升级」的日志（崩溃恢复据此决定是换回还是接着换回）。
@@ -443,6 +455,15 @@ pub fn last_committed_upgrade(root: &Path) -> Option<Applied> {
             && a.kind() == proto::JobKindName::Upgrade.as_str()
             && a.finished()
             && a.read().last().map(|l| l.op == op::COMMIT).unwrap_or(false)
+    })
+}
+
+/// 只认日志点名的本地成功升级，即使该备份已经被这次回滚消费。不要把日志参数直接拼成路径。
+pub fn pinned_upgrade(root: &Path, id: &str) -> Option<Applied> {
+    list_applied(root).into_iter().find(|a| {
+        a.dir.file_name().and_then(|n| n.to_str()) == Some(id)
+            && a.kind() == proto::JobKindName::Upgrade.as_str()
+            && a.read().last().is_some_and(|l| l.op == op::COMMIT)
     })
 }
 
