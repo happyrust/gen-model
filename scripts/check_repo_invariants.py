@@ -571,7 +571,7 @@ def _check_layer_dag(layer: str) -> None:
 
 # Submodules still on a reference cycle in the two layers that are not DAGs yet. The numbers only go down: a
 # commit that cuts a cycle lowers its ceiling, and a layer that reaches 0 moves to check_runtime_exec_dag.
-CYCLE_CEILING = {"e3d_direct": 7, "fast_model": 22}
+CYCLE_CEILING = {"e3d_direct": 5, "fast_model": 22}
 
 
 def check_cycle_ceiling() -> None:

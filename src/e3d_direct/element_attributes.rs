@@ -34,6 +34,7 @@ use super::read_through::{
     ReadThroughSource, render_rows_with_catalog, rendered_transaction_batches,
     write_through_on_with_catalog_and_prerequisites,
 };
+use super::uda_definition_sql::uda_definition_upsert;
 use super::uda_keys::UdaKeyMap;
 
 const BACKUP_QUEUE_CAPACITY: usize = 256;
@@ -1201,18 +1202,6 @@ fn now_ms() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
-}
-
-pub(crate) fn uda_definition_upsert(definition: &e3d_io::uda_catalog::UdaDefinition) -> String {
-    let id = RefU64::from_two_nums(definition.refno.word0, definition.refno.word1);
-    let name =
-        serde_json::to_string(&format!(":{}", definition.name)).unwrap_or_else(|_| "\"\"".into());
-    let value_type = serde_json::to_string(definition.value_type.as_deref().unwrap_or(""))
-        .unwrap_or_else(|_| "\"\"".into());
-    format!(
-        "UPSERT UDA:{id} MERGE {{ UKEY: {}, UDNA: {name}, DYUDNA: {name}, UTYP: {value_type} }};",
-        definition.key as i32
-    )
 }
 
 fn push_limited(

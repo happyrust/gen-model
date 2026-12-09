@@ -7,6 +7,7 @@ pub mod e3d_collector;
 pub mod ele_ops;
 pub mod element_attributes;
 pub mod read_through;
+mod uda_definition_sql;
 pub mod uda_keys;
 pub mod uda_catalog_provider;
 pub mod cata_cascade_window;
