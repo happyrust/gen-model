@@ -1406,6 +1406,7 @@ show_essential_status_line() {
 # BUSY_KNOWN：true / false（问不到）；BUSY_REASONS：一行一条。
 
 backend_busy() {
+    local ignore_json="${1:-[]}"
     BUSY_KNOWN=false; BUSY_REASONS=''
     http_get "$BACKEND_URL/api/v1/health" 8 || return 0
     is_json "$HTTP_BODY" || return 0
@@ -1418,7 +1419,7 @@ backend_busy() {
     local describe='"库 \(.dbnum)" + ([.intent, .phase] | map(select(. != null and . != "")) | if length > 0 then "（" + join("，") + "）" else "" end)'
     local running queued others pending
     running=$(printf '%s' "$queue" | "$JQ" -r "[(.rows // [])[] | select(.state == \"running\") | $describe] | join(\"、\")" 2>/dev/null)
-    queued=$(printf '%s' "$queue" | "$JQ" -r "[(.rows // [])[] | select(.state != \"running\" and .state != \"held\") | $describe] | join(\"、\")" 2>/dev/null)
+    queued=$(printf '%s' "$queue" | "$JQ" -r --argjson ig "$ignore_json" "[(.rows // [])[] | select(.state != \"running\" and .state != \"held\" and ((((.dbnum | tonumber?) // null) as \$d | \$d == null or (\$ig | index(\$d)) == null))) | $describe] | join(\"、\")" 2>/dev/null)
     others=$("$JQ" -rn --argjson q "$queue" --argjson t "$tasks" '[($q.rows // [])[] | select(.state != "held") | .task_id | select(. != null)] as $ids
         | [($t.tasks // [])[] | select((.task_id // "") as $id | ($ids | index($id)) == null) | ((.kind // "") | if . == "" then "任务" else . end) + (if .dbnum != null then "（库 \(.dbnum)）" else "" end)] | join("、")' 2>/dev/null)
     pending=$(printf '%s' "$health" | "$JQ" -r '[.model_cache.write_behind | (.pending_unique_roots, .in_flight_roots, .retrying_roots) // 0] | add' 2>/dev/null)
@@ -1531,14 +1532,15 @@ cmd_up() {
     done
     # 后端后面没有别的服务（没配前端和 rs-server）时，在这里等必备数据。
     if (( essential_done == 0 )); then wait_essential; show_essential; fi
-    local e_kind="$E_KIND" e_text="$E_TEXT" init_skipped=''
+    local e_kind="$E_KIND" e_text="$E_TEXT"
     service_state backend
     [[ "$S_STATE" == ok ]] && update_plant_ui_web_config
+    local has_init=false
     if [[ "$no_init" == true ]]; then
         [[ -n "$INIT_DBNUMS" ]] && say "按 -NoInit 不初始化（配置里点名的库 ${INIT_DBNUMS// /、} 这次不做）"
     elif [[ -n "$INIT_DBNUMS" ]]; then
+        has_init=true
         run_init "$allow_degraded" $INIT_DBNUMS
-        init_skipped="$INIT_SKIPPED"
         if [[ "$rs_deferred" == true ]] && ! state_has rs_server; then
             http_get "$BACKEND_URL/api/v1/health" 8 || true
             storage_version_kind "$HTTP_BODY"
@@ -1556,9 +1558,16 @@ cmd_up() {
     say ''
     show_status false || true
     show_urls "$rs_up"
-    if [[ -n "$init_skipped" ]]; then
-        say "服务都起好了。但配置里 [init] dbnums 点名的库 ${init_skipped// /、} 没有初始化：后端没有把它们入队（原因见上面的「后端提示」）。"
-        die 4 "点名的库没有全部初始化：${init_skipped// /、}"
+    if [[ "$has_init" == true ]] && (( ${#INIT_ISSUES[@]} > 0 )); then
+        local issue_dbs=() item
+        for item in "${INIT_ISSUES[@]}"; do issue_dbs+=("${item%%|*}"); done
+        local issue_txt="${issue_dbs[*]}"
+        if (( ${#INIT_SUCCEEDED[@]} > 0 )); then
+            say "服务都起好了。配置里 [init] dbnums 点名的库初始化部分完成（异常库：${issue_txt// /、}）。"
+            die 7 "点名的库初始化部分完成：${issue_txt// /、}"
+        fi
+        say "服务都起好了。但配置里 [init] dbnums 点名的库 ${issue_txt// /、} 没有初始化。"
+        die 4 "点名的库没有初始化：${issue_txt// /、}"
     fi
     E_KIND="$e_kind"
     if ! essential_ok; then
@@ -2036,10 +2045,43 @@ confirm_room_alignment() {
 }
 
 INIT_SKIPPED=''
+INIT_SUCCEEDED=()
+INIT_ISSUES=()
+
+record_init_issue() {
+    local db="$1" stage="$2" tid="$3" reason="$4"
+    reason=${reason//$'\n'/ }
+    reason=${reason//|//}
+    INIT_ISSUES+=("${db}|${stage}|${tid}|${reason}")
+}
+
+show_init_issue_summary() {
+    (( ${#INIT_ISSUES[@]} > 0 )) || return 0
+    if (( ${#INIT_SUCCEEDED[@]} > 0 )); then
+        local ok_txt="${INIT_SUCCEEDED[*]}"
+        say "  ⚠ 初始化部分完成：成功 ${#INIT_SUCCEEDED[@]} 个（${ok_txt// /、}），失败或跳过 ${#INIT_ISSUES[@]} 个。"
+    else
+        say "  ✗ 本轮初始化全部失败或跳过（共 ${#INIT_ISSUES[@]} 个）。"
+    fi
+    local item db stage tid rest reason tid_note
+    for item in "${INIT_ISSUES[@]}"; do
+        db="${item%%|*}"; rest="${item#*|}"
+        stage="${rest%%|*}"; rest="${rest#*|}"
+        tid="${rest%%|*}"; reason="${rest#*|}"
+        tid_note=''; [[ -n "$tid" ]] && tid_note="（任务 ${tid}）"
+        say "    · 库 $db [$stage]${tid_note}：$(limit_text "$reason" 240)"
+    done
+}
+
 run_init() {
     local allow_degraded="$1"; shift
-    local dbs=("$@")
+    local raw_dbs=("$@") dbs=() db
     INIT_SKIPPED=''
+    INIT_SUCCEEDED=()
+    INIT_ISSUES=()
+    for db in "${raw_dbs[@]}"; do
+        if [[ " ${dbs[*]} " != *" $db "* ]]; then dbs+=("$db"); fi
+    done
     (( ${#dbs[@]} > 0 )) || return 0
     if [[ " $PROTECT_PORTS " == *" $BACKEND_PORT "* ]]; then die 2 '后端端口在受保护名单里，不向它发初始化请求'; fi
     service_health backend || die 4 "后端现在不正常（$H_REASON），没法初始化库。先运行 stack status / stack up"
@@ -2050,119 +2092,314 @@ run_init() {
     fi
     local list="${dbs[*]}"; say "初始化库 ${list// /、}（解析数据并生成这些库的模型）"
     http_get "$BACKEND_URL/api/v1/dbnums" 60 && is_json "$HTTP_BODY" || die 4 '后端的库列表（GET /api/v1/dbnums）读不出来，没法初始化。运行 stack status 看后端是否正常'
-    local dbnums_doc="$HTTP_BODY" need=() db
+    local dbnums_doc="$HTTP_BODY" need=()
     for db in "${dbs[@]}"; do
         if [[ "$(printf '%s' "$dbnums_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d)] | length')" == 0 ]]; then
-            local count shown
-            count=$(printf '%s' "$dbnums_doc" | "$JQ" -r '(.dbnums // []) | length')
-            shown=$(printf '%s' "$dbnums_doc" | "$JQ" -r '[(.dbnums // [])[].dbnum] | sort | (.[0:40] | map(tostring) | join("、")) + (if length > 40 then " …" else "" end)')
-            die 4 "库 $db 不在后端的库列表里：这个 MDB 里没有它，或者它的库文件不在。后端列表里有 $count 个库：$shown。请核对库号和 [project] mdb"
+            say "  ✗ 库 $db 不在后端的库列表里：当前 MDB 未包含或库文件缺失，已跳过并继续其余库。"
+            record_init_issue "$db" 'preflight' '' '不在后端库列表中（当前 MDB 未包含或库文件缺失）'
+            continue
         fi
         if [[ "$(printf '%s' "$dbnums_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" == 0 ]]; then
             need+=("$db")
+        else
+            INIT_SUCCEEDED+=("$db")
         fi
     done
 
+    local requested_epoch=$(( $(date +%s) - 5 ))
     local resumed=false
     restore_queue() { [[ "$resumed" == true ]] && http_post "$BACKEND_URL/api/v1/queue/pause" '{}' 15 >/dev/null 2>&1 || true; }
 
     if (( ${#need[@]} == 0 )); then
-        say '  都已经初始化过了，不重复做。'
-    else
-        wait_room_init_ready
-        if [[ "$R_EXPLICIT_BLOCKED" == true || "$R_STATUS" == blocked ]]; then
-            say "  ✗ 房间参照模型初始化未通过（${R_REASON:-没有给出原因}）。"
-            local p; while IFS= read -r p; do [[ -n "$p" ]] && say "    · $p"; done <<<"$R_PROBLEMS"
-            say '  请先排查问题后运行 stack rooms-rebuild 重新初始化房间模型。'
-            die 4 '房间模型初始化未通过，禁止执行库初始化'
-        fi
-        if [[ "$R_STATUS" == degraded && "$allow_degraded" != true ]]; then
-            say '  房间模型存在缺口，未确认前不初始化库。'
-            local p; while IFS= read -r p; do [[ -n "$p" ]] && say "    · $p"; done <<<"$R_PROBLEMS"
-            [[ -z "$R_PROBLEMS" && -n "$R_REASON" ]] && say "    · $R_REASON"
-            say '  运行 stack rooms-rebuild 重新初始化房间模型，或确认缺口无影响后加 -AllowDegradedRooms 继续。'
-            die 4 '房间模型存在缺口，未确认前禁止执行库初始化'
-        fi
-        [[ "$R_STATUS" == unsupported ]] && say "  提示：这个后端算不了房间（${R_REASON:-后端没有说明原因}），本次仅生成模型、不计算房间归属。"
-
-        if [[ "$R_QUEUE_PAUSED" == true ]]; then
-            if ! http_post "$BACKEND_URL/api/v1/queue/resume" '{}' 30; then
-                die 4 "后端的任务队列处于暂停状态（增量同步关着），临时恢复出队失败（$HTTP_ERROR）：$(limit_text "$HTTP_BODY" 200)"
-            fi
-            resumed=true
-            say '  后端的任务队列处于暂停状态（增量同步关着）：先临时恢复出队，初始化完成后再暂停回去。'
-        fi
-
-        local csv body; csv=$(IFS=,; printf '%s' "${need[*]}")
-        body=$("$JQ" -nc --arg p "$PROJECT_FOLDER" --argjson dbs "[$csv]" --argjson allow "$allow_degraded" \
-            'if $allow then {project: $p, dbnums: $dbs, allow_degraded_rooms: true} else {project: $p, dbnums: $dbs} end')
-        if ! http_post "$BACKEND_URL/api/v1/update/execute" "$body" 120; then
-            restore_queue
-            die 4 "后端没有接受初始化请求（$HTTP_ERROR）：$(limit_text "$HTTP_BODY" 300)"
-        fi
-        local exec_doc="$HTTP_BODY" enqueued blocked_dbs w
-        enqueued=$(printf '%s' "$exec_doc" | "$JQ" -r '(.enqueued // []) | map(select(. != null)) | length' 2>/dev/null || echo 0)
-        local need_txt="${need[*]}"; say "  已请求初始化库 ${need_txt// /、}：入队 $enqueued 个批次（系统库和字典库按后端的设计一并处理）"
-        while IFS= read -r w; do [[ -n "$w" ]] && say "  ✗ $w"; done < <(printf '%s' "$exec_doc" | "$JQ" -r '(.blocked // [])[] | select(. != null) | "库 \(.dbnum) 被后端挡下：\((.reason // "") | .[0:200])"' 2>/dev/null)
-        while IFS= read -r w; do [[ -n "$w" ]] && say "  后端提示：$(limit_text "$w" 200)"; done < <(printf '%s' "$exec_doc" | "$JQ" -r '(.warnings // [])[] | select(. != null and . != "")' 2>/dev/null)
-        blocked_dbs=$(printf '%s' "$exec_doc" | "$JQ" -r --argjson n "[$(IFS=,; printf '%s' "${need[*]}")]" '[(.blocked // [])[] | select(. != null) | (.dbnum | tonumber?) | select(. != null and (. as $x | ($n | index($x)) != null))] | map(tostring) | join("、")' 2>/dev/null)
-        if [[ -n "$blocked_dbs" ]]; then restore_queue; die 4 "库 $blocked_dbs 被后端挡下，没有初始化（原因见上）"; fi
-
-        # 提取警告里明确没入队的库号
-        local skipped=()
-        for db in "${need[@]}"; do
-            if printf '%s' "$exec_doc" | "$JQ" -e --arg d "$db" '[(.warnings // [])[] | tostring | select(test("^\\s*dbnum=" + $d + "\\s*[:：].*(没有可入队的批次|已拒绝)"))] | length > 0' >/dev/null 2>&1; then
-                skipped+=("$db")
-            fi
-        done
-        if (( ${#skipped[@]} > 0 )); then
-            INIT_SKIPPED="${skipped[*]}"
-            say "  ✗ 库 ${INIT_SKIPPED// /、} 后端没有入队，这一次不会初始化（原因见上面的「后端提示」）。"
-            local kept=()
-            for db in "${dbs[@]}"; do [[ " $INIT_SKIPPED " == *" $db "* ]] || kept+=("$db"); done
-            dbs=("${kept[@]+"${kept[@]}"}")
-            if (( ${#dbs[@]} == 0 )); then restore_queue; return 0; fi
-            local kt="${dbs[*]}"; say "  其余点名的库（${kt// /、}）照常等它们做完。"
-        fi
+        (( ${#INIT_SUCCEEDED[@]} > 0 )) && say '  都已经初始化过了，不重复做。'
+        show_init_issue_summary
+        return 0
     fi
 
-    local started=$SECONDS last_note=$SECONDS
+    wait_room_init_ready
+    if [[ "$R_EXPLICIT_BLOCKED" == true || "$R_STATUS" == blocked ]]; then
+        say "  ✗ 房间参照模型初始化未通过（${R_REASON:-没有给出原因}）。"
+        local p; while IFS= read -r p; do [[ -n "$p" ]] && say "    · $p"; done <<<"$R_PROBLEMS"
+        say '  请先排查问题后运行 stack rooms-rebuild 重新初始化房间模型。'
+        die 4 '房间模型初始化未通过，禁止执行库初始化'
+    fi
+    if [[ "$R_STATUS" == degraded && "$allow_degraded" != true ]]; then
+        say '  房间模型存在缺口，未确认前不初始化库。'
+        local p; while IFS= read -r p; do [[ -n "$p" ]] && say "    · $p"; done <<<"$R_PROBLEMS"
+        [[ -z "$R_PROBLEMS" && -n "$R_REASON" ]] && say "    · $R_REASON"
+        say '  运行 stack rooms-rebuild 重新初始化房间模型，或确认缺口无影响后加 -AllowDegradedRooms 继续。'
+        die 4 '房间模型存在缺口，未确认前禁止执行库初始化'
+    fi
+    [[ "$R_STATUS" == unsupported ]] && say "  提示：这个后端算不了房间（${R_REASON:-后端没有说明原因}），本次仅生成模型、不计算房间归属。"
+
+    if [[ "$R_QUEUE_PAUSED" == true ]]; then
+        if ! http_post "$BACKEND_URL/api/v1/queue/resume" '{}' 30; then
+            die 4 "后端的任务队列处于暂停状态（增量同步关着），临时恢复出队失败（$HTTP_ERROR）：$(limit_text "$HTTP_BODY" 200)"
+        fi
+        resumed=true
+        say '  后端的任务队列处于暂停状态（增量同步关着）：先临时恢复出队，初始化完成后再暂停回去。'
+    fi
+
+    local csv body; csv=$(IFS=,; printf '%s' "${need[*]}")
+    body=$("$JQ" -nc --arg p "$PROJECT_FOLDER" --argjson dbs "[$csv]" --argjson allow "$allow_degraded" \
+        'if $allow then {project: $p, dbnums: $dbs, allow_degraded_rooms: true} else {project: $p, dbnums: $dbs} end')
+    if ! http_post "$BACKEND_URL/api/v1/update/execute" "$body" 120; then
+        restore_queue
+        die 4 "后端没有接受初始化请求（$HTTP_ERROR）：$(limit_text "$HTTP_BODY" 300)"
+    fi
+    local exec_doc="$HTTP_BODY" enqueued w excluded_dbs=' '
+    enqueued=$(printf '%s' "$exec_doc" | "$JQ" -r '(.enqueued // []) | map(select(. != null)) | length' 2>/dev/null || echo 0)
+    local need_txt="${need[*]}"; say "  已请求初始化库 ${need_txt// /、}：入队 $enqueued 个批次（系统库和字典库按后端的设计一并处理）"
+
+    local task_map='' m_db m_tid
+    while IFS=$'\t' read -r m_db m_tid; do
+        [[ -n "$m_db" && -n "$m_tid" ]] && task_map+="${m_db}=${m_tid}"$'\n'
+    done < <(printf '%s' "$exec_doc" | "$JQ" -r '((.enqueued // []) + (.merged // []))[] | select(. != null and .dbnum != null and (.task_id // "") != "") | "\(.dbnum)\t\(.task_id)"' 2>/dev/null)
+
+    local b_db b_reason
+    while IFS=$'\t' read -r b_db b_reason; do
+        [[ -z "$b_db" ]] && continue
+        say "  ✗ 库 $b_db 被后端挡下（已跳过，继续其余库）：$(limit_text "$b_reason" 200)"
+        if [[ " ${need[*]} " == *" $b_db "* ]]; then
+            excluded_dbs+="$b_db "
+            record_init_issue "$b_db" 'enqueue' '' "${b_reason:-后端挡下，未说明原因}"
+        fi
+    done < <(printf '%s' "$exec_doc" | "$JQ" -r '(.blocked // [])[] | select(. != null and .dbnum != null) | "\(.dbnum)\t\((.reason // "") | .[0:240])"' 2>/dev/null)
+
+    while IFS= read -r w; do [[ -n "$w" ]] && say "  后端提示：$(limit_text "$w" 200)"; done < <(printf '%s' "$exec_doc" | "$JQ" -r '(.warnings // [])[] | select(. != null and . != "")' 2>/dev/null)
+
+    local skipped=() skip_reason
+    for db in "${need[@]}"; do
+        [[ "$excluded_dbs" == *" $db "* ]] && continue
+        skip_reason=$(printf '%s' "$exec_doc" | "$JQ" -r --arg d "$db" '[(.warnings // [])[] | tostring | select(test("^\\s*dbnum=" + $d + "\\s*[:：].*(没有可入队的批次|已拒绝)"))] | .[0] // ""' 2>/dev/null)
+        if [[ -n "$skip_reason" ]]; then
+            skipped+=("$db")
+            excluded_dbs+="$db "
+            record_init_issue "$db" 'enqueue' '' "$skip_reason"
+        fi
+    done
+    if (( ${#skipped[@]} > 0 )); then
+        INIT_SKIPPED="${skipped[*]}"
+        say "  ✗ 库 ${INIT_SKIPPED// /、} 后端没有入队，这一次不会初始化（原因见上面的「后端提示」）。"
+    fi
+
+    local active=()
+    for db in "${need[@]}"; do
+        [[ "$excluded_dbs" == *" $db "* ]] || active+=("$db")
+    done
+    if (( ${#active[@]} == 0 )); then
+        restore_queue
+        show_init_issue_summary
+        return 0
+    fi
+    if [[ -n "$INIT_SKIPPED" || "$excluded_dbs" != ' ' ]]; then
+        local at="${active[*]}"; say "  其余点名的库（${at// /、}）照常等它们做完。"
+    fi
+
+    lookup_init_task_id() {
+        local target="$1" line
+        while IFS= read -r line; do
+            [[ "$line" == "${target}="* ]] && { printf '%s' "${line#*=}"; return 0; }
+        done <<<"$task_map"
+    }
+    local task_miss=''
+    get_task_miss() {
+        local target="$1" line
+        while IFS= read -r line; do
+            [[ "$line" == "${target}="* ]] && { printf '%s' "${line#*=}"; return 0; }
+        done <<<"$task_miss"
+        printf '0'
+    }
+    set_task_miss() {
+        local target="$1" val="$2" line out=''
+        while IFS= read -r line; do
+            [[ -z "$line" || "$line" == "${target}="* ]] && continue
+            out+="${line}"$'\n'
+        done <<<"$task_miss"
+        [[ "$val" != 0 ]] && out+="${target}=${val}"$'\n'
+        task_miss="$out"
+    }
+
+    local started=$SECONDS last_note=$SECONDS done_in_run=0 cur_doc=''
     while true; do
         if http_get "$BACKEND_URL/api/v1/dbnums" 30 && is_json "$HTTP_BODY"; then
-            local cur_doc="$HTTP_BODY" all_done=true
-            for db in "${dbs[@]}"; do
-                if [[ "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" == 0 ]]; then
-                    all_done=false; break
+            cur_doc="$HTTP_BODY"
+        fi
+
+        if (( ${#active[@]} > 0 )); then
+            local newly_done=' ' newly_failed=' ' no_tid=() tid st msg miss
+            for db in "${active[@]}"; do
+                tid=$(lookup_init_task_id "$db")
+                if [[ -n "$tid" ]]; then
+                    local enc_tid
+                    enc_tid=$(printf '%s' "$tid" | "$JQ" -sRr '@uri')
+                    if http_get "$BACKEND_URL/api/v1/tasks/$enc_tid" 15 && is_json "$HTTP_BODY"; then
+                        set_task_miss "$db" 0
+                        st=$(printf '%s' "$HTTP_BODY" | "$JQ" -r '.state // ""' 2>/dev/null)
+                        if [[ "$st" == succeeded ]]; then
+                            INIT_SUCCEEDED+=("$db")
+                            done_in_run=$(( done_in_run + 1 ))
+                            newly_done+="$db "
+                            say "  ✓ 库 $db 初始化完成（成功 ${#INIT_SUCCEEDED[@]}/${#dbs[@]}）"
+                        elif [[ "$st" == failed || "$st" == cancelled || "$st" == partial || "$st" == yielded ]]; then
+                            msg=$(printf '%s' "$HTTP_BODY" | "$JQ" -r '.result.batch.message // .error // .message // ""' 2>/dev/null)
+                            [[ -z "$msg" ]] && msg="任务终态为 $st，后端没有给出原因"
+                            say "  ✗ 库 $db 初始化失败（任务 $tid），已跳过：$(limit_text "$msg" 240)"
+                            record_init_issue "$db" 'task' "$tid" "$msg"
+                            newly_failed+="$db "
+                        fi
+                    else
+                        miss=$(get_task_miss "$db")
+                        miss=$(( miss + 1 ))
+                        set_task_miss "$db" "$miss"
+                        if (( miss >= 5 )); then
+                            if [[ -n "$cur_doc" && "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" != 0 ]]; then
+                                INIT_SUCCEEDED+=("$db")
+                                done_in_run=$(( done_in_run + 1 ))
+                                newly_done+="$db "
+                                say "  ✓ 库 $db 初始化完成（成功 ${#INIT_SUCCEEDED[@]}/${#dbs[@]}）"
+                            else
+                                msg="后端任务状态连续 5 次缺失或不可读（task_id=$tid）"
+                                say "  ✗ 库 $db $msg"
+                                record_init_issue "$db" 'task' "$tid" "$msg"
+                                newly_failed+="$db "
+                            fi
+                        fi
+                    fi
+                else
+                    no_tid+=("$db")
                 fi
             done
-            backend_busy
-            if [[ "$all_done" == true && "$BUSY_KNOWN" == true && -z "$BUSY_REASONS" ]]; then
-                restore_queue
-                say "  ✓ 初始化完成（$(( SECONDS - started )) 秒）"
-                for db in "${dbs[@]}"; do
-                    local line_info
-                    line_info=$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '(.dbnums // [])[] | select(.dbnum == $d) | "    库 \($d)：数据到会话 \(.applied_sesno)（库文件最新 \(.file_latest_sesno)）；模型 \(.model_verdict)；现在从 \(.model_source) 取模型"' 2>/dev/null)
-                    [[ -n "$line_info" ]] && say "$line_info"
+
+            if (( ${#no_tid[@]} > 0 )); then
+                if http_get "$BACKEND_URL/api/v1/tasks?state=failed&limit=200" 15 && is_json "$HTTP_BODY"; then
+                    local f_db f_tid f_msg
+                    while IFS=$'\x1f' read -r f_db f_tid f_msg; do
+                        [[ -z "$f_db" ]] && continue
+                        [[ "$newly_failed" == *" $f_db "* ]] && continue
+                        say "  ✗ 库 $f_db 初始化失败${f_tid:+（任务 $f_tid）}，已跳过：$(limit_text "$f_msg" 240)"
+                        record_init_issue "$f_db" 'task' "$f_tid" "${f_msg:-后端没有给出原因}"
+                        newly_failed+="$f_db "
+                    done < <(printf '%s' "$HTTP_BODY" | "$JQ" -r --argjson n "[$(IFS=,; printf '%s' "${no_tid[*]}")]" --argjson since "$requested_epoch" '
+                        def rfc3339_epoch:
+                            if type != "string" or length < 19 then null
+                            else
+                                (capture("^(?<dt>\\d{4}-\\d{2}-\\d{2}[Tt ]\\d{2}:\\d{2}:\\d{2})(?:\\.\\d+)?(?<tz>Z|z|[+-]\\d{2}:\\d{2})?$") // null) as $c |
+                                if $c == null then null
+                                else
+                                    (($c.dt | sub(" "; "T") | sub("t"; "T")) + "Z" | try fromdateiso8601 catch null) as $base |
+                                    if $base == null then null
+                                    elif ($c.tz == null or $c.tz == "" or $c.tz == "Z" or $c.tz == "z") then $base
+                                    else
+                                        (($c.tz[1:3] | tonumber) * 3600 + ($c.tz[4:6] | tonumber) * 60) as $off |
+                                        if ($c.tz[0:1] == "+") then ($base - $off) else ($base + $off) end
+                                    end
+                                end
+                            end;
+                        [(.tasks // [])[] | (.dbnum | tonumber?) as $d | select($d != null and ($n | index($d)) != null) | (.finished_at | rfc3339_epoch) as $ts | select($ts != null and $ts >= $since) | "\($d)\u001f\(.task_id // "")\u001f\((.result.batch.message // .error // .message // "失败") | .[0:240])"] | .[]
+                    ' 2>/dev/null)
+                fi
+                if [[ -n "$cur_doc" ]]; then
+                    for db in "${no_tid[@]}"; do
+                        [[ "$newly_failed" == *" $db "* ]] && continue
+                        if [[ "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" != 0 ]]; then
+                            INIT_SUCCEEDED+=("$db")
+                            done_in_run=$(( done_in_run + 1 ))
+                            newly_done+="$db "
+                            say "  ✓ 库 $db 初始化完成（成功 ${#INIT_SUCCEEDED[@]}/${#dbs[@]}）"
+                        fi
+                    done
+                fi
+            fi
+
+            local check_q=()
+            for db in "${active[@]}"; do
+                [[ "$newly_done" == *" $db "* || "$newly_failed" == *" $db "* ]] && continue
+                check_q+=("$db")
+            done
+            if (( ${#check_q[@]} > 0 )) && http_get "$BACKEND_URL/api/v1/queue" 15 && is_json "$HTTP_BODY"; then
+                local q_db q_tid q_msg
+                while IFS=$'\x1f' read -r q_db q_tid q_msg; do
+                    [[ -z "$q_db" ]] && continue
+                    [[ "$newly_failed" == *" $q_db "* ]] && continue
+                    say "  ✗ 库 $q_db 因前置依赖阻塞已跳过：$(limit_text "$q_msg" 240)"
+                    record_init_issue "$q_db" 'prerequisite' "$q_tid" "${q_msg:-前置系统库/依赖任务失败}"
+                    newly_failed+="$q_db "
+                done < <(printf '%s' "$HTTP_BODY" | "$JQ" -r --argjson n "[$(IFS=,; printf '%s' "${check_q[*]}")]" '
+                    def phase_rank: if . == "meta" then 0 elif . == "catalogue" then 1 elif . == "design" then 2 else -1 end;
+                    (.blockers // []) as $blks |
+                    (.rows // []) as $rows |
+                    select(($blks | length) > 0) |
+                    $rows[] |
+                    (.dbnum | tonumber?) as $d |
+                    ((.task_id // "") | tostring) as $rtid |
+                    (.blocked_by_phase // "") as $bp |
+                    ((.phase // "design") | tostring) as $rp |
+                    ($rp | phase_rank) as $rr |
+                    select($d != null and ($n | index($d)) != null and $bp != "") |
+                    select(([ $rows[] | ((.dbnum | tonumber?) // null) as $od | ((.task_id // "") | tostring) as $otid | select((($rtid != "" and $otid == $rtid) or ($od != null and $od == $d)) | not) | select((.phase // "") == $bp and (.state == "running" or (.state == "queued" and (((.blocked_by_phase // "") | tostring) == "")))) ] | length) == 0) |
+                    ((.waiting_on // []) | map(tonumber?)) as $wo |
+                    [$blks[] |
+                        ((.phase // "") | tostring) as $bph |
+                        ($bph | phase_rank) as $br |
+                        ((.dbnum | tonumber?) // null) as $bd |
+                        select(
+                            ($br >= 0 and $rr >= 0 and $br < $rr and ($bd == null or ($wo | index($bd)) != null or (($wo | length) == 0 and $bph == $bp)))
+                            or ($bph == $rp and ($bd == null or $bd == $d))
+                        )
+                    ] as $m |
+                    select(($m | length) > 0) |
+                    ([$m[] | (if .dbnum != null then "库 \(.dbnum)：" else "" end) + (.message // "前置任务失败")] | join("；")) as $msg |
+                    "\($d)\u001f\(.task_id // "")\u001f前置阶段（\($bp)）失败阻塞（\($msg | .[0:180])）"
+                ' 2>/dev/null)
+            fi
+
+            if [[ "$newly_done" != ' ' || "$newly_failed" != ' ' ]]; then
+                local kept_active=()
+                for db in "${active[@]}"; do
+                    [[ "$newly_done" == *" $db "* || "$newly_failed" == *" $db "* ]] || kept_active+=("$db")
                 done
-                confirm_room_alignment "${dbs[@]}"
-                return 0
+                active=("${kept_active[@]+"${kept_active[@]}"}")
+                if [[ "$newly_failed" != ' ' ]] && (( ${#active[@]} > 0 )); then
+                    local rem_txt="${active[*]}"; say "  已记录以上失败库并跳过，继续跟踪其余库（${rem_txt// /、}）。"
+                fi
             fi
         fi
 
-        if (( ${#need[@]} > 0 )) && http_get "$BACKEND_URL/api/v1/tasks?state=failed&limit=20" 15 && is_json "$HTTP_BODY"; then
-            local fail_msg
-            fail_msg=$(printf '%s' "$HTTP_BODY" | "$JQ" -r --argjson n "[$(IFS=,; printf '%s' "${need[*]}")]" \
-                '[(.tasks // [])[] | select((.dbnum | tonumber?) as $x | $x != null and ($n | index($x)) != null) | "库 \(.dbnum)：\((.error // .message // "失败") | .[0:240])"] | join("；")' 2>/dev/null)
-            if [[ -n "$fail_msg" ]]; then
+        if (( ${#active[@]} == 0 )); then
+            local ig_dbs=() ig_item ig_json='[]'
+            for ig_item in "${INIT_ISSUES[@]}"; do
+                local ig_rest="${ig_item#*|}"
+                if [[ "${ig_rest%%|*}" == prerequisite ]]; then ig_dbs+=("${ig_item%%|*}"); fi
+            done
+            if (( ${#ig_dbs[@]} > 0 )); then ig_json="[$(IFS=,; printf '%s' "${ig_dbs[*]}")]"; fi
+            backend_busy "$ig_json"
+            if (( done_in_run == 0 )) || [[ "$BUSY_KNOWN" == true && -z "$BUSY_REASONS" ]]; then
                 restore_queue
-                say "  ✗ 初始化任务失败：$fail_msg"
-                die 4 "初始化失败：$fail_msg"
+                if (( ${#INIT_ISSUES[@]} == 0 )); then
+                    say "  ✓ 初始化完成（$(( SECONDS - started )) 秒）"
+                elif (( ${#INIT_SUCCEEDED[@]} > 0 )); then
+                    say "  ✓ 初始化完成（部分库跳过或失败，$(( SECONDS - started )) 秒）"
+                    show_init_issue_summary
+                else
+                    say "  ✗ 初始化结束（未成功，$(( SECONDS - started )) 秒）"
+                    show_init_issue_summary
+                fi
+                if [[ -n "$cur_doc" ]] && (( ${#INIT_SUCCEEDED[@]} > 0 )); then
+                    for db in "${INIT_SUCCEEDED[@]}"; do
+                        local line_info
+                        line_info=$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '(.dbnums // [])[] | select(.dbnum == $d) | "    库 \($d)：数据到会话 \(.applied_sesno)（库文件最新 \(.file_latest_sesno)）；模型 \(.model_verdict)；现在从 \(.model_source) 取模型"' 2>/dev/null)
+                        [[ -n "$line_info" ]] && say "$line_info"
+                    done
+                    confirm_room_alignment "${INIT_SUCCEEDED[@]}"
+                fi
+                return 0
             fi
         fi
 
         if (( SECONDS - last_note >= 15 )); then
             backend_busy
-            [[ -n "$BUSY_REASONS" ]] && say "  还在初始化（已用 $(( SECONDS - started )) 秒）：${BUSY_REASONS//$'\n'/；}"
+            [[ -n "$BUSY_REASONS" ]] && say "  还在初始化（已用 $(( SECONDS - started )) 秒，剩余 ${#active[@]} 个库）：${BUSY_REASONS//$'\n'/；}"
             last_note=$SECONDS
         fi
         if (( SECONDS - started >= T_INIT )); then
@@ -2176,8 +2413,15 @@ run_init() {
 cmd_init() {
     local allow_degraded="$1"; shift
     run_init "$allow_degraded" "$@"
-    if [[ -n "$INIT_SKIPPED" ]]; then
-        die 4 "库 ${INIT_SKIPPED// /、} 后端没有入队，没有初始化"
+    if (( ${#INIT_ISSUES[@]} > 0 )); then
+        local issue_dbs=() item
+        for item in "${INIT_ISSUES[@]}"; do issue_dbs+=("${item%%|*}"); done
+        local issue_txt="${issue_dbs[*]}"
+        if (( ${#INIT_SUCCEEDED[@]} > 0 )); then
+            say "⚠ 初始化部分完成：成功 ${#INIT_SUCCEEDED[@]} 个，跳过或失败 ${#INIT_ISSUES[@]} 个（${issue_txt// /、}）。仅重试失败库：./stack.sh init $issue_txt"
+            return 7
+        fi
+        die 4 "库 ${issue_txt// /、} 没有初始化成功"
     fi
 }
 
@@ -2205,7 +2449,7 @@ stack.sh $STACK_VERSION —— 读一份配置，把数据库、后端、前端�
   help                        这段说明
 
 退出码
-  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好、没停下来、必备数据未入全或初始化/房间重建未成；5 状态或冒烟有不正常的；6 后端在忙，什么都没停
+  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好、没停下来、必备数据未入全或初始化/房间重建未成；5 状态或冒烟有不正常的；6 后端在忙，什么都没停；7 初始化部分完成（有部分库失败或跳过，其余库已完成）
 
 这一版没有的（Windows 的 stack.ps1 有）
   watch、prepare、config、开发档前端。

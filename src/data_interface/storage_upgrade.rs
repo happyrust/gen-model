@@ -232,28 +232,69 @@ pub(crate) fn is_fresh_database() -> bool {
     FRESH_DATABASE.load(Ordering::SeqCst)
 }
 
-/// 在启动阶段尚未向 `pe` 写入任何必备库/房间数据前，锁存一次「库里既没有版本记录、也没有 `pe` 行」的结论。
-pub(crate) async fn probe_fresh_database_before_startup_writes() {
-    let is_fresh = match crate::data_interface::storage_version_reconcile::stored_version().await {
-        Ok(None) => match aios_core::SUL_DB
-            .query("SELECT VALUE id FROM pe LIMIT 1;")
-            .await
-        {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FreshProbeOutcome {
+    Stamped,
+    WriteFailed(String),
+    NotFresh,
+}
+
+/// 探测是否「整库为空」（无 `storage_version:current.version` 且无任何 `pe` 行）；若是则立即落库版本记录，不破坏 SurrealQL 架构分区。
+pub(crate) async fn stamp_fresh_database_if_empty_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+) -> FreshProbeOutcome {
+    let is_empty = match crate::data_interface::storage_version_reconcile::stored_version_on(db).await
+    {
+        Ok(None) => match db.query("SELECT VALUE id FROM pe LIMIT 1;").await {
             Ok(mut response) => match response.take::<Vec<surrealdb::sql::Thing>>(0) {
                 Ok(rows) => rows.is_empty(),
-                Err(_) => false,
+                Err(error) => {
+                    log::warn!("存储架构版本：空库探测读取 pe 记录失败，按非空库处理: {error:#}");
+                    false
+                }
             },
-            Err(_) => false,
+            Err(error) => {
+                log::warn!("存储架构版本：空库探测查询 pe 表失败，按非空库处理: {error:#}");
+                false
+            }
         },
-        Ok(Some(_)) | Err(_) => false,
+        Ok(Some(_)) => false,
+        Err(error) => {
+            log::warn!("存储架构版本：空库探测读取 storage_version 失败，按非空库处理: {error:#}");
+            false
+        }
     };
-    FRESH_DATABASE.store(is_fresh, Ordering::SeqCst);
+    if !is_empty {
+        return FreshProbeOutcome::NotFresh;
+    }
+    match write_storage_version_record_on(db).await {
+        Ok(()) => FreshProbeOutcome::Stamped,
+        Err(error) => FreshProbeOutcome::WriteFailed(format!("{error:#}")),
+    }
+}
+
+/// 在启动阶段尚未向 `pe` 写入任何必备库/房间数据前，探测「库里既没有版本记录、也没有 `pe` 行」的全新空库并立即写入版本记录。
+pub(crate) async fn probe_fresh_database_before_startup_writes() {
+    let outcome = stamp_fresh_database_if_empty_on(&aios_core::SUL_DB).await;
     PRE_STARTUP_PROBED.store(true, Ordering::SeqCst);
-    if is_fresh {
-        println!(
-            "存储架构版本：库里没有版本记录，也没有任何模型行——按全新空库处理，首次初始化完成时自动写版本 {}",
-            aios_core::model_storage::MODEL_STORAGE_VERSION
-        );
+    match outcome {
+        FreshProbeOutcome::Stamped => {
+            FRESH_DATABASE.store(false, Ordering::SeqCst);
+            let _ = crate::data_interface::storage_version_reconcile::refresh_if_stale().await;
+            println!(
+                "存储架构版本：检测到全新空库，已立即写入 storage_version:current（version={}）",
+                aios_core::model_storage::MODEL_STORAGE_VERSION
+            );
+        }
+        FreshProbeOutcome::WriteFailed(err) => {
+            FRESH_DATABASE.store(true, Ordering::SeqCst);
+            log::warn!(
+                "存储架构版本：检测到全新空库，但立即写入 storage_version:current 失败，延后到首次初始化重试: {err}"
+            );
+        }
+        FreshProbeOutcome::NotFresh => {
+            FRESH_DATABASE.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -975,6 +1016,90 @@ mod tests {
                 .await
                 .expect("read storage version after schema re-init"),
             Some((MODEL_STORAGE_VERSION, Some(SHAPE_NOTE.to_owned()), Some(REBUILD_NOTE.to_owned())))
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_empty_db_stamps_storage_version_immediately_preserving_schema() {
+        use aios_core::function::{
+            RoomCodeVariant, SchemaInitOptions, init_surreal_schema_on,
+        };
+        use aios_core::model_storage::{MODEL_STORAGE_VERSION, REBUILD_NOTE, SHAPE_NOTE};
+        use surrealdb::engine::any::connect;
+
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("test")
+            .use_db("fresh_empty_immediate")
+            .await
+            .expect("select fixture db");
+        let variant = RoomCodeVariant::default_for_build();
+        init_surreal_schema_on(&db, &SchemaInitOptions::embedded_only(variant))
+            .await
+            .expect("init surql schema");
+
+        assert_eq!(stamp_fresh_database_if_empty_on(&db).await, FreshProbeOutcome::Stamped);
+        assert_eq!(
+            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+                .await
+                .expect("read storage version"),
+            Some((MODEL_STORAGE_VERSION, Some(SHAPE_NOTE.to_owned()), Some(REBUILD_NOTE.to_owned())))
+        );
+        let meta = aios_core::function::read_schema_meta_on(&db)
+            .await
+            .expect("read schema meta")
+            .expect("schema meta present");
+        assert_eq!(meta.version, aios_core::function::CURRENT_SCHEMA_VERSION);
+        assert_eq!(meta.room_variant, variant.as_str());
+    }
+
+    #[tokio::test]
+    async fn legacy_db_with_pe_and_no_version_is_not_auto_stamped() {
+        use surrealdb::engine::any::connect;
+
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("test")
+            .use_db("legacy_pe_no_ver")
+            .await
+            .expect("select fixture db");
+        db.query("CREATE pe:legacy_1 SET dbnum = 7997;")
+            .await
+            .expect("seed pe row")
+            .check()
+            .expect("seed pe check");
+
+        assert_eq!(stamp_fresh_database_if_empty_on(&db).await, FreshProbeOutcome::NotFresh);
+        assert_eq!(
+            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+                .await
+                .expect("read storage version"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_old_version_on_empty_db_is_not_overwritten() {
+        use surrealdb::engine::any::connect;
+
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("test")
+            .use_db("empty_old_ver")
+            .await
+            .expect("select fixture db");
+        db.query(format!(
+            "UPSERT {} MERGE {{ version: 0, shape: 'old', rebuild: 'old' }};",
+            aios_core::model_storage::STORAGE_VERSION_RECORD
+        ))
+        .await
+        .expect("seed old version")
+        .check()
+        .expect("seed old version check");
+
+        assert_eq!(stamp_fresh_database_if_empty_on(&db).await, FreshProbeOutcome::NotFresh);
+        assert_eq!(
+            crate::data_interface::storage_version_reconcile::stored_version_on(&db)
+                .await
+                .expect("read storage version"),
+            Some((0, Some("old".to_owned()), Some("old".to_owned())))
         );
     }
 }

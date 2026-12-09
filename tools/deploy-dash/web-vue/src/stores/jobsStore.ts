@@ -272,6 +272,14 @@ export const useJobsStore = defineStore('jobs', () => {
     }
     if (j.state === 'done' && !j.exit_code) {
       if (mine) ui.toast(withPlantUiNote(msg || cjkSpace(`${label}完成`), plantUiNote), 'ok', startedPlantUiAct(j));
+    } else if (j.kind === 'init' && j.state === 'done' && j.exit_code === 7) {
+      ui.toast(msg || '一键初始化部分完成（已跳过异常库）', 'warn', {
+        actionLabel: ui.curView === 'dbnums' ? '看输出' : '看进度与错误',
+        onAction: () => {
+          if (ui.curView === 'dbnums') showJob(j.id);
+          else ui.switchView('dbnums');
+        }
+      });
     } else if (j.state === 'cancelled') {
       if (mine) ui.toast(cjkSpace(`${label}已取消`), 'info');
     } else {
@@ -374,6 +382,33 @@ export const useJobsStore = defineStore('jobs', () => {
     void viewJobOut(id);
   }
 
+  /** 取消正在运行的任务（POST /v1/jobs/<id>/cancel） */
+  async function cancelJob(id: string | number): Promise<boolean> {
+    try {
+      await api(`/v1/jobs/${encodeURIComponent(String(id))}/cancel`, { method: 'POST', body: '{}' });
+      ui.toast('已请求取消剩余任务（已入队或已完成的不受影响）', 'info');
+      return true;
+    } catch (e) {
+      if (isStale(e)) return false;
+      ui.toast(actErrText('取消任务', e as ApiError, fleet.activeBase, fleet.pageHost), 'bad');
+      return false;
+    }
+  }
+
+  /** 跳过一键初始化中正在等待的单库（POST /v1/jobs/<id>/skip） */
+  async function skipInitDbnum(id: string | number, dbnum?: number): Promise<boolean> {
+    try {
+      const body = dbnum != null ? JSON.stringify({ dbnum }) : '{}';
+      await api(`/v1/jobs/${encodeURIComponent(String(id))}/skip`, { method: 'POST', body });
+      ui.toast(dbnum != null ? `已请求跳过库 ${dbnum}，继续处理后续设计库` : '已请求跳过当前库', 'info');
+      return true;
+    } catch (e) {
+      if (isStale(e)) return false;
+      ui.toast(actErrText('跳过当前库', e as ApiError, fleet.activeBase, fleet.pageHost), 'bad');
+      return false;
+    }
+  }
+
   /** 切换目标时：旧目标上下的任务不再跟，等着的 plant-ui 等待页写上原因 */
   function resetForTarget(): void {
     myJobs.clear();
@@ -388,7 +423,7 @@ export const useJobsStore = defineStore('jobs', () => {
   }
 
   return {
-    myJobs, runJob, waitJobDone,
+    myJobs, runJob, cancelJob, skipInitDbnum, waitJobDone,
     doctorFinding, plantUiPending, noteLastJob, startedPlantUiAct,
     jobs, jobsErr, selectedJobId, jobOut, loadJobs, viewJobOut, showJob,
     resetForTarget, afterSwitch

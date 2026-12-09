@@ -1,0 +1,130 @@
+/* 「设计库」页顶部内嵌的一键初始化进度与错误账本面板 */
+#init-prog-panel {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--soft);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+#init-prog-panel.is-partial {
+  border-color: var(--warn-line);
+}
+#init-prog-panel.is-failed {
+  border-color: var(--bad-border);
+}
+#init-prog-panel .ip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#init-prog-panel .ip-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#init-prog-panel .ip-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+#init-prog-panel .ip-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#init-prog-panel .ip-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+#init-prog-panel .ip-bar {
+  flex: 1;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+#init-prog-panel .ip-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width .25s ease;
+}
+#init-prog-panel .ip-bar-fill.ok {
+  background: var(--ok);
+}
+#init-prog-panel .ip-bar-fill.warn {
+  background: var(--warn);
+}
+#init-prog-panel .ip-bar-fill.bad {
+  background: var(--bad);
+}
+#init-prog-panel .ip-pct {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink2);
+  white-space: nowrap;
+}
+#init-prog-panel .ip-stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#init-prog-panel .ip-stall {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-line);
+  color: var(--warn-ink);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+#init-prog-panel .ip-abort {
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--bad-bg);
+  border: 1px solid var(--bad-border);
+  color: var(--bad-ink);
+  font-size: 12px;
+}
+#init-prog-panel .ip-running-box {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--page);
+}
+#init-prog-panel .ip-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+#init-prog-panel .ip-table-wrap {
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--page);
+}
+#init-prog-panel .ip-err-cell {
+  max-width: 420px;
+  word-break: break-word;
+  font-size: 12px;
+}
+#init-prog-panel .ip-meta {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--mono);
+  margin-top: 2px;
+}

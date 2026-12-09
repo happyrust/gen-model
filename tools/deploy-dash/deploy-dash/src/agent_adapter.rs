@@ -88,6 +88,14 @@ impl AgentBackend for AgentAdapter {
     fn can_stop_single_service(&self) -> bool {
         self.driver.can_stop_single_service()
     }
+
+    fn supports_local_init(&self) -> bool {
+        true
+    }
+
+    fn take_pending_initial_pause(&self) -> bool {
+        self.driver.take_pending_initial_pause()
+    }
 }
 
 /// 造其它站点后端的工厂（`--agent` 身份起代理时交进去），和安装根那个站点用同一种驱动：
@@ -169,6 +177,7 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
             proto::FixtureName::RunningHealthy => Fixture::RunningHealthy,
             proto::FixtureName::Unknown => return None,
         }),
+        BackendCommand::MarkDbnumsInitialized(_) => return None,
     })
 }
 

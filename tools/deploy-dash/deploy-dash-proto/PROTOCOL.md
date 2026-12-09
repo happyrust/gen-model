@@ -320,10 +320,11 @@
 
 `id`、`kind`、`args`、`state`、`label`（界面上的叫法，同 `model::JobKind::label`）、`exit_code`、`message`、`busy_reasons[]`、`queued_at`、`started_at`、`finished_at`、`by`（`X-Client`；代理自己起的是 `agent`；没带头是「（没带 X-Client）」）、`from`（客户端 IP）、`confirm`、`note`、`output_lines`、`output_file`、`progress`、`result`（结束了才有：`{ exit_code, message, doctor, preview }`）。
 
-- `GET /v1/jobs/<id>`：`JobDetail` = `schema` + `agent_version` + 任务字段平铺（同设计 4.4 的样例）。代理内存里留最近 50 个，更老的 404。
-- `GET /v1/jobs?limit=20`：`JobList { jobs[] }`，新的在前，`limit` 1–50。
+- `GET /v1/jobs/<id>`：`JobDetail` = `schema` + `agent_version` + 任务字段平铺（同设计 4.4 的样例）。代理内存里留最近 50 个，更老的 404。支持 `jobs.init_report` 能力的代理在 `kind = init` 时附带 `init: InitReport`（运行中随进度更新，结束时同时写入 `result.init`）；单库失败跳过但其余成功时 `exit_code = 7`（`EXIT_PARTIAL`），`init.outcome = "partial"`。
+- `GET /v1/jobs?limit=20`：`JobList { jobs[] }`，新的在前，`limit` 1–50（列表省略 `init.entries` 明细，保留汇总计数）。
 - `GET /v1/jobs/<id>/output?after=&max=`：`JobOutput { job_id, state, from, next, reset, more, lines[] }`，游标同 1.3（`after` 缺省 0 = 从头）。读回的老任务第一次被问到时从文件里读。
-- `POST /v1/jobs/<id>/cancel`：仅升级类任务（`upgrade`、`rollback`、`upgrade_agent`）在等待后端空闲（`wait_idle`）这一安全可中断阶段可取消（只要令牌、不要签名，恢复增量同步并标 `cancelled`，回 202 `OkResponse`）；新建站点任务（`create_site`）在拷程序的阶段可取消（只要令牌，回 202 `OkResponse`；任务停下来、删掉这次建的文件夹之后标 `cancelled`，6.12.1）；其余任务或已进入停服/换文件阶段一律回 501 `not_supported`（`up` 按设计本来就不许取消），均进审计。
+- `POST /v1/jobs/<id>/cancel`：升级类任务（在 `wait_idle` 阶段）、新建站点任务（在拷程序阶段）以及 `kind = init`（安全停止剩余未入队库，已入队完成的保留并恢复队列暂停）支持取消（回 202 `OkResponse`）；其余任务或不可中断阶段回 501 `not_supported`，均进审计。
+- `POST /v1/jobs/<id>/skip`：支持 `jobs.skip` 能力的代理允许对正在运行的 `init` 任务发送可选 `{ "dbnum": u32 }`（缺省跳过当前库），将停滞库的等待标为 `skipped_by_user` 并继续推进后续库（回 202 `OkResponse`）。
 
 落盘：`<根>\run\gui\jobs\<编号>.log`（一行一条：`HH:MM:SS.mmm<Tab>级别<Tab>正文`）和 `<编号>.result.json`（就是 `JobInfo`，收下时写一份、每次状态变化重写，先写 `.tmp` 再改名）。代理重启后读回最近 50 个，还是 `queued` / `running` 的标成 `lost`。〔出入〕设计写的文件名是 `<编号>-<命令>.out.log`，按派工用 `<编号>.log`。
 

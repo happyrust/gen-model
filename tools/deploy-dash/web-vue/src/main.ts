@@ -16,6 +16,7 @@ import './styles/fleet.css';
 // 二进制 Hex 排查弹窗：手写，同样排在照搬的分片后面
 import './styles/hex.css';
 import './styles/rule-check.css';
+import './styles/init-progress.css';
 
 const app = createApp(App);
 app.use(createPinia());

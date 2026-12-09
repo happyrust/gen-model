@@ -105,6 +105,10 @@ impl AgentBackend for MockBackend {
     fn is_mock(&self) -> bool {
         true
     }
+
+    fn supports_local_init(&self) -> bool {
+        true
+    }
 }
 
 struct Rng(u64);
@@ -227,6 +231,7 @@ struct Sim {
     injected_up_fail_once: bool,
     /// 注入了「rs-server 起不来」：起它的那一步总是失败，切固定场景时清掉。
     rs_server_broken: bool,
+    dbnums: Vec<(u32, bool, &'static str, u64)>,
 }
 
 const BOOT: [f64; 4] = [1.6, 3.2, 2.0, 1.4];
@@ -482,6 +487,7 @@ impl Sim {
             upgrade_busy_until: (opts.upgrade_busy_secs > 0).then(|| now + Duration::from_secs(opts.upgrade_busy_secs as u64)),
             injected_up_fail_once: false,
             rs_server_broken: false,
+            dbnums: DBNUMS.to_vec(),
         }
     }
 
@@ -545,7 +551,21 @@ impl Sim {
             BackendCommand::Fixture(f) => self.apply_fixture(f),
             BackendCommand::InjectFault(f) => self.inject(f),
             BackendCommand::ListDbnums => {
-                let rows = DBNUMS
+                let rows = self
+                    .dbnums
+                    .iter()
+                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow { dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
+                    .collect();
+                self.send(BackendEvent::Dbnums(rows));
+            }
+            BackendCommand::MarkDbnumsInitialized(dbs) => {
+                for row in &mut self.dbnums {
+                    if dbs.contains(&row.0) {
+                        row.1 = true;
+                    }
+                }
+                let rows = self
+                    .dbnums
                     .iter()
                     .map(|&(dbnum, initialized, name, file_size)| DbnumRow { dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
                     .collect();
