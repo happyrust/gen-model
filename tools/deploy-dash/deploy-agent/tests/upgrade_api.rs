@@ -1258,8 +1258,7 @@ fn interrupted_offline_upgrade(root: &std::path::Path) -> deploy_agent::upgrade_
             op: upgrade_apply::op::BEGIN.into(),
             kind: "upgrade".into(),
             session: "u-crashed".into(),
-            services_running: true,
-            queue_state_known: Some(false),
+            services_running: false,
             ..Default::default()
         })
         .unwrap();
