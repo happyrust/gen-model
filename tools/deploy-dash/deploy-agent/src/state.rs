@@ -14,10 +14,28 @@ use proto::{
 use crate::backend::{BackendJobs, Metrics, StackState};
 use crate::timefmt;
 
+#[derive(Clone, Copy)]
+pub(crate) struct SampleTime {
+    received: Instant,
+    /// 采样器到事件泵的本地排队延迟；接收时量一次，之后只用单调时钟。
+    buffered_ms: u64,
+}
+
+impl SampleTime {
+    fn age_ms(self, now: Instant) -> u64 {
+        let elapsed = u64::try_from(now.saturating_duration_since(self.received).as_millis()).unwrap_or(u64::MAX);
+        self.buffered_ms.saturating_add(elapsed)
+    }
+}
+
 /// 代理内存里的「最新状态」。`seq` 每发布一次加一；还没收到第一份快照时是 0。
 #[derive(Default)]
 pub struct Snap {
     pub stack: Option<StackState>,
+    pub(crate) last_sample: Option<SampleTime>,
+    pub(crate) published_sample: Option<SampleTime>,
+    pub(crate) sample_id: u64,
+    pub(crate) sample_failures: u32,
     pub metrics: Option<Metrics>,
     pub backend_jobs: Option<BackendJobs>,
     pub seq: u64,
@@ -36,6 +54,46 @@ pub struct Snap {
     pub rooms_seq: u64,
     /// 已经发出 `ListRooms`、结果还没回来：发出的时刻。结果一到就清掉。
     pub rooms_in_flight: Option<Instant>,
+}
+
+impl Snap {
+    pub fn sampled(&mut self, stack: StackState, now: Instant, wall: SystemTime) {
+        let delay = wall.duration_since(stack.generated_at).unwrap_or_default();
+        self.last_sample = Some(SampleTime { received: now, buffered_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX) });
+        self.stack = Some(stack);
+        self.sample_id = self.sample_id.saturating_add(1);
+        self.sample_failures = 0;
+    }
+
+    pub fn sample_failed(&mut self) {
+        self.sample_failures = self.sample_failures.saturating_add(1);
+    }
+
+    pub fn sample_health(&self, now: Instant) -> Option<proto::SampleHealth> {
+        Some(proto::SampleHealth {
+            id: self.sample_id,
+            age_ms: self.last_sample?.age_ms(now),
+            consecutive_failures: self.sample_failures,
+        })
+    }
+
+    /// 同时冻结服务快照和对应的单调采样时刻，避免把稍后到达的新样本误贴到旧数据上。
+    pub fn publish(&mut self, snapshot: Option<StatusSnapshot>) {
+        self.snapshot = snapshot;
+        self.published_sample = self.last_sample;
+    }
+
+    pub fn published_at(&self, now: Instant) -> Option<StatusSnapshot> {
+        let mut s = self.snapshot.clone()?;
+        if let (Some(h), Some(at)) = (&mut s.sample_health, self.published_sample) {
+            h.age_ms = at.age_ms(now);
+        }
+        Some(s)
+    }
+
+    pub fn fresh_stack(&self, now: Instant) -> Option<&StackState> {
+        self.sample_health(now).filter(|s| s.fresh()).and(self.stack.as_ref())
+    }
 }
 
 /// 拼快照时要的其余几样。
@@ -98,6 +156,7 @@ pub fn assemble(snap: &Snap, x: &Extras) -> Option<StatusSnapshot> {
         instance: x.instance.to_string(),
         seq: snap.seq,
         generated_at: timefmt::iso(stack.generated_at),
+        sample_health: snap.sample_health(Instant::now()),
         elapsed_ms: stack.elapsed_ms,
         stack: StackInfo {
             name: stack.name.clone(),
@@ -387,6 +446,37 @@ mod tests {
 
     fn extras<'a>(active: Option<&'a JobInfo>) -> Extras<'a> {
         Extras { agent_version: "0.1.0", instance: "i", active, last: None, notice_seq: 0, log_heads: BTreeMap::new(), watchdog: None }
+    }
+
+    #[test]
+    fn sample_freshness_is_independent_of_publication_and_transport() {
+        use std::time::Duration;
+        let t = Instant::now();
+        let mut s = Snap::default();
+        let wall = SystemTime::now();
+        let green = || { let mut s = stack([(SvcState::Ok, 1); 4]); s.generated_at = wall; s };
+        assert!(s.sample_health(t).is_none() && s.fresh_stack(t).is_none());
+        s.sampled(green(), t, wall);
+        s.publish(assemble(&s, &extras(None)));
+        let at = |ms| t + Duration::from_millis(ms);
+        assert!(s.fresh_stack(at(proto::SAMPLE_STALE_MS)).is_some());
+        assert!(s.fresh_stack(at(proto::SAMPLE_STALE_MS + 1)).is_none());
+        s.sample_failed();
+        s.sample_failed();
+        s.publish(assemble(&s, &extras(None)));
+        let old = s.published_at(at(18_000)).unwrap().sample_health.unwrap();
+        assert_eq!((old.id, old.age_ms, old.consecutive_failures), (1, 18_000, 2));
+        assert!(s.fresh_stack(at(18_000)).is_none());
+        s.sampled(green(), at(19_000), wall);
+        // 新采样已到、尚未发布：不能把上一次发布的绿色当成新样本。
+        assert_eq!(s.published_at(at(20_000)).unwrap().sample_health.unwrap().age_ms, 20_000);
+        s.publish(assemble(&s, &extras(None)));
+        let recovered = s.published_at(at(20_000)).unwrap().summary().sample_health.unwrap();
+        assert_eq!((recovered.id, recovered.age_ms, recovered.consecutive_failures), (2, 1_000, 0));
+        assert!(s.fresh_stack(at(20_000)).is_some());
+        s.sampled(green(), at(21_000), wall + Duration::from_secs(30));
+        assert_eq!(s.sample_health(at(22_000)).unwrap().age_ms, 31_000, "事件排队不能让旧样本重新变绿");
+        assert!(s.fresh_stack(at(22_000)).is_none());
     }
 
     #[test]

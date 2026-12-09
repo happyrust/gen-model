@@ -3,6 +3,7 @@
 // 对应旧单测分段 17 的同名断言。时间是假的，请求停在路上等用例放行。
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { summarizeSiteHealth } from '../../src/domain/status.js';
 import { useFleetStore } from '../../src/stores/fleetStore';
 import { useJobsStore } from '../../src/stores/jobsStore';
 import { useLogStore } from '../../src/stores/logStore';
@@ -73,6 +74,14 @@ async function reply(body: unknown, status = 200): Promise<void> {
 }
 
 describe('状态轮询', () => {
+  it('跨站点摘要也不能把旧、缺失时间或失败的样本说成正常', () => {
+    const green = snapshot(1);
+    const check = (extra: Record<string, unknown>) => summarizeSiteHealth({ ...green, ...extra }, {}).health;
+    expect(check({})).toBe('ok');
+    expect(check({ generated_at: new Date(Date.now() - 16000).toISOString() })).toBe('warn');
+    expect(check({ generated_at: '' })).toBe('warn');
+    expect(check({ sample_health: { id: 2, age_ms: 200, consecutive_failures: 1 } })).toBe('warn');
+  });
   it('第一份状态到了：记下来，连接算正常；下一轮带着序号去问', async () => {
     const { status } = open();
     status.restartStatusPoll();
@@ -93,6 +102,64 @@ describe('状态轮询', () => {
     const before = status.lastStatus;
     await reply({}, 304);
     expect([status.lastStatus === before, status.connNow, status.conn.fails].join('|')).toBe('true|ok|0');
+  });
+
+  it('304 和不同 seq 的复用样本均不续采样时间；老代理按 generated_at 去重，实际恢复才重新画点', async () => {
+    const { status, ui } = open();
+    status.restartStatusPoll();
+    await settle();
+    const first = snapshot(1);
+    await reply(first);
+    const n = status.hist.length;
+    expect(n).toBe(1);
+    await vi.advanceTimersByTimeAsync(9000);
+    await reply({ ...first, seq: 2 });
+    status.tick();
+    expect(status.hist.length).toBe(n);
+    await vi.advanceTimersByTimeAsync(8000);
+    await reply({}, 304);
+    ui.tick();
+    status.tick();
+    expect(status.connNow).toBe('ok');
+    expect(status.connView.text).toBe('采样过期');
+    expect(status.ctx?.o.word).toBe('状态未知');
+    expect(status.activeSiteInfo?.health).not.toBe('ok');
+    expect(status.hist.length).toBe(n);
+    await vi.advanceTimersByTimeAsync(400);
+    await reply(snapshot(3));
+    expect(status.ctx?.o.key).not.toBe('stale');
+    expect(status.hist.length).toBe(n + 1);
+  });
+
+  it('代理报告由单调时钟算出的年龄、失败及恢复；发布 seq 不等于采样编号', async () => {
+    const { status, ui } = open();
+    status.restartStatusPoll();
+    await settle();
+    const body = (seq: number, id: number, age: number, fails: number) => snapshot(seq, {
+      // 服务器墙钟与浏览器不同也不影响新协议。
+      generated_at: '2020-01-01T00:00:00Z',
+      sample_health: { id, age_ms: age, consecutive_failures: fails }
+    });
+    await reply(body(1, 1, 20000, 0));
+    expect([status.connNow, status.ctx?.o.key, status.hist.length]).toEqual(['ok', 'stale', 0]);
+    await vi.advanceTimersByTimeAsync(400);
+    await reply(body(2, 2, 0, 0));
+    expect(status.hist.length).toBe(1);
+    await vi.advanceTimersByTimeAsync(400);
+    await reply(body(3, 2, 400, 2));
+    expect(status.connView.alertText).toContain('连续失败 2 次');
+    expect(status.ctx?.o.key).toBe('stale');
+    const n = status.hist.length;
+    await vi.advanceTimersByTimeAsync(16000);
+    await reply({}, 304);
+    ui.tick();
+    status.tick();
+    expect(status.hist.length).toBe(n);
+    await vi.advanceTimersByTimeAsync(400);
+    await reply(body(4, 3, 0, 0));
+    expect(status.connView.alertOn).toBe(false);
+    expect(status.ctx?.o.key).not.toBe('stale');
+    expect(status.hist.length).toBe(n + 1);
   });
 
   it('一轮答复回来才发下一轮，不会重叠', async () => {
@@ -286,7 +353,7 @@ const WD_INFO = { schema: 1, caps: ['jobs.v1', 'watchdog.v1'] };
 /** 不经轮询，直接放进一份状态，连接算正常 */
 function seed(st: Record<string, unknown>): void {
   const status = useStatusStore();
-  status.lastStatus = st;
+  status.acceptSnapshot({ generated_at: new Date().toISOString(), ...st });
   status.conn = { since: Date.now(), lastOkAt: Date.now(), fails: 0, lastErr: '' };
 }
 /** 说过的话：「种类:文字」 */
@@ -474,6 +541,8 @@ describe('近 15 分钟的历史', () => {
     const early = status.hist.length;
     await vi.advanceTimersByTimeAsync(2000);
     status.tick();
+    expect(status.hist.length).toBe(1); // 时间流逝不能造一个趋势点
+    await reply(snapshot(6)); // 真正到了一份新样本
     const later = status.hist.length;
     status.needsToken = true;
     await vi.advanceTimersByTimeAsync(6000);
@@ -486,7 +555,7 @@ describe('近 15 分钟的历史', () => {
     await settle();
     await reply(snapshot(5));
     await vi.advanceTimersByTimeAsync(5000);
-    status.tick();
+    await reply(snapshot(6));
     fleet.switchTarget('', undefined, 'PLANT-B');
     await settle();
     const onB = status.hist.length;

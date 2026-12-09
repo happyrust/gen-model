@@ -61,7 +61,7 @@ afterEach(() => {
 
 /** 放进一份状态，连接算正常 */
 function seed(status: Stores['status'], st: Data): void {
-  status.lastStatus = st;
+  status.acceptSnapshot({ generated_at: new Date().toISOString(), ...st });
   status.conn = { since: Date.now(), lastOkAt: Date.now(), fails: 0, lastErr: '' };
 }
 function show(comp: Component, prepare?: (s: Stores) => void, props?: Data) {
