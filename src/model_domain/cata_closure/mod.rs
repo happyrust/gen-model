@@ -10,8 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use aios_core::SUL_DB;
 use aios_core::options::DbOption;
@@ -22,6 +21,8 @@ use surrealdb::{Surreal, engine::any::Any};
 use tokio::sync::Mutex as TokioMutex;
 
 mod cache;
+#[cfg(test)]
+mod manifest_race_tests;
 mod on_demand_db;
 
 use aios_increment::dbnum_state::WATERMARK_TABLE;
@@ -102,121 +103,35 @@ pub struct DependencyIdentityFile {
     pub fingerprint: String,
 }
 
-static DEPENDENCY_MANIFEST: Lazy<RwLock<Vec<CataDependencyFile>>> =
-    Lazy::new(|| RwLock::new(Vec::new()));
-static DEPENDENCY_IDENTITY_MANIFEST: Lazy<RwLock<Vec<DependencyIdentityFile>>> =
-    Lazy::new(|| RwLock::new(Vec::new()));
-static DEPENDENCY_MANIFEST_VERSION: AtomicU64 = AtomicU64::new(0);
+mod manifest;
+pub use manifest::{
+    dependency_identity_manifest_snapshot, dependency_manifest_snapshot,
+    install_dependency_identity_manifest, install_dependency_identity_manifest_with_fingerprints,
+    install_dependency_manifest, install_dependency_manifest_with_fingerprints,
+};
+pub(crate) use manifest::{
+    DependencyScanUpdate, dependency_manifest_fingerprints_snapshot, dependency_scan_snapshot,
+};
 
-pub(crate) fn dependency_manifest_fingerprints_snapshot() -> HashMap<PathBuf, String> {
-    let mut out = HashMap::new();
-    for entry in DEPENDENCY_MANIFEST
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-    {
-        out.insert(entry.path.clone(), entry.fingerprint.clone());
-    }
-    for entry in DEPENDENCY_IDENTITY_MANIFEST
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-    {
-        out.entry(entry.path.clone())
-            .or_insert_with(|| entry.fingerprint.clone());
-    }
-    out
+/// Ref0 indexing depends on the effective database set, not its CLI/config origin or ordering.
+#[derive(PartialEq, Eq)]
+struct LocatorInputs {
+    scan_version: u64,
+    watched_dbnums: Vec<u32>,
 }
 
-pub fn install_dependency_manifest(
-    entries: impl IntoIterator<Item = (String, u32, PathBuf)>,
-) -> u64 {
-    install_dependency_manifest_with_fingerprints(entries, None)
-}
-
-pub fn install_dependency_manifest_with_fingerprints(
-    entries: impl IntoIterator<Item = (String, u32, PathBuf)>,
-    precomputed_fingerprints: Option<&HashMap<PathBuf, String>>,
-) -> u64 {
-    let mut next = entries
-        .into_iter()
-        .map(|(project, dbnum, path)| CataDependencyFile {
-            project,
-            dbnum,
-            fingerprint: resolve_locator_fingerprint(&path, precomputed_fingerprints),
-            path,
-        })
-        .collect::<Vec<_>>();
-    next.sort_by(|left, right| {
-        (left.dbnum, &left.project, &left.path).cmp(&(right.dbnum, &right.project, &right.path))
-    });
-    let mut manifest = DEPENDENCY_MANIFEST
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *manifest != next {
-        *manifest = next;
-        DEPENDENCY_MANIFEST_VERSION.fetch_add(1, Ordering::SeqCst) + 1
-    } else {
-        DEPENDENCY_MANIFEST_VERSION.load(Ordering::SeqCst)
+impl LocatorInputs {
+    fn new(scan_version: u64, policy: &aios_increment::WatchPolicy) -> Self {
+        let mut watched_dbnums = policy.dbnums();
+        watched_dbnums.sort_unstable();
+        watched_dbnums.dedup();
+        Self { scan_version, watched_dbnums }
     }
 }
 
-pub fn dependency_manifest_snapshot() -> Vec<CataDependencyFile> {
-    DEPENDENCY_MANIFEST
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
-
-pub fn install_dependency_identity_manifest(
-    entries: impl IntoIterator<Item = (String, u32, String, PathBuf)>,
-) -> u64 {
-    install_dependency_identity_manifest_with_fingerprints(entries, None)
-}
-
-pub fn install_dependency_identity_manifest_with_fingerprints(
-    entries: impl IntoIterator<Item = (String, u32, String, PathBuf)>,
-    precomputed_fingerprints: Option<&HashMap<PathBuf, String>>,
-) -> u64 {
-    let mut next = entries
-        .into_iter()
-        .map(|(project, dbnum, db_type, path)| DependencyIdentityFile {
-            project,
-            dbnum,
-            db_type,
-            fingerprint: resolve_locator_fingerprint(&path, precomputed_fingerprints),
-            path,
-        })
-        .collect::<Vec<_>>();
-    next.sort_by(|left, right| {
-        (left.dbnum, &left.project, &left.db_type, &left.path).cmp(&(
-            right.dbnum,
-            &right.project,
-            &right.db_type,
-            &right.path,
-        ))
-    });
-    let mut manifest = DEPENDENCY_IDENTITY_MANIFEST
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *manifest != next {
-        *manifest = next;
-        DEPENDENCY_MANIFEST_VERSION.fetch_add(1, Ordering::SeqCst) + 1
-    } else {
-        DEPENDENCY_MANIFEST_VERSION.load(Ordering::SeqCst)
-    }
-}
-
-pub fn dependency_identity_manifest_snapshot() -> Vec<DependencyIdentityFile> {
-    DEPENDENCY_IDENTITY_MANIFEST
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
-
-/// 项目 locator 缓存，只存本进程库（[`is_process_db`]）建出来的：别的库登记的文件身份与本进程
-/// 不同源，按工程名共用一格会两边串。
-static LOCATOR_CACHE: Lazy<TokioMutex<HashMap<String, (u64, InMemoryCataLocator)>>> =
+/// One locator per project, only for the process database. Changing policy replaces this slot
+/// on a successful rebuild; the old locator is never a hit for a different input.
+static LOCATOR_CACHE: Lazy<TokioMutex<HashMap<String, (LocatorInputs, InMemoryCataLocator)>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
 
 fn is_process_db(db: &Surreal<Any>) -> bool {
@@ -288,17 +203,24 @@ impl InMemoryCataLocator {
         project: &str,
         watch_policy: &aios_increment::WatchPolicy,
     ) -> anyhow::Result<Self> {
-        let cacheable = is_process_db(db);
-        let manifest_version = DEPENDENCY_MANIFEST_VERSION.load(Ordering::SeqCst);
-        if cacheable
-            && let Some((version, locator)) = LOCATOR_CACHE.lock().await.get(project).cloned()
-            && version == manifest_version
+        let scan = dependency_scan_snapshot();
+        let manifest = &scan.catalogue;
+        if watch_policy.active() && manifest.is_empty() {
+            anyhow::bail!("监听限定模式缺少经优先级裁决的 CATA 依赖清单");
+        }
+        let inputs = is_process_db(db).then(|| LocatorInputs::new(scan.version, watch_policy));
+        if let Some(wanted) = &inputs
+            && let Some(locator) = LOCATOR_CACHE
+                .lock()
+                .await
+                .get(project)
+                .filter(|(saved, _)| saved == wanted)
+                .map(|(_, locator)| locator.clone())
         {
             return Ok(locator);
         }
 
         // 步骤名先于读库换上（Spec 043 FR-040）：读库挂住时任务行停在这一步，而不是上一步。
-        let manifest = dependency_manifest_snapshot();
         crate::e3d_direct::primitives::note_dependency_progress(
             "dependency_index",
             None,
@@ -308,8 +230,7 @@ impl InMemoryCataLocator {
             0,
         );
         let mut dbnum_files = load_dbnum_files_from_watermark_on(db, project).await?;
-        let identity_manifest = dependency_identity_manifest_snapshot();
-        for entry in &identity_manifest {
+        for entry in &scan.identities {
             dbnum_files.insert(
                 entry.dbnum,
                 DbFileEntry {
@@ -319,16 +240,6 @@ impl InMemoryCataLocator {
                 },
             );
         }
-        if watch_policy.active() {
-            if manifest.is_empty() {
-                anyhow::bail!("监听限定模式缺少经优先级裁决的 CATA 依赖清单");
-            }
-            // 限定模式只索引被监听 DESI 与权威 CATA 清单；旧水位表里其它几百个
-            // DESI 不是本次依赖定位输入，扫描它们正是 8000 长时间无进展的主因。
-            // 身份表保留完整：闭包必须能区分范围外 DESI/PROP 与真正缺失的 CATA。
-            // 只缩小“需要建 Ref0 索引”的集合，不能删掉类型与路径身份。
-        }
-
         // ref0 扫描（磁盘指纹缓存：文件未变则复用上次结果）。
         let mut cache = Ref0IndexCache::load(project);
         let mut ref0_to_dbnum: HashMap<u32, u32> = HashMap::new();
@@ -343,7 +254,7 @@ impl InMemoryCataLocator {
         // dbnum collides with a DESI of the same number in another project.
         // This overlay must also run with an unrestricted watcher; otherwise the
         // watermark/identity map can leave the DESI path selected for closure reads.
-        for entry in &manifest {
+        for entry in manifest {
             dbnum_files.insert(
                 entry.dbnum,
                 DbFileEntry {
@@ -353,6 +264,7 @@ impl InMemoryCataLocator {
                 },
             );
         }
+        // 限定模式只缩小要扫盘的候选集，保留完整身份以判定范围外 DESI/PROP。
         let index_candidates = dbnum_files
             .iter()
             .filter(|(dbnum, entry)| {
@@ -453,11 +365,11 @@ impl InMemoryCataLocator {
             }
         }
 
-        if cacheable {
+        if let Some(inputs) = inputs {
             LOCATOR_CACHE
                 .lock()
                 .await
-                .insert(project.to_string(), (manifest_version, locator.clone()));
+                .insert(project.to_string(), (inputs, locator.clone()));
         }
         Ok(locator)
     }
@@ -660,6 +572,8 @@ async fn load_dbnum_files_from_watermark_on(
         .map_err(|e| {
             anyhow::anyhow!("读取 dbnum_watermark 文件身份语句失败（CATA 定位器）: {e}")
         })?;
+    #[cfg(test)]
+    manifest_race_tests::pause_after_watermark_read().await;
     let rows: Vec<WatermarkFileRow> = response
         .take(0)
         .map_err(|e| anyhow::anyhow!("解码 dbnum_watermark 文件身份失败（CATA 定位器）: {e}"))?;
@@ -1761,7 +1675,10 @@ mod tests {
     #[test]
     fn cata_closure_production_renders_no_upsert() {
         let source = include_str!("mod.rs");
-        let production = source.split_once("#[cfg(test)]").expect("test boundary").0;
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("main test module boundary")
+            .0;
         for line in production.lines() {
             let code = line.split("//").next().unwrap_or("");
             assert!(
@@ -1946,7 +1863,10 @@ mod tests {
         let project = format!("Q5Invalidate{}", std::process::id());
         LOCATOR_CACHE.lock().await.insert(
             project.clone(),
-            (0, InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new())),
+            (
+                LocatorInputs::new(0, &aios_increment::WatchPolicy::unrestricted()),
+                InMemoryCataLocator::from_parts(HashMap::new(), HashMap::new()),
+            ),
         );
 
         invalidate_project_locator_on(&other, &project).await;

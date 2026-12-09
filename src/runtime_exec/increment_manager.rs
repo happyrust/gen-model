@@ -29,6 +29,7 @@ use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, ModifiedE
 use tokio::fs::create_dir_all;
 
 // 本地模块导入
+use crate::model_domain::cata_closure::{DependencyScanUpdate, dependency_scan_snapshot};
 use crate::runtime_exec::increment_host::{
     self, AdoptedRow, BackoffVerdict, BatchIntent, CatalogueCandidate, DataPhase, DiscoveredBatch,
     Enqueued, IncrementHost, Observation, ParkCause, ParkedVerdict, PhaseBlocker, QueueRow,
@@ -396,16 +397,14 @@ impl<'a> IncrementWatcher<'a> {
             &dependency_identities,
         )
         .await;
-        let dependency_version =
-            crate::model_domain::cata_closure::install_dependency_manifest_with_fingerprints(
-                cata_dependencies,
-                Some(&precomputed_fingerprints),
-            );
-        let identity_version =
-            crate::model_domain::cata_closure::install_dependency_identity_manifest_with_fingerprints(
-                dependency_identities,
-                Some(&precomputed_fingerprints),
-            );
+        let installed = DependencyScanUpdate::scanned(
+            cata_dependencies,
+            dependency_identities,
+            &precomputed_fingerprints,
+        )
+        .install();
+        let dependency_version = installed.catalogue_version;
+        let identity_version = installed.view.version;
         println!(
             "[initialization-manifest] CATA 依赖不受 watch_dbnums 限制：选中 {cata_count} 个目录库，\
              身份 {identity_count} 个文件，依赖版本={dependency_version}，身份版本={identity_version}"
@@ -1575,9 +1574,11 @@ impl<'a> IncrementWatcher<'a> {
                 .into_iter()
                 .map(|(phase, _, _)| phase)
                 .collect(),
-            cata_dependencies,
-            dependency_identities,
-            precomputed_fingerprints,
+            DependencyScanUpdate::scanned(
+                cata_dependencies,
+                dependency_identities,
+                &precomputed_fingerprints,
+            ),
             false,
             skip_lift_meta_dbnums,
         );
@@ -2469,48 +2470,29 @@ impl<'a> IncrementWatcher<'a> {
 
         let enqueued = params.len();
         if !params.is_empty() || !phase_blockers.is_empty() {
-            // CATA 依赖清单按当前快照原样重装（幂等：内容相同不升版本）；身份清单同理。
-            // 快道不重选正本——选主是整面重扫的事。
-            let cata_dependencies: Vec<(String, u32, PathBuf)> =
-                crate::model_domain::cata_closure::dependency_manifest_snapshot()
-                    .into_iter()
-                    .map(|f| (f.project, f.dbnum, f.path))
-                    .collect();
-            let dependency_identities: Vec<(String, u32, String, PathBuf)> =
-                crate::model_domain::cata_closure::dependency_identity_manifest_snapshot()
-                    .into_iter()
-                    .map(|f| (f.project, f.dbnum, f.db_type, f.path))
-                    .collect();
-            let mut precomputed_fingerprints =
-                crate::model_domain::cata_closure::dependency_manifest_fingerprints_snapshot();
-            let mut dirty_or_missing = Vec::new();
-            let mut seen_dep_paths = HashSet::new();
-            for path in cata_dependencies
-                .iter()
-                .map(|(_, _, path)| path)
-                .chain(dependency_identities.iter().map(|(_, _, _, path)| path))
-            {
-                if !seen_dep_paths.insert(path.clone()) {
-                    continue;
-                }
-                let dirty = fetched_paths.contains(path)
-                    || crate::e3d_direct::extract_family::parent_path_of(path)
-                        .is_some_and(|parent| fetched_paths.contains(&parent));
-                if dirty || !precomputed_fingerprints.contains_key(path) {
-                    dirty_or_missing.push(path.clone());
-                }
-            }
-            if !dirty_or_missing.is_empty() {
-                let refreshed = remote_io(move || {
+            // 快道只为自己看见的那代更新指纹；不重选、也不重新装入已被全扫替换的清单。
+            let view = dependency_scan_snapshot();
+            let dirty_or_missing: Vec<_> = view
+                .fingerprints()
+                .into_keys()
+                .filter(|path| {
+                    fetched_paths.contains(path)
+                        || crate::e3d_direct::extract_family::parent_path_of(path)
+                            .is_some_and(|parent| fetched_paths.contains(&parent))
+                })
+                .collect();
+            let refreshed = if dirty_or_missing.is_empty() {
+                HashMap::new()
+            } else {
+                remote_io(move || {
                     crate::model_domain::cata_closure::locator_fingerprints_for_paths(
                         &dirty_or_missing,
                         None,
                         Some(&fetched_file_fingerprints),
                     )
                 })
-                .await;
-                precomputed_fingerprints.extend(refreshed);
-            }
+                .await
+            };
             self.enqueue_discovered(
                 origin,
                 self.sweep_holds_rows(),
@@ -2521,9 +2503,7 @@ impl<'a> IncrementWatcher<'a> {
                     .into_iter()
                     .map(|(phase, _, _)| phase)
                     .collect(),
-                cata_dependencies,
-                dependency_identities,
-                precomputed_fingerprints,
+                DependencyScanUpdate::refreshed(&view, refreshed),
                 // 快道只核对本轮变了的那几份文件，它的 blockers / shadowed 是**局部清单**：
                 // 拿去整份替换会把别的库的账抹掉（GitHub #167），所以并入活动 epoch。
                 true,
@@ -2716,9 +2696,7 @@ impl<'a> IncrementWatcher<'a> {
         mut phase_blockers: Vec<PhaseBlocker>,
         shadowed: Vec<String>,
         manifest_totals: Vec<DataPhase>,
-        cata_dependencies: Vec<(String, u32, PathBuf)>,
-        dependency_identities: Vec<(String, u32, String, PathBuf)>,
-        precomputed_fingerprints: HashMap<PathBuf, String>,
+        manifest_update: DependencyScanUpdate,
         merge_into_active: bool,
         mut skip_lift_meta_dbnums: Vec<u32>,
     ) {
@@ -2931,22 +2909,14 @@ impl<'a> IncrementWatcher<'a> {
             }
             return;
         }
-        // 两份清单各有独立的版本计数器，谁也不是谁的续号；此前后者遮蔽前者，
-        let dependency_manifest_version =
-            crate::model_domain::cata_closure::install_dependency_manifest_with_fingerprints(
-                cata_dependencies,
-                Some(&precomputed_fingerprints),
-            );
-        let identity_manifest_version =
-            crate::model_domain::cata_closure::install_dependency_identity_manifest_with_fingerprints(
-                dependency_identities,
-                Some(&precomputed_fingerprints),
-            );
+        let installed = manifest_update.install();
+        let dependency_manifest_version = installed.catalogue_version;
+        let identity_manifest_version = installed.view.version;
         sweep_log::note(format!(
             "[manifest] CATA 依赖清单已激活：{} 个选中文件，版本={dependency_manifest_version}；\
              依赖身份清单：{} 个文件，版本={identity_manifest_version}",
-            crate::model_domain::cata_closure::dependency_manifest_snapshot().len(),
-            crate::model_domain::cata_closure::dependency_identity_manifest_snapshot().len()
+            installed.view.catalogue.len(),
+            installed.view.identities.len()
         ));
         let active_epoch = self.increment.initialization_snapshot().epoch_id;
         // 并入活动 epoch 只对「已经有清单」的进程成立。epoch 0 是启动前的初态，

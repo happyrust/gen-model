@@ -29,9 +29,7 @@ fn direct_dbnum_initialization_prepares_catalogue_dependencies_before_scanning_t
         .split_once("/// F6：")
         .expect("helper boundary").0;
     assert!(manager.contains("catalogue_manifest_for_dirs(&watch_dirs)"));
-    assert!(manager.contains("install_dependency_manifest_with_fingerprints("));
-    assert!(manager.contains("Some(&precomputed_fingerprints)"));
-    assert!(manager.contains("install_dependency_identity_manifest_with_fingerprints("));
+    assert!(manager.contains("DependencyScanUpdate::scanned("));
     assert!(!manager.contains(".in_scope("), "依赖解析不得走 DESI watch 范围门");
     assert!(!manager.contains("watch_scope::"), "依赖解析不得读取 watch 限定状态");
 }
