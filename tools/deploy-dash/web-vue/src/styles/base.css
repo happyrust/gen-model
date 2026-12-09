@@ -360,6 +360,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .modal-head h2{font-size:16px;font-weight:600}
 .modal-head-tools{display:flex;align-items:center;gap:8px}
 .modal-body{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:12px;padding:16px 20px}
+.modal-err{flex:none;padding:8px 20px;border-top:1px solid var(--line);word-break:break-word}
 .modal-desc{color:var(--ink2)}
 .modal-desc.pre{white-space:pre-line}
 .modal-foot{flex:none;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding:12px 20px;border-top:1px solid var(--line)}
@@ -471,7 +472,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
   .modal-backdrop{padding:8px}
   .modal{max-height:calc(100vh - 16px)}
   .modal-head{padding-left:16px}
-  .modal-body,.modal-foot{padding-left:16px;padding-right:16px}
+  .modal-body,.modal-err,.modal-foot{padding-left:16px;padding-right:16px}
   .footer-bar{flex-wrap:wrap;gap:0 16px;padding:6px 12px}
   .footer-bar span{white-space:normal;word-break:break-all}
   .toasts{left:12px;right:12px;bottom:12px;align-items:stretch}

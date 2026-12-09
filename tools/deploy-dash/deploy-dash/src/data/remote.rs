@@ -2857,7 +2857,7 @@ mod tests {
                     kind: JobKindName::Doctor,
                     state,
                     exit_code: done.then_some(4),
-                    result: done.then(|| proto::JobResult { exit_code: 4, message: "有 1 个问题".into(), doctor: Some(report), preview: None, upgrade: None }),
+                    result: done.then(|| proto::JobResult { exit_code: 4, message: "有 1 个问题".into(), doctor: Some(report), preview: None, upgrade: None, init: None }),
                     ..Default::default()
                 };
                 (200, proto::encode(&proto::JobDetail { schema: proto::SCHEMA, agent_version: "0.1.0".into(), job }))

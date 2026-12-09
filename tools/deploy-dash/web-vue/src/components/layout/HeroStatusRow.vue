@@ -217,7 +217,7 @@ function onForwardRoleChange(e: Event): void {
     <div class="hero-actions">
       <span id="live-stamp" class="live-stamp" :class="status.connView.stampCls" tabindex="0" :data-tip="status.connView.tip || undefined"><span id="conn-dot" class="dot" :class="status.connView.dotCls"></span><span id="conn-text">{{ status.connView.text }}</span></span>
       <button id="btn-open-web" :aria-disabled="btns.web.off ? 'true' : undefined" :data-tip="btns.web.tip || undefined" @click="status.openFrontend()">打开网页<AppIcon name="ext" cls="sm" /></button>
-      <button id="btn-up" :class="{ primary: btns.upPrimary }" :aria-disabled="btns.up.off ? 'true' : undefined" :data-tip="btns.up.tip || undefined" @click="jobs.runJob('up', {}, false)"><AppIcon name="play" cls="sm" />一键启动</button>
+      <button id="btn-up" :class="{ primary: btns.upPrimary }" :aria-disabled="btns.up.off ? 'true' : undefined" :data-tip="btns.up.tip || undefined" @click="status.startStack()"><AppIcon name="play" cls="sm" />一键启动</button>
       <button id="btn-down" :aria-disabled="btns.down.off ? 'true' : undefined" :data-tip="btns.down.tip || undefined" @click="status.confirmDown()"><AppIcon name="square" cls="sm" />全部停止…</button>
       <button id="btn-doctor" :aria-disabled="btns.doctor.off ? 'true' : undefined" :data-tip="btns.doctor.tip || undefined" @click="jobs.runJob('doctor', {}, false)">自检</button>
       <button id="btn-refresh" class="icon-btn" aria-label="立即刷新" data-tip="立即重新检查一遍" @click="status.refreshNow()"><AppIcon name="restart" /></button>

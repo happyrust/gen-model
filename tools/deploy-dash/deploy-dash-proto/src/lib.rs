@@ -165,6 +165,10 @@ pub mod paths {
     pub const DB_QUERY: &str = "/v1/db/query";
     /// `POST`：root 执行，要 `confirm: true`。
     pub const DB_WRITE: &str = "/v1/db/write";
+    /// `GET`：启动后端前检查目标数据库 `storage_version:current` 与期望版本是否一致。
+    pub const DB_STORAGE_VERSION: &str = "/v1/db/storage-version";
+    /// `POST`：写入或强制覆写目标数据库 `storage_version:current`。
+    pub const DB_STORAGE_VERSION_STAMP: &str = "/v1/db/storage-version/stamp";
     /// 元数据规则库管理（站点作用域 `/v1/meta-rules/...` 或 `/v1/sites/<名字>/meta-rules/...`）；免令牌模式下也要令牌。
     pub const META_RULES_STATE: &str = "/v1/meta-rules/state";
     pub const META_RULES_SETS: &str = "/v1/meta-rules/sets";

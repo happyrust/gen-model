@@ -15,6 +15,8 @@ use serde_json::Value;
 pub const CAP_DB: &str = "db.v1";
 /// `caps` 里的这一项表示这台代理开着写模式（`agent.toml` 的 `db_write`，缺省开）：有 `POST /v1/db/write`。
 pub const CAP_DB_WRITE: &str = "db.write.v1";
+/// `caps` 里的这一项表示代理提供启动后端前的数据库存储版本预检与写入接口（`/v1/db/storage-version*`）。
+pub const CAP_DB_STORAGE_VERSION: &str = "db.storage_version.v1";
 
 /// 带类型标记的值里那个键。用户数据里本身就有这个键的对象会再包一层（种类 `object`，内容在 `o` 里）。
 pub const DB_TYPED_MARK: &str = "$surreal";
@@ -262,4 +264,63 @@ pub struct DbQueryResult {
     pub error_column: Option<u32>,
     /// 代理这边从发出到收完用了多久。
     pub elapsed_ms: u64,
+}
+
+/// 数据库存储版本预检结论（`GET /v1/db/storage-version`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageVersionStatus {
+    Matched,
+    Missing,
+    Mismatch,
+    #[default]
+    Unavailable,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `GET /v1/db/storage-version`：启动 `aios-database` 前检查目标库 `storage_version:current`。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbStorageVersionCheck {
+    pub schema: u32,
+    pub agent_version: String,
+    pub state: String,
+    pub reason: String,
+    pub status: StorageVersionStatus,
+    pub stored: Option<u32>,
+    pub expected: u32,
+    pub schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<String>,
+    pub addr: String,
+    pub ns: String,
+    pub db: String,
+}
+
+/// `POST /v1/db/storage-version/stamp` 的请求体。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbStorageVersionStampRequest {
+    pub force: bool,
+    pub confirm: bool,
+}
+
+/// `POST /v1/db/storage-version/stamp` 的答复。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbStorageVersionStampResult {
+    pub schema: u32,
+    pub agent_version: String,
+    pub state: String,
+    pub reason: String,
+    pub written: bool,
+    pub forced: bool,
+    pub previous: Option<u32>,
+    pub current: u32,
+    pub addr: String,
+    pub ns: String,
+    pub db: String,
 }

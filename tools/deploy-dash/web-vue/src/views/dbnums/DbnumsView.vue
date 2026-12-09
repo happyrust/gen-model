@@ -6,6 +6,7 @@ import AppIcon from '../../components/icons/AppIcon.vue';
 import { useDbnumsStore, type DbnumSortKey } from '../../stores/dbnumsStore';
 import { useStatusStore } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
+import InitProgressPanel from './InitProgressPanel.vue';
 
 const ui = useUiStore();
 const db = useDbnumsStore();
@@ -55,6 +56,7 @@ function onBodyChange(e: Event): void {
       <button id="btn-dbnum-rebuild" class="btn-sm" :class="{ hidden: db.gate.rebuildHidden }" @click="status.confirmRebuildRooms()">重新初始化房间模型…</button>
     </div>
     <p id="dbnum-room-note" class="card-note">{{ db.gate.note }}</p>
+    <InitProgressPanel />
     <div class="table-scroll tall">
       <table class="data-table">
         <thead id="dbnums-head"><tr>

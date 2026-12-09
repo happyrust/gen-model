@@ -14,18 +14,28 @@ $script:InitServiceHealthBody = '{"status":"ok"}'
 $script:InitResumeOk = $true
 $script:InitPauseOk = $true
 $script:InitExecuteOk = $true
+$script:InitTaskResponses = @{}
+$script:InitTaskPolls = @{}
+$script:InitFailedTasksBody = '{"tasks":[]}'
+$script:InitQueueBody = '{"rows":[]}'
+$script:InitReadyAfterPolls = 0
+$script:InitDbnumPollCount = 0
+$script:InitFailedTasksCalls = 0
+$script:InitQueueCalls = 0
+$script:OrigTestBackendIdle = ${function:Test-BackendIdle}
 function Say([string]$Text = '', [string]$Color = '') { [void]$script:InitSaid.Add($Text) }
 function Start-Sleep { param([double]$Milliseconds = 0, [double]$Seconds = 0) $script:InitSleeps += 1 }
 function Test-ServiceHealth($Cfg, [string]$Name) { return @{ Ok = $true; Json = (ConvertFrom-JsonSafe $script:InitServiceHealthBody) } }
-function Test-BackendIdle($Cfg) { return $true }
-function Get-FailedInitTasks($Cfg, [int[]]$Dbnums, [datetime]$Since) { return @() }
+function Test-BackendIdle($Cfg, [int[]]$IgnoreDbnums = @()) { return $true }
 function Test-RecordedProcess($Cfg, [string]$Name, $Record) { return @{ Alive = $true; Ours = $true; Unreadable = $false; Why = ''; Proc = $null } }
 function Test-Guards($Cfg, $State) { return '' }
 function Get-ServiceNames($Cfg) { return , @('database', 'backend') }
 function Get-DbnumRows($Cfg) {
+    if ($script:InitRequested) { $script:InitDbnumPollCount += 1 }
+    $allowReady = $script:InitRequested -and ($script:InitDbnumPollCount -ge $script:InitReadyAfterPolls)
     $rows = @()
     foreach ($db in $script:InitDbnums) {
-        $ready = ($script:InitAlreadyReady -contains $db) -or ($script:InitRequested -and $script:InitBecomeReady -contains $db)
+        $ready = ($script:InitAlreadyReady -contains $db) -or ($allowReady -and $script:InitBecomeReady -contains $db)
         $rows += [pscustomobject]@{ dbnum = $db; db_type = 'DESI'; initialized = $ready; applied_sesno = 57; file_latest_sesno = 57; model_verdict = 'in_sync'; model_source = 'database' }
     }
     return $rows
@@ -38,6 +48,32 @@ function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '',
         if ($null -eq $body) { $body = '{"status":"ok"}' }
         if ($null -ne $script:InitHealthQueue -and $script:InitHealthQueue.Count -gt 0) { $body = [string]$script:InitHealthQueue.Dequeue() }
         return @{ Ok = $true; Status = 200; Body = $body; Bytes = $body.Length; Error = '' }
+    }
+    if ($Url -match '/api/v1/tasks\?') {
+        $script:InitFailedTasksCalls += 1
+        return @{ Ok = $true; Status = 200; Body = $script:InitFailedTasksBody; Bytes = $script:InitFailedTasksBody.Length; Error = '' }
+    }
+    if ($Url -match '/api/v1/tasks/([^/?]+)$') {
+        $tid = $Matches[1]
+        if ($script:InitTaskResponses.ContainsKey($tid)) {
+            $entry = $script:InitTaskResponses[$tid]
+            if ($entry -is [scriptblock]) {
+                $body = [string](& $entry $tid)
+            } elseif (($entry -is [System.Collections.IList]) -and -not ($entry -is [string])) {
+                $idx = if ($script:InitTaskPolls.ContainsKey($tid)) { [int]$script:InitTaskPolls[$tid] } else { 0 }
+                if ($idx -ge $entry.Count) { $idx = $entry.Count - 1 }
+                $script:InitTaskPolls[$tid] = $idx + 1
+                $body = [string]$entry[$idx]
+            } else {
+                $body = [string]$entry
+            }
+            return @{ Ok = $true; Status = 200; Body = $body; Bytes = $body.Length; Error = '' }
+        }
+        return @{ Ok = $true; Status = 200; Body = '{"state":"running"}'; Bytes = 19; Error = '' }
+    }
+    if ($Url -match '/api/v1/queue$') {
+        $script:InitQueueCalls += 1
+        return @{ Ok = $true; Status = 200; Body = $script:InitQueueBody; Bytes = $script:InitQueueBody.Length; Error = '' }
     }
     if ($Method -eq 'POST' -and $Url -match '/api/v1/queue/resume') {
         [void]$script:InitPostSeq.Add('resume')
@@ -63,7 +99,7 @@ function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '',
     }
     return @{ Ok = $true; Status = 200; Body = $script:InitReply; Bytes = $script:InitReply.Length; Error = '' }
 }
-$initCfg = @{ Guard = @{ ProtectPorts = @() }; Backend = @{ Port = 51022 }; Project = @{ Name = 'Sample' }; Timeouts = @{ InitSec = 600 } }
+$initCfg = @{ Name = 'Sample'; Guard = @{ ProtectPorts = @() }; Backend = @{ Port = 51022 }; Project = @{ Name = 'Sample'; FolderName = 'Sample' }; Timeouts = @{ InitSec = 600 }; RsServer = @{ Enabled = $false; WaitStorageVersion = $false } }
 $initState = @{ backend = @{ pid = 400; log = 'backend.log' } }
 function Reset-Init {
     $script:InitSaid.Clear(); $script:InitPosted.Clear(); $script:InitPostSeq.Clear()
@@ -75,6 +111,14 @@ function Reset-Init {
     $script:InitResumeOk = $true
     $script:InitPauseOk = $true
     $script:InitExecuteOk = $true
+    $script:InitTaskResponses = @{}
+    $script:InitTaskPolls = @{}
+    $script:InitFailedTasksBody = '{"tasks":[]}'
+    $script:InitQueueBody = '{"rows":[]}'
+    $script:InitReadyAfterPolls = 0
+    $script:InitDbnumPollCount = 0
+    $script:InitFailedTasksCalls = 0
+    $script:InitQueueCalls = 0
     $script:StackRoomDebtWaitSec = $null
 }
 function New-HealthQueue([string[]]$Bodies) {
@@ -332,4 +376,229 @@ Test '点名的库都已初始化：即便队列暂停也不碰队列开关' {
     Invoke-Init $initCfg $initState @(7352)
     Assert-Equal 0 @($script:InitPostSeq).Count '不需要初始化时不发任何队列或执行请求'
     Assert-Match (Get-InitSaid) '都已经初始化过了，不重复做' '直接确认完成'
+}
+
+Test '混合故障：缺库 + blocked + task 失败均记录并跳过，健康库照常完成，队列最后只恢复一次，命令返回退出码 7' {
+    Reset-Init
+    $script:InitDbnums = @(7352, 8100, 8200)
+    $script:InitBecomeReady = @(7352)
+    $pausedHealth = '{"status":"ok","queue_paused":true,"room_build":{"resident":{"status":"ready","generation":"gen-a","rooms":2,"registered_panels":2,"panels_ready":2,"problems":[]}}}'
+    $script:InitServiceHealthBody = $pausedHealth
+    $script:InitHealthBody = $pausedHealth
+    $script:InitReply = '{"enqueued":[{"dbnum":7352,"task_id":"t-ok"},{"dbnum":8200,"task_id":"t-bad"}],"blocked":[{"dbnum":8100,"reason":"版本锁冲突"}],"warnings":[]}'
+    $script:InitTaskResponses = @{
+        't-ok' = '{"task_id":"t-ok","state":"succeeded"}'
+        't-bad' = '{"task_id":"t-bad","state":"failed","result":{"batch":{"message":"模型生成异常"}}}'
+    }
+
+    & {
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(7352, 9999, 8100, 8200)
+        Assert-Equal 7 $rc '混合故障存在成功库与跳过库时返回部分完成退出码 7'
+    }
+
+    Assert-Equal @(7352) @($script:InitSucceeded) '健康库 7352 记录在成功列表'
+    Assert-Equal 3 @($script:InitIssues).Count '缺失 9999、blocked 8100、失败 8200 全部记录'
+    Assert-Equal @('preflight', 'enqueue', 'task') @($script:InitIssues | ForEach-Object { $_.Stage }) '失败阶段归因正确'
+    Assert-Equal @('resume', 'execute', 'pause') @($script:InitPostSeq) '队列只在整轮全部收敛后 pause 一次'
+    Assert-Match (Get-InitSaid) '初始化部分完成' '打印部分完成汇总'
+    Assert-Match (Get-InitSaid) '版本锁冲突' '汇总中包含 blocked 原因'
+    Assert-Match (Get-InitSaid) '模型生成异常' '汇总中包含任务失败原因'
+}
+
+Test '全部点名库均未初始化成功时：Invoke-InitCommand 返回退出码 4' {
+    Reset-Init
+    $script:InitDbnums = @(8200)
+    $script:InitBecomeReady = @()
+    $script:InitReply = '{"enqueued":[{"dbnum":8200,"task_id":"t-bad"}],"blocked":[],"warnings":[]}'
+    $script:InitTaskResponses = @{
+        't-bad' = '{"task_id":"t-bad","state":"failed","error":"解析异常"}'
+    }
+    & {
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(9999, 8200)
+        Assert-Equal 4 $rc '无任何库成功时返回退出码 4'
+    }
+    Assert-Equal 0 @($script:InitSucceeded).Count '无成功库'
+    Assert-Equal 2 @($script:InitIssues).Count '两个问题均记入账本'
+}
+
+Test '历史失败任务不污染本轮结果：真实命中回退接口且仅忽略旧 finished_at，当前 +08:00 新失败正常捕获' {
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReadyAfterPolls = 2
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $script:InitFailedTasksBody = '{"tasks":[{"task_id":"t-old","dbnum":7352,"finished_at":"2020-01-01T08:00:00+08:00","result":{"batch":{"message":"去年的故障"}}}]}'
+    & {
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(7352)
+        Assert-Equal 0 $rc '历史失败被忽略，本轮正常返回 0'
+    }
+    Assert-True ($script:InitFailedTasksCalls -ge 1) '确认实际调用了 Get-FailedInitTasks 回退分支'
+    Assert-Equal 0 @($script:InitIssues).Count '无错账记录'
+
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @()
+    $script:InitReply = '{"enqueued":[{"dbnum":7352}],"warnings":[]}'
+    $freshIso = (Get-Date).AddMinutes(1).ToString('yyyy-MM-ddTHH:mm:sszzz')
+    $script:InitFailedTasksBody = '{"tasks":[{"task_id":"t-cur","dbnum":7352,"finished_at":"' + $freshIso + '","result":{"batch":{"message":"当轮真实故障"}}}]}'
+    & {
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(7352)
+        Assert-Equal 4 $rc '当轮新失败正常捕获并返回退出码 4'
+    }
+    Assert-Match (Get-InitSaid) '当轮真实故障' '捕获并输出当轮错因'
+}
+
+Test '前置依赖阻塞：真实 queued 阻塞行经真实 Test-BackendIdle 收敛退出码 7，空/同相/重跑中均不误判' {
+    Reset-Init
+    $script:InitDbnums = @(7352, 8300, 8400)
+    $script:InitBecomeReady = @(7352, 8400)
+    $script:InitReadyAfterPolls = 2
+    $script:InitReply = '{"enqueued":[{"dbnum":7352,"task_id":"t-ok"},{"dbnum":8300,"task_id":"t-wait"},{"dbnum":8400,"task_id":"t-same"}],"warnings":[]}'
+    $script:InitTaskResponses = @{
+        't-ok' = '{"task_id":"t-ok","state":"succeeded"}'
+        't-wait' = '{"task_id":"t-wait","state":"queued"}'
+        't-same' = @('{"task_id":"t-same","state":"queued"}', '{"task_id":"t-same","state":"succeeded"}')
+    }
+    $script:InitFailedTasksBody = '{"tasks":[]}'
+    $script:InitQueueBody = '{"blockers":[{"phase":"meta","dbnum":5100,"message":"系统库 SYST 失败导致阻塞"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}'
+    & {
+        function Test-BackendIdle($Cfg, [int[]]$IgnoreDbnums = @()) {
+            $script:InitQueueBody = '{"blockers":[{"phase":"meta","dbnum":5100,"message":"系统库 SYST 失败导致阻塞"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]}]}'
+            & $script:OrigTestBackendIdle $Cfg $IgnoreDbnums
+        }
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(7352, 8300, 8400)
+        Assert-Equal 7 $rc '真实 Test-BackendIdle 忽略滞留 queued 阻塞行并收敛返回 7'
+    }
+    Assert-True ($script:InitQueueCalls -ge 1) '确认实际查了队列'
+    Assert-Equal @(7352, 8400) @($script:InitSucceeded) '8400 不被同相 design blocker 误杀'
+    Assert-Equal @('prerequisite') @($script:InitIssues | ForEach-Object { $_.Stage }) '仅 8300 阻塞归因为 prerequisite'
+    Assert-Match (Get-InitSaid) 'SYST 失败导致阻塞' '输出阻塞原因'
+
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReadyAfterPolls = 2
+    $script:InitReply = '{"enqueued":[{"dbnum":7352,"task_id":"t-ok"}],"warnings":[]}'
+    $script:InitTaskResponses = @{ 't-ok' = @('{"task_id":"t-ok","state":"queued"}', '{"task_id":"t-ok","state":"succeeded"}') }
+    $script:InitQueueBody = '{"blockers":[],"rows":[{"dbnum":7352,"task_id":"t-ok","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]}]}'
+    & {
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(7352)
+        Assert-Equal 0 $rc 'blockers 为空时正常系统库等待不误判阻塞，返回 0'
+    }
+    Assert-True ($script:InitQueueCalls -ge 1) '确认首轮实际查了空 blockers 队列'
+    Assert-Equal 0 @($script:InitIssues).Count '空 blockers 不记错账'
+
+    Reset-Init
+    $script:InitDbnums = @(7352)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReadyAfterPolls = 2
+    $script:InitReply = '{"enqueued":[{"dbnum":7352,"task_id":"t-ok"}],"warnings":[]}'
+    $script:InitTaskResponses = @{ 't-ok' = @('{"task_id":"t-ok","state":"queued"}', '{"task_id":"t-ok","state":"succeeded"}') }
+    $script:InitQueueBody = '{"blockers":[{"phase":"meta","dbnum":5100,"message":"临时失败重试中"}],"rows":[{"dbnum":5100,"task_id":"t-meta","state":"queued","phase":"meta"},{"dbnum":7352,"task_id":"t-ok","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]}]}'
+    & {
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(7352)
+        Assert-Equal 0 $rc 'meta 相仍有活跃行重试时不误杀 7352'
+    }
+    Assert-Equal 0 @($script:InitIssues).Count 'meta 重试期不记错账'
+}
+
+Test '任务终态 yielded 自动记录并跳过继续' {
+    Reset-Init
+    $script:InitDbnums = @(7352, 8500)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352,"task_id":"t-ok"},{"dbnum":8500,"task_id":"t-yield"}],"warnings":[]}'
+    $script:InitTaskResponses = @{
+        't-ok' = '{"task_id":"t-ok","state":"succeeded"}'
+        't-yield' = '{"task_id":"t-yield","state":"yielded"}'
+    }
+    & {
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(7352, 8500)
+        Assert-Equal 7 $rc 'yielded 任务自动跳过返回 7'
+    }
+    Assert-Equal @(8500) @($script:InitIssues | ForEach-Object { $_.Dbnum }) 'yielded 库记入错账'
+}
+
+Test 'H1：dbnums 先亮 initialized=true 时仍以任务终态为准，捕获 running->partial/failed 返回 7' {
+    Reset-Init
+    $script:InitDbnums = @(7352, 8600, 8700)
+    $script:InitBecomeReady = @(7352, 8600, 8700)
+    $script:InitReadyAfterPolls = 1
+    $script:InitReply = '{"enqueued":[{"dbnum":7352,"task_id":"t-ok"},{"dbnum":8600,"task_id":"t-part"},{"dbnum":8700,"task_id":"t-fail"}],"warnings":[]}'
+    $script:InitTaskResponses = @{
+        't-ok'   = @('{"task_id":"t-ok","state":"running"}', '{"task_id":"t-ok","state":"succeeded"}')
+        't-part' = @('{"task_id":"t-part","state":"running"}', '{"task_id":"t-part","state":"partial","error":"部分模型根 3/10 失败"}')
+        't-fail' = @('{"task_id":"t-fail","state":"running"}', '{"task_id":"t-fail","state":"failed","result":{"batch":{"message":"model_gen 阶段崩溃"}}}')
+    }
+    & {
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(7352, 8600, 8700)
+        Assert-Equal 7 $rc '即使 dbnums 先行 initialized=true，仍等待任务终态并准确返回退出码 7'
+    }
+    Assert-Equal @(7352) @($script:InitSucceeded) '仅 t-ok 进入成功列表'
+    Assert-Equal @(8600, 8700) @($script:InitIssues | ForEach-Object { $_.Dbnum }) 'partial 与 model_gen 失败全部记入错账'
+    Assert-Match (Get-InitSaid) '部分模型根 3/10 失败' '输出 partial 原因'
+    Assert-Match (Get-InitSaid) 'model_gen 阶段崩溃' '输出 model_gen 失败原因'
+}
+
+Test 'M1：同相 design blocker 命中当前库及被挡 meta sibling 不误抑制阻塞检出' {
+    Reset-Init
+    $script:InitDbnums = @(7352, 8300, 8400)
+    $script:InitBecomeReady = @(7352)
+    $script:InitReply = '{"enqueued":[{"dbnum":7352,"task_id":"t-ok"},{"dbnum":8300,"task_id":"t-wait"},{"dbnum":8400,"task_id":"t-self"}],"warnings":[]}'
+    $script:InitTaskResponses = @{
+        't-ok'   = '{"task_id":"t-ok","state":"succeeded"}'
+        't-wait' = '{"task_id":"t-wait","state":"queued"}'
+        't-self' = '{"task_id":"t-self","state":"queued"}'
+    }
+    $script:InitQueueBody = '{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析异常"},{"phase":"design","dbnum":8400,"message":"当前设计库前置版本锁定"}],"rows":[{"dbnum":5101,"task_id":"t-5101","state":"queued","phase":"meta","blocked_by_phase":"meta"},{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-self","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[8400]}]}'
+    & {
+        function Test-BackendIdle($Cfg, [int[]]$IgnoreDbnums = @()) {
+            $script:InitQueueBody = '{"blockers":[],"rows":[]}'
+            & $script:OrigTestBackendIdle $Cfg $IgnoreDbnums
+        }
+        function Read-StackState($Cfg) { return @{ backend = @{ pid = 400; log = 'backend.log' } } }
+        function Invoke-Adopt($Cfg, $State, $Persist) { return @() }
+        function Test-IsManagedDatabase($Cfg) { return $true }
+        function Get-ServiceState($Cfg, $State, $Name) { return @{ State = 'ok'; Title = $Name; Reason = '' } }
+        $rc = Invoke-InitCommand $initCfg @(7352, 8300, 8400)
+        Assert-Equal 7 $rc '同相目标库与被挡 meta sibling 均即时检出阻塞并返回 7'
+    }
+    Assert-Equal @(7352) @($script:InitSucceeded) '仅 7352 成功'
+    Assert-Equal @(8300, 8400) @($script:InitIssues | ForEach-Object { $_.Dbnum }) '8300 与 8400 均检出前置阻塞'
+    Assert-Match (Get-InitSaid) '当前设计库前置版本锁定' '同相阻塞原因输出'
 }

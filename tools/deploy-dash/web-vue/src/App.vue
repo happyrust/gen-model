@@ -19,6 +19,7 @@ import DbWriteModal from './modals/DbWriteModal.vue';
 import ImportSitesModal from './modals/ImportSitesModal.vue';
 import ServerConnectModal from './modals/ServerConnectModal.vue';
 import ShareSitesModal from './modals/ShareSitesModal.vue';
+import StorageVersionModal from './modals/StorageVersionModal.vue';
 import TokenLoginModal from './modals/TokenLoginModal.vue';
 import UpgradeModal from './modals/UpgradeModal.vue';
 import BinaryHexModal from './modals/BinaryHexModal.vue';
@@ -77,6 +78,7 @@ onMounted(bootApp);
   <CopyFromSiteModal />
   <ChangelogModal />
   <BinaryHexModal />
+  <StorageVersionModal />
   <TokenLoginModal />
   <ConfirmModal />
   <AppTooltip />

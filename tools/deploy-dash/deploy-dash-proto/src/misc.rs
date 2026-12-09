@@ -660,4 +660,6 @@ pub mod error_code {
     pub const BROKER_PORT_TAKEN: &str = "broker_port_taken";
     /// 403：这台代理关掉了数据管理的写模式（`agent.toml` 的 `db_write = false`）。
     pub const DB_WRITE_DISABLED: &str = "db_write_disabled";
+    /// 409：目标数据库存储版本号与当前后端期望版本不一致，非强制模式下拒绝覆盖。
+    pub const VERSION_MISMATCH: &str = "version_mismatch";
 }

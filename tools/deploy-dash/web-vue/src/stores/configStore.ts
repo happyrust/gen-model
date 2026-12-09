@@ -15,6 +15,7 @@ import { useFleetStore } from './fleetStore';
 import { useJobsStore } from './jobsStore';
 import { useRoomsStore } from './roomsStore';
 import { useStatusStore } from './statusStore';
+import { useStorageVersionGateStore } from './storageVersionGate';
 import { useUiStore } from './uiStore';
 
 /** 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应 */
@@ -401,6 +402,17 @@ export const useConfigStore = defineStore('config', () => {
       msgText.value = '3/4 正在保存工程参数并自检…';
       const cj = await api('/v1/config/project', { method: 'PUT', body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-redeploy' })) });
       await jobs.waitJobDone(jobIdOf(cj), 90000);
+      const gate = useStorageVersionGateStore();
+      if (gate.isSupported()) {
+        const ep = fleet.epoch;
+        msgText.value = '4/4 正在核对数据库存储版本…';
+        const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '重新部署', ensureDatabaseFirst: true, refreshStatusFirst: true });
+        if (fleet.epoch !== ep) return;
+        if (!ok) {
+          setMsg('form-msg field-msg err', '已取消启动全栈服务，配置已保存');
+          return;
+        }
+      }
       msgText.value = '4/4 正在重新启动全栈服务…';
       const uj = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind: 'up', args: {}, confirm: false, note: 'web-redeploy' }) });
       const uid = jobIdOf(uj);

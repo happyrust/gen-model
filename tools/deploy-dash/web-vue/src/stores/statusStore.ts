@@ -5,6 +5,7 @@
 //
 // jobsStore、upgradeStore 创建时要用到这个 store，所以这里只在动作和计算里现取它们（还有 logStore），不在创建时取。
 import { defineStore } from 'pinia';
+import { useStorageVersionGateStore } from './storageVersionGate';
 import { computed, ref, shallowRef } from 'vue';
 import { fmtAgo, fmtClock, fmtDateTime, parseTs, safeUrl, sleep } from '../domain/core.js';
 import {
@@ -509,9 +510,29 @@ export const useStatusStore = defineStore('status', () => {
     return tab;
   }
 
+  /** 一键启动整套服务（新代理下先确保数据库就绪并完成 storage_version:current 预检）。 */
+  async function startStack(): Promise<void> {
+    const jobs = useJobsStore();
+    const gate = useStorageVersionGateStore();
+    if (!gate.isSupported()) {
+      await jobs.runJob('up', {}, false);
+      return;
+    }
+    const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '一键启动', ensureDatabaseFirst: true });
+    if (!ok) return;
+    await jobs.runJob('up', {}, false);
+  }
+
   /** 启动一个服务。单击「启动 rs-server」：起好后替人打开 plant-ui（全部启动、重启照旧只在提示里给按钮） */
   async function startSingleService(svc: string): Promise<void> {
     const jobs = useJobsStore();
+    if (svc === 'backend') {
+      const gate = useStorageVersionGateStore();
+      if (gate.isSupported()) {
+        const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '启动后端', ensureDatabaseFirst: false });
+        if (!ok) return;
+      }
+    }
     const blocker: string | null = svc === 'rs_server' ? plantUiAutoOpenBlocker(location.hostname, fleet.activeBase) : null;
     const tab = blocker === '' ? openPlantUiWaitingTab() : null;
     const id = jobIdOf(await jobs.runJob('start', { service: svc }, false));
@@ -550,6 +571,13 @@ export const useStatusStore = defineStore('status', () => {
     if (healthy) {
       const ok = await ui.askConfirm({ title: `重启 ${label}？`, body: '重启期间这个服务会短暂中断。', okLabel: '重启' });
       if (!ok) return;
+    }
+    if (svc === 'backend') {
+      const gate = useStorageVersionGateStore();
+      if (gate.isSupported()) {
+        const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '重启后端', ensureDatabaseFirst: false });
+        if (!ok) return;
+      }
     }
     const confirm = s ? hasProc(s) : true;
     await useJobsStore().runJob('restart', { service: svc }, confirm);
@@ -666,7 +694,7 @@ export const useStatusStore = defineStore('status', () => {
     conn, needsToken, lastStatus, clockOffset, connNow, connView, activeSiteInfo,
     hist, histLoad, histSave, histSample, ctx, waitingMsOf, recentNotices, lastNoticeSeq: () => lastNoticeSeq,
     acceptSnapshot, restartStatusPoll, tick, refreshNow, retryNow, resetAfterLogin,
-    toggleQueue, toggleWatchdog, resumeWatchdog, startSingleService, stopSingleService, restartSingleService,
+    toggleQueue, toggleWatchdog, resumeWatchdog, startStack, startSingleService, stopSingleService, restartSingleService,
     confirmRebuildRooms, confirmDown, openFrontend, openServiceWeb, openServiceConfig, runAct,
     targetHooks
   };

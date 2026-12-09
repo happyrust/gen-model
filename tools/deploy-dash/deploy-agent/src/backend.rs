@@ -47,6 +47,14 @@ pub trait AgentBackend: Send + 'static {
     fn can_stop_single_service(&self) -> bool {
         true
     }
+    /// 由代理本地直接编排 `init` 任务（原生逐库 HTTP 驱动 + `InitReport` 持久化），不走脚本子进程。
+    fn supports_local_init(&self) -> bool {
+        false
+    }
+    /// 接管全新部署的首次自动暂停队列标记：为真时 `init_run` 收尾负责暂停队列，避免后台轮询中途暂停。
+    fn take_pending_initial_pause(&self) -> bool {
+        false
+    }
 }
 
 /// 造一个站点的后端时知道的东西。
@@ -157,6 +165,8 @@ pub enum BackendCommand {
     InjectFault(FaultName),
     /// 只有模拟实现认。
     Fixture(FixtureName),
+    /// 代理本地 init 编排完成后，通知 mock 后端同步更新其内存库表的 `initialized` 状态。
+    MarkDbnumsInitialized(Vec<u32>),
 }
 
 /// 面板 `model::JobKind`（同名同序）。

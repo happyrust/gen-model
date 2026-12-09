@@ -66,6 +66,10 @@ pub struct BuildInfo {
     pub e3d_model_build_id: &'static str,
     pub e3d_io_build_id: &'static str,
     pub e3d_attlib_build_id: &'static str,
+    /// 当前二进制期望的数据库存储架构版本（与 `storage_version:current.version` 对照）。
+    pub model_storage_version: u32,
+    pub model_storage_shape: &'static str,
+    pub model_storage_rebuild: &'static str,
 }
 
 pub fn current() -> BuildInfo {
@@ -83,6 +87,9 @@ pub fn current() -> BuildInfo {
         e3d_model_build_id: E3D_MODEL_BUILD_ID,
         e3d_io_build_id: E3D_IO_BUILD_ID,
         e3d_attlib_build_id: E3D_ATTLIB_BUILD_ID,
+        model_storage_version: aios_core::model_storage::MODEL_STORAGE_VERSION,
+        model_storage_shape: aios_core::model_storage::SHAPE_NOTE,
+        model_storage_rebuild: aios_core::model_storage::REBUILD_NOTE,
     }
 }
 
@@ -107,5 +114,8 @@ mod tests {
         assert_eq!(info.e3d_attlib_build_id, E3D_ATTLIB_BUILD_ID);
         assert!(vendor_build_ids().contains(E3D_IO_BUILD_ID));
         assert!(vendor_build_ids().contains(E3D_ATTLIB_BUILD_ID));
+        assert_eq!(info.model_storage_version, aios_core::model_storage::MODEL_STORAGE_VERSION);
+        assert!(!info.model_storage_shape.is_empty());
+        assert!(!info.model_storage_rebuild.is_empty());
     }
 }
