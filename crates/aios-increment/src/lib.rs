@@ -51,4 +51,4 @@ pub use scope::{
     DebugTraceBuffer, Origin, TRACE_PREFIX, TracePoint, WATCH_CONFIG_KEY, WATCH_SWITCH, WatchPolicy,
     parse_debug_dbnums, parse_dbnum_list, parse_watch_dbnums,
 };
-pub use stall::{FILE_PREFIX as STALL_FILE_PREFIX, StallRowContext};
+pub use stall::{FILE_PREFIX as STALL_FILE_PREFIX, StallGateContext, StallRowContext};

@@ -19,7 +19,16 @@ pub struct StallWatchState {
 #[derive(Debug, Clone)]
 pub struct StallRowContext {
     pub created_at: Option<String>,
-    pub queued_at_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StallGateContext {
+    pub paused: bool,
+    pub auto_work_armed: bool,
+    pub data_incremental: bool,
+    pub link_open: bool,
+    pub worker_alive: bool,
+    pub worker_idle_secs: Option<u64>,
 }
 
 pub fn row_key(row: &QueueRow) -> String {
@@ -40,35 +49,50 @@ pub fn should_emit(wait_secs: i64, now_secs: i64, last_emitted: Option<i64>) -> 
 
 pub fn classify(
     row: &QueueRow,
-    paused: bool,
-    auto_work_armed: bool,
-    data_incremental: bool,
-    worker_alive: bool,
+    gate: StallGateContext,
+    pause_exempt: bool,
     has_running_row: bool,
 ) -> Vec<String> {
-    let mut reasons = Vec::new();
-    if paused {
-        reasons.push("queue_paused".to_string());
+    if !gate.worker_alive {
+        return vec!["worker_not_alive".to_string()];
     }
-    if row.state == "held" {
-        reasons.push("held_until_real_trigger".to_string());
-    }
-    if !auto_work_armed {
-        reasons.push("auto_work_not_armed".to_string());
-    }
-    if !data_incremental {
-        reasons.push("data_incremental_disabled".to_string());
+    if row.state == "held"
+        || !gate.data_incremental
+        || !gate.auto_work_armed
+        || (gate.paused && !pause_exempt)
+        || !gate.link_open
+        || has_running_row
+    {
+        return Vec::new();
     }
     if let Some(phase) = row.blocked_by_phase {
-        reasons.push(format!("blocked_by_phase:{phase}"));
+        return vec![format!("blocked_by_phase:{phase}")];
     }
-    if !worker_alive {
-        reasons.push("worker_not_alive".to_string());
-    }
-    if reasons.is_empty() && !(has_running_row && row.state == "queued") {
-        reasons.push("dispatcher_not_claiming_eligible_row".to_string());
-    }
+    vec!["dispatcher_not_claiming_eligible_row".to_string()]
+}
+
+pub fn format_reasons(reasons: &[String]) -> String {
     reasons
+        .iter()
+        .map(|code| format_reason_code(code))
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+fn format_reason_code(code: &str) -> String {
+    match code {
+        "worker_not_alive" => "后台工作线程已停止".to_string(),
+        "dispatcher_not_claiming_eligible_row" => "可运行任务未被派发".to_string(),
+        other => match other.strip_prefix("blocked_by_phase:") {
+            Some("meta") => "前置阶段（元数据库）阻塞且无任务在跑".to_string(),
+            Some("system") => "前置阶段（系统库）阻塞且无任务在跑".to_string(),
+            Some("catalogue") => "前置阶段（目录库）阻塞且无任务在跑".to_string(),
+            Some("design") => "前置阶段（设计库）阻塞且无任务在跑".to_string(),
+            Some("manifest") => "前置阶段（清单）阻塞且无任务在跑".to_string(),
+            Some(phase) => format!("前置阶段（{phase}）阻塞且无任务在跑"),
+            None => other.to_string(),
+        },
+    }
 }
 
 impl StallWatchState {
@@ -77,11 +101,8 @@ impl StallWatchState {
         &mut self,
         rows: &[QueueRow],
         row_contexts: &HashMap<String, StallRowContext>,
-        paused: bool,
-        auto_work_armed: bool,
-        data_incremental: bool,
-        worker_alive: bool,
-        worker_idle_secs: Option<u64>,
+        gate: StallGateContext,
+        pause_exempt_dbnums: &HashSet<u32>,
         initialization: &InitializationSnapshot,
         now_secs: i64,
         now_rfc3339: &str,
@@ -91,28 +112,23 @@ impl StallWatchState {
         let mut emitted = Vec::new();
 
         for row in rows.iter().filter(|row| row.state != "running") {
+            let pause_exempt = gate.paused && pause_exempt_dbnums.contains(&row.dbnum);
+            let reasons = classify(row, gate, pause_exempt, has_running_row);
+            if reasons.is_empty() {
+                continue;
+            }
             let key = row_key(row);
             active.insert(key.clone());
-            let first_seen = *self.first_seen.entry(key.clone()).or_insert(now_secs);
-            let ctx = row_contexts.get(&row.task_id);
-            let created_at = ctx.and_then(|c| c.created_at.clone());
-            let queued_at = ctx.and_then(|c| c.queued_at_secs).unwrap_or(first_seen);
-            let wait_secs = now_secs.saturating_sub(queued_at);
+            let eligible_since = *self.first_seen.entry(key.clone()).or_insert(now_secs);
+            let wait_secs = now_secs.saturating_sub(eligible_since);
             let last_emitted = self.last_emitted.get(&key).copied();
             if !should_emit(wait_secs, now_secs, last_emitted) {
                 continue;
             }
-            let reasons = classify(
-                row,
-                paused,
-                auto_work_armed,
-                data_incremental,
-                worker_alive,
-                has_running_row,
-            );
-            if reasons.is_empty() {
-                continue;
-            }
+            let created_at = row_contexts
+                .get(&row.task_id)
+                .and_then(|c| c.created_at.clone());
+            let message = format_reasons(&reasons);
             emitted.push(json!({
                 "event": "queue_stall",
                 "at": now_rfc3339,
@@ -128,12 +144,15 @@ impl StallWatchState {
                 "created_at": created_at,
                 "wait_secs": wait_secs,
                 "reasons": reasons,
-                "queue_paused": paused,
-                "auto_work_armed": auto_work_armed,
-                "data_incremental": data_incremental,
+                "message": message,
+                "queue_paused": gate.paused,
+                "pause_exempt": pause_exempt,
+                "auto_work_armed": gate.auto_work_armed,
+                "data_incremental": gate.data_incremental,
+                "link_open": gate.link_open,
                 "blocked_by_phase": row.blocked_by_phase,
-                "worker_alive": worker_alive,
-                "worker_idle_secs": worker_idle_secs,
+                "worker_alive": gate.worker_alive,
+                "worker_idle_secs": gate.worker_idle_secs,
                 "initialization": initialization,
             }));
             self.last_emitted.insert(key, now_secs);
@@ -166,27 +185,43 @@ mod tests {
         }
     }
 
+    fn open_gate() -> StallGateContext {
+        StallGateContext {
+            paused: false,
+            auto_work_armed: true,
+            data_incremental: true,
+            link_open: true,
+            worker_alive: true,
+            worker_idle_secs: Some(5),
+        }
+    }
+
     #[test]
-    fn stall_reason_explains_every_closed_dispatch_gate() {
-        let reasons = classify(&row("held", Some("catalogue")), true, false, false, false, false);
+    fn classify_reports_only_abnormal_stalls() {
+        let open = open_gate();
+
+        assert!(classify(&row("queued", None), StallGateContext { paused: true, ..open }, false, false).is_empty());
+        assert!(classify(&row("held", None), open, false, false).is_empty());
+        assert!(classify(&row("queued", None), StallGateContext { auto_work_armed: false, ..open }, false, false).is_empty());
+        assert!(classify(&row("queued", None), StallGateContext { data_incremental: false, ..open }, false, false).is_empty());
+        assert!(classify(&row("queued", None), StallGateContext { link_open: false, ..open }, false, false).is_empty());
+        assert!(classify(&row("queued", None), open, false, true).is_empty());
+        assert!(classify(&row("queued", Some("catalogue")), open, false, true).is_empty());
+
         assert_eq!(
-            reasons,
-            [
-                "queue_paused",
-                "held_until_real_trigger",
-                "auto_work_not_armed",
-                "data_incremental_disabled",
-                "blocked_by_phase:catalogue",
-                "worker_not_alive",
-            ]
-        );
-        assert_eq!(
-            classify(&row("queued", None), false, true, true, true, false),
+            classify(&row("queued", None), open, false, false),
             ["dispatcher_not_claiming_eligible_row"]
         );
-        assert!(classify(&row("queued", None), false, true, true, true, true).is_empty());
         assert_eq!(
-            classify(&row("queued", None), false, true, true, false, true),
+            classify(&row("queued", None), StallGateContext { paused: true, ..open }, true, false),
+            ["dispatcher_not_claiming_eligible_row"]
+        );
+        assert_eq!(
+            classify(&row("queued", Some("catalogue")), open, false, false),
+            ["blocked_by_phase:catalogue"]
+        );
+        assert_eq!(
+            classify(&row("queued", None), StallGateContext { worker_alive: false, ..open }, false, true),
             ["worker_not_alive"]
         );
     }
@@ -215,37 +250,99 @@ mod tests {
                 ..row("queued", None)
             },
         ];
-        let mut contexts = HashMap::new();
-        contexts.insert(
-            "db-30525".into(),
-            StallRowContext {
-                created_at: Some("2026-12-10T12:00:00+08:00".into()),
-                queued_at_secs: Some(1_000),
-            },
-        );
-        contexts.insert(
-            "db-30511".into(),
-            StallRowContext {
-                created_at: Some("2026-12-10T12:00:00+08:00".into()),
-                queued_at_secs: Some(1_000),
-            },
-        );
+        let contexts = HashMap::from([
+            ("db-30525".into(), StallRowContext { created_at: Some("2026-12-10T12:00:00+08:00".into()) }),
+            ("db-30511".into(), StallRowContext { created_at: Some("2026-12-10T12:00:00+08:00".into()) }),
+        ]);
+        let paused_gate = StallGateContext { paused: true, ..open_gate() };
 
-        let emitted = watch.inspect_rows(
-            &rows,
-            &contexts,
-            true,
-            true,
-            true,
-            true,
-            Some(5),
-            &init,
-            1_300,
-            "2026-12-10T12:05:00+08:00",
+        let first = watch.inspect_rows(&rows, &contexts, paused_gate, &HashSet::new(), &init, 1_000, "2026-12-10T12:00:00+08:00");
+        let later = watch.inspect_rows(&rows, &contexts, paused_gate, &HashSet::new(), &init, 1_300, "2026-12-10T12:05:00+08:00");
+        assert!(first.is_empty(), "paused queue must not emit queue_stall: {first:?}");
+        assert!(later.is_empty(), "paused queue must not emit queue_stall after 5m: {later:?}");
+    }
+
+    #[test]
+    fn resuming_after_long_pause_resets_stall_countdown_and_emits_message_only_after_60s() {
+        let mut watch = StallWatchState::default();
+        let init = crate::phase::PhaseCoordinator::default().snapshot();
+        let rows = vec![QueueRow {
+            task_id: "db-30525".into(),
+            dbnum: 30525,
+            ..row("queued", None)
+        }];
+        let contexts = HashMap::from([
+            ("db-30525".into(), StallRowContext { created_at: Some("2026-12-10T11:00:00+08:00".into()) }),
+        ]);
+
+        let paused_gate = StallGateContext { paused: true, ..open_gate() };
+        assert!(watch.inspect_rows(&rows, &contexts, paused_gate, &HashSet::new(), &init, 1_000, "2026-12-10T11:00:00+08:00").is_empty());
+        assert!(watch.inspect_rows(&rows, &contexts, paused_gate, &HashSet::new(), &init, 4_600, "2026-12-10T12:00:00+08:00").is_empty());
+
+        let resumed_gate = open_gate();
+        assert!(
+            watch.inspect_rows(&rows, &contexts, resumed_gate, &HashSet::new(), &init, 4_605, "2026-12-10T12:00:05+08:00").is_empty(),
+            "first tick right after resume must start a fresh countdown"
         );
         assert!(
-            emitted.is_empty(),
-            "paused queue with waiting non-exempt batches must not emit queue_stall, got: {emitted:?}"
+            watch.inspect_rows(&rows, &contexts, resumed_gate, &HashSet::new(), &init, 4_664, "2026-12-10T12:01:04+08:00").is_empty(),
+            "59s after resume is still below threshold"
         );
+
+        let emitted = watch.inspect_rows(&rows, &contexts, resumed_gate, &HashSet::new(), &init, 4_665, "2026-12-10T12:01:05+08:00");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["reasons"], json!(["dispatcher_not_claiming_eligible_row"]));
+        assert_eq!(emitted[0]["message"], json!("可运行任务未被派发"));
+        assert_eq!(emitted[0]["wait_secs"], json!(60));
+    }
+
+    #[test]
+    fn phase_blocked_row_emits_only_when_nothing_is_running() {
+        let mut watch = StallWatchState::default();
+        let init = crate::phase::PhaseCoordinator::default().snapshot();
+        let blocked = QueueRow {
+            task_id: "db-30999".into(),
+            dbnum: 30999,
+            ..row("queued", Some("catalogue"))
+        };
+        let running = QueueRow {
+            task_id: "db-8191".into(),
+            dbnum: 8191,
+            phase: "catalogue",
+            ..row("running", None)
+        };
+
+        assert!(watch.inspect_rows(&[running.clone(), blocked.clone()], &HashMap::new(), open_gate(), &HashSet::new(), &init, 1_000, "2026-12-10T12:00:00+08:00").is_empty());
+        assert!(watch.inspect_rows(&[running, blocked.clone()], &HashMap::new(), open_gate(), &HashSet::new(), &init, 1_120, "2026-12-10T12:02:00+08:00").is_empty());
+
+        assert!(watch.inspect_rows(&[blocked.clone()], &HashMap::new(), open_gate(), &HashSet::new(), &init, 1_200, "2026-12-10T12:03:20+08:00").is_empty());
+        let emitted = watch.inspect_rows(&[blocked], &HashMap::new(), open_gate(), &HashSet::new(), &init, 1_260, "2026-12-10T12:04:20+08:00");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["reasons"], json!(["blocked_by_phase:catalogue"]));
+        assert_eq!(emitted[0]["message"], json!("前置阶段（目录库）阻塞且无任务在跑"));
+    }
+
+    #[test]
+    fn pause_exempt_row_still_reports_stall_when_unclaimed_during_pause() {
+        let mut watch = StallWatchState::default();
+        let init = crate::phase::PhaseCoordinator::default().snapshot();
+        let exempt = QueueRow {
+            task_id: "db-8000".into(),
+            dbnum: 8000,
+            ..row("queued", None)
+        };
+        let ordinary = QueueRow {
+            task_id: "db-30525".into(),
+            dbnum: 30525,
+            ..row("queued", None)
+        };
+        let paused_gate = StallGateContext { paused: true, ..open_gate() };
+        let exempt_set = HashSet::from([8000]);
+
+        assert!(watch.inspect_rows(&[exempt.clone(), ordinary.clone()], &HashMap::new(), paused_gate, &exempt_set, &init, 1_000, "2026-12-10T12:00:00+08:00").is_empty());
+        let emitted = watch.inspect_rows(&[exempt, ordinary], &HashMap::new(), paused_gate, &exempt_set, &init, 1_060, "2026-12-10T12:01:00+08:00");
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["dbnum"], json!(8000));
+        assert_eq!(emitted[0]["pause_exempt"], json!(true));
     }
 }

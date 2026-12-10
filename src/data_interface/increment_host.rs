@@ -757,20 +757,18 @@ impl IncrementHost {
                 continue;
             }
             if let Some(entry) = self.tasks.get(&row.task_id) {
-                let queued_at_secs = DateTime::parse_from_rfc3339(&entry.created_at)
-                    .ok()
-                    .map(|dt| dt.timestamp());
                 row_contexts.insert(
                     row.task_id.clone(),
                     StallRowContext {
                         created_at: Some(entry.created_at),
-                        queued_at_secs,
                     },
                 );
             }
         }
+        let link = self.link_gate_state();
         let records = self.plane.inspect_stalls(
             &row_contexts,
+            &link,
             data_incremental,
             worker_alive,
             worker_idle_secs.map(|s| s.max(0) as u64),
